@@ -1,0 +1,15 @@
+{
+  "name": "@nextclaw/openclaw-mcp-bridge",
+  "version": "0.0.0",
+  "description": "Expose NextWork-managed MCP servers as native NextWork tools.",
+  "type": "module",
+  "dependencies": {
+    "@sinclair/typebox": "0.34.49"
+  },
+  "openclaw": {
+    "extensions": [
+      "./index.ts"
+    ]
+  }
+}
+

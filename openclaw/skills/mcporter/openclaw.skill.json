@@ -1,0 +1,19 @@
+{
+  "emoji": "📦",
+  "requires": {
+    "bins": [
+      "mcporter"
+    ]
+  },
+  "install": [
+    {
+      "id": "node",
+      "kind": "node",
+      "package": "mcporter",
+      "bins": [
+        "mcporter"
+      ],
+      "label": "Install mcporter (node)"
+    }
+  ]
+}

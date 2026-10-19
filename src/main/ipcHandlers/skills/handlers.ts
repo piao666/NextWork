@@ -1,0 +1,247 @@
+import { ipcMain } from 'electron';
+
+import { SkillCatalog } from '../../../shared/skills/constants';
+import { updatePluginSkillIdsFromReport } from '../../skills';
+import type { OpenClawSkillStatusEntry, SkillManager } from '../../skills/skillManager';
+
+export interface SkillHandlerDeps {
+  getSkillManager: () => SkillManager;
+  getSkillStoreUrl: () => string;
+  getOpenClawRuntimeAdapter: () => {
+    connectGatewayIfNeeded: () => Promise<void>;
+    getEngineStatusSnapshot: () => { phase: string };
+    getGatewayClient: () => {
+      request: <T = Record<string, unknown>>(
+        method: string,
+        params?: unknown,
+        opts?: { timeoutMs?: number },
+      ) => Promise<T>;
+    } | null;
+  } | null;
+}
+
+export function registerSkillHandlers(deps: SkillHandlerDeps): void {
+  const { getSkillManager, getSkillStoreUrl, getOpenClawRuntimeAdapter } = deps;
+
+  ipcMain.handle('skills:list', () => {
+    try {
+      const manager = getSkillManager();
+      const skills = manager.listSkills().filter(skill => skill.id !== SkillCatalog.Id);
+      return {
+        success: true,
+        skills,
+        availableCount: manager.getSkillCatalogEntryCount(),
+      };
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : 'Failed to load skills' };
+    }
+  });
+
+  ipcMain.handle('skills:setEnabled', async (_event, options: { id: string; enabled: boolean }) => {
+    try {
+      const manager = getSkillManager();
+      const skill = manager.listSkills().find(candidate => candidate.skillKey === options.id);
+      if (!skill) {
+        return { success: false, error: `Skill not found: ${options.id}` };
+      }
+      const skills = manager.setSkillEnabled(skill.skillKey, options.enabled);
+      try {
+        const adapter = getOpenClawRuntimeAdapter();
+        if (adapter) {
+          await adapter.connectGatewayIfNeeded();
+          const client = adapter.getGatewayClient();
+          if (client) {
+            await client.request(
+              'skills.update',
+              { skillKey: skill.skillKey, enabled: options.enabled },
+              { timeoutMs: 10_000 },
+            );
+          }
+        }
+      } catch (ocError) {
+        console.warn('[skills] Failed to sync enabled state to OpenClaw:', ocError);
+      }
+      return { success: true, skills };
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : 'Failed to update skill' };
+    }
+  });
+
+  ipcMain.handle('skills:delete', async (_event, id: string) => {
+    try {
+      const manager = getSkillManager();
+      const skill = manager.listSkills().find(candidate => candidate.skillKey === id);
+      if (!skill) {
+        return { success: false, error: `Skill not found: ${id}` };
+      }
+      const skills = await manager.deleteSkill(skill.skillKey);
+      return { success: true, skills };
+    } catch (error) {
+      console.error('[skills] Failed to delete skill:', id, error);
+      return { success: false, error: error instanceof Error ? error.message : 'Failed to delete skill' };
+    }
+  });
+
+  ipcMain.handle('skills:download', async (_event, source: string) => {
+    return getSkillManager().downloadSkill(source);
+  });
+
+  ipcMain.handle('skills:upgrade', async (_event, skillKey: string, downloadUrl: string) => {
+    const manager = getSkillManager();
+    const skill = manager.listSkills().find(candidate => candidate.skillKey === skillKey);
+    if (!skill) {
+      return { success: false, error: `Skill not found: ${skillKey}` };
+    }
+    return manager.upgradeSkill(skill.skillKey, downloadUrl);
+  });
+
+  ipcMain.handle('skills:confirmInstall', async (_event, pendingId: string, action: string) => {
+    const validActions = ['install', 'installDisabled', 'cancel'];
+    if (!validActions.includes(action)) {
+      return { success: false, error: 'Invalid action' };
+    }
+    return getSkillManager().confirmPendingInstall(
+      pendingId,
+      action as 'install' | 'installDisabled' | 'cancel'
+    );
+  });
+
+  ipcMain.handle('skills:getRoot', () => {
+    try {
+      const root = getSkillManager().getSkillsRoot();
+      return { success: true, path: root };
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : 'Failed to resolve skills root' };
+    }
+  });
+
+  ipcMain.handle('skills:getBundledSource', (_event, skillId: string) => {
+    try {
+      const bundledPath = getSkillManager().getBundledSkillSource(skillId);
+      if (!bundledPath) {
+        return { success: false, error: `Bundled skill not found: ${skillId}` };
+      }
+      return { success: true, path: bundledPath };
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : 'Failed to resolve bundled skill source' };
+    }
+  });
+
+  ipcMain.handle('skills:autoRoutingPrompt', () => {
+    try {
+      const prompt = getSkillManager().buildAutoRoutingPrompt();
+      return { success: true, prompt };
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : 'Failed to build auto-routing prompt' };
+    }
+  });
+
+  ipcMain.handle('skills:getConfig', (_event, skillId: string) => {
+    return getSkillManager().getSkillConfig(skillId);
+  });
+
+  ipcMain.handle('skills:setConfig', (_event, skillId: string, config: Record<string, string>) => {
+    return getSkillManager().setSkillConfig(skillId, config);
+  });
+
+  ipcMain.handle('skills:getEmailAccountsConfig', (_event, skillId: string) => {
+    return getSkillManager().getEmailAccountsConfig(skillId);
+  });
+
+  ipcMain.handle('skills:setEmailAccountsConfig', (_event, skillId: string, config: Parameters<SkillManager['setEmailAccountsConfig']>[1]) => {
+    return getSkillManager().setEmailAccountsConfig(skillId, config);
+  });
+
+  ipcMain.handle('skills:testEmailAccountConnectivity', async (
+    _event,
+    skillId: string,
+    account: Parameters<SkillManager['testEmailAccountConnectivity']>[1]
+  ) => {
+    return getSkillManager().testEmailAccountConnectivity(skillId, account);
+  });
+
+  ipcMain.handle('skills:testEmailConnectivity', async (
+    _event,
+    skillId: string,
+    config: Record<string, string>
+  ) => {
+    return getSkillManager().testEmailConnectivity(skillId, config);
+  });
+
+  // TODO(cxy): 社区 youdao 市场代码，等后端接好即删。后端接口文档见 skill.ts 顶部注释。
+  ipcMain.handle('skills:fetchMarketplace', async () => {
+    const url = getSkillStoreUrl();
+    console.log(`[SkillMarketplace] fetching from: ${url}`);
+    try {
+      const https = await import('https');
+      const data = await new Promise<string>((resolve, reject) => {
+        const req = https.get(url, { timeout: 10000 }, (res) => {
+          if (res.statusCode !== 200) {
+            reject(new Error(`HTTP ${res.statusCode}`));
+            res.resume();
+            return;
+          }
+          let body = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk: string) => { body += chunk; });
+          res.on('end', () => resolve(body));
+          res.on('error', reject);
+        });
+        req.on('error', reject);
+        req.on('timeout', () => { req.destroy(); reject(new Error('Request timeout')); });
+      });
+      try {
+        const parsed = JSON.parse(data);
+        const skills = parsed?.data?.value?.marketplace;
+        if (Array.isArray(skills)) {
+          console.log(`[SkillMarketplace] received ${skills.length} skills, sample:`,
+            skills.slice(0, 3).map((s: any) => ({
+              id: s.id,
+              name: s.name,
+              nameZh: s.nameZh,
+              description: s.description,
+            })));
+        }
+      } catch { /* not json or unexpected shape */ }
+      return { success: true, data };
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : 'Failed to fetch skill marketplace' };
+    }
+  });
+
+
+
+  ipcMain.handle('skills:refreshPluginSkillIds', async () => {
+    try {
+      const adapter = getOpenClawRuntimeAdapter();
+      if (!adapter) {
+        return { success: false, error: 'OpenClaw runtime not available' };
+      }
+      // 引擎就绪闸（2026-09-24）：本 IPC 过去无条件 connectGatewayIfNeeded，而渲染层
+      // App 一挂载就会调它——于是网关被 fork 在主进程 startup 配置同步之前，那一炮缺
+      // openclaw.json 引用的密钥，同步一到就判 envChanged 把刚 ready 的网关整杀重启
+      // （冷启动实测多出一次完整引擎启动）。未就绪时报 not-ready，渲染层改为订阅引擎
+      // 状态、running 后再来刷新（见 renderer/App.tsx 同名注释）。
+      //
+      // 只认 running：引擎构造完就处于 ready（"运行时组件在位"，网关尚未 fork），
+      // 放行它等于闸门形同虚设——这是本 IPC 最早的那一炮，正是要挡的场景。
+      // 与 ipcHandlers/scheduledTask/handlers.ts 的同名判据保持一致。
+      const phase = adapter.getEngineStatusSnapshot().phase;
+      if (phase !== 'running') {
+        return { success: false, error: 'engine-not-ready' };
+      }
+      await adapter.connectGatewayIfNeeded();
+      const client = adapter.getGatewayClient();
+      if (!client) {
+        return { success: false, error: 'Gateway client not connected' };
+      }
+      const report = await client.request<{ skills: OpenClawSkillStatusEntry[] }>('skills.status', {}, { timeoutMs: 10_000 });
+      const sm = getSkillManager();
+      updatePluginSkillIdsFromReport(sm, report as any);
+      sm.syncSkillCatalogFromOpenClaw(report.skills);
+      return { success: true, pluginSkillIds: [...sm.getPluginSkillIds()] };
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : 'Refresh failed' };
+    }
+  });
+}

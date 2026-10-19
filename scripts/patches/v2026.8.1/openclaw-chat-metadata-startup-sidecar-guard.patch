@@ -1,0 +1,62 @@
+OpenClaw v2026.8.1: tolerate the expected startup chat-metadata owner vacuum.
+
+Base: ea806575e6450e4d1efdfc72c19f04be982a1b9b.
+
+`startGatewaySidecars` wraps five post-attach sidecar steps, and four of them
+tolerate their own expected failures: main-session-recovery and internal-hooks
+catch inline, model-runtime and channels attach a `.catch(...)` that logs a
+warning. Only `sidecars.chat-metadata` awaited `refreshChatMetadata()` bare, so
+the first rejection tore down the whole Gateway.
+
+That rejection is a documented-expected condition, not a defect. The
+`ChatMetadataSnapshotUnavailableError` raised by `captureGenerationFacts` means
+the prepared chat-metadata owner has not been published yet, and
+`createGatewayChatMetadataLifecycle` states the contract outright: "During
+ordinary startup the owner is published after attachment, so an unavailable
+snapshot here is expected and the publication listener performs the first
+refresh." Its own catch-up refresh, read, and refresh paths all swallow that
+same error class for the same reason.
+
+The condition became reachable once the deferred plugin load and the background
+model-runtime publication took effect: owner publication now completes after
+this step instead of before it. The result was a fatal startup path —
+`sidecarsPromise` rejects, `startupSettled` rejects, the run loop closes the
+server and exits non-zero, and the supervisor restarts into the same wall every
+~15s.
+
+Tolerate exactly this one error class at this one call site and leave every
+other failure fatal, matching the sibling sidecars. No retry, no timeout, no
+startup-order change, and no relaxation of the owner-availability contract: the
+publication listener still performs the first refresh, so the Gateway is ready
+when the owner arrives. The warning keeps the vacuum visible in the log.
+
+Validation (LobsterAI dev runtime, 7 plugins, real config): before this patch
+the same environment logged `http server listening` and then
+`sidecars failed to start: ChatMetadataSnapshotUnavailableError: prepared chat
+metadata owner is unavailable for agent "main"` followed by
+`Gateway failed to start` and exit 1. With it, the Gateway reached listening
+and stayed up with no failed startup.
+
+diff --git a/src/gateway/server-startup-post-attach.ts b/src/gateway/server-startup-post-attach.ts
+--- a/src/gateway/server-startup-post-attach.ts
++++ b/src/gateway/server-startup-post-attach.ts
+@@ -717,8 +717,18 @@
+     const { prewarmConfigDrivenReplyRuntime } = await loadGetReplyFromConfigRuntime();
+     await prewarmConfigDrivenReplyRuntime();
+   });
+   await measureStartup(params.startupTrace, "sidecars.chat-metadata", async () => {
+-    await params.refreshChatMetadata?.();
++    try {
++      await params.refreshChatMetadata?.();
++    } catch (err) {
++      // The prepared owner is published after attachment during ordinary startup, so this
++      // vacuum is expected and the publication listener performs the first refresh. Every
++      // other sidecar here tolerates its own expected failure; this one must not be fatal.
++      if (!(err instanceof Error) || err.name !== "ChatMetadataSnapshotUnavailableError") {
++        throw err;
++      }
++      params.log.warn(`startup chat metadata refresh deferred: ${String(err)}`);
++    }
+   });
+   const shouldStartChannels = params.shouldStartChannels?.() !== false;
+   await measureStartup(params.startupTrace, "sidecars.channels", async () => {

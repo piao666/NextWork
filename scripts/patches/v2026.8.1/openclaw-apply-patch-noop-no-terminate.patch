@@ -1,0 +1,65 @@
+diff --git a/src/agents/apply-patch.root-lifetime.test.ts b/src/agents/apply-patch.root-lifetime.test.ts
+index 54dbf9ffc..050c37ec0 100644
+--- a/src/agents/apply-patch.root-lifetime.test.ts
++++ b/src/agents/apply-patch.root-lifetime.test.ts
+@@ -70,7 +70,6 @@ it("awaits one patch-owned root before completing a host no-op envelope", async
+     await expect(execution).resolves.toMatchObject({
+       content: [{ type: "text", text: "No changes made to note.txt." }],
+       details: { summary: { added: [], modified: [], deleted: [] } },
+-      terminate: true,
+     });
+     expect(rootCalls).toBe(1);
+     await expect(fs.readFile(filePath, "utf8")).resolves.toBe("unchanged\n");
+diff --git a/src/agents/apply-patch.test.ts b/src/agents/apply-patch.test.ts
+index 7950a056b..102db7759 100644
+--- a/src/agents/apply-patch.test.ts
++++ b/src/agents/apply-patch.test.ts
+@@ -434,7 +434,7 @@ describe("applyPatch", () => {
+     expect(result.summary.modified).toEqual(["source.txt"]);
+   });
+ 
+-  it("returns a terminal no-op without rewriting unchanged update hunks", async () => {
++  it("returns a non-terminal no-op without rewriting unchanged update hunks", async () => {
+     const memory = createMemoryPatchSandbox({
+       "source.txt": "foo\nbar\n",
+     });
+@@ -456,7 +456,10 @@ describe("applyPatch", () => {
+ 
+     const tool = createApplyPatchTool(memory.options);
+     const toolResult = await tool.execute("call-no-op", { input: patch }, undefined);
+-    expect(toolResult.terminate).toBe(true);
++    // LobsterAI: deliberately NOT terminal — a no-op patch must not end the turn
++    // (see apply-patch.ts). `terminate: true` here made the runner skip its
++    // continuation attempt, so the model never emitted a visible reply.
++    expect(toolResult.terminate).toBeFalsy();
+   });
+ 
+   it("preserves line endings and EOF state for no-op update hunks", async () => {
+diff --git a/src/agents/apply-patch.ts b/src/agents/apply-patch.ts
+index 343720056..6439565b4 100644
+--- a/src/agents/apply-patch.ts
++++ b/src/agents/apply-patch.ts
+@@ -155,10 +155,22 @@ export function createApplyPatchTool(
+         signal,
+       });
+ 
++      // LobsterAI: deliberately NOT `terminate: true` for no-op patches — same
++      // reasoning as the edit tool's no-op branches (see edit.ts).
++      //
++      // The runner reads `terminate` as "this tool batch intentionally ended the
++      // turn": resolveSettledToolBatchEvidence sets intentionalTermination from it
++      // (embedded-agent-runner/run/incomplete-turn-recovery.ts) and the runner then
++      // skips its continuation attempt entirely. But a patch the normalizer
++      // (normalizeUpdateComparison folds CRLF and a missing trailing newline) reads
++      // as unchanged says nothing about whether the TASK is finished — it only means
++      // this particular patch produced no content delta. Ending the turn there costs
++      // the model its only chance to say what happened, and the user sees an empty
++      // reply instead of an answer. Report the no-op and let the model pick another
++      // route; re-patch churn is covered independently by the tool loop detector.
+       return {
+         content: [{ type: "text", text: result.text }],
+         details: { summary: result.summary },
+-        ...(result.noOp ? { terminate: true } : {}),
+       };
+     },
+   };

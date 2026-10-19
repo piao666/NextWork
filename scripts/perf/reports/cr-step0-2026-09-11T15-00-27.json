@@ -1,0 +1,126 @@
+{
+  "ts": "2026-09-11T15-00-27",
+  "port": 47880,
+  "model": "deepseek-v4-flash-0731",
+  "ttftStats": {
+    "n": 20,
+    "min": 908,
+    "p50": 1398,
+    "p90": 1722,
+    "max": 2127,
+    "mean": 1377
+  },
+  "classifyCases": [
+    {
+      "name": "打招呼",
+      "latencyMs": 1618,
+      "ok": true,
+      "parsed": {
+        "complexity": "simple",
+        "category": "chitchat"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们需要判断当前请求“你好”属于哪一类。这是一个简单的问候，属于闲聊。复杂度为简单。\n\n输出JSON。{\"category\": \"chitchat\", \"complexity\": \"simple\"}"
+    },
+    {
+      "name": "简单事实",
+      "latencyMs": 1788,
+      "ok": true,
+      "parsed": {
+        "complexity": "medium",
+        "category": "qa:knowledge"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们需要理解用户的问题。用户问的是“JavaScript 的闭包是什么？”这是一个知识问答，关于编程概念。类别应该是 qa:knowledge。复杂度：这个问题需要解释一个概念，但不算特别复杂。在 complexity 分级里，simple 是“一句话可答/无深度”，medium 是“需组织知识但不复杂”，complex 是“涉及代码/多步/技术深度”，reasoning 是“需逐步推理/权衡/证"
+    },
+    {
+      "name": "反低估-润色",
+      "latencyMs": 1318,
+      "ok": true,
+      "parsed": {
+        "complexity": "medium",
+        "category": "writing:draft"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们只需要对当前请求分类。当前请求是润色产品文案。属于写作:draft。内容简单，但润色动作涉及处理短文案，不是简单一句话任务？文案很短，但需要组织语言。复杂度可能medium？规则说翻译、总结、润色取决于内容复杂度。这段文案很简单，几秒钟可完成，但也不是真正无组织。按照提醒，不能只看动作，内容很简单，所以可能simple？但润色本身需要改写。我倾向medium？再读规则：\"simple 只用于真"
+    },
+    {
+      "name": "反低估-翻译",
+      "latencyMs": 1159,
+      "ok": true,
+      "parsed": {
+        "complexity": "medium",
+        "category": "translation"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们需要分类这条用户消息。当前请求是翻译一段技术文档。类别是翻译。复杂度：翻译一段技术文档，内容涉及技术概念（网关序列化请求、事件循环、令牌桶限流），需要组织语言，但不算特别复杂。根据提示，翻译技术文档应该判medium或更高。这里内容中等，没有特别长的篇幅，但包含专业术语。所以medium。输出JSON。{\"category\": \"translation\", \"complexity\": \"med"
+    },
+    {
+      "name": "代码重构",
+      "latencyMs": 1558,
+      "ok": true,
+      "parsed": {
+        "complexity": "complex",
+        "category": "code:generation"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们只需要一条当前消息，没有历史。当前请求是中文：\"帮我重构这段代码，现在耦合太重了，改一处崩三处\"。需要分类和复杂度。这是代码重构，属于代码生成还是调试？重构代码是修改代码结构，通常视为代码生成（rewrite）。也可能是调试？但更偏向代码生成/重构。category: code:generation。复杂度：涉及代码重构，技术深度高，属于complex。所以输出。{\"category\": \"c"
+    },
+    {
+      "name": "并发排查",
+      "latencyMs": 1500,
+      "ok": true,
+      "parsed": {
+        "complexity": "complex",
+        "category": "code:debugging"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们只需要输出 JSON 分类结果。当前请求是 \"这个 bug 为什么只在并发的时候出现？帮我排查一下思路\"。这属于代码调试，复杂度应该是 complex 或 reasoning。调试并发 bug 需要多步推理，复杂。选择 category: code:debugging，complexity: complex 或 reasoning。通常调试分析需要推理，但这里问思路，是分析权衡。不过类别是代码"
+    },
+    {
+      "name": "写周报",
+      "latencyMs": 1156,
+      "ok": true,
+      "parsed": null,
+      "complexityOk": false,
+      "categoryOk": null,
+      "raw": "我们需要理解任务。用户消息是：\"帮我写个周报，把这几个项目的进展汇总一下\"\n\n我们有两类输入：历史提问和当前请求。但这里没有历史提问，只有当前请求。所以我们要对当前请求分类。\n\n当前请求：帮我写个周报，把这几个项目的进展汇总一下。这是要写周报，汇总项目进展。这应该属于写作？还是摘要？周报是一种写作任务，需要汇总多个项目进展。但这里没有具体内容，只是请求写周报。可能属于 writing:draft，"
+    },
+    {
+      "name": "方案权衡",
+      "latencyMs": 1410,
+      "ok": true,
+      "parsed": {
+        "complexity": "reasoning",
+        "category": "reasoning:analysis"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们只需要对当前请求分类。当前请求是\" A 方案性能好但成本高，B 方案便宜但扩展性差，我们该怎么选？\" 这是一个分析权衡的问题，属于 reasoning:analysis，复杂度为 reasoning（需要权衡）。输出 JSON。{\"category\": \"reasoning:analysis\", \"complexity\": \"reasoning\"}"
+    },
+    {
+      "name": "纯指代（历史延续）",
+      "latencyMs": 1476,
+      "ok": true,
+      "parsed": null,
+      "complexityOk": false,
+      "categoryOk": null,
+      "raw": "我们需要去理解用户的当前请求“那这个方案呢”并基于给出的历史问题进行分类。历史记录中有：\n\n1. 我们缓存层想换成分布式缓存\n2. redis 和 memcached 怎么选\n\n当前请求：“那这个方案呢”\n\n这是第2个问题之后的后续？可能“那这个方案呢”是指某种方案。这看起来像用户之前讨论了某种方案，也许在第2个问题中问redis和memcached的选择，现在“那这个方案呢”可能是在问“这个方案"
+    },
+    {
+      "name": "总结上文",
+      "latencyMs": 1067,
+      "ok": true,
+      "parsed": null,
+      "complexityOk": false,
+      "categoryOk": null,
+      "raw": "我们需要知道“上面聊的内容”具体是什么。用户上传的对话历史似乎没有提供之前的内容，只有当前请求“总结一下上面聊的内容”。在上下文中，没有历史提问。这意味着我们只能根据当前请求本身来分类。但“总结一下上面聊的内容”要求总结之前的对话，这属于摘要任务。由于没有具体内容，复杂度应该根据“总结”这个行为本身？但规则说“不要被动作的简单程度迷惑，要看被处理内容的复杂度”。这里没有内容，所以无法判断内容复杂度"
+    }
+  ]
+}

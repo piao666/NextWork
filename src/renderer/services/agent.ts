@@ -1,0 +1,456 @@
+import {
+  AgentId,
+  type AgentLegacyIdentityCleanupResult,
+  AgentLegacyIdentityCleanupStatus,
+} from '@shared/agent';
+import { DefaultAgentAvatarIcon } from '@shared/agent/avatar';
+
+import { store } from '../store';
+import {
+  addAgent,
+  removeAgent,
+  setAgents,
+  setCurrentAgentId,
+  setLoading,
+  updateAgent as updateAgentAction,
+} from '../store/slices/agentSlice';
+import {
+  clearCurrentSession,
+  clearDraftAttachments,
+  clearDraftSelectedTextSnippets,
+  setDraftKitIds,
+  setDraftPrompt,
+  setDraftSkillIds,
+} from '../store/slices/coworkSlice';
+import { clearAgentSelectedModel } from '../store/slices/modelSlice';
+import { clearActiveSkills, setActiveSkillIds } from '../store/slices/skillSlice';
+import type { Agent, PresetAgent } from '../types/agent';
+import { sanitizeBrandText, sanitizeQuickCommands } from '../utils/brandText';
+
+const toAgentSummary = (agent: Agent) => {
+  const skillIds = agent.skillIds ?? [];
+  return {
+    id: agent.id,
+    name: sanitizeBrandText(agent.name),
+    description: sanitizeBrandText(agent.description),
+    usageExample: sanitizeBrandText(agent.usageExample),
+    systemPrompt: sanitizeBrandText(agent.systemPrompt),
+    identity: sanitizeBrandText(agent.identity),
+    icon: agent.icon,
+    model: agent.model ?? '',
+    workingDirectory: agent.workingDirectory ?? '',
+    enabled: agent.enabled,
+    pinned: agent.pinned ?? false,
+    pinOrder: agent.pinOrder ?? null,
+    sortOrder: agent.sortOrder ?? null,
+    isDefault: agent.isDefault,
+    source: agent.source,
+    presetId: agent.presetId,
+    skillIds,
+    subagentAllowAgentIds: agent.subagentAllowAgentIds ?? [],
+    dialogMainTitle: agent.id === AgentId.Main
+      ? sanitizeBrandText(agent.dialogMainTitle)
+      : sanitizeBrandText(agent.dialogMainTitle || agent.name),
+    dialogSubTitle: agent.id === AgentId.Main
+      ? sanitizeBrandText(agent.dialogSubTitle)
+      : sanitizeBrandText(agent.dialogSubTitle),
+    quickCommands: sanitizeQuickCommands(agent.quickCommands),
+    lastUsedAt: agent.lastUsedAt,
+    sidebarReadAt: agent.sidebarReadAt ?? null,
+    agentsViewReadAt: agent.agentsViewReadAt ?? null,
+    createdAt: agent.createdAt,
+    updatedAt: agent.updatedAt,
+    marketUpdateTime: agent.marketUpdateTime,
+    marketContentUpdateTime: agent.marketContentUpdateTime,
+  };
+};
+
+type AgentSummary = ReturnType<typeof toAgentSummary>;
+
+const getMarketEmployeeId = (presetId?: string): number | null => {
+  const match = /^market-(\d+)$/.exec(presetId?.trim() ?? '');
+  if (!match) return null;
+  return Number(match[1]);
+};
+
+const shouldRepairMarketAvatar = (agent: AgentSummary): boolean => {
+  return getMarketEmployeeId(agent.presetId) !== null
+    && (!agent.icon?.trim() || agent.icon === DefaultAgentAvatarIcon);
+};
+
+const canRefreshMarketAvatar = (): boolean => {
+  const { auth, login } = store.getState();
+  return !auth.isLoading && (auth.isLoggedIn || login.isLoggedIn);
+};
+
+const syncActiveSkillsForCurrentAgent = (agentId: string, skillIds: string[]): void => {
+  if (store.getState().agent.currentAgentId !== agentId) {
+    return;
+  }
+
+  if (skillIds.length > 0) {
+    store.dispatch(setActiveSkillIds(skillIds));
+  } else {
+    store.dispatch(clearActiveSkills());
+  }
+};
+
+interface SwitchAgentOptions {
+  targetSessionId?: string;
+}
+
+class AgentService {
+  private isRepairingMarketAvatars = false;
+  private refreshingMarketAvatarAgentIds = new Set<string>();
+
+  private sanitizeAgentRequest<T extends {
+    name?: string;
+    description?: string;
+    usageExample?: string;
+    systemPrompt?: string;
+    identity?: string;
+    dialogMainTitle?: string;
+    dialogSubTitle?: string;
+    quickCommands?: Array<{ title: string; prompt: string; isDefault?: boolean }>;
+  }>(request: T): T {
+    return {
+      ...request,
+      ...(request.name !== undefined ? { name: sanitizeBrandText(request.name) } : {}),
+      ...(request.description !== undefined ? { description: sanitizeBrandText(request.description) } : {}),
+      ...(request.usageExample !== undefined ? { usageExample: sanitizeBrandText(request.usageExample) } : {}),
+      ...(request.systemPrompt !== undefined ? { systemPrompt: sanitizeBrandText(request.systemPrompt) } : {}),
+      ...(request.identity !== undefined ? { identity: sanitizeBrandText(request.identity) } : {}),
+      ...(request.dialogMainTitle !== undefined ? { dialogMainTitle: sanitizeBrandText(request.dialogMainTitle) } : {}),
+      ...(request.dialogSubTitle !== undefined ? { dialogSubTitle: sanitizeBrandText(request.dialogSubTitle) } : {}),
+      ...(request.quickCommands !== undefined ? { quickCommands: sanitizeQuickCommands(request.quickCommands) } : {}),
+    };
+  }
+
+  async loadAgents(): Promise<void> {
+    store.dispatch(setLoading(true));
+    try {
+      const agents = await window.electron?.agents?.list();
+      if (agents) {
+        const mappedAgents = agents.map(toAgentSummary);
+        store.dispatch(setAgents(mappedAgents));
+        void this.repairMarketAgentAvatars(mappedAgents);
+      }
+    } catch (error) {
+      console.error('Failed to load agents:', error);
+    } finally {
+      store.dispatch(setLoading(false));
+    }
+  }
+
+  private async repairMarketAgentAvatars(agents: AgentSummary[]): Promise<void> {
+    if (this.isRepairingMarketAvatars || !canRefreshMarketAvatar()) return;
+
+    const agentsToRepair = agents.filter(shouldRepairMarketAvatar);
+    if (agentsToRepair.length === 0) return;
+
+    this.isRepairingMarketAvatars = true;
+    try {
+      const { employeesService } = await import('./employees');
+      const cascadeNodes = await employeesService.fetchEmployeeCascade();
+      const employeesById = new Map(
+        employeesService.flattenCascadeEmployees(cascadeNodes).map(employee => [employee.id, employee]),
+      );
+
+      let repairedCount = 0;
+      for (const agent of agentsToRepair) {
+        const employeeId = getMarketEmployeeId(agent.presetId);
+        if (employeeId === null) continue;
+
+        const avatar = employeesById.get(employeeId)?.avatar?.trim();
+        if (!avatar) continue;
+
+        const updated = await window.electron?.agents?.update(agent.id, { icon: avatar });
+        if (updated) {
+          store.dispatch(updateAgentAction({
+            id: updated.id,
+            updates: toAgentSummary(updated),
+          }));
+          repairedCount += 1;
+        }
+      }
+
+      if (repairedCount > 0) {
+        console.log(`[AgentService] repaired ${repairedCount} market agent avatar(s)`);
+      }
+    } catch (error) {
+      console.warn('[AgentService] failed to repair market agent avatars:', error);
+    } finally {
+      this.isRepairingMarketAvatars = false;
+    }
+  }
+
+  async refreshMarketAgentAvatar(agentId: string): Promise<boolean> {
+    if (!canRefreshMarketAvatar()) {
+      return false;
+    }
+
+    const agent = store.getState().agent.agents.find(item => item.id === agentId);
+    const employeeId = agent ? getMarketEmployeeId(agent.presetId) : null;
+    if (employeeId === null || this.refreshingMarketAvatarAgentIds.has(agentId)) {
+      return false;
+    }
+
+    this.refreshingMarketAvatarAgentIds.add(agentId);
+    try {
+      const { employeesService } = await import('./employees');
+      const cascadeNodes = await employeesService.fetchEmployeeCascade();
+      const avatar = employeesService
+        .flattenCascadeEmployees(cascadeNodes)
+        .find(employee => employee.id === employeeId)
+        ?.avatar
+        ?.trim();
+      if (!avatar) return false;
+
+      const updated = await window.electron?.agents?.update(agentId, { icon: avatar });
+      if (!updated) return false;
+
+      store.dispatch(updateAgentAction({
+        id: updated.id,
+        updates: toAgentSummary(updated),
+      }));
+      console.log(`[AgentService] refreshed market avatar for agent ${agentId}`);
+      return true;
+    } catch (error) {
+      console.warn('[AgentService] failed to refresh market agent avatar:', error);
+      return false;
+    } finally {
+      this.refreshingMarketAvatarAgentIds.delete(agentId);
+    }
+  }
+
+  async createAgent(request: {
+    name: string;
+    description?: string;
+    usageExample?: string;
+    systemPrompt?: string;
+    identity?: string;
+    model?: string;
+    workingDirectory?: string;
+    icon?: string;
+    skillIds?: string[];
+    subagentAllowAgentIds?: string[];
+    dialogMainTitle?: string;
+    dialogSubTitle?: string;
+    quickCommands?: Array<{ title: string; prompt: string; isDefault?: boolean }>;
+    presetId?: string;
+    marketUpdateTime?: string;
+    marketContentUpdateTime?: string;
+  }): Promise<Agent | null> {
+    try {
+      const agent = await window.electron?.agents?.create(this.sanitizeAgentRequest(request));
+      if (agent) {
+        store.dispatch(addAgent(toAgentSummary(agent)));
+        return agent;
+      }
+      return null;
+    } catch (error) {
+      console.error('Failed to create agent:', error);
+      return null;
+    }
+  }
+
+  async updateAgent(id: string, updates: {
+    name?: string;
+    description?: string;
+    usageExample?: string;
+    systemPrompt?: string;
+    identity?: string;
+    model?: string;
+    workingDirectory?: string;
+    icon?: string;
+    skillIds?: string[];
+    subagentAllowAgentIds?: string[];
+    enabled?: boolean;
+    pinned?: boolean;
+    dialogMainTitle?: string;
+    dialogSubTitle?: string;
+    quickCommands?: Array<{ title: string; prompt: string; isDefault?: boolean }>;
+    marketUpdateTime?: string;
+    marketContentUpdateTime?: string;
+    sortOrder?: number | null;
+  }): Promise<Agent | null> {
+    try {
+      const agent = await window.electron?.agents?.update(id, this.sanitizeAgentRequest(updates));
+      if (agent) {
+        const skillIds = agent.skillIds ?? [];
+        store.dispatch(updateAgentAction({
+          id: agent.id,
+          updates: toAgentSummary(agent),
+        }));
+        // Only sync active skills when skillIds were explicitly updated,
+        // to avoid clearing user's temporary skill selection on unrelated
+        // updates (e.g. model change).
+        if ('skillIds' in updates) {
+          syncActiveSkillsForCurrentAgent(agent.id, skillIds);
+        }
+        return agent;
+      }
+      return null;
+    } catch (error) {
+      console.error('Failed to update agent:', error);
+      return null;
+    }
+  }
+
+  async reorderAgents(agentIds: string[]): Promise<boolean> {
+    try {
+      const agents = await window.electron?.agents?.reorder(agentIds);
+      if (!agents) return false;
+      const mappedAgents = agents.map(toAgentSummary);
+      store.dispatch(setAgents(mappedAgents));
+      return true;
+    } catch (error) {
+      console.error('Failed to reorder agents:', error);
+      return false;
+    }
+  }
+
+  async cleanupLegacyIdentityBlock(id: string): Promise<AgentLegacyIdentityCleanupResult> {
+    try {
+      const api = window.electron?.agents?.cleanupLegacyIdentityBlock;
+      if (!api) {
+        return {
+          status: AgentLegacyIdentityCleanupStatus.Failed,
+          error: 'Agent legacy identity cleanup API is unavailable',
+        };
+      }
+      return await api(id);
+    } catch (error) {
+      console.warn('Failed to clean legacy agent identity block:', error);
+      return {
+        status: AgentLegacyIdentityCleanupStatus.Failed,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  async deleteAgent(id: string): Promise<boolean> {
+    try {
+      const wasCurrentAgent = store.getState().agent.currentAgentId === id;
+      const deleted = await window.electron?.agents?.delete(id);
+      if (!deleted) {
+        return false;
+      }
+      store.dispatch(removeAgent(id));
+      store.dispatch(clearAgentSelectedModel(id));
+      if (wasCurrentAgent) {
+        this.switchAgent(AgentId.Main);
+        const { coworkService } = await import('./cowork');
+        coworkService.loadSessions(AgentId.Main);
+      }
+      return true;
+    } catch (error) {
+      console.error('Failed to delete agent:', error);
+      return false;
+    }
+  }
+
+  async getPresets(): Promise<PresetAgent[]> {
+    try {
+      const presets = await window.electron?.agents?.presets();
+      return presets ?? [];
+    } catch (error) {
+      console.error('Failed to get presets:', error);
+      return [];
+    }
+  }
+
+  async getPresetTemplates(): Promise<PresetAgent[]> {
+    try {
+      const presets = await window.electron?.agents?.presetTemplates();
+      return presets ?? [];
+    } catch (error) {
+      console.error('Failed to get preset agent templates:', error);
+      return [];
+    }
+  }
+
+  async addPreset(presetId: string): Promise<Agent | null> {
+    try {
+      const agent = await window.electron?.agents?.addPreset(presetId);
+      if (agent) {
+        store.dispatch(addAgent(toAgentSummary(agent)));
+        return agent;
+      }
+      return null;
+    } catch (error) {
+      console.error('Failed to add preset agent:', error);
+      return null;
+    }
+  }
+
+  switchAgent(agentId: string, options: SwitchAgentOptions = {}): void {
+    // 切换前先清空当前 session 的草稿，防止组件卸载重挂载后恢复旧内容
+    const currentSessionId = store.getState().cowork.currentSessionId;
+    if (currentSessionId) {
+      store.dispatch(setDraftPrompt({ sessionId: currentSessionId, draft: '' }));
+      store.dispatch(clearDraftAttachments(currentSessionId));
+      store.dispatch(clearDraftSelectedTextSnippets(currentSessionId));
+    }
+    // 同时清空 home 草稿，防止中间状态恢复
+    store.dispatch(setDraftPrompt({ sessionId: '__home__', draft: '' }));
+    store.dispatch(clearDraftAttachments('__home__'));
+    store.dispatch(clearDraftSelectedTextSnippets('__home__'));
+    store.dispatch(setDraftKitIds({ draftKey: '__home__', kitIds: [] }));
+    store.dispatch(setDraftSkillIds({ draftKey: '__home__', skillIds: [] }));
+
+    store.dispatch(setCurrentAgentId(agentId));
+    store.dispatch(clearCurrentSession(options.targetSessionId
+      ? { sessionNavigationTargetId: options.targetSessionId }
+      : undefined));
+    const agent = store.getState().agent.agents.find((a) => a.id === agentId);
+    console.log('[SkillSync] switchAgent', {
+      agentId,
+      agentName: agent?.name,
+      agentSkillIds: agent?.skillIds ?? null,
+      restoring: Boolean(agent?.skillIds?.length),
+    });
+    if (agent?.skillIds?.length) {
+      store.dispatch(setActiveSkillIds(agent.skillIds));
+    } else {
+      store.dispatch(clearActiveSkills());
+    }
+  }
+
+  async markAgentAsUsed(agentId: string): Promise<void> {
+    if (agentId === AgentId.Main) return;
+    const now = Date.now();
+    store.dispatch(updateAgentAction({
+      id: agentId,
+      updates: { lastUsedAt: now },
+    }));
+    try {
+      const marked = await window.electron?.agents?.markAsUsed(agentId);
+      if (!marked) {
+        console.warn('Agent markAsUsed IPC did not persist the update:', agentId);
+      }
+    } catch (error) {
+      console.error('Failed to mark agent as used:', error);
+    }
+  }
+
+  /** 标记数字员工已读（任一入口点击即整体已读：同步清除 sidebar / agentsView 两处红点，不影响 lastUsedAt 排序） */
+  async markAgentReadAtEntry(agentId: string, entry: 'sidebar' | 'agentsView'): Promise<void> {
+    if (agentId === AgentId.Main) return;
+    const now = Date.now();
+    store.dispatch(updateAgentAction({
+      id: agentId,
+      updates: { sidebarReadAt: now, agentsViewReadAt: now },
+    }));
+    try {
+      const marked = await window.electron?.agents?.markReadAtEntry(agentId, entry);
+      if (!marked) {
+        console.warn('Agent markReadAtEntry IPC did not persist the update:', agentId, entry);
+      }
+    } catch (error) {
+      console.error('Failed to mark agent read at entry:', error);
+    }
+  }
+}
+
+export const agentService = new AgentService();

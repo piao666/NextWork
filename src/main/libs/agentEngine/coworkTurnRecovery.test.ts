@@ -1,0 +1,404 @@
+import { afterEach, beforeEach, describe, expect, test } from 'vitest';
+
+import {
+  buildTurnRecoveryPrompt,
+  classifyTurnRetryFailure,
+  isTurnRecoveryEnabled,
+  resolveTurnRecoveryDelayMs,
+  resolveTurnRecoveryMaxSteps,
+  resolveTurnRetryBackoffMs,
+  resolveTurnRetryMaxAttemptsPerModel,
+  resolveTurnRetryDelayMs,
+  resolveTurnRetryPlan,
+} from './coworkTurnRecovery';
+
+/**
+ * auto 报错重试预算（2026-10-14 用户口径：「auto 模式，如果 fallback，任何报错
+ * 尝试三次，自动切换其他模型」「非 auto 模式不要重试」）。
+ *
+ * 本文件锁三件事：① 两个 env 开关与三个预算常量；② 失败归类（账号类停 / 模型类
+ * 直接换 / 其余重试）；③ 决策矩阵「先重试 3 次、用尽再换模型」的顺序与边界。
+ */
+describe('开关与预算常量', () => {
+  const originalEnv = process.env;
+
+  beforeEach(() => {
+    process.env = { ...originalEnv };
+  });
+  afterEach(() => {
+    process.env = originalEnv;
+  });
+
+  test('默认开；COWORK_TURN_RECOVERY=0 一键回退', () => {
+    delete process.env.COWORK_TURN_RECOVERY;
+    expect(isTurnRecoveryEnabled()).toBe(true);
+    process.env.COWORK_TURN_RECOVERY = '0';
+    expect(isTurnRecoveryEnabled()).toBe(false);
+  });
+
+  test('会话级总步数默认 6；env 数值覆盖；非数值回默认', () => {
+    delete process.env.COWORK_TURN_RECOVERY_MAX_STEPS;
+    expect(resolveTurnRecoveryMaxSteps()).toBe(6);
+    process.env.COWORK_TURN_RECOVERY_MAX_STEPS = '9';
+    expect(resolveTurnRecoveryMaxSteps()).toBe(9);
+    process.env.COWORK_TURN_RECOVERY_MAX_STEPS = 'abc';
+    expect(resolveTurnRecoveryMaxSteps()).toBe(6);
+    process.env.COWORK_TURN_RECOVERY_MAX_STEPS = '-1';
+    expect(resolveTurnRecoveryMaxSteps()).toBe(6);
+    process.env.COWORK_TURN_RECOVERY_MAX_STEPS = '0';
+    expect(resolveTurnRecoveryMaxSteps()).toBe(0);
+  });
+
+  test('每模型重试上限默认 3（需求原话的「三次」）；env 数值覆盖', () => {
+    delete process.env.COWORK_TURN_RETRY_MAX_ATTEMPTS_PER_MODEL;
+    expect(resolveTurnRetryMaxAttemptsPerModel()).toBe(3);
+    process.env.COWORK_TURN_RETRY_MAX_ATTEMPTS_PER_MODEL = '1';
+    expect(resolveTurnRetryMaxAttemptsPerModel()).toBe(1);
+    process.env.COWORK_TURN_RETRY_MAX_ATTEMPTS_PER_MODEL = 'abc';
+    expect(resolveTurnRetryMaxAttemptsPerModel()).toBe(3);
+  });
+
+  test('普通报错退避：1s / 2s / 4s，封顶 30s；env 覆盖基数', () => {
+    delete process.env.COWORK_TURN_RETRY_BACKOFF_MS;
+    expect(resolveTurnRetryBackoffMs(1)).toBe(1_000);
+    expect(resolveTurnRetryBackoffMs(2)).toBe(2_000);
+    expect(resolveTurnRetryBackoffMs(3)).toBe(4_000);
+    expect(resolveTurnRetryBackoffMs(99)).toBe(30_000);
+    process.env.COWORK_TURN_RETRY_BACKOFF_MS = '500';
+    expect(resolveTurnRetryBackoffMs(1)).toBe(500);
+    expect(resolveTurnRetryBackoffMs(2)).toBe(1_000);
+    process.env.COWORK_TURN_RETRY_BACKOFF_MS = 'abc';
+    expect(resolveTurnRetryBackoffMs(1)).toBe(1_000);
+  });
+});
+
+/**
+ * 2026-10-09 反馈包 01a9b4bb：模型跑完 9 次工具调用、只差收尾时撞上 TPM 限流，
+ * 零延迟地立刻同模型重驱 —— 分钟窗口还没过去，必然撞回同一堵墙。限流轮改成等窗口
+ * 再重驱（2026-10-14 起这条等待终于排到了正确的位置：先等窗口重试，用尽才换模型）。
+ */
+describe('resolveTurnRecoveryDelayMs 限流等待', () => {
+  const originalEnv = process.env;
+  const TPM = '⚠️ ⚠️ ⚠️ TPM (Tokens Per Minute) limit is exceeded for model: deepseek-v4.1-flash';
+
+  beforeEach(() => {
+    process.env = { ...originalEnv };
+  });
+  afterEach(() => {
+    process.env = originalEnv;
+  });
+
+  test('限流 → 等窗口：默认 60s 起、随重试次数递增、封顶 5 分钟', () => {
+    delete process.env.COWORK_TURN_RECOVERY_RATE_LIMIT_DELAY_MS;
+    expect(resolveTurnRecoveryDelayMs({ errorMessage: TPM }, 1)).toBe(60_000);
+    expect(resolveTurnRecoveryDelayMs({ errorMessage: TPM }, 2)).toBe(120_000);
+    expect(resolveTurnRecoveryDelayMs({ errorMessage: TPM }, 99)).toBe(300_000);
+  });
+
+  test('非限流 → 0（限流专用；普通报错走 resolveTurnRetryBackoffMs）', () => {
+    delete process.env.COWORK_TURN_RECOVERY_RATE_LIMIT_DELAY_MS;
+    expect(resolveTurnRecoveryDelayMs({ errorMessage: 'LLM request failed.' })).toBe(0);
+    expect(resolveTurnRecoveryDelayMs({ stopReason: 'error' })).toBe(0);
+    // 欠费不是限流：等多久都没用，不能拿它当限流去等。
+    expect(resolveTurnRecoveryDelayMs({ errorMessage: '余额不足' })).toBe(0);
+  });
+
+  test('用户主动停止 → 0（防御，调用方本来就被 userAborted 挡住）', () => {
+    expect(resolveTurnRecoveryDelayMs({ errorMessage: TPM, userAborted: true })).toBe(0);
+  });
+
+  // 结构化限流（2026-10-14 补）：有些限流的错误文本是一句通用兜底，判据只在
+  // chat 载荷的 failoverReason / providerRuntimeFailureKind 里 —— 只看文本会退化成
+  // 秒级退避，等于在分钟窗口里白等一次重试。
+  test('结构化限流：failoverReason / providerRuntimeFailureKind=rate_limit 也等窗口', () => {
+    expect(resolveTurnRecoveryDelayMs({ failoverReason: 'rate_limit' }, 1)).toBe(60_000);
+    expect(resolveTurnRecoveryDelayMs({ providerRuntimeFailureKind: 'rate_limit' }, 2)).toBe(120_000);
+    expect(resolveTurnRetryDelayMs({ failoverReason: 'rate_limit' }, 1)).toBe(60_000);
+    // 结构化字段不是限流时仍是秒级退避，别把别的失败也拖成 60s。
+    expect(resolveTurnRecoveryDelayMs({ failoverReason: 'server_error' }, 1)).toBe(0);
+    expect(resolveTurnRetryDelayMs({ failoverReason: 'server_error' }, 1)).toBe(1_000);
+  });
+
+  test('env 覆盖基数；非数值 / 非正数回落默认', () => {
+    process.env.COWORK_TURN_RECOVERY_RATE_LIMIT_DELAY_MS = '5000';
+    expect(resolveTurnRecoveryDelayMs({ errorMessage: TPM }, 1)).toBe(5000);
+    expect(resolveTurnRecoveryDelayMs({ errorMessage: TPM }, 3)).toBe(15_000);
+    process.env.COWORK_TURN_RECOVERY_RATE_LIMIT_DELAY_MS = 'abc';
+    expect(resolveTurnRecoveryDelayMs({ errorMessage: TPM }, 1)).toBe(60_000);
+    process.env.COWORK_TURN_RECOVERY_RATE_LIMIT_DELAY_MS = '0';
+    expect(resolveTurnRecoveryDelayMs({ errorMessage: TPM }, 1)).toBe(60_000);
+  });
+});
+
+describe('classifyTurnRetryFailure 失败归类', () => {
+  test('月饼案例形态："LLM request failed." → retryable（范围大的那一类）', () => {
+    expect(classifyTurnRetryFailure({ errorMessage: 'LLM request failed.' })).toBe('retryable');
+    expect(classifyTurnRetryFailure({
+      errorMessage: 'Provider error: LLM request failed. (turn 3)',
+    })).toBe('retryable');
+  });
+
+  test('429 / 5xx / 未知文本 → retryable（G3：不再只认两种形态）', () => {
+    expect(classifyTurnRetryFailure({
+      errorMessage: '429 Too Many Requests: rate limit exceeded',
+    })).toBe('retryable');
+    expect(classifyTurnRetryFailure({ errorMessage: '502 Bad Gateway' })).toBe('retryable');
+    expect(classifyTurnRetryFailure({ errorMessage: 'some random failure' })).toBe('retryable');
+  });
+
+  test('stopReason=error → retryable（无错误文本时的兜底形态）', () => {
+    expect(classifyTurnRetryFailure({ stopReason: 'error' })).toBe('retryable');
+    expect(classifyTurnRetryFailure({ errorMessage: '', stopReason: 'error' })).toBe('retryable');
+  });
+
+  test('用户主动停止 → null', () => {
+    expect(classifyTurnRetryFailure({
+      errorMessage: 'LLM request failed.',
+      userAborted: true,
+    })).toBeNull();
+    expect(classifyTurnRetryFailure({ stopReason: 'error', userAborted: true })).toBeNull();
+  });
+
+  test('配额/登录/鉴权/欠费类 → account（重试与换模型都无意义）', () => {
+    expect(classifyTurnRetryFailure({ errorMessage: 'Quota exceeded for this account' })).toBe('account');
+    expect(classifyTurnRetryFailure({ errorMessage: 'billing: insufficient balance' })).toBe('account');
+    expect(classifyTurnRetryFailure({ errorMessage: '401 Unauthorized' })).toBe('account');
+    expect(classifyTurnRetryFailure({ errorMessage: '账号配额不足' })).toBe('account');
+    expect(classifyTurnRetryFailure({ errorMessage: '请先登录' })).toBe('account');
+  });
+
+  // 「这个账号拿不到这个模型」（上游下架时出现）：重试必然同败，但换一个还在清单里
+  // 的模型必解 —— 所以是「直接换」而不是「停」（D8 拆分）。
+  test('模型不可用 → switch-now（直接换模型）', () => {
+    expect(classifyTurnRetryFailure({
+      errorMessage: 'model not allowed: 企业AI工作台/qwen3.6-flash',
+      stopReason: 'error',
+    })).toBe('switch-now');
+    expect(classifyTurnRetryFailure({
+      errorMessage: 'Unknown model: lobsterai-server/deepseek-v4.1-flash. Found '
+        + 'agents.defaults.models["lobsterai-server/deepseek-v4.1-flash"], but no matching '
+        + 'models.providers["lobsterai-server"].models[] entry.',
+      stopReason: 'error',
+    })).toBe('switch-now');
+  });
+
+  /**
+   * 结构化判据（2026-10-14 补）。引擎在 chat 载荷里直接给的字段，比文本可靠 ——
+   * 改看文本时**不能把这一路丢了**，否则 `providerRuntimeFailureKind=empty_response`
+   * 这类没有可读错误文本的形态会掉进「不盲重试」的 null，白白丢掉换模型的机会。
+   * 判据表与 coworkAutoFailover.ts 的「换模型必解」组一一对应。
+   */
+  test('结构化判据：failoverReason=server_error / overloaded → switch-now', () => {
+    expect(classifyTurnRetryFailure({
+      errorMessage: 'upstream exploded',
+      failoverReason: 'server_error',
+    })).toBe('switch-now');
+    expect(classifyTurnRetryFailure({
+      errorMessage: 'upstream exploded',
+      failoverReason: 'overloaded',
+    })).toBe('switch-now');
+  });
+
+  test('结构化判据：providerRuntimeFailureKind=empty_response / upstream_html → switch-now', () => {
+    expect(classifyTurnRetryFailure({
+      providerRuntimeFailureKind: 'empty_response',
+    })).toBe('switch-now');
+    expect(classifyTurnRetryFailure({
+      errorMessage: 'Unexpected token < in JSON',
+      providerRuntimeFailureKind: 'upstream_html',
+    })).toBe('switch-now');
+  });
+
+  test('结构化判据：lobsterai-server + 403（后端下线该模型）→ switch-now', () => {
+    expect(classifyTurnRetryFailure({
+      errorMessage: '403 Forbidden',
+      provider: 'lobsterai-server',
+      httpCode: '403',
+    })).toBe('switch-now');
+    // 别的 provider 的 403 ≠ 模型被拿走（可能是账号权限），仍走重试。
+    expect(classifyTurnRetryFailure({
+      errorMessage: '403 Forbidden',
+      provider: 'somewhere-else',
+      httpCode: '403',
+    })).toBe('retryable');
+    // 同 provider 的非 403 也不在此列。
+    expect(classifyTurnRetryFailure({
+      errorMessage: '500 Internal Server Error',
+      provider: 'lobsterai-server',
+      httpCode: '500',
+    })).toBe('retryable');
+  });
+
+  // 限流刻意**不进**「换模型必解」组：TPM 是按模型的分钟窗口，等窗口往往比换模型
+  // 更快见效（2026-10-09 反馈包 01a9b4bb）。
+  test('结构化判据：rate_limit 不算 switch-now，仍先重试', () => {
+    expect(classifyTurnRetryFailure({
+      errorMessage: 'TPM limit is exceeded',
+      failoverReason: 'rate_limit',
+    })).toBe('retryable');
+  });
+
+  // 归属纪律：账号类优先于结构化判据 —— 付费问题换模型也一样失败。
+  test('结构化判据也压不过账号类：server_error 文本 + 余额不足 → account', () => {
+    expect(classifyTurnRetryFailure({
+      errorMessage: 'billing: insufficient balance',
+      failoverReason: 'server_error',
+    })).toBe('account');
+  });
+
+  test('非 error 停止形态 / 完全无错误信息 → null（不盲重试）', () => {
+    expect(classifyTurnRetryFailure({ stopReason: 'length' })).toBeNull();
+    expect(classifyTurnRetryFailure({ stopReason: 'aborted' })).toBeNull();
+    expect(classifyTurnRetryFailure({})).toBeNull();
+  });
+});
+
+describe('resolveTurnRetryPlan 先重试、后换模型', () => {
+  const originalEnv = process.env;
+
+  beforeEach(() => {
+    process.env = { ...originalEnv };
+    delete process.env.COWORK_TURN_RECOVERY_MAX_STEPS;
+    delete process.env.COWORK_TURN_RETRY_MAX_ATTEMPTS_PER_MODEL;
+    delete process.env.COWORK_TURN_RETRY_BACKOFF_MS;
+    delete process.env.COWORK_TURN_RECOVERY_RATE_LIMIT_DELAY_MS;
+  });
+  afterEach(() => {
+    process.env = originalEnv;
+  });
+
+  test('第一次失败 → 同模型重试第 1 次，普通报错退避 1s', () => {
+    expect(resolveTurnRetryPlan({
+      failure: 'retryable',
+      errorMessage: 'LLM request failed.',
+      sameModelAttempts: 0,
+      totalStepsUsed: 0,
+    })).toEqual({ action: 'retry-same-model', attempt: 1, maxAttempts: 3, delayMs: 1_000 });
+  });
+
+  test('第二次 / 第三次 → 退避 2s / 4s，三次用完才换模型（顺序是需求的核心）', () => {
+    expect(resolveTurnRetryPlan({
+      failure: 'retryable',
+      errorMessage: 'LLM request failed.',
+      sameModelAttempts: 1,
+      totalStepsUsed: 1,
+    })).toEqual({ action: 'retry-same-model', attempt: 2, maxAttempts: 3, delayMs: 2_000 });
+    expect(resolveTurnRetryPlan({
+      failure: 'retryable',
+      errorMessage: 'LLM request failed.',
+      sameModelAttempts: 2,
+      totalStepsUsed: 2,
+    })).toEqual({ action: 'retry-same-model', attempt: 3, maxAttempts: 3, delayMs: 4_000 });
+    expect(resolveTurnRetryPlan({
+      failure: 'retryable',
+      errorMessage: 'LLM request failed.',
+      sameModelAttempts: 3,
+      totalStepsUsed: 3,
+    })).toEqual({ action: 'switch-model', reason: 'attempts-exhausted' });
+  });
+
+  test('限流 → 等分钟窗口（60s 起随次数递增），不是秒级退避', () => {
+    const TPM = '⚠️ ⚠️ ⚠️ TPM (Tokens Per Minute) limit is exceeded for model: deepseek-v4.1-flash';
+    expect(resolveTurnRetryPlan({
+      failure: 'retryable',
+      errorMessage: TPM,
+      sameModelAttempts: 0,
+      totalStepsUsed: 0,
+    })).toEqual({ action: 'retry-same-model', attempt: 1, maxAttempts: 3, delayMs: 60_000 });
+    expect(resolveTurnRetryPlan({
+      failure: 'retryable',
+      errorMessage: TPM,
+      sameModelAttempts: 1,
+      totalStepsUsed: 1,
+    })).toEqual({ action: 'retry-same-model', attempt: 2, maxAttempts: 3, delayMs: 120_000 });
+  });
+
+  test('账号类 → give-up(account)；不知形态 → give-up(not-eligible)', () => {
+    expect(resolveTurnRetryPlan({
+      failure: 'account',
+      errorMessage: '余额不足',
+      sameModelAttempts: 0,
+      totalStepsUsed: 0,
+    })).toEqual({ action: 'give-up', reason: 'account' });
+    expect(resolveTurnRetryPlan({
+      failure: null,
+      sameModelAttempts: 0,
+      totalStepsUsed: 0,
+    })).toEqual({ action: 'give-up', reason: 'not-eligible' });
+  });
+
+  test('模型类 → 不重试，直接换', () => {
+    expect(resolveTurnRetryPlan({
+      failure: 'switch-now',
+      errorMessage: 'model not allowed: x/y',
+      sameModelAttempts: 0,
+      totalStepsUsed: 0,
+    })).toEqual({ action: 'switch-model', reason: 'switch-now' });
+  });
+
+  test('空响应 → 不重试，直接换（D5）', () => {
+    expect(resolveTurnRetryPlan({
+      failure: 'retryable',
+      sameModelAttempts: 0,
+      totalStepsUsed: 0,
+      emptyResponse: true,
+    })).toEqual({ action: 'switch-model', reason: 'empty-response' });
+  });
+
+  test('会话级总步数用尽 → give-up(total-budget)（防烧钱硬闸）', () => {
+    expect(resolveTurnRetryPlan({
+      failure: 'retryable',
+      errorMessage: 'LLM request failed.',
+      sameModelAttempts: 0,
+      totalStepsUsed: 6,
+    })).toEqual({ action: 'give-up', reason: 'total-budget' });
+    // 换模型那一侧同样受总步数管。
+    expect(resolveTurnRetryPlan({
+      failure: 'switch-now',
+      sameModelAttempts: 0,
+      totalStepsUsed: 6,
+    })).toEqual({ action: 'give-up', reason: 'total-budget' });
+  });
+
+  test('timeout 一类 switchAllowed=false → 重试照做，用尽后不再换模型', () => {
+    expect(resolveTurnRetryPlan({
+      failure: 'retryable',
+      errorMessage: 'LLM request timed out',
+      sameModelAttempts: 0,
+      totalStepsUsed: 0,
+      switchAllowed: false,
+    })).toMatchObject({ action: 'retry-same-model', attempt: 1 });
+    expect(resolveTurnRetryPlan({
+      failure: 'retryable',
+      errorMessage: 'LLM request timed out',
+      sameModelAttempts: 3,
+      totalStepsUsed: 3,
+      switchAllowed: false,
+    })).toEqual({ action: 'give-up', reason: 'switch-not-allowed' });
+  });
+
+  test('env 放开总步数：候选链能跑多少步由它兜底', () => {
+    process.env.COWORK_TURN_RECOVERY_MAX_STEPS = '3';
+    expect(resolveTurnRetryPlan({
+      failure: 'retryable',
+      errorMessage: 'boo',
+      sameModelAttempts: 2,
+      totalStepsUsed: 3,
+    })).toEqual({ action: 'give-up', reason: 'total-budget' });
+  });
+});
+
+describe('buildTurnRecoveryPrompt 恢复提示', () => {
+  test('带"从中断处继续"语义与原始任务要求', () => {
+    const prompt = buildTurnRecoveryPrompt('统计今年销量比较好的月饼品牌，以pdf的形式给我');
+    expect(prompt).toContain('从中断处继续');
+    expect(prompt).toContain('不要重复');
+    expect(prompt).toContain('统计今年销量比较好的月饼品牌');
+  });
+
+  test('空原始 prompt 也能生成有效恢复提示', () => {
+    const prompt = buildTurnRecoveryPrompt('');
+    expect(prompt).toContain('从中断处继续');
+    expect(prompt).not.toContain('原始任务要求');
+  });
+});

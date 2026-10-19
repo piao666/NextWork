@@ -1,0 +1,31 @@
+{
+  "id": "lobster-media-generation",
+  "name": "NextWorkMediaGeneration",
+  "description": "Image/video generation and AI skin management tools powered by NextWork.",
+  "contracts": {
+    "tools": [
+      "nextclaw_image_generate",
+      "nextclaw_video_generate",
+      "lobsterai_skin_manage"
+    ]
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "callbackUrl": {
+        "type": "string",
+        "description": "NextWork HTTP callback URL for media generation requests"
+      },
+      "secret": {
+        "type": "string",
+        "description": "Shared secret for callback authentication"
+      },
+      "requestTimeoutMs": {
+        "type": "number",
+        "minimum": 1000,
+        "description": "Request timeout in milliseconds"
+      }
+    }
+  }
+}

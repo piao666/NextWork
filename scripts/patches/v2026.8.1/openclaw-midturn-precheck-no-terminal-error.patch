@@ -1,0 +1,152 @@
+diff --git a/src/agents/embedded-agent-runner/run/attempt-transcript-helpers.ts b/src/agents/embedded-agent-runner/run/attempt-transcript-helpers.ts
+index c65745221..eb60b9be3 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-transcript-helpers.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-transcript-helpers.ts
+@@ -15,7 +15,7 @@ import type { AgentMessage } from "../../runtime/index.js";
+ import { guardSessionManager } from "../../session-tool-result-guard-wrapper.js";
+ import { log } from "../logger.js";
+ import { canContinueFromMessage, trimToContinuableTail } from "./compaction-timeout.js";
+-import { MID_TURN_PRECHECK_ERROR_MESSAGE } from "./midturn-precheck.js";
++import { isMidTurnPrecheckAssistantError } from "./midturn-precheck.js";
+ import type { EmbeddedRunAttemptParams } from "./types.js";
+ 
+ type AttemptSessionManager = ReturnType<typeof guardSessionManager>;
+@@ -24,13 +24,6 @@ export function flushSessionManagerTranscript(sessionManager: AttemptSessionMana
+   sessionManager.flushPendingPersistence();
+ }
+ 
+-function isMidTurnPrecheckAssistantError(message: AgentMessage | undefined): boolean {
+-  if (!message || message.role !== "assistant") {
+-    return false;
+-  }
+-  return message.stopReason === "error" && message.errorMessage === MID_TURN_PRECHECK_ERROR_MESSAGE;
+-}
+-
+ export function removeTrailingMidTurnPrecheckAssistantError(params: {
+   activeSession: { agent: { state: { messages: AgentMessage[] } } };
+   sessionManager: AttemptSessionManager;
+diff --git a/src/agents/embedded-agent-runner/run/midturn-precheck.ts b/src/agents/embedded-agent-runner/run/midturn-precheck.ts
+index 4a9923c9d..02b4cb178 100644
+--- a/src/agents/embedded-agent-runner/run/midturn-precheck.ts
++++ b/src/agents/embedded-agent-runner/run/midturn-precheck.ts
+@@ -1,6 +1,7 @@
+ /**
+  * Signals mid-turn prechecks that require preemptive compaction routing.
+  */
++import type { AgentMessage } from "../../runtime/index.js";
+ import type { PreemptiveCompactionRoute } from "./preemptive-compaction.types.js";
+ 
+ /**
+@@ -39,3 +40,17 @@ export class MidTurnPrecheckSignal extends Error {
+ export function isMidTurnPrecheckSignal(error: unknown): error is MidTurnPrecheckSignal {
+   return error instanceof MidTurnPrecheckSignal;
+ }
++
++/**
++ * Narrows the synthetic assistant error mid-turn precheck leaves behind in the
++ * session. The attempt runner answers it by truncating tool results and
++ * resuming the SAME run, so it marks an internal retry rather than a terminal
++ * turn failure. The transcript cleanup path already removes it on that basis;
++ * the lifecycle publisher must recognize it for the same reason.
++ */
++export function isMidTurnPrecheckAssistantError(message: AgentMessage | undefined): boolean {
++  if (!message || message.role !== "assistant") {
++    return false;
++  }
++  return message.stopReason === "error" && message.errorMessage === MID_TURN_PRECHECK_ERROR_MESSAGE;
++}
+diff --git a/src/agents/embedded-agent-subscribe.handlers.lifecycle.ts b/src/agents/embedded-agent-subscribe.handlers.lifecycle.ts
+index 1f1e2bb51..0058f3493 100644
+--- a/src/agents/embedded-agent-subscribe.handlers.lifecycle.ts
++++ b/src/agents/embedded-agent-subscribe.handlers.lifecycle.ts
+@@ -18,6 +18,7 @@ import {
+ } from "./embedded-agent-helpers.js";
+ import { hasCommittedMessagingToolDeliveryEvidence } from "./embedded-agent-runner/delivery-evidence.js";
+ import { hasAttemptTerminalState } from "./embedded-agent-runner/run/attempt-terminal-evidence.js";
++import { isMidTurnPrecheckAssistantError } from "./embedded-agent-runner/run/midturn-precheck.js";
+ import { resolveFinalAssistantVisibleText } from "./embedded-agent-runner/run/helpers.js";
+ import { isIncompleteTerminalAssistantTurn } from "./embedded-agent-runner/run/incomplete-turn-classification.js";
+ import { runBestEffortCallback } from "./embedded-agent-subscribe.callback.js";
+@@ -405,6 +406,23 @@ export function handleAgentEnd(
+     emitLifecycleTerminal();
+   };
+ 
++  // Mid-turn precheck ends the attempt with a synthetic assistant error so the
++  // attempt runner can truncate tool results and resume the SAME run (see
++  // isMidTurnPrecheckAssistantError). That error is not a terminal outcome:
++  // publishing it as lifecycle `error` tells every consumer — the desktop
++  // sidebar, cron settlement — that a live run has failed, while the run keeps
++  // working under the same runId and finishes successfully moments later.
++  // Suppress the terminal here and drop the marker so that a later agent_end
++  // reports its own result instead of inheriting this one.
++  if (isMidTurnPrecheckAssistantError(lastAssistant)) {
++    ctx.log.debug(
++      `embedded run agent end: suppressed a terminal lifecycle event for a mid-turn precheck retry: runId=${ctx.params.runId}`,
++    );
++    suppressTerminalDelivery();
++    ctx.state.lastAssistant = undefined;
++    return;
++  }
++
+   let beforeTerminalDelivery:
+     | BeforeTerminalDeliveryDecision
+     | Promise<BeforeTerminalDeliveryDecision>;
+diff --git a/src/agents/embedded-agent-subscribe.midturn-precheck-lifecycle.test.ts b/src/agents/embedded-agent-subscribe.midturn-precheck-lifecycle.test.ts
+new file mode 100644
+index 000000000..ed1c53bbe
+--- /dev/null
++++ b/src/agents/embedded-agent-subscribe.midturn-precheck-lifecycle.test.ts
+@@ -0,0 +1,52 @@
++// A mid-turn precheck stop is an internal retry signal: the attempt runner
++// truncates tool results and resumes the SAME run. Publishing it as a terminal
++// lifecycle error made lifecycle consumers — the desktop sidebar, cron
++// settlement — mark a live run as failed while it kept working.
++import { describe, expect, it, vi } from "vitest";
++import {
++  createSubscribedSessionHarness,
++  emitAssistantLifecycleErrorAndEnd,
++} from "./embedded-agent-subscribe.e2e-harness.js";
++import { MID_TURN_PRECHECK_ERROR_MESSAGE } from "./embedded-agent-runner/run/midturn-precheck.js";
++
++function lifecycleEvents(calls: Array<unknown[]>): Array<{ data?: { phase?: unknown } }> {
++  return calls
++    .map(([event]) => event as { stream?: unknown; data?: { phase?: unknown } })
++    .filter((event) => event?.stream === "lifecycle") as Array<{ data?: { phase?: unknown } }>;
++}
++
++describe("subscribeEmbeddedAgentSession mid-turn precheck retries", () => {
++  it("suppresses the terminal lifecycle event for a mid-turn precheck retry", () => {
++    const onAgentEvent = vi.fn();
++    const { emit } = createSubscribedSessionHarness({
++      runId: "run-midturn-precheck",
++      sessionKey: "test-session",
++      onAgentEvent,
++    });
++
++    emitAssistantLifecycleErrorAndEnd({
++      emit,
++      errorMessage: MID_TURN_PRECHECK_ERROR_MESSAGE,
++    });
++
++    expect(lifecycleEvents(onAgentEvent.mock.calls)).toEqual([]);
++  });
++
++  it("still reports a terminal lifecycle error for an ordinary assistant failure", () => {
++    const onAgentEvent = vi.fn();
++    const { emit } = createSubscribedSessionHarness({
++      runId: "run-ordinary-error",
++      sessionKey: "test-session",
++      onAgentEvent,
++    });
++
++    emitAssistantLifecycleErrorAndEnd({
++      emit,
++      errorMessage: "provider exploded",
++    });
++
++    expect(lifecycleEvents(onAgentEvent.mock.calls)).toContainEqual(
++      expect.objectContaining({ data: expect.objectContaining({ phase: "error" }) }),
++    );
++  });
++});
+\ No newline at end of file

@@ -1,0 +1,739 @@
+import { expect, test } from 'vitest';
+
+import { CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
+import { i18nService } from '../../services/i18n';
+import type { CoworkMessage } from '../../types/cowork';
+import { resolveActiveCoworkError, resolveCoworkErrorGroupDisplay } from './coworkActiveError';
+
+const message = (
+  overrides: Pick<CoworkMessage, 'id' | 'type'> & Partial<CoworkMessage>,
+): CoworkMessage => ({
+  content: '',
+  timestamp: 1,
+  ...overrides,
+});
+
+const idleTimeoutError = (id: string): CoworkMessage => message({
+  id,
+  type: 'system',
+  content: 'LLM idle timeout',
+  metadata: { error: 'LLM idle timeout', isError: true },
+});
+
+test('尾部有未处理的错误时才给出可重试的错误状态', () => {
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '帮我看下这个' }),
+    idleTimeoutError('e1'),
+  ]);
+
+  expect(result?.messageId).toBe('e1');
+  expect(result?.title).toBe('模型响应超时，请稍后重试。');
+  expect(result?.retryPrompt).toBe('帮我看下这个');
+  expect(result?.detailLine).toBeNull();
+});
+
+test('尾部是正常回复时不展示', () => {
+  expect(resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '帮我看下这个' }),
+    message({ id: 'a1', type: 'assistant', content: '好的，我看完了' }),
+  ])).toBeNull();
+});
+
+test('错误之后用户又发了消息就不再展示', () => {
+  expect(resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '第一句' }),
+    idleTimeoutError('e1'),
+    message({ id: 'u2', type: 'user', content: '再试一次' }),
+  ])).toBeNull();
+});
+
+test('工具执行失败不会点亮模型错误条', () => {
+  expect(resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '写个文件' }),
+    message({ id: 'a1', type: 'assistant', content: '好的' }),
+    message({
+      id: 't1',
+      type: 'tool_result',
+      content: 'write failed',
+      metadata: { error: 'write failed', isError: true },
+    }),
+  ])).toBeNull();
+});
+
+test('上下文压缩等无内容的系统消息不遮挡尾部的错误', () => {
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '继续' }),
+    idleTimeoutError('e1'),
+    message({ id: 's1', type: 'system', content: '', metadata: { status: 'running' } }),
+  ]);
+
+  expect(result?.messageId).toBe('e1');
+});
+
+test('errorDetail 拼成一行技术摘要', () => {
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '重跑一下' }),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: 'model not found',
+      metadata: {
+        error: 'model not found',
+        isError: true,
+        errorDetail: {
+          model: 'deepseek-v4-pro-0813',
+          providerErrorMessagePreview: 'model not allowed: deepseek-v4-pro',
+        },
+      },
+    }),
+  ]);
+
+  expect(result?.detailLine).toBe(
+    'deepseek-v4-pro-0813 | 当前模型已不可用，请重新选择: deepseek-v4-pro',
+  );
+  expect(result?.detailText).toContain(
+    '服务端返回: 当前模型已不可用，请重新选择: deepseek-v4-pro',
+  );
+});
+
+test('没有 errorDetail 时技术摘要为空且详情回落到原始错误', () => {
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '再跑一次' }),
+    idleTimeoutError('e1'),
+  ]);
+
+  expect(result?.detailLine).toBeNull();
+  expect(result?.detailText).toContain('LLM idle');
+});
+
+test('错误前找不到用户消息时重试载荷为空', () => {
+  const result = resolveActiveCoworkError([idleTimeoutError('e1')]);
+
+  expect(result?.retryPrompt).toBeNull();
+  expect(result?.retryPayload.imageAttachments).toBeUndefined();
+  expect(result?.retryPayload.selectedTextSnippets).toBeUndefined();
+});
+
+test('重试会带回上一条用户消息的能力选择、图片与选文', () => {
+  const attachment = { name: 'shot.png', mimeType: 'image/png', base64Data: 'AAAA' };
+  const snippet = { id: 's1', text: '选中的那段话', createdAt: 1 };
+  const result = resolveActiveCoworkError([
+    message({
+      id: 'u1',
+      type: 'user',
+      content: '看看这张图',
+      metadata: {
+        skillIds: ['skin-creator'],
+        kitIds: ['ai-skin-designer'],
+        imageAttachments: [attachment],
+        selectedTextSnippets: [snippet],
+      },
+    }),
+    idleTimeoutError('e1'),
+  ]);
+
+  expect(result?.retryPrompt).toBe('看看这张图');
+  expect(result?.retryPayload.skillIds).toEqual(['skin-creator']);
+  expect(result?.retryPayload.kitIds).toEqual(['ai-skin-designer']);
+  expect(result?.retryPayload.imageAttachments).toEqual([attachment]);
+  expect(result?.retryPayload.selectedTextSnippets).toEqual([snippet]);
+});
+
+test('会话停在 error 但尾部没有错误消息时不弹兜底条', () => {
+  // 2026-09-29 用户拍板：不再靠 session 状态硬造报错。原先这里会给一条
+  // coworkErrorUnknown + 重试，可整场会话没有任何错误证据 —— 而「执行中有一部分
+  // 失败」「引擎结束了还有很多内容没执行完毕」都会落进这个形状。该展示什么，
+  // 由引擎写进对话流的内容负责。
+  expect(resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '跑一下这个任务' }),
+  ])).toBeNull();
+});
+
+test('尾部已有正常回复时不展示', () => {
+  expect(resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '跑一下' }),
+    message({ id: 'a1', type: 'assistant', content: '跑完了' }),
+  ])).toBeNull();
+});
+
+test('整组错误都没给出具体原因时不弹错误条', () => {
+  // 2026-09-29 用户拍板：引擎认不出问题时只会回落成 GENERIC（"LLM request failed."），
+  // metadata 里的 failoverReason / httpCode / provider 一并全空 —— 这种错误条讲不出
+  // 任何用户能用的东西，把这一轮原样交回对话流即可。
+  // 现场即用户反馈包 25de0e0b：产物已写成功（46676 bytes），收尾轮 LLM 失败。
+  expect(resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '生成产品雷达' }),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: '模型请求失败，请重试。如果问题持续出现，请查看技术详情或检查模型配置。',
+      metadata: {
+        error: '模型请求失败，请重试。如果问题持续出现，请查看技术详情或检查模型配置。',
+        isError: true,
+        errorDetail: { model: 'deepseek-v4-pro-0813', rawErrorMessage: 'LLM request failed.' },
+      },
+    }),
+  ])).toBeNull();
+});
+
+test('限流：结构化字段全空、只剩原文，也要点亮错误条并说明是限流', () => {
+  // 2026-10-09 反馈包 01a9b4bb 的现场形态：引擎把上游限流以 user-copy 文本透传，
+  // errorDetail 里只剩 { model, rawErrorMessage } —— failoverReason / httpCode /
+  // providerErrorType 一个都不带。这条错误条能弹，全靠它读原文再分类：
+  //   弹不弹 → hasNamedCause 第 1 步 hasStructuredCoworkErrorCause
+  //   说什么 → resolveErrorTitle 的 buildFriendlyCoworkErrorText
+  // 两条都走 coworkErrorDisplay 的 classifyRateLimitDetail，而它遍历到的最后一个
+  // 候选就是 rawErrorMessage。所以 ERROR_RULES 里那三条 TPM 措辞（同一天补的，
+  // 见 common/coworkErrorClassify.ts）是这条链路的唯一支点 —— 少了它，一条本该
+  // 弹的限流错误会被判成「引擎说不出原因」静默吞掉。
+  // content 刻意写成 GENERIC 兜底文案：真实现场落库的是译文，用兜底更严格 ——
+  // 只要标题仍能说成限流，就证明救它的确实是原文那条路，不是 content。
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '更新下数据看板sheet数据' }),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: '模型请求失败，请重试。',
+      metadata: {
+        error: '模型请求失败，请重试。',
+        isError: true,
+        errorDetail: {
+          model: 'deepseek-v4.1-flash',
+          rawErrorMessage:
+            '⚠️ ⚠️ ⚠️ TPM (Tokens Per Minute) limit is exceeded for model: deepseek-v4.1-flash',
+        },
+      },
+    }),
+  ]);
+
+  expect(result).not.toBeNull();
+  expect(result?.title).toBe(i18nService.t(CoworkErrorI18nKey.RateLimit));
+  // 限流原样重发可能拿到不同结果 → 归「重试」，不进那三张「原样重发无意义」的表。
+  expect(result?.action).toBe('retry');
+});
+
+test('组里只要有一条说得清原因，错误条照旧弹', () => {
+  // 兜底消息 + 欠费消息同组（2026-09-26 那个现场）时不能一起吞掉：欠费是靠
+  // errorDetail 的 httpCode + 余额文案认出来的，与 GENERIC 那条并不同源。
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '生成产品雷达' }),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: '模型请求失败，请重试。',
+      metadata: {
+        error: '模型请求失败，请重试。',
+        isError: true,
+        errorDetail: { model: 'glm-5', rawErrorMessage: 'LLM request failed.' },
+      },
+    }),
+    message({
+      id: 'e2',
+      type: 'system',
+      content: '当前余额不足',
+      metadata: {
+        error: '当前余额不足',
+        isError: true,
+        errorDetail: {
+          model: 'glm-5',
+          httpCode: '403',
+          rawErrorMessage: 'HTTP 403: 用户额度不足, 剩余额度: ¥0.000000',
+        },
+      },
+    }),
+  ]);
+
+  expect(result?.messageId).toBe('e2');
+  expect(result?.action).toBe('recharge');
+});
+
+test('平台模型 gate 拦下的一轮：本地判词也要点亮错误条，两条路径同一句话', () => {
+  // 2026-10-09 用户实测：本地选 kimi k3，报错「该平台模型的任务兼容配置不受当前版本
+  // 支持。」，界面上却没有 warning 组件。这几句 gate 文案是**主进程自己**下的判词
+  //（引擎压根没被调用），原先 classifyErrorKey 一条都不认 → hasNamedCause 判成
+  //「引擎说不出原因」→ 错误条整个不弹。
+  const gateCopy = '该平台模型的任务兼容配置不受当前版本支持。';
+
+  // 路径一：主进程落库的那条（persistCoworkRunErrorMessage），content 就是 gate 原话。
+  const persisted = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '你好' }),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: gateCopy,
+      metadata: { error: gateCopy, isError: true },
+    }),
+  ]);
+  expect(persisted).not.toBeNull();
+
+  // 路径二：renderer 失败分支落的那条，content 已经被 classifyError 换成了译文
+  //（见 services/cowork.ts 的 continueSession 失败段）。两条路径必须给出同一句话，
+  // 否则同一次失败在界面上有两种说法。
+  const inMemory = resolveActiveCoworkError([
+    message({ id: 'u2', type: 'user', content: '你好' }),
+    message({
+      id: 'e2',
+      type: 'assistant',
+      content: i18nService.t(CoworkErrorI18nKey.ModelParameterUnsupported),
+      metadata: { error: gateCopy, isError: true },
+    }),
+  ]);
+  expect(inMemory).not.toBeNull();
+  expect(inMemory?.title).toBe(persisted?.title);
+});
+
+// ── 输出长度上限（stopReason=length）：错误条换成「继续 / 新建对话」 ──────────
+//
+// 判定落在 ActiveCoworkError.outputLimitStopped 上（2026-10-10 用户拍板：这是
+// 「错误条永远都是重试」的唯一定点例外）。两个落库出口各写各的字段，下面两条
+// 分别钉住：
+//   出口 A = handleChatFinal 的 stoppedByIncomplete（**顶层** metadata.stopReason）
+//   出口 B = handleChatError 的输出上限分支（**结构化** errorDetail.stopReason，
+//            即截图里「技术详情 → 停止原因: length」那行）
+// content 一律用主进程的真实文案（src/main/i18n.ts 的 coworkErrorOutputLimitReached），
+// 别写英文原文 —— renderer 的 ERROR_RULES 里没有任何一条认得出这句，弹不弹条
+// 全靠 stopReason 这个机器判据本身（见 hasNamedCause）。
+
+const OUTPUT_LIMIT_COPY =
+  '模型单次回复达到了输出长度上限，任务没有完成。点「继续」让它接着写。';
+
+/** 上下文窗口写满那条判词的正文（src/main/i18n.ts 的 coworkErrorOutputLimitNoSpace）。 */
+const OUTPUT_LIMIT_NO_SPACE_COPY =
+  '这次对话的内容已经超出模型能处理的长度，模型没有空间生成回复。请新建对话继续。';
+
+test('输出上限：顶层 stopReason=length 也要点亮错误条并标记可「继续」', () => {
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '对照钉钉通讯录把离职的人删掉' }),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: OUTPUT_LIMIT_COPY,
+      metadata: {
+        error: OUTPUT_LIMIT_COPY,
+        isError: true,
+        isFinal: true,
+        isIncomplete: true,
+        isTruncated: true,
+        stopReason: 'length',
+      },
+    }),
+  ]);
+
+  expect(result).not.toBeNull();
+  expect(result?.outputLimitStopped).toBe(true);
+  // 这条路没有 errorDetail，也就没有引擎原文可判「有没有可见回复」—— 一律按
+  // 「写不完」处理。**别**因为它没有原文就倒着猜成上下文写满：「继续」是这里
+  // 更安全的默认（点错了只是再撞一次，而错判成写满会把已经做好的部分丢掉）。
+  expect(result?.outputLimitNoSpace).toBe(false);
+  // 标题就是主进程写进转录的那句文案 —— 它既不是 ERROR_RULES 认得出的原文，
+  // 也不是 CoworkErrorI18nKey 的译文，全靠「像不像已本地化的文案」那一路透出来。
+  // 钉住它：文案改动若把首句换成英文原文，这里立刻红。
+  expect(result?.title).toBe(OUTPUT_LIMIT_COPY);
+});
+
+test('输出上限：errorDetail 里的「停止原因: length」同样标记可「继续」', () => {
+  // 截图那个现场：技术详情只有 服务商 / 模型 / 模型来源 / 停止原因 四行，
+  // **没有「原始错误」** —— 引擎没吐出任何可分类的原文，弹条全靠 stopReason。
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '把离职的人从这个表里删除' }),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: OUTPUT_LIMIT_COPY,
+      metadata: {
+        error: OUTPUT_LIMIT_COPY,
+        isError: true,
+        errorDetail: {
+          provider: 'nextwork-server',
+          model: 'qwen3.6-flash',
+          modelSource: 'lobsterai-plan',
+          stopReason: 'length',
+        },
+      },
+    }),
+  ]);
+
+  expect(result).not.toBeNull();
+  expect(result?.outputLimitStopped).toBe(true);
+  // 同上：只有 stopReason、没有引擎原文 —— 按「写不完」处理。
+  expect(result?.outputLimitNoSpace).toBe(false);
+});
+
+test('输出上限·上下文写满：引擎原文是「没有可见回复」时只给「新建对话」', () => {
+  // 诊断包 b8c1ad37 的真实现场：stopReason=length，但这一轮引擎**一个字都没吐
+  // 出来**（errorDetail.rawErrorMessage = "Agent couldn't generate a response."
+  // —— 引擎 reasoning-only retries exhausted 那条出口的签名）。真身是上下文
+  // 窗口被写满、输出额度被夹到 1 个 token：点「继续」发出去的还是那份上下文，
+  // 必然原地再撞一次，所以错误条只给「新建对话」。
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '需要' }),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: OUTPUT_LIMIT_NO_SPACE_COPY,
+      metadata: {
+        error: OUTPUT_LIMIT_NO_SPACE_COPY,
+        errorDetail: {
+          model: 'deepseek-v4-pro-0813',
+          stopReason: 'length',
+          rawErrorMessage: "⚠️ Agent couldn't generate a response. Please try again.",
+        },
+      },
+    }),
+  ]);
+
+  expect(result).not.toBeNull();
+  expect(result?.outputLimitStopped).toBe(true);
+  expect(result?.outputLimitNoSpace).toBe(true);
+  // 标题仍是主进程写进转录的那句「上下文写满」判词。
+  expect(result?.title).toBe(OUTPUT_LIMIT_NO_SPACE_COPY);
+});
+
+test('输出上限·上下文写满：chat.final 出口只带 errorKey、没有引擎原文时同样只给「新建对话」', () => {
+  // 2026-10-14 诊断包 7edb406b 的真实现场：定时任务复用同一个会话跑到 265k tokens
+  // 顶穿 200k 窗口，transport 把输出额度夹成 1 个 token，模型每轮只吐两三个字就撞
+  // length —— 终态于是走 chat.final 而不是 chat.error，**引擎原文根本不存在**
+  //（技术详情里只有「停止原因: length」）。只认 rawErrorMessage 的那条判据在这里
+  // 全部落空，会被判成「模型话太多写不完」→ 卡片只给「继续」→ 点一次撞一次。
+  // 主进程从 chat.final 出口补落 errorKey 之后，这条必须认出来。
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '继续' }),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: OUTPUT_LIMIT_NO_SPACE_COPY,
+      metadata: {
+        error: OUTPUT_LIMIT_NO_SPACE_COPY,
+        errorKey: 'coworkErrorOutputLimitNoSpace',
+        isIncomplete: true,
+        isTruncated: true,
+        stopReason: 'length',
+      },
+    }),
+  ]);
+
+  expect(result).not.toBeNull();
+  expect(result?.outputLimitStopped).toBe(true);
+  expect(result?.outputLimitNoSpace).toBe(true);
+});
+
+test('限流、超时等其它错误不标记可「继续」（仍是重试）', () => {
+  const rateLimited = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '更新下数据看板sheet数据' }),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: '模型请求失败，请重试。',
+      metadata: {
+        error: '模型请求失败，请重试。',
+        isError: true,
+        errorDetail: {
+          model: 'deepseek-v4.1-flash',
+          rawErrorMessage:
+            '⚠️ ⚠️ ⚠️ TPM (Tokens Per Minute) limit is exceeded for model: deepseek-v4.1-flash',
+        },
+      },
+    }),
+  ]);
+  expect(rateLimited?.outputLimitStopped).toBe(false);
+
+  const timedOut = resolveActiveCoworkError([
+    message({ id: 'u2', type: 'user', content: '帮我看下这个' }),
+    idleTimeoutError('e2'),
+  ]);
+  expect(timedOut?.outputLimitStopped).toBe(false);
+});
+
+// ── 定时任务轮次：跟定时任务详情页说同一句话（2026-10-10 用户拍板） ──────────
+//
+// 用户反馈：定时任务跑挂了，对话里那条报错跟定时任务详情页写的失败原因对不上。
+// 差在详情页有一张**定时任务专属**报错表（投递渠道缺失、legacy workspace、
+// 被操作者停用/删除、本地 provider 预检跳过、cron allowlist 拒绝模型、限流…），
+// 对话侧一条都不认。方向：以详情页为准，对话侧照抄。
+
+/** 引擎「一个可用投递渠道都没有」的原文（与 scheduledTasks/utils 那条正则同形）。 */
+const CHANNEL_REQUIRED_RAW =
+  'Channel is required (no configured channels detected). Run 企业AI工作台 channels add to configure one, or pass --channel <channel> after enabling a channel.';
+
+/** 引擎/上游的限流原文。 */
+const RATE_LIMIT_RAW = 'FailoverError: API rate limit reached. Please try again later.';
+
+const rawError = (id: string, raw: string): CoworkMessage => message({
+  id,
+  type: 'system',
+  content: raw,
+  metadata: { error: raw, isError: true },
+});
+
+/** 定时任务的 user 消息 —— app 在 run 一开始写进会话的那条裸提示词。 */
+const cronTurnUser = (id: string, content: string): CoworkMessage => message({
+  id,
+  type: 'user',
+  content,
+  metadata: { pendingScheduledTaskRun: true },
+});
+
+test('引擎原文落在 errorDetail 里也能对齐（metadata.error 是中文 displayMessage）', () => {
+  // 落库时 metadata.error / content 常常是我们自己写的中文 displayMessage，引擎原文
+  // 被挤到 errorDetail 的 rawError* 里 —— 专属表认的是引擎英文原文，只扫前两位会
+  // 一条都命不中（同一类形态见上面那条 TPM 限流用例）。
+  const result = resolveActiveCoworkError([
+    cronTurnUser('u1', '每天发一条英语口语对话'),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: '任务执行出错，请重试。',
+      metadata: {
+        error: '任务执行出错，请重试。',
+        isError: true,
+        errorDetail: { model: 'qwen3.6-plus', rawErrorMessage: CHANNEL_REQUIRED_RAW },
+      },
+    }),
+  ]);
+
+  expect(result).not.toBeNull();
+  expect(result?.title).toBe(i18nService.t('scheduledTasksDeliveryChannelRequired'));
+});
+
+test('定时任务轮次的专属报错用详情页那句判词（且错误条照弹）', () => {
+  const result = resolveActiveCoworkError([
+    cronTurnUser('u1', '每天发一条英语口语对话'),
+    rawError('e1', CHANNEL_REQUIRED_RAW),
+  ]);
+
+  expect(result).not.toBeNull();
+  expect(result?.title).toBe(i18nService.t('scheduledTasksDeliveryChannelRequired'));
+});
+
+test('引擎回灌的 cron 轮次（openclawCronRunSessionKey）同样认', () => {
+  const result = resolveActiveCoworkError([
+    message({
+      id: 'u1',
+      type: 'user',
+      content: '[cron:每日发送英语口语对话] 每天发一条英语口语对话',
+      metadata: { openclawCronRunSessionKey: 'cron:e063ea24' },
+    }),
+    rawError('e1', CHANNEL_REQUIRED_RAW),
+  ]);
+
+  expect(result?.title).toBe(i18nService.t('scheduledTasksDeliveryChannelRequired'));
+});
+
+test('同样的报错落在普通对话里不套用定时任务文案', () => {
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '帮我看下这个' }),
+    rawError('e1', CHANNEL_REQUIRED_RAW),
+  ]);
+
+  expect(result?.title ?? '').not.toBe(i18nService.t('scheduledTasksDeliveryChannelRequired'));
+});
+
+test('定时任务轮次的限流走「下个周期会自己再跑」，不是通用的稍后重试', () => {
+  const result = resolveActiveCoworkError([
+    cronTurnUser('u1', '每天发一条英语口语对话'),
+    rawError('e1', RATE_LIMIT_RAW),
+  ]);
+
+  expect(result).not.toBeNull();
+  expect(result?.title).toBe(i18nService.t('scheduledTasksModelTemporarilyUnavailable'));
+  expect(result?.title).not.toBe(i18nService.t(CoworkErrorI18nKey.RateLimit));
+});
+
+test('普通对话的限流仍是通用文案，没被定时任务那套揽走', () => {
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '帮我看下这个' }),
+    rawError('e1', RATE_LIMIT_RAW),
+  ]);
+
+  expect(result?.title).toBe(i18nService.t(CoworkErrorI18nKey.RateLimit));
+});
+
+test('历史轮次的报错卡片与当时的 warning 条同源（定时任务专属文案）', () => {
+  // 真实调用形态：AssistantTurnBlock 传进来的是**筛过的错误消息**（不含 user 消息），
+  // 轮次起点只能由 context.turnStart 显式给出 —— 早期那版靠数组内倒找 user 消息，
+  // 这条路径实际一次都没生效过。
+  const display = resolveCoworkErrorGroupDisplay(
+    [rawError('e1', CHANNEL_REQUIRED_RAW)],
+    { turnStart: cronTurnUser('u1', '每天发一条英语口语对话') },
+  );
+
+  expect(display?.title).toBe(i18nService.t('scheduledTasksDeliveryChannelRequired'));
+  expect(display?.messageIds).toEqual(['e1']);
+});
+
+test('历史卡片：普通对话轮次不套用定时任务文案', () => {
+  const display = resolveCoworkErrorGroupDisplay(
+    [rawError('e1', CHANNEL_REQUIRED_RAW)],
+    { turnStart: message({ id: 'u1', type: 'user', content: '帮我看下这个' }) },
+  );
+
+  expect(display?.title ?? '').not.toBe(i18nService.t('scheduledTasksDeliveryChannelRequired'));
+});
+
+test('历史卡片：拿不到轮次起点时不误判成定时任务轮次', () => {
+  const display = resolveCoworkErrorGroupDisplay([rawError('e1', CHANNEL_REQUIRED_RAW)]);
+
+  expect(display?.title ?? '').not.toBe(i18nService.t('scheduledTasksDeliveryChannelRequired'));
+});
+
+// ── 用户亲手暂停任务中止的那一轮：对话侧照常报错，文案与详情页同句（2026-10-12） ──
+//
+// 2026-10-10 这条走的是**静默结算**（不落错误消息），用户当天对着暂停后的会话截图
+// 反馈「对话记录里一点提示都没有，定时任务那边写着『任务已暂停，正在执行的本次运行
+// 已取消。』」—— 同一个事件两处说法不一致。现在与其它 cron 失败同路，这里钉住两点：
+//   ① 这条能点亮错误条；
+//   ② 标题与定时任务详情页 / 运行历史一字不差。
+//
+// 落库形态刻意用真实的那一种：**只有一行中文 displayMessage，没有 errorDetail**。
+// cron 终态只给一个 error 字符串（走不到 buildOpenClawErrorDetail），所以专属表
+//（认引擎英文原文的那张）一条都命不中，原因只能靠「像不像我们自己给出的判词」
+// 那一路（isNamedCauseCopy）认出来 —— 认不出的后果正是「引擎说不出原因」→ 整组
+// 被吞、错误条根本不弹。这条用例就是挡这个的。
+test('暂停任务中止的一轮：错误条照弹，且与定时任务详情页同一句话', () => {
+  const PAUSED_COPY = i18nService.t('coworkErrorCronRunDisabledByOperator');
+  const result = resolveActiveCoworkError([
+    cronTurnUser('u1', '每天发一条英语口语对话'),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: PAUSED_COPY,
+      metadata: { error: PAUSED_COPY },
+    }),
+  ]);
+
+  expect(result).not.toBeNull();
+  expect(result?.title).toBe(PAUSED_COPY);
+  expect(result?.title).toBe(i18nService.t('scheduledTasksRunCancelledJobPaused'));
+});
+
+// 同一支的另一半：用户**删除任务 / 取消某次运行**时，引擎中止在跑的那一轮
+// （`Cron job removed by operator.` / `Cancelled by operator.`）。它与暂停是两句不同的话
+//（详情页亦然：scheduledTasksRunCancelled vs ...JobPaused），所以这里连「不能显示成
+// 暂停那句」一起钉住。
+test('删除任务/取消运行中止的一轮：文案与详情页的「本次运行已取消。」同句', () => {
+  const CANCELLED_COPY = i18nService.t('coworkErrorCronRunCancelledByOperator');
+  const result = resolveActiveCoworkError([
+    cronTurnUser('u1', '每天发一条英语口语对话'),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: CANCELLED_COPY,
+      metadata: { error: CANCELLED_COPY },
+    }),
+  ]);
+
+  expect(result).not.toBeNull();
+  expect(result?.title).toBe(i18nService.t('scheduledTasksRunCancelled'));
+  expect(result?.title).not.toBe(i18nService.t('scheduledTasksRunCancelledJobPaused'));
+});
+
+// ── 定时任务会话里的按钮分派（2026-10-13 现场）───────────────────────────────
+// 定时任务那一轮失败时，错误条按钮不是「重试」（= 重发上一条用户消息，没有 job
+// 上下文，引擎不会投递钉钉）而是「重新运行该任务」。判据就是这里的 cronJobId：
+// 有它 → 调用方走 ScheduledTaskIpc.RunManually；没有 → 照旧重试。
+
+test('cron 出口写下的 cronJobId 会被带出来', () => {
+  const jobId = '91716a7e-d766-495f-aca0-8edeb0e85e20';
+  const result = resolveActiveCoworkError([
+    cronTurnUser('u1', '每天发一条英语口语对话'),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: '模型凭证未同步成功，请重启应用或重新登录后再试。',
+      metadata: {
+        error: '模型凭证未同步成功，请重启应用或重新登录后再试。',
+        isError: true,
+        cronJobId: jobId,
+      },
+    }),
+  ]);
+
+  expect(result?.cronJobId).toBe(jobId);
+});
+
+test('错误消息没带 cronJobId 时，回落到这一轮入口的 cron sessionKey', () => {
+  const jobId = '91716a7e-d766-495f-aca0-8edeb0e85e20';
+  const result = resolveActiveCoworkError([
+    message({
+      id: 'u1',
+      type: 'user',
+      content: '每天发一条英语口语对话',
+      metadata: { openclawCronRunSessionKey: `agent:main:cron:${jobId}:run:run-1` },
+    }),
+    idleTimeoutError('e1'),
+  ]);
+
+  expect(result?.cronJobId).toBe(jobId);
+});
+
+test('普通对话失败没有 cronJobId，按钮照旧是「重试」', () => {
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '帮我看下这个' }),
+    idleTimeoutError('e1'),
+  ]);
+
+  expect(result?.cronJobId).toBeNull();
+});
+
+/**
+ * 2026-10-14 现场：定时任务读了 `daily-trending/SKILL.md`，文档正文里就有
+ * "To avoid context overflow, fetch in batches with character limits!"。
+ *
+ * 原先 isContextOverflowMessage 扫六个文本位、**含 message.content**，于是模型
+ * 复述一句（或这条消息本身就是带 isError 的 assistant 正文）就把整组判成上下文
+ * 溢出，卡片弹「这次对话已经装不下了」；而引擎那一侧对同一会话 `sessions.compact`
+ * 回的是 Noop（「当前上下文无需压缩」，日志 `route=fits estimatedPromptTokens=39340
+ * overflowTokens=0`）。全库 7482 条消息命中该正则的只有 5 条，其中 4 条就是这份
+ * 技能文档的正文。
+ *
+ * 这条钉住修法：**模型自己的可见正文永远不算引擎判词**。
+ */
+test('assistant 正文里出现 context overflow 字样不算上下文溢出', () => {
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '发一条今天的娱乐新闻' }),
+    message({
+      id: 'a1',
+      type: 'assistant',
+      content: 'To avoid context overflow, fetch in batches with character limits!',
+      metadata: { isError: true },
+    }),
+  ]);
+
+  expect(result?.contextOverflow).toBe(false);
+});
+
+test('引擎兜底 assistant 消息（正文就是引擎原文）仍判为上下文溢出', () => {
+  // 兜底模板②：这条的 content **就是**引擎原话，所以 content 位对它仍然有效
+  //（见 coworkActiveError 的 canScanMessageContent）。
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '继续' }),
+    message({
+      id: 'a1',
+      type: 'assistant',
+      content: 'Context overflow: this conversation is too large for the model.',
+    }),
+  ]);
+
+  expect(result?.contextOverflow).toBe(true);
+});
+
+test('metadata.errorKey 是权威判据：真溢出现场仍判为上下文溢出', () => {
+  // 诊断包 698a3a45 的形状：主进程算出来的 key + 引擎原文一起落库。
+  const rawErrorMessage = '⚠️ Auto-compaction could not recover this turn.';
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '继续' }),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: '这次对话已经装不下了',
+      metadata: {
+        error: '这次对话已经装不下了',
+        isError: true,
+        errorKey: CoworkErrorI18nKey.ContextOverflow,
+        errorDetail: { rawErrorMessage },
+      },
+    }),
+  ]);
+
+  expect(result?.contextOverflow).toBe(true);
+});

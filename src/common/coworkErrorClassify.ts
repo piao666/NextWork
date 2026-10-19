@@ -1,0 +1,859 @@
+/**
+ * Shared error classification rules for cowork API errors.
+ * Used by both renderer (UI) and main process (IM replies).
+ */
+
+import { OpenClawGatewayFailureKind } from '../shared/openclawEngine/constants';
+import { OpenClawTranscriptSafetyErrorCode } from '../shared/openclawTranscript/constants';
+
+export const CoworkErrorI18nKey = {
+  AuthInvalid: 'coworkErrorAuthInvalid',
+  AuthMissing: 'coworkErrorAuthMissing',
+  LobsterAILoginExpired: 'coworkErrorLobsterAILoginExpired',
+  OAuthInvalid: 'coworkErrorOAuthInvalid',
+  ModelAccessDenied: 'coworkErrorModelAccessDenied',
+  /**
+   * 账号拿不到所选模型（上游下架 / 未开通）。对用户来说行动建议与模型选择器
+   * 下面那句红字完全相同 —— 「当前模型已不可用，请重新选择」，两者共用同一套
+   * 文案，避免同一个模型问题在界面上出现两种说法（2026-09-22 用户要求统一）。
+   */
+  ModelUnavailable: 'coworkErrorModelUnavailable',
+  QuotaExhausted: 'coworkErrorQuotaExhausted',
+  FreeQuotaExhausted: 'coworkErrorFreeQuotaExhausted',
+  InsufficientBalance: 'coworkErrorInsufficientBalance',
+  /**
+   * 余额**够别的、只是不够这一轮** —— 上游的 pre-deduction 拒绝：
+   *
+   *     HTTP 403: 预扣费额度失败, 用户剩余额度: ¥5.558049, 需要预扣费额度: ¥7.216267
+   *
+   * 和 InsufficientBalance 分开，是因为**该给用户的动作完全不同**：
+   *  - InsufficientBalance（`用户额度不足, 剩余额度: ¥0.000000`）：账上真没钱，
+   *    换哪个模型都跑不动，只能充值；
+   *  - 本 key：账上还有 ¥5.56，只是这一轮按模型单价预算出的预扣要 ¥7.22。**换个
+   *    消耗更低的模型立刻就能跑。**
+   *
+   * 2026-10-12 客户机实证（测试提的「关掉模型后报余额不足」）：同一个任务、同一段
+   * 时间、一分钱没充，g-5.5（预扣 ¥7.216267）报这条 403，切到
+   * deepseek-v4-pro-0813 当场跑通。测试的原话是「我当时这个模型是关闭的，你应该
+   * 给我切换啊，你第一次咋没切换呢」—— 换成本 key 之前，它被下面 billing 规则里的
+   * `预扣费` / `额度失败` 两个词抢答成 InsufficientBalance，于是
+   * `isScheduledTaskModelUnavailableError` 判成「不是模型不可用」返回 false，
+   * **自动换模型整条路失效**，用户被钉在「余额不足，请充值」上，而充值并不是唯一解。
+   *
+   * 判据是**两个金额的数值比较**：`剩余额度 < 需要预扣费额度` 才算本 key（见
+   * isPreDeductionShortOfBalanceError）。余额为 0 时上游回的是同一句话，含义却完全
+   * 不同 —— 那种仍归 InsufficientBalance；两个金额缺任何一个时也保守归它（信息不足
+   * 就指去充值，比指去换一个同样跑不动的模型强）。**别把这条放宽成「认预扣费字样」**：
+   * 余额 0.11 时，换成预扣 ¥3.9 的便宜档照样跑不动。
+   *
+   * ⚠️ 文案刻意不写「请充值」四个字就完事：本 key 的主线动作是**先换模型**，
+   * 充值只是备选。见 renderer/main 两侧 i18n 的同名条目。
+   */
+  InsufficientBalanceForModelCost: 'coworkErrorInsufficientBalanceForModelCost',
+  /**
+   * 引擎把 NextWork 套餐 provider 的**接入凭证熔断**了（冷却窗口内请求在出门前被拒）。
+   *
+   * ⚠️ 名字**对齐上游**：有道 `ec08d9193`（2026-09-16，PR #2688）用的就是
+   * `CoworkErrorI18nKey.ProviderCooldown`。保留同名是为了日后上游再动这个 key 时
+   * 能直接对上号 —— 别改名（见 docs/定时任务-英文报错透出链路与上游对照-2026-09-24.md §1.2）。
+   *
+   * 现场（2026-10-10 客户诊断包 c4de398a，会话「…签字证明…有图片版」，账号余额
+   * 54,435.71）：用户发「帮我制作一个关于具身智能机器人研学内容的ppt」，界面报
+   * 「当前余额不足，请企业管理员充值后继续使用」。落库的 errorDetail 原文是
+   *   `Inline API key for provider "lobsterai-server" is temporarily disabled after
+   *    a provider auth/billing failure. Retry after about 297 minutes, or switch to
+   *    a different auth profile/API key.`
+   * —— 引擎说的是「这个 provider 的凭证被临时停用」，**整句话里没有一个字提到余
+   * 额**，却被本文件 billing 规则里的裸词 `billing`（见 ERROR_RULES 的 billing 行）
+   * 抢答成 InsufficientBalance，再被 resolveCoworkErrorCopy 换成企业版文案。用户
+   * 照着「请管理员充值」去做永远修不好。上游对这条错误的定性就是本 key 的注释原话：
+   * **「A persisted local cooldown is not a new provider billing/auth failure.」**
+   *
+   * 引擎侧机制（openclaw/src/agents/auth-profiles/usage.ts）：被判成 `billing` 的
+   * 失败进入 disabled 车道，**首次即满额** `DEFAULT_BILLING_BACKOFF_HOURS = 5` 小时
+   * （297 = 300 − 3，说明熔断记录在这轮请求前 3 分钟；errorCount 再涨会指数退避到
+   * 上限 24 小时）；抛出点是 `assertInlineProviderApiKeyUsable`（fail closed）。
+   * 我们的套餐 provider 用的是代理占位符 apiKey `'proxy-managed'`
+   * （openclawConfigSync.ts:2943），必然命中引擎的 inline-key 判据。
+   *
+   * 为什么单独立一个 key、而不是并进 InsufficientBalance 或 ModelUnavailable：
+   *  - 说「余额不足」是误报，会把人支去充值；
+   *  - 说「模型不可用/请重新选择」也不对 —— 引擎已经给出了正确动作（等冷却、或
+   *    换 auth profile/API key），并进那条会把「稍后会自动恢复」这层信息丢掉；
+   *  - 错误条右侧那个「重试」按钮在这条错误上是**必然失败**的（冷却少则几分钟、
+   *    多则 5~24 小时），文案必须让用户知道要去换模型而不是原地重试。
+   *
+   * ⚠️ 这条只治「文案说不清」。**治本在引擎侧**：把 `lobsterai-server` 加进
+   * `isAuthCooldownBypassedForProvider`（openclaw/src/agents/auth-profiles/usage-state.ts）
+   * —— 上游 `ec08d9193` 的补丁 `openclaw-lobsterai-provider-cooldown.patch` 就是干
+   * 这个的，本仓目前**没抄**（2026-10-10 核对：patches 目录里没有该文件，引擎树里
+   * 名单仍只有 openrouter / kilocode）。补上之后这条错误根本不会产生。
+   *
+   * 分钟数（297 这类）刻意不进文案：本表是「文本 → key」的纯映射，插值要改归类
+   * 架构；原文仍在错误条的「技术详情」里可查。若日后要透出分钟数，落点是
+   * openclawRuntimeAdapter 的 resolveOpenClawRuntimeError，不要在这里塞参数。
+   */
+  ProviderCooldown: 'coworkErrorProviderCooldown',
+  RateLimit: 'coworkErrorRateLimit',
+  ModelOverloaded: 'coworkErrorModelOverloaded',
+  ModelResponseTimeout: 'coworkErrorModelResponseTimeout',
+  NetworkError: 'coworkErrorNetworkError',
+  ModelRequestFailed: 'coworkErrorModelRequestFailed',
+  ServerError: 'coworkErrorServerError',
+  TranscriptOversized: 'coworkErrorTranscriptOversized',
+  GatewayHeapOutOfMemory: 'coworkErrorGatewayHeapOutOfMemory',
+  FileWriteFailed: 'coworkErrorFileWriteFailed',
+  ContentFiltered: 'coworkErrorContentFiltered',
+  MultimodalContentUnavailable: 'coworkErrorMultimodalContentUnavailable',
+  ResourceUnavailable: 'coworkErrorResourceUnavailable',
+  RequestParameterInvalid: 'coworkErrorRequestParameterInvalid',
+  ModelParameterUnsupported: 'coworkErrorModelParameterUnsupported',
+  ToolCallingUnsupported: 'coworkErrorToolCallingUnsupported',
+  ApiModeUnsupported: 'coworkErrorApiModeUnsupported',
+  ConversationContentInvalid: 'coworkErrorConversationContentInvalid',
+  /**
+   * 引擎「准备好的模型运行时」在这一轮中途被判为已被取代
+   * （PreparedModelRuntimeOwnerNotPublishedError，见
+   * openclaw/src/agents/prepared-model-runtime-lease.ts）：插件世代
+   * （plugin generation）在准备模型期间被换掉 —— 配置同步、装/卸插件、引擎
+   * 重载都会触发，这一轮因此被拒绝。属于可自愈的瞬时失败，**不是**用户的
+   * 模型/额度/网络问题，所以不能落进 coworkErrorUnknown 那句「请检查模型配置」。
+   */
+  RuntimeReloaded: 'coworkErrorRuntimeReloaded',
+  /**
+   * 应用（gateway）重启打断了一个正在跑的定时任务（cron run）。引擎原文形如
+   * `cron: job interrupted by gateway restart`。和 RuntimeReloaded 同类 ——
+   * 可自愈的瞬时中断，**不是**用户的模型/额度/网络问题：重启后重跑即可。
+   * 归到 coworkErrorModelRequestFailed 会把人支去查模型配置。
+   */
+  CronRunInterruptedByRestart: 'coworkErrorCronRunInterruptedByRestart',
+  /**
+   * 操作者在界面上把定时任务**停用**了，正在跑的那一轮因此在半途被引擎中止
+   * （引擎原文 `Cron job disabled by operator.`）。
+   *
+   * 为什么必须单独立一条：引擎那句话里没有任何 ERROR_RULES 认得的词
+   * （`disabled` / `operator` 全表都不存在），于是整条落到兜底 —— 用户看到的是
+   * 「模型请求失败。可以点『重试』把这条消息再发一次」。可他刚刚**亲手**点了停用
+   * 开关，模型和网络都没事，而「重试」这个动作更是没有对象（任务已经停了）。
+   *
+   * 现场（2026-10-10 客户诊断包 b5cf3031，会话「钉钉私聊」）：
+   * 15:45:42.472 界面埋点 `lobsterai_scheduled_task_action` →
+   * 15:45:42.531 `[ws] ⇄ res ✓ cron.update`(enabled:false) →
+   * 15:45:42.513 正在跑的 run `fa5d5fe2` 的 compaction wait 被 abort →
+   * 15:45:42.566 客户端把 `Cron job disabled by operator.` 归成「模型请求失败」
+   * 落进会话（messages.jsonl seq=442）。
+   *
+   * ⚠️ 2026-10-12 起 cron 路径上**照常渲染**这条文案：markCronSessionFinished
+   * 曾对这个 key 静默结算（不落错误消息、不置 error），当天被用户收回 —— 静默的
+   * 后果是对话记录里一点痕迹都没有，而定时任务详情页 / 运行历史写着
+   * 「任务已暂停，正在执行的本次运行已取消。」，同一个事件在界面上有了两种说法
+   *（2026-10-12 用户对着暂停后的会话截图反馈）。现在它与其它 cron 失败走同一条
+   * 路径，文案也与详情页同句（见三个 i18n 文件里这个 key 的兄弟条目
+   * scheduledTasksRunCancelledJobPaused）。
+   *
+   * 别并进 CronRunInterruptedByRestart：那条是**必须立刻报出来**的终态（没有任何
+   * 东西会替用户补跑，见该 key 与 isSelfHealingCronRunError 的注释），并进去会把
+   * 「重启打断」和「用户亲手暂停」混成一件事 —— 两者的成因、用户该做什么都不同。
+   */
+  CronRunDisabledByOperator: 'coworkErrorCronRunDisabledByOperator',
+  /**
+   * 操作者把定时任务**删掉**（或直接取消某次运行），正在跑的那一轮被引擎中止。
+   * 引擎有两条原文都落在这里（见 ERROR_RULES 里那条合并规则）：
+   *   - `Cron job removed by operator.` —— 删除任务时取消在跑的 job
+   *     （openclaw/src/cron/active-jobs.ts）；
+   *   - `Cancelled by operator.` —— 取消运行的**默认兜底原因**，任何「中止在跑的
+   *     run」动作没给出更具体的原因时都用它
+   *     （openclaw/src/cron/service/active-run-cancellation.ts）。
+   *
+   * 与 CronRunDisabledByOperator 分开：那句说的是「任务被暂停，这一轮跟着没了」，
+   * 这句说的是「这一轮被取消」—— 定时任务详情页 / 运行历史也是两句
+   *（scheduledTasksRunCancelledJobPaused vs scheduledTasksRunCancelled），
+   * 对话侧照抄，别合并成一句。
+   *
+   * 为什么必须有这条：这两句原文在 ERROR_RULES 里一个词都认不出来，整条落到
+   * CoworkErrorI18nKey.Unknown 的「任务执行出错。可以点『重试』把这条消息再发一次」
+   * —— 可这是用户自己删除/取消的动作，不是故障，而「重试」更是没有对象（那一轮
+   * 已经不跑了）。2026-10-12 用户要求把定时任务详情页与对话记录两边的说法统一，
+   * 连同上一支一起收（详情页那边由 scheduledTasks/utils.ts 的
+   * CRON_JOB_REMOVED_BY_OPERATOR_RE 负责，两条链路认的是同一批原文）。
+   *
+   * 普通对话里也会出现 `Cancelled by operator.`（subagent 被 kill、exec 任务被取消
+   * —— openclaw/src/agents/bash-tools.exec-task-tracking.ts）。那句话的语义在所有
+   * 语境下都是「操作者主动中止了这一轮」，归到这里比落到「任务执行出错，请重试」
+   * 准确：用户点的是停止，不是撞了故障。
+   */
+  CronRunCancelledByOperator: 'coworkErrorCronRunCancelledByOperator',
+  /**
+   * 定时任务**这一轮压根没跑**：引擎在发起模型调用之前，先探活本地模型代理
+   * （`http://127.0.0.1:47880/v1/models`，超时 2.5 秒），探不通就放弃这一轮。
+   *
+   * 引擎给的终态是 `status:"skipped"` **外加**一段完整原因（原文见 ERROR_RULES
+   * 里这条规则），但 markCronSessionFinished 原先只认 `status === 'error'`，
+   * 于是「跳过 + 带原因」掉进 completed 分支 —— 界面上「已完成」、会话里一个字
+   * 都没有。2026-10-13 客户机实证：14:56:17 与 15:00:00 两批共 4 个任务全是这个
+   * 形态（`CronHistorySync empty history`，界面 95ms「已完成」），用户原话
+   * 「发送了好几个都没返回结果啊？这块啥情况」。
+   *
+   * ⚠️ 说「模型服务暂时无响应」而不是「模型服务不可用」：那次探活的失败原因写在
+   * 引擎日志里 —— `timer delayed 12085ms, likely event-loop starvation`
+   * （同一时刻 `lane=cron active=3`，三个定时任务并发），**代理本身是好的**，
+   * 同一份日志里 47880 的 `POST /v1/chat/completions` 全程正常。照「不可用」去
+   * 排查会指错方向；这条错误的成因是并发把事件循环堵住，探活的计时器跟着被推迟。
+   */
+  CronModelPreflightSkipped: 'coworkErrorCronModelPreflightSkipped',
+  /**
+   * 引擎「这一跑没有产出任何可见回复」的兜底模板（incomplete turn：
+   * `Agent couldn't generate a response.` / `The agent run failed before
+   * producing a reply.`）。刻意与 ModelRequestFailed 分开 —— 那条说的是
+   * 「请求确实失败了，重试一次」，这条说的是「模型想完了但一个字没吐出来」，
+   * 用户该做的是回复「继续」或把问题重发，**不是**去查模型配置。
+   *
+   * 2026-09-28 测试实证（会话 74922ea9）：assistant 只落了 2 个字符的思考流
+   * （`isThinking:true, isStreaming:true`）就断了，15 秒后引擎判 incomplete turn，
+   * 用户看到的却是「模型请求失败，请重试…」，照着「检查模型配置」查完全是白费。
+   */
+  ModelNoVisibleReply: 'coworkErrorModelNoVisibleReply',
+  /**
+   * 会话上下文溢出 —— 这一轮的 prompt 已经超出模型的上下文窗口，引擎的
+   * **自动整理（auto-compaction）也没能救回来**。
+   *
+   * 为什么必须是独立 key，而不是并进 coworkErrorInputTooLong：两者的**动作相反**。
+   * InputTooLong 那一族（HTTP 413 / payload too large / max_tokens）说的是「这次发
+   * 出去的东西太大」，缩一缩再发就行；这条说的是「**这段对话本身**已经装不下」，
+   * 用户手里没有任何可缩的东西 —— 正确出路只有新建对话（原样重发必然再撞同一堵墙，
+   * 因为撑爆窗口的是历史，不是这一句）。
+   *
+   * 现场（2026-10-12 客户诊断包 698a3a45，会话「以我上传的素材为唯一数据来源…」，
+   * 客户机 ZSKJ）：用户把 1MB 日志、5 万行 CSV/XLSX、5000 条 JSON 会话记录一股脑
+   * 喂进同一个会话（445 条消息）。引擎 stderr 落的是
+   *   `Auto-compaction failed (Context overflow: prompt too large for the model
+   *    (precheck).)`，
+   * chat.error 终态给出 `⚠️ Auto-compaction could not recover this turn. I kept this
+   * conversation mapped to the current session. Please try again, use /compact, or
+   * use /new to start a fresh session.`
+   *
+   * 这句话本表**一条规则都认不出**（`context.*length.*exceeded` / `payload.*too.*large`
+   * 全不匹配），于是整条落到兜底 ModelRequestFailed —— 用户读到「模型请求失败。可以点
+   * 「重试」…」，被支去重试/换模型，而这两个动作在这个场景下**必然失败**。
+   * 更糟的是 hasNamedCause 判「引擎说不出原因」→ 输入框上方的错误条**根本不弹**
+   * （日志三处留痕：`[Renderer][CoworkError] 错误条未弹（引擎未给出可识别原因）`），
+   * 用户连一个提示都看不到。
+   *
+   * ⚠️ 与提问卡片的 `coworkContextOverflow*` 那族文案（outputLimitPrompt 里的
+   * 「这次对话的内容已经很长了 / 压缩并继续 / 新建对话」）**不是一回事**：那族走的是
+   * `stopReason=length` 的判据（isOutputLimitStopMessage），治的是「模型还有输出额度、
+   * 只是写不完」；这条走 chat.error 终态，说的是「连整理都失败了」。名字相近，别合并。
+   */
+  ContextOverflow: 'coworkErrorContextOverflow',
+  /*
+   * ───────── 2026-10-12 补入：枚举此前漏收的 26 个**判词** key ─────────
+   *
+   * 起因（客户机会话 e3f78708，17:01 那轮定时任务）：引擎判明了原因、主进程也把
+   * `请求的模型不存在或不可用。` 落进了库，界面上的错误条却整条不弹，日志只留一句
+   *   `[Renderer][CoworkError] 错误条未弹（引擎未给出可识别原因）| filtered=1`
+   *
+   * 根因是**这个枚举自己就是不完整的**：它只有 34 个成员，而两份 i18n 表里各有
+   * 56（渲染侧）/ 57（主进程）个 coworkError* 条目。coworkActiveError 的
+   * isNamedCauseCopy 与 openclawRuntimeAdapter 的 resolveCoworkErrorKeyFromCopy
+   * 都是**遍历本枚举**回答「这句话对应哪个 key」，于是落在枚举外的那些 key
+   * 既不参与比对、也反查不到 —— 而 ModelNotFound / CouldNotProcessPdf /
+   * GatewayDisconnected / InputTooLong **恰好全在漏掉的那一侧**。这也解释了为什么
+   * 给 isNamedCauseCopy 加「前缀匹配」不解决问题：它们压根不在候选集合里。
+   *
+   * 下面这批**全是错误判词**（引擎或主进程会说给用户听的整句原因），补进来让上面
+   * 两处遍历都覆盖到。⚠️ 唯独**不收** UI 标签与附带建议 —— 见紧随枚举之后的
+   * COWORK_ERROR_UI_LABEL_KEYS，那里写了不收的原因（两字标签会前缀命中兜底文案）。
+   * coworkErrorClassify.test.ts 会断言「两份表里每个 coworkError* key 要么在本
+   * 枚举里、要么在白名单里」，防止日后再出现「表加了 key、枚举忘了加」。
+   */
+  CouldNotProcessPdf: 'coworkErrorCouldNotProcessPdf',
+  EngineNotReady: 'coworkErrorEngineNotReady',
+  EnterpriseInsufficientBalance: 'coworkErrorEnterpriseInsufficientBalance',
+  GatewayDisconnected: 'coworkErrorGatewayDisconnected',
+  GatewayDraining: 'coworkErrorGatewayDraining',
+  ImageAttachmentTooLarge: 'coworkErrorImageAttachmentTooLarge',
+  ImageInputNotSupported: 'coworkErrorImageInputNotSupported',
+  InputTooLong: 'coworkErrorInputTooLong',
+  MessageTooLarge: 'coworkErrorMessageTooLarge',
+  ModelNotFound: 'coworkErrorModelNotFound',
+  NextWorkLoginExpired: 'coworkErrorNextWorkLoginExpired',
+  ServiceRestart: 'coworkErrorServiceRestart',
+  SessionContinueFailed: 'coworkErrorSessionContinueFailed',
+  SessionFileLocked: 'coworkErrorSessionFileLocked',
+  SessionStartFailed: 'coworkErrorSessionStartFailed',
+  ToolLoopBlocked: 'coworkErrorToolLoopBlocked',
+  Unknown: 'coworkErrorUnknown',
+  AgentMissing: 'coworkErrorAgentMissing',
+  EnterpriseCreditBatchesExpired: 'coworkErrorEnterpriseCreditBatchesExpired',
+  EnterpriseMemberQuotaExhausted: 'coworkErrorEnterpriseMemberQuotaExhausted',
+  EnterprisePoolExhausted: 'coworkErrorEnterprisePoolExhausted',
+  ModelStreamEmptySseData: 'coworkErrorModelStreamEmptySseData',
+  ModelStreamOnlyEmptySseData: 'coworkErrorModelStreamOnlyEmptySseData',
+  OutputLimitNoSpace: 'coworkErrorOutputLimitNoSpace',
+  OutputLimitReached: 'coworkErrorOutputLimitReached',
+  OutputLimitReachedWithSettings: 'coworkErrorOutputLimitReachedWithSettings',
+  /**
+   * 一轮定时任务**从头到尾没回报过任何终态** —— 引擎既没给结果、也没给失败原文。
+   *
+   * 与 CronRunInterruptedByRestart 分开：那条是「引擎重启打断，稍后自动补跑」，有
+   * 明确的失败原文可归类；这条是**连终态事件都没到**，客户端等满追踪窗口
+   * （agentTimeoutSeconds 3600 + 宽限 60s）后只能判定这一轮丢了。
+   *
+   * 现场（2026-10-12 客户机，会话 da7f4b16「[定时] 查询北京天气」，21:35 那轮）：
+   * 日志里有 `cron action=started`、任务提示词、`embedded run start`，之后再无任何
+   * cron 终态。客户端 3660s 后把会话从「执行中」**静默**改回 completed —— 用户守了
+   * 一个半小时，界面上既没有结果、也没有报错，连「执行中」都自己消失了。原话：
+   * 「没有执行中也没有任何返回的正文结果，哪怕是报错也行阿？」
+   * 落点在 openclawRuntimeAdapter 的 surfaceDroppedCronRunNotice。
+   */
+  CronRunNoResult: 'coworkErrorCronRunNoResult',
+  /**
+   * 定时任务这一轮**跑完了、引擎报 ok**，但同步回来的历史里一个字产出都没有。
+   *
+   * 与 CronRunNoResult 的分界是「跑没跑完」：那条连终态事件都没等到（客户端等满追踪
+   * 窗口后补判）；这条**有**终态、引擎认为成功、客户端也已按成功结算成 completed ——
+   * 只是产出是空的。所以两条不能合并：一条该说「没跑完」，这条该说「跑完了但没结果」。
+   *
+   * 现场（2026-10-15 用户报障，会话 d9d12f67，job 7a8de524「科技早报」）：
+   *   11:08:27.582 [CronRunStatus] cron run finished … Status running -> completed.
+   *   11:09:11.557 [CronHistorySync] empty history
+   * 定时任务页写「已完成」，会话里没有正文。用户原话：「任务你说完成，应该有结果，
+   * 但是现在没返回结果懂么？」（截图那行是「已完成 · 22s」，22 秒根本不够跑完这个任务）。
+   *
+   * 成因是**结算顺序**：finished 事件一到就立刻写 completed（markCronSessionFinished），
+   * 而产出是延迟 CRON_DELIVERY_SYNC_DELAY_MS 之后从 gateway 拉历史才知道的 ——
+   * 拉到空的时候状态已经落地，没人回头改。落点在 openclawRuntimeAdapter 的
+   * settleCronRunWithoutOutput。
+   */
+  CronRunNoOutput: 'coworkErrorCronRunNoOutput',
+} as const;
+
+/**
+ * coworkError* 里**不是判词**的那几条 —— UI 标签（模型、技术详情、模型来源…）
+ * 与附带的重复失败建议。
+ *
+ * 它们**刻意不进** `CoworkErrorI18nKey`：渲染侧 isNamedCauseCopy 对枚举成员做的是
+ * 「去标点后一方是另一方的前缀即算同一句」的宽松比对（治两份文案表的跨进程漂移），
+ * 而「模型」这种两字标签一旦参与，`模型请求失败。可以点「重试」…` 会被它前缀命中
+ * —— 一条**引擎说不出原因**的兜底文案反被判成「有原因」，错误条乱弹。
+ *
+ * 导出是为了让测试能断言「两份 i18n 表里每个 coworkError* key 要么在枚举里、
+ * 要么在这张白名单里」：新增文案时忘了登记，测试就会红，而不是像 2026-10-12
+ * 这次一样静默失效三个月。
+ */
+export const COWORK_ERROR_UI_LABEL_KEYS: readonly string[] = [
+  'coworkErrorModelLabel',
+  'coworkErrorModelSourceCustomModel',
+  // 2026-10-13：内置服务商（deepseek/智谱…）从「自定义模型」里分出来的独立标签，
+  // 产生点 AssistantTurnBlock.buildErrorModelSourceLabel。新增 coworkError* 文案
+  // 必须登记，否则下面那条同步测试会红。
+  'coworkErrorModelSourceBuiltinProvider',
+  'coworkErrorModelSourceNextWorkPlan',
+  'coworkErrorTechnicalDetails',
+  'coworkErrorRepeatedFailureHint',
+];
+
+export function isCoworkErrorI18nKey(value: string): value is string {
+  return value.startsWith('coworkError')
+    || Object.values(CoworkErrorI18nKey).includes(
+      value as (typeof CoworkErrorI18nKey)[keyof typeof CoworkErrorI18nKey],
+    );
+}
+
+const LOBSTERAI_QUOTA_EXHAUSTED_PATTERN =
+  /\b4020[0-2]\b|(?:今日)?免费额度.*(用完|耗尽)|本月积分.*(用完|耗尽)|积分额度.*(用完|耗尽)|free.*quota.*(exhausted|used up|limit)|monthly.*credits?.*(exhausted|used up|limit)/i;
+
+/**
+ * 「余额/额度不足」这一族**持续性欠费**信号的宽判定 —— **只喂 token proxy 收集证据**
+ * （经 `isLobsterAIQuotaExhaustedError`），刻意不并进上面那条
+ * `LOBSTERAI_QUOTA_EXHAUSTED_PATTERN`：后者还挂在 ERROR_RULES 的 QuotaExhausted 规则上、
+ * 且排在 billing 规则**之前**，并进去会把「用户额度不足」抢答成 QuotaExhausted，
+ * 把这条 billing 规则里本来正确的 `/ (?:余额|额度)不足 /`（→ InsufficientBalance）
+ * 永远压在下面。两条 pattern 分工：窄的是引擎/业务码口径，宽的是上游直回的欠费文案口径。
+ *
+ * 2026-09-26 客户机实证：NewAPI 对令牌额度用尽的返回是
+ * `HTTP 403: 用户额度不足, 剩余额度: ¥0.000000` —— 窄 pattern 一个词都不认，代理层因此
+ * 从不记证据，下游只能盲信引擎给的 `failoverReason: "auth"`，把欠费说成登录过期。
+ */
+const QUOTA_INSUFFICIENT_EVIDENCE_PATTERN =
+  /(?:用户|账户|账号|企业)?(?:余额|额度|积分|配额)\s*(?:不足|已用尽|已耗尽)|insufficient[_ ]?(?:user[_ ])?(?:quota|balance|credits?)|(?:令牌|密钥|token|key)[^\n]{0,12}(?:额度|quota)[^\n]{0,12}(?:用尽|耗尽|不足)/i;
+
+const MODEL_CAPACITY_OVERLOAD_PATTERN =
+  /overloaded_error|\boverloaded\b|(?:selected\s+)?model\s+(?:is\s+)?at capacity|system capacity(?: limits?)?|(?:service|model).*(?:high demand|high load)|服务过载|当前负载过高|系统容量(?:不足|限制)?/i;
+
+/**
+ * 「预扣费额度失败，但账上还有钱」—— 上游 pre-deduction 拒绝里，余额不足以覆盖
+ * **这一轮按模型单价预算出来的预扣额**那种：
+ *
+ *     HTTP 403: 预扣费额度失败, 用户剩余额度: ¥5.558049, 需要预扣费额度: ¥7.216267
+ *
+ * ⚠️ 判据是**两个金额的数值比较**（剩余 < 需要），不是「出现了预扣费字样」。上游对
+ * **真的没钱**回的是同一段话术（既有用例 `预扣费额度失败，用户剩余额度：￥0.000000`
+ * 即此形，另一条 `…￥0.117648，需要预扣费` 是余额非零但极小），认字样就会把「该充值」
+ * 说成「该换模型」——而余额 0.11 时换成预扣 ¥3.9 的便宜档照样跑不动。
+ *
+ * 为什么单独写成函数、不进 ERROR_RULES：那张表是 `[RegExp, key]` 的纯正则映射，
+ * 表达不了数值比较（`classifyErrorKey` 只做 `pattern.test()`）。所以这条判据由
+ * classifyErrorKey 在遍历表之前前置调用，见那里的注释。
+ *
+ * 两个金额缺任何一个（上游只回余额、或文案被截断）→ 返回 false，落回 billing 规则的
+ * InsufficientBalance，也就是「余额不足，请联系管理员充值」。**信息不足时保守指去充值**，
+ * 比指去换一个同样跑不动的模型强。
+ *
+ * 金额与冒号半角（`¥` `:`）全角（`￥` `：`）都认，上游两种都发过。
+ */
+const PREDUCTION_AMOUNTS_RE =
+  /预扣费额度失败[\s\S]{0,200}?剩余额度[:：]?\s*[¥￥]?\s*([\d.]+)[\s\S]{0,200}?需要预扣费额度[:：]?\s*[¥￥]?\s*([\d.]+)/;
+
+/** 见上面 PREDUCTION_AMOUNTS_RE 的注释：上游预扣费拒绝，且余额够别的、只是不够这一轮。 */
+export function isPreDeductionShortOfBalanceError(error: string): boolean {
+  const match = PREDUCTION_AMOUNTS_RE.exec(error);
+  if (!match) return false;
+  const remaining = Number.parseFloat(match[1]);
+  const required = Number.parseFloat(match[2]);
+  if (!Number.isFinite(remaining) || !Number.isFinite(required)) return false;
+  // 余额本身为 0：真的是没钱，换哪个模型都救不了。
+  return remaining > 0 && remaining < required;
+}
+
+const API_KEY_PATTERN = String.raw`(?:api\s*key|api[_-]?key|apikey)`;
+const OAUTH_TOKEN_PATTERN = String.raw`(?:oauth|access|refresh|bearer|id)[_ -]?token`;
+const UNAVAILABLE_NETWORK_CODE_PATTERN = String.raw`(?:ECONNREFUSED|ECONNRESET|ECONNABORTED|ENOTFOUND|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|EAI_AGAIN|UND_ERR_[A-Z_]+)`;
+
+const ERROR_RULES: Array<[RegExp, string]> = [
+  // 定时任务「这一轮压根没跑」（引擎的本地模型代理 preflight 失败）。
+  //
+  // 引擎原文（客户机 2026-10-13 15:00:00.732 逐字）：
+  //   `This automation uses lobsterai-server/kimi-k2.5 but the local provider
+  //    preflight failed at http://127.0.0.1:47880/v1. The candidate is unavailable
+  //    for this run; OpenClaw will retry its provider preflight on a later
+  //    scheduled run. Last error: Local provider preflight exceeded its configured
+  //    2500ms deadline | request timed out`
+  //
+  // **必须排在本表最前**：这段文本里有 `unavailable`、`timed out`、`Retry` 三族词，
+  // 越靠后的宽规则（限流 / 模型不可用 / 网关无响应）越可能抢答，而它们给的动作全
+  // 不对 —— 这是「本轮跳过、下次调度自动重试」，用户不需要换模型也不需要重发。
+  //
+  // 判据取特征词组而非整句：引擎会改措辞（`Agent cron job uses ...` 是它的旧形），
+  // 两个分支各认一头。`local provider preflight` 是这条错误的固定主语，普通对话里
+  // 不会出现（用户输入、模型回复都不带这种词），不存在抢答真失败的风险。
+  [
+    /local\s+provider\s+preflight|provider\s+preflight\s+failed/i,
+    CoworkErrorI18nKey.CronModelPreflightSkipped,
+  ],
+  // 引擎的「凭证被熔断」提示。**必须排在 billing 宽规则之前**（2026-10-10 加；
+  // 2026-10-13 在表首插入了上面那条 preflight 规则，它不再是第一位，但本条要避开
+  // 的对手没变 —— 下面 billing 规则里的裸词 `billing`）。
+  //
+  // 现场（诊断包 c4de398a）：`Inline API key for provider "lobsterai-server" is
+  // temporarily disabled after a provider auth/billing failure. Retry after about
+  // 297 minutes, or switch to a different auth profile/API key.`
+  //
+  // 为什么必须最前：这句话里的 `auth/billing failure` 会被下面 billing 规则里那个
+  // **裸词 `billing`** 命中（见 ERROR_RULES 的 billing 行），于是「凭证被临时停用」
+  // 被说成「余额不足，请企业管理员充值后继续使用」——用户账号里明明有钱。排在第一位
+  // 就不给那条宽规则抢答的机会。
+  //
+  // 为什么不并进上面的 OAuth 规则：`auth profile/API key` 这些词不会命中 OAuth 的
+  // 正则（它认的是 oauth/refresh/token expired 那一族），而且这两件事该给用户的
+  // 动作完全不同 —— OAuth 失效要重新授权，凭证熔断只能等冷却或换模型。
+  //
+  // 判据取的是**特征词组**而非整句：上游改措辞（`billing/auth`、句首大小写）也认
+  // 得出来；`switch to a different auth profile` 是这条错误的固定尾句，作为第二条
+  // 分支兜底。两条都不含任何余额/额度字样，不存在把真欠费抢过来的风险。
+  [
+    /temporarily\s+disabled\s+after\s+a\s+provider\s+(?:auth\/billing|billing\/auth)\s+failure|switch\s+to\s+a\s+different\s+auth\s+profile/i,
+    CoworkErrorI18nKey.ProviderCooldown,
+  ],
+  // OAuth / token refresh failures. Must precede generic auth handling.
+  [new RegExp(`oauth.*(invalid|expired|failed|error|scope|token|callback|authorization|not completed)|auth[_ ]refresh|refresh[_ ]timeout|callback[_ ](timeout|validation)|${OAUTH_TOKEN_PATTERN}.*(expired|invalid)|invalid.*${OAUTH_TOKEN_PATTERN}|\\btoken\\b(?:\\s+has)?\\s+expired|\\binvalid\\s+token\\b|authorization method`, 'i'), CoworkErrorI18nKey.OAuthInvalid],
+  // 欠费优先于「权限」与「限流」（2026-09-27）。`forbidden` / `access denied` 这类
+  // 泛词规则排在下面，会把「403 Forbidden: 余额不足」这种夹带权限字样的欠费文本抢答成
+  // ModelAccessDenied —— 用户被告知"没权限"，实际该充值；定时任务侧还会据此触发
+  // 「自动换个模型重跑」，而换哪个都没钱。这里前置的是**欠费证据的窄判定**
+  // （QUOTA_INSUFFICIENT_EVIDENCE_PATTERN，与 token proxy 收集证据用的是同一条）。
+  //
+  // 刻意不整条前移下面的 billing 规则：那条含 `billing`、`\b402\b`、`quota[_ ]exceeded`
+  // 等宽词，前移会把 `RESOURCE_EXHAUSTED: quota exceeded` 从「限流」抢成「欠费」
+  // （见 rate-limit 规则上方的注释，那是刻意的既有语义）。
+  [QUOTA_INSUFFICIENT_EVIDENCE_PATTERN, CoworkErrorI18nKey.InsufficientBalance],
+  // Provider/model permission errors. Must precede generic auth handling.
+  [/无权访问|没有权限|access denied|access.*forbidden|forbidden|permission denied|auth[_ ]scope/i, CoworkErrorI18nKey.ModelAccessDenied],
+  // `model not allowed: <provider>/<model>` 是引擎对「这个账号拿不到这个模型」的
+  // 判定（上游把模型下架就会这样，2026-09-21 qwen3.6-flash）。文案必须和模型选择
+  // 器下面的 agentModelInvalidHint 一致，所以单独用一个 key，而不是并入权限类。
+  // 注意这一行必须排在权限规则后面：文本里带中文服务商名（企业AI工作台/...），
+  // 少了这条规则时 looksLikeLocalizedErrorCopy 会把整行当成本地化文案原样透出。
+  [/model not allowed/i, CoworkErrorI18nKey.ModelUnavailable],
+  // Missing engine-side provider credentials ("No API key found for provider
+  // <id>. Auth store: ... Configure auth for this agent (openclaw agents add
+  // ...)"): the key was never configured/synced, not invalidated. Distinct
+  // actionable advice (restart/re-sign-in) from AuthInvalid's update-key copy.
+  // Must precede generic auth handling.
+  [/no api key found for provider|missing api key/i, CoworkErrorI18nKey.AuthMissing],
+  // Auth: Anthropic, DeepSeek, OpenAI, Gemini, HTTP 401
+  [new RegExp(`authentication[_ ](error|fails?)|${API_KEY_PATTERN}.*(invalid|expired|deleted|inactive|not[_ ]valid|not\\s+valid)|invalid.*${API_KEY_PATTERN}|incorrect.*${API_KEY_PATTERN}|unauthorized|PERMISSION_DENIED|\\b401\\b`, 'i'), CoworkErrorI18nKey.AuthInvalid],
+  // LobsterAI plan/free quota. Must precede generic 402/billing handling.
+  [LOBSTERAI_QUOTA_EXHAUSTED_PATTERN, CoworkErrorI18nKey.QuotaExhausted],
+  // Provider/model capacity failures. Must precede rate-limit matching because
+  // capacity errors may also contain phrases such as "too many requests".
+  [MODEL_CAPACITY_OVERLOAD_PATTERN, CoworkErrorI18nKey.ModelOverloaded],
+  // Rate limit: HTTP 429 and Gemini RESOURCE_EXHAUSTED
+  // (must precede billing so "RESOURCE_EXHAUSTED: quota exceeded" maps to rate-limit)
+  //
+  // TPM 三条是 2026-10-09 补的，为的是跟引擎那张表对齐 —— 引擎侧
+  // openclaw/src/agents/failover/message-patterns.ts 的 rateLimit 表里 `\btpm\b` /
+  // "tokens per minute" / "tokens per day" 三条早就在，命中后走 user-copy 的
+  // extractProviderRateLimitMessage：它把**上游原文**再拼一个 `⚠️ ` 透出来，
+  // 而上游 NewAPI 自带的告警前缀本来就有两个，于是客户端收到的是三连叹号 ——
+  // 2026-10-09 用户反馈包「更新下数据看板sheet数据」会话 0c866609（模型
+  // lobsterai-server/deepseek-v4-pro-0813）两次撞的都是同一句
+  // `⚠️ ⚠️ ⚠️ TPM (Tokens Per Minute) limit is exceeded for model: …`。
+  //
+  // 本表原先只认 429 / rate limit / too many requests / RESOURCE_EXHAUSTED 四种措辞，
+  // 于是**引擎已经判成限流**的错误在这里被降级成「模型请求失败。可以点「重试」…」：
+  // 用户被支去重试，而 TPM 超限时立刻重试必然撞回同一堵墙（正确动作是等一会儿或换模型）。
+  //
+  // 只搬引擎表里**与欠费无歧义**的三条。`exceeded your current quota` /
+  // `quota exceeded` / `usage limit` 与中文「额度不足」那几条刻意不搬 ——
+  // 它们必须先落上面的 billing 规则，搬过来会把欠费抢答成限流
+  // （见 QUOTA_INSUFFICIENT_EVIDENCE_PATTERN 上方那段注释）。
+  [/\b429\b|rate[_ ]limit|too many requests|RESOURCE_EXHAUSTED|\btpm\b|tokens per minute|tokens per day/i, CoworkErrorI18nKey.RateLimit],
+  // Billing: DeepSeek 402, OpenAI, OpenRouter, Qwen, StepFun, 企业AI工作台 pre-deduction
+  //
+  // ⚠️ 这条里的**裸词 `billing`** 咬过一次人（2026-10-10 诊断包 c4de398a）：引擎的
+  // 「凭证被熔断」提示（`…temporarily disabled after a provider auth/billing
+  // failure…`）带着 `auth/billing failure` 字样，被这里判成 InsufficientBalance，
+  // 用户账上有 54,435.71 却被告知「当前余额不足，请企业管理员充值」。已由本表
+  // **第一条** ProviderCooldown 规则拦截；改这条时别把那条规则挪下去，也别
+  // 指望在这里靠收窄 `billing` 解决 —— 真欠费的文案形态太多，收窄会漏判欠费。
+  // 预扣费「余额够别的、只是不够这一轮」**不在这张表里** —— 它的判据是两个金额的
+  // 数值比较，纯正则表达不了，改由 classifyErrorKey 在遍历本表之前前置调用
+  // isPreDeductionShortOfBalanceError。位置仍然关键：必须抢在下面那条 billing 规则
+  // （含裸词 `预扣费` / `额度失败`）之前判，否则这类错误会被它抢答成
+  // InsufficientBalance —— 余额为 0 / 极小、金额缺失的那几种本来就该归 billing，所以
+  // 那条规则原样留着，两道判据并存。
+  [/\b403\b.*(insufficient|balance|quota|credits|Arrearage|billing)|insufficient.*(balance|quota|credits)|billing|quota[_ ]exceeded|Arrearage|account.*not.*in.*good.*standing|(?:余额|额度)不足|用户额度不足|预扣费|额度失败|\b402\b/i, CoworkErrorI18nKey.InsufficientBalance],
+  // Image input failures: provider-specific per-image limits and attachment rejections.
+  [/attachment.*image.*exceeds size limit|image exceeds size limit|image attachment .* exceeds the .* limit|single image.*too large|图片.*超过.*限制/i, 'coworkErrorImageAttachmentTooLarge'],
+  // Oversized Cowork/OpenClaw gateway message payloads.
+  [/chat\.send payload too large|max payload size exceeded|gateway closed \(1009\)|message too big/i, 'coworkErrorMessageTooLarge'],
+  // 会话上下文溢出、自动整理（auto-compaction）也没救回来 —— 见
+  // CoworkErrorI18nKey.ContextOverflow 的注释（2026-10-12 诊断包 698a3a45）。
+  //
+  // 必须排在下面 Input too long 那条**之前**：`Context overflow: prompt too large
+  // for the model` 里的 `prompt too large` 会命中下面 `/payload.*too.*large/` 之外的
+  // 词吗？不会 —— 但引擎另一条措辞 `Context overflow: this conversation is too large
+  // for the model.` 里的 `too large` 同样逃得过。两条正则本不重叠，前置是因为这条
+  // **更具体**：它点名了 auto-compaction / context overflow 这两个引擎侧专有词，
+  // 而 InputTooLong 那条认的是泛化的「输入太长」。
+  //
+  // 三条分支各对应一种已实证的措辞：
+  //   ① `Auto-compaction could not recover this turn.`（chat.error 终态原文）；
+  //   ② `Auto-compaction failed (Context overflow: …)`（引擎 stderr）；
+  //   ③ `Context overflow: this conversation is too large for the model.`
+  //      （引擎的 refusal 模板，同样在 coworkErrorDisplay 的
+  //       ENGINE_ASSISTANT_FALLBACK_TEMPLATES 里出现过）。
+  [
+    /auto-?compaction\s+(?:could\s+not\s+recover|failed)|context\s+overflow|prompt\s+too\s+large\s+for\s+the\s+model/i,
+    CoworkErrorI18nKey.ContextOverflow,
+  ],
+  // Input too long: context length, HTTP 413, Qwen, payload too large
+  [/input.*too.*long|context.*length.*exceeded|range of input length|\b413\b|payload.*too.*large|request.*entity.*too.*large|max[_ ]tokens/i, 'coworkErrorInputTooLong'],
+  // Selected model does not actually accept images even though the client attempted image input.
+  [/does not support image input|does not support images|model.*does not support.*image|当前模型不支持图像输入|当前模型不支持图片输入/i, 'coworkErrorImageInputNotSupported'],
+  // PDF processing failure
+  [/could not process pdf/i, 'coworkErrorCouldNotProcessPdf'],
+  // Provider could not retrieve an attachment from the multimodal request.
+  [/Failed to download multimodal content/i, CoworkErrorI18nKey.MultimodalContentUnavailable],
+  // A missing provider resource is distinct from an unavailable model name.
+  [/the requested resource could not be found/i, CoworkErrorI18nKey.ResourceUnavailable],
+  // Model not found: standard, Qwen, Ollama, engine-side "Unknown model:"
+  [/unknown model|model.*not.*(found|exist)/i, 'coworkErrorModelNotFound'],
+  // Provider request compatibility errors with a concrete field signal.
+  [/Invalid value for ['"]content['"]:\s*expected a string, got null/i, CoworkErrorI18nKey.RequestParameterInvalid],
+  [/Unknown parameter:\s*['"]image['"]/i, 'coworkErrorImageInputNotSupported'],
+  [/Unsupported value:\s*['"]temperature['"]|[`'\"](?:top_p|temperature)[`'\"] is deprecated/i, CoworkErrorI18nKey.ModelParameterUnsupported],
+  [/Function tools with reasoning_effort are not supported.*use \/v1\/responses/i, CoworkErrorI18nKey.ApiModeUnsupported],
+  [/['"]name['"] is a required property\s*-\s*['"]tools\.|invalid value:\s*web_search,?\s*value must be [`'\"]?function[`'\"]?/i, CoworkErrorI18nKey.ToolCallingUnsupported],
+  [/encrypted content.*could not be (?:verified|decrypted|parsed)/i, CoworkErrorI18nKey.ConversationContentInvalid],
+  // 平台模型前置校验的判定文案（main 的 `evaluateServerModelRunGate` →
+  // `getServerModelRunGateError`，文案是 main/i18n.ts 的 `serverModel*` 一族）。
+  //
+  // 这几句的特殊之处：**引擎压根没被调用**，判定是主进程自己下的。而
+  // coworkActiveError 的 hasNamedCause 只认「引擎给的证据」（结构化 errorDetail /
+  // 引擎原文），这几句中文它一条都认不出来 → 错误条整个不弹，界面上只剩对话流里
+  // 一条消息（甚至什么都不剩，gate 原先还挡在 createSession 之前）。
+  // 2026-10-09 用户实测「选 kimi k3 报错，没返回报错 warning 的组件」，随后拍板
+  // 「跑不起来就直接展示报错信息」——所以给它们一人一个 key：既点亮错误条，
+  // 又让界面上说的是可行动的那句话；原生文案仍在「技术详情」里可查。
+  //
+  // 映射口径：都归到「这个模型这一轮用不了」那一族。用户能做的动作完全一样
+  //（换模型 / 等一会儿），而原生文案里「请刷新后重试」这类说法反而把人支错方向。
+  // ⚠️ 这两条同时保留**新旧两种措辞**：2026-10-12 用户拍板产品里不出现「套餐」
+  //（那是上游的订阅概念，我们没有），文案统一改成「平台模型」。但历史会话里
+  // 已经落库的旧文案还要能被认出来 —— 只认新词的话，用户翻旧对话时那几条本地
+  // 判词会掉出这张表，错误条又不弹了。
+  [/套餐模型的任务兼容配置不受当前版本支持|平台模型的任务兼容配置不受当前版本支持/, CoworkErrorI18nKey.ModelParameterUnsupported],
+  [/套餐模型信息暂不可用|平台模型信息暂不可用/, CoworkErrorI18nKey.ResourceUnavailable],
+  [/该模型尚未开放任务工具调用/, CoworkErrorI18nKey.ToolCallingUnsupported],
+  [/该模型正在进行任务能力验证/, CoworkErrorI18nKey.ModelUnavailable],
+  // Gateway / connection issues
+  [new RegExp(OpenClawTranscriptSafetyErrorCode.ActiveTranscriptOversized, 'i'), CoworkErrorI18nKey.TranscriptOversized],
+  [new RegExp(`gatewayFailureKind=${OpenClawGatewayFailureKind.HeapOutOfMemory}|JavaScript heap out of memory`, 'i'), CoworkErrorI18nKey.GatewayHeapOutOfMemory],
+  [/gateway request timeout for sessions\.patch/i, 'coworkGatewaySessionSyncTimeout'],
+  [/gateway.*disconnect|client disconnected/i, 'coworkErrorGatewayDisconnected'],
+  [/service restart/i, 'coworkErrorServiceRestart'],
+  [/gateway.*draining|draining.*restart/i, 'coworkErrorGatewayDraining'],
+  // 模型运行时世代被取代（见 CoworkErrorI18nKey.RuntimeReloaded）。2026-09-27
+  // 实机：定时任务「成语」21:04 中招（当时正好在同步配置/重载引擎），任务详情页
+  // 只给出兜底的「任务执行出错，请重试。如果问题持续出现，请检查模型配置。」，
+  // 真正的原因（插件世代被取代）被 formatScheduledTaskLastError 的兜底吃掉，
+  // 用户连问三次「报错呢」「到底哪里干没了」。归到这一类后，用户看到的是
+  // 「刚更新过配置/插件，重试即可」，而不是被支去查模型配置。
+  //
+  // 「bundle-mcp runtime disposed」是同一个动作的另一种说法（2026-10-12 客户机
+  // 实证）。网关配置热重载时，只要变动里含 `mcp.*` 或 `plugins.*`，引擎就调
+  // `disposeAllSessionMcpRuntimes()` 清掉**全场** MCP runtime（不看谁在用，见
+  // gateway/config-reload-plan.ts 的前缀规则表），正在跑的轮次当场被
+  // lifecycleAbortController 打断成这句。与插件世代被取代同源 —— 都是「配置/世代
+  // 切换打断正在跑的轮次」，也同样会自愈（下一轮重建 runtime），所以并进同一类。
+  //
+  // 不并的后果正是那次现场：归类落 GENERIC → 落库 metadata 里 `errorDetail:null`
+  // → 渲染侧 hasNamedCause 六道闸全假 → 对话页 `return null` 一声不吭，用户在任务
+  // 详情页只看到兜底的「任务执行出错」。并进来之后，落库文案变成本类的译文，
+  // 渲染侧 isNamedCauseCopy 能按译文反查出这一类，错误条才弹得出来。
+  //
+  // 单 session 的同类出口（agent-bundle-mcp-manager-install 的 installRequesterRuntime
+  // 复用条件不满足时 dispose 旧的）报的也是这一句，一并覆盖。
+  [
+    /prepared model runtime plugin generation was superseded|PreparedModelRuntimeOwnerNotPublished|bundle-mcp runtime disposed/i,
+    CoworkErrorI18nKey.RuntimeReloaded,
+  ],
+  // 操作者把定时任务停用了，正在跑的那一轮被引擎中止（见
+  // CoworkErrorI18nKey.CronRunDisabledByOperator）。2026-10-10 客户诊断包
+  // b5cf3031 实机：界面点停用 → `cron.update`(enabled:false) → 引擎立刻中止在跑的
+  // run 并把 `Cron job disabled by operator.` 写进 cron 终态。这句话里没有任何
+  // 本表认得的词（`disabled` / `operator` 全表都不存在），整条落到兜底，用户读到
+  // 「模型请求失败，可以点重试」—— 而他刚亲手停的任务，重试根本没有对象。
+  // 排在下面那条 restart 规则之前：两条正则不重叠，但这条更具体，先判更清楚。
+  [
+    /cron\s+job\s+disabled\s+by\s+operator|disabled\s+by\s+operator/i,
+    CoworkErrorI18nKey.CronRunDisabledByOperator,
+  ],
+  // 操作者把定时任务删了（或直接取消某次运行），正在跑的那一轮被引擎中止
+  // （见 CoworkErrorI18nKey.CronRunCancelledByOperator）。这里合并两条原文：
+  //   - `Cron job removed by operator.`（删除任务时取消在跑的 job）；
+  //   - `Cancelled by operator.`（取消运行的默认兜底原因）。
+  // 排在上面 disabled 那条之后：正则互不重叠（`disabled` 与 `removed`/`cancelled`
+  // 是不同的词），顺序只为读起来清楚。
+  // 也排在下面 restart 那条之前 —— `job interrupted by gateway restart` 里没有
+  // `operator`，两条同样不重叠。
+  [
+    /cron\s+job\s+removed\s+by\s+operator|removed\s+by\s+operator|cancelled\s+by\s+operator/i,
+    CoworkErrorI18nKey.CronRunCancelledByOperator,
+  ],
+  // 应用（gateway）重启打断了正在跑的 cron run（见
+  // CoworkErrorI18nKey.CronRunInterruptedByRestart）。2026-09-27 23:25 实机：
+  // 用户重启 app 装新包，正好打断一次手动触发的「科技早报」，会话里落了一条
+  // 「任务执行失败」，文案却是兜底的「模型请求失败，请重试…」—— 用户被支去
+  // 查模型配置，而真实原因（重启）和模型毫无关系。引擎原文是英文模板，
+  // 不命中上面任何 restart 规则（`service restart` / `draining restart` 都不匹配
+  // `job interrupted by gateway restart`），故必须显式列一条。
+  [
+    /job interrupted by gateway restart|interrupted by (?:a )?gateway restart/i,
+    CoworkErrorI18nKey.CronRunInterruptedByRestart,
+  ],
+  // Local file write/tool validation failures. Must precede generic network handling.
+  [/Validation failed for tool ["']write["'][\s\S]*(path|must have required properties path)|write failed|failed to write/i, CoworkErrorI18nKey.FileWriteFailed],
+  // Engine-side session transcript lock: another task still owns the session
+  // ("session file locked (timeout after 10000ms)").
+  [/session file locked|session[_ ]file[_ ]lock/i, 'coworkErrorSessionFileLocked'],
+  // Known provider safety-refusal template returned as an HTTP error.
+  [/很抱歉，关于这个问题我无法提供相应的信息/i, CoworkErrorI18nKey.ContentFiltered],
+  // Content moderation: Qwen, StepFun 451, generic
+  [
+    /DataInspectionFailed|content.*(review|filter)|content.*(blocked|rejected)|prompt.*(blocked|rejected)|output.*(blocked|rejected)|input.*(blocked|rejected)|safety.*(violation|filter|blocked|rejected)|policy.*violation|sensitive\s+(content|word|term)|敏感词|内容安全|安全审核|审核未通过|未通过.*审核|内容.*(违规|拦截)|inappropriate.*content|flagged.*input|\b451\b/i,
+    CoworkErrorI18nKey.ContentFiltered,
+  ],
+  // OpenClaw's failover user-copy templates wrap provider transport failures as
+  // "LLM request failed: <cause>". The cause clause carries the real signal, so
+  // read it before the generic LLM-request family at the bottom of this table.
+  [
+    /LLM request failed:\s*(?:connection refused|network connection was interrupted|network connection error|provider reported a network error|DNS lookup for the provider endpoint failed|the provider endpoint is unreachable|proxy or tunnel configuration blocked|TLS certificate)/i,
+    CoworkErrorI18nKey.NetworkError,
+  ],
+  [
+    /LLM request failed:\s*provider returned an (?:internal error|invalid streaming response)/i,
+    CoworkErrorI18nKey.ServerError,
+  ],
+  [
+    /LLM request failed:\s*provider rejected the request schema or tool payload/i,
+    CoworkErrorI18nKey.RequestParameterInvalid,
+  ],
+  // Model/provider response timeouts. Must precede generic request/network timeouts.
+  [/LLM (?:idle timeout|request timed out)|no response from model|model response (?:timeout|timed out)/i, CoworkErrorI18nKey.ModelResponseTimeout],
+  // Network errors
+  [new RegExp(`${UNAVAILABLE_NETWORK_CODE_PATTERN}|fetch failed|ConnectTimeoutError|network request failed|socket (?:hang up|closed|reset)|connection.*(?:refused|reset|aborted|closed|timeout|timed out)|could not connect|network.*error|request.*timed out`, 'i'), CoworkErrorI18nKey.NetworkError],
+  // Server errors: HTTP 500/502/503
+  [/internal.server.error|bad.gateway|service.unavailable|\b50[023]\b/i, CoworkErrorI18nKey.ServerError],
+  // OpenClaw's generic LLM failure family ("LLM request failed.",
+  // "LLM request failed with an unknown error."). No named cause survives in the
+  // text, so map it to localized copy instead of leaking the raw English
+  // template. Deliberately last: every specific rule above wins over it.
+  [/LLM request failed/i, CoworkErrorI18nKey.ModelRequestFailed],
+  // 引擎「这一跑没产出回复」的兜底模板：引擎在没有具体原因可报时自己合成的
+  // 最终文案。源头是 openclawRuntimeAdapter 的 OpenClawFailureFinalText
+  // （AgentFailedBeforeReply / GenericRunFailure）与 failover 的 incomplete-turn
+  // （Agent couldn't generate a response）。
+  // **必须留在表尾**：`Agent failed before reply:` 后面会跟真实原因
+  // （"…: session file locked (timeout 60000ms)…" 必须命中上面的具体规则），
+  // 只有【单独出现】的模板才该落到这里。它们原先返回 null，于是对话正文、
+  // IM 回执、定时任务详情页各自把英文原样透出（2026-09-24 测试反馈的
+  // "新的英文报错"）。对话侧 localizeEngineFallbackAssistantText 已单独覆盖
+  // assistant 正文出口，这里补上是为了让另外两个出口也翻得到。
+  //
+  // 2026-09-28 拆分：这族模板原先**一律**归 ModelRequestFailed，等于把「模型
+  // 想完了但一个字没吐出来」也讲成「模型请求失败，请重试…」，用户被支去查
+  // 模型配置。现在按**用户该做什么**分两组 —— incomplete turn 那组见
+  // CoworkErrorI18nKey.ModelNoVisibleReply 的注释，剩下的通用失败仍在
+  // ModelRequestFailed。两组都保持在表尾不动。
+  //
+  // 原先这里还有一条 `/context overflow/i → 'coworkErrorInputTooLong'`（2026-10-12
+  // 删）：它认的是同一个病因，却指向「缩短对话内容后重试」那个**动作相反**的 key。
+  // 现在由上面那条 ContextOverflow 规则统一接管（`context\s+overflow` 是它的分支
+  // 之一，位置更靠前，必然先命中）—— 留着只会让同一句话在表里有两处出处。
+  // 引擎「这一跑没有产出任何可见回复」（incomplete turn）—— 见
+  // CoworkErrorI18nKey.ModelNoVisibleReply 的注释。必须与下面那条通用失败分开：
+  // 归到 ModelRequestFailed 会把用户支去查模型配置，而实际只需要回复「继续」
+  // 或重发。带副作用的那条变体（"…Note: some tool actions may have already
+  // been executed…"）也落这里，引擎原文仍在技术详情里可查。
+  [
+    /agent couldn'?t generate a response|the agent run failed before producing a reply/i,
+    CoworkErrorI18nKey.ModelNoVisibleReply,
+  ],
+  [
+    /agent failed before reply|something went wrong while processing your request/i,
+    CoworkErrorI18nKey.ModelRequestFailed,
+  ],
+  // Unknown / unclassified errors from upstream (OpenClaw wraps unrecognized errors)
+  [/unknown error|an unknown error occurred/i, 'coworkErrorUnknown'],
+];
+
+/**
+ * Classify an error string and return the matching i18n key.
+ * Returns null if no rule matches (caller should fall back to the original error).
+ */
+export function classifyErrorKey(error: string): string | null {
+  // `web_fetch failed:` 是工具级前缀，它后面才是真原因。整串直接匹配会被
+  // "fetch failed" 子串抢先吃进网络规则 —— 引擎那段防注入安全告示
+  // （"web_fetch failed: SECURITY NOTICE: …EXTERNAL, UNTRUSTED source…"）里
+  // 没有任何网络信息，却会被判成"网络异常"。剥掉前缀让真原因（403 / 超时 /
+  // …）决定结论；剥完仍无规则命中的，交给调用方按「未分类」处理。
+  const candidate = error.replace(/web_fetch failed[:：]\s*/i, '');
+  // 「预扣费失败、但账上还有钱」要**先于整张表**判：它的判据是两个金额的数值比较
+  // （剩余额度 < 需要预扣费额度），正则表表达不了，所以不进 ERROR_RULES。抢在表前
+  // 判是因为下面 billing 规则里有裸词 `预扣费` / `额度失败`，会把它抢答成
+  // InsufficientBalance。判别不出金额（余额为 0、或文案缺字段）时返回 false，
+  // 让表去判 —— 那种该说「请充值」。判据全在 isPreDeductionShortOfBalanceError。
+  if (isPreDeductionShortOfBalanceError(candidate)) {
+    return CoworkErrorI18nKey.InsufficientBalanceForModelCost;
+  }
+  for (const [pattern, key] of ERROR_RULES) {
+    if (pattern.test(candidate)) return key;
+  }
+  return null;
+}
+
+/**
+ * 文本是不是「上游限流」这一族 —— 给**判定层**用，顶替缺失的结构化 failoverReason。
+ *
+ * 为什么需要它（2026-10-09 反馈包 01a9b4bb）：引擎把限流以 user-copy 文本透传
+ * （`⚠️ ⚠️ ⚠️ TPM (Tokens Per Minute) limit is exceeded for model: …`），而
+ * `coworkAutoFailover.ts` 的 `isAutoFailoverEligibleError` 只读
+ * `failoverReason` / `providerRuntimeFailureKind` / `httpCode` 三个结构化字段 ——
+ * 那条 metadata 里一个都没有，于是换模型这条路整条失效，落回「同模型立刻重驱」，
+ * 而 TPM 是分钟窗口，瞬时重驱必然撞回同一堵墙。详见该文件里
+ * `resolveTurnRecoveryDelayMs` 上方那段。
+ *
+ * **刻意复用 `classifyErrorKey` 而不是另写一条正则**：规则表的顺序就是判据的一部分 ——
+ * 欠费证据的窄判定（第 115 行 `QUOTA_INSUFFICIENT_EVIDENCE_PATTERN` → InsufficientBalance）
+ * 排在 rate-limit 规则（第 157 行）**之前**，直接自己写一条 rate 正则会把
+ * 「余额不足 / insufficient balance」抢答成限流，正是
+ * `insufficient-balance-vs-model-unavailable-0927` 踩过的坑。
+ *
+ * 判定层用文本兜底在本仓是既有范式（同一个 `coworkAutoFailover.ts` 里
+ * `isModelNotAllowedError`、`NON_RETRYABLE_MARKERS`、`isUpstreamContentInspectionError`
+ * 都是文本判据）—— 它不碰展示文案，不与「引擎返回什么就展示什么」冲突。
+ */
+export function isProviderRateLimitText(text: string | null | undefined): boolean {
+  const value = text?.trim();
+  return !!value && classifyErrorKey(value) === CoworkErrorI18nKey.RateLimit;
+}
+
+export function isLobsterAIQuotaExhaustedError(error: string): boolean {
+  // 宽窄两条都要过：窄的是引擎/业务码口径（40200-40202、免费额度、本月积分），
+  // 宽的是上游直回的欠费文案口径（「用户额度不足, 剩余额度: ¥0.000000」）。
+  return LOBSTERAI_QUOTA_EXHAUSTED_PATTERN.test(error)
+    || QUOTA_INSUFFICIENT_EVIDENCE_PATTERN.test(error);
+}
+
+/**
+ * 「上游内容安全审核拒了这次请求」的**窄判定** —— 和上面那条欠费证据同一个套路：
+ * **只喂 token proxy 收集证据**（经 proxy 的 recentContentInspectionError），
+ * 归类时由 openclawRuntimeAdapter 的 resolveOpenClawRuntimeError 读它翻案。
+ *
+ * 为什么必须由 proxy 单独取证（2026-09-28 定时任务「科技早报」同一天 5 次复现，
+ * 用户原话「我已经说了 5 次了」）：上游（NewAPI，阿里云百炼系）对流式请求回的是
+ *   `400 {"error":{"code":"data_inspection_failed","message":
+ *          "<400> ***.***.DataInspectionFailed: Input text data may contain inappropriate content."}}`
+ * 而引擎（OpenClaw）的 failover 层把 HTTP 400 一律判成 `failoverReason:"format"`
+ * + `providerRuntimeFailureKind:"schema"`，发给 app 的 errorDetail 里**只剩**它自己
+ * 合成的 `rawErrorMessage:"LLM request failed: provider rejected the request schema
+ * or tool payload."` —— 上游原文一个字都没带过来。于是本仓的归类器拿到的是那句
+ * schema 模板，命中 ERROR_RULES 的 RequestParameterInvalid → 用户看到
+ * 「请求内容异常，请重新发送或新建对话后重试。」—— **重发必然再被拦**，
+ * 这行字对用户完全无用，照着做永远修不好。
+ * （修复前的现场：13:31:28 proxy 侧能看到 <400> DataInspectionFailed，
+ *  13:31:43 落库的 errorDetail 里却只有那句 schema 模板。）
+ *
+ * ⚠️ 窄是刻意的，别扩成「含审核字样就认」：ERROR_RULES 里那条 ContentFiltered
+ * 宽规则（含 `content.*(review|filter)`、`敏感词`、`内容安全` 等）是给**已经拿到
+ * 上游原文**的场合用的；拿它当证据判据，用户自己写的「帮我审核一下这份内容」
+ * 这类正文会被误判成上游拒绝。
+ */
+const CONTENT_INSPECTION_REJECTED_PATTERN =
+  /data[_ ]inspection[_ ]failed|input text data may contain inappropriate content/i;
+
+export function isUpstreamContentInspectionError(error: string): boolean {
+  return CONTENT_INSPECTION_REJECTED_PATTERN.test(error);
+}
+
+/**
+ * CJK text (Han characters plus CJK/full-width punctuation). Used to tell
+ * "copy written for the user" apart from "raw English template from upstream".
+ */
+const LOCALIZED_TEXT_PATTERN = /[\u3000-\u303F\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF]/;
+
+/**
+ * OpenClaw's catch-all LLM failure templates: what the engine says when it has
+ * no cause to report. They match a classify rule (so users never see the English
+ * text) but they are not a *cause*, so callers that scan several error fields for
+ * the real signal must skip them \u2014 otherwise the template masks the signal.
+ */
+const GENERIC_LLM_REQUEST_FAILED_PATTERN = /^LLM request failed(?: with an unknown error)?\.?$/i;
+
+export function isGenericLlmRequestFailedText(text: string): boolean {
+  return GENERIC_LLM_REQUEST_FAILED_PATTERN.test(text.trim());
+}
+
+/**
+ * True when the text already reads as localized (Chinese) copy: our own
+ * translated strings, or an engine-authored Chinese message. Such text is safe
+ * to show as-is. Everything else is treated as a raw upstream template and must
+ * be replaced by localized copy — the original stays available in the
+ * technical-details disclosure.
+ */
+export function looksLikeLocalizedErrorCopy(text: string): boolean {
+  return LOCALIZED_TEXT_PATTERN.test(text);
+}

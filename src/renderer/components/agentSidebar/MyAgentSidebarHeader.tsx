@@ -1,0 +1,56 @@
+import { PlusIcon } from '@heroicons/react/24/outline';
+import React from 'react';
+
+import { i18nService } from '../../services/i18n';
+import SidebarExpandIcon from '../icons/SidebarExpandIcon';
+import Tooltip, { TooltipAlign, TooltipPosition } from '../ui/Tooltip';
+
+interface MyAgentSidebarHeaderProps {
+  isExpanded: boolean;
+  onCreateAgent: () => void;
+  onToggleExpanded: () => void;
+  showCreateAgentButton?: boolean;
+}
+
+const MyAgentSidebarHeader: React.FC<MyAgentSidebarHeaderProps> = ({
+  isExpanded,
+  onCreateAgent,
+  onToggleExpanded,
+  showCreateAgentButton = true,
+}) => {
+  return (
+    <div data-skin-sidebar-section="my-tasks" className="agent-sidebar-row-box agent-sidebar-section-mask group sticky top-0 z-30 flex h-[18px] items-center justify-between bg-[var(--sidebar-background)]">
+      <button
+        type="button"
+        onClick={onToggleExpanded}
+        className="sidebar-interactive-row flex h-full min-w-0 flex-1 items-center gap-1.5 rounded-md py-0 pl-2.5 text-left text-[12px] font-[400] leading-[18px] text-[#797979] transition-colors"
+        aria-expanded={isExpanded}
+      >
+        <span className="truncate">{i18nService.t('myAgentSidebarTitle')}</span>
+        <SidebarExpandIcon isExpanded={isExpanded} />
+      </button>
+      <div className="flex shrink-0 items-center">
+        {showCreateAgentButton && (
+          <Tooltip
+            content={i18nService.t('createNewAgent')}
+            position={TooltipPosition.Bottom}
+            align={TooltipAlign.End}
+            delay={300}
+            className="opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100"
+          >
+            <button
+              type="button"
+              onClick={onCreateAgent}
+              className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-secondary transition-colors hover:bg-black/[0.04] hover:text-foreground dark:hover:bg-white/[0.06]"
+              aria-label={i18nService.t('createNewAgent')}
+            >
+              <PlusIcon className="h-4 w-4" />
+            </button>
+          </Tooltip>
+        )}
+      </div>
+    </div>
+  );
+};
+
+export default MyAgentSidebarHeader;

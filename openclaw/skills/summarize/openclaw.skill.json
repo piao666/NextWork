@@ -1,0 +1,19 @@
+{
+  "emoji": "🧾",
+  "requires": {
+    "bins": [
+      "summarize"
+    ]
+  },
+  "install": [
+    {
+      "id": "brew",
+      "kind": "brew",
+      "formula": "steipete/tap/summarize",
+      "bins": [
+        "summarize"
+      ],
+      "label": "Install summarize (brew)"
+    }
+  ]
+}

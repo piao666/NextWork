@@ -1,0 +1,596 @@
+import { ArrowTopRightOnSquareIcon } from '@heroicons/react/20/solid';
+import { FolderIcon } from '@heroicons/react/24/outline';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { useDispatch } from 'react-redux';
+
+import { i18nService } from '@/services/i18n';
+import { openArtifactPreviewTab } from '@/store/slices/artifactSlice';
+import { type Artifact, ArtifactTypeValue } from '@/types/artifact';
+import { revealLocalPathWithToast, showShellFailureToast } from '@/utils/localFileActions';
+
+import { ENABLE_ARTIFACT_SHARE } from '../../../shared/featureFlags';
+import {
+  ArtifactPreviewActionSource,
+  ArtifactPublishEntryPoint,
+  reportArtifactPreviewAction,
+} from './artifactAnalytics';
+import { useOptionalArtifactFileShare } from './ArtifactFileShareController';
+import { isArtifactFileShareable } from './artifactFileSharePolicy';
+import ArtifactPreviewIdentity, { ArtifactPreviewGlobeIcon } from './ArtifactPreviewIdentity';
+import { getPreviewCardDescriptor } from './previewCardPolicy';
+
+const t = (key: string) => i18nService.t(key);
+
+const ENABLE_OFFICIAL_SHARE_ENTRY = ENABLE_ARTIFACT_SHARE;
+
+const AppIcon: React.FC<{ className?: string }> = ({ className }) => (
+  <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+    <rect x="3" y="3" width="18" height="18" rx="4" />
+    <path d="M8 12h8" />
+    <path d="M12 8v8" />
+  </svg>
+);
+
+/**
+ * Reserves the share button's footprint on cards that have no share entry, so
+ * the open action stays aligned across every card in a session. The real button
+ * is mirrored invisibly instead of using a fixed-width spacer because its width
+ * is driven by its own padding and label, and grows with longer translations.
+ * Reserved only while the group holds more than one card (see reserveShareSlot):
+ * a lone card has nothing to align with, so it keeps the open action flush against
+ * the card's right edge instead of blank space.
+ */
+const ShareButtonPlaceholder: React.FC = () => (
+  <span
+    aria-hidden="true"
+    className="invisible inline-flex h-9 flex-shrink-0 items-center justify-center gap-1.5 rounded-lg border-[0.5px] border-border bg-transparent px-3 text-sm font-medium dark:border-border"
+  >
+    <i
+      className="iconfont icon-NC_icon_dakaixinyeqian"
+      style={{ fontSize: 16, lineHeight: 1 }}
+    />
+    <span>{t('htmlShare')}</span>
+  </span>
+);
+
+function normalizeFilePath(filePath: string): string {
+  let normalized = filePath;
+  if (normalized.startsWith('file:///')) {
+    normalized = normalized.slice(7);
+  } else if (normalized.startsWith('file://')) {
+    normalized = normalized.slice(7);
+  } else if (normalized.startsWith('file:/')) {
+    normalized = normalized.slice(5);
+  }
+  if (/^\/[A-Za-z]:/.test(normalized)) {
+    normalized = normalized.slice(1);
+  }
+  return normalized;
+}
+
+// ── Dropdown Menu for Document Artifacts ──────────────────────────
+
+interface AppInfo {
+  name: string;
+  path: string;
+  isDefault: boolean;
+  icon?: string;
+}
+
+interface OpenDropdownProps {
+  anchorRef: React.RefObject<HTMLElement>;
+  artifact: Artifact;
+  filePath?: string;
+  browserUrl?: string;
+  browserProjectDirectory?: string;
+  revealFolderPath?: string;
+  browserOpenAction?: {
+    label: string;
+    onOpen: () => void;
+  };
+  onClose: () => void;
+}
+
+const OpenDropdown: React.FC<OpenDropdownProps> = ({
+  anchorRef,
+  artifact,
+  filePath,
+  browserUrl,
+  browserProjectDirectory,
+  revealFolderPath,
+  browserOpenAction,
+  onClose,
+}) => {
+  const menuRef = useRef<HTMLDivElement>(null);
+  const [position, setPosition] = useState<{ top: number; left: number } | null>(null);
+  const [apps, setApps] = useState<AppInfo[]>([]);
+  const [loading, setLoading] = useState(Boolean(filePath || browserUrl));
+
+  useEffect(() => {
+    if (!filePath && !browserUrl) {
+      setApps([]);
+      setLoading(false);
+      return undefined;
+    }
+    let cancelled = false;
+    setLoading(true);
+    const appsPromise = filePath
+      ? window.electron?.shell?.getAppsForFile(normalizeFilePath(filePath))
+      : window.electron?.shell?.getBrowserApps(
+          browserProjectDirectory ? { projectDirectory: browserProjectDirectory } : undefined,
+        );
+    if (!appsPromise) {
+      setLoading(false);
+      return undefined;
+    }
+    appsPromise.then(result => {
+      if (cancelled) return;
+      if (result?.success && result.apps?.length > 0) {
+        setApps(result.apps);
+      }
+      setLoading(false);
+    }).catch(() => {
+      if (!cancelled) setLoading(false);
+    });
+    return () => { cancelled = true; };
+  }, [browserProjectDirectory, browserUrl, filePath]);
+
+  useEffect(() => {
+    if (!anchorRef.current) return;
+    const rect = anchorRef.current.getBoundingClientRect();
+    const MAX_MENU_HEIGHT = 320;
+    const systemAppActionCount = filePath || browserUrl ? apps.length : 0;
+    const revealActionCount = revealFolderPath || filePath ? 1 : 0;
+    const actionCount =
+      systemAppActionCount +
+      revealActionCount +
+      (browserOpenAction ? 1 : 0);
+    const naturalHeight = loading ? 88 : Math.max(88, actionCount * 36 + 16);
+    const estimatedHeight = Math.min(MAX_MENU_HEIGHT, naturalHeight);
+    const spaceBelow = window.innerHeight - rect.bottom - 8;
+    const spaceAbove = rect.top - 8;
+    let top: number;
+    if (spaceBelow >= estimatedHeight + 4) {
+      top = rect.bottom + 4;
+    } else if (spaceAbove >= estimatedHeight + 4) {
+      top = rect.top - estimatedHeight - 4;
+    } else {
+      // Neither side has enough room — pick whichever is larger and clamp.
+      top = spaceBelow >= spaceAbove
+        ? Math.max(8, window.innerHeight - estimatedHeight - 8)
+        : 8;
+    }
+    const left = Math.min(rect.right, window.innerWidth - 200);
+    setPosition({ top, left });
+  }, [anchorRef, apps, browserOpenAction, browserUrl, filePath, loading, revealFolderPath]);
+
+  useEffect(() => {
+    const handleClickOutside = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node) &&
+          anchorRef.current && !anchorRef.current.contains(e.target as Node)) {
+        onClose();
+      }
+    };
+    const handleEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleEscape);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleEscape);
+    };
+  }, [anchorRef, onClose]);
+
+  const handleOpenWithSpecificApp = useCallback(async (app: AppInfo) => {
+    if (!filePath && !browserUrl) return;
+    let success = false;
+    try {
+      if (browserUrl) {
+        const result = await window.electron?.shell?.openUrlWithApp(browserUrl, app.path);
+        success = Boolean(result?.success);
+        if (!result?.success) {
+          console.warn('[ArtifactPreviewCard] system app open request failed:', {
+            appName: app.name,
+            targetType: 'url',
+            error: result?.error,
+          });
+          showShellFailureToast(result, 'openFileFailed');
+        }
+      } else if (filePath) {
+        const result = await window.electron?.shell?.openPathWithApp(normalizeFilePath(filePath), app.path);
+        success = Boolean(result?.success);
+        if (!result?.success) {
+          console.warn('[ArtifactPreviewCard] system app open request failed:', {
+            appName: app.name,
+            targetType: 'file',
+            error: result?.error,
+          });
+          showShellFailureToast(result, 'openFileFailed');
+        }
+      }
+    } catch (error) {
+      console.warn('[ArtifactPreviewCard] failed to open artifact with app:', error);
+      showShellFailureToast(null, 'openFileFailed');
+    }
+    reportArtifactPreviewAction({
+      actionType: 'open_external_app',
+      source: 'conversation_artifact_card',
+      artifact,
+      params: {
+        appName: app.name,
+        isDefaultApp: app.isDefault,
+        openTarget: 'external_app',
+        result: success ? 'success' : 'failed',
+      },
+    });
+    onClose();
+  }, [artifact, browserUrl, filePath, onClose]);
+
+  const handleOpenWithDefault = useCallback(async () => {
+    if (!filePath) return;
+    const normalized = normalizeFilePath(filePath);
+    let success = false;
+    try {
+      const result = await window.electron?.shell?.openPath(normalized);
+      success = Boolean(result?.success);
+      if (!result?.success) {
+        showShellFailureToast(result, 'openFileFailed');
+      }
+    } catch {
+      showShellFailureToast(null, 'openFileFailed');
+    }
+    reportArtifactPreviewAction({
+      actionType: 'open_external_app',
+      source: 'conversation_artifact_card',
+      artifact,
+      params: {
+        appName: 'default',
+        openTarget: 'external_app',
+        result: success ? 'success' : 'failed',
+      },
+    });
+    onClose();
+  }, [artifact, filePath, onClose]);
+
+  const handleRevealInFolder = useCallback(async () => {
+    const pathToReveal = revealFolderPath || filePath;
+    if (!pathToReveal) return;
+    const normalized = normalizeFilePath(pathToReveal);
+    await revealLocalPathWithToast(normalized);
+    reportArtifactPreviewAction({
+      actionType: 'reveal_in_folder',
+      source: 'conversation_artifact_card',
+      artifact,
+      params: {
+        openTarget: 'folder',
+      },
+    });
+    onClose();
+  }, [artifact, filePath, onClose, revealFolderPath]);
+
+  const handleBrowserOpen = useCallback(() => {
+    reportArtifactPreviewAction({
+      actionType: 'open_lobster_browser',
+      source: 'conversation_artifact_card',
+      artifact,
+      params: {
+        openTarget: 'lobster_browser',
+      },
+    });
+    browserOpenAction?.onOpen();
+    onClose();
+  }, [artifact, browserOpenAction, onClose]);
+
+  if (!position) return null;
+
+  return createPortal(
+    <div
+      ref={menuRef}
+      className="fixed z-[10000] min-w-[180px] max-h-[320px] overflow-y-auto rounded-lg border border-border bg-surface-raised shadow-lg py-1 animate-in fade-in zoom-in-95 duration-100"
+      style={{ top: position.top, left: position.left, transform: 'translateX(-100%)' }}
+    >
+      {browserOpenAction && (
+        <button
+          type="button"
+          onClick={handleBrowserOpen}
+          className="flex w-full items-center gap-2.5 px-3 py-2 text-sm text-foreground hover:bg-surface-raised transition-colors text-left"
+        >
+          <ArtifactPreviewGlobeIcon className="w-4 h-4 text-primary flex-shrink-0" />
+          <span className="truncate">{browserOpenAction.label}</span>
+        </button>
+      )}
+      {(filePath || browserUrl) && loading ? (
+        <div className="flex items-center justify-center px-3 py-3">
+          <div className="w-4 h-4 border-2 border-primary/30 border-t-primary rounded-full animate-spin" />
+        </div>
+      ) : (filePath || browserUrl) && apps.length > 0 ? (
+        <>
+          {apps.map((app, idx) => (
+            <button
+              key={idx}
+              type="button"
+              onClick={() => handleOpenWithSpecificApp(app)}
+              className="flex w-full items-center gap-2.5 px-3 py-2 text-sm text-foreground hover:bg-surface-raised transition-colors text-left"
+            >
+              {app.icon ? (
+                <img src={app.icon} alt="" className="w-4 h-4 flex-shrink-0" draggable={false} />
+              ) : (
+                <AppIcon className="w-4 h-4 text-secondary flex-shrink-0" />
+              )}
+              <span className="truncate">{app.name}</span>
+            </button>
+          ))}
+        </>
+      ) : filePath && !browserOpenAction ? (
+        <button
+          type="button"
+          onClick={handleOpenWithDefault}
+          className="flex w-full items-center gap-2.5 px-3 py-2 text-sm text-foreground hover:bg-surface-raised transition-colors text-left"
+        >
+          <AppIcon className="w-4 h-4 text-secondary flex-shrink-0" />
+          <span>{t('artifactOpenWithApp')}</span>
+        </button>
+      ) : null}
+      {(revealFolderPath || filePath) && (
+        <>
+          <div className="mx-2 my-1 border-t border-border" />
+          <button
+            type="button"
+            onClick={handleRevealInFolder}
+            className="flex w-full items-center gap-2.5 px-3 py-2 text-sm text-foreground hover:bg-surface-raised transition-colors text-left"
+          >
+            <FolderIcon className="w-4 h-4 text-secondary flex-shrink-0" />
+            <span>{t('artifactOpenInFolder')}</span>
+          </button>
+        </>
+      )}
+    </div>,
+    document.body
+  );
+};
+
+function getDirectoryBaseName(directory?: string): string {
+  const normalized = directory?.trim().replace(/\\/g, '/') || '';
+  if (!normalized) return '';
+  const trimmed = normalized.length > 1 ? normalized.replace(/\/+$/, '') : normalized;
+  const lastSlash = trimmed.lastIndexOf('/');
+  return lastSlash >= 0 ? trimmed.slice(lastSlash + 1) : trimmed;
+}
+
+// ── Main Card Component ──────────────────────────────────────────
+
+interface ArtifactPreviewCardProps {
+  artifact: Artifact;
+  localServiceDirectory?: string;
+  onOpenLocalService?: (artifact: Artifact) => void;
+  onDeployLocalService?: (artifact: Artifact) => void;
+  onOpenHtmlFile?: (artifact: Artifact) => void;
+  /**
+   * Overrides the default preview-tab behavior for contexts without the
+   * artifact panel (e.g. the scheduled task run modal).
+   */
+  onOpenPreview?: (artifact: Artifact) => void;
+  /**
+   * Whether to keep the invisible share-button placeholder when this card has no
+   * share entry. Callers pass false when the group holds a single card, so the
+   * open action can sit flush against the card's right edge instead of leaving
+   * blank space where the share button would have been.
+   */
+  reserveShareSlot?: boolean;
+}
+
+const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
+  artifact,
+  localServiceDirectory,
+  onOpenLocalService,
+  onOpenHtmlFile,
+  onOpenPreview,
+  reserveShareSlot = true,
+}) => {
+  const dispatch = useDispatch();
+  const artifactFileShare = useOptionalArtifactFileShare();
+  const [dropdownOpen, setDropdownOpen] = useState(false);
+  const dropdownAnchorRef = useRef<HTMLButtonElement>(null);
+
+  const handleClick = useCallback(() => {
+    reportArtifactPreviewAction({
+      actionType: 'card_open',
+      source: 'conversation_artifact_card',
+      artifact,
+      params: {
+        openTarget: artifact.type === ArtifactTypeValue.LocalService || artifact.type === ArtifactTypeValue.Html
+          ? 'lobster_browser'
+          : 'preview_panel',
+      },
+    });
+    if (artifact.type === ArtifactTypeValue.LocalService && onOpenLocalService) {
+      onOpenLocalService(artifact);
+      return;
+    }
+    if (artifact.type === ArtifactTypeValue.Html && artifact.filePath && onOpenHtmlFile) {
+      onOpenHtmlFile(artifact);
+      return;
+    }
+    if (onOpenPreview) {
+      onOpenPreview(artifact);
+      return;
+    }
+    dispatch(openArtifactPreviewTab({ sessionId: artifact.sessionId, artifactId: artifact.id }));
+  }, [artifact, dispatch, onOpenHtmlFile, onOpenLocalService, onOpenPreview]);
+
+  const handleShareClick = useCallback((event: React.MouseEvent<HTMLButtonElement>) => {
+    event.stopPropagation();
+    void artifactFileShare?.openShare(artifact, {
+      source: ArtifactPreviewActionSource.ConversationArtifactCard,
+      entryPoint: ArtifactPublishEntryPoint.PreviewCard,
+    });
+  }, [artifact, artifactFileShare]);
+
+  const descriptor = getPreviewCardDescriptor(artifact);
+  const supportsOpenMenu = descriptor.supportsOpenMenu;
+  const shareEntryAvailable = ENABLE_OFFICIAL_SHARE_ENTRY && Boolean(artifactFileShare);
+  const canShare = shareEntryAvailable && isArtifactFileShareable(artifact);
+  // 组里只有这一张卡片时不留占位：「打开方式」直接贴到卡片右缘，否则会白留一段
+  // 和分享按钮等宽的空白。
+  const showSharePlaceholder = shareEntryAvailable && !canShare && reserveShareSlot;
+  const cardClassName = 'artifact-preview-card-row group flex min-h-[66px] items-center gap-3 px-4 py-3 transition-colors w-full text-left rounded-xl';
+  const iconClassName = 'h-full w-full';
+  const localServiceUrl = artifact.type === ArtifactTypeValue.LocalService
+    ? artifact.url || artifact.content
+    : '';
+  const effectiveLocalServiceDirectory = artifact.type === ArtifactTypeValue.LocalService
+    ? artifact.localService?.projectDirectory?.trim() || localServiceDirectory?.trim() || ''
+    : '';
+  const localServiceProjectName = getDirectoryBaseName(effectiveLocalServiceDirectory);
+  const displaySubtitle = artifact.type === ArtifactTypeValue.LocalService && localServiceProjectName
+    ? `${localServiceProjectName} · ${descriptor.subtitle}`
+    : descriptor.subtitle;
+  const browserOpenAction = (
+    (artifact.type === ArtifactTypeValue.Html && artifact.filePath) ||
+    (artifact.type === ArtifactTypeValue.LocalService && localServiceUrl)
+  )
+    ? { label: t('artifactPreviewCardLobsterBrowser'), onOpen: handleClick }
+    : undefined;
+  const subtitle = (
+    <>
+      <span className="group-hover:hidden">{displaySubtitle}</span>
+      <span className="hidden group-hover:inline">{descriptor.hoverSubtitle}</span>
+    </>
+  );
+
+  if (supportsOpenMenu) {
+    return (
+      <div className={cardClassName}>
+        <ArtifactPreviewIdentity
+          artifact={artifact}
+          descriptor={descriptor}
+          subtitle={subtitle}
+          subtitleTitle={effectiveLocalServiceDirectory || undefined}
+          iconContainerClassName="flex-shrink-0 w-6 h-6 flex items-center justify-center"
+          iconClassName={iconClassName}
+          titleClassName="text-[16px] font-medium text-foreground truncate"
+          subtitleClassName="text-xs text-secondary truncate"
+          unwrapped
+          contentButtonProps={{
+            type: 'button',
+            onClick: handleClick,
+            className: 'flex-1 min-w-0 text-left cursor-pointer bg-transparent border-none p-0',
+          }}
+        />
+        <button
+          ref={dropdownAnchorRef as React.RefObject<HTMLButtonElement>}
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            setDropdownOpen(v => {
+              const nextOpen = !v;
+              reportArtifactPreviewAction({
+                actionType: 'open_menu_toggle',
+                source: 'conversation_artifact_card',
+                artifact,
+                params: {
+                  targetOpen: nextOpen,
+                },
+              });
+              return nextOpen;
+            });
+          }}
+          className="artifact-preview-card-action ml-auto inline-flex h-9 flex-shrink-0 items-center justify-center gap-1 rounded-lg border-[0.5px] border-[#B5B5B5] dark:border-border bg-transparent px-3 text-sm font-medium text-foreground transition-colors hover:bg-surface-raised"
+          aria-label={t('artifactPreviewCardOpenWith')}
+        >
+          <i
+            className="iconfont icon-NW_icon_dakaifangshi"
+            style={{ fontSize: 16, lineHeight: 1 }}
+            aria-hidden="true"
+          />
+          <span>{t('artifactPreviewCardOpenWith')}</span>
+        </button>
+        {canShare ? (
+          <button
+            type="button"
+            onClick={handleShareClick}
+            className="artifact-preview-card-action inline-flex h-9 flex-shrink-0 items-center justify-center gap-1.5 rounded-lg border-[0.5px] border-[#B5B5B5] dark:border-border bg-transparent px-3 text-sm font-medium text-foreground transition-colors hover:bg-surface-raised"
+            aria-label={t('htmlShare')}
+          >
+            <i
+              className="iconfont icon-NC_icon_dakaixinyeqian"
+              style={{ fontSize: 16, lineHeight: 1 }}
+              aria-hidden="true"
+            />
+            <span>{t('htmlShare')}</span>
+          </button>
+        ) : showSharePlaceholder ? (
+          <ShareButtonPlaceholder />
+        ) : null}
+        {dropdownOpen && (
+          <OpenDropdown
+            anchorRef={dropdownAnchorRef as React.RefObject<HTMLElement>}
+            artifact={artifact}
+            filePath={artifact.filePath}
+            browserUrl={artifact.type === ArtifactTypeValue.LocalService ? localServiceUrl : undefined}
+            browserProjectDirectory={
+              artifact.type === ArtifactTypeValue.LocalService
+                ? effectiveLocalServiceDirectory || undefined
+                : undefined
+            }
+            revealFolderPath={
+              artifact.type === ArtifactTypeValue.LocalService
+                ? effectiveLocalServiceDirectory || undefined
+                : undefined
+            }
+            browserOpenAction={browserOpenAction}
+            onClose={() => setDropdownOpen(false)}
+          />
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div className={cardClassName}>
+      <button
+        type="button"
+        onClick={handleClick}
+        className="flex min-w-0 flex-1 items-center gap-3 bg-transparent p-0 text-left cursor-pointer"
+      >
+        <ArtifactPreviewIdentity
+          artifact={artifact}
+          descriptor={descriptor}
+          subtitle={subtitle}
+          subtitleTitle={effectiveLocalServiceDirectory || undefined}
+          iconContainerClassName="flex-shrink-0 w-6 h-6 flex items-center justify-center"
+          iconClassName={iconClassName}
+          contentClassName="flex-1 min-w-0"
+          titleClassName="text-[16px] font-medium text-foreground truncate"
+          subtitleClassName="text-xs text-secondary truncate"
+          unwrapped
+        />
+        <div className="flex-shrink-0 flex items-center gap-1 text-primary text-sm font-medium leading-none">
+          <ArrowTopRightOnSquareIcon className="w-4 h-4 shrink-0" />
+          <span>{t('artifactOpen')}</span>
+        </div>
+      </button>
+      {canShare ? (
+        <button
+          type="button"
+          onClick={handleShareClick}
+          className="artifact-preview-card-action inline-flex h-9 flex-shrink-0 items-center justify-center gap-1.5 rounded-lg border-[0.5px] border-[#B5B5B5] dark:border-border bg-transparent px-3 text-sm font-medium text-foreground transition-colors hover:bg-surface-raised"
+          aria-label={t('htmlShare')}
+        >
+          <i
+            className="iconfont icon-NC_icon_dakaixinyeqian"
+            style={{ fontSize: 16, lineHeight: 1 }}
+            aria-hidden="true"
+          />
+          <span>{t('htmlShare')}</span>
+        </button>
+      ) : showSharePlaceholder ? (
+        <ShareButtonPlaceholder />
+      ) : null}
+    </div>
+  );
+};
+
+export default ArtifactPreviewCard;

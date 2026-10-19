@@ -1,0 +1,23 @@
+{
+  "emoji": "🧵",
+  "os": [
+    "darwin",
+    "linux"
+  ],
+  "requires": {
+    "bins": [
+      "tmux"
+    ]
+  },
+  "install": [
+    {
+      "id": "brew",
+      "kind": "brew",
+      "formula": "tmux",
+      "bins": [
+        "tmux"
+      ],
+      "label": "Install tmux (brew)"
+    }
+  ]
+}

@@ -1,0 +1,627 @@
+import { describe, expect, test } from 'vitest';
+
+import { DeliveryMode } from '../../../scheduledTask/constants';
+import type { ScheduledTask, ScheduledTaskConversationOption } from '../../../scheduledTask/types';
+import { i18nService } from '../../services/i18n';
+import type { Model } from '../../store/slices/modelSlice';
+import {
+  channelOptionMatchesSelection,
+  conversationOptionMatchesValue,
+  formatDateTimeMinute,
+  formatDeliveryLabel,
+  formatElapsedDuration,
+  formatScheduledTaskLastError,
+  formatScheduledTaskRunError,
+  getTaskDisplayStatus,
+  isEngineInternalSessionKey,
+  isSavedTaskModelRefTrusted,
+  isScheduledTaskModelUnavailable,
+  stripCronMetadataPrefix,
+  TaskDisplayStatus,
+} from './utils';
+
+function makeTask(overrides: {
+  enabled?: boolean;
+  runningAtMs?: number | null;
+  lastRunAtMs?: number | null;
+  lastStatus?: ScheduledTask['state']['lastStatus'];
+  lastError?: string | null;
+  payloadModel?: string;
+}): ScheduledTask {
+  return {
+    id: 'task-1',
+    name: 'Task',
+    description: '',
+    enabled: overrides.enabled ?? true,
+    schedule: { kind: 'cron', expr: '0 9 * * *' },
+    sessionTarget: 'isolated',
+    wakeMode: 'now',
+    payload: {
+      kind: 'agentTurn',
+      message: 'hello',
+      ...(overrides.payloadModel !== undefined ? { model: overrides.payloadModel } : {}),
+    },
+    delivery: { mode: 'none' },
+    agentId: null,
+    sessionKey: null,
+    state: {
+      nextRunAtMs: null,
+      lastRunAtMs: overrides.lastRunAtMs ?? null,
+      lastStatus: overrides.lastStatus ?? null,
+      lastError: overrides.lastError ?? null,
+      lastDurationMs: null,
+      runningAtMs: overrides.runningAtMs ?? null,
+      consecutiveErrors: 0,
+    },
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  } as ScheduledTask;
+}
+
+function makeServerModel(id: string): Model {
+  return { id, name: id, isServerModel: true };
+}
+
+describe('getTaskDisplayStatus', () => {
+  test('running wins over everything, including paused', () => {
+    expect(getTaskDisplayStatus(makeTask({ runningAtMs: 123, enabled: false }))).toBe(
+      TaskDisplayStatus.Running,
+    );
+    expect(getTaskDisplayStatus(makeTask({ lastStatus: 'running' }))).toBe(
+      TaskDisplayStatus.Running,
+    );
+  });
+
+  test('disabled task shows paused regardless of last result', () => {
+    expect(getTaskDisplayStatus(makeTask({ enabled: false, lastStatus: 'error' }))).toBe(
+      TaskDisplayStatus.Paused,
+    );
+  });
+
+  // 引擎的 lastStatus='running' 会残留：run 开始时写进 job state，结束时的写回
+  // 一旦被丢（2026-09-27 当天 116 次 started 对 115 次 finished，17:41:15 那一轮
+  // 永远没有结局事件）就一直留到下一轮成功才被覆盖；而引擎从不写 runningAtMs，
+  // 这个标记是界面判「运行中」的唯一依据。没有时效护栏时卡片会永远显示运行中，
+  // 用户看到的就是「上个任务没停止，还显示执行 26 分钟」。
+  test('a stale running marker stops counting as running', () => {
+    const staleStartMs = Date.now() - 15 * 60 * 1000 - 1_000;
+    expect(
+      getTaskDisplayStatus(makeTask({ lastStatus: 'running', lastRunAtMs: staleStartMs })),
+    ).not.toBe(TaskDisplayStatus.Running);
+  });
+
+  test('a fresh running marker still wins', () => {
+    expect(
+      getTaskDisplayStatus(makeTask({ lastStatus: 'running', lastRunAtMs: Date.now() - 30_000 })),
+    ).toBe(TaskDisplayStatus.Running);
+  });
+
+  test('without a start timestamp the running marker is trusted', () => {
+    // 没有起点就无从谈「陈旧」：宁可多显示一会儿运行中，也不能把真在跑的任务
+    // 说成没跑。
+    expect(getTaskDisplayStatus(makeTask({ lastStatus: 'running', lastRunAtMs: null }))).toBe(
+      TaskDisplayStatus.Running,
+    );
+  });
+
+  test('enabled task reflects the last run result', () => {
+    expect(getTaskDisplayStatus(makeTask({ lastStatus: 'success' }))).toBe(
+      TaskDisplayStatus.Success,
+    );
+    expect(getTaskDisplayStatus(makeTask({ lastStatus: 'error' }))).toBe(TaskDisplayStatus.Error);
+    expect(getTaskDisplayStatus(makeTask({ lastStatus: 'skipped' }))).toBe(
+      TaskDisplayStatus.Skipped,
+    );
+  });
+
+  test('enabled task without any run shows never', () => {
+    expect(getTaskDisplayStatus(makeTask({}))).toBe(TaskDisplayStatus.Never);
+  });
+});
+
+describe('isScheduledTaskModelUnavailable', () => {
+  const syncedModels = [makeServerModel('glm-5.1'), makeServerModel('qwen3.7-max')];
+
+  test('flags a saved model that no longer resolves after the catalog synced', () => {
+    expect(isScheduledTaskModelUnavailable(
+      makeTask({ payloadModel: 'lobsterai-server/kimi-k2.5' }),
+      syncedModels,
+    )).toBe(true);
+  });
+
+  test('keeps quiet while the server model list has not synced yet', () => {
+    const bootstrapOnly = [{ id: 'local-model', name: 'local' }];
+    expect(isScheduledTaskModelUnavailable(
+      makeTask({ payloadModel: 'lobsterai-server/kimi-k2.5' }),
+      bootstrapOnly,
+    )).toBe(false);
+  });
+
+  test('a still-resolvable model (ref or bare id) is not flagged', () => {
+    expect(isScheduledTaskModelUnavailable(
+      makeTask({ payloadModel: 'lobsterai-server/glm-5.1' }),
+      syncedModels,
+    )).toBe(false);
+    expect(isScheduledTaskModelUnavailable(
+      makeTask({ payloadModel: 'glm-5.1' }),
+      syncedModels,
+    )).toBe(false);
+  });
+
+  test('tasks without a saved payload model are never flagged', () => {
+    expect(isScheduledTaskModelUnavailable(makeTask({}), syncedModels)).toBe(false);
+    expect(isScheduledTaskModelUnavailable(makeTask({ payloadModel: '' }), syncedModels)).toBe(
+      false,
+    );
+  });
+
+  test('flags a catalog miss even when the last run succeeded', () => {
+    // An admin disabling a model removes it from the synced list while the
+    // engine's config-synced allowlist still admits it (until the next
+    // login/sync), so runs can stay green for a while — the banner is the only
+    // signal the model is gone. Its copy states the fact and suggests
+    // switching (no "next run will fail" prediction), so showing it next to a
+    // green run status is not a contradiction.
+    expect(isScheduledTaskModelUnavailable(
+      makeTask({ payloadModel: 'lobsterai-server/kimi-k2.5', lastStatus: 'success' }),
+      syncedModels,
+    )).toBe(true);
+  });
+
+  test('flags the task when the engine allowlist rejected the model', () => {
+    // The engine's own verdict (payload.model rejected by allowlist) is the
+    // strongest signal — it fires even while the catalog still lists the model.
+    expect(isScheduledTaskModelUnavailable(
+      makeTask({
+        payloadModel: 'lobsterai-server/glm-5.1',
+        lastStatus: 'error',
+        lastError: 'cron payload.model "lobsterai-server/glm-5.1" rejected by agents.defaults.models allowlist',
+      }),
+      syncedModels,
+    )).toBe(true);
+  });
+
+  test('flags the new-shape engine rejection (automation model override)', () => {
+    // 2026-09-22 实测：引擎换过文案，前缀从 "cron payload.model" 变成
+    // "automation model override"，并且不再有 "allowlist" 字样。只认旧文案的正则
+    // 整条失配 —— 生产上这条报错英文原文直接透出，main 侧自动重试也一起哑掉。
+    // payloadModel 特意取目录里存在的模型，确保命中只可能来自引擎裁决这一条判据。
+    expect(isScheduledTaskModelUnavailable(
+      makeTask({
+        payloadModel: 'lobsterai-server/glm-5.1',
+        lastStatus: 'error',
+        lastError:
+          "automation model override 'kimi-k2.5' rejected by agents.defaults.models: kimi-k2.5 is not in [deepseek-v4-flash-0731, qwen3.6-flash, (天翼云版) DeepSeek-V4-Flash]",
+      }),
+      syncedModels,
+    )).toBe(true);
+  });
+
+  test('flags the new-shape rejection when the policy allow list is the rejecting path', () => {
+    expect(isScheduledTaskModelUnavailable(
+      makeTask({
+        payloadModel: 'lobsterai-server/glm-5.1',
+        lastStatus: 'error',
+        lastError:
+          "automation model override 'openai/gpt-5.5' rejected by agents.defaults.modelPolicy.allow: openai/gpt-5.5 is not in [qwen3.6-flash]",
+      }),
+      syncedModels,
+    )).toBe(true);
+  });
+
+  test('a malformed model ref is not "unavailable" (switching models would not help)', () => {
+    expect(isScheduledTaskModelUnavailable(
+      makeTask({
+        payloadModel: 'lobsterai-server/glm-5.1',
+        lastStatus: 'error',
+        lastError: "automation model override 'openai/' rejected: invalid model: openai/",
+      }),
+      syncedModels,
+    )).toBe(false);
+  });
+
+  test('flags the task when the engine says model not found even if the catalog lists it', () => {
+    expect(isScheduledTaskModelUnavailable(
+      makeTask({
+        payloadModel: 'lobsterai-server/glm-5.1',
+        lastStatus: 'error',
+        lastError: 'FailoverError: model "glm-5.1" not found',
+      }),
+      syncedModels,
+    )).toBe(true);
+  });
+
+  test('engine hiccup errors do not trigger the model-unavailable banner', () => {
+    // 502/timeouts are server-side trouble, not "the model is gone" — the
+    // model still resolves and the red error banner already covers them.
+    expect(isScheduledTaskModelUnavailable(
+      makeTask({
+        payloadModel: 'lobsterai-server/glm-5.1',
+        lastStatus: 'error',
+        lastError: 'FailoverError: HTTP 502: "Token proxy upstream error"',
+      }),
+      syncedModels,
+    )).toBe(false);
+  });
+});
+
+describe('isSavedTaskModelRefTrusted', () => {
+  test('trusts an untouched ref whose last run succeeded', () => {
+    expect(isSavedTaskModelRefTrusted(
+      makeTask({ payloadModel: 'lobsterai-server/kimi-k2.5', lastStatus: 'success' }),
+      'lobsterai-server/kimi-k2.5',
+    )).toBe(true);
+  });
+
+  test('does not trust the ref when the last run failed', () => {
+    expect(isSavedTaskModelRefTrusted(
+      makeTask({ payloadModel: 'lobsterai-server/kimi-k2.5', lastStatus: 'error' }),
+      'lobsterai-server/kimi-k2.5',
+    )).toBe(false);
+  });
+
+  test('does not trust a ref the user changed away from and back to a different value', () => {
+    expect(isSavedTaskModelRefTrusted(
+      makeTask({ payloadModel: 'lobsterai-server/kimi-k2.5', lastStatus: 'success' }),
+      'lobsterai-server/glm-5.1',
+    )).toBe(false);
+  });
+});
+
+describe('formatScheduledTaskLastError', () => {
+  test('replaces a skipped local provider preflight failure with friendly copy', () => {
+    const rawError = 'Agent cron job uses lobsterai-server/qwen3.6-flash but the local provider endpoint is not reachable at http://127.0.0.1:50106/v1. Skipping this cron run; OpenClaw will retry the provider preflight on a later scheduled run. Last error: TimeoutError: request timed out';
+
+    expect(formatScheduledTaskLastError(rawError)).toBe(
+      i18nService.t('scheduledTasksLocalProviderRetrying'),
+    );
+  });
+
+  test('uses neutral task-model copy for an ambiguous rate-limit error', () => {
+    expect(formatScheduledTaskLastError(
+      'FailoverError: API rate limit reached. Please try again later.',
+    )).toBe(i18nService.t('scheduledTasksModelTemporarilyUnavailable'));
+  });
+
+  test('replaces an unavailable task model error with friendly copy', () => {
+    // Model-not-found and the cron allowlist rejection share one root cause
+    // (task's stored model ref is unavailable), so both route to the
+    // re-pick-the-model copy instead of the generic settings guidance.
+    expect(formatScheduledTaskLastError('Model qwen3.6-plus was not found')).toBe(
+      i18nService.t('scheduledTasksFormValidationModelUnavailable'),
+    );
+  });
+
+  test('replaces a cron model allowlist rejection with friendly copy', () => {
+    const rawError = "cron payload.model 'deepseek-v4-pro-0813' rejected by agents.defaults.models allowlist: deepseek-v4-pro-0813 is not in [qwen3.6-flash]";
+
+    expect(formatScheduledTaskLastError(rawError)).toBe(
+      i18nService.t('scheduledTasksFormValidationModelUnavailable'),
+    );
+  });
+
+  test('replaces the new-shape engine rejection with friendly copy', () => {
+    // 用户实际看到的那条（2026-09-22 截图）：模型被停用后，任务详情与运行历史
+    // 直接透出这段英文。文案换成中文，判定见 modelUnavailable.ts。
+    const rawError =
+      "automation model override 'kimi-k2.5' rejected by agents.defaults.models: kimi-k2.5 is not in [deepseek-v4-flash-0731, qwen3.6-flash, (天翼云版) DeepSeek-V4-Flash]";
+
+    expect(formatScheduledTaskLastError(rawError)).toBe(
+      i18nService.t('scheduledTasksFormValidationModelUnavailable'),
+    );
+  });
+
+  test('replaces the engine channel-required delivery error with friendly copy', () => {
+    const rawError = 'Channel is required (no configured channels detected). Run 企业AI工作台 channels add to configure one, or pass --channel <channel> after enabling a channel. Use 企业AI工作台 channels list --all to see available channel ids. Set delivery.channel explicitly or use a main session with a previous channel.';
+
+    expect(formatScheduledTaskLastError(rawError)).toBe(
+      i18nService.t('scheduledTasksDeliveryChannelRequired'),
+    );
+  });
+
+  test('replaces the missing engine provider credentials error with friendly copy', () => {
+    const rawError = 'FailoverError: No API key found for provider "企业AI工作台". Auth store: C:\\Users\\cy599\\AppData\\Roaming\\NextWorkDev\\openclaw\\state\\agents\\main\\agent\\auth-profiles.json (agentDir: C:\\Users\\cy599\\AppData\\Roaming\\NextWorkDev\\openclaw\\state\\agents\\main\\agent). Configure auth for this agent (openclaw agents add <id>) or copy only portable static auth profiles from the main agentDir.';
+
+    expect(formatScheduledTaskLastError(rawError)).toBe(
+      i18nService.t('coworkErrorAuthMissing'),
+    );
+  });
+
+  test('replaces the engine legacy workspace-state block with friendly copy', () => {
+    // Copied verbatim off a real failing task's state_json. The engine throws
+    // this on every agent turn while a retired workspace-state file sits in the
+    // workspace, and it tells the user to run a CLI they have no way to run.
+    const rawError =
+      'Legacy workspace setup state requires migration for c:\\users\\cy599\\appdata\\roaming\\nextworkdev\\openclaw-8.1\\state\\workspace-main; run openclaw doctor --fix.';
+
+    expect(formatScheduledTaskLastError(rawError)).toBe(
+      i18nService.t('scheduledTasksLegacyWorkspaceData'),
+    );
+    // Run-history rows and the run-session modal reach the same copy through
+    // this sibling, which delegates to the rewrite above.
+    expect(formatScheduledTaskRunError(rawError)).toBe(
+      i18nService.t('scheduledTasksLegacyWorkspaceData'),
+    );
+  });
+
+  test('falls back to localized copy for unrelated English task errors', () => {
+    // 2026-09-24 用户要求「所有报错都要中文」：分类没认出来的英文模板不再原样
+    // 透出，统一换成通用失败提示（引擎原文仍在 run.error 与 main 日志里）。
+    expect(formatScheduledTaskLastError('Custom scheduler error: job-state-corrupted')).toBe(
+      i18nService.t('coworkErrorUnknown'),
+    );
+  });
+
+  test('keeps empty and already-localized text unchanged', () => {
+    // 成功 run 的 error 是 null/空串，调用方靠原样返回值判空；引擎自己的中文
+    // 友好提示与我们自己写的文案也不再改写。
+    expect(formatScheduledTaskLastError('')).toBe('');
+    expect(formatScheduledTaskLastError('   ')).toBe('   ');
+    expect(formatScheduledTaskLastError('任务执行时工作区被占用')).toBe('任务执行时工作区被占用');
+  });
+});
+
+describe('formatScheduledTaskRunError', () => {
+  test('sanitizes internal brand/provider names out of a run error', () => {
+    const rawError =
+      'Agent cron job uses lobsterai-server/qwen3.6-plus but the local provider endpoint is not reachable at http://127.0.0.1:59639/v1. Skipping this cron run; OpenClaw will retry the provider preflight on a later scheduled run. Last error: TimeoutError: request timed out';
+
+    const formatted = formatScheduledTaskRunError(rawError);
+    // The preflight-skip branch rewrites the whole message to friendly copy,
+    // so no internal name should survive.
+    expect(formatted).not.toMatch(/lobster|openclaw/i);
+  });
+
+  test('strips the lobsterai provider prefix from a generic run error', () => {
+    const rawError = 'lobsterai-server/qwen3.6-plus returned 500: upstream timeout';
+    const formatted = formatScheduledTaskRunError(rawError);
+    // No internal brand/provider name should reach the user.
+    expect(formatted).not.toMatch(/lobster|openclaw/i);
+  });
+
+  test('returns empty string for null/empty input', () => {
+    expect(formatScheduledTaskRunError(null)).toBe('');
+    expect(formatScheduledTaskRunError(undefined)).toBe('');
+    expect(formatScheduledTaskRunError('')).toBe('');
+  });
+});
+
+describe('formatScheduledTaskRunError', () => {
+  test('sanitizes internal brand/provider names out of a run error', () => {
+    const rawError =
+      'Agent cron job uses lobsterai-server/qwen3.6-plus but the local provider endpoint is not reachable at http://127.0.0.1:59639/v1. Skipping this cron run; OpenClaw will retry the provider preflight on a later scheduled run. Last error: TimeoutError: request timed out';
+
+    const formatted = formatScheduledTaskRunError(rawError);
+    // The preflight-skip branch rewrites the whole message to friendly copy,
+    // so no internal name should survive.
+    expect(formatted).not.toMatch(/lobster|openclaw/i);
+  });
+
+  test('strips the lobsterai provider prefix from a generic run error', () => {
+    const rawError = 'lobsterai-server/qwen3.6-plus returned 500: upstream timeout';
+    const formatted = formatScheduledTaskRunError(rawError);
+    // No internal brand/provider name should reach the user.
+    expect(formatted).not.toMatch(/lobster|openclaw/i);
+  });
+
+  test('returns empty string for null/empty input', () => {
+    expect(formatScheduledTaskRunError(null)).toBe('');
+    expect(formatScheduledTaskRunError(undefined)).toBe('');
+    expect(formatScheduledTaskRunError('')).toBe('');
+  });
+});
+
+describe('formatElapsedDuration', () => {
+  test('formats seconds, minutes and hours', () => {
+    expect(formatElapsedDuration(0)).toBe('0s');
+    expect(formatElapsedDuration(42_000)).toBe('42s');
+    expect(formatElapsedDuration(3 * 60_000 + 12_000)).toBe('3m 12s');
+    expect(formatElapsedDuration(65 * 60_000)).toBe('1h 05m');
+  });
+
+  test('handles invalid input', () => {
+    expect(formatElapsedDuration(-5)).toBe('0s');
+    expect(formatElapsedDuration(Number.NaN)).toBe('0s');
+  });
+});
+
+describe('conversationOptionMatchesValue', () => {
+  const conversationId = 'weixin-bot-1:direct:wxid_zhangsan@im.wechat';
+
+  test('matches the saved bare peer id regardless of casing', () => {
+    // Saved targets carry the channel-native casing while conversation ids
+    // derive from lowercased OpenClaw session keys.
+    expect(
+      conversationOptionMatchesValue(
+        'openclaw-weixin',
+        conversationId,
+        'WxId_ZhangSan@im.wechat',
+      ),
+    ).toBe(true);
+  });
+
+  test('matches full conversation ids and trailing segments', () => {
+    expect(conversationOptionMatchesValue('openclaw-weixin', conversationId, conversationId)).toBe(
+      true,
+    );
+    expect(
+      conversationOptionMatchesValue(
+        'openclaw-weixin',
+        conversationId,
+        'direct:wxid_zhangsan@im.wechat',
+      ),
+    ).toBe(true);
+  });
+
+  test('rejects different peers and empty values', () => {
+    expect(
+      conversationOptionMatchesValue('openclaw-weixin', conversationId, 'someone-else@im.wechat'),
+    ).toBe(false);
+    expect(conversationOptionMatchesValue('openclaw-weixin', conversationId, '')).toBe(false);
+  });
+});
+
+describe('channelOptionMatchesSelection', () => {
+  test('single-instance options match regardless of the saved accountId', () => {
+    const option = { value: 'openclaw-weixin', label: 'WeChat' };
+    expect(channelOptionMatchesSelection(option, 'openclaw-weixin', undefined)).toBe(true);
+    expect(channelOptionMatchesSelection(option, 'openclaw-weixin', 'weixin-bot-1')).toBe(
+      true,
+    );
+    expect(channelOptionMatchesSelection(option, 'telegram', undefined)).toBe(false);
+  });
+
+  test('multi-instance options require the exact accountId', () => {
+    const option = { value: 'feishu', label: '生产实例', accountId: '5ba0851a' };
+    expect(channelOptionMatchesSelection(option, 'feishu', '5ba0851a')).toBe(true);
+    expect(channelOptionMatchesSelection(option, 'feishu', 'other')).toBe(false);
+    expect(channelOptionMatchesSelection(option, 'feishu', undefined)).toBe(false);
+  });
+});
+
+describe('formatDeliveryLabel', () => {
+  const conversation: ScheduledTaskConversationOption = {
+    conversationId: 'weixin-bot-1:direct:wxid_zhangsan@im.wechat',
+    platform: 'weixin',
+    coworkSessionId: 'session-1',
+    lastActiveAt: 1,
+    peerKind: 'direct',
+    displayName: '张三',
+  };
+
+  test('resolves the saved target to the friendly conversation name', () => {
+    const label = formatDeliveryLabel(
+      {
+        mode: DeliveryMode.Announce,
+        channel: 'openclaw-weixin',
+        to: 'WxId_ZhangSan@im.wechat',
+      },
+      { conversations: [conversation] },
+    );
+    expect(label).toContain('张三');
+    expect(label).not.toContain('WxId_ZhangSan');
+  });
+
+  test('falls back to the parsed target when no conversation matches', () => {
+    const label = formatDeliveryLabel(
+      { mode: DeliveryMode.Announce, channel: 'openclaw-weixin', to: 'someone-else@im.wechat' },
+      { conversations: [conversation] },
+    );
+    expect(label).toContain('someone-else');
+  });
+
+  test('shows the channel instance name the form picker uses, without mode jargon', () => {
+    const channels = [
+      { value: 'feishu', label: '1 号', accountId: 'acc-1' },
+      { value: 'feishu', label: '2 号', accountId: 'acc-2' },
+    ];
+    const label = formatDeliveryLabel(
+      { mode: DeliveryMode.Announce, channel: 'feishu', accountId: 'acc-2', to: 'wangning' },
+      { channels },
+    );
+    expect(label).toContain('2 号');
+    expect(label).toContain('wangning');
+    expect(label).not.toContain(i18nService.t('scheduledTasksFormDeliveryModeAnnounce'));
+  });
+});
+
+describe('formatDateTimeMinute', () => {
+  test('drops seconds from the rendered timestamp', () => {
+    const label = formatDateTimeMinute(new Date(2026, 6, 6, 13, 0, 59));
+    expect(label).toMatch(/\d{1,2}:\d{2}/);
+    expect(label).not.toContain(':59');
+  });
+});
+
+describe('stripCronMetadataPrefix', () => {
+  test('removes the cron routing tag from the prompt', () => {
+    expect(
+      stripCronMetadataPrefix('[cron:e49b2a3b-0030 科技早报] 请收集并总结新闻'),
+    ).toBe('请收集并总结新闻');
+  });
+
+  test('keeps text without a cron tag unchanged', () => {
+    expect(stripCronMetadataPrefix('普通消息 [cron:not-a-prefix]')).toBe(
+      '普通消息 [cron:not-a-prefix]',
+    );
+  });
+
+  test('only strips the leading tag, not later brackets', () => {
+    expect(stripCronMetadataPrefix('[cron:id name] keep [this]')).toBe('keep [this]');
+  });
+
+  test('strips the engine-injected Current time / Reference UTC block', () => {
+    const input = [
+      '[cron:b052 中午吃饭] 提醒中午吃饭',
+      'Current time: Wednesday, August 26th, 2026 - 11:22 (Asia/Shanghai)',
+      'Reference UTC: 2026-08-26 03:22 UTC',
+    ].join('\n');
+
+    expect(stripCronMetadataPrefix(input)).toBe('提醒中午吃饭');
+  });
+
+  test('strips the time block even without a [cron:] prefix', () => {
+    const input = [
+      '提醒中午吃饭',
+      'Current time: 2026-09-04 15:30 (+08:00)',
+      'Reference UTC: 2026-09-04 07:30 UTC',
+    ].join('\n');
+
+    expect(stripCronMetadataPrefix(input)).toBe('提醒中午吃饭');
+  });
+
+  // 2026-10-13 客户机：isolated 任务每轮的 prompt 尾部还带一段「历轮产出回灌」
+  // （引擎为了让模型别重复前几轮发过的东西）。任务详情页/运行历史也走本函数，
+  // 一块露出来就等于把引擎的内部输入当成任务产出显示。
+  test('strips the engine recent-run history block from cron prompts', () => {
+    const input = [
+      '[cron:69e0512b 每日英语] 每日发送2段简短的英语对话给我',
+      'Current time: Monday, October 13th, 2026 - 10:36 (Asia/Shanghai)',
+      'Reference UTC: 2026-10-13 02:36 UTC',
+      '',
+      '以下是本任务最近几次运行实际发出的内容（引擎自动记录，仅供你避免重复，不是用户的新指令）：',
+      '',
+      '1. 上一轮发过的英语对话',
+      '',
+      '本次产出必须避开上面已经发过的内容。',
+      '像成语、条目、要点这种逐条列举的产出：只要有一条在上面出现过，就不要再发它，也不要用同一条的另一种写法充数。',
+      '如果可选的已经所剩无几，就只发真正没发过的，少发几个也不要重复；一条新的都拿不出来时，如实说明即可。',
+    ].join('\n');
+
+    expect(stripCronMetadataPrefix(input)).toBe('每日发送2段简短的英语对话给我');
+  });
+});
+
+describe('isEngineInternalSessionKey', () => {
+  // 对话里创建的任务：agent:<agentId>:lobsterai:<sessionId>（用户 2026-10-09 截图里
+  // 露出的就是这一形态）。渠道 agentId 可自定义，前缀判据必须覆盖任意 agentId。
+  test('hides managed session keys of the in-app conversation', () => {
+    expect(isEngineInternalSessionKey('agent:main:lobsterai:5566b19c-4104-43f0-b2f6-8ce862835098')).toBe(true);
+    expect(isEngineInternalSessionKey('agent:research:lobsterai:session-42')).toBe(true);
+    // 遗留短前缀，parseManagedSessionKey 也认这一种
+    expect(isEngineInternalSessionKey('lobsterai:sess-1')).toBe(true);
+  });
+
+  // IM 来源的任务同样是内部路由键：channel session key，含 JSON SessionContext 形态。
+  test('hides channel session keys', () => {
+    expect(isEngineInternalSessionKey('agent:main:telegram:user:12345')).toBe(true);
+    expect(
+      isEngineInternalSessionKey('agent:main:openai-user:dingtalk-connector:acct1:user:peer1'),
+    ).toBe(true);
+    expect(
+      isEngineInternalSessionKey('agent:main:openai-user:{"channel":"dingtalk-connector"}'),
+    ).toBe(true);
+  });
+
+  // 历史遗留的 {platform}:{conversationId} 短形态仍照原样展示。
+  test('keeps legacy short forms visible', () => {
+    expect(isEngineInternalSessionKey('popo:ou_someuser')).toBe(false);
+    expect(isEngineInternalSessionKey('custom:opaque:key:value')).toBe(false);
+  });
+
+  test('treats empty values as nothing to show', () => {
+    expect(isEngineInternalSessionKey(null)).toBe(false);
+    expect(isEngineInternalSessionKey(undefined)).toBe(false);
+    expect(isEngineInternalSessionKey('   ')).toBe(false);
+  });
+});

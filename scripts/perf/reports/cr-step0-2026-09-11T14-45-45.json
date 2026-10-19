@@ -1,0 +1,126 @@
+{
+  "ts": "2026-09-11T14-45-45",
+  "port": 47880,
+  "model": "deepseek-v4-flash-0731",
+  "ttftStats": {
+    "n": 19,
+    "min": 1011,
+    "p50": 1175,
+    "p90": 22155,
+    "max": 52125,
+    "mean": 4969
+  },
+  "classifyCases": [
+    {
+      "name": "打招呼",
+      "latencyMs": 1284,
+      "ok": true,
+      "parsed": {
+        "complexity": "simple",
+        "category": "chitchat"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们需要判断当前请求。当前的请求是“你好”。这是一个问候，属于闲聊（chitchat）。复杂度是简单（simple）。输出JSON。{\"category\": \"chitchat\", \"complexity\": \"simple\"}"
+    },
+    {
+      "name": "简单事实",
+      "latencyMs": 1249,
+      "ok": true,
+      "parsed": {
+        "complexity": "medium",
+        "category": "qa:knowledge"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们需要根据规则对当前请求进行分类。当前请求是“JavaScript 的闭包是什么？”，这是一个知识问答，关于编程概念。类别应该是 qa:knowledge。复杂度呢？这是一个概念解释，需要组织知识，但不复杂，应该是 medium。注意规则说简单只用于真正无需组织的一句话任务，这显然需要解释。所以复杂度 medium。输出 JSON。{\"category\": \"qa:knowledge\", \"co"
+    },
+    {
+      "name": "反低估-润色",
+      "latencyMs": 3476,
+      "ok": true,
+      "parsed": null,
+      "complexityOk": false,
+      "categoryOk": null,
+      "raw": "我们只需要对当前请求分类。当前请求是帮我把这段产品文案润色一下。这段文案很短，但任务本身是润色，内容简单。根据规则，润色动作本身不是简单任务，但这里内容非常短且简单，属于一句话级别，因此复杂度可以算simple或medium？注意规则说翻译、总结、概括、润色、简化这类动作本身不是简单任务，复杂度取决于被处理内容。这里内容只有一句话，很短，但润色需要组织语言，属于medium？但规则说simple只"
+    },
+    {
+      "name": "反低估-翻译",
+      "latencyMs": 3375,
+      "ok": true,
+      "parsed": {
+        "complexity": "medium",
+        "category": "translation"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们需要判断当前请求。用户说\"翻译这段技术文档：The gateway serializes requests through a single event loop and applies token-bucket rate limiting per session.\"\n\n这是翻译任务。类别显然是 translation。\n\n复杂度：内容是技术文档，涉及网关、事件循环、令牌桶限流。虽然只是一句话"
+    },
+    {
+      "name": "代码重构",
+      "latencyMs": 1086,
+      "ok": true,
+      "parsed": {
+        "complexity": "complex",
+        "category": "code:generation"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们只需要处理当前请求。当前请求是\"帮我重构这段代码，现在耦合太重了，改一处崩三处\"。这是一条代码重构请求，属于代码生成或调试？重构代码属于代码生成，因为要修改代码结构。但可能也涉及调试？主要是重构，所以category是code:generation。复杂度：重构有技术深度，涉及多步，所以complex。注意动作是重构，但内容复杂。输出JSON。{\"category\": \"code:genera"
+    },
+    {
+      "name": "并发排查",
+      "latencyMs": 1225,
+      "ok": true,
+      "parsed": {
+        "complexity": "complex",
+        "category": "code:debugging"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们只需要处理当前请求。历史为空。当前请求是\"这个 bug 为什么只在并发的时候出现？帮我排查一下思路\"。这明显是代码调试相关，类别 code:debugging。复杂度：涉及并发bug排查，需要技术深度和多步思路，应该 complex。输出JSON。{\"category\": \"code:debugging\", \"complexity\": \"complex\"}"
+    },
+    {
+      "name": "写周报",
+      "latencyMs": 1135,
+      "ok": true,
+      "parsed": {
+        "complexity": "medium",
+        "category": "writing:draft"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们根据规则，当前请求是“帮我写个周报，把这几个项目的进展汇总一下”。历史提问未提供，但当前请求本身是要求写周报并汇总项目进展。这属于写作类，且内容涉及多个项目，需要组织信息，复杂度应为medium或更高。考虑到“汇总几个项目进展”需要一定的信息整合，但不算复杂技术深度，所以复杂度为medium。类别为writing:draft。输出JSON。{\"category\": \"writing:draft"
+    },
+    {
+      "name": "方案权衡",
+      "latencyMs": 1664,
+      "ok": true,
+      "parsed": {
+        "complexity": "reasoning",
+        "category": "reasoning:analysis"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们只需要对当前消息分类。当前消息是关于方案选择的决策问题，涉及分析权衡。复杂度：需要权衡多个因素，属于reasoning:analysis。复杂度为reasoning。{\"category\": \"reasoning:analysis\", \"complexity\": \"reasoning\"}"
+    },
+    {
+      "name": "纯指代（历史延续）",
+      "latencyMs": 1100,
+      "ok": true,
+      "parsed": null,
+      "complexityOk": false,
+      "categoryOk": null,
+      "raw": "我们 need classify current request. Current request: \"那这个方案呢\" = \"what about this solution/plan?\" It refers to previous history. History: 1. want to change cache layer to distributed cache. 2. redis vs m"
+    },
+    {
+      "name": "总结上文",
+      "latencyMs": 1067,
+      "ok": true,
+      "parsed": null,
+      "complexityOk": false,
+      "categoryOk": null,
+      "raw": "我们需要判断当前请求。历史提问没有提供，用户只说“总结一下上面聊的内容”。但系统提示说我们可能会看到历史提问和当前请求。当前请求是“总结一下上面聊的内容”。这是一个指代，指代“上面聊的内容”，但这里没有历史提问，说明上面可能没有上下文。可能是一个独立请求，要求总结“上面聊的内容”，但未知。我们只能根据字面判断：这是一个总结任务。总结的内容未知，但动作是总结。复杂度取决于被总结内容的复杂度，但这里没"
+    }
+  ]
+}

@@ -1,0 +1,422 @@
+/**
+ * 翻译服务 —— 会话里那颗「译成中文 / 原文」开关的后端。
+ *
+ * 只有一条通道：**直连用户套餐的 newapi chat completions**，按候选模型依次试。
+ *
+ * 不再走服务端 `/api/translate`（2026-10-10 删除）：那个接口单条文本硬限 200 字符，
+ * 思考过程和正文动辄几千到几万字符，整批必被 `code:400 单条文本过长` 拒绝 ——
+ * 挂在那条链上等于每次点击都先白跑一趟必败的请求，真正出结果的全是这条 chat 通道。
+ *
+ * 所有请求都过同一个并发闸门（MAX_CONCURRENT_REQUESTS）：翻译请求绝不无限铺开 ——
+ * 否则一轮里几十段正文/思考同时发出去，会和 agent 自己的请求互相挤压，就是
+ * 「进程堆积、越翻越慢」的成因。
+ *
+ * 翻不出来时**返回原文**是刻意设计（正文/思考保持可读）；拿不到译文一律不冒充，
+ * 由调用方（AssistantTurnBlock）判定「整轮没翻出来」并提示用户。
+ *
+ * 译文判据：**含中文即可**（`containsChinese`），不要求中文占比过半。
+ * 早先用的是「中文占比 > 30%」，对含大量代码/英文标识符的译文必然误判 ——
+ * 一段 300 行 Python 正文的译文里中文只有个位数，占比 0.002，就被判成「没翻成功」，
+ * 于是思考能切中文、正文纹丝不动（2026-10-10 实证）。原文侧仍用「是否以中文为主」
+ * 判断要不要翻，两者判据不同、用途也不同，别合并。
+ */
+
+import { store } from '../store';
+import { authService } from './auth';
+import { modelCallCounter } from './modelCallCounter';
+
+/** 同刻在途的翻译请求上限；超出的排队，避免与 agent 请求互相挤压。 */
+const MAX_CONCURRENT_REQUESTS = 3;
+/**
+ * 翻译用模型名里的「轻量」特征：翻译量大、便宜快是首要，能力够用即可。
+ * 命中的排在候选队首，没命中的按清单原有顺序跟在后面兜底。
+ */
+const LIGHTWEIGHT_MODEL_HINTS = ['turbo', 'flash', 'mini', 'lite', 'nano'];
+/**
+ * 套餐清单拿不到（未登录 / 还没拉到）时的最后回落。
+ * ⚠️ 这只是保底：生产网关未必注册这几个名字，正常情况下候选来自清单。
+ */
+const FALLBACK_TRANSLATE_MODELS = ['qwen-turbo', 'qwen3.5-flash', 'qwen-plus'];
+/** 单次请求超时。 */
+const REQUEST_TIMEOUT_MS = 60_000;
+/** 翻译请求的输出上限。 */
+const CHAT_MAX_TOKENS = 4000;
+
+const TRANSLATE_SYSTEM_PROMPT = '你是一个专业的技术翻译助手。请将用户提供的英文文本完整翻译成简洁、易懂的中文。注意：1) 必须翻译完整，不要遗漏任何内容；2) 品牌名称（如NextPPT、GitHub、WeChat、12306、88char-search等）应保持原文不翻译；3) 连字符连接的普通词组（如time-management、web-search等）必须翻译成中文，不要当作技术标识符；4) 代码块、命令行、变量名/函数名等代码内容原样保留，只翻译其中的自然语言（注释、说明文字），不要改写代码；5) 只返回翻译结果，不要有任何解释或额外内容。';
+
+/** 文本里是否含中文字符 —— 译文侧判据的底线（见文件头「译文判据」）。 */
+export function containsChinese(text: string): boolean {
+  return /[一-龥]/.test(text);
+}
+
+/**
+ * 翻译候选模型：从当前账号的平台模型清单里取，轻量模型优先。
+ *
+ * 为什么不再写死名字：清单是服务端下发的、与账号实际可用模型同一份数据
+ * （`auth:getModels` → `modelSlice.availableModels`，`Model.id` 就是网关的 modelId）。
+ * 写死三个 qwen 名时，生产网关只要没注册其中一个名字，整条翻译就会「翻译失败」——
+ * 而清单里本来就有当下真实可用的模型。
+ *
+ * 只读 Redux 快照，**绝不 force 刷新**：force 会触发引擎 reload、作废正在跑的那一轮
+ * （见 auth.ts 里 `refreshServerModels` 的告警段）。
+ */
+function resolveTranslateModels(): string[] {
+  const models = store.getState().model.availableModels ?? [];
+  const ids = models
+    .filter((model) => (
+      model.isServerModel === true
+      && model.accessible !== false
+      && model.modelType !== 2 // 2 = 图片模型，翻译用不上
+      && typeof model.id === 'string'
+      && model.id.length > 0
+    ))
+    .map((model) => model.id);
+  if (ids.length === 0) return FALLBACK_TRANSLATE_MODELS;
+  const preferred = ids.filter((id) => LIGHTWEIGHT_MODEL_HINTS.some(
+    (hint) => id.toLowerCase().includes(hint),
+  ));
+  return [...preferred, ...ids.filter((id) => !preferred.includes(id))];
+}
+
+/** 带超时且能清掉定时器的 Promise.race —— 裸 setTimeout 会让测试进程挂住。 */
+async function withTimeout<T>(task: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      task,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timeout`)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+class TranslateService {
+  private cache: Map<string, string> = new Map();
+  private pendingRequests: Map<string, Promise<string>> = new Map();
+  private readonly CACHE_KEY = 'SKILL_NAME_TRANSLATIONS';
+
+  // ── 并发闸门 ────────────────────────────────────────────────────────────────
+  private inFlight = 0;
+  private slotWaiters: Array<() => void> = [];
+
+  /** 品牌名称白名单 - 这些名称不应该被翻译 */
+  private readonly BRAND_NAMES = new Set([
+    'nextppt',
+    'NextPPT',
+    'NEXTPPT',
+    '88char-search',
+    'GitHub',
+    'WeChat',
+    '12306',
+  ]);
+
+  constructor() {
+    this.loadCache();
+  }
+
+  // ── 并发闸门实现 ────────────────────────────────────────────────────────────
+
+  private async acquireSlot(): Promise<void> {
+    if (this.inFlight < MAX_CONCURRENT_REQUESTS) {
+      this.inFlight += 1;
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      this.slotWaiters.push(resolve);
+    });
+    // 被唤醒时名额已由 releaseSlot 直接转让，这里不再自增。
+  }
+
+  private releaseSlot(): void {
+    const next = this.slotWaiters.shift();
+    if (next) {
+      next(); // 名额转让：inFlight 不变，等于这个 waiter 顶上。
+      return;
+    }
+    this.inFlight -= 1;
+  }
+
+  private async withSlot<T>(task: () => Promise<T>): Promise<T> {
+    await this.acquireSlot();
+    try {
+      return await task();
+    } finally {
+      this.releaseSlot();
+    }
+  }
+
+  // ── 缓存 ────────────────────────────────────────────────────────────────────
+
+  /**
+   * 从 localStorage 加载缓存的翻译
+   */
+  private loadCache(): void {
+    try {
+      const cached = localStorage.getItem(this.CACHE_KEY);
+      if (cached) {
+        const data = JSON.parse(cached);
+        // 只加载真正翻译成功的缓存（译文含中文且不等于原文）
+        for (const [key, value] of Object.entries(data)) {
+          if (typeof value === 'string' && value !== key && containsChinese(value)) {
+            this.cache.set(key, value);
+          }
+        }
+      }
+    } catch (error) {
+      console.error('[Translate] Failed to load cache:', error);
+    }
+  }
+
+  /**
+   * 保存翻译缓存到 localStorage
+   */
+  private saveCache(): void {
+    try {
+      const data = Object.fromEntries(this.cache);
+      localStorage.setItem(this.CACHE_KEY, JSON.stringify(data));
+    } catch (error) {
+      console.error('[Translate] Failed to save cache:', error);
+    }
+  }
+
+  // ── 对外 API ────────────────────────────────────────────────────────────────
+
+  /**
+   * 翻译单个文本
+   * @param text 要翻译的英文文本
+   * @returns 翻译后的中文文本（翻不出来时回落原文）
+   */
+  async translate(text: string): Promise<string> {
+    if (!text || typeof text !== 'string') {
+      return text;
+    }
+    if (this.isBrandName(text) || this.isChinese(text) || this.isFileFormat(text)) {
+      return text;
+    }
+
+    const cached = this.cache.get(text);
+    if (cached) {
+      return cached;
+    }
+
+    // 同一文本的并发请求合并成一次。
+    const pending = this.pendingRequests.get(text);
+    if (pending) {
+      return pending;
+    }
+
+    const promise = this.translateSingle(text);
+    this.pendingRequests.set(text, promise);
+    try {
+      return await promise;
+    } finally {
+      this.pendingRequests.delete(text);
+    }
+  }
+
+  /**
+   * 批量翻译多个文本
+   * @param texts 要翻译的英文文本数组
+   * @returns 翻译后的中文文本数组（逐项回落原文）
+   */
+  async translateBatch(texts: string[]): Promise<string[]> {
+    const results: string[] = new Array(texts.length);
+    const pending: { index: number; text: string }[] = [];
+
+    for (let i = 0; i < texts.length; i += 1) {
+      const text = texts[i];
+      if (!text || this.isChinese(text) || this.isBrandName(text) || this.isFileFormat(text)) {
+        results[i] = text;
+        continue;
+      }
+      const cached = this.cache.get(text);
+      if (cached) {
+        results[i] = cached;
+        continue;
+      }
+      pending.push({ index: i, text });
+    }
+
+    if (pending.length > 0) {
+      const translated = await this.translatePendingTexts(pending.map((item) => item.text));
+      for (let i = 0; i < pending.length; i += 1) {
+        const { index, text } = pending[i];
+        const value = translated[i] ?? text;
+        results[index] = value;
+        // 只缓存真正翻译成功的结果（不等于原文且含中文）。
+        if (value !== text && containsChinese(value)) {
+          this.cache.set(text, value);
+        }
+      }
+      this.saveCache();
+    }
+
+    return results;
+  }
+
+  /**
+   * 强制重新翻译文本（忽略缓存）
+   */
+  async forceTranslate(text: string): Promise<string> {
+    if (!text || typeof text !== 'string') {
+      return text;
+    }
+    if (this.isBrandName(text) || this.isChinese(text) || this.isFileFormat(text)) {
+      return text;
+    }
+    this.cache.delete(text);
+    return this.translate(text);
+  }
+
+  /**
+   * 批量强制重新翻译多个文本（忽略缓存）
+   */
+  async forceTranslateBatch(texts: string[]): Promise<string[]> {
+    for (const text of texts) {
+      this.cache.delete(text);
+    }
+    return this.translateBatch(texts);
+  }
+
+  private async translateSingle(text: string): Promise<string> {
+    const [value] = await this.translateBatch([text]);
+    return value ?? text;
+  }
+
+  // ── 翻译通道 ────────────────────────────────────────────────────────────────
+
+  /**
+   * 把一批待翻文本交给大模型，返回与输入等长的数组（翻不出来的回落原文）。
+   * 段与段之间并发发出，但同刻在途受并发闸门约束。
+   */
+  private async translatePendingTexts(texts: string[]): Promise<string[]> {
+    const results = await Promise.all(
+      texts.map((text) => this.requestChatTranslation(text)),
+    );
+    return texts.map((text, index) => results[index] ?? text);
+  }
+
+  /**
+   * 直连 newapi chat completions，按候选模型依次试一个。
+   */
+  private async requestChatTranslation(text: string): Promise<string | null> {
+    let config: Awaited<ReturnType<typeof authService.getNewapiConfig>> = null;
+    try {
+      config = await authService.getNewapiConfig();
+    } catch {
+      return null;
+    }
+    if (!config || !config.apiKey?.trim() || !config.apiUrl) {
+      return null;
+    }
+
+    for (const modelName of resolveTranslateModels()) {
+      try {
+        const response = await this.withSlot(() => withTimeout(
+          fetch(`${config!.apiUrl}/v1/chat/completions`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${config!.apiKey}`,
+            },
+            body: JSON.stringify({
+              model: modelName,
+              messages: [
+                { role: 'system', content: TRANSLATE_SYSTEM_PROMPT },
+                { role: 'user', content: `请将以下文本完整翻译成中文：${text}` },
+              ],
+              temperature: 0.3,
+              max_tokens: CHAT_MAX_TOKENS,
+            }),
+          }),
+          REQUEST_TIMEOUT_MS,
+          `chat translate (${modelName})`,
+        ));
+
+        if (!response.ok) {
+          console.warn(`[Translate] chat model ${modelName} failed with status ${response.status}`);
+          continue;
+        }
+
+        const data = await response.json();
+        const translation = data.choices?.[0]?.message?.content?.trim();
+        if (translation && translation !== text) {
+          modelCallCounter.increment('translate-chat');
+          return translation;
+        }
+        console.warn(`[Translate] chat model ${modelName} returned empty or same text`);
+      } catch (error) {
+        console.warn(`[Translate] chat model ${modelName} threw:`, error);
+      }
+    }
+    return null;
+  }
+
+  // ── 判据 ────────────────────────────────────────────────────────────────────
+
+  /**
+   * 检查文本是否为品牌名称（不应翻译）
+   */
+  private isBrandName(text: string): boolean {
+    if (!text) return false;
+    const trimmed = text.trim();
+    for (const brand of this.BRAND_NAMES) {
+      if (trimmed.toLowerCase() === brand.toLowerCase()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * 判断文本是否主要是中文（超过30%的字符是中文）
+   */
+  private isChinese(text: string): boolean {
+    if (!text) return false;
+    const chineseChars = text.match(/[一-龥]/g);
+    if (!chineseChars) return false;
+    return chineseChars.length / text.length > 0.3;
+  }
+
+  /**
+   * 判断是否为常见的文件格式，不需要翻译
+   */
+  private isFileFormat(text: string): boolean {
+    const trimmed = text.trim().toLowerCase();
+    const fileFormats = ['docx', 'pdf', 'xlsx', 'pptx', 'csv', 'json', 'xml', 'html', 'css', 'js', 'ts', 'py', 'java', 'cpp', 'md', 'txt', 'zip', 'rar'];
+    return fileFormats.includes(trimmed);
+  }
+
+  // ── 缓存维护 ────────────────────────────────────────────────────────────────
+
+  /**
+   * 清除翻译缓存
+   */
+  clearCache(): void {
+    this.cache.clear();
+    localStorage.removeItem(this.CACHE_KEY);
+  }
+
+  /**
+   * 删除特定文本的缓存
+   * @param text 要删除缓存的文本
+   */
+  removeCached(text: string): void {
+    this.cache.delete(text);
+    this.saveCache();
+  }
+
+  /**
+   * 从缓存中获取翻译（同步方法）
+   * @param text 原文
+   * @returns 翻译结果，如果未缓存则返回 undefined
+   */
+  getCached(text: string): string | undefined {
+    return this.cache.get(text);
+  }
+}
+
+export const translateService = new TranslateService();

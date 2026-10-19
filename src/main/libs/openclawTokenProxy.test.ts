@@ -1,0 +1,678 @@
+import { PassThrough } from 'node:stream';
+
+import http from 'http';
+import { beforeEach, expect, test, vi } from 'vitest';
+
+import { AuthRefreshOutcome } from '../../shared/auth/constants';
+
+vi.mock('electron', () => ({
+  net: { fetch: vi.fn() },
+}));
+
+import {
+  __openClawTokenProxyTestUtils,
+  consumeRecentOpenClawTokenProxyQuotaError,
+} from './openclawTokenProxy';
+
+const testUtils = __openClawTokenProxyTestUtils;
+
+beforeEach(() => {
+  consumeRecentOpenClawTokenProxyQuotaError();
+});
+
+test('refreshes LobsterAI credentials for authorization failures', () => {
+  expect(testUtils.shouldRefreshLobsterAIToken(401)).toBe(true);
+  expect(testUtils.shouldRefreshLobsterAIToken(403)).toBe(true);
+});
+
+test('turns only transient refresh failures into temporary service errors', () => {
+  expect(testUtils.isTemporaryAuthRefreshFailure({
+    outcome: AuthRefreshOutcome.TransientFailure,
+  })).toBe(true);
+  expect(testUtils.isTemporaryAuthRefreshFailure({
+    outcome: AuthRefreshOutcome.TerminalFailure,
+  })).toBe(false);
+});
+
+test('retries an upstream connect failure once', async () => {
+  const connectError = Object.assign(new Error('fetch failed'), {
+    cause: Object.assign(new Error('connect timeout'), { code: 'UND_ERR_CONNECT_TIMEOUT' }),
+  });
+  const request = vi.fn()
+    .mockRejectedValueOnce(connectError)
+    .mockResolvedValueOnce('ok');
+
+  await expect(testUtils.retryTransientUpstreamRequest(request)).resolves.toBe('ok');
+  expect(request).toHaveBeenCalledTimes(2);
+});
+
+test('does not retry a connection reset that may have reached the upstream', async () => {
+  const resetError = Object.assign(new Error('socket reset'), { code: 'ECONNRESET' });
+  const request = vi.fn().mockRejectedValue(resetError);
+
+  await expect(testUtils.retryTransientUpstreamRequest(request)).rejects.toBe(resetError);
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(testUtils.isTransientUpstreamConnectError(resetError)).toBe(false);
+});
+
+test('recognizes Chromium connect errors reported only in the message', () => {
+  const chromiumError = new Error('net::ERR_NAME_NOT_RESOLVED');
+
+  expect(testUtils.isTransientUpstreamConnectError(chromiumError)).toBe(true);
+  expect(testUtils.getTransportErrorCode(chromiumError)).toBe('ERR_NAME_NOT_RESOLVED');
+});
+
+type MockProxyResponse = {
+  write: ReturnType<typeof vi.fn>;
+  end: ReturnType<typeof vi.fn>;
+  destroy: ReturnType<typeof vi.fn>;
+  on: ReturnType<typeof vi.fn>;
+  emitClose: () => void;
+  destroyed: boolean;
+  writableEnded: boolean;
+  writableFinished: boolean;
+};
+
+function createMockProxyResponse(): MockProxyResponse {
+  const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+  const res: MockProxyResponse = {
+    write: vi.fn(),
+    end: vi.fn(() => {
+      res.writableEnded = true;
+      res.writableFinished = true;
+    }),
+    destroy: vi.fn(() => {
+      res.destroyed = true;
+      for (const listener of listeners.get('close') ?? []) {
+        listener();
+      }
+    }),
+    on: vi.fn((event: string, listener: (...args: unknown[]) => void) => {
+      const eventListeners = listeners.get(event) ?? [];
+      eventListeners.push(listener);
+      listeners.set(event, eventListeners);
+      return res;
+    }),
+    emitClose: () => {
+      res.destroyed = true;
+      for (const listener of listeners.get('close') ?? []) {
+        listener();
+      }
+    },
+    destroyed: false,
+    writableEnded: false,
+    writableFinished: false,
+  };
+  return res;
+}
+
+function asServerResponse(res: MockProxyResponse): http.ServerResponse {
+  return res as unknown as http.ServerResponse;
+}
+
+function flushStreamEvents(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+test('extracts LobsterAI monthly quota error from proxy SSE packet', () => {
+  const packet = [
+    'event: error',
+    'data: {"type":"error","error":{"type":"proxy_error","message":"本月积分已用完","code":40202}}',
+  ].join('\n');
+
+  expect(testUtils.extractQuotaErrorFromProxySSEPacket(packet)).toEqual({
+    message: '本月积分已用完',
+    code: 40202,
+  });
+});
+
+test('ignores generic HTTP 402 without LobsterAI quota code or message', () => {
+  const packet = [
+    'event: error',
+    'data: {"error":{"message":"Request failed with status 402"}}',
+  ].join('\n');
+
+  expect(testUtils.extractQuotaErrorFromProxySSEPacket(packet)).toBeNull();
+});
+
+// 预扣费拒付必须**单独开一条门**才留得住：上游那句话（「预扣费额度失败, 用户剩余额度:
+// ¥x, 需要预扣费额度: ¥y」）一个 isLobsterAIQuotaExhaustedError 的 pattern 都不命中 ——
+// 「额度」后面跟的是「失败」和冒号，不是「不足」。上游带不带 4020x 业务码并不稳定，
+// 所以下面三条分别钉住：有码、无码、以及余额为 0 时不许标面别。
+test('captures a pre-deduction refusal that carries no 4020x code', () => {
+  const packet = [
+    'event: error',
+    'data: {"error":{"message":"预扣费额度失败, 用户剩余额度: ¥0.250996, 需要预扣费额度: ¥0.255785"}}',
+  ].join('\n');
+
+  expect(testUtils.extractQuotaErrorFromProxySSEPacket(packet)).toEqual({
+    message: '预扣费额度失败, 用户剩余额度: ¥0.250996, 需要预扣费额度: ¥0.255785',
+    preDeductionShortOfBalance: true,
+  });
+});
+
+test('captures the pre-deduction face together with the 4020x code', () => {
+  const packet = [
+    'event: error',
+    'data: {"error":{"message":"预扣费额度失败, 用户剩余额度: ¥0.048022, 需要预扣费额度: ¥0.116437","code":40201}}',
+  ].join('\n');
+
+  expect(testUtils.extractQuotaErrorFromProxySSEPacket(packet)).toEqual({
+    message: '预扣费额度失败, 用户剩余额度: ¥0.048022, 需要预扣费额度: ¥0.116437',
+    code: 40201,
+    preDeductionShortOfBalance: true,
+  });
+});
+
+test('an empty balance stays on the plain quota face (switching models cannot help)', () => {
+  // 上游对「真没钱」回的是同一段话术。判据是两个金额的**数值比较**，认字样就会把
+  // 「该充值」说成「该换模型」—— 而余额 0 时换成便宜档照样跑不动。
+  const packet = [
+    'event: error',
+    'data: {"error":{"message":"预扣费额度失败, 用户剩余额度: ¥0.000000, 需要预扣费额度: ¥0.116437","code":40201}}',
+  ].join('\n');
+
+  expect(testUtils.extractQuotaErrorFromProxySSEPacket(packet)).toEqual({
+    message: '预扣费额度失败, 用户剩余额度: ¥0.000000, 需要预扣费额度: ¥0.116437',
+    code: 40201,
+  });
+});
+
+test('scans split SSE chunks and stores a recent quota error', () => {
+  const now = 1_000;
+  let buffer = testUtils.scanProxySSEBufferForQuotaError(
+    'event: error\ndata: {"type":"error","error":{"message":"本月',
+    now,
+  );
+
+  buffer = testUtils.scanProxySSEBufferForQuotaError(
+    `${buffer}积分已用完","code":40202}}\n\n`,
+    now + 1,
+  );
+
+  expect(buffer).toBe('');
+  expect(consumeRecentOpenClawTokenProxyQuotaError(now + 2)).toEqual({
+    message: '本月积分已用完',
+    code: 40202,
+    capturedAt: now + 1,
+  });
+});
+
+test('expires stale remembered quota errors', () => {
+  const capturedAt = 1_000;
+  testUtils.rememberQuotaError({ message: '本月积分已用完', code: 40202 }, capturedAt);
+
+  // 超过 TTL 才作废——TTL 内那条由上面扫描 SSE 的用例覆盖。
+  expect(
+    consumeRecentOpenClawTokenProxyQuotaError(capturedAt + testUtils.RECENT_QUOTA_ERROR_TTL_MS + 1),
+  ).toBeNull();
+});
+
+test('hydrates missing Gemini package model tool call thought signatures', () => {
+  const requestBody = {
+    model: 'gemini-3.5-flash-YoudaoInner',
+    messages: [
+      {
+        role: 'assistant',
+        tool_calls: [
+          {
+            id: 'call_memory',
+            type: 'function',
+            function: {
+              name: 'memory_search',
+              arguments: '{"query":"福利公告"}',
+            },
+          },
+        ],
+      },
+    ],
+  };
+
+  expect(testUtils.hydrateGeminiToolCallThoughtSignatures(requestBody)).toBe(true);
+  expect((requestBody.messages[0].tool_calls[0] as Record<string, unknown>).extra_content).toEqual({
+    google: {
+      thought_signature: 'skip_thought_signature_validator',
+    },
+  });
+  expect(requestBody.messages[0].tool_calls[0].function.extra_content).toEqual({
+    google: {
+      thought_signature: 'skip_thought_signature_validator',
+    },
+  });
+  expect(requestBody.messages[0].tool_calls[0].function.thought_signature).toBe(
+    'skip_thought_signature_validator',
+  );
+});
+
+test('mirrors existing Gemini package model tool call thought signatures into function fields', () => {
+  const requestBody = {
+    model: 'gemini-3.5-flash-YoudaoInner',
+    messages: [
+      {
+        role: 'assistant',
+        tool_calls: [
+          {
+            id: 'call_memory',
+            type: 'function',
+            extra_content: {
+              google: {
+                thought_signature: 'existing-signature',
+              },
+            },
+            function: {
+              name: 'memory_search',
+              arguments: '{}',
+            },
+          },
+        ],
+      },
+    ],
+  };
+
+  expect(testUtils.hydrateGeminiToolCallThoughtSignatures(requestBody)).toBe(true);
+  expect(requestBody.messages[0].tool_calls[0].extra_content).toEqual({
+    google: {
+      thought_signature: 'existing-signature',
+    },
+  });
+  expect(requestBody.messages[0].tool_calls[0].function.extra_content).toEqual({
+    google: {
+      thought_signature: 'existing-signature',
+    },
+  });
+  expect(requestBody.messages[0].tool_calls[0].function.thought_signature).toBe('existing-signature');
+});
+
+test('keeps fully hydrated Gemini package model tool calls unchanged', () => {
+  const requestBody = {
+    model: 'gemini-3.5-flash-YoudaoInner',
+    messages: [
+      {
+        role: 'assistant',
+        tool_calls: [
+          {
+            id: 'call_memory',
+            type: 'function',
+            extra_content: {
+              google: {
+                thought_signature: 'existing-signature',
+              },
+            },
+            function: {
+              name: 'memory_search',
+              arguments: '{}',
+              extra_content: {
+                google: {
+                  thought_signature: 'existing-signature',
+                },
+              },
+              thought_signature: 'existing-signature',
+            },
+          },
+        ],
+      },
+    ],
+  };
+
+  expect(testUtils.hydrateGeminiToolCallThoughtSignatures(requestBody)).toBe(false);
+});
+
+test('leaves non-Gemini package model request bodies unchanged', () => {
+  const requestBody = Buffer.from(JSON.stringify({
+    model: 'qwen3.5-plus-YoudaoInner',
+    messages: [
+      {
+        role: 'assistant',
+        tool_calls: [
+          {
+            id: 'call_memory',
+            type: 'function',
+            function: {
+              name: 'memory_search',
+              arguments: '{}',
+            },
+          },
+        ],
+      },
+    ],
+  }));
+
+  expect(testUtils.hydrateGeminiChatCompletionsBody(requestBody)).toBe(requestBody);
+});
+
+test('extractErrorMessageFromBody returns nested upstream error message', () => {
+  const body = Buffer.from(JSON.stringify({
+    error: {
+      message: 'HTTP 400: <400> InvalidParameter: max_completion_tokens [8192] must be greater than thinking_budget [8192]',
+    },
+  }));
+
+  expect(testUtils.extractErrorMessageFromBody(body)).toBe(
+    'HTTP 400: <400> InvalidParameter: max_completion_tokens [8192] must be greater than thinking_budget [8192]',
+  );
+});
+
+test('fixThinkingBudgetConstraintInBuffer lowers thinking_budget when it equals max_completion_tokens', () => {
+  const body = Buffer.from(JSON.stringify({
+    model: 'qwen3.6-flash',
+    max_completion_tokens: 8192,
+    thinking_budget: 8192,
+  }));
+
+  const result = testUtils.fixThinkingBudgetConstraintInBuffer(
+    body,
+    'HTTP 400: <400> InvalidParameter: max_completion_tokens [8192] must be greater than thinking_budget [8192]',
+  );
+
+  expect(result.changed).toBe(true);
+  expect(result.adjustedThinkingBudget).toBe(8191);
+  expect(JSON.parse(result.body.toString('utf8'))).toMatchObject({
+    model: 'qwen3.6-flash',
+    max_completion_tokens: 8192,
+    thinking_budget: 8191,
+  });
+});
+
+test('fixThinkingBudgetConstraintInBuffer leaves unrelated errors unchanged', () => {
+  const body = Buffer.from(JSON.stringify({
+    model: 'qwen3.6-flash',
+    max_completion_tokens: 8192,
+    thinking_budget: 8192,
+  }));
+
+  const result = testUtils.fixThinkingBudgetConstraintInBuffer(
+    body,
+    'HTTP 400: InvalidParameter: unsupported field',
+  );
+
+  expect(result).toEqual({
+    changed: false,
+    body,
+  });
+});
+
+test('keeps Kimi K3 package payloads byte-for-byte transparent', () => {
+  const requestBody = Buffer.from(JSON.stringify({
+    model: 'kimi-k3-YoudaoInner',
+    reasoning_effort: 'max',
+    messages: [
+      {
+        role: 'assistant',
+        reasoning_content: 'private reasoning replay',
+        tool_calls: [{
+          id: 'call_1',
+          type: 'function',
+          function: { name: 'read', arguments: '{"path":"README.md"}' },
+        }],
+      },
+      {
+        role: 'tool',
+        tool_call_id: 'call_1',
+        content: 'result',
+      },
+    ],
+  }));
+
+  expect(testUtils.hydrateGeminiChatCompletionsBody(requestBody)).toBe(requestBody);
+});
+
+test('adds fixed capability and client version headers without trusting incoming values', () => {
+  expect(testUtils.buildUpstreamRequestHeaders(
+    'access-token',
+    {
+      accept: 'text/event-stream',
+      'content-type': 'application/json',
+      'x-lobsterai-client-capabilities': 'attacker-controlled',
+      'x-lobsterai-client-version': '0.0.0',
+    },
+    '2026.7.23',
+  )).toEqual({
+    Authorization: 'Bearer access-token',
+    Accept: 'text/event-stream',
+    'Content-Type': 'application/json',
+    'X-LobsterAI-Client-Capabilities': 'kimi-k3-agentic-v1',
+    'X-LobsterAI-Client-Version': '2026.7.23',
+  });
+});
+
+test('classifies SSE packets as terminal only on [DONE], finish_reason, or error payloads', () => {
+  const terminalPackets = [
+    'data: [DONE]',
+    'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}',
+    'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}',
+    'event: error\ndata: {"message":"quota exhausted"}',
+    'data: {"type":"error","error":{"message":"boom"}}',
+    'event: message_stop\ndata: {"type":"message_stop"}',
+  ];
+  for (const packet of terminalPackets) {
+    expect(testUtils.isTerminalProxySSEPacket(testUtils.parseProxySSEPacket(packet))).toBe(true);
+  }
+
+  const nonTerminalPackets = [
+    'data: {"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}',
+    'data: {"choices":[{"delta":{"content":"hi"}}]}',
+    ': keep-alive comment',
+    'data: not-json',
+    '',
+  ];
+  for (const packet of nonTerminalPackets) {
+    expect(testUtils.isTerminalProxySSEPacket(testUtils.parseProxySSEPacket(packet))).toBe(false);
+  }
+});
+
+test('classifies the specific SSE terminal packet kind', () => {
+  const cases = [
+    ['data: [DONE]', testUtils.ProxySSETerminalKind.Done],
+    [
+      'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}',
+      testUtils.ProxySSETerminalKind.FinishReason,
+    ],
+    [
+      'event: message_stop\ndata: {"type":"message_stop"}',
+      testUtils.ProxySSETerminalKind.MessageStop,
+    ],
+    [
+      'event: error\ndata: {"type":"error","error":{"message":"boom"}}',
+      testUtils.ProxySSETerminalKind.Error,
+    ],
+  ] as const;
+
+  for (const [packet, expectedKind] of cases) {
+    expect(testUtils.classifyTerminalProxySSEPacket(testUtils.parseProxySSEPacket(packet)))
+      .toBe(expectedKind);
+  }
+});
+
+test('scan state observes a terminal packet split across chunk boundaries', () => {
+  const scanState = testUtils.createProxySSEStreamScanState();
+
+  let buffer = testUtils.scanProxySSEBufferForQuotaError(
+    'data: {"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}\n\ndata: [DO',
+    1_000,
+    scanState,
+  );
+  expect(scanState.sawTerminalPacket).toBe(false);
+
+  buffer = testUtils.scanProxySSEBufferForQuotaError(`${buffer}NE]\n\n`, 1_001, scanState);
+  expect(buffer).toBe('');
+  expect(scanState.sawTerminalPacket).toBe(true);
+  expect(scanState.terminalKind).toBe(testUtils.ProxySSETerminalKind.Done);
+  expect(scanState.eventCount).toBe(2);
+});
+
+test('flush detects a terminal packet in a trailing partial SSE frame', () => {
+  const scanState = testUtils.createProxySSEStreamScanState();
+  testUtils.flushProxySSEBufferForQuotaError('data: [DONE]', 1_000, scanState);
+  expect(scanState.sawTerminalPacket).toBe(true);
+  expect(scanState.terminalKind).toBe(testUtils.ProxySSETerminalKind.Done);
+});
+
+test('node stream: complete SSE response ends the proxied response cleanly', async () => {
+  const upstream = new PassThrough();
+  const res = createMockProxyResponse();
+
+  testUtils.pipeStreamingResponseWithQuotaScan(upstream, asServerResponse(res));
+  upstream.write('data: {"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}\n\n');
+  upstream.write('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n');
+  upstream.write('data: [DONE]\n\n');
+  upstream.end();
+  await flushStreamEvents();
+
+  expect(res.end).toHaveBeenCalledTimes(1);
+  expect(res.destroy).not.toHaveBeenCalled();
+});
+
+test('node stream: SSE response truncated by a clean upstream end is aborted', async () => {
+  const upstream = new PassThrough();
+  const res = createMockProxyResponse();
+
+  testUtils.pipeStreamingResponseWithQuotaScan(upstream, asServerResponse(res));
+  upstream.write('data: {"choices":[{"delta":{"content":"partial plan **"},"finish_reason":null}]}\n\n');
+  upstream.end();
+  await flushStreamEvents();
+
+  expect(res.destroy).toHaveBeenCalledTimes(1);
+  expect(res.end).not.toHaveBeenCalled();
+});
+
+test('node stream: upstream read error aborts the proxied response instead of ending it', async () => {
+  const upstream = new PassThrough();
+  const res = createMockProxyResponse();
+
+  testUtils.pipeStreamingResponseWithQuotaScan(upstream, asServerResponse(res));
+  upstream.write('data: {"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}\n\n');
+  await flushStreamEvents();
+  upstream.destroy(new Error('net::ERR_CONNECTION_RESET'));
+  await flushStreamEvents();
+
+  expect(res.destroy).toHaveBeenCalledTimes(1);
+  expect(res.end).not.toHaveBeenCalled();
+});
+
+test('node stream: upstream SSE error payload still passes through and ends cleanly', async () => {
+  const upstream = new PassThrough();
+  const res = createMockProxyResponse();
+
+  testUtils.pipeStreamingResponseWithQuotaScan(upstream, asServerResponse(res));
+  upstream.write('event: error\ndata: {"type":"error","error":{"type":"proxy_error","message":"本月积分已用完","code":40202}}\n\n');
+  upstream.end();
+  await flushStreamEvents();
+
+  expect(res.end).toHaveBeenCalledTimes(1);
+  expect(res.destroy).not.toHaveBeenCalled();
+  expect(consumeRecentOpenClawTokenProxyQuotaError()).toMatchObject({
+    message: '本月积分已用完',
+    code: 40202,
+  });
+});
+
+test('node stream: classifies completion that arrives after the downstream closes', async () => {
+  const upstream = new PassThrough();
+  const res = createMockProxyResponse();
+  const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+  try {
+    testUtils.pipeStreamingResponseWithQuotaScan(upstream, asServerResponse(res));
+    upstream.write('data: {"choices":[{"delta":{"content":"working"},"finish_reason":null}]}\n\n');
+    res.emitClose();
+    upstream.write('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n');
+    upstream.write('data: [DONE]\n\n');
+    upstream.end();
+    await flushStreamEvents();
+
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('outcome=late_completion_after_downstream_close'),
+    );
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('terminal=done'));
+    expect(res.end).not.toHaveBeenCalled();
+    expect(res.destroy).not.toHaveBeenCalled();
+  } finally {
+    warnSpy.mockRestore();
+  }
+});
+
+test('web stream: truncated SSE response is aborted on clean close', async () => {
+  const res = createMockProxyResponse();
+  const webStream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(
+        'data: {"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}\n\n',
+      ));
+      controller.close();
+    },
+  });
+
+  testUtils.pipeWebReadableResponseWithQuotaScan(
+    webStream,
+    asServerResponse(res),
+    testUtils.createProxySSEStreamScanState(),
+  );
+  await vi.waitFor(() => {
+    expect(res.destroy).toHaveBeenCalledTimes(1);
+  });
+  expect(res.end).not.toHaveBeenCalled();
+});
+
+test('web stream: read failure aborts the proxied response', async () => {
+  const res = createMockProxyResponse();
+  const webStream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'));
+      controller.error(new Error('net::ERR_CONNECTION_RESET'));
+    },
+  });
+
+  testUtils.pipeWebReadableResponseWithQuotaScan(
+    webStream,
+    asServerResponse(res),
+    testUtils.createProxySSEStreamScanState(),
+  );
+  await vi.waitFor(() => {
+    expect(res.destroy).toHaveBeenCalledTimes(1);
+  });
+  expect(res.end).not.toHaveBeenCalled();
+});
+
+test('web stream: completion check is skipped when no scan state is provided', async () => {
+  const res = createMockProxyResponse();
+  const webStream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('{"object":"chat.completion","choices":[]}'));
+      controller.close();
+    },
+  });
+
+  testUtils.pipeWebReadableResponseWithQuotaScan(webStream, asServerResponse(res));
+  await vi.waitFor(() => {
+    expect(res.end).toHaveBeenCalledTimes(1);
+  });
+  expect(res.destroy).not.toHaveBeenCalled();
+});
+
+test('models probe matches OpenClaw preflight GET /v1/models and siblings', () => {
+  expect(testUtils.isModelsProbeRequest('GET', '/v1/models')).toBe(true);
+  expect(testUtils.isModelsProbeRequest('GET', '/models')).toBe(true);
+  // Trailing slash and query string tolerated.
+  expect(testUtils.isModelsProbeRequest('GET', '/v1/models/')).toBe(true);
+  expect(testUtils.isModelsProbeRequest('GET', '/v1/models?ts=123')).toBe(true);
+  // Non-GET and unrelated paths must fall through to upstream forwarding.
+  expect(testUtils.isModelsProbeRequest('POST', '/v1/models')).toBe(false);
+  expect(testUtils.isModelsProbeRequest('GET', '/v1/chat/completions')).toBe(false);
+});
+
+test('models probe body lists known server models in OpenAI shape', () => {
+  const body = JSON.parse(testUtils.buildModelsProbeBody([
+    { modelId: 'qwen3.5-plus' },
+    { modelId: 'kimi-k2.6' },
+  ]));
+  expect(body.object).toBe('list');
+  expect(body.data).toEqual([
+    { id: 'qwen3.5-plus', object: 'model', created: 0, owned_by: 'lobsterai-server' },
+    { id: 'kimi-k2.6', object: 'model', created: 0, owned_by: 'lobsterai-server' },
+  ]);
+});
+
+test('models probe body is a valid empty list when no server models are known', () => {
+  const body = JSON.parse(testUtils.buildModelsProbeBody([]));
+  expect(body).toEqual({ object: 'list', data: [] });
+});

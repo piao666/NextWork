@@ -1,0 +1,18 @@
+diff --git a/src/agents/tools/ask-user-tool.ts b/src/agents/tools/ask-user-tool.ts
+index 07bdb0823..01e555e19 100644
+--- a/src/agents/tools/ask-user-tool.ts
++++ b/src/agents/tools/ask-user-tool.ts
+@@ -518,6 +518,13 @@ export function createAskUserTool(params: {
+     displaySummary: ASK_USER_TOOL_DISPLAY_SUMMARY,
+     description: describeAskUserTool(),
+     parameters: AskUserToolSchema,
++    // Direct-only (semantics in tools/common.ts `catalogMode`): the deferred
++    // catalog path hides this tool behind tool_search/tool_describe AND clips its
++    // description to 180 chars, dropping the "put every selectable choice in
++    // options" clause — the only instruction that turns a clarification into a
++    // selectable card. Keep it model-visible with its full schema and full
++    // description.
++    catalogMode: "direct-only",
+     execute: async (toolCallId, args, signal) => {
+       const questionId = buildAskUserQuestionId(
+         toolCallId,

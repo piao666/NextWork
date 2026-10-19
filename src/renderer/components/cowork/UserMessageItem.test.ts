@@ -1,0 +1,67 @@
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { expect, test } from 'vitest';
+
+import { i18nService } from '../../services/i18n';
+import type { CoworkMessage } from '../../types/cowork';
+import UserMessageItem from './UserMessageItem';
+
+// 必须显式标注：抽成变量后 `type: 'user'` 会被拓宽成 `string`，
+// 失去内联字面量拿到的上下文窄化（同名坑见 main-process-typecheck-gotcha）。
+const RESEND_MESSAGE: CoworkMessage = { id: 'user-2', type: 'user', content: '查询下明日天气', timestamp: 1 };
+
+test('reveals metadata only from the bubble, visible actions, or keyboard navigation', () => {
+  const html = renderToStaticMarkup(React.createElement(UserMessageItem, {
+    message: { id: 'user-1', type: 'user', content: '测试消息', timestamp: 1 },
+    skills: [],
+    onReEdit: () => undefined,
+  }));
+
+  expect(html).toContain('peer/user-bubble cowork-user-message-bubble w-fit');
+  expect(html).not.toContain('group/user-message');
+  expect(html).not.toContain('focus-within');
+  expect(html).not.toContain('tabindex="0"');
+  const metadata = html.match(/<div class="[^"]*peer-hover\/user-bubble:opacity-100[^"]*">/)?.[0];
+  expect(metadata).toContain('w-fit max-w-full');
+  expect(metadata).not.toMatch(/\sw-full\s/);
+  expect(metadata).toContain('opacity-0 pointer-events-none');
+  expect(metadata).toContain('peer-hover/user-bubble:pointer-events-auto');
+  expect(metadata).toContain('hover:opacity-100 hover:pointer-events-auto');
+  expect(metadata).toContain('has-[:focus-visible]:opacity-100');
+  expect(metadata).toContain('pt-0.5');
+  expect(html).toContain('cowork-user-message-time');
+  const actions = html.match(/<button\b[^>]*>/g) ?? [];
+  expect(actions).toHaveLength(2);
+  for (const action of actions) {
+    expect(action).not.toContain('tabindex="-1"');
+  }
+});
+
+// 「重新发送」是 2026-10-14 客户现场补的入口：会话尾部是正常回答时界面上
+// 本来一个重跑按钮都没有（错误条不出现、铅笔只回填输入框）。它必须只在
+// 调用方传了 onResend 时出现 —— 忙时/远端托管会话由调用方置空。
+test('renders the resend action only when the caller provides onResend', () => {
+  const withoutResend = renderToStaticMarkup(React.createElement(UserMessageItem, {
+    message: RESEND_MESSAGE,
+    skills: [],
+    onReEdit: () => undefined,
+  }));
+  expect(withoutResend.match(/<button\b[^>]*>/g) ?? []).toHaveLength(2);
+  expect(withoutResend).not.toContain(i18nService.t('coworkResend'));
+
+  const withResend = renderToStaticMarkup(React.createElement(UserMessageItem, {
+    message: RESEND_MESSAGE,
+    skills: [],
+    onReEdit: () => undefined,
+    onResend: () => undefined,
+  }));
+  const actions = withResend.match(/<button\b[^>]*>/g) ?? [];
+  expect(actions).toHaveLength(3);
+  // 按钮靠 title/aria-label 自述，图标本身没有可读文本。
+  const resendLabel = i18nService.t('coworkResend');
+  expect(resendLabel.length).toBeGreaterThan(0);
+  const resendAction = actions.find((action) => action.includes(resendLabel));
+  expect(resendAction).toBeDefined();
+  expect(resendAction).toContain('aria-label');
+  expect(withResend).toContain('cowork-user-message-time');
+});

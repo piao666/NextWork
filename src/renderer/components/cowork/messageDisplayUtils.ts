@@ -1,0 +1,2355 @@
+/**
+ * Utility functions and types for message display in conversation views.
+ * Extracted from CoworkSessionDetail.tsx for reuse by ConversationTurnsView.
+ */
+
+import {
+  ContextCompactionMode,
+  ContextCompactionStatus,
+  CoworkSystemMessageKind,
+  isInternalSessionBoundarySystemText,
+} from '../../../common/coworkSystemMessages';
+import { isOpenClawBookkeepingModel } from '../../../common/openclawModelMarkers';
+import {
+  CoworkActivityStage,
+  type CoworkActivityStage as CoworkActivityStageValue,
+} from '../../../shared/cowork/constants';
+import { getBrandedToolDisplayName } from '../../../shared/toolDisplayName';
+import { hasToolResultMediaAssets, normalizeFilePathForDedup } from '../../services/artifactParser';
+import { i18nService } from '../../services/i18n';
+import type { Artifact } from '../../types/artifact';
+import type { CoworkMessage, CoworkMessageMetadata } from '../../types/cowork';
+import { ExecutionIconName } from '../icons/executionIconPaths';
+import { stripCronMetadataPrefix } from '../scheduledTasks/utils';
+import type { MediaPollingGroup } from './MediaPollingIndicator';
+
+// ── Types ────────────────────────────────────────────────────────────────────
+
+export type TodoStatus = 'completed' | 'in_progress' | 'pending' | 'unknown';
+
+export type ParsedTodoItem = {
+  primaryText: string;
+  secondaryText: string | null;
+  status: TodoStatus;
+};
+
+export type ToolGroupItem = {
+  type: 'tool_group';
+  toolUse: CoworkMessage;
+  toolResult?: CoworkMessage | null;
+  mediaPollOrdinal?: number;
+};
+
+export type DisplayItem =
+  | { type: 'message'; message: CoworkMessage }
+  | ToolGroupItem;
+
+export type AssistantTurnItem =
+  | { type: 'assistant'; message: CoworkMessage }
+  | { type: 'system'; message: CoworkMessage }
+  | { type: 'tool_group'; group: ToolGroupItem }
+  | { type: 'tool_result'; message: CoworkMessage };
+
+export type ConversationTurn = {
+  id: string;
+  userMessage: CoworkMessage | null;
+  assistantItems: AssistantTurnItem[];
+};
+
+export const getTurnMessageIds = (turn: ConversationTurn): Set<string> => {
+  const messageIds = new Set<string>();
+  if (turn.userMessage) {
+    messageIds.add(turn.userMessage.id);
+  }
+  for (const item of turn.assistantItems) {
+    if (item.type === 'assistant' || item.type === 'system' || item.type === 'tool_result') {
+      messageIds.add(item.message.id);
+      continue;
+    }
+    if (item.type === 'tool_group') {
+      messageIds.add(item.group.toolUse.id);
+      if (item.group.toolResult) {
+        messageIds.add(item.group.toolResult.id);
+      }
+    }
+  }
+  return messageIds;
+};
+
+// ── Constants ────────────────────────────────────────────────────────────────
+
+export const COWORK_DETAIL_CONTENT_CLASS = 'mx-auto w-full max-w-[800px]';
+export const COWORK_DETAIL_GUTTER_CLASS = 'px-6 sm:px-8 lg:px-10';
+
+const TOOL_USE_ERROR_TAG_PATTERN = /^<tool_use_error>([\s\S]*?)<\/tool_use_error>$/i;
+const ANSI_ESCAPE_PATTERN = /\u001B\[[0-?]*[ -/]*[@-~]/g;
+// 方括号是可选的：模型会把引擎的 MEDIA 指令写成 markdown 链接样式，多包一层
+// （实测 2026-10-10 青禾计划会话，kimi-k2.5 在正文末尾输出
+// `[MEDIA:C:\…\青禾二期会议邀请函.pptx]`）。引擎自己只认行首裸 `MEDIA:`
+// （openclaw `/^\s*MEDIA:/imu`），所以这对括号会原样落进正文。
+// 剥离时若不连前导 `[` 一起吃掉，界面上就会留下一个孤零零的 `[`
+// ——那正是用户看到的那一行。
+export const MEDIA_TOKEN_DISPLAY_RE = /\n?[ \t]*\[?MEDIA:\s*`?[^`\n]+?`?\]?\s*$/gim;
+const SILENT_TOKEN_RE = /^[`*_~"'""''()[\]{}<>.,!?;:，。！？；：\s-]{0,8}NO_REPLY[`*_~"'""''()[\]{}<>.,!?;:，。！？；：\s-]{0,8}$/i;
+export const TOOL_RESULT_COLLAPSED_FULL_DISPLAY_MAX_CHARS = 16 * 1024;
+export const TOOL_RESULT_COLLAPSED_PREVIEW_MAX_CHARS = 4 * 1024;
+export const STRUCTURED_TEXT_FORMAT_MAX_CHARS = 128 * 1024;
+
+export type ToolResultCollapsedDisplay = {
+  hasText: boolean;
+  text: string;
+  lineCount: number;
+  isLarge: boolean;
+  sizeLabel: string | null;
+};
+
+// ── Pure utility functions ───────────────────────────────────────────────────
+
+export const formatUnknown = (value: unknown): string => {
+  if (typeof value === 'string') {
+    return value;
+  }
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+};
+
+export const getStringArray = (value: unknown): string | null => {
+  if (!Array.isArray(value)) return null;
+  const lines = value.filter((item) => typeof item === 'string') as string[];
+  return lines.length > 0 ? lines.join('\n') : null;
+};
+
+export const normalizeToolName = (value: string): string => value.toLowerCase().replace(/[\s_]+/g, '');
+
+const getToolTargetBasename = (input?: Record<string, unknown>): string | null => {
+  if (!input) return null;
+  const path = getToolInputString(input, [
+    'file_path',
+    'path',
+    'filePath',
+    'target_file',
+    'targetFile',
+  ]);
+  return path ? getFileBasename(path) : null;
+};
+
+const getCommandActivityKey = (command: string): string => {
+  if (/\b(?:npm|pnpm|yarn|bun|npx|vitest|jest|pytest|cargo|go)\b[^\n]*(?:\btest\b|vitest|jest|pytest)/i.test(command)) {
+    return 'coworkActivityRunTests';
+  }
+  if (/\b(?:npm|pnpm|yarn|bun)\b[^\n]*\b(?:install|add|i)\b/i.test(command)) {
+    return 'coworkActivityInstallDependencies';
+  }
+  if (/\b(?:npm|pnpm|yarn|bun|cargo|go)\b[^\n]*\b(?:build|compile)\b|\btsc\b/i.test(command)) {
+    return 'coworkActivityBuildProject';
+  }
+  if (/\bgit\s+(?:status|diff|log|show)\b/i.test(command)) {
+    return 'coworkActivityInspectProject';
+  }
+  return 'coworkActivityRunCommand';
+};
+
+type SemanticStepKind = 'analyze' | 'create' | 'fetch' | 'view' | 'edit' | 'search' | 'delete' | 'copy' | 'move' | 'run' | 'task';
+
+const getSemanticStepText = (
+  kind: SemanticStepKind,
+  target: string | null,
+  state: 'running' | 'completed' | 'failed',
+): string => {
+  const suffix = state === 'running' ? 'Running' : state === 'failed' ? 'Failed' : 'Completed';
+  if (kind === 'task' && !target) {
+    return i18nService.t(`coworkActivityStepTaskGeneric${suffix}`);
+  }
+  return i18nService.t(`coworkActivityStep${kind.charAt(0).toUpperCase()}${kind.slice(1)}${suffix}`)
+    .replace('{target}', target ?? i18nService.t('coworkActivityStepTarget'));
+};
+
+const getSafeCommandTarget = (command: string): string | null => {
+  const candidate = getSafeCommandTargets(command)[0] ?? '';
+  if (!candidate || candidate.includes('=') || candidate.startsWith('$') || /^https?:\/\//i.test(candidate)) {
+    return null;
+  }
+  return candidate;
+};
+
+const getSafeCommandTargets = (command: string): string[] => {
+  const firstLine = command.split(/\r?\n/)[0]?.trim() ?? '';
+  const quoted = [...firstLine.matchAll(/["']([^"']+)["']/g)]
+    .map(match => match[1])
+    .filter(Boolean);
+  const tokens = firstLine
+    .replace(/["']([^"']+)["']/g, ' $1 ')
+    .split(/\s+/)
+    .filter(token => token && !token.startsWith('-'));
+  const candidates = [...quoted, ...tokens]
+    .filter(token => !token.includes('=') && !token.startsWith('$') && !/^https?:\/\//i.test(token))
+    .filter(token => /[\\/]|\.[a-z0-9]{1,12}$/i.test(token))
+    .map(token => truncatePreview(getFileBasename(token.replace(/[;,)]$/, '')), 64));
+  return [...new Set(candidates)];
+};
+
+const getCopyOrMoveTargetText = (command: string): string | null => {
+  const targets = getSafeCommandTargets(command);
+  if (targets.length < 2) return targets[0] ?? null;
+  const source = targets[targets.length - 2];
+  const destination = targets[targets.length - 1];
+  return `${source} ${i18nService.t('coworkActivityStepDestinationSeparator')} ${destination}`;
+};
+
+const getCommandSemanticActivityText = (
+  command: string,
+  state: 'running' | 'completed' | 'failed',
+): string => {
+  const commandKey = getCommandActivityKey(command);
+  if (commandKey !== 'coworkActivityRunCommand') {
+    return i18nService.t(state === 'running'
+      ? commandKey
+      : `${commandKey}${state === 'failed' ? 'Failed' : 'Completed'}`);
+  }
+
+  const target = getSafeCommandTarget(command);
+  const spreadsheetTarget = command.match(/(?:[A-Za-z]:)?[^\s"']*[^\s\\/"']+\.(?:xlsx|xls|csv)/i)?.[0];
+  const documentTarget = command.match(/(?:[A-Za-z]:)?[^\s"']*[^\s\\/"']+\.(?:docx|pdf|pptx|html|md)/i)?.[0];
+  const safeSpreadsheetTarget = spreadsheetTarget ? getFileBasename(spreadsheetTarget) : target;
+  const safeDocumentTarget = documentTarget ? getFileBasename(documentTarget) : target;
+
+  if (/\b(?:read_excel|read_csv|load_workbook)\b/i.test(command)) {
+    return getSemanticStepText('analyze', safeSpreadsheetTarget, state);
+  }
+  if (/\b(?:python-docx|from\s+docx|Document\s*\(|reportlab|python-pptx|Presentation\s*\()\b/i.test(command)) {
+    return getSemanticStepText('create', safeDocumentTarget, state);
+  }
+  // 同 getCommandSemanticKind：`md` 要防住 .md 扩展名（改一处必须同时改另一处）。
+  if (/(?<!\.)\b(?:new-item|mkdir|md|touch)\b|\b(?:set-content|out-file)\b/i.test(command)) {
+    return getSemanticStepText('create', target, state);
+  }
+  if (/\b(?:curl|wget|invoke-webrequest|invoke-restmethod)\b/i.test(command)) {
+    const url = command.match(/https?:\/\/[^\s"']+/i)?.[0];
+    let host: string | null = null;
+    if (url) {
+      try {
+        host = new URL(url).hostname;
+      } catch {
+        host = null;
+      }
+    }
+    return getSemanticStepText('fetch', host, state);
+  }
+  if (/\b(?:get-content|cat|type|head|tail)\b/i.test(command)) {
+    return getSemanticStepText('view', target, state);
+  }
+  if (/\b(?:add-content)\b/i.test(command)) {
+    return getSemanticStepText('edit', target, state);
+  }
+  if (/\b(?:python(?:3)?|node|deno)\b/i.test(command) && target) {
+    return getSemanticStepText(/\b(?:check|test|verify|validate|lint)\b/i.test(command) || /\.(?:py|spec\.|test\.)/i.test(target)
+      ? 'run'
+      : 'task', target, state);
+  }
+  if (/\b(?:rg|grep|findstr|select-string|get-childitem|ls|dir)\b/i.test(command)) {
+    return getSemanticStepText('search', target, state);
+  }
+  if (/\b(?:remove-item|rm|del|erase)\b/i.test(command)) {
+    return getSemanticStepText('delete', target, state);
+  }
+  if (/\b(?:copy-item|copy|cp)\b/i.test(command)) {
+    return getSemanticStepText('copy', getCopyOrMoveTargetText(command), state);
+  }
+  if (/\b(?:move-item|move|mv|rename-item|ren)\b/i.test(command)) {
+    return getSemanticStepText('move', getCopyOrMoveTargetText(command), state);
+  }
+  const executable = command.trim().match(/^(?:&\s*)?["']?([^\s"';|]+)/)?.[1];
+  const safeExecutable = executable && !executable.includes('=')
+    ? truncatePreview(getFileBasename(executable), 48)
+    : null;
+  return getSemanticStepText('task', target ?? safeExecutable, state);
+};
+
+export const getToolActivityText = (
+  rawToolName: string | undefined,
+  toolInput: Record<string, unknown> | undefined,
+  state: 'running' | 'completed' | 'failed',
+): string => {
+  const normalized = rawToolName ? normalizeToolName(rawToolName) : '';
+  const target = getToolTargetBasename(toolInput);
+  const suffix = state === 'failed'
+    ? 'Failed'
+    : state === 'completed'
+      ? 'Completed'
+      : 'Running';
+  let key: string;
+
+  if (normalized === 'read' || normalized === 'readfile' || normalized === 'notebookread') {
+    return getSemanticStepText('view', target, state);
+  } else if (normalized === 'write' || normalized === 'writefile') {
+    return getSemanticStepText('create', target, state);
+  } else if (normalized === 'edit' || normalized === 'editfile' || normalized === 'multiedit') {
+    return getSemanticStepText('edit', target, state);
+  } else if (isBashLikeToolName(rawToolName)) {
+    const command = toolInput
+      ? getToolInputString(toolInput, ['command', 'cmd', 'script']) ?? ''
+      : '';
+    return getCommandSemanticActivityText(command, state);
+  } else if (
+    normalized === 'glob'
+    || normalized === 'grep'
+    || normalized.includes('websearch')
+    || normalized.includes('memorysearch')
+    || normalized === 'search'
+  ) {
+    const query = toolInput
+      ? getToolInputString(toolInput, ['pattern', 'query', 'searchQuery', 'search_query', 'q', 'keyword'])
+      : null;
+    return getSemanticStepText('search', query ? truncatePreview(query, 64) : null, state);
+  } else if (normalized.includes('webfetch') || normalized === 'browser') {
+    const url = toolInput ? getToolInputString(toolInput, ['url', 'href']) : null;
+    let host: string | null = null;
+    if (url) {
+      try {
+        host = new URL(url).hostname;
+      } catch {
+        host = null;
+      }
+    }
+    return getSemanticStepText('fetch', host, state);
+  } else if (normalized === 'todowrite') {
+    key = `coworkActivityTodo${suffix}`;
+  } else if (normalized === 'sessionsspawn') {
+    key = `coworkActivitySubagent${suffix}`;
+  } else if (normalized === 'sessionsyield') {
+    key = `coworkActivityWaitSubagent${suffix}`;
+  } else {
+    key = `coworkActivityTool${suffix}`;
+  }
+
+  return i18nService.t(key)
+    .replace('{file}', target ?? i18nService.t('coworkActivityFile'))
+    .replace('{tool}', getToolDisplayName(rawToolName));
+};
+
+export const getToolActivityDetail = (
+  rawToolName: string | undefined,
+  toolInput: Record<string, unknown> | undefined,
+): string | null => {
+  if (!rawToolName || !toolInput) return null;
+  const normalized = normalizeToolName(rawToolName);
+  if (normalized.includes('websearch') || normalized === 'search') {
+    const query = getToolInputString(toolInput, ['query', 'searchQuery', 'search_query', 'q', 'keyword']);
+    return query ? truncatePreview(query.replace(/\s+/g, ' '), 80) : null;
+  }
+  if (normalized.includes('webfetch') || normalized === 'browser') {
+    const url = getToolInputString(toolInput, ['url', 'href']);
+    if (!url) return null;
+    try {
+      return new URL(url).hostname || null;
+    } catch {
+      return null;
+    }
+  }
+  if (normalized === 'sessionsspawn') {
+    return getToolInputString(toolInput, ['agentId', 'agent_id', 'label']);
+  }
+  return null;
+};
+
+export const getActivityStageStatusText = (
+  stage?: CoworkActivityStageValue,
+  completed = false,
+): string | null => {
+  if (stage === CoworkActivityStage.Completed) return i18nService.t('coworkActivityCompleted');
+  if (stage === CoworkActivityStage.Failed) return i18nService.t('coworkActivityFailed');
+  const suffix = completed ? 'Completed' : '';
+  switch (stage) {
+    case CoworkActivityStage.PreparingRequest:
+      return i18nService.t(`coworkActivityPreparingRequest${suffix}`);
+    case CoworkActivityStage.ConnectingService:
+      return i18nService.t(`coworkActivityConnectingService${suffix}`);
+    case CoworkActivityStage.PreparingSession:
+      return i18nService.t(`coworkActivityPreparingSession${suffix}`);
+    case CoworkActivityStage.BuildingContext:
+      return i18nService.t(`coworkActivityBuildingContext${suffix}`);
+    case CoworkActivityStage.SendingRequest:
+      return i18nService.t(`coworkActivitySendingRequest${suffix}`);
+    case CoworkActivityStage.WaitingForModel:
+      return i18nService.t(`coworkActivityWaitingForModel${suffix}`);
+    case CoworkActivityStage.Thinking:
+      return i18nService.t(`coworkActivityThinking${suffix}`);
+    case CoworkActivityStage.Generating:
+      return i18nService.t(`coworkActivityGenerating${suffix}`);
+    case CoworkActivityStage.ProcessingToolResult:
+      return i18nService.t(`coworkActivityProcessingToolResult${suffix}`);
+    default:
+      return null;
+  }
+};
+
+/**
+ * 本轮**已经取回、且没失败**的工具结果数 —— 长等待文案里的「{count} 项结果」。
+ *
+ * 口径：带 toolUseId 的 tool_result，同一个 toolUseId 只算一次；失败的不算
+ *（失败不该被说成「拿到的资料」）。没有 toolUseId 的 tool_result 不计入，
+ * 宁可少算也不误算。
+ *
+ * 注意与上面 getStreamingActivityStatusText 里那个 `toolResultIds` 的区别：
+ * 那个 Set 用来判定「有没有尚未返回的 tool_use」（在途工具），所以**失败的结果
+ * 也必须计入**才算「这个工具已经回来了」，别为了复用而给它加失败过滤 ——
+ * 加了会让失败的工具永远显示成「正在执行」。两个口径不同，各算各的。
+ *
+ * 跨轮问题不存在：传进来的 messages 是**本轮**的（调用方 AssistantTurnBlock 的
+ * activityMessages 由本 turn 的 consolidatedItems 派生），不会把上一轮的算进来。
+ */
+const countGatheredToolResults = (messages: CoworkMessage[]): number => {
+  const gathered = new Set<string>();
+  for (const message of messages) {
+    if (message.type !== 'tool_result') continue;
+    if (message.metadata?.isError || message.metadata?.error) continue;
+    const id = message.metadata?.toolUseId;
+    if (typeof id === 'string' && id) gathered.add(id);
+  }
+  return gathered.size;
+};
+
+export const getStreamingActivityStatusText = (
+  messages: CoworkMessage[],
+  isContextMaintenance = false,
+  isLongWaiting = false,
+  activityStage?: CoworkActivityStageValue,
+): string => {
+  if (isContextMaintenance) {
+    return i18nService.t('coworkContextMaintenanceRunning');
+  }
+
+  const toolResultIds = new Set<string>();
+  for (const message of messages) {
+    const id = message.metadata?.toolUseId;
+    if (message.type === 'tool_result' && typeof id === 'string') {
+      toolResultIds.add(id);
+    }
+  }
+
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (message.type !== 'tool_use') continue;
+
+    const id = message.metadata?.toolUseId;
+    if (typeof id === 'string' && toolResultIds.has(id)) continue;
+
+    const toolName = typeof message.metadata?.toolName === 'string'
+      ? message.metadata.toolName.trim()
+      : '';
+    return toolName
+      ? getToolExecutionStatusText(toolName)
+      : getGenericRunningStatusText();
+  }
+
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (message.type === 'tool_result') {
+      if (message.metadata?.isError || message.metadata?.error) {
+        return i18nService.t('coworkActivityToolFailedContinuing');
+      }
+      break;
+    }
+    if (message.type === 'tool_use') break;
+    if (message.type === 'assistant' && hasText(message.content)) break;
+  }
+
+  const stageStatus = getActivityStageStatusText(activityStage);
+  const isLongModelWait = isLongWaiting && (
+    activityStage === CoworkActivityStage.WaitingForModel
+    || activityStage === CoworkActivityStage.Thinking
+    || !activityStage
+  );
+
+  if (isLongModelWait) {
+    // 长等待时把「这一轮已经取回多少项结果」摆出来，别再只说「请耐心等待」。
+    //
+    // 2026-09-28 用户对着这条状态行连着问了两次：「这块很慢大概一分多钟」、
+    // 「人家返回了，结果我们一直保持了一个状态？」。实机数据（会话 f1195055
+    // 14:55 那轮）是 10 次工具循环，请求体 62KB→228KB、toolMessages 0→10，
+    // 相邻两轮间隔最长 68 秒。那 68 秒里界面一个字都没有 —— 因为模型在生成
+    // 下一轮的调用参数，不产出可见正文，而**上一轮取回的结果其实已经躺在
+    // activityMessages 里了**，只是没人把它讲出来。原文案「模型仍在响应，请
+    // 耐心等待…」字面上没说错（模型确实在响应），但信息量为零，配上右边一直
+    // 涨的秒数，读起来就是「卡死了」。
+    //
+    // 只报「已取回 N 项结果」这一个数：不报工具名、不报文件名、不报路径 ——
+    // 具体内容是上面那块可展开执行记录的职责，这条状态行的定位见
+    // getToolExecutionStatusText 的文件头注释。0 项时（纯思考、没调过工具）
+    // 退回原文案，那时确实没有进展可报。
+    const gatheredCount = countGatheredToolResults(messages);
+    if (gatheredCount > 0) {
+      return i18nService.t('coworkModelResponseWaitingLongWithProgress')
+        .replace('{count}', String(gatheredCount));
+    }
+    return i18nService.t('coworkModelResponseWaitingLong');
+  }
+
+  return stageStatus ?? getGenericRunningStatusText();
+};
+
+/**
+ * Bottom-of-turn status text intentionally describes the current operation at
+ * a user-facing category level. Concrete tool names, commands, paths and file
+ * names belong to the expandable execution record above it.
+ */
+export const getToolExecutionStatusText = (rawToolName: string): string => {
+  const normalized = normalizeToolName(rawToolName);
+
+  if (isBashLikeToolName(rawToolName) || normalized === 'slashcommand') {
+    return i18nService.t('coworkActivityLiveCommandGeneric');
+  }
+  if (READ_TOOL_NAMES.has(normalized) || normalized === 'notebookread' || normalized === 'readme') {
+    return i18nService.t('coworkActivityLiveReadGeneric');
+  }
+  if (WRITE_TOOL_NAMES.has(normalized)) {
+    return i18nService.t('coworkActivityLiveWriteGeneric');
+  }
+  if (EDIT_ONLY_TOOL_NAMES.has(normalized) || normalized === 'notebookedit') {
+    return i18nService.t('coworkActivityLiveEditGeneric');
+  }
+  if (normalized === 'ls' || normalized === 'glob') {
+    return i18nService.t('coworkActivityLiveSearchFiles');
+  }
+  if (
+    normalized === 'grep'
+    || normalized.includes('websearch')
+    || normalized.includes('memorysearch')
+    || normalized === 'search'
+  ) {
+    return i18nService.t('coworkActivityLiveSearchContent');
+  }
+  if (normalized.includes('webfetch') || normalized === 'browser' || normalized === 'previewurl') {
+    return i18nService.t('coworkActivityLiveFetchPage');
+  }
+  if (normalized === 'sessionsspawn' || normalized === 'agent') {
+    return i18nService.t('coworkActivityLiveRunSubagent');
+  }
+  if (normalized === 'sessionsyield' || normalized === 'taskoutput') {
+    return i18nService.t('coworkActivityLiveWaitSubagents');
+  }
+  if (normalized.includes('imagegenerate') || normalized === 'imagegen') {
+    return i18nService.t('coworkActivityLiveRenderModel');
+  }
+  if (normalized.includes('imageedit')) {
+    return i18nService.t('coworkActivityLiveEditImage');
+  }
+  if (normalized === 'todowrite' || normalized.startsWith('task')) {
+    return i18nService.t('coworkActivityLiveUpdateTask');
+  }
+  if (normalized === 'lsp') {
+    return i18nService.t('coworkActivityLiveAnalyzeData');
+  }
+  return i18nService.t('coworkActivityLiveToolGeneric');
+};
+
+const IMAGE_MEDIA_TOOL_NAMES = new Set([
+  'lobsteraiimagegenerate',
+  'nextclawimagegenerate',
+  'nextworkimagegenerate',
+  'mcpnextclawmediatoolsgenerateimage',
+  'mcpnextworkmediatoolsgenerateimage',
+]);
+
+const VIDEO_MEDIA_TOOL_NAMES = new Set([
+  'lobsteraivideogenerate',
+  'nextclawvideogenerate',
+  'nextworkvideogenerate',
+  'mcpnextclawmediatoolsgeneratevideo',
+  'mcpnextworkmediatoolsgeneratevideo',
+]);
+
+const getGenericRunningStatusText = (): string => {
+  const text = i18nService.t('coworkToolRunning');
+  return text.endsWith('...') || text.endsWith('…') ? text : `${text}...`;
+}
+
+export const getMediaToolKind = (toolName: string | undefined): 'image' | 'video' | null => {
+  if (!toolName) return null;
+  const normalized = normalizeToolName(toolName);
+  if (IMAGE_MEDIA_TOOL_NAMES.has(normalized)) return 'image';
+  if (VIDEO_MEDIA_TOOL_NAMES.has(normalized)) return 'video';
+  return null;
+};
+
+
+export const getToolDisplayName = (toolName: string | undefined): string => {
+  if (!toolName) return 'Tool';
+  const branded = getBrandedToolDisplayName(toolName);
+  if (branded) return branded;
+  const normalized = normalizeToolName(toolName);
+  switch (normalized) {
+    case 'cron':
+      return 'Cron';
+    case 'exec':
+    case 'bash':
+    case 'shell':
+      return 'Bash';
+    case 'read':
+    case 'readfile':
+      return 'Read';
+    case 'write':
+    case 'writefile':
+      return 'Write';
+    case 'edit':
+    case 'editfile':
+      return 'Edit';
+    case 'multiedit':
+      return 'MultiEdit';
+    case 'process':
+      return 'Process';
+    case 'sessionsspawn':
+      return 'Subagent';
+    case 'sessionsyield':
+      return i18nService.t('coworkToolWaitingSubagents');
+    default:
+      return toolName;
+  }
+};
+
+export const isBashLikeToolName = (toolName: string | undefined): boolean => {
+  if (!toolName) return false;
+  const normalized = normalizeToolName(toolName);
+  return normalized === 'bash' || normalized === 'exec' || normalized === 'shell';
+};
+
+export const getToolInputString = (
+  input: Record<string, unknown>,
+  keys: string[],
+): string | null => {
+  for (const key of keys) {
+    const value = input[key];
+    if (typeof value === 'string' && value.trim()) {
+      return value;
+    }
+  }
+  return null;
+};
+
+export const truncatePreview = (value: string, maxLength = 120): string =>
+  value.length <= maxLength ? value : `${value.slice(0, maxLength - 3)}...`;
+
+export const normalizeToolResultText = (value: string): string => {
+  const withoutAnsi = value.replace(ANSI_ESCAPE_PATTERN, '');
+  const errorTagMatch = withoutAnsi.trim().match(TOOL_USE_ERROR_TAG_PATTERN);
+  const cleaned = errorTagMatch ? errorTagMatch[1].trim() : withoutAnsi;
+  return cleaned.replace(MEDIA_TOKEN_DISPLAY_RE, '').trimEnd();
+};
+
+export const isTodoWriteToolName = (toolName: string | undefined): boolean => {
+  if (!toolName) return false;
+  return normalizeToolName(toolName) === 'todowrite';
+};
+
+export const isCronToolName = (toolName: string | undefined): boolean => {
+  if (!toolName) return false;
+  return normalizeToolName(toolName) === 'cron';
+};
+
+export const getCronToolSummary = (input: Record<string, unknown>): string | null => {
+  const action = getToolInputString(input, ['action']);
+  if (!action) return null;
+
+  const job = input.job && typeof input.job === 'object'
+    ? input.job as Record<string, unknown>
+    : null;
+  const jobName = job
+    ? getToolInputString(job, ['name', 'id'])
+    : null;
+  const jobId = getToolInputString(input, ['jobId', 'id'])
+    ?? (job ? getToolInputString(job, ['id']) : null);
+  const wakeText = getToolInputString(input, ['text']);
+
+  switch (action) {
+    case 'add':
+      return [action, jobName ?? jobId].filter(Boolean).join(' · ');
+    case 'update':
+    case 'remove':
+    case 'run':
+    case 'runs':
+      return [action, jobId ?? jobName].filter(Boolean).join(' · ');
+    case 'wake':
+      return [action, wakeText].filter(Boolean).join(' · ');
+    default:
+      return action;
+  }
+};
+
+export const formatStructuredText = (value: string): string => {
+  const trimmed = value.trim();
+  if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) {
+    return value;
+  }
+  if (trimmed.length > STRUCTURED_TEXT_FORMAT_MAX_CHARS) {
+    return value;
+  }
+
+  try {
+    return JSON.stringify(JSON.parse(trimmed), null, 2);
+  } catch {
+    return value;
+  }
+};
+
+export const toTrimmedString = (value: unknown): string | null => (
+  typeof value === 'string' && value.trim() ? value.trim() : null
+);
+
+export const normalizeTodoStatus = (value: unknown): TodoStatus => {
+  const normalized = typeof value === 'string'
+    ? value.trim().toLowerCase().replace(/-/g, '_')
+    : '';
+
+  if (normalized === 'completed') return 'completed';
+  if (normalized === 'in_progress' || normalized === 'running') return 'in_progress';
+  if (normalized === 'pending' || normalized === 'todo') return 'pending';
+  return 'unknown';
+};
+
+export const parseTodoWriteItems = (input: unknown): ParsedTodoItem[] | null => {
+  if (!input || typeof input !== 'object') return null;
+  const record = input as Record<string, unknown>;
+  if (!Array.isArray(record.todos)) return null;
+
+  const parsedItems = record.todos
+    .map((rawTodo) => {
+      if (!rawTodo || typeof rawTodo !== 'object') {
+        return null;
+      }
+
+      const todo = rawTodo as Record<string, unknown>;
+      const activeForm = toTrimmedString(todo.activeForm);
+      const content = toTrimmedString(todo.content);
+      const primaryText = activeForm ?? content ?? i18nService.t('coworkTodoUntitled');
+      const secondaryText = content && content !== primaryText ? content : null;
+
+      return {
+        primaryText,
+        secondaryText,
+        status: normalizeTodoStatus(todo.status),
+      } satisfies ParsedTodoItem;
+    })
+    .filter((item): item is ParsedTodoItem => item !== null);
+
+  return parsedItems.length > 0 ? parsedItems : null;
+};
+
+export const getTodoWriteSummary = (items: ParsedTodoItem[]): string => {
+  const completedCount = items.filter((item) => item.status === 'completed').length;
+  const inProgressCount = items.filter((item) => item.status === 'in_progress').length;
+  const pendingCount = items.length - completedCount - inProgressCount;
+
+  const summary = [
+    `${items.length} ${i18nService.t('coworkTodoItems')}`,
+    `${completedCount} ${i18nService.t('coworkTodoCompleted')}`,
+    `${inProgressCount} ${i18nService.t('coworkTodoInProgress')}`,
+    `${pendingCount} ${i18nService.t('coworkTodoPending')}`,
+  ];
+
+  const activeItem = items.find((item) => item.status === 'in_progress');
+  if (activeItem) {
+    summary.push(activeItem.primaryText);
+  }
+
+  return summary.join(' · ');
+};
+
+export const getToolInputSummary = (
+  toolName: string | undefined,
+  toolInput?: Record<string, unknown>
+): string | null => {
+  if (!toolName || !toolInput) return null;
+  const input = toolInput as Record<string, unknown>;
+  if (isTodoWriteToolName(toolName)) {
+    const items = parseTodoWriteItems(input);
+    return items ? getTodoWriteSummary(items) : null;
+  }
+
+  const normalizedToolName = normalizeToolName(toolName);
+
+  if (normalizedToolName === 'lobsterai_skin_manage' || normalizedToolName === 'lobsteraiskinmanage' ||
+      normalizedToolName === 'nextwork_skin_manage' || normalizedToolName === 'nextworkskinmanage') {
+    const action = getToolInputString(input, ['action']);
+    const skinId = getToolInputString(input, ['skinId', 'draftId']);
+    const slot = getToolInputString(input, ['slot']);
+    switch (action) {
+      case 'create_draft':
+        return '创建外观草稿';
+      case 'register_asset':
+        return slot ? `注册外观素材 · ${slot}` : '注册外观素材';
+      case 'status':
+        return skinId ? `检查外观状态 · ${skinId.substring(0, 12)}...` : '检查外观状态';
+      case 'apply':
+        return skinId ? `应用外观 · ${skinId.substring(0, 12)}...` : '应用外观';
+      case 'deactivate':
+        return '停用外观';
+      default:
+        return '管理外观';
+    }
+  }
+
+  switch (normalizedToolName) {
+    case 'cron':
+      return getCronToolSummary(input);
+    case 'bash':
+    case 'exec':
+    case 'shell':
+      return getToolInputString(input, ['command', 'cmd', 'script'])
+        ?? getStringArray(input.commands);
+    case 'read':
+    case 'readfile':
+    case 'write':
+    case 'writefile':
+    case 'edit':
+    case 'editfile':
+    case 'multiedit':
+      return getToolInputString(input, ['file_path', 'path', 'filePath', 'target_file', 'targetFile'])
+        ?? (
+          typeof input.content === 'string' && input.content.trim()
+            ? truncatePreview(input.content.split('\n')[0].trim())
+            : null
+        );
+    case 'glob':
+    case 'grep':
+      return getToolInputString(input, ['pattern', 'query']);
+    case 'task':
+      return getToolInputString(input, ['description', 'task']);
+    case 'webfetch':
+      return getToolInputString(input, ['url']);
+    case 'process': {
+      const action = getToolInputString(input, ['action']);
+      const sessionId = getToolInputString(input, ['sessionId', 'session_id']);
+      if (action && sessionId) return `${action} · ${sessionId}`;
+      return action ?? sessionId;
+    }
+    case 'sessionsspawn': {
+      const spawnAgent = getToolInputString(input, ['agentId', 'agent_id']);
+      const spawnTask = getToolInputString(input, ['task']);
+      return [spawnAgent, spawnTask ? truncatePreview(spawnTask) : null].filter(Boolean).join(' · ');
+    }
+    default:
+      return null;
+  }
+};
+
+export const formatToolInput = (
+  toolName: string | undefined,
+  toolInput?: Record<string, unknown>
+): string | null => {
+  if (!toolInput) return null;
+  const summary = getToolInputSummary(toolName, toolInput);
+  if (summary && summary.trim()) {
+    return summary;
+  }
+  return formatUnknown(toolInput);
+};
+
+export const hasText = (value: unknown): value is string =>
+  typeof value === 'string' && value.trim().length > 0;
+
+export const getToolResultRawText = (message: CoworkMessage): string => {
+  if (hasText(message.content)) {
+    return message.content;
+  }
+  if (hasText(message.metadata?.toolResult)) {
+    return message.metadata?.toolResult ?? '';
+  }
+  if (hasText(message.metadata?.error)) {
+    return message.metadata?.error ?? '';
+  }
+  return '';
+};
+
+export const getToolResultDisplay = (message: CoworkMessage): string => {
+  const rawText = getToolResultRawText(message);
+  return hasText(rawText)
+    ? formatStructuredText(normalizeToolResultText(rawText))
+    : '';
+};
+
+export const getToolResultLineCount = (result: string): number => {
+  if (!result) return 0;
+  let lineCount = 1;
+  for (let index = 0; index < result.length; index += 1) {
+    if (result.charCodeAt(index) === 10) {
+      lineCount += 1;
+    }
+  }
+  return lineCount;
+};
+
+const formatToolResultSize = (charCount: number): string => {
+  if (charCount < 1024) {
+    return `${charCount} B`;
+  }
+  if (charCount < 1024 * 1024) {
+    return `${Math.ceil(charCount / 1024)} KB`;
+  }
+  return `${(charCount / (1024 * 1024)).toFixed(1)} MB`;
+};
+
+export const getToolResultLineCountSummary = (lineCount: number): string => {
+  const unit = i18nService.t(lineCount === 1 ? 'coworkToolOutputLine' : 'coworkToolOutputLines');
+  return i18nService.t('coworkToolOutputLineCount')
+    .replace('{count}', String(lineCount))
+    .replace('{unit}', unit);
+};
+
+export const getLargeToolResultSummary = (sizeLabel: string): string =>
+  i18nService.t('coworkToolLargeOutput').replace('{size}', sizeLabel);
+
+export const getActivityIndicatorStatusText = (
+  isContextMaintenance = false,
+  isLongWaiting = false,
+  hasContent = false,
+): string => {
+  if (isContextMaintenance) {
+    return i18nService.t('coworkContextMaintenanceRunning');
+  }
+  if (isLongWaiting) {
+    return i18nService.t('coworkModelResponseWaitingLong');
+  }
+  return i18nService.t(hasContent ? 'coworkProcessing' : 'coworkThinking');
+};
+
+export const formatElapsedDuration = (elapsedMs: number): string => {
+  const totalSeconds = Math.max(0, Math.floor(elapsedMs / 1000));
+  if (totalSeconds < 60) {
+    return `${totalSeconds}s`;
+  }
+  const totalMinutes = Math.floor(totalSeconds / 60);
+  if (totalMinutes < 60) {
+    return `${totalMinutes}m ${totalSeconds % 60}s`;
+  }
+  return `${Math.floor(totalMinutes / 60)}h ${totalMinutes % 60}m`;
+};
+
+export const getToolResultCollapsedDisplay = (message: CoworkMessage): ToolResultCollapsedDisplay => {
+  const rawText = getToolResultRawText(message);
+  if (!hasText(rawText)) {
+    return {
+      hasText: false,
+      text: '',
+      lineCount: 0,
+      isLarge: false,
+      sizeLabel: null,
+    };
+  }
+
+  if (rawText.length > TOOL_RESULT_COLLAPSED_FULL_DISPLAY_MAX_CHARS) {
+    const previewText = normalizeToolResultText(rawText.slice(0, TOOL_RESULT_COLLAPSED_PREVIEW_MAX_CHARS));
+    return {
+      hasText: hasText(previewText) || hasText(rawText),
+      text: previewText,
+      lineCount: 0,
+      isLarge: true,
+      sizeLabel: formatToolResultSize(rawText.length),
+    };
+  }
+
+  const displayText = getToolResultDisplay(message);
+  return {
+    hasText: hasText(displayText),
+    text: displayText,
+    lineCount: hasText(displayText) ? getToolResultLineCount(displayText) : 0,
+    isLarge: false,
+    sizeLabel: null,
+  };
+};
+
+// ── Message classification ───────────────────────────────────────────────────
+
+export const isSilentAssistantMessage = (message: CoworkMessage): boolean => (
+  message.type === 'assistant' && SILENT_TOKEN_RE.test(message.content.trim())
+);
+
+export const isContextCompactionMessage = (message: CoworkMessage): boolean => (
+  message.type === 'system' && message.metadata?.kind === CoworkSystemMessageKind.ContextCompaction
+);
+
+export const isForkCompactionSummaryMessage = (message: CoworkMessage): boolean => (
+  message.type === 'system' && message.metadata?.kind === CoworkSystemMessageKind.ForkCompactionSummary
+);
+
+export const isInternalSessionBoundarySystemMessage = (message: CoworkMessage): boolean => (
+  message.type === 'system'
+  && !message.metadata?.kind
+  && isInternalSessionBoundarySystemText(message.content)
+);
+
+const isRenderableAssistantOrSystemMessage = (message: CoworkMessage): boolean => {
+  if (isSilentAssistantMessage(message)) {
+    return false;
+  }
+  if (isInternalSessionBoundarySystemMessage(message)) {
+    return false;
+  }
+  if (isForkCompactionSummaryMessage(message)) {
+    return false;
+  }
+  if (hasText(message.content) || hasText(message.metadata?.error)) {
+    return true;
+  }
+  if (message.metadata?.isThinking) {
+    return true;
+  }
+  return false;
+};
+
+const isVisibleAssistantTurnItem = (item: AssistantTurnItem): boolean => {
+  if (item.type === 'assistant' || item.type === 'system') {
+    return isRenderableAssistantOrSystemMessage(item.message);
+  }
+  if (item.type === 'tool_result') {
+    return getToolResultCollapsedDisplay(item.message).hasText;
+  }
+  return true;
+};
+
+export const getVisibleAssistantItems = (assistantItems: AssistantTurnItem[]): AssistantTurnItem[] =>
+  assistantItems.filter(isVisibleAssistantTurnItem);
+
+export const hasRenderableAssistantContent = (turn: ConversationTurn): boolean => (
+  getVisibleAssistantItems(turn.assistantItems).length > 0
+);
+
+// True when the turn contains an element that carries its own running
+// animation (pulsing pending-tool row, media generation lottie, streaming
+// thinking block). The turn-level activity indicator stays hidden for these
+// so at most one element animates at a time.
+export const turnHasSelfIndicatingActivity = (turn: ConversationTurn): boolean =>
+  turn.assistantItems.some(item => {
+    if (item.type === 'tool_group') {
+      return !item.group.toolResult
+        || isMediaGenerateRunning(item.group)
+        || isMediaStatusPollRunning(item.group);
+    }
+    return item.type === 'assistant'
+      && Boolean(item.message.metadata?.isThinking)
+      && Boolean(item.message.metadata?.isStreaming);
+  });
+
+// Earliest message timestamp in the turn — the stable start time for the
+// activity indicator's elapsed counter. Falls back across the user message
+// and assistant items so orphan turns (e.g. after context compaction) keep
+// a stable start across remounts; null when the turn has no timestamps yet.
+export const getTurnStartTimestamp = (turn: ConversationTurn): number | null => {
+  let earliest: number | null = null;
+  const consider = (value: unknown) => {
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+      earliest = earliest == null ? value : Math.min(earliest, value);
+    }
+  };
+  consider(turn.userMessage?.timestamp);
+  for (const item of turn.assistantItems) {
+    if (item.type === 'tool_group') {
+      consider(item.group.toolUse.timestamp);
+      consider(item.group.toolResult?.timestamp);
+      continue;
+    }
+    consider(item.message.timestamp);
+  }
+  return earliest;
+};
+
+// Latest message timestamp in the turn — the end anchor for the completed
+// turn's total duration line.
+export const getTurnEndTimestamp = (turn: ConversationTurn): number | null => {
+  let latest: number | null = null;
+  const consider = (value: unknown) => {
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+      latest = latest == null ? value : Math.max(latest, value);
+    }
+  };
+  consider(turn.userMessage?.timestamp);
+  for (const item of turn.assistantItems) {
+    if (item.type === 'tool_group') {
+      consider(item.group.toolUse.timestamp);
+      consider(item.group.toolResult?.timestamp);
+      continue;
+    }
+    consider(item.message.timestamp);
+  }
+  return latest;
+};
+
+/** Localized duration for the collapsed-process line, e.g. "21分钟 45秒" / "21m 45s". */
+export const formatTurnDuration = (durationMs: number): string => {
+  const totalSeconds = Math.max(0, Math.floor(durationMs / 1000));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  if (hours > 0) {
+    return i18nService.t('coworkDurationHours')
+      .replace('{hours}', String(hours))
+      .replace('{minutes}', String(minutes));
+  }
+  if (minutes > 0) {
+    return i18nService.t('coworkDurationMinutes')
+      .replace('{minutes}', String(minutes))
+      .replace('{seconds}', String(seconds));
+  }
+  return i18nService.t('coworkDurationSecondsOnly').replace('{seconds}', String(seconds));
+};
+
+// Changes whenever streamed content for the turn grows. The activity
+// indicator uses this to tell "output is flowing" (stay hidden) from a quiet
+// gap with nothing on screen animating (fade in).
+export const getTurnActivityFingerprint = (turn: ConversationTurn): string => {
+  let contentLength = 0;
+  for (const item of turn.assistantItems) {
+    if (item.type === 'tool_group') {
+      contentLength += item.group.toolUse.content.length;
+      contentLength += item.group.toolResult?.content.length ?? 0;
+    } else {
+      contentLength += item.message.content.length;
+    }
+  }
+  return `${turn.id}:${turn.assistantItems.length}:${contentLength}`;
+};
+
+// ── Build pipeline ───────────────────────────────────────────────────────────
+
+/** app 在 run 一开始就写进会话的那条（只有裸提示词）。 */
+export const isSurfacedCronPrompt = (message: CoworkMessage | undefined): boolean =>
+  message?.type === 'user' && message.metadata?.pendingScheduledTaskRun === true;
+
+/** 引擎跑完回灌的那条（带 `[cron:<id> <name>]` 包装、时间块和前言）。 */
+export const isEngineCronRunPrompt = (message: CoworkMessage | undefined): boolean =>
+  message?.type === 'user' && typeof message.metadata?.openclawCronRunSessionKey === 'string';
+
+/**
+ * 这条消息是不是**定时任务那一轮**的起点。
+ *
+ * 判据与上面两条同源（故意不另写一份：字段哪天改名，这里跟着改就行）。
+ * 消费方是 coworkActiveError —— 定时任务那侧有一张专属报错表，对话侧要认出
+ * 轮次才套得上（2026-10-10）。
+ */
+export const isScheduledTaskTurnStart = (message: CoworkMessage | null | undefined): boolean =>
+  isSurfacedCronPrompt(message ?? undefined) || isEngineCronRunPrompt(message ?? undefined);
+
+/**
+ * 相邻的「同一轮定时任务 run」user 消息去重（仅展示层，不改落库数据）。
+ *
+ * 同一轮 run 会在会话里并排留下两条 user 消息：app 在 run 一开始就把任务提示词
+ * 写进去，引擎跑完回灌的同一条带着 `[cron:<id> <name>]` 前缀、时间块和无人值守
+ * 前言。渲染层剥掉这些包装后两条一模一样，用户看到的就是「任务消息发了两遍」。
+ * 落库侧已不再产生新的重复，但早期会话里已经存在的那几对不会自己消失。
+ *
+ * 只在「一条是提前表面的、紧邻的另条是引擎回灌的」时才算重复：用户自己连发两条
+ * 同样内容的消息照常显示两条；两轮 run 恰好首尾相接（中间没有回复）时，相邻的
+ * 两条也都带 cron 标记，但它们各有各的任务消息，同样照常显示。
+ */
+export const dropDuplicateCronRunPrompts = (messages: CoworkMessage[]): CoworkMessage[] => {
+  const kept: CoworkMessage[] = [];
+  let previousUser: CoworkMessage | null = null;
+  let previousUserText: string | null = null;
+
+  for (const message of messages) {
+    if (message.type !== 'user') {
+      kept.push(message);
+      previousUser = null;
+      previousUserText = null;
+      continue;
+    }
+
+    // 比的是剥掉 cron 包装后的正文，否则裸提示词和引擎回灌条永远不相等
+    const normalized = stripCronMetadataPrefix(message.content ?? '');
+    const sameTurnDuplicate = previousUser !== null
+      && normalized !== ''
+      && normalized === previousUserText
+      && (
+        (isSurfacedCronPrompt(message) && isEngineCronRunPrompt(previousUser))
+        || (isEngineCronRunPrompt(message) && isSurfacedCronPrompt(previousUser))
+      );
+    if (sameTurnDuplicate) {
+      continue;
+    }
+
+    previousUser = message;
+    previousUserText = normalized || null;
+    kept.push(message);
+  }
+
+  return kept;
+};
+
+export const buildDisplayItems = (messages: CoworkMessage[]): DisplayItem[] => {
+  const items: DisplayItem[] = [];
+  const groupsByToolUseId = new Map<string, ToolGroupItem>();
+  let pendingAdjacentGroup: ToolGroupItem | null = null;
+
+  for (const message of messages) {
+    if (isSilentAssistantMessage(message)) {
+      continue;
+    }
+    if (isInternalSessionBoundarySystemMessage(message)) {
+      continue;
+    }
+
+    if (message.type === 'tool_use') {
+      const group: ToolGroupItem = { type: 'tool_group', toolUse: message };
+      items.push(group);
+
+      const toolUseId = message.metadata?.toolUseId;
+      if (typeof toolUseId === 'string' && toolUseId.trim()) {
+        groupsByToolUseId.set(toolUseId, group);
+      }
+      pendingAdjacentGroup = group;
+      continue;
+    }
+
+    if (message.type === 'tool_result') {
+      let matched = false;
+      const toolUseId = message.metadata?.toolUseId;
+      if (typeof toolUseId === 'string' && groupsByToolUseId.has(toolUseId)) {
+        const group = groupsByToolUseId.get(toolUseId);
+        if (group) {
+          group.toolResult = message;
+          matched = true;
+        }
+      } else if (pendingAdjacentGroup && !pendingAdjacentGroup.toolResult) {
+        pendingAdjacentGroup.toolResult = message;
+        matched = true;
+      }
+
+      pendingAdjacentGroup = null;
+      if (!matched) {
+        items.push({ type: 'message', message });
+      }
+      continue;
+    }
+
+    pendingAdjacentGroup = null;
+    items.push({ type: 'message', message });
+  }
+
+  const nestedToolGroups = items.flatMap((item, index) => {
+    if (item.type !== 'tool_group') return [];
+    const toolUseId = item.toolUse.metadata?.toolUseId;
+    if (typeof toolUseId !== 'string' || !toolUseId.startsWith('tool_search_code:')) return [];
+    return [{ group: item, index, toolUseId }];
+  });
+
+  return items.filter((item, index) => {
+    if (item.type !== 'tool_group'
+      || normalizeToolName(item.toolUse.metadata?.toolName ?? '') !== 'toolcall') {
+      return true;
+    }
+    const toolUseId = item.toolUse.metadata?.toolUseId;
+    if (typeof toolUseId !== 'string' || !toolUseId.trim()) return true;
+    const parentId = toolUseId.trim().replace(/[^A-Za-z0-9_.:-]+/g, '_').slice(0, 120) || 'call';
+    const nestedPrefix = `tool_search_code:${parentId}:`;
+    const nestedGroups = nestedToolGroups
+      .filter(candidate => candidate.index > index && candidate.toolUseId.startsWith(nestedPrefix))
+      .map(candidate => candidate.group);
+    if (nestedGroups.length === 0) return true;
+
+    const wrapperFailed = item.toolResult?.metadata?.isError === true;
+    const nestedFailureVisible = nestedGroups.some(group => group.toolResult?.metadata?.isError === true);
+    return wrapperFailed && !nestedFailureVisible;
+  });
+};
+
+export const buildConversationTurns = (items: DisplayItem[]): ConversationTurn[] => {
+  const turns: ConversationTurn[] = [];
+  let currentTurn: ConversationTurn | null = null;
+  let orphanIndex = 0;
+
+  const ensureTurn = (anchorMessageId?: string): ConversationTurn => {
+    if (currentTurn) return currentTurn;
+    const orphanTurn: ConversationTurn = {
+      id: anchorMessageId ? `orphan-${anchorMessageId}` : `orphan-${orphanIndex++}`,
+      userMessage: null,
+      assistantItems: [],
+    };
+    turns.push(orphanTurn);
+    currentTurn = orphanTurn;
+    return orphanTurn;
+  };
+
+  for (const item of items) {
+    if (item.type === 'message' && item.message.type === 'user') {
+      currentTurn = {
+        id: item.message.id,
+        userMessage: item.message,
+        assistantItems: [],
+      };
+      turns.push(currentTurn);
+      continue;
+    }
+
+    if (item.type === 'tool_group') {
+      const turn = ensureTurn(item.toolUse.id);
+      turn.assistantItems.push({ type: 'tool_group', group: item });
+      continue;
+    }
+
+    const message = item.message;
+    if (isContextCompactionMessage(message) && currentTurn?.assistantItems.length) {
+      currentTurn = null;
+    }
+    const turn = ensureTurn(message.id);
+
+    if (message.type === 'assistant') {
+      turn.assistantItems.push({ type: 'assistant', message });
+      continue;
+    }
+
+    if (message.type === 'system') {
+      turn.assistantItems.push({ type: 'system', message });
+      continue;
+    }
+
+    if (message.type === 'tool_result') {
+      turn.assistantItems.push({ type: 'tool_result', message });
+      continue;
+    }
+
+    if (message.type === 'tool_use') {
+      turn.assistantItems.push({
+        type: 'tool_group',
+        group: {
+          type: 'tool_group',
+          toolUse: message,
+        },
+      });
+    }
+  }
+
+  return turns;
+};
+
+// ── Metadata helpers ─────────────────────────────────────────────────────────
+
+export const getMessageModelLabel = (metadata?: CoworkMessageMetadata | null): string | null => {
+  const model = typeof metadata?.model === 'string' ? metadata.model.trim() : '';
+  if (!model) return null;
+  // 引擎的记账标记不是模型名，宁可这段不显示也不能把「delivery-mirror」当模型名
+  // 摆给用户看。入口（openclawHistory.extractGatewayHistoryEntry）已经拦了一道，
+  // 这里再拦一道是为了**已经落库**的旧脏值 —— 那些消息不会再走一遍回灌，只有展示
+  // 层能兜住。两处的定义与判据见 src/common/openclawModelMarkers.ts 文件头。
+  if (isOpenClawBookkeepingModel(model)) return null;
+  return model.includes('/') ? (model.split('/').pop() || model) : model;
+};
+
+export const messageMetaClassName = (
+  visible: boolean,
+  align: 'left' | 'right' = 'left',
+  gapClass = 'gap-2',
+  mtClass = 'mt-1',
+): string => [
+  'flex items-center text-[11px] text-muted select-none transition-opacity duration-200',
+  mtClass,
+  gapClass,
+  align === 'right' ? 'justify-end' : '',
+  visible ? 'opacity-100' : 'opacity-0 pointer-events-none',
+].filter(Boolean).join(' ');
+
+// ── Context compaction helpers ───────────────────────────────────────────────
+
+/**
+ * 这条上下文压缩消息该不该出现在对话流里。
+ *
+ * 目前只挡 `Failed` 一种（2026-10-15 用户口径）：「上下文压缩对于用户来说他不知道怎么压缩，
+ * 你知道告诉他成功、压缩中就行了。这块其他的报错不要展示懂么？上下文压缩报错他不理解。
+ * 有报错就是bug，咱自己修懂么？」—— 所以这条内部分隔线只留三种可见形态：
+ * 压缩中、压缩已完成（含「已完成，正在继续任务」），没有「未完成」。
+ *
+ * 为什么隐藏是安全的，而不是掩盖问题：压缩是引擎的内部动作，用户既不能重试也修不了它。
+ * 把「未完成」摆出来，用户手里没有任何动作可做；真正需要让用户知道的是压缩没成功**之后**
+ * 会发生什么（下一轮照样溢出），而那件事自有另一条链路的报错去说，不该由这条内部状态替它发声。
+ *
+ * ⚠️ 隐藏**只发生在展示层**，落库的 `status: failed` 一个字都不动
+ * （产生侧 openclawRuntimeAdapter 的 handleAgentCompactionEvent 与 :17656 那条
+ * Running -> Failed 收尾兜底都不改）：诊断包与现场取证要靠它，「引擎到底压没压成」
+ * 是排查溢出类故障的第一手证据，删掉就再也查不了了。
+ *
+ * 与下面 getContextCompactionMessageLabel 的分工：那条只负责「这条消息显示成什么字」，
+ * 判「这条消息还要不要显示」在这一层，所以调用方要先问这里、再问那里。
+ */
+export const shouldHideContextCompactionMessage = (message: CoworkMessage): boolean => (
+  isContextCompactionMessage(message)
+  && message.metadata?.status === ContextCompactionStatus.Failed
+);
+
+export const getContextCompactionMessageLabel = (message: CoworkMessage, fallbackContent: string): string => {
+  if (message.metadata?.mode === ContextCompactionMode.Manual && fallbackContent.trim()) {
+    return fallbackContent;
+  }
+
+  switch (message.metadata?.status) {
+    case ContextCompactionStatus.Running:
+      return i18nService.t('coworkContextCompactionRunning');
+    case ContextCompactionStatus.Retrying:
+      return i18nService.t('coworkContextCompactionRetrying');
+    case ContextCompactionStatus.Failed:
+      // 到不了这里：shouldHideContextCompactionMessage 已经把 Failed 挡在渲染之前。
+      // 留着这一支是为了 —— 万一将来 Failed 又需要可见，改的是上面那一个判据，
+      // 而不是在这里临时换一句文案（换文案等于对用户撒谎说「已完成」）。
+      return i18nService.t('coworkContextCompactionFailed');
+    case ContextCompactionStatus.Completed:
+      return i18nService.t('coworkContextCompactionCompleted');
+    default:
+      return fallbackContent.trim()
+        ? fallbackContent
+        : i18nService.t('coworkContextCompactionCompleted');
+  }
+};
+
+// ── Media generation utilities ──────────────────────────────────────────────
+
+// 与 MEDIA_TOKEN_DISPLAY_RE 同源：方括号版也要认，否则带方括号的媒体回执
+// 会被判成普通正文，媒体完成提示漏掉。
+const MEDIA_TOKEN_MARKER_RE = /(^|\n)\s*\[?MEDIA(?::\s*`?[^`\n]+?`?)?\]?\s*$/im;
+const PARTIAL_MEDIA_TOKEN_MARKER_RE = /(^|\n)\s*\[?(?:M|ME|MED|MEDI|MEDIA)(?::\s*`?[^`\n]+?`?)?\]?\s*$/im;
+const MEDIA_FILE_LINK_DISPLAY_RE = /\[([^\]]+)\]\((file:\/\/[^)]*\.(?:png|jpe?g|gif|webp|bmp|avif|mp4|webm|mov)(?:\?[^)]*)?)\)/gi;
+const LOCAL_VIDEO_PATH_DISPLAY_RE = /(?:^|[\s"'`(：:])((?:\/|[A-Za-z]:\/)[^\n"'`()\[\]]+\.(?:mp4|webm|mov))(?:[\s"'`)]|$)/gi;
+const SAVED_GENERATED_MEDIA_RE = /^Saved generated (?:video|image)s?:/i;
+const GENERATED_MEDIA_SUCCEEDED_RE = /^(?:Video|Image) generation succeeded\./i;
+const GENERATED_VIDEO_TEXT_RE = /(?:视频(?:已生成|生成完成)|video\s+(?:generated|generation\s+succeeded|generation\s+complete))/i;
+const TERMINAL_MEDIA_STATUSES = new Set(['succeeded', 'failed', 'timeout', 'cancelled']);
+
+export type MediaStreamingInfo = {
+  taskId?: string;
+  upstreamTaskId?: string;
+  pollCount?: number;
+};
+
+export type ConsolidatedItem = AssistantTurnItem | { type: 'media_polling_group'; group: MediaPollingGroup };
+
+const stripMediaDisplayTokens = (value: string): string =>
+  value.replace(MEDIA_TOKEN_DISPLAY_RE, '').trimEnd();
+
+const getDisplayPathFromFileUrl = (url: string): string => {
+  let filePath = url.trim();
+  if (filePath.startsWith('file:///')) {
+    filePath = filePath.slice(7);
+  } else if (filePath.startsWith('file://')) {
+    filePath = filePath.slice(7);
+  } else if (filePath.startsWith('file:/')) {
+    filePath = filePath.slice(5);
+  }
+  const queryIndex = filePath.search(/[?#]/);
+  if (queryIndex >= 0) {
+    filePath = filePath.slice(0, queryIndex);
+  }
+  try {
+    filePath = decodeURIComponent(filePath);
+  } catch {
+    // keep original
+  }
+  if (/^\/[A-Za-z]:/.test(filePath)) {
+    filePath = filePath.slice(1);
+  }
+  return filePath.replace(/\\/g, '/');
+};
+
+const stripMediaFileLinksForDisplay = (value: string): string =>
+  value
+    .replace(MEDIA_FILE_LINK_DISPLAY_RE, (_match, _label: string, url: string) => getDisplayPathFromFileUrl(url))
+    .replace(/([:：])\s*\n\s*((?:\/|[A-Za-z]:\/)[^\n]+\.(?:png|jpe?g|gif|webp|bmp|avif|mp4|webm|mov))/gi, '$1 $2')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trimEnd();
+
+export const getAssistantMessageDisplayText = (content: string): string =>
+  stripMediaDisplayTokens(stripMediaFileLinksForDisplay(content));
+
+const extractLocalVideoPathsFromText = (content: string): string[] => {
+  const paths: string[] = [];
+  const fileLinkRe = new RegExp(MEDIA_FILE_LINK_DISPLAY_RE.source, 'gi');
+  let fileLinkMatch: RegExpExecArray | null;
+  while ((fileLinkMatch = fileLinkRe.exec(content)) !== null) {
+    const url = fileLinkMatch[2];
+    if (/\.(?:mp4|webm|mov)(?:\?[^)]*)?$/i.test(url)) {
+      paths.push(getDisplayPathFromFileUrl(url));
+    }
+  }
+  const barePathRe = new RegExp(LOCAL_VIDEO_PATH_DISPLAY_RE.source, 'gi');
+  let barePathMatch: RegExpExecArray | null;
+  while ((barePathMatch = barePathRe.exec(content)) !== null) {
+    paths.push(getDisplayPathFromFileUrl(barePathMatch[1]));
+  }
+  return [...new Set(paths.filter(Boolean))];
+};
+
+export const getVideoPathArtifacts = (artifacts: Artifact[] | undefined): Artifact[] => {
+  if (!artifacts?.length) return [];
+  const result: Artifact[] = [];
+  const seen = new Set<string>();
+  for (const artifact of artifacts) {
+    if (artifact.type !== 'video' || !artifact.filePath) continue;
+    const key = normalizeFilePathForDedup(artifact.filePath);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(artifact);
+  }
+  return result;
+};
+
+export const isDuplicateGeneratedVideoAssistantMessage = (
+  message: CoworkMessage,
+  videoArtifacts: Artifact[],
+): boolean => {
+  if (videoArtifacts.length === 0) return false;
+  const rawContent = message.content || '';
+  const textPaths = extractLocalVideoPathsFromText(rawContent);
+  if (textPaths.length === 0) return false;
+
+  const artifactPaths = new Set(
+    videoArtifacts
+      .map(artifact => artifact.filePath)
+      .filter((filePath): filePath is string => Boolean(filePath))
+      .map(filePath => normalizeFilePathForDedup(filePath)),
+  );
+  const referencesGeneratedVideo = textPaths.some(filePath => artifactPaths.has(normalizeFilePathForDedup(filePath)));
+  if (!referencesGeneratedVideo) return false;
+
+  return GENERATED_VIDEO_TEXT_RE.test(rawContent)
+    || MEDIA_TOKEN_MARKER_RE.test(rawContent)
+    || PARTIAL_MEDIA_TOKEN_MARKER_RE.test(rawContent);
+};
+
+export const getMediaCompletionDisplayText = (
+  message: CoworkMessage,
+  content: string,
+): string | null => {
+  if (!hasToolResultMediaAssets(message)) return null;
+  const trimmed = content.trim();
+  const details = message.metadata?.toolResultDetails as Record<string, unknown> | undefined;
+  const status = typeof details?.status === 'string' ? details.status.trim().toLowerCase() : '';
+  if (
+    !SAVED_GENERATED_MEDIA_RE.test(trimmed) &&
+    !GENERATED_MEDIA_SUCCEEDED_RE.test(trimmed) &&
+    status !== 'succeeded'
+  ) {
+    return null;
+  }
+  return i18nService.t('mediaGenerationComplete');
+};
+
+export const isMediaStatusPoll = (group: ToolGroupItem): boolean => {
+  const toolName = group.toolUse.metadata?.toolName;
+  if (!toolName) return false;
+  const normalized = normalizeToolName(toolName);
+  if (normalized !== 'lobsteraivideogenerate' && normalized !== 'lobsteraiimagegenerate') return false;
+  const input = group.toolUse.metadata?.toolInput as Record<string, unknown> | undefined;
+  return input?.action === 'status' && typeof input?.taskId === 'string';
+};
+
+const getMediaStatusDetails = (group: ToolGroupItem): Record<string, unknown> | undefined => {
+  const liveDetails = group.toolUse.metadata?.mediaStatusDetails as Record<string, unknown> | undefined;
+  const resultDetails = group.toolResult?.metadata?.toolResultDetails as Record<string, unknown> | undefined;
+  if (!liveDetails) return resultDetails;
+  if (!resultDetails) return liveDetails;
+  const livePollCount = typeof liveDetails.pollCount === 'number' ? liveDetails.pollCount : undefined;
+  const resultPollCount = typeof resultDetails.pollCount === 'number' ? resultDetails.pollCount : undefined;
+  const pollCount = livePollCount == null
+    ? resultPollCount
+    : resultPollCount == null
+      ? livePollCount
+      : Math.max(livePollCount, resultPollCount);
+  return {
+    ...liveDetails,
+    ...resultDetails,
+    ...(pollCount != null ? { pollCount } : {}),
+  };
+};
+
+const readMediaPollCount = (value: unknown): number | undefined => (
+  typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? Math.floor(value)
+    : undefined
+);
+
+export const getDisplayMediaPollCount = (value: number | undefined): number | undefined => (
+  value != null && value > 1 ? value : undefined
+);
+
+const getMediaStatusDetailPollCount = (group: ToolGroupItem): number | undefined => {
+  const details = getMediaStatusDetails(group);
+  return readMediaPollCount(details?.pollCount);
+};
+
+const getMediaPollCount = (group: ToolGroupItem): number | undefined => {
+  const detailPollCount = getMediaStatusDetailPollCount(group);
+  if (detailPollCount == null) return group.mediaPollOrdinal;
+  if (group.mediaPollOrdinal == null) return detailPollCount;
+  return Math.max(detailPollCount, group.mediaPollOrdinal);
+};
+
+export const isMediaGenerateRunning = (group: ToolGroupItem): boolean => {
+  const toolName = group.toolUse.metadata?.toolName;
+  if (!toolName) return false;
+  const normalized = normalizeToolName(toolName);
+  if (normalized !== 'lobsteraivideogenerate') return false;
+  const input = group.toolUse.metadata?.toolInput as Record<string, unknown> | undefined;
+  const action = input?.action;
+  if (action !== 'generate' && action !== undefined) return false;
+  if (!group.toolResult) return true;
+  const meta = group.toolResult.metadata;
+  if (meta?.isStreaming && !meta?.isFinal) return true;
+  return false;
+};
+
+export const isMediaStatusPollRunning = (group: ToolGroupItem): boolean => {
+  if (!isMediaStatusPoll(group)) return false;
+  if (!group.toolResult) return true;
+  const meta = group.toolResult.metadata;
+  if (meta?.isStreaming && !meta?.isFinal) return true;
+  return false;
+};
+
+const getMediaTaskIdKeys = (info: Pick<MediaStreamingInfo, 'taskId' | 'upstreamTaskId'>): string[] => {
+  const keys = [info.taskId, info.upstreamTaskId]
+    .filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
+    .map(value => value.trim());
+  return [...new Set(keys)];
+};
+
+const setRetainedMediaPollCount = (
+  counts: Map<string, number>,
+  info: Pick<MediaStreamingInfo, 'taskId' | 'upstreamTaskId'>,
+  pollCount: number | undefined,
+): void => {
+  const displayPollCount = getDisplayMediaPollCount(pollCount);
+  if (displayPollCount == null) return;
+  for (const key of getMediaTaskIdKeys(info)) {
+    counts.set(key, Math.max(counts.get(key) ?? 0, displayPollCount));
+  }
+};
+
+export const getRetainedMediaPollCount = (
+  info: Pick<MediaStreamingInfo, 'taskId' | 'upstreamTaskId'>,
+  retainedCounts?: Map<string, number>,
+): number | undefined => {
+  if (!retainedCounts) return undefined;
+  let pollCount: number | undefined;
+  for (const key of getMediaTaskIdKeys(info)) {
+    const retained = retainedCounts.get(key);
+    if (retained != null) {
+      pollCount = Math.max(pollCount ?? 0, retained);
+    }
+  }
+  return getDisplayMediaPollCount(pollCount);
+};
+
+export const parseMediaStreamingInfo = (group: ToolGroupItem): MediaStreamingInfo => {
+  const input = group.toolUse.metadata?.toolInput as Record<string, unknown> | undefined;
+  const inputTaskId = typeof input?.taskId === 'string' && input.taskId.trim()
+    ? input.taskId.trim()
+    : undefined;
+  const statusFallbackPollCount = input?.action === 'status' ? group.mediaPollOrdinal : undefined;
+  const details = getMediaStatusDetails(group);
+  const pollCount = getDisplayMediaPollCount(getMediaPollCount(group) ?? statusFallbackPollCount);
+  if (details?.taskId || inputTaskId) {
+    return {
+      taskId: details?.taskId ? String(details.taskId) : inputTaskId,
+      upstreamTaskId: details?.upstreamTaskId ? String(details.upstreamTaskId) : undefined,
+      ...(pollCount != null ? { pollCount } : {}),
+    };
+  }
+  if (!group.toolResult) {
+    return inputTaskId
+      ? { taskId: inputTaskId, ...(pollCount != null ? { pollCount } : {}) }
+      : {};
+  }
+  return {};
+};
+
+export const collectMediaPollCounts = (items: ConsolidatedItem[]): Map<string, number> => {
+  const counts = new Map<string, number>();
+  for (const item of items) {
+    if (item.type === 'media_polling_group') {
+      setRetainedMediaPollCount(
+        counts,
+        { taskId: item.group.taskId, upstreamTaskId: item.group.upstreamTaskId },
+        item.group.pollCount,
+      );
+      continue;
+    }
+    if (item.type !== 'tool_group') continue;
+    const info = parseMediaStreamingInfo(item.group);
+    setRetainedMediaPollCount(counts, info, info.pollCount);
+  }
+  return counts;
+};
+
+/**
+ * 本轮实际用的媒体生成模型（生图/生视频工具结果里那份），没有则 null。
+ *
+ * 用途：对话底部那行模型标签，在媒体生成轮要显示**媒体模型**而不是驱动这一轮的
+ * 对话模型（2026-10-10 用户要求：「我要生图，对话后面模型显示只能是图片/视频
+ * 模型」）。标签本身读的是 metadata.model（= 本轮的对话模型），所以这里从本轮的
+ * 工具结果里把真正干活的媒体模型捞出来，由 AssistantMessageMeta 覆盖显示。
+ *
+ * 取值点是工具结果 details.model（main.ts 的 mediaModelIdForOutput 写入，且已按
+ * selection-override 收敛成最终生效的模型）。一轮里有多条媒体结果时取最后一条；
+ * 只查询/取消这类没生成模型的工具会被 'default' 挡掉。
+ */
+export const collectTurnMediaDisplayModel = (items: ConsolidatedItem[]): string | null => {
+  let model: string | null = null;
+  for (const item of items) {
+    if (item.type !== 'tool_group') continue;
+    const { group } = item;
+    const toolName = group.toolUse.metadata?.toolName;
+    if (!getMediaToolKind(typeof toolName === 'string' ? toolName : undefined)) continue;
+    const details = getMediaStatusDetails(group);
+    const value = typeof details?.model === 'string' ? details.model.trim() : '';
+    if (value && value !== 'default') {
+      model = value;
+    }
+  }
+  return model;
+};
+
+const extractMediaPollStatus = (poll: ToolGroupItem): string | null => {
+  const details = getMediaStatusDetails(poll);
+  if (typeof details?.status === 'string' && details.status.trim()) {
+    return details.status.trim();
+  }
+  const result = poll.toolResult;
+  if (!result) return null;
+  const text = result.content || (result.metadata?.toolResult as string) || '';
+  const match = text.match(/^Status:\s*(\S+)/m);
+  return match ? match[1] : null;
+};
+
+const extractUpstreamTaskId = (poll: ToolGroupItem): string | undefined => {
+  const details = getMediaStatusDetails(poll);
+  return details?.upstreamTaskId ? String(details.upstreamTaskId) : undefined;
+};
+
+const extractMediaPollCount = (poll: ToolGroupItem): number | undefined => {
+  return getMediaPollCount(poll);
+};
+
+export const consolidateMediaPolling = (items: AssistantTurnItem[]): ConsolidatedItem[] => {
+  const pollsByTaskId = new Map<string, { toolName: string; indices: number[] }>();
+  const mediaPollOrdinals = new Map<number, number>();
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (item.type === 'tool_group' && isMediaStatusPoll(item.group)) {
+      const toolName = item.group.toolUse.metadata!.toolName!;
+      const input = item.group.toolUse.metadata!.toolInput as Record<string, string>;
+      const taskId = input.taskId;
+      const entry = pollsByTaskId.get(taskId);
+      if (entry) {
+        entry.indices.push(i);
+      } else {
+        pollsByTaskId.set(taskId, { toolName, indices: [i] });
+      }
+    }
+  }
+
+  for (const { indices } of pollsByTaskId.values()) {
+    let cumulativePollCount = 0;
+    for (const itemIndex of indices) {
+      const group = (items[itemIndex] as { type: 'tool_group'; group: ToolGroupItem }).group;
+      const detailPollCount = getMediaStatusDetailPollCount(group);
+      const nextPollCount = detailPollCount == null
+        ? cumulativePollCount + 1
+        : detailPollCount > cumulativePollCount
+          ? detailPollCount
+          : cumulativePollCount + detailPollCount;
+      cumulativePollCount = Math.max(cumulativePollCount, nextPollCount);
+      mediaPollOrdinals.set(itemIndex, cumulativePollCount);
+    }
+  }
+
+  const skipIndices = new Set<number>();
+  const insertAfterIndex = new Map<number, MediaPollingGroup>();
+
+  for (const [taskId, { toolName, indices }] of pollsByTaskId) {
+    if (indices.length < 2) continue;
+    const consolidatedPolls: ToolGroupItem[] = [];
+    for (let k = 1; k < indices.length; k++) {
+      skipIndices.add(indices[k]);
+      const group = (items[indices[k]] as { type: 'tool_group'; group: ToolGroupItem }).group;
+      consolidatedPolls.push({
+        ...group,
+        mediaPollOrdinal: mediaPollOrdinals.get(indices[k]),
+      });
+    }
+    const lastPoll = consolidatedPolls[consolidatedPolls.length - 1];
+    const lastStatus = extractMediaPollStatus(lastPoll);
+    let isComplete = lastStatus != null && TERMINAL_MEDIA_STATUSES.has(lastStatus);
+
+    if (!isComplete) {
+      const completionPattern = new RegExp(
+        `Task ID: ${taskId}[\\s\\S]*?generation (succeeded|failed|timed out|cancelled)`
+        + `|generation (succeeded|failed|timed out|cancelled)[\\s\\S]*?Task ID: ${taskId}`,
+        'i',
+      );
+      for (const item of items) {
+        if (item.type === 'system' || item.type === 'tool_result') {
+          if (completionPattern.test(item.message.content)) {
+            isComplete = true;
+            break;
+          }
+          const details = item.message.metadata?.toolResultDetails as Record<string, unknown> | undefined;
+          if (details?.status && TERMINAL_MEDIA_STATUSES.has(details.status as string)) {
+            isComplete = true;
+            break;
+          }
+          if (/^Saved generated (video|image)s?:/m.test(item.message.content)) {
+            isComplete = true;
+            break;
+          }
+        }
+      }
+    }
+    const lastIndex = indices[indices.length - 1];
+    insertAfterIndex.set(lastIndex, {
+      type: 'media_polling_group',
+      toolName,
+      taskId,
+      upstreamTaskId: extractUpstreamTaskId(lastPoll),
+      lastStatus,
+      pollCount: extractMediaPollCount(lastPoll) ?? indices.length,
+      polls: consolidatedPolls,
+      isComplete,
+    });
+  }
+
+  const result: ConsolidatedItem[] = [];
+  for (let i = 0; i < items.length; i++) {
+    if (!skipIndices.has(i)) {
+      const item = items[i];
+      const mediaPollOrdinal = mediaPollOrdinals.get(i);
+      if (item.type === 'tool_group' && mediaPollOrdinal != null) {
+        result.push({
+          ...item,
+          group: { ...item.group, mediaPollOrdinal },
+        });
+      } else {
+        result.push(item);
+      }
+    }
+    const group = insertAfterIndex.get(i);
+    if (group) {
+      result.push({ type: 'media_polling_group', group });
+    }
+  }
+
+  return result;
+};
+
+// ── Activity grouping (collapsed consecutive tool/thinking steps) ────────────
+
+export type ActivityChunkEntry = { item: ConsolidatedItem; index: number };
+
+export type ConsolidatedRenderChunk =
+  | { kind: 'item'; item: ConsolidatedItem; index: number }
+  | { kind: 'activity_group'; entries: ActivityChunkEntry[] };
+
+/**
+ * Every run of consecutive work items collapses, even a run of one, so
+ * assistant turns read as summary lines interleaved with text (Claude
+ * Code app style) instead of mixing collapsed groups with raw tool rows.
+ */
+export const ACTIVITY_GROUP_MIN_ITEMS = 1;
+
+/**
+ * Work items that read as intermediate agent activity rather than answer
+ * content: tool calls, orphan tool results, and thinking. Media polling
+ * groups stay standalone — their indicator carries live progress and a
+ * cancel action that must not disappear behind a collapsed header.
+ */
+export const isActivityConsolidatedItem = (item: ConsolidatedItem): boolean => {
+  if (item.type === 'tool_group' || item.type === 'tool_result') {
+    return true;
+  }
+  return item.type === 'assistant' && (
+    item.message.metadata?.isThinking === true
+    || item.message.metadata?.isCommentary === true
+  );
+};
+
+type ActivityPhaseKind = 'analysis' | 'creation' | 'validation' | 'delivery' | 'subtask' | 'other';
+
+const getToolActivityPhaseKind = (
+  rawToolName: string | undefined,
+  toolInput: Record<string, unknown> | undefined,
+): ActivityPhaseKind => {
+  const normalized = rawToolName ? normalizeToolName(rawToolName) : '';
+  if (READ_TOOL_NAMES.has(normalized)
+    || normalized === 'glob'
+    || normalized === 'grep'
+    || normalized.includes('search')
+    || normalized.includes('fetch')
+    || normalized === 'browser') {
+    return 'analysis';
+  }
+  if (WRITE_TOOL_NAMES.has(normalized) || EDIT_ONLY_TOOL_NAMES.has(normalized)) {
+    return 'creation';
+  }
+  if (normalized === 'sessionsspawn' || normalized === 'sessionsyield' || normalized === 'agent') {
+    return 'subtask';
+  }
+  if (!isBashLikeToolName(rawToolName)) return 'other';
+
+  const command = toolInput
+    ? getToolInputString(toolInput, ['command', 'cmd', 'script']) ?? ''
+    : '';
+  if (/\b(?:test|pytest|vitest|jest|check|verify|validate|lint|tsc)\b/i.test(command)
+    || /(?:^|[\\/])[^\s"']*(?:test|check|verify|validate)[^\s"']*\.(?:py|js|cjs|mjs|ts|tsx)\b/i.test(command)) {
+    return 'validation';
+  }
+  if (/\b(?:copy-item|copy|cp|move-item|move|mv|rename-item|ren)\b/i.test(command)) {
+    return 'delivery';
+  }
+  if (/\b(?:python-docx|from\s+docx|Document\s*\(|reportlab|python-pptx|Presentation\s*\()\b/i.test(command)
+    || /\b(?:new-item|mkdir|md|touch|set-content|out-file|add-content)\b/i.test(command)) {
+    return 'creation';
+  }
+  if (/\b(?:read_excel|read_csv|load_workbook|pandas|openpyxl)\b/i.test(command)
+    || /\.(?:xlsx|xls|csv)\b/i.test(command)) {
+    return 'analysis';
+  }
+  return 'other';
+};
+
+const getItemActivityPhaseKind = (item: ConsolidatedItem): ActivityPhaseKind | null => {
+  if (item.type !== 'tool_group') return null;
+  const rawToolName = typeof item.group.toolUse.metadata?.toolName === 'string'
+    ? item.group.toolUse.metadata.toolName
+    : undefined;
+  return getToolActivityPhaseKind(rawToolName, item.group.toolUse.metadata?.toolInput);
+};
+
+const shouldStartNewActivityPhase = (
+  pending: ActivityChunkEntry[],
+  nextItem: ConsolidatedItem,
+): boolean => {
+  if (pending.length === 0) return false;
+  if (nextItem.type === 'assistant' && nextItem.message.metadata?.isCommentary === true) {
+    return pending.some(entry => entry.item.type === 'tool_group');
+  }
+  const nextKind = getItemActivityPhaseKind(nextItem);
+  if (!nextKind || nextKind === 'other') return false;
+  const previousKinds = pending
+    .map(entry => getItemActivityPhaseKind(entry.item))
+    .filter((kind): kind is ActivityPhaseKind => Boolean(kind && kind !== 'other'));
+  const previousKind = previousKinds[previousKinds.length - 1];
+  return Boolean(previousKind && previousKind !== nextKind);
+};
+
+export const chunkConsolidatedItemsForDisplay = (
+  items: ConsolidatedItem[],
+  isGroupable: (item: ConsolidatedItem, index: number) => boolean = isActivityConsolidatedItem,
+): ConsolidatedRenderChunk[] => {
+  const chunks: ConsolidatedRenderChunk[] = [];
+  let pending: ActivityChunkEntry[] = [];
+
+  const flushPending = () => {
+    if (pending.length === 0) return;
+    if (pending.length >= ACTIVITY_GROUP_MIN_ITEMS) {
+      chunks.push({ kind: 'activity_group', entries: pending });
+    } else {
+      for (const entry of pending) {
+        chunks.push({ kind: 'item', item: entry.item, index: entry.index });
+      }
+    }
+    pending = [];
+  };
+
+  items.forEach((item, index) => {
+    if (isGroupable(item, index)) {
+      if (shouldStartNewActivityPhase(pending, item)) {
+        flushPending();
+      }
+      pending.push({ item, index });
+      return;
+    }
+    flushPending();
+    chunks.push({ kind: 'item', item, index });
+  });
+  flushPending();
+  return chunks;
+};
+
+/**
+ * Where the turn's final answer begins: the trailing run of plain assistant
+ * text (and system notices) at the end of the chunk list. Everything before
+ * it is intermediate process that folds away once the turn completes.
+ */
+export const getTurnAnswerStartIndex = (chunks: ConsolidatedRenderChunk[]): number => {
+  let index = chunks.length;
+  while (index > 0) {
+    const chunk = chunks[index - 1];
+    if (chunk.kind !== 'item') break;
+    const item = chunk.item;
+    const isAnswerItem = item.type === 'system'
+      || (item.type === 'assistant' && item.message.metadata?.isThinking !== true);
+    if (!isAnswerItem) break;
+    index -= 1;
+  }
+  return index;
+};
+
+/**
+ * Whether a non-streaming turn's process may fold behind the duration line.
+ * Folding requires both a process to hide and a visible trailing answer —
+ * a turn that still ends with work items (e.g. waiting for subagents to
+ * hand control back, or the gap before the parent run resumes afterwards)
+ * has produced no result yet, and folding it would leave only an empty
+ * duration line that reads as a failure.
+ */
+export const canFoldTurnProcess = (
+  chunks: ConsolidatedRenderChunk[],
+  answerStartIndex: number,
+): boolean => answerStartIndex > 0 && answerStartIndex < chunks.length;
+
+export type ActivityGroupSummary = {
+  stepCount: number;
+};
+
+const getActivityItemStepCount = (item: ConsolidatedItem): number => {
+  if (item.type === 'media_polling_group') {
+    return Math.max(1, item.group.polls.length);
+  }
+  return 1;
+};
+
+export const getActivityGroupSummary = (items: ConsolidatedItem[]): ActivityGroupSummary => {
+  let stepCount = 0;
+  for (const item of items) {
+    stepCount += getActivityItemStepCount(item);
+  }
+  return { stepCount };
+};
+
+const READ_TOOL_NAMES = new Set(['read', 'readfile']);
+const WRITE_TOOL_NAMES = new Set(['write', 'writefile']);
+const EDIT_ONLY_TOOL_NAMES = new Set(['edit', 'editfile', 'multiedit']);
+const EDIT_TOOL_NAMES = new Set([...WRITE_TOOL_NAMES, ...EDIT_ONLY_TOOL_NAMES]);
+
+const getFileBasename = (value: string): string => {
+  const normalized = value.replace(/\\/g, '/');
+  const lastSlash = normalized.lastIndexOf('/');
+  return lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized;
+};
+
+/**
+ * 工具行的语义类型，图标专用。判定顺序与 getCommandSemanticActivityText 严格一致，
+ * 改一处必须同时改另一处：文案和图标同语义，否则会出现「已删除 xxx」配搜索图标。
+ */
+type ToolSemanticKind =
+  | 'view' | 'create' | 'edit' | 'analyze' | 'fetch' | 'browse'
+  | 'search' | 'delete' | 'copy' | 'move' | 'run' | 'task';
+
+const getCommandSemanticKind = (command: string): ToolSemanticKind => {
+  // 测试/装依赖/构建/git 查看这类命令走命令级文案，语义上都是「执行」。
+  if (getCommandActivityKey(command) !== 'coworkActivityRunCommand') return 'run';
+
+  const target = getSafeCommandTarget(command);
+  if (/\b(?:read_excel|read_csv|load_workbook)\b/i.test(command)) return 'analyze';
+  if (/\b(?:python-docx|from\s+docx|Document\s*\(|reportlab|python-pptx|Presentation\s*\()\b/i.test(command)) {
+    return 'create';
+  }
+  // `md` 只在作为命令出现时才算创建：裸的 \bmd\b 会把「读取 提案.md」这类扩展名
+  // 一起吃进来（.md 前是非单词字符，词边界照样成立），读文件就会挂上创建图标。
+  if (/(?<!\.)\b(?:new-item|mkdir|md|touch)\b|\b(?:set-content|out-file)\b/i.test(command)) {
+    return 'create';
+  }
+  if (/\b(?:curl|wget|invoke-webrequest|invoke-restmethod)\b/i.test(command)) return 'fetch';
+  if (/\b(?:get-content|cat|type|head|tail)\b/i.test(command)) return 'view';
+  if (/\b(?:add-content)\b/i.test(command)) return 'edit';
+  if (/\b(?:python(?:3)?|node|deno)\b/i.test(command) && target) {
+    return /\b(?:check|test|verify|validate|lint)\b/i.test(command)
+      || /\.(?:py|spec\.|test\.)/i.test(target)
+      ? 'run'
+      : 'task';
+  }
+  if (/\b(?:rg|grep|findstr|select-string|get-childitem|ls|dir)\b/i.test(command)) return 'search';
+  if (/\b(?:remove-item|rm|del|erase)\b/i.test(command)) return 'delete';
+  if (/\b(?:copy-item|copy|cp)\b/i.test(command)) return 'copy';
+  if (/\b(?:move-item|move|mv|rename-item|ren)\b/i.test(command)) return 'move';
+  return 'task';
+};
+
+const getToolSemanticKind = (
+  rawToolName: string | undefined,
+  toolInput: Record<string, unknown> | undefined,
+): ToolSemanticKind | null => {
+  const normalized = rawToolName ? normalizeToolName(rawToolName) : '';
+  if (normalized === 'read' || normalized === 'readfile' || normalized === 'notebookread') return 'view';
+  if (normalized === 'write' || normalized === 'writefile') return 'create';
+  if (normalized === 'edit' || normalized === 'editfile' || normalized === 'multiedit') return 'edit';
+  if (isBashLikeToolName(rawToolName)) {
+    const command = toolInput
+      ? getToolInputString(toolInput, ['command', 'cmd', 'script']) ?? ''
+      : '';
+    return getCommandSemanticKind(command);
+  }
+  if (
+    normalized === 'glob'
+    || normalized === 'grep'
+    || normalized.includes('websearch')
+    || normalized.includes('memorysearch')
+    || normalized === 'search'
+  ) {
+    return 'search';
+  }
+  // 打开浏览器（网站管理）与「抓取网页内容」是两回事，图标分开。
+  if (normalized === 'browser') return 'browse';
+  if (normalized.includes('webfetch')) return 'fetch';
+  return null;
+};
+
+/**
+ * 行标题是否属于「查看」语义（读文件 / cat / type / head / tail）。调用方据此把这些
+ * 行的标题降为常规字重：查看只是瞄一眼，跟写、改、执行并排时用同一档中粗会显得过重
+ * （2026-10-09）。判据复用 getToolSemanticKind，跟图标、文案的语义判定保持同一个源头。
+ */
+export const isViewSemanticTool = (
+  rawToolName: string | undefined,
+  toolInput: Record<string, unknown> | undefined,
+): boolean => getToolSemanticKind(rawToolName, toolInput) === 'view';
+
+const TOOL_SEMANTIC_ICONS: Record<ToolSemanticKind, string> = {
+  view: ExecutionIconName.View,
+  create: ExecutionIconName.Create,
+  edit: 'icon-NW_icon_duihua_bianjixiugai',
+  analyze: 'icon-NW_icon_duihua_fenxi',
+  fetch: ExecutionIconName.Fetch,
+  browse: 'icon-NC_icon_wangzhan',
+  search: 'icon-NC_icon_sousuo',
+  delete: 'icon-NC_icon_shanchu',
+  copy: 'icon-NW_icon_fuzhi',
+  run: ExecutionIconName.Run,
+  // 字体包里暂时没有「移动」「执行任务」字形，先落到默认图标；字形导进来后换名字即可。
+  move: ExecutionIconName.Default,
+  task: ExecutionIconName.Default,
+};
+
+const DEFAULT_TOOL_ICON = ExecutionIconName.Default;
+
+export const getToolRowStatusIcon = (
+  rawToolName: string | undefined,
+  toolInput: Record<string, unknown> | undefined,
+): string => {
+  const kind = getToolSemanticKind(rawToolName, toolInput);
+  return kind ? TOOL_SEMANTIC_ICONS[kind] : DEFAULT_TOOL_ICON;
+};
+
+type ActivityCategoryCounts = {
+  commands: number;
+  reads: number;
+  edits: number;
+  tools: number;
+  thinking: number;
+};
+
+const countActivityCategories = (items: ConsolidatedItem[]): ActivityCategoryCounts => {
+  const counts: ActivityCategoryCounts = { commands: 0, reads: 0, edits: 0, tools: 0, thinking: 0 };
+  for (const item of items) {
+    if (item.type === 'tool_group') {
+      const rawName = item.group.toolUse.metadata?.toolName;
+      const normalized = typeof rawName === 'string' ? normalizeToolName(rawName) : '';
+      if (isBashLikeToolName(typeof rawName === 'string' ? rawName : undefined)) {
+        counts.commands += 1;
+      } else if (READ_TOOL_NAMES.has(normalized)) {
+        counts.reads += 1;
+      } else if (EDIT_TOOL_NAMES.has(normalized)) {
+        counts.edits += 1;
+      } else {
+        counts.tools += 1;
+      }
+      continue;
+    }
+    if (item.type === 'media_polling_group') {
+      counts.tools += Math.max(1, item.group.polls.length);
+      continue;
+    }
+    if (item.type === 'tool_result') {
+      counts.tools += 1;
+      continue;
+    }
+    counts.thinking += 1;
+  }
+  return counts;
+};
+
+/**
+ * 单条步骤的语义得分：分数越高越能代表整组在干什么。
+ * 组头文案（getActivityGroupHeaderLabel）和组头图标（getActivityGroupStatusIcon）
+ * 共用这套评分与「同分取后者」的规则，保证两者永远指向同一条步骤。
+ */
+const getToolActivitySemanticScore = (
+  rawToolName: string | undefined,
+  toolInput: Record<string, unknown> | undefined,
+): number => {
+  const normalized = rawToolName ? normalizeToolName(rawToolName) : '';
+  const kind = getToolActivityPhaseKind(rawToolName, toolInput);
+  return kind === 'validation'
+    ? 100
+    : kind === 'creation'
+      ? WRITE_TOOL_NAMES.has(normalized) ? 95 : 90
+      : kind === 'delivery'
+        ? 85
+        : kind === 'analysis'
+          ? isBashLikeToolName(rawToolName) ? 80 : 70
+          : kind === 'subtask'
+            ? 60
+            : 20;
+};
+
+/**
+ * Natural-language summary for a collapsed activity group, e.g.
+ * "运行了 3 个命令、读取了 2 个文件" / "Ran 3 commands, read 2 files".
+ * A single-step group shows the concrete action ("Read App.tsx") instead.
+ */
+export const getActivityGroupHeaderLabel = (items: ConsolidatedItem[]): string => {
+  let semanticCandidate: { label: string; score: number } | null = null;
+  for (const item of items) {
+    if (item.type !== 'tool_group') continue;
+    const rawToolName = typeof item.group.toolUse.metadata?.toolName === 'string'
+      ? item.group.toolUse.metadata.toolName
+      : undefined;
+    const input = item.group.toolUse.metadata?.toolInput;
+    const label = getToolActivityText(rawToolName, input, 'completed');
+    const score = getToolActivitySemanticScore(rawToolName, input);
+    if (!semanticCandidate || score >= semanticCandidate.score) {
+      semanticCandidate = { label, score };
+    }
+  }
+  if (semanticCandidate) {
+    return semanticCandidate.label;
+  }
+  const counts = countActivityCategories(items);
+  const segment = (count: number, oneKey: string, manyKey: string): string =>
+    i18nService.t(count === 1 ? oneKey : manyKey).replace('{count}', String(count));
+
+  const segments: string[] = [];
+  if (counts.commands > 0) {
+    segments.push(segment(counts.commands, 'coworkActivitySegmentCommand', 'coworkActivitySegmentCommands'));
+  }
+  if (counts.reads > 0) {
+    segments.push(segment(counts.reads, 'coworkActivitySegmentFileRead', 'coworkActivitySegmentFilesRead'));
+  }
+  if (counts.edits > 0) {
+    segments.push(segment(counts.edits, 'coworkActivitySegmentEdit', 'coworkActivitySegmentEdits'));
+  }
+  if (counts.tools > 0) {
+    segments.push(segment(counts.tools, 'coworkActivitySegmentTool', 'coworkActivitySegmentTools'));
+  }
+  if (segments.length === 0) {
+    return i18nService.t('coworkActivityThoughtProcess');
+  }
+  const joined = segments.join(i18nService.t('coworkActivitySegmentSeparator'));
+  return joined.charAt(0).toUpperCase() + joined.slice(1);
+};
+
+/**
+ * 折叠头的展示图标：取组内语义得分最高那条步骤的图标（与组头文案同一个候选），
+ * 组里没有工具步骤（纯思考组）时返回 null，由调用方决定用思考图标。
+ */
+export const getActivityGroupStatusIcon = (items: ConsolidatedItem[]): string | null => {
+  let candidate: { icon: string; score: number } | null = null;
+  for (const item of items) {
+    if (item.type !== 'tool_group') continue;
+    const rawToolName = typeof item.group.toolUse.metadata?.toolName === 'string'
+      ? item.group.toolUse.metadata.toolName
+      : undefined;
+    const input = item.group.toolUse.metadata?.toolInput;
+    const score = getToolActivitySemanticScore(rawToolName, input);
+    const icon = getToolRowStatusIcon(rawToolName, input);
+    if (!candidate || score >= candidate.score) {
+      candidate = { icon, score };
+    }
+  }
+  return candidate?.icon ?? null;
+};
+
+export type ActivityStepDisplay = { name: string; summary: string | null };
+
+/** Compact one-line row label for a tool step; file tools show just the basename. */
+export const getToolStepDisplay = (
+  rawToolName: string | undefined,
+  toolInput: Record<string, unknown> | undefined,
+): ActivityStepDisplay => {
+  const name = getToolDisplayName(rawToolName);
+  let summary = getToolInputSummary(rawToolName, toolInput);
+  if (summary) {
+    const normalized = rawToolName ? normalizeToolName(rawToolName) : '';
+    if (READ_TOOL_NAMES.has(normalized) || EDIT_TOOL_NAMES.has(normalized)) {
+      summary = getFileBasename(summary);
+    }
+    summary = truncatePreview(summary.split('\n')[0].trim(), 96);
+  }
+  return { name, summary: summary ?? null };
+};
+
+export const getActivityStepDisplay = (item: ConsolidatedItem): ActivityStepDisplay => {
+  if (item.type === 'tool_group') {
+    const rawName = item.group.toolUse.metadata?.toolName;
+    return getToolStepDisplay(
+      typeof rawName === 'string' ? rawName : undefined,
+      item.group.toolUse.metadata?.toolInput,
+    );
+  }
+  if (item.type === 'media_polling_group') {
+    return { name: getToolDisplayName(item.group.toolName), summary: null };
+  }
+  if (item.type === 'tool_result') {
+    return { name: i18nService.t('coworkToolResult'), summary: null };
+  }
+  return { name: i18nService.t('reasoning'), summary: null };
+};
+
+/**
+ * Live header text while the current step is still running: a verb phrase
+ * mirroring the Claude Code app ("Editing Settings.tsx", "正在运行 npm test").
+ */
+export const getActivityCurrentActionText = (item: ConsolidatedItem): string => {
+  if (item.type === 'assistant') {
+    return i18nService.t('coworkActivityThinkingNow');
+  }
+  const mediaToolName = item.type === 'media_polling_group'
+    ? item.group.toolName
+    : item.type === 'tool_group' && isMediaStatusPoll(item.group)
+      ? item.group.toolUse.metadata?.toolName
+      : null;
+  if (typeof mediaToolName === 'string') {
+    const isVideo = normalizeToolName(mediaToolName) === 'lobsteraivideogenerate';
+    return i18nService.t(isVideo ? 'mediaGeneratingVideo' : 'mediaGeneratingImage');
+  }
+  if (item.type === 'tool_group') {
+    const rawName = item.group.toolUse.metadata?.toolName;
+    const toolName = typeof rawName === 'string' ? rawName : undefined;
+    const normalized = toolName ? normalizeToolName(toolName) : '';
+    if (normalized === 'sessionsyield') {
+      return i18nService.t('coworkActivityLiveWaitSubagents');
+    }
+    if (normalized === 'sessionsspawn') {
+      return i18nService.t('coworkActivityLiveSpawnSubagent');
+    }
+    const { summary } = getToolStepDisplay(toolName, item.group.toolUse.metadata?.toolInput);
+    const verb = (templateKey: string, genericKey: string): string => (
+      summary
+        ? i18nService.t(templateKey).replace('{target}', summary)
+        : i18nService.t(genericKey)
+    );
+    if (isBashLikeToolName(toolName)) {
+      return verb('coworkActivityLiveCommand', 'coworkActivityLiveCommandGeneric');
+    }
+    if (READ_TOOL_NAMES.has(normalized)) {
+      return verb('coworkActivityLiveRead', 'coworkActivityLiveReadGeneric');
+    }
+    if (WRITE_TOOL_NAMES.has(normalized)) {
+      return verb('coworkActivityLiveWrite', 'coworkActivityLiveWriteGeneric');
+    }
+    if (EDIT_ONLY_TOOL_NAMES.has(normalized)) {
+      return verb('coworkActivityLiveEdit', 'coworkActivityLiveEditGeneric');
+    }
+    return i18nService.t('coworkActivityLiveTool').replace('{target}', getToolDisplayName(toolName));
+  }
+  const { name, summary } = getActivityStepDisplay(item);
+  return summary ? `${name} ${summary}` : name;
+};

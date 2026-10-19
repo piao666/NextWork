@@ -1,0 +1,190 @@
+import React, { useEffect, useState } from 'react';
+
+import {
+  CoworkActivityStage,
+  type CoworkActivityTimelineEntry,
+} from '../../../shared/cowork/constants';
+import { i18nService } from '../../services/i18n';
+import type { CoworkMessage, SubagentSessionSummary } from '../../types/cowork';
+import LoadingIcon from '../icons/LoadingIcon';
+import {
+  getActivityStageStatusText,
+  getStreamingActivityStatusText,
+  hasText,
+} from './messageDisplayUtils';
+
+const MODEL_RESPONSE_WAITING_HINT_DELAY_MS = 30_000;
+
+const isTerminalStage = (stage: CoworkActivityTimelineEntry['stage']): boolean => (
+  stage === CoworkActivityStage.Completed || stage === CoworkActivityStage.Failed
+);
+
+/**
+ * 本轮的状态行：**只有这一个位置**（本轮末尾，随消息内容滚动），本轮
+ * 进行到哪个阶段都显示在这里 —— 准备阶段不再例外。
+ *
+ * 曾经准备阶段的行渲染在本轮顶部、只有执行阶段才落到这条底部状态行上。但
+ * 「准备阶段」正是最需要反馈的时候：点输入框上方错误条的「重试」要先重连、
+ * 要重新准备请求，这段时间对话内容都还没发出去。那行显示在本轮顶部 —— 长
+ * 对话滚到底时它在视口外，用户点完重试看到的是错误条消失、底下空无一物，
+ * 分不清点上没点上（2026-09-28 用户实证：「点击这块重试的时候，底下少个
+ * 加载中的状态」）。现在准备阶段也在这条底部状态行上现身，扫光从点下
+ * 重试那一刻就开始走。
+ *
+ * 只是「摆在哪」变了，状态本身没变：时间线、阶段判定（终态 / 失败行 / 正文
+ * 产出）与收尾方式全部沿用原样，常规一轮（发消息 → 准备 → 执行 → 完成或失败）
+ * 的节奏与判据不受影响；历史轮不传时间线，照旧不显示。
+ */
+const RuntimeActivityTimeline: React.FC<{
+  entries: CoworkActivityTimelineEntry[];
+  messages: CoworkMessage[];
+  subagents?: SubagentSessionSummary[];
+  /**
+   * 这轮的失败已经由输入框上方的错误条接管（错误文案 + 技术详情 + 重试都在
+   * 那里）。此时「任务执行失败」这行不再重复占位 —— 与「跑成功后不再留着
+   * 状态行」同一个道理。没有错误条承接（比如用户已经点过重试、错误被收掉）
+   * 时照常显示，免得失败彻底没痕迹。
+   */
+  suppressFailure?: boolean;
+  /**
+   * 这一轮**失败之后又被跑起来了**：定时任务撞错（模型不可用 / 上游 403）时，
+   * 主进程会换一个模型把任务重新跑一遍（见 main.ts 的 handleCronModelUnavailableFailure），
+   * 引擎随即广播新一轮的 cron started —— 会话回到「执行中」，可活动时间线还停在
+   * 上一条 Failed 上（定时任务的轮次不走 cowork 的活动事件通道，`setActivity` 的
+   * 「上一轮已终态」守卫也不会放新条目进来）。
+   *
+   * 不认这个信号的话，重试那几分钟里用户看到的是「明明在加载、底下却写着
+   * 任务执行失败」，以为又挂了一次（2026-10-13 用户实证截图：定时任务「娱乐新闻」
+   * 失败后自动换模型重跑，底部一直挂着 ⊗ 任务执行失败）。
+   *
+   * 判据由调用方算（会话处于 running + 本方时间线末条是 Failed），组件只负责呈现。
+   */
+  retrying?: boolean;
+}> = ({
+  entries,
+  messages,
+  subagents = [],
+  suppressFailure = false,
+  retrying = false,
+}) => {
+  const [showLongWaitHint, setShowLongWaitHint] = useState(false);
+  const latestEntry = entries[entries.length - 1];
+  const isFinished = latestEntry ? isTerminalStage(latestEntry.stage) : false;
+
+  useEffect(() => {
+    setShowLongWaitHint(false);
+    if (!latestEntry || isFinished) return undefined;
+    const timeoutId = window.setTimeout(
+      () => setShowLongWaitHint(true),
+      MODEL_RESPONSE_WAITING_HINT_DELAY_MS,
+    );
+    return () => window.clearTimeout(timeoutId);
+  }, [isFinished, latestEntry]);
+
+  if (!latestEntry) return null;
+
+  const runStartedAt = entries[0]?.timestamp ?? latestEntry.timestamp;
+  const runningSubagents = subagents.filter(subagent => subagent.status === 'running');
+  // 本轮已经吐出了正文：失败行不再占位。
+  //
+  // 用户看到的是「东西出来了」+ 底下紧跟一句「任务执行失败」—— 既不像成功也不像
+  // 失败，只会让人以为这一趟白跑了（2026-09-25 实机反馈：定时任务撞限流，正文照常
+  // 产出，底部却挂着失败）。正文留下，模型名由这一轮的 meta 行承担，用户的原话是
+  // 「只要显示对应的模型就行」。
+  //
+  // 只认真正的正文：思考/评论类消息不算产出（它们本来就随折叠组走），空内容也不算
+  // —— 否则「只有思考没有正文」的失败轮会被误判成跑成功，失败彻底没痕迹。
+  const hasAssistantOutput = messages.some(message => (
+    message.type === 'assistant'
+    && !message.metadata?.isThinking
+    && !message.metadata?.isCommentary
+    && hasText(message.content)
+  ));
+  // The tracker is transient. Once the run succeeds, the final assistant
+  // answer is the only result shown to the user.
+  if (latestEntry.stage === CoworkActivityStage.Completed && runningSubagents.length === 0) {
+    return null;
+  }
+  // 失败行同理：错误条已经在输入框上方把这件事说清楚了，这里不再重复一行
+  // 「任务执行失败」；本轮有正文产出时同样收掉（理由见 hasAssistantOutput）。
+  // 后台还有子 agent 在跑时不收，那条状态另有信息量。
+  if (
+    (suppressFailure || hasAssistantOutput)
+    && latestEntry.stage === CoworkActivityStage.Failed
+    && runningSubagents.length === 0
+  ) {
+    return null;
+  }
+
+  const failedSubagents = subagents.filter(subagent => (
+    subagent.status === 'error' && subagent.createdAt >= runStartedAt
+  ));
+  // 「失败之后又被跑起来了」：终态是 Failed，但会话在跑（见 retrying 的说明）。
+  // 只认这一种组合 —— 末条不是 Failed 时这一轮本来就有自己的进行中/已完成状态，
+  // 不由这里改写。
+  const isRetrying = retrying
+    && latestEntry.stage === CoworkActivityStage.Failed
+    && runningSubagents.length === 0;
+  const statusText = runningSubagents.length > 0
+    ? i18nService.t(
+        runningSubagents.length === 1
+          ? 'coworkActivitySubagentBackgroundRunning'
+          : 'coworkActivitySubagentsBackgroundRunning',
+      ).replace('{count}', String(runningSubagents.length))
+    : failedSubagents.length > 0 && !isFinished
+      ? i18nService.t('coworkActivitySubagentFailedContinuing')
+      : isRetrying
+        ? i18nService.t('coworkActivityRetrying')
+        : isFinished
+          ? getActivityStageStatusText(latestEntry.stage) ?? ''
+          : getStreamingActivityStatusText(messages, false, showLongWaitHint, latestEntry.stage);
+  const isFailed = !isRetrying
+    && latestEntry.stage === CoworkActivityStage.Failed
+    && runningSubagents.length === 0;
+  const isCompleted = latestEntry.stage === CoworkActivityStage.Completed;
+  // 重试也是「进行中」：这一行照进行中的规矩来 —— 对读屏播报。
+  // （原先还要「贴着视口底部」，2026-10-13 用户要求去掉，见下面 className 的注释。）
+  const isActive = !isFinished || runningSubagents.length > 0 || isRetrying;
+
+  return (
+    // 不再贴视口底部（2026-10-13）：原先进行中时挂 `sticky bottom-0 z-10` 加一层
+    // 不透明底色，这行会浮在会话正文之上 —— 用户在正文里滚动时它压着内容不动，
+    // 看着像错位（与 ThinkingBlock 去掉限高内滚是同一类问题）。现在跟其它块一样
+    // 随整条会话自然排布。role/aria-live 照旧：读屏播报与「是否悬浮」无关。
+    <div
+      className="flex min-h-7 items-center gap-2 py-1 pl-1"
+      data-runtime-activity-timeline
+      role={isActive ? 'status' : undefined}
+      aria-live={isActive ? 'polite' : undefined}
+    >
+      {isFailed ? (
+        <i
+          className="iconfont icon-ico_error shrink-0 text-[16px] text-red-500"
+          style={{ lineHeight: 1 }}
+          aria-hidden="true"
+        />
+      ) : isRetrying ? (
+        // 失败之后又在跑的这段窗口：换成转圈，别让「加载中」和红叉同时挂在
+        // 屏幕上（用户 2026-10-13 的原话：「不然加载中显示报错，以为出错了」）。
+        <LoadingIcon className="h-4 w-4 shrink-0 animate-spin text-secondary" aria-hidden="true" />
+      ) : isActive ? (
+        // 进行中的蓝点已隐藏，原实现留档备查。
+        // <span className="activity-indicator-dot ml-1 h-2 w-2 shrink-0 rounded-full bg-primary" aria-hidden="true" />
+        null
+      ) : (
+        <i
+          className={`iconfont icon-NW_icon_duigou shrink-0 text-[16px] ${
+            isCompleted ? 'text-green-600 dark:text-green-400' : 'text-muted'
+          }`}
+          style={{ lineHeight: 1 }}
+          aria-hidden="true"
+        />
+      )}
+      <span className="min-w-0 flex-1 truncate text-[15px] text-[#868686]">
+        {statusText}
+      </span>
+    </div>
+  );
+};
+
+export default RuntimeActivityTimeline;

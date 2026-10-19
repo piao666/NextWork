@@ -1,0 +1,1128 @@
+import Database from 'better-sqlite3';
+import crypto from 'crypto';
+import { app } from 'electron';
+import { EventEmitter } from 'events';
+import fs from 'fs';
+import path from 'path';
+
+import { AgentId, DefaultAgentAvatarIcon, DefaultAgentProfile, LegacyAgentName, normalizeAgentAvatarIcon } from '../shared/agent';
+import { LOCAL_ACCOUNT_OWNER_KEY } from './accountOwner';
+import { DB_FILENAME } from './appConstants';
+import { initializeLibraryTables } from './library/libraryMigrations';
+import {
+  openSqliteDatabaseWithRecovery,
+  SqliteBackupManager,
+} from './libs/sqliteBackup/sqliteBackupManager';
+
+type ChangePayload<T = unknown> = {
+  key: string;
+  newValue: T | undefined;
+  oldValue: T | undefined;
+};
+
+const USER_MEMORIES_MIGRATION_KEY = 'userMemories.migration.v1.completed';
+const AGENT_WORKING_DIRECTORY_BACKFILL_KEY = 'agents.workingDirectoryBackfill.v1.completed';
+
+export class SqliteStore {
+  private db: Database.Database;
+  private dbPath: string;
+  private emitter = new EventEmitter();
+  private didRunMigration = false;
+
+  private constructor(db: Database.Database, dbPath: string) {
+    this.db = db;
+    this.dbPath = dbPath;
+  }
+
+  static async create(userDataPath?: string): Promise<SqliteStore> {
+    const basePath = userDataPath ?? app.getPath('userData');
+    const dbPath = path.join(basePath, DB_FILENAME); // nextclaw.sqlite
+
+    // Migrate from lobsterai.sqlite to nextclaw.sqlite if needed
+    if (!fs.existsSync(dbPath)) {
+      const legacyDbPath = path.join(basePath, 'lobsterai.sqlite');
+      if (fs.existsSync(legacyDbPath)) {
+        console.log('[Migration] Migrating database from lobsterai.sqlite to nextclaw.sqlite');
+        try {
+          fs.copyFileSync(legacyDbPath, dbPath);
+          console.log('[Migration] Database migration successful');
+        } catch (error) {
+          console.error('[Migration] Failed to migrate database:', error);
+        }
+      }
+    }
+
+    let db = openSqliteDatabaseWithRecovery(basePath, dbPath);
+
+    const autoBackupEnabled = SqliteStore.readSqliteAutoBackupEnabled(db);
+    if (autoBackupEnabled) {
+      const backupManager = new SqliteBackupManager(basePath);
+      const health = backupManager.verifyDatabaseHealth(db);
+      if (!health.ok) {
+        const healthReason = 'reason' in health ? health.reason : 'unknown reason';
+        console.warn(`[SqliteBackup] Startup health check failed: ${healthReason}`);
+        try {
+          db.close();
+        } catch {
+          // Ignore close failures before restore.
+        }
+        const restoreResult = backupManager.restoreLatestBackup(dbPath);
+        if (!restoreResult.restored) {
+          console.warn('[SqliteBackup] No valid snapshot was restored; continuing with database reinitialization');
+        }
+        db = openSqliteDatabaseWithRecovery(basePath, dbPath);
+      }
+    }
+
+    const store = new SqliteStore(db, dbPath);
+    store.initializeTables(basePath);
+    return store;
+  }
+
+  private initializeTables(basePath: string) {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS kv (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+    `);
+
+    // Create cowork tables
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS cowork_sessions (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        claude_session_id TEXT,
+        scheduled_task_id TEXT,
+        attributed_task_id TEXT,
+        status TEXT NOT NULL DEFAULT 'idle',
+        pinned INTEGER NOT NULL DEFAULT 0,
+        pin_order INTEGER,
+        cwd TEXT NOT NULL,
+        system_prompt TEXT NOT NULL DEFAULT '',
+        model_override TEXT NOT NULL DEFAULT '',
+        execution_mode TEXT,
+        parent_session_id TEXT,
+        forked_from_message_id TEXT,
+        forked_at INTEGER,
+        fork_mode TEXT NOT NULL DEFAULT 'none',
+        fork_workspace_path TEXT,
+        fork_git_branch TEXT,
+        fork_git_base_ref TEXT,
+        goal_json TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+    `);
+
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS cowork_messages (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        type TEXT NOT NULL,
+        content TEXT NOT NULL,
+        metadata TEXT,
+        created_at INTEGER NOT NULL,
+        sequence INTEGER,
+        FOREIGN KEY (session_id) REFERENCES cowork_sessions(id) ON DELETE CASCADE
+      );
+    `);
+
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_cowork_messages_session_id ON cowork_messages(session_id);
+    `);
+
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS cowork_session_capsules (
+        session_id TEXT PRIMARY KEY,
+        version INTEGER NOT NULL,
+        revision INTEGER NOT NULL,
+        capsule_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        last_source TEXT NOT NULL,
+        last_compacted_at INTEGER,
+        FOREIGN KEY (session_id) REFERENCES cowork_sessions(id) ON DELETE CASCADE
+      );
+    `);
+
+    // cowork_config 存的是账号私有配置（工作目录 / memory 开关 / embedding 密钥 /
+    // dreaming / 人设 systemPrompt），所以主键是 (owner_account_key, key)：换个账号
+    // 不该继承上一个账号的工作目录与密钥。老库由 initializeTables 末尾的迁移重建。
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS cowork_config (
+        owner_account_key TEXT NOT NULL DEFAULT '${LOCAL_ACCOUNT_OWNER_KEY}',
+        key TEXT NOT NULL,
+        value TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (owner_account_key, key)
+      );
+    `);
+
+    initializeLibraryTables(this.db);
+
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS user_memories (
+        id TEXT PRIMARY KEY,
+        text TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        confidence REAL NOT NULL DEFAULT 0.75,
+        is_explicit INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'created',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        last_used_at INTEGER
+      );
+    `);
+
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS user_memory_sources (
+        id TEXT PRIMARY KEY,
+        memory_id TEXT NOT NULL,
+        session_id TEXT,
+        message_id TEXT,
+        role TEXT NOT NULL DEFAULT 'system',
+        is_active INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL,
+        FOREIGN KEY (memory_id) REFERENCES user_memories(id) ON DELETE CASCADE
+      );
+    `);
+
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_user_memories_status_updated_at
+      ON user_memories(status, updated_at DESC);
+    `);
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_user_memories_fingerprint
+      ON user_memories(fingerprint);
+    `);
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_user_memory_sources_session_id
+      ON user_memory_sources(session_id, is_active);
+    `);
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_user_memory_sources_memory_id
+      ON user_memory_sources(memory_id, is_active);
+    `);
+
+    // Create agents table
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS agents (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        system_prompt TEXT NOT NULL DEFAULT '',
+        identity TEXT NOT NULL DEFAULT '',
+        model TEXT NOT NULL DEFAULT '',
+        working_directory TEXT NOT NULL DEFAULT '',
+        icon TEXT NOT NULL DEFAULT '',
+        skill_ids TEXT NOT NULL DEFAULT '[]',
+        subagent_allow_agent_ids TEXT NOT NULL DEFAULT '[]',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        pinned INTEGER NOT NULL DEFAULT 0,
+        pin_order INTEGER,
+        sort_order INTEGER,
+        is_default INTEGER NOT NULL DEFAULT 0,
+        source TEXT NOT NULL DEFAULT 'custom',
+        preset_id TEXT NOT NULL DEFAULT '',
+        dialog_main_title TEXT,
+        dialog_sub_title TEXT,
+        last_used_at INTEGER,
+        sidebar_read_at INTEGER,
+        agents_view_read_at INTEGER,
+        quick_commands TEXT,
+        market_update_time TEXT,
+        market_content_update_time TEXT,
+        usage_example TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+    `);
+
+    // Create MCP servers table
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS mcp_servers (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        transport_type TEXT NOT NULL DEFAULT 'stdio',
+        config_json TEXT NOT NULL DEFAULT '{}',
+        owner_account_key TEXT NOT NULL DEFAULT '${LOCAL_ACCOUNT_OWNER_KEY}',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+    `);
+
+    // 注：这里的 name 过去是 UNIQUE，MCP 服务器按账号隔离之后刻意去掉了约束 ——
+    // "每个账号各有一套同名服务器"本来就是隔离的应有之义。约束拆掉的同时，老库
+    // 由 initializeTables 末尾的迁移重建表补齐 owner_account_key 列。
+
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS mcp_launch_resolutions (
+        server_id TEXT PRIMARY KEY,
+        resolver_kind TEXT NOT NULL,
+        source_fingerprint TEXT NOT NULL,
+        status TEXT NOT NULL,
+        package_name TEXT,
+        requested_version TEXT,
+        resolved_version TEXT,
+        install_dir TEXT,
+        command TEXT,
+        args_json TEXT,
+        env_json TEXT,
+        error TEXT,
+        installed_at INTEGER,
+        resolved_at INTEGER,
+        last_probe_at INTEGER,
+        last_probe_status TEXT,
+        updated_at INTEGER NOT NULL
+      );
+    `);
+
+    // Create user plugins table
+    // 主键是 (owner_account_key, plugin_id)：插件按账号各装各的，同 id 在不同账号下
+    // 是两条独立记录。老库由下面 "插件按账号隔离" 的迁移重建成这个形状。
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS user_plugins (
+        owner_account_key TEXT NOT NULL DEFAULT '${LOCAL_ACCOUNT_OWNER_KEY}',
+        plugin_id TEXT NOT NULL,
+        source TEXT NOT NULL,
+        spec TEXT NOT NULL,
+        registry TEXT,
+        version TEXT,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        installed_at INTEGER NOT NULL,
+        config TEXT,
+        PRIMARY KEY (owner_account_key, plugin_id)
+      );
+    `);
+
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS subagent_runs (
+        id TEXT PRIMARY KEY,
+        parent_session_id TEXT NOT NULL,
+        session_key TEXT,
+        child_cowork_session_id TEXT,
+        agent_id TEXT,
+        task TEXT,
+        label TEXT,
+        status TEXT NOT NULL DEFAULT 'running',
+        created_at INTEGER NOT NULL,
+        ended_at INTEGER
+      );
+    `);
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_subagent_runs_parent_session_id
+      ON subagent_runs(parent_session_id);
+    `);
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_subagent_runs_agent_id
+      ON subagent_runs(agent_id);
+    `);
+    // Subagent messages table — stores fetched conversation history locally
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS subagent_messages (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        type TEXT NOT NULL,
+        content TEXT NOT NULL DEFAULT '',
+        metadata TEXT,
+        created_at INTEGER NOT NULL,
+        sequence INTEGER NOT NULL DEFAULT 0
+      );
+    `);
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_subagent_messages_run_id
+      ON subagent_messages(run_id);
+    `);
+
+    // Migration: add messages_persisted column to subagent_runs
+    try {
+      const subagentCols = this.db.pragma('table_info(subagent_runs)') as Array<{ name: string }>;
+      if (!subagentCols.some(c => c.name === 'messages_persisted')) {
+        this.db.exec('ALTER TABLE subagent_runs ADD COLUMN messages_persisted INTEGER NOT NULL DEFAULT 0;');
+        this.didRunMigration = true;
+      }
+      if (!subagentCols.some(c => c.name === 'child_cowork_session_id')) {
+        this.db.exec('ALTER TABLE subagent_runs ADD COLUMN child_cowork_session_id TEXT;');
+        this.didRunMigration = true;
+      }
+    } catch {
+      // Migration not needed
+    }
+
+    try {
+      this.db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_subagent_runs_child_cowork_session_id
+        ON subagent_runs(child_cowork_session_id);
+      `);
+    } catch {
+      // Migration not needed
+    }
+
+    // Migration: add config column to user_plugins
+    try {
+      const pluginCols = this.db.pragma('table_info(user_plugins)') as Array<{ name: string }>;
+      if (!pluginCols.some(c => c.name === 'config')) {
+        this.db.exec('ALTER TABLE user_plugins ADD COLUMN config TEXT;');
+        this.didRunMigration = true;
+      }
+    } catch {
+      // Migration not needed
+    }
+
+    // Migration: user_plugins 重建（2026-09-25）。
+    //
+    // 原本是 plugin_id 单主键，语义是"全设备只能装一份同 id 的插件"。这里重建成
+    // (owner_account_key, plugin_id) 复合主键（addUserPlugin 的 ON CONFLICT 依赖它）。
+    // 账号隔离已下线，复合主键保留。SQLite 改不了主键，只能建新表搬数据。
+    try {
+      const pluginColumns = this.db.pragma('table_info(user_plugins)') as Array<{ name: string }>;
+      if (pluginColumns.length > 0 && !pluginColumns.some(c => c.name === 'owner_account_key')) {
+        // config 列正常已由上面那段迁移补上；这里再兜一次，避免将来调整顺序时
+        // SELECT 到一个不存在的列。
+        if (!pluginColumns.some(c => c.name === 'config')) {
+          this.db.exec('ALTER TABLE user_plugins ADD COLUMN config TEXT;');
+        }
+        this.db.exec(`
+          CREATE TABLE user_plugins_migrated (
+            owner_account_key TEXT NOT NULL DEFAULT '${LOCAL_ACCOUNT_OWNER_KEY}',
+            plugin_id TEXT NOT NULL,
+            source TEXT NOT NULL,
+            spec TEXT NOT NULL,
+            registry TEXT,
+            version TEXT,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            installed_at INTEGER NOT NULL,
+            config TEXT,
+            PRIMARY KEY (owner_account_key, plugin_id)
+          );
+        `);
+        this.db.exec(`
+          INSERT INTO user_plugins_migrated
+            (owner_account_key, plugin_id, source, spec, registry, version, enabled, installed_at, config)
+          SELECT '${LOCAL_ACCOUNT_OWNER_KEY}', plugin_id, source, spec, registry, version,
+                 enabled, installed_at, config
+          FROM user_plugins;
+        `);
+        this.db.exec('DROP TABLE user_plugins;');
+        this.db.exec('ALTER TABLE user_plugins_migrated RENAME TO user_plugins;');
+        this.didRunMigration = true;
+      }
+    } catch (error) {
+      console.warn('[SqliteStore] failed to migrate user_plugins:', error);
+    }
+
+    // Migrations - safely add columns if they don't exist
+    try {
+      // Check if execution_mode column exists
+      const columns = this.db.pragma('table_info(cowork_sessions)') as Array<{ name: string }>;
+      const colNames = columns.map((c) => c.name);
+
+      if (!colNames.includes('execution_mode')) {
+        this.db.exec('ALTER TABLE cowork_sessions ADD COLUMN execution_mode TEXT;');
+        this.didRunMigration = true;
+      }
+
+      if (!colNames.includes('pinned')) {
+        this.db.exec('ALTER TABLE cowork_sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;');
+        this.didRunMigration = true;
+      }
+
+      if (!colNames.includes('pin_order')) {
+        this.db.exec('ALTER TABLE cowork_sessions ADD COLUMN pin_order INTEGER;');
+        this.didRunMigration = true;
+      }
+
+      if (!colNames.includes('active_skill_ids')) {
+        this.db.exec('ALTER TABLE cowork_sessions ADD COLUMN active_skill_ids TEXT;');
+        this.didRunMigration = true;
+      }
+
+      if (!colNames.includes('model_override')) {
+        this.db.exec("ALTER TABLE cowork_sessions ADD COLUMN model_override TEXT NOT NULL DEFAULT '';");
+        this.didRunMigration = true;
+      }
+
+      if (!colNames.includes('scheduled_task_id')) {
+        this.db.exec('ALTER TABLE cowork_sessions ADD COLUMN scheduled_task_id TEXT;');
+        this.didRunMigration = true;
+      }
+
+      // 定时任务把结果播报进一个 IM 会话时，那个 IM 会话本身不属于这个任务
+      // （scheduled_task_id 必须留空，否则侧边栏会把它当任务会话渲染、丢掉 IM
+      // 平台的图标和标签，见 AgentTaskRow）。可用户看的恰恰是这个会话，输入框
+      // 底部要显示"这个任务真正在用什么模型"，所以单独记一条归属：存任务 id，
+      // 展示时回查任务拿 payload.model —— 任务模型后来被兜底换掉也能跟着变。
+      if (!colNames.includes('attributed_task_id')) {
+        this.db.exec('ALTER TABLE cowork_sessions ADD COLUMN attributed_task_id TEXT;');
+        this.didRunMigration = true;
+      }
+
+      if (!colNames.includes('parent_session_id')) {
+        this.db.exec('ALTER TABLE cowork_sessions ADD COLUMN parent_session_id TEXT;');
+        this.didRunMigration = true;
+      }
+
+      if (!colNames.includes('forked_from_message_id')) {
+        this.db.exec('ALTER TABLE cowork_sessions ADD COLUMN forked_from_message_id TEXT;');
+        this.didRunMigration = true;
+      }
+
+      if (!colNames.includes('forked_at')) {
+        this.db.exec('ALTER TABLE cowork_sessions ADD COLUMN forked_at INTEGER;');
+        this.didRunMigration = true;
+      }
+
+      if (!colNames.includes('fork_mode')) {
+        this.db.exec("ALTER TABLE cowork_sessions ADD COLUMN fork_mode TEXT NOT NULL DEFAULT 'none';");
+        this.didRunMigration = true;
+      }
+
+      if (!colNames.includes('fork_workspace_path')) {
+        this.db.exec('ALTER TABLE cowork_sessions ADD COLUMN fork_workspace_path TEXT;');
+        this.didRunMigration = true;
+      }
+
+      if (!colNames.includes('fork_git_branch')) {
+        this.db.exec('ALTER TABLE cowork_sessions ADD COLUMN fork_git_branch TEXT;');
+        this.didRunMigration = true;
+      }
+
+      if (!colNames.includes('fork_git_base_ref')) {
+        this.db.exec('ALTER TABLE cowork_sessions ADD COLUMN fork_git_base_ref TEXT;');
+        this.didRunMigration = true;
+      }
+
+      if (!colNames.includes('goal_json')) {
+        this.db.exec('ALTER TABLE cowork_sessions ADD COLUMN goal_json TEXT;');
+        this.didRunMigration = true;
+      }
+
+      // Migration: Add sequence column to cowork_messages
+      const msgColumns = this.db.pragma('table_info(cowork_messages)') as Array<{ name: string }>;
+      const msgColNames = msgColumns.map(c => c.name);
+
+      if (!msgColNames.includes('sequence')) {
+        this.db.exec('ALTER TABLE cowork_messages ADD COLUMN sequence INTEGER');
+        this.didRunMigration = true;
+
+        // Assign sequence numbers to existing messages ordered by created_at + ROWID
+        this.db.exec(`
+          WITH numbered AS (
+            SELECT id, ROW_NUMBER() OVER (
+              PARTITION BY session_id
+              ORDER BY created_at ASC, ROWID ASC
+            ) as seq
+            FROM cowork_messages
+          )
+          UPDATE cowork_messages
+          SET sequence = (SELECT seq FROM numbered WHERE numbered.id = cowork_messages.id)
+        `);
+      }
+    } catch {
+      // Column already exists or migration not needed.
+    }
+
+    try {
+      const pinnedResult = this.db.prepare('UPDATE cowork_sessions SET pinned = 0 WHERE pinned IS NULL;').run();
+      const pinOrderResult = this.db
+        .prepare('UPDATE cowork_sessions SET pin_order = updated_at WHERE pinned = 1 AND pin_order IS NULL;')
+        .run();
+      const unpinnedResult = this.db
+        .prepare('UPDATE cowork_sessions SET pin_order = NULL WHERE pinned = 0 AND pin_order IS NOT NULL;')
+        .run();
+      if (pinnedResult.changes > 0 || pinOrderResult.changes > 0 || unpinnedResult.changes > 0) {
+        this.didRunMigration = true;
+      }
+    } catch {
+      // Column might not exist yet.
+    }
+
+    // Migration: Add agent_id column to cowork_sessions
+    try {
+      const sessionCols = this.db.pragma('table_info(cowork_sessions)') as Array<{ name: string }>;
+      const sessionColNames = sessionCols.map(c => c.name);
+      if (!sessionColNames.includes('agent_id')) {
+        this.db.exec(
+          "ALTER TABLE cowork_sessions ADD COLUMN agent_id TEXT NOT NULL DEFAULT 'main';",
+        );
+        this.didRunMigration = true;
+      }
+    } catch {
+      // Column already exists or migration not needed.
+    }
+
+    // Migration: 账号归属列（2026-09-23）。
+    //
+    // 曾经按 owner_account_key 分桶做读写过滤，隔离已下线（2026-10-08）：读侧不再按它
+    // 过滤，写侧仍在写入。列不能删 —— 见 CoworkStore.getOwnerAccountKey 的说明。
+    // 这段迁移保留，是为了让老库补上该列。
+    try {
+      const addOwnerColumn = (table: string) => {
+        const cols = this.db.pragma(`table_info(${table})`) as Array<{ name: string }>;
+        if (cols.some(c => c.name === 'owner_account_key')) return;
+        this.db.exec(
+          `ALTER TABLE ${table} ADD COLUMN owner_account_key TEXT NOT NULL DEFAULT '${LOCAL_ACCOUNT_OWNER_KEY}';`,
+        );
+        this.didRunMigration = true;
+      };
+      addOwnerColumn('cowork_sessions');
+      addOwnerColumn('user_memories');
+      // 数字员工（agents）同样补归属列。曾经列表里 is_default=1 的内置助手对所有
+      // 账号可见、用户自建的员工严格按账号过滤；隔离下线后两者都不再过滤。
+      addOwnerColumn('agents');
+      this.db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_cowork_sessions_owner_account
+        ON cowork_sessions(owner_account_key, updated_at DESC);
+      `);
+      this.db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_user_memories_owner_account
+        ON user_memories(owner_account_key, updated_at DESC);
+      `);
+      this.db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_agents_owner_account
+        ON agents(owner_account_key);
+      `);
+    } catch {
+      // Column already exists or migration not needed.
+    }
+
+    // Migration: MCP 服务器重建（2026-09-25）。
+    //
+    // 补归属列，同时把 name 上的 UNIQUE 约束拆掉 —— 那条约束的语义是"全设备只能有
+    // 一个叫这个名字的服务器"，会让同名 MCP（企查查、github 之类）装第二个时直接
+    // INSERT 失败。账号隔离已下线，表形状保留。SQLite 改不了列约束，只能重建表。
+    try {
+      const mcpColumns = this.db.pragma('table_info(mcp_servers)') as Array<{ name: string }>;
+      if (mcpColumns.length > 0 && !mcpColumns.some(c => c.name === 'owner_account_key')) {
+        this.db.exec(`
+          CREATE TABLE mcp_servers_migrated (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            transport_type TEXT NOT NULL DEFAULT 'stdio',
+            config_json TEXT NOT NULL DEFAULT '{}',
+            owner_account_key TEXT NOT NULL DEFAULT '${LOCAL_ACCOUNT_OWNER_KEY}',
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+          );
+        `);
+        this.db.exec(`
+          INSERT INTO mcp_servers_migrated
+            (id, name, description, enabled, transport_type, config_json, owner_account_key, created_at, updated_at)
+          SELECT id, name, description, enabled, transport_type, config_json,
+                 '${LOCAL_ACCOUNT_OWNER_KEY}', created_at, updated_at
+          FROM mcp_servers;
+        `);
+        this.db.exec('DROP TABLE mcp_servers;');
+        this.db.exec('ALTER TABLE mcp_servers_migrated RENAME TO mcp_servers;');
+        this.didRunMigration = true;
+      }
+    } catch (error) {
+      console.warn('[SqliteStore] failed to migrate mcp_servers:', error);
+    }
+
+    // Migration: cowork_config 重建（2026-09-27）。
+    //
+    // 主键从 key 变成 (owner_account_key, key)。SQLite 改不了主键，只能重建表，
+    // 老行统一落 LOCAL。账号隔离已下线，但复合主键保留（见 CoworkStore.upsertConfig）。
+    try {
+      const configColumns = this.db.pragma('table_info(cowork_config)') as Array<{ name: string }>;
+      if (configColumns.length > 0 && !configColumns.some(c => c.name === 'owner_account_key')) {
+        this.db.exec(`
+          DROP TABLE IF EXISTS cowork_config_legacy;
+          ALTER TABLE cowork_config RENAME TO cowork_config_legacy;
+          CREATE TABLE cowork_config (
+            owner_account_key TEXT NOT NULL DEFAULT '${LOCAL_ACCOUNT_OWNER_KEY}',
+            key TEXT NOT NULL,
+            value TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (owner_account_key, key)
+          );
+          INSERT INTO cowork_config (owner_account_key, key, value, updated_at)
+          SELECT '${LOCAL_ACCOUNT_OWNER_KEY}', key, value, updated_at FROM cowork_config_legacy;
+          DROP TABLE cowork_config_legacy;
+        `);
+        this.didRunMigration = true;
+      }
+    } catch (error) {
+      console.warn('[SqliteStore] failed to migrate cowork_config:', error);
+    }
+
+    // Migration: 定时任务的账号归属表（2026-09-25）。
+    //
+    // 曾经用来记录"任务是谁建的"以便读侧过滤（引擎 cron.list 不带账号参数）。
+    // 账号隔离已下线后无人读写，表保留不删 —— 零迁移原则，不动既有库文件。
+    try {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS scheduled_task_owner (
+          task_id TEXT PRIMARY KEY,
+          owner_account_key TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+      `);
+      this.db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_scheduled_task_owner_account
+        ON scheduled_task_owner(owner_account_key);
+      `);
+    } catch {
+      // Table already exists or migration not needed.
+    }
+
+    // Migration: Add working_directory / employee-market columns to agents
+    try {
+      const agentCols = this.db.pragma('table_info(agents)') as Array<{ name: string }>;
+      const agentColNames = agentCols.map(c => c.name);
+      if (!agentColNames.includes('working_directory')) {
+        this.db.exec("ALTER TABLE agents ADD COLUMN working_directory TEXT NOT NULL DEFAULT '';");
+        this.didRunMigration = true;
+      }
+      if (!agentColNames.includes('pinned')) {
+        this.db.exec('ALTER TABLE agents ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;');
+        this.didRunMigration = true;
+      }
+      if (!agentColNames.includes('pin_order')) {
+        this.db.exec('ALTER TABLE agents ADD COLUMN pin_order INTEGER;');
+        this.didRunMigration = true;
+      }
+      if (!agentColNames.includes('dialog_main_title')) {
+        this.db.exec('ALTER TABLE agents ADD COLUMN dialog_main_title TEXT;');
+        this.didRunMigration = true;
+      }
+      if (!agentColNames.includes('dialog_sub_title')) {
+        this.db.exec('ALTER TABLE agents ADD COLUMN dialog_sub_title TEXT;');
+        this.didRunMigration = true;
+      }
+      if (!agentColNames.includes('last_used_at')) {
+        this.db.exec('ALTER TABLE agents ADD COLUMN last_used_at INTEGER;');
+        this.didRunMigration = true;
+      }
+      if (!agentColNames.includes('sidebar_read_at')) {
+        this.db.exec('ALTER TABLE agents ADD COLUMN sidebar_read_at INTEGER;');
+        this.didRunMigration = true;
+      }
+      if (!agentColNames.includes('agents_view_read_at')) {
+        this.db.exec('ALTER TABLE agents ADD COLUMN agents_view_read_at INTEGER;');
+        this.didRunMigration = true;
+      }
+      if (!agentColNames.includes('sidebar_read_at') || !agentColNames.includes('agents_view_read_at')) {
+        // 仅在本次启动新增过 read_at 列（存量升级）时执行一次初始化已读；
+        // 不能每次启动都跑，否则新员工只要用过（last_used_at 非空）红点会被悄悄填掉
+        this.db.exec(`
+          UPDATE agents
+          SET sidebar_read_at = COALESCE(sidebar_read_at, last_used_at),
+              agents_view_read_at = COALESCE(agents_view_read_at, last_used_at)
+          WHERE last_used_at IS NOT NULL
+        `);
+      }
+      if (!agentColNames.includes('quick_commands')) {
+        this.db.exec('ALTER TABLE agents ADD COLUMN quick_commands TEXT;');
+        this.didRunMigration = true;
+      }
+      if (!agentColNames.includes('market_update_time')) {
+        this.db.exec('ALTER TABLE agents ADD COLUMN market_update_time TEXT;');
+        this.didRunMigration = true;
+      }
+      if (!agentColNames.includes('market_content_update_time')) {
+        this.db.exec('ALTER TABLE agents ADD COLUMN market_content_update_time TEXT;');
+        this.didRunMigration = true;
+      }
+      if (!agentColNames.includes('usage_example')) {
+        this.db.exec('ALTER TABLE agents ADD COLUMN usage_example TEXT;');
+        this.didRunMigration = true;
+      }
+      if (!agentColNames.includes('sort_order')) {
+        this.db.exec('ALTER TABLE agents ADD COLUMN sort_order INTEGER;');
+        this.didRunMigration = true;
+      }
+      if (!agentColNames.includes('subagent_allow_agent_ids')) {
+        this.db.exec("ALTER TABLE agents ADD COLUMN subagent_allow_agent_ids TEXT NOT NULL DEFAULT '[]';");
+        this.didRunMigration = true;
+      }
+    } catch {
+      // Column already exists or migration not needed.
+    }
+
+    try {
+      const pinnedAgentResult = this.db.prepare('UPDATE agents SET pinned = 0 WHERE pinned IS NULL;').run();
+      const pinOrderAgentResult = this.db
+        .prepare('UPDATE agents SET pin_order = updated_at WHERE pinned = 1 AND pin_order IS NULL;')
+        .run();
+      const unpinnedAgentResult = this.db
+        .prepare('UPDATE agents SET pin_order = NULL WHERE pinned = 0 AND pin_order IS NOT NULL;')
+        .run();
+      if (pinnedAgentResult.changes > 0 || pinOrderAgentResult.changes > 0 || unpinnedAgentResult.changes > 0) {
+        this.didRunMigration = true;
+      }
+    } catch {
+      // Columns might not exist yet.
+    }
+
+    // Migration: Ensure default agent exists and legacy display values are upgraded.
+    try {
+      const mainAgent = this.db
+        .prepare('SELECT id, name, icon FROM agents WHERE id = ?')
+        .get(AgentId.Main) as { id: string; name: string; icon: string } | undefined;
+      if (!mainAgent) {
+        const now = Date.now();
+        // Read existing systemPrompt from cowork_config to inherit into main agent
+        let existingSystemPrompt = '';
+        try {
+          const spRow = this.db
+            .prepare("SELECT value FROM cowork_config WHERE key = 'systemPrompt'")
+            .get() as { value: string } | undefined;
+          if (spRow?.value) {
+            existingSystemPrompt = spRow.value;
+          }
+        } catch {
+          // No existing systemPrompt
+        }
+        this.db
+          .prepare(
+            `
+          INSERT INTO agents (id, name, description, system_prompt, identity, model, icon, skill_ids, enabled, is_default, source, preset_id, dialog_main_title, dialog_sub_title, created_at, updated_at)
+          VALUES (?, ?, '', ?, '', '', ?, '[]', 1, 1, 'custom', '', NULL, NULL, ?, ?)
+        `,
+          )
+          .run(AgentId.Main, DefaultAgentProfile.Name, existingSystemPrompt, DefaultAgentAvatarIcon, now, now);
+      } else {
+        const normalizedName = mainAgent.name.trim();
+        const shouldUpgradeName = !normalizedName || normalizedName.toLowerCase() === LegacyAgentName.Main;
+        if (shouldUpgradeName) {
+          this.db
+            .prepare('UPDATE agents SET name = ?, updated_at = ? WHERE id = ?')
+            .run(DefaultAgentProfile.Name, Date.now(), AgentId.Main);
+          this.didRunMigration = true;
+        }
+
+        // Reset main agent's dialog_main_title to NULL if it's a legacy placeholder value
+        // so it uses the default i18n translation instead.
+        try {
+          const result = this.db
+            .prepare(
+              `UPDATE agents
+               SET dialog_main_title = NULL
+               WHERE id = ? AND (dialog_main_title = 'main' OR dialog_main_title = '')`,
+            )
+            .run(AgentId.Main);
+          if (result.changes > 0) {
+            this.didRunMigration = true;
+          }
+        } catch {
+          // Migration not needed or already applied.
+        }
+      }
+    } catch (error) {
+      console.warn('[SqliteStore] failed to ensure default agent:', error);
+    }
+
+    // Migration: Preserve the existing agent display order in the new explicit sort column.
+    try {
+      const rows = this.db
+        .prepare(
+          `
+          SELECT id
+          FROM agents
+          WHERE sort_order IS NULL
+          ORDER BY is_default DESC, created_at ASC, id ASC
+        `,
+        )
+        .all() as Array<{ id: string }>;
+
+      if (rows.length > 0) {
+        const updateSortOrder = this.db.prepare('UPDATE agents SET sort_order = ? WHERE id = ?');
+        const backfillSortOrder = this.db.transaction((agents: Array<{ id: string }>) => {
+          agents.forEach((agent, index) => {
+            updateSortOrder.run(index + 1, agent.id);
+          });
+        });
+        backfillSortOrder(rows);
+        this.didRunMigration = true;
+      }
+    } catch (error) {
+      console.warn('[SqliteStore] failed to backfill agent sort order:', error);
+    }
+
+    // Migration: Replace legacy text/emoji/designed agent icons with the latest SVG avatar format.
+    try {
+      const rows = this.db
+        .prepare('SELECT id, icon FROM agents')
+        .all() as Array<{ id: string; icon: string }>;
+      const updates = rows
+        .map((row) => ({ id: row.id, icon: normalizeAgentAvatarIcon(row.icon) }))
+        .filter((row, index) => row.icon !== rows[index].icon);
+
+      if (updates.length > 0) {
+        const now = Date.now();
+        const updateIcon = this.db.prepare('UPDATE agents SET icon = ?, updated_at = ? WHERE id = ?');
+        const migrateIcons = this.db.transaction((agents: Array<{ id: string; icon: string }>) => {
+          for (const agent of agents) {
+            updateIcon.run(agent.icon, now, agent.id);
+          }
+        });
+        migrateIcons(updates);
+        this.didRunMigration = true;
+      }
+    } catch (error) {
+      console.warn('[SqliteStore] failed to migrate agent avatar icons:', error);
+    }
+
+    // Migration: Backfill agent working directories from the legacy global cwd once.
+    try {
+      if (this.get<string>(AGENT_WORKING_DIRECTORY_BACKFILL_KEY) !== '1') {
+        const cwdRow = this.db
+          .prepare("SELECT value FROM cowork_config WHERE key = 'workingDirectory'")
+          .get() as { value: string } | undefined;
+        const legacyWorkingDirectory = cwdRow?.value?.trim() || '';
+        if (legacyWorkingDirectory) {
+          const result = this.db
+            .prepare(
+              `UPDATE agents
+               SET working_directory = ?, updated_at = ?
+               WHERE TRIM(COALESCE(working_directory, '')) = ''`,
+            )
+            .run(legacyWorkingDirectory, Date.now());
+          if (result.changes > 0) {
+            this.didRunMigration = true;
+          }
+        }
+        this.set(AGENT_WORKING_DIRECTORY_BACKFILL_KEY, '1');
+      }
+    } catch (error) {
+      console.warn('[SqliteStore] failed to backfill agent working directories:', error);
+    }
+
+    try {
+      this.db.exec(
+        `UPDATE cowork_sessions SET execution_mode = 'local' WHERE execution_mode = 'container';`,
+      );
+      this.db.exec(`
+        UPDATE cowork_config
+        SET value = 'local'
+        WHERE key = 'executionMode' AND value = 'container';
+      `);
+      this.didRunMigration = true;
+    } catch (error) {
+      console.warn('Failed to migrate cowork execution mode:', error);
+    }
+
+    this.migrateLegacyMemoryFileToUserMemories();
+    this.migrateFromElectronStore(basePath);
+  }
+
+  onDidChange<T = unknown>(
+    key: string,
+    callback: (newValue: T | undefined, oldValue: T | undefined) => void,
+  ) {
+    const handler = (payload: ChangePayload<T>) => {
+      if (payload.key !== key) return;
+      callback(payload.newValue, payload.oldValue);
+    };
+    this.emitter.on('change', handler);
+    return () => this.emitter.off('change', handler);
+  }
+
+  get<T = unknown>(key: string): T | undefined {
+    const row = this.db.prepare('SELECT value FROM kv WHERE key = ?').get(key) as
+      | { value: string }
+      | undefined;
+    if (!row) return undefined;
+    try {
+      return JSON.parse(row.value) as T;
+    } catch (error) {
+      console.warn(`Failed to parse store value for ${key}`, error);
+      return undefined;
+    }
+  }
+
+  set<T = unknown>(key: string, value: T): void {
+    const oldValue = this.get<T>(key);
+    const now = Date.now();
+    this.db
+      .prepare(
+        `
+      INSERT INTO kv (key, value, updated_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET
+        value = excluded.value,
+        updated_at = excluded.updated_at
+    `,
+      )
+      .run(key, JSON.stringify(value), now);
+    this.emitter.emit('change', { key, newValue: value, oldValue } as ChangePayload<T>);
+  }
+
+  delete(key: string): void {
+    const oldValue = this.get(key);
+    this.db.prepare('DELETE FROM kv WHERE key = ?').run(key);
+    this.emitter.emit('change', { key, newValue: undefined, oldValue } as ChangePayload);
+  }
+
+
+  // Expose database for cowork operations
+  getDatabase(): Database.Database {
+    return this.db;
+  }
+
+  getDbPath(): string {
+    return this.dbPath;
+  }
+
+  getDidRunMigration(): boolean {
+    return this.didRunMigration;
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  private static readSqliteAutoBackupEnabled(db: Database.Database): boolean {
+    try {
+      const row = db.prepare("SELECT value FROM kv WHERE key = 'app_config'").get() as
+        | { value: string }
+        | undefined;
+      if (!row?.value) return false;
+      const parsed = JSON.parse(row.value) as { sqliteAutoBackupEnabled?: boolean };
+      return parsed.sqliteAutoBackupEnabled === true;
+    } catch {
+      return false;
+    }
+  }
+
+  private tryReadLegacyMemoryText(): string {
+    const candidates = [
+      path.join(process.cwd(), 'MEMORY.md'),
+      path.join(app.getAppPath(), 'MEMORY.md'),
+      path.join(process.cwd(), 'memory.md'),
+      path.join(app.getAppPath(), 'memory.md'),
+    ];
+
+    for (const candidate of candidates) {
+      try {
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+          return fs.readFileSync(candidate, 'utf8');
+        }
+      } catch {
+        // Skip unreadable candidates.
+      }
+    }
+    return '';
+  }
+
+  private parseLegacyMemoryEntries(raw: string): string[] {
+    const normalized = raw.replace(/```[\s\S]*?```/g, ' ');
+    const lines = normalized.split(/\r?\n/);
+    const entries: string[] = [];
+    const seen = new Set<string>();
+
+    for (const line of lines) {
+      const match = line.trim().match(/^-+\s*(?:\[[^\]]+\]\s*)?(.+)$/);
+      if (!match?.[1]) continue;
+      const text = match[1].replace(/\s+/g, ' ').trim();
+      if (!text || text.length < 6) continue;
+      if (/^\(empty\)$/i.test(text)) continue;
+      const key = text.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      entries.push(text.length > 360 ? `${text.slice(0, 359)}…` : text);
+    }
+
+    return entries.slice(0, 200);
+  }
+
+  private memoryFingerprint(text: string): string {
+    const normalized = text
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return crypto.createHash('sha1').update(normalized).digest('hex');
+  }
+
+  private migrateLegacyMemoryFileToUserMemories(): void {
+    if (this.get<string>(USER_MEMORIES_MIGRATION_KEY) === '1') {
+      return;
+    }
+
+    const content = this.tryReadLegacyMemoryText();
+    if (!content.trim()) {
+      this.set(USER_MEMORIES_MIGRATION_KEY, '1');
+      return;
+    }
+
+    const entries = this.parseLegacyMemoryEntries(content);
+    if (entries.length === 0) {
+      this.set(USER_MEMORIES_MIGRATION_KEY, '1');
+      return;
+    }
+
+    const now = Date.now();
+    const insertMemory = this.db.prepare(`
+      INSERT INTO user_memories (
+        id, text, fingerprint, confidence, is_explicit, status, created_at, updated_at, last_used_at
+      ) VALUES (?, ?, ?, ?, 1, 'created', ?, ?, NULL)
+    `);
+    const insertSource = this.db.prepare(`
+      INSERT INTO user_memory_sources (id, memory_id, session_id, message_id, role, is_active, created_at)
+      VALUES (?, ?, NULL, NULL, 'system', 1, ?)
+    `);
+    const checkExisting = this.db.prepare(
+      `SELECT id FROM user_memories WHERE fingerprint = ? AND status != 'deleted' LIMIT 1`,
+    );
+
+    const migrate = this.db.transaction(() => {
+      for (const text of entries) {
+        const fingerprint = this.memoryFingerprint(text);
+        if (checkExisting.get(fingerprint)) continue;
+
+        const memoryId = crypto.randomUUID();
+        insertMemory.run(memoryId, text, fingerprint, 0.9, now, now);
+        insertSource.run(crypto.randomUUID(), memoryId, now);
+      }
+    });
+
+    try {
+      migrate();
+    } catch (error) {
+      console.warn('Failed to migrate legacy MEMORY.md entries:', error);
+    }
+
+    this.set(USER_MEMORIES_MIGRATION_KEY, '1');
+  }
+
+  private migrateFromElectronStore(userDataPath: string) {
+    const row = this.db.prepare('SELECT COUNT(*) as count FROM kv').get() as { count: number };
+    if (row.count > 0) return;
+
+    const legacyPath = path.join(userDataPath, 'config.json');
+    if (!fs.existsSync(legacyPath)) return;
+
+    try {
+      const raw = fs.readFileSync(legacyPath, 'utf8');
+      const data = JSON.parse(raw) as Record<string, unknown>;
+      if (!data || typeof data !== 'object') return;
+
+      const entries = Object.entries(data);
+      if (!entries.length) return;
+
+      const now = Date.now();
+      const insert = this.db.prepare(`
+        INSERT INTO kv (key, value, updated_at) VALUES (?, ?, ?)
+      `);
+      const migrate = this.db.transaction(() => {
+        for (const [key, value] of entries) {
+          insert.run(key, JSON.stringify(value), now);
+        }
+      });
+
+      migrate();
+      console.info(`Migrated ${entries.length} entries from electron-store.`);
+    } catch (error) {
+      console.warn('Failed to migrate electron-store data:', error);
+    }
+  }
+
+}

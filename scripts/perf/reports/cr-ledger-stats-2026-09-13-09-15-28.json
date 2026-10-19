@@ -1,0 +1,39 @@
+{
+  "generatedAt": "2026-09-13T09:15:28.315Z",
+  "ledgerDir": "C:\\Users\\cy599\\AppData\\Roaming\\NextWorkDev\\routing-ledger",
+  "files": 1,
+  "entries": 9,
+  "tornLines": 0,
+  "nullCount": 4,
+  "nullReasons": {
+    "timeout": 4
+  },
+  "nullByPhase": {
+    "running": {
+      "total": 9,
+      "null": 4
+    }
+  },
+  "tierDist": {
+    "default": 8,
+    "strong": 1
+  },
+  "channelDist": {
+    "engine": 8,
+    "direct": 1
+  },
+  "modelDist": {
+    "deepseek-v4-flash-0731": 9
+  },
+  "phaseDist": {
+    "running": 9
+  },
+  "dayBuckets": {
+    "2026-09-13": 9
+  },
+  "tookMs": {
+    "p50": 2504,
+    "p90": 4631,
+    "max": 4631
+  }
+}

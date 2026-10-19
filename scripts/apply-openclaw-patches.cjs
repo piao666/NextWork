@@ -1,0 +1,1777 @@
+'use strict';
+
+/**
+ * Apply version-specific LobsterAI patches to the openclaw source tree.
+ *
+ * Patches are organised in scripts/patches/<version>/ directories, where
+ * <version> matches the "openclaw.version" field in package.json (e.g.
+ * "v2026.3.2").  Only patches for the currently pinned version are applied.
+ *
+ * Usage:
+ *   node scripts/apply-openclaw-patches.cjs [openclaw-src-dir]
+ *
+ * If openclaw-src-dir is not specified, OPENCLAW_SRC is used when present,
+ * otherwise the source defaults to ./openclaw relative to the LobsterAI
+ * project root.
+ *
+ * Safe to run multiple times — already-applied patches are skipped.
+ */
+
+const { execFileSync } = require('child_process');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const rootDir = path.resolve(__dirname, '..');
+const openclawSrc = process.argv[2]
+  ? path.resolve(process.argv[2])
+  : process.env.OPENCLAW_SRC
+    ? path.resolve(process.env.OPENCLAW_SRC)
+    : path.resolve(rootDir, 'openclaw');
+
+// Read pinned openclaw version from package.json.
+const pkg = require(path.join(rootDir, 'package.json'));
+const openclawVersion = pkg.openclaw && pkg.openclaw.version;
+if (!openclawVersion) {
+  console.error('[apply-openclaw-patches] Missing "openclaw.version" in package.json.');
+  process.exit(1);
+}
+
+const patchesDir = path.join(rootDir, 'scripts', 'patches', openclawVersion);
+
+if (!fs.existsSync(openclawSrc)) {
+  console.error(`[apply-openclaw-patches] openclaw source not found: ${openclawSrc}`);
+  process.exit(1);
+}
+
+if (!fs.existsSync(path.join(openclawSrc, 'package.json'))) {
+  console.error(`[apply-openclaw-patches] Not an openclaw project: ${openclawSrc}`);
+  process.exit(1);
+}
+
+if (!fs.existsSync(patchesDir)) {
+  console.log(`[apply-openclaw-patches] No patches directory for ${openclawVersion}, nothing to do.`);
+  process.exit(0);
+}
+
+const patchFiles = fs.readdirSync(patchesDir)
+  .filter(f => f.endsWith('.patch'))
+  .sort();
+
+if (patchFiles.length === 0) {
+  console.log(`[apply-openclaw-patches] No patches found for ${openclawVersion}, nothing to do.`);
+  process.exit(0);
+}
+
+console.log(`[apply-openclaw-patches] Applying patches for openclaw ${openclawVersion} (${patchFiles.length} file(s))`);
+
+const legacyStrongPatchValidators = {
+  'openclaw-terminate-run-on-critical-tool-loop.patch': [
+    {
+      file: 'packages/agent-core/src/agent.ts',
+      snippets: [
+        'ShouldStopAfterTurnContext',
+        'this.shouldStopAfterTurn = options.shouldStopAfterTurn',
+        'shouldStopAfterTurn: this.shouldStopAfterTurn',
+      ],
+    },
+    {
+      file: 'src/agents/agent-tools.before-tool-call.ts',
+      snippets: [
+        // zz-openclaw-tool-loop-soft-vetoes.patch rewrites this line to
+        // `params.terminateRun ?? deniedReason === "tool-loop"`; validate the
+        // stable core expression only.
+        'deniedReason === "tool-loop"',
+        '...(terminateRun ? { terminate: true } : {})',
+      ],
+    },
+    {
+      file: 'src/agents/sessions/sdk.ts',
+      snippets: [
+        'shouldStopAfterTurn: (context) => {',
+        'details?.deniedReason === "tool-loop"',
+      ],
+    },
+    {
+      file: 'packages/agent-core/src/agent.critical-tool-loop.test.ts',
+      snippets: [
+        'stops a mixed parallel batch after normal sibling tools finish',
+        'expect(providerTurns).toBe(1)',
+        'expect(shouldStopCalls).toBe(1)',
+      ],
+    },
+    {
+      file: 'src/agents/agent-tools.before-tool-call.blocked-result.test.ts',
+      snippets: [
+        // Test name comes from zz-openclaw-tool-loop-soft-vetoes.patch, which
+        // rewrites this file after the terminate patch creates it.
+        'terminates tool-loop vetoes from legacy callers',
+        'keeps %s vetoes non-terminating',
+        'expect(result.terminate).toBe(true)',
+      ],
+    },
+  ],
+  'zz-openclaw-tool-loop-soft-vetoes.patch': [
+    {
+      file: 'src/agents/agent-tools.before-tool-call.ts',
+      snippets: [
+        'TOOL_LOOP_VETO_STREAK_TERMINATE_THRESHOLD',
+        'appendLoopWarningToToolResult',
+        'evaluateToolLoopGate',
+      ],
+    },
+    {
+      file: 'src/agents/tool-loop-detection.ts',
+      snippets: [
+        'hardStop: true',
+        'Repeating the same blocked call will end this run.',
+      ],
+    },
+    {
+      file: 'src/agents/sessions/sdk.ts',
+      snippets: [
+        'details.terminateRun === true',
+      ],
+    },
+    {
+      file: 'src/logging/diagnostic-session-state.ts',
+      snippets: [
+        'toolLoopVetoStreaks',
+      ],
+    },
+  ],
+  'openclaw-stop-loop-after-aborted-tool-run.patch': [
+    {
+      file: 'packages/agent-core/src/agent-loop.ts',
+      snippets: [
+        'const stopIfAborted = async (): Promise<boolean> => {',
+        'signal.reason instanceof Error ? signal.reason : new Error("Agent run aborted")',
+        'await emit({ type: "turn_end", message: abortedMessage, toolResults: [] });',
+        'if (await stopIfAborted())',
+      ],
+    },
+    {
+      file: 'packages/agent-core/src/agent-loop.test.ts',
+      snippets: [
+        'does not request another model turn after a tool aborts the run',
+        'does not request another model turn when an async turn hook aborts the run',
+        'expect(streamCalls).toBe(1)',
+      ],
+    },
+  ],
+  'openclaw-kimi-k3-support.patch': [
+    {
+      file: 'src/llm/providers/stream-wrappers/moonshot-thinking.ts',
+      snippets: [
+        'ensureMoonshotToolCallReasoningContent',
+        'export function createMoonshotKimiK3Wrapper',
+        'payload.reasoning_effort = "max"',
+      ],
+    },
+    {
+      file: 'src/config/zod-schema.core.ts',
+      snippets: [
+        'thinkingLevelMap: ThinkingLevelMapSchema',
+      ],
+    },
+    {
+      file: 'src/agents/sessions/model-registry.ts',
+      snippets: [
+        'Type.Literal("video")',
+        'Type.Literal("audio")',
+      ],
+    },
+    {
+      file: 'src/config/zod-schema.models.test.ts',
+      snippets: [
+        'rejects an invalid thinking-level map: $label',
+      ],
+    },
+    {
+      file: 'src/plugin-sdk/provider-stream.test.ts',
+      snippets: [
+        'reapplies the K3 payload contract after an async caller replacement',
+        'expect(callerSawReasoningContent).toBe("")',
+      ],
+    },
+  ],
+  'openclaw-lobsterai-model-compat-api.patch': [
+    {
+      file: 'src/config/types.models.ts',
+      snippets: [
+        'LOBSTERAI_MODEL_COMPAT_API = "lobsterai-model-compat"',
+        'export const MODEL_TRANSPORT_APIS',
+        'api?: ModelTransportApi',
+      ],
+    },
+    {
+      file: 'src/config/zod-schema.core.ts',
+      snippets: [
+        'const ModelTransportApiSchema = z.enum(MODEL_TRANSPORT_APIS)',
+        'api: ModelTransportApiSchema.optional()',
+      ],
+    },
+    {
+      file: 'src/agents/embedded-agent-runner/model.inline-provider.test.ts',
+      snippets: [
+        'keeps a provider API owner out of model transport resolution',
+        'api: "lobsterai-model-compat"',
+      ],
+    },
+    {
+      file: 'src/config/zod-schema.model-api-owner.test.ts',
+      snippets: [
+        'rejects arbitrary provider API owner strings',
+        'rejects recursive model-level compatibility ownership',
+      ],
+    },
+  ],
+  'openclaw-openai-compatible-replay-errors.patch': [
+    {
+      file: 'src/llm/utils/provider-error.ts',
+      snippets: [
+        'export function formatProviderError',
+        'const MAX_ERROR_BODY_LENGTH = 4000',
+      ],
+    },
+    {
+      file: 'src/llm/providers/transform-messages.null-content.test.ts',
+      snippets: [
+        'normalizes null or missing content before provider transforms',
+      ],
+    },
+    {
+      file: 'src/llm/providers/openai-completions.test.ts',
+      snippets: [
+        'surfaces HTTP response body text from OpenAI-compatible errors',
+      ],
+    },
+  ],
+  'openclaw-repeated-tool-call-id.patch': [
+    {
+      file: 'src/agents/session-transcript-repair.ts',
+      snippets: [
+        'type ToolCallOccurrence = {',
+        'function buildToolUseFrames',
+        'Provider ids are opaque and can legitimately repeat',
+      ],
+    },
+    {
+      file: 'src/agents/embedded-agent-runner/replay-history.ts',
+      snippets: [
+        'sanitizeToolCallIds: false',
+        'const pairedToolCalls =',
+      ],
+    },
+    {
+      file: 'src/agents/embedded-agent-runner/run/attempt.tool-call-normalization.test.ts',
+      snippets: [
+        'pairs repeated raw ids before assigning provider-safe occurrence ids',
+        'keeps same-turn repeated calls and results aligned after id rewriting',
+      ],
+    },
+    {
+      file: 'src/agents/transport-message-transform.test.ts',
+      snippets: [
+        "does not reassign a dropped errored turn's repeated-id result to an older turn",
+      ],
+    },
+  ],
+  'openclaw-dashscope-context-cache.patch': [
+    {
+      file: 'src/agents/embedded-agent-runner/prompt-cache-retention.ts',
+      snippets: [
+        'contextCacheProvider === "dashscope"',
+        'contextCacheProvider === "anthropic-compatible"',
+        'contextCacheMode === "explicit"',
+        'explicitContextCacheEligible',
+      ],
+    },
+    {
+      file: 'src/llm/providers/openai-completions.ts',
+      snippets: [
+        'getCompatCacheControl(compat, cacheRetention, options)',
+        'options?.contextCacheProvider === "dashscope"',
+        'options?.contextCacheProvider === "anthropic-compatible"',
+        'options?.contextCacheMode === "explicit"',
+        'isOpenAICompatibleExplicitContextCache(options)',
+        'EXPLICIT_CONTEXT_CACHE_LOG_PREFIX = "********************"',
+        '[ExplicitCachePayload]',
+        'hasCacheControl=',
+        'cache_control: cacheControl',
+        'return { type: "ephemeral", ...(ttl ? { ttl } : {}) };',
+      ],
+    },
+    {
+      file: 'src/agents/embedded-agent-runner/extra-params.ts',
+      snippets: [
+        'contextCacheProvider?: "dashscope" | "anthropic-compatible"',
+        'contextCacheMode?: "explicit"',
+        'resolveExplicitContextCacheStreamParams',
+        'EXPLICIT_CONTEXT_CACHE_LOG_PREFIX = "********************"',
+        '[ExplicitCachePassThrough]',
+        '...explicitContextCacheParams',
+      ],
+    },
+    {
+      file: 'src/agents/openai-transport-stream.ts',
+      snippets: [
+        'contextCacheProvider?: string',
+        'contextCacheMode?: string',
+        'isOpenAICompatibleExplicitContextCache',
+        'applyOpenAICompletionsExplicitContextCache',
+        'EXPLICIT_CONTEXT_CACHE_LOG_PREFIX = "********************"',
+        '[ExplicitCachePayload]',
+        'cache_control: cacheControl',
+      ],
+    },
+  ],
+  'openclaw-user-turn-cache-stability.patch': [
+    {
+      file: 'src/agents/embedded-agent-runner/run/attempt.llm-boundary.ts',
+      snippets: [
+        'canonicalizeTextOnlyUserContent',
+        'stampUserTextWithMessageTimestamp',
+        'currentUserTimestampOverride',
+      ],
+    },
+    {
+      file: 'src/gateway/server-methods/agent-timestamp.ts',
+      snippets: ['export function buildTimestampPrefix'],
+    },
+    {
+      file: 'src/gateway/server-methods/chat.ts',
+      snippets: ['BodyForAgent: messageForAgent'],
+    },
+    {
+      file: 'src/agents/embedded-agent-runner/run/attempt.llm-boundary.cache-stability.test.ts',
+      snippets: ['prompt-cache byte-identity', 'turn1AsCurrent', 'turn1AsHistorical'],
+    },
+  ],
+  'openclaw-live-tool-result-cache-stability.patch': [
+    {
+      file: 'src/agents/embedded-agent-runner/run/attempt.ts',
+      snippets: [
+        'truncateOversizedToolResultsInMessages(\n            activeSession.messages,',
+        'promptToolResultMaxChars,\n            null,',
+        'truncateOversizedToolResultsInMessages(\n                    messages,\n                    contextTokenBudget,\n                    promptToolResultMaxChars,\n                    null,',
+      ],
+      forbiddenSnippets: [
+        'promptToolResultMaxChars * PROMPT_TOOL_RESULT_AGGREGATE_CAP_MULTIPLIER',
+      ],
+    },
+    {
+      file: 'src/agents/embedded-agent-runner/tool-result-truncation.ts',
+      snippets: [
+        'aggregateMaxCharsOverride?: number | null',
+        'aggregateMaxCharsOverride === null',
+        'Number.POSITIVE_INFINITY',
+      ],
+    },
+    {
+      file: 'src/agents/embedded-agent-runner/tool-result-truncation.test.ts',
+      snippets: ['keeps prompt projections byte-stable as history grows'],
+    },
+  ],
+  'zz-openclaw-task-cwd-system-prompt.patch': [
+    {
+      file: 'src/agents/system-prompt.ts',
+      snippets: [
+        'runtimeCwd?: string',
+        'const hasSeparateRuntimeCwd =',
+        '"## Directory Roles"',
+        '`Task working directory: ${sanitizedRuntimeCwd}`',
+        '`Agent workspace: ${sanitizedWorkspaceDir}`',
+        'MEMORY.md, and memory/**',
+        'runtimeCwd: sanitizedRuntimeCwd',
+      ],
+    },
+    {
+      file: 'src/agents/embedded-agent-runner/system-prompt.ts',
+      snippets: ['runtimeCwd?: string', 'runtimeCwd: params.runtimeCwd'],
+    },
+    {
+      file: 'src/agents/embedded-agent-runner/run/attempt.ts',
+      snippets: ['workspaceDir: effectiveWorkspace,\n        runtimeCwd: effectiveCwd,'],
+    },
+    {
+      file: 'src/agents/embedded-agent-runner/compact.ts',
+      snippets: ['workspaceDir: effectiveWorkspace,\n        runtimeCwd: effectiveCwd,'],
+    },
+    {
+      file: 'src/agents/system-prompt.test.ts',
+      snippets: [
+        'separates the task working directory from the persistent agent workspace',
+        'preserves workspace guidance when task cwd is not separate',
+      ],
+    },
+    {
+      file: 'src/agents/embedded-agent-runner/run/attempt.cwd-split.test.ts',
+      snippets: ['expect(promptCall?.runtimeCwd).toBe(taskRepo)'],
+    },
+  ],
+};
+
+const v20260801StrongPatchValidators = {
+  'openclaw-ask-user-direct-only.patch': [
+    {
+      file: 'src/agents/tools/ask-user-tool.ts',
+      snippets: ['catalogMode: "direct-only"'],
+      // That marker also exists in six other tool files (computer / view_image /
+      // structured_output / sessions_yield / heartbeat_respond / system_agent), so
+      // the existence check alone is weak. orderedSnippets pins it inside THIS
+      // factory's return object, between `parameters` and `execute`.
+      orderedSnippets: [
+        'description: describeAskUserTool(),',
+        'parameters: AskUserToolSchema,',
+        'catalogMode: "direct-only",',
+        'execute: async (toolCallId, args, signal) => {',
+      ],
+    },
+  ],
+  'openclaw-ask-user-cancel-ends-turn.patch': [
+    {
+      file: 'src/agents/tools/ask-user-tool.ts',
+      snippets: [
+        'The user dismissed the question without answering',
+        'No answer arrived; proceed with best judgment.',
+      ],
+      // `terminate: true` appears twice in this file (the prompt-delivery-failure
+      // branch has one too), and the dismissal note is worthless unless it sits
+      // INSIDE the cancelled branch: a partial revert that folded the note back
+      // into a shared ternary would restore "proceed with best judgment" for a
+      // dismissed card — exactly the 2026-09-26 regression. orderedSnippets pins
+      // the guard, the note, the terminate marker and the surviving fallback in
+      // that order.
+      orderedSnippets: [
+        'if (status === "cancelled") {',
+        'The user dismissed the question without answering',
+        'terminate: true,',
+        'No answer arrived; proceed with best judgment.',
+      ],
+    },
+    {
+      file: 'src/agents/tools/secrets-tool.ts',
+      snippets: ['The user dismissed the credential request without answering'],
+      // Same contract, same partial-revert risk as ask_user above.
+      orderedSnippets: [
+        'if (status === "cancelled") {',
+        'The user dismissed the credential request without answering',
+        'terminate: true,',
+        'No credential arrived; proceed with best judgment.',
+      ],
+    },
+  ],
+  'openclaw-message-dingtalk-connector-routing-gate.patch': [
+    {
+      file: 'src/agents/tools/message-tool-execution.ts',
+      snippets: ['resolveDingTalkConnectorOutboundDenial({', 'targetChannel: scope.channel,'],
+      // The gate must sit AFTER the account-authorization boundary and BEFORE the
+      // send path widens the account (scope.accountId mutation / broadcast plan),
+      // otherwise a denied DingTalk send could still be authorized first. Pin the
+      // three lines in order so a partial revert that drops just the call site —
+      // leaving the guard module imported but never invoked — fails loudly.
+      orderedSnippets: [
+        'enforceTrustedTurnExplicitAccount({',
+        'decisions.runBoundary(() => {',
+        'resolveDingTalkConnectorOutboundDenial({',
+        'targetChannel: scope.channel,',
+      ],
+    },
+    {
+      // Created by this patch alone, so its presence is itself the applied marker.
+      file: 'src/agents/tools/message-tool-dingtalk-routing-guard.ts',
+      snippets: [
+        'const DINGTALK_OUTBOUND_CHANNELS = new Set(["dingtalk-connector", "dingtalk"]);',
+      ],
+      // Two ways this gate silently stops guarding: the bypass branch gets widened
+      // or removed (gate always fires, or never), and the current-channel exemption
+      // gets inverted (`!isDingTalkOutboundChannel(currentChannelProvider)`), which
+      // would block replies INTO a DingTalk conversation and mute the bot. Pin the
+      // three decisions in order and forbid the inverted form.
+      orderedSnippets: [
+        'if (process.env[BYPASS_ENV] === "1") {',
+        'if (!isDingTalkOutboundChannel(params.targetChannel)) {',
+        'if (isDingTalkOutboundChannel(params.currentChannelProvider)) {',
+      ],
+      forbiddenSnippets: [
+        'if (!isDingTalkOutboundChannel(params.currentChannelProvider)) {',
+      ],
+    },
+  ],
+  'openclaw-inbound-meta-hide-native-ids.patch': [
+    {
+      file: 'src/auto-reply/reply/inbound-meta.ts',
+      snippets: [
+        '渠道原生用户标识（userId / 电话号码）不进模型可见上下文',
+        'shouldIncludeConversationInfo && !isDirect',
+      ],
+      // The patch strips the raw sender id / phone number out of FIVE separate
+      // model-visible spots (`senderIdentity.id`, `senderIdentity.e164`,
+      // `conversationInfo.chat_id` for direct chats, reply-chain `sender_id`,
+      // reply-chain `forwarded_from_id`, and `mentioned_user_ids`). A partial
+      // revert would leak the DingTalk userId again through whichever spot was
+      // left behind, so forbid all five shapes rather than only asserting the
+      // two positive sentinels.
+      forbiddenSnippets: [
+        'mentioned_user_ids: normalizePromptMetadataStringArray(ctx.MentionedUserIds),',
+        'sender_id: normalizePromptMetadataString(entry.senderId),',
+        'forwarded_from_id: normalizePromptMetadataString(entry.forwardedFromId),',
+        'e164: senderE164Digits && senderE164Digits === senderIdDigits ? undefined : senderE164,',
+        'chat_id: shouldIncludeConversationInfo ? normalizeOptionalString(ctx.OriginatingTo) : undefined,',
+      ],
+    },
+  ],
+  // Two fixes converge on one function here: upstream B6 adds the
+  // `malformed_tool_call_arguments` diagnostic the runner consumes to continue a
+  // rejected, unexecuted call (plus the `providerStopReason` it records and
+  // string-literal repair for complete-but-invalid argument buffers); our own
+  // fix rides along inside the same hunk.
+  //
+  // Ours: an absent argument body is a legal no-argument call, not a malformed
+  // one — kimi-k2.5 (through the gateway) returns exactly that shape on the
+  // legacy function_call lane, and treating it as malformed discarded the call
+  // and failed the whole turn. Upstream instead classifies the empty body as
+  // `empty_arguments` and leans on the malformed-call continuation, which does
+  // not converge for that provider: every reprompt returns the same
+  // omitted-`arguments` shape. Normalizing to `{}` executes the call on the
+  // first attempt, so the empty case is handled here and the continuation stays
+  // reserved for genuinely invalid JSON.
+  //
+  // A partial revert that keeps only one half of our fix silently restores the
+  // kimi-k2.5 failure — normalizing without narrowing still rejects the call for
+  // an empty `partialArgs`, and narrowing without normalizing lets the empty
+  // body reach finalizeTerminalToolCallArguments, which throws. Pin all edits in
+  // order.
+  'openclaw-openai-completions-tool-call-repair.patch': [
+    {
+      file: 'packages/ai/src/providers/openai-completions-tool-calls.ts',
+      snippets: [
+        'readMalformedToolCallArgumentsDiagnostics',
+        'MALFORMED_TOOL_CALL_DIAGNOSTIC_TYPE',
+        'providerStopReason?: string;',
+      ],
+      // A bare `rejectToolCalls()` call exists only in the upstream pre-image;
+      // every call in the merged version carries an explicit `details` reason.
+      forbiddenSnippets: ['rejectToolCalls();'],
+      orderedSnippets: [
+        'if (typeof output.errorMessage !== "string" || output.errorMessage.trim().length === 0) {',
+        'call.partialArgs = "{}";',
+        'const missingNameCall = toolCalls.find(',
+        'repairStringLiterals: true',
+      ],
+    },
+  ],
+  'openclaw-ping-pong-critical-threshold.patch': [
+    {
+      file: 'src/agents/tool-loop-detection.ts',
+      snippets: ['export const PING_PONG_CRITICAL_THRESHOLD = 12;'],
+      // `CRITICAL_THRESHOLD` (20) is shared with the polling and generic-repeat
+      // detectors, so the patch must NOT simply lower it — doing so would shorten
+      // unrelated detectors' fuse. The forbidden form is the pre-patch comparison:
+      // it means ping-pong fell back to the generic threshold and the provider
+      // will answer 400 before the loop is broken.
+      orderedSnippets: [
+        'if (pingPong.count >= PING_PONG_CRITICAL_THRESHOLD && pingPong.noProgressEvidence) {',
+      ],
+      forbiddenSnippets: [
+        'if (pingPong.count >= CRITICAL_THRESHOLD && pingPong.noProgressEvidence) {',
+      ],
+    },
+  ],
+  'openclaw-ping-pong-interleaved-alternation.patch': [
+    {
+      file: 'src/agents/tool-loop-ping-pong.ts',
+      snippets: [
+        'export function getPingPongStreak(',
+        'const signatures = [...frequency]',
+        'const better =',
+      ],
+    },
+    {
+      file: 'src/agents/tool-loop-detection.ts',
+      snippets: ['import { getPingPongStreak } from "./tool-loop-ping-pong.js";'],
+      // The patch moves the alternation scan into its own module and replaces the
+      // tail scan with signature filtering. Pin the upstream algorithm's unique
+      // shape as forbidden: if `otherSignature`/`alternatingTailCount` reappear,
+      // the function was merged back (or the move was reverted) and the protected
+      // verification-step case is broken again. The judge line itself stays under
+      // openclaw-ping-pong-critical-threshold.patch and must survive unchanged.
+      forbiddenSnippets: [
+        'let otherSignature: string | undefined;',
+        'Math.max(0, history.length - alternatingTailCount)',
+      ],
+    },
+  ],
+  'openclaw-edit-noop-no-terminate.patch': [
+    {
+      file: 'src/agents/sessions/tools/edit.ts',
+      snippets: [
+        'LobsterAI: deliberately NOT `terminate: true`.',
+        'That is a reason for the MODEL to try another',
+      ],
+      // `terminate: true` on an edit no-op makes the runner read the tool batch as
+      // an intentional end-of-turn and skip its continuation attempt entirely
+      // (see the comments in edit.ts). The patch removes it from TWO branches —
+      // the fuzzy no-op return and the EditNoChangeError catch. A partial revert
+      // (one branch back, the other left alone) would silently keep aborting runs,
+      // so forbid the pattern outright instead of only asserting the sentinels.
+      // Note: `terminate: true,` with a trailing comma is safe as a probe because
+      // the added comments only ever spell it as `` `terminate: true` ``.
+      forbiddenSnippets: ['terminate: true,'],
+    },
+  ],
+  'openclaw-read-binary-guard.patch': [
+    {
+      file: 'src/agents/sessions/tools/read.ts',
+      snippets: [
+        'const isBinaryPayload = buffer.includes(0);',
+        'is not inlined as text. Extract its contents with a command instead of read.',
+      ],
+    },
+  ],
+  'openclaw-tool-call-stringified-json-args.patch': [
+    {
+      file: 'src/agents/tool-search-runtime.ts',
+      snippets: [
+        'function relaxStringifiedJsonArguments(',
+        'One tolerant retry before rejecting: see relaxStringifiedJsonArguments.',
+      ],
+      // A weak model reaching a deferred tool through `tool_call` sends arrays
+      // and objects as JSON strings; schema validation then rejects the call
+      // before it executes, the model retries a few times and gives up, and the
+      // user gets a plain-text question instead of the interactive card. The
+      // patch is invisible when half-applied — the relaxed value is written in
+      // place but the re-validation is dropped, so the same error keeps firing —
+      // hence the second snippet asserts the call site, not just the helper.
+    },
+  ],
+  'openclaw-aborted-tool-loop-breaker.patch': [
+    {
+      file: 'src/agents/embedded-agent-runner/replay-history.ts',
+      snippets: [
+        'MAX_PRESERVED_ABORTED_TOOL_HISTORY_PAIRS = 3',
+        'function sanitizeAbortedToolLoopHistory',
+        'const sanitizedAbortedToolLoops = sanitizeAbortedToolLoopHistory',
+      ],
+    },
+    {
+      file: 'src/agents/tool-loop-detection.ts',
+      snippets: [
+        'ABORTED_TOOL_LOOP_CRITICAL_THRESHOLD = 8',
+        'ABORTED_TOOL_LOOP_TOTAL_THRESHOLD = 20',
+        'if (abortedLoop.total >= ABORTED_TOOL_LOOP_TOTAL_THRESHOLD)',
+      ],
+    },
+    {
+      file: 'src/agents/tool-loop-detection.test.ts',
+      snippets: ['blocks repeated aborted tool results before the generic critical threshold'],
+    },
+  ],
+  'openclaw-active-exec-sessions-runtime-context.patch': [
+    {
+      file: 'src/agents/runtime-facts-prompt.ts',
+      snippets: [
+        'export function buildActiveProcessSessionRuntimeFacts',
+        'export const ACTIVE_EXEC_SESSIONS_HEADER = "Active exec sessions:"',
+      ],
+    },
+    {
+      file: 'src/agents/system-prompt.ts',
+      snippets: [
+        'Before input: process log; log/poll shows waitingForInput/stdinWritable. Lost id: process list.',
+      ],
+      forbiddenSnippets: ['activeProcessSessions', 'buildActiveProcessSessionReferenceLines'],
+    },
+    {
+      file: 'src/agents/embedded-agent-runner/run/attempt-system-prompt-prepare.ts',
+      snippets: ['senderIsOwner: attempt.senderIsOwner,'],
+      forbiddenSnippets: ['listActiveProcessSessionReferences', 'activeProcessSessions'],
+    },
+    {
+      file: 'src/agents/embedded-agent-runner/run/attempt-prompt-build.ts',
+      snippets: [
+        'buildActiveProcessSessionRuntimeFacts({',
+        '!input.capabilityToolNames.has("process")',
+      ],
+    },
+    {
+      file: 'src/agents/embedded-agent-runner/run/attempt-settle.ts',
+      snippets: [
+        'capabilityToolNames: toolSearchRunPlan.capabilityToolNames',
+        'sandboxSessionKey: input.setup.sandboxSessionKey',
+      ],
+    },
+    {
+      file: 'src/agents/embedded-agent-runner/run/attempt-prompt-context.test.ts',
+      snippets: [
+        'carries background process snapshots as hidden runtime context, not system prompt',
+      ],
+    },
+    {
+      file: 'src/agents/embedded-agent-runner/system-prompt.test.ts',
+      snippets: ['keeps process guidance static and never renders background process snapshots'],
+    },
+  ],
+  'openclaw-browser-blocked-hostnames.patch': [
+    {
+      file: 'extensions/browser/src/browser/config.ts',
+      snippets: ['blockedHostnames: normalizeStringList(rawPolicy?.blockedHostnames)'],
+    },
+    {
+      file: 'src/infra/net/ssrf.ts',
+      snippets: [
+        'blockedHostnames?: string[]',
+        'function isHostnameBlockedByPolicy',
+        'Blocked hostname (configured blocklist)',
+      ],
+    },
+    {
+      file: 'src/infra/net/ssrf.pinning.test.ts',
+      snippets: ['blocks configured hostnames before DNS lookup', 'supports wildcard hostname blocklist patterns'],
+    },
+  ],
+  'openclaw-chat-send-cwd-decoupling.patch': [
+    {
+      file: 'packages/gateway-protocol/src/schema/logs-chat.ts',
+      snippets: ['cwd: Type.Optional(Type.String())'],
+    },
+    {
+      file: 'src/gateway/server-methods/chat-send-agent-dispatch.ts',
+      snippets: ['cwd: normalizeOptionalText(p.cwd)'],
+    },
+    {
+      file: 'packages/gateway-protocol/src/index.test.ts',
+      snippets: ['cwd: "/tmp/work"'],
+    },
+  ],
+  'openclaw-chat-send-skill-filter.patch': [
+    {
+      file: 'packages/gateway-protocol/src/schema/logs-chat.ts',
+      snippets: ['skillFilter: Type.Optional(Type.Array(NonEmptyString))'],
+    },
+    {
+      file: 'src/gateway/server-methods/chat-send-request.ts',
+      snippets: ['skillFilter?: string[]'],
+    },
+    {
+      file: 'src/gateway/server-methods/chat-send-agent-dispatch.ts',
+      snippets: ['skillFilter: p.skillFilter'],
+    },
+    {
+      file: 'packages/gateway-protocol/src/schema/logs-chat.test.ts',
+      snippets: ['accepts explicit skill filters while preserving the empty-list semantic'],
+    },
+  ],
+  'openclaw-chat-send-tools-allow.patch': [
+    {
+      file: 'packages/gateway-protocol/src/schema/logs-chat.ts',
+      snippets: ['toolsAllow: Type.Optional(Type.Array(NonEmptyString))'],
+    },
+    {
+      file: 'src/gateway/server-methods/chat-send-request.ts',
+      snippets: ['toolsAllow?: string[]'],
+    },
+    {
+      file: 'src/gateway/server-methods/chat-send-handler.ts',
+      snippets: ['toolsAllow: normalizedRequest.value.p.toolsAllow ?? options?.toolsAllow'],
+    },
+    {
+      file: 'src/agents/embedded-agent-runner/run/attempt-system-prompt-prepare.ts',
+      snippets: ['lobsterai_preserve_selected_skills_prompt'],
+    },
+    {
+      file: 'packages/gateway-protocol/src/schema/logs-chat.test.ts',
+      snippets: ['accepts explicit runtime tool allowlists while preserving the empty-list semantic'],
+    },
+  ],
+  'openclaw-antml-tool-call-sanitizer.patch': [
+    {
+      file: 'src/shared/text/assistant-visible-text.ts',
+      snippets: ['rawTagName.startsWith("antml:")', 'tag.tagName === "invoke"'],
+    },
+    {
+      file: 'src/agents/embedded-agent-helpers.sanitizeuserfacingtext.test.ts',
+      snippets: ['strips Anthropic-namespaced XML function-call wrappers'],
+    },
+  ],
+  'openclaw-apply-patch-noop-no-terminate.patch': [
+    {
+      file: 'src/agents/apply-patch.ts',
+      snippets: ['LobsterAI: deliberately NOT `terminate: true` for no-op patches'],
+      // `terminate: true` on a no-op patch makes the runner read the tool batch as
+      // an intentional end-of-turn and skip its continuation attempt entirely, so
+      // the model never gets to emit a visible reply. The original was a spread —
+      // `...(result.noOp ? { terminate: true } : {})` — so the probe is the
+      // braced form; the added comment only ever spells it as `` `terminate: true` ``.
+      forbiddenSnippets: ['{ terminate: true }'],
+    },
+    {
+      file: 'src/agents/apply-patch.test.ts',
+      snippets: ['LobsterAI: deliberately NOT terminal — a no-op patch must not end the turn'],
+    },
+  ],
+  'openclaw-cli-startup-metadata-windows-timeout.patch': [
+    {
+      file: 'scripts/write-cli-startup-metadata.ts',
+      snippets: [
+        'Cold plugin discovery can exceed two minutes when two help renders contend on Windows.',
+        'process.platform === "win32" ? 300_000 : 120_000',
+      ],
+    },
+  ],
+  'openclaw-cron-skip-missed-jobs.patch': [
+    {
+      file: 'src/config/types.cron.ts',
+      snippets: ['skipMissedJobs?: boolean'],
+    },
+    {
+      file: 'src/cron/service/timer-catchup.ts',
+      snippets: [
+        'function fastForwardMissedRecurringJobs',
+        'state.deps.cronConfig?.skipMissedJobs === true',
+      ],
+    },
+    {
+      file: 'src/cron/service/timer.skip-missed-jobs.test.ts',
+      snippets: ['fast-forwards missed recurring jobs instead of replaying them'],
+    },
+  ],
+  'openclaw-im-bound-agent-run-cwd.patch': [
+    {
+      file: 'src/agents/agent-scope-config.ts',
+      snippets: ['export function resolveAgentRunCwd', 'cfg.agents?.defaults?.cwd?.trim()'],
+    },
+    {
+      file: 'src/auto-reply/reply/get-reply.ts',
+      snippets: [
+        'resolveAgentRunCwd(cfg, agentId, optsWithCommandQueueOverride?.cwd) ?? workspaceDir',
+        'cwd: runCwd',
+      ],
+    },
+    {
+      file: 'src/config/zod-schema.agent-runtime.ts',
+      snippets: ['cwd: z.string().optional()'],
+    },
+  ],
+  'openclaw-lancedb-optional-transformers.patch': [
+    {
+      file: 'pnpm-workspace.yaml',
+      snippets: ['"@lancedb/lancedb>@huggingface/transformers": "-"'],
+    },
+    {
+      file: 'pnpm-lock.yaml',
+      snippets: ["'@lancedb/lancedb>@huggingface/transformers': '-'"],
+      forbiddenSnippets: [
+        "'@huggingface/transformers@3.0.2':",
+        'onnxruntime-node@1.19.2:',
+      ],
+    },
+  ],
+  'openclaw-lobsterai-model-compat-api.patch': [
+    {
+      file: 'src/config/types.models.ts',
+      snippets: [
+        'LOBSTERAI_MODEL_COMPAT_API = "lobsterai-model-compat"',
+        'export const MODEL_TRANSPORT_APIS',
+        'export const MODEL_APIS = [...MODEL_TRANSPORT_APIS, LOBSTERAI_MODEL_COMPAT_API]',
+      ],
+    },
+    {
+      file: 'src/agents/embedded-agent-runner/model.inline-provider.ts',
+      snippets: ['function resolveInlineProviderTransport'],
+    },
+    {
+      file: 'src/config/zod-schema.model-api-owner.test.ts',
+      snippets: [
+        'accepts the LobsterAI owner while models keep explicit transports',
+        'rejects compatibility ownership at model level',
+      ],
+    },
+  ],
+  'openclaw-macos-linked-libraries-no-otool.patch': [
+    {
+      file: 'src/media-understanding/local-audio.ts',
+      snippets: [
+        'import { readMachOLinkedLibraryPaths } from "./macho-linked-libraries.js";',
+        'if (platform === "darwin") {',
+        'return linked.length > 0 ? linked.join("\\n") : null;',
+      ],
+      // The pre-image probed macOS with `otool -L`; that ternary is exactly the
+      // shape a partial revert restores, and a revert silently brings the Xcode
+      // Command Line Tools install prompt back on every host that lacks them.
+      forbiddenSnippets: ['? "otool" :'],
+    },
+    {
+      file: 'src/media-understanding/macho-linked-libraries.ts',
+      snippets: [
+        'export async function readMachOLinkedLibraryPaths(',
+        'const MACHO_LC_LOAD_DYLIB = 0x0c;',
+        'const MACHO_MAGIC_FAT = 0xcafebabe;',
+      ],
+    },
+  ],
+  'openclaw-openai-compatible-cache-control.patch': [
+    {
+      file: 'packages/ai/src/transports/openai-completions-params.ts',
+      snippets: [
+        'function resolveAnthropicCacheControl',
+        'compat.cacheControlFormat !== "anthropic"',
+        'function applyAnthropicCacheControl',
+        'preserveSystemPromptCacheBoundary: cacheControl !== undefined',
+      ],
+    },
+    {
+      file: 'packages/ai/src/transports/openai-completions-params.cache-and-compat.test.ts',
+      snippets: ['adds Anthropic cache-control markers for opted-in compatible providers'],
+    },
+  ],
+  'openclaw-plugin-archive-windows-timeout.patch': [
+    {
+      file: 'src/plugins/install-package.ts',
+      snippets: [
+        'Large signed plugin archives can take several minutes to scan and unpack on Windows.',
+        'DEFAULT_PLUGIN_ARCHIVE_TIMEOUT_MS = process.platform === "win32" ? 900_000 : 120_000',
+        'params.timeoutMs ?? DEFAULT_PLUGIN_ARCHIVE_TIMEOUT_MS',
+      ],
+    },
+  ],
+  'openclaw-build-nonascii-dist-artifact-args.patch': [
+    {
+      file: 'scripts/lib/dist-artifact-ownership.mts',
+      snippets: [
+        'const scriptPath = script.startsWith("file:") ? fileURLToPath(script) : script;',
+        'await import(pathToFileURL(scriptPath).href);',
+        'const tsxImport = path.relative(',
+        'path.isAbsolute(tsxImport) ? new URL("../tsx.mjs", import.meta.url).href : `./${tsxImport}`',
+      ],
+      forbiddenSnippets: [
+        'pathToFileURL(path.resolve(script)).href',
+      ],
+    },
+  ],
+  'openclaw-project-memory-negative-probe.patch': [
+    {
+      file: 'src/agents/project-memory-bootstrap.ts',
+      snippets: [
+        'runtime.probeProjectMemoryPresence',
+        'if (presence === "none")',
+        'Any uncertainty preserves the existing',
+      ],
+    },
+    {
+      file: 'extensions/memory-core/src/project-memory-probe.ts',
+      snippets: [
+        'PROJECT_MEMORY_SOURCE_MAX_BYTES',
+        'The bootstrap consumer only admits curated candidates',
+        'return probeProjectMemorySource(path.join(workspaceDir, "MEMORY.md"))',
+      ],
+    },
+    {
+      file: 'src/plugin-sdk/agent-scope-runtime.ts',
+      snippets: ['resolveAgentWorkspaceDir'],
+    },
+    {
+      file: 'extensions/memory-core/src/project-memory-probe.test.ts',
+      snippets: [
+        'proves absence when the canonical source does not exist',
+        'reports possible project memory without duplicating candidate filtering',
+        'fails open when the canonical source cannot be safely inspected',
+      ],
+    },
+    {
+      file: 'src/agents/project-memory-bootstrap.test.ts',
+      snippets: [
+        'skips full manager initialization when the runtime proves project memory is absent',
+        'fails open to the existing manager path when the project-memory probe throws',
+      ],
+    },
+  ],
+  'openclaw-provider-auth-warm-cooperative-exit.patch': [
+    {
+      file: 'src/agents/model-provider-auth.ts',
+      snippets: [
+        'PROVIDER_AUTH_WARM_EXIT_GRACE_MS = 2_000',
+        'const terminateFallback = setTimeout',
+      ],
+    },
+    {
+      file: 'src/agents/model-provider-auth.worker.ts',
+      snippets: ['Avoid an Electron worker-isolate teardown race', 'process.exit(0)'],
+    },
+  ],
+  'openclaw-provider-fetch-transient-retry.patch': [
+    {
+      file: 'src/agents/provider-transport-fetch.ts',
+      snippets: [
+        'TRANSIENT_PROVIDER_FETCH_RETRY_DELAY_MS = 750',
+        'function isTransientProviderFetchTransportError',
+        'function shouldRetryProviderFetch',
+        '[model-fetch] transient transport failure; retrying provider=',
+      ],
+    },
+    {
+      file: 'src/agents/provider-transport-fetch.test.ts',
+      snippets: [
+        'retries a replayable request once after a transient transport failure',
+        'does not retry a transient failure when the body cannot be replayed',
+      ],
+    },
+  ],
+  'openclaw-run-failure-detail.patch': [
+    {
+      file: 'src/auto-reply/reply/agent-runner-failure-reply.ts',
+      snippets: ['text: formatForwardedExternalRunFailureText(normalizedMessage)'],
+      forbiddenSnippets: ['options?.includeDetails\n      ? formatForwardedExternalRunFailureText'],
+    },
+    {
+      file: 'src/auto-reply/reply/agent-runner-failure-reply.test.ts',
+      snippets: ['forwards sanitized failure detail even when verbose details are not requested'],
+    },
+  ],
+  'openclaw-safe-error-metadata.patch': [
+    {
+      file: 'src/agents/embedded-agent-subscribe.handlers.lifecycle.ts',
+      snippets: ['let lifecycleErrorMetadata', '...lifecycleErrorMetadata'],
+    },
+    {
+      file: 'src/gateway/server-chat.ts',
+      snippets: [
+        'const SAFE_CHAT_ERROR_METADATA_KEYS = [',
+        'function extractSafeChatErrorMetadata',
+        'errorMetadata: extractSafeChatErrorMetadata(evt.data)',
+      ],
+    },
+    {
+      file: 'src/agents/embedded-agent-subscribe.handlers.lifecycle.test.ts',
+      snippets: ['providerRuntimeFailureKind: "timeout"', 'providerErrorType: "overloaded_error"'],
+    },
+  ],
+  'openclaw-session-goal-rpc.patch': [
+    {
+      file: 'packages/gateway-protocol/src/schema/sessions-goal.ts',
+      snippets: ['SessionsGoalCompatParamsSchema', 'Type.Literal("blocked")'],
+    },
+    {
+      file: 'src/gateway/server-methods/sessions-goal.ts',
+      snippets: [
+        'async function handleSessionGoalCompat',
+        'method: "sessions.goal"',
+        'createSessionGoal',
+        'updateSessionGoalStatus',
+      ],
+    },
+    {
+      file: 'src/gateway/server-methods/sessions-goal.test.ts',
+      snippets: ['keeps the LobsterAI compatibility RPC as a mutation-only Goal surface'],
+    },
+  ],
+  'openclaw-shell-snapshot-electron-node-env.patch': [
+    {
+      file: 'src/agents/shell-snapshot.ts',
+      snippets: [
+        'const IS_ELECTRON_RUNTIME = Boolean(process.versions.electron)',
+        'function buildEnvCaptureNodeCommand',
+        'ELECTRON_RUN_AS_NODE=1',
+      ],
+    },
+  ],
+  'openclaw-skip-disabled-web-search-discovery.patch': [
+    {
+      file: 'src/secrets/runtime-web-tools.ts',
+      snippets: [
+        'const searchEnabled = search?.enabled !== false',
+        'searchEnabled && hasPluginWebSearchConfig',
+        'searchEnabled && (search || hasPluginWebSearchConfig)',
+      ],
+      forbiddenSnippets: ['if (search || hasPluginWebSearchConfig)'],
+    },
+    {
+      file: 'src/secrets/runtime-fast-path.ts',
+      snippets: [
+        'const searchExplicitlyDisabled = web?.search?.enabled === false',
+        '"search" in webRecord && !searchExplicitlyDisabled',
+      ],
+    },
+    {
+      file: 'src/secrets/runtime-web-tools.test.ts',
+      snippets: ['skips provider discovery when web search is explicitly disabled'],
+    },
+    {
+      file: 'src/secrets/runtime.fast-path.test.ts',
+      snippets: ['uses the fast path when web %s is explicitly disabled'],
+    },
+  ],
+  'openclaw-skip-derive-prompt-segments-deadloop.patch': [
+    {
+      file: 'src/auto-reply/reply/agent-runner-result-complete.ts',
+      snippets: [
+        'Prompt segmentation is trace-only',
+        'const promptSegments = runResult.meta?.promptSegments',
+      ],
+      forbiddenSnippets: ['derivePromptSegments(rawUserText)'],
+    },
+  ],
+  'openclaw-skip-turn-replay-after-model-call.patch': [
+    {
+      file: 'src/auto-reply/reply/agent-runner-error-handler.ts',
+      snippets: [
+        'modelCallStarted: boolean',
+        '!params.overloadRetryState.modelCallStarted',
+      ],
+    },
+    {
+      file: 'src/auto-reply/reply/agent-runner-execution.ts',
+      snippets: [
+        'overloadRetryState.modelCallStarted = true',
+        'modelCallStarted: false',
+      ],
+    },
+    {
+      file: 'src/auto-reply/reply/agent-runner-execution-provider-failures.test.ts',
+      snippets: ['without replaying once the model call started'],
+    },
+  ],
+  'openclaw-subagent-cleanup-finalize-best-effort.patch': [
+    {
+      file: 'src/agents/subagents/registry/subagent-registry-lifecycle-announce-cleanup.ts',
+      snippets: [
+        'const emitCompletionEndedHookBestEffort',
+        'failed to emit subagent ended hook during cleanup',
+        '"announced-cleanup-finalize"',
+      ],
+    },
+    {
+      file: 'src/shared/runtime-import.ts',
+      snippets: ['GATEWAY_BUNDLE_BASENAME = "gateway-bundle.mjs"', './dist/${joined.slice(2)}'],
+    },
+    {
+      file: 'src/agents/subagents/registry/subagent-registry-lifecycle.test.ts',
+      snippets: ['does not reject cleanup after bookkeeping when the ended hook throws'],
+    },
+  ],
+  'openclaw-tool-argument-validation-allowed-properties.patch': [
+    {
+      file: 'packages/llm-core/src/validation.ts',
+      snippets: [
+        'function formatAllowedPropertiesHint(',
+        'error.keyword === "additionalProperties"',
+        '`\\n\\nAllowed properties for this tool: ${names.join(", ")}`',
+      ],
+      // Snippets alone cannot prove the hint reaches the model: the helper could
+      // exist while the throw stays untouched. orderedSnippets pins the call
+      // inside the final throw, after the per-field error list.
+      orderedSnippets: [
+        'const validationErrors = validator.Errors(args);',
+        '${formatAllowedPropertiesHint(tool.parameters, validationErrors)}',
+        'Received arguments:',
+      ],
+    },
+    {
+      file: 'packages/llm-core/src/validation.test.ts',
+      snippets: ['names the declared properties when the model invents a field'],
+    },
+  ],
+  'openclaw-transcript-replay-validation.patch': [
+    {
+      file: 'packages/ai/src/transcript-replay-validation.ts',
+      snippets: [
+        'export function sanitizeReplayMessages(',
+        'export function prepareReplayMessages(',
+        'typeof value === "string" && value.trim().length > 0',
+        'preserveLegacyToolResults',
+        'locations.length < 8',
+        '[transcript-replay] Invalid historical fields omitted:',
+      ],
+    },
+    {
+      file: 'packages/ai/src/transcript-transform.ts',
+      snippets: ['prepareReplayMessages(messages).map(', 'if (block.type !== "toolCall")'],
+    },
+    {
+      file: 'packages/ai/src/internal/shared.ts',
+      snippets: ['export * from "../transcript-replay-validation.js";'],
+    },
+    {
+      file: 'src/agents/transport-message-transform.ts',
+      snippets: [
+        'const validated = prepareReplayMessages(messages,',
+        'preserveLegacyToolResults: allowSyntheticToolResults',
+        'const original = validated[index];',
+      ],
+    },
+  ],
+  'openclaw-view-image-task-cwd.patch': [
+    {
+      file: 'src/agents/openclaw-tools.ts',
+      snippets: ['cwd: options?.cwd'],
+    },
+    {
+      file: 'src/agents/tools/image-tool.ts',
+      snippets: [
+        'const runtimeCwd = options?.cwd?.trim() || options?.workspaceDir',
+        'return resolve(runtimeCwd, normalizedRef)',
+        'containmentRoot: sandboxConfig ? undefined : (options?.fsPolicy?.root ?? runtimeCwd)',
+      ],
+    },
+    {
+      file: 'src/agents/tools/media-tool-shared.ts',
+      snippets: [
+        'containmentRoot?: string',
+        'return containmentRoot ? [containmentRoot] : workspaceDir ? [workspaceDir] : []',
+      ],
+    },
+    {
+      file: 'src/agents/tools/image-tool.test.ts',
+      snippets: ['resolves and authorizes local image paths against the runtime cwd'],
+    },
+  ],
+  'openclaw-windows-file-path-redaction.patch': [
+    {
+      file: 'src/agents/embedded-agent-error-observation.ts',
+      snippets: [
+        'return redactToolPayloadTextWithConfig(text, {',
+      ],
+    },
+    {
+      file: 'src/logging/redact-patterns.ts',
+      snippets: [
+        'export const AWS_SECRET_ACCESS_KEY_VALUE_REDACT_PATTERN',
+      ],
+    },
+    {
+      file: 'src/logging/redact-file-path.ts',
+      snippets: [
+        'export function isAwsSecretFilePathMatch',
+        'const FILE_PATH_CONTEXT_LIMIT = 4096',
+        'const hasFilenameContinuation =',
+        'const PATH_OPENING_DELIMITERS = /[:(<[{]/',
+        'const STRONG_FILE_PATH_ROOT =',
+        'if (start === tokenStart && !STRONG_FILE_PATH_ROOT.test(candidate)) {',
+        'if (isPath(tokenStart, stop))',
+      ],
+    },
+    {
+      file: 'src/logging/redact.ts',
+      snippets: [
+        'const bareAwsSecretPatterns = new WeakSet<RegExp>()',
+        'builtIn && raw === AWS_SECRET_ACCESS_KEY_VALUE_REDACT_PATTERN',
+        'builtInPatternStarts.set(patterns, custom.length)',
+        'builtInPatternStarts.set(patterns, 0)',
+        'isAwsSecretFilePathMatch(',
+        'context?.input ?? ""',
+        'match.index + fullMatch.length - selected.value.length',
+      ],
+    },
+    {
+      file: 'src/logging/redact.test.ts',
+      snippets: ['const windowsPath = "C:/Users/tester/lobsterai/project/chinajoy-ppt/deck.pptx"'],
+    },
+    {
+      file: 'src/logging/redact-file-path.test.ts',
+      snippets: [
+        'keeps custom and registered secret rules authoritative inside paths',
+        'still masks explicitly labeled path-shaped credentials',
+      ],
+    },
+  ],
+  'openclaw-workspace-setup-recovery.patch': [
+    {
+      file: 'src/infra/state-migrations.workspace-setup-recovery.ts',
+      snippets: [
+        'export const WORKSPACE_SETUP_QUARANTINE_DIRNAME = "workspace-setup-quarantine";',
+        'export const WORKSPACE_SETUP_RECOVERY_RESOLUTION = "archived-reappeared-setup";',
+        'export function hasPendingWorkspaceSetupRecovery(',
+        'export async function recoverReappearedWorkspaceSetup(params: {',
+      ],
+    },
+    {
+      file: 'src/infra/state-migrations.workspace-setup-store.ts',
+      snippets: ['export function setupFingerprint(params: {'],
+    },
+    {
+      file: 'src/infra/state-migrations.workspace-setup.ts',
+      snippets: [
+        'hasPendingWorkspaceSetupRecovery(source, params.env)',
+        'assertIdentity: () => assertConfiguredWorkspaceIdentity(params.source)',
+      ],
+    },
+  ],
+  'openclaw-write-noop-no-terminate.patch': [
+    {
+      file: 'src/agents/sessions/tools/write.ts',
+      snippets: [
+        'LobsterAI: deliberately NOT `terminate: true` — same reasoning as the',
+        'the tool loop detector already normalizes built-in write no-ops to',
+      ],
+      // `terminate: true` on a write no-op makes the runner read the tool batch as
+      // an intentional end-of-turn and skip its continuation attempt entirely, so
+      // the model never gets to emit a visible reply (the user sees
+      // 「模型未输出内容」). The patch removes the only such exit in write.ts —
+      // a partial revert would silently bring the aborted turn back, so forbid the
+      // pattern outright. Same probe shape as the edit patch: `terminate: true,`
+      // with the trailing comma, because the added comments only ever spell it as
+      // `` `terminate: true` ``.
+      forbiddenSnippets: ['terminate: true,'],
+    },
+    {
+      file: 'src/agents/sessions/tools/write.test.ts',
+      snippets: ['LobsterAI: deliberately NOT terminal. `terminate: true` makes the runner'],
+    },
+  ],
+  'zz-openclaw-task-cwd-system-prompt.patch': [
+    {
+      file: 'src/agents/system-prompt.ts',
+      snippets: [
+        'runtimeCwd?: string',
+        'const hasSeparateRuntimeCwd =',
+        '"## Directory Roles"',
+        '`Task working directory: ${sanitizedRuntimeCwd}`',
+      ],
+    },
+    {
+      file: 'src/agents/embedded-agent-runner/run/attempt-system-prompt-prepare.ts',
+      snippets: ['runtimeCwd: params.effectiveCwd'],
+    },
+    {
+      file: 'src/agents/embedded-agent-runner/prepared-compaction-runtime.ts',
+      snippets: ['runtimeCwd: effectiveCwd'],
+    },
+    {
+      file: 'src/agents/embedded-agent-runner/run/attempt.cwd-split.test.ts',
+      snippets: ['expect(promptCall?.runtimeCwd).toBe(taskRepo)'],
+    },
+  ],
+  'zz-openclaw-skill-sidecar-metadata.patch': [
+    {
+      file: 'src/skills/loading/frontmatter.ts',
+      snippets: ['resolveSkillManifestMetadataObject'],
+    },
+    {
+      file: 'src/skills/loading/workspace-skill-loader.ts',
+      snippets: [
+        'SKILL_RUNTIME_METADATA_FILE',
+        'openclaw.skill.json',
+        'normalizeOptionalString(path.basename(params.skillDir))',
+      ],
+    },
+    {
+      file: 'src/skills/discovery/agent-filter.ts',
+      snippets: ['baseFilter.includes(skillName) || baseFilter.includes(skillKey)'],
+    },
+    {
+      file: 'skills/1password/openclaw.skill.json',
+      snippets: ['"requires"', '"op"'],
+    },
+  ],
+};
+
+v20260801StrongPatchValidators['zzz-openclaw-plugin-degraded-startup.patch'] = [
+  {
+    file: 'src/commands/doctor-config-preflight-startup.ts',
+    snippets: [
+      'setActiveDegradedPlugins(pluginConvergence.quarantinedPlugins)',
+      'params.startupMigrationWarnings.length > 0',
+      'throwStartupMigrationIdentityChanged()',
+    ],
+    forbiddenSnippets: ['pluginConvergence.blockingDiagnostic'],
+  },
+  {
+    file: 'src/commands/doctor-config-preflight-plugin-verification.ts',
+    snippets: ['failures: convergence.smokeFailures', 'failures: smoke.failures'],
+    forbiddenSnippets: ['blockingDiagnostic', '&& Boolean(failure.installPath)'],
+  },
+  {
+    file: 'src/plugins/discovery-availability.ts',
+    snippets: ['configDisposition: "preserve"', 'errorCode', 'createUnavailablePluginConfigPreserver'],
+  },
+  {
+    file: 'src/config/validation.ts',
+    snippets: ['availability.createUnavailablePluginConfigPreserver'],
+  },
+  {
+    file: 'src/plugins/doctor-compatibility-migration.ts',
+    snippets: ['cloneConfigWithResolutionFacts(params.config)', 'config: params.config, changes: [], warnings: [warning]'],
+  },
+  {
+    file: 'src/flows/plugin-health-availability.ts',
+    snippets: ['error instanceof HealthCheckRegistrationError', 'describePluginAvailabilityFailure'],
+  },
+];
+
+v20260801StrongPatchValidators['openclaw-sqlite-readonly-result-file.patch'] = [
+  {
+    file: 'src/infra/sqlite-readonly-result-file.ts',
+    snippets: [
+      'export const SQLITE_READONLY_RESULT_FILE_ARG = "--openclaw-sqlite-readonly-result-file"',
+      'const MAX_RESULT_BYTES = 64 * 1024',
+      'export function writeSqliteReadOnlyResultFile(',
+      'export function readSqliteReadOnlyWorkerResult(',
+      'flag: "wx"',
+    ],
+  },
+  {
+    file: 'src/infra/sqlite-readonly-location.ts',
+    snippets: [
+      'createSqliteReadOnlyResultFile,',
+      'SQLITE_READONLY_RESULT_FILE_ARG,',
+      'readSqliteReadOnlyWorkerResult(params.resultPath, params.stderr)',
+      'removeTempDirectory(path.dirname(resultPath))',
+    ],
+    forbiddenSnippets: ['JSON.parse(stdout)', 'SQLITE_READONLY_STDERR_TAIL_CHARS = 4_000'],
+  },
+  {
+    file: 'src/infra/sqlite-readonly-location.worker.ts',
+    snippets: [
+      'writeSqliteReadOnlyResultFile(resultPath, { ok: true, location: prepared.location })',
+      'process.argv[5] !== SQLITE_READONLY_RESULT_FILE_ARG',
+    ],
+    forbiddenSnippets: ['process.stdout.write(JSON.stringify'],
+  },
+];
+
+v20260801StrongPatchValidators['openclaw-windows-private-directory-native.patch'] = [
+  {
+    file: 'src/infra/windows-private-directory.ts',
+    snippets: [
+      'const koffi: typeof import("koffi").default = require("koffi");',
+      'export function createPrivateWindowsDirectory(directoryPath: string): void {',
+      'export function createProfileScopedWindowsDirectory(',
+      'export function isWindowsPathInsideUserProfile(',
+    ],
+  },
+  {
+    file: 'src/infra/sqlite-private-directory.ts',
+    snippets: ['import { createPrivateWindowsDirectory } from "./windows-private-directory.js";'],
+    forbiddenSnippets: [
+      'Add-Type -TypeDefinition',
+      'resolveSystemBin("powershell")',
+      'OpenClawPrivateDirectory',
+    ],
+  },
+];
+
+// Windows endpoint security software surfaces a refused CreateProcess as a bare `spawn EPERM`;
+// without the hint the model misreads it as an account-privilege problem and sends users down
+// the wrong path. The tool failure path must carry the actionable guidance.
+v20260801StrongPatchValidators['openclaw-windows-spawn-denied-hint.patch'] = [
+  {
+    file: 'src/agents/agent-tool-definition-adapter.ts',
+    snippets: [
+      'function isWindowsSpawnDeniedError(err: unknown): boolean {',
+      'record.message.includes("spawn EPERM")',
+      'appendWindowsSpawnDeniedHint(message)',
+      'either close the security manager or add NextWork and its install directory',
+    ],
+  },
+];
+
+// Mid-turn precheck stops the attempt with a synthetic assistant error, then
+// truncates the oversized tool results and resumes the SAME run. The lifecycle
+// publisher used to report that internal retry as a terminal `error`, so the
+// desktop sidebar and cron settlement marked a live run as failed while it kept
+// working under the same runId. The marker predicate moves next to the signal it
+// describes so the publisher and the transcript cleanup share one definition.
+v20260801StrongPatchValidators['openclaw-midturn-precheck-no-terminal-error.patch'] = [
+  {
+    file: 'src/agents/embedded-agent-subscribe.handlers.lifecycle.ts',
+    snippets: [
+      'isMidTurnPrecheckAssistantError(lastAssistant)',
+      'suppressed a terminal lifecycle event for a mid-turn precheck retry',
+    ],
+  },
+  {
+    file: 'src/agents/embedded-agent-runner/run/midturn-precheck.ts',
+    snippets: [
+      'export function isMidTurnPrecheckAssistantError(message: AgentMessage | undefined): boolean {',
+      'message.errorMessage === MID_TURN_PRECHECK_ERROR_MESSAGE',
+    ],
+  },
+  {
+    file: 'src/agents/embedded-agent-runner/run/attempt-transcript-helpers.ts',
+    snippets: [
+      'import { isMidTurnPrecheckAssistantError } from "./midturn-precheck.js";',
+      'const removedActiveError = isMidTurnPrecheckAssistantError(messages.at(-1));',
+    ],
+    forbiddenSnippets: [
+      'function isMidTurnPrecheckAssistantError(message: AgentMessage | undefined): boolean {',
+    ],
+  },
+];
+
+v20260801StrongPatchValidators['openclaw-channel-pairing-list-details.patch'] = [
+  {
+    file: 'packages/gateway-protocol/src/schema/channel-pairing.ts',
+    snippets: [
+      'includeCodes: Type.Optional(Type.Boolean()),',
+      'includeAllowFrom: Type.Optional(Type.Boolean()),',
+      'code: Type.Optional(NonEmptyString),',
+      'allowFrom: Type.Optional(Type.Array(Type.String())),',
+    ],
+  },
+];
+
+// Web QR-login must be addressed by channel: the previous implementation picked
+// the first loaded provider via `find()`, so with both QQ and Weixin installed
+// a Weixin scan could stop and query the QQ channel instead.
+v20260801StrongPatchValidators['openclaw-web-login-channel-routing.patch'] = [
+  {
+    file: 'src/gateway/server-methods/web.ts',
+    snippets: [
+      'const listWebLoginProviders = () =>',
+      'channel is required when multiple web login providers are available',
+      'web login provider is not available for channel ${channel}',
+    ],
+    forbiddenSnippets: ['const resolveWebLoginProvider = () =>'],
+  },
+  {
+    file: 'packages/gateway-protocol/src/schema/channels.ts',
+    snippets: ['channel: Type.Optional(NonEmptyString),'],
+  },
+];
+
+// IM-channel sessions could not schedule at all: `commands.ownerAllowFrom`
+// drops wildcards, so a channel sender was never an owner and the owner-only
+// scheduler tool stayed hidden. The fix adds a scoped opt-in (`cron.allowChannelScheduling`)
+// that admits channel senders for scheduling only, never for operator authority.
+// The grant registry also moves onto globalThis so the bundled gateway and the
+// plugin SDK resolve the same single-use grants.
+v20260801StrongPatchValidators['zz-openclaw-channel-scheduling-authority.patch'] = [
+  {
+    file: 'src/gateway/cron-creator-authority-grant.ts',
+    snippets: [
+      'Symbol.for("openclaw.cronCreatorAuthorityGrants")',
+      'revokeCronCreatorAuthorityRunScope(scope);',
+    ],
+    forbiddenSnippets: ['const grantsByToken = new Map<string, CronCreatorAuthorityGrantEntry>();'],
+  },
+  {
+    file: 'src/agents/cron-creator-authority-context.ts',
+    snippets: [
+      'Symbol.for("openclaw.cronSchedulingOnlyAuthorities")',
+      'allowChannelScheduling?: boolean;',
+      'schedulingOnlyAuthorities.has(authority)',
+      'isDeliverableMessageChannel(params.messageProvider)',
+    ],
+  },
+  {
+    file: 'src/agents/embedded-agent-runner/run/attempt-tool-prepare.ts',
+    snippets: ['runWithCronCreatorAuthorityCapabilityResolver({'],
+  },
+  {
+    file: 'src/auto-reply/reply/get-reply-run-execute.ts',
+    snippets: ['allowChannelScheduling: cfg.cron?.allowChannelScheduling,'],
+  },
+  {
+    file: 'src/config/types.cron.ts',
+    snippets: ['allowChannelScheduling?: boolean;'],
+  },
+  {
+    file: 'src/config/zod-schema.root-shape.ts',
+    snippets: ['allowChannelScheduling: z.boolean().optional(),'],
+  },
+  {
+    file: 'src/config/schema.labels.ts',
+    snippets: ['"cron.allowChannelScheduling": "Allow Channel Scheduling",'],
+  },
+];
+
+const strongPatchValidators = openclawVersion === 'v2026.8.1'
+  ? v20260801StrongPatchValidators
+  : legacyStrongPatchValidators;
+
+function collectMissingStrongPatchSnippets(patchFile) {
+  const validators = strongPatchValidators[patchFile];
+  if (!validators) {
+    return [];
+  }
+
+  const missing = [];
+  for (const validator of validators) {
+    const targetPath = path.join(openclawSrc, validator.file);
+    if (!fs.existsSync(targetPath)) {
+      missing.push(`${validator.file}: file not found`);
+      continue;
+    }
+
+    const source = fs.readFileSync(targetPath, 'utf8');
+    for (const snippet of validator.snippets) {
+      if (!source.includes(snippet)) {
+        missing.push(`${validator.file}: missing ${JSON.stringify(snippet)}`);
+      }
+    }
+    for (const snippet of validator.forbiddenSnippets ?? []) {
+      if (source.includes(snippet)) {
+        missing.push(`${validator.file}: contains forbidden ${JSON.stringify(snippet)}`);
+      }
+    }
+    let orderedSearchOffset = 0;
+    for (const snippet of validator.orderedSnippets ?? []) {
+      const index = source.indexOf(snippet, orderedSearchOffset);
+      if (index < 0) {
+        missing.push(`${validator.file}: missing ordered ${JSON.stringify(snippet)}`);
+        break;
+      }
+      orderedSearchOffset = index + snippet.length;
+    }
+  }
+  return missing;
+}
+
+function isStrongPatchApplied(patchFile) {
+  return collectMissingStrongPatchSnippets(patchFile).length === 0;
+}
+
+function assertStrongPatchApplied(patchFile) {
+  const missing = collectMissingStrongPatchSnippets(patchFile);
+  if (missing.length === 0) {
+    return;
+  }
+
+  console.error(`[apply-openclaw-patches] Strong validation failed for ${patchFile}.`);
+  console.error('[apply-openclaw-patches] The patch was not applied to the actual OpenClaw source tree:');
+  for (const item of missing) {
+    console.error(`[apply-openclaw-patches]   - ${item}`);
+  }
+  process.exit(1);
+}
+
+// Reset openclaw source to a clean tag state before applying patches.
+// This removes stale patches left by a different LobsterAI branch that may have
+// applied different patches for the same openclaw version.
+// Vendored trees (no .git) are versioned by this repository itself and must not
+// be reset — git run from a git-less subtree would discover THIS repo and act
+// on it (git clean -fd would delete the vendored files as untracked).
+if (fs.existsSync(path.join(openclawSrc, '.git'))) {
+  try {
+    execFileSync('git', ['reset', 'HEAD', '.'], { cwd: openclawSrc, stdio: 'pipe' });
+    execFileSync('git', ['checkout', '.'], { cwd: openclawSrc, stdio: 'pipe' });
+    execFileSync('git', ['clean', '-fd'], { cwd: openclawSrc, stdio: 'pipe' });
+    console.log('[apply-openclaw-patches] Reset openclaw source to clean state before patching.');
+  } catch (err) {
+    console.warn(`[apply-openclaw-patches] Warning: failed to reset openclaw source: ${err.message}`);
+  }
+} else {
+  console.log('[apply-openclaw-patches] Vendored source tree (no .git) — skipping reset.');
+}
+
+// Keep git apply in "outside a repository" mode: without this, git run from the
+// git-less vendored tree discovers the parent repo and resolves patch paths
+// against the repo root, reporting success while never touching the files.
+const gitApplyEnv = {
+  ...process.env,
+  GIT_CEILING_DIRECTORIES: path.dirname(path.resolve(openclawSrc)),
+};
+
+let applied = 0;
+let skipped = 0;
+
+for (const patchFile of patchFiles) {
+  const originalPatchPath = path.join(patchesDir, patchFile);
+
+  // Normalize line endings: strip \r so that CRLF-checked-out patches don't
+  // cause "corrupt patch" errors on Windows (git apply rejects \r in diffs).
+  const raw = fs.readFileSync(originalPatchPath, 'utf8');
+  const needsNormalize = raw.includes('\r');
+  let patchPath = originalPatchPath;
+  if (needsNormalize) {
+    patchPath = path.join(os.tmpdir(), `lobsterai-patch-${patchFile}`);
+    fs.writeFileSync(patchPath, raw.replace(/\r/g, ''), 'utf8');
+  }
+
+  try {
+    // Check if patch is already applied.
+    //
+    // Strategy:
+    //   1. Try `git apply --check --reverse` — if it succeeds the patch is applied.
+    //   2. Try `git apply --check` (forward) — if it succeeds the patch is NOT applied.
+    //   3. If BOTH fail, the patch is partially/fully applied (e.g. new files already
+    //      exist and modified hunks already match).  Treat as already applied.
+    //
+    // This avoids fragile regex parsing of patch contents and works regardless of
+    // line-ending differences (CRLF vs LF).
+
+    let reverseOk = false;
+    try {
+      execFileSync('git', ['apply', '--check', '--reverse', '--ignore-whitespace', patchPath], {
+        cwd: openclawSrc,
+        stdio: 'pipe',
+        env: gitApplyEnv,
+      });
+      reverseOk = true;
+    } catch {
+      // reverse check failed — patch may or may not be applied
+    }
+
+    if (reverseOk) {
+      console.log(`[apply-openclaw-patches] Already applied: ${patchFile}`);
+      skipped++;
+      continue;
+    }
+
+    // Try forward apply check.
+    let forwardErr = null;
+    try {
+      execFileSync('git', ['apply', '--check', '--ignore-whitespace', patchPath], {
+        cwd: openclawSrc,
+        stdio: 'pipe',
+        env: gitApplyEnv,
+      });
+    } catch (err) {
+      forwardErr = err;
+    }
+
+    if (forwardErr) {
+      // Both reverse and forward checks failed.  This typically means the patch
+      // is already applied but git can't cleanly reverse it (e.g. new files are
+      // untracked, or the working tree has the changes but they aren't committed).
+      const stderr = forwardErr.stderr ? forwardErr.stderr.toString() : '';
+      const alreadyExists = stderr.includes('already exists in working directory');
+      const patchDoesNotApply = stderr.includes('patch does not apply');
+
+      if (alreadyExists || patchDoesNotApply) {
+        if (strongPatchValidators[patchFile] && !isStrongPatchApplied(patchFile)) {
+          console.error(`[apply-openclaw-patches] Patch check was ambiguous for ${patchFile}, but required source sentinels are missing.`);
+          assertStrongPatchApplied(patchFile);
+        }
+        console.log(`[apply-openclaw-patches] Already applied (forward check confirms): ${patchFile}`);
+        skipped++;
+        continue;
+      }
+
+      // Genuinely cannot apply — report error.
+      console.error(`[apply-openclaw-patches] Patch does not apply cleanly: ${patchFile}`);
+      console.error(`[apply-openclaw-patches] This usually means the openclaw version has changed.`);
+      console.error(`[apply-openclaw-patches] Regenerate patches or update to match the new source.`);
+      if (stderr) console.error(stderr);
+      process.exit(1);
+    }
+
+    // Apply the patch.
+    try {
+      execFileSync('git', ['apply', '--ignore-whitespace', patchPath], {
+        cwd: openclawSrc,
+        stdio: 'pipe',
+        env: gitApplyEnv,
+      });
+      console.log(`[apply-openclaw-patches] Applied: ${patchFile}`);
+      applied++;
+    } catch (err) {
+      console.error(`[apply-openclaw-patches] Failed to apply: ${patchFile}`);
+      const stderr = err.stderr ? err.stderr.toString() : '';
+      if (stderr) console.error(stderr);
+      process.exit(1);
+    }
+  } finally {
+    // Clean up temporary normalized patch file.
+    if (needsNormalize && fs.existsSync(patchPath)) {
+      try { fs.unlinkSync(patchPath); } catch {}
+    }
+  }
+}
+
+for (const patchFile of patchFiles) {
+  assertStrongPatchApplied(patchFile);
+}
+
+console.log(`[apply-openclaw-patches] Done. Applied: ${applied}, Skipped (already applied): ${skipped}`);

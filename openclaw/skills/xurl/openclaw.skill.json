@@ -1,0 +1,28 @@
+{
+  "emoji": "🐦",
+  "requires": {
+    "bins": [
+      "xurl"
+    ]
+  },
+  "install": [
+    {
+      "id": "brew",
+      "kind": "brew",
+      "formula": "xdevplatform/tap/xurl",
+      "bins": [
+        "xurl"
+      ],
+      "label": "Install xurl (brew)"
+    },
+    {
+      "id": "npm",
+      "kind": "node",
+      "package": "@xdevplatform/xurl",
+      "bins": [
+        "xurl"
+      ],
+      "label": "Install xurl (npm)"
+    }
+  ]
+}

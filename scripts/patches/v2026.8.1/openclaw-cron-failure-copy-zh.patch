@@ -1,0 +1,885 @@
+diff --git a/src/agents/failover/classify.message-predicates.test.ts b/src/agents/failover/classify.message-predicates.test.ts
+index 5f5bc1ac5..a9da28f53 100644
+--- a/src/agents/failover/classify.message-predicates.test.ts
++++ b/src/agents/failover/classify.message-predicates.test.ts
+@@ -176,6 +176,29 @@ describe("Volcengine Coding Plan subscription errors", () => {
+   });
+ });
+ 
++// LobsterAI patch: our gateway rejects a run up front when the remaining balance
++// cannot cover this turn's pre-deduction. The text carries a bare "403", which
++// the auth predicates match, so without an explicit billing rule the reason
++// resolves to `auth` and the cron failure notice tells the user to
++// re-authenticate instead of topping up.
++describe("Chinese gateway pre-deduction balance rejections", () => {
++  const raw =
++    "403 预扣费额度失败, 用户剩余额度: ¥0.048022, 需要预扣费额度: ¥0.116437 (request id: 202609170642059842062358268d9d6zCr3b1Op)";
++
++  it("classifies the HTTP 403 pre-deduction text as billing", () => {
++    expect(isBillingErrorMessage(raw)).toBe(true);
++  });
++
++  it("resolves the reason as billing rather than auth or rate limit", () => {
++    expect(isRateLimitErrorMessage(raw)).toBe(false);
++    expect(classifyFailoverReason(raw)).toBe("billing");
++  });
++
++  it("classifies generic 额度不足 prose as billing", () => {
++    expect(classifyFailoverReason("额度不足，无法发起请求")).toBe("billing");
++  });
++});
++
+ describe("agent harness provider mismatch (#91710)", () => {
+   it("classifies harness provider rejection as format error", () => {
+     expect(
+diff --git a/src/agents/failover/message-patterns.ts b/src/agents/failover/message-patterns.ts
+index dda3f9ef5..e22816b91 100644
+--- a/src/agents/failover/message-patterns.ts
++++ b/src/agents/failover/message-patterns.ts
+@@ -237,6 +237,15 @@ const ERROR_PATTERNS = {
+     "账户余额不足",
+     "欠费",
+     "账户已欠费",
++    // LobsterAI patch: our gateway rejects a run up front when the remaining
++    // balance cannot cover this turn's pre-deduction (HTTP 403, not 402):
++    //   "403 预扣费额度失败, 用户剩余额度: ¥0.04, 需要预扣费额度: ¥0.11"
++    // Without these the text falls through to the auth lane on its bare "403"
++    // (see the ordering in failover/classify.ts) and the failure notice tells
++    // the user to re-authenticate instead of topping up. Keep ahead of the
++    // rate-limit lane, which also lists 额度不足.
++    "预扣费额度失败",
++    "额度不足",
+     // Volcengine Coding Plan entitlement failure. Official Ark error code:
+     // HTTP 400 + InvalidSubscription means the plan is missing or expired.
+     VOLCENGINE_INVALID_SUBSCRIPTION_RE,
+diff --git a/src/cron/cron-delivery-outcomes.e2e.test.ts b/src/cron/cron-delivery-outcomes.e2e.test.ts
+index 584a9e714..e7f9c0d92 100644
+--- a/src/cron/cron-delivery-outcomes.e2e.test.ts
++++ b/src/cron/cron-delivery-outcomes.e2e.test.ts
+@@ -272,7 +272,7 @@ describe.sequential("cron delivery outcomes", () => {
+                 jobId: job.id,
+                 jobName: "60-second monitor",
+                 message:
+-                  'Automation "60-second monitor" failed 2 times\nLast error: monitor failed',
++                  '定时任务「60-second monitor」已连续失败 2 次\n最近错误：monitor failed',
+               },
+             });
+             expect(await persistedJob(storePath, job.id)).toMatchObject({
+@@ -367,7 +367,7 @@ describe.sequential("cron delivery outcomes", () => {
+               body: {
+                 jobId: job.id,
+                 message:
+-                  'Automation "required completion delivery" delivery failed\nLast error: primary route rejected',
++                  '定时任务「required completion delivery」投递失败\n最近错误：primary route rejected',
+               },
+             });
+             expect(await persistedJob(storePath, job.id)).toMatchObject({
+@@ -485,7 +485,7 @@ describe.sequential("cron delivery outcomes", () => {
+ 
+           await vi.waitFor(() =>
+             expect(enqueueSystemEvent).toHaveBeenCalledWith(
+-              expect.stringContaining('Automation "fallback owner" failed 1 times'),
++              expect.stringContaining('定时任务「fallback owner」已连续失败 1 次'),
+               { agentId: "work", sessionKey, contextKey: `cron:${job.id}:failure-alert` },
+             ),
+           );
+@@ -559,7 +559,7 @@ describe.sequential("cron delivery outcomes", () => {
+                 jobId: job.id,
+                 jobName: "skipped run alert",
+                 message:
+-                  'Automation "skipped run alert" skipped 1 times\nSkip reason: requests-in-flight',
++                  '定时任务「skipped run alert」已连续跳过 1 次\n跳过原因：requests-in-flight',
+               },
+             });
+             expect(await persistedJob(storePath, job.id)).toMatchObject({
+diff --git a/src/cron/failure-notification-text.test.ts b/src/cron/failure-notification-text.test.ts
+index 88fd97835..b514ce5e3 100644
+--- a/src/cron/failure-notification-text.test.ts
++++ b/src/cron/failure-notification-text.test.ts
+@@ -2,32 +2,68 @@ import { describe, expect, it } from "vitest";
+ import { cronFailureDetailLines } from "./failure-notification-text.js";
+ import type { CronTriggerFailureCode } from "./types.js";
+ 
+-const GENERIC_DETAIL = "Check automation history for details.";
++const GENERIC_DETAIL = "请到定时任务运行历史查看详情。";
+ 
+ const SCRIPT_FAILURE_COPY = {
+-  aborted: "was aborted",
+-  invalid_input: "received invalid input",
+-  runtime_unavailable: "runtime is unavailable",
+-  timeout: "timed out",
+-  output_limit_exceeded: "exceeded its output limit",
+-  snapshot_limit_exceeded: "exceeded its state limit",
+-  internal_error: "failed internally",
+-  tool_budget_exceeded: "exceeded its tool budget",
++  aborted: "被中止",
++  invalid_input: "收到无效输入",
++  runtime_unavailable: "运行时不可用",
++  timeout: "超时",
++  output_limit_exceeded: "超出输出上限",
++  snapshot_limit_exceeded: "超出状态上限",
++  internal_error: "内部错误",
++  tool_budget_exceeded: "超出工具调用预算",
+ } satisfies Record<CronTriggerFailureCode, string>;
+ 
+ describe("cronFailureDetailLines", () => {
+-  it.each(["timeout", "rate_limit"] as const)("keeps classified %s failures compact", (reason) => {
++  it.each([
++    ["timeout", "请求超时"],
++    ["rate_limit", "请求频率超限"],
++  ] as const)("keeps classified %s failures compact", (reason, expected) => {
+     expect(cronFailureDetailLines(reason, { kind: "command-exit", exitCode: 7 })).toEqual([
+-      `Cause: ${reason}`,
++      `原因：${expected}`,
+     ]);
+   });
+ 
++  // LobsterAI patch: `billing` renders the app's own balance sentence rather
++  // than a short label. A cron notice goes straight to the chat channel
++  // (DingTalk) and never through the client's classifyErrorKey / i18n chain, so
++  // this line is the only wording the user sees — it has to match the
++  // conversation and the run history verbatim (2026-10-13 user report).
++  describe("billing mirrors the app copy", () => {
++    const PRE_DEDUCTION =
++      "403 预扣费额度失败, 用户剩余额度: ¥0.048022, 需要预扣费额度: ¥0.116437 (request id: 202609170642059842062358268d9d6zCr3b1Op)";
++
++    it("says switch models when the balance covers other runs but not this one", () => {
++      expect(cronFailureDetailLines("billing", undefined, PRE_DEDUCTION)).toEqual([
++        "原因：本轮预计消耗超出当前余额，可改用消耗更低的模型继续，或请企业管理员充值。",
++      ]);
++    });
++
++    it("says top up when the balance itself is empty", () => {
++      // Same upstream wording, opposite advice: a zero balance cannot be fixed
++      // by switching to a cheaper model.
++      const raw = "403 预扣费额度失败, 用户剩余额度: ¥0.000000, 需要预扣费额度: ¥0.116437";
++      expect(cronFailureDetailLines("billing", undefined, raw)).toEqual([
++        "原因：当前余额不足，请企业管理员充值后继续使用",
++      ]);
++    });
++
++    it("says top up when the upstream text is unavailable", () => {
++      // Persisted-reason-only callers (auto-disable, delivery-failure) have no
++      // raw error; the conservative advice matches the client's own fallback.
++      expect(cronFailureDetailLines("billing")).toEqual([
++        "原因：当前余额不足，请企业管理员充值后继续使用",
++      ]);
++    });
++  });
++
+   it.each([
+-    [{ kind: "command-exit", exitCode: 7 } as const, "Cause: command exited with code 7"],
+-    [{ kind: "command-timeout", mode: "wall-clock" } as const, "Cause: command timed out"],
++    [{ kind: "command-exit", exitCode: 7 } as const, "原因：命令以退出码 7 结束"],
++    [{ kind: "command-timeout", mode: "wall-clock" } as const, "原因：命令执行超时"],
+     [
+       { kind: "command-timeout", mode: "no-output" } as const,
+-      "Cause: command stopped after producing no output",
++      "原因：命令未产生任何输出即停止",
+     ],
+   ])("renders closed command detail %#", (detail, expected) => {
+     expect(cronFailureDetailLines(undefined, detail)).toEqual([expected]);
+@@ -38,14 +74,14 @@ describe("cronFailureDetailLines", () => {
+     (code, copy) => {
+       expect(
+         cronFailureDetailLines(undefined, { kind: "script-failure", source: "payload", code }),
+-      ).toEqual([`Cause: automation script ${copy}`]);
++      ).toEqual([`原因：自动化脚本${copy}`]);
+       expect(
+         cronFailureDetailLines(undefined, { kind: "script-failure", source: "trigger", code }),
+-      ).toEqual([`Cause: trigger script ${copy}`]);
++      ).toEqual([`原因：触发脚本${copy}`]);
+     },
+   );
+ 
+   it("uses the generic fallback without a classified or producer-authored fact", () => {
+     expect(cronFailureDetailLines(undefined)).toEqual([GENERIC_DETAIL]);
+   });
+-});
++});
+\ No newline at end of file
+diff --git a/src/cron/failure-notification-text.ts b/src/cron/failure-notification-text.ts
+index f5b878c0f..955dd17b3 100644
+--- a/src/cron/failure-notification-text.ts
++++ b/src/cron/failure-notification-text.ts
+@@ -1,41 +1,144 @@
+ import type { FailoverReason } from "../agents/failover/signal.js";
+ import type { CronFailureNotificationDetail, CronTriggerFailureCode } from "./types.js";
+ 
+-const GENERIC_FAILURE_DETAIL = "Check automation history for details.";
++const GENERIC_FAILURE_DETAIL = "请到定时任务运行历史查看详情。";
++
++// LobsterAI patch: user-facing Chinese labels for the failover reasons that can
++// surface in cron notices. Unknown values pass through verbatim.
++//
++// `billing` is deliberately NOT in this table — it resolves to the app's own
++// balance copy, see formatFailoverReasonText.
++const FAILOVER_REASON_LABELS_ZH: Record<string, string> = {
++  auth: "登录/鉴权失败",
++  auth_permanent: "登录已失效",
++  format: "请求格式错误",
++  rate_limit: "请求频率超限",
++  overloaded: "服务过载",
++  server_error: "服务端错误",
++  timeout: "请求超时",
++  model_not_found: "模型不存在",
++  session_expired: "会话已过期",
++  empty_response: "模型返回为空",
++  no_error_details: "错误详情缺失",
++  unclassified: "未分类错误",
++  unknown: "未知错误",
++};
++
++/**
++ * LobsterAI patch: the two balance refusals, spelled **exactly** as the app's own
++ * copy does.
++ *
++ * Why this copy lives here at all: a cron failure notice goes straight from the
++ * engine to the chat channel (DingTalk) and never passes through the client's
++ * `classifyErrorKey` / i18n chain — so without these the user reads an English
++ * engine string in DingTalk while the very same run reads a Chinese sentence in
++ * the conversation and the run history. 2026-10-13 user report: "im报错信息跟定时
++ * 任务报错信息统一一下".
++ *
++ * ⚠️ These two strings are duplicates of the client's. Keep them in sync with
++ *   src/common/coworkErrorClassify.ts        (the two keys + the amount comparison)
++ *   src/renderer/services/i18n.ts            (coworkErrorInsufficientBalanceForModelCost,
++ *                                             coworkErrorInsufficientBalance)
++ *   src/main/i18n.ts                         (same two entries for the main process)
++ * A wording change over there must be mirrored here, or the two surfaces drift
++ * apart again — which is the exact bug this pair was added to fix.
++ */
++const BALANCE_TOO_LOW_FOR_THIS_RUN =
++  "本轮预计消耗超出当前余额，可改用消耗更低的模型继续，或请企业管理员充值。";
++const BALANCE_TOO_LOW = "当前余额不足，请企业管理员充值后继续使用";
++
++/** See BALANCE_TOO_LOW_FOR_THIS_RUN. Mirrors the client's PREDUCTION_AMOUNTS_RE. */
++const PREDUCTION_AMOUNTS_RE =
++  /预扣费额度失败[\s\S]{0,200}?剩余额度[:：]?\s*[¥￥]?\s*([\d.]+)[\s\S]{0,200}?需要预扣费额度[:：]?\s*[¥￥]?\s*([\d.]+)/;
++
++/**
++ * "Pre-deduction failed, but the account does have money" — the account cannot
++ * cover *this run's* estimated cost, so switching to a cheaper model is the
++ * primary fix and topping up is only the fallback.
++ *
++ * ⚠️ The predicate is the **numeric comparison** (remaining < required), not the
++ * presence of 预扣费 — upstream returns the same wording for a genuinely empty
++ * account. Mirrors isPreDeductionShortOfBalanceError in
++ * src/common/coworkErrorClassify.ts; keep the two in step.
++ */
++export function isPreDeductionShortOfBalanceError(error: string): boolean {
++  const match = PREDUCTION_AMOUNTS_RE.exec(error);
++  if (!match) return false;
++  const remaining = Number.parseFloat(match[1]);
++  const required = Number.parseFloat(match[2]);
++  if (!Number.isFinite(remaining) || !Number.isFinite(required)) return false;
++  // A zero balance cannot be fixed by switching models.
++  return remaining > 0 && remaining < required;
++}
++
++/**
++ * Renders one failover reason for user-facing cron copy; unknown values pass through.
++ *
++ * `billing` renders the app's balance sentence rather than a short label: the
++ * channel notice is the only surface the user sees for a failed run, and it must
++ * say what the conversation says. `rawError` disambiguates the two billing faces
++ * (see isPreDeductionShortOfBalanceError); without it the conservative
++ * "top up" sentence is used, matching the client's own fallback.
++ */
++export function formatFailoverReasonText(reason: string, rawError?: string): string {
++  if (reason === "billing") {
++    return rawError && isPreDeductionShortOfBalanceError(rawError)
++      ? BALANCE_TOO_LOW_FOR_THIS_RUN
++      : BALANCE_TOO_LOW;
++  }
++  return FAILOVER_REASON_LABELS_ZH[reason] ?? reason;
++}
++
++/**
++ * Strips the internal error-class prefix ("FailoverError:", "TypeError:") from a
++ * message before it reaches user-facing cron copy. Alerts route through chat
++ * channels, where the class name is scaffolding rather than information; the raw
++ * text stays untouched in logs.
++ */
++export function stripErrorClassPrefix(message: string): string {
++  return message.replace(/^(?:[A-Za-z][A-Za-z0-9]*Error|Error)\s*:\s*/u, "").trim();
++}
+ 
+ const SCRIPT_FAILURE_COPY = {
+-  aborted: "was aborted",
+-  invalid_input: "received invalid input",
+-  runtime_unavailable: "runtime is unavailable",
+-  timeout: "timed out",
+-  output_limit_exceeded: "exceeded its output limit",
+-  snapshot_limit_exceeded: "exceeded its state limit",
+-  internal_error: "failed internally",
+-  tool_budget_exceeded: "exceeded its tool budget",
++  aborted: "被中止",
++  invalid_input: "收到无效输入",
++  runtime_unavailable: "运行时不可用",
++  timeout: "超时",
++  output_limit_exceeded: "超出输出上限",
++  snapshot_limit_exceeded: "超出状态上限",
++  internal_error: "内部错误",
++  tool_budget_exceeded: "超出工具调用预算",
+ } satisfies Record<CronTriggerFailureCode, string>;
+ 
+-/** Renders only classified reasons or closed producer-authored failure facts. */
++/**
++ * Renders only classified reasons or closed producer-authored failure facts.
++ *
++ * `rawError` is the producer's own error text; it is only consulted to tell the
++ * two `billing` faces apart (see formatFailoverReasonText). Optional so callers
++ * that only persisted the reason still render the conservative sentence.
++ */
+ export function cronFailureDetailLines(
+   errorReason: FailoverReason | undefined,
+   failureNotificationDetail?: CronFailureNotificationDetail,
++  rawError?: string,
+ ): string[] {
+   if (errorReason) {
+-    return [`Cause: ${errorReason}`];
++    return [`原因：${formatFailoverReasonText(errorReason, rawError)}`];
+   }
+   if (!failureNotificationDetail) {
+     return [GENERIC_FAILURE_DETAIL];
+   }
+   if (failureNotificationDetail.kind === "command-exit") {
+-    return [`Cause: command exited with code ${failureNotificationDetail.exitCode}`];
++    return [`原因：命令以退出码 ${failureNotificationDetail.exitCode} 结束`];
+   }
+   if (failureNotificationDetail.kind === "command-timeout") {
+     return [
+       failureNotificationDetail.mode === "wall-clock"
+-        ? "Cause: command timed out"
+-        : "Cause: command stopped after producing no output",
++        ? "原因：命令执行超时"
++        : "原因：命令未产生任何输出即停止",
+     ];
+   }
+   const label =
+-    failureNotificationDetail.source === "payload" ? "automation script" : "trigger script";
+-  return [`Cause: ${label} ${SCRIPT_FAILURE_COPY[failureNotificationDetail.code]}`];
+-}
++    failureNotificationDetail.source === "payload" ? "自动化脚本" : "触发脚本";
++  return [`原因：${label}${SCRIPT_FAILURE_COPY[failureNotificationDetail.code]}`];
++}
+\ No newline at end of file
+diff --git a/src/cron/service.failure-alert-notifications.test.ts b/src/cron/service.failure-alert-notifications.test.ts
+index b9ea087fd..15ee47469 100644
+--- a/src/cron/service.failure-alert-notifications.test.ts
++++ b/src/cron/service.failure-alert-notifications.test.ts
+@@ -175,7 +175,7 @@ describe("CronService failure notification delivery", () => {
+             reason: "wake",
+           }),
+         );
+-        expect(observed[0]?.prompt).toContain('Automation "Important report" failed 1 times');
++        expect(observed[0]?.prompt).toContain('定时任务「Important report」已连续失败 1 次');
+         expect(observed[0]?.prompt).toContain("Please relay this reminder to the user");
+         expect(observed[0]?.deliveryContext).toEqual(
+           testCase.carriesOrigin ? deliveryContext : undefined,
+diff --git a/src/cron/service.failure-alert-silent-reply.test.ts b/src/cron/service.failure-alert-silent-reply.test.ts
+index 0390e5d9e..ca8705c97 100644
+--- a/src/cron/service.failure-alert-silent-reply.test.ts
++++ b/src/cron/service.failure-alert-silent-reply.test.ts
+@@ -92,7 +92,7 @@ describe.sequential("CronService silent failure alerts", () => {
+           expect(persisted?.state.lastFailureAlertAtMs).toBeDefined();
+           expect(sendCronFailureAlert).toHaveBeenCalledOnce();
+           expect(sendCronFailureAlert.mock.calls[0]?.[0].payload.text).toContain(
+-            'Automation "mount check" failed 1 times',
++            '定时任务「mount check」已连续失败 1 次',
+           );
+         } finally {
+           cron.stop();
+diff --git a/src/cron/service.failure-alert.test.ts b/src/cron/service.failure-alert.test.ts
+index c32f98a54..59c0ca4a3 100644
+--- a/src/cron/service.failure-alert.test.ts
++++ b/src/cron/service.failure-alert.test.ts
+@@ -224,7 +224,7 @@ describe("CronService failure alerts", () => {
+         await cron.run(job.id, "force");
+ 
+         expect(enqueueSystemEvent).toHaveBeenCalledWith(
+-          expect.stringContaining('Automation "work-owned failure" failed 1 times'),
++          expect.stringContaining('定时任务「work-owned failure」已连续失败 1 次'),
+           { agentId: "work", sessionKey, contextKey: `cron:${job.id}:failure-alert` },
+         );
+         expect(requestHeartbeat).toHaveBeenCalledWith({
+@@ -319,7 +319,7 @@ describe("CronService failure alerts", () => {
+           to: "19098680",
+         });
+         expect((firstAlert.job as { id?: string } | undefined)?.id).toBe(job.id);
+-        expectAlertTextContaining(sendCronFailureAlert, 'Automation "daily report" failed 2 times');
++        expectAlertTextContaining(sendCronFailureAlert, '定时任务「daily report」已连续失败 2 次');
+ 
+         await cron.run(job.id, "force");
+         expect(sendCronFailureAlert).toHaveBeenCalledTimes(1);
+@@ -327,7 +327,7 @@ describe("CronService failure alerts", () => {
+         vi.advanceTimersByTime(60_000);
+         await cron.run(job.id, "force");
+         expect(sendCronFailureAlert).toHaveBeenCalledTimes(2);
+-        expectAlertTextContaining(sendCronFailureAlert, 'Automation "daily report" failed 4 times');
++        expectAlertTextContaining(sendCronFailureAlert, '定时任务「daily report」已连续失败 4 次');
+       },
+     );
+   });
+@@ -410,7 +410,7 @@ describe("CronService failure alerts", () => {
+         });
+         expectAlertTextContaining(
+           sendCronFailureAlert,
+-          'Automation "updated skipped alert job" skipped 1 times',
++          '定时任务「updated skipped alert job」已连续跳过 1 次',
+         );
+       },
+     );
+@@ -667,7 +667,7 @@ describe("CronService failure alerts", () => {
+       expectAlertFields(sendCronFailureAlert, expected);
+       expectAlertTextContaining(
+         sendCronFailureAlert,
+-        'Automation "globally routed failure alert" failed 1 times',
++        '定时任务「globally routed failure alert」已连续失败 1 次',
+       );
+     });
+   });
+@@ -745,7 +745,7 @@ describe("CronService failure alerts", () => {
+         });
+         expectAlertTextContaining(
+           sendCronFailureAlert,
+-          'Automation "explicit job alert with a failure destination" failed 1 times',
++          '定时任务「explicit job alert with a failure destination」已连续失败 1 次',
+         );
+       },
+     );
+@@ -782,7 +782,7 @@ describe("CronService failure alerts", () => {
+         });
+         expectAlertTextContaining(
+           sendCronFailureAlert,
+-          'Automation "skipped job with a failure destination" skipped 1 times',
++          '定时任务「skipped job with a failure destination」已连续跳过 1 次',
+         );
+       },
+     );
+@@ -820,8 +820,8 @@ describe("CronService failure alerts", () => {
+           throw new Error("expected failure alert text");
+         }
+         expect(alertText).toBe(
+-          'Automation "gateway restart" skipped 2 times\n' +
+-            "Check automation history for details.",
++          '定时任务「gateway restart」已连续跳过 2 次\n' +
++            "请到定时任务运行历史查看详情。",
+         );
+ 
+         const skippedJob = cron.getJob(job.id);
+@@ -846,7 +846,9 @@ describe("CronService failure alerts", () => {
+         await cron.run(job.id, "force");
+         expect(sendCronFailureAlert).toHaveBeenCalledTimes(1);
+         const alertText = alertCallArg(sendCronFailureAlert).text;
+-        expect(alertText).toBe('Automation "timeout cause alert" failed 1 times\nCause: timeout');
++        expect(alertText).toBe(
++          '定时任务「timeout cause alert」已连续失败 1 次\n原因：请求超时',
++        );
+       },
+     );
+   });
+@@ -871,7 +873,7 @@ describe("CronService failure alerts", () => {
+         await cron.run(job.id, "force");
+ 
+         const alert = alertCallArg(sendCronFailureAlert);
+-        expect(alert.text).toContain("Cause: auth_permanent");
++        expect(alert.text).toContain("原因：登录已失效");
+         expect(alert.text).toContain("/login codex");
+         expect(alert.presentation).toEqual({
+           blocks: [
+@@ -914,7 +916,7 @@ describe("CronService failure alerts", () => {
+     {
+       name: "command exit",
+       detail: { kind: "command-exit" as const, exitCode: 23 },
+-      expected: "Cause: command exited with code 23",
++      expected: "原因：命令以退出码 23 结束",
+     },
+     {
+       name: "script failure",
+@@ -923,7 +925,7 @@ describe("CronService failure alerts", () => {
+         source: "payload" as const,
+         code: "tool_budget_exceeded" as const,
+       },
+-      expected: "Cause: automation script exceeded its tool budget",
++      expected: "原因：自动化脚本超出工具调用预算",
+     },
+   ])("renders a closed $name fact in threshold alerts", async ({ detail, expected }) => {
+     await withFailureAlertCron(
+@@ -945,7 +947,7 @@ describe("CronService failure alerts", () => {
+         await cron.run(job.id, "force");
+         expect(sendCronFailureAlert).toHaveBeenCalledTimes(1);
+         expect(alertCallArg(sendCronFailureAlert).text).toBe(
+-          `Automation "closed detail alert" failed 1 times\n${expected}`,
++          `定时任务「closed detail alert」已连续失败 1 次\n${expected}`,
+         );
+       },
+     );
+@@ -971,8 +973,8 @@ describe("CronService failure alerts", () => {
+         expect(sendCronFailureAlert).toHaveBeenCalledTimes(1);
+         const alertText = alertCallArg(sendCronFailureAlert).text;
+         expect(alertText).toBe(
+-          'Automation "permanent failure" failed 1 times\n' +
+-            "Check automation history for details.",
++          '定时任务「permanent failure」已连续失败 1 次\n' +
++            "请到定时任务运行历史查看详情。",
+         );
+       },
+     );
+diff --git a/src/cron/service.stream-trigger.test.ts b/src/cron/service.stream-trigger.test.ts
+index feac0d402..eb142bb48 100644
+--- a/src/cron/service.stream-trigger.test.ts
++++ b/src/cron/service.stream-trigger.test.ts
+@@ -247,8 +247,8 @@ describe("cron stream trigger composition", () => {
+       expect(alert?.to).toBe("19098680");
+       expect(alert?.payload).toEqual({
+         text:
+-          'Automation "failing stream payload" failed 1 times\n' +
+-          "Check automation history for details.",
++          '定时任务「failing stream payload」已连续失败 1 次\n' +
++          "请到定时任务运行历史查看详情。",
+       });
+       expect(alert?.job.state.lastError).toBe("boom");
+     } finally {
+diff --git a/src/cron/service.stream-validation.test.ts b/src/cron/service.stream-validation.test.ts
+index 110483d38..ae8899c9f 100644
+--- a/src/cron/service.stream-validation.test.ts
++++ b/src/cron/service.stream-validation.test.ts
+@@ -208,7 +208,7 @@ describe("cron stream schedule validation", () => {
+         streamRestartExhausted: true,
+       });
+       expect(enqueueSystemEvent).toHaveBeenCalledWith(
+-        'Automation "stream" failed 5 times\nCheck automation history for details.',
++        '定时任务「stream」已连续失败 5 次\n请到定时任务运行历史查看详情。',
+         expect.any(Object),
+       );
+       expect(historyAtAlert).toEqual([
+diff --git a/src/cron/service/auto-disable.ts b/src/cron/service/auto-disable.ts
+index 783a5d3b7..856cb5be7 100644
+--- a/src/cron/service/auto-disable.ts
++++ b/src/cron/service/auto-disable.ts
+@@ -14,7 +14,7 @@ type CronAutoDisableReason = NonNullable<CronJobState["autoDisabled"]>["reason"]
+ const MAX_CONSECUTIVE_RUN_FAILURES = 10;
+ 
+ function autoDisableReasonLabel(reason: CronAutoDisableReason): string {
+-  return reason === "consecutive-failures" ? "run failures" : "schedule errors";
++  return reason === "consecutive-failures" ? "运行失败" : "调度错误";
+ }
+ 
+ /** Records one canonical auto-disable fact and queues its owning-agent notification. */
+@@ -47,9 +47,9 @@ export function autoDisableCronJob(params: {
+   const errorReason =
+     params.reason === "consecutive-failures" ? job.state.lastErrorReason : undefined;
+   const text = [
+-    `⚠️ Automation "${name}" was auto-disabled after ${params.consecutiveErrors} consecutive ${autoDisableReasonLabel(params.reason)}.`,
++    `⚠️ 定时任务「${name}」已连续 ${params.consecutiveErrors} 次${autoDisableReasonLabel(params.reason)}，已自动停用。`,
+     ...cronFailureDetailLines(errorReason),
+-    `Fix the underlying cause, then run \`openclaw automations enable ${job.id}\` to re-enable it.`,
++    `修复后运行 \`openclaw automations enable ${job.id}\` 可重新启用。`,
+   ].join("\n");
+   const notify = () => enqueueCronNotification(state, job, text, "auto-disabled");
+ 
+diff --git a/src/cron/service/failure-alerts.account-routing.test.ts b/src/cron/service/failure-alerts.account-routing.test.ts
+index f9015cd2d..ac50b1441 100644
+--- a/src/cron/service/failure-alerts.account-routing.test.ts
++++ b/src/cron/service/failure-alerts.account-routing.test.ts
+@@ -443,7 +443,7 @@ describe("cron failure alert account routing", () => {
+         startedAt: 1_000,
+         endedAt: 2_000,
+       },
+-      expectedText: 'Automation "Topic-routed job" delivery failed',
++      expectedText: '定时任务「Topic-routed job」投递失败',
+       expectAlert: true,
+     },
+     {
+@@ -454,7 +454,7 @@ describe("cron failure alert account routing", () => {
+         startedAt: 1_000,
+         endedAt: 2_000,
+       },
+-      expectedText: 'Automation "Topic-routed job" failed 1 times',
++      expectedText: '定时任务「Topic-routed job」已连续失败 1 次',
+       expectAlert: true,
+     },
+     {
+@@ -528,7 +528,7 @@ describe("cron failure alert account routing", () => {
+         threadId: undefined,
+         inheritSessionThread: false,
+         payload: expect.objectContaining({
+-          text: `${expectedText}\nCheck automation history for details.`,
++          text: `${expectedText}\n请到定时任务运行历史查看详情。`,
+         }),
+       }),
+     );
+@@ -598,7 +598,7 @@ describe("cron failure alert account routing", () => {
+       expect(sendCronFailureAlert).toHaveBeenCalledWith(
+         expect.objectContaining({
+           payload: {
+-            text: 'Automation "Recorded delivery" delivery failed\nLast error: recorded transport failure',
++            text: '定时任务「Recorded delivery」投递失败\n最近错误：recorded transport failure',
+           },
+         }),
+       );
+diff --git a/src/cron/service/failure-alerts.ts b/src/cron/service/failure-alerts.ts
+index e750934f9..ede95934e 100644
+--- a/src/cron/service/failure-alerts.ts
++++ b/src/cron/service/failure-alerts.ts
+@@ -12,7 +12,11 @@ import { normalizeAnyChannelId } from "../../channels/registry-normalize.js";
+ import { resolveTargetPrefixedChannel } from "../../infra/outbound/channel-target-prefix.js";
+ import { normalizeTargetForProvider } from "../../infra/outbound/target-normalization.js";
+ import { resolveCronDeliveryPlan, resolveFailureDestination } from "../delivery-plan.js";
+-import { cronFailureDetailLines } from "../failure-notification-text.js";
++import {
++  cronFailureDetailLines,
++  formatFailoverReasonText,
++  stripErrorClassPrefix,
++} from "../failure-notification-text.js";
+ import type {
+   CronFailureNotificationDelivery,
+   CronFailureNotificationDetail,
+@@ -251,17 +255,20 @@ function emitFailureAlert(
+   const errorReason = params.status === "error" ? params.errorReason : undefined;
+   // Keep alert bodies compact because they may route through chat channels
+   // with notification previews and provider-specific message limits.
+-  const statusVerb = params.status === "skipped" ? "skipped" : "failed";
+-  const detailLabel = params.status === "skipped" ? "Skip reason" : "Last error";
++  const statusLabel = params.status === "skipped" ? "已连续跳过" : "已连续失败";
++  const detailLabel = params.status === "skipped" ? "跳过原因" : "最近错误";
+   const detailLines =
+     params.route.mode === "webhook"
+       ? [
+-          ...(errorReason ? [`Cause: ${errorReason}`] : []),
+-          `${detailLabel}: ${truncateUtf16Safe(params.error?.trim() || "unknown reason", 200)}`,
++          ...(errorReason ? [`原因：${formatFailoverReasonText(errorReason, params.error)}`] : []),
++          `${detailLabel}：${truncateUtf16Safe(
++            stripErrorClassPrefix(params.error?.trim() || "unknown reason") || "unknown reason",
++            200,
++          )}`,
+         ]
+-      : cronFailureDetailLines(errorReason, params.failureNotificationDetail);
++      : cronFailureDetailLines(errorReason, params.failureNotificationDetail, params.error);
+   const text = [
+-    `Automation "${safeJobName}" ${statusVerb} ${params.consecutiveErrors} times`,
++    `定时任务「${safeJobName}」${statusLabel} ${params.consecutiveErrors} 次`,
+     ...detailLines,
+   ].join("\n");
+   const oauthRefreshFailure = params.error ? classifyOAuthRefreshFailure(params.error) : null;
+@@ -403,11 +410,15 @@ export function finalizeCronFailureNotifications(
+     const detailLines =
+       route.mode === "webhook"
+         ? [
+-            `Last error: ${truncateUtf16Safe(job.state.lastDeliveryError?.trim() || "unknown reason", 200)}`,
++            `最近错误：${truncateUtf16Safe(
++              stripErrorClassPrefix(job.state.lastDeliveryError?.trim() || "unknown reason") ||
++                "unknown reason",
++              200,
++            )}`,
+           ]
+         : cronFailureDetailLines(job.state.lastErrorReason);
+     const payload: ReplyPayload = {
+-      text: [`Automation "${job.name || job.id}" delivery failed`, ...detailLines].join("\n"),
++      text: [`定时任务「${job.name || job.id}」投递失败`, ...detailLines].join("\n"),
+     };
+     const notify = () =>
+       transportFailureAlert(state, {
+diff --git a/src/cron/service/jobs.schedule-error-isolation.test.ts b/src/cron/service/jobs.schedule-error-isolation.test.ts
+index 66e3ce176..a9c80633f 100644
+--- a/src/cron/service/jobs.schedule-error-isolation.test.ts
++++ b/src/cron/service/jobs.schedule-error-isolation.test.ts
+@@ -155,7 +155,7 @@ describe("cron schedule error isolation", () => {
+       expect.objectContaining({ contextKey: "cron:bad-job:auto-disabled" }),
+     );
+     const notification = vi.mocked(state.deps.enqueueSystemEvent).mock.calls[0]?.[0];
+-    expect(notification).toContain("Check automation history for details.");
++    expect(notification).toContain("请到定时任务运行历史查看详情。");
+     expect(notification).not.toContain("invalid configuration format");
+   });
+ 
+diff --git a/src/cron/service/run-recovery.test.ts b/src/cron/service/run-recovery.test.ts
+index 4669f7325..3af46c60b 100644
+--- a/src/cron/service/run-recovery.test.ts
++++ b/src/cron/service/run-recovery.test.ts
+@@ -446,7 +446,7 @@ describe("atomic cron run recovery", () => {
+       expect.objectContaining({
+         runAtMs: startedAtMs,
+         payload: expect.objectContaining({
+-          text: expect.stringContaining("failed 2 times"),
++          text: expect.stringContaining("已连续失败 2 次"),
+         }),
+       }),
+     );
+diff --git a/src/cron/service/startup-run-repair.auto-disable.test.ts b/src/cron/service/startup-run-repair.auto-disable.test.ts
+index b57f1b9be..af4dbb0b0 100644
+--- a/src/cron/service/startup-run-repair.auto-disable.test.ts
++++ b/src/cron/service/startup-run-repair.auto-disable.test.ts
+@@ -84,7 +84,7 @@ describe("startup run repair auto-disable", () => {
+     deferredNotifications[0]?.();
+     expect(enqueueSystemEvent).toHaveBeenCalledOnce();
+     expect(enqueueSystemEvent.mock.calls[0]?.[0]).toContain(
+-      "Check automation history for details.",
++      "请到定时任务运行历史查看详情。",
+     );
+     expect(enqueueSystemEvent.mock.calls[0]?.[0]).not.toContain("timeout");
+     expect(requestHeartbeat).toHaveBeenCalledOnce();
+@@ -207,8 +207,8 @@ describe("startup run repair auto-disable", () => {
+           reason: "wake",
+         }),
+       );
+-      expect(prompts[0]).toContain('Automation "Important report" was auto-disabled');
+-      expect(prompts[0]).toContain("10 consecutive run failures");
++      expect(prompts[0]).toContain('定时任务「Important report」已连续 10 次运行失败');
++      expect(prompts[0]).toContain("10 次运行失败");
+       expect(prompts[0]).toContain("openclaw automations enable restart-auto-disable-notification");
+       expect(prompts[0]).toContain("Please relay this reminder to the user");
+     } finally {
+diff --git a/src/cron/service/timer.batch-finalization.test.ts b/src/cron/service/timer.batch-finalization.test.ts
+index bcba3f67d..6e89fadb2 100644
+--- a/src/cron/service/timer.batch-finalization.test.ts
++++ b/src/cron/service/timer.batch-finalization.test.ts
+@@ -459,8 +459,8 @@ describe("cron batch outcome finalization", () => {
+     );
+     expect(enqueueSystemEvent.mock.calls[0]?.[0]).toContain("Recurring report");
+     expect(enqueueSystemEvent.mock.calls[0]?.[0]).toContain(job.id);
+-    expect(enqueueSystemEvent.mock.calls[0]?.[0]).toContain("10 consecutive run failures");
+-    expect(enqueueSystemEvent.mock.calls[0]?.[0]).toContain("Cause: timeout");
++    expect(enqueueSystemEvent.mock.calls[0]?.[0]).toContain("10 次运行失败");
++    expect(enqueueSystemEvent.mock.calls[0]?.[0]).toContain("原因：请求超时");
+     expect(enqueueSystemEvent.mock.calls[0]?.[0]).not.toContain("/private/agent/work");
+     expect(resolveOriginDeliveryContext).toHaveBeenCalledWith({
+       agentId: "main",
+@@ -539,7 +539,7 @@ describe("cron batch outcome finalization", () => {
+     expect(order).toEqual(["notify", "heartbeat"]);
+     expect(enqueueSystemEvent).toHaveBeenCalledOnce();
+     expect(enqueueSystemEvent.mock.calls[0]?.[0]).toContain(
+-      "Check automation history for details.",
++      "请到定时任务运行历史查看详情。",
+     );
+     expect(enqueueSystemEvent.mock.calls[0]?.[0]).not.toContain(
+       "next run is outside the supported Date range",
+diff --git a/src/cron/service/timer.timeout-watchdog.test.ts b/src/cron/service/timer.timeout-watchdog.test.ts
+index e1a6ff4eb..54b2e22cf 100644
+--- a/src/cron/service/timer.timeout-watchdog.test.ts
++++ b/src/cron/service/timer.timeout-watchdog.test.ts
+@@ -820,8 +820,8 @@ describe("cron service timer regressions", () => {
+         }),
+         payload: {
+           text:
+-            'Automation "before agent reply unhandled regression" failed 1 times\n' +
+-            "Check automation history for details.",
++            '定时任务「before agent reply unhandled regression」已连续失败 1 次\n' +
++            "请到定时任务运行历史查看详情。",
+         },
+         runAtMs: expect.any(Number),
+         channel: "telegram",
+diff --git a/src/gateway/server-cron-notifications.presentation.test.ts b/src/gateway/server-cron-notifications.presentation.test.ts
+index 1b8ec54e8..76ce6fc44 100644
+--- a/src/gateway/server-cron-notifications.presentation.test.ts
++++ b/src/gateway/server-cron-notifications.presentation.test.ts
+@@ -26,7 +26,7 @@ describe("sendGatewayCronFailureAlert presentation", () => {
+     {
+       name: "without a public origin",
+       gateway: undefined,
+-      expectedText: "cron failed\nRun started: 2026-01-15 10:30 EST",
++      expectedText: "cron failed\n开始时间：2026-01-15 10:30 EST",
+     },
+     {
+       name: "with a public origin",
+@@ -35,7 +35,7 @@ describe("sendGatewayCronFailureAlert presentation", () => {
+         controlUi: { basePath: "/control" },
+       },
+       expectedText:
+-        "cron failed\nRun started: 2026-01-15 10:30 EST\nInspect: https://gateway.example/control/automations?job=job-1&run=cron%3Ajob-1%3A1768491000000",
++        "cron failed\n开始时间：2026-01-15 10:30 EST\n查看详情：https://gateway.example/control/automations?job=job-1&run=cron%3Ajob-1%3A1768491000000",
+     },
+   ])(
+     "composes failure alert details $name without dropping presentation",
+diff --git a/src/gateway/server-cron-notifications.ts b/src/gateway/server-cron-notifications.ts
+index d6f511399..119c49e5f 100644
+--- a/src/gateway/server-cron-notifications.ts
++++ b/src/gateway/server-cron-notifications.ts
+@@ -151,7 +151,7 @@ function appendCronRunStarted(
+   const timestamp = formatZonedTimestamp(new Date(runAtMs), {
+     timeZone: resolveUserTimezone(config.agents?.defaults?.userTimezone),
+   });
+-  return timestamp ? `${message}\nRun started: ${timestamp}` : message;
++  return timestamp ? `${message}\n开始时间：${timestamp}` : message;
+ }
+ 
+ function appendCronFailureAlertDetails(
+@@ -165,7 +165,7 @@ function appendCronFailureAlertDetails(
+     jobId,
+     runId: runAtMs ? createCronExecutionId(jobId, runAtMs) : undefined,
+   });
+-  return inspectUrl ? `${withRunStarted}\nInspect: ${inspectUrl}` : withRunStarted;
++  return inspectUrl ? `${withRunStarted}\n查看详情：${inspectUrl}` : withRunStarted;
+ }
+ 
+ function buildCronFinishedWebhookPayload(evt: CronEvent) {
+diff --git a/src/gateway/server-cron.test.ts b/src/gateway/server-cron.test.ts
+index e1a69a871..e147829b9 100644
+--- a/src/gateway/server-cron.test.ts
++++ b/src/gateway/server-cron.test.ts
+@@ -2301,7 +2301,7 @@ describe("buildGatewayCronService", () => {
+       );
+       const announce = requireRecord(announceRequest.payload, "script failure announce");
+       expect(announce.text).toContain(
+-        'Automation "script failure detail" failed 1 times\nCause: automation script failed internally',
++        '定时任务「script failure detail」已连续失败 1 次\n原因：自动化脚本内部错误',
+       );
+       expect(announce.text).not.toContain(rawError);
+ 
+diff --git a/src/gateway/server.cron.test.ts b/src/gateway/server.cron.test.ts
+index 2057620ff..80e9b096c 100644
+--- a/src/gateway/server.cron.test.ts
++++ b/src/gateway/server.cron.test.ts
+@@ -458,7 +458,7 @@ function expectFailureAnnounceCall(params: {
+     const lines = expectDefined(payload.text, "failure reply text").split("\n");
+     expect(lines).toEqual([
+       ...params.message.split("\n"),
+-      expect.stringMatching(/^Run started: \d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})? \S+$/),
++      expect.stringMatching(/^开始时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})? \S+$/),
+     ]);
+   } else {
+     expect(payload).toEqual({ text: params.message });
+@@ -2212,7 +2212,7 @@ describe("gateway server cron", () => {
+       expect(failureDestCall.url).toBe("https://example.invalid/failure-destination");
+       const failureDestBody = failureDestCall.body;
+       expect(failureDestBody.message).toBe(
+-        'Automation "failure destination webhook" failed 1 times\nLast error: unknown reason',
++        '定时任务「failure destination webhook」已连续失败 1 次\n最近错误：unknown reason',
+       );
+ 
+       fetchWithSsrFGuardMock.mockClear();
+@@ -2405,8 +2405,8 @@ describe("gateway server cron", () => {
+         channel: "last",
+         sessionKey: "agent:main:telegram:direct:123:thread:99",
+         message:
+-          'Automation "primary delivery fallback" failed 1 times\n' +
+-          "Check automation history for details.",
++          '定时任务「primary delivery fallback」已连续失败 1 次\n' +
++          "请到定时任务运行历史查看详情。",
+         includeRunStarted: true,
+       });
+     } finally {
+@@ -2467,8 +2467,8 @@ describe("gateway server cron", () => {
+         sessionKey: undefined,
+         inheritSessionThread: false,
+         message:
+-          'Automation "channel fd no mode" failed 1 times\n' +
+-          "Check automation history for details.",
++          '定时任务「channel fd no mode」已连续失败 1 次\n' +
++          "请到定时任务运行历史查看详情。",
+         includeRunStarted: true,
+       });
+       expect(fetchWithSsrFGuardMock).not.toHaveBeenCalled();
+@@ -2523,8 +2523,8 @@ describe("gateway server cron", () => {
+         channel: "last",
+         sessionKey: "agent:avery:feishu:direct:ou_founder",
+         message:
+-          'Automation "session target failure fallback" failed 1 times\n' +
+-          "Check automation history for details.",
++          '定时任务「session target failure fallback」已连续失败 1 次\n' +
++          "请到定时任务运行历史查看详情。",
+         includeRunStarted: true,
+       });
+     } finally {

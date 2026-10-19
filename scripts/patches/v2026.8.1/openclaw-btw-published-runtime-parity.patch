@@ -1,0 +1,80 @@
+diff --git a/src/agents/btw.ts b/src/agents/btw.ts
+index 3c4c66eef..eb592cb3e 100644
+--- a/src/agents/btw.ts
++++ b/src/agents/btw.ts
+@@ -66,9 +66,11 @@ import {
+ import { isOpenAIProvider } from "./openai-routing.js";
+ import {
+   loadPreparedModelRuntimeSnapshot,
++  loadPublishedGatewayReplyDispatchRuntime,
+   preparedModelRuntimeConfigsMatch,
+   type PreparedModelRuntimeSnapshot,
+   type PreparedModelRuntimeStores,
++  type PreparedReplyDispatchRuntime,
+ } from "./prepared-model-runtime.js";
+ import { applyPreparedRuntimeAuthToModel } from "./provider-request-config.js";
+ import {
+@@ -727,11 +729,32 @@ export async function runBtwSideQuestion(
+     config: params.cfg,
+   });
+   const requestedWorkspaceDir = resolveAgentWorkspaceDir(params.cfg, requestedAgentId);
++  // A published configured owner carries the identity and workspace captured when the Gateway
++  // published it, and fallback resolution compares agentDir, inheritedAuthDir, and workspaceDir
++  // strictly. Re-deriving those from the current config can therefore miss the owner, and standalone
++  // activation is refused while the Gateway lifecycle is active, so a side question would fail
++  // permanently while ordinary runs stay healthy through their lease rebind. Borrow the published
++  // generation's identity, and fall back to config only when there is no published generation (for
++  // example a direct embedded caller outside a Gateway lifecycle). The published dispatch runtime
++  // reads the same owner input the key was built from, so these values match exactly.
++  let publishedDispatchRuntime: PreparedReplyDispatchRuntime | undefined;
++  try {
++    publishedDispatchRuntime = await loadPublishedGatewayReplyDispatchRuntime({
++      agentId: requestedAgentId,
++    });
++  } catch {
++    // No published generation to borrow from; the config-derived inputs below are what a caller
++    // outside a Gateway lifecycle resolves against.
++    publishedDispatchRuntime = undefined;
++  }
+   const preparedModelRuntime = await loadPreparedModelRuntimeSnapshot({
+     config: params.cfg,
+     agentId: requestedAgentId,
+-    agentDir: params.agentDir,
+-    workspaceDir: requestedWorkspaceDir,
++    agentDir: publishedDispatchRuntime?.agentDir ?? params.agentDir,
++    workspaceDir: publishedDispatchRuntime?.workspaceDir ?? requestedWorkspaceDir,
++    ...(publishedDispatchRuntime?.inheritedAuthDir
++      ? { inheritedAuthDir: publishedDispatchRuntime.inheritedAuthDir }
++      : {}),
+     // Gateway-published owners are keyed with this flag, so a gateway-hosted
+     // request that omits it can never match one.
+     ...(params.allowGatewaySubagentBinding ? { allowGatewaySubagentBinding: true as const } : {}),
+diff --git a/src/agents/prepared-model-runtime.types.ts b/src/agents/prepared-model-runtime.types.ts
+index 30ea94b16..6d3c65dda 100644
+--- a/src/agents/prepared-model-runtime.types.ts
++++ b/src/agents/prepared-model-runtime.types.ts
+@@ -72,6 +72,8 @@ export type PreparedModelRuntimeSnapshot = Readonly<{
+ export type PreparedReplyDispatchRuntime = Readonly<{
+   agentId: string;
+   agentDir: string;
++  /** Lifecycle input captured with the owner; absent when the owner inherited no legacy auth dir. */
++  inheritedAuthDir?: string;
+   workspaceDir: string;
+   config: OpenClawConfig;
+   modelCatalog: ModelCatalogSnapshot;
+diff --git a/src/agents/prepared-reply-dispatch-runtime.ts b/src/agents/prepared-reply-dispatch-runtime.ts
+index c6022255c..176cfb604 100644
+--- a/src/agents/prepared-reply-dispatch-runtime.ts
++++ b/src/agents/prepared-reply-dispatch-runtime.ts
+@@ -30,6 +30,11 @@ function createReplyDispatchRuntime(
+   return Object.freeze({
+     agentId: owner.agentId,
+     agentDir: owner.agentDir,
++    // Published read-only readers must be able to rebuild the exact owner input; the legacy
++    // inherited auth dir is frozen with the owner and cannot be re-derived from a later config.
++    ...(runtimeOwner.input.inheritedAuthDir
++      ? { inheritedAuthDir: runtimeOwner.input.inheritedAuthDir }
++      : {}),
+     workspaceDir: owner.workspaceDir,
+     config: owner.config,
+     modelCatalog: owner.modelCatalog,

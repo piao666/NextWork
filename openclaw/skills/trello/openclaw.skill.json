@@ -1,0 +1,24 @@
+{
+  "emoji": "📋",
+  "requires": {
+    "bins": [
+      "curl",
+      "jq"
+    ],
+    "env": [
+      "TRELLO_API_KEY",
+      "TRELLO_TOKEN"
+    ]
+  },
+  "install": [
+    {
+      "id": "brew",
+      "kind": "brew",
+      "formula": "jq",
+      "bins": [
+        "jq"
+      ],
+      "label": "Install jq (brew)"
+    }
+  ]
+}

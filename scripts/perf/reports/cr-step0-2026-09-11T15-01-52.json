@@ -1,0 +1,119 @@
+{
+  "ts": "2026-09-11T15-01-52",
+  "port": 47880,
+  "model": "deepseek-v4-flash-0731",
+  "ttftStats": null,
+  "classifyCases": [
+    {
+      "name": "打招呼",
+      "latencyMs": 1155,
+      "ok": true,
+      "parsed": {
+        "complexity": "simple",
+        "category": "chitchat"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们只需要根据当前请求分类。当前请求是\"你好\"，这是打招呼，属于chitchat，复杂度simple。输出JSON。{\"category\":\"chitchat\",\"complexity\":\"simple\"}"
+    },
+    {
+      "name": "简单事实",
+      "latencyMs": 1388,
+      "ok": true,
+      "parsed": {
+        "complexity": "medium",
+        "category": "qa:knowledge"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们只需要对当前请求进行分类。当前请求是\"JavaScript 的闭包是什么？\"这是一个知识问答，关于编程概念。复杂度中等，需要解释概念。category: qa:knowledge, complexity: medium。{\"category\":\"qa:knowledge\",\"complexity\":\"medium\"}"
+    },
+    {
+      "name": "反低估-润色",
+      "latencyMs": 1123,
+      "ok": true,
+      "parsed": {
+        "complexity": "medium",
+        "category": "writing:draft"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们只需要对当前请求分类。这是润色文案，属于writing:draft。复杂度：内容简单，但润色需要组织语言，medium。{\"category\":\"writing:draft\",\"complexity\":\"medium\"}"
+    },
+    {
+      "name": "反低估-翻译",
+      "latencyMs": 1321,
+      "ok": true,
+      "parsed": {
+        "complexity": "medium",
+        "category": "translation"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们需要判断当前请求。历史提问没有给出，所以只按当前请求判。当前请求是“翻译这段技术文档：The gateway serializes requests through a single event loop and applies token-bucket rate limiting per session.”\n\n这是一个翻译请求，内容是技术文档句子。按照规则，翻译不是simple，取决于被处理"
+    },
+    {
+      "name": "代码重构",
+      "latencyMs": 1226,
+      "ok": true,
+      "parsed": null,
+      "complexityOk": false,
+      "categoryOk": null,
+      "raw": "我们需要判断当前请求。当前请求是“帮我重构这段代码，现在耦合太重了，改一处崩三处”。这显然涉及代码重构，属于code相关。category应该是code:generation还是code:debugging？重构代码是修改现有代码以改善结构，不是从零生成，但也不是直接调试错误。然而用户说“耦合太重”，需要重构，这是一个代码修改任务，更接近于code:generation（因为要生成新的代码结构）或"
+    },
+    {
+      "name": "并发排查",
+      "latencyMs": 1449,
+      "ok": true,
+      "parsed": {
+        "complexity": "reasoning",
+        "category": "code:debugging"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们只需要对当前请求进行分类。当前请求是中文提问：“这个 bug 为什么只在并发的时候出现？帮我排查一下思路”\n\n它是关于并发bug的排查思路，属于代码调试（debugging），需要多步排查思路，复杂度为reasoning（需要逐步推理）。category: code:debugging，complexity: reasoning。{\"category\":\"code:debugging\",\"co"
+    },
+    {
+      "name": "写周报",
+      "latencyMs": 1177,
+      "ok": true,
+      "parsed": {
+        "complexity": "medium",
+        "category": "writing:draft"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们根据规则，当前请求是写周报，汇总项目进展。这属于写作任务，但不是简单翻译或总结，而是需要组织多项目进展，可能中等复杂度。category: writing:draft（因为要求写周报）。复杂度：medium，因为需要组织信息但不复杂。输出JSON。{\"category\":\"writing:draft\",\"complexity\":\"medium\"}"
+    },
+    {
+      "name": "方案权衡",
+      "latencyMs": 1667,
+      "ok": true,
+      "parsed": {
+        "complexity": "reasoning",
+        "category": "reasoning:analysis"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们只需要根据当前请求输出分类。当前请求是一个方案选择问题，涉及权衡分析，属于推理/分析。category 应为 reasoning:analysis，复杂度为 reasoning（需要逐步推理/权衡）。{\"category\":\"reasoning:analysis\",\"complexity\":\"reasoning\"}"
+    },
+    {
+      "name": "纯指代（历史延续）",
+      "latencyMs": 1755,
+      "ok": true,
+      "parsed": null,
+      "complexityOk": false,
+      "categoryOk": null,
+      "raw": "我们需要根据指示对当前请求进行分类和复杂度评估。当前请求是“那这个方案呢”。这是一个短指代，指的是历史提问中的某个方案。历史提问是：\n\n1. 我们缓存层想换成分布式缓存\n2. redis 和 memcached 怎么选\n\n当前请求“那这个方案呢”可能指的是某个方案，但历史上并没有明确给出一个方案。可能用户指的是在对话中提到的某个方案？但这里只有两个历史问题，没有具体方案。可能“这个方案”指的是之前"
+    },
+    {
+      "name": "总结上文",
+      "latencyMs": 2031,
+      "ok": true,
+      "parsed": null,
+      "complexityOk": false,
+      "categoryOk": null,
+      "raw": "我们需要判断当前请求：\"总结一下上面聊的内容\"。根据说明，历史提问仅供理解上下文，当前请求是判定对象。当前请求是要求总结上面的对话内容。这是一个总结任务，属于 summary:short（简短总结）还是其他？\"总结一下上面聊的内容\"——这是要求总结聊天内容，可能属于 summary:short。复杂度取决于被总结的内容。但历史提问没有给出具体内容，所以我们只能根据当前请求判断。这种总结请求通常需要"
+    }
+  ]
+}

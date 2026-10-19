@@ -1,0 +1,242 @@
+/**
+ * Step 4 rule layer (0913 review decision ⑤): deterministic classifications
+ * intercept BEFORE the model classifier fires. The model stays the only
+ * judge for the long tail; rules only take messages whose class is
+ * self-evident or recoverable from the routing ledger:
+ *
+ *  - greeting  → chitchat/simple (self-evident; also skips the whole model
+ *    call — the most common trivial message stops paying the 2s+ classify
+ *    latency and the timeout-null lottery)
+ *  - short-anaphora (「继续/那这个呢/改成这个呢」) → inherit the session's
+ *    latest ledger classification. This is the manual's checklist-10 weak
+ *    spot (the model over-deliberates anaphora and lands on the timeout
+ *    tail, §二#7) and the pin-loss case after app restart: in-memory pin is
+ *    gone, but the ledger still holds this session's earlier verdict.
+ *    2026-09-16 tier fallback: when no non-null classification exists but
+ *    the latest row ran strong (null-fallback upgrade), the anaphora
+ *    continues strong — a「继续」must not rerun a long task on flash.
+ *
+ *  2026-09-16 algorithm-team alignment rule ① (skill/plugin/digital-
+ *  employee involvement is ALWAYS complex) originally lived at the engine-
+ *  adapter call site as ruleId 'skill-forced'. 2026-09-17 leader decision
+ *  retired it: the session's skills/agent context now rides the classifier
+ *  prompt as an environment hint (buildSkillContextHint) and the classifier
+ *  judges the current request. The 'skill-forced' ruleId stays in the union
+ *  only so historical ledger rows keep deserializing.
+ *
+ * Precision over recall: a rule hit bypasses the timeout/null safety net,
+ * so patterns are anchored full-matches with hard length gates. Anything
+ * not obviously in-scope falls through to the model. The "known-pit
+ * playbook" rules (值班护士 proposal) extend here later — each entry needs
+ * real incident data from the ledger first, none invented.
+ *
+ * Pure module: no fs, no ledger access. Callers gate the ledger read on
+ * isShortAnaphoraShaped() (cheap regex) so the file read only happens for
+ * anaphora-shaped prompts, never on the generic hot path.
+ */
+import type { DirectComplexity } from './directCoworkClassify';
+
+export type ClassificationRuleId = 'greeting' | 'short-anaphora' | 'short-anaphora-tier' | 'skill-forced';
+
+export type ClassificationRuleHit = {
+  ruleId: ClassificationRuleId;
+  category: string;
+  complexity: DirectComplexity;
+  /** true when the values came from the ledger record (anaphora), false
+   * when self-evident (greeting). */
+  inherited: boolean;
+};
+
+const COMPLEXITIES: readonly DirectComplexity[] = ['simple', 'medium', 'complex', 'reasoning'];
+
+const MAX_ANAPHORA_CHARS = 16;
+const MAX_GREETING_CHARS = 12;
+
+// Trailing punctuation tolerated on both rule families.
+const TAIL = '[\\s。.，,！!？?~～]*';
+// Greetings also tolerate sentence-final particles (谢谢啦/你好呀/在吗哈).
+const GREETING_TAIL = '[\\s。.，,！!？?~～啦呀哟呗哈嗯哦]*';
+
+const GREETING_RE = new RegExp(
+  '^(你好|您好|hi|hello|嗨|哈喽|在吗|在么|谢谢|多谢|辛苦了|收到|好的|好滴|嗯+|哦+|ok|okay)'
+  + GREETING_TAIL
+  + '$',
+  'i',
+);
+
+// "继续" family: explicit continuation commands with nothing else attached.
+const ANAPHORA_CONTINUE_RE = new RegExp(
+  '^(继续|接着(说|来|讲|写|做|跑)?|再来(一次|一遍)|再(问|说|跑|试|发|看)一(次|遍)|go on|go ahead)'
+  + TAIL
+  + '$',
+  'i',
+);
+
+// "那这个呢" family: a pointing word (+ optional noun) turned into a
+// question — references history, no standalone substance.
+const ANAPHORA_POINTING_RE = new RegExp(
+  '^那?(这个|那个|这|那|它|上面(的)?|刚才(的)?|之前(的)?|前(面|一个)?)'
+  + '(方案|问题|思路|做法|代码|bug|报错|需求|文件|答案|结果)?'
+  + '(呢|怎么样|如何|咋样|对吗|行吗|可以吗)?'
+  + TAIL
+  + '$',
+);
+
+// "改成这个" family: re-do/swap commands referencing the current subject.
+const ANAPHORA_CHANGE_RE = new RegExp(
+  '^(改成|换成|换|改|修|删)这?个?(呢|吧|试试|看)?' + TAIL + '$',
+);
+
+// Long-task shape gate for the null fallback (0913 §九): when the classifier
+// returns null (timeout — an absence, not a verdict), a message that LOOKS
+// like a long deliverable task takes the conservative strong tier for the
+// turn. Four PPT sessions (§八) all classified null and ran flash — one died
+// at 58 steps; long-null-flash is the worst combination in the system.
+// Same precision-over-recall contract as the rule layer: a false upgrade
+// costs latency/money, a missed one reruns the flash-tier failure mode.
+// Gate = (length≥12 AND (task verb | deliverable noun)) OR (task verb AND
+// deliverable noun). The second arm (2026-09-16 live incident
+// 「帮我生成一个ppt文件」= 11 chars) keeps explicit short commands inside:
+// null+flash on a real task is the §八 failure mode, and a verb+noun pair
+// ("生成…文件"/"制作ppt") is an explicit command shape — bare questions that
+// merely mention a topic ("这个ppt不错") carry a noun without a task verb and
+// still miss.
+const MIN_LONG_TASK_CHARS = 12;
+const LONG_TASK_VERBS = [
+  '生成', '制作', '创建', '编写', '撰写', '翻译', '总结', '分析',
+  '重构', '设计', '绘制', '开发', '搭建', '整理', '排版', '规划', '导出',
+  // 2026-09-21 live miss: 「给我产出一个pdf文件」 (11 chars) classified null
+  // and then missed this gate — "产出" was absent (only "导出" was listed) and
+  // the length arm needs 12 chars, so the turn ran flash while the sibling ppt
+  // turn in the SAME session upgraded to strong. The make-a-thing family below
+  // is the same short explicit-command shape; the noun arm still gates them, so
+  // a bare mention ("产出的数据不错") stays out.
+  '产出', '输出', '做个', '做一个', '做一份', '做一张', '出一份', '来一份', '写个',
+  'generate', 'create', 'write', 'build', 'translate', 'summarize', 'analyze',
+];
+const LONG_TASK_NOUNS = [
+  'ppt', 'pptx', 'word', 'docx', 'excel', 'xlsx', 'pdf', 'csv',
+  '文件', '报告', '文档', '表格', '演示', '幻灯', '图表', '海报', '清单',
+  '方案', '脚本', '代码', '网页', '网站', '应用', '视频', '音频', '图片',
+  '简历', '邮件', '文案', '说明书', '教程', '手册', '大纲',
+];
+const LONG_TASK_VERB_RE = new RegExp(LONG_TASK_VERBS.join('|'), 'i');
+const LONG_TASK_NOUN_RE = new RegExp(LONG_TASK_NOUNS.join('|'), 'i');
+
+/** True when a null classify verdict should conservatively take the strong
+ * tier (long deliverable task shape). Never a pin — the next successful
+ * classification overrides it. */
+export function isLongTaskShaped(prompt: string): boolean {
+  const text = prompt?.trim() ?? '';
+  if (!text) return false;
+  const hitVerb = LONG_TASK_VERB_RE.test(text);
+  const hitNoun = LONG_TASK_NOUN_RE.test(text);
+  if (text.length >= MIN_LONG_TASK_CHARS) return hitVerb || hitNoun;
+  return hitVerb && hitNoun;
+}
+
+/** Cheap pre-gate for the ledger read: only anaphora-shaped prompts pay
+ * the file lookup. Exposed for callers; matchClassificationRules re-checks. */
+export function isShortAnaphoraShaped(prompt: string): boolean {
+  const text = prompt.trim();
+  if (!text || text.length > MAX_ANAPHORA_CHARS) return false;
+  return ANAPHORA_CONTINUE_RE.test(text) || ANAPHORA_POINTING_RE.test(text) || ANAPHORA_CHANGE_RE.test(text);
+}
+
+const MAX_LIGHT_INTERACTION_CHARS = 20;
+
+// 疑问形态：问号，或常见疑问词。刻意不含「呢」以外的语气词之外的东西 —— 判据
+// 越宽，误否决继承的面越大。
+const LIGHT_QUESTION_RE = /[?？]|吗|呢|多少|几|什么|怎么|如何|为什么|哪个|哪一|是不是|有没有/;
+
+/**
+ * 轻量交互形态（2026-10-03）：一句短问，既无任务动词也无交付物名词。
+ *
+ * 用途只有一个 —— **否决「分类器失败时继承上一轮 strong 档位」那一臂**
+ * （见 openclawRuntimeAdapter 的 nullTierFallback 表达式）。
+ *
+ * 用户 2026-10-03 报障形态：同一会话跑完复杂任务后顺手问「今天礼拜几？」，
+ * 分类器超时 → `nullInheritedTier = 'strong'` → 用强档模型答一句话。
+ * ⚠️ 这**不是**升档残留 —— 升档每轮从基线重算、从不写回会话
+ * （openclawRuntimeAdapter:7091-7111，0914 评审#4「mixed sessions must flip
+ * tiers per message」）。是**继承跨话题传播**：2026-09-23 为修「生图相邻两轮
+ * 档位跳变」引入的继承，注释只堵了「话题真切换时分类器成功即覆盖」，
+ * 漏了「话题切换 × 分类器失败」这个交叉。
+ *
+ * 与 isLongTaskShaped 对称：那个是「长得像重活 → 保守升」，这个是
+ * 「长得像轻问 → 保守不继承」。两者都是本地确定性判定，0ms、不依赖模型。
+ *
+ * 判据（四道，全过才 true）：
+ *   ① 非空且 ≤ MAX_LIGHT_INTERACTION_CHARS；
+ *   ② **不是短指代** —— 「继续 / 那这个呢」引用的是上一轮的真实任务，判成
+ *      轻交互会让它掉回 flash，正好复发 0916 事故。调用方本就有
+ *      `tierClassifyRuleHit` 短路（指代命中规则层后该分支整个为 false），
+ *      这里是防御性冗余；
+ *   ③ **无交付物名词** —— 「这份报告怎么样才能做好？」是任务不是寒暄；
+ *   ④ 有疑问形态（问号 / 疑问词）或本身就是寒暄。
+ *
+ * Precision over recall（同规则层契约）：误判只让某个重活在**分类器失败时**
+ * 降回基线一轮，分类器正常时照常覆盖；漏判就是维持现状。
+ */
+export function isLightInteractionShaped(prompt: string): boolean {
+  const text = prompt?.trim() ?? '';
+  if (!text || text.length > MAX_LIGHT_INTERACTION_CHARS) return false;
+  if (isShortAnaphoraShaped(text)) return false;
+  if (LONG_TASK_NOUN_RE.test(text)) return false;
+  return LIGHT_QUESTION_RE.test(text) || isGreeting(text);
+}
+
+function isGreeting(prompt: string): boolean {
+  const text = prompt.trim();
+  return text.length <= MAX_GREETING_CHARS && GREETING_RE.test(text);
+}
+
+/**
+ * Evaluate the rule layer. Returns null on any miss — the caller then runs
+ * the model classifier as before. Anaphora hits require a valid
+ * inheritedClassification (from the session's latest ledger record); without
+ * one the tier fallback applies (inheritedTier === 'strong', 2026-09-16),
+ * and without either there is nothing to inherit, so the model keeps the
+ * case.
+ */
+export function matchClassificationRules(input: {
+  prompt: string;
+  inheritedClassification: { category: string; complexity: string } | null;
+  /** Latest ledger row's effective tier, null-fallback upgrades included
+   * (2026-09-16): an anaphora turn on a session whose last turn ran strong
+   * continues strong — the previous classify timing out must not demote the
+   * long task the user is explicitly continuing (0916 live incident:
+   * nullFallback→strong, then「继续」inherited nothing and reran flash). */
+  inheritedTier?: 'strong' | 'default' | null;
+}): ClassificationRuleHit | null {
+  const text = input.prompt?.trim() ?? '';
+  if (!text) return null;
+
+  if (isGreeting(text)) {
+    return { ruleId: 'greeting', category: 'chitchat', complexity: 'simple', inherited: false };
+  }
+
+  if (isShortAnaphoraShaped(text)) {
+    const inherited = input.inheritedClassification;
+    if (inherited) {
+      const complexity = COMPLEXITIES.find(c => c === inherited.complexity);
+      if (complexity && typeof inherited.category === 'string' && inherited.category) {
+        return {
+          ruleId: 'short-anaphora',
+          category: inherited.category,
+          complexity,
+          inherited: true,
+        };
+      }
+    }
+    // Tier-only inheritance: no non-null classification to carry, but the
+    // session's latest turn ran strong. 'complex' is the tier-honest
+    // stand-in (both complex and reasoning map to strong); the ruleId keeps
+    // stats and post-mortems honest about the origin.
+    if (input.inheritedTier === 'strong') {
+      return { ruleId: 'short-anaphora-tier', category: 'inherited:strong', complexity: 'complex', inherited: true };
+    }
+  }
+
+  return null;
+}

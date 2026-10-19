@@ -1,0 +1,36 @@
+diff --git a/src/agents/sessions/tools/read.ts b/src/agents/sessions/tools/read.ts
+index d57eac1e4..3ac13d9bd 100644
+--- a/src/agents/sessions/tools/read.ts
++++ b/src/agents/sessions/tools/read.ts
+@@ -510,8 +510,18 @@ export function createReadToolDefinition(
+                 }
+               }
+             } else {
+-              const decodedText =
+-                ops.decodeText?.({ buffer, absolutePath }) ?? buffer.toString("utf8");
++              // NUL bytes mark binary payloads (docx/zip archives, PDF object streams,
++              // any unknown binary). Decoding those as UTF-8 floods the turn context with
++              // replacement characters and control bytes, and the provider then rejects
++              // the whole request ("provider rejected the request schema or tool
++              // payload.", seen 2026-09-23 on a docx/pdf attachment turn).
++              // Judgement deliberately mirrors decodeUtf8Strict in
++              // gateway/server-methods/workspace-fs.ts: NUL only, never a strict UTF-8
++              // decode, so Windows GBK text files still go through ops.decodeText.
++              const isBinaryPayload = buffer.includes(0);
++              const decodedText = isBinaryPayload
++                ? ""
++                : (ops.decodeText?.({ buffer, absolutePath }) ?? buffer.toString("utf8"));
+               const textContent = (
+                 decodedText.startsWith("\uFEFF") ? decodedText.slice(1) : decodedText
+               ).replaceAll("\r\n", "\n");
+@@ -524,7 +534,9 @@ export function createReadToolDefinition(
+               const startLine = offset === undefined ? 0 : offset - 1;
+               const startLineDisplay = startLine + 1;
+               let outputText: string;
+-              if (totalFileLines === 0) {
++              if (isBinaryPayload) {
++                outputText = `Binary file (${buffer.length} bytes) is not inlined as text. Extract its contents with a command instead of read.`;
++              } else if (totalFileLines === 0) {
+                 outputText =
+                   buffer.length === 0
+                     ? "File is empty (0 bytes)."

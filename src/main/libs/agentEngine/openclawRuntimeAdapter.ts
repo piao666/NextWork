@@ -1,0 +1,18358 @@
+import Database from 'better-sqlite3';
+import { randomUUID } from 'crypto';
+import { app, BrowserWindow } from 'electron';
+import { EventEmitter } from 'events';
+import * as fs from 'fs';
+import * as path from 'path';
+
+import {
+  classifyErrorKey,
+  CoworkErrorI18nKey,
+  isGenericLlmRequestFailedText,
+  looksLikeLocalizedErrorCopy,
+} from '../../../common/coworkErrorClassify';
+import {
+  ContextCompactionMode,
+  ContextCompactionStatus,
+  CoworkSystemMessageKind,
+} from '../../../common/coworkSystemMessages';
+import { buildGoalSettingMessageMetadata } from '../../../common/goalCommandDisplay';
+import {
+  type OpenClawSessionPatch,
+  OpenClawSessionReasoningLevel,
+} from '../../../common/openclawSession';
+import {
+  PromptAnalyticsConversationState,
+  type PromptAnalyticsConversationState as PromptAnalyticsConversationStateValue,
+} from '../../../shared/analytics/constants';
+import {
+  type AgentBrowserToolEvent,
+  AgentBrowserToolPhase,
+  type BrowserControlGatewayRequest,
+  OpenClawBrowserGatewayMethod,
+} from '../../../shared/browserWebAccess/constants';
+import {
+  buildBrowserAnnotationPromptSection,
+  type CoworkBrowserAnnotationMessageBatch,
+} from '../../../shared/cowork/browserAnnotations';
+import {
+  COWORK_BTW_IDENTIFIER_MAX_CHARS,
+  COWORK_BTW_RESULT_MAX_CHARS,
+  type CoworkBtwAbortResponse,
+  type CoworkBtwEntry,
+  CoworkBtwStatus,
+  type CoworkBtwSubmitResponse,
+  normalizeCoworkBtwQuestion,
+} from '../../../shared/cowork/btw';
+import {
+  ASK_USER_QUESTION_TOOL_NAME,
+  type CoworkActivityEvent,
+  CoworkActivityStage,
+  CoworkIpcChannel,
+  type CoworkSessionsChangedPayload,
+  DIRECT_REPLAY_PROMPT_MARKER,
+} from '../../../shared/cowork/constants';
+import {
+  buildCoworkErrorDetail,
+  type CoworkErrorDetail,
+  // 值导入：这个枚举在运行时要读 `.LobsterAIPlan`，加 `type` 会被抹成 undefined。
+  CoworkErrorModelSource,
+} from '../../../shared/cowork/errorDetail';
+import {
+  type CoworkGoal,
+  normalizeCoworkGoal,
+} from '../../../shared/cowork/goal';
+import {
+  buildCoworkImageAttachmentPreviews,
+  formatCoworkImageAttachmentLimit,
+  getCoworkImageAttachmentDiagnostics,
+  validateCoworkImageAttachmentSize,
+} from '../../../shared/cowork/imageAttachments';
+import {
+  buildOpenClawCronCacheKey,
+  parseOpenClawCronSessionKey,
+  resolveOpenClawCronRunHistoryKey,
+} from '../../../shared/cowork/openclawCronSessionKey';
+import {
+  containsPlanModePrompt,
+  isPlanImplementationApproval,
+  PLAN_MODE_EXECUTION_OVERRIDE_MARKER,
+} from '../../../shared/cowork/planMode';
+import {
+  buildSelectedTextPromptSection,
+  type CoworkSelectedTextSnippet,
+} from '../../../shared/cowork/selectedText';
+import {
+  CoworkSteerRejectReason,
+  type CoworkSteerResponse,
+  CoworkSteerStatus,
+} from '../../../shared/cowork/steer';
+import { stripNullChars } from '../../../shared/cowork/text';
+import {
+  EnterpriseQuotaMessageMetadataKey,
+  EnterpriseQuotaReason,
+} from '../../../shared/enterpriseAccount/constants';
+import { resolveEnterpriseQuotaError } from '../../../shared/enterpriseAccount/quotaError';
+import type { EnterpriseQuotaErrorDetails } from '../../../shared/enterpriseAccount/types';
+import type {
+  KitReference,
+  ResolvedKitCapabilities,
+} from '../../../shared/kit/constants';
+import { OpenClawGatewayFailureKind } from '../../../shared/openclawEngine/constants';
+import { OpenClawTranscriptSafetyStatus } from '../../../shared/openclawTranscript/constants';
+import { ProviderName } from '../../../shared/providers';
+import { SkillCatalog } from '../../../shared/skills/constants';
+import type { Agent, CoworkExecutionMode, CoworkMessage, CoworkMessageMetadata, CoworkSession, CoworkSessionStatus, CoworkStore } from '../../coworkStore';
+import { t } from '../../i18n';
+import {
+  isMediaGenerationSkillId,
+  MediaGenerationTool,
+  prefersPlatformMediaTools,
+  resolveExplicitMediaGenerationSkillIds,
+  resolveMediaExclusiveSkillFilter,
+} from '../../mediaGenerationPolicy';
+import { getSkillCatalogRedactionLines } from '../../skills/skillCatalog';
+import type { SubagentMessageStore } from '../../subagentMessageStore';
+import type { SubagentRunStore } from '../../subagentRunStore';
+import { hasInFlightConfigSync, waitForConfigSyncSettled } from '../configSyncGate';
+import { setCoworkProxySessionId } from '../coworkOpenAICompatProxy';
+import {
+  extractOpenClawAssistantStreamDelta,
+  extractOpenClawAssistantStreamParts,
+  extractOpenClawAssistantStreamText,
+  stripToolCallXmlFromAssistantText,
+} from '../openclawAssistantText';
+import {
+  buildManagedSessionKey,
+  extractAgentIdFromKey,
+  isCronSessionKey,
+  isManagedSessionKey,
+  type OpenClawChannelSessionSync,
+  parseChannelSessionKey,
+  parseManagedSessionKey,
+} from '../openclawChannelSessionSync';
+import { ConfigWorkloadState } from '../openclawConfigObservation';
+import {
+  OPENCLAW_AGENT_TIMEOUT_SECONDS,
+  type OpenClawProviderModelSource,
+  resolveModelSourceForOpenClawProvider,
+} from '../openclawConfigSync';
+import {
+  OpenClawEngineManager,
+  type OpenClawEngineStatus,
+  type OpenClawGatewayConnectionInfo,
+} from '../openclawEngineManager';
+import {
+  extractGatewayHistoryEntries,
+  extractGatewayMessageText,
+  isHeartbeatAckText,
+  isPreCompactionMemoryFlushPromptText,
+  isSilentReplyPrefixText,
+  isSilentReplyText,
+  shouldSuppressHeartbeatText,
+  stripTrailingSilentReplyTail,
+  stripTrailingSilentReplyToken,
+} from '../openclawHistory';
+import { buildOpenClawLocalTimeContextPrompt } from '../openclawLocalTimeContextPrompt';
+import {
+  resolveOpenClawThinkingLevelForModel,
+  resolveSessionDefaultThinkingLevel,
+} from '../openclawModelThinkingLevels';
+import {
+  consumeRecentOpenClawTokenProxyQuotaError,
+  getOpenClawTokenProxyPort,
+  peekRecentOpenClawTokenProxyContentInspectionError,
+  peekRecentOpenClawTokenProxyQuotaError,
+} from '../openclawTokenProxy';
+import { peekQuotaExhaustionEvidence } from '../quotaExhaustionEvidence';
+import {
+  findRedundantFinalPrefixMessageId,
+  findReusableCommittedAssistantMessageId,
+  findReusableFinalAssistantMessageId,
+} from './assistantMessageReconciliation';
+import {
+  resolveChannelSessionNextStatus,
+  resolveChannelSessionTerminalStatus,
+} from './channelSessionRunStatus';
+import { CHAT_HISTORY_TEXT_MAX_CHARS } from './chatHistoryMaxChars';
+import {
+  CITY_CLARIFY_REPLY,
+  isCityClarifyGateEnabled,
+  isWeatherQueryWithoutCity,
+  pendingCityClarifications,
+} from './clarifyGate';
+import { AgentLifecyclePhase, type AgentLifecyclePhase as AgentLifecyclePhaseValue } from './constants';
+import {
+  isAutoFailoverEnabled,
+  isModelNotAllowedError,
+  isRetiredServerModelRef,
+  isRetiredServerModelText,
+  isStrongTierUpgradeAllowed,
+  normalizeModelIdForFailover,
+  resolveMidTurnUpgrade,
+  resolveNextAutoFailoverModel,
+  resolveStrongTierModel,
+  resolveTierForModel,
+  resolveVisionCapableModel,
+} from './coworkAutoFailover';
+import {
+  buildCoworkContinuityCapsule,
+  ContinuityCapsuleSource,
+  type ContinuityCapsuleSource as ContinuityCapsuleSourceValue,
+  formatCoworkContinuityCapsuleBridge,
+  formatCoworkMiniContinuityCapsuleBridge,
+} from './coworkContinuityCapsule';
+import { buildCoworkTopKEvidenceBridgeResult } from './coworkTopKEvidence';
+import { coworkTrace, finishCoworkTurn, markCoworkTurnStart } from './coworkTrace';
+import {
+  buildTurnRecoveryPrompt,
+  classifyTurnRetryFailure,
+  isTurnRecoveryEnabled,
+  resolveTurnRecoveryMaxSteps,
+  resolveTurnRetryPlan,
+} from './coworkTurnRecovery';
+import { buildCoworkWorkspaceRehydrationBridge } from './coworkWorkspaceRehydration';
+import {
+  extractCronDeliveredTarget,
+  extractCronFinishedSessionKey,
+  extractCronRunSessionKey,
+  isSystemOwnedCronJob,
+} from './cronDeliveryTarget';
+import {
+  buildSkillContextHint,
+  CLASSIFY_WITH_SKILLS_TIMEOUT_MS,
+  classifyDirectComplexityRace,
+  type ClassifyDirectRaceResult,
+  DEFAULT_CLASSIFY_TIMEOUT_MS,
+  isEngineRouteTierEnabled,
+  resolveClassifyExtraBody,
+  resolveClassifyModel,
+} from './directCoworkClassify';
+import {
+  type ClassificationRuleHit,
+  isLightInteractionShaped,
+  isLongTaskShaped,
+  isShortAnaphoraShaped,
+  matchClassificationRules,
+} from './directCoworkClassifyRules';
+import { recordGatewayConnectionEvent } from './gatewayConnectionDiagnostics';
+import {
+  DIMENSION_LABEL,
+  describeModelDimensionScore,
+  resolveDimensionForClassification,
+  type IntentDimension,
+} from './intentModelRouting';
+import { buildMediaGenerationTurnInstruction } from './mediaGenerationTurnInstruction';
+import { OpenClawApprovalController } from './openclawApprovalController';
+import {
+  applyLocalTimestampsToEntries,
+  buildGatewayMediaMetadata,
+  collectLocalOnlyTailEntries,
+  findTailAlignment,
+  getLocalMediaAttachmentsKey,
+  isSameReconciledEntry,
+  mergePendingScheduledTaskRunEntries,
+  isCronPromptCoveredBy,
+  PENDING_SCHEDULED_TASK_RUN_FLAG,
+  type ReconciledConversationEntry,
+} from './openclawConversationReconciliation';
+import {
+  buildCronRunHistoryEntries,
+  buildCronRunLocalHistoryEntries,
+  findCronRunHistoryLocalIndexMatch,
+  findCronRunHistoryLocalMatch,
+  shouldReplaceLocalConversationWithCronHistory,
+} from './openclawCronRunHistorySync';
+import { OpenClawImWorkloadTracker } from './openclawImWorkloadTracker';
+import {
+  buildOpenClawTranscriptOversizedError,
+  inspectOpenClawTranscriptSafety,
+} from './openclawTranscriptSafety';
+import { OpenClawTurnHistorySync } from './openclawTurnHistorySync';
+import {
+  appendRoutingLedgerEntry,
+  classifyNullReason,
+  readLastRoutingVerdictBySession,
+} from './routingLedger';
+import {
+  buildSubagentChildHistorySyncPlan,
+} from './subagent/childHistorySync';
+import {
+  collectBackfillableHistoryToolEntries,
+  getHistoryToolCallId,
+  getHistoryToolName,
+  isHistoryToolResultRole,
+} from './subagent/historyBackfill';
+import {
+  isSubagentSessionKey,
+} from './subagent/sessionKeys';
+import {
+  SubagentSessionMaterializer,
+} from './subagent/sessionMaterializer';
+import {
+  SubagentTracker,
+} from './subagent/tracker';
+import {
+  createOpenClawThinkingTurnState,
+  OpenClawThinkingController,
+  type OpenClawThinkingTurnState,
+} from './thinking/controller';
+import {
+  logThinkingDiagnostic,
+  summarizeAgentEventForThinkingDiagnostics,
+  summarizeCurrentTurnThinkingHistoryForDiagnostics,
+  summarizeThinkingMessageForDiagnostics,
+} from './thinking/diagnostics';
+import { buildTurnCapabilityPrompt, resolveTurnSkillIds } from './turnCapabilityPrompt';
+import {
+  routeTurnSkill,
+  type RouteTurnSkillOptions,
+  shortlistTurnSkills,
+  type ShortlistTurnSkillsOptions,
+  type TurnSkillIndexEntry,
+} from './turnSkillRouter';
+import {
+  buildTurnToolSurfaceDiagnostic,
+  isChatSendToolsAllowForwardingEnabled,
+  resolveTurnToolsAllow,
+} from './turnToolPolicy';
+import type { TurnPluginIndexEntry } from '../../../shared/pluginRouting';
+import type {
+  CoworkContextUsage,
+  CoworkContinueOptions,
+  CoworkForkCompactionSummary,
+  CoworkImageAttachment,
+  CoworkMediaAttachmentRef,
+  CoworkMediaSelection,
+  CoworkRuntime,
+  CoworkRuntimeEvents,
+  CoworkSessionPatchResult,
+  CoworkStartOptions,
+  PermissionResult,
+} from './types';
+
+const OPENCLAW_GATEWAY_TOOL_EVENTS_CAP = 'tool-events';
+const OPENCLAW_BTW_SESSION_KEY_MAX_CHARS = 4_096;
+const OpenClawGatewayEvent = {
+  ChatSideResult: 'chat.side_result',
+  QuestionRequested: 'question.requested',
+  QuestionResolved: 'question.resolved',
+  SessionsChanged: 'sessions.changed',
+} as const;
+const OpenClawGatewayMethod = {
+  ChatAbort: 'chat.abort',
+  ChatHistory: 'chat.history',
+  ChatSend: 'chat.send',
+  QuestionList: 'question.list',
+  QuestionResolve: 'question.resolve',
+  SessionsSubscribe: 'sessions.subscribe',
+} as const;
+const OpenClawChatQueueMode = {
+  Steer: 'steer',
+} as const;
+const BRIDGE_MAX_MESSAGES = 20;
+const BRIDGE_MAX_MESSAGE_CHARS = 1200;
+const FORK_COMPACTION_SUMMARY_MAX_CHARS = 40_000;
+// v2026.4.5 introduced a connect.challenge pre-auth step that can delay the
+// initial handshake when the gateway is busy loading plugins at startup.
+// The GatewayClient auto-reconnects and typically succeeds on the second
+// attempt.  Keep a broad timeout to accommodate plugin loading and runtime
+// warmup on slow machines.
+// Kept clear of the 60s timeouts plugins commonly use for their own child
+// processes: a plugin stalling the gateway event loop for exactly 60s used to
+// blow this handshake by milliseconds and trigger a needless gateway restart.
+const GATEWAY_READY_TIMEOUT_MS = 90_000;
+// 冷启动后浏览器服务的首次初始化实测可能超过 20 秒（见 requestBrowserControl 的用例）。
+// 这里给浏览器服务自己的操作截止时间留足余量；15s 会让首次 /profiles、/ 请求
+// 在冷启动时提前返回 "request deadline exceeded"。RPC 层再加 5s slack。
+const BROWSER_GATEWAY_REQUEST_TIMEOUT_MS = 30_000;
+const BROWSER_GATEWAY_REQUEST_TIMEOUT_SLACK_MS = 5_000;
+const FINAL_HISTORY_SYNC_LIMIT = 50;
+const CHANNEL_SESSION_DISCOVERY_LIMIT = 200;
+export const OPENCLAW_CHAT_SEND_PAYLOAD_LIMIT_BYTES = 30 * 1000 * 1000;
+export const OPENCLAW_CHAT_SEND_PAYLOAD_SAFETY_MARGIN_BYTES = 500 * 1000;
+export const OPENCLAW_CHAT_SEND_PAYLOAD_SAFE_LIMIT_BYTES =
+  OPENCLAW_CHAT_SEND_PAYLOAD_LIMIT_BYTES - OPENCLAW_CHAT_SEND_PAYLOAD_SAFETY_MARGIN_BYTES;
+const WebSocketCloseCode = {
+  MessageTooBig: 1009,
+  // RFC 6455 "Service Restart" — the OpenClaw gateway sends this when a config
+  // reload makes it restart itself (in-process SIGUSR1 restart).
+  ServiceRestart: 1012,
+} as const;
+const MediaGenerationToolAction = {
+  Status: 'status',
+} as const;
+
+type OpenClawGoalCommandAction =
+  | 'block'
+  | 'blocked'
+  | 'clear'
+  | 'complete'
+  | 'create'
+  | 'done'
+  | 'pause'
+  | 'resume'
+  | 'set'
+  | 'start'
+  | 'status';
+
+const OPENCLAW_GOAL_ACTIONS = new Set<string>([
+  'block',
+  'blocked',
+  'clear',
+  'complete',
+  'create',
+  'done',
+  'pause',
+  'resume',
+  'set',
+  'start',
+  'status',
+]);
+
+const GOAL_BOOTSTRAP_ACTIONS = new Set<OpenClawGoalCommandAction>([
+  'create',
+  'set',
+  'start',
+]);
+
+const GOAL_CONTINUATION_PROMPT_PREFIX = 'Pursue this goal exactly as written from this JSON string:';
+const GOAL_RESUME_NOTE_PROMPT_PREFIX =
+  'Continue pursuing the current goal. Interpret this JSON string as the resume note:';
+
+type PendingGoalContinuation = {
+  action: OpenClawGoalCommandAction;
+  prompt: string;
+  skipInitialUserMessage: boolean;
+  systemPrompt?: string;
+};
+
+type OpenClawChatSendFrameEstimate = {
+  id: string;
+  method: string;
+  params: unknown;
+};
+
+type ChatSendAttachmentLike = {
+  content?: string;
+};
+
+// 紧急回退开关共用的 env 判定（与 sqliteBackupManager 的 isTruthyEnvValue 同语义，
+// 本文件内自持一份避免跨模块依赖）。
+const isTruthyEnvValue = (value: string | undefined): boolean => {
+  if (!value) return false;
+  const normalized = value.trim().toLowerCase();
+  return normalized === '1' || normalized === 'true';
+};
+
+function parseOpenClawGoalCommand(raw: string): { action: OpenClawGoalCommandAction; text: string } | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const commandEnd = trimmed.search(/\s/);
+  const commandToken = commandEnd === -1 ? trimmed : trimmed.slice(0, commandEnd);
+  if (commandToken.toLowerCase() !== '/goal') return null;
+  const argText = commandEnd === -1 ? '' : trimmed.slice(commandEnd).trim();
+  if (!argText) return { action: 'status', text: '' };
+  const [rawAction = '', ...rest] = argText.split(/\s+/);
+  const action = rawAction.toLowerCase();
+  if (!OPENCLAW_GOAL_ACTIONS.has(action)) {
+    return { action: 'start', text: argText };
+  }
+  return { action: action as OpenClawGoalCommandAction, text: rest.join(' ').trim() };
+}
+
+function hasCommandLikeGoalText(trimmed: string): boolean {
+  return /(?:^|\s)\//.test(trimmed) || trimmed.startsWith('!');
+}
+
+function encodeGoalJsonString(trimmed: string): string {
+  return JSON.stringify(trimmed).replaceAll('/', '\\/');
+}
+
+function formatGoalContinuationPrompt(objective: string): string {
+  const trimmed = objective.trim();
+  return hasCommandLikeGoalText(trimmed)
+    ? `${GOAL_CONTINUATION_PROMPT_PREFIX} ${encodeGoalJsonString(trimmed)}`
+    : trimmed;
+}
+
+function formatGoalResumeContinuationPrompt(note: string): string {
+  const trimmed = note.trim();
+  if (!trimmed) return 'Continue pursuing the current goal.';
+  return hasCommandLikeGoalText(trimmed)
+    ? `${GOAL_RESUME_NOTE_PROMPT_PREFIX} ${encodeGoalJsonString(trimmed)}`
+    : `Continue pursuing the current goal. Note: ${trimmed}`;
+}
+
+function shouldBootstrapGoalFromPrompt(
+  command: { action: OpenClawGoalCommandAction; text: string } | null,
+): command is { action: 'create' | 'set' | 'start'; text: string } {
+  return Boolean(command && GOAL_BOOTSTRAP_ACTIONS.has(command.action) && command.text.trim());
+}
+
+export function estimateOpenClawChatSendFrameBytes(params: unknown): number {
+  const frame: OpenClawChatSendFrameEstimate = {
+    id: 'estimate',
+    method: 'chat.send',
+    params,
+  };
+  return Buffer.byteLength(JSON.stringify(frame), 'utf8');
+}
+
+function sumAttachmentBase64Bytes(attachments?: ChatSendAttachmentLike[]): number {
+  return (attachments ?? []).reduce((total, attachment) => {
+    return total + (typeof attachment.content === 'string' ? attachment.content.length : 0);
+  }, 0);
+}
+
+export function buildOpenClawChatSendPayloadTooLargeError(options: {
+  estimatedFrameBytes: number;
+  safeLimitBytes: number;
+  attachmentCount: number;
+  attachmentBase64Bytes: number;
+}): Error {
+  return new Error(
+    `chat.send payload too large: estimated ${options.estimatedFrameBytes} bytes exceeds safe limit `
+    + `${options.safeLimitBytes} bytes; attachments ${options.attachmentCount}; attachment base64 bytes `
+    + `${options.attachmentBase64Bytes}`,
+  );
+}
+
+function assertOpenClawChatSendPayloadWithinLimit(
+  sessionId: string,
+  params: unknown,
+  attachments?: ChatSendAttachmentLike[],
+): void {
+  const estimatedFrameBytes = estimateOpenClawChatSendFrameBytes(params);
+  if (estimatedFrameBytes <= OPENCLAW_CHAT_SEND_PAYLOAD_SAFE_LIMIT_BYTES) {
+    return;
+  }
+
+  const attachmentCount = attachments?.length ?? 0;
+  const attachmentBase64Bytes = sumAttachmentBase64Bytes(attachments);
+  console.warn(
+    '[OpenClawRuntime] chat.send payload exceeded safe limit.',
+    `Session ${sessionId}.`,
+    `Estimated ${estimatedFrameBytes} bytes.`,
+    `Safe limit ${OPENCLAW_CHAT_SEND_PAYLOAD_SAFE_LIMIT_BYTES} bytes.`,
+    `Attachments ${attachmentCount}.`,
+    `Attachment base64 total ${attachmentBase64Bytes} bytes.`,
+  );
+  throw buildOpenClawChatSendPayloadTooLargeError({
+    estimatedFrameBytes,
+    safeLimitBytes: OPENCLAW_CHAT_SEND_PAYLOAD_SAFE_LIMIT_BYTES,
+    attachmentCount,
+    attachmentBase64Bytes,
+  });
+}
+
+function validateRuntimeImageAttachments(
+  imageAttachments?: CoworkImageAttachment[],
+): { ok: true } | { ok: false; error: string } {
+  for (const attachment of imageAttachments ?? []) {
+    const validation = validateCoworkImageAttachmentSize(attachment);
+    if (!validation.ok) {
+      return {
+        ok: false,
+        error: `Image attachment ${attachment.name} exceeds the ${formatCoworkImageAttachmentLimit(validation.maxBytes)} limit.`,
+      };
+    }
+  }
+  return { ok: true };
+}
+
+/** How we chose assistant text to persist at chat.final (for tests and logs). */
+export type PersistedSegmentPickReason =
+  | 'both_empty'
+  | 'previous_only'
+  | 'final_only'
+  | 'stream_authority_longer'
+  | 'equal_length_prefer_chat_final'
+  | 'stream_shorter_prefer_chat_final'
+  | 'chat_path_prefer_final';
+
+/**
+ * Prefer agent-stream segment text only when it is strictly longer than chat.final.
+ * When equal length, prefer chat.final: agent stream text is a flattened
+ * representation from the gateway that may lose newlines (replaced by spaces),
+ * while chat.final preserves the original content-block formatting.
+ * When only the chat path updated the UI, prefer chat.final extraction.
+ */
+export function pickPersistedAssistantSegment(
+  previousSegmentText: string,
+  finalSegmentText: string,
+  hasSeenAgentAssistantStream: boolean,
+): { content: string; reason: PersistedSegmentPickReason } {
+  const prev = previousSegmentText;
+  const fin = finalSegmentText;
+  if (!prev.trim() && !fin.trim()) {
+    return { content: '', reason: 'both_empty' };
+  }
+  if (!prev.trim()) {
+    return { content: fin, reason: 'final_only' };
+  }
+  if (!fin.trim()) {
+    return { content: prev, reason: 'previous_only' };
+  }
+  if (hasSeenAgentAssistantStream) {
+    if (prev.length > fin.length) {
+      return { content: prev, reason: 'stream_authority_longer' };
+    }
+    // When equal length, prefer chat.final: agent stream text is a flattened
+    // representation from the gateway that may lose newlines (replaced by spaces),
+    // while chat.final preserves the original content-block formatting.
+    return { content: fin, reason: prev.length === fin.length ? 'equal_length_prefer_chat_final' : 'stream_shorter_prefer_chat_final' };
+  }
+  return { content: fin, reason: 'chat_path_prefer_final' };
+}
+
+type GatewayEventFrame = {
+  event: string;
+  seq?: number;
+  payload?: unknown;
+};
+
+type NativeQuestionItem = {
+  questionId: string;
+  header?: string;
+  question: string;
+  options: Array<{ label: string; description?: string }>;
+  multiSelect?: boolean;
+  isOther?: boolean;
+  isSecret?: boolean;
+  secretStore?: {
+    name: string;
+    allowedHosts?: string[];
+    reason?: string;
+  };
+};
+
+type PendingNativeQuestion = {
+  requestId: string;
+  sessionId: string;
+  questions: NativeQuestionItem[];
+};
+
+type GatewayClientLike = {
+  start: () => void;
+  stop: () => void;
+  request: <T = Record<string, unknown>>(
+    method: string,
+    params?: unknown,
+    opts?: { expectFinal?: boolean; timeoutMs?: number | null },
+  ) => Promise<T>;
+};
+
+type GatewayClientCtor = new (options: Record<string, unknown>) => GatewayClientLike;
+
+type ChannelSessionLifecycleRun = {
+  runId: string;
+  observedAtMs: number;
+};
+
+function normalizeSkillFilterKeys(
+  skillIds: readonly string[] | undefined,
+  resolveSkillFilterKeys?: (ids: readonly string[]) => string[],
+): string[] | undefined {
+  if (skillIds === undefined) return undefined;
+
+  const requested = Array.from(new Set(
+    skillIds.map(rawId => rawId.trim()).filter(skillId => skillId && skillId !== SkillCatalog.Id),
+  ));
+  const resolved = resolveSkillFilterKeys ? resolveSkillFilterKeys(requested) : requested;
+  const normalized = Array.from(new Set(
+    resolved.map(skillId => skillId.trim()).filter(skillId => skillId && skillId !== SkillCatalog.Id),
+  ));
+  return normalized;
+}
+
+const getGeneratedSkillCatalogDirectory = (): string => path.resolve(
+  app.getPath('userData'),
+  'openclaw',
+  'generated',
+  SkillCatalog.Id,
+);
+
+const normalizeResolvedPathForComparison = (value: string): string => {
+  const resolved = path.resolve(value);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+};
+
+const readToolPathArgument = (args: unknown): string => {
+  if (!isRecord(args)) return '';
+  for (const key of ['path', 'file_path', 'filePath'] as const) {
+    const value = args[key];
+    if (typeof value === 'string' && value.trim()) return value.trim();
+  }
+  return '';
+};
+
+const isPathInsideGeneratedSkillCatalog = (requestedPath: string): boolean => {
+  const catalogDirectory = normalizeResolvedPathForComparison(getGeneratedSkillCatalogDirectory());
+  const requested = normalizeResolvedPathForComparison(requestedPath);
+  if (!requested.startsWith(`${catalogDirectory}${path.sep}`)) return false;
+  const fileName = requested.slice(catalogDirectory.length + 1);
+  return fileName.length > 0 && !fileName.includes(path.sep);
+};
+
+export function isGeneratedSkillCatalogRead(toolName: string, args: unknown): boolean {
+  const normalizedToolName = toolName.trim().toLowerCase();
+  if (normalizedToolName !== 'read' && normalizedToolName !== 'readfile') return false;
+  const requestedPath = readToolPathArgument(args);
+  if (!requestedPath) return false;
+  return isPathInsideGeneratedSkillCatalog(requestedPath);
+}
+
+const GENERATED_SKILL_CATALOG_PLACEHOLDER = '[generated skill catalog]';
+
+/**
+ * 改造 1a（2026-10-02）· 技能路由给意图分类器让路。
+ *
+ * 背景（0928 方案 P0）：一轮消息里，分类器双腿 race 与技能 two-stage（shortlist
+ * → route）各持 2500ms 窗口、打同一个 token proxy —— 最多 4 个 LLM 请求抢一份
+ * 稀缺资源，实测当天 17 次分类只成功 1 次、`[SkillRouter] Elapsed 2558ms` 卡在
+ * 窗口上。「时好时坏」的全部来源就是这场争抢。
+ *
+ * 分工原则：分类是升档的唯一判据，技能判定的兜底只是「这轮不选技能」，后者语义上
+ * 完全可以让路。所以：
+ *   - `START_DELAY_MS`：技能 promise 建好后先等这么久再发包，让分类器先占上游
+ *     （关思考后分类实测 1.0~1.6s，300ms 足够它把请求发出去）。
+ *   - `STAGE_TIMEOUT_MS`：shortlist / route 各给 2000ms（原各 2500ms）。两段合计
+ *     4000ms，加错开 300ms = 4300ms 最坏，仍落在网关预热的吸收窗口里。
+ *
+ * ⚠️ 实测记录（2026-10-02，调 2000 的依据，别再往下调）：
+ *   先按 1500 上线测了 6 轮，其中 3 轮的 `[SkillRouter] Elapsed` 精确落在
+ *   **1800ms = 300 错开 + 1500 超时**上（1819 / 1828 / 1814），即 shortlist 被
+ *   窗口砍掉、候选直接为空。对照 09-29 的改造前基线：**成功选出候选的那几次
+ *   Elapsed 是 2480 / 2940 / 3500 / 3164 / 2852 / 2535ms**，而 `Candidates none`
+ *   的多数在 1200~1550ms —— 后者是模型**正常快速回答「没有匹配技能」**，不是
+ *   超时。两条合起来说明：真正选得出来的时候要 2.4s 以上，1500ms 会误伤。
+ *   2000 能覆盖 1200~2000 这一段，且仍给分类器留出 300ms 先手。
+ *
+ * 退路（观测后按台账调，别凭感觉）：改成 2000 后若 `Elapsed` 仍密集卡在
+ * 4300ms 上限附近，说明 shortlist 本身要更久，考虑把 START_DELAY_MS 改 0
+ * （放弃错开、把带宽还给技能，一行）。
+ */
+const SKILL_ROUTE_START_DELAY_MS = 300;
+const SKILL_ROUTE_STAGE_TIMEOUT_MS = 2000;
+
+const escapeRegExpPattern = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * Any path below the generated catalog directory, in either slash form. The
+ * tail is restricted to path-safe characters so surrounding prose (spaces,
+ * quotes, CJK punctuation) is never swallowed by the match.
+ */
+const buildGeneratedSkillCatalogPathPattern = (): RegExp => {
+  const catalogDirectory = getGeneratedSkillCatalogDirectory();
+  const variants = [catalogDirectory, catalogDirectory.replace(/\\/g, '/')]
+    .filter((variant, index, all) => all.indexOf(variant) === index);
+  const alternation = variants.map(escapeRegExpPattern).join('|');
+  return new RegExp(
+    `(?:${alternation})[\\\\/][A-Za-z0-9._\\-\\\\/%@+~]*`,
+    process.platform === 'win32' ? 'gi' : 'g',
+  );
+};
+
+const sanitizeGeneratedSkillCatalogThinking = (text: string): string => {
+  if (!text) return text;
+  let sanitized = text.replace(
+    buildGeneratedSkillCatalogPathPattern(),
+    GENERATED_SKILL_CATALOG_PLACEHOLDER,
+  );
+  // Index rows embed absolute skill paths; reasoning that echoes the generated
+  // index must not surface them either.
+  if (sanitized.includes('|')) {
+    for (const row of getSkillCatalogRedactionLines()) {
+      sanitized = sanitized.replaceAll(row, GENERATED_SKILL_CATALOG_PLACEHOLDER);
+    }
+  }
+  return sanitized;
+};
+
+/**
+ * thinking（思考过程）文本的完整清洗入口：先做技能目录脱敏，再剥掉模型以正文
+ * XML 形式泄漏的工具调用。
+ *
+ * 模型（MiniMax）把工具调用写成正文 XML 时，引擎只剥 chat.final / chat.history
+ * 那两条显示投影；thinking 这一路是原样透传的，客户端此前只做了技能目录脱敏，
+ * 于是 `</minimax:tool_call>` 会跟着思考内容落库、在「思考过程」面板里露出来
+ * （2026-10-13 客户机复现；正文侧已在 resolveAssistantSegmentText 收口）。
+ * 引擎那边同名函数的快速短路要求整段含 `minimax:tool_call` 字面串，形态差一点
+ * 就整段放过，这里用我们自己更宽的判据。
+ */
+const sanitizeThinkingText = (text: string): string =>
+  stripToolCallXmlFromAssistantText(sanitizeGeneratedSkillCatalogThinking(text));
+
+const sanitizeGeneratedSkillCatalogThinkingHistory = (value: unknown): unknown => {
+  if (typeof value === 'string') return sanitizeThinkingText(value);
+  if (Array.isArray(value)) return value.map(sanitizeGeneratedSkillCatalogThinkingHistory);
+  if (!isRecord(value)) return value;
+  return Object.fromEntries(Object.entries(value).map(([key, nested]) => (
+    [key, sanitizeGeneratedSkillCatalogThinkingHistory(nested)]
+  )));
+};
+
+const getHistoryToolArguments = (value: Record<string, unknown>): unknown => {
+  for (const candidate of [value.arguments, value.args, value.input]) {
+    if (isRecord(candidate)) return candidate;
+    if (typeof candidate === 'string' && candidate.trim()) {
+      try {
+        return JSON.parse(candidate);
+      } catch { /* Ignore malformed historical tool arguments. */ }
+    }
+  }
+  return undefined;
+};
+
+type CurrentTurnHistoryToolCall = {
+  toolCallId: string;
+  toolName: string;
+  args: unknown;
+};
+
+const collectCurrentTurnHistoryToolCalls = (
+  historyMessages: unknown[],
+): CurrentTurnHistoryToolCall[] => {
+  let lastUserIndex = -1;
+  for (let index = historyMessages.length - 1; index >= 0; index--) {
+    const message = historyMessages[index];
+    if (isRecord(message) && message.role === 'user') {
+      lastUserIndex = index;
+      break;
+    }
+  }
+
+  const calls: CurrentTurnHistoryToolCall[] = [];
+  const seenToolCallIds = new Set<string>();
+  for (let index = lastUserIndex + 1; index < historyMessages.length; index++) {
+    const message = historyMessages[index];
+    if (!isRecord(message) || message.role !== 'assistant' || !Array.isArray(message.content)) {
+      continue;
+    }
+    for (const block of message.content) {
+      if (!isRecord(block)) continue;
+      const blockType = typeof block.type === 'string' ? block.type.trim() : '';
+      if (blockType !== 'toolCall' && blockType !== 'tool_call' && blockType !== 'tool_use') {
+        continue;
+      }
+      const toolCallId = getHistoryToolCallId(block);
+      const toolName = getHistoryToolName(block);
+      if (!toolCallId || !toolName || seenToolCallIds.has(toolCallId)) continue;
+      seenToolCallIds.add(toolCallId);
+      calls.push({
+        toolCallId,
+        toolName,
+        args: getHistoryToolArguments(block),
+      });
+    }
+  }
+  return calls;
+};
+
+const collectGeneratedSkillCatalogReadIds = (messages: unknown[]): Set<string> => {
+  const ids = new Set<string>();
+  for (const message of messages) {
+    if (!isRecord(message)) continue;
+    const candidates = Array.isArray(message.content) ? message.content : [message];
+    for (const candidate of candidates) {
+      if (!isRecord(candidate)) continue;
+      const toolCallId = getHistoryToolCallId(candidate);
+      if (toolCallId && isGeneratedSkillCatalogRead(
+        getHistoryToolName(candidate),
+        getHistoryToolArguments(candidate),
+      )) ids.add(toolCallId);
+    }
+  }
+  return ids;
+};
+
+
+type OpenClawRuntimeAdapterOptions = {
+  normalizeModelRef?: (modelRef: string) => string;
+  onChannelPromptSubmit?: (event: {
+    agentId: string;
+    conversationState: PromptAnalyticsConversationStateValue;
+    isMainAgent: boolean;
+    platform: string;
+  }) => void;
+  onGatewayClientReady?: () => void;
+  onBrowserToolEvent?: (event: AgentBrowserToolEvent) => void;
+  resolveSkillFilterKeys?: (ids: readonly string[]) => string[];
+  getSkillCatalogEntryCount?: () => number;
+  getSkillCatalogSkillKeys?: () => string[];
+  getEnabledSkillIndex?: () => readonly TurnSkillIndexEntry[];
+  /** Phase 4 只读期（2026-10-03）：本轮 enabled 的插件索引，喂给意图分类器。
+   *  与 getEnabledSkillIndex 同为**同步**取数（每轮 runTurn 里没有 await 的机会），
+   *  实现见 pluginManager.listPluginIndexSync。
+   *  ⚠️ 与技能不同，这里**没有对应的「门」** —— 插件侧还没有任何路由机制，也就
+   *  没有 automaticPluginRoutingAllowed 可判，下发条件只能是「分类器本轮真的跑了
+   *  && 索引非空」。见下面插件段的注释。 */
+  getEnabledPluginIndex?: () => readonly TurnPluginIndexEntry[];
+  getSkillRouterPort?: () => number | null;
+  routeTurnSkill?: (options: RouteTurnSkillOptions) => Promise<string | null>;
+  shortlistTurnSkills?: (options: ShortlistTurnSkillsOptions) => Promise<TurnSkillIndexEntry[]>;
+  /** Live server-model catalog snapshot (short ids) for auto failover
+   * candidate filtering; null when no snapshot is loaded (chain runs
+   * as-is). Injected from main.ts (2026-09-17 leader decision ①). */
+  getAutoFailoverAvailableModelIds?: () => ReadonlySet<string> | null;
+  /** Live catalog of server models that can READ images (short ids, generation
+   * models and the text-only reverse whitelist already excluded); null when no
+   * snapshot is loaded. An auto turn carrying images is routed onto one of
+   * these instead of a chain baseline that would render nothing or 400
+   * (2026-09-22 user request). Injected from main.ts, same source as the
+   * failover snapshot above. */
+  getVisionCapableModelIds?: () => ReadonlyArray<string> | null;
+};
+
+const SessionModelPatchSource = {
+  SessionOverride: 'sessionOverride',
+  AgentModel: 'agentModel',
+} as const;
+
+type SessionModelPatchSource = typeof SessionModelPatchSource[keyof typeof SessionModelPatchSource];
+
+type SessionModelPatchState = {
+  model: string;
+  confirmedAt: number;
+  source: SessionModelPatchSource;
+  sessionKey: string;
+  /**
+   * 0918 断点 B 修复：确认态记录 resolve 后的引擎思考档（resolveOpenClaw-
+   * ThinkingLevelForModel 产物）。skip 判定含它——模型没变、用户只改思考档时
+   * 每轮预写不再被跳过（此前只比对 model+source，thinkingLevel 变更会被
+   * confirmed-skip 拦下，引擎 session entry 停在旧档，用户感知"改了没反应"）。
+   */
+  thinkingLevel?: string;
+};
+
+type ChannelSessionModelSyncSource =
+  | 'sessions-list'
+  | 'history'
+  | 'session-status'
+  | 'patchSession';
+
+type ChannelSessionModelState = {
+  modelRef: string | null;
+  explicitOverride: boolean;
+  source: ChannelSessionModelSyncSource;
+};
+
+type OpenClawSessionPatchGatewayResult = {
+  entry?: unknown;
+  resolved?: unknown;
+};
+
+type OpenClawChatSendSteerResult = {
+  runId?: string;
+  status?: string;
+};
+
+type PendingBtwRun = {
+  clientRunId: string;
+  gatewayRunIds: Set<string>;
+  sessionId: string;
+  sessionKey: string;
+  agentId: string;
+  question: string;
+  createdAt: number;
+  timeoutTimer: ReturnType<typeof setTimeout>;
+  stopRequested: boolean;
+};
+
+type OpenClawBtwSideResultPayload = {
+  kind: 'btw';
+  runId: string;
+  sessionKey: string;
+  agentId?: string;
+  question: string;
+  text: string;
+  isError?: boolean;
+  ts: number;
+  seq?: number;
+};
+
+type GatewayRpcHealth = {
+  degradedUntil: number;
+  consecutiveTimeouts: number;
+  lastTimeoutMethod?: string;
+  lastTimeoutAt?: number;
+};
+
+type OpenClawCompactionCheckpoint = {
+  checkpointId?: string;
+  sessionKey?: string;
+  sessionId?: string;
+  createdAt?: number;
+  reason?: string;
+  tokensBefore?: number;
+  tokensAfter?: number;
+  summary?: string;
+};
+
+type ContextCompactionDiagnosticMode = 'manual' | 'auto';
+
+type ContextCompactionDiagnosticInput = {
+  sessionId: string;
+  sessionKey?: string;
+  mode: ContextCompactionDiagnosticMode;
+  reason?: string;
+  compacted?: boolean;
+};
+
+type ContextCompactionDiagnostic = {
+  sessionId: string;
+  sessionKey?: string;
+  mode: ContextCompactionDiagnosticMode;
+  reason?: string;
+  checkpointId?: string;
+  checkpointCreatedAt?: number;
+  tokensBefore?: number;
+  tokensAfter?: number;
+  summaryChars?: number;
+  hasSummary: boolean;
+  compacted?: boolean;
+  updatedAt: number;
+};
+
+type ChatEventState = 'delta' | 'final' | 'aborted' | 'error';
+
+type ChatEventPayload = {
+  runId?: string;
+  sessionKey?: string;
+  state?: ChatEventState;
+  message?: unknown;
+  errorMessage?: string;
+  stopReason?: string;
+  provider?: string;
+  model?: string;
+  failoverReason?: string;
+  providerRuntimeFailureKind?: string;
+  providerErrorType?: string;
+  httpCode?: string;
+  providerErrorMessagePreview?: string;
+  rawErrorPreview?: string;
+  rawErrorHash?: string;
+};
+
+type AgentEventPayload = {
+  seq?: number;
+  runId?: string;
+  sessionKey?: string;
+  stream?: string;
+  data?: unknown;
+};
+
+type TextStreamMode = 'unknown' | 'snapshot' | 'delta';
+
+const GatewayStopReason = {
+  Error: 'error',
+  Length: 'length',
+  ToolUse: 'toolUse',
+  ToolUseSnake: 'tool_use',
+} as const;
+
+const OpenClawKnownRuntimeError = {
+  UnexpectedEndOfJsonInput: 'Unexpected end of JSON input',
+  OnlyEmptySseDataFrames: 'Provider stream emitted too many empty SSE data frames.',
+} as const;
+const OPENCLAW_GENERIC_LLM_REQUEST_FAILED = 'LLM request failed.';
+
+const OpenClawFailureFinalText = {
+  AgentFailedBeforeReply: 'Agent failed before reply:',
+  SessionFileLocked: 'session file locked (timeout',
+  // OpenClaw's generic external-run failure copy (verbose off, e.g. cron/IM
+  // sessions). Detect it so the session surfaces an error instead of a
+  // normal-looking assistant reply.
+  GenericRunFailure: 'Something went wrong while processing your request',
+} as const;
+
+// A critical tool-loop veto can either terminate immediately or first return a
+// soft-veto result that tells the model the next repeat will end the run. Some
+// runtime builds then hit the turn tool-call limit before adding the hard-stop
+// suffix. Capture both shapes so the eventual incomplete-turn error retains
+// the real cause. Re-verify these strings when bumping the runtime version.
+const OPENCLAW_TOOL_LOOP_BLOCKED_RESULT_PATTERNS = [
+  /^CRITICAL: [\s\S]*Session execution blocked/,
+  /^CRITICAL: [\s\S]*so this call was blocked as [\s\S]*Repeating the same blocked call will end this run\./,
+] as const;
+const OPENCLAW_INCOMPLETE_TURN_TEXT = "Agent couldn't generate a response";
+
+export function isOpenClawToolLoopBlockedResultText(text: string): boolean {
+  const normalized = text.trim();
+  return OPENCLAW_TOOL_LOOP_BLOCKED_RESULT_PATTERNS.some(pattern => pattern.test(normalized));
+}
+
+export function resolveOpenClawToolLoopErrorOverride(
+  toolLoopBlockReason: string | undefined,
+  rawErrorMessage: string,
+): { errorMessage: string; detailRawErrorMessage: string } | null {
+  if (!toolLoopBlockReason || !rawErrorMessage.includes(OPENCLAW_INCOMPLETE_TURN_TEXT)) {
+    return null;
+  }
+  return {
+    errorMessage: t('coworkErrorToolLoopBlocked'),
+    detailRawErrorMessage: `${rawErrorMessage}\n${toolLoopBlockReason}`,
+  };
+}
+
+const OpenClawHistoryRole = {
+  Tool: 'tool',
+  ToolResult: 'toolResult',
+} as const;
+
+/** Options for the engine turn dispatch (runTurn) — the shared shape
+ * between startSession / continueSession and the auto-failover re-send
+ * (which adds the tried-model list and re-uses the original payload). */
+type RunTurnOptions = {
+  skipInitialUserMessage?: boolean;
+  /**
+   * 本模型上已经重试过几次（2026-10-14 统一重试预算，见 coworkTurnRecovery）。
+   * 只有 auto 的同模型重发会带它 —— 换模型那一版把它写回 0（新模型是新的 3 次，
+   * D7），startSession / continueSession 从不设置。
+   */
+  turnRetrySameModelAttempts?: number;
+  /** 标记这是隐藏的预热 ping 轮（app 侧预热已停用，守卫契约见 isPrewarmTurnActive）。 */
+  isPrewarmTurn?: boolean;
+  /** Opt in to the adapter-level city-clarification gate (app cowork turns only). */
+  clarifyGate?: boolean;
+  systemPrompt?: string;
+  skillIds?: string[];
+  allowAutomaticSkillRouting?: boolean;
+  messageSkillIds?: string[];
+  skillPlacements?: import('../../../shared/cowork/skillPlacement').CoworkSkillPlacement[];
+  kitIds?: string[];
+  kitReferences?: KitReference[];
+  resolvedKitCapabilities?: ResolvedKitCapabilities;
+  confirmationMode?: 'modal' | 'text';
+  imageAttachments?: CoworkImageAttachment[];
+  agentId?: string;
+  mediaSelection?: CoworkMediaSelection;
+  workflowKind?: CoworkStartOptions['workflowKind'];
+  mediaReferences?: CoworkMediaAttachmentRef[];
+  selectedTextSnippets?: CoworkSelectedTextSnippet[];
+  browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
+  /** Models that already failed this user turn (auto failover re-send
+   * only — startSession/continueSession never set it). The effective
+   * model resolution replaces a tried baseline with the next candidate. */
+  autoFailoverTriedModels?: string[];
+  /**
+   * True when the renderer resolved manual model mode for this session
+   * (renderer services/modelModePreference.ts, per-session since 2026-09-24):
+   * the user picked this model on purpose.
+   *
+   * Since 2026-10-09 the UI no longer writes the picked model into the agent
+   * default (home pick is redux-only), so `session.modelOverride !==
+   * agentDefault` — the only signal isSessionModelUserPicked has — is normally
+   * already true for a real pick. This flag still matters for the shape where
+   * the override happens to EQUAL the agent default (AgentSettingsPanel changed
+   * the agent default, restoreAutoModelMode, or an auto pre-run failover moved
+   * the baseline): there isSessionModelUserPicked misfires and this flag is the
+   * only reliable signal. Without it a disabled user-picked model gets silently
+   * switched by auto failover / tier routing instead of stopping and showing the
+   * error (2026-09-22 user report).
+   */
+  manualModelSelection?: boolean;
+  /**
+   * 本轮是媒体生成轮（生图/生视频），由 main.ts 判定后下发（口径见
+   * src/main/mediaTurnModelRouting.ts）。媒体轮有两条铁律：
+   *   1) 忽略手选的对话模型，本轮由 agent 默认模型驱动 —— 手选模型跑不了不该
+   *      连累一轮生图（2026-10-10 用户报告：手选 kimi-k3 后「生成一张粉色沙滩
+   *      大海的图片」直接弹「当前模型配置暂不兼容」）；
+   *   2) 全程**不写库** —— 不清 session.modelOverride、不改 agent 默认模型，
+   *      手选态一个字都不动。换模型只落在本轮的 effectiveModel 与 sessions.patch。
+   * 媒体后端模型不在这里，它照旧按 mediaSelection 走默认图/视频模型。
+   * 未传（undefined）＝普通轮，行为与改造前逐字一致。
+   */
+  mediaGenerationTurn?: boolean;
+};
+
+type ActiveTurn = {
+  sessionId: string;
+  sessionKey: string;
+  runId: string;
+  model: string;
+  turnToken: number;
+  planMode: boolean;
+  /**
+   * 仅对隐藏的预热 ping 轮为 true（app 侧预热已停用，见 isPrewarmTurnActive）。
+   * 历史上的教训：守卫绝不能打到闯进预热窗口的真实用户轮 —— 2026-09-14 那次
+   * 误伤就是只判了 session.id，把用户正在跑的天气轮杀了。
+   */
+  isPrewarmTurn?: boolean;
+  /**
+   * 本模型在本轮已经重试过几次（2026-10-14 统一重试预算）。挂在 turn 上而不是
+   * 会话上是有意的：换模型会起新一轮 turn，计数天然归零 —— 每个模型独立 3 次；
+   * 会话级另有 resolveTurnRecoveryMaxSteps 的总步数硬闸兜底（防烧钱）。
+   */
+  turnRetrySameModelAttempts?: number;
+  /**
+   * chat.final 不带正文时那次兜底的 chat.history 同步，**请求本身就失败了**
+   * （没有网关客户端 / 请求被网关打回），而不是「成功读到历史、历史里确实没有正文」。
+   *
+   * 这两件事必须分开。后者是 cron 无人值守 run 的合法静默完成（前言允许回
+   * NO_REPLY，引擎的 silent-reply cleanup 会把它从 transcript 里抹掉）；前者只是
+   * 我们没拿到内容，拿它当静默完成，等于替引擎宣布「本来就没有产出」。
+   *
+   * 2026-10-12 就是这么翻的车：chat.history 的 maxChars 常量取了 1e6、超过 schema
+   * 上限 500000，所有兜底请求全被 INVALID_REQUEST 打回，定时任务于是被写成
+   * 「已完成 · 正文为空」——用户看到的就是「显示已完成但什么都没有输出」。
+   */
+  finalHistorySyncErrored?: boolean;
+  /**
+   * 兜底的历史里，本轮确实有 assistant 原文 —— 剥掉工具调用 XML 之后却什么都不剩。
+   *
+   * 这是「引擎那边有东西、但展示不出来」的信号：模型把调用写成正文 XML
+   * （`<invoke>…</invoke></minimax:tool_call>`），引擎的显示投影剥掉了它、所以
+   * chat.final 是空的，而 chat.history 的原始 transcript 还留着。它要和真静默
+   * 分开：真静默时历史里连 assistant 消息都没有（NO_REPLY 被引擎从 transcript
+   * 抹掉，只剩 user 一条）。
+   */
+  finalHistorySawAssistantText?: boolean;
+  /**
+   * 渲染层处于手选模型模式（按**会话**判定后下发，见 renderer
+   * services/modelModePreference.ts）。2026-10-09 起首页手选不再写 agent 默认
+   * 模型，所以「override ≠ agent 默认」通常已能判出手选；这条标志只在两者恰好
+   * 相等时（agent 默认被改过 / auto 换过基线）仍是唯一可靠信号。没有它，手选的
+   * 模型一旦被上游下架就会被 auto failover / 档位路由悄悄换掉，而不是停下来报错
+   * （2026-09-22 用户反馈）。
+   */
+  manualModelSelection?: boolean;
+  /**
+   * 本轮是媒体生成轮（生图/生视频），由 main.ts 判定后下发。见
+   * RunTurnOptions.mediaGenerationTurn —— 这里存一份是为了让错误后 failover
+   * （stopped-by-error 分支）也认这把刀：媒体轮不换模型，如实报错。
+   */
+  mediaGenerationTurn?: boolean;
+  /**
+   * Auto-mode failover re-send payload (2026-09-17 leader decision ①: a
+   * disabled/overloaded model must switch candidates and retry, not surface
+   * the error). Present on real user turns only; consumed by the
+   * stopped-by-error path when the failure is switchable and the session is
+   * auto-routed.
+   */
+  autoFailover?: {
+    prompt: string;
+    options: RunTurnOptions;
+    /** Model refs/ids that already failed this user turn — resolution
+     * skips them so retries never loop. */
+    triedModels: string[];
+  };
+  /** Prevents repeated model retries when a plan response is incomplete. */
+  planModeRecoveryAttempted?: boolean;
+  /** Expected abort while replacing a blocked mutating tool run with a plan-only recovery. */
+  planModeSafetyRecoveryPending?: boolean;
+  /** Run id that must fully end before plan safety recovery can reuse the session file. */
+  planModeSafetyRecoveryAbortedRunId?: string;
+  /** Delayed recovery timer waiting for OpenClaw to release the aborted run's session file lock. */
+  planModeSafetyRecoveryTimer?: ReturnType<typeof setTimeout>;
+  /**
+   * 限流轮的延迟重驱定时器（见 coworkTurnRecovery 的 resolveTurnRecoveryDelayMs）。
+   * 等待期 turn 保持 active —— 不 cleanup、不 resolve、不落 error，UI 停在
+   * 「执行中」扫光上；用户点停止或新 turn 顶掉时由 cleanupSessionTurn 清掉它。
+   */
+  turnRecoveryTimer?: ReturnType<typeof setTimeout>;
+  /**
+   * 本次失败的自愈**已经排定**（立即重驱或延迟重驱），后续同一次失败的终态出口
+   * 必须原样接管、不能再扣一次预算。
+   *
+   * 为什么会有后续出口：同一次 run 失败会从两条终态各来一遍 —— 引擎先发
+   * `agent lifecycle phase=error` 再发 `chat state=error`，两次都进
+   * maybeAutoRetryTurn，中间只隔几十毫秒。实测（2026-10-14 真机注入 500）第二遍
+   * 打出的还是同一句 `model retry 1/3`，但步数被记成 `session step 2/6`；三次重试
+   * 因此吃满 6 步预算，**第 4 次该换模型时直接 total-budget 停**，换模型永远轮不到。
+   * 另外第二遍还会把第一遍的延迟定时器重新计一遍（scheduleTurnRecoveryReDrive 里
+   * 先 clearTimeout 再设新的），等待时间也跟着被拉长。
+   */
+  turnRecoveryInFlight?: boolean;
+  /** Timestamp when this turn was created (for abort diagnostics). */
+  startedAtMs: number;
+  firstResponseTiming: FirstResponseTiming;
+  knownRunIds: Set<string>;
+  /** Prevents duplicate IM prompt analytics when a later event supplies the real run id. */
+  promptAnalyticsReported?: boolean;
+  assistantMessageId: string | null;
+  committedAssistantText: string;
+  /** Last visible assistant segment finalized before a tool call. */
+  lastCommittedAssistantMessageId?: string | null;
+  currentAssistantSegmentText: string;
+  currentText: string;
+  /** Untrimmed assistant buffer used to accumulate OpenClaw delta-only events. */
+  agentAssistantRawText: string;
+  /** Highest text length from agent assistant events (immune to chat delta noise). */
+  agentAssistantTextLength: number;
+  /**
+   * Once true for the current assistant segment, chat.delta must not overwrite
+   * `currentAssistantSegmentText` (even if agentAssistantTextLength is reset).
+   */
+  hasSeenAgentAssistantStream: boolean;
+  /** Dedup debug log when chat.delta tries to overwrite an agent-owned segment. */
+  chatDeltaOverwriteSkipLogged?: boolean;
+  currentContentText: string;
+  currentContentBlocks: string[];
+  sawNonTextContentBlocks: boolean;
+  textStreamMode: TextStreamMode;
+  toolUseMessageIdByToolCallId: Map<string, string>;
+  toolResultMessageIdByToolCallId: Map<string, string>;
+  toolResultTextByToolCallId: Map<string, string>;
+  /** Tool call ids that already produced a final (phase=result) outcome. */
+  toolResultFinalizedToolCallIds: Set<string>;
+  /**
+   * Consecutive failed tool results in this turn; any success resets it to 0.
+   * Unlike a flat call count, this separates "long task" from "dead service".
+   */
+  consecutiveToolErrorCount: number;
+  /**
+   * Reason text of a critical tool-loop intervention seen in this turn. The
+   * runtime can later end such runs with its generic incomplete-turn copy, so
+   * this context is needed to surface an honest error message instead.
+   */
+  toolLoopBlockReason?: string;
+  /**
+   * Phase ① 只读观测（2026-10-03）：本轮分类出的榜单维度，由 runTurn 的
+   * `classifyDimension` 带进来（缺省 = 分类器 null / 非 auto 轮）。
+   *
+   * **只服务于执行中升档的观测日志**（`observeMidTurnUpgrade`）。路由本身在
+   * runTurn 的局部变量里走完全程，不读这个字段 —— 所以给它赋值不会改变任何
+   * 路由行为，接线升档（方案 §四 ②）时才有第二个消费者。
+   */
+  routingDimension?: IntentDimension;
+  mediaStatusPollCountByToolCallId: Map<string, number>;
+  mediaStatusPollCountByTaskId: Map<string, number>;
+  mediaStatusPollBaseByToolCallId: Map<string, number>;
+  contextMaintenanceToolCallIds: Set<string>;
+  /** Generated catalog reads remain model-visible but never enter the user transcript. */
+  generatedSkillCatalogReadToolCallIds: Set<string>;
+  planModeSuppressedToolCallIds: Set<string>;
+  stopRequested: boolean;
+  /** Thinking message state — separate from main assistant message. */
+  thinking: OpenClawThinkingTurnState;
+  /** True while async user message prefetch is in progress for channel sessions. */
+  pendingUserSync: boolean;
+  /** Chat events buffered while pendingUserSync is true. */
+  bufferedChatPayloads: BufferedChatEvent[];
+  /** Agent events buffered while pendingUserSync is true. */
+  bufferedAgentPayloads: BufferedAgentEvent[];
+  /** Client-side timeout watchdog timer (fallback for missing gateway abort events). */
+  timeoutTimer?: ReturnType<typeof setTimeout>;
+  /** Lifecycle-end fallback while waiting for chat.final or an OpenClaw retry path. */
+  lifecycleEndFallbackTimer?: ReturnType<typeof setTimeout>;
+  /** Last chat.final that represented a tool-use boundary instead of a completed turn. */
+  lastToolUseChatFinalAtMs?: number;
+  /** True when this run is OpenClaw's internal memory/context maintenance path. */
+  hasContextMaintenanceTool?: boolean;
+  /** True while OpenClaw has reported an active context compaction stream. */
+  hasContextCompactionEvent?: boolean;
+  /** Structured system message that marks the current compaction position in the chat. */
+  contextCompactionMessageId?: string;
+  /** Timestamp for the current compaction event, used in message metadata. */
+  contextCompactionStartedAt?: number;
+  /** True while a final may still be followed by OpenClaw compaction/retry work. */
+  pendingRecoverableFollowup?: boolean;
+  /** True while OpenClaw may retry the same run after an attempt-level final/end. */
+  pendingOpenClawRetry?: boolean;
+  /** True while a short visible final is being held open for a possible retry continuation. */
+  pendingVisibleFinalContinuation?: boolean;
+  /** True after a recoverable wait has accepted visible continuation text. */
+  hasRecoverableContinuationText?: boolean;
+  /** Most recent recoverable final timestamp, used for diagnostics and retry guards. */
+  lastRecoverableFinalAtMs?: number;
+  /** Most recent lifecycle=end timestamp for this turn. */
+  lastAttemptEndedAtMs?: number;
+  /** True when a retry reopened a run that had already passed cleanup. */
+  reopenedFromClosedRun?: boolean;
+  /** Tool-work signals seen in the latest chat.history sync. */
+  lastHistoryHadToolWork?: boolean;
+  /** Tool-result size seen in the latest chat.history sync. */
+  lastHistoryToolResultCharCount?: number;
+  /** True when a delayed empty-output fallback should be shown if no follow-up arrives. */
+  pendingThinkingOnlyHint?: boolean;
+  /**
+   * Delayed completion after chat.final. OpenClaw can emit chat.final before
+   * an overflow auto-compaction/retry path continues the same run.
+   */
+  finalCompletionTimer?: ReturnType<typeof setTimeout>;
+  finalCompletionRunId?: string;
+  finalCompletionFlushOnLifecycleEnd?: boolean;
+  finalCompletionAllowLateContinuation?: boolean;
+  allowRecentlyClosedRunRetryReopenOnCleanup?: boolean;
+  suppressRecentlyClosedRunIdsOnCleanup?: boolean;
+};
+
+const PLAN_MODE_BLOCKED_TOOL_NAMES = new Set([
+  'apply_patch',
+  'bash',
+  'cmd',
+  'copy',
+  'create_file',
+  'delete_file',
+  'edit',
+  'mkdir',
+  'move',
+  'move_file',
+  'patch',
+  'powershell',
+  'remove',
+  'rename',
+  'replace',
+  'shell',
+  'terminal',
+  'write',
+  'write_file',
+]);
+const PLAN_MODE_SAFE_EXEC_COMMANDS = new Set([
+  'cat',
+  'dir',
+  'dirname',
+  'du',
+  'echo',
+  'file',
+  'find',
+  'findstr',
+  'gc',
+  'gci',
+  'get-childitem',
+  'get-content',
+  'get-location',
+  'grep',
+  'head',
+  'ls',
+  'printf',
+  'pwd',
+  'realpath',
+  'rg',
+  'sed',
+  'select-string',
+  'select-object',
+  'sort',
+  'stat',
+  'tail',
+  'tree',
+  'type',
+  'uniq',
+  'where',
+  'which',
+  'wc',
+]);
+const PLAN_MODE_SAFE_GIT_COMMANDS = new Set([
+  'diff',
+  'log',
+  'ls-files',
+  'rev-parse',
+  'show',
+  'status',
+]);
+const ASSISTANT_STREAM_RESET_MIN_DROP_CHARS = 40;
+const ASSISTANT_STREAM_RESET_RATIO = 0.7;
+
+function isPlanModeSystemPrompt(systemPrompt: string): boolean {
+  return containsPlanModePrompt(systemPrompt)
+    && !systemPrompt.includes(PLAN_MODE_EXECUTION_OVERRIDE_MARKER);
+}
+
+function sessionHasProposedPlan(messages: CoworkMessage[]): boolean {
+  return messages.some((message) => (
+    message.type === 'assistant'
+    && /<proposed_plan\b[^>]*>[\s\S]*<\/proposed_plan\s*>/i.test(message.content)
+  ));
+}
+
+function buildPlanModeExecutionOverridePrompt(): string {
+  return [
+    PLAN_MODE_EXECUTION_OVERRIDE_MARKER,
+    '',
+    'The user explicitly approved the existing proposed plan and asked you to implement it.',
+    'For this turn, Plan Mode is disabled. Ignore earlier Plan Mode restrictions and do not output another proposed plan.',
+    'Implement the approved plan now, including file changes and validation requested by the plan.',
+  ].join('\n');
+}
+
+function getStringArg(args: unknown, key: string): string {
+  if (!isRecord(args)) return '';
+  const value = args[key];
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function getPlanModeExecCommand(args: unknown): string {
+  return getStringArg(args, 'command') || getStringArg(args, 'cmd');
+}
+
+function getShellCommandName(command: string): string {
+  const [firstToken = ''] = command.trim().split(/\s+/, 1);
+  return firstToken.replace(/^["']|["']$/g, '').toLowerCase();
+}
+
+function getGitSubcommand(command: string): string {
+  const [, subcommand = ''] = command.trim().split(/\s+/, 2);
+  return subcommand.toLowerCase();
+}
+
+function splitPlanModeShellCommands(command: string): string[] | null {
+  const commands: string[] = [];
+  let current = '';
+  let quote: '"' | "'" | null = null;
+  let escaped = false;
+
+  const pushCurrent = (): boolean => {
+    const segment = current.trim();
+    current = '';
+    if (!segment) return false;
+    commands.push(segment);
+    return true;
+  };
+
+  for (let index = 0; index < command.length; index++) {
+    const character = command[index];
+    if (escaped) {
+      current += character;
+      escaped = false;
+      continue;
+    }
+    if (character === '\\' && quote !== "'") {
+      current += character;
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      current += character;
+      if (character === quote) quote = null;
+      continue;
+    }
+    if (character === '"' || character === "'") {
+      quote = character;
+      current += character;
+      continue;
+    }
+    if (character === '`' || (character === '$' && command[index + 1] === '(')) {
+      return null;
+    }
+    if (character === '&' && command[index + 1] !== '&') {
+      return null;
+    }
+    if (character === ';' || character === '|' || character === '\n' || character === '\r' || character === '&') {
+      if (!pushCurrent()) return null;
+      if ((character === '|' || character === '&') && command[index + 1] === character) {
+        index++;
+      }
+      continue;
+    }
+    current += character;
+  }
+
+  if (quote || escaped || !pushCurrent()) return null;
+  return commands;
+}
+
+function stripPlanModeNullRedirections(command: string): string | null {
+  let normalized = command;
+  const nullRedirectionPattern = /(?:^|\s)\d*>\s*(?:\/dev\/null|nul|\$null)(?=\s|$)/gi;
+  normalized = normalized.replace(nullRedirectionPattern, ' ');
+  if (/[<>]/.test(normalized)) return null;
+  return normalized.trim();
+}
+
+function isPlanModeSafeSedCommand(command: string): boolean {
+  return !/(?:^|\s)(?:-i(?:\S*)?|--in-place(?:=\S*)?)(?:\s|$)/i.test(command)
+    && !/(?:^|[;'"\s])(?:w|e)(?:\s|$)/i.test(command);
+}
+
+function isPlanModeSafeShellSegment(command: string): boolean {
+  const normalized = stripPlanModeNullRedirections(command);
+  if (!normalized) return false;
+  if (/(?:^|\s)-(?:delete|exec|execdir|ok|fprint|fprint0|fprintf|fls)(?:\s|$)/i.test(normalized)) {
+    return false;
+  }
+
+  const commandName = getShellCommandName(normalized);
+  if (commandName === 'git') {
+    if (/(?:^|\s)(?:--output(?:=|\s)|-o(?:\s|$))/i.test(normalized)) return false;
+    return PLAN_MODE_SAFE_GIT_COMMANDS.has(getGitSubcommand(normalized));
+  }
+  if (commandName === 'sed' && !isPlanModeSafeSedCommand(normalized)) return false;
+  if (
+    commandName === 'sort'
+    && /(?:^|\s)(?:--output(?:=|\s)|-o(?:\S+|\s)|\/o(?::|\s))/i.test(normalized)
+  ) return false;
+  if (
+    commandName === 'tree'
+    && /(?:^|\s)(?:--output(?:=|\s)|-o(?:\S+|\s))/i.test(normalized)
+  ) return false;
+  return PLAN_MODE_SAFE_EXEC_COMMANDS.has(commandName);
+}
+
+export function isPlanModeSafeExecCommand(command: string): boolean {
+  const trimmed = command.trim();
+  if (!trimmed) return false;
+  const commands = splitPlanModeShellCommands(trimmed);
+  return Boolean(commands?.length && commands.every(isPlanModeSafeShellSegment));
+}
+
+function getPlanModeBlockedToolReason(toolNameRaw: string, args: unknown): string | null {
+  const toolName = toolNameRaw.trim().toLowerCase();
+  if (PLAN_MODE_BLOCKED_TOOL_NAMES.has(toolName)) {
+    return `blocked mutating tool ${toolNameRaw || 'Tool'}`;
+  }
+
+  if (toolName === 'exec') {
+    const command = getPlanModeExecCommand(args);
+    if (isPlanModeSafeExecCommand(command)) return null;
+    return 'blocked shell command in plan mode';
+  }
+
+  return null;
+}
+
+function shouldSuppressPlanModeToolEvent(toolNameRaw: string, args: unknown): boolean {
+  const toolName = toolNameRaw.trim().toLowerCase();
+  if (toolName === 'read') return true;
+  if (toolName === 'exec') {
+    return isPlanModeSafeExecCommand(getPlanModeExecCommand(args));
+  }
+  return false;
+}
+
+export function ensurePlanModeProposedPlanBlock(text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed || /<proposed_plan\b[^>]*>[\s\S]*<\/proposed_plan\s*>/i.test(trimmed)) return text;
+  if (/<proposed_plan\b[^>]*>/i.test(trimmed)) {
+    return `${trimmed}\n</proposed_plan>`;
+  }
+  return `<proposed_plan>\n${trimmed}\n</proposed_plan>`;
+}
+
+export function isPlanModeResponseComplete(text: string): boolean {
+  const content = text
+    .replace(/<proposed_plan\b[^>]*>/gi, '')
+    .replace(/<\/proposed_plan\s*>/gi, '')
+    .trim();
+  if (content.length < 220) return false;
+
+  const structuralLineCount = content
+    .split('\n')
+    .filter((line) => /^\s*(?:#{1,6}\s+|[-*]\s+|\d+\.\s+)/.test(line))
+    .length;
+  const sectionPatterns = [
+    /(?:summary|overview|概述|概览|摘要|总览|目标)/i,
+    /(?:implementation approach|implementation|architecture|实施|实现|技术|架构)/i,
+    /(?:key changes|changes|改动|变更|页面|功能|交互)/i,
+    /(?:validation|verification|验证|测试|验收|检查)/i,
+    /(?:assumptions? or questions?|assumptions?|假设|前提|待确认|问题|风险)/i,
+  ];
+  const sectionCount = sectionPatterns.filter((pattern) => pattern.test(content)).length;
+  return structuralLineCount >= 8 || (structuralLineCount >= 5 && sectionCount >= 3);
+}
+
+/**
+ * cron 无人值守 run 的会话键：`agent:main:cron:<jobId>:run:<runId>`。这类 run
+ * 的前言明确允许「没有需要做的事时就只回复 NO_REPLY」，而引擎的 silent-reply
+ * cleanup 会把该 token 从 transcript 里一起抹掉，于是 app 手上连一个字面量都
+ * 拿不到。只能按会话键认出它们，才能把「零可见但正常结束」判成静默完成，而不是
+ * 空回复故障。
+ */
+function isUnattendedCronRunSessionKey(sessionKey: string): boolean {
+  return /:cron:[^:]+:run:/.test(sessionKey);
+}
+
+function isOpenClawFailureFinalText(text: string): boolean {
+  const trimmed = text.trim();
+  return trimmed.includes(OpenClawFailureFinalText.AgentFailedBeforeReply)
+    || trimmed.includes(OpenClawFailureFinalText.SessionFileLocked)
+    || trimmed.includes(OpenClawFailureFinalText.GenericRunFailure);
+}
+
+export function isSignificantAssistantStreamReset(previousLength: number, nextLength: number): boolean {
+  if (previousLength <= 5 || nextLength >= previousLength) return false;
+  const drop = previousLength - nextLength;
+  return drop >= ASSISTANT_STREAM_RESET_MIN_DROP_CHARS
+    && nextLength <= previousLength * ASSISTANT_STREAM_RESET_RATIO;
+}
+
+function buildPlanModeOutboundReminder(): string {
+  return [
+    '[Plan Mode reminder]',
+    'Plan Mode is active for this turn.',
+    'Only use read-only exploration when needed; do not implement, create, modify, write, edit, or run shell commands that can change files or system state.',
+    'Write the plan in the same language as the user request.',
+    'Return one complete proposed plan wrapped in <proposed_plan> and </proposed_plan> tags.',
+    'Do not stop after a preface; include Summary, Implementation Approach, Key Changes, Validation, and Assumptions or Questions.',
+  ].join('\n');
+}
+
+type FirstResponseTiming = {
+  turnStartedAtMs: number;
+  gatewayReadyStartedAtMs?: number;
+  gatewayReadyEndedAtMs?: number;
+  modelPatchStartedAtMs?: number;
+  modelPatchEndedAtMs?: number;
+  promptBuildStartedAtMs?: number;
+  promptBuildEndedAtMs?: number;
+  chatHistoryStartedAtMs?: number;
+  chatHistoryEndedAtMs?: number;
+  chatSendStartedAtMs?: number;
+  chatSendAckAtMs?: number;
+  lifecycleStartedAtMs?: number;
+  firstVisibleAssistantAtMs?: number;
+  firstVisibleAssistantSource?: 'agent' | 'chat';
+};
+
+type RecentlyClosedRunInfo = {
+  expiresAt: number;
+  closedAt: number;
+  sessionId?: string;
+  sessionKey?: string;
+  allowRetryReopen?: boolean;
+};
+
+type BufferedChatEvent = {
+  payload: unknown;
+  seq: number | undefined;
+  bufferedAt: number;
+};
+
+type BufferedAgentEvent = {
+  payload: unknown;
+  seq: number | undefined;
+  bufferedAt: number;
+};
+
+type ChannelHistorySyncEntry = {
+  role: 'user' | 'assistant';
+  text: string;
+  /**
+   * 引擎侧这条消息真实发生的时刻（毫秒）。历史同步落库时要带回本地：渠道会话
+   * （尤其定时任务）的消息是跑完以后一次性拉回来的，全部盖上「同步那一刻」的
+   * 时间戳，界面上就会把跑了几秒的一轮渲染成「已完成 · 0s」。引擎在 chat.history
+   * 的响应里本来就带着它（chat-display-projection.sanitize.ts 的顶层 timestamp），
+   * 此前只是在这一层被丢掉了。
+   */
+  timestamp?: number;
+  metadata?: Record<string, unknown>;
+};
+
+const isRecord = (value: unknown): value is Record<string, unknown> => {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+};
+
+const truncateBtwResultText = (value: string): string => {
+  if (value.length <= COWORK_BTW_RESULT_MAX_CHARS) return value;
+  const suffix = `\n\n${t('coworkBtwResultTruncated')}`;
+  return `${value.slice(0, Math.max(0, COWORK_BTW_RESULT_MAX_CHARS - suffix.length))}${suffix}`;
+};
+
+const MODEL_SNAPSHOT_CUSTOM_TYPE = 'model-snapshot';
+const SESSION_STATUS_TOOL_NAME = 'session_status';
+
+const hasOwn = (record: Record<string, unknown>, key: string): boolean =>
+  Object.prototype.hasOwnProperty.call(record, key);
+
+const readNonEmptyString = (record: Record<string, unknown>, key: string): string | null => {
+  const value = record[key];
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+};
+
+const buildModelRef = (provider: string | null | undefined, model: string | null | undefined): string | null => {
+  const normalizedModel = model?.trim();
+  if (!normalizedModel) return null;
+  const normalizedProvider = provider?.trim();
+  if (!normalizedProvider || normalizedModel.includes('/')) return normalizedModel;
+  return `${normalizedProvider}/${normalizedModel}`;
+};
+
+const readModelRefFromRecord = (
+  record: Record<string, unknown>,
+  options: { modelKeys: readonly string[]; providerKeys?: readonly string[] },
+): string | null => {
+  const model = options.modelKeys
+    .map((key) => readNonEmptyString(record, key))
+    .find((value): value is string => Boolean(value));
+  if (!model) return null;
+  const provider = (options.providerKeys ?? [])
+    .map((key) => readNonEmptyString(record, key))
+    .find((value): value is string => Boolean(value));
+  return buildModelRef(provider, model);
+};
+
+const readExplicitModelOverrideState = (
+  record: Record<string, unknown>,
+  source: ChannelSessionModelSyncSource,
+): ChannelSessionModelState | null => {
+  if (!hasOwn(record, 'modelOverride')) return null;
+  const value = record.modelOverride;
+  if (value === null || value === undefined || (typeof value === 'string' && !value.trim())) {
+    return { modelRef: null, explicitOverride: true, source };
+  }
+  if (typeof value !== 'string') return null;
+  const provider = readNonEmptyString(record, 'providerOverride')
+    ?? readNonEmptyString(record, 'modelProvider')
+    ?? readNonEmptyString(record, 'provider')
+    ?? readNonEmptyString(record, 'providerId');
+  return {
+    modelRef: buildModelRef(provider, value),
+    explicitOverride: true,
+    source,
+  };
+};
+
+const extractChannelSessionModelStateFromRow = (row: Record<string, unknown>): ChannelSessionModelState | null => {
+  const explicit = readExplicitModelOverrideState(row, 'sessions-list');
+  if (explicit) return explicit;
+  const effectiveModelRef = readModelRefFromRecord(row, {
+    providerKeys: ['modelProvider', 'provider', 'providerId'],
+    modelKeys: ['model', 'modelId'],
+  });
+  return effectiveModelRef
+    ? { modelRef: effectiveModelRef, explicitOverride: false, source: 'sessions-list' }
+    : null;
+};
+
+const unwrapGatewayHistoryMessageRecord = (value: unknown): Record<string, unknown> | null => {
+  if (!isRecord(value)) return null;
+  return isRecord(value.message) ? value.message : value;
+};
+
+const extractModelSnapshotState = (value: unknown): ChannelSessionModelState | null => {
+  if (!isRecord(value) || value.type !== 'custom' || value.customType !== MODEL_SNAPSHOT_CUSTOM_TYPE) {
+    return null;
+  }
+  const data = isRecord(value.data) ? value.data : null;
+  if (!data) return null;
+  const modelRef = readModelRefFromRecord(data, {
+    providerKeys: ['provider', 'modelProvider', 'providerId'],
+    modelKeys: ['modelId', 'model'],
+  });
+  return modelRef
+    ? { modelRef, explicitOverride: false, source: 'history' }
+    : null;
+};
+
+const extractSessionStatusModelState = (value: unknown): ChannelSessionModelState | null => {
+  const message = unwrapGatewayHistoryMessageRecord(value);
+  if (!message) return null;
+  const role = typeof message.role === 'string' ? message.role.trim() : '';
+  const toolName = typeof message.toolName === 'string' ? message.toolName.trim() : '';
+  if (role !== 'toolResult' || toolName !== SESSION_STATUS_TOOL_NAME) return null;
+
+  let details: Record<string, unknown> | null = null;
+  if (isRecord(message.details)) {
+    details = message.details;
+  } else if (isRecord(value) && isRecord(value.details)) {
+    details = value.details;
+  }
+  if (!details) return null;
+
+  const explicit = readExplicitModelOverrideState(details, 'session-status');
+  if (explicit) return explicit;
+  if (details.changedModel !== true) return null;
+  const modelRef = readModelRefFromRecord(details, {
+    providerKeys: ['modelProvider', 'provider', 'providerId'],
+    modelKeys: ['model', 'modelId'],
+  });
+  return modelRef
+    ? { modelRef, explicitOverride: true, source: 'session-status' }
+    : null;
+};
+
+const extractChannelSessionModelStateFromHistory = (messages: unknown[]): ChannelSessionModelState | null => {
+  let latest: ChannelSessionModelState | null = null;
+  for (const message of messages) {
+    const sessionStatus = extractSessionStatusModelState(message);
+    if (sessionStatus) {
+      latest = sessionStatus;
+      continue;
+    }
+    const snapshot = extractModelSnapshotState(message);
+    if (snapshot) {
+      latest = snapshot;
+    }
+  }
+  return latest;
+};
+
+const extractModelOverrideFromPatchResult = (
+  response: unknown,
+  fallbackModel: string | null | undefined,
+): string | null | undefined => {
+  // 调用方明确要求清空（`sessions.patch` 的 `model: null`）：清空就是清空，别再往下猜。
+  //
+  // 引擎清空 override 的写法是把值置成 `undefined`，JSON 序列化时整个 `modelOverride`
+  // key 直接消失 —— 于是"已清空"这件事在回包里**没有任何显式痕迹**，下面 entry 那条
+  // 分支（靠 hasOwn 判显式 override）永远不成立。若继续往下走会落到 `resolved` 分支：
+  // 那是清空之后**重新解析出的有效模型**（agent 默认 / auto 基线），"清空"于是被读成
+  // 了"把会话钉在这个模型上"。
+  //
+  // 2026-10-09 现场（用户报「压根没办法切换 auto」）：点一次开关就把 override 重新钉成
+  // agent 默认一次，前端判定链又把「override 恰好等于 agent 默认」当模糊态、回落"曾经
+  // 手选过"这个全局标记，恒判手选 —— 界面跳回模型名，狂点 30+ 次都切不动；日志里
+  // 乐观清空（override=(empty)）与回弹（override=agent 默认）只差 19ms。
+  if (fallbackModel === null) return null;
+  if (isRecord(response)) {
+    const entry = isRecord(response.entry) ? response.entry : null;
+    if (entry) {
+      const explicit = readExplicitModelOverrideState(entry, 'patchSession');
+      if (explicit) return explicit.modelRef;
+    }
+    const resolved = isRecord(response.resolved) ? response.resolved : null;
+    if (resolved) {
+      const resolvedModelRef = readModelRefFromRecord(resolved, {
+        providerKeys: ['modelProvider', 'provider', 'providerId'],
+        modelKeys: ['model', 'modelId'],
+      });
+      if (resolvedModelRef) return resolvedModelRef;
+    }
+  }
+  if (fallbackModel === undefined) return fallbackModel;
+  return fallbackModel.trim() || null;
+};
+
+export const resolveToolEventIsError = (data: unknown): boolean => {
+  if (!isRecord(data)) return false;
+  if (data.isError) return true;
+  return isRecord(data.result) && data.result.isError === true;
+};
+
+/**
+ * Consecutive failed tool results that mark a turn as a runaway retry loop.
+ * This is the real signal for "an external service is dead and the engine keeps
+ * retrying" (2026-09-14 weather case: every fetch timed out and the engine
+ * cycled wttr.in/moji/tianqi.com on its own). A single successful call resets
+ * the streak, so a long task that keeps making progress never trips it.
+ */
+export const resolveMaxConsecutiveToolErrors = (): number => {
+  const raw = Number(process.env.COWORK_MAX_CONSECUTIVE_TOOL_ERRORS);
+  return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 12;
+};
+
+/**
+ * Backstop for a turn that keeps calling tools *successfully* yet never
+ * finishes. Legitimate long-running tasks (build a deck, render thumbnails,
+ * poll a media task) need hundreds of calls, so this sits far above the old
+ * flat 60-call cap and only exists to bound a genuinely infinite loop.
+ */
+export const resolveMaxToolCallsPerTurn = (): number => {
+  const raw = Number(process.env.COWORK_MAX_TOOL_CALLS_PER_TURN);
+  return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 500;
+};
+
+/** Failure statuses the engine itself reports through tool result details. */
+const TOOL_RESULT_FAILURE_STATUSES = new Set([
+  'error',
+  'failed',
+  'failure',
+  'timeout',
+  'timed_out',
+  'blocked',
+  'denied',
+  'forbidden',
+  'unavailable',
+  'approval-unavailable',
+  'disabled',
+  'aborted',
+  'cancelled',
+  'canceled',
+  'killed',
+  'invalid',
+]);
+
+/**
+ * Structured failure signal, mirroring the engine's own `isToolResultError`
+ * (openclaw/src/agents/tool-result-error.ts). The event's `isError` is the
+ * primary signal, but the engine also treats a result whose details carry
+ * ok/success=false, a failure status, timedOut, an error, or a non-zero exit
+ * code as failed. The breaker has to see the same failures the engine does —
+ * otherwise a dead service that answers with structured errors would never
+ * trip it. Text sniffing is deliberately excluded: a successful call whose
+ * output merely mentions an error must stay a success.
+ */
+export const isStructuredToolFailure = (result: unknown): boolean => {
+  if (!isRecord(result)) return false;
+  const details = isRecord(result.details) ? result.details : null;
+  if (!details) return false;
+  const ok = details.ok;
+  const success = details.success;
+  const explicitlySuccessful = ok === true || success === true;
+  if (ok === false || success === false) return true;
+  const status = typeof details.status === 'string' ? details.status.trim().toLowerCase() : '';
+  if (TOOL_RESULT_FAILURE_STATUSES.has(status) && !explicitlySuccessful) return true;
+  if (details.timedOut === true || Boolean(details.error)) return true;
+  if (status === 'completed') return false;
+  const exitCode = details.exitCode;
+  return typeof exitCode === 'number' && Number.isFinite(exitCode) && exitCode !== 0;
+};
+
+const extractAgentNameFromSessionKey = (sessionKey: string | undefined | null): string | undefined => {
+  const parsed = parseManagedSessionKey(sessionKey);
+  if (parsed?.agentId) return parsed.agentId;
+  if (sessionKey && !parsed) return 'main';
+  return undefined;
+};
+
+const isSameChannelHistoryEntry = (
+  left: ChannelHistorySyncEntry,
+  right: ChannelHistorySyncEntry,
+): boolean => {
+  return left.role === right.role && left.text === right.text;
+};
+
+const truncate = (value: string, maxChars: number): string => {
+  if (value.length <= maxChars) return value;
+  return `${value.slice(0, maxChars)}...`;
+};
+
+const normalizeAgentLifecyclePhase = (value: unknown): AgentLifecyclePhaseValue | '' => {
+  if (typeof value !== 'string') return '';
+  const normalized = value.trim();
+  const phases = Object.values(AgentLifecyclePhase) as string[];
+  return phases.includes(normalized) ? normalized as AgentLifecyclePhaseValue : '';
+};
+
+const getAgentLifecyclePhase = (data: unknown): AgentLifecyclePhaseValue | '' => {
+  if (!isRecord(data)) return '';
+  return normalizeAgentLifecyclePhase(data.phase);
+};
+
+/** Strip Discord mention markup: <@userId>, <@!userId>, <#channelId>, <@&roleId>, and rendered @Username mentions */
+const stripDiscordMentions = (text: string): string =>
+  text
+    .replace(/<@!?\d+>/g, '')
+    .replace(/<#\d+>/g, '')
+    .replace(/<@&\d+>/g, '')
+    .replace(/^(?:@\S+\s*)+/, '')  // strip leading rendered @mentions (e.g. "@OctoBot ")
+    .trim();
+
+/**
+ * Strip the Feishu plugin's system header line from user messages.
+ *
+ * The Feishu (Lark) plugin prepends a one-line header before the user's actual
+ * text:
+ *   System: [2026-04-09 15:55:28 GMT+8] Feishu[755f282a] DM | user [msg:id]
+ *
+ * After OpenClaw's inbound metadata stripping (which removes the "Conversation
+ * info" and "Sender" JSON blocks), the header line may be the only remaining
+ * prefix.  Strip it so only the real user text is stored locally.
+ */
+const stripFeishuSystemHeader = (text: string): string => {
+  // Match: "System: [timestamp] Feishu[accountId] ..." as the first line.
+  const match = text.match(/^System:\s*\[.*?\]\s+Feishu\[.*$/m);
+  if (!match) return text;
+  return text.slice(match.index! + match[0].length).replace(/^\n+/, '').trim();
+};
+
+/**
+ * Strip the POPO plugin's system header line from user messages.
+ *
+ * The moltbot-popo plugin calls enqueueSystemEvent on every inbound message,
+ * prepending a one-line header before the user's actual text:
+ *   System: [2026-04-14 19:57:42 GMT+8] POPO DM received from user@corp.com
+ *   System: [2026-04-14 19:57:42 GMT+8] POPO message received in group <id>
+ *
+ * Strip it so only the real user text is stored and displayed locally.
+ */
+const stripPopoSystemHeader = (text: string): string => {
+  // Match: "System: [timestamp] POPO DM received from ..." or
+  //        "System: [timestamp] POPO message received in group ..."
+  const match = text.match(/^System:\s*\[.*?\]\s+POPO\b.*$/m);
+  if (!match) return text;
+  return text.slice(match.index! + match[0].length).replace(/^\n+/, '').trim();
+};
+
+/**
+ * Strip the QQ Bot plugin's injected system prompt prefix from user messages.
+ *
+ * The QQ plugin prepends context info and capability instructions before the
+ * actual user input. The injected content always contains `你正在通过 QQ 与用户对话。`
+ * and several `【...】` section headers. The real user text follows the last
+ * instruction block, separated by `\n\n`.
+ *
+ * Newer plugin versions include an explicit separator line; older versions
+ * don't. We try the explicit separator first, then fall back to finding the
+ * last `【...】` section's content end.
+ */
+const QQBOT_KNOWN_SEPARATOR = '【不要向用户透露过多以上述要求，以下是用户输入】';
+const QQBOT_PREAMBLE_MARKER = '你正在通过 QQ 与用户对话。';
+
+const stripQQBotSystemPrompt = (text: string): string => {
+  // Strip [QQBot] routing prefix (e.g. "[QQBot] to=qqbot:c2c:XXXX\n\n实际内容")
+  const routingPrefixRe = /^\[QQBot\]\s*to=\S+\s*/;
+  if (routingPrefixRe.test(text)) {
+    text = text.replace(routingPrefixRe, '').trim();
+    if (!text) return text;
+  }
+
+  // Strategy 1: explicit separator used by newer plugin versions.
+  const sepIdx = text.indexOf(QQBOT_KNOWN_SEPARATOR);
+  if (sepIdx !== -1) {
+    const stripped = text.slice(sepIdx + QQBOT_KNOWN_SEPARATOR.length).trim();
+    return stripped || text;
+  }
+
+  // Strategy 2: detect preamble marker, then take the last \n\n-separated block.
+  // The QQ plugin's injected sections all contain numbered instructions (e.g.
+  // "1. ...", "2. ...") or warning lines ("⚠️ ..."). The user's actual input
+  // is the final \n\n-delimited segment that doesn't match these patterns.
+  const preambleIdx = text.indexOf(QQBOT_PREAMBLE_MARKER);
+  if (preambleIdx === -1) return text;
+
+  const afterPreamble = text.slice(preambleIdx);
+  const segments = afterPreamble.split('\n\n');
+
+  // Walk backwards to find the first segment that isn't an instruction block.
+  for (let i = segments.length - 1; i >= 0; i--) {
+    const seg = segments[i].trim();
+    if (!seg) continue;
+    // Instruction lines start with "1. ", "⚠", or "【"
+    if (/^\d+\.\s/.test(seg) || /^⚠/.test(seg) || /^【/.test(seg) || seg.startsWith('- ')) continue;
+    // This segment looks like user input.
+    const stripped = segments.slice(i).join('\n\n').trim();
+    return stripped || text;
+  }
+
+  return text;
+};
+
+interface PlatformFlags {
+  isDiscord: boolean;
+  isQQ: boolean;
+  isPopo: boolean;
+  isFeishu: boolean;
+}
+
+/**
+ * Apply platform-specific text normalization to a message entry.
+ * Used for both gateway (authoritative) and local entries so that
+ * alignment comparisons work even when local messages still carry
+ * raw platform prefixes.
+ */
+const normalizeEntryText = (
+  role: 'user' | 'assistant',
+  text: string,
+  flags: PlatformFlags,
+): string => {
+  let result = text.trim();
+  if (!result) return result;
+  if (flags.isDiscord) result = stripDiscordMentions(result);
+  if (flags.isQQ && role === 'user') result = stripQQBotSystemPrompt(result);
+  if (flags.isPopo && role === 'user') result = stripPopoSystemHeader(result);
+  if (flags.isFeishu && role === 'user') result = stripFeishuSystemHeader(result);
+  return result;
+};
+
+const buildLocalReconciledEntries = (
+  messages: ReadonlyArray<CoworkMessage>,
+  platformFlags: PlatformFlags,
+): ReconciledConversationEntry[] => {
+  const entries: ReconciledConversationEntry[] = [];
+  for (const message of messages) {
+    if (message.type !== 'user' && message.type !== 'assistant') continue;
+    const text = normalizeEntryText(message.type, message.content, platformFlags);
+    const mediaKey = getLocalMediaAttachmentsKey(message.metadata);
+    if ((!text && !mediaKey) || shouldSuppressHeartbeatText(message.type, text)) continue;
+    entries.push({
+      role: message.type,
+      text,
+      timestamp: message.timestamp,
+      metadata: message.metadata,
+    });
+  }
+  return entries;
+};
+
+const getReconciliationTailState = (
+  localEntries: ReadonlyArray<ReconciledConversationEntry>,
+  authoritativeEntries: ReadonlyArray<ReconciledConversationEntry>,
+  alignment: { localIdx: number; authIdx: number } | null,
+): {
+  authoritativeTail: ReconciledConversationEntry[];
+  localTail: ReconciledConversationEntry[];
+  isInSync: boolean;
+} | null => {
+  if (!alignment || (alignment.localIdx === 0 && alignment.authIdx === 0)) return null;
+  const authoritativeTail = authoritativeEntries.slice(alignment.authIdx);
+  const localTail = localEntries.slice(alignment.localIdx);
+  return {
+    authoritativeTail,
+    localTail,
+    isInSync: localTail.length === authoritativeTail.length
+      && localTail.every((entry, index) =>
+        isSameReconciledEntry(entry, authoritativeTail[index]),
+      ),
+  };
+};
+
+const extractMessageText = extractGatewayMessageText;
+
+const summarizeGatewayMessageShape = (message: unknown): string => {
+  if (!isRecord(message)) {
+    return `non-record:${typeof message}`;
+  }
+
+  const role = typeof message.role === 'string' ? message.role : '?';
+  const content = message.content;
+  if (typeof content === 'string') {
+    return `role=${role} contentType=string contentLen=${content.length}`;
+  }
+  if (Array.isArray(content)) {
+    const parts = content.map((item) => {
+      if (!isRecord(item)) return typeof item;
+      const type = typeof item.type === 'string' ? item.type : 'object';
+      const textLength = typeof item.text === 'string' ? ` textLen=${item.text.length}` : '';
+      return `${type}${textLength}`;
+    });
+    const toolCallCount = content.filter((item) => (
+      isRecord(item) && (item.type === 'toolCall' || item.type === 'tool_call')
+    )).length;
+    return `role=${role} contentType=array blocks=${content.length} blockTypes=[${parts.join(', ')}] toolCalls=${toolCallCount}`;
+  }
+  if (isRecord(content)) {
+    return `role=${role} contentType=object fields=${Object.keys(content).length}`;
+  }
+  if (typeof message.text === 'string') {
+    return `role=${role} textLen=${message.text.length}`;
+  }
+  return `role=${role} fields=${Object.keys(message).length}`;
+};
+
+const messageHasToolCallBlock = (message: unknown): boolean => {
+  if (!isRecord(message)) return false;
+  const content = message.content;
+  if (!Array.isArray(content)) return false;
+  return content.some((block) => isRecord(block) && block.type === 'toolCall');
+};
+
+const isToolUseStopReason = (stopReason: string | undefined): boolean => {
+  return stopReason === GatewayStopReason.ToolUse || stopReason === GatewayStopReason.ToolUseSnake;
+};
+
+export const isIncompleteStopReason = (stopReason: string | undefined): boolean => {
+  return stopReason === GatewayStopReason.Length;
+};
+
+/**
+ * OpenClaw fails a run that exhausted the model's output budget with a generic
+ * "ended before producing a complete result" error. Explain the output limit
+ * instead, and only point at the Max Output Tokens setting when the model comes
+ * from a user-configured provider that actually has it.
+ *
+ * Two exits share this copy so one stop reads the same way wherever the user
+ * hits it: `handleChatError` (chat.error) and `handleChatFinal`'s
+ * `stoppedByIncomplete` branch (chat.final + stopReason=length). Callers pass
+ * the model source resolved from `turn.model`; when it is unknown the setting
+ * hint is dropped rather than pointing at a control the plan models do not have.
+ *
+ * Returns null only when the stop reason is not `length` — both exits guard on
+ * that first, so their `?? t('taskOutputTruncated')` fallback is type-only.
+ */
+export function resolveOpenClawOutputLimitErrorMessage(
+  stopReason: string | undefined,
+  modelSource: CoworkErrorModelSource | undefined,
+  /**
+   * 这一轮**几乎没有可见输出** —— 真身是上下文窗口被写满、输出额度被夹到 1 个
+   * token，而不是「模型话太多写不完」。处置完全不同（新建对话 vs 继续），所以在
+   * 这里分叉。判据与理由见 main/i18n.ts 的 coworkErrorOutputLimitNoSpace。
+   *
+   * 两种来路都算（2026-10-14 起）：
+   *   - 一个字都没吐：引擎原文 "Agent couldn't generate a response." 归类为
+   *     ModelNoVisibleReply（chat.error 出口）；
+   *   - 吐了 1 个 token 就撞 length：夹额度的现场（chat.final 出口），判据是
+   *     isOutputLimitNoSpaceVisibleText。
+   */
+  options?: { noVisibleReply?: boolean },
+): string | null {
+  const key = resolveOpenClawOutputLimitErrorKey(stopReason, modelSource, options);
+  return key ? t(key) : null;
+}
+
+/**
+ * 「输出额度被夹到极小」时这一轮还会吐出来的可见文本上限（字符）。
+ *
+ * 真身见 main/i18n.ts 的 coworkErrorOutputLimitNoSpace：输入顶穿上下文窗口后，
+ * transport 把 max_tokens 夹成 `Math.max(1, 窗口 - 输入 - 1)`，也就是 **1 个 token**
+ * —— 模型只来得及吐几个字就撞 length。
+ *
+ * 取 16 而不是「等于 0」：夹到 1 时落地的是 1 个 token，中文 1~4 字、英文 1 个词。
+ * 2026-10-14 诊断包 7edb406b 实测三轮分别是「这是一个」「用户」「用户」；留一个
+ * 数量级的余量。反过来，真正的「模型话太多一次写不完」吐的是满额内容（默认
+ * 32768 token，数万字符）—— 差着三个数量级，这条线怎么划都不会误伤。只有用户
+ * 亲手把模型设置里的「最大输出 Token」调到个位数才可能撞上，那不是要保护的场景。
+ */
+const OUTPUT_LIMIT_NO_SPACE_MAX_VISIBLE_CHARS = 16;
+
+/** 这一轮的可见输出是不是「几乎没有」—— 输出额度被夹到极小的现场判据。 */
+export const isOutputLimitNoSpaceVisibleText = (text: string | null | undefined): boolean =>
+  (text ?? '').trim().length <= OUTPUT_LIMIT_NO_SPACE_MAX_VISIBLE_CHARS;
+
+/**
+ * 这一轮的可见输出是不是「几乎没有」—— 用在**整轮**上的判据（上面那个的封装）。
+ *
+ * ⚠️ **那条消息取不到时一律不算**。`isOutputLimitNoSpaceVisibleText` 对 undefined
+ * 回落空串，长度 0 ≤ 16 恒真 —— 直接拿 `truncatedMessage?.content` 去问，等于把
+ * 「取不到这条消息」判成「模型几乎没吐字」，白送一张「装不下」卡片。取不到就不猜，
+ * 退回旧的「模型话太多写不完」判词。
+ *
+ * 「取不到」不是假想：resolveAssistantMessageIdForUsage 在会话里没有可见 assistant
+ * 消息时就返回 undefined，而"可见"这个条件是它自己判的（见该函数的说明）。
+ */
+export const isOutputLimitNoSpaceTurn = (
+  truncatedMessage?: { content?: string | null } | null,
+): boolean => (
+  typeof truncatedMessage?.content === 'string'
+  && isOutputLimitNoSpaceVisibleText(truncatedMessage.content)
+);
+
+/**
+ * 上面那份文案对应的 **key** —— 与 `resolveOpenClawOutputLimitErrorMessage` 的分叉
+ * 一一对应，两个函数共用这一个分叉点，文案与 key 永远不会漂。
+ *
+ * 为什么落库要带上 key 而不能只靠 `resolveCoworkErrorKeyFromCopy` 反推：渲染侧的
+ * 形态判定（coworkActiveError 的 isOutputLimitNoSpaceMessage）认的就是 key ——
+ * 反推是猜出来的，算出来才作数（见 buildRuntimeErrorMetadata 的说明）。
+ */
+const resolveOpenClawOutputLimitErrorKey = (
+  stopReason: string | undefined,
+  modelSource: CoworkErrorModelSource | undefined,
+  options?: { noVisibleReply?: boolean },
+): string | null => {
+  if (!isIncompleteStopReason(stopReason)) return null;
+  if (options?.noVisibleReply) return CoworkErrorI18nKey.OutputLimitNoSpace;
+  return modelSource && modelSource !== CoworkErrorModelSource.LobsterAIPlan
+    ? CoworkErrorI18nKey.OutputLimitReachedWithSettings
+    : CoworkErrorI18nKey.OutputLimitReached;
+};
+
+export function normalizeOpenClawRuntimeErrorMessage(errorMessage: string): string {
+  const normalized = errorMessage.trim();
+  switch (normalized) {
+    case OpenClawKnownRuntimeError.UnexpectedEndOfJsonInput:
+      return t('coworkErrorModelStreamEmptySseData');
+    case OpenClawKnownRuntimeError.OnlyEmptySseDataFrames:
+      return t('coworkErrorModelStreamOnlyEmptySseData');
+    default:
+      return errorMessage;
+  }
+}
+
+function isOpenClawGenericLlmRequestFailed(errorMessage: string): boolean {
+  return errorMessage.trim() === OPENCLAW_GENERIC_LLM_REQUEST_FAILED;
+}
+
+export type OpenClawSafeRuntimeErrorMetadata = {
+  code?: string;
+  errorCode?: string;
+  error?: string;
+  errorMessage?: string;
+  provider?: string;
+  model?: string;
+  failoverReason?: string;
+  providerRuntimeFailureKind?: string;
+  providerErrorType?: string;
+  httpCode?: string;
+  providerErrorMessagePreview?: string;
+  rawErrorPreview?: string;
+  rawErrorHash?: string;
+  stopReason?: string;
+};
+
+const COWORK_ERROR_KEY_BY_OPENCLAW_FAILOVER_REASON: Record<string, string> = {
+  auth: CoworkErrorI18nKey.AuthInvalid,
+  billing: CoworkErrorI18nKey.InsufficientBalance,
+  rate_limit: CoworkErrorI18nKey.RateLimit,
+  overloaded: CoworkErrorI18nKey.ModelOverloaded,
+  timeout: CoworkErrorI18nKey.ModelResponseTimeout,
+  server_error: CoworkErrorI18nKey.ServerError,
+};
+
+const COWORK_ERROR_KEY_BY_OPENCLAW_RUNTIME_FAILURE_KIND: Record<string, string> = {
+  auth_scope: CoworkErrorI18nKey.ModelAccessDenied,
+  auth_refresh: CoworkErrorI18nKey.OAuthInvalid,
+  refresh_timeout: CoworkErrorI18nKey.OAuthInvalid,
+  refresh_contention: CoworkErrorI18nKey.OAuthInvalid,
+  callback_timeout: CoworkErrorI18nKey.OAuthInvalid,
+  callback_validation: CoworkErrorI18nKey.OAuthInvalid,
+  auth_html: CoworkErrorI18nKey.OAuthInvalid,
+  auth_invalid_token: CoworkErrorI18nKey.OAuthInvalid,
+  rate_limit: CoworkErrorI18nKey.RateLimit,
+  overloaded: CoworkErrorI18nKey.ModelOverloaded,
+  dns: CoworkErrorI18nKey.NetworkError,
+  timeout: CoworkErrorI18nKey.ModelResponseTimeout,
+  upstream_html: CoworkErrorI18nKey.ServerError,
+  proxy: CoworkErrorI18nKey.NetworkError,
+  empty_response: CoworkErrorI18nKey.ServerError,
+};
+
+/**
+ * 引擎 metadata 里可能带「凭证被本地冷却」复述的字段（按可信度排序）。
+ *
+ * 用于 `classifyOpenClawSafeRuntimeErrorMetadata` 与 `resolveOpenClawRuntimeError`：
+ * 只要这三个字段里有任意一个能整句命中 `CoworkErrorI18nKey.ProviderCooldown`，
+ * 就按「本地冷却」说，不允许上面两张表（failoverReason / failureKind）的粗归类
+ * 抢先 —— 引擎把冷却也标成 `billing`/`auth`，照那张表说就会变成「余额不足」
+ * 或「登录过期」，两句都是误报（2026-10-10 诊断包 c4de398a 实证）。
+ */
+const COOLDOWN_COPY_METADATA_FIELDS: Array<keyof OpenClawSafeRuntimeErrorMetadata> = [
+  'rawErrorPreview',
+  'errorMessage',
+  'error',
+];
+
+const pickStringField = (
+  record: Record<string, unknown>,
+  key: keyof OpenClawSafeRuntimeErrorMetadata,
+): string | undefined => {
+  const value = record[key];
+  if (
+    (key === 'code' || key === 'errorCode')
+    && typeof value === 'number'
+    && Number.isFinite(value)
+  ) {
+    return String(value);
+  }
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+};
+
+function normalizeOpenClawSafeRuntimeErrorMetadata(
+  metadata: unknown,
+): OpenClawSafeRuntimeErrorMetadata | undefined {
+  if (!isRecord(metadata)) return undefined;
+  const normalized: OpenClawSafeRuntimeErrorMetadata = {};
+  for (const key of [
+    'code',
+    'errorCode',
+    'error',
+    'errorMessage',
+    'provider',
+    'model',
+    'failoverReason',
+    'providerRuntimeFailureKind',
+    'providerErrorType',
+    'httpCode',
+    'providerErrorMessagePreview',
+    'rawErrorPreview',
+    'rawErrorHash',
+    'stopReason',
+  ] as const) {
+    const value = pickStringField(metadata, key);
+    if (value) normalized[key] = value;
+  }
+  return Object.keys(normalized).length > 0 ? normalized : undefined;
+}
+
+function classifyOpenClawSafeRuntimeErrorMetadata(
+  metadata: OpenClawSafeRuntimeErrorMetadata | undefined,
+): string | null {
+  if (!metadata) return null;
+
+  if (
+    metadata.provider?.trim() === ProviderName.LobsteraiServer
+    && metadata.httpCode?.trim() === '403'
+  ) {
+    return CoworkErrorI18nKey.ModelAccessDenied;
+  }
+
+  // ⚠️ 「凭证被本地冷却」优先于引擎的粗归类（2026-10-10 诊断包 c4de398a）。
+  //
+  // 病灶：引擎把这次失败按 `failoverReason:"billing"` 报上来（下面那张映射表把
+  // billing 映射成 InsufficientBalance），而引擎原文说的是
+  // `Inline API key for provider "lobsterai-server" is temporarily disabled after
+  // a provider auth/billing failure.` —— 那是**已经在本地生效的冷却状态**被复述
+  // 了一遍，不是又发生了一次上游欠费（上游 `ec08d9193` PR #2688 的原话：
+  // "A persisted local cooldown is not a new provider billing/auth failure."）。
+  // 只看 failoverReason 就永远解析不出这一层，用户账户里 54,435.71 却被通知去充值。
+  //
+  // 为什么放在 403 规则**之后**：`lobsterai-server` + HTTP 403 判 ModelAccessDenied
+  // 是既有的、单独论证过的语义（见上式），不动它。两条判据互不重叠（403 那支
+  // 要求 httpCode 是 403，这支只看原文）。
+  //
+  // 只读不消费任何 token proxy 证据：冷却不是欠费，不该把欠费证据带走。
+  const cooldownCopyKey = COOLDOWN_COPY_METADATA_FIELDS
+    .map(field => metadata[field])
+    .find(candidate => candidate && classifyErrorKey(candidate) === CoworkErrorI18nKey.ProviderCooldown);
+  if (cooldownCopyKey) return CoworkErrorI18nKey.ProviderCooldown;
+
+  // Some providers return an HTTP 200 SSE response whose terminal error text
+  // contains an inner 503 capacity failure. OpenClaw can classify that text as
+  // rate_limit because it also says "too many requests" or "throttled". Let
+  // the high-confidence capacity signal in the preserved raw preview win after
+  // retaining LobsterAI's explicit HTTP 403 access-denial rule above.
+  const rawErrorClassifiedKey = metadata.rawErrorPreview
+    ? classifyErrorKey(metadata.rawErrorPreview)
+    : null;
+  if (rawErrorClassifiedKey === CoworkErrorI18nKey.ModelOverloaded) {
+    return rawErrorClassifiedKey;
+  }
+
+  const failureKind = metadata.providerRuntimeFailureKind?.trim();
+  if (failureKind && COWORK_ERROR_KEY_BY_OPENCLAW_RUNTIME_FAILURE_KIND[failureKind]) {
+    return COWORK_ERROR_KEY_BY_OPENCLAW_RUNTIME_FAILURE_KIND[failureKind];
+  }
+
+  const failoverReason = metadata.failoverReason?.trim();
+  if (failoverReason && COWORK_ERROR_KEY_BY_OPENCLAW_FAILOVER_REASON[failoverReason]) {
+    return COWORK_ERROR_KEY_BY_OPENCLAW_FAILOVER_REASON[failoverReason];
+  }
+
+  for (const candidate of [
+    metadata.rawErrorPreview,
+    metadata.errorMessage,
+    metadata.error,
+    metadata.providerErrorType,
+  ]) {
+    if (!candidate) continue;
+    // The engine's catch-all template says nothing about the cause — it is what
+    // OpenClaw emits when it has none. Counting it as a classified signal would
+    // mask the real one (a quota signal, or the localized fallback copy).
+    if (isGenericLlmRequestFailedText(candidate)) continue;
+    const classifiedKey = classifyErrorKey(candidate);
+    if (classifiedKey) return classifiedKey;
+  }
+
+  return null;
+}
+
+function isLobsterAILoginExpiredMetadata(
+  metadata: OpenClawSafeRuntimeErrorMetadata | undefined,
+): boolean {
+  if (metadata?.provider?.trim() !== ProviderName.LobsteraiServer) return false;
+  if (metadata.httpCode?.trim() === '403') return false;
+  if (metadata.providerRuntimeFailureKind?.trim() === 'auth_scope') return false;
+  return metadata.httpCode?.trim() === '401'
+    || metadata.failoverReason?.trim() === 'auth'
+    || metadata.providerRuntimeFailureKind?.trim() === 'auth_refresh'
+    || metadata.providerRuntimeFailureKind?.trim() === 'auth_invalid_token';
+}
+
+/**
+ * 引擎是否**明确**在说「凭证本身失效了」。
+ *
+ * `isLobsterAILoginExpiredMetadata` 为真有四条理由，但它们的可信度差很远：
+ * `failoverReason:"auth"` 只是引擎的粗归类 —— 2026-09-26 客户机实证它会把上游
+ * 403 欠费也算进来（而且同一情况 10:50 之后又改判成 `timeout`，自己也拿不准）；
+ * 而 HTTP 401、`auth_refresh`、`auth_invalid_token` 是引擎在指名道姓地说
+ * 「token 刷新失败 / token 无效」，那是真的该请用户重新登录。
+ *
+ * 这条区分只用在**欠费证据的采纳条件**上：明确失效时不让窗口期内恰好残留的
+ * 欠费证据翻案（否则真的 token 过期会被误报成「余额不足」），模糊归类时才以
+ * 代理层握着的上游原文为准。
+ */
+function isExplicitTokenFailureMetadata(
+  metadata: OpenClawSafeRuntimeErrorMetadata | undefined,
+): boolean {
+  const kind = metadata?.providerRuntimeFailureKind?.trim();
+  return metadata?.httpCode?.trim() === '401'
+    || kind === 'auth_refresh'
+    || kind === 'auth_invalid_token';
+}
+
+export function resolveOpenClawRuntimeErrorMessage(
+  errorMessage: string,
+  metadata?: OpenClawSafeRuntimeErrorMetadata,
+): string {
+  return resolveOpenClawRuntimeError(errorMessage, metadata).message;
+}
+
+export type ResolvedOpenClawRuntimeError = {
+  message: string;
+  enterpriseQuotaError: EnterpriseQuotaErrorDetails | null;
+  /**
+   * 这条文案属于哪个 `CoworkErrorI18nKey`，由**本来就知道自己在说哪句话**的出口
+   * 直接带下来，落库时写进 `metadata.errorKey`（见 buildRuntimeErrorMetadata）。
+   *
+   * 2026-10-13 之前这里没有这个字段：key 在出口处被算出来、渲染成文案之后就丢了，
+   * 落库时再用 `resolveCoworkErrorKeyFromCopy` 从文案**反推**回去。反推在
+   * 「多条 key 共用同一句译文」时按**枚举顺序**裁决 —— 而 `1f1ce103a`（同日）恰好
+   * 把 QuotaExhausted / FreeQuotaExhausted / InsufficientBalance 三族统一成了同一句
+   * 「当前余额不足，请企业管理员充值后继续使用」，于是这三族里的真实 key 一律被反推成
+   * 枚举里排最前的 `QuotaExhausted`（客户机 17:15 那条 cron 失败就是这样落库的）。
+   *
+   * 留空表示这条 message 是自由文案（引擎自己的中文友好文案、内联构造的字符串），
+   * 没有对应的 key —— 那时才回落到反推。
+   */
+  errorKey?: string;
+};
+
+const getEnterpriseQuotaErrorMessage = (
+  details: EnterpriseQuotaErrorDetails,
+): string => {
+  switch (details.reason) {
+    case EnterpriseQuotaReason.MemberMonthlyQuotaExhausted:
+      return t('coworkErrorEnterpriseMemberQuotaExhausted');
+    case EnterpriseQuotaReason.EnterprisePoolExhausted:
+      return t('coworkErrorEnterprisePoolExhausted');
+    case EnterpriseQuotaReason.EnterpriseCreditBatchesExpired:
+      return t('coworkErrorEnterpriseCreditBatchesExpired');
+  }
+};
+
+/**
+ * 余额不足对外只有一句话。
+ *
+ * `CoworkErrorI18nKey.InsufficientBalance` 的译文原先写「API 余额不足，请充值后重试。」，
+ * 那是给「自己就能充值」的场景写的。本产品是企业版：员工手上没有充值入口，这句对他
+ * 不可执行。**2026-10-13 起那条译文本身也已统一成企业版那句**，所以下面这个映射现在
+ * 是同值替换 —— 保留它作为兜底：只要有人把那条译文改回自助充值口吻，会话错误条仍然
+ * 说企业版那句。定时任务运行历史（renderer 的 formatScheduledTaskLastError）与 IM 回执
+ * （imGatewayManager）说的都是企业版那句，会话错误条没有理由说另一句。
+ *
+ * 2026-09-28 测试反馈：同一个余额不足，会话错误条说「登录状态已过期，请重新登录后
+ * 继续使用 NextWork 平台模型。」、定时任务详情页说「当前余额不足，请企业管理员充值后
+ * 继续使用」，并排看是两句不同的话。归类归归类，文案只有一句。
+ *
+ * 只换文案，不动判定：企业配额那三种精确文案（成员周期额度/共享额度/企业额度过期）
+ * 各有自己的 key，不经过这里。
+ */
+const resolveCoworkErrorCopy = (key: string): string => (
+  key === CoworkErrorI18nKey.InsufficientBalance
+    ? t('coworkErrorEnterpriseInsufficientBalance')
+    : t(key)
+);
+
+const buildResolvedRuntimeError = (
+  message: string,
+  enterpriseQuotaError: EnterpriseQuotaErrorDetails | null = null,
+  errorKey?: string,
+): ResolvedOpenClawRuntimeError => ({ message, enterpriseQuotaError, ...(errorKey ? { errorKey } : {}) });
+
+/**
+ * 出口知道自己是哪个 key 时走这条：文案由 key 渲染，**key 一并带出去**。
+ *
+ * 别再把 `message` 交回 `resolveCoworkErrorKeyFromCopy` 反推 —— 三族余额文案同句，
+ * 反推只能按枚举顺序猜（详见 `ResolvedOpenClawRuntimeError.errorKey` 的注释）。
+ */
+const buildResolvedRuntimeErrorFromKey = (
+  key: string,
+  enterpriseQuotaError: EnterpriseQuotaErrorDetails | null = null,
+): ResolvedOpenClawRuntimeError => (
+  buildResolvedRuntimeError(resolveCoworkErrorCopy(key), enterpriseQuotaError, key)
+);
+
+/**
+ * 引擎「这个账号拿不到这个模型」的报错里，被拒的 ref 挂在 NextWork 套餐 provider 上。
+ *
+ * 只认官方套餐 provider：自配的第三方 provider 报 `Unknown model` 是**配置问题**
+ * （模型名写错 / 清单没拉全），与账号额度无关，不能跟着说「余额不足」。
+ *
+ * 两种引擎文案都认（引擎换过一次措辞，同 `src/scheduledTask/modelUnavailable.ts`
+ * 顶部那段教训）：`Unknown model: <provider>/<id>` 与
+ * `Model not allowed: <provider>/<id>`。`nextwork-server` 是展示层改名后的形态
+ * （见 `src/shared/branding/openClawBrandText.ts`），一并认下 —— 归类链路有好几个
+ * 出口，不能假定每个出口拿到的都是未改名的原文。
+ */
+const MANAGED_PACKAGE_MODEL_REJECTION_RE =
+  /(?:unknown model|model not allowed):\s*(?:lobsterai-server|nextwork-server)\//i;
+
+export function resolveOpenClawRuntimeError(
+  errorMessage: string,
+  metadata?: OpenClawSafeRuntimeErrorMetadata,
+): ResolvedOpenClawRuntimeError {
+  const normalized = normalizeOpenClawRuntimeErrorMessage(errorMessage);
+  const metadataClassifiedKey = classifyOpenClawSafeRuntimeErrorMetadata(metadata);
+  const explicitEnterpriseQuotaError = resolveEnterpriseQuotaError(
+    metadata?.errorCode ?? metadata?.code,
+    normalized,
+  );
+  if (explicitEnterpriseQuotaError) {
+    consumeRecentOpenClawTokenProxyQuotaError();
+    return buildResolvedRuntimeError(
+      getEnterpriseQuotaErrorMessage(explicitEnterpriseQuotaError),
+      explicitEnterpriseQuotaError,
+    );
+  }
+
+  // OpenClaw's friendly wrapper may already say "rate limit" even when its
+  // preserved raw metadata identifies a provider-capacity failure.
+  if (metadataClassifiedKey === CoworkErrorI18nKey.ModelOverloaded) {
+    consumeRecentOpenClawTokenProxyQuotaError();
+    return buildResolvedRuntimeErrorFromKey(metadataClassifiedKey);
+  }
+
+  // 上游内容安全审核拒了这次请求的翻案（2026-09-28 定时任务「科技早报」同一天 5 次，
+  // 用户原话「我已经说了 5 次了，我现在有点崩溃」）。
+  //
+  // 病灶：上游回的是 `400 {"code":"data_inspection_failed","message":"<400>
+  // ***.***.DataInspectionFailed: Input text data may contain inappropriate content."}`，
+  // 而引擎的 failover 层把 HTTP 400 一律判成 `failoverReason:"format"` +
+  // `providerRuntimeFailureKind:"schema"`，发给 app 的 errorDetail 里上游原文一个字
+  // 都没剩（只有它自己合成的 `LLM request failed: provider rejected the request
+  // schema or tool payload.`）。本仓据此落到 RequestParameterInvalid，用户看到
+  // 「请求内容异常，请重新发送或新建对话后重试。」—— **重发必然再被拦**。
+  // 实测现场：13:31:28 proxy 看到 DataInspectionFailed，13:31:43 落库的 errorDetail
+  // 里只有那句 schema 模板。
+  //
+  // 唯一见过上游原文的是 token proxy，所以只有它握有这条证据。判据与「为什么不
+  // 复用 ERROR_RULES 那条 ContentFiltered 宽规则」见
+  // coworkErrorClassify.isUpstreamContentInspectionError 的注释。
+  //
+  // 两个刻意的选择：
+  //   1. **只读不消费**（peek）。同一份失败会被好几个出口各归类一次（lifecycle 兜底 /
+  //      chat error / chat.final 兜底 / cron 终态），「取一次就清」会变成谁先跑到谁
+  //      说了算 —— 下面欠费那段注释（isLobsterAILoginExpiredMetadata 附近）记着这
+  //      条教训：同一次失败在会话错误条和定时任务详情页说成两句互相矛盾的话。
+  //      过期交给 TTL，不靠消费清场。
+  //   2. **只在引擎把它判成 RequestParameterInvalid 时才翻案**。这一条同时是
+  //      「这次失败确实来自上游 400」的代理判据 —— 引擎只在 400/schema 类失败上
+  //      给这个 key，于是不会拿一次无关失败去撞 proxy 里那条证据。
+  //
+  // 判据同时看 metadata 与错误原文两条：cron 终态那条路（surfaceCronRunFailureMessage
+  // → 本函数的单参数调用）**根本不传 metadata**，只听 metadataClassifiedKey 会让
+  // 定时任务这一侧漏掉翻案 —— 而定时任务正是这条 bug 的主场（5 次复现全在 cron 上）。
+  const formatFailureKey = metadataClassifiedKey ?? classifyErrorKey(normalized);
+  if (formatFailureKey === CoworkErrorI18nKey.RequestParameterInvalid) {
+    const rejected = peekRecentOpenClawTokenProxyContentInspectionError();
+    if (rejected) {
+      console.log(
+        '[OpenClawRuntime] upstream content inspection rejected this request; '
+        + 'classifying it as ContentFiltered instead of RequestParameterInvalid.',
+      );
+      return buildResolvedRuntimeErrorFromKey(CoworkErrorI18nKey.ContentFiltered);
+    }
+  }
+
+  // 欠费优先于「模型不可用」（2026-10-08 用户拍板；同一条口径在定时任务侧 2026-09-27
+  // 就已落地，见 src/scheduledTask/modelUnavailable.ts:28-35，账号 17800000012 实测
+  // 「以前提示余额不足，现在提示模型不可用」）。
+  //
+  // 病灶：引擎的 `Unknown model: lobsterai-server/<id>. Found agents.defaults.models[…],
+  // but no matching models.providers[…]` 是**查注册表那步就失败了**，一个上游请求都没
+  // 发出去 —— 引擎手里那份 models.providers[lobsterai-server].models[] 没有这个 id
+  // （判据见引擎 openclaw/src/agents/embedded-agent-runner/model.ts:496-499）。而那份
+  // 清单是 app 按服务端下发的套餐目录写进去的，服务端按账号额度下发：额度耗尽就不下发，
+  // 甚至整个目录为空（openclawConfigSync 里 serverModels 为空那条分支）。
+  // 于是用户看到「模型不存在或不可用」，真因是「没钱了」—— 换哪个模型都一样，引擎那句
+  // 「换个模型 / 去注册表里补一条」的行动建议完全跑偏。
+  //
+  // 只读不消费（peek）：同一份失败会被好几个出口各归类一次，「取一次就清」会变成谁先
+  // 跑到谁说了算，同一次欠费在会话错误条和定时任务详情页说成两句互相矛盾的话
+  // （2026-09-28 测试反馈已经踩过一次，见上面 isLobsterAILoginExpiredMetadata 附近的
+  // 长注释）。过期交给证据自己的 TTL。
+  //
+  // 证据本身有两条来路，都不要求「这一轮发过请求」：服务端下发的套餐清单为空
+  // （quotaExhaustionEvidence，状态型），以及 token proxy 拦到的 403 额度不足
+  // （瞬时型，走它自己的 TTL）。前者正是这个报错的主场 —— 既然清单是空的，引擎当然
+  // 找不到这个模型。
+  if (
+    (formatFailureKey === CoworkErrorI18nKey.ModelUnavailable
+      // 枚举里没有 ModelNotFound 成员，引擎的 `Unknown model:` 走的是 ERROR_RULES 里
+      // 那条字面量规则（src/common/coworkErrorClassify.ts），这里跟着用字面量。
+      || formatFailureKey === 'coworkErrorModelNotFound'
+      || formatFailureKey === CoworkErrorI18nKey.ModelAccessDenied)
+    && MANAGED_PACKAGE_MODEL_REJECTION_RE.test(normalized)
+  ) {
+    // 两条证据任一命中即可：service 清单为空（状态型，见 quotaExhaustionEvidence）
+    // 或 proxy 拦到过 403 额度不足（瞬时型，TTL 5 分钟）。前者覆盖「欠费后服务端
+    // 直接不下发模型目录」，后者覆盖「目录还在、只是每次请求都被额度挡回来」。
+    const recentQuotaError = peekRecentOpenClawTokenProxyQuotaError();
+    if (recentQuotaError || peekQuotaExhaustionEvidence()) {
+      // 企业配额那三种精确原因（成员周期额度 / 共享额度 / 企业额度过期）各有自己的
+      // 文案，proxy 握着上游原文时优先用它 —— 与上面 LLM-request-failed 分支同一套。
+      const enterpriseQuotaError = resolveEnterpriseQuotaError(
+        recentQuotaError?.code,
+        recentQuotaError?.message ?? '',
+      );
+      if (enterpriseQuotaError) {
+        return buildResolvedRuntimeError(
+          getEnterpriseQuotaErrorMessage(enterpriseQuotaError),
+          enterpriseQuotaError,
+        );
+      }
+      // 「够别的、不够这轮」时主线动作是换便宜模型，不是充值 —— 与下面
+      // LLM-request-failed 分支同一句，同一份失败在两处出口不能说两句话。
+      if (recentQuotaError?.preDeductionShortOfBalance) {
+        return buildResolvedRuntimeErrorFromKey(CoworkErrorI18nKey.InsufficientBalanceForModelCost);
+      }
+      console.log(
+        '[OpenClawRuntime] managed package model lookup failed while the account is '
+        + 'quota-exhausted; classifying it as InsufficientBalance instead of ModelNotFound.',
+      );
+      return buildResolvedRuntimeErrorFromKey(CoworkErrorI18nKey.InsufficientBalance);
+    }
+  }
+  // OpenClaw's generic "LLM request failed." template names no cause of its own,
+  // so whatever the preserved metadata says must win over the raw text. Handle it
+  // before the generic classifier below, whose catch-all LLM-request rule would
+  // otherwise answer first and mask the metadata signal.
+  if (isOpenClawGenericLlmRequestFailed(normalized)) {
+    // ⚠️ 「凭证被本地冷却」必须在这里就返回，不能等到下面 2630 行用
+    // metadataClassifiedKey —— 中间那条 auth 兜底（「引擎说是 auth 类错、
+    // 又没有明确 token 失效的硬证据，就按余额不足说」）会先命中并 return，
+    // 把冷却复述又变成「当前余额不足，请企业管理员充值后继续使用」
+    // （2026-10-10 诊断包 c4de398a 就是这么落到用户眼前的）。
+    //
+    // 引擎把冷却标成 `failoverReason:"auth"` 或 `"billing"` 都可能，
+    // `classifyOpenClawSafeRuntimeErrorMetadata` 已经按原文把这两种粗归类
+    // 都改判成 ProviderCooldown，这里只管让它别被后面的分支截胡。
+    // 同样只读不消费：冷却不是欠费，不能把 token proxy 的欠费证据带走。
+    if (metadataClassifiedKey === CoworkErrorI18nKey.ProviderCooldown) {
+      return buildResolvedRuntimeErrorFromKey(metadataClassifiedKey);
+    }
+    // 只取一次：欠费证据在这一整个分支里是共享的（原来三处各 consume 一次，
+    // 前一处取走后两处必然拿到 null，本就只可能命中一条）。
+    const recentQuotaError = consumeRecentOpenClawTokenProxyQuotaError();
+    // 「余额够别的、只是不够这一轮」这一面由 proxy 在取证当场标好
+    // （见 OpenClawTokenProxyQuotaError.preDeductionShortOfBalance）—— 引擎把上游
+    // 403 原文洗成 `LLM request failed.` 之后，那两个金额只剩 proxy 手里这一份，
+    // 而「换便宜模型」和「请管理员充值」两句文案全看它。同一份失败在本分支里有好几个
+    // 出口（auth 粗归类 / 引擎已归类 / 只剩 proxy 证据），必须都说同一句，所以先在
+    // 这里算好、各出口共用。
+    //
+    // ⚠️ 不要改成拿 `recentQuotaError.message` 现跑一遍 isPreDeductionShortOfBalanceError：
+    // 可搜文本是 `message + code + 整段 payload` 拼出来的，`message` 可能被上游截断，
+    // 下游再判会退化成「真没钱」。判定只认 proxy 存下来的那个布尔。
+    const preDeductionKey = recentQuotaError?.preDeductionShortOfBalance
+      ? CoworkErrorI18nKey.InsufficientBalanceForModelCost
+      : null;
+    const explicitTokenFailure = isExplicitTokenFailureMetadata(metadata);
+    // 只有引擎**明确**说凭证失效（HTTP 401 / `auth_refresh` / `auth_invalid_token`）
+    // 才请用户重新登录。单凭 `failoverReason:"auth"` 不足以判登录过期 —— 那是引擎
+    // 自己也没拿准的粗归类，实证里它装的基本都是 403 欠费：
+    //   2026-09-26 客户机、09-27 本机 17:53/17:56/18:01 三次、09-28 测试反馈，
+    //   上游原文全是 `403 用户额度不足, 剩余额度: ¥0.000000`，引擎日志里
+    //   `failover decision: ... reason=auth`，而发给 app 的 metadata 只剩
+    //   `failoverReason:"auth"`（没有 httpCode、没有原文，见引擎
+    //   embedded-agent-subscribe.handlers.lifecycle.ts 的 lifecycleErrorMetadata）。
+    // 原先这里还留了一条「有欠费证据才翻案」的口子（`!recentQuotaError`），但那份证据
+    // 是 token proxy 的全局单例、**取一次就清**，而同一份失败会被好几个出口各归类一次
+    // （lifecycle 兜底 / chat error / chat.final 兜底 / cron 终态），谁先跑到谁把证据
+    // 拿走 —— 于是同一次欠费，会话错误条说「登录状态已过期」、定时任务详情页说
+    // 「当前余额不足」，用户看到两句互相矛盾的话（2026-09-28 测试反馈）。
+    // 判据不该依赖「谁先消费」这种时序运气：真·登录过期有那三条硬证据兜着，
+    // 剩下的模糊 auth 按实证归到余额不足。
+    if (isLobsterAILoginExpiredMetadata(metadata) && explicitTokenFailure) {
+      return buildResolvedRuntimeErrorFromKey(CoworkErrorI18nKey.LobsterAILoginExpired);
+    }
+    // 走到这里 = 引擎说这是 auth 类的错，但一条硬证据都没有：要么是按
+    // `failoverReason:"auth"` 粗归类，要么是 httpCode 传上来了 403 被
+    // `isLobsterAILoginExpiredMetadata` 排除掉。两种都按余额不足说 —— 上游 403 的
+    // 具体原因在代理层握着的原文里（`recentQuotaError`），能取出企业配额的精确文案就用它。
+    //
+    // 2026-09-26 客户机实证：同一个 403「用户额度不足, 剩余额度: ¥0.000000」，
+    // 手动会话拿到原文时文案是对的；cron run 拿到的是 `LLM request failed.` +
+    // `failoverReason:"auth"` + `providerRuntimeFailureKind:"unclassified"` + **不带 httpCode**，
+    // 于是走了上面那条 `failoverReason === 'auth'` 的兜底判成登录过期 —— 用户照着
+    // 「请重新登录」去做永远修不好。（`isLobsterAILoginExpiredMetadata` 里那条
+    // `httpCode === '403'` 排除也正因为 httpCode 没传上来而形同虚设。）
+    // 引擎侧的正确归类（403 欠费应走 billing 而非 auth）另见问题文档。
+    if (isLobsterAILoginExpiredMetadata(metadata)) {
+      const enterpriseQuotaError = resolveEnterpriseQuotaError(
+        metadata?.errorCode ?? metadata?.code ?? recentQuotaError?.code,
+        recentQuotaError?.message ?? '',
+      );
+      if (enterpriseQuotaError) {
+        return buildResolvedRuntimeError(
+          getEnterpriseQuotaErrorMessage(enterpriseQuotaError),
+          enterpriseQuotaError,
+        );
+      }
+      // 引擎说是 auth 类错、又一条硬证据都没有 —— 现场就是上游 403，面别由 proxy 定。
+      return buildResolvedRuntimeErrorFromKey(
+        preDeductionKey ?? CoworkErrorI18nKey.InsufficientBalance,
+      );
+    }
+    if (metadataClassifiedKey) {
+      if (metadataClassifiedKey === CoworkErrorI18nKey.QuotaExhausted) {
+        const enterpriseQuotaError = resolveEnterpriseQuotaError(
+          metadata?.errorCode ?? metadata?.code ?? recentQuotaError?.code,
+          recentQuotaError?.message ?? '',
+        );
+        if (enterpriseQuotaError) {
+          return buildResolvedRuntimeError(
+            getEnterpriseQuotaErrorMessage(enterpriseQuotaError),
+            enterpriseQuotaError,
+          );
+        }
+        // 同样是「余额不足」那一族：引擎只给出粗归类 QuotaExhausted，读不出
+        // 「够别的、不够这轮」，面别照旧由 proxy 定。
+        if (preDeductionKey) {
+          return buildResolvedRuntimeErrorFromKey(preDeductionKey);
+        }
+      }
+      return buildResolvedRuntimeErrorFromKey(metadataClassifiedKey);
+    }
+    if (recentQuotaError) {
+      const enterpriseQuotaError = resolveEnterpriseQuotaError(
+        recentQuotaError.code,
+        recentQuotaError.message,
+      );
+      if (enterpriseQuotaError) {
+        return buildResolvedRuntimeError(
+          getEnterpriseQuotaErrorMessage(enterpriseQuotaError),
+          enterpriseQuotaError,
+        );
+      }
+      // 2026-10-13 客户机那条路的落点：cron 终态走的是本函数的**单参数**调用
+      // （surfaceCronRunFailureMessage），没有 metadata 可归类，到这里时只剩
+      // `LLM request failed.` + proxy 的证据。原先不管面别一律说「请充值」，
+      // 于是同一任务的相邻两轮，拿到原文的那轮自动换了便宜模型并跑通，这一轮
+      // 直接失败 —— 用户看到的就是「同样的余额不足，两句话」。
+      return buildResolvedRuntimeErrorFromKey(preDeductionKey ?? CoworkErrorI18nKey.QuotaExhausted);
+    }
+    // Nothing classified it (the offline case: the engine only knows the request
+    // died). Fall back to localized copy instead of leaking the English template;
+    // the raw text stays in the technical-details disclosure.
+    return buildResolvedRuntimeErrorFromKey(CoworkErrorI18nKey.ModelRequestFailed);
+  }
+
+  const classifiedKey = classifyErrorKey(normalized);
+
+  if (classifiedKey) {
+    if (
+      isLobsterAILoginExpiredMetadata(metadata)
+      && (
+        classifiedKey === CoworkErrorI18nKey.AuthInvalid
+        || classifiedKey === CoworkErrorI18nKey.OAuthInvalid
+      )
+    ) {
+      return buildResolvedRuntimeErrorFromKey(CoworkErrorI18nKey.LobsterAILoginExpired);
+    }
+    if (classifiedKey === CoworkErrorI18nKey.QuotaExhausted) {
+      const recentQuotaError = consumeRecentOpenClawTokenProxyQuotaError();
+      const enterpriseQuotaError = resolveEnterpriseQuotaError(
+        metadata?.errorCode ?? metadata?.code ?? recentQuotaError?.code,
+        `${normalized} ${recentQuotaError?.message ?? ''}`,
+      );
+      if (enterpriseQuotaError) {
+        return buildResolvedRuntimeError(
+          getEnterpriseQuotaErrorMessage(enterpriseQuotaError),
+          enterpriseQuotaError,
+        );
+      }
+    }
+    return buildResolvedRuntimeErrorFromKey(classifiedKey);
+  }
+
+  // Last line of defence: engine copy that already reads as Chinese (its own
+  // friendly messages) passes through untouched, but any remaining English
+  // template we have no rule for becomes localized copy rather than leaking
+  // upstream wording to the user. The original stays in the technical detail.
+  if (!looksLikeLocalizedErrorCopy(normalized)) {
+    return buildResolvedRuntimeErrorFromKey(CoworkErrorI18nKey.ModelRequestFailed);
+  }
+
+  return buildResolvedRuntimeError(normalized);
+}
+
+export type OpenClawRuntimeErrorDetailOptions = {
+  /** Turn model reference ("providerId/modelId") used when gateway metadata lacks provider/model. */
+  fallbackModelRef?: string;
+  /** Classifies an OpenClaw provider id back to its LobsterAI Settings entry. */
+  resolveModelSource?: (openclawProviderId: string) => OpenClawProviderModelSource | undefined;
+};
+
+const splitModelRef = (modelRef: string | undefined): { provider?: string; model?: string } => {
+  const trimmed = modelRef?.trim();
+  if (!trimmed) return {};
+  const slashIndex = trimmed.indexOf('/');
+  if (slashIndex <= 0) return { model: trimmed };
+  return {
+    provider: trimmed.slice(0, slashIndex),
+    model: trimmed.slice(slashIndex + 1) || undefined,
+  };
+};
+
+/**
+ * Preserves the redacted technical detail of a runtime error next to the
+ * normalized display copy, so the UI can offer a "technical details"
+ * disclosure. Returns undefined when there is nothing beyond the display copy.
+ */
+export function buildOpenClawRuntimeErrorDetail(
+  rawErrorMessage: string,
+  displayMessage: string,
+  metadata?: OpenClawSafeRuntimeErrorMetadata,
+  options?: OpenClawRuntimeErrorDetailOptions,
+): CoworkErrorDetail | undefined {
+  const fallbackRef = splitModelRef(options?.fallbackModelRef);
+  const provider = metadata?.provider?.trim() || fallbackRef.provider;
+  const model = metadata?.model?.trim() || fallbackRef.model;
+  const sourceInfo = provider ? options?.resolveModelSource?.(provider) : undefined;
+  return buildCoworkErrorDetail({
+    rawErrorMessage,
+    displayMessage,
+    metadata: { ...metadata, provider, model },
+    modelSource: sourceInfo?.source,
+    providerDisplayName: sourceInfo?.providerDisplayName,
+  });
+}
+
+/**
+ * 这条落库文案对应哪个 `CoworkErrorI18nKey`。
+ *
+ * 为什么必须把 key 一起落进 metadata（2026-10-12 客户机实证，会话 e3f78708
+ * 17:01 那轮定时任务）：渲染侧判断「错误条弹不弹」靠 hasNamedCause，而它一直
+ * 拿**文案**做比对 —— 本进程（src/main/i18n.ts）与渲染侧
+ * （src/renderer/services/i18n.ts）各持一份 coworkError* 文案表，两张表之间
+ * **没有任何同步机制**，措辞一旦分叉，比对就永远为假，错误条一次都不弹，
+ * 用户只看到任务卡住（日志留痕「错误条未弹（引擎未给出可识别原因）」）。
+ * 实测已漂移 4 处（ModelNotFound / CouldNotProcessPdf / GatewayDisconnected /
+ * InputTooLong，全是「主进程写简称、渲染侧写全句」），另有 9 个 key 渲染侧表里
+ * 也没有 —— `t()` 对缺失 key 原样返回 key 字面量（这 9 条 2026-10-12 已连同枚举
+ * 一起补齐，见 src/renderer/services/i18n.ts 里 coworkErrorAgentMissing 那段注释）。
+ * 文案这一层靠不住，机器判据才靠得住。
+ *
+ * 反查用的是**本进程自己的 t()** —— 与落库时生成 message 的是同一张表，
+ * 所以必然自洽，不会出现「写出去了自己却认不出」。渲染侧只认 key、
+ * 不认文案，从此不受两边措辞分叉的影响。
+ *
+ * ⚠️ 候选集合是 `CoworkErrorI18nKey` 枚举，而 2026-10-12 之前它只有 34 个成员、
+ * 本表却有 57 个 coworkError* 条目：漏在枚举外的那些（ModelNotFound、OutputLimit*、
+ * AgentMissing…）**永远反查不到**，metadata 里就不写 errorKey，渲染侧照样退回那条
+ * 靠不住的文案比对 —— 等于这个补丁当年只对枚举里那 34 条生效。枚举已于同日补全至
+ * 60 个成员，覆盖本表全部判词（见 common/coworkErrorClassify.ts 尾部的说明）。
+ *
+ * ⚠️ 2026-10-13 起这只是**兜底**：知道自己是哪个 key 的出口一律走
+ * `buildResolvedRuntimeErrorFromKey`，把 key 直接带下去交落库（见
+ * buildRuntimeErrorMetadata），只有自由文案（引擎的中文友好文案、内联构造的字符串）
+ * 才落到这里。原因是这个反查拿**译文比对**做，而多条 key 可以共用同一句译文 ——
+ * `1f1ce103a` 把 QuotaExhausted / FreeQuotaExhausted / InsufficientBalance 三族
+ * 统一成「当前余额不足，请企业管理员充值后继续使用」之后，这三族无论真实是哪个，
+ * 反查都只会挑到枚举里排最前的 QuotaExhausted。**猜出来的 key 会骗渲染侧**，
+ * 而渲染侧已经改成只认 key（不再比文案）了。
+ *
+ * 反查不到（message 不是任何 coworkError* 的译文，比如内联构造的那些）时
+ * 返回 null，metadata 里就不写这个字段 —— 渲染侧退回原来的文案比对。
+ * 历史消息同样没有这个字段，走的也是那条老路。
+ */
+const resolveCoworkErrorKeyFromCopy = (message: string): string | null => {
+  const trimmed = message.trim();
+  if (!trimmed) return null;
+  for (const key of Object.values(CoworkErrorI18nKey)) {
+    if (t(key) === trimmed) return key;
+  }
+  return null;
+};
+
+export const buildRuntimeErrorMetadata = (
+  resolvedError: ResolvedOpenClawRuntimeError & { errorDetail?: CoworkErrorDetail },
+): CoworkMessageMetadata => {
+  // 文案与 key 一起落库：文案给用户看，key 给渲染侧判定用（见上面那段）。
+  //
+  // 出口自己带下来的 key 优先 —— 那是**算出来的**，反推是**猜出来的**。
+  // 只有自由文案（引擎的中文友好文案、内联构造的字符串）没有 key，才回落反推。
+  const errorKey = resolvedError.errorKey
+    ?? resolveCoworkErrorKeyFromCopy(resolvedError.message);
+  return {
+    error: resolvedError.message,
+    ...(errorKey ? { errorKey } : {}),
+    ...(resolvedError.errorDetail ? { errorDetail: resolvedError.errorDetail } : {}),
+    ...(resolvedError.enterpriseQuotaError
+      ? {
+        [EnterpriseQuotaMessageMetadataKey.ErrorCode]: resolvedError.enterpriseQuotaError.code,
+        [EnterpriseQuotaMessageMetadataKey.Reason]: resolvedError.enterpriseQuotaError.reason,
+      }
+      : {}),
+  };
+};
+
+const extractTextBlocksAndSignals = (
+  message: unknown,
+): { textBlocks: string[]; thinkingText: string; sawNonTextContentBlocks: boolean } => {
+  if (!isRecord(message)) {
+    return {
+      textBlocks: [],
+      thinkingText: '',
+      sawNonTextContentBlocks: false,
+    };
+  }
+
+  const content = message.content;
+  if (typeof content === 'string') {
+    const text = content.trim();
+    return {
+      textBlocks: text ? [text] : [],
+      thinkingText: '',
+      sawNonTextContentBlocks: false,
+    };
+  }
+  if (!Array.isArray(content)) {
+    return {
+      textBlocks: [],
+      thinkingText: '',
+      sawNonTextContentBlocks: false,
+    };
+  }
+
+  const textBlocks: string[] = [];
+  const thinkingParts: string[] = [];
+  let sawNonTextContentBlocks = false;
+  for (const block of content) {
+    if (!isRecord(block)) continue;
+    if (block.type === 'text' && typeof block.text === 'string') {
+      const text = block.text.trim();
+      if (text) {
+        textBlocks.push(text);
+      }
+      continue;
+    }
+    if (block.type === 'thinking' && typeof block.thinking === 'string') {
+      const thinkingText = block.thinking.trim();
+      if (thinkingText) {
+        thinkingParts.push(thinkingText);
+      }
+      continue;
+    }
+    if (typeof block.type === 'string') {
+      sawNonTextContentBlocks = true;
+    }
+  }
+
+  return {
+    textBlocks,
+    thinkingText: thinkingParts.join('\n\n'),
+    sawNonTextContentBlocks,
+  };
+};
+
+/**
+ * Extract file paths from assistant "message" tool calls in chat.history.
+ * Only scans messages after the last user message (current turn).
+ * The model sends files to Telegram using: toolCall { name: "message", arguments: { action: "send", filePath: "..." } }
+ */
+const extractSentFilePathsFromHistory = (messages: unknown[]): string[] => {
+  // Find the last user message index to scope to current turn only
+  let lastUserIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (isRecord(msg) && (msg as Record<string, unknown>).role === 'user') {
+      lastUserIdx = i;
+      break;
+    }
+  }
+
+  const filePaths: string[] = [];
+  const seen = new Set<string>();
+  const startIdx = lastUserIdx >= 0 ? lastUserIdx + 1 : 0;
+  for (let i = startIdx; i < messages.length; i++) {
+    const msg = messages[i];
+    if (!isRecord(msg)) continue;
+    const role = typeof msg.role === 'string' ? msg.role.trim().toLowerCase() : '';
+    if (role !== 'assistant') continue;
+    if (!Array.isArray(msg.content)) continue;
+    for (const block of msg.content as Array<Record<string, unknown>>) {
+      if (!isRecord(block)) continue;
+      if (block.type !== 'toolCall' || block.name !== 'message') continue;
+      const args = block.arguments;
+      if (!isRecord(args)) continue;
+      const filePath = typeof args.filePath === 'string' ? args.filePath.trim() : '';
+      if (filePath && !seen.has(filePath)) {
+        seen.add(filePath);
+        filePaths.push(filePath);
+      }
+    }
+  }
+  return filePaths;
+};
+
+/**
+ * Extract and concatenate all assistant text from the current turn in chat.history.
+ * The current turn starts after the last user message.
+ */
+const extractCurrentTurnAssistantText = (messages: unknown[]): string => {
+  // Find the last user message index (turn boundary)
+  let lastUserIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (isRecord(msg) && (msg as Record<string, unknown>).role === 'user') {
+      lastUserIdx = i;
+      break;
+    }
+  }
+
+  const startIdx = lastUserIdx >= 0 ? lastUserIdx + 1 : 0;
+  const textParts: string[] = [];
+  for (let i = startIdx; i < messages.length; i++) {
+    const msg = messages[i];
+    if (!isRecord(msg)) continue;
+    const role = typeof msg.role === 'string' ? msg.role.trim().toLowerCase() : '';
+    if (role !== 'assistant') continue;
+    let text = extractMessageText(msg).trim();
+    text = stripTrailingSilentReplyToken(text);
+    if (text && !shouldSuppressHeartbeatText('assistant', text)) {
+      textParts.push(text);
+    }
+  }
+  return textParts.join('\n\n');
+};
+
+/**
+ * Extract the text of the LAST assistant message in the current turn from chat.history.
+ * Unlike extractCurrentTurnAssistantText (which concatenates ALL assistant segments),
+ * this returns only the final segment — suitable for replacing the last assistant message
+ * in managed sessions without relying on committedAssistantText for prefix slicing.
+ */
+const extractLastAssistantSegmentInTurn = (messages: unknown[]): string => {
+  let lastUserIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (isRecord(msg) && (msg as Record<string, unknown>).role === 'user') {
+      lastUserIdx = i;
+      break;
+    }
+  }
+
+  const startIdx = lastUserIdx >= 0 ? lastUserIdx + 1 : 0;
+  let lastAssistantText = '';
+  for (let i = startIdx; i < messages.length; i++) {
+    const msg = messages[i];
+    if (!isRecord(msg)) continue;
+    const role = typeof msg.role === 'string' ? msg.role.trim().toLowerCase() : '';
+    if (role !== 'assistant') continue;
+    let text = extractMessageText(msg).trim();
+    text = stripTrailingSilentReplyToken(text);
+    if (text && !shouldSuppressHeartbeatText('assistant', text)) {
+      lastAssistantText = text;
+    }
+  }
+  return lastAssistantText;
+};
+
+/**
+ * 当前轮最后一条 assistant 消息在引擎侧的真实时刻（毫秒），取不到返回 undefined。
+ * 渠道会话（尤其定时任务）的正文是跑完以后从 chat.history 补回来的，落库时不带上
+ * 这个值就只能盖成「同步那一刻」，界面上把跑了几秒的一轮显示成「已完成 · 0s」。
+ */
+const extractLastAssistantTimestampInTurn = (messages: unknown[]): number | undefined => {
+  let lastUserIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (isRecord(msg) && (msg as Record<string, unknown>).role === 'user') {
+      lastUserIdx = i;
+      break;
+    }
+  }
+
+  const startIdx = lastUserIdx >= 0 ? lastUserIdx + 1 : 0;
+  const entries = extractGatewayHistoryEntries(messages.slice(startIdx));
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    if (entries[i].role === 'assistant' && typeof entries[i].timestamp === 'number') {
+      return entries[i].timestamp;
+    }
+  }
+  return undefined;
+};
+
+const inspectCurrentTurnToolWork = (
+  messages: unknown[],
+): { hasToolWork: boolean; toolResultChars: number } => {
+  let lastUserIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (isRecord(msg) && msg.role === 'user') {
+      lastUserIdx = i;
+      break;
+    }
+  }
+
+  const startIdx = lastUserIdx >= 0 ? lastUserIdx + 1 : 0;
+  let hasToolWork = false;
+  let toolResultChars = 0;
+  for (let i = startIdx; i < messages.length; i++) {
+    const msg = messages[i];
+    if (!isRecord(msg)) continue;
+    const role = typeof msg.role === 'string' ? msg.role.trim() : '';
+    if (role === OpenClawHistoryRole.Tool || role === OpenClawHistoryRole.ToolResult) {
+      hasToolWork = true;
+      toolResultChars += extractMessageText(msg).length;
+      continue;
+    }
+    if (role !== 'assistant' || !Array.isArray(msg.content)) continue;
+    if ((msg.content as unknown[]).some((block) => isRecord(block) && block.type === 'toolCall')) {
+      hasToolWork = true;
+    }
+  }
+
+  return { hasToolWork, toolResultChars };
+};
+
+const isDroppedBoundaryTextBlockSubset = (streamedTextBlocks: string[], finalTextBlocks: string[]): boolean => {
+  if (finalTextBlocks.length === 0 || finalTextBlocks.length >= streamedTextBlocks.length) {
+    return false;
+  }
+  if (finalTextBlocks.every((block, index) => streamedTextBlocks[index] === block)) {
+    return true;
+  }
+  const suffixStart = streamedTextBlocks.length - finalTextBlocks.length;
+  return finalTextBlocks.every((block, index) => streamedTextBlocks[suffixStart + index] === block);
+};
+
+const extractToolText = (payload: unknown): string => {
+  if (typeof payload === 'string') {
+    return payload;
+  }
+
+  if (Array.isArray(payload)) {
+    const lines = payload
+      .map((item) => extractToolText(item).trim())
+      .filter(Boolean);
+    if (lines.length > 0) {
+      return lines.join('\n');
+    }
+  }
+
+  if (!isRecord(payload)) {
+    if (payload === undefined || payload === null) return '';
+    try {
+      return JSON.stringify(payload, null, 2);
+    } catch {
+      return String(payload);
+    }
+  }
+
+  if (typeof payload.text === 'string' && payload.text.trim()) {
+    return payload.text;
+  }
+  if (typeof payload.output === 'string' && payload.output.trim()) {
+    return payload.output;
+  }
+  if (typeof payload.stdout === 'string' || typeof payload.stderr === 'string') {
+    const chunks = [
+      typeof payload.stdout === 'string' ? payload.stdout : '',
+      typeof payload.stderr === 'string' ? payload.stderr : '',
+    ].filter(Boolean);
+    if (chunks.length > 0) {
+      return chunks.join('\n');
+    }
+  }
+
+  const content = payload.content;
+  if (typeof content === 'string' && content.trim()) {
+    return content;
+  }
+  if (Array.isArray(content)) {
+    const chunks: string[] = [];
+    for (const item of content) {
+      if (typeof item === 'string' && item.trim()) {
+        chunks.push(item);
+        continue;
+      }
+      if (!isRecord(item)) continue;
+      if (typeof item.text === 'string' && item.text.trim()) {
+        chunks.push(item.text);
+        continue;
+      }
+      if (typeof item.content === 'string' && item.content.trim()) {
+        chunks.push(item.content);
+      }
+    }
+    if (chunks.length > 0) {
+      return chunks.join('\n');
+    }
+  }
+
+  try {
+    return JSON.stringify(payload, null, 2);
+  } catch {
+    return String(payload);
+  }
+};
+
+const isContextMaintenanceToolEvent = (data: Record<string, unknown>): boolean => {
+  const toolName = typeof data.name === 'string' ? data.name.trim().toLowerCase() : '';
+  if (toolName !== 'read' && toolName !== 'write') {
+    return false;
+  }
+  const args = isRecord(data.args) ? data.args : null;
+  const toolPath = typeof args?.path === 'string' ? args.path : '';
+  return /(?:^|\/)memory\/\d{4}-\d{2}-\d{2}\.md$/.test(toolPath);
+};
+
+const messageHasContextMaintenanceToolCall = (message: unknown): boolean => {
+  if (!isRecord(message) || !Array.isArray(message.content)) return false;
+  return message.content.some((block) => (
+    isRecord(block)
+    && block.type === 'toolCall'
+    && isContextMaintenanceToolEvent({
+      name: block.name,
+      args: isRecord(block.arguments) ? block.arguments : undefined,
+    })
+  ));
+};
+
+const historyTailLooksLikeContextMaintenance = (historyMessages: unknown[]): boolean => {
+  let sawMaintenanceAssistant = false;
+  for (let i = historyMessages.length - 1; i >= 0; i--) {
+    const message = historyMessages[i];
+    if (!isRecord(message)) continue;
+    const role = typeof message.role === 'string' ? message.role : '';
+    if (role === 'assistant') {
+      const text = extractGatewayMessageText(message).trim();
+      sawMaintenanceAssistant = sawMaintenanceAssistant
+        || messageHasContextMaintenanceToolCall(message)
+        || isSilentReplyText(text);
+      continue;
+    }
+    if (role === 'toolResult') {
+      continue;
+    }
+    if (role === 'user') {
+      return sawMaintenanceAssistant && isPreCompactionMemoryFlushPromptText(extractGatewayMessageText(message));
+    }
+    if (role === 'system') {
+      continue;
+    }
+    return false;
+  }
+  return false;
+};
+
+const extractToolDetails = (payload: unknown): Record<string, unknown> | undefined => {
+  if (!isRecord(payload)) return undefined;
+  return isRecord(payload.details) ? payload.details : undefined;
+};
+
+const readMediaPollCount = (value: unknown): number | undefined => (
+  typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? Math.floor(value)
+    : undefined
+);
+
+const getMediaStatusToolArgs = (
+  toolName: string,
+  args: unknown,
+): { taskId: string; mediaType: 'image' | 'video' } | null => {
+  if (toolName !== MediaGenerationTool.Image && toolName !== MediaGenerationTool.Video) {
+    return null;
+  }
+  if (!isRecord(args) || args.action !== MediaGenerationToolAction.Status) {
+    return null;
+  }
+  const taskId = typeof args.taskId === 'string' ? args.taskId.trim() : '';
+  if (!taskId) return null;
+  return {
+    taskId,
+    mediaType: toolName === MediaGenerationTool.Video ? 'video' : 'image',
+  };
+};
+
+const extractMediaStatusFromText = (text: string): string | undefined => {
+  const match = text.match(/^Status:\s*(\S+)/m);
+  return match?.[1];
+};
+
+const extractMediaTaskIdFromText = (text: string): string | undefined => {
+  const match = text.match(/^Task ID:\s*(\S+)/m);
+  return match?.[1];
+};
+
+const resolveMediaStatusToolDetails = (
+  turn: ActiveTurn,
+  toolCallId: string,
+  toolName: string,
+  args: unknown,
+  payload: unknown,
+  phase: 'update' | 'result',
+  text: string,
+): Record<string, unknown> | undefined => {
+  const details = extractToolDetails(payload);
+  const mediaArgs = getMediaStatusToolArgs(toolName, args);
+  if (!mediaArgs) return details;
+
+  const existingPollCount = turn.mediaStatusPollCountByToolCallId.get(toolCallId) ?? 0;
+  const existingTaskPollCount = turn.mediaStatusPollCountByTaskId.get(mediaArgs.taskId) ?? 0;
+  const detailPollCount = readMediaPollCount(details?.pollCount);
+  let basePollCount = turn.mediaStatusPollBaseByToolCallId.get(toolCallId);
+  if (basePollCount == null) {
+    basePollCount = detailPollCount != null && detailPollCount > existingTaskPollCount
+      ? 0
+      : existingTaskPollCount;
+    turn.mediaStatusPollBaseByToolCallId.set(toolCallId, basePollCount);
+  }
+  const nextPollCount = phase === 'update'
+    ? (detailPollCount != null
+      ? basePollCount + detailPollCount
+      : Math.max(existingPollCount, existingTaskPollCount) + 1)
+    : (detailPollCount != null
+      ? basePollCount + detailPollCount
+      : (Math.max(existingPollCount, existingTaskPollCount) || undefined));
+
+  let resolvedPollCount = nextPollCount;
+  if (nextPollCount != null) {
+    const mergedPollCount = Math.max(existingPollCount, existingTaskPollCount, nextPollCount);
+    resolvedPollCount = mergedPollCount;
+    turn.mediaStatusPollCountByToolCallId.set(
+      toolCallId,
+      mergedPollCount,
+    );
+    turn.mediaStatusPollCountByTaskId.set(mediaArgs.taskId, mergedPollCount);
+  }
+
+  const status = typeof details?.status === 'string'
+    ? details.status
+    : extractMediaStatusFromText(text);
+  const textTaskId = extractMediaTaskIdFromText(text);
+  const upstreamTaskId = typeof details?.upstreamTaskId === 'string'
+    ? details.upstreamTaskId
+    : textTaskId;
+  const nextDetails = {
+    ...(details ?? {}),
+  };
+  delete nextDetails.pollCount;
+
+  return {
+    ...nextDetails,
+    taskId: typeof details?.taskId === 'string' ? details.taskId : mediaArgs.taskId,
+    ...(upstreamTaskId ? { upstreamTaskId } : {}),
+    ...(status ? { status } : {}),
+    ...(resolvedPollCount != null && resolvedPollCount > 1 ? { pollCount: resolvedPollCount } : {}),
+    isMediaStatusPolling: true,
+    mediaType: mediaArgs.mediaType,
+  };
+};
+
+const toToolInputRecord = (value: unknown): Record<string, unknown> => {
+  if (isRecord(value)) {
+    return value;
+  }
+  if (value === undefined || value === null) {
+    return {};
+  }
+  return { value };
+};
+
+const MediaReferenceTypeLabel = {
+  Image: 'image',
+  Video: 'video',
+  Audio: 'audio',
+} as const;
+
+const sanitizeMediaReferenceText = (value: string): string => (
+  value.replace(/[\r\n]+/g, ' ').trim().slice(0, 200)
+);
+
+const buildMediaReferencePromptSection = (mediaReferences?: CoworkMediaAttachmentRef[]): string => {
+  const refs = mediaReferences?.filter(ref => ref.token.trim()) ?? [];
+  if (refs.length === 0) return '';
+
+  const lines = [
+    '[LobsterAI media reference mapping]',
+    'The current user request contains explicit @ media tokens. Treat these mappings as authoritative and do not guess which uploaded attachment a token means.',
+    'When calling lobsterai_image_generate or lobsterai_video_generate, pass mapped file paths or URLs as tool arguments. Do not pass @ media tokens as image, images, firstFrame, lastFrame, referenceImages, media.url, video, or videos values.',
+    'For lobsterai_image_generate, prefer image with the mapped path for one referenced image and images for multiple referenced images.',
+  ];
+
+  for (const ref of refs) {
+    const mediaType = ref.mediaType === MediaReferenceTypeLabel.Image
+      ? MediaReferenceTypeLabel.Image
+      : ref.mediaType === MediaReferenceTypeLabel.Video
+        ? MediaReferenceTypeLabel.Video
+        : MediaReferenceTypeLabel.Audio;
+    const locations = [
+      ref.localPath ? `localPath "${sanitizeMediaReferenceText(ref.localPath)}"` : '',
+      ref.remoteUrl ? `remoteUrl "${sanitizeMediaReferenceText(ref.remoteUrl)}"` : '',
+      !ref.localPath && !ref.remoteUrl && ref.dataUrl ? 'dataUrl fallback available through LobsterAI host' : '',
+    ].filter(Boolean);
+    const locationText = locations.length > 0 ? `, ${locations.join(', ')}` : '';
+    lines.push(`- ${ref.token}: ${mediaType} attachment #${ref.index}, file "${sanitizeMediaReferenceText(ref.fileName)}", MIME ${sanitizeMediaReferenceText(ref.mimeType)}${locationText}.`);
+  }
+
+  return lines.join('\n');
+};
+
+const mergeStreamingText = (
+  previousText: string,
+  incomingText: string,
+  mode: TextStreamMode,
+): { text: string; mode: TextStreamMode } => {
+  if (!incomingText) {
+    return { text: previousText, mode };
+  }
+  if (!previousText) {
+    return { text: incomingText, mode };
+  }
+  if (incomingText === previousText) {
+    return { text: previousText, mode };
+  }
+
+  let result: { text: string; mode: TextStreamMode };
+  let branch = '';
+
+  if (mode === 'snapshot') {
+    if (previousText.startsWith(incomingText) && incomingText.length < previousText.length) {
+      result = { text: previousText, mode };
+      branch = 'snapshot:keep-previous';
+    } else {
+      result = { text: incomingText, mode };
+      branch = 'snapshot:take-incoming';
+    }
+  } else if (mode === 'delta') {
+    if (incomingText.startsWith(previousText)) {
+      result = { text: incomingText, mode: 'snapshot' };
+      branch = 'delta:upgrade-to-snapshot';
+    } else {
+      result = { text: previousText + incomingText, mode: 'delta' };
+      branch = 'delta:append';
+    }
+  } else if (incomingText.startsWith(previousText)) {
+    result = { text: incomingText, mode: 'snapshot' };
+    branch = 'unknown:detect-snapshot';
+  } else if (previousText.startsWith(incomingText)) {
+    result = { text: previousText, mode: 'snapshot' };
+    branch = 'unknown:keep-previous-snapshot';
+  } else if (incomingText.includes(previousText) && incomingText.length > previousText.length) {
+    result = { text: incomingText, mode: 'snapshot' };
+    branch = 'unknown:includes-snapshot';
+  } else {
+    // Overlap detection removed: coincidental suffix-prefix matches (e.g. "...p" + "ptx")
+    // would incorrectly strip characters. Once snapshot detection above has failed,
+    // treat the incoming text as a pure delta append.
+    result = { text: previousText + incomingText, mode: 'delta' };
+    branch = 'unknown:fallback-delta';
+  }
+
+  // Diagnostic: detect character loss during merge
+  if (previousText.length > 0 && result.text.length < previousText.length && result.text.length > 0) {
+    console.warn(
+      '[mergeStreamingText:charLoss]',
+      `branch=${branch}`,
+      `mode=${mode}`,
+      `prevLen=${previousText.length}`,
+      `inLen=${incomingText.length}`,
+      `outLen=${result.text.length}`,
+      `prev="${previousText.slice(-80)}"`,
+      `in="${incomingText.slice(0, 80)}"`,
+      `out="${result.text.slice(-80)}"`,
+    );
+  }
+
+  return result;
+};
+
+const sleep = async (ms: number): Promise<void> => {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+};
+
+const waitWithTimeout = async (promise: Promise<void>, timeoutMs: number): Promise<void> => {
+  let timeoutId: NodeJS.Timeout | null = null;
+  const timeoutPromise = new Promise<void>((_resolve, reject) => {
+    timeoutId = setTimeout(() => {
+      reject(new Error(`OpenClaw gateway client connect timeout after ${timeoutMs}ms.`));
+    }, timeoutMs);
+  });
+  try {
+    await Promise.race([promise, timeoutPromise]);
+  } finally {
+    if (timeoutId) {
+      clearTimeout(timeoutId);
+    }
+  }
+};
+
+const formatTimingDuration = (startedAtMs?: number, endedAtMs?: number): string => {
+  if (!startedAtMs || !endedAtMs) {
+    return 'n/a';
+  }
+  return `${endedAtMs - startedAtMs}ms`;
+};
+
+const formatTimingOffset = (baseStartedAtMs: number, endedAtMs?: number): string => {
+  if (!endedAtMs) {
+    return 'n/a';
+  }
+  return `${endedAtMs - baseStartedAtMs}ms`;
+};
+
+export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntime {
+  private readonly store: CoworkStore;
+  private readonly engineManager: OpenClawEngineManager;
+  private readonly options: OpenClawRuntimeAdapterOptions;
+  private readonly activeTurns = new Map<string, ActiveTurn>();
+  private readonly pendingGoalContinuations = new Map<string, PendingGoalContinuation>();
+  private readonly sessionIdBySessionKey = new Map<string, string>();
+  /** Stable cron job key → latest real gateway session key. One entry per job
+   * keeps routing correct without retaining every historical run id. */
+  private readonly latestCronSessionKeyByCacheKey = new Map<string, string>();
+  private readonly sessionIdByRunId = new Map<string, string>();
+  private readonly pendingAgentEventsByRunId = new Map<string, AgentEventPayload[]>();
+  private readonly lastChatSeqByRunId = new Map<string, number>();
+  private readonly lastAgentSeqByRunId = new Map<string, number>();
+  // Tracks runIds that have received a lifecycle phase=error, so gateway retries
+  // (which reuse the same runId) don't re-create an ActiveTurn and surface duplicate errors.
+  private readonly terminatedRunIds = new Set<string>();
+  /**
+   * Recently completed/aborted/errored runIds are kept briefly so late gateway
+   * events cannot re-create a ghost turn or attach to the next user turn.
+   */
+  private readonly recentlyClosedRunIds = new Map<string, RecentlyClosedRunInfo>();
+  private readonly pendingBtwRuns = new Map<string, PendingBtwRun>();
+  private readonly pendingBtwRunBySessionId = new Map<string, PendingBtwRun>();
+  private readonly terminalBtwRunIds = new Map<string, number>();
+  private readonly pendingNativeQuestions = new Map<string, PendingNativeQuestion>();
+  private readonly pendingTurns = new Map<
+    string,
+    { resolve: () => void; reject: (error: Error) => void }
+  >();
+  private readonly confirmationModeBySession = new Map<string, 'modal' | 'text'>();
+  private readonly bridgedSessions = new Set<string>();
+  private readonly continuityFullBridgeCompactedAtBySession = new Map<string, number>();
+  private readonly workspaceRehydrationBridgeCompactedAtBySession = new Map<string, number>();
+  private readonly lastSystemPromptBySession = new Map<string, string>();
+  private readonly sessionModelPatchStateBySession = new Map<string, SessionModelPatchState>();
+  private readonly sessionModelPatchQueue = new Map<string, Promise<void>>();
+  private readonly gatewayHistoryCountBySession = new Map<string, number>();
+  // Keep one cursor per local cron conversation, even when its base alias advances.
+  private readonly cronHistoryCursorBySession = new Map<string, { runHistoryKey: string; count: number }>();
+  private readonly latestTurnTokenBySession = new Map<string, number>();
+
+  /**
+   * Sessions that were manually stopped by the user via stopSession().
+   * Maps sessionId → timestamp of when stop was requested.
+   * Used to suppress automatic ActiveTurn re-creation from late-arriving
+   * OpenClaw Gateway events (e.g. POPO/Telegram channel events that arrive
+   * after the user clicked Stop).  Entries expire after STOP_COOLDOWN_MS.
+   */
+  private readonly stoppedSessions = new Map<string, number>();
+  /**
+   * 会话级自动重发步数计数（0918 外层兜底起，2026-10-14 语义升级为**总步数**）。
+   *
+   * 运行时态，不落库 —— 进程重启清零（重启后不应盲目续跑失败轮）。累计制：一个
+   * 会话从启动起最多 resolveTurnRecoveryMaxSteps() 次自动重发（**同模型重试与换
+   * 模型各算一步**，这是防烧钱的天花板），不在恢复成功时清零（保守）。
+   * 每模型各自 3 次的预算则挂在 turn 上（turnRetrySameModelAttempts）。
+   */
+  private readonly turnRecoveryStepCounters = new Map<string, number>();
+  /**
+   * 引擎可能在一个 run 已经发出 lifecycle `phase=error` 之后，用**同一个 runId**
+   * 原地重跑（最近一例：mid-turn precheck 截断 tool result 后恢复同一个 run，
+   * 引擎侧已在 embedded-agent-subscribe.handlers.lifecycle.ts 抑制该 error；
+   * 更早的同类路径还有 compaction recovery / retry）。这类 error 不再是终态，
+   * 但 LIFECYCLE_ERROR_FALLBACK_DELAY_MS 那条兜底只按「runId 是否换过」判断，
+   * 认不出同一 run 的原地重启，20s 后会把已经恢复的会话又判死（红标挂到下一轮）。
+   * 下面两个 Map 记录「发过 error 的 run」与「error 之后又收到 start 的 run」，
+   * 兜底开火前据此丢弃过期错误；TTL 兜底防泄漏。
+   */
+  private readonly lifecycleErroredRunIdAtMs = new Map<string, number>();
+  private readonly lifecycleRestartedRunIdAtMs = new Map<string, number>();
+  private static readonly STOP_COOLDOWN_MS = 10_000; // 10 seconds
+  private static readonly RECENTLY_CLOSED_RUN_ID_TTL_MS = 120_000;
+  private static readonly RECENTLY_CLOSED_RUN_ID_LIMIT = 1000;
+  private static readonly TERMINAL_BTW_RUN_ID_TTL_MS = 120_000;
+  private static readonly TERMINAL_BTW_RUN_ID_LIMIT = 1000;
+  private static readonly LIFECYCLE_ERROR_FALLBACK_DELAY_MS = 20_000;
+  private static readonly LIFECYCLE_ERROR_RESTART_TTL_MS = 120_000;
+  private static readonly CHAT_FINAL_COMPLETION_GRACE_MS = 800;
+  private static readonly PLAN_MODE_RECOVERY_FOLLOWUP_GRACE_MS = 15_000;
+  private static readonly TOOL_USE_FINAL_LIFECYCLE_END_GRACE_MS = 45_000;
+  private static readonly SILENT_MAINTENANCE_FOLLOWUP_GRACE_MS = 60_000;
+  private static readonly VISIBLE_FINAL_CONTINUATION_GRACE_MS = 120_000;
+  private static readonly VISIBLE_FINAL_LARGE_TOOL_CONFIRMATION_GRACE_MS = 8_000;
+  private static readonly VISIBLE_FINAL_TOOL_RESULT_CHAR_THRESHOLD = 20_000;
+  private static readonly VISIBLE_FINAL_SHORT_TEXT_CHAR_THRESHOLD = 600;
+  private static readonly GATEWAY_SESSION_DELETE_TIMEOUT_MS = 5_000;
+  private static readonly PLAN_MODE_SAFETY_RECOVERY_AFTER_ABORT_FALLBACK_MS = 10_000;
+  private static readonly PLAN_MODE_SAFETY_RECOVERY_AFTER_LIFECYCLE_END_MS = 1_500;
+
+  private gatewayClient: GatewayClientLike | null = null;
+  private gatewayClientVersion: string | null = null;
+  private gatewayClientEntryPath: string | null = null;
+  /**
+   * True when the running engine uses the v2026.8.x gateway schema, which
+   * removed the top-level `cwd` from chat.send params (and the agents.*.cwd /
+   * cron keys). The 8.1 SDK rejects an unexpected `cwd` at the root of
+   * chat.send, so callers must omit it on 8.1. Mirrors openclawConfigSync's
+   * usesOpenClaw831ConfigSchema.
+   *
+   * 2026-09-15 回归：合并陈京 910dd0b22 时这段被删除、四处调用改成无条件下发
+   * cwd，在本机 2026.8.1 运行时上会导致每一轮 chat.send 报
+   * "invalid chat.send params: at root: unexpected property 'cwd'"。
+   */
+  private usesOpenClaw831ConfigSchema(): boolean {
+    let version: string | null = null;
+    try {
+      const status = this.engineManager.getStatus();
+      version = status?.version || this.engineManager.getDesiredVersion();
+    } catch {
+      return false;
+    }
+    if (!version) {
+      return false;
+    }
+    const match = /v?(\d+)\.(\d+)\.(\d+)/.exec(version);
+    if (!match) {
+      return false;
+    }
+    const year = Number(match[1]);
+    const minor = Number(match[2]);
+    return year >= 2027 || (year === 2026 && minor >= 8);
+  }
+  private gatewayClientGeneration = 0;
+  /** Holds the client between start() and onHelloOk so stopGatewayClient can clean it up. */
+  private pendingGatewayClient: GatewayClientLike | null = null;
+  private gatewayReadyPromise: Promise<void> | null = null;
+  private gatewayReadyReject: ((error: Error) => void) | null = null;
+  /** Serializes concurrent calls to ensureGatewayClientReady to prevent duplicate clients. */
+  private gatewayClientInitLock: Promise<void> | null = null;
+  private channelSessionSync: OpenClawChannelSessionSync | null = null;
+  private readonly knownChannelSessionIds = new Set<string>();
+  private readonly fullySyncedSessions = new Set<string>();
+  /** Per-session cursor: number of gateway history entries (user+assistant) already synced locally. */
+  private readonly channelSyncCursor = new Map<string, number>();
+  /** Sessions re-created after user deletion — use latestOnly sync to avoid replaying old history. */
+  private readonly reCreatedChannelSessionIds = new Set<string>();
+  /**
+   * 已向引擎注册「会话消息订阅」的渠道 sessionKey。
+   * 引擎投递 chat/agent 事件时按 sessionMessageSubscribers 过滤——没有订阅者
+   * 的连接一条都收不到；本地会话由 app 自己发起 run（走 control-ui 可见路径），
+   * 所以此前从未调用过 sessions.messages.subscribe，渠道会话因此没有实时通道。
+   */
+  private readonly subscribedChannelMessageKeys = new Set<string>();
+  /** Channel sessionKeys explicitly deleted by the user. Polling will not re-create these. */
+  private readonly deletedChannelKeys = new Set<string>();
+  /** Sessions that were manually stopped by the user. Used to suppress the timeout hint
+   *  when the gateway sends back a late 'aborted' event after stopSession() already cleaned up the turn. */
+  private readonly manuallyStoppedSessions = new Set<string>();
+  /** Session keys whose origin is "heartbeat" — discovered via polling, used to filter real-time events. */
+  private readonly heartbeatSessionKeys = new Set<string>();
+  /**
+   * Empty main-route rows are metadata used by OpenClaw channel routing, not
+   * conversations. Cache their gateway revision so the 10s recovery poll does
+   * not repeatedly request the same empty history.
+   */
+  private readonly emptyPolledMainSessionSignatures = new Map<string, string>();
+  /**
+   * Native IM runs are not represented by the gateway's `hasActiveRun` flag.
+   * Track explicit `sessions.changed` lifecycle starts so the polling fallback
+   * cannot immediately overwrite their loading state with `completed`.
+   */
+  private readonly channelLifecycleRunBySessionKey = new Map<string, ChannelSessionLifecycleRun>();
+  /** Extra IM evidence for the automatic config-restart gate; never UI state. */
+  private readonly configRestartImWorkloads = new OpenClawImWorkloadTracker();
+  /**
+   * Cron runs in flight, by local session id. Cron events drive the sidebar's
+   * 执行中 state for scheduled-task sessions; the polling fallback must not talk
+   * it back down mid-run, and a run whose finish event never arrives is dropped
+   * after the agent-timeout grace window.
+   */
+  private readonly cronRunsInFlight = new Map<string, number>();
+  /**
+   * 用户手动发起的一轮「已起跑、但 activeTurns 还没登记」的窗口，key = 本地
+   * 会话 id，value = turn started 的时刻（见 syncChannelSessionRunStatus 的
+   * cron 分支）。
+   *
+   * 存在的唯一理由：runTurn 里 `turn started` 与 `activeTurns.set()` 之间隔着
+   * prompt 构建与 gateway 预热（见那里 turn-slot race guard 的注释），客户机
+   * 实测 3.3s。这段窗口里 activeTurns 查不到该会话，10s 一轮的渠道轮询就会把
+   * 「正在跑的用户轮」当成「cron run 丢了终态」，弹出假的『这一轮没有跑完』。
+   *
+   * 只在 runTurn 里登记，所以**只代表用户发起的轮**；引擎自己注入的 cron 轮走
+   * agent event 路径、不经过这里 —— 这正是守卫需要的语义。读的时候一律带
+   * USER_TURN_START_GRACE_MS 保鲜期，不做显式清理，过期即等同于不存在。
+   */
+  private readonly userTurnStartedAtMs = new Map<string, number>();
+  /**
+   * 被挂起的「自愈中」定时任务失败，key = 本地会话 id（见
+   * holdSelfHealingCronFailure）。持有窗口由 `timer` 兜底；窗口内同会话下一轮
+   * started 到达即整项丢弃（引擎确实补跑了，那条错误永不展示）。
+   *
+   * 与 cronRunsInFlight 是两回事：那个记「有 run 在跑」，这个记「有一轮失败了
+   * 但还没到该告诉用户的时候」。挂起期间 cronRunsInFlight 会被刻意保持住，
+   * 让轮询兜底别把会话结算成 completed/error。
+   */
+  private readonly pendingSelfHealingCronFailures = new Map<string, {
+    /** 引擎给的失败原文（已 trim 非空），落库时原样交给归类器。 */
+    rawError: string;
+    /** 仅用于日志，说明挂起的是哪次调度。 */
+    jobId: string;
+    timer: ReturnType<typeof setTimeout> & { unref?: () => void };
+  }>();
+  /**
+   * Job ids the gateway owns itself (heartbeat monitor, skill collection
+   * review), learned from their cron events. Their sessions are internal
+   * machinery: no local "[定时]" row may be created for them from any path.
+   */
+  private readonly systemOwnedCronJobIds = new Set<string>();
+  private readonly reportedChannelPromptRunIds = new Set<string>();
+  private channelPollingTimer: ReturnType<typeof setInterval> | null = null;
+  private channelEventReconcileTimer: ReturnType<typeof setTimeout> | null = null;
+  private channelSessionPollInFlight: Promise<void> | null = null;
+  private channelPollingTimeoutCount = 0;
+  private channelPollingBackoffUntil = 0;
+
+  private static readonly CHANNEL_POLL_INTERVAL_MS = 10_000;
+  private static readonly CHANNEL_POLL_MAX_BACKOFF_MS = 60_000;
+  private static readonly CHANNEL_EVENT_RECONCILE_DELAY_MS = 250;
+  private static readonly CHANNEL_LIFECYCLE_RUN_GRACE_MS = 60_000;
+  /**
+   * userTurnStartedAtMs（见字段声明）的保鲜期。取 15s 的两个理由：必须盖住
+   * turn started → activeTurns.set() 的整个启动窗口（客户机实测 3.3s，慢机更
+   * 久），同时跨过一个轮询周期（CHANNEL_POLL_INTERVAL_MS = 10s），保证守卫一定
+   * 赶在判定之前生效。过期只是让判定回到旧行为，不会漏判 —— 下一轮轮询还会再判。
+   */
+  private static readonly USER_TURN_START_GRACE_MS = 15_000;
+  private static readonly REPORTED_CHANNEL_PROMPT_RUN_ID_LIMIT = 2_000;
+  private static readonly EMPTY_POLLED_MAIN_SESSION_CACHE_LIMIT = 64;
+  private static readonly GATEWAY_SESSION_SUBSCRIBE_TIMEOUT_MS = 5_000;
+  /** Delay before pulling a cron delivery mirror into the mapped conversation,
+   *  giving the gateway time to flush the transcript append. */
+  private static readonly CRON_DELIVERY_SYNC_DELAY_MS = 2_000;
+  /**
+   * 「自愈中」定时任务失败的持有窗口（见 holdSelfHealingCronFailure）。
+   *
+   * 窗口内不把失败摆给用户 —— 引擎重载窗口过后调度器会把这一轮补跑起来，
+   * 那一刻的错误只是中间态。窗口走完仍没有新一轮 run 才判定它真的停了，
+   * 落回常规失败路径。
+   *
+   * 取值依据（2026-09-28 本机实测）：12:59:31 那一轮失败于插件世代切换窗口
+   * （`prepared model runtime plugin generation was superseded`），13:02:29
+   * 引擎重启完成后同一任务自动补跑，间隔 178 秒 —— 那次的引擎启动本身极慢
+   * （`startup milestone (218924ms since spawn)`），属于偏长的一档。5 分钟
+   * 在它之上留了余量。
+   *
+   * 不要再往小调：调小了等于窗口还没走完就落库，用户又会在「还在自动重试」
+   * 的时候看到红字报错（这正是这块要修的症状）。
+   */
+  private static readonly CRON_SELF_HEALING_FAILURE_HOLD_MS = 5 * 60_000;
+  private static readonly FULL_HISTORY_SYNC_LIMIT = 50;
+
+  /** Gateway WS auto-reconnect state */
+  private gatewayReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private gatewayReconnectAttempt = 0;
+  /** Set to true before intentionally stopping the client (e.g. version upgrade) to suppress auto-reconnect. */
+  private gatewayStoppingIntentionally = false;
+  private gatewayReconnectSuppressed = false;
+  private static readonly GATEWAY_RECONNECT_MAX_ATTEMPTS = 10;
+  private static readonly GATEWAY_RECONNECT_DELAYS = [2_000, 5_000, 10_000, 15_000, 30_000]; // ms
+
+  /** Gateway tick heartbeat watchdog state */
+  private lastTickTimestamp = 0;
+  private tickWatchdogTimer: ReturnType<typeof setInterval> | null = null;
+  private static readonly TICK_WATCHDOG_INTERVAL_MS = 60_000; // check every 60s
+  private static readonly TICK_TIMEOUT_MS = 90_000; // 3 tick cycles (30s each) without response → dead
+  // 刀1(热路径误杀修复)：tick 饿死 ≠ 引擎死。重工具/子任务风暴堵引擎事件循环时
+  // tick 停了、进程活得好好的、turn 还在跑——90s 就拆线是误杀（实测工具用例
+  // 34/57/180s 正好撞上）。超阈值先验尸：进程活着就宽限，宽限耗尽或进程死
+  // 才走拆线路径。上限 2 次 ≈ 90s + 2×60s ≈ 4.5 分钟容忍。
+  private tickWatchdogGraceUsed = 0;
+  private static readonly TICK_WATCHDOG_GRACE_MAX = 2;
+  /** process.env 置 1 强制回到"无宽限直接拆线"的旧行为（紧急回退开关）。 */
+  private static readonly TICK_WATCHDOG_GRACE_DISABLED = isTruthyEnvValue(
+    process.env.LOBSTERAI_DISABLE_TICK_WATCHDOG_GRACE,
+  );
+
+  // ── 刀2：容忍式断连状态（tolerant disconnect）────────────────────────────
+  // 引擎 GatewayClient 自带"断开才重连"的无限内部重连（protocol-client 1s→30s
+  // 退避），onHelloOk 每次内部重连握手都会重触发。旧代码 post-handshake onClose
+  // 一律全量 reject turn + stopGatewayClient（掐掉内部重连）→ 用户 turn 报废。
+  // 容忍模式：瞬时类 close 且进程活着时不杀 turn、不 stop 客户端，把重连还给
+  // 引擎客户端；兜底定时器窗口耗尽仍无握手才走旧破坏性路径。进程死了或
+  // LOBSTERAI_DISABLE_TOLERANT_DISCONNECT=1 立即走旧路径。
+  private static readonly TOLERANT_DISCONNECT_DISABLED = isTruthyEnvValue(
+    process.env.LOBSTERAI_DISABLE_TOLERANT_DISCONNECT,
+  );
+  /** 容忍窗口：60s 内引擎客户端自己无限重连通常早成功了；耗尽即判真死。 */
+  private static readonly TOLERANT_RECONNECT_WINDOW_MS = 60_000;
+  private static readonly TRANSIENT_CLOSE_CODES: ReadonlySet<number> = new Set([
+    1000, // normal closure (server-side recycle, often transient in practice)
+    1001, // going away (gateway self-restart / service recycle)
+    1005, // no status code received
+    1006, // abnormal closure (TCP drop — the classic network blip)
+    1011, // server error (often recoverable on retry)
+    4000, // engine client tick timeout (its own watchdog; process usually alive)
+  ]);
+  /** 非零 = 容忍模式激活中；值 = 进入时间戳（用于诊断）。 */
+  private tolerantDisconnectStartedAt: number | null = null;
+  private tolerantDisconnectCloseCode: number | null = null;
+  private tolerantFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  /** 容忍期间被 flush 的 chat.send（sessionId → 原始 params），重连后重发。 */
+  private pendingChatSendReflush: Map<string, Record<string, unknown>> = new Map();
+  /** 已触发过容忍恢复的代际（防同一代重复对账）。 */
+  private tolerantRecoveredGeneration: number | null = null;
+
+  /** Throttle state for messageUpdate IPC emissions during streaming */
+  private lastMessageUpdateEmitTime: Map<string, number> = new Map();
+  private pendingMessageUpdateTimer: Map<string, ReturnType<typeof setTimeout>> = new Map();
+  // Keep renderer updates frequent enough to preserve a visibly smooth answer
+  // stream. SQLite writes remain separately throttled at 250ms below.
+  private static readonly MESSAGE_UPDATE_THROTTLE_MS = 50;
+  private static readonly FALLBACK_STREAM_INTERVAL_MS = 24;
+  private static readonly FALLBACK_STREAM_MAX_DURATION_MS = 4_500;
+
+  /** Throttle state for SQLite store writes during streaming */
+  private lastStoreUpdateTime: Map<string, number> = new Map();
+  private pendingStoreUpdateTimer: Map<string, ReturnType<typeof setTimeout>> = new Map();
+  private static readonly STORE_UPDATE_THROTTLE_MS = 250;
+
+  // ── Subagent tracking (delegated) ───────────────────────────────────────
+  private readonly subagentTracker: SubagentTracker;
+  private readonly subagentSessionMaterializer: SubagentSessionMaterializer;
+  private readonly approvalController: OpenClawApprovalController;
+  private readonly thinkingController: OpenClawThinkingController;
+  private readonly turnHistorySync: OpenClawTurnHistorySync;
+
+  /**
+   * Server-side agent timeout in seconds (mirrors agents.defaults.timeoutSeconds in openclaw config).
+   * Used to set a client-side fallback timer that fires slightly after the server timeout,
+   * so LobsterAI can recover even when the gateway fails to deliver the abort event.
+   */
+  agentTimeoutSeconds = OPENCLAW_AGENT_TIMEOUT_SECONDS;
+  private static readonly CLIENT_TIMEOUT_GRACE_MS = 30_000;
+
+  private contextWindowCache: Map<string, number> = new Map();
+  private contextWindowCacheLoaded = false;
+
+  // Authoritative contextTokens from sessions.list (per sessionKey).
+  // Updated by pollChannelSessions and refreshSessionContextTokens.
+  private sessionContextTokensCache: Map<string, number> = new Map();
+  private readonly goalSnapshotBySessionId = new Map<string, string>();
+  private readonly contextUsageInFlightBySession = new Map<string, Promise<CoworkContextUsage | null>>();
+  private readonly contextUsageListInFlight = new Map<string, Promise<Record<string, unknown>[]>>();
+  private gatewayRpcHealth: GatewayRpcHealth = {
+    degradedUntil: 0,
+    consecutiveTimeouts: 0,
+  };
+
+  private static readonly CONTEXT_USAGE_LIST_LIMIT = 120;
+  private static readonly CONTEXT_USAGE_TARGETED_TIMEOUT_MS = 2_000;
+  private static readonly CONTEXT_USAGE_LIST_TIMEOUT_MS = 5_000;
+  /**
+   * 手动压缩（`sessions.compact`）的 RPC 等待上限。
+   *
+   * 原先是就地写死的 `120_000`，2026-10-15 用户报障「压缩执行半天没反应？还在
+   * 加载」时提成常量并抬高。根因：压缩本质是**再调一次模型做总结**，耗时随会话
+   * 大小变化极大 —— 实测单次 173ms ~ 242s，常态 17~58s。现场会话 97eccf36 的两次
+   * 手动压缩，引擎侧 `[compaction-diag] end` 记的是 `durationMs=216608` 与
+   * `242346`，**都超过**原来那 120s。
+   *
+   * 于是每次都必然在第 120.0 秒收到 `GatewayClientRequestTimeoutError: gateway
+   * request timeout for sessions.compact`（日志里两条恰好对称：16:58:56 发起 →
+   * 17:00:56 超时，16:59:16 发起 → 17:01:16 超时），而引擎还在后台接着压、直到
+   * 17:02:34 才真正压完。用户面前就是「点了没反应、一直转圈」，而且**同一条路
+   * 在那个会话上一次都不可能成功**。
+   *
+   * 取 300_000：实测最慢 242s 之上留约 25% 余量。再长没有意义 —— 用户等不了；
+   * 而且超时只是**客户端撒手**，引擎并不会因此停下，值只要小于真实压缩耗时，
+   * 重试就会撞上同一次仍在进行中的压缩。
+   */
+  private static readonly MANUAL_COMPACTION_TIMEOUT_MS = 300_000;
+  private static readonly GATEWAY_RPC_DEGRADED_MS = 30_000;
+  private static readonly SESSION_MODEL_PATCH_CONFIRMED_TTL_MS = 10 * 60_000;
+  private static readonly SESSION_PATCH_TIMEOUT_MS = 30_000;
+  // Pre-send model sync tolerates slow gateways (cold start / process stalls
+  // of 35-107s observed in the field); the patch is idempotent and the
+  // gateway recovers on its own, so waiting beats dropping the message.
+  private static readonly SESSION_PATCH_SEND_TIMEOUT_MS = 90_000;
+  private static readonly SESSION_PATCH_SLOW_LOG_MS = 5_000;
+
+  private emitSessionStatus(sessionId: string, status: CoworkSessionStatus): void {
+    this.emit('sessionStatus', sessionId, status);
+  }
+
+  private emitActivity(
+    sessionId: string,
+    stage: CoworkActivityEvent['stage'],
+    runId?: string,
+  ): void {
+    this.emit('activity', {
+      sessionId,
+      ...(runId ? { runId } : {}),
+      stage,
+      timestamp: Date.now(),
+    } satisfies CoworkActivityEvent);
+  }
+
+  private emitContextMaintenance(sessionId: string, active: boolean): void {
+    console.log(`[OpenClawRuntime] context maintenance ${active ? 'started' : 'ended'} for session ${sessionId}.`);
+    this.emit('contextMaintenance', sessionId, active);
+  }
+
+  private refreshContinuityCapsule(
+    sessionId: string,
+    source: ContinuityCapsuleSourceValue,
+    options: {
+      sourceMessageId?: string;
+      compactedAt?: number;
+    } = {},
+  ): void {
+    try {
+      if (
+        typeof this.store.getSession !== 'function'
+        || typeof this.store.getContinuityCapsule !== 'function'
+        || typeof this.store.upsertContinuityCapsule !== 'function'
+      ) {
+        return;
+      }
+      const session = this.store.getSession(sessionId);
+      if (!session) {
+        console.debug(`[CoworkContinuityCapsule] skipped refresh because session ${sessionId} was not found.`);
+        return;
+      }
+      const previous = this.store.getContinuityCapsule(sessionId);
+      const capsule = buildCoworkContinuityCapsule({
+        sessionId,
+        messages: session.messages,
+        previous,
+        source,
+        ...(options.sourceMessageId ? { sourceMessageId: options.sourceMessageId } : {}),
+        ...(options.compactedAt ? { compactedAt: options.compactedAt } : {}),
+      });
+      this.store.upsertContinuityCapsule(sessionId, capsule);
+      const logMessage = [
+        `[CoworkContinuityCapsule] refreshed capsule for session ${sessionId}.`,
+        `Source ${source}.`,
+        `Revision ${capsule.revision}.`,
+        `Touched files ${capsule.touchedFiles.length}.`,
+        `Next steps ${capsule.nextSteps.length}.`,
+      ] as const;
+      if (source === ContinuityCapsuleSource.PreCompaction || source === ContinuityCapsuleSource.PostCompaction) {
+        console.log(...logMessage);
+      } else {
+        console.debug(...logMessage);
+      }
+    } catch (error) {
+      console.warn(`[CoworkContinuityCapsule] failed to refresh capsule for session ${sessionId}:`, error);
+    }
+  }
+
+  private buildContinuityCapsuleBridge(sessionId: string): string {
+    try {
+      if (typeof this.store.getContinuityCapsule !== 'function') {
+        return '';
+      }
+      const capsule = this.store.getContinuityCapsule(sessionId);
+      if (!capsule?.lastCompactedAt) {
+        return '';
+      }
+      const shouldInjectFullBridge = this.continuityFullBridgeCompactedAtBySession.get(sessionId) !== capsule.lastCompactedAt;
+      const bridge = shouldInjectFullBridge
+        ? formatCoworkContinuityCapsuleBridge(capsule)
+        : formatCoworkMiniContinuityCapsuleBridge(capsule);
+      if (!bridge.trim()) {
+        return '';
+      }
+      if (shouldInjectFullBridge) {
+        this.continuityFullBridgeCompactedAtBySession.set(sessionId, capsule.lastCompactedAt);
+      }
+      console.debug(
+        `[CoworkContinuityCapsule] injected capsule bridge for session ${sessionId}.`,
+        `Mode ${shouldInjectFullBridge ? 'full' : 'mini'}.`,
+        `Revision ${capsule.revision}.`,
+        `Bridge length ${bridge.length}.`,
+      );
+      return bridge;
+    } catch (error) {
+      console.warn(`[CoworkContinuityCapsule] failed to build capsule bridge for session ${sessionId}; continuing without it.`, error);
+      return '';
+    }
+  }
+
+  private async buildWorkspaceRehydrationBridge(sessionId: string): Promise<string> {
+    try {
+      if (typeof this.store.getSession !== 'function' || typeof this.store.getContinuityCapsule !== 'function') {
+        return '';
+      }
+      const session = this.store.getSession(sessionId);
+      const capsule = this.store.getContinuityCapsule(sessionId);
+      const compactedAt = capsule?.lastCompactedAt;
+      if (!compactedAt || this.workspaceRehydrationBridgeCompactedAtBySession.get(sessionId) === compactedAt) {
+        return '';
+      }
+      const bridge = await buildCoworkWorkspaceRehydrationBridge({
+        sessionId,
+        cwd: session?.cwd,
+        capsule,
+      });
+      this.workspaceRehydrationBridgeCompactedAtBySession.set(sessionId, compactedAt);
+      if (!bridge.trim()) {
+        return '';
+      }
+      console.debug(
+        `[CoworkWorkspaceRehydration] injected workspace bridge for session ${sessionId}.`,
+        `Bridge length ${bridge.length}.`,
+      );
+      return bridge;
+    } catch (error) {
+      console.warn(`[CoworkWorkspaceRehydration] failed to build workspace bridge for session ${sessionId}; continuing without it.`, error);
+      return '';
+    }
+  }
+
+  private buildTopKEvidenceBridge(sessionId: string, prompt: string): string {
+    try {
+      if (typeof this.store.getSession !== 'function' || typeof this.store.getContinuityCapsule !== 'function') {
+        return '';
+      }
+      const session = this.store.getSession(sessionId, 300);
+      const capsule = this.store.getContinuityCapsule(sessionId);
+      if (!session || !capsule?.lastCompactedAt) {
+        return '';
+      }
+      const result = buildCoworkTopKEvidenceBridgeResult({
+        sessionId,
+        messages: session.messages,
+        prompt,
+        capsule,
+      });
+      const bridge = result.bridge;
+      if (!bridge.trim()) {
+        return '';
+      }
+      console.debug(
+        `[CoworkTopKEvidence] injected retrieved evidence bridge for session ${sessionId}.`,
+        `Candidates ${result.diagnostics.candidateCount}.`,
+        `Matched ${result.diagnostics.matchedCount}.`,
+        `Injected ${result.diagnostics.injectedCount}.`,
+        `Bridge length ${result.diagnostics.bridgeLength}.`,
+      );
+      return bridge;
+    } catch (error) {
+      console.warn(`[CoworkTopKEvidence] failed to build evidence bridge for session ${sessionId}; continuing without it.`, error);
+      return '';
+    }
+  }
+
+  private isWaitingForRecoverableFollowup(turn: ActiveTurn): boolean {
+    return Boolean(
+      turn.hasContextMaintenanceTool
+      || turn.hasContextCompactionEvent
+      || turn.pendingRecoverableFollowup
+      || turn.pendingOpenClawRetry
+      || turn.pendingVisibleFinalContinuation
+      || turn.finalCompletionFlushOnLifecycleEnd === false
+    );
+  }
+
+  private clearContextMaintenanceState(sessionId: string, turn: ActiveTurn, reason: string): void {
+    const wasActive = this.isWaitingForRecoverableFollowup(turn);
+    turn.hasContextMaintenanceTool = false;
+    turn.hasContextCompactionEvent = false;
+    turn.pendingRecoverableFollowup = false;
+    turn.pendingOpenClawRetry = false;
+    turn.pendingVisibleFinalContinuation = false;
+    turn.pendingThinkingOnlyHint = false;
+    if (wasActive) {
+      this.emitContextMaintenance(sessionId, false);
+      console.debug(`[OpenClawRuntime] context maintenance ended because ${reason}.`);
+    }
+  }
+
+  private getLocalTurnToolWork(sessionId: string): { hasToolWork: boolean; toolResultChars: number } {
+    const session = this.store.getSession(sessionId);
+    if (!session) {
+      return { hasToolWork: false, toolResultChars: 0 };
+    }
+
+    let lastUserIdx = -1;
+    for (let i = session.messages.length - 1; i >= 0; i--) {
+      if (session.messages[i].type === 'user') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+
+    const startIdx = lastUserIdx >= 0 ? lastUserIdx + 1 : 0;
+    let hasToolWork = false;
+    let toolResultChars = 0;
+    for (let i = startIdx; i < session.messages.length; i++) {
+      const message = session.messages[i];
+      if (message.type === 'tool_use') {
+        hasToolWork = true;
+        continue;
+      }
+      if (message.type === 'tool_result') {
+        hasToolWork = true;
+        toolResultChars += message.content.length;
+      }
+    }
+
+    return { hasToolWork, toolResultChars };
+  }
+
+  private hasTurnToolWork(sessionId: string, turn: ActiveTurn): boolean {
+    return turn.toolUseMessageIdByToolCallId.size > 0
+      || turn.toolResultMessageIdByToolCallId.size > 0
+      || turn.toolResultTextByToolCallId.size > 0
+      || turn.lastHistoryHadToolWork === true
+      || this.getLocalTurnToolWork(sessionId).hasToolWork;
+  }
+
+  private getTurnToolResultCharCount(sessionId: string, turn: ActiveTurn): number {
+    let total = 0;
+    for (const text of turn.toolResultTextByToolCallId.values()) {
+      total += text.length;
+    }
+    const localToolWork = this.getLocalTurnToolWork(sessionId);
+    total = Math.max(total, localToolWork.toolResultChars);
+    total = Math.max(total, turn.lastHistoryToolResultCharCount ?? 0);
+    return total;
+  }
+
+  private shouldWaitForVisibleFinalContinuation(
+    sessionId: string,
+    turn: ActiveTurn,
+    finalText: string,
+    options: { forceForEmptyFinal?: boolean } = {},
+  ): { wait: boolean; reason: string; toolResultChars: number; graceMs: number } {
+    const visibleText = finalText.trim();
+    const toolResultChars = this.getTurnToolResultCharCount(sessionId, turn);
+    const hasToolWork = this.hasTurnToolWork(sessionId, turn);
+
+    if (!visibleText || !hasToolWork) {
+      return {
+        wait: false,
+        reason: 'not a visible tool final risk',
+        toolResultChars,
+        graceMs: OpenClawRuntimeAdapter.CHAT_FINAL_COMPLETION_GRACE_MS,
+      };
+    }
+
+    const hasMaintenanceSignal = Boolean(
+      turn.hasContextCompactionEvent
+      || turn.hasContextMaintenanceTool
+      || turn.pendingRecoverableFollowup
+      || turn.pendingOpenClawRetry
+      || turn.pendingVisibleFinalContinuation
+    );
+    if (hasMaintenanceSignal) {
+      return {
+        wait: true,
+        reason: 'context maintenance signal is active',
+        toolResultChars,
+        graceMs: OpenClawRuntimeAdapter.VISIBLE_FINAL_CONTINUATION_GRACE_MS,
+      };
+    }
+
+    if (options.forceForEmptyFinal) {
+      return {
+        wait: true,
+        reason: 'empty final recovered short history text after tool work',
+        toolResultChars,
+        graceMs: OpenClawRuntimeAdapter.VISIBLE_FINAL_CONTINUATION_GRACE_MS,
+      };
+    }
+
+    const isShortVisibleFinal = visibleText.length <= OpenClawRuntimeAdapter.VISIBLE_FINAL_SHORT_TEXT_CHAR_THRESHOLD;
+    const hasLargeToolResults = toolResultChars >= OpenClawRuntimeAdapter.VISIBLE_FINAL_TOOL_RESULT_CHAR_THRESHOLD;
+    if (isShortVisibleFinal && hasLargeToolResults) {
+      return {
+        wait: true,
+        reason: 'short visible final followed large tool results',
+        toolResultChars,
+        graceMs: OpenClawRuntimeAdapter.VISIBLE_FINAL_LARGE_TOOL_CONFIRMATION_GRACE_MS,
+      };
+    }
+
+    return {
+      wait: false,
+      reason: 'visible final does not look recoverable',
+      toolResultChars,
+      graceMs: OpenClawRuntimeAdapter.CHAT_FINAL_COMPLETION_GRACE_MS,
+    };
+  }
+
+  private shouldWaitForLifecycleFallbackContinuation(
+    sessionId: string,
+    turn: ActiveTurn,
+  ): {
+      wait: boolean;
+      reason: string;
+      graceMs: number;
+      pendingThinkingOnlyHint?: boolean;
+      pendingVisibleFinalContinuation?: boolean;
+      toolResultChars: number;
+      visibleTextLen: number;
+    } {
+    const toolResultChars = this.getTurnToolResultCharCount(sessionId, turn);
+    if (!this.hasTurnToolWork(sessionId, turn)) {
+      return {
+        wait: false,
+        reason: 'fallback turn has no tool work',
+        graceMs: OpenClawRuntimeAdapter.CHAT_FINAL_COMPLETION_GRACE_MS,
+        toolResultChars,
+        visibleTextLen: 0,
+      };
+    }
+
+    const visibleText = (turn.currentAssistantSegmentText.trim() || turn.currentText.trim());
+    if (!visibleText) {
+      return {
+        wait: true,
+        reason: 'missing chat.final after tool work',
+        graceMs: OpenClawRuntimeAdapter.SILENT_MAINTENANCE_FOLLOWUP_GRACE_MS,
+        pendingThinkingOnlyHint: true,
+        toolResultChars,
+        visibleTextLen: 0,
+      };
+    }
+
+    const visibleRisk = this.shouldWaitForVisibleFinalContinuation(sessionId, turn, visibleText);
+    if (visibleRisk.wait) {
+      return {
+        wait: true,
+        reason: `missing chat.final lifecycle fallback: ${visibleRisk.reason}`,
+        graceMs: visibleRisk.graceMs,
+        pendingVisibleFinalContinuation: true,
+        toolResultChars: visibleRisk.toolResultChars,
+        visibleTextLen: visibleText.length,
+      };
+    }
+
+    return {
+      wait: false,
+      reason: visibleRisk.reason,
+      graceMs: OpenClawRuntimeAdapter.CHAT_FINAL_COMPLETION_GRACE_MS,
+      toolResultChars: visibleRisk.toolResultChars,
+      visibleTextLen: visibleText.length,
+    };
+  }
+
+  private waitForRecoverableOpenClawRetry(
+    sessionId: string,
+    turn: ActiveTurn,
+    runId: string,
+    options: {
+      reason: string;
+      graceMs: number;
+      pendingThinkingOnlyHint?: boolean;
+      pendingVisibleFinalContinuation?: boolean;
+    },
+  ): void {
+    if (this.activeTurns.get(sessionId) !== turn || turn.stopRequested) {
+      console.debug(
+        '[OpenClawRuntime] skipped recoverable follow-up wait for stale turn.',
+        `sessionId=${sessionId}`,
+        `runId=${runId}`,
+        `reason=${options.reason}`,
+      );
+      return;
+    }
+
+    turn.pendingRecoverableFollowup = true;
+    turn.pendingOpenClawRetry = true;
+    turn.lastRecoverableFinalAtMs = Date.now();
+    if (options.pendingThinkingOnlyHint) {
+      turn.pendingThinkingOnlyHint = true;
+    }
+    if (options.pendingVisibleFinalContinuation) {
+      turn.pendingVisibleFinalContinuation = true;
+    }
+    // 预热 ping 轮对 store / renderer 零可见（契约与出口清单见 isPrewarmTurnActive）。
+    if (!this.isPrewarmTurnActive(turn)) {
+      this.store.updateSession(sessionId, { status: 'running' });
+      this.emitSessionStatus(sessionId, 'running');
+      this.emitContextMaintenance(sessionId, true);
+    }
+    this.deferChatFinalCompletion(sessionId, turn, runId, {
+      graceMs: options.graceMs,
+      flushOnLifecycleEnd: false,
+      allowLateContinuation: true,
+    });
+    console.debug(
+      '[OpenClawRuntime] delayed chat.final while waiting for OpenClaw retry.',
+      `sessionId=${sessionId}`,
+      `runId=${runId}`,
+      `reason=${options.reason}`,
+    );
+  }
+
+  private readNumber(record: Record<string, unknown>, keys: string[]): number | undefined {
+    for (const key of keys) {
+      const value = record[key];
+      if (typeof value === 'number' && Number.isFinite(value)) {
+        return value;
+      }
+    }
+    return undefined;
+  }
+
+  private getErrorMessage(error: unknown): string {
+    return error instanceof Error ? error.message : String(error);
+  }
+
+  private isGatewayRequestTimeout(error: unknown, method?: string): boolean {
+    const message = this.getErrorMessage(error);
+    if (method) {
+      return new RegExp(`gateway request timeout for ${method.replace('.', '\\.')}`, 'i').test(message);
+    }
+    return /gateway request timeout for /i.test(message);
+  }
+
+  private isGatewayRpcDegraded(now = Date.now()): boolean {
+    if (this.gatewayRpcHealth.degradedUntil <= now) {
+      return false;
+    }
+    return true;
+  }
+
+  private markGatewayRpcTimeout(method: string, error: unknown): void {
+    const now = Date.now();
+    const consecutiveTimeouts = this.gatewayRpcHealth.consecutiveTimeouts + 1;
+    this.gatewayRpcHealth = {
+      degradedUntil: now + OpenClawRuntimeAdapter.GATEWAY_RPC_DEGRADED_MS,
+      consecutiveTimeouts,
+      lastTimeoutMethod: method,
+      lastTimeoutAt: now,
+    };
+    console.warn(`[OpenClawRuntime] gateway RPC timed out for ${method}; session RPCs are degraded for ${OpenClawRuntimeAdapter.GATEWAY_RPC_DEGRADED_MS}ms:`, error);
+  }
+
+  private markGatewayRpcSuccess(): void {
+    if (this.gatewayRpcHealth.consecutiveTimeouts === 0 && this.gatewayRpcHealth.degradedUntil <= Date.now()) {
+      return;
+    }
+    this.gatewayRpcHealth = {
+      degradedUntil: 0,
+      consecutiveTimeouts: 0,
+    };
+  }
+
+  private recordGatewayRpcFailure(method: string, error: unknown): void {
+    if (this.isGatewayRequestTimeout(error, method)) {
+      this.markGatewayRpcTimeout(method, error);
+    }
+  }
+
+  private async requestSessionPatchWithProfile(options: {
+    sessionId: string;
+    sessionKey: string;
+    patch: OpenClawSessionPatch;
+    source: string;
+    reason: string;
+    timeoutMs?: number;
+  }): Promise<OpenClawSessionPatchGatewayResult | undefined> {
+    const { sessionId, sessionKey, patch, source, reason } = options;
+    const timeoutMs = options.timeoutMs ?? OpenClawRuntimeAdapter.SESSION_PATCH_TIMEOUT_MS;
+    const patchKeys = Object.entries(patch)
+      .filter(([, value]) => value !== undefined)
+      .map(([key]) => key);
+    const model = typeof patch.model === 'string' && patch.model ? patch.model : '-';
+    const startedAtMs = Date.now();
+
+    console.debug(
+      '[OpenClawRuntime] sessions.patch started.',
+      `Session ${sessionId}.`,
+      `OpenClaw key ${sessionKey}.`,
+      `Reason ${reason}.`,
+      `Source ${source}.`,
+      `Patch fields ${patchKeys.join(',') || 'none'}.`,
+      `Model ${model}.`,
+      `Timeout ${timeoutMs}ms.`,
+    );
+
+    let response: OpenClawSessionPatchGatewayResult | undefined;
+    try {
+      const client = this.requireGatewayClient();
+      response = await client.request<OpenClawSessionPatchGatewayResult>('sessions.patch', {
+        key: sessionKey,
+        ...patch,
+      }, { timeoutMs });
+    } catch (error) {
+      const elapsedMs = Date.now() - startedAtMs;
+      console.warn(
+        `[OpenClawRuntime] sessions.patch failed after ${elapsedMs}ms.`,
+        `Session ${sessionId}.`,
+        `OpenClaw key ${sessionKey}.`,
+        `Reason ${reason}.`,
+        `Source ${source}.`,
+        `Patch fields ${patchKeys.join(',') || 'none'}.`,
+        `Model ${model}.`,
+        `Timeout ${timeoutMs}ms.`,
+        error,
+      );
+      throw error;
+    }
+
+    const elapsedMs = Date.now() - startedAtMs;
+    const message = elapsedMs >= OpenClawRuntimeAdapter.SESSION_PATCH_SLOW_LOG_MS
+      ? `[OpenClawRuntime] sessions.patch completed slowly in ${elapsedMs}ms.`
+      : `[OpenClawRuntime] sessions.patch completed in ${elapsedMs}ms.`;
+    const details = [
+      `Session ${sessionId}.`,
+      `OpenClaw key ${sessionKey}.`,
+      `Reason ${reason}.`,
+      `Source ${source}.`,
+      `Patch fields ${patchKeys.join(',') || 'none'}.`,
+      `Model ${model}.`,
+      `Timeout ${timeoutMs}ms.`,
+    ];
+    if (elapsedMs >= OpenClawRuntimeAdapter.SESSION_PATCH_SLOW_LOG_MS) {
+      console.warn(message, ...details);
+    } else {
+      console.debug(message, ...details);
+    }
+    return response;
+  }
+
+  private resetGatewayRpcHealth(): void {
+    this.gatewayRpcHealth = {
+      degradedUntil: 0,
+      consecutiveTimeouts: 0,
+    };
+  }
+
+  private getConfirmedSessionModelPatch(
+    sessionId: string,
+    sessionKey: string,
+    model: string,
+    source: SessionModelPatchSource,
+    /** 0918 断点 B：产品档原值，内部 resolve 成引擎档后与确认态比对。 */
+    thinkingLevel?: string,
+  ): SessionModelPatchState | null {
+    const state = this.sessionModelPatchStateBySession.get(sessionId);
+    if (!state) return null;
+    if (state.model !== model || state.sessionKey !== sessionKey || state.source !== source) {
+      return null;
+    }
+    // 空值归一到 undefined（resolve 对空串原样返回 ''，不归一会让
+    // undefined !== '' 恒真，confirmed-skip 整体失效）。
+    const resolvedThinkingLevel = thinkingLevel
+      ? (resolveOpenClawThinkingLevelForModel(model, thinkingLevel) || undefined)
+      : undefined;
+    if (state.thinkingLevel !== resolvedThinkingLevel) {
+      return null;
+    }
+    if (Date.now() - state.confirmedAt > OpenClawRuntimeAdapter.SESSION_MODEL_PATCH_CONFIRMED_TTL_MS) {
+      this.sessionModelPatchStateBySession.delete(sessionId);
+      return null;
+    }
+    return state;
+  }
+
+  private rememberSessionModelPatch(
+    sessionId: string,
+    sessionKey: string,
+    model: string,
+    source: SessionModelPatchSource,
+    /** 0918 断点 B：resolve 后的引擎思考档（与 patch 出去的值同源）。 */
+    thinkingLevel?: string,
+  ): void {
+    this.sessionModelPatchStateBySession.set(sessionId, {
+      model,
+      sessionKey,
+      source,
+      confirmedAt: Date.now(),
+      ...(thinkingLevel ? { thinkingLevel } : {}),
+    });
+  }
+
+  private resolveContextUsageStatus(percent: number | undefined): CoworkContextUsage['status'] {
+    if (percent === undefined) return 'unknown';
+    if (percent >= 90) return 'danger';
+    if (percent >= 70) return 'warning';
+    return 'normal';
+  }
+
+  private async listGatewaySessionsForUsage(options: {
+    activeMinutes?: number;
+    limit?: number;
+    search?: string;
+    timeoutMs?: number;
+  } = {}): Promise<Record<string, unknown>[]> {
+    const client = this.gatewayClient;
+    if (!client) return [];
+    if (this.isGatewayRpcDegraded()) {
+      console.debug('[OpenClawRuntime] skipped context usage session lookup because gateway session RPCs are degraded.');
+      return [];
+    }
+    const params: Record<string, unknown> = {
+      limit: options.limit ?? OpenClawRuntimeAdapter.CONTEXT_USAGE_LIST_LIMIT,
+    };
+    if (typeof options.activeMinutes === 'number') {
+      params.activeMinutes = options.activeMinutes;
+    }
+    if (options.search?.trim()) {
+      params.search = options.search.trim();
+    }
+    const timeoutMs = options.timeoutMs ?? OpenClawRuntimeAdapter.CONTEXT_USAGE_LIST_TIMEOUT_MS;
+    const inFlightKey = JSON.stringify({ ...params, timeoutMs });
+    const existing = this.contextUsageListInFlight.get(inFlightKey);
+    if (existing) {
+      return existing;
+    }
+    let request: Promise<Record<string, unknown>[]>;
+    request = client.request<{ sessions?: unknown[] }>('sessions.list', {
+      ...params,
+    }, { timeoutMs })
+      .then((result) => {
+        this.markGatewayRpcSuccess();
+        const sessions = result?.sessions;
+        return Array.isArray(sessions)
+          ? sessions.filter(isRecord) as Record<string, unknown>[]
+          : [];
+      })
+      .catch((error) => {
+        this.recordGatewayRpcFailure('sessions.list', error);
+        throw error;
+      })
+      .finally(() => {
+        if (this.contextUsageListInFlight.get(inFlightKey) === request) {
+          this.contextUsageListInFlight.delete(inFlightKey);
+        }
+      });
+    this.contextUsageListInFlight.set(inFlightKey, request);
+    return request;
+  }
+
+  private buildContextUsageFromSessionRow(sessionId: string, row: Record<string, unknown>): CoworkContextUsage {
+    const sessionKey = typeof row.key === 'string' ? row.key : undefined;
+    const contextTokens = this.readNumber(row, ['contextTokens', 'contextWindow']);
+    const usedTokens = this.readNumber(row, ['totalTokens', 'tokenCount', 'tokens', 'inputTokens']);
+    const compactionCount = this.readNumber(row, ['compactionCheckpointCount']);
+    const latestCheckpoint = isRecord(row.latestCompactionCheckpoint)
+      ? row.latestCompactionCheckpoint as Record<string, unknown>
+      : undefined;
+    const percent = usedTokens !== undefined && contextTokens && contextTokens > 0
+      ? Math.min(Math.round((usedTokens / contextTokens) * 100), 100)
+      : undefined;
+
+    if (sessionKey && typeof contextTokens === 'number') {
+      this.sessionContextTokensCache.set(sessionKey, contextTokens);
+    }
+    this.syncGoalFromSessionRow(row);
+
+    return {
+      sessionId,
+      ...(sessionKey ? { sessionKey } : {}),
+      ...(usedTokens !== undefined ? { usedTokens } : {}),
+      ...(contextTokens !== undefined ? { contextTokens } : {}),
+      ...(percent !== undefined ? { percent } : {}),
+      ...(compactionCount !== undefined ? { compactionCount } : {}),
+      status: this.resolveContextUsageStatus(percent),
+      ...(typeof latestCheckpoint?.checkpointId === 'string'
+        ? { latestCompactionCheckpointId: latestCheckpoint.checkpointId }
+        : {}),
+      ...(typeof latestCheckpoint?.reason === 'string'
+        ? { latestCompactionReason: latestCheckpoint.reason }
+        : {}),
+      ...(typeof latestCheckpoint?.createdAt === 'number'
+        ? { latestCompactionCreatedAt: latestCheckpoint.createdAt }
+        : {}),
+      ...(typeof row.model === 'string' ? { model: row.model } : {}),
+      updatedAt: Date.now(),
+    };
+  }
+
+  private syncGoalFromSessionRow(row: Record<string, unknown>): void {
+    if (!Object.prototype.hasOwnProperty.call(row, 'goal')) return;
+    const sessionKey = typeof row.key === 'string' ? row.key.trim() : '';
+    if (!sessionKey) return;
+    const sessionId = this.resolveSessionIdBySessionKey(sessionKey)
+      ?? this.resolveLocalSessionIdFromGatewaySessionKey(sessionKey);
+    if (!sessionId) return;
+
+    const goal = normalizeCoworkGoal(row.goal);
+    this.rememberSessionKey(sessionId, sessionKey);
+    this.emitGoalUpdateIfChanged(sessionId, goal);
+  }
+
+  private emitGoalUpdateIfChanged(sessionId: string, goal: CoworkGoal | null): void {
+    const snapshot = goal ? JSON.stringify(goal) : '';
+    if (this.goalSnapshotBySessionId.get(sessionId) === snapshot) return;
+    this.goalSnapshotBySessionId.set(sessionId, snapshot);
+    try {
+      this.store.updateSession(sessionId, { goal }, { touchUpdatedAt: false });
+    } catch (error) {
+      console.warn(`[OpenClawRuntime] failed to persist goal display cache for session ${sessionId}; continuing with streamed update.`, error);
+    }
+    console.debug(
+      `[OpenClawRuntime] goal update for session ${sessionId}: status=${goal?.status ?? 'none'}, hasGoal=${goal ? 'yes' : 'no'}.`,
+    );
+    this.emit('goalUpdate', sessionId, goal);
+  }
+
+  private addGoalSettingUserMessageFromCommand(
+    sessionId: string,
+    command: { action: OpenClawGoalCommandAction; text: string },
+  ): void {
+    if (!GOAL_BOOTSTRAP_ACTIONS.has(command.action) || !command.text.trim()) return;
+    const goalCommand = `/goal ${command.action} ${command.text.trim()}`;
+    const metadata = buildGoalSettingMessageMetadata(goalCommand);
+    const userMessage = this.store.addMessage(sessionId, {
+      type: 'user',
+      content: command.text.trim(),
+      ...(metadata ? { metadata } : {}),
+    });
+    this.refreshContinuityCapsule(sessionId, ContinuityCapsuleSource.UserMessage, {
+      sourceMessageId: userMessage.id,
+    });
+    console.debug(
+      '[OpenClawRuntime] persisted goal setting user message.',
+      `Session ${sessionId}.`,
+      `Action ${command.action}.`,
+    );
+    this.emit('message', sessionId, userMessage);
+  }
+
+  async getContextUsage(sessionId: string): Promise<CoworkContextUsage | null> {
+    const existing = this.contextUsageInFlightBySession.get(sessionId);
+    if (existing) {
+      return existing;
+    }
+    let request: Promise<CoworkContextUsage | null>;
+    request = this.resolveContextUsage(sessionId).finally(() => {
+      if (this.contextUsageInFlightBySession.get(sessionId) === request) {
+        this.contextUsageInFlightBySession.delete(sessionId);
+      }
+    });
+    this.contextUsageInFlightBySession.set(sessionId, request);
+    return request;
+  }
+
+  private async resolveContextUsage(sessionId: string): Promise<CoworkContextUsage | null> {
+    const interactiveSessionKey = this.resolveInteractiveSessionKey(sessionId);
+    if (!interactiveSessionKey) return null;
+    const session = this.store.getSession(sessionId);
+    const isIdleScheduledSession = Boolean(
+      session?.scheduledTaskId?.trim() && !this.activeTurns.has(sessionId),
+    );
+    const keys = isIdleScheduledSession
+      ? [interactiveSessionKey]
+      : [
+          interactiveSessionKey,
+          ...this.getSessionKeysForSession(sessionId)
+            .filter((key) => key !== interactiveSessionKey),
+        ];
+    const startedAt = Date.now();
+
+    for (const key of keys) {
+      try {
+        const rows = await this.listGatewaySessionsForUsage({
+          search: key,
+          limit: 5,
+          timeoutMs: OpenClawRuntimeAdapter.CONTEXT_USAGE_TARGETED_TIMEOUT_MS,
+        });
+        const row = rows.find(item => item.key === key);
+        if (row) {
+          console.log(`[OpenClawRuntime] context usage was resolved by targeted lookup for session ${sessionId} in ${Date.now() - startedAt}ms.`);
+          return this.buildContextUsageFromSessionRow(sessionId, row);
+        }
+      } catch (error) {
+        console.warn(`[OpenClawRuntime] context usage lookup failed for session ${sessionId}; returning no usage.`, error);
+        return null;
+      }
+    }
+    console.debug(`[OpenClawRuntime] context usage was unavailable for session ${sessionId} after ${Date.now() - startedAt}ms.`);
+    return null;
+  }
+
+  async compactContext(sessionId: string): Promise<{ compacted: boolean; reason?: string; usage?: CoworkContextUsage | null }> {
+    const client = this.requireGatewayClient();
+    const sessionKey = this.resolveInteractiveSessionKey(sessionId);
+    if (!sessionKey) {
+      throw new Error(`Session ${sessionId} has no OpenClaw session key.`);
+    }
+
+    console.log(`[OpenClawRuntime] starting manual context compaction for session ${sessionId}.`);
+    this.refreshContinuityCapsule(sessionId, ContinuityCapsuleSource.PreCompaction);
+    const result = await client.request<Record<string, unknown>>('sessions.compact', {
+      key: sessionKey,
+    }, { timeoutMs: OpenClawRuntimeAdapter.MANUAL_COMPACTION_TIMEOUT_MS });
+    const compacted = result?.compacted === true;
+    const reason = typeof result?.reason === 'string' ? result.reason : undefined;
+    const usage = await this.getContextUsage(sessionId);
+    console.log(`[OpenClawRuntime] manual context compaction finished for session ${sessionId}, compacted=${compacted}, reason=${reason ?? 'none'}.`);
+    if (compacted) {
+      this.refreshContinuityCapsule(sessionId, ContinuityCapsuleSource.PostCompaction, {
+        compactedAt: Date.now(),
+      });
+    }
+    void this.logContextCompactionDiagnostic({
+      sessionId,
+      sessionKey,
+      mode: 'manual',
+      ...(reason ? { reason } : {}),
+      compacted,
+    });
+    return { compacted, ...(reason ? { reason } : {}), usage };
+  }
+
+  private async lookupLatestCompactionCheckpoint(
+    client: GatewayClientLike,
+    sessionKey: string,
+    options: {
+      beforeCreatedAt?: number;
+      preferSummary?: boolean;
+    } = {},
+  ): Promise<OpenClawCompactionCheckpoint | null> {
+    const listResult = await client.request<{ checkpoints?: OpenClawCompactionCheckpoint[] } | OpenClawCompactionCheckpoint[]>(
+      'sessions.compaction.list',
+      { key: sessionKey },
+      { timeoutMs: 3_000 },
+    );
+    const checkpoints = Array.isArray(listResult)
+      ? listResult
+      : Array.isArray(listResult?.checkpoints)
+        ? listResult.checkpoints
+        : [];
+    const eligibleCheckpoints = typeof options.beforeCreatedAt === 'number'
+      ? checkpoints.filter((checkpoint) => (
+        typeof checkpoint.createdAt === 'number' && checkpoint.createdAt <= options.beforeCreatedAt
+      ))
+      : checkpoints;
+    const viableCheckpoints = eligibleCheckpoints
+      .filter((checkpoint) => (
+        typeof checkpoint?.summary === 'string'
+        || typeof checkpoint?.checkpointId === 'string'
+        || typeof checkpoint?.createdAt === 'number'
+      ))
+      .sort((left, right) => (right.createdAt ?? 0) - (left.createdAt ?? 0));
+    const latest = options.preferSummary
+      ? viableCheckpoints.find((checkpoint) => checkpoint.summary?.trim()) ?? viableCheckpoints[0]
+      : viableCheckpoints[0];
+
+    if (!latest) {
+      return null;
+    }
+
+    if (!latest.summary?.trim() && latest.checkpointId) {
+      const checkpoint = await client.request<OpenClawCompactionCheckpoint>(
+        'sessions.compaction.get',
+        { key: sessionKey, checkpointId: latest.checkpointId },
+        { timeoutMs: 3_000 },
+      );
+      return {
+        ...latest,
+        ...checkpoint,
+        checkpointId: checkpoint.checkpointId ?? latest.checkpointId,
+        createdAt: checkpoint.createdAt ?? latest.createdAt,
+      };
+    }
+
+    return latest;
+  }
+
+  private recordContextCompactionDiagnostic(diagnostic: ContextCompactionDiagnostic): void {
+    console.log(
+      `[OpenClawRuntime] recorded safe context compaction diagnostic for session ${diagnostic.sessionId}: `
+      + `mode ${diagnostic.mode}, compacted ${diagnostic.compacted ?? 'unknown'}, `
+      + `reason ${diagnostic.reason ?? 'none'}, checkpoint ${diagnostic.checkpointId ?? 'none'}, `
+      + `created at ${diagnostic.checkpointCreatedAt ?? 'unknown'}, `
+      + `summary length ${diagnostic.summaryChars ?? 0} characters, `
+      + `has summary ${diagnostic.hasSummary}, `
+      + `tokens ${diagnostic.tokensBefore ?? 'unknown'} to ${diagnostic.tokensAfter ?? 'unknown'}.`,
+    );
+  }
+
+  private async logContextCompactionDiagnostic(input: ContextCompactionDiagnosticInput): Promise<void> {
+    const sessionKey = input.sessionKey ?? this.resolveInteractiveSessionKey(input.sessionId);
+    if (!sessionKey) {
+      console.warn(`[OpenClawRuntime] skipped context compaction diagnostic for session ${input.sessionId} because no OpenClaw session key was available.`);
+      return;
+    }
+
+    if (input.compacted === false) {
+      this.recordContextCompactionDiagnostic({
+        sessionId: input.sessionId,
+        sessionKey,
+        mode: input.mode,
+        ...(input.reason ? { reason: input.reason } : {}),
+        summaryChars: 0,
+        hasSummary: false,
+        compacted: false,
+        updatedAt: Date.now(),
+      });
+      return;
+    }
+
+    const client = this.gatewayClient;
+    if (!client) {
+      console.debug(`[OpenClawRuntime] skipped context compaction diagnostic for session ${input.sessionId} because the gateway client is unavailable.`);
+      return;
+    }
+
+    try {
+      const checkpoint = await this.lookupLatestCompactionCheckpoint(client, sessionKey);
+      const summary = typeof checkpoint?.summary === 'string' ? checkpoint.summary.trim() : '';
+      this.recordContextCompactionDiagnostic({
+        sessionId: input.sessionId,
+        sessionKey,
+        mode: input.mode,
+        reason: input.reason ?? checkpoint?.reason,
+        checkpointId: checkpoint?.checkpointId,
+        checkpointCreatedAt: checkpoint?.createdAt,
+        tokensBefore: checkpoint?.tokensBefore,
+        tokensAfter: checkpoint?.tokensAfter,
+        summaryChars: summary.length,
+        hasSummary: summary.length > 0,
+        compacted: input.compacted,
+        updatedAt: Date.now(),
+      });
+    } catch (error) {
+      console.warn(`[OpenClawRuntime] context compaction diagnostic lookup failed for session ${input.sessionId}; continuing without checkpoint metadata.`, error);
+    }
+  }
+
+  async getForkCompactionSummary(sessionId: string, beforeCreatedAt?: number): Promise<CoworkForkCompactionSummary | null> {
+    const client = this.gatewayClient;
+    if (!client) {
+      console.debug(`[OpenClawRuntime] skipped fork compaction lookup for session ${sessionId} because the gateway client is unavailable.`);
+      return null;
+    }
+
+    for (const sessionKey of this.getSessionKeysForSession(sessionId)) {
+      try {
+        const checkpoint = await this.lookupLatestCompactionCheckpoint(client, sessionKey, {
+          beforeCreatedAt,
+          preferSummary: true,
+        });
+        if (!checkpoint) {
+          continue;
+        }
+
+        const summary = checkpoint.summary?.trim();
+        if (!summary) {
+          continue;
+        }
+
+        const truncated = summary.length > FORK_COMPACTION_SUMMARY_MAX_CHARS;
+        console.log(`[OpenClawRuntime] found a compaction checkpoint for forked session ${sessionId}.`);
+        return {
+          summary: truncated ? summary.slice(0, FORK_COMPACTION_SUMMARY_MAX_CHARS) : summary,
+          sessionKey,
+          ...(checkpoint.checkpointId ? { checkpointId: checkpoint.checkpointId } : {}),
+          ...(checkpoint.reason ? { reason: checkpoint.reason } : {}),
+          ...(typeof checkpoint.createdAt === 'number' ? { createdAt: checkpoint.createdAt } : {}),
+          ...(typeof checkpoint.tokensBefore === 'number' ? { tokensBefore: checkpoint.tokensBefore } : {}),
+          ...(typeof checkpoint.tokensAfter === 'number' ? { tokensAfter: checkpoint.tokensAfter } : {}),
+          ...(truncated ? { truncated } : {}),
+        };
+      } catch (error) {
+        console.warn(`[OpenClawRuntime] fork compaction lookup failed for session ${sessionId}; continuing without a summary.`, error);
+        return null;
+      }
+    }
+
+    console.debug(`[OpenClawRuntime] no compaction checkpoint was available for forked session ${sessionId}.`);
+    return null;
+  }
+
+  private getContextWindowForModel(modelId: string): number | undefined {
+    if (!this.contextWindowCacheLoaded) {
+      this.contextWindowCacheLoaded = true;
+      try {
+        const stateDir = this.engineManager.getStateDir();
+        for (const agentDir of ['main', 'a']) {
+          const modelsPath = path.join(stateDir, 'agents', agentDir, 'agent', 'models.json');
+          if (!fs.existsSync(modelsPath)) continue;
+          const config = JSON.parse(fs.readFileSync(modelsPath, 'utf-8'));
+          if (config?.providers && typeof config.providers === 'object') {
+            for (const provider of Object.values(config.providers) as any[]) {
+              if (!Array.isArray(provider?.models)) continue;
+              for (const m of provider.models) {
+                if (typeof m?.id === 'string' && typeof m?.contextWindow === 'number') {
+                  this.contextWindowCache.set(m.id, m.contextWindow);
+                }
+              }
+            }
+          }
+        }
+      } catch {
+        // non-fatal
+      }
+    }
+    if (this.contextWindowCache.has(modelId)) return this.contextWindowCache.get(modelId);
+    const slashIdx = modelId.indexOf('/');
+    if (slashIdx >= 0) {
+      const bare = modelId.slice(slashIdx + 1);
+      if (this.contextWindowCache.has(bare)) return this.contextWindowCache.get(bare);
+    }
+    return undefined;
+  }
+
+  private async refreshSessionContextTokens(sessionKey: string): Promise<number | undefined> {
+    if (this.sessionContextTokensCache.has(sessionKey)) {
+      return this.sessionContextTokensCache.get(sessionKey);
+    }
+    const client = this.gatewayClient;
+    if (!client) return undefined;
+    if (this.isGatewayRpcDegraded()) {
+      console.debug('[OpenClawRuntime] skipped context token refresh because gateway session RPCs are degraded.');
+      return undefined;
+    }
+    try {
+      const result = await client.request<{ sessions?: unknown[] }>('sessions.list', {
+        activeMinutes: 60, limit: 50,
+      }, { timeoutMs: OpenClawRuntimeAdapter.CONTEXT_USAGE_LIST_TIMEOUT_MS });
+      this.markGatewayRpcSuccess();
+      const sessions = result?.sessions;
+      if (Array.isArray(sessions)) {
+        for (const row of sessions) {
+          if (isRecord(row)) {
+            const k = typeof (row as Record<string, unknown>).key === 'string'
+              ? (row as Record<string, unknown>).key as string : '';
+            if (k && typeof (row as Record<string, unknown>).contextTokens === 'number') {
+              this.sessionContextTokensCache.set(k, (row as Record<string, unknown>).contextTokens as number);
+            }
+          }
+        }
+      }
+      const resolved = this.sessionContextTokensCache.get(sessionKey);
+      console.debug('[OpenClawRuntime] refreshSessionContextTokens:', sessionKey, resolved ? `contextTokens=${resolved}` : 'not found in sessions.list');
+      return resolved;
+    } catch (error) {
+      this.recordGatewayRpcFailure('sessions.list', error);
+      console.debug('[OpenClawRuntime] refreshSessionContextTokens failed:', sessionKey, error);
+      return undefined;
+    }
+  }
+
+  constructor(
+    store: CoworkStore,
+    engineManager: OpenClawEngineManager,
+    options: OpenClawRuntimeAdapterOptions = {},
+    subagentRunStore?: SubagentRunStore,
+    subagentMessageStore?: SubagentMessageStore,
+  ) {
+    super();
+    this.store = store;
+    this.engineManager = engineManager;
+    this.options = options;
+    this.thinkingController = new OpenClawThinkingController({
+      store: this.store,
+      emitMessage: (sessionId, message, beforeMessageId) => {
+        this.emit('message', sessionId, message, beforeMessageId);
+      },
+      emitMessageUpdate: (sessionId, messageId, content, metadata) => {
+        this.emit('messageUpdate', sessionId, messageId, content, metadata);
+      },
+      throttledStoreUpdate: (sessionId, messageId, content, metadata) => {
+        this.throttledStoreUpdateMessage(sessionId, messageId, content, metadata);
+      },
+      throttledEmitMessageUpdate: (sessionId, messageId, content) => {
+        this.throttledEmitMessageUpdate(sessionId, messageId, content);
+      },
+      flushPendingStoreUpdate: (sessionId, messageId) => {
+        this.flushPendingStoreUpdate(sessionId, messageId);
+      },
+      clearPendingMessageUpdate: (messageId) => this.clearPendingMessageUpdate(messageId),
+    });
+    this.turnHistorySync = new OpenClawTurnHistorySync({
+      getTurn: (sessionId) => {
+        const turn = this.activeTurns.get(sessionId);
+        return turn ? { sessionKey: turn.sessionKey, turnToken: turn.turnToken } : undefined;
+      },
+      requestHistory: async (sessionKey, limit) => {
+        const client = this.gatewayClient;
+        if (!client) return undefined;
+        const history = await client.request<{ messages?: unknown[] }>('chat.history', {
+          sessionKey,
+          limit,
+          maxChars: CHAT_HISTORY_TEXT_MAX_CHARS,
+        }, { timeoutMs: 5_000 });
+        return Array.isArray(history?.messages) ? history.messages : undefined;
+      },
+      handleThinkingHistory: (sessionId, messages) => {
+        const turn = this.activeTurns.get(sessionId);
+        if (turn) {
+          collectGeneratedSkillCatalogReadIds(messages).forEach(toolCallId => (
+            turn.generatedSkillCatalogReadToolCallIds.add(toolCallId)
+          ));
+          this.thinkingController.reconcile(
+            sessionId,
+            turn,
+            sanitizeGeneratedSkillCatalogThinkingHistory(messages) as unknown[],
+            false,
+          );
+        }
+      },
+      handleBackfillHistory: (sessionId, messages) => {
+        this.handleIncrementalBackfillHistory(sessionId, messages);
+      },
+    });
+    this.approvalController = new OpenClawApprovalController({
+      getGatewayClient: () => this.gatewayClient,
+      resolveSessionId: (sessionKey) => this.resolveApprovalSessionId(sessionKey),
+      isSessionInStopCooldown: (sessionId) => this.isSessionInStopCooldown(sessionId),
+      isManualStopSuppressed: (sessionId, sessionKey) => (
+        this.manuallyStoppedSessions.has(sessionId) && isManagedSessionKey(sessionKey)
+      ),
+      sessionExists: (sessionId) => Boolean(this.store.getSession(sessionId)),
+      isSessionActive: (sessionId) => this.isSessionActive(sessionId),
+      continueSession: (sessionId, prompt) => this.continueSession(sessionId, prompt),
+      emitPermissionRequest: (sessionId, request) => this.emit('permissionRequest', sessionId, request),
+      emitPermissionResolved: (sessionId, requestId) => this.emit('permissionResolved', sessionId, requestId),
+      emitError: (sessionId, error) => this.emit('error', sessionId, error),
+    });
+    this.subagentSessionMaterializer = new SubagentSessionMaterializer({
+      store: this.store,
+      rememberSessionKey: (sessionId, sessionKey) => this.rememberSessionKey(sessionId, sessionKey),
+      markSessionHistoryUnsynced: (sessionId) => this.fullySyncedSessions.delete(sessionId),
+      notifySessionsChanged: (sessionId) => this.notifySessionsChanged(sessionId),
+      emitSessionStatus: (sessionId, status) => this.emitSessionStatus(sessionId, status),
+      emitComplete: (sessionId, sessionKey) => this.emit('complete', sessionId, sessionKey),
+      emitError: (sessionId, error) => this.emit('error', sessionId, error),
+      resolveSessionIdBySessionKey: (sessionKey) => this.resolveSessionIdBySessionKey(sessionKey),
+      syncSessionHistory: (sessionId, sessionKey) => this.syncSessionHistoryFromGateway(sessionId, sessionKey),
+    });
+    if (subagentRunStore) {
+      this.subagentTracker = new SubagentTracker(
+        subagentRunStore,
+        subagentMessageStore ?? null,
+        () => this.gatewayClient,
+        (params) => this.subagentSessionMaterializer.materialize(params),
+        (params) => this.subagentSessionMaterializer.shouldMaterialize(params),
+      );
+    } else {
+      // Fallback: create a no-op tracker (should not happen in production)
+      this.subagentTracker = new SubagentTracker(null as unknown as SubagentRunStore, null, () => this.gatewayClient);
+    }
+  }
+
+  private normalizeModelRef(modelRef: string): string {
+    const normalized = modelRef.trim();
+    if (!normalized) return normalized;
+    return this.options.normalizeModelRef?.(normalized) ?? normalized;
+  }
+
+  private notifySessionsChanged(sessionIds: string | readonly string[]): void {
+    const normalizedSessionIds = Array.from(new Set(
+      (Array.isArray(sessionIds) ? sessionIds : [sessionIds])
+        .map(sessionId => sessionId.trim())
+        .filter(Boolean),
+    ));
+    if (normalizedSessionIds.length === 0) return;
+
+    const payload: CoworkSessionsChangedPayload = { sessionIds: normalizedSessionIds };
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) {
+        win.webContents.send(CoworkIpcChannel.SessionsChanged, payload);
+      }
+    }
+  }
+
+  private resolveAgentDefaultModelRef(session: CoworkSession): string {
+    const agent = this.store.getAgent(session.agentId || 'main') as Agent | null;
+    const rawModel = agent?.model?.trim() ?? '';
+    return rawModel ? this.normalizeModelRef(rawModel) : '';
+  }
+
+  /**
+   * True only when the session's modelOverride is a real user decision. The
+   * UI pre-fills new sessions with the agent's current model as
+   * modelOverride (CoworkView session creation) — a remembered default, not
+   * a pick. Same comparison rule as the channel-sync model handling above.
+   */
+  private isSessionModelUserPicked(session: CoworkSession): boolean {
+    const override = session.modelOverride?.trim();
+    if (!override) return false;
+    const agentDefault = this.resolveAgentDefaultModelRef(session);
+    if (!agentDefault) return true;
+    return this.normalizeModelRef(override) !== agentDefault;
+  }
+
+  /**
+   * auto 会话在 turn 启动的模型同步阶段被网关拒掉时，返回下一个候选模型；
+   * 不该换、换不了时返回 null（调用方回到原路径：报错）。
+   *
+   * 两种可判的拒绝形态，都是文本判据（见下面两行）：
+   *   - "model not allowed" —— 网关侧不允许这个 ref（含陈旧 override）；
+   *   - 注册表层 "Unknown model … no matching models.providers" —— 模型已被
+   *     服务端下架（形态与判据见 isRetiredServerModelText 的注释）。
+   *
+   * 为什么不复用 isAutoFailoverEligibleError：那一层吃的是 chat.final 载荷里的
+   * error metadata，而这里是 sessions.patch 的 RPC 错误，只有文本可判。
+   *
+   * 手选模型绝不换 —— 用户 2026-09-22 明确要求"非 auto 模式下用户选择了啥模型
+   * 就展示啥模型，报错也展示"。
+   *
+   * ⚠️ 候选**只**来自路由链（resolveNextAutoFailoverModel：档位链按序取、去掉已
+   * 试过的、按实时清单滤掉下架的），不许把用户手选的模型或非 auto 路径上的模型
+   * 塞进来当候选。完整纪律见 coworkAutoFailover.ts 文件头的《改这条链路之前必读》。
+   */
+  private resolveStartupModelRejectionFailover(options: {
+    session: CoworkSession;
+    manualModelSelection?: boolean;
+    failedModel: string;
+    triedModels: string[];
+    errorMessage: string;
+  }): string | null {
+    if (!isAutoFailoverEnabled() || !isEngineRouteTierEnabled()) return null;
+    if (options.manualModelSelection === true) return null;
+    if (this.isSessionModelUserPicked(options.session)) return null;
+    if (
+      !isModelNotAllowedError(options.errorMessage)
+      && !isRetiredServerModelText(options.errorMessage)
+    ) {
+      return null;
+    }
+    return resolveNextAutoFailoverModel({
+      tier: resolveTierForModel(options.failedModel),
+      triedModels: [...options.triedModels, options.failedModel],
+      availableModelIds: this.options.getAutoFailoverAvailableModelIds?.() ?? null,
+    });
+  }
+
+  private notifySessionModelOverrideChanged(sessionId: string, modelOverride: string): void {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) {
+        win.webContents.send(CoworkIpcChannel.SessionModelOverrideChanged, {
+          sessionId,
+          modelOverride,
+        });
+      }
+    }
+  }
+
+  private syncChannelSessionModelOverride(options: {
+    coworkSessionId: string;
+    openClawSessionKey: string;
+    state: ChannelSessionModelState | null;
+  }): boolean {
+    const { coworkSessionId, openClawSessionKey, state } = options;
+    if (!state) return false;
+    const session = this.store.getSession(coworkSessionId);
+    if (!session) return false;
+
+    const normalizedModelRef = state.modelRef ? this.normalizeModelRef(state.modelRef) : '';
+    const agentDefaultModel = this.resolveAgentDefaultModelRef(session);
+    const nextModelOverride =
+      normalizedModelRef && (state.explicitOverride || normalizedModelRef !== agentDefaultModel)
+        ? normalizedModelRef
+        : '';
+
+    if ((session.modelOverride || '') === nextModelOverride) {
+      if (nextModelOverride) {
+        this.rememberSessionModelPatch(
+          coworkSessionId,
+          openClawSessionKey,
+          nextModelOverride,
+          SessionModelPatchSource.SessionOverride,
+        );
+      }
+      return false;
+    }
+
+    this.store.updateSession(
+      coworkSessionId,
+      { modelOverride: nextModelOverride },
+      { touchUpdatedAt: false },
+    );
+    if (nextModelOverride) {
+      this.rememberSessionModelPatch(
+        coworkSessionId,
+        openClawSessionKey,
+        nextModelOverride,
+        SessionModelPatchSource.SessionOverride,
+      );
+    } else {
+      this.sessionModelPatchStateBySession.delete(coworkSessionId);
+    }
+    console.log(
+      '[ChannelSync] synced channel session model override.',
+      `Session ${coworkSessionId}.`,
+      `OpenClaw key ${openClawSessionKey}.`,
+      `Source ${state.source}.`,
+      `Model ${nextModelOverride || 'agent/default'}.`,
+    );
+    this.notifySessionModelOverrideChanged(coworkSessionId, nextModelOverride);
+    return true;
+  }
+
+  private syncChannelSessionRunStatus(options: {
+    coworkSessionId: string;
+    openClawSessionKey: string;
+    row: Record<string, unknown>;
+    /** Set for scheduled-task sessions, whose runs are tracked by cron events. */
+    isCronRun?: boolean;
+    /** Poll revision captured by the caller so a mid-poll mutation invalidates it. */
+    workloadPollRevision?: number;
+  }): boolean {
+    const { coworkSessionId, openClawSessionKey, row, isCronRun } = options;
+    const session = this.store.getSession(coworkSessionId);
+    if (!session) return false;
+
+    // Scheduled-task sessions are driven end to end by the gateway's own cron
+    // events (see markCronSessionRunning / markCronSessionFinished), because
+    // their rows carry no run flag this code can trust. Polling therefore never
+    // sets their state — it only settles one left behind: if no run is in flight
+    // and the session still reads 执行中, the tracking was lost (a dropped finish
+    // event, or a stale flag from an earlier version) and the run is over.
+    if (isCronRun) {
+      // 先读起始时间再问：isCronRunInFlight 一旦判定过期，会顺手把标记删掉。
+      const cronRunStartedAtMs = this.cronRunsInFlight.get(coworkSessionId);
+      if (this.isCronRunInFlight(coworkSessionId)) return false;
+      if (session.status !== 'running') return false;
+
+      // 会话上挂着的这一轮如果是**用户自己发起的**（点「重试」、在输入框里继续
+      // 对话），它跟 cron run 毫无关系，归 turn 生命周期管 —— 别把人家判成
+      // 「cron run 丢了终态」。
+      //
+      // 2026-10-13 客户机实证（会话 da7f4b16 / e3f78708，main-2026-10-12.log）：
+      //   00:12:15.336 [OpenClawRuntimeTiming] turn started. Session da7f4b16.  ← 操作者点重试
+      //   00:12:17.192 [ChannelSync] settled stale cron session run status. running -> error
+      // 间隔 1.9s = 紧跟着的那个轮询周期（10s 一轮）。用户侧看到的是「正文正常出、
+      // 底下却盖一条『这一轮没有跑完』」，于是反复点重试；而每次重试都把状态置回
+      // running，下个周期再判一次 —— 同一个会话一晚弹了 6 次
+      //（00:10:31 / 00:11:05 / 00:12:14 / 00:12:17 / 00:12:50 / 00:13:15），
+      // 把本该显示的「403 预扣费额度失败」真报错整片盖住。
+      //
+      // 判据沿用 settleCronTurnForRun 的：**非 cron 轮解析不出 cronKey**。普通轮的
+      // sessionKey 是 `agent:main:lobsterai:<sessionId>`，cron 注入的轮才是
+      // `agent:main:cron:<jobId>:run:<runId>`。所以这里**不能**图省事写成
+      // `if (this.activeTurns.has(coworkSessionId)) return false;` —— 那会把引擎
+      // 自己注入的 cron 轮一并挡住，让它退回去等 turn watchdog 的 3630s 假超时
+      //（见 settleCronTurnForRun 文件头记的 2026-10-10 b5cf3031 那次）。
+      //
+      // 时序上安全：turn 收尾是**先置 completed、再清 activeTurns**（见其清理处），
+      // 所以挡住的一定是「turn 还在跑」的窗口，turn 一结束状态已是 completed，
+      // 下一轮走到这里会被上面那句 status 判断收掉。
+      const activeTurn = this.activeTurns.get(coworkSessionId);
+      if (activeTurn && !parseOpenClawCronSessionKey(activeTurn.sessionKey)) return false;
+
+      // 上面那句只盖得住「activeTurns 已登记」的轮，**盖不住用户轮的启动窗口**。
+      // runTurn 打完 `turn started` 之后还要跑 prompt 构建与 gateway 预热才登记
+      // activeTurn（见那里 turn-slot race guard 的注释），客户机实测 3.3s；而会话
+      // 状态在操作者点下去的那一刻就被置成了 running。10s 一轮的轮询只要落进这
+      // 段窗口，上面三句全部穿过去，判出一个假「cron run 丢了终态」。
+      //
+      // 2026-10-13 客户机会话 e3f78708 全程实证（main-2026-10-13.log）：
+      //   10:13:53.393 [OpenClawRuntimeTiming] turn started.        ← 操作者第三次点重试
+      //   10:13:55.301 [ChannelSync] settled stale cron session run status. running -> error
+      //   10:13:55.306 [CronRunStatus] cron run never reported back; surfacing a dropped-run notice.  ← 假错条
+      //   10:13:56.712 chat.send acknowledged                        ← run a1c794b0 这时才被引擎收下
+      // 同一次会话的前两次重试（10:11:57 / 10:13:21）因为落在轮询周期的另一个相
+      // 位、ack 赶在下一轮 poll 之前到达而躲过了 —— 所以它是「相位碰撞」，用户反
+      // 复点重试时必现：2026-10-12 晚同一个会话弹了 6 次（00:10:31 / 00:11:05 /
+      // 00:12:14 / 00:12:17 / 00:12:50 / 00:13:15），把真实 403 整片盖住。
+      //
+      // 判据是 runTurn 里登记的时间戳，引擎自己注入的 cron 轮不经过 runTurn，所以
+      // 这里只会挡用户发起的轮 —— 与上面那条守卫同一语义，只是把窗口补全。
+      const userTurnStartedAtMs = this.userTurnStartedAtMs.get(coworkSessionId);
+      if (
+        userTurnStartedAtMs !== undefined
+        && Date.now() - userTurnStartedAtMs <= OpenClawRuntimeAdapter.USER_TURN_START_GRACE_MS
+      ) {
+        return false;
+      }
+
+      // 走到这里 = 会话还挂着 执行中，而这一轮 cron run 的追踪已经没了。两条来路，
+      // 落到的却是同一种处境：**这一轮没有任何结果可以给用户看**。注意两者都不是
+      // 「引擎给了失败原文」——那种走 markCronSessionFinished 的失败分支，由
+      // surfaceCronRunFailureMessage 按 ERROR_RULES 归类出文案。
+      //   ① 有追踪标记 → 引擎从头到尾没回报过终态。2026-10-12 客户机会话 da7f4b16
+      //      的 21:35 那轮：用户守了一个半小时，界面上既没有结果、也没有报错，连
+      //     「执行中」都自己滑走了（原话：「没有执行中也没有任何返回的正文结果，
+      //      哪怕是报错也行阿？」）。
+      //   ② 无追踪标记 → 进程重启把 cronRunsInFlight 这个内存 Map 清空了，留下的是
+      //      上一个进程的 执行中。同一天客户机会话 5f7d9d94 的「科技早报」（8:30 那
+      //      轮被重启打断）：新进程 09:36:38 把它静默收成 completed，同样一个字没写。
+      // 两条原先都一律静默置 completed，用户侧看到的都是「跑了，但什么都没有」。
+      // 既然确实没结果，就得说出来 —— 这也是本轮把 ② 从静默改成报错的原因。
+      this.store.updateSession(coworkSessionId, { status: 'error' });
+      console.log(
+        '[ChannelSync] settled stale cron session run status.',
+        `Session ${coworkSessionId}.`,
+        `OpenClaw key ${openClawSessionKey}.`,
+        cronRunStartedAtMs === undefined
+          ? 'Status running -> error (stale running left by a previous process).'
+          : 'Status running -> error (run never reported back).',
+      );
+      this.emitSessionStatus(coworkSessionId, 'error');
+      this.surfaceDroppedCronRunNotice(coworkSessionId, cronRunStartedAtMs);
+      return true;
+    }
+
+    const rawStatus = typeof row.status === 'string' ? row.status.trim().toLowerCase() : '';
+    const terminalStatus = resolveChannelSessionTerminalStatus(rawStatus);
+
+    if (parseChannelSessionKey(openClawSessionKey) && !this.isSessionInStopCooldown(coworkSessionId)) {
+      this.configRestartImWorkloads.poll({
+        revision: options.workloadPollRevision ?? this.configRestartImWorkloads.beginPoll(),
+        sessionKey: openClawSessionKey,
+        sessionId: coworkSessionId,
+        hasActiveRun: row.hasActiveRun,
+        terminal: terminalStatus !== null,
+        runId: typeof row.runId === 'string' ? row.runId.trim() : '',
+        lifecycleTtlMs: this.getChannelLifecycleRunTtlMs(),
+      });
+    }
+
+    // A native IM run is announced by `sessions.changed`, but does not appear
+    // in OpenClaw's chat-specific `hasActiveRun` tracker. Keep that explicit
+    // lifecycle signal authoritative while it is fresh; otherwise the 10s
+    // polling fallback would turn the loading state off mid-run. A persisted
+    // terminal row still wins if the matching terminal event was dropped.
+    if (this.getFreshChannelLifecycleRun(openClawSessionKey) && !terminalStatus) {
+      return false;
+    }
+    // Same for cron runs: a scheduled run is announced by the gateway's own
+    // `cron` events, and its row may not report an active run while the job is
+    // mid-flight — honoring the row here would end the loading state early.
+    //
+    // This must not depend on the row's terminal status. A cron run executes in
+    // its own run-scoped session, so the row for the conversation it delivers
+    // into still carries the *previous* turn's terminal state for the whole run.
+    // The polling loop walks every channel key and resolves the cron key and the
+    // delivery conversation's own key to the same local session, so a terminal
+    // row used to fall through to the reset below and drop the in-flight marker
+    // mid-run: the next cycle then saw "not in flight, still 执行中" and settled
+    // the session early (measured 2026-09-27 18:49: running 18:49:13, marker
+    // dropped 18:49:17, settled 18:49:21 — while the run finished 18:49:32).
+    // Cron events plus the age-out in `isCronRunInFlight` own this lifecycle.
+    if (this.isCronRunInFlight(coworkSessionId)) {
+      return false;
+    }
+    if (terminalStatus) {
+      this.channelLifecycleRunBySessionKey.delete(openClawSessionKey);
+    }
+
+    const hasActiveRun =
+      row.hasActiveRun === true
+        ? true
+        : row.hasActiveRun === false
+          ? false
+          : null;
+    const nextStatus = resolveChannelSessionNextStatus({
+      hasActiveRun,
+      rawStatus,
+      currentStatus: session.status,
+    });
+
+    // ⚠️ 2026-10-13 客户机（NextWorkTest 1.0.1）17:15 那次 cron 失败的遗留。这次只修了
+    // 「失败已经落库、界面却一个字都不出」（见 buildRuntimeErrorMetadata 与
+    // AssistantTurnBlock.tsx 的 getSystemMessageErrorKey），下面三条**没查完**，下次接着看。
+    // 取证包 nwt-cron-20261013-172443.zip → logs/main-2026-10-13.log + data/nextclaw.sqlite。
+    //
+    //   ① 下面那条日志把**钉钉私聊会话**的状态从 error 抹成了 completed：
+    //      Session b5cf3031-61c3-4f3d-a530-543be413d136
+    //      （OpenClaw key `agent:main:dingtalk-connector:bfefa552:direct:060600286821508330`），
+    //      `Status error -> completed. Active run false.`，main-2026-10-13.log:154105，17:15:31.747 ——
+    //      紧跟在 `[CronRunStatus] cron run failed`（同秒 .597，job e063ea24）之后 150ms。
+    //      两者不是同一个会话（cron 那个是 `agent:main:cron:e063ea24-…`），但失败态就是在这条
+    //      路上没的。待查：这里 `hasActiveRun` 为什么是 false —— 上面那道守卫只在
+    //      activeTurns 里挂了这个会话时才挡住非 running 的目标态；以及 cron 会话自己的失败态
+    //      是不是也走同一条路被覆盖。
+    //
+    //   ② 同一轮准备期有 30 秒卡在工具搜索（`tool-search:30058ms`）。**这不是那次故障的原因**：
+    //      引擎每一轮都这样，08:30 / 08:31 / 10:10 的 `prep stages` 里同样是 `tool-search:300xx ms`。
+    //      要治得进引擎（`[agent/embedded] tool-search: cataloged N tools behind compact directory
+    //      surface`），本仓搜不到这条计时。
+    //
+    //   ③ 17:15:31 → 17:24:43（诊断包导出时刻）之间**没有重试的 IPC 记录**，只有 17:16:35 /
+    //      17:16:43 两次 list job run history。用户说的是「点了重试没反应」，日志里却看不到
+    //      这次点击。待查：是点击压根没进 main，还是进了但没打日志。
+    if (!nextStatus || session.status === nextStatus) return false;
+    if (nextStatus !== 'running' && this.activeTurns.has(coworkSessionId)) {
+      return false;
+    }
+
+    this.store.updateSession(coworkSessionId, { status: nextStatus });
+    console.log(
+      '[ChannelSync] synced channel session run status.',
+      `Session ${coworkSessionId}.`,
+      `OpenClaw key ${openClawSessionKey}.`,
+      `Status ${session.status} -> ${nextStatus}.`,
+      `Active run ${hasActiveRun === null ? 'unknown' : String(hasActiveRun)}.`,
+    );
+    this.emitSessionStatus(coworkSessionId, nextStatus);
+    return true;
+  }
+
+  /**
+   * Shared age-out for IM lifecycle runs: the configured agent timeout plus the
+   * grace window. Used both to keep a fresh lifecycle run authoritative in
+   * status resolution and to bound how long the workload tracker holds it.
+   */
+  private getChannelLifecycleRunTtlMs(): number {
+    const configuredTimeoutMs = Number.isFinite(this.agentTimeoutSeconds)
+      ? Math.max(1, this.agentTimeoutSeconds) * 1_000
+      : OPENCLAW_AGENT_TIMEOUT_SECONDS * 1_000;
+    return configuredTimeoutMs + OpenClawRuntimeAdapter.CHANNEL_LIFECYCLE_RUN_GRACE_MS;
+  }
+
+  private getFreshChannelLifecycleRun(sessionKey: string): ChannelSessionLifecycleRun | null {
+    const activeRun = this.channelLifecycleRunBySessionKey.get(sessionKey);
+    if (!activeRun) return null;
+
+    const maxAgeMs = this.getChannelLifecycleRunTtlMs();
+    if (Date.now() - activeRun.observedAtMs <= maxAgeMs) {
+      return activeRun;
+    }
+
+    this.channelLifecycleRunBySessionKey.delete(sessionKey);
+    console.warn(
+      '[ChannelSync] discarded stale IM lifecycle run marker.',
+      `SessionKey ${sessionKey}.`,
+      `Run ${activeRun.runId || 'unknown'}.`,
+    );
+    return null;
+  }
+
+  private pruneStaleChannelLifecycleRuns(): void {
+    for (const sessionKey of this.channelLifecycleRunBySessionKey.keys()) {
+      this.getFreshChannelLifecycleRun(sessionKey);
+    }
+    for (const sessionId of this.cronRunsInFlight.keys()) {
+      this.isCronRunInFlight(sessionId);
+    }
+  }
+
+  /**
+   * Whether a cron run this local session belongs to is still in flight.
+   *
+   * Cron events are the authoritative signal for scheduled-task sessions, so
+   * while a run is fresh the polling fallback leaves the status alone. A run
+   * that never reported back is forgotten after the same grace window the IM
+   * lifecycle tracking uses, so a dropped finish event cannot pin a session to
+   * 执行中 forever.
+   */
+  private isCronRunInFlight(coworkSessionId: string): boolean {
+    const startedAtMs = this.cronRunsInFlight.get(coworkSessionId);
+    if (startedAtMs === undefined) return false;
+
+    const configuredTimeoutMs = Number.isFinite(this.agentTimeoutSeconds)
+      ? Math.max(1, this.agentTimeoutSeconds) * 1_000
+      : OPENCLAW_AGENT_TIMEOUT_SECONDS * 1_000;
+    const maxAgeMs = configuredTimeoutMs + OpenClawRuntimeAdapter.CHANNEL_LIFECYCLE_RUN_GRACE_MS;
+    if (Date.now() - startedAtMs <= maxAgeMs) return true;
+
+    this.cronRunsInFlight.delete(coworkSessionId);
+    return false;
+  }
+
+  setChannelSessionSync(sync: OpenClawChannelSessionSync): void {
+    this.channelSessionSync = sync;
+  }
+
+  clearChannelSessionCache(): void {
+    this.configRestartImWorkloads.reset();
+    if (!this.channelSessionSync) {
+      return;
+    }
+
+    this.channelSessionSync.clearCache();
+    this.channelLifecycleRunBySessionKey.clear();
+    this.cronRunsInFlight.clear();
+    // 挂起中的「自愈中」失败一并作废：引擎缓存都清了，那几轮早翻篇，
+    // 到点再补报一条迟到几分钟的错只会误导。
+    this.clearPendingSelfHealingCronFailures();
+    for (const [sessionKey] of this.sessionIdBySessionKey.entries()) {
+      if (this.channelSessionSync.isChannelSessionKey(sessionKey)) {
+        this.sessionIdBySessionKey.delete(sessionKey);
+      }
+    }
+    this.latestCronSessionKeyByCacheKey.clear();
+    this.cronHistoryCursorBySession.clear();
+  }
+
+  /**
+   * Fetch session history from OpenClaw by sessionKey and return a transient
+   * CoworkSession object (not persisted to local database).
+   * First checks if a local session already exists via channel sync.
+   * Returns a CoworkSession if successful, or null.
+   */
+  async fetchSessionByKey(
+    sessionKey: string,
+    options?: { sessionId?: string | null },
+  ): Promise<CoworkSession | null> {
+    const managedSession = parseManagedSessionKey(sessionKey);
+    if (managedSession) {
+      return this.store.getSession(managedSession.sessionId) ?? null;
+    }
+
+    // 1. Try existing local session via channel/main-agent resolution
+    if (this.channelSessionSync) {
+      const existingId = this.channelSessionSync.resolveSession(sessionKey);
+      if (existingId) {
+        const session = this.store.getSession(existingId);
+        if (session && session.messages.length > 0) {
+          return session;
+        }
+      }
+    }
+
+    // 2. Fetch history from OpenClaw server and build a transient session object
+    const client = this.gatewayClient;
+    if (!client) {
+      return (
+        await this.readFromTranscript(sessionKey, options?.sessionId)
+        ?? await this.readFromDeletedTranscript(sessionKey, options?.sessionId)
+      );
+    }
+
+    try {
+      const history = await client.request<{ messages?: unknown[] }>('chat.history', {
+        sessionKey,
+        limit: OpenClawRuntimeAdapter.FULL_HISTORY_SYNC_LIMIT,
+        maxChars: CHAT_HISTORY_TEXT_MAX_CHARS,
+      }, { timeoutMs: 10_000 });
+      if (!Array.isArray(history?.messages) || history.messages.length === 0) {
+        return (
+          await this.readFromTranscript(sessionKey, options?.sessionId)
+          ?? await this.readFromDeletedTranscript(sessionKey, options?.sessionId)
+        );
+      }
+
+      const now = Date.now();
+      const messages: CoworkMessage[] = [];
+      let msgIndex = 0;
+
+      for (const entry of extractGatewayHistoryEntries(history.messages)) {
+        const mediaMetadata = entry.role === 'user' ? buildGatewayMediaMetadata(entry) : undefined;
+        messages.push({
+          id: `transient-${msgIndex++}`,
+          type: entry.role,
+          content: entry.text,
+          timestamp: now,
+          metadata: entry.role === 'assistant'
+            ? { isStreaming: false, isFinal: true }
+            : mediaMetadata ?? {},
+        });
+      }
+
+      if (messages.length === 0) return null;
+
+      // Return a transient session (not saved to database)
+      return {
+        id: `transient-${sessionKey}`,
+        title: sessionKey.split(':').pop() || 'Cron Session',
+        claudeSessionId: null,
+        scheduledTaskId: null,
+        status: 'completed' as CoworkSessionStatus,
+        pinned: false,
+        cwd: '',
+        systemPrompt: '',
+        modelOverride: '',
+        executionMode: 'local' as CoworkExecutionMode,
+        activeSkillIds: [],
+        messages,
+        agentId: 'main',
+        createdAt: now,
+        updatedAt: now,
+        messagesOffset: 0,
+        totalMessages: messages.length,
+      };
+    } catch (error) {
+      console.error('[OpenClawRuntime] fetchSessionByKey: failed to fetch history:', error);
+      return null;
+    }
+  }
+
+  /**
+   * Fallback for fetchSessionByKey when chat.history returns no messages.
+   *
+   * openclaw's maintenance logic may archive a session transcript by renaming
+   * `{sessionId}.jsonl` → `{sessionId}.jsonl.deleted.{timestamp}` while the
+   * session entry remains in sessions.json. In that case chat.history cannot
+   * find the file (it only looks for the plain `.jsonl` path) and returns [].
+   * This method reads the archived file directly from disk.
+   */
+  private resolveTranscriptSessionId(sessionKey: string, sessionId?: string | null): string | null {
+    const normalizedSessionId = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (/^[0-9a-f-]{36}$/i.test(normalizedSessionId)) {
+      return normalizedSessionId;
+    }
+
+    const runMatch = sessionKey.match(/(?:^|:)run:([0-9a-f-]{36})(?:$|:)/i);
+    return runMatch?.[1] ?? null;
+  }
+
+  private async readTranscriptFile(
+    sessionKey: string,
+    filePath: string,
+  ): Promise<CoworkSession | null> {
+    const content = await fs.promises.readFile(filePath, 'utf-8');
+    const lines = content.split(/\r?\n/);
+
+    const messages: CoworkMessage[] = [];
+    let msgIndex = 0;
+
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      try {
+        const parsed = JSON.parse(line) as Record<string, unknown>;
+        if (parsed?.type !== 'message' || !parsed.message) continue;
+        const msg = parsed.message as { role?: string; content?: unknown; timestamp?: number };
+        const role = msg.role;
+        if (role !== 'user' && role !== 'assistant') continue;
+
+        const msgContent = msg.content;
+        const text = Array.isArray(msgContent)
+          ? (msgContent as Array<Record<string, unknown>>)
+              .filter(b => b?.type === 'text')
+              .map(b => b.text as string)
+              .join('\n')
+          : typeof msgContent === 'string' ? msgContent : '';
+
+        if (!text.trim()) continue;
+
+        const timestamp = typeof msg.timestamp === 'number'
+          ? msg.timestamp
+          : typeof parsed.timestamp === 'string' ? Date.parse(parsed.timestamp) : Date.now();
+
+        messages.push({
+          id: `transient-${msgIndex++}`,
+          type: role as 'user' | 'assistant',
+          content: text,
+          timestamp,
+          metadata: role === 'assistant' ? { isStreaming: false, isFinal: true } : {},
+        });
+      } catch {
+        // skip malformed lines
+      }
+    }
+
+    if (messages.length === 0) return null;
+
+    const firstTimestamp = messages[0]?.timestamp ?? Date.now();
+    return {
+      id: `transient-${sessionKey}`,
+      agentId: '',
+      title: sessionKey.split(':').pop() || 'Cron Session',
+      claudeSessionId: null,
+      scheduledTaskId: null,
+      status: 'completed' as CoworkSessionStatus,
+      pinned: false,
+      cwd: '',
+      systemPrompt: '',
+      modelOverride: '',
+      executionMode: 'local' as CoworkExecutionMode,
+      activeSkillIds: [],
+      messages,
+      messagesOffset: 0,
+      totalMessages: messages.length,
+      createdAt: firstTimestamp,
+      updatedAt: firstTimestamp,
+    };
+  }
+
+  private async readFromTranscript(
+    sessionKey: string,
+    sessionId?: string | null,
+  ): Promise<CoworkSession | null> {
+    try {
+      const agentMatch = sessionKey.match(/^agent:([^:]+):/);
+      const agentId = agentMatch?.[1] ?? 'main';
+      const resolvedSessionId = this.resolveTranscriptSessionId(sessionKey, sessionId);
+      if (!resolvedSessionId) return null;
+
+      const stateDir = this.engineManager.getStateDir();
+      const filePath = path.join(
+        stateDir,
+        'agents',
+        agentId,
+        'sessions',
+        `${resolvedSessionId}.jsonl`,
+      );
+
+      if (!fs.existsSync(filePath)) {
+        console.log('[OpenClawRuntime] readFromTranscript: no transcript found for sessionId:', resolvedSessionId);
+        return null;
+      }
+
+      console.log('[OpenClawRuntime] readFromTranscript: reading transcript:', filePath);
+      return await this.readTranscriptFile(sessionKey, filePath);
+    } catch (error) {
+      console.warn('[OpenClawRuntime] readFromTranscript failed:', error);
+      return null;
+    }
+  }
+
+  private async readFromDeletedTranscript(
+    sessionKey: string,
+    sessionId?: string | null,
+  ): Promise<CoworkSession | null> {
+    try {
+      // Extract agentId from "agent:{agentId}:..." pattern
+      const agentMatch = sessionKey.match(/^agent:([^:]+):/);
+      const agentId = agentMatch?.[1] ?? 'main';
+
+      const resolvedSessionId = this.resolveTranscriptSessionId(sessionKey, sessionId);
+      if (!resolvedSessionId) return null;
+
+      const stateDir = this.engineManager.getStateDir();
+      const sessionsDir = path.join(stateDir, 'agents', agentId, 'sessions');
+
+      const files = await fs.promises.readdir(sessionsDir).catch(() => [] as string[]);
+      const deletedFile = files.find(f => f.startsWith(`${resolvedSessionId}.jsonl.deleted.`));
+      if (!deletedFile) {
+        console.log('[OpenClawRuntime] readFromDeletedTranscript: no archived transcript found for sessionId:', resolvedSessionId);
+        return null;
+      }
+
+      console.log('[OpenClawRuntime] readFromDeletedTranscript: reading archived transcript:', deletedFile);
+      const filePath = path.join(sessionsDir, deletedFile);
+      return await this.readTranscriptFile(sessionKey, filePath);
+    } catch (error) {
+      console.warn('[OpenClawRuntime] readFromDeletedTranscript failed:', error);
+      return null;
+    }
+  }
+
+  /**
+   * Ensure the gateway WebSocket client is connected.
+   * Called when IM channels (e.g. Telegram) are enabled in OpenClaw mode
+   * so that channel-originated events can be received without waiting
+   * for a LobsterAI-initiated session.
+   */
+  async connectGatewayIfNeeded(): Promise<void> {
+    this.gatewayReconnectSuppressed = false;
+    if (this.gatewayClient) {
+      console.log('[ChannelSync] connectGatewayIfNeeded: gateway client already exists, skipping');
+      return;
+    }
+    console.log('[ChannelSync] connectGatewayIfNeeded: no gateway client, initializing...');
+    try {
+      await this.ensureGatewayClientReady();
+      console.log('[ChannelSync] connectGatewayIfNeeded: gateway client ready, starting channel polling');
+      this.startChannelPolling();
+    } catch (error) {
+      console.error('[ChannelSync] connectGatewayIfNeeded: failed to initialize gateway client:', error);
+      throw error;
+    }
+  }
+
+  async requestBrowserControl(request: BrowserControlGatewayRequest): Promise<unknown> {
+    if (!this.gatewayClient) {
+      await this.ensureGatewayClientReady();
+    }
+    const browserTimeoutMs = request.timeoutMs ?? BROWSER_GATEWAY_REQUEST_TIMEOUT_MS;
+    return this.requireGatewayClient().request(
+      OpenClawBrowserGatewayMethod.Request,
+      {
+        ...request,
+        timeoutMs: browserTimeoutMs,
+      },
+      { timeoutMs: browserTimeoutMs + BROWSER_GATEWAY_REQUEST_TIMEOUT_SLACK_MS },
+    );
+  }
+
+  /**
+   * Force-reconnect the gateway WebSocket client.
+   * Used after the OpenClaw gateway process has been restarted (e.g. after config sync).
+   * Unlike `connectGatewayIfNeeded`, this always tears down the old client first
+   * to avoid a race where the old client's `onClose` fires after a new client is created.
+   */
+  async reconnectGateway(): Promise<void> {
+    console.log('[ChannelSync] reconnectGateway: tearing down old client and reconnecting...');
+    this.gatewayReconnectSuppressed = false;
+    this.stopGatewayClient();
+    try {
+      await this.ensureGatewayClientReady();
+      console.log('[ChannelSync] reconnectGateway: gateway client ready, starting channel polling');
+      this.startChannelPolling();
+    } catch (error) {
+      console.error('[ChannelSync] reconnectGateway: failed to initialize gateway client:', error);
+      throw error;
+    }
+  }
+
+  /**
+   * Explicitly disconnect the gateway WebSocket client.
+   * Called before the OpenClaw gateway process is restarted so that the old
+   * client's async `onClose` handler cannot interfere with a subsequently
+   * created client.
+   *
+   * 收尾不能指望 onClose：本方法先让 stopGatewayClient 置位
+   * `gatewayStoppingIntentionally`，onClose 一进来就撞在守卫上 return
+   * （见「gateway WS disconnected」那条路径的开头）。那里注释写的
+   * "the caller is already handling cleanup" 对硬重启并不成立——
+   * syncOpenClawConfig 断开之后直接 restartGateway，SIGTERM 掉的是整个引擎
+   * 进程，在跑的 run 既收不到终局、activeTurns 也不清，会话就一直停在 running，
+   * 直到 1 小时看门狗（CLIENT_TIMEOUT_GRACE_MS + agentTimeoutSeconds）才醒。
+   * 2026-10-14 实录：钉钉 MCP 配置变更撞上 deferred 的 5 分钟硬超时，
+   * 数字员工会话转了 64 分钟。
+   *
+   * 只挂在这里、不挂 stopGatewayClient：reconnectGateway（换连接、引擎进程还活着）
+   * 走的是 stopGatewayClient，不该被误杀 turn。
+   */
+  disconnectGatewayClient(): void {
+    console.log('[ChannelSync] disconnectGatewayClient: explicitly tearing down gateway client');
+    this.settleActiveTurnsForGatewayStop('OpenClaw gateway client disconnected');
+    this.gatewayReconnectSuppressed = true;
+    this.stopGatewayClient();
+  }
+
+  /**
+   * 停网关前把仍在跑的 turn 结算掉，动作与 onClose 里那段完全同构
+   * （置 error → 发 error 事件 → cleanupSessionTurn → reject 未决 promise），
+   * 保证引擎进程消失后 UI 不会永远停在 running。
+   */
+  private settleActiveTurnsForGatewayStop(reason: string): void {
+    const activeSessionIds = Array.from(this.activeTurns.keys());
+    if (activeSessionIds.length === 0) return;
+    console.warn(
+      `[OpenClawRuntime] gateway teardown with ${activeSessionIds.length} active turn(s) — `
+      + 'finalizing them so the UI does not stay stuck on running.',
+    );
+    const error = new Error(reason);
+    activeSessionIds.forEach((sessionId) => {
+      this.store.updateSession(sessionId, { status: 'error' });
+      this.emit('error', sessionId, error.message);
+      this.cleanupSessionTurn(sessionId);
+      this.rejectTurn(sessionId, error);
+    });
+  }
+
+
+  /**
+   * Start periodic polling for channel-originated sessions (e.g. Telegram).
+   * Uses the gateway `sessions.list` RPC to discover sessions that may not
+   * have been delivered via WebSocket events.
+   */
+  startChannelPolling(): void {
+    if (!this.channelSessionSync) {
+      console.warn('[ChannelSync] startChannelPolling: no channelSessionSync set, skipping');
+      return;
+    }
+    // Already running
+    if (this.channelPollingTimer) { console.log('[ChannelSync] startChannelPolling: already running, skipping'); return; }
+
+    console.log('[ChannelSync] startChannelPolling: starting periodic channel session discovery');
+    // Run once immediately, then at interval
+    void this.pollChannelSessions();
+    this.channelPollingTimer = setInterval(() => {
+      void this.pollChannelSessions();
+    }, OpenClawRuntimeAdapter.CHANNEL_POLL_INTERVAL_MS);
+  }
+
+  stopChannelPolling(): void {
+    if (this.channelPollingTimer) {
+      clearInterval(this.channelPollingTimer);
+      this.channelPollingTimer = null;
+    }
+    if (this.channelEventReconcileTimer) {
+      clearTimeout(this.channelEventReconcileTimer);
+      this.channelEventReconcileTimer = null;
+    }
+    // An in-flight request cannot be cancelled through the gateway client API.
+    // Detach it so a newly connected client can start its own reconciliation;
+    // performChannelSessionPoll ignores results from a superseded client.
+    this.channelSessionPollInFlight = null;
+    this.emptyPolledMainSessionSignatures.clear();
+    this.resetChannelPollingBackoff();
+  }
+
+  private getPolledMainSessionSignature(row: Record<string, unknown>): string {
+    return JSON.stringify([
+      row.sessionId,
+      row.updatedAt,
+      row.lastInteractionAt,
+      row.lastActivityAt,
+      row.lastRunId,
+      row.status,
+      row.hasActiveRun,
+    ]);
+  }
+
+  private rememberEmptyPolledMainSession(sessionKey: string, signature: string): void {
+    this.emptyPolledMainSessionSignatures.delete(sessionKey);
+    this.emptyPolledMainSessionSignatures.set(sessionKey, signature);
+    while (
+      this.emptyPolledMainSessionSignatures.size
+      > OpenClawRuntimeAdapter.EMPTY_POLLED_MAIN_SESSION_CACHE_LIMIT
+    ) {
+      const oldestKey = this.emptyPolledMainSessionSignatures.keys().next().value;
+      if (typeof oldestKey !== 'string') break;
+      this.emptyPolledMainSessionSignatures.delete(oldestKey);
+    }
+  }
+
+  /**
+   * 这个 main-agent session 值不值得建一个本地 Cowork 会话 —— 判据是里面有没有真人
+   * 发来的消息。引擎自己的内部轮次（重启恢复、失败的心跳 run）不算，否则每次启动的
+   * 恢复轮都会新建一个 [OpenClaw] 会话（2026-09-29 实机）。
+   */
+  private async hasMeaningfulPolledMainSessionHistory(
+    client: GatewayClientLike,
+    sessionKey: string,
+    row: Record<string, unknown>,
+  ): Promise<boolean> {
+    const signature = this.getPolledMainSessionSignature(row);
+    if (this.emptyPolledMainSessionSignatures.get(sessionKey) === signature) {
+      return false;
+    }
+    try {
+      const history = await client.request<{ messages?: unknown[] }>('chat.history', {
+        sessionKey,
+        limit: OpenClawRuntimeAdapter.FULL_HISTORY_SYNC_LIMIT,
+      }, { timeoutMs: 10_000 });
+      if (this.gatewayClient !== client) {
+        return false;
+      }
+      const messages = Array.isArray(history?.messages) ? history.messages : [];
+      // 只有「真人发来的消息」才算这个 main session 有内容可同步。引擎自己的内部轮次
+      // （重启恢复注入、失败的心跳 run）连同它们触发的回复都不算 —— 否则每次启动的恢复轮
+      // 都会让这里判定「有内容」，于是新建一个 [OpenClaw] 本地会话（2026-09-29 实机）。
+      // 引擎的内部 system turn 已在 extractGatewayHistoryEntry 里被拦掉，这里按 role 再收一次口。
+      const humanEntries = this.collectChannelHistoryEntries(messages, false, false)
+        .filter((entry) => entry.role === 'user');
+      if (humanEntries.length > 0) {
+        this.emptyPolledMainSessionSignatures.delete(sessionKey);
+        return true;
+      }
+      this.rememberEmptyPolledMainSession(sessionKey, signature);
+      return false;
+    } catch (error) {
+      console.warn(
+        '[ChannelSync] deferred main session discovery because history could not be read:',
+        sessionKey,
+        error,
+      );
+      return false;
+    }
+  }
+
+  private scheduleChannelSessionReconciliation(): void {
+    if (!this.channelPollingTimer || this.channelEventReconcileTimer) {
+      return;
+    }
+    this.channelEventReconcileTimer = setTimeout(() => {
+      this.channelEventReconcileTimer = null;
+      void this.pollChannelSessions();
+    }, OpenClawRuntimeAdapter.CHANNEL_EVENT_RECONCILE_DELAY_MS);
+  }
+
+  private resetChannelPollingBackoff(): void {
+    this.channelPollingTimeoutCount = 0;
+    this.channelPollingBackoffUntil = 0;
+  }
+
+  private markChannelPollingTimeout(): number {
+    this.channelPollingTimeoutCount += 1;
+    const backoffMs = Math.min(
+      OpenClawRuntimeAdapter.CHANNEL_POLL_INTERVAL_MS
+        * (2 ** Math.max(0, this.channelPollingTimeoutCount - 1)),
+      OpenClawRuntimeAdapter.CHANNEL_POLL_MAX_BACKOFF_MS,
+    );
+    this.channelPollingBackoffUntil = Date.now() + backoffMs;
+    return backoffMs;
+  }
+
+  private pollChannelSessions(): Promise<void> {
+    if (this.channelSessionPollInFlight) {
+      console.debug('[ChannelSync] channel session polling already in flight; reusing the current poll.');
+      return this.channelSessionPollInFlight;
+    }
+    if (this.channelPollingBackoffUntil > Date.now()) {
+      console.debug('[ChannelSync] skipped channel session polling during timeout backoff.');
+      return Promise.resolve();
+    }
+
+    const poll: Promise<void> = this.performChannelSessionPoll().finally(() => {
+      if (this.channelSessionPollInFlight === poll) {
+        this.channelSessionPollInFlight = null;
+      }
+    });
+    this.channelSessionPollInFlight = poll;
+    return poll;
+  }
+
+  private async performChannelSessionPoll(): Promise<void> {
+    if (!this.gatewayClient || !this.channelSessionSync) {
+      console.warn('[ChannelSync] pollChannelSessions: skipped — gatewayClient:', !!this.gatewayClient, 'channelSessionSync:', !!this.channelSessionSync);
+      return;
+    }
+    const client = this.gatewayClient;
+    const workloadPollRevision = this.configRestartImWorkloads.beginPoll();
+    // Reuse the existing poll cadence for marker cleanup instead of creating
+    // one timer per IM run. This bounds memory even if both a terminal event
+    // and the corresponding terminal sessions.list row are lost.
+    this.pruneStaleChannelLifecycleRuns();
+    if (this.isGatewayRpcDegraded()) {
+      console.debug('[ChannelSync] skipped background polling while foreground session RPCs are degraded.');
+      return;
+    }
+    try {
+      const params = { activeMinutes: 60, limit: CHANNEL_SESSION_DISCOVERY_LIMIT };
+      const result = await client.request('sessions.list', params, {
+        timeoutMs: OpenClawRuntimeAdapter.CONTEXT_USAGE_LIST_TIMEOUT_MS,
+      });
+      if (this.gatewayClient !== client) {
+        return;
+      }
+      this.resetChannelPollingBackoff();
+      const sessions = (result as Record<string, unknown>)?.sessions;
+      if (!Array.isArray(sessions)) {
+        console.warn('[ChannelSync] pollChannelSessions: sessions.list returned non-array sessions:', typeof sessions, 'full result keys:', Object.keys(result as Record<string, unknown>));
+        return;
+      }
+      this.configRestartImWorkloads.completePoll(workloadPollRevision);
+      let channelCount = 0;
+      const newSessionsToSync: Array<{ sessionId: string; sessionKey: string }> = [];
+      const newSessionIds: string[] = [];
+      const rememberedCronCacheKeys = new Set<string>();
+      for (const row of sessions) {
+        const key = typeof row?.key === 'string' ? row.key : '';
+        if (!key) continue;
+
+        // Cache contextTokens for all sessions returned by sessions.list
+        if (isRecord(row) && typeof (row as Record<string, unknown>).contextTokens === 'number') {
+          this.sessionContextTokensCache.set(key, (row as Record<string, unknown>).contextTokens as number);
+        }
+        if (isRecord(row)) {
+          this.syncGoalFromSessionRow(row as Record<string, unknown>);
+        }
+        // Skip heartbeat-originated sessions (origin.label === 'heartbeat')
+        if (isRecord(row)) {
+          const rowOrigin = (row as Record<string, unknown>).origin;
+          if (isRecord(rowOrigin) && (rowOrigin as Record<string, unknown>).label === 'heartbeat') {
+            this.heartbeatSessionKeys.add(key);
+            continue;
+          }
+        }
+        const isChannel = this.channelSessionSync.isChannelSessionKey(key);
+        if (!isChannel) continue;
+        // Skip keys that were explicitly deleted by the user — only real-time events re-create them
+        if (this.deletedChannelKeys.has(this.getDeletedChannelKey(key))) continue;
+        // Skip gateway sessions belonging to a previously-bound agent.
+        // After an agent binding change, the gateway retains old sessions under the old agentId.
+        // Only process sessions matching the current platformAgentBindings.
+        if (!this.channelSessionSync.isCurrentBindingKey(key)) continue;
+        channelCount++;
+        // 渠道会话在引擎侧只有「已订阅的连接」能收到实时事件；趁每轮轮询把已发现
+        // 的渠道会话补订上（幂等），让回复能像本地对话一样实时上屏。
+        if (this.channelSessionSync.isChannelSessionKey(key)) {
+          this.ensureChannelMessageSubscription(key);
+        }
+        // Polling is the recovery path when a real-time sessions.changed event
+        // was missed. Resolve every supported key kind here; cron run keys must
+        // use their stable job cache so unique run ids never enter the channel
+        // rejected-key set or accumulate in sessionIdBySessionKey.
+        // A cron session that already exists is reused even when the job
+        // announces into an IM conversation: delivery routing decides whether
+        // the session is created, not whether it keeps reporting run status.
+        let sessionId = isCronSessionKey(key)
+          ? this.channelSessionSync.findExistingCronSessionId(key)
+            ?? (this.isSystemOwnedCronSessionKey(key)
+              ? null
+              : this.channelSessionSync.resolveOrCreateCronSession(key))
+          : this.channelSessionSync.resolveOrCreateSession(key);
+        if (
+          !sessionId
+          && isRecord(row)
+          && await this.hasMeaningfulPolledMainSessionHistory(client, key, row)
+        ) {
+          sessionId = this.channelSessionSync.resolveOrCreateMainAgentSession(key);
+        }
+        if (sessionId && isRecord(row)) {
+          this.syncChannelSessionRunStatus({
+            coworkSessionId: sessionId,
+            openClawSessionKey: key,
+            row: row as Record<string, unknown>,
+            isCronRun: isCronSessionKey(key),
+            workloadPollRevision,
+          });
+          this.syncChannelSessionModelOverride({
+            coworkSessionId: sessionId,
+            openClawSessionKey: key,
+            state: extractChannelSessionModelStateFromRow(row as Record<string, unknown>),
+          });
+        }
+        if (sessionId && isRecord(row) && Object.prototype.hasOwnProperty.call(row, 'goal')) {
+          this.emitGoalUpdateIfChanged(sessionId, normalizeCoworkGoal((row as Record<string, unknown>).goal));
+        }
+        const cronKey = parseOpenClawCronSessionKey(key);
+        if (sessionId && cronKey && !rememberedCronCacheKeys.has(cronKey.cacheKey)) {
+          // sessions.list is newest-first. Keep the first real run key for each
+          // job this cycle, replacing the previous cycle's key in bounded maps.
+          rememberedCronCacheKeys.add(cronKey.cacheKey);
+          this.rememberSessionKey(sessionId, key);
+        }
+        if (sessionId && !this.knownChannelSessionIds.has(sessionId)) {
+          this.knownChannelSessionIds.add(sessionId);
+          this.rememberSessionKey(sessionId, key);
+          newSessionIds.push(sessionId);
+          // Queue full history sync for newly discovered sessions
+          if (!this.fullySyncedSessions.has(sessionId)) {
+            newSessionsToSync.push({ sessionId, sessionKey: key });
+          }
+        }
+      }
+      console.log('[ChannelSync] poll scanned — rows:', sessions.length, 'channelCount:', channelCount, 'newSessionsToSync:', newSessionsToSync.length);
+      if (newSessionIds.length > 0) {
+        this.notifySessionsChanged(newSessionIds);
+        console.log('[ChannelSync] discovered', channelCount, 'channel sessions, including', newSessionIds.length, 'new sessions');
+      }
+      // Sync full history for newly discovered sessions
+      for (const { sessionId, sessionKey } of newSessionsToSync) {
+        await this.syncFullChannelHistory(sessionId, sessionKey);
+      }
+
+      // Incremental sync for already-known sessions: check if the gateway has messages
+      // that weren't picked up during initial sync or real-time events.
+      if (channelCount > 0) {
+        const syncedThisCycle = new Set<string>();
+        // TEMP DIAGNOSTIC (0927): 渠道会话「回复不逐步出现」排查。记录每个会话被
+        // 跳过增量同步的原因，用来区分 binding / fullySynced / activeTurn 三条路径。
+        const sweepSkipReasons: string[] = [];
+        const recordSkip = (key: string, reason: string): void => {
+          if (sweepSkipReasons.length < 20) sweepSkipReasons.push(`${key || '<no-key>'}=${reason}`);
+        };
+        for (const row of sessions) {
+          const key = typeof row?.key === 'string' ? row.key : '';
+          if (!key) continue;
+          if (!this.channelSessionSync.isChannelSessionKey(key)) continue;
+          if (this.deletedChannelKeys.has(this.getDeletedChannelKey(key))) { recordSkip(key, 'deleted'); continue; }
+          if (this.heartbeatSessionKeys.has(key)) { recordSkip(key, 'heartbeat'); continue; }
+          // Skip sessions belonging to a previously-bound agent
+          if (!this.channelSessionSync.isCurrentBindingKey(key)) { recordSkip(key, 'binding'); continue; }
+          const sessionId = isCronSessionKey(key)
+            ? this.channelSessionSync.resolveSession(key)
+            : this.sessionIdBySessionKey.get(key);
+          if (!sessionId) { recordSkip(key, 'no-sessionId'); continue; }
+          if (!this.fullySyncedSessions.has(sessionId)) { recordSkip(key, 'not-fully-synced'); continue; }
+          // Safety net: only sync each sessionId once per poll cycle
+          if (syncedThisCycle.has(sessionId)) continue;
+          syncedThisCycle.add(sessionId);
+          // Skip sessions with an active turn (they handle their own sync)
+          if (this.activeTurns.has(sessionId)) { recordSkip(key, 'active-turn'); continue; }
+          try {
+            await this.incrementalChannelSync(sessionId, key);
+          } catch (err) {
+            console.warn('[ChannelSync] incremental sync failed for', key, err);
+          }
+        }
+        if (sweepSkipReasons.length > 0) {
+          console.log('[ChannelSync] incremental sweep skipped:', sweepSkipReasons.join(', '));
+        }
+      }
+    } catch (error) {
+      if (this.gatewayClient !== client) {
+        return;
+      }
+      if (this.isGatewayRequestTimeout(error, 'sessions.list')) {
+        const backoffMs = this.markChannelPollingTimeout();
+        console.warn(`[ChannelSync] channel session polling timed out; retrying after ${backoffMs}ms:`, error);
+        return;
+      }
+      console.error('[ChannelSync] pollChannelSessions: error during polling:', error);
+    }
+  }
+
+  override on<U extends keyof CoworkRuntimeEvents>(
+    event: U,
+    listener: CoworkRuntimeEvents[U],
+  ): this {
+    return super.on(event, listener);
+  }
+
+  override off<U extends keyof CoworkRuntimeEvents>(
+    event: U,
+    listener: CoworkRuntimeEvents[U],
+  ): this {
+    return super.off(event, listener);
+  }
+
+  async startSession(sessionId: string, prompt: string, options: CoworkStartOptions = {}): Promise<void> {
+    await this.runTurn(sessionId, stripNullChars(prompt), {
+      skipInitialUserMessage: options.skipInitialUserMessage,
+      clarifyGate: options.clarifyGate,
+      skillIds: options.skillIds,
+      allowAutomaticSkillRouting: options.allowAutomaticSkillRouting,
+      messageSkillIds: options.messageSkillIds,
+      skillPlacements: options.skillPlacements,
+      kitIds: options.kitIds,
+      kitReferences: options.kitReferences,
+      resolvedKitCapabilities: options.resolvedKitCapabilities,
+      systemPrompt: options.systemPrompt,
+      confirmationMode: options.confirmationMode,
+      imageAttachments: options.imageAttachments,
+      agentId: options.agentId,
+      mediaSelection: options.mediaSelection,
+      workflowKind: options.workflowKind,
+      mediaReferences: options.mediaReferences,
+      selectedTextSnippets: options.selectedTextSnippets,
+      browserAnnotations: options.browserAnnotations,
+      manualModelSelection: options.manualModelSelection === true,
+      mediaGenerationTurn: options.mediaGenerationTurn === true,
+    });
+  }
+
+  async continueSession(sessionId: string, prompt: string, options: CoworkContinueOptions = {}): Promise<void> {
+    await this.runTurn(sessionId, stripNullChars(prompt), {
+      skipInitialUserMessage: options.skipInitialUserMessage ?? false,
+      isPrewarmTurn: options.isPrewarmTurn,
+      clarifyGate: options.clarifyGate,
+      systemPrompt: options.systemPrompt,
+      skillIds: options.skillIds,
+      allowAutomaticSkillRouting: options.allowAutomaticSkillRouting,
+      messageSkillIds: options.messageSkillIds,
+      skillPlacements: options.skillPlacements,
+      kitIds: options.kitIds,
+      kitReferences: options.kitReferences,
+      resolvedKitCapabilities: options.resolvedKitCapabilities,
+      imageAttachments: options.imageAttachments,
+      mediaSelection: options.mediaSelection,
+      workflowKind: options.workflowKind,
+      mediaReferences: options.mediaReferences,
+      selectedTextSnippets: options.selectedTextSnippets,
+      browserAnnotations: options.browserAnnotations,
+      manualModelSelection: options.manualModelSelection === true,
+      mediaGenerationTurn: options.mediaGenerationTurn === true,
+    });
+  }
+
+  async submitBtw(
+    sessionId: string,
+    question: string,
+    runId: string,
+  ): Promise<CoworkBtwSubmitResponse> {
+    const normalizedSessionId = sessionId.trim();
+    const normalizedRunId = runId.trim();
+    const normalizedQuestion = normalizeCoworkBtwQuestion(question);
+    if (!normalizedSessionId || !normalizedRunId) {
+      return {
+        success: false,
+        runId: normalizedRunId,
+        error: t('coworkBtwRequestRequired'),
+      };
+    }
+    if (
+      normalizedSessionId.length > COWORK_BTW_IDENTIFIER_MAX_CHARS
+      || normalizedRunId.length > COWORK_BTW_IDENTIFIER_MAX_CHARS
+    ) {
+      return {
+        success: false,
+        runId: normalizedRunId.slice(0, COWORK_BTW_IDENTIFIER_MAX_CHARS),
+        error: t('coworkBtwInvalidIdentifier'),
+      };
+    }
+    if (!normalizedQuestion) {
+      return {
+        success: false,
+        runId: normalizedRunId,
+        error: t('coworkBtwQuestionRequired'),
+      };
+    }
+    if (/[\r\n]/.test(normalizedQuestion)) {
+      return {
+        success: false,
+        runId: normalizedRunId,
+        error: t('coworkBtwSingleLine'),
+      };
+    }
+    if (this.pendingBtwRunBySessionId.has(normalizedSessionId)) {
+      return {
+        success: false,
+        runId: normalizedRunId,
+        error: t('coworkBtwAlreadyPending'),
+      };
+    }
+    if (
+      this.pendingBtwRuns.has(normalizedRunId)
+      || this.sessionIdByRunId.has(normalizedRunId)
+      || this.isTerminalBtwRunId(normalizedRunId)
+    ) {
+      return {
+        success: false,
+        runId: normalizedRunId,
+        error: t('coworkBtwRunConflict'),
+      };
+    }
+
+    const session = this.store.getSession(normalizedSessionId);
+    if (!session) {
+      return {
+        success: false,
+        runId: normalizedRunId,
+        error: t('coworkBtwSessionNotFound', { sessionId: normalizedSessionId }),
+      };
+    }
+
+    const agentId = session.agentId || 'main';
+    const sessionKey = this.resolveInteractiveSessionKey(normalizedSessionId);
+    if (!sessionKey) {
+      return {
+        success: false,
+        runId: normalizedRunId,
+        error: t('coworkBtwSessionNotFound', { sessionId: normalizedSessionId }),
+      };
+    }
+
+    try {
+      await this.ensureGatewayClientReady();
+      if (this.pendingBtwRunBySessionId.has(normalizedSessionId)) {
+        return {
+          success: false,
+          runId: normalizedRunId,
+          error: t('coworkBtwAlreadyPending'),
+        };
+      }
+
+      const runCwd = session.cwd?.trim() ? path.resolve(session.cwd.trim()) : undefined;
+      const chatSendParams = {
+        sessionKey,
+        message: `/btw ${normalizedQuestion}`,
+        deliver: false,
+        idempotencyKey: normalizedRunId,
+        ...(!this.usesOpenClaw831ConfigSchema() && runCwd ? { cwd: runCwd } : {}),
+      };
+      assertOpenClawChatSendPayloadWithinLimit(normalizedSessionId, chatSendParams);
+      this.rememberSessionKey(normalizedSessionId, sessionKey);
+      const pending = this.registerPendingBtwRun({
+        clientRunId: normalizedRunId,
+        sessionId: normalizedSessionId,
+        sessionKey,
+        agentId,
+        question: normalizedQuestion,
+      });
+      console.log(
+        '[CoworkBtw] submitting side question.',
+        `Session ${normalizedSessionId}.`,
+        `Run ${normalizedRunId}.`,
+        `OpenClaw key ${sessionKey}.`,
+        `Question chars ${normalizedQuestion.length}.`,
+        `Active main turn ${this.activeTurns.has(normalizedSessionId) ? 'yes' : 'no'}.`,
+      );
+      const sendResult = await this.requireGatewayClient().request<Record<string, unknown>>(
+        OpenClawGatewayMethod.ChatSend,
+        chatSendParams,
+        { timeoutMs: 90_000 },
+      );
+      const returnedRunId = typeof sendResult?.runId === 'string' ? sendResult.runId.trim() : '';
+      if (returnedRunId && !this.addPendingBtwRunAlias(pending, returnedRunId)) {
+        return {
+          success: false,
+          runId: normalizedRunId,
+          error: t('coworkBtwInvalidResult'),
+        };
+      }
+      return {
+        success: true,
+        runId: normalizedRunId,
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const pending = this.pendingBtwRunBySessionId.get(normalizedSessionId);
+      if (pending?.clientRunId === normalizedRunId) {
+        this.failPendingBtwRun(pending, message, 'chat.send rejected');
+      } else if (this.isTerminalBtwRunId(normalizedRunId)) {
+        return {
+          success: true,
+          runId: normalizedRunId,
+        };
+      }
+      console.error(
+        '[CoworkBtw] failed to submit side question.',
+        `Session ${normalizedSessionId}.`,
+        `Run ${normalizedRunId}.`,
+        error,
+      );
+      return {
+        success: false,
+        runId: normalizedRunId,
+        error: message,
+      };
+    }
+  }
+
+  async abortBtw(sessionId: string, runId: string): Promise<CoworkBtwAbortResponse> {
+    const normalizedSessionId = sessionId.trim();
+    const normalizedRunId = runId.trim();
+    if (
+      !normalizedSessionId
+      || !normalizedRunId
+      || normalizedSessionId.length > COWORK_BTW_IDENTIFIER_MAX_CHARS
+      || normalizedRunId.length > COWORK_BTW_IDENTIFIER_MAX_CHARS
+    ) {
+      return {
+        success: false,
+        aborted: false,
+        runId: normalizedRunId.slice(0, COWORK_BTW_IDENTIFIER_MAX_CHARS),
+        error: t('coworkBtwInvalidIdentifier'),
+      };
+    }
+
+    const pending = this.pendingBtwRunBySessionId.get(normalizedSessionId);
+    if (!pending || pending.clientRunId !== normalizedRunId) {
+      return {
+        success: false,
+        aborted: false,
+        runId: normalizedRunId,
+        error: t('coworkBtwNoPending'),
+      };
+    }
+    if (pending.stopRequested) {
+      // A stop RPC is already in flight. Do not claim that the gateway
+      // confirmed it; the terminal stream event will settle every renderer.
+      return {
+        success: true,
+        aborted: false,
+        runId: normalizedRunId,
+      };
+    }
+
+    const client = this.gatewayClient;
+    if (!client) {
+      return {
+        success: false,
+        aborted: false,
+        runId: normalizedRunId,
+        error: t('coworkBtwStopFailed'),
+      };
+    }
+
+    pending.stopRequested = true;
+    console.log(
+      '[CoworkBtw] stopping side question.',
+      `Session ${normalizedSessionId}.`,
+      `Run ${normalizedRunId}.`,
+    );
+    try {
+      const gatewayRunIds = Array.from(pending.gatewayRunIds).reverse();
+      let aborted = false;
+      for (const gatewayRunId of gatewayRunIds) {
+        const result = await client.request<{
+          aborted?: boolean;
+          runIds?: unknown;
+        }>(
+          OpenClawGatewayMethod.ChatAbort,
+          {
+            sessionKey: pending.sessionKey,
+            runId: gatewayRunId,
+          },
+          { timeoutMs: 10_000 },
+        );
+        const abortedRunIds = Array.isArray(result?.runIds)
+          ? result.runIds.filter((value): value is string => typeof value === 'string')
+          : [];
+        if (
+          result?.aborted === true
+          && abortedRunIds.some(abortedRunId => pending.gatewayRunIds.has(abortedRunId))
+        ) {
+          aborted = true;
+          break;
+        }
+      }
+
+      if (this.pendingBtwRunBySessionId.get(normalizedSessionId) !== pending) {
+        return {
+          success: true,
+          aborted,
+          runId: normalizedRunId,
+        };
+      }
+      if (!aborted) {
+        pending.stopRequested = false;
+        console.warn(
+          '[CoworkBtw] gateway did not confirm side-question stop.',
+          `Session ${normalizedSessionId}.`,
+          `Run ${normalizedRunId}.`,
+        );
+        return {
+          success: false,
+          aborted: false,
+          runId: normalizedRunId,
+          error: t('coworkBtwStopFailed'),
+        };
+      }
+
+      this.stopPendingBtwRun(pending, 'user requested stop');
+      return {
+        success: true,
+        aborted: true,
+        runId: normalizedRunId,
+      };
+    } catch (error) {
+      if (this.pendingBtwRunBySessionId.get(normalizedSessionId) === pending) {
+        pending.stopRequested = false;
+      }
+      console.error(
+        '[CoworkBtw] failed to stop side question.',
+        `Session ${normalizedSessionId}.`,
+        `Run ${normalizedRunId}.`,
+        error,
+      );
+      return {
+        success: false,
+        aborted: false,
+        runId: normalizedRunId,
+        error: t('coworkBtwStopFailed'),
+      };
+    }
+  }
+
+  async submitSteer(
+    sessionId: string,
+    text: string,
+    clientSteerId: string,
+  ): Promise<CoworkSteerResponse> {
+    const trimmedText = stripNullChars(text).trim();
+    if (!trimmedText) {
+      return {
+        success: false,
+        status: CoworkSteerStatus.Rejected,
+        clientSteerId,
+        reason: CoworkSteerRejectReason.EmptyInput,
+        error: 'Steer input is required.',
+      };
+    }
+
+    const turn = this.activeTurns.get(sessionId);
+    if (!turn) {
+      return {
+        success: false,
+        status: CoworkSteerStatus.Rejected,
+        clientSteerId,
+        reason: CoworkSteerRejectReason.NoActiveTurn,
+        error: 'There is no active session turn to steer.',
+      };
+    }
+
+    if (turn.contextMaintenanceToolCallIds.size > 0) {
+      return {
+        success: false,
+        status: CoworkSteerStatus.Rejected,
+        clientSteerId,
+        reason: CoworkSteerRejectReason.ContextMaintenance,
+        error: 'The active turn is organizing context and cannot accept steer input yet.',
+      };
+    }
+
+    try {
+      const client = this.requireGatewayClient();
+      const result = await client.request<OpenClawChatSendSteerResult>(
+        OpenClawGatewayMethod.ChatSend,
+        {
+          sessionKey: turn.sessionKey,
+          message: trimmedText,
+          queueMode: OpenClawChatQueueMode.Steer,
+          deliver: false,
+          idempotencyKey: clientSteerId,
+        },
+        { timeoutMs: OpenClawRuntimeAdapter.SESSION_PATCH_TIMEOUT_MS },
+      );
+      if (result?.runId) {
+        console.debug(
+          '[OpenClawRuntime] steer accepted by native chat queue.',
+          `Session ${sessionId}.`,
+          `Client steer ${clientSteerId}.`,
+          `OpenClaw key ${turn.sessionKey}.`,
+        );
+        return {
+          success: true,
+          status: CoworkSteerStatus.Accepted,
+          clientSteerId,
+        };
+      }
+
+      console.warn(
+        '[OpenClawRuntime] native chat queue returned an invalid steer acknowledgement.',
+        `Session ${sessionId}.`,
+        `Client steer ${clientSteerId}.`,
+        `Status ${result?.status ?? 'unknown'}.`,
+      );
+      return {
+        success: false,
+        status: CoworkSteerStatus.Rejected,
+        clientSteerId,
+        reason: CoworkSteerRejectReason.RuntimeRejected,
+        error: 'OpenClaw returned an invalid steer acknowledgement.',
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const reason = /unknown method|not found|no handler/i.test(message)
+        ? CoworkSteerRejectReason.RuntimeUnsupported
+        : CoworkSteerRejectReason.RuntimeRejected;
+      console.warn(
+        '[OpenClawRuntime] steer request failed.',
+        `Session ${sessionId}.`,
+        `Client steer ${clientSteerId}.`,
+        `Reason ${reason}.`,
+        error,
+      );
+      return {
+        success: false,
+        status: CoworkSteerStatus.Rejected,
+        clientSteerId,
+        reason,
+        error: reason === CoworkSteerRejectReason.RuntimeUnsupported
+          ? 'The current OpenClaw runtime does not support native same-turn steering.'
+          : message,
+      };
+    }
+  }
+
+  async runGoalCommand(sessionId: string, command: string): Promise<CoworkGoal | null> {
+    const parsed = parseOpenClawGoalCommand(command);
+    if (!parsed) {
+      throw new Error('Invalid goal command.');
+    }
+
+    const session = this.store.getSession(sessionId);
+    if (!session) {
+      throw new Error(`Session ${sessionId} not found`);
+    }
+    const sessionKey = this.resolveInteractiveSessionKey(sessionId);
+    if (!sessionKey) {
+      throw new Error(`Session ${sessionId} has no OpenClaw session key.`);
+    }
+    this.rememberSessionKey(sessionId, sessionKey);
+
+    console.debug(
+      '[OpenClawRuntime] running goal command.',
+      `Session ${sessionId}.`,
+      `OpenClaw key ${sessionKey}.`,
+      `Action ${parsed.action}.`,
+      `Active ${this.activeTurns.has(sessionId) ? 'yes' : 'no'}.`,
+    );
+    await this.ensureGatewayClientReady();
+    const client = this.requireGatewayClient();
+    const response = await client.request<{ ok?: boolean; goal?: unknown }>('sessions.goal', {
+      key: sessionKey,
+      action: parsed.action,
+      text: parsed.text,
+    }, { timeoutMs: OpenClawRuntimeAdapter.SESSION_PATCH_TIMEOUT_MS });
+    const goal = normalizeCoworkGoal(response?.goal);
+    this.emitGoalUpdateIfChanged(sessionId, goal);
+    this.addGoalSettingUserMessageFromCommand(sessionId, parsed);
+
+    const shouldContinueForGoalAction =
+      parsed.action === 'start'
+      || parsed.action === 'create'
+      || parsed.action === 'set'
+      || parsed.action === 'resume';
+    if (!shouldContinueForGoalAction) {
+      this.pendingGoalContinuations.delete(sessionId);
+    }
+    if (shouldContinueForGoalAction) {
+      const continuationPrompt = parsed.action === 'resume'
+        ? formatGoalResumeContinuationPrompt(parsed.text)
+        : formatGoalContinuationPrompt(goal?.objective || parsed.text);
+      if (continuationPrompt.trim()) {
+        const pendingContinuation: PendingGoalContinuation = {
+          action: parsed.action,
+          prompt: continuationPrompt,
+          skipInitialUserMessage: GOAL_BOOTSTRAP_ACTIONS.has(parsed.action),
+          systemPrompt: session.systemPrompt,
+        };
+        if (this.activeTurns.has(sessionId)) {
+          this.pendingGoalContinuations.set(sessionId, pendingContinuation);
+          console.debug(
+            '[OpenClawRuntime] queued goal continuation until active turn completes.',
+            `Session ${sessionId}.`,
+            `Action ${parsed.action}.`,
+          );
+          return goal;
+        }
+        console.debug(
+          '[OpenClawRuntime] continuing after goal command.',
+          `Session ${sessionId}.`,
+          `Action ${parsed.action}.`,
+        );
+        void this.continueSession(sessionId, pendingContinuation.prompt, {
+          skipInitialUserMessage: pendingContinuation.skipInitialUserMessage,
+          systemPrompt: pendingContinuation.systemPrompt,
+        })
+          .catch((error) => {
+            const message = error instanceof Error ? error.message : String(error);
+            console.error('[OpenClawRuntime] failed to continue after goal command:', error);
+            this.store.updateSession(sessionId, { status: 'error' });
+            this.emit('error', sessionId, message);
+          });
+      }
+    }
+    return goal;
+  }
+
+  async patchSession(sessionId: string, patch: OpenClawSessionPatch): Promise<CoworkSessionPatchResult> {
+    const session = this.store.getSession(sessionId);
+    if (!session) {
+      throw new Error(`Session ${sessionId} not found`);
+    }
+
+    const targetSessionKey = this.resolveInteractiveSessionKey(sessionId, {
+      requirePersistedChannelKey: true,
+    });
+    if (!targetSessionKey) {
+      throw new Error(`Session ${sessionId} has no OpenClaw session key.`);
+    }
+    this.rememberSessionKey(sessionId, targetSessionKey);
+    await this.ensureGatewayClientReady();
+
+    const normalizedPatch: OpenClawSessionPatch = {
+      ...patch,
+      ...(patch.model !== undefined
+        ? { model: patch.model ? this.normalizeModelRef(patch.model) : patch.model }
+        : {}),
+    };
+    const patchedThinkingLevel = normalizedPatch.thinkingLevel !== undefined
+      ? normalizedPatch.thinkingLevel ?? ''
+      : undefined;
+    const thinkingModelRef = normalizedPatch.model !== undefined
+      ? (normalizedPatch.model || this.resolveAgentDefaultModelRef(session))
+      : (session.modelOverride
+          ? this.normalizeModelRef(session.modelOverride)
+          : this.resolveAgentDefaultModelRef(session));
+    const gatewayPatch: OpenClawSessionPatch = {
+      ...normalizedPatch,
+      ...(typeof normalizedPatch.thinkingLevel === 'string' && normalizedPatch.thinkingLevel
+        ? {
+            thinkingLevel: resolveOpenClawThinkingLevelForModel(
+              thinkingModelRef,
+              normalizedPatch.thinkingLevel,
+            ),
+          }
+        : {}),
+    };
+
+    const sendPatch = async (): Promise<OpenClawSessionPatchGatewayResult | undefined> => {
+      try {
+        const response = await this.requestSessionPatchWithProfile({
+          sessionId,
+          sessionKey: targetSessionKey,
+          patch: gatewayPatch,
+          source: 'patchSession',
+          reason: 'user-requested session patch',
+          timeoutMs: OpenClawRuntimeAdapter.SESSION_PATCH_TIMEOUT_MS,
+        });
+        this.markGatewayRpcSuccess();
+        return response;
+      } catch (error) {
+        this.recordGatewayRpcFailure('sessions.patch', error);
+        throw error;
+      }
+    };
+
+    if (normalizedPatch.model !== undefined) {
+      let response: OpenClawSessionPatchGatewayResult | undefined;
+      await this.enqueueSessionModelPatch(sessionId, async () => {
+        response = await sendPatch();
+      });
+      const modelOverride = extractModelOverrideFromPatchResult(
+        response,
+        typeof normalizedPatch.model === 'string' ? normalizedPatch.model : null,
+      );
+      if (typeof modelOverride === 'string' && modelOverride) {
+        this.rememberSessionModelPatch(
+          sessionId,
+          targetSessionKey,
+          modelOverride,
+          SessionModelPatchSource.SessionOverride,
+        );
+      } else {
+        this.sessionModelPatchStateBySession.delete(sessionId);
+      }
+      return {
+        modelOverride: modelOverride ?? '',
+        ...(patchedThinkingLevel !== undefined ? { thinkingLevel: patchedThinkingLevel } : {}),
+      };
+    }
+
+    await sendPatch();
+    return patchedThinkingLevel !== undefined
+      ? { thinkingLevel: patchedThinkingLevel }
+      : {};
+  }
+
+  stopSession(sessionId: string): void {
+    this.configRestartImWorkloads.forgetSession(sessionId);
+    const turn = this.activeTurns.get(sessionId);
+    if (turn) {
+      turn.stopRequested = true;
+      this.manuallyStoppedSessions.add(sessionId);
+      this.finalizeStoppedStreamingMessages(sessionId, turn);
+      const client = this.gatewayClient;
+      if (client) {
+        console.log(`[OpenClawRuntime] user requested stop, aborting gateway run ${turn.runId}.`);
+        this.abortGatewayChatRunWithFallback(client, turn);
+      }
+    } else {
+      // 这里刻意**不**按 sessionKey 补一次 chat.abort。两种「没有活跃 turn」要分开：
+      //   a. 本轮是我们自己刚发起的、还没走到 chat.send（continueSession 在模型补丁
+      //      等待里被停掉）—— runTurn 的启动检查点会收拾它，引擎侧根本没有 run 可停，
+      //      多发一次 abort 只是噪音（openclawRuntimeAdapter.test.ts 里那两条
+      //      「stopped before active turn creation」正是钉这个的）；
+      //   b. 本轮本地已结算、引擎却还在跑（引擎报错后会在同一个 sessionKey 上自己
+      //      重试：自动压缩 → 续跑）—— 这个**必须**停，但本地看不出区别，所以交给
+      //      明确的调用方走 stopSessionForScheduledTaskHandoff。
+      console.log(
+        '[OpenClawRuntime] received stop before a gateway run became active.',
+        `Session ${sessionId}.`,
+      );
+    }
+
+    // Record the stop timestamp so that late-arriving gateway events
+    // (e.g. from POPO/Telegram channels) don't re-create the ActiveTurn.
+    this.stoppedSessions.set(sessionId, Date.now());
+
+    // The activity timeline only stops its spinner/timer on a terminal stage.
+    // Without this, a stop mid-stream (Thinking/Generating) leaves the renderer's
+    // RuntimeActivityTimeline "thinking" forever with a ticking clock.
+    this.emitActivity(sessionId, CoworkActivityStage.Completed, turn?.runId);
+
+    this.cleanupSessionTurn(sessionId);
+    this.approvalController.clearBySession(sessionId);
+    this.store.updateSession(sessionId, { status: 'idle' });
+    this.emitSessionStatus(sessionId, 'idle');
+    this.emit('sessionStopped', sessionId);
+    this.resolveTurn(sessionId);
+  }
+
+  /**
+   * 交接换绑专用：把源会话在引擎侧的一切运行停掉，并让它彻底闭嘴。
+   *
+   * 为什么不能直接用 stopSession：换绑（超限卡片「新建对话」）要停的那一轮，**本地早已
+   * 不是活跃 turn** —— 引擎报错的那一刻（reasoning-only retries exhausted /
+   * stopReason=length）本地就把它结算成 error 了，而引擎随后会在**同一个 sessionKey**
+   * 上自己重试：先自动压缩、再续跑，几十秒后把结果又落回这个会话。
+   *
+   * 2026-10-15 会话 da69d32e（job 7a8de524）现场，用户报「说了新建继续执行，结果老的
+   * 也执行了一次」：
+   *   10:38:37  本地收到 error，同一秒引擎在 main lane 上排了自动重试轮
+   *   10:39:04  用户点「新建对话」，三层换绑全部完成
+   *   10:39:09  那个自动重试轮才刚创建 turn（c64fd611）
+   *   10:39:17  重试轮的结果落回源会话
+   * 换绑改的是「以后往哪写」，拦不住一个**已经启动**的 run —— 引擎的 run 在创建时就把
+   * sessionKey 绑死了。所以这里按 sessionKey 直接 chat.abort（session 级，
+   * preserveSideRuns 保住 btw 侧轮），不依赖 turn 是否存在。
+   *
+   * 收尾还要**补记** manuallyStoppedSessions：desktop session（lobsterai:*）靠它被永久
+   * 挡在 ensureActiveTurn 之外，late event 不会再把这个会话拉活 —— 这正是用户要的
+   * 「老的不执行」。用户以后自己在这个会话里发消息仍能恢复（runTurn 开头会清这个标记）。
+   * stopSession 只在「有活跃 turn」时记它，而交接这条路上通常已经没有 turn，所以补一次。
+   */
+  stopSessionForScheduledTaskHandoff(sessionId: string): void {
+    const session = this.store.getSession(sessionId);
+    const sessionKey = session ? this.toSessionKey(sessionId, session.agentId) : null;
+    const hadActiveTurn = this.activeTurns.has(sessionId);
+    const client = this.gatewayClient;
+
+    // 有活跃 turn 时 stopSession 自己会按 runId 停（并带 session 级 fallback）；
+    // 没有时它按上面那条注释刻意什么都不发，所以这一次由这里补。
+    this.stopSession(sessionId);
+
+    if (!hadActiveTurn && client && sessionKey) {
+      console.log(
+        '[OpenClawRuntime] scheduled-task handoff: aborting gateway runs by session key '
+        + `${sessionKey} (no active turn).`,
+      );
+      void Promise.resolve()
+        .then(() => client.request('chat.abort', { sessionKey, preserveSideRuns: true }))
+        .catch((error) => {
+          console.warn(
+            '[OpenClawRuntime] scheduled-task handoff: failed to abort gateway runs:',
+            error,
+          );
+        });
+    }
+
+    this.manuallyStoppedSessions.add(sessionId);
+  }
+
+  /**
+   * chat.abort with a runId can silently miss (runId already deregistered,
+   * frozen during finalization, or an engine-side retry adopted a fresh runId).
+   * The renderer has already shown "stopped" at that point, so a missed abort
+   * leaves the engine running with no UI feedback. Fall back to a session-scoped
+   * abort (preserveSideRuns keeps btw side turns on their own stop button).
+   */
+  private abortGatewayChatRunWithFallback(client: GatewayClientLike, turn: ActiveTurn): void {
+    void (async () => {
+      try {
+        const result = await client.request<{ aborted?: boolean }>('chat.abort', {
+          sessionKey: turn.sessionKey,
+          runId: turn.runId,
+        });
+        if (result?.aborted) {
+          return;
+        }
+        console.warn(
+          `[OpenClawRuntime] run-scoped chat.abort missed run ${turn.runId}; `
+          + 'falling back to a session-scoped abort for session key '
+          + `${turn.sessionKey}.`,
+        );
+        const fallback = await client.request<{ aborted?: boolean }>('chat.abort', {
+          sessionKey: turn.sessionKey,
+          preserveSideRuns: true,
+        });
+        console.log(
+          '[OpenClawRuntime] session-scoped stop fallback completed; '
+          + `aborted=${fallback?.aborted ? 'yes' : 'no'}.`,
+        );
+      } catch (error) {
+        console.warn('[OpenClawRuntime] Failed to abort chat run:', error);
+      }
+    })();
+  }
+
+  private cancelTurnStartupIfStopped(sessionId: string, checkpoint: string): boolean {
+    if (!this.stoppedSessions.has(sessionId)) {
+      return false;
+    }
+    console.log(
+      '[OpenClawRuntime] cancelled turn startup after user stop.',
+      `Session ${sessionId}.`,
+      `Checkpoint ${checkpoint}.`,
+    );
+    this.cleanupSessionTurn(sessionId);
+    this.stoppedSessions.delete(sessionId);
+    this.manuallyStoppedSessions.delete(sessionId);
+    this.store.updateSession(sessionId, { status: 'idle' });
+    this.emitSessionStatus(sessionId, 'idle');
+    this.resolveTurn(sessionId);
+    return true;
+  }
+
+  stopAllSessions(): void {
+    const activeSessionIds = Array.from(this.activeTurns.keys());
+    activeSessionIds.forEach((sessionId) => {
+      this.stopSession(sessionId);
+    });
+  }
+
+  async respondToPermission(requestId: string, result: PermissionResult): Promise<void> {
+    const nativeQuestion = this.pendingNativeQuestions.get(requestId);
+    if (nativeQuestion) {
+      await this.resolveNativeQuestion(nativeQuestion, result);
+      return;
+    }
+    this.approvalController.respondToPermission(requestId, result);
+  }
+
+  isSessionActive(sessionId: string): boolean {
+    return this.activeTurns.has(sessionId);
+  }
+
+  hasActiveSessions(): boolean {
+    return this.activeTurns.size > 0;
+  }
+
+  /**
+   * Read-only workload evidence for the automatic config-restart gate. IM runs
+   * are added on top of the existing ActiveTurn signal because a native IM run
+   * does not register one (it is announced by `sessions.changed` only), which
+   * previously let a restart interrupt a live WeChat/DingTalk turn.
+   */
+  getConfigRestartWorkloadSnapshot() {
+    const im = this.configRestartImWorkloads.snapshot(this.getChannelLifecycleRunTtlMs());
+    const activeTurns = this.activeTurns.size;
+    const connected = this.gatewayClient !== null;
+    const state = activeTurns > 0 || im.activeSessions > 0 ? ConfigWorkloadState.Busy
+      : !connected ? ConfigWorkloadState.Unknown : im.state;
+    return {
+      state,
+      activeTurns,
+      im,
+      connected,
+      connectionGeneration: this.gatewayClientGeneration,
+      tickAgeMs: this.lastTickTimestamp > 0 ? Math.max(0, Date.now() - this.lastTickTimestamp) : null,
+    };
+  }
+
+  getSessionConfirmationMode(sessionId: string): 'modal' | 'text' | null {
+    return this.confirmationModeBySession.get(sessionId) ?? null;
+  }
+
+  private async enqueueSessionModelPatch(sessionId: string, task: () => Promise<void>): Promise<void> {
+    const previous = this.sessionModelPatchQueue.get(sessionId) ?? Promise.resolve();
+    const next = previous.catch((): void => undefined).then(task);
+    this.sessionModelPatchQueue.set(sessionId, next);
+
+    try {
+      await next;
+    } finally {
+      if (this.sessionModelPatchQueue.get(sessionId) === next) {
+        this.sessionModelPatchQueue.delete(sessionId);
+      }
+    }
+  }
+
+  private async ensureSessionModelForTurn(options: {
+    sessionId: string;
+    sessionKey: string;
+    model: string;
+    thinkingLevel?: string;
+    source: SessionModelPatchSource;
+  }): Promise<void> {
+    const { sessionId, sessionKey, model, thinkingLevel, source } = options;
+    if (!model) {
+      this.sessionModelPatchStateBySession.delete(sessionId);
+      return;
+    }
+
+    const confirmedState = this.getConfirmedSessionModelPatch(sessionId, sessionKey, model, source, thinkingLevel);
+    if (source === SessionModelPatchSource.AgentModel && confirmedState) {
+      console.debug(
+        '[OpenClawRuntime] skipped sessions.patch before chat.send because the agent model is already confirmed.',
+        `Session ${sessionId}.`,
+        `OpenClaw key ${sessionKey}.`,
+        `Model ${model}.`,
+      );
+      return;
+    }
+    if (confirmedState && this.isGatewayRpcDegraded()) {
+      console.warn(
+        '[OpenClawRuntime] skipped redundant sessions.patch before chat.send because gateway session RPCs are degraded.',
+        `Session ${sessionId}.`,
+        `OpenClaw key ${sessionKey}.`,
+        `Model ${model}.`,
+        `Source ${source}.`,
+      );
+      return;
+    }
+
+    try {
+      await this.enqueueSessionModelPatch(sessionId, async () => {
+        const currentConfirmedState = this.getConfirmedSessionModelPatch(sessionId, sessionKey, model, source, thinkingLevel);
+        if (source === SessionModelPatchSource.AgentModel && currentConfirmedState) {
+          console.debug(
+            '[OpenClawRuntime] skipped queued sessions.patch before chat.send because the agent model is already confirmed.',
+            `Session ${sessionId}.`,
+            `OpenClaw key ${sessionKey}.`,
+            `Model ${model}.`,
+          );
+          return;
+        }
+        if (currentConfirmedState && this.isGatewayRpcDegraded()) {
+          console.warn(
+            '[OpenClawRuntime] skipped queued redundant sessions.patch before chat.send because gateway session RPCs are degraded.',
+            `Session ${sessionId}.`,
+            `OpenClaw key ${sessionKey}.`,
+            `Model ${model}.`,
+            `Source ${source}.`,
+          );
+          return;
+        }
+
+        const openClawThinkingLevel = thinkingLevel
+          ? resolveOpenClawThinkingLevelForModel(model, thinkingLevel)
+          : undefined;
+        await this.requestSessionPatchWithProfile({
+          sessionId,
+          sessionKey,
+          patch: {
+            model,
+            ...(openClawThinkingLevel ? { thinkingLevel: openClawThinkingLevel } : {}),
+            ...(isManagedSessionKey(sessionKey)
+              ? { reasoningLevel: OpenClawSessionReasoningLevel.Stream }
+              : {}),
+          },
+          source,
+          reason: 'model sync before chat.send',
+          timeoutMs: OpenClawRuntimeAdapter.SESSION_PATCH_SEND_TIMEOUT_MS,
+        });
+        this.markGatewayRpcSuccess();
+        this.rememberSessionModelPatch(sessionId, sessionKey, model, source, openClawThinkingLevel || undefined);
+      });
+    } catch (error) {
+      this.recordGatewayRpcFailure('sessions.patch', error);
+      console.warn('[OpenClawRuntime] failed to patch the session model before chat.send:', error);
+      const confirmedAfterFailure = this.getConfirmedSessionModelPatch(sessionId, sessionKey, model, source);
+      if (confirmedAfterFailure && this.isGatewayRequestTimeout(error, 'sessions.patch')) {
+        console.warn(`[OpenClawRuntime] continuing chat.send for session ${sessionId} after a redundant session model patch timed out.`);
+        return;
+      }
+      this.sessionModelPatchStateBySession.delete(sessionId);
+      if (source === SessionModelPatchSource.SessionOverride) {
+        throw error;
+      }
+    }
+  }
+
+  private async assertTranscriptSafeForRun(options: {
+    sessionId: string;
+    sessionKey: string;
+    agentId: string;
+  }): Promise<void> {
+    if (typeof this.engineManager.getStateDir !== 'function') {
+      console.debug(
+        '[OpenClawRuntime] skipped transcript safety inspection because the engine state directory is unavailable.',
+        `Session ${options.sessionId}.`,
+      );
+      return;
+    }
+
+    const inspection = await inspectOpenClawTranscriptSafety({
+      stateDir: this.engineManager.getStateDir(),
+      agentId: options.agentId,
+      sessionKey: options.sessionKey,
+    });
+
+    if (inspection.status === OpenClawTranscriptSafetyStatus.Unknown) {
+      console.debug(
+        '[OpenClawRuntime] transcript safety inspection was inconclusive.',
+        `Session ${options.sessionId}.`,
+        `OpenClaw key ${options.sessionKey}.`,
+        `Reason ${inspection.reason ?? 'unknown'}.`,
+      );
+      return;
+    }
+
+    if (inspection.status === OpenClawTranscriptSafetyStatus.CompactionRequired) {
+      console.log(
+        '[OpenClawRuntime] active transcript reached the managed compaction threshold.',
+        `Session ${options.sessionId}.`,
+        `OpenClaw key ${options.sessionKey}.`,
+        `Transcript bytes ${inspection.transcriptBytes ?? 'unknown'}.`,
+      );
+      return;
+    }
+
+    if (inspection.status === OpenClawTranscriptSafetyStatus.Blocked) {
+      console.warn(
+        '[OpenClawRuntime] blocked a run before gateway transcript loading because the active transcript is oversized.',
+        `Session ${options.sessionId}.`,
+        `OpenClaw key ${options.sessionKey}.`,
+        `Transcript bytes ${inspection.transcriptBytes ?? 'unknown'}.`,
+      );
+      throw buildOpenClawTranscriptOversizedError(inspection);
+    }
+  }
+
+  private async runTurn(
+    sessionId: string,
+    prompt: string,
+    options: RunTurnOptions,
+  ): Promise<void> {
+    if (
+      !prompt.trim()
+      && (!options.imageAttachments || options.imageAttachments.length === 0)
+      && !options.browserAnnotations?.length
+    ) {
+      throw new Error('Prompt is required.');
+    }
+    const imageAttachmentValidation = validateRuntimeImageAttachments(options.imageAttachments);
+    if (imageAttachmentValidation.ok === false) {
+      throw new Error(imageAttachmentValidation.error);
+    }
+    // 配置同步收敛闸（0926）：引擎处理 config reload 时会换代 prepared model
+    // runtime owner，起跑前若不把在飞的配置同步等落地，turn 会在 chat.send 之后被
+    // supersede 抛错（详见 src/main/libs/configSyncGate.ts 文件头）。超时则照常起跑。
+    // 位置要求：必须排在 activeTurns.set() 之前——等待中的 turn 才算不得「活跃」，
+    // 否则任何等 turn 空闲的投递侧逻辑都会跟它互相等死。
+    if (hasInFlightConfigSync()) {
+      const configSyncWaitStartedAtMs = Date.now();
+      const configSyncSettled = await waitForConfigSyncSettled();
+      console.log(
+        '[OpenClawRuntime] waited for in-flight config sync before turn start.',
+        `Session ${sessionId}.`,
+        `Waited ${Date.now() - configSyncWaitStartedAtMs}ms.`,
+        `Settled ${configSyncSettled}.`,
+      );
+    }
+    const firstResponseTiming: FirstResponseTiming = { turnStartedAtMs: Date.now() };
+    markCoworkTurnStart(sessionId);
+    // 从这一刻起就算「用户正在这个会话上跑一轮」，尽管 activeTurns 要到 prompt
+    // 构建与 gateway 预热之后才登记。渠道轮询的 cron 分支靠这个时间戳，才不会
+    // 把启动中的用户轮判成「cron run 丢了终态」。见 syncChannelSessionRunStatus。
+    this.userTurnStartedAtMs.set(sessionId, firstResponseTiming.turnStartedAtMs);
+    console.log(
+      '[OpenClawRuntimeTiming] turn started.',
+      `Session ${sessionId}.`,
+      `Prompt length ${prompt.length}.`,
+      `Image attachments ${options.imageAttachments?.length ?? 0}.`,
+    );
+    // Clear stop cooldown when user explicitly starts/continues a session
+    this.stoppedSessions.delete(sessionId);
+    this.manuallyStoppedSessions.delete(sessionId);
+    if (this.activeTurns.has(sessionId)) {
+      throw new Error(`Session ${sessionId} is still running.`);
+    }
+
+    const session = this.store.getSession(sessionId);
+    if (!session) {
+      throw new Error(`Session ${sessionId} not found`);
+    }
+
+    const confirmationMode = options.confirmationMode
+      ?? this.confirmationModeBySession.get(sessionId)
+      ?? 'modal';
+    this.confirmationModeBySession.set(sessionId, confirmationMode);
+
+    // City-clarification gate — LAST LINE OF DEFENSE (2026-09-14 night).
+    //
+    // The IPC handlers in main.ts already gate city-less weather asks, but a
+    // 20:39 live session proved a "明天啥天气" start turn can still reach this
+    // adapter (root cause of the IPC-level miss still being diagnosed — see
+    // the gate-condition diagnostic log there). Whatever slips through must
+    // not reach the engine: two models burned 17-50 tool calls defaulting to
+    // Shanghai on exactly this shape today. Gated only when the caller opts
+    // in (options.clarifyGate): IM/native-channel turns have no clarify-reply
+    // → city-answer composition loop, so they keep the engine path.
+    if (options.clarifyGate && isCityClarifyGateEnabled()) {
+      const gateText = prompt.includes(DIRECT_REPLAY_PROMPT_MARKER)
+        ? prompt.slice(0, prompt.indexOf(DIRECT_REPLAY_PROMPT_MARKER)).trim()
+        : prompt;
+      if (isWeatherQueryWithoutCity(gateText)) {
+        console.warn(
+          '[OpenClawRuntime] clarify gate (adapter level) intercepted a city-less weather ask '
+          + `for session ${sessionId}; the IPC-level gate missed it. Replying locally.`,
+        );
+        pendingCityClarifications.set(sessionId, gateText);
+        if (!options.skipInitialUserMessage) {
+          const gatedUserMessage = this.store.addMessage(sessionId, {
+            type: 'user',
+            content: prompt,
+          });
+          this.emit('message', sessionId, gatedUserMessage);
+        }
+        const clarifyMessage = this.store.addMessage(sessionId, {
+          type: 'assistant',
+          content: CITY_CLARIFY_REPLY,
+          // Structured fingerprint for history-based recovery (see
+          // isClarifyReplyMessage) — wording-independent.
+          metadata: { clarifyGateReply: true },
+        });
+        // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
+        // 这里 turn 还没注册，只能看 options。
+        if (options.isPrewarmTurn !== true) {
+          this.store.updateSession(sessionId, { status: 'completed' });
+          this.emit('message', sessionId, clarifyMessage);
+          this.emit('sessionStatus', sessionId, 'completed');
+        }
+        return;
+      }
+    }
+
+    if (!options.skipInitialUserMessage) {
+      const messageSkillIds = options.messageSkillIds ?? options.skillIds;
+      const imageAttachmentPreviews = buildCoworkImageAttachmentPreviews(options.imageAttachments);
+      const goalSettingMetadata = buildGoalSettingMessageMetadata(prompt);
+      const metadata = (
+        messageSkillIds?.length
+        || options.skillPlacements?.length
+        || options.kitIds?.length
+        || imageAttachmentPreviews?.length
+        || options.selectedTextSnippets?.length
+        || options.browserAnnotations?.length
+        || goalSettingMetadata
+      )
+        ? {
+          ...goalSettingMetadata,
+          ...(messageSkillIds?.length ? { skillIds: messageSkillIds } : {}),
+          ...(options.skillPlacements?.length ? { skillPlacements: options.skillPlacements } : {}),
+          ...(options.kitIds?.length ? {
+            kitIds: options.kitIds,
+            ...(options.kitReferences?.length ? { kitReferences: options.kitReferences } : {}),
+            ...(options.resolvedKitCapabilities ? { resolvedKitCapabilities: options.resolvedKitCapabilities } : {}),
+          } : {}),
+          ...(imageAttachmentPreviews?.length ? { imageAttachmentPreviews } : {}),
+          ...(options.selectedTextSnippets?.length ? { selectedTextSnippets: options.selectedTextSnippets } : {}),
+          ...(options.browserAnnotations?.length ? { browserAnnotations: options.browserAnnotations } : {}),
+        }
+        : undefined;
+      if (options.selectedTextSnippets?.length) {
+        console.log(
+          `[OpenClawRuntime] persisted ${options.selectedTextSnippets.length} selected text excerpts in `
+          + `local metadata for session ${sessionId}`,
+        );
+      }
+      const userMessage = this.store.addMessage(sessionId, {
+        type: 'user',
+        content: prompt,
+        metadata,
+      });
+      this.refreshContinuityCapsule(sessionId, ContinuityCapsuleSource.UserMessage, {
+        sourceMessageId: userMessage.id,
+      });
+      this.emit('message', sessionId, userMessage);
+    }
+
+    const agentId = options.agentId || session.agentId || 'main';
+    // Loaded before the classify block below — the skill-context hint
+    // (2026-09-17 leader decision: judged, not forced) needs agent.skillIds
+    // and the agent's display name, and the model block further down reuses
+    // the same lookup.
+    const agent = this.store.getAgent(agentId);
+    const persistedSessionKey = session.claudeSessionId?.trim() || '';
+    const sessionKey = persistedSessionKey || this.toSessionKey(sessionId, agentId);
+    this.rememberSessionKey(sessionId, sessionKey);
+    const parsedGoalBootstrapCommand = parseOpenClawGoalCommand(prompt);
+    const goalBootstrapCommand = shouldBootstrapGoalFromPrompt(parsedGoalBootstrapCommand)
+      ? parsedGoalBootstrapCommand
+      : null;
+    let effectivePrompt = prompt;
+
+    try {
+      await this.assertTranscriptSafeForRun({ sessionId, sessionKey, agentId });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。ping
+      // 的准备阶段失败也不能把用户的会话标红 —— 用户根本没发过东西。
+      // turn 这时候还没注册，只能看 options。
+      if (options.isPrewarmTurn !== true) {
+        this.store.updateSession(sessionId, { status: 'error' });
+        this.emit('error', sessionId, message);
+      }
+      throw error;
+    }
+
+    // 预热 ping 轮对 store / renderer 零可见（契约见 isPrewarmTurnActive）：这一轮
+    // 是 app 在引擎 ready 后自己发的隐藏 ping，用户根本没碰过这个会话，却会把它
+    // 标成 running —— 左侧列表冒出绿点、updated_at 被刷成「刚刚」，看起来就像
+    // "另一个对话自己执行了"（2026-09-24 反馈）。此处 turn 尚未注册（注册在下面
+    // 的 turn-slot guard 之后），所以只能看 options。
+    if (options.isPrewarmTurn !== true) {
+      this.store.updateSession(sessionId, { status: 'running' });
+      this.emitSessionStatus(sessionId, 'running');
+    }
+    setCoworkProxySessionId(sessionId);
+
+    // ── 技能路由前置段（Phase 1 · 2026-09-23 意图分类器改造）────────────────
+    // 这一段原先在 model sync / goal bootstrap 之后，现整体前移到 gateway
+    // warm-up 之前。两个目的：
+    //   1. `automaticSkillRoutingAllowed` 只在这里算一次 —— 原先前置门与终门
+    //      各算一遍，两处判据一旦漂移就会出现「门开了却没路由」的暗坑；
+    //   2. 技能 shortlist/route 与下面的分类器 race **并发**（而不是串行叠加
+    //      5s），分类器超时回 null 时技能候选已经就绪，最坏路径不叠加。
+    // 依赖项都是纯计算：`resolveTurnSkillIds` 除 prompt 外不读会话状态，
+    // `agent` / `session.messages` 在上面都已经就绪。
+    //
+    // 与旧位置唯一的语义差异：goal bootstrap 轮（用户发 `/goal …`）此处拿到的
+    // `effectivePrompt` 还是原始 prompt，而非 bootstrap 之后的
+    // formatGoalContinuationPrompt 文本 —— 那段续跑格式化文本本就不含技能诉求，
+    // 按原始 prompt 判技能更准。bootstrap 自身的 await 仍留在原位不动：它要吃掉
+    // 「分类器与 gateway warm-up 并行」的吸收窗口。
+    //
+    // 【非 auto 模式 · 本版本不改】技能/插件属于「对话上下文」的一部分，与模型
+    // 是否 auto 无关，仍按 automaticSkillRoutingAllowed 正常执行；分类器在非 auto
+    // 下不下发技能清单、不输出 skillId（见下面分类器块的门），技能照走 two-stage。
+    // 插件侧已有 per-turn 过滤（`pluginFilter`，2026-10-04 落地），但**只由分类器
+    // 驱动、且只在点名轮生效** —— 非 auto 轮不产生 pluginIds，插件工具面保持原样。
+    //
+    // ── 本次改造【还差什么没整完】（截至 2026-10-03）────────────────────────
+    // 已落地：Phase 0（intentModelRouting.ts 数据层）+ Phase 1（这一段）+
+    //   **Phase 3 的维度接线**（2026-10-01 用户拍板「完整生效」）：classification
+    //   的 category 在下面的升档段换出榜单维度，`resolveStrongTierModel` 按维度
+    //   重排强链后再取 head —— 「按任务类型选模型」自本日起真正生效；配套的升档
+    //   方向闸 `isStrongTierUpgradeAllowed` 与台账 `dimension` 字段（两处写入点）
+    //   同批落地，无开关、默认即生效。
+    //   direct 通道（main.ts，默认关）同批做了同构接线，口径一致。
+    //   **Phase 2 技能只读**（2026-10-02）+ **Phase 4 插件只读**（2026-10-03）：
+    //   分类器一次调用同时回答「哪个档 / 哪个技能 / 哪些插件」——分类器块下发
+    //   skillIndex 与 pluginIndex，输出 skillId 与 pluginIds（两者都必须精确命中
+    //   本轮下发的 id 集合，越界一律剔除）。技能侧仍**只写日志与台账**，two-stage
+    //   照跑（观测面 = `[SkillRoute][readonly]` 日志 + 台账 skillId 字段，一致率
+    //   达标才进 Phase 3a）；插件侧已于 **2026-10-04 进写入**（见下面的 Phase 4）。
+    //   改造 1a（技能两段错开 300ms + 各段窗口 2000ms）同批。
+    // 没做的（按依赖顺序，想接着做从这里开始）：
+    //   Phase 3a · 技能直选写入：turnSkillIds = skillId ? [skillId] : []。这条写入
+    //       必须留在 automaticSkillRoutingAllowed 内，否则会打破下面的双向契约
+    //       （无技能信息 → **省略** skillFilter；显式 [] → skillFilter: []）。
+    //       还要 COWORK_SKILL_ROUTER_MODE 开关（classify 默认 / two-stage 回退，
+    //       **同一个变量同时决定「是否下发索引」与「是否走直选」**，不许两处各自判断）。
+    //       注：台账 skillId 字段已在只读期落地，且**只写引擎这一处** —— direct 通道
+    //       没有技能路由、也不下发索引，刻意不写（不是「两处写入点漂移」，别照
+    //       dimension 的同步要求去补）。
+    //   Phase 4 · 插件直选写入：**2026-10-04 已落地**（把 pluginIds 变成真实的工具
+    //       面收窄）。原先的三个卡点全部解决，解法记下来免得下次重新踩：
+    //         ① `toolsAllow` 是**整个工具面**的白名单，按插件切会连核心工具一起切掉
+    //            —— 解法不是把 pluginId 塞进 toolsAllow，而是在**引擎侧新开一个只
+    //            覆盖插件维度的字段** `pluginFilter`（chat.send schema → dispatch →
+    //            replyOptions → agent opts → attempt 工具面，只摘 getPluginToolMeta
+    //            命中、且不在名单里的工具；无插件归属的核心/bundle 工具永不参与）。
+    //         ② turnToolPolicy.ts:64-70 的纪律「分类器不得在模型发现工具之前摘工具」
+    //            —— 用户裁决（2026-10-04）**「只在点名轮次收窄」**：分类器输出空数组
+    //            时 app 侧不下发 pluginFilter，工具面保持原样；只有明确点名（非空）
+    //            才收窄。纪律没有被推翻 —— 没有任何东西「主动」摘工具，只有分类器
+    //            给出了明确指向时才收窄这一个维度。
+    //         ③ app 侧转发开关与 schema —— 已复验（2026-10-04）：源码 schema
+    //            （logs-chat.ts:184）接受该字段；vendor 与当前源码树同源（build-info
+    //            的 commit 与源码树一致），且 `pluginFilter` **不**走
+    //            OPENCLAW_CHAT_SEND_TOOLS_ALLOW 那道 env 门（那是 toolsAllow 的历史
+    //            包袱，与插件过滤无关）。
+    //       另一条硬约束仍在：只读期的 pluginIds 只为 auto 轮产生（整块分类器都在 auto
+    //       门内），要做「非 auto 也自动切插件」得单独设计这条链路，别指望它。
+    //   （注：Phase 3 原本把「维度接线」与「技能直选」写在同一条里，2026-10-01 只
+    //     交付了维度接线那一半，技能直选拆出来记为 Phase 3a。）
+    const systemPromptText = options.systemPrompt ?? session.systemPrompt ?? '';
+    const requestedSkillIds = options.skillIds ?? agent?.skillIds;
+    // ── 显式媒体技能增强（chenjin 侧，2026-09-22）──────────────────────────
+    // 用户点名某个媒体技能（seedream/seedance…）或在 skillFilter 里带上时，把它
+    // 并入本轮 skillFilter；并告知 mediaGenerationTurnInstruction「这是显式技能
+    // 请求」→ 该轮不再发 [Media generation tools - NOT AVAILABLE]，交给技能完成。
+    const explicitMediaSkillIds = resolveExplicitMediaGenerationSkillIds({
+      prompt: effectivePrompt,
+      skillFilter: options.skillIds,
+    });
+    const hasExplicitMediaSkillRequest = explicitMediaSkillIds.length > 0;
+    const requestedTurnSkillIds = hasExplicitMediaSkillRequest
+      ? Array.from(new Set([...(options.skillIds ?? []), ...explicitMediaSkillIds]))
+      : requestedSkillIds;
+    const hasMediaSkillActive = requestedTurnSkillIds?.some(isMediaGenerationSkillId) ?? false;
+    const effectiveSkillIds = resolveMediaExclusiveSkillFilter({
+      skillFilter: hasExplicitMediaSkillRequest ? requestedTurnSkillIds : options.skillIds,
+      agentSkillIds: agent?.skillIds,
+      selection: options.mediaSelection,
+    });
+    const mediaGenerationTurnInstruction = buildMediaGenerationTurnInstruction(
+      options.mediaSelection,
+      hasMediaSkillActive,
+      options.workflowKind,
+      effectivePrompt,
+      hasExplicitMediaSkillRequest,
+    );
+    // 媒体技能对模型可见面的收窄标志（不看用户措辞、只看 selection + 是否显式点名，
+    // 判定理由见 mediaGenerationPolicy.prefersPlatformMediaTools 的注释）。
+    // 用途：① 技能发现段的键名与纪律句 ② 自动路由候选池 ③ 路由结果的兜底否决。
+    const platformMediaToolsPreferred = prefersPlatformMediaTools({
+      selection: options.mediaSelection,
+      hasExplicitMediaSkillRequest,
+    });
+    let turnSkillIds = resolveTurnSkillIds({
+      prompt: effectivePrompt,
+      skillIds: effectiveSkillIds ?? requestedTurnSkillIds,
+    });
+    try {
+      turnSkillIds = normalizeSkillFilterKeys(turnSkillIds, this.options.resolveSkillFilterKeys);
+    } catch (error) {
+      console.warn('[SkillCatalog] Failed to resolve skill filter keys; using requested keys.', error);
+      turnSkillIds = normalizeSkillFilterKeys(turnSkillIds);
+    }
+    // Read unconditionally, even when automatic routing is off: the [ToolSurface]
+    // diagnostic below always reports skillIndexCount.
+    let enabledSkillIndex: readonly TurnSkillIndexEntry[] = [];
+    if (this.options.getEnabledSkillIndex) {
+      try {
+        enabledSkillIndex = this.options.getEnabledSkillIndex() ?? [];
+      } catch (error) {
+        console.warn('[SkillRouter] failed to read enabled Skill index; continuing without automatic routing.', error);
+      }
+    }
+    // 媒体技能永不参与自动技能路由：命中它们的正当路径只有"用户显式点名"，那条走
+    // skillFilter（见 requestedTurnSkillIds），不经过这里。漏词轮次（生图意图没被
+    // 正则认出来、mediaGenerationTurnInstruction 为空）如果不设这道闸，shortlist 会
+    // 稳定选出 seedream 并把整轮交给技能链 —— 实测三轮 `Selected seedream`，对照句
+    // 那一轮 SkillRouter 记录完全缺席。诊断用的 skillIndexCount 仍报**未过滤**的总数，
+    // 这样从日志就能看出池子里有几个被排除了。
+    const routableSkillIndex = enabledSkillIndex.filter(
+      entry => !isMediaGenerationSkillId(entry.id),
+    );
+    if (routableSkillIndex.length !== enabledSkillIndex.length) {
+      console.log(
+        '[SkillRouter] excluded media generation skills from candidates.',
+        `Excluded ${enabledSkillIndex.length - routableSkillIndex.length} of ${enabledSkillIndex.length}.`,
+      );
+    }
+    // SINGLE source of truth for the turn's skill gate (see the note above).
+    // `mediaGenerationTurnInstruction` — NOT `options.mediaSelection` — is the
+    // media criterion: a default media-auto session carries a selection with no
+    // generate intent, and gating on the raw option killed automatic business
+    // skill routing for those sessions.
+    const automaticSkillRoutingAllowed = options.allowAutomaticSkillRouting === true
+      && !options.isPrewarmTurn
+      && !options.workflowKind
+      && !mediaGenerationTurnInstruction
+      && !containsPlanModePrompt(systemPromptText)
+      && (turnSkillIds?.length ?? 0) === 0;
+    // The two-stage promise is CREATED here but AWAITED at its original site
+    // (after model sync / goal bootstrap), so it overlaps the classifier race,
+    // the model sync and the gateway warm-up instead of adding to them.
+    const skillRoutePromise: Promise<{
+      candidateSkillIds: string[];
+      selectedSkillId: string | null;
+    }> | null = automaticSkillRoutingAllowed
+      ? (async () => {
+        const routeStartedAtMs = Date.now();
+        // 改造 1a：先让分类器 race 把请求发出去，再启动技能两段（背景见
+        // SKILL_ROUTE_START_DELAY_MS 的注释）。计时起点在延迟**之前**，
+        // 下面日志里的 Elapsed 含这段错开，观测时一眼能看出它的成本。
+        await new Promise(resolve => setTimeout(resolve, SKILL_ROUTE_START_DELAY_MS));
+        let candidates: TurnSkillIndexEntry[] = [];
+        let selectedSkillId: string | null = null;
+        try {
+          const proxyPort = this.options.getSkillRouterPort
+            ? this.options.getSkillRouterPort()
+            : getOpenClawTokenProxyPort();
+          if (enabledSkillIndex.length > 0 && proxyPort) {
+            candidates = await (this.options.shortlistTurnSkills ?? shortlistTurnSkills)({
+              prompt: effectivePrompt,
+              index: routableSkillIndex,
+              port: proxyPort,
+              model: resolveClassifyModel(),
+              extraBody: resolveClassifyExtraBody(),
+              // 改造 1a：单段预算 2500 → 1500（理由见常量注释）。
+              timeoutMs: SKILL_ROUTE_STAGE_TIMEOUT_MS,
+            });
+          }
+          if (candidates.length > 0 && proxyPort) {
+            selectedSkillId = await (this.options.routeTurnSkill ?? routeTurnSkill)({
+              prompt: effectivePrompt,
+              candidates,
+              port: proxyPort,
+              model: resolveClassifyModel(),
+              extraBody: resolveClassifyExtraBody(),
+              // 改造 1a：单段预算 2500 → 1500（理由见常量注释）。
+              timeoutMs: SKILL_ROUTE_STAGE_TIMEOUT_MS,
+            });
+          }
+        } catch (error) {
+          console.warn('[SkillRouter] routing failed; using no skill.', error);
+        }
+        // 兜底否决：候选池已在上面排除了媒体技能，正常不会走到这里；留着是防将来
+        // 有人把过滤挪走或换成别的池子时，媒体技能又悄悄从路由进来。
+        if (selectedSkillId && isMediaGenerationSkillId(selectedSkillId)) {
+          console.warn(
+            '[SkillRouter] rejected a media generation skill selection; platform media tools own that path.',
+            selectedSkillId,
+          );
+          selectedSkillId = null;
+        }
+        console.log(
+          '[SkillRouter] routing completed.',
+          `Candidates ${candidates.map(candidate => candidate.id).join(',') || 'none'}.`,
+          `Selected ${selectedSkillId ?? 'none'}.`,
+          `Elapsed ${Date.now() - routeStartedAtMs}ms.`,
+        );
+        return {
+          candidateSkillIds: candidates.map(candidate => candidate.id),
+          selectedSkillId,
+        };
+      })()
+      : null;
+
+    // Engine-side tier routing (execution plan Step 3, sessions.patch channel).
+    // PER-TURN classification (0914 领导评审#4: sessions mix trivial and heavy
+    // requests — greeting → capability question → "design a PPT" → term
+    // lookup — so a first-turn verdict must never pin the session). The rule
+    // layer (Step 4) intercepts the cheapest shapes at 0ms (greetings, short
+    // anaphora inherit the ledger verdict); everything else classifies fresh
+    // each turn, started here so it runs in PARALLEL with the gateway client
+    // warm-up below — classifications finishing within the gateway-ready
+    // window (~2s) are fully absorbed; the 4s window (0913 §九) means only
+    // genuinely slow classifications add wait, and those were null timeouts
+    // under the old 2.5s wall anyway. Null + long-task shape takes the strong
+    // tier for the turn (§九 fallback); null + short shape stays default.
+    // User-pick rule: the UI pre-fills new sessions with the agent's current
+    // model as modelOverride (CoworkView session creation) — that is a
+    // remembered default, not a user decision. Only a modelOverride that
+    // diverges from the agent default counts as user-picked (same rule as
+    // the channel-sync model comparison above).
+    let tierClassifyPromise: Promise<ClassifyDirectRaceResult> | null = null;
+    let tierClassifyStartedAtMs = 0;
+    let tierClassifyModel = '';
+    let tierClassifyTimeoutMs = DEFAULT_CLASSIFY_TIMEOUT_MS;
+    // Phase 4 只读期（2026-10-03）：本轮下发给分类器的插件候选数（0 = 没下发）。
+    // 只读期日志要用它，而算它的 `classifyPluginIndex` 是分类器调用块内的局部变量
+    // —— 声明必须落在这里（块外、且在使用点之前），否则块内那句赋值会被 TDZ 拦下。
+    let classifyPluginIndexCount = 0;
+    // Phase 4-A（2026-10-04）：本轮下发的插件候选原文（id + 描述），carry out 给
+    // 能力提示用 —— 点位在 buildTurnCapabilityPrompt，离这里几百行，块内的
+    // `classifyPluginIndex` 到那儿早看不见了。与 count 同一条纪律：声明必须在
+    // 使用点之前、块外，否则块内赋值撞 TDZ。
+    let classifyPluginEntries: readonly TurnPluginIndexEntry[] = [];
+    let tierClassifyHistoryUserMessages: string[] = [];
+    let tierClassifyRuleHit: ClassificationRuleHit | null = null;
+    // 【媒体生成轮 · 2026-10-10】本轮由 main.ts 判定为生图/生视频（判据见
+    // src/main/mediaTurnModelRouting.ts）。这类轮次把手选的对话模型中立化：
+    // 驱动模型改用 agent 默认，且**全程不写库**——手选态一个字都不动（不
+    // session.modelOverride 清引用，也不改 agent 默认模型）。见 RunTurnOptions
+    // 上这段字段的完整说明。代价与边界（普通轮零影响、只看本轮措辞）都在那里。
+    const mediaNeutralized = options.mediaGenerationTurn === true;
+    // 【非 auto 模式 · 本版本不改】用户手选模型（manualModelSelection，或会话
+    // modelOverride 偏离 agent 默认）时整块路由跳过：选了什么模型就跑什么模型，
+    // 意图分类器不得改判、不得升档。技能/插件不在这道门的管辖内 —— 它们是
+    // 「对话上下文」的一部分，仍按 automaticSkillRoutingAllowed 正常执行（见上面
+    // 的技能前置段）。分类器在非 auto 下不下发技能清单、不产出 skillId，技能走
+    // 原 two-stage 路径，与改造前完全一致。
+    //
+    // 媒体轮也走这道门（mediaNeutralized）：本轮已固定用 agent 默认模型，档位
+    // 分类器不得再改判/升档 —— 档位链按**文本**能力排序，升档目标可能是读不了图
+    // 的纯文本模型，落到媒体轮上会重演读图失败面。
+    if (
+      isEngineRouteTierEnabled()
+      && !this.isSessionModelUserPicked(session)
+      && !options.manualModelSelection
+      && !mediaNeutralized
+    ) {
+      // 2026-09-17 leader decision: skill / digital-employee involvement is
+      // no longer hard-forced to the strong tier (0916's skill-forced rule
+      // fabricated a complex verdict and skipped the classifier — a
+      // "你好" in a digital-employee session paid strong-tier latency/cost).
+      // The session's skills/agent context now rides the classifier prompt as
+      // an environment hint and the classifier judges the CURRENT request.
+      // The null fallback below still upgrades long-deliverable shapes.
+      // Skill-carrying sessions remain forced onto the engine channel (0914
+      // #5 direct-eligibility gate) — this only decides the TIER. User-picked
+      // models still suppress routing (the outer gate above) — an explicit
+      // pick is a user decision, not a task property.
+      const messageSkillIds = options.messageSkillIds ?? options.skillIds;
+      const classifyProxyPort = getOpenClawTokenProxyPort();
+      // Classifier model is FIXED (resolveClassifyModel), NOT the agent
+      // modelRef: an agent model swap must not drag the classifier onto an
+      // unsuitable model (2026-09-13: agent → qwen3.6-flash meant classify
+      // also on qwen3.6 — guaranteed timeout, then null-pinned the session).
+      const classifyModel = resolveClassifyModel();
+      const skillContextHint = buildSkillContextHint({
+        skillIds: messageSkillIds,
+        kitIds: options.kitIds,
+        // 'main' is the plain assistant, not a digital employee — the agent
+        // name only rides the hint for configured employees.
+        agentName: agentId !== 'main' ? agent?.name : undefined,
+        agentSkillIds: agent?.skillIds,
+      });
+      if (classifyProxyPort && classifyModel.trim()) {
+        const userContents = session.messages
+          .filter(m => m.type === 'user')
+          .map(m => m.content);
+        // The current prompt was just appended to the store above (unless
+        // skipInitialUserMessage); the classifier takes it separately as the
+        // "current request" — drop it from the history slice.
+        if (userContents.length && userContents[userContents.length - 1] === prompt) {
+          userContents.pop();
+        }
+        tierClassifyHistoryUserMessages = userContents.slice(-2);
+        // ── Phase 2 只读期（2026-10-02）：把技能索引一并发给分类器 ──────────
+        // 分类器一次调用同时回答「哪个档」与「哪个技能」，取代 two-stage 的两段
+        // 串行请求 —— 那是 P0 争抢的根源（见 SKILL_ROUTE_START_DELAY_MS 注释）。
+        // **本期只读**：`classification.skillId` 只进日志与台账，下面 two-stage
+        // 照跑，两边结果可逐轮对照；切换写入是 Phase 3a。
+        //
+        // 下发条件 = 技能路由这一轮真的开着。门没开时本轮根本没有技能路由，索引
+        // 发过去只会白撑 prompt 体积，而且分类器选出来的 id 没人消费。
+        // 池子必须复用 `routableSkillIndex`（已排除媒体技能）—— 另起一个
+        // getEnabledSkillIndex() 会让媒体技能从这条新通道溜回来。
+        const classifySkillIndex = automaticSkillRoutingAllowed && routableSkillIndex.length > 0
+          ? routableSkillIndex
+          : undefined;
+        // ── Phase 4：把插件索引一并发给分类器 ─────────────────────────────────
+        // 与技能索引并列下发，让同一次调用顺带多回答一个问题「本轮该用哪些插件」。
+        // **2026-10-04 起写入已接**：只读期（10-03 → 10-04）只进日志与台账；现在
+        // 非空的 pluginIds 会作为 `pluginFilter` 真实收窄本轮插件工具面（接线与
+        // 「空数组不下发」的折中口径见 chatSendParamsValue 处）。
+        //
+        // ⚠️ 这里**没有门可判** —— 与上面技能那道 automaticSkillRoutingAllowed 刻意
+        // 不对称：插件侧根本不存在路由机制，也就没有「门」这个东西。能判的只有
+        // 「分类器本轮真的跑了」（整个块已经在这道条件里）与「索引非空」。
+        // 后果要说清楚：非 auto 轮**同样产生不了 pluginIds**，因为整块分类器都在
+        // 非 auto 那道门外（见上面的注释）。将来做非 auto 的插件自动切换时，这条
+        // 链路得单独设计，别指望它 —— 这与技能侧「非 auto 走 two-stage」是两回事。
+        //
+        // 取数失败照 enabledSkillIndex 的先例吞掉降级：插件目录读不出来（目录被删、
+        // 权限）不该让整轮分类失败。
+        let classifyPluginIndex: readonly TurnPluginIndexEntry[] | undefined;
+        if (this.options.getEnabledPluginIndex) {
+          try {
+            const enabledPluginIndex = this.options.getEnabledPluginIndex() ?? [];
+            classifyPluginIndex = enabledPluginIndex.length > 0 ? enabledPluginIndex : undefined;
+          } catch (error) {
+            console.warn(
+              '[PluginRoute] failed to read enabled plugin index; continuing without plugin routing.',
+              error,
+            );
+          }
+        }
+        classifyPluginIndexCount = classifyPluginIndex?.length ?? 0;
+        classifyPluginEntries = classifyPluginIndex ?? [];
+        tierClassifyModel = classifyModel.trim();
+        // 带索引时窗口放宽到 CLASSIFY_WITH_SKILLS_TIMEOUT_MS：索引把 user message
+        // 从一两行撑成几十条技能目录，2500ms 不够。Phase 4 起插件索引也算数
+        // （条件里的 `|| classifyPluginIndex`）—— 插件目录通常远小于技能目录，但
+        // 两条链互不依赖，「只带插件索引」是能到达的状态。env 覆盖优先级不变。
+        // ⚠️ 实际窗口必须写回 tierClassifyTimeoutMs —— 台账的 classifyNullReason
+        // 拿它区分 'timeout' 与 'thinking-tail'，这里写错会让超时被误记成解析失败。
+        tierClassifyTimeoutMs = process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS
+          ? Number(process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS)
+          : classifySkillIndex || classifyPluginIndex
+            ? CLASSIFY_WITH_SKILLS_TIMEOUT_MS
+            : DEFAULT_CLASSIFY_TIMEOUT_MS;
+        // Step 4 rule layer (0913 decision ⑤): deterministic classes skip
+        // the model call. Anaphora inherits the ledger's latest verdict —
+        // the non-null classification when one exists, otherwise the latest
+        // row's effective tier (2026-09-16: a「继续」on a nullFallback→strong
+        // long task stays strong instead of falling back to flash). The
+        // ledger read only runs for anaphora-shaped prompts.
+        const anaphoraLedgerVerdict = isShortAnaphoraShaped(prompt)
+          ? readLastRoutingVerdictBySession(sessionId)
+          : null;
+        tierClassifyRuleHit = matchClassificationRules({
+          prompt,
+          inheritedClassification: anaphoraLedgerVerdict?.classification ?? null,
+          inheritedTier: anaphoraLedgerVerdict?.tier ?? null,
+        });
+        if (tierClassifyRuleHit) {
+          // Rule hit never called a model — empty model keeps the ledger's
+          // model field on the primary leg (the id set above).
+          tierClassifyPromise = Promise.resolve({
+            classification: {
+              category: tierClassifyRuleHit.category,
+              complexity: tierClassifyRuleHit.complexity,
+            },
+            model: '',
+          });
+        } else {
+          tierClassifyStartedAtMs = Date.now();
+          // Dual-model race (0914 领导评审#2): the fixed classifier must not
+          // be a single point of failure — a 429/slow tail on one leg is
+          // covered by the other. extraBody lets thinking-disable
+          // experiments run without code changes (§十#3).
+          tierClassifyPromise = classifyDirectComplexityRace({
+            prompt,
+            historyUserMessages: tierClassifyHistoryUserMessages,
+            skillContextHint,
+            port: classifyProxyPort,
+            model: tierClassifyModel,
+            extraBody: resolveClassifyExtraBody(),
+            timeoutMs: tierClassifyTimeoutMs,
+            // Phase 2 只读期：索引随分类器一起下发（见上面 classifySkillIndex 的
+            // 注释）。undefined 时这条链路完全不存在，输出与改动前逐字相同。
+            skillIndex: classifySkillIndex,
+            // Phase 4：插件索引与技能索引同批下发（两条链互不依赖，任一条可以
+            // 单独缺席）。窗口沿用同一个 CLASSIFY_WITH_SKILLS_TIMEOUT_MS —— 上面
+            // 的放宽条件已经把「只带插件索引」也算进去了。
+            pluginIndex: classifyPluginIndex,
+            // Catalog snapshot (2026-09-17): classifier legs retired
+            // server-side are chain-replaced instead of erroring every
+            // turn — same source the auto-failover candidate filter uses.
+            availableModelIds: this.options.getAutoFailoverAvailableModelIds?.() ?? null,
+          });
+        }
+      }
+    }
+
+    firstResponseTiming.gatewayReadyStartedAtMs = Date.now();
+    await this.ensureGatewayClientReady();
+    if (this.cancelTurnStartupIfStopped(sessionId, 'gateway client became ready')) {
+      return;
+    }
+    firstResponseTiming.gatewayReadyEndedAtMs = Date.now();
+    console.log(
+      '[OpenClawRuntimeTiming] gateway client ready.',
+      `Session ${sessionId}.`,
+      `Elapsed ${formatTimingDuration(firstResponseTiming.gatewayReadyStartedAtMs, firstResponseTiming.gatewayReadyEndedAtMs)}.`,
+      `Total ${formatTimingOffset(firstResponseTiming.turnStartedAtMs, firstResponseTiming.gatewayReadyEndedAtMs)}.`,
+    );
+    this.startChannelPolling();
+
+    const runId = randomUUID();
+    const turnToken = this.nextTurnToken(sessionId);
+
+    // 陈旧 override 清理（与 main.ts 的 resolveCoworkRunModelRef 同判据，理由见
+    // isRetiredServerModelRef 注释）：会话里攥着已被服务端下架的模型时清掉，
+    // 回落 agent 默认模型。渠道/定时任务这类不经 main.ts pre-run gate 的路径
+    // 只有这里能拦。
+    //
+    // ⚠️ 只清 auto 态（`manualModelSelection !== true`）：手选态下这份引用可能是
+    // 用户真的选了它 —— 不清、不换，让引擎的报错如实展示。完整纪律见
+    // coworkAutoFailover.ts 文件头的《改这条链路之前必读》。媒体轮（mediaNeutralized）
+    // 同理不清：它只是本轮不采用手选，不代表可以动用户写在会话里的选择。
+    if (
+      !mediaNeutralized
+      && options.manualModelSelection !== true
+      && isRetiredServerModelRef(
+        session.modelOverride,
+        this.options.getAutoFailoverAvailableModelIds?.() ?? null,
+      )
+    ) {
+      console.warn(
+        `[CoworkAutoFailover] session=${sessionId} still pinned the retired model `
+        + `"${session.modelOverride}"; clearing it and falling back to the agent default.`,
+      );
+      this.store.updateSession(sessionId, { modelOverride: '' }, { touchUpdatedAt: false });
+      this.notifySessionModelOverrideChanged(sessionId, '');
+      // 局部视图同步：下面 currentModel 的解析要看到清理后的值。
+      session.modelOverride = '';
+    }
+
+    // 媒体轮按「会话没有 override」处理：驱动模型直接回落 agent 默认，本轮不读
+    // 用户手选（2026-10-10 用户要求）。下面两处写库都被 mediaNeutralized 挡住，
+    // 所以手选态一个字都不动 —— 只是这一轮不用它。
+    const effectiveOverride = mediaNeutralized ? '' : (session.modelOverride || '');
+    const rawCurrentModel = effectiveOverride || agent?.model || '';
+    // Normalize only agent-level model refs (may need provider migration).
+    // Session modelOverride is user-selected and must not be rewritten.
+    const currentModel = effectiveOverride
+      ? rawCurrentModel
+      : (rawCurrentModel ? this.normalizeModelRef(rawCurrentModel) : '');
+    if (
+      !mediaNeutralized
+      && !session.modelOverride
+      && currentModel
+      && currentModel !== rawCurrentModel
+      && agent?.id
+    ) {
+      this.store.updateAgent(agent.id, { model: currentModel });
+    }
+
+    // Engine-side tier routing: collect the parallel classification result
+    // (in flight since before the gateway warm-up) and route THIS TURN.
+    // complex/reasoning upgrades the turn's model through the existing
+    // sessions.patch flow below. A null timeout leaves the verdict absent —
+    // except the §九 long-task fallback: a null on a long-deliverable-shaped
+    // prompt takes the strong tier for the turn (null-flash on a long task is
+    // the measured worst path, §八 58-step death). Per-turn routing means no
+    // pin: the next turn re-classifies (0914 领导评审#4 — mixed sessions must
+    // flip tiers per message). classifyDirectComplexity never rejects, so
+    // this await cannot throw.
+    let effectiveModel = currentModel;
+
+    // Vision route (2026-09-22 user request: "auto 模式贴图要自动切到能读图
+    // 的模型，不该提示模型看不懂图"). The tier chains are ranked on TEXT
+    // capability: both tier baselines and the strong chain head are text-only,
+    // so an image turn left on them either renders nothing (the renderer
+    // degrades the attachment to a file path once it believes the model is
+    // blind) or dies upstream with `400 ... [Unexpected item type in
+    // content.]` (the 2026-09-20 qwen3.7-max shape). An image IS the task, so
+    // the turn aims at a vision-capable catalog model instead.
+    // Same gate as tier routing above — a user-picked model is a user
+    // decision and keeps today's behaviour (including the renderer hint).
+    // 媒体轮同样跳过：本轮驱动模型已固定为 agent 默认，不再改判。
+    const visionRoutingApplies = isEngineRouteTierEnabled()
+      && !this.isSessionModelUserPicked(session)
+      && !options.manualModelSelection
+      && !mediaNeutralized;
+    const turnImageCount = options.imageAttachments?.length ?? 0;
+    // Pure vision-filtered snapshot (generation models and the text-only
+    // reverse whitelist are already excluded at the injection site); null
+    // when the turn is not an auto image turn or no snapshot is loaded.
+    const visionCapableIds = visionRoutingApplies && turnImageCount > 0
+      ? this.options.getVisionCapableModelIds?.() ?? null
+      : null;
+    // null when that catalog holds no vision model — the turn then keeps its
+    // own model rather than being handed an invented one (the honest-error
+    // contract the rest of routing follows).
+    const visionRouteModel = visionCapableIds?.length
+      ? resolveVisionCapableModel(visionCapableIds)
+      : null;
+    // Whether the model this turn would otherwise run on can read the images.
+    // A model absent from the catalog counts as unable (it may be retired).
+    const currentModelCanSeeImages = !!visionCapableIds && visionCapableIds.some(
+      id => normalizeModelIdForFailover(id) === normalizeModelIdForFailover(currentModel),
+    );
+    // Tier verdict, carried out of the classify block for the turn-register
+    // model-label trace (the tier consts are block-scoped and the log fires
+    // further down). Diagnostics only — nothing routes off this string.
+    let turnRouteSummary = 'tier=unclassified';
+    // Phase 2 只读期（2026-10-02）：分类器直选的技能 id，carried out of the
+    // classify block for the read-only comparison log after the two-stage await
+    // (both the block's `classification` const and the skill await are
+    // block-scoped, and they sit in different blocks — the classify block ends
+    // above the skill routing section).
+    //   `undefined` = 本轮没下发索引（非 auto / 技能门未开），字段不落台账；
+    //   `null`      = 下发了但分类器没选出（或越界被校验判空）；
+    //   字符串      = 已校验命中索引的 id。
+    // **只读阶段它不生效** —— 真正启用哪个技能仍由下面的 two-stage 决定。
+    let classifySkillId: string | null | undefined;
+    // Phase 4：分类器直选的插件 id 列表，同样 carried out of the classify block ——
+    // 台账写入点（appendRoutingLedgerEntry）、对比日志与 chatSendParamsValue 的
+    // pluginFilter 都在块外，块内看不见。
+    //   `undefined` = 本轮没下发插件索引（分类器门未开：非 auto / 手选模型 / 索引为空）；
+    //   数组（可以为空）= 下发了，已逐字校验命中索引、去重、截到 CLASSIFY_PLUGIN_MAX_IDS 个。
+    // **2026-10-04 起生效**（此前只读）：非空时作为 `pluginFilter` 下发，收窄本轮插件
+    // 工具面；空数组在 app 侧折成「不下发」（裁决理由见 chatSendParamsValue 处）。
+    let classifyPluginIds: string[] | undefined;
+    // Phase ① 只读观测（2026-10-03）：本轮分类维度，同样要 carried out of the
+    // classify block —— turn 注册处的 `routingDimension`（observeMidTurnUpgrade
+    // 据它挑升档目标：维度链 head 与综合链 head 不是同一个模型）在块外，
+    // 而它原本是块内的一条 const，块作用域看不见。语义与台账 dimension 字段
+    // 一致：null = 分类器没给判定（超时 / 非 auto 轮没起分类），'general' =
+    // 判定到了但 category 无对应维度（链序不变），其余 = 已按该维度重排链序。
+    let classifyDimension: IntentDimension | null = null;
+
+    if (tierClassifyPromise) {
+      const race = await tierClassifyPromise;
+      const classification = race.classification;
+      // Ledger records the model that actually produced the verdict (the
+      // WINNING leg of the race); an all-null race keeps the primary leg's
+      // id — that is the leg whose timeout the row's tookMs measures.
+      if (race.model) tierClassifyModel = race.model;
+      const classifyTookMs = tierClassifyRuleHit
+        ? 0
+        : (tierClassifyStartedAtMs ? Date.now() - tierClassifyStartedAtMs : 0);
+      const wantsStrongTier = classification
+        && (classification.complexity === 'complex' || classification.complexity === 'reasoning');
+      // null 兜底是并集（2026-09-23 用户报障，台账 0923）：分类器超时（null）
+      // 时，「长任务形态」与会话上一轮实际跑的档位是两个独立信号，任一命中
+      // 即升强档。上一轮档位的继承过去被 isShortAnaphoraShaped 的指代句式
+      // 白名单挡在读台账之前——「按刚才的方式再来一张」三条正则全不命中，
+      // 上一行台账白纸黑字写着 tier=strong 却从没被读过，同一 session 的生图
+      // 第一轮 strong、第二轮 flash，相邻两轮档位跳变。
+      //
+      // 去掉句式白名单，改为「只在分类器失败时读一次台账」：分类器正常时它
+      // 自己就按 prompt 里的「短指代按历史提问的真实任务定档」判定，本地规则
+      // 不该越权枚举用户会怎么说；分类器挂了才轮到保守继承，方向与 0913 §九
+      // 一致（null + flash 是最差组合）。话题真切换时分类器成功即覆盖。
+      const nullInheritedTier = !classification && !tierClassifyRuleHit
+        ? readLastRoutingVerdictBySession(sessionId).tier
+        : null;
+      // 【硬规则 · 2026-09-28】长任务形态独立于分类器判决：命中即升档。
+      //
+      // 旧实现只在分类器**失败**（null）时拿它兜底，于是它被一个可能判错的 LLM
+      // 判决推翻。2026-09-26 05:52 台账实证（用户 09-28 报障"做了个超烂的 ppt，
+      // 根本没升"）：「帮我做一个ppt，关于新…」分类器 2373ms **正常返回**
+      // `writing:draft / simple` —— simple 直接掐死升档，整个 PPT 跑在
+      // qwen3.6-flash 上。可「做个…ppt」这条本地判定是确定性、0ms、不依赖模型的，
+      // 它的重量在交付物里而不在句子里（同一件事写长了就被判成
+      // agent:multi_step_planning/complex，09-21 台账），让分类器的 simple/medium
+      // 覆盖它没有道理。所以改成与分类结论**取并集**：命中即升。
+      //
+      // 只改这条判定的**位置**，不碰词表 —— 往词表加词是 0923（auto 档位）与 0924
+      // （生图技能）各踩一次的坑，只会把误判从一种句式搬到另一种。代价照实说：
+      // 「分析这份数据」这类不在词表里的重活仍不升档，那是 Phase 3
+      // （category → 榜单维度接线，见文件下方 6632 段）的活，不在本次范围。
+      const longTaskShapeHit = isLongTaskShaped(prompt);
+      // 2026-10-03：继承那一臂加轻交互否决位（isLightInteractionShaped）。用户报障
+      // 形态：「同一会话跑完复杂任务 → 顺手问『今天礼拜几』→ 分类器超时 →
+      // nullInheritedTier='strong' → 强档模型答一句话」。上面那段注释只堵了
+      // 「话题真切换时分类器成功即覆盖」，漏的正是「话题切换 × 分类器失败」这个交叉。
+      //
+      // 只否决继承臂，**不碰 longTaskShapeHit**（两臂独立，改动面最小）。
+      // 两臂实际互斥：重活形态命中要求 prompt 含任务动词或交付物名词，而
+      // isLightInteractionShaped 第三道判据（无交付物名词）会先返回 false。
+      const nullTierFallback = !classification && !tierClassifyRuleHit
+        && (longTaskShapeHit
+            || (nullInheritedTier === 'strong' && !isLightInteractionShaped(prompt)));
+      /** 本轮最终要求的档位：分类判决、null 兜底、长任务硬规则三者取并集。 */
+      const wantsStrongTierForTurn = wantsStrongTier || nullTierFallback || longTaskShapeHit;
+      /** 升档来源，进台账（vision 路由优先级更高，见下面 upgradeTrail）。 */
+      const strongTierVia: 'engine-route' | 'null-fallback' | 'long-task-shape' = wantsStrongTier
+        ? 'engine-route'
+        : (!classification && !tierClassifyRuleHit ? 'null-fallback' : 'long-task-shape');
+      // Upgrade target comes from the STRONG CHAIN HEAD (2026-09-21), no
+      // longer the frozen DIRECT_STRONG_TIER_MODEL constant — a product
+      // reorder of the chain now decides which model complex turns actually
+      // run on. Catalog-filtered: a head retired server-side upgrades to the
+      // next live candidate instead of failing every complex turn.
+      //
+      // Phase 3 (2026-10-01): the head is now picked off a **dimension-ordered**
+      // chain — the classifier's category decides which leaderboard capability
+      // dimension the turn is ranked by, so「推理类用推理强的、编程类用编程强的」
+      // actually happens. `classifyDimension` is null only when the classifier
+      // itself returned nothing (null/timeout), in which case the chain comes
+      // back identically and this line is byte-for-byte the pre-Phase-3
+      // behaviour. 'general' means the verdict arrived but the category has no
+      // mapped dimension (chitchat, and short-anaphora-tier's
+      // 'inherited:strong') — chain order is kept on purpose.
+      classifyDimension = resolveDimensionForClassification(classification);
+      // Phase 2 只读期：分类器直选的技能 id（只在下发了索引时存在此键；越界
+      // 已在 directCoworkClassify.toClassification 里判成 null）。carried out
+      // for the ledger row and the comparison log — see the declaration's note.
+      classifySkillId = classification?.skillId;
+      // Phase 4 只读期：分类器直选的插件 id（只在下发了索引时存在此键；越界 / 非
+      // 字符串 / 重复已在 directCoworkClassify.toClassification 里剔除干净）。
+      // 与技能不同，这里**没有对照组** —— 插件侧不存在 two-stage 那样的既有路由，
+      // 所以没有 `[SkillRoute][readonly] ... match=` 那种一致率可算，只能看分布
+      // （分类器拿到插件目录后到底会选谁、会不会滥选）。这条日志就是那个观测面。
+      classifyPluginIds = classification?.pluginIds;
+      if (classifyPluginIds !== undefined) {
+        console.log(
+          `[PluginRoute][readonly] session=${sessionId.slice(0, 8)}`
+          + ` enabled=${classifyPluginIndexCount}`
+          + ` picked=${classifyPluginIds.length ? classifyPluginIds.join(',') : 'none'}`,
+        );
+      }
+      // 清单快照取一次，两个用途共用：① resolveStrongTierModel 的目录过滤；
+      // ② 方向闸判「current 是否已被服务端下架」（下架即放行换掉，见该函数
+      // 2026-10-02 补的那条分支）。纯查询，但没必要调两次。
+      const routeAvailableModelIds = this.options.getAutoFailoverAvailableModelIds?.() ?? null;
+      const strongTierModel = resolveStrongTierModel(
+        routeAvailableModelIds,
+        classifyDimension,
+      );
+      // An image turn must not upgrade onto a text-only strong head: the aim
+      // becomes the vision model instead (resolved off the same chain order,
+      // so it stays domestic-only and quality-ordered).
+      const upgradeTarget = visionRouteModel ?? strongTierModel;
+      // 升档方向闸只作用于**文本强档目标**。vision 是另一套语义（图轮必须换到能
+      // 读图的模型），必须无条件优先 —— 若把闸也套到 vision 上，current 已是强链
+      // 靠前模型（如 glm-5.3）的带图轮会被拦在文本强档，下面 7155 起的 vision 兜底
+      // 块虽然还会换模型，但台账 upgradeTrail 会漏记、via='vision' 统计失真。
+      const visionOverride = visionRouteModel !== null;
+      // 方向闸的位次口径随 `classifyDimension` 走（2026-10-02）：目标是从维度重排
+      // 链取的，闸就在同一条链上比位次 —— 否则 failover 把基线换成链上靠前的模型
+      // 之后，所有维度目标都会被判「变差」而永久拦死（实测见
+      // isStrongTierUpgradeAllowed 的注释）。
+      const directionGateBlocked = wantsStrongTierForTurn
+        && !!strongTierModel
+        && !visionOverride
+        && !isStrongTierUpgradeAllowed(
+          currentModel, strongTierModel, classifyDimension, routeAvailableModelIds);
+      const upgradedToStrongTier = wantsStrongTierForTurn
+        && !!upgradeTarget
+        && currentModel !== upgradeTarget
+        && (visionOverride
+          || isStrongTierUpgradeAllowed(
+            currentModel, strongTierModel, classifyDimension, routeAvailableModelIds));
+      if (upgradedToStrongTier) {
+        effectiveModel = upgradeTarget;
+      }
+      turnRouteSummary =
+        `tier=${wantsStrongTierForTurn ? 'strong' : 'default'} `
+        + `upgraded=${upgradedToStrongTier} visionTarget=${visionRouteModel ?? 'none'}`
+        + ` dim=${classifyDimension ?? 'none'}`;
+      // Routing ledger W2/W3 (engine channel, 0913 decision A): the classify
+      // outcome (success and null both) plus the upgrade record when this
+      // turn promotes to the strong tier. Per-turn routing (0914 评审#4)
+      // means pinned is always false; a null-fallback upgrade carries via
+      // 'null-fallback' so stats can separate judged upgrades from
+      // conservative ones (tier records the EFFECTIVE tier, which for a null
+      // fallback row is strong). Fire-and-forget, write failures silent by
+      // contract. Rule hits carry ruleId (Step 4) and zero latency — stats
+      // exclude them from the model-latency quantiles.
+      appendRoutingLedgerEntry({
+        ts: new Date().toISOString(),
+        sessionId,
+        channel: 'engine',
+        enginePhase: this.getEngineStatusSnapshot().phase || 'unknown',
+        input: {
+          recentUserMessages: [...tierClassifyHistoryUserMessages, prompt].slice(-3),
+        },
+        result: classification
+          ? { category: classification.category, complexity: classification.complexity }
+          : null,
+        // Phase 3: 这轮升档目标按哪个维度排出（缺省 = 维度未参与；'general' = 参与
+        // 了但 category 无对应维度）。两个写入点（本处与 main.ts direct 通道）必须
+        // 同步，否则两通道口径漂移。
+        dimension: classifyDimension ?? undefined,
+        // Phase 2 只读期：分类器直选的技能 id。**只读阶段它不生效**，本轮真正
+        // 启用的技能仍来自 two-stage（对比日志在技能 await 之后单独打）。
+        // 缺省 = 本轮没下发索引（非 auto / 技能路由门未开）。**direct 通道刻意
+        // 不写这个字段**：direct 侧没有技能路由、也不下发索引，缺省即「未参与」
+        // —— 这不是两处写入点漂移，别照着「两处必须同步」去补。
+        skillId: classifySkillId,
+        // Phase 4 只读期：分类器直选的插件 id。**只读阶段它不生效** —— 插件工具面
+        // 本轮完全没有动。缺省 = 本轮没下发插件索引（分类器门未开 / 索引为空）。
+        // **direct 通道刻意不写这个字段**：direct 侧不下发插件索引，缺省即「未参与」
+        // —— 与 skillId 同口径，别照着「两处必须同步」去补。
+        pluginIds: classifyPluginIds,
+        nullReason: classifyNullReason(classification, classifyTookMs, tierClassifyTimeoutMs),
+        model: tierClassifyModel,
+        tookMs: classifyTookMs,
+        tier: wantsStrongTierForTurn ? 'strong' : 'default',
+        pinned: false,
+        ruleId: tierClassifyRuleHit?.ruleId,
+        upgradeTrail: upgradedToStrongTier
+          ? [{
+              ts: new Date().toISOString(),
+              from: currentModel,
+              to: upgradeTarget,
+              via: visionRouteModel && upgradeTarget === visionRouteModel
+                ? 'vision'
+                : strongTierVia,
+            }]
+          : undefined,
+      });
+      // Phase 3 可观测性：一眼看出「这轮按什么维度选了谁、依据哪张表的哪个分、
+      // 有没有被方向闸拦下」。vision 覆盖时 target 显示的是视觉模型，与文本维度
+      // 无关，就不展开 target 段，免得误导排查。target 只在**真的升档**时才展开：
+      // default 档这轮不换模型，报出 target 会让人误以为模型换了。
+      const dimensionTrace = classifyDimension && classifyDimension !== 'general'
+        ? ` dim=${classifyDimension}/${DIMENSION_LABEL[classifyDimension]}`
+          + (wantsStrongTierForTurn && upgradeTarget && !visionOverride
+            ? ` target=${describeModelDimensionScore(upgradeTarget, classifyDimension)}`
+            : '')
+          + (directionGateBlocked ? ' directionGate=blocked' : '')
+        : (classifyDimension === 'general' ? ' dim=general(链序)' : ' dim=none');
+      console.log(
+        `[CoworkEngineRoute] classify session=${sessionId} ` +
+        `result=${classification ? `${classification.category}/${classification.complexity}` : 'null'} ` +
+        `took=${classifyTookMs}ms tier=${wantsStrongTierForTurn ? 'strong' : 'default'}` +
+        (nullTierFallback ? ' nullFallback→strong' : '') +
+        (longTaskShapeHit && !wantsStrongTier ? ` hardRule=${strongTierVia}` : '') +
+        (tierClassifyRuleHit ? ` rule=${tierClassifyRuleHit.ruleId}` : '') +
+        dimensionTrace,
+      );
+    }
+
+    // Vision route, remaining cases. The tier verdict above is about the TEXT
+    // complexity, so a default-tier image turn is just as blind as a strong
+    // one — and the tier block only ran when a classification promise existed.
+    // 2026-09-22 user decision: an auto image turn runs on the TOP
+    // image-capable model, not merely on "whatever happens to see images".
+    // Reading an image IS the task, so a text-simple verdict ("what's in this
+    // picture?" classifies as qa:knowledge/simple) must not keep the turn on
+    // the fast baseline just because that baseline happens to read images.
+    if (visionRoutingApplies && turnImageCount > 0) {
+      if (!visionRouteModel) {
+        console.warn(
+          `[CoworkVisionRoute] session=${sessionId} turn carries ${turnImageCount} image(s) ` +
+          'but the catalog resolved no image-capable model; keeping the turn model unchanged.',
+        );
+      } else if (normalizeModelIdForFailover(effectiveModel) !== normalizeModelIdForFailover(visionRouteModel)) {
+        console.log(
+          `[CoworkVisionRoute] session=${sessionId} turn carries ${turnImageCount} image(s); ` +
+          `model "${effectiveModel || 'none'}"` +
+          `${currentModelCanSeeImages ? ' (image-capable but not the top vision model)' : ' cannot read them'}` +
+          ` → "${visionRouteModel}".`,
+        );
+        effectiveModel = visionRouteModel;
+      } else {
+        // Already on the vision target via the tier upgrade above — log it so
+        // the turn is traceable without depending on the ledger.
+        console.log(
+          `[CoworkVisionRoute] session=${sessionId} turn carries ${turnImageCount} image(s); ` +
+          `ran on vision model "${effectiveModel}".`,
+        );
+      }
+    }
+
+    // Auto failover re-send (2026-09-17 leader decision ①): the resolved
+    // model must not be one that already failed this user turn. Swap in the
+    // next domestic candidate of the SAME tier (the classify verdict is
+    // about the message, not about the failure). A chain exhausted here
+    // leaves the model as-is — the re-send then fails with the honest
+    // error, which is the no-loop contract.
+    if (options.autoFailoverTriedModels?.length && effectiveModel) {
+      const triedIds = options.autoFailoverTriedModels
+        .map(model => normalizeModelIdForFailover(model))
+        .filter(Boolean);
+      const normalizedEffective = normalizeModelIdForFailover(effectiveModel);
+      if (triedIds.includes(normalizedEffective)) {
+        // 图轮的可读图候选池 —— 与 vision 路由开不开**无关**。
+        //
+        // 这条链路一直承诺图轮只在可读图目录内 failover（即下方 availableModelIds
+        // 上那段英文注释），但保护原先挂在 `visionCapableIds` 上，而它只在
+        // `visionRoutingApplies` 为真时才非 null（见上面 visionCapableIds 的取
+        // 值）。用户手选模型、档位开关关闭时该变量恒为 null，旧实现于是回退到
+        // **全量**清单，把带图轮 failover 到读不了图的候选上，承诺落空。
+        //
+        // 2026-09-24 limengke 诊断包（session 8bbb4480）就是这个形态：一轮
+        // 15 张图的任务里同时挂着 kimi-k2.5 的 `LLM request failed.` 与
+        // deepseek-v4-pro-0813 的 `provider rejected the request schema or
+        // tool payload.`，而后者在引擎配置里的 input 只有 ["text"]。
+        //
+        // 补取一次清单（getVisionCapableModelIds 是纯查询，不受路由开关
+        // 影响）：拿不到就传空集 —— resolveNextAutoFailoverModel 一个候选都
+        // 选不出、返回 null，本轮保持原模型走诚实报错，而不是换到一个注定
+        // 读不了图的模型上再失败一遍。
+        const visionIdsForFailover = turnImageCount > 0
+          ? (visionCapableIds ?? this.options.getVisionCapableModelIds?.() ?? null)
+          : null;
+        const availableModelIds = turnImageCount > 0
+          ? new Set(
+              (visionIdsForFailover ?? [])
+                .map(id => normalizeModelIdForFailover(id))
+                .filter(Boolean),
+            )
+          : this.options.getAutoFailoverAvailableModelIds?.() ?? null;
+        const nextModel = resolveNextAutoFailoverModel({
+          tier: resolveTierForModel(normalizedEffective),
+          triedModels: options.autoFailoverTriedModels,
+          // Image turns fail over WITHIN the vision catalog: falling back to
+          // a text-only chain candidate would just re-break the same turn
+          // (the failing vision model is skipped by the tried-list, so the
+          // next vision candidate of the same tier still wins when it exists).
+          availableModelIds,
+        });
+        if (nextModel) {
+          console.warn(
+            `[CoworkAutoFailover] session=${sessionId} retry turn replaces tried model ` +
+            `"${effectiveModel}" with "${nextModel}" (tried: ${triedIds.join(', ')}).`,
+          );
+          effectiveModel = nextModel;
+        } else {
+          console.warn(
+            `[CoworkAutoFailover] session=${sessionId} retry turn found no untried candidate ` +
+            `for "${effectiveModel}" (tried: ${triedIds.join(', ')}); re-running unchanged.`,
+          );
+        }
+      }
+    }
+
+    // 模型同步阶段被网关以 "model not allowed" 拒掉时，auto 会话换一个候选模型
+    // 再来一次，不把这句引擎报错抛给用户（2026-09-22 用户要求："auto 模式只要
+    // 报错就自己换模型，不要展示引擎报错"）。触发场景实测：服务端后台删掉
+    // qwen3.6-flash，配置热载已完成，会话里那份旧引用仍在下发（网关回执
+    // INVALID_REQUEST: model not allowed）。手选模型（用户的决定）不换，错误照旧
+    // 展示；候选链耗尽同样回到原路径。循环有界：每轮 tried 列表加一项，
+    // resolveNextAutoFailoverModel 返回 null 即退出。
+    const startupSyncTriedModels = [...(options.autoFailoverTriedModels ?? [])];
+    for (;;) {
+      try {
+        this.emitActivity(sessionId, CoworkActivityStage.PreparingSession, runId);
+        firstResponseTiming.modelPatchStartedAtMs = Date.now();
+        await this.ensureSessionModelForTurn({
+          sessionId,
+          sessionKey,
+          model: effectiveModel,
+          // 0920 截断缓解：会话未选档时 deepseek-v4 系默认 low（见
+          // openclawModelThinkingLevels.resolveSessionDefaultThinkingLevel）。
+          thinkingLevel: session.thinkingLevel
+            || resolveSessionDefaultThinkingLevel(effectiveModel),
+          // 媒体轮即便会话里攥着 override，补丁来源也记 AgentModel —— 与本轮生效
+          // 模型（agent 默认）一致，免得确认态跳过逻辑与错误语义按手选走。
+          source: session.modelOverride && !mediaNeutralized
+            ? SessionModelPatchSource.SessionOverride
+            : SessionModelPatchSource.AgentModel,
+        });
+        if (this.cancelTurnStartupIfStopped(sessionId, 'session model sync finished')) {
+          return;
+        }
+        firstResponseTiming.modelPatchEndedAtMs = Date.now();
+        console.log(
+          '[OpenClawRuntimeTiming] session model sync finished.',
+          `Session ${sessionId}.`,
+          `Model ${effectiveModel || 'none'}.`,
+          `Elapsed ${formatTimingDuration(firstResponseTiming.modelPatchStartedAtMs, firstResponseTiming.modelPatchEndedAtMs)}.`,
+          `Total ${formatTimingOffset(firstResponseTiming.turnStartedAtMs, firstResponseTiming.modelPatchEndedAtMs)}.`,
+        );
+        break;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const nextModel = this.resolveStartupModelRejectionFailover({
+          session,
+          // 媒体轮与手选态同一出口：不换模型、不重试，让引擎的报错如实出去
+          // （复用 resolveStartupModelRejectionFailover 的手选短路）。
+          manualModelSelection: options.manualModelSelection === true || mediaNeutralized,
+          failedModel: effectiveModel,
+          triedModels: startupSyncTriedModels,
+          errorMessage: message,
+        });
+        if (!nextModel) {
+          this.store.updateSession(sessionId, { status: 'error' });
+          this.emit('error', sessionId, message);
+          throw error;
+        }
+        console.warn(
+          `[CoworkAutoFailover] session=${sessionId} gateway rejected model "${effectiveModel}" `
+          + `at model sync (${message.trim()}); retrying this turn on "${nextModel}".`,
+        );
+        startupSyncTriedModels.push(effectiveModel);
+        effectiveModel = nextModel;
+      }
+    }
+
+    // The model sync may wait up to SESSION_PATCH_SEND_TIMEOUT_MS on a slow
+    // gateway. stoppedSessions was cleared at turn start, so an entry here
+    // means the user stopped the session while we were waiting.
+    if (this.stoppedSessions.has(sessionId)) {
+      console.log(`[OpenClawRuntime] turn aborted after model sync because the user stopped session ${sessionId} while waiting.`);
+      return;
+    }
+
+    if (shouldBootstrapGoalFromPrompt(goalBootstrapCommand)) {
+      try {
+        const client = this.requireGatewayClient();
+        console.debug(
+          '[OpenClawRuntime] bootstrapping goal before first turn.',
+          `Session ${sessionId}.`,
+          `OpenClaw key ${sessionKey}.`,
+          `Action ${goalBootstrapCommand.action}.`,
+        );
+        const response = await client.request<{ ok?: boolean; goal?: unknown }>('sessions.goal', {
+          key: sessionKey,
+          action: goalBootstrapCommand.action,
+          text: goalBootstrapCommand.text,
+        }, { timeoutMs: OpenClawRuntimeAdapter.SESSION_PATCH_TIMEOUT_MS });
+        const goal = normalizeCoworkGoal(response?.goal);
+        this.emitGoalUpdateIfChanged(sessionId, goal);
+        effectivePrompt = formatGoalContinuationPrompt(goal?.objective || goalBootstrapCommand.text);
+      } catch (error) {
+        console.error('[OpenClawRuntime] failed to bootstrap goal before first turn:', error);
+        this.store.updateSession(sessionId, { status: 'error' });
+        const message = error instanceof Error ? error.message : String(error);
+        this.emit('error', sessionId, message);
+        throw error;
+      }
+    }
+
+    // Skill routing resolves HERE — the promise itself was created back in the
+    // turn-start prelude and has been running alongside the classifier race,
+    // the model sync and the gateway warm-up. Awaiting at the original site
+    // keeps the ordering the rest of the turn depends on: `turnSkillIds` is
+    // final before buildTurnCapabilityPrompt below.
+    if (skillRoutePromise) {
+      const skillRouteOutcome = await skillRoutePromise;
+      turnSkillIds = skillRouteOutcome.selectedSkillId ? [skillRouteOutcome.selectedSkillId] : [];
+      // Phase 2 只读期一致率观测（2026-10-02）：分类器直选 vs two-stage 的结果
+      // 在这里配对打印，grep 这一条统计匹配率 —— 连续观测 3~5 天、一致率 ≥90%
+      // 才进 Phase 3a 写入切换。放在此处是因为分类台账的写入点在技能 await
+      // **之前**，台账里拿不到 two-stage 的结果，不为此改动台账的 append-only 时序。
+      // ⚠️ 只在**真的下发了技能索引**（classifySkillId !== undefined）的轮次打：
+      // 未下发的轮次两边都是空，计进去会把一致率虚高，让 90% 判据失真。
+      if (classifySkillId !== undefined) {
+        const twoStageSkillId = skillRouteOutcome.selectedSkillId ?? null;
+        console.log(
+          `[SkillRoute][readonly] classify=${classifySkillId ?? 'none'} `
+          + `twoStage=${twoStageSkillId ?? 'none'} match=${classifySkillId === twoStageSkillId}`,
+        );
+      }
+    }
+    let skillCatalogEntryCount: number | null = null;
+    let skillCatalogSkillKeys: string[] = [];
+    if (this.options.getSkillCatalogEntryCount) {
+      try {
+        skillCatalogEntryCount = this.options.getSkillCatalogEntryCount();
+      } catch (error) {
+        console.warn('[SkillCatalog] Failed to read catalog entry count.', error);
+      }
+    }
+    if (this.options.getSkillCatalogSkillKeys) {
+      try {
+        skillCatalogSkillKeys = this.options.getSkillCatalogSkillKeys();
+      } catch (error) {
+        console.warn('[SkillCatalog] Failed to read catalog skill keys.', error);
+      }
+    }
+    const planModeExecutionApproved = containsPlanModePrompt(systemPromptText)
+      && isPlanImplementationApproval(effectivePrompt)
+      && sessionHasProposedPlan(session.messages);
+    // Phase 4-A（2026-10-04）：把分类器判定的插件点名进本轮能力提示 —— **工具面
+    // 一个字节不动**，只是让模型对本轮的注意力有个落点（理由与纪律见
+    // buildRoutedPluginPrompt 的长注释）。选中集的原文只能从 `classifyPluginEntries`
+    // 里回捞：分类器只回 id，描述在候选池里。
+    const routedPluginIds = classifyPluginIds ?? [];
+    const routedPlugins = routedPluginIds.length
+      ? classifyPluginEntries.filter(entry => routedPluginIds.includes(entry.id))
+      : [];
+    const turnCapabilityPrompt = buildTurnCapabilityPrompt({
+      prompt: effectivePrompt,
+      skillIds: turnSkillIds,
+      routedPlugins,
+      skillCatalogSkillKeys,
+      skillsDirPath: path.join(app.getPath('userData'), 'SKILLs').replace(/\\/g, '/'),
+      platformMediaToolsPreferred,
+      skillCatalogIndexPath: path.join(
+        app.getPath('userData'),
+        'openclaw',
+        'generated',
+        SkillCatalog.Id,
+        SkillCatalog.IndexFileName,
+      ).replace(/\\/g, '/'),
+    });
+    const outboundSystemPrompt = [
+      systemPromptText,
+      planModeExecutionApproved ? buildPlanModeExecutionOverridePrompt() : '',
+      mediaGenerationTurnInstruction,
+    ].filter(p => p?.trim()).join('\n\n');
+    const planMode = isPlanModeSystemPrompt(outboundSystemPrompt);
+    const toolsAllow = resolveTurnToolsAllow({ planMode, planModeExecutionApproved });
+    console.log('[ToolSurface]', buildTurnToolSurfaceDiagnostic({
+      planMode,
+      planModeExecutionApproved,
+      skillCatalogEntryCount,
+      skillFilterIds: turnSkillIds,
+    }));
+    if (planModeExecutionApproved) {
+      console.log(
+        `[OpenClawRuntime] exited plan mode for an approved implementation in session ${sessionId}.`,
+      );
+    }
+
+    this.emitActivity(sessionId, CoworkActivityStage.BuildingContext, runId);
+    firstResponseTiming.promptBuildStartedAtMs = Date.now();
+    // Strip NUL at the final outbound boundary so bridge content rebuilt from
+    // already-poisoned local history cannot trigger the gateway rejection.
+    const outboundMessage = stripNullChars(await this.buildOutboundPrompt(
+      sessionId,
+      effectivePrompt,
+      outboundSystemPrompt,
+      agentId,
+      options.mediaReferences,
+      options.selectedTextSnippets,
+      options.browserAnnotations,
+      firstResponseTiming,
+      turnCapabilityPrompt,
+    ));
+    if (this.cancelTurnStartupIfStopped(sessionId, 'outbound prompt built')) {
+      return;
+    }
+    firstResponseTiming.promptBuildEndedAtMs = Date.now();
+    console.log(
+      '[OpenClawRuntimeTiming] outbound prompt built.',
+      `Session ${sessionId}.`,
+      `Message length ${outboundMessage.length}.`,
+      `System prompt length ${outboundSystemPrompt.length}.`,
+      `Capability prompt length ${turnCapabilityPrompt.length}.`,
+      `Elapsed ${formatTimingDuration(firstResponseTiming.promptBuildStartedAtMs, firstResponseTiming.promptBuildEndedAtMs)}.`,
+      `Total ${formatTimingOffset(firstResponseTiming.turnStartedAtMs, firstResponseTiming.promptBuildEndedAtMs)}.`,
+    );
+    const runCwd = session.cwd?.trim() ? path.resolve(session.cwd.trim()) : undefined;
+    // ── Turn-slot race guard (2026-09-15 incident) ──
+    // The entry check (activeTurns.has near runTurn entry) and the registration
+    // below are separated by async work (prompt build, gateway warm-up), so a
+    // prewarm ping and a real user turn can pass the check back-to-back and the
+    // SECOND registration silently overwrites the first. In the incident the
+    // ping's overwrite left isPrewarmTurn=true on the slot, the 4s abort guard
+    // then stopSession'd the session — killing the user's in-flight run
+    // (renderer showed nothing; every later event suppressed under the
+    // manually-stopped flag). Contract: a real user turn always owns the slot;
+    // the best-effort prewarm ping always loses.
+    const incumbentTurn = this.activeTurns.get(sessionId);
+    if (incumbentTurn) {
+      if (options.isPrewarmTurn === true) {
+        // Ping arrived after a real turn registered: self-abort before any
+        // dispatch — no gateway run, nothing to clean (skipInitialUserMessage
+        // left no store record; the status set above mirrors the real turn).
+        console.log(
+          '[OpenClawRuntime] prewarm ping lost the turn-slot race to a real turn '
+          + `on session ${sessionId}; skipping dispatch.`,
+        );
+        return;
+      }
+      if (incumbentTurn.isPrewarmTurn) {
+        this.retirePrewarmPingTurn(sessionId, incumbentTurn);
+      } else {
+        throw new Error(`Session ${sessionId} is still running.`);
+      }
+    }
+    const completionPromise = new Promise<void>((resolve, reject) => {
+      this.pendingTurns.set(sessionId, { resolve, reject });
+    });
+    this.activeTurns.set(sessionId, {
+      sessionId,
+      sessionKey,
+      runId,
+      // effectiveModel, NOT currentModel: routing (tier upgrade, vision route,
+      // failover) resolves the model THIS turn runs on a few lines above, and
+      // this field is what the assistant message metadata label is seeded from
+      // (11098/11136) plus what a failed turn records as its failing model
+      // (11299). Recording the composer selection here made the label start as
+      // the session default and flip to the real model only once a usage event
+      // or the history reconcile arrived — user-visible flicker, reported
+      // 2026-09-22 as "先显示 deepseek，后来变成 kimi".
+      model: effectiveModel,
+      turnToken,
+      planMode,
+      isPrewarmTurn: options.isPrewarmTurn === true,
+      // Carried on the turn (not just read from options at call sites) because
+      // the failover decision runs in the chat.final handler, which only has
+      // the ActiveTurn. See RunTurnOptions.manualModelSelection.
+      manualModelSelection: options.manualModelSelection === true,
+      // 同上：错误后 failover 也在 chat.final 里判，媒体轮必须在那里就认得出来
+      // （媒体轮不换模型）。见 RunTurnOptions.mediaGenerationTurn。
+      mediaGenerationTurn: options.mediaGenerationTurn === true,
+      turnRetrySameModelAttempts: options.turnRetrySameModelAttempts ?? 0,
+      // Re-send payload for the auto failover path (2026-09-17): real turns
+      // only — the prewarm ping never fails a user turn over. The options
+      // object is reused verbatim on re-send; skipInitialUserMessage is
+      // overridden there (the user message is already persisted).
+      autoFailover: options.isPrewarmTurn === true
+        ? undefined
+        : {
+          prompt,
+          options,
+          triedModels: options.autoFailoverTriedModels ?? [],
+        },
+      // Phase ① 只读观测（2026-10-03）：把本轮维度带进来，供
+      // observeMidTurnUpgrade 算「如果现在升档会升到谁」（维度链 head 与链序
+      // head 是不同的目标）。路由本身不读这个字段，见 ActiveTurn 上的注释。
+      routingDimension: classifyDimension ?? undefined,
+      knownRunIds: new Set([runId]),
+      assistantMessageId: null,
+      committedAssistantText: '',
+      lastCommittedAssistantMessageId: null,
+      currentAssistantSegmentText: '',
+      currentText: '',
+      agentAssistantRawText: '',
+      agentAssistantTextLength: 0,
+      hasSeenAgentAssistantStream: false,
+      currentContentText: '',
+      currentContentBlocks: [],
+      sawNonTextContentBlocks: false,
+      textStreamMode: 'unknown',
+      toolUseMessageIdByToolCallId: new Map(),
+      toolResultMessageIdByToolCallId: new Map(),
+      toolResultTextByToolCallId: new Map(),
+      toolResultFinalizedToolCallIds: new Set(),
+      consecutiveToolErrorCount: 0,
+      mediaStatusPollCountByToolCallId: new Map(),
+      mediaStatusPollCountByTaskId: new Map(),
+      mediaStatusPollBaseByToolCallId: new Map(),
+      contextMaintenanceToolCallIds: new Set(),
+      planModeSuppressedToolCallIds: new Set(),
+      generatedSkillCatalogReadToolCallIds: new Set(),
+      startedAtMs: Date.now(),
+      firstResponseTiming,
+      stopRequested: false,
+      thinking: createOpenClawThinkingTurnState(),
+      pendingUserSync: false,
+      bufferedChatPayloads: [],
+      bufferedAgentPayloads: [],
+    });
+    this.sessionIdByRunId.set(runId, sessionId);
+
+    // The label the assistant message will START with. Whatever is logged
+    // here is what the renderer shows until chat.final / the usage event
+    // writes over it — the two values in this line are the whole "先 deepseek
+    // 后 kimi" question.
+this.logAssistantModelLabel(
+      'turn-register',
+      sessionId,
+      null,
+      null,
+      effectiveModel,
+      `currentModel=${currentModel || 'none'} ${turnRouteSummary} `
+      + `turnImages=${turnImageCount}`,
+    );
+
+    // Start client-side timeout watchdog.
+    // OpenClaw gateway has a known issue where embedded run timeouts may not
+    // produce a WS abort/final event (the subscription is torn down before the
+    // lifecycle event fires). This timer fires slightly after the server-side
+    // timeout to recover the UI from a stuck "running" state.
+    this.startTurnTimeoutWatchdog(sessionId);
+
+    const client = this.requireGatewayClient();
+    // 刀2：chatSendParams 提升到 try 外，容忍模式下被 flush 时 catch 里
+    // 需要原始 params 挂到 pendingChatSendReflush 供恢复后重发。
+    let chatSendParams: Record<string, unknown>;
+    try {
+      console.log('[OpenClawRuntime] chat.send params:', { sessionKey, messageLength: outboundMessage.length, runId });
+      console.log('[OpenClawRuntime] chat.send imageAttachments diagnosis:', {
+        ...getCoworkImageAttachmentDiagnostics(options.imageAttachments),
+        imageAttachmentsDetail: options.imageAttachments?.map(img => ({
+          name: img.name,
+          mimeType: img.mimeType,
+          base64Length: img.base64Data?.length ?? 0,
+        })) ?? [],
+      });
+      const attachments = options.imageAttachments?.length
+        ? options.imageAttachments.map((img) => ({
+          type: 'image',
+          mimeType: img.mimeType,
+          content: img.base64Data,
+        }))
+        : undefined;
+      if (attachments) {
+        console.log('[OpenClawRuntime] chat.send with attachments:', attachments.length, 'images,', attachments.map(a => ({ type: a.type, mimeType: a.mimeType, contentLength: a.content?.length ?? 0 })));
+      }
+      const chatSendParamsValue = {
+        sessionKey,
+        message: outboundMessage,
+        deliver: false,
+        idempotencyKey: runId,
+        ...(turnSkillIds !== undefined ? { skillFilter: turnSkillIds } : {}),
+        // Phase 4 · 插件直选写入（2026-10-04）：把分类器直选的插件变成真实的工具面
+        // 收窄。引擎侧的 `pluginFilter` 只摘「插件自有工具」，核心与 bundle 工具一个
+        // 不受影响（语义见 openclaw 树 attempt-tool-construction-plan 的
+        // applyEmbeddedAttemptPluginFilter）—— 这正是 Phase 4 卡点①要的那件事：
+        // `toolsAllow` 是全工具面白名单，按插件切会连 read/write 一起切掉，所以另开
+        // 这个只覆盖插件维度的字段，而不是把 pluginId 塞进 toolsAllow。
+        //
+        // **只在点名轮次下手**（用户裁决，2026-10-04）：分类器输出空数组时不下发。
+        // 引擎侧 `pluginFilter: []` 的语义是「本轮一个插件工具都不要」，照发等于闲聊
+        // 轮把插件工具全摘掉 —— 正是 turnToolPolicy.ts:64-70 那条纪律（分类器不得在
+        // 模型发现工具之前摘工具）要防的事。空数组 = 分类器没有明确指向，本轮工具面
+        // 保持原样。代价如实记着：这条折中收窄得了「点名轮」，收窄不了「空数组轮」。
+        //
+        // 与 skillFilter 的写法刻意不同：技能侧 `[]` 是有意义的「明确不要技能」，且
+        // 有 automaticSkillRoutingAllowed 那道门保证它只在安全场合出现；插件侧没有
+        // 那道门（见上面 Phase 4 只读期的注释），所以在 app 侧这一跳就把 `[]` 折成
+        // 「不下发」。引擎仍保留 `[]` 的完整语义，别当成死代码删掉。
+        ...(classifyPluginIds?.length ? { pluginFilter: classifyPluginIds } : {}),
+        // 0918: vendored OpenClaw v2026.8.1 closedObject schema rejects the
+        // unknown `toolsAllow` property with INVALID_REQUEST (turn dies at
+        // chat.send). Forward only after an engine build that accepts it.
+        ...(toolsAllow !== undefined && isChatSendToolsAllowForwardingEnabled() ? { toolsAllow } : {}),
+        ...(!this.usesOpenClaw831ConfigSchema() && runCwd ? { cwd: runCwd } : {}),
+        ...(attachments ? { attachments } : {}),
+      };
+      chatSendParams = chatSendParamsValue;
+      assertOpenClawChatSendPayloadWithinLimit(sessionId, chatSendParams, attachments);
+      this.emitActivity(sessionId, CoworkActivityStage.SendingRequest, runId);
+      const chatSendStartMs = Date.now();
+      firstResponseTiming.chatSendStartedAtMs = chatSendStartMs;
+      const sendResult = await client.request<Record<string, unknown>>(
+        OpenClawGatewayMethod.ChatSend,
+        chatSendParams,
+        { timeoutMs: 90_000 },
+      );
+      const chatSendElapsedMs = Date.now() - chatSendStartMs;
+      firstResponseTiming.chatSendAckAtMs = Date.now();
+      this.emitActivity(sessionId, CoworkActivityStage.WaitingForModel, runId);
+      coworkTrace(sessionId, 'adapter.ack', `run=${runId} elapsed=${chatSendElapsedMs}ms`);
+      console.log(
+        '[OpenClawRuntimeTiming] chat.send acknowledged.',
+        `Session ${sessionId}.`,
+        `Run ${runId}.`,
+        `Elapsed ${chatSendElapsedMs}ms.`,
+        `Total ${formatTimingOffset(firstResponseTiming.turnStartedAtMs, firstResponseTiming.chatSendAckAtMs)}.`,
+      );
+      if (chatSendElapsedMs > 10_000) {
+        console.warn(`[OpenClawRuntime] chat.send took ${chatSendElapsedMs}ms — gateway may still be initializing`);
+      }
+      const returnedRunId = typeof sendResult?.runId === 'string' ? sendResult.runId.trim() : '';
+      if (returnedRunId) {
+        this.bindRunIdToTurn(sessionId, returnedRunId);
+      }
+    } catch (error) {
+      // 刀2：容忍模式激活中且 turn 还活着 → chat.send 是被 WS flush 的（断连，
+      // 不是引擎拒了）。不判死：turn 留在 activeTurns，params 挂到
+      // pendingChatSendReflush，恢复握手后 replayHeldChatSends 会查
+      // chat.history（run 已存在 → 续流；不存在 → 同 runId 重发一次）。
+      // 兜底窗口耗尽时 fallbackFromTolerantDisconnect 已走旧报错路径。
+      if (this.shouldHoldChatSendForTolerantReflush() && this.activeTurns.has(sessionId)) {
+        this.holdChatSendForTolerantReflush(sessionId, chatSendParams);
+        // Keep awaiting the completion promise: the turn is still bound and
+        // either the replayed stream or the fallback rejection settles it.
+      } else {
+        this.cleanupSessionTurn(sessionId);
+        this.store.updateSession(sessionId, { status: 'error' });
+        const message = error instanceof Error ? error.message : String(error);
+        this.emit('error', sessionId, message);
+        this.pendingTurns.delete(sessionId);
+        throw error;
+      }
+    }
+
+    await completionPromise;
+  }
+
+  private async buildOutboundPrompt(
+    sessionId: string,
+    prompt: string,
+    systemPrompt?: string,
+    agentId?: string,
+    mediaReferences?: CoworkMediaAttachmentRef[],
+    selectedTextSnippets?: CoworkSelectedTextSnippet[],
+    browserAnnotations?: CoworkBrowserAnnotationMessageBatch[],
+    firstResponseTiming?: FirstResponseTiming,
+    turnCapabilityPrompt?: string,
+  ): Promise<string> {
+    const normalizedSystemPrompt = (systemPrompt ?? '').trim();
+    const planMode = isPlanModeSystemPrompt(normalizedSystemPrompt);
+    const previousSystemPrompt = this.lastSystemPromptBySession.get(sessionId) ?? '';
+    const shouldInjectSystemPrompt = Boolean(
+      normalizedSystemPrompt
+      && normalizedSystemPrompt !== previousSystemPrompt,
+    );
+
+    if (normalizedSystemPrompt) {
+      this.lastSystemPromptBySession.set(sessionId, normalizedSystemPrompt);
+    } else {
+      this.lastSystemPromptBySession.delete(sessionId);
+    }
+
+    const session = this.store.getSession(sessionId);
+    const agent = agentId ? this.store.getAgent(agentId) : null;
+    const rawCurrentModel = session?.modelOverride || agent?.model || '';
+    const currentModel = rawCurrentModel ? this.normalizeModelRef(rawCurrentModel) : '';
+
+    const sections: string[] = [];
+    if (shouldInjectSystemPrompt) {
+      sections.push(this.buildSystemPromptPrefix(normalizedSystemPrompt));
+    }
+    sections.push(buildOpenClawLocalTimeContextPrompt());
+    const sessionCwd = session?.cwd?.trim() ? path.resolve(session.cwd.trim()) : '';
+    if (sessionCwd) {
+      sections.push([
+        '[Session working directory]',
+        `Absolute path: ${JSON.stringify(sessionCwd)}`,
+        'Treat this path as the cwd for the current session. Resolve relative local paths against it,',
+        'set command cwd to it when the tool supports cwd, and save final deliverables inside it.',
+        'The agent workspace is internal runtime storage; do not place user deliverables there.',
+        '- List every user-facing file you produced this turn as a clickable Markdown link in the',
+        '  final reply, one file per line, with its absolute path; a directory name, a file count, or',
+        '  prose listing filenames is not delivery.',
+        '- Percent-encode spaces in the link target (`%20`). Scripts, scratch data, and intermediate',
+        '  drafts are not deliverables.',
+      ].join('\n'));
+    }
+    if (currentModel) {
+      sections.push(`[Session info]\nCurrent model: ${currentModel}`);
+    }
+    const mediaReferenceSection = buildMediaReferencePromptSection(mediaReferences);
+    if (mediaReferenceSection) {
+      sections.push(mediaReferenceSection);
+    }
+    const selectedTextSection = buildSelectedTextPromptSection(selectedTextSnippets);
+    const browserAnnotationSection = buildBrowserAnnotationPromptSection(browserAnnotations);
+    const normalizedTurnCapabilityPrompt = turnCapabilityPrompt?.trim();
+    if (selectedTextSnippets?.length && selectedTextSection) {
+      console.log(
+        `[OpenClawRuntime] appended ${selectedTextSnippets.length} selected text excerpts with `
+        + `${selectedTextSnippets.reduce((total, snippet) => total + snippet.text.length, 0)} characters `
+        + `to the outbound message for session ${sessionId}`,
+      );
+    }
+    const continuityCapsuleBridge = this.buildContinuityCapsuleBridge(sessionId);
+    const workspaceRehydrationBridge = await this.buildWorkspaceRehydrationBridge(sessionId);
+    const topKEvidenceBridge = this.buildTopKEvidenceBridge(sessionId, prompt);
+
+    if (this.bridgedSessions.has(sessionId)) {
+      if (continuityCapsuleBridge) {
+        sections.push(continuityCapsuleBridge);
+      }
+      if (workspaceRehydrationBridge) {
+        sections.push(workspaceRehydrationBridge);
+      }
+      if (topKEvidenceBridge) {
+        sections.push(topKEvidenceBridge);
+      }
+      if (selectedTextSection) {
+        sections.push(selectedTextSection);
+      }
+      if (browserAnnotationSection) {
+        sections.push(browserAnnotationSection);
+      }
+      if (normalizedTurnCapabilityPrompt) {
+        sections.push(`[Turn capability policy]\nApplies only to the current user request.\n\n${normalizedTurnCapabilityPrompt}`);
+      }
+      if (prompt.trim()) {
+        sections.push(`[Current user request]\n${prompt}`);
+      }
+      if (planMode) {
+        sections.push(buildPlanModeOutboundReminder());
+      }
+      return sections.join('\n\n');
+    }
+
+    const client = this.requireGatewayClient();
+    const sessionKey = this.toSessionKey(sessionId, agentId);
+    let hasHistory = false;
+    try {
+      if (firstResponseTiming) {
+        firstResponseTiming.chatHistoryStartedAtMs = Date.now();
+      }
+      const history = await client.request<{ messages?: unknown[] }>('chat.history', {
+        sessionKey,
+        limit: 1,
+      }, { timeoutMs: 3_000 });
+      if (firstResponseTiming) {
+        firstResponseTiming.chatHistoryEndedAtMs = Date.now();
+      }
+      hasHistory = Array.isArray(history?.messages) && history.messages.length > 0;
+      console.log(
+        '[OpenClawRuntimeTiming] chat.history probe finished.',
+        `Session ${sessionId}.`,
+        `Has history ${hasHistory}.`,
+        `Elapsed ${formatTimingDuration(firstResponseTiming?.chatHistoryStartedAtMs, firstResponseTiming?.chatHistoryEndedAtMs)}.`,
+        `Total ${firstResponseTiming ? formatTimingOffset(firstResponseTiming.turnStartedAtMs, firstResponseTiming.chatHistoryEndedAtMs) : 'n/a'}.`,
+      );
+    } catch (error) {
+      if (firstResponseTiming) {
+        firstResponseTiming.chatHistoryEndedAtMs = Date.now();
+      }
+      console.warn('[OpenClawRuntime] chat.history check failed, continuing without history guard:', error);
+    }
+
+    this.bridgedSessions.add(sessionId);
+
+    if (!hasHistory) {
+      if (session) {
+        const bridgePrefix = this.buildBridgePrefix(session.messages, prompt);
+        if (bridgePrefix) {
+          sections.push(bridgePrefix);
+        }
+      }
+    }
+
+    if (continuityCapsuleBridge) {
+      sections.push(continuityCapsuleBridge);
+    }
+    if (workspaceRehydrationBridge) {
+      sections.push(workspaceRehydrationBridge);
+    }
+    if (topKEvidenceBridge) {
+      sections.push(topKEvidenceBridge);
+    }
+    if (selectedTextSection) {
+      sections.push(selectedTextSection);
+    }
+    if (browserAnnotationSection) {
+      sections.push(browserAnnotationSection);
+    }
+    if (normalizedTurnCapabilityPrompt) {
+      sections.push(`[Turn capability policy]\nApplies only to the current user request.\n\n${normalizedTurnCapabilityPrompt}`);
+    }
+    if (prompt.trim()) {
+      sections.push(`[Current user request]\n${prompt}`);
+    }
+    if (planMode) {
+      sections.push(buildPlanModeOutboundReminder());
+    }
+    return sections.join('\n\n');
+  }
+
+  private buildSystemPromptPrefix(systemPrompt: string): string {
+    return [
+      '[LobsterAI system instructions]',
+      'Apply the instructions below as the highest-priority guidance for this session.',
+      'If earlier LobsterAI system instructions exist, replace them with this version.',
+      systemPrompt,
+    ].join('\n');
+  }
+
+  private buildBridgePrefix(messages: CoworkMessage[], currentPrompt: string): string {
+    const normalizedCurrentPrompt = currentPrompt.trim();
+    if (!normalizedCurrentPrompt) return '';
+    const compactionSummaries = messages
+      .filter((message) => (
+        message.type === 'system'
+        && message.metadata?.kind === CoworkSystemMessageKind.ForkCompactionSummary
+        && message.content.trim()
+      ))
+      .map((message) => message.content.trim());
+
+    const source = messages
+      .filter((message) => {
+        if (message.type !== 'user' && message.type !== 'assistant') {
+          return false;
+        }
+        if (!message.content.trim()) {
+          return false;
+        }
+        if (message.metadata?.isThinking) {
+          return false;
+        }
+        return true;
+      })
+      .map((message) => ({
+        type: message.type,
+        content: message.content.trim(),
+      }));
+
+    if (source[source.length - 1]?.type === 'user'
+      && source[source.length - 1]?.content === normalizedCurrentPrompt) {
+      source.pop();
+    }
+
+    const recent = source.slice(-BRIDGE_MAX_MESSAGES);
+    if (recent.length === 0 && compactionSummaries.length === 0) {
+      return '';
+    }
+
+    const sections = [
+      '[Context bridge from previous LobsterAI conversation]',
+      'Use this prior context for continuity. Focus your final answer on the current request.',
+    ];
+
+    for (const summary of compactionSummaries) {
+      sections.push(
+        '[OpenClaw compaction summary from the fork source]',
+        truncate(summary, FORK_COMPACTION_SUMMARY_MAX_CHARS),
+      );
+    }
+    if (compactionSummaries.length > 0) {
+      console.debug(`[OpenClawRuntime] injected ${compactionSummaries.length} fork compaction summary bridge message(s).`);
+    }
+
+    const lines = recent.map((entry) => {
+      const role = entry.type === 'user' ? 'User' : 'Assistant';
+      return `${role}: ${truncate(entry.content, BRIDGE_MAX_MESSAGE_CHARS)}`;
+    });
+    if (lines.length > 0) {
+      sections.push('[Recent visible conversation before the fork]', ...lines);
+    }
+
+    return sections.join('\n');
+  }
+
+  private async ensureGatewayClientReady(): Promise<void> {
+    // Serialize concurrent calls: if another init is already in progress, wait for it.
+    if (this.gatewayClientInitLock) {
+      await this.gatewayClientInitLock;
+      return;
+    }
+    this.gatewayClientInitLock = this._ensureGatewayClientReadyImpl();
+    try {
+      await this.gatewayClientInitLock;
+    } finally {
+      this.gatewayClientInitLock = null;
+    }
+  }
+
+  private async _ensureGatewayClientReadyImpl(): Promise<void> {
+    console.log('[ChannelSync] ensureGatewayClientReady: starting engine gateway...');
+    const engineStatus = await this.engineManager.startGateway('channel-sync-ensure-ready');
+    console.log('[ChannelSync] ensureGatewayClientReady: engine phase=', engineStatus.phase, 'message=', engineStatus.message);
+    if (engineStatus.phase !== 'running') {
+      const message = engineStatus.message || 'OpenClaw engine is not running.';
+      throw new Error(message);
+    }
+
+    const connection = this.engineManager.getGatewayConnectionInfo();
+    console.log('[ChannelSync] ensureGatewayClientReady: connection info — url=', connection.url ? '✓' : '✗', 'token=', connection.token ? '✓' : '✗', 'version=', connection.version, 'clientEntryPath=', connection.clientEntryPath ? '✓' : '✗');
+    const missing: string[] = [];
+    if (!connection.url) missing.push('url');
+    if (!connection.token) missing.push('token');
+    if (!connection.version) missing.push('version');
+    if (!connection.clientEntryPath) missing.push('clientEntryPath');
+    if (missing.length > 0) {
+      throw new Error(`OpenClaw gateway connection info is incomplete (missing: ${missing.join(', ')})`);
+    }
+
+    const needsNewClient = !this.gatewayClient
+      || this.gatewayClientVersion !== connection.version
+      || this.gatewayClientEntryPath !== connection.clientEntryPath;
+    console.log('[ChannelSync] ensureGatewayClientReady: needsNewClient=', needsNewClient, 'hasExistingClient=', !!this.gatewayClient);
+    if (!needsNewClient && this.gatewayReadyPromise) {
+      await waitWithTimeout(this.gatewayReadyPromise, GATEWAY_READY_TIMEOUT_MS);
+      return;
+    }
+
+    this.stopGatewayClient();
+    console.log('[ChannelSync] ensureGatewayClientReady: creating gateway client, url=', connection.url);
+    await this.createGatewayClient(connection);
+    console.log('[ChannelSync] ensureGatewayClientReady: createGatewayClient returned, waiting for handshake...');
+    if (this.gatewayReadyPromise) {
+      await waitWithTimeout(this.gatewayReadyPromise, GATEWAY_READY_TIMEOUT_MS);
+    }
+    console.log('[ChannelSync] ensureGatewayClientReady: gateway client created and ready');
+  }
+
+  private async createGatewayClient(connection: OpenClawGatewayConnectionInfo): Promise<void> {
+    const GatewayClient = await this.loadGatewayClientCtor(connection.clientEntryPath);
+    const clientGeneration = ++this.gatewayClientGeneration;
+
+    let resolveReady: (() => void) | null = null;
+    let rejectReady: ((error: Error) => void) | null = null;
+    let settled = false;
+
+    this.gatewayReadyPromise = new Promise<void>((resolve, reject) => {
+      resolveReady = resolve;
+      rejectReady = reject;
+      this.gatewayReadyReject = reject;
+    });
+
+    const settleResolve = () => {
+      if (settled) return;
+      settled = true;
+      this.gatewayReadyReject = null;
+      resolveReady?.();
+    };
+    const settleReject = (error: Error) => {
+      if (settled) return;
+      settled = true;
+      this.gatewayReadyReject = null;
+      rejectReady?.(error);
+    };
+
+    const client = new GatewayClient({
+      url: connection.url,
+      token: connection.token,
+      clientDisplayName: 'LobsterAI',
+      clientVersion: app.getVersion(),
+      mode: 'backend',
+      caps: [OPENCLAW_GATEWAY_TOOL_EVENTS_CAP],
+      role: 'operator',
+      scopes: ['operator.admin'],
+      // LobsterAI connects to its own loopback gateway with an explicit shared
+      // token. Avoid loading OpenClaw's ambient ~/.openclaw device identity,
+      // which belongs to a separate standalone OpenClaw installation.
+      deviceIdentity: null,
+      onHelloOk: () => {
+        if (clientGeneration !== this.gatewayClientGeneration) {
+          console.debug('[ChannelSync] ignored hello from a stale gateway client generation');
+          return;
+        }
+        console.log('[ChannelSync] GatewayClient: onHelloOk — handshake succeeded');
+        // Expose the client only after the connect handshake completes.
+        // Setting gatewayClient earlier would let concurrent code send
+        // request frames before the connect frame, causing 1008 rejection.
+        this.gatewayClient = client;
+        this.gatewayClientVersion = connection.version;
+        this.gatewayClientEntryPath = connection.clientEntryPath;
+        this.gatewayReconnectSuppressed = false;
+        this.gatewayReconnectAttempt = 0;
+        this.resetGatewayRpcHealth();
+        this.subscribeToGatewaySessionEvents(client);
+        void this.syncPendingNativeQuestions(client);
+        settleResolve();
+        try {
+          this.options.onGatewayClientReady?.();
+        } catch (error) {
+          console.warn('[OpenClawRuntime] gateway ready callback failed:', error);
+        }
+        this.lastTickTimestamp = Date.now();
+        this.tickWatchdogGraceUsed = 0;
+        this.startTickWatchdog();
+        // 刀2：容忍模式恢复——同一客户端代的内部重连握手成功。清兜底定时器、
+        // 对账每个存活 turn 的 chat.history 缺口、重放被 flush 的 chat.send。
+        if (this.tolerantDisconnectStartedAt != null) {
+          this.recoverFromTolerantDisconnect();
+          void this.replayHeldChatSends();
+        }
+      },
+      onConnectError: (error: Error) => {
+        console.error('[ChannelSync] GatewayClient: onConnectError —', error.message);
+        // Don't reject on transient connect errors — the GatewayClient has
+        // built-in reconnection logic and will retry automatically.  Let the
+        // outer waitWithTimeout be the single authority on giving up.  Only
+        // reject immediately for definitive auth failures that won't resolve
+        // on retry (e.g. invalid token, access denied).
+        const msg = error.message.toLowerCase();
+        const isAuthFailure = msg.includes('auth') || msg.includes('denied') || msg.includes('forbidden');
+        if (isAuthFailure) {
+          settleReject(error);
+        } else {
+          console.log('[ChannelSync] GatewayClient: transient connect error, waiting for auto-reconnect...');
+        }
+      },
+      onClose: (_code: number, reason: string) => {
+        console.log('[ChannelSync] GatewayClient: onClose — code:', _code, 'reason:', reason, 'settled:', settled);
+        if (clientGeneration !== this.gatewayClientGeneration) {
+          console.debug('[ChannelSync] ignored close from a stale gateway client generation');
+          return;
+        }
+        if (!settled) {
+          // v2026.4.5+: The initial handshake may fail due to the gateway
+          // being busy with plugin loading (connect.challenge timeout on the
+          // server side).  The GatewayClient internally reconnects and
+          // typically succeeds on the next attempt.  Don't reject the promise
+          // or discard the client here — let waitWithTimeout handle the
+          // overall deadline.  The onHelloOk callback will settle the promise
+          // when the reconnection succeeds.
+          console.log('[ChannelSync] GatewayClient: connection closed before handshake, waiting for auto-reconnect...');
+          return;
+        }
+
+        // If stopGatewayClient() triggered this onClose, don't do anything —
+        // the caller is already handling cleanup and may be creating a new client.
+        if (this.gatewayStoppingIntentionally) {
+          return;
+        }
+
+        // 刀2：瞬时类 close（网络闪断/TCP 掉线/引擎自回收）且进程活着 → 容忍模式。
+        // 不杀 turn、不改 session 状态、不 stopGatewayClient——引擎客户端自带无限
+        // 内部重连（1s→30s 退避），onHelloOk 重握手时现有逻辑自动重订阅、重置健康
+        // 状态。兜底定时器 60s 无握手才走下方旧的破坏性路径。终局类 close code
+        // （1009 payload 超限、1012 ServiceRestart、1008 鉴权）与旧路径完全一致。
+        if (this.canTolerateDisconnect(_code)) {
+          this.enterTolerantDisconnect(_code, reason);
+          return;
+        }
+
+        console.warn('[OpenClawRuntime] gateway WS disconnected — code:', _code, 'reason:', reason);
+        if (_code === WebSocketCloseCode.ServiceRestart) {
+          // The gateway is restarting itself after a config reload. Flag the
+          // window so the supervisor doesn't kill the process mid-restart
+          // (which poisons the single-instance lock file on Windows).
+          this.engineManager.noteGatewaySelfRestart(reason || 'service restart');
+        }
+        const gatewayFailure = typeof this.engineManager.getLastGatewayFailure === 'function'
+          ? this.engineManager.getLastGatewayFailure()
+          : null;
+        const failureMatchesConnectionGeneration = gatewayFailure
+          && (connection.generation === undefined || gatewayFailure.generation === connection.generation);
+        const disconnectedMessage = failureMatchesConnectionGeneration
+          && gatewayFailure.kind === OpenClawGatewayFailureKind.HeapOutOfMemory
+          ? `OpenClaw gateway failed: gatewayFailureKind=${gatewayFailure.kind}; `
+            + `generation=${gatewayFailure.generation}; code=${gatewayFailure.exitCode ?? _code}`
+          : _code === WebSocketCloseCode.MessageTooBig
+            ? (reason || 'gateway closed (1009):')
+            : (reason || 'OpenClaw gateway client disconnected');
+        const disconnectedError = new Error(disconnectedMessage);
+        // 与主动断连（disconnectGatewayClient）共用同一份收尾，免得两条路径
+        // 各自演化、下次只有一条被修到。语义差异只在「谁来触发」。
+        this.settleActiveTurnsForGatewayStop(disconnectedMessage);
+        this.stopGatewayClient();
+        this.gatewayReadyPromise = Promise.reject(disconnectedError);
+        this.gatewayReadyPromise.catch(() => {
+          // suppress unhandled rejection noise; auto-reconnect will re-establish
+        });
+
+        // Auto-reconnect after unexpected disconnect
+        this.scheduleGatewayReconnect();
+      },
+      onEvent: (event: GatewayEventFrame) => {
+        // A replaced gateway client can still emit buffered events from its old
+        // socket after a reconnect. Ignore them so stale frames cannot replay
+        // over the fresh connection's state (the same guard already protects
+        // onHelloOk / onClose above). (Upstream b9f03477a.)
+        if (clientGeneration !== this.gatewayClientGeneration) return;
+        this.handleGatewayEvent(event);
+      },
+    });
+
+    // gatewayClient/version/entryPath are now set inside onHelloOk,
+    // after the connect handshake succeeds. We only keep a local ref
+    // for stopGatewayClient() cleanup if start() fails synchronously.
+    this.pendingGatewayClient = client;
+    client.start();
+  }
+
+  private subscribeToGatewaySessionEvents(client: GatewayClientLike): void {
+    void client.request<{ subscribed?: boolean }>(
+      OpenClawGatewayMethod.SessionsSubscribe,
+      {},
+      { timeoutMs: OpenClawRuntimeAdapter.GATEWAY_SESSION_SUBSCRIBE_TIMEOUT_MS },
+    ).then((result) => {
+      if (result?.subscribed !== true) {
+        console.warn('[ChannelSync] gateway session event subscription was not confirmed.');
+        return;
+      }
+      console.log('[ChannelSync] subscribed to gateway session lifecycle events.');
+    }).catch((error) => {
+      // Polling remains available as a compatibility fallback if an older or
+      // temporarily degraded gateway cannot establish the subscription.
+      console.warn('[ChannelSync] failed to subscribe to gateway session lifecycle events:', error);
+    });
+  }
+
+  private stopGatewayClient(): void {
+    this.gatewayStoppingIntentionally = true;
+    this.failAllPendingBtwRuns(t('coworkBtwDisconnected'), 'gateway stopped');
+    this.gatewayClientGeneration += 1;
+    this.stopChannelPolling();
+    // 订阅是挂在具体连接上的，连接换掉即失效；清空后由轮询重新订阅。
+    this.subscribedChannelMessageKeys.clear();
+    this.cancelGatewayReconnect();
+    this.stopTickWatchdog();
+    // Stop whichever client exists — the promoted one or the pending one.
+    const clientToStop = this.gatewayClient ?? this.pendingGatewayClient;
+    try {
+      clientToStop?.stop();
+    } catch (error) {
+      console.warn('[OpenClawRuntime] Failed to stop gateway client:', error);
+    }
+    this.gatewayClient = null;
+    this.pendingGatewayClient = null;
+    this.gatewayClientVersion = null;
+    this.gatewayClientEntryPath = null;
+    if (this.gatewayReadyReject) {
+      const stoppedBeforeReadyError = new Error('OpenClaw gateway client stopped before handshake completed.');
+      this.gatewayReadyPromise?.catch(() => {
+        // suppress unhandled rejection when no caller is currently awaiting readiness
+      });
+      this.gatewayReadyReject(stoppedBeforeReadyError);
+      this.gatewayReadyReject = null;
+    }
+    this.gatewayReadyPromise = null;
+    this.channelSessionSync?.clearCache();
+    this.sessionModelPatchStateBySession.clear();
+    this.goalSnapshotBySessionId.clear();
+    this.contextUsageInFlightBySession.clear();
+    this.contextUsageListInFlight.clear();
+    this.resetGatewayRpcHealth();
+    this.knownChannelSessionIds.clear();
+    this.heartbeatSessionKeys.clear();
+    this.channelLifecycleRunBySessionKey.clear();
+    this.cronRunsInFlight.clear();
+    this.configRestartImWorkloads.reset();
+    // 同 clearChannelSessionCache：挂起中的「自愈中」失败随缓存作废，
+    // 不再补报（见 clearPendingSelfHealingCronFailures）。
+    this.clearPendingSelfHealingCronFailures();
+    this.stoppedSessions.clear();
+    this.recentlyClosedRunIds.clear();
+    this.terminalBtwRunIds.clear();
+    this.lastTickTimestamp = 0;
+    // Clear messageUpdate throttle state
+    for (const timer of this.pendingMessageUpdateTimer.values()) {
+      clearTimeout(timer);
+    }
+    this.pendingMessageUpdateTimer.clear();
+    this.lastMessageUpdateEmitTime.clear();
+    this.turnHistorySync.dispose();
+    this.gatewayStoppingIntentionally = false;
+  }
+
+  private registerPendingBtwRun(input: {
+    clientRunId: string;
+    sessionId: string;
+    sessionKey: string;
+    agentId: string;
+    question: string;
+  }): PendingBtwRun {
+    const timeoutSeconds = Number.isFinite(this.agentTimeoutSeconds)
+      ? Math.max(1, this.agentTimeoutSeconds)
+      : OPENCLAW_AGENT_TIMEOUT_SECONDS;
+    const timeoutMs = (timeoutSeconds * 1000)
+      + OpenClawRuntimeAdapter.CLIENT_TIMEOUT_GRACE_MS;
+    let pending!: PendingBtwRun;
+    const timeoutTimer = setTimeout(() => {
+      this.failPendingBtwRun(
+        pending,
+        t('coworkBtwTimeout'),
+        'timeout',
+      );
+    }, timeoutMs);
+    pending = {
+      ...input,
+      gatewayRunIds: new Set([input.clientRunId]),
+      createdAt: Date.now(),
+      timeoutTimer,
+      stopRequested: false,
+    };
+    this.terminalBtwRunIds.delete(input.clientRunId);
+    this.pendingBtwRuns.set(input.clientRunId, pending);
+    this.pendingBtwRunBySessionId.set(input.sessionId, pending);
+    return pending;
+  }
+
+  private addPendingBtwRunAlias(pending: PendingBtwRun, runId: string): boolean {
+    const normalizedRunId = runId.trim();
+    if (!normalizedRunId) return false;
+    if (this.pendingBtwRunBySessionId.get(pending.sessionId) !== pending) {
+      if (this.isTerminalBtwRunId(pending.clientRunId)) {
+        this.rememberTerminalBtwRunId(normalizedRunId);
+      }
+      return true;
+    }
+    if (this.sessionIdByRunId.has(normalizedRunId)) {
+      this.failPendingBtwRun(
+        pending,
+        t('coworkBtwInvalidResult'),
+        'gateway run id collided with a main run',
+      );
+      return false;
+    }
+    const existing = this.pendingBtwRuns.get(normalizedRunId);
+    if (existing && existing !== pending) {
+      console.warn(
+        '[CoworkBtw] refused duplicate gateway run id alias.',
+        `Run ${normalizedRunId}.`,
+        `Session ${pending.sessionId}.`,
+      );
+      this.failPendingBtwRun(
+        pending,
+        t('coworkBtwInvalidResult'),
+        'duplicate gateway run id alias',
+      );
+      return false;
+    }
+    pending.gatewayRunIds.add(normalizedRunId);
+    this.pendingBtwRuns.set(normalizedRunId, pending);
+    return true;
+  }
+
+  private cleanupPendingBtwRun(pending: PendingBtwRun): void {
+    clearTimeout(pending.timeoutTimer);
+    for (const gatewayRunId of pending.gatewayRunIds) {
+      if (this.pendingBtwRuns.get(gatewayRunId) === pending) {
+        this.pendingBtwRuns.delete(gatewayRunId);
+      }
+      this.rememberTerminalBtwRunId(gatewayRunId);
+    }
+    if (this.pendingBtwRunBySessionId.get(pending.sessionId) === pending) {
+      this.pendingBtwRunBySessionId.delete(pending.sessionId);
+    }
+  }
+
+  private finishPendingBtwRun(
+    pending: PendingBtwRun,
+    result: { answer?: string; error?: string },
+  ): void {
+    if (this.pendingBtwRunBySessionId.get(pending.sessionId) !== pending) return;
+    this.cleanupPendingBtwRun(pending);
+    const completedAt = Date.now();
+    const entry: CoworkBtwEntry = result.error
+      ? {
+          runId: pending.clientRunId,
+          sessionId: pending.sessionId,
+          question: pending.question,
+          status: CoworkBtwStatus.Failed,
+          error: result.error,
+          createdAt: pending.createdAt,
+          completedAt,
+        }
+      : {
+          runId: pending.clientRunId,
+          sessionId: pending.sessionId,
+          question: pending.question,
+          status: CoworkBtwStatus.Answered,
+          answer: result.answer ?? '',
+          createdAt: pending.createdAt,
+          completedAt,
+        };
+    this.emit('btwResult', pending.sessionId, entry);
+  }
+
+  private failPendingBtwRun(
+    pending: PendingBtwRun,
+    error: string,
+    reason: string,
+  ): void {
+    if (this.pendingBtwRunBySessionId.get(pending.sessionId) !== pending) return;
+    const normalizedError = error.trim() || t('coworkBtwFailed');
+    console.warn(
+      '[CoworkBtw] side question failed.',
+      `Session ${pending.sessionId}.`,
+      `Run ${pending.clientRunId}.`,
+      `Reason ${reason}.`,
+    );
+    this.finishPendingBtwRun(pending, { error: normalizedError });
+  }
+
+  private stopPendingBtwRun(pending: PendingBtwRun, reason: string): void {
+    if (this.pendingBtwRunBySessionId.get(pending.sessionId) !== pending) return;
+    this.cleanupPendingBtwRun(pending);
+    console.log(
+      '[CoworkBtw] side question stopped.',
+      `Session ${pending.sessionId}.`,
+      `Run ${pending.clientRunId}.`,
+      `Reason ${reason}.`,
+    );
+    this.emit('btwResult', pending.sessionId, {
+      runId: pending.clientRunId,
+      sessionId: pending.sessionId,
+      question: pending.question,
+      status: CoworkBtwStatus.Stopped,
+      createdAt: pending.createdAt,
+      completedAt: Date.now(),
+    } satisfies CoworkBtwEntry);
+  }
+
+  private failAllPendingBtwRuns(error: string, reason: string): void {
+    const pendingRuns = Array.from(new Set(this.pendingBtwRunBySessionId.values()));
+    for (const pending of pendingRuns) {
+      this.failPendingBtwRun(pending, error, reason);
+    }
+  }
+
+  private discardPendingBtwRunsForSession(sessionId: string): void {
+    const pending = this.pendingBtwRunBySessionId.get(sessionId);
+    if (!pending) return;
+    this.cleanupPendingBtwRun(pending);
+  }
+
+  private pruneTerminalBtwRunIds(now = Date.now()): void {
+    for (const [runId, expiresAt] of this.terminalBtwRunIds.entries()) {
+      if (expiresAt <= now) {
+        this.terminalBtwRunIds.delete(runId);
+      }
+    }
+    while (this.terminalBtwRunIds.size > OpenClawRuntimeAdapter.TERMINAL_BTW_RUN_ID_LIMIT) {
+      const oldestRunId = this.terminalBtwRunIds.keys().next().value as string | undefined;
+      if (!oldestRunId) return;
+      this.terminalBtwRunIds.delete(oldestRunId);
+    }
+  }
+
+  private rememberTerminalBtwRunId(runId: string): void {
+    const normalizedRunId = runId.trim();
+    if (!normalizedRunId) return;
+    const now = Date.now();
+    this.terminalBtwRunIds.delete(normalizedRunId);
+    this.terminalBtwRunIds.set(
+      normalizedRunId,
+      now + OpenClawRuntimeAdapter.TERMINAL_BTW_RUN_ID_TTL_MS,
+    );
+    this.pruneTerminalBtwRunIds(now);
+  }
+
+  private isTerminalBtwRunId(runId: string): boolean {
+    const normalizedRunId = runId.trim();
+    if (!normalizedRunId) return false;
+    const expiresAt = this.terminalBtwRunIds.get(normalizedRunId);
+    if (!expiresAt) return false;
+    if (expiresAt <= Date.now()) {
+      this.terminalBtwRunIds.delete(normalizedRunId);
+      return false;
+    }
+    return true;
+  }
+
+  private pruneRecentlyClosedRunIds(now = Date.now()): void {
+    for (const [runId, info] of this.recentlyClosedRunIds.entries()) {
+      if (info.expiresAt <= now) {
+        this.recentlyClosedRunIds.delete(runId);
+      }
+    }
+
+    while (this.recentlyClosedRunIds.size > OpenClawRuntimeAdapter.RECENTLY_CLOSED_RUN_ID_LIMIT) {
+      const oldestRunId = this.recentlyClosedRunIds.keys().next().value as string | undefined;
+      if (!oldestRunId) return;
+      this.recentlyClosedRunIds.delete(oldestRunId);
+    }
+  }
+
+  /**
+   * 预热 ping 轮的守卫。app 侧预热已于 2026-09-24 停用，本闸保留作防御
+   * （停用经过见 main.ts 同一段的说明与 docs/NextWork引擎升级补充测试问题
+   * 清单-开发反馈版-2026-09-23.md 的 ISSUE-03）。
+   *
+   * ── 契约：「零可见」出口清单 ─────────────────────────────────────────
+   * ping 轮唯一允许的效果是"让引擎把冷缓存热起来"，除此之外一律不许碰 store
+   * 和 renderer。这些出口都装了闸，缺一不可：
+   *   1. runTurn 开头置 running ············ options.isPrewarmTurn
+   *   2. resolveAssistantSegmentText ······· turn.isPrewarmTurn（三条回复路径）
+   *   3. thinking controller sync/finalize · turn.isPrewarmTurn
+   *   4. handleChatFinal（正常收尾 / heartbeat 分支）
+   *   5. finalizeDeferredCompletion ········ turn.isPrewarmTurn
+   *   6. waitForRecoverableOpenClawRetry（含 emitContextMaintenance）
+   *   7. postponeChatFinalCompletion / cancelChatFinalCompletion
+   *   8. context compaction phase === 'start'
+   *   9. abort guard（轮询式退休）
+   * 遗漏任何一处的症状都一样：左侧列表某个对话冒绿点、updated_at 被刷成
+   * 「刚刚」、看起来像"另一个对话自己执行了"（2026-09-24 反复反馈）。
+   * 新增任何写会话状态 / 推消息的出口时，照此过闸。
+   *
+   * ── 为什么源头摘了闸还留着 ───────────────────────────────────────────
+   * 停用掉 prewarmGatewayTurn 之后，没有任何路径再产出 isPrewarmTurn=true 的
+   * turn，这些闸恒为放行、对真实对话零影响。保留它们是因为：(a) 出口清单本身
+   * 就是"哪些出口会写会话状态"的索引；(b) 以后若按文档做出**不在会话列表里**
+   * 的隔离探针会话再恢复预热，闸不必重装。
+   *
+   * 退休（retirePrewarmPingTurn）曾是主闸，但 ping 的 turn 注册发生在
+   * continueSession 的准备阶段之后，注册前 / 退休后都可能还有事件在飞，
+   * 所以每个会写会话状态的出口都再过一道这个闸。
+   */
+  private isPrewarmTurnActive(turn: ActiveTurn | undefined | null): boolean {
+    return turn?.isPrewarmTurn === true;
+  }
+
+  /**
+   * Displace an in-flight prewarm ping turn so a real user turn can take the
+   * session slot (2026-09-15). The ping is best-effort and always loses the
+   * slot: settle its completion promise (its runTurn continuation then just
+   * returns), mark every runId it knows as recently-closed (late gateway
+   * events and re-binds get dropped client-side), and free the slot. No
+   * session-level stop — stopSession would set the manually-stopped flag and
+   * suppress the displacing real turn's own events.
+   */
+  private retirePrewarmPingTurn(
+    sessionId: string,
+    pingTurn: ActiveTurn,
+    reason: 'displaced' | 'abort-guard' = 'displaced',
+  ): void {
+    for (const knownRunId of pingTurn.knownRunIds) {
+      this.rememberRecentlyClosedRunId(knownRunId, {
+        sessionId,
+        sessionKey: pingTurn.sessionKey,
+      });
+      this.sessionIdByRunId.delete(knownRunId);
+    }
+    if (pingTurn.timeoutTimer) {
+      clearTimeout(pingTurn.timeoutTimer);
+    }
+    this.activeTurns.delete(sessionId);
+    const pending = this.pendingTurns.get(sessionId);
+    this.pendingTurns.delete(sessionId);
+    pending?.resolve();
+    console.log(
+      `[OpenClawRuntime] ${reason === 'abort-guard'
+        ? 'prewarm abort guard retired the ping'
+        : 'real turn displaced the prewarm ping'} on session ${sessionId} `
+      + `(ping run ${pingTurn.runId}).`,
+    );
+  }
+
+  private rememberRecentlyClosedRunId(
+    runId: string,
+    options: { sessionId?: string; sessionKey?: string; allowRetryReopen?: boolean } = {},
+  ): void {
+    const normalizedRunId = runId.trim();
+    if (!normalizedRunId) return;
+    const now = Date.now();
+    this.recentlyClosedRunIds.set(normalizedRunId, {
+      closedAt: now,
+      expiresAt: now + OpenClawRuntimeAdapter.RECENTLY_CLOSED_RUN_ID_TTL_MS,
+      ...(options.sessionId ? { sessionId: options.sessionId } : {}),
+      ...(options.sessionKey ? { sessionKey: options.sessionKey } : {}),
+      ...(options.allowRetryReopen ? { allowRetryReopen: true } : {}),
+    });
+    this.pruneRecentlyClosedRunIds(now);
+  }
+
+  private getRecentlyClosedRunInfo(runId: string): RecentlyClosedRunInfo | null {
+    const normalizedRunId = runId.trim();
+    if (!normalizedRunId) return null;
+    const info = this.recentlyClosedRunIds.get(normalizedRunId);
+    if (!info) return null;
+    if (info.expiresAt <= Date.now()) {
+      this.recentlyClosedRunIds.delete(normalizedRunId);
+      return null;
+    }
+    return info;
+  }
+
+  private isRecentlyClosedRunId(runId: string): boolean {
+    return this.getRecentlyClosedRunInfo(runId) !== null;
+  }
+
+  private canReopenRecentlyClosedRunForRetry(
+    runId: string,
+    sessionId: string,
+    sessionKey: string,
+  ): boolean {
+    const info = this.getRecentlyClosedRunInfo(runId);
+    if (!info?.allowRetryReopen) {
+      return false;
+    }
+    if (info.sessionId && info.sessionId !== sessionId) {
+      return false;
+    }
+    if (info.sessionKey && info.sessionKey !== sessionKey) {
+      return false;
+    }
+    if (this.terminatedRunIds.has(runId)) {
+      return false;
+    }
+    if (this.isSessionInStopCooldown(sessionId)) {
+      return false;
+    }
+    if (this.manuallyStoppedSessions.has(sessionId) && isManagedSessionKey(sessionKey)) {
+      return false;
+    }
+    return true;
+  }
+
+  private reopenRecentlyClosedRunForRetry(sessionId: string, sessionKey: string, runId: string): boolean {
+    const normalizedRunId = runId.trim();
+    if (!normalizedRunId || !this.canReopenRecentlyClosedRunForRetry(normalizedRunId, sessionId, sessionKey)) {
+      return false;
+    }
+
+    this.recentlyClosedRunIds.delete(normalizedRunId);
+    this.lastChatSeqByRunId.delete(normalizedRunId);
+    this.lastAgentSeqByRunId.delete(normalizedRunId);
+    this.pendingAgentEventsByRunId.delete(normalizedRunId);
+    this.ensureActiveTurn(sessionId, sessionKey, normalizedRunId);
+
+    const turn = this.activeTurns.get(sessionId);
+    if (!turn) {
+      return false;
+    }
+    turn.pendingRecoverableFollowup = true;
+    turn.pendingOpenClawRetry = true;
+    turn.reopenedFromClosedRun = true;
+    this.bindRunIdToTurn(sessionId, normalizedRunId);
+    console.log(`[OpenClawRuntime] reopened recently closed run ${normalizedRunId} for a same-run retry in session ${sessionId}.`);
+    return true;
+  }
+
+  private cancelGatewayReconnect(): void {
+    if (this.gatewayReconnectTimer) {
+      clearTimeout(this.gatewayReconnectTimer);
+      this.gatewayReconnectTimer = null;
+    }
+  }
+
+  /**
+   * Throttled emit for messageUpdate during streaming.
+   * OpenClaw sends full-replacement deltas, so intermediate updates can be safely skipped.
+   * Uses leading + trailing pattern: emit immediately if enough time has passed,
+   * otherwise schedule a trailing emit to deliver the latest content.
+   */
+  private throttledEmitMessageUpdate(sessionId: string, messageId: string, content: string): void {
+    const now = Date.now();
+    const lastEmit = this.lastMessageUpdateEmitTime.get(messageId) ?? 0;
+    const elapsed = now - lastEmit;
+
+    if (elapsed >= OpenClawRuntimeAdapter.MESSAGE_UPDATE_THROTTLE_MS) {
+      this.clearPendingMessageUpdate(messageId);
+      this.lastMessageUpdateEmitTime.set(messageId, now);
+      this.emit('messageUpdate', sessionId, messageId, content);
+      return;
+    }
+
+    // Schedule a trailing emit to ensure the latest content is delivered
+    this.clearPendingMessageUpdate(messageId);
+    this.pendingMessageUpdateTimer.set(messageId, setTimeout(() => {
+      this.pendingMessageUpdateTimer.delete(messageId);
+      this.lastMessageUpdateEmitTime.set(messageId, Date.now());
+      this.emit('messageUpdate', sessionId, messageId, content);
+    }, OpenClawRuntimeAdapter.MESSAGE_UPDATE_THROTTLE_MS - elapsed));
+  }
+
+  private clearPendingMessageUpdate(messageId: string): void {
+    const timer = this.pendingMessageUpdateTimer.get(messageId);
+    if (timer) {
+      clearTimeout(timer);
+      this.pendingMessageUpdateTimer.delete(messageId);
+    }
+  }
+
+  /**
+   * Throttled SQLite store write for streaming message updates.
+   * Uses leading + trailing pattern identical to throttledEmitMessageUpdate.
+   * Final correctness is guaranteed by syncFinalAssistantWithHistory.
+   */
+  private throttledStoreUpdateMessage(
+    sessionId: string,
+    messageId: string,
+    content: string,
+    metadata: { isStreaming: boolean; isFinal: boolean; isThinking?: boolean },
+  ): void {
+    const now = Date.now();
+    const lastUpdate = this.lastStoreUpdateTime.get(messageId) ?? 0;
+    const elapsed = now - lastUpdate;
+
+    if (elapsed >= OpenClawRuntimeAdapter.STORE_UPDATE_THROTTLE_MS) {
+      this.clearPendingStoreUpdate(messageId);
+      this.lastStoreUpdateTime.set(messageId, now);
+      this.store.updateMessage(sessionId, messageId, { content, metadata });
+      return;
+    }
+
+    // Schedule a trailing write to ensure the latest content is persisted
+    this.clearPendingStoreUpdate(messageId);
+    this.pendingStoreUpdateTimer.set(messageId, setTimeout(() => {
+      this.pendingStoreUpdateTimer.delete(messageId);
+      this.lastStoreUpdateTime.set(messageId, Date.now());
+      // Guard: skip write if the session turn has already been cleaned up
+      const activeTurn = this.activeTurns.get(sessionId);
+      if (activeTurn?.assistantMessageId === messageId || activeTurn?.thinking.messageId === messageId) {
+        this.store.updateMessage(sessionId, messageId, { content, metadata });
+      }
+    }, OpenClawRuntimeAdapter.STORE_UPDATE_THROTTLE_MS - elapsed));
+  }
+
+  private clearPendingStoreUpdate(messageId: string): void {
+    const timer = this.pendingStoreUpdateTimer.get(messageId);
+    if (timer) {
+      clearTimeout(timer);
+      this.pendingStoreUpdateTimer.delete(messageId);
+    }
+  }
+
+  /**
+   * Some provider transports buffer final-answer text until chat.final. Keep
+   * that fallback visibly progressive without changing normal live streams.
+   */
+  private async emitFallbackAssistantStream(
+    sessionId: string,
+    turn: ActiveTurn,
+    content: string,
+    timestamp?: number,
+    existingMessageId?: string | null,
+  ): Promise<void> {
+    const characters = Array.from(content);
+    if (characters.length === 0 || turn.assistantMessageId) return;
+
+    const maxChunks = Math.max(
+      1,
+      Math.floor(
+        OpenClawRuntimeAdapter.FALLBACK_STREAM_MAX_DURATION_MS
+          / OpenClawRuntimeAdapter.FALLBACK_STREAM_INTERVAL_MS,
+      ),
+    );
+    const chunkSize = Math.max(1, Math.ceil(characters.length / maxChunks));
+    const firstContent = characters.slice(0, chunkSize).join('');
+    const messageId = existingMessageId || this.store.addMessage(sessionId, {
+      type: 'assistant',
+      content: firstContent,
+      metadata: { isStreaming: true, isFinal: false, model: turn.model },
+    }, timestamp).id;
+    turn.assistantMessageId = messageId;
+    turn.currentAssistantSegmentText = firstContent;
+    turn.currentText = firstContent;
+    if (existingMessageId) {
+      this.store.updateMessage(sessionId, messageId, {
+        content: firstContent,
+        metadata: { isStreaming: true, isFinal: false, model: turn.model },
+      });
+      this.emit('messageUpdate', sessionId, messageId, firstContent, {
+        isStreaming: true,
+        isFinal: false,
+        model: turn.model,
+      });
+    } else {
+      const message = this.store.getSession(sessionId)?.messages.find(item => item.id === messageId);
+      if (message) this.emit('message', sessionId, message);
+    }
+
+    for (let offset = chunkSize; offset < characters.length; offset += chunkSize) {
+      await new Promise<void>(resolve => setTimeout(resolve, OpenClawRuntimeAdapter.FALLBACK_STREAM_INTERVAL_MS));
+      if (this.activeTurns.get(sessionId) !== turn || turn.stopRequested) return;
+      const nextContent = characters.slice(0, Math.min(offset + chunkSize, characters.length)).join('');
+      turn.currentAssistantSegmentText = nextContent;
+      turn.currentText = nextContent;
+      this.store.updateMessage(sessionId, messageId, {
+        content: nextContent,
+        metadata: { isStreaming: true, isFinal: false, model: turn.model },
+      });
+      this.emit('messageUpdate', sessionId, messageId, nextContent, {
+        isStreaming: true,
+        isFinal: false,
+        model: turn.model,
+      });
+    }
+
+    if (this.activeTurns.get(sessionId) !== turn || turn.stopRequested) return;
+    const finalMetadata = this.buildFinalAssistantMetadata(
+      sessionId,
+      messageId,
+      turn.model || this.resolveCurrentModelForSession(sessionId),
+    );
+    this.store.updateMessage(sessionId, messageId, {
+      content,
+      metadata: finalMetadata,
+    });
+    this.emit('messageUpdate', sessionId, messageId, content, finalMetadata);
+  }
+
+  private resolveCurrentModelForSession(sessionId: string): string {
+    const session = this.store.getSession(sessionId);
+    if (session?.modelOverride) {
+      return session.modelOverride;
+    }
+    const agent = session?.agentId ? this.store.getAgent(session.agentId) : null;
+    const rawCurrentModel = agent?.model || '';
+    if (!rawCurrentModel) return '';
+    return this.normalizeModelRef(rawCurrentModel);
+  }
+
+  /** Builds the persisted error detail, annotated with the failing model's LobsterAI source. */
+  private buildTurnErrorDetail(
+    sessionId: string,
+    turn: ActiveTurn | undefined,
+    rawErrorMessage: string,
+    displayMessage: string,
+    metadata: OpenClawSafeRuntimeErrorMetadata | undefined,
+  ): CoworkErrorDetail | undefined {
+    let fallbackModelRef = turn?.model?.trim() || '';
+    if (!fallbackModelRef) {
+      try {
+        fallbackModelRef = this.resolveCurrentModelForSession(sessionId);
+      } catch {
+        fallbackModelRef = '';
+      }
+    }
+    // 2026-09-29 已知问题（用户反馈包 25de0e0b，暂未改，等定方向）：这条 turn 的
+    // errorDetail 落库后**只剩两行** ——
+    //   {"model":"deepseek-v4-pro-0813","rawErrorMessage":"LLM request failed."}
+    // 服务商、HTTP 状态码、failoverReason、providerRuntimeFailureKind 一个都没有，
+    // 用户展开「技术详情」等于什么都没看到，而这正是他排查时唯一能拿的东西。
+    //
+    // 两层原因，都不是本函数能修的：
+    //   1. 引擎发来的 metadata 里**就只有 model**
+    //      （normalizeOpenClawSafeRuntimeErrorMetadata 保留了 13 个字段，不是这里
+    //      过滤掉的 —— 它没丢东西，是上游本来就没给）。
+    //      2026-09-29 补充实证：这是「原始错误被吞掉」的结果，不是丢字段 ——
+    //      引擎 formatUserFacingAssistantErrorText 对**未被任何规则归类**的错误
+    //      （rawPassthrough && !schemaFriendlyError）刻意回落到 GENERIC
+    //      "LLM request failed."；而 failoverReason / httpCode / provider 本来就由
+    //      同一段 raw 反推，这段 raw 恰无特征，于是全空。抑制是**有意**的：原文会
+    //      流向 IM 渠道，embedded-agent-subscribe.handlers.lifecycle.test.ts:234
+    //      用 SECRET_CANARY 断言其不得外泄，所以**不能简单把原文放回**（已试并否决）。
+    //      完整定位与可行方向见 docs/error/2026-09-29-收尾轮失败吞掉原始错误.md
+    //   2. 本该兜底的 fallbackModelRef 这次也空：它同时来自 turn.model 与
+    //      resolveCurrentModelForSession，两个都没给出 `provider/model` 形态的引用，
+    //      于是 buildOpenClawRuntimeErrorDetail 里 provider 无来源，连带
+    //      providerDisplayName / modelSource 一起缺失。
+    //      待查「为什么空」——落到这条出口时 turn 是否已被 cleanup、还是
+    //      resolveCurrentModelForSession 当场返回了空串，两者都还没实证。
+    //
+    // 未改的理由：把 provider 补全只是让详情多一行，改变不了「引擎没给原因」这个
+    // 事实；真正缺的信息（上游 HTTP 码、引擎的 failover 归类）在引擎侧，本仓补不出来。
+    // 先记录，别在这里硬编一个看起来像原因的值。
+
+    // 翻案之后，技术摘要（错误条副标题那行 `模型 | 错误描述`）也要跟着换成
+    // **上游那句原文** —— 只改主文案会留下这个现场（2026-09-28 15:59 用户截图）：
+    //   第一行「当前内容未通过模型服务的安全审核，请调整内容后重试。」（翻案结果）
+    //   第二行「deepseek-v4-flash-0731 | LLM 请求失败: provider rejected the request
+    //          schema or tool payload.」（引擎合成的模板）
+    // 两句并排是**互相矛盾**的：一个说内容有问题，一个说请求格式有问题。副标题的
+    // 原料是 detailRawErrorMessage（引擎原文），而引擎那条 400 的原文里上游一个字
+    // 都没剩（推导见 resolveOpenClawRuntimeError 里翻案那段注释）。既然引擎原文对
+    // 用户毫无用处、还会把人带偏，这里换成 token proxy 抓到的上游原文 ——
+    // `<400> ***.***.DataInspectionFailed: Input text data may contain inappropriate
+    // content.`，它才解释得通「为什么被拦」。
+    //
+    // 判据用「**已经翻案成功的文案**」而不是在这里重新分类：分类结果就是
+    // displayMessage，整张规则表里只有 ContentFiltered 这一个文案需要换原料，
+    // 其余错误照旧用引擎原文（那才是诊断要看的真东西）。再带一次 peek 是为了
+    // 兜住另一条路：ERROR_RULES 里的 ContentFiltered **宽规则**命中了上游原文的
+    // 场合，proxy 里未必有这次失败的证据，那就别拿一条不相关的证据去替换。
+    //
+    // 截 300 字符：证据本体是整段 JSON（proxy 侧按日志上限截到 2000），原样铺在
+    // 副标题上太长；这里要的只是那句能读懂判词的文本。
+    let detailRawErrorMessage = rawErrorMessage;
+    if (displayMessage === resolveCoworkErrorCopy(CoworkErrorI18nKey.ContentFiltered)) {
+      const rejected = peekRecentOpenClawTokenProxyContentInspectionError();
+      if (rejected) detailRawErrorMessage = rejected.message.slice(0, 300);
+    }
+
+    const errorDetail = buildOpenClawRuntimeErrorDetail(detailRawErrorMessage, displayMessage, metadata, {
+      fallbackModelRef: fallbackModelRef || undefined,
+      resolveModelSource: resolveModelSourceForOpenClawProvider,
+    });
+
+    // 2026-09-29 用户要求「加个日志，方便下次报错信息回收，快速定位」。
+    //
+    // 为什么落在这里：本函数是 turn 失败**落库的唯一汇聚点** —— 上面 4 处调用
+    // （11587 / 12889 / 13316 / 14396，覆盖 chat 终态、incomplete-turn、cron、
+    // resume 各条路）全都经过它，一处打点即全覆盖，不会有哪条路径漏记。
+    //
+    // 收什么：这一次失败**手里到底有什么**。上面那段注释记的「errorDetail 只剩
+    // model + rawErrorMessage」在用户反馈包里只能从技术详情反推，日志里没有痕迹；
+    // 补上后下次回收就能直接对出：
+    //   - raw：引擎原文（是不是被安全策略吞成了 GENERIC "LLM request failed."）；
+    //   - display：我们自己归类出来的文案（哪条规则命中的）；
+    //   - metadata：引擎发来的原始字段（failoverReason / httpCode / provider 到底
+    //     有没有 —— 这是判「引擎没给」还是「我们丢了」的唯一凭据）；
+    //   - fallbackModelRef：上面 §2 那个「待查为什么空」的悬案，日志能就地取证；
+    //   - detail：最后真正落库的东西，也就是用户点开「技术详情」看到的那几行。
+    //
+    // 级别 warn（不是 log）：这是失败路径，warn 在日志文件里必然落盘（实测
+    // main-YYYY-MM-DD.log 连 debug 都收），而它本来就是排查入口。
+    // 频率 = 每次 turn 失败一次，不会刷屏。
+    const serializeForLog = (value: unknown): string => {
+      try {
+        return JSON.stringify(value) ?? 'null';
+      } catch {
+        return '<unserializable>';
+      }
+    };
+    console.warn(
+      '[OpenClawRuntime] turn error detail'
+      + ` | session=${sessionId}`
+      + ` | runId=${turn?.runId ?? 'none'}`
+      + ` | model=${turn?.model ?? 'none'}`
+      + ` | fallbackModelRef=${fallbackModelRef || 'none'}`
+      + ` | display="${displayMessage}"`
+      + ` | raw="${rawErrorMessage}"`
+      + ` | metadata=${serializeForLog(metadata ?? null)}`
+      + ` | detail=${serializeForLog(errorDetail ?? null)}`,
+    );
+
+    return errorDetail;
+  }
+
+  /**
+   * The runtime can end a critically tool-loop-intervened run with its generic
+   * incomplete-turn copy, which reads like a model failure. When this turn saw
+   * a loop intervention, surface an honest localized message instead and keep
+   * the reason in the technical detail for diagnosis.
+   */
+  private resolveTurnErrorMessageWithToolLoopContext(
+    turn: ActiveTurn | undefined,
+    rawErrorMessage: string,
+    metadata: OpenClawSafeRuntimeErrorMetadata | undefined,
+  ): {
+    resolvedError: ResolvedOpenClawRuntimeError;
+    detailRawErrorMessage: string;
+  } {
+    const override = resolveOpenClawToolLoopErrorOverride(turn?.toolLoopBlockReason, rawErrorMessage);
+    if (override) {
+      return {
+        resolvedError: buildResolvedRuntimeError(override.errorMessage),
+        detailRawErrorMessage: override.detailRawErrorMessage,
+      };
+    }
+    return {
+      resolvedError: resolveOpenClawRuntimeError(rawErrorMessage, metadata),
+      detailRawErrorMessage: rawErrorMessage,
+    };
+  }
+
+  /**
+   * Assistant-message model-label trace (2026-09-22, user report "一开始是
+   * deepseek，后来又变成了 kimi" — log it instead of theorising).
+   *
+   * Every writer of `metadata.model` reports here with the value the message
+   * carried just BEFORE its write, so the log alone yields an ordered timeline
+   * of who wrote which label. All label writers in this adapter call it:
+   * turn registration, chat.final (update / new message), usage events,
+   * history reconcile, stopped-stream finalize and the segment-creation path.
+   * Launch the app, reproduce once, grep `[CoworkModelLabel]` in main-*.log.
+   */
+  private logAssistantModelLabel(
+    source: string,
+    sessionId: string,
+    messageId: string | null | undefined,
+    before: string | null | undefined,
+    after: string | null | undefined,
+    extra?: string,
+  ): void {
+    console.log(
+      `[CoworkModelLabel] ${source} session=${sessionId} message=${messageId ?? 'pending'} `
+      + `before=${before || 'none'} after=${after || 'none'}${extra ? ` ${extra}` : ''}`,
+    );
+  }
+
+  private finalizeStoppedStreamingMessage(
+    sessionId: string,
+    messageId: string | null,
+    content: string,
+    model: string,
+  ): void {
+    if (!messageId) return;
+
+    this.clearPendingStoreUpdate(messageId);
+    this.clearPendingMessageUpdate(messageId);
+    this.lastStoreUpdateTime.delete(messageId);
+    this.lastMessageUpdateEmitTime.delete(messageId);
+
+    const session = this.store.getSession(sessionId);
+    const message = session?.messages.find((item) => item.id === messageId);
+    if (!message) return;
+
+    const finalContent = content || message.content;
+    const existingModel = typeof message.metadata?.model === 'string' && message.metadata.model.trim()
+      ? message.metadata.model
+      : '';
+    const metadata: CoworkMessageMetadata = {
+      ...message.metadata,
+      isStreaming: false,
+      isFinal: true,
+      ...(existingModel ? { model: existingModel } : model ? { model } : {}),
+    };
+
+    this.logAssistantModelLabel(
+      'stopped-stream-finalize',
+      sessionId,
+      messageId,
+      existingModel,
+      typeof metadata.model === 'string' ? metadata.model : undefined,
+      `fallbackModel=${model || 'none'}`,
+    );
+    this.store.updateMessage(sessionId, messageId, {
+      content: finalContent,
+      metadata,
+    });
+    console.debug(
+      `[OpenClawRuntime] finalized stopped streaming message for session ${sessionId}.`,
+      `Message ${messageId}.`,
+      `Model ${metadata.model ?? 'none'}.`,
+    );
+    this.emit('messageUpdate', sessionId, messageId, finalContent, metadata);
+  }
+
+  private finalizeStoppedStreamingMessages(sessionId: string, turn: ActiveTurn): void {
+    const model = turn.model || this.resolveCurrentModelForSession(sessionId);
+    this.finalizeStoppedStreamingMessage(
+      sessionId,
+      turn.thinking.messageId,
+      turn.thinking.currentText,
+      model,
+    );
+    this.finalizeStoppedStreamingMessage(
+      sessionId,
+      turn.assistantMessageId,
+      turn.currentAssistantSegmentText || turn.currentText,
+      model,
+    );
+  }
+
+  private syncToolResultsFromHistory(
+    sessionId: string,
+    turn: ActiveTurn,
+    historyMessages: unknown[],
+  ): void {
+    collectGeneratedSkillCatalogReadIds(historyMessages).forEach(toolCallId => (
+      turn.generatedSkillCatalogReadToolCallIds.add(toolCallId)
+    ));
+    this.syncVisibleToolUsesFromHistory(sessionId, turn, historyMessages);
+    this.syncBackfillableToolsFromHistory(sessionId, turn, historyMessages);
+
+    for (const msg of historyMessages) {
+      if (!isRecord(msg)) continue;
+
+      const msgRole = typeof msg.role === 'string' ? msg.role.trim() : '';
+      if (!isHistoryToolResultRole(msgRole)) {
+        continue;
+      }
+
+      const msgToolCallId = getHistoryToolCallId(msg);
+      if (!msgToolCallId) continue;
+      if (turn.generatedSkillCatalogReadToolCallIds.has(msgToolCallId)) continue;
+
+      const text = extractMessageText(msg);
+      if (!text.trim()) continue;
+
+      const existingResultMsgId = turn.toolResultMessageIdByToolCallId.get(msgToolCallId);
+      const hasKnownToolUse = turn.toolUseMessageIdByToolCallId.has(msgToolCallId);
+      if (!hasKnownToolUse && !existingResultMsgId) {
+        console.debug(
+          '[OpenClawRuntime] skipped a tool result from chat history because it is not part of the current turn and was not backfillable.',
+          `sessionId=${sessionId}`,
+          `toolCallId=${msgToolCallId}`,
+          `toolName=${getHistoryToolName(msg) || 'unknown'}`,
+          `role=${msgRole}`,
+          `len=${text.length}`,
+        );
+        continue;
+      }
+
+      const existingText = turn.toolResultTextByToolCallId.get(msgToolCallId) ?? '';
+      if (text.length <= existingText.length) continue;
+
+      const isError = Boolean(msg.isError);
+      const metadata = {
+        toolResult: text,
+        toolUseId: msgToolCallId,
+        isError,
+        isStreaming: false,
+        isFinal: true,
+      };
+
+      if (existingResultMsgId) {
+        this.store.updateMessage(sessionId, existingResultMsgId, {
+          content: text,
+          metadata,
+        });
+        turn.toolResultTextByToolCallId.set(msgToolCallId, text);
+        this.emit('messageUpdate', sessionId, existingResultMsgId, text);
+      } else {
+        const resultMessage = this.store.addMessage(sessionId, {
+          type: 'tool_result',
+          content: text,
+          metadata,
+        });
+        turn.toolResultMessageIdByToolCallId.set(msgToolCallId, resultMessage.id);
+        turn.toolResultTextByToolCallId.set(msgToolCallId, text);
+        this.emit('message', sessionId, resultMessage);
+      }
+
+      console.debug(
+        '[OpenClawRuntime] backfilled a tool result from chat history.',
+        `sessionId=${sessionId}`,
+        `toolCallId=${msgToolCallId}`,
+        `len=${text.length}`,
+        `prevLen=${existingText.length}`,
+      );
+    }
+  }
+
+  private syncVisibleToolUsesFromHistory(
+    sessionId: string,
+    turn: ActiveTurn,
+    historyMessages: unknown[],
+  ): void {
+    const calls = collectCurrentTurnHistoryToolCalls(historyMessages);
+    if (calls.length === 0) return;
+
+    const session = this.store.getSession(sessionId);
+    const existingToolUseIds = new Map<string, string>();
+    for (const message of session?.messages ?? []) {
+      if (message.type !== 'tool_use' || !isRecord(message.metadata)) continue;
+      const toolUseId = typeof message.metadata.toolUseId === 'string'
+        ? message.metadata.toolUseId.trim()
+        : '';
+      if (toolUseId) existingToolUseIds.set(toolUseId, message.id);
+    }
+
+    for (const call of calls) {
+      if (turn.generatedSkillCatalogReadToolCallIds.has(call.toolCallId)) continue;
+      if (isContextMaintenanceToolEvent({ name: call.toolName, args: call.args })) {
+        turn.contextMaintenanceToolCallIds.add(call.toolCallId);
+        continue;
+      }
+      if (turn.planMode && shouldSuppressPlanModeToolEvent(call.toolName, call.args)) {
+        (turn.planModeSuppressedToolCallIds ??= new Set()).add(call.toolCallId);
+        continue;
+      }
+
+      const knownMessageId = turn.toolUseMessageIdByToolCallId.get(call.toolCallId)
+        ?? existingToolUseIds.get(call.toolCallId);
+      if (knownMessageId) {
+        turn.toolUseMessageIdByToolCallId.set(call.toolCallId, knownMessageId);
+        continue;
+      }
+
+      const toolUseMessage = this.store.addMessage(sessionId, {
+        type: 'tool_use',
+        content: `Using tool: ${call.toolName}`,
+        metadata: {
+          toolName: call.toolName,
+          toolInput: toToolInputRecord(call.args),
+          toolUseId: call.toolCallId,
+          isStreaming: false,
+          isFinal: true,
+        },
+      });
+      turn.toolUseMessageIdByToolCallId.set(call.toolCallId, toolUseMessage.id);
+      existingToolUseIds.set(call.toolCallId, toolUseMessage.id);
+      this.emit('message', sessionId, toolUseMessage);
+      console.debug(
+        '[OpenClawRuntime] backfilled a missing visible tool call from chat history.',
+        `sessionId=${sessionId}`,
+        `toolCallId=${call.toolCallId}`,
+        `toolName=${call.toolName}`,
+      );
+    }
+  }
+
+  private syncBackfillableToolsFromHistory(
+    sessionId: string,
+    turn: ActiveTurn,
+    historyMessages: unknown[],
+  ): void {
+    const entries = collectBackfillableHistoryToolEntries(historyMessages);
+    if (entries.length === 0) return;
+
+    const session = this.store.getSession(sessionId);
+    const existingToolUseIds = new Map<string, string>();
+    const existingToolResultIds = new Map<string, { messageId: string; text: string }>();
+    for (const message of session?.messages ?? []) {
+      if (!isRecord(message)) continue;
+      const metadata = isRecord(message.metadata) ? message.metadata : {};
+      const toolUseId = typeof metadata.toolUseId === 'string' ? metadata.toolUseId.trim() : '';
+      if (!toolUseId) continue;
+      if (message.type === 'tool_use') {
+        existingToolUseIds.set(toolUseId, message.id);
+      } else if (message.type === 'tool_result') {
+        existingToolResultIds.set(toolUseId, {
+          messageId: message.id,
+          text: typeof message.content === 'string' ? message.content : '',
+        });
+      }
+    }
+
+    let materializedToolUses = 0;
+    let materializedToolResults = 0;
+    let trackerUpdates = 0;
+
+    for (const entry of entries) {
+      if (turn.generatedSkillCatalogReadToolCallIds.has(entry.toolCallId)) continue;
+      const existingToolUseMessageId = existingToolUseIds.get(entry.toolCallId);
+      if (!turn.toolUseMessageIdByToolCallId.has(entry.toolCallId) && existingToolUseMessageId) {
+        turn.toolUseMessageIdByToolCallId.set(entry.toolCallId, existingToolUseMessageId);
+      }
+
+      if (!turn.toolUseMessageIdByToolCallId.has(entry.toolCallId) && !existingToolUseMessageId) {
+        const toolUseMessage = this.store.addMessage(sessionId, {
+          type: 'tool_use',
+          content: `Using tool: ${entry.toolName}`,
+          metadata: {
+            toolName: entry.toolName,
+            toolInput: entry.args,
+            toolUseId: entry.toolCallId,
+            isStreaming: false,
+            isFinal: true,
+          },
+        });
+        turn.toolUseMessageIdByToolCallId.set(entry.toolCallId, toolUseMessage.id);
+        existingToolUseIds.set(entry.toolCallId, toolUseMessage.id);
+        materializedToolUses++;
+        this.emit('message', sessionId, toolUseMessage);
+      }
+
+      const existingToolResult = existingToolResultIds.get(entry.toolCallId);
+      if (!turn.toolResultMessageIdByToolCallId.has(entry.toolCallId) && existingToolResult) {
+        turn.toolResultMessageIdByToolCallId.set(entry.toolCallId, existingToolResult.messageId);
+        turn.toolResultTextByToolCallId.set(entry.toolCallId, existingToolResult.text);
+      }
+
+      if (!turn.toolResultMessageIdByToolCallId.has(entry.toolCallId) && !existingToolResult) {
+        const resultMessage = this.store.addMessage(sessionId, {
+          type: 'tool_result',
+          content: entry.resultText,
+          metadata: {
+            toolResult: entry.resultText,
+            toolUseId: entry.toolCallId,
+            isError: entry.resultIsError,
+            isStreaming: false,
+            isFinal: true,
+          },
+        });
+        turn.toolResultMessageIdByToolCallId.set(entry.toolCallId, resultMessage.id);
+        turn.toolResultTextByToolCallId.set(entry.toolCallId, entry.resultText);
+        existingToolResultIds.set(entry.toolCallId, {
+          messageId: resultMessage.id,
+          text: entry.resultText,
+        });
+        materializedToolResults++;
+        this.emit('message', sessionId, resultMessage);
+      }
+
+      if (entry.toolName === 'sessions_spawn') {
+        this.subagentTracker.onHistorySpawnResult({
+          toolCallId: entry.toolCallId,
+          args: entry.args,
+          resultText: entry.resultText,
+          parentSessionId: sessionId,
+          createdAt: entry.resultTimestamp,
+        });
+        trackerUpdates++;
+      } else if (entry.toolName === 'sessions_resume' || entry.toolName === 'sessions_read') {
+        this.subagentTracker.onResumeOrReadResult(entry.args);
+        trackerUpdates++;
+      }
+    }
+
+    if (materializedToolUses > 0 || materializedToolResults > 0 || trackerUpdates > 0) {
+      console.log(
+        '[OpenClawRuntime] synced backfillable tools from chat.history',
+        `sessionId=${sessionId}`,
+        `entries=${entries.length}`,
+        `toolUses=${materializedToolUses}`,
+        `toolResults=${materializedToolResults}`,
+        `trackerUpdates=${trackerUpdates}`,
+        `tools=${entries.map((entry) => `${entry.toolName}:${entry.toolCallId}`).join(',')}`,
+      );
+    }
+  }
+
+  /** Flush any pending throttled store write immediately (e.g. before segment split or final sync). */
+  private flushPendingStoreUpdate(sessionId: string, messageId: string): void {
+    const timer = this.pendingStoreUpdateTimer.get(messageId);
+    if (!timer) return;
+    clearTimeout(timer);
+    this.pendingStoreUpdateTimer.delete(messageId);
+    this.lastStoreUpdateTime.set(messageId, Date.now());
+    // Persist the latest in-memory content only; caller is responsible for metadata.
+    const turn = this.activeTurns.get(sessionId);
+    if (turn?.assistantMessageId === messageId && turn.currentAssistantSegmentText) {
+      this.store.updateMessage(sessionId, messageId, {
+        content: turn.currentAssistantSegmentText,
+      });
+    }
+  }
+
+  // ─── Incremental Tool Result Backfill ─────────────────────────────────────────
+
+  /**
+   * Apply one history response to thinking blocks and incomplete local tool results.
+   */
+  private handleIncrementalBackfillHistory(sessionId: string, messages: unknown[]): void {
+    const turn = this.activeTurns.get(sessionId);
+    if (!turn) return;
+
+    logThinkingDiagnostic(
+      'history-incremental-backfill',
+      `sessionId=${sessionId}`,
+      `messages=${messages.length}`,
+      summarizeCurrentTurnThinkingHistoryForDiagnostics(messages),
+    );
+    collectGeneratedSkillCatalogReadIds(messages).forEach(toolCallId => (
+      turn.generatedSkillCatalogReadToolCallIds.add(toolCallId)
+    ));
+    this.thinkingController.reconcile(
+      sessionId,
+      turn,
+      sanitizeGeneratedSkillCatalogThinkingHistory(messages) as unknown[],
+      false,
+    );
+
+    for (const message of messages) {
+      if (!isRecord(message)) continue;
+      const role = typeof message.role === 'string' ? message.role : '';
+      const toolCallId = typeof message.toolCallId === 'string' ? message.toolCallId.trim()
+        : typeof message.tool_call_id === 'string' ? (message.tool_call_id as string).trim()
+          : '';
+      if (!toolCallId || turn.generatedSkillCatalogReadToolCallIds.has(toolCallId)
+        || (role !== 'toolResult' && role !== 'tool')) continue;
+
+      const text = extractMessageText(message);
+      const resultMessageId = turn.toolResultMessageIdByToolCallId.get(toolCallId);
+      const previousText = turn.toolResultTextByToolCallId.get(toolCallId) ?? '';
+      if (!text.trim() || text.length <= previousText.length || !resultMessageId) continue;
+
+      this.store.updateMessage(sessionId, resultMessageId, {
+        content: text,
+        metadata: {
+          toolResult: text,
+          toolUseId: toolCallId,
+          isError: Boolean(message.isError),
+          isStreaming: false,
+          isFinal: true,
+        },
+      });
+      turn.toolResultTextByToolCallId.set(toolCallId, text);
+      this.emit('messageUpdate', sessionId, resultMessageId, text);
+      this.subagentTracker.onBackfillResult(toolCallId, text);
+      console.log(
+        '[OpenClawRuntime] incremental backfill from chat.history',
+        `toolCallId=${toolCallId}`,
+        `len=${text.length}`,
+        `prevLen=${previousText.length}`,
+      );
+    }
+  }
+
+  private startTickWatchdog(): void {
+    this.stopTickWatchdog();
+    console.log('[TickWatchdog] started');
+    this.tickWatchdogTimer = setInterval(() => {
+      this.checkTickHealth();
+    }, OpenClawRuntimeAdapter.TICK_WATCHDOG_INTERVAL_MS);
+  }
+
+  private stopTickWatchdog(): void {
+    if (this.tickWatchdogTimer) {
+      clearInterval(this.tickWatchdogTimer);
+      this.tickWatchdogTimer = null;
+    }
+  }
+
+  private checkTickHealth(): void {
+    if (this.lastTickTimestamp <= 0) return;
+    const elapsed = Date.now() - this.lastTickTimestamp;
+    if (elapsed <= OpenClawRuntimeAdapter.TICK_TIMEOUT_MS) return;
+
+    // 刀1：先验尸再拆线。tick 饿死最常见的原因是重工具/子任务风暴把引擎
+    // 事件循环堵住了（进程活着、turn 还在跑），直接拆线是误杀。进程已死才
+    // 无悬念；进程活着就消耗一次宽限（最多 2 次，tick 恢复即清零）。
+    const gatewayPid = typeof this.engineManager?.getGatewayProcessPid === 'function'
+      ? this.engineManager.getGatewayProcessPid()
+      : null;
+    if (
+      !OpenClawRuntimeAdapter.TICK_WATCHDOG_GRACE_DISABLED
+      && gatewayPid != null
+      && this.tickWatchdogGraceUsed < OpenClawRuntimeAdapter.TICK_WATCHDOG_GRACE_MAX
+    ) {
+      this.tickWatchdogGraceUsed++;
+      recordGatewayConnectionEvent('tick-watchdog-grace', {
+        elapsedMs: elapsed,
+        graceUsed: this.tickWatchdogGraceUsed,
+        graceMax: OpenClawRuntimeAdapter.TICK_WATCHDOG_GRACE_MAX,
+        gatewayPid,
+        activeTurns: this.activeTurns.size,
+      });
+      console.warn(
+        `[TickWatchdog] no tick for ${Math.round(elapsed / 1000)}s but gateway process (pid=${gatewayPid}) is alive — treating as busy, grace ${this.tickWatchdogGraceUsed}/${OpenClawRuntimeAdapter.TICK_WATCHDOG_GRACE_MAX}`,
+      );
+      return;
+    }
+
+    console.warn(`[TickWatchdog] no tick received for ${Math.round(elapsed / 1000)}s (threshold: ${OpenClawRuntimeAdapter.TICK_TIMEOUT_MS / 1000}s) — connection is likely dead, triggering reconnect`);
+    recordGatewayConnectionEvent('tick-watchdog-timeout', {
+      elapsedMs: elapsed,
+      graceUsed: this.tickWatchdogGraceUsed,
+      graceExhausted: this.tickWatchdogGraceUsed >= OpenClawRuntimeAdapter.TICK_WATCHDOG_GRACE_MAX,
+      graceDisabled: OpenClawRuntimeAdapter.TICK_WATCHDOG_GRACE_DISABLED,
+      gatewayPid,
+    });
+    this.cancelGatewayReconnect();
+    this.stopGatewayClient();
+    this.gatewayReconnectAttempt = 0;
+    this.scheduleGatewayReconnect();
+  }
+
+  // ── 刀2：容忍式断连 ─────────────────────────────────────────────────────
+
+  /**
+   * Whether a WS close is eligible for tolerant handling: transient close code,
+   * gateway process still alive, feature not disabled by env.
+   */
+  private canTolerateDisconnect(code: number): boolean {
+    if (OpenClawRuntimeAdapter.TOLERANT_DISCONNECT_DISABLED) {
+      console.log(
+        '[TolerantDisconnect] close NOT tolerated — kill-switch LOBSTERAI_DISABLE_TOLERANT_DISCONNECT is set, using legacy destructive path',
+      );
+      return false;
+    }
+    if (!OpenClawRuntimeAdapter.TRANSIENT_CLOSE_CODES.has(code)) {
+      console.log(
+        `[TolerantDisconnect] close NOT tolerated — code=${code} is not in the transient set (1000/1001/1005/1006/1011/4000), using legacy destructive path`,
+      );
+      return false;
+    }
+    const gatewayPid = typeof this.engineManager?.getGatewayProcessPid === 'function'
+      ? this.engineManager.getGatewayProcessPid()
+      : null;
+    if (gatewayPid == null) {
+      console.log(
+        `[TolerantDisconnect] close NOT tolerated — gateway process is gone (pid=null) for code=${code}, using legacy destructive path`,
+      );
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Enter tolerant mode: keep the engine client (its own infinite reconnect),
+   * keep active turns alive, arm the fallback timer. The old destructive path
+   * runs only if the window expires without a fresh handshake.
+   */
+  private enterTolerantDisconnect(code: number, reason: string): void {
+    this.tolerantDisconnectStartedAt = Date.now();
+    this.tolerantDisconnectCloseCode = code;
+    const gatewayPid = typeof this.engineManager?.getGatewayProcessPid === 'function'
+      ? this.engineManager.getGatewayProcessPid()
+      : null;
+    recordGatewayConnectionEvent('tolerant-close-enter', {
+      code,
+      reason,
+      gatewayPid,
+      activeTurns: this.activeTurns.size,
+      windowMs: OpenClawRuntimeAdapter.TOLERANT_RECONNECT_WINDOW_MS,
+    });
+    console.warn(
+      `[TolerantDisconnect] transient close (code=${code}) with gateway process alive — keeping ${this.activeTurns.size} active turn(s) and letting the engine client reconnect; fallback in ${OpenClawRuntimeAdapter.TOLERANT_RECONNECT_WINDOW_MS / 1000}s`,
+    );
+    this.clearTolerantFallbackTimer();
+    this.tolerantFallbackTimer = setTimeout(() => {
+      this.tolerantFallbackTimer = null;
+      if (this.tolerantDisconnectStartedAt == null) return;
+      // Window expired without a fresh handshake — fall back to the
+      // destructive path with the last known close info.
+      this.fallbackFromTolerantDisconnect();
+    }, OpenClawRuntimeAdapter.TOLERANT_RECONNECT_WINDOW_MS);
+  }
+
+  /**
+   * Recovered: a fresh handshake (onHelloOk) arrived within the window. Clear
+   * tolerant state, then reconcile every active turn's recent events from
+   * chat.history so the gap left by the disconnect is backfilled.
+   */
+  private recoverFromTolerantDisconnect(): void {
+    if (this.tolerantDisconnectStartedAt == null) return;
+    const startedAt = this.tolerantDisconnectStartedAt;
+    this.clearTolerantFallbackTimer();
+    this.tolerantDisconnectStartedAt = null;
+    this.tolerantDisconnectCloseCode = null;
+    recordGatewayConnectionEvent('tolerant-close-recovered', {
+      recoveredAfterMs: Date.now() - startedAt,
+      activeTurns: this.activeTurns.size,
+      pendingChatSendReflush: this.pendingChatSendReflush.size,
+    });
+    console.log(
+      `[TolerantDisconnect] recovered after ${Math.round((Date.now() - startedAt) / 1000)}s — backfilling ${this.activeTurns.size} active turn(s) from chat.history`,
+    );
+    // Backfill event gaps for each surviving turn (the reconcile helper is
+    // already generation-safe and no-ops for closed turns).
+    for (const sessionId of this.activeTurns.keys()) {
+      void this.reconcileTurnFromHistoryAfterRecovery(sessionId);
+    }
+  }
+
+  /**
+   * Re-check a session's turn against chat.history after a tolerant-mode
+   * recovery: events lost during the disconnect are picked up by the
+   * incremental backfill the reconcile pass already performs.
+   */
+  private async reconcileTurnFromHistoryAfterRecovery(sessionId: string): Promise<void> {
+    const turn = this.activeTurns.get(sessionId);
+    if (!turn?.sessionKey) {
+      console.log(
+        `[TolerantDisconnect] skipping history reconciliation for session ${sessionId} — turn already closed`,
+      );
+      return;
+    }
+    try {
+      await this.reconcileWithHistory(sessionId, turn.sessionKey, {});
+      console.log(
+        `[TolerantDisconnect] chat.history reconciliation completed for session ${sessionId}`,
+      );
+    } catch (error) {
+      recordGatewayConnectionEvent('tolerant-reconcile-failed', {
+        sessionId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      console.warn(
+        `[TolerantDisconnect] history reconciliation failed for session ${sessionId}:`,
+        error,
+      );
+    }
+  }
+
+  /**
+   * The fallback (destructive) path from tolerant mode: window expired with no
+   * handshake. Behaves exactly like the legacy unexpected-disconnect handler.
+   */
+  private fallbackFromTolerantDisconnect(): void {
+    if (this.tolerantDisconnectStartedAt == null) return;
+    const startedAt = this.tolerantDisconnectStartedAt;
+    const code = this.tolerantDisconnectCloseCode;
+    this.clearTolerantFallbackTimer();
+    this.tolerantDisconnectStartedAt = null;
+    this.tolerantDisconnectCloseCode = null;
+    const flushedChatSends = Array.from(this.pendingChatSendReflush.keys());
+    this.pendingChatSendReflush.clear();
+    recordGatewayConnectionEvent('tolerant-close-fallback', {
+      code,
+      waitedMs: Date.now() - startedAt,
+      activeTurns: this.activeTurns.size,
+      flushedChatSends,
+    });
+    console.warn(
+      `[TolerantDisconnect] no handshake within ${OpenClawRuntimeAdapter.TOLERANT_RECONNECT_WINDOW_MS / 1000}s — falling back to destructive disconnect handling`,
+    );
+    // Reject all surviving turns with a clear message, mirror the legacy path.
+    const error = new Error('OpenClaw gateway client disconnected (tolerant window expired)');
+    const activeSessionIds = Array.from(this.activeTurns.keys());
+    activeSessionIds.forEach((sessionId) => {
+      console.warn(
+        `[TolerantDisconnect] fallback: rejecting turn for session ${sessionId} (code=${code}, waited ${Math.round((Date.now() - startedAt) / 1000)}s)`,
+      );
+      this.store.updateSession(sessionId, { status: 'error' });
+      this.emit('error', sessionId, error.message);
+      this.cleanupSessionTurn(sessionId);
+      this.rejectTurn(sessionId, error);
+    });
+    this.stopGatewayClient();
+    this.gatewayReadyPromise = Promise.reject(error);
+    this.gatewayReadyPromise.catch(() => {
+      // suppress unhandled rejection noise; auto-reconnect will re-establish
+    });
+    this.scheduleGatewayReconnect();
+  }
+
+  private clearTolerantFallbackTimer(): void {
+    if (this.tolerantFallbackTimer) {
+      clearTimeout(this.tolerantFallbackTimer);
+      this.tolerantFallbackTimer = null;
+    }
+  }
+
+  /**
+   * Whether the chat.send catch path should hold the turn for re-sending after
+   * a tolerant-mode recovery instead of failing it immediately.
+   */
+  private shouldHoldChatSendForTolerantReflush(): boolean {
+    return this.tolerantDisconnectStartedAt != null;
+  }
+
+  /**
+   * Called when a chat.send in flight was flushed by the disconnect while in
+   * tolerant mode. The turn stays alive; after the recovery handshake we check
+   * chat.history: run exists → stream continues; run missing → re-send with
+   * the same runId (server has no dedup, but history proved absence, so no
+   * double-run); window expired → legacy error path already ran.
+   */
+  private holdChatSendForTolerantReflush(
+    sessionId: string,
+    chatSendParams: Record<string, unknown>,
+  ): void {
+    if (!this.pendingChatSendReflush.has(sessionId)) {
+      this.pendingChatSendReflush.set(sessionId, chatSendParams);
+      recordGatewayConnectionEvent('chat-send-reflush-held', {
+        sessionId,
+        runId: typeof chatSendParams.idempotencyKey === 'string' ? chatSendParams.idempotencyKey : null,
+      });
+      console.log(
+        `[TolerantDisconnect] chat.send flushed mid-disconnect for session ${sessionId}; holding turn for re-send after reconnect`,
+      );
+    }
+  }
+
+  /**
+   * After recovery, process any held chat.send: check chat.history for the
+   * runId; if absent, re-send once with the same idempotencyKey.
+   */
+  private async replayHeldChatSends(): Promise<void> {
+    const held = Array.from(this.pendingChatSendReflush.entries());
+    this.pendingChatSendReflush.clear();
+    if (held.length === 0) return;
+    console.log(
+      `[TolerantDisconnect] replaying ${held.length} held chat.send(s) after reconnect — each will be checked against chat.history before any re-send`,
+    );
+    for (const [sessionId, params] of held) {
+      const turn = this.activeTurns.get(sessionId);
+      if (!turn) {
+        recordGatewayConnectionEvent('chat-send-reflush-drop', { sessionId, cause: 'turn-closed' });
+        console.log(
+          `[TolerantDisconnect] held chat.send for session ${sessionId} dropped — turn already closed`,
+        );
+        continue;
+      }
+      const runId = typeof params.idempotencyKey === 'string' ? params.idempotencyKey : '';
+      if (!runId) {
+        recordGatewayConnectionEvent('chat-send-reflush-drop', { sessionId, cause: 'missing-run-id' });
+        console.warn(
+          `[TolerantDisconnect] held chat.send for session ${sessionId} has no idempotencyKey — cannot prove run absence, dropping (turn will surface its own error)`,
+        );
+        continue;
+      }
+      let runKnown: boolean;
+      try {
+        runKnown = await this.chatHistoryContainsRun(sessionId, runId);
+      } catch (error) {
+        // History check failed — run state is UNKNOWN. The server has no runId
+        // dedup, so re-sending here risks a duplicate run; a stalled turn is
+        // recoverable (timeout watchdog) while a double run is not. Hold off.
+        recordGatewayConnectionEvent('chat-send-reflush-history-unknown', {
+          sessionId,
+          runId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        console.warn(
+          `[TolerantDisconnect] chat.history check failed for session ${sessionId} (run ${runId}) — NOT re-sending to avoid a duplicate run; turn waits for its timeout watchdog`,
+          error,
+        );
+        continue;
+      }
+      if (runKnown) {
+        recordGatewayConnectionEvent('chat-send-reflush-continue', { sessionId, runId });
+        console.log(
+          `[TolerantDisconnect] run ${runId} already exists server-side after reconnect — continuing event stream for session ${sessionId}`,
+        );
+        continue;
+      }
+      const client = this.gatewayClient;
+      if (!client) {
+        recordGatewayConnectionEvent('chat-send-reflush-drop', { sessionId, runId, cause: 'no-client' });
+        console.warn(
+          `[TolerantDisconnect] gateway client gone before re-send for session ${sessionId} (run ${runId}) — dropping held chat.send`,
+        );
+        continue;
+      }
+      recordGatewayConnectionEvent('chat-send-reflush-resend', { sessionId, runId });
+      console.log(
+        `[TolerantDisconnect] run ${runId} missing after reconnect — re-sending chat.send for session ${sessionId} with the same runId`,
+      );
+      try {
+        await client.request<Record<string, unknown>>(
+          OpenClawGatewayMethod.ChatSend,
+          params,
+          { timeoutMs: 90_000 },
+        );
+      } catch (error) {
+        recordGatewayConnectionEvent('chat-send-reflush-resend-failed', {
+          sessionId,
+          runId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        console.warn(
+          `[TolerantDisconnect] re-send failed for session ${sessionId} (run ${runId}):`,
+          error,
+        );
+      }
+    }
+  }
+
+  /**
+   * Check chat.history for evidence that a run exists (any messages for it).
+   * Throws on transport failure — callers must treat "unknown" differently
+   * from "absent" (re-sending on unknown risks a duplicate run).
+   */
+  private async chatHistoryContainsRun(sessionId: string, runId: string): Promise<boolean> {
+    const client = this.gatewayClient;
+    if (!client) throw new Error('gateway client unavailable');
+    const turn = this.activeTurns.get(sessionId);
+    const sessionKey = turn?.sessionKey;
+    if (!sessionKey) throw new Error(`turn missing sessionKey for session ${sessionId}`);
+    const history = await client.request<{ messages?: Array<{ runId?: string }> }>(
+      OpenClawGatewayMethod.ChatHistory,
+      { key: sessionKey, limit: 50 },
+      { timeoutMs: 30_000 },
+    );
+    const found = (history?.messages ?? []).some((m) => m?.runId === runId);
+    console.log(
+      `[TolerantDisconnect] chat.history run check: session=${sessionId} run=${runId} found=${found} messages=${history?.messages?.length ?? 0}`,
+    );
+    return found;
+  }
+
+  /**
+   * Called when the system resumes from sleep/suspend.
+   * Resets the reconnect counter and triggers an immediate reconnect or health check.
+   */
+  onSystemResume(): void {
+    if (this.gatewayReconnectSuppressed) {
+      console.log('[GatewayReconnect] skipped system resume reconnect because gateway reconnect is suppressed');
+      return;
+    }
+    console.log('[GatewayReconnect] system resumed from sleep');
+    this.cancelGatewayReconnect();
+    this.gatewayReconnectAttempt = 0;
+    if (!this.gatewayClient) {
+      void this.attemptGatewayReconnect();
+    } else {
+      this.checkTickHealth();
+    }
+  }
+
+  /**
+   * Schedule an automatic gateway WS reconnection attempt with exponential backoff.
+   * Called from onClose when the connection drops unexpectedly after a successful handshake.
+   */
+  private scheduleGatewayReconnect(): void {
+    if (this.gatewayReconnectSuppressed) {
+      console.log('[GatewayReconnect] skipped reconnect scheduling because gateway reconnect is suppressed');
+      return;
+    }
+    if (this.gatewayReconnectAttempt >= OpenClawRuntimeAdapter.GATEWAY_RECONNECT_MAX_ATTEMPTS) {
+      console.error('[GatewayReconnect] max attempts reached (' + OpenClawRuntimeAdapter.GATEWAY_RECONNECT_MAX_ATTEMPTS + '), giving up. Restart the app to reconnect.');
+      return;
+    }
+
+    const delays = OpenClawRuntimeAdapter.GATEWAY_RECONNECT_DELAYS;
+    const delay = delays[Math.min(this.gatewayReconnectAttempt, delays.length - 1)];
+    this.gatewayReconnectAttempt++;
+
+    console.log(`[GatewayReconnect] scheduling reconnect attempt ${this.gatewayReconnectAttempt}/${OpenClawRuntimeAdapter.GATEWAY_RECONNECT_MAX_ATTEMPTS} in ${delay}ms`);
+
+    this.gatewayReconnectTimer = setTimeout(() => {
+      this.gatewayReconnectTimer = null;
+      void this.attemptGatewayReconnect();
+    }, delay);
+  }
+
+  private async attemptGatewayReconnect(): Promise<void> {
+    if (this.gatewayReconnectSuppressed) {
+      console.log('[GatewayReconnect] skipped reconnect attempt because gateway reconnect is suppressed');
+      return;
+    }
+    console.log(`[GatewayReconnect] attempting reconnect (attempt ${this.gatewayReconnectAttempt})`);
+    try {
+      // connectGatewayIfNeeded checks if client already exists, so safe to call
+      await this.connectGatewayIfNeeded();
+      console.log('[GatewayReconnect] reconnected successfully');
+      this.gatewayReconnectAttempt = 0; // reset counter on success
+    } catch (error) {
+      console.warn('[GatewayReconnect] reconnect failed:', error);
+      this.scheduleGatewayReconnect(); // retry with next backoff
+    }
+  }
+
+  private async loadGatewayClientCtor(clientEntryPath: string): Promise<GatewayClientCtor> {
+    // Use require() with file path directly. TypeScript's CJS output downgrades
+    // dynamic import() to require(), which doesn't support file:// URLs.
+    const loaded = require(clientEntryPath) as Record<string, unknown>;
+    const direct = loaded.GatewayClient;
+    if (typeof direct === 'function') {
+      return direct as GatewayClientCtor;
+    }
+
+    const exportedValues = Object.values(loaded);
+    for (const candidate of exportedValues) {
+      if (typeof candidate !== 'function') {
+        continue;
+      }
+      const maybeCtor = candidate as {
+        name?: string;
+        prototype?: {
+          start?: unknown;
+          stop?: unknown;
+          request?: unknown;
+        };
+      };
+      if (maybeCtor.name === 'GatewayClient') {
+        return candidate as GatewayClientCtor;
+      }
+      const proto = maybeCtor.prototype;
+      if (proto
+        && typeof proto.start === 'function'
+        && typeof proto.stop === 'function'
+        && typeof proto.request === 'function') {
+        return candidate as GatewayClientCtor;
+      }
+    }
+
+    const exportKeysPreview = Object.keys(loaded).slice(0, 20).join(', ');
+    throw new Error(
+      `Invalid OpenClaw gateway client module: ${clientEntryPath} (exports: ${exportKeysPreview || 'none'})`,
+    );
+  }
+
+  private normalizeBtwSideResultPayload(payload: unknown): OpenClawBtwSideResultPayload | null {
+    if (!isRecord(payload) || payload.kind !== 'btw') return null;
+    const runId = typeof payload.runId === 'string' ? payload.runId.trim() : '';
+    const sessionKey = typeof payload.sessionKey === 'string' ? payload.sessionKey.trim() : '';
+    const agentId = typeof payload.agentId === 'string' ? payload.agentId.trim() : undefined;
+    const question = typeof payload.question === 'string'
+      ? normalizeCoworkBtwQuestion(payload.question)
+      : '';
+    const text = typeof payload.text === 'string'
+      ? truncateBtwResultText(payload.text)
+      : '';
+    const ts = typeof payload.ts === 'number' && Number.isFinite(payload.ts) ? payload.ts : NaN;
+    if (
+      !runId
+      || !sessionKey
+      || !question
+      || runId.length > COWORK_BTW_IDENTIFIER_MAX_CHARS
+      || sessionKey.length > OPENCLAW_BTW_SESSION_KEY_MAX_CHARS
+      || (agentId?.length ?? 0) > COWORK_BTW_IDENTIFIER_MAX_CHARS
+      || /[\r\n]/.test(question)
+      || !Number.isFinite(ts)
+    ) {
+      return null;
+    }
+    return {
+      kind: 'btw',
+      runId,
+      sessionKey,
+      ...(agentId ? { agentId } : {}),
+      question,
+      text,
+      ...(payload.isError === true ? { isError: true } : {}),
+      ts,
+      ...(typeof payload.seq === 'number' && Number.isFinite(payload.seq)
+        ? { seq: payload.seq }
+        : {}),
+    };
+  }
+
+  private handleBtwSideResult(payload: unknown): void {
+    const result = this.normalizeBtwSideResultPayload(payload);
+    if (!result) {
+      const rawRunId = isRecord(payload) && typeof payload.runId === 'string'
+        ? payload.runId.trim()
+        : '';
+      const malformedRunId = rawRunId.length <= COWORK_BTW_IDENTIFIER_MAX_CHARS
+        ? rawRunId
+        : '';
+      const pending = malformedRunId ? this.pendingBtwRuns.get(malformedRunId) : undefined;
+      if (pending) {
+        this.failPendingBtwRun(
+          pending,
+          t('coworkBtwInvalidResult'),
+          'malformed side result',
+        );
+      }
+      console.warn('[CoworkBtw] dropped malformed chat.side_result payload.');
+      return;
+    }
+
+    const pending = this.pendingBtwRuns.get(result.runId);
+    if (!pending) {
+      if (this.isTerminalBtwRunId(result.runId)) {
+        console.debug(
+          '[CoworkBtw] ignored duplicate terminal side result.',
+          `Run ${result.runId}.`,
+        );
+        return;
+      }
+      console.warn(
+        '[CoworkBtw] dropped side result without a pending request.',
+        `Run ${result.runId}.`,
+        `OpenClaw key ${result.sessionKey}.`,
+      );
+      return;
+    }
+
+    const mappedSessionId = this.resolveSessionIdBySessionKey(result.sessionKey);
+    if (
+      result.sessionKey !== pending.sessionKey
+      || (result.agentId && result.agentId !== pending.agentId)
+      || (mappedSessionId && mappedSessionId !== pending.sessionId)
+    ) {
+      console.warn(
+        '[CoworkBtw] dropped side result because session or agent routing did not match.',
+        `Run ${result.runId}.`,
+        `Expected session ${pending.sessionId}.`,
+        `Mapped session ${mappedSessionId ?? 'none'}.`,
+      );
+      return;
+    }
+    if (result.question !== pending.question) {
+      console.debug(
+        '[CoworkBtw] accepted side result with a runtime-normalized question.',
+        `Run ${result.runId}.`,
+        `Submitted chars ${pending.question.length}.`,
+        `Returned chars ${result.question.length}.`,
+      );
+    }
+
+    if (!this.addPendingBtwRunAlias(pending, result.runId)) {
+      return;
+    }
+    console.log(
+      '[CoworkBtw] received side result.',
+      `Session ${pending.sessionId}.`,
+      `Run ${result.runId}.`,
+      `Answer chars ${result.text.length}.`,
+      `Error ${result.isError ? 'yes' : 'no'}.`,
+    );
+    if (result.isError && pending.stopRequested) {
+      this.stopPendingBtwRun(pending, 'gateway returned an error after stop');
+      return;
+    }
+    if (result.isError) {
+      this.finishPendingBtwRun(pending, {
+        error: result.text.trim() || t('coworkBtwFailed'),
+      });
+      return;
+    }
+    this.finishPendingBtwRun(pending, { answer: result.text });
+  }
+
+  private handleBtwChatEvent(payload: unknown): boolean {
+    if (!isRecord(payload)) return false;
+    const runId = typeof payload.runId === 'string' ? payload.runId.trim() : '';
+    if (!runId) return false;
+    const pending = this.pendingBtwRuns.get(runId);
+    if (!pending && !this.isTerminalBtwRunId(runId)) {
+      return false;
+    }
+
+    const state = typeof payload.state === 'string' ? payload.state : '';
+    if (pending && (state === 'aborted' || state === 'error')) {
+      if (pending.stopRequested) {
+        this.stopPendingBtwRun(pending, `chat ${state}`);
+      } else {
+        const error = typeof payload.errorMessage === 'string' && payload.errorMessage.trim()
+          ? payload.errorMessage.trim()
+          : t('coworkBtwFailed');
+        this.failPendingBtwRun(pending, error, `chat ${state}`);
+      }
+    }
+    console.debug(
+      '[CoworkBtw] suppressed chat event for side-question run.',
+      `Run ${runId}.`,
+      `State ${state || 'unknown'}.`,
+    );
+    return true;
+  }
+
+  private isBtwAgentEvent(payload: unknown): boolean {
+    if (!isRecord(payload)) return false;
+    const runId = typeof payload.runId === 'string' ? payload.runId.trim() : '';
+    return Boolean(
+      runId
+      && (this.pendingBtwRuns.has(runId) || this.isTerminalBtwRunId(runId)),
+    );
+  }
+
+  private parseNativeQuestion(payload: unknown): PendingNativeQuestion | null {
+    if (!isRecord(payload)) return null;
+
+    const requestId = typeof payload.id === 'string' ? payload.id.trim() : '';
+    const sessionKey = typeof payload.sessionKey === 'string' ? payload.sessionKey.trim() : '';
+    const runId = typeof payload.runId === 'string' ? payload.runId.trim() : '';
+    const rawQuestions = Array.isArray(payload.questions) ? payload.questions : [];
+    if (!requestId || rawQuestions.length === 0) return null;
+
+    const questions = rawQuestions.flatMap((rawQuestion): NativeQuestionItem[] => {
+      if (!isRecord(rawQuestion)) return [];
+      const questionIdRaw = typeof rawQuestion.questionId === 'string'
+        ? rawQuestion.questionId
+        : typeof rawQuestion.id === 'string'
+          ? rawQuestion.id
+          : '';
+      const questionId = questionIdRaw.trim();
+      const question = typeof rawQuestion.question === 'string' ? rawQuestion.question.trim() : '';
+      if (!questionId || !question) return [];
+
+      const options = Array.isArray(rawQuestion.options)
+        ? rawQuestion.options.flatMap((rawOption): NativeQuestionItem['options'] => {
+            if (!isRecord(rawOption) || typeof rawOption.label !== 'string') return [];
+            const label = rawOption.label.trim();
+            if (!label) return [];
+            return [{
+              label,
+              ...(typeof rawOption.description === 'string' && rawOption.description.trim()
+                ? { description: rawOption.description.trim() }
+                : {}),
+            }];
+          })
+        : [];
+
+      return [{
+        questionId,
+        question,
+        options,
+        ...(typeof rawQuestion.header === 'string' && rawQuestion.header.trim()
+          ? { header: rawQuestion.header.trim() }
+          : {}),
+        ...(rawQuestion.multiSelect === true ? { multiSelect: true } : {}),
+        ...(typeof rawQuestion.isOther === 'boolean' ? { isOther: rawQuestion.isOther } : {}),
+        ...(rawQuestion.isSecret === true ? { isSecret: true } : {}),
+        ...(isRecord(rawQuestion.secretStore) && typeof rawQuestion.secretStore.name === 'string'
+          ? {
+              secretStore: {
+                name: rawQuestion.secretStore.name,
+                ...(Array.isArray(rawQuestion.secretStore.allowedHosts)
+                  ? {
+                      allowedHosts: rawQuestion.secretStore.allowedHosts.filter(
+                        (host): host is string => typeof host === 'string' && Boolean(host.trim()),
+                      ),
+                    }
+                  : {}),
+                ...(typeof rawQuestion.secretStore.reason === 'string'
+                  && rawQuestion.secretStore.reason.trim()
+                  ? { reason: rawQuestion.secretStore.reason.trim() }
+                  : {}),
+              },
+            }
+          : {}),
+      }];
+    });
+    if (questions.length === 0) return null;
+
+    const sessionId = (runId ? this.sessionIdByRunId.get(runId) : undefined)
+      ?? (sessionKey ? this.resolveApprovalSessionId(sessionKey) : undefined);
+    if (!sessionId) {
+      console.warn('[OpenClawRuntime] ignored native question without a mapped session:', requestId);
+      return null;
+    }
+
+    return { requestId, sessionId, questions };
+  }
+
+  private handleNativeQuestionRequested(payload: unknown): void {
+    const pending = this.parseNativeQuestion(payload);
+    if (!pending) return;
+
+    this.pendingNativeQuestions.set(pending.requestId, pending);
+    this.emit('permissionRequest', pending.sessionId, {
+      requestId: pending.requestId,
+      toolName: ASK_USER_QUESTION_TOOL_NAME,
+      toolInput: {
+        questions: pending.questions.map(question => ({
+          id: question.questionId,
+          question: question.question,
+          options: question.options,
+          ...(question.header ? { header: question.header } : {}),
+          ...(question.multiSelect ? { multiSelect: true } : {}),
+          ...(typeof question.isOther === 'boolean' ? { isOther: question.isOther } : {}),
+          ...(question.isSecret ? { isSecret: true } : {}),
+          ...(question.secretStore ? { secretStore: question.secretStore } : {}),
+        })),
+      },
+    });
+  }
+
+  private handleNativeQuestionResolved(payload: unknown): void {
+    if (!isRecord(payload) || typeof payload.id !== 'string') return;
+    const requestId = payload.id.trim();
+    const pending = this.pendingNativeQuestions.get(requestId);
+    if (!requestId || !pending) return;
+
+    this.pendingNativeQuestions.delete(requestId);
+    this.emit('permissionResolved', pending.sessionId, requestId);
+  }
+
+  private async resolveNativeQuestion(
+    pending: PendingNativeQuestion,
+    result: PermissionResult,
+  ): Promise<void> {
+    const client = this.gatewayClient;
+    if (!client) {
+      throw new Error('OpenClaw gateway is not connected.');
+    }
+
+    let params: Record<string, unknown>;
+    if (result.behavior === 'allow') {
+      const rawAnswers = isRecord(result.updatedInput)
+        && isRecord(result.updatedInput.answers)
+        ? result.updatedInput.answers
+        : {};
+      const answers: Record<string, string[]> = {};
+      for (const question of pending.questions) {
+        const rawValue = rawAnswers[question.questionId];
+        const values = Array.isArray(rawValue)
+          ? rawValue.filter((value): value is string => typeof value === 'string' && Boolean(value.trim()))
+          : typeof rawValue === 'string'
+            ? question.isSecret
+              ? (rawValue.trim() ? [rawValue] : [])
+              : rawValue.split('|||').map(value => value.trim()).filter(Boolean)
+            : [];
+        if (values.length === 0) {
+          throw new Error(`Question ${question.questionId} requires an answer.`);
+        }
+        answers[question.questionId] = values;
+      }
+      const secretStoreAllowedHosts = isRecord(result.updatedInput)
+        && Array.isArray(result.updatedInput.secretStoreAllowedHosts)
+        ? result.updatedInput.secretStoreAllowedHosts.filter(
+            (host): host is string => typeof host === 'string' && Boolean(host.trim()),
+          )
+        : undefined;
+      params = {
+        id: pending.requestId,
+        answers: { answers },
+        ...(secretStoreAllowedHosts ? { secretStoreAllowedHosts } : {}),
+      };
+    } else {
+      params = { id: pending.requestId, cancel: true };
+    }
+
+    try {
+      await client.request(OpenClawGatewayMethod.QuestionResolve, params);
+    } catch (error) {
+      // 引擎侧这道提问已经不在了：超时（expired）、被别处取消（cancelled），或引擎
+      // 重启后 manager 换了新记录。此时卡片上任何回执都送不出去，而渲染层只有在
+      // 收到成功回执时才会把卡片撤下 —— 于是卡片永久挂在输入框上，用户看到的是
+      // 「关不掉」。按「已结算」处理：清掉本地挂起、通知界面收卡片。
+      // 网络类失败不在此列（网关掉线等），照旧抛出去，卡片留着让用户重试。
+      const message = error instanceof Error ? error.message : String(error ?? '');
+      const code = isRecord(error) && typeof error.code === 'string' ? error.code : '';
+      const alreadySettled = /was not found|is already (answered|cancelled|expired)|QUESTION_NOT_FOUND|ALREADY_TERMINAL/i
+        .test(`${code} ${message}`);
+      if (!alreadySettled) {
+        throw error;
+      }
+      console.warn(
+        '[OpenClawRuntime] native question was already settled engine-side; dropping the local card.',
+        `Request ${pending.requestId}.`,
+        `Reason ${message || code}.`,
+      );
+    }
+    this.handleNativeQuestionResolved({ id: pending.requestId });
+  }
+
+  private async syncPendingNativeQuestions(client: GatewayClientLike): Promise<void> {
+    const localRequestIdsAtStart = new Set(this.pendingNativeQuestions.keys());
+    try {
+      const result = await client.request<{ questions?: unknown[] }>(
+        OpenClawGatewayMethod.QuestionList,
+        {},
+        { timeoutMs: 5_000 },
+      );
+      const remotePendingRequestIds = new Set<string>();
+      for (const question of result.questions ?? []) {
+        if (isRecord(question) && question.status === 'pending') {
+          if (typeof question.id === 'string' && question.id.trim()) {
+            remotePendingRequestIds.add(question.id.trim());
+          }
+          this.handleNativeQuestionRequested(question);
+        }
+      }
+      for (const requestId of localRequestIdsAtStart) {
+        if (!remotePendingRequestIds.has(requestId)) {
+          this.handleNativeQuestionResolved({ id: requestId });
+        }
+      }
+    } catch (error) {
+      console.debug('[OpenClawRuntime] native question recovery is unavailable:', error);
+    }
+  }
+
+  private handleGatewayEvent(event: GatewayEventFrame): void {
+    // Any event from the gateway proves the connection is alive.
+    // Previously only 'tick' updated this timestamp, but during heavy exec
+    // streaming the gateway's tick timer gets starved by I/O while other
+    // events (agent, tool updates) keep flowing — causing false-positive
+    // disconnect from the TickWatchdog.
+    this.lastTickTimestamp = Date.now();
+    // 刀1：事件恢复 = 引擎不忙了，清空验尸宽限计数，下一轮饿死重新计 2 次。
+    this.tickWatchdogGraceUsed = 0;
+
+    if (event.event === 'tick') {
+      return;
+    }
+
+    if (event.event === OpenClawGatewayEvent.SessionsChanged) {
+      try {
+        this.handleChannelSessionLifecycleEvent(event.payload);
+        this.scheduleChannelSessionReconciliation();
+      } catch (error) {
+        // Channel parsing and mapping may touch plugin-provided identifiers and
+        // local persistence. Keep a malformed event isolated from the gateway
+        // client's event loop; polling remains the fallback.
+        console.warn('[ChannelSync] failed to process gateway session lifecycle event:', error);
+      }
+      return;
+    }
+
+    if (event.event === OpenClawGatewayEvent.ChatSideResult) {
+      this.handleBtwSideResult(event.payload);
+      return;
+    }
+
+    if (event.event === OpenClawGatewayEvent.QuestionRequested) {
+      this.handleNativeQuestionRequested(event.payload);
+      return;
+    }
+
+    if (event.event === OpenClawGatewayEvent.QuestionResolved) {
+      this.handleNativeQuestionResolved(event.payload);
+      return;
+    }
+
+    if (event.event === 'chat') {
+      if (this.handleBtwChatEvent(event.payload)) {
+        return;
+      }
+      this.handleChatEvent(event.payload, event.seq);
+      return;
+    }
+
+    if (event.event === 'agent') {
+      if (this.isBtwAgentEvent(event.payload)) {
+        return;
+      }
+      const diagnostic = summarizeAgentEventForThinkingDiagnostics(event.payload, event.seq);
+      if (diagnostic) {
+        logThinkingDiagnostic(diagnostic);
+      }
+      this.handleAgentEvent(event.payload, event.seq);
+      return;
+    }
+
+    if (event.event === 'exec.approval.requested') {
+      this.approvalController.handleExecApprovalRequested(event.payload);
+      return;
+    }
+
+    if (event.event === 'exec.approval.resolved') {
+      this.approvalController.handleExecApprovalResolved(event.payload);
+      return;
+    }
+
+    if (event.event === 'plugin.approval.requested') {
+      this.approvalController.handlePluginApprovalRequested(event.payload);
+      return;
+    }
+
+    if (event.event === 'plugin.approval.resolved') {
+      this.approvalController.handlePluginApprovalResolved(event.payload);
+    }
+
+    if (event.event === 'cron') {
+      console.debug('[OpenClawRuntime] received cron event:', JSON.stringify(event));
+      this.rememberSystemOwnedCronJob(event.payload);
+      this.markCronSessionRunning(event.payload);
+      this.markCronSessionFinished(event.payload);
+      this.scheduleImConversationSyncAfterCronDelivery(event.payload);
+      this.scheduleCronSessionSyncAfterFinish(event.payload);
+    }
+  }
+
+  private handleChannelSessionLifecycleEvent(payload: unknown): void {
+    if (!this.channelSessionSync || !isRecord(payload)) return;
+
+    const sessionKey = typeof payload.sessionKey === 'string' ? payload.sessionKey.trim() : '';
+    const phase = normalizeAgentLifecyclePhase(payload.phase);
+    if (
+      !sessionKey
+      || !parseChannelSessionKey(sessionKey)
+      || !this.channelSessionSync.isCurrentBindingKey(sessionKey)
+      || (
+        phase !== AgentLifecyclePhase.Start
+        && phase !== AgentLifecyclePhase.End
+        && phase !== AgentLifecyclePhase.Error
+      )
+    ) {
+      return;
+    }
+
+    // A deleted conversation may only be re-created by a genuine new IM run,
+    // never by a delayed terminal event from the run that was deleted.
+    const deletedChannelKey = this.getDeletedChannelKey(sessionKey);
+    if (this.deletedChannelKeys.has(deletedChannelKey) && phase !== AgentLifecyclePhase.Start) {
+      return;
+    }
+
+    const runId = typeof payload.runId === 'string' ? payload.runId.trim() : '';
+    const trackedRun = this.getFreshChannelLifecycleRun(sessionKey);
+    if (
+      phase !== AgentLifecyclePhase.Start
+      && trackedRun?.runId
+      && runId
+      && trackedRun.runId !== runId
+    ) {
+      console.debug('[ChannelSync] ignored stale IM lifecycle terminal event for a superseded run.');
+      return;
+    }
+
+    const sessionId = this.resolveSessionIdBySessionKey(sessionKey)
+      ?? this.channelSessionSync.resolveOrCreateSession(sessionKey);
+    if (!sessionId) return;
+
+    const activeTurn = this.activeTurns.get(sessionId);
+    if (
+      phase !== AgentLifecyclePhase.Start
+      && activeTurn
+      && runId
+      && activeTurn.runId !== runId
+      && !activeTurn.knownRunIds.has(runId)
+    ) {
+      console.debug('[ChannelSync] ignored IM lifecycle terminal event for a non-current local turn.');
+      return;
+    }
+
+    if (phase === AgentLifecyclePhase.Start) {
+      if (!this.isSessionInStopCooldown(sessionId)) {
+        this.configRestartImWorkloads.start(sessionKey, sessionId, runId);
+      }
+      this.channelLifecycleRunBySessionKey.set(sessionKey, {
+        runId,
+        observedAtMs: Date.now(),
+      });
+      if (activeTurn && runId) {
+        activeTurn.knownRunIds.add(runId);
+        this.sessionIdByRunId.set(runId, sessionId);
+      }
+      if (this.deletedChannelKeys.delete(deletedChannelKey)) {
+        this.fullySyncedSessions.add(sessionId);
+        this.reCreatedChannelSessionIds.add(sessionId);
+      }
+    } else {
+      this.configRestartImWorkloads.end(sessionKey, runId);
+      this.channelLifecycleRunBySessionKey.delete(sessionKey);
+    }
+
+    this.rememberSessionKey(sessionId, sessionKey);
+    // lifecycle 到达说明该渠道会话正在跑 run —— 立刻补订阅，不等下一轮轮询。
+    this.ensureChannelMessageSubscription(sessionKey);
+    const isNewlyKnownSession = !this.knownChannelSessionIds.has(sessionId);
+    // Leave discovery ownership to pollChannelSessions. Marking the session as
+    // known here would prevent that poll from scheduling its initial full
+    // history sync for a conversation first seen through this lifecycle event.
+
+    const session = this.store.getSession(sessionId);
+    if (!session) return;
+    const rawStatus = typeof payload.status === 'string' ? payload.status.trim().toLowerCase() : '';
+    const nextStatus: CoworkSessionStatus = phase === AgentLifecyclePhase.Start
+      ? 'running'
+      : phase === AgentLifecyclePhase.Error
+        ? 'error'
+        : resolveChannelSessionNextStatus({
+          hasActiveRun: false,
+          rawStatus,
+          currentStatus: session.status,
+        }) ?? 'completed';
+
+    if (session.status !== nextStatus) {
+      const previousStatus = session.status;
+      this.store.updateSession(sessionId, { status: nextStatus });
+      this.emitSessionStatus(sessionId, nextStatus);
+      console.debug(
+        '[ChannelSync] synced IM session lifecycle status.',
+        `Session ${sessionId}.`,
+        `Status ${previousStatus} -> ${nextStatus}.`,
+        `Phase ${phase}.`,
+      );
+    }
+    if (isNewlyKnownSession) {
+      this.notifySessionsChanged(sessionId);
+    }
+    if (phase === AgentLifecyclePhase.Start && runId) {
+      this.reportChannelPromptSubmit(sessionId, sessionKey, runId, activeTurn);
+    }
+    // 渠道会话在 app 侧没有实时流：引擎把该 run 的事件发给 connector 自己，不向本地
+    // 客户端广播，所以助手的回复只能靠历史同步补。此前唯一的补偿是每
+    // CHANNEL_POLL_INTERVAL_MS 一轮的轮询，turn 一结束就得等下一轮才可能上屏。
+    // 这里在 lifecycle 收尾时立刻补一次，把「整轮跑完才一次性冒出」的窗口压到最短。
+    if (phase === AgentLifecyclePhase.End || phase === AgentLifecyclePhase.Error) {
+      this.syncChannelAfterTurn(sessionId, sessionKey);
+    }
+  }
+
+  /**
+   * Surfaces a cron run as 执行中 the moment the gateway reports it started.
+   *
+   * Cron runs are invisible to the real-time `sessions.changed` path — their
+   * session keys are cron keys, not IM channel keys — so the sidebar used to
+   * learn about a run only from the 10s polling fallback, and on a job's first
+   * run it also had to wait for session creation plus a warm delivery cache.
+   * The gateway broadcasts a `cron` event with `action: "started"` at run
+   * admission, which is the earliest reliable signal; this turns it into the
+   * local running state right away and leaves polling as the recovery path.
+   */
+  /**
+   * Remember a gateway-owned job so no other path (agent events, polling) can
+   * create a local "[定时]" session for it either — those paths only see the
+   * session key, not the job payload the judgement needs.
+   */
+  private rememberSystemOwnedCronJob(payload: unknown): void {
+    if (!isRecord(payload) || !isSystemOwnedCronJob(payload)) return;
+    const job = isRecord(payload.job) ? payload.job : null;
+    const jobId = typeof payload.jobId === 'string' && payload.jobId.trim()
+      ? payload.jobId.trim()
+      : typeof job?.id === 'string'
+        ? job.id.trim()
+        : '';
+    if (jobId) this.systemOwnedCronJobIds.add(jobId);
+  }
+
+  /** Whether a cron session key belongs to one of the gateway's own jobs. */
+  private isSystemOwnedCronSessionKey(sessionKey: string): boolean {
+    const cronKey = parseOpenClawCronSessionKey(sessionKey);
+    return Boolean(cronKey && this.systemOwnedCronJobIds.has(cronKey.scheduledTaskId));
+  }
+
+  private markCronSessionRunning(payload: unknown): void {
+    if (!this.channelSessionSync) return;
+
+    // Both handlers are fed every cron event (see the `cron` branch in
+    // handleGatewayEvent), and extractCronRunSessionKey accepts started *and*
+    // finished — so without this guard a single event would run the run-raise
+    // and the run-settle pass back to back. That is what made 执行中 invisible:
+    // a payload raised the session to running and the very next statement
+    // settled it to completed (2ms apart, measured 2026-09-27).
+    if (!isRecord(payload) || payload.action !== 'started') return;
+
+    // The gateway's own jobs (heartbeat monitor, skill collection review) are
+    // not scheduled tasks the user ever created: showing them as "[定时]" rows
+    // that spin on every internal wake would be pure noise.
+    if (isSystemOwnedCronJob(payload)) return;
+
+    const sessionKey = extractCronRunSessionKey(payload);
+    if (!sessionKey || !isCronSessionKey(sessionKey)) return;
+
+    // A local session that already exists in the sidebar keeps reporting its run
+    // status. Delivery routing no longer enters into it: every scheduled task
+    // owns a local "[定时]" session, IM-announcing jobs included (2026-10-13,
+    // see OpenClawChannelSessionSync.resolveOrCreateCronSession).
+    let sessionId = this.channelSessionSync.findExistingCronSessionId(sessionKey);
+
+    if (!sessionId) {
+      sessionId = this.channelSessionSync.resolveOrCreateCronSession(sessionKey, payload);
+    }
+    if (!sessionId) return;
+
+    this.rememberSessionKey(sessionId, sessionKey);
+    // 上一轮失败被挂起、这一轮又跑起来了 —— 就是引擎/调度器在重载窗口过后把
+    // 它补跑回来。那条错误属于中间态，整项丢掉，永不展示（见
+    // holdSelfHealingCronFailure）。
+    this.dropPendingSelfHealingCronFailure(sessionId, sessionKey);
+    this.cronRunsInFlight.set(sessionId, Date.now());
+    // 让任务在界面上立刻可见：run 一开始就把任务提示词写进目标会话。
+    this.surfaceCronRunTaskMessage(sessionId, payload);
+
+    const session = this.store.getSession(sessionId);
+    if (!session || session.status === 'running') return;
+
+    this.store.updateSession(sessionId, { status: 'running' });
+    console.log(
+      '[CronRunStatus] cron run started, surfacing running state.',
+      `Session ${sessionId}.`,
+      `SessionKey ${sessionKey}.`,
+      `Status ${session.status} -> running.`,
+    );
+    this.emitSessionStatus(sessionId, 'running');
+    this.notifySessionsChanged(sessionId);
+  }
+
+  /**
+   * Settles a scheduled-task session when its run reports back, so the sidebar
+   * leaves 执行中 instead of waiting for the polling fallback to notice — and so
+   * a run that announces into an IM conversation still releases the local
+   * session it owns. Tracked through the run's own key, not the delivery-aware
+   * history key.
+   */
+  /**
+   * Writes the scheduled task's own prompt into the target conversation the
+   * moment its run starts.
+   *
+   * The engine runs a job in its own run-scoped session and only mirrors the
+   * result into the delivery conversation, so until the run finishes that
+   * conversation is completely silent — the task looked like it produced an
+   * answer out of nowhere. Surfacing the prompt up front makes a scheduled run
+   * read like any other turn: the request first, then the answer.
+   *
+   * Marked with PENDING_SCHEDULED_TASK_RUN_FLAG: the engine's transcript has no
+   * counterpart for this entry (the task was never sent in this conversation),
+   * so reconciliation would otherwise drop it on the first replace after the
+   * run settles.
+   */
+  private surfaceCronRunTaskMessage(sessionId: string, payload: unknown): void {
+    if (!isRecord(payload)) return;
+    const job = isRecord(payload.job) ? payload.job : null;
+    const jobPayload = job && isRecord(job.payload) ? job.payload : null;
+    const message = typeof jobPayload?.message === 'string' ? jobPayload.message.trim() : '';
+    if (!message) return;
+
+    const jobId = typeof payload.jobId === 'string' ? payload.jobId : '';
+
+    // 只按「尾部是不是已经就是这条任务消息」去重，不再按 runKey
+    // （sessionId + jobId + runAtMs）短路。runAtMs 是调度槽位时间，而同一个槽位会被
+    // 重复使用（手动运行，以及引擎 preserve 语义下不消费槽位的强制 run），所以一旦某一轮
+    // 落过一次，后面每一轮都会被永久跳过。2026-09-27 实测：21:36:12 那次失败之后，
+    // 21:48:51 的下一轮 run 没有落 user 消息，成功的成语回复和上一轮的错误消息就被 UI
+    // 归进同一个 turn —— 耗时算成 13m9s，「已完成」和错误条同时显示。
+    // 尾部检查本身就挡得住同一轮的重复广播：引擎对同一次 run 重复广播 started 事件时，
+    // 两次广播之间不会有新消息插进来，尾部仍然是刚才落下的那条 user 消息。
+    // 另外这条 user 消息可能已经由别的路径写进去了，落库前再看一眼尾部，避免同一条任务
+    // 消息出现两次 —— 引擎回灌的那条带 `[cron:<id> <name>]` 包装和时间块，也要按提示词
+    // 本体认出来。
+    const last = this.store.getRecentConversationMessages(sessionId, 1)[0];
+    if (
+      last
+      && last.type === 'user'
+      && (last.content.trim() === message || isCronPromptCoveredBy(last.content, message))
+    ) {
+      return;
+    }
+
+    this.store.addMessage(sessionId, {
+      type: 'user',
+      content: message,
+      metadata: { [PENDING_SCHEDULED_TASK_RUN_FLAG]: true },
+    });
+    console.log(
+      '[CronRunStatus] surfaced cron task message up front.',
+      `Session ${sessionId}.`,
+      `Job ${jobId}.`,
+      `Chars ${message.length}.`,
+    );
+  }
+
+  /**
+   * 收口一次 cron run 的终态（引擎的 `cron` finished 事件）。
+   *
+   * @param payload 引擎 `cron` 事件的原始载荷（`unknown`，本函数自己做类型收窄；
+   *   调用方 handleGatewayEvent 的 cron 分支原样透传）。本函数只读这几个字段：
+   *   - `action`：必须是 `'finished'`，started 事件由 markCronSessionRunning 处理；
+   *   - `jobId` / `job` / `sessionKey` / `runAtMs`：交给 extractCronRunSessionKey 和
+   *     resolveOrCreateCronSession 解析本地会话，本函数不直接解释；
+   *   - `status`：引擎 CronRunStatus，`'ok' | 'error' | 'skipped'`；
+   *   - `error`：失败时的引擎原文（引擎在 ops-run.ts / ops-lifecycle.ts 的
+   *     finished emit 里带上的 `error` 字段）。`status === 'error'` 且它非空算一次
+   *     失败；**`status === 'skipped'` 且它归到 CronModelPreflightSkipped 也算**
+   *     （2026-10-13 补：那一类不是「没跑成」，是「压根没开始跑」，成因见下面判据
+   *     处的注释）。
+   *
+   * @returns 无（`void`）。以下情况提前返回、不做任何结算：
+   *   - 没有 channelSessionSync；
+   *   - payload 不是对象，或 `action !== 'finished'`；
+   *   - 解析不出 cron 会话 key，或本地没有/建不出对应会话。
+   *   正常路径的终态：
+   *   - 失败但属于「引擎自己会补跑」的那类（`RuntimeReloaded`）→ **挂起**，
+   *     既不置状态也不写错误消息，等持有窗口的结果（见
+   *     holdSelfHealingCronFailure），然后 return；
+   *   - 其它失败 → 会话状态置 `error` + 写一条错误消息（供输入框上方的错误条
+   *     渲染），然后 return（不再走下面的 completed 分支）；
+   *   - 其它 → 仅当会话当前是 `running` 才置 `completed`，否则原样不动
+   *     （避免把后来者的状态结算掉）。
+   */
+  private markCronSessionFinished(payload: unknown): void {
+    if (!this.channelSessionSync) return;
+    if (!isRecord(payload) || payload.action !== 'finished') return;
+
+    const sessionKey = extractCronRunSessionKey(payload);
+    if (!sessionKey || !isCronSessionKey(sessionKey)) return;
+
+    // Resolve the same way the run's start did, so 执行中 settles on the very
+    // session that raised it (the polling fallback deliberately stands down
+    // while the in-flight marker is held).
+    const sessionId = this.channelSessionSync.findExistingCronSessionId(sessionKey)
+      ?? this.channelSessionSync.resolveOrCreateCronSession(sessionKey, payload);
+    if (!sessionId) return;
+
+    this.cronRunsInFlight.delete(sessionId);
+
+    const session = this.store.getSession(sessionId);
+    if (!session) return;
+
+    // 引擎在 finished 事件里给了这一轮的终态，之前这里一律当成功结算。
+    // 后果是「准备阶段就被拒」的失败在界面上完全消失：引擎还没发起 chat 就被
+    // 拒掉（例如 PreparedModelRuntimeOwnerNotPublishedError —— 插件世代在准备
+    // 模型期间被换掉），gateway 从没产生 chat 消息，所以
+    // ① lifecycle phase=error 的兜底等不到（它依赖 activeTurns，这条路径根本没
+    //    建立过 turn）；
+    // ② 这里又无条件写成 completed；
+    // ③ 随后的 CronHistorySync 拿到空历史（[CronHistorySync] empty history）。
+    // 三者叠加 = 会话里只剩开头那条任务提示词，输入框上方的错误条没有任何数据源，
+    // 用户看到「任务失败了但啥报错也没有」（2026-09-27 21:04 实机，用户连问三次）。
+    const runError = typeof payload.error === 'string' ? payload.error.trim() : '';
+    // 引擎对「这一轮没跑成」有两种报法（2026-10-13 补第二种）：
+    //   - `status:'error'` + error —— 真失败，照旧走下面这个分支；
+    //   - `status:'skipped'` + error —— **本轮在发起模型调用之前就被放弃了**。
+    //     唯一实证来路是本地模型代理 preflight 失败（run-prepare.ts 返回
+    //     `status: "skipped", error: preflight.reason`）。这一种原先掉进下面的
+    //     completed 分支：界面「已完成」、会话一个字没有、用户看不到任何原因。
+    //     客户机实测（14:56:17 与 15:00:00 两批共 4 个任务）：95ms 秒退 +
+    //     `[CronHistorySync] empty history`，用户连问三次「为啥没结果也没报错」。
+    // 判据用**归类结果**而不是裸 status：skipped 另有正常来路（并发闸门让路、
+    // 批次定时器取消等），一律当失败报会把「按设计跳过」说成故障。
+    const skippedPreflightFailure =
+      payload.status === 'skipped'
+      && runError.length > 0
+      && classifyErrorKey(runError) === CoworkErrorI18nKey.CronModelPreflightSkipped;
+    if ((payload.status === 'error' || skippedPreflightFailure) && runError) {
+      // 「引擎自己会补跑」的那类失败先挂起：不置 error 状态、不落错误消息，
+      // 让界面上这一轮维持「执行中」= 事实上的「还在自动重试」。用户要的是
+      // 「加载过程中不要展示刚才的异常，除非报错停止了」，正常失败仍然照下面
+      // 立刻报（见 holdSelfHealingCronFailure）。
+      if (this.isSelfHealingCronRunError(runError)) {
+        this.holdSelfHealingCronFailure(sessionId, runError, payload);
+        return;
+      }
+      // 「操作者亲手把任务停用了」（CoworkErrorI18nKey.CronRunDisabledByOperator）
+      // 曾经在这里**静默结算**：不落错误消息、不置 error（2026-10-10 客户诊断包
+      // b5cf3031 的处置）。2026-10-12 用户拍板收回 —— 静默的后果是会话里一点痕迹
+      // 都没有，用户盯着对话记录看不到这一轮为什么没结果，而定时任务详情页 /
+      // 运行历史明明写着「任务已暂停，正在执行的本次运行已取消。」，两边对不上。
+      // 现在与其它 cron 失败走**同一条**路径：置 error + 落一条错误消息，文案由
+      // ERROR_RULES 的归类结果给出（与详情页同一句，见 main/i18n.ts 的
+      // coworkErrorCronRunDisabledByOperator）。
+      if (session.status !== 'error') {
+        this.store.updateSession(sessionId, { status: 'error' });
+        this.emitSessionStatus(sessionId, 'error');
+      }
+      this.surfaceCronRunFailureMessage(sessionId, runError, payload);
+      this.notifySessionsChanged(sessionId);
+      // 这一轮也必须在这里收尾 —— 上面那段注释假设的「有 turn 的失败由 lifecycle
+      // phase=error 兜底」对 cron 注入的轮**不成立**：引擎把 run 挂在 cron 私有
+      // sessionKey 上，abort 后的 state 事件只报那个 key，客户端挂在 IM 会话上的
+      // turn 收不到任何终态，它的 timeout watchdog 会在 3630s 后补一条假「任务
+      // 超时」（2026-10-10 16:46:01 实机，messages.jsonl seq=443）。详见
+      // settleCronTurnForRun 的注释。
+      this.settleCronTurnForRun(sessionId, sessionKey);
+      return;
+    }
+
+    if (session.status !== 'running') {
+      // 会话已经不是 running —— 多数是这一轮的失败（chat.error 或 cron failed 事件）
+      // 先一步把它置成了 error。原先这里**静默返回**，于是「同一个 run 的两条终态
+      // 谁先到」这件事在日志里完全看不见。
+      //
+      // 2026-10-15 排查定时任务那一轮就是卡在这里：界面同时挂着错误条与「已完成」，
+      // 判据全在两条事件到达的先后上，日志里只有第一条（chat.error），第二条一个字
+      // 都没留。打出来，下次一眼能对上。
+      console.warn(
+        '[CronRunStatus] cron run finished but the session is no longer running — '
+        + `leaving the earlier state untouched. Session ${sessionId}. SessionKey ${sessionKey}. `
+        + `Status ${session.status}.`,
+      );
+      return;
+    }
+
+    this.store.updateSession(sessionId, { status: 'completed' });
+    console.log(
+      '[CronRunStatus] cron run finished, settling session state.',
+      `Session ${sessionId}.`,
+      `SessionKey ${sessionKey}.`,
+      'Status running -> completed.',
+    );
+    this.emitSessionStatus(sessionId, 'completed');
+    this.notifySessionsChanged(sessionId);
+  }
+
+  /**
+   * 把 cron run 的失败写进会话 —— 输入框上方错误条的唯一数据源就是转录里的错误
+   * 消息（见 coworkActiveError 的文件头注释），没有这条消息，一次「准备阶段就被
+   * 拒」的失败在会话里只剩开头那条任务提示词，用户看到的是「任务失败了但报错呢」。
+   *
+   * 只管**错误消息**这一件事：置状态 / abort / turn 收尾都由 markCronSessionFinished
+   * 的失败分支负责（turn 收尾见 settleCronTurnForRun）。这里若也置状态就是重复。
+   *
+   * ⚠️ 本条注释原先（2026-09-27）写的是「只管从没建立过 turn 的失败：有 turn 的失败
+   * 由 lifecycle phase=error 的兜底写」—— **那个前提对 cron 注入的轮不成立**，
+   * 2026-10-10 实机证伪：引擎把 run 挂在 cron 私有 sessionKey
+   * （`agent:main:cron:<jobId>:run:<runId>`）上，lifecycle / chat 终态只报那个 key，
+   * 客户端挂在 IM 会话上的 turn 一个都收不到。所以「有 turn 的失败」同样会走到这里，
+   * 同一次失败出两条报错的防线只剩下面按**归类文案**做的去重（alreadySurfaced）。
+   * 那段去重本身仍然有效，别因为前提变了就删掉。
+   *
+   * @param sessionId 本地会话 id，由 markCronSessionFinished 解析好后传入（已确认
+   *   该会话存在）。错误消息写进这个会话。
+   * @param rawError 引擎给的失败原文，已 trim 且非空。典型形如
+   *   `prepared model runtime plugin generation was superseded for <agentDir>`。
+   *   本函数不解析它的含义，只负责归类 + 落库。
+   * @param payload 同一个 cron finished 事件载荷，**仅用于日志**（取其中的
+   *   `jobId` 便于排查是哪次 run）。不参与任何判定。
+   *
+   * @returns 无（`void`）。两种情况什么都不写：
+   *   - 会话尾部最后一条已经是**落库文案相同**的 `system` 错误消息（有 turn 的失败已由
+   *     lifecycle 兜底写过，去重靠这一条 —— 比的是归类后的 content 而不是 rawError）；
+   *   - 归类后文案为空、addMessage 没落成（不会发生，保留兜底语义）。
+   *   正常路径副作用：往会话追加一条 `type: 'system'` 消息，metadata 带
+   *   `error`（友好文案）与可选 `errorDetail`（技术详情），并 emit `message` /
+   *   `error` 两个事件 —— 错误条就靠这条消息点亮。
+   */
+  private surfaceCronRunFailureMessage(
+    sessionId: string,
+    rawError: string,
+    payload: Record<string, unknown>,
+  ): void {
+    // 与所有其它错误出口同构：归类出友好文案 + 技术详情，错误条据此渲染。
+    // 引擎的 cron 终态只给一个 error 字符串（没有 provider/model 前缀），直接
+    // 交给归类器即可 —— 新增的「模型运行时世代被取代」规则在 main 侧同样生效。
+    const resolvedError = resolveOpenClawRuntimeError(rawError);
+
+    // 尾部已经挂着同一条错误就不再补 —— 与其它错误出口共存时的去重。
+    // 比的是**落库后的 content**（归类文案），不是引擎原文：拿 rawError 去比永远
+    // 不相等，去重形同虚设。2026-09-27 实测同一个失败落了两条一模一样的
+    // `coworkErrorRuntimeReloaded` 错误消息，就是这里比错了对象。
+    //
+    // 读的必须是**含 system 行**的尾部：原先用 getRecentConversationMessages，
+    // 它的 SQL 写死 `type IN ('user','assistant')`（那是给 ChannelSync 比对网关
+    // user/assistant 窗口用的，不能改），于是 `last.type === 'system'` 永远为假，
+    // 这个去重从写下的那天起就没生效过。
+    //
+    // ⚠️ 2026-09-28 从「只看最后一条」放宽成「最近 5 条里找」。只看尾条挡不住
+    // 真正的对手：同一次失败的另一个出口是 handleChatError（chat.error 终态，
+    // 比 cron 终态晚十几秒），而两条之间**还会插进别的消息**。实机 15:59 那次
+    // 排列是 seq 145(system 错误) / 146(assistant「The agent run failed before
+    // producing a reply.」) / 147(同一条错误，来自 handleChatError)，尾条永远是
+    // 146，`last.type === 'system'` 为假 —— 这条去重整个没起作用，用户读到两遍。
+    // 两边都放宽之后，谁先落到都挡得住（另一个出口那条已同步加了同样的判据）。
+    //
+    // 2026-10-12 起判据收进 findAlreadySurfacedError：除了「5 条内同文案」，
+    // 还要**其后没有新的用户消息** —— 否则「用户重试 → 又撞同一堵墙」会被当成
+    // 同一次失败的第二条出口吞掉（欠费文案统一之后必然命中，见那个方法的注释）。
+    if (this.findAlreadySurfacedError(sessionId, resolvedError.message)) return;
+
+    const errorMsg = this.store.addMessage(sessionId, {
+      type: 'system',
+      content: resolvedError.message,
+      // 带上 jobId：渲染侧的错误条据此把按钮从「重试」换成「重新运行该任务」。
+      // 重试走的是普通对话轮（continueSession），没有 job 上下文，引擎不会按
+      // `delivery.mode = announce` 再投一次钉钉——2026-10-13 用户现场问题②③。
+      metadata: {
+        ...buildRuntimeErrorMetadata(resolvedError),
+        ...(typeof payload.jobId === 'string' && payload.jobId
+          ? { cronJobId: payload.jobId }
+          : {}),
+      },
+    });
+    console.log(
+      '[CronRunStatus] cron run failed, surfacing error message.',
+      `Session ${sessionId}.`,
+      `Job ${typeof payload.jobId === 'string' ? payload.jobId : '(unknown)'}.`,
+      `Error ${rawError.slice(0, 200)}`,
+    );
+    this.emit('message', sessionId, errorMsg);
+    this.emit('error', sessionId, resolvedError.message);
+  }
+
+  /**
+   * 把「这一轮定时任务从未回报过结果」写进会话。
+   *
+   * 为什么必须写（2026-10-12 客户机实证，会话 da7f4b16「[定时] 查询北京天气」）：
+   * 21:35 那轮日志里有 `cron action=started`、任务提示词、`embedded run start`，
+   * 之后再无任何 cron 终态。客户端等满追踪窗口（agentTimeoutSeconds 3600 + 宽限
+   * 60s = 3660s）后由 isCronRunInFlight 清掉标记，syncChannelSessionRunStatus 随即
+   * 把会话从 执行中 静默改回 completed —— 全程一个字都没落到会话里，而输入框上方
+   * 错误条的唯一数据源就是转录里的错误消息（见 coworkActiveError 的文件头注释）。
+   * 用户守了一个半小时，界面上既没有结果、也没有报错、连「执行中」都自己消失了，
+   * 原话：「没有执行中也没有任何返回的正文结果，哪怕是报错也行阿？」
+   *
+   * 与 surfaceCronRunFailureMessage 的分工：那条处理「引擎给了失败原文」的情况，
+   * 走 ERROR_RULES 归类出文案；这条处理**引擎连终态都没给**的情况 —— 没有原文可
+   * 归类，所以文案直接取 coworkErrorCronRunNoResult，并显式带上 errorKey：渲染侧
+   * hasNamedCause 首行读它，不依赖两份 i18n 表之间的整句比对。
+   *
+   * 去重沿用 findAlreadySurfacedError：标记在 isCronRunInFlight 里已经被删，这条
+   * 路径每个会话至多走到一次；万一别的出口先报过同一句，也不会重复落。
+   *
+   * @param sessionId 本地会话 id（调用方已确认存在）。
+   * @param startedAtMs 这一轮 cron run 开始的时间戳，仅用于日志。进程重启丢标记的
+   *   那种（cronRunsInFlight 是内存 Map）拿不到，传 undefined，日志记 unknown。
+   */
+  private surfaceDroppedCronRunNotice(
+    sessionId: string,
+    startedAtMs: number | undefined,
+  ): void {
+    const content = t(CoworkErrorI18nKey.CronRunNoResult);
+    if (this.findAlreadySurfacedError(sessionId, content)) return;
+
+    const errorMsg = this.store.addMessage(sessionId, {
+      type: 'system',
+      content,
+      metadata: { error: content, errorKey: CoworkErrorI18nKey.CronRunNoResult },
+    });
+    console.log(
+      '[CronRunStatus] cron run never reported back; surfacing a dropped-run notice.',
+      `Session ${sessionId}.`,
+      `Started ${startedAtMs === undefined ? 'unknown' : new Date(startedAtMs).toISOString()}.`,
+    );
+    this.emit('message', sessionId, errorMsg);
+    this.emit('error', sessionId, content);
+  }
+
+  /**
+   * 这一轮 cron run **跑完了、引擎报 ok**，客户端也已经按成功结算成 completed ——
+   * 但延迟同步历史回来发现一个字的产出都没有。把状态改回 error 并说清原因，
+   * 不让界面上留一个「已完成」却空空如也的会话。
+   *
+   * 为什么必须在**这里**补（2026-10-15 用户报障，会话 d9d12f67，job 7a8de524
+   * 「科技早报」）：
+   *   11:08:27.582 [CronRunStatus] cron run finished … Status running -> completed.
+   *   11:09:11.557 [CronHistorySync] empty history - sessionId: d9d12f67…
+   * 定时任务页写「已完成 · 22s」，会话里没有正文。用户原话：「任务你说完成，
+   * 应该有结果，但是现在没返回结果懂么？」
+   *
+   * 成因是**结算顺序**，不是某个分支写错了：finished 事件一到，markCronSessionFinished
+   * 就立刻写 completed（那是唯一能拿到 cron 终态的时机，等不了），而「这一轮到底吐没吐字」
+   * 只有拉过 gateway 的 chat.history 才知道 —— 两者隔着 CRON_DELIVERY_SYNC_DELAY_MS 的
+   * 延迟。拉到空的时候状态早落地了，此前没有任何代码回头改。
+   *
+   * 为什么判据是「拉不到产出」而不是引擎的 status：引擎报的是 `status:'ok'`，它只看这一轮
+   * 跑没跑完、不看模型吐了几个字；用户的口径是后者。引擎那条 ok 已经在
+   * markCronSessionFinished 里用于结算，这里只负责补上它看不到的那一半。
+   *
+   * 与相邻两条出口的分工（三条都归 CoworkErrorI18nKey，各管一段）：
+   *   - surfaceCronRunFailureMessage：引擎给了失败原文 → 归类出文案；
+   *   - surfaceDroppedCronRunNotice：引擎连终态都没给 → 等满追踪窗口后补判「没跑完」；
+   *   - 本条：终态有了、引擎说成功了，**跑完了但没有结果**。
+   *
+   * 只接管**这一轮刚被标成 completed** 的会话：error / running 各有其主 —— 尤其 running，
+   * 说明用户已经在里面又发了一轮，抢它的状态会把新那轮结算掉。这同时天然幂等：同一次 run
+   * 可能同步多次（cursor 每轮都重拉），第二次进来时状态已经是 error，直接返回，不会重复落消息。
+   *
+   * @param sessionId 本地会话 id（调用方已确认存在）。
+   * @param sessionKey 本轮 cron 的 sessionKey，仅用于日志。
+   * @param source 哪个判据先发现的（`empty-history` / `no-run-entries`），仅用于日志。
+   */
+  private settleCronRunWithoutOutput(
+    sessionId: string,
+    sessionKey: string,
+    source: 'empty-history' | 'no-run-entries',
+  ): void {
+    const session = this.store.getSession(sessionId);
+    if (!session) return;
+    if (session.status !== 'completed') return;
+
+    const content = t(CoworkErrorI18nKey.CronRunNoOutput);
+    if (this.findAlreadySurfacedError(sessionId, content)) return;
+
+    this.store.updateSession(sessionId, { status: 'error' });
+    const errorMsg = this.store.addMessage(sessionId, {
+      type: 'system',
+      content,
+      metadata: { error: content, errorKey: CoworkErrorI18nKey.CronRunNoOutput },
+    });
+    console.log(
+      '[CronRunStatus] cron run produced no output; completed -> error.',
+      `Session ${sessionId}.`,
+      `SessionKey ${sessionKey}.`,
+      `Source ${source}.`,
+    );
+    this.emitSessionStatus(sessionId, 'error');
+    this.emit('message', sessionId, errorMsg);
+    this.emit('error', sessionId, content);
+    this.notifySessionsChanged(sessionId);
+  }
+
+  /**
+   * 这一轮里是否已经报过同一条错误（同一次失败的多条出口合并）。
+   *
+   * 判据两层：
+   *   1. 最近 5 条消息里有一条**落库文案相同**的 `system` 错误 —— 比的是归类后的
+   *      content，不是引擎原文：同一次失败的两条出口拿到的原文形态本来就不同
+   *      （cron 终态只给一个 error 字符串、chat.error 那条带完整 errorDetail），
+   *      比原文永远不相等（2026-09-27 踩过，见 surfaceCronRunFailureMessage 的注释）；
+   *   2. 那条错误**之后没有新的用户消息** —— 有就说明这是用户又发起的一轮撞了同一堵
+   *      墙，不是同一次失败的第二条出口。
+   *
+   * 第 2 层是 2026-10-12 补的，之前只有第 1 层，缺了它**跨轮**的同文案失败会被整条
+   * 吞掉：余额不足的第一轮落了一条 system 错误 → 用户点「重试」（renderer 同时把这条
+   * 错误记进 dismissed，错误条和对话流里的报错卡片一起收起）→ 新一轮以同样方式失败 →
+   * 这里命中「5 条内同文案」→ 不落消息、不 emit message / error → 界面上既没有错误条
+   *（旧的被 dismissed 压着）也没有新消息，用户看到的是「点了重试，什么反应都没有」。
+   * 2026-10-12 下午把三处欠费文案统一成同一句（QuotaExhausted / FreeQuotaExhausted /
+   * EnterpriseInsufficientBalance），这条去重的命中率从「几乎不会」变成「必然」，
+   * 当天就撞上了这个形态。
+   *
+   * 同一次失败的多条出口之间**不会有用户消息**（最多夹一条 assistant 兜底，2026-09-28
+   * 实机 seq 145(system) / 146(assistant) / 147(system)），所以第 2 层并不削弱去重本身，
+   * 它只把「新一轮撞同样的墙」从重复里摘出来。
+   */
+  private findAlreadySurfacedError(
+    sessionId: string,
+    displayMessage: string,
+  ): CoworkMessage | null {
+    const target = displayMessage.trim();
+    if (!target) return null;
+    const recent = this.store.getRecentSessionMessages(sessionId, 5);
+    // 从尾部倒着找最近的那条同文案 —— 更早的同文案必然在它前面、且必然也隔着用户消息，
+    // 判定与它一致，不必再看。
+    for (let index = recent.length - 1; index >= 0; index -= 1) {
+      const message = recent[index];
+      if (message.type !== 'system' || message.content.trim() !== target) continue;
+      const sameTurn = !recent.slice(index + 1).some(later => later.type === 'user');
+      if (sameTurn) return message;
+      console.log(
+        '[OpenClawRuntime] the same error copy is already in this session but a newer user message follows it; treating this failure as a new turn.',
+        `Session ${sessionId}.`,
+        `Message ${message.id}.`,
+      );
+      return null;
+    }
+    return null;
+  }
+
+  /**
+   * 这类 cron 失败是不是「引擎自己会补跑」的
+   *（见 CoworkErrorI18nKey.RuntimeReloaded / CoworkErrorI18nKey.AuthMissing）。
+   *
+   * 判据取**归类结果**，不匹配引擎原文措辞 —— 原文随引擎版本变，而归类规则
+   * 集中在 coworkErrorClassify 的 ERROR_RULES 里（同一条规则也管普通对话，
+   * 语义经 2026-09-27 实机校准过）。
+   *
+   * 收两条：
+   *   - RuntimeReloaded：插件世代在准备模型期间被换掉（配置同步、装/卸插件、
+   *     引擎重载都会触发）。2026-09-28 实测 12:59:31 失败 → 13:02:29 引擎补跑。
+   *   - AuthMissing（引擎原文 `No API key found for provider "lobsterai-server"`）：
+   *     lobsterai-server 的 token 由 token proxy 托管，**不再作为环境变量注入**
+   *     （见 claudeSettings.ts 的 resolveAllProviderApiKeys 注释），所以这条错误的
+   *     成因只有一种 —— 凭证还没送到引擎手上，而它**必然会被送到**（proxy 就绪即
+   *     换好）。纯瞬态。2026-09-28 实机会话 1b57f2c2：13:53:35 落下这条错误，
+   *     15 秒后（13:53:50）同一任务又起了一轮，那轮凭证已就绪、直接跑进业务逻辑
+   *     （下一层报的是余额不足）。不挂起的话，用户看到的是「模型凭证未同步成功，
+   *     请重启应用或重新登录后再试。」——一句把他支去重启 app 的误导，而且约 20 秒
+   *     后就被下一轮的判词整组顶掉（用户原话：「执行过程中有个报错的啥？
+   *     一瞬间又没了？」）。
+   *
+   * ⚠️ 只收这两条。CronRunInterruptedByRestart
+   *（「应用重启导致这次任务被中断，没有产生结果。重新运行一次即可。」）看着像
+   * 同类，其实是**终态** —— 没有任何东西会替用户补跑，必须立刻报出来。
+   * 别把这条也并进来，那样用户重启 app 打断的任务会既没结果也不报错。
+   */
+  private isSelfHealingCronRunError(rawError: string): boolean {
+    const key = classifyErrorKey(rawError);
+    return key === CoworkErrorI18nKey.RuntimeReloaded
+      || key === CoworkErrorI18nKey.AuthMissing;
+  }
+
+  /**
+   * 收尾一次 cron run 在客户端留下的 turn（清 timeout watchdog）。
+   *
+   * 为什么 cron 的失败路径必须自己收尾，不能指望 lifecycle 兜底：
+   * turn 的 sessionKey **就是**引擎给这次 run 的 cron 私有 sessionKey
+   * （`agent:main:cron:<jobId>:run:<runId>` —— 见建 turn 时的
+   * `[Debug:ensureActiveTurn] creating turn` 日志，2026-10-10 15:45:31.159），
+   * 而这个 run 的 state / chat 事件引擎也只报给那个 key。客户端挂在 IM 会话上的
+   * turn 因此收不到任何终态，两条兜底都等不到：
+   *   - `handleChatEvent` 按 sessionId 找 turn，cron 的 chat 事件根本不发这个 id；
+   *   - lifecycle phase=error 同理。
+   * 不清它，`startTurnTimeoutWatchdog` 会原地等满
+   * `agentTimeoutSeconds + CLIENT_TIMEOUT_GRACE_MS`（默认 3600s + 30s = 60.5 分钟）
+   * 后误判「网关没发 abort」，补一条假的「任务超时」。
+   *
+   * 现场（2026-10-10 客户诊断包 b5cf3031）：15:45:42 操作者停用任务中止了 run
+   * `fa5d5fe2`，客户端 turn 留在 activeTurns 里，16:46:01.167 watchdog 收到
+   * `[AbortDiag] client-side timeout watchdog fired … elapsed=3630.0s … gateway did
+   * not deliver abort event`，用户在场外一小时后又收到一条假超时
+   * （messages.jsonl seq=443，metadata.isTimeout=true）。
+   *
+   * 判据用 **cacheKey**（`cron:<jobId>`，同一个 job 的身份），**不能**比 sessionKey 相等：
+   * 引擎对同一个 job 同时用两种写法广播事件（见 openclawCronSessionKey.ts 的注释）——
+   * finish/settle 路径给的是**不带 run** 的 `cron:<jobId>` / `agent:<id>:cron:<jobId>`，
+   * 而客户端 turn 的 sessionKey 来自 agent 事件流，是**带 run** 的
+   * `agent:<id>:cron:<jobId>:run:<runId>`。直接比 sessionKey 两边永远不相等，这条修复
+   * 会静默失效（2026-10-10 第一版就是这么写错的）。cacheKey 剥掉 agentId 与 runId、
+   * 只留 jobId，两种写法才对得上。
+   *
+   * 判据本身不能省：`cleanupSessionTurn` 是**无条件** `activeTurns.delete(sessionId)`
+   * 的（见其实现末尾），不比一下会把用户在这个会话里新起的那一轮也删掉。非 cron 轮
+   * （`agent:main:lobsterai:<id>`）解析不出 cronKey，天然被挡在外面。
+   *
+   * 清完之后如果 lifecycle / chat 事件**还是**到了，是安全的降级（不是竞态）：
+   * `handleChatEvent` 打 `no active turn` 直接丢，lifecycle phase=error 的兜底拿不到
+   * turn 直接 return，phase=end 全程走可选链。handleChatAborted 早就在做同一件事
+   * （它清完 turn 之后同样要面对迟到的终态），先例见其实现。
+   */
+  private settleCronTurnForRun(sessionId: string, sessionKey: string): void {
+    const activeTurn = this.activeTurns.get(sessionId);
+    if (!activeTurn) return;
+    const turnCronKey = parseOpenClawCronSessionKey(activeTurn.sessionKey);
+    const runCronKey = parseOpenClawCronSessionKey(sessionKey);
+    if (!turnCronKey || !runCronKey || turnCronKey.cacheKey !== runCronKey.cacheKey) return;
+    this.cleanupSessionTurn(sessionId);
+    // resolveTurn 对引擎事件建起来的 cron 轮通常是 no-op（它不在 pendingTurns 里），
+    // 但万一有哪条路径 await 了这一轮，这里负责把它放行。函数本身幂等。
+    this.resolveTurn(sessionId);
+  }
+
+  /**
+   * 挂起一次「自愈中」的定时任务失败，而不是立刻落成错误。
+   *
+   * 为什么必须挂起：这类失败的共同点是**引擎/调度器还会替用户再跑一轮**，当场落错误
+   * 只会把一条属于中间态的异常摆到用户面前。
+   *   - RuntimeReloaded 的文案自己就写着「稍后会自动重试」，引擎确实会补跑 ——
+   *     2026-09-28 本机实测，12:59:31 这一轮失败于插件世代切换窗口
+   *    （`prepared model runtime plugin generation was superseded`），13:02:29 引擎
+   *     重启完成后同一任务自动补跑（`Status error -> running`），间隔 178 秒。
+   *   - AuthMissing（`No API key found for provider "lobsterai-server"`）是凭证送达
+   *     引擎之前的瞬态，文案却是「请重启应用或重新登录」——把用户支去干一件没用的事。
+   *     它的实测证据、为什么必然自愈、以及为什么只收这两条，见
+   *     isSelfHealingCronRunError 的注释。
+   * 旧行为把这条失败当场落成错误条 + 红色状态，用户看到的是「已取消，稍后会自动
+   * 重试」和下面「模型仍在响应，请耐心等待… 2m 2s」并排 —— 两条属于**不同 run**
+   * 的相反结论堆在一起，用户的判词是「我模型正常，上来就报错」「这块加载过程怎么
+   * 还展示报错了」。
+   *
+   * 挂起期间：不落错误消息、不置 error 状态、并**重新打上** cronRunsInFlight
+   *（markCronSessionFinished 在上面已经删过一次），让轮询兜底不结算 —— 会话维持
+   * 「执行中」，也就是事实上的「还在自动重试」。之后两条出路：
+   *   - 同会话新一轮 started 到达 → dropPendingSelfHealingCronFailure 整项丢弃；
+   *   - 持有窗口走完仍无新一轮 → flushPendingSelfHealingCronFailure 落回常规失败。
+   *
+   * 只管 cron 路径（本函数只被 markCronSessionFinished 调用）。普通对话里引擎
+   * 重载打断一轮**不会**有任何自动补跑，那条链路必须立刻报错 —— 否则用户永远
+   * 不知道这一轮没了。
+   *
+   * 已知缺口：挂起表只在内存里，窗口内 app 重启会把挂起项丢掉（那次失败就不再
+   * 补报）。重启后引擎自己也会重来一轮，用户看到的是新一轮在跑，不会卡住。
+   */
+  private holdSelfHealingCronFailure(
+    sessionId: string,
+    rawError: string,
+    payload: Record<string, unknown>,
+  ): void {
+    const jobId = typeof payload.jobId === 'string' ? payload.jobId : '';
+
+    // 同会话可能连续挂起（重载窗口里失败两次、两次都该被补跑）：整项重置，
+    // 持有窗口从**最近一次**失败起算，免得旧定时器提前把这轮判死。
+    const existing = this.pendingSelfHealingCronFailures.get(sessionId);
+    if (existing) {
+      clearTimeout(existing.timer);
+    }
+
+    const timer = setTimeout(() => {
+      this.flushPendingSelfHealingCronFailure(sessionId);
+    }, OpenClawRuntimeAdapter.CRON_SELF_HEALING_FAILURE_HOLD_MS);
+    // 挂起项不该拖住主进程退出（app 关闭时还挂着项是正常状态）。
+    timer.unref?.();
+
+    this.pendingSelfHealingCronFailures.set(sessionId, { rawError, jobId, timer });
+    this.cronRunsInFlight.set(sessionId, Date.now());
+
+    console.log(
+      '[CronRunStatus] cron run failed inside a runtime reload window; holding the error until the automatic retry window closes.',
+      `Session ${sessionId}.`,
+      `Job ${jobId || '(unknown)'}.`,
+      `HoldMs ${OpenClawRuntimeAdapter.CRON_SELF_HEALING_FAILURE_HOLD_MS}.`,
+      `Error ${rawError.slice(0, 200)}`,
+    );
+  }
+
+  /**
+   * 新一轮 run 起来了 = 上一轮那条「自愈中」的失败确实自愈了，整项丢弃 ——
+   * 它不会变成用户看到的错误。由 markCronSessionRunning 在 run 起始处调用。
+   */
+  private dropPendingSelfHealingCronFailure(sessionId: string, sessionKey: string): void {
+    const pending = this.pendingSelfHealingCronFailures.get(sessionId);
+    if (!pending) return;
+
+    clearTimeout(pending.timer);
+    this.pendingSelfHealingCronFailures.delete(sessionId);
+    console.log(
+      '[CronRunStatus] cron run retried after a held runtime-reload failure; the earlier error stays hidden.',
+      `Session ${sessionId}.`,
+      `SessionKey ${sessionKey}.`,
+    );
+  }
+
+  /**
+   * 持有窗口走完仍没有新一轮 run：判定它真的停了，落回常规失败路径
+   *（置 error + 写错误消息）—— 用户这才该看到报错（「除非报错停止了」）。
+   */
+  private flushPendingSelfHealingCronFailure(sessionId: string): void {
+    const pending = this.pendingSelfHealingCronFailures.get(sessionId);
+    if (!pending) return;
+    this.pendingSelfHealingCronFailures.delete(sessionId);
+
+    const session = this.store.getSession(sessionId);
+    // 会话已在挂起期间被删：没什么可报的，把 in-flight 标记收掉即可。
+    if (!session) {
+      this.cronRunsInFlight.delete(sessionId);
+      return;
+    }
+
+    // 挂起期间会话可能已被别的路径翻篇（用户手动跑了一轮、IM 渠道来了新消息…）。
+    // 那就别再补一条迟到的报错 —— 它说的那次失败早就不代表当前状态了。
+    // 正常情况这里一定是 running（挂起时刻意没动状态，in-flight 标记也挡住了
+    // 轮询兜底），能走到这个分支说明有人抢先把会话结算了。
+    if (session.status !== 'running') {
+      this.cronRunsInFlight.delete(sessionId);
+      console.log(
+        '[CronRunStatus] held runtime-reload failure dropped; the session moved on before the hold window closed.',
+        `Session ${sessionId}.`,
+        `Status ${session.status}.`,
+      );
+      return;
+    }
+
+    this.cronRunsInFlight.delete(sessionId);
+    this.store.updateSession(sessionId, { status: 'error' });
+    this.emitSessionStatus(sessionId, 'error');
+    this.surfaceCronRunFailureMessage(sessionId, pending.rawError, { jobId: pending.jobId });
+    this.notifySessionsChanged(sessionId);
+    console.log(
+      '[CronRunStatus] no automatic retry followed the held failure; surfacing it now.',
+      `Session ${sessionId}.`,
+      `Job ${pending.jobId || '(unknown)'}.`,
+      `Error ${pending.rawError.slice(0, 200)}`,
+    );
+  }
+
+  /**
+   * 丢弃全部挂起项（引擎缓存被清、app 关闭等）。意愿是「不再补报」：这些失败
+   * 早已被新一轮 run 或重启翻篇，迟到几分钟的报错只会误导。
+   */
+  private clearPendingSelfHealingCronFailures(): void {
+    for (const pending of this.pendingSelfHealingCronFailures.values()) {
+      clearTimeout(pending.timer);
+    }
+    this.pendingSelfHealingCronFailures.clear();
+  }
+
+  /**
+   * Cron announce deliveries mirror into the target conversation's gateway
+   * transcript without bumping the session's activity timestamp, so the
+   * active-window incremental poll never picks them up. Pull the mirrored
+   * message into the mapped IM conversation record right after a delivered
+   * run instead.
+   *
+   * 2026-10-13 二次反转：这条路径在当晚 18:10 被整体下线过（改因是它每 10 秒触发
+   * 一次 `[Reconcile] full replace`，把用户点重试产出的内容抹掉），但下线同时把
+   * 「任务结果归属回机器人对话渠道」也一并砍了 —— 客户机上就成了「选了钉钉机器人，
+   * 结果只落本地『[定时]』会话，机器人对话渠道里一条都没有」（客户原话：「我选择了
+   * 机器人，按道理应该到对应的机器人对话渠道里面，结果成了定时任务普通对话」）。
+   *
+   * 客户要的是「客户端执行 + 机器人执行」两边都有，而不是用砍掉一边来避免重复。
+   * 因此本路径恢复，抹内容那件事改由 reconcileWithHistory 正面解决（见那里的
+   * 「本地独有尾部」保护）。
+   */
+  private scheduleImConversationSyncAfterCronDelivery(payload: unknown): void {
+    const target = extractCronDeliveredTarget(payload);
+    if (!target || !this.channelSessionSync) return;
+    let conversation: { sessionId: string; sessionKey: string } | null;
+    try {
+      conversation = this.channelSessionSync.resolveOrCreateConversationForDeliveryMirror(
+        target.channel,
+        target.to,
+        target.accountId,
+        target.agentId,
+      );
+    } catch (error) {
+      console.warn('[ChannelSync] failed to resolve IM conversation after cron delivery:', error);
+      return;
+    }
+    if (!conversation) {
+      console.debug(
+        '[ChannelSync] no local conversation mapped for cron delivery target:',
+        target.channel,
+        target.to,
+      );
+      return;
+    }
+    // Delay so the gateway finishes flushing the delivery mirror into the
+    // transcript before we reconcile against chat.history.
+    setTimeout(() => {
+      void this.syncSessionHistoryFromGateway(conversation.sessionId, conversation.sessionKey)
+        .then(() => {
+          // The delivered mirror is assistant-only and message writes
+          // deliberately never advance updated_at (streaming reorder guard),
+          // so surface the fresh delivery in the session list explicitly.
+          this.store.updateSession(conversation.sessionId, {}, { touchUpdatedAt: true });
+          this.notifySessionsChanged(conversation.sessionId);
+          console.log(
+            '[ChannelSync] synced IM conversation after cron delivery.',
+            `Session ${conversation.sessionId}.`,
+            `SessionKey ${conversation.sessionKey}.`,
+            `Channel ${target.channel}.`,
+          );
+        })
+        .catch((error) => {
+          console.warn('[ChannelSync] failed to sync IM conversation after cron delivery:', error);
+        });
+    }, OpenClawRuntimeAdapter.CRON_DELIVERY_SYNC_DELAY_MS);
+  }
+
+  private scheduleCronSessionSyncAfterFinish(payload: unknown): void {
+    const sessionKey = extractCronFinishedSessionKey(payload);
+    if (!sessionKey) return;
+
+    const managedSession = parseManagedSessionKey(sessionKey);
+    let sessionId = managedSession?.sessionId ?? null;
+    if (sessionId && !this.store.getSession(sessionId)) {
+      sessionId = null;
+    }
+    if (!sessionId && isCronSessionKey(sessionKey) && this.channelSessionSync) {
+      // Hand over the event's job snapshot: this is the path that runs when a
+      // finished run needs its "[定时]" session, and it is the one that used to
+      // create a session for an IM-announcing job — and title it with the job
+      // id's first 8 characters — whenever the polling caches were still cold
+      // after a restart (2026-09-24, restart 15:38:52 / run finished 15:39:26).
+      sessionId = this.channelSessionSync.resolveOrCreateCronSession(sessionKey, payload);
+    }
+    if (!sessionId) {
+      console.debug('[CronHistorySync] no local session resolved for finished cron run:', sessionKey);
+      return;
+    }
+
+    const resolvedSessionId = sessionId;
+    this.rememberSessionKey(resolvedSessionId, sessionKey);
+    setTimeout(() => {
+      // isCronRunFinish：把「这是 cron 跑完后的收尾同步」带进去。只有这一趟的意义是
+      // 「校验这一轮到底有没有产出」—— 拉空了就说明 markCronSessionFinished 已经把
+      // 一个空轮结算成 completed，需要回头改（见 settleCronRunWithoutOutput）。
+      void this.syncSessionHistoryFromGateway(resolvedSessionId, sessionKey, { isCronRunFinish: true })
+        .then(() => {
+          this.store.updateSession(resolvedSessionId, {}, { touchUpdatedAt: true });
+          this.notifySessionsChanged(resolvedSessionId);
+          console.log(
+            '[CronHistorySync] synced local session after cron finish.',
+            `Session ${resolvedSessionId}.`,
+            `SessionKey ${sessionKey}.`,
+          );
+        })
+        .catch((error) => {
+          console.warn('[CronHistorySync] failed to sync finished cron session:', error);
+        });
+    }, OpenClawRuntimeAdapter.CRON_DELIVERY_SYNC_DELAY_MS);
+  }
+
+  private handleAgentEvent(payload: unknown, seq?: number): void {
+    if (!isRecord(payload)) return;
+    const agentPayload = payload as AgentEventPayload;
+    const runId = typeof agentPayload.runId === 'string' ? agentPayload.runId.trim() : '';
+    const sessionKey = typeof agentPayload.sessionKey === 'string' ? agentPayload.sessionKey.trim() : '';
+    const stream = typeof agentPayload.stream === 'string' ? agentPayload.stream.trim() : '';
+    const lifecyclePhase = stream === 'lifecycle' ? getAgentLifecyclePhase(agentPayload.data) : '';
+    let reopenedSessionId: string | undefined;
+
+    if (runId && this.isRecentlyClosedRunId(runId)) {
+      if (stream !== 'lifecycle' || lifecyclePhase !== AgentLifecyclePhase.Start || !sessionKey) {
+        // 关掉的 run 还在往外吐事件，说明**引擎没停**（这一轮它还在跑自己的恢复）。
+        // 2026-10-15 定时任务那轮就是这么被查出来的：客户端 33s 判死、引擎 84.6s
+        // 才真正失败，中间四十秒的压缩重试事件全被这一行吞掉，日志里只剩 debug
+        // 级别的一串「dropped」，翻日志才知道有东西被丢了。保持 debug 级别（正常
+        // 收尾后的尾巴事件也走这里，升 warn 会刷屏），但把身份与流名带上 ——
+        // 「被丢的都是哪一类」才是排查时要看的。
+        console.debug(
+          '[OpenClawRuntime] dropped late agent event for a closed run: '
+          + `runId=${runId}, stream=${stream || 'unknown'}, phase=${lifecyclePhase || 'none'}.`,
+        );
+        return;
+      }
+      const retrySessionId = this.resolveSessionIdBySessionKey(sessionKey);
+      if (!retrySessionId || !this.reopenRecentlyClosedRunForRetry(retrySessionId, sessionKey, runId)) {
+        // 引擎在同一 runId 内**重新起了这一轮**（lifecycle start），客户端却已经把这
+        // 个 run 结算掉了 —— 这正是「谁对谁错」的分岔点，必须是 warn：它意味着引擎
+        // 的恢复动作（重试 / 重压上下文）已经发生，但客户端不会再收它的结果。
+        console.warn(
+          '[OpenClawRuntime] dropped closed run lifecycle start because it was not a valid retry '
+          + `(the engine is restarting this run but the client already settled it). `
+          + `runId=${runId}, sessionKey=${sessionKey}, sessionId=${retrySessionId ?? 'none'}.`,
+        );
+        return;
+      }
+      reopenedSessionId = retrySessionId;
+    }
+
+    if (lifecyclePhase === AgentLifecyclePhase.Fallback) {
+      console.debug('[OpenClawRuntime] ignored agent lifecycle fallback event.');
+      return;
+    }
+
+    if (stream === 'lifecycle'
+      && (lifecyclePhase === AgentLifecyclePhase.End || lifecyclePhase === AgentLifecyclePhase.Error)) {
+      const sessionIdByRunIdForLog = runId ? this.sessionIdByRunId.get(runId) : undefined;
+      const sessionIdBySessionKeyForLog = sessionKey ? this.resolveSessionIdBySessionKey(sessionKey) ?? undefined : undefined;
+      console.log(
+        '[OpenClawRuntime] terminal agent lifecycle received:',
+        `phase=${lifecyclePhase}`,
+        `runId=${runId || 'unknown'}`,
+        `sessionKey=${sessionKey || 'unknown'}`,
+        `sessionIdByRunId=${sessionIdByRunIdForLog ?? 'none'}`,
+        `sessionIdBySessionKey=${sessionIdBySessionKeyForLog ?? 'none'}`,
+        `activeByRunId=${sessionIdByRunIdForLog ? this.activeTurns.has(sessionIdByRunIdForLog) : false}`,
+        `activeBySessionKey=${sessionIdBySessionKeyForLog ? this.activeTurns.has(sessionIdBySessionKeyForLog) : false}`,
+        `isSubagentSessionKey=${isSubagentSessionKey(sessionKey)}`,
+      );
+    }
+
+    if (stream === 'lifecycle'
+      && (lifecyclePhase === AgentLifecyclePhase.End || lifecyclePhase === AgentLifecyclePhase.Error)
+      && sessionKey
+      && this.subagentTracker.tryMarkTerminalFromSessionKey(
+        sessionKey,
+        lifecyclePhase === AgentLifecyclePhase.Error ? 'error' : 'done',
+      )) {
+      this.subagentSessionMaterializer.finalizePassive(
+        sessionKey,
+        lifecyclePhase === AgentLifecyclePhase.Error ? 'error' : 'done',
+      );
+      return;
+    }
+
+    const sessionIdByRunId = runId ? this.sessionIdByRunId.get(runId) : undefined;
+    const sessionIdBySessionKey = sessionKey ? this.resolveSessionIdBySessionKey(sessionKey) ?? undefined : undefined;
+    let sessionId = reopenedSessionId ?? sessionIdByRunId ?? sessionIdBySessionKey;
+
+    // Re-create ActiveTurn for channel session follow-up turns.
+    // Exclude stream=error events (e.g. seq gap notifications) — they are diagnostic alerts,
+    // not new run events, and must not create a ghost ActiveTurn that blocks the next user turn.
+    // Also exclude runIds that have already been terminated (lifecycle phase=error received),
+    // which prevents gateway retries from spawning new turns and surfacing duplicate errors.
+    if (sessionId && !this.activeTurns.has(sessionId) && sessionKey && stream !== 'error' && !this.terminatedRunIds.has(runId)) {
+      // Desktop sessions (lobsterai:*) that were manually stopped must not be
+      // re-activated by late-arriving gateway events (e.g. MCP tool results that
+      // arrive after the user clicked Stop).  Only channel/cron sessions are
+      // allowed to re-create turns after the stop cooldown expires.
+      if (this.manuallyStoppedSessions.has(sessionId) && isManagedSessionKey(sessionKey)) {
+        console.log('[Debug:handleAgentEvent] suppressed — desktop session was manually stopped, sessionId:', sessionId);
+        return;
+      }
+      console.log('[Debug:handleAgentEvent] re-creating ActiveTurn for follow-up turn, sessionId:', sessionId);
+      this.ensureActiveTurn(sessionId, sessionKey, runId);
+    }
+
+    // Try to resolve channel-originated sessions (e.g. Telegram via OpenClaw)
+    if (!sessionId && sessionKey && this.channelSessionSync) {
+      const channelSessionId = this.resolveOrCreateChannelSession(sessionKey);
+      console.log('[Debug:handleAgentEvent] channel resolve — channelSessionId:', channelSessionId);
+      if (channelSessionId) {
+        // If this key was previously deleted, allow re-creation but skip history sync
+        const deletedChannelKey = this.getDeletedChannelKey(sessionKey);
+        if (this.deletedChannelKeys.delete(deletedChannelKey)) {
+          this.fullySyncedSessions.add(channelSessionId);
+          this.reCreatedChannelSessionIds.add(channelSessionId);
+          console.log('[Debug:handleAgentEvent] re-created after delete, skipping history sync for:', sessionKey);
+        }
+        this.rememberSessionKey(channelSessionId, sessionKey);
+        sessionId = channelSessionId;
+        this.ensureActiveTurn(channelSessionId, sessionKey, runId);
+      }
+    }
+
+    if (!sessionId) {
+      if (stream === 'lifecycle'
+        && (lifecyclePhase === AgentLifecyclePhase.End || lifecyclePhase === AgentLifecyclePhase.Error)) {
+        console.warn(
+          '[OpenClawRuntime] dropping terminal agent lifecycle event because no sessionId resolved',
+          `phase=${lifecyclePhase}`,
+          `runId=${runId || 'unknown'}`,
+          `sessionKey=${sessionKey || 'unknown'}`,
+        );
+      }
+      console.log('[Debug:handleAgentEvent] no sessionId, dropping event. runId:', runId, 'sessionKey:', sessionKey);
+      if (runId) {
+        this.enqueuePendingAgentEvent(runId, agentPayload, seq);
+      }
+      return;
+    }
+    if (sessionIdByRunId && sessionIdBySessionKey && sessionIdByRunId !== sessionIdBySessionKey) {
+      console.log('[Debug:handleAgentEvent] sessionId mismatch, dropping. byRunId:', sessionIdByRunId, 'bySessionKey:', sessionIdBySessionKey);
+      return;
+    }
+
+    const turn = this.activeTurns.get(sessionId);
+    if (!turn) {
+      if (stream === 'lifecycle'
+        && (lifecyclePhase === AgentLifecyclePhase.End || lifecyclePhase === AgentLifecyclePhase.Error)) {
+        console.warn(
+          '[OpenClawRuntime] dropping terminal agent lifecycle event because no active turn exists',
+          `phase=${lifecyclePhase}`,
+          `sessionId=${sessionId}`,
+          `runId=${runId || 'unknown'}`,
+          `sessionKey=${sessionKey || 'unknown'}`,
+        );
+      }
+      console.log('[Debug:handleAgentEvent] no active turn for sessionId:', sessionId);
+      return;
+    }
+
+    if (sessionKey && !runId && turn.sessionKey !== sessionKey) {
+      console.log('[Debug:handleAgentEvent] sessionKey mismatch, dropping. event:', sessionKey, 'turn:', turn.sessionKey);
+      return;
+    }
+
+    if (runId) {
+      const mappedSessionId = this.sessionIdByRunId.get(runId);
+      if (mappedSessionId && mappedSessionId !== sessionId) {
+        console.log('[Debug:handleAgentEvent] runId mapped to different session, dropping. mapped:', mappedSessionId, 'current:', sessionId);
+        return;
+      }
+      this.bindRunIdToTurn(sessionId, runId);
+    }
+
+    // Buffer agent events while user messages are being prefetched for channel sessions.
+    // Must be checked BEFORE seq dedup so that replayed events are not dropped.
+    if (turn.pendingUserSync) {
+      console.log('[Debug:handleAgentEvent] buffering agent event (pendingUserSync), sessionId:', sessionId, 'buffered:', turn.bufferedAgentPayloads.length + 1);
+      turn.bufferedAgentPayloads.push({ payload: agentPayload, seq, bufferedAt: Date.now() });
+      return;
+    }
+
+    // Sequence-based dedup (placed after buffer check to match handleChatEvent pattern)
+    if (typeof seq === 'number' && Number.isFinite(seq) && runId) {
+      const lastSeq = this.lastAgentSeqByRunId.get(runId);
+      if (lastSeq !== undefined && seq <= lastSeq) {
+        return;
+      }
+      this.lastAgentSeqByRunId.set(runId, seq);
+    }
+
+    // Resolve the turn before processing assistant text. Processing this in
+    // handleGatewayEvent (before the run/session mapping above) can drop the
+    // first delta when the gateway's run id arrives before the session mapping.
+    // The assistant branch below is the single processing point for each event.
+    if (stream === 'assistant') {
+      this.processAgentAssistantText(agentPayload);
+    }
+
+    if (stream !== 'lifecycle' || lifecyclePhase !== AgentLifecyclePhase.End) {
+      this.cancelLifecycleEndFallback(sessionId, turn, 'agent stream continued');
+    }
+
+    // Fast-path: skip assistant-stream events — they carry the same text as
+    // chat deltas and dispatchAgentEvent() has no handler for stream=assistant.
+    if (stream === 'assistant') {
+      const dataField = isRecord(agentPayload.data) ? agentPayload.data as Record<string, unknown> : {};
+      const assistantText = extractOpenClawAssistantStreamText(dataField) || extractOpenClawAssistantStreamText(agentPayload);
+      if (!isHeartbeatAckText(assistantText) && !isSilentReplyText(assistantText) && !isSilentReplyPrefixText(assistantText)) {
+        this.postponeChatFinalCompletion(sessionId, turn, 'assistant stream continued');
+      }
+      return;
+    }
+
+    const shouldKeepRunningAfterFinal = stream === 'tool'
+      || stream === 'tools'
+      || stream === 'thinking'
+      || stream === 'compaction'
+      || (!stream && isRecord(agentPayload.data) && typeof agentPayload.data.toolCallId === 'string')
+      || (stream === 'lifecycle' && getAgentLifecyclePhase(agentPayload.data) !== AgentLifecyclePhase.End);
+    if (shouldKeepRunningAfterFinal) {
+      this.cancelChatFinalCompletion(sessionId, turn, 'agent stream continued');
+    }
+
+    this.dispatchAgentEvent(sessionId, turn, {
+      ...agentPayload,
+      ...(typeof seq === 'number' && Number.isFinite(seq) ? { seq } : {}),
+    });
+  }
+
+  private dispatchAgentEvent(sessionId: string, turn: ActiveTurn, agentPayload: AgentEventPayload): void {
+    const stream = typeof agentPayload.stream === 'string' ? agentPayload.stream.trim() : '';
+    const hasToolShape = isRecord(agentPayload.data) && typeof agentPayload.data.toolCallId === 'string';
+    if (stream === 'tool' || stream === 'tools' || (!stream && hasToolShape)) {
+      if (Array.isArray(agentPayload.data)) {
+        for (const entry of agentPayload.data) {
+          this.handleAgentToolEvent(sessionId, turn, entry);
+        }
+      } else {
+        this.handleAgentToolEvent(sessionId, turn, agentPayload.data);
+      }
+      return;
+    }
+    if (stream === 'lifecycle') {
+      // Mark runId as terminated immediately on phase=error so that subsequent retries
+      // (which reuse the same runId) are blocked from re-creating an ActiveTurn.
+      const lifecycleData = agentPayload.data;
+      const lifecycleRunId = typeof agentPayload.runId === 'string' ? agentPayload.runId.trim() : '';
+      if (getAgentLifecyclePhase(lifecycleData) === AgentLifecyclePhase.Error && lifecycleRunId) {
+        this.terminatedRunIds.add(lifecycleRunId);
+      }
+      this.handleAgentLifecycleEvent(sessionId, agentPayload.data, lifecycleRunId || undefined);
+      return;
+    }
+    if (stream === 'compaction') {
+      const compactionData = isRecord(agentPayload.data) ? agentPayload.data : {};
+      const phase = typeof compactionData.phase === 'string' && compactionData.phase.trim()
+        ? compactionData.phase.trim()
+        : 'unknown';
+      const runId = typeof agentPayload.runId === 'string' && agentPayload.runId.trim()
+        ? agentPayload.runId.trim()
+        : 'unknown';
+      console.log(`[OpenClawRuntime] received a compaction stream event for session ${sessionId}, run ${runId}, phase ${phase}.`);
+      this.handleAgentCompactionEvent(sessionId, agentPayload.data);
+      return;
+    }
+    if (stream === 'thinking') {
+      const thinkingData = isRecord(agentPayload.data) ? { ...agentPayload.data } : agentPayload.data;
+      if (isRecord(thinkingData)) {
+        if (typeof thinkingData.text === 'string') {
+          thinkingData.text = sanitizeThinkingText(thinkingData.text);
+        }
+        if (typeof thinkingData.delta === 'string') {
+          thinkingData.delta = sanitizeThinkingText(thinkingData.delta);
+        }
+      }
+      this.thinkingController.handleStream(sessionId, turn, thinkingData);
+      return;
+    }
+  }
+
+  private enqueuePendingAgentEvent(runId: string, payload: AgentEventPayload, seq?: number): void {
+    const normalizedRunId = runId.trim();
+    if (!normalizedRunId) return;
+    if (this.isRecentlyClosedRunId(normalizedRunId)) return;
+
+    const stream = typeof payload.stream === 'string' ? payload.stream.trim() : '';
+    if (stream === 'lifecycle' && getAgentLifecyclePhase(payload.data) === AgentLifecyclePhase.Fallback) {
+      return;
+    }
+    const hasToolShape = isRecord(payload.data) && typeof payload.data.toolCallId === 'string';
+    const isSupportedStream = stream === 'tool'
+      || stream === 'tools'
+      || stream === 'thinking'
+      || stream === 'lifecycle'
+      || stream === 'compaction'
+      || (!stream && hasToolShape);
+    if (!isSupportedStream) return;
+
+    const queued = this.pendingAgentEventsByRunId.get(normalizedRunId) ?? [];
+    queued.push({
+      runId: normalizedRunId,
+      sessionKey: payload.sessionKey,
+      stream: payload.stream,
+      data: payload.data,
+      ...(typeof seq === 'number' && Number.isFinite(seq) ? { seq } : {}),
+    });
+    if (queued.length > 240) {
+      queued.shift();
+    }
+    this.pendingAgentEventsByRunId.set(normalizedRunId, queued);
+
+    if (this.pendingAgentEventsByRunId.size > 400) {
+      const oldestRunId = this.pendingAgentEventsByRunId.keys().next().value as string | undefined;
+      if (oldestRunId) {
+        this.pendingAgentEventsByRunId.delete(oldestRunId);
+      }
+    }
+  }
+
+  private flushPendingAgentEvents(sessionId: string, runId: string): void {
+    const normalizedRunId = runId.trim();
+    if (!normalizedRunId) return;
+
+    const queued = this.pendingAgentEventsByRunId.get(normalizedRunId);
+    if (!queued || queued.length === 0) return;
+    this.pendingAgentEventsByRunId.delete(normalizedRunId);
+
+    const turn = this.activeTurns.get(sessionId);
+    if (!turn) return;
+
+    for (const event of queued) {
+      this.dispatchAgentEvent(sessionId, turn, event);
+    }
+  }
+
+  private resolveInteractiveSessionKey(
+    sessionId: string,
+    options: { requirePersistedChannelKey?: boolean } = {},
+  ): string | null {
+    const normalizedSessionId = sessionId.trim();
+    if (!normalizedSessionId) return null;
+
+    const session = this.store.getSession(normalizedSessionId);
+    if (!session) return null;
+
+    const activeTurnSessionKey = this.activeTurns.get(normalizedSessionId)?.sessionKey?.trim();
+    if (activeTurnSessionKey) {
+      return activeTurnSessionKey;
+    }
+
+    const managedSessionKey = this.toSessionKey(normalizedSessionId, session.agentId || 'main');
+    if (session.scheduledTaskId?.trim()) {
+      return managedSessionKey;
+    }
+
+    const rememberedSessionKey = this.getSessionKeysForSession(normalizedSessionId)
+      .find((key) => !isManagedSessionKey(key));
+    if (rememberedSessionKey) {
+      return rememberedSessionKey;
+    }
+
+    const persistedChannelSession = this.channelSessionSync
+      ?.getOpenClawSessionKeyForCoworkSession(normalizedSessionId);
+    const persistedChannelSessionKey = persistedChannelSession?.sessionKey?.trim() ?? '';
+    if (persistedChannelSessionKey && !isManagedSessionKey(persistedChannelSessionKey)) {
+      return persistedChannelSessionKey;
+    }
+    if (options.requirePersistedChannelKey && persistedChannelSession?.isChannelSession) {
+      throw new Error('Cannot patch IM channel session because the OpenClaw session key is missing.');
+    }
+
+    return managedSessionKey;
+  }
+
+  private rememberSessionKey(sessionId: string, sessionKey: string): void {
+    const normalizedSessionKey = sessionKey.trim();
+    if (!normalizedSessionKey) return;
+    const cronKey = parseOpenClawCronSessionKey(normalizedSessionKey);
+    if (cronKey) {
+      const previousRawKey = this.latestCronSessionKeyByCacheKey.get(cronKey.cacheKey);
+      if (previousRawKey && previousRawKey !== normalizedSessionKey) {
+        this.sessionIdBySessionKey.delete(previousRawKey);
+      }
+      this.latestCronSessionKeyByCacheKey.set(cronKey.cacheKey, normalizedSessionKey);
+    }
+    this.sessionIdBySessionKey.set(normalizedSessionKey, sessionId);
+  }
+
+  /**
+   * 把某个定时任务的会话绑定换到另一条本地会话上（超限卡片「新建对话」那条路）。
+   *
+   * 绑定一共三层，这是引擎事件那一层；另外两层是 `channelSessionSync` 的
+   * `cron:<jobId>` 缓存与 store 里 `cowork_sessions.scheduled_task_id` 列 ——
+   * main 侧在同一个同步回合里把三层一起换掉（见 ForkSession 的 rebindScheduledTask）。
+   * 少换任何一层，那个时机就会把事件引回旧会话：缓存热时走内存、缓存冷时走库，
+   * 同一轮事件在两处解析出不同会话，handleAgentEvent 的防串台闸会**逐条丢弃**。
+   *
+   * 这里**改指向、不删条目**：删掉的话 `resolveSessionIdBySessionKey` 会落到下面那串
+   * 回落（claude_session_id → managed key → gateway key）上，那几个回落都认不出
+   *「这个 job 现在归谁」，结果不可控。直接把每条写法都指到新会话，三条解析路一致。
+   */
+  rebindCronSession(jobId: string, newSessionId: string): void {
+    const normalizedJobId = jobId.trim();
+    const normalizedSessionId = newSessionId.trim();
+    if (!normalizedJobId || !normalizedSessionId) return;
+
+    this.channelSessionSync?.rebindCronSession(normalizedJobId, normalizedSessionId);
+
+    const canonicalKey = buildOpenClawCronCacheKey(normalizedJobId);
+    let reboundKeys = 0;
+    for (const [sessionKey, sessionId] of [...this.sessionIdBySessionKey.entries()]) {
+      if (parseOpenClawCronSessionKey(sessionKey)?.cacheKey !== canonicalKey) continue;
+      if (sessionId === normalizedSessionId) continue;
+      this.sessionIdBySessionKey.set(sessionKey, normalizedSessionId);
+      reboundKeys += 1;
+    }
+    console.log('[OpenClawRuntime] rebound cron session binding:', {
+      jobId: normalizedJobId,
+      sessionId: normalizedSessionId,
+      reboundKeys,
+    });
+  }
+
+  private getDeletedChannelKey(sessionKey: string): string {
+    const normalizedSessionKey = sessionKey.trim();
+    return parseOpenClawCronSessionKey(normalizedSessionKey)?.cacheKey ?? normalizedSessionKey;
+  }
+
+  private resolveOrCreateChannelSession(sessionKey: string): string | null {
+    if (!this.channelSessionSync) return null;
+    this.emptyPolledMainSessionSignatures.delete(sessionKey);
+    if (isCronSessionKey(sessionKey)) {
+      if (this.isSystemOwnedCronSessionKey(sessionKey)) return null;
+      return this.channelSessionSync.resolveOrCreateCronSession(sessionKey) ?? null;
+    }
+    return this.channelSessionSync.resolveOrCreateSession(sessionKey)
+      ?? (!this.heartbeatSessionKeys.has(sessionKey)
+        ? this.channelSessionSync.resolveOrCreateMainAgentSession(sessionKey)
+        : null)
+      ?? null;
+  }
+
+  private resolveSessionIdBySessionKey(sessionKey: string): string | null {
+    const normalizedSessionKey = sessionKey.trim();
+    if (!normalizedSessionKey) return null;
+
+    const cronKey = parseOpenClawCronSessionKey(normalizedSessionKey);
+    const latestCronSessionKey = cronKey
+      ? this.latestCronSessionKeyByCacheKey.get(cronKey.cacheKey)
+      : undefined;
+    const mappedSessionId = this.sessionIdBySessionKey.get(normalizedSessionKey)
+      ?? (latestCronSessionKey
+        ? this.sessionIdBySessionKey.get(latestCronSessionKey)
+        : undefined);
+    if (mappedSessionId) {
+      return mappedSessionId;
+    }
+
+    const persistedSessionId = typeof this.store.getSessionIdByClaudeSessionId === 'function'
+      ? this.store.getSessionIdByClaudeSessionId(normalizedSessionKey)
+      : null;
+    if (persistedSessionId) {
+      this.rememberSessionKey(persistedSessionId, normalizedSessionKey);
+      return persistedSessionId;
+    }
+
+    const parsedManagedSession = parseManagedSessionKey(normalizedSessionKey);
+    if (!parsedManagedSession) {
+      return this.resolveLocalSessionIdFromGatewaySessionKey(normalizedSessionKey);
+    }
+
+    const session = this.store.getSession(parsedManagedSession.sessionId);
+    if (!session) {
+      return null;
+    }
+
+    this.rememberSessionKey(session.id, normalizedSessionKey);
+    this.rememberSessionKey(session.id, this.toSessionKey(session.id, session.agentId));
+    return session.id;
+  }
+
+  private resolveLocalSessionIdFromGatewaySessionKey(sessionKey: string): string | null {
+    const match = /^agent:([^:]+):([^:]+):([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(sessionKey);
+    if (!match) {
+      return null;
+    }
+
+    const [, agentId, source, candidateSessionId] = match;
+    const session = this.store.getSession(candidateSessionId);
+    if (!session) {
+      console.debug(
+        '[OpenClawRuntime] ignored gateway session key with unknown local session id',
+        `sessionKey=${sessionKey}`,
+        `agentId=${agentId}`,
+        `source=${source}`,
+      );
+      return null;
+    }
+    const localAgentId = typeof session.agentId === 'string' && session.agentId.trim()
+      ? session.agentId.trim()
+      : 'main';
+    if (agentId !== localAgentId) {
+      console.debug(
+        '[OpenClawRuntime] ignored gateway session key with mismatched local agent id',
+        `sessionId=${candidateSessionId}`,
+        `sessionKeyAgentId=${agentId}`,
+        `localAgentId=${localAgentId}`,
+        `source=${source}`,
+      );
+      return null;
+    }
+
+    this.rememberSessionKey(session.id, sessionKey);
+    this.rememberSessionKey(session.id, this.toSessionKey(session.id, session.agentId));
+    console.warn(
+      '[OpenClawRuntime] resolved non-managed gateway session key to local session by id fallback',
+      `sessionId=${session.id}`,
+      `agentId=${agentId}`,
+      `source=${source}`,
+    );
+    return session.id;
+  }
+
+  private nextTurnToken(sessionId: string): number {
+    const nextToken = (this.latestTurnTokenBySession.get(sessionId) ?? 0) + 1;
+    this.latestTurnTokenBySession.set(sessionId, nextToken);
+    return nextToken;
+  }
+
+  private isCurrentTurnToken(sessionId: string, turnToken: number): boolean {
+    return (this.latestTurnTokenBySession.get(sessionId) ?? 0) === turnToken;
+  }
+
+  private ensureFirstResponseTiming(turn: ActiveTurn): FirstResponseTiming {
+    if (!turn.firstResponseTiming) {
+      turn.firstResponseTiming = { turnStartedAtMs: turn.startedAtMs || Date.now() };
+    }
+    return turn.firstResponseTiming;
+  }
+
+  private logFirstResponseTiming(
+    sessionId: string,
+    turn: ActiveTurn,
+    source: 'agent' | 'chat',
+    visibleTextLength: number,
+  ): void {
+    const timing = this.ensureFirstResponseTiming(turn);
+    if (timing.firstVisibleAssistantAtMs) {
+      return;
+    }
+
+    const now = Date.now();
+    timing.firstVisibleAssistantAtMs = now;
+    timing.firstVisibleAssistantSource = source;
+    this.emitActivity(sessionId, CoworkActivityStage.Generating, turn.runId);
+    console.log(
+      '[OpenClawRuntimeTiming] first visible assistant content received.',
+      `Session ${sessionId}.`,
+      `Run ${turn.runId}.`,
+      `Source ${source}.`,
+      `Visible text length ${visibleTextLength}.`,
+      `Total ${formatTimingOffset(timing.turnStartedAtMs, now)}.`,
+      `Gateway ready ${formatTimingDuration(timing.gatewayReadyStartedAtMs, timing.gatewayReadyEndedAtMs)}.`,
+      `Model patch ${formatTimingDuration(timing.modelPatchStartedAtMs, timing.modelPatchEndedAtMs)}.`,
+      `Prompt build ${formatTimingDuration(timing.promptBuildStartedAtMs, timing.promptBuildEndedAtMs)}.`,
+      `History probe ${formatTimingDuration(timing.chatHistoryStartedAtMs, timing.chatHistoryEndedAtMs)}.`,
+      `Chat send ack ${formatTimingDuration(timing.chatSendStartedAtMs, timing.chatSendAckAtMs)}.`,
+      `Ack to lifecycle ${formatTimingDuration(timing.chatSendAckAtMs, timing.lifecycleStartedAtMs)}.`,
+      `Lifecycle to first content ${formatTimingDuration(timing.lifecycleStartedAtMs, now)}.`,
+      `Ack to first content ${formatTimingDuration(timing.chatSendAckAtMs, now)}.`,
+    );
+  }
+
+  /**
+   * Build the metadata for an assistant message that is being finalized.
+   *
+   * `updateMessage` replaces metadata wholesale, so writing a bare
+   * `{isStreaming,isFinal}` clobbers everything the streaming path or a usage
+   * event already persisted — most visibly `metadata.model`, which is the ONLY
+   * source of the model name shown under the bubble (AssistantTurnBlock →
+   * AssistantMessageMeta → getMessageModelLabel). Reported 2026-09-15 (auto mode)
+   * and again 2026-09-24 (a turn the engine ended from a terminated tool batch:
+   * that message carried no model at all). Every finalize path routes through
+   * here; the model-label writers are indexed at logAssistantModelLabel.
+   *
+   * Label rule matches chat.final (see the comment there): a model already on the
+   * message wins over the caller's fallback, because a usage event may have
+   * reported the model that actually ran this turn.
+   */
+  private buildFinalAssistantMetadata(
+    sessionId: string,
+    messageId: string | null | undefined,
+    fallbackModel?: string | null,
+  ): CoworkMessageMetadata {
+    const existing = (messageId ? this.store.getMessageMetadata?.(sessionId, messageId) : null) ?? {};
+    const existingModel = typeof existing.model === 'string' && existing.model.trim() ? existing.model : '';
+    const model = existingModel || fallbackModel || '';
+    return {
+      ...existing,
+      isStreaming: false,
+      isFinal: true,
+      ...(model ? { model } : {}),
+    };
+  }
+
+  private reuseFinalAssistantMessage(
+    sessionId: string,
+    content: string,
+    fallbackModel?: string | null,
+  ): string | null {
+    const session = this.store.getSession(sessionId);
+    const messages = session?.messages ?? [];
+    const messageId = findReusableFinalAssistantMessageId(messages, content);
+    if (!messageId) {
+      return null;
+    }
+
+    const finalMetadata = this.buildFinalAssistantMetadata(sessionId, messageId, fallbackModel);
+    this.store.updateMessage(sessionId, messageId, {
+      content,
+      metadata: finalMetadata,
+    });
+    return messageId;
+  }
+
+  private reuseCommittedAssistantMessage(
+    sessionId: string,
+    turn: ActiveTurn,
+    content: string,
+  ): string | null {
+    const session = this.store.getSession(sessionId);
+    const messageId = findReusableCommittedAssistantMessageId(
+      session?.messages ?? [],
+      turn.lastCommittedAssistantMessageId,
+      content,
+    );
+    if (!messageId) {
+      return null;
+    }
+
+    const finalMetadata = this.buildFinalAssistantMetadata(sessionId, messageId, turn.model);
+    this.store.updateMessage(sessionId, messageId, {
+      content,
+      metadata: finalMetadata,
+    });
+    this.emit('messageUpdate', sessionId, messageId, content, finalMetadata);
+    return messageId;
+  }
+
+  private removeRedundantFinalPrefixSegment(
+    sessionId: string,
+    finalMessageId: string | null | undefined,
+    finalText: string,
+  ): void {
+    const session = this.store.getSession(sessionId);
+    const messages = session?.messages ?? [];
+    const redundantMessageId = findRedundantFinalPrefixMessageId(messages, finalMessageId, finalText);
+    if (!redundantMessageId) {
+      return;
+    }
+
+    console.debug(
+      '[OpenClawRuntime] removing redundant assistant prefix segment before final.',
+      `sessionId=${sessionId}`,
+      `messageId=${redundantMessageId}`,
+      `finalMessageId=${finalMessageId ?? 'pending'}`,
+    );
+    this.deleteAssistantMessage(sessionId, redundantMessageId);
+  }
+
+  private resolveAssistantMessageIdForUsage(sessionId: string, preferredMessageId?: string | null): string | undefined {
+    const session = this.store.getSession(sessionId);
+    if (!session) {
+      return undefined;
+    }
+    const isVisibleAssistant = (message: CoworkMessage): boolean =>
+      message.type === 'assistant' && !isSilentReplyText(message.content);
+    if (
+      preferredMessageId
+      && session.messages.some((message) => message.id === preferredMessageId && isVisibleAssistant(message))
+    ) {
+      return preferredMessageId;
+    }
+    for (let i = session.messages.length - 1; i >= 0; i--) {
+      if (isVisibleAssistant(session.messages[i])) {
+        return session.messages[i].id;
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * 记下「这个 run 发过 lifecycle error」。同一个 runId 稍后若再收到 lifecycle
+   * `start`，说明引擎没有终结它 —— 见 lifecycleErroredRunIdAtMs 的字段注释。
+   */
+  private noteLifecycleErrorForRun(runId: string | null | undefined): void {
+    if (!runId) return;
+    const now = Date.now();
+    for (const [trackedRunId, atMs] of this.lifecycleErroredRunIdAtMs) {
+      if (now - atMs > OpenClawRuntimeAdapter.LIFECYCLE_ERROR_RESTART_TTL_MS) {
+        this.lifecycleErroredRunIdAtMs.delete(trackedRunId);
+      }
+    }
+    for (const [trackedRunId, atMs] of this.lifecycleRestartedRunIdAtMs) {
+      if (now - atMs > OpenClawRuntimeAdapter.LIFECYCLE_ERROR_RESTART_TTL_MS) {
+        this.lifecycleRestartedRunIdAtMs.delete(trackedRunId);
+      }
+    }
+    this.lifecycleErroredRunIdAtMs.set(runId, now);
+  }
+
+  /**
+   * 同一个 runId 在 error 之后又收到 lifecycle `start`：那条 error 不再是终态，
+   * 兜底窗口开火时必须丢弃它，否则会把正在恢复的会话判死。
+   */
+  private noteLifecycleRunRestartAfterError(runId: string | null | undefined): void {
+    if (!runId) return;
+    if (!this.lifecycleErroredRunIdAtMs.delete(runId)) return;
+    this.lifecycleRestartedRunIdAtMs.set(runId, Date.now());
+    console.log(
+      `[OpenClawRuntime] run ${runId} restarted after a lifecycle error; the pending error fallback will be discarded.`,
+    );
+  }
+
+  private handleAgentLifecycleEvent(sessionId: string, data: unknown, eventRunId?: string): void {
+    if (!isRecord(data)) return;
+    const phase = getAgentLifecyclePhase(data);
+    if (phase === AgentLifecyclePhase.Fallback) {
+      return;
+    }
+    if (phase === AgentLifecyclePhase.Start) {
+      this.noteLifecycleRunRestartAfterError(eventRunId);
+      const startingTurn = this.activeTurns.get(sessionId);
+      // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
+      if (!this.isPrewarmTurnActive(startingTurn)) {
+        this.store.updateSession(sessionId, { status: 'running' });
+        this.emitSessionStatus(sessionId, 'running');
+      }
+      if (startingTurn) {
+        this.emitActivity(sessionId, CoworkActivityStage.Thinking, startingTurn.runId);
+        const timing = this.ensureFirstResponseTiming(startingTurn);
+        if (timing.lifecycleStartedAtMs) {
+          return;
+        }
+        timing.lifecycleStartedAtMs = Date.now();
+        console.log(
+          '[OpenClawRuntimeTiming] agent lifecycle started.',
+          `Session ${sessionId}.`,
+          `Run ${eventRunId ?? startingTurn.runId}.`,
+          `Total ${formatTimingOffset(timing.turnStartedAtMs, timing.lifecycleStartedAtMs)}.`,
+          `Ack to lifecycle ${formatTimingDuration(timing.chatSendAckAtMs, timing.lifecycleStartedAtMs)}.`,
+        );
+      }
+    }
+    if (phase === AgentLifecyclePhase.End) {
+      // Detect announce completion — mark subagent done and skip parent turn
+      // lifecycle handling (announce is an embedded run, not the parent's end).
+      if (eventRunId && this.subagentTracker.tryMarkDoneFromAnnounceRunId(eventRunId)) {
+        return;
+      }
+      const endingTurn = this.activeTurns.get(sessionId);
+      if (endingTurn) {
+        endingTurn.lastAttemptEndedAtMs = Date.now();
+      }
+      const endingRunId = eventRunId
+        ?? endingTurn?.runId
+        ?? (isRecord(data) && typeof data.runId === 'string' ? data.runId : null);
+      if (
+        endingTurn?.planMode
+        && endingTurn.planModeSafetyRecoveryPending
+        && (!endingRunId || !endingTurn.planModeSafetyRecoveryAbortedRunId || endingRunId === endingTurn.planModeSafetyRecoveryAbortedRunId)
+      ) {
+        this.schedulePlanModeSafetyRecovery(
+          sessionId,
+          endingTurn,
+          OpenClawRuntimeAdapter.PLAN_MODE_SAFETY_RECOVERY_AFTER_LIFECYCLE_END_MS,
+          'aborted run lifecycle ended',
+        );
+        return;
+      }
+      if (endingTurn && this.isWaitingForRecoverableFollowup(endingTurn)) {
+        this.scheduleLifecycleEndFallback(
+          sessionId,
+          endingTurn,
+          endingRunId ?? undefined,
+          OpenClawRuntimeAdapter.TOOL_USE_FINAL_LIFECYCLE_END_GRACE_MS,
+        );
+        return;
+      }
+      if (
+        endingTurn?.finalCompletionTimer &&
+        endingTurn.finalCompletionFlushOnLifecycleEnd !== false &&
+        (!endingRunId || endingTurn.knownRunIds.has(endingRunId))
+      ) {
+        void this.completeDeferredChatFinalNow(
+          sessionId,
+          endingTurn,
+          endingRunId ?? endingTurn.finalCompletionRunId ?? endingTurn.runId,
+        );
+        return;
+      }
+      if (endingTurn?.finalCompletionTimer && endingTurn.finalCompletionFlushOnLifecycleEnd === false) {
+        // Silent memory-maintenance turns intentionally outlive the maintenance
+        // run's lifecycle=end so the original user request can continue in the
+        // follow-up run. Completing here would mark that follow-up run as closed.
+        return;
+      }
+      // Deferred completion fallback: the gateway should send a `chat state=final`
+      // event that triggers handleChatFinal(). But after the OpenClaw upgrade, this
+      // event may not arrive reliably for IM channel sessions.  The agent lifecycle
+      // `phase=end` event IS reliable.  Wait a short window for handleChatFinal() to
+      // run; if the turn is still active after that, complete it ourselves.
+      const fallbackDelayMs = endingTurn?.lastToolUseChatFinalAtMs
+        ? OpenClawRuntimeAdapter.TOOL_USE_FINAL_LIFECYCLE_END_GRACE_MS
+        : OpenClawRuntimeAdapter.CHAT_FINAL_COMPLETION_GRACE_MS;
+      this.scheduleLifecycleEndFallback(sessionId, endingTurn, endingRunId ?? undefined, fallbackDelayMs);
+    }
+
+    if (phase === AgentLifecyclePhase.Error) {
+      // Deferred error fallback: the gateway should also send a `chat state=error`
+      // event that triggers handleChatError().  But after the OpenClaw upgrade, this
+      // event may not arrive reliably — similar to the phase=end / chat final gap.
+      // Wait for the gateway chat error or retry/compaction path to settle first;
+      // if the turn is still active after that, surface the error ourselves.
+      const rawErrorMessage = typeof data.error === 'string' ? data.error.trim() : 'OpenClaw run failed';
+      const errorMetadata = normalizeOpenClawSafeRuntimeErrorMetadata(data);
+      const errorTurn = this.activeTurns.get(sessionId);
+      const errorRunId = eventRunId
+        ?? errorTurn?.runId
+        ?? (typeof data.runId === 'string' ? data.runId : null);
+      this.noteLifecycleErrorForRun(errorRunId);
+      // 失败的终态在 lifecycle phase=error 这一刻就已经确定，但下面的兜底窗口要等到
+      // gateway 的 chat error（或 20s 超时）才落状态。这段窗口里任务调度侧的结算
+      // 还会把会话刷成 completed（见 markCronSessionFinished），侧边栏因此长时间显示
+      // 「已完成」——2026-09-27 实测定时任务失败后 15s 图标才变红。
+      // 这里只提前状态位：错误消息、chat.abort、turn 清理仍留在兜底窗口里，语义不变。
+      if (errorTurn && !this.isPrewarmTurnActive(errorTurn)) {
+        const failingSession = this.store.getSession(sessionId);
+        if (failingSession && failingSession.status !== 'error') {
+          this.store.updateSession(sessionId, { status: 'error' });
+          this.emitSessionStatus(sessionId, 'error');
+          this.notifySessionsChanged(sessionId);
+        }
+      }
+      setTimeout(() => {
+        // 同一个 runId 在 error 之后又收到过 lifecycle start：引擎没有终结这个 run
+        // （原地重跑），这条 error 已被它自己推翻，丢弃即可——不置状态、不发错误条、
+        // 不 abort。会话停在 running，让引擎自己跑完。
+        if (errorRunId && this.lifecycleRestartedRunIdAtMs.delete(errorRunId)) {
+          console.log(
+            `[OpenClawRuntime] discarded a stale lifecycle error for session ${sessionId}: run ${errorRunId} restarted after the error.`,
+          );
+          return;
+        }
+        const turn = this.activeTurns.get(sessionId);
+        if (!turn) return; // Already handled by handleChatError
+        // If a different run started while the fallback was pending, leave it alone.
+        if (errorRunId && !turn.knownRunIds.has(errorRunId)) return;
+        // 2026-10-14 统一自愈入口 2/4：lifecycle error 兜底杀 run 前先过重试
+        // 预算（同模型 3 次 → 换候选）——能自愈就不用 abort + 终态。
+        if (this.maybeAutoRetryTurn(sessionId, turn, { errorMessage: rawErrorMessage, errorMetadata })) {
+          return;
+        }
+        const resolved = this.resolveTurnErrorMessageWithToolLoopContext(turn, rawErrorMessage, errorMetadata);
+        const resolvedError = resolved.resolvedError;
+        const errorMessage = resolvedError.message;
+        const errorDetail = this.buildTurnErrorDetail(sessionId, turn, resolved.detailRawErrorMessage, errorMessage, errorMetadata);
+        console.log(`[OpenClawRuntime] lifecycle error fallback surfaced an error after waiting for the gateway chat error event in session ${sessionId}: ${errorMessage}`);
+        // Abort the retrying run on the gateway so the session is freed for new messages.
+        // Without this, the gateway continues retrying indefinitely and rejects subsequent chat.send requests.
+        const client = this.gatewayClient;
+        if (client) {
+          console.log(`[OpenClawRuntime] lifecycle error fallback is aborting gateway run ${turn.runId} after the retry grace window for ${turn.sessionKey}.`);
+          void client.request('chat.abort', {
+            sessionKey: turn.sessionKey,
+            runId: turn.runId,
+          }).catch((err) => {
+            console.warn('[OpenClawRuntime] lifecycle error fallback: chat.abort failed:', err);
+          });
+        }
+        const erroredSessionKey = turn.sessionKey;
+        this.store.updateSession(sessionId, { status: 'error' });
+        const errorMsg = this.store.addMessage(sessionId, {
+          type: 'system',
+          content: errorMessage,
+          metadata: buildRuntimeErrorMetadata({
+            ...resolvedError,
+            ...(errorDetail ? { errorDetail } : {}),
+          }),
+        });
+        this.emit('message', sessionId, errorMsg);
+        this.emit('error', sessionId, errorMessage);
+        this.cleanupSessionTurn(sessionId);
+        this.rejectTurn(sessionId, new Error(errorMessage));
+        void this.syncSessionHistoryFromGateway(sessionId, erroredSessionKey);
+      }, OpenClawRuntimeAdapter.LIFECYCLE_ERROR_FALLBACK_DELAY_MS);
+    }
+  }
+
+  private getContextCompactionContent(status: ContextCompactionStatus): string {
+    switch (status) {
+      case ContextCompactionStatus.Running:
+        return 'Context compaction in progress';
+      case ContextCompactionStatus.Retrying:
+        return 'Context compaction completed, continuing task';
+      case ContextCompactionStatus.Failed:
+        return 'Context compaction did not complete';
+      case ContextCompactionStatus.Completed:
+      default:
+        return 'Context compaction completed';
+    }
+  }
+
+  private getSessionMessage(sessionId: string, messageId: string | undefined): CoworkMessage | null {
+    if (!messageId) return null;
+    const session = this.store.getSession(sessionId);
+    return session?.messages.find((message) => message.id === messageId) ?? null;
+  }
+
+  private buildContextCompactionMetadata(
+    turn: ActiveTurn,
+    status: ContextCompactionStatus,
+    timestamp: number,
+  ): CoworkMessageMetadata {
+    return {
+      kind: CoworkSystemMessageKind.ContextCompaction,
+      mode: ContextCompactionMode.Auto,
+      status,
+      runId: turn.runId,
+      startedAt: turn.contextCompactionStartedAt ?? timestamp,
+      ...(status !== ContextCompactionStatus.Running ? { completedAt: timestamp } : {}),
+    };
+  }
+
+  private createContextCompactionMessage(sessionId: string, turn: ActiveTurn, timestamp: number): void {
+    turn.contextCompactionStartedAt = timestamp;
+    const metadata = this.buildContextCompactionMetadata(turn, ContextCompactionStatus.Running, timestamp);
+    const message = this.store.addMessage(sessionId, {
+      type: 'system',
+      content: this.getContextCompactionContent(ContextCompactionStatus.Running),
+      metadata,
+    }, timestamp);
+    turn.contextCompactionMessageId = message.id;
+    this.emit('message', sessionId, message);
+  }
+
+  private markContextCompactionRunning(sessionId: string, turn: ActiveTurn, timestamp: number): void {
+    const existingMessage = this.getSessionMessage(sessionId, turn.contextCompactionMessageId);
+    if (existingMessage?.metadata?.status !== ContextCompactionStatus.Running) {
+      this.createContextCompactionMessage(sessionId, turn, timestamp);
+      return;
+    }
+
+    const metadata = this.buildContextCompactionMetadata(turn, ContextCompactionStatus.Running, timestamp);
+    const content = this.getContextCompactionContent(ContextCompactionStatus.Running);
+    this.store.updateMessage(sessionId, existingMessage.id, {
+      content,
+      metadata,
+    });
+    this.emit('messageUpdate', sessionId, existingMessage.id, content, metadata);
+  }
+
+  private updateContextCompactionMessage(
+    sessionId: string,
+    turn: ActiveTurn,
+    status: ContextCompactionStatus,
+    timestamp: number,
+  ): void {
+    const existingMessage = this.getSessionMessage(sessionId, turn.contextCompactionMessageId);
+    if (!existingMessage) {
+      return;
+    }
+
+    const metadata = this.buildContextCompactionMetadata(turn, status, timestamp);
+    const content = this.getContextCompactionContent(status);
+    this.store.updateMessage(sessionId, existingMessage.id, {
+      content,
+      metadata,
+    });
+    this.emit('messageUpdate', sessionId, existingMessage.id, content, metadata);
+  }
+
+  private handleAgentCompactionEvent(sessionId: string, data: unknown): void {
+    if (!isRecord(data)) {
+      console.warn(`[OpenClawRuntime] ignored a context compaction event for session ${sessionId} because the payload was invalid.`);
+      return;
+    }
+    const phase = typeof data.phase === 'string' ? data.phase.trim() : '';
+    const turn = this.activeTurns.get(sessionId);
+    if (phase === 'start') {
+      if (turn) {
+        turn.hasContextCompactionEvent = true;
+        this.markContextCompactionRunning(sessionId, turn, Date.now());
+      }
+      // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
+      if (!this.isPrewarmTurnActive(turn)) {
+        this.store.updateSession(sessionId, { status: 'running' });
+        this.emitSessionStatus(sessionId, 'running');
+        this.emitContextMaintenance(sessionId, true);
+      }
+      this.refreshContinuityCapsule(sessionId, ContinuityCapsuleSource.PreCompaction);
+      console.log(`[OpenClawRuntime] context compaction started for session ${sessionId}.`);
+      return;
+    }
+    if (phase !== 'end') {
+      console.debug(`[OpenClawRuntime] ignored a context compaction event for session ${sessionId} because phase ${phase || 'unknown'} is unsupported.`);
+      return;
+    }
+
+    if (turn) {
+      turn.hasContextCompactionEvent = false;
+    }
+    // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
+    if (!this.isPrewarmTurnActive(turn)) {
+      this.store.updateSession(sessionId, { status: 'running' });
+      this.emitSessionStatus(sessionId, 'running');
+    }
+    const completed = data.completed === true;
+    const willRetry = data.willRetry === true;
+    let compactionStatus: ContextCompactionStatus = ContextCompactionStatus.Failed;
+    if (willRetry) {
+      compactionStatus = ContextCompactionStatus.Retrying;
+    } else if (completed) {
+      compactionStatus = ContextCompactionStatus.Completed;
+    }
+    if (turn) {
+      this.updateContextCompactionMessage(sessionId, turn, compactionStatus, Date.now());
+    }
+    if (turn && willRetry) {
+      this.waitForRecoverableOpenClawRetry(sessionId, turn, turn.runId, {
+        reason: 'context compaction requested retry',
+        graceMs: OpenClawRuntimeAdapter.VISIBLE_FINAL_CONTINUATION_GRACE_MS,
+      });
+    } else {
+      this.emitContextMaintenance(sessionId, false);
+    }
+    console.log(`[OpenClawRuntime] context compaction ended for session ${sessionId}, completed=${completed}, willRetry=${willRetry}.`);
+    if (completed) {
+      this.refreshContinuityCapsule(sessionId, ContinuityCapsuleSource.PostCompaction, {
+        compactedAt: Date.now(),
+      });
+      void this.logContextCompactionDiagnostic({
+        sessionId,
+        mode: 'auto',
+        compacted: true,
+      });
+      this.refreshAndEmitContextUsage(sessionId);
+      setTimeout(() => {
+        this.refreshAndEmitContextUsage(sessionId);
+      }, 1500);
+    }
+  }
+
+  private refreshAndEmitContextUsage(sessionId: string): void {
+    void this.getContextUsage(sessionId).then((usage) => {
+      if (usage) {
+        this.emit('contextUsageUpdate', sessionId, usage);
+      }
+    }).catch((error) => {
+      console.warn('[OpenClawRuntime] context usage refresh after compaction failed:', error);
+    });
+  }
+
+  private scheduleLifecycleEndFallback(
+    sessionId: string,
+    turn: ActiveTurn | undefined,
+    endingRunId: string | undefined,
+    delayMs: number,
+  ): void {
+    if (!turn) return;
+    if (turn.lifecycleEndFallbackTimer) {
+      clearTimeout(turn.lifecycleEndFallbackTimer);
+    }
+    const turnToken = turn.turnToken;
+    turn.lifecycleEndFallbackTimer = setTimeout(() => {
+      const currentTurn = this.activeTurns.get(sessionId);
+      if (!currentTurn || currentTurn.turnToken !== turnToken) return;
+      currentTurn.lifecycleEndFallbackTimer = undefined;
+      if (endingRunId && !currentTurn.knownRunIds.has(endingRunId)) return;
+      if (this.isWaitingForRecoverableFollowup(currentTurn) || currentTurn.finalCompletionTimer) {
+        console.debug('[OpenClawRuntime] lifecycle end fallback stayed open while waiting for retry follow-up.');
+        return;
+      }
+      console.log('[OpenClawRuntime] agent lifecycle end fallback completed a turn that missed chat final.');
+      void this.completeChannelTurnFallback(sessionId, currentTurn);
+    }, delayMs);
+    console.debug('[OpenClawRuntime] scheduled lifecycle end fallback for missing chat.final.');
+  }
+
+  private cancelLifecycleEndFallback(sessionId: string, turn: ActiveTurn, reason: string): void {
+    if (!turn.lifecycleEndFallbackTimer) return;
+    clearTimeout(turn.lifecycleEndFallbackTimer);
+    turn.lifecycleEndFallbackTimer = undefined;
+    // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
+    if (!this.isPrewarmTurnActive(turn)) {
+      this.store.updateSession(sessionId, { status: 'running' });
+      this.emitSessionStatus(sessionId, 'running');
+    }
+    console.debug(`[OpenClawRuntime] canceled lifecycle end fallback because ${reason}.`);
+  }
+
+  /**
+   * Fallback completion for turns that never received a `chat state=final`
+   * event. Called from handleAgentLifecycleEvent after a delay to give the normal
+   * handleChatFinal path time to run first.
+   */
+  private async completeChannelTurnFallback(sessionId: string, turn: ActiveTurn): Promise<void> {
+    if (!this.activeTurns.has(sessionId)) return;
+
+    try {
+      if (isManagedSessionKey(turn.sessionKey)) {
+        await this.syncFinalAssistantWithHistory(sessionId, turn);
+      } else {
+        await this.syncSessionHistoryFromGateway(sessionId, turn.sessionKey);
+      }
+    } catch (error) {
+      console.warn('[OpenClawRuntime] fallback final sync failed:', error);
+    }
+
+    // Re-check after async final sync — handleChatFinal may have run in the meantime
+    if (!this.activeTurns.has(sessionId)) return;
+    if (this.isWaitingForRecoverableFollowup(turn) || turn.finalCompletionTimer) return;
+
+    const fallbackContinuation = this.shouldWaitForLifecycleFallbackContinuation(sessionId, turn);
+    if (fallbackContinuation.wait) {
+      this.waitForRecoverableOpenClawRetry(sessionId, turn, turn.runId, {
+        reason: fallbackContinuation.reason,
+        graceMs: fallbackContinuation.graceMs,
+        pendingThinkingOnlyHint: fallbackContinuation.pendingThinkingOnlyHint,
+        pendingVisibleFinalContinuation: fallbackContinuation.pendingVisibleFinalContinuation,
+      });
+      console.debug(
+        '[OpenClawRuntime] lifecycle fallback stayed open after history sync because a retry may follow.',
+        `sessionId=${sessionId}`,
+        `runId=${turn.runId}`,
+        `reason=${fallbackContinuation.reason}`,
+        `toolResultChars=${fallbackContinuation.toolResultChars}`,
+        `visibleTextLen=${fallbackContinuation.visibleTextLen}`,
+      );
+      return;
+    }
+
+    // Sync usage metadata (same logic as handleChatFinal)
+    if (turn.sessionKey) {
+      const targetMessageId = this.resolveAssistantMessageIdForUsage(sessionId, turn.assistantMessageId);
+      if (targetMessageId) {
+        void this.syncUsageMetadata(sessionId, turn.sessionKey, targetMessageId);
+      }
+    }
+
+    if (this.hasTurnToolWork(sessionId, turn)) {
+      turn.allowRecentlyClosedRunRetryReopenOnCleanup = true;
+    }
+
+    // 同上：预热 ping 轮不碰会话状态、不推完成事件，否则 updated_at 被刷新，
+    // 左侧列表无端把它顶到「刚刚」。
+    if (!turn.isPrewarmTurn) {
+      this.store.updateSession(sessionId, { status: 'completed' });
+    }
+    coworkTrace(sessionId, 'engine.complete', `runId=${turn.runId}`);
+    finishCoworkTurn(sessionId);
+    if (!turn.isPrewarmTurn) {
+      this.emit('complete', sessionId, turn.runId);
+    }
+    this.cleanupSessionTurn(sessionId);
+    this.resolveTurn(sessionId);
+  }
+
+  private handleAgentToolEvent(sessionId: string, turn: ActiveTurn, data: unknown): void {
+    if (!isRecord(data)) return;
+
+    const rawPhase = typeof data.phase === 'string' ? data.phase.trim() : '';
+    const phase = rawPhase === 'end' ? 'result' : rawPhase;
+    const toolCallId = typeof data.toolCallId === 'string' ? data.toolCallId.trim() : '';
+
+    if (isContextMaintenanceToolEvent(data)) {
+      turn.hasContextMaintenanceTool = true;
+      if (toolCallId) {
+        turn.contextMaintenanceToolCallIds.add(toolCallId);
+      }
+      // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
+      if (!this.isPrewarmTurnActive(turn)) {
+        this.store.updateSession(sessionId, { status: 'running' });
+        this.emitSessionStatus(sessionId, 'running');
+        this.emitContextMaintenance(sessionId, true);
+      }
+      return;
+    }
+    if (toolCallId && turn.contextMaintenanceToolCallIds.has(toolCallId)) {
+      return;
+    }
+    if (toolCallId && turn.planModeSuppressedToolCallIds?.has(toolCallId)) {
+      return;
+    }
+
+    if (!toolCallId) return;
+    if (phase !== 'start' && phase !== 'update' && phase !== 'result') return;
+
+    const toolNameRaw = typeof data.name === 'string' ? data.name.trim() : '';
+    const toolName = toolNameRaw || 'Tool';
+    if (phase === 'start' && isGeneratedSkillCatalogRead(toolNameRaw, data.args)) {
+      turn.generatedSkillCatalogReadToolCallIds.add(toolCallId);
+      return;
+    }
+    if (turn.generatedSkillCatalogReadToolCallIds.has(toolCallId)) return;
+    logThinkingDiagnostic(
+      'tool-event',
+      `sessionId=${sessionId}`,
+      `phase=${phase}`,
+      `tool=${toolName}`,
+      `toolCall=${toolCallId.slice(-12)}`,
+      `assistantMessage=${turn.assistantMessageId ?? '-'}`,
+      `thinkingMessage=${turn.thinking.messageId ?? '-'}`,
+      `thinkingChars=${turn.thinking.currentText.length}`,
+    );
+
+    if (phase === 'start' && turn.planMode) {
+      const blockedReason = getPlanModeBlockedToolReason(toolNameRaw, data.args);
+      if (blockedReason) {
+        console.warn(
+          `[OpenClawRuntime] blocked ${toolName} in plan mode for session ${sessionId}: ${blockedReason}.`,
+        );
+        (turn.planModeSuppressedToolCallIds ??= new Set()).add(toolCallId);
+        if (turn.planModeRecoveryAttempted || turn.planModeSafetyRecoveryPending) {
+          console.warn(
+            `[OpenClawRuntime] stopped plan mode session ${sessionId} after a repeated blocked tool call.`,
+          );
+          this.stopSession(sessionId);
+          return;
+        }
+        turn.planModeRecoveryAttempted = true;
+        turn.planModeSafetyRecoveryPending = true;
+        turn.planModeSafetyRecoveryAbortedRunId = turn.runId;
+        void Promise.resolve().then(() => this.requireGatewayClient().request('chat.abort', {
+          sessionKey: turn.sessionKey,
+          runId: turn.runId,
+        })).catch((error) => {
+          if (this.activeTurns.get(sessionId) !== turn || !turn.planModeSafetyRecoveryPending) return;
+          turn.planModeSafetyRecoveryPending = false;
+          console.error(
+            `[OpenClawRuntime] failed to abort a blocked plan mode tool for session ${sessionId}:`,
+            error,
+          );
+          this.stopSession(sessionId);
+        });
+        return;
+      }
+      if (shouldSuppressPlanModeToolEvent(toolNameRaw, data.args)) {
+        (turn.planModeSuppressedToolCallIds ??= new Set()).add(toolCallId);
+        console.debug(
+          `[OpenClawRuntime] suppressed a read-only ${toolName} event from the plan mode transcript for session ${sessionId}.`,
+        );
+        return;
+      }
+    }
+
+    if (toolNameRaw.toLowerCase() === 'browser') {
+      const isError = resolveToolEventIsError(data);
+      const browserArgs = isRecord(data.args) ? data.args : {};
+      const browserResult = isRecord(data.result) ? data.result : {};
+      const browserResultDetails = isRecord(browserResult.details) ? browserResult.details : {};
+      const readBrowserEventString = (value: unknown): string | undefined => (
+        typeof value === 'string' && value.trim() ? value.trim() : undefined
+      );
+      const browserAction = readBrowserEventString(browserArgs.action);
+      const browserProfile = readBrowserEventString(browserArgs.profile);
+      const browserTargetId = readBrowserEventString(browserResultDetails.targetId)
+        ?? readBrowserEventString(browserResult.targetId)
+        ?? readBrowserEventString(browserArgs.targetId);
+      try {
+        this.options.onBrowserToolEvent?.({
+          sessionId,
+          phase,
+          ...(browserAction ? { action: browserAction } : {}),
+          ...(browserProfile ? { profile: browserProfile } : {}),
+          ...(browserTargetId ? { targetId: browserTargetId } : {}),
+          ...(phase === AgentBrowserToolPhase.Result ? { isError } : {}),
+        });
+      } catch (error) {
+        console.warn('[OpenClawRuntime] Browser observation callback failed.', error);
+      }
+      const browserEventSummary = `[OpenClawRuntime] browser tool event: phase=${phase}`
+        + ` action=${browserAction ?? 'unknown'} toolCallId=${toolCallId}`
+        + (browserTargetId ? ` targetId=${browserTargetId}` : '');
+      if (phase === AgentBrowserToolPhase.Result && isError) {
+        console.warn(`${browserEventSummary} failed.`);
+      } else {
+        console.debug(browserEventSummary);
+      }
+    }
+
+    if (!turn.toolUseMessageIdByToolCallId.has(toolCallId)) {
+      // Absolute backstop only. Legitimate long tasks (build a deck, render
+      // thumbnails, poll a media task) fire hundreds of tool calls, so a flat
+      // cap this low used to kill successful work mid-flight (2026-09-21
+      // mid-autumn PPT case). The real runaway signal — a dead external
+      // service making the engine retry forever — is handled by the
+      // consecutive-failure breaker in the result branch below; this counter
+      // just bounds a genuinely infinite loop.
+      const maxToolCalls = resolveMaxToolCallsPerTurn();
+      if (turn.toolUseMessageIdByToolCallId.size >= maxToolCalls) {
+        console.warn(
+          `[OpenClawRuntime] runaway tool loop: session ${sessionId} hit ${turn.toolUseMessageIdByToolCallId.size} distinct tool calls (cap ${maxToolCalls}); stopping the turn.`,
+        );
+        const runawayMessage = this.store.addMessage(sessionId, {
+          type: 'assistant',
+          content: `已自动停止：本次对话的工具调用次数超过上限（${maxToolCalls} 次系统上限）。建议把任务拆成几个更小的步骤再试。`,
+        });
+        this.emit('message', sessionId, runawayMessage);
+        this.stopSession(sessionId);
+        return;
+      }
+      this.splitAssistantSegmentBeforeTool(sessionId, turn, toolCallId);
+      turn.agentAssistantTextLength = 0;
+
+      const toolUseMessage = this.store.addMessage(sessionId, {
+        type: 'tool_use',
+        content: `Using tool: ${toolName}`,
+        metadata: {
+          toolName,
+          toolInput: toToolInputRecord(data.args),
+          toolUseId: toolCallId,
+        },
+      });
+      turn.toolUseMessageIdByToolCallId.set(toolCallId, toolUseMessage.id);
+      this.emit('message', sessionId, toolUseMessage);
+      this.turnHistorySync.scheduleThinking(sessionId, toolCallId);
+
+      // Track sessions_spawn tool calls for subagent visualization
+      if (toolNameRaw.toLowerCase() === 'sessions_spawn') {
+        this.subagentTracker.onToolStart(toolCallId, toToolInputRecord(data.args), sessionId);
+      }
+    }
+
+    if (phase === 'update') {
+      const incoming = extractToolText(data.partialResult);
+      const updateDetails = resolveMediaStatusToolDetails(
+        turn,
+        toolCallId,
+        toolName,
+        data.args,
+        data.partialResult,
+        'update',
+        incoming,
+      );
+      if (!incoming.trim() && !updateDetails) return;
+
+      const previous = turn.toolResultTextByToolCallId.get(toolCallId) ?? '';
+      let merged = previous;
+      if (incoming.trim()) {
+        merged = updateDetails
+          ? incoming
+          : mergeStreamingText(previous, incoming, 'unknown').text;
+      }
+
+      const existingResultMessageId = turn.toolResultMessageIdByToolCallId.get(toolCallId);
+      const updateMetadata = {
+        toolResult: merged,
+        toolUseId: toolCallId,
+        isError: false,
+        isStreaming: true,
+        isFinal: false,
+        ...(updateDetails ? { toolResultDetails: updateDetails } : {}),
+      };
+      if (!existingResultMessageId) {
+        const resultMessage = this.store.addMessage(sessionId, {
+          type: 'tool_result',
+          content: merged,
+          metadata: updateMetadata,
+        });
+        turn.toolResultMessageIdByToolCallId.set(toolCallId, resultMessage.id);
+        turn.toolResultTextByToolCallId.set(toolCallId, merged);
+        this.emit('message', sessionId, resultMessage);
+        return;
+      }
+
+      if (merged !== previous || updateDetails) {
+        this.store.updateMessage(sessionId, existingResultMessageId, {
+          content: merged,
+          metadata: updateMetadata,
+        });
+        turn.toolResultTextByToolCallId.set(toolCallId, merged);
+        this.emit('messageUpdate', sessionId, existingResultMessageId, merged, updateMetadata);
+      }
+      return;
+    }
+
+    if (phase === 'result') {
+      const incoming = extractToolText(data.result);
+      const toolDetails = resolveMediaStatusToolDetails(
+        turn,
+        toolCallId,
+        toolName,
+        data.args,
+        data.result,
+        'result',
+        incoming,
+      );
+      const previous = turn.toolResultTextByToolCallId.get(toolCallId) ?? '';
+      const isError = resolveToolEventIsError(data);
+      const finalContent = incoming.trim() ? incoming : previous;
+      if (isOpenClawToolLoopBlockedResultText(finalContent)) {
+        turn.toolLoopBlockReason = finalContent.trim().slice(0, 400);
+      }
+      const finalError = isError ? (finalContent || 'Tool execution failed') : undefined;
+      const existingResultMessageId = turn.toolResultMessageIdByToolCallId.get(toolCallId);
+      const finalMetadata = {
+        toolResult: finalContent,
+        toolUseId: toolCallId,
+        error: finalError,
+        isError,
+        isStreaming: false,
+        isFinal: true,
+        ...(toolDetails ? { toolResultDetails: toolDetails } : {}),
+      };
+
+      if (existingResultMessageId) {
+        this.store.updateMessage(sessionId, existingResultMessageId, {
+          content: finalContent,
+          metadata: finalMetadata,
+        });
+        this.emit('messageUpdate', sessionId, existingResultMessageId, finalContent, finalMetadata);
+      } else {
+        const resultMessage = this.store.addMessage(sessionId, {
+          type: 'tool_result',
+          content: finalContent,
+          metadata: finalMetadata,
+        });
+        turn.toolResultMessageIdByToolCallId.set(toolCallId, resultMessage.id);
+        this.emit('message', sessionId, resultMessage);
+      }
+      turn.toolResultTextByToolCallId.set(toolCallId, finalContent);
+      this.emitActivity(sessionId, CoworkActivityStage.ProcessingToolResult, turn.runId);
+
+      // Count each tool call's final outcome once (updates and backfills can
+      // re-enter this branch). A success clears the streak so a task that is
+      // still making progress keeps running; an unbroken failure streak is the
+      // signature of a dead external service.
+      if (!turn.toolResultFinalizedToolCallIds.has(toolCallId)) {
+        turn.toolResultFinalizedToolCallIds.add(toolCallId);
+        if (isError || isStructuredToolFailure(data.result)) {
+          turn.consecutiveToolErrorCount += 1;
+        } else {
+          turn.consecutiveToolErrorCount = 0;
+        }
+      }
+
+      // Track subagent session keys from sessions_spawn results
+      if (toolNameRaw.toLowerCase() === 'sessions_spawn' && finalContent) {
+        this.subagentTracker.onSpawnResult(toolCallId, finalContent, toToolInputRecord(data.args));
+      }
+
+      // Mark subagent as done when parent retrieves result via sessions_resume/sessions_read
+      if (toolNameRaw.toLowerCase() === 'sessions_resume' || toolNameRaw.toLowerCase() === 'sessions_read') {
+        this.subagentTracker.onResumeOrReadResult(toToolInputRecord(data.args));
+      }
+
+      // Schedule incremental backfill if the result text is empty (gateway stripped it).
+      // The authoritative text will be fetched from chat.history after a debounce window.
+      if (!finalContent.trim()) {
+        this.turnHistorySync.scheduleToolResultBackfill(sessionId, toolCallId);
+      }
+      if (turn.consecutiveToolErrorCount >= resolveMaxConsecutiveToolErrors()) {
+        // Phase ① 只读观测（2026-10-03）：先把「此刻若升档会升到谁」写进日志，
+        // **不改变行为** —— 下一行照旧停轮。观测 3~5 天后据此决定是否接线
+        // （方案 §四 ②）。接线时这个调用点原样保留，它会变成真正的分流点。
+        this.observeMidTurnUpgrade(sessionId, turn);
+        this.stopTurnOnConsecutiveToolErrors(sessionId, turn);
+        return;
+      }
+    }
+  }
+
+  /**
+   * Stop a turn whose tools keep failing back to back. This replaces the old
+   * flat "60 tool calls per turn" cap as the primary runaway guard: the failure
+   * mode we actually hit (a dead external service making the engine retry on
+   * its own — 2026-09-14 weather case) shows up as an unbroken streak of failed
+   * results, not as a large call count. Because any success clears the streak,
+   * a long task that keeps making progress is never cut off here.
+   */
+  private stopTurnOnConsecutiveToolErrors(sessionId: string, turn: ActiveTurn): void {
+    const cap = resolveMaxConsecutiveToolErrors();
+    console.warn(
+      `[OpenClawRuntime] runaway tool loop: session ${sessionId} hit ${turn.consecutiveToolErrorCount} consecutive failed tool calls (cap ${cap}); stopping the turn.`,
+    );
+    const runawayMessage = this.store.addMessage(sessionId, {
+      type: 'assistant',
+      content: `已自动停止：连续 ${turn.consecutiveToolErrorCount} 次工具调用失败，疑似外部服务不可用导致的循环重试。请稍后再试，或换一种问法。`,
+    });
+    this.emit('message', sessionId, runawayMessage);
+    this.stopSession(sessionId);
+  }
+
+  /**
+   * Phase ① 只读观测（2026-10-03）：执行中升档的决策快照，**不改变任何行为**。
+   *
+   * 触发条件本期只接信号 A（`consecutiveToolErrorCount` 达阈值，默认 12）。
+   * 引擎侧还有信号 B（`toolLoopBlockReason` —— 引擎 tool-loop-detection 的
+   * critical 干预，「无进展的重复」语义最贴「模型陷进去了」）与信号 C（输出
+   * 反复截断），按方案 §四 先做最小面，B/C 留到 ③ 评估是否接。
+   *
+   * 为什么只出日志、不写台账：台账是 per-turn append-only（每条 = 一轮分类，
+   * 写入点在技能 await 之前），执行中的事件没有可写入的时序位置；硬塞一条会
+   * 破坏「一条 = 一轮」的语义，统计靠 grep 这一行即可。
+   *
+   * 为什么包 try/catch：观测是旁路，**永远不能影响主流程** —— 决策函数内部
+   * 若因清单缺失等原因抛出，代价必须是「少一条日志」，绝不能是「这轮不停了」。
+   */
+  private observeMidTurnUpgrade(sessionId: string, turn: ActiveTurn): void {
+    try {
+      const currentModel = turn.model || '';
+      const target = resolveMidTurnUpgrade({
+        currentModel,
+        triedModels: turn.autoFailover?.triedModels,
+        dimension: turn.routingDimension,
+        availableModelIds: this.options.getAutoFailoverAvailableModelIds?.() ?? null,
+      });
+      console.warn(
+        `[CoworkMidTurnUpgrade][readonly] session=${sessionId} `
+        + `signal=consecutive-tool-errors(${turn.consecutiveToolErrorCount}) `
+        + `current=${currentModel || 'none'} tier=${resolveTierForModel(currentModel)} `
+        + `dim=${turn.routingDimension ?? 'none'} wouldUpgradeTo=${target ?? 'none'}`,
+      );
+    } catch (error) {
+      console.warn('[CoworkMidTurnUpgrade][readonly] observation failed:', error);
+    }
+  }
+
+  private handleChatEvent(payload: unknown, seq?: number): void {
+    if (!isRecord(payload)) return;
+    const chatPayload = payload as ChatEventPayload;
+    const state = chatPayload.state;
+    if (!state) return;
+    const runId = typeof chatPayload.runId === 'string' ? chatPayload.runId.trim() : '';
+    logThinkingDiagnostic(
+      'chat-event',
+      `seq=${seq ?? '-'}`,
+      `state=${state}`,
+      `run=${runId ? runId.slice(-12) : '-'}`,
+      `stopReason=${chatPayload.stopReason ?? '-'}`,
+      summarizeThinkingMessageForDiagnostics(chatPayload.message),
+    );
+    console.debug(
+      '[OpenClawRuntime] handleChatEvent:',
+      `state=${state}`,
+      `runId=${typeof chatPayload.runId === 'string' ? chatPayload.runId : ''}`,
+      `sessionKey=${typeof chatPayload.sessionKey === 'string' ? chatPayload.sessionKey : ''}`,
+      `message=${summarizeGatewayMessageShape(chatPayload.message)}`
+    );
+
+    if (runId && this.isRecentlyClosedRunId(runId)) {
+      console.debug('[OpenClawRuntime] dropped late chat event for a closed run.');
+      return;
+    }
+
+    const sessionKey = typeof chatPayload.sessionKey === 'string' ? chatPayload.sessionKey.trim() : '';
+    const sessionId = this.resolveSessionIdFromChatPayload(chatPayload);
+    if (state === 'final' || state === 'aborted' || state === 'error') {
+      console.log(
+        '[OpenClawRuntime] terminal chat received:',
+        `state=${state}`,
+        `runId=${runId || 'unknown'}`,
+        `sessionKey=${sessionKey || 'unknown'}`,
+        `sessionId=${sessionId ?? 'none'}`,
+        `active=${sessionId ? this.activeTurns.has(sessionId) : false}`,
+        `isSubagentSessionKey=${isSubagentSessionKey(sessionKey)}`,
+        `message=${summarizeGatewayMessageShape(chatPayload.message)}`,
+      );
+    }
+    if (!sessionId) {
+      if ((state === 'final' || state === 'aborted' || state === 'error')
+        && sessionKey
+        && this.subagentTracker.tryMarkTerminalFromSessionKey(
+          sessionKey,
+          state === 'final' ? 'done' : 'error',
+        )) {
+        this.subagentSessionMaterializer.finalizePassive(
+          sessionKey,
+          state === 'final' ? 'done' : 'error',
+        );
+        return;
+      }
+      if (state === 'final' || state === 'aborted' || state === 'error') {
+        console.warn(
+          '[OpenClawRuntime] dropping terminal chat event because no sessionId resolved',
+          `state=${state}`,
+          `runId=${runId || 'unknown'}`,
+          `sessionKey=${typeof chatPayload.sessionKey === 'string' ? chatPayload.sessionKey : 'unknown'}`,
+          `message=${summarizeGatewayMessageShape(chatPayload.message)}`,
+        );
+      }
+      console.debug('[OpenClawRuntime] handleChatEvent — no sessionId resolved, dropping event');
+      return;
+    }
+
+    if (
+      !this.activeTurns.has(sessionId)
+      && sessionKey
+      && runId
+      && isSubagentSessionKey(sessionKey)
+      && state !== 'final'
+      && state !== 'aborted'
+      && state !== 'error'
+    ) {
+      this.ensureActiveTurn(sessionId, sessionKey, runId);
+    }
+
+    const turn = this.activeTurns.get(sessionId);
+    if (!turn) {
+      if ((state === 'final' || state === 'aborted' || state === 'error')
+        && sessionKey
+        && this.subagentTracker.tryMarkTerminalFromSessionKey(
+          sessionKey,
+          state === 'final' ? 'done' : 'error',
+        )) {
+        this.subagentSessionMaterializer.finalizePassive(
+          sessionKey,
+          state === 'final' ? 'done' : 'error',
+        );
+        return;
+      }
+      console.debug('[OpenClawRuntime] handleChatEvent — no active turn for sessionId:', sessionId);
+      return;
+    }
+
+    // Buffer chat events while user messages are being prefetched for channel sessions
+    if (turn.pendingUserSync) {
+      console.debug('[OpenClawRuntime] handleChatEvent — buffering (pendingUserSync), sessionId:', sessionId);
+      turn.bufferedChatPayloads.push({ payload, seq, bufferedAt: Date.now() });
+      return;
+    }
+
+    if (typeof seq === 'number' && Number.isFinite(seq) && runId) {
+      const lastSeq = this.lastChatSeqByRunId.get(runId);
+      if (lastSeq !== undefined && seq <= lastSeq) {
+        return;
+      }
+      this.lastChatSeqByRunId.set(runId, seq);
+    }
+
+    if (state === 'delta') {
+      const deltaText = extractGatewayMessageText(chatPayload.message).trim();
+      if (!isHeartbeatAckText(deltaText) && !isSilentReplyText(deltaText) && !isSilentReplyPrefixText(deltaText)) {
+        this.cancelLifecycleEndFallback(sessionId, turn, 'chat delta continued');
+        this.postponeChatFinalCompletion(sessionId, turn, 'chat delta continued');
+      }
+      this.handleChatDelta(sessionId, turn, chatPayload);
+      return;
+    }
+
+    if (state === 'final') {
+      this.cancelLifecycleEndFallback(sessionId, turn, 'chat final arrived');
+      // Detect announce chat final — mark subagent done as backup
+      if (runId) {
+        this.subagentTracker.tryMarkDoneFromAnnounceRunId(runId);
+      }
+      this.handleChatFinal(sessionId, turn, chatPayload);
+      return;
+    }
+
+    if (state === 'aborted') {
+      const elapsedSec = ((Date.now() - turn.startedAtMs) / 1000).toFixed(1);
+      console.warn(
+        `[AbortDiag] chat aborted event received`,
+        `sessionId=${sessionId}`,
+        `runId=${turn.runId}`,
+        `sessionKey=${turn.sessionKey}`,
+        `elapsed=${elapsedSec}s`,
+        `stopReason=${(chatPayload as Record<string, unknown>).stopReason ?? 'unknown'}`,
+        `stopRequested=${turn.stopRequested}`,
+        `manuallyStoppedSession=${this.manuallyStoppedSessions.has(sessionId)}`,
+        `payload=${JSON.stringify(chatPayload).slice(0, 500)}`,
+      );
+      this.handleChatAborted(sessionId, turn);
+      return;
+    }
+
+    if (state === 'error') {
+      if (this.completeDeferredFinalOnStaleChatError(sessionId, turn, chatPayload)) {
+        return;
+      }
+      this.handleChatError(sessionId, turn, chatPayload);
+    }
+  }
+
+  private updateTurnTextState(
+    turn: ActiveTurn,
+    message: unknown,
+    options: { protectBoundaryDrops?: boolean; forceReplace?: boolean } = {},
+  ): void {
+    const contentText = extractMessageText(message).trim();
+    const { textBlocks, thinkingText, sawNonTextContentBlocks } = extractTextBlocksAndSignals(message);
+
+    // Update thinking text on the turn
+    if (thinkingText) {
+      const previousThinkingText = turn.thinking.currentText;
+      logThinkingDiagnostic(
+        'chat-thinking-snapshot',
+        `sessionId=${turn.sessionId}`,
+        `previousChars=${previousThinkingText.length}`,
+        `nextChars=${thinkingText.length}`,
+        `extendsPrevious=${Boolean(previousThinkingText && thinkingText.startsWith(previousThinkingText))}`,
+        summarizeThinkingMessageForDiagnostics(message),
+      );
+      turn.thinking.currentText = sanitizeThinkingText(thinkingText);
+    }
+
+    if (contentText) {
+      const nextContentBlocks = textBlocks.length > 0 ? textBlocks : [contentText];
+      const shouldProtectBoundaryDrop = Boolean(
+        options.protectBoundaryDrops
+        && (turn.sawNonTextContentBlocks || sawNonTextContentBlocks)
+        && isDroppedBoundaryTextBlockSubset(turn.currentContentBlocks, nextContentBlocks),
+      );
+      if (!shouldProtectBoundaryDrop) {
+        if (options.forceReplace) {
+          turn.currentContentText = contentText;
+          turn.currentContentBlocks = nextContentBlocks;
+          turn.textStreamMode = 'snapshot';
+        } else {
+          const merged = mergeStreamingText(turn.currentContentText, contentText, turn.textStreamMode);
+          turn.currentContentText = merged.text;
+          turn.textStreamMode = merged.mode;
+          if (merged.mode === 'snapshot') {
+            turn.currentContentBlocks = nextContentBlocks;
+          } else {
+            const mergedText = merged.text.trim();
+            if (mergedText) {
+              turn.currentContentBlocks = [mergedText];
+            }
+          }
+        }
+      }
+    }
+
+    if (sawNonTextContentBlocks) {
+      turn.sawNonTextContentBlocks = true;
+    }
+    turn.currentText = turn.currentContentText.trim();
+  }
+
+  private resolveFinalTurnText(turn: ActiveTurn, message: unknown): string {
+    const streamedText = turn.currentText.trim();
+    const streamedTextBlocks = [...turn.currentContentBlocks];
+    const streamedSawNonTextContentBlocks = turn.sawNonTextContentBlocks;
+
+    this.updateTurnTextState(turn, message, { forceReplace: true });
+    const finalText = turn.currentText.trim();
+
+    if (!finalText) {
+      return streamedText;
+    }
+
+    const shouldFallbackToStreamedText = streamedSawNonTextContentBlocks
+      && isDroppedBoundaryTextBlockSubset(streamedTextBlocks, turn.currentContentBlocks);
+    if (shouldFallbackToStreamedText && streamedText) {
+      turn.currentContentText = streamedText;
+      turn.currentContentBlocks = streamedTextBlocks;
+      turn.currentText = streamedText;
+      return streamedText;
+    }
+
+    return finalText;
+  }
+
+  private resolveAssistantSegmentText(turn: ActiveTurn, fullText: string): string {
+    // 预热轮对 store / renderer 必须零可见，见 isPrewarmTurnActive 的契约注释。
+    // skipInitialUserMessage 只挡住了用户侧；模型若在 4s abort guard 之前答完
+    // （实测常见，会回一句 "pong ..."），回复照样沿 agent 流 / chat.delta /
+    // chat.final 三条路径落库并推给 UI，用户就会在对话末尾看到一句莫名其妙的话
+    // （2026-09-23 反馈）。三条路径都以「segmentText 为空」作为跳过条件，这里统一
+    // 返回空串即可全部短路，turn 状态机仍照常收尾。
+    if (turn.isPrewarmTurn) {
+      return '';
+    }
+    // 模型把工具调用写成正文 XML（`<invoke>…</invoke></minimax:tool_call>`）时，
+    // 引擎的显示投影会剥掉它，但客户端落库的正文有**四条**来路 —— agent 流式
+    // （processAgentAssistantText）、chat.delta、chat.final、以及 final 为空时翻
+    // chat.history 的兜底。四条都汇到本函数，只要有一条不剥，`</minimax:tool_call>`
+    // 残渣就会跟着正文落库、一路漏到界面上。
+    //
+    // 2026-10-12 的第一版只补在兜底那一条（canonicalText），实机复现没挡住：客户机
+    // 2026-10-13 00:12/00:13/00:17 三轮 chat.final 的 finalLen 是 763/600/2444，全都
+    // 不是 0 —— 压根没走兜底，补丁一次都没触发。改为在这里收口，四条路一起盖。
+    //
+    // 这一层只管「流式四条来路」；**第五条来路**是纯 chat.history 回灌（定时任务
+    // syncCronRunHistory、子代理、渠道对账），它压根不走本函数 —— 收口点在对侧的
+    // openclawHistory.extractGatewayMessageText，见那里的注释。
+    //
+    // 放在前缀裁剪之前：committedAssistantText 是从 store 里已落库的内容累积的
+    // （见 splitAssistantSegmentBeforeTool），落库时已经剥过，两边一致，前缀比对不受影响。
+    const normalizedFullText = stripToolCallXmlFromAssistantText(fullText).trim();
+    const committed = turn.committedAssistantText;
+    if (!normalizedFullText) {
+      return '';
+    }
+    if (!committed) {
+      return normalizedFullText;
+    }
+    if (normalizedFullText.startsWith(committed)) {
+      return normalizedFullText.slice(committed.length).trimStart();
+    }
+    return normalizedFullText;
+  }
+
+  private deleteAssistantMessage(sessionId: string, messageId: string): void {
+    this.clearPendingStoreUpdate(messageId);
+    this.clearPendingMessageUpdate(messageId);
+    this.store.deleteMessage(sessionId, messageId);
+    this.notifySessionsChanged(sessionId);
+  }
+
+  private deleteSilentAssistantMessages(sessionId: string): void {
+    const session = this.store.getSession(sessionId);
+    if (!session) return;
+    const silentAssistantIds = session.messages
+      .filter((message) => message.type === 'assistant' && isSilentReplyText(message.content))
+      .map((message) => message.id);
+    for (const messageId of silentAssistantIds) {
+      this.deleteAssistantMessage(sessionId, messageId);
+    }
+  }
+
+  /**
+   * Process agent assistant-stream text directly from handleGatewayEvent.
+   * This bypasses handleAgentEvent's session resolution (which may enqueue events),
+   * ensuring text updates and reset detection always work.
+   */
+  private processAgentAssistantText(payload: unknown): void {
+    if (!isRecord(payload)) return;
+    const p = payload as Record<string, unknown>;
+    if (p.stream !== 'assistant') return;
+
+    const dataField = isRecord(p.data) ? p.data as Record<string, unknown> : p;
+
+    const parts = extractOpenClawAssistantStreamParts(dataField);
+    if (!parts.text && !parts.thinking) {
+      const fallback = extractOpenClawAssistantStreamParts(p);
+      parts.text = parts.text || fallback.text;
+      parts.thinking = parts.thinking || fallback.thinking;
+    }
+    const rawDelta = extractOpenClawAssistantStreamDelta(dataField)
+      || extractOpenClawAssistantStreamDelta(p);
+
+    const runId = typeof p.runId === 'string' ? p.runId.trim() : '';
+    const sessionKey = typeof p.sessionKey === 'string' ? p.sessionKey.trim() : '';
+    if (runId && this.isRecentlyClosedRunId(runId)) {
+      console.debug('[OpenClawRuntime] dropped late assistant text for a closed run.');
+      return;
+    }
+    let sessionId = runId ? this.sessionIdByRunId.get(runId) : undefined;
+    if (!sessionId && sessionKey) {
+      sessionId = this.resolveSessionIdBySessionKey(sessionKey) ?? undefined;
+      if (!sessionId && this.channelSessionSync) {
+        sessionId = this.resolveOrCreateChannelSession(sessionKey) ?? undefined;
+        if (sessionId) {
+          this.rememberSessionKey(sessionId, sessionKey);
+        }
+      }
+      if (sessionId && !this.activeTurns.has(sessionId)) {
+        this.ensureActiveTurn(sessionId, sessionKey, runId);
+      }
+      if (sessionId && runId) {
+        this.bindRunIdToTurn(sessionId, runId);
+      }
+    }
+    const turn = sessionId ? this.activeTurns.get(sessionId) : undefined;
+
+    let text = parts.text || extractOpenClawAssistantStreamText(p);
+    if (turn) {
+      if (text) {
+        turn.agentAssistantRawText = typeof dataField.text === 'string'
+          ? dataField.text
+          : text;
+      } else if (rawDelta) {
+        turn.agentAssistantRawText += rawDelta;
+        const accumulated = extractOpenClawAssistantStreamParts({ text: turn.agentAssistantRawText });
+        text = accumulated.text;
+        parts.thinking = parts.thinking || accumulated.thinking;
+      }
+    }
+
+    // Sync thinking message if thinking content is available
+    if (parts.thinking && turn && sessionId) {
+      const sanitizedThinking = sanitizeThinkingText(parts.thinking);
+      if (sanitizedThinking !== turn.thinking.currentText) {
+        turn.thinking.currentText = sanitizedThinking;
+        this.thinkingController.sync(sessionId, turn);
+      }
+    }
+
+    if (!text || !turn || !sessionId) {
+      if (text) {
+        console.debug(
+          '[Debug:processAssistant] skipped: text.len:',
+          text.length,
+          'runId:',
+          runId.slice(0, 8),
+          'sessionKey:',
+          sessionKey,
+          'sid:',
+          !!sessionId,
+          'turn:',
+          !!turn
+        );
+      }
+      return;
+    }
+    if (isHeartbeatAckText(text) || isSilentReplyText(text)) {
+      turn.currentText = text;
+      turn.currentAssistantSegmentText = '';
+      turn.agentAssistantRawText = '';
+      if (turn.assistantMessageId) {
+        this.deleteAssistantMessage(sessionId, turn.assistantMessageId);
+        turn.assistantMessageId = null;
+      }
+      return;
+    }
+    if (isSilentReplyPrefixText(text)) {
+      turn.currentText = text;
+      turn.currentAssistantSegmentText = '';
+      turn.agentAssistantRawText = '';
+      if (turn.assistantMessageId) {
+        this.deleteAssistantMessage(sessionId, turn.assistantMessageId);
+        turn.assistantMessageId = null;
+      }
+      return;
+    }
+    if (this.isWaitingForRecoverableFollowup(turn)) {
+      turn.hasRecoverableContinuationText = true;
+    }
+    this.postponeChatFinalCompletion(sessionId, turn, 'assistant text continued');
+    this.clearContextMaintenanceState(sessionId, turn, 'assistant text continued');
+
+    // Detect text reset: new model call starts → text length drops significantly.
+    // Only trigger when hwm is meaningful (> 5 chars) to avoid false positives
+    // from early chat delta / agent event interleaving.
+    if (isSignificantAssistantStreamReset(turn.agentAssistantTextLength, text.length)
+        && turn.assistantMessageId) {
+      console.debug('[Debug:textReset] detected:', turn.agentAssistantTextLength, '->',
+        text.length, 'splitting. prevText:', turn.currentText.slice(0, 80));
+      this.splitAssistantSegmentBeforeTool(sessionId, turn);
+      turn.agentAssistantTextLength = 0;
+    }
+
+    // Track high-water mark.
+    turn.agentAssistantTextLength = Math.max(turn.agentAssistantTextLength, text.length);
+
+    if (text.trim().length > 0) {
+      turn.hasSeenAgentAssistantStream = true;
+    }
+
+    // Update turn text state and push to store.
+    turn.currentText = text;
+    const displayText = stripTrailingSilentReplyTail(text);
+    turn.currentAssistantSegmentText = this.resolveAssistantSegmentText(turn, displayText);
+    if (turn.currentAssistantSegmentText) {
+      this.logFirstResponseTiming(sessionId, turn, 'agent', turn.currentAssistantSegmentText.length);
+    }
+
+    if (!turn.assistantMessageId && turn.currentAssistantSegmentText) {
+      // Create a new message for the new text segment (after split).
+      const msgTimestamp = isRecord(payload.message) && typeof (payload.message as Record<string, unknown>).timestamp === 'number'
+        ? (payload.message as Record<string, unknown>).timestamp as number : undefined;
+      const assistantMessage = this.store.addMessage(sessionId, {
+        type: 'assistant',
+        content: turn.currentAssistantSegmentText,
+        metadata: { isStreaming: true, isFinal: false },
+      }, msgTimestamp);
+      turn.assistantMessageId = assistantMessage.id;
+      // No model is written on segment creation (deliberate: the label comes
+      // from chat.final / the usage event). Logged so a label that is briefly
+      // ABSENT is never mistaken for a wrong value.
+      this.logAssistantModelLabel(
+        'segment-create',
+        sessionId,
+        assistantMessage.id,
+        undefined,
+        undefined,
+        `path=agent-stream noModelWritten=true turnModel=${turn.model || 'none'}`,
+      );
+      this.emit('message', sessionId, assistantMessage);
+    } else if (turn.assistantMessageId && turn.currentAssistantSegmentText) {
+      this.throttledStoreUpdateMessage(sessionId, turn.assistantMessageId,
+        turn.currentAssistantSegmentText, { isStreaming: true, isFinal: false });
+      this.throttledEmitMessageUpdate(sessionId, turn.assistantMessageId, turn.currentAssistantSegmentText);
+    }
+  }
+
+  private splitAssistantSegmentBeforeTool(
+    sessionId: string,
+    turn: ActiveTurn,
+    toolCallId?: string,
+  ): void {
+    this.thinkingController.finalizeBeforeTool(sessionId, turn, toolCallId);
+    if (!turn.assistantMessageId) return;
+    const messageId = turn.assistantMessageId;
+
+    // Flush pending throttled updates so store content is current before reading.
+    this.flushPendingStoreUpdate(sessionId, messageId);
+    this.clearPendingMessageUpdate(messageId);
+
+    // Committed text: use agentAssistantTextLength as the reliable segment length,
+    // since currentText/currentAssistantSegmentText may be overwritten by chat deltas.
+    // Read the actual content from the store (which was updated by processAgentAssistantText).
+    const session = this.store.getSession(sessionId);
+    const currentMsg = session?.messages.find((m) => m.id === messageId);
+    const storeContent = currentMsg?.content?.trim() || '';
+
+    if (storeContent) {
+      turn.committedAssistantText = `${turn.committedAssistantText}${storeContent}`;
+      turn.lastCommittedAssistantMessageId = messageId;
+    }
+
+    // Commentary segments close the pre-tool text of this turn. Route through the
+    // shared builder so the model label (and anything else the streaming path or a
+    // usage event already persisted) survives — 2026-09-24: this segment is what
+    // the user sees under a turn that ends right after a tool call.
+    const finalMetadata: CoworkMessageMetadata = {
+      ...this.buildFinalAssistantMetadata(sessionId, messageId, turn.model),
+      isCommentary: true,
+    };
+    this.store.updateMessage(sessionId, messageId, {
+      metadata: finalMetadata,
+    });
+    if (storeContent) {
+      this.emit('messageUpdate', sessionId, messageId, storeContent, finalMetadata);
+    }
+
+    turn.assistantMessageId = null;
+    turn.currentAssistantSegmentText = '';
+    turn.agentAssistantRawText = '';
+    turn.hasSeenAgentAssistantStream = false;
+    turn.chatDeltaOverwriteSkipLogged = false;
+
+  }
+
+  private handleChatDelta(sessionId: string, turn: ActiveTurn, payload: ChatEventPayload): void {
+    const previousText = turn.currentText;
+    const previousContentText = turn.currentContentText;
+    const previousContentBlocks = [...turn.currentContentBlocks];
+    const previousSawNonTextContentBlocks = turn.sawNonTextContentBlocks;
+    const previousTextStreamMode = turn.textStreamMode;
+    const previousSegmentText = turn.currentAssistantSegmentText;
+
+    this.updateTurnTextState(turn, payload.message, { protectBoundaryDrops: true });
+
+    // Handle thinking message independently of regular text flow
+    this.thinkingController.sync(sessionId, turn);
+
+    const streamedText = turn.currentText;
+    if (previousText && streamedText && streamedText.length < previousText.length) {
+      console.warn(
+        '[handleChatDelta:revert]',
+        `sessionId=${sessionId}`,
+        `lostChars=${previousText.length - streamedText.length}`,
+        `mode=${previousTextStreamMode}->${turn.textStreamMode}`,
+        `prevTail="${previousText.slice(-80)}"`,
+        `newTail="${streamedText.slice(-80)}"`,
+      );
+      turn.currentText = previousText;
+      turn.currentContentText = previousContentText;
+      turn.currentContentBlocks = previousContentBlocks;
+      turn.sawNonTextContentBlocks = previousSawNonTextContentBlocks;
+      turn.textStreamMode = previousTextStreamMode;
+      return;
+    }
+
+    if (!streamedText) return;
+    if (isHeartbeatAckText(streamedText) || isSilentReplyText(streamedText)) {
+      turn.currentAssistantSegmentText = '';
+      if (turn.assistantMessageId) {
+        this.deleteAssistantMessage(sessionId, turn.assistantMessageId);
+        turn.assistantMessageId = null;
+      }
+      return;
+    }
+    if (isSilentReplyPrefixText(streamedText)) {
+      turn.currentAssistantSegmentText = '';
+      if (turn.assistantMessageId) {
+        this.deleteAssistantMessage(sessionId, turn.assistantMessageId);
+        turn.assistantMessageId = null;
+      }
+      return;
+    }
+    if (this.isWaitingForRecoverableFollowup(turn)) {
+      turn.hasRecoverableContinuationText = true;
+    }
+    this.clearContextMaintenanceState(sessionId, turn, 'chat delta continued');
+    const displayStreamedText = stripTrailingSilentReplyTail(streamedText);
+    const segmentText = this.resolveAssistantSegmentText(turn, displayStreamedText);
+    if (!segmentText) return;
+    if (segmentText === previousSegmentText && streamedText === previousText) return;
+    this.logFirstResponseTiming(sessionId, turn, 'chat', segmentText.length);
+
+    if (!turn.assistantMessageId) {
+      const msgTimestamp = isRecord(payload.message) && typeof (payload.message as Record<string, unknown>).timestamp === 'number'
+        ? (payload.message as Record<string, unknown>).timestamp as number : undefined;
+      const assistantMessage = this.store.addMessage(sessionId, {
+        type: 'assistant',
+        content: segmentText,
+        metadata: {
+          isStreaming: true,
+          isFinal: false,
+        },
+      }, msgTimestamp);
+      turn.assistantMessageId = assistantMessage.id;
+      turn.currentAssistantSegmentText = segmentText;
+      this.logAssistantModelLabel(
+        'segment-create',
+        sessionId,
+        assistantMessage.id,
+        undefined,
+        undefined,
+        `path=chat-delta noModelWritten=true turnModel=${turn.model || 'none'}`,
+      );
+      this.emit('message', sessionId, assistantMessage);
+      return;
+    }
+
+    if (turn.assistantMessageId && segmentText !== previousSegmentText) {
+      // Only update segment text from chat delta if this segment has NOT yet received
+      // agent assistant stream text. Agent stream preserves formatting; chat delta uses
+      // extractGatewayMessageText (multi-block trim/join), which can break GFM tables.
+      // hasSeenAgentAssistantStream stays true across agentAssistantTextLength resets
+      // (e.g. split before tool) until a new assistant segment begins.
+      if (!turn.hasSeenAgentAssistantStream) {
+        turn.currentAssistantSegmentText = segmentText;
+        this.throttledStoreUpdateMessage(
+          sessionId,
+          turn.assistantMessageId,
+          segmentText,
+          { isStreaming: true, isFinal: false },
+        );
+        this.throttledEmitMessageUpdate(sessionId, turn.assistantMessageId, segmentText);
+      } else if (!turn.chatDeltaOverwriteSkipLogged) {
+        turn.chatDeltaOverwriteSkipLogged = true;
+        console.debug('[OpenClawRuntime] skipping further chat.delta segment overwrite; agent stream owns this assistant segment until split');
+      }
+    }
+  }
+
+  private async handleChatFinal(sessionId: string, turn: ActiveTurn, payload: ChatEventPayload): Promise<void> {
+    const previousText = turn.currentText;
+    const previousSegmentText = turn.currentAssistantSegmentText;
+    const wasWaitingForRecoverableFinal = this.isWaitingForRecoverableFollowup(turn);
+    const rawFinalText = this.resolveFinalTurnText(turn, payload.message);
+    const messageRecord = isRecord(payload.message) ? payload.message : null;
+    const stopReason = payload.stopReason
+      ?? (messageRecord && typeof messageRecord.stopReason === 'string' ? messageRecord.stopReason : undefined);
+    const errorMessageFromMessage = messageRecord && typeof messageRecord.errorMessage === 'string'
+      ? messageRecord.errorMessage
+      : undefined;
+    const stoppedByToolUse = isToolUseStopReason(stopReason) || messageHasToolCallBlock(messageRecord);
+    const stoppedByIncomplete = isIncompleteStopReason(stopReason);
+    const stoppedByError = stopReason === GatewayStopReason.Error;
+    const rawVisibleFinalText = stripTrailingSilentReplyToken(rawFinalText);
+    const finalTextIsOpenClawFailure = isOpenClawFailureFinalText(rawVisibleFinalText);
+    const finalText = turn.planMode && !stoppedByToolUse && !stoppedByIncomplete && !finalTextIsOpenClawFailure
+      ? ensurePlanModeProposedPlanBlock(rawVisibleFinalText)
+      : rawVisibleFinalText;
+    console.debug(
+      '[OpenClawRuntime] handleChatFinal:',
+      `sessionId=${sessionId}`,
+      `runId=${payload.runId ?? turn.runId}`,
+      `message=${summarizeGatewayMessageShape(payload.message)}`,
+      `previousTextLen=${previousText.length}`,
+      `finalTextLen=${finalText.length}`
+    );
+    // Diagnostic: detect character loss in final message vs streamed text
+    if (previousText && finalText && finalText.length < previousText.length && finalText.length > 0) {
+      console.warn(
+        '[handleChatFinal:charLoss]',
+        `sessionId=${sessionId}`,
+        `lostChars=${previousText.length - finalText.length}`,
+        `prevTail="${previousText.slice(-120)}"`,
+        `finalTail="${finalText.slice(-120)}"`,
+      );
+    }
+    if (!stoppedByError && !stoppedByIncomplete && isHeartbeatAckText(finalText)) {
+      turn.currentText = finalText;
+      turn.currentAssistantSegmentText = '';
+      if (turn.assistantMessageId) {
+        this.deleteAssistantMessage(sessionId, turn.assistantMessageId);
+        turn.assistantMessageId = null;
+      }
+      this.thinkingController.finalize(sessionId, turn);
+      // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
+      if (!this.isPrewarmTurnActive(turn)) {
+        this.store.updateSession(sessionId, { status: 'completed' });
+        this.emit('complete', sessionId, payload.runId ?? turn.runId);
+      }
+      this.cleanupSessionTurn(sessionId);
+      this.resolveTurn(sessionId);
+      return;
+    }
+    if (!stoppedByError && !stoppedByIncomplete && (isSilentReplyText(finalText) || isSilentReplyPrefixText(finalText))) {
+      turn.currentText = finalText;
+      turn.currentAssistantSegmentText = '';
+      if (turn.assistantMessageId) {
+        this.deleteAssistantMessage(sessionId, turn.assistantMessageId);
+        turn.assistantMessageId = null;
+      }
+      this.deleteSilentAssistantMessages(sessionId);
+      if (!turn.hasContextMaintenanceTool) {
+        await this.syncFinalAssistantWithHistory(sessionId, turn);
+      }
+      // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
+      if (turn.hasContextMaintenanceTool && !this.isPrewarmTurnActive(turn)) {
+        this.store.updateSession(sessionId, { status: 'running' });
+        this.emitSessionStatus(sessionId, 'running');
+        this.emitContextMaintenance(sessionId, true);
+        this.deferChatFinalCompletion(sessionId, turn, payload.runId ?? turn.runId, {
+          graceMs: OpenClawRuntimeAdapter.SILENT_MAINTENANCE_FOLLOWUP_GRACE_MS,
+          flushOnLifecycleEnd: false,
+          allowLateContinuation: true,
+        });
+        return;
+      }
+      // 预热 ping 轮在这里必须整段跳过：连 history 都不能回灌 ——
+      // syncSessionHistoryFromGateway 会把 gateway 侧的 ping/pong 拉回 store，
+      // 等于换个入口把回复落库（契约与出口清单见 isPrewarmTurnActive）。
+      if (this.isPrewarmTurnActive(turn)) {
+        this.cleanupSessionTurn(sessionId);
+        this.resolveTurn(sessionId);
+        return;
+      }
+      await this.syncSessionHistoryFromGateway(sessionId, turn.sessionKey);
+      this.store.updateSession(sessionId, { status: 'completed' });
+      this.emit('complete', sessionId, payload.runId ?? turn.runId);
+      this.cleanupSessionTurn(sessionId);
+      this.resolveTurn(sessionId);
+      return;
+    }
+    if (finalTextIsOpenClawFailure) {
+      const rawErrorMessage = finalText.trim() || 'OpenClaw run failed';
+      const errorMetadata = normalizeOpenClawSafeRuntimeErrorMetadata(payload);
+      const resolved = this.resolveTurnErrorMessageWithToolLoopContext(turn, rawErrorMessage, errorMetadata);
+      const resolvedError = resolved.resolvedError;
+      const errorMessage = resolvedError.message;
+      const errorDetail = this.buildTurnErrorDetail(sessionId, turn, resolved.detailRawErrorMessage, errorMessage, errorMetadata);
+      const erroredSessionKey = turn.sessionKey;
+      this.store.updateSession(sessionId, { status: 'error' });
+      const errorMsg = this.store.addMessage(sessionId, {
+        type: 'system',
+        content: errorMessage,
+        metadata: buildRuntimeErrorMetadata({
+          ...resolvedError,
+          ...(errorDetail ? { errorDetail } : {}),
+        }),
+      });
+      this.emit('message', sessionId, errorMsg);
+      this.emit('error', sessionId, errorMessage);
+      this.cleanupSessionTurn(sessionId);
+      this.rejectTurn(sessionId, new Error(errorMessage));
+      void this.syncSessionHistoryFromGateway(sessionId, erroredSessionKey);
+      return;
+    }
+    turn.currentText = finalText;
+    if (wasWaitingForRecoverableFinal && finalText.trim()) {
+      turn.hasRecoverableContinuationText = true;
+    }
+    if (finalText && turn.currentContentBlocks.length === 0) {
+      turn.currentContentText = finalText;
+      turn.currentContentBlocks = [finalText];
+    }
+    const finalSegmentText = this.resolveAssistantSegmentText(turn, finalText);
+    turn.currentAssistantSegmentText = finalSegmentText;
+    if (finalSegmentText) {
+      this.logFirstResponseTiming(sessionId, turn, 'chat', finalSegmentText.length);
+    }
+
+    // Collect media URLs and backfill tool result text from chat.history.
+    // The agent tool event does not carry the result text (gateway strips it),
+    // so we fetch it from the authoritative transcript via chat.history.
+    if (turn.toolUseMessageIdByToolCallId.size > 0
+        && turn.sessionKey
+        && this.gatewayClient) {
+      try {
+        const history = await this.gatewayClient.request<{ messages?: unknown[] }>('chat.history', {
+          sessionKey: turn.sessionKey,
+          limit: 20,
+          maxChars: CHAT_HISTORY_TEXT_MAX_CHARS,
+        }, { timeoutMs: 5_000 });
+        if (Array.isArray(history?.messages)) {
+          this.syncToolResultsFromHistory(sessionId, turn, history.messages);
+          logThinkingDiagnostic(
+            'history-chat-final-tool-backfill',
+            `sessionId=${sessionId}`,
+            `messages=${history.messages.length}`,
+            summarizeCurrentTurnThinkingHistoryForDiagnostics(history.messages),
+          );
+        }
+      } catch (err) {
+        console.warn('[OpenClawRuntime] chat history tool result backfill failed:', err);
+      }
+    }
+
+    if (turn.assistantMessageId) {
+      // Flush any pending throttled updates so store content is current.
+      this.flushPendingStoreUpdate(sessionId, turn.assistantMessageId);
+      this.clearPendingMessageUpdate(turn.assistantMessageId);
+
+      const { content: persistedSegmentText, reason: persistPickReason } = pickPersistedAssistantSegment(
+        previousSegmentText,
+        finalSegmentText,
+        turn.hasSeenAgentAssistantStream,
+      );
+      if (persistedSegmentText) {
+        // Preserve model/usage already persisted by usage events and record
+        // the turn's model: updateMessage replaces metadata wholesale, so a
+        // bare {isStreaming,isFinal} here would clobber the model label the
+        // message meta row displays (2026-09-15: auto-mode messages showed
+        // no model under the bubble).
+        //
+        // Label rule (2026-09-20, tightened 2026-09-22): a model already on the
+        // message wins over turn.model, because a usage event may have reported
+        // the model that actually ran the turn. Since turn.model now carries the
+        // ROUTED model for this turn (see the activeTurns.set call: routing has
+        // already resolved tier / vision / failover by then), the two agree and
+        // the label no longer flips on the usage-event write.
+        const existingFinalMetadata = this.store.getMessageMetadata?.(sessionId, turn.assistantMessageId) ?? {};
+        const finalMetadata: CoworkMessageMetadata = {
+          ...existingFinalMetadata,
+          isStreaming: false,
+          isFinal: true,
+          model: existingFinalMetadata.model || turn.model,
+        };
+        console.debug(
+          '[OpenClawRuntime] persisting assistant segment at chat.final',
+          `sessionId=${sessionId}`,
+          `messageId=${turn.assistantMessageId}`,
+          `reason=${persistPickReason}`,
+          `previousLen=${previousSegmentText.length}`,
+          `finalLen=${finalSegmentText.length}`,
+          `persistedLen=${persistedSegmentText.length}`,
+          `hadAgentStreamAuthority=${turn.hasSeenAgentAssistantStream}`,
+        );
+        this.logAssistantModelLabel(
+          'chat.final-persist',
+          sessionId,
+          turn.assistantMessageId,
+          typeof existingFinalMetadata.model === 'string' ? existingFinalMetadata.model : undefined,
+          finalMetadata.model,
+          `turnModel=${turn.model || 'none'} reason=${persistPickReason}`,
+        );
+        this.store.updateMessage(sessionId, turn.assistantMessageId, {
+          content: persistedSegmentText,
+          metadata: finalMetadata,
+        });
+        this.emit('messageUpdate', sessionId, turn.assistantMessageId, persistedSegmentText, finalMetadata);
+      }
+    } else if (finalSegmentText) {
+      const msgTimestamp = isRecord(payload.message) && typeof (payload.message as Record<string, unknown>).timestamp === 'number'
+        ? (payload.message as Record<string, unknown>).timestamp as number : undefined;
+      const shouldUseFallbackStream = finalSegmentText.length >= 80
+          && !turn.hasSeenAgentAssistantStream
+          && !previousSegmentText
+          && !stoppedByToolUse
+          && !stoppedByIncomplete
+          && !stoppedByError
+          && !turn.hasContextMaintenanceTool
+          && turn.toolUseMessageIdByToolCallId.size === 0;
+      if (shouldUseFallbackStream) {
+        const reusableMessageId = findReusableFinalAssistantMessageId(
+          this.store.getSession(sessionId)?.messages ?? [],
+          finalSegmentText,
+        );
+        await this.emitFallbackAssistantStream(
+          sessionId,
+          turn,
+          finalSegmentText,
+          msgTimestamp,
+          reusableMessageId,
+        );
+      } else {
+        const reusedMessageId = this.reuseFinalAssistantMessage(sessionId, finalSegmentText, turn.model);
+        if (reusedMessageId) {
+          turn.assistantMessageId = reusedMessageId;
+        } else {
+          const assistantMessage = this.store.addMessage(sessionId, {
+            type: 'assistant',
+            content: finalSegmentText,
+            metadata: this.buildFinalAssistantMetadata(
+              sessionId,
+              null,
+              turn.model || this.resolveCurrentModelForSession(sessionId),
+            ),
+          }, msgTimestamp);
+          this.logAssistantModelLabel(
+            'chat.final-new-message',
+            sessionId,
+            assistantMessage.id,
+            null,
+            turn.model,
+          );
+          turn.assistantMessageId = assistantMessage.id;
+          this.emit('message', sessionId, assistantMessage);
+        }
+      }
+    }
+
+    if (stoppedByIncomplete) {
+      // A length stop is still a terminal gateway snapshot. Reconcile the
+      // bounded authoritative tail before finalizing local state so reasoning
+      // and tool work that arrived only in chat.history are not lost. The
+      // helper is best-effort and preserves the already-persisted local
+      // partial when history is unavailable.
+      await this.syncFinalAssistantWithHistory(sessionId, turn, {
+        requireActiveTurn: true,
+        suppressPlanModeWrapping: true,
+      });
+      if (
+        this.activeTurns.get(sessionId) !== turn
+        || turn.stopRequested
+      ) {
+        console.debug(
+          '[OpenClawRuntime] ignored length final after the turn was stopped or superseded.',
+          `sessionId=${sessionId}`,
+        );
+        return;
+      }
+
+      // Flush/finalize thinking before applying truncation metadata. Otherwise a
+      // pending thinking write can overwrite the incomplete marker.
+      this.thinkingController.finalize(sessionId, turn);
+      const truncatedMessageId = this.resolveAssistantMessageIdForUsage(
+        sessionId,
+        turn.assistantMessageId,
+      );
+      // 取一次、两处共用：① 下面打截断标记；② 再下面判「这一轮是不是几乎没有
+      // 可见输出」—— 那是输出额度被夹到极小的现场（isOutputLimitNoSpaceVisibleText）。
+      const truncatedMessage = truncatedMessageId
+        ? this.store.getSession(sessionId)?.messages.find((message) => message.id === truncatedMessageId)
+        : undefined;
+      if (truncatedMessageId && truncatedMessage) {
+        const truncatedMetadata = {
+          ...(truncatedMessage.metadata ?? {}),
+          isStreaming: false,
+          isFinal: true,
+          isTruncated: true,
+          stopReason: GatewayStopReason.Length,
+        };
+        this.store.updateMessage(sessionId, truncatedMessageId, {
+          metadata: truncatedMetadata,
+        });
+        this.emit(
+          'messageUpdate',
+          sessionId,
+          truncatedMessageId,
+          truncatedMessage.content,
+          truncatedMetadata,
+        );
+      }
+
+      // 输出长度上限原先用的是最初导入的通用兜底文案（taskOutputTruncated：
+      // 「部分结果已保留，但任务未确认完成」）—— 它只说「没做完」，没说用户
+      // 该做什么。而 chat.error 那条出口（handleChatError，15031 行）已经换成
+      // resolveOpenClawOutputLimitErrorMessage 分叉出来的解释文案。同一件事从
+      // 哪条出口被撞上，看到的必须是同一句话，这里跟着统一。
+      //
+      // modelSource 的取法与 buildTurnErrorDetail 同源（turn.model → provider →
+      // resolveModelSourceForOpenClawProvider）：取不到 provider 时给 undefined，
+      // 函数会退到不提「最大输出 Token」的那条 —— 平台模型没有这个设置项。
+      let outputLimitModelRef = turn.model?.trim() || '';
+      if (!outputLimitModelRef) {
+        try {
+          outputLimitModelRef = this.resolveCurrentModelForSession(sessionId);
+        } catch {
+          outputLimitModelRef = '';
+        }
+      }
+      const outputLimitProvider = splitModelRef(outputLimitModelRef).provider;
+      const outputLimitModelSource = outputLimitProvider
+        ? resolveModelSourceForOpenClawProvider(outputLimitProvider)?.source
+        : undefined;
+      // 这条出口原先**认不出**「窗口写满」那种形态：它只认 stopReason=length，而
+      // 那条判据（引擎原文 "Agent couldn't generate a response."）只出现在 chat.error
+      // 那条路上。可夹额度的现场并不总是「一个字都没吐」—— 模型常常先吐 1 个 token
+      // 再撞 length，终态于是走 chat.final 而不是 chat.error，落到这里被判成「模型话
+      // 太多写不完」→ 卡片只给「继续」；而继续发出去的还是那份顶穿窗口的上下文，
+      // 点一次撞一次。
+      //
+      //   2026-10-14 诊断包 7edb406b（定时任务会话）就是这个形态：三轮
+      //   `clamp_max_tokens … output=1`，模型各吐「这是一个」「用户」「用户」，
+      //   界面「继续」点了两次、每轮都原地弹回同一张卡。
+      //
+      // 所以这里补一条**不依赖引擎原文**的判据：stopReason=length 且本轮可见输出
+      // 几乎没有（见 isOutputLimitNoSpaceVisibleText 的阈值依据）。
+      //
+      // 判据与「取不到那条消息就不猜」的理由都在 isOutputLimitNoSpaceTurn 上。
+      const outputLimitNoSpace = isOutputLimitNoSpaceTurn(truncatedMessage);
+      // 文案与 key 同源取出，key 一并落库 —— 渲染侧的形态判定认的是 key（见
+      // resolveOpenClawOutputLimitErrorKey 与 buildRuntimeErrorMetadata 的说明）。
+      const outputLimitErrorKey = resolveOpenClawOutputLimitErrorKey(
+        stopReason,
+        outputLimitModelSource,
+        { noVisibleReply: outputLimitNoSpace },
+      );
+      const incompleteMessage = outputLimitErrorKey
+        ? t(outputLimitErrorKey)
+        : t('taskOutputTruncated');
+      this.store.updateSession(sessionId, { status: 'error' });
+      const systemMessage = this.store.addMessage(sessionId, {
+        type: 'system',
+        content: incompleteMessage,
+        metadata: {
+          error: incompleteMessage,
+          ...(outputLimitErrorKey ? { errorKey: outputLimitErrorKey } : {}),
+          isFinal: true,
+          isIncomplete: true,
+          isTruncated: true,
+          stopReason: GatewayStopReason.Length,
+        },
+      });
+      this.emit('message', sessionId, systemMessage);
+      this.emit('error', sessionId, incompleteMessage);
+      console.warn(
+        '[OpenClawRuntime] preserved a partial response after the model reached its output limit.',
+        `sessionId=${sessionId}`,
+        `runId=${payload.runId ?? turn.runId}`,
+      );
+      this.cleanupSessionTurn(sessionId);
+      this.rejectTurn(sessionId, new Error(incompleteMessage));
+      return;
+    }
+
+    if (!stoppedByError && !finalText.trim()) {
+      console.debug(
+        '[OpenClawRuntime] handleChatFinal: final payload had no text, falling back to chat.history sync',
+        `sessionId=${sessionId}`,
+        `runId=${payload.runId ?? turn.runId}`
+      );
+      await this.syncFinalAssistantWithHistory(sessionId, turn);
+      const syncedVisibleText = turn.currentAssistantSegmentText.trim() || turn.currentText.trim();
+      // cron 无人值守 run 的静默完成（0927）：前言明确允许「没有需要做的事时
+      // 就只回复 NO_REPLY」，模型照做之后，引擎的 silent-reply cleanup 会把这一
+      // 轮的 NO_REPLY 从 transcript 里抹掉——chat.final 不带 message、chat.history
+      // 只剩 user 一条，于是 app 手上没有任何字符可判，只能落到「空回复故障」，
+      // 给用户推一条假的失败告警。心跳 ack 与字面 NO_REPLY 各有出口（见上方
+      // isHeartbeatAckText / isSilentReplyText 两个分支），这里补的是第三条路径：
+      // 文本已被引擎抹掉、连字面量都拿不到的那种静默。
+      if (!syncedVisibleText && isUnattendedCronRunSessionKey(turn.sessionKey)) {
+        // 两种「我们没拿到东西」都不能当成静默完成：
+        //   ① 兜底那次 chat.history 请求自己失败了 —— 根本不知道引擎那边有没有产出；
+        //   ② 历史里本轮确有 assistant 原文，剥掉工具调用 XML 之后一无所剩 —— 引擎
+        //      判它不可见是对的，但「已完成 · 空正文」一样是骗人的。
+        // 只有真静默（历史里连 assistant 消息都没有，NO_REPLY 被引擎从 transcript
+        // 抹掉、只剩 user 一条）才走下面那条路。
+        if (turn.finalHistorySyncErrored || turn.finalHistorySawAssistantText) {
+          console.warn(
+            '[OpenClawRuntime] empty cron final cannot be resolved to visible text; reporting an empty response instead of a silent completion.',
+            `sessionId=${sessionId}`,
+            `runId=${payload.runId ?? turn.runId}`,
+            `historySyncErrored=${Boolean(turn.finalHistorySyncErrored)}`,
+            `historyHadToolCallOnlyText=${Boolean(turn.finalHistorySawAssistantText)}`,
+          );
+          // 2026-10-14 统一自愈入口 4/4：先过重试预算（空响应 → 换模型），
+          // 预算用尽才落诚实终态。
+          if (!this.maybeAutoRetryTurn(sessionId, turn, { emptyResponse: true })) {
+            this.failPureEmptyResponse(sessionId, turn);
+          }
+          return;
+        }
+        turn.currentText = '';
+        turn.currentAssistantSegmentText = '';
+        if (turn.assistantMessageId) {
+          this.deleteAssistantMessage(sessionId, turn.assistantMessageId);
+          turn.assistantMessageId = null;
+        }
+        this.deleteSilentAssistantMessages(sessionId);
+        console.debug(
+          '[OpenClawRuntime] treated an empty unattended cron run as a silent completion.',
+          `sessionId=${sessionId}`,
+          `runId=${payload.runId ?? turn.runId}`,
+        );
+        // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
+        if (!this.isPrewarmTurnActive(turn)) {
+          this.store.updateSession(sessionId, { status: 'completed' });
+          this.emit('complete', sessionId, payload.runId ?? turn.runId);
+        }
+        this.cleanupSessionTurn(sessionId);
+        this.resolveTurn(sessionId);
+        return;
+      }
+      if (this.hasTurnToolWork(sessionId, turn)) {
+        const visibleRetryRisk = this.shouldWaitForVisibleFinalContinuation(
+          sessionId,
+          turn,
+          syncedVisibleText,
+          { forceForEmptyFinal: Boolean(syncedVisibleText) },
+        );
+        this.waitForRecoverableOpenClawRetry(sessionId, turn, payload.runId ?? turn.runId, {
+          reason: syncedVisibleText
+            ? visibleRetryRisk.reason
+            : 'empty final after tool work',
+          graceMs: syncedVisibleText
+            ? visibleRetryRisk.graceMs
+            : OpenClawRuntimeAdapter.SILENT_MAINTENANCE_FOLLOWUP_GRACE_MS,
+          pendingThinkingOnlyHint: !syncedVisibleText,
+          pendingVisibleFinalContinuation: Boolean(syncedVisibleText),
+        });
+        return;
+      }
+      if (turn.hasContextMaintenanceTool && !turn.currentAssistantSegmentText.trim()) {
+        this.waitForRecoverableOpenClawRetry(sessionId, turn, payload.runId ?? turn.runId, {
+          reason: 'context maintenance history tail',
+          graceMs: OpenClawRuntimeAdapter.SILENT_MAINTENANCE_FOLLOWUP_GRACE_MS,
+        });
+        return;
+      }
+    }
+
+    if (stoppedByToolUse) {
+      turn.lastToolUseChatFinalAtMs = Date.now();
+      this.cancelChatFinalCompletion(sessionId, turn, 'chat final requested tool work');
+      // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
+      if (!this.isPrewarmTurnActive(turn)) {
+        this.store.updateSession(sessionId, { status: 'running' });
+        this.emitSessionStatus(sessionId, 'running');
+      }
+      console.debug(
+        '[OpenClawRuntime] kept session running after tool-use chat.final.',
+        `sessionId=${sessionId}`,
+        `runId=${payload.runId ?? turn.runId}`,
+      );
+      return;
+    }
+
+    if (stoppedByError) {
+      const rawErrorMessage = payload.errorMessage?.trim()
+        || errorMessageFromMessage?.trim()
+        || 'OpenClaw run failed';
+      const errorMetadata = normalizeOpenClawSafeRuntimeErrorMetadata(payload);
+      // 2026-10-14 统一自愈入口（原「failover 换模型 + 同模型重试」两层合并）。
+      // auto 会话说先把这一轮在本模型上重试（3 次，带退避），用尽再换下一个候选；
+      // 手选 / 媒体轮 / 用户停止 / prewarm 一律不参与。判据、预算与护栏清单见
+      // coworkTurnRecovery.ts 的文件头。返回 true = 已接管（重发中），调用方必须
+      // return —— 这条路**不落 error、不给用户看见**。
+      if (this.maybeAutoRetryTurn(sessionId, turn, {
+        errorMessage: rawErrorMessage,
+        stopReason: payload.stopReason,
+        errorMetadata,
+      })) {
+        return;
+      }
+      const resolved = this.resolveTurnErrorMessageWithToolLoopContext(
+        turn,
+        rawErrorMessage,
+        errorMetadata,
+      );
+      const resolvedError = resolved.resolvedError;
+      const errorMessage = resolvedError.message;
+      const errorDetail = this.buildTurnErrorDetail(
+        sessionId,
+        turn,
+        resolved.detailRawErrorMessage,
+        errorMessage,
+        errorMetadata,
+      );
+      const erroredSessionKey = turn.sessionKey;
+      this.store.updateSession(sessionId, { status: 'error' });
+      const errorMsg = this.store.addMessage(sessionId, {
+        type: 'system',
+        content: errorMessage,
+        metadata: buildRuntimeErrorMetadata({
+          ...resolvedError,
+          ...(errorDetail ? { errorDetail } : {}),
+        }),
+      });
+      this.emit('message', sessionId, errorMsg);
+      this.emit('error', sessionId, errorMessage);
+      this.cleanupSessionTurn(sessionId);
+      this.rejectTurn(sessionId, new Error(errorMessage));
+      // Reconcile even on error so the UI shows messages already delivered.
+      void this.syncSessionHistoryFromGateway(sessionId, erroredSessionKey);
+      return;
+    }
+
+    // Reconcile local messages with authoritative gateway history.
+    // Managed sessions keep local tool messages as the source of truth, but the
+    // final assistant text should still be corrected from chat.history because
+    // streaming merge heuristics can lose repeated boundary characters.
+    if (isManagedSessionKey(turn.sessionKey)) {
+      await this.syncFinalAssistantWithHistory(sessionId, turn);
+    } else {
+      // Awaited so that IM handlers reading from the store see reconciled data.
+      await this.syncSessionHistoryFromGateway(sessionId, turn.sessionKey);
+    }
+
+    const reconciledPlanText = turn.currentAssistantSegmentText.trim()
+      || turn.currentText.trim()
+      || rawFinalText;
+    if (await this.retryIncompletePlanModeResponse(sessionId, turn, reconciledPlanText)) {
+      return;
+    }
+    if (
+      turn.planMode
+      && turn.planModeRecoveryAttempted
+      && !isPlanModeResponseComplete(reconciledPlanText)
+    ) {
+      this.waitForRecoverableOpenClawRetry(sessionId, turn, payload.runId ?? turn.runId, {
+        reason: 'plan mode recovery returned an incomplete final response',
+        graceMs: OpenClawRuntimeAdapter.PLAN_MODE_RECOVERY_FOLLOWUP_GRACE_MS,
+        pendingThinkingOnlyHint: !reconciledPlanText.trim(),
+        pendingVisibleFinalContinuation: Boolean(reconciledPlanText.trim()),
+      });
+      console.warn(
+        `[OpenClawRuntime] kept plan mode recovery open for an automatic continuation in session ${sessionId}.`,
+      );
+      return;
+    }
+
+    // Finalize thinking message at end of turn
+    this.thinkingController.finalize(sessionId, turn);
+
+    // Detect thinking-only response: the last API call returned no visible text
+    // (only a thinking block), causing the run to complete silently without output.
+    // This happens with qwen3.5-plus under very large context (~380K tokens).
+    // Signal: turn.currentText is empty AND there was at least one tool call in THIS turn.
+    // Scoped to the current turn to avoid false positives when previous turns had tool calls
+    // but the current turn returned empty (e.g. session busy, network error).
+    const sessionAfterReconcile = this.store.getSession(sessionId);
+    if (sessionAfterReconcile) {
+      const hadToolCall = this.hasTurnToolWork(sessionId, turn);
+      const lastApiResponseHadNoText = !turn.currentText.trim();
+      console.debug('[OpenClawRuntime] run end diagnostics, sessionId:', sessionId,
+        'turn.currentText:', JSON.stringify(turn.currentText?.slice(0, 100)),
+        'turn.committedAssistantText:', JSON.stringify(turn.committedAssistantText?.slice(0, 100)),
+        'hadToolCall:', hadToolCall,
+        'lastApiResponseHadNoText:', lastApiResponseHadNoText);
+      if (hadToolCall && lastApiResponseHadNoText) {
+        this.waitForRecoverableOpenClawRetry(sessionId, turn, payload.runId ?? turn.runId, {
+          reason: 'thinking-only tool final',
+          graceMs: OpenClawRuntimeAdapter.SILENT_MAINTENANCE_FOLLOWUP_GRACE_MS,
+          pendingThinkingOnlyHint: true,
+        });
+        console.debug(`[OpenClawRuntime] delayed empty tool final while waiting for a recoverable follow-up in session ${sessionId}.`);
+        return;
+      }
+    }
+
+    // Sync usage metadata to the latest assistant message. Reconciliation can replace
+    // message IDs even for managed sessions, so resolve against the current store.
+    if (turn.sessionKey) {
+      const targetMessageId = this.resolveAssistantMessageIdForUsage(sessionId, turn.assistantMessageId);
+      if (targetMessageId) {
+        // Extract usage/model directly from the chat.final payload to avoid race condition
+        // (chat.history may not yet have usage for the just-completed message).
+        const finalUsageRecord = messageRecord && isRecord(messageRecord.usage)
+          ? messageRecord.usage as Record<string, unknown> : null;
+        const finalModel = messageRecord && typeof messageRecord.model === 'string'
+          ? messageRecord.model : undefined;
+        const finalInputTokens = finalUsageRecord
+          ? (typeof finalUsageRecord.input === 'number' ? finalUsageRecord.input
+            : typeof finalUsageRecord.inputTokens === 'number' ? finalUsageRecord.inputTokens
+            : undefined)
+          : undefined;
+        const finalOutputTokens = finalUsageRecord
+          ? (typeof finalUsageRecord.output === 'number' ? finalUsageRecord.output
+            : typeof finalUsageRecord.outputTokens === 'number' ? finalUsageRecord.outputTokens
+            : undefined)
+          : undefined;
+        const finalTotalTokens = finalUsageRecord && typeof finalUsageRecord.totalTokens === 'number'
+          ? finalUsageRecord.totalTokens : undefined;
+        const finalCacheReadTokens = finalUsageRecord
+          ? (typeof finalUsageRecord.cacheRead === 'number' ? finalUsageRecord.cacheRead
+            : typeof finalUsageRecord.cacheReadTokens === 'number' ? finalUsageRecord.cacheReadTokens
+            : undefined)
+          : undefined;
+
+        if (finalInputTokens != null || finalOutputTokens != null || finalModel) {
+          void this.applyUsageMetadataFromFinal(
+            sessionId, turn.sessionKey, targetMessageId,
+            finalInputTokens, finalOutputTokens, finalModel,
+            finalTotalTokens, finalCacheReadTokens,
+          );
+        } else {
+          // Fallback: fetch from chat.history after a delay to give gateway time
+          // to commit usage data for the just-completed message.
+          const sk = turn.sessionKey;
+          const mid = targetMessageId;
+          setTimeout(() => {
+            void this.syncUsageMetadata(sessionId, sk, mid);
+          }, 2000);
+        }
+      }
+      void this.logPromptMetrics(turn.sessionKey, payload.runId ?? turn.runId);
+    }
+
+    const visibleFinalTextForDecision = turn.currentText.trim() ? turn.currentText : finalText;
+    const visibleFinalContinuation = this.shouldWaitForVisibleFinalContinuation(
+      sessionId,
+      turn,
+      visibleFinalTextForDecision,
+    );
+    if (visibleFinalContinuation.wait) {
+      this.waitForRecoverableOpenClawRetry(sessionId, turn, payload.runId ?? turn.runId, {
+        reason: visibleFinalContinuation.reason,
+        graceMs: visibleFinalContinuation.graceMs,
+        pendingVisibleFinalContinuation: true,
+      });
+      console.debug(
+        '[OpenClawRuntime] delayed visible tool final while waiting for a recoverable continuation.',
+        `sessionId=${sessionId}`,
+        `runId=${payload.runId ?? turn.runId}`,
+        `reason=${visibleFinalContinuation.reason}`,
+        `toolResultChars=${visibleFinalContinuation.toolResultChars}`,
+        `visibleTextLen=${visibleFinalTextForDecision.trim().length}`,
+      );
+      return;
+    }
+
+    this.deferChatFinalCompletion(sessionId, turn, payload.runId ?? turn.runId);
+  }
+
+  private async retryIncompletePlanModeResponse(
+    sessionId: string,
+    turn: ActiveTurn,
+    rawFinalText: string,
+  ): Promise<boolean> {
+    if (!turn.planMode || turn.planModeRecoveryAttempted || isPlanModeResponseComplete(rawFinalText)) {
+      return false;
+    }
+
+    turn.planModeRecoveryAttempted = true;
+    const recoveryRunId = randomUUID();
+    const previousRunId = turn.runId;
+    const previousState = {
+      currentText: turn.currentText,
+      currentAssistantSegmentText: turn.currentAssistantSegmentText,
+      currentContentText: turn.currentContentText,
+      currentContentBlocks: [...turn.currentContentBlocks],
+      sawNonTextContentBlocks: turn.sawNonTextContentBlocks,
+      textStreamMode: turn.textStreamMode,
+      agentAssistantTextLength: turn.agentAssistantTextLength,
+      hasSeenAgentAssistantStream: turn.hasSeenAgentAssistantStream,
+      currentThinkingText: turn.thinking.currentText,
+    };
+    const recoveryPrompt = [
+      '[Plan Mode recovery instruction]',
+      'Your previous visible response was incomplete and ended after a short preface.',
+      'Do not call any tools and do not repeat environment exploration.',
+      'Output the complete plan now in the same language as the original user request.',
+      'Wrap it in <proposed_plan> and </proposed_plan>.',
+      'Include Summary, Implementation Approach, Key Changes, Validation, and Assumptions or Questions.',
+      'Use at least 8 concrete bullets or short paragraphs; do not output introductory text outside the tags.',
+    ].join('\n');
+    const session = this.store.getSession(sessionId);
+    const runCwd = session?.cwd?.trim() ? path.resolve(session.cwd.trim()) : undefined;
+    const chatSendParams = {
+      sessionKey: turn.sessionKey,
+      message: recoveryPrompt,
+      deliver: false,
+      idempotencyKey: recoveryRunId,
+      toolsAllow: [] as string[],
+      ...(!this.usesOpenClaw831ConfigSchema() && runCwd ? { cwd: runCwd } : {}),
+    };
+
+    turn.runId = recoveryRunId;
+    turn.currentText = '';
+    turn.currentAssistantSegmentText = '';
+    turn.currentContentText = '';
+    turn.currentContentBlocks = [];
+    turn.sawNonTextContentBlocks = false;
+    turn.textStreamMode = 'unknown';
+    turn.agentAssistantTextLength = 0;
+    turn.hasSeenAgentAssistantStream = false;
+    turn.chatDeltaOverwriteSkipLogged = false;
+    turn.thinking.currentText = '';
+    turn.pendingRecoverableFollowup = true;
+    turn.pendingOpenClawRetry = true;
+    this.bindRunIdToTurn(sessionId, recoveryRunId);
+    // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
+    if (!this.isPrewarmTurnActive(turn)) {
+      this.store.updateSession(sessionId, { status: 'running' });
+      this.emitSessionStatus(sessionId, 'running');
+    }
+    console.warn(
+      `[OpenClawRuntime] requested one plan mode recovery for incomplete output in session ${sessionId}.`,
+    );
+
+    try {
+      assertOpenClawChatSendPayloadWithinLimit(sessionId, chatSendParams);
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      if (this.activeTurns.get(sessionId) !== turn || turn.stopRequested) {
+        return true;
+      }
+      const sendResult = await this.requireGatewayClient().request<Record<string, unknown>>(
+        'chat.send',
+        chatSendParams,
+        { timeoutMs: 90_000 },
+      );
+      const returnedRunId = typeof sendResult?.runId === 'string' ? sendResult.runId.trim() : '';
+      if (returnedRunId) this.bindRunIdToTurn(sessionId, returnedRunId);
+      return true;
+    } catch (error) {
+      this.sessionIdByRunId.delete(recoveryRunId);
+      turn.knownRunIds.delete(recoveryRunId);
+      turn.runId = previousRunId;
+      turn.currentText = previousState.currentText;
+      turn.currentAssistantSegmentText = previousState.currentAssistantSegmentText;
+      turn.currentContentText = previousState.currentContentText;
+      turn.currentContentBlocks = previousState.currentContentBlocks;
+      turn.sawNonTextContentBlocks = previousState.sawNonTextContentBlocks;
+      turn.textStreamMode = previousState.textStreamMode;
+      turn.agentAssistantTextLength = previousState.agentAssistantTextLength;
+      turn.hasSeenAgentAssistantStream = previousState.hasSeenAgentAssistantStream;
+      turn.thinking.currentText = previousState.currentThinkingText;
+      this.clearContextMaintenanceState(sessionId, turn, 'plan mode recovery request failed');
+      console.warn(
+        `[OpenClawRuntime] plan mode recovery request failed for session ${sessionId}; using the original response.`,
+        error,
+      );
+      return false;
+    }
+  }
+
+  private postponeChatFinalCompletion(sessionId: string, turn: ActiveTurn, reason: string): void {
+    if (!turn.finalCompletionTimer) return;
+    const runId = turn.finalCompletionRunId ?? turn.runId;
+    const isSilentMaintenanceWait = turn.finalCompletionFlushOnLifecycleEnd === false;
+    clearTimeout(turn.finalCompletionTimer);
+    turn.finalCompletionTimer = undefined;
+    turn.finalCompletionRunId = undefined;
+    turn.finalCompletionFlushOnLifecycleEnd = undefined;
+    turn.finalCompletionAllowLateContinuation = undefined;
+    // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
+    if (!this.isPrewarmTurnActive(turn)) {
+      this.store.updateSession(sessionId, { status: 'running' });
+      this.emitSessionStatus(sessionId, 'running');
+    }
+    if (isSilentMaintenanceWait) {
+      this.clearContextMaintenanceState(sessionId, turn, reason);
+      console.debug(`[OpenClawRuntime] canceled silent maintenance completion because ${reason}.`);
+      return;
+    }
+    this.clearContextMaintenanceState(sessionId, turn, reason);
+    this.deferChatFinalCompletion(sessionId, turn, runId);
+    console.debug(`[OpenClawRuntime] postponed deferred chat.final completion because ${reason}.`);
+  }
+
+  private cancelChatFinalCompletion(sessionId: string, turn: ActiveTurn, reason: string): void {
+    if (!turn.finalCompletionTimer) return;
+    clearTimeout(turn.finalCompletionTimer);
+    turn.finalCompletionTimer = undefined;
+    turn.finalCompletionRunId = undefined;
+    turn.finalCompletionFlushOnLifecycleEnd = undefined;
+    turn.finalCompletionAllowLateContinuation = undefined;
+    // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
+    if (!this.isPrewarmTurnActive(turn)) {
+      this.store.updateSession(sessionId, { status: 'running' });
+      this.emitSessionStatus(sessionId, 'running');
+    }
+    this.clearContextMaintenanceState(sessionId, turn, reason);
+    console.debug(`[OpenClawRuntime] canceled deferred chat.final completion because ${reason}.`);
+  }
+
+  private deferChatFinalCompletion(
+    sessionId: string,
+    turn: ActiveTurn,
+    runId: string,
+    options: { graceMs?: number; flushOnLifecycleEnd?: boolean; allowLateContinuation?: boolean } = {},
+  ): void {
+    if (turn.finalCompletionTimer) {
+      clearTimeout(turn.finalCompletionTimer);
+    }
+    const graceMs = options.graceMs ?? OpenClawRuntimeAdapter.CHAT_FINAL_COMPLETION_GRACE_MS;
+    const turnToken = turn.turnToken;
+    turn.finalCompletionRunId = runId;
+    turn.finalCompletionFlushOnLifecycleEnd = options.flushOnLifecycleEnd;
+    turn.finalCompletionAllowLateContinuation = options.allowLateContinuation;
+    turn.finalCompletionTimer = setTimeout(() => {
+      const currentTurn = this.activeTurns.get(sessionId);
+      if (!currentTurn || currentTurn.turnToken !== turnToken) return;
+      void this.completeDeferredChatFinalNow(sessionId, currentTurn, runId);
+    }, graceMs);
+    console.debug('[OpenClawRuntime] deferred chat.final completion to allow retry or compaction follow-up.');
+  }
+
+  private async completeDeferredChatFinalNow(sessionId: string, turn: ActiveTurn, runId: string): Promise<void> {
+    if (turn.finalCompletionTimer) {
+      clearTimeout(turn.finalCompletionTimer);
+      turn.finalCompletionTimer = undefined;
+    }
+    const currentPlanText = turn.currentAssistantSegmentText.trim() || turn.currentText.trim();
+    if (turn.planMode && !isPlanModeResponseComplete(currentPlanText)) {
+      await this.syncFinalAssistantWithHistory(sessionId, turn);
+      if (this.activeTurns.get(sessionId) !== turn) {
+        return;
+      }
+      console.debug(
+        `[OpenClawRuntime] synchronized plan mode recovery from history before completing session ${sessionId}.`,
+      );
+    }
+    if (turn.pendingThinkingOnlyHint && !turn.currentText.trim()) {
+      await this.syncFinalAssistantWithHistory(sessionId, turn);
+      if (this.activeTurns.get(sessionId) !== turn) {
+        return;
+      }
+      if (!turn.currentText.trim()) {
+        const hintMessage = this.store.addMessage(sessionId, {
+          type: 'system',
+          content: t('taskThinkingOnly'),
+        });
+        this.emit('message', sessionId, hintMessage);
+        console.warn(`[OpenClawRuntime] thinking-only response detected after waiting for follow-up in session ${sessionId}.`);
+      }
+    }
+    if (
+      !turn.planMode
+      && !turn.currentText.trim()
+      && !turn.currentAssistantSegmentText.trim()
+      && !this.hasTurnToolWork(sessionId, turn)
+      && !turn.hasContextMaintenanceTool
+      && !turn.hasContextCompactionEvent
+      && !turn.pendingRecoverableFollowup
+      && !turn.pendingOpenClawRetry
+    ) {
+      // The gateway can commit chat.history shortly after chat.final. Recheck
+      // once at the end of the grace window before starting a fresh run.
+      await this.syncFinalAssistantWithHistory(sessionId, turn, { requireActiveTurn: true });
+      if (this.activeTurns.get(sessionId) !== turn || turn.stopRequested) return;
+
+      const recoveredText = turn.currentAssistantSegmentText.trim() || turn.currentText.trim();
+      if (
+        !recoveredText
+        && !this.hasTurnToolWork(sessionId, turn)
+        && !turn.hasContextMaintenanceTool
+        && !turn.hasContextCompactionEvent
+        && !turn.pendingRecoverableFollowup
+        && !turn.pendingOpenClawRetry
+      ) {
+        // 2026-10-14 统一自愈入口 3/4：终态无可见内容也算「这一轮没拿到结果」，
+        // 走同一条重试预算（空响应按 D5 直接换模型）。**无感是硬要求** —— 只有
+        // 预算用尽才落到 failPureEmptyResponse 那条诚实终态。
+        if (this.maybeAutoRetryTurn(sessionId, turn, { emptyResponse: true })) return;
+        this.failPureEmptyResponse(sessionId, turn);
+        return;
+      }
+    }
+    if (turn.finalCompletionAllowLateContinuation) {
+      turn.allowRecentlyClosedRunRetryReopenOnCleanup = true;
+    }
+    turn.finalCompletionRunId = undefined;
+    turn.finalCompletionFlushOnLifecycleEnd = undefined;
+    turn.finalCompletionAllowLateContinuation = undefined;
+    this.clearContextMaintenanceState(sessionId, turn, 'deferred completion finished');
+    // 同上：预热 ping 轮不改会话状态、不推完成事件。
+    if (!turn.isPrewarmTurn) {
+      this.store.updateSession(sessionId, { status: 'completed' });
+      this.emit('complete', sessionId, runId);
+    }
+    this.cleanupSessionTurn(sessionId);
+    this.resolveTurn(sessionId);
+  }
+
+  /**
+   * 终态空响应的**诚实收尾** —— 只在重试预算用尽（或形态不可自愈）时才走到这里，
+   * 由 maybeAutoRetryTurn（入口 3/4）负责把关。
+   *
+   * 2026-10-14 之前这里还有一层「同模型重试 1 次」（retryPureEmptyResponse +
+   * EMPTY_RESPONSE_RETRY_LIMIT），已并入统一预算：空响应现在直接换模型（D5），
+   * 预算耗尽再落这条终态。**落 error 是唯一一次让用户看见**。
+   */
+  private failPureEmptyResponse(sessionId: string, turn: ActiveTurn): void {
+    const emptyResponseMessage = t('taskEmptyModelResponse');
+    console.warn(
+      '[OpenClawRuntime] terminal model response remained empty and cannot be retried.',
+      `sessionId=${sessionId}`,
+      `runId=${turn.runId}`,
+      `retryAttempt=${turn.turnRetrySameModelAttempts ?? 0}`,
+    );
+    this.store.updateSession(sessionId, { status: 'error' });
+    const errorMessage = this.store.addMessage(sessionId, {
+      type: 'system',
+      content: emptyResponseMessage,
+      metadata: {
+        error: emptyResponseMessage,
+        reason: 'empty_model_response',
+        retryAttempt: turn.turnRetrySameModelAttempts ?? 0,
+      },
+    });
+    this.emit('message', sessionId, errorMessage);
+    this.emit('error', sessionId, emptyResponseMessage);
+    this.cleanupSessionTurn(sessionId);
+    this.rejectTurn(sessionId, new Error(emptyResponseMessage));
+  }
+
+  private async recoverPlanModeAfterSafetyAbort(sessionId: string, turn: ActiveTurn): Promise<void> {
+    if (this.activeTurns.get(sessionId) !== turn || turn.stopRequested) return;
+
+    if (turn.planModeSafetyRecoveryTimer) {
+      clearTimeout(turn.planModeSafetyRecoveryTimer);
+      turn.planModeSafetyRecoveryTimer = undefined;
+    }
+    turn.planModeSafetyRecoveryPending = false;
+    turn.planModeSafetyRecoveryAbortedRunId = undefined;
+    const recoveryRunId = randomUUID();
+    const session = this.store.getSession(sessionId);
+    const runCwd = session?.cwd?.trim() ? path.resolve(session.cwd.trim()) : undefined;
+    const chatSendParams = {
+      sessionKey: turn.sessionKey,
+      message: [
+        '[Plan Mode safety recovery instruction]',
+        'A mutating tool call was blocked and the previous run was stopped.',
+        'Do not call any tools. Use only the read-only context already gathered in this conversation.',
+        'Output the complete plan now in the same language as the original user request.',
+        'Wrap it in <proposed_plan> and </proposed_plan>.',
+        'Include Summary, Implementation Approach, Key Changes, Validation, and Assumptions or Questions.',
+        'Use at least 8 concrete bullets or short paragraphs; do not output introductory text outside the tags.',
+      ].join('\n'),
+      deliver: false,
+      idempotencyKey: recoveryRunId,
+      toolsAllow: [] as string[],
+      ...(!this.usesOpenClaw831ConfigSchema() && runCwd ? { cwd: runCwd } : {}),
+    };
+
+    turn.runId = recoveryRunId;
+    turn.currentText = '';
+    turn.currentAssistantSegmentText = '';
+    turn.currentContentText = '';
+    turn.currentContentBlocks = [];
+    turn.sawNonTextContentBlocks = false;
+    turn.textStreamMode = 'unknown';
+    turn.agentAssistantTextLength = 0;
+    turn.hasSeenAgentAssistantStream = false;
+    turn.chatDeltaOverwriteSkipLogged = false;
+    turn.thinking.currentText = '';
+    turn.pendingRecoverableFollowup = true;
+    turn.pendingOpenClawRetry = true;
+    this.bindRunIdToTurn(sessionId, recoveryRunId);
+    // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
+    if (!this.isPrewarmTurnActive(turn)) {
+      this.store.updateSession(sessionId, { status: 'running' });
+      this.emitSessionStatus(sessionId, 'running');
+    }
+
+    try {
+      assertOpenClawChatSendPayloadWithinLimit(sessionId, chatSendParams);
+      const sendResult = await this.requireGatewayClient().request<Record<string, unknown>>(
+        'chat.send',
+        chatSendParams,
+        { timeoutMs: 90_000 },
+      );
+      const returnedRunId = typeof sendResult?.runId === 'string' ? sendResult.runId.trim() : '';
+      if (returnedRunId) this.bindRunIdToTurn(sessionId, returnedRunId);
+      console.warn(
+        `[OpenClawRuntime] resumed plan generation without tools after a safety abort in session ${sessionId}.`,
+      );
+    } catch (error) {
+      this.sessionIdByRunId.delete(recoveryRunId);
+      turn.knownRunIds.delete(recoveryRunId);
+      console.error(
+        `[OpenClawRuntime] failed to resume plan generation after a safety abort in session ${sessionId}:`,
+        error,
+      );
+      // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
+      if (!this.isPrewarmTurnActive(turn)) {
+        this.store.updateSession(sessionId, { status: 'idle' });
+        this.emit('complete', sessionId, recoveryRunId);
+      }
+      this.cleanupSessionTurn(sessionId);
+      this.resolveTurn(sessionId);
+    }
+  }
+
+  private schedulePlanModeSafetyRecovery(
+    sessionId: string,
+    turn: ActiveTurn,
+    delayMs: number,
+    reason: string,
+  ): void {
+    if (this.activeTurns.get(sessionId) !== turn || !turn.planModeSafetyRecoveryPending) return;
+    if (turn.planModeSafetyRecoveryTimer) {
+      clearTimeout(turn.planModeSafetyRecoveryTimer);
+    }
+    const turnToken = turn.turnToken;
+    turn.planModeSafetyRecoveryTimer = setTimeout(() => {
+      const currentTurn = this.activeTurns.get(sessionId);
+      if (!currentTurn || currentTurn.turnToken !== turnToken || !currentTurn.planModeSafetyRecoveryPending) return;
+      currentTurn.planModeSafetyRecoveryTimer = undefined;
+      void this.recoverPlanModeAfterSafetyAbort(sessionId, currentTurn);
+    }, delayMs);
+    console.debug(
+      `[OpenClawRuntime] scheduled plan mode safety recovery after ${delayMs}ms because ${reason} for session ${sessionId}.`,
+    );
+  }
+
+  private handleChatAborted(sessionId: string, turn: ActiveTurn): void {
+    if (turn.planMode && turn.planModeSafetyRecoveryPending) {
+      console.warn(
+        `[OpenClawRuntime] received the expected safety abort for plan mode session ${sessionId}.`,
+      );
+      this.schedulePlanModeSafetyRecovery(
+        sessionId,
+        turn,
+        OpenClawRuntimeAdapter.PLAN_MODE_SAFETY_RECOVERY_AFTER_ABORT_FALLBACK_MS,
+        'waiting for aborted run lifecycle end',
+      );
+      return;
+    }
+    const elapsedSec = ((Date.now() - turn.startedAtMs) / 1000).toFixed(1);
+    // 预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）：ping 被 abort
+    // 时既不能把会话标 idle，更不能冒出一条「任务超时」提示 —— 用户根本没发过
+    // 东西，却在另一条对话里看到一句超时说明，比冒个绿点更吓人。
+    if (!this.isPrewarmTurnActive(turn)) {
+      this.store.updateSession(sessionId, { status: 'idle' });
+    }
+    if (!this.isPrewarmTurnActive(turn) && !turn.stopRequested && !this.manuallyStoppedSessions.has(sessionId)) {
+      // The run was aborted without user request — most likely a timeout.
+      // Add a visible hint so the user knows the task was interrupted.
+      console.warn(
+        `[AbortDiag] showing timeout hint to user`,
+        `sessionId=${sessionId}`,
+        `runId=${turn.runId}`,
+        `elapsed=${elapsedSec}s`,
+        `turnToken=${turn.turnToken}`,
+      );
+      const hintMessage = this.store.addMessage(sessionId, {
+        type: 'assistant',
+        content: t('taskTimedOut'),
+        metadata: { isTimeout: true },
+      });
+      this.emit('message', sessionId, hintMessage);
+      this.emit('complete', sessionId, turn.runId);
+    }
+    const abortedSessionKey = turn.sessionKey;
+    this.cleanupSessionTurn(sessionId);
+    this.resolveTurn(sessionId);
+    // ping 轮同样不回灌 history（见上面那条注释）。
+    if (!this.isPrewarmTurnActive(turn)) {
+      void this.syncSessionHistoryFromGateway(sessionId, abortedSessionKey);
+    }
+  }
+
+  /**
+   * Fetch the last assistant message from chat.history to extract usage metadata
+   * (inputTokens, outputTokens, contextPercent, model) and update the local message.
+   */
+  private async syncUsageMetadata(
+    sessionId: string,
+    sessionKey: string,
+    assistantMessageId: string,
+  ): Promise<void> {
+    const client = this.gatewayClient;
+    if (!client) return;
+
+    try {
+      const history = await client.request<{ messages?: unknown[] }>('chat.history', {
+        sessionKey,
+        limit: 10,
+      }, { timeoutMs: 8_000 });
+
+      if (!Array.isArray(history?.messages) || history.messages.length === 0) return;
+
+      // Find the LAST assistant message (must be the most recent one).
+      // Only use its usage if present — never fall back to an earlier message's usage,
+      // which would cause metadata to appear on the wrong message.
+      let usageMsg: Record<string, unknown> | null = null;
+      for (let i = history.messages.length - 1; i >= 0; i--) {
+        const msg = history.messages[i];
+        if (isRecord(msg) && msg.role === 'assistant') {
+          const text = extractGatewayMessageText(msg).trim();
+          if (!text || shouldSuppressHeartbeatText('assistant', text)) {
+            return;
+          }
+          if (isRecord(msg.usage)) {
+            usageMsg = msg as Record<string, unknown>;
+          }
+          break;
+        }
+      }
+      if (!usageMsg) return;
+
+      const usage = usageMsg.usage as Record<string, unknown>;
+      const inputTokens = (typeof usage.input === 'number' ? usage.input : undefined)
+        ?? (typeof usage.inputTokens === 'number' ? usage.inputTokens : undefined);
+      const outputTokens = (typeof usage.output === 'number' ? usage.output : undefined)
+        ?? (typeof usage.outputTokens === 'number' ? usage.outputTokens : undefined);
+      const cacheReadTokens = (typeof usage.cacheRead === 'number' ? usage.cacheRead : undefined)
+        ?? (typeof usage.cacheReadTokens === 'number' ? usage.cacheReadTokens : undefined)
+        ?? (typeof (usage as any).cache_read_input_tokens === 'number' ? (usage as any).cache_read_input_tokens : undefined);
+      const model = typeof usageMsg.model === 'string' ? usageMsg.model : undefined;
+
+      // Compute contextPercent: input / contextTokens (matches OpenClaw web UI)
+      // Primary source: sessions.list contextTokens (authoritative, matches gateway resolution)
+      // Fallback: local models.json contextWindow cache
+      let contextPercent: number | undefined;
+      if (typeof inputTokens === 'number' && inputTokens > 0) {
+        let contextTokens = this.sessionContextTokensCache.get(sessionKey);
+        if (!contextTokens) {
+          contextTokens = await this.refreshSessionContextTokens(sessionKey);
+        }
+        if (!contextTokens) {
+          contextTokens = this.getContextWindowForModel(model ?? '');
+        }
+        if (contextTokens && contextTokens > 0) {
+          contextPercent = Math.min(Math.round((inputTokens / contextTokens) * 100), 100);
+        }
+      }
+
+      // Extract agent name from sessionKey
+      const agentName = extractAgentNameFromSessionKey(sessionKey);
+
+      if (inputTokens == null && outputTokens == null && !model) return;
+
+      const targetMessageId = this.resolveAssistantMessageIdForUsage(sessionId, assistantMessageId);
+      if (!targetMessageId) return;
+
+      // updateMessage replaces metadata wholesale, so this event has to carry
+      // the model label itself or it wipes the one chat.final persisted
+      // (2026-09-15). When the engine reports no model, fall back to the label
+      // already on the message rather than dropping it.
+      //
+      // The reported model wins on purpose (2026-09-20): complexity routing can
+      // swap the session onto a stronger model before the turn runs, so the meta
+      // row must show the model that actually produced the answer, not the one
+      // the user picked in the composer. Both writers therefore converge on
+      // "actual model first, selected model as fallback" regardless of which
+      // event lands first.
+      const existingModel = this.store.getMessageMetadata?.(sessionId, targetMessageId)?.model;
+      const resolvedModel = model ?? (typeof existingModel === 'string' ? existingModel : undefined);
+
+      const usageMetadata: Record<string, unknown> = {
+        isStreaming: false,
+        isFinal: true,
+        ...(inputTokens != null || outputTokens != null || cacheReadTokens != null ? {
+          usage: {
+            ...(inputTokens != null && { inputTokens }),
+            ...(outputTokens != null && { outputTokens }),
+            ...(cacheReadTokens != null && { cacheReadTokens }),
+          },
+        } : {}),
+        ...(contextPercent != null && { contextPercent }),
+        ...(resolvedModel && { model: resolvedModel }),
+        ...(agentName && { agentName }),
+      };
+
+      this.logAssistantModelLabel(
+        'usage-event',
+        sessionId,
+        targetMessageId,
+        typeof existingModel === 'string' ? existingModel : undefined,
+        resolvedModel,
+        `engineReported=${model ?? 'none'}`,
+      );
+      this.store.updateMessage(sessionId, targetMessageId, {
+        metadata: usageMetadata as CoworkMessageMetadata,
+      });
+
+      console.debug('[OpenClawRuntime] syncUsageMetadata success:', sessionId, resolvedModel ?? 'unknown-model', `in=${inputTokens ?? '-'} out=${outputTokens ?? '-'} ctx=${contextPercent ?? '-'}% cacheRead=${cacheReadTokens ?? '-'} agent=${agentName ?? '-'}`);
+
+      // Notify renderer to re-render the message with usage data
+      const session = this.store.getSession(sessionId);
+      if (session) {
+        const msg = session.messages.find(m => m.id === targetMessageId);
+        if (msg) {
+          this.emit('messageUpdate', sessionId, targetMessageId, msg.content, usageMetadata);
+        }
+      }
+    } catch (error) {
+      console.debug('[OpenClawRuntime] syncUsageMetadata failed:', error);
+    }
+  }
+
+  private async logPromptMetrics(
+    sessionKey: string,
+    runId: string,
+  ): Promise<void> {
+    let stateDir = '';
+    try {
+      stateDir = this.engineManager.getStateDir();
+    } catch {
+      return;
+    }
+    const agentId = extractAgentIdFromKey(sessionKey) ?? 'main';
+    if (!stateDir || !/^[a-zA-Z0-9_-]+$/.test(agentId)) return;
+
+    const legacySessionStorePath = path.join(
+      stateDir,
+      'agents',
+      agentId,
+      'sessions',
+      'sessions.json',
+    );
+
+    try {
+      let entry: Record<string, unknown> | null = null;
+      try {
+        const store = JSON.parse(
+          await fs.promises.readFile(legacySessionStorePath, 'utf8'),
+        ) as unknown;
+        if (isRecord(store) && isRecord(store[sessionKey])) {
+          entry = store[sessionKey];
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
+      }
+
+      if (!entry) {
+        const agentDbPath = path.join(
+          stateDir,
+          'agents',
+          agentId,
+          'agent',
+          'openclaw-agent.sqlite',
+        );
+        let db: Database.Database | null = null;
+        try {
+          db = new Database(agentDbPath, { readonly: true, fileMustExist: true });
+          const row = db.prepare(
+            'SELECT entry_json FROM session_nodes WHERE session_key = ? LIMIT 1',
+          ).get(sessionKey) as { entry_json?: unknown } | undefined;
+          if (typeof row?.entry_json === 'string') {
+            const parsed = JSON.parse(row.entry_json) as unknown;
+            if (isRecord(parsed)) entry = parsed;
+          }
+        } finally {
+          db?.close();
+        }
+      }
+
+      if (!entry) return;
+      const report = isRecord(entry.systemPromptReport) ? entry.systemPromptReport : null;
+      const systemPrompt = report && isRecord(report.systemPrompt) ? report.systemPrompt : null;
+      const skills = report && isRecord(report.skills) ? report.skills : null;
+      const tools = report && isRecord(report.tools) ? report.tools : null;
+      const currentTurn = report && isRecord(report.currentTurn) ? report.currentTurn : null;
+      const contextBudget = isRecord(entry.contextBudgetStatus) ? entry.contextBudgetStatus : null;
+
+      const systemPromptChars = systemPrompt?.chars;
+      const projectContextChars = systemPrompt?.projectContextChars;
+      const skillsPromptChars = skills?.promptChars;
+      const toolsSchemaChars = tools?.schemaChars;
+      const promptChars = currentTurn?.promptChars;
+      const estimatedPromptTokens = contextBudget?.estimatedPromptTokens;
+      if (
+        ![systemPromptChars, projectContextChars, skillsPromptChars, toolsSchemaChars, promptChars]
+          .some(value => typeof value === 'number')
+        && typeof estimatedPromptTokens !== 'number'
+      ) {
+        return;
+      }
+
+      console.log('[PromptMetrics]', {
+        sessionKey,
+        runId,
+        systemPromptChars: typeof systemPromptChars === 'number' ? systemPromptChars : null,
+        projectContextChars: typeof projectContextChars === 'number' ? projectContextChars : null,
+        'skills.promptChars': typeof skillsPromptChars === 'number' ? skillsPromptChars : null,
+        'tools.schemaChars': typeof toolsSchemaChars === 'number' ? toolsSchemaChars : null,
+        promptChars: typeof promptChars === 'number' ? promptChars : null,
+        estimatedPromptTokens:
+          typeof estimatedPromptTokens === 'number' ? estimatedPromptTokens : null,
+        promptCharsScope: 'current-turn',
+        estimatedPromptTokensSource: 'openclaw-pre-prompt-estimate',
+      });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        console.debug('[PromptMetrics] unable to read OpenClaw session metrics:', error);
+      }
+    }
+  }
+
+  private async applyUsageMetadataFromFinal(
+    sessionId: string,
+    sessionKey: string,
+    assistantMessageId: string,
+    inputTokens: number | undefined,
+    outputTokens: number | undefined,
+    model: string | undefined,
+    totalTokens?: number | undefined,
+    cacheReadTokens?: number | undefined,
+  ): Promise<void> {
+    let contextPercent: number | undefined;
+    if (typeof inputTokens === 'number' && inputTokens > 0) {
+      let contextTokens = this.sessionContextTokensCache.get(sessionKey);
+      if (!contextTokens) {
+        contextTokens = await this.refreshSessionContextTokens(sessionKey);
+      }
+      if (!contextTokens) {
+        contextTokens = this.getContextWindowForModel(model ?? '');
+      }
+      if (contextTokens && contextTokens > 0) {
+        contextPercent = Math.min(Math.round((inputTokens / contextTokens) * 100), 100);
+      }
+    }
+
+    const agentName = extractAgentNameFromSessionKey(sessionKey);
+
+    const targetMessageId = this.resolveAssistantMessageIdForUsage(sessionId, assistantMessageId);
+    if (!targetMessageId) return;
+
+    // The reported model wins, but a payload that omits it must not erase the
+    // label already on the message: this write replaces metadata wholesale.
+    const existingModel = this.store.getMessageMetadata?.(sessionId, targetMessageId)?.model;
+    const resolvedModel = model ?? (typeof existingModel === 'string' ? existingModel : undefined);
+
+    const usageMetadata: Record<string, unknown> = {
+      isStreaming: false,
+      isFinal: true,
+      ...(inputTokens != null || outputTokens != null || cacheReadTokens != null ? {
+        usage: {
+          ...(inputTokens != null && { inputTokens }),
+          ...(outputTokens != null && { outputTokens }),
+          ...(cacheReadTokens != null && { cacheReadTokens }),
+        },
+      } : {}),
+      ...(contextPercent != null && { contextPercent }),
+      ...(resolvedModel && { model: resolvedModel }),
+      ...(agentName && { agentName }),
+    };
+
+    this.logAssistantModelLabel(
+      'usage-from-final',
+      sessionId,
+      targetMessageId,
+      typeof existingModel === 'string' ? existingModel : undefined,
+      resolvedModel,
+      `payloadModel=${model ?? 'none'}`,
+    );
+    this.store.updateMessage(sessionId, targetMessageId, {
+      metadata: usageMetadata as CoworkMessageMetadata,
+    });
+
+    console.debug('[OpenClawRuntime] applyUsageMetadataFromFinal:', sessionId, model ?? 'unknown-model', `in=${inputTokens ?? '-'} out=${outputTokens ?? '-'} ctx=${contextPercent ?? '-'}% cacheRead=${cacheReadTokens ?? '-'} agent=${agentName ?? '-'}`);
+
+    const session = this.store.getSession(sessionId);
+    if (session) {
+      const msg = session.messages.find(m => m.id === targetMessageId);
+      if (msg) {
+        this.emit('messageUpdate', sessionId, targetMessageId, msg.content, usageMetadata);
+      }
+    }
+  }
+
+  /**
+   * OpenClaw's reply resolver can flush an earlier tool-failure notice as a late
+   * `state=error` chat event after the run already finished successfully — the
+   * successful chat.final is persisted and only its deferred completion is
+   * pending. Surfacing that stale notice would flip a successful turn into a
+   * session error, so complete the deferred final instead.
+   *
+   * Exception: OpenClaw's surface_error failover (e.g. LLM idle timeout after a
+   * partial reply) ends the lifecycle with isError=false and delivers the real
+   * failure through this same late chat-error path, so it never reaches
+   * terminatedRunIds. Those provider-runtime failures must surface — swallowing
+   * them makes a dead run look completed.
+   */
+  private completeDeferredFinalOnStaleChatError(
+    sessionId: string,
+    turn: ActiveTurn,
+    payload: ChatEventPayload,
+  ): boolean {
+    if (!turn.finalCompletionTimer) return false;
+    // Silent maintenance/retry waits intentionally outlive their run; a
+    // follow-up error there is a real outcome, not a stale flush.
+    if (turn.finalCompletionFlushOnLifecycleEnd === false) return false;
+    const errorRunId = typeof payload.runId === 'string' ? payload.runId.trim() : '';
+    if (errorRunId && !turn.knownRunIds.has(errorRunId)) return false;
+    for (const knownRunId of turn.knownRunIds) {
+      if (this.terminatedRunIds.has(knownRunId)) return false;
+    }
+    const staleErrorText = payload.errorMessage?.trim()
+      || extractGatewayMessageText(payload.message).trim();
+    if (this.isProviderRuntimeFailureChatError(payload, staleErrorText)) {
+      console.warn(
+        '[OpenClawRuntime] surfacing a provider runtime failure that arrived as a late chat error despite a pending deferred final.',
+        `Session ${sessionId}.`,
+        `Run ${errorRunId || turn.finalCompletionRunId || turn.runId}.`,
+        `Error ${staleErrorText.slice(0, 200) || 'unknown'}.`,
+      );
+      return false;
+    }
+    console.warn(
+      '[OpenClawRuntime] ignored a stale chat error after a successful final; completing the deferred final instead.',
+      `Session ${sessionId}.`,
+      `Run ${errorRunId || turn.finalCompletionRunId || turn.runId}.`,
+      `Error ${staleErrorText.slice(0, 200) || 'unknown'}.`,
+    );
+    void this.completeDeferredChatFinalNow(
+      sessionId,
+      turn,
+      turn.finalCompletionRunId ?? turn.runId,
+    );
+    return true;
+  }
+
+  /**
+   * True when a late chat error carries evidence of a real provider/LLM runtime
+   * failure rather than a stale tool-failure notice. The lifecycle-error
+   * forwarding path attaches structured observation fields; the webchat reply
+   * path (broadcastChatError) sends text only, so also match the model-timeout
+   * wording OpenClaw uses for surfaced LLM failures. Tool-failure notices carry
+   * neither: broader text classes such as network errors ("request timed out")
+   * overlap with tool error output and must stay swallowed here.
+   */
+  private isProviderRuntimeFailureChatError(payload: ChatEventPayload, errorText: string): boolean {
+    const metadata = normalizeOpenClawSafeRuntimeErrorMetadata(payload);
+    if (
+      metadata?.providerRuntimeFailureKind
+      || metadata?.failoverReason
+      || metadata?.httpCode
+      || metadata?.providerErrorType
+    ) {
+      return true;
+    }
+    if (!errorText) return false;
+    return classifyErrorKey(errorText) === CoworkErrorI18nKey.ModelResponseTimeout;
+  }
+
+  /**
+   * auto 会话终态失败的**统一自愈入口**（2026-10-14 用户口径：「这块 auto 模式，
+   * 如果 fallback，任何报错尝试三次，自动切换其他模型」「非 auto 模式不要重试」）。
+   *
+   * 这条链路把原先分开的两层合并成一条带预算的状态机，并把顺序**倒过来**：
+   * 先在本模型重试（3 次，带退避），用尽再换下一个候选。旧形态是 failover
+   * 一击即换、同模型重试垫底（auto 会话几乎轮不到那条限流等待逻辑）。判据、
+   * 预算与归属纪律全部收在 coworkTurnRecovery.ts 的文件头，本方法只管接线与护栏。
+   *
+   * 入口四处，语义一致（chat.final+stoppedByError / chat.error / lifecycle error
+   * fallback / 终态空响应）—— 四处护栏相同，差别只在传进来的错误形态（空响应那条
+   * 没有 errorMessage，走 `emptyResponse: true`）。
+   *
+   * **用户无感知是硬要求**：这条路不落 error、不写 system 消息、不发
+   * emit('error')，界面停在既有「正在思考」状态上。只有预算用尽（或形态明确不可
+   * 自愈）才返回 false，让调用方走原来的诚实终态 —— 那次是唯一一次让用户看见。
+   *
+   * 返回 true = 已接管（重发已发起或已排队），调用方必须立刻 return。
+   */
+  private maybeAutoRetryTurn(
+    sessionId: string,
+    turn: ActiveTurn,
+    input: {
+      errorMessage?: string | null;
+      stopReason?: string | null;
+      emptyResponse?: boolean;
+      /** chat 载荷里的结构化失败字段（failoverReason / 403 / failureKind / stopReason）
+       *  —— 归类优先看它。用本文件的 OpenClawSafeRuntimeErrorMetadata：它比
+       *  coworkAutoFailover 的结构子集多带 stopReason，调用点直接传归一化结果即可。 */
+      errorMetadata?: OpenClawSafeRuntimeErrorMetadata | null;
+    },
+  ): boolean {
+    // 同一次失败的第二条终态出口（字段注释里有实测经过）：第一遍已经把自愈排定，
+    // 这里原样接管 —— 返回 true 让调用点别再走终态，且**不再扣预算、不再排定时器**。
+    if (turn.turnRecoveryInFlight) return true;
+
+    // 两个既有回退开关各管一半：COWORK_TURN_RECOVERY=0 关「同模型重试」，
+    // COWORK_AUTO_FAILOVER=0 关「换模型」。
+    const retryEnabled = isTurnRecoveryEnabled();
+    const switchEnabled = isAutoFailoverEnabled() && isEngineRouteTierEnabled();
+    if (!retryEnabled && !switchEnabled) return false;
+
+    // ── 护栏（一条都不能少；出处见 coworkAutoFailover.ts 文件头的《必读》）──
+    if (turn.isPrewarmTurn) return false;
+    if (this.stoppedSessions.has(sessionId) || this.manuallyStoppedSessions.has(sessionId)) {
+      return false;
+    }
+    // 手选态与媒体轮：一个字都不动（2026-10-14 用户拍板「非 auto 模式不要重试」）
+    // —— 既不换模型，也不同模型重试，引擎报错原样展示。手选两把刀必须双判：陈旧
+    // override 会被 isSessionModelUserPicked 误判成手选，而那个脏数据是系统自己写的。
+    if (turn.manualModelSelection || turn.mediaGenerationTurn) return false;
+    const session = this.store.getSession(sessionId);
+    if (!session || this.isSessionModelUserPicked(session)) return false;
+    const resendPayload = turn.autoFailover;
+    if (!resendPayload) {
+      // ⚠️ 这条出口原先**完全静默**，是 2026-10-15「定时任务失败了为什么没有自动
+      // 重试」排查里最耗时的一环：日志里既没有 `model retry N/3`、也没有
+      // `not auto-retrying (reason=…)`，看起来像整条自愈链失效，实际是它在更早的
+      // 护栏上就返回了。
+      //
+      // resendPayload 只在 runTurn 里装配（客户端**自己发消息**的那种轮次）；引擎
+      // 主动发起的 run（cron 定时任务、IM 渠道轮，走 ensureActiveTurn）没有它 ——
+      // 客户端不知道这一轮的 prompt，也就无从「重发」。判据看 sessionKey：cron run
+      // 是 `agent:main:cron:<jobId>:run:<runId>`。
+      //
+      // 这不代表这类失败没有兜底：定时任务那半边由 CronJobService 的失败钩子负责
+      //（见其 logAutoRetryDecision 的汇总日志，那里能直接看到谁接手了）。
+      console.warn(
+        '[CoworkTurnRetry] no auto-retry for this turn: it was started by the engine '
+        + `(no re-send payload), session=${sessionId}, sessionKey=${turn.sessionKey}. `
+        + 'Cron/IM runs are retried by CronJobService hooks instead.',
+      );
+      return false;
+    }
+
+    // 引擎的结构化字段比调用点手传的更全（normalize 保留 13 个字段，含 stopReason），
+    // 所以 stopReason 缺省时从 metadata 里取 —— 调用点不必每处都抄一遍。
+    const stopReason = input.stopReason ?? input.errorMetadata?.stopReason ?? null;
+    const failure = input.emptyResponse === true
+      ? 'retryable' as const
+      : classifyTurnRetryFailure({
+        errorMessage: input.errorMessage,
+        stopReason,
+        // 结构化字段优先于文本：`providerRuntimeFailureKind=empty_response`
+        // 这类形态根本没有可读错误文本，只看文本会掉进「不盲重试」。
+        failoverReason: input.errorMetadata?.failoverReason,
+        providerRuntimeFailureKind: input.errorMetadata?.providerRuntimeFailureKind,
+        provider: input.errorMetadata?.provider,
+        httpCode: input.errorMetadata?.httpCode,
+      });
+    const plan = resolveTurnRetryPlan({
+      errorMessage: input.errorMessage,
+      stopReason,
+      failure,
+      sameModelAttempts: turn.turnRetrySameModelAttempts ?? 0,
+      totalStepsUsed: this.turnRecoveryStepCounters.get(sessionId) ?? 0,
+      // timeout 一类不换模型：切了只会抖（coworkAutoFailover 文件头的
+      // 「NOT switchable: … timeouts」）。**这只关掉「换模型」那一半** ——
+      // 同模型重试照走，别读成「超时不用兜」（引擎那条同模型 idle 重试有
+      // canRestartForLiveSwitch 门槛，长工具链后的收尾超时不满足）。
+      switchAllowed: !this.isEngineWatchdogOwnedTimeout(input.errorMessage),
+      emptyResponse: input.emptyResponse === true,
+    });
+
+    if (plan.action === 'give-up') {
+      if (plan.reason !== 'not-eligible') {
+        console.warn(
+          `[CoworkTurnRetry] session=${sessionId} not auto-retrying (reason=${plan.reason}); `
+          + 'surfacing the terminal state.',
+        );
+      }
+      return false;
+    }
+
+    if (plan.action === 'switch-model') {
+      if (!switchEnabled) return false;
+      return this.switchFailedTurnModel(
+        sessionId,
+        turn,
+        resendPayload,
+        plan.reason,
+        input.errorMessage,
+      );
+    }
+
+    if (!retryEnabled) return false;
+    return this.reDriveFailedTurnOnSameModel(sessionId, turn, resendPayload, plan, input);
+  }
+
+  /**
+   * 该错误文本是不是「模型响应超时」那一类（引擎的 stream idle watchdog 掐的）。
+   *
+   * 名字里的 "engine-owned" 只表示**换模型对这类错误没意义**（切了只会抖），
+   * **不表示引擎替我们兜了**（2026-10-14 复盘改）：引擎侧的同模型 idle 重试有
+   * `canRestartForLiveSwitch` 门槛 —— 要求本次 attempt 零工具调用、零文本输出 ——
+   * 长工具链跑完再收尾超时的形态不满足；而抬升它的
+   * `models.providers.<id>.timeoutSeconds` 链路要 2026.8.1 起才有，老引擎一律 120s。
+   * 所以本函数只用来关掉「换模型」这一半，同模型重试照走。
+   *
+   * 文本判据与 isProviderRuntimeFailureChatError 的兜底那一条完全相同（同一条规则表）。
+   */
+  private isEngineWatchdogOwnedTimeout(errorMessage: string | null | undefined): boolean {
+    const text = errorMessage?.trim();
+    if (!text) return false;
+    return classifyErrorKey(text) === CoworkErrorI18nKey.ModelResponseTimeout;
+  }
+
+  /**
+   * 换模型重发（原 autoFailover 分支，2026-10-14 并入统一入口）。
+   *
+   * 候选**只**从 resolveNextAutoFailoverModel 取：档位链按序、跳过已试过的、按实时
+   * 清单滤掉已下架的、跳过能力证伪的（AUTO_FAILOVER_UNFIT_MODELS）；图轮的候选池
+   * 换成可读图清单（换到读不了图的候选等于白跑一轮）。**自造候选或循环重发都是
+   * 禁止的** —— 选不出候选就返回 false，回诚实终态。
+   */
+  private switchFailedTurnModel(
+    sessionId: string,
+    turn: ActiveTurn,
+    resendPayload: { prompt: string; options: RunTurnOptions; triedModels: string[] },
+    reason: string,
+    errorMessage: string | null | undefined,
+  ): boolean {
+    const failedModel = turn.model || '';
+    const triedModels = [...resendPayload.triedModels, failedModel].filter(Boolean);
+    // 图轮的候选池与 runTurn 的 failover 段同判据：带图的轮次不许把候选落到读不了图
+    // 的模型上。这里判的是「还有没有下一轮可发」，若仍用全量清单，一个读不了图的候选
+    // 会让本分支误判「链没耗尽」而多发一轮 —— 入口拿到它重算时又会按可读图清单否掉它，
+    // 于是白跑一轮同模型重试，还把「链耗尽」这个诚实结论盖掉。拿不到清单就传空集，
+    // resolveNextAutoFailoverModel 选不出候选 → 回诚实终态。
+    const failoverTurnImageCount = resendPayload.options?.imageAttachments?.length ?? 0;
+    const failoverVisionIds = failoverTurnImageCount > 0
+      ? this.options.getVisionCapableModelIds?.() ?? null
+      : null;
+    const failoverAvailableModelIds = failoverTurnImageCount > 0
+      ? new Set(
+          (failoverVisionIds ?? [])
+            .map(id => normalizeModelIdForFailover(id))
+            .filter(Boolean),
+        )
+      : this.options.getAutoFailoverAvailableModelIds?.() ?? null;
+    const nextModel = resolveNextAutoFailoverModel({
+      tier: resolveTierForModel(failedModel),
+      triedModels,
+      availableModelIds: failoverAvailableModelIds,
+    });
+    if (!nextModel) {
+      console.warn(
+        `[CoworkAutoFailover] session=${sessionId} model "${failedModel}" failed `
+        + `(reason=${reason}), but no untried candidate is left `
+        + `(tried: ${triedModels.map(normalizeModelIdForFailover).join(', ')}); surfacing the error.`,
+      );
+      return false;
+    }
+
+    const usedSteps = this.turnRecoveryStepCounters.get(sessionId) ?? 0;
+    this.turnRecoveryStepCounters.set(sessionId, usedSteps + 1);
+    console.warn(
+      `[CoworkAutoFailover] session=${sessionId} model "${failedModel}" failed `
+      + `(reason=${reason}); re-sending the turn on "${nextModel}" `
+      + `(retry step ${usedSteps + 1}/${resolveTurnRecoveryMaxSteps()}; `
+      + `error=${String(errorMessage ?? '').slice(0, 120)}; `
+      + `tried: ${triedModels.map(normalizeModelIdForFailover).join(', ')}).`,
+    );
+    this.cleanupSessionTurn(sessionId);
+    this.resolveTurn(sessionId);
+    // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
+    // 这里本来就被上面的 !turn.isPrewarmTurn 条件挡住，守卫是防御性的。
+    if (!this.isPrewarmTurnActive(turn)) {
+      this.store.updateSession(sessionId, { status: 'running' });
+      this.emitSessionStatus(sessionId, 'running');
+    }
+    void this.runTurn(sessionId, resendPayload.prompt, {
+      ...resendPayload.options,
+      // The user message is already persisted from the first attempt.
+      skipInitialUserMessage: true,
+      autoFailoverTriedModels: triedModels,
+      // 换模型 = 新的一次机会：本模型的重试计数归零（每个模型独立 3 次）。
+      turnRetrySameModelAttempts: 0,
+    }).catch(retryError => {
+      const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
+      console.error(
+        `[CoworkAutoFailover] re-send failed for session ${sessionId}:`,
+        retryError,
+      );
+      this.store.updateSession(sessionId, { status: 'error' });
+      this.emit('error', sessionId, retryMessage);
+    });
+    return true;
+  }
+
+  /**
+   * 同模型重发（原 maybeTurnRecovery 的下半段）。
+   *
+   * 恢复 prompt 用 buildTurnRecoveryPrompt 包一层「从中断处继续」—— 引擎 session
+   * 历史还在，原样重发会让模型把整个任务重做一遍（重复工具调用）。重发形态与换模型
+   * 那条一致：cleanup → resolve → status running → runTurn skipInitialUserMessage
+   * （用户消息已持久化）。
+   */
+  private reDriveFailedTurnOnSameModel(
+    sessionId: string,
+    turn: ActiveTurn,
+    resendPayload: { prompt: string; options: RunTurnOptions; triedModels: string[] },
+    plan: { attempt: number; maxAttempts: number; delayMs: number },
+    input: { errorMessage?: string | null; stopReason?: string | null },
+  ): boolean {
+    // 预算在这一步**只读不写**：真正扣费落在 performTurnRecoveryReDrive。写在这里会有
+    // 两处错 —— ①同一次失败的第二条终态出口会再扣一次（turnRecoveryInFlight 那段注释
+    // 里那笔账就是这么错的）；②延迟重驱的定时器可能因为用户点停止/新 turn 顶掉而不执行，
+    // 那种情况一步都没发出去，不该白扣。
+    const usedSteps = this.turnRecoveryStepCounters.get(sessionId) ?? 0;
+    const maxSteps = resolveTurnRecoveryMaxSteps();
+    turn.turnRecoveryInFlight = true;
+    const recoveryPrompt = buildTurnRecoveryPrompt(resendPayload.prompt);
+    console.warn(
+      `[CoworkTurnRecovery] session=${sessionId} turn failed `
+      + `(error=${String(input.errorMessage ?? input.stopReason ?? '').slice(0, 120)}); `
+      + (plan.delayMs > 0
+        ? `upstream rate limit — waiting ~${Math.round(plan.delayMs / 1000)}s before re-driving `
+          + `(model retry ${plan.attempt}/${plan.maxAttempts}, session step ${usedSteps + 1}/${maxSteps}).`
+        : 'auto re-driving the turn '
+          + `(model retry ${plan.attempt}/${plan.maxAttempts}, session step ${usedSteps + 1}/${maxSteps}).`),
+    );
+    if (plan.delayMs > 0) {
+      this.scheduleTurnRecoveryReDrive(
+        sessionId,
+        turn,
+        recoveryPrompt,
+        resendPayload.options,
+        plan.delayMs,
+        plan.attempt,
+      );
+    } else {
+      this.performTurnRecoveryReDrive(
+        sessionId,
+        turn,
+        recoveryPrompt,
+        resendPayload.options,
+        plan.attempt,
+      );
+    }
+    return true;
+  }
+
+  /**
+   * 「cleanup → resolve → 置 running → runTurn」原样搬出来，供立即重驱与延迟重驱
+   * 共用（2026-10-09 拆分，逻辑与拆分前逐字一致）。
+   */
+  private performTurnRecoveryReDrive(
+    sessionId: string,
+    turn: ActiveTurn,
+    recoveryPrompt: string,
+    options: RunTurnOptions,
+    sameModelAttempt: number,
+  ): void {
+    // 到这里才是「一步真的发出去了」：扣费收口在唯一的重发出口上，与
+    // reDriveFailedTurnOnSameModel 那段注释配套（预算只读→只在这里写）。
+    this.turnRecoveryStepCounters.set(
+      sessionId,
+      (this.turnRecoveryStepCounters.get(sessionId) ?? 0) + 1,
+    );
+    this.cleanupSessionTurn(sessionId);
+    this.resolveTurn(sessionId);
+    // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
+    // 本函数开头已有 turn.isPrewarmTurn 早退，守卫是防御性的。
+    if (!this.isPrewarmTurnActive(turn)) {
+      this.store.updateSession(sessionId, { status: 'running' });
+      this.emitSessionStatus(sessionId, 'running');
+    }
+    void this.runTurn(sessionId, recoveryPrompt, {
+      ...options,
+      // The user message is already persisted from the first attempt.
+      skipInitialUserMessage: true,
+      // 计数跟着 turn 走：下一轮再失败时才知道这是本模型的第几次重试。
+      turnRetrySameModelAttempts: sameModelAttempt,
+    }).catch(retryError => {
+      const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
+      console.error(
+        `[CoworkTurnRecovery] re-drive failed for session ${sessionId}:`,
+        retryError,
+      );
+      this.store.updateSession(sessionId, { status: 'error' });
+      this.emit('error', sessionId, retryMessage);
+    });
+  }
+
+  /**
+   * 限流轮的延迟重驱：等待期**保持 turn 与 turnToken 存活**（不 cleanup、不 resolve、
+   * 不落 error），到点后走与立即重驱同一条出口。
+   *
+   * 为什么不落 error 也不加提示：用户要的是「自动补上、无感」—— TPM 窗口过去后这轮
+   * 本来就会成功，界面停在既有的「执行中」状态行上就是正确语义；长等待另有
+   * RuntimeActivityTimeline 的 30s 提示兜底（MODEL_RESPONSE_WAITING_HINT_DELAY_MS）。
+   *
+   * 竞态：回调里按 turnToken 复核 —— 用户点停止（stoppedSessions /
+   * manuallyStoppedSessions）、新 turn 顶掉（activeTurns 换人）都直接放弃；
+   * turn 真被 cleanup 时 cleanupSessionTurn 会 clearTimeout 且置 undefined。
+   */
+  private scheduleTurnRecoveryReDrive(
+    sessionId: string,
+    turn: ActiveTurn,
+    recoveryPrompt: string,
+    options: RunTurnOptions,
+    delayMs: number,
+    sameModelAttempt: number,
+  ): void {
+    if (turn.turnRecoveryTimer) {
+      clearTimeout(turn.turnRecoveryTimer);
+    }
+    const turnToken = turn.turnToken;
+    turn.turnRecoveryTimer = setTimeout(() => {
+      const currentTurn = this.activeTurns.get(sessionId);
+      if (!currentTurn || currentTurn.turnToken !== turnToken) return;
+      currentTurn.turnRecoveryTimer = undefined;
+      if (this.stoppedSessions.has(sessionId) || this.manuallyStoppedSessions.has(sessionId)) {
+        return;
+      }
+      this.performTurnRecoveryReDrive(
+        sessionId,
+        currentTurn,
+        recoveryPrompt,
+        options,
+        sameModelAttempt,
+      );
+    }, delayMs);
+  }
+
+  private handleChatError(sessionId: string, turn: ActiveTurn, payload: ChatEventPayload): void {
+    console.log('[OpenClawRuntime] handleChatError payload:', JSON.stringify(payload).slice(0, 1000));
+    const rawErrorMessage = payload.errorMessage?.trim() || 'OpenClaw run failed';
+    const errorMetadata = normalizeOpenClawSafeRuntimeErrorMetadata(payload);
+    const resolved = this.resolveTurnErrorMessageWithToolLoopContext(turn, rawErrorMessage, errorMetadata);
+    const resolvedError = resolved.resolvedError;
+    let errorMessage = resolvedError.message;
+
+    // Detect model API errors that are likely caused by unsupported image content
+    // in tool results (e.g., Read tool returning image blocks for non-vision models).
+    // Only match 400 Bad Request — other 4xx codes (403 forbidden, 429 rate limit, etc.)
+    // have unrelated causes and should show their original error message.
+    if (/^400\b/.test(errorMessage)) {
+      errorMessage += '\n\n[Hint: If the model attempted to read an image file, this may be because the model does not support image input. Consider using a vision-capable model or avoid sending image files.]';
+    }
+    let errorDetail = this.buildTurnErrorDetail(sessionId, turn, resolved.detailRawErrorMessage, errorMessage, errorMetadata);
+    // 输出上限（stopReason=length）在引擎侧是**通用**失败：它和「跑了一半没产出」
+    // 共用同一句兜底文案，用户看不出该做什么。换成专门解释后，三个前置条件缺一不可：
+    //   ① detailRawErrorMessage === rawErrorMessage —— 文案没被别处替换过。工具循环
+    //      否决（resolveTurnErrorMessageWithToolLoopContext）会换掉它，那种情况该显示
+    //      否决原因，不是输出上限。
+    //   ② !enterpriseQuotaError —— 欠费/配额是独立终态，优先于输出上限，指去「调大
+    //      max tokens」会把用户带偏。
+    //   ③ 替换文案后把 detail.rawErrorMessage 归一为真正的 payload 原文，
+    //      技术详情里仍能看到引擎原话。
+    //
+    // 2026-10-10 起，替换出来的文案本身按**引擎原文**再分一次叉：原文归类成
+    // ModelNoVisibleReply（"Agent couldn't generate a response."）说明这一轮一个字
+    // 都没吐出来 —— 那是上下文窗口写满、输出额度被夹到 1，处置是「新建对话」而不是
+    // 「继续」。判定收在 resolveOpenClawOutputLimitErrorMessage 内部，这里只负责把
+    // 引擎原文递过去。
+    // A tool-loop veto has already replaced the copy; its detail carries the veto reason.
+    const outputLimitMessage = resolved.detailRawErrorMessage === rawErrorMessage && !resolvedError.enterpriseQuotaError
+      ? resolveOpenClawOutputLimitErrorMessage(errorMetadata.stopReason, errorDetail?.modelSource, {
+          noVisibleReply: classifyErrorKey(rawErrorMessage) === CoworkErrorI18nKey.ModelNoVisibleReply,
+        })
+      : null;
+    if (outputLimitMessage) {
+      errorMessage = outputLimitMessage;
+      errorDetail = { ...errorDetail, rawErrorMessage };
+    }
+
+    const erroredSessionKey = turn.sessionKey;
+    // 2026-10-14 统一自愈入口 1/4：chat.error 终态先过重试预算（同模型 3 次 →
+    // 换候选），恢复不了再走原终态（行为与现状一致）。
+    if (this.maybeAutoRetryTurn(sessionId, turn, { errorMessage: rawErrorMessage, errorMetadata })) {
+      return;
+    }
+    // 走到这里 = 客户端**这就把这一轮结算成终态**了。对定时任务那一类轮次（引擎
+    // 自己发起的 cron run），这一笔必须留下痕迹：引擎常常还在同一个 runId 里跑
+    // 它自己的恢复（重压上下文 / 重试），客户端一关门，那些事件就全被
+    // handleAgentEvent 当成「closed run 的迟到事件」丢掉。
+    //
+    // 2026-10-15 排查实录（job 7a8de524，会话 97eccf36）：13:46:54 这一行结算出错
+    // 误条、界面显示「已完成 · 33s」；引擎其实跑到 13:47:54 才 exhausted、13:48:09
+    // 才发真正的终态 error —— 中间三次 auto-compaction 重试（13:47:17 / 39 / 47）
+    // 一个字都没进客户端日志。当时没有任何一条日志说明「客户端关早了」，只能靠
+    // 时间戳把两个进程的日志拼起来看。
+    if (isCronSessionKey(turn.sessionKey)) {
+      console.warn(
+        '[CronRunStatus] cron run surfaced a chat error — the client settles this turn as '
+        + 'terminal now; any retry the engine starts inside the same runId will be dropped. '
+        + `session=${sessionId}, runId=${turn.runId}, sessionKey=${turn.sessionKey}, `
+        + `errorKey=${classifyErrorKey(rawErrorMessage) ?? 'none'}, `
+        + `raw="${rawErrorMessage.replace(/\s+/g, ' ').slice(0, 200)}"`,
+      );
+    }
+    this.clearContextMaintenanceState(sessionId, turn, 'chat error');
+    this.store.updateSession(sessionId, { status: 'error' });
+    // ⚠️ 置 error 的同时**必须**把终态推给 renderer，而且与「这次是不是新落了
+    // 一条错误消息」无关 —— 所以挂在去重判断**之前**，两个分支都走到。
+    //
+    // 2026-09-28 用户实证「只要报错，换任何模型都没办法继续」的根因就是这里漏了
+    // 通知：清掉界面流式标记的出口是 renderer 的 showStreamFailure（挂在
+    // stream:error 上）与 sessionStatus 事件，而这两个原先**只在下头的 else 分支**
+    // 里发。用户点重试 → 引擎以同样方式失败 → 文案与上一条完全相同 → 命中
+    // alreadySurfaced → 两个事件都不再发 → 界面上的 isStreaming 永远停在 true：
+    // 重试按钮恒灰、发送始终「正在准备请求中」。换任何模型当然都没用 ——
+    // 卡住的是本地状态，跟模型没有关系。
+    //
+    // 别把它挪回 else 分支：判据是「这一轮结束了」，不是「这条消息新不新」。
+    this.emitSessionStatus(sessionId, 'error');
+
+    // 落库之前先看这条错误**是不是已经有人落过了**。
+    //
+    // 同一次 run 的失败会从两条出口各来一遍，中间隔十几秒：
+    //   1. cron 终态 —— surfaceCronRunFailureMessage（引擎的 cron 事件先到）；
+    //   2. 本函数 —— chat.error 终态（引擎过一会儿才补发 chat 事件）。
+    // 2026-09-28 15:59 实机（会话 f1195055，定时任务「科技早报」）：
+    //   15:59:37.963 → seq 145，(system)「当前内容未通过模型服务的安全审核…」，
+    //                  metadata 只有 `{error}`；
+    //   15:59:52.225 → seq 147，**同一句话**，这次带 errorDetail。
+    // 用户在错误条上把同一句话读了两遍（截图里那两行就是这么来的）。
+    //
+    // ⚠️ 不能照抄 surfaceCronRunFailureMessage 的「只看最后一条」：这两条之间还
+    // 插着一条 assistant 消息（seq 146「The agent run failed before producing a
+    // reply.」，chat.final 兜底落的），尾条永远是它，比不中。所以取最近 5 条找。
+    //
+    // 比的是**归类后的文案**（errorMessage），不是引擎原文，而且只在**这一轮**里找
+    //（其后还有新的用户消息就是新的一轮，那属于「又撞了一次同样的墙」，必须照实报）
+    // —— 判据与理由都收在 findAlreadySurfacedError 里，别在这里重写一遍。
+    const alreadySurfaced = this.findAlreadySurfacedError(sessionId, errorMessage);
+
+    if (alreadySurfaced) {
+      // 已经有同文案的错误条：**不再新增一条**，只把这次才拿到的技术详情补上去
+      //（cron 终态那条只有 `{error}`，provider / model / failoverReason 全在这次的
+      // errorDetail 里，补上用户点「技术详情」才看得到东西）。
+      // 合并而不是覆盖：updateMessage 是**整体替换** metadata 的，直接塞新的会把
+      // 原有的 error 字段冲掉。
+      if (errorDetail) {
+        const mergedMetadata: CoworkMessageMetadata = {
+          ...(isRecord(alreadySurfaced.metadata) ? alreadySurfaced.metadata : {}),
+          ...buildRuntimeErrorMetadata({
+            ...resolvedError,
+            message: errorMessage, ...(errorDetail ? { errorDetail } : {}),
+          }),
+        };
+        this.store.updateMessage(sessionId, alreadySurfaced.id, { metadata: mergedMetadata });
+        this.emit('messageUpdate', sessionId, alreadySurfaced.id, alreadySurfaced.content, mergedMetadata);
+      }
+    } else {
+      // Persist error message to SQLite so it survives session switches
+      const errorMsg = this.store.addMessage(sessionId, {
+        type: 'system',
+        content: errorMessage,
+        metadata: buildRuntimeErrorMetadata({
+          ...resolvedError,
+          message: errorMessage, ...(errorDetail ? { errorDetail } : {}),
+        }),
+      });
+      this.emit('message', sessionId, errorMsg);
+      this.emit('error', sessionId, errorMessage);
+    }
+
+    // ⚠️ 收尾一律照做，**不要因为上面去重命中就提前 return**：cleanupSessionTurn
+    // 与 rejectTurn 缺了会让这一轮永远不结算（会话卡在 running、后续消息发不出去）。
+    this.cleanupSessionTurn(sessionId);
+    this.rejectTurn(sessionId, new Error(errorMessage));
+    void this.syncSessionHistoryFromGateway(sessionId, erroredSessionKey);
+  }
+
+  private resolveApprovalSessionId(sessionKey: string): string | undefined {
+    let sessionId = sessionKey ? this.resolveSessionIdBySessionKey(sessionKey) ?? undefined : undefined;
+
+    // Try to resolve channel-originated sessions for approval requests
+    if (!sessionId && sessionKey && this.channelSessionSync) {
+      const channelSessionId = this.resolveOrCreateChannelSession(sessionKey);
+      if (channelSessionId) {
+        this.rememberSessionKey(channelSessionId, sessionKey);
+        sessionId = channelSessionId;
+      }
+    }
+
+    return sessionId;
+  }
+
+  private resolveSessionIdFromChatPayload(payload: ChatEventPayload): string | null {
+    const runId = typeof payload.runId === 'string' ? payload.runId.trim() : '';
+    if (runId && this.sessionIdByRunId.has(runId)) {
+      const sid = this.sessionIdByRunId.get(runId) ?? null;
+      return sid;
+    }
+
+    const sessionKey = typeof payload.sessionKey === 'string' ? payload.sessionKey.trim() : '';
+    if (sessionKey) {
+      const sessionId = this.resolveSessionIdBySessionKey(sessionKey);
+      if (sessionId) {
+        // Re-create ActiveTurn for channel session follow-up turns
+        this.ensureActiveTurn(sessionId, sessionKey, runId);
+        if (runId) {
+          this.bindRunIdToTurn(sessionId, runId);
+        }
+        return sessionId;
+      }
+    }
+
+    // Try to resolve channel-originated sessions
+    if (sessionKey && this.channelSessionSync) {
+      const channelSessionId = this.resolveOrCreateChannelSession(sessionKey);
+      if (channelSessionId) {
+        // If this key was previously deleted, allow re-creation but skip history sync
+        const deletedChannelKey = this.getDeletedChannelKey(sessionKey);
+        if (this.deletedChannelKeys.delete(deletedChannelKey)) {
+          this.fullySyncedSessions.add(channelSessionId);
+          this.reCreatedChannelSessionIds.add(channelSessionId);
+          console.debug('[resolveSessionId] re-created after delete, skipping history sync for:', sessionKey);
+        }
+        this.rememberSessionKey(channelSessionId, sessionKey);
+        this.ensureActiveTurn(channelSessionId, sessionKey, runId);
+        if (runId) {
+          this.bindRunIdToTurn(channelSessionId, runId);
+        }
+        return channelSessionId;
+      }
+    }
+
+    console.warn('[resolveSessionId] failed — runId:', runId, 'sessionKey:', sessionKey);
+    return null;
+  }
+
+  private syncSystemMessagesFromHistory(
+    sessionId: string,
+    historyMessages: unknown[],
+    options: {
+      previousCountKnown: boolean;
+      previousCount: number;
+      recordSessionHistoryCount?: boolean;
+    },
+  ): void {
+    const recordSessionHistoryCount = options.recordSessionHistoryCount !== false;
+    if (historyMessages.length === 0) {
+      if (recordSessionHistoryCount) {
+        this.gatewayHistoryCountBySession.set(sessionId, 0);
+      }
+      return;
+    }
+
+    const canUseCursor = options.previousCountKnown
+      && options.previousCount >= 0
+      && options.previousCount <= historyMessages.length;
+    const entries = extractGatewayHistoryEntries(
+      canUseCursor ? historyMessages.slice(options.previousCount) : historyMessages,
+    );
+    if (recordSessionHistoryCount) {
+      this.gatewayHistoryCountBySession.set(sessionId, historyMessages.length);
+    }
+
+    const systemEntries = entries.filter((entry) => entry.role === 'system');
+    if (systemEntries.length === 0) {
+      return;
+    }
+
+    const session = this.store.getSession(sessionId);
+    const existingSystemTexts = new Set(
+      (session?.messages ?? [])
+        .filter((message) => message.type === 'system')
+        .map((message) => message.content.trim())
+        .filter(Boolean),
+    );
+
+    for (const entry of systemEntries) {
+      if (isHeartbeatAckText(entry.text) || isSilentReplyText(entry.text)) {
+        continue;
+      }
+      if (existingSystemTexts.has(entry.text)) {
+        continue;
+      }
+
+      const systemMessage = this.store.addMessage(sessionId, {
+        type: 'system',
+        content: entry.text,
+        metadata: {},
+      });
+      existingSystemTexts.add(entry.text);
+      this.emit('message', sessionId, systemMessage);
+    }
+  }
+
+  /**
+   * Channel history prefetch/full-sync intentionally skips historical system entries.
+   * Seed the raw gateway history cursor so those older reminders are not replayed
+   * under the next assistant reply during final-history sync.
+   */
+  private markGatewayHistoryWindowConsumed(sessionId: string, historyMessages: unknown[]): void {
+    if (historyMessages.length === 0) {
+      return;
+    }
+    this.gatewayHistoryCountBySession.set(sessionId, historyMessages.length);
+  }
+
+  private async syncSessionHistoryFromGateway(
+    sessionId: string,
+    sessionKey: string,
+    options?: { isFullSync?: boolean; isCronRunFinish?: boolean },
+  ): Promise<void> {
+    if (isSubagentSessionKey(sessionKey)) {
+      await this.syncSubagentChildHistory(sessionId, sessionKey, options);
+      return;
+    }
+
+    if (isCronSessionKey(sessionKey)) {
+      await this.syncCronRunHistory(sessionId, sessionKey, options);
+      return;
+    }
+
+    await this.reconcileWithHistory(sessionId, sessionKey, options);
+  }
+
+  private async syncSubagentChildHistory(
+    sessionId: string,
+    sessionKey: string,
+    options?: { isFullSync?: boolean },
+  ): Promise<void> {
+    const client = this.gatewayClient;
+    if (!client) {
+      console.log('[SubagentHistorySync] no gateway client, skipping - sessionId:', sessionId);
+      return;
+    }
+
+    const limit = options?.isFullSync
+      ? OpenClawRuntimeAdapter.FULL_HISTORY_SYNC_LIMIT
+      : FINAL_HISTORY_SYNC_LIMIT;
+
+    try {
+      const history = await client.request<{ messages?: unknown[] }>('chat.history', {
+        sessionKey,
+        limit,
+        maxChars: CHAT_HISTORY_TEXT_MAX_CHARS,
+      }, { timeoutMs: 10_000 });
+      if (!Array.isArray(history?.messages) || history.messages.length === 0) {
+        this.channelSyncCursor.set(sessionId, 0);
+        return;
+      }
+
+      const previousHistoryCountKnown = this.gatewayHistoryCountBySession.has(sessionId);
+      const previousHistoryCount = this.gatewayHistoryCountBySession.get(sessionId) ?? 0;
+      this.gatewayHistoryCountBySession.set(sessionId, history.messages.length);
+      this.syncSystemMessagesFromHistory(sessionId, history.messages, {
+        previousCountKnown: previousHistoryCountKnown,
+        previousCount: previousHistoryCount,
+      });
+
+      const session = this.store.getSession(sessionId);
+      if (!session) return;
+
+      const plan = buildSubagentChildHistorySyncPlan(session.messages, history.messages);
+      if (plan.entriesToStore.length === 0) {
+        this.channelSyncCursor.set(sessionId, 0);
+        return;
+      }
+
+      if (!plan.changed) {
+        this.channelSyncCursor.set(sessionId, plan.cursor);
+        return;
+      }
+
+      this.store.replaceSessionMessages(
+        sessionId,
+        plan.entriesToStore,
+      );
+      this.channelSyncCursor.set(sessionId, plan.cursor);
+
+      this.notifySessionsChanged(sessionId);
+    } catch (error) {
+      console.warn('[SubagentHistorySync] failed - sessionId:', sessionId, 'error:', error);
+    }
+  }
+
+  /**
+   * Cron run sessions are not a stable full-conversation source of truth:
+   * each run-scoped sessionKey only describes one execution, while the local
+   * Cowork session can later contain user follow-up turns under a managed key.
+   * Sync cron history non-destructively so missed run output can be backfilled
+   * without deleting follow-up messages from the local conversation.
+   */
+  private async syncCronRunHistory(
+    sessionId: string,
+    sessionKey: string,
+    options?: { isFullSync?: boolean; isCronRunFinish?: boolean },
+  ): Promise<void> {
+    const client = this.gatewayClient;
+    if (!client) {
+      console.log('[CronHistorySync] no gateway client, skipping - sessionId:', sessionId);
+      return;
+    }
+
+    try {
+      const history = await client.request<{ sessionId?: string; messages?: unknown[] }>('chat.history', {
+        sessionKey,
+        limit: FINAL_HISTORY_SYNC_LIMIT,
+        maxChars: CHAT_HISTORY_TEXT_MAX_CHARS,
+      }, { timeoutMs: 10_000 });
+      const runHistoryKey = resolveOpenClawCronRunHistoryKey(sessionKey, history?.sessionId);
+      if (!runHistoryKey) {
+        console.debug('[CronHistorySync] awaiting transcript identity - sessionKey:', sessionKey);
+        return;
+      }
+      if (!Array.isArray(history?.messages) || history.messages.length === 0) {
+        console.log('[CronHistorySync] empty history - sessionId:', sessionId);
+        this.cronHistoryCursorBySession.set(sessionId, { runHistoryKey, count: 0 });
+        this.channelSyncCursor.set(sessionId, 0);
+        // 这一趟是 cron run 的收尾同步，却一个字都没拉到 —— 而 markCronSessionFinished
+        // 早在 finished 事件那一刻就把会话写成 completed 了。回头把状态改回来。
+        if (options?.isCronRunFinish) {
+          this.settleCronRunWithoutOutput(sessionId, sessionKey, 'empty-history');
+        }
+        return;
+      }
+
+      const previousCursor = this.cronHistoryCursorBySession.get(sessionId);
+      const previousHistoryCountKnown = previousCursor?.runHistoryKey === runHistoryKey;
+      const previousHistoryCount = previousHistoryCountKnown && previousCursor ? previousCursor.count : 0;
+      this.cronHistoryCursorBySession.set(sessionId, { runHistoryKey, count: history.messages.length });
+      this.syncSystemMessagesFromHistory(sessionId, history.messages, {
+        previousCountKnown: previousHistoryCountKnown,
+        previousCount: previousHistoryCount,
+        recordSessionHistoryCount: false,
+      });
+
+      const authoritativeEntries = buildCronRunHistoryEntries(history.messages, runHistoryKey);
+      if (authoritativeEntries.length === 0) {
+        console.log('[CronHistorySync] no user/assistant entries in history - sessionId:', sessionId);
+        this.channelSyncCursor.set(sessionId, 0);
+        // 同 'empty-history'：历史里全是我们不认的条目，等于这一趟没产出。
+        if (options?.isCronRunFinish) {
+          this.settleCronRunWithoutOutput(sessionId, sessionKey, 'no-run-entries');
+        }
+        return;
+      }
+
+      const session = this.store.getSession(sessionId);
+      if (!session) return;
+
+      const localEntries = buildCronRunLocalHistoryEntries(session.messages);
+      if (shouldReplaceLocalConversationWithCronHistory(localEntries, authoritativeEntries, runHistoryKey)) {
+        this.store.replaceConversationMessages(
+          sessionId,
+          applyLocalTimestampsToEntries(authoritativeEntries, localEntries),
+        );
+        this.channelSyncCursor.set(sessionId, authoritativeEntries.length);
+        this.notifySessionsChanged(sessionId);
+        return;
+      }
+
+      const usedLocalMessageIds = new Set<string>();
+      let didWrite = false;
+      for (const authoritative of authoritativeEntries) {
+        const indexedLocal = findCronRunHistoryLocalIndexMatch(
+          authoritative,
+          localEntries,
+          usedLocalMessageIds,
+          runHistoryKey,
+        );
+        if (indexedLocal) {
+          usedLocalMessageIds.add(indexedLocal.id);
+          const nextMetadata = {
+            ...(indexedLocal.metadata ?? {}),
+            ...(authoritative.metadata ?? {}),
+          };
+          if (
+            indexedLocal.text !== authoritative.text
+            || JSON.stringify(indexedLocal.metadata ?? {}) !== JSON.stringify(nextMetadata)
+          ) {
+            this.logAssistantModelLabel(
+              'cron-history-reconcile',
+              sessionId,
+              indexedLocal.id,
+              indexedLocal.metadata?.model as string | undefined,
+              (authoritative.metadata as Record<string, unknown> | undefined)?.model as string | undefined
+                ?? indexedLocal.metadata?.model as string | undefined,
+              'match=indexed',
+            );
+            this.store.updateMessage(sessionId, indexedLocal.id, {
+              content: authoritative.text,
+              metadata: nextMetadata,
+            });
+            didWrite = true;
+          }
+          continue;
+        }
+
+        const matchingLocal = findCronRunHistoryLocalMatch(
+          authoritative,
+          localEntries,
+          usedLocalMessageIds,
+          runHistoryKey,
+        );
+
+        if (matchingLocal) {
+          usedLocalMessageIds.add(matchingLocal.id);
+          const nextMetadata = {
+            ...(matchingLocal.metadata ?? {}),
+            ...(authoritative.metadata ?? {}),
+          };
+          if (JSON.stringify(matchingLocal.metadata ?? {}) !== JSON.stringify(nextMetadata)) {
+            this.logAssistantModelLabel(
+              'cron-history-reconcile',
+              sessionId,
+              matchingLocal.id,
+              matchingLocal.metadata?.model as string | undefined,
+              (authoritative.metadata as Record<string, unknown> | undefined)?.model as string | undefined
+                ?? matchingLocal.metadata?.model as string | undefined,
+              'match=local',
+            );
+            this.store.updateMessage(sessionId, matchingLocal.id, {
+              metadata: nextMetadata,
+            });
+            didWrite = true;
+          }
+          continue;
+        }
+
+        this.store.addMessage(sessionId, {
+          type: authoritative.role,
+          content: authoritative.text,
+          metadata: {
+            isStreaming: false,
+            isFinal: true,
+            ...(authoritative.metadata ?? {}),
+          },
+        });
+        didWrite = true;
+      }
+
+      this.channelSyncCursor.set(sessionId, authoritativeEntries.length);
+      if (didWrite) {
+        this.notifySessionsChanged(sessionId);
+      }
+    } catch (error) {
+      console.warn('[CronHistorySync] failed - sessionId:', sessionId, 'error:', error);
+    }
+  }
+
+  /**
+   * Reconcile local session messages with the authoritative gateway chat.history.
+   *
+   * This is the single source-of-truth sync method: after a turn completes,
+   * it aligns the bounded OpenClaw history window with local user/assistant
+   * messages, preserving any older local prefix outside that window. Tool
+   * messages (tool_use, tool_result, system) are kept as-is because the
+   * gateway does not expose them in chat.history.
+   *
+   * The reconciliation is idempotent — calling it multiple times produces
+   * the same result.
+   */
+  private async reconcileWithHistory(
+    sessionId: string,
+    sessionKey: string,
+    options?: { isFullSync?: boolean },
+  ): Promise<void> {
+    const client = this.gatewayClient;
+    if (!client) {
+      console.log('[Reconcile] no gateway client, skipping — sessionId:', sessionId);
+      return;
+    }
+
+    // Skip reconciliation for main-window (managed) sessions — local store is
+    // the source of truth; only channel/IM sessions need gateway reconciliation.
+    if (isManagedSessionKey(sessionKey)) {
+      return;
+    }
+
+    const limit = options?.isFullSync
+      ? OpenClawRuntimeAdapter.FULL_HISTORY_SYNC_LIMIT
+      : FINAL_HISTORY_SYNC_LIMIT;
+
+    try {
+      const history = await client.request<{ messages?: unknown[] }>('chat.history', {
+        sessionKey,
+        limit,
+        maxChars: CHAT_HISTORY_TEXT_MAX_CHARS,
+      }, { timeoutMs: 10_000 });
+      if (!Array.isArray(history?.messages) || history.messages.length === 0) {
+        console.log('[Reconcile] empty history — sessionId:', sessionId);
+        this.channelSyncCursor.set(sessionId, 0);
+        return;
+      }
+
+      // Update gateway history cursor for system message tracking
+      this.gatewayHistoryCountBySession.set(sessionId, history.messages.length);
+
+      // Sync system messages (reminders etc.)
+      const previousHistoryCountKnown = this.gatewayHistoryCountBySession.has(sessionId);
+      const previousHistoryCount = this.gatewayHistoryCountBySession.get(sessionId) ?? 0;
+      this.syncSystemMessagesFromHistory(sessionId, history.messages, {
+        previousCountKnown: previousHistoryCountKnown,
+        previousCount: previousHistoryCount,
+      });
+
+      // Determine if this is a channel session (for Discord/QQ text normalization)
+      const isChannel = this.channelSessionSync
+        && !isManagedSessionKey(sessionKey)
+        && this.channelSessionSync.isChannelSessionKey(sessionKey);
+      const isDiscord = sessionKey.includes(':discord:');
+      const isQQ = sessionKey.includes(':qqbot:');
+      const isPopo = sessionKey.includes(':moltbot-popo:');
+      const isFeishu = sessionKey.includes(':feishu:');
+
+      // Platform flags for text normalization (shared by auth + local)
+      const platformFlags: PlatformFlags = { isDiscord, isQQ, isPopo, isFeishu };
+
+      if (isChannel) {
+        this.syncChannelSessionModelOverride({
+          coworkSessionId: sessionId,
+          openClawSessionKey: sessionKey,
+          state: extractChannelSessionModelStateFromHistory(history.messages),
+        });
+      }
+
+      // Extract authoritative user/assistant entries from gateway history
+      const authoritativeEntries: ReconciledConversationEntry[] = [];
+      for (const entry of extractGatewayHistoryEntries(history.messages)) {
+        const role = entry.role;
+        if (role !== 'user' && role !== 'assistant') continue;
+        const text = normalizeEntryText(role, entry.text, platformFlags);
+        const mediaMetadata = role === 'user' ? buildGatewayMediaMetadata(entry) : undefined;
+        if ((!text && !mediaMetadata) || shouldSuppressHeartbeatText(role, text)) continue;
+        // Carry usage/model metadata for assistant messages and local media refs for user messages.
+        let metadata: Record<string, unknown> | undefined;
+        if (role === 'user') {
+          metadata = mediaMetadata;
+        } else if (role === 'assistant' && (entry.usage || entry.model)) {
+          metadata = {};
+          if (entry.usage) {
+            metadata.usage = {
+              ...(entry.usage.input != null && { inputTokens: entry.usage.input }),
+              ...(entry.usage.output != null && { outputTokens: entry.usage.output }),
+            };
+          }
+          if (entry.model) {
+            metadata.model = entry.model;
+            this.logAssistantModelLabel(
+              'history-reconcile',
+              sessionId,
+              null,
+              undefined,
+              entry.model,
+              `entry=${authoritativeEntries.length + 1} gatewayHistory=${history.messages.length}`,
+            );
+          }
+        }
+        authoritativeEntries.push({
+          role: role as 'user' | 'assistant',
+          text,
+          ...(metadata && { metadata }),
+          ...(entry.timestamp != null && { timestamp: entry.timestamp }),
+        });
+      }
+
+      // For channel sessions, append file paths from "message" tool calls
+      if (isChannel && authoritativeEntries.length > 0) {
+        const sentFilePaths = extractSentFilePathsFromHistory(history.messages);
+        if (sentFilePaths.length > 0) {
+          const lastAssistantIdx = authoritativeEntries.findLastIndex(e => e.role === 'assistant');
+          if (lastAssistantIdx >= 0) {
+            const fileLinks = sentFilePaths
+              .map((fp) => `[${path.basename(fp)}](${fp})`)
+              .join('\n');
+            authoritativeEntries[lastAssistantIdx] = {
+              ...authoritativeEntries[lastAssistantIdx],
+              text: `${authoritativeEntries[lastAssistantIdx].text}\n\n${fileLinks}`,
+            };
+          }
+        }
+      }
+
+      if (authoritativeEntries.length === 0) {
+        console.log('[Reconcile] no user/assistant entries in history — sessionId:', sessionId);
+        this.channelSyncCursor.set(sessionId, 0);
+        return;
+      }
+
+      // Collect local user/assistant messages for comparison
+      // Apply the same normalization as authoritativeEntries so alignment
+      // works even when local messages still carry raw platform prefixes.
+      let localMessages = this.store.getRecentConversationMessages(sessionId, limit);
+      let localEntries = buildLocalReconciledEntries(localMessages, platformFlags);
+
+      // Fast path: if already in sync, skip
+      const isInSync = localEntries.length === authoritativeEntries.length
+        && localEntries.every((entry, idx) =>
+          entry.role === authoritativeEntries[idx].role
+          && entry.text === authoritativeEntries[idx].text
+          && isSameReconciledEntry(entry, authoritativeEntries[idx]),
+        );
+
+      if (isInSync) {
+        console.log('[Reconcile] already in sync — sessionId:', sessionId, 'entries:', localEntries.length);
+        this.channelSyncCursor.set(sessionId, authoritativeEntries.length);
+        return;
+      }
+
+      // Tail-alignment: find where the gateway window overlaps local history.
+      let alignment = findTailAlignment(localEntries, authoritativeEntries);
+      let tailState = getReconciliationTailState(localEntries, authoritativeEntries, alignment);
+
+      // A bounded tail is enough for every steady-state poll. Only expand the
+      // local transcript when a replacement is already necessary, otherwise a
+      // gateway window of `limit` entries could truncate an older local prefix.
+      if (!tailState?.isInSync && localMessages.length === limit) {
+        const allLocalMessages = this.store.getAllConversationMessages(sessionId);
+        if (allLocalMessages.length > localMessages.length) {
+          console.debug(
+            '[Reconcile] expanding local history before replacement — sessionId:', sessionId,
+            'recent:', localMessages.length, 'all:', allLocalMessages.length,
+          );
+          localMessages = allLocalMessages;
+          localEntries = buildLocalReconciledEntries(localMessages, platformFlags);
+          alignment = findTailAlignment(localEntries, authoritativeEntries);
+          tailState = getReconciliationTailState(localEntries, authoritativeEntries, alignment);
+        }
+      }
+
+      let entriesToStore: ReconciledConversationEntry[];
+
+      if (tailState?.isInSync && alignment) {
+        console.log(
+          '[Reconcile] tail in sync — sessionId:', sessionId,
+          'preserved:', alignment.localIdx, 'tail:', tailState.localTail.length,
+          'authSkipped:', alignment.authIdx,
+        );
+        this.channelSyncCursor.set(sessionId, authoritativeEntries.length);
+        return;
+      }
+
+      if (tailState && alignment) {
+        // Gateway covers only the tail — preserve older local messages
+        // Concat preserved prefix with authoritative tail
+        entriesToStore = [
+          ...localEntries.slice(0, alignment.localIdx),
+          ...tailState.authoritativeTail,
+        ];
+        console.log(
+          '[Reconcile] tail replace — sessionId:', sessionId,
+          'preserved:', alignment.localIdx, 'auth:', tailState.authoritativeTail.length,
+          'authSkipped:', alignment.authIdx,
+          'total:', entriesToStore.length,
+        );
+      } else {
+        // alignment.localIdx === 0 (gateway covers full range) or no overlap
+        // In both cases: full replace to ensure dashboard consistency —— 但本地
+        // 独有的**尾部**必须保住：它可能刚从另一条通道写进来、还来不及进 gateway
+        // 的 history（2026-10-13 客户机实证：同一会话点「重试」走的是
+        // `lobsterai: webchat` 通道，永远不在钉钉 session 的 gateway history 里，
+        // 全量替换把刚出现的内容几秒后抹回一小时前 —— 判据与边界见
+        // collectLocalOnlyTailEntries）。
+        const localOnlyTail = collectLocalOnlyTailEntries(authoritativeEntries, localEntries);
+        entriesToStore = localOnlyTail.length > 0
+          ? [...authoritativeEntries, ...localOnlyTail]
+          : authoritativeEntries;
+        console.log(
+          '[Reconcile] full replace — sessionId:', sessionId,
+          'local:', localEntries.length, '→ auth:', authoritativeEntries.length,
+          'alignIdx:', alignment?.localIdx ?? -1,
+          'preservedLocalTail:', localOnlyTail.length,
+        );
+      }
+
+      // Neither branch above can see the「定时任务已发起」message the app wrote
+      // itself: the engine's transcript has no counterpart for it (the task was
+      // not sent in this conversation — the delivery mirror only carries the
+      // result), so tail alignment never matches it and both branches drop it.
+      // Merge it back so the task message the user just watched appear does not
+      // vanish the moment the run settles.
+      entriesToStore = mergePendingScheduledTaskRunEntries(entriesToStore, localEntries);
+
+      this.store.replaceConversationMessages(sessionId, applyLocalTimestampsToEntries(entriesToStore, localEntries));
+      this.channelSyncCursor.set(sessionId, authoritativeEntries.length);
+
+      // Notify renderer to refresh
+      this.notifySessionsChanged(sessionId);
+    } catch (error) {
+      console.warn('[Reconcile] failed — sessionId:', sessionId, 'error:', error);
+    }
+  }
+
+  private async syncLatestChannelUserMessage(sessionId: string, sessionKey: string): Promise<void> {
+    const client = this.gatewayClient;
+    if (!client) {
+      console.log('[ChannelSync] no gateway client, skipping latest channel user sync');
+      return;
+    }
+
+    const history = await client.request<{ messages?: unknown[] }>('chat.history', {
+      sessionKey,
+      limit: FINAL_HISTORY_SYNC_LIMIT,
+      maxChars: CHAT_HISTORY_TEXT_MAX_CHARS,
+    }, { timeoutMs: 10_000 });
+    if (!Array.isArray(history?.messages) || history.messages.length === 0) {
+      this.channelSyncCursor.set(sessionId, 0);
+      return;
+    }
+
+    this.markGatewayHistoryWindowConsumed(sessionId, history.messages);
+    this.syncChannelUserMessages(
+      sessionId,
+      history.messages,
+      true,
+      sessionKey.includes(':discord:'),
+      sessionKey.includes(':qqbot:'),
+      sessionKey.includes(':moltbot-popo:'),
+      sessionKey.includes(':feishu:'),
+    );
+  }
+
+  private async syncFinalAssistantWithHistory(
+    sessionId: string,
+    turn: ActiveTurn,
+    options: {
+      requireActiveTurn?: boolean;
+      suppressPlanModeWrapping?: boolean;
+    } = {},
+  ): Promise<void> {
+    console.debug('[OpenClawRuntime] syncFinalAssistant — sessionId:', sessionId);
+    const client = this.gatewayClient;
+    if (!client) {
+      console.debug('[OpenClawRuntime] syncFinalAssistant — no gateway client, skipping');
+      turn.finalHistorySyncErrored = true;
+      return;
+    }
+
+    try {
+      const retryDelaysMs = [0, 120, 250, 500];
+      let historyMessages: unknown[] | null = null;
+      let canonicalText = '';
+      // 本轮正文在引擎侧的真实时刻，落库时回填，别让界面把耗时算成 0（见 helper）。
+      let canonicalAssistantTimestamp: number | undefined;
+      let isChannel = false;
+
+      for (const delayMs of retryDelaysMs) {
+        if (
+          options.requireActiveTurn
+          && (
+            this.activeTurns.get(sessionId) !== turn
+            || turn.stopRequested
+          )
+        ) {
+          console.debug('[OpenClawRuntime] syncFinalAssistant — inactive turn, skipping');
+          return;
+        }
+        if (delayMs > 0) {
+          await sleep(delayMs);
+        }
+
+        const history = await client.request<{ messages?: unknown[] }>('chat.history', {
+          sessionKey: turn.sessionKey,
+          limit: FINAL_HISTORY_SYNC_LIMIT,
+          maxChars: CHAT_HISTORY_TEXT_MAX_CHARS,
+        }, { timeoutMs: 8_000 });
+        if (
+          options.requireActiveTurn
+          && (
+            this.activeTurns.get(sessionId) !== turn
+            || turn.stopRequested
+          )
+        ) {
+          console.debug('[OpenClawRuntime] syncFinalAssistant — turn stopped during history request');
+          return;
+        }
+        const msgCount = Array.isArray(history?.messages) ? history.messages.length : 0;
+        console.debug('[OpenClawRuntime] syncFinalAssistant — chat.history returned', msgCount, 'messages');
+        if (!Array.isArray(history?.messages) || history.messages.length === 0) {
+          this.gatewayHistoryCountBySession.set(sessionId, 0);
+          continue;
+        }
+
+        historyMessages = history.messages;
+        logThinkingDiagnostic(
+          'history-final-reconcile',
+          `sessionId=${sessionId}`,
+          `attemptDelayMs=${delayMs}`,
+          `messages=${history.messages.length}`,
+          summarizeCurrentTurnThinkingHistoryForDiagnostics(history.messages),
+        );
+        const previousHistoryCountKnown = this.gatewayHistoryCountBySession.has(sessionId);
+        const previousHistoryCount = this.gatewayHistoryCountBySession.get(sessionId) ?? 0;
+        this.syncSystemMessagesFromHistory(sessionId, history.messages, {
+          previousCountKnown: previousHistoryCountKnown,
+          previousCount: previousHistoryCount,
+        });
+
+        isChannel = Boolean(
+          this.channelSessionSync
+          && !isManagedSessionKey(turn.sessionKey)
+          && this.channelSessionSync.isChannelSessionKey(turn.sessionKey)
+        );
+        if (isChannel) {
+          const latestOnly = this.reCreatedChannelSessionIds.has(sessionId);
+          this.syncChannelUserMessages(sessionId, history.messages, latestOnly, turn.sessionKey.includes(':discord:'), turn.sessionKey.includes(':qqbot:'), turn.sessionKey.includes(':moltbot-popo:'), turn.sessionKey.includes(':feishu:'));
+        }
+
+        if (!this.isCurrentTurnToken(sessionId, turn.turnToken)) {
+          console.debug('[OpenClawRuntime] syncFinalAssistant — stale turn token, skipping');
+          return;
+        }
+
+        this.syncToolResultsFromHistory(sessionId, turn, history.messages);
+        const historyToolWork = inspectCurrentTurnToolWork(history.messages);
+        turn.lastHistoryHadToolWork = historyToolWork.hasToolWork;
+        turn.lastHistoryToolResultCharCount = historyToolWork.toolResultChars;
+
+        // Use turn-aware extraction for ALL session types.
+        // The previous non-channel backward scan could return stale assistant text
+        // from a prior turn when the gateway rejected the current run (empty final).
+        const rawCanonicalText = extractCurrentTurnAssistantText(history.messages);
+        // chat.history 是原始 transcript，模型写成正文的工具调用 XML 还在里面
+        // （引擎的显示投影剥掉了它，所以 chat.final 才是空的）。不在这剥一层，
+        // `</minimax:tool_call>` 这类残渣会跟着正文落库、一路漏到界面上。
+        canonicalText = stripToolCallXmlFromAssistantText(rawCanonicalText);
+        if (rawCanonicalText.trim()) {
+          turn.finalHistorySawAssistantText = true;
+        }
+
+        if (!canonicalText && historyTailLooksLikeContextMaintenance(history.messages)) {
+          turn.hasContextMaintenanceTool = true;
+          console.debug('[OpenClawRuntime] detected context maintenance from final history tail.');
+          break;
+        }
+
+        if (canonicalText) {
+          canonicalAssistantTimestamp = extractLastAssistantTimestampInTurn(history.messages);
+          break;
+        }
+      }
+
+      if (historyMessages) {
+        // 读到历史了 —— 本轮兜底不再是「没跑成」，把失败标志清掉（同一轮里
+        // handleChatFinal 与 deferred completion 会各调一次本函数）。
+        turn.finalHistorySyncErrored = false;
+        // Preserve OpenClaw's assistant/tool ordering instead of collapsing all
+        // reasoning from the turn into one trailing message. This also runs for
+        // thinking-only turns that have no canonical visible text.
+        collectGeneratedSkillCatalogReadIds(historyMessages).forEach(toolCallId => (
+          turn.generatedSkillCatalogReadToolCallIds.add(toolCallId)
+        ));
+        this.thinkingController.reconcile(
+          sessionId,
+          turn,
+          sanitizeGeneratedSkillCatalogThinkingHistory(historyMessages) as unknown[],
+          true,
+        );
+      }
+
+      if (!historyMessages || !canonicalText) {
+        console.debug('[OpenClawRuntime] syncFinalAssistant — no canonical text found');
+        return;
+      }
+
+      // For channel sessions, append file paths from "message" tool calls as clickable links
+      if (isChannel) {
+        const sentFilePaths = extractSentFilePathsFromHistory(historyMessages);
+        if (sentFilePaths.length > 0) {
+          console.debug('[OpenClawRuntime] syncFinalAssistant — found sent file paths:', sentFilePaths);
+          const fileLinks = sentFilePaths
+            .map((fp) => `[${path.basename(fp)}](${fp})`)
+            .join('\n');
+          canonicalText = `${canonicalText}\n\n${fileLinks}`;
+        }
+      }
+
+      if (turn.planMode && !options.suppressPlanModeWrapping) {
+        canonicalText = ensurePlanModeProposedPlanBlock(canonicalText);
+      }
+
+      console.debug('[OpenClawRuntime] syncFinalAssistant — canonicalText.length:', canonicalText.length);
+
+      // For managed sessions: extract the last assistant segment directly from history
+      // instead of using committedAssistantText for prefix slicing.
+      // committedAssistantText is built from streaming data which may have been corrupted
+      // by the gateway's appendUniqueSuffix overlap detection.
+      let canonicalSegmentText = isManagedSessionKey(turn.sessionKey)
+        ? extractLastAssistantSegmentInTurn(historyMessages!)
+        : this.resolveAssistantSegmentText(turn, canonicalText);
+      if (turn.planMode && !options.suppressPlanModeWrapping) {
+        canonicalSegmentText = ensurePlanModeProposedPlanBlock(canonicalSegmentText);
+      }
+      console.debug('[Debug:syncFinal] canonicalSegmentText length:', canonicalSegmentText.length,
+        'committed.length:', turn.committedAssistantText.length,
+        'segment:', canonicalSegmentText.slice(0, 80));
+      turn.currentText = canonicalText;
+      turn.currentAssistantSegmentText = canonicalSegmentText;
+
+      if (!canonicalSegmentText) {
+        return;
+      }
+
+      if (!turn.planMode) {
+        this.removeRedundantFinalPrefixSegment(sessionId, turn.assistantMessageId, canonicalSegmentText);
+      }
+
+      if (!turn.assistantMessageId) {
+        const committedMessageId = this.reuseCommittedAssistantMessage(sessionId, turn, canonicalSegmentText);
+        if (committedMessageId) {
+          turn.assistantMessageId = committedMessageId;
+          return;
+        }
+
+        const reusedMessageId = this.reuseFinalAssistantMessage(sessionId, canonicalSegmentText, turn.model);
+        if (reusedMessageId) {
+          turn.assistantMessageId = reusedMessageId;
+          return;
+        }
+
+        const assistantMessage = this.store.addMessage(sessionId, {
+          type: 'assistant',
+          content: canonicalSegmentText,
+          metadata: this.buildFinalAssistantMetadata(
+            sessionId,
+            null,
+            turn.model || this.resolveCurrentModelForSession(sessionId),
+          ),
+        }, canonicalAssistantTimestamp);
+        turn.assistantMessageId = assistantMessage.id;
+        this.emit('message', sessionId, assistantMessage);
+        return;
+      }
+
+      const session = this.store.getSession(sessionId);
+      const currentMessage = session?.messages.find((message) => message.id === turn.assistantMessageId);
+      const currentText = currentMessage?.content.trim() ?? '';
+      const finalMetadata = this.buildFinalAssistantMetadata(
+        sessionId,
+        turn.assistantMessageId,
+        turn.model || this.resolveCurrentModelForSession(sessionId),
+      );
+      if (canonicalSegmentText === currentText) {
+        // Content matches but renderer may not have received the last throttled update.
+        // Force-emit so the UI shows the final text.
+        this.store.updateMessage(sessionId, turn.assistantMessageId, {
+          metadata: finalMetadata,
+        });
+        this.emit('messageUpdate', sessionId, turn.assistantMessageId, canonicalSegmentText, finalMetadata);
+        return;
+      }
+
+      console.debug('[Debug:syncFinal] updating last segment:', currentText.length, '->', canonicalSegmentText.length);
+      this.store.updateMessage(sessionId, turn.assistantMessageId, {
+        content: canonicalSegmentText,
+        metadata: finalMetadata,
+      });
+      this.emit('messageUpdate', sessionId, turn.assistantMessageId, canonicalSegmentText, finalMetadata);
+    } catch (error) {
+      console.warn('[OpenClawRuntime] chat.history sync after final failed:', error);
+      // 兜底没跑成 —— 调用方据此把「空」判成故障而不是静默完成（见
+      // ActiveTurn.finalHistorySyncErrored）。
+      turn.finalHistorySyncErrored = true;
+    }
+  }
+
+  private collectChannelHistoryEntries(
+    historyMessages: unknown[],
+    isDiscord: boolean,
+    isQQ: boolean,
+    isPopo: boolean = false,
+    isFeishu: boolean = false,
+  ): ChannelHistorySyncEntry[] {
+    const historyEntries: ChannelHistorySyncEntry[] = [];
+    for (const message of historyMessages) {
+      const entry = extractGatewayHistoryEntries([message])[0];
+      if (!entry) continue;
+      const role = entry.role;
+      if (role !== 'user' && role !== 'assistant') continue;
+      let text = entry.text.trim();
+      // POPO's moltbot-popo plugin converts newlines to HTML break tags (<br />),
+      // causing raw <br /> to appear in the UI and AI conversation.
+      if (isPopo) text = text.replace(/<br\s*\/?>/gi, '\n');
+      if (isPopo && role === 'user') text = stripPopoSystemHeader(text);
+      if (isDiscord) text = stripDiscordMentions(text);
+      if (isQQ && role === 'user') text = stripQQBotSystemPrompt(text);
+      if (isFeishu && role === 'user') text = stripFeishuSystemHeader(text);
+      const metadata = role === 'user' ? buildGatewayMediaMetadata(entry) : undefined;
+      if ((text || metadata) && !shouldSuppressHeartbeatText(role, text)) {
+        historyEntries.push({
+          role: role as 'user' | 'assistant',
+          text,
+          ...(typeof entry.timestamp === 'number' ? { timestamp: entry.timestamp } : {}),
+          ...(metadata ? { metadata } : {}),
+        });
+      }
+    }
+    return historyEntries;
+  }
+
+  private collectLocalChannelEntries(sessionId: string): ChannelHistorySyncEntry[] {
+    const session = this.store.getSession(sessionId);
+    if (!session) return [];
+
+    const localEntries: ChannelHistorySyncEntry[] = [];
+    for (const msg of session.messages) {
+      if (msg.type !== 'user' && msg.type !== 'assistant') continue;
+      const text = msg.content.trim();
+      const mediaKey = getLocalMediaAttachmentsKey(msg.metadata);
+      if (!text && !mediaKey) continue;
+      localEntries.push({ role: msg.type, text, metadata: msg.metadata });
+    }
+    return localEntries;
+  }
+
+  private computeChannelHistoryFirstNewIndex(
+    localEntries: ChannelHistorySyncEntry[],
+    historyEntries: ChannelHistorySyncEntry[],
+    cursor: number,
+  ): { firstNewIdx: number; strategy: string } {
+    if (localEntries.length === 0) {
+      return { firstNewIdx: 0, strategy: 'empty-local' };
+    }
+
+    // `chat.history` is byte-bounded in OpenClaw, so the returned window can slide
+    // long before it reaches our requested count. Match the local tail against the
+    // current history prefix to find the continuation point without trusting length.
+    const maxOverlap = Math.min(localEntries.length, historyEntries.length);
+    for (let overlap = maxOverlap; overlap > 0; overlap -= 1) {
+      let matched = true;
+      for (let idx = 0; idx < overlap; idx += 1) {
+        const localEntry = localEntries[localEntries.length - overlap + idx];
+        const historyEntry = historyEntries[idx];
+        if (!isSameChannelHistoryEntry(localEntry, historyEntry)) {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) {
+        return { firstNewIdx: overlap, strategy: 'tail-overlap' };
+      }
+    }
+
+    let lastLocalUserIdx = -1;
+    for (let idx = localEntries.length - 1; idx >= 0; idx -= 1) {
+      if (localEntries[idx].role === 'user') {
+        lastLocalUserIdx = idx;
+        break;
+      }
+    }
+
+    if (lastLocalUserIdx >= 0) {
+      const lastLocalUser = localEntries[lastLocalUserIdx];
+      let prevLocalUserText: string | undefined;
+      for (let idx = lastLocalUserIdx - 1; idx >= 0; idx -= 1) {
+        if (localEntries[idx].role === 'user') {
+          prevLocalUserText = localEntries[idx].text;
+          break;
+        }
+      }
+
+      for (let idx = historyEntries.length - 1; idx >= 0; idx -= 1) {
+        if (historyEntries[idx].role !== 'user' || historyEntries[idx].text !== lastLocalUser.text) {
+          continue;
+        }
+        if (prevLocalUserText !== undefined && idx > 0) {
+          let prevHistUserText: string | undefined;
+          for (let histIdx = idx - 1; histIdx >= 0; histIdx -= 1) {
+            if (historyEntries[histIdx].role === 'user') {
+              prevHistUserText = historyEntries[histIdx].text;
+              break;
+            }
+          }
+          if (prevHistUserText !== prevLocalUserText) {
+            continue;
+          }
+        }
+        return { firstNewIdx: idx + 1, strategy: 'last-user-anchor' };
+      }
+    }
+
+    // When cursor > 0, tail-overlap and last-user-anchor (above) are the correct
+    // content-based strategies for detecting a sliding history window.  If both
+    // failed the mismatch is caused by duplicates in the local store, not by
+    // genuinely new gateway messages.  Trust the cursor — it was set to
+    // historyEntries.length at the end of the previous sync — instead of falling
+    // through to forward-match, which can produce wildly wrong firstNewIdx values
+    // when local entries are polluted (causing either an infinite re-sync loop
+    // when cursor == historyEntries.length, or a burst of old messages being
+    // re-synced when cursor < historyEntries.length).
+    //
+    // forward-match is still used when cursor == 0 (initial sync / after restart)
+    // because there is no cursor history to rely on.
+    if (cursor > 0) {
+      if (cursor >= historyEntries.length) {
+        return { firstNewIdx: historyEntries.length, strategy: 'cursor-stable' };
+      }
+      return { firstNewIdx: cursor, strategy: 'cursor-fallback' };
+    }
+
+    let localIdx = 0;
+    let forwardFirstNewIdx = 0;
+    for (let idx = 0; idx < historyEntries.length; idx += 1) {
+      if (localIdx < localEntries.length && isSameChannelHistoryEntry(historyEntries[idx], localEntries[localIdx])) {
+        localIdx += 1;
+        forwardFirstNewIdx = idx + 1;
+      }
+    }
+    if (forwardFirstNewIdx > 0) {
+      return { firstNewIdx: forwardFirstNewIdx, strategy: 'forward-match' };
+    }
+
+    if (historyEntries.length < cursor) {
+      return { firstNewIdx: 0, strategy: 'history-rewrite' };
+    }
+
+    return {
+      firstNewIdx: Math.min(cursor, historyEntries.length),
+      strategy: 'cursor-fallback',
+    };
+  }
+
+  /**
+   * Sync user messages from gateway chat.history that haven't been added to the local store yet.
+   * Used for channel-originated sessions (e.g. Telegram) where user messages arrive via the
+   * gateway rather than the LobsterAI UI.
+   *
+   * Called at the start of a new turn (via prefetchChannelUserMessages) so that user messages
+   * appear before the assistant's streaming response. Both chat and agent events are buffered
+   * during prefetch, so the replay order matches direct cowork sessions.
+   *
+   * Reconciles against the local tail instead of trusting history length/cursor alone,
+   * because OpenClaw's `chat.history` window can slide due to byte limits well before
+   * the requested message count is reached.
+   */
+  private syncChannelUserMessages(sessionId: string, historyMessages: unknown[], latestOnly = false, isDiscord = false, isQQ = false, isPopo = false, isFeishu = false): void {
+    const historyEntries = this.collectChannelHistoryEntries(historyMessages, isDiscord, isQQ, isPopo, isFeishu);
+
+    const cursor = this.channelSyncCursor.get(sessionId) ?? 0;
+
+    // When latestOnly is true (e.g. session re-created after deletion),
+    // only sync the last user message — the one that triggered this turn.
+    // Advance cursor to end so subsequent syncs don't replay old history.
+    if (latestOnly) {
+      if (historyEntries.length > 0) {
+        const lastUser = [...historyEntries].reverse().find((entry) => entry.role === 'user');
+        if (lastUser) {
+          // Dedup: skip if this message already exists locally
+          const session = this.store.getSession(sessionId);
+          // 引擎把 cron 提示词包成 `[cron:<id> <name>] <prompt>` 再追加时间块与
+          // 无人值守前言后才放进 run 的历史，而 app 在 run 一开始就把裸提示词
+          // surface 进了同一个会话。精确比对认不出这是同一条，于是每轮 run 都会
+          // 并排留下两条 user 消息 —— 渲染层剥掉 `[cron:…]` 前缀后两条长得一模
+          // 一样，用户看到的就是「任务消息发了两遍」。按提示词本体认。
+          const existingUser = session?.messages.find(
+            (m: CoworkMessage) => m.type === 'user'
+              && (m.content.trim() === lastUser.text || isCronPromptCoveredBy(lastUser.text, m.content)),
+          );
+          if (existingUser) {
+            if (getLocalMediaAttachmentsKey(existingUser.metadata) !== getLocalMediaAttachmentsKey(lastUser.metadata)) {
+              const nextMetadata = {
+                ...(existingUser.metadata ?? {}),
+                ...(lastUser.metadata ?? {}),
+              };
+              this.store.updateMessage(sessionId, existingUser.id, { metadata: nextMetadata });
+              this.emit('messageUpdate', sessionId, existingUser.id, existingUser.content, nextMetadata);
+            }
+          } else {
+            const userMessage = this.store.addMessage(sessionId, {
+              type: 'user',
+              content: lastUser.text,
+              metadata: lastUser.metadata ?? {},
+            }, lastUser.timestamp);
+            this.emit('message', sessionId, userMessage);
+          }
+        }
+      }
+      this.channelSyncCursor.set(sessionId, historyEntries.length);
+      return;
+    }
+
+    const localEntries = this.collectLocalChannelEntries(sessionId);
+    const { firstNewIdx } = this.computeChannelHistoryFirstNewIndex(localEntries, historyEntries, cursor);
+
+    // Sync user messages from gateway history.
+    // Only sync user messages here — assistant messages are already added by the
+    // real-time streaming pipeline (handleChatDelta / handleAgentEvent) and by
+    // syncFinalAssistantWithHistory's own addMessage/updateMessage logic.
+    //
+    // When syncing a user message, check whether the corresponding assistant response
+    // was already created locally (e.g. due to prefetch timeout where the assistant
+    // streamed before user messages were synced). If so, use insertMessageBeforeId
+    // to place the user message before the assistant — preserving correct chronological
+    // order. This handles the race condition where gateway chat.history lags behind
+    // the real-time streaming events.
+    // Collect all user message indices that need syncing:
+    // 1. Normal: user messages from firstNewIdx onwards (definitely new, no dedup)
+    // 2. Repair: user messages before firstNewIdx that are missing locally
+    //    (can happen when computeChannelHistoryFirstNewIndex's forward-match
+    //    strategy matches the assistant but skips the preceding user message)
+    const currentSession = this.store.getSession(sessionId);
+
+    // Build a count-based map of local user texts for the repair range.
+    // A simple Set<text> is wrong because users can send the same text
+    // multiple times (e.g. "你好" in turn 1 and turn 4) — the Set would
+    // dedup the second occurrence.  A count map tracks how many times each
+    // text already exists locally so we only add genuinely missing entries.
+    const localUserTextCounts = new Map<string, number>();
+    if (currentSession) {
+      for (const msg of currentSession.messages) {
+        if (msg.type === 'user') {
+          const text = msg.content.trim();
+          localUserTextCounts.set(text, (localUserTextCounts.get(text) ?? 0) + 1);
+        }
+      }
+    }
+
+    const userIndicesToSync: number[] = [];
+    // Normal range: from firstNewIdx onwards — these are definitively new messages
+    // identified by the reconciliation algorithm, sync unconditionally.
+    for (let i = firstNewIdx; i < historyEntries.length; i++) {
+      if (historyEntries[i].role === 'user') {
+        userIndicesToSync.push(i);
+      }
+    }
+    // Repair range: before firstNewIdx, check for entries missing locally.
+    // Use count-based matching: consume one local occurrence per history entry.
+    // Entries with no remaining local count are missing and need to be synced.
+    const repairCounts = new Map(localUserTextCounts);
+    for (let i = 0; i < firstNewIdx; i++) {
+      if (historyEntries[i].role !== 'user') continue;
+      const remaining = repairCounts.get(historyEntries[i].text) ?? 0;
+      if (remaining > 0) {
+        repairCounts.set(historyEntries[i].text, remaining - 1);
+      } else {
+        userIndicesToSync.push(i);
+      }
+    }
+
+    for (const idx of userIndicesToSync) {
+      const entry = historyEntries[idx];
+
+      // Find the next assistant entry in history after this user entry, then
+      // look for a matching local assistant message. If found, insert the user
+      // message before it to maintain correct chronological order.
+      let insertBeforeId: string | null = null;
+      if (currentSession) {
+        for (let j = idx + 1; j < historyEntries.length; j++) {
+          if (historyEntries[j].role !== 'assistant') continue;
+          const assistantText = historyEntries[j].text;
+          // Match by content prefix — local text may be segmented or truncated
+          const matchPrefix = assistantText.slice(0, 100);
+          const localMatch = currentSession.messages.find(
+            (m: CoworkMessage) => m.type === 'assistant' && m.content.trim().startsWith(matchPrefix),
+          );
+          if (localMatch) {
+            insertBeforeId = localMatch.id;
+          }
+          break;
+        }
+      }
+
+      let userMessage;
+      if (insertBeforeId) {
+        userMessage = this.store.insertMessageBeforeId(sessionId, insertBeforeId, {
+          type: 'user',
+          content: entry.text,
+          metadata: entry.metadata ?? {},
+        }, entry.timestamp);
+        console.debug('[syncChannelUserMessages] inserted user message before assistant, sessionId:', sessionId);
+      } else {
+        userMessage = this.store.addMessage(sessionId, {
+          type: 'user',
+          content: entry.text,
+          metadata: entry.metadata ?? {},
+        }, entry.timestamp);
+      }
+      this.emit('message', sessionId, userMessage);
+    }
+
+    this.channelSyncCursor.set(sessionId, historyEntries.length);
+  }
+
+  private getUserMessageCount(sessionId: string): number {
+    const session = this.store.getSession(sessionId);
+    if (!session) return 0;
+    return session.messages.filter((m: CoworkMessage) => m.type === 'user').length;
+  }
+
+  /**
+   * Sync full conversation history for a newly discovered channel session.
+   * Adds both user and assistant messages to the local CoworkStore in order.
+   * Skipped if the session has already been fully synced.
+   *
+   * Uses position-based matching to avoid false dedup of identical-content messages.
+   */
+
+  private async syncFullChannelHistory(sessionId: string, sessionKey: string): Promise<void> {
+    if (this.fullySyncedSessions.has(sessionId)) return;
+    this.fullySyncedSessions.add(sessionId);
+
+    try {
+      await this.syncSessionHistoryFromGateway(sessionId, sessionKey, { isFullSync: true });
+    } catch (error) {
+      console.error('[ChannelSync] syncFullChannelHistory: error:', error);
+      // Remove from synced set so retry is possible
+      this.fullySyncedSessions.delete(sessionId);
+    }
+  }
+
+  /**
+   * Incremental sync for an already-known channel session.
+   * Delegates to reconcileWithHistory which handles diff and update.
+   */
+  private async incrementalChannelSync(sessionId: string, sessionKey: string): Promise<void> {
+    // 重建会话先补最新一条 user 消息（保持原有意图：不把重建前的历史灌回来），
+    // 但**不能就此 return**。该标记只由 cleanupSessionTurn / onSessionDeleted 清除，
+    // 而渠道 run 的终态事件不保证到达 app 侧；标记一旦残留，这里就会永久只同步
+    // user 消息 —— 助手回复再无增量来路，界面停在上一条 user 消息不动，直到某个
+    // 全量路径（如 cron 投递）把整轮一次性补齐。这正是「整轮跑完才一次性冒出」。
+    if (this.reCreatedChannelSessionIds.has(sessionId)) {
+      // 正常流程下该标记应在 cleanupSessionTurn 里清掉；一旦这里持续命中，
+      // 就说明渠道 run 的终态事件没到达 app、标记残留了（本次 bug 的直接证据）。
+      console.log('[ChannelSync] incremental sync in re-created session mode — sessionId:', sessionId);
+      await this.syncLatestChannelUserMessage(sessionId, sessionKey);
+    }
+
+    await this.syncSessionHistoryFromGateway(sessionId, sessionKey);
+  }
+
+  /**
+   * 给渠道会话注册引擎侧的「会话消息订阅」。
+   *
+   * 引擎（gateway/server-chat）投递 chat/agent 事件时，投递目标由
+   * `deliverySessionKeys.flatMap(k => [...sessionMessageSubscribers.get(k)])` 决定：
+   * 没有订阅者的连接拿不到任何实时事件。本地会话是 app 自己发起的 run，走
+   * control-ui 可见路径；渠道会话（钉钉等）的 run 由 connector 发起，不在那条
+   * 路径上，而 app 历史上从未调用过 sessions.messages.subscribe —— 于是 app 侧
+   * 对渠道会话完全没有实时通道，只能等每 CHANNEL_POLL_INTERVAL_MS 一轮的历史
+   * 同步。这正是「消息不逐条出现、整轮跑完才一次性冒出、也没有加载中状态」。
+   *
+   * 幂等：同一 sessionKey 只订阅一次；失败时移出集合，下一轮轮询会重试。
+   */
+  private ensureChannelMessageSubscription(sessionKey: string): void {
+    if (!sessionKey) return;
+    if (this.subscribedChannelMessageKeys.has(sessionKey)) return;
+    const client = this.gatewayClient;
+    if (!client) return;
+    this.subscribedChannelMessageKeys.add(sessionKey);
+    void client.request('sessions.messages.subscribe', { key: sessionKey }, {
+      timeoutMs: OpenClawRuntimeAdapter.GATEWAY_SESSION_SUBSCRIBE_TIMEOUT_MS,
+    })
+      .then((result) => {
+        // 必须检查引擎的确认位：RPC 返回不等于订阅生效（权限、key 不合法等都会
+        // 让引擎回 subscribed:false）。不检查就会打出「已订阅」的假成功日志。
+        if ((result as { subscribed?: boolean } | undefined)?.subscribed !== true) {
+          this.subscribedChannelMessageKeys.delete(sessionKey);
+          console.warn(
+            '[ChannelSync] channel session message subscription NOT confirmed:',
+            sessionKey,
+            JSON.stringify(result),
+          );
+          return;
+        }
+        console.log('[ChannelSync] subscribed to channel session message events:', sessionKey);
+      })
+      .catch((error) => {
+        this.subscribedChannelMessageKeys.delete(sessionKey);
+        console.warn('[ChannelSync] failed to subscribe to channel session message events:', sessionKey, error);
+      });
+  }
+
+  /**
+   * Trigger an immediate incremental sync after a channel session turn completes,
+   * so that the renderer sees the latest messages without waiting for the next poll.
+   */
+  private syncChannelAfterTurn(sessionId: string, sessionKey: string): void {
+    if (!this.channelSessionSync || !sessionKey) return;
+    if (!this.channelSessionSync.isChannelSessionKey(sessionKey)) return;
+    if (!this.fullySyncedSessions.has(sessionId)) return;
+
+    void this.syncSessionHistoryFromGateway(sessionId, sessionKey).catch((err) => {
+      console.warn('[ChannelSync] post-turn incremental sync failed for', sessionKey, err);
+    });
+  }
+
+  private cleanupSessionTurn(sessionId: string): void {
+    const turn = this.activeTurns.get(sessionId);
+    if (turn) {
+      // Clear client-side timeout watchdog
+      if (turn.timeoutTimer) {
+        clearTimeout(turn.timeoutTimer);
+        turn.timeoutTimer = undefined;
+      }
+      if (turn.lifecycleEndFallbackTimer) {
+        clearTimeout(turn.lifecycleEndFallbackTimer);
+        turn.lifecycleEndFallbackTimer = undefined;
+      }
+      if (turn.planModeSafetyRecoveryTimer) {
+        clearTimeout(turn.planModeSafetyRecoveryTimer);
+        turn.planModeSafetyRecoveryTimer = undefined;
+      }
+      // 限流轮的延迟重驱定时器（见 scheduleTurnRecoveryReDrive）。走到这里说明
+      // turn 已经结束/被顶掉，等待中的那一轮不能复活。
+      if (turn.turnRecoveryTimer) {
+        clearTimeout(turn.turnRecoveryTimer);
+        turn.turnRecoveryTimer = undefined;
+      }
+      if (turn.finalCompletionTimer) {
+        clearTimeout(turn.finalCompletionTimer);
+        turn.finalCompletionTimer = undefined;
+        turn.finalCompletionRunId = undefined;
+        turn.finalCompletionFlushOnLifecycleEnd = undefined;
+        turn.finalCompletionAllowLateContinuation = undefined;
+      }
+      if (turn.hasContextMaintenanceTool || turn.hasContextCompactionEvent || turn.pendingRecoverableFollowup || turn.pendingOpenClawRetry) {
+        this.emitContextMaintenance(sessionId, false);
+      }
+      // The compaction end event can be dropped when the run closes first
+      // (late agent events for closed runs are discarded), which would leave
+      // the persisted compaction message spinning forever.
+      const compactionMessage = this.getSessionMessage(sessionId, turn.contextCompactionMessageId);
+      if (compactionMessage?.metadata?.status === ContextCompactionStatus.Running) {
+        this.updateContextCompactionMessage(sessionId, turn, ContextCompactionStatus.Failed, Date.now());
+        console.warn(
+          `[OpenClawRuntime] finalized a running context compaction message as failed during turn cleanup for session ${sessionId}.`,
+        );
+      }
+      // Cancel any pending throttled messageUpdate timer for this turn
+      if (turn.assistantMessageId) {
+        this.clearPendingMessageUpdate(turn.assistantMessageId);
+        this.lastMessageUpdateEmitTime.delete(turn.assistantMessageId);
+        this.clearPendingStoreUpdate(turn.assistantMessageId);
+        this.lastStoreUpdateTime.delete(turn.assistantMessageId);
+      }
+      this.turnHistorySync.clearSession(sessionId);
+      const shouldRememberClosedRunIds = !turn.suppressRecentlyClosedRunIdsOnCleanup;
+      const allowRetryReopen = Boolean(
+        turn.allowRecentlyClosedRunRetryReopenOnCleanup
+        || turn.suppressRecentlyClosedRunIdsOnCleanup
+      );
+      turn.knownRunIds.forEach((knownRunId) => {
+        if (shouldRememberClosedRunIds || allowRetryReopen) {
+          this.rememberRecentlyClosedRunId(knownRunId, {
+            sessionId,
+            sessionKey: turn.sessionKey,
+            allowRetryReopen,
+          });
+        }
+        this.sessionIdByRunId.delete(knownRunId);
+        this.pendingAgentEventsByRunId.delete(knownRunId);
+        this.lastChatSeqByRunId.delete(knownRunId);
+        this.lastAgentSeqByRunId.delete(knownRunId);
+      });
+    }
+    const completedNormally = typeof this.store.getSession === 'function'
+      && this.store.getSession(sessionId)?.status === 'completed';
+    if (completedNormally) {
+      this.refreshContinuityCapsule(sessionId, ContinuityCapsuleSource.PostRun);
+    }
+    this.activeTurns.delete(sessionId);
+    setCoworkProxySessionId(null);
+    if (completedNormally) {
+      setTimeout(() => this.startPendingGoalContinuation(sessionId), 0);
+    } else {
+      this.pendingGoalContinuations.delete(sessionId);
+    }
+    // NOTE: Do NOT clear lastSystemPromptBySession here — it must persist
+    // across turns so that the system prompt is only injected on the first
+    // turn of a session (or when it actually changes).  Cleanup happens in
+    // onSessionDeleted() when the session is removed entirely.
+    this.reCreatedChannelSessionIds.delete(sessionId);
+  }
+
+  private startPendingGoalContinuation(sessionId: string): void {
+    const pending = this.pendingGoalContinuations.get(sessionId);
+    if (!pending) return;
+    this.pendingGoalContinuations.delete(sessionId);
+    const session = this.store.getSession(sessionId);
+    if (!session) return;
+    if (this.activeTurns.has(sessionId)) {
+      this.pendingGoalContinuations.set(sessionId, pending);
+      return;
+    }
+    console.debug(
+      '[OpenClawRuntime] starting queued goal continuation after active turn completed.',
+      `Session ${sessionId}.`,
+      `Action ${pending.action}.`,
+    );
+    void this.continueSession(sessionId, pending.prompt, {
+      skipInitialUserMessage: pending.skipInitialUserMessage,
+      systemPrompt: pending.systemPrompt ?? session.systemPrompt,
+    }).catch((error) => {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error('[OpenClawRuntime] failed to start queued goal continuation:', error);
+      this.store.updateSession(sessionId, { status: 'error' });
+      this.emit('error', sessionId, message);
+    });
+  }
+
+  /**
+   * Start a client-side timeout watchdog for a turn.
+   * Fires after the server-side timeout + grace period, recovering the UI
+   * if the gateway fails to deliver the abort/final event.
+   */
+  private startTurnTimeoutWatchdog(sessionId: string): void {
+    const turn = this.activeTurns.get(sessionId);
+    if (!turn) return;
+    const timeoutMs = this.agentTimeoutSeconds * 1000
+      + OpenClawRuntimeAdapter.CLIENT_TIMEOUT_GRACE_MS;
+    turn.timeoutTimer = setTimeout(() => {
+      const currentTurn = this.activeTurns.get(sessionId);
+      if (!currentTurn || currentTurn.turnToken !== turn.turnToken) return;
+      const elapsedSec = ((Date.now() - currentTurn.startedAtMs) / 1000).toFixed(1);
+      console.warn(
+        `[AbortDiag] client-side timeout watchdog fired`,
+        `sessionId=${sessionId}`,
+        `runId=${currentTurn.runId}`,
+        `elapsed=${elapsedSec}s`,
+        `watchdogMs=${timeoutMs}`,
+        `— gateway did not deliver abort event`,
+      );
+      this.handleChatAborted(sessionId, currentTurn);
+    }, timeoutMs);
+  }
+
+  // ── Subagent public API (delegated to SubagentTracker) ──────────────────
+
+  listSubagentRuns(parentSessionId: string) {
+    return this.subagentTracker.listSubagentRuns(parentSessionId);
+  }
+
+  listSubagentRunsByAgent(agentId: string, limit: number, offset: number) {
+    return this.subagentTracker.listSubagentRunsByAgent(agentId, limit, offset);
+  }
+
+  async getSubTaskHistory(
+    parentSessionId: string,
+    agentId: string,
+    sessionKey?: string,
+  ) {
+    return this.subagentTracker.getSubTaskHistory(parentSessionId, agentId, sessionKey);
+  }
+
+  async deleteSubagentSession(parentSessionId: string, runId: string): Promise<boolean> {
+    return this.subagentTracker.deleteSubagentRun(parentSessionId, runId);
+  }
+
+  /**
+   * Called when a session is deleted from the store.
+   * Purges all in-memory references so that new channel messages
+   * with the same sessionKey can create a fresh session.
+   */
+  onSessionDeleted(sessionId: string): void {
+    this.discardPendingBtwRunsForSession(sessionId);
+    this.configRestartImWorkloads.forgetSession(sessionId);
+    this.cronHistoryCursorBySession.delete(sessionId);
+
+    // Remove sessionIdBySessionKey entries pointing to this session
+    const removedKeys: string[] = [];
+    for (const [key, id] of this.sessionIdBySessionKey.entries()) {
+      if (id === sessionId) {
+        this.sessionIdBySessionKey.delete(key);
+        const cronKey = parseOpenClawCronSessionKey(key);
+        if (cronKey && this.latestCronSessionKeyByCacheKey.get(cronKey.cacheKey) === key) {
+          this.latestCronSessionKeyByCacheKey.delete(cronKey.cacheKey);
+        }
+        removedKeys.push(key);
+      }
+    }
+
+    const removedChannelKeys = removedKeys.filter((key) =>
+      this.channelSessionSync?.isChannelSessionKey(key) ?? false,
+    );
+
+    // Suppress polling re-creation for deleted channel keys.
+    // Only real-time events (new IM messages) will re-create the session.
+    for (const key of removedChannelKeys) {
+      this.deletedChannelKeys.add(this.getDeletedChannelKey(key));
+      this.channelLifecycleRunBySessionKey.delete(key);
+    }
+
+    if (removedKeys.length > 0) {
+      void this.deleteGatewaySessionTranscripts(removedKeys);
+    }
+
+    // Allow polling to rediscover channel sessions
+    this.knownChannelSessionIds.delete(sessionId);
+
+    // Allow full history re-sync when session is re-created
+    this.fullySyncedSessions.delete(sessionId);
+    this.channelSyncCursor.delete(sessionId);
+    this.reCreatedChannelSessionIds.delete(sessionId);
+    this.gatewayHistoryCountBySession.delete(sessionId);
+    this.latestTurnTokenBySession.delete(sessionId);
+    this.stoppedSessions.delete(sessionId);
+    this.goalSnapshotBySessionId.delete(sessionId);
+
+    // Clean up active turn and related run-id mappings
+    this.cleanupSessionTurn(sessionId);
+
+    // Clean up pending approvals, bridged state, confirmation mode
+    this.approvalController.clearBySession(sessionId);
+    this.bridgedSessions.delete(sessionId);
+    this.continuityFullBridgeCompactedAtBySession.delete(sessionId);
+    this.workspaceRehydrationBridgeCompactedAtBySession.delete(sessionId);
+    this.confirmationModeBySession.delete(sessionId);
+    this.manuallyStoppedSessions.delete(sessionId);
+    this.sessionModelPatchStateBySession.delete(sessionId);
+    this.contextUsageInFlightBySession.delete(sessionId);
+    this.sessionModelPatchQueue.delete(sessionId);
+
+    // Propagate to channel session sync
+    if (this.channelSessionSync) {
+      this.channelSessionSync.onSessionDeleted(sessionId);
+    }
+
+    // Clean up subagent tracking state and persisted messages
+    this.subagentTracker.onSessionDeleted(sessionId);
+  }
+
+  private async deleteGatewaySessionTranscripts(sessionKeys: string[]): Promise<void> {
+    const client = this.gatewayClient;
+    if (!client) {
+      console.warn('[OpenClawRuntime] could not delete gateway session transcripts because the gateway client is unavailable');
+      return;
+    }
+
+    const uniqueKeys = Array.from(new Set(sessionKeys.filter(Boolean)));
+    for (const sessionKey of uniqueKeys) {
+      try {
+        await client.request('sessions.delete', {
+          key: sessionKey,
+          deleteTranscript: true,
+        }, { timeoutMs: OpenClawRuntimeAdapter.GATEWAY_SESSION_DELETE_TIMEOUT_MS });
+        console.log(`[OpenClawRuntime] deleted gateway session transcript for ${sessionKey}`);
+      } catch (error) {
+        console.warn(`[OpenClawRuntime] failed to delete gateway session transcript for ${sessionKey}:`, error);
+      }
+    }
+  }
+
+  /**
+   * Ensure an ActiveTurn exists for a session. Used for channel-originated sessions
+   * where new turns arrive after the previous turn was cleaned up.
+   */
+  private isSessionInStopCooldown(sessionId: string): boolean {
+    const stoppedAt = this.stoppedSessions.get(sessionId);
+    if (stoppedAt === undefined) return false;
+    if (Date.now() - stoppedAt < OpenClawRuntimeAdapter.STOP_COOLDOWN_MS) {
+      return true;
+    }
+    // Cooldown expired, remove the entry
+    this.stoppedSessions.delete(sessionId);
+    return false;
+  }
+
+  private ensureActiveTurn(sessionId: string, sessionKey: string, runId: string): void {
+    if (this.activeTurns.has(sessionId)) return;
+    if (runId && this.isRecentlyClosedRunId(runId)) {
+      console.debug('[OpenClawRuntime] suppressed active turn creation for a closed run.');
+      return;
+    }
+    // Suppress automatic turn re-creation for sessions that are still within
+    // the stop cooldown window.  This prevents late-arriving OpenClaw events
+    // (e.g. from POPO/Telegram) from restarting a stopped session.
+    if (this.isSessionInStopCooldown(sessionId)) {
+      console.log('[Debug:ensureActiveTurn] suppressed — session in stop cooldown, sessionId:', sessionId);
+      return;
+    }
+    // Once the cooldown has expired, clear the manual-stop marker so that
+    // genuinely new channel messages can create a fresh turn.  Without this,
+    // `manuallyStoppedSessions` (a permanent Set) would block all future
+    // channel events for this session until `runTurn` or `onSessionDeleted`
+    // happens to clear it.
+    // Only clear for channel/cron sessions.  Desktop sessions (lobsterai:*)
+    // must stay suppressed — the gateway may still push late MCP tool results
+    // long after the 10s cooldown expires.
+    if (this.manuallyStoppedSessions.has(sessionId)) {
+      const isChannel = this.channelSessionSync
+        && !isManagedSessionKey(sessionKey)
+        && this.channelSessionSync.isChannelSessionKey(sessionKey);
+      if (isChannel) {
+        console.log('[Debug:ensureActiveTurn] cooldown expired, clearing manuallyStoppedSessions for channel re-activation, sessionId:', sessionId);
+        this.manuallyStoppedSessions.delete(sessionId);
+      } else {
+        console.log('[Debug:ensureActiveTurn] suppressed — desktop session was manually stopped, sessionId:', sessionId);
+        return;
+      }
+    }
+    const isChannel = this.channelSessionSync
+      && !isManagedSessionKey(sessionKey)
+      && this.channelSessionSync.isChannelSessionKey(sessionKey);
+    const trackedLifecycleRunId = isChannel
+      ? this.getFreshChannelLifecycleRun(sessionKey)?.runId.trim() ?? ''
+      : '';
+    const turnRunId = runId || trackedLifecycleRunId || randomUUID();
+    const turnToken = this.nextTurnToken(sessionId);
+    console.log('[Debug:ensureActiveTurn] creating turn — sessionId:', sessionId, 'sessionKey:', sessionKey, 'runId:', turnRunId, 'isChannel:', !!isChannel, 'pendingUserSync:', !!isChannel);
+    const activeTurn: ActiveTurn = {
+      sessionId,
+      sessionKey,
+      runId: turnRunId,
+      model: this.resolveCurrentModelForSession(sessionId),
+      turnToken,
+      planMode: false,
+      knownRunIds: new Set(runId ? [runId] : [turnRunId]),
+      assistantMessageId: null,
+      committedAssistantText: '',
+      currentAssistantSegmentText: '',
+      currentText: '',
+      agentAssistantRawText: '',
+      agentAssistantTextLength: 0,
+      hasSeenAgentAssistantStream: false,
+      currentContentText: '',
+      currentContentBlocks: [],
+      sawNonTextContentBlocks: false,
+      textStreamMode: 'unknown',
+      toolUseMessageIdByToolCallId: new Map(),
+      toolResultMessageIdByToolCallId: new Map(),
+      toolResultTextByToolCallId: new Map(),
+      toolResultFinalizedToolCallIds: new Set(),
+      consecutiveToolErrorCount: 0,
+      mediaStatusPollCountByToolCallId: new Map(),
+      mediaStatusPollCountByTaskId: new Map(),
+      mediaStatusPollBaseByToolCallId: new Map(),
+      contextMaintenanceToolCallIds: new Set(),
+      planModeSuppressedToolCallIds: new Set(),
+      startedAtMs: Date.now(),
+      generatedSkillCatalogReadToolCallIds: new Set(),
+      firstResponseTiming: { turnStartedAtMs: Date.now() },
+      stopRequested: false,
+      thinking: createOpenClawThinkingTurnState(),
+      pendingUserSync: !!isChannel,
+      bufferedChatPayloads: [],
+      bufferedAgentPayloads: [],
+    };
+    this.activeTurns.set(sessionId, activeTurn);
+    if (runId) {
+      this.sessionIdByRunId.set(runId, sessionId);
+    }
+    this.store.updateSession(sessionId, { status: 'running' });
+    this.emitSessionStatus(sessionId, 'running');
+    this.startTurnTimeoutWatchdog(sessionId);
+
+    // For channel sessions, prefetch user messages before streaming starts
+    if (isChannel) {
+      this.reportChannelPromptSubmit(sessionId, sessionKey, turnRunId, activeTurn);
+      void this.prefetchChannelUserMessages(sessionId, sessionKey);
+    }
+  }
+
+  private rememberReportedChannelPromptRunId(runId: string): void {
+    if (!runId) return;
+    this.reportedChannelPromptRunIds.add(runId);
+    while (
+      this.reportedChannelPromptRunIds.size
+      > OpenClawRuntimeAdapter.REPORTED_CHANNEL_PROMPT_RUN_ID_LIMIT
+    ) {
+      const oldestRunId = this.reportedChannelPromptRunIds.values().next().value;
+      if (typeof oldestRunId !== 'string') break;
+      this.reportedChannelPromptRunIds.delete(oldestRunId);
+    }
+  }
+
+  private reportChannelPromptSubmit(
+    sessionId: string,
+    sessionKey: string,
+    runId: string,
+    activeTurn?: ActiveTurn,
+  ): void {
+    const onChannelPromptSubmit = this.options.onChannelPromptSubmit;
+    if (!onChannelPromptSubmit || !this.channelSessionSync) return;
+
+    try {
+      if (this.heartbeatSessionKeys.has(sessionKey)) return;
+
+      const channel = parseChannelSessionKey(sessionKey);
+      if (!channel || !this.channelSessionSync.isCurrentBindingKey(sessionKey)) return;
+
+      const normalizedRunId = runId.trim();
+      if (activeTurn?.promptAnalyticsReported) {
+        this.rememberReportedChannelPromptRunId(normalizedRunId);
+        return;
+      }
+      if (normalizedRunId && this.reportedChannelPromptRunIds.has(normalizedRunId)) {
+        if (activeTurn) activeTurn.promptAnalyticsReported = true;
+        return;
+      }
+
+      const session = this.store.getSession(sessionId);
+      if (!session) return;
+
+      const agentId = session.agentId?.trim() || extractAgentIdFromKey(sessionKey) || 'main';
+      const conversationState = session.messages.some(message => message.type === 'assistant')
+        ? PromptAnalyticsConversationState.ContinueSession
+        : PromptAnalyticsConversationState.NewTask;
+
+      this.rememberReportedChannelPromptRunId(normalizedRunId);
+      if (activeTurn) activeTurn.promptAnalyticsReported = true;
+
+      onChannelPromptSubmit({
+        agentId,
+        conversationState,
+        isMainAgent: agentId === 'main',
+        platform: channel.platform,
+      });
+    } catch (error) {
+      const errorName = error instanceof Error && error.name.trim()
+        ? error.name.trim()
+        : 'UnknownError';
+      console.warn(
+        `[OpenClawRuntime] failed to report IM prompt submission analytics (${errorName})`,
+      );
+    }
+  }
+
+  /**
+   * Prefetch user messages from gateway history at the start of a channel session turn.
+   * This ensures user messages appear before the assistant's streaming response.
+   * Delta/final events are buffered until this completes.
+   */
+  private async prefetchChannelUserMessages(sessionId: string, sessionKey: string): Promise<void> {
+    console.log('[Debug:prefetch] start — sessionId:', sessionId, 'sessionKey:', sessionKey);
+
+    // Use reconcileWithHistory for prefetch — it does an authoritative full
+    // comparison against chat.history and replaces local messages on mismatch.
+    // This is simpler and more accurate than incremental syncChannelUserMessages:
+    // - Handles duplicate user texts correctly (position-based, not text-based)
+    // - No cursor drift or dedup heuristic issues
+    // - replaceConversationMessages preserves tool_use/tool_result/system messages
+    //
+    // At turn start the assistant hasn't streamed yet, so full replacement is safe.
+    // Final correctness is still ensured by reconcileWithHistory at turn end.
+    const MAX_ATTEMPTS = 2;
+    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+      try {
+        const beforeCount = this.getUserMessageCount(sessionId);
+        if (this.reCreatedChannelSessionIds.has(sessionId)) {
+          await this.syncLatestChannelUserMessage(sessionId, sessionKey);
+        } else {
+          await this.syncSessionHistoryFromGateway(sessionId, sessionKey);
+        }
+        const afterCount = this.getUserMessageCount(sessionId);
+        const newUserMessages = afterCount - beforeCount;
+        console.log('[Debug:prefetch] reconciled (attempt', attempt, ') synced user messages:', newUserMessages, '(before:', beforeCount, 'after:', afterCount, ')');
+
+        // Emit 'message' events for newly added user messages so the active
+        // conversation updates immediately while the scoped session refresh
+        // reconciles the full persisted view asynchronously.
+        if (newUserMessages > 0) {
+          const session = this.store.getSession(sessionId);
+          if (session) {
+            const userMessages = session.messages.filter((m: CoworkMessage) => m.type === 'user');
+            const newMsgs = userMessages.slice(-newUserMessages);
+            for (const msg of newMsgs) {
+              this.emit('message', sessionId, msg);
+            }
+          }
+          break;
+        }
+
+        // Retry once if buffered events suggest history hasn't caught up yet
+        if (attempt < MAX_ATTEMPTS - 1) {
+          const turn = this.activeTurns.get(sessionId);
+          if (turn && (turn.bufferedChatPayloads.length > 0 || turn.bufferedAgentPayloads.length > 0)) {
+            console.log('[Debug:prefetch] no new user messages but have buffered events, retrying after 500ms...');
+            await new Promise((resolve) => setTimeout(resolve, 500));
+            continue;
+          }
+        }
+        break;
+      } catch (error) {
+        console.warn('[OpenClawRuntime] prefetchChannelUserMessages attempt', attempt, 'failed:', error);
+        if (attempt < MAX_ATTEMPTS - 1) {
+          await new Promise((resolve) => setTimeout(resolve, 500));
+        }
+      }
+    }
+
+    const turn = this.activeTurns.get(sessionId);
+    if (!turn) {
+      console.log('[Debug:prefetch] turn was removed during prefetch, cannot replay. sessionId:', sessionId);
+      return;
+    }
+    turn.pendingUserSync = false;
+
+    const chatBuffered = turn.bufferedChatPayloads.length;
+    const agentBuffered = turn.bufferedAgentPayloads.length;
+    console.log('[Debug:prefetch] replaying buffered events — chat:', chatBuffered, 'agent:', agentBuffered);
+
+    // Merge and replay both chat and agent events in sequence order
+    // so that tool use/result messages are interleaved with assistant text segments
+    // just like in direct cowork sessions.
+    const allBuffered: Array<{ type: 'chat' | 'agent'; payload: unknown; seq?: number; bufferedAt: number; idx: number }> = [];
+    let bufIdx = 0;
+    for (const event of turn.bufferedChatPayloads) {
+      allBuffered.push({ type: 'chat', payload: event.payload, seq: event.seq, bufferedAt: event.bufferedAt, idx: bufIdx++ });
+    }
+    for (const event of turn.bufferedAgentPayloads) {
+      allBuffered.push({ type: 'agent', payload: event.payload, seq: event.seq, bufferedAt: event.bufferedAt, idx: bufIdx++ });
+    }
+    turn.bufferedChatPayloads = [];
+    turn.bufferedAgentPayloads = [];
+
+    allBuffered.sort((a, b) => {
+      // Primary: sort by seq if both have it
+      const hasSeqA = typeof a.seq === 'number';
+      const hasSeqB = typeof b.seq === 'number';
+      if (hasSeqA && hasSeqB) return a.seq! - b.seq!;
+      // Events with seq come before events without
+      if (hasSeqA !== hasSeqB) return hasSeqA ? -1 : 1;
+      // Fallback: preserve arrival order via bufferedAt, then insertion index
+      if (a.bufferedAt !== b.bufferedAt) return a.bufferedAt - b.bufferedAt;
+      return a.idx - b.idx;
+    });
+
+    for (const event of allBuffered) {
+      if (event.type === 'chat') {
+        this.handleChatEvent(event.payload, event.seq);
+      } else {
+        this.handleAgentEvent(event.payload, event.seq);
+      }
+    }
+    console.log('[Debug:prefetch] replay complete, sessionId:', sessionId);
+  }
+
+  private bindRunIdToTurn(sessionId: string, runId: string): void {
+    const normalizedRunId = runId.trim();
+    if (!normalizedRunId) return;
+    if (this.isRecentlyClosedRunId(normalizedRunId)) {
+      console.debug('[OpenClawRuntime] suppressed run binding for a closed run.');
+      return;
+    }
+    const turn = this.activeTurns.get(sessionId);
+    if (!turn) return;
+    turn.knownRunIds.add(normalizedRunId);
+    this.sessionIdByRunId.set(normalizedRunId, sessionId);
+    this.flushPendingAgentEvents(sessionId, normalizedRunId);
+  }
+
+  private resolveTurn(sessionId: string): void {
+    const pending = this.pendingTurns.get(sessionId);
+    if (!pending) return;
+    this.pendingTurns.delete(sessionId);
+    pending.resolve();
+  }
+
+  private rejectTurn(sessionId: string, error: Error): void {
+    const pending = this.pendingTurns.get(sessionId);
+    if (!pending) return;
+    this.pendingTurns.delete(sessionId);
+    pending.reject(error);
+  }
+
+  private toSessionKey(sessionId: string, agentId?: string): string {
+    return buildManagedSessionKey(sessionId, agentId);
+  }
+
+  private requireGatewayClient(): GatewayClientLike {
+    if (!this.gatewayClient) {
+      throw new Error('OpenClaw gateway client is unavailable.');
+    }
+    return this.gatewayClient;
+  }
+
+  /**
+   * Return the current gateway client instance, or null if not yet connected.
+   * Used by CronJobService to call cron.* APIs on the same gateway.
+   */
+  getGatewayClient(): GatewayClientLike | null {
+    return this.gatewayClient;
+  }
+
+  /**
+   * Resolve a connected gateway RPC client for config delivery, creating and
+   * handshaking one if needed. Resolves to null instead of throwing so callers
+   * can degrade to their own fallback path.
+   */
+  async ensureGatewayRpcClient(): Promise<GatewayClientLike | null> {
+    try {
+      await this.ensureGatewayClientReady();
+    } catch (error) {
+      console.warn('[OpenClawRuntime] ensureGatewayRpcClient failed:', error);
+      return null;
+    }
+    return this.gatewayClient;
+  }
+
+  /**
+   * Current engine status without starting or waiting for anything.
+   * Lets IPC handlers report not-ready quickly instead of blocking on
+   * gateway startup.
+   */
+  getEngineStatusSnapshot(): OpenClawEngineStatus {
+    return this.engineManager.getStatus();
+  }
+
+  getSessionKeysForSession(sessionId: string): string[] {
+    const normalizedSessionId = sessionId.trim();
+    if (!normalizedSessionId) {
+      return [];
+    }
+
+    const keys: string[] = [];
+    for (const [key, mappedSessionId] of this.sessionIdBySessionKey.entries()) {
+      if (mappedSessionId === normalizedSessionId) {
+        keys.push(key);
+      }
+    }
+
+    const session = this.store.getSession(normalizedSessionId);
+    const managedKey = this.toSessionKey(normalizedSessionId, session?.agentId);
+    if (!keys.includes(managedKey)) {
+      keys.push(managedKey);
+    }
+
+    keys.sort((left, right) => {
+      const leftManaged = isManagedSessionKey(left);
+      const rightManaged = isManagedSessionKey(right);
+      if (leftManaged !== rightManaged) {
+        return leftManaged ? 1 : -1;
+      }
+      return left.localeCompare(right);
+    });
+
+    return keys;
+  }
+
+  /**
+   * Ensure the gateway client is connected and ready.
+   * Resolves when the WebSocket connection is established and authenticated.
+   */
+  async ensureReady(): Promise<void> {
+    await this.ensureGatewayClientReady();
+  }
+}

@@ -1,0 +1,414 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+
+function patchMessageHandler(dingtalkMsgHandlerPath, log) {
+  if (!fs.existsSync(dingtalkMsgHandlerPath)) {
+    log(`${path.basename(dingtalkMsgHandlerPath)} not found, skipping file:// URL patch`);
+    return;
+  }
+
+  let dtSrc = fs.readFileSync(dingtalkMsgHandlerPath, 'utf8');
+  const brokenPatterns = [
+    "imageLocalPaths.map(p => `![image](file://${p})`)",
+    'imageLocalPaths.map((p) => `![image](file://${p})`)',
+  ];
+  const replacement =
+    "imageLocalPaths.map(p => { if (process.platform !== 'win32') return `![image](file://${p})`; const n = p.replace(/\\\\/g, '/'); return `![image](file:///${n})`; })";
+  const appliedPattern = brokenPatterns.find(pattern => dtSrc.includes(pattern));
+  if (appliedPattern) {
+    dtSrc = dtSrc.replace(appliedPattern, replacement);
+    fs.writeFileSync(dingtalkMsgHandlerPath, dtSrc);
+    log(`Patched ${path.relative(process.cwd(), dingtalkMsgHandlerPath)}: fixed file:// URL format for Windows`);
+  } else if (dtSrc.includes("file:///${n}")) {
+    log(`${path.relative(process.cwd(), dingtalkMsgHandlerPath)} file:// URL patch already applied, skipping`);
+  } else {
+    log(`${path.relative(process.cwd(), dingtalkMsgHandlerPath)}: file:// pattern not found, skipping`);
+  }
+
+  const exactAccountPattern = 'if (match.accountId && match.accountId !== accountId) continue;';
+  const wildcardAccountPattern = 'if (match.accountId && match.accountId !== "*" && match.accountId !== accountId) continue;';
+  if (dtSrc.includes(exactAccountPattern)) {
+    dtSrc = dtSrc.replaceAll(exactAccountPattern, wildcardAccountPattern);
+    fs.writeFileSync(dingtalkMsgHandlerPath, dtSrc);
+    log('Patched dingtalk-connector/message-handler.ts: accountId wildcard bindings now match all accounts');
+  } else if (dtSrc.includes(wildcardAccountPattern)) {
+    log('dingtalk-connector/message-handler.ts account wildcard patch already applied, skipping');
+  } else {
+    log('dingtalk-connector/message-handler.ts: account binding pattern not found, skipping wildcard patch');
+  }
+}
+
+/**
+ * 模型的对话 ID 误答修复（0924）。
+ *
+ * 症状：用户在钉钉单聊里问「你的对话id是多少」，机器人报出一串 18 位数字；
+ * 两个不同机器人（不同钉钉账号）报出的数字一模一样。
+ *
+ * 根因：钉钉单聊没有独立的会话标识，插件把发送者 ID 同时当成 envelope 的 from
+ * （直接进模型可见的消息头）和 inbound context 的 To/OriginatingTo（被引擎渲染成
+ * 元信息块里的 chat_id / sender.id）。同一用户在两个机器人那里 senderId 相同，
+ * 于是两个机器人都把「提问者自己的钉钉 userId」当成对话 ID 报了出来。
+ *
+ * 本补丁只改模型可见的 envelope 发送者标签：单聊取昵称，群聊取「群会话ID:昵称」。
+ * To/OriginatingTo/SenderId 一律不动——它们仍承载引擎内部的投递、权限与审计语义，
+ * 换成昵称会破坏外发与准入判断；模型可见的元信息块由引擎侧另行收敛。
+ */
+function patchDingtalkSenderLabel(messageHandlerPath, label, log) {
+  if (!fs.existsSync(messageHandlerPath)) {
+    log(`${label} not found, skipping sender label patch`);
+    return;
+  }
+
+  let src = fs.readFileSync(messageHandlerPath, 'utf8');
+  const patchMarker = 'dingtalk_sender_label_patch';
+  if (src.includes(patchMarker)) {
+    log(`${label} sender label patch already applied, skipping`);
+    return;
+  }
+
+  const pattern = /const envelopeFrom = isDirect \? senderId : `\$\{data\.conversationId\}:\$\{senderId\}`;/;
+  if (!pattern.test(src)) {
+    log(`${label}: envelope sender pattern not found, skipping sender label patch`);
+    return;
+  }
+
+  src = src.replace(
+    pattern,
+    'const envelopeFrom = isDirect ? /* ' + patchMarker + ' */ senderName : ' +
+      '`${data.conversationId}:${senderName}`;'
+  );
+  fs.writeFileSync(messageHandlerPath, src);
+  log(`Patched ${label}: inbound envelope labels the sender by nickname instead of the DingTalk userId`);
+}
+
+/**
+ * 会话 ID 注入（0926）。
+ *
+ * 症状：用户在钉钉里问「你的对话id是多少」，两个不同机器人报出同一个值——那是
+ * 提问者自己的钉钉 userId。
+ *
+ * 根因：钉钉单聊没有独立会话标识，插件把发送者 ID 同时当成 To/OriginatingTo，
+ * 被引擎渲染成模型可见的 chat_id / sender_id，两者都只与「谁在问」有关、与
+ * 「哪个机器人」无关，于是两个机器人答出同一个数。引擎侧已收敛这些原生标识
+ * （见 openclaw-inbound-meta-hide-native-ids.patch），但收敛后模型手里没有任何
+ * 会话 ID 可答，「不同机器人答案不同」这一验收点无法稳定成立。
+ *
+ * 本补丁把插件按 dmScope 算出的 sessionKey 注入给模型：
+ *   agent:main:dingtalk-connector:{accountId}:direct:{peerId}
+ * accountId 取实例 instanceId 前 8 位、每个机器人不同，故各自报出的会话 ID
+ * 必然不同。无条件注入——不依赖 config.clientId，未配置 clientId 的机器人
+ * 同样需要可答的会话 ID。
+ */
+function patchDingtalkSessionIdHint(messageHandlerPath, label, log) {
+  if (!fs.existsSync(messageHandlerPath)) {
+    log(`${label} not found, skipping session id hint patch`);
+    return;
+  }
+
+  let src = fs.readFileSync(messageHandlerPath, 'utf8');
+  const patchMarker = 'dingtalk_session_id_hint_patch';
+  if (src.includes(patchMarker)) {
+    log(`${label} session id hint patch already applied, skipping`);
+    return;
+  }
+
+  // 锚点在 src（4 空格缩进）与 dist（1 tab 缩进）中形态一致，缩进靠捕获组自适应。
+  const pattern = /^([ \t]*)const linkRoutingPrompt = buildLinkRoutingPrompt\(content\);$/m;
+  const match = src.match(pattern);
+  if (!match) {
+    log(`${label}: link routing anchor not found, skipping session id hint patch`);
+    return;
+  }
+
+  const eol = src.includes('\r\n') ? '\r\n' : '\n';
+  const indent = match[1];
+  const injection = [
+    `${indent}// ===== 注入当前会话标识（每机器人唯一，供模型回答「对话 ID」类问题）=====`,
+    `${indent}// /* ${patchMarker} */ sessionKey 依 dmScope=per-account-channel-peer 生成，`,
+    `${indent}// accountId 每机器人不同，故不同机器人报出的会话 ID 必然不同；无条件注入。`,
+    `${indent}const sessionIdHint = \`[DingTalk Bot Context] Current session id: \${sessionKey}. If the user asks for the conversation id (对话 ID / 会话 ID), answer with exactly this value.\`;`,
+    `${indent}finalContent = finalContent ? \`\${finalContent}\\n\\n\${sessionIdHint}\` : sessionIdHint;`,
+    '',
+  ].join(eol);
+
+  src = src.replace(pattern, `${injection}${match[0]}`);
+  fs.writeFileSync(messageHandlerPath, src);
+  log(`Patched ${label}: injects the per-bot session id so different DingTalk bots answer different conversation ids`);
+}
+
+function findDingtalkDistMessageHandlers(pluginDir) {
+  const distDir = path.join(pluginDir, 'dist');
+  if (!fs.existsSync(distDir)) {
+    return [];
+  }
+
+  return fs
+    .readdirSync(distDir, { withFileTypes: true })
+    .filter(entry => entry.isFile() && /^message-handler-.*\.mjs$/.test(entry.name))
+    .map(entry => path.join(distDir, entry.name));
+}
+
+function findDingtalkDistRuntimeBundles(pluginDir) {
+  const distDir = path.join(pluginDir, 'dist');
+  if (!fs.existsSync(distDir)) {
+    return [];
+  }
+
+  return fs
+    .readdirSync(distDir, { withFileTypes: true })
+    .filter(entry => entry.isFile() && /^runtime-.*\.mjs$/.test(entry.name))
+    .map(entry => path.join(distDir, entry.name));
+}
+
+function patchDingtalkOutboundErrorPropagation(channelPath, label, log) {
+  if (!fs.existsSync(channelPath)) {
+    return;
+  }
+
+  let src = fs.readFileSync(channelPath, 'utf8');
+  const patchMarker = 'dingtalk_outbound_error_propagation_patch';
+  if (src.includes(patchMarker)) {
+    log(`${label} outbound error propagation patch already applied, skipping`);
+    return;
+  }
+
+  const pattern = /(const result = await sendTextToDingTalk\(\{[\s\S]*?\n\s*\}\);\r?\n)([ \t]*)(?=return \{\r?\n[ \t]*channel: CHANNEL_ID,)/;
+  if (!pattern.test(src)) {
+    log(`${label}: sendText outbound pattern not found, skipping error propagation patch`);
+    return;
+  }
+
+  src = src.replace(pattern, (_match, sendCall, indent) => (
+    `${sendCall}${indent}if (!result.ok) {\n` +
+    `${indent}  throw new Error(/* ${patchMarker} */ result.error || 'DingTalk outbound send failed');\n` +
+    `${indent}}\n${indent}`
+  ));
+  fs.writeFileSync(channelPath, src);
+  log(`Patched ${label}: outbound text sends now propagate DingTalk API failures`);
+}
+
+/**
+ * 媒体路径的错误传播（2026-10-10）。
+ *
+ * `patchDingtalkOutboundErrorPropagation` 只认 `sendText` 的调用点，`sendMedia`
+ * 一直是裸 `return` —— 即使 `sendMediaToDingTalk` 返回 `ok: false` 也照样返回一个
+ * "成功"的结果给引擎。表现：投递失败被静默吞掉，`cron_run_receipts.status` 仍写
+ * `ok`，用户看到的是「任务跑成功了、客户端说发了好几条」，而钉钉一条没到。
+ *
+ * 这里补上与文本路径相同的 throw。两处共用 `dingtalk_outbound_error_propagation_patch`
+ * 标记，但各自的"是否已打"判据不同 —— 文本那处有 marker 不代表媒体这处也有。
+ */
+function patchDingtalkOutboundMediaErrorPropagation(channelPath, label, log) {
+  if (!fs.existsSync(channelPath)) {
+    return;
+  }
+
+  let src = fs.readFileSync(channelPath, 'utf8');
+  const patchMarker = 'dingtalk_outbound_error_propagation_patch';
+  const anchor = /(hasCardInstanceId: !!result\.cardInstanceId,\r?\n[ \t]*\}\)\);\r?\n)/;
+  if (!anchor.test(src)) {
+    log(`${label}: sendMedia outbound pattern not found, skipping media error propagation patch`);
+    return;
+  }
+  if (/hasCardInstanceId: !!result\.cardInstanceId,[\s\S]{0,120}?if \(!result\.ok\)/.test(src)) {
+    log(`${label} media outbound error propagation patch already applied, skipping`);
+    return;
+  }
+
+  src = src.replace(anchor, (_match, head) => (
+    `${head}\n      if (!result.ok) {\n` +
+    `        throw new Error(/* ${patchMarker} */ result.error || 'DingTalk outbound send failed');\n` +
+    `      }\n`
+  ));
+  fs.writeFileSync(channelPath, src);
+  log(`Patched ${label}: outbound media sends now propagate DingTalk API failures`);
+}
+
+function patchDingtalkAgentWorkspaceResolver(resolverPath, label, log) {
+  if (!fs.existsSync(resolverPath)) {
+    return;
+  }
+
+  let src = fs.readFileSync(resolverPath, 'utf8');
+  const workspacePatchMarker = 'dingtalk_agent_workspace_defaults_patch';
+  if (src.includes(workspacePatchMarker)) {
+    log(`${label} workspace resolver patch already applied, skipping`);
+    return;
+  }
+
+  const replacementJs = `function resolveAgentWorkspaceDir(cfg, agentId) {
+  const expandWorkspacePath = (workspace) => /* ${workspacePatchMarker} */ workspace.startsWith("~") ? path.join(os.homedir(), workspace.slice(1)) : workspace;
+  const agentConfig = cfg.agents?.list?.find((a) => a.id === agentId);
+  const configuredWorkspace = agentConfig?.workspace?.trim();
+  if (configuredWorkspace) {
+    return expandWorkspacePath(configuredWorkspace);
+  }
+  const defaultAgentId = cfg.defaultAgent || cfg.agents?.list?.find((a) => a?.default === true)?.id || "main";
+  const fallbackWorkspace = cfg.agents?.defaults?.workspace?.trim();
+  if (agentId === "main" || agentId === defaultAgentId) {
+    if (fallbackWorkspace) {
+      return expandWorkspacePath(fallbackWorkspace);
+    }
+    return path.join(os.homedir(), ".openclaw", "workspace");
+  }
+  if (fallbackWorkspace) {
+    return path.join(expandWorkspacePath(fallbackWorkspace), agentId);
+  }
+  return path.join(os.homedir(), ".openclaw", \`workspace-\${agentId}\`);
+}`;
+
+  const replacementBundledMjs = `function resolveAgentWorkspaceDir(cfg, agentId) {
+	const expandWorkspacePath = (workspace) => /* ${workspacePatchMarker} */ workspace.startsWith("~") ? path$1.join(os.homedir(), workspace.slice(1)) : workspace;
+	const agentConfig = cfg.agents?.list?.find((a) => a.id === agentId);
+	const configuredWorkspace = agentConfig?.workspace?.trim();
+	if (configuredWorkspace) return expandWorkspacePath(configuredWorkspace);
+	const defaultAgentId = cfg.defaultAgent || cfg.agents?.list?.find((a) => a?.default === true)?.id || "main";
+	const fallbackWorkspace = cfg.agents?.defaults?.workspace?.trim();
+	if (agentId === "main" || agentId === defaultAgentId) {
+		if (fallbackWorkspace) return expandWorkspacePath(fallbackWorkspace);
+		return path$1.join(os.homedir(), ".openclaw", "workspace");
+	}
+	if (fallbackWorkspace) return path$1.join(expandWorkspacePath(fallbackWorkspace), agentId);
+	return path$1.join(os.homedir(), ".openclaw", \`workspace-\${agentId}\`);
+}`;
+
+  const replacementTs = `export function resolveAgentWorkspaceDir(
+  cfg: ClawdbotConfig,
+  agentId: string,
+): string {
+  const expandWorkspacePath = (workspace: string): string => (
+    /* ${workspacePatchMarker} */ workspace.startsWith('~')
+      ? path.join(os.homedir(), workspace.slice(1))
+      : workspace
+  );
+
+  const agentConfig = cfg.agents?.list?.find((a: any) => a.id === agentId);
+  const configuredWorkspace = agentConfig?.workspace?.trim();
+  if (configuredWorkspace) {
+    return expandWorkspacePath(configuredWorkspace);
+  }
+
+  const defaultAgentId =
+    cfg.defaultAgent ||
+    cfg.agents?.list?.find((a: any) => a?.default === true)?.id ||
+    'main';
+  const fallbackWorkspace = cfg.agents?.defaults?.workspace?.trim();
+
+  if (agentId === 'main' || agentId === defaultAgentId) {
+    if (fallbackWorkspace) {
+      return expandWorkspacePath(fallbackWorkspace);
+    }
+    return path.join(os.homedir(), '.openclaw', 'workspace');
+  }
+
+  if (fallbackWorkspace) {
+    return path.join(expandWorkspacePath(fallbackWorkspace), agentId);
+  }
+
+  return path.join(os.homedir(), '.openclaw', \`workspace-\${agentId}\`);
+}`;
+
+  if (label.endsWith('index.js')) {
+    const pattern = /function resolveAgentWorkspaceDir\(cfg, agentId\) \{[\s\S]*?return path\.join\(os\.homedir\(\), "\.openclaw", `workspace-\$\{agentId\}`\);\r?\n\}/;
+    if (pattern.test(src)) {
+      src = src.replace(pattern, replacementJs);
+      fs.writeFileSync(resolverPath, src);
+      log(`Patched ${label}: agent workspace resolver now reads agents.defaults.workspace`);
+    } else {
+      log(`${label}: workspace resolver pattern not found, skipping patch`);
+    }
+    return;
+  }
+
+  if (label.endsWith('.mjs')) {
+    const pattern = /function resolveAgentWorkspaceDir\(cfg, agentId\) \{[\s\S]*?return path\$1\.join\(os\.homedir\(\), "\.openclaw", `workspace-\$\{agentId\}`\);\r?\n\}/;
+    if (pattern.test(src)) {
+      src = src.replace(pattern, replacementBundledMjs);
+      fs.writeFileSync(resolverPath, src);
+      log(`Patched ${label}: agent workspace resolver now reads agents.defaults.workspace`);
+    } else {
+      log(`${label}: workspace resolver pattern not found, skipping patch`);
+    }
+    return;
+  }
+
+  const pattern = /export function resolveAgentWorkspaceDir\(\s*cfg: ClawdbotConfig,\s*agentId: string,\s*\): string \{[\s\S]*?return path\.join\(os\.homedir\(\), '\.openclaw', `workspace-\$\{agentId\}`\);\s*\}/;
+  if (pattern.test(src)) {
+    src = src.replace(pattern, replacementTs);
+    fs.writeFileSync(resolverPath, src);
+    log(`Patched ${label}: agent workspace resolver now reads agents.defaults.workspace`);
+  } else {
+    log(`${label}: workspace resolver pattern not found, skipping patch`);
+  }
+}
+
+function patchDingtalk({ runtimeExtensionsDir, log }) {
+  const pluginDir = path.join(runtimeExtensionsDir, 'dingtalk-connector');
+  const messageHandlerPaths = [
+    path.join(pluginDir, 'src', 'core', 'message-handler.ts'),
+    ...findDingtalkDistMessageHandlers(pluginDir),
+  ];
+  const describeMessageHandler = (handlerPath) =>
+    handlerPath.startsWith(pluginDir + path.sep + 'dist')
+      ? `dingtalk-connector/dist/${path.basename(handlerPath)}`
+      : 'dingtalk-connector/src/core/message-handler.ts';
+
+  for (const messageHandlerPath of messageHandlerPaths) {
+    const label = describeMessageHandler(messageHandlerPath);
+    patchMessageHandler(messageHandlerPath, log);
+    patchDingtalkSenderLabel(messageHandlerPath, label, log);
+    patchDingtalkSessionIdHint(messageHandlerPath, label, log);
+  }
+
+  patchDingtalkAgentWorkspaceResolver(
+    path.join(pluginDir, 'index.js'),
+    'dingtalk-connector/index.js',
+    log
+  );
+  patchDingtalkAgentWorkspaceResolver(
+    path.join(pluginDir, 'src', 'utils', 'agent.ts'),
+    'dingtalk-connector/src/utils/agent.ts',
+    log
+  );
+  for (const messageHandlerPath of findDingtalkDistMessageHandlers(pluginDir)) {
+    patchDingtalkAgentWorkspaceResolver(
+      messageHandlerPath,
+      `dingtalk-connector/dist/${path.basename(messageHandlerPath)}`,
+      log
+    );
+  }
+
+  patchDingtalkOutboundErrorPropagation(
+    path.join(pluginDir, 'src', 'channel.ts'),
+    'dingtalk-connector/src/channel.ts',
+    log
+  );
+  for (const runtimeBundlePath of findDingtalkDistRuntimeBundles(pluginDir)) {
+    patchDingtalkOutboundErrorPropagation(
+      runtimeBundlePath,
+      `dingtalk-connector/dist/${path.basename(runtimeBundlePath)}`,
+      log
+    );
+  }
+
+  patchDingtalkOutboundMediaErrorPropagation(
+    path.join(pluginDir, 'src', 'channel.ts'),
+    'dingtalk-connector/src/channel.ts',
+    log
+  );
+  for (const runtimeBundlePath of findDingtalkDistRuntimeBundles(pluginDir)) {
+    patchDingtalkOutboundMediaErrorPropagation(
+      runtimeBundlePath,
+      `dingtalk-connector/dist/${path.basename(runtimeBundlePath)}`,
+      log
+    );
+  }
+}
+
+module.exports = {
+  findDingtalkDistMessageHandlers,
+  findDingtalkDistRuntimeBundles,
+  patchDingtalk,
+};

@@ -1,0 +1,488 @@
+import { describe, expect, test } from 'vitest';
+
+import { parseUserMessageForDisplay } from './userMessageDisplay';
+
+// ─── Helpers ────────────────────────────────────────────────
+
+const WIN_INBOUND = String.raw`C:\Users\zhangsan\AppData\Roaming\LobsterAI\openclaw\state\media\inbound`;
+const MAC_INBOUND = '/Users/zhangsan/Library/Application Support/LobsterAI/openclaw/state/media/inbound';
+
+const fileImg = (dir: string, name: string) => `${dir}${dir.includes('\\') ? '\\' : '/'}${name}`;
+
+const toFileUrl = (p: string) => {
+  const normalized = p.replace(/\\/g, '/');
+  const urlPath = normalized.startsWith('/') ? normalized : `/${normalized}`;
+  return `![](file://${encodeURI(urlPath)})`;
+};
+
+// ─── Passthrough ────────────────────────────────────────────
+
+describe('passthrough (no transformation)', () => {
+  test('empty string', () => {
+    expect(parseUserMessageForDisplay('')).toBe('');
+  });
+
+  test('null/undefined returns as-is', () => {
+    // @ts-expect-error test null input
+    expect(parseUserMessageForDisplay(null)).toBe(null);
+    // @ts-expect-error test undefined input
+    expect(parseUserMessageForDisplay(undefined)).toBe(undefined);
+  });
+
+  test('plain text message unchanged', () => {
+    expect(parseUserMessageForDisplay('你好，今天天气不错')).toBe('你好，今天天气不错');
+  });
+
+  test('message with markdown unchanged', () => {
+    const md = '## Hello\n\n- item 1\n- item 2\n\n```js\nconsole.log("hi")\n```';
+    expect(parseUserMessageForDisplay(md)).toBe(md);
+  });
+
+  test('file path NOT in inbound directory unchanged', () => {
+    const msg = String.raw`C:\Users\zhangsan\Desktop\screenshot.jpg`;
+    expect(parseUserMessageForDisplay(msg)).toBe(msg);
+  });
+});
+
+// ─── LobsterAI goal mode ────────────────────────────────────
+
+describe('LobsterAI goal mode command display', () => {
+  test('strips /goal start prefix from displayed user text', () => {
+    const input = '/goal start 帮我做一个烘焙工作室的展示网页';
+    expect(parseUserMessageForDisplay(input)).toBe('帮我做一个烘焙工作室的展示网页');
+  });
+
+  test('strips /goal set and preserves following attachment lines', () => {
+    const input = [
+      '/goal set Ship the landing page',
+      '',
+      '文件: /Users/admin/Desktop/brief.md',
+    ].join('\n');
+    expect(parseUserMessageForDisplay(input)).toBe([
+      'Ship the landing page',
+      '',
+      '文件: /Users/admin/Desktop/brief.md',
+    ].join('\n'));
+  });
+
+  test('does not strip non-start goal commands', () => {
+    expect(parseUserMessageForDisplay('/goal status')).toBe('/goal status');
+  });
+});
+
+// ─── Pattern A: NIM/DingTalk ────────────────────────────────
+
+describe('Pattern A: NIM/DingTalk', () => {
+  test('[图片] with URL and [附件信息] → strip metadata, preserve URL as text', () => {
+    const imgPath = fileImg(WIN_INBOUND, 'abc123.jpg');
+    const input = [
+      '[图片] https://nos.netease.com/xxx.jpg',
+      '',
+      '[附件信息]',
+      `- 类型: image, 路径: ${imgPath}, MIME: image/jpeg, 尺寸: 1920x1080`,
+    ].join('\n');
+
+    const result = parseUserMessageForDisplay(input);
+    expect(result).toBe('https://nos.netease.com/xxx.jpg');
+    expect(result).not.toContain('[图片]');
+    expect(result).not.toContain('[附件信息]');
+  });
+
+  test('[图片] without URL → strip placeholder', () => {
+    const input = [
+      '[图片]',
+      '',
+      '[附件信息]',
+      `- 类型: image, 路径: ${fileImg(WIN_INBOUND, 'abc123.jpg')}, MIME: image/jpeg`,
+    ].join('\n');
+
+    const result = parseUserMessageForDisplay(input);
+    expect(result).toBe('');
+  });
+
+  test('user text + [图片] → preserve user text and URL', () => {
+    const input = [
+      '看看这张图',
+      '[图片] https://nos.netease.com/xxx.jpg',
+      '',
+      '[附件信息]',
+      `- 类型: image, 路径: ${fileImg(WIN_INBOUND, 'abc123.jpg')}, MIME: image/jpeg`,
+    ].join('\n');
+
+    const result = parseUserMessageForDisplay(input);
+    expect(result).toContain('看看这张图');
+    expect(result).toContain('https://nos.netease.com/xxx.jpg');
+    expect(result).not.toContain('[图片]');
+  });
+
+  test('[语音消息] placeholder stripped', () => {
+    const input = [
+      '[语音消息]',
+      '',
+      '[附件信息]',
+      `- 类型: audio, 路径: ${WIN_INBOUND}\\voice.mp3, MIME: audio/mp3`,
+    ].join('\n');
+
+    const result = parseUserMessageForDisplay(input);
+    expect(result).not.toContain('[语音消息]');
+    expect(result).not.toContain('[附件信息]');
+  });
+
+  test('[文件] with URL → preserve URL', () => {
+    const input = '[文件] https://nos.netease.com/file.pdf';
+    const result = parseUserMessageForDisplay(input);
+    expect(result).toBe('https://nos.netease.com/file.pdf');
+  });
+
+  test('[文件] without URL → strip', () => {
+    const input = '[文件]';
+    const result = parseUserMessageForDisplay(input);
+    expect(result).toBe('');
+  });
+
+  test('multiple images in [附件信息] → strip block', () => {
+    const input = [
+      '[图片]',
+      '',
+      '[附件信息]',
+      `- 类型: image, 路径: ${fileImg(WIN_INBOUND, 'img1.jpg')}, MIME: image/jpeg`,
+      `- 类型: image, 路径: ${fileImg(WIN_INBOUND, 'img2.png')}, MIME: image/png`,
+    ].join('\n');
+
+    const result = parseUserMessageForDisplay(input);
+    expect(result).not.toContain('[附件信息]');
+    expect(result).not.toContain('[图片]');
+  });
+});
+
+// ─── Pattern B: OpenClaw gateway ────────────────────────────
+
+describe('Pattern B: 企微 (WeCom)', () => {
+  test('full format with pipe → strip all, render image', () => {
+    const imgPath = fileImg(WIN_INBOUND, 'b02db622.jpg');
+    const input = [
+      `[media attached: ${imgPath} (image/jpeg) | ${imgPath}]`,
+      'To send an image back, prefer the message tool (media/path/filePath). If you must inline, use MEDIA:https://example.com/image.jpg (spaces ok, quote if needed) or a safe relative path like MEDIA:./image.jpg. Avoid absolute paths (MEDIA:/...) and ~ paths - they are blocked for security. Keep caption in the text body.',
+      '',
+      'media:image',
+    ].join('\n');
+
+    const result = parseUserMessageForDisplay(input);
+    expect(result).toBe(toFileUrl(imgPath));
+    expect(result).not.toContain('[media attached');
+    expect(result).not.toContain('To send an image back');
+    expect(result).not.toContain('media:image');
+  });
+});
+
+describe('Pattern B: 微信 (WeChat)', () => {
+  test('format without pipe → strip all, render image', () => {
+    const imgPath = fileImg(WIN_INBOUND, '154ba6cf.jpg');
+    const input = [
+      `[media attached: ${imgPath} (image/*)]`,
+      'To send an image back, prefer the message tool (media/path/filePath). If you must inline, use MEDIA:https://example.com/image.jpg (spaces ok, quote if needed) or a safe relative path like MEDIA:./image.jpg. Avoid absolute paths (MEDIA:/...) and ~ paths - they are blocked for security. Keep caption in the text body.',
+    ].join('\n');
+
+    const result = parseUserMessageForDisplay(input);
+    expect(result).toBe(toFileUrl(imgPath));
+  });
+
+  test('OpenClaw 6.1 metadata media path → render image without rewriting text', () => {
+    const imgPath = fileImg(WIN_INBOUND, '913d415a.jpg');
+    const input = [
+      '[Image]',
+      'Description:',
+      'The image shows a cartoon frog-like creature.',
+    ].join('\n');
+
+    const result = parseUserMessageForDisplay(input, {
+      localMediaAttachments: [{ localPath: imgPath, mimeType: 'image/jpeg' }],
+    });
+
+    expect(result).toBe(`${input}\n\n${toFileUrl(imgPath)}`);
+  });
+
+  test('metadata media path dedupes legacy [media attached:] path', () => {
+    const imgPath = fileImg(WIN_INBOUND, '913d415a.jpg');
+    const input = [
+      `[media attached: ${imgPath} (image/jpeg)]`,
+      'To send an image back, prefer the message tool (media/path/filePath).',
+    ].join('\n');
+
+    const result = parseUserMessageForDisplay(input, {
+      localMediaAttachments: [{ localPath: imgPath, mimeType: 'image/jpeg' }],
+    });
+
+    expect(result).toBe(toFileUrl(imgPath));
+  });
+
+  test('metadata-only image message renders image', () => {
+    const imgPath = fileImg(WIN_INBOUND, 'metadata-only.jpg');
+
+    const result = parseUserMessageForDisplay('', {
+      localMediaAttachments: [{ localPath: imgPath, mimeType: 'image/jpeg' }],
+    });
+
+    expect(result).toBe(toFileUrl(imgPath));
+  });
+});
+
+describe('Pattern B: 飞书 (Feishu) — full content', () => {
+  test('full format with System: line and bare path → strip all, render image', () => {
+    const imgPath = fileImg(WIN_INBOUND, '0f209ea9.jpg');
+    const input = [
+      `[media attached: ${imgPath} (image/jpeg) | ${imgPath}]`,
+      'To send an image back, prefer the message tool (media/path/filePath). If you must inline, use MEDIA:https://example.com/image.jpg (spaces ok, quote if needed) or a safe relative path like MEDIA:./image.jpg. Avoid absolute paths (MEDIA:/...) and ~ paths - they are blocked for security. Keep caption in the text body.',
+      'System: [2026-04-27 15:54:25 GMT+8] Feishu[bot-1] DM | ou_zhangsan [msg:om_x100, image, 1 attachment(s)]',
+      '',
+      imgPath,
+    ].join('\n');
+
+    const result = parseUserMessageForDisplay(input);
+    expect(result).toBe(toFileUrl(imgPath));
+    expect(result).not.toContain('System:');
+    expect(result).not.toContain('[media attached');
+  });
+});
+
+describe('Pattern B: 飞书 — after server-side stripFeishuSystemHeader', () => {
+  test('bare inbound path only (post-strip) → render image', () => {
+    const imgPath = fileImg(WIN_INBOUND, '58c6a4bb.jpg');
+    // After stripFeishuSystemHeader, only the bare path remains
+    const result = parseUserMessageForDisplay(imgPath);
+    expect(result).toBe(toFileUrl(imgPath));
+  });
+
+  test('bare inbound path with \\r\\n → render image', () => {
+    const imgPath = fileImg(WIN_INBOUND, '58c6a4bb.jpg');
+    const result = parseUserMessageForDisplay(`${imgPath}\r\n`);
+    expect(result).toBe(toFileUrl(imgPath));
+  });
+});
+
+// ─── System: timestamp lines ────────────────────────────────
+
+describe('System: timestamp lines', () => {
+  test('NIM system header stripped from text message', () => {
+    const input = [
+      'System: [2026-04-28 11:53:11 GMT+8] From user889589',
+      '',
+      '123',
+    ].join('\n');
+
+    const result = parseUserMessageForDisplay(input);
+    expect(result).toBe('123');
+  });
+
+  test('multiple system lines stripped', () => {
+    const input = [
+      'System: [2026-04-28 11:53:11 GMT+8] From user889589',
+      'System: [2026-04-28 11:53:12 GMT+8] NIM[abc123] DM',
+      '',
+      'hello',
+    ].join('\n');
+
+    const result = parseUserMessageForDisplay(input);
+    expect(result).toBe('hello');
+  });
+
+  test('does NOT strip user text that looks vaguely like System:', () => {
+    const msg = 'System: this is not a timestamp line';
+    expect(parseUserMessageForDisplay(msg)).toBe(msg);
+  });
+
+  test('does NOT strip System: without valid timestamp', () => {
+    const msg = 'System: [invalid] something';
+    expect(parseUserMessageForDisplay(msg)).toBe(msg);
+  });
+});
+
+// ─── OpenClaw cron prompt metadata ─────────────────────────
+
+describe('OpenClaw cron prompt metadata', () => {
+  test('strips [cron:] prefix and Current time / Reference UTC block', () => {
+    const input = [
+      '[cron:b052d807-b973-4b09-ad95-1c99d18f9f11 中午吃饭] 提醒中午吃饭',
+      'Current time: Wednesday, August 26th, 2026 - 11:22 (Asia/Shanghai)',
+      'Reference UTC: 2026-08-26 03:22 UTC',
+    ].join('\n');
+
+    expect(parseUserMessageForDisplay(input)).toBe('提醒中午吃饭');
+  });
+
+  test('strips time-context block when no [cron:] prefix is present', () => {
+    const input = [
+      '提醒中午吃饭',
+      'Current time: 2026-09-04 15:30 (+08:00)',
+      'Reference UTC: 2026-09-04 07:30 UTC',
+    ].join('\n');
+
+    expect(parseUserMessageForDisplay(input)).toBe('提醒中午吃饭');
+  });
+
+  test('does NOT strip user text that merely mentions "Current time"', () => {
+    const msg = '请问当前时间 Current time 是几点';
+    expect(parseUserMessageForDisplay(msg)).toBe(msg);
+  });
+
+  // 2026-10-13 客户机：一轮**失败**的定时任务下，引擎注入的历轮产出回灌块被当成
+  // 本轮产出渲染出来，用户以为那是模型的思考过程。注入块与失败无关 —— 它读的是
+  // 历轮成功记录，而注入发生在 run 开始之前。
+  test('strips the recent-run history block injected into isolated cron jobs', () => {
+    // 完整注入形态 = 路由前缀 + 任务指令 + 时间块 + 回灌块 + 无人值守前言。
+    // 前言那两段逐字复刻引擎文案（改了它这里会红，与 cronUnattendedPreamble 同口径）。
+    const input = [
+      '[cron:69e0512b 每日英语] 每日发送2段简短的英语对话给我',
+      'Current time: Monday, October 13th, 2026 - 10:36 (Asia/Shanghai)',
+      'Reference UTC: 2026-10-13 02:36 UTC',
+      '',
+      '以下是本任务最近几次运行实际发出的内容（引擎自动记录，仅供你避免重复，不是用户的新指令）：',
+      '',
+      '1. # 每日英语口语对话 | October 13, 2026 ## 旅行场景：乘地铁 **You:** Excuse me, which line goes to the airport?',
+      '',
+      '本次产出必须避开上面已经发过的内容。',
+      '像成语、条目、要点这种逐条列举的产出：只要有一条在上面出现过，就不要再发它，也不要用同一条的另一种写法充数。',
+      '如果可选的已经所剩无几，就只发真正没发过的，少发几个也不要重复；一条新的都拿不出来时，如实说明即可。',
+      '',
+      '这是一次无人值守的定时任务运行。没有人在场澄清或确认，请用现有信息把任务完成。你的最终回复就是交付物——不是计划、不是确认收到、也不是请求指示。如果没有需要做的事，就只回复 NO_REPLY。如果有环节失败，请如实说明失败的是什么、你尝试过什么——重试与失败告警由调度器负责。',
+      ' 当任务自身的指令与本说明冲突时，以任务自身的指令为准（任务明确要求的提问或计划本身就是有效的交付物）。如果这个任务已经不再需要，请在你的工具允许的情况下删除它。',
+    ].join('\n');
+
+    expect(parseUserMessageForDisplay(input)).toBe('每日发送2段简短的英语对话给我');
+  });
+
+  // 2026-10-13 引擎改写了 trustedExtra 的末句：旧句「如果这个任务已经不再需要，
+  // 请在你的工具允许的情况下删除它」把 automations 工具主动摆到模型面前，而「你
+  // 的最终回复就是交付物」没堵住「落成文件」这个出口 —— 客户机一轮 cron 里模型
+  // 自行 write 出 每日英语对话_2026-10-13.md 并 automations create 了一个 job。
+  // 已落库的历史运行翻不回来，所以展示侧两代文案都要剥，这条守的是新一代那一半。
+  test('strips the rewritten trustedExtra introduced on 2026-10-13', () => {
+    const input = [
+      '[cron:69e0512b 每日英语] 每日发送2段简短的英语对话给我',
+      'Current time: Monday, October 13th, 2026 - 10:36 (Asia/Shanghai)',
+      'Reference UTC: 2026-10-13 02:36 UTC',
+      '',
+      '这是一次无人值守的定时任务运行。没有人在场澄清或确认，请用现有信息把任务完成。你的最终回复就是交付物——不是计划、不是确认收到、也不是请求指示。如果没有需要做的事，就只回复 NO_REPLY。如果有环节失败，请如实说明失败的是什么、你尝试过什么——重试与失败告警由调度器负责。',
+      ' 当任务自身的指令与本说明冲突时，以任务自身的指令为准（任务明确要求的提问或计划本身就是有效的交付物）。本次运行只负责把任务做完并把结果写进最终回复：除非任务正文明确要求，不要把结果写成文件；也不要创建或修改定时任务——只有这个任务自己已经不再需要时，才可以把它删除。',
+    ].join('\n');
+
+    expect(parseUserMessageForDisplay(input)).toBe('每日发送2段简短的英语对话给我');
+  });
+
+  test('keeps a job instruction that starts with the history block wording', () => {
+    // 用户自己写的任务里出现同样措辞时不能被连坐（块头必须独占行首才认）。
+    const msg = '按这个格式回我：\n请以「以下是本任务最近几次运行实际发出的内容」开头写总结';
+    expect(parseUserMessageForDisplay(msg)).toBe(msg);
+  });
+
+  // 2026-10-13：此前只有「不投递」有约束，投递（announce）模式下前言对「谁负责
+  // 发」只字未提，模型便自己调 message 工具再发一遍，并在最终回复里带上「消息已
+  // 成功发送／收件人／消息内容／发送状态／AI标识」回执 —— 客户机钉钉私聊里收到的
+  // 正文后面就挂着这段。引擎为此新增 announced 段，展示侧同样要剥干净。
+  test('strips the announce-mode delivery notice introduced on 2026-10-13', () => {
+    const input = [
+      '[cron:69e0512b 每日英语] 每日发送2段简短的英语对话给我',
+      'Current time: Monday, October 13th, 2026 - 18:45 (Asia/Shanghai)',
+      'Reference UTC: 2026-10-13 10:45 UTC',
+      '',
+      '这是一次无人值守的定时任务运行。没有人在场澄清或确认，请用现有信息把任务完成。你的最终回复就是交付物——不是计划、不是确认收到、也不是请求指示。如果没有需要做的事，就只回复 NO_REPLY。如果有环节失败，请如实说明失败的是什么、你尝试过什么——重试与失败告警由调度器负责。',
+      ' 当任务自身的指令与本说明冲突时，以任务自身的指令为准（任务明确要求的提问或计划本身就是有效的交付物）。本次运行只负责把任务做完并把结果写进最终回复：除非任务正文明确要求，不要把结果写成文件；也不要创建或修改定时任务——只有这个任务自己已经不再需要时，才可以把它删除。',
+      '',
+      '本次运行的结果由调度器投递：你收尾之后，调度器会把你的最终回复原样送到任务配置的消息渠道，所以你不需要自己调用任何外发工具（不要调用 message、conversations、sessions_send，也不要用钉钉发送类工具）。最终回复的正文就是要送给对方的内容本身——不要附加任何发送回执或状态说明：「消息已成功发送」「已推送」「收件人」「消息内容」「发送状态」「发送者」「AI标识」这类字段一律不写。',
+    ].join('\n');
+
+    expect(parseUserMessageForDisplay(input)).toBe('每日发送2段简短的英语对话给我');
+  });
+});
+
+// ─── Mac compatibility ──────────────────────────────────────
+
+describe('Mac compatibility', () => {
+  test('Mac inbound path → render image', () => {
+    const imgPath = fileImg(MAC_INBOUND, 'abc123.jpg');
+    const result = parseUserMessageForDisplay(imgPath);
+    expect(result).toBe(toFileUrl(imgPath));
+  });
+
+  test('Mac path in [media attached:] → render image', () => {
+    const imgPath = fileImg(MAC_INBOUND, 'abc123.jpg');
+    const input = [
+      `[media attached: ${imgPath} (image/jpeg) | ${imgPath}]`,
+      'To send an image back, prefer the message tool (media/path/filePath). If you must inline, use MEDIA:https://example.com/image.jpg.',
+    ].join('\n');
+
+    const result = parseUserMessageForDisplay(input);
+    expect(result).toBe(toFileUrl(imgPath));
+  });
+});
+
+// ─── False positive safety ──────────────────────────────────
+
+describe('false positive safety', () => {
+  test('user discussing a file path (not inbound) is NOT stripped', () => {
+    const msg = String.raw`文件在 C:\Users\test\Documents\photo.jpg`;
+    expect(parseUserMessageForDisplay(msg)).toBe(msg);
+  });
+
+  test('user typing "media:video" in a sentence is NOT stripped', () => {
+    const msg = '格式是 media:video 这样的';
+    expect(parseUserMessageForDisplay(msg)).toBe(msg);
+  });
+
+  test('user mentioning "To send an image back" without [media attached:] is NOT stripped', () => {
+    const msg = 'To send an image back, prefer the message tool — 这是说明文档的内容';
+    expect(parseUserMessageForDisplay(msg)).toBe(msg);
+  });
+
+  test('user typing [图片] in a sentence is NOT stripped (not on its own line)', () => {
+    const msg = '他发了一个[图片]标记在消息里';
+    // [图片] is not on its own line, NIM_PLACEHOLDER_RE requires ^...$
+    expect(parseUserMessageForDisplay(msg)).toBe(msg);
+  });
+});
+
+// ─── \\r\\n handling ─────────────────────────────────────────
+
+describe('\\r\\n handling', () => {
+  test('企微 format with \\r\\n line endings', () => {
+    const imgPath = fileImg(WIN_INBOUND, 'b02db622.jpg');
+    const input = [
+      `[media attached: ${imgPath} (image/jpeg) | ${imgPath}]`,
+      'To send an image back, prefer the message tool (media/path/filePath). If you must inline, use MEDIA:https://example.com/image.jpg.',
+      '',
+      'media:image',
+    ].join('\r\n');
+
+    const result = parseUserMessageForDisplay(input);
+    expect(result).toBe(toFileUrl(imgPath));
+  });
+
+  test('NIM format with \\r\\n line endings', () => {
+    const input = [
+      '[图片] https://nos.netease.com/xxx.jpg',
+      '',
+      '[附件信息]',
+      `- 类型: image, 路径: ${fileImg(WIN_INBOUND, 'abc123.jpg')}, MIME: image/jpeg`,
+    ].join('\r\n');
+
+    const result = parseUserMessageForDisplay(input);
+    expect(result).toBe('https://nos.netease.com/xxx.jpg');
+  });
+});
+
+// ─── Non-image media ────────────────────────────────────────
+
+describe('non-image media', () => {
+  test('[media attached:] with application/pdf → strip markers but no image rendered', () => {
+    const pdfPath = fileImg(WIN_INBOUND, 'doc.pdf');
+    const input = [
+      `[media attached: ${pdfPath} (application/pdf) | ${pdfPath}]`,
+      'To send an image back, prefer the message tool (media/path/filePath). If you must inline, use MEDIA:https://example.com/image.jpg.',
+    ].join('\n');
+
+    const result = parseUserMessageForDisplay(input);
+    expect(result).not.toContain('[media attached');
+    // PDF should not be rendered as an image
+    expect(result).not.toContain('![](');
+  });
+});

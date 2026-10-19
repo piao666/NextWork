@@ -1,0 +1,285 @@
+import fs from 'fs';
+import path from 'path';
+import { describe, expect, test } from 'vitest';
+
+import {
+  expectCurrentOpenClawPatchMissing,
+  expectPatchContains,
+  getCurrentOpenClawPatchDir,
+} from './patchTestUtils';
+
+// Every .patch shipped in scripts/patches/<version> must be listed here: the
+// "ships exactly the reviewed patch set" test below asserts set equality with
+// the on-disk directory, so adding a patch without registering it turns it red.
+const RETAINED_PATCHES = [
+  'openclaw-aborted-tool-loop-breaker.patch',
+  'openclaw-active-exec-sessions-runtime-context.patch',
+  'openclaw-antml-tool-call-sanitizer.patch',
+  'openclaw-apply-patch-noop-no-terminate.patch',
+  'openclaw-ask-user-cancel-ends-turn.patch',
+  'openclaw-ask-user-direct-only.patch',
+  'openclaw-auth-migration-config-commit.patch',
+  'openclaw-automations-compact-description.patch',
+  'openclaw-browser-blocked-hostnames.patch',
+  'openclaw-browser-cdp-dispatch-rejection.patch',
+  'openclaw-browser-navigation-error-containment.patch',
+  'openclaw-btw-published-runtime-parity.patch',
+  'openclaw-build-nonascii-dist-artifact-args.patch',
+  'openclaw-chat-metadata-startup-sidecar-guard.patch',
+  'openclaw-channel-pairing-list-details.patch',
+  'openclaw-web-login-channel-routing.patch',
+  'openclaw-chat-send-cwd-decoupling.patch',
+  'openclaw-chat-send-skill-filter.patch',
+  'openclaw-chat-send-tools-allow.patch',
+  'openclaw-cli-startup-metadata-windows-timeout.patch',
+  'openclaw-control-ui-asset-retention-skip-rehash.patch',
+  'openclaw-cron-announce-delivery-notice.patch',
+  'openclaw-cron-failure-copy-zh.patch',
+  'openclaw-cron-none-no-outbound-messaging.patch',
+  'openclaw-cron-notification-best-effort.patch',
+  'openclaw-cron-on-demand-skill-filter.patch',
+  'openclaw-cron-preparation-failure-state.patch',
+  'openclaw-cron-recent-run-no-restate.patch',
+  'openclaw-cron-skip-missed-jobs.patch',
+  'openclaw-cron-unattended-preamble-zh.patch',
+  'openclaw-device-identity-preservation.patch',
+  'openclaw-dingtalk-send-via-dws-hard-gate.patch',
+  'openclaw-doctor-setup-native-sdk-resolver.patch',
+  'openclaw-edit-noop-no-terminate.patch',
+  'openclaw-gateway-config-read-trace.patch',
+  'openclaw-gateway-fast-path-rejection-handler.patch',
+  'openclaw-im-bound-agent-run-cwd.patch',
+  'openclaw-inbound-meta-hide-native-ids.patch',
+  'openclaw-inferred-plugin-install-allowlist.patch',
+  'openclaw-lancedb-optional-transformers.patch',
+  'openclaw-lobsterai-model-compat-api.patch',
+  'openclaw-lobsterai-provider-cooldown.patch',
+  'openclaw-lobsterai-startup-recovery.patch',
+  'openclaw-macos-linked-libraries-no-otool.patch',
+  'openclaw-malformed-tool-call-continuation.patch',
+  'openclaw-managed-npm-junction-cleanup.patch',
+  'openclaw-memory-sidecar-archive-generations.patch',
+  'openclaw-message-dingtalk-connector-routing-gate.patch',
+  'openclaw-midturn-precheck-no-terminal-error.patch',
+  'openclaw-omit-default-model-from-system-prompt.patch',
+  'openclaw-openai-compatible-cache-control.patch',
+  'openclaw-openai-completions-tool-call-repair.patch',
+  'openclaw-ping-pong-critical-threshold.patch',
+  'openclaw-ping-pong-interleaved-alternation.patch',
+  'openclaw-plugin-archive-windows-timeout.patch',
+  'openclaw-project-memory-negative-probe.patch',
+  'openclaw-provider-auth-warm-cooperative-exit.patch',
+  'openclaw-provider-fetch-transient-retry.patch',
+  'openclaw-read-binary-guard.patch',
+  'openclaw-reasoning-only-continuation-after-side-effects.patch',
+  'openclaw-repetitive-output-recovery.patch',
+  'openclaw-run-failure-detail.patch',
+  'openclaw-safe-error-metadata.patch',
+  'openclaw-session-goal-rpc.patch',
+  'openclaw-session-migration-duplicate-headers.patch',
+  'openclaw-shell-snapshot-electron-node-env.patch',
+  'openclaw-skill-loader-log-dedupe.patch',
+  'openclaw-skip-derive-prompt-segments-deadloop.patch',
+  'openclaw-skip-disabled-web-search-discovery.patch',
+  'openclaw-skip-turn-replay-after-model-call.patch',
+  'openclaw-sqlite-readonly-result-file.patch',
+  'openclaw-subagent-cleanup-finalize-best-effort.patch',
+  'openclaw-tool-argument-validation-allowed-properties.patch',
+  'openclaw-tool-call-stringified-json-args.patch',
+  'openclaw-tool-update-diagnostic-progress.patch',
+  'openclaw-transcript-replay-validation.patch',
+  'openclaw-view-image-task-cwd.patch',
+  'openclaw-windows-file-path-redaction.patch',
+  'openclaw-windows-private-directory-native.patch',
+  'openclaw-windows-process-start-identity-timeout.patch',
+  'openclaw-windows-shell-redirect-utf8.patch',
+  'openclaw-windows-spawn-denied-hint.patch',
+  'openclaw-workspace-setup-recovery.patch',
+  'openclaw-write-noop-no-terminate.patch',
+  'zz-openclaw-channel-scheduling-authority.patch',
+  'zz-openclaw-skill-sidecar-metadata.patch',
+  'zz-openclaw-task-cwd-system-prompt.patch',
+  'zzz-openclaw-chat-send-plugin-filter.patch',
+  'zzz-openclaw-plugin-degraded-startup.patch',
+] as const;
+
+const RETIRED_PATCHES = [
+  'openclaw-codex-missing-content-type-sse.patch',
+  'openclaw-current-model-session-status-prompt.patch',
+  'openclaw-empty-sse-data.patch',
+  'openclaw-kimi-k3-support.patch',
+  'openclaw-live-tool-result-cache-stability.patch',
+  'openclaw-mcp-shared-runtime.patch',
+  'openclaw-openai-compatible-replay-errors.patch',
+  'openclaw-openai-completions-empty-tool-call-args.patch',
+  'openclaw-repeated-tool-call-id.patch',
+  'openclaw-sessions-queue-steer-rpc.patch',
+  'openclaw-stop-loop-after-aborted-tool-run.patch',
+  'openclaw-terminate-run-on-critical-tool-loop.patch',
+  'openclaw-user-turn-cache-stability.patch',
+  'zz-openclaw-tool-loop-soft-vetoes.patch',
+] as const;
+
+describe('OpenClaw v2026.8.1 upgrade decisions', () => {
+test('ships exactly the reviewed patch set', () => {
+    const patchFiles = fs.readdirSync(getCurrentOpenClawPatchDir())
+      .filter((file) => file.endsWith('.patch'))
+      .sort();
+    expect(patchFiles).toEqual([...RETAINED_PATCHES].sort());
+  });
+
+  test.each(RETIRED_PATCHES)('retires %s', (patchFile) => {
+    expectCurrentOpenClawPatchMissing(patchFile);
+  });
+
+  test('keeps our own empty-argument repair inside the upstream tool-call continuation patch', () => {
+    expectPatchContains('openclaw-openai-completions-tool-call-repair.patch', [
+      '+  // An absent argument body is a legal no-argument call, not a malformed one:',
+      '+      call.partialArgs = "{}";',
+      '+  const missingNameCall = toolCalls.find(',
+      '+      repairStringLiterals: true,',
+    ]);
+  });
+
+  test('keeps cron notifications best-effort so an unresolvable agent cannot exit the gateway', () => {
+    expectPatchContains('openclaw-cron-notification-best-effort.patch', [
+      '+  try {',
+      '+  } catch (err) {',
+      '+      { jobId: job.id, kind, err: err instanceof Error ? err.message : String(err) },',
+      '+      "cron: notification target unavailable, dropping the notification",',
+    ]);
+  });
+
+  test('keeps the Windows spawn EPERM hint on the tool failure path', () => {
+    expectPatchContains('openclaw-windows-spawn-denied-hint.patch', [
+      '+function isWindowsSpawnDeniedError(err: unknown): boolean {',
+      '+  return typeof record.message === "string" && record.message.includes("spawn EPERM");',
+      '+  return `${message}; ${WINDOWS_SPAWN_DENIED_HINT}`;',
+      '+  const spawnDenied = isWindowsSpawnDeniedError(err);',
+    ]);
+  });
+
+  test('keeps the macOS audio probe off the Xcode command line tools', () => {
+    expectPatchContains('openclaw-macos-linked-libraries-no-otool.patch', [
+      '+import { readMachOLinkedLibraryPaths } from "./macho-linked-libraries.js";',
+      '+          const linked = await readMachOLinkedLibraryPaths(filePath);',
+      '+export async function readMachOLinkedLibraryPaths(filePath: string): Promise<string[]> {',
+      '+const MACHO_LC_LOAD_DYLIB = 0x0c;',
+    ]);
+  });
+
+  test('keeps background process snapshots below the system prompt cache boundary', () => {
+    expectPatchContains('openclaw-active-exec-sessions-runtime-context.patch', [
+      '+export function buildActiveProcessSessionRuntimeFacts',
+      '-      ? buildActiveProcessSessionReferenceLines(runtimeInfo?.activeProcessSessions)',
+      '+  const activeProcessRuntimeFacts =',
+      '+        activeProcessRuntimeFacts,',
+      '+        capabilityToolNames: toolSearchRunPlan.capabilityToolNames,',
+      'carries background process snapshots as hidden runtime context, not system prompt',
+    ]);
+  });
+
+  test('keeps LobsterAI-specific reliability and Goal compatibility surfaces', () => {
+    expectPatchContains('openclaw-lancedb-optional-transformers.patch', [
+      '"@lancedb/lancedb>@huggingface/transformers": "-"',
+      '-  onnxruntime-node@1.19.2:',
+    ]);
+    expectPatchContains('openclaw-cli-startup-metadata-windows-timeout.patch', [
+      'process.platform === "win32" ? 300_000 : 120_000',
+    ]);
+    expectPatchContains('openclaw-plugin-archive-windows-timeout.patch', [
+      'DEFAULT_PLUGIN_ARCHIVE_TIMEOUT_MS',
+      'process.platform === "win32" ? 900_000 : 120_000',
+      'params.timeoutMs ?? DEFAULT_PLUGIN_ARCHIVE_TIMEOUT_MS',
+    ]);
+    expectPatchContains('openclaw-project-memory-negative-probe.patch', [
+      'probeProjectMemoryPresence',
+      'if (presence === "none")',
+      'return "unknown"',
+    ]);
+    expectPatchContains('openclaw-provider-auth-warm-cooperative-exit.patch', [
+      'PROVIDER_AUTH_WARM_EXIT_GRACE_MS',
+    ]);
+    expectPatchContains('openclaw-run-failure-detail.patch', [
+      'formatForwardedExternalRunFailureText(normalizedMessage)',
+    ]);
+    expectPatchContains('openclaw-safe-error-metadata.patch', [
+      'SAFE_CHAT_ERROR_METADATA_KEYS',
+      'providerRuntimeFailureKind',
+      'rawErrorHash',
+    ]);
+    expectPatchContains('openclaw-session-goal-rpc.patch', [
+      'SessionsGoalCompatParamsSchema',
+      'keeps the LobsterAI compatibility RPC as a mutation-only Goal surface',
+    ]);
+    expectPatchContains('openclaw-shell-snapshot-electron-node-env.patch', [
+      'ELECTRON_RUN_AS_NODE=1',
+    ]);
+    expectPatchContains('openclaw-skip-disabled-web-search-discovery.patch', [
+      'const searchEnabled = search?.enabled !== false',
+      'searchEnabled && (search || hasPluginWebSearchConfig)',
+      'uses the fast path when web %s is explicitly disabled',
+    ]);
+    expectPatchContains('openclaw-tool-argument-validation-allowed-properties.patch', [
+      'function formatAllowedPropertiesHint(',
+      'Allowed properties for this tool:',
+    ]);
+  });
+
+  test('uses native chat.send steering instead of the retired custom RPC', () => {
+    const adapter = fs.readFileSync(
+      path.resolve('src/main/libs/agentEngine/openclawRuntimeAdapter.ts'),
+      'utf8',
+    );
+    expect(adapter).toContain('OpenClawGatewayMethod.ChatSend');
+    expect(adapter).toContain('queueMode: OpenClawChatQueueMode.Steer');
+    expect(adapter).not.toContain('sessions.queueSteer');
+  });
+
+  test('uses the v2026.8.1 package preparation flow for embedded runtime builds', () => {
+    const buildScript = fs.readFileSync(
+      path.resolve('scripts/build-openclaw-runtime.sh'),
+      'utf8',
+    );
+    expect(buildScript).toContain(
+      'node --import ./scripts/tsx.mjs scripts/write-package-dist-inventory.ts',
+    );
+    expect(buildScript).toContain(
+      'node --import ./scripts/tsx.mjs scripts/test-built-bundled-channel-entry-smoke.mts',
+    );
+    expect(buildScript).toContain(
+      'pnpm --config.ignore-scripts=true pack --pack-destination "$PACK_DIR"',
+    );
+    expect(buildScript).toContain('MISTRAL_OTEL_API_VERSION="1.9.1"');
+    expect(buildScript).toContain(
+      'PNPM_FETCH_TIMEOUT_MS="${OPENCLAW_PNPM_FETCH_TIMEOUT_MS:-600000}"',
+    );
+    expect(buildScript).toContain(
+      'if ! pnpm install --frozen-lockfile --fetch-timeout "$PNPM_FETCH_TIMEOUT_MS"',
+    );
+    expect(buildScript).toContain(
+      "grep -Fq 'Broken lockfile: missing snapshot' \"$PNPM_INSTALL_LOG\"",
+    );
+    expect(buildScript).toContain(
+      'rm -f node_modules/.pnpm/lock.yaml node_modules/.modules.yaml',
+    );
+    expect(buildScript).toContain(
+      '"@opentelemetry/api@$MISTRAL_OTEL_API_VERSION"',
+    );
+    expect(buildScript).not.toContain("import('./src/infra/package-dist-inventory.ts')");
+    expect(buildScript).not.toContain('test-built-bundled-channel-entry-smoke.mjs');
+    expect(buildScript).not.toContain('npm pack --ignore-scripts');
+  });
+
+  test('uses the v2026.8.1 capability-consent flag for pinned runtime plugins', () => {
+    const pluginInstaller = fs.readFileSync(
+      path.resolve('scripts/ensure-openclaw-plugins.cjs'),
+      'utf8',
+    );
+    expect(pluginInstaller).toContain("'--accept-capabilities'");
+    expect(pluginInstaller).toContain(
+      'timeout: OPENCLAW_PLUGIN_INSTALL_TIMEOUT_MS',
+    );
+    expect(pluginInstaller).not.toContain("'--dangerously-force-unsafe-install'");
+  });
+});

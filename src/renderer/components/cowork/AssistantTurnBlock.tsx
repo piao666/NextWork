@@ -1,0 +1,1357 @@
+import { ChevronDownIcon, ChevronRightIcon, ChevronUpIcon, FolderIcon, LanguageIcon } from '@heroicons/react/24/outline';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+
+import { classifyErrorKey, CoworkErrorI18nKey, isCoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
+import { ContextCompactionStatus } from '../../../common/coworkSystemMessages';
+import { getScheduledReminderDisplayText } from '../../../scheduledTask/reminderText';
+import type { CoworkActivityTimelineEntry } from '../../../shared/cowork/constants';
+import {
+  type CoworkErrorDetail,
+  CoworkErrorModelSource,
+  formatCoworkErrorDetailText,
+  parseCoworkErrorDetail,
+  sanitizeCoworkErrorBrandText,
+} from '../../../shared/cowork/errorDetail';
+import type { CoworkGoal } from '../../../shared/cowork/goal';
+import { dedupeArtifactsForDisplay } from '../../services/artifactParser';
+import {
+  classifyRateLimitDetail,
+  hasCoworkBalanceEvidence,
+  localizeEngineFallbackAssistantText,
+  resolveFriendlyCoworkErrorText,
+} from '../../services/coworkErrorDisplay';
+import { i18nService } from '../../services/i18n';
+import { containsChinese, translateService } from '../../services/translate';
+import type { Artifact } from '../../types/artifact';
+import type {
+  CoworkMessage,
+  CoworkMessageMetadata,
+  SubagentSessionSummary,
+} from '../../types/cowork';
+import { getAgentDisplayName } from '../../utils/agentDisplay';
+import { revealLocalPathWithToast } from '../../utils/localFileActions';
+import { ArtifactPreviewCard } from '../artifacts';
+import AbnormalIcon from '../icons/AbnormalIcon';
+import ExecutionIcon from '../icons/ExecutionIcon';
+import { ExecutionIconName } from '../icons/executionIconPaths';
+import MarkdownContent from '../MarkdownContent';
+import ActivityGroupBlock from './ActivityGroupBlock';
+import AgentContextAvatar, { type AgentSelectorOption } from './AgentContextAvatar';
+import AssistantMessageItem from './AssistantMessageItem';
+import AssistantMessageMeta from './AssistantMessageMeta';
+import {
+  isCoworkErrorBearingMessage,
+  resolveCoworkErrorGroupDisplay,
+  resolveSupersededCoworkErrorIds,
+} from './coworkActiveError';
+import EnginePreparingPanel from './EnginePreparingPanel';
+import MediaPollingIndicator from './MediaPollingIndicator';
+import { MessageCopyButton } from './MessageActionButton';
+import {
+  chunkConsolidatedItemsForDisplay,
+  collectMediaPollCounts,
+  collectTurnMediaDisplayModel,
+  consolidateMediaPolling,
+  type ConversationTurn,
+  COWORK_DETAIL_CONTENT_CLASS,
+  COWORK_DETAIL_GUTTER_CLASS,
+  formatElapsedDuration,
+  getContextCompactionMessageLabel,
+  getMediaCompletionDisplayText,
+  getRetainedMediaPollCount,
+  getToolResultDisplay,
+  getToolResultLineCount,
+  getToolResultLineCountSummary,
+  getVideoPathArtifacts,
+  getVisibleAssistantItems,
+  hasText,
+  isContextCompactionMessage,
+  isDuplicateGeneratedVideoAssistantMessage,
+  shouldHideContextCompactionMessage,
+  type ToolGroupItem,
+} from './messageDisplayUtils';
+import RuntimeActivityTimeline from './RuntimeActivityTimeline';
+import ThinkingBlock, { isMostlyChinese } from './ThinkingBlock';
+import ToolCallGroup from './ToolCallGroup';
+
+const encodeLocalPathForUrl = (filePath: string): string => {
+  return filePath
+    .replace(/\\/g, '/')
+    .split('/')
+    .map((segment, index) => {
+      if (index === 0 && segment === '') return '';
+      if (/^[A-Za-z]:$/.test(segment)) return segment;
+      return encodeURIComponent(segment);
+    })
+    .join('/');
+};
+
+const toLocalFileSrc = (filePath: string): string => {
+  const normalized = filePath.trim().replace(/^file:\/\//i, '').replace(/^localfile:\/\//i, '');
+  const withoutLeadingDriveSlash = /^\/[A-Za-z]:/.test(normalized) ? normalized.slice(1) : normalized;
+  const encoded = encodeLocalPathForUrl(withoutLeadingDriveSlash);
+  if (/^[A-Za-z]:/.test(withoutLeadingDriveSlash)) {
+    return `localfile:///${encoded}`;
+  }
+  if (encoded.startsWith('/')) {
+    return `localfile://${encoded}`;
+  }
+  return `localfile:///${encoded}`;
+};
+
+// ── ContextCompressionIcon ───────────────────────────────────────────────────
+
+const ContextCompressionIcon: React.FC<React.SVGProps<SVGSVGElement>> = (props) => (
+  <svg viewBox="0 0 34 34" fill="none" aria-hidden="true" {...props}>
+    <path
+      d="M6 5V24C6 26.2091 7.79086 28 10 28H22.5M28 29V10C28 7.79086 26.2091 6 24 6H11.5"
+      stroke="currentColor"
+      strokeWidth="2.4"
+      strokeLinecap="round"
+    />
+    <path
+      d="M11.5 13.5H21"
+      stroke="currentColor"
+      strokeWidth="2.4"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+    <path
+      d="M11.5 19H17"
+      stroke="currentColor"
+      strokeWidth="2.4"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+    <circle cx="6" cy="5" r="2" fill="currentColor" />
+    <circle cx="28" cy="29" r="2" fill="currentColor" />
+  </svg>
+);
+
+// ── ContextCompactionDivider ─────────────────────────────────────────────────
+
+const ContextCompactionDivider: React.FC<{ label: string; active?: boolean }> = ({
+  label,
+  active = false,
+}) => (
+  <div
+    className="flex w-full items-center gap-3 py-3 text-secondary"
+    role={active ? 'status' : undefined}
+    aria-live={active ? 'polite' : undefined}
+  >
+    <div className="h-px min-w-0 flex-1 bg-border" />
+    <div className="flex max-w-[min(100%,360px)] flex-col items-center gap-1.5 bg-background px-2">
+      <div className="inline-flex max-w-full items-center gap-2 text-sm font-normal leading-[var(--lobster-leading-promptLarge)] text-foreground/95">
+        <ContextCompressionIcon className={`h-3.5 w-3.5 flex-shrink-0 text-foreground/70 ${active ? 'animate-pulse' : ''}`} />
+        <span className="truncate">{label}</span>
+      </div>
+      {active && (
+        <div className="context-compaction-progress w-44 max-w-full" aria-hidden="true" />
+      )}
+    </div>
+    <div className="h-px min-w-0 flex-1 bg-border" />
+  </div>
+);
+
+const PendingActivityStatus: React.FC<{ label: string }> = ({ label }) => (
+  <div
+    className="flex min-h-7 items-center gap-2 py-1 pl-1"
+    data-pending-activity-status
+    role="status"
+    aria-live="polite"
+  >
+    <span
+      className="activity-indicator-dot ml-1 h-2 w-2 shrink-0 rounded-full bg-primary"
+      aria-hidden="true"
+    />
+    <span className="min-w-0 flex-1 truncate text-[15px] text-[#868686]">
+      {label}
+    </span>
+  </div>
+);
+
+const CommentaryBlock: React.FC<{
+  message: CoworkMessage;
+  mapDisplayText?: (value: string) => string;
+  /** 本条消息的译文（已判定翻成功才传进来）；null/undefined = 显示原文。 */
+  displayOverride?: string | null;
+  resolveLocalFilePath?: (href: string, text: string) => string | null;
+}> = ({ message, mapDisplayText, displayOverride, resolveLocalFilePath }) => {
+  const mappedContent = displayOverride
+    ?? (mapDisplayText ? mapDisplayText(message.content) : message.content);
+  // 引擎的失败兜底文案是普通 assistant 消息，走哪条分支都可能，这里同样补一次。
+  const content = localizeEngineFallbackAssistantText(mappedContent);
+  if (!content.trim()) return null;
+  return (
+    <div
+      className="py-1 text-[15px] leading-6 text-[#868686]"
+      data-commentary-block
+      aria-label={i18nService.t('coworkCommentary')}
+    >
+      <MarkdownContent
+        content={content}
+        resolveLocalFilePath={resolveLocalFilePath}
+        className="[&_p]:!my-1 [&_p]:!leading-6 [&_ul]:!my-1 [&_ol]:!my-1"
+      />
+    </div>
+  );
+};
+
+const getSystemMessageDisplayContent = (message: CoworkMessage, content: string): string => {
+  const errorText = typeof message.metadata?.error === 'string' ? message.metadata.error : undefined;
+  return resolveFriendlyCoworkErrorText({
+    content,
+    error: errorText,
+    errorDetail: message.metadata?.errorDetail,
+    // Only error-bearing messages get the localized fallback. Ordinary system
+    // messages (links, notices, English content) keep their text untouched.
+    localizeUnclassified: message.metadata?.isError === true || Boolean(errorText?.trim()),
+  });
+};
+
+const getSystemMessageErrorKey = (message: CoworkMessage, content: string): string | null => {
+  // 落库时判定的 key 优先 —— 文本反推**不可靠**，因为多条余额文案共用同一句话。
+  // 2026-10-13 `1f1ce103a` 把 QuotaExhausted / FreeQuotaExhausted / InsufficientBalance
+  // 三族统一成「当前余额不足，请企业管理员充值后继续使用」，而 ERROR_RULES 的 billing
+  // 规则里 `(?:余额|额度)不足` 排在前面，于是这条文本一律被反推成 InsufficientBalance，
+  // 只认前两族的余额横幅再也不渲染（客户机 17:15 那次 cron 失败实证：消息 metadata 里
+  // errorKey 明明是 coworkErrorQuotaExhausted，界面却什么都不出）。
+  const stored = typeof message.metadata?.errorKey === 'string'
+    ? message.metadata.errorKey.trim()
+    : '';
+  if (stored && isCoworkErrorI18nKey(stored)) return stored;
+
+  const errorText = typeof message.metadata?.error === 'string' ? message.metadata.error : null;
+  if (!errorText) return classifyErrorKey(content);
+  return classifyErrorKey(errorText) ?? classifyErrorKey(content);
+};
+
+/**
+ * 余额横幅的 key 判据 = 「余额不足，找管理员充值」这一族。
+ *
+ * 2026-10-13 补进 `InsufficientBalance`：`1f1ce103a` 已把这一族的译文统一成同一句
+ * 「当前余额不足，请企业管理员充值后继续使用」，`coworkActiveError` 的
+ * `RECHARGE_ERROR_KEYS` 也一直把三个 key 当同一族（都走「找管理员/充值」动作），
+ * 只有这里漏了一个。同一天主进程改成直传真实 key（不再从文案反推）之后，
+ * 原本被反推伪装成 QuotaExhausted 的那些出口会如实落 InsufficientBalance ——
+ * 判据不跟着补齐，横幅又会消失。
+ *
+ * ⚠️ 调用方必须再拿 `classifyRateLimitDetail` 复核一遍：errorDetail 里的 429 /
+ * 限流是硬证据，压过 key（见下面两处 call site）。
+ */
+const isCreditQuotaExhaustedKey = (key: string | null): boolean => (
+  key === CoworkErrorI18nKey.QuotaExhausted
+  || key === CoworkErrorI18nKey.FreeQuotaExhausted
+  || key === CoworkErrorI18nKey.InsufficientBalance
+);
+
+/**
+ * 余额用完时的会话内提示条。
+ *
+ * **没有「去购买」按钮**（2026-10-12 用户拍板）：企业账号的余额由管理员充值，
+ * 员工自己点了也买不了 —— 原先那颗按钮指向 portal 的定价页，文案还写着
+ * 「积分已用尽，请及时充值」，两处都和产品口径对不上。现在只把「余额不足、
+ * 找管理员」这件事说清楚；个人版的自助充值入口在设置/账号菜单里，不靠这条横幅。
+ */
+const CreditQuotaExhaustedBanner: React.FC = () => {
+  return (
+    <div className="rounded-lg border border-border bg-background px-4 py-3 shadow-sm">
+      <div className="flex items-center gap-3">
+        <div className="flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-md bg-surface-raised text-secondary">
+          <AbnormalIcon className="h-6 w-6" />
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="text-sm font-semibold leading-5 text-foreground">
+            {i18nService.t('coworkCreditQuotaBannerTitle')}
+          </div>
+          <div className="mt-1 text-xs leading-5 text-secondary">
+            {i18nService.t('coworkCreditQuotaBannerDescription')}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// ── SystemErrorTechnicalDetail ───────────────────────────────────────────────
+
+/**
+ * User-facing model source label. Two buckets by origin — the LobsterAI plan vs.
+ * a model outside it; finer detail (provider name, Coding Plan, OAuth) goes into
+ * the parenthesized qualifier.
+ *
+ * 2026-10-13：对外只有「套餐 vs 非套餐」两档，但非套餐那一档不能都叫「自定义模型」
+ * —— 内置服务商（`builtin-provider`，deepseek / 智谱 / Anthropic …）不是用户自己加的
+ * provider，而「自定义模型」在模型列表里已经有主（`modelGroupUser`，指用户自己配的
+ * 非套餐模型）。现场用户看到「自定义模型（DeepSeek）」去那一组里找，找不到。
+ * 按 `modelSource` 分流：builtin 两档说「内置服务商」，只有 `custom-provider`
+ * 才是「自定义模型」。
+ */
+const buildErrorModelSourceLabel = (detail: CoworkErrorDetail): string | null => {
+  if (!detail.modelSource) return null;
+  if (detail.modelSource === CoworkErrorModelSource.LobsterAIPlan) {
+    return null;
+  }
+
+  const qualifiers: string[] = [];
+  if (detail.providerDisplayName) qualifiers.push(detail.providerDisplayName);
+  if (detail.modelSource === CoworkErrorModelSource.CodingPlan) qualifiers.push('Coding Plan');
+  if (detail.modelSource === CoworkErrorModelSource.BuiltinOAuth) qualifiers.push('OAuth');
+
+  const isBuiltinProvider =
+    detail.modelSource === CoworkErrorModelSource.BuiltinProvider
+    || detail.modelSource === CoworkErrorModelSource.BuiltinOAuth;
+  const base = i18nService.t(
+    isBuiltinProvider
+      ? 'coworkErrorModelSourceBuiltinProvider'
+      : 'coworkErrorModelSourceCustomModel',
+  );
+  return qualifiers.length > 0 ? `${base} (${qualifiers.join(' · ')})` : base;
+};
+
+/** "Model: glm-5 · Custom model (Zhipu · Coding Plan)" line shown without expanding details. */
+const buildErrorModelLine = (detail: CoworkErrorDetail): string | null => {
+  const sourceLabel = buildErrorModelSourceLabel(detail);
+  if (!detail.model && !sourceLabel) return null;
+
+  const parts: string[] = [];
+  if (detail.model) {
+    parts.push(
+      `${i18nService.t('coworkErrorModelLabel')}: ${sanitizeCoworkErrorBrandText(detail.model)}`,
+    );
+  }
+  if (sourceLabel) {
+    parts.push(sourceLabel);
+  }
+  return parts.join(' · ');
+};
+
+const SystemErrorTechnicalDetail: React.FC<{ detail: CoworkErrorDetail }> = ({ detail }) => {
+  const [expanded, setExpanded] = useState(false);
+  const detailText = useMemo(() => formatCoworkErrorDetailText(detail), [detail]);
+  if (!detailText) return null;
+
+  return (
+    <div className="mt-1.5 pl-6">
+      <button
+        type="button"
+        onClick={() => setExpanded((value) => !value)}
+        className="flex items-center gap-1 text-xs text-muted transition-colors hover:text-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 rounded"
+        aria-expanded={expanded}
+      >
+        {expanded
+          ? <ChevronUpIcon className="h-3 w-3 flex-shrink-0" />
+          : <ChevronDownIcon className="h-3 w-3 flex-shrink-0" />
+        }
+        <span>{i18nService.t('coworkErrorTechnicalDetails')}</span>
+      </button>
+      {expanded && (
+        <div className="relative mt-1.5 rounded-md bg-surface-raised px-3 py-2">
+          <div className="absolute right-1 top-1">
+            <MessageCopyButton content={detailText} />
+          </div>
+          <pre className="max-h-48 overflow-y-auto whitespace-pre-wrap break-words pr-8 font-mono text-code text-secondary">
+            {detailText}
+          </pre>
+        </div>
+      )}
+    </div>
+  );
+};
+
+// ── VideoArtifactPathList ────────────────────────────────────────────────────
+
+const VideoArtifactPathList: React.FC<{ artifacts: Artifact[] }> = ({ artifacts }) => {
+  if (artifacts.length === 0) return null;
+
+  const getDisplayPath = (filePath: string): string => {
+    const lastSlash = filePath.lastIndexOf('/');
+    return lastSlash >= 0 ? filePath.slice(lastSlash + 1) : filePath;
+  };
+
+  return (
+    <div className="space-y-1">
+      {artifacts.map(artifact => (
+        <div
+          key={artifact.id}
+          className="flex items-center gap-2 text-xs text-secondary"
+        >
+          <span className="truncate">{getDisplayPath(artifact.filePath!)}</span>
+          <button
+            className="flex items-center gap-1 text-primary hover:underline flex-shrink-0"
+            onClick={() => void revealLocalPathWithToast(artifact.filePath!)}
+          >
+            <FolderIcon className="h-3.5 w-3.5" />
+            <span>{i18nService.t('showInFolder')}</span>
+          </button>
+        </div>
+      ))}
+    </div>
+  );
+};
+
+// ── MediaImageInline ────────────────────────────────────────────────────────
+
+const MediaImageInline: React.FC<{ artifacts: Artifact[] }> = ({ artifacts }) => {
+  if (artifacts.length === 0) return null;
+  return (
+    <div className="flex flex-wrap gap-2">
+      {artifacts.map(artifact => {
+        const src = artifact.filePath
+          ? toLocalFileSrc(artifact.filePath)
+          : artifact.content;
+        if (!src) return null;
+        return (
+          <img
+            key={artifact.id}
+            src={src}
+            alt={artifact.title || ''}
+            className="max-w-[320px] max-h-[240px] rounded-lg border border-border object-contain"
+          />
+        );
+      })}
+    </div>
+  );
+};
+
+// ── AssistantTurnBlock ───────────────────────────────────────────────────────
+
+/**
+ * 本轮最后一条产出消息的时间戳 —— 「已处理 Xs」的终点。
+ * 工具组的时间藏在 toolUse / toolResult 两条消息里，要一起算进来，
+ * 否则会停在工具发起的那一刻，耗时被严重低估。取不到有效值时返回 null。
+ */
+const getTurnEndTimestamp = (turn: ConversationTurn): number | null => {
+  let latest: number | null = null;
+  const consider = (value: unknown): void => {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return;
+    if (latest === null || value > latest) latest = value;
+  };
+  for (const item of turn.assistantItems) {
+    if (item.type === 'tool_group') {
+      consider(item.group.toolUse.timestamp);
+      if (item.group.toolResult) consider(item.group.toolResult.timestamp);
+      continue;
+    }
+    consider(item.message.timestamp);
+  }
+  return latest;
+};
+
+/**
+ * 回复区头部：第一行是头像 24×24 + 名字（行高 22）；第二行是本轮处理耗时
+ * （15px / 行高 24 / #868686）—— 这一行同时是本轮「过程区」的折叠开关：
+ * 还在跑时写「已处理 45s」并逐秒递增、过程始终展开；跑完写「已完成 · 45s」
+ * 并自动收起过程（思考过程 + 工具调用），正文与产物照常可见（2026-09-24）。
+ * 本轮那颗「译成中文」也挂在这一行右端，与耗时同一行。
+ * 名字统一走 getAgentDisplayName：数字员工显示员工名，主 agent 显示侧边栏
+ * 同一个名字（用户在设置里改过就用改后的，未改走 i18n 的「主 Agent」）。
+ */
+const AssistantTurnHeader: React.FC<{
+  agent: AgentSelectorOption;
+  /** 本轮净耗时（毫秒）。null = 算不出来，第二行整体不出现。 */
+  processedMs?: number | null;
+  /** 本轮还在跑：文案走「已处理 Xs」，过程不折叠。 */
+  isStreaming?: boolean;
+  /** 过程区当前是否收起（只在该轮跑完时有意义）。 */
+  isProcessCollapsed?: boolean;
+  /** 本轮有没有可折叠的过程；没有就不给箭头、不可点。 */
+  canToggleProcess?: boolean;
+  onToggleProcess?: () => void;
+  /** 本轮那颗「译成中文」，与耗时同一行、右对齐。 */
+  action?: React.ReactNode;
+}> = ({
+  agent,
+  processedMs,
+  isStreaming = false,
+  isProcessCollapsed = false,
+  canToggleProcess = false,
+  onToggleProcess,
+  action,
+}) => {
+  const name = getAgentDisplayName(agent);
+  // 这行现在身兼三职（耗时 / 过程折叠开关 / 那颗「译成中文」），所以只要还有
+  // 折叠入口或按钮在，它就得露面 —— 耗时算不出来（刚发出、引擎还没回第一句）
+  // 时按 0s 起算，跑完却算不出来就只写「已完成」，别渲染成「已处理 」。
+  const hasDuration = typeof processedMs === 'number';
+  // 完成态还要多一道闸：**0ms 与「算不出来」等价**。
+  // processedMs = turn 起点（user 消息 timestamp）→ 终点（turn 内最大 timestamp）相减，
+  // 现实中一轮至少几百毫秒，**恰好差 0 只可能是两侧拿到了同一个时间戳**。最典型的
+  // 来源是 coworkStore.replaceConversationMessages 的三级兜底
+  //（`entry.timestamp ?? existingTimestamp ?? now`）：前两级都落空时，整批重插的消息
+  // 会共用方法开头那一次 Date.now()，相减必然为 0 —— 那是「没数据」，不是「跑得快」。
+  // 上面注释已经定了规矩「跑完却算不出来就只写『已完成』」，这里把 0 归进「算不出来」，
+  // 别让界面写出「已完成 · 0s」这种等于没说的数字（2026-09-28 用户实机看到并报
+  //「这块时间也不对」）。
+  // ⚠️ 只加在完成态。isStreaming 分支下面那句 `hasDuration ? processedMs : 0` 是
+  // **故意的** —— 刚发出、引擎还没回第一句时按 0s 起算，别顺手一起改掉。
+  //
+  // 2026-09-29 已知问题（用户反馈包 25de0e0b，暂未改，等定文案）：这一行只看
+  // 「跑完没跑完」，**不看本轮成没成** —— `!isStreaming && processedMs > 0` 就写
+  // 「已完成」。而失败轮恰恰也是「跑完了」，于是界面同时出现「已完成 · 5m 7s」和
+  // 「模型请求失败」错误条，用户当场问「这到底成没成」。
+  // 现场：产物 /Users/fengyan/projects/product-radar/2026-09-29.html 已写成功
+  //（46676 bytes，tool_result isError:false），之后那一轮收尾 LLM 调用失败 → 落
+  // system 错误消息 → 整轮被判失败。所以「已完成」三个字本身没错，错在它和错误条
+  // 同时出现时没人解释。
+  // 可行的判据已经有了、不必新增信号：本轮 assistantItems 里若含
+  // isCoworkErrorBearingMessage() 为真的消息（见 coworkActiveError.ts），本轮即为
+  // 失败轮；本组件也已拿到 suppressedMessageIds（被错误条接管的错误 id 集合）。
+  // 差的是**失败时这一行该说什么**（「已中断」？「已停止」？还是保留耗时、只把
+  // 「已完成」换掉）—— 属展示层文案，等用户拍板再动。
+  const completedDurationText = hasDuration && processedMs > 0
+    ? i18nService.t('coworkTurnCompletedFor').replace('{duration}', formatElapsedDuration(processedMs))
+    : null;
+  const summaryText = isStreaming
+    ? i18nService.t('coworkTurnProcessedFor')
+      .replace('{duration}', formatElapsedDuration(hasDuration ? processedMs : 0))
+    : completedDurationText ?? i18nService.t('coworkStatusCompleted');
+  return (
+    <div>
+      <div className="flex items-center gap-2">
+        <AgentContextAvatar
+          agent={agent}
+          className="h-6 w-6"
+          iconClassName="h-4 w-4"
+        />
+        <span className="min-w-0 truncate text-sm font-medium leading-[22px] text-foreground">
+          {name}
+        </span>
+      </div>
+      {(isStreaming || hasDuration || canToggleProcess || Boolean(action)) && (
+        <div className="mt-4 flex items-center gap-2 text-[15px] leading-[24px] text-secondary">
+          <button
+            type="button"
+            onClick={canToggleProcess ? onToggleProcess : undefined}
+            disabled={!canToggleProcess}
+            aria-expanded={canToggleProcess ? !isProcessCollapsed : undefined}
+            aria-label={canToggleProcess ? i18nService.t('coworkTurnToggleProcess') : undefined}
+            className={`group/process-heading flex min-w-0 items-center gap-1 text-[15px] leading-[24px] text-[#868686] hover:text-foreground transition-colors ${
+              canToggleProcess ? '' : 'cursor-default'
+            }`}
+          >
+            <span className="truncate">{summaryText}</span>
+            {canToggleProcess && (
+              <ChevronRightIcon
+                className={`h-3.5 w-3.5 flex-shrink-0 opacity-0 group-hover/process-heading:opacity-100 group-focus-visible/process-heading:opacity-100 transition-[transform,opacity] duration-200 ${
+                  isProcessCollapsed ? '' : 'rotate-90'
+                }`}
+              />
+            )}
+          </button>
+          {action && <div className="ml-auto flex flex-shrink-0 items-center">{action}</div>}
+        </div>
+      )}
+    </div>
+  );
+};
+
+const AssistantTurnBlock: React.FC<{
+  turn: ConversationTurn;
+  artifacts?: Artifact[];
+  resolveLocalFilePath?: (href: string, text: string) => string | null;
+  mapDisplayText?: (value: string) => string;
+  localServiceDirectory?: string;
+  onOpenLocalService?: (artifact: Artifact) => void;
+  onDeployLocalService?: (artifact: Artifact) => void;
+  onOpenHtmlFile?: (artifact: Artifact) => void;
+  onOpenArtifactPreview?: (artifact: Artifact) => void;
+  onForkMessage?: (messageId: string) => void;
+  renderToolGroupFooter?: (group: ToolGroupItem) => React.ReactNode;
+  showTypingIndicator?: boolean;
+  /**
+   * 回复方（数字员工或默认主 agent）。传入即在该轮回复顶部渲染
+   * 「头像 24×24 + 名字」头部行（名字与侧边栏同源，主 agent 未改名时为「主 Agent」）。
+   */
+  headerAgent?: AgentSelectorOption | null;
+  /**
+   * 引擎还在启动窗口期（消息正排队等引擎就绪）。此时把普通等待状态换成
+   * "环境准备中"面板 —— 冷启动要 20～40 秒，只转圈会被当成卡死。
+   */
+  enginePreparing?: boolean;
+  activityTimeline?: CoworkActivityTimelineEntry[];
+  subagents?: SubagentSessionSummary[];
+  showCopyButtons?: boolean;
+  showActivityIndicator?: boolean;
+  isStreamingTurn?: boolean;
+  completedGoal?: CoworkGoal | null;
+  /**
+   * 已被输入框上方错误条接管的错误消息 id 集合。这些错误不在对话流里再重复
+   * 一遍 —— 尾部连着挂多条（模型不允许 + 模型请求失败）时整组都收掉，错误
+   * 文案与技术详情统一由错误条呈现；历史里的老错误不受影响，仍照常显示。
+   */
+  suppressedMessageIds?: ReadonlySet<string> | null;
+  /** 这轮的失败已由错误条接管时，底部的「任务执行失败」行不再重复占位。 */
+  suppressFailureActivity?: boolean;
+  /**
+   * 这轮失败之后又被跑起来了（定时任务的兜底换模型重跑）。底部状态行由
+   * 「任务执行失败」换成进行中的「正在重试」，判据与来路见 RuntimeActivityTimeline
+   * 的 retrying。
+   */
+  retryingActivity?: boolean;
+}> = ({
+  turn,
+  artifacts,
+  resolveLocalFilePath,
+  mapDisplayText,
+  localServiceDirectory,
+  onOpenLocalService,
+  onDeployLocalService,
+  onOpenHtmlFile,
+  onOpenArtifactPreview,
+  onForkMessage,
+  renderToolGroupFooter,
+  showTypingIndicator = false,
+  headerAgent = null,
+  enginePreparing = false,
+  activityTimeline = [],
+  subagents = [],
+  showCopyButtons = true,
+  showActivityIndicator = false,
+  isStreamingTurn = false,
+  completedGoal,
+  suppressedMessageIds = null,
+  suppressFailureActivity = false,
+  retryingActivity = false,
+}) => {
+  const [artifactCardsExpanded, setArtifactCardsExpanded] = useState(false);
+  // 过程区（思考过程 + 工具调用）收起状态：流式中恒展开，跑完自动收起一次。
+  const [isProcessExpanded, setIsProcessExpanded] = useState(isStreamingTurn);
+  useEffect(() => {
+    setIsProcessExpanded(isStreamingTurn);
+  }, [isStreamingTurn, turn.id]);
+  // 流式中的「已处理 Xs」要逐秒走字，跑完定格 —— 所以跑的过程中按现在计时。
+  const [liveNowMs, setLiveNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (!isStreamingTurn) return;
+    setLiveNowMs(Date.now());
+    const timer = window.setInterval(() => setLiveNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [isStreamingTurn]);
+  // 本轮净耗时：从用户发出这条消息算到最后一条产出消息（工具往返都算在内）。
+  // 跑到一半没有终点消息，就用当前时刻 —— 所以流式期间这行一直有数、且实时递增。
+  const turnStartMs = turn.userMessage?.timestamp;
+  const processedMs = useMemo(() => {
+    if (typeof turnStartMs !== 'number' || !Number.isFinite(turnStartMs)) return null;
+    const endMs = isStreamingTurn ? liveNowMs : getTurnEndTimestamp(turn);
+    if (endMs === null || !Number.isFinite(endMs)) return null;
+    return Math.max(0, endMs - turnStartMs);
+  }, [turn, turnStartMs, isStreamingTurn, liveNowMs]);
+  const visibleAssistantItems = getVisibleAssistantItems(turn.assistantItems);
+  // 本轮错误收敛成一份呈现（判词 + 技术详情），与输入框上方 warning 条同源 ——
+  // `resolveCoworkErrorGroupDisplay` 和 `resolveActiveCoworkError` 用的是同一套判据，
+  // 历史轮次里的报错卡片因此和当时的 warning 说的是同一句话。
+  //
+  // 一次失败常落两条错误消息（主进程带 errorDetail 的那条 + 引擎兜底/只有 error 的那条），
+  // 对话流里原本两条各渲染一张卡片、文案还各不相同：2026-09-26 用户要求整组只在第一条的
+  // 位置渲染一张卡片，组内其余消息不再重复（判词与详情都取整组收敛的结果）。
+  //
+  // `turnStart` 必须显式传：下面是**筛过的错误消息**，不含 user 消息，函数里倒找
+  // 不到轮次起点 —— 而定时任务专属文案（跟详情页对齐的那批）要先认出这是定时任务
+  // 轮次才套得上（2026-10-10）。
+  const turnErrorDisplay = useMemo(() => {
+    const errorMessages: CoworkMessage[] = [];
+    for (const item of turn.assistantItems) {
+      if ('message' in item && isCoworkErrorBearingMessage(item.message)) {
+        errorMessages.push(item.message);
+      }
+    }
+    return resolveCoworkErrorGroupDisplay(errorMessages, { turnStart: turn.userMessage });
+  }, [turn.assistantItems, turn.userMessage]);
+  // 「这一轮后来又跑成了」时，错误整组连普通系统气泡都不再渲染 —— 否则同一轮里
+  // 先欠费失败、账号充值后继续跑出最终回复的定时任务，会同时显示错误卡片和成功
+  // 回复，用户看到一轮「既失败又成功」并问「执行过程中为啥还有之前的报错信息？
+  // 我当前账号有钱了」（2026-09-28 实证，判据见 `resolveSupersededCoworkErrorIds`，
+  // 与 `resolveActiveCoworkError` 的「错误已被后续对话覆盖」同源）。
+  const supersededErrorIds = useMemo(
+    () => resolveSupersededCoworkErrorIds(
+      turn.assistantItems.flatMap(item => ('message' in item ? [item.message] : [])),
+    ),
+    [turn.assistantItems],
+  );
+  /**
+   * 本轮是不是「余额用完」那种失败。
+   *
+   * 余额用完**不是任务失败**：用户什么都没做错，只是账号没钱了。可失败行
+   * （RuntimeActivityTimeline 底部那句「任务执行失败」）只看「跑完没跑成」，余额
+   * 用完同样满足，于是会和充值提示同屏出现（2026-10-12 用户反馈的截图：会话里
+   * 「积分已用尽」横幅下面紧跟着一行「任务执行失败」）。错误条已弹时这行本来就被
+   * 收掉（suppressFailureActivity），但欠费走的是充值横幅那条路，错误条不一定弹 ——
+   * 两种情况都要收。
+   *
+   * 判据与错误条/横幅同源，不另立一套：结构化余额证据（errorDetail 里的 402/403 +
+   * 余额文案），或文案落进余额那三个 key（Quota/FreeQuota/InsufficientBalance）。
+   * errorDetail 里的限流证据同样优先 —— 429 这一轮是真没跑成，「任务执行失败」该留着。
+   */
+  const turnHasQuotaExhaustion = useMemo(() => {
+    const balanceKeys: ReadonlySet<string> = new Set([
+      CoworkErrorI18nKey.QuotaExhausted,
+      CoworkErrorI18nKey.FreeQuotaExhausted,
+      CoworkErrorI18nKey.InsufficientBalance,
+    ]);
+    return turn.assistantItems.some((item) => {
+      if (!('message' in item)) return false;
+      const message = item.message;
+      const errorDetail = message.metadata?.errorDetail;
+      if (hasCoworkBalanceEvidence(errorDetail)) return true;
+      if (classifyRateLimitDetail(errorDetail)) return false;
+      const key = getSystemMessageErrorKey(message, message.content);
+      return key !== null && balanceKeys.has(key);
+    });
+  }, [turn.assistantItems]);
+  const consolidatedItems = useMemo(
+    () => consolidateMediaPolling(visibleAssistantItems),
+    [visibleAssistantItems],
+  );
+  // 一个话题只给一颗「译成中文」：本轮的思考内容一次性全翻，活动组头和思考块
+  // 内都不再各出一个（2026-09-23）。
+  const thinkingMessages = useMemo(
+    () => consolidatedItems.flatMap((item) => (
+      item.type === 'assistant' && item.message.metadata?.isThinking ? [item.message] : []
+    )),
+    [consolidatedItems],
+  );
+  const [isTranslating, setIsTranslating] = useState(false);
+  // 消息 id → 译文。思考、正文、过程评论共用这一张表：一个话题一颗开关全翻。
+  const [translations, setTranslations] = useState<Record<string, string>>({});
+  const [showTranslation, setShowTranslation] = useState(false);
+  // 本轮所有可翻文本：思考 + 正文 + 过程评论。旧实现只收思考 —— 用户盯着英文
+  // 正文点「译成中文」时，翻的是已自动收起的思考块，正文纹丝不动，看起来就是
+  // 「翻译没用」（2026-10-08 反馈）。
+  const translatableMessages = useMemo(
+    () => consolidatedItems.flatMap((item) => {
+      if (item.type !== 'assistant') return [];
+      const raw = mapDisplayText ? mapDisplayText(item.message.content) : item.message.content;
+      return raw.trim() ? [{ id: item.message.id, text: raw }] : [];
+    }),
+    [consolidatedItems, mapDisplayText],
+  );
+  const thinkingSourceTexts = useMemo(
+    () => thinkingMessages.map((msg) => (mapDisplayText ? mapDisplayText(msg.content) : msg.content)),
+    [thinkingMessages, mapDisplayText],
+  );
+  const canTranslate = translatableMessages.some((entry) => !isMostlyChinese(entry.text));
+
+  // 一段话题里所有思考内容并成一条，交给顶部那一个「思考过程」块渲染：用户要的是
+  // 「所有思考过程内容放在一个思考过程下面」，而不是每段思考各占一行（2026-09-24）。
+  const mergedThinkingMessage = useMemo<CoworkMessage | null>(() => {
+    if (thinkingMessages.length === 0) return null;
+    const content = thinkingMessages.map((msg) => msg.content).join('\n\n').trim();
+    if (!content) return null;
+    const first = thinkingMessages[0];
+    return {
+      ...first,
+      content,
+      metadata: { ...first.metadata, isStreaming: isStreamingTurn },
+    };
+  }, [thinkingMessages, isStreamingTurn]);
+  // 合并后的译文按段落拼起来：有译文的段落用译文，没有译文（本来就是中文）的
+  // 段落用原文顶上 —— ThinkingBlock 是整块替换显示，缺段就会丢内容。
+  // 翻不翻由外部那颗「译成中文」的开关说了算（externalShowTranslation ← showTranslation，
+  // 与正文/评论共用同一颗开关）。
+  const mergedThinkingTranslation = useMemo(() => {
+    if (thinkingMessages.length === 0) return null;
+    return thinkingMessages
+      .map((msg, index) => translations[msg.id] ?? thinkingSourceTexts[index] ?? msg.content)
+      .join('\n\n');
+  }, [thinkingMessages, translations, thinkingSourceTexts]);
+
+  const handleTranslate = async () => {
+    if (isTranslating || !canTranslate) return;
+    // 翻过之后再点就是整块切回原文。
+    if (showTranslation) {
+      setShowTranslation(false);
+      return;
+    }
+    setIsTranslating(true);
+    try {
+      // 只送还没翻过、且不是中文的段；一次批量交给翻译服务（内部限并发，不堆积）。
+      const pending = translatableMessages.filter(
+        (entry) => !isMostlyChinese(entry.text) && !translations[entry.id],
+      );
+      if (pending.length === 0) {
+        setShowTranslation(true);
+        return;
+      }
+      const results = await translateService.translateBatch(pending.map((entry) => entry.text));
+      const next = { ...translations };
+      let succeeded = 0;
+      for (let i = 0; i < pending.length; i += 1) {
+        const source = pending[i].text;
+        const translated = results[i];
+        // 成功的判据是「译文含中文」，不是「中文占多数」—— 含大量代码/英文标识符的
+        // 正文（如 300 行 Python）译文里中文只有个位数，按占比判会被误判成没翻成功，
+        // 于是思考切了中文、正文不动（2026-10-10 实证，判据收在 translate.containsChinese）。
+        if (translated && translated !== source && containsChinese(translated)) {
+          next[pending[i].id] = translated;
+          succeeded += 1;
+        }
+      }
+      if (succeeded === 0) {
+        window.dispatchEvent(new CustomEvent('app:showToast', {
+          detail: i18nService.t('thinkingTranslateFailed'),
+        }));
+        return;
+      }
+      setTranslations(next);
+      setShowTranslation(true);
+    } finally {
+      setIsTranslating(false);
+    }
+  };
+
+  /** 某条消息当前该显示的译文（译文开关关着时为 null = 显示原文）。 */
+  const resolveMessageTranslation = (messageId: string): string | null => (
+    showTranslation ? (translations[messageId] ?? null) : null
+  );
+
+  // 流式期间不给翻：正文还在长，翻了也会被下一帧顶掉，只会白烧一次翻译。
+  const translateAction = canTranslate && !isStreamingTurn ? (
+    <button
+      type="button"
+      onClick={handleTranslate}
+      className="inline-flex items-center gap-1 text-xs font-medium text-secondary/80 hover:text-foreground transition-colors px-1.5 py-1 rounded hover:bg-surface-raised/60"
+    >
+      {isTranslating ? (
+        <span className="px-1.5 py-1 animate-pulse">{i18nService.t('thinkingTranslating')}</span>
+      ) : showTranslation ? (
+        i18nService.t('thinkingShowOriginal')
+      ) : (
+        <>
+          <LanguageIcon className="h-3 w-3" />
+          {i18nService.t('thinkingTranslate')}
+        </>
+      )}
+    </button>
+  ) : null;
+  // 思考项不再各占一行 —— 全部并进顶部那一个「思考过程」块（2026-09-24 用户
+  // 要求），所以先从渲染列表里剔除，剩下的（工具调用 / 评论 / 正文 / 系统消息）
+  // 照旧按活动阶段分组、照旧按原顺序渲染。
+  const renderItems = useMemo(
+    () => consolidatedItems.filter((item) => !(
+      item.type === 'assistant' && item.message.metadata?.isThinking === true
+    )),
+    [consolidatedItems],
+  );
+  const displayChunks = useMemo(
+    () => chunkConsolidatedItemsForDisplay(renderItems),
+    [renderItems],
+  );
+  const inlineChunks = displayChunks.map((chunk, index) => ({ chunk, index }));
+  const activityMessages = useMemo(() => consolidatedItems.flatMap((item) => (
+    item.type === 'tool_group'
+      ? [item.group.toolUse, ...(item.group.toolResult ? [item.group.toolResult] : [])]
+      : item.type === 'assistant' || item.type === 'system' || item.type === 'tool_result'
+        ? [item.message]
+        : []
+  )), [consolidatedItems]);
+  const videoPathArtifacts = useMemo(
+    () => getVideoPathArtifacts(artifacts),
+    [artifacts],
+  );
+  const artifactCards = useMemo(
+    () => !isStreamingTurn && artifacts
+      ? dedupeArtifactsForDisplay(
+          artifacts,
+          { defaultProjectDirectory: localServiceDirectory },
+        )
+      : [],
+    [artifacts, isStreamingTurn, localServiceDirectory],
+  );
+  const visibleArtifactCards = useMemo(() => {
+    return artifactCardsExpanded ? artifactCards : artifactCards.slice(0, 3);
+  }, [artifactCards, artifactCardsExpanded]);
+  const hiddenArtifactCardCount = Math.max(0, artifactCards.length - visibleArtifactCards.length);
+  // 本轮的 meta 行（复制 / 分叉 / 模型名 / 时间）不贴在正文下面 —— 设计上它排在整轮
+  // 结果（正文、思考组、产物卡片）之后，因此轮到哪条消息承接就由这里定，正文里 defer 掉。
+  const deferredMetaTarget = useMemo(() => {
+    if (!showCopyButtons) return null;
+    for (let index = consolidatedItems.length - 1; index >= 0; index -= 1) {
+      const item = consolidatedItems[index];
+      if (item.type !== 'assistant') continue;
+      if (item.message.metadata?.isThinking || item.message.metadata?.isCommentary) continue;
+      if (isDuplicateGeneratedVideoAssistantMessage(item.message, videoPathArtifacts)) continue;
+      const laterItems = consolidatedItems.slice(index + 1);
+      // 后面还有工具组时正文归 CommentaryBlock，那条消息不承接 meta 行。
+      if (laterItems.some((laterItem) => (
+        laterItem.type === 'tool_group' || laterItem.type === 'media_polling_group'
+      ))) continue;
+      // 整条消息只有内联图片产出时走 MediaImageInline，同样没有 meta 行。
+      const imageArtifacts = artifacts?.filter(artifact => (
+        artifact.type === 'image' && artifact.messageId === item.message.id
+      ));
+      if (imageArtifacts && imageArtifacts.length > 0
+        && !item.message.content.replace(/\s*MEDIA\s*/gi, '').trim()) continue;
+      return {
+        message: item.message,
+        turnMetadata: item.message.metadata as CoworkMessageMetadata,
+        hasAssistantAfter: laterItems.some((laterItem) => laterItem.type === 'assistant'),
+      };
+    }
+    return null;
+  }, [artifacts, consolidatedItems, showCopyButtons, videoPathArtifacts]);
+  // 本轮的「真正干活的模型」：媒体生成轮取媒体工具结果里落下的 model（如 wan2.7-image-pro），
+  // 让底部标签显示媒体模型而不是驱动这一轮的对话模型；非媒体轮为 null，回落 metadata.model。
+  const turnMediaDisplayModel = useMemo(
+    () => collectTurnMediaDisplayModel(consolidatedItems),
+    [consolidatedItems],
+  );
+  const retainedMediaPollCountsRef = useRef<Map<string, number>>(new Map());
+  const currentMediaPollCounts = useMemo(
+    () => collectMediaPollCounts(consolidatedItems),
+    [consolidatedItems],
+  );
+  const retainedMediaPollCounts = useMemo(() => {
+    const next = new Map(retainedMediaPollCountsRef.current);
+    for (const [key, pollCount] of currentMediaPollCounts) {
+      next.set(key, Math.max(next.get(key) ?? 0, pollCount));
+    }
+    return next;
+  }, [currentMediaPollCounts]);
+
+  useEffect(() => {
+    retainedMediaPollCountsRef.current = retainedMediaPollCounts;
+  }, [retainedMediaPollCounts]);
+
+  useEffect(() => {
+    setArtifactCardsExpanded(false);
+  }, [turn.id]);
+
+  const renderSystemMessage = (message: CoworkMessage) => {
+    // 本轮错误已被同轮后续的成功回复覆盖（`supersededErrorIds`）：整条不渲染 ——
+    // 既不出错误卡片（含技术详情），也不退化成普通系统气泡。这轮的用户可见结果
+    // 就是那条最终回复。
+    if (supersededErrorIds.has(message.id)) return null;
+    // 「上下文压缩未完成」这条内部分隔线整条不展示（判据与理由见
+    // shouldHideContextCompactionMessage）：压缩成没成是引擎的事，用户手里没有动作可做，
+    // 2026-10-15 用户口径「这块其他的报错不要展示」。
+    if (shouldHideContextCompactionMessage(message)) return null;
+    // 本轮的报错走整组收敛的判词与详情源，与输入框上方的 warning 条同源
+    //（`turnErrorDisplay` 与 `resolveActiveCoworkError` 共用一套判据）。
+    const groupError = turnErrorDisplay && isCoworkErrorBearingMessage(message)
+      ? turnErrorDisplay
+      : null;
+    const isError = !hasText(message.content) && typeof message.metadata?.error === 'string';
+    const rawContent = hasText(message.content)
+      ? message.content
+      : (typeof message.metadata?.error === 'string' ? message.metadata.error : '');
+    if (getMediaCompletionDisplayText(message, rawContent)) {
+      return null;
+    }
+    const normalizedContent = getScheduledReminderDisplayText(rawContent) ?? rawContent;
+    const errorKey = getSystemMessageErrorKey(message, normalizedContent);
+    // 429/限流是 errorDetail 里的硬证据：文案或 key 说是余额不足也不认，
+    // 交给下面的系统消息渲染走限流那条路（2026-08-10 起由测试钉住）。
+    if (isCreditQuotaExhaustedKey(errorKey) && !classifyRateLimitDetail(message.metadata?.errorDetail)) {
+      return <CreditQuotaExhaustedBanner />;
+    }
+    const displayContent = groupError
+      ? groupError.title
+      : getSystemMessageDisplayContent(message, normalizedContent);
+    const content = mapDisplayText ? mapDisplayText(displayContent) : displayContent;
+    if (!content.trim() && !isContextCompactionMessage(message)) return null;
+
+    if (isContextCompactionMessage(message)) {
+      const status = message.metadata?.status;
+      return (
+        <ContextCompactionDivider
+          label={getContextCompactionMessageLabel(message, content)}
+          active={status === ContextCompactionStatus.Running}
+        />
+      );
+    }
+
+    // 报错的技术详情取自整组收敛时选中的那条（带 errorDetail 的优先）；非错误消息取自己。
+    const detailSource = groupError ? groupError.detailSource : message;
+    const errorDetail = parseCoworkErrorDetail(detailSource.metadata?.errorDetail);
+    const errorModelLine = errorDetail ? buildErrorModelLine(errorDetail) : null;
+
+    return (
+      <div className="rounded-lg border border-border bg-background px-3 py-2">
+        <div className="flex items-center gap-2">
+          {isError
+            ? <i
+              className="iconfont icon-ico_error flex-shrink-0 text-[16px] text-red-500"
+              style={{ lineHeight: 1 }}
+              aria-hidden="true"
+            />
+            : <i
+              className="iconfont icon-NC_icon_tishiL flex-shrink-0 text-[16px] text-secondary"
+              style={{ lineHeight: 1 }}
+              aria-hidden="true"
+            />
+          }
+          {/* 报错文案走红字，与模型选择器下面的 agentModelInvalidHint 一致
+              （2026-09-22 用户要求两处错误提示表现统一）。非错误的 system 消息
+              保持原来的次要文字色。 */}
+          <div className={`min-w-0 text-xs ${isError ? 'text-red-500' : 'text-secondary'}`}>
+            <MarkdownContent
+              content={content}
+              className={`!text-xs !leading-5 [&_a]:!text-primary [&_p]:!my-0 [&_p]:!leading-5 ${
+                isError ? '[&_p]:!text-red-500' : '[&_p]:!text-secondary'
+              }`}
+              resolveLocalFilePath={resolveLocalFilePath}
+              showRevealInFolderAction
+            />
+          </div>
+        </div>
+        {errorModelLine && (
+          <div className="mt-1 pl-6 text-xs text-muted">{errorModelLine}</div>
+        )}
+        {errorDetail && <SystemErrorTechnicalDetail detail={errorDetail} />}
+      </div>
+    );
+  };
+
+  const renderOrphanToolResult = (message: CoworkMessage) => {
+    const toolResultDisplayRaw = getToolResultDisplay(message);
+    const toolResultDisplay = mapDisplayText ? mapDisplayText(toolResultDisplayRaw) : toolResultDisplayRaw;
+    const isToolError = Boolean(message.metadata?.isError || message.metadata?.error);
+    const hasToolResultText = hasText(toolResultDisplay);
+    const resultLineCount = hasToolResultText ? getToolResultLineCount(toolResultDisplay) : 0;
+    const showNoDetailError = isToolError && !hasToolResultText;
+    const fallbackText = showNoDetailError ? i18nService.t('coworkToolNoErrorDetail') : '';
+    const displayText = hasToolResultText ? toolResultDisplay : fallbackText;
+    return (
+      <div className="py-1">
+        <div className="flex items-start gap-2">
+          {/* 与工具行同构：语义图标 + 状态圆点，孤儿结果行也不留空位。 */}
+          <ExecutionIcon name={ExecutionIconName.Default} className="-mr-0.5 mt-0.5 text-secondary" />
+          <span className={`mt-1.5 w-2 h-2 rounded-full flex-shrink-0 ${
+            isToolError ? 'bg-red-500' : 'bg-surface-raised'
+          }`} />
+          <div className="flex-1 min-w-0">
+            <div className="text-sm font-medium text-secondary">
+              {i18nService.t('coworkToolResult')}
+            </div>
+            {resultLineCount > 0 && (
+              <div className="text-xs text-muted mt-0.5">
+                {getToolResultLineCountSummary(resultLineCount)}
+              </div>
+            )}
+            {resultLineCount === 0 && showNoDetailError && (
+              <div className={`text-xs mt-0.5 ${
+                isToolError
+                  ? 'text-red-500/80'
+                  : 'text-muted'
+              }`}>
+                {fallbackText}
+              </div>
+            )}
+            {(hasToolResultText || showNoDetailError) && (
+              <div className="mt-2 px-3 py-2 rounded-lg bg-surface-raised max-h-64 overflow-y-auto">
+                <pre className={`text-code whitespace-pre-wrap break-words font-mono ${
+                  isToolError
+                    ? 'text-red-500'
+                    : hasToolResultText
+                      ? 'text-foreground'
+                      : 'text-secondary italic'
+                }`}>
+                  {displayText}
+                </pre>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  const renderConversationItem = (
+    item: typeof consolidatedItems[number],
+    index: number,
+    items: typeof consolidatedItems,
+    options: { initiallyExpanded?: boolean; compact?: boolean } = {},
+  ) => {
+    // 已被输入框上方的错误条接管的错误消息，不在对话流里重复渲染。
+    const itemMessageId = 'message' in item && item.message ? item.message.id : null;
+    if (itemMessageId && suppressedMessageIds?.has(itemMessageId)) return null;
+
+    // 本轮的报错：组内只在第一条错误消息的位置渲染一张卡片，判词与技术详情取整组收敛的
+    // 结果（`turnErrorDisplay`，与警告条同源）。其余同组错误消息不重复渲染 —— 引擎兜底
+    // 消息即使落在 assistant 分支，也并到这张卡片里讲。
+    if (
+      itemMessageId
+      && turnErrorDisplay
+      && 'message' in item
+      && isCoworkErrorBearingMessage(item.message)
+    ) {
+      if (itemMessageId !== turnErrorDisplay.messageIds[0]) return null;
+      const errorCard = renderSystemMessage(item.message);
+      return errorCard ? <div key={itemMessageId}>{errorCard}</div> : null;
+    }
+
+    if (item.type === 'media_polling_group') {
+      const nextItem = items[index + 1];
+      const isLastInSequence = !nextItem || (nextItem.type !== 'tool_group' && nextItem.type !== 'media_polling_group');
+      const retainedPollCount = getRetainedMediaPollCount(
+        { taskId: item.group.taskId, upstreamTaskId: item.group.upstreamTaskId },
+        retainedMediaPollCounts,
+      );
+      return (
+        <MediaPollingIndicator
+          key={`media-poll-${item.group.taskId}-${index}`}
+          group={{
+            ...item.group,
+            pollCount: retainedPollCount ?? item.group.pollCount,
+          }}
+          isLastInSequence={isLastInSequence}
+        />
+      );
+    }
+
+    if (item.type === 'assistant') {
+      // 思考项已从 renderItems 里剔除、统一由顶部那个「思考过程」合并块输出，
+      // 这里只兜底：真漏进来一条也不再单独渲染，免得同一段思考出现两次。
+      if (item.message.metadata?.isThinking) {
+        return null;
+      }
+
+      if (isDuplicateGeneratedVideoAssistantMessage(item.message, videoPathArtifacts)) {
+        return null;
+      }
+
+      const imageArtifacts = artifacts?.filter(a =>
+        a.type === 'image' && a.messageId === item.message.id,
+      );
+      if (imageArtifacts && imageArtifacts.length > 0 && !item.message.content.replace(/\s*MEDIA\s*/gi, '').trim()) {
+        return (
+          <MediaImageInline key={item.message.id} artifacts={imageArtifacts} />
+        );
+      }
+
+      const hasToolGroupAfter = items
+        .slice(index + 1)
+        .some(laterItem => laterItem.type === 'tool_group' || laterItem.type === 'media_polling_group');
+      const isLastAssistant = showCopyButtons && !hasToolGroupAfter;
+      const hasAssistantAfter = items
+        .slice(index + 1)
+        .some(laterItem => laterItem.type === 'assistant');
+      // 承接本轮 meta 行的那条消息：正文里不渲染，改由末尾统一输出（排在产物卡片后）。
+      const defersMeta = deferredMetaTarget?.message.id === item.message.id;
+
+      return (
+        item.message.metadata?.isCommentary || hasToolGroupAfter ? (
+          <CommentaryBlock
+            key={item.message.id}
+            message={item.message}
+            mapDisplayText={mapDisplayText}
+            displayOverride={resolveMessageTranslation(item.message.id)}
+            resolveLocalFilePath={resolveLocalFilePath}
+          />
+        ) : (
+          <AssistantMessageItem
+            key={item.message.id}
+            message={item.message}
+            resolveLocalFilePath={resolveLocalFilePath}
+            mapDisplayText={mapDisplayText}
+            displayOverride={resolveMessageTranslation(item.message.id)}
+            showCopyButton={isLastAssistant}
+            onFork={isLastAssistant ? onForkMessage : undefined}
+            turnMetadata={isLastAssistant ? (item.message.metadata as CoworkMessageMetadata) : undefined}
+            modelOverride={isLastAssistant ? turnMediaDisplayModel : null}
+            completedGoal={isLastAssistant && !hasAssistantAfter ? completedGoal : null}
+            deferMeta={defersMeta}
+          />
+        )
+      );
+    }
+
+    if (item.type === 'tool_group') {
+      const nextItem = items[index + 1];
+      const isLastInSequence = !nextItem || (nextItem.type !== 'tool_group' && nextItem.type !== 'media_polling_group');
+      return (
+        <ToolCallGroup
+          key={`tool-${item.group.toolUse.id}`}
+          group={item.group}
+          isLastInSequence={isLastInSequence}
+          mapDisplayText={mapDisplayText}
+          retainedMediaPollCounts={retainedMediaPollCounts}
+          footer={renderToolGroupFooter?.(item.group)}
+          initiallyExpanded={options.initiallyExpanded}
+          compact={options.compact}
+        />
+      );
+    }
+
+    if (item.type === 'system') {
+      const systemMessage = renderSystemMessage(item.message);
+      if (!systemMessage) {
+        return null;
+      }
+      return (
+        <div key={item.message.id}>
+          {systemMessage}
+        </div>
+      );
+    }
+
+    return (
+      <div key={item.message.id}>
+        {renderOrphanToolResult(item.message)}
+      </div>
+    );
+  };
+
+  const renderActivityGroupChunk = (
+    chunk: Extract<typeof displayChunks[number], { kind: 'activity_group' }>,
+    chunkIndex: number,
+  ): React.ReactNode => (
+    <ActivityGroupBlock
+      key={`activity-group-${chunk.entries[0]?.index ?? chunkIndex}`}
+      entries={chunk.entries}
+      isStreamingTail={isStreamingTurn && chunkIndex === displayChunks.length - 1}
+      renderEntry={(entry, options) => renderConversationItem(
+        entry.item,
+        entry.index,
+        renderItems,
+        options,
+      )}
+    />
+  );
+
+  // 过程区 = 合并后的思考过程块 + 所有活动组（工具调用 / 评论）。跑完自动收起，
+  // 点顶部「已完成 · Xs」这行展开；流式中恒展开。正文、系统消息与产物不受影响。
+  // 折叠入口挂在头像名字下面那行上 —— 没有那行（headerAgent 缺省）时不许折叠，
+  // 否则内容会被收起来却找不到展开的地方。
+  const hasProcessContent = Boolean(mergedThinkingMessage)
+    || displayChunks.some((chunk) => chunk.kind === 'activity_group');
+  const canToggleProcess = Boolean(headerAgent) && !isStreamingTurn && hasProcessContent;
+  const isProcessCollapsed = canToggleProcess && !isProcessExpanded;
+  const showProcessContent = hasProcessContent && !isProcessCollapsed;
+  const showThinkingAction = showProcessContent && Boolean(mergedThinkingMessage);
+  const mergedThinkingBlock = mergedThinkingMessage ? (
+    <ThinkingBlock
+      message={mergedThinkingMessage}
+      mapDisplayText={mapDisplayText}
+      externalTranslation={mergedThinkingTranslation}
+      externalShowTranslation={showTranslation}
+      action={translateAction}
+    />
+  ) : null;
+
+  return (
+    <div className={`py-2 ${COWORK_DETAIL_GUTTER_CLASS}`}>
+      <div className={COWORK_DETAIL_CONTENT_CLASS}>
+        <div className="flex items-start gap-3">
+          <div className="flex-1 min-w-0 py-3">
+            {headerAgent ? (
+              <AssistantTurnHeader
+                agent={headerAgent}
+                processedMs={processedMs}
+                isStreaming={isStreamingTurn}
+                isProcessCollapsed={isProcessCollapsed}
+                canToggleProcess={canToggleProcess}
+                onToggleProcess={() => setIsProcessExpanded((value) => !value)}
+                action={showThinkingAction ? null : translateAction}
+              />
+            ) : null}
+            <div className={`flex flex-col gap-4${headerAgent ? ' mt-4' : ''}`}>
+            {!headerAgent && !showThinkingAction && translateAction && (
+              <div className="flex items-center justify-end">{translateAction}</div>
+            )}
+            {showProcessContent && mergedThinkingBlock}
+            {inlineChunks.map(({ chunk, index: chunkIndex }) => (
+              chunk.kind === 'activity_group'
+                ? (showProcessContent ? renderActivityGroupChunk(chunk, chunkIndex) : null)
+                : renderConversationItem(chunk.item, chunk.index, renderItems)
+            ))}
+            {artifacts && artifacts.length > 0 && (
+              <div className="space-y-2 pt-1">
+                <VideoArtifactPathList artifacts={videoPathArtifacts} />
+                <div className="artifact-preview-card-group w-full overflow-hidden rounded-xl">
+                  <div className="flex flex-col gap-4">
+                    {visibleArtifactCards.map(artifact => (
+                      <ArtifactPreviewCard
+                        key={artifact.id}
+                        artifact={artifact}
+                        localServiceDirectory={localServiceDirectory}
+                        onOpenLocalService={onOpenLocalService}
+                        onDeployLocalService={onDeployLocalService}
+                        onOpenHtmlFile={onOpenHtmlFile}
+                        onOpenPreview={onOpenArtifactPreview}
+                        reserveShareSlot={artifactCards.length > 1}
+                      />
+                    ))}
+                  </div>
+                  {(hiddenArtifactCardCount > 0 || (artifactCardsExpanded && artifactCards.length > 3)) && (
+                    <div className="px-4 py-2 text-center">
+                      {hiddenArtifactCardCount > 0 ? (
+                        <button
+                          type="button"
+                          onClick={() => setArtifactCardsExpanded(true)}
+                          className="inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-sm font-medium text-secondary hover:bg-surface-raised hover:text-foreground  transition-colors"
+                        >
+                          <span>{i18nService.t('artifactPreviewCardShowMore').replace('{count}', String(hiddenArtifactCardCount))}</span>
+                          <ChevronDownIcon className="h-3 w-3" />
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setArtifactCardsExpanded(false)}
+                          className="inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-sm font-medium text-secondary hover:bg-surface-raised hover:text-foreground  transition-colors"
+                        >
+                          <span>{i18nService.t('artifactPreviewCardShowLess')}</span>
+                          <ChevronUpIcon className="h-3 w-3" />
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+            {/* 整轮结果的收尾：复制 / 分叉 / 模型名 / 时间，排在产物卡片之后。 */}
+            {deferredMetaTarget && (
+              <AssistantMessageMeta
+                message={deferredMetaTarget.message}
+                turnMetadata={deferredMetaTarget.turnMetadata}
+                modelOverride={turnMediaDisplayModel}
+                completedGoal={deferredMetaTarget.hasAssistantAfter ? null : completedGoal}
+                mapDisplayText={mapDisplayText}
+                displayOverride={resolveMessageTranslation(deferredMetaTarget.message.id)}
+                onFork={onForkMessage}
+                withTopMargin={false}
+              />
+            )}
+            {activityTimeline.length > 0 ? (
+              <RuntimeActivityTimeline
+                entries={activityTimeline}
+                messages={activityMessages}
+                subagents={subagents}
+                suppressFailure={suppressFailureActivity || turnHasQuotaExhaustion}
+                retrying={retryingActivity}
+              />
+            ) : enginePreparing ? (
+              <EnginePreparingPanel />
+            ) : (showTypingIndicator || showActivityIndicator || isStreamingTurn) ? (
+              <PendingActivityStatus label={i18nService.t('coworkActivityPreparingRequest')} />
+            ) : null}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export { ContextCompactionDivider };
+
+/**
+ * Streaming activity indicator for a turn/btw entry that has not produced
+ * content yet. Rendered by CoworkBtwFloatingPanel while a pending entry waits
+ * for the first streamed chunk.
+ */
+export const ActivityIndicator: React.FC<{
+  fingerprint: string;
+  hasContent: boolean;
+  startTimestamp?: number;
+}> = ({ hasContent }) => {
+  if (hasContent) return null;
+  return (
+    <div data-activity-indicator>
+      <PendingActivityStatus label={i18nService.t('coworkActivityWaitingForModel')} />
+    </div>
+  );
+};
+
+export default AssistantTurnBlock;

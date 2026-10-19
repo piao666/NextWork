@@ -1,0 +1,97 @@
+R1: NEXTWORK 引擎改造问题清单（合并版） |  |  |  |  |  |  |  |  |  | 
+R2: 数据源：改造问题清单（本周5项）+ 问题总表（2026-09-07 合并；排期见任务描述，不单列统计页） |  |  |  |  |  |  |  |  |  | 
+R3: ☑ = 已完成；☐ = 未完成/待办。原状态文字（待开工/不动/后续版本/备选路等）保留在备注列。 |  |  |  |  |  |  |  |  |  | 
+R4: 序号 | 问题/事项 | 归属 | 出处 | 现状（实测/源码依据） | 目标/验收 | 文件落点 | 优先级 | 是否已完成 | 负责人 | 备注
+R5: 本周改造任务（5 项，2026-09-07） |  |  |  |  |  |  |  |  |  | 
+R6: 1 | 网易子分支单独开发 |  |  | 基线：网易124commits并入(ec0ab244取网易版)+f3f14cdf，pin v2026.8.1+patches23个+StrongValidators自洽；8.1引擎源worktree(ea80675)零下载挂舱；网易GitHub feat/openclaw-v2026.8.1另有14 ahead待网络通拉(当前gitlab force-push是回退我们自己的调试分支，非网易新提交) | 以网易 openclaw2.0（v2026.8.1）干净基座单独开子分支，不合并/不复用本地分支逻辑 |  | P0 | ☐ |  | 原当前状态：⚠️ 基线已建，网易最新提交未拉；下一步：GitHub/代理可用后 fetch netease 分支审14提交
+R7: 2 | 冷启动 + “网关连接 2s” |  |  | 根因=非握手：get-reply.ts 14段串行await(media/link理解走utility模型/ensure_workspace/远端媒体预装/session diff baseline)全卡首token前；归因工具已内建(reply.*14段trace+attempt.*11段measure)；另前缀缓存键含3高变输入+App侧9桥段击穿 | 启动第一次加载可慢，之后要秒见界面；引擎每轮固定 2s 开销从玄学变数据 |  | P0 | ☐ |  | 原当前状态：🔍 根因已定位，未实施；下一步：开reply.profiler抓2s真实分布→逐段后台化/懒触发
+R8: 3 | 网易 2.0 技能自进化确认 |  |  | 8.1引擎 src/skills/workshop/ 全模块：experience-review(经验自动审查≥10轮模型迭代+30s idle)、autonomous-apply(自主应用)、collection-review/reconcile/backup/restore全套+doctor-skill-workshop-sqlite；部署态 skill-workshop/{proposals,locks} 目录在场；阿里skill-up降为对照 | 确认引擎原生技能自进化是否落实；未落实则参考阿里 skill-up（自动升级）做备选方案 |  | P1 | ☑ |  | 原当前状态：✅ 已实锤落实；下一步：验收=跑通开启状态验证：真实触发一次workshop提案→自主应用
+R9: 4 | 功能缺失核查（网易=接入） |  |  | 真缺口4：①自动化hooks/webhooks/standing-orders/commitments未接(只接cron+heartbeat)②backup/recover显式入口缺③事件面session.tool/session.operation未订阅④memory promote/wiki/DREAMS未暴露(FTS trigram已配)；合理不接：ACP(显式禁用)/TUI/语音/多平台通道多数/ClawHub publish | 对照官方能力清单盘点网易接入面是否缺功能 |  | P2 | ☑ |  | 原当前状态：✅ 已盘完（16 能力域）；下一步：评估webhooks/hooks价值与backup UX；session.tool订阅
+R10: 5 | 运行时升级 5 确认点（协议 v4 / 技能自学习 / 审批页 / jsonl→sqlite / 历史迁移） |  |  | a)协议ws v4：PROTOCOL_VERSION=4(frames.ts:81)+challenge/hello-ok/chat.send+adapter配套✅ b)技能自学习：workshop已在✅ c)审批页：CoworkPermissionModal.tsx+/approve+question/confirm双态+planMode✅ d)jsonl→sqlite：src/config/sessions/304文件里session-accessor.sqlite-*全家+legacy-sqlite-marker，正文转录走sqlite jsonl降兼容(锚点仅8.1源成立)✅ e)历史迁移：工具链齐(store-migrations/startup-migration/legacy-*-migration/sqlite-import/doctor迁移)；⚠️部署态=生产仍6.1，agents/main/sessions转录jsonl独占未见sqlite库→迁移未发生待8.1上线验 | 5 点逐项核实；若存储改了，历史数据迁移是否已做 |  | P0 | ☑ |  | 原当前状态：✅ 4 点源码核实 + 1 点部署态判明；下一步：8.1起跑后验证：openclaw.sqlite转录表+迁移台账
+R11: A　支撑流程（先建账户：基线/日志/决策，联动全部段落） |  |  |  |  |  |  |  |  |  | 
+R12: 索引：出处：§4.4 开发路线图 / §6.2 日志链 / §5.0 开工校准 / §0.3 A-B 决策 |  |  |  |  |  |  |  |  |  | 
+R13: A-01 | 阶段0：卡基线 + 固化测量（三场景×5 数） | 阶段0 | §4.4 阶段0；§6.1；§4.3 | 无任何可重复复现的改造前基线；多工具任务 20159ms / 首轮 Context 24806 token / Prep 0.5-0.9s / 冷启 12.7s 均为同学实测 | 三场景（多工具/新会话/简单问答）x 5 数（首字/Context/Schema字符/Prep分段/冷启）脚本+录像落盘 scripts/perf/，全程可重跑 | scripts/perf/（新建） | P0 | ☐ | 曹旭阳 | 原状态：待开工；验收门禁：跑一次 ≤10 分钟，后边每阶段都要重跑
+R14: A-02 | 5.0 开工校准：5 个锚点 grep 对表 | T0 | §5.0 | 行号会漂移（v2026.8.1 与 6.1 差：agent-loop 563v543、attempt 771v57、get-reply 475v631…） | 逐个 grep 校准并把实际行号回填任务书；不一致以实际为准并记录，不准去网上搜 | 5 处引擎/主仓文件 | P0 | ☑ | 曹旭阳 | 2026-09-07 校准完成(v2026.8.1)：agent-loop tools=L566；initSessionState=session.ts L446；updateSessionStore 真实对象=agents/command/session-store.ts L52，§5.0 L807 不存在不可开工；runEmbeddedAttempt=attempt.ts L57；CoworkForwarder=main.ts L3188-3206
+R15: A-03 | 全链路 [CoworkTrace] 日志 11 打点 | L0-3 | §6.2；§8.5 L0-3 | 慢线调试无统一时间线，只能按文件看日志 | 9 个关键节点统一 `[CoworkTrace] phase sessionId ts durMs`，grep 一行出全时间线 | 见 §6.2 表 1-11 号点（15 文件） | P0 | ☐ | 曹旭阳 | 原状态：待开工；已有打点 3 处直接复用（get-reply 三段 / attempt prepStages）
+R16: A-04 | §0.3 A/B 轨道决策（拉网易上游看动静） | 决策 | §0.3；§2.2 | 网易 feat/openclaw-v2026.8.1 截至 9-03 仍活跃未发版 | git fetch 看有无新提交：有→轨道 A 跟单；一周无→轨道 B | vendored openclaw/ 仓 | P0 | ☐ | 曹旭阳 | 原状态：待开工；周一第一件事（30 分钟）
+R17: A-05 | 三红线守则：独立小实验/同一脚本说话/写死数字再借码 | 流程 | §4.4 红线 | 评审：不许闭眼抄到尾 | 8 阶段每个独立回退；改完数字纹丝不动=抄法不对回退重抄 | — | P0 | ☐ |  | 原状态：待开工；防拉跨的工程化表达
+R18: A-06 | 阶段7：全量回归对账表交付 | 阶段7 | §4.4 阶段7；§6.5 | 无改造前后对照 | 交付《改造前→改造后全量对照表》+ 同场景前后录像；未达标项挂 P2 | 全链路 | P1 | ☐ |  | 原状态：待开工；这是给领导的最终汇报材料
+R19: ①　链路节点① 界面 + 打字指示器/草稿预览（感知速度：发消息瞬间界面先动） |  |  |  |  |  |  |  |  |  | 
+R20: 索引：出处：§1.2 步① / §5 T1/T6 / §8.2/8.3 / §2.4B 第0步 / §8.5 L1-1、L1-4、L2-1 |  |  |  |  |  |  |  |  |  | 
+R21: ①-01 | T1 打字指示器/发送态标记（首 token 前界面死等） | 病根感知/T1 | §5 T1；§4.4 阶段1（半天）；§6.3 周一；§8.9 评审#1/#11 | CoworkView.tsx handleStartSession/handleContinueSession 发出后无发送态，首 token 前界面空白；首字 2.5s+ 期间仍死（§2.4A③） | cowork.ts 加 sending 状态（发出 true/首个流回调 false/报错复位）；界面 ≤200ms 反馈；连发/中断/报错不复位错乱 | src/renderer/components/cowork/CoworkView.tsx、src/renderer/services/cowork.ts | P0 | ☐ |  | 原状态：待开工；体验三件套之一（评审：先挑体验）
+R22: ①-02 | T6-1 reasoning 可见化（思考流渲染） | 病根感知/T6 | §5 T6①；§4.4 阶段6；§6.4 次周周三~四；§8.9 评审#11 | 首 token 期间 provider 回流的 reasoning_content 未渲染，界面无内容 | 流事件里 reasoning_content 单独渲染成灰色可折叠思考区；认证=录屏+流事件日志抓到字段 | src/renderer/components/cowork/CoworkView.tsx | P1 | ☐ |  | 原状态：待开工；抄 hermes 思路，TS 实现
+R23: ①-03 | 输入框可用判据绑引擎 phase（disabled={!isEngineReady}） | 病根①UI先开/L2-1 | §8.2 现状差距；§8.3 钉子①；§8.3A；§8.7 首行 | CoworkView.tsx:1143 disabled={!isEngineReady}，引擎翻 starting 输入框即灰；:362 toast 再拦；:212-215 isOpenClawReadyForSession | 可用态改绑「直连代理就绪」（coworkOpenAICompatProxy 已跑）去 engine phase 依赖；打开 App 到能打字 12.7s→≤2s | CoworkView.tsx:1143/:362/:212-215 | P0 | ☐ |  | 原状态：待开工；UI先开理念的核心改动，不动引擎
+R24: ①-04 | 首启白屏卡 ~30s（新 profile 扩展复制同步阻塞事件循环） | L1-1/病根① | §8.5 L1-1；§2.4B 第0步 | openclawLocalExtensions.ts healBrokenThirdPartyExtensionDirs 同步 cpRecursiveSync 整份拷贝 ~30s + syncBundledSkills ~5.5s + python 同步 ~1.8s 全阻塞 createWindow 后事件循环 | 三个方向选一（装流程合并/挪到 createWindow 前并行/改异步）；首启 30s+→秒级 | openclawLocalExtensions.ts（App 侧，不碰引擎） | P0 | ☐ |  | 原状态：待开工；感知最大头，先做，可回退
+R25: ②　链路节点② IPC→能力管理→路由→适配（槽位兼容前段，保留为主 + 快路） |  |  |  |  |  |  |  |  |  | 
+R26: 索引：出处：§1.2 步② / §7.7 病根⑥ / §8.3 钉子②③ / §8.5 L1-2/L1-3/L0-2 / §7.7 C-3 / §3.6 |  |  |  |  |  |  |  |  |  | 
+R27: ②-01 |  |  |  |  |  |  |  |  |  | 
+R28: ②-02 | start/continue handler 去阻塞（拆立即入队+后台起引擎） | 病根①UI先开 | §8.3A；§8.2 | handler 内 ensureOpenClawRunningForCowork() 阻塞等 spawn+health 才返回（main.ts:9082/:9306） | 拆成「立即入队 + 后台起引擎」先返回，提交不阻断 | src/main/main.ts:9082/:9306 | P0 | ☐ |  | 原状态：待开工；配合①-03 一起做
+R29: ②-03 | 引擎类型扩展：加直接/第二引擎类型 | L2-2 | §8.3A；§3.6 附（hermes 双槽） | coworkEngineRouter.ts:23-43 getCurrentEngine 仅 openclaw；types.ts:19 联合类型仅 'openclaw' | 加 direct 类型（快路）；hermes 双槽 6 缺口列表在 §3.6（当前判定不做） | coworkEngineRouter.ts、types.ts | P1 | ☐ |  | 原状态：待开工
+R30: ②-04 | 登录-引擎重启竞态 EPERM（Windows 文件占用致同步失败、重启被 skip） | L1-2 | §8.5 L1-2；记忆：login-config-restart-race | 登录下发模型撞引擎自重启，Windows 文件占用 → 同步失败、重启被 skip，引擎不跑需手动重连 | 重启加锁 + 写文件重试窗 | 启动/重启链路 | P1 | ☐ |  | 原状态：待开工
+R31: ②-05 | 慢请求被「无脑双发」（120s 定时重试） | L1-3 | §8.5 L1-3；§7.6/性能基线记录 | 120 秒定时重试机制盲发，重复请求 | 重试改指数退避 + 幂等键 | 请求重试层 | P1 | ☐ |  | 原状态：待开工
+R32: ②-06 | 网关配置项（握手超时/首 token 超时）硬编码收口 | L0-2 | §8.5 L0-2；§2.4B 表「握手超时可配」 | 各 hardcode 端口/超时；引擎实际已内建 OPENCLAW_HANDSHAKE_TIMEOUT_MS + gateway.handshakeTimeoutMs（默认 15s，packages/gateway-client/src/timeouts.ts:30/155） | 统一进配置，不硬编码；真撞超时直接配参数，不 sed 编译产物 | src/main/ 各 hardcode 点收口 config | P1 | ☐ |  | 原状态：待开工
+R33: ②-07 | UI↔引擎上下文迁移（快路聊一半切引擎还接上） | 自研 C-3 | §7.7 C-3；§8.2 | 没有任何开源桌面端做过；快路进引擎时上下文要不丢 | 会话用 fetchSessionByKey 转录回退（openclawRuntimeAdapter.ts:3934，channel 回退 :3958）承载迁移 | openclawRuntimeAdapter.ts:3934/:3958 | P1 | ☐ |  | 原状态：待开工
+R34: ②-08 | hermes 双槽 6 缺口（第二引擎演示接线，当前判定不做） | 备选 | §3.6 | hermesRuntimeAdapter.ts 1592 行已实现 CoworkRuntime 槽位契约未接线；6 缺口列表在 §3.6 | 仅在网易真有 harness 产出时启；hermes 是简化循环实验床不是秒回银弹 | preload/IPC/types/adapter 注入（见 §3.6 表） | P2 | ☐ |  | 原状态：后续版本
+R35: ③　链路节点③ 引擎启动 + 网关预热 + 模型目录（借 2.0，升级即得） |  |  |  |  |  |  |  |  |  | 
+R36: 索引：出处：§1.2 步③ / §5 T4 / §2.4B 三步 / §4.3 冷启动 / §2.1 升级即得清单 / §3.3 B-1/B-2 |  |  |  |  |  |  |  |  |  | 
+R37: ③-01 |  |  |  |  |  |  |  |  |  | 
+R38: ③-02 | 引擎启动 B 段优化：HTTP-ready 关键路径（插件/索引后置） | 病根①专项 | §2.4B 第1步（中风险省 3~5s） | B 段 spawn→HTTP listening 5.2–6.2s 全在 gateway 运行时初始化（2 插件 browser/openclaw-weixin + channel + 数据/索引）；import 仅 3ms；引擎已有 listen 前置骨架（server-startup-finish.ts:183 startListening→http.bound→earlyRuntime 后置） | OPENCLAW_GATEWAY_STARTUP_TRACE=1 先测（每步耗时直打）；对照适配器不绕过 listen 先行；必要时非必须初始化后置到 post-attach | openclaw/src/gateway/server-startup-finish.ts:183、run.ts:664；openclawRuntimeAdapter.ts | P1 | ☐ |  | 原状态：待开工；先测后改，骨架已存在属走通+小幅后置
+R39: ③-03 | 进程常驻保活（对标 WorkBuddy 秒开唯一钥匙） | 病根①专项/阶段8 | §2.4B 第2步（高风险）；§4.4 阶段8（新开） | 每次冷起 full ready 12.7s（2.0 实测 13–15s）；EADDRINUSE 已出现 2 次（09-05）=浪费一次全量启动 | App 退出 gateway 驻留 vs 销毁取舍、端口接管/防双实例/崩溃拉起/托盘形态；二次打开走 alive 快路径（openclawEngineManager.ts:578-601）引擎段 ~0s | App 侧进程生命周期（引擎源码不提供、开源也没有） | P2 | ☐ |  | 原状态：待开工；红线：第0/1步先落地，第2步不并行抢跑
+R40: ③-04 | 冷启动 full ready 12.7s（基线对照） | 病根④ | §4.3；§0.5 病根④ | Renderer 6.5s / Gateway health 9.5s / full ready 12.7s（2.0 实测 13–15s） | 降冷启：L0-1 引擎 spawn 异步 + L2-1 输入框不绑引擎 + §2.4B 三步，目标「打开到能打字 ≤2s」 | 启动链路 | P0 | ☐ | 曹旭阳 | 原状态：待开工；拆解到②/①-03/③-02/③-03 各条落实
+R41: ③-05 | 模型目录对齐（model-catalog + auto-selection + availability） | 升级即得 | §2.1 模型目录行；§3.3 B-2；§4.1 | v2026.6.1 无；2.0 已带 model-catalog.ts/auto-selection.ts/availability.ts | 升级时对齐 newapi_config/adapter 的模型读取；避免选不可用模型白跑 | openclaw/src/agents/harness/model-catalog.ts（2.0） | P2 | ☐ | 曹旭阳 | 原状态：待开工；顺手，升级时做
+R42: ③-06 | B-1 自迁 prewarm（仅轨道 B 触发时） | B-1 | §3.3 B-1 | 轨道 B 触发条件：网易分支一周无新提交 | git show v2026.8.2:src/gateway/server-startup-context-cache-prewarm.ts 迁入 6.1 网关 | openclaw/src/gateway/ | P1 | ☐ |  | 原状态：待开工；与 ③-01 同目标，二选一
+R43: ③-07 | L0-1 正常启动后毫秒级对话反馈（引擎 spawn 异步化/会话注册先于引擎） | L0-1 | §8.5 L0-1 | 引擎 spawn 已 fire-and-forget（main.ts:14541）；窗口先出（:14571 Show window ASAP） | 网关/会话注册先于引擎 ready；UI 不等 engine-ready | src/main/ 启动时序 | P0 | ☐ |  | 原状态：待开工；唯一答案：异步启动 → 改
+R44: ④　链路节点④ 新会话装载（异步/延后写，治新会话 8.56s） |  |  |  |  |  |  |  |  |  | 
+R45: 索引：出处：§1.2 步④ / §5 T3 / §4.4 阶段3 / §7.10 病根②评估 / §7.7 病根②⑦ / §3.3 B-4 |  |  |  |  |  |  |  |  |  | 
+R46: ④-01 |  |  |  |  |  |  |  |  |  | 
+R47: ④-02 | 病根② 事件溯源改造工作量评估（一页纸，先评估再拍板） | 病根②/评审#4 | §7.10；§8.9 #4 | deepseek-harness 是纯日志驱动（deriveMessages 增量投影 0ms，packages/core/session/src/index.ts:820）与我们的快照模型异构；照抄=另起投影层不是改函数 | 开工第1周交付一页纸评估：读适配器落盘点+attempt.ts 状态流，算两路（重写vs绕开）改动行数/回归面/联调量；不锁死承诺数字；两周内不评估完→整体顺延后续版本 | openclawRuntimeAdapter.ts（495KB）+ attempt.ts 状态流 | P1 | ☐ |  | 原状态：待开工；不阻塞体验线
+R48: ④-03 | 病根⑦ 推理可审计：semantica provenance 哈希链 | 病根⑦ | §7.7 病根⑦；§7.3 缝合#4 | 事件表缺防篡改+审计：无 sequence_id+previous_checksum，整行删除不可检测 | 事件行加 audit 字段 + 哈希链（verify_chain 可检测），字节级抄入事件表 | 事件表/session-store | P2 | ☐ |  | 原状态：后续版本；融合抄：audit 字段+run 级回滚（deer-flow RollbackPoint）
+R49: ④-04 | 事件溯源 session 照抄（dsh deriveMessages + JSONL 批量 flush 4ms） | 病根② | §7.6；§7.3 缝合#1 | 现存事件重放每轮全量；dsh 实测派生 0ms、flush 4ms | 若病根②评估通过：append-only + 增量 surface + JSONL 批量落盘替代现存事件重放 | session 持久层 | P1 | ☐ |  | 原状态：后续版本；缝合清单榜首，但先等 ④-02 评估
+R50: ⑤　链路节点⑤ harness H0→H5（骨架保留不动） |  |  |  |  |  |  |  |  |  | 
+R51: 索引：出处：§1.2 步⑤ / §0.5-3 三分法 / §4.2 L5 |  |  |  |  |  |  |  |  |  | 
+R52: ⑤-01 |  |  |  |  |  |  |  |  |  | 
+R53: ⑤-02 | 2.0 升级后的 harness 行为变化验证（自动选择/可用性） | 升级即得 | §2.1 auto-selection 行 | 升级自带 auto-selection.ts + availability.ts | 升级验收时确认 harness 选执行器没被升级弄坏 | harette 内部 | P2 | ☐ | 曹旭阳 | 原状态：不动；跟随 ③-01 验收单走查
+R54: ⑥　链路节点⑥ runAttempt 准备（跨回合缓存，省每回合固定开销） |  |  |  |  |  |  |  |  |  | 
+R55: 索引：出处：§1.2 步⑥ / §5 T5① / §4.4 阶段5 / §6.5 慢线 / §3.3 B-6 |  |  |  |  |  |  |  |  |  | 
+R56: ⑥-01 |  |  |  |  |  |  |  |  |  | 
+R57: ⑥-02 | 病根③ Gateway Preparation 每回合重做（Prep 分段） | 病根③ | §0.5 病根③；§4.3 P1 | resolve_directives 330-418ms + ensure_skill_snapshot 87-343ms，整体 0.5-0.9s（get-reply.ts 413/474/731 trace 段） | runAttempt 缓存 + 网关预热叠加；参与方：预热只帮头一轮 | get-reply.ts L413/474/731 已有 trace | P1 | ☐ |  | 原状态：待开工；⑥-01 的主要验收度量
+R58: ⑦　链路节点⑦ agent-loop + 工具按需注入 + 技能 + reasoning（三条主线） |  |  |  |  |  |  |  |  |  | 
+R59: 索引：出处：§1.2 步⑦ / §5 T2 / §7.9 决策侧对账 / §8.5 L2-6、L3-1 / §7.7 病根③④⑧ / §2.4A ② |  |  |  |  |  |  |  |  |  | 
+R60: ⑦-01 |  |  |  |  |  |  |  |  |  | 
+R61: ⑦-02 | L2-6 技能懒加载：目录先见 + 正文按需读（评审：一定要改） | 病根⑧/L2-6 | §8.5 L2-6；§6.3 周二；§7.7 病根⑧；§8.9 评审#3 | 41 Skills 全量挂载进系统提示（评审原话「完全是屎」）；技能词典注入协议在 §7.7 病根⑧ | 系统提示只注入 <available_skills> 目录（几行，feynman 协议），SKILL.md 正文按需 read 不占 tool 槽；与技能词典注入协议互补；验收=系统提示 skill 段字符数降+技能仍可用 | skillManager.ts | P0 | ☐ |  | 原状态：待开工；体验三件套之一（评审定：一定要改）
+R62: ⑦-03 | 病根③ 流式首 token：前缀缓存确认已就位（改确认，非新增） | 病根③/评审#7 | §7.7 病根③；§7.3 缝合#3；§10.2；§2.4A② | openclaw 已自带稳定前缀缓存（system-prompt.ts:145 stablePromptPrefixCache 按 hashStablePromptInput + :1467 SYSTEM_PROMPT_CACHE_BOUNDARY），Anthropic provider 边界下发 cache_control（anthropic.ts:1396）；deer-flow 冻结前缀=同款，我们不需要新抄 | 确认引擎没被绕过 + 跑多轮命中前缀缓存的验证日志（不为竞品宣传，为自证链路） | openclaw/src/agents/system-prompt.ts、packages/ai/src/providers/anthropic.ts | P1 | ☐ | 曹旭阳 | 原状态：待开工；T2 现状段已注
+R63: ⑦-04 | B-9/G4：Anthropic prompt cache 全启用（P2 收尾） | B-9/P2 | §3.3 B-9；§4.1 ⭐ | 2.0 已有 cache 机制但未全启用 | 启用后命中降首字 | provider 侧 | P2 | ☐ |  | 原状态：后续版本
+R64: ⑦-05 |  工具注入「预测决策侧」（已作废，仅对账） | 已作废 | §7.9；§10.2  | 原「加权公式预测 turn-0 工具集」没扛住源码核对，作废；霍佳彤四问把预测证伪（turn-0 无历史/余弦相似度弱基线 ToolRet/SkillRouter实证/模型不能既当裁判又当选手/兜底=无白名单部分对） | 不许照做；正解=「名字目录先见 + 用时提升」，自研只剩「提升状态接进自家装配链」工程活（deer-flow DeferredToolCatalog + holaOS promoteGroupToNative 已开源实现） | — | — | ☐ |  | 原状态：已作废；§7.9 四问对账表是权威口径
+R65: ⑦-06 | 2.0 流式事件化链路确认（文本/toolcall 独立流式，TTFB 改善归因） | 2.0 实证 | §2.4A ②（ 推断级归因） | 6.1 空窗成因：thinking_delta 归 reasoning 流不产可见文本；2.0 agent-loop 定义 AssistantMessageUpdateEvent 三类独立流式+createStreamRendering；openclawRuntimeAdapter 从未传 onBeforeTerminalDelivery（App 链路 defer 恒 false） | 归因修正已入问题清单：6.1 用户看到「尾部才出内容」是空窗无内容，不是被压住；改造新事件链路别做成 6.1 静默 for-await | embedded-agent-subscribe 相关 | P1 | ☐ | 曹旭阳 | 原状态：不动；只改文档归因，无代码动作
+R66: ⑧　链路节点⑧ provider → 云端模型（改不动底线 + 模型侧收尾项） |  |  |  |  |  |  |  |  |  | 
+R67: 索引：出处：§1.2 步⑧ / §3.4 底线 / §4.1 / §7.7 病根⑩ |  |  |  |  |  |  |  |  |  | 
+R68: ⑧-01 |  |  |  |  |  |  |  |  |  | 
+R69: ⑧-02 | 自动模型路由（小/大模型分流，简单问答用小模型） | 同学建议 | §4.1 ⭐；§4.4 阶段6 | 所有消息同一模型 | 简单问答用小模型快回；与②-01 快路配套 | coworkEngineRouter.ts / 模型配置 | P1 | ☐ |  | 原状态：后续版本
+R70: ⑧-03 | 病根⑩ 本地模型托管（oMLX 引擎池思想） | 病根⑩ | §7.7 病根⑩；§7.2；§8.9 评审#9 | oMLX engine_pool.py:181-243 EngineEntry 状态机（pin/LRU/租约）、:1644 驱逐、:2293 settle barrier，与推理后端零耦合 | 远期项：接本地模型时移植成模型路由/缓存层；本轮不做承诺 | — | — | ☐ |  | 原状态：后续版本；研究结论保留
+R71: ⑨　链路节点⑨ 回流 + 事件去重（4 次→1 次） |  |  |  |  |  |  |  |  |  | 
+R72: 索引：出处：§1.2 步⑨ / §5 T5② / §4.4 阶段5 / §6.5 / §2.4A③ |  |  |  |  |  |  |  |  |  | 
+R73: ⑨-01 |  |  |  |  |  |  |  |  |  | 
+R74: ⑨-02 | 回流流式体感基线（毫秒级逐段落，无 endblock 聚合） | 2.0 实证 | §2.4A ③（✅机制级已证） | 2.0 订阅层重构 createStreamRendering/createReplyDelivery/createToolLifecycleRunner，逐 token/逐段落到界面无聚合等待（用户实测 2026-09-06） | 白捡红利不用改；升级 2.0 即得；App 侧仍要 T1 解决首字前空窗 | 引擎侧（升级即得） | — | ☐ | 曹旭阳 | 原状态：不动
+R75: XA　横切 A：技能 / MCP / skill 生态（标签：技能词典、skill-up、目录协议） |  |  |  |  |  |  |  |  |  | 
+R76: 索引：出处：§7.8 skill-up / §8.5 L2-5 / §7.7 病根⑧ / §7.3 缝合#8 |  |  |  |  |  |  |  |  |  | 
+R77: XA-01 |  |  |  |  |  |  |  |  |  | 
+R78: XA-02 | 技能词典注入协议与目录协议互补（词典仍人工对 version + 客户端零下载） | 铁律对齐 | §7.7 病根⑧；§6.3 L2-6；memory：skill-dict-v7-full-ecdict | 技能词典 v7 全量 33.6 万条 ECDICT 分发靠人工对 version；skill-up 是研发侧质量闭环不是客户端自动升级 | L2-6 目录协议 + 技能词典互补注入；不与「客户端严禁版本比对/下载」铁律冲突 | skillManager.ts / 词典注入 | P1 | ☐ | 曹旭阳 | 原状态：不动；铁律：数据字典永不删
+R79: XA-03 | feynman 树形 JSONL session（id/parentId + 压缩条 + fork/continue） | P2 | §7.3 缝合#8 | 现有 JSONL 落盘无 fork/branch | 树形会话与现有 JSONL 互补，补 fork/branch | 会话落盘 | P2 | ☐ |  | 原状态：后续版本
+R80: XA-04 | 横切记忆：active-memory 自动召回链（MEMORY.md 被动存搜→自动触发） | 横切记忆 | §4.2 七层表「横切 记忆」；§2.1 active-memory | MEMORY.md 当前被动存搜；2.0 已带 extensions/active-memory 插件 | 借 2.0 active-memory：transcript-watch→trigger-recall→recall→prompt 注入；升级时随 2.0 验证启用与否 | 引擎 extensions/active-memory/ 插件 | P2 | ☐ |  | 原状态：后续版本；顺手项，随升级验收
+R81: XB　横切 B：网关 / 协议（ws v4 无缝，病根⑤归因修正） |  |  |  |  |  |  |  |  |  | 
+R82: 索引：出处：§7.6 实测 / §8.7 兑现表行6 / §8.9 评审#6 / §10.2 / §2.4B 表 |  |  |  |  |  |  |  |  |  | 
+R83: XB-01 |  |  |  |  |  |  |  |  |  | 
+R84: XB-02 | 握手超时可配（不 sed 编译产物） | L0-2 配套 | §2.4B 表；memory：openclaw-handshake-timeout-configurable | v2026.8.1 已内建 env OPENCLAW_HANDSHAKE_TIMEOUT_MS + gateway.handshakeTimeoutMs（默认 15s，packages/gateway-client/src/timeouts.ts:30/155） | 日后真撞预认证超时直接配参数；已有 HTTP-listen 前置+插件后置骨架与 OPENCLAW_GATEWAY_STARTUP_TRACE 度量 | packages/gateway-client/src/timeouts.ts | P2 | ☐ | 曹旭阳 | 原状态：不动
+R85: Y　远期 / 本轮不做承诺（评审定案，研究已验收） |  |  |  |  |  |  |  |  |  | 
+R86: 索引：出处：§7.7 病根⑨⑩ / §8.9 评审#8#9 / §4.1 ❌行 / §3.6 |  |  |  |  |  |  |  |  |  | 
+R87: Y-01 |  |  |  |  |  |  |  |  |  | 
+R88: Y-02 | 权限中继迁移（native-hook-relay 15 文件） | 可选 | §2.1 权限中继行；§4.1 ❌ | 2.0 已带审批/权限/工具钩子集中（native-hook-relay-*.ts） | 不接也能跑，当前不急 | — | — | ☐ |  | 原状态：后续版本
+R89: Y-03 | structured-input 仪表盘式输入 | 可选 | §2.1；§4.1 ❌ | 2.0 已随引擎带 | 要用得改 UI，非性能，先放 | — | — | ☐ |  | 原状态：后续版本
+R90: Y-04 | 接 codex/copilot 插件执行器 | 可选 | §4.1 ❌ | 2.0 支持候选分流 | 当前不急 | — | — | ☐ |  | 原状态：后续版本
+R91: Y-05 | 整套换 hermes / hermes Python 网关 | 不抄 | §4.1 ❌❌；§3.6 | 端到端不更快+多一跳；hermes 省 1~3s 调度四病根一个不治 | 明确不抄 | — | — | ☐ |  | 原状态：不动
+R92: Z　备选路（引擎内改不动时的第二方案：温启动四件套） |  |  |  |  |  |  |  |  |  | 
+R93: 索引：出处：§8.8 主备切换 / §8.8A 温启动 / §8.8B 三家交叉验证 / §7.3 缝合#10 / §8.5 L2-3/L2-4 |  |  |  |  |  |  |  |  |  | 
+R94: Z-01 |  |  |  |  |  |  |  |  |  | 
+R95: Z-02 | 温启动四件套：引擎常驻+高频预加载+上下文分层+会话恢复 | 备选路 | §8.8A/B；memory：warm-start-options-research | WorkBuddy（公开资料）开源对照：hope-agent（源码）daemon 保活/active_memory 前缀缓冲/skills 目录协议 11 内置；Codex 桌面 worker 长驻——四件套非腾讯独门 | 常驻快路 proxy 顶住简单对话；引擎只管任务；高频技能预挂载清单（41 常用）；记忆 bounded side_query 蒸馏 | App 侧 + openclawEngineManager | P1 | ☐ |  | 原状态：备选路；hope-agent 源码已在 d:/tmp/engine-research/hope-agent
+R96: Z-03 | 会话恢复（herdr --resume 模型：不恢复内存态，存句柄+布局+历史重启拉起） | L2-3 | §7.3 缝合#10；§8.5 L2-3 | 现无恢复链路 | 重启后 claude --resume <id> 语义拉起，对应我们「会话恢复」 | 引擎适配器 + 会话层 | P1 | ☐ |  | 原状态：备选路
+R97: Z-04 | L2-4 新链路按 8.2 重新对账（哪步还卡 UI、哪步可后台化） | L2-4 | §8.5 L2-4 | 图8 九步链路在 UI先开理念下的卡点未逐一对账 | §1.2 ↔ §8.2 逐行对照，确认后台化边界 | — | P1 | ☐ |  | 原状态：待开工

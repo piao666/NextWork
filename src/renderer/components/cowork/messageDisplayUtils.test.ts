@@ -1,0 +1,500 @@
+import { expect, test } from 'vitest';
+
+import { CoworkActivityStage } from '../../../shared/cowork/constants';
+import type { CoworkMessage } from '../../types/cowork';
+import {
+  buildDisplayItems,
+  chunkConsolidatedItemsForDisplay,
+  collectTurnMediaDisplayModel,
+  COWORK_DETAIL_CONTENT_CLASS,
+  type ConsolidatedItem,
+  formatStructuredText,
+  getActivityCurrentActionText,
+  getActivityGroupHeaderLabel,
+  getStreamingActivityStatusText,
+  getToolActivityDetail,
+  getToolActivityText,
+  getToolDisplayName,
+  getToolInputSummary,
+  getToolResultCollapsedDisplay,
+  getToolResultDisplay,
+  isActivityConsolidatedItem,
+  STRUCTURED_TEXT_FORMAT_MAX_CHARS,
+  TOOL_RESULT_COLLAPSED_FULL_DISPLAY_MAX_CHARS,
+} from './messageDisplayUtils';
+
+test('centers the shared conversation and composer column with an 800px maximum width', () => {
+  expect(COWORK_DETAIL_CONTENT_CLASS).toBe('mx-auto w-full max-w-[800px]');
+});
+
+const createToolMessagePair = (
+  id: string,
+  toolName: string,
+  toolUseId: string,
+  isError = false,
+): CoworkMessage[] => [{
+  id: `${id}-use`,
+  type: 'tool_use',
+  content: '',
+  timestamp: 1,
+  metadata: { toolName, toolUseId },
+}, {
+  id: `${id}-result`,
+  type: 'tool_result',
+  content: isError ? 'failed' : 'ok',
+  timestamp: 2,
+  metadata: { toolUseId, isError },
+}];
+
+test('display items fold a successful tool_call wrapper into its nested business tool', () => {
+  const items = buildDisplayItems([
+    ...createToolMessagePair('wrapper', 'tool_call', 'parent-call'),
+    ...createToolMessagePair(
+      'search',
+      'web_search',
+      'tool_search_code:parent-call:web_search:1',
+    ),
+  ]);
+
+  expect(items.filter(item => item.type === 'tool_group').map(
+    item => item.type === 'tool_group' ? item.toolUse.metadata?.toolName : undefined,
+  )).toEqual(['web_search']);
+});
+
+test('display items retain a tool_call wrapper that fails before a nested tool starts', () => {
+  const items = buildDisplayItems(createToolMessagePair('wrapper', 'tool_call', 'parent-call', true));
+
+  expect(items).toHaveLength(1);
+  expect(items[0]?.type === 'tool_group' && items[0].toolUse.metadata?.toolName)
+    .toBe('tool_call');
+});
+
+test('display items retain an independent wrapper failure after a nested tool succeeds', () => {
+  const items = buildDisplayItems([
+    ...createToolMessagePair('wrapper', 'tool_call', 'parent-call', true),
+    ...createToolMessagePair(
+      'search',
+      'web_search',
+      'tool_search_code:parent-call:web_search:1',
+    ),
+  ]);
+
+  expect(items.filter(item => item.type === 'tool_group')).toHaveLength(2);
+});
+
+test('display items hide internal session boundary labels', () => {
+  const items = buildDisplayItems([{
+    id: 'reset-boundary',
+    type: 'system',
+    content: 'Reset',
+    timestamp: 1,
+  }]);
+
+  expect(items).toEqual([]);
+});
+
+test('commentary messages participate in the execution trace', () => {
+  expect(isActivityConsolidatedItem({
+    type: 'assistant',
+    message: {
+      id: 'commentary-1',
+      type: 'assistant',
+      content: '数据已经读取，接下来运行校验。',
+      timestamp: 1,
+      metadata: { isCommentary: true, isFinal: true },
+    },
+  })).toBe(true);
+});
+
+test('execution trace splits semantic work into first-level phases', () => {
+  const tool = (id: string, command: string) => ({
+    type: 'tool_group' as const,
+    group: {
+      type: 'tool_group' as const,
+      toolUse: {
+        id,
+        type: 'tool_use' as const,
+        content: '',
+        timestamp: 1,
+        metadata: { toolName: 'exec', toolUseId: id, toolInput: { command } },
+      },
+      toolResult: {
+        id: `${id}-result`,
+        type: 'tool_result' as const,
+        content: 'ok',
+        timestamp: 2,
+        metadata: { toolUseId: id },
+      },
+    },
+  });
+  const chunks = chunkConsolidatedItemsForDisplay([
+    { type: 'assistant', message: createThinkingMessage() },
+    tool('analyze', 'python -c "import pandas; pandas.read_excel(\'销售数据.xlsx\')"'),
+    { type: 'assistant', message: {
+      id: 'commentary',
+      type: 'assistant',
+      content: '数据已确认，下面进行校验。',
+      timestamp: 3,
+      metadata: { isCommentary: true },
+    } },
+    tool('validate', 'python validate_sales.py'),
+  ]);
+
+  expect(chunks).toHaveLength(2);
+  expect(chunks.every(chunk => chunk.kind === 'activity_group')).toBe(true);
+  if (chunks[0].kind === 'activity_group' && chunks[1].kind === 'activity_group') {
+    expect(getActivityGroupHeaderLabel(chunks[0].entries.map(entry => entry.item)))
+      .toBe('分析 销售数据.xlsx');
+    expect(getActivityGroupHeaderLabel(chunks[1].entries.map(entry => entry.item)))
+      .toBe('运行校验 validate_sales.py');
+  }
+});
+
+const createThinkingMessage = (isStreaming = false): CoworkMessage => ({
+  id: 'thinking-test',
+  type: 'assistant',
+  content: 'Inspecting the request',
+  timestamp: 0,
+  metadata: { isThinking: true, isStreaming },
+});
+
+const createToolResultMessage = (content: string): CoworkMessage => ({
+  id: 'tool-result-test',
+  type: 'tool_result',
+  content,
+  timestamp: 0,
+});
+
+test('tool result display still formats small JSON output', () => {
+  const message = createToolResultMessage('{"ok":true,"count":2}');
+
+  expect(getToolResultDisplay(message)).toBe('{\n  "ok": true,\n  "count": 2\n}');
+});
+
+test('structured text formatting skips oversized JSON output', () => {
+  const oversizedJson = `{"value":"${'x'.repeat(STRUCTURED_TEXT_FORMAT_MAX_CHARS)}"}`;
+
+  expect(formatStructuredText(oversizedJson)).toBe(oversizedJson);
+});
+
+test('collapsed tool result display keeps small output details', () => {
+  const collapsed = getToolResultCollapsedDisplay(createToolResultMessage('line one\nline two'));
+
+  expect(collapsed.hasText).toBe(true);
+  expect(collapsed.isLarge).toBe(false);
+  expect(collapsed.lineCount).toBe(2);
+  expect(collapsed.text).toBe('line one\nline two');
+});
+
+test('collapsed tool result display summarizes medium output without structured formatting', () => {
+  const mediumJson = `{"value":"${'x'.repeat(TOOL_RESULT_COLLAPSED_FULL_DISPLAY_MAX_CHARS)}"}`;
+  const collapsed = getToolResultCollapsedDisplay(createToolResultMessage(mediumJson));
+
+  expect(collapsed.hasText).toBe(true);
+  expect(collapsed.isLarge).toBe(true);
+  expect(collapsed.sizeLabel).not.toBeNull();
+  expect(collapsed.lineCount).toBe(0);
+  expect(collapsed.text.length).toBeLessThan(mediumJson.length);
+  expect(collapsed.text).not.toContain('\n  "value"');
+});
+
+test('collapsed tool result display summarizes large output without full formatting', () => {
+  const largeOutput = `first line\n${'x'.repeat(TOOL_RESULT_COLLAPSED_FULL_DISPLAY_MAX_CHARS)}`;
+  const collapsed = getToolResultCollapsedDisplay(createToolResultMessage(largeOutput));
+
+  expect(collapsed.hasText).toBe(true);
+  expect(collapsed.isLarge).toBe(true);
+  expect(collapsed.sizeLabel).not.toBeNull();
+  expect(collapsed.lineCount).toBe(0);
+  expect(collapsed.text.length).toBeLessThan(largeOutput.length);
+  expect(collapsed.text).toContain('first line');
+});
+
+test('streaming activity status shows generic running before assistant content', () => {
+  const messages: CoworkMessage[] = [{
+    id: 'user-1',
+    type: 'user',
+    content: 'hello',
+    timestamp: 1,
+  }];
+
+  expect(getStreamingActivityStatusText(messages)).toBe('执行中...');
+});
+
+test('streaming activity status translates unresolved tool progress', () => {
+  const messages: CoworkMessage[] = [{
+    id: 'user-1',
+    type: 'user',
+    content: 'hello',
+    timestamp: 1,
+  }, {
+    id: 'tool-1',
+    type: 'tool_use',
+    content: '',
+    timestamp: 2,
+    metadata: {
+      toolUseId: 'tool-use-1',
+      toolName: 'exec',
+      toolInput: { command: 'npm test' },
+    },
+  }];
+
+  expect(getStreamingActivityStatusText(messages)).toBe('正在执行命令…');
+});
+
+test('activity group uses product copy for a collapsed thinking process', () => {
+  expect(getActivityGroupHeaderLabel([{
+    type: 'assistant',
+    message: createThinkingMessage(),
+  }])).toBe('深度思考');
+});
+
+test('activity group uses product copy while thinking is streaming', () => {
+  expect(getActivityCurrentActionText({
+    type: 'assistant',
+    message: createThinkingMessage(true),
+  })).toBe('正在深度思考…');
+});
+
+test('streaming activity status reports a failed tool while the run continues', () => {
+  const messages: CoworkMessage[] = [{
+    id: 'tool-result-1',
+    type: 'tool_result',
+    content: 'command failed',
+    timestamp: 2,
+    metadata: {
+      toolUseId: 'tool-use-1',
+      isError: true,
+    },
+  }];
+
+  expect(getStreamingActivityStatusText(messages)).toBe('调用失败，正在继续尝试…');
+});
+
+test('new assistant activity replaces an earlier tool failure status', () => {
+  const messages: CoworkMessage[] = [{
+    id: 'tool-result-1',
+    type: 'tool_result',
+    content: 'command failed',
+    timestamp: 2,
+    metadata: {
+      toolUseId: 'tool-use-1',
+      isError: true,
+    },
+  }, {
+    id: 'thinking-1',
+    type: 'assistant',
+    content: 'trying another approach',
+    timestamp: 3,
+    metadata: { isThinking: true },
+  }];
+
+  expect(getStreamingActivityStatusText(
+    messages,
+    false,
+    false,
+    CoworkActivityStage.Thinking,
+  )).toBe('正在思考…');
+});
+
+test('streaming activity status shows context maintenance state', () => {
+  expect(getStreamingActivityStatusText([], true)).toBe('正在整理上下文...');
+});
+
+test('streaming activity status shows a patient waiting hint after prolonged model silence', () => {
+  const messages: CoworkMessage[] = [{
+    id: 'user-1',
+    type: 'user',
+    content: 'hello',
+    timestamp: 1,
+  }];
+
+  expect(getStreamingActivityStatusText(messages, false, true))
+    .toBe('模型仍在响应，请耐心等待…');
+});
+
+test('streaming activity status keeps unresolved tool progress during a prolonged wait', () => {
+  const messages: CoworkMessage[] = [{
+    id: 'tool-1',
+    type: 'tool_use',
+    content: '',
+    timestamp: 1,
+    metadata: {
+      toolUseId: 'tool-use-1',
+      toolName: 'exec',
+      toolInput: { command: 'npm test' },
+    },
+  }];
+
+  expect(getStreamingActivityStatusText(messages, false, true))
+    .toBe('正在执行命令…');
+});
+
+test('bottom execution status uses user-facing categories without tool names or targets', () => {
+  const cases = [
+    ['Read', '正在读取文件…'],
+    ['Write', '正在写入文件…'],
+    ['Edit', '正在修改文件…'],
+    ['Glob', '正在搜索文件…'],
+    ['Grep', '正在搜索内容…'],
+    ['memory_search', '正在搜索内容…'],
+    ['WebFetch', '正在获取网页…'],
+    ['sessions_spawn', '正在执行子任务…'],
+    ['ImageGen', '正在渲染模型…'],
+    ['unknown_private_tool', '正在调用工具…'],
+  ] as const;
+
+  for (const [toolName, expected] of cases) {
+    const messages: CoworkMessage[] = [{
+      id: `tool-${toolName}`,
+      type: 'tool_use',
+      content: '',
+      timestamp: 1,
+      metadata: {
+        toolUseId: `use-${toolName}`,
+        toolName,
+        toolInput: { file_path: 'C:\\private\\secret.txt' },
+      },
+    }];
+    expect(getStreamingActivityStatusText(messages)).toBe(expected);
+  }
+});
+
+test('streaming activity status reflects the real runtime stage', () => {
+  expect(getStreamingActivityStatusText(
+    [],
+    false,
+    false,
+    CoworkActivityStage.BuildingContext,
+  )).toBe('正在整理上下文…');
+});
+
+test('tool activity text hides full paths and commands from the summary row', () => {
+  expect(getToolActivityText(
+    'Read',
+    { file_path: 'C:\\private\\project\\report.md' },
+    'running',
+  )).toBe('正在查看 report.md');
+  expect(getToolActivityText(
+    'exec',
+    { command: 'npm run build -- --secret=value' },
+    'completed',
+  )).toBe('已完成构建');
+});
+
+test('tool activity rows summarize the purpose of common operations', () => {
+  expect(getToolActivityText('Write', { file_path: 'D:\\work\\report.md' }, 'completed'))
+    .toBe('创建 report.md');
+  expect(getToolActivityText('WebFetch', { url: 'https://example.com/private?a=secret' }, 'running'))
+    .toBe('正在获取 example.com');
+  expect(getToolActivityText('memory_search', { query: '模型广场' }, 'completed'))
+    .toBe('搜索 模型广场');
+  expect(getToolActivityText('exec', { command: 'New-Item docs\\guide.md -ItemType File' }, 'running'))
+    .toContain('正在创建');
+  expect(getToolActivityText('exec', { command: 'opaque-command --token=secret' }, 'completed'))
+    .toBe('执行 opaque-command');
+  expect(getToolActivityText(
+    'exec',
+    { command: 'Copy-Item "销售数据-原始数据.xlsx" "销售数据-副本.xlsx"' },
+    'completed',
+  )).toBe('复制 销售数据-原始数据.xlsx 到 销售数据-副本.xlsx');
+  expect(getToolActivityText(
+    'exec',
+    { command: 'cp /private/source/report.csv /private/out/report-copy.csv' },
+    'running',
+  )).toBe('正在复制 report.csv 到 report-copy.csv');
+  expect(getToolActivityText('exec', { command: 'python abd.py' }, 'completed'))
+    .toBe('运行校验 abd.py');
+  expect(getToolActivityText('exec', { command: 'node check.js' }, 'running'))
+    .toBe('正在运行校验 check.js');
+  expect(getToolActivityText(
+    'exec',
+    { command: 'python -c "import pandas as pd; pd.read_excel(\'销售数据-原始数据.xlsx\')"' },
+    'running',
+  )).toBe('正在分析 销售数据-原始数据.xlsx');
+  expect(getToolActivityText('exec', { command: 'custom-runner --mode fast' }, 'completed'))
+    .toBe('执行 custom-runner');
+});
+
+test('tool activity detail exposes useful safe search and browser targets', () => {
+  expect(getToolActivityDetail('web_search', { query: 'NextWork runtime status' }))
+    .toBe('NextWork runtime status');
+  expect(getToolActivityDetail('web_fetch', { url: 'https://example.com/private/path?token=secret' }))
+    .toBe('example.com');
+  expect(getToolActivityDetail('exec', { command: 'deploy --token=secret' })).toBeNull();
+});
+
+test('tool display names brand the skin workflow tools', () => {
+  expect(getToolDisplayName('lobsterai_skin_manage')).toBe('NextWork 外观定制');
+  expect(getToolDisplayName('lobsterai_image_generate')).toBe('图片生成');
+});
+
+test('tool input summary brands skin management actions', () => {
+  expect(getToolInputSummary('lobsterai_skin_manage', { action: 'create_draft' }))
+    .toBe('创建外观草稿');
+  expect(getToolInputSummary('lobsterai_skin_manage', {
+    action: 'register_asset',
+    slot: 'workspace.backdrop',
+  })).toBe('注册外观素材 · workspace.backdrop');
+});
+
+// ── 本轮显示模型（媒体生成轮标签） ──────────────────────────────────────────
+// 用户要求：手选对话模型时生图，底部标签要显示真正干活的媒体模型，而不是驱动
+// 这一轮的对话模型（2026-10-10）。
+
+const createMediaToolGroupItem = (
+  toolName: string,
+  toolResultDetails?: Record<string, unknown>,
+): ConsolidatedItem => ({
+  type: 'tool_group',
+  group: {
+    type: 'tool_group',
+    toolUse: {
+      id: `${toolName}-use`,
+      type: 'tool_use',
+      content: '',
+      timestamp: 1,
+      metadata: { toolName },
+    },
+    toolResult: toolResultDetails
+      ? {
+          id: `${toolName}-result`,
+          type: 'tool_result',
+          content: 'ok',
+          timestamp: 2,
+          metadata: { toolResultDetails },
+        }
+      : null,
+  },
+});
+
+test('media display model reads the model from this turn tool result', () => {
+  expect(collectTurnMediaDisplayModel([
+    createMediaToolGroupItem('nextclaw_image_generate', { model: 'wan2.7-image-pro' }),
+  ])).toBe('wan2.7-image-pro');
+  expect(collectTurnMediaDisplayModel([
+    createMediaToolGroupItem('nextclaw_video_generate', { model: 'doubao-seedance-1.0-pro' }),
+  ])).toBe('doubao-seedance-1.0-pro');
+});
+
+test('media display model ignores non-media turns and the default placeholder', () => {
+  // 普通对话轮：没有媒体工具，标签回落 metadata.model，行为与改造前一致。
+  expect(collectTurnMediaDisplayModel([])).toBeNull();
+  expect(collectTurnMediaDisplayModel([
+    createMediaToolGroupItem('web_search', { model: 'qwen3.6-flash' }),
+  ])).toBeNull();
+  // 媒体工具没报出具体模型时，主进程落的是 'default' 占位，不能拿它当模型名显示。
+  expect(collectTurnMediaDisplayModel([
+    createMediaToolGroupItem('nextclaw_image_generate', { model: 'default' }),
+  ])).toBeNull();
+  expect(collectTurnMediaDisplayModel([
+    createMediaToolGroupItem('nextclaw_image_generate'),
+  ])).toBeNull();
+});
+
+test('media display model keeps the latest model when a turn generates more than once', () => {
+  expect(collectTurnMediaDisplayModel([
+    createMediaToolGroupItem('nextclaw_image_generate', { model: 'qwen-image-2.0' }),
+    createMediaToolGroupItem('nextclaw_image_generate', { model: 'wan2.7-image-pro' }),
+  ])).toBe('wan2.7-image-pro');
+});

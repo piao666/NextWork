@@ -1,0 +1,1141 @@
+import {
+  classifyErrorKey,
+  CoworkErrorI18nKey,
+  looksLikeLocalizedErrorCopy,
+} from '../../../common/coworkErrorClassify';
+import type { CoworkBrowserAnnotationMessageBatch } from '../../../shared/cowork/browserAnnotations';
+import {
+  formatCoworkErrorDetailText,
+  formatCoworkRawErrorDetailText,
+  localizeCoworkErrorDetailValue,
+  parseCoworkErrorDetail,
+  sanitizeCoworkErrorBrandText,
+} from '../../../shared/cowork/errorDetail';
+import { parseOpenClawCronSessionKey } from '../../../shared/cowork/openclawCronSessionKey';
+import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
+import {
+  hasStructuredCoworkErrorCause,
+  isEngineFailureFallbackText,
+  resolveFriendlyCoworkErrorText,
+} from '../../services/coworkErrorDisplay';
+import { i18nService } from '../../services/i18n';
+import {
+  type CoworkImageAttachment,
+  type CoworkMessage,
+} from '../../types/cowork';
+import { resolveScheduledTaskOnlyErrorKey } from '../scheduledTasks/utils';
+import { hasText, isScheduledTaskTurnStart } from './messageDisplayUtils';
+
+/**
+ * 「当前这一轮挂了」的错误条状态推导。
+ *
+ * cowork 的错误不是独立状态，而是转录里的一条消息（`metadata.error` /
+ * `metadata.errorDetail` / `metadata.isError`）。输入框上方的错误条只在
+ * **会话尾部最新一条有内容的对话消息就是错误**时显示：用户一发新消息或点重试，
+ * 尾部就换成了正常消息，错误条自动消失，不残留历史错误。
+ *
+ * 一次失败往往连落好几条错误（「模型不允许」后面又跟一条「模型请求失败」）。
+ * 从尾部那条往上连着挂的都算这一组：文案取尾部那条，技术详情把整组汇总起来，
+ * 组内消息 id 一并交给对话流去重（`suppressedMessageIds`）—— 错误只在一处讲。
+ */
+/**
+ * 这条错误属于哪一类「该做的事」。
+ *
+ * 2026-09-28 的分类口径：**原样重发结果必然相同**的错误（换模型、充值、重新
+ * 登录）与其余可重试的（限流 / 超时 / 网络 / 服务端 / 通用失败…）分开。当时它
+ * 决定错误条主按钮的文案与行为（换成「去充值」这类动作）；
+ * **2026-10-08 用户拍板错误条「永远都是重试」之后，按钮不再消费它** —— 现在
+ * 只剩一个用途：驱动「同一类错误反复出现（≥3 轮）时在技术详情末尾补一句提醒」
+ *（见 withRepeatHint / countRepeatedActionErrors）。
+ *
+ * 2026-10-10 补：那条「永远都是重试」当天开过一个**定点例外**（对
+ * `stopReason=length` 换成「继续 / 新建对话」），但同一天就被用户收回 —— 输出长度
+ * 上限的两种形态都改走输入框槽位的**提问卡片**（复用 CoworkQuestionWizard，题意拼装
+ * 见 outputLimitPrompt.ts），错误条这边一行没留（理由见 CoworkModelErrorNotice 的
+ * 组件注释）。所以现在**没有例外**：错误条上的按钮就是「重试」。
+   *
+   * 2026-10-12 再补：同一条路当天又收下第三种形态 —— 上下文溢出、引擎的自动整理没能
+   * 腾出空间（下面 ActiveCoworkError.contextOverflow）。它同样是「先挪出错误条」而不是
+   *「在错误条上换一个按钮」，「没有例外」这句依然成立。
+ *
+ * 例外当时也**不走这个 action 类型**，走的是 ActiveCoworkError.outputLimitStopped
+ * —— 那个字段现在改喂提问形态（见 resolveOutputLimitPromptMode），action 仍然只用于
+ * 下面这一件事。
+ */
+export type CoworkErrorActionKind = 'retry' | 'switchModel' | 'recharge' | 'relogin';
+
+export interface ActiveCoworkError {
+  messageId: string;
+  /** 面向用户的友好主文案（复用 cowork 的错误分类 + i18n）。 */
+  title: string;
+  /** 一行技术摘要，形如 `glm-5 | model not allowed: ...`；没有 errorDetail 时为 null。 */
+  detailLine: string | null;
+  /** 技术详情全文（多行 `key: value`），展开后展示；没有 errorDetail 时为 null。 */
+  detailText: string | null;
+  /**
+   * 已被这条错误条接管的转录消息 id —— 尾部连着挂的那一组错误（可能不止一条，
+   * 比如「模型不允许」后面又跟一条「模型请求失败」），对话流里不再重复渲染。
+   */
+  suppressedMessageIds: readonly string[];
+  /**
+   * 这条错误该做的事（分类依据见 CoworkErrorActionKind）。**不再决定错误条的
+   * 按钮** —— 按钮恒为重试，见该类型的说明。
+   */
+  action: CoworkErrorActionKind;
+  /**
+   * 这一轮是被模型**输出长度上限**截断的（引擎 `stopReason=length`）。
+   *
+   * 这个字段现在只喂给 resolveOutputLimitPromptMode（→ 提问卡片的 `replyTruncated`
+   * 形态，即「这一轮有可见输出、只是没写完」）。2026-10-10 用户拍板它不再是错误：
+   * 错误条上那个「继续 / 新建对话」按钮当天下线，改走输入框槽位的提问卡片。
+   * 判定见 isOutputLimitStopMessage。
+   */
+  outputLimitStopped: boolean;
+  /**
+   * 这条输出上限是**上下文窗口写满**的形态 —— 引擎一个字都没吐出来（原文
+   * "Agent couldn't generate a response."，归类为 ModelNoVisibleReply）。
+   *
+   * 与上面那种分成两个字段，是因为处置相反：这种形态**得先整理上下文**才能接着做
+   *（原样发一句「继续」出去，还是那份顶穿窗口的上下文，输出额度照样被夹到 1 个
+   * token，原地再撞一次）。判据见 isOutputLimitNoSpaceMessage。
+   *
+   * 名字里的 "NoSpace" 说的正是这件事 —— 窗口没有空间了。至于「要不要新建对话」，
+   * 那是整理**之后**才轮到的问题：压缩后的占用若仍然偏高，由既有的 sessionHandoff
+   * 卡片（「开新对话」）接手（coworkService 的 evaluateSessionHandoff）。
+   */
+  outputLimitNoSpace: boolean;
+  /**
+   * 这一轮是被**上下文溢出**顶掉的 —— 引擎自己报了 `Auto-compaction failed
+   * (Context overflow: prompt too large for the model (precheck).)`，它的**自动**
+   * 整理没能把窗口腾出来（2026-10-12 诊断包 698a3a45 现场）。
+   *
+   * 为什么与上面两个字段分开：来路不同（那两个是 stopReason 这条**机器判据**，
+   * 这个是引擎原文里的自主判词），出路也不同 —— 它比 `outputLimitNoSpace` 更靠后
+   * 一步：那边是「还没试过整理」，这边是「整理已经失败过一次」。
+   *
+   * ⚠️ 2026-10-15 当天摘过又装回：摘的时候记的理由是用户那句「这块上下文压缩失败，
+   * 重试，如果还是失败按照普通报错显示懂么？不然人家不理解」，**当天用户澄清那句话
+   * 被读反了** ——「要弹……这块本身是跟 agent 进行的交互功能，进行拆分用的。我是说
+   * 对话过程中的上下文压缩失败的报错**要处理**懂么」。所以它照旧喂给
+   * resolveOutputLimitPromptMode 的 `compactionFailed` 形态，与其他两种同款。
+   *
+   * 它同时被下面 `hasNamedCause` 当作「这一轮有结构化原因」的判据之一。
+   *
+   * 历史（2026-10-10 拍板）：原先它只喂给提问卡片的 `compactionFailed` 形态，与那两个
+   * 字段一样**不走错误条** ——「这段对话装不下了，怎么办」被归成「上下文交互提醒」而不是
+   * 报错，统一在输入框槽位问一句。判据见 isContextOverflowMessage。
+   */
+  contextOverflow: boolean;
+  /**
+   * 错误之前最近一条 user 消息的原文，重试就是把它原样再发一次。
+   * 错误条按钮恒为重试（见 CoworkErrorActionKind），所以它始终是重试载荷；
+   * 为空时按钮置灰 —— 没有可重发的上一条。
+   */
+  retryPrompt: string | null;
+  /** 重发要一并带回的能力选择与附件。 */
+  retryPayload: {
+    skillIds?: string[];
+    kitIds?: string[];
+    imageAttachments?: CoworkImageAttachment[];
+    selectedTextSnippets?: CoworkSelectedTextSnippet[];
+    browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
+  };
+  /**
+   * 这一轮的失败来自哪次定时任务运行（引擎 cron finished 事件里的 jobId）。
+   *
+   * 2026-10-13 用户现场：定时任务会话里点「重试」只是把上一条用户消息再发一次
+   *（普通对话轮，没有 job 上下文），引擎不会按 `delivery.mode = announce` 投递，
+   * 于是「对话页重试了、钉钉没收到、任务本身也没重跑」。有 jobId 时按钮改走
+   * ScheduledTaskIpc.RunManually 重跑该任务，投递与记录才跟着回来。
+   *
+   * 两个来路，前者优先：
+   *   1. 错误消息 metadata.cronJobId —— 主进程 cron 失败出口直接写下的；
+   *   2. 这一轮入口那条 user 消息的 openclawCronRunSessionKey
+   *     （`agent:<agentId>:cron:<jobId>:run:<runId>`）里解析出来的。
+   * 普通对话失败两个都没有，恒为 null（按钮照旧「重试」）。
+   */
+  cronJobId: string | null;
+}
+
+const DETAIL_LINE_MAX_CHARS = 240;
+
+/**
+ * 只有 system / assistant 才可能是模型级或任务级错误。工具结果同样带
+ * `metadata.isError`（工具执行失败），不能让它点亮模型错误条。
+ */
+const ERROR_BEARING_TYPES: ReadonlySet<CoworkMessage['type']> = new Set(['system', 'assistant']);
+
+/**
+ * 引擎失败时会把兜底文案合成一条**普通 assistant 消息**写进转录 —— 没有
+ * `metadata.isError`、也没有 `metadata.error`（见
+ * openclawRuntimeAdapter 的 isOpenClawFailureFinalText 与 cron 历史同步路径），
+ * 所以它一直是「不在错误条管辖范围内」的普通回复。可它和真正的错误消息说的是
+ * 同一件事：这一轮挂了。不把它算进来，错误条就会和它在对话流里各讲一句 ——
+ * 2026-09-26 用户实证：「当前余额不足，请企业管理员充值后继续使用」（错误条，
+ * 取自带 errorDetail 的 system 消息）与「模型请求失败，请重试…」（对话流里的
+ * 兜底消息）并排出现，用户以为是两个报错。
+ *
+ * 2026-09-29 补充：这条判定的作用范围收窄了。整组错误都没给出具体原因时
+ *（引擎只剩 GENERIC），错误条**整个不弹**（见 resolveActiveCoworkError 里那段
+ * 判断），用户只看得到对话流里引擎自己那条结果。所以上面这段「并进错误条」只在
+ * 组里另有一条说得清原因的错误时才生效 —— 那正是 2026-09-26 那个现场的形状
+ *（欠费系统消息 + 兜底消息并排，前者有 errorDetail、说得清，所以照旧弹）。
+ */
+const isEngineFailureFallbackMessage = (message: CoworkMessage): boolean => (
+  message.type === 'assistant'
+  && message.metadata?.isThinking !== true
+  && isEngineFailureFallbackText(message.content)
+);
+
+export const isCoworkErrorBearingMessage = (message: CoworkMessage): boolean => (
+  ERROR_BEARING_TYPES.has(message.type)
+  && (message.metadata?.isError === true || hasText(message.metadata?.error))
+) || isEngineFailureFallbackMessage(message);
+
+/**
+ * 引擎表示「这一轮输出被长度上限截断」的 stopReason 取值。
+ *
+ * 与主进程的 `GatewayStopReason.Length` 是同一个字面量（那个常量定义在
+ * openclawRuntimeAdapter 内部，renderer 取不到，所以这里单独写一份）。
+ */
+const OUTPUT_LIMIT_STOP_REASON = 'length';
+
+/**
+ * 这条错误是不是「模型单次回复撞到了输出长度上限」。
+ *
+ * 两个落库出口各写各的字段，所以两条判据都要认：
+ *   - `handleChatFinal` 的 stoppedByIncomplete 分支写的是**顶层**
+ *     `metadata.stopReason`（同一条消息还带 isIncomplete / isTruncated）；
+ *   - `handleChatError` 的输出上限分支写的是**结构化**的
+ *     `metadata.errorDetail.stopReason` —— 用户在「技术详情 → 停止原因」里看到的
+ *     就是它。
+ *
+ * `CoworkMessageMetadata` 带 `[key: string]: unknown`，顶层那个 stopReason 不在
+ * 类型声明里，所以要收窄成 string 再比。errorDetail 走既有的
+ * parseCoworkErrorDetail 解析（它已经处理过裸字符串 / 对象两种形态）。
+ */
+const isOutputLimitStopMessage = (message: CoworkMessage): boolean => {
+  const metadata = message.metadata;
+  if (!metadata) return false;
+  if (metadata.stopReason === OUTPUT_LIMIT_STOP_REASON) return true;
+  return parseCoworkErrorDetail(metadata.errorDetail)?.stopReason === OUTPUT_LIMIT_STOP_REASON;
+};
+
+/**
+ * 这条输出上限是**上下文窗口写满**的形态吗。
+ *
+ * 判据一（优先）：主进程落库的 `metadata.errorKey`。文案会漂移、key 不会，理由与
+ * `hasNamedCause` 里那段完全相同。**这条是 2026-10-14 补的**：在此之前只认下面那条
+ * 引擎原文，而那份原文只在 chat.error 那条出口上（见判据二），从 chat.final 来的
+ * 上下文写满一个都漏。
+ *
+ * 判据二（历史消息）：`handleChatError` 的输出上限分支会把上一轮那条通用失败文案
+ *（"Agent couldn't generate a response."）作为 rawErrorMessage 归一进技术详情，
+ * 而这句话本身就是引擎「只出思考、没有可见输出」那条出口（reasoning-only retries
+ * exhausted）的签名。只认 errorDetail 里那条原文，不看落库后的正文：正文已经被换成
+ * 我们自己的判词，拿它分类等于自己认自己。诊断包 b8c1ad37 的形态正是如此。
+ *
+ * 两种形态的差别只在**这一轮吐没吐出可见字符**，处置却是同一条（新建对话）：
+ *   - 一个字都没吐 → chat.error 出口 → 靠判据二命中；
+ *   - 吐了 1 个 token 就撞 length → chat.final 出口，引擎原话根本不存在
+ *     → 只能靠判据一。
+ *
+ * 2026-10-14 诊断包 7edb406b 就是后者：上下文 265k 顶穿 200k 窗口，transport 把
+ * 输出额度夹成 1，三轮各吐「这是一个」「用户」「用户」—— 漏判成「模型话太多写不完」
+ * 之后卡片只给「继续」，点一次撞一次，成了死循环。
+ */
+const isOutputLimitNoSpaceMessage = (message: CoworkMessage): boolean => {
+  if (!isOutputLimitStopMessage(message)) return false;
+  if (message.metadata?.errorKey === CoworkErrorI18nKey.OutputLimitNoSpace) return true;
+  const rawErrorMessage = parseCoworkErrorDetail(message.metadata?.errorDetail)?.rawErrorMessage;
+  if (!rawErrorMessage) return false;
+  return classifyErrorKey(rawErrorMessage) === CoworkErrorI18nKey.ModelNoVisibleReply;
+};
+
+/** 与用户可见对话流无关、需要跳过倒扫的消息：工具调用/结果，以及既无错误又无文本的系统消息（上下文压缩分隔、媒体完成提示等）。 */
+const isStreamNoise = (message: CoworkMessage): boolean => {
+  if (message.type === 'tool_use' || message.type === 'tool_result') return true;
+  if (isCoworkErrorBearingMessage(message)) return false;
+  return !hasText(message.content);
+};
+
+/**
+ * 出错之前最近一条有内容的用户消息下标（重试就是把它原样再发一次）；没有则 -1。
+ * 它同时是「这一轮」的起点：这之后落的错误都属于当前这轮没跑成的那次。
+ */
+const findRetrySourceIndex = (
+  messages: readonly CoworkMessage[],
+  beforeIndex: number,
+): number => {
+  for (let index = beforeIndex - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (message.type === 'user' && hasText(message.content)) return index;
+  }
+  return -1;
+};
+
+/** 一条消息留给用户的错误文本：优先 `metadata.error`，回落正文。 */
+const messageErrorText = (message: CoworkMessage): string => {
+  const errorText = typeof message.metadata?.error === 'string' ? message.metadata.error : '';
+  return errorText || message.content;
+};
+
+/**
+ * 一条错误消息里**所有可能是引擎原文**的文本位。
+ *
+ * 为什么不能只用 messageErrorText：那个读的是 `metadata.error` / `content`，而这两位
+ * 常常落的是**我们自己写的中文 displayMessage**（「模型请求失败，请重试。」），引擎
+ * 原文被挤到 `errorDetail` 的 rawError* / providerError* 里 —— 定时任务专属表认的全是
+ * 引擎英文原文，只扫前两位会一条都命不中，白改。所以两处都给。反过来，中文文案过一遍
+ * 专属表没有副作用：那几条正则只认英文形态，`classifyErrorKey` 对中文也返回 null。
+ */
+const messageRawErrorTexts = (
+  message: CoworkMessage,
+  options: { includeContent?: boolean } = {},
+): string[] => {
+  const detail = parseCoworkErrorDetail(message.metadata?.errorDetail);
+  const texts = [
+    detail?.rawErrorMessage,
+    detail?.rawErrorPreview,
+    detail?.providerErrorMessagePreview,
+    detail?.providerErrorType,
+    typeof message.metadata?.error === 'string' ? message.metadata.error : undefined,
+  ];
+  // content 位默认**不扫** —— 它大多不是引擎的话，谁有资格扫见 canScanMessageContent。
+  if (options.includeContent) texts.push(message.content);
+  return texts.filter((text): text is string => hasText(text));
+};
+
+/**
+ * 这条消息的 `content` 位能不能当引擎原文扫。
+ *
+ * 只有**引擎失败兜底 assistant 消息**算 —— 那种消息的 content 就是引擎原话
+ *（`Context overflow: this conversation is too large for the model.` 等模板，见
+ * coworkErrorDisplay 的 ENGINE_ASSISTANT_FALLBACK_TEMPLATES）。其余一律不算：
+ *   - system 消息的 content 是我们自己写的中文 displayMessage（「模型请求失败，请重试。」），
+ *     拿它过一次分类表等于自己认自己；
+ *   - **模型自己的可见回复**更不能扫。2026-10-14 现场：定时任务读了
+ *     `daily-trending/SKILL.md`，文档正文里就有 "To avoid context overflow, fetch in
+ *     batches with character limits!"，模型复述一句就把整组判成上下文溢出，卡片弹出
+ *     「这次对话已经装不下了」；而引擎那一侧对同一会话 `sessions.compact` 回的是 Noop
+ *     （「当前上下文无需压缩」，引擎日志 `route=fits estimatedPromptTokens=39340
+ *     overflowTokens=0`）。全库 7482 条消息命中 ContextOverflow 正则的只有 5 条，
+ *     其中 4 条就是这份技能文档的正文。
+ */
+const canScanMessageContent = (message: CoworkMessage): boolean => (
+  isEngineFailureFallbackMessage(message)
+);
+
+/**
+ * 这条消息命中定时任务专属报错表吗（命中则给出 i18n key）。
+ *
+ * 只在这条错误所在的轮次**确实是定时任务**时才有调用价值 —— 表里那几条都是
+ * 「只有定时任务这条链路才会产生」的形态（见 scheduledTasks/utils 的说明）。
+ */
+const resolveScheduledTaskOwnErrorKey = (message: CoworkMessage): string | null => {
+  for (const text of messageRawErrorTexts(message, {
+    includeContent: canScanMessageContent(message),
+  })) {
+    const key = resolveScheduledTaskOnlyErrorKey(text);
+    if (key) return key;
+  }
+  return null;
+};
+
+/**
+ * 这一轮是不是被**上下文溢出**顶掉的（引擎的自动整理没能腾出空间）。
+ *
+ * 判据一（优先）：主进程落库的 `metadata.errorKey` —— 与
+ * `isOutputLimitNoSpaceMessage` 同一条纪律：文案会漂移、key 不会。
+ *
+ * 判据二（历史消息）：引擎原文，两种形态都落在 `CoworkErrorI18nKey.ContextOverflow`
+ * 上（规则见 common/coworkErrorClassify.ts，2026-10-12 诊断包 698a3a45 补）：
+ *   - `⚠️ Auto-compaction could not recover this turn. …`（chat.error 终态）
+ *   - `Auto-compaction failed (Context overflow: prompt too large for the model (precheck).)`
+ *     （引擎 stderr 那条）
+ * 这条错误的原文同时落在 errorDetail 与 metadata.error 两处，所以两个位都扫 ——
+ * 只认 `errorDetail.rawErrorMessage` 等于把覆盖面砍掉一半。中文判词过一遍分类表
+ * 没有副作用：ERROR_RULES 认的全是英文形态，对中文返回 null。
+ *
+ * ⚠️ **`content` 位要卡资格**（`canScanMessageContent`）：从前是六个位全扫，于是
+ * 模型复述一句技能文档里的 "context overflow" 就能把这组判成溢出 —— 2026-10-14
+ * 现场见 canScanMessageContent 的注释。只有引擎失败兜底 assistant 消息的正文
+ * 才算引擎原文。
+ *
+ * 放在这个位置（`messageRawErrorTexts` 之后、`#resolveActiveCoworkError` 之前）是因为
+ * 它依赖前者，而上面那两个 outputLimit 判据只认结构化的 stopReason，不依赖原文。
+ */
+const isContextOverflowMessage = (message: CoworkMessage): boolean => {
+  if (message.metadata?.errorKey === CoworkErrorI18nKey.ContextOverflow) return true;
+  return messageRawErrorTexts(message, { includeContent: canScanMessageContent(message) })
+    .some(text => classifyErrorKey(text) === CoworkErrorI18nKey.ContextOverflow);
+};
+
+/**
+ * 一组错误里由谁定标题。
+ *
+ * 默认取组尾 —— 它通常是最具体的那条。但引擎兜底 assistant 消息
+ *（`isEngineFailureFallbackMessage`）也可能落在组尾，它只有一句通用文案，
+ * 顶掉组里带 errorDetail 的那条（余额不足、429 …）就把准确的判词弄丢了。
+ * 所以优先取组内最后一条带结构化 errorDetail 的，其次才是带 error 的。
+ */
+const resolveTitleSourceMessage = (group: CoworkMessage[]): CoworkMessage => {
+  for (let index = group.length - 1; index >= 0; index -= 1) {
+    if (group[index].metadata?.errorDetail) return group[index];
+  }
+  for (let index = group.length - 1; index >= 0; index -= 1) {
+    if (hasText(group[index].metadata?.error)) return group[index];
+  }
+  return group[group.length - 1];
+};
+
+/**
+ * 一组错误的友好主文案。
+ *
+ * 「模型不可用」压过组内其他任何一条：同一轮里引擎判定 `model not allowed` 之后，
+ * 往往还跟着一条主进程前置校验落下的「平台模型信息暂不可用」，只按尾部那条取文案的话
+ * 用户看到的就是后者 —— 而真正该做的动作是换模型，跟「刷新后重试」毫无关系
+ *（2026-09-24 用户实证截图）。这里统一到模型选择器下面那句
+ * `agentModelInvalidHint`，同一个模型问题在界面上只有一种说法。
+ *
+ * `scheduledTaskTurn` 为真时先走定时任务专属表（2026-10-10）。顺序刻意排在下面
+ * 「模型不可用压过全组」之前：那张表里的 `scheduledTasksFormValidationModelUnavailable`
+ * 就是定时任务版的「模型不可用」，本就该赢；而它认的形态（cron allowlist 拒绝等）
+ * 通用 `classifyErrorKey` 一条都不认，排在后面会直接漏掉。
+ *
+ * 组内**倒序**逐条试（与 hasNamedCause 的 some 同向）：组尾通常是最具体的那条，
+ * 与下方 resolveTitleSourceMessage 的口径一致。
+ */
+const resolveErrorTitle = (group: CoworkMessage[], scheduledTaskTurn: boolean): string => {
+  if (scheduledTaskTurn) {
+    for (let index = group.length - 1; index >= 0; index -= 1) {
+      const ownKey = resolveScheduledTaskOwnErrorKey(group[index]);
+      if (ownKey) return sanitizeCoworkErrorBrandText(i18nService.t(ownKey));
+    }
+  }
+
+  if (
+    group.some(
+      entry => classifyErrorKey(messageErrorText(entry)) === CoworkErrorI18nKey.ModelUnavailable,
+    )
+  ) {
+    return sanitizeCoworkErrorBrandText(i18nService.t(CoworkErrorI18nKey.ModelUnavailable));
+  }
+
+  const message = resolveTitleSourceMessage(group);
+  const friendly = resolveFriendlyCoworkErrorText({
+    content: message.content,
+    error: typeof message.metadata?.error === 'string' ? message.metadata.error : undefined,
+    errorDetail: message.metadata?.errorDetail,
+    localizeUnclassified: true,
+  });
+  if (friendly.trim()) return friendly.trim();
+  const key = classifyErrorKey(messageErrorText(message));
+  return sanitizeCoworkErrorBrandText(i18nService.t(key ?? 'coworkErrorUnknown'));
+};
+
+/**
+ * 「引擎说不出原因」的兜底归类。
+ *
+ * `ModelRequestFailed` 是 ERROR_RULES 表尾那族通用 LLM 失败的落点 —— 表里凡带具体
+ * 原因的规则都排在它前面（`LLM request failed: connection refused` 会先被网络规则
+ * 吃掉，`agent failed before reply: session file locked` 会先被锁规则吃掉），所以
+ * **能落到这条上的，就是引擎没给出任何可辨识原因**的那种。`coworkErrorUnknown`
+ *（`unknown error`）同理。
+ */
+const UNNAMED_CAUSE_ERROR_KEYS: ReadonlySet<string> = new Set([
+  CoworkErrorI18nKey.ModelRequestFailed,
+  // 用成员名而不是字面量 'coworkErrorUnknown'：2026-10-12 之前这条 key 不在
+  // CoworkErrorI18nKey 里，只能写字面量；补全枚举后走成员名，改错会编译期报错。
+  CoworkErrorI18nKey.Unknown,
+]);
+
+/**
+ * 错误文案的**比对形式** —— 抹掉标点、空白与引号。
+ *
+ * 主进程（src/main/i18n.ts）与渲染侧（src/renderer/services/i18n.ts）各自维护
+ * 一份 coworkError* 文案，同一句话的收尾常有出入：
+ *   主进程落库 `请求的模型不存在或不可用。`
+ *   渲染侧表里 `请求的模型不存在或不可用，请在设置中检查模型配置。`
+ * 这些字符不承载语义，比对前先统一抹掉。
+ */
+const normalizeCoworkErrorCopy = (text: string): string =>
+  text.replace(/[\s。，、；：！？.,;:!?「」『』（）()[\]【】“”‘’"']/g, '');
+
+/**
+ * 这段文本是不是**我们自己**给出的具体判词（而不是「引擎说不出原因」那种兜底）。
+ *
+ * 为什么需要它：renderer 的失败分支会先把主进程给的原文过一遍 `classifyError`
+ * 再落进消息的 content（见 services/cowork.ts 的 continueSession 失败段），于是
+ * `hasNamedCause` 看到的 content **已经是译文** —— 而 classifyErrorKey 只认引擎原文，
+ * 对译文一无所知，一句说得清清楚楚的错误会被判成「说不出原因」→ 错误条整个不弹。
+ * 2026-10-09 用户实测「选 kimi k3 报错，没返回报错 warning 的组件」正是这个形状：
+ * 对话流里躺着「该平台模型的任务兼容配置不受当前版本支持。」，warning 条却没出来。
+ *
+ * 判据刻意与 UNNAMED_CAUSE_ERROR_KEYS 对齐：只有**非兜底** key 的译文才算「有原因」，
+ * 「模型请求失败…」「任务执行出错…」这两句自己的兜底文案照旧不算。
+ *
+ * ⚠️ 2026-10-12 客户机实证（会话 e3f78708，17:01 那轮定时任务）—— 错误条整条不弹。
+ * 现场落库的是主进程那句 `请求的模型不存在或不可用。`，查下来是**两个**毛病叠在一起，
+ * 少修哪个都不行：
+ *
+ *   ① 跨表措辞漂移：这两份文案表**没有任何同步机制**，同一 key 一侧写简称、另一侧
+ *      写全句（实测 4 处，方向都是「主进程写简称、渲染侧写全句」），严格 `===` 恒假
+ *      → 下面改成「去标点后一方是另一方的前缀即算同一句话」。
+ *   ② 遍历来源残缺：这里原先遍历 `Object.values(CoworkErrorI18nKey)`，而那个枚举
+ *      长期只有 34 个成员、渲染侧表里却有 56 个 coworkError* 条目 ——
+ *      ModelNotFound / CouldNotProcessPdf / GatewayDisconnected / InputTooLong
+ *      **全都落在枚举外**，压根不在候选集合里。也就是说：光加前缀判定救不了它们，
+ *      因为循环根本轮不到这几个 key。② 已在 common/coworkErrorClassify.ts 补全
+ *      （34 → 60，含主进程独有的那 9 个；见该文件尾部的说明），渲染侧表也同步补了
+ *      那 9 条文案。
+ *
+ * 两道合起来才成立：**枚举覆盖全**（候选集合不再漏）+ **前缀抗漂移**（措辞分叉仍能
+ * 认出同一句）。兜底 key 由上面那道闸排除，放宽不会把「模型请求失败…」误判成有原因。
+ */
+const isNamedCauseCopy = (text: string): boolean => {
+  const target = normalizeCoworkErrorCopy(text);
+  if (!target) return false;
+  return Object.values(CoworkErrorI18nKey).some(key => {
+    if (UNNAMED_CAUSE_ERROR_KEYS.has(key)) return false;
+    const copy = normalizeCoworkErrorCopy(i18nService.t(key));
+    if (!copy) return false;
+    return copy === target || copy.startsWith(target) || target.startsWith(copy);
+  });
+};
+
+/** 一段文本能不能分类出**非兜底**的原因。 */
+const isNamedCauseText = (text?: string | null): boolean => {
+  const trimmed = text?.trim();
+  if (!trimmed) return false;
+  const key = classifyErrorKey(trimmed);
+  if (key !== null && !UNNAMED_CAUSE_ERROR_KEYS.has(key)) return true;
+  // 原文认不出，再看它是不是我们自己已经给出的判词（见 isNamedCauseCopy）。
+  return isNamedCauseCopy(trimmed);
+};
+
+/**
+ * 这条消息有没有给出**具体原因** —— 整组都没给出时错误条不弹（见
+ * resolveActiveCoworkError 里那段判断，用户 2026-09-29 拍板）。
+ *
+ * 只看**引擎给的证据**，刻意不看 metadata.error / content 里我们自己写的中文文案：
+ * 那是主进程落库时写进去的 displayMessage，任何历史版本的兜底文案都可能躺在里面
+ *（旧包写的是「…请查看技术详情或检查模型配置」），拿它判不出「引擎到底说没说
+ * 原因」——这一点已被测试直接证伪过一次。判据顺序：
+ *   1. 结构化 errorDetail —— 欠费与限流不走 ERROR_RULES，只有这一层认得出来；
+ *   2. errorDetail 里的引擎原文 —— 能分类出非兜底 key 就是说得出原因；
+ *   3. 原文全都落在兜底档 → 引擎确实没说出原因（用户反馈包 25de0e0b 即此形）；
+ *   4. 没有 errorDetail 时才退到正文 —— 引擎把兜底文案写成普通 assistant 消息的
+ *      那条路（见 isEngineFailureFallbackMessage）；
+ *   0. 输出上限（stopReason=length）在第 1 步之前直接认下 —— 它恰恰是「原因写在
+ *      stopReason 上、引擎原文里反而什么都没有」的终态，下面四步必然全落空。
+ *      详见下面那段的说明。
+ *
+ * 第 0 条为什么必须补（2026-10-10 实证，不是推测）：输出上限走的是引擎的通用失败
+ * 模板（"Agent run ended before producing a complete result."），ERROR_RULES 表尾
+ * 三条模板规则一条都不认，errorDetail 里也没有任何 rawError* / providerError* 文本
+ *（截图的「技术详情」正好只有 服务商 / 模型 / 模型来源 / 停止原因 四行，**没有
+ *「原始错误」**）。于是第 1~4 步全部落空，整组被判成「引擎说不出原因」→
+ * 错误条**一次都不弹**。stopReason 本身就是引擎给的**机器判词**（同一条数据在
+ * 技术详情里作为「停止原因: length」展示给用户），完全在上面「只看引擎证据」的
+ * 口径之内 —— 拿它当原因，比替换掉它去猜原文更可靠。
+ *
+ * 2026-10-10 再补 `scheduledTaskTurn`：定时任务那张专属表里的形态（投递渠道缺失、
+ * legacy workspace、被操作者停用/删除、本地 provider 预检跳过、cron allowlist 拒绝
+ * 模型…）通用链**一条都不认**，只按下面的通用判据走，整组还是会被判成「说不出原因」
+ * → 条不弹 —— 那就跟用户要的「以定时任务详情页为准」正好相反（详情页认得出、
+ * 说得出话，对话侧一声不吭）。所以定时任务轮次先把专属表过一遍。
+ */
+const hasNamedCause = (message: CoworkMessage, scheduledTaskTurn = false): boolean => {
+  // 落库时算好的机器判据，压过下面一切文案比对。
+  //
+  // 为什么它必须排在最前：下面所有判据都在拿**文案**认原因，而主进程
+  // （src/main/i18n.ts）与渲染侧（services/i18n.ts）各持一份 coworkError* 文案表，
+  // 两张表之间没有任何同步机制，措辞一分叉就永远比不中。2026-10-12 客户机实证
+  //（会话 e3f78708，17:01 那轮定时任务失败）：落库的是主进程那句
+  // `请求的模型不存在或不可用。`，渲染侧表里却是「…，请在设置中检查模型配置。」，
+  // 严格相等恒假 → 判「引擎说不出原因」→ 错误条一次都不弹，用户只看到任务卡住。
+  // 实测漂移 4 处，另有 9 个 key 渲染侧根本不存在（`t()` 只能回落成 key 字面量）。
+  //
+  // 主进程现在把归类出的 key 一并落进 metadata（buildRuntimeErrorMetadata）——
+  // **文案会漂移，key 不会**。历史消息没有这个字段，继续走下面的老路。
+  // 兜底 key 照样排除，否则降级成「一律都弹」，又把用户 2026-09-29 拍板删掉的
+  // 兜底行为装了回来。
+  const metadataErrorKey = typeof message.metadata?.errorKey === 'string'
+    ? message.metadata.errorKey
+    : '';
+  if (metadataErrorKey && !UNNAMED_CAUSE_ERROR_KEYS.has(metadataErrorKey)) return true;
+  if (isOutputLimitStopMessage(message)) return true;
+  // 上下文溢出（引擎的自动整理没成功）同理：它是**引擎自己给出的处置判词**，
+  // 不是我们猜的。这一行还兼一个接线作用 —— resolveActiveCoworkError 在本函数为假时
+  // 直接 return null，那 contextOverflow 字段根本轮不到计算：一条本可以走提问卡片的
+  // 错误会被当成「引擎说不出原因」整条吞掉（正是 2026-10-12 诊断包 698a3a45 的前半段）。
+  // 两个判据必须同源：isContextOverflowMessage 全扫、本函数只认严格路径，不同源就会有
+  // 「算得出 contextOverflow 却已经在上面 return null 了」的缝。
+  if (isContextOverflowMessage(message)) return true;
+  if (scheduledTaskTurn && resolveScheduledTaskOwnErrorKey(message)) return true;
+  const detail = parseCoworkErrorDetail(message.metadata?.errorDetail);
+  if (hasStructuredCoworkErrorCause(detail)) return true;
+  const engineTexts = [
+    detail?.providerErrorType,
+    detail?.providerErrorMessagePreview,
+    detail?.rawErrorPreview,
+    detail?.rawErrorMessage,
+  ];
+  if (engineTexts.some(isNamedCauseText)) return true;
+  if (engineTexts.some(text => hasText(text))) return false;
+  return isNamedCauseText(message.content);
+};
+
+/**
+ * 「错误条没弹」的日志 —— 2026-09-29 用户要求「加个日志，方便下次报错信息回收、
+ * 快速定位」。
+ *
+ * 为什么单独补这一条：整组错误都没说出原因时（引擎回落成 GENERIC
+ * `"LLM request failed."`）错误条**不弹**，界面上一点痕迹都没有 —— 用户报「没提示、
+ * 活也没干完」时，光看界面反推不出到底是「引擎真的没给原因」还是「我们判错了把一条
+ * 该弹的吞了」。这条日志把判定当时的证据原样留下（引擎原文、errorDetail、我们自己
+ * 写进转录的中文文案），下次回收直接对得上。
+ *
+ * 弹条的情形**不打**：那种用户自己看得见，界面就是证据。日志只补盲区。
+ *
+ * 落盘路径是 `log:fromRenderer` IPC —— renderer 的 console 只有 error 级别会被主进程
+ * 转发（见 main.ts 的 console-message 那处），warn 出不去，必须显式发。测试环境是
+ * node（vitest environment: 'node'），没有 window，直接跳过。
+ */
+const UNNAMED_CAUSE_LOG_LIMIT = 100;
+/** 最近记过日志的错误消息 id —— 见下面那句为什么要去重。 */
+const loggedUnnamedCauseIds = new Set<string>();
+
+const serializeForCoworkErrorLog = (value: unknown): string => {
+  try {
+    return JSON.stringify(value) ?? 'null';
+  } catch {
+    return '<unserializable>';
+  }
+};
+
+const logUnnamedCauseSuppression = (
+  sessionId: string | undefined,
+  group: CoworkMessage[],
+): void => {
+  if (typeof window === 'undefined') return;
+
+  // 本函数被 resolveActiveCoworkError 在 useMemo 里调用，而流式每来一条消息就重算
+  // 一次 —— 同一条错误会被反反复复看到，不去重就会每帧打一遍。上限满了整体清空：
+  // 这个 Set 只当「最近记过谁」的窗口用，长会话不会无限长。
+  const fresh = group.filter(entry => !loggedUnnamedCauseIds.has(entry.id));
+  if (fresh.length === 0) return;
+  for (const entry of fresh) loggedUnnamedCauseIds.add(entry.id);
+  if (loggedUnnamedCauseIds.size > UNNAMED_CAUSE_LOG_LIMIT) {
+    loggedUnnamedCauseIds.clear();
+    for (const entry of fresh) loggedUnnamedCauseIds.add(entry.id);
+  }
+
+  const message = '错误条未弹（引擎未给出可识别原因）'
+    + ` | session=${sessionId ?? 'unknown'}`
+    + ` | filtered=${fresh.length}`
+    + ` | errors=${serializeForCoworkErrorLog(fresh.map(entry => ({
+      id: entry.id,
+      type: entry.type,
+      content: (entry.content ?? '').slice(0, 300),
+      errorDetail: entry.metadata?.errorDetail ?? null,
+    })))}`;
+
+  console.warn(`[CoworkError] ${message}`);
+  try {
+    // preload 可能还没暴露这个通道（App.tsx 里同样包了 try），发不出去不影响渲染。
+    window.electron?.log?.fromRenderer?.('warn', 'CoworkError', message);
+  } catch {
+    // best-effort
+  }
+};
+
+/**
+ * 各动作对应的错误归类。这三张表就是用户 2026-09-28 定的**不可重试集合**：
+ * 模型类 + 欠费类 + 认证类。原样重发对它们毫无意义。
+ */
+const RELOGIN_ERROR_KEYS: ReadonlySet<string> = new Set([
+  CoworkErrorI18nKey.AuthInvalid,
+  CoworkErrorI18nKey.AuthMissing,
+  CoworkErrorI18nKey.LobsterAILoginExpired,
+  CoworkErrorI18nKey.OAuthInvalid,
+]);
+
+const RECHARGE_ERROR_KEYS: ReadonlySet<string> = new Set([
+  CoworkErrorI18nKey.QuotaExhausted,
+  CoworkErrorI18nKey.FreeQuotaExhausted,
+  CoworkErrorI18nKey.InsufficientBalance,
+]);
+
+const SWITCH_MODEL_ERROR_KEYS: ReadonlySet<string> = new Set([
+  CoworkErrorI18nKey.ModelUnavailable,
+  CoworkErrorI18nKey.ModelAccessDenied,
+  CoworkErrorI18nKey.ModelParameterUnsupported,
+  CoworkErrorI18nKey.ToolCallingUnsupported,
+  CoworkErrorI18nKey.ApiModeUnsupported,
+  CoworkErrorI18nKey.MultimodalContentUnavailable,
+  // 「接入凭证被上游临时停用」（2026-10-10 诊断包 c4de398a）。归到换模型这一类，
+  // 是因为这条错误的行为与上面几条同构：**原样重发必然得到相同结果** —— 冷却少则
+  // 几分钟、多则 5~24 小时（见 coworkErrorClassify 的 ProviderCooldown 注释），
+  // 而文案本身就写着「可先切换其他模型继续」。用户在冷却窗口里连撞 ≥3 轮，说明
+  // 他没换模型，正是该补那句「这类问题已经反复出现」的场景。
+  //
+  // 归到 RECHARGE（充值）是 2026-10-10 之前的误报形态，绝不能再回去：那次用户
+  // 账上 54,435.71，被指去「请企业管理员充值」——照着做永远修不好。
+  CoworkErrorI18nKey.ProviderCooldown,
+  // 「余额够别的、只是不够这一轮」（上游 pre-deduction 拒绝，2026-10-12 客户机）。
+  // 归到**换模型**这一类而不是充值类，理由与上面 ProviderCooldown 同构：原样重发
+  // 必然得到同一句 403 —— 余额不会因为重发而变化，得换一个消耗更低的模型才跑得起来。
+  // 归到 RECHARGE 就成了「账上还有钱却被告知去充值」，正是本次测试报的那个 bug。
+  CoworkErrorI18nKey.InsufficientBalanceForModelCost,
+]);
+
+/**
+ * 这一组错误该归到哪一类动作上。
+ *
+ * 优先级**认证 > 欠费 > 模型**，与标题那条链（上面 resolveErrorTitle 里
+ * ModelUnavailable 压过全组）刻意不同：标题回答「这是什么问题」，动作回答
+ * 「该往哪条路上想」。凭证失效或余额为零的时候，换哪个模型都一样跑不动 ——
+ * 整组里这两类命中就先归到它名下。反过来，模型类错误几乎不会和这两类同组，
+ * 实际冲突的场景基本不存在。
+ *
+ * 2026-10-08 起它的消费方只剩一个：**反复失败提醒的归类**（同一类错误 ≥3 轮时
+ * 在技术详情末尾补一句提醒，见 withRepeatHint / countRepeatedActionErrors）。
+ * 错误条主按钮已不再按它换文案 —— 按钮恒为重试（用户拍板「永远都是重试」）。
+ *
+ * 一条都没命中 = `'retry'`：原样重发有可能拿到不同结果（限流、超时、网络抖动、
+ * 服务端 5xx、引擎瞬时重载…），这类反复出现不构成「走错了」的证据，所以
+ * countRepeatedActionErrors 对 `'retry'` 直接返回 0。
+ *
+ * 2026-09-29 已知局限（用户反馈包 25de0e0b，暂未改）：对「产物已交付、只有收尾轮
+ * 失败」的这类失败，落回「重试」**代价太大**。现场是模型已经把
+ * /Users/fengyan/projects/product-radar/2026-09-29.html 写成功（46676 bytes），
+ * 之后那一轮 LLM 调用失败 → 整轮被判失败 → 错误条给的是「重试」。而重试 =
+ * 重发上一条用户消息（findRetrySourceIndex → retryPrompt），等于让用户把整个
+ * 5 分钟的任务再跑一遍 —— 东西其实已经在他盘上了。
+ *
+ * 本函数判不了这件事，因为「本轮有没有成功产出产物」**不在渲染进程手里**：
+ * 唯一来源是主进程那个 turn（toolResultIsErrorByToolCallId /
+ * toolResultTextByToolCallId，openclawRuntimeAdapter 里已有按工具结果判本轮成败的
+ * 先例，见 hasFileWriteFailureWithoutSuccessfulFollowup）。要做就得先在落终态时
+ * 把「本轮已有产物」写进错误消息的 metadata，再在这里据此换动作。
+ * 未做：换说什么（「继续收尾」？还是只把它降级成提示不给按钮）是产品语义，
+ * 且这一步跨了 main/renderer 两侧，等用户定方向。
+ */
+const resolveErrorAction = (group: CoworkMessage[]): CoworkErrorActionKind => {
+  const keys = new Set<string>();
+  for (const entry of group) {
+    const key = classifyErrorKey(messageErrorText(entry));
+    if (key) keys.add(key);
+  }
+  const hits = (candidates: ReadonlySet<string>): boolean => {
+    for (const key of candidates) if (keys.has(key)) return true;
+    return false;
+  };
+  if (hits(RELOGIN_ERROR_KEYS)) return 'relogin';
+  if (hits(RECHARGE_ERROR_KEYS)) return 'recharge';
+  if (hits(SWITCH_MODEL_ERROR_KEYS)) return 'switchModel';
+  // 输出上限（stopReason=length）也落在这里。action 现在只影响「同类错误反复出现」
+  // 那句附注（见 withRepeatHint，'retry' 一律不提醒），按钮已改由 outputLimitStopped
+  // 决定；而反复撞上限该做什么，错误条文案自己就写着（「老是这样，就分几次做」），
+  // 不需要再补一层提醒。
+  return 'retry';
+};
+
+/**
+ * 同一类错误在整场会话里反复出现到这个次数，就在技术详情末尾补一句提醒。
+ *
+ * 2026-09-28 用户要求：「同一个错误重复多次就提醒他，肯定是这条路走错了」。
+ * 三类动作（换模型 / 充值 / 重新登录）的共同点是**原样重发必然得到相同结果** ——
+ * 它们反复出现，说明用户一直在用同一种做法撞同一堵墙，光靠错误条上一句判词不够，
+ * 得有人把这件事挑明。可重试的那些（限流 / 超时 / 网络抖动 / 服务端 5xx）刻意
+ * 不算：它们本来就可能下一次就过，反复出现不构成「走错了」的证据，硬提醒反而会
+ * 让人在本该再试一次的时候放弃。
+ */
+const REPEAT_HINT_MIN_COUNT = 3;
+
+/**
+ * 会话里「按轮算」出现过几次该类动作的失败。
+ *
+ * 以 user 消息为轮边界分组，而不是数错误消息条数：一次失败常在一个 turn 里连落
+ * 好几条错误（「模型不允许」+「模型请求失败」），按条数算会把一次失败记成两三次，
+ * 一轮就够触发提醒了。
+ */
+const countRepeatedActionErrors = (
+  messages: readonly CoworkMessage[],
+  action: CoworkErrorActionKind,
+): number => {
+  if (action === 'retry') return 0;
+  let count = 0;
+  let group: CoworkMessage[] = [];
+  const flush = (): void => {
+    if (group.length > 0 && resolveErrorAction(group) === action) count += 1;
+    group = [];
+  };
+  for (const message of messages) {
+    if (message.type === 'user' && hasText(message.content)) {
+      flush();
+      continue;
+    }
+    if (isCoworkErrorBearingMessage(message)) group.push(message);
+  }
+  flush();
+  return count;
+};
+
+/**
+ * 反复失败时把提醒接到技术详情末尾。
+ *
+ * 挂在详情而不是标题上，是用户 2026-09-28 分配的落点：「一部分提醒，咱在 warning
+ * 详情里面告诉他」。详情本来为空（这一组错误没有结构化 errorDetail）时提醒单独成段，
+ * 否则错误条会连「技术详情」入口都不渲染，这句话就没地方露脸了。
+ */
+const withRepeatHint = (
+  detailText: string | null,
+  messages: readonly CoworkMessage[],
+  action: CoworkErrorActionKind,
+): string | null => {
+  if (countRepeatedActionErrors(messages, action) < REPEAT_HINT_MIN_COUNT) return detailText;
+  const hint = i18nService.t('coworkErrorRepeatedFailureHint');
+  return detailText ? `${detailText}\n\n${hint}` : hint;
+};
+
+/**
+ * 一段消息里的错误收敛成一份面向用户的呈现（对话流的历史轮次用）。
+ *
+ * 与输入框上方 warning 条（`resolveActiveCoworkError`）同源 —— 同一个失败，在对话流
+ * 的历史轮次里和当时的 warning 上必须是同一句话。2026-09-26 用户实证：历史轮次那张
+ * 报错卡片说的是「模型请求失败，请重试…」（该条消息自己的文案），而当时 warning 说的是
+ * 带 errorDetail 判出来的「当前余额不足，请企业管理员充值后继续使用」，两处并排看
+ * 像两个不同的报错。
+ *
+ * `messageIds` 按传入顺序给出组内错误消息 id：调用方只在第一条的位置渲染这一张卡片，
+ * 组内其余错误消息不再各渲染一张（同一次失败的多条错误消息就是这么重复出来的）。
+ *
+ * `context.turnStart` 是**这一轮的起点**（那条 user 消息）—— 调用方
+ *（AssistantTurnBlock）手里就有 `turn.userMessage`，必须显式传进来：本函数的
+ * `messages` 参数是**筛过的错误消息集合**（见调用方），里面一条 user 消息都没有，
+ * 想从数组里倒找轮次起点是找不到的（2026-10-10 自审发现，改前那版就是这么写错的 ——
+ * 定时任务专属文案在这条路径上永远不生效）。没传时的兜底只对「传了整场会话消息」
+ * 的调用方有意义。
+ */
+export interface CoworkErrorGroupDisplay {
+  /** 整组收敛出的一句判词，等同于当时 warning 的标题。 */
+  title: string;
+  /** 技术详情该取自哪条消息：带 errorDetail 的优先，回落组尾。 */
+  detailSource: CoworkMessage;
+  /** 组内错误消息 id，按消息顺序。 */
+  messageIds: readonly string[];
+}
+
+/**
+ * 2026-09-29 说明：这张历史卡片**刻意不跟着 warning 条一起改**。
+ *
+ * 同一天 warning（resolveActiveCoworkError）删掉了两处兜底 —— 未归类、以及纯靠
+ * session 状态硬造的那条，用户的要求是「引擎返回什么就展示什么」。但那回答的是
+ * **当前要不要打扰用户**；历史轮次的卡片回答的是另一个问题：**那一轮当时发生了什么**。
+ * 它是转录的一部分，本就该照实呈现（用户翻回去看时，那轮有没有报错、报的什么，
+ * 是事实记录，不该因为「现在不想打扰」而被抹掉）。所以这里仍按原判据出卡片，
+ * resolveErrorTitle 也照旧会给「模型请求失败…」这句兜底文案。
+ *
+ * 判别标准：**「现在要不要弹」看 warning，「当时发生了什么」看历史卡片。**
+ *
+ * 2026-10-10 例外：**定时任务专属报错**这张卡片要跟详情页对齐（用户拍板方向）。
+ * 它不属于「引擎返回什么就展示什么」的范畴 —— 详情页早就把那句英文翻成了中文，
+ * 两边不一致才是问题。
+ */
+export const resolveCoworkErrorGroupDisplay = (
+  messages: readonly CoworkMessage[],
+  context?: { turnStart?: CoworkMessage | null },
+): CoworkErrorGroupDisplay | null => {
+  const group = messages.filter(isCoworkErrorBearingMessage);
+  if (group.length === 0) return null;
+  const fallbackStartIndex = findRetrySourceIndex(messages, messages.indexOf(group[0]));
+  const turnStart = context?.turnStart
+    ?? (fallbackStartIndex >= 0 ? messages[fallbackStartIndex] : null);
+  return {
+    title: resolveErrorTitle(group, isScheduledTaskTurnStart(turnStart)),
+    detailSource: resolveTitleSourceMessage(group),
+    messageIds: group.map(message => message.id),
+  };
+};
+
+/** 没有覆盖时的共享空集合（只读，调用方只做 `has` 查询）。 */
+const EMPTY_ERROR_ID_SET: ReadonlySet<string> = new Set<string>();
+
+/**
+ * 本轮里「已经被同轮后续的成功回复覆盖」的错误消息 id 集合 —— 命中的整组错误
+ * 在对话流里连普通系统气泡都不再渲染。
+ *
+ * 为什么需要这个出口（2026-09-28 用户实证，任务「[定时] 成语」/ 会话 1b57f2c2）：
+ * **同一个 turn 里**引擎先因欠费失败落了两条「当前余额不足，请企业管理员充值后
+ * 继续使用」（13:54:56，`rawErrorMessage: HTTP 403: 用户额度不足, 剩余额度: ¥0.000000`），
+ * 账号充值后引擎在同一轮里继续跑，14:29:36 产出了正常的最终回复 —— 这轮的 user
+ * 消息到最终回复之间只夹着那两条错误，于是错误卡片被画在了最终回复上方：一轮
+ * 「既失败又成功」。用户问「定时任务执行过程中为啥还有之前的报错信息？我当前账号
+ * 有钱了」。（同一 turn 的「已处理 34m 37s」也是这么来的：起点取轮内 user 消息、
+ * 终点取最终回复，中间那段重试等待全被算进耗时。）
+ *
+ * 判据与 `resolveActiveCoworkError` 最后那条出口同源 —— 那边是「尾部遇到正常的
+ * assistant 回复，说明错误已被后续对话覆盖，不再展示」，这里把同一句话用在
+ * **轮内**：错误组之后只要还有一条非思考、非错误、有正文的助手消息，这一轮就是
+ * 实际跑成了，残留的错误卡片只会误导用户 —— 明明已经跑完，却让人以为这一轮
+ * 挂了、再去点一次重试。
+ *
+ * 刻意只看**错误组之后**的消息：错误之前的普通正文（「我先读一下文件」这类过程
+ * 说明）是失败前的铺垫，不是覆盖信号。也刻意不认 user 消息 —— turn 内不该有，
+ * 真有新 user 消息就是新一轮，错误自然归上一轮。
+ */
+export const resolveSupersededCoworkErrorIds = (
+  messages: readonly CoworkMessage[],
+): ReadonlySet<string> => {
+  const group = messages.filter(isCoworkErrorBearingMessage);
+  if (group.length === 0) return EMPTY_ERROR_ID_SET;
+
+  let lastErrorIndex = -1;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    if (isCoworkErrorBearingMessage(messages[index])) {
+      lastErrorIndex = index;
+      break;
+    }
+  }
+
+  for (let index = lastErrorIndex + 1; index < messages.length; index += 1) {
+    const message = messages[index];
+    if (message.type !== 'assistant' || message.metadata?.isThinking === true) continue;
+    if (isCoworkErrorBearingMessage(message) || !hasText(message.content)) continue;
+    return new Set(group.map(entry => entry.id));
+  }
+  return EMPTY_ERROR_ID_SET;
+};
+
+const buildErrorDetailLine = (message: CoworkMessage): string | null => {
+  const detail = parseCoworkErrorDetail(message.metadata?.errorDetail);
+  if (!detail) return null;
+  const rawLine = detail.providerErrorMessagePreview
+    ?? detail.rawErrorPreview
+    ?? detail.rawErrorMessage
+    ?? '';
+  // 副标题与「技术详情」展开区是同一份内容，一样走中文化 + 品牌名清洗
+  //（模型名、HTTP 码这类标识保留原样）。
+  const parts = [sanitizeCoworkErrorBrandText(detail.model ?? ''), localizeCoworkErrorDetailValue(rawLine)]
+    .filter((part): part is string => hasText(part));
+  if (parts.length === 0) return null;
+  const line = parts.join(' | ');
+  return line.length > DETAIL_LINE_MAX_CHARS ? `${line.slice(0, DETAIL_LINE_MAX_CHARS)}…` : line;
+};
+
+/**
+ * 一条错误消息的技术详情块。
+ */
+interface ErrorDetailBlock {
+  text: string;
+  /**
+   * 该块只是把我们自己的中文文案当成「原始错误」又摊了一遍 —— 消息上没有结构化
+   * detail，原文本身就是写给用户看的那句话（「平台模型信息暂不可用，请刷新后重试。」）。
+   * 它已经在错误条标题上出现过，对排查零增量，同一组里另有块可看时不该再复读。
+   */
+  plainCopy: boolean;
+}
+
+const buildErrorDetailText = (message: CoworkMessage): ErrorDetailBlock | null => {
+  const detail = parseCoworkErrorDetail(message.metadata?.errorDetail);
+  if (detail) {
+    const text = formatCoworkErrorDetailText(detail);
+    if (text.trim()) return { text, plainCopy: false };
+  }
+  // 没有结构化详情就回落到原始错误文本 —— 「模型不允许」这类本地落下的错误消息
+  // 只有一句 error，不兜底的话错误条上的「技术详情」点开是空的。
+  const rawError = typeof message.metadata?.error === 'string' && hasText(message.metadata.error)
+    ? message.metadata.error
+    : message.content;
+  const fallback = formatCoworkRawErrorDetailText(rawError);
+  if (!fallback.trim()) return null;
+  return { text: fallback, plainCopy: looksLikeLocalizedErrorCopy(rawError ?? '') };
+};
+
+/**
+ * 「这一轮挂了」留下的全部错误消息：从倒扫命中的那条起，往前一直收到这一轮的
+ * 起点（最近一条用户消息）为止，中间夹着的工具调用/结果、正常提示都不影响。
+ *
+ * 不能只认「连着挂」的那几条：一次失败常落多条错误，带 errorDetail（模型、HTTP
+ * 状态码、服务端原文）的往往不是最后那条 —— 只取尾部那条的话，错误条就成了
+ * 光有标题、点开技术详情什么都没有的空壳。引擎的失败兜底 assistant 消息同样
+ * 算在里面（`isEngineFailureFallbackMessage`），它和错误消息讲的是一件事，
+ * 由错误条一处讲完，对话流里不再重复。
+ */
+const collectTurnErrorGroup = (
+  messages: CoworkMessage[],
+  startIndex: number,
+  turnStartIndex: number,
+): CoworkMessage[] => {
+  const group: CoworkMessage[] = [];
+  for (let index = startIndex; index > turnStartIndex; index -= 1) {
+    const message = messages[index];
+    if (isCoworkErrorBearingMessage(message)) group.unshift(message);
+  }
+  return group;
+};
+
+/** 一组错误合成一行技术摘要：取最早那条能给出摘要的（早→晚遍历）。 */
+const mergeGroupErrorDetailLine = (group: CoworkMessage[]): string | null => {
+  for (const message of group) {
+    const line = buildErrorDetailLine(message);
+    if (line) return line;
+  }
+  return null;
+};
+
+/**
+ * 一组错误的技术详情全文：逐条格式化后去重拼接。只有尾部那条没有 errorDetail
+ * 而更早那条有时（「模型不允许」+「模型请求失败」两连挂就是这个形状），
+ * 展开技术详情才不会两手空空。
+ *
+ * 纯文案块（`plainCopy`）只在没有别的块可看时才留最后一条：否则技术详情就成了
+ * 同一句话的复读 —— 2026-09-24 用户实证的「原始错误: 模型不可用: nextwork-server/
+ * qwen3.6-flash」后面又跟一条「原始错误: 平台模型信息暂不可用，请刷新后重试。」，
+ * 后者是错误条标题，摊在这里没有任何技术信息。
+ */
+const mergeGroupErrorDetailText = (group: CoworkMessage[]): string | null => {
+  // 「模型不可用」整组走一句话出口：这一块的原文（`model not allowed:
+  // nextwork-server/qwen3.6-flash`）对用户没有任何用处，摊出来只会在「原始错误:
+  // 模型不可用: xxx」和标题之间来回复读。详情就直接给动作建议，和标题、模型
+  // 选择器下面那句红字三处同款（2026-09-24 用户反复要求）。
+  if (
+    group.some(
+      entry => classifyErrorKey(messageErrorText(entry)) === CoworkErrorI18nKey.ModelUnavailable,
+    )
+  ) {
+    return sanitizeCoworkErrorBrandText(i18nService.t(CoworkErrorI18nKey.ModelUnavailable));
+  }
+
+  const blocks: ErrorDetailBlock[] = [];
+  for (const message of group) {
+    const block = buildErrorDetailText(message);
+    if (block && !blocks.some(existing => existing.text === block.text)) blocks.push(block);
+  }
+  const informative = blocks.filter(block => !block.plainCopy);
+  const kept = informative.length > 0 ? informative : blocks.slice(-1);
+  return kept.length > 0 ? kept.map(block => block.text).join('\n\n') : null;
+};
+
+/**
+ * 返回当前应当展示的错误；没有未处理的错误时返回 null。
+ *
+ * 从尾部倒扫，跳过错过的噪声消息后：
+ * - 第一条有内容的消息是错误 → 它就是当前错误（整组都没说出具体原因时除外，
+ *   见 hasNamedCause 那段）；
+ * - 是正常的 user/assistant 回复 → 错误已被后续对话覆盖，不再展示。
+ *
+ * 2026-09-29 起**不再有「靠会话状态兜底」的第三条出口**。原先「整场会话停在
+ * error、尾部挂着一条没人回的用户消息」会给一条 coworkErrorUnknown + 重试，
+ * 用户拍板取消：那种条没有任何错误证据，而项目里「执行中有一部分失败」「引擎结束了
+ * 还有很多内容没执行完毕」这类情形多得是，状态不可能都兜住 —— 原来没有 warning
+ * 组件的时候，引擎返回什么就展示什么，引擎会自己引导用户什么东西失败了。
+ * 原先的 `sessionStatus` 参数已随那个出口一起删掉 —— 它只被那个出口用过。
+ *
+ * `context.sessionId` 只喂给下面那条「未弹条」日志（见 logUnnamedCauseSuppression），
+ * 不参与任何判断：日志里不带上会话 id，下次回收就没法跟用户报的那次对上。
+ */
+/**
+ * 这一轮失败对应的定时任务 jobId，没有则 null（见 ActiveCoworkError.cronJobId）。
+ *
+ * 先看错误消息自己带的 `metadata.cronJobId`（主进程 cron 失败出口写下的，最直接）；
+ * 没有就回落到**这一轮入口那条 user 消息**的 `openclawCronRunSessionKey` ——
+ * 引擎回灌的任务提示词带这个 key（`agent:<agentId>:cron:<jobId>:run:<runId>`），
+ * 它覆盖的是「错误消息不是 cron 出口写的」那些形态（lifecycle 兜底、chat.error
+ * 终态等），靠它才不至于漏掉后半段。
+ */
+const resolveCronJobId = (
+  errorGroup: CoworkMessage[],
+  retrySource: CoworkMessage | null,
+): string | null => {
+  for (const entry of errorGroup) {
+    const jobId = entry.metadata?.cronJobId;
+    if (typeof jobId === 'string' && jobId.trim()) return jobId.trim();
+  }
+
+  const cronSessionKey = retrySource?.metadata?.openclawCronRunSessionKey;
+  if (typeof cronSessionKey === 'string' && cronSessionKey.trim()) {
+    return parseOpenClawCronSessionKey(cronSessionKey.trim())?.scheduledTaskId ?? null;
+  }
+
+  return null;
+};
+
+export const resolveActiveCoworkError = (
+  messages?: CoworkMessage[] | null,
+  context?: { sessionId?: string },
+): ActiveCoworkError | null => {
+  if (!messages?.length) return null;
+
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (isStreamNoise(message)) continue;
+
+    if (!isCoworkErrorBearingMessage(message)) {
+      // 2026-09-29 用户拍板：这里**不再兜底弹条**。
+      //
+      // 原先的写法是「整场会话停在 error、尾部挂着一条没人回的用户消息」就给一条
+      // coworkErrorUnknown + 重试按钮 —— 那是纯粹靠 session 状态硬造出来的报错：
+      // 没有错误消息、没有 errorDetail、也没有任何指向模型/额度/认证的证据。
+      // 用户原话：「执行过程中我们有一部分失败的，引擎结束还有很多内容没执行完毕的，
+      // 咱状态不可能都兜住。原来没有 warning 组件的时候，返回什么就展示什么，
+      // 引擎会自己引导用户什么东西失败了。」
+      //
+      // 所以尾部只要是正常消息（user 或 assistant），一律不展示 —— 该告诉用户
+      // 什么，由引擎写进对话流的内容负责。`sessionStatus` 参数保留只为调用方签名
+      // 不变，不再参与判断。
+      return null;
+    }
+
+    const retrySourceIndex = findRetrySourceIndex(messages, index);
+    const retrySource = retrySourceIndex >= 0 ? messages[retrySourceIndex] : null;
+    const errorGroup = collectTurnErrorGroup(messages, index, retrySourceIndex);
+    // 这一轮是不是定时任务跑出来的 —— 是的话标题与「说不说得清原因」都先走
+    // 定时任务那张专属表，跟详情页说同一句话（2026-10-10 用户拍板方向）。
+    const scheduledTaskTurn = isScheduledTaskTurnStart(retrySource);
+    // 2026-09-29 用户拍板：整组错误都没给出具体原因时**不弹错误条**。
+    // 引擎认不出问题时会回落成 GENERIC（"LLM request failed."），metadata 里的
+    // failoverReason / httpCode / provider 一并全空 —— 这种错误条对用户是纯噪音：
+    // 标题只能复读「模型请求失败」，技术详情里还是同一行 GENERIC，还要搭一个
+    // 点下去就得把整个任务重跑一遍的重试按钮。既然能说清原因的信息只有引擎手里
+    // 才有，就把这一轮原样交回对话流（引擎自己的兜底结果照常显示），不在上面
+    // 再压一层说不清所以然的报错。
+    // 有具体原因的一律照旧弹：限流 / 超时 / 网络 / 欠费 / 模型 / 认证 / 内容审核…
+    // 用 `some` 而不是 `every` —— 组里只要有一条说得出原因，错误条就该出面，
+    // 标题与动作本来就会优先取那条最具体的（见 resolveTitleSourceMessage）。
+    if (!errorGroup.some(entry => hasNamedCause(entry, scheduledTaskTurn))) {
+      // 不弹，但要留痕：界面上一点痕迹都没有的错误，只能靠日志回收。见
+      // logUnnamedCauseSuppression 里的说明（用户 2026-09-29 要求）。
+      logUnnamedCauseSuppression(context?.sessionId, errorGroup);
+      return null;
+    }
+    // 动作先算出来：它既喂给错误条（按钮换成该做的事），也决定技术详情末尾要不要
+    // 补那句「这类问题已经反复出现」。
+    const action = resolveErrorAction(errorGroup);
+    return {
+      messageId: message.id,
+      title: resolveErrorTitle(errorGroup, scheduledTaskTurn),
+      detailLine: mergeGroupErrorDetailLine(errorGroup),
+      detailText: withRepeatHint(mergeGroupErrorDetailText(errorGroup), messages, action),
+      suppressedMessageIds: errorGroup.map(grouped => grouped.id),
+      action,
+      outputLimitStopped: errorGroup.some(isOutputLimitStopMessage),
+      outputLimitNoSpace: errorGroup.some(isOutputLimitNoSpaceMessage),
+      contextOverflow: errorGroup.some(isContextOverflowMessage),
+      retryPrompt: retrySource && hasText(retrySource.content) ? retrySource.content : null,
+      retryPayload: {
+        skillIds: retrySource?.metadata?.skillIds,
+        kitIds: retrySource?.metadata?.kitIds,
+        imageAttachments: retrySource?.metadata?.imageAttachments,
+        selectedTextSnippets: retrySource?.metadata?.selectedTextSnippets,
+        browserAnnotations: retrySource?.metadata?.browserAnnotations,
+      },
+      cronJobId: resolveCronJobId(errorGroup, retrySource),
+    };
+  }
+
+  return null;
+};

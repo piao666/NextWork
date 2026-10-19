@@ -1,0 +1,2020 @@
+import { ArrowPathIcon, ExclamationTriangleIcon } from '@heroicons/react/24/outline';
+import type { CoworkBrowserAnnotationMessageBatch } from '@shared/cowork/browserAnnotations';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useDispatch, useSelector } from 'react-redux';
+
+import { buildGoalSettingMessageMetadata } from '../../../common/goalCommandDisplay';
+import { buildSessionTitleFromInput } from '../../../common/sessionTitle';
+import { DIRECT_REPLAY_PROMPT_MARKER } from '../../../shared/cowork/constants';
+import {
+  buildCoworkImageAttachmentPreviews,
+  getCoworkImageAttachmentDiagnostics,
+} from '../../../shared/cowork/imageAttachments';
+import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
+import type { CoworkSkillPlacement } from '../../../shared/cowork/skillPlacement';
+import { SkinAssetSlot } from '../../../shared/skin/constants';
+import startupCreditEntryGiftUrl from '../../assets/startup-credit-entry-gift.svg';
+import { useSkinAsset } from '../../providers/SkinProvider';
+import { agentService } from '../../services/agent';
+import { coworkService } from '../../services/cowork';
+import {
+  buildCoworkCapabilitySelection,
+  resolveCoworkRuntimeSkillFilter,
+  shouldAllowAutomaticSkillRouting,
+} from '../../services/coworkCapabilitySelection';
+import { i18nService } from '../../services/i18n';
+import {
+  HOME_CONTEXT_KEY,
+  isManualModelSelectionForSession,
+  migrateSessionModelMode,
+  readSessionManualModel,
+  readSessionModelMode,
+} from '../../services/modelModePreference';
+import { quickActionService } from '../../services/quickAction';
+import { skillService } from '../../services/skill';
+import { RootState, store } from '../../store';
+import {
+  selectCoworkConfig,
+  selectCurrentSession,
+  selectIsStreaming,
+  selectSessionNavigationTargetId,
+} from '../../store/selectors/coworkSelectors';
+import { addMessage, deleteSession as deleteSessionAction, setCurrentSession, setDraftCollaborationMode, setDraftKitIds, setDraftSkillIds, setStreaming, updateMessageContent, updateSessionGoal, updateSessionStatus } from '../../store/slices/coworkSlice';
+import { clearActiveKits } from '../../store/slices/kitSlice';
+import type { Model } from '../../store/slices/modelSlice';
+import { clearSelection,selectAction, setActions } from '../../store/slices/quickActionSlice';
+import { normalizePersistedSkillKey, setActiveSkillIds, setSkills } from '../../store/slices/skillSlice';
+import {
+  CoworkCollaborationMode,
+  type CoworkCollaborationMode as CoworkCollaborationModeType,
+  type CoworkImageAttachment,
+  type CoworkSession,
+  type OpenClawEngineStatus,
+} from '../../types/cowork';
+import type { MediaAttachmentRef } from '../../types/mediaGeneration';
+import { isAgentImageAvatar } from '../../utils/agentAvatar';
+import { getAgentDisplayName } from '../../utils/agentDisplay';
+import { applyOptimisticGoalCommand } from '../../utils/goalCommand';
+import { toOpenClawModelRef } from '../../utils/openclawModelRef';
+import AgentAvatarIcon from '../agent/AgentAvatarIcon';
+import RecoverableAgentImageAvatar from '../agent/RecoverableAgentImageAvatar';
+import CreditsResetCampaignFloat from '../CreditsResetCampaignFloat';
+import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
+import SidebarToggleIcon from '../icons/SidebarToggleIcon';
+import { ModelAccessPromptKind, ModelAccessPromptModal } from '../ModelSelector';
+import { PromptPanel, QuickActionBar } from '../quick-actions';
+import type { SettingsOpenOptions } from '../Settings';
+import SkinAmbientEffects from '../skin/SkinAmbientEffects';
+import SkinBackdrop, { SkinBackdropVariant } from '../skin/SkinBackdrop';
+import {
+  openStartupCreditCampaign,
+  useStartupCreditCampaignEntry,
+} from '../startupCreditCampaignBridge';
+import {
+  isModelRefResolvable,
+  useAgentSelectedModel,
+} from './agentModelSelection';
+import { CoworkUiEvent } from './constants';
+import CoworkPromptInput, { type CoworkPromptInputRef } from './CoworkPromptInput';
+import CoworkSessionDetail from './CoworkSessionDetail';
+import { createDirectTypewriter } from './directTypewriter';
+import EnginePreparingPanel from './EnginePreparingPanel';
+import { reportPromptTemplateAction } from './promptAnalytics';
+import { buildCoworkSystemPrompt } from './skillSystemPrompt';
+import { useHomePromptLayout } from './useHomePromptLayout';
+
+/**
+ * 过滤掉指向已下架模型的陈旧引用：可用则原样返回，失效则返回空串。
+ * 上游下架模型后，会话/agent 里残留的旧引用会让主进程前置校验把整轮拒成
+ * "平台模型信息暂不可用"，用户重试多少次都无效（0921 实测），所以发送前统一
+ * 在这里过滤，交给主进程回落到 agent 默认模型。
+ */
+function resolveUsableModelRef(
+  modelRef: string,
+  availableModels: Model[],
+): string {
+  const trimmed = modelRef?.trim() ?? '';
+  if (!trimmed) return '';
+  return isModelRefResolvable(trimmed, availableModels) ? trimmed : '';
+}
+
+const BRAND_SKILLS_CONFIG = [
+  { id: 'frontend-design', legacyIds: [] as string[] },
+  { id: '88char-search', legacyIds: ['enterprise-research-88'] },
+];
+
+export const getMissingBrandSkillIds = (
+  installedSkillKeys: readonly string[],
+  downloadingSkillIds: ReadonlySet<string> = new Set(),
+): string[] => {
+  const canonicalInstalledKeys = new Set(installedSkillKeys.map(normalizePersistedSkillKey));
+  return BRAND_SKILLS_CONFIG
+    .filter(skillConfig => {
+      const canonicalId = normalizePersistedSkillKey(skillConfig.id);
+      const isInstalled = canonicalInstalledKeys.has(canonicalId);
+      const isLegacyInstalled = skillConfig.legacyIds.some(legacyId =>
+        canonicalInstalledKeys.has(normalizePersistedSkillKey(legacyId))
+      );
+      return !isInstalled && !isLegacyInstalled && !downloadingSkillIds.has(skillConfig.id);
+    })
+    .map(skillConfig => skillConfig.id);
+};
+
+/**
+ * 直连 → 引擎交接的最长等待。引擎冷启动实测 20-25s，留一倍余量；超时后
+ * 把等待指示器关掉并提示引擎未就绪，避免用户对着一个永远转的圆点干等。
+ */
+const DIRECT_HANDOFF_TIMEOUT_MS = 60_000;
+
+/**
+ * 引擎就绪后等待面板的补满留驻时长：够进度条从当前值走到 100% 让人看见"走完了"，
+ * 又不至于拖住进入对话的观感。
+ */
+const ENGINE_PREPARING_HOLD_MS = 600;
+
+const logCoworkViewModel = (message: string): void => {
+  console.debug(`[CoworkView] ${message}`);
+  window.electron?.log?.fromRenderer?.('debug', 'CoworkView', message);
+};
+
+/**
+ * 会话归属的 agent 必须是真实存在的数字员工。数字员工被删掉之后，renderer 的记忆里
+ * 可能还留着它的 id，用它建出来的会话引擎打不通模型 —— 2026-09-21 线上那句
+ * `Session patch failed unexpectedly. Retry the request.` 就是这么来的
+ * （真实异常：published model catalog owner did not identify one configured agent）。
+ * 查不到就回落 main；knownAgentIds 为空时不判定 —— 那是列表还没加载出来的中间态。
+ */
+const getSessionAgentId = (
+  agentId: string | null | undefined,
+  knownAgentIds?: ReadonlySet<string>,
+): string => {
+  const trimmed = agentId?.trim();
+  if (!trimmed || trimmed === 'main') return 'main';
+  if (!knownAgentIds || knownAgentIds.size === 0) return trimmed;
+  return knownAgentIds.has(trimmed) ? trimmed : 'main';
+};
+
+export interface CoworkViewProps {
+  onRequestAppSettings?: (options?: SettingsOpenOptions) => void;
+  onRequireLogin?: () => void;
+  onShowSkills?: () => void;
+  onShowKits?: () => void;
+  isLoginRequired?: boolean;
+  isSidebarCollapsed?: boolean;
+  onToggleSidebar?: () => void;
+  onNewChat?: () => void;
+  updateBadge?: React.ReactNode;
+  /** 顶部栏右侧的 Harness 胶囊徽标（主页同排展示） */
+}
+
+const CoworkView: React.FC<CoworkViewProps> = ({
+  onRequestAppSettings,
+  onRequireLogin,
+  onShowSkills,
+  onShowKits,
+  isLoginRequired = false,
+  isSidebarCollapsed,
+  onToggleSidebar,
+  onNewChat,
+  updateBadge,
+}) => {
+  const dispatch = useDispatch();
+    const isWindows = window.electron?.platform === 'win32';
+  const [openClawStatus, setOpenClawStatus] = useState<OpenClawEngineStatus | null>(null);
+  const [isRestartingGateway, setIsRestartingGateway] = useState(false);
+  // Shown when a session start is blocked because no usable model config exists;
+  // guides the user to plan models instead of pushing them into custom-model settings.
+  const [modelAccessPrompt, setModelAccessPrompt] = useState<ModelAccessPromptKind | null>(null);
+  // Track if we're starting/continuing a session to prevent duplicate submissions
+  const isStartingRef = useRef(false);
+  const isContinuingRef = useRef(false);
+  // Track pending start request so stop can cancel delayed startup.
+  const pendingStartRef = useRef<{
+    requestId: number;
+    cancelled: boolean;
+    cancellationAction: 'stop' | 'delete' | null;
+  } | null>(null);
+  const startRequestIdRef = useRef(0);
+  // Active direct-channel stream (engine not ready yet). Holds the temp
+  // session id, the rendered assistant message id and the event cleanup so a
+  // finalize (done/error/user-stop/unmount) always releases the channel once.
+  const directActiveRef = useRef<{
+    sessionId: string;
+    msgId: string;
+    cleanup: () => void;
+    processed: boolean;
+  } | null>(null);
+  // Completed direct exchange waiting to be promoted into a real engine
+  // session on the next message (engine is ready by then).
+  const directPendingRef = useRef<{
+    tempSessionId: string;
+    title: string;
+    cwd: string;
+    agentId: string;
+    systemPrompt: string;
+    text: Array<{ role: 'user' | 'assistant'; content: string }>;
+    // Complexity classification from the direct-channel classifier (Step 1
+    // signal-only); per-session by construction — it lives inside this ref
+    // entry, never a module global.
+    classification?: { category: string; complexity: string } | null;
+  } | null>(null);
+  // Ref for CoworkPromptInput
+  const promptInputRef = useRef<CoworkPromptInputRef>(null);
+  const homePromptLayoutRef = useHomePromptLayout();
+  const [brandSkillsDownloading, setBrandSkillsDownloading] = useState<Set<string>>(new Set());
+  const autoDownloadInitialized = useRef(false);
+
+  const currentSession = useSelector(selectCurrentSession);
+  const sessionNavigationTargetId = useSelector(selectSessionNavigationTargetId);
+  const isStreaming = useSelector(selectIsStreaming);
+  const isLoggedIn = useSelector((state: RootState) => state.auth.isLoggedIn);
+  const currentSessionIdRef = useRef<string | null>(currentSession?.id ?? null);
+  const config = useSelector(selectCoworkConfig);
+
+  const activeSkillIds = useSelector((state: RootState) => state.skill.activeSkillIds);
+  const skills = useSelector((state: RootState) => state.skill.skills);
+  const activeKitIds = useSelector((state: RootState) => state.kit.activeKitIds);
+  const installedKits = useSelector((state: RootState) => state.kit.installedKits);
+  const marketplaceKits = useSelector((state: RootState) => state.kit.marketplaceKits);
+  const quickActions = useSelector((state: RootState) => state.quickAction.actions);
+  const selectedActionId = useSelector((state: RootState) => state.quickAction.selectedActionId);
+  const currentAgentId = useSelector((state: RootState) => state.agent.currentAgentId);
+  const [homePickedFolder, setHomePickedFolder] = useState<string | null>(null);
+  useEffect(() => {
+    // 切 agent 时清空首页"本次选中"态：清掉后展示的是该 agent 自己的默认目录
+    // （选过一次就已写回 agent，见下面的 onWorkingDirectoryChange），
+    // 不会把上一个 agent 的临时选择带过来。
+    setHomePickedFolder(null);
+  }, [currentAgentId]);
+  const startupCreditEntry = useStartupCreditCampaignEntry();
+  const agents = useSelector((state: RootState) => state.agent.agents);
+  const availableModels = useSelector((state: RootState) => state.model.availableModels);
+  // 交给 getSessionAgentId 做归属校验：列表里的 agent 才算存在。
+  const knownAgentIds = useMemo(() => new Set(agents.map((agent) => agent.id)), [agents]);
+  const currentAgent = agents.find((agent) => agent.id === currentAgentId);
+  const shouldPresentConversation = Boolean(currentSession || sessionNavigationTargetId);
+  // 首页工作目录：优先带出当前 agent 配的默认文件夹(workingDirectory)，
+  // 空时统一用全局默认目录(cowork_config.workingDirectory)兜底（数字员工同样兜底到默认 projects 目录）。
+  // 本次选中由 homePickedFolder 即时覆盖，切 agent 时清空；而首页选中的目录会同时写回
+  // agent 的 workingDirectory（见 onWorkingDirectoryChange），所以"本次选中"被清掉后
+  // 回显的仍是用户上次选过的那一个，不会退回到更早的旧目录。
+  const currentAgentWorkingDirectory = currentAgent?.workingDirectory?.trim() || config.workingDirectory || '';
+  const effectiveHomeWorkingDirectory = (homePickedFolder ?? currentAgentWorkingDirectory) || '';
+  const currentAgentSelectedModel = useAgentSelectedModel(currentAgentId, currentAgent?.model ?? '');
+  const homeEmblemUrl = useSkinAsset(SkinAssetSlot.HomeEmblem);
+  const [failedHomeEmblemUrl, setFailedHomeEmblemUrl] = useState<string | null>(null);
+  const shouldUseHomeEmblem = currentAgentId === 'main'
+    && Boolean(homeEmblemUrl && failedHomeEmblemUrl !== homeEmblemUrl);
+  const homeDraftCollaborationMode = useSelector((state: RootState) => (
+    state.cowork.draftCollaborationModes.__home__ || CoworkCollaborationMode.Default
+  ));
+  const mediaSelection = useSelector((state: RootState) => {
+    const key = currentSession?.id || '__home__';
+    return state.cowork.mediaSelection[key];
+  });
+
+  const buildCapabilitySelection = useCallback((skillIds: string[], kitIds: string[]) => {
+    return buildCoworkCapabilitySelection(
+      skillIds,
+      kitIds,
+      skills,
+      installedKits,
+      marketplaceKits,
+    );
+  }, [installedKits, marketplaceKits, skills]);
+
+  const resolveEngineStatusText = (status: OpenClawEngineStatus): string => {
+    switch (status.phase) {
+      case 'not_installed':
+        return i18nService.t('coworkOpenClawNotInstalledNotice');
+      case 'installing':
+        return i18nService.t('coworkOpenClawInstalling');
+      case 'ready':
+        return i18nService.t('coworkOpenClawReadyNotice');
+      case 'starting':
+        return i18nService.t('coworkOpenClawStarting');
+      case 'error':
+        return i18nService.t('coworkOpenClawError');
+      case 'running':
+      default:
+        return i18nService.t('coworkOpenClawRunning');
+    }
+  };
+
+  const isOpenClawReadyForSession = (status: OpenClawEngineStatus | null): boolean => {
+    if (!status) return false;
+    return status.phase === 'running' || status.phase === 'ready';
+  };
+
+  const handleRestartGateway = async () => {
+    if (isRestartingGateway) return;
+    setIsRestartingGateway(true);
+    try {
+      await coworkService.restartOpenClawGateway();
+    } catch (error) {
+      console.error('[CoworkView] Failed to restart gateway:', error);
+    } finally {
+      setIsRestartingGateway(false);
+    }
+  };
+
+  const autoDownloadBrandSkills = useCallback(async () => {
+    if (autoDownloadInitialized.current) {
+      return;
+    }
+    autoDownloadInitialized.current = true;
+
+    try {
+      const installedSkills = await window.electron.skills.list();
+      const missingBrandSkillIds = new Set(getMissingBrandSkillIds(
+        installedSkills.success && installedSkills.skills
+          ? installedSkills.skills.map(skill => skill.skillKey)
+          : [],
+        brandSkillsDownloading,
+      ));
+      const skillsToDownload = BRAND_SKILLS_CONFIG.filter(skillConfig => (
+        missingBrandSkillIds.has(skillConfig.id)
+      ));
+
+      if (skillsToDownload.length === 0) {
+        return;
+      }
+
+      const { skills: marketSkills } = await skillService.fetchMarketplaceSkills();
+      const uniqueMarketSkills = new Map<string, any>();
+      for (const skill of marketSkills) {
+        if (!uniqueMarketSkills.has(skill.id)) {
+          uniqueMarketSkills.set(skill.id, skill);
+        }
+      }
+
+      for (const skillConfig of skillsToDownload) {
+        const marketSkill = uniqueMarketSkills.get(skillConfig.id);
+        if (!marketSkill?.url) {
+          console.warn('[CoworkView] Brand skill not found in marketplace:', skillConfig.id);
+          continue;
+        }
+
+        setBrandSkillsDownloading(prev => new Set(prev).add(skillConfig.id));
+        skillService.downloadSkill(marketSkill.url)
+          .then(async (downloadResult) => {
+            if (downloadResult.success) {
+              if (downloadResult.pendingInstallId) {
+                await skillService.confirmInstall(downloadResult.pendingInstallId, 'install');
+              }
+            } else {
+              console.error('[CoworkView] Brand skill download failed:', skillConfig.id, downloadResult.error);
+            }
+          })
+          .catch((error) => {
+            console.error('[CoworkView] Brand skill download errored:', skillConfig.id, error);
+          })
+          .finally(() => {
+            setBrandSkillsDownloading(prev => {
+              const next = new Set(prev);
+              next.delete(skillConfig.id);
+              return next;
+            });
+          });
+      }
+    } catch (error) {
+      console.error('[CoworkView] Auto-download brand skills failed:', error);
+    }
+  }, [brandSkillsDownloading]);
+
+  useEffect(() => {
+    const init = async () => {
+      await coworkService.init();
+      // 这一次引擎状态读取原先直接 await、没有上限：主进程若一直不回，后面的品牌技能
+      // 自动下载就永远排不上（旧版本还会连带把整个视图钉在"加载中"）。上面的
+      // onOpenClawEngineStatus 订阅已经挂着，晚到的状态照样刷新，所以这里给一个上限，
+      // 超时就当没读到，静默跳过。
+      let engineStatusTimer: number | undefined;
+      const initialEngineStatus = await Promise.race([
+        coworkService.getOpenClawEngineStatus(),
+        new Promise<null>((resolve) => {
+          engineStatusTimer = window.setTimeout(() => resolve(null), 3_000);
+        }),
+      ]);
+      if (engineStatusTimer !== undefined) {
+        window.clearTimeout(engineStatusTimer);
+      }
+      if (initialEngineStatus) {
+        setOpenClawStatus(initialEngineStatus);
+      }
+      // Load quick actions with localization
+      try {
+        quickActionService.initialize();
+        const actions = await quickActionService.getLocalizedActions();
+        dispatch(setActions(actions));
+      } catch (error) {
+        console.error('[CoworkView] initialization failed:', error);
+        try {
+          window.electron?.log?.fromRenderer?.(
+            'error',
+            'CoworkView',
+            `initialization failed: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        } catch {
+          // Diagnostic logging must not keep the view in a loading state.
+        }
+      } finally {
+        // Individual service stages are best-effort and can recover via
+        // their event listeners; nothing here gates rendering (the view is
+        // interactive from the first frame — see the note above `return`).
+        // Startup telemetry: conversation view is fully interactive. This
+        // marks the point where the user can type & send while the engine
+        // (phase=starting) continues warming up in the background.
+        const phase = coworkService.getOpenClawEngineStatusSnapshot()?.phase ?? 'unknown';
+        window.electron?.log?.fromRenderer?.(
+          'info',
+          'CoworkView',
+          `cowork view data ready; engine phase=${phase} (engine startup runs in parallel, must not gate this view)`,
+        );
+      }
+      // Intentionally no API-config check here: mounting this view (e.g. when
+      // switching sidebar tabs) must never pop up the custom-model settings
+      // page. Missing config is surfaced at send time instead.
+      void autoDownloadBrandSkills();
+    };
+    init();
+
+    const unsubscribeOpenClawStatus = coworkService.onOpenClawEngineStatus((status) => {
+      setOpenClawStatus(status);
+    });
+
+    // Subscribe to language changes to reload quick actions
+    const unsubscribe = quickActionService.subscribe(async () => {
+      try {
+        const actions = await quickActionService.getLocalizedActions();
+        dispatch(setActions(actions));
+      } catch (error) {
+        console.error('Failed to reload quick actions:', error);
+      }
+    });
+
+    return () => {
+      unsubscribe();
+      unsubscribeOpenClawStatus();
+      const direct = directActiveRef.current;
+      if (direct && !direct.processed) {
+        direct.processed = true;
+        direct.cleanup();
+        void window.electron.cowork?.direct?.stop?.({ sessionId: direct.sessionId });
+        directActiveRef.current = null;
+      }
+    };
+  }, [autoDownloadBrandSkills, dispatch]);
+
+  const directEligibleForSend = (p: {
+    imageAttachments?: CoworkImageAttachment[];
+    mediaReferences?: MediaAttachmentRef[];
+    selectedTextSnippets?: CoworkSelectedTextSnippet[];
+    browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
+    directSkillCount: number;
+    runtimeSkillCount: number;
+    kitCount: number;
+  }): boolean => {
+    // 首次直连总开关（0915 领导评审）：引擎启动窗口期不再走模型直连。
+    // 这条通道没有工具/技能/工作目录能力，任务程度判定又用的是业务模型而不是
+    // 意图分类器，效果与引擎路径不一致 —— 领导要求第一次加载跟新建对话一样：
+    // 排进引擎的队，慢就慢。走这条路径时消息会挂在 ensureOpenClawRunningForCowork
+    // 上等引擎启动完成，期间界面显示"环境准备中"。默认关闭，对照实验见 preload。
+    if (window.electron?.cowork?.directTier1Enabled !== true) return false;
+    const hasRichPayload = Boolean(
+      (p.imageAttachments && p.imageAttachments.length > 0)
+      || (p.mediaReferences && p.mediaReferences.length > 0)
+      || (p.selectedTextSnippets && p.selectedTextSnippets.length > 0)
+      || (p.browserAnnotations && p.browserAnnotations.length > 0)
+      || p.directSkillCount > 0
+      || p.runtimeSkillCount > 0
+      || p.kitCount > 0
+      // Agent-configured skills (数字员工/预置员工 with a fixed skill set)
+      // require the engine's native skill loading — the direct channel has
+      // no skill orchestration, so such agents must never fall to it
+      // (0914 领导评审#6: fixed-flow context injection goes through the engine).
+      || (currentAgent?.skillIds?.length ?? 0) > 0,
+    );
+    if (hasRichPayload) return false;
+    const phase = coworkService.getOpenClawEngineStatusSnapshot()?.phase ?? 'unknown';
+    if (phase === 'running' || phase === 'ready') return false;
+    return phase !== 'error';
+  };
+
+  const buildDirectReplayPrompt = (
+    pending: NonNullable<typeof directPendingRef.current>,
+    newPrompt: string,
+  ): string => {
+    const rows = pending.text.map(m => `${m.role === 'user' ? '用户' : '助手'}：${m.content}`).join('\n');
+    return rows.trim()
+      ? `${newPrompt}\n\n${DIRECT_REPLAY_PROMPT_MARKER}\n${rows}`
+      : newPrompt;
+  };
+
+  /**
+   * 用户当前是不是「手选模型」模式。直连通道每次都把它带给主进程：手选态的模型
+   * 不许被档位分类升档换掉（2026-09-22 用户要求：没选 auto 就不要切换路由）。
+   *
+   * 按**会话**判定（services/modelModePreference.ts）：老实现读 app 级单键，
+   * 2026-09-24 用户实测「新建任务里选 Auto，以前的对话也变成了 Auto」——同一枚
+   * 键既管显示又管透传，拨一次就影响所有对话。
+   *
+   * ⚠️ 会话的 override 必须由**调用点**把它手里那个会话对象显式传进来，别在这里
+   * 读组件的 currentSession：新建会话那条路是 `dispatch(setCurrentSession(tempSession))`
+   * 之后**立刻**发直连轮的，闭包里捕获的还是上一次渲染的 currentSession（首页时是
+   * null）—— 那样 override 恒为"未知"，判定又回落 app 级预设，"新建对话一律 auto"
+   * 在直连轮上正好漏掉。两个调用点传的都是各自那条会话对象（tempSession /
+   * currentSession），它们的 modelOverride 才是准确值。
+   */
+  const resolveManualModelSelection = (sessionId: string, sessionModelOverride?: string): boolean =>
+    isManualModelSelectionForSession(sessionId, sessionModelOverride);
+
+  /**
+   * Tier-1 send: engine still booting and this is plain text, so stream the
+   * model through the token proxy instead of queueing behind the engine boot.
+   * Lands the reply in the temp session; a completed exchange is remembered in
+   * directPendingRef and promoted into a real engine session on the next send.
+   * Returns false when the direct channel is busy (caller falls back to the
+   * engine-queued path).
+   */
+  const runDirectStart = async (
+    tempSession: CoworkSession,
+    opts: { prompt: string; systemPrompt?: string; modelOverride?: string; agentId?: string },
+  ): Promise<boolean> => {
+    const existing = directActiveRef.current;
+    if (existing && !existing.processed) return false;
+    const sessionId = tempSession.id;
+    const msgId = `direct-${Date.now()}`;
+    const startedAtMs = Date.now();
+    let acc = '';
+    let accThinking = '';
+    let sawContent = false;
+    let firstChunkMs: number | null = null;
+    let finalized = false;
+    let completionPending = false;
+    // 直连的 SSE 到达粒度很粗（首轮常常整段一起到），直接 dispatch 会让用户看到
+    // "一下子就蹦出来一整个"。这里只平滑 content 的显示节奏，思考块（reasoning）
+    // 仍即时渲染 —— 长思考被拖成打字机会很难受。
+    const typewriter = createDirectTypewriter((visible) => {
+      dispatch(updateMessageContent({
+        sessionId,
+        messageId: msgId,
+        content: visible,
+        metadata: { isThinking: false, isStreaming: true, isDirect: true },
+      }));
+      if (completionPending && visible === acc) {
+        finalize();
+      }
+    });
+
+    const noteFirstToken = () => {
+      if (firstChunkMs !== null) return;
+      firstChunkMs = Date.now() - startedAtMs;
+      console.log(`[CoworkDirect][firstResponse] first visible token at +${firstChunkMs}ms session=${sessionId} (${sawContent ? 'content' : 'reasoning'})`);
+    };
+
+    const cleanup = () => {
+      unsubChunk();
+      unsubState();
+      unsubHandoff();
+      typewriter.stop();
+    };
+    const finalize = (error?: string) => {
+      if (finalized) return;
+      finalized = true;
+      cleanup();
+      // 正常完成会等打字机自然追平；错误和外部清理仍需立即停止定时器。
+      typewriter.flush();
+      typewriter.stop();
+      dispatch(setStreaming(false));
+      if (directActiveRef.current?.sessionId === sessionId) {
+        directActiveRef.current.processed = true;
+        directActiveRef.current = null;
+      }
+      if (error) {
+        dispatch(updateMessageContent({
+          sessionId,
+          messageId: msgId,
+          content: acc || accThinking || error,
+          metadata: { error, isError: true, isThinking: false, isStreaming: false },
+        }));
+        dispatch(updateSessionStatus({ sessionId, status: 'error' }));
+        console.error(`[CoworkDirect] turn failed session=${sessionId} error=${error}`);
+        return;
+      }
+      dispatch(updateMessageContent({
+        sessionId,
+        messageId: msgId,
+        content: acc,
+        metadata: { isThinking: false, isStreaming: false, isDirect: true },
+      }));
+      dispatch(updateSessionStatus({ sessionId, status: 'completed' }));
+      const pending = directPendingRef.current;
+      if (pending && pending.tempSessionId === sessionId) {
+        pending.text.push({ role: 'assistant' as const, content: acc });
+      }
+      // 已落库的直连会话（非 temp- 前缀）要把这一轮回复也写进去，否则用户重启
+      // 后点开会话是空的。temp- 会话没有库记录，跳过。
+      if (!sessionId.startsWith('temp-') && acc.trim()) {
+        void coworkService.appendDirectReply(sessionId, acc);
+      }
+    };
+
+    const unsubChunk = window.electron.cowork.direct.onStreamChunk(({ sessionId: sid, delta, reasoning, done, error }) => {
+      if (sid !== sessionId || finalized) return;
+      if (typeof reasoning === 'string' && reasoning.length > 0 && !sawContent) {
+        // Model thinking phase: render as a thinking block so the typewriter
+        // starts immediately instead of a silent wait.
+        accThinking += reasoning;
+        noteFirstToken();
+        dispatch(updateMessageContent({
+          sessionId,
+          messageId: msgId,
+          content: accThinking,
+          metadata: { isThinking: true, isStreaming: true, isDirect: true },
+        }));
+      }
+      if (typeof delta === 'string' && delta.length > 0) {
+        if (!sawContent) {
+          sawContent = true;
+          noteFirstToken();
+        }
+        acc += delta;
+        // 交给打字机放出：到达粒度由上游决定，显示节奏由这里兜住。
+        typewriter.push(acc);
+      }
+      if (done) {
+        if (error) {
+          finalize(error);
+        } else {
+          completionPending = true;
+          if (typewriter.getVisibleText() === acc) {
+            finalize();
+          }
+        }
+      }
+    });
+    const unsubState = window.electron.cowork.direct.onStreamState(({ sessionId: sid }) => {
+      if (sid === sessionId) console.debug('[CoworkDirect] state change', sid);
+    });
+    const unsubHandoff = window.electron.cowork.direct.onHandoffReady(({ sessionId: sid }) => {
+      if (sid === sessionId) {
+        console.log('[CoworkDirect] engine became ready mid-stream; direct turn finishes, engine takes over next message', sid);
+      }
+    });
+
+    directActiveRef.current = { sessionId, msgId, cleanup, processed: false };
+    const priorPending = directPendingRef.current;
+    const isDirectContinue = Boolean(priorPending && priorPending.tempSessionId === sessionId);
+    // Full prior exchange BEFORE this turn — the direct model turn needs it
+    // for context (a bare "北京" answering the assistant's "which city?"
+    // question is meaningless without the question).
+    const conversationHistory = isDirectContinue
+      ? priorPending!.text.map(m => ({ role: m.role, content: m.content }))
+      : [];
+    if (priorPending && priorPending.tempSessionId === sessionId) {
+      // Continuing an in-progress direct conversation: reuse the transcript so
+      // the future engine promotion replays the whole exchange.
+      priorPending.text.push({ role: 'user', content: opts.prompt });
+    } else {
+      if (priorPending) {
+        console.log(`[CoworkDirect] dropping pending handoff for ${priorPending.tempSessionId}; new direct session ${sessionId}`);
+      }
+      directPendingRef.current = {
+        tempSessionId: sessionId,
+        title: tempSession.title,
+        cwd: tempSession.cwd || effectiveHomeWorkingDirectory,
+        agentId: opts.agentId || getSessionAgentId(currentAgentId, knownAgentIds),
+        systemPrompt: opts.systemPrompt || '',
+        text: [{ role: 'user', content: opts.prompt }],
+      };
+    }
+
+    // The first turn's user bubble already lives in the temp session's
+    // optimistic messages; CONTINUE turns had none — 2026-09-14 the user's
+    // "北京" reply vanished entirely (eaten) while the assistant answered
+    // around it. Echo every continue turn as a real user bubble.
+    if (isDirectContinue) {
+      dispatch(addMessage({
+        sessionId,
+        message: {
+          id: `direct-user-${Date.now()}`,
+          type: 'user',
+          content: opts.prompt,
+          timestamp: Date.now(),
+        },
+      }));
+    }
+
+    dispatch(addMessage({
+      sessionId,
+      message: {
+        id: msgId,
+        type: 'assistant',
+        content: '',
+        timestamp: Date.now(),
+        metadata: { isDirect: true },
+      },
+    }));
+    dispatch(setStreaming(true));
+
+    console.log(`[CoworkDirect][firstResponse] direct send at +${startedAtMs}ms session=${sessionId}`);
+    // Hand the classifier the last couple of user-side questions from this
+    // pending direct transcript (assistant replies stripped — classifier
+    // guidance from the routing research: they add noise, not signal).
+    const historyUserMessages = (directPendingRef.current?.text ?? [])
+      .filter((m) => m.role === 'user')
+      .map((m) => m.content)
+      .slice(-2);
+    const result = await window.electron.cowork.direct.start({
+      sessionId,
+      prompt: opts.prompt,
+      systemPrompt: opts.systemPrompt || undefined,
+      modelOverride: opts.modelOverride || undefined,
+      agentId: opts.agentId,
+      historyUserMessages,
+      conversationHistory,
+      manualModelSelection: resolveManualModelSelection(sessionId, tempSession.modelOverride),
+    });
+    // Hard-gated turn (city-less weather ask): the fixed reply rides the IPC
+    // result — no chunk stream, no race, no empty bubble.
+    if (result.clarifyReply) {
+      acc = result.clarifyReply;
+      finalize(undefined);
+      return true;
+    }
+    // City answer with the engine armed: NO ack bubble — the user's "北京" is
+    // echoed as a user bubble and the engine takes over immediately. The
+    // main process composes the handoff prompt (with the city); the renderer
+    // only waits for engine readiness and fires it. An ack filler turn
+    // ("好嘞，马上帮你查…稍等。") was removed 2026-09-14 night — it padded the
+    // wait without doing anything.
+    if (result.engineHandoff) {
+      const handoffPrompt = result.handoffPrompt || '（继续）查询天气';
+      // 交接窗口必须由 UI 承担等待感：finalize 先把 setStreaming(false) 打下去，
+      // 而引擎可能还要好几秒才 listening（2026-09-14 实测空窗 10s，pollHandoff
+      // 每 1s 才探一次）。此前这段等待没有任何指示器，用户看到的是"半天没反应
+      // 然后突然出结果"（2026-09-15 反馈）。这里在 finalize 之后立刻把等待态
+      // 重新点亮 —— 只亮指示器，不加任何填充文案（2026-09-14 夜删掉的 ack
+      // 气泡就是反面教材：占位却不做事）。
+      const handoffWaitStartedAtMs = Date.now();
+      const pollHandoff = () => {
+        const phase = coworkService.getOpenClawEngineStatusSnapshot()?.phase ?? 'unknown';
+        if (phase === 'running' || phase === 'ready') {
+          // 引擎接手：handleContinueSession 内部会把 streaming 态接管过去。
+          void handleContinueSession(handoffPrompt, undefined, undefined, undefined, undefined, undefined, CoworkCollaborationMode.Default);
+          return;
+        }
+        if (phase === 'error') {
+          // 引擎起不来就到此为止 —— 以前这里是静默 return，指示器永远转下去。
+          console.error('[CoworkDirect] handoff aborted: engine entered error phase', sessionId);
+          dispatch(setStreaming(false));
+          window.dispatchEvent(new CustomEvent('app:showToast', { detail: i18nService.t('coworkErrorEngineNotReady') }));
+          return;
+        }
+        if (Date.now() - handoffWaitStartedAtMs > DIRECT_HANDOFF_TIMEOUT_MS) {
+          console.error(
+            `[CoworkDirect] handoff timed out after ${Date.now() - handoffWaitStartedAtMs}ms (phase=${phase})`,
+            sessionId,
+          );
+          dispatch(setStreaming(false));
+          window.dispatchEvent(new CustomEvent('app:showToast', { detail: i18nService.t('coworkErrorEngineNotReady') }));
+          return;
+        }
+        window.setTimeout(pollHandoff, 1000);
+      };
+      window.setTimeout(pollHandoff, 500);
+      if (!finalized) finalize(undefined);
+      // finalize 之后调用，顺序不能反：finalize 里会 dispatch(setStreaming(false))。
+      dispatch(setStreaming(true));
+      return true;
+    }
+    if (result.classification) {
+      const pending = directPendingRef.current;
+      if (pending && pending.tempSessionId === sessionId) {
+        pending.classification = result.classification;
+      }
+      console.log(
+        `[CoworkDirect][firstResponse] classification session=${sessionId} ` +
+        `${result.classification.category}/${result.classification.complexity}`,
+      );
+    }
+    if (!result.ok && !finalized) {
+      console.log(`[CoworkDirect][firstResponse] direct failed at +${Date.now() - startedAtMs}ms error=${result.error}`);
+      finalize(result.error || 'direct_turn_failed');
+      return true;
+    }
+    // main dispatches the model turn with void — this result only says
+    // "accepted". Streamed deltas and the terminal done/error arrive on the
+    // chunk stream and finalize from there. Finalizing here would tear down
+    // the chunk subscription before the first token and swallow the whole
+    // reply (2026-09-15: first direct turn after cold boot rendered an empty
+    // bubble and the temp session never promoted).
+    return true;
+  };
+
+  const handleStartSession = async (
+    prompt: string,
+    skillPrompt?: string,
+    imageAttachments?: CoworkImageAttachment[],
+    mediaReferences?: MediaAttachmentRef[],
+    selectedTextSnippets?: CoworkSelectedTextSnippet[],
+    browserAnnotations?: CoworkBrowserAnnotationMessageBatch[],
+    collaborationMode: CoworkCollaborationModeType = CoworkCollaborationMode.Default,
+    capabilitySelectionOverride?: { skillIds: string[]; kitIds: string[] },
+    skillPlacements?: CoworkSkillPlacement[],
+  ): Promise<boolean | void> => {
+    console.log('[CoworkView] handleStartSession: imageAttachments diagnosis', {
+      ...getCoworkImageAttachmentDiagnostics(imageAttachments),
+      details: imageAttachments?.map(a => ({ name: a.name, mimeType: a.mimeType, base64Length: a.base64Data?.length ?? 0 })) ?? [],
+    });
+    if (isLoginRequired) {
+      onRequireLogin?.();
+      return false;
+    }
+    if (openClawStatus?.phase === 'error') {
+      window.dispatchEvent(new CustomEvent('app:showToast', { detail: i18nService.t('coworkErrorEngineNotReady') }));
+      return false;
+    }
+    // Prevent duplicate submissions
+    if (isStartingRef.current) return false;
+    isStartingRef.current = true;
+    const startAgentId = getSessionAgentId(currentAgentId, knownAgentIds);
+    if (startAgentId !== 'main') {
+      await agentService.markAgentAsUsed(startAgentId);
+    }
+    const requestId = ++startRequestIdRef.current;
+    pendingStartRef.current = { requestId, cancelled: false, cancellationAction: null };
+    const isPendingStartCancelled = () => {
+      const pending = pendingStartRef.current;
+      return !pending || pending.requestId !== requestId || pending.cancelled;
+    };
+    const getPendingCancellationAction = () => {
+      const pending = pendingStartRef.current;
+      if (!pending || pending.requestId !== requestId || !pending.cancelled) {
+        return null;
+      }
+      return pending.cancellationAction;
+    };
+
+    try {
+      try {
+        const apiConfig = await coworkService.checkApiConfig();
+        if (apiConfig && !apiConfig.hasConfig) {
+          // No usable model config: steer toward plan models (login/subscribe)
+          // rather than opening the custom-model settings page uninvited.
+          setModelAccessPrompt(
+            isLoggedIn ? ModelAccessPromptKind.Subscribe : ModelAccessPromptKind.Login,
+          );
+          isStartingRef.current = false;
+          return false;
+        }
+      } catch (error) {
+        console.error('Failed to check cowork API config:', error);
+      }
+
+      const fallbackTitle = buildSessionTitleFromInput(
+        prompt,
+        i18nService.t('coworkDefaultSessionTitle')
+      );
+      const now = Date.now();
+
+      // Capture active skill IDs and kit IDs before clearing them
+      const sessionSkillIds = [...(capabilitySelectionOverride?.skillIds ?? activeSkillIds)];
+      const sessionKitIds = [...(capabilitySelectionOverride?.kitIds ?? activeKitIds)];
+
+      const {
+        directSkillIds,
+        runtimeSkillIds,
+        kitReferences,
+        resolvedKitCapabilities,
+      } = buildCapabilitySelection(sessionSkillIds, sessionKitIds);
+      const isPlanMode = collaborationMode === CoworkCollaborationMode.Plan;
+      const goalSettingMetadata = buildGoalSettingMessageMetadata(prompt);
+      const displayDirectSkillIds = directSkillIds;
+      const displayKitIds = sessionKitIds;
+      const effectiveRuntimeSkillIds = isPlanMode ? [] : runtimeSkillIds;
+      const runtimeSkillFilter = resolveCoworkRuntimeSkillFilter(
+        startAgentId,
+        effectiveRuntimeSkillIds,
+        isPlanMode,
+      );
+      const allowAutomaticSkillRouting = shouldAllowAutomaticSkillRouting(
+        startAgentId,
+        runtimeSkillIds,
+        sessionKitIds,
+        isPlanMode,
+      );
+      if (isPlanMode && (directSkillIds.length > 0 || runtimeSkillIds.length > 0 || sessionKitIds.length > 0)) {
+        logCoworkViewModel('suppressed selected capabilities for a plan-mode start turn');
+      }
+      const imageAttachmentPreviews = buildCoworkImageAttachmentPreviews(imageAttachments);
+
+      // Persistent product and Agent instructions are loaded from the OpenClaw
+      // workspace. Only this turn's selected capability context crosses IPC.
+      const combinedSystemPrompt = buildCoworkSystemPrompt(skillPrompt);
+      // 新建会话**不预填** modelOverride（2026-09-29 用户口径：新建对话一律 auto，
+      // 见 services/modelModePreference.ts 文件头）。
+      //
+      // 原先这里填的是 agent 当前选中模型（选中模型已失效时留空 —— 拿失效引用当
+      // override 发下去，主进程会按会话 override 做前置校验并整轮拒绝「平台模型信息
+      // 暂不可用」，用户重试多少次都无效）。但那个值与 agent 默认模型同值，引擎本来
+      // 就照用它（下面几条出口留空时都由 agent 默认兜底），唯一实际效果是让新会话在
+      // 模式判定里长得像「老会话的预填态」（override == agent 默认），于是「上次在
+      // 别处手选过」顺着 app 级预设漏进每一个新对话：底部胶囊显示模型名而不是 Auto，
+      // 提交时 manualModelSelection=true 把复杂度路由整个抑制掉。
+      //
+      // 恒留空 = 数据层 auto，语义反而正确（失效引用那种情况也一并被覆盖：本来就不该
+      // 发下去）。用户在会话里手选仍走 patchSession 写 override，判定不受影响。
+      //
+      // ⚠️ 2026-09-29 之二：上面的"恒留空"漏了一种情形 —— **用户刚在首页手选了模型**。
+      // 那条路原先走的是改 agent 默认模型 + 写 HOME_CONTEXT_KEY 记录，并不会给新会话
+      // 留下任何模型锚点；而胶囊在会话上下文里的显示值取自 agent 级选中模型
+      // （agentModelSelection.ts 的 resolveEffectiveModel），于是这条会话的胶囊会跟着
+      // agent 默认漂：用户在别的对话里换一次模型，它们集体变成新模型。用户实测原话
+      // "我选了个 glm-5.1，结果之前的历史对话好几个都变成了 glm-5.1"（那条会话库里
+      // override 是空的、记录是 manual —— 判定要显示模型名，而它能显示的模型名只有
+      // agent 默认那一个）。2026-10-09 起首页手选不再改 agent 默认，锚点就是下面读的
+      // 那份手选存档（HOME_CONTEXT_KEY）。
+      //
+      // 所以：首页手选过才预填，且要能解析得到（失效引用绝不下发）；没手选仍留空 ——
+      // 留空是"这条会话就是 auto"的可靠信号，新建对话一律 auto 与复杂度路由都靠它。
+      //
+      // 手选来源是**首页手选存档**（rememberSessionManualModel），不是
+      // currentAgentSelectedModel：2026-10-09 之二起首页手选不再改 agent 默认模型，
+      // 后者现在等于 agent 默认 —— 而 agent 默认是 auto 的意图分类基线、还会被 auto
+      // 自己的 failover 改写（`switching the agent baseline`），读者会读到脏值。
+      // 存档兜不到时（旧版本只写过 manual 模式记录、存档键还没上线）才退回 agent 级
+      // 选中模型，语义与「manual 记录 + 无 override → 引擎跑 agent 默认」一致。
+      const homePickedModelRef = readSessionManualModel(HOME_CONTEXT_KEY)
+        || (currentAgentSelectedModel ? toOpenClawModelRef(currentAgentSelectedModel) : '');
+      const sessionModelOverride = readSessionModelMode(HOME_CONTEXT_KEY) === 'manual'
+        && homePickedModelRef
+        && isModelRefResolvable(homePickedModelRef, availableModels)
+        ? homePickedModelRef
+        : '';
+
+      // 直连资格判定必须赶在建会话之前：引擎启动窗口期的这一轮走 token proxy，
+      // 但会话本身要先落库 —— 旧实现只在 renderer 内存里建 `temp-` 会话，左侧
+      // 列表要等 promote 才看得到，重启则直接丢失（2026-09-15 用户实测）。
+      // 落库失败就退回内存 temp 会话，不让它挡住对话本身。
+      const directEligible = !allowAutomaticSkillRouting && directEligibleForSend({
+        imageAttachments,
+        mediaReferences,
+        selectedTextSnippets,
+        browserAnnotations,
+        directSkillCount: displayDirectSkillIds.length,
+        runtimeSkillCount: effectiveRuntimeSkillIds.length,
+        kitCount: displayKitIds.length,
+      });
+      const directPersistedSession = directEligible
+        ? await coworkService.createDirectSession({
+            prompt,
+            title: fallbackTitle,
+            cwd: effectiveHomeWorkingDirectory || undefined,
+            systemPrompt: combinedSystemPrompt,
+            agentId: startAgentId,
+            modelOverride: sessionModelOverride || undefined,
+          })
+        : null;
+      if (directEligible && !directPersistedSession) {
+        logCoworkViewModel('direct session pre-persist failed; falling back to an in-memory temp session');
+      }
+
+      // Create a session with user message to show immediately. 直连轮直接用已落库
+      // 的真会话 id：左侧列表立刻可见，后续 promote 也不必迁移 id。
+      const tempSessionId = directPersistedSession?.id ?? `temp-${Date.now()}`;
+      const optimisticGoal = applyOptimisticGoalCommand(prompt, null, tempSessionId, now);
+
+      const tempSession: CoworkSession = {
+        id: tempSessionId,
+        title: fallbackTitle,
+        claudeSessionId: null,
+        scheduledTaskId: null,
+        status: 'running',
+        pinned: false,
+        createdAt: now,
+        updatedAt: now,
+        cwd: effectiveHomeWorkingDirectory,
+        systemPrompt: '',
+        modelOverride: sessionModelOverride,
+        executionMode: config.executionMode || 'local',
+        activeSkillIds: effectiveRuntimeSkillIds,
+        activeKitIds: displayKitIds.length > 0 ? displayKitIds : undefined,
+        agentId: currentAgentId,
+        ...(optimisticGoal !== undefined ? { goal: optimisticGoal } : {}),
+        messages: [
+          {
+            id: `msg-${now}`,
+            type: 'user',
+            content: prompt,
+            timestamp: now,
+            metadata: (displayDirectSkillIds.length > 0 || displayKitIds.length > 0 || imageAttachmentPreviews?.length || (selectedTextSnippets && selectedTextSnippets.length > 0) || (browserAnnotations && browserAnnotations.length > 0) || goalSettingMetadata)
+              ? {
+                ...goalSettingMetadata,
+                ...(displayDirectSkillIds.length > 0 ? { skillIds: displayDirectSkillIds } : {}),
+                ...(skillPlacements?.length ? { skillPlacements } : {}),
+                ...(displayKitIds.length > 0 ? {
+                  kitIds: displayKitIds,
+                  kitReferences,
+                  resolvedKitCapabilities,
+                } : {}),
+                ...(selectedTextSnippets && selectedTextSnippets.length > 0 ? { selectedTextSnippets } : {}),
+                ...(browserAnnotations && browserAnnotations.length > 0 ? { browserAnnotations } : {}),
+                ...(imageAttachmentPreviews?.length ? { imageAttachmentPreviews } : {}),
+              }
+              : undefined,
+          },
+        ],
+        messagesOffset: 0,
+        totalMessages: 1,
+      };
+
+      // Immediately show the session detail page with user message
+      dispatch(setCurrentSession(tempSession));
+      // 把首页上下文（新建对话）里的模式选择移交给这条新会话：用户刚在首页手选了
+      // 模型时，这个手选意图要跟着进到会话里；迁移会顺手清掉首页记录，于是下一个
+      // 新对话又回到默认的 auto。没手选过就什么都不搬 —— 会话不留记录，按数据层
+      // 的空 override 判 auto（见 services/modelModePreference.ts 文件头 09-29 段）。
+      // 迁移之前先记下首页的手选态：这一轮要是失败得把它还回去（见下面失败分支）。
+      const homeModelModeBeforeSend = readSessionModelMode(HOME_CONTEXT_KEY);
+      logCoworkViewModel(`model mode handoff: home → ${tempSessionId} (override=${sessionModelOverride || '(empty)'})`);
+      migrateSessionModelMode(HOME_CONTEXT_KEY, tempSessionId);
+      // 清掉首页"本次选中"态：该文件夹已通过 onWorkingDirectoryChange 写回 agent
+      // （含主 agent —— 首页选择对所有 agent 一律落库），后续新建对话应回显 agent
+      // 当前默认目录，而不是被首页临时选择一直压着。
+      // ⚠️ 这里清得掉、回显正确的唯一前提是上面那步写回成功；谁要是再把主 agent
+      // 排除在写回之外，就会重现"选完发一条消息，新对话又变回旧文件夹"。
+      setHomePickedFolder(null);
+      currentSessionIdRef.current = tempSessionId;
+      if (isPlanMode) {
+        dispatch(setDraftCollaborationMode({
+          draftKey: tempSessionId,
+          mode: CoworkCollaborationMode.Plan,
+        }));
+      }
+      dispatch(setStreaming(true));
+
+      // Record the exact moment the user's message is handed to the main
+      // process, so first-chunk timing can be computed from the renderer logs
+      // alone (no need to cross-reference the main-process terminal).
+      const sendPhase = coworkService.getOpenClawEngineStatusSnapshot()?.phase ?? 'unknown';
+      (window as { __coworkLastSendAtMs?: number }).__coworkLastSendAtMs = Date.now();
+      console.log(`[CoworkFirstResponseTiming] send initiated at +${Date.now()}ms (tempSession=${tempSessionId}, enginePhase=${sendPhase})`);
+
+      // Temporary capability choices are one-turn values, but an employee's
+      // configured skills must remain selected for every subsequent turn.
+      const defaultSkillIds = currentAgent?.skillIds ?? [];
+      dispatch(setActiveSkillIds(defaultSkillIds));
+      dispatch(clearActiveKits());
+      dispatch(setDraftKitIds({ draftKey: '__home__', kitIds: [] }));
+      dispatch(setDraftSkillIds({ draftKey: '__home__', skillIds: defaultSkillIds }));
+      dispatch(clearSelection());
+
+// Tier 1: engine still booting + plain-text payload → stream through the
+      // token proxy now instead of queueing behind the engine boot. Skills,
+      // kits, attachments, snippets and annotations require the engine, so they
+      // keep the existing engine-queued path (tiers 2/3).
+      // `directEligible` 在本函数开头就算好了 —— 直连会话要先落库，判定不能等到这里。
+      if (directEligible) {
+        console.log('[CoworkDirect] tier-1 direct send selected (engine booting, plain text)');
+        const handled = await runDirectStart(tempSession, {
+          prompt,
+          systemPrompt: combinedSystemPrompt,
+          modelOverride: sessionModelOverride || undefined,
+          agentId: startAgentId,
+        });
+        if (handled) {
+          return true;
+        }
+        console.log('[CoworkDirect] direct channel busy; falling back to engine-queued start');
+      }
+
+      logCoworkViewModel(
+        `creating session with model ${sessionModelOverride || 'default'}; agent model is ${currentAgent?.model || 'empty'}; server model is ${currentAgentSelectedModel?.isServerModel === true}`,
+      );
+      const { session: startedSession, error: startError } = await coworkService.startSession({
+        prompt,
+        title: fallbackTitle,
+        cwd: effectiveHomeWorkingDirectory || undefined,
+        systemPrompt: combinedSystemPrompt,
+        activeSkillIds: displayDirectSkillIds.length > 0 ? displayDirectSkillIds : undefined,
+        skillPlacements,
+        runtimeSkillIds: runtimeSkillFilter,
+        allowAutomaticSkillRouting,
+        kitIds: displayKitIds.length > 0 ? displayKitIds : undefined,
+        kitReferences: displayKitIds.length > 0 ? kitReferences : undefined,
+        resolvedKitCapabilities: displayKitIds.length > 0 ? resolvedKitCapabilities : undefined,
+        agentId: currentAgentId,
+        modelOverride: sessionModelOverride,
+        imageAttachments,
+        mediaSelection: mediaSelection && mediaSelection.mode !== 'none' ? mediaSelection : undefined,
+        mediaReferences,
+        selectedTextSnippets,
+        browserAnnotations,
+      });
+
+      if (!startedSession && startError) {
+        // 启动失败只走全局 toast（coworkService.startSession 已发 app:showToast），
+        // 不再往对话里补一条 isError 的 assistant 消息——同一条错误出现两次，
+        // 用户看到的"报错重复"就是这个。会话状态置 error 保住输入区的重试入口。
+        //
+        // ⚠️ 走到这里 = 会话**没能留下**（引擎没就绪、没选目录、IPC 失败这类；
+        // 模型 gate 拦下的那轮不算，它在主进程里照常落库并把 session 带回来了）。
+        // 那就把首页手选模型的记录搬回首页 —— 这一轮压根没跑成，用户的手选意图不该
+        // 被消费掉。记录在发送前已经从 HOME_CONTEXT_KEY 迁到这个 temp 会话上，不回滚
+        // 的话用户下一次在首页发消息就被判成 auto：2026-10-09 实测正是如此（手选
+        // kimi k3 报错后接着说「你好」，模式自己变成 auto，主进程还顺着 auto 把
+        // agent 基线换成了别的模型）。
+        if (homeModelModeBeforeSend === 'manual') {
+          migrateSessionModelMode(tempSessionId, HOME_CONTEXT_KEY);
+        }
+        logCoworkViewModel(`session start failed: ${startError}`);
+        dispatch(updateSessionStatus({ sessionId: tempSessionId, status: 'error' }));
+        return false;
+      }
+      if (!startedSession) {
+        return false;
+      }
+      // 上面那个 await 横跨引擎冷启动（实测十几到二十几秒）。currentSessionIdRef 只在
+      // 发出这一轮时被写成 tempSessionId，用户中途点「停止」+「新建对话」并不会把它清掉，
+      // 所以只认 ref 是不够的：真会话一回来就会把已经回到首页的用户拽回这条会话
+      // （2026-10-10 用户报的「点停止再新建对话，界面还显示刚发的那句话，过一会再点
+      // 一次才正常」）。同时要求 store 里当前会话仍是这条 temp —— 用户离开后它是 null
+      // （clearCurrentSession），那就跳过替换，只把真会话留在左侧列表里。
+      const storeCurrentSessionId = store.getState().cowork.currentSessionId;
+      if (
+        currentSessionIdRef.current === tempSessionId
+        && storeCurrentSessionId === tempSessionId
+      ) {
+        logCoworkViewModel(`replacing temp session ${tempSessionId} with started session ${startedSession.id}`);
+        dispatch(setCurrentSession(startedSession));
+        dispatch(setStreaming(startedSession.status === 'running'));
+        currentSessionIdRef.current = startedSession.id;
+      } else {
+        logCoworkViewModel(
+          `skipped temp session replacement for ${startedSession.id}; `
+          + `ref=${currentSessionIdRef.current ?? 'none'} store=${storeCurrentSessionId ?? 'none'} temp=${tempSessionId}`,
+        );
+      }
+      if (optimisticGoal !== undefined) {
+        const startedGoal = applyOptimisticGoalCommand(prompt, null, startedSession.id, Date.now());
+        if (startedGoal !== undefined) {
+          console.debug(`[CoworkGoal] applying optimistic goal after session start for session ${startedSession.id}.`);
+          dispatch(updateSessionGoal({ sessionId: startedSession.id, goal: startedGoal }));
+        }
+      }
+      if (isPlanMode) {
+        dispatch(setDraftCollaborationMode({
+          draftKey: startedSession.id,
+          mode: CoworkCollaborationMode.Plan,
+        }));
+      }
+
+      // Stop immediately if user cancelled while startup request was in flight.
+      if (isPendingStartCancelled() && startedSession) {
+        await coworkService.stopSession(startedSession.id);
+        if (getPendingCancellationAction() === 'delete') {
+          await coworkService.deleteSession(startedSession.id);
+        }
+      }
+    } finally {
+      if (pendingStartRef.current?.requestId === requestId) {
+        pendingStartRef.current = null;
+      }
+      isStartingRef.current = false;
+    }
+  };
+
+  const handleStartGoalSession = (command: string) => {
+    console.debug('[CoworkGoal] dispatching new goal session from home prompt.');
+    void handleStartSession(command);
+  };
+
+  const handleContinueSession = async (
+    prompt: string,
+    skillPrompt?: string,
+    imageAttachments?: CoworkImageAttachment[],
+    mediaReferences?: MediaAttachmentRef[],
+    selectedTextSnippets?: CoworkSelectedTextSnippet[],
+    browserAnnotations?: CoworkBrowserAnnotationMessageBatch[],
+    collaborationMode: CoworkCollaborationModeType = CoworkCollaborationMode.Default,
+    capabilitySelectionOverride?: { skillIds: string[]; kitIds: string[] },
+    skillPlacements?: CoworkSkillPlacement[],
+    targetSessionId?: string,
+  ) => {
+    if (!currentSession) return false;
+    // 这一轮打在哪个会话上。平时就是当前视图那个；**超限卡片「新建对话」**那条路
+    // 会显式给出刚 fork 出来的新会话 id —— 那一刻 React 还没重渲染，闭包里的
+    // currentSession 仍是**源会话**，照它发出去等于把「继续」打回那个已经装不下的
+    // 旧会话（2026-10-14 用户报的 bug 3），卡片会原地再弹一次。
+    // 只覆盖 id：模型 / agent 沿用源会话，fork 出来的新会话本来就继承它们。
+    const targetSession = targetSessionId && targetSessionId !== currentSession.id
+      ? { ...currentSession, id: targetSessionId }
+      : currentSession;
+    // Prevent duplicate submissions
+    if (isContinuingRef.current) return false;
+    if (openClawStatus?.phase === 'error') {
+      window.dispatchEvent(new CustomEvent('app:showToast', { detail: i18nService.t('coworkErrorEngineNotReady') }));
+      return false;
+    }
+
+    isContinuingRef.current = true;
+    const continueAgentId = getSessionAgentId(targetSession.agentId || currentAgentId);
+    if (continueAgentId !== 'main') {
+      await agentService.markAgentAsUsed(continueAgentId);
+    }
+    try {
+      // Capture active skill IDs and kit IDs before clearing
+      const sessionSkillIds = [...(capabilitySelectionOverride?.skillIds ?? activeSkillIds)];
+      const sessionKitIds = [...(capabilitySelectionOverride?.kitIds ?? activeKitIds)];
+
+      const {
+        directSkillIds,
+        runtimeSkillIds,
+        kitReferences,
+        resolvedKitCapabilities,
+      } = buildCapabilitySelection(sessionSkillIds, sessionKitIds);
+      const isPlanMode = collaborationMode === CoworkCollaborationMode.Plan;
+      const displayDirectSkillIds = directSkillIds;
+      const displayKitIds = sessionKitIds;
+      const effectiveRuntimeSkillIds = isPlanMode ? [] : runtimeSkillIds;
+      const runtimeSkillFilter = resolveCoworkRuntimeSkillFilter(
+        continueAgentId,
+        effectiveRuntimeSkillIds,
+        isPlanMode,
+      );
+      if (isPlanMode && (directSkillIds.length > 0 || runtimeSkillIds.length > 0 || sessionKitIds.length > 0)) {
+        logCoworkViewModel('suppressed selected capabilities for a plan-mode continue turn');
+      }
+
+      // Promote a completed direct exchange (engine was booting when the turn
+      // ran) into a real engine session now that the engine is ready. The new
+      // engine session replays the direct transcript so context carries over;
+      // the temp session is dropped afterwards.
+      const directPending = directPendingRef.current;
+      // 不再要求 `temp-` 前缀：直连会话现在会先落库（真 id），交接必须照样发生，
+      // 否则引擎侧看不到这段上下文。
+      if (directPending && targetSession.id === directPending.tempSessionId) {
+        const enginePhaseNow = coworkService.getOpenClawEngineStatusSnapshot()?.phase ?? 'unknown';
+        const engineReadyNow = enginePhaseNow === 'running' || enginePhaseNow === 'ready';
+        if (engineReadyNow) {
+          const replayPrompt = buildDirectReplayPrompt(directPending, prompt);
+          directPendingRef.current = null;
+          const promoteStartedAtMs = Date.now();
+          isContinuingRef.current = true;
+          try {
+            if (!targetSession.id.startsWith('temp-')) {
+              // 就地接管：会话已经在库里，直接在同一个 id 上把转录作为一条组合
+              // 消息发给引擎（引擎侧第一次见到这个 sessionId，没有历史，靠它
+              // 衔接上下文）。读消息时 expandDirectReplayMessages 会把组合消息
+              // 展开成逐条气泡，并与库里已有的直连消息按指纹去重。
+              // 这样 id 稳定、列表不跳动，也不需要"新建一条再删掉旧的一条"。
+              console.log(
+                `[CoworkDirect] handing persisted session ${targetSession.id} over to the engine at +${promoteStartedAtMs}ms`,
+              );
+              // continueSession 不返回会话对象，而引擎回显的是那条组合消息
+              // （coworkService 会整条跳过，避免把转录当成一坨气泡渲染）——
+              // 所以这一轮的 user 气泡要在这里补上，否则用户刚发的话在当前视图里
+              // 不显示。刷新/重进后由 expandDirectReplayMessages 还原成同样的形状。
+              dispatch(addMessage({
+                sessionId: targetSession.id,
+                message: {
+                  id: `direct-handoff-user-${Date.now()}`,
+                  type: 'user',
+                  content: prompt,
+                  timestamp: Date.now(),
+                },
+              }));
+              const handedOver = await coworkService.continueSession({
+                sessionId: targetSession.id,
+                prompt: replayPrompt,
+              });
+              console.log(`[CoworkDirect] handoff finished at +${Date.now() - promoteStartedAtMs}ms ok=${Boolean(handedOver)}`);
+              return Boolean(handedOver);
+            }
+            // 兜底路径（落库失败，会话还是内存里的 temp-）：沿用旧做法 —— 新建
+            // 一条引擎会话并把内存 temp 会话丢掉。
+            console.log(
+              `[CoworkDirect] promoting in-memory session ${directPending.tempSessionId} into a new engine session at +${promoteStartedAtMs}ms`,
+            );
+            const promoted = await handleStartSession(
+              replayPrompt,
+              skillPrompt,
+              imageAttachments,
+              mediaReferences,
+              selectedTextSnippets,
+              browserAnnotations,
+              collaborationMode,
+              capabilitySelectionOverride,
+              skillPlacements,
+            );
+            console.log(`[CoworkDirect] promotion finished at +${Date.now() - promoteStartedAtMs}ms ok=${Boolean(promoted)}`);
+            if (promoted) {
+              dispatch(deleteSessionAction(directPending.tempSessionId));
+            }
+            return Boolean(promoted);
+          } finally {
+            isContinuingRef.current = false;
+          }
+        }
+        // Engine still booting: keep streaming on the direct channel, carrying
+        // the accumulated transcript forward for the eventual promotion.
+        if (directEligibleForSend({
+          imageAttachments,
+          mediaReferences,
+          selectedTextSnippets,
+          browserAnnotations,
+          directSkillCount: directSkillIds.length,
+          runtimeSkillCount: effectiveRuntimeSkillIds.length,
+          kitCount: displayKitIds.length,
+        })) {
+          console.log('[CoworkDirect] tier-1 direct continue (engine still booting, plain text)');
+          // Full base prompt (identity included) — NOT the continuation variant.
+          // 直连轮是 stateless 的 chat/completions 调用，主进程读不到 session
+          // 的 systemPrompt（那条兜底只对引擎轮有效），所以本轮选中的能力上下文
+          // 必须自己带上。产品与 Agent 指令已改由 OpenClaw workspace 加载。
+          return runDirectStart(targetSession, {
+            prompt,
+            systemPrompt: buildCoworkSystemPrompt(skillPrompt),
+            modelOverride: resolveUsableModelRef(targetSession.modelOverride || toOpenClawModelRef(currentAgentSelectedModel), availableModels) || undefined,
+            agentId: targetSession.agentId || currentAgentId,
+          });
+        }
+      }
+      // temp- 前缀 = 这条会话从未成功落库（首轮 startSession 就失败了，比如当时的
+      // 模型不可用），引擎侧根本没有它。对它发 continue 只会拿到
+      // `Session <id> not found`，被包成"模型请求失败，请检查网络后重试"——用户
+      // 反复点"重试"永远无效就是这么来的（2026-09-21 主进程日志实测）。这里改走
+      // 新建：等价于把这一轮重发一次，成功后会拿到真会话 id 并替换掉这条 temp。
+      if (targetSession.id.startsWith('temp-')) {
+        logCoworkViewModel(
+          `continue on unpersisted session ${targetSession.id}; restarting as a new session instead`,
+        );
+        return Boolean(await handleStartSession(
+          prompt,
+          skillPrompt,
+          imageAttachments,
+          mediaReferences,
+          selectedTextSnippets,
+          browserAnnotations,
+          collaborationMode,
+          capabilitySelectionOverride,
+          skillPlacements,
+        ));
+      }
+
+      console.log('[CoworkView] handleContinueSession called', {
+        ...getCoworkImageAttachmentDiagnostics(imageAttachments),
+        imageAttachmentsNames: imageAttachments?.map(a => a.name),
+        imageAttachmentsBase64Lengths: imageAttachments?.map(a => a.base64Data.length),
+      });
+
+      // Only send a continuation system prompt when this turn selects new skills.
+      // Otherwise the main process falls back to the session prompt created on the first turn.
+      const combinedSystemPrompt = buildCoworkSystemPrompt(skillPrompt);
+
+      const sent = await coworkService.continueSession({
+        sessionId: targetSession.id,
+        prompt,
+        systemPrompt: combinedSystemPrompt,
+        activeSkillIds: displayDirectSkillIds.length > 0 ? displayDirectSkillIds : undefined,
+        skillPlacements,
+        runtimeSkillIds: runtimeSkillFilter,
+        allowAutomaticSkillRouting: shouldAllowAutomaticSkillRouting(
+          continueAgentId,
+          runtimeSkillIds,
+          sessionKitIds,
+          isPlanMode,
+        ),
+        kitIds: displayKitIds.length > 0 ? displayKitIds : undefined,
+        kitReferences: displayKitIds.length > 0 ? kitReferences : undefined,
+        resolvedKitCapabilities: displayKitIds.length > 0 ? resolvedKitCapabilities : undefined,
+        imageAttachments,
+        mediaSelection: mediaSelection && mediaSelection.mode !== 'none' ? mediaSelection : undefined,
+        mediaReferences,
+        selectedTextSnippets,
+        browserAnnotations,
+      });
+      if (sent && (sessionSkillIds.length > 0 || sessionKitIds.length > 0)) {
+        const defaultSkillIds = agents.find(agent => agent.id === continueAgentId)?.skillIds ?? [];
+        dispatch(setActiveSkillIds(defaultSkillIds));
+        dispatch(clearActiveKits());
+        dispatch(setDraftKitIds({ draftKey: targetSession.id, kitIds: [] }));
+        dispatch(setDraftSkillIds({ draftKey: targetSession.id, skillIds: defaultSkillIds }));
+      }
+      return sent;
+    } finally {
+      isContinuingRef.current = false;
+    }
+  };
+
+  const handleStopSession = useCallback(async () => {
+    if (!currentSession) return;
+    // 曾经的判据是 `temp-` 前缀，但首轮直连的会话现在会先落库（真 id），不再
+    // 有那个形状 —— 改用"这轮 start 是否还在飞"本身来判断，效果相同且不依赖
+    // id 前缀。pendingStartRef 在 handleStartSession 的 finally 里清掉，窗口很短。
+    if (pendingStartRef.current && !pendingStartRef.current.cancelled) {
+      pendingStartRef.current.cancelled = true;
+      pendingStartRef.current.cancellationAction = 'stop';
+    }
+    // Direct channel stream (engine not ready) is stopped in-process; the
+    // engine session stop below would fail for a temp direct session.
+    const direct = directActiveRef.current;
+    if (!direct?.processed && currentSession.id === direct?.sessionId) {
+      direct.processed = true;
+      direct.cleanup();
+      directActiveRef.current = null;
+      dispatch(setStreaming(false));
+      await window.electron.cowork.direct.stop({ sessionId: currentSession.id });
+      return;
+    }
+    await coworkService.stopSession(currentSession.id);
+  }, [currentSession, dispatch]);
+
+  // Get selected quick action
+  const selectedAction = React.useMemo(() => {
+    return quickActions.find(action => action.id === selectedActionId);
+  }, [quickActions, selectedActionId]);
+
+  const renderHomeAgentAvatar = () => {
+    const icon = currentAgent?.id !== 'main' ? currentAgent?.icon?.trim() : '';
+    if (icon) {
+      if (isAgentImageAvatar(icon)) {
+        return (
+          <div
+            className="cowork-home-avatar cowork-home-avatar-custom relative mx-auto flex-shrink-0 overflow-hidden rounded-full border-2 border-white bg-surface dark:border-white"
+            style={{ boxShadow: '0px 4px 10px 0px rgba(0, 0, 0, 0.1)' }}
+          >
+            <RecoverableAgentImageAvatar
+              agentId={currentAgentId}
+              icon={icon}
+              alt={currentAgent?.name || 'Agent'}
+              className="h-full w-full block object-cover rounded-full"
+            />
+          </div>
+        );
+      }
+
+      return (
+        <AgentAvatarIcon
+          value={icon}
+          className="cowork-home-avatar cowork-home-avatar-custom mx-auto rounded-full"
+          iconClassName="h-12 w-12"
+          legacyClassName="cowork-home-emoji-avatar"
+          fallbackText={currentAgent ? (getAgentDisplayName(currentAgent).trim().slice(0, 1).toUpperCase() || 'A') : 'A'}
+        />
+      );
+    }
+
+    return (
+      <div
+        className="cowork-home-avatar relative mx-auto flex-shrink-0 overflow-visible"
+      >
+        <img
+          src={`${import.meta.env.BASE_URL}new/logo-input.gif`}
+          alt="main agent"
+          draggable={false}
+          className="block h-full w-full object-contain"
+        />
+      </div>
+    );
+  };
+
+  const homeDialogMainTitle = currentAgent?.dialogMainTitle?.trim()
+    || (currentAgentId === 'main' ? '\u6211\u662f\u4e3bAgent' : i18nService.t('coworkWelcome'));
+
+  // Deselect quick action: restore the chip bar and deactivate the auto-enabled skill
+  const handleQuickActionDeselect = () => {
+    const action = quickActions.find(a => a.id === selectedActionId);
+    dispatch(clearSelection());
+    if (action && activeSkillIds.includes(action.skillMapping)) {
+      dispatch(setActiveSkillIds(activeSkillIds.filter(id => id !== action.skillMapping)));
+    }
+  };
+
+  // Handle quick action button click: select action + activate skill in one batch.
+  // Clicking the selected chip again collapses the prompt panel.
+  const handleActionSelect = (actionId: string) => {
+    if (actionId === selectedActionId) {
+      handleQuickActionDeselect();
+      return;
+    }
+    dispatch(selectAction(actionId));
+    const action = quickActions.find(a => a.id === actionId);
+    if (action) {
+      const targetSkill = skills.find(s => s.skillKey === action.skillMapping);
+      console.debug(`[CoworkView] reporting prompt template analytics: template_card_click ${action.id}`);
+      reportPromptTemplateAction({
+        templateActionType: 'template_card_click',
+        templateId: action.id,
+        templateName: action.label,
+        templateIndex: quickActions.findIndex(item => item.id === action.id),
+        mappedSkillId: action.skillMapping,
+        mappedSkillName: targetSkill?.name,
+        hasAutoEnabledSkill: Boolean(targetSkill),
+        params: {
+          promptCount: action.prompts.length,
+          modelId: currentAgentSelectedModel?.id,
+          modelName: currentAgentSelectedModel?.name,
+          agentId: currentAgentId,
+          isMainAgent: currentAgentId === 'main',
+          isPlanMode: homeDraftCollaborationMode === CoworkCollaborationMode.Plan,
+        },
+      });
+      if (targetSkill) {
+        dispatch(setActiveSkillIds([targetSkill.skillKey]));
+      }
+    }
+  };
+
+  const ensureSkillInstalled = useCallback(async (skillId: string) => {
+    const existingSkill = skills.find(s => s.skillKey === skillId);
+    if (existingSkill) {
+      return existingSkill;
+    }
+
+    const { skills: marketplaceSkills } = await skillService.fetchMarketplaceSkills();
+    const marketplaceSkill = marketplaceSkills.find(skill => skill.id === skillId);
+
+    let installSource = marketplaceSkill?.url ?? null;
+    if (!installSource) {
+      installSource = await skillService.getBundledSkillSource(skillId);
+    }
+    if (!installSource) {
+      throw new Error('Skill install source not found: ' + skillId);
+    }
+
+    const downloadResult = await skillService.downloadSkill(installSource);
+    if (!downloadResult.success) {
+      throw new Error(downloadResult.error || ('Failed to download skill: ' + skillId));
+    }
+
+    let latestSkills = downloadResult.skills ?? [];
+    if (downloadResult.pendingInstallId) {
+      const confirmResult = await skillService.confirmInstall(downloadResult.pendingInstallId, 'install');
+      if (!confirmResult.success) {
+        throw new Error(confirmResult.error || ('Failed to confirm install: ' + skillId));
+      }
+      latestSkills = confirmResult.skills ?? latestSkills;
+    }
+
+    if (latestSkills.length === 0) {
+      latestSkills = await skillService.loadSkills();
+    }
+
+    dispatch(setSkills(latestSkills));
+    return latestSkills.find(skill => skill.skillKey === skillId);
+  }, [dispatch, skills]);
+
+  const handleTopButtonClick = async (_buttonId: string, prompt: string, skillId?: string) => {
+    dispatch(clearSelection());
+    promptInputRef.current?.setValue(prompt, 'template');
+
+    if (skillId) {
+      if (brandSkillsDownloading.has(skillId)) {
+        window.dispatchEvent(new CustomEvent('app:showToast', {
+          detail: '技能正在安装中，请稍后...',
+        }));
+        return;
+      }
+
+      try {
+        const targetSkill = await ensureSkillInstalled(skillId);
+        if (targetSkill) {
+          dispatch(setActiveSkillIds([targetSkill.skillKey]));
+        } else {
+          throw new Error('Installed skill missing after install: ' + skillId);
+        }
+      } catch (error) {
+        console.warn('[CoworkView] Top quick button skill install failed:', skillId, error);
+        window.dispatchEvent(new CustomEvent('app:showToast', {
+          detail: '\u6280\u80fd\u5b89\u88c5\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5',
+        }));
+      }
+    } else {
+      dispatch(setActiveSkillIds([]));
+    }
+
+    promptInputRef.current?.focus();
+  };
+
+  // When the mapped skill is deactivated from input area, restore the QuickActionBar.
+  // Only applies when the mapped skill exists (and thus was auto-enabled on select);
+  // otherwise a missing skill would make the prompt panel impossible to open.
+  useEffect(() => {
+    if (!selectedActionId) return;
+    const action = quickActions.find(a => a.id === selectedActionId);
+    if (action) {
+      const mappedSkillExists = skills.some(s => s.skillKey === action.skillMapping);
+      if (mappedSkillExists && !activeSkillIds.includes(action.skillMapping)) {
+        dispatch(clearSelection());
+      }
+    }
+  }, [activeSkillIds, dispatch, quickActions, selectedActionId, skills]);
+
+  // Handle prompt selection from QuickAction
+  const handleQuickActionPromptSelect = (prompt: string, promptId?: string) => {
+    if (selectedAction) {
+      const selectedPrompt = selectedAction.prompts.find(item => item.id === promptId);
+      const targetSkill = skills.find(skill => skill.skillKey === selectedAction.skillMapping);
+      console.debug(`[CoworkView] reporting prompt template analytics: template_prompt_click ${selectedAction.id}/${promptId ?? 'unknown'}`);
+      reportPromptTemplateAction({
+        templateActionType: 'template_prompt_click',
+        templateId: selectedAction.id,
+        templateName: selectedAction.label,
+        templateIndex: quickActions.findIndex(item => item.id === selectedAction.id),
+        mappedSkillId: selectedAction.skillMapping,
+        mappedSkillName: targetSkill?.name,
+        promptId,
+        promptName: selectedPrompt?.label,
+        promptIndex: selectedAction.prompts.findIndex(item => item.id === promptId),
+        promptLength: prompt.length,
+        hasAutoEnabledSkill: activeSkillIds.includes(selectedAction.skillMapping),
+        params: {
+          modelId: currentAgentSelectedModel?.id,
+          modelName: currentAgentSelectedModel?.name,
+          agentId: currentAgentId,
+          isMainAgent: currentAgentId === 'main',
+          isPlanMode: homeDraftCollaborationMode === CoworkCollaborationMode.Plan,
+        },
+      });
+    }
+    // Fill the prompt into input
+    promptInputRef.current?.setValue(prompt, 'template');
+    promptInputRef.current?.focus();
+  };
+
+  useEffect(() => {
+    const handleNewSession = () => {
+      // Only clear when already on home (no session) �?preserve __home__ draft when returning from a session
+      const shouldClear = !currentSession;
+      coworkService.clearSession({ restoreAgentSkills: true });
+      dispatch(clearSelection());
+      dispatch(setDraftCollaborationMode({
+        draftKey: '__home__',
+        mode: CoworkCollaborationMode.Default,
+      }));
+      window.dispatchEvent(new CustomEvent(CoworkUiEvent.FocusInput, {
+        detail: { clear: shouldClear, resetCollaborationMode: true },
+      }));
+    };
+    window.addEventListener(CoworkUiEvent.ShortcutNewSession, handleNewSession);
+    return () => {
+      window.removeEventListener(CoworkUiEvent.ShortcutNewSession, handleNewSession);
+    };
+  }, [dispatch, currentSession]);
+
+  useEffect(() => {
+    window.addEventListener(CoworkUiEvent.ShortcutStopSession, handleStopSession);
+    return () => {
+      window.removeEventListener(CoworkUiEvent.ShortcutStopSession, handleStopSession);
+    };
+  }, [handleStopSession]);
+
+  useEffect(() => {
+    if (!currentSession || currentSession.status !== 'running') return;
+
+    const runningSessionId = currentSession.id;
+    const handleWindowFocus = () => {
+      void coworkService.loadSession(runningSessionId);
+    };
+
+    window.addEventListener('focus', handleWindowFocus);
+    return () => {
+      window.removeEventListener('focus', handleWindowFocus);
+    };
+  }, [currentSession]);
+
+  // 引擎启动窗口期：这一轮排在 ensureOpenClawRunningForCowork 上等引擎（冷启动实测 ~15 秒）。
+  const isEngineStarting = Boolean(isStreaming && openClawStatus?.phase === 'starting');
+  const isEngineReadyForPreparing = openClawStatus?.phase === 'running' || openClawStatus?.phase === 'ready';
+
+  /**
+   * 就绪后把等待面板多留一拍，让进度条走到 100% 再退场。
+   * 不留这一下的话 phase 一变成 running 面板就卸载，进度条永远停在八十几就没了，
+   * 读起来像"没走完"（2026-09-23 反馈）。启动失败或发送中断不走补满，直接退场，
+   * 免得等待面板和失败浮层打架。
+   */
+  const [enginePreparingHold, setEnginePreparingHold] = useState(false);
+  useEffect(() => {
+    if (isEngineStarting) {
+      setEnginePreparingHold(true);
+      return;
+    }
+    if (!enginePreparingHold) return;
+    const timer = window.setTimeout(
+      () => setEnginePreparingHold(false),
+      isEngineReadyForPreparing ? ENGINE_PREPARING_HOLD_MS : 0,
+    );
+    return () => window.clearTimeout(timer);
+  }, [isEngineStarting, enginePreparingHold, isEngineReadyForPreparing]);
+
+  // 这里原先有一道 `if (!isInitialized) return <加载中>` 的启动门，2026-09-24 删除：
+  // 它把 await coworkService.init() + 一次引擎状态 IPC 的结果当成了渲染前置条件，
+  // 于是冷启动时窗口 show 出来先是一屏白底"加载中…"（用户反馈"启动为什么有加载中"），
+  // 与 index.html 里早已定下的口径冲突 —— React 挂载后直接渲染对话主界面，引擎/数据
+  // 初始化一律后台进行。init 仍在下面的 useEffect 里照跑（内部各阶段自带 12s 超时，
+  // 失败也不抛），只是不再 gate 渲染：数据回来时 Redux 自然填充首页。
+
+  // Non-engine-blocking statuses (not_installed/installing/error) float below
+  // the title bar as a lightweight notice. The engine's own `starting` phase is
+  // deliberately silent: the conversation view stays usable and the user is not
+  // shown any "engine starting" chrome while typing.
+  const shouldShowEngineStatus = Boolean(
+    openClawStatus
+    && openClawStatus.phase !== 'running'
+    && openClawStatus.phase !== 'ready'
+    && openClawStatus.phase !== 'starting',
+  );
+  const isEngineError = openClawStatus?.phase === 'error';
+  const isEngineReady = isOpenClawReadyForSession(openClawStatus);
+
+  // 用户没动之前引擎的 starting 阶段对用户完全静默：首启那 20～40 秒里右侧就是一个
+  // 普通空首页（与上面 shouldShowEngineStatus 排除 starting 同一套口径），不再整屏接管。
+  //
+  // 但用户一旦把消息发出去，这一轮就排在 ensureOpenClawRunningForCowork 上等引擎了，
+  // 等待必须有可视反馈。两个分支共用这一个条件：
+  // 会话里是对话流中的等待面板（上方还留着用户自己的消息）；首页是会话尚未落库时的形态
+  // —— startSession 要先等引擎起来才返回，这段时间 currentSession 还是 null，右侧仍停在
+  // 首页，所以首页也必须挂同一块面板，否则冷启动那 20～40 秒看起来就是"点了没反应"。
+  // 就绪后的补满期由 enginePreparingHold 一并算进来（见上面那个 effect）。
+  const isEnginePreparing = isEngineStarting || enginePreparingHold;
+
+  const homeHeader = (
+    <div className="draggable relative z-10 flex h-12 items-center justify-between px-4 shrink-0">
+      <div className="non-draggable h-8 flex items-center">
+        {isSidebarCollapsed && !isWindows && (
+          <div className="flex items-center gap-1 mr-2 pl-[68px]">
+            <button
+              type="button"
+              onClick={onToggleSidebar}
+              className="h-8 w-8 inline-flex items-center justify-center rounded-lg text-secondary hover:bg-surface-raised transition-colors"
+            >
+              <SidebarToggleIcon className="h-4 w-4" isCollapsed={true} />
+            </button>
+            <button
+              type="button"
+              onClick={onNewChat}
+              className="h-8 w-8 inline-flex items-center justify-center rounded-lg text-secondary hover:bg-surface-raised transition-colors"
+            >
+              <SidebarMenuIcon name={SidebarMenuIconName.NewTask} className="h-4 w-4" />
+            </button>
+            {updateBadge}
+          </div>
+        )}
+      </div>
+      <div className="non-draggable flex items-center">
+        {startupCreditEntry.available && (
+          <button
+            type="button"
+            onClick={() => openStartupCreditCampaign()}
+            className="mr-2 inline-flex h-8 max-w-[240px] items-center gap-2 rounded-full border border-[#F0B58E] bg-[#FFF7F0] px-3 text-xs font-medium text-[#7C351C] shadow-[0_3px_12px_rgba(235,94,40,0.16)] transition-colors hover:border-[#E89C6C] hover:bg-[#FFEBDD] dark:border-[#704530] dark:bg-[#352A25] dark:text-[#F5C4A5] dark:shadow-[0_3px_14px_rgba(0,0,0,0.32)] dark:hover:bg-[#403029]"
+          >
+            <img
+              src={startupCreditEntryGiftUrl}
+              alt=""
+              aria-hidden="true"
+              className="startup-credit-entry-gift h-5 w-5 shrink-0"
+            />
+            <span className="truncate">
+              {startupCreditEntry.label || i18nService.t('startupCreditMenuEntry')}
+            </span>
+          </button>
+        )}
+      </div>
+    </div>
+  );
+
+// Non-blocking engine states (ready/not_installed/installing) float below
+  // the title bar as a lightweight notice; starting and blocking startup
+  // failures render as global overlays in App.tsx.
+  const engineStatusBanner = shouldShowEngineStatus && !isEngineError && openClawStatus ? (
+    <div className="pointer-events-none absolute inset-x-0 top-14 z-30 flex justify-center px-4">
+      <div className="pointer-events-auto w-full max-w-xl rounded-2xl border border-amber-200 bg-surface p-4 shadow-lg animate-fade-in-down dark:border-amber-900/60">
+        <div className="flex items-start gap-3">
+          <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-amber-50 text-amber-600 dark:bg-amber-950/40 dark:text-amber-400">
+            <ExclamationTriangleIcon className="h-5 w-5" />
+          </span>
+          <div className="min-w-0 flex-1">
+            <div className="text-sm font-medium text-foreground">
+              {resolveEngineStatusText(openClawStatus)}
+              {typeof openClawStatus.progressPercent === 'number' && (
+                <span className="ml-1 font-normal text-secondary">
+                  ({Math.round(openClawStatus.progressPercent)}%)
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
+        <div className="mt-3 flex items-center justify-between gap-3">
+          <button
+            type="button"
+            onClick={() => onRequestAppSettings?.({ initialTab: 'coworkAgentEngine' })}
+            className="text-xs text-secondary underline-offset-2 transition-colors hover:text-foreground hover:underline"
+          >
+            {i18nService.t('coworkOpenClawGoToSettingsInstall')}
+          </button>
+          <button
+            type="button"
+            onClick={handleRestartGateway}
+            disabled={isRestartingGateway}
+            className="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-border bg-surface px-3 text-xs font-medium text-foreground transition-colors hover:bg-surface-raised disabled:cursor-not-allowed disabled:opacity-60 active:scale-[0.98]"
+          >
+            {isRestartingGateway && (
+              <ArrowPathIcon className="h-3.5 w-3.5 animate-spin" />
+            )}
+            {i18nService.t('coworkOpenClawRestartGateway')}
+          </button>
+        </div>
+      </div>
+    </div>
+  ) : null;
+
+  return (
+    <div data-skin-cowork="true" className="relative flex-1 flex flex-col bg-surface dark:bg-background h-full">
+      {/*
+        Skin backdrop/ambient are deferred until the engine is running. During
+        the startup splash they sit hidden under the opaque z-100 overlay, yet
+        the GPU still allocates a full-window ~1800×1000 texture + gradient/
+        blur layers at the exact moment the compositor is already rasterizing
+        the animated progress screen. On low-end machines (512MB VRAM) that
+        burst glitches the whole window to white for ~1s then recovers (AI 换肤
+        only — built-in themes have no such texture). Rendering after `running`
+        keeps the critical startup frames free of skin compositor work; the
+        backdrop is invisible under the splash anyway.
+      */}
+      {isEngineReady && (
+        <SkinBackdrop
+          variant={shouldPresentConversation
+            ? SkinBackdropVariant.Conversation
+            : SkinBackdropVariant.Home}
+        />
+      )}
+      {isEngineReady && <SkinAmbientEffects visible={!shouldPresentConversation} />}
+
+      {/* 引擎启动窗口期：整块接管右侧对话区，而不是在对话流里嵌一块卡片。
+          冷启动那十几二十秒里这就是主视觉，用户刚发的消息被暂时盖住 —— 面板自己订阅引擎
+          状态，就绪补满 100% 后由 enginePreparingHold 留驻一拍再退场。
+          顶栏（homeHeader）留着：它是窗口拖动区（macOS 上唯一的一条）。
+          必须排在会话/首页两个分支之前：那两个分支都只在引擎就绪后才有意义。 */}
+      {isEnginePreparing ? (
+        <>
+          {/* Engine status banner for non-blocking states */}
+          {engineStatusBanner}
+
+          {/* Header */}
+          {homeHeader}
+
+          <div className="relative z-10 flex flex-1 items-center justify-center px-4">
+            <EnginePreparingPanel />
+          </div>
+        </>
+      ) : currentSession ? (
+        <div className="relative z-10 flex-1 flex flex-col h-full">
+          {engineStatusBanner}
+          <CoworkSessionDetail
+            onManageSkills={() => onShowSkills?.()}
+            onManageKits={() => onShowKits?.()}
+            onContinue={handleContinueSession}
+            onStop={handleStopSession}
+            isSidebarCollapsed={isSidebarCollapsed}
+            onToggleSidebar={onToggleSidebar}
+            onNewChat={onNewChat}
+            updateBadge={updateBadge}
+          />
+        </div>
+      ) : (
+        <>
+          {/* Engine status banner for non-blocking states */}
+          {engineStatusBanner}
+
+          {/* Header */}
+          {homeHeader}
+
+          {/* Main content */}
+          <div className="cowork-home-scroll-container relative z-10 flex-1 overflow-y-auto min-h-0">
+            <div className="cowork-home-content cowork-home-main-layout relative flex min-h-full w-full min-w-[320px] flex-col items-center justify-start px-4">
+              {/* Welcome Section - staggered entrance animation */}
+              <div data-skin-home-copy="true" className="w-full max-w-3xl text-left">
+                <div className="cowork-home-heading flex min-h-[60px] items-center gap-[18px] animate-fade-in-up">
+                  {shouldUseHomeEmblem ? (
+                    <img
+                      src={homeEmblemUrl ?? ''}
+                      alt="NextWork"
+                      draggable={false}
+                      onError={() => {
+                        if (homeEmblemUrl) setFailedHomeEmblemUrl(homeEmblemUrl);
+                      }}
+                      className="h-12 w-[60.54px] shrink-0 rounded-xl object-contain"
+                    />
+                  ) : renderHomeAgentAvatar()}
+                  <div className="min-w-0">
+                    <h2
+                      className="cowork-home-title min-w-0 text-[32px] leading-[48px] text-foreground"
+                      style={{ fontWeight: 650 }}
+                    >
+                      {currentAgentId === 'main' ? i18nService.t('coworkHomeQuestion') : homeDialogMainTitle}
+                    </h2>
+                  </div>
+                </div>
+              </div>
+
+              {/* Prompt Input Area - Large version with folder selector */}
+              <div
+                ref={homePromptLayoutRef}
+                className="cowork-home-prompt relative z-30 w-full max-w-3xl animate-fade-in-up"
+                style={{ animationDelay: '180ms', animationFillMode: 'both' }}
+              >
+                <CoworkPromptInput
+                  ref={promptInputRef}
+                  onSubmit={handleStartSession}
+                  onStop={handleStopSession}
+                  isStreaming={isStreaming}
+                  disabled={isEngineReady === false && openClawStatus?.phase === 'error'}
+                  placeholder={i18nService.t('coworkPlaceholder')}
+                  size="large"
+                  workingDirectory={effectiveHomeWorkingDirectory}
+                  onWorkingDirectoryChange={async (dir: string) => {
+                    console.warn('[CoworkView] onWorkingDirectoryChange', { dir, currentAgentId });
+                    setHomePickedFolder(dir);
+                    // 首页选中的目录一律写回当前 agent 的 working_directory —— 主 agent
+                    // 与数字员工同一条路。只留在 homePickedFolder 里是不够的：发送消息时
+                    // handleStartSession 会清掉这个"本次选中"态（那里的注释写着"该文件夹已
+                    // 通过 onWorkingDirectoryChange 写回 agent"），于是下一个新对话回显库里
+                    // 的旧目录。而主 agent 的旧目录除此之外**没有任何 UI 能改**（设置面板里
+                    // 没有"默认工作目录"控件，见 AgentWorkingDirectoryField 只服务数字员工），
+                    // 用户就会看到"不管怎么选，新建对话还是原来那个文件夹"（2026-10-09 实测）。
+                    await agentService.updateAgent(currentAgentId, { workingDirectory: dir });
+                  }}
+                  showFolderSelector={true}
+                  showModelSelector={true}
+                  showAgentSelector={true}
+                  onManageSkills={() => onShowSkills?.()}
+                  onManageKits={() => onShowKits?.()}
+                  onGoalCommand={handleStartGoalSession}
+                />
+              </div>
+
+              {/* Quick Actions */}
+              {currentAgentId === 'main' ? (
+                <div
+                  className="cowork-home-actions relative z-0 flex w-full max-w-3xl flex-col items-start animate-fade-in-up"
+                  style={{ animationDelay: '260ms', animationFillMode: 'both' }}
+                >
+                  <QuickActionBar
+                    actions={quickActions}
+                    selectedActionId={selectedActionId}
+                    onActionSelect={handleActionSelect}
+                    onTopButtonClick={handleTopButtonClick}
+                  />
+                  {selectedAction && (
+                    <div className="mt-3 w-full">
+                      <PromptPanel
+                        action={selectedAction}
+                        onPromptSelect={handleQuickActionPromptSelect}
+                      />
+                    </div>
+                  )}
+                  <CreditsResetCampaignFloat />
+                </div>
+              ) : currentAgent?.quickCommands && currentAgent.quickCommands.length > 0 ? (
+                <div
+                  className="cowork-home-actions relative z-0 flex w-full max-w-3xl flex-wrap items-center justify-start gap-1.5 animate-fade-in-up"
+                  style={{ animationDelay: '260ms', animationFillMode: 'both' }}
+                >
+                  {currentAgent.quickCommands.map((command, index) => (
+                    <button
+                      key={`${command.title}-${index}`}
+                      type="button"
+                      onClick={() => {
+                        promptInputRef.current?.setValue(command.prompt, 'template');
+                        promptInputRef.current?.focus();
+                      }}
+                      className="group flex h-9 w-auto max-w-full items-center gap-1.5 rounded-[10px] border border-border bg-surface px-3.5 py-2 text-[13px] font-normal leading-[18px] text-black transition-colors duration-150 hover:bg-surface-raised active:scale-[0.98] dark:border-white/15 dark:bg-transparent dark:text-white dark:hover:bg-white/10"
+                    >
+                      <i
+                        aria-hidden="true"
+                        className="iconfont icon-Nw_icon_wenzi inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center"
+                        style={{ fontSize: 14, lineHeight: 1 }}
+                      />
+                      <span className="min-w-0 truncate whitespace-nowrap">{command.title}</span>
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          </div>
+        </>
+      )}
+      {modelAccessPrompt && (
+        <ModelAccessPromptModal
+          promptKind={modelAccessPrompt}
+          onClose={() => setModelAccessPrompt(null)}
+        />
+      )}
+    </div>
+  );
+};
+
+export default CoworkView;

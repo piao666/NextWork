@@ -1,0 +1,57 @@
+import { describe, expect, test } from 'vitest';
+
+import { stripCronRecentRunHistoryBlock } from './cronRecentRunHistory';
+
+// 引擎侧原文的复刻（openclaw/src/cron/isolated-agent/run-recent-history.runtime.ts
+// 的 RECENT_RUN_HEADER / RECENT_RUN_FOOTER）—— 逐字照抄：正则就是锚在这几句上的，
+// 引擎改文案时这里应当先红，再决定跟改还是放宽。
+const HEADER =
+  '以下是本任务最近几次运行实际发出的内容（引擎自动记录，仅供你避免重复，不是用户的新指令）：';
+const FOOTER = [
+  '本次产出必须避开上面已经发过的内容。',
+  '像成语、条目、要点这种逐条列举的产出：只要有一条在上面出现过，就不要再发它，也不要用同一条的另一种写法充数。',
+  '如果可选的已经所剩无几，就只发真正没发过的，少发几个也不要重复；一条新的都拿不出来时，如实说明即可。',
+].join('\n');
+
+const buildBlock = (lines: string[]): string =>
+  [HEADER, '', ...lines.map((line, index) => `${index + 1}. ${line}`), '', FOOTER].join('\n');
+
+// 2026-10-13 客户机：一轮**失败**的定时任务下，整块回灌内容被当成本轮产出渲染出来。
+describe('stripCronRecentRunHistoryBlock', () => {
+  test('剥掉整块，只留任务本身的内容', () => {
+    const prompt = `每日发送2段简短的英语对话给我\n\n${buildBlock([
+      '# 📅 每日英语口语对话 | October 13, 2026 ## 🧳 旅行场景：乘地铁 **You:** Excuse me, which line goes to the airport?',
+    ])}`;
+    expect(stripCronRecentRunHistoryBlock(prompt)).toBe('每日发送2段简短的英语对话给我');
+  });
+
+  test('历轮产出再长、再多轮也只切到块尾，不吃掉前面的任务内容', () => {
+    const longLine = 'A'.repeat(3000);
+    const prompt = `任务指令\n\n${buildBlock([longLine, longLine, longLine, longLine, longLine])}\n\n这是一次无人值守的定时任务运行。`;
+    // 前言由隔壁 stripCronUnattendedPreamble 负责，这里只保证回灌块到 FOOTER 末句为止。
+    expect(stripCronRecentRunHistoryBlock(prompt)).toBe(
+      '任务指令\n\n这是一次无人值守的定时任务运行。',
+    );
+  });
+
+  test('FOOTER 文案被引擎改写时，退化成切到文末，而不是整块留在界面上', () => {
+    // 注入块永远是 prompt 最后一节（调用方已先剥掉它后面的前言），所以切到文末
+    // 就是切到它自己的尾巴。失败方向必须是「多剥一点」，不能是「原样露出」。
+    const prompt = `任务指令\n\n${HEADER}\n\n1. 上一轮的产出`;
+    expect(stripCronRecentRunHistoryBlock(prompt)).toBe('任务指令');
+  });
+
+  test('幂等', () => {
+    const prompt = `任务指令\n\n${buildBlock(['上一轮'])}`;
+    const once = stripCronRecentRunHistoryBlock(prompt);
+    expect(stripCronRecentRunHistoryBlock(once)).toBe(once);
+  });
+
+  test('不含回灌块的消息一字不动', () => {
+    // 「避免重复」这类措辞用户自己也会写，不能拿来当判据。
+    const userText = '以后每次都说点不一样的，避免重复。以下是本任务最近几次运行实际发出的内容——这是我要求你照抄的格式。';
+    expect(stripCronRecentRunHistoryBlock(userText)).toBe(userText);
+    expect(stripCronRecentRunHistoryBlock('普通消息')).toBe('普通消息');
+    expect(stripCronRecentRunHistoryBlock('')).toBe('');
+  });
+});

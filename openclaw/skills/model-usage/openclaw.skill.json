@@ -1,0 +1,23 @@
+{
+  "emoji": "📊",
+  "os": [
+    "darwin",
+    "linux"
+  ],
+  "requires": {
+    "bins": [
+      "codexbar"
+    ]
+  },
+  "install": [
+    {
+      "id": "brew-cask",
+      "kind": "brew",
+      "formula": "steipete/tap/codexbar",
+      "bins": [
+        "codexbar"
+      ],
+      "label": "Install CodexBar CLI (Homebrew)"
+    }
+  ]
+}

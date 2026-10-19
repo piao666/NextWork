@@ -1,0 +1,32 @@
+{
+  "id": "nextwork-web-search",
+  "name": "NextWork Web Search",
+  "description": "Managed WebSearch provider backed by the NextWork server.",
+  "contracts": {
+    "webSearchProviders": [
+      "nextwork"
+    ]
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "callbackUrl",
+      "secret"
+    ],
+    "properties": {
+      "callbackUrl": {
+        "type": "string",
+        "description": "Authenticated loopback callback URL owned by NextWork"
+      },
+      "secret": {
+        "type": "string",
+        "description": "Per-process bridge secret"
+      },
+      "requestTimeoutMs": {
+        "type": "number",
+        "minimum": 1000
+      }
+    }
+  }
+}

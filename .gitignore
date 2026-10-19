@@ -1,0 +1,116 @@
+# OpenClaw upstream source is ENGINE-sync managed. NOTE: kept tracked so
+# colleagues can edit engine source in this share; node_modules inside openclaw/
+# is excluded by openclaw's own .gitignore. Do NOT rm --cached this again —
+# a shared branch that drops openclaw/ breaks everyone cloning it.
+# openclaw/
+
+build/*
+!build/entitlements.mac.plist
+!build/icons/
+!build/icons/**
+release/
+# release/ 里的安装包被浏览器/下载器落到项目根目录时的残留目录与未完成下载文件
+# （如「诊断包」「诊断包(1)」；.crdownload 是浏览器的半成品后缀）。
+# 2026-09-29：这两个目录已核实为 0.3.4 安装包的下载残片（仅下了 10%，尾部 374MB 全零空洞），
+# 已删除释放 838MB。规则保留，防止后续下载再次落到根目录。
+诊断包*/
+*.crdownload
+*.crdownload.*
+node_modules
+.pnpm-store/
+dist
+dist-electron
+.DS_Store
+.env
+.claude/
+__pycache__/
+.codebuddy/
+.work/
+.idea/
+vendor/openclaw-runtime/
+vendor/openclaw-plugins/
+vendor/openclaw-runtime.backup/
+vendor/dsh-runtime/
+
+# Tar archives generated during Windows packaging
+build-tar/
+
+# Bundled PortableGit for Windows builds (downloaded via scripts/setup-mingit.js)
+resources/mingit/
+resources/MinGit-*.zip
+resources/PortableGit-*.7z.exe
+resources/python-win/
+resources/python-*.zip
+
+# SKILLs runtime files
+SKILLs/**/.connection
+SKILLs/**/.server.log
+SKILLs/**/.server.pid
+SKILLs/**/.venv/
+
+package-lock.json
+
+nul
+.work.env
+.keyfrom-build/
+
+.playwright-mcp/
+.cowork-temp/
+.sisyphus/
+.dev-run-logs/
+.codex/run-logs/
+
+# Local package-manager caches and development logs
+.cache/
+.tmp/
+debug.log
+electron-*.log
+npm-install*.log
+vite-dev.log
+.port5175-run.log
+.tmp-*.log
+SKILLs/**/.qa-server.*.log
+# Packaged diagnostic log dumps (nextwork-logs-<timestamp>.zip) — never source.
+nextwork-logs-*.zip
+
+# Editor-local files
+.vscode/
+
+# 历史上的根目录 sandbox 运行时目录（现已不存在）。必须锚定 /，否则会误伤
+# openclaw/src/agents/sandbox、openclaw/scripts/docker/sandbox 等源码子树。
+/sandbox/
+
+# Accidentally committed git hook files outside git-hooks/
+**/**/post-commit
+openspec/
+*.p12
+.superpowers/
+.diagram/
+
+# Local notes and temporary OpenClaw checkouts
+api.md
+MODEL_AUTH_CHANGED.md
+openclaw-clean-*/
+openclaw.corrupt-*/
+
+# Legacy nested project directory left by pre-flatten worktrees
+LobsterAI/
+
+# Engine diagnostic notes (local-only, not part of the codebase — user request 2026-08-10)
+docs/engine-diagnostics/
+
+# Local build/install artifacts and debug leftovers (pruned 2026-08-16)
+install-timing.log
+main-*.log
+tsconfig.node.tsbuildinfo
+win-resources.tar
+unpack-cfmind.cjs
+.claude-backup/
+release-lockfree/
+
+# Debug scripts and throwaway artifacts (local-only, not part of the codebase)
+_tmp_*
+delpaths.txt
+electron-smoke.log
+# Volcengine ASR 本地凭证（dev/userData 手工放置，绝不入库）
+volcAsrCredentials.local.json

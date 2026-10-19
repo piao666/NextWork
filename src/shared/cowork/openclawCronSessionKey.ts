@@ -1,0 +1,86 @@
+export interface OpenClawCronSessionKey {
+  agentId: string | null;
+  scheduledTaskId: string;
+  cacheKey: string;
+}
+
+export const OpenClawCronRunMetadataKey = {
+  SessionKey: 'openclawCronRunSessionKey',
+  EntryIndex: 'openclawCronRunEntryIndex',
+} as const;
+
+const LEGACY_CRON_SESSION_KEY_RE = /^cron:([^:\s]+)$/i;
+const AGENT_CRON_SESSION_KEY_RE = /^agent:([^:]+):cron:([^:\s]+)(?::run:(.+))?$/i;
+
+/**
+ * 一个 job 的规范 cacheKey —— 「同一个 job 的身份」只有这一种写法。
+ *
+ * 单独导出是因为它还有一个**反向**用途：换绑（超限卡片「新建对话」）时要先按这个键
+ * 把该 job 的绑定写进去，而调用方手里只有 jobId、没有 sessionKey。键的拼法只留这一处
+ * 定义，免得两边各写一份字面量、哪天改了其中一处就静默各认各的。
+ */
+export const buildOpenClawCronCacheKey = (scheduledTaskId: string): string => (
+  `cron:${scheduledTaskId.trim()}`
+);
+
+/** Parse the OpenClaw session keys used for isolated scheduled-task runs. */
+export const parseOpenClawCronSessionKey = (
+  sessionKey: string,
+): OpenClawCronSessionKey | null => {
+  const legacyMatch = sessionKey.match(LEGACY_CRON_SESSION_KEY_RE);
+  if (legacyMatch) {
+    const scheduledTaskId = legacyMatch[1];
+    return {
+      agentId: null,
+      scheduledTaskId,
+      cacheKey: buildOpenClawCronCacheKey(scheduledTaskId),
+    };
+  }
+
+  const agentMatch = sessionKey.match(AGENT_CRON_SESSION_KEY_RE);
+  if (!agentMatch) return null;
+
+  const agentId = agentMatch[1];
+  const scheduledTaskId = agentMatch[2];
+  // cacheKey 是「同一个 job 的身份」，只认 scheduledTaskId —— 刻意不含 agentId，
+  // 也不含 runId。引擎对同一个 job 会同时用两种写法广播事件：
+  //
+  //   cron:<jobId>                             （legacy，finish/settle 路径实测在用）
+  //   agent:<agentId>:cron:<jobId>:run:<runId> （agent 事件流）
+  //
+  // 以前这里按写法分开缓存，于是同一个 job 拿到两个 cacheKey、两套绑定、两个本地
+  // 会话。IM 播报的归属判定只在新写法那条上生效，legacy 那条是「两个轮询缓存都还
+  // 空着」时建出来的本地 "[定时]" 会话，之后永久残留 —— 2026-09-27 实测
+  // [钉钉] 私聊 与 [定时] 27822e75 各落了一份一模一样的播报正文。
+  //
+  // 更重的是副作用：handleAgentEvent 的防串台闸要求「按 runId 解析」与「按
+  // sessionKey 解析」结果一致，两边分属两个会话时整轮事件被逐条丢弃
+  // （sessionId mismatch, dropping，当天 749 次），内容只能靠收尾后从
+  // chat.history 回灌。归一后两种写法回落到同一个 cacheKey，该闸自然不再触发。
+  //
+  // jobId 是 UUID，全局唯一，所以省掉 agentId 不会让不同 agent 撞车。
+  return {
+    agentId,
+    scheduledTaskId,
+    cacheKey: buildOpenClawCronCacheKey(scheduledTaskId),
+  };
+};
+
+export const isOpenClawCronSessionKey = (sessionKey: string): boolean => (
+  parseOpenClawCronSessionKey(sessionKey) !== null
+);
+
+/** Identify a cron transcript independently of the routing alias used to read it. */
+export const resolveOpenClawCronRunHistoryKey = (
+  sessionKey: string,
+  historySessionId: unknown,
+): string | null => {
+  const cronKey = parseOpenClawCronSessionKey(sessionKey);
+  if (!cronKey) return null;
+
+  // A base alias can advance between sessions.list and chat.history. Use the
+  // identity returned with the messages; only explicit run keys can stand alone.
+  const runId = (typeof historySessionId === 'string' ? historySessionId.trim() : '')
+    || sessionKey.match(AGENT_CRON_SESSION_KEY_RE)?.[3]?.trim();
+  return runId ? `${cronKey.cacheKey}:run:${runId}` : null;
+};

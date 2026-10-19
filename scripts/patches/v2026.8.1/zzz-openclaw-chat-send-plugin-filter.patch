@@ -1,0 +1,337 @@
+diff --git a/packages/gateway-protocol/src/schema/logs-chat.ts b/packages/gateway-protocol/src/schema/logs-chat.ts
+index b6ec01c..2fcd3ed 100644
+--- a/packages/gateway-protocol/src/schema/logs-chat.ts
++++ b/packages/gateway-protocol/src/schema/logs-chat.ts
+@@ -182,6 +182,10 @@ export const ChatSendParamsSchema = closedObject({
+   cwd: Type.Optional(Type.String()),
+   skillFilter: Type.Optional(Type.Array(NonEmptyString)),
+   toolsAllow: Type.Optional(Type.Array(NonEmptyString)),
++  // Per-turn plugin filter: plugin-owned tools outside this list are withheld
++  // for the turn; core tools are never narrowed. Mirrors skillFilter's
++  // omit-vs-empty contract (omitted = no opinion, [] = no plugins).
++  pluginFilter: Type.Optional(Type.Array(NonEmptyString)),
+   intent: Type.Optional(ChatSendIntentSchema),
+   thinking: Type.Optional(Type.String()),
+   fastMode: Type.Optional(Type.Union([Type.Boolean(), Type.Literal("auto")])),
+diff --git a/src/agents/command/attempt-execution.ts b/src/agents/command/attempt-execution.ts
+index 1c76ed1..85069c2 100644
+--- a/src/agents/command/attempt-execution.ts
++++ b/src/agents/command/attempt-execution.ts
+@@ -1300,6 +1300,7 @@ export function runAgentAttempt(params: {
+     bootstrapContextMode: params.opts.bootstrapContextMode,
+     bootstrapContextRunKind: params.opts.bootstrapContextRunKind,
+     toolsAllow: runtimeToolsAllow,
++    pluginFilter: params.opts.pluginFilter,
+     runtimePluginToolGrant: params.opts.runtimePluginToolGrant,
+     trustedInternalHandoff: trustedSubagentAnnounceHandoff
+       ? params.opts.trustedInternalHandoff
+diff --git a/src/agents/command/types.ts b/src/agents/command/types.ts
+index a1eacff..2d8eeb5 100644
+--- a/src/agents/command/types.ts
++++ b/src/agents/command/types.ts
+@@ -119,6 +119,12 @@ export type AgentCommandOpts = {
+   allowModelOverride?: boolean;
+   /** Optional runtime tool allow-list; when set, only these tools are exposed for this run. */
+   toolsAllow?: string[];
++  /**
++   * Optional per-turn plugin filter; plugin-owned tools outside this list are
++   * withheld for this run. Orthogonal to `toolsAllow`: core tools are never
++   * narrowed by it.
++   */
++  pluginFilter?: string[];
+   /** Trusted owner-scoped plugin tool grant; normal policy and deny rules still apply. */
+   runtimePluginToolGrant?: RuntimePluginToolGrant;
+   /** Consumed in-process subagent-completion capability; never accepted from public RPC params. */
+diff --git a/src/agents/embedded-agent-runner/run/attempt-tool-construction-plan.ts b/src/agents/embedded-agent-runner/run/attempt-tool-construction-plan.ts
+index b6ed003dc..a31bcb177 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-tool-construction-plan.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-tool-construction-plan.ts
+@@ -89,6 +89,75 @@ export function applyEmbeddedAttemptToolsAllow<T extends { name: string }>(
+   }, tools);
+ }
+ 
++/**
++ * Engine-owned bundled capabilities that are not user-installed plugins. The
++ * installed-plugin directory this filter is built from never lists them, so
++ * leaving them inside the plugin dimension would make the filter one-way:
++ * naming any plugin would drop every bundled MCP/LSP tool for the turn, and no
++ * filter entry could ever name them back. They are treated as owned by nobody
++ * and always survive.
++ *
++ * If MCP/LSP tools ever become selectable through this dimension, this
++ * exemption has to go with it.
++ */
++const PLUGIN_FILTER_EXEMPT_PLUGIN_IDS: ReadonlySet<string> = new Set(["bundle-mcp", "bundle-lsp"]);
++
++/**
++ * Applies the turn's plugin filter to a concrete tool list: plugin-owned tools
++ * whose registration names a plugin outside the filter are dropped, everything
++ * else survives.
++ *
++ * This is deliberately NOT a second `applyEmbeddedAttemptToolsAllow`. A
++ * `toolsAllow` entry is evaluated against the whole tool surface, so asking it
++ * for "just this plugin" also removes every core tool the caller forgot to
++ * enumerate (the runtime says so itself: "Allowlist contains only plugin
++ * entries; core tools will not be available."). Here the plugin dimension is
++ * additive: a tool with no plugin ownership metadata — a core tool, or a
++ * wrapper that dropped its metadata — is never narrowed by this filter, and
++ * neither are the exempt bundled capabilities above. The caller therefore
++ * cannot break the core surface, or lose MCP/LSP tools, by naming a plugin.
++ *
++ * Follows the skillFilter two-way contract: `undefined` leaves every plugin
++ * tool in place (the caller has no plugin opinion for this turn), while an
++ * explicit empty list keeps none of them (the caller means "no plugins").
++ */
++export function applyEmbeddedAttemptPluginFilter<T extends { name: string }>(
++  tools: T[],
++  pluginFilter?: readonly string[],
++  options?: {
++    toolMeta?: (tool: T) => { pluginId: string } | undefined;
++  },
++): T[] {
++  if (pluginFilter === undefined) {
++    return tools;
++  }
++  const toolMeta = options?.toolMeta;
++  if (!toolMeta) {
++    return tools;
++  }
++  const allowed = new Set(
++    pluginFilter.map((entry) => normalizeToolPolicyName(entry)).filter((entry) => entry.length > 0),
++  );
++  return tools.filter((tool) => {
++    const meta = toolMeta(tool);
++    // No plugin ownership: a core tool, or a wrapper that dropped its
++    // metadata. Outside the plugin dimension this filter governs.
++    if (!meta) {
++      return true;
++    }
++    const pluginId = normalizeToolPolicyName(meta.pluginId);
++    if (!pluginId) {
++      return true;
++    }
++    // Bundled MCP/LSP capabilities carry plugin ownership on paper but are
++    // never in the filter's candidate list; keep them out of the one-way trap.
++    if (PLUGIN_FILTER_EXEMPT_PLUGIN_IDS.has(pluginId)) {
++      return true;
++    }
++    return allowed.has(pluginId);
++  });
++}
++
+ /**
+  * Adds host-required tools to a narrowed runtime allowlist. Wildcard and
+  * undefined allowlists already cover every required tool.
+
+
+diff --git a/src/agents/embedded-agent-runner/run/attempt-tool-prepare.ts b/src/agents/embedded-agent-runner/run/attempt-tool-prepare.ts
+index 22f988f..20a7cf5 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-tool-prepare.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-tool-prepare.ts
+@@ -47,6 +47,7 @@ import { log } from "../logger.js";
+ import { resolveAttemptToolPolicyMessageProvider } from "./attempt-run-decisions.js";
+ import { resolveAttemptSpawnWorkspaceDir } from "./attempt-thread-helpers.js";
+ import {
++  applyEmbeddedAttemptPluginFilter,
+   applyEmbeddedAttemptToolsAllow,
+   resolveEmbeddedAttemptToolConstructionPlan,
+ } from "./attempt-tool-construction-plan.js";
+@@ -394,7 +395,15 @@ export function prepareEmbeddedAttemptToolBase(params: {
+           toolMeta: (tool) => getPluginToolMeta(tool),
+         });
+         params.markCoreToolStage("attempt:tools-allow");
+-        return filteredTools;
++        // Per-turn plugin window: narrows plugin-owned tools to the plugins this
++        // turn named, leaving the core surface exactly as toolsAllow left it.
++        // Undefined (the default) keeps every plugin tool in place.
++        const pluginFilteredTools = applyEmbeddedAttemptPluginFilter(
++          filteredTools,
++          attempt.pluginFilter,
++          { toolMeta: (tool) => getPluginToolMeta(tool) },
++        );
++        return pluginFilteredTools;
+       })();
+   const toolsRaw = inspectingCodeModeRecovery
+     ? constructedToolsRaw.filter((tool) => normalizeToolPolicyName(tool.name) === "read")
+diff --git a/src/agents/embedded-agent-runner/run/params.ts b/src/agents/embedded-agent-runner/run/params.ts
+index 1b62c01..34de0c4 100644
+--- a/src/agents/embedded-agent-runner/run/params.ts
++++ b/src/agents/embedded-agent-runner/run/params.ts
+@@ -299,6 +299,14 @@ export type RunEmbeddedAgentParams = {
+   bootstrapContextRunKind?: BootstrapContextRunKind;
+   /** Optional tool allow-list; when set, only these tools are sent to the model. */
+   toolsAllow?: string[];
++  /**
++   * Optional per-turn plugin filter: plugin-owned tools whose registration
++   * names a plugin outside this list are withheld for the run. Core and bundle
++   * tools are never affected — unlike `toolsAllow`, which narrows the whole
++   * tool surface and takes the core tools with it. Unset keeps every plugin
++   * tool in place; an explicit empty list withholds all of them.
++   */
++  pluginFilter?: string[];
+   /** Preserve the visible tool schemas while allowing execution only for these names. */
+   toolExecutionAllow?: readonly string[];
+   /** Exact attempt authority attached to the active steering backend. */
+diff --git a/src/auto-reply/dispatch.ts b/src/auto-reply/dispatch.ts
+index 08ac755..62240b1 100644
+--- a/src/auto-reply/dispatch.ts
++++ b/src/auto-reply/dispatch.ts
+@@ -68,6 +68,24 @@ function applyRuntimeToolsAllow(
+   };
+ }
+
++/**
++ * Mirrors `applyRuntimeToolsAllow` for the per-turn plugin filter. Kept
++ * separate because the two lists are orthogonal: `toolsAllow` narrows the
++ * whole tool surface, `pluginFilter` only withholds plugin-owned tools.
++ */
++function applyRuntimePluginFilter(
++  replyOptions: InternalDispatchReplyOptions | undefined,
++  pluginFilter: string[] | undefined,
++): InternalDispatchReplyOptions | undefined {
++  if (pluginFilter === undefined) {
++    return replyOptions;
++  }
++  return {
++    ...replyOptions,
++    pluginFilter,
++  };
++}
++
+ function resolveForegroundReplyOrderKey(finalized: FinalizedMsgContext): string | undefined {
+   const sessionKey = normalizeOptionalString(finalized.SessionKey);
+   const channel =
+@@ -201,6 +219,7 @@ export async function dispatchInboundMessage(params: {
+   cfg: OpenClawConfig;
+   dispatcher: ReplyDispatcher;
+   toolsAllow?: string[];
++  pluginFilter?: string[];
+   replyOptions?: InternalDispatchReplyOptions;
+   replyResolver?: InternalGetReplyFromConfig;
+   dispatchReplyFromConfig?: DispatchReplyFromConfig;
+@@ -210,7 +229,10 @@ export async function dispatchInboundMessage(params: {
+   outboundHooks?: "enabled" | "disabled";
+   onSettled?: () => void | Promise<void>;
+ }): Promise<DispatchInboundResult> {
+-  const replyOptions = applyRuntimeToolsAllow(params.replyOptions, params.toolsAllow);
++  const replyOptions = applyRuntimePluginFilter(
++    applyRuntimeToolsAllow(params.replyOptions, params.toolsAllow),
++    params.pluginFilter,
++  );
+   const replyPayloadRunState = params.replyPayloadRunState ?? {
+     runId: replyOptions?.runId,
+   };
+@@ -402,6 +424,7 @@ type PlainInboundDispatcherParams = {
+   cfg: OpenClawConfig;
+   dispatcherOptions: ReplyDispatcherOptions;
+   toolsAllow?: string[];
++  pluginFilter?: string[];
+   replyOptions?: InternalDispatchReplyOptions;
+   replyResolver?: InternalGetReplyFromConfig;
+   onSessionMetadataChanges?: (changes: CommandSessionMetadataChange[]) => void;
+@@ -447,6 +470,7 @@ async function dispatchInboundMessageWithPlainDispatcherCore(
+     cfg: params.cfg,
+     dispatcher,
+     toolsAllow: params.toolsAllow,
++    pluginFilter: params.pluginFilter,
+     replyResolver: params.replyResolver,
+     replyOptions: params.replyOptions,
+     replyPayloadRunState,
+@@ -460,6 +484,7 @@ export async function dispatchInboundMessageWithDispatcher(params: {
+   cfg: OpenClawConfig;
+   dispatcherOptions: ReplyDispatcherOptions;
+   toolsAllow?: string[];
++  pluginFilter?: string[];
+   replyOptions?: InternalDispatchReplyOptions;
+   replyResolver?: InternalGetReplyFromConfig;
+ }): Promise<DispatchInboundResult> {
+@@ -474,6 +499,7 @@ export async function dispatchInboundMessageWithProjectedDispatcher(params: {
+   cfg: OpenClawConfig;
+   dispatcherOptions: ProjectedOptions;
+   toolsAllow?: string[];
++  pluginFilter?: string[];
+   replyOptions?: InternalDispatchReplyOptions;
+   replyResolver?: InternalGetReplyFromConfig;
+   onSessionMetadataChanges?: (changes: CommandSessionMetadataChange[]) => void;
+diff --git a/src/auto-reply/get-reply-options.types.ts b/src/auto-reply/get-reply-options.types.ts
+index 9a09028..be782e4 100644
+--- a/src/auto-reply/get-reply-options.types.ts
++++ b/src/auto-reply/get-reply-options.types.ts
+@@ -197,6 +197,13 @@ export type GetReplyOptions = {
+   disableTools?: boolean;
+   /** Runtime tool allow-list for this turn. Empty means no tools. */
+   toolsAllow?: string[];
++  /**
++   * Per-turn plugin filter: plugin-owned tools outside this list are withheld
++   * for the turn. Orthogonal to `toolsAllow` — core and bundle tools are never
++   * narrowed by it. Unset keeps every plugin tool; an explicit empty list
++   * withholds all of them.
++   */
++  pluginFilter?: string[];
+   /** If true, include the heartbeat response tool for structured heartbeat outcomes. */
+   enableHeartbeatTool?: boolean;
+   /** If true, keep the heartbeat response tool available even under narrow tool profiles. */
+diff --git a/src/auto-reply/reply/agent-runner-embedded-candidate.ts b/src/auto-reply/reply/agent-runner-embedded-candidate.ts
+index 6105189..5bf08c3 100644
+--- a/src/auto-reply/reply/agent-runner-embedded-candidate.ts
++++ b/src/auto-reply/reply/agent-runner-embedded-candidate.ts
+@@ -221,6 +221,7 @@ export async function runEmbeddedFallbackCandidate(
+         toolProgressDetail: turn.toolProgressDetail,
+         suppressToolErrorWarnings: turn.opts?.suppressToolErrorWarnings,
+         toolsAllow: turn.opts?.toolsAllow,
++        pluginFilter: turn.opts?.pluginFilter,
+         disableTools: turn.opts?.disableTools,
+         toolAuthorityFingerprint: resolveFollowupRunToolAuthorityFingerprint(
+           turn.followupRun,
+diff --git a/src/gateway/server-methods/chat-send-agent-dispatch.ts b/src/gateway/server-methods/chat-send-agent-dispatch.ts
+index 439fe3b..99715aa 100644
+--- a/src/gateway/server-methods/chat-send-agent-dispatch.ts
++++ b/src/gateway/server-methods/chat-send-agent-dispatch.ts
+@@ -66,6 +66,7 @@ type StartChatDispatchParams = {
+   client: GatewayRequestHandlerOptions["client"];
+   context: GatewayRequestHandlerOptions["context"];
+   toolsAllow?: string[];
++  pluginFilter?: string[];
+   skillWorkshopProposalRevision?: SkillWorkshopProposalRevisionConstraint;
+   cronCreatorAuthority: ReturnType<ChatSendExternalAuthorityAdmission["resolve"]>;
+   externalAuthorityAdmission: ChatSendExternalAuthorityAdmission | undefined;
+@@ -96,6 +97,7 @@ export function startChatDispatch(params: StartChatDispatchParams): void {
+     client,
+     context,
+     toolsAllow,
++    pluginFilter,
+     skillWorkshopProposalRevision,
+     cronCreatorAuthority,
+     externalAuthorityAdmission,
+@@ -277,6 +279,7 @@ export function startChatDispatch(params: StartChatDispatchParams): void {
+               ctx,
+               cfg,
+               toolsAllow,
++              pluginFilter,
+               dispatcherOptions: replyDispatch.dispatcherOptions,
+               onSessionMetadataChanges: (changes) =>
+                 changes.forEach((change) => emitSessionsChanged(context, change)),
+diff --git a/src/gateway/server-methods/chat-send-handler.ts b/src/gateway/server-methods/chat-send-handler.ts
+index 2914561..5cb4663 100644
+--- a/src/gateway/server-methods/chat-send-handler.ts
++++ b/src/gateway/server-methods/chat-send-handler.ts
+@@ -391,6 +391,7 @@ async function handleChatSendWithOptions(
+       client,
+       context,
+       toolsAllow: normalizedRequest.value.p.toolsAllow ?? options?.toolsAllow,
++      pluginFilter: normalizedRequest.value.p.pluginFilter,
+       skillWorkshopProposalRevision: options?.skillWorkshopProposalRevision,
+       cronCreatorAuthority,
+       externalAuthorityAdmission,
+diff --git a/src/gateway/server-methods/chat-send-request.ts b/src/gateway/server-methods/chat-send-request.ts
+index 2fb1cae..4e44ac3 100644
+--- a/src/gateway/server-methods/chat-send-request.ts
++++ b/src/gateway/server-methods/chat-send-request.ts
+@@ -40,6 +40,7 @@ type ChatSendRequestParams = {
+   cwd?: string;
+   skillFilter?: string[];
+   toolsAllow?: string[];
++  pluginFilter?: string[];
+   intent?: ChatSendIntent;
+   thinking?: string;
+   fastMode?: FastMode;

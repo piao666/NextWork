@@ -1,0 +1,19 @@
+{
+  "emoji": "📧",
+  "requires": {
+    "bins": [
+      "himalaya"
+    ]
+  },
+  "install": [
+    {
+      "id": "brew",
+      "kind": "brew",
+      "formula": "himalaya",
+      "bins": [
+        "himalaya"
+      ],
+      "label": "Install Himalaya (brew)"
+    }
+  ]
+}

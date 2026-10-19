@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>NextWork</title>
+    <!-- Google Fonts: Barlow (DIN 替代字体) -->
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600;700&display=swap" rel="stylesheet" />
+    <!-- 主题预设与启动计时锚点：抽成外部文件（生产 CSP `script-src 'self'` 禁 inline script，
+         内联脚本会被拦导致首帧主题失效）。注意须先于 React bundle 同步加载。 -->
+    <script src="/theme-preset.js"></script>
+  </head>
+  <body>
+    <!-- 启动期不再放全屏静态 splash（"AI 引擎启动中"）。React 挂载后直接渲染对话
+         主界面；引擎启动进度由 EngineStartupOverlay 以非阻塞薄条呈现。窗口 show 前
+         首帧为纯背景色（backgroundColor 由 main 进程按主题设置）。 -->
+    <div id="root"></div>
+    <link rel="stylesheet" href="/iconfont/iconfont.css" />
+    <script type="module" src="/src/renderer/main.tsx"></script>
+  </body>
+</html>

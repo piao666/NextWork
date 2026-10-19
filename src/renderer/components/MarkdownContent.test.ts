@@ -1,0 +1,322 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+
+import postcss from 'postcss';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { expect, test } from 'vitest';
+
+import MarkdownContent, {
+  getLargeMarkdownPreview,
+  isInternalHref,
+  safeUrlTransform,
+  shouldUseLargeMarkdownPreview,
+} from './MarkdownContent';
+
+test('file link text inherits its format color instead of overriding it with theme blue', () => {
+  const css = postcss.parse(readFileSync(path.resolve('src/renderer/index.css'), 'utf8'));
+  const colors: string[] = [];
+  css.walkRules('.markdown-file-link', rule => {
+    rule.walkDecls('color', declaration => { colors.push(declaration.value); });
+  });
+  expect(colors).toEqual(['inherit']);
+});
+
+test('renders local document links with format-specific colors without changing web links', () => {
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: '[report.docx](file:///C:/project/report.docx) [website](https://example.com)',
+  }));
+  const fileLink = html.match(/<a[^>]*href="file:[^>]*>/)?.[0];
+  const webLink = html.match(/<a[^>]*href="https:[^>]*>/)?.[0];
+
+  expect(fileLink).toContain('rounded-[4px]');
+  expect(fileLink).toContain('color:#4E8FE0');
+  expect(fileLink).toContain('background-color:rgba(78, 143, 224, 0.12)');
+  expect(fileLink).not.toContain('text-white');
+  expect(html).not.toContain('brightness-0 invert');
+  expect(webLink).not.toContain('bg-[#294AFB]');
+  expect(webLink).toContain('text-primary');
+});
+
+test('keeps the file icon beside a wrapping long path in narrow conversation columns', () => {
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: '[C:\\Users\\25512\\NextWork\\project\\今日AI新闻速览_20261009.docx](file:///C:/Users/25512/NextWork/project/report.docx)',
+  }));
+  const fileLink = html.match(/<a[^>]*href="file:[\s\S]*?<\/a>/)?.[0];
+
+  expect(fileLink).toContain('min-w-0 max-w-full flex-nowrap items-center');
+  expect(fileLink).not.toContain('flex-wrap');
+  expect(fileLink).toContain('h-3.5 w-3.5 shrink-0');
+  expect(fileLink).toContain('markdown-file-link min-w-0 flex-1 break-words [overflow-wrap:anywhere]');
+  expect(fileLink).toContain('background-color:rgba(78, 143, 224, 0.12)');
+});
+
+test.each([
+  ['jpg', 'icon-icon_tupian', '#F06EAC', '240, 110, 172'],
+  ['svg', 'icon-icon_tupian', '#F06EAC', '240, 110, 172'],
+  ['mp4', 'icon-icon_tupian', '#F06EAC', '240, 110, 172'],
+  ['mmd', 'icon-icon_mermaidtubiao', '#20AA98', '32, 170, 152'],
+  ['md', 'icon-icon_Markdown', '#20AA98', '32, 170, 152'],
+  ['txt', 'icon-icon_wenben', '#20AA98', '32, 170, 152'],
+  ['xlsx', 'icon-icon_biaoge', '#3FA46A', '63, 164, 106'],
+  ['docx', 'icon-icon_word', '#4E8FE0', '78, 143, 224'],
+  ['pptx', 'icon-icon_PPT', '#4E8FE0', '78, 143, 224'],
+  ['pdf', 'icon-icon_PDF', '#E05252', '224, 82, 82'],
+  ['zip', 'icon-icon_qitaofficegeshi', '#5B9BF5', '91, 155, 245'],
+  ['SVG', 'icon-icon_tupian', '#F06EAC', '240, 110, 172'],
+])('matches the resolved file extension %s rather than the link label', (extension, icon, color, rgb) => {
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: `[download](file:///C:/project/report.${extension})`,
+  }));
+  const fileLink = html.match(/<a[^>]*href="file:[\s\S]*?<\/a>/)?.[0];
+  expect(fileLink).toContain(`iconfont ${icon}`);
+  expect(fileLink).toContain(`color:${color}`);
+  expect(fileLink).toContain(`background-color:rgba(${rgb}, 0.12)`);
+  expect(fileLink).not.toContain('nwIcon.webp');
+});
+
+test.each(['css', 'html', 'htm', 'CSS', 'HTML'])('preserves the original blue file style and icon for %s', (extension) => {
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: `[download](file:///C:/project/page.${extension})`,
+  }));
+  expect(html).toContain('color:#294AFB');
+  expect(html).toContain('background-color:rgba(41, 74, 251, 0.12)');
+  expect(html).toContain('iconImg/nwIcon.webp');
+  expect(html).not.toContain('icon-icon_qitaofficegeshi');
+});
+
+test.each(['http://localhost:3000', 'http://localhost:5175/index.html', 'http://127.0.0.1:3000'])('preserves existing web link styling for %s', (url) => {
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: `[preview](${url})`,
+  }));
+  const link = html.match(/<a[^>]*>/)?.[0];
+  expect(link).toContain(`href="${url}"`);
+  expect(link).toContain('text-primary hover:text-primary-hover');
+  expect(link).not.toContain('background-color');
+  expect(html).not.toContain('icon-icon_qitaofficegeshi');
+});
+
+test('keeps directory link icons and colors unchanged', () => {
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: '[project](file:///C:/project/)',
+  }));
+  expect(html).toContain('bg-[#294AFB]/[0.12] text-[#294AFB]');
+  expect(html).toContain('<svg');
+  expect(html).not.toContain('icon-icon_qitaofficegeshi');
+});
+
+test.each([
+  '[report.docx](file:///C:/project/report.docx)',
+  '[project](file:///C:/project/)',
+])('vertically centers local link icons without a top offset: %s', (content) => {
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, { content }));
+  const fileLink = html.match(/<a[^>]*href="file:[\s\S]*?<\/a>/)?.[0];
+
+  expect(fileLink).toContain('flex-nowrap items-center');
+  expect(fileLink).not.toContain('items-start');
+  expect(fileLink).not.toContain('mt-');
+  if (fileLink?.includes('<img')) {
+    expect(fileLink).toContain('my-0 h-3.5 w-3.5 shrink-0');
+  }
+});
+
+test('large markdown preview threshold only applies to oversized content', () => {
+  expect(shouldUseLargeMarkdownPreview('x'.repeat(8 * 1024))).toBe(false);
+  expect(shouldUseLargeMarkdownPreview('x'.repeat(8 * 1024 + 1))).toBe(true);
+});
+
+test('large markdown preview keeps the head and latest tail', () => {
+  const content = `head-${'x'.repeat(8 * 1024)}-middle-${'y'.repeat(8 * 1024)}-tail`;
+  const preview = getLargeMarkdownPreview(content);
+
+  expect(preview.startsWith('head-')).toBe(true);
+  expect(preview).toContain('\n...\n');
+  expect(preview.endsWith('-tail')).toBe(true);
+  expect(preview.length).toBeLessThan(content.length);
+});
+
+test('large markdown preview can be disabled for full document renderers', () => {
+  const content = `# Full file\n\n${'x'.repeat(8 * 1024 + 1)}`;
+  const defaultHtml = renderToStaticMarkup(React.createElement(MarkdownContent, { content }));
+  const fullHtml = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content,
+    enableLargePreview: false,
+  }));
+
+  expect(defaultHtml).toMatch(/内容较大|Large content/);
+  expect(fullHtml).not.toMatch(/内容较大|Large content/);
+  expect(fullHtml).toContain('Full file');
+});
+
+test('compact spacing reduces list margins for user message rendering', () => {
+  const content = '内容包含：\n\n1. 项目介绍和解决方案\n2. 核心功能';
+  const defaultHtml = renderToStaticMarkup(React.createElement(MarkdownContent, { content }));
+  const compactHtml = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content,
+    spacing: 'compact',
+  }));
+
+  expect(defaultHtml).toContain('my-3');
+  expect(compactHtml).toContain('my-1');
+  expect(compactHtml).not.toContain('my-3');
+});
+
+test('kit links are treated as safe internal links', () => {
+  expect(safeUrlTransform('kit://design@lobsterai-kits')).toBe('kit://design@lobsterai-kits');
+  expect(isInternalHref('kit://design@lobsterai-kits')).toBe(true);
+});
+
+test('dingtalk deep links survive the whitelist as external links', () => {
+  // The 日报/日志 receipt links back into the DingTalk client. Stripping the
+  // scheme left an empty href, so clicking did nothing.
+  const deepLink = 'dingtalk://dingtalkclient/page/link?url=https%3A%2F%2Fexample.com&pc_slide=true';
+  expect(safeUrlTransform(deepLink)).toBe(deepLink);
+  expect(isInternalHref(deepLink)).toBe(false);
+});
+
+test('renders a dingtalk receipt link with a non-empty href', () => {
+  const deepLink = 'dingtalk://dingtalkclient/page/link?url=https%3A%2F%2Fexample.com';
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: `快速链接：[在钉钉中查看日志](${deepLink})`,
+  }));
+
+  // An empty href is what made the link unclickable.
+  expect(html).toContain('href="dingtalk://dingtalkclient/page/link?url=https%3A%2F%2Fexample.com"');
+  expect(html).toContain('在钉钉中查看日志');
+});
+
+test('resolves an empty markdown target from the displayed file name', () => {
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: '下载：[报告.docx]()',
+    resolveLocalFilePath: (href: string, text: string) => href || `C:/workspace/${text}`,
+  }));
+
+  expect(html).toContain('href="file:///C:/workspace/%E6%8A%A5%E5%91%8A.docx"');
+  expect(html).toContain('报告.docx');
+});
+
+test('preserves special characters in encoded local file link paths', () => {
+  const filePath = 'D:/交付 文件/销量#1%版(最终)?.pdf';
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: `[报告](file:///${filePath})`,
+  }));
+
+  expect(html).toContain(`title="${filePath}"`);
+  expect(html).toContain(
+    'href="file:///D:/%E4%BA%A4%E4%BB%98%20%E6%96%87%E4%BB%B6/%E9%94%80%E9%87%8F%231%25%E7%89%88%28%E6%9C%80%E7%BB%88%29%3F.pdf"',
+  );
+});
+
+test('normalizes a bare Windows path with backslashes before markdown parsing', () => {
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: String.raw`[报告](D:\交付 文件\月饼报告.pdf)`,
+  }));
+
+  expect(html).toContain('title="D:/交付 文件/月饼报告.pdf"');
+  expect(html).toContain(
+    'href="file:///D:/%E4%BA%A4%E4%BB%98%20%E6%96%87%E4%BB%B6/%E6%9C%88%E9%A5%BC%E6%8A%A5%E5%91%8A.pdf"',
+  );
+});
+
+test('does not treat generic empty-link text as a local file', () => {
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: '[点击这里]()',
+    resolveLocalFilePath: (_href: string, text: string) => `C:/workspace/${text}`,
+  }));
+
+  expect(html).not.toContain('file:///C:/workspace');
+});
+
+test('unsafe markdown protocols are still stripped', () => {
+  expect(safeUrlTransform('javascript:alert(1)')).toBe('');
+  expect(safeUrlTransform('data:text/html;base64,PHNjcmlwdD4=')).toBe('');
+});
+
+test('inline image payloads survive the url whitelist', () => {
+  // Shared documents and generated markdown embed local pictures as data URLs.
+  // Dropping the scheme left the <img> with no src at all.
+  const png = `data:image/png;base64,${'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='}`;
+  expect(safeUrlTransform(png)).toBe(png);
+  expect(safeUrlTransform('data:image/svg+xml;base64,PHN2Zy8+')).toBe('data:image/svg+xml;base64,PHN2Zy8+');
+  // Non-image data payloads stay blocked.
+  expect(safeUrlTransform('data:application/pdf;base64,AAAA')).toBe('');
+});
+
+test('renders a data URL image with a non-empty src', () => {
+  const png =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: `![图标](${png})`,
+  }));
+
+  expect(html).toContain(`src="${png}"`);
+});
+
+test('assistant details markup is rendered as static content instead of a fake action', () => {
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: '<details><summary>查找技能目录中...</summary>尚未执行工具。</details>',
+  }));
+
+  expect(html).toContain('查找技能目录中...');
+  expect(html).toContain('尚未执行工具。');
+  expect(html).not.toContain('<details');
+  expect(html).not.toContain('<summary');
+});
+
+test('renders raw HTML elements with inline styles instead of escaping them', () => {
+  const content =
+    '<div style="background:#e8f4fd;color:#1a3a5c">日期： 2026年9月1日（周二）</div>\n';
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, { content }));
+
+  expect(html).not.toContain('&lt;div');
+  expect(html).toContain('<div style="background:#e8f4fd;color:#1a3a5c">');
+  expect(html).toContain('日期： 2026年9月1日（周二）');
+});
+
+test('converts tab-separated grids into tables in the local preview', () => {
+  const content = '项目\t详情\n☀️ 天气\t晴间轻霾\n🌡️ 气温\t20℃ ~ 30℃\n';
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, { content }));
+
+  expect(html).toContain('<table');
+  expect(html).toContain('☀️ 天气');
+});
+
+test('strips <style> blocks, scripts, iframes and event-handler attributes from raw HTML', () => {
+  const content =
+    '<style>body { background: #fff; }</style>\n<div style="color:red" onclick="alert(1)" onerror="x()">ok</div>\n';
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, { content }));
+
+  expect(html).not.toContain('<style>body');
+  expect(html).not.toContain('onclick');
+  expect(html).not.toContain('onerror');
+  expect(html).toContain('ok');
+});
+
+test('does not blow up with blank lines before tables inside a wrapper div', () => {
+  const content =
+    '<div style="background:#e8f4fd">\nA\n\n| 项目 | 详情 |\n| --- | --- |\n| 天气 | 晴 ☀️ |\n</div>\n';
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, { content }));
+
+  expect(html).toContain('<table');
+  expect(html).toContain('天气</td>');
+  expect(html).not.toMatch(/\n{4,}/);
+});
+
+test('a lone tilde used for Chinese ranges is not treated as strikethrough', () => {
+  // remark-gfm defaults to singleTilde:true, so the first two `~` of a
+  // paragraph paired up and a whole clause ("40~50℃的温水…泡10") got a line
+  // through it in the task/妙招 rendering.
+  const content = '① 用 40~50℃ 的温水没过柿子，泡 10~24 小时即可。';
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, { content }));
+
+  expect(html).not.toContain('<del>');
+  expect(html).toContain('40~50℃');
+  expect(html).toContain('10~24');
+});
+
+test('the standard double tilde still renders strikethrough', () => {
+  const content = '这条 ~~已作废~~ 请忽略';
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, { content }));
+
+  expect(html).toContain('<del>已作废</del>');
+});

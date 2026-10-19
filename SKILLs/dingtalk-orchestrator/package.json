@@ -1,0 +1,6 @@
+{
+  "name": "@lobsterai/skill-dingtalk-orchestrator",
+  "version": "1.1.0",
+  "description": "DingTalk cross-product orchestration chains (mcp-gw gateway bridge). No scripts — tools come from the dingtalk-mcp-gateway stdio MCP server.",
+  "private": true
+}

@@ -1,0 +1,113 @@
+{
+  "ts": "2026-09-11T15-00-20",
+  "port": 47880,
+  "model": "deepseek-v4-flash-0731",
+  "ttftStats": null,
+  "classifyCases": [
+    {
+      "name": "打招呼",
+      "latencyMs": 1127,
+      "ok": true,
+      "parsed": null,
+      "complexityOk": false,
+      "categoryOk": null,
+      "raw": "我们需要根据用户输入“你好”来判断其意图和复杂度。根据规则，simple只用于打招呼、简单事实问答、单个短句翻译。这里的“你好”是一个简单的问候，所以category应该是chitchat，complexity应该是simple。\n\n输出JSON格式：{\"category\":\"chitchat\",\"complexity\":\"simple\"}{\"category\":\"chitchat\",\"compl"
+    },
+    {
+      "name": "简单事实",
+      "latencyMs": 1495,
+      "ok": true,
+      "parsed": {
+        "complexity": "medium",
+        "category": "qa:knowledge"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们根据规则，当前请求是\"JavaScript 的闭包是什么？\"这是一个知识问答，关于编程概念。category 应该是 qa:knowledge。复杂度：需要解释概念，但不算复杂，可能 medium。也可以是 simple？但闭包需要一定组织，不是一句话可答，所以 medium。输出 JSON。{\"category\":\"qa:knowledge\",\"complexity\":\"medium\"}"
+    },
+    {
+      "name": "反低估-润色",
+      "latencyMs": 1649,
+      "ok": true,
+      "parsed": {
+        "complexity": "medium",
+        "category": "writing:draft"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们只需要对当前请求分类。这是一个润色请求，属于writing:draft，复杂度是medium（因为要润色，但内容简单）。输出JSON。{\"category\":\"writing:draft\",\"complexity\":\"medium\"}"
+    },
+    {
+      "name": "反低估-翻译",
+      "latencyMs": 1054,
+      "ok": true,
+      "parsed": null,
+      "complexityOk": false,
+      "categoryOk": null,
+      "raw": "我们需要根据规则分类当前请求。当前请求是“翻译这段技术文档：The gateway serializes requests through a single event loop and applies token-bucket rate limiting per session.”\n\n这属于翻译任务。复杂度取决于被处理内容。这里是一个技术文档，涉及网关、事件循环、令牌桶限流等专业术语。虽然句子不"
+    },
+    {
+      "name": "代码重构",
+      "latencyMs": 1424,
+      "ok": true,
+      "parsed": null,
+      "complexityOk": false,
+      "categoryOk": null,
+      "raw": "我们需要根据规则输出JSON。当前请求是\"帮我重构这段代码，现在耦合太重了，改一处崩三处\"，历史提问为空。这是一个代码重构请求，属于code:generation还是code:debugging？重构代码通常涉及生成新代码，但也是修改现有代码以改善结构，可能属于code:generation（因为要生成重构后的代码）或code:debugging（因为涉及修复问题）。但更准确的是，重构是代码修改，"
+    },
+    {
+      "name": "并发排查",
+      "latencyMs": 1596,
+      "ok": true,
+      "parsed": {
+        "complexity": "complex",
+        "category": "code:debugging"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们只需要输出JSON。当前请求是“这个 bug 为什么只在并发的时候出现？帮我排查一下思路”，这是关于并发bug的排查思路，属于代码调试，复杂度高。category: code:debugging, complexity: complex.{\"category\":\"code:debugging\",\"complexity\":\"complex\"}"
+    },
+    {
+      "name": "写周报",
+      "latencyMs": 1893,
+      "ok": true,
+      "parsed": {
+        "complexity": "medium",
+        "category": "writing:draft"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们需要判断当前请求。历史提问为空，当前请求是“帮我写个周报，把这几个项目的进展汇总一下”。这属于写作任务，具体是周报，需要汇总项目进展。category应该是writing:draft，因为是在写草稿。复杂度：需要组织知识，但不算复杂，可能medium。但注意它说“这几个项目”但没有提供具体内容，可能需要进一步交互，但按字面，是写作任务。复杂度medium。输出JSON。{\"category\":"
+    },
+    {
+      "name": "方案权衡",
+      "latencyMs": 1851,
+      "ok": true,
+      "parsed": {
+        "complexity": "reasoning",
+        "category": "reasoning:analysis"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "用户询问一个技术方案选择问题，需要基于历史提问回答？但从对话历史看没有历史提问，这是当前请求。判定category：这是需要权衡分析的问题，属于reasoning:analysis（需逐步推理/权衡）。复杂度：涉及多方案权衡、技术深度，判reasoning。直接输出JSON。{\"category\":\"reasoning:analysis\",\"complexity\":\"reasoning\"}"
+    },
+    {
+      "name": "纯指代（历史延续）",
+      "latencyMs": 1692,
+      "ok": true,
+      "parsed": null,
+      "complexityOk": false,
+      "categoryOk": null,
+      "raw": "我们需要 classify current request: \"那这个方案呢\" (What about this plan/solution?) It refers to history, specifically maybe the previous question was choosing between redis and memcached. \"这个方案\" refers to some "
+    },
+    {
+      "name": "总结上文",
+      "latencyMs": 1292,
+      "ok": true,
+      "parsed": null,
+      "complexityOk": false,
+      "categoryOk": null,
+      "raw": "我们需要判断当前请求。\"总结一下上面聊的内容\" 是指代历史提问。但历史提问为空？实际上用户消息只有当前请求，没有历史提问。可能前面有隐藏历史？但输入中只有这一条。按照规则，若当前请求是短指代，按指代的历史提问真实任务定档。但这里没有历史提问。当前请求是\"总结一下上面聊的内容\"，字面是请求总结上文。但上文为空。我们需要分类。由于没有历史内容，这是一个总结请求，但对象缺失。不过我们可以将其视为summ"
+    }
+  ]
+}

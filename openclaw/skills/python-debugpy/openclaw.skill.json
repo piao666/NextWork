@@ -1,0 +1,7 @@
+{
+  "requires": {
+    "bins": [
+      "python3"
+    ]
+  }
+}

@@ -1,0 +1,11 @@
+# Force LF line endings for shell scripts (required for bash on all platforms)
+*.sh text eol=lf
+
+# 所有 .patch 必须原样保持 LF：Windows 上全局 core.autocrlf=true 会把工作区转成
+# CRLF，命中「整行替换」型 hunk 时行尾匹配失败，导致 npm ci 的 postinstall 直接
+# 报错、dist:win 的 verify:installer-patches 闸门拦下打包；引擎侧 scripts/patches/
+# 下的 patch 被转 CRLF 后，apply-openclaw-patches 的 hunk 同样会错位。
+# -text = 完全不做行尾转换，各平台 checkout 出来的都是仓库里的 LF。
+# 用不带 `/` 的 *.patch 覆盖全部层级——原写法 `patches/*.patch` 是相对仓库根的
+# 模式，只匹配根 patches/，漏掉了 scripts/patches/。
+*.patch -text
