@@ -9,13 +9,6 @@ import {
   reportConversationBlockAction,
 } from './conversationAnalytics';
 
-/** 文本是否以中文为主（中文字符占比 >30%），用于判断是否需要翻译按钮 */
-export const isMostlyChinese = (value: string): boolean => {
-  if (!value) return false;
-  const chineseChars = value.match(/[一-龥]/g);
-  return !!chineseChars && chineseChars.length / value.length > 0.3;
-};
-
 const URL_PATTERN = /https?:\/\/[^\s<>"'`]+/g;
 /** URL 尾部常见的句读符号不算链接本身，剥出来当普通文本。 */
 const TRAILING_PUNCTUATION = /[.,;:!?。，；：！？、]+$/;

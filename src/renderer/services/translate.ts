@@ -19,9 +19,14 @@
  * 一段 300 行 Python 正文的译文里中文只有个位数，占比 0.002，就被判成「没翻成功」，
  * 于是思考能切中文、正文纹丝不动（2026-10-10 实证）。原文侧仍用「是否以中文为主」
  * 判断要不要翻，两者判据不同、用途也不同，别合并。
+ *
+ * 原文侧那个「要不要翻」的判据（`isMostlyChinese`）住在 utils/textLanguage：
+ * 它同时被 UI 侧那颗「译成中文」按钮的显隐使用，两边必须同一份口径 —— 各写一份
+ * 一旦分叉，就会出现「按钮出现、服务层却直接跳过」的必败组合。
  */
 
 import { store } from '../store';
+import { isMostlyChinese } from '../utils/textLanguage';
 import { authService } from './auth';
 import { modelCallCounter } from './modelCallCounter';
 
@@ -41,6 +46,15 @@ const FALLBACK_TRANSLATE_MODELS = ['qwen-turbo', 'qwen3.5-flash', 'qwen-plus'];
 const REQUEST_TIMEOUT_MS = 60_000;
 /** 翻译请求的输出上限。 */
 const CHAT_MAX_TOKENS = 4000;
+/**
+ * 单个文本最多试几个候选模型。
+ *
+ * 候选清单是账号全部可用模型（几十个），而这段循环原本会**挨个试遍**：一次点击
+ * 就要等几十个往返，是「点一下翻译巨慢」的另一半成因（2026-10-19）。
+ * 翻译是通用任务、候选又按轻量优先排序，试满这几个都没戏通常意味着通道整体不可用，
+ * 再往下试多半是同样的 key、同样的网关，只是把等待拉长。
+ */
+const MAX_MODEL_ATTEMPTS = 3;
 
 const TRANSLATE_SYSTEM_PROMPT = '你是一个专业的技术翻译助手。请将用户提供的英文文本完整翻译成简洁、易懂的中文。注意：1) 必须翻译完整，不要遗漏任何内容；2) 品牌名称（如NextPPT、GitHub、WeChat、12306、88char-search等）应保持原文不翻译；3) 连字符连接的普通词组（如time-management、web-search等）必须翻译成中文，不要当作技术标识符；4) 代码块、命令行、变量名/函数名等代码内容原样保留，只翻译其中的自然语言（注释、说明文字），不要改写代码；5) 只返回翻译结果，不要有任何解释或额外内容。';
 
@@ -193,7 +207,7 @@ class TranslateService {
     if (!text || typeof text !== 'string') {
       return text;
     }
-    if (this.isBrandName(text) || this.isChinese(text) || this.isFileFormat(text)) {
+    if (this.isBrandName(text) || isMostlyChinese(text) || this.isFileFormat(text)) {
       return text;
     }
 
@@ -228,7 +242,7 @@ class TranslateService {
 
     for (let i = 0; i < texts.length; i += 1) {
       const text = texts[i];
-      if (!text || this.isChinese(text) || this.isBrandName(text) || this.isFileFormat(text)) {
+      if (!text || isMostlyChinese(text) || this.isBrandName(text) || this.isFileFormat(text)) {
         results[i] = text;
         continue;
       }
@@ -264,7 +278,7 @@ class TranslateService {
     if (!text || typeof text !== 'string') {
       return text;
     }
-    if (this.isBrandName(text) || this.isChinese(text) || this.isFileFormat(text)) {
+    if (this.isBrandName(text) || isMostlyChinese(text) || this.isFileFormat(text)) {
       return text;
     }
     this.cache.delete(text);
@@ -313,7 +327,7 @@ class TranslateService {
       return null;
     }
 
-    for (const modelName of resolveTranslateModels()) {
+    for (const modelName of resolveTranslateModels().slice(0, MAX_MODEL_ATTEMPTS)) {
       try {
         const response = await this.withSlot(() => withTimeout(
           fetch(`${config!.apiUrl}/v1/chat/completions`, {
@@ -369,16 +383,6 @@ class TranslateService {
       }
     }
     return false;
-  }
-
-  /**
-   * 判断文本是否主要是中文（超过30%的字符是中文）
-   */
-  private isChinese(text: string): boolean {
-    if (!text) return false;
-    const chineseChars = text.match(/[一-龥]/g);
-    if (!chineseChars) return false;
-    return chineseChars.length / text.length > 0.3;
   }
 
   /**
