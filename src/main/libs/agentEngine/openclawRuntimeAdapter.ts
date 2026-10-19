@@ -1,5 +1,5 @@
 import Database from 'better-sqlite3';
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { app, BrowserWindow } from 'electron';
 import { EventEmitter } from 'events';
 import * as fs from 'fs';
@@ -1305,6 +1305,38 @@ type ActiveTurn = {
    */
   consecutiveToolErrorCount: number;
   /**
+   * Signature of the failure the current run belongs to, and how many times in
+   * a row it has come back (`buildToolFailureSignature`). A stricter sibling of
+   * `consecutiveToolErrorCount`: that one counts ANY failures, this one counts
+   * only a literal repeat of the same one — which is why the diagnosis can be
+   * fed back after 5 rather than 12 while a run of unrelated failures is left
+   * alone. A success or a different failure ends the run, mirroring the
+   * engine's own no-progress streak (openclaw tool-loop-detection.ts:
+   * `getNoProgressStreak`, whose `GLOBAL_CIRCUIT_BREAKER_THRESHOLD` is 30).
+   */
+  lastToolFailureSignature?: string;
+  lastToolFailureCount: number;
+  /**
+   * Strict-track counterpart: the arguments signature (`buildToolArgsSignature`)
+   * and its streak. Kept alongside the wide track rather than replacing it — both
+   * are computed for every failure, because they answer different questions. This
+   * one says "the same call is being replayed"; the wide one says "the same failure
+   * keeps happening however it is called". Only the wide track steers the model;
+   * this one is what tells the model which of the two situations it is in.
+   */
+  lastToolArgsSignature?: string;
+  lastToolArgsFailureCount: number;
+  /**
+   * Signature of the failure this turn has already steered the model away from
+   * (`buildToolFailureSignature`). Steering is one-shot per failure: the model
+   * hears once that the same call keeps coming back with the same error, and
+   * repeating the note on every further identical failure would only pile onto
+   * a run that is already going wrong. A genuinely different failure — another
+   * tool, other arguments, other error text — gets its own note, and a run that
+   * ignores all of them still ends at `resolveMaxConsecutiveToolErrors()`.
+   */
+  steeredToolFailureSignature?: string;
+  /**
    * Reason text of a critical tool-loop intervention seen in this turn. The
    * runtime can later end such runs with its generic incomplete-turn copy, so
    * this context is needed to surface an honest error message instead.
@@ -1944,6 +1976,24 @@ export const resolveMaxToolCallsPerTurn = (): number => {
   return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 500;
 };
 
+/**
+ * How many times in a row the SAME tool failure may come back before this
+ * adapter steers the model away from it (`buildRepeatedToolFailureFeedback`).
+ * Default 5, the algorithm team's current value. Deliberately NOT a stop: the
+ * diagnosis goes back to the model, which decides between retrying differently,
+ * switching tools, or reporting the step failed. Stopping the turn stays
+ * elsewhere and much later — `resolveMaxConsecutiveToolErrors` (12 failures in a
+ * row of any kind) and the engine's no-progress breaker (30 identical outcomes).
+ *
+ * The failure text is part of the signature (`buildToolFailureSignature`), so a
+ * different failure of the same tool, or the same tool against different input,
+ * never counts as a repeat.
+ */
+export const resolveMaxIdenticalToolFailures = (): number => {
+  const raw = Number(process.env.COWORK_MAX_IDENTICAL_TOOL_FAILURES);
+  return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 5;
+};
+
 /** Failure statuses the engine itself reports through tool result details. */
 const TOOL_RESULT_FAILURE_STATUSES = new Set([
   'error',
@@ -1963,6 +2013,232 @@ const TOOL_RESULT_FAILURE_STATUSES = new Set([
   'killed',
   'invalid',
 ]);
+
+/**
+ * Path policy shared by BOTH failure signatures — the algorithm side was explicit
+ * that this has to be one function, because a path normalized in the failure text
+ * but not in the arguments (or the other way round) puts the two tracks in
+ * contradiction: the wide track calls it a repeat while the strict track does not.
+ *
+ * The rule itself: a path is part of a failure's identity — "read a.md failed" and
+ * "read b.md failed" are two different facts — so it is KEPT. Only the per-call
+ * random segments inside it are blanked, and they have to be: one root cause
+ * retried into a fresh temp directory each time would otherwise never match itself.
+ * The engine's own `VOLATILE_EXEC_FAILURE_PATTERNS` (openclaw tool-loop-detection.ts)
+ * takes the same line — it blanks timestamps, PIDs, attempts and durations and
+ * never touches the path.
+ *
+ * One thing this deliberately does NOT blank: a stable per-agent directory such as
+ * `workspace-<agentId>` (openclawConfigSync.ts). The algorithm side listed it as a
+ * random segment in an earlier round and withdrew that — it is fixed per agent, so
+ * blanking it would fold two agents' distinct failures into one signature.
+ *
+ * Windows separators fold to `/` and Windows-drive paths fold case, because that
+ * file system does not distinguish it; POSIX and URL paths keep their case.
+ */
+const normalizeSignatureString = (text: string): string => {
+  // Generated ids go first and everywhere, not only inside path-shaped runs. An id
+  // handed to a tool as a plain argument changes on every call for reasons that
+  // have nothing to do with the failure, and one that survives normalization makes
+  // every replay look like a fresh attempt.
+  const withoutIds = text.includes('-') ? text.replace(UUID_PATTERN, '#id#') : text;
+  if (!withoutIds.includes('/') && !withoutIds.includes('\\')) return withoutIds;
+  return withoutIds.replace(PATH_LIKE_TOKEN, token => {
+    const isWindowsDrivePath = /^[A-Za-z]:[\\/]/.test(token) || token.startsWith('\\\\');
+    const normalized = token.replace(/\\/g, '/').replace(RANDOM_TEMP_SEGMENT, '#tmp#');
+    return isWindowsDrivePath && process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+  });
+};
+
+/** A path-ish run inside free text: one or more `/`- or `\`-led segments. */
+const PATH_LIKE_TOKEN = /(?:[A-Za-z]:)?(?:[\\/][^\s"'`<>|*?;,)\]}:]+)+/g;
+
+/**
+ * The per-call random parts of a path. Both forms come from the algorithm side,
+ * who traced them in the engine source instead of guessing:
+ *
+ *  - A `randomUUID()` used as a segment — session keys (`agent:<agentId>:<uuid>`,
+ *    agent-exec.ts:196 and acp/translator.session-lifecycle.ts:72) and temp files
+ *    (`<name>.<uuid>.tmp`, systemd-definition-mutation.ts:255). The UUID shape is
+ *    unambiguous, so blanking it cannot eat meaningful text.
+ *  - A `mkdtemp` suffix: Node appends exactly six random alphanumerics to a known
+ *    prefix (`openclaw-board-store-a1B2cD`).
+ *
+ * Temp roots stay a whitelist on purpose. Everywhere else a path is part of the
+ * failure's identity and is kept. `workspace-<agentId>` in particular is a STABLE
+ * per-agent directory (openclawConfigSync.ts), not a random one — blanking it
+ * would merge two different agents' failures into a single signature.
+ */
+const RANDOM_TEMP_SEGMENT = /(?<=\/(?:tmp|temp|tempdir|cache)\/)[^/]*[A-Za-z0-9]{6}(?=\/|$)/gi;
+
+/**
+ * Generated ids. Used by the path policy above and by the volatile matcher below,
+ * which is the same "one normalization, one place" rule the algorithm side asked
+ * for — a UUID erased from the failure text but not from the arguments would put
+ * the two tracks in contradiction.
+ */
+const UUID_PATTERN = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/giu;
+
+/** Byte-stable digest of a serialized value. */
+const sha256Hex = (value: string): string => createHash('sha256').update(value).digest('hex');
+
+/**
+ * Per-call volatile tokens inside a failure message. The first five are copied
+ * verbatim from the engine's `VOLATILE_EXEC_FAILURE_PATTERNS`
+ * (openclaw/src/agents/tool-loop-detection.ts:181-204, whose own comment reads
+ * "spans describe when, not why"). Timestamps, clock times, attempt counters,
+ * durations and PIDs all differ between two attempts at the same failing call, and
+ * leaving them in would hand that same failure a fresh identity every time — the
+ * repeat would never be seen. Copied rather than reinvented so both sides stay on
+ * one rule set; re-sync with the engine when it upgrades.
+ *
+ * The sixth is ours, and is shared with the path policy above.
+ *
+ * Known cost, which the algorithm side accepted as the engine already does: the
+ * duration pattern can eat a meaningful number ("took 1024 ms" in a benchmark
+ * report), merging two outcomes that really did differ.
+ */
+const VOLATILE_FAILURE_PATTERNS = [
+  /\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:z|[+-]\d{2}:\d{2})?/giu,
+  /\d{1,2}:\d{2}:\d{2}(?:\.\d{1,6})?/gu,
+  /\b(?:attempt|retry)\b[\s#:=]*\d+/giu,
+  /\b\d+(?:\.\d+)?\s?(?:ns|us|ms|seconds?|minutes?|hours?|s)\b/giu,
+  /\b(?:pid|ppid)\b[\s#:=]*\d+/giu,
+  UUID_PATTERN,
+] as const;
+
+const compareStableStrings = (left: string, right: string): number =>
+  left < right ? -1 : left > right ? 1 : 0;
+
+/**
+ * Deterministic serialization with sorted keys — the same contract as the engine's
+ * own `stableStringify` (`@openclaw/normalization-core`, the helper behind
+ * `hashToolCall`). Key order has to be pinned or the same arguments serialize two
+ * different ways and the strict track compares noise. Strings pass through
+ * `normalizeSignatureString`, which is what makes the path policy shared.
+ */
+const stableStringify = (value: unknown): string => {
+  const walk = (node: unknown, stack: WeakSet<object>): string => {
+    if (node === null || node === undefined) return String(node);
+    if (typeof node === 'number' && !Number.isFinite(node)) return JSON.stringify(String(node));
+    if (typeof node === 'bigint') return JSON.stringify(node.toString());
+    if (typeof node === 'string') return JSON.stringify(normalizeSignatureString(node));
+    if (typeof node !== 'object') return JSON.stringify(node) ?? 'null';
+    if (stack.has(node as object)) return JSON.stringify('[Circular]');
+    stack.add(node as object);
+    try {
+      if (node instanceof Error) {
+        return walk({ name: node.name, message: node.message, stack: node.stack }, stack);
+      }
+      if (node instanceof Uint8Array) {
+        return walk({ type: 'Uint8Array', data: Buffer.from(node).toString('base64') }, stack);
+      }
+      if (Array.isArray(node)) {
+        return `[${node.map(entry => walk(entry, stack)).join(',')}]`;
+      }
+      const record = node as Record<string, unknown>;
+      const fields = Object.keys(record)
+        .sort(compareStableStrings)
+        .map(key => `${JSON.stringify(key)}:${walk(record[key], stack)}`);
+      return `{${fields.join(',')}}`;
+    } finally {
+      stack.delete(node as object);
+    }
+  };
+  return walk(value, new WeakSet());
+};
+
+/**
+ * Whitespace fold + volatile-token blanking so one failure keeps one identity.
+ * The volatile set mirrors the engine's `VOLATILE_EXEC_FAILURE_PATTERNS`: a failure
+ * that reports a fresh timestamp, PID, attempt counter or elapsed time on every
+ * retry would otherwise present itself as a new failure each time and the repeat
+ * would never be visible. Paths are normalized by the shared policy above, not
+ * blanked here.
+ */
+const normalizeToolFailureText = (text: string): string => {
+  let shaped = normalizeSignatureString(text);
+  for (const pattern of VOLATILE_FAILURE_PATTERNS) {
+    shaped = shaped.replace(pattern, '#');
+  }
+  return shaped.replace(/\s+/g, ' ').trim().slice(0, 2048);
+};
+
+/**
+ * STRICT track — identity of the exact call: which tool, with which arguments.
+ * Both signatures are computed for every failed call; this is the strict one. It
+ * separates "the model is replaying one call verbatim" from "the model keeps
+ * trying and they all fail" — different situations, since the first is a stuck
+ * loop and the second is a task hitting one broken prerequisite while still
+ * moving. This track exists because the wide one cannot see arguments at all, so
+ * a model that changes its arguments and still fails looked identical to one that
+ * repeated itself.
+ *
+ * Arguments are hashed, never inlined: `write_file` carries a whole file body in
+ * its arguments, so inlining would turn a repeat check into a content comparison
+ * and blow the signature up. `stableStringify` pins key order and runs strings
+ * through the shared path policy, mirroring the engine's `hashToolCall`
+ * (`tool:<sha256(stableStringify(params))>`).
+ */
+export const buildToolArgsSignature = (toolName: string, args: unknown): string =>
+  `${toolName.toLowerCase()}|${sha256Hex(stableStringify(args))}`;
+
+/**
+ * WIDE track — identity of the failure: which tool, whether it was a transport
+ * error or a structured failure, and what it actually said. Two calls failing
+ * identically land on the same signature even when their arguments differ, which
+ * is the point: this is the earlier, softer signal, and the failure mode it
+ * catches is a blind re-issue that does not necessarily come with byte-identical
+ * arguments.
+ *
+ * Volatile tokens are blanked first — the shared path policy, then timestamps,
+ * clock times, attempt counters, durations, PIDs and generated ids — or a fresh
+ * id in every copy of the same error would give it a new identity each time.
+ */
+export const buildToolFailureSignature = (
+  toolName: string,
+  kind: 'error' | 'structured',
+  failureText: string,
+): string => `${toolName.toLowerCase()}|${kind}|${normalizeToolFailureText(failureText)}`;
+
+/**
+ * Diagnosis handed to the model once the same failure keeps coming back. The
+ * point is not to warn the user — it is to give the model the one fact its own
+ * error text never carries: *how many times in a row* this exact failure has
+ * now happened. With that, the decision the design asks for (retry with
+ * different arguments, switch tools, or report the step failed) becomes an
+ * informed one instead of a blind re-issue. Every allowed route is named,
+ * because the observed failure mode is a verbatim replay, not a hard choice.
+ *
+ * It travels as a steer, so it enters the transcript as a turn interruption
+ * rather than a user request; the `[system]` lead keeps the model from reading
+ * it as new instructions from the person.
+ */
+export const buildRepeatedToolFailureFeedback = (
+  toolName: string,
+  repeats: number,
+  identicalCallRepeats: number,
+  failureText: string,
+): string => {
+  const preview = failureText.replace(/\s+/g, ' ').trim().slice(0, 300);
+  // The two tracks answer different questions, so the model gets told which one it
+  // is in. "You keep calling it the same way" and "you keep changing the call and
+  // still land on the same error" need different next moves: the first is about the
+  // call, the second is about something the call depends on.
+  const replayNote =
+    identicalCallRepeats >= 2
+      ? `The last ${identicalCallRepeats} of those calls used byte-identical arguments, so repeating the call cannot help.`
+      : 'Those calls differ in their arguments, so the problem is not the exact call but something it depends on.';
+  return [
+    `[system] The tool \`${toolName}\` has now returned the same failure ${repeats} times in a row in this turn.`,
+    replayNote,
+    'Decide explicitly how to proceed: retry with different arguments, switch to another tool, or report this step as failed and say why.',
+    'Do not issue that same call again — it will produce this same error.',
+    preview ? `Failure: ${preview}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+};
 
 /**
  * Structured failure signal, mirroring the engine's own `isToolResultError`
@@ -8644,6 +8920,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       toolResultTextByToolCallId: new Map(),
       toolResultFinalizedToolCallIds: new Set(),
       consecutiveToolErrorCount: 0,
+      lastToolFailureCount: 0,
+      lastToolArgsFailureCount: 0,
       mediaStatusPollCountByToolCallId: new Map(),
       mediaStatusPollCountByTaskId: new Map(),
       mediaStatusPollBaseByToolCallId: new Map(),
@@ -13869,6 +14147,17 @@ this.logAssistantModelLabel(
       if (isOpenClawToolLoopBlockedResultText(finalContent)) {
         turn.toolLoopBlockReason = finalContent.trim().slice(0, 400);
       }
+      this.recordToolFailure(
+        sessionId,
+        turn,
+        toolCallId,
+        toolNameRaw,
+        data.args,
+        data.result,
+        finalContent,
+        isError,
+      );
+
       const finalError = isError ? (finalContent || 'Tool execution failed') : undefined;
       const existingResultMessageId = turn.toolResultMessageIdByToolCallId.get(toolCallId);
       const finalMetadata = {
@@ -13898,19 +14187,6 @@ this.logAssistantModelLabel(
       }
       turn.toolResultTextByToolCallId.set(toolCallId, finalContent);
       this.emitActivity(sessionId, CoworkActivityStage.ProcessingToolResult, turn.runId);
-
-      // Count each tool call's final outcome once (updates and backfills can
-      // re-enter this branch). A success clears the streak so a task that is
-      // still making progress keeps running; an unbroken failure streak is the
-      // signature of a dead external service.
-      if (!turn.toolResultFinalizedToolCallIds.has(toolCallId)) {
-        turn.toolResultFinalizedToolCallIds.add(toolCallId);
-        if (isError || isStructuredToolFailure(data.result)) {
-          turn.consecutiveToolErrorCount += 1;
-        } else {
-          turn.consecutiveToolErrorCount = 0;
-        }
-      }
 
       // Track subagent session keys from sessions_spawn results
       if (toolNameRaw.toLowerCase() === 'sessions_spawn' && finalContent) {
@@ -13957,6 +14233,127 @@ this.logAssistantModelLabel(
     });
     this.emit('message', sessionId, runawayMessage);
     this.stopSession(sessionId);
+  }
+
+  /**
+   * Record one tool outcome and, once the SAME failure has come back
+   * `resolveMaxIdenticalToolFailures()` times in a row, steer the model away
+   * from it with a short diagnosis.
+   *
+   * Why steering rather than the tool result: this adapter neither runs the
+   * tools nor builds the model's request. The engine's own agent loop executes
+   * every call, writes the result into ITS transcript and sends the next request
+   * straight to the provider, so anything written into our store is only a
+   * mirror of that transcript for the UI — text appended there never reaches the
+   * model. `submitSteer` (`chat.send` + `queueMode: steer` → engine
+   * `queueMessage`) is the channel this repo already uses to put text in front
+   * of a running turn, so the diagnosis rides on that instead.
+   *
+   * Two counts are kept per turn, because they answer different questions. The
+   * wide one (`buildToolFailureSignature`, tool + normalized failure text) is what
+   * decides to speak: a model that keeps changing its arguments while landing on
+   * the same error is the case it most needs telling about, and a call-only count
+   * would miss it entirely. The strict one (`buildToolArgsSignature`, tool +
+   * arguments) exists so the steer can say which situation the model is in —
+   * "you are replaying the same call" and "you are already varying it and it still
+   * fails" call for different next moves. Only the wide count gates the steer; the
+   * strict count is passed along as wording. Both normalizers share one path
+   * policy (`normalizeSignatureString`), since a temp-dir suffix erased on one side
+   * and kept on the other would make the two counts disagree.
+   *
+   * Nothing here stops the turn: the design leaves the choice (retry with
+   * different arguments, switch tools, report the step failed) to the model, and
+   * the failure mode we actually hit is a blind re-issue rather than an
+   * inability to decide. The hard stops stay where they were:
+   * `resolveMaxConsecutiveToolErrors()` (12 failures in a row of any kind) and
+   * the engine's own no-progress breaker (30 identical outcomes).
+   *
+   * Accounting is idempotent per tool call id, because results can be delivered
+   * more than once (streaming update, gateway backfill) and a later delivery
+   * would otherwise steer the same failure twice.
+   */
+  private recordToolFailure(
+    sessionId: string,
+    turn: ActiveTurn,
+    toolCallId: string,
+    toolNameRaw: string,
+    args: unknown,
+    result: unknown,
+    resultText: string,
+    isError: boolean,
+  ): void {
+    if (turn.toolResultFinalizedToolCallIds.has(toolCallId)) {
+      return;
+    }
+    turn.toolResultFinalizedToolCallIds.add(toolCallId);
+
+    if (!isError && !isStructuredToolFailure(result)) {
+      turn.consecutiveToolErrorCount = 0;
+      turn.lastToolFailureSignature = undefined;
+      turn.lastToolFailureCount = 0;
+      turn.lastToolArgsSignature = undefined;
+      turn.lastToolArgsFailureCount = 0;
+      return;
+    }
+
+    turn.consecutiveToolErrorCount += 1;
+
+    // Wide track first, strict track second. Both are always counted: the wide one
+    // decides whether to speak up, the strict one decides what to say. Dropping
+    // either would lose something — without the wide track a model that changes its
+    // arguments while hitting the same broken prerequisite gets no warning at all;
+    // without the strict track the model is told "you are repeating yourself" when
+    // it is not, and would go looking in the wrong place.
+    const signature = buildToolFailureSignature(
+      toolNameRaw,
+      isError ? 'error' : 'structured',
+      resultText,
+    );
+    turn.lastToolFailureCount =
+      turn.lastToolFailureSignature === signature ? turn.lastToolFailureCount + 1 : 1;
+    turn.lastToolFailureSignature = signature;
+
+    const argsSignature = buildToolArgsSignature(toolNameRaw, args);
+    turn.lastToolArgsFailureCount =
+      turn.lastToolArgsSignature === argsSignature ? turn.lastToolArgsFailureCount + 1 : 1;
+    turn.lastToolArgsSignature = argsSignature;
+
+    if (turn.lastToolFailureCount < resolveMaxIdenticalToolFailures()) {
+      return;
+    }
+    if (turn.steeredToolFailureSignature === signature) {
+      return;
+    }
+    turn.steeredToolFailureSignature = signature;
+    console.warn(
+      `[OpenClawRuntime] repeated tool failure: session ${sessionId} tool ${toolNameRaw} failed`
+      + ` ${turn.lastToolFailureCount} times in a row with the same result`
+      + ` (${turn.lastToolArgsFailureCount} of them with identical arguments); steering the model away from it.`,
+    );
+    // Fire-and-forget: this runs inside the tool-result handler, and the steer
+    // request awaits the gateway. Blocking here would stall the very event
+    // stream the run is waiting on.
+    void this.submitSteer(
+      sessionId,
+      buildRepeatedToolFailureFeedback(
+        toolNameRaw,
+        turn.lastToolFailureCount,
+        turn.lastToolArgsFailureCount,
+        resultText,
+      ),
+      `tool-failure-${toolCallId}`,
+    ).then(steerResult => {
+      if (!steerResult.success) {
+        console.warn(
+          `[OpenClawRuntime] repeated tool failure: steer not accepted for session ${sessionId} tool ${toolNameRaw} (${steerResult.reason ?? 'unknown'}).`,
+        );
+      }
+    }).catch(error => {
+      console.warn(
+        `[OpenClawRuntime] repeated tool failure: steer failed for session ${sessionId} tool ${toolNameRaw}.`,
+        error,
+      );
+    });
   }
 
   /**
@@ -18251,6 +18648,8 @@ this.logAssistantModelLabel(
       toolResultTextByToolCallId: new Map(),
       toolResultFinalizedToolCallIds: new Set(),
       consecutiveToolErrorCount: 0,
+      lastToolFailureCount: 0,
+      lastToolArgsFailureCount: 0,
       mediaStatusPollCountByToolCallId: new Map(),
       mediaStatusPollCountByTaskId: new Map(),
       mediaStatusPollBaseByToolCallId: new Map(),

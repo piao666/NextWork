@@ -703,6 +703,92 @@ const MANAGED_MULTISTEP_PLAN_DISCIPLINE_PROMPT = [
   '- If a data source fails and you switch sources, record the switch in your response text in one line ("source A failed: <reason>; switching to B") and continue. Do not re-enumerate source options in thinking on every retry.',
 ].join('\n');
 
+// Extends MANAGED_MULTISTEP_PLAN_DISCIPLINE_PROMPT with the "what happens after
+// the plan is written" half: which steps may be fanned out to sub-agents and run
+// concurrently instead of worked serially by this session.
+//
+// Origin: the engine-native `sessions_spawn` capability shipped long ago, but no
+// workspace prompt ever told the model to use it *against the plan* — the plan
+// discipline above only said how to write a plan. Source: the algorithm team's
+// Plan-Execute execution-segment design (2026-10-14, archived under
+// docs/subagent&tool_calls/). That design is built on a full orchestration layer
+// (taskPlanController / taskPlanCompiler / outcomeNormalizer / previousFailures)
+// which this repo does NOT have, so only the prompt-level rule is adopted here —
+// deliberately without the compile-time field validation, which has nothing to
+// validate against.
+//
+// Constraints this text must keep matching, all engine-side facts:
+// - `sessions_spawn` is NOT in MANAGED_CONTROL_PLANE_DENY_TOOLS (see the comment
+//   above that list) — sub-agents are a product capability, so the app never
+//   blocks a spawn; only this prompt governs when one is worth it.
+// - Engine default maxChildrenPerAgent = 5 and maxSpawnDepth = 1
+//   (openclaw/src/config/agent-limits.ts): one batch is capped at 5 children and
+//   a child cannot spawn grandchildren. The "at or below 5" and "leaves" clauses
+//   restate those defaults rather than configuring them; the cap is product-owned
+//   and must not be raised here (fan-out aggregation can overflow the context
+//   window — needs its own testing first).
+// - `delegationMode` is unconfigured in this repo, so the engine's own
+//   `## Delegation` section (delegation-guidance.ts) may also be injected; that
+//   section says *when delegation is generally worth it*, this one says *which
+//   plan steps to fan out and how*. They are complementary, not duplicates.
+// - The "no spawn for quick lookup/single read" clause mirrors the engine's own
+//   `sessions_spawn` tool description (tool-description-presets.ts) so the two
+//   never contradict each other in the same context window.
+//
+// 2026-10-19 (algorithm team's follow-up ask: "把之前已经有的 sub-agent 在复杂任务
+// 里面强制使用上 ... 先能跑通"). Three changes, all prompt-level:
+//  - The rule is now mandatory for qualifying steps rather than permissive, and it
+//    names the deferred-tool route (`tool_describe` → `tool_call`). Directory-mode
+//    compaction (MANAGED_TOOL_SEARCH below) lists tool NAMES without schemas, and a
+//    model that only trusts loaded schemas concludes the tool is unavailable and
+//    does the work itself — which is what five live runs showed.
+//  - 2026-10-19, second revision: the threshold is an economic test, not a
+//    deliverable shape. Live evidence that day: the same task (three independent
+//    deliverables) is delegated when the prompt names sub-agents, and never
+//    delegated when it only describes the work — the model answers a three-search
+//    task with parallel tool calls instead, which is genuinely cheaper and
+//    genuinely correct. The engine's own tool description agrees ("No spawn for
+//    quick lookup/single read", tool-description-presets.ts), so both sides now
+//    state the bar the same way: past ten tool calls, several turns, a context
+//    that would crowd this session, or a need for isolation. The algorithm team's
+//    PDF+PPT example still clears it, and an explicit user request for delegation
+//    is binding regardless of the estimate — all four live runs that delegated
+//    were explicit requests.
+//  - The final bullets cover resumption (already-succeeded steps stay done) and the
+//    `[system]` steer the adapter sends when one failure keeps repeating.
+//
+// The deterministic half of the failure path lives in the adapter
+// (`recordToolFailure` in agentEngine/openclawRuntimeAdapter.ts): it counts literal
+// repeats of one failure and, at five, steers the running turn with a `[system]`
+// note, so the model decides between retrying differently, switching tools or
+// reporting the step failed — nothing stops the turn there. The steer rather than
+// an append to the tool result is deliberate: the engine runs the tools and owns
+// the transcript, so text written into our store never reaches the model. The design's other
+// halves — previousFailures injection into a retry turn, markReplanExhausted,
+// per-step attempts vs retryPolicy.maxAttempts — still have no orchestration layer
+// to live in in this repo.
+//
+// Budget: AGENTS.md has a hard 20,000-char ceiling asserted in
+// openclawConfigSync.runtime.test.ts — this section competes with every other
+// managed section in that budget. Keep it tight.
+const MANAGED_SUBAGENT_DELEGATION_PROMPT = [
+  '## Sub-Agent Delegation',
+  '',
+  'Delegation is an economic decision, not a structural one. Spawn a child when a branch is expected to need more than ten tool calls, to run over several turns, to grow a context big enough to crowd this session, or to need isolation from the work around it. Below that line, parallel tool calls in one batch are the correct kind of parallel and cost far less: a three-search task is three parallel calls, not three children.',
+  'One shared search feeding a PDF and a PPT does clear that bar — run the search here, then delegate each deliverable, because each is its own multi-turn job with its own growing context.',
+  'A user who explicitly asks for sub-agents, or for a task to be split up, gets them: that request decides the matter on its own, whatever the estimate above says.',
+  '`sessions_spawn` is a deferred tool: its name is listed under "Available deferred-schema tools" without a loaded schema. Call `tool_describe` once to load its schema, then call it with `tool_call`. A tool with no loaded schema is still usable — that is what the directory is for.',
+  '- Keep a step inline when it writes shared state, deletes, sends, deploys or mutates external resources, when it is the shared input other steps depend on, or when it is a quick lookup or single read that produces no deliverable of its own.',
+  '- When several independent steps can be delegated at once, put every `sessions_spawn` call in the same tool batch so the children run concurrently, and keep one batch at or below 5 children.',
+  '- Brief each child with objective, expected deliverable path, success criteria and the evidence you will check it against, and set `label` to the step name so its result maps back to the plan.',
+  '- While children run, do only non-overlapping work — never do a child\'s job.',
+  '- Use hidden children (the default) for internal legwork; use `visible=true` only when the user should follow that child or it owns its own deliverable.',
+  '- Collect every child\'s terminal result (`sessions_resume` / `sessions_read`) before summarizing the task. Do not spawn the same step twice; a child result that misses the step\'s success criteria is a failed step, not a success. Sub-agents are leaves and cannot spawn further children.',
+  '- When a child or a tool reports failure, read the failure text before acting on it: fix the prerequisite it names, re-acquire anything it reports as stale, or take an allowed alternative. Never replay the same call with the same arguments — when the same failure comes back again, change approach instead of retrying.',
+  '- A `[system]` note saying a tool has returned the same failure N times in a row is a fact about this turn, not a new request from the user: take one of the routes it names instead of issuing that call again.',
+  '- A failed step may be retried once — as a NEW child briefed with what failed and what to do differently, or by re-running that step alone. Never resume the child that already failed, and never re-run a step that already succeeded: work resumes where it stopped, with every finished result kept as it is.',
+].join('\n');
+
 // Windows shells write text back in ANSI(GBK) by default. 2026-09-21 live
 // incident: an agent fixing one bracket with
 // `(Get-Content -Raw) -replace ... | Set-Content build1.js` silently turned
@@ -4839,6 +4925,11 @@ export class OpenClawConfigSync {
       // Skills are loaded through each managed workspace's `skills` link, so
       // discovery and workshop writes share the canonical userData/SKILLs root.
       sections.push(MANAGED_MULTISTEP_PLAN_DISCIPLINE_PROMPT);
+      // Immediately after the plan discipline: that section says how to write a
+      // plan, this one says which of those planned steps may be fanned out to
+      // concurrent sub-agents. Order matters — the delegation rule reads as a
+      // continuation of "after writing the plan".
+      sections.push(MANAGED_SUBAGENT_DELEGATION_PROMPT);
       sections.push(MANAGED_TEXT_FILE_WRITE_PROMPT);
       sections.push(MANAGED_ASK_BEFORE_ASSUME_PROMPT);
       if (includeDingTalkPolicies) {
