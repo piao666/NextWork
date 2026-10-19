@@ -40,6 +40,10 @@ import type { installEmbeddedAttemptStreamGuards } from "./attempt-stream.js";
 import type { prepareEmbeddedAttemptTimeout } from "./attempt-timeout-prepare.js";
 import type { EmbeddedAttemptDeferredLifecycleOwner } from "./deferred-lifecycle-owner.js";
 import { buildPromptImageFailureNotice } from "./images.js";
+import {
+  PROMPT_IMAGE_FAILURE_NOTE_SOURCE,
+  PROMPT_IMAGE_FAILURE_NOTE_TYPE,
+} from "./prompt-media-note-filter.js";
 import type { EmbeddedRunAttemptParams, EmbeddedRunAttemptResult } from "./types.js";
 
 /** Runs prompt dispatch, stream settlement, cleanup, and result projection. */
@@ -62,9 +66,6 @@ type PreparedStreamRuntime = {
   stream: ReturnType<typeof prepareEmbeddedAttemptStream>;
   timeout: ReturnType<typeof prepareEmbeddedAttemptTimeout>;
 };
-
-const FAILED_PROMPT_MEDIA_NOTE_TYPE = "openclaw.system-note";
-const FAILED_PROMPT_MEDIA_NOTE_SOURCE = "prompt-image-hydration";
 
 type StreamCleanupInput = {
   attempt: EmbeddedRunAttemptParams;
@@ -569,18 +570,18 @@ export async function runEmbeddedAttemptSettledPhase(
       !activeSession.messages.some(
         (message) =>
           message.role === "custom" &&
-          message.customType === FAILED_PROMPT_MEDIA_NOTE_TYPE &&
-          asOptionalRecord(message.details)?.source === FAILED_PROMPT_MEDIA_NOTE_SOURCE &&
+          message.customType === PROMPT_IMAGE_FAILURE_NOTE_TYPE &&
+          asOptionalRecord(message.details)?.source === PROMPT_IMAGE_FAILURE_NOTE_SOURCE &&
           asOptionalRecord(message.details)?.runId === attempt.runId,
       )
     ) {
       const note = {
         role: "custom" as const,
-        customType: FAILED_PROMPT_MEDIA_NOTE_TYPE,
+        customType: PROMPT_IMAGE_FAILURE_NOTE_TYPE,
         content: buildPromptImageFailureNotice(sessionRuntimeState.currentTurnImageFailureCount),
         display: true,
         details: {
-          source: FAILED_PROMPT_MEDIA_NOTE_SOURCE,
+          source: PROMPT_IMAGE_FAILURE_NOTE_SOURCE,
           runId: attempt.runId,
           failedMediaCount: sessionRuntimeState.currentTurnImageFailureCount,
         },

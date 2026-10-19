@@ -1,0 +1,126 @@
+diff --git a/src/agents/embedded-agent-runner/run/attempt-prompt-build.ts b/src/agents/embedded-agent-runner/run/attempt-prompt-build.ts
+index 174156557..3c0d12069 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-prompt-build.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-prompt-build.ts
+@@ -69,6 +69,7 @@ import {
+ import { applyResolvedToolPromptFinalizer } from "./attempt-prompt-support.js";
+ import { composeSystemPromptWithHookContext } from "./attempt-thread-helpers.js";
+ import { pruneProcessedHistoryImages } from "./history-image-prune.js";
++import { filterPromptImageFailureNotes } from "./prompt-media-note-filter.js";
+ import {
+   buildCurrentInboundPrompt,
+   buildRuntimeContextCustomMessage,
+@@ -505,6 +506,13 @@ export function prepareEmbeddedAttemptPromptContext(input: {
+     input.prompt.heartbeatSummary?.ackMaxChars,
+     input.prompt.heartbeatSummary?.prompt,
+   );
++  // Persisted image-hydration failure notices are user-facing records; the model learns
++  // about a failed attachment from the current turn's projected content instead, so a
++  // stale notice must not survive into later requests.
++  const mediaNoteFilteredMessages = filterPromptImageFailureNotes(sessionMessages);
++  if (mediaNoteFilteredMessages.length < sessionMessages.length) {
++    sessionMessages = mediaNoteFilteredMessages;
++  }
+   if (sessionMessages.length < input.messages.length) {
+     input.replaceSessionMessages(sessionMessages);
+   }
+diff --git a/src/agents/embedded-agent-runner/run/attempt-settle.ts b/src/agents/embedded-agent-runner/run/attempt-settle.ts
+index 8935bbe2b..3ed6b3d84 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-settle.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-settle.ts
+@@ -40,6 +40,10 @@ import type { installEmbeddedAttemptStreamGuards } from "./attempt-stream.js";
+ import type { prepareEmbeddedAttemptTimeout } from "./attempt-timeout-prepare.js";
+ import type { EmbeddedAttemptDeferredLifecycleOwner } from "./deferred-lifecycle-owner.js";
+ import { buildPromptImageFailureNotice } from "./images.js";
++import {
++  PROMPT_IMAGE_FAILURE_NOTE_SOURCE,
++  PROMPT_IMAGE_FAILURE_NOTE_TYPE,
++} from "./prompt-media-note-filter.js";
+ import type { EmbeddedRunAttemptParams, EmbeddedRunAttemptResult } from "./types.js";
+ 
+ /** Runs prompt dispatch, stream settlement, cleanup, and result projection. */
+@@ -63,9 +67,6 @@ type PreparedStreamRuntime = {
+   timeout: ReturnType<typeof prepareEmbeddedAttemptTimeout>;
+ };
+ 
+-const FAILED_PROMPT_MEDIA_NOTE_TYPE = "openclaw.system-note";
+-const FAILED_PROMPT_MEDIA_NOTE_SOURCE = "prompt-image-hydration";
+-
+ type StreamCleanupInput = {
+   attempt: EmbeddedRunAttemptParams;
+   clearAttemptTimeoutTimers: () => void;
+@@ -569,18 +570,18 @@ export async function runEmbeddedAttemptSettledPhase(
+       !activeSession.messages.some(
+         (message) =>
+           message.role === "custom" &&
+-          message.customType === FAILED_PROMPT_MEDIA_NOTE_TYPE &&
+-          asOptionalRecord(message.details)?.source === FAILED_PROMPT_MEDIA_NOTE_SOURCE &&
++          message.customType === PROMPT_IMAGE_FAILURE_NOTE_TYPE &&
++          asOptionalRecord(message.details)?.source === PROMPT_IMAGE_FAILURE_NOTE_SOURCE &&
+           asOptionalRecord(message.details)?.runId === attempt.runId,
+       )
+     ) {
+       const note = {
+         role: "custom" as const,
+-        customType: FAILED_PROMPT_MEDIA_NOTE_TYPE,
++        customType: PROMPT_IMAGE_FAILURE_NOTE_TYPE,
+         content: buildPromptImageFailureNotice(sessionRuntimeState.currentTurnImageFailureCount),
+         display: true,
+         details: {
+-          source: FAILED_PROMPT_MEDIA_NOTE_SOURCE,
++          source: PROMPT_IMAGE_FAILURE_NOTE_SOURCE,
+           runId: attempt.runId,
+           failedMediaCount: sessionRuntimeState.currentTurnImageFailureCount,
+         },
+diff --git a/src/agents/embedded-agent-runner/run/prompt-media-note-filter.ts b/src/agents/embedded-agent-runner/run/prompt-media-note-filter.ts
+new file mode 100644
+index 000000000..72ca57cde
+--- /dev/null
++++ b/src/agents/embedded-agent-runner/run/prompt-media-note-filter.ts
+@@ -0,0 +1,46 @@
++/**
++ * Transcript filter for prompt-image hydration failure notices.
++ *
++ * When a prompt image fails to hydrate, the runner tells the model inside the
++ * current turn's projected content (see `images.ts`), and additionally persists
++ * the same sentence as a `custom` system note so the session UI can show why an
++ * attachment was unusable.
++ *
++ * Only the projected turn text belongs to the model. The persisted note must
++ * never reach a later model request: it stays in the transcript forever, so once
++ * the image hydrates again the stale note keeps asserting the attachment is
++ * unavailable and the model keeps answering "image could not be loaded" even on
++ * turns where the image was delivered. Dropping it here keeps the record visible
++ * in the session without corrupting model history.
++ */
++import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
++
++/** Custom-entry type shared by every OpenClaw system note; `details.source` narrows it. */
++export const PROMPT_IMAGE_FAILURE_NOTE_TYPE = "openclaw.system-note";
++/** Source marker used only by the prompt-image hydration failure note. */
++export const PROMPT_IMAGE_FAILURE_NOTE_SOURCE = "prompt-image-hydration";
++
++type PromptMediaNoteLike = {
++  role: string;
++  customType?: unknown;
++  details?: unknown;
++};
++
++/** Returns whether a transcript message is the persisted prompt-image failure notice. */
++export function isPromptImageFailureNote(message: PromptMediaNoteLike): boolean {
++  if (message.role !== "custom" || message.customType !== PROMPT_IMAGE_FAILURE_NOTE_TYPE) {
++    return false;
++  }
++  // `openclaw.system-note` is shared with unrelated notices (e.g. model auto-revert),
++  // so the source marker is what identifies this one.
++  return asOptionalRecord(message.details)?.source === PROMPT_IMAGE_FAILURE_NOTE_SOURCE;
++}
++
++/** Removes persisted prompt-image failure notices from prompt history, keeping the input array when nothing matched. */
++export function filterPromptImageFailureNotes<T extends PromptMediaNoteLike>(messages: T[]): T[] {
++  if (messages.length === 0) {
++    return messages;
++  }
++  const kept = messages.filter((message) => !isPromptImageFailureNote(message));
++  return kept.length === messages.length ? messages : kept;
++}

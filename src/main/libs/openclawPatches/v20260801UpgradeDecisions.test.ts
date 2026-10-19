@@ -69,6 +69,7 @@ const RETAINED_PATCHES = [
   'openclaw-ping-pong-interleaved-alternation.patch',
   'openclaw-plugin-archive-windows-timeout.patch',
   'openclaw-project-memory-negative-probe.patch',
+  'openclaw-prompt-image-note-not-in-history.patch',
   'openclaw-provider-auth-warm-cooperative-exit.patch',
   'openclaw-provider-fetch-transient-retry.patch',
   'openclaw-read-binary-guard.patch',
@@ -197,6 +198,10 @@ test('ships exactly the reviewed patch set', () => {
       'probeProjectMemoryPresence',
       'if (presence === "none")',
       'return "unknown"',
+    ]);
+    expectPatchContains('openclaw-prompt-image-note-not-in-history.patch', [
+      'PROMPT_IMAGE_FAILURE_NOTE_SOURCE = "prompt-image-hydration"',
+      'filterPromptImageFailureNotes',
     ]);
     expectPatchContains('openclaw-provider-auth-warm-cooperative-exit.patch', [
       'PROVIDER_AUTH_WARM_EXIT_GRACE_MS',

@@ -69,6 +69,7 @@ import {
 import { applyResolvedToolPromptFinalizer } from "./attempt-prompt-support.js";
 import { composeSystemPromptWithHookContext } from "./attempt-thread-helpers.js";
 import { pruneProcessedHistoryImages } from "./history-image-prune.js";
+import { filterPromptImageFailureNotes } from "./prompt-media-note-filter.js";
 import {
   buildCurrentInboundPrompt,
   buildRuntimeContextCustomMessage,
@@ -505,6 +506,13 @@ export function prepareEmbeddedAttemptPromptContext(input: {
     input.prompt.heartbeatSummary?.ackMaxChars,
     input.prompt.heartbeatSummary?.prompt,
   );
+  // Persisted image-hydration failure notices are user-facing records; the model learns
+  // about a failed attachment from the current turn's projected content instead, so a
+  // stale notice must not survive into later requests.
+  const mediaNoteFilteredMessages = filterPromptImageFailureNotes(sessionMessages);
+  if (mediaNoteFilteredMessages.length < sessionMessages.length) {
+    sessionMessages = mediaNoteFilteredMessages;
+  }
   if (sessionMessages.length < input.messages.length) {
     input.replaceSessionMessages(sessionMessages);
   }
