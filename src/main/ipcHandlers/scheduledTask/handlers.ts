@@ -192,6 +192,55 @@ type AnnounceNormalizationContext = {
   parsedConversation: ParsedImConversationId;
 };
 
+/**
+ * Announce 投递靶标指向的 IM 渠道是不是已经不存在了 —— 是则给出降级后的
+ * delivery（`mode: 'none'`），否则返回 null。
+ *
+ * 2026-10-19 用户拍板：删掉 IM 机器人之后，引用它的定时任务**不该跟着陪葬**。
+ * 原话「难道人家用户的 im 机器人炸了，结果定时任务就不行了么？肯定不是」——
+ * 直接降级成「普通的定时任务发送」（不再外发，结果照常落在会话里），而不是等
+ * 到点自己跑时引擎拿着一个不存在的渠道去投递。
+ *
+ * 现场（客户诊断包 nwdiag-8d79c069）：钉钉机器人 A 被删后，任务仍然带着
+ * `delivery: { mode: 'announce', channel: 'dingtalk-connector', to: '31ce257c:direct:…' }`，
+ * 引擎侧该渠道的配置已经没了，投递报
+ * `Invalid DingtalkConfig: clientId is required for token caching`，
+ * 而运行历史依旧是一条绿勾，用户完全看不出发生了什么。
+ *
+ * 判据只取铁证：`delivery.channel` 解析出的平台**一个实例都不剩**。
+ * openclawConfigSync 是按实例列表生成引擎侧渠道配置的，0 个实例 = 引擎那边这个
+ * 渠道根本不存在，靶标无论指向谁都投不出去。
+ *
+ * 刻意**不做**的判定（宁可漏过、也不误伤）：
+ * - **按 accountId 精确匹配**：平台还剩别的机器人时，靶标指向的那一个可能已删。
+ *   但 accountId 的算法逐平台不同（dingtalk/feishu 用 `instanceId.slice(0, 8)`，
+ *   NIM 用 deriveNimAccountId，Email 用完整 instanceId —— openclawConfigSync.ts:5194），
+ *   猜错就会把一个活靶标改掉。
+ * - **weixin / netease-bee**：它们压根不按实例管理
+ *   （countInstancesForPlatform 返回 null），一律会被误判成「0 实例」。
+ *
+ * 降级只改 `mode`，保留 channel/to/accountId：引擎在 `mode !== 'announce'` 时不看
+ * 它们（客户端同语义见 cronJobService.hasExplicitDeliveryTarget），留着是为了
+ * 用户重新选回投递时还知道原来是发给谁的。
+ */
+function resolveUnavailableAnnounceDelivery(
+  delivery: ScheduledTaskDelivery | undefined,
+  imStore:
+    | { countInstancesForPlatform?: (platform: Platform) => number | null }
+    | undefined,
+): ScheduledTaskDelivery | null {
+  if (!delivery || delivery.mode !== STDeliveryMode.Announce) return null;
+  const channel = typeof delivery.channel === 'string' ? delivery.channel.trim() : '';
+  if (!channel) return null;
+  const platform = PlatformRegistry.platformOfChannel(channel);
+  if (!platform) return null;
+  const remaining = imStore?.countInstancesForPlatform?.(platform);
+  // null = 该平台不按实例管理（weixin / netease-bee），不适用；
+  // undefined = 调用方没提供实现（测试替身），同样不动。
+  if (typeof remaining !== 'number' || remaining > 0) return null;
+  return { ...delivery, mode: STDeliveryMode.None };
+}
+
 function normalizeImAnnounceDeliveryTo(
   rawTo: string,
   mappings: readonly ConversationMappingForList[],
@@ -248,6 +297,13 @@ export interface ScheduledTaskHandlerDeps {
             platform: string,
             accountId?: string,
           ) => ConversationMappingForList[];
+          /**
+           * Instances a platform still has configured, or `null` when the
+           * platform does not use per-instance config at all (weixin,
+           * netease-bee). Optional so lightweight test doubles stay terse: a
+           * missing implementation just disables the delivery downgrade.
+           */
+          countInstancesForPlatform?: (platform: Platform) => number | null;
         }
       | undefined;
     primeConversationReplyRoute: (
@@ -566,6 +622,26 @@ async function buildAnnounceNormalizationPatch(
     'getIMGatewayManager' | 'getOpenClawRuntimeAdapter'
   >,
 ): Promise<Partial<ScheduledTaskInput> | null> {
+  // 降级判定必须排在一切归一化之前：一旦确定这个渠道已经没有实例可解析，后面
+  // 那套（剥前缀、从 gateway 会话还原大小写 —— dingtalk/wecom 还要一次
+  // `sessions.list` RPC，见 CASE_SENSITIVE_GROUP_TARGET_PLATFORMS）就都是白做，
+  // 那个渠道已经没有会话可查了。降级只动 delivery，其余字段保持原样。
+  const downgraded = resolveUnavailableAnnounceDelivery(
+    task.delivery,
+    deps.getIMGatewayManager()?.getIMStore(),
+  );
+  if (downgraded) {
+    console.log(
+      '[ScheduledTask] delivery channel no longer exists, downgraded job to a plain run:',
+      JSON.stringify({
+        id: task.id,
+        channel: task.delivery?.channel,
+        to: task.delivery?.to,
+      }),
+    );
+    return { delivery: downgraded };
+  }
+
   const normalizedInput: Record<string, any> = {
     sessionTarget: task.sessionTarget,
     payload: clonePayload(task.payload),
@@ -656,6 +732,46 @@ export async function migrateScheduledTaskAnnounceJobs(
     console.log('[ScheduledTask] migrated existing IM announce jobs:', JSON.stringify(result));
   }
   return result;
+}
+
+/**
+ * 把所有「投递靶标指向的渠道已经没了」的定时任务降级成普通发送。
+ *
+ * 与 `migrateScheduledTaskAnnounceJobs` 的分工：那边修的是 delivery 的**格式**
+ * （剥 `channel:` 前缀、从 gateway 会话还原大小写），跟着启动迁移 / 列表自愈 /
+ * 手动运行跑；这边管的是**可用性**，只在 IM 配置变更时跑 —— 定时任务到点是
+ * **引擎自己调度**的，客户端不在链路上，删机器人那一刻是唯一能赶在下一次触发
+ * 之前拦住它的时点。
+ *
+ * 只降级、不做其它归一化：这条链在用户每次保存 IM 配置时都会走，不该顺带触发
+ * gateway 会话查询（dingtalk/wecom 的归一化要一次 `sessions.list`）。
+ *
+ * 幂等：`resolveUnavailableAnnounceDelivery` 只认 `mode === 'announce'`，降级过的
+ * 任务再扫一遍直接返回 null。
+ */
+export async function downgradeJobsWithMissingDeliveryChannels(
+  deps: Pick<ScheduledTaskHandlerDeps, 'getCronJobService' | 'getIMGatewayManager'>,
+): Promise<{ checked: number; downgraded: number }> {
+  const jobs = await deps.getCronJobService().listJobs();
+  const imStore = deps.getIMGatewayManager()?.getIMStore();
+  let downgraded = 0;
+  for (const job of jobs) {
+    const next = resolveUnavailableAnnounceDelivery(job.delivery, imStore);
+    if (!next) continue;
+    try {
+      await deps.getCronJobService().updateJob(job.id, { delivery: next });
+      downgraded += 1;
+      console.log(
+        '[ScheduledTask] downgraded job to a plain run (delivery channel is gone):',
+        JSON.stringify({ id: job.id, channel: job.delivery?.channel, to: job.delivery?.to }),
+      );
+    } catch (error) {
+      // 引擎没起来 / 正在重启时 updateJob 会失败 —— 不打断 IM 配置保存，
+      // 下一次配置变更或启动迁移还会补上。
+      console.warn('[ScheduledTask] failed to downgrade job delivery:', job.id, error);
+    }
+  }
+  return { checked: jobs.length, downgraded };
 }
 
 /**

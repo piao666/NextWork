@@ -122,8 +122,29 @@ class FakeDb {
           this.writeCount++;
           return;
         }
+        // Added 2026-10-19 with IMStore.deleteSessionMappingsForInstance. That
+        // method is the one caller that reads the run result (`.changes`) to
+        // decide whether to log; real better-sqlite3 always returns
+        // `{ changes, lastInsertRowid }`, so the fake has to as well — without
+        // this branch it fell through to the catch-all below and returned
+        // undefined.
+        if (sql.includes('DELETE FROM im_session_mappings WHERE platform = ?')) {
+          const target = String(params[0]);
+          let removed = 0;
+          for (const [key, row] of this.mappings.entries()) {
+            if (row.platform === target) {
+              this.mappings.delete(key);
+              removed += 1;
+            }
+          }
+          this.writeCount++;
+          return { changes: removed };
+        }
         // CREATE TABLE, ALTER TABLE, etc: count as write
         this.writeCount++;
+        // Never hand back undefined: real `run()` always returns a run-result
+        // object, and a caller that reads `.changes` would throw on undefined.
+        return { changes: 0 };
       },
       get: (...params: unknown[]) => {
         if (sql.includes('SELECT value FROM im_config WHERE key = ?')) {

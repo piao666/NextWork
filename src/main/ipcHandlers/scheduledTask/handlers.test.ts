@@ -22,6 +22,7 @@ import {
 import type { CronJobService } from '../../../scheduledTask/cronJobService';
 import { OpenClawEnginePhase } from '../../../shared/openclawEngine/constants';
 import {
+  downgradeJobsWithMissingDeliveryChannels,
   migrateScheduledTaskAnnounceJobs,
   registerScheduledTaskHandlers,
   type ScheduledTaskHandlerDeps,
@@ -796,6 +797,167 @@ describe('registerScheduledTaskHandlers', () => {
       mode: DeliveryMode.Announce,
       channel: 'openclaw-weixin',
       to: 'wxid_zhangsan@im.wechat',
+    });
+  });
+});
+
+/**
+ * 删掉 IM 机器人之后，引用它的定时任务不该跟着陪葬（2026-10-19 用户拍板）。
+ *
+ * 判据只认「该平台一个实例都不剩」——与现场 nwdiag-8d79c069 一致：钉钉机器人被
+ * 删后引擎侧渠道配置整个消失，投递报 `Invalid DingtalkConfig: clientId is
+ * required`，而任务照旧带着 announce 靶标，到点只能失败。
+ *
+ * 刻意留白的两种情形也在这里钉住：同一平台还有别的机器人时不动（accountId 算法
+ * 逐平台不同，猜错会改掉活靶标），weixin / netease-bee 不受实例管理时不动
+ * （countInstancesForPlatform 返回 null）。
+ */
+describe('downgradeJobsWithMissingDeliveryChannels', () => {
+  const makeDowngradeDeps = (
+    jobs: unknown[],
+    instances: number | null | undefined,
+  ) => {
+    const cronJobService = {
+      listJobs: vi.fn(async () => jobs),
+      updateJob: vi.fn(async (id: string) => ({ id })),
+    };
+    const deps: Pick<ScheduledTaskHandlerDeps, 'getCronJobService' | 'getIMGatewayManager'> = {
+      getCronJobService: () => cronJobService as unknown as CronJobService,
+      getIMGatewayManager: () => (instances === undefined
+        ? null
+        : {
+            getIMStore: () => ({
+              getSessionMapping: () => undefined,
+              listSessionMappings: () => [],
+              countInstancesForPlatform: () => instances,
+            }),
+            primeConversationReplyRoute: vi.fn(async () => {}),
+          }),
+    };
+    return { cronJobService, deps };
+  };
+
+  const makeJob = (delivery: Record<string, unknown>) => ({
+    id: 'ding-job',
+    name: '每日发送2个成语',
+    description: '',
+    enabled: true,
+    schedule: { kind: 'cron', expr: '0 9 * * *' },
+    sessionTarget: SessionTarget.Isolated,
+    wakeMode: WakeMode.Now,
+    payload: { kind: PayloadKind.AgentTurn, message: 'hi' },
+    delivery,
+    agentId: 'agent-dingtalk-bot-1',
+    sessionKey: null,
+    state: {},
+    createdAt: '2026-10-01T00:00:00.000Z',
+    updatedAt: '2026-10-01T00:00:00.000Z',
+  });
+
+  test('downgrades an announce job to a plain run when its channel has no instances left', async () => {
+    const { cronJobService, deps } = makeDowngradeDeps([
+      makeJob({
+        mode: DeliveryMode.Announce,
+        channel: 'dingtalk-connector',
+        to: '31ce257c:direct:060600286821508330',
+        accountId: '31ce257c',
+      }),
+    ], 0);
+
+    const result = await downgradeJobsWithMissingDeliveryChannels(deps);
+
+    expect(result).toEqual({ checked: 1, downgraded: 1 });
+    // 只改 mode：channel/to 留着，用户重新选回投递时还知道原来是发给谁的。
+    expect(cronJobService.updateJob).toHaveBeenCalledWith('ding-job', {
+      delivery: {
+        mode: DeliveryMode.None,
+        channel: 'dingtalk-connector',
+        to: '31ce257c:direct:060600286821508330',
+        accountId: '31ce257c',
+      },
+    });
+  });
+
+  test('leaves the job alone while the platform still has another instance', async () => {
+    const { cronJobService, deps } = makeDowngradeDeps([
+      makeJob({ mode: DeliveryMode.Announce, channel: 'dingtalk-connector', to: 'abc:direct:x' }),
+    ], 1);
+
+    const result = await downgradeJobsWithMissingDeliveryChannels(deps);
+
+    expect(result).toEqual({ checked: 1, downgraded: 0 });
+    expect(cronJobService.updateJob).not.toHaveBeenCalled();
+  });
+
+  test('leaves instance-less platforms (weixin) alone', async () => {
+    // countInstancesForPlatform 对 openclaw-weixin 返回 null —— 它压根不按实例
+    // 管理，读成「0 实例」会把一个完全正常的微信靶标降级掉。
+    const { cronJobService, deps } = makeDowngradeDeps([
+      makeJob({ mode: DeliveryMode.Announce, channel: 'openclaw-weixin', to: 'wxid_a@im.wechat' }),
+    ], null);
+
+    const result = await downgradeJobsWithMissingDeliveryChannels(deps);
+
+    expect(result).toEqual({ checked: 1, downgraded: 0 });
+    expect(cronJobService.updateJob).not.toHaveBeenCalled();
+  });
+
+  test('is idempotent and skips jobs that do not announce anywhere', async () => {
+    const { cronJobService, deps } = makeDowngradeDeps([
+      makeJob({ mode: DeliveryMode.None }),
+      makeJob({ mode: DeliveryMode.Webhook }),
+    ], 0);
+
+    const result = await downgradeJobsWithMissingDeliveryChannels(deps);
+
+    expect(result).toEqual({ checked: 2, downgraded: 0 });
+    expect(cronJobService.updateJob).not.toHaveBeenCalled();
+  });
+
+  test('does nothing when the IM gateway manager is unavailable', async () => {
+    const { cronJobService, deps } = makeDowngradeDeps([
+      makeJob({ mode: DeliveryMode.Announce, channel: 'dingtalk-connector', to: 'abc:direct:x' }),
+    ], undefined);
+
+    const result = await downgradeJobsWithMissingDeliveryChannels(deps);
+
+    expect(result).toEqual({ checked: 1, downgraded: 0 });
+    expect(cronJobService.updateJob).not.toHaveBeenCalled();
+  });
+
+  test('the startup migration downgrades too, without querying gateway sessions', async () => {
+    // 降级判定排在归一化之前：渠道都没了就不该再去 gateway 找会话还原大小写
+    // （dingtalk/wecom 会为此发一次 `sessions.list`）。
+    const { adapter, cronJobService, deps } = makeDeps();
+    const boundDeps: ScheduledTaskHandlerDeps = {
+      ...deps,
+      getIMGatewayManager: () => ({
+        getIMStore: () => ({
+          getSessionMapping: () => undefined,
+          listSessionMappings: () => [],
+          countInstancesForPlatform: () => 0,
+        }),
+        primeConversationReplyRoute: vi.fn(async () => {}),
+      }),
+    };
+    cronJobService.listJobs.mockResolvedValue([
+      makeJob({
+        mode: DeliveryMode.Announce,
+        channel: 'dingtalk-connector',
+        to: '31ce257c:direct:060600286821508330',
+      }),
+    ] as never);
+
+    const result = await migrateScheduledTaskAnnounceJobs(boundDeps);
+
+    expect(result).toEqual({ checked: 1, updated: 1 });
+    expect(adapter.connectGatewayIfNeeded).not.toHaveBeenCalled();
+    expect(cronJobService.updateJob).toHaveBeenCalledWith('ding-job', {
+      delivery: {
+        mode: DeliveryMode.None,
+        channel: 'dingtalk-connector',
+        to: '31ce257c:direct:060600286821508330',
+      },
     });
   });
 });

@@ -1047,13 +1047,91 @@ export class IMStore {
     }
   }
 
+  /**
+   * How many instances a platform still has configured — `null` when the
+   * platform does not use per-instance config at all.
+   *
+   * Deliberately goes through the per-platform getters instead of scanning
+   * `im_config.key LIKE '<platform>:%'`: Email keeps its instances inside the
+   * `emailConfig` blob (one row, not one row per instance — see
+   * deleteEmailInstance), so a key scan would report zero and talk the caller
+   * into wiping a live instance's mappings.
+   *
+   * `null` is not `0`. WeChat (`openclaw-weixin`) and netease-bee keep a single
+   * `im_config` row rather than a list of instances (imGatewayManager reads them
+   * as `config.weixin` / `config['netease-bee']`), so "zero instances" would be
+   * true for them by construction. Callers that read 0 as "this channel no
+   * longer exists" — see the scheduledTask delivery-target downgrade in
+   * ipcHandlers/scheduledTask/handlers.ts — must treat null as "not
+   * applicable", or they would downgrade a perfectly live WeChat target.
+   */
+  countInstancesForPlatform(platform: Platform): number | null {
+    switch (platform) {
+      case 'dingtalk': return this.getDingTalkInstances().length;
+      case 'feishu': return this.getFeishuInstances().length;
+      case 'qq': return this.getQQInstances().length;
+      case 'wecom': return this.getWecomInstances().length;
+      case 'telegram': return this.getTelegramInstances().length;
+      case 'discord': return this.getDiscordInstances().length;
+      case 'popo': return this.getPopoInstances().length;
+      case 'nim': return this.getNimInstances().length;
+      case 'email': return this.getEmailConfig().instances.length;
+      default: return null;
+    }
+  }
+
+  /**
+   * Drop the IM session mappings that belong to one platform instance.
+   *
+   * `im_session_mappings.platform` holds the **bare platform id** (`Platform` is a
+   * union of bare ids — shared/platform/constants.ts:140); it is never
+   * `<platform>:<instanceId>`. The instance identity lives only in the **first
+   * segment of `im_conversation_id`** — the accountId, see
+   * shared/platform/conversationId.ts and
+   * openclawChannelSessionSync.parseChannelSessionKey — and its shape differs per
+   * platform (dingtalk/feishu/… use `instanceId.slice(0, 8)`, NIM uses
+   * deriveNimAccountId, Email uses the whole instanceId; openclawConfigSync.ts:5194-5196).
+   *
+   * Until 2026-10-19 all nine delete methods (one per platform) ran
+   * `DELETE ... WHERE platform = '<platform>:<instanceId>'`. That value only ever
+   * existed for rows rewritten by the one-off "Migrated single X config to
+   * multi-instance format" migrations (imStore.ts:380/466/648/720/767/814/861);
+   * every mapping created after them went back to the bare platform via
+   * createSessionMapping. So the cleanup matched nothing for every new row.
+   * Customer bundle nwdiag-8d79c069 is the proof: after DingTalk bot A was deleted,
+   * im-mappings.jsonl still carried its `platform:"dingtalk"` row, the cron job kept
+   * delivering to that route, delivery failed with `Invalid DingtalkConfig: clientId
+   * is required`, and the UI still showed a green check.
+   *
+   * Two steps, neither needing to know any platform's accountId algorithm:
+   *   ① drop the legacy suffixed rows — the old statement was right for those;
+   *   ② if this instance was the platform's last one, also drop that platform's bare
+   *      rows: with no instance left they can never resolve again, so it is safe.
+   *      While another instance remains we touch nothing — leaving a stale row beats
+   *      deleting a live conversation that belongs to a different bot.
+   */
+  private deleteSessionMappingsForInstance(platform: Platform, instanceId: string): void {
+    this.db
+      .prepare('DELETE FROM im_session_mappings WHERE platform = ?')
+      .run(`${platform}:${instanceId}`);
+
+    if ((this.countInstancesForPlatform(platform) ?? 0) > 0) return;
+
+    const removed = this.db
+      .prepare('DELETE FROM im_session_mappings WHERE platform = ?')
+      .run(platform).changes;
+    if (removed > 0) {
+      console.log(
+        '[IMStore] platform is now instance-less, dropped its leftover session mappings. '
+        + `Platform ${platform}. Rows ${removed}.`,
+      );
+    }
+  }
+
   deleteDingTalkInstance(instanceId: string): void {
     const now = Date.now();
     this.db.prepare('DELETE FROM im_config WHERE key = ?').run(`dingtalk:${instanceId}`);
-    // Clean up session mappings for this instance
-    this.db
-      .prepare('DELETE FROM im_session_mappings WHERE platform = ?')
-      .run(`dingtalk:${instanceId}`);
+    this.deleteSessionMappingsForInstance('dingtalk', instanceId);
     void now;
   }
 
@@ -1126,10 +1204,7 @@ export class IMStore {
   deleteFeishuInstance(instanceId: string): void {
     const now = Date.now();
     this.db.prepare('DELETE FROM im_config WHERE key = ?').run(`feishu:${instanceId}`);
-    // Clean up session mappings for this instance
-    this.db
-      .prepare('DELETE FROM im_session_mappings WHERE platform = ?')
-      .run(`feishu:${instanceId}`);
+    this.deleteSessionMappingsForInstance('feishu', instanceId);
     void now;
   }
 
@@ -1201,7 +1276,7 @@ export class IMStore {
 
   deleteDiscordInstance(instanceId: string): void {
     this.db.prepare('DELETE FROM im_config WHERE key = ?').run(`discord:${instanceId}`);
-    this.db.prepare('DELETE FROM im_session_mappings WHERE platform = ?').run(`discord:${instanceId}`);
+    this.deleteSessionMappingsForInstance('discord', instanceId);
   }
 
   getDiscordMultiInstanceConfig(): DiscordMultiInstanceConfig {
@@ -1295,7 +1370,7 @@ export class IMStore {
 
   deleteNimInstance(instanceId: string): void {
     this.db.prepare('DELETE FROM im_config WHERE key = ?').run(`nim:${instanceId}`);
-    this.db.prepare('DELETE FROM im_session_mappings WHERE platform = ?').run(`nim:${instanceId}`);
+    this.deleteSessionMappingsForInstance('nim', instanceId);
     if (this.getNimInstances().length === 0) {
       this.deleteLegacyNimConfig();
     }
@@ -1387,7 +1462,7 @@ export class IMStore {
 
   deleteTelegramInstance(instanceId: string): void {
     this.db.prepare('DELETE FROM im_config WHERE key = ?').run(`telegram:${instanceId}`);
-    this.db.prepare('DELETE FROM im_session_mappings WHERE platform = ?').run(`telegram:${instanceId}`);
+    this.deleteSessionMappingsForInstance('telegram', instanceId);
   }
 
   getTelegramMultiInstanceConfig(): TelegramMultiInstanceConfig {
@@ -1457,7 +1532,7 @@ export class IMStore {
     const now = Date.now();
     this.db.prepare('DELETE FROM im_config WHERE key = ?').run(`qq:${instanceId}`);
     // Clean up session mappings for this instance
-    this.db.prepare('DELETE FROM im_session_mappings WHERE platform = ?').run(`qq:${instanceId}`);
+    this.deleteSessionMappingsForInstance('qq', instanceId);
     void now;
   }
 
@@ -1528,7 +1603,7 @@ export class IMStore {
   deleteWecomInstance(instanceId: string): void {
     this.db.prepare('DELETE FROM im_config WHERE key = ?').run(`wecom:${instanceId}`);
     // Clean up session mappings for this instance
-    this.db.prepare('DELETE FROM im_session_mappings WHERE platform = ?').run(`wecom:${instanceId}`);
+    this.deleteSessionMappingsForInstance('wecom', instanceId);
   }
 
   getWecomMultiInstanceConfig(): WecomMultiInstanceConfig {
@@ -1599,9 +1674,7 @@ export class IMStore {
 
   deletePopoInstance(instanceId: string): void {
     this.db.prepare('DELETE FROM im_config WHERE key = ?').run(`popo:${instanceId}`);
-    this.db
-      .prepare('DELETE FROM im_session_mappings WHERE platform = ?')
-      .run(`popo:${instanceId}`);
+    this.deleteSessionMappingsForInstance('popo', instanceId);
   }
 
   getPopoMultiInstanceConfig(): PopoMultiInstanceConfig {
@@ -1715,10 +1788,7 @@ export class IMStore {
     const current = this.getEmailConfig();
     const updated = current.instances.filter(i => i.instanceId !== instanceId);
     this.setEmailConfig({ instances: updated });
-    // Clean up session mappings for this instance
-    this.db
-      .prepare('DELETE FROM im_session_mappings WHERE platform = ?')
-      .run(`email:${instanceId}`);
+    this.deleteSessionMappingsForInstance('email', instanceId);
   }
 
   // ==================== Utility ====================
