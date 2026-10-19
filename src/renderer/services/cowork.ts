@@ -131,14 +131,24 @@ const maybeHandleAuthError = (key: string | null): void => {
   }
 };
 
+/**
+ * 一段错误原文对应的 cowork 错误 key —— 传进来的已经是本地化文案时直接认它，
+ * 否则交给 ERROR_RULES 归类；认不出返回 null。
+ *
+ * 同时给「只要译文」的 classifyError 和「译文与 key 都要落库」的失败分支用，
+ * 免得同一段文本在两处各归类一次、给出不一致的结论。
+ */
+const resolveCoworkErrorKey = (error: string): string | null => {
+  const normalized = error.trim();
+  if (!normalized) return null;
+  return isCoworkErrorI18nKey(normalized) ? normalized : classifyErrorKey(normalized);
+};
+
 const classifyError = (error: string): string => {
   const normalized = error.trim();
   if (!normalized) return error;
 
-  const key = isCoworkErrorI18nKey(normalized)
-    ? normalized
-    : classifyErrorKey(normalized);
-  maybeHandleAuthError(key);
+  maybeHandleAuthError(resolveCoworkErrorKey(normalized));
   return resolveFriendlyCoworkErrorText({ error, localizeUnclassified: true });
 };
 
@@ -927,6 +937,7 @@ class CoworkService {
     if (hasRecentMatchingErrorMessage(session, rawError, displayError)) {
       return;
     }
+    const errorKey = resolveCoworkErrorKey(rawError);
     store.dispatch(addMessage({
       sessionId,
       message: {
@@ -937,6 +948,14 @@ class CoworkService {
         metadata: {
           error: rawError,
           isError: true,
+          // 归类结果一并落库。错误条判「引擎到底说没说清原因」优先看这个 key
+          //（见 coworkActiveError.hasNamedCause）—— 比对文案那条路要两份 i18n 表
+          // 逐字一致，一处措辞分叉就永远比不中，2026-10-19 那条引擎 key 错误
+          //（AGENT_SELECTION_REQUIRED）正是这么被判成「说不出原因」静默掉的。
+          //
+          // displayOverride 在时说这话的不是 rawError 而是那一句覆盖文案（引擎还没
+          // 就绪、上一轮卡死），落 rawError 的 key 会让错误条说错话，所以那种情况不落。
+          ...(!displayOverride && errorKey ? { errorKey } : {}),
         },
       },
     }));

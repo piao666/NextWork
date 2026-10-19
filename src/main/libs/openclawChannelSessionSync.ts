@@ -42,6 +42,39 @@ export function buildManagedSessionKey(
   return `agent:${normalizedAgentId}:lobsterai:${normalizedSessionId}`;
 }
 
+/**
+ * 归一「会话行上记录的引擎 key」到引擎真能路由的形态。
+ *
+ * `cowork_sessions.claude_session_id` 是遗留列：全库只有极个别早期会话有值
+ * （2026-10-19 实测 61 个会话里 2 条，值一律是**裸 uuid**，无 agent 命名
+ * 空间）。而引擎对裸 key 的解析在 `agents.ownership === "explicit"` 下必然
+ * 失败 —— openclawConfigSync 恒写这个值，于是
+ * `tryResolveRawLegacyDefaultAgentId` 见 explicit **直接返回 undefined**，
+ * `tryResolveSoleAgentId` 在「main + 至少一个数字员工」时同样返回 undefined，
+ * 两步都拿不到 owner，`resolveLogicalSessionStoreAgentId` 便抛
+ * `AgentSelectionRequiredError`（AGENT_SELECTION_REQUIRED），网关侧报
+ * INVALID_REQUEST。
+ *
+ * 2026-10-19 客户报障即此：老会话（claude_session_id = 5e7e7ccc-…）续聊，
+ * `sessions.patch` 32ms、`chat.send` 2ms 双双被拒，整轮 1s 内失败；重试必然
+ * 复现，因为每轮都从这一列重新取 key。装了数字员工（≥2 个 agent）的机器上，
+ * 任何 2026-07 之前建的老会话都会 100% 发不出消息。
+ *
+ * 只有带 `agent:` 前缀的 key（managed / cron）才是引擎能路由的形态，故
+ * persisted 值仅在形态可路由时沿用，否则重建成 managed key。引擎事件回程
+ * 能自己解析 managed key（resolveSessionIdBySessionKey → parseManagedSessionKey
+ * → 本地 sessionId），所以这里换 key 不需要配套改回程。
+ */
+export function resolveEngineSessionKey(
+  coworkSessionId: string,
+  agentId?: string | null,
+  persistedSessionKey?: string | null,
+): string {
+  const persisted = (persistedSessionKey ?? '').trim();
+  if (persisted.startsWith('agent:')) return persisted;
+  return buildManagedSessionKey(coworkSessionId, agentId?.trim() || undefined);
+}
+
 export function parseManagedSessionKey(
   sessionKey: string | undefined | null,
 ): ManagedSessionKey | null {

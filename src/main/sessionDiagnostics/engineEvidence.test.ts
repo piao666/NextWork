@@ -134,9 +134,19 @@ describe('buildEngineSessionKey', () => {
   });
 
   test('prefers a persisted engine key over the rebuilt one', () => {
-    expect(buildEngineSessionKey(COWORK_SESSION_ID, AGENT_ID, 'engine-key-from-row')).toBe(
-      'engine-key-from-row',
+    expect(buildEngineSessionKey(COWORK_SESSION_ID, AGENT_ID, `agent:${AGENT_ID}:dashboard:row`)).toBe(
+      `agent:${AGENT_ID}:dashboard:row`,
     );
+  });
+
+  // 遗留列里存的是裸 uuid（无 agent 命名空间）。多 agent 机器上引擎对这种 key
+  // 一律抛 AGENT_SELECTION_REQUIRED，拿它去查 transcript 只会得到空证据 ——
+  // 必须重建成 managed key（2026-10-19 客户反馈包 engine.transcript-events: empty）。
+  test('discards a persisted key the engine cannot route', () => {
+    expect(buildEngineSessionKey(COWORK_SESSION_ID, AGENT_ID, '5e7e7ccc-e7d9-4b43-a607-8a87aed271ef')).toBe(
+      BASE_KEY,
+    );
+    expect(buildEngineSessionKey(COWORK_SESSION_ID, AGENT_ID, 'cron:job-1')).toBe(BASE_KEY);
   });
 });
 

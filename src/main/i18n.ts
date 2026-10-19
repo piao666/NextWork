@@ -367,6 +367,13 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // 要说清的是「为什么界面上什么都没有」：模型判断无需回复，所以这轮正常结束了。
     // 落点与判据见 CoworkErrorI18nKey.CronSilentCompletion。
     coworkErrorCronSilentCompletion: '这个任务这一轮没有需要发送的内容，模型判断无需回复，已正常完成。',
+    // 引擎拒收了一条没有 agent 归属的会话 key（多 agent 机器上的老会话，claude_session_id
+    // 里还是裸 uuid）。文案只讲用户能验证的三件事：谁的问题（这个对话）、能做什么（重试）、
+    // 重试也不行时的退路（新建对话）。**刻意不写「模型」「网络」**——它俩都不是原因，
+    // 写了就是把用户支去查无关的东西（2026-09-29「模型请求失败」那条兜底文案的教训）。
+    // ⚠️ 与 renderer 侧一字不差：渲染侧判「这条错误说没说清原因」是整句比对，分叉就永远
+    // 比不中。详见 CoworkErrorI18nKey.AgentSelectionRequired。
+    coworkErrorAgentSelectionRequired: '这个对话与引擎的会话绑定已失效，消息没能发出去。点「重试」重新发送；如果反复失败，请新建对话。',
     coworkErrorToolLoopBlocked: '模型重复调用了同一工具，任务已停止以避免无效循环。请重试或换一种说法。',
     // 输出长度上限（stopReason=length）从「未完成」兜底里拆出来单独成条：兜底文案只说
     // 「没有产出」，用户不知道该做什么。两条按**能否调到设置**分叉，判定见
@@ -952,6 +959,12 @@ browserCredentialApprovalHeader: 'Saved login',
     // the task again — there was nothing to deliver, so a rerun lands in the same place. See
     // CoworkErrorI18nKey.CronSilentCompletion.
     coworkErrorCronSilentCompletion: 'This run had nothing to send. The model judged no reply was needed, so it finished normally.',
+    // The engine refused a session key that carries no agent namespace (an old conversation
+    // whose claude_session_id is still a bare uuid on a multi-agent machine). Says only what
+    // the user can act on: which conversation, retry, and the fallback if retrying fails.
+    // Deliberately says nothing about models or the network — neither is the cause.
+    // Keep identical to the renderer copy; see CoworkErrorI18nKey.AgentSelectionRequired.
+    coworkErrorAgentSelectionRequired: 'This conversation\'s engine session binding is no longer valid, so the message could not be sent. Select "Retry" to send it again; if it keeps failing, start a new conversation.',
     coworkErrorToolLoopBlocked: 'The model repeatedly called the same tool, so the task was stopped to prevent a loop. Retry or rephrase the request.',
     // Plain and clipped, mirroring the zh note above (2026-10-10): keep the
     //   original verdict, then just the action. No chit-chat phrasing, no

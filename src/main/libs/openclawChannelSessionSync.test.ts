@@ -10,6 +10,7 @@ import {
   OpenClawChannelSessionSync,
   parseChannelSessionKey,
   parseManagedSessionKey,
+  resolveEngineSessionKey,
 } from './openclawChannelSessionSync';
 
 function createSync() {
@@ -51,6 +52,30 @@ test('buildManagedSessionKey emits canonical local session keys', () => {
   expect(
     buildManagedSessionKey('abc-123', 'secondary'),
   ).toBe('agent:secondary:lobsterai:abc-123');
+});
+
+test('resolveEngineSessionKey replaces keys the engine cannot route', () => {
+  // Agent-scoped keys (managed / cron / dashboard) are routable — keep as-is.
+  expect(resolveEngineSessionKey('abc-123', 'main', 'agent:main:lobsterai:abc-123')).toBe(
+    'agent:main:lobsterai:abc-123',
+  );
+  expect(resolveEngineSessionKey('abc-123', 'main', 'agent:main:dashboard:child-1')).toBe(
+    'agent:main:dashboard:child-1',
+  );
+  // Bare uuid from the legacy `claude_session_id` column must be rebuilt.
+  expect(resolveEngineSessionKey('abc-123', 'main', '5e7e7ccc-e7d9-4b43-a607-8a87aed271ef')).toBe(
+    'agent:main:lobsterai:abc-123',
+  );
+  expect(resolveEngineSessionKey('abc-123', 'secondary', 'cron:job-1')).toBe(
+    'agent:secondary:lobsterai:abc-123',
+  );
+  // Null / blank / missing agent id all fall back to the managed default.
+  expect(resolveEngineSessionKey('abc-123', null, null)).toBe(
+    `agent:${DEFAULT_MANAGED_AGENT_ID}:lobsterai:abc-123`,
+  );
+  expect(resolveEngineSessionKey('abc-123', '   ', '  ')).toBe(
+    `agent:${DEFAULT_MANAGED_AGENT_ID}:lobsterai:abc-123`,
+  );
 });
 
 test('parseChannelSessionKey ignores managed local session keys', () => {

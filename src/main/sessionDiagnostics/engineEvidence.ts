@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import fs from 'fs';
 import path from 'path';
 
-import { buildManagedSessionKey, parseManagedSessionKey } from '../libs/openclawChannelSessionSync';
+import { parseManagedSessionKey, resolveEngineSessionKey } from '../libs/openclawChannelSessionSync';
 import type {
   CoworkSessionDiagnosticsArtifactEntry,
   CoworkSessionDiagnosticsEvidenceCollection,
@@ -39,6 +39,11 @@ export interface EngineEvidenceInput {
   /**
    * `cowork_sessions.claude_session_id` when the row has one. Usually null in
    * practice, which is why the key is rebuilt from scratch below.
+   *
+   * 少数早期会话有值，但一律是**裸 uuid**（无 agent 命名空间）—— 那种形态引擎
+   * 在多 agent 机器上根本路由不了，拿它去查 transcript 只会得到空证据（2026-10-19
+   * 客户反馈包 `engine.transcript-events: empty` 正是这么来的）。形态判定统一走
+   * resolveEngineSessionKey。
    */
   persistedSessionKey?: string | null;
 }
@@ -54,9 +59,7 @@ export function buildEngineSessionKey(
   agentId: string,
   persistedSessionKey?: string | null,
 ): string {
-  const persisted = (persistedSessionKey ?? '').trim();
-  if (persisted) return persisted;
-  return buildManagedSessionKey(coworkSessionId, agentId || 'main');
+  return resolveEngineSessionKey(coworkSessionId, agentId, persistedSessionKey);
 }
 
 /**

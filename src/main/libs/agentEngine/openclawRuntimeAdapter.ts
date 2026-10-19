@@ -131,6 +131,7 @@ import {
   type OpenClawChannelSessionSync,
   parseChannelSessionKey,
   parseManagedSessionKey,
+  resolveEngineSessionKey,
 } from '../openclawChannelSessionSync';
 import { ConfigWorkloadState } from '../openclawConfigObservation';
 import {
@@ -7439,8 +7440,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // and the agent's display name, and the model block further down reuses
     // the same lookup.
     const agent = this.store.getAgent(agentId);
-    const persistedSessionKey = session.claudeSessionId?.trim() || '';
-    const sessionKey = persistedSessionKey || this.toSessionKey(sessionId, agentId);
+    // 遗留列 `claude_session_id` 里的裸 uuid 在「main + 数字员工」的机器上
+    // 引擎一律拒绝（AGENT_SELECTION_REQUIRED → INVALID_REQUEST，整轮 1s 内
+    // 失败且重试必复现）。形态判定与重建逻辑见 resolveEngineSessionKey。
+    const sessionKey = resolveEngineSessionKey(sessionId, agentId, session.claudeSessionId);
     this.rememberSessionKey(sessionId, sessionKey);
     const parsedGoalBootstrapCommand = parseOpenClawGoalCommand(prompt);
     const goalBootstrapCommand = shouldBootstrapGoalFromPrompt(parsedGoalBootstrapCommand)

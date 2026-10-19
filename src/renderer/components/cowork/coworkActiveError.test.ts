@@ -282,6 +282,49 @@ test('平台模型 gate 拦下的一轮：本地判词也要点亮错误条，�
   expect(inMemory?.title).toBe(persisted?.title);
 });
 
+test('引擎拒收无 agent 归属的会话 key：错误条要弹，重试入口才露得出来', () => {
+  // 2026-10-19 用户报障原话：「这块报错提醒重试，结果没显示重试的组件」。
+  //
+  // 现场是 renderer 失败分支落的那条：content 已经被 classifyError 换成译文，
+  // metadata 里只有 error 原文（既没有 errorKey、也没有 errorDetail，日志实证
+  // `错误条未弹（引擎未给出可识别原因） | errorDetail:null`）。新规则之前三步
+  // 全落空 → 判成「引擎说不出原因」→ 错误条整个不弹，用户既看不到重试按钮，
+  // 也读不到那句「模型请求失败…」之外的任何解释。
+  const engineCopy = 'Multiple agents are configured, but session key "5e7e7ccc-e7d9-4b43-a607-8a87aed271ef" '
+    + 'has no explicit owner. Use an agent-prefixed session key or select an agent explicitly.';
+
+  // 路径一：renderer 失败分支落的形态（content = 译文，metadata 只有 error 原文）。
+  const inMemory = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '帮我看下这个数据' }),
+    message({
+      id: 'e1',
+      type: 'assistant',
+      content: i18nService.t(CoworkErrorI18nKey.AgentSelectionRequired),
+      metadata: { error: engineCopy, isError: true },
+    }),
+  ]);
+  expect(inMemory).not.toBeNull();
+  expect(inMemory?.title).toBe(i18nService.t(CoworkErrorI18nKey.AgentSelectionRequired));
+  expect(inMemory?.retryPrompt).toBe('帮我看下这个数据');
+
+  // 路径二：补齐 metadata.errorKey 之后落的形态（判据走 key，不再依赖逐字文案比对）。
+  const withKey = resolveActiveCoworkError([
+    message({ id: 'u2', type: 'user', content: '帮我看下这个数据' }),
+    message({
+      id: 'e2',
+      type: 'assistant',
+      content: i18nService.t(CoworkErrorI18nKey.AgentSelectionRequired),
+      metadata: {
+        error: engineCopy,
+        isError: true,
+        errorKey: CoworkErrorI18nKey.AgentSelectionRequired,
+      },
+    }),
+  ]);
+  expect(withKey?.messageId).toBe('e2');
+  expect(withKey?.title).toBe(inMemory?.title);
+});
+
 // ── 输出长度上限（stopReason=length）：错误条换成「继续 / 新建对话」 ──────────
 //
 // 判定落在 ActiveCoworkError.outputLimitStopped 上（2026-10-10 用户拍板：这是

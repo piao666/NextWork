@@ -2377,6 +2377,11 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // ⚠️ 与 main 侧一字不差：渲染侧判「这条错误说没说清原因」是整句比对，分叉就永远
     // 比不中。详见 CoworkErrorI18nKey.CronRateLimitExhausted。
     coworkErrorCronRateLimitExhausted: '访问流量太密集啦，这个任务自动重试 3 次也没成功。可以给这个任务换个模型，或者晚点再跑一次。',
+    // 引擎拒收了一条没有 agent 归属的会话 key（多 agent 机器上的老会话，claude_session_id
+    // 里还是裸 uuid）。文案只讲用户能验证的三件事：谁的问题、能做什么、退路是什么。
+    // ⚠️ 与 main 侧一字不差：渲染侧判「这条错误说没说清原因」是整句比对，分叉就永远
+    // 比不中。详见 CoworkErrorI18nKey.AgentSelectionRequired。
+    coworkErrorAgentSelectionRequired: '这个对话与引擎的会话绑定已失效，消息没能发出去。点「重试」重新发送；如果反复失败，请新建对话。',
     // 输出长度上限的**交互提醒卡片**上的按钮与文案（2026-10-10）。这一种的出口不是
     //「重发上一条用户消息」，而是「接着做」或「换个上下文重来」，判定与理由见
     // coworkActiveError 的 outputLimitStopped / outputLimitNoSpace。
@@ -6669,6 +6674,9 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // Cron run hit an upstream rate limit and burned through the automatic retry budget.
     // Keep identical to the main-process copy. See CoworkErrorI18nKey.CronRateLimitExhausted.
     coworkErrorCronRateLimitExhausted: 'Too many requests — this task retried 3 times on its own and still did not get through. Try giving this task a different model, or run it again later.',
+    // The engine refused a session key that carries no agent namespace. Keep identical to
+    // the main-process copy; see CoworkErrorI18nKey.AgentSelectionRequired.
+    coworkErrorAgentSelectionRequired: 'This conversation\'s engine session binding is no longer valid, so the message could not be sent. Select "Retry" to send it again; if it keeps failing, start a new conversation.',
     // Buttons and copy for the output-limit **interactive reminder card** (2026-10-10).
     // See coworkActiveError.outputLimitStopped / outputLimitNoSpace for why this case
     // exits differently. The "outputLimit" in the first three keys is a leftover: they
