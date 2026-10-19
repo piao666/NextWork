@@ -49,6 +49,7 @@ const RETAINED_PATCHES = [
   'openclaw-gateway-config-read-trace.patch',
   'openclaw-gateway-fast-path-rejection-handler.patch',
   'openclaw-im-bound-agent-run-cwd.patch',
+  'openclaw-image-optimize-failure-keeps-original.patch',
   'openclaw-inbound-meta-hide-native-ids.patch',
   'openclaw-inferred-plugin-install-allowlist.patch',
   'openclaw-lancedb-optional-transformers.patch',

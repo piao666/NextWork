@@ -27,6 +27,7 @@ import { assertNoWindowsNetworkPath, safeFileURLToPath } from "../infra/local-fi
 import type { PinnedDispatcherPolicy, SsrFPolicy } from "../infra/net/ssrf.js";
 import { isNotFoundPathError, isPathInside } from "../infra/path-guards.js";
 import { resolvePreferredOpenClawTmpDir } from "../infra/tmp-openclaw-dir.js";
+import { logWarn } from "../logger.js";
 import { getActivePluginHttpRouteRegistry } from "../plugins/runtime.js";
 import type { DB as OpenClawStateKyselyDatabase } from "../state/openclaw-state-db.generated.js";
 import {
@@ -979,12 +980,35 @@ export async function optimizeImageBufferForWebMedia(params: {
       fileName: params.fileName,
     };
   }
-  const optimized = await optimizeImageWithFallback({
-    buffer: params.buffer,
-    cap,
-    meta,
-    imageCompression: params.imageCompression,
-  });
+  let optimized: OptimizedImage;
+  try {
+    optimized = await optimizeImageWithFallback({
+      buffer: params.buffer,
+      cap,
+      meta,
+      imageCompression: params.imageCompression,
+    });
+  } catch (err) {
+    // Same fallback as the inbound path: a blocked native image tool must not
+    // drop an image that is already deliverable as-is.
+    const preservedContentType = detectPreservableImageMime(params.buffer);
+    if (
+      preservedContentType &&
+      params.buffer.length <= cap &&
+      imageSatisfiesHardDimensionPolicy(params.buffer, params.imageCompression)
+    ) {
+      logWarn(
+        `media: image optimization failed (${formatErrorMessage(err)}); delivering the original ${formatMb(params.buffer.length)}MB ${preservedContentType} unchanged`,
+      );
+      return {
+        buffer: params.buffer,
+        contentType: preservedContentType,
+        kind: "image",
+        fileName: params.fileName,
+      };
+    }
+    throw err;
+  }
   logOptimizedImage({ originalSize: params.buffer.length, optimized });
   if (optimized.buffer.length > cap) {
     throw new Error(formatCapReduce("Media", cap, optimized.buffer.length));
@@ -1041,12 +1065,39 @@ async function loadWebMediaInternal(
     meta?: { contentType?: string; fileName?: string },
   ) => {
     const originalSize = buffer.length;
-    const optimized = await optimizeImageWithFallback({
-      buffer,
-      cap,
-      meta,
-      ...(imageCompression ? { imageCompression } : {}),
-    });
+    let optimized: OptimizedImage;
+    try {
+      optimized = await optimizeImageWithFallback({
+        buffer,
+        cap,
+        meta,
+        ...(imageCompression ? { imageCompression } : {}),
+      });
+    } catch (err) {
+      // Native image tooling is not always reachable: locked-down hosts (endpoint
+      // protection, antivirus) fail the rastermill `execFile` with `spawn EPERM`.
+      // Dropping the attachment there is worse than sending it untouched, so fall
+      // back to the original whenever it is already deliverable — under the byte
+      // cap, in an accepted format, within the model's hard dimension limits.
+      // Originals that genuinely need shrinking still fail with the original error.
+      const preservedContentType = detectPreservableImageMime(buffer);
+      if (
+        preservedContentType &&
+        buffer.length <= cap &&
+        imageSatisfiesHardDimensionPolicy(buffer, imageCompression)
+      ) {
+        logWarn(
+          `media: image optimization failed (${formatErrorMessage(err)}); delivering the original ${formatMb(originalSize)}MB ${preservedContentType} unchanged`,
+        );
+        return {
+          buffer,
+          contentType: preservedContentType,
+          kind: "image" as const,
+          fileName: toImageFileName(meta?.fileName, preservedContentType),
+        };
+      }
+      throw err;
+    }
     logOptimizedImage({ originalSize, optimized });
 
     if (optimized.buffer.length > cap) {
