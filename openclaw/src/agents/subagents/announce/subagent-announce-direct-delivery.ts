@@ -453,12 +453,11 @@ export async function sendSubagentAnnounceDirectly(params: {
     // Once the message tool delivered the owed final, the task must settle as delivered.
     if (directDeliveryFailure && !hasMessagingToolDelivery) {
       // A wait timeout means the outcome is unknown, not that the requester saw nothing: the
-      // announce turn may have been admitted and finished after the wait gave up (2026-10-20,
-      // session fd747405 — the requester's visible final landed at 18:45:09 while this branch had
-      // recorded `gateway request timeout for agent` at 18:45:03). Leaving the disposition unset
-      // sends the settle-wake caller down the retry path, which rotates the idempotency key and
-      // opens a second turn, so the requester answers the same thing twice. Mark it ambiguous —
-      // the caller treats that as terminal and stops instead of duplicating.
+      // announce turn may have been admitted and finished after the wait gave up, so leaving the
+      // disposition unset sends the settle-wake caller down the retry path — which rotates the
+      // idempotency key, opens a second turn, and makes the requester answer twice. This is the
+      // shape where the dispatch returned a result carrying the timeout text; a dispatch that
+      // rejects instead lands in the catch below, which applies the same predicate.
       const ambiguousDelivery =
         isAmbiguousAgentWaitError(directDeliveryFailure) ||
         Boolean(directAnnounceResult && hasPayloadOutcomeSendEvidence(directAnnounceResult));
@@ -620,11 +619,21 @@ export async function sendSubagentAnnounceDirectly(params: {
         : {}),
     };
   } catch (err) {
-    const disposition = hasAnnounceSendEvidence(err)
-      ? "ambiguous"
-      : isPermanentAnnounceDeliveryError(err)
-        ? "permanent_failure"
-        : "retryable";
+    // A gateway dispatch timeout means the announce turn's outcome is unknown, not that the
+    // requester saw nothing: the turn may have been admitted and finished after the dispatch gave
+    // up. On 2026-10-20 (session 29412da9) this branch returned `gateway request timeout for
+    // agent` at 21:50:52 and again at 21:53:22 while the requester's visible final landed in
+    // between — `retryable` rotates the idempotency key and opens a second turn, so the requester
+    // repeated itself verbatim. `gateway/server-in-process-dispatch.ts` delivers this failure by
+    // rejecting (`gateway request timeout for ${method}`), so this catch — not the
+    // `directDeliveryFailure` return above — is the path a wait timeout actually takes. Keep
+    // unknown distinct from known-bad.
+    const disposition =
+      hasAnnounceSendEvidence(err) || isAmbiguousAgentWaitError(summarizeDeliveryError(err))
+        ? "ambiguous"
+        : isPermanentAnnounceDeliveryError(err)
+          ? "permanent_failure"
+          : "retryable";
     return {
       delivered: false,
       path: "direct",
