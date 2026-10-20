@@ -961,7 +961,7 @@ const isSkillEligibleForDefaultMaterialization = (
   return true;
 };
 
-const createCommandAvailabilityChecker = (env: NodeJS.ProcessEnv): ((command: string) => boolean) => {
+const _createCommandAvailabilityChecker = (env: NodeJS.ProcessEnv): ((command: string) => boolean) => {
   const cache = new Map<string, boolean>();
   return command => {
     const cached = cache.get(command);
@@ -2744,35 +2744,44 @@ export class SkillManager {
 
   async deleteSkill(id: string): Promise<SkillRecord[]> {
     const root = this.ensureSkillsRoot();
-    if (id !== path.basename(id)) {
+    if (!id || id === '.' || id === '..' || id !== path.basename(id)) {
       throw new Error('Invalid skill id');
     }
-    const discovered = this.listSkills().find(skill => skill.id === id);
-    if (id === SkillCatalog.Id || discovered?.isBuiltIn || this.isBuiltInSkillId(id)) {
+    const skillKey = canonicalSkillKey(id, id);
+    const targetDirs = listSkillDirs(root)
+      .filter(dir => {
+        const identity = readSkillDirIdentity(dir);
+        return canonicalSkillKey(identity.skillKey, identity.id) === skillKey;
+      })
+      .map(dir => {
+        const targetDir = resolveWithin(root, path.relative(root, dir));
+        if (path.dirname(targetDir) !== root) {
+          throw new Error('Invalid target path');
+        }
+        return targetDir;
+      });
+    if (skillKey === SkillCatalog.Id || this.isBuiltInSkillId(skillKey)
+      || targetDirs.some(dir => this.isBuiltInSkillId(path.basename(dir)))) {
       throw new Error('Built-in skills cannot be deleted');
     }
-    if (this.deletingSkillIds.has(id)) {
-      throw new Error(`Skill "${id}" is already being deleted`);
+    if (this.deletingSkillIds.has(skillKey)) {
+      throw new Error(`Skill "${skillKey}" is already being deleted`);
     }
 
-    const targetDir = discovered
-      ? resolveWithin(root, path.relative(root, path.dirname(discovered.skillPath)))
-      : resolveWithin(root, id);
-
-    this.deletingSkillIds.add(id);
+    this.deletingSkillIds.add(skillKey);
     try {
-      return await this._performDelete(id, targetDir);
+      return await this._performDelete(skillKey, targetDirs);
     } finally {
-      this.deletingSkillIds.delete(id);
+      this.deletingSkillIds.delete(skillKey);
     }
   }
 
-  private async _performDelete(id: string, targetDir: string): Promise<SkillRecord[]> {
-    if (!fs.existsSync(targetDir)) {
+  private async _performDelete(id: string, targetDirs: readonly string[]): Promise<SkillRecord[]> {
+    if (targetDirs.length === 0) {
       console.log('[skills] deleteSkill: discovered skill not found: %s', id);
     }
 
-    console.log('[skills] deleteSkill: id=%s, targetDir=%s, platform=%s', id, targetDir, process.platform);
+    console.log('[skills] deleteSkill: id=%s, targetDirs=%j, platform=%s', id, targetDirs, process.platform);
 
     // Release directory handles held by fs.watch() before deleting;
     // on Windows, open handles prevent rmSync from removing the directory.
@@ -2784,45 +2793,49 @@ export class SkillManager {
       await new Promise<void>(resolve => setTimeout(resolve, 100));
     }
     try {
-      let removedByFallback = false;
-      const startMs = Date.now();
-      try {
-        await fs.promises.rm(targetDir, {
-          recursive: true,
-          force: true,
-          maxRetries: process.platform === 'win32' ? 5 : 0,
-          retryDelay: process.platform === 'win32' ? 200 : 0,
-        });
-      } catch (error) {
-        if (!isWindowsDeletePermissionError(error)) {
-          throw error;
-        }
-        const fallback = await tryWindowsDeleteFallbackAsync(targetDir);
-        if (!fallback.success) {
-          console.warn('[skills] deleteSkill: Windows fallback failed for "%s": %s', id, fallback.detail || 'unknown');
-          // Last resort: remove SKILL.md so listSkillDirs won't discover this
-          // directory, then rename it to a tombstone cleaned up on next startup.
-          try {
-            const skillMdPath = path.join(targetDir, SKILL_FILE_NAME);
-            if (fs.existsSync(skillMdPath)) {
-              fs.unlinkSync(skillMdPath);
-            }
-            const tombstone = targetDir + '.deleted.' + Date.now();
-            fs.renameSync(targetDir, tombstone);
-            console.warn('[skills] deleteSkill: directory renamed to tombstone "%s" as last resort', path.basename(tombstone));
-            removedByFallback = true;
-          } catch (renameError) {
-            console.error('[skills] deleteSkill: last-resort rename also failed:', renameError);
+      for (const targetDir of targetDirs) {
+        if (!fs.existsSync(targetDir)) continue;
+        const isLink = fs.lstatSync(targetDir).isSymbolicLink();
+        let removedByFallback = false;
+        const startMs = Date.now();
+        try {
+          await fs.promises.rm(targetDir, {
+            recursive: true,
+            force: true,
+            maxRetries: process.platform === 'win32' ? 5 : 0,
+            retryDelay: process.platform === 'win32' ? 200 : 0,
+          });
+        } catch (error) {
+          if (isLink || !isWindowsDeletePermissionError(error)) {
             throw error;
           }
-        } else {
-          removedByFallback = true;
+          const fallback = await tryWindowsDeleteFallbackAsync(targetDir);
+          if (!fallback.success) {
+            console.warn('[skills] deleteSkill: Windows fallback failed for "%s": %s', id, fallback.detail || 'unknown');
+            // Last resort: remove SKILL.md so listSkillDirs won't discover this
+            // directory, then rename it to a tombstone cleaned up on next startup.
+            try {
+              const skillMdPath = path.join(targetDir, SKILL_FILE_NAME);
+              if (fs.existsSync(skillMdPath)) {
+                fs.unlinkSync(skillMdPath);
+              }
+              const tombstone = targetDir + '.deleted.' + Date.now();
+              fs.renameSync(targetDir, tombstone);
+              console.warn('[skills] deleteSkill: directory renamed to tombstone "%s" as last resort', path.basename(tombstone));
+              removedByFallback = true;
+            } catch (renameError) {
+              console.error('[skills] deleteSkill: last-resort rename also failed:', renameError);
+              throw error;
+            }
+          } else {
+            removedByFallback = true;
+          }
         }
-      }
-      if (removedByFallback) {
-        console.warn('[skills] deleteSkill: directory removed via Windows fallback in %dms', Date.now() - startMs);
-      } else {
-        console.log('[skills] deleteSkill: directory removed in %dms', Date.now() - startMs);
+        if (removedByFallback) {
+          console.warn('[skills] deleteSkill: directory removed via Windows fallback in %dms', Date.now() - startMs);
+        } else {
+          console.log('[skills] deleteSkill: directory removed in %dms', Date.now() - startMs);
+        }
       }
       const state = this.loadSkillStateMap();
       delete state[id];
@@ -2831,7 +2844,8 @@ export class SkillManager {
       console.log('[skills] deleteSkill: completed successfully for "%s"', id);
       return this.listSkills();
     } catch (error) {
-      console.error('[skills] deleteSkill: failed to remove "%s" at %s:', id, targetDir, error);
+      this.notifySkillsChanged();
+      console.error('[skills] deleteSkill: failed to remove "%s" at %j:', id, targetDirs, error);
       throw error;
     } finally {
       this.startWatching();
