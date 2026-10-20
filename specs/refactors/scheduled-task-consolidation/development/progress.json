@@ -3,8 +3,29 @@
   "planRevision": "ST-refactor-1",
   "tasks": {
     "ST-T001": {
-      "status": "not_started",
-      "attempts": []
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-20T16:00+08:00",
+          "finishedAt": "2026-10-20T16:20+08:00",
+          "commands": {
+            "node scripts/apply-openclaw-patches.cjs": 0,
+            "grep 五符号源码核对（见报告§2）": 0
+          },
+          "changedFiles": [],
+          "newFiles": [
+            "docs/2026-10-20-vendor产物一致性核对.md"
+          ],
+          "acceptanceChecked": [
+            "1-源码级完成（产物不存在按卡指引退化，报告§1）",
+            "2-N/A产物整体不存在属正常源码态，产物级复跑已由T3.1承载",
+            "3-报告落盘"
+          ],
+          "regressionLocksUpdated": [],
+          "notes": "发现但未处理：姊妹仓 D:/Workspace/vscode/nextclaw-electron 的 vendor bundle 为 6.1 引擎产物，不可比（报告§4警示）。本树 vendor 未构建（.gitignore:30），产物级核对移交 T3.1 gate 与首次 dev 构建。",
+          "specMismatch": null
+        }
+      ]
     },
     "ST-T002": {
       "status": "not_started",
@@ -163,5 +184,5 @@
       "attempts": []
     }
   },
-  "updatedAt": null
+  "updatedAt": "2026-10-20T16:20+08:00"
 }
