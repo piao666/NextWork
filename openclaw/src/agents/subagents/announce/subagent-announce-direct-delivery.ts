@@ -31,6 +31,7 @@ import {
 import type { EmbeddedAgentQueueMessageOptions } from "../../embedded-agent-runner/run-state.js";
 import { AGENT_INTERNAL_EVENT_TYPE_TASK_COMPLETION } from "../../internal-event-contract.js";
 import type { AgentInternalEvent } from "../../internal-events.js";
+import { isAmbiguousAgentWaitError } from "../../run-wait.js";
 import {
   formatActiveWakeFailure,
   isSourceOwnerChangedWake,
@@ -451,13 +452,21 @@ export async function sendSubagentAnnounceDirectly(params: {
     // Automatic-delivery diagnostics and a committed source message are independent facts.
     // Once the message tool delivered the owed final, the task must settle as delivered.
     if (directDeliveryFailure && !hasMessagingToolDelivery) {
+      // A wait timeout means the outcome is unknown, not that the requester saw nothing: the
+      // announce turn may have been admitted and finished after the wait gave up (2026-10-20,
+      // session fd747405 — the requester's visible final landed at 18:45:09 while this branch had
+      // recorded `gateway request timeout for agent` at 18:45:03). Leaving the disposition unset
+      // sends the settle-wake caller down the retry path, which rotates the idempotency key and
+      // opens a second turn, so the requester answers the same thing twice. Mark it ambiguous —
+      // the caller treats that as terminal and stops instead of duplicating.
+      const ambiguousDelivery =
+        isAmbiguousAgentWaitError(directDeliveryFailure) ||
+        Boolean(directAnnounceResult && hasPayloadOutcomeSendEvidence(directAnnounceResult));
       return {
         delivered: false,
         path: "direct",
         error: directDeliveryFailure,
-        ...(directAnnounceResult && hasPayloadOutcomeSendEvidence(directAnnounceResult)
-          ? { disposition: "ambiguous" as const }
-          : {}),
+        ...(ambiguousDelivery ? { disposition: "ambiguous" as const } : {}),
       };
     }
     const completionPayloadVisibility = {

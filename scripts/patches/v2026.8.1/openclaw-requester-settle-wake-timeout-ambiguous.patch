@@ -1,0 +1,120 @@
+diff --git a/src/agents/run-wait.test.ts b/src/agents/run-wait.test.ts
+index a67b968c4..baa2b585a 100644
+--- a/src/agents/run-wait.test.ts
++++ b/src/agents/run-wait.test.ts
+@@ -15,6 +15,7 @@ vi.mock("../gateway/call.js", () => ({
+ }));
+ 
+ import {
++  isAmbiguousAgentWaitError,
+   isRecoverableAgentWaitError,
+   readLatestAssistantReply,
+   readLatestAssistantReplySnapshot,
+@@ -901,3 +902,33 @@ describe("isRecoverableAgentWaitError", () => {
+     expect(isRecoverableAgentWaitError(error)).toBe(false);
+   });
+ });
++
++describe("isAmbiguousAgentWaitError", () => {
++  it("flags gateway wait timeouts as an unknown outcome", () => {
++    expect(isAmbiguousAgentWaitError("gateway timeout")).toBe(true);
++    expect(isAmbiguousAgentWaitError("gateway request timeout for agent")).toBe(true);
++    expect(isAmbiguousAgentWaitError("gateway request timeout for agent.wait")).toBe(true);
++  });
++
++  it("leaves recoverable transport failures and unrelated errors out of the unknown set", () => {
++    expect(isAmbiguousAgentWaitError("gateway closed (1006): transport close")).toBe(false);
++    expect(isAmbiguousAgentWaitError("socket hang up")).toBe(false);
++    expect(isAmbiguousAgentWaitError("ENOENT: no such file")).toBe(false);
++    expect(isAmbiguousAgentWaitError("")).toBe(false);
++    expect(isAmbiguousAgentWaitError(undefined)).toBe(false);
++  });
++
++  // The two predicates partition the wait failures their callers must handle differently: a
++  // recoverable transport error may be retried, a timeout must not be retried under a rotated
++  // idempotency key because the target turn may already be running or finished.
++  it("stays disjoint from isRecoverableAgentWaitError", () => {
++    for (const error of [
++      "gateway timeout",
++      "gateway request timeout for agent",
++      "gateway closed (1006): transport close",
++      "socket hang up",
++    ]) {
++      expect(isAmbiguousAgentWaitError(error) && isRecoverableAgentWaitError(error)).toBe(false);
++    }
++  });
++});
+diff --git a/src/agents/run-wait.ts b/src/agents/run-wait.ts
+index ff2f20227..44f58439e 100644
+--- a/src/agents/run-wait.ts
++++ b/src/agents/run-wait.ts
+@@ -125,13 +125,31 @@ const RECOVERABLE_AGENT_WAIT_ERROR_PATTERNS: readonly RegExp[] = [
+   /socket hang up/i,
+ ];
+ 
++/**
++ * Return true when a gateway failure leaves a run's outcome unknown rather than known-bad.
++ *
++ * A wait timeout is not evidence that the target session produced nothing: the turn may still
++ * have been admitted and finished after the wait gave up. On 2026-10-20 the requester's visible
++ * final landed at 18:45:09 while the announce run had already recorded `gateway request timeout
++ * for agent` as a failed delivery. Callers that treat such a failure as an ordinary delivery
++ * failure retry it with a fresh idempotency key, which opens a second turn and makes the
++ * requester repeat itself — so the "unknown" case has to stay distinguishable from "known bad".
++ */
++export function isAmbiguousAgentWaitError(error: string | undefined): boolean {
++  const message = error?.trim();
++  if (!message) {
++    return false;
++  }
++  return message.includes("gateway timeout") || message.includes("gateway request timeout");
++}
++
+ /** Return true for transient gateway/transport failures that callers may retry. */
+ export function isRecoverableAgentWaitError(error: string | undefined): boolean {
+   const message = error?.trim();
+   if (!message) {
+     return false;
+   }
+-  if (message.includes("gateway timeout") || message.includes("gateway request timeout")) {
++  if (isAmbiguousAgentWaitError(message)) {
+     return false;
+   }
+   return (
+diff --git a/src/agents/subagents/announce/subagent-announce-direct-delivery.ts b/src/agents/subagents/announce/subagent-announce-direct-delivery.ts
+index f10ce0d18..31da78fc1 100644
+--- a/src/agents/subagents/announce/subagent-announce-direct-delivery.ts
++++ b/src/agents/subagents/announce/subagent-announce-direct-delivery.ts
+@@ -31,6 +31,7 @@ import {
+ import type { EmbeddedAgentQueueMessageOptions } from "../../embedded-agent-runner/run-state.js";
+ import { AGENT_INTERNAL_EVENT_TYPE_TASK_COMPLETION } from "../../internal-event-contract.js";
+ import type { AgentInternalEvent } from "../../internal-events.js";
++import { isAmbiguousAgentWaitError } from "../../run-wait.js";
+ import {
+   formatActiveWakeFailure,
+   isSourceOwnerChangedWake,
+@@ -451,13 +452,21 @@ export async function sendSubagentAnnounceDirectly(params: {
+     // Automatic-delivery diagnostics and a committed source message are independent facts.
+     // Once the message tool delivered the owed final, the task must settle as delivered.
+     if (directDeliveryFailure && !hasMessagingToolDelivery) {
++      // A wait timeout means the outcome is unknown, not that the requester saw nothing: the
++      // announce turn may have been admitted and finished after the wait gave up (2026-10-20,
++      // session fd747405 — the requester's visible final landed at 18:45:09 while this branch had
++      // recorded `gateway request timeout for agent` at 18:45:03). Leaving the disposition unset
++      // sends the settle-wake caller down the retry path, which rotates the idempotency key and
++      // opens a second turn, so the requester answers the same thing twice. Mark it ambiguous —
++      // the caller treats that as terminal and stops instead of duplicating.
++      const ambiguousDelivery =
++        isAmbiguousAgentWaitError(directDeliveryFailure) ||
++        Boolean(directAnnounceResult && hasPayloadOutcomeSendEvidence(directAnnounceResult));
+       return {
+         delivered: false,
+         path: "direct",
+         error: directDeliveryFailure,
+-        ...(directAnnounceResult && hasPayloadOutcomeSendEvidence(directAnnounceResult)
+-          ? { disposition: "ambiguous" as const }
+-          : {}),
++        ...(ambiguousDelivery ? { disposition: "ambiguous" as const } : {}),
+       };
+     }
+     const completionPayloadVisibility = {

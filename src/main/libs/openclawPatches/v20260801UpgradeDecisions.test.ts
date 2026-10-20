@@ -75,6 +75,7 @@ const RETAINED_PATCHES = [
   'openclaw-read-binary-guard.patch',
   'openclaw-reasoning-only-continuation-after-side-effects.patch',
   'openclaw-repetitive-output-recovery.patch',
+  'openclaw-requester-settle-wake-timeout-ambiguous.patch',
   'openclaw-run-failure-detail.patch',
   'openclaw-safe-error-metadata.patch',
   'openclaw-session-goal-rpc.patch',

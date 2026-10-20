@@ -125,13 +125,31 @@ const RECOVERABLE_AGENT_WAIT_ERROR_PATTERNS: readonly RegExp[] = [
   /socket hang up/i,
 ];
 
+/**
+ * Return true when a gateway failure leaves a run's outcome unknown rather than known-bad.
+ *
+ * A wait timeout is not evidence that the target session produced nothing: the turn may still
+ * have been admitted and finished after the wait gave up. On 2026-10-20 the requester's visible
+ * final landed at 18:45:09 while the announce run had already recorded `gateway request timeout
+ * for agent` as a failed delivery. Callers that treat such a failure as an ordinary delivery
+ * failure retry it with a fresh idempotency key, which opens a second turn and makes the
+ * requester repeat itself — so the "unknown" case has to stay distinguishable from "known bad".
+ */
+export function isAmbiguousAgentWaitError(error: string | undefined): boolean {
+  const message = error?.trim();
+  if (!message) {
+    return false;
+  }
+  return message.includes("gateway timeout") || message.includes("gateway request timeout");
+}
+
 /** Return true for transient gateway/transport failures that callers may retry. */
 export function isRecoverableAgentWaitError(error: string | undefined): boolean {
   const message = error?.trim();
   if (!message) {
     return false;
   }
-  if (message.includes("gateway timeout") || message.includes("gateway request timeout")) {
+  if (isAmbiguousAgentWaitError(message)) {
     return false;
   }
   return (

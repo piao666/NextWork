@@ -15,6 +15,7 @@ vi.mock("../gateway/call.js", () => ({
 }));
 
 import {
+  isAmbiguousAgentWaitError,
   isRecoverableAgentWaitError,
   readLatestAssistantReply,
   readLatestAssistantReplySnapshot,
@@ -899,5 +900,35 @@ describe("isRecoverableAgentWaitError", () => {
     "getaddrinfo ENOTFOUND gateway.example.com",
   ])("does not recover from %s", (error) => {
     expect(isRecoverableAgentWaitError(error)).toBe(false);
+  });
+});
+
+describe("isAmbiguousAgentWaitError", () => {
+  it("flags gateway wait timeouts as an unknown outcome", () => {
+    expect(isAmbiguousAgentWaitError("gateway timeout")).toBe(true);
+    expect(isAmbiguousAgentWaitError("gateway request timeout for agent")).toBe(true);
+    expect(isAmbiguousAgentWaitError("gateway request timeout for agent.wait")).toBe(true);
+  });
+
+  it("leaves recoverable transport failures and unrelated errors out of the unknown set", () => {
+    expect(isAmbiguousAgentWaitError("gateway closed (1006): transport close")).toBe(false);
+    expect(isAmbiguousAgentWaitError("socket hang up")).toBe(false);
+    expect(isAmbiguousAgentWaitError("ENOENT: no such file")).toBe(false);
+    expect(isAmbiguousAgentWaitError("")).toBe(false);
+    expect(isAmbiguousAgentWaitError(undefined)).toBe(false);
+  });
+
+  // The two predicates partition the wait failures their callers must handle differently: a
+  // recoverable transport error may be retried, a timeout must not be retried under a rotated
+  // idempotency key because the target turn may already be running or finished.
+  it("stays disjoint from isRecoverableAgentWaitError", () => {
+    for (const error of [
+      "gateway timeout",
+      "gateway request timeout for agent",
+      "gateway closed (1006): transport close",
+      "socket hang up",
+    ]) {
+      expect(isAmbiguousAgentWaitError(error) && isRecoverableAgentWaitError(error)).toBe(false);
+    }
   });
 });
