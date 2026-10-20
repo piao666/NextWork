@@ -1,0 +1,243 @@
+[
+ {
+  "id": "ST-T201",
+  "package": "P2-收敛",
+  "title": "C3：App↔引擎契约测试（C1/C2 的准入前置——用 vendored 真实 schema 校验 App 出站）",
+  "milestone": "M2",
+  "dependsOn": ["ST-T004", "ST-T005", "ST-T009", "ST-T010", "ST-T011", "ST-T012", "ST-T013", "ST-T014", "ST-T015", "ST-T016", "ST-T102"],
+  "sourceFiles": [
+    "openclaw/packages/gateway-protocol/src/validator-registry.ts",
+    "openclaw/packages/gateway-protocol/src/schema/cron.ts",
+    "openclaw/src/cron/service/payload-merge.ts",
+    "openclaw/src/cron/task-run-event-codec.ts",
+    "src/scheduledTask/cronJobService.ts"
+  ],
+  "newFiles": [
+    "src/scheduledTask/contract/cronProtocolContract.test.ts",
+    "src/scheduledTask/contract/cronEventContract.test.ts",
+    "src/scheduledTask/contract/cronMergeContract.test.ts"
+  ],
+  "exports": [],
+  "testFiles": ["src/scheduledTask/contract/cronProtocolContract.test.ts", "src/scheduledTask/contract/cronEventContract.test.ts", "src/scheduledTask/contract/cronMergeContract.test.ts"],
+  "testCommands": [
+    "npx vitest run src/scheduledTask/contract/",
+    "npx eslint --ext ts,tsx --max-warnings 0 src/scheduledTask/contract/"
+  ],
+  "acceptance": [
+    "cronProtocolContract：App 全部出站构造（toGatewayPayload/toGatewayDelivery/toGatewaySchedule/mapGatewayJob 反向、addJob/updateJob patch 形态）过引擎 schema——先确认可从 vitest 直接 import vendored validator（openclaw/packages/gateway-protocol 的 src），若编译依赖不满足则退而用 schema 常量+typebox 手工实例化，并在卡记录依赖现状",
+    "必含 ST-T002 采集的 modelAutoSwitchFrom fixture（断言被拒——P-04 永不复发）",
+    "cronEventContract：事件 payload 过 task-run-event-codec 类型；adapter 五处理函数的输入假设（action/status/delivery.resolved 形态）",
+    "cronMergeContract：payload patch 语义（string=设置/null=删除/缺席=保留；未知字段被剥）——payload-merge 行为快照",
+    "自检：故意在 toGatewayPayload 加一个未知字段→契约测试变红（PR 描述记录）"
+  ],
+  "refs": ["报告P-36-CONFIRMED", "设计§C3"],
+  "regressionWatch": [],
+  "effortDays": 2,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构设计.md"
+ },
+ {
+  "id": "ST-T202",
+  "package": "P2-收敛",
+  "title": "C1a：事件投影层——adapter cron 分支迁出 + onGap 缺口检测接线 + 首跑/逐条推送",
+  "milestone": "M2",
+  "dependsOn": ["ST-T201"],
+  "sourceFiles": [
+    "src/main/libs/agentEngine/openclawRuntimeAdapter.ts",
+    "src/scheduledTask/cronJobService.ts",
+    "openclaw/packages/gateway-client/src/protocol-client.ts"
+  ],
+  "newFiles": ["src/scheduledTask/projection/scheduledTaskProjection.ts", "src/scheduledTask/projection/scheduledTaskProjection.test.ts"],
+  "exports": ["scheduledTaskProjection"],
+  "testFiles": ["src/scheduledTask/projection/scheduledTaskProjection.test.ts", "src/main/libs/agentEngine/openclawRuntimeAdapter.test.ts"],
+  "testCommands": [
+    "npx vitest run src/scheduledTask/projection/ src/main/libs/agentEngine/openclawRuntimeAdapter.test.ts",
+    "npm run compile:electron"
+  ],
+  "acceptance": [
+    "adapter cron 分支五函数（openclawRuntimeAdapter.ts:11306 附近：rememberSystemOwnedCronJob/markCronSessionRunning/markCronSessionFinished/scheduleImConversationSyncAfterCronDelivery/scheduleCronSessionSyncAfterFinish）迁移为投影层唯一会话状态写者；任务面板状态以事件为主（started/finished/scheduled/updated → 投影 + IPC 推送）",
+    "废除：previousRunAtMs>0 门槛（首跑推 RunUpdate）、首闸 previousHash 抑制（改按事件序号去重）、emitRunUpdate 只取最新一条（finished 逐条推）——P-17/P-59",
+    "onGap 接线：createGatewayClient 的 onGap 回调（protocol-client.ts:417 现完全未接线）→ cron 事件缺口 → 立即拉 cron.list+runs 对账回填——替代 3660s age-out 假错误兜底（isCronRunInFlight 降级为对账失败后的最后兜底）——P-32",
+    "事件风暴测试：丢帧→onGap 触发对账、重连恢复、多窗口广播、首跑事件可见",
+    "迁移纪律：本卡是搬+设计文档列明的缺口修复；额外行为变化拆卡"
+  ],
+  "refs": ["报告P-09/P-17/P-32/P-59", "设计§C1"],
+  "regressionWatch": ["#4", "#27", "#33"],
+  "effortDays": 2.5,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构设计.md"
+ },
+ {
+  "id": "ST-T203",
+  "package": "P2-收敛",
+  "title": "C1b：轮询降级为对账 + 净删清单（灰度双读）",
+  "milestone": "M2",
+  "dependsOn": ["ST-T202"],
+  "sourceFiles": [
+    "src/scheduledTask/cronJobService.ts",
+    "src/main/libs/agentEngine/openclawRuntimeAdapter.ts",
+    "src/renderer/services/scheduledTask.ts"
+  ],
+  "newFiles": [],
+  "exports": [],
+  "testFiles": ["src/scheduledTask/cronJobService.test.ts"],
+  "testCommands": [
+    "npx vitest run src/scheduledTask/cronJobService.test.ts",
+    "npm run compile:electron"
+  ],
+  "acceptance": [
+    "pollOnce 降为 30s+随机抖动对账：比对投影、差异只修投影不再触发恢复钩子；adapter 10s 渠道轮询并入对账通道",
+    "净删（每删一项先确认对应回归锁在位）：fastPollUntilMs 手动 boost、firstPollDone、settleCronRunWithoutOutput 空轮翻案（事件终态+unknown 标记使翻案不必要——保留引擎 unknown 的显示）、reconcileLocalRunState 收敛",
+    "灰度：投影与轮询双读比对日志开 1 周（projection_diff 诊断事件），差异率 <0.1% 后关轮询兜底（灰度开关进 progress 记录）",
+    "保留轮询电平触发优点：启动后对 error 态任务做一次恢复决议扫描"
+  ],
+  "refs": ["报告§4.1-双轨收敛", "设计§C1"],
+  "regressionWatch": ["#33", "#54"],
+  "effortDays": 2,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构设计.md"
+ },
+ {
+  "id": "ST-T204",
+  "package": "P2-收敛",
+  "title": "C2a：引擎结构化 errorClassification 补丁 + App 判定收口（正则镜像退役起点）",
+  "milestone": "M2",
+  "dependsOn": ["ST-T201", "ST-T114"],
+  "sourceFiles": [
+    "openclaw/src/cron/isolated-agent/run-finalize.ts",
+    "openclaw/src/agents/failover-error.ts",
+    "src/scheduledTask/modelUnavailable.ts",
+    "src/scheduledTask/rateLimitFailure.ts",
+    "src/scheduledTask/contextOverflowFailure.ts"
+  ],
+  "newFiles": ["scripts/patches/v2026.8.1/zz-openclaw-cron-agentturn-error-classification.patch"],
+  "exports": [],
+  "testFiles": ["openclaw/src/cron/isolated-agent/run-finalize.test.ts（或就近）", "src/scheduledTask/modelUnavailable.test.ts"],
+  "testCommands": [
+    "cd openclaw && npx vitest run src/cron/isolated-agent/（命令以 openclaw/package.json 为准）",
+    "npx vitest run src/scheduledTask/modelUnavailable.test.ts src/scheduledTask/rateLimitFailure.test.ts",
+    "node scripts/apply-openclaw-patches.cjs（干跑校验）"
+  ],
+  "acceptance": [
+    "引擎补丁：run-finalize 把 failover 层已算出的结构化 reason 写入 CronRunOutcome.errorClassification 并透传 finished 事件（run-finalize.ts:373 现从不赋值——P-12 根修）",
+    "App 判定收口：modelUnavailable/rateLimitFailure/contextOverflowFailure 的判定改消费 errorKind（保留 classifyErrorKey 作 UI 文案层+引擎侧兜底）",
+    "quota 证据多槽：openclawTokenProxy recentQuotaError 改 per-(model|run) Map + TTL（修 P-06 跨任务污染）",
+    "既有正则判定测试改造为『errorKind 优先、文本兜底』双路断言"
+  ],
+  "refs": ["报告P-12-CONFIRMED", "报告P-06-CONFIRMED", "报告P-34-PARTIAL", "设计§C2"],
+  "regressionWatch": ["#14", "#29", "#34"],
+  "effortDays": 2,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构设计.md"
+ },
+ {
+  "id": "ST-T205",
+  "package": "P2-收敛",
+  "title": "C2b：恢复策略表 + 限流重试退役 + 喂引擎 fallbacks + 乐观锁 + 模型决议状态机",
+  "milestone": "M2",
+  "dependsOn": ["ST-T204"],
+  "sourceFiles": [
+    "src/scheduledTask/cronJobService.ts",
+    "src/main/libs/cronModelFallback.ts",
+    "src/main/main.ts",
+    "src/main/libs/agentEngine/coworkAutoFailover.ts"
+  ],
+  "newFiles": [
+    "src/scheduledTask/recovery/scheduledTaskRecovery.ts",
+    "src/scheduledTask/recovery/scheduledTaskRecovery.test.ts",
+    "src/scheduledTask/modelFallbackChains.json"
+  ],
+  "exports": ["scheduledTaskRecovery"],
+  "testFiles": ["src/scheduledTask/recovery/scheduledTaskRecovery.test.ts", "src/main/libs/cronModelFallback.test.ts", "src/scheduledTask/cronJobService.test.ts"],
+  "testCommands": [
+    "npx vitest run src/scheduledTask/recovery/ src/main/libs/cronModelFallback.test.ts src/scheduledTask/cronJobService.test.ts",
+    "npm run compile:electron"
+  ],
+  "acceptance": [
+    "策略表 {errorKind→action/cooldown/bookkeeping} 驱动全部恢复决策；三钩子+main 闭包收敛到 scheduledTaskRecovery",
+    "限流重试整块退役：maybeScheduleRateLimitRetry/RateLimitRetryLedger 删除（引擎退避 30s/60s/5m ≤3 独跑；logAutoRetryDecision 保留纯日志）——P-07 双头终结",
+    "喂引擎口子：toGatewayPayload 写 payload.fallbacks（候选链来自外置 modelFallbackChains.json，P-112 既有口子）；App 钩子只保留 allowlist/配额/溢出类决策",
+    "乐观锁：GatewayJob 接 configRevision；updateJob/toggleJob 传 expectedConfigRevision；CRON_JOB_CHANGED→重读合并重试（照抄 cron-tool-write.ts:163 两次尝试循环）；整包回写收窄为字段级 patch——P-57",
+    "模型决议状态机：cronModelFallback 四个布尔参数重构为 cause 枚举（upstream_missing|quota_insufficient|context_overflow|catalog_stale）；UNFIT 黑名单随候选链外置",
+    "测试：策略表失败注入矩阵（每 errorKind 一行）；fallbacks 喂入后引擎原位兜底用例；乐观锁冲突路径；状态机迁移用例"
+  ],
+  "refs": ["报告P-07/P-24/P-57/P-112", "设计§C2"],
+  "regressionWatch": ["#18", "#30", "#42"],
+  "effortDays": 2.5,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构设计.md"
+ },
+ {
+  "id": "ST-T206",
+  "package": "P2-收敛",
+  "title": "C4：死代码层删除 + design.md 重写为现行架构",
+  "milestone": "M2",
+  "dependsOn": ["ST-T201", "ST-T102"],
+  "sourceFiles": [
+    "src/scheduledTask/policies/",
+    "src/scheduledTask/origin.ts",
+    "src/scheduledTask/modelMapper.ts",
+    "src/scheduledTask/enginePrompt.ts",
+    "src/scheduledTask/integration.test.ts",
+    "src/scheduledTask/design.md",
+    "src/scheduledTask/sessionTargetPolicy.ts"
+  ],
+  "newFiles": ["src/scheduledTask/sessionTargetPolicy.test.ts", "src/scheduledTask/design.md（重写）"],
+  "exports": ["（删除）TaskModelMapper/ScheduledTaskMetaStore/inferOriginAndBinding/taskPolicyRegistry/buildScheduledTaskEnginePrompt"],
+  "testFiles": ["src/scheduledTask/sessionTargetPolicy.test.ts"],
+  "testCommands": [
+    "npx vitest run src/scheduledTask/",
+    "npx eslint --ext ts,tsx --max-warnings 0 src/scheduledTask/"
+  ],
+  "acceptance": [
+    "删除死层：policies/、origin.ts、modelMapper.ts、enginePrompt.ts + 各自测试 + integration.test.ts + fixtures.ts 死层部分 + git 误跟踪的 dev/null；metaStore 若 ST-T102 已复用则保留",
+    "sessionTargetPolicy 保留并补直测（现状零直测）",
+    "design.md 重写为现行架构（三轨结构图+数据权威表+设计文档链接；引用 P-35 验证修正：拔除是有据主动重构，本卡是把文档对齐现实）",
+    "全仓 grep 死符号零命中；vitest 全绿（删测试后仍绿）"
+  ],
+  "refs": ["报告P-35-PARTIAL", "报告P-65-CONFIRMED", "设计§C4"],
+  "regressionWatch": [],
+  "effortDays": 0.5,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构设计.md"
+ },
+ {
+  "id": "ST-T207",
+  "package": "P2-收敛",
+  "title": "C5：delivery 判据收口（deliveryPolicy）+ 修复编排器 + 代际注册表",
+  "milestone": "M2",
+  "dependsOn": ["ST-T201"],
+  "sourceFiles": [
+    "src/main/ipcHandlers/scheduledTask/handlers.ts",
+    "src/scheduledTask/cronJobService.ts",
+    "src/renderer/components/scheduledTasks/utils.ts",
+    "src/scheduledTask/sessionTargetPolicy.ts",
+    "src/main/libs/openclawLegacyHomeAdoption.ts",
+    "src/main/libs/dataMigration/dataMigrationService.ts"
+  ],
+  "newFiles": [
+    "src/scheduledTask/deliveryPolicy.ts",
+    "src/scheduledTask/deliveryPolicy.test.ts",
+    "src/scheduledTask/migration/scheduledTaskRepair.ts",
+    "src/scheduledTask/migration/engineHomeGenerations.json"
+  ],
+  "exports": ["deliveryPolicy", "scheduledTaskRepair"],
+  "testFiles": ["src/scheduledTask/deliveryPolicy.test.ts", "src/scheduledTask/migration/scheduledTaskRepair.test.ts"],
+  "testCommands": [
+    "npx vitest run src/scheduledTask/deliveryPolicy.test.ts src/scheduledTask/migration/",
+    "npx eslint --ext ts,tsx --max-warnings 0 src/scheduledTask/deliveryPolicy.ts src/scheduledTask/migration/",
+    "npm run compile:electron"
+  ],
+  "acceptance": [
+    "deliveryPolicy（照 sessionTargetPolicy 样式，前端方案采纳项）：8 个归一化函数收成一份判据——显式靶标判定/渠道不存在降级/仅大小写还原/畸形靶标四规则为可导出纯函数+表驱动测试；全部出口只调它（create/update/列任务自愈/启动迁移/读侧还原/手动运行迁移）",
+    "Renderer 隐式契约显式化：utils.ts:612 注释维系的 peer-id 匹配行为改 import deliveryPolicy 导出",
+    "修复编排器：repairGatewayJobs/repairNoneModeDeliveryResidue/normalizeJobSessionTarget 从读路径摘除→scheduledTaskRepair 启动一次性校验任务（幂等、写报告、失败计数+退避）；pollOnce/listGatewayJobs 纯读（grep 读路径零 repair 调用）",
+    "代际注册表：APP_DATA_PATH_ALIASES（cronJobService.ts:290-330）改数据文件（当前 home+历代名列表+大小写不敏感匹配，复用 openclawWorkspacePathMigration 的 openclaw(?:-…)? 写法）；adoption/agent-db 迁移/dataMigration 排除表同源；8.1→9.x 模拟用例通过"
+  ],
+  "refs": ["设计§C5", "前端方案采纳项", "报告P-55-PARTIAL"],
+  "regressionWatch": ["#13"],
+  "effortDays": 2,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构设计.md"
+ }
+]

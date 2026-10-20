@@ -1,0 +1,199 @@
+[
+ {
+  "id": "ST-T110",
+  "package": "P1B-引擎补丁",
+  "title": "S4：运行历史保留期配置口（引擎补丁）+ autoDisabled 映射 UI + 移除 2100 绕道",
+  "milestone": "M1",
+  "dependsOn": ["ST-T001", "ST-T003"],
+  "sourceFiles": [
+    "openclaw/src/config/types.cron.ts",
+    "openclaw/src/config/zod-schema.root-shape.ts",
+    "openclaw/src/tasks/task-retention.ts",
+    "src/main/libs/openclawConfigSync.ts",
+    "src/main/libs/openclawLegacyHomeAdoption.ts",
+    "src/scheduledTask/cronJobService.ts",
+    "src/renderer/components/scheduledTasks/TaskList.tsx",
+    "src/renderer/components/scheduledTasks/utils.ts",
+    "src/renderer/components/scheduledTasks/TaskDetail.tsx"
+  ],
+  "newFiles": [
+    "scripts/patches/v2026.8.1/zz-openclaw-cron-run-retention-config.patch",
+    "openclaw/src/config/zod-schema.cron-retention-config.test.ts"
+  ],
+  "exports": ["runRetentionDays（CronConfig 字段）", "autoDisabled（TaskState 映射）"],
+  "testFiles": ["openclaw/src/config/zod-schema.cron-retention-config.test.ts", "src/scheduledTask/cronJobService.test.ts", "src/main/libs/openclawLegacyHomeAdoption.test.ts"],
+  "testCommands": [
+    "cd openclaw && npx vitest run src/config/zod-schema.cron-retention-config.test.ts（命令以 openclaw/package.json 为准）",
+    "npx vitest run src/scheduledTask/cronJobService.test.ts src/main/libs/openclawLegacyHomeAdoption.test.ts",
+    "node scripts/apply-openclaw-patches.cjs（干跑校验，确认新 patch 可应用且强校验登记生效）",
+    "npm run compile:electron"
+  ],
+  "acceptance": [
+    "引擎补丁（走补丁轨：patch 文件 + apply-openclaw-patches.cjs 强校验登记 + openclaw 源码同步 + 引擎测试）：CronConfig 加 runRetentionDays?: number（默认 7）；task-retention.ts:5 的 DEFAULT_TASK_RETENTION_MS 改读 config",
+    "App 侧：openclawConfigSync cron 配置块（约 :3456）写 runRetentionDays: 90（或读产品配置）",
+    "openclawLegacyHomeAdoption:863 的 2100 常量改按配置写（保留常量兜底）——ST-T003 的断言联动更新（引用 #8/P-22）",
+    "autoDisabled：GatewayJobState（约 :113）+ mapGatewayTaskState（约 :720）加映射（引擎公共投影已带，schema/cron.ts:507）；TaskList/utils 区分『引擎自动停用（显示原因+连败数）』与『用户暂停』；TaskDetail 重新启用引导（toggle 即等效，引擎 jobs.ts:427 会清 autoDisabled 重置计数）",
+    "验收：引擎 retention 配置生效测试；真机 90 天配置下 run 行不再 7 天消失；autoDisabled 任务列表可见原因"
+  ],
+  "refs": ["报告P-02-CONFIRMED", "报告P-38-CONFIRMED", "报告P-30-PARTIAL", "设计§S4"],
+  "regressionWatch": ["#8", "#31"],
+  "effortDays": 1.5,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构设计.md"
+ },
+ {
+  "id": "ST-T111",
+  "package": "P1B-引擎补丁",
+  "title": "S5：IM 入站死代码删除（默认方案）+ imReplyGuard 守卫移植到活路径",
+  "milestone": "M1",
+  "dependsOn": [],
+  "sourceFiles": [
+    "src/main/im/imScheduledTaskHandler.ts",
+    "src/main/im/imCoworkHandler.ts",
+    "src/main/im/imGatewayManager.ts",
+    "src/main/im/imReplyGuard.ts",
+    "src/main/main.ts"
+  ],
+  "newFiles": [],
+  "exports": ["（删除面）imScheduledTaskHandler 导出、backgroundDelivery 链、sendConversationReply/sendNotificationWithMedia、main.ts createScheduledTask 回调、NimGateway 挂接"],
+  "testFiles": ["src/main/im/imReplyGuard.test.ts"],
+  "testCommands": [
+    "npx vitest run src/main/im",
+    "npm run compile:electron",
+    "npx eslint --ext ts,tsx --max-warnings 0 src/main/im"
+  ],
+  "acceptance": [
+    "删除（产品未选复活时的默认执行）：imScheduledTaskHandler 全文件、imCoworkHandler 的直建路径与后台补投（约 :865-953）、imGatewayManager 的 sendConversationReply/sendNotificationWithMedia 空壳（约 :1242/:2447）、main.ts:4922 createScheduledTask 回调、imGatewayManager:315 的 NimGateway 挂接",
+    "删除面全仓 grep 零残留引用（含测试与 i18n 死键，能删则删）",
+    "imReplyGuard（提醒承诺反幻觉守卫）移植到活路径：挂普通会话 turn 完成出口（模型空口承诺设提醒时兜底提示）；带用例：REMINDER_COMMITMENT_PATTERNS 命中→UNSCHEDULED_REMINDER_FAILURE_REPLY 兜底文案",
+    "若产品拍板复活入站：本卡 blocked，改为渠道事件挂接方案另行细化"
+  ],
+  "refs": ["报告P-14-CONFIRMED", "报告P-99-CONFIRMED", "报告§3.5-批评者建议", "设计§S5"],
+  "regressionWatch": [],
+  "effortDays": 1,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构设计.md"
+ },
+ {
+  "id": "ST-T112",
+  "package": "P1B-引擎补丁",
+  "title": "S6a：thinking 对账接入 cron 会话同步链 + 孤儿会话清理 + sqliteStore legacy 回填",
+  "milestone": "M1",
+  "dependsOn": [],
+  "sourceFiles": [
+    "src/main/libs/agentEngine/openclawCronRunHistorySync.ts",
+    "src/main/libs/agentEngine/thinking/reconciliation.ts",
+    "src/main/libs/openclawChannelSessionSync.ts",
+    "src/main/sqliteStore.ts",
+    "src/main/coworkStore.ts"
+  ],
+  "newFiles": ["src/main/libs/openclawCronRunHistorySync.test.ts（若不存在）"],
+  "exports": [],
+  "testFiles": ["src/main/libs/openclawCronRunHistorySync.test.ts", "src/main/sqliteStore.test.ts", "src/main/libs/openclawChannelSessionSync.test.ts"],
+  "testCommands": [
+    "npx vitest run src/main/libs/openclawCronRunHistorySync.test.ts src/main/sqliteStore.test.ts src/main/libs/openclawChannelSessionSync.test.ts",
+    "npm run compile:electron"
+  ],
+  "acceptance": [
+    "四问题④：syncCronRunHistory 拉取 chat.history 后复用 reconcileOpenClawThinkingBlocks（现只挂活聊路径 controller.ts:194→adapter:5093）；replaceConversationMessages 保留带 isThinking 的消息（渲染层不动——折叠判据是 metadata.isThinking）",
+    "四问题⑤：孤儿/畸形会话启动清理迁移（复用 deleteOrphanAgentSessions 模式 + 幂等 kv 开关）——按 isChannelNameAsPeerId（openclawChannelSessionSync.ts:96）与前缀判据归档/删除",
+    "上游 8c60ee3ea 尾巴：sqliteStore 移植 scheduled_task_id legacy 回填（deterministic SQL 函数解析 cowork_messages.metadata 的 openclawCronRunSessionKey + UPDATE + 完成标记事务）+ idx_cowork_sessions_scheduled_task_id 索引",
+    "各项自带用例（回填参照上游测试形态）"
+  ],
+  "refs": ["报告§7.2-四问题D/E", "报告P-104-CONFIRMED", "设计§S6"],
+  "regressionWatch": ["#46", "#47"],
+  "effortDays": 1,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构设计.md"
+ },
+ {
+  "id": "ST-T113",
+  "package": "P1B-引擎补丁",
+  "title": "S6b：连接器未知前缀收口落仓内 patch（P-54）+ weixin 2.4.9 构建期断言",
+  "milestone": "M1",
+  "dependsOn": ["ST-T001"],
+  "sourceFiles": [
+    "scripts/openclaw-plugin-patches/dingtalk.cjs",
+    "scripts/ensure-openclaw-plugins.cjs",
+    "scripts/openclaw-plugin-patches/weixin.cjs"
+  ],
+  "newFiles": [],
+  "exports": ["patchDingtalkTargetPrefixValidation"],
+  "testFiles": ["tests/openclaw-plugin-patches-dingtalk.test.ts"],
+  "testCommands": [
+    "node --test tests/openclaw-plugin-patches-dingtalk.test.ts"
+  ],
+  "acceptance": [
+    "P-54：dingtalk.cjs 新增 patchDingtalkTargetPrefixValidation——messaging.ts 文本/媒体两处 else 兜底改为带未知前缀（含冒号）返回 Unrecognized target prefix 错误，对称覆盖 src 与 dist/runtime-*.mjs；接入 patchDingtalk 主函数",
+    "补 media fixture 测试（参照既有文本路径测试 tests/openclaw-plugin-patches-dingtalk.test.ts:76）：含 hasCardInstanceId 形状的文件补丁后出现拒绝分支、marker 幂等、正则失配时原样+skip 日志",
+    "weixin 2.4.9 构建期断言：ensure 流程加『安装版 api.js 的 sendMessage 含 ret!==0 抛错』检查（防未来 2.4.10+ 静默退化，P-105 结论）",
+    "同步修正 docs/2026-10-10-定时任务四问题-根因确认.md 中 B 已修 的表述（仓内才有，npm 包任何已发布版本不含）"
+  ],
+  "refs": ["报告P-54-CONFIRMED", "报告P-105-REFUTED", "设计§S10"],
+  "regressionWatch": ["#43"],
+  "effortDays": 0.7,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构开发计划.md"
+ },
+ {
+  "id": "ST-T114",
+  "package": "P1B-引擎补丁",
+  "title": "S10a：结算真实性——不洗成功（P-56）+ NO_REPLY 静默完成标 unknown 引擎补丁（#53）",
+  "milestone": "M1",
+  "dependsOn": ["ST-T001", "ST-T015"],
+  "sourceFiles": [
+    "src/scheduledTask/cronJobService.ts",
+    "src/renderer/components/scheduledTasks/utils.ts",
+    "openclaw/src/cron/isolated-agent/delivery-dispatch.ts",
+    "openclaw/src/cron/completion-status.ts"
+  ],
+  "newFiles": ["scripts/patches/v2026.8.1/zz-openclaw-cron-silent-completion-marking.patch"],
+  "exports": [],
+  "testFiles": ["src/scheduledTask/cronJobService.test.ts", "openclaw/src/cron/completion-status.test.ts"],
+  "testCommands": [
+    "npx vitest run src/scheduledTask/cronJobService.test.ts",
+    "cd openclaw && npx vitest run src/cron/completion-status.test.ts（命令以 openclaw/package.json 为准）",
+    "node scripts/apply-openclaw-patches.cjs（干跑校验）"
+  ],
+  "acceptance": [
+    "P-56：mapGatewayTaskState（约 :711-718）/mapGatewayRun（约 :845-850）删除『无显式目标→Error 改 Success+清 lastError+consecutiveErrors 归零』——保留引擎真实状态，渲染层按『投递未配置』弱化展示（TaskList 状态文案区分）；既有 642-704 降级用例口径更新（引用 P-56）",
+    "引擎补丁：NO_REPLY 静默完成（finishSilentReplyDelivery，delivery-dispatch.ts 约 :173）completionStatus 标 unknown 而非 succeeded，run 事件带留痕字段；App 侧消费（ST-T005 已映射 completionStatus 类字段则直接用）UI 显示『本轮无输出』",
+    "ST-T015 的 #53 现状锁用例同步更新（引用 #53）",
+    "验收：无目标失败不再显示成功；NO_REPLY 轮显示『无输出』而非裸『已完成』"
+  ],
+  "refs": ["报告P-56-CONFIRMED", "附录C#53-疑似回退", "报告P-12", "设计§S10"],
+  "regressionWatch": ["#53", "#56"],
+  "effortDays": 1,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构设计.md"
+ },
+ {
+  "id": "ST-T115",
+  "package": "P1B-引擎补丁",
+  "title": "S10b：message 工具 target 真实性校验引擎补丁（P-15 残留——事故路径恰在硬闸豁免区）",
+  "milestone": "M1",
+  "dependsOn": ["ST-T001"],
+  "sourceFiles": [
+    "openclaw/src/agents/tools/message-tool-explicit-target.ts",
+    "openclaw/src/agents/tools/message-tool-dingtalk-routing-guard.ts",
+    "src/main/libs/openclawChannelSessionSync.ts"
+  ],
+  "newFiles": ["scripts/patches/v2026.8.1/zz-openclaw-cron-message-target-validation.patch"],
+  "exports": [],
+  "testFiles": ["openclaw/src/agents/tools/message-tool.test.ts"],
+  "testCommands": [
+    "cd openclaw && npx vitest run src/agents/tools/message-tool.test.ts（命令以 openclaw/package.json 为准）",
+    "node scripts/apply-openclaw-patches.cjs（干跑校验）"
+  ],
+  "acceptance": [
+    "引擎补丁：target 解析后校验 peerId ≠ 渠道名/其别名（判据形态表移植 App 侧 isChannelNameAsPeerId，openclawChannelSessionSync.ts:96）",
+    "校验须在 currentChannelProvider 为目标渠道的 announce 无人值守轮次同样生效（钉钉硬闸豁免区 routing-guard.ts:73——2026-10-13 事故路径）",
+    "引擎测试：渠道名当 target 被拒绝（含硬闸豁免形态）+ 真实会话 id 放行"
+  ],
+  "refs": ["报告P-15-PARTIAL", "docs/2026-10-13-定时任务投递靶标落成渠道名-根因与两处修法.md", "设计§S10"],
+  "regressionWatch": ["#46"],
+  "effortDays": 0.8,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构设计.md"
+ }
+]

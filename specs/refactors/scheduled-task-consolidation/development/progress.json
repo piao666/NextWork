@@ -1,0 +1,167 @@
+{
+  "schemaVersion": 1,
+  "planRevision": "ST-refactor-1",
+  "tasks": {
+    "ST-T001": {
+      "status": "not_started",
+      "attempts": []
+    },
+    "ST-T002": {
+      "status": "not_started",
+      "attempts": []
+    },
+    "ST-T003": {
+      "status": "not_started",
+      "attempts": []
+    },
+    "ST-T004": {
+      "status": "not_started",
+      "attempts": []
+    },
+    "ST-T005": {
+      "status": "not_started",
+      "attempts": []
+    },
+    "ST-T006": {
+      "status": "not_started",
+      "attempts": []
+    },
+    "ST-T007": {
+      "status": "not_started",
+      "attempts": []
+    },
+    "ST-T008": {
+      "status": "not_started",
+      "attempts": []
+    },
+    "ST-T009": {
+      "status": "not_started",
+      "attempts": []
+    },
+    "ST-T010": {
+      "status": "not_started",
+      "attempts": []
+    },
+    "ST-T011": {
+      "status": "not_started",
+      "attempts": []
+    },
+    "ST-T012": {
+      "status": "not_started",
+      "attempts": []
+    },
+    "ST-T013": {
+      "status": "not_started",
+      "attempts": []
+    },
+    "ST-T014": {
+      "status": "not_started",
+      "attempts": []
+    },
+    "ST-T015": {
+      "status": "not_started",
+      "attempts": []
+    },
+    "ST-T016": {
+      "status": "not_started",
+      "attempts": []
+    },
+    "ST-T101": {
+      "status": "not_started",
+      "attempts": []
+    },
+    "ST-T102": {
+      "status": "not_started",
+      "attempts": []
+    },
+    "ST-T103": {
+      "status": "not_started",
+      "attempts": []
+    },
+    "ST-T104": {
+      "status": "not_started",
+      "attempts": []
+    },
+    "ST-T110": {
+      "status": "not_started",
+      "attempts": []
+    },
+    "ST-T111": {
+      "status": "not_started",
+      "attempts": []
+    },
+    "ST-T112": {
+      "status": "not_started",
+      "attempts": []
+    },
+    "ST-T113": {
+      "status": "not_started",
+      "attempts": []
+    },
+    "ST-T114": {
+      "status": "not_started",
+      "attempts": []
+    },
+    "ST-T115": {
+      "status": "not_started",
+      "attempts": []
+    },
+    "ST-T120": {
+      "status": "blocked_external",
+      "attempts": []
+    },
+    "ST-T121": {
+      "status": "blocked_external",
+      "attempts": []
+    },
+    "ST-T122": {
+      "status": "blocked_external",
+      "attempts": []
+    },
+    "ST-T201": {
+      "status": "not_started",
+      "attempts": []
+    },
+    "ST-T202": {
+      "status": "not_started",
+      "attempts": []
+    },
+    "ST-T203": {
+      "status": "not_started",
+      "attempts": []
+    },
+    "ST-T204": {
+      "status": "not_started",
+      "attempts": []
+    },
+    "ST-T205": {
+      "status": "not_started",
+      "attempts": []
+    },
+    "ST-T206": {
+      "status": "not_started",
+      "attempts": []
+    },
+    "ST-T207": {
+      "status": "not_started",
+      "attempts": []
+    },
+    "ST-T301": {
+      "status": "not_started",
+      "attempts": []
+    },
+    "ST-T302": {
+      "status": "not_started",
+      "attempts": []
+    },
+    "ST-T303": {
+      "status": "not_started",
+      "attempts": []
+    },
+    "ST-T304": {
+      "status": "not_started",
+      "attempts": []
+    }
+  },
+  "updatedAt": null
+}
