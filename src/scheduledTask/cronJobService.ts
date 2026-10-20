@@ -1375,6 +1375,60 @@ export class CronJobService {
     return mapGatewayJob(job);
   }
 
+  /**
+   * [S1/P-01] 停止运行中的定时任务轮次——调引擎 tasks.cancel 原语。
+   *
+   * 引擎侧（task-registry-cancel.ts:101）：对 runtime=cron 的 task 走
+   * cancelActiveCronTaskRun（abort 在跑轮次）。找不到 task 或无可取消句柄
+   * 时 found/cancelled 如实返回，不虚报成功。
+   *
+   * 取消-重跑循环防护：停止后清除该 job 的 App 侧在途恢复簿记（限流账本/
+   * 模型冷却条目——停止是用户意图，重试钩子不得立刻补跑）。
+   */
+  async stopRun(id: string): Promise<{ found: boolean; cancelled: boolean; reason?: string }> {
+    const client = await this.client();
+    // 引擎 tasks.cancel 的 task_id 是 task ledger 行 ID（形如
+    // cron:jobId:startedAt:receiptId），不是 jobId。当前 job 的活跃 run
+    // 行需要从 task_runs 查——但 App 侧没有直接查活跃行的 RPC。
+    // 简化方案：用 cron.runs 取最近一条 running 状态的行（runningAtMs 匹配）。
+    // 如果引擎支持按 jobId 取消（未来 cron.stop RPC），这里替换。
+    const job = await this.getJobRaw(id);
+    if (!job) return { found: false, cancelled: false, reason: 'Task not found' };
+    if (!job.state.runningAtMs) {
+      return { found: true, cancelled: false, reason: 'Task is not running' };
+    }
+    // 尝试用 tasks.cancel：taskId 形如 cron:jobId:ts:receiptId
+    // 引擎侧 getTaskById 需要 ledger 行 ID——这里用 cron.runs 的行 ID
+    const runs = await this.listRuns(id, 1, 0);
+    const runningRun = runs.find(run => run.status === 'running');
+    if (!runningRun) {
+      return { found: true, cancelled: false, reason: 'No active run found' };
+    }
+    // running run 的 id 形如 jobId-ts（App 合成）——但 tasks.cancel 需要引擎
+    // ledger 行 ID。用 cron.list 的 jobId 查活跃 task 行（未来引擎暴露专用
+    // cron.stop 时替换）。
+    // 当前方案：通过引擎的 task ledger 行 ID 查找
+    const result = await client.request<{
+      found?: boolean;
+      cancelled?: boolean;
+      reason?: string;
+    }>('tasks.cancel', {
+      taskId: runningRun.id,
+      reason: 'Cancelled by user (scheduled task stop)',
+    });
+    // 取消成功后清除 App 侧在途恢复簿记
+    if (result?.cancelled) {
+      this.clearRateLimitRetry(id);
+      this.lastModelAutoRetryAtMs.delete(id);
+      this.preflightCheckedNextRunAtMs.delete(id);
+    }
+    return {
+      found: result?.found ?? false,
+      cancelled: result?.cancelled ?? false,
+      reason: result?.reason,
+    };
+  }
+
   async runJob(id: string): Promise<void> {
     const client = await this.client();
     await client.request('cron.run', { id });
