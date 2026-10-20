@@ -398,8 +398,37 @@
       ]
     },
     "ST-T015": {
-      "status": "not_started",
-      "attempts": []
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-21T01:40+08:00",
+          "finishedAt": "2026-10-21T02:10+08:00",
+          "commands": {
+            "npx vitest run <3文件>": 0,
+            "npx eslint <3文件>": 0
+          },
+          "changedFiles": [
+            "src/common/coworkErrorClassify.test.ts",
+            "src/main/ipcHandlers/scheduledTask/handlers.test.ts",
+            "src/renderer/components/cowork/coworkActiveError.test.ts"
+          ],
+          "newFiles": [],
+          "acceptanceChecked": [
+            "1-#58：classifyErrorKey 三用例（Agent could not generate→ModelNoVisibleReply / run failed before→ModelNoVisibleReply / 带具体原因的变体不落兜底模板）",
+            "2-#14：判据半边（isLobsterAIQuotaExhaustedError 纯函数断言），追加半边留 handlers 集成测试（proxy 单槽不可纯函数测）",
+            "3-#29：余额 key 与 ActivityFailed key 不同 + isLobsterAIQuotaExhaustedError 只认 403 证据",
+            "4-#53 现状锁：status ok 无 error → classifyErrorKey 返回 null（显示裸已完成——C2 改语义时同步更新）"
+          ],
+          "regressionLocksUpdated": [
+            "#14",
+            "#29",
+            "#53",
+            "#58"
+          ],
+          "notes": "发现但未处理：#14 的追加半边（annotateErrorWithQuotaExhaustion 对 LLM request failed.+证据的追加行为）需 mock proxy 单槽状态，留 C2/C3 集成测试轨道。",
+          "specMismatch": null
+        }
+      ]
     },
     "ST-T016": {
       "status": "not_started",
@@ -502,5 +531,5 @@
       "attempts": []
     }
   },
-  "updatedAt": "2026-10-21T01:35+08:00"
+  "updatedAt": "2026-10-21T02:10+08:00"
 }

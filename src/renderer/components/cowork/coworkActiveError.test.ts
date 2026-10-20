@@ -1,4 +1,4 @@
-import { expect, test } from 'vitest';
+import { describe, expect, test } from 'vitest';
 
 import { CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
 import { i18nService } from '../../services/i18n';
@@ -781,4 +781,20 @@ test('metadata.errorKey 是权威判据：真溢出现场仍判为上下文溢�
   ]);
 
   expect(result?.contextOverflow).toBe(true);
+});
+
+
+// [附录C#29 回归锁] 2026-10-20 ST-T015：余额用完不该挂「任务执行失败」字样。
+// 4b02b9c4 修复后，错误条的判定应区分「余额证据」与「通用失败」。
+describe('balance error does not carry task failure label (bug #29 regression lock)', () => {
+  test('coworkActivityFailed key is distinct from quota exhaustion key', async () => {
+    const { CoworkErrorI18nKey, isLobsterAIQuotaExhaustedError } = await import(
+      '../../../common/coworkErrorClassify'
+    );
+    // 两个 key 不同——余额不足错误不应命中 coworkActivityFailed 文案。
+    expect(CoworkErrorI18nKey.InsufficientBalance).not.toBe(CoworkErrorI18nKey.ActivityFailed);
+    // isLobsterAIQuotaExhaustedError 只认 403 证据文案，不认通用失败文案。
+    expect(isLobsterAIQuotaExhaustedError('当前余额不足，请充值后重试')).toBe(true);
+    expect(isLobsterAIQuotaExhaustedError('任务执行失败')).toBe(false);
+  });
 });
