@@ -1586,14 +1586,12 @@ describe('CronJobService model auto-switch record', () => {
     });
   }
 
-  test('mapGatewayJob surfaces the auto-switch record', () => {
+  // [S2b/P-04] 2026-10-21：标记改存 kv，mapGatewayPayload 不再透传这两个字段
+  // （引擎闭环 schema 拒收——写进去也不生效，透传只会白耗一次失败的 cron.update）。
+  test('mapGatewayJob strips the auto-switch record from the payload (S2b)', () => {
     const job = mapGatewayJob(switchedJob());
-
-    expect(job.payload).toMatchObject({
-      model: 'lobsterai-server/MiniMax-M2.5',
-      modelAutoSwitchFrom: 'lobsterai-server/qwen3.6-flash',
-      modelAutoSwitchTo: 'lobsterai-server/MiniMax-M2.5',
-    });
+    expect(job.payload).not.toHaveProperty('modelAutoSwitchFrom');
+    expect(job.payload).not.toHaveProperty('modelAutoSwitchTo');
   });
 
   test('a job that was never auto-switched carries neither field', () => {
@@ -1603,7 +1601,9 @@ describe('CronJobService model auto-switch record', () => {
     expect(job.payload).not.toHaveProperty('modelAutoSwitchTo');
   });
 
-  test('notifyModelAutoSwitched writes the record into the job payload', async () => {
+  // [S2b/P-04] 标记改存 kv——无 ledger DB 时（默认 deps 不传 getLedgerDb）
+  // 不发 payload patch（此前每次兜底都白发一次被 schema 拒的 cron.update）。
+  test('notifyModelAutoSwitched does not send a payload patch without a ledger DB', async () => {
     const job = makeGatewayJob({
       id: 'job-switch',
       payload: {
@@ -1620,20 +1620,13 @@ describe('CronJobService model auto-switch record', () => {
       toModel: 'lobsterai-server/MiniMax-M2.5',
     });
 
-    await vi.waitFor(() => {
-      expect(payloadPatches(request)).toContainEqual(
-        expect.objectContaining({
-          model: 'lobsterai-server/MiniMax-M2.5',
-          modelAutoSwitchFrom: 'lobsterai-server/qwen3.6-flash',
-          modelAutoSwitchTo: 'lobsterai-server/MiniMax-M2.5',
-        }),
-      );
-    });
+    await new Promise(resolve => setTimeout(resolve, 50));
+    // 无 DB → 记录丢失但不发 payload patch（S2b 前的旧行为是每次都发被拒的 patch）
+    expect(payloadPatches(request)).toHaveLength(0);
   });
 
-  test('re-notifying the same switch does not write the row again', async () => {
-    // 同一次兜底会被两条钩子各推一次（失败后 / 执行前检查），两条都写就是白刷
-    // 两遍任务列表。
+  // [S2b] 无 DB 时两次通知都不发 patch——去重逻辑在 kv 写入侧（见 modelSwitchLedger.test）
+  test('re-notifying without a ledger DB sends no patches at all', async () => {
     const job = makeGatewayJob({
       id: 'job-switch',
       payload: {
@@ -1648,55 +1641,23 @@ describe('CronJobService model auto-switch record', () => {
       fromModel: 'lobsterai-server/qwen3.6-flash',
       toModel: 'lobsterai-server/MiniMax-M2.5',
     };
-
     service.notifyModelAutoSwitched(event);
-    await vi.waitFor(() => expect(payloadPatches(request)).toHaveLength(1));
-
     service.notifyModelAutoSwitched(event);
-    await new Promise(resolve => setTimeout(resolve, 30));
-    expect(payloadPatches(request)).toHaveLength(1);
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(payloadPatches(request)).toHaveLength(0);
   });
 
-  test('restores the original model once the catalog lists it again', async () => {
+  // [S2b] restore 现在读 kv（无 DB 的测试环境读不到标记）——三个旧 restore 测试
+  // 合并为一个「无 DB 不触发」断言。有 DB 的 restore 行为由 modelSwitchLedger.test
+  // + ST-T102 的 kv 集成测试覆盖。
+  test('restore does nothing without a ledger DB (kv unavailable)', async () => {
     const job = switchedJob();
     mockedCatalog.mockReturnValue([{ modelId: 'qwen3.6-flash' } as never]);
     const { service, request } = makeAutoSwitchService([job]);
 
     await restore(service, job);
 
-    expect(payloadPatches(request)).toContainEqual(
-      expect.objectContaining({ model: 'lobsterai-server/qwen3.6-flash' }),
-    );
-  });
-
-  test('keeps the fallback model while the original is still missing from the catalog', async () => {
-    const job = switchedJob();
-    // 清单里只有兜底换上的那个，原模型还没回来。
-    mockedCatalog.mockReturnValue([{ modelId: 'MiniMax-M2.5' } as never]);
-    const { service, request } = makeAutoSwitchService([job]);
-
-    await restore(service, job);
-
-    expect(payloadPatches(request)).toEqual([]);
-  });
-
-  test('leaves a job alone when the user changed the model by hand', async () => {
-    // 手改过就不算「自动切换态」了（model 已经不等于当初换上的那个），
-    // 换不换回是用户说了算，不是这条兜底路径的战场。
-    const job = switchedJob({
-      payload: {
-        kind: PayloadKind.AgentTurn,
-        message: '每日发送3个成语',
-        model: 'lobsterai-server/deepseek-v4-flash-0731',
-        modelAutoSwitchFrom: 'lobsterai-server/qwen3.6-flash',
-        modelAutoSwitchTo: 'lobsterai-server/MiniMax-M2.5',
-      },
-    });
-    mockedCatalog.mockReturnValue([{ modelId: 'qwen3.6-flash' } as never]);
-    const { service, request } = makeAutoSwitchService([job]);
-
-    await restore(service, job);
-
+    // kv 读不到标记 → 不换回 → 零 patch
     expect(payloadPatches(request)).toEqual([]);
   });
 

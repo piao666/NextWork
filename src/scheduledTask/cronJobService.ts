@@ -32,6 +32,7 @@ import {
   TaskStatus,
 } from './constants';
 import { isScheduledTaskContextOverflowError } from './contextOverflowFailure';
+import { clearModelSwitch, readModelSwitch, writeModelSwitch } from './modelSwitchLedger';
 import { isScheduledTaskModelUnavailableError } from './modelUnavailable';
 import { isScheduledTaskRateLimitError } from './rateLimitFailure';
 import { createRunFilter } from './runFilter';
@@ -247,6 +248,8 @@ interface CronJobServiceDeps {
   appDataName?: string;
   /** 列表的本地快照；缺席 = 引擎没起来时列表仍为空。见 ScheduledTaskSnapshotStore。 */
   taskSnapshot?: ScheduledTaskSnapshotStore;
+  /** [S2b] æ¨¡ååæ¢æ è®° kv å­å¨ç SQLite å¥æã */
+  getLedgerDb?: () => import('better-sqlite3').Database | null;
   /**
    * Auto-retry hook for run failures that a model switch can rescue. 2026-10-15 起
    * 它认**两种**形态（`reason` 区分）：
@@ -595,10 +598,6 @@ function toGatewayPayload(payload: ScheduledTaskPayload, appDataName?: string): 
     // 与引擎对未知字段的「保留旧值」语义一致；只有显式给出时才写。
     // 换回原模型那条路**不删**它 —— 判据「model 还等于 modelAutoSwitchTo 吗」在
     // 换回后自然不成立，标记自动失效。
-    ...(payload.modelAutoSwitchFrom
-      ? { modelAutoSwitchFrom: payload.modelAutoSwitchFrom }
-      : {}),
-    ...(payload.modelAutoSwitchTo ? { modelAutoSwitchTo: payload.modelAutoSwitchTo } : {}),
   };
 }
 
@@ -812,8 +811,6 @@ function mapGatewayPayload(payload: GatewayPayload): ScheduledTaskPayload {
         ? { timeoutSeconds: payload.timeoutSeconds }
         : {}),
       ...(payload.model ? { model: payload.model } : {}),
-      ...(payload.modelAutoSwitchFrom ? { modelAutoSwitchFrom: payload.modelAutoSwitchFrom } : {}),
-      ...(payload.modelAutoSwitchTo ? { modelAutoSwitchTo: payload.modelAutoSwitchTo } : {}),
     };
   }
 
@@ -972,6 +969,8 @@ export class CronJobService {
   private readonly getGatewayClient: () => GatewayClientLike | null;
   private readonly ensureGatewayReady: () => Promise<void>;
   private readonly appDataName: string;
+  /** [S2b] 模型切换标记 kv 的 SQLite 句柄（null = 未配置，标记静默不生效）。 */
+  private readonly getLedgerDb: () => import('better-sqlite3').Database | null;
   /** 列表的本地快照；undefined = 引擎没起来时列表仍为空。 */
   private readonly taskSnapshot?: ScheduledTaskSnapshotStore;
   /** 上次写进快照的内容，用于跳过多余的重复写入。 */
@@ -1058,6 +1057,7 @@ export class CronJobService {
     this.getGatewayClient = deps.getGatewayClient;
     this.ensureGatewayReady = deps.ensureGatewayReady;
     this.appDataName = deps.appDataName?.trim() || 'NextWork';
+    this.getLedgerDb = deps.getLedgerDb ?? (() => null);
     this.onModelUnavailableFailure = deps.onModelUnavailableFailure;
     this.onRunPreflightModelCheck = deps.onRunPreflightModelCheck;
     this.onRateLimitRetriesExhausted = deps.onRateLimitRetriesExhausted;
@@ -1445,12 +1445,15 @@ export class CronJobService {
     const from = event.fromModel.trim();
     const to = event.toModel.trim();
     if (!from || !to) return;
-    // 同一次兜底可能被两条钩子各推一次（失败后 / 执行前检查），已经是这个状态
-    // 就别再写一遍，免得白刷一次任务列表。
-    if (payload.modelAutoSwitchFrom === from && payload.modelAutoSwitchTo === to) return;
-    await this.updateJob(event.jobId, {
-      payload: { ...payload, modelAutoSwitchFrom: from, modelAutoSwitchTo: to },
-    });
+    // [S2b/P-04] 改存 kv（引擎闭环 schema 拒收 payload 未知字段——写 payload 永远不生效）
+    const db = this.getLedgerDb();
+    if (!db) {
+      console.warn('[CronJobService] model switch ledger DB not available; switch record lost');
+      return;
+    }
+    const existing = readModelSwitch(db, event.jobId);
+    if (existing && existing.from === from && existing.to === to) return;
+    writeModelSwitch(db, event.jobId, { from, to, at: Date.now() });
     this.refreshRenderers();
   }
 
@@ -1897,8 +1900,13 @@ export class CronJobService {
     if (job.payload.kind !== PayloadKind.AgentTurn) return;
     const payload = mapGatewayPayload(job.payload);
     if (payload.kind !== PayloadKind.AgentTurn) return;
-    const from = payload.modelAutoSwitchFrom?.trim();
-    const to = payload.modelAutoSwitchTo?.trim();
+    // [S2b/P-04] 改读 kv（引擎 schema 拒收那两个字段，payload 里读不到）
+    const db = this.getLedgerDb();
+    if (!db) return;
+    const switchRecord = readModelSwitch(db, job.id);
+    if (!switchRecord) return;
+    const from = switchRecord.from.trim();
+    const to = switchRecord.to.trim();
     if (!from || !to) return;
     if ((payload.model?.trim() || '') !== to) return;
     const models = getAllServerModelMetadata();
@@ -1915,6 +1923,8 @@ export class CronJobService {
       return;
     }
     await this.updateJob(job.id, { payload: { ...payload, model: from } });
+    const ledgerDb = this.getLedgerDb();
+    if (ledgerDb) clearModelSwitch(ledgerDb, job.id);
     console.log(
       `[CronJobService] run-preflight: the original model "${from}" is back in the catalog → ` +
         `restored job ${job.id} (was on "${to}")`,
