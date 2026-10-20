@@ -196,8 +196,30 @@
       ]
     },
     "ST-T008": {
-      "status": "not_started",
-      "attempts": []
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-20T21:40+08:00",
+          "finishedAt": "2026-10-20T22:00+08:00",
+          "commands": {
+            "npx vitest run src/scheduledTask/cronJobService.test.ts": 0,
+            "npx eslint cronJobService.ts": 0,
+            "npm run compile:electron": 0
+          },
+          "changedFiles": [
+            "src/scheduledTask/cronJobService.ts"
+          ],
+          "newFiles": [],
+          "acceptanceChecked": [
+            "1-三埋点：poll_skipped(no-client)/poll_error(catch)/get_swallowed(getJobRaw catch)",
+            "2-recordCronDiagnostics 节流 1/分钟 + try/catch 全包（诊断失败不带崩主流程）",
+            "3-事件类型 cron_poll_skipped/cron_poll_error/cron_get_swallowed；compile:electron 类型检查通过（eslint 不做类型检查，本卡以 compile 兜底）"
+          ],
+          "regressionLocksUpdated": [],
+          "notes": "验收第3条按卡要求以单测/mock 为准——diagnostics 为 not-configured 时静默 no-op，测试不可观测文件写入，接受 compile+lint+84 绿作为本卡验证；发现但未处理：无。",
+          "specMismatch": null
+        }
+      ]
     },
     "ST-T009": {
       "status": "not_started",
@@ -328,5 +350,5 @@
       "attempts": []
     }
   },
-  "updatedAt": "2026-10-20T21:35+08:00"
+  "updatedAt": "2026-10-20T22:00+08:00"
 }

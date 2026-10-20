@@ -2,6 +2,7 @@ import { BrowserWindow } from 'electron';
 
 import { classifyErrorKey } from '../common/coworkErrorClassify';
 import { normalizeModelIdForFailover } from '../main/libs/agentEngine/coworkAutoFailover';
+import { recordGatewayConnectionEvent } from '../main/libs/agentEngine/gatewayConnectionDiagnostics';
 import { getAllServerModelMetadata } from '../main/libs/claudeSettings';
 import {
   isManagedSessionKey,
@@ -1061,6 +1062,24 @@ export class CronJobService {
    * Look up a job name synchronously from the polling cache.
    * Returns the job name if known, or null if the cache hasn't been populated yet.
    */
+  /**
+   * [S11] cron 诊断埋点：复用 gatewayConnectionDiagnostics 的 JSONL 轮转设施。
+   * 埋点失败绝不影响主流程（try/catch 全包）；每类事件节流 1/分钟，防轮询
+   * 空转/连续失败刷爆日志（P-33「静默空转」从此有痕迹）。
+   */
+  private cronDiagnosticsThrottle: Map<string, number> = new Map();
+  private recordCronDiagnostics(type: string, payload: Record<string, unknown> = {}): void {
+    try {
+      const now = Date.now();
+      const last = this.cronDiagnosticsThrottle.get(type) ?? 0;
+      if (now - last < 60_000) return;
+      this.cronDiagnosticsThrottle.set(type, now);
+      recordGatewayConnectionEvent(`cron_${type}`, payload);
+    } catch {
+      // 诊断是锦上添花，任何失败都吞掉。
+    }
+  }
+
   getJobNameSync(jobId: string): string | null {
     return this.jobNameCache.get(jobId) ?? null;
   }
@@ -1335,6 +1354,9 @@ export class CronJobService {
       });
       return jobs.find(job => job.id === id) ?? null;
     } catch {
+      // [P-27/P-33 关联] 读失败被吞成 null（下游误判「任务不存在」/投递失败降级）——
+      // 至少留下诊断痕迹，此前这条路径静默。
+      this.recordCronDiagnostics('get_swallowed', { id });
       return null;
     }
   }
@@ -1629,7 +1651,10 @@ export class CronJobService {
     try {
       // await this.ensureGatewayReady();
       const client = this.getGatewayClient();
-      if (!client) return;
+      if (!client) {
+        this.recordCronDiagnostics('poll_skipped', { reason: 'no-client' });
+        return;
+      }
 
       const result = await client.request<{ jobs?: GatewayJob[] }>('cron.list', {
         includeDeliveryPreviews: false,
@@ -1714,6 +1739,9 @@ export class CronJobService {
       }
     } catch (error) {
       console.warn('[CronJobService] Polling error:', error);
+      this.recordCronDiagnostics('poll_error', {
+        message: error instanceof Error ? error.message : String(error),
+      });
     }
   }
 
