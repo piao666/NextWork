@@ -29,6 +29,12 @@
  *
  * 不做条数裁剪：一个会话一条 entry（sessionId + 一个时间戳），量级约 60 字节，上千会话也
  * 远够不着 localStorage 的容量上限。
+ *
+ * 2026-10-20 补判据第三版 —— 除了「晚于 notBefore」，还得「属于本会话」。前两版都默认传进来
+ * 的 subagents 就是本会话的，而调用方在切换会话的那一帧并非如此：subagents 还是上一个会话的
+ * 数组（清空是 setState，要到下一轮 render 才生效）。旧会话的 run 于是被当成「本会话新派发的」
+ * 把面板掀开，数据一换成空数组就成了空窗口。归属读 SubagentSessionSummary.parentSessionId
+ * （调用方 fetch 时按 targetSessionId 赋的值）。
  */
 const STORAGE_KEY = 'cowork.subagentAutoOpen.notBeforeBySession';
 
@@ -63,14 +69,16 @@ function writeTable(table: Record<string, number>): void {
 }
 
 /**
- * 本会话此刻是否该自动掀开面板：只要存在一个 createdAt 晚于 notBefore 的子智能体 run 就该弹。
- * 首次见到该会话时在这里写下 notBefore —— 此刻已存在的 run 都是历史 run，一律不弹。
+ * 本会话此刻是否该自动掀开面板：只要存在一个 createdAt 晚于 notBefore 的**本会话**子智能体
+ * run 就该弹。首次见到该会话时在这里写下 notBefore —— 此刻已存在的 run 都是历史 run，一律不弹。
+ *
+ * 「本会话」不是修饰语，是判据的一部分，理由见下面 some 里的归属检查。
  *
  * 有副作用（可能写基线），所以只能在 effect 里调，不能在 render 里调。
  */
 export function shouldAutoOpenSubagentPanel(
   sessionId: string | undefined,
-  subagents: ReadonlyArray<{ id: string; createdAt: number }>,
+  subagents: ReadonlyArray<{ id: string; createdAt: number; parentSessionId?: string }>,
 ): boolean {
   const sid = (sessionId ?? '').trim();
   if (!sid) return false;
@@ -85,8 +93,14 @@ export function shouldAutoOpenSubagentPanel(
   // 提到 const 上，回调里才用得上收窄后的类型。
   const notBefore = resolved;
 
+  // 归属必须一起判：调用方在切换会话的那一帧，subagents 还是上一个会话的数组。少了这一条，
+  // 旧会话的 run 会被当成「本会话新派发的」把面板掀开，等数据换成空数组就成了空窗口 —— 而那个
+  // effect 只负责掀、不负责关，掀开了就不会自己收回去。
+  // 2026-10-20 实测复现：从有子 agent 的会话切回「[定时] 科技早报」，面板被自动掀开、里面
+  // 「暂无子任务」，而后端 listSubagentSessions 对该会话返回 0 条 run（基线未被改写）。
   return subagents.some((subagent) => (
     !!subagent
+    && subagent.parentSessionId === sid
     && typeof subagent.id === 'string'
     && Number.isFinite(subagent.createdAt)
     && subagent.createdAt > notBefore

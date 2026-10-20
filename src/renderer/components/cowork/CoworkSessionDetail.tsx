@@ -2849,6 +2849,9 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
    *
    * 用户亲手关掉面板会把 notBefore 推到当下（见 handleCloseArtifactSubagentTab），
    * 所以关掉之后不会立刻又被掀开；但晚于 notBefore 的新派发 run 照旧会弹。
+   *
+   * 切会话的那一帧 subagents 还是上一个会话的数组（清空是 setState，要到下一轮 render 才
+   * 生效），所以归属校验收在 shouldAutoOpenSubagentPanel 里，别在这里绕开它直接判数组。
    */
   useEffect(() => {
     if (!sessionId) return;
