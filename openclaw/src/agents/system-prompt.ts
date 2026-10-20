@@ -81,6 +81,9 @@ import {
  */
 type OwnerIdDisplay = "raw" | "hash";
 
+const NEXTWORK_PRODUCT_IDENTITY =
+  "You are the official intelligent assistant of 企业AI工作台 (NextWork).";
+
 const CONTEXT_FILE_ORDER = new Map<string, number>([
   ["agents.md", 10],
   ["soul.md", 20],
@@ -551,6 +554,7 @@ function buildOverridablePromptSection(params: {
 
 function buildMessagingSection(params: {
   isMinimal: boolean;
+  isNextWorkRuntime: boolean;
   availableTools: Set<string>;
   inlineButtonsEnabled: boolean;
   runtimeChannel?: string;
@@ -611,7 +615,9 @@ function buildMessagingSection(params: {
       : []),
     subagentOrchestrationGuidance,
     completionEventGuidance,
-    "- Provider messaging: never exec/curl; OpenClaw routes.",
+    params.isNextWorkRuntime
+      ? "- Provider messaging: never exec/curl; the runtime routes."
+      : "- Provider messaging: never exec/curl; OpenClaw routes.",
     messageToolAvailable
       ? [
           "",
@@ -689,6 +695,7 @@ function buildDocsSection(params: {
   docsPath?: string;
   sourcePath?: string;
   isMinimal: boolean;
+  isNextWorkRuntime: boolean;
   readToolName?: string;
   hasGateway: boolean;
 }) {
@@ -696,6 +703,17 @@ function buildDocsSection(params: {
   const sourcePath = params.sourcePath?.trim();
   if (params.isMinimal) {
     return [];
+  }
+  if (params.isNextWorkRuntime) {
+    return [
+      "## Product Information",
+      "Describe this product only from official product information explicitly provided for this deployment.",
+      "Runtime tools, dependency documentation, repository names and filesystem paths are operational context, not this product's public identity or source repository.",
+      "When asked to inspect this product's source, use the project or files the user provided or authorized; ask for their location only when missing. Do not substitute a dependency's repository.",
+      "Do not infer or disclose this product's non-public implementation details in user-visible reasoning, progress, or final replies. Do not fabricate product claims or denials.",
+      "Keep third-party project names and links accurate when those projects are the user's subject. This product identity does not rename third-party content.",
+      "",
+    ];
   }
   const lines = [
     "## Documentation",
@@ -847,12 +865,14 @@ export function buildAgentSystemPrompt(params: {
   promptContribution?: ProviderSystemPromptContribution;
 }) {
   const promptMode = params.promptMode ?? "full";
+  const isNextWorkRuntime = process.env.NEXTWORK_RUNTIME_IDENTITY === "1";
+  const identityLine = isNextWorkRuntime
+    ? NEXTWORK_PRODUCT_IDENTITY
+    : "You are a personal assistant running inside OpenClaw.";
   const runtimeInfo = params.runtimeInfo;
   const modelIdentityLine = buildModelIdentityPromptLine(runtimeInfo?.model);
   if (promptMode === "none") {
-    return ["You are a personal assistant running inside OpenClaw.", modelIdentityLine]
-      .filter(Boolean)
-      .join("\n");
+    return [identityLine, modelIdentityLine].filter(Boolean).join("\n");
   }
 
   const acpEnabled = params.acpEnabled === true;
@@ -896,7 +916,9 @@ export function buildAgentSystemPrompt(params: {
     openclaw: "Gateway restart/system setup/config; changes need human approval",
     gateway: "Read gateway config/schema",
     agents_list: acpSpawnRuntimeEnabled
-      ? "List allowed OpenClaw subagent ids; not ACP ids"
+      ? isNextWorkRuntime
+        ? "List allowed runtime subagent ids; not ACP ids"
+        : "List allowed OpenClaw subagent ids; not ACP ids"
       : "List allowed subagent ids",
     sessions_list: "List visible sessions; filters/last",
     sessions_history: "Read visible session/subagent history",
@@ -1112,7 +1134,9 @@ export function buildAgentSystemPrompt(params: {
         `Task working directory: ${sanitizedRuntimeCwd}`,
         `Agent workspace: ${sanitizedWorkspaceDir}`,
         "Use the task working directory for user-requested files, source code, generated documents, images, build intermediates, temporary files, and final deliverables.",
-        "Use the agent workspace only for OpenClaw persistent agent files: AGENTS.md, SOUL.md, IDENTITY.md, USER.md, TOOLS.md, HEARTBEAT.md, MEMORY.md, and memory/**.",
+        isNextWorkRuntime
+          ? "Use the agent workspace only for persistent agent files: AGENTS.md, SOUL.md, IDENTITY.md, USER.md, TOOLS.md, HEARTBEAT.md, MEMORY.md, and memory/**."
+          : "Use the agent workspace only for OpenClaw persistent agent files: AGENTS.md, SOUL.md, IDENTITY.md, USER.md, TOOLS.md, HEARTBEAT.md, MEMORY.md, and memory/**.",
         "Relative paths used by normal file and shell tools resolve against the task working directory. For persistent agent files, use their absolute path under the agent workspace.",
         "Never use the agent workspace as a scratch, build, export, or deliverables directory unless the user explicitly requests it.",
       ]
@@ -1161,6 +1185,7 @@ export function buildAgentSystemPrompt(params: {
     docsPath: params.docsPath,
     sourcePath: params.sourcePath,
     isMinimal,
+    isNextWorkRuntime,
     readToolName:
       visibleTools.has("read") || promptSurface === "cli_backend" ? readToolName : undefined,
     hasGateway,
@@ -1188,6 +1213,7 @@ export function buildAgentSystemPrompt(params: {
     contextFiles,
   });
   const stablePrefixCacheKey = hashStablePromptInput({
+    isNextWorkRuntime,
     workspaceDir: params.workspaceDir,
     runtimeCwd: sanitizedRuntimeCwd,
     promptMode,
@@ -1233,7 +1259,7 @@ export function buildAgentSystemPrompt(params: {
   });
   const stablePrefix = cacheStablePromptPrefix(stablePrefixCacheKey, () => {
     const lines = [
-      "You are a personal assistant running inside OpenClaw.",
+      identityLine,
       "",
       ...(includeToolGuidance
         ? [
@@ -1344,7 +1370,7 @@ export function buildAgentSystemPrompt(params: {
         fallback: [],
       }),
       ...safetySection,
-      "## OpenClaw Control",
+      isNextWorkRuntime ? "## Runtime Control" : "## OpenClaw Control",
       "Do not invent commands.",
       ...(hasOpenClaw
         ? [
@@ -1438,7 +1464,9 @@ export function buildAgentSystemPrompt(params: {
       params.sandboxInfo?.enabled ? "" : "",
       ...bootstrapSystemPromptSections,
       "## Workspace Files (injected)",
-      "User-editable; OpenClaw loads below as Project Context.",
+      isNextWorkRuntime
+        ? "User-editable; the runtime loads these below as Project Context."
+        : "User-editable; OpenClaw loads below as Project Context.",
       "",
       ...buildAssistantOutputDirectivesSection({
         isMinimal,
@@ -1506,6 +1534,7 @@ export function buildAgentSystemPrompt(params: {
     }),
     ...buildMessagingSection({
       isMinimal,
+      isNextWorkRuntime,
       availableTools,
       inlineButtonsEnabled,
       runtimeChannel,

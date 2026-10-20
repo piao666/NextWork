@@ -7,6 +7,7 @@ import net from 'net';
 import os from 'os';
 import path from 'path';
 
+import { NEXTWORK_RUNTIME_IDENTITY_ENV } from '../../shared/branding/identityPrompt';
 import {
   OpenClawEngineErrorCode,
   OpenClawEnginePhase,
@@ -1389,6 +1390,7 @@ export class OpenClawEngineManager extends EventEmitter {
       // fails and the gateway refuses to report ready. Models are served via
       // lobsterai-server, so these keys are not needed by the gateway.
       ...stripUnconsentedProviderEnvKeys(process.env),
+      [NEXTWORK_RUNTIME_IDENTITY_ENV]: '1',
       SKILLS_ROOT: skillsRoot,
       LOBSTERAI_SKILLS_ROOT: skillsRoot,
       // NextWork discovers skills from its lightweight catalog. Dedicated cron

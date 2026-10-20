@@ -11,6 +11,7 @@ import { classifyErrorKey, CoworkErrorI18nKey, looksLikeLocalizedErrorCopy } fro
 import type { CoworkStore } from '../coworkStore';
 import { t } from '../i18n';
 import type { CoworkRuntime } from '../libs/agentEngine/types';
+import { resolveDingTalkRegistrationSource } from './dingtalkRegistration';
 import { fetchJsonWithTimeout } from './http';
 import { IMChatHandler } from './imChatHandler';
 import { IMCoworkHandler } from './imCoworkHandler';
@@ -3021,7 +3022,6 @@ export class IMGatewayManager extends EventEmitter {
   // ==================== DingTalk Bot Install Helpers ====================
 
   private static readonly DINGTALK_REGISTRATION_BASE_URL = 'https://oapi.dingtalk.com';
-  private static readonly DINGTALK_REGISTRATION_SOURCE = 'DING_DWS_CLAW';
 
   /**
    * Start the DingTalk Device Flow onboarding: init + begin.
@@ -3034,7 +3034,7 @@ export class IMGatewayManager extends EventEmitter {
     expireIn: number;
   }> {
     const baseUrl = IMGatewayManager.DINGTALK_REGISTRATION_BASE_URL;
-    const source = IMGatewayManager.DINGTALK_REGISTRATION_SOURCE;
+    const source = resolveDingTalkRegistrationSource(process.env);
 
     // Step 1: init — obtain nonce
     const initResp = await fetch(`${baseUrl}/app/registration/init`, {

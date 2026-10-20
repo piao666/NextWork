@@ -1576,6 +1576,31 @@ v20260801StrongPatchValidators['zz-openclaw-channel-scheduling-authority.patch']
   },
 ];
 
+v20260801StrongPatchValidators['zzz-openclaw-nextwork-product-identity.patch'] = [
+  {
+    file: 'src/agents/system-prompt.ts',
+    snippets: [
+      'process.env.NEXTWORK_RUNTIME_IDENTITY === "1"',
+      'NEXTWORK_PRODUCT_IDENTITY',
+      'return [identityLine, modelIdentityLine]',
+      '## Product Information',
+      'This product identity does not rename third-party content.',
+    ],
+    orderedSnippets: [
+      'const stablePrefixCacheKey = hashStablePromptInput({',
+      '    isNextWorkRuntime,',
+      '    workspaceDir: params.workspaceDir,',
+    ],
+  },
+  {
+    file: 'src/agents/system-prompt.nextwork-identity.test.ts',
+    snippets: [
+      'separates cached identities',
+      'without rewriting user content or tool names in provider requests',
+    ],
+  },
+];
+
 const strongPatchValidators = openclawVersion === 'v2026.8.1'
   ? v20260801StrongPatchValidators
   : legacyStrongPatchValidators;

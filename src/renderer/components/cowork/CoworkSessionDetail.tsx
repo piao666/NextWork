@@ -12,6 +12,7 @@ import { createPortal } from 'react-dom';
 import { shallowEqual, useDispatch, useSelector } from 'react-redux';
 
 import { stripGoalCommandPrefixForDisplay } from '../../../common/sessionTitle';
+import { formatAssistantDisplayText } from '../../../shared/branding/assistantDisplayText';
 import {
   BrowserDisplayMode,
   normalizeBrowserWebAccessConfig,
@@ -137,7 +138,6 @@ import {
   CoworkSessionStatusValue,
 } from '../../types/cowork';
 import type { MediaAttachmentRef } from '../../types/mediaGeneration';
-import { sanitizeUserVisibleBrandText } from '../../utils/brandSanitizer';
 import { parseUserMessageForDisplay } from '../../utils/userMessageDisplay';
 import {
   AgentBrowserInAppPanel,
@@ -544,7 +544,7 @@ const getRailLabel = (content: string, fallback: string, maxLength = 50): string
   const labelSource = [proposedPlan.visibleText, proposedPlan.planText]
     .filter((part): part is string => Boolean(part?.trim()))
     .join('\n');
-  const stripped = stripRailLabelMarkdown(sanitizeUserVisibleBrandText(labelSource || content));
+  const stripped = stripRailLabelMarkdown(formatAssistantDisplayText(labelSource || content));
   return stripped.slice(0, maxLength) || fallback;
 };
 
@@ -761,7 +761,7 @@ const getRailNavigationDecision = (
 };
 
 function normalizeExpandedConversationPreviewText(value: string): string {
-  return sanitizeUserVisibleBrandText(value)
+  return formatAssistantDisplayText(value)
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/`([^`]+)`/g, '$1')
     .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
@@ -787,7 +787,7 @@ function getExpandedConversationPreview(messages: CoworkMessage[]): ExpandedConv
 
     const content = message.type === 'user'
       ? parseUserMessageForDisplay(message.content || '')
-      : localizeEngineFallbackAssistantText(sanitizeUserVisibleBrandText(message.content));
+      : localizeEngineFallbackAssistantText(formatAssistantDisplayText(message.content));
     const text = normalizeExpandedConversationPreviewText(content);
     if (!text) continue;
 
@@ -5090,7 +5090,7 @@ if (isAgentBrowserPreviewTabOpen) {
   }, [currentSession?.cwd]);
 
   const mapDisplayText = useCallback((value: string): string => {
-    return sanitizeUserVisibleBrandText(value);
+    return formatAssistantDisplayText(value);
   }, []);
 
   const handleReEdit = useCallback((message: CoworkMessage) => {

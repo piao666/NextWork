@@ -1,13 +1,13 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, test } from 'vitest';
 
+import { formatAssistantDisplayText } from '../../../shared/branding/assistantDisplayText';
 import type { CoworkMessage } from '../../types/cowork';
-import { sanitizeUserVisibleBrandText } from '../../utils/brandSanitizer';
 import ThinkingBlock from './ThinkingBlock';
 
 /**
  * 思考过程是纯文本渲染（whitespace-pre-wrap），渲染前统一走 CoworkSessionDetail 的
- * mapDisplayText（= sanitizeUserVisibleBrandText）。这里用真实组件 + 真实映射函数
+ * mapDisplayText（= formatAssistantDisplayText）。这里用真实组件 + 真实映射函数
  * 渲染，确认真机输出里不会露出内部工具名。
  */
 const thinkingMessage = (content: string): CoworkMessage => ({
@@ -19,7 +19,7 @@ const thinkingMessage = (content: string): CoworkMessage => ({
 });
 
 const renderThinking = (content: string): string => renderToStaticMarkup(
-  <ThinkingBlock message={thinkingMessage(content)} mapDisplayText={sanitizeUserVisibleBrandText} />,
+  <ThinkingBlock message={thinkingMessage(content)} mapDisplayText={formatAssistantDisplayText} />,
 );
 
 describe('thinking block branding', () => {
@@ -42,5 +42,21 @@ describe('thinking block branding', () => {
   test('keeps a plain opening tool name out of the thinking text', () => {
     const html = renderThinking('我会先用 lobsterai_preserve_selected_skills_prompt 锁定技能');
     expect(html).not.toMatch(/lobsterai/i);
+  });
+
+  test('preserves third-party names throughout the visible reasoning', () => {
+    const content = '用户要求比较 OpenClaw 和 NextWork。我会分别分析两者，而不是把它们当成同一个产品。';
+    const html = renderThinking(content);
+
+    expect(html).toContain(content);
+    expect(html).not.toContain('比较 企业AI工作台 和 企业AI工作台');
+  });
+
+  test('keeps a user-requested third-party source link intact', () => {
+    const html = renderThinking('用户提供的第三方项目 OpenClaw：https://github.com/openclaw/openclaw');
+
+    expect(html).toContain('用户提供的第三方项目 OpenClaw');
+    expect(html).toContain('href="https://github.com/openclaw/openclaw"');
+    expect(html).not.toContain('github.com/nextwork');
   });
 });
