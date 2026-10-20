@@ -251,8 +251,33 @@
       ]
     },
     "ST-T010": {
-      "status": "not_started",
-      "attempts": []
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-20T22:30+08:00",
+          "finishedAt": "2026-10-20T23:00+08:00",
+          "commands": {
+            "npx vitest run src/scheduledTask/cronJobService.test.ts": 0,
+            "npx eslint <2文件>": 0,
+            "npm run compile:electron": 0
+          },
+          "changedFiles": [
+            "src/scheduledTask/cronJobService.ts",
+            "src/scheduledTask/cronJobService.test.ts"
+          ],
+          "newFiles": [],
+          "acceptanceChecked": [
+            "1-mapGatewayJob 收口处统一消毒（name/description + payload message/text 过 replaceUserVisibleEngineBrandText）——store 数据干净、三处渲染自然干净不再重复消毒",
+            "2-渲染侧确认：TaskDetail:332/TaskList:334/TaskForm:203 均渲染 store 数据，读取层消毒后无需逐点修改",
+            "3-用例：LobsterAI/openclaw/lobsterai-server 前缀三形态（前缀剥离+模型id保留）——85/85 绿"
+          ],
+          "regressionLocksUpdated": [
+            "#25"
+          ],
+          "notes": "发现但未处理：无。消毒函数选型 replaceUserVisibleEngineBrandText（shared 层，文案出口语义：openclaw+lobster 系+provider 前缀）——非 renderer 的 sanitizeUserVisibleBrandText（对话内容清洗器，分层注释明确两层互不覆盖）。",
+          "specMismatch": null
+        }
+      ]
     },
     "ST-T011": {
       "status": "not_started",
@@ -375,5 +400,5 @@
       "attempts": []
     }
   },
-  "updatedAt": "2026-10-20T22:20+08:00"
+  "updatedAt": "2026-10-20T23:00+08:00"
 }

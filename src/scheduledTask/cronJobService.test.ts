@@ -819,6 +819,28 @@ describe('mapGatewayRun', () => {
 });
 
 describe('mapGatewayJob', () => {
+
+  // [附录C#25 回归锁] 对话内由模型创建的任务，名称/描述/提示词在读取层过品牌消毒
+  // （repair 当年只盖了对话消息与报错面，任务文本三字段漏网——内部名直出任务 UI）。
+  test('sanitizes brand words from task name, description and prompt text', () => {
+    const task = mapGatewayJob(
+      makeGatewayJob({
+        name: 'LobsterAI 每日英语练习',
+        description: 'openclaw 引擎的任务',
+        payload: {
+          kind: PayloadKind.AgentTurn,
+          message: '请帮我练习 lobsterai-server/qwen3.6-flash 的英语口语',
+        },
+      }),
+    );
+    expect(task.name).toBe('NextWork 每日英语练习');
+    expect(task.description).toBe('NextWork 引擎的任务');
+    expect(task.payload.kind).toBe(PayloadKind.AgentTurn);
+    if (task.payload.kind === PayloadKind.AgentTurn) {
+      // provider 前缀剥离、模型 id 保留：qwen3.6-flash 而非 lobsterai-server/qwen3.6-flash。
+      expect(task.payload.message).toBe('请帮我练习 qwen3.6-flash 的英语口语');
+    }
+  });
   test('keeps native cron fields without legacy wrappers', () => {
     const job = mapGatewayJob({
       id: 'job-1',

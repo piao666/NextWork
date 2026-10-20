@@ -9,6 +9,7 @@ import {
   parseChannelSessionKey,
 } from '../main/libs/openclawChannelSessionSync';
 import { peekRecentOpenClawTokenProxyQuotaError } from '../main/libs/openclawTokenProxy';
+import { replaceUserVisibleEngineBrandText } from '../shared/branding/openClawBrandText';
 import { OPENCLAW_ENGINE_HOME_DIRNAME } from '../shared/openclawEngineHome';
 import { PlatformRegistry } from '../shared/platform';
 import type {
@@ -801,12 +802,12 @@ function mapGatewayDeliveryTarget(
 
 function mapGatewayPayload(payload: GatewayPayload): ScheduledTaskPayload {
   if (payload.kind === PayloadKind.SystemEvent) {
-    return { kind: PayloadKind.SystemEvent, text: payload.text };
+    return { kind: PayloadKind.SystemEvent, text: replaceUserVisibleEngineBrandText(payload.text) };
   }
   if (payload.kind === PayloadKind.AgentTurn) {
     return {
       kind: PayloadKind.AgentTurn,
-      message: payload.message,
+      message: replaceUserVisibleEngineBrandText(payload.message),
       ...(typeof payload.timeoutSeconds === 'number'
         ? { timeoutSeconds: payload.timeoutSeconds }
         : {}),
@@ -835,10 +836,17 @@ export function mapGatewayJob(job: GatewayJob): ScheduledTask {
       ? { mode: DeliveryMode.None }
       : mapGatewayDeliveryTarget(delivery, job.sessionKey);
 
+  // [附录C#25 回退修复] 2026-10-20：对话内由模型创建的任务，其名称/描述/提示词
+  // 由引擎原样存取，App 读取路径不过品牌消毒——内部名（LobsterAI/openclaw 系）
+  // 直出任务 UI。这里在唯一的 gateway→UI 映射收口处统一消毒（三处渲染随 store
+  // 数据自然干净，不再重复消毒）。replaceUserVisibleEngineBrandText 认
+  // openclaw/lobster 系（含 lobsterai-server/ provider 前缀剥离），见其文件头。
+  const brandSafe = (text: string): string => replaceUserVisibleEngineBrandText(text);
+
   return {
     id: job.id,
-    name: job.name,
-    description: job.description ?? '',
+    name: brandSafe(job.name),
+    description: brandSafe(job.description ?? ''),
     enabled: job.enabled,
     schedule: mapGatewaySchedule(job.schedule),
     sessionTarget: job.sessionTarget,
