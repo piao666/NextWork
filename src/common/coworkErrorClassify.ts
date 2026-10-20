@@ -208,6 +208,13 @@ export const CoworkErrorI18nKey = {
    * 标成 error —— run 与 delivery 是两件事（delivery-dispatch 的 failDeliveryTarget
    * 返回 `status:"error"`，才是错误条盖在一条完整成功回复下面的原因）。引擎代码本仓
    * 此轮不动。
+   *
+   * 2026-10-20 客户端再收一道：**光把文案说清还不够** —— 它照样被渲染成输入框上方
+   * 那颗红条 + 「重试」，而用户读到的正文明明是完整的（现场原话：「这块是改坏了么？
+   * 本地定时任务执行报错了？但是产出了一部分了」）。已把这个 key 加进
+   * coworkActiveError 的 CONVERSATION_ONLY_ERROR_KEYS：不再上升为错误条，退回对话流
+   * 的系统消息卡片（与 CronRateLimitExhausted 同构 —— 顶上那颗「重试」点下去重跑的是
+   * 整个任务，渠道没启用就必然再撞一次）。会话 status 仍是 error，见那里的说明。
    */
   CronDeliveryTargetUnavailable: 'coworkErrorCronDeliveryTargetUnavailable',
   /**

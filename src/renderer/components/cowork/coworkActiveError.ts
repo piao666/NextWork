@@ -201,16 +201,40 @@ export const isCoworkErrorBearingMessage = (message: CoworkMessage): boolean => 
  * 2026-10-19 用户拍板（原话：「报错信息按照我发的这种格式展示」——指的是对话流里
  * 那种圆角框 + 图标 + 一行文案的样子，不是输入框上方那颗带红按钮的错误条）。
  *
- * 为什么它跟别的错误反着来：这是一条**告知**，不是待办。「这一轮挂了、你重试一下」
- * 才该占住输入框上方那个位置；而限流重试额度用尽说的是「这个任务该换个模型了」——
- * 本轮失败早由限流那条出口结算过，顶上再挂一颗「重试」（真点下去会重跑那个任务）
- * 只会把同一堵墙再撞一次。留在对话流里，用户翻回去还能看见当时的判词。
+ * 为什么它们跟别的错误反着来：这两条都是**告知**，不是待办。「这一轮挂了、你重试一下」
+ * 才该占住输入框上方那个位置；而它们说的是「这个任务该换个模型了」／「结果没送到渠道去」
+ * —— 本轮失败（或其实已经成功）早由各自的出口结算过，顶上再挂一颗「重试」（真点下去会
+ * 重跑那个任务）只会把同一堵墙再撞一次。留在对话流里，用户翻回去还能看见当时的判词。
  *
- * 只有一个 key，别把它当成「以后报错都往对话流里塞」的口子：按 key 精确命中，
- * 而不是按文案或按轮次类型。
+ * 按 key 精确命中，而不是按文案或按轮次类型 —— 别把它当成「以后报错都往对话流里塞」
+ * 的口子。
  */
 const CONVERSATION_ONLY_ERROR_KEYS: ReadonlySet<string> = new Set<string>([
   CoworkErrorI18nKey.CronRateLimitExhausted,
+  /**
+   * 定时任务跑完了、正文也产出了，**只有投递没成功**：目标渠道未启用/未配置，
+   * 引擎原文 `Unsupported channel: <channelId>`（2026-10-20 补）。
+   *
+   * 与上面那条同构：这是一条告知，不是待办。顶上那颗「重试」点下去重跑的是**整个
+   * 任务** —— 模型再跑一遍、再花一次钱，而渠道还是没启用，必然以同一条错误收场。
+   *
+   * 用户 2026-10-20 报障的正是这个形状（会话 6c80b56a，job 27822e75「科技早报」）：
+   * 会话里正文完整，输入框上方却压着一条红色「本次任务已执行完成，结果未能发送到
+   * 目标渠道…」，用户读成「本地定时任务执行报错了？但是产出了一部分了」。文案本身
+   * 没问题（已写明任务执行完成、模型和网络均正常），问题只在于它占住了「待办」的位置。
+   * 判据链（本机 main-2026-10-20.log，16:11 那一轮）：`embedded run agent end …
+   * isError=false`（模型侧成功）→ 547ms 后 `outcome=error error="Unsupported channel:
+   * dingtalk-connector"` → `running -> error`。
+   *
+   * 留在对话流里：renderSystemMessage 照常渲染成一张系统消息卡片，用户回翻还看得见
+   * 那句「请在渠道设置中启用该渠道」的指引。
+   *
+   * ⚠️ 会话 status 仍会被主进程标成 `error`（引擎把 run 与 delivery 当成一件事，
+   * 见 delivery-dispatch 的 failDeliveryTarget 返回 `status:"error"`）—— 本轮刻意
+   * 不动它：动 status 会牵连 settleCronRunWithoutOutput / syncChannelSessionRunStatus
+   * 等多个结算出口，风险大于收益。用户能感知到的变化是「不再被红条拦在输入框上方」。
+   */
+  CoworkErrorI18nKey.CronDeliveryTargetUnavailable,
 ]);
 
 /**

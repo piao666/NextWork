@@ -782,3 +782,50 @@ test('metadata.errorKey 是权威判据：真溢出现场仍判为上下文溢�
 
   expect(result?.contextOverflow).toBe(true);
 });
+
+// ── 投递失败不再占住错误条（2026-10-20 用户报障）────────────────────────────
+//
+// 现场形状取自会话 6c80b56a（job 27822e75「科技早报」）：这一轮正文完整产出，
+// 引擎随后在投递阶段抛 `Unsupported channel: dingtalk-connector`（目标渠道被禁用，
+// 见 im_config 里那个 enabled:false 的钉钉实例），run 被整体标成 error。
+//
+// 原先这条与其它 cron 失败同路，点亮输入框上方的红条 + 「重试」，用户读成
+//「本地定时任务执行报错了？但是产出了一部分了」—— 而任务其实成功，只是结果没送出去。
+// 现在它进 CONVERSATION_ONLY_ERROR_KEYS：不再上升为错误条，留在对话流里。
+//
+// 落库形态按真实的写：type='system'、中文文案、metadata 带 errorKey + cronJobId。
+test('投递失败（渠道未启用）不上升为错误条', () => {
+  const DELIVERY_COPY = i18nService.t('coworkErrorCronDeliveryTargetUnavailable');
+  const result = resolveActiveCoworkError([
+    cronTurnUser('u1', '请收集并总结过去 24 小时的科技、AI 与产品动态'),
+    message({
+      id: 'a1',
+      type: 'assistant',
+      content: '# 📰 科技早报 | 2026年10月20日（周二）\n\n过去一天，科技与 AI 动态集中在两条线…',
+    }),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: DELIVERY_COPY,
+      metadata: {
+        error: DELIVERY_COPY,
+        errorKey: CoworkErrorI18nKey.CronDeliveryTargetUnavailable,
+        cronJobId: '27822e75-e49c-4c15-b06b-1361af2d2045',
+      },
+    }),
+  ]);
+
+  expect(result).toBeNull();
+});
+
+test('收窄这一个 key 之后，其它 cron 失败仍照弹错误条', () => {
+  // 对照：同一条会话形状换成「一个投递渠道都没配」的引擎原文（CHANNEL_REQUIRED_RAW）
+  // 照样弹 —— 它说的是「这个任务没法跑」，是待办，不是告知。
+  const result = resolveActiveCoworkError([
+    cronTurnUser('u1', '每天发一条英语口语对话'),
+    rawError('e1', CHANNEL_REQUIRED_RAW),
+  ]);
+
+  expect(result).not.toBeNull();
+  expect(result?.title).toBe(i18nService.t('scheduledTasksDeliveryChannelRequired'));
+});
