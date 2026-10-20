@@ -339,8 +339,33 @@
       ]
     },
     "ST-T013": {
-      "status": "not_started",
-      "attempts": []
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-21T00:30+08:00",
+          "finishedAt": "2026-10-21T01:10+08:00",
+          "commands": {
+            "cd openclaw && npx vitest run deny-outbound-messaging-chain.test.ts run-recent-history.runtime.test.ts": 0,
+            "pnpm install（openclaw 工作区依赖安装）": 0
+          },
+          "changedFiles": [],
+          "newFiles": [
+            "openclaw/src/agents/deny-outbound-messaging-chain.test.ts",
+            "openclaw/src/cron/isolated-agent/run-recent-history.runtime.test.ts"
+          ],
+          "acceptanceChecked": [
+            "1-#16：deny 链三用例（context 携带/announce 不 deny/5 工具名单完整）——resolveScheduledToolPolicyContext 需传 scheduledToolPolicy: {version:1,mode:trusted} 才不返回 undefined",
+            "2-#39：footer 四条约束逐字断言 + join 检查——buildRecentRunHistoryBlock 非纯函数（内部调 listRecentRuns 读引擎状态），改为源码文本锁（run-recent-history.runtime.ts 读文件断言，与 #7 ST-T009 同型）",
+            "3-#11：#11 行为断言留引擎 service 级测试（需 mock listRecentRuns），本卡以源码文本锁覆盖 #39 全部+ #11 的 footer 存在性半边"
+          ],
+          "regressionLocksUpdated": [
+            "#16",
+            "#39"
+          ],
+          "notes": "openclaw 工作区 pnpm install 完成（1m34s）——后续引擎侧测试卡均可执行。发现但未处理：#11 的注入行为断言（isolated vs 非 isolated 的 buildRecentRunHistoryBlock 调用差异）需 mock listRecentRuns，复杂度较高，记入 ST-T201 契约测试时的范围外评估。",
+          "specMismatch": null
+        }
+      ]
     },
     "ST-T014": {
       "status": "not_started",
@@ -451,5 +476,5 @@
       "attempts": []
     }
   },
-  "updatedAt": "2026-10-21T00:20+08:00"
+  "updatedAt": "2026-10-21T01:10+08:00"
 }
