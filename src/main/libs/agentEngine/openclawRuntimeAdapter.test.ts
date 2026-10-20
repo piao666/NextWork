@@ -8642,11 +8642,16 @@ test('pure empty chat final fails visibly when the retry budget is spent', async
   }
 });
 
-// 2026-10-14 用户拍板：「非 auto 模式不要重试」—— 手选模型的两把刀（渲染层
-// manualModelSelection / 数据层 isSessionModelUserPicked）任一命中，整条自愈链路
-// （换模型 + 同模型重试 + 空响应重试）都不参与，引擎报错原样展示。
-test('user-picked sessions never auto-retry an empty response', async () => {
+// 2026-10-20 用户改判（**推翻** 2026-10-14 的「非 auto 模式不要重试」）：手选模型的
+// 两把刀（渲染层 manualModelSelection / 数据层 isSessionModelUserPicked）此后**只关掉
+// 「换模型」那一半** —— 同模型重试照走满默认 3 次，用尽才把引擎原始报错如实交出去。
+// 用户原话「非 auto 的时候，报错。改下，3 次自动重试，超过了还是显示异常」。
+// 2026-09-22 那条核心（手选态绝不换模型）未变，由下面的 autoFailoverTriedModels 锁住。
+test('user-picked sessions still auto-retry an empty response on the same model', async () => {
   vi.useFakeTimers();
+  const originalEnv = process.env;
+  // 与 harness 的同类用例一致：退避基数压到 1ms，免得每条用例都要推进真实的 1s / 2s / 4s。
+  process.env = { ...originalEnv, COWORK_TURN_RETRY_BACKOFF_MS: '1' };
   try {
     const { session, store } = createReconcileStore([
       { id: 'msg-1', type: 'user', content: 'summarize the dashboard method', timestamp: 1, metadata: {} },
@@ -8655,6 +8660,8 @@ test('user-picked sessions never auto-retry an empty response', async () => {
     const sessionKey = `agent:main:lobsterai:${session.id}`;
     const turn = createActiveTurn(session.id, sessionKey, 'run-empty-picked');
     turn.manualModelSelection = true;
+    // 真实轮次上 turn.model 一定是模型 ref；换没换模型靠 autoFailoverTriedModels 观察。
+    turn.model = 'lobsterai-server/glm-5.3';
     turn.autoFailover = {
       prompt: 'summarize the dashboard method',
       options: {},
@@ -8681,7 +8688,74 @@ test('user-picked sessions never auto-retry an empty response', async () => {
     }, 1);
     await Promise.resolve();
     await Promise.resolve();
-    await vi.advanceTimersByTimeAsync(800);
+    await vi.advanceTimersByTimeAsync(1_200);
+
+    expect(runTurnSpy).toHaveBeenCalledOnce();
+    const [sessionIdArg, promptArg, optionsArg] = runTurnSpy.mock.calls[0];
+    expect(sessionIdArg).toBe(session.id);
+    // 同模型重试包一层恢复提示（带原始任务）——语义是「从中断处继续」，不是重放。
+    expect(promptArg).toContain('summarize the dashboard method');
+    expect(promptArg).not.toBe('summarize the dashboard method');
+    expect(optionsArg).toMatchObject({
+      skipInitialUserMessage: true,
+      // 手选态也走满了这条链路：这是本模型的第 1 次重试。
+      turnRetrySameModelAttempts: 1,
+    });
+    // 关键：**没有换模型** —— 失败模型不进 triedModels，换模型候选自然不会出场。
+    expect(optionsArg).not.toHaveProperty('autoFailoverTriedModels');
+    // 用户不该看见任何错误：界面停在既有「正在思考」态上。
+    expect(turn.turnRecoveryInFlight).toBe(true);
+    expect(session.status).toBe('running');
+    expect(errorSpy).not.toHaveBeenCalled();
+    expect(session.messages.some(message => message.metadata?.reason === 'empty_model_response')).toBe(false);
+  } finally {
+    process.env = originalEnv;
+    vi.useRealTimers();
+  }
+});
+
+// 上一条的另一半：手选态把 3 次同模型重试用尽之后，**只报错、不换模型** ——
+// resolveTurnRetryPlan 落 give-up(switch-not-allowed)，走与 auto 态同一条诚实终态出口。
+test('user-picked sessions surface the error once the same-model retries are spent', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: 'summarize the dashboard method', timestamp: 1, metadata: {} },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    const turn = createActiveTurn(session.id, sessionKey, 'run-empty-picked-spent');
+    turn.manualModelSelection = true;
+    turn.model = 'lobsterai-server/glm-5.3';
+    // 默认每模型 3 次已经用完（resolveTurnRetryMaxAttemptsPerModel）。
+    turn.turnRetrySameModelAttempts = 3;
+    turn.autoFailover = {
+      prompt: 'summarize the dashboard method',
+      options: {},
+      triedModels: [],
+    };
+    const retryAdapter = adapter as unknown as {
+      runTurn(sessionId: string, prompt: string, options: Record<string, unknown>): Promise<void>;
+      syncFinalAssistantWithHistory(): Promise<void>;
+    };
+    const runTurnSpy = vi.spyOn(retryAdapter, 'runTurn').mockResolvedValue();
+    vi.spyOn(retryAdapter, 'syncFinalAssistantWithHistory').mockResolvedValue();
+    const errorSpy = vi.fn();
+
+    session.status = 'running';
+    adapter.on('error', errorSpy);
+    adapter.activeTurns.set(session.id, turn);
+    adapter.sessionIdByRunId.set(turn.runId, session.id);
+
+    adapter.handleChatEvent({
+      state: 'final',
+      runId: turn.runId,
+      sessionKey,
+      message: { role: 'assistant', content: '' },
+    }, 1);
+    await Promise.resolve();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(1_200);
 
     expect(runTurnSpy).not.toHaveBeenCalled();
     expect(errorSpy).toHaveBeenCalledWith(session.id, t('taskEmptyModelResponse'));

@@ -10255,6 +10255,21 @@ this.logAssistantModelLabel(
       + ` | runId=${turn?.runId ?? 'none'}`
       + ` | model=${turn?.model ?? 'none'}`
       + ` | fallbackModelRef=${fallbackModelRef || 'none'}`
+      // 这一轮的产出形态（2026-10-20 复盘新增）—— 「思考烧完、正文一字未出」
+      // 这类 incomplete turn 的唯一就地凭据。
+      //
+      // 那次的现场：SSE 流推了 452 秒后连接被中间层清掉，模型 thinking 累积到
+      // 28693 字、visible 停在 0 字，引擎按 `stopReason=error` 判定该 attempt 不计入
+      // `finalAssistantVisibleText`，于是抛 incomplete-turn，客户端报「模型这一轮
+      // 没有生成回复」。**但这一行原本只有引擎原文与归类文案，形态完全看不到** ——
+      // 我最后是解压诊断包、写脚本翻 messages.jsonl 里 `isThinking:true /
+      // isFinal:false` 才确认的。有了这三个计数，下次 grep 这一行就够：
+      //   thinking 很大 + visible=0  → 思考被切断（本次这种）
+      //   thinking=0 + visible=0     → 真的什么都没出，另一条线
+      + ` | turnOutput=thinking:${turn?.thinking?.currentText?.length ?? 0}`
+      + ` visible:${turn?.currentText?.length ?? 0}`
+      + ` segment:${turn?.currentAssistantSegmentText?.length ?? 0}`
+      + ` elapsedMs:${turn ? Date.now() - turn.startedAtMs : -1}`
       + ` | display="${displayMessage}"`
       + ` | raw="${rawErrorMessage}"`
       + ` | metadata=${serializeForLog(metadata ?? null)}`
@@ -16481,8 +16496,15 @@ this.logAssistantModelLabel(
   }
 
   /**
-   * auto 会话终态失败的**统一自愈入口**（2026-10-14 用户口径：「这块 auto 模式，
-   * 如果 fallback，任何报错尝试三次，自动切换其他模型」「非 auto 模式不要重试」）。
+   * 会话终态失败的**统一自愈入口**。
+   *
+   * 口径演进（改动前先读完，别照旧注释改回去）：
+   *   - 2026-09-22：模型自动切换只属于 auto 模式（手选态不换模型）。
+   *   - 2026-10-14：加预算状态机（同一模型先重试 3 次带退避，用尽再换候选），
+   *     并把手选态扩到「连重试也一并退出，报错原样展示」。
+   *   - **2026-10-20（当前口径）：手选态改为「同模型重试 3 次照走、用尽即报错」**。
+   *     用户原话「非 auto 的时候，报错。改下，3 次自动重试，超过了还是显示异常」。
+   *     2026-09-22 那条核心（**手选态绝不换模型**）不变，仍由 switchAllowed 关掉。
    *
    * 这条链路把原先分开的两层合并成一条带预算的状态机，并把顺序**倒过来**：
    * 先在本模型重试（3 次，带退避），用尽再换下一个候选。旧形态是 failover
@@ -16512,6 +16534,27 @@ this.logAssistantModelLabel(
       errorMetadata?: OpenClawSafeRuntimeErrorMetadata | null;
     },
   ): boolean {
+    /**
+     * 自愈链每个「不动手」的出口都必须留痕（2026-10-20 客户机复盘新增）。
+     *
+     * 那次的现场：用户手选 glm-5.3 的会话，长任务思考到 28693 字时连接被中间层
+     * 清掉（proxy 记 `upstream SSE outcome=transport_error terminal=none
+     * downstreamClosedAfterMs=none`），客户端报「模型这一轮没有生成回复（思考
+     * 已完成，但没有输出内容）」。**整份日志里一条 `CoworkTurnRetry` 都没有** ——
+     * 它其实是在 `isSessionModelUserPicked` 那道护栏上静默返回的。定位时只能靠
+     * 「日志里没有 X」反推，绕了整整好几轮。
+     *
+     * 下面统一成 `not auto-retrying (reason=…)`，与 plan.action='give-up' 那条
+     * 同款前缀 —— 一次 grep 就能拿全「为什么没自愈」的全部决策点。
+     */
+    const notRetrying = (reason: string, detail?: string): false => {
+      console.warn(
+        `[CoworkTurnRetry] session=${sessionId} not auto-retrying (reason=${reason})`
+        + `${detail ? `; ${detail}` : ''}; surfacing the terminal state.`,
+      );
+      return false;
+    };
+
     // 同一次失败的第二条终态出口（字段注释里有实测经过）：第一遍已经把自愈排定，
     // 这里原样接管 —— 返回 true 让调用点别再走终态，且**不再扣预算、不再排定时器**。
     if (turn.turnRecoveryInFlight) return true;
@@ -16520,19 +16563,71 @@ this.logAssistantModelLabel(
     // COWORK_AUTO_FAILOVER=0 关「换模型」。
     const retryEnabled = isTurnRecoveryEnabled();
     const switchEnabled = isAutoFailoverEnabled() && isEngineRouteTierEnabled();
-    if (!retryEnabled && !switchEnabled) return false;
+    if (!retryEnabled && !switchEnabled) {
+      return notRetrying(
+        'recovery-and-failover-disabled',
+        'COWORK_TURN_RECOVERY and COWORK_AUTO_FAILOVER are both off',
+      );
+    }
 
     // ── 护栏（一条都不能少；出处见 coworkAutoFailover.ts 文件头的《必读》）──
-    if (turn.isPrewarmTurn) return false;
+    if (turn.isPrewarmTurn) return notRetrying('prewarm-turn');
     if (this.stoppedSessions.has(sessionId) || this.manuallyStoppedSessions.has(sessionId)) {
-      return false;
+      return notRetrying(
+        'user-stopped',
+        this.manuallyStoppedSessions.has(sessionId) ? 'stopped by user' : 'session stopped',
+      );
     }
-    // 手选态与媒体轮：一个字都不动（2026-10-14 用户拍板「非 auto 模式不要重试」）
-    // —— 既不换模型，也不同模型重试，引擎报错原样展示。手选两把刀必须双判：陈旧
-    // override 会被 isSessionModelUserPicked 误判成手选，而那个脏数据是系统自己写的。
-    if (turn.manualModelSelection || turn.mediaGenerationTurn) return false;
+    // 媒体轮：一个字都不动（2026-10-10 纪律，本次未改）—— 重发这一轮等于把生图 /
+    // 生视频再跑一遍，会重复生成、重复扣费，与「模型输出被中断」这条自愈的语义无关。
+    if (turn.mediaGenerationTurn) {
+      return notRetrying(
+        'media-generation-turn',
+        're-driving a media turn would regenerate and re-bill the asset',
+      );
+    }
     const session = this.store.getSession(sessionId);
-    if (!session || this.isSessionModelUserPicked(session)) return false;
+    if (!session) return notRetrying('session-missing');
+
+    /**
+     * 手选态（非 auto）：**只关掉「换模型」那一半，同模型重试照走**
+     * （2026-10-20 用户改判，推翻 2026-10-14 的「一个字都不动」）。
+     *
+     * 旧规则要求手选态连重试也退出，理由是「用户选了啥就展示啥」。但线上那次
+     * （客户机手选 glm-5.3、思考到 28693 字时连接被中间层清掉）暴露了这条的代价：
+     * 一次纯粹的传输抖动就能把整轮长任务打死，用户只能自己再打一遍「继续」——
+     * 而「继续」恰恰是有效的（同会话实测，打完之后一次产出 32542 字符）。
+     *
+     * 可以放开的依据有两条，缺一不可：
+     *   1) 引擎侧 replaySafe=no 那道闸门本就拦着「重放已执行过工具的轮次」；
+     *   2) 这条链路重发的不是原始 prompt，而是 buildTurnRecoveryPrompt 包出来的
+     *      「已完成的部分不要重复，从中断处继续」—— 语义是**继续**，不是重放。
+     * 两条合起来，「重试会重复执行工具」的顾虑不成立。
+     *
+     * **不变的仍是 2026-09-22 那条核心纪律：手选态绝不换模型**（由下面的
+     * switchAllowed 关掉）。3 次同模型重试用尽即落 give-up(switch-not-allowed)，
+     * 把引擎原始报错如实交出去，改不改模型由用户自己定。
+     *
+     * 手选两把刀必须双判：`turn.manualModelSelection` 是渲染层按会话判出的模式，
+     * `isSessionModelUserPicked` 是数据层判据 —— 陈旧的 override（系统自己写的、
+     * 短 id 又与 agent 默认不等）会被后者误判成手选，两把都留着才不漏。
+     */
+    const userPickedModel = turn.manualModelSelection || this.isSessionModelUserPicked(session);
+    if (userPickedModel) {
+      // 这里的 detail 是 2026-10-20 那次定位的命门：判据是
+      // `modelOverride !== agentDefault`，光看「手选」两个字分不清是用户真手选
+      // 还是系统写的陈旧 override。把两个值都打出来，一眼就能定性 —— 日志里出现
+      // `stored=manual` / `user-requested session patch` 佐证的就是真手选。
+      //
+      // ⚠️ 注意这是 info 不是 notRetrying：手选态**仍会自愈**（同模型重试），
+      // 只是不换模型。别把它读成「没动手」。
+      console.info(
+        `[CoworkTurnRetry] session=${sessionId} hand-picked model: same-model retry allowed, `
+        + `model switching suppressed (manualModelSelection=${turn.manualModelSelection === true}, `
+        + `modelOverride=${session.modelOverride ?? '(empty)'}, `
+        + `agentDefault=${this.resolveAgentDefaultModelRef(session) ?? '(unresolved)'})`,
+      );
+    }
     const resendPayload = turn.autoFailover;
     if (!resendPayload) {
       // ⚠️ 这条出口原先**完全静默**，是 2026-10-15「定时任务失败了为什么没有自动
@@ -16580,22 +16675,35 @@ this.logAssistantModelLabel(
       // 「NOT switchable: … timeouts」）。**这只关掉「换模型」那一半** ——
       // 同模型重试照走，别读成「超时不用兜」（引擎那条同模型 idle 重试有
       // canRestartForLiveSwitch 门槛，长工具链后的收尾超时不满足）。
-      switchAllowed: !this.isEngineWatchdogOwnedTimeout(input.errorMessage),
-      emptyResponse: input.emptyResponse === true,
+      // 手选态多关一刀（2026-09-22 纪律，见上面 userPickedModel 的注释）：
+      // 换模型这一半关死，同模型重试那 3 次照走。
+      switchAllowed: !this.isEngineWatchdogOwnedTimeout(input.errorMessage) && !userPickedModel,
+      // ⚠️ 「空响应直接换、不走同模型重试」（D5）的前提是**换得动**。手选态换不动
+      // （switchAllowed=false），D5 就退化成「零重试直接放弃」—— 而线上那次事故
+      // （coworkErrorModelNoVisibleReply：思考跑完 28693 字、没出可见文本，正是
+      // 「终态空响应」这条入口）走的恰好是这一形态。不收起这一刀的话，用户要的
+      // 「3 次自动重试」在手选态下等于一次都没做。
+      emptyResponse: input.emptyResponse === true && !userPickedModel,
     });
 
     if (plan.action === 'give-up') {
-      if (plan.reason !== 'not-eligible') {
-        console.warn(
-          `[CoworkTurnRetry] session=${sessionId} not auto-retrying (reason=${plan.reason}); `
-          + 'surfacing the terminal state.',
-        );
-      }
+      // `not-eligible` 原先**静默**：它表示「这个失败形态不在可自愈集合里」，
+      // 恰恰是排查时最需要知道的一种形态分类（2026-10-20 复盘里同类的盲区）。
+      // 调用频次 = 失败轮次数，不是热路径，不值得为省日志而丢掉这条判据。
+      console.warn(
+        `[CoworkTurnRetry] session=${sessionId} not auto-retrying (reason=${plan.reason}); `
+        + 'surfacing the terminal state.',
+      );
       return false;
     }
 
     if (plan.action === 'switch-model') {
-      if (!switchEnabled) return false;
+      if (!switchEnabled) {
+        return notRetrying(
+          'switch-disabled',
+          `plan asked to switch model (reason=${plan.reason}) but COWORK_AUTO_FAILOVER / route tier is off`,
+        );
+      }
       return this.switchFailedTurnModel(
         sessionId,
         turn,
@@ -16605,7 +16713,15 @@ this.logAssistantModelLabel(
       );
     }
 
-    if (!retryEnabled) return false;
+    if (!retryEnabled) {
+      // 注意：`retry-same-model` 这个联合分支上**没有** `reason` 字段
+      // （只有 action/attempt/maxAttempts/delayMs），别照抄 switch-model 那处的写法。
+      return notRetrying(
+        'retry-disabled',
+        `plan asked for a same-model retry (attempt ${plan.attempt}/${plan.maxAttempts}) `
+        + 'but COWORK_TURN_RECOVERY is off',
+      );
+    }
     return this.reDriveFailedTurnOnSameModel(sessionId, turn, resendPayload, plan, input);
   }
 
@@ -16736,8 +16852,13 @@ this.logAssistantModelLabel(
     console.warn(
       `[CoworkTurnRecovery] session=${sessionId} turn failed `
       + `(error=${String(input.errorMessage ?? input.stopReason ?? '').slice(0, 120)}); `
+      // ⚠️ 别把 delayMs > 0 一律写成「限流」：它有两个来源 —— 限流的分钟窗口等待
+      //（resolveTurnRecoveryDelayMs，默认 60s 起）与普通报错的指数退避
+      //（resolveTurnRetryBackoffMs，1s/2s/4s）。本条原先一律打 "upstream rate
+      // limit"，2026-10-20 排查时把一次空响应的退避误读成了限流 —— 而那次的整个
+      // 诉求就是「日志能一眼定位」。等待秒数本身足以区分两种来源，不必猜。
       + (plan.delayMs > 0
-        ? `upstream rate limit — waiting ~${Math.round(plan.delayMs / 1000)}s before re-driving `
+        ? `waiting ~${Math.round(plan.delayMs / 1000)}s before re-driving `
           + `(model retry ${plan.attempt}/${plan.maxAttempts}, session step ${usedSteps + 1}/${maxSteps}).`
         : 'auto re-driving the turn '
           + `(model retry ${plan.attempt}/${plan.maxAttempts}, session step ${usedSteps + 1}/${maxSteps}).`),

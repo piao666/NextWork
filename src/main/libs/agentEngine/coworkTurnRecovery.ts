@@ -29,11 +29,20 @@
  *   3) 预算用尽才把诚实错误交出去 —— 那是唯一一次让用户看见。
  *
  * 归属纪律（coworkAutoFailover.ts 文件头那份《改这条链路之前必读》对**本模块
- * 同样有效**）：这套自愈**只属于 auto 模式**。手选模型（渲染层的
- * manualModelSelection 或数据层的 isSessionModelUserPicked）**一个字都不动** ——
- * 既不换模型，也不同模型重试，引擎报错原样展示。2026-10-14 用户拍板，这条
- * **推翻**了 0918~1013 期间「手选态仍会静默同模型重驱 2 步 / 空响应重试 1 次」
- * 的旧行为；同时把 1003 文档里「非 auto 第一时间停止」的口径扩到全部自愈动作。
+ * 同样有效**）：**换模型只属于 auto 模式**。手选模型（渲染层的
+ * manualModelSelection 或数据层的 isSessionModelUserPicked）**绝不换**，由
+ * switchAllowed=false 关死 —— 这是 2026-09-22 的核心纪律，未变。
+ *
+ * ⚠️ 但「同模型重试」那一半**已经在 2026-10-20 放开到手选态**（用户改判）：
+ * 手选态照样在同一模型上重试满默认 3 次，用尽才落 give-up
+ * (switch-not-allowed)、把引擎原始报错交出去。用户原话「非 auto 的时候，报错。
+ * 改下，3 次自动重试，超过了还是显示异常」。这条**推翻**了 2026-10-14 的
+ * 「手选态连重试也一并退出」（而 1014 那次本身又是对 0918~1013「手选轮仍会
+ * 静默同模型重驱 2 步」的推翻 —— 这块口径已经翻过两回，动之前先读 adapter 的
+ * maybeAutoRetryTurn 护栏注释，那里记着这次放开的依据：引擎 replaySafe 闸门本就
+ * 拦着重放，且重发的是 buildTurnRecoveryPrompt 包出的「从中断处继续」）。
+ * 连带影响：手选态下调用方还要把 `emptyResponse` 那一刀收起 —— D5「空响应直接
+ * 换模型」的前提是**换得动**，换不动时它退化成「零重试直接放弃」。
  *
  * Pure module: no fs, no electron imports — unit-testable, mirroring
  * coworkAutoFailover.ts.
@@ -303,6 +312,12 @@ export type TurnRetryPlanInput = TurnRetryEligibilityInput & {
    * 引擎侧那条同模型 idle 重试（`MAX_SAME_MODEL_IDLE_TIMEOUT_RETRIES = 1`）另有
    * `canRestartForLiveSwitch` 门槛 —— 要求本次 attempt 零工具调用、零文本输出 ——
    * 长工具链跑完再收尾超时的形态**不满足**，指望不上它。
+   *
+   * 另一个 `switchAllowed: false` 的来源是**手选态**（非 auto，2026-10-20 改判）：
+   * 语义完全相同 —— 关掉「换模型」、保留「同模型重试」，3 次用尽后落同一个
+   * `give-up reason=switch-not-allowed`。唯一额外的要求是调用方得把
+   * `emptyResponse` 一起收起，否则 D5（空响应直接换）会在「换不动」时退化成
+   * 一次都不重试。判据是那个 `!userPickedModel`，见 adapter 的护栏。
    */
   switchAllowed?: boolean;
   /** 空响应：直接换模型，不走同模型重试（D5）。 */
