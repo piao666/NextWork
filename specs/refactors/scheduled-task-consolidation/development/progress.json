@@ -170,8 +170,30 @@
       ]
     },
     "ST-T007": {
-      "status": "not_started",
-      "attempts": []
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-20T21:10+08:00",
+          "finishedAt": "2026-10-20T21:35+08:00",
+          "commands": {
+            "npx vitest run src/scheduledTask/cronJobService.test.ts": 0,
+            "npx eslint <2文件>": 0
+          },
+          "changedFiles": [
+            "src/scheduledTask/cronJobService.ts",
+            "src/scheduledTask/cronJobService.test.ts"
+          ],
+          "newFiles": [],
+          "acceptanceChecked": [
+            "1-episode 判定：本轮 runAtMs − 上笔已结算 countedRunAtMs > 2×delay → clearRateLimitRetry 重计",
+            "2-同域比较修正：初版用 Date.now()（墙钟）与引擎运行时间戳混域，测试假 runAtMs 全被误重置——改为同域后既有 stops-after-three 语义保持（84/84）",
+            "3-两用例：跨窗口重置获得第 4 次重试 / 窗口内维持（既有用例覆盖）"
+          ],
+          "regressionLocksUpdated": [],
+          "notes": "发现但未处理：无。",
+          "specMismatch": null
+        }
+      ]
     },
     "ST-T008": {
       "status": "not_started",
@@ -306,5 +328,5 @@
       "attempts": []
     }
   },
-  "updatedAt": "2026-10-20T21:00+08:00"
+  "updatedAt": "2026-10-20T21:35+08:00"
 }

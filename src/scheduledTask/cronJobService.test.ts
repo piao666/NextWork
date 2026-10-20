@@ -13,8 +13,8 @@ vi.mock('../main/libs/claudeSettings', () => ({
 
 import { getAllServerModelMetadata } from '../main/libs/claudeSettings';
 import {
-  consumeRecentOpenClawTokenProxyQuotaError,
   __openClawTokenProxyTestUtils,
+  consumeRecentOpenClawTokenProxyQuotaError,
 } from '../main/libs/openclawTokenProxy';
 import {
   DeliveryMode,
@@ -1815,6 +1815,47 @@ describe('CronJobService rate-limit auto retry', () => {
     }
 
     expect(runCalls()).toHaveLength(3);
+    service.stopPolling();
+  });
+
+  // [P-92 回归锁] episode 边界：账本用尽后，若新一轮限流失败距上一笔已结算的
+  // 失败超过一个完整重试窗口（2× delay），按新事件重新计数（用户拍板的是
+  // 「每次限流重试 3 次」，不是任务终身 3 次）；窗口之内则维持不重试。
+  test('resets the exhausted ledger when a new rate-limit episode starts', async () => {
+    // runAtMs 全程用「距上笔已结算失败 > 2× RETRY_DELAY_MS」的跳变，模拟隔了
+    // 一个完整窗口之后的又一次限流。
+    let runAtMs = 1_000;
+    let job = rateLimitedJob({ state: { lastRunAtMs: runAtMs, lastRunStatus: GatewayStatus.Ok } });
+    const { service, request, runCalls } = makeRateLimitService(() => [job]);
+
+    service.startPolling();
+    await vi.waitFor(() => expect(request).toHaveBeenCalled());
+
+    const failAt = (ms: number) => {
+      runAtMs = ms;
+      job = {
+        ...job,
+        state: {
+          lastRunAtMs: runAtMs,
+          lastRunStatus: GatewayStatus.Error,
+          lastStatus: GatewayStatus.Error,
+          lastError: TPM_ERROR,
+        },
+      };
+      service.notifyGatewayReady();
+    };
+
+    // 第一个 episode：3 次额度烧光（连续紧邻的失败轮，间隔 < 窗口；
+    // 轮间等计时器走完，与「stops after three retries」同型）。
+    for (let round = 0; round < 5; round += 1) {
+      failAt(runAtMs + 1);
+      await new Promise(resolve => setTimeout(resolve, RETRY_DELAY_MS * 3));
+    }
+    expect(runCalls()).toHaveLength(3);
+
+    // 第二个 episode：隔了超过 2× 窗口的新失败 → 账本重置，重新获得额度。
+    failAt(runAtMs + RETRY_DELAY_MS * 2 + 1);
+    await vi.waitFor(() => expect(runCalls()).toHaveLength(4));
     service.stopPolling();
   });
 

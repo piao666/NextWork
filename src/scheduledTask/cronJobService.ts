@@ -2068,7 +2068,20 @@ export class CronJobService {
     const runAtMs = task.state.lastRunAtMs ?? 0;
     if (ledger && ledger.countedRunAtMs === runAtMs) return;
 
-    const attempts = ledger?.attempts ?? 0;
+    // [P-92] episode 边界：本轮失败的运行时间戳距上一笔已结算的限流失败超过一个
+    // 完整重试窗口（2× delay）时，按**新的**限流事件重新计数。此前账本用尽后只有
+    // 观察到一次成功或任务消失才清零 —— TPM 是分钟级窗口，用户拍板的是「每次限流
+    // 重试 3 次」，不是任务终身 3 次。两个值同为引擎按轮改写的运行时间戳（同域、
+    // 确定性），判据本身与时长无关，窗口只是量级。
+    if (
+      ledger &&
+      ledger.countedRunAtMs > 0 &&
+      runAtMs - ledger.countedRunAtMs > this.rateLimitRetryDelayMs * 2
+    ) {
+      this.clearRateLimitRetry(job.id);
+    }
+
+    const attempts = this.rateLimitRetries.get(job.id)?.attempts ?? 0;
     if (attempts >= CronJobService.RATE_LIMIT_RETRY_MAX_ATTEMPTS) {
       // 次数用尽：记下这一轮已结算（免得每次轮询都重复打日志），交回正常的调度周期。
       this.rateLimitRetries.set(job.id, { attempts, countedRunAtMs: runAtMs, timer: null });
