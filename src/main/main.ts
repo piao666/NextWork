@@ -111,13 +111,13 @@ import {
   validateCoworkImageAttachmentSize,
 } from '../shared/cowork/imageAttachments';
 import {
-  type CoworkSelectedTextSnippet,
-  normalizeCoworkSelectedTextSnippets,
-} from '../shared/cowork/selectedText';
-import {
   getScheduledTaskDisplayTitle,
   hasLegacyScheduledTaskTitle,
 } from '../shared/cowork/scheduledTaskSessionTitle';
+import {
+  type CoworkSelectedTextSnippet,
+  normalizeCoworkSelectedTextSnippets,
+} from '../shared/cowork/selectedText';
 import {
   CoworkSteerRejectReason,
   CoworkSteerStatus,
@@ -509,7 +509,7 @@ import { ConfigWorkloadState } from './libs/openclawConfigObservation';
 import { buildProviderSelection, OpenClawConfigSync } from './libs/openclawConfigSync';
 import {
   isHardRestartInFlight,
-  recordStormSkipDecision,
+  onHardRestartSettled,
   withHardRestartGate,
 } from './libs/openclawConfigSyncGate';
 import { OpenClawEngineManager, type OpenClawEngineStatus } from './libs/openclawEngineManager';
@@ -549,6 +549,7 @@ import { migrateMainAgentWorkspace } from './libs/openclawWorkspaceMigration';
 import { resolveLegacyOpenClawWorkspacePath } from './libs/openclawWorkspacePathMigration';
 import { ensurePythonRuntimeReady } from './libs/pythonRuntime';
 import { isAnalyticsEndpointUrl, sanitizeUrlForLog, serializeForLog } from './libs/sanitizeForLog';
+import { hasCompleteServerModelDefaults, ServerModelSyncRecovery } from './libs/serverModelSyncRecovery';
 import { packageNodeServiceDeployment } from './libs/shareDeployment/nodeServiceDeploymentPackager';
 import {
   analyzeNodeServiceProjectDirectory,
@@ -1784,42 +1785,14 @@ const openClawConfigHasServerModels = (modelIds: string[]): boolean => {
 };
 
 const openClawAgentAllowlistsHaveServerModels = (modelIds: string[]): boolean => {
-  const normalizedModelRefs = modelIds
-    .map(modelId => modelId.trim())
-    .filter(Boolean)
-    .map(modelId => `${OpenClawProviderId.LobsteraiServer}/${modelId}`);
-  if (normalizedModelRefs.length === 0) return true;
-
   try {
     const configPath = getOpenClawEngineManager().getConfigPath();
     const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as {
       agents?: {
         defaults?: { models?: Record<string, unknown> };
-        list?: Array<{ id?: string; models?: Record<string, unknown> }>;
       };
     };
-    // F1(引擎重启修复)：同步侧把模型 allowlist 写在 `agents.defaults.models`（openclawConfigSync
-    // 从不写 `agents.list[].models`），因此只判 list 会结构性缺判后续的 `main` agent。先认 defaults。
-    const defaultsModels = parsed.agents?.defaults?.models;
-    if (defaultsModels && typeof defaultsModels === 'object' && !Array.isArray(defaultsModels)) {
-      if (normalizedModelRefs.every(modelRef => Object.prototype.hasOwnProperty.call(defaultsModels, modelRef))) {
-        return true;
-      }
-    }
-    const agents = parsed.agents?.list;
-    if (!Array.isArray(agents) || agents.length === 0) return false;
-
-    // F1(引擎重启修复)：跳过依赖 `agents.defaults.models` 的 `main` agent。
-    // 同步侧(openclawConfigSync.ts)从不给 main 写 `models` 字段，把 main 套进 `.every()`
-    // 会令该闸门结构性永远返回 false → 每次 getModels 都触发空闲即 kill 的整进程重启。
-    const allowlistedAgents = agents.filter(agent => agent && typeof agent === 'object' && agent.id !== 'main');
-    if (allowlistedAgents.length === 0) return true;
-
-    return allowlistedAgents.every((agent) => {
-      const models = agent.models;
-      if (!models || typeof models !== 'object' || Array.isArray(models)) return false;
-      return normalizedModelRefs.every(modelRef => Object.prototype.hasOwnProperty.call(models, modelRef));
-    });
+    return hasCompleteServerModelDefaults(parsed, modelIds);
   } catch (error) {
     console.debug('[Auth:getModels] OpenClaw agent allowlist inspection failed; scheduling model sync.', error);
     return false;
@@ -3385,6 +3358,7 @@ const clearDeferredRestart = () => {
 
 type SyncOpenClawConfigOptions = {
   reason: string;
+  canApply?: () => boolean;
   restartGatewayIfRunning?: boolean;
   expectedImpact?: OpenClawConfigImpact;
   expectedServerModelIds?: string[];
@@ -3700,6 +3674,10 @@ const _syncOpenClawConfigImpl = async (
     getMcpRuntime().clearResolvedServersCache();
   }
   const mcpResolveMs = Date.now() - mcpResolveStartedAt;
+
+  if (options.canApply && !options.canApply()) {
+    return { success: true, changed: false };
+  }
 
   const configSyncStartedAt = Date.now();
   const syncResult = getOpenClawConfigSync().sync(options.reason);
@@ -6882,6 +6860,30 @@ if (!gotTheLock) {
 
   let authAccountGeneration = 0;
 
+  const serverModelSyncRecovery = new ServerModelSyncRecovery({
+    getScope: () => getAuthTokens()
+      ? `${authAccountGeneration}:${getCurrentOwnerAccountKey()}`
+      : null,
+    isBlocked: () => isHardRestartInFlight()
+      || getOpenClawEngineManager().getStatus().phase === OpenClawEnginePhase.Starting
+      || getOpenClawEngineManager().getStatus().phase === OpenClawEnginePhase.Installing,
+    needsSync: request => request.force
+      || !openClawConfigHasServerModels(request.modelIds)
+      || !openClawAgentAllowlistsHaveServerModels(request.modelIds),
+    sync: async (request, isCurrent) => {
+      const result = await syncOpenClawConfig({
+        reason: 'server-models-restored',
+        expectedServerModelIds: request.modelIds,
+        canApply: isCurrent,
+      });
+      if (!result.success) throw new Error(result.error || 'Server model config sync failed.');
+    },
+    onError: error => console.error('[Auth:getModels] model config recovery failed:', error),
+  });
+  const notifyServerModelSyncReady = () => serverModelSyncRecovery.notifyReady();
+  getOpenClawEngineManager().on('status', notifyServerModelSyncReady);
+  const unsubscribeModelSyncRestart = onHardRestartSettled(notifyServerModelSyncReady);
+
   const getCurrentMediaAccountScope = (): MediaAccountScope | null => {
     if (!getAuthTokens()) return null;
     // 与账号归属键同源（2026-09-27）。原先这里只从 auth_user 里取字符串型 yid/userId，
@@ -9238,6 +9240,7 @@ if (!gotTheLock) {
   }): void => {
     const previousQuotaGateState = getAuthQuotaGateState();
     authAccountGeneration += 1;
+    serverModelSyncRecovery.cancel();
     clearAuthTokens();
     clearAuthUser();
     clearServerModelMetadata();
@@ -9895,6 +9898,11 @@ if (!gotTheLock) {
         !lastSyncedServerModelSnapshot
         || JSON.stringify([...serverModelIds].sort())
           !== JSON.stringify(lastSyncedServerModelSnapshot.serverModelIds);
+      const serverModelConfigNeedsSync = shouldSyncServerModelConfig({
+        metadataChanged: serverModelsChanged,
+        modelsMissingFromConfig: serverModelsMissingFromConfig,
+        forceConfigSync: serverModelsActuallyChanged || agentAllowlistsMissingServerModels,
+      });
       // Diagnostic: surface exactly WHICH gate decided to restart the gateway on
       // every getModels round, so the sporadic "engine reload" can be pinned to a
       // root cause instead of guessed. Read-only — never alters the decision.
@@ -9906,57 +9914,16 @@ if (!gotTheLock) {
         agentAllowlistsMissing: agentAllowlistsMissingServerModels,
         gatewayStale: gatewayConfigIsStale,
         hasLastSyncSnapshot: !!lastSyncedServerModelSnapshot,
-        triggersRestart: serverModelsActuallyChanged,
+        triggersConfigSync: serverModelConfigNeedsSync,
       });
       // Re-sync so the gateway picks up the correct model allowlist and metadata.
       // If the gateway already loaded an older config, reuse the existing deferred
       // restart protection so active turns are not interrupted.
-      // F2：只有当服务端模型**真变了**（对比上次成功生效的快照）才触发整进程重启；
-      // config 层面 allowlist/stale 的"未就绪"信号不再单独触发 kill，让它们自然兜底
-      // 到下一次真变更或不存在任何多余重启。
-      if (serverModelsActuallyChanged) {
-        // 刀4：硬重启在途（上一趟 SIGTERM→F4 验证未落地，快照未重锚）或引擎
-        // 正在 starting 时，跳过本轮调度。在途那趟完成后快照已重锚，下一轮
-        // getModels 比对相等自然 no-op；此时再排一趟只会得到第二次整进程 kill。
-        const gatewayPhase = getOpenClawEngineManager().getStatus().phase;
-        if (isHardRestartInFlight() || gatewayPhase === 'starting') {
-          recordStormSkipDecision('getModels', {
-            serverModelCount: serverModelIds.length,
-            gatewayPhase,
-          });
-          console.log(
-            `[Auth:getModels] hard restart in flight (phase=${gatewayPhase}); skipping this model-sync round, next round re-checks against re-anchored snapshot`,
-          );
-        } else {
-          console.log(
-            `[Auth:getModels] scheduling OpenClaw config sync for ${serverModelIds.length} server model(s); metadataChanged=${serverModelsChanged} missingFromConfig=${serverModelsMissingFromConfig} agentAllowlistsMissing=${agentAllowlistsMissingServerModels} gatewayConfigStale=${gatewayConfigIsStale}`,
-          );
-          // 抄网易：模型同步 fire-and-forget，不 await 网关重启，getModels IPC 立即返回，
-          // 登录/UI 不再被引擎重启阻塞。F2-F6 闸门保留（只在真变更时重启，杜绝冷启动死循环）。
-          // 注意这里**不再**传 restartGatewayIfRunning/expectedImpact: Restart：模型清单
-          // 变更本来就不要求整进程重启（restartImpact 只对 mcp 键升级为 Restart，
-          // models/agents 走热载 —— 见 openclawConfigImpact 与
-          // specs/bugfixes/openclaw-config-hot-reload-delivery/）。显式要求 Restart 会把
-          // 本该热载的清单变更升级成 kill+respawn：2026-09-22 实测 latch 13:45:01.120
-          // → 新进程 spawn 13:45:01.29，这期间用户在对话里"能打字、发不出去"（5~20s）。
-          // 现在交给热投递：写文件 + config.set RPC 正向 ack（秒级生效）；RPC 不可用时
-          // deliverOpenClawConfigToGateway 会自行降级到 workload 感知的延迟重启（等空闲），
-          // 不打断正在跑的轮次。expectedServerModelIds 照旧传，用于快照重锚。
-          void syncOpenClawConfig({
-            reason: serverModelsChanged
-              ? 'server-models-updated'
-              : agentAllowlistsMissingServerModels
-                ? 'server-models-agent-allowlists-restored'
-              : gatewayConfigIsStale
-                ? 'server-models-config-newer-than-gateway'
-                : 'server-models-restored',
-            expectedServerModelIds: serverModelIds,
-          }).then((syncResult) => {
-            if (!syncResult.success) {
-              console.warn('[Auth:getModels] background sync failed to sync OpenClaw config after loading server models:', syncResult.error);
-            }
-          });
-        }
+      if (serverModelConfigNeedsSync) {
+        serverModelSyncRecovery.request({
+          modelIds: serverModelIds,
+          force: serverModelsChanged || serverModelsActuallyChanged,
+        });
       } else {
         console.debug('[Auth:getModels] server model metadata unchanged (against last-applied snapshot), skipping config sync');
       }
@@ -18366,6 +18333,9 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
   ): Promise<void> => {
     const cleanupStartedAt = Date.now();
     console.log(`[Main] App cleanup started for ${reason}`);
+    serverModelSyncRecovery.dispose();
+    getOpenClawEngineManager().removeListener('status', notifyServerModelSyncReady);
+    unsubscribeModelSyncRestart();
     currentAppCleanupStep = 'sync-teardown';
     skillManager?.stopWatching();
     stopMediaPollTimer();

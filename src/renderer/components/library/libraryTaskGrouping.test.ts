@@ -5,12 +5,14 @@ import {
   LibraryAvailability,
   LibraryCategory,
   LibraryItemKind,
+  LibraryLocalFilesSessionId,
   LibraryOrigin,
   LibraryViewMode,
 } from '../../../shared/library/constants';
 import type { LocalArtifactItem } from '../../../shared/library/types';
+import { formatLibraryDateGroupTitle, getLibraryDateGroupKey } from './libraryDateGrouping';
 import { captureLibraryScrollAnchor,clampLibraryScrollTop } from './libraryScrollAnchor';
-import { groupLibraryItemsByTask } from './libraryTaskGrouping';
+import { groupLibraryItemsByTask, LIBRARY_LOCAL_FILES_DATE_KEY } from './libraryTaskGrouping';
 import { createVirtualRows, getLibraryItemRowIndices } from './LibraryVirtualizedGroups';
 
 const item = (id: string, sessionId: string, updatedAt: number, sortTime = 1): LocalArtifactItem => ({
@@ -30,30 +32,58 @@ const item = (id: string, sessionId: string, updatedAt: number, sortTime = 1): L
   relatedSessionCount: 1,
 });
 
-describe('task-first library presentation', () => {
-  test('uses task activity dates and keeps files from different dates in one task', () => {
-    const today = new Date(2026, 8, 7, 12).getTime();
-    const yesterday = new Date(2026, 8, 6, 12).getTime();
+describe('file-date library presentation', () => {
+  test('keeps October 8 and 13 files out of today even when their task was updated today', () => {
+    const today = new Date(2026, 9, 15, 15, 34).getTime();
+    const october13 = new Date(2026, 9, 13, 14, 58).getTime();
+    const october8 = new Date(2026, 9, 8, 20, 50).getTime();
     const result = groupLibraryItemsByTask([
-      item('old-task-new-file', 'old-task', yesterday, today),
-      item('new-task-old-file', 'new-task', today, 1),
-      item('new-task-new-file', 'new-task', today, yesterday),
+      item('report-8', 'reports', today, october8),
+      item('report-13', 'reports', today, october13),
+      item('today-file', 'another-task', october8, today),
     ]);
-    expect(result.map(date => date.dateKey)).toEqual(['2026-09-07', '2026-09-06']);
+    expect(result.map(date => date.dateKey)).toEqual(['2026-10-15', '2026-10-13', '2026-10-08']);
     expect(result[0].sessionBuckets).toHaveLength(1);
     expect(result[0].sessionBuckets[0].representativeTime).toBe(today);
     expect(result[0].sessionBuckets[0].items.map(value => value.itemId))
-      .toEqual(['new-task-new-file', 'new-task-old-file']);
+      .toEqual(['today-file']);
+    expect(result.map(date => formatLibraryDateGroupTitle(date.representativeTime, {
+      locale: 'zh-CN', todayLabel: '今天', yesterdayLabel: '昨天', now: today,
+    }))).toEqual(['今天', '10月13日', '10月8日']);
+    for (const date of result) {
+      for (const task of date.sessionBuckets) {
+        expect(task.items.every(file => getLibraryDateGroupKey(file.sortTime) === date.dateKey)).toBe(true);
+      }
+    }
   });
 
-  test('merges a task across page boundaries and uses task ID before file time', () => {
+  test('merges a task within the same date across pages and orders tasks by newest file', () => {
     const result = groupLibraryItemsByTask([
       item('a-new', 'a', 1.5, 999),
       item('z-old', 'z', 1.5, 0),
       item('a-old', 'a', 1.5, 2),
     ]);
-    expect(result[0].sessionBuckets.map(task => task.sessionKey)).toEqual(['z', 'a']);
-    expect(result[0].sessionBuckets[1].items.map(value => value.itemId)).toEqual(['a-new', 'a-old']);
+    expect(result[0].sessionBuckets.map(task => task.sessionKey)).toEqual(['a', 'z']);
+    expect(result[0].sessionBuckets[0].items.map(value => value.itemId)).toEqual(['a-new', 'a-old']);
+  });
+
+  test('keeps unassigned local files in their own final bucket', () => {
+    const result = groupLibraryItemsByTask([
+      item('imported', LibraryLocalFilesSessionId, 0, new Date(2026, 9, 15).getTime()),
+      item('report', 'reports', Date.now(), new Date(2026, 9, 8).getTime()),
+    ]);
+    expect(result.map(date => date.dateKey)).toEqual(['2026-10-08', LIBRARY_LOCAL_FILES_DATE_KEY]);
+  });
+
+  test('splits a task at local midnight without changing the input snapshot', () => {
+    const items = [
+      item('before-midnight', 'task', 1, new Date(2026, 9, 13, 23, 59).getTime()),
+      item('after-midnight', 'task', 1, new Date(2026, 9, 14, 0, 1).getTime()),
+    ];
+    const result = groupLibraryItemsByTask(items);
+    expect(result.map(date => date.dateKey)).toEqual(['2026-10-14', '2026-10-13']);
+    expect(result.map(date => date.sessionBuckets[0].sessionKey)).toEqual(['task', 'task']);
+    expect(items.map(file => file.itemId)).toEqual(['before-midnight', 'after-midnight']);
   });
 
   test.each([LibraryViewMode.List, LibraryViewMode.Grid])('locates unmounted %s items using virtual row indices', viewMode => {

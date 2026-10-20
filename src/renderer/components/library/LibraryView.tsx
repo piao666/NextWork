@@ -97,7 +97,6 @@ import {
 import LibraryCategoryDropdown from './LibraryCategoryDropdown';
 import {
   formatLibraryDateGroupTitle,
-  getLibraryDateGroupKey,
 } from './libraryDateGrouping';
 import {
   getLibraryCardActionIds,
@@ -152,6 +151,7 @@ import {
   validateLibraryLocalAppend,
   validateLibraryLocalPage,
 } from './libraryWindowRefresh';
+import { useLibraryCalendarDay } from './useLibraryCalendarDay';
 import { useLibraryLoadingFeedback } from './useLibraryLoadingFeedback';
 import { useLibraryScrollAnchor } from './useLibraryScrollAnchor';
 import { useLibraryTaskGrid } from './useLibraryTaskGrid';
@@ -1255,65 +1255,30 @@ const LibraryViewContent: React.FC<LibraryViewProps> = ({
     return () => { active = false; };
   }, [activeItem?.itemId, activeItem?.itemKind, localPreviewSnapshot]);
 
+  const calendarDay = useLibraryCalendarDay();
   const dateGroups = useMemo<LibraryDateGroup[]>(() => {
-    const now = Date.now();
+    const now = new Date(`${calendarDay}T00:00:00`).getTime();
     const locale = i18nService.getLanguage() === 'zh' ? 'zh-CN' : 'en-US';
-    if (wantsLocalGrid) {
-      const dates = new Map<string, LibraryDateGroup>();
-      for (const group of taskGrid.groups) {
-        const sessionId = group.session.sessionId;
-        const isLocalFiles = sessionId === LibraryLocalFilesSessionId;
-        const dateKey = isLocalFiles
-          ? LIBRARY_LOCAL_FILES_DATE_KEY
-          : getLibraryDateGroupKey(group.session.updatedAt);
-        let date = dates.get(dateKey);
-        if (!date) {
-          date = {
-            key: dateKey,
-            title: isLocalFiles
-              ? i18nService.t('libraryLocalFilesGroup')
-              : formatLibraryDateGroupTitle(group.session.updatedAt, {
-                locale,
-                todayLabel: i18nService.t('libraryTime_today'),
-                yesterdayLabel: i18nService.t('libraryTime_yesterday'),
-                now,
-              }),
-            sessionGroups: [],
-          };
-          dates.set(dateKey, date);
-        }
-        date.sessionGroups.push({
-          key: sessionId,
-          // 哨兵组没有可跳转的会话：带上 session 会让标题变成按钮，点击去打开一个
-          // 并不存在的 cowork 会话（onOpenSession 直接 loadSession）。
-          ...(isLocalFiles ? {} : { session: group.session }),
-          // 哨兵组的「本地文件」标题由日期层给出，会话层不再重复一遍。
-          title: isLocalFiles ? '' : group.session.title,
-          sortTime: isLocalFiles
-            ? getLocalFilesGroupSortTime(group.items)
-            : group.session.updatedAt,
-          items: group.items,
-          disclosure: {
-            expanded: group.expanded,
-            matchedFileCount: group.matchedFileCount,
-            loading: group.loading,
-            disabled: !group.canLoadMoreItems,
-            error: group.error ? i18nService.t('libraryGridTaskLoadFailed') : undefined,
-            onExpand: () => { pauseAppend(); void expandTask(sessionId); },
-            onLoadMore: () => { pauseAppend(); void loadMoreTaskItems(sessionId); },
-            onCollapse: () => { pauseAppend(); collapseTask(sessionId); },
-            onRetry: () => { pauseAppend(); void loadMoreTaskItems(sessionId); },
-          },
-        });
+    const gridGroups = new Map(taskGrid.groups.map(group => [group.session.sessionId, group]));
+    const buckets = groupLibraryItemsByTask(wantsLocalGrid
+      ? taskGrid.groups.flatMap(group => group.items)
+      : localData.list);
+    const disclosureDates = new Map<string, string>();
+    for (const bucket of buckets) {
+      for (const sessionBucket of bucket.sessionBuckets) {
+        disclosureDates.set(sessionBucket.sessionKey, bucket.dateKey);
       }
-      return [...dates.values()];
     }
-    return groupLibraryItemsByTask(localData.list).map(dateBucket => {
+    return buckets.map(dateBucket => {
       const isLocalFilesDate = dateBucket.dateKey === LIBRARY_LOCAL_FILES_DATE_KEY;
       const sessionGroups = dateBucket.sessionBuckets.map(sessionBucket => {
         const firstItem = sessionBucket.items[0];
         const session = firstItem.latestSession;
         const isLocalFiles = session.sessionId === LibraryLocalFilesSessionId;
+        const sessionId = session.sessionId;
+        const group = wantsLocalGrid && disclosureDates.get(sessionId) === dateBucket.dateKey
+          ? gridGroups.get(sessionId)
+          : undefined;
         return {
           key: `${dateBucket.dateKey}:${sessionBucket.sessionKey}`,
           title: isLocalFiles ? '' : session.title,
@@ -1322,6 +1287,20 @@ const LibraryViewContent: React.FC<LibraryViewProps> = ({
             : sessionBucket.representativeTime,
           ...(isLocalFiles ? {} : { session }),
           items: sessionBucket.items,
+          ...(group ? {
+            disclosure: {
+              expanded: group.expanded,
+              matchedFileCount: group.matchedFileCount,
+              loadedFileCount: group.items.length,
+              loading: group.loading,
+              disabled: !group.canLoadMoreItems,
+              error: group.error ? i18nService.t('libraryGridTaskLoadFailed') : undefined,
+              onExpand: () => { pauseAppend(); void expandTask(sessionId); },
+              onLoadMore: () => { pauseAppend(); void loadMoreTaskItems(sessionId); },
+              onCollapse: () => { pauseAppend(); collapseTask(sessionId); },
+              onRetry: () => { pauseAppend(); void loadMoreTaskItems(sessionId); },
+            },
+          } : {}),
         };
       });
       return {
@@ -1337,7 +1316,7 @@ const LibraryViewContent: React.FC<LibraryViewProps> = ({
         sessionGroups,
       };
     });
-  }, [localData.list, taskGrid.groups, expandTask, loadMoreTaskItems, collapseTask, pauseAppend, wantsLocalGrid]);
+  }, [calendarDay, localData.list, taskGrid.groups, expandTask, loadMoreTaskItems, collapseTask, pauseAppend, wantsLocalGrid]);
 
   gridAnchorSessionIdsRef.current = new Map(taskGrid.groups.flatMap(group => [
     [getLibrarySessionAnchorKey(group.session.sessionId), group.session.sessionId],

@@ -17,6 +17,12 @@ import { recordGatewayConnectionEvent } from './agentEngine/gatewayConnectionDia
 let hardRestartInFlight = false;
 let hardRestartReason: string | null = null;
 let hardRestartStartedAt = 0;
+const restartSettledListeners = new Set<() => void>();
+
+export function onHardRestartSettled(listener: () => void): () => void {
+  restartSettledListeners.add(listener);
+  return () => { restartSettledListeners.delete(listener); };
+}
 
 export const isHardRestartInFlight = (): boolean => hardRestartInFlight;
 
@@ -64,6 +70,13 @@ export async function withHardRestartGate<T>(
       reason,
       heldMs,
     });
+    for (const listener of restartSettledListeners) {
+      try {
+        listener();
+      } catch (error) {
+        console.error('[ConfigSyncGate] restart completion listener failed:', error);
+      }
+    }
   }
 }
 
