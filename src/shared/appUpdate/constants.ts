@@ -170,6 +170,23 @@ export const APP_UPDATE_INSTALL_FAILED_ERROR = 'update-install-failed';
 /** Stable marker returned when install is requested in a non-Ready state. */
 export const APP_UPDATE_INSTALL_NOT_READY_ERROR = 'update-install-not-ready';
 
+/**
+ * Marker followed by ": <url>" when the update API offers a Windows installer
+ * that does not belong to this build's release channel — e.g. a production
+ * build being handed `nextwork-test/NextWork-Test-Setup-*.exe`. The URL is
+ * preserved verbatim (path/identifier, not localized).
+ */
+export const APP_UPDATE_URL_CHANNEL_MISMATCH_ERROR = 'update-url-channel-mismatch';
+
+/**
+ * Marker returned when an install was launched, the app restarted, and the
+ * running version STILL had not changed — so the installer never took effect
+ * for this product (silently declined, or it installed another channel's
+ * build). Emitted once the retry budget is spent so the flow stops and says so,
+ * instead of restoring a Ready state that re-prompts the user forever.
+ */
+export const APP_UPDATE_INSTALL_NO_EFFECT_ERROR = 'update-install-no-effect';
+
 /** Stable marker used as the generic update-check failure fallback. */
 export const APP_UPDATE_CHECK_FAILED_ERROR = 'update-check-failed';
 
@@ -241,6 +258,15 @@ export interface AppUpdateActiveWorkloads {
 
 export const APP_UPDATE_POLL_INTERVAL_MS = 2 * 60 * 60 * 1000;
 export const APP_UPDATE_HEARTBEAT_INTERVAL_MS = 30 * 60 * 1000;
+
+/**
+ * How many launched installs may leave the running version unchanged before the
+ * cached update is declared ineffective and discarded. One retry covers the
+ * benign cases (the user dismissed UAC, the installer was killed mid-flight);
+ * anything beyond that means the installer is not doing anything for this
+ * product and re-offering it only traps the user in a loop.
+ */
+export const APP_UPDATE_INSTALL_ATTEMPT_LIMIT = 2;
 
 /**
  * True when the update URL points at a download landing page that the user

@@ -5,6 +5,8 @@ import path from 'path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import {
+  APP_UPDATE_INSTALL_ATTEMPT_LIMIT,
+  APP_UPDATE_INSTALL_NO_EFFECT_ERROR,
   APP_UPDATE_INSTALL_NOT_FOUND_ERROR,
   APP_UPDATE_INSTALL_NOT_READY_ERROR,
   APP_UPDATE_URL_UNTRUSTED_ERROR,
@@ -58,6 +60,8 @@ vi.mock('./keyfromAttribution', () => ({
 import { APP_UPDATE_READY_FILE_KEY_PREFIX, AppUpdateCoordinator } from './appUpdateCoordinator';
 
 const READY_VERSION = '2.0.0';
+/** 与 beforeEach 里 `mocks.getVersion` 的返回值保持一致。 */
+const CURRENT_APP_VERSION = '1.0.0';
 
 function createStoreStub(): SqliteStore {
   const map = new Map<string, unknown>();
@@ -90,6 +94,8 @@ function seedReadyFileWithUrl(
   updatesDir: string,
   source: AppUpdateSource,
   url: string,
+  // 默认模拟「本版本运行期间下载的包」（restore 会放行的那一类）。
+  downloadedFromVersion: string = CURRENT_APP_VERSION,
 ): string {
   fs.mkdirSync(updatesDir, { recursive: true });
   const extension = process.platform === 'darwin' ? '.dmg' : '.exe';
@@ -101,6 +107,7 @@ function seedReadyFileWithUrl(
     version: READY_VERSION,
     filePath,
     fileHash,
+    downloadedFromVersion,
     info: {
       latestVersion: READY_VERSION,
       date: '2026-06-10',
@@ -135,7 +142,7 @@ describe('AppUpdateCoordinator', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lobsterai-update-test-'));
     updatesDir = path.join(tmpDir, 'updates');
     mocks.getPath.mockReturnValue(tmpDir);
-    mocks.getVersion.mockReturnValue('1.0.0');
+    mocks.getVersion.mockReturnValue(CURRENT_APP_VERSION);
     mocks.cancelActiveDownload.mockReturnValue(false);
     delete process.env.NEXTWORK_UPDATE_CURRENT_VERSION;
     delete process.env.LOBSTERAI_UPDATE_CURRENT_VERSION;
@@ -716,6 +723,160 @@ describe('AppUpdateCoordinator', () => {
     expect(state.status).toBe(AppUpdateStatus.Idle);
     expect(state.readyFilePath).toBeNull();
     expect(store.get(readyFileStoreKey(AppUpdateSource.Auto))).toBeUndefined();
+  });
+
+  // 2026-10-20 线上案例：测试机在 1.0.3 上下载了 1.0.4 的包，随后卸载、装回 1.0.1。
+  // userData 不随卸载清理，于是这条「1.0.4 > 1.0.1」的记录活了下来，侧边栏摆出
+  // 「更新已就绪 v1.0.4」和一颗绿色「重启完成更新」——而服务端按灰度给这个账号的
+  // 是 1.0.3。判据：下载当时跑的是哪个版本。
+  test('discards a ready file that a different install cycle downloaded', async () => {
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    const store = createStoreStub();
+    const filePath = seedReadyFileWithUrl(
+      store,
+      updatesDir,
+      AppUpdateSource.Auto,
+      `https://updates.example.com/nextwork-${READY_VERSION}.exe`,
+      // 上一个安装周期（0.9.0）下载的包。
+      '0.9.0',
+    );
+
+    const coordinator = new AppUpdateCoordinator(store);
+
+    expect(coordinator.getState().status).toBe(AppUpdateStatus.Idle);
+    expect(coordinator.getState().info).toBeNull();
+    expect(store.get(readyFileStoreKey(AppUpdateSource.Auto))).toBeUndefined();
+    // 安装包也一并删掉，不给它任何被捡回来的机会。
+    await vi.waitFor(() => expect(fs.existsSync(filePath)).toBe(false));
+  });
+
+  test('restores a ready file downloaded by the version that is now running', () => {
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    const store = createStoreStub();
+    const filePath = seedReadyFile(store, updatesDir, AppUpdateSource.Auto);
+
+    const state = new AppUpdateCoordinator(store).getState();
+
+    expect(state.status).toBe(AppUpdateStatus.Ready);
+    expect(state.info?.latestVersion).toBe(READY_VERSION);
+    expect(state.readyFilePath).toBe(filePath);
+  });
+
+  test('records the running version alongside a freshly downloaded installer', async () => {
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    const store = createStoreStub();
+    const filePath = path.join(updatesDir, `nextwork-update-${AppUpdateSource.Auto}-1.exe`);
+
+    // 下载发生在 checkNow 内部：它先 prune 掉缓存目录里的旧安装包，所以文件必须由
+    // 这个 mock 在「下载完成」的那一刻创建，不能提前摆好。
+    mocks.downloadUpdate.mockImplementation(async () => {
+      fs.mkdirSync(updatesDir, { recursive: true });
+      fs.writeFileSync(filePath, 'installer-bytes');
+      return {
+        filePath,
+        windowsInstallerUrlPolicyReceipt: {
+          policyVersion: WINDOWS_INSTALLER_URL_POLICY_VERSION,
+          inputOrigin: 'https://updates.example.com',
+          finalOrigin: 'https://updates.example.com',
+        },
+      };
+    });
+    mocks.fetch.mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        code: 0,
+        data: {
+          value: {
+            version: READY_VERSION,
+            date: '2026-06-10',
+            changeLog: {
+              ch: { title: '', content: [] },
+              en: { title: '', content: [] },
+            },
+            windowsX64: { url: `https://updates.example.com/nextwork-${READY_VERSION}.exe` },
+          },
+        },
+      }),
+    });
+
+    const coordinator = new AppUpdateCoordinator(store);
+    const result = await coordinator.checkNow();
+
+    expect(result.state.status).toBe(AppUpdateStatus.Ready);
+    const stored = store.get(readyFileStoreKey(AppUpdateSource.Auto)) as {
+      downloadedFromVersion?: string;
+    };
+    expect(stored.downloadedFromVersion).toBe(CURRENT_APP_VERSION);
+  });
+
+  test('gives one retry when an attempted install left the version unchanged', () => {
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    const store = createStoreStub();
+    const filePath = seedReadyFile(store, updatesDir, AppUpdateSource.Auto);
+    const stored = store.get<Record<string, unknown>>(readyFileStoreKey(AppUpdateSource.Auto));
+    if (!stored) {
+      throw new Error('test fixture was not persisted');
+    }
+    // 上一次确实拉起过安装器、应用也重启了，但版本一步没动。
+    store.set(readyFileStoreKey(AppUpdateSource.Auto), {
+      ...stored,
+      installAttempted: true,
+      installAttemptCount: 1,
+    });
+
+    const coordinator = new AppUpdateCoordinator(store);
+
+    // 还没到上限：退回 Ready 让它再试一次，记录和安装包都必须留着。
+    expect(coordinator.getState().status).toBe(AppUpdateStatus.Ready);
+    expect(store.get(readyFileStoreKey(AppUpdateSource.Auto))).toBeDefined();
+    expect(fs.existsSync(filePath)).toBe(true);
+  });
+
+  test('declares a cached update ineffective once install attempts hit the limit', async () => {
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    const store = createStoreStub();
+    const filePath = seedReadyFile(store, updatesDir, AppUpdateSource.Auto);
+    const stored = store.get<Record<string, unknown>>(readyFileStoreKey(AppUpdateSource.Auto));
+    if (!stored) {
+      throw new Error('test fixture was not persisted');
+    }
+    // 装过 APP_UPDATE_INSTALL_ATTEMPT_LIMIT 次，本产品版本号一步没动
+    //（2026-10-20 线上：生产包被本地 testMode 残留拽去下载并拉起别的产品的安装器）。
+    store.set(readyFileStoreKey(AppUpdateSource.Auto), {
+      ...stored,
+      installAttempted: true,
+      installAttemptCount: APP_UPDATE_INSTALL_ATTEMPT_LIMIT,
+    });
+
+    const coordinator = new AppUpdateCoordinator(store);
+
+    // 装不进去的包必须清掉并报错。否则每次启动都退回 Ready、UI 一直摆
+    //「上次更新未完成，请重新安装」，用户点一辈子也升不上去。
+    expect(coordinator.getState().status).toBe(AppUpdateStatus.Error);
+    expect(coordinator.getState().errorMessage).toBe(APP_UPDATE_INSTALL_NO_EFFECT_ERROR);
+    expect(store.get(readyFileStoreKey(AppUpdateSource.Auto))).toBeUndefined();
+    await vi.waitFor(() => {
+      expect(fs.existsSync(filePath)).toBe(false);
+    });
+  });
+
+  test('refunds the attempt counter when the installer never launched', async () => {
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    const store = createStoreStub();
+    seedReadyFile(store, updatesDir, AppUpdateSource.Auto);
+    const coordinator = new AppUpdateCoordinator(store);
+    // UAC 被拒、被安全软件拦：应用压根没退出，这次不该算「装过」。
+    mocks.installUpdate.mockRejectedValue(new Error('UAC denied'));
+
+    const result = await coordinator.installReadyUpdate();
+
+    expect(result.success).toBe(false);
+    // 否则白白吃掉一次重试预算，两次 UAC 被拒就会把一个好包判死。
+    const stored = store.get<Record<string, unknown>>(
+      readyFileStoreKey(AppUpdateSource.Auto),
+    );
+    expect(stored?.installAttempted).toBe(false);
+    expect(stored?.installAttemptCount).toBe(0);
   });
 
   test('prefers NEXTWORK_UPDATE_CURRENT_VERSION for update test version overrides', async () => {

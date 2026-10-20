@@ -40,6 +40,7 @@ import { APP_PROFILE, APP_USER_MODEL_ID } from '../appConstants';
 import { quitAppWithoutConfirmation } from './appQuitConfirmation';
 import {
   AppUpdateUrlUntrustedError,
+  assertOwnedWindowsInstallerChannel,
   assertTrustedWindowsInstallerUrl,
   WINDOWS_INSTALLER_URL_POLICY_VERSION,
   type WindowsInstallerUrlPolicyReceipt,
@@ -508,6 +509,16 @@ export async function downloadUpdate(
         ? error.reason
         : 'unknown';
       console.error(`[AppUpdate] Rejected unsafe Windows installer URL, reason=${reason}`);
+      throw error;
+    }
+    // 第二道闸与 coordinator 的 getPlatformDownloadUrl 对齐：下载入口不止一个，
+    // 只堵主路径会漏。渠道错了就在这里停下，别浪费一次 550MB 的下载。
+    try {
+      assertOwnedWindowsInstallerChannel(url, APP_PROFILE);
+    } catch (error) {
+      console.error(
+        `[AppUpdate] Rejected Windows installer from another channel: ${formatDownloadUrlForLog(url)}, appProfile=${APP_PROFILE}`,
+      );
       throw error;
     }
   }

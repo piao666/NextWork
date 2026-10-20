@@ -10,7 +10,9 @@ import {
   APP_UPDATE_DOWNLOAD_CANCELLED_ERROR,
   APP_UPDATE_DOWNLOAD_FAILED_ERROR,
   APP_UPDATE_FILE_INVALID_ERROR,
+  APP_UPDATE_INSTALL_ATTEMPT_LIMIT,
   APP_UPDATE_INSTALL_FAILED_ERROR,
+  APP_UPDATE_INSTALL_NO_EFFECT_ERROR,
   APP_UPDATE_INSTALL_NOT_READY_ERROR,
   APP_UPDATE_URL_UNTRUSTED_ERROR,
   type AppUpdateCheckResult,
@@ -22,6 +24,7 @@ import {
   AppUpdateStatus,
   isManualDownloadUrl,
 } from '../../shared/appUpdate/constants';
+import { APP_PROFILE } from '../appConstants';
 import type { SqliteStore } from '../sqliteStore';
 import {
   cancelActiveDownload,
@@ -31,7 +34,9 @@ import {
 } from './appUpdateInstaller';
 import {
   AppUpdateUrlUntrustedError,
+  assertOwnedWindowsInstallerChannel,
   assertTrustedWindowsInstallerUrl,
+  isForeignChannelWindowsInstallerUrl,
   isSecureWindowsInstallerOrigin,
   validateWindowsInstallerUrl,
   WINDOWS_INSTALLER_URL_POLICY_VERSION,
@@ -113,6 +118,35 @@ type StoredReadyFile = {
   windowsInstallerUrlPolicyReceipt?: WindowsInstallerUrlPolicyReceipt;
   /** Set when the user launched an install; lets the next startup detect an install that never completed. */
   installAttempted?: boolean;
+  /**
+   * 真正拉起过安装器的次数（与 installAttempted 在同一处 +1）。
+   *
+   * 2026-10-20 线上案例：生产包（0.3.3）被本地 testMode 残留拽到测试更新源，每轮都
+   * 下载 NextWork-Test 包、拉起测试安装器——装的是另一个产品，本产品版本号从来没变
+   * 过。旧逻辑只认「版本没到位 ⇒ 保留 Ready」，于是每次启动都恢复成「上次更新未完成，
+   * 请重新安装」，用户点一辈子也升不上去。
+   *
+   * 计数到 APP_UPDATE_INSTALL_ATTEMPT_LIMIT 即判定这次更新无效：清掉记录与缓存包，
+   * 报 APP_UPDATE_INSTALL_NO_EFFECT_ERROR，让循环停下来。安装器压根没启动成功
+   * （UAC 被拒等）不算一次尝试，那条路会把这个计数回退掉。
+   */
+  installAttemptCount?: number;
+  /**
+   * 下载这个安装包时正在运行的应用版本。
+   *
+   * 2026-10-20 线上案例：测试机在 1.0.3 上下载了 1.0.4 的包（记录由此写下），
+   * 随后卸载、装回 1.0.1。userData 不随卸载清理，于是启动时那条「1.0.4 > 1.0.1」
+   * 的记录被 restoreStoredReadyState 当成「有待装更新」恢复成 Ready，侧边栏摆出
+   * 「更新已就绪 v1.0.4」+ 那颗绿色「重启完成更新」——而服务端按灰度给这个账号的
+   * 是 1.0.3（所以「关于-检查更新」显示的是对的，它走了服务端核对）。
+   *
+   * 「比当前版本新」只在**同一个安装周期内**才等于「有可用更新」。这份记录跨过了
+   * 一次卸载/覆盖安装，它就只是上一个版本的垃圾。用下载当时的版本号把这两个
+   * 情形分开：相等 = 本版本运行期间下载的，可信；不等 = 跨安装周期残留，丢弃。
+   *
+   * 老记录没有这个字段：一律按不可信处理（重新下载一次，只会多一次下载）。
+   */
+  downloadedFromVersion?: string;
 };
 
 type ReadyWindowsInstallerTrust = {
@@ -459,6 +493,7 @@ export class AppUpdateCoordinator {
     // but the installer never completes, the next startup restores a Ready
     // state with installIncomplete set so the UI can re-prompt the user.
     if (readyInfo && readyFileHash) {
+      const previousReadyFile = this.getStoredReadyFile(this.state.source);
       this.setStoredReadyFile({
         version: readyInfo.latestVersion,
         filePath,
@@ -468,6 +503,14 @@ export class AppUpdateCoordinator {
         info: readyInfo,
         windowsInstallerUrlPolicyReceipt: readyReceipt,
         installAttempted: true,
+        // 含本次已经试过几次。下次启动若版本仍未变，restore 靠它决定是再给一次
+        // 机会，还是判定这次更新根本装不进去（装错产品/被静默拒绝）。
+        installAttemptCount: (previousReadyFile?.installAttemptCount ?? 0) + 1,
+        // 这条记录是重写而不是新下载：下载时写下的「下载自哪个版本」必须原样带走，
+        // 否则下一次 restore 会因为字段缺失而把一份仍然合法的安装包当残留丢掉。
+        downloadedFromVersion:
+          previousReadyFile?.downloadedFromVersion
+          ?? this.resolveCurrentVersion(),
       });
     }
 
@@ -492,6 +535,17 @@ export class AppUpdateCoordinator {
           ...this.getStoredReadyFileFingerprint(this.state.source),
         }));
       if (fileIntact) {
+        // 安装器没启动起来（UAC 被拒、被安全带拦、文件被占用等），应用根本没退出，
+        // 所以刚才写下的那次「已尝试安装」必须回退：否则下次启动会把它算成「装过但
+        // 版本没变」，白白吃掉一次重试预算（APP_UPDATE_INSTALL_ATTEMPT_LIMIT）。
+        const storedReadyFile = this.getStoredReadyFile(this.state.source);
+        if (storedReadyFile?.installAttempted === true) {
+          this.setStoredReadyFile({
+            ...storedReadyFile,
+            installAttempted: false,
+            installAttemptCount: Math.max(0, (storedReadyFile.installAttemptCount ?? 1) - 1),
+          });
+        }
         const state = this.setState({
           ...this.state,
           status: AppUpdateStatus.Ready,
@@ -607,6 +661,9 @@ export class AppUpdateCoordinator {
         info,
         windowsInstallerUrlPolicyReceipt:
           download.windowsInstallerUrlPolicyReceipt,
+        // 记下下载当时跑的是哪个版本，restoreStoredReadyState 靠它区分
+        // 「本版本下载的包」与「上一个安装周期留下的包」。
+        downloadedFromVersion: this.resolveCurrentVersion(),
       };
       this.setStoredReadyFile(storedReadyFile);
       this.bindReadyWindowsInstallerTrust(storedReadyFile);
@@ -731,6 +788,18 @@ export class AppUpdateCoordinator {
           : 'unknown';
         console.error(
           `[AppUpdate] update API returned an unsafe Windows installer URL, reason=${reason}`,
+        );
+        throw error;
+      }
+      // 第二道闸：这个包必须是本机这个渠道的。生产包拿到测试渠道的地址，说明
+      // 更新源被带偏了（本地 testMode 残留、或环境身份判错），装下去只会把另一个
+      // 产品装上、本产品一行不动，重启后又"检测到新版本"——2026-10-20 线上死循环。
+      // 这里 throw 而不是降级到手动下载页：下发了错渠道的包就是配置事故，要响。
+      try {
+        assertOwnedWindowsInstallerChannel(candidate, APP_PROFILE);
+      } catch (error) {
+        console.error(
+          `[AppUpdate] update API offered an installer from another channel: ${formatUpdateUrlForLog(candidate)}, appProfile=${APP_PROFILE}`,
         );
         throw error;
       }
@@ -1232,6 +1301,53 @@ export class AppUpdateCoordinator {
         continue;
       }
 
+      // 「比当前版本新」只在**同一个安装周期内**才等于「有可用更新」。这份记录
+      // 跨过一次卸载/覆盖安装时它只是上一个版本的垃圾：userData 不随卸载清理，
+      // 于是 1.0.3 上下载的 1.0.4 在装回 1.0.1 后原封不动地存活下来，侧边栏摆出
+      // 「更新已就绪 v1.0.4」和一颗绿色「重启完成更新」——而服务端按灰度给这个
+      // 账号的是 1.0.3（「关于-检查更新」显示正确，是因为那条路走了服务端核对）。
+      // 2026-10-20 线上案例。判据：下载当时跑的是哪个版本。
+      const currentVersion = this.resolveCurrentVersion();
+      if (storedReadyFile.downloadedFromVersion !== currentVersion) {
+        console.warn(
+          `[AppUpdate] persisted ready file belongs to another install cycle, discarding it: source=${source}, storedVersion=${storedReadyFile.version}, downloadedFromVersion=${storedReadyFile.downloadedFromVersion ?? 'none'}, currentVersion=${currentVersion}`,
+        );
+        this.clearStoredReadyFile(source);
+        void this.cleanupReadyFile(storedReadyFile.filePath);
+        void this.pruneCachedInstallerFiles(source);
+        continue;
+      }
+
+      // 上一次确实拉起过安装器、应用也重启了，但版本一步没动 —— 安装器没有为本产品
+      // 产生任何效果（装的是别的渠道的包、被静默拒绝、装到一半被杀）。旧逻辑在这里
+      // 原样退回 Ready、UI 继续摆「上次更新未完成，请重新安装」，于是每次启动都重试
+      // 一次、永远升不上去（2026-10-20 线上：生产包装上了 NextWork-Test 包）。
+      // 给一次重试机会；到顶就判定这次更新无效，清干净并报错，让循环停下来。
+      if (storedReadyFile.installAttempted === true) {
+        const attemptCount = storedReadyFile.installAttemptCount ?? 1;
+        if (attemptCount >= APP_UPDATE_INSTALL_ATTEMPT_LIMIT) {
+          console.warn(
+            `[AppUpdate] install attempts never changed the running version, declaring the cached update ineffective: source=${source}, storedVersion=${storedReadyFile.version}, currentVersion=${currentVersion}, attempts=${attemptCount}`,
+          );
+          this.clearStoredReadyFile(source);
+          void this.cleanupReadyFile(storedReadyFile.filePath);
+          void this.pruneCachedInstallerFiles(source);
+          this.setState({
+            status: AppUpdateStatus.Error,
+            source,
+            info: storedReadyFile.info ?? this.createStoredReadyInfo(storedReadyFile.version),
+            progress: null,
+            readyFilePath: null,
+            readyFileHash: null,
+            errorMessage: APP_UPDATE_INSTALL_NO_EFFECT_ERROR,
+          });
+          continue;
+        }
+        console.log(
+          `[AppUpdate] previous install attempt left the running version unchanged, allowing one more try: source=${source}, storedVersion=${storedReadyFile.version}, currentVersion=${currentVersion}, attempts=${attemptCount}`,
+        );
+      }
+
       if (!this.isTrustedWindowsReadyInstallerInfo(
         storedReadyFile.info,
         storedReadyFile.windowsInstallerUrlPolicyReceipt,
@@ -1397,7 +1513,18 @@ export class AppUpdateCoordinator {
       return true;
     }
 
-    const result = validateWindowsInstallerUrl(info?.url?.trim() ?? '');
+    // 已经下好的缓存包也要过渠道闸：记录是上一轮写下的，那时可能还没有这道校验，
+    // 或者当时的环境身份是错的（2026-10-20 线上那台就把 NextWork-Test 包缓存在
+    // 生产包的 updates 目录里）。这里返回 false 会让调用方把记录和文件一起清掉。
+    const cachedUrl = info?.url?.trim() ?? '';
+    if (isForeignChannelWindowsInstallerUrl(cachedUrl, APP_PROFILE)) {
+      console.error(
+        `[AppUpdate] rejected cached Windows installer from another channel, url=${formatUpdateUrlForLog(cachedUrl)}, appProfile=${APP_PROFILE}`,
+      );
+      return false;
+    }
+
+    const result = validateWindowsInstallerUrl(cachedUrl);
     if ('reason' in result) {
       console.error(
         `[AppUpdate] rejected cached Windows installer source, reason=${result.reason}`,

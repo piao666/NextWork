@@ -467,6 +467,10 @@ import {
 } from './libs/lobsterBrowserMcpServer';
 import { exportLogsZip } from './libs/logExport';
 import {
+  planMacIconCacheReset,
+  scheduleMacIconCacheReset,
+} from './libs/macIconCacheReset';
+import {
   createDevelopmentMainWindowLoadRecovery,
   type DevelopmentMainWindowLoadRecovery,
   MainWindowLoadErrorCode,
@@ -18613,6 +18617,13 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
 
     // 执行用户数据迁移（如果需要，从 NextClaw/LobsterAI 迁移到 NextWork）
     await migrateUserDataIfNeeded();
+
+    // macOS：新版本启动时补清 Dock 图标缓存。原先的修法写在 appUpdateInstaller 的
+    // post-quit helper 里，而 helper 是「即将被替换掉的旧版本」拼接出来的 —— 修复
+    // 永远慢一版，而且只挂在应用内自动更新这一条路径上，线上白图标因此反复复现。
+    // 详见 libs/macIconCacheReset.ts 的文件头。
+    const macIconCacheResetPlan = planMacIconCacheReset();
+    scheduleMacIconCacheReset(macIconCacheResetPlan);
 
     // 版本升级后重置 MCP / 钉钉的「连接态」数据 —— 否则升级后界面照旧显示
     // 「已连接/已优化」，引擎却因为安装目录已被替换、OAuth 令牌已过期而连不上。

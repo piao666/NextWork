@@ -25,6 +25,7 @@ import {
   APP_UPDATE_INSTALL_MISSING_VERSION_ERROR,
   APP_UPDATE_INSTALL_MOUNT_FAILED_ERROR,
   APP_UPDATE_INSTALL_NO_APP_BUNDLE_ERROR,
+  APP_UPDATE_INSTALL_NO_EFFECT_ERROR,
   APP_UPDATE_INSTALL_NOT_FOUND_ERROR,
   APP_UPDATE_INSTALL_NOT_READY_ERROR,
   APP_UPDATE_INSTALL_PERMS_ERROR,
@@ -34,6 +35,7 @@ import {
   APP_UPDATE_INSTALL_UNSUPPORTED_PLATFORM_ERROR,
   APP_UPDATE_INSTALL_VERSION_MISMATCH_ERROR,
   APP_UPDATE_MARKER_DETAIL_SEPARATOR,
+  APP_UPDATE_URL_CHANNEL_MISMATCH_ERROR,
   APP_UPDATE_URL_UNTRUSTED_ERROR,
 } from '../../../shared/appUpdate/constants';
 import { i18nService } from '../../services/i18n';
@@ -43,6 +45,7 @@ export const MARKER_I18N_KEYS: ReadonlyArray<readonly [string, string, boolean]>
   // [marker, i18nKey, hasDetail]
   [APP_UPDATE_ELEVATION_DECLINED_ERROR, 'updateElevationDeclined', false],
   [APP_UPDATE_URL_UNTRUSTED_ERROR, 'updateUrlUntrusted', false],
+  [APP_UPDATE_URL_CHANNEL_MISMATCH_ERROR, 'updateUrlChannelMismatch', true],
   [APP_UPDATE_FILE_INVALID_ERROR, 'updateFileInvalid', false],
   [APP_UPDATE_DOWNLOAD_TIMEOUT_ERROR, 'updateDownloadTimeout', false],
   [APP_UPDATE_DOWNLOAD_BUSY_ERROR, 'updateDownloadBusy', false],
@@ -72,6 +75,7 @@ export const MARKER_I18N_KEYS: ReadonlyArray<readonly [string, string, boolean]>
   [APP_UPDATE_INSTALL_CMD_FAILED_ERROR, 'updateInstallCmdFailed', true],
   [APP_UPDATE_INSTALL_LAUNCH_FAILED_ERROR, 'updateInstallLaunchFailed', true],
   [APP_UPDATE_INSTALL_NOT_READY_ERROR, 'updateInstallNotReady', false],
+  [APP_UPDATE_INSTALL_NO_EFFECT_ERROR, 'updateInstallNoEffect', false],
   [APP_UPDATE_INSTALL_FAILED_ERROR, 'updateInstallFailed', false],
   [APP_UPDATE_CHECK_FAILED_ERROR, 'updateCheckFailed', false],
   [APP_UPDATE_CHECK_HTTP_ERROR, 'updateCheckHttpError', true],

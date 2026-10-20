@@ -1,8 +1,13 @@
 import { describe, expect, test } from 'vitest';
 
-import { APP_UPDATE_URL_UNTRUSTED_ERROR } from '../../shared/appUpdate/constants';
 import {
+  APP_UPDATE_URL_CHANNEL_MISMATCH_ERROR,
+  APP_UPDATE_URL_UNTRUSTED_ERROR,
+} from '../../shared/appUpdate/constants';
+import {
+  assertOwnedWindowsInstallerChannel,
   assertTrustedWindowsInstallerUrl,
+  isForeignChannelWindowsInstallerUrl,
   isSecureWindowsInstallerOrigin,
   validateWindowsInstallerUrl,
   WindowsInstallerUrlPolicyFailure,
@@ -52,5 +57,43 @@ describe('Windows installer URL policy', () => {
     expect(() =>
       assertTrustedWindowsInstallerUrl('http://downloads.example.com/setup.exe'),
     ).toThrow(APP_UPDATE_URL_UNTRUSTED_ERROR);
+  });
+});
+
+describe('Windows installer channel ownership', () => {
+  // 真实下发过的两个地址（测试服 2026-10-14 那批）。
+  const PROD_INSTALLER_URL =
+    'https://nextclaw.oss-cn-hangzhou.aliyuncs.com/NextWorkClient/v0.3.3/NextWork-Setup-0.3.3-x64.exe';
+  const TEST_INSTALLER_URL =
+    'https://nextclaw.oss-cn-hangzhou.aliyuncs.com/nextwork-test/NextWork-Test-Setup-1.0.3-x64-20261014000300.exe';
+  // 发布目录层将来被改掉时的冗余保险：只剩文件名也认得出来。
+  const TEST_INSTALLER_URL_FLAT =
+    'https://nextclaw.oss-cn-hangzhou.aliyuncs.com/NextWork-Test-Setup-1.0.3-x64.exe';
+
+  test('flags the test channel for a production build', () => {
+    expect(isForeignChannelWindowsInstallerUrl(TEST_INSTALLER_URL, 'prod')).toBe(true);
+    expect(isForeignChannelWindowsInstallerUrl(TEST_INSTALLER_URL_FLAT, 'prod')).toBe(true);
+    expect(isForeignChannelWindowsInstallerUrl(PROD_INSTALLER_URL, 'prod')).toBe(false);
+  });
+
+  test('leaves non-production builds unrestricted (testing reuses production packages)', () => {
+    const nonProdProfiles = ['test', 'dev', 'dev-prod'] as const;
+    for (const profile of nonProdProfiles) {
+      expect(isForeignChannelWindowsInstallerUrl(TEST_INSTALLER_URL, profile)).toBe(false);
+      expect(isForeignChannelWindowsInstallerUrl(PROD_INSTALLER_URL, profile)).toBe(false);
+    }
+  });
+
+  test('never flags an unparseable URL — the transport policy owns that case', () => {
+    expect(isForeignChannelWindowsInstallerUrl('not a url', 'prod')).toBe(false);
+  });
+
+  test('assert throws the stable cross-process marker and passes owned URLs', () => {
+    expect(() => assertOwnedWindowsInstallerChannel(TEST_INSTALLER_URL, 'prod'))
+      .toThrow(APP_UPDATE_URL_CHANNEL_MISMATCH_ERROR);
+    expect(() => assertOwnedWindowsInstallerChannel(PROD_INSTALLER_URL, 'prod'))
+      .not.toThrow();
+    expect(() => assertOwnedWindowsInstallerChannel(TEST_INSTALLER_URL, 'test'))
+      .not.toThrow();
   });
 });
