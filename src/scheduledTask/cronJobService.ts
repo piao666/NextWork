@@ -1108,6 +1108,7 @@ export class CronJobService {
     // 200 时这里只会拿到前 200 条（轮询路径 pollOnce 里的同名调用同理），
     // 真要支持更多需要像 run history 那样自己分页。
     const result = await client.request<{ jobs?: GatewayJob[] }>('cron.list', {
+      includeDeliveryPreviews: false,
       includeDisabled: true,
       limit: 200,
       ...params,
@@ -1631,6 +1632,7 @@ export class CronJobService {
       if (!client) return;
 
       const result = await client.request<{ jobs?: GatewayJob[] }>('cron.list', {
+        includeDeliveryPreviews: false,
         includeDisabled: true,
         limit: 200,
       });

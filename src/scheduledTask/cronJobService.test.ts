@@ -244,6 +244,7 @@ describe('CronJobService gateway readiness', () => {
 
     await vi.waitFor(() =>
       expect(request).toHaveBeenCalledWith('cron.list', {
+        includeDeliveryPreviews: false,
         includeDisabled: true,
         limit: 200,
       }),
@@ -533,6 +534,7 @@ describe('CronJobService none-mode delivery residue self-heal', () => {
 
     expect(request).toHaveBeenCalledTimes(1);
     expect(request).toHaveBeenCalledWith('cron.list', {
+      includeDeliveryPreviews: false,
       includeDisabled: true,
       limit: 200,
     });
