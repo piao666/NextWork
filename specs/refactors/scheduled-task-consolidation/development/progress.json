@@ -222,8 +222,33 @@
       ]
     },
     "ST-T009": {
-      "status": "not_started",
-      "attempts": []
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-20T22:05+08:00",
+          "finishedAt": "2026-10-20T22:20+08:00",
+          "commands": {
+            "npx vitest run systemPromptLanguagePolicy.test.ts": 0,
+            "npx eslint test.ts": 0
+          },
+          "changedFiles": [
+            "resources/SYSTEM_PROMPT.md"
+          ],
+          "newFiles": [
+            "src/main/libs/systemPromptLanguagePolicy.test.ts"
+          ],
+          "acceptanceChecked": [
+            "1-两条规则已移植进 ## Language 段（标识符中文化+渠道举例限实际可用）",
+            "2-内容断言锁：3 用例（段存在/规则①关键词/规则②关键词），参照 runtime.test 的读文件模式",
+            "3-死常量 _MANAGED_LANGUAGE_POLICY_PROMPT 全仓 grep：仅定义处 openclawConfigSync.ts:942 自身（含留档勿改注释），零生产引用——确认死、不强制删除（其注释本身即正确的指引「新增规则请改那份文件」）"
+          ],
+          "regressionLocksUpdated": [
+            "#7"
+          ],
+          "notes": "41dc557e 修复只到死常量；死常量上方的留档注释（自 4dde9a2e5 起下线、权威在 SYSTEM_PROMPT.md）与审计结论完全一致。",
+          "specMismatch": null
+        }
+      ]
     },
     "ST-T010": {
       "status": "not_started",
@@ -350,5 +375,5 @@
       "attempts": []
     }
   },
-  "updatedAt": "2026-10-20T22:00+08:00"
+  "updatedAt": "2026-10-20T22:20+08:00"
 }
