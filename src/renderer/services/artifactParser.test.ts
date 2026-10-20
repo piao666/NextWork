@@ -205,14 +205,17 @@ describe('parseFilePathsFromText', () => {
   });
 
   // 同上：目录名带版本后缀时也必须能跨空格抓出完整路径。
+  // 样本刻意不用 USER.md / MEMORY.md 这类引擎持久文件 —— 它们在工作区里不是
+  // 交付物（收口见 artifactDetection 的 isAgentInternalWorkspaceFile），拿它们当
+  // 样本会让人误以为这类文件该出产物卡片。
   test('detects OpenClaw workspace paths under a versioned engine home (openclaw-8.1)', () => {
     const content = [
-      'USER.md: /Users/du/Library/Application Support/NextWork/openclaw-8.1/state/workspace-main/USER.md',
+      'NOTES: /Users/du/Library/Application Support/NextWork/openclaw-8.1/state/workspace-main/reports/notes.md',
       'HTML: ~/Library/Application Support/NextWork/openclaw-8.1/state/workspace-main/competitor/report_2026-08-12.html',
     ].join('\n');
     const artifacts = parseFilePathsFromText(content, 'msg1', 'sess1');
     expect(artifacts).toHaveLength(2);
-    expect(artifacts[0].filePath).toBe('/Users/du/Library/Application Support/NextWork/openclaw-8.1/state/workspace-main/USER.md');
+    expect(artifacts[0].filePath).toBe('/Users/du/Library/Application Support/NextWork/openclaw-8.1/state/workspace-main/reports/notes.md');
     expect(artifacts[1].filePath).toBe('~/Library/Application Support/NextWork/openclaw-8.1/state/workspace-main/competitor/report_2026-08-12.html');
   });
 

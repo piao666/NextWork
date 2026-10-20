@@ -18,12 +18,53 @@ import {
 import { parseLocalServiceArtifactsFromMessages } from './localServiceContextParser';
 
 // 引擎 home 从 `openclaw` 改名为 `openclaw-8.1`（v2026.8.1 起），路径里的目录名
-// 因此多了一个版本后缀。这里必须跟着放宽：引擎工作区文件（USER.md、IDENTITY.md
-// 这类常驻 md）多半以裸路径出现在会话文本里，走的是低信任信号，全靠这条豁免
-// 绕过 cwd 包含检查；只认 `openclaw/` 会让它们升级后整批从产物列表里消失。
+// 因此多了一个版本后缀。这里必须跟着放宽：引擎工作区路径多半以裸路径出现在
+// 会话文本里，走的是低信任信号，全靠这条豁免绕过 cwd 包含检查；只认 `openclaw/`
+// 会让工作区里真正的产物（如 workspace-main/reports/daily.html）升级后整批从
+// 产物列表里消失。
+//
+// 注意这条豁免本身**不区分**工作区里的内容：引擎自己的持久文件（MEMORY.md 等）
+// 也落在同一个前缀下，它们的收口在下游的 isAgentInternalWorkspaceFile。
 export function isOpenClawWorkspaceArtifactPath(filePath: string): boolean {
   const normalized = normalizeFilePathForDedup(filePath);
   return /(?:^|\/)openclaw(?:-[^/]+)?\/state\/workspace-[^/]+\/.+/.test(normalized);
+}
+
+/**
+ * 引擎工作区里的「agent 持久文件」不是交付物。
+ *
+ * 引擎在 Directory Roles 里把 agent workspace 定义为只放持久 agent 文件
+ * （AGENTS.md / SOUL.md / IDENTITY.md / USER.md / TOOLS.md / HEARTBEAT.md /
+ * MEMORY.md / `memory/**`），产品规则同样写明「内部 Agent workspace 不是用户
+ * 交付目录」。但模型只要用 write 工具碰一下这些文件，产物检测就会把它当成交付
+ * 卡片挂到界面上：定时任务为了跨会话记住「今天已发送」而写 MEMORY.md，用户看到
+ * 的就是一张莫名冒出来的 md 卡片（2026-10-20 定位）。卡片还是整个会话聚合的，
+ * 只要任何一轮写过，它就一直挂着。
+ *
+ * 判据刻意两道都占：**先要求路径在引擎工作区内**，再匹配文件名/`memory/` 目录。
+ * 只按 basename 匹配会误伤 —— 用户要求生成一份 `USER.md`、项目里自带 `memory/`
+ * 目录这类都在会话工作目录下，不能一起掐掉。
+ */
+const AGENT_INTERNAL_FILE_BASENAMES = new Set([
+  'agents.md',
+  'soul.md',
+  'identity.md',
+  'user.md',
+  'tools.md',
+  'heartbeat.md',
+  'memory.md',
+  'dreams.md',
+  'bootstrap.md',
+]);
+
+export function isAgentInternalWorkspaceFile(filePath: string): boolean {
+  const normalized = normalizeFilePathForDedup(filePath);
+  if (!isOpenClawWorkspaceArtifactPath(normalized)) return false;
+  const segments = normalized.split('/').filter(segment => segment && segment !== '.' && segment !== '..');
+  const basename = segments[segments.length - 1] ?? '';
+  if (AGENT_INTERNAL_FILE_BASENAMES.has(basename)) return true;
+  // 每日记忆日志（memory/YYYY-MM-DD.md）在 workspace 根下的 memory/ 里。
+  return segments.includes('memory');
 }
 
 /**
@@ -78,6 +119,9 @@ export function collectSessionArtifacts(
   const pushFileArtifactIfNew = (artifact: Artifact, seenFilePaths: Set<string>) => {
     const normalized = artifact.filePath ? normalizeFilePathForDedup(artifact.filePath) : '';
     if (!artifact.filePath || seenFilePaths.has(normalized)) return;
+    // 引擎工作区里的持久 agent 文件一律不是交付物（MEMORY.md、memory/*.md 等），
+    // 无论它来自哪一路信任级信号。真实交付落在会话工作目录，不受影响。
+    if (isAgentInternalWorkspaceFile(artifact.filePath)) return;
     seenFilePaths.add(normalized);
     detected.push(artifact);
   };
@@ -224,7 +268,11 @@ export function collectSessionArtifacts(
       const toolArtifact = parseToolArtifact(msg, toolResult, sessionId);
       if (toolArtifact && toolArtifact.filePath) {
         const resolved = absolutize(toolArtifact);
-        if (resolved.filePath && !isIgnoredArtifactPath(resolved.filePath)) {
+        if (
+          resolved.filePath
+          && !isIgnoredArtifactPath(resolved.filePath)
+          && !isAgentInternalWorkspaceFile(resolved.filePath)
+        ) {
           detected.push(resolved);
         }
       }

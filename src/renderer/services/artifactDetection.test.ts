@@ -137,17 +137,54 @@ describe('collectSessionArtifacts', () => {
 
   // v2026.8.1 起引擎 home 由 openclaw 改名为 openclaw-8.1，这类产物曾整批从列表消失。
   test('keeps workspace deliverables under a versioned engine home (openclaw-8.1)', () => {
-    const workspaceUser = '/Users/admin/Library/Application Support/NextWork/openclaw-8.1/state/workspace-main/USER.md';
+    const workspaceReport = '/Users/admin/Library/Application Support/NextWork/openclaw-8.1/state/workspace-main/reports/weekly.html';
     const messages = [
       assistantMessage('a1', [
-        `Read: ${workspaceUser}`,
+        `Generated: ${workspaceReport}`,
         'Reference only: /Users/admin/other/private.md',
       ].join('\n')),
     ];
 
     const detected = collectSessionArtifacts(messages, 'sess1', CWD);
     expect(detected).toHaveLength(1);
-    expect(detected[0].filePath).toBe(workspaceUser);
+    expect(detected[0].filePath).toBe(workspaceReport);
+  });
+
+  // 引擎工作区里的持久 agent 文件不是交付物：定时任务为了跨会话记住「今天已发送」
+  // 而写 MEMORY.md，曾让界面冒出一张莫名的 md 卡片（2026-10-20 定位）。
+  test('agent internal workspace files are not deliverables', () => {
+    const workspaceRoot = '/Users/admin/Library/Application Support/NextWork/openclaw-8.1/state/workspace-main';
+    const internalPaths = [
+      `${workspaceRoot}/MEMORY.md`,
+      `${workspaceRoot}/USER.md`,
+      `${workspaceRoot}/IDENTITY.md`,
+      `${workspaceRoot}/memory/2026-10-20.md`,
+      // 反斜杠形态（Windows）同样要收住。
+      'C:\\Users\\admin\\AppData\\Roaming\\NextWork\\openclaw-8.1\\state\\workspace-main\\MEMORY.md',
+    ];
+    for (const internalPath of internalPaths) {
+      const messages = [assistantMessage('a1', `Write: ${internalPath}`)];
+      const detected = collectSessionArtifacts(messages, 'sess1', CWD);
+      expect(detected).toHaveLength(0);
+    }
+  });
+
+  // 同一个收口必须罩住 write/edit 工具出口 —— 定时任务里模型写 MEMORY.md 走的正是这条路。
+  test('write tool targeting an agent internal workspace file yields no artifact', () => {
+    const memoryPath = '/Users/admin/Library/Application Support/NextWork/openclaw-8.1/state/workspace-main/MEMORY.md';
+    const toolUse = editToolUse('tool1', memoryPath, 'write');
+    const messages = [toolUse, toolResult(toolUse), assistantMessage('a1', '记好了。')];
+
+    const detected = collectSessionArtifacts(messages, 'sess1', CWD);
+    expect(detected).toHaveLength(0);
+  });
+
+  // 用户在会话工作目录下自己要的 USER.md 不能被误伤。
+  test('user-requested USER.md inside the working directory is still a deliverable', () => {
+    const messages = [assistantMessage('a1', `已生成：${CWD}/USER.md`)];
+    const detected = collectSessionArtifacts(messages, 'sess1', CWD);
+    expect(detected).toHaveLength(1);
+    expect(detected[0].filePath).toBe(`${CWD}/USER.md`);
   });
 
   test('collects localhost service urls alongside file artifacts', () => {
