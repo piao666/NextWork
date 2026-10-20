@@ -1858,6 +1858,41 @@ export class CronJobService {
    * getAllServerModelMetadata），短 id 也共用 normalizeModelIdForFailover 归一化，
    * 免得两边对「这个模型还在不在」给出不同答案。
    */
+  /**
+   * [P-05/S2a] 2026-10-21：原模型失败形态是否已解除——换回前置判定。
+   *
+   * 此前换回只判「from 在目录」，不看当初**为什么**换走。预扣费 403（余额够别的
+   * 不够这轮）触发换便宜模型后，原模型一直在目录——原失败形态（403）可能还没解除
+   * 就被换回，形成 失败→换→成功→换回→再失败 的循环。此判据修复后：
+   * - 403/配额类：proxy TTL 窗口内无该模型的新 403 证据
+   * - 上下文溢出类：该 job 无溢出失败史（consecutiveErrors 为 0 或 lastError 非溢出）
+   * - 无法判定时不换回（保守方向：宁可停在便宜模型——用户至少能跑）
+   */
+  private hasOriginalFailureResolved(job: GatewayJob, _from: string): boolean {
+    // 引擎侧最近一轮的失败信息
+    const lastError = job.state.lastError ?? '';
+    const lastErrorReason = job.state.lastErrorReason ?? '';
+
+    // 上下文溢出：job 最近失败仍是溢出 → 未解除
+    if (isScheduledTaskContextOverflowError(lastError)) return false;
+
+    // 403/配额：proxy 证据窗口内有 preDeductionShortOfBalance → 未解除
+    // （proxy 证据是全局单槽、5 分钟 TTL——保守版只看有无证据，不看归属；
+    //  C2 改多槽后可精确到模型）
+    const proxyEvidence = peekRecentOpenClawTokenProxyQuotaError();
+    if (proxyEvidence?.preDeductionShortOfBalance === true) return false;
+
+    // 限流：引擎最近失败理由是 rate_limit → 未解除（虽然限流不该换模型——
+    // 但兜底换过的任务，原模型限流也可能未解除）
+    if (lastErrorReason === 'rate_limit') return false;
+
+    // 其余形态（目录刷新/上游 404/模型下架后恢复）：无活跃失败信号 → 视为解除。
+    // consecutiveErrors > 0 说明还在失败周期内，保守不换回。
+    if ((job.state.consecutiveErrors ?? 0) > 0) return false;
+
+    return true;
+  }
+
   private async restoreAutoSwitchedModel(job: GatewayJob): Promise<void> {
     if (job.payload.kind !== PayloadKind.AgentTurn) return;
     const payload = mapGatewayPayload(job.payload);
@@ -1871,6 +1906,14 @@ export class CronJobService {
     const fromId = normalizeModelIdForFailover(from);
     if (!fromId) return;
     if (!models.some(model => model.modelId === fromId)) return;
+    // [P-05/S2a] 换回前置判定：原失败形态已解除才换（防 失败→换→成功→换回→再失败 循环）
+    if (!this.hasOriginalFailureResolved(job, from)) {
+      console.log(
+        `[CronJobService] run-preflight: the original model "${from}" is back in the catalog, ` +
+          `but its failure mode is not resolved; staying on "${to}" for job ${job.id}`,
+      );
+      return;
+    }
     await this.updateJob(job.id, { payload: { ...payload, model: from } });
     console.log(
       `[CronJobService] run-preflight: the original model "${from}" is back in the catalog → ` +
