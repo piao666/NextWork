@@ -431,8 +431,31 @@
       ]
     },
     "ST-T016": {
-      "status": "not_started",
-      "attempts": []
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-21T02:15+08:00",
+          "finishedAt": "2026-10-21T02:30+08:00",
+          "commands": {
+            "npx vitest run openclawModelMarkers.test.ts": 0,
+            "npx eslint test.ts": 0
+          },
+          "changedFiles": [],
+          "newFiles": [
+            "src/common/openclawModelMarkers.test.ts"
+          ],
+          "acceptanceChecked": [
+            "1-#17：isOpenClawBookkeepingModel 四组用例（双标记/真实模型名不误伤/非字符串与空白/trim 后匹配）",
+            "2-#55：LOBSTERAI_SKILLS_ON_DEMAND 环境变量名锁定（消费点半边由 openclawChannelSessionSync 既有测试+engineManager prewarmEnv 测试覆盖）"
+          ],
+          "regressionLocksUpdated": [
+            "#17",
+            "#55"
+          ],
+          "notes": "S0 阶段 16/16 全部完成。发现但未处理：无。",
+          "specMismatch": null
+        }
+      ]
     },
     "ST-T101": {
       "status": "not_started",
@@ -531,5 +554,5 @@
       "attempts": []
     }
   },
-  "updatedAt": "2026-10-21T02:10+08:00"
+  "updatedAt": "2026-10-21T02:30+08:00"
 }
