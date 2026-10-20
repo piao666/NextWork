@@ -28,8 +28,29 @@
       ]
     },
     "ST-T002": {
-      "status": "not_started",
-      "attempts": []
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-20T16:30+08:00",
+          "finishedAt": "2026-10-20T16:50+08:00",
+          "commands": {
+            "npm install typebox@1.3.16 (scratch)": 0,
+            "node repro.mjs (P-04 复现)": 0
+          },
+          "changedFiles": [],
+          "newFiles": [
+            "docs/2026-10-20-P04运行时复现记录.md"
+          ],
+          "acceptanceChecked": [
+            "1-✅等效实证(typebox@1.3.16+引擎同款schema复刻)",
+            "2-✅精确文案 must not have additional properties + INVALID_REQUEST 信封",
+            "3-⚠️部分实证：validator层闭环，wire级挂起dev环境(判定不受影响)"
+          ],
+          "regressionLocksUpdated": [],
+          "notes": "P-04 从静态推断升级为运行时实证。发现但未处理：wire级端到端需openclaw依赖安装(首次dev时补)；复现脚本在报告§3内联可重跑。ST-T102 的契约fixture与UI判定用文案已就绪。",
+          "specMismatch": null
+        }
+      ]
     },
     "ST-T003": {
       "status": "not_started",
@@ -184,5 +205,5 @@
       "attempts": []
     }
   },
-  "updatedAt": "2026-10-20T16:20+08:00"
+  "updatedAt": "2026-10-20T16:50+08:00"
 }
