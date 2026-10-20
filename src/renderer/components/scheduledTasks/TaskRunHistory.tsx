@@ -9,9 +9,10 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useSelector } from 'react-redux';
 
 import { ScheduledTaskDataStatus, TaskStatus } from '../../../scheduledTask/constants';
+import { createRunFilter } from '../../../scheduledTask/runFilter';
 import type { RunFilter, ScheduledTask, ScheduledTaskRun } from '../../../scheduledTask/types';
 import { i18nService } from '../../services/i18n';
-import { scheduledTaskService, RUN_PAGE_SIZE } from '../../services/scheduledTask';
+import { RUN_PAGE_SIZE,scheduledTaskService } from '../../services/scheduledTask';
 import { RootState } from '../../store';
 import { getFilterAnalyticsParams, getRunAnalyticsParams, getTaskAnalyticsParams, reportScheduledTaskAction } from './analytics';
 import DateInput from './DateInput';
@@ -63,15 +64,6 @@ const RunStatusIcon: React.FC<{ status: TaskStatus }> = ({ status }) => {
   return <MinusCircleIcon className="h-4 w-4 shrink-0 text-yellow-500" />;
 };
 
-function applyClientFilter(runs: ScheduledTaskRun[], filter: RunFilter): ScheduledTaskRun[] {
-  return runs.filter(run => {
-    if (filter.status && run.status !== filter.status) return false;
-    if (filter.startDate && run.startedAt < filter.startDate + 'T00:00:00') return false;
-    if (filter.endDate && run.startedAt > filter.endDate + 'T23:59:59') return false;
-    return true;
-  });
-}
-
 const EMPTY_FILTER: RunFilter = {};
 
 const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
@@ -102,7 +94,7 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
   const remaining = !hasActiveFilter && runsTotal > runs.length ? runsTotal - runs.length : 0;
 
   const displayedRuns = useMemo(
-    () => (hasActiveFilter ? applyClientFilter(runs, filter) : runs),
+    () => (hasActiveFilter ? runs.filter(createRunFilter(filter)) : runs),
     [runs, filter, hasActiveFilter],
   );
   const taskAnalyticsParams = useMemo(

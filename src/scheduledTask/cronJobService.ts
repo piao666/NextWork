@@ -32,6 +32,7 @@ import {
 import { isScheduledTaskContextOverflowError } from './contextOverflowFailure';
 import { isScheduledTaskModelUnavailableError } from './modelUnavailable';
 import { isScheduledTaskRateLimitError } from './rateLimitFailure';
+import { createRunFilter } from './runFilter';
 import { resolveCronSessionTargetFix } from './sessionTargetPolicy';
 import type {
   RunFilter,
@@ -415,25 +416,9 @@ function mapGatewayResultStatus(
 }
 
 function matchesRunFilter(run: ScheduledTaskRun, filter?: RunFilter): boolean {
-  if (filter?.status && run.status !== filter.status) return false;
-  const startedAtMs = Date.parse(run.startedAt);
-  if (Number.isFinite(startedAtMs)) {
-    if (filter?.startDate) {
-      const startMs = new Date(filter.startDate + 'T00:00:00').getTime();
-      if (Number.isFinite(startMs) && startedAtMs < startMs) return false;
-    }
-    if (filter?.endDate) {
-      // 结束日要包含整天：用「次日零点」而不是「当日 23:59:59」。
-      // 后者会漏掉 23:59:59.001–23:59:59.999 之间开始的 run，遇上夏令时切换的
-      // 日子（某天不是 24 小时）还会算歪；setDate 走本地日历进位，两个问题一起解决。
-      // 移植自上游 9aaba1dec。
-      const end = new Date(filter.endDate + 'T00:00:00');
-      end.setDate(end.getDate() + 1);
-      const endMs = end.getTime();
-      if (Number.isFinite(endMs) && startedAtMs >= endMs) return false;
-    }
-  }
-  return true;
+  // [P-11 收口] 2026-10-20：日期/状态过滤的唯一实现移入 runFilter.ts（与渲染层共享，
+  // 本地日语义含 DST；上游 9aaba1dec 同源）。服务端分页循环与事件推入的行两侧同判据。
+  return createRunFilter(filter)(run);
 }
 
 // Engine delivery-channel resolution failure text (channel-selection.ts):
