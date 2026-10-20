@@ -1,0 +1,52 @@
+.im-settings-layout {
+  container: im-settings / inline-size;
+  display: grid;
+  grid-template-columns: 11rem minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.im-settings-platform-list {
+  grid-column: 1;
+  grid-row: 1 / -1;
+}
+
+.im-settings-content {
+  grid-column: 2;
+  grid-row: 1 / -1;
+}
+
+@container im-settings (max-width: 40rem) {
+  .im-settings-layout > .im-settings-platform-list {
+    grid-column: 1 / -1;
+    grid-row: 1;
+    grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr));
+    gap: 0.5rem;
+    border-right-width: 0;
+    border-bottom-width: 1px;
+    padding-right: 0;
+    padding-bottom: 0.75rem;
+  }
+
+  .im-settings-layout > .im-settings-content {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    padding-left: 0;
+    padding-right: 0;
+  }
+
+  .im-settings-content > .im-settings-header {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .im-settings-header > .im-settings-header-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: stretch;
+    margin-left: 0;
+  }
+
+  .im-settings-header-actions > button {
+    justify-content: center;
+  }
+}

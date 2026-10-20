@@ -3,9 +3,12 @@
  * Configuration UI for DingTalk, Feishu and Telegram IM bots
  */
 
+import './IMSettings.css';
+
 import { EyeIcon, EyeSlashIcon, XCircleIcon as XCircleIconSolid } from '@heroicons/react/20/solid';
 import { ArrowLeftIcon, CheckCircleIcon, CheckIcon, ChevronDownIcon, ChevronRightIcon, EllipsisVerticalIcon, ExclamationTriangleIcon, PlusIcon, SignalIcon, XCircleIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import { ArrowPathIcon } from '@heroicons/react/24/outline';
+import { replaceOpenClawBrandText } from '@shared/branding/openClawBrandText';
 import type { Platform } from '@shared/platform';
 import { PlatformRegistry } from '@shared/platform';
 import WecomAIBotSDK from '@wecom/wecom-aibot-sdk';
@@ -14,7 +17,6 @@ import React, { useEffect, useMemo, useRef,useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
 import { i18nService } from '../../services/i18n';
-import { replaceOpenClawBrandText } from '@shared/branding/openClawBrandText';
 import { imService } from '../../services/im';
 import { LogReporterAction, reportYdAnalyzer } from '../../services/logReporter';
 import { RootState } from '../../store';
@@ -1543,9 +1545,9 @@ const IMSettings: React.FC = () => {
       type="button"
       onClick={() => handleConnectivityTest(platform)}
       disabled={isLoading || testingPlatform === platform}
-      className="inline-flex items-center rounded-md border border-border px-3 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-surface-raised disabled:cursor-not-allowed disabled:opacity-50 active:scale-[0.98]"
+      className="inline-flex max-w-full shrink-0 items-center whitespace-normal rounded-md border border-border px-3 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-surface-raised disabled:cursor-not-allowed disabled:opacity-50 active:scale-[0.98]"
     >
-      <SignalIcon className="h-3.5 w-3.5 mr-1.5" />
+      <SignalIcon className="h-3.5 w-3.5 shrink-0 mr-1.5" />
       {testingPlatform === platform
         ? i18nService.t('imConnectivityTesting')
         : connectivityResults[platform]
@@ -2085,9 +2087,9 @@ const IMSettings: React.FC = () => {
     : null;
 
   return (
-    <div className="flex h-full gap-3">
+    <div className="im-settings-layout h-full min-h-0 min-w-0 gap-3">
       {/* Platform List - Left Side */}
-      <div className="w-44 flex-shrink-0 space-y-1.5 overflow-y-auto border-r border-border pr-3">
+      <div className="im-settings-platform-list grid min-h-0 content-start gap-1.5 overflow-y-auto border-r border-border pr-3">
         {platforms.map((platform) => {
           const logo = PlatformRegistry.logo(platform);
           const isActive = activePlatform === platform;
@@ -2151,32 +2153,32 @@ const IMSettings: React.FC = () => {
       </div>
 
       {/* Platform Settings - Right Side */}
-      <div className="min-w-0 flex-1 space-y-4 overflow-y-auto pl-3 pr-4 [scrollbar-gutter:stable]">
+      <div className="im-settings-content min-h-0 min-w-0 space-y-4 overflow-y-auto pl-3 pr-4 [scrollbar-gutter:stable]">
         {/* Header with status (only for single-instance platforms without per-instance headers) */}
         {(activePlatform === 'weixin' || activePlatform === 'netease-bee') && (
-          <div className="flex items-center gap-3 border-b border-border-subtle pb-4">
-            <div className="flex items-center gap-2">
-              <h3 className="text-sm font-medium text-foreground">
+          <div className="im-settings-header flex flex-wrap items-center gap-3 border-b border-border-subtle pb-4">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <h3 className="shrink-0 whitespace-nowrap text-sm font-medium text-foreground">
                 {`${i18nService.t(activePlatform)}${i18nService.t('settings')}`}
               </h3>
-            </div>
-            <div className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-medium ${getPlatformStatusColorClass(activePlatform)}`}>
-              {(() => {
-                const displayState = getPlatformDisplayState(activePlatform);
-                return (displayState === IMRuntimeDisplayState.Connecting || displayState === IMRuntimeDisplayState.Starting) ? (
-                  <ArrowPathIcon className="h-3 w-3 animate-spin" />
-                ) : null;
-              })()}
-              {getPlatformStatusLabel(activePlatform)}
+              <div className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-0.5 text-xs font-medium ${getPlatformStatusColorClass(activePlatform)}`}>
+                {(() => {
+                  const displayState = getPlatformDisplayState(activePlatform);
+                  return (displayState === IMRuntimeDisplayState.Connecting || displayState === IMRuntimeDisplayState.Starting) ? (
+                    <ArrowPathIcon className="h-3 w-3 shrink-0 animate-spin" />
+                  ) : null;
+                })()}
+                {getPlatformStatusLabel(activePlatform)}
+              </div>
             </div>
             {activePlatform === 'weixin' && (
-              <div className="ml-auto flex items-center gap-2">
+              <div className="im-settings-header-actions ml-auto flex max-w-full flex-wrap items-center justify-end gap-2">
                 {renderConnectivityTestButton('weixin')}
                 <button
                   type="button"
                   onClick={() => void handleWeixinQrLogin()}
                   disabled={weixinQrStatus === 'loading' || weixinQrStatus === 'waiting'}
-                  className="inline-flex items-center rounded-md border border-border px-3 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-surface-raised disabled:cursor-not-allowed disabled:opacity-50"
+                  className="inline-flex max-w-full shrink-0 items-center whitespace-normal rounded-md border border-border px-3 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-surface-raised disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {weixinAccountId ? i18nService.t('imRescan') : i18nService.t('imWeixinScanBtn')}
                 </button>
@@ -2958,7 +2960,7 @@ const IMSettings: React.FC = () => {
                       {i18nService.t('imAccountSection')}
                     </h4>
                     <div className="flex min-h-[42px] items-center rounded-lg border border-border-subtle bg-surface px-3">
-                      <span className="text-xs font-medium text-foreground">
+                      <span className="shrink-0 whitespace-nowrap text-xs font-medium text-foreground">
                         {i18nService.t('imAccountIdLabel')}
                       </span>
                       <span className="ml-auto min-w-0 truncate pl-4 text-xs font-medium text-secondary select-text" title={weixinAccountId}>
@@ -2983,7 +2985,7 @@ const IMSettings: React.FC = () => {
                         aria-haspopup="listbox"
                         aria-expanded={isWeixinDmPolicyMenuOpen}
                       >
-                        <span className="text-xs font-medium text-foreground">
+                        <span className="shrink-0 whitespace-nowrap text-xs font-medium text-foreground">
                           {i18nService.t('imDmPolicyLabel')}
                         </span>
                         <span className="ml-auto text-xs font-medium text-foreground">
