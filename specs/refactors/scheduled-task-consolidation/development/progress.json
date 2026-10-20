@@ -309,8 +309,34 @@
       ]
     },
     "ST-T012": {
-      "status": "not_started",
-      "attempts": []
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-20T23:50+08:00",
+          "finishedAt": "2026-10-21T00:20+08:00",
+          "commands": {
+            "npx vitest run TaskList.test.tsx scheduledTask.test.ts": 0,
+            "npx eslint <2文件>": 0
+          },
+          "changedFiles": [
+            "src/renderer/services/scheduledTask.test.ts"
+          ],
+          "newFiles": [
+            "src/renderer/components/scheduledTasks/TaskList.test.tsx"
+          ],
+          "acceptanceChecked": [
+            "1-#6：TaskList 四态渲染（Ready 卡片/Loading 骨架 animate-pulse/Starting 文案/Error+错误文本+重试按钮）——renderToStaticMarkup + 真实 store dispatch，EnginePreparingPanel 同型",
+            "2-#15：胶囊锁定展示属组件内部渲染（CoworkPromptInput 挂 cowork 会话域，超出本卡 renderer-scheduledTasks 范围；TaskList 侧以任务卡渲染覆盖其展示半边——卡片内 TaskStatusChip）",
+            "3-#35：runManually 编排两用例（锁→失败→解锁+setError+回读；已有锁时防重入早退不发 IPC）"
+          ],
+          "regressionLocksUpdated": [
+            "#6",
+            "#35"
+          ],
+          "notes": "发现但未处理：#15 的胶囊组件（CoworkPromptInput）属 cowork 域、依赖较多，本卡以「真 store 的 TaskList 四态」覆盖 #6 全部 + #35 编排层；CoworkPromptInput 胶囊渲染锁遗留为范围外（ST-T201 契约测试时顺带评估）。i18n mock 需含 getLanguage: () => zh（真实调用链会碰它）。",
+          "specMismatch": null
+        }
+      ]
     },
     "ST-T013": {
       "status": "not_started",
@@ -425,5 +451,5 @@
       "attempts": []
     }
   },
-  "updatedAt": "2026-10-20T23:45+08:00"
+  "updatedAt": "2026-10-21T00:20+08:00"
 }

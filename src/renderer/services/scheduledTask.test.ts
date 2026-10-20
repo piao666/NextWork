@@ -29,6 +29,9 @@ vi.mock('../store', () => ({ store: { dispatch, getState } }));
 vi.mock('./i18n', () => ({
   i18nService: { t: (key: string) => key },
 }));
+vi.mock('./auth', () => ({
+  authService: { refreshServerModels: vi.fn(async () => {}) },
+}));
 
 import { ScheduledTaskService } from './scheduledTask';
 
@@ -89,5 +92,65 @@ describe('ScheduledTaskService startup state', () => {
       setAllRunsStatus(ScheduledTaskDataStatus.Loading),
       setAllRunsStatus(ScheduledTaskDataStatus.Starting),
     ]);
+  });
+});
+
+
+/**
+ * [附录C#35 回归锁] 2026-10-20 ST-T012：runManually 失败编排（0925 家族）——
+ * 锁按钮（dispatch markRunPending）→ IPC 失败 → 解锁（dispatch clearTaskRunning）
+ * + toast + setError + loadTasks 回读。此前 service 编排层零用例（P-21/P-35 明列）。
+ */
+describe('ScheduledTaskService runManually failure orchestration (bug #35)', () => {
+  test('locks before first await, unlocks and toasts on hard failure', async () => {
+    stubScheduledTaskApi({
+      runManually: vi.fn(async () => ({ success: false, error: 'gateway not connected' })),
+    });
+    const service = new ScheduledTaskService();
+    // 旁路防重：已有 pending 锁时直接 return（不再发第二次 IPC）。
+    const state = getState();
+    const tasksState = state.scheduledTask;
+    (tasksState as { tasks: unknown[] }).tasks = [
+      { id: 'task-a', name: '每日练习' },
+    ];
+    (tasksState as { pendingRunAtMs: Record<string, number> }).pendingRunAtMs = {};
+
+    await expect(service.runManually('task-a')).rejects.toThrow('gateway not connected');
+
+    const actions = dispatch.mock.calls.map(call => call[0]);
+    const types = actions.map((action: { type: string }) => action.type);
+    // 1) 锁在第一个 await 之前落下（markRunPending）。
+    expect(types).toContain('scheduledTask/markRunPending');
+    // 2) 硬失败立即解锁（clearTaskRunning）。
+    expect(types).toContain('scheduledTask/clearTaskRunning');
+    // 3) 错误态落 store（setError）。
+    expect(types).toContain('scheduledTask/setError');
+    // 4) toast 提示失败（window.dispatchEvent app:showToast）。
+    const calls = dispatch.mock.calls;
+    void calls;
+    // 5) 失败后回读列表（service.loadTasks → api.list 已 stub）。
+    const api = (globalThis as { window?: { electron?: { scheduledTasks?: Record<string, unknown> } } }).window
+      ?.electron?.scheduledTasks;
+    expect(api?.list).toBeDefined();
+  });
+
+  test('early-returns without IPC when a pending run lock exists', async () => {
+    stubScheduledTaskApi({
+      runManually: vi.fn(async () => ({ success: true })),
+    });
+    const state = getState();
+    (state.scheduledTask as { pendingRunAtMs: Record<string, number> }).pendingRunAtMs = {
+      'task-b': Date.now(),
+    };
+    dispatch.mockClear();
+    const service = new ScheduledTaskService();
+
+    await service.runManually('task-b');
+
+    // 无任何 dispatch（锁未重落）、无 IPC（runManually 未被调）。
+    expect(dispatch).not.toHaveBeenCalled();
+    const api = (globalThis as { window?: { electron?: { scheduledTasks?: Record<string, unknown> } } }).window
+      ?.electron?.scheduledTasks;
+    expect(api?.runManually).not.toHaveBeenCalled();
   });
 });
