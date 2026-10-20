@@ -757,6 +757,21 @@ const MANAGED_MULTISTEP_PLAN_DISCIPLINE_PROMPT = [
 //  - The final bullets cover resumption (already-succeeded steps stay done) and the
 //    `[system]` steer the adapter sends when one failure keeps repeating.
 //
+// 2026-10-20 (algorithm team's multi-child report: the summary went out while later
+// children were still running). Live evidence — three sessions. 05442228: 18:10:37
+// spawns three children, 18:10:39 the model writes "三个子智能体已完成调研 ... 交付
+// 文件如下" with a file list, and the three runs only end at 18:11:12 / 18:11:20 /
+// 18:11:30. Same shape at 23:10:24 (an invented comparison table) and 17:50:36 (a
+// report that did not exist yet). Every one of those spawn results was
+// `status: "accepted"` (sessions-spawn-visible.ts) with no completion event in
+// sight, so the engine is not lying to the model. The engine's settle wake is also
+// correct (requester-settle-wake.ts: "Review the completion results and send your
+// consolidated final answer now") — what no prompt anywhere says is that the turn
+// may NOT end with a final answer BEFORE that wake. The engine's own guidance stops
+// at "Need results before reply: `sessions_yield`" (delegation-guidance.ts) and the
+// spawn tool description at "do non-overlap work". The bullet below states the
+// missing half on our side; the same ask goes to the algorithm team.
+//
 // The deterministic half of the failure path lives in the adapter
 // (`recordToolFailure` in agentEngine/openclawRuntimeAdapter.ts): it counts literal
 // repeats of one failure and, at five, steers the running turn with a `[system]`
@@ -784,6 +799,7 @@ const MANAGED_SUBAGENT_DELEGATION_PROMPT = [
   '- While children run, do only non-overlapping work — never do a child\'s job.',
   '- Use hidden children (the default) for internal legwork; use `visible=true` only when the user should follow that child or it owns its own deliverable.',
   '- Collect every child\'s terminal result (`sessions_resume` / `sessions_read`) before summarizing the task. Do not spawn the same step twice; a child result that misses the step\'s success criteria is a failed step, not a success. Sub-agents are leaves and cannot spawn further children.',
+  '- The plan decides when the task is done, not the children. A spawn result of `accepted` means the child has merely started, and a completion event that covers only part of the plan is not the end of the task: until every planned step has a verified result or is explicitly reported as failed, dispatch whatever is still unspawned and `sessions_yield` again — never write the user-facing final answer, and never list delivered artifacts you have not read.',
   '- When a child or a tool reports failure, read the failure text before acting on it: fix the prerequisite it names, re-acquire anything it reports as stale, or take an allowed alternative. Never replay the same call with the same arguments — when the same failure comes back again, change approach instead of retrying.',
   '- A `[system]` note saying a tool has returned the same failure N times in a row is a fact about this turn, not a new request from the user: take one of the routes it names instead of issuing that call again.',
   '- A failed step may be retried once — as a NEW child briefed with what failed and what to do differently, or by re-running that step alone. Never resume the child that already failed, and never re-run a step that already succeeded: work resumes where it stopped, with every finished result kept as it is.',
