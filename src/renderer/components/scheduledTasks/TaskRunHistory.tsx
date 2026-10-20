@@ -64,6 +64,20 @@ const RunStatusIcon: React.FC<{ status: TaskStatus }> = ({ status }) => {
   return <MinusCircleIcon className="h-4 w-4 shrink-0 text-yellow-500" />;
 };
 
+const deliveryStatusKeys: Record<string, string> = {
+  delivered: 'scheduledTasksRunDeliveryDelivered',
+  'not-delivered': 'scheduledTasksRunDeliveryNotDelivered',
+  unknown: 'scheduledTasksRunDeliveryUnknown',
+  'not-requested': 'scheduledTasksRunDeliveryNotRequested',
+};
+
+const deliveryBadgeClass: Record<string, string> = {
+  delivered: 'text-emerald-600',
+  'not-delivered': 'text-red-500',
+  unknown: 'text-yellow-600',
+  'not-requested': 'text-secondary/60',
+};
+
 const EMPTY_FILTER: RunFilter = {};
 
 const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
@@ -309,6 +323,22 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
                     title={run.model}
                   >
                     {run.model}
+                  </span>
+                )}
+                {/* [P-48] 投递结果徽标：引擎 run 行已交付 deliveryStatus，此前被
+                    mapGatewayRun 丢弃——「显示成功但群里没收到」无法区分。四种取值
+                    都渲染；not-requested（任务没配投递）用最弱样式，避免每行噪音。 */}
+                {run.deliveryStatus && (
+                  <span
+                    className={`shrink-0 text-xs ${
+                      deliveryBadgeClass[run.deliveryStatus] ?? 'text-secondary/60'
+                    }`}
+                    title={run.deliveryChannel ?? undefined}
+                  >
+                    {i18nService.t(
+                      deliveryStatusKeys[run.deliveryStatus] ??
+                        'scheduledTasksRunDeliveryUnknown',
+                    )}
                   </span>
                 )}
                 {run.status === 'error' && run.error && (

@@ -165,6 +165,16 @@ interface GatewayRunLogEntry {
   deliveryStatus?: string;
   deliveryError?: string;
   /**
+   * 引擎 CronDeliveryTrace（投递链路 trace）：这里只取 channel 供运行历史
+   * 展示投递目标渠道（resolved 优先、intended 兜底）。完整 trace 暂不消费。
+   */
+  delivery?: {
+    intended?: { channel?: string };
+    resolved?: { channel?: string };
+  };
+  /** 引擎 CronRunLogEntry.delivered（与 deliveryStatus 同源）。 */
+  delivered?: boolean;
+  /**
    * 引擎侧 CronRunLogEntrySchema 有 model / provider / usage，这里只取
    * model（运行历史上要显示「本轮实际跑的模型」）。其余字段暂时不消费。
    */
@@ -882,6 +892,12 @@ export function mapGatewayRun(
     summary: entry.summary ?? null,
     deliveryError: entry.deliveryError ?? null,
     model: entry.model ?? null,
+    // [P-48] 2026-10-20：此前引擎已交付的 delivered/deliveryStatus/trace 渠道被
+    // 整块丢弃——「显示成功但群里没收到」无法从运行历史区分。此处补齐映射。
+    deliveryStatus: entry.deliveryStatus ?? null,
+    delivered: entry.delivered ?? null,
+    deliveryChannel:
+      entry.delivery?.resolved?.channel ?? entry.delivery?.intended?.channel ?? null,
   };
 }
 
@@ -903,6 +919,10 @@ function mapRunningJobToRun(job: GatewayJob): ScheduledTaskRun | null {
     deliveryError: null,
     // 运行中的那一轮还没跑到落模型的那一步；显示 null 比猜一个更诚实。
     model: null,
+    // 投递发生在 run 收尾，运行中的轮次同样如实缺席。
+    deliveryStatus: null,
+    delivered: null,
+    deliveryChannel: null,
   };
 }
 

@@ -113,8 +113,36 @@
       ]
     },
     "ST-T005": {
-      "status": "not_started",
-      "attempts": []
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-20T20:10+08:00",
+          "finishedAt": "2026-10-20T20:40+08:00",
+          "commands": {
+            "npx vitest run src/scheduledTask/cronJobService.test.ts src/scheduledTask/runFilter.test.ts": 0,
+            "npx eslint --ext ts,tsx --max-warnings 0 <4文件>": 0
+          },
+          "changedFiles": [
+            "src/scheduledTask/types.ts",
+            "src/scheduledTask/cronJobService.ts",
+            "src/renderer/services/i18n.ts",
+            "src/renderer/components/scheduledTasks/TaskRunHistory.tsx",
+            "src/scheduledTask/cronJobService.test.ts"
+          ],
+          "newFiles": [],
+          "acceptanceChecked": [
+            "1-ScheduledTaskRun 加 deliveryStatus/delivered/deliveryChannel（model 已在）",
+            "2-mapGatewayRun 映射三字段+mapRunningJobToRun 补 null；trace 渠道 resolved优先intended兜底",
+            "3-TaskRunHistory 投递徽标（四取值全渲染，not-requested 最弱样式）+i18n 中英 8 键",
+            "4-测试两用例：字段映射+intended 兜底/缺席为 null（#52 model 断言一并）"
+          ],
+          "regressionLocksUpdated": [
+            "#52"
+          ],
+          "notes": "发现但未处理：引擎 entry 还有 provider/usage/diagnostics/completionStatus 整块未映射（P-48 升格描述），留 S6/S11 与 C2 轨道。",
+          "specMismatch": null
+        }
+      ]
     },
     "ST-T006": {
       "status": "not_started",
@@ -257,5 +285,5 @@
       "attempts": []
     }
   },
-  "updatedAt": "2026-10-20T20:00+08:00"
+  "updatedAt": "2026-10-20T20:40+08:00"
 }

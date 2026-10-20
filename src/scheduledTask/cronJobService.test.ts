@@ -609,6 +609,33 @@ describe('mapGatewayRun', () => {
     expect(run.summary).toBe('All good');
   });
 
+  // [P-48/#52 回归锁] 引擎已交付的 model/deliveryStatus/delivered/trace 渠道
+  // 必须映射进运行历史——此前 mapGatewayRun 只挑 11 个字段整块丢弃。
+  test('maps model and delivery outcome fields', () => {
+    const run = mapGatewayRun({
+      ...baseEntry,
+      model: 'glm-5.3',
+      delivered: true,
+      deliveryStatus: 'delivered',
+      delivery: { intended: { channel: 'dingtalk-connector' }, resolved: { channel: 'dingtalk-connector' } },
+    });
+    expect(run.model).toBe('glm-5.3');
+    expect(run.deliveryStatus).toBe('delivered');
+    expect(run.delivered).toBe(true);
+    expect(run.deliveryChannel).toBe('dingtalk-connector');
+  });
+
+  test('falls back to the intended trace channel and nulls absent delivery fields', () => {
+    const run = mapGatewayRun({
+      ...baseEntry,
+      delivery: { intended: { channel: 'feishu' } },
+    });
+    expect(run.deliveryChannel).toBe('feishu');
+    expect(run.deliveryStatus).toBeNull();
+    expect(run.delivered).toBeNull();
+    expect(run.model).toBeNull();
+  });
+
   test('maps error status to error', () => {
     const run = mapGatewayRun({
       ...baseEntry,

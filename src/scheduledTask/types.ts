@@ -110,6 +110,16 @@ export interface ScheduledTaskRun {
    * 带自动兜底换模型的场景，这一项就是「实际跑的」而不是任务上配的。
    */
   model?: string | null;
+  /**
+   * [P-48] 本轮投递结果（引擎 CronRunLogEntry 已交付，2026-10-20 起映射）：
+   * delivered | not-delivered | unknown | not-requested。老记录缺席为 null。
+   * 「任务显示成功但群里没收到」靠它区分——deliveryError 只有失败时才有值。
+   */
+  deliveryStatus?: string | null;
+  /** 引擎 delivered 布尔（与 deliveryStatus 语义同源，缺失为 null）。 */
+  delivered?: boolean | null;
+  /** 投递 trace 解析出的目标渠道（resolved 优先、intended 兜底），缺失为 null。 */
+  deliveryChannel?: string | null;
 }
 
 export interface ScheduledTaskRunWithName extends ScheduledTaskRun {
