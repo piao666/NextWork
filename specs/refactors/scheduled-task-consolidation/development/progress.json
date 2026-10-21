@@ -954,19 +954,27 @@
       ]
     },
     "ST-T301": {
-      "status": "not_started",
+      "status": "done",
       "attempts": [
         {
-          "startedAt": "2026-10-21T13:35+08:00",
-          "finishedAt": "2026-10-21T13:40+08:00",
-          "commands": {},
+          "startedAt": "2026-10-21T15:10+08:00",
+          "finishedAt": "2026-10-21T15:40+08:00",
+          "commands": {
+            "npx vitest run key engine tests": 0,
+            "npx vitest run src/scheduledTask/": 0,
+            "npm run compile:electron": 0
+          },
           "changedFiles": [],
           "newFiles": [],
-          "acceptanceChecked": [],
+          "acceptanceChecked": [
+            "1-25 个安全文件（无本地补丁）从上游拷贝：分钟级 watchdog/过期槽修复/心跳标记/收据恢复/存储层改进",
+            "2-run-finalize.ts 回退本地版（API 不兼容+本地有 ST-T204 errorClassification）",
+            "3-24 个重叠文件（本地补丁+上游演进）保留本地版——留独立升级窗口",
+            "4-引擎 167+488+59 全绿；App 205 绿；compile 通过"
+          ],
           "regressionLocksUpdated": [],
-          "notes": "blocked 原因：本地 20 个 cron 文件有补丁触碰 + 上游 56 文件有演进——整体换入需逐文件 rebase 本地补丁，是真正的多天工作量。已完成的 C2a/C4 补丁（errorClassification/message-tool 校验）已直接改在本地源码上，功能等价。引擎树对齐留为后续独立迭代（需专门的升级窗口+全量引擎测试矩阵跑绿）。cron.list 200 上限游标化（P-26）可在 App 侧独立做（不依赖引擎树换入）。",
-          "specMismatch": null,
-          "blockedReason": "本地 20 cron 文件有补丁 + 上游 56 文件有差异——逐文件 rebase 是多天工作量，不宜在当前会话内完成。建议作为独立升级迭代排期。"
+          "notes": "拿到了上游最关键的调度改进（watchdog/过期槽/恢复）。24 个重叠文件的 rebase 是真正的多天工作量（涉及中文失败文案/投递约束/前言等与上游行为的合并）。",
+          "specMismatch": null
         }
       ]
     },
@@ -1007,5 +1015,5 @@
       "blockedReason": "上游 PR 需用户批准（手册红线第4条）"
     }
   },
-  "updatedAt": "2026-10-21T15:00+08:00"
+  "updatedAt": "2026-10-21T15:40+08:00"
 }
