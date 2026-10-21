@@ -53,39 +53,49 @@ test('keeps the file icon beside a wrapping long path in narrow conversation col
 
 test.each([
   ['jpg', 'icon-icon_tupian', '#F06EAC', '240, 110, 172'],
-  ['svg', 'icon-icon_tupian', '#F06EAC', '240, 110, 172'],
-  ['mp4', 'icon-icon_tupian', '#F06EAC', '240, 110, 172'],
+  ['svg', 'icon-icon_svg', '#F06EAC', '240, 110, 172'],
+  ['mp4', 'icon-icon_shipin', '#F06EAC', '240, 110, 172'],
   ['mmd', 'icon-icon_mermaidtubiao', '#20AA98', '32, 170, 152'],
   ['md', 'icon-icon_Markdown', '#20AA98', '32, 170, 152'],
   ['txt', 'icon-icon_wenben', '#20AA98', '32, 170, 152'],
   ['xlsx', 'icon-icon_biaoge', '#3FA46A', '63, 164, 106'],
   ['docx', 'icon-icon_word', '#4E8FE0', '78, 143, 224'],
-  ['pptx', 'icon-icon_PPT', '#4E8FE0', '78, 143, 224'],
+  ['pptx', 'icon-icon_PPT', '#E8703A', '232, 112, 58'],
   ['pdf', 'icon-icon_PDF', '#E05252', '224, 82, 82'],
   ['zip', 'icon-icon_qitaofficegeshi', '#5B9BF5', '91, 155, 245'],
-  ['SVG', 'icon-icon_tupian', '#F06EAC', '240, 110, 172'],
+  ['SVG', 'icon-icon_svg', '#F06EAC', '240, 110, 172'],
+  ['py', 'icon-icon_daima', '#294AFB', '41, 74, 251'],
+  ['rtf', 'icon-icon_qitaofficegeshi', '#5B9BF5', '91, 155, 245'],
 ])('matches the resolved file extension %s rather than the link label', (extension, icon, color, rgb) => {
   const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
     content: `[download](file:///C:/project/report.${extension})`,
   }));
   const fileLink = html.match(/<a[^>]*href="file:[\s\S]*?<\/a>/)?.[0];
-  expect(fileLink).toContain(`iconfont ${icon}`);
+  expect(fileLink).toContain(`src="/iconfont/artifacts/${icon}.svg"`);
+  expect(fileLink).not.toContain('_da.svg');
   expect(fileLink).toContain(`color:${color}`);
   expect(fileLink).toContain(`background-color:rgba(${rgb}, 0.12)`);
   expect(fileLink).not.toContain('nwIcon.webp');
 });
 
-test.each(['css', 'html', 'htm', 'CSS', 'HTML'])('preserves the original blue file style and icon for %s', (extension) => {
+test.each([
+  ['css', 'icon-icon_daima'],
+  ['html', 'icon-icon_wangye'],
+  ['htm', 'icon-icon_wangye'],
+  ['CSS', 'icon-icon_daima'],
+  ['HTML', 'icon-icon_wangye'],
+])('uses the requested inline icon and blue file style for %s', (extension, icon) => {
   const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
     content: `[download](file:///C:/project/page.${extension})`,
   }));
   expect(html).toContain('color:#294AFB');
   expect(html).toContain('background-color:rgba(41, 74, 251, 0.12)');
-  expect(html).toContain('iconImg/nwIcon.webp');
+  expect(html).toContain(`src="/iconfont/artifacts/${icon}.svg"`);
+  expect(html).not.toContain('iconImg/nwIcon.webp');
   expect(html).not.toContain('icon-icon_qitaofficegeshi');
 });
 
-test.each(['http://localhost:3000', 'http://localhost:5175/index.html', 'http://127.0.0.1:3000'])('preserves existing web link styling for %s', (url) => {
+test.each(['http://localhost:3000', 'http://localhost:5175/index.html', 'http://127.0.0.1:3000'])('adds the local service icon without changing link behavior for %s', (url) => {
   const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
     content: `[preview](${url})`,
   }));
@@ -93,7 +103,18 @@ test.each(['http://localhost:3000', 'http://localhost:5175/index.html', 'http://
   expect(link).toContain(`href="${url}"`);
   expect(link).toContain('text-primary hover:text-primary-hover');
   expect(link).not.toContain('background-color');
+  expect(html).toContain('src="/iconfont/artifacts/icon-icon_bendiwebfuwu.svg"');
+  expect(link).toContain('target="_blank"');
+  expect(link).toContain('rel="noopener noreferrer"');
   expect(html).not.toContain('icon-icon_qitaofficegeshi');
+});
+
+test.each(['https://example.com', 'https://localhost.example.com', 'https://example.com/localhost:3000'])('leaves external website links without a local service icon: %s', (url) => {
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: `[website](${url})`,
+  }));
+  expect(html).toContain(`href="${url}"`);
+  expect(html).not.toContain('iconfont/artifacts/');
 });
 
 test('keeps directory link icons and colors unchanged', () => {

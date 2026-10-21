@@ -40,6 +40,12 @@ const modelFixture: Model = {
   providerKey: ProviderName.DeepSeek,
 };
 
+test.each([false, true])('chat trigger keeps rounded corners and 8px horizontal padding when compact=%s', (compact) => {
+  const html = renderSelector(modelFixture, { compact });
+  const trigger = html.match(/<button\b[^>]*>/)?.[0] ?? '';
+  expect(trigger).toContain('rounded-2xl px-2');
+});
+
 test.each([false, true])('selected chat model uses a checkmark without a background when server=%s', (isServerModel) => {
   const html = renderSelector({ ...modelFixture, isServerModel, group: '3' });
   const row = html.match(/<button[^>]*aria-pressed="true"[\s\S]*?<\/button>/)?.[0];

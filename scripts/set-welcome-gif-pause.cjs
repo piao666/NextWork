@@ -22,7 +22,7 @@ function setWelcomeGifPause(input) {
     const blockType = output[offset++];
     if (blockType === 0x3b) {
       if (lastDelayOffset === null) throw new Error('Missing final frame delay.');
-      output.writeUInt16LE(1004, lastDelayOffset);
+      output.writeUInt16LE(304, lastDelayOffset);
       return output;
     }
     if (blockType === 0x21) {
@@ -52,5 +52,5 @@ module.exports = { setWelcomeGifPause };
 if (require.main === module) {
   const target = path.resolve(__dirname, '../public/new/logo-input.gif');
   fs.writeFileSync(target, setWelcomeGifPause(fs.readFileSync(target)));
-  console.log('[WelcomeGif] Set final frame delay to 40ms plus a 10-second pause.');
+  console.log('[WelcomeGif] Set final frame delay to 40ms plus a 3-second pause.');
 }

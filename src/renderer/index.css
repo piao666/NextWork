@@ -398,6 +398,14 @@ html:where([data-theme="classic-light"]):not(.dark)
   background-color: var(--sidebar-row-hover);
 }
 
+.prompt-mode-option:not(:disabled):hover {
+  background-color: color-mix(in srgb, var(--lobster-foreground) 8%, transparent);
+}
+
+html:where([data-theme="classic-light"]):not(.dark) .prompt-mode-option:not(:disabled):hover:not(:where([data-skin-active="true"] *)) {
+  background-color: rgba(225, 227, 232, 0.5);
+}
+
 .sidebar-task-row[aria-selected="true"]:not([aria-disabled="true"]),
 .sidebar-task-row[aria-selected="true"]:not([aria-disabled="true"]):hover {
   background-color: var(--sidebar-row-selected);
@@ -835,9 +843,14 @@ body.model-dropdown-open .draggable {
 }
 
 .sidebar-action-btn-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
   width: 16px;
   height: 16px;
   font-size: 16px;
+  line-height: 1;
 }
 
 .sidebar-action-btn:disabled {

@@ -118,6 +118,19 @@ test('sidebar menu and settings glyphs are 16px without resizing the profile ava
   });
 });
 
+test('account action icons center their glyphs without inheriting the text line height', () => {
+  expect(declarationsFor('.sidebar-action-btn-icon')).toMatchObject({
+    display: 'inline-flex',
+    'align-items': 'center',
+    'justify-content': 'center',
+    'flex-shrink': '0',
+    width: '16px',
+    height: '16px',
+    'font-size': '16px',
+    'line-height': '1',
+  });
+});
+
 test('only the sidebar navigation uses the requested scheduled task icon', () => {
   const source = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8');
   expect(source).toContain('<SidebarScheduledTaskIcon className={sidebarMenuIconClassName} />');
@@ -180,4 +193,18 @@ test('the skills flyout uses matching 16px font glyphs and explicit 400-weight l
   expect(menu).toContain('style={{ fontSize: 16, lineHeight: 1 }}');
   expect(menu).toContain('<span className="font-[400]">{item.label}</span>');
   expect(menu).not.toContain('<SkillSelectionIcon');
+});
+
+test('skills flyout marks the active view with a blue 9 by 7 check instead of a selected background', () => {
+  const source = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8');
+  const menu = source.slice(source.indexOf('{skillsMenuPosition && ('), source.indexOf("reportSidebarAction('open_agents'"));
+  expect(menu).not.toContain('sidebar-navigation-item-selected');
+  expect(menu).toContain('sidebar-interactive-row');
+  expect(menu).toContain("aria-current={activeView === item.key ? 'page' : undefined}");
+  expect(menu).toMatch(/activeView === item.key && \(\s*<svg/);
+  expect(menu).toContain('width="9"');
+  expect(menu).toContain('height="7"');
+  expect(menu).toContain('viewBox="0 0 9 7"');
+  expect(menu).toContain('className="ml-auto h-[7px] w-[9px] shrink-0 text-[#294AFB]"');
+  expect(menu).not.toContain('dark:text-white');
 });

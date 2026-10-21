@@ -9,10 +9,16 @@ import React, {
 
 import type { CoworkSkillPlacement } from '../../../shared/cowork/skillPlacement';
 import { i18nService } from '../../services/i18n';
+import { PROMPT_KIT_BADGE_CLASS, PROMPT_SKILL_BADGE_CLASS } from '../common/promptContextBadgeStyles';
 import { SKILL_SELECTION_ICON_PATH } from '../icons/SkillSelectionIcon';
 
 export interface InlineSkillEditorSkill {
   skillKey: string;
+  name: string;
+}
+
+export interface InlineSkillEditorKit {
+  id: string;
   name: string;
 }
 
@@ -33,6 +39,7 @@ export interface InlineSkillEditorHandle {
 interface InlineSkillEditorProps {
   value: string;
   skills: InlineSkillEditorSkill[];
+  kits?: InlineSkillEditorKit[];
   placeholder: string;
   disabled?: boolean;
   className?: string;
@@ -44,14 +51,23 @@ interface InlineSkillEditorProps {
   onKeyDown?: (event: React.KeyboardEvent<HTMLDivElement>) => void;
   onPaste?: (event: React.ClipboardEvent<HTMLDivElement>) => void;
   onRemoveSkill: (skillId: string) => void;
+  onRemoveKit?: (kitId: string) => void;
 }
 
 const SKILL_ATTRIBUTE = 'data-inline-skill-id';
+const KIT_ATTRIBUTE = 'data-inline-kit-id';
+const EMPTY_KITS: InlineSkillEditorKit[] = [];
 const SVG_NAMESPACE = 'http://www.w3.org/2000/svg';
 
 const isSkillNode = (node: Node | null): node is HTMLElement => (
   node instanceof HTMLElement && node.hasAttribute(SKILL_ATTRIBUTE)
 );
+
+const isKitNode = (node: Node | null): node is HTMLElement => (
+  node instanceof HTMLElement && node.hasAttribute(KIT_ATTRIBUTE)
+);
+
+const isContextNode = (node: Node | null): node is HTMLElement => isSkillNode(node) || isKitNode(node);
 
 const isEmptyTextNode = (node: Node | null): boolean => (
   node?.nodeType === Node.TEXT_NODE && (node.textContent ?? '').replace(/\u200b/g, '').length === 0
@@ -68,7 +84,7 @@ const findAdjacentContentNode = (node: Node | null, direction: 'previous' | 'nex
 const getPlainText = (root: HTMLElement): string => {
   let text = '';
   const visit = (node: Node): void => {
-    if (isSkillNode(node)) return;
+    if (isContextNode(node)) return;
     if (node.nodeType === Node.TEXT_NODE) {
       text += node.textContent ?? '';
       return;
@@ -87,6 +103,7 @@ const getSkillPlacements = (root: HTMLElement): CoworkSkillPlacement[] => {
   const placements: CoworkSkillPlacement[] = [];
   let offset = 0;
   const visit = (node: Node): void => {
+    if (isKitNode(node)) return;
     if (isSkillNode(node)) {
       placements.push({
         skillId: node.getAttribute(SKILL_ATTRIBUTE) ?? '',
@@ -109,7 +126,7 @@ const getSkillPlacements = (root: HTMLElement): CoworkSkillPlacement[] => {
 };
 
 const getNodeTextLength = (node: Node): number => {
-  if (isSkillNode(node)) return 0;
+  if (isContextNode(node)) return 0;
   if (node.nodeType === Node.TEXT_NODE) return (node.textContent ?? '').replace(/\u200b/g, '').length;
   if (node instanceof HTMLBRElement) return 1;
   return Array.from(node.childNodes).reduce((total, child) => total + getNodeTextLength(child), 0);
@@ -133,7 +150,7 @@ const getCaretOffset = (root: HTMLElement): number => {
       }
       return true;
     }
-    if (isSkillNode(node)) return false;
+    if (isContextNode(node)) return false;
     if (node.nodeType === Node.TEXT_NODE || node instanceof HTMLBRElement) {
       offset += getNodeTextLength(node);
       return false;
@@ -148,7 +165,7 @@ const findTextPosition = (root: HTMLElement, targetOffset: number): { node: Node
   let remaining = Math.max(0, targetOffset);
   const textNodes: Text[] = [];
   const collect = (node: Node): void => {
-    if (isSkillNode(node)) return;
+    if (isContextNode(node)) return;
     if (node.nodeType === Node.TEXT_NODE) {
       textNodes.push(node as Text);
       return;
@@ -173,20 +190,20 @@ const createSkillNode = (skill: InlineSkillEditorSkill): HTMLButtonElement => {
   button.contentEditable = 'false';
   button.setAttribute(SKILL_ATTRIBUTE, skill.skillKey);
   button.setAttribute('aria-label', `${i18nService.t('clearSkill')}: ${skill.name}`);
-  button.className = 'group mx-0.5 inline-flex h-5 max-w-[240px] align-middle items-center gap-1 rounded bg-surface-raised py-0.5 pl-1.5 pr-2 text-xs font-normal leading-4 text-black transition-colors hover:bg-surface-raised dark:text-foreground dark:hover:bg-border';
+  button.className = PROMPT_SKILL_BADGE_CLASS;
 
   const iconWrap = document.createElement('span');
-  iconWrap.className = 'relative inline-flex h-3 w-3 shrink-0 items-center justify-center';
+  iconWrap.className = 'relative inline-flex h-4 w-4 shrink-0 items-center justify-center';
   const skillIcon = document.createElementNS(SVG_NAMESPACE, 'svg');
   skillIcon.setAttribute('aria-hidden', 'true');
   skillIcon.setAttribute('fill', 'currentColor');
   skillIcon.setAttribute('viewBox', '0 0 1104 1024');
-  skillIcon.setAttribute('class', 'icon-NW_icon_jineng1 absolute h-3 w-3 transition-opacity group-hover:opacity-0');
+  skillIcon.setAttribute('class', 'icon-NW_icon_jineng1 absolute h-4 w-4 transition-opacity group-hover:opacity-0');
   const skillIconPath = document.createElementNS(SVG_NAMESPACE, 'path');
   skillIconPath.setAttribute('d', SKILL_SELECTION_ICON_PATH);
   skillIcon.appendChild(skillIconPath);
   const removeIcon = document.createElement('span');
-  removeIcon.className = 'absolute inline-flex h-3 w-3 items-center justify-center text-sm leading-none opacity-0 transition-opacity group-hover:opacity-100';
+  removeIcon.className = 'absolute inline-flex h-4 w-4 items-center justify-center text-base leading-none opacity-0 transition-opacity group-hover:opacity-100';
   removeIcon.textContent = '\u00d7';
   iconWrap.append(skillIcon, removeIcon);
 
@@ -197,9 +214,38 @@ const createSkillNode = (skill: InlineSkillEditorSkill): HTMLButtonElement => {
   return button;
 };
 
+const createKitNode = (kit: InlineSkillEditorKit): HTMLButtonElement => {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.contentEditable = 'false';
+  button.setAttribute(KIT_ATTRIBUTE, kit.id);
+  button.setAttribute('aria-label', `${i18nService.t('clearKit')}: ${kit.name}`);
+  button.className = PROMPT_KIT_BADGE_CLASS;
+
+  const iconWrap = document.createElement('span');
+  iconWrap.className = 'relative inline-flex h-4 w-4 shrink-0 items-center justify-center';
+  const kitIcon = document.createElement('i');
+  kitIcon.setAttribute('aria-hidden', 'true');
+  kitIcon.className = 'iconfont icon-NW_icon_zhuanjiataojian absolute inline-flex h-4 w-4 items-center justify-center transition-opacity group-hover:opacity-0';
+  kitIcon.style.fontSize = '16px';
+  kitIcon.style.lineHeight = '1';
+  const removeIcon = document.createElement('span');
+  removeIcon.setAttribute('aria-hidden', 'true');
+  removeIcon.className = 'absolute inline-flex h-4 w-4 items-center justify-center text-base leading-none opacity-0 transition-opacity group-hover:opacity-100';
+  removeIcon.textContent = '\u00d7';
+  iconWrap.append(kitIcon, removeIcon);
+
+  const label = document.createElement('span');
+  label.className = 'min-w-0 truncate';
+  label.textContent = kit.name;
+  button.append(iconWrap, label);
+  return button;
+};
+
 const InlineSkillEditor = forwardRef<InlineSkillEditorHandle, InlineSkillEditorProps>(({
   value,
   skills,
+  kits = EMPTY_KITS,
   placeholder,
   disabled = false,
   className = '',
@@ -211,12 +257,14 @@ const InlineSkillEditor = forwardRef<InlineSkillEditorHandle, InlineSkillEditorP
   onKeyDown,
   onPaste,
   onRemoveSkill,
+  onRemoveKit,
 }, ref) => {
   const editorRef = useRef<HTMLDivElement>(null);
   const savedRangeRef = useRef<Range | null>(null);
   const restoreCaretToEndRef = useRef(false);
   const initializedRef = useRef(false);
   const skillsSignatureRef = useRef('');
+  const kitsSignatureRef = useRef('');
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
 
@@ -258,16 +306,20 @@ const InlineSkillEditor = forwardRef<InlineSkillEditorHandle, InlineSkillEditorP
     // Skills are visual context prefixes. Keep them before the editable prompt
     // so the prompt text and caret always remain on their right.
     editor.replaceChildren();
+    kits.forEach((kit) => editor.appendChild(createKitNode(kit)));
     skills.forEach((skill) => editor.appendChild(createSkillNode(skill)));
     editor.appendChild(document.createTextNode(text));
-  }, [skills]);
+  }, [kits, skills]);
 
   useLayoutEffect(() => {
     const editor = editorRef.current;
     if (!editor) return;
-    const skillsSignature = skills.map(skill => skill.skillKey).join('\u0000');
+    const skillsSignature = JSON.stringify(skills);
     const skillsChanged = skillsSignatureRef.current !== skillsSignature;
     skillsSignatureRef.current = skillsSignature;
+    const kitsSignature = JSON.stringify(kits);
+    const kitsChanged = kitsSignatureRef.current !== kitsSignature;
+    kitsSignatureRef.current = kitsSignature;
     if (!initializedRef.current) {
       rebuild(value);
       initializedRef.current = true;
@@ -275,7 +327,11 @@ const InlineSkillEditor = forwardRef<InlineSkillEditorHandle, InlineSkillEditorP
       return;
     }
 
-    if (skillsChanged) {
+    const renderedKitIds = new Set(
+      Array.from(editor.querySelectorAll<HTMLElement>(`[${KIT_ATTRIBUTE}]`))
+        .map(node => node.getAttribute(KIT_ATTRIBUTE) ?? ''),
+    );
+    if (skillsChanged || kitsChanged || kits.some(kit => !renderedKitIds.has(kit.id))) {
       rebuild(value);
       setCaretAtEditorEnd();
       return;
@@ -316,7 +372,7 @@ const InlineSkillEditor = forwardRef<InlineSkillEditorHandle, InlineSkillEditorP
       restoreCaretToEndRef.current = false;
       setCaretAtEditorEnd();
     }
-  }, [rebuild, setCaretAtEditorEnd, skills, value]);
+  }, [kits, rebuild, setCaretAtEditorEnd, skills, value]);
 
   useEffect(() => {
     const editor = editorRef.current;
@@ -361,6 +417,7 @@ const InlineSkillEditor = forwardRef<InlineSkillEditorHandle, InlineSkillEditorP
   }), [emitChange, setCaretAtEditorEnd, setCaretPosition, value]);
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (disabled) return;
     if ((event.key === 'Backspace' || event.key === 'Delete') && !event.nativeEvent.isComposing) {
       const selection = window.getSelection();
       const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
@@ -375,10 +432,14 @@ const InlineSkillEditor = forwardRef<InlineSkillEditorHandle, InlineSkillEditorP
           if (event.key === 'Delete' && range.startOffset === (container.textContent ?? '').length) adjacent = container.nextSibling;
         }
         adjacent = findAdjacentContentNode(adjacent, event.key === 'Backspace' ? 'previous' : 'next');
-        if (isSkillNode(adjacent)) {
+        if (isContextNode(adjacent)) {
           event.preventDefault();
           restoreCaretToEndRef.current = true;
-          onRemoveSkill(adjacent.getAttribute(SKILL_ATTRIBUTE) ?? '');
+          if (adjacent.hasAttribute(KIT_ATTRIBUTE)) {
+            onRemoveKit?.(adjacent.getAttribute(KIT_ATTRIBUTE) ?? '');
+          } else {
+            onRemoveSkill(adjacent.getAttribute(SKILL_ATTRIBUTE) ?? '');
+          }
           return;
         }
       }
@@ -391,7 +452,13 @@ const InlineSkillEditor = forwardRef<InlineSkillEditorHandle, InlineSkillEditorP
   };
 
   const handleEditorClick = (event: React.MouseEvent<HTMLDivElement>) => {
+    if (disabled) return;
     const editor = event.currentTarget;
+    const kitNode = (event.target as HTMLElement).closest<HTMLElement>(`[${KIT_ATTRIBUTE}]`);
+    if (kitNode) {
+      onRemoveKit?.(kitNode.getAttribute(KIT_ATTRIBUTE) ?? '');
+      return;
+    }
     const skillNode = (event.target as HTMLElement).closest<HTMLElement>(`[${SKILL_ATTRIBUTE}]`);
     if (skillNode) {
       onRemoveSkill(skillNode.getAttribute(SKILL_ATTRIBUTE) ?? '');
@@ -422,7 +489,7 @@ const InlineSkillEditor = forwardRef<InlineSkillEditorHandle, InlineSkillEditorP
 
   return (
     <div className={wrapperClassName} onMouseDown={handleWrapperMouseDown}>
-      {!value && skills.length === 0 && (
+      {!value && skills.length === 0 && kits.length === 0 && (
         <div
           className={`${placeholderClassName} cowork-prompt-placeholder pointer-events-none absolute inset-0 text-secondary/60`}
           style={{ ...style, textIndent: undefined }}

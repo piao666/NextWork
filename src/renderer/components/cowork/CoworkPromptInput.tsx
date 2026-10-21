@@ -1,6 +1,5 @@
 import {
   ArrowTurnDownRightIcon,
-  CheckIcon,
   ChevronDownIcon,
   ChevronRightIcon,
   ExclamationTriangleIcon,
@@ -138,8 +137,10 @@ import {
 import Modal from '../common/Modal';
 import EditIcon from '../icons/EditIcon';
 import GoalIcon from '../icons/GoalIcon';
+import ModelSelectionCheckIcon from '../icons/ModelSelectionCheckIcon';
 import PaperClipIcon from '../icons/PaperClipIcon';
 import PlanModeIcon from '../icons/PlanModeIcon';
+import SkillSelectionIcon from '../icons/SkillSelectionIcon';
 import TaskPauseIcon from '../icons/TaskPauseIcon';
 import TrashIcon from '../icons/TrashIcon';
 import XMarkIcon from '../icons/XMarkIcon';
@@ -2328,9 +2329,9 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       dispatch(setActiveSkillIds(bindAgent.skillIds));
     }
     dispatch(setActiveKitIds(draftKitIdsForKey || []));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
     // draftIsScheduledTaskSession 入依赖是刻意的：会话摘要/会话本体晚于 draftKey 挂上时
     // 要重跑一次，把第一帧误灌进来的员工技能清掉。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draftKey, draftIsScheduledTaskSession]); // intentionally only trigger on session/draft switch
 
   // Persist active kit IDs to draft store
@@ -5054,28 +5055,28 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
             >
               <i
                 aria-hidden="true"
-                className="iconfont icon-Nw_icon_moshi inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center text-[#181818] dark:text-[#f5f5f5]"
-                style={{ fontSize: 14, lineHeight: 1 }}
+                className="iconfont icon-Nw_icon_moshi inline-flex h-4 w-4 shrink-0 items-center justify-center text-[#181818] dark:text-[#f5f5f5]"
+                style={{ fontSize: 16, lineHeight: 1 }}
               />
               <span className="min-w-0 flex-1 truncate">{i18nService.t('coworkMode')}</span>
               <ChevronRightIcon className="h-2.5 w-2.5 shrink-0 text-[#585858] dark:text-secondary" />
             </button>
 
-            <div className="invisible absolute left-full top-0 z-[10001] h-[148px] w-[188px] pl-2 opacity-0 transition-opacity group-hover/mode:visible group-hover/mode:opacity-100 group-focus-within/mode:visible group-focus-within/mode:opacity-100">
+            <div className="invisible absolute left-full top-0 z-[10001] w-[188px] pl-2 opacity-0 transition-opacity group-hover/mode:visible group-hover/mode:opacity-100 group-focus-within/mode:visible group-focus-within/mode:opacity-100">
               <div
-                className="h-[148px] w-[180px] rounded-xl border border-[#EBEBEB] bg-white p-4 shadow-popover dark:border-[#343842] dark:bg-[#181a1f]"
+                className="w-[180px] rounded-xl border border-[#EBEBEB] bg-white p-4 shadow-popover dark:border-[#343842] dark:bg-[#181a1f]"
                 role="menu"
               >
                 <p className="h-10 w-[148px] text-xs leading-5 text-[#868686] dark:text-secondary">
                   {i18nService.t('coworkDefaultModeDescription')}
                 </p>
                 <div className="my-[11.5px] h-px w-[148px] bg-[#EBEBEB] dark:bg-[#343842]" />
-                <div className="flex h-[52px] w-[148px] flex-col gap-2">
+                <div className="-mx-2 flex flex-col gap-2">
                   <button
                     type="button"
                     onClick={handleToggleGoalMode}
                     disabled={disabled || voiceInputLocksEditing || !onGoalCommand}
-                    className="flex h-[22px] w-full items-center justify-between text-[13px] text-black disabled:cursor-not-allowed disabled:opacity-50 dark:text-white"
+                    className="prompt-mode-option flex h-8 w-full shrink-0 items-center justify-between rounded-md px-2 text-[13px] text-black transition-colors disabled:cursor-not-allowed disabled:opacity-50 dark:text-white"
                     role="menuitemcheckbox"
                     aria-checked={goalInputActive}
                   >
@@ -5097,7 +5098,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                     type="button"
                     onClick={handleTogglePlanMode}
                     disabled={disabled || isStreaming || voiceInputLocksEditing}
-                    className="flex h-[22px] w-full items-center justify-between text-[13px] text-black disabled:cursor-not-allowed disabled:opacity-50 dark:text-white"
+                    className="prompt-mode-option flex h-8 w-full shrink-0 items-center justify-between rounded-md px-2 text-[13px] text-black transition-colors disabled:cursor-not-allowed disabled:opacity-50 dark:text-white"
                     role="menuitemcheckbox"
                     aria-checked={isPlanMode}
                   >
@@ -5132,11 +5133,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
               aria-haspopup="menu"
               aria-expanded={showSkillsPopover}
             >
-              <i
-                aria-hidden="true"
-                className="iconfont icon-NW_icon_jineng inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center text-[#181818] dark:text-[#f5f5f5]"
-                style={{ fontSize: 14, lineHeight: 1 }}
-              />
+              <SkillSelectionIcon className="h-4 w-4 shrink-0 text-[#181818] dark:text-[#f5f5f5]" />
               <span className="min-w-0 flex-1 truncate">{i18nService.t('useSkill')}</span>
               <ChevronRightIcon className="h-2.5 w-2.5 shrink-0 text-[#585858] dark:text-secondary" />
             </button>
@@ -5252,7 +5249,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
           {kitsButton}
         </div>
       </Tooltip>
-      <Tooltip content={i18nService.t('mediaModelPicker')} position={TooltipPosition.Top} delay={250} disabled={mediaModelPickerOpen} contentClassName="bg-[#1d222e]/85 text-[#eef0f4] border-white/10 backdrop-blur-none">
+      <Tooltip content={i18nService.t('mediaModelPicker')} position={TooltipPosition.Top} delay={250} disabled={useUnifiedLargeInputControls || mediaModelPickerOpen} contentClassName="bg-[#1d222e]/85 text-[#eef0f4] border-white/10 backdrop-blur-none">
         <div
           ref={poolMediaRef}
           className={`flex h-[34px] shrink-0 items-center justify-center ${useUnifiedLargeInputControls ? 'w-auto' : 'w-[34px]'} ${poolMediaVisible ? '' : 'hidden'}`}
@@ -5687,7 +5684,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     </div>
   ) : null;
 
-  const hasActiveNonSkillContext = hasActiveKits || isPlanMode || goalInputActive || steerInputActive;
+  const hasActiveNonSkillContext = isPlanMode || goalInputActive || steerInputActive;
   const activeContextRow = isLarge && hasActiveNonSkillContext ? (
     <div
       className={`flex cursor-text flex-wrap items-center gap-x-2 gap-y-1 px-4 ${isCompact ? 'pt-2' : 'pt-4'}`}
@@ -5698,7 +5695,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         }
       }}
     >
-      <ActiveKitBadge />
+      {steerInputActive && <ActiveKitBadge />}
       {goalModeBadge}
       {planModeBadge}
       {steerModeBadge}
@@ -5732,6 +5729,10 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
               ref={inlineEditorRef}
               value={value}
               skills={inlineSkills}
+              kits={activeKitIds.flatMap((kitId) => {
+                const kit = marketplaceKits.find(item => item.id === kitId);
+                return kit ? [{ id: kit.id, name: resolveLocalizedText(kit.name) }] : [];
+              })}
               placeholder={voiceRecordingUiState.shouldHideInputPlaceholder ? '' : textareaPlaceholderText}
               disabled={disabled || voiceInputLocksEditing}
               className={`${textareaClass} relative z-10`}
@@ -5763,6 +5764,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
               onKeyDown={(event) => handleKeyDown(event as unknown as React.KeyboardEvent<HTMLTextAreaElement>)}
               onPaste={(event) => handlePaste(event as unknown as React.ClipboardEvent<HTMLTextAreaElement>)}
               onRemoveSkill={(skillId) => dispatch(toggleActiveSkill(skillId))}
+              onRemoveKit={(kitId) => dispatch(toggleActiveKit(kitId))}
             />
           );
         }
@@ -5827,7 +5829,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         <button
           type="button"
           onClick={() => handleFolderSelectButton(showFolderMenu)}
-          className={`flex h-7 items-center rounded-lg text-[13px] text-secondary transition-colors hover:bg-background/80 hover:text-foreground ${
+          className={`flex h-7 items-center rounded-lg text-[13px] text-secondary transition-colors hover:bg-surface-raised hover:text-foreground ${
             isReadOnlyContextCompact
               ? 'w-7 flex-none justify-start'
               : 'min-w-0 shrink gap-1.5 pl-0 pr-2'
@@ -5845,7 +5847,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
               {truncatePath(workingDirectory, ContextLabelMaxLength.Folder)}
             </span>
           )}
-          {!isReadOnlyContextCompact && <ChevronDownIcon className="h-3.5 w-3.5 shrink-0" />}
+          {!isReadOnlyContextCompact && <ChevronDownIcon className={`h-3.5 w-3.5 shrink-0 transition-transform duration-200 ${showFolderMenu ? 'rotate-180' : ''}`} />}
         </button>
         <FolderSelectorPopover
           isOpen={showFolderMenu}
@@ -6149,11 +6151,12 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                         });
                         setShowFolderMenu(!showFolderMenu);
                       }}
-                      className={`flex h-7 max-w-[260px] items-center gap-1.5 rounded-lg pl-0 pr-2 text-[13px] transition-colors ${
+                      aria-expanded={showFolderMenu}
+                      className={`flex h-7 max-w-[260px] items-center gap-1.5 rounded-lg px-2 text-[13px] transition-colors hover:bg-surface-raised ${
                         showFolderRequiredWarning
                           ? 'ring-1 ring-warning text-warning animate-shake'
-                          : `text-secondary hover:bg-background/80 hover:text-foreground ${
-                            showFolderMenu ? 'bg-background/80 text-foreground' : ''
+                          : `text-secondary hover:text-foreground ${
+                            showFolderMenu ? 'bg-surface-raised text-foreground' : ''
                           }`
                       }`}
                     >
@@ -6165,7 +6168,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                       <span className="min-w-0 truncate">
                         {truncatePath(workingDirectory, ContextLabelMaxLength.Folder)}
                       </span>
-                      <ChevronDownIcon className="h-3.5 w-3.5 shrink-0" />
+                      <ChevronDownIcon className={`h-3.5 w-3.5 shrink-0 transition-transform duration-200 ${showFolderMenu ? 'rotate-180' : ''}`} />
                     </button>
                     <FolderSelectorPopover
                       isOpen={showFolderMenu}
@@ -6192,9 +6195,10 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                       });
                       setShowAgentMenu(!showAgentMenu);
                     }}
-                    className={`flex h-7 items-center gap-1.5 rounded-lg px-2 text-[13px] text-secondary transition-colors hover:bg-background/80 hover:text-foreground ${
-                      showAgentMenu ? 'bg-background/80 text-foreground' : ''
+                    className={`flex h-7 items-center gap-1.5 rounded-lg px-2 text-[13px] text-secondary transition-colors hover:bg-surface-raised hover:text-foreground ${
+                      showAgentMenu ? 'bg-surface-raised text-foreground' : ''
                     }`}
+                    aria-expanded={showAgentMenu}
                     aria-label={i18nService.t('coworkSelectAgent')}
                     title={`${i18nService.t('coworkCurrentAgent')}: ${currentAgentName}`}
                   >
@@ -6210,7 +6214,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                       <AgentContextAvatar agent={currentAgentForDisplay} />
                     )}
                     <span className="min-w-0 truncate">{homeContextAgentName}</span>
-                    <ChevronDownIcon className="h-3.5 w-3.5 shrink-0" />
+                    <ChevronDownIcon className={`h-3.5 w-3.5 shrink-0 transition-transform duration-200 ${showAgentMenu ? 'rotate-180' : ''}`} />
                   </button>
                   {showAgentMenu && (
                     <div
@@ -6224,13 +6228,16 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                             key={agent.id}
                             type="button"
                             onClick={() => handleSelectAgent(agent.id)}
+                            aria-pressed={isSelectedAgent}
                             className={`flex w-full items-center gap-2 px-3 py-2 text-left text-sm transition-colors hover:bg-surface-raised ${
                               isSelectedAgent ? 'bg-surface-raised/70 text-foreground' : 'text-foreground'
                             }`}
                           >
                             <AgentContextAvatar agent={agent} />
                             <span className="min-w-0 flex-1 truncate">{getAgentDisplayName(agent)}</span>
-                            {isSelectedAgent && <CheckIcon className="h-4 w-4 shrink-0 text-primary" />}
+                            <span aria-hidden="true" className="flex h-4 w-4 shrink-0 items-center justify-center">
+                              {isSelectedAgent && <ModelSelectionCheckIcon />}
+                            </span>
                           </button>
                         );
                       })}

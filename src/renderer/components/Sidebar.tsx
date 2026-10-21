@@ -710,12 +710,29 @@ const Sidebar: React.FC<SidebarProps> = ({
                       setSkillsMenuPosition(null);
                       item.action();
                     }}
-                    className={`sidebar-interactive-row sidebar-navigation-item flex h-[38px] w-36 items-center gap-[4px] rounded-lg px-2 text-left text-[14px] font-[400] leading-5 text-[#181818] transition-colors dark:text-foreground ${
-                      activeView === item.key ? 'sidebar-navigation-item-selected' : ''
-                    }`}
+                    aria-current={activeView === item.key ? 'page' : undefined}
+                    className="sidebar-interactive-row sidebar-navigation-item flex h-[38px] w-36 items-center gap-[4px] rounded-lg px-2 text-left text-[14px] font-[400] leading-5 text-[#181818] transition-colors dark:text-foreground"
                   >
                     <i className={`iconfont ${item.icon} inline-flex h-4 w-4 shrink-0 items-center justify-center`} style={{ fontSize: 16, lineHeight: 1 }} aria-hidden="true" />
                     <span className="font-[400]">{item.label}</span>
+                    {activeView === item.key && (
+                      <svg
+                        aria-hidden="true"
+                        width="9"
+                        height="7"
+                        viewBox="0 0 9 7"
+                        fill="none"
+                        className="ml-auto h-[7px] w-[9px] shrink-0 text-[#294AFB]"
+                      >
+                        <path
+                          d="M0.75 3.5 3.25 6.25 8.25 0.75"
+                          stroke="currentColor"
+                          strokeWidth="1.5"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                      </svg>
+                    )}
                   </button>
                 ))}
               </div>

@@ -11,13 +11,13 @@ const { setWelcomeGifPause } = require('../scripts/set-welcome-gif-pause.cjs') a
 };
 const gif = readFileSync(path.resolve('public/new/logo-input.gif'));
 
-test('plays all 97 frames then holds the final frame for 10 additional seconds', async () => {
+test('plays all 97 frames then holds the final frame for 3 additional seconds', async () => {
   const metadata = await sharp(gif, { animated: true }).metadata();
   expect(metadata.pages).toBe(97);
   expect(metadata.loop).toBe(0);
   expect(metadata.delay?.slice(0, -1)).toEqual(Array(96).fill(40));
-  expect(metadata.delay?.at(-1)).toBe(10_040);
-  expect(metadata.delay?.reduce((total, delay) => total + delay, 0)).toBe(13_880);
+  expect(metadata.delay?.at(-1)).toBe(3_040);
+  expect(metadata.delay?.reduce((total, delay) => total + delay, 0)).toBe(6_880);
 });
 
 test('applying the pause repeatedly does not grow or re-encode the asset', () => {

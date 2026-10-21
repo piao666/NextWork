@@ -5,13 +5,7 @@ import { i18nService } from '../../services/i18n';
 import { resolveLocalizedText } from '../../services/skill';
 import { RootState } from '../../store';
 import { toggleActiveKit } from '../../store/slices/kitSlice';
-import {
-  ACTIVE_CONTEXT_BADGE_BUTTON_CLASS,
-  ACTIVE_CONTEXT_BADGE_ICON_CLASS,
-  ACTIVE_CONTEXT_BADGE_ICON_WRAP_CLASS,
-  ACTIVE_CONTEXT_BADGE_REMOVE_ICON_CLASS,
-} from '../common/activeContextBadgeStyles';
-import SidebarKitsIcon from '../icons/SidebarKitsIcon';
+import { PROMPT_KIT_BADGE_CLASS } from '../common/promptContextBadgeStyles';
 import XMarkIcon from '../icons/XMarkIcon';
 
 const ActiveKitBadge: React.FC = () => {
@@ -37,12 +31,12 @@ const ActiveKitBadge: React.FC = () => {
           type="button"
           key={kit.id}
           onClick={(e) => handleRemoveKit(e, kit.id)}
-          className={ACTIVE_CONTEXT_BADGE_BUTTON_CLASS}
+          className={PROMPT_KIT_BADGE_CLASS}
           title={i18nService.t('clearKit')}
         >
-          <span className={ACTIVE_CONTEXT_BADGE_ICON_WRAP_CLASS}>
-            <SidebarKitsIcon className={ACTIVE_CONTEXT_BADGE_ICON_CLASS} />
-            <XMarkIcon className={ACTIVE_CONTEXT_BADGE_REMOVE_ICON_CLASS} />
+          <span className="relative inline-flex h-4 w-4 shrink-0 items-center justify-center">
+            <i aria-hidden="true" className="iconfont icon-NW_icon_zhuanjiataojian inline-flex h-4 w-4 items-center justify-center transition-opacity group-hover:opacity-0" style={{ fontSize: 16, lineHeight: 1 }} />
+            <XMarkIcon className="absolute h-4 w-4 opacity-0 transition-opacity group-hover:opacity-100" />
           </span>
           <span className="min-w-0 truncate">
             {resolveLocalizedText(kit.name)}

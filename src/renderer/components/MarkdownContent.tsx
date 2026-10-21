@@ -13,6 +13,7 @@ import remarkMath from 'remark-math';
 
 import { i18nService } from '../services/i18n';
 import { type ShellActionResult, showShellFailureToast, showToast } from '../utils/localFileActions';
+import { getLocalServiceLinkIcon } from './artifacts/artifactIconPolicy';
 import { preprocessMarkdown, REMARK_GFM_NO_SINGLE_TILDE } from './artifacts/share/markdownPreprocess';
 import CodeBlock from './CodeBlock';
 import { getMarkdownFileLinkAppearance } from './markdownFileLinkAppearance';
@@ -718,19 +719,13 @@ const createMarkdownComponents = (
           >
             {isDirectoryLink ? (
               <FolderIcon className="h-3.5 w-3.5 shrink-0" />
-            ) : !fileAppearance.icon ? (
+            ) : (
               <img
-                src={`${import.meta.env.BASE_URL}iconImg/nwIcon.webp`}
+                src={`${import.meta.env.BASE_URL}iconfont/artifacts/${fileAppearance.icon}.svg`}
                 alt=""
                 aria-hidden="true"
                 draggable={false}
                 className="my-0 h-3.5 w-3.5 shrink-0 object-contain"
-              />
-            ) : (
-              <i
-                aria-hidden="true"
-                className={`iconfont ${fileAppearance.icon} inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center`}
-                style={{ fontSize: 14, lineHeight: 1 }}
               />
             )}
             <span className="markdown-file-link min-w-0 flex-1 break-words [overflow-wrap:anywhere]">{children}</span>
@@ -751,6 +746,7 @@ const createMarkdownComponents = (
     }
 
     if (isExternalLink) {
+      const localServiceIcon = getLocalServiceLinkIcon(hrefValue);
       const handleExternalClick = async (e: React.MouseEvent<HTMLAnchorElement>) => {
         const openExternal = (window as any)?.electron?.shell?.openExternal;
         if (typeof openExternal !== 'function') {
@@ -773,6 +769,15 @@ const createMarkdownComponents = (
           className={LINK_CLASS_NAME}
           {...props}
         >
+          {localServiceIcon && (
+            <img
+              src={`${import.meta.env.BASE_URL}iconfont/artifacts/${localServiceIcon.inlineIcon}.svg`}
+              alt=""
+              aria-hidden="true"
+              draggable={false}
+              className="my-0 mr-1 inline-block h-3.5 w-3.5 align-middle object-contain"
+            />
+          )}
           {children}
         </a>
       );

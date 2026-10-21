@@ -1,0 +1,21 @@
+import { expect, test } from 'vitest';
+
+import { PROMPT_CONTEXT_BADGE_CLASS, PROMPT_KIT_BADGE_CLASS, PROMPT_SKILL_BADGE_CLASS } from './promptContextBadgeStyles';
+
+test('prompt kit and skill badges share the requested compact geometry', () => {
+  for (const className of [PROMPT_KIT_BADGE_CLASS, PROMPT_SKILL_BADGE_CLASS]) {
+    expect(className).toContain(PROMPT_CONTEXT_BADGE_CLASS);
+    for (const token of ['inline-flex', 'items-center', 'h-[22px]', 'px-2', 'py-[3px]', 'gap-1', 'rounded-[10px]', 'leading-[16px]']) {
+      expect(className.split(' ')).toContain(token);
+    }
+  }
+});
+
+test('kits use the blue treatment and skills keep their existing colors with explicit semibold text', () => {
+  expect(PROMPT_KIT_BADGE_CLASS).toContain('bg-[rgba(22,119,255,0.15)]');
+  expect(PROMPT_KIT_BADGE_CLASS).toContain('text-[#006AFF]');
+  expect(PROMPT_SKILL_BADGE_CLASS).toContain('bg-surface-raised');
+  expect(PROMPT_SKILL_BADGE_CLASS).toContain('text-black');
+  expect(PROMPT_SKILL_BADGE_CLASS).toContain('dark:text-foreground');
+  expect(PROMPT_SKILL_BADGE_CLASS).toContain('font-[600]');
+});
