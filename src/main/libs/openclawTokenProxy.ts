@@ -31,6 +31,17 @@ const PROXY_BIND_HOST = '127.0.0.1';
  * 放宽到 5 分钟。证据仍是「取出即清」（consume），只会作用于紧随其后的第一条错误。
  */
 const RECENT_QUOTA_ERROR_TTL_MS = 300_000;
+
+/**
+ * `ModelRequestFailed` 那条**宽兜底**翻案时要求的证据新鲜度（60s）。
+ *
+ * 与 RECENT_QUOTA_ERROR_TTL_MS 的 5 分钟宽窗口并存，因为两者的判据强度不同：
+ * 审核证据要翻的那条 key 若是窄判据（RequestParameterInvalid），宽窗口只会多救
+ * 几次真审核；但 ModelRequestFailed 是任何 `LLM request failed.` 都落的兜底，
+ * 本身零区分度，全靠「证据刚产生」定案 —— 窗口放宽就会把紧随其后的一次无关失败
+ * 误报成审核拒绝。60s 的依据是自愈链的重试间隔（1s/2s/4s）加单次请求耗时。
+ */
+export const CONTENT_INSPECTION_FRESHNESS_MS = 60_000;
 const GEMINI_FALLBACK_THOUGHT_SIGNATURE = 'skip_thought_signature_validator';
 /**
  * 「本机侧」的传输失败 —— 重试一次有意义，也据此给下游 `retryable` 与 503。
@@ -351,20 +362,39 @@ export function peekRecentOpenClawTokenProxyQuotaError(
 
 /**
  * 读最近一次「上游内容安全审核拒绝」的证据 —— **只读不消费**（理由见
- * OpenClawTokenProxyContentInspectionError 的注释）。返回 null 表示 TTL 内没有
+ * OpenClawTokenProxyContentInspectionError 的注释）。返回 null 表示窗口内没有
  * 这样一次拒绝。调用方（resolveOpenClawRuntimeError）不要自己再清它。
+ *
+ * `maxAgeMs` 缺省用 5 分钟那个宽窗口，两档的用途不同（2026-10-21 加第二档）：
+ *   - 宽窗口（缺省）：配 `RequestParameterInvalid` 那条**窄判据** —— 它认的是引擎
+ *     合成的 schema 模板，本身几乎不会误命中，窗口放宽只会多救几次真审核。
+ *   - 窄窗口（CONTENT_INSPECTION_FRESHNESS_MS）：配 `ModelRequestFailed` 那条
+ *     **宽兜底**，理由见该常量的注释。
  */
 export function peekRecentOpenClawTokenProxyContentInspectionError(
   now = Date.now(),
+  maxAgeMs = RECENT_QUOTA_ERROR_TTL_MS,
 ): OpenClawTokenProxyContentInspectionError | null {
   const error = recentContentInspectionError;
   if (!error) {
     return null;
   }
-  if (now - error.capturedAt > RECENT_QUOTA_ERROR_TTL_MS) {
+  if (now - error.capturedAt > maxAgeMs) {
     return null;
   }
   return error;
+}
+
+/**
+ * 只读「刚刚发生」的审核证据（CONTENT_INSPECTION_FRESHNESS_MS 窗口内）。
+ *
+ * 单独开这个入口，是为了让**宽兜底 key（ModelRequestFailed）的翻案**一眼能看出
+ * 用的是窄窗口 —— 调用点写成 `peekFresh…()` 就不必再传一个容易看漏的数字。
+ */
+export function peekFreshOpenClawTokenProxyContentInspectionError(
+  now = Date.now(),
+): OpenClawTokenProxyContentInspectionError | null {
+  return peekRecentOpenClawTokenProxyContentInspectionError(now, CONTENT_INSPECTION_FRESHNESS_MS);
 }
 
 function collectRequestBody(req: http.IncomingMessage): Promise<Buffer> {
@@ -1113,6 +1143,64 @@ function rememberQuotaError(error: Omit<OpenClawTokenProxyQuotaError, 'capturedA
   };
 }
 
+/**
+ * 记录一次「上游内容安全审核拒绝」的证据并返回规范化后的判词（供调用方写日志）。
+ *
+ * 输入侧与输出侧共用这一个槽位 —— 两侧形态完全不同，但语义是同一件事，对用户
+ * 都是「这次被安全审核拦了」：
+ *   - 输入侧：HTTP 400，正文带 `DataInspectionFailed`（scanProxyBodyForContentInspection）
+ *   - 输出侧：**HTTP 200**，正文正常，唯一信号是 SSE 末包的
+ *     `choices[].finish_reason === 'content_filter'`（recordContentFilterEvidenceIfAny）
+ */
+function rememberContentInspectionError(message: string, now = Date.now()): string {
+  const normalized = message.replace(/\s+/g, ' ').trim().slice(0, UPSTREAM_ERROR_BODY_LOG_LIMIT);
+  recentContentInspectionError = {
+    message: normalized,
+    capturedAt: now,
+  };
+  return normalized;
+}
+
+/**
+ * 读 SSE 包里的「输出侧内容审核」判词。
+ *
+ * ⚠️ 这条**不违反** scanProxyBodyForContentInspection 那条「别在成功响应上扫审核」的
+ * 纪律：那条纪律防的是**文本误判** —— 模型正经吐出的正文里出现「敏感内容」四个字
+ * 不算被审核，所以正文扫描只许挂在非 2xx 那条路上。这里读的是**协议字段**
+ * finish_reason，是上游对本次生成下的判词，不存在正文误判。
+ *
+ * 为什么必须由 proxy 取证（2026-10-21 生产实测，deptId 187 / glm-5.3）：引擎把这次
+ * 失败降级成通用的 `LLM request failed.` 再抛给 app —— `Provider finish_reason:
+ * content_filter` 只留在引擎自己的 stderr 与 transcript 里，app 侧一个字都收不到
+ * （实测 6 次全部如此）。归类器只能照那句通用模板说「模型请求失败…可以点重试再发
+ * 一次」，而重试必然被同样拦下：用户照做只会白等，一轮还白烧一个会话预算。
+ * 取证后由 openclawRuntimeAdapter 的 resolveOpenClawRuntimeError 翻案成 ContentFiltered。
+ */
+function recordContentFilterEvidenceIfAny(parsed: ParsedProxySSEPacket, now = Date.now()): void {
+  const { event, payload } = parsed;
+  if (!payload || payload === '[DONE]' || event === 'error') {
+    return;
+  }
+  try {
+    const decoded = JSON.parse(payload) as unknown;
+    if (!isRecord(decoded)) {
+      return;
+    }
+    for (const choice of toArray(decoded.choices)) {
+      if (isRecord(choice) && choice.finish_reason === 'content_filter') {
+        rememberContentInspectionError('Provider finish_reason: content_filter', now);
+        console.error(
+          '[OpenClawTokenProxy] upstream finished on content_filter (output-side safety '
+          + 'review); recording the evidence for error classification.',
+        );
+        return;
+      }
+    }
+  } catch {
+    // 非 JSON 的 SSE data（[DONE]、心跳等）不是审核信号。
+  }
+}
+
 function inspectProxySSEPacket(
   packet: string,
   now: number,
@@ -1123,6 +1211,10 @@ function inspectProxySSEPacket(
   if (quotaError) {
     rememberQuotaError(quotaError, now);
   }
+  // 与 quota 平行的一条取证：上游在 200 响应里把这次生成判成内容审核拦截
+  // （finish_reason=content_filter）。放在 scanState 判断之前 —— 这条证据跟
+  // 「有没有在跟踪终态」无关，没传 scanState 的调用点也要能取到。
+  recordContentFilterEvidenceIfAny(parsed, now);
   if (!scanState) {
     return;
   }
@@ -1189,13 +1281,10 @@ function scanProxyBodyForContentInspection(body: Buffer, now = Date.now()): void
   if (!isUpstreamContentInspectionError(text)) {
     return;
   }
-  recentContentInspectionError = {
-    message: text.replace(/\s+/g, ' ').trim().slice(0, UPSTREAM_ERROR_BODY_LOG_LIMIT),
-    capturedAt: now,
-  };
+  const recorded = rememberContentInspectionError(text, now);
   console.error(
     '[OpenClawTokenProxy] upstream rejected the request on content inspection; '
-    + `recording the evidence for error classification. body=${recentContentInspectionError.message}`,
+    + `recording the evidence for error classification. body=${recorded}`,
   );
 }
 

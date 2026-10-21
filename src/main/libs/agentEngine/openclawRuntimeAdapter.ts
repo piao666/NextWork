@@ -163,6 +163,7 @@ import {
 import {
   consumeRecentOpenClawTokenProxyQuotaError,
   getOpenClawTokenProxyPort,
+  peekFreshOpenClawTokenProxyContentInspectionError,
   peekRecentOpenClawTokenProxyContentInspectionError,
   peekRecentOpenClawTokenProxyQuotaError,
 } from '../openclawTokenProxy';
@@ -2981,12 +2982,34 @@ export function resolveOpenClawRuntimeError(
   // → 本函数的单参数调用）**根本不传 metadata**，只听 metadataClassifiedKey 会让
   // 定时任务这一侧漏掉翻案 —— 而定时任务正是这条 bug 的主场（5 次复现全在 cron 上）。
   const formatFailureKey = metadataClassifiedKey ?? classifyErrorKey(normalized);
+  // 引擎把审核拒绝降级成**两条不同的模板**，两条都要翻案，但判据强度差一个量级：
+  //   - RequestParameterInvalid —— 引擎把 HTTP 400 一律判成 schema 错时合成的模板
+  //     （`provider rejected the request schema or tool payload`）。**输入侧**审核
+  //     （DataInspectionFailed）走这条，窄判据，配 5 分钟宽窗口。
+  //   - ModelRequestFailed —— 引擎在「没有具体原因可报」时合成的通用模板
+  //     （`LLM request failed.`）。**输出侧**审核走这条：2026-10-21 生产实测
+  //     （deptId 187 / glm-5.3）上游 6 次回的都是 200 + finish_reason=content_filter，
+  //     引擎侧 `rawError=Provider finish_reason: content_filter` 只留在它自己的 stderr
+  //     与 transcript 里，app 收到的 errorDetail 恒为
+  //     `{"model":"glm-5.3","rawErrorMessage":"LLM request failed."}` —— 上游判词一个字
+  //     都没带过来。这条是零区分度的兜底，所以只认 60s 内刚产生的证据
+  //     （见 CONTENT_INSPECTION_FRESHNESS_MS 的注释），否则紧随其后的一次无关失败
+  //     会被误报成审核拒绝。
   if (formatFailureKey === CoworkErrorI18nKey.RequestParameterInvalid) {
     const rejected = peekRecentOpenClawTokenProxyContentInspectionError();
     if (rejected) {
       console.log(
         '[OpenClawRuntime] upstream content inspection rejected this request; '
         + 'classifying it as ContentFiltered instead of RequestParameterInvalid.',
+      );
+      return buildResolvedRuntimeErrorFromKey(CoworkErrorI18nKey.ContentFiltered);
+    }
+  } else if (formatFailureKey === CoworkErrorI18nKey.ModelRequestFailed) {
+    const rejected = peekFreshOpenClawTokenProxyContentInspectionError();
+    if (rejected) {
+      console.log(
+        '[OpenClawRuntime] upstream finished this generation on content_filter; '
+        + 'classifying it as ContentFiltered instead of ModelRequestFailed.',
       );
       return buildResolvedRuntimeErrorFromKey(CoworkErrorI18nKey.ContentFiltered);
     }
@@ -10194,7 +10217,9 @@ this.logAssistantModelLabel(
 
     // 翻案之后，技术摘要（错误条副标题那行 `模型 | 错误描述`）也要跟着换成
     // **上游那句原文** —— 只改主文案会留下这个现场（2026-09-28 15:59 用户截图）：
-    //   第一行「当前内容未通过模型服务的安全审核，请调整内容后重试。」（翻案结果）
+    //   第一行「当前内容未通过模型服务的安全审核，请调整内容后重试。」（翻案结果；
+    //   ⚠️ 录的是**当时**那句话，文案已于 2026-10-21 改成不引导重试的版本 ——
+    //   这条错误不再给重试按钮，见 coworkActiveError 的 contentFiltered）
     //   第二行「deepseek-v4-flash-0731 | LLM 请求失败: provider rejected the request
     //          schema or tool payload.」（引擎合成的模板）
     // 两句并排是**互相矛盾**的：一个说内容有问题，一个说请求格式有问题。副标题的
@@ -16589,6 +16614,32 @@ this.logAssistantModelLabel(
     const session = this.store.getSession(sessionId);
     if (!session) return notRetrying('session-missing');
 
+    // 内容安全审核拒绝：**重试必然被同样拦下，一次都不值得发**（2026-10-21 上线）。
+    //
+    // 线上现场（deptId 187 / glm-5.3，10-21 09:57 起）：输入侧先被 400
+    // DataInspectionFailed 拒了一次，随后 6 次全部被输出侧 content_filter 拦下，
+    // 客户端每次在 1~4s 后原样重发 —— 十分钟里白烧 6 次请求和一个完整的会话预算
+    // （日志实测 input tokens 从 207k 一路涨到 270k，因为每次失败留下的拒答文本
+    // 又进了下一轮上下文），而用户最后拿到的还是那句「可以点重试再发一次」。
+    //
+    // 审核是**确定性**的：同一份上下文重发多少次都过不去，唯一能改的是内容本身。
+    // 所以这里不落「同模型重试」，也不落「换模型」—— 换模型同样会把这份上下文
+    // 再送一遍审核，而「换模型必解」那档（switch-now）的语义是「模型被拿走 /
+    // 下游结构性失败」，与本形态无关。
+    //
+    // 判据走 proxy 的取证（引擎把上游判词降级成了通用的 `LLM request failed.`，
+    // 推导见 openclawTokenProxy 里 recordContentFilterEvidenceIfAny 的注释），
+    // 且只认「引擎降级模板 + 新鲜证据」，避免误伤无关失败 —— 见
+    // resolveContentInspectionEvidence 的注释。
+    const inspectionEvidence = this.resolveContentInspectionEvidence(input);
+    if (inspectionEvidence) {
+      return notRetrying(
+        'content-inspection',
+        `the provider blocked this request on content safety (evidence="${inspectionEvidence}"); `
+        + 're-sending the same content hits the same block',
+      );
+    }
+
     /**
      * 手选态（非 auto）：**只关掉「换模型」那一半，同模型重试照走**
      * （2026-10-20 用户改判，推翻 2026-10-14 的「一个字都不动」）。
@@ -16737,6 +16788,35 @@ this.logAssistantModelLabel(
    *
    * 文本判据与 isProviderRuntimeFailureChatError 的兜底那一条完全相同（同一条规则表）。
    */
+  /**
+   * 这次失败是不是「上游内容安全审核拒绝」—— 供自愈链判断「重试还有没有意义」。
+   *
+   * 命中就返回证据判词，否则 null。**只认引擎那两条降级模板**，别的失败一概不认：
+   * 本条判据的落点是「不要白重试」，判宽了就会把一次本来能自愈的失败掐死在终态，
+   * 那比多试几次更糟。
+   *
+   * 两条模板的窗口强度不同（宽窗口 / 60s 窄窗口）及各自动机，见
+   * peekFreshOpenClawTokenProxyContentInspectionError 的注释。
+   *
+   * 为什么不复用 resolveOpenClawRuntimeError 的翻案结果：那条路是**展示**用的，
+   * 读的是 metadata 里已经落好的 key；这里判的是**还没落库**的实时错误文本，
+   * 两者入口不同，共用会把时序搅在一起。
+   */
+  private resolveContentInspectionEvidence(input: {
+    errorMessage?: string | null;
+  }): string | null {
+    const text = input.errorMessage?.trim();
+    if (!text) return null;
+    const key = classifyErrorKey(text);
+    if (key === CoworkErrorI18nKey.RequestParameterInvalid) {
+      return peekRecentOpenClawTokenProxyContentInspectionError()?.message ?? null;
+    }
+    if (key === CoworkErrorI18nKey.ModelRequestFailed) {
+      return peekFreshOpenClawTokenProxyContentInspectionError()?.message ?? null;
+    }
+    return null;
+  }
+
   private isEngineWatchdogOwnedTimeout(errorMessage: string | null | undefined): boolean {
     const text = errorMessage?.trim();
     if (!text) return false;

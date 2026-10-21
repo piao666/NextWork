@@ -130,6 +130,19 @@ export interface ActiveCoworkError {
    */
   contextOverflow: boolean;
   /**
+   * 这一轮是被**上游内容安全审核**拦下来的（判据见 isContentFilteredMessage）。
+   *
+   * 2026-10-21 用户拍板（冯岩现场，Mac 会话 918493c7 诊断包）：这类失败**只给一句
+   * 友好提示，不给重试入口** —— 错误条照常显示，但主按钮整条不渲染（消费方在
+   * CoworkSessionDetail 的通用错误条分支里）。
+   *
+   * 为什么不能照旧给「重试」：那颗按钮的动作恒为**把上一条用户消息原样再发一次**，
+   * 而拦下它的正是那条消息本身（连同它带进来的文档 / 表格内容）。用户当场连着点了
+   * 六次，六次原样被拦，输入 token 从 207k 涨到 270k，会话预算跑完，拿到的还是同一句话。
+   * 后端同日的结论也是这句：「这种情况按之前的友好提示」，不要让用户重试。
+   */
+  contentFiltered: boolean;
+  /**
    * 错误之前最近一条 user 消息的原文，重试就是把它原样再发一次。
    * 错误条按钮恒为重试（见 CoworkErrorActionKind），所以它始终是重试载荷；
    * 为空时按钮置灰 —— 没有可重发的上一条。
@@ -333,6 +346,31 @@ const findRetrySourceIndex = (
 const messageErrorText = (message: CoworkMessage): string => {
   const errorText = typeof message.metadata?.error === 'string' ? message.metadata.error : '';
   return errorText || message.content;
+};
+
+/**
+ * 这条错误是不是**上游内容安全审核**拦下来的。
+ *
+ * 两个来路（同一件事，位置不同）：
+ *   1. 输入侧 —— 上游 HTTP 400 `data_inspection_failed`，原文形如
+ *      `<400> ***.***.DataInspectionFailed: Input text data may contain inappropriate
+ *      content.`；
+ *   2. 输出侧 —— 上游 HTTP **200** 就把这次生成判掉了（SSE `choices[].finish_reason
+ *      === 'content_filter'`），状态码上看不出来，引擎留下的原文是
+ *      `Provider finish_reason: content_filter`。
+ * 两条都落在 common/coworkErrorClassify.ts 里 ContentFiltered 那条**宽规则**内。
+ *
+ * 判据顺序与 hasNamedCause 同源 —— **文案会漂移、key 不会**：先认主进程落库的
+ * `metadata.errorKey`（2026-10-14 起就有），历史消息没有这个字段时再退回按引擎原文
+ * 分类。刻意不走「按文案字符串比」那条路：主进程与渲染侧两张 coworkError* 文案表
+ * 之间没有任何同步机制，措辞一分叉这个判据就永远为假，而它一为假，按钮就又会回来。
+ */
+const isContentFilteredMessage = (message: CoworkMessage): boolean => {
+  const metadataErrorKey = typeof message.metadata?.errorKey === 'string'
+    ? message.metadata.errorKey.trim()
+    : '';
+  if (metadataErrorKey === CoworkErrorI18nKey.ContentFiltered) return true;
+  return classifyErrorKey(messageErrorText(message)) === CoworkErrorI18nKey.ContentFiltered;
 };
 
 /**
@@ -1206,6 +1244,7 @@ export const resolveActiveCoworkError = (
       outputLimitStopped: errorGroup.some(isOutputLimitStopMessage),
       outputLimitNoSpace: errorGroup.some(isOutputLimitNoSpaceMessage),
       contextOverflow: errorGroup.some(isContextOverflowMessage),
+      contentFiltered: errorGroup.some(isContentFilteredMessage),
       retryPrompt: retrySource && hasText(retrySource.content) ? retrySource.content : null,
       retryPayload: {
         skillIds: retrySource?.metadata?.skillIds,

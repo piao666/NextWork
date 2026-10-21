@@ -261,7 +261,16 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // 原「当前话题可能包含敏感内容，请换个话题后重试。」对定时任务不可执行
     // （那边要改的是任务提示词/素材）。⚠️ 不要再改回「换个话题」，
     // 详见 common/coworkErrorClassify.ts 里 isUpstreamContentInspectionError 的注释。
-    coworkErrorContentFiltered: '当前内容未通过模型服务的安全审核，请调整内容后重试。',
+    //
+    // 2026-10-21 再改：把「重试」两个字去掉了，并写明**本轮已停止**。起因是冯岩的现场
+    // （Mac 会话 918493c7）：错误条上那颗「重试」的动作是**把上一条用户消息原样再发
+    // 一次**，而拦下它的正是那条消息本身 —— 她连着点了六次，六次原样被拦，输入 token
+    // 从 207k 涨到 270k。后端同日的结论也是「这种情况按之前的友好提示」。
+    // 按钮那半边已由 coworkActiveError 的 contentFiltered 摘掉（消费方在
+    // CoworkSessionDetail 的通用错误条分支），所以文案这里也不能再把人往重试上引 ——
+    // 两处是同一条要求的两半，别只改一边。
+    // ⚠️ 改这条时同步 src/renderer/services/i18n.ts 里的同名 key（两张表无同步机制）。
+    coworkErrorContentFiltered: '当前内容未通过模型服务的安全审核，本轮已停止。请调整相关内容后重新发送。',
     coworkErrorMultimodalContentUnavailable: '附件内容读取失败，请确认文件可访问后重新发送。',
     coworkErrorResourceUnavailable: '请求的服务或资源不可用，请切换模型后重试。',
     coworkErrorRequestParameterInvalid: '请求内容异常，请重新发送或新建对话后重试。',
@@ -881,8 +890,10 @@ browserCredentialApprovalHeader: 'Saved login',
       'The model service is temporarily busy or at capacity. Please try again later.',
     // Changed 2026-09-28; keep in sync with the Chinese entry above and with
     // renderer/services/i18n.ts. Do not revert to "try a different topic".
+    // Changed again 2026-10-21: the retry button is gone for this failure (the user would
+    // just re-send the very content that got blocked), so the copy no longer points at it.
     coworkErrorContentFiltered:
-      'The content did not pass the model service\'s safety review. Please adjust it and try again.',
+      'The content did not pass the model service\'s safety review, so this turn was stopped. Please adjust it and send again.',
     coworkErrorMultimodalContentUnavailable: 'Unable to read the attachment. Make sure the file is accessible and send it again.',
     coworkErrorResourceUnavailable: 'The requested service or resource is unavailable. Switch models and try again.',
     coworkErrorRequestParameterInvalid: 'The request content is invalid. Send it again or start a new conversation.',

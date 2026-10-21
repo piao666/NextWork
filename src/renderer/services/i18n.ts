@@ -2291,7 +2291,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // 「换个话题」在那儿根本不可执行（用户原话：「我已经说了 5 次了」）。
     // 「请调整内容」同时覆盖手动对话与定时任务两个入口。
     // ⚠️ 不要再改回「换个话题」：文案口径必须与 ContentFiltered 这条归类的判定范围一致。
-    coworkErrorContentFiltered: '当前内容未通过模型服务的安全审核，请调整内容后重试。',
+    // 2026-10-21 把「重试」去掉了 —— 这条错误不再给重试按钮（判据见 coworkActiveError
+    // 的 contentFiltered），文案不能把人往一个不存在的按钮上引。与 src/main/i18n.ts
+    // 的同名 key 保持一字不差（两张表无同步机制）。
+    coworkErrorContentFiltered: '当前内容未通过模型服务的安全审核，本轮已停止。请调整相关内容后重新发送。',
     coworkErrorMultimodalContentUnavailable: '附件内容读取失败，请确认文件可访问后重新发送。',
     coworkErrorResourceUnavailable: '请求的服务或资源不可用，请切换模型后重试。',
     coworkErrorRequestParameterInvalid: '请求内容异常，请重新发送或新建对话后重试。',
@@ -6620,8 +6623,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // family) lands on this same key, and in scheduled-task runs the user has to
     // edit the task prompt/source material, not "change the topic". Keep in sync
     // with the Chinese entry above and with the ContentFiltered classification.
+    // Changed again 2026-10-21: the retry button is gone for this failure, so the copy no
+    // longer points at it (see the Chinese entry above for the whole reasoning).
     coworkErrorContentFiltered:
-      'The content did not pass the model service\'s safety review. Please adjust it and try again.',
+      'The content did not pass the model service\'s safety review, so this turn was stopped. Please adjust it and send again.',
     coworkErrorMultimodalContentUnavailable: 'Unable to read the attachment. Make sure the file is accessible and send it again.',
     coworkErrorResourceUnavailable: 'The requested service or resource is unavailable. Switch models and try again.',
     coworkErrorRequestParameterInvalid: 'The request content is invalid. Send it again or start a new conversation.',

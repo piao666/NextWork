@@ -7485,9 +7485,16 @@ if (isAgentBrowserPreviewTabOpen) {
               // 文案 2026-10-19 起也统一是「重试」（原「重新运行该任务」），所以两处
               // 传给 retryLabel 的值与默认一致 —— 别据此删掉这条分支，动作不同。
               onRetry={
-                errorBarCronJobId
-                  ? () => handleRerunScheduledTask(errorBarCronJobId)
-                  : handleRetryActiveError
+                // 内容审核拦下的这一轮**不给重试入口**（2026-10-21 用户拍板，判据见
+                // ActiveCoworkError.contentFiltered）：按钮的动作是把上一条用户消息
+                // 原样再发一次，而拦下它的正是那条消息本身 —— 点几次就被拦几次。
+                // 传 undefined 就等于整条不渲染按钮（组件既有语义：不传就没有按钮），
+                // 错误条本身照常显示那句友好提示。
+                activeError.contentFiltered
+                  ? undefined
+                  : errorBarCronJobId
+                    ? () => handleRerunScheduledTask(errorBarCronJobId)
+                    : handleRetryActiveError
               }
               retryLabel={
                 errorBarCronJobId
