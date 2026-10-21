@@ -1328,6 +1328,28 @@ type ActiveTurn = {
   lastToolArgsSignature?: string;
   lastToolArgsFailureCount: number;
   /**
+   * 「同一个调用被原样重发」这一路的签名与 streak（`buildToolArgsSignature`）——
+   * **成功失败都算**，这是它与上面两条的根本区别。
+   *
+   * 上面两条都以**失败**为入口（成功直接把它们清零），所以一个从头到尾不报错的
+   * 死循环在那两条上完全隐形。2026-10-21 诊断包 5f63b52e 现场就是它：生图工具被用
+   * **完全相同的参数**连着调了 27 次，每次都成功、每次都多落一张图（工具自己给重名
+   * 文件加 `-2`/`-3` 后缀），全程 `isError=false`，上面两条计数一次都没动过；
+   * 而 27 条重复的工具结果把上下文顶到 534KB / 75 条 tool 消息，最后是上游拿
+   * `Repetitive tool calls detected` 把这轮拒掉的。
+   *
+   * 判据必须落在**参数**上，不能落在结果上 —— 引擎自己的无进展 streak
+   *（`getNoProgressStreak`，阈值 30）比的是结果文本，现场每次结果都只差一个文件名
+   * 后缀，那条 streak 每轮都被重置，30 次的闸门永远等不到。
+   */
+  lastToolArgsRepeatSignature?: string;
+  lastToolArgsRepeatCount: number;
+  /**
+   * 上面那条签名已经提示过模型了。一次性，理由同 `steeredToolFailureSignature`：
+   * 同一个循环里反复念同一句只会往已经跑偏的一轮上继续堆。
+   */
+  steeredToolArgsRepeatSignature?: string;
+  /**
    * Signature of the failure this turn has already steered the model away from
    * (`buildToolFailureSignature`). Steering is one-shot per failure: the model
    * hears once that the same call keeps coming back with the same error, and
@@ -1995,6 +2017,46 @@ export const resolveMaxIdenticalToolFailures = (): number => {
   return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 5;
 };
 
+/**
+ * How many times in a row the SAME CALL may be issued — same tool, byte-identical
+ * arguments — before the adapter says something. **Successes count too.**
+ * Default 8.
+ *
+ * Why a third track is needed when two already exist: both of those are entered
+ * through a FAILURE (`lastToolFailureSignature` / `lastToolArgsSignature`, and any
+ * success clears them), so a loop in which every call succeeds is invisible to
+ * them. The case that forced this one (2026-10-21, bundle 5f63b52e) is exactly
+ * that shape — 27 consecutive generations of the same image, every one of them
+ * `isError=false`, until the repeated results filled the context and the upstream
+ * rejected the turn with `Repetitive tool calls detected`.
+ *
+ * Why the engine's own breaker does not cover it either: its no-progress streak
+ * (`getNoProgressStreak`, `GLOBAL_CIRCUIT_BREAKER_THRESHOLD` = 30) compares
+ * RESULTS, and in that bundle every result differed by a few characters — the
+ * media tool silently de-duplicates the filename it is asked to write
+ * (`sixth_sense_blue_style-2.png`, `-3.png`, …), so the streak reset on every
+ * single call and the 30-call gate never came.
+ *
+ * The signature is `buildToolArgsSignature`, so a call that changes any argument
+ * — including the filename the tool rewrote — is a different call and ends the
+ * streak. Deliberately NOT a stop: see `resolveMaxIdenticalToolRepeatStop`.
+ */
+export const resolveMaxIdenticalToolRepeats = (): number => {
+  const raw = Number(process.env.COWORK_MAX_IDENTICAL_TOOL_REPEATS);
+  return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 8;
+};
+
+/**
+ * 同参数重复到这个次数就**停这一轮**（见 `handleIdenticalToolCallRepeat`）。
+ * Default 20 —— 刻意是上面那道的两倍多：先让 8 次那道把判词递给模型，它不听才走这儿。
+ * 两档都留着，是因为现场那次到第 27 次才被上游拒掉 —— 8 次能省下 19 次真实生成，
+ * 20 次再省 7 次。
+ */
+export const resolveMaxIdenticalToolRepeatStop = (): number => {
+  const raw = Number(process.env.COWORK_MAX_IDENTICAL_TOOL_REPEAT_STOP);
+  return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 20;
+};
+
 /** Failure statuses the engine itself reports through tool result details. */
 const TOOL_RESULT_FAILURE_STATUSES = new Set([
   'error',
@@ -2236,6 +2298,35 @@ export const buildRepeatedToolFailureFeedback = (
     'Decide explicitly how to proceed: retry with different arguments, switch to another tool, or report this step as failed and say why.',
     'Do not issue that same call again — it will produce this same error.',
     preview ? `Failure: ${preview}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+};
+
+/**
+ * 同参数重复那一路递给模型的判词（见 `handleIdenticalToolCallRepeat`）。
+ *
+ * 与 `buildRepeatedToolFailureFeedback` 分开写、而不是让那一句兼两用，是因为两件事
+ * 对模型的要求相反：那句说的是「这条路一直失败，换一条」，这句说的是「这条路**没在
+ * 失败**，但它也没往前走」。混成一句会让模型以为工具报了错，转头去查一个不存在的故障。
+ *
+ * 刻意只说**可验证**的事实：同一个工具、字节级相同的参数、连着多少次。不断言「结果
+ * 没有变化」—— 现场每次结果的**文件名**都在变（工具给重名文件自动加了 `-2`/`-3`
+ * 后缀），说结果一样是假话，模型看到文件名的那一刻就会连整句判词一起不信。
+ * 「同样的参数不可能得到不同的东西」这半句留给模型自己推。
+ */
+export const buildIdenticalToolCallRepeatFeedback = (
+  toolName: string,
+  repeats: number,
+  resultText: string,
+): string => {
+  const preview = resultText.replace(/\s+/g, ' ').trim().slice(0, 300);
+  return [
+    `[system] You have now called the tool \`${toolName}\` ${repeats} times in a row with byte-identical arguments.`,
+    'Those calls did not report errors, so nothing is broken — but re-issuing the same call cannot produce a different outcome.',
+    'Decide explicitly how to proceed: if the result you already have is good enough, use it and finish; otherwise change the arguments, switch to another tool, or report this step as done.',
+    'Do not issue that same call again.',
+    preview ? `Last result: ${preview}` : '',
   ]
     .filter(Boolean)
     .join('\n');
@@ -8945,6 +9036,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       consecutiveToolErrorCount: 0,
       lastToolFailureCount: 0,
       lastToolArgsFailureCount: 0,
+      lastToolArgsRepeatCount: 0,
       mediaStatusPollCountByToolCallId: new Map(),
       mediaStatusPollCountByTaskId: new Map(),
       mediaStatusPollBaseByToolCallId: new Map(),
@@ -14327,6 +14419,14 @@ this.logAssistantModelLabel(
     }
     turn.toolResultFinalizedToolCallIds.add(toolCallId);
 
+    // 同参数重复这一路**成功失败都算**，所以必须先于下面那个成功早退处理 ——
+    // 现场那 27 次全是成功的，一旦从早退那儿出去，就再没有机会记它了。
+    // 返回 true = 这一轮已经因为原样重发被停掉：stopSession 之后 turn 的后续状态
+    // 不值得再依赖，就地退出比接着往下写更安全。
+    if (this.handleIdenticalToolCallRepeat(sessionId, turn, toolCallId, toolNameRaw, args, resultText)) {
+      return;
+    }
+
     if (!isError && !isStructuredToolFailure(result)) {
       turn.consecutiveToolErrorCount = 0;
       turn.lastToolFailureSignature = undefined;
@@ -14394,6 +14494,87 @@ this.logAssistantModelLabel(
         error,
       );
     });
+  }
+
+  /**
+   * 处置「同一个调用被原样重发」—— 与 `recordToolFailure` 的根本区别是**成功也算**
+   *（判据与来由见 `ActiveTurn.lastToolArgsRepeatSignature` 那段注释）。
+   * 返回值 = 这一轮是不是已经因为原样重发被停掉了，调用方据此决定还落不落这条结果。
+   *
+   * 两档动作，与既有设计同向（先把模型看不见的判词递过去，它不听才硬停）：
+   *   1. 到 `resolveMaxIdenticalToolRepeats()`（8）—— 一次性 steer。「我刚刚已经用
+   *      一模一样的参数发过一次」这件事**模型自己看不到**（它每轮都以为自己是在第一次
+   *      做这件事），这句判词是它唯一的信息来源；
+   *   2. 到 `resolveMaxIdenticalToolRepeatStop()`（20）—— 停这一轮，并按
+   *      `stopTurnOnConsecutiveToolErrors` 的样子在对话里留一条话给用户。
+   *
+   * 为什么硬闸也设在这儿：现场那次一圈约 30 秒、连着转了 14.5 分钟、真金白银生成了
+   * 27 张图，最后是被**上游**拒掉的 —— 停在本地无论如何比停在上游便宜，而且上游拒绝
+   * 的同时也把这一轮彻底判死了。
+   *
+   * 提示词只陈述**可验证**的事实（同一个工具、同样的参数、连续多少次），不替模型
+   * 断言「结果没有变化」：现场每次结果的**文件名**都在变（工具自己加的去重后缀），
+   * 说「结果一样」是句假话，而模型很容易发现这一点，一旦发现就整句都不信了。
+   */
+  private handleIdenticalToolCallRepeat(
+    sessionId: string,
+    turn: ActiveTurn,
+    toolCallId: string,
+    toolNameRaw: string,
+    args: unknown,
+    resultText: string,
+  ): boolean {
+    const argsSignature = buildToolArgsSignature(toolNameRaw, args);
+    turn.lastToolArgsRepeatCount =
+      turn.lastToolArgsRepeatSignature === argsSignature ? turn.lastToolArgsRepeatCount + 1 : 1;
+    turn.lastToolArgsRepeatSignature = argsSignature;
+
+    if (turn.lastToolArgsRepeatCount >= resolveMaxIdenticalToolRepeatStop()) {
+      console.warn(
+        `[OpenClawRuntime] identical tool call loop: session ${sessionId} tool ${toolNameRaw}`
+        + ` issued ${turn.lastToolArgsRepeatCount} times in a row with byte-identical arguments`
+        + ` (stop cap ${resolveMaxIdenticalToolRepeatStop()}); stopping the turn.`,
+      );
+      const runawayMessage = this.store.addMessage(sessionId, {
+        type: 'assistant',
+        content: `已自动停止：同一个工具调用被用完全相同的参数重复了 ${turn.lastToolArgsRepeatCount} 次，任务没有继续推进。请确认这一步是不是已经做完了，或调整需求后再试。`,
+      });
+      this.emit('message', sessionId, runawayMessage);
+      this.stopSession(sessionId);
+      return true;
+    }
+
+    if (turn.lastToolArgsRepeatCount < resolveMaxIdenticalToolRepeats()) {
+      return false;
+    }
+    if (turn.steeredToolArgsRepeatSignature === argsSignature) {
+      return false;
+    }
+    turn.steeredToolArgsRepeatSignature = argsSignature;
+    console.warn(
+      `[OpenClawRuntime] identical tool call repeat: session ${sessionId} tool ${toolNameRaw}`
+      + ` issued ${turn.lastToolArgsRepeatCount} times in a row with byte-identical arguments;`
+      + ' steering the model away from it.',
+    );
+    // Fire-and-forget，理由同 recordToolFailure：这里在工具结果处理链上，阻塞会把
+    // run 正等着的那条事件流一起卡住。
+    void this.submitSteer(
+      sessionId,
+      buildIdenticalToolCallRepeatFeedback(toolNameRaw, turn.lastToolArgsRepeatCount, resultText),
+      `tool-repeat-${toolCallId}`,
+    ).then(steerResult => {
+      if (!steerResult.success) {
+        console.warn(
+          `[OpenClawRuntime] identical tool call repeat: steer not accepted for session ${sessionId} tool ${toolNameRaw} (${steerResult.reason ?? 'unknown'}).`,
+        );
+      }
+    }).catch(error => {
+      console.warn(
+        `[OpenClawRuntime] identical tool call repeat: steer failed for session ${sessionId} tool ${toolNameRaw}.`,
+        error,
+      );
+    });
+    return false;
   }
 
   /**
@@ -18851,6 +19032,7 @@ this.logAssistantModelLabel(
       consecutiveToolErrorCount: 0,
       lastToolFailureCount: 0,
       lastToolArgsFailureCount: 0,
+      lastToolArgsRepeatCount: 0,
       mediaStatusPollCountByToolCallId: new Map(),
       mediaStatusPollCountByTaskId: new Map(),
       mediaStatusPollBaseByToolCallId: new Map(),
