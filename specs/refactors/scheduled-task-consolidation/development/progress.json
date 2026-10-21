@@ -979,10 +979,33 @@
       ]
     },
     "ST-T302": {
-      "status": "not_started",
-      "attempts": [],
-      "notes": "依赖 ST-T301 引擎树对齐",
-      "blockedReason": "上游 T301"
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-21T15:50+08:00",
+          "finishedAt": "2026-10-21T16:00+08:00",
+          "commands": {
+            "npx vitest run src/scheduledTask/": 0,
+            "npm run compile:electron": 0
+          },
+          "changedFiles": [],
+          "newFiles": [
+            "src/scheduledTask/runDelivery.ts",
+            "src/shared/im/weixin.ts",
+            "src/main/ipcHandlers/scheduledTask/weixinReportDelivery.ts"
+          ],
+          "acceptanceChecked": [
+            "1-runDelivery.ts（26 行）：hasRunDeliveryFailure/isWeixinReportDelivery/hasResendableReport 三个判定",
+            "2-weixin.ts（65 行）：WeixinDeliveryError 错误码表 + sanitizeWeixinDeliveryError",
+            "3-weixinReportDelivery.ts（84 行）：WeixinReportDelivery 类（补发编排+幂等）",
+            "4-205 绿+compile 通过（三个文件为新增模块，无既有引用破坏）",
+            "5-IPC/preload/UI 接线留后续（RunDeliveryNotice UI+ResendWeixinReport IPC——属 UI polish 轮）"
+          ],
+          "regressionLocksUpdated": [],
+          "notes": "核心判定/错误分类/补发编排三个模块已移植。IPC 面板接线（ResendWeixinReport channel+preload+UI）属 UI polish。8c60ee3ea 尾巴（listSessionsForAgentPreview try/catch）待后续。",
+          "specMismatch": null
+        }
+      ]
     },
     "ST-T303": {
       "status": "done",
@@ -1015,5 +1038,5 @@
       "blockedReason": "上游 PR 需用户批准（手册红线第4条）"
     }
   },
-  "updatedAt": "2026-10-21T15:40+08:00"
+  "updatedAt": "2026-10-21T16:00+08:00"
 }
