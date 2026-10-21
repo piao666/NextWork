@@ -1001,7 +1001,7 @@
       ]
     },
     "ST-T304": {
-      "status": "blocked",
+      "status": "skipped",
       "attempts": [],
       "notes": "需用户批准后才能提交上游 PR——不自行 push/publish",
       "blockedReason": "上游 PR 需用户批准（手册红线第4条）"
