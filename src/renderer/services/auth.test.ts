@@ -19,6 +19,7 @@ import {
   mapPricingCatalogTextModelsToServerModels,
   mapPricingCatalogToPublicServerModels,
 } from './auth';
+import { getEnterpriseContractCreditUrl } from './endpoints';
 import { localStore } from './store';
 import { websocketService } from './websocket';
 
@@ -27,7 +28,11 @@ describe('enterprise payment configuration restoration', () => {
     store.dispatch(logout());
   });
 
-  const restoreEnterprise = async (cached: EnterprisePaymentConfig | undefined, remote: EnterprisePaymentConfig | null) => {
+  const restoreEnterprise = async (
+    cached: EnterprisePaymentConfig | undefined,
+    remote: unknown,
+    options: { userInfo?: Partial<UserInfo>; ok?: boolean } = {},
+  ) => {
     const userInfo: UserInfo = {
       id: '1024',
       phone: '',
@@ -41,6 +46,7 @@ describe('enterprise payment configuration restoration', () => {
       token: 'restore-token',
       refreshToken: 'restore-refresh-token',
       paymentConfig: cached,
+      ...options.userInfo,
     };
     vi.spyOn(console, 'log').mockImplementation(() => {});
     vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -54,8 +60,8 @@ describe('enterprise payment configuration restoration', () => {
     vi.spyOn(authService, 'refreshQuota').mockResolvedValue(undefined);
     vi.spyOn(authService, 'refreshAuthState').mockResolvedValue({ isLoggedIn: true, user: null, quota: null });
     const fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
+      ok: options.ok ?? true,
+      status: options.ok === false ? 503 : 200,
       data: { code: EnterpriseAuthCode.Success, data: remote },
     });
     const subscribe = () => vi.fn();
@@ -78,25 +84,53 @@ describe('enterprise payment configuration restoration', () => {
 
   test('loads postpaid configuration for a previously saved session without payment fields', async () => {
     const paymentConfig = { paymentMethod: EnterprisePaymentMethod.Postpaid, showComputeBalance: false };
-    const { fetch, persist } = await restoreEnterprise(undefined, paymentConfig);
-    expect(fetch).toHaveBeenCalledOnce();
+    const { fetch, persist } = await restoreEnterprise(undefined, {
+      paymentMethod: EnterprisePaymentMethod.Postpaid,
+      creditLimit: 10000,
+    });
+    expect(fetch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      url: getEnterpriseContractCreditUrl(216),
+    }));
     expect(store.getState().login.userInfo?.paymentConfig).toEqual(paymentConfig);
     expect(persist).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
       userInfo: expect.objectContaining({ paymentConfig }),
     }));
   });
 
-  test('refreshes a saved postpaid session when the enterprise becomes prepaid', async () => {
+  test('refreshes a saved postpaid session when no active postpaid contract matches', async () => {
     const paymentConfig = { paymentMethod: EnterprisePaymentMethod.Prepaid, showComputeBalance: true };
-    await restoreEnterprise({ paymentMethod: EnterprisePaymentMethod.Postpaid, showComputeBalance: false }, paymentConfig);
+    const { persist } = await restoreEnterprise({ paymentMethod: EnterprisePaymentMethod.Postpaid, showComputeBalance: false }, null);
     expect(store.getState().login.userInfo?.paymentConfig).toEqual(paymentConfig);
+    expect(persist).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+      userInfo: expect.objectContaining({ paymentConfig }),
+    }));
   });
 
   test('retains known postpaid configuration if the payment service is unavailable', async () => {
     const paymentConfig = { paymentMethod: EnterprisePaymentMethod.Postpaid, showComputeBalance: false };
-    await restoreEnterprise(paymentConfig, null);
+    await restoreEnterprise(paymentConfig, null, { ok: false });
     expect(store.getState().login.isLoggedIn).toBe(true);
     expect(store.getState().login.userInfo?.paymentConfig).toEqual(paymentConfig);
+  });
+
+  test('does not mistake missing contract data for a successful no-contract response', async () => {
+    const paymentConfig = { paymentMethod: EnterprisePaymentMethod.Postpaid, showComputeBalance: false };
+    await restoreEnterprise(paymentConfig, undefined);
+    expect(store.getState().login.userInfo?.paymentConfig).toEqual(paymentConfig);
+  });
+
+  test('uses the login department ID even when an internal enterprise ID differs', async () => {
+    const { fetch } = await restoreEnterprise(undefined, null, { userInfo: { enterpriseId: 300 } });
+    expect(fetch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      url: getEnterpriseContractCreditUrl(216),
+    }));
+  });
+
+  test('does not require an additional enterprise ID field in the login session', async () => {
+    const { fetch } = await restoreEnterprise(undefined, null, { userInfo: { enterpriseId: undefined } });
+    expect(fetch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      url: getEnterpriseContractCreditUrl(216),
+    }));
   });
 });
 

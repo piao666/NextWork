@@ -46,7 +46,7 @@ interface EnterpriseLoginSessionDependencies {
   isCurrent: () => boolean;
   getProfile: (userId: number, token: string) => Promise<EnterpriseLoginProfile>;
   getBalance: (deptId: number, token: string) => Promise<{ success: boolean; balance?: number }>;
-  getPaymentConfig: (token: string) => Promise<EnterprisePaymentConfig | null>;
+  getPaymentConfig: (enterpriseId: number, token: string) => Promise<EnterprisePaymentConfig | null>;
   getTokens: () => Promise<{ accessToken?: string } | null>;
   set: (key: string, value: unknown) => Promise<unknown>;
   loadModels: () => Promise<boolean>;
@@ -99,7 +99,7 @@ export async function completeEnterpriseLoginSession(
   };
   const [balance, paymentConfig] = await Promise.all([
     dependencies.getBalance(deptId, credentials.accessToken),
-    dependencies.getPaymentConfig(credentials.accessToken),
+    dependencies.getPaymentConfig(deptId, credentials.accessToken),
   ]);
   ensureCurrent();
   if (balance.success && balance.balance !== undefined) user.computeBalance = balance.balance;

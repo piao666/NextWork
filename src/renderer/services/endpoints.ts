@@ -201,7 +201,10 @@ export const getSmsLoginUrl = () => `${getEnterpriseAuthBaseUrl()}${EnterpriseAu
 export const getSmsLoginConfirmUrl = () => `${getEnterpriseAuthBaseUrl()}${EnterpriseAuthEndpoint.SmsLoginConfirm}`;
 export const getPasswordLoginUrl = () => `${getEnterpriseAuthBaseUrl()}${EnterpriseAuthEndpoint.PasswordLogin}`;
 export const getUpdateOwnPasswordUrl = () => `${getEnterpriseAuthBaseUrl()}${EnterpriseAuthEndpoint.UpdateOwnPassword}`;
-export const getCurrentEnterprisePaymentUrl = () => `${getEnterpriseAuthBaseUrl()}/admin-api/contract/payment/current`;
+export const getEnterpriseContractCreditUrl = (enterpriseId: number) => {
+  const params = new URLSearchParams({ enterpriseId: String(enterpriseId), group_name: 'nextclaw' });
+  return `${getEnterpriseAuthBaseUrl()}/admin-api/contract/contract/credit?${params.toString()}`;
+};
 
 export const getLogoutUrl = () => isEnterpriseAuthTestMode()
   ? 'https://zs-admin-test.maas.com.cn/admin-api/system/auth/logout'

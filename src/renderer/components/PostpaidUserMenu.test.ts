@@ -164,4 +164,12 @@ describe('PostpaidUserMenu', () => {
     expect(sidebar).toContain('showComputeBalance && isEnterpriseAdminRole(userInfo.roleId)');
     expect(sidebar).toContain('sidebar-action-btn rounded-lg border border-[#E5E5E5]');
   });
+
+  test('uses the login department ID to refresh credit without applying another enterprise response', () => {
+    const sidebar = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8');
+
+    expect(sidebar).toContain('const enterpriseId = Number(userInfo.deptId)');
+    expect(sidebar).toContain('fetchEnterprisePaymentConfig(enterpriseId, userInfo.token)');
+    expect(sidebar).toContain('currentUser.deptId !== userInfo.deptId');
+  });
 });

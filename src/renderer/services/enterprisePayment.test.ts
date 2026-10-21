@@ -2,11 +2,13 @@ import { ENTERPRISE_AUTH_TIMEOUT_MS, EnterpriseAuthCode } from '@shared/auth/ent
 import { EnterprisePaymentMethod } from '@shared/enterpriseAccount/constants';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
-import { getCurrentEnterprisePaymentUrl } from './endpoints';
+import { getEnterpriseContractCreditUrl } from './endpoints';
 import { fetchEnterprisePaymentConfig } from './enterprisePayment';
 
 vi.mock('./endpoints', () => ({
-  getCurrentEnterprisePaymentUrl: () => 'https://auth.example.test/admin-api/contract/payment/current',
+  getEnterpriseContractCreditUrl: (enterpriseId: number) => (
+    `https://auth.example.test/admin-api/contract/contract/credit?enterpriseId=${enterpriseId}&group_name=nextclaw`
+  ),
 }));
 
 beforeEach(() => {
@@ -24,17 +26,19 @@ function mockResponse(data: unknown, ok = true) {
   return fetch;
 }
 
-describe('current enterprise payment configuration', () => {
-  test.each([
-    [EnterprisePaymentMethod.Prepaid, true],
-    [EnterprisePaymentMethod.Postpaid, false],
-  ] as const)('loads payment method %s using the current login token without an enterprise id', async (paymentMethod, showComputeBalance) => {
-    const config = { paymentMethod, showComputeBalance };
-    const fetch = mockResponse({ code: EnterpriseAuthCode.Success, data: config });
+describe('enterprise contract credit configuration', () => {
+  test.each([10000, 0, null])('recognizes a postpaid contract with credit limit %s without a visibility field', async creditLimit => {
+    const fetch = mockResponse({
+      code: EnterpriseAuthCode.Success,
+      data: { paymentMethod: EnterprisePaymentMethod.Postpaid, creditLimit },
+    });
 
-    await expect(fetchEnterprisePaymentConfig('current-token')).resolves.toEqual(config);
+    await expect(fetchEnterprisePaymentConfig(300, 'current-token')).resolves.toEqual({
+      paymentMethod: EnterprisePaymentMethod.Postpaid,
+      showComputeBalance: false,
+    });
     expect(fetch).toHaveBeenCalledExactlyOnceWith({
-      url: getCurrentEnterprisePaymentUrl(),
+      url: getEnterpriseContractCreditUrl(300),
       method: 'GET',
       timeoutMs: ENTERPRISE_AUTH_TIMEOUT_MS,
       headers: {
@@ -45,18 +49,24 @@ describe('current enterprise payment configuration', () => {
     });
   });
 
-  test('does not confuse a configured credit limit or activation status with the payment method', async () => {
+  test('restores normal balance visibility when no active postpaid contract matches', async () => {
+    mockResponse({ code: EnterpriseAuthCode.Success, data: null });
+    await expect(fetchEnterprisePaymentConfig(300, 'current-token')).resolves.toEqual({
+      paymentMethod: EnterprisePaymentMethod.Prepaid,
+      showComputeBalance: true,
+    });
+  });
+
+  test('does not rely on legacy visibility fields returned alongside a postpaid contract', async () => {
     mockResponse({
       code: EnterpriseAuthCode.Success,
       data: {
         paymentMethod: EnterprisePaymentMethod.Postpaid,
-        showComputeBalance: false,
-        opened: false,
-        creditEnabled: false,
-        creditLimit: 0,
+        creditLimit: 10000,
+        showComputeBalance: true,
       },
     });
-    await expect(fetchEnterprisePaymentConfig('current-token')).resolves.toEqual({
+    await expect(fetchEnterprisePaymentConfig(300, 'current-token')).resolves.toEqual({
       paymentMethod: EnterprisePaymentMethod.Postpaid,
       showComputeBalance: false,
     });
@@ -65,28 +75,40 @@ describe('current enterprise payment configuration', () => {
   test.each([
     null,
     {},
-    { code: -1, data: { paymentMethod: EnterprisePaymentMethod.Postpaid, showComputeBalance: false } },
-    { code: EnterpriseAuthCode.Success, data: null },
-    { code: EnterpriseAuthCode.Success, data: { paymentMethod: 9, showComputeBalance: false } },
-    { code: EnterpriseAuthCode.Success, data: { paymentMethod: EnterprisePaymentMethod.Postpaid } },
-    { code: EnterpriseAuthCode.Success, data: { paymentMethod: EnterprisePaymentMethod.Postpaid, showComputeBalance: 'false' } },
+    { code: -1, data: null },
+    { code: -1, data: { paymentMethod: EnterprisePaymentMethod.Postpaid, creditLimit: 10000 } },
+    { code: EnterpriseAuthCode.Success },
+    { code: EnterpriseAuthCode.Success, data: {} },
+    { code: EnterpriseAuthCode.Success, data: [] },
+    { code: EnterpriseAuthCode.Success, data: { creditLimit: 10000 } },
+    { code: EnterpriseAuthCode.Success, data: { paymentMethod: EnterprisePaymentMethod.Prepaid, creditLimit: 10000 } },
+    { code: EnterpriseAuthCode.Success, data: { paymentMethod: '1', creditLimit: 10000 } },
   ])('ignores unavailable or invalid configuration %j without blocking login', async body => {
     mockResponse(body);
-    await expect(fetchEnterprisePaymentConfig('current-token')).resolves.toBeNull();
+    await expect(fetchEnterprisePaymentConfig(300, 'current-token')).resolves.toBeNull();
   });
 
-  test('ignores unsuccessful HTTP responses even if the response body looks successful', async () => {
+  test.each([0, -1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1])('does not request credit for invalid enterprise ID %s', async enterpriseId => {
+    const fetch = mockResponse({ code: EnterpriseAuthCode.Success, data: null });
+    await expect(fetchEnterprisePaymentConfig(enterpriseId, 'current-token')).resolves.toBeNull();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    null,
+    { paymentMethod: EnterprisePaymentMethod.Postpaid, creditLimit: 10000 },
+  ])('ignores unsuccessful HTTP responses even if the contract data looks valid: %j', async data => {
     mockResponse({
       code: EnterpriseAuthCode.Success,
-      data: { paymentMethod: EnterprisePaymentMethod.Postpaid, showComputeBalance: false },
+      data,
     }, false);
-    await expect(fetchEnterprisePaymentConfig('current-token')).resolves.toBeNull();
+    await expect(fetchEnterprisePaymentConfig(300, 'current-token')).resolves.toBeNull();
   });
 
   test('handles network failures without throwing or exposing the token in diagnostics', async () => {
     const fetch = mockResponse(null);
     fetch.mockRejectedValue(new Error('Request timed out'));
-    await expect(fetchEnterprisePaymentConfig('private-token')).resolves.toBeNull();
+    await expect(fetchEnterprisePaymentConfig(300, 'private-token')).resolves.toBeNull();
     expect(JSON.stringify(vi.mocked(console.warn).mock.calls)).not.toContain('private-token');
   });
 });

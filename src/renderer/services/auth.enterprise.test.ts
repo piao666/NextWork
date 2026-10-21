@@ -47,9 +47,37 @@ afterEach(() => {
   store.dispatch(clearLogin());
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
 });
 
 describe('enterprise login integration', () => {
+  test.each([true, false])('limits access token console output to development mode: %s', async developmentMode => {
+    vi.stubEnv('DEV', developmentMode);
+    const fromRenderer = vi.fn();
+    vi.stubGlobal('window', { electron: { ...window.electron, log: { fromRenderer } } });
+    apiFetch.mockResolvedValue(response({ ...credentials, nextAction: EnterpriseLoginNextAction.DirectLogin }));
+
+    expect(await authService.passwordLogin('employee', '123456')).toMatchObject({ success: true });
+
+    const credentialOutput = vi.mocked(console.log).mock.calls.filter(([message]) => message === '[EnterpriseAuthDebug] accessToken:');
+    expect(credentialOutput).toEqual(developmentMode ? [['[EnterpriseAuthDebug] accessToken:', credentials.accessToken]] : []);
+    const consoleOutput = JSON.stringify(vi.mocked(console.log).mock.calls);
+    expect(consoleOutput).not.toContain(credentials.refreshToken);
+    if (!developmentMode) expect(consoleOutput).not.toContain(credentials.accessToken);
+    expect(JSON.stringify(fromRenderer.mock.calls)).not.toContain(credentials.accessToken);
+    expect(JSON.stringify(fromRenderer.mock.calls)).not.toContain(credentials.refreshToken);
+  });
+
+  test('does not print an access token when login session initialization fails', async () => {
+    vi.stubEnv('DEV', true);
+    vi.mocked(authService.getUserNewapiConfig).mockResolvedValue({ success: false });
+    apiFetch.mockResolvedValue(response({ ...credentials, nextAction: EnterpriseLoginNextAction.DirectLogin }));
+
+    expect(await authService.passwordLogin('employee', '123456')).toMatchObject({ success: false });
+    expect(JSON.stringify(vi.mocked(console.log).mock.calls)).not.toContain(credentials.accessToken);
+    expect(console.log).not.toHaveBeenCalledWith('[EnterpriseAuthDebug] accessToken:', expect.anything());
+  });
+
   test.each([credentials.expiresTime, 1_791_972_000_000, 1_791_972_000])('completes password login with backend expiry %s', async expiresTime => {
     apiFetch.mockResolvedValue(response({ ...credentials, expiresTime, nextAction: EnterpriseLoginNextAction.DirectLogin }));
     const result = await authService.passwordLogin('employee', '123456');

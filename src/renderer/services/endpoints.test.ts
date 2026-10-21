@@ -3,8 +3,8 @@ import { afterEach, expect, test, vi } from 'vitest';
 import { EnterpriseAuthEndpoint } from '../../shared/auth/enterpriseAuth';
 import { configService } from './config';
 import {
-  getCurrentEnterprisePaymentUrl,
   getEmployeeCascadeUrl,
+  getEnterpriseContractCreditUrl,
   getPasswordLoginUrl,
   getPortalCreditsResetActivityUrl,
   getPortalInvitationUrl,
@@ -27,12 +27,12 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-test.each(['test', 'prod'])('enterprise payment configuration uses the login backend in %s', environment => {
+test.each(['test', 'prod'])('enterprise contract credit uses the login backend in %s', environment => {
   vi.stubEnv('NEXTWORK_API_ENV', environment);
-  const payment = new URL(getCurrentEnterprisePaymentUrl());
-  expect(payment.origin).toBe(new URL(getSmsLoginUrl()).origin);
-  expect(payment.pathname).toBe('/admin-api/contract/payment/current');
-  expect(payment.search).toBe('');
+  const credit = new URL(getEnterpriseContractCreditUrl(300));
+  expect(credit.origin).toBe(new URL(getSmsLoginUrl()).origin);
+  expect(credit.pathname).toBe('/admin-api/contract/contract/credit');
+  expect(Object.fromEntries(credit.searchParams)).toEqual({ enterpriseId: '300', group_name: 'nextclaw' });
 });
 
 test.each([

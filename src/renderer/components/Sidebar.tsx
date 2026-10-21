@@ -273,11 +273,12 @@ const Sidebar: React.FC<SidebarProps> = ({
     setShowUserMenu(willShow);
 
     if (willShow && userInfo?.deptId && userInfo.token && !isRefreshingBalance) {
+      const enterpriseId = Number(userInfo.deptId);
       setIsRefreshingBalance(true);
       try {
         const [balanceResult, paymentConfig] = await Promise.all([
           authService.getEnterpriseBalance(parseInt(userInfo.deptId, 10), userInfo.token),
-          fetchEnterprisePaymentConfig(userInfo.token),
+          fetchEnterprisePaymentConfig(enterpriseId, userInfo.token),
         ]);
         const currentUser = authService.getUserInfo();
         if (!currentUser

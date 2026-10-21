@@ -590,7 +590,10 @@ class AuthService {
         const restoreSequence = this.enterpriseLoginSequence;
         const [canContinueLogin, paymentConfig] = await Promise.all([
           this.loadServerModels(),
-          fetchEnterprisePaymentConfig(userConfig.userInfo.token!),
+          fetchEnterprisePaymentConfig(
+            Number(userConfig.userInfo.deptId),
+            userConfig.userInfo.token!,
+          ),
         ]);
         if (restoreSequence !== this.enterpriseLoginSequence) return;
         if (!canContinueLogin) {
@@ -1404,6 +1407,10 @@ class AuthService {
     try {
       const user = await task;
       trace.log(EnterpriseAuthStage.Session, EnterpriseAuthOutcome.Succeeded, { userId: user.id, deptId: user.deptId });
+      if (import.meta.env.DEV) {
+        console.log('[EnterpriseAuthDebug] Login succeeded; deptId:', user.deptId);
+        console.log('[EnterpriseAuthDebug] accessToken:', user.token);
+      }
       return { success: true, message: i18nService.t('enterpriseAuthLoginSuccess'), user, token: user.token };
     } catch (error) {
       const issue = error instanceof EnterpriseLoginSessionError ? error.issue : EnterpriseLoginSessionIssue.Profile;

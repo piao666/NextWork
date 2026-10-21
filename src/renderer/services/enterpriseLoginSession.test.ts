@@ -41,7 +41,7 @@ describe('enterprise session completion', () => {
 
     const user = await completeEnterpriseLoginSession({ credentials }, dependencies);
 
-    expect(dependencies.getPaymentConfig).toHaveBeenCalledExactlyOnceWith(credentials.accessToken);
+    expect(dependencies.getPaymentConfig).toHaveBeenCalledExactlyOnceWith(credentials.deptId, credentials.accessToken);
     expect(user.paymentConfig).toEqual(paymentConfig);
     expect(user.computeBalance).toBe(42);
     expect(values.get(EnterpriseAuthStorageKey.UserConfig)).toMatchObject({
@@ -109,6 +109,7 @@ describe('enterprise session completion', () => {
     const { dependencies } = createDependencies();
     const user = await completeEnterpriseLoginSession({ credentials: { ...credentials, deptId: undefined }, phone: '13800138000' }, dependencies);
     expect(user).toMatchObject({ phone: '13800138000', deptId: '216' });
+    expect(dependencies.getPaymentConfig).toHaveBeenCalledExactlyOnceWith(216, credentials.accessToken);
   });
 
   test('preserves the selected SMS enterprise identity without adding a model gate', async () => {
@@ -126,6 +127,7 @@ describe('enterprise session completion', () => {
   test('rejects a mismatched enterprise without saving credentials', async () => {
     const { dependencies } = createDependencies();
     await expect(completeEnterpriseLoginSession({ credentials: { ...credentials, deptId: 999 } }, dependencies)).rejects.toMatchObject({ issue: EnterpriseLoginSessionIssue.Profile });
+    expect(dependencies.getPaymentConfig).not.toHaveBeenCalled();
     expect(dependencies.set).not.toHaveBeenCalled();
     expect(dependencies.connect).not.toHaveBeenCalled();
   });
