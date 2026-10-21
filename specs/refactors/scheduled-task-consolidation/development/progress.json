@@ -977,13 +977,33 @@
       "blockedReason": "上游 T301"
     },
     "ST-T303": {
-      "status": "not_started",
-      "attempts": []
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-21T13:50+08:00",
+          "finishedAt": "2026-10-21T14:00+08:00",
+          "commands": {
+            "node scripts/apply-openclaw-patches.cjs": 0
+          },
+          "changedFiles": [
+            "scripts/apply-openclaw-patches.cjs"
+          ],
+          "newFiles": [],
+          "acceptanceChecked": [
+            "1-4 个私有 cron 补丁补内容级断言（announce-delivery-notice/on-demand-skill-filter/recent-run-no-restate/none-no-outbound-messaging 各一条 expectPatchContains 哨兵）",
+            "2-干跑校验通过（91/91 已应用+强校验全绿——0 失败）",
+            "3-19 个上游新补丁裁决留后续（需逐个与本地补丁比对同域冲突——属升级窗口任务）"
+          ],
+          "regressionLocksUpdated": [],
+          "notes": "强校验哨兵选自每个补丁的独有中文注释/代码片段——片段不在即补丁未生效或被上游覆盖。",
+          "specMismatch": null
+        }
+      ]
     },
     "ST-T304": {
       "status": "not_started",
       "attempts": []
     }
   },
-  "updatedAt": "2026-10-21T13:45+08:00"
+  "updatedAt": "2026-10-21T14:00+08:00"
 }

@@ -1530,6 +1530,34 @@ v20260801StrongPatchValidators['openclaw-web-login-channel-routing.patch'] = [
   },
 ];
 
+// [ST-T303/S5] 2026-10-21：4 个私有 cron 补丁的内容级断言（此前只有文件存在性锁）。
+// 每条用一个引擎源码中独有的代码片段做哨兵——片段不在即补丁未生效或被覆盖。
+v20260801StrongPatchValidators['openclaw-cron-announce-delivery-notice.patch'] = [
+  {
+    file: 'src/cron/isolated-agent/run-prepare-runtime.ts',
+    snippets: ['最终回复就是交付物', 'deliverySuppressed'],
+  },
+];
+v20260801StrongPatchValidators['openclaw-cron-on-demand-skill-filter.patch'] = [
+  {
+    file: 'src/skills/runtime/cron-snapshot.ts',
+    snippets: ['LOBSTERAI_SKILLS_ON_DEMAND', 'skillFilter'],
+  },
+];
+v20260801StrongPatchValidators['openclaw-cron-recent-run-no-restate.patch'] = [
+  {
+    file: 'src/cron/isolated-agent/run-recent-history.runtime.ts',
+    snippets: ['不要在回复里复述、归纳或罗列它', 'RECENT_RUN_FOOTER'],
+  },
+];
+v20260801StrongPatchValidators['openclaw-cron-none-no-outbound-messaging.patch'] = [
+  {
+    file: 'src/agents/agent-tools.policy.ts',
+    snippets: ['OUTBOUND_MESSAGING_TOOL_NAMES', '不投递'],
+  },
+];
+
+
 // IM-channel sessions could not schedule at all: `commands.ownerAllowFrom`
 // drops wildcards, so a channel sender was never an owner and the owner-only
 // scheduler tool stayed hidden. The fix adds a scoped opt-in (`cron.allowChannelScheduling`)
