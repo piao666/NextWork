@@ -49,6 +49,30 @@ type DirectImportSource = 'zip' | 'folder' | 'remote';
 
 const importSourceTypes: ImportSourceType[] = ['github', 'clawhub'];
 
+/**
+ * Skill writes land directly in the skill directory, so a Windows EPERM /
+ * EACCES / EBUSY from the main process is always a "the files are held or not
+ * writable" story. Showing the raw errno to the user (as in the 2026-10-21
+ * report) is unactionable, so route those to a message that says what to do.
+ */
+const isFileAccessErrorMessage = (message: string): boolean =>
+  /\b(EPERM|EACCES|EBUSY|ENOTEMPTY)\b/.test(message);
+
+const describeSkillActionError = (raw: string | undefined | null, fallback: string): string => {
+  if (raw && isFileAccessErrorMessage(raw)) {
+    return i18nService.t('skillFilesLocked');
+  }
+  return raw || fallback;
+};
+
+/**
+ * "Already installed" is a no-op, not a failure — the user asked for a skill
+ * that is already on disk. Raising it through the red action-error banner (as
+ * in the 2026-10-21 report) reads like something broke.
+ */
+const isAlreadyInstalledMessage = (message: string | undefined | null): boolean =>
+  !!message && /already installed/i.test(message);
+
 const importTabConfig: Record<ImportSourceType, {
   tabLabelKey: string;
   descriptionKey: string;
@@ -489,7 +513,11 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
       findingsCount: result.auditReport?.findings?.length,
     }));
     if (!result.success) {
-      setSkillActionError(result.error || i18nService.t('skillDownloadFailed'));
+      if (isAlreadyInstalledMessage(result.error)) {
+        showToast(i18nService.t('skillAlreadyInstalledHint'));
+      } else {
+        setSkillActionError(describeSkillActionError(result.error, i18nService.t('skillDownloadFailed')));
+      }
       reportSkillAction('import_failed', {
         source: 'skills_manager',
         sourceType,
@@ -682,7 +710,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
     try {
       const result = await skillService.upgradeSkill(normalizeMarketplaceSkillId(skill.id), skill.url);
       if (!result.success) {
-        setSkillActionError(result.error || i18nService.t('skillUpgradeFailed'));
+        setSkillActionError(describeSkillActionError(result.error, i18nService.t('skillUpgradeFailed')));
         setUpgradeState(null);
         reportSkillAction('upgrade_failed', {
           source: 'skills_manager',
@@ -763,7 +791,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
           console.warn('[SkillsManager] upgrade failed for', skill.id, result.error);
           failedUpdates.push({
             name: resolveMarketplaceSkillNameSync(skill),
-            error: result.error || i18nService.t('skillUpgradeFailed'),
+            error: describeSkillActionError(result.error, i18nService.t('skillUpgradeFailed')),
           });
           continue;
         }
@@ -782,7 +810,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
         console.warn('[SkillsManager] upgrade threw for', skill.id, error);
         failedUpdates.push({
           name: resolveMarketplaceSkillNameSync(skill),
-          error: error instanceof Error ? error.message : i18nService.t('skillUpgradeFailed'),
+          error: describeSkillActionError(error instanceof Error ? error.message : '', i18nService.t('skillUpgradeFailed')),
         });
       }
     }
@@ -821,7 +849,11 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
     try {
       const result = await skillService.downloadSkill(skill.url);
       if (!result.success) {
-        setSkillActionError(result.error || i18nService.t('skillInstallFailed'));
+        if (isAlreadyInstalledMessage(result.error)) {
+          showToast(i18nService.t('skillAlreadyInstalledHint'));
+        } else {
+          setSkillActionError(describeSkillActionError(result.error, i18nService.t('skillInstallFailed')));
+        }
         reportSkillAction('marketplace_install_failed', {
           source: 'skills_manager',
           activeTab,
@@ -882,7 +914,11 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
         }
       }
       if (!result.success && result.error) {
-        setSkillActionError(result.error);
+        if (isAlreadyInstalledMessage(result.error)) {
+          showToast(i18nService.t('skillAlreadyInstalledHint'));
+        } else {
+          setSkillActionError(describeSkillActionError(result.error, i18nService.t('skillInstallFailed')));
+        }
       }
     } catch {
       setSkillActionError(i18nService.t('skillInstallFailed'));

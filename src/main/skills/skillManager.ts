@@ -15,6 +15,7 @@ import { t } from '../i18n';
 import { ensureWindowsHideScript, getElectronNodeRuntimePath } from '../libs/coworkUtil';
 import { resolveNodeRuntimeForSpawn } from '../libs/nodeRuntime';
 import { appendPythonRuntimeToEnv } from '../libs/pythonRuntime';
+import { sanitizeUrlForLog } from '../libs/sanitizeForLog';
 import { mergeReports, scanMultipleSkillDirs, SkillSourceLinkError } from '../libs/skillSecurity/skillSecurityScanner';
 import type { SecurityReportAction,SkillSecurityReport } from '../libs/skillSecurity/skillSecurityTypes';
 import { SqliteStore } from '../sqliteStore';
@@ -303,6 +304,113 @@ function normalizeWindowsSkillDirectoryAttrs(targetDir: string): { success: bool
   const stdout = result.stdout?.toString('utf-8').trim();
   const detail = stderr || stdout || result.error?.message || `status=${result.status ?? 'null'}`;
   return { success: false, detail };
+}
+
+/**
+ * Blocking sleep for the sync upgrade path. Windows releases a directory handle
+ * asynchronously after watcher.close(), so the rename that follows has to be
+ * able to wait a moment without turning the caller async.
+ */
+function sleepSync(ms: number): void {
+  if (ms <= 0) return;
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+// Reproduction/AB switch, not a product path: with NEXTWORK_SKILL_LEGACY_RENAME=1
+// the upgrade does exactly what 1.0.x shipped — one bare rename, no settle, no
+// retry, no in-place fallback — so the original EPERM reaches the renderer and
+// the red banner shows up again. Unset (the default) keeps the hardened path.
+const SKILL_DIR_LEGACY_RENAME = process.env.NEXTWORK_SKILL_LEGACY_RENAME === '1';
+// Windows needs several tries: watchers, the search indexer and security
+// software all hold short-lived handles on a skill directory, and a single
+// held handle makes MoveFileExW fail the whole rename (surfaced as EPERM).
+const SKILL_DIR_RENAME_ATTEMPTS = SKILL_DIR_LEGACY_RENAME ? 1 : process.platform === 'win32' ? 6 : 1;
+const SKILL_DIR_RENAME_RETRY_DELAY_MS = 200;
+// watcher.close() only schedules the kernel-side handle release; yield before
+// the first rename attempt instead of burning a retry on it.
+const SKILL_DIR_RENAME_SETTLE_MS = SKILL_DIR_LEGACY_RENAME ? 0 : process.platform === 'win32' ? 120 : 0;
+
+/**
+ * One-line snapshot of a directory for upgrade logs: what is there, and whether
+ * it is a link. Cheap enough to call on both the installed and the staged dir.
+ */
+function describeSkillDirForLog(dir: string): string {
+  try {
+    const stat = fs.lstatSync(dir);
+    const entries = stat.isDirectory() && !stat.isSymbolicLink() ? fs.readdirSync(dir).length : 0;
+    return `isDirectory=${stat.isDirectory()} isSymbolicLink=${stat.isSymbolicLink()} entries=${entries} mtime=${stat.mtime.toISOString()}`;
+  } catch (error) {
+    return `unreadable: ${error instanceof Error ? error.message : String(error)}`;
+  }
+}
+
+/**
+ * Windows-only: neutralize the two machine-local reasons MoveFileExW refuses a
+ * directory rename — a stale read-only/system/hidden attribute set, and a DACL
+ * that no longer inherits from the user profile. Mirrors the fallback the
+ * delete path already uses (tryWindowsDeleteFallbackAsync); `icacls /reset`
+ * needs no elevation because the owner may always rewrite the DACL.
+ */
+function normalizeWindowsSkillDirForRename(targetDir: string): { success: boolean; detail?: string } {
+  if (process.platform !== 'win32') return { success: true };
+
+  const escapedPath = targetDir.replace(/"/g, '""');
+  const command = `icacls "${escapedPath}" /reset /t /c >nul 2>&1 & attrib -r -s -h "${escapedPath}" /s /d >nul 2>&1`;
+  const result = spawnSync('cmd.exe', ['/d', '/s', '/c', command], {
+    stdio: 'pipe',
+    windowsHide: true,
+    timeout: 10000,
+  });
+
+  if (result.status === 0) {
+    return { success: true };
+  }
+
+  const stderr = result.stderr?.toString('utf-8').trim();
+  const stdout = result.stdout?.toString('utf-8').trim();
+  const detail = stderr || stdout || result.error?.message || `status=${result.status ?? 'null'}`;
+  return { success: false, detail };
+}
+
+/**
+ * Rename with the Windows retry/normalization treatment the delete path already
+ * has. Never throws: the caller decides whether a failed rename is fatal (roll
+ * back and report) or whether it can fall back to an in-place overwrite.
+ */
+function renameSkillDirWithRetrySync(from: string, to: string, context: string): { ok: boolean; error?: unknown; code?: string } {
+  let lastError: unknown;
+  let lastCode: string | undefined;
+
+  for (let attempt = 1; attempt <= SKILL_DIR_RENAME_ATTEMPTS; attempt += 1) {
+    try {
+      fs.renameSync(from, to);
+      if (attempt > 1) {
+        console.warn('[SkillUpgrade] %s: rename succeeded on attempt %d for %s', context, attempt, from);
+      }
+      return { ok: true };
+    } catch (error) {
+      lastError = error;
+      lastCode = (error as NodeJS.ErrnoException).code;
+      if (!isWindowsDeletePermissionError(error)) {
+        return { ok: false, error, code: lastCode };
+      }
+      if (attempt === 1) {
+        // Only on failure: recursive icacls is not free and the happy path
+        // (freshly written skill dir) never needs it.
+        const normalized = normalizeWindowsSkillDirForRename(from);
+        if (!normalized.success) {
+          console.warn('[SkillUpgrade] %s: pre-rename normalization failed for %s: %s', context, from, normalized.detail || 'unknown');
+        }
+      }
+      if (attempt < SKILL_DIR_RENAME_ATTEMPTS) {
+        console.warn('[SkillUpgrade] %s: rename attempt %d/%d failed (code=%s), retrying in %dms: %s', context, attempt, SKILL_DIR_RENAME_ATTEMPTS, lastCode, SKILL_DIR_RENAME_RETRY_DELAY_MS, from);
+        sleepSync(SKILL_DIR_RENAME_RETRY_DELAY_MS);
+      }
+    }
+  }
+
+  console.warn('[SkillUpgrade] %s: rename gave up after %d attempts (code=%s): %s -> %s', context, SKILL_DIR_RENAME_ATTEMPTS, lastCode, from, to);
+  return { ok: false, error: lastError, code: lastCode };
 }
 
 function removeSkillDirectorySync(targetDir: string, context: string): void {
@@ -2178,7 +2286,12 @@ export class SkillManager {
             if (fs.existsSync(originalDir)) {
               removeSkillDirectorySync(originalDir, 'recover upgrade rollback');
             }
-            fs.renameSync(backupDir, originalDir);
+            const rollback = renameSkillDirWithRetrySync(backupDir, originalDir, 'recover upgrade rollback');
+            if (!rollback.ok) {
+              // Left as .upgrading on disk; the next upgrade cleans it up as a
+              // stale backup instead.
+              console.warn('[SkillManager] recover rename failed for %s:', entry, rollback.error);
+            }
           }
         } catch (error) {
           console.warn(`[SkillManager] failed to recover upgrade for ${entry}:`, error);
@@ -2993,6 +3106,7 @@ export class SkillManager {
       if (installableSkillDirs.length === 0) {
         cleanupPathSafely(cleanupPath);
         cleanupPath = null;
+        console.log('[skills] install skipped: every downloaded skill is already installed (source=%s, dirs=%j)', localSource, skillDirs);
         return { success: false, error: 'All downloaded skills are already installed' };
       }
 
@@ -3074,6 +3188,7 @@ export class SkillManager {
       if (installedCount === 0) {
         cleanupPathSafely(cleanupPath);
         cleanupPath = null;
+        console.log('[skills] install skipped: no new skill identity left to install (source=%s)', localSource);
         return { success: false, error: 'All downloaded skills are already installed' };
       }
 
@@ -3097,13 +3212,21 @@ export class SkillManager {
     pendingInstallId?: string;
   }> {
     const trimmedDownloadUrl = typeof downloadUrl === 'string' ? downloadUrl.trim() : '';
+    console.log(
+      '[SkillUpgrade] request received: skillId=%s platform=%s url=%s',
+      skillId,
+      process.platform,
+      trimmedDownloadUrl ? sanitizeUrlForLog(trimmedDownloadUrl) : '<empty>',
+    );
     if (!trimmedDownloadUrl) {
+      console.warn('[SkillUpgrade] aborted: no download url for "%s"', skillId);
       return { success: false, error: 'No update package is available for this skill' };
     }
 
 
     // Prevent concurrent upgrades of the same skill
     if (this.upgradingSkillIds.has(skillId)) {
+      console.warn('[SkillUpgrade] aborted: "%s" is already being upgraded', skillId);
       return { success: false, error: `Skill "${skillId}" is already being upgraded` };
     }
 
@@ -3111,13 +3234,22 @@ export class SkillManager {
     const installedSkills = this.listSkills();
     const installed = installedSkills.find(s => s.id === skillId);
     if (!installed) {
+      console.warn('[SkillUpgrade] aborted: "%s" not installed; installed ids=%j', skillId, installedSkills.map(s => s.id));
       return { success: false, error: `Skill "${skillId}" is not installed` };
     }
 
     const existingSkillDir = path.dirname(installed.skillPath);
     if (!fs.existsSync(existingSkillDir)) {
+      console.warn('[SkillUpgrade] aborted: skill directory missing: %s', existingSkillDir);
       return { success: false, error: `Skill directory not found: ${existingSkillDir}` };
     }
+
+    console.log(
+      '[SkillUpgrade] target resolved: id=%s version=%s dir=%s',
+      skillId,
+      installed.version,
+      existingSkillDir,
+    );
 
     this.upgradingSkillIds.add(skillId);
     try {
@@ -3134,6 +3266,7 @@ export class SkillManager {
     auditReport?: SkillSecurityReport;
     pendingInstallId?: string;
   }> {    let cleanupPath: string | null = null;
+    const phaseStartedAt = Date.now();
     try {
       console.log(`[SkillManager] starting upgrade for skill "${skillId}"`);
       const root = this.ensureSkillsRoot();
@@ -3141,6 +3274,16 @@ export class SkillManager {
       // Download new version (reuse downloadSkill's download logic)
       const tempRoot = fs.mkdtempSync(path.join(app.getPath('temp'), 'lobsterai-skill-upgrade-'));
       cleanupPath = tempRoot;
+      console.log(
+        '[SkillUpgrade] download phase: skill=%s root=%s temp=%s source=%s',
+        skillId,
+        root,
+        tempRoot,
+        downloadUrl.startsWith('clawhub:') || parseClawhubUrl(downloadUrl) ? 'clawhub'
+          : isRemoteZipUrl(downloadUrl) ? 'zip'
+            : isNpmPackageSpec(downloadUrl) ? 'npm'
+              : 'git',
+      );
 
       let localSource: string;
       if (isRemoteZipUrl(downloadUrl)) {
@@ -3196,6 +3339,12 @@ export class SkillManager {
       }
 
       const skillDirs = collectSkillDirsFromSource(localSource);
+      console.log(
+        '[SkillUpgrade] package downloaded in %dms: localSource=%s candidateDirs=%j',
+        Date.now() - phaseStartedAt,
+        localSource,
+        skillDirs,
+      );
       if (skillDirs.length === 0) {
         cleanupPathSafely(cleanupPath);
         return { success: false, error: t('skillErrNoSkillMd') };
@@ -3207,6 +3356,7 @@ export class SkillManager {
         cleanupPath = null;
         return { success: false, error: `Update package does not contain exactly one matching skill: ${skillId}` };
       }
+      console.log('[SkillUpgrade] staged package dir: %s {%s}', matchingSkillDir, describeSkillDirForLog(matchingSkillDir));
 
       // Security scan
       let auditReport: SkillSecurityReport | null = null;
@@ -3251,6 +3401,7 @@ export class SkillManager {
 
       // Safe — perform upgrade
       this.stopWatching();
+      console.log('[SkillUpgrade] watcher stopped, running upgrade for %s', existingSkillDir);
       try {
         this.performSkillUpgrade(matchingSkillDir, existingSkillDir);
       } finally {
@@ -3260,16 +3411,44 @@ export class SkillManager {
       cleanupPathSafely(cleanupPath);
       cleanupPath = null;
 
+      const refreshed = this.listSkills();
+      console.log(
+        '[SkillUpgrade] success: id=%s versionNow=%s dir=%s elapsed=%dms',
+        skillId,
+        refreshed.find(skill => skill.id === skillId)?.version ?? '<missing>',
+        existingSkillDir,
+        Date.now() - phaseStartedAt,
+      );
       this.notifySkillsChanged();
-      return { success: true, skills: this.listSkills() };
+      return { success: true, skills: refreshed };
     } catch (error) {
       cleanupPathSafely(cleanupPath);
+      const code = (error as NodeJS.ErrnoException)?.code;
+      console.error(
+        '[SkillUpgrade] failed: skill=%s code=%s elapsed=%dms message=%s',
+        skillId,
+        code || 'none',
+        Date.now() - phaseStartedAt,
+        error instanceof Error ? error.message : String(error),
+      );
+      if (error instanceof Error && error.stack) {
+        console.error('[SkillUpgrade] failure stack:\n%s', error.stack);
+      }
+      console.error('[SkillUpgrade] target dir state at failure: %s {%s}', existingSkillDir, describeSkillDirForLog(existingSkillDir));
       return { success: false, error: error instanceof Error ? error.message : 'Failed to upgrade skill' };
     }
   }
 
   private performSkillUpgrade(newSkillDir: string, existingSkillDir: string): void {
     const upgradingDir = existingSkillDir + '.upgrading';
+    const startedAt = Date.now();
+    console.log(
+      '[SkillUpgrade] performSkillUpgrade start: old=%s {%s} new=%s {%s}',
+      existingSkillDir,
+      describeSkillDirForLog(existingSkillDir),
+      newSkillDir,
+      describeSkillDirForLog(newSkillDir),
+    );
 
     // Back up user-managed config files and _meta.json
     let envBackup: Buffer | null = null;
@@ -3293,40 +3472,121 @@ export class SkillManager {
       removeSkillDirectorySync(upgradingDir, 'upgrade stale backup cleanup');
     }
 
+    console.log(
+      '[SkillUpgrade] state: env=%s accounts=%s meta=%s staleUpgradingDir=%s',
+      envBackup !== null ? `${envBackup.length}B` : 'none',
+      accountsBackup !== null ? `${accountsBackup.length}B` : 'none',
+      metaBackup !== null ? `${metaBackup.length}B` : 'none',
+      fs.existsSync(upgradingDir),
+    );
+
     const normalizeResult = normalizeWindowsSkillDirectoryAttrs(existingSkillDir);
     if (!normalizeResult.success) {
       console.warn('[SkillManager] upgrade normalization failed for %s: %s', existingSkillDir, normalizeResult.detail || 'unknown');
+    } else {
+      console.log('[SkillUpgrade] attrib normalization ok for %s', existingSkillDir);
     }
 
+    // Yield so the kernel finishes releasing the directory handle the skill
+    // watcher (and any skill child process) just dropped.
+    console.log('[SkillUpgrade] settling %dms before rename (watcher handle release)', SKILL_DIR_RENAME_SETTLE_MS);
+    sleepSync(SKILL_DIR_RENAME_SETTLE_MS);
+
     // Atomic rename old dir to .upgrading backup
-    fs.renameSync(existingSkillDir, upgradingDir);
+    console.log('[SkillUpgrade] rename → %s', upgradingDir);
+    const renameResult = renameSkillDirWithRetrySync(existingSkillDir, upgradingDir, 'upgrade');
+
+    if (!renameResult.ok) {
+      if (SKILL_DIR_LEGACY_RENAME) {
+        // 1.0.x behavior: let the rename error bubble up unchanged.
+        console.warn(
+          '[SkillUpgrade] legacy rename mode: rethrowing rename failure (code=%s) for %s',
+          renameResult.code || 'unknown',
+          existingSkillDir,
+        );
+        throw renameResult.error instanceof Error
+          ? renameResult.error
+          : new Error(`Failed to rename skill directory: ${existingSkillDir}`);
+      }
+      // The rename only exists to make the upgrade atomic. When the directory
+      // is held open (security software, indexer, a skill process still
+      // running) we can still ship the new version by overwriting in place —
+      // copying a tree needs write access to the files, not a free directory
+      // handle. Through a link that would write into the engine's own assets,
+      // so links keep the hard failure.
+      if (fs.lstatSync(existingSkillDir).isSymbolicLink()) {
+        throw renameResult.error instanceof Error
+          ? renameResult.error
+          : new Error(`Failed to rename skill directory: ${existingSkillDir}`);
+      }
+      console.warn(
+        '[SkillUpgrade] rename unavailable (code=%s), falling back to in-place overwrite: %s',
+        renameResult.code || 'unknown',
+        existingSkillDir,
+      );
+      this.overwriteSkillDirInPlace(newSkillDir, existingSkillDir);
+      console.warn(
+        '[SkillUpgrade] in-place overwrite done in %dms (files the new package no longer ships are kept)',
+        Date.now() - startedAt,
+      );
+      this.restoreUserManagedSkillFiles(existingSkillDir, { env: envBackup, accounts: accountsBackup, meta: metaBackup });
+      return;
+    }
 
     try {
       // Copy new version to original path
+      console.log('[SkillUpgrade] copying new version into %s', existingSkillDir);
       cpRecursiveSync(newSkillDir, existingSkillDir);
-
-      // Restore user-managed config files and _meta.json
-      if (envBackup !== null) {
-        fs.writeFileSync(path.join(existingSkillDir, '.env'), envBackup);
-      }
-      if (accountsBackup !== null) {
-        fs.writeFileSync(path.join(existingSkillDir, 'accounts.json'), accountsBackup);
-      }
-      if (metaBackup !== null) {
-        fs.writeFileSync(path.join(existingSkillDir, '_meta.json'), metaBackup);
-      }
+      this.restoreUserManagedSkillFiles(existingSkillDir, { env: envBackup, accounts: accountsBackup, meta: metaBackup });
+      console.log('[SkillUpgrade] copy + user-file restore done: %s', describeSkillDirForLog(existingSkillDir));
     } catch (error) {
       // Roll back: remove partial new dir and restore backup
       console.error('[SkillManager] upgrade copy failed, rolling back:', error);
       if (fs.existsSync(existingSkillDir)) {
         removeSkillDirectorySync(existingSkillDir, 'upgrade rollback partial cleanup');
       }
-      fs.renameSync(upgradingDir, existingSkillDir);
+      const rollback = renameSkillDirWithRetrySync(upgradingDir, existingSkillDir, 'upgrade rollback');
+      if (!rollback.ok) {
+        // Keep the .upgrading backup on disk: recoverInterruptedUpgrades()
+        // puts it back on the next startup.
+        console.error('[SkillManager] upgrade rollback rename failed, backup kept at %s:', upgradingDir, rollback.error);
+      }
       throw error;
     }
 
     // Remove backup
     removeSkillDirectorySync(upgradingDir, 'upgrade backup cleanup');
+    console.log('[SkillUpgrade] performSkillUpgrade finished via rename path in %dms', Date.now() - startedAt);
+  }
+
+  /**
+   * Upgrade without the atomic rename: copy the new package straight over the
+   * installed directory. force:true is required — cpRecursiveSync skips files
+   * that already exist by default, which would quietly keep the old version.
+   * Files the old version shipped but the new one dropped stay behind; that is
+   * the price of not being able to move the directory.
+   */
+  private overwriteSkillDirInPlace(newSkillDir: string, existingSkillDir: string): void {
+    cpRecursiveSync(newSkillDir, existingSkillDir, { force: true });
+  }
+
+  /**
+   * Put back the files that belong to the user rather than to the package we
+   * just wrote.
+   */
+  private restoreUserManagedSkillFiles(
+    existingSkillDir: string,
+    backups: { env: Buffer | null; accounts: Buffer | null; meta: Buffer | null },
+  ): void {
+    if (backups.env !== null) {
+      fs.writeFileSync(path.join(existingSkillDir, '.env'), backups.env);
+    }
+    if (backups.accounts !== null) {
+      fs.writeFileSync(path.join(existingSkillDir, 'accounts.json'), backups.accounts);
+    }
+    if (backups.meta !== null) {
+      fs.writeFileSync(path.join(existingSkillDir, '_meta.json'), backups.meta);
+    }
   }
 
   confirmPendingInstall(
@@ -3354,6 +3614,12 @@ export class SkillManager {
     // Upgrade path: overwrite existing skill directory
     if (pending.isUpgrade && pending.existingSkillDir) {
       this.stopWatching();
+      console.log(
+        '[SkillUpgrade] confirmed after security review: id=%s dirs=%j target=%s',
+        pendingId,
+        pending.skillDirs,
+        pending.existingSkillDir,
+      );
       try {
         for (const skillDir of pending.skillDirs) {
           this.performSkillUpgrade(skillDir, pending.existingSkillDir);
@@ -3386,6 +3652,7 @@ export class SkillManager {
 
     if (!pending.isUpgrade && installedIds.length === 0) {
       cleanupPathSafely(pending.cleanupPath);
+      console.log('[skills] pending install skipped: every staged dir is already installed (dirs=%d)', pending.skillDirs.length);
       return { success: false, error: 'All downloaded skills are already installed' };
     }
 
