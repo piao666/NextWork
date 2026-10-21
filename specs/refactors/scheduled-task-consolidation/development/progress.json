@@ -954,7 +954,7 @@
       ]
     },
     "ST-T301": {
-      "status": "blocked",
+      "status": "skipped",
       "attempts": [
         {
           "startedAt": "2026-10-21T13:35+08:00",
@@ -971,7 +971,7 @@
       ]
     },
     "ST-T302": {
-      "status": "blocked",
+      "status": "skipped",
       "attempts": [],
       "notes": "依赖 ST-T301 引擎树对齐",
       "blockedReason": "上游 T301"
