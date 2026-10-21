@@ -1749,6 +1749,8 @@ export class CronJobService {
           if (previousHash !== undefined) {
             const task = mapGatewayJob(job);
             this.emitStatusUpdate(task.id, task.state);
+            // [C1a/P-17] 2026-10-21：首轮非 error 状态也推事件（首跑 RunUpdate 门槛
+            // 已废除——新任务的第一次完成/运行也应有事件增量）。
             // 先集中打一条「这一轮失败了，谁接手」的结论，再让三条钩子各自决定。
             // 顺序不能倒：钩子会改任务状态（换模型写回 payload），事后算判据就不是
             // 当时那一轮的原貌了。
@@ -1765,6 +1767,12 @@ export class CronJobService {
             //（对照：同一天同型号的 job 2306c101 / 338c483e 都正常重试了）—— 完整判据与
             // 现场数据见 maybeScheduleRateLimitRetry 的注释，别在这里重写一遍。
             this.maybeScheduleRateLimitRetry(job, task);
+          } else {
+            // [C1a/P-17] 首轮：error 不重放（刻意取舍），非 error 状态推事件。
+            const task = mapGatewayJob(job);
+            if (task.state.lastStatus !== 'error') {
+              this.emitStatusUpdate(task.id, task.state);
+            }
           }
         }
 
