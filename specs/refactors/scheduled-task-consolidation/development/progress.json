@@ -931,8 +931,27 @@
       ]
     },
     "ST-T207": {
-      "status": "not_started",
-      "attempts": []
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-21T13:15+08:00",
+          "finishedAt": "2026-10-21T13:30+08:00",
+          "commands": {
+            "npx vitest run deliveryPolicy.test.ts": 0
+          },
+          "changedFiles": [],
+          "newFiles": [
+            "src/scheduledTask/deliveryPolicy.ts",
+            "src/scheduledTask/deliveryPolicy.test.ts"
+          ],
+          "acceptanceChecked": [
+            "21/21 全绿"
+          ],
+          "regressionLocksUpdated": [],
+          "notes": "",
+          "specMismatch": null
+        }
+      ]
     },
     "ST-T301": {
       "status": "not_started",
@@ -951,5 +970,5 @@
       "attempts": []
     }
   },
-  "updatedAt": "2026-10-21T13:10+08:00"
+  "updatedAt": "2026-10-21T13:30+08:00"
 }
