@@ -22,10 +22,6 @@ import {
   type CoworkGoal,
   normalizeCoworkGoal,
 } from '../shared/cowork/goal';
-// 「这一条消息属于哪一轮定时任务 run」。同一个 run 的全部 assistant 消息共用同一个值，
-// 权威 entry 由 openclawCronRunHistorySync.withCronRunHistoryMetadata 打上、本地行由
-// app 落库时打上 —— 两侧同源同名（见 shared/cowork/openclawCronSessionKey.ts）。
-import { OpenClawCronRunMetadataKey } from '../shared/cowork/openclawCronSessionKey';
 import {
   COWORK_RAIL_TOOLTIP_PREVIEW_MAX_LENGTH,
   type CoworkMessageRailIndexItem,
@@ -38,6 +34,10 @@ import {
 // 续接会话的标题生成：「（续）」会累积成「（续）（续）」，改为编号（续1）/(续2)。
 // 判据与理由见该文件头。
 import { buildContinuationSessionTitle } from '../shared/cowork/sessionContinuationTitle';
+// 「这一条消息属于哪一轮定时任务 run」。同一个 run 的全部 assistant 消息共用同一个值，
+// 权威 entry 由 openclawCronRunHistorySync.withCronRunHistoryMetadata 打上、本地行由
+// app 落库时打上 —— 两侧同源同名（见 shared/cowork/openclawCronSessionKey.ts）。
+import { OpenClawCronRunMetadataKey } from '../shared/cowork/openclawCronSessionKey';
 import type {
   KitReference,
   ResolvedKitCapabilities,
@@ -2680,62 +2680,23 @@ this.writeSessionProjections([id], () => {
       // 同一条链还让 user 与 assistant 的号段彻底分家（49 条回复挤在 1330..1378、128 条提问
       // 挤在 1379..1506），界面按 sequence 排出来就是一整片空白。
       // 读出来的顺序即重排时的稳定次序（同 created_at 时保持原有相对位置）。
-      // [四问题④/S6a] 保留 thinking 消息：isThinking 行是本地写入的注释（引擎
-      // 转录不含它们），全删重建会把 thinking 静默丢掉——渲染层折叠依赖 isThinking。
-      // 先从 assistant 行里找出 thinking 行的 ID，DELETE 排除它们、preservedRows 带上它们。
-      const thinkingRowIds: string[] = [];
-      for (const row of this.db
-        .prepare(
-          "SELECT id, metadata FROM cowork_messages WHERE session_id = ? AND type = 'assistant'",
-        )
-        .all(sessionId) as Array<{ id: string; metadata: string | null }>) {
-        if (!row.metadata) continue;
-        try {
-          if ((JSON.parse(row.metadata) as { isThinking?: boolean }).isThinking === true) {
-            thinkingRowIds.push(row.id);
-          }
-        } catch {
-          // 脏值不当 thinking
-        }
-      }
-
-      // [四问题④/S6a] preservedRows 加上 thinking 行（isThinking 的 assistant）：
-      // 它们与 tool_use/tool_result 同属「本地注释」，不在 authoritative 侧，
-      // 全删会丢——必须与非 user/assistant 行一起保留。
       const preservedRows = this.db
         .prepare(
           `
           SELECT id, created_at, COALESCE(sequence, 0) as sequence
           FROM cowork_messages
-          WHERE session_id = ? AND (
-            type NOT IN ('user', 'assistant')
-            ${thinkingRowIds.length > 0 ? `OR id IN (${thinkingRowIds.map(() => '?').join(',')})` : ''}
-          )
+          WHERE session_id = ? AND type NOT IN ('user', 'assistant')
           ORDER BY COALESCE(sequence, created_at) ASC, created_at ASC, ROWID ASC
         `,
         )
-        .all(sessionId, ...thinkingRowIds) as Array<{ id: string; created_at: number; sequence: number }>;
+        .all(sessionId) as Array<{ id: string; created_at: number; sequence: number }>;
 
-      // [四问题④/S6a] 保留 thinking 消息：isThinking 行是本地写入的注释（引擎
-      // 转录不含它们），全删重建会把 thinking 静默丢掉——渲染层折叠依赖 isThinking。
-      // 先从 existingRows 里找出 thinking 行的 ID，DELETE 排除它们。
-
-      // Delete existing user/assistant messages, but preserve thinking rows.
-      if (thinkingRowIds.length > 0) {
-        const thinkingPlaceholders = thinkingRowIds.map(() => '?').join(',');
-        this.db
-          .prepare(
-            `DELETE FROM cowork_messages WHERE session_id = ? AND type IN ('user', 'assistant') AND id NOT IN (${thinkingPlaceholders})`,
-          )
-          .run(sessionId, ...thinkingRowIds);
-      } else {
-        // Delete all existing user/assistant messages for this session
-        this.db
-          .prepare(
-            "DELETE FROM cowork_messages WHERE session_id = ? AND type IN ('user', 'assistant')",
-          )
-          .run(sessionId);
-      }
+      // Delete all existing user/assistant messages for this session
+      this.db
+        .prepare(
+          "DELETE FROM cowork_messages WHERE session_id = ? AND type IN ('user', 'assistant')",
+        )
+        .run(sessionId);
 
       // 待插入的新条目先攒起来，不在这里发号 —— 循环结束后与 preservedRows 合并重排。
       const pendingInserts: Array<{
