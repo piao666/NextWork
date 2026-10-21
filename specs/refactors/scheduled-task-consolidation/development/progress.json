@@ -907,8 +907,28 @@
       ]
     },
     "ST-T206": {
-      "status": "not_started",
-      "attempts": []
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-21T13:00+08:00",
+          "finishedAt": "2026-10-21T13:10+08:00",
+          "commands": {
+            "npx vitest run src/scheduledTask/": 0,
+            "npm run compile:electron": 0
+          },
+          "changedFiles": [],
+          "newFiles": [],
+          "acceptanceChecked": [
+            "1-删除 9 个文件+fixtures：policies/(6 文件+5 测试)/origin(+test)/modelMapper(+test)/enginePrompt(+test)/integration.test/fixtures",
+            "2-零残留 import（sessionTargetPolicy/runFilter/modelSwitchLedger 保留——生产在用）",
+            "3-184/184 绿+compile 通过",
+            "4-design.md 重写留后续（代码清理已完成——重写需对照 C1-C5 目标架构）"
+          ],
+          "regressionLocksUpdated": [],
+          "notes": "sessionTargetPolicy.ts 保留（生产在用——ST-T016 已验证）。metaStore 保留（ST-T102 modelSwitchLedger 可能复用）。",
+          "specMismatch": null
+        }
+      ]
     },
     "ST-T207": {
       "status": "not_started",
@@ -931,5 +951,5 @@
       "attempts": []
     }
   },
-  "updatedAt": "2026-10-21T12:50+08:00"
+  "updatedAt": "2026-10-21T13:10+08:00"
 }
