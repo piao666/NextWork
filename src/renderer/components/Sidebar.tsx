@@ -42,7 +42,7 @@ interface SidebarProps {
   onShowLogin?: () => void;
   systemName?: string | null;
   appVersion?: string;
-  activeView: 'cowork' | 'skills' | 'scheduledTasks' | 'kits' | 'mcp' | 'agents' | 'sites' | 'library';
+  activeView: 'cowork' | 'skills' | 'scheduledTasks' | 'kits' | 'mcp' | 'agents' | 'sites' | 'library' | 'workshop';
   onShowSkills: () => void;
   onShowMcp: () => void;
   onShowKits: () => void;
@@ -50,6 +50,8 @@ interface SidebarProps {
   onShowScheduledTasks: () => void;
 onShowLibrary: () => void;
   onShowAgents: () => void;
+  /** 【Demo】进化工坊（1030 需求 3.3 自进化），入口先挂 demo 标记 */
+  onShowWorkshop: () => void;
   // onShowSites: () => void; // [网站功能已注释]
   onNewChat: () => void;
   isCollapsed: boolean;
@@ -140,6 +142,7 @@ const Sidebar: React.FC<SidebarProps> = ({
   onShowAgents,
   // onShowSites, // [网站功能已注释]
   onShowLibrary,
+  onShowWorkshop,
   onNewChat,
   isCollapsed,
   onToggleCollapse,
@@ -795,6 +798,34 @@ const Sidebar: React.FC<SidebarProps> = ({
               }}
             />
             <span className="min-w-0 truncate">{i18nService.t('librarySidebarTitle')}</span>
+          </button>
+          {/* 【Demo】进化工坊（1030 需求 3.3 自进化），设计定稿后转正 */}
+          <button
+            type="button"
+            onClick={() => {
+              reportSidebarAction('open_workshop', { activeView, isCollapsed });
+              setIsSearchOpen(false);
+              onShowWorkshop();
+            }}
+            className={activeView === 'workshop' ? activeSidebarNavItemClassName : sidebarNavItemClassName}
+            aria-current={activeView === 'workshop' ? 'page' : undefined}
+            title="进化工坊"
+          >
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth={1.5}
+              className={sidebarMenuIconClassName}
+            >
+              <path
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                d="M9.813 15.904 9 18.75l-.813-2.846a4.5 4.5 0 0 0-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 0 0 3.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 0 0 3.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 0 0-3.09 3.09ZM18.259 8.715 18 9.75l-.259-1.035a3.375 3.375 0 0 0-2.455-2.456L14.25 6l1.036-.259a3.375 3.375 0 0 0 2.455-2.456L18 2.25l.259 1.035a3.375 3.375 0 0 0 2.456 2.456L21.75 6l-1.035.259a3.375 3.375 0 0 0-2.456 2.456Z"
+              />
+            </svg>
+            <span className="min-w-0 truncate">进化工坊</span>
           </button>
         </div>
       </div>

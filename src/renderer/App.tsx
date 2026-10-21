@@ -56,6 +56,7 @@ import { shouldShowAppUpdateNotice } from './components/update/appUpdateNoticeSt
 import WelcomeDialog from './components/WelcomeDialog';
 import WindowsAppTitleBar from './components/window/WindowsAppTitleBar';
 import WindowTitleBar from './components/window/WindowTitleBar';
+import WorkshopView from './components/workshop/WorkshopView';
 import { defaultConfig, getProviderDisplayName, ShortcutAction } from './config';
 import { SkinProvider } from './providers/SkinProvider';
 import { agentService } from './services/agent';
@@ -181,7 +182,7 @@ const App: React.FC = () => {
   const [showLoginView, setShowLoginView] = useState(false);
   const [welcomeLoginPending, setWelcomeLoginPending] = useState(false);
   const [settingsOptions, setSettingsOptions] = useState<SettingsOpenOptions & { requestId: number }>({ requestId: 0 });
-const [mainView, setMainView] = useState<'cowork' | 'skills' | 'scheduledTasks' | 'kits' | 'mcp' | 'agents' | 'sites' | 'library'>('cowork');
+const [mainView, setMainView] = useState<'cowork' | 'skills' | 'scheduledTasks' | 'kits' | 'mcp' | 'agents' | 'sites' | 'library' | 'workshop'>('cowork');
   const [agentsMarketOpenRequestId, setAgentsMarketOpenRequestId] = useState(0);
   const [libraryNavigationRequest, setLibraryNavigationRequest] = useState<{
     source: LibrarySourceFilter;
@@ -753,6 +754,11 @@ const initPassRunningRef = useRef(false);
 
 const handleShowAgents = useCallback(() => {
     setMainView('agents');
+  }, []);
+
+  // 【Demo】进化工坊（1030 需求 3.3 自进化），页面全模拟数据
+  const handleShowWorkshop = useCallback(() => {
+    setMainView('workshop');
   }, []);
 
   // [网站功能已注释] handleShowSites
@@ -1891,6 +1897,7 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
           onShowCowork={handleShowCowork}
           onShowScheduledTasks={handleShowScheduledTasks}
           onShowAgents={handleShowAgents}
+          onShowWorkshop={handleShowWorkshop}
           // onShowSites={handleShowSites} // [网站功能已注释]
           onShowLibrary={handleShowLibrary}
           onNewChat={handleNewChat}
@@ -1957,6 +1964,13 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
                     onShowCowork={handleShowCowork}
                     updateBadge={isSidebarCollapsed ? updateBadge : null}
                     forceMarketOpenRequestId={agentsMarketOpenRequestId}
+                  />
+                ) : mainView === 'workshop' ? (
+                  <WorkshopView
+                    isSidebarCollapsed={isSidebarCollapsed}
+                    onToggleSidebar={handleToggleSidebar}
+                    onNewChat={handleNewChat}
+                    updateBadge={collapsedHeaderUpdateBadge}
                   />
                 ) : (
                   <CoworkView
