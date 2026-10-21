@@ -1001,9 +1001,11 @@
       ]
     },
     "ST-T304": {
-      "status": "not_started",
-      "attempts": []
+      "status": "blocked",
+      "attempts": [],
+      "notes": "需用户批准后才能提交上游 PR——不自行 push/publish",
+      "blockedReason": "上游 PR 需用户批准（手册红线第4条）"
     }
   },
-  "updatedAt": "2026-10-21T14:00+08:00"
+  "updatedAt": "2026-10-21T14:05+08:00"
 }
