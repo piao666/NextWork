@@ -73,6 +73,13 @@ export interface TaskState {
   lastDurationMs: number | null;
   runningAtMs: number | null;
   consecutiveErrors: number;
+  /**
+   * [S4/P-30] 引擎 10 连败自动停用标记（schema/cron.ts:507 已透出，
+   * public-job.ts:14 不删）。App 侧此前零映射——任务被引擎停用后
+   * UI 只显示一个被关掉的开关，无原因无恢复指引。映射后 UI 区分
+   * 「引擎自动停用」与「用户手动暂停」。
+   */
+  autoDisabled?: boolean;
 }
 
 export interface ScheduledTask {

@@ -334,6 +334,7 @@ export const OpenClawSchemaShape = {
       webhookToken: SecretInputSchema.optional().register(sensitive),
       webhookSsrfPolicy: SsrFPolicyConfigSchema.optional(),
       sessionRetention: z.union([z.string(), z.literal(false)]).optional(),
+      runRetentionDays: z.number().min(0).optional(),
       failureAlert: z
         .strictObject({
           enabled: z.boolean().optional(),

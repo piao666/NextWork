@@ -134,6 +134,8 @@ interface GatewayJobState {
   lastDeliveryStatus?: string;
   /** Delivery error message from the last run. */
   lastDeliveryError?: string;
+  /** [S4/P-30] 引擎 10 连败自动停用（schema/cron.ts:507 透出）。 */
+  autoDisabled?: boolean;
 }
 
 interface GatewayJob {
@@ -762,6 +764,8 @@ export function mapGatewayTaskState(
     consecutiveErrors: suppressedToSuccess
       ? 0
       : safeFiniteNumber(state.consecutiveErrors ?? 0, 0),
+    // [S4/P-30] 引擎自动停用映射——UI 区分「自动停用」与「手动暂停」
+    ...(state.autoDisabled === true ? { autoDisabled: true } : {}),
   };
 }
 
