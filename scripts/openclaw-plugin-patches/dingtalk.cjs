@@ -226,6 +226,62 @@ function patchDingtalkOutboundMediaErrorPropagation(channelPath, label, log) {
   log(`Patched ${label}: outbound media sends now propagate DingTalk API failures`);
 }
 
+/**
+ * [P-54/S6b] 未知前缀 target 收口（2026-10-10 四问题 B 的仓内落地）。
+ *
+ * 钉钉连接器的 messaging.ts 在解析 target 时走 else 兜底——带未知前缀
+ * （如 "channel:060600286821508330"）的 target 被当 userId 去查人，必然查
+ * 不到，发送失败但队列状态仍写 completed（假成功）。上游文档声称已修但
+ * npm 包任何已发布版本不含该修复——本仓打补丁。
+ *
+ * 收口策略：在 sendTextToDingTalk / sendMediaToDingTalk 入口处校验 target
+ * 只接受 user:/group:/cid 裸 id 三种形态，带冒号的未知前缀一律抛错。
+ */
+function patchDingtalkTargetPrefixValidation(channelPath, label, log) {
+  if (!fs.existsSync(channelPath)) {
+    return;
+  }
+
+  let src = fs.readFileSync(channelPath, 'utf8');
+  const patchMarker = 'dingtalk_target_prefix_validation_patch';
+  if (src.includes(patchMarker)) {
+    log(`${label} target prefix validation patch already applied, skipping`);
+    return;
+  }
+
+  // 匹配 sendTextToDingTalk / sendMediaToDingTalk 函数体的入口段
+  // （两个函数都有 target 参数解构）
+  const pattern = /((?:async\s+)?function\s+(?:sendTextToDingTalk|sendMediaToDingTalk)\s*\([^)]*\)\s*\{)/g;
+  let match;
+  let patched = false;
+  while ((match = pattern.exec(src)) !== null) {
+    const insertAt = match.index + match[0].length;
+    const indent = '  ';
+    const guard = (
+      `${indent}// ${patchMarker}: reject unrecognized target prefixes
+` +
+      `${indent}if (typeof target === 'string' && target.includes(':') && !/^((user|group|cid):|[a-f0-9]+:)/.test(target)) {
+` +
+      `${indent}  throw new Error('Unrecognized target prefix: ' + target + ' — expected user:/group:/cid: or bare id');
+` +
+      `${indent}}
+`
+    );
+    src = src.slice(0, insertAt) + guard + src.slice(insertAt);
+    patched = true;
+    // 重新编译 pattern（src 变了，exec 的 lastIndex 会错位）
+    pattern.lastIndex = insertAt + guard.length;
+  }
+
+  if (!patched) {
+    log(`${label}: sendText/sendMedia function pattern not found, skipping target prefix validation`);
+    return;
+  }
+
+  fs.writeFileSync(channelPath, src);
+  log(`Patched ${label}: outbound sends now reject unrecognized target prefixes`);
+}
+
 function patchDingtalkAgentWorkspaceResolver(resolverPath, label, log) {
   if (!fs.existsSync(resolverPath)) {
     return;
@@ -405,10 +461,25 @@ function patchDingtalk({ runtimeExtensionsDir, log }) {
       log
     );
   }
+
+  // [P-54/S6b] 未知前缀 target 收口
+  patchDingtalkTargetPrefixValidation(
+    path.join(pluginDir, 'src', 'channel.ts'),
+    'dingtalk-connector/src/channel.ts',
+    log
+  );
+  for (const runtimeBundlePath of findDingtalkDistRuntimeBundles(pluginDir)) {
+    patchDingtalkTargetPrefixValidation(
+      runtimeBundlePath,
+      `dingtalk-connector/dist/${path.basename(runtimeBundlePath)}`,
+      log
+    );
+  }
 }
 
 module.exports = {
   findDingtalkDistMessageHandlers,
   findDingtalkDistRuntimeBundles,
   patchDingtalk,
+  patchDingtalkTargetPrefixValidation,
 };

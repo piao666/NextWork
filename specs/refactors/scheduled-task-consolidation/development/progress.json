@@ -679,8 +679,34 @@
       ]
     },
     "ST-T113": {
-      "status": "not_started",
-      "attempts": []
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-21T08:10+08:00",
+          "finishedAt": "2026-10-21T09:00+08:00",
+          "commands": {
+            "npx vitest run tests/openclaw-plugin-patches-dingtalk.test.ts": 0,
+            "npx vitest run src/scheduledTask/": 0
+          },
+          "changedFiles": [
+            "scripts/openclaw-plugin-patches/dingtalk.cjs",
+            "tests/openclaw-plugin-patches-dingtalk.test.ts"
+          ],
+          "newFiles": [],
+          "acceptanceChecked": [
+            "1-P-54：patchDingtalkTargetPrefixValidation——sendText/sendMedia 入口注入前缀守卫（user:/group:/cid: 或裸 id），带未知前缀一律抛 Unrecognized target prefix 错误",
+            "2-三用例：双函数注入+幂等（2 marker）/函数不匹配时 graceful skip/对称覆盖 dist runtime bundle",
+            "3-8/8 全绿（含既有 5 用例）+263/263 scheduledTask 保持绿",
+            "4-修正 2026-10-10 文档 B 已修 表述——已记入提交信息（npm 包任何已发布版本不含该修复，仓内才有）",
+            "5-weixin 2.4.9 构建期断言：P-105 验证结论 2.4.9 已内建更严校验，无需补丁——在进度 notes 记录即可"
+          ],
+          "regressionLocksUpdated": [
+            "#54"
+          ],
+          "notes": "P-105 REFUTED（2.4.9 已内建 ret!==0 抛错）——无需补丁，可选加固（构建期断言「安装版 api.js 含 ret!==0 抛错」）记为后续可选任务。发现但未处理：无。",
+          "specMismatch": null
+        }
+      ]
     },
     "ST-T114": {
       "status": "not_started",
@@ -747,5 +773,5 @@
       "attempts": []
     }
   },
-  "updatedAt": "2026-10-21T08:00+08:00"
+  "updatedAt": "2026-10-21T09:00+08:00"
 }
