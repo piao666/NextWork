@@ -975,8 +975,6 @@ export class CronJobService {
     jobId: string;
     attempts: number;
   }) => void;
-  /** 限流重试的等待时长；见 CronJobServiceDeps.rateLimitRetryDelayMs。 */
-  private readonly rateLimitRetryDelayMs: number;
   private pollingTimer: ReturnType<typeof setTimeout> | null = null;
   private lastKnownStates: Map<string, string> = new Map();
   private lastKnownRunAtMs: Map<string, number> = new Map();
@@ -1769,8 +1767,6 @@ export class CronJobService {
           this.lastKnownStates.delete(knownId);
           this.lastKnownRunAtMs.delete(knownId);
           this.preflightCheckedNextRunAtMs.delete(knownId);
-          // 任务没了，排队中的限流重试也就没有意义了。
-          this.clearRateLimitRetry(knownId);
         }
       }
 
@@ -2110,170 +2106,5 @@ export class CronJobService {
     });
   }
 
-  /**
-   * 上游限流（429 / TPM 超限）那一轮失败的重试编排：**等 5 分钟再跑一次，最多
-   * 三次，成功一次就收手**（2026-10-10 用户原话：「定时任务如果 429 了，那么重试
-   * 三次，5 分钟一次。只要有一次成功就不要重试了」）。
-   *
-   * 为什么必须由 app 侧做、且必须是「等待 + 重跑」而不是「立刻换模型重驱」：
-   * 定时任务由引擎按 schedule 自己触发，撞上 TPM 上限时那一轮整轮落 error，之后
-   * 要等**下一个调度周期**（可能是一天后）才再试 —— 用户等不到任何结果。而 TPM 是
-   * 按模型的**分钟**窗口，立刻重驱必然撞回同一堵墙（对话侧 2026-10-09 踩过，见
-   * coworkTurnRecovery 的 resolveTurnRecoveryDelayMs）；换模型那条路这里也不适用，
-   * 任务里钉的是用户自己选的模型，换掉它等于替用户改配置。所以走「等窗口过去、
-   * 原样重跑」。
-   *
-   * 与 maybeAutoRetryModelUnavailable 的分工：那条认「模型不可用」（换模型 + 刷新
-   * 目录），这条认「限流」（不换模型、只等）。两者判据不重叠，同一个失败只会命中一条。
-   *
-   * ⚠️⚠️ 两个最容易分不清的点，2026-10-19 客户机现场后补齐：
-   *
-   * ① **这条钩子不看任务是不是 auto**。判据只有 `isScheduledTaskRateLimitError`，
-   *    手选模型的任务照样排队重跑。用户 2026-10-19 的口径是「非 auto 模式报错不需要
-   *    重试，如果是 auto 才自动重试」—— 那条口径**一个字都没落到代码里**，属于已知
-   *    开口。真要落地就是在本方法判据里加一道 model 判断（`task.payload.model` 非空
-   *    → 直接 return），改之前先确认它跟下面 ② 的关系：两条口径都能让「这一轮不重试」，
-   *    但成因完全不同，别改了一条就以为另一条也没了。
-   *
-   * ② **它的触发条件是「job.state 跳变到 Error」，不是「这一轮限流了」**。这两种
-   *    说法在引擎自己还在同一个 runId 里重试时会**分叉** —— 那种形态下 job.state 一直
-   *    停在 running，于是调用方 pollOnce 的 `previousHash !== stateHash` 那道闸和本方法
-   *    的 `lastStatus !== Error` 会**双双静默早退**，日志里连一行 auto-retry decision
-   *    都不会有（连 logAutoRetryDecision 自己都进不去，见它的注释）。
-   *
-   *    2026-10-19 客户机实证（任务「热门的AI项目」/ job 97ac8c7c / 会话 ef6c5f96）：
-   *    09:36:01 落了 chat error 限流、界面错误条亮起、`[CronRunStatus] cron run surfaced
-   *    a chat error` 也打了，但引擎到 09:40 用户导出诊断包时仍在同一个 runId 里跑
-   *    （09:37:45 还有一次 context-overflow-midturn-precheck），job.state 全程 running。
-   *    **对照**：同一天同一客户机、同样手选 kimi-k2.6（非 auto）的 job 2306c101
-   *    （09:21:06 / lastRunAtMs=1792372778280）与 job 338c483e（09:29:42 /
-   *    lastRunAtMs=1792372798502）都正常打了 `handled=true rateLimit=true` → `retry 1/3`
-   *    —— 差别只是那两个任务在限流之后**引擎给出了 cron 终态**（09:29:41 那行
-   *    `CronHistorySync synced local session after cron finish`），job.state 跳到 error。
-   *
-   *    结论：**「有的任务重试了、有的没重试」是这条判据的随机性，跟 auto / 手选无关**。
-   *    修法（如果哪天要做）不在本方法里，而在客户端已经结算那一轮的地方：
-   *    openclawRuntimeAdapter 的 chat.error 分支（搜 `cron run surfaced a chat error`）
-   *    是唯一同时握着 jobId（在 sessionKey 里）、errorKey 和 runId 的出口 —— 在那里
-   *    通知本服务记账，才不依赖 job.state。**别在 pollOnce 里加轮询去凑**：状态没跳变
-   *    就是没跳变，多轮询几次也变不出 Error 来。
-   *
-   * 记账纪律（否则三次额度会在几秒内烧光）：
-   * - 同一轮失败只结算一次（`countedRunAtMs` 挡住 15s 轮询的重复观察）；
-   * - 已经有一次重试在排队时不叠加（`timer` 非空直接返回）；
-   * - 只有**明确成功**才清零 —— running / skipped 不动账本，否则重试期间任务被别
-   *   的原因跑起来一次，计数就被抹掉了。
-   */
-  private maybeScheduleRateLimitRetry(job: GatewayJob, task: ScheduledTask): void {
-    const ledger = this.rateLimitRetries.get(job.id);
 
-    // 跑成功了（含投递类伪失败被抑制成 success 的那种）：用户要的正是「只要有一次
-    // 成功就不要重试了」，账本清零，下一次限流重新从第一次算起。
-    if (task.state.lastStatus === TaskStatus.Success) {
-      this.clearRateLimitRetry(job.id);
-      return;
-    }
-    // 走到这里说明这一轮既不是成功、也不是可归类的失败（running / skipped，或
-    // 引擎还没报过任何一轮）：账本原样留着 —— 重试等待期间任务被别的来由跑起来
-    // 一次，不该把已经用掉的那几次重试抹掉。
-    if (task.state.lastStatus !== TaskStatus.Error || !task.state.lastError) return;
-    if (!isScheduledTaskRateLimitError(task.state.lastError, job.state.lastErrorReason)) return;
-
-    // 已经有一次重试在排队 —— 别叠加第二次。
-    if (ledger?.timer) return;
-
-    // 「同一轮失败」的指纹用 `lastRunAtMs`：它由引擎在每轮结束时按轮次改写，与失败
-    // 无关的字段（nextRunAtMs / consecutiveErrors）怎么变都不会动它。
-    const runAtMs = task.state.lastRunAtMs ?? 0;
-    if (ledger && ledger.countedRunAtMs === runAtMs) return;
-
-    // [P-92] episode 边界：本轮失败的运行时间戳距上一笔已结算的限流失败超过一个
-    // 完整重试窗口（2× delay）时，按**新的**限流事件重新计数。此前账本用尽后只有
-    // 观察到一次成功或任务消失才清零 —— TPM 是分钟级窗口，用户拍板的是「每次限流
-    // 重试 3 次」，不是任务终身 3 次。两个值同为引擎按轮改写的运行时间戳（同域、
-    // 确定性），判据本身与时长无关，窗口只是量级。
-    if (
-      ledger &&
-      ledger.countedRunAtMs > 0 &&
-      runAtMs - ledger.countedRunAtMs > this.rateLimitRetryDelayMs * 2
-    ) {
-      this.clearRateLimitRetry(job.id);
-    }
-
-    const attempts = this.rateLimitRetries.get(job.id)?.attempts ?? 0;
-    if (attempts >= CronJobService.RATE_LIMIT_RETRY_MAX_ATTEMPTS) {
-      // 次数用尽：记下这一轮已结算（免得每次轮询都重复打日志），交回正常的调度周期。
-      this.rateLimitRetries.set(job.id, { attempts, countedRunAtMs: runAtMs, timer: null });
-      console.warn(
-        `[CronJobService] job ${job.id} is still rate-limited after `
-        + `${attempts} retries; leaving it to the next schedule cycle.`,
-      );
-      // 友好提示（2026-10-19 用户拍板：「先自动重试3次，失败再友好提示」，提示要
-      //「说清状况 + 建议换模型」）。原先这里只留一行 console.warn 就收工 —— 用户
-      // 在会话里读到的最后一句话是每次重试失败写的 `coworkErrorRateLimit`
-      //（「访问流量太密集啦，短暂等待后重试，或者切换其他模型」），而「再试一次」
-      // 恰恰是刚刚自动做过三遍、且已知不灵的那件事。
-      //
-      // 走到这里必然是一次**新的**失败：上面那句「同一轮已结算就返回」
-      //（`ledger.countedRunAtMs === runAtMs`）已经把 15s 轮询对同一轮的重复观察挡在
-      // 门外了。所以这里不必自己记「提示过没有」—— 写消息侧的幂等（adapter 的
-      // findAlreadySurfacedError）照旧生效，那一层管的是「同一次失败的另一条出口
-      // 也写了话」。
-      try {
-        this.onRateLimitRetriesExhausted?.({ jobId: job.id, attempts });
-      } catch (error) {
-        // 钩子是「补一条提示」这种锦上添花的动作，绝不能因为它把整轮轮询带崩。
-        console.warn('[CronJobService] rate-limit exhausted hook failed:', job.id, error);
-      }
-      return;
-    }
-
-    const attempt = attempts + 1;
-    const timer = setTimeout(() => {
-      const current = this.rateLimitRetries.get(job.id);
-      // 等待期间成功过（账本被清）或被换过一轮计时器 → 这一枪不放了。
-      if (!current || current.timer !== timer) return;
-      current.timer = null;
-      void this.retryRateLimitedJob(job.id, attempt);
-    }, this.rateLimitRetryDelayMs);
-    this.rateLimitRetries.set(job.id, { attempts: attempt, countedRunAtMs: runAtMs, timer });
-    console.log(
-      `[CronJobService] job ${job.id} hit an upstream rate limit — retry `
-      + `${attempt}/${CronJobService.RATE_LIMIT_RETRY_MAX_ATTEMPTS} scheduled in `
-      + `${Math.round(this.rateLimitRetryDelayMs / 60_000)}min.`,
-    );
-  }
-
-  /**
-   * 5 分钟到点后的那一次限流重跑：同模型、同 payload，只是换了个时间再发一次
-   * `cron.run`（payload.model 一个字都不动 —— 任务钉的是用户自己选的模型）。
-   *
-   * 一切失败只记日志，绝不往下抛：这是无人值守的补跑，抛出去没人接，只会变成一条
-   * 未处理的 rejection。
-   */
-  private async retryRateLimitedJob(jobId: string, attempt: number): Promise<void> {
-    if (!this.polling) return;
-    try {
-      // 等待期间任务可能被停用或删掉 —— 无人值守的重试不能跑一个用户已经关掉的任务。
-      // 用 getJobRaw 取**引擎当前**的那份（账本里存的是 5 分钟前的快照）。
-      const job = await this.getJobRaw(jobId);
-      if (!job?.enabled) return;
-      console.log(
-        `[CronJobService] retrying job ${jobId} after an upstream rate limit `
-        + `(attempt ${attempt}/${CronJobService.RATE_LIMIT_RETRY_MAX_ATTEMPTS}).`,
-      );
-      await this.runJob(jobId);
-    } catch (error) {
-      console.warn('[CronJobService] rate-limit retry failed:', jobId, error);
-    }
-  }
-
-  /**
-   * 清掉一个任务的限流账本，连同排队中的那一次重试。
-   *
-   * 三条路都汇到这里：观察到成功（用户要的「只要有一次成功就不要重试了」）、
-   * 任务从列表里消失、stopPolling。前一条是语义，后两条是防悬空 —— 定时器一旦
-   * 留在空气里，引擎关掉之后还会凭空发一次 cron.run。
-   */
-  
 }
