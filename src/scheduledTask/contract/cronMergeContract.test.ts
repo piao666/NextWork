@@ -22,7 +22,7 @@ describe('cronMergeContract (ST-T201 / C3)', () => {
 
   test('string value sets the field', () => {
     // patch { model: "glm-5.3" } → payload.model 变为 "glm-5.3"
-    const existing = { kind: 'agentTurn', message: 'old', model: 'old-model' };
+    const _existing = { kind: 'agentTurn', message: 'old', model: 'old-model' };
     const patch = { model: 'glm-5.3' };
     // 白名单内的字段：patch 值覆盖 existing 值
     expect(AGENT_TURN_FIELDS.has('model')).toBe(true);
@@ -31,7 +31,7 @@ describe('cronMergeContract (ST-T201 / C3)', () => {
 
   test('null value deletes the field', () => {
     // patch { model: null } → payload.model 被删除（置 null）
-    const existing = { kind: 'agentTurn', message: 'old', model: 'old-model' };
+    const _existing = { kind: 'agentTurn', message: 'old', model: 'old-model' };
     const patch = { model: null };
     // null 语义 = 清除（引擎 jobs-validation 拒收 cron.add 里的 null——但
     // cron.update 的 patch 里 null 是合法的清除指令）

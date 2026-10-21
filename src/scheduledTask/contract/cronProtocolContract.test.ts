@@ -19,9 +19,6 @@ import { Type } from 'typebox';
 import { Value } from 'typebox/value';
 import { describe, expect, test } from 'vitest';
 
-import { PayloadKind } from './constants';
-import type { ScheduledTaskInput } from './types';
-
 const closedObject = (properties: Record<string, unknown>) =>
   Type.Object(properties as never, { additionalProperties: false });
 
