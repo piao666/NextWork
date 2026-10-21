@@ -7,6 +7,7 @@ import { bucketCount, reportConversationBlockAction } from './conversationAnalyt
 import { computeDiffStats, type DiffStats, extractDiffFromToolInput } from './DiffView';
 import {
   type ActivityChunkEntry,
+  buildActivityRenderUnits,
   type ConsolidatedItem,
   getActivityGroupHeaderLabel,
   getActivityGroupStatusIcon,
@@ -58,22 +59,30 @@ const getActivityGroupDiffStats = (items: ConsolidatedItem[]): DiffStats | null 
  * own step row (Codex app behavior); they do not color or expand this header.
  * 思考内容不再走这里：它各自成块在原位渲染（2026-10-19 改回逐条），调用方
  * 传进来的分组器已把思考项排除，下面的 isThoughtGroup 分支是历史兜底。
+ *
+ * 展开后的行还要再收一道：相邻的重复步骤（同一个文件被反复查看）合成一行、行尾
+ * 挂「×N」，点徽标才摊开每一次。此前是 N 行一字排开，用户报「别人以为死循环」
+ *（2026-10-21）。聚合规则与理由见 buildActivityRenderUnits。
  */
 const ActivityGroupBlock: React.FC<{
   entries: ActivityChunkEntry[];
   isStreamingTail?: boolean;
   renderEntry: (
     entry: ActivityChunkEntry,
-    options?: { initiallyExpanded?: boolean; compact?: boolean },
+    options?: { initiallyExpanded?: boolean; compact?: boolean; repeatBadge?: React.ReactNode },
   ) => React.ReactNode;
 }> = ({ entries, isStreamingTail = false, renderEntry }) => {
   const [isExpanded, setIsExpanded] = useState(false);
+  // 已摊开明细的重复行，按代表条目的原索引记（同 buildActivityRenderUnits 的 key）。
+  const [expandedRepeatIndexes, setExpandedRepeatIndexes] = useState<number[]>([]);
 
   const items = useMemo(() => entries.map((entry) => entry.item), [entries]);
   const summary = useMemo(() => getActivityGroupSummary(items), [items]);
   const diffStats = useMemo(() => getActivityGroupDiffStats(items), [items]);
   // 组头图标走组内主语义：和组头文案同一个语义候选（生成 pdf=查看、删除=删除…）。
   const statusIcon = useMemo(() => getActivityGroupStatusIcon(items), [items]);
+  // 展开态的行序列：相邻的重复步骤已经收成一行（2026-10-21）。
+  const units = useMemo(() => buildActivityRenderUnits(entries), [entries]);
 
   const showLiveAction = isStreamingTail;
   const headerLabel = getActivityGroupHeaderLabel(items);
@@ -93,6 +102,14 @@ const ActivityGroupBlock: React.FC<{
       },
     });
     setIsExpanded(nextExpanded);
+  };
+
+  const toggleRepeatDetails = (index: number) => {
+    setExpandedRepeatIndexes((previous) => (
+      previous.includes(index)
+        ? previous.filter((value) => value !== index)
+        : [...previous, index]
+    ));
   };
 
   useEffect(() => {
@@ -142,7 +159,53 @@ const ActivityGroupBlock: React.FC<{
         // 这里不再统一套左灰线：竖线只属于「思考过程」块自己（它已经不在这里
         // 渲染，整轮思考并进了顶部那一个块），工具行不该被步骤条包着（2026-09-23）。
         <div className="mt-4 flex flex-col gap-4">
-          {entries.map((entry) => renderEntry(entry, { compact: true }))}
+          {units.map((unit) => {
+            const repeatCount = unit.repeated.length + 1;
+            const isRepeatOpen = expandedRepeatIndexes.includes(unit.entry.index);
+            return (
+              <div key={`activity-unit-${unit.entry.index}`}>
+                {renderEntry(unit.entry, {
+                  compact: true,
+                  repeatBadge: repeatCount > 1 ? (
+                    // 徽标活在整行那个 button 内部，只能用 span 顶替 button
+                    //（button 不能嵌 button）；键盘与点击都就地拦下，别让整行跟着展开。
+                    <span
+                      role="button"
+                      tabIndex={0}
+                      aria-expanded={isRepeatOpen}
+                      title={i18nService.t('coworkActivityRepeatBadgeHint')
+                        .replace('{count}', String(repeatCount))}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        toggleRepeatDetails(unit.entry.index);
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key !== 'Enter' && event.key !== ' ') return;
+                        event.preventDefault();
+                        event.stopPropagation();
+                        toggleRepeatDetails(unit.entry.index);
+                      }}
+                      className="shrink-0 cursor-pointer rounded px-1 text-xs tabular-nums hover:bg-surface-raised hover:text-foreground transition-colors"
+                    >
+                      {`×${repeatCount}`}
+                    </span>
+                  ) : undefined,
+                })}
+                {/* 收起来的每一次仍各占一行（缩进一级），点开照样能看输入/输出。
+                    间距用 mt-4 而不是给外层加 gap：这一层可能什么也不渲染
+                    （组里的孤儿工具结果会被吞成 null），gap 会在那种行前留出空档。 */}
+                {isRepeatOpen && (
+                  <div className="mt-4 flex flex-col gap-4">
+                    {unit.repeated.map((entry) => (
+                      <div key={`activity-repeat-${entry.index}`} className="pl-4">
+                        {renderEntry(entry, { compact: true })}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
       )}
     </div>

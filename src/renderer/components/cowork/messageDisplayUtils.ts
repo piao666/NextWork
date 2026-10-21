@@ -2028,6 +2028,55 @@ export const getActivityGroupSummary = (items: ConsolidatedItem[]): ActivityGrou
   return { stepCount };
 };
 
+/**
+ * 同一个目标被反复操作时，组内的步骤行会一字排开重复 N 遍 —— 「查看 ChatView.vue」
+ * 连着刷十几行，看着像卡在死循环里（2026-10-21 用户报「别人以为死循环」）。语义
+ * 文案相同的相邻步骤收成一行、行尾挂次数，是纯展示层聚合，不影响这轮真正跑过的
+ * 调用次数。
+ *
+ * 只有「跑完且没出错」的步骤参与合并：还在跑的步骤要留着自己的行，否则进度就没了；
+ * 出错的行按组内既有约定单独占一行（错误详情得看得见）。媒体轮询与生图同理不并 ——
+ * 它们的行里有实时进度和取消入口。
+ *
+ * 键直接取 completed 态的语义文案本身（「查看 ChatView.vue」），文案一样就说明是
+ * 同一类操作打在同一目标上，不再另拼文件名。
+ */
+export const getActivityRepeatKey = (item: ConsolidatedItem): string | null => {
+  if (item.type !== 'tool_group') return null;
+  const { toolUse, toolResult } = item.group;
+  if (!toolResult) return null;
+  if (toolResult.metadata?.isError || toolResult.metadata?.error) return null;
+  if (isMediaStatusPoll(item.group) || isMediaGenerateRunning(item.group)) return null;
+  const rawToolName = typeof toolUse.metadata?.toolName === 'string'
+    ? toolUse.metadata.toolName
+    : undefined;
+  if (isTodoWriteToolName(rawToolName)) return null;
+  return getToolActivityText(rawToolName, toolUse.metadata?.toolInput, 'completed');
+};
+
+export type ActivityRenderUnit = {
+  entry: ActivityChunkEntry;
+  /** 语义与代表条目相同、被收进这一行的其余条目，保持原顺序。 */
+  repeated: ActivityChunkEntry[];
+};
+
+/** 把组内相邻的重复步骤收成一个渲染单元；没重复的单元 repeated 为空数组。 */
+export const buildActivityRenderUnits = (entries: ActivityChunkEntry[]): ActivityRenderUnit[] => {
+  const units: ActivityRenderUnit[] = [];
+  let openKey: string | null = null;
+  for (const entry of entries) {
+    const key = getActivityRepeatKey(entry.item);
+    const open = units[units.length - 1];
+    if (key && open && openKey === key) {
+      open.repeated.push(entry);
+      continue;
+    }
+    units.push({ entry, repeated: [] });
+    openKey = key;
+  }
+  return units;
+};
+
 const READ_TOOL_NAMES = new Set(['read', 'readfile']);
 const WRITE_TOOL_NAMES = new Set(['write', 'writefile']);
 const EDIT_ONLY_TOOL_NAMES = new Set(['edit', 'editfile', 'multiedit']);

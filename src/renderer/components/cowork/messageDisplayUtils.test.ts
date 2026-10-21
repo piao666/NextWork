@@ -3,14 +3,17 @@ import { expect, test } from 'vitest';
 import { CoworkActivityStage } from '../../../shared/cowork/constants';
 import type { CoworkMessage } from '../../types/cowork';
 import {
+  type ActivityChunkEntry,
+  buildActivityRenderUnits,
   buildDisplayItems,
   chunkConsolidatedItemsForDisplay,
   collectTurnMediaDisplayModel,
-  COWORK_DETAIL_CONTENT_CLASS,
   type ConsolidatedItem,
+  COWORK_DETAIL_CONTENT_CLASS,
   formatStructuredText,
   getActivityCurrentActionText,
   getActivityGroupHeaderLabel,
+  getActivityRepeatKey,
   getStreamingActivityStatusText,
   getToolActivityDetail,
   getToolActivityText,
@@ -497,4 +500,93 @@ test('media display model keeps the latest model when a turn generates more than
     createMediaToolGroupItem('nextclaw_image_generate', { model: 'qwen-image-2.0' }),
     createMediaToolGroupItem('nextclaw_image_generate', { model: 'wan2.7-image-pro' }),
   ])).toBe('wan2.7-image-pro');
+});
+
+// ── 活动组内的重复步骤聚合 ──────────────────────────────────────────────────
+// 同一个文件被反复查看时，组内会一字排开 N 行同样的「查看 xxx」，看着像死循环
+//（2026-10-21 用户报）。这里按相邻 + 语义文案相同收成一行，只动展示。
+
+const createReadStep = (
+  index: number,
+  filePath: string,
+  options: { isError?: boolean; pending?: boolean } = {},
+): ActivityChunkEntry => ({
+  index,
+  item: {
+    type: 'tool_group',
+    group: {
+      type: 'tool_group',
+      toolUse: {
+        id: `read-${index}-use`,
+        type: 'tool_use',
+        content: '',
+        timestamp: index * 2,
+        metadata: { toolName: 'read', toolInput: { file_path: filePath } },
+      },
+      toolResult: options.pending
+        ? null
+        : {
+            id: `read-${index}-result`,
+            type: 'tool_result',
+            content: 'ok',
+            timestamp: index * 2 + 1,
+            metadata: options.isError ? { isError: true } : undefined,
+          },
+    },
+  },
+});
+
+test('folds consecutive reads of the same file into one render unit', () => {
+  const units = buildActivityRenderUnits([
+    createReadStep(0, '/repo/src/views/ChatView.vue'),
+    createReadStep(1, '/repo/src/views/ChatView.vue'),
+    createReadStep(2, '/repo/src/views/ChatView.vue'),
+  ]);
+
+  expect(units).toHaveLength(1);
+  expect(units[0].repeated.map((entry) => entry.index)).toEqual([1, 2]);
+  expect(getActivityRepeatKey(units[0].entry.item)).toBe(getToolActivityText(
+    'read',
+    { file_path: '/repo/src/views/ChatView.vue' },
+    'completed',
+  ));
+});
+
+test('keeps different targets on their own rows even when the wording matches', () => {
+  const units = buildActivityRenderUnits([
+    createReadStep(0, '/repo/src/views/ChatView.vue'),
+    createReadStep(1, '/repo/src/views/HomeView.vue'),
+    createReadStep(2, '/repo/src/views/ChatView.vue'),
+  ]);
+
+  expect(units).toHaveLength(3);
+  expect(units.every((unit) => unit.repeated.length === 0)).toBe(true);
+});
+
+test('keeps a single step as its own unit without a repeat badge', () => {
+  const units = buildActivityRenderUnits([createReadStep(0, '/repo/README.md')]);
+
+  expect(units).toHaveLength(1);
+  expect(units[0].repeated).toEqual([]);
+});
+
+test('leaves running and failed steps out of the fold', () => {
+  // 还在跑的那条要留着自己的行（进度），出错的那条按组内约定单独占一行（错误详情）。
+  const pending = createReadStep(1, '/repo/README.md', { pending: true });
+  const failed = createReadStep(3, '/repo/README.md', { isError: true });
+
+  expect(getActivityRepeatKey(pending.item)).toBeNull();
+  expect(getActivityRepeatKey(failed.item)).toBeNull();
+
+  const units = buildActivityRenderUnits([
+    createReadStep(0, '/repo/README.md'),
+    pending,
+    createReadStep(2, '/repo/README.md'),
+    failed,
+    createReadStep(4, '/repo/README.md'),
+  ]);
+
+  // 夹在中间的这两条各自成行，也顺手把两侧的同目标读取断成两段（不跨过它们合并）。
+  expect(units.map((unit) => [unit.entry.index, unit.repeated.length]))
+    .toEqual([[0, 0], [1, 0], [2, 0], [3, 0], [4, 0]]);
 });

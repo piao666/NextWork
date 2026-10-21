@@ -1059,7 +1059,7 @@ const AssistantTurnBlock: React.FC<{
     item: typeof consolidatedItems[number],
     index: number,
     items: typeof consolidatedItems,
-    options: { initiallyExpanded?: boolean; compact?: boolean } = {},
+    options: { initiallyExpanded?: boolean; compact?: boolean; repeatBadge?: React.ReactNode } = {},
   ) => {
     // 已被输入框上方的错误条接管的错误消息，不在对话流里重复渲染。
     const itemMessageId = 'message' in item && item.message ? item.message.id : null;
@@ -1190,6 +1190,7 @@ const AssistantTurnBlock: React.FC<{
           footer={renderToolGroupFooter?.(item.group)}
           initiallyExpanded={options.initiallyExpanded}
           compact={options.compact}
+          repeatBadge={options.repeatBadge}
         />
       );
     }

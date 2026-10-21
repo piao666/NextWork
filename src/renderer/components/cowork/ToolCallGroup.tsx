@@ -166,6 +166,12 @@ const ToolCallGroup: React.FC<{
    * 不渲染），点了没反应。
    */
   compact?: boolean;
+  /**
+   * 行尾徽标：同一操作在这一组里被反复执行时挂「×N」，点它摊开每一次
+   *（2026-10-21 用户报「同一个文件查看太多，别人以为死循环」）。徽标埋进行内、
+   * 紧跟文案，而不是被挤到行最右端 —— 和展开箭头同一个理由。
+   */
+  repeatBadge?: React.ReactNode;
 }> = ({
   group,
   mapDisplayText,
@@ -173,6 +179,7 @@ const ToolCallGroup: React.FC<{
   footer,
   initiallyExpanded = false,
   compact = false,
+  repeatBadge,
 }) => {
   const { toolUse, toolResult } = group;
   const shouldExpandByDefault = isMediaStatusPoll(group);
@@ -288,6 +295,7 @@ const ToolCallGroup: React.FC<{
                 {activityDetail}
               </span>
             )}
+            {repeatBadge}
           </div>
         </div>
         <ChevronRightIcon

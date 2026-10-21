@@ -1611,6 +1611,9 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkActivityStepRunRunning: '正在运行校验 {target}',
     coworkActivityStepRunCompleted: '运行校验 {target}',
     coworkActivityStepRunFailed: '运行校验 {target} 失败',
+    // 活动组里同一操作被反复执行时，行尾那个「×N」徽标的提示语：告诉用户这不是
+    // 卡住了，点开就能看到每一次（2026-10-21）。
+    coworkActivityRepeatBadgeHint: '这一操作重复了 {count} 次，点击展开每一次',
     coworkContextMaintenanceRunning: '正在整理上下文...',
     coworkModelResponseWaitingLong: '模型仍在响应，请耐心等待…',
     // 长等待超过 30 秒、且本轮已经调过工具时改说这句，把「已取回多少项结果」
@@ -5930,6 +5933,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkActivityStepRunRunning: 'Running validation {target}',
     coworkActivityStepRunCompleted: 'Ran validation {target}',
     coworkActivityStepRunFailed: 'Validation {target} failed',
+    coworkActivityRepeatBadgeHint: 'This step ran {count} times — click to expand each one',
     coworkContextMaintenanceRunning: 'Organizing context...',
     coworkModelResponseWaitingLong: 'The model is still responding. This may take a little longer…',
     // Long-wait variant used once the turn has actually gathered tool results;
