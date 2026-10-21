@@ -12883,6 +12883,52 @@ this.logAssistantModelLabel(
     }, OpenClawRuntimeAdapter.CRON_DELIVERY_SYNC_DELAY_MS);
   }
 
+  /**
+   * 把「turn / run 已经结算之后才到达」的子会话工具事件交给 tracker。
+   *
+   * 场景（2026-10-21 定位）：主 agent 连发多个 sessions_spawn 后立刻 sessions_yield ——
+   * turn 随之结束，cleanupSessionTurn 把该 runId 记进 recentlyClosedRunIds 并删掉它的事件
+   * 队列。但 spawn 的 tool result 往往在这之后才回来（**同一个 runId**），于是在
+   * handleAgentEvent 入口被当成 late event 丢弃。真丢掉的话 tracker 永远学不到子会话的
+   * session key，子会话的 terminal 事件就会被判为未知会话一并丢弃，面板上的 run 永远停在
+   * running（`dropping terminal ... no sessionId resolved` 就是它的下游症状）。
+   *
+   * 这里**只交信息、不恢复常规处理** —— 让这些事件重新参与正常的 turn 流程会造出 ghost
+   * turn，正是 recentlyClosedRunIds 这个闸门存在的理由。
+   *
+   * 判据：`[SubagentTracker] committed spawn result:` 是否出现。本机对照日志（2026-10-19
+   * 跑 21 次 spawn 全部成功、10-20 跑 9 次成功 8 次）说明正常日这条会打；报告现场一次都
+   * 没有，说明确实全被这一路吞了。
+   */
+  private deliverSubagentToolEventToTracker(sessionId: string, stream: string, data: unknown): void {
+    if (!sessionId) return;
+    if (stream !== 'tool' && stream !== 'tools') return;
+    if (!isRecord(data)) return;
+
+    const toolCallId = typeof data.toolCallId === 'string' ? data.toolCallId.trim() : '';
+    if (!toolCallId) return;
+    const rawPhase = typeof data.phase === 'string' ? data.phase.trim() : '';
+    const phase = rawPhase === 'end' ? 'result' : rawPhase;
+    const toolName = (typeof data.name === 'string' ? data.name.trim() : '').toLowerCase();
+    const args = toToolInputRecord(data.args);
+
+    if (phase === 'start' && toolName === 'sessions_spawn') {
+      this.subagentTracker.onToolStart(toolCallId, args, sessionId);
+      return;
+    }
+    if (phase !== 'result') return;
+    if (toolName === 'sessions_spawn') {
+      const content = extractToolText(data.result);
+      if (content.trim()) {
+        this.subagentTracker.onSpawnResult(toolCallId, content, args);
+      }
+      return;
+    }
+    if (toolName === 'sessions_resume' || toolName === 'sessions_read') {
+      this.subagentTracker.onResumeOrReadResult(args);
+    }
+  }
+
   private handleAgentEvent(payload: unknown, seq?: number): void {
     if (!isRecord(payload)) return;
     const agentPayload = payload as AgentEventPayload;
@@ -12900,6 +12946,15 @@ this.logAssistantModelLabel(
         // 级别的一串「dropped」，翻日志才知道有东西被丢了。保持 debug 级别（正常
         // 收尾后的尾巴事件也走这里，升 warn 会刷屏），但把身份与流名带上 ——
         // 「被丢的都是哪一类」才是排查时要看的。
+        //
+        // 2026-10-21 补一个例外：sessions_spawn / sessions_resume / sessions_read 的结果
+        // 被丢之前必须先交给 tracker（见 deliverSubagentToolEventToTracker 的方法注释）。
+        // 被丢的这几类里，只有它们丢了会留下永久后果。
+        this.deliverSubagentToolEventToTracker(
+          this.getRecentlyClosedRunInfo(runId)?.sessionId ?? '',
+          stream,
+          agentPayload.data,
+        );
         console.debug(
           '[OpenClawRuntime] dropped late agent event for a closed run: '
           + `runId=${runId}, stream=${stream || 'unknown'}, phase=${lifecyclePhase || 'none'}.`,
@@ -13203,7 +13258,17 @@ this.logAssistantModelLabel(
     this.pendingAgentEventsByRunId.delete(normalizedRunId);
 
     const turn = this.activeTurns.get(sessionId);
-    if (!turn) return;
+    if (!turn) {
+      // turn 已结算（如 sessions_yield 之后）而队列还在：这批事件马上就要被丢弃，丢弃前先
+      // 把子会话的 spawn / resume / read 结果交给 tracker，理由同
+      // deliverSubagentToolEventToTracker 的方法注释。
+      for (const event of queued) {
+        if (!isRecord(event)) continue;
+        const queuedStream = typeof event.stream === 'string' ? event.stream.trim() : '';
+        this.deliverSubagentToolEventToTracker(sessionId, queuedStream, event.data);
+      }
+      return;
+    }
 
     for (const event of queued) {
       this.dispatchAgentEvent(sessionId, turn, event);

@@ -12021,6 +12021,93 @@ test('child lifecycle end marks matching subagent done before local session reso
   expect(runs.get('call-fibonacci')?.status).toBe('done');
 });
 
+test('spawn result arriving after the run closed still reaches the tracker', () => {
+  // 复现 BUG-1（2026-10-21 定位）：主 agent 连发 sessions_spawn 后立刻 sessions_yield ——
+  // turn 随之结束，cleanupSessionTurn 把该 runId 记进 recentlyClosedRunIds。而 spawn 的 tool
+  // start / result 往往在这之后才回来（**同一个 runId**），修前会在 handleAgentEvent 入口被
+  // 当成 late event 整条丢弃 → tracker 学不到 childSessionKey → 子会话的 terminal 事件随后
+  // 被判为未知会话一并丢弃（`dropping terminal ... no sessionId resolved`），面板上的 run
+  // 永远停在 running。
+  const runs = new Map<string, Record<string, unknown>>();
+  const subagentRunStore = {
+    insertSubagentRun: vi.fn((run: Record<string, unknown>) => {
+      runs.set(run.id as string, { ...run });
+    }),
+    updateSubagentRunStatus: vi.fn((id: string, status: string, endedAt?: number) => {
+      const run = runs.get(id);
+      if (run) {
+        run.status = status;
+        run.endedAt = endedAt;
+      }
+    }),
+    updateSubagentRunSessionKey: vi.fn((id: string, sessionKey: string) => {
+      const run = runs.get(id);
+      if (run) {
+        run.sessionKey = sessionKey;
+      }
+    }),
+    getSubagentRun: (id: string) => runs.get(id) ?? null,
+    listSubagentRuns: () => [],
+  };
+  const adapter = new OpenClawRuntimeAdapter(
+    { getSession: () => null } as never,
+    {},
+    {},
+    subagentRunStore as never,
+  );
+  const childSessionKey = 'agent:main:subagent:1f0a2b3c-4d5e-6f70-8192-a3b4c5d6e7f8';
+  const closedRunId = 'a1b2c3d4-0000-1111-2222-333344445555';
+  const parentSessionKey = 'agent:main:lobsterai:parent-1';
+
+  // ① 模拟 sessions_yield 之后的 turn 结算（cleanupSessionTurn 的等价动作）
+  (adapter as unknown as {
+    rememberRecentlyClosedRunId: (runId: string, options: Record<string, unknown>) => void;
+  }).rememberRecentlyClosedRunId(closedRunId, {
+    sessionId: 'parent-session',
+    sessionKey: parentSessionKey,
+  });
+
+  // ② spawn 的 tool start 与 result 都在 run 关闭之后才到达
+  adapter.handleAgentEvent({
+    runId: closedRunId,
+    sessionKey: parentSessionKey,
+    stream: 'tool',
+    data: {
+      phase: 'start',
+      toolCallId: 'call-late',
+      name: 'sessions_spawn',
+      args: { taskName: 'late-spawn', task: 'late task' },
+    },
+  }, 1);
+  adapter.handleAgentEvent({
+    runId: closedRunId,
+    sessionKey: parentSessionKey,
+    stream: 'tool',
+    data: {
+      phase: 'end',
+      toolCallId: 'call-late',
+      name: 'sessions_spawn',
+      result: JSON.stringify({ status: 'accepted', childSessionKey }),
+    },
+  }, 2);
+
+  // ③ tracker 必须学到 key —— 修前这里恒为 undefined
+  expect(runs.get('call-late')?.sessionKey).toBe(childSessionKey);
+
+  // ④ 子会话随后的 terminal 事件因此能被认领，而不是被丢成未知会话
+  adapter.handleAgentEvent({
+    runId: 'child-run-id',
+    sessionKey: childSessionKey,
+    stream: 'lifecycle',
+    data: { phase: 'end' },
+  }, 3);
+  expect(subagentRunStore.updateSubagentRunStatus).toHaveBeenCalledWith(
+    'call-late',
+    'done',
+    expect.any(Number),
+  );
+});
+
 test('child chat final marks matching subagent done before local session resolution', () => {
   const runs = new Map<string, Record<string, unknown>>();
   const subagentRunStore = {
