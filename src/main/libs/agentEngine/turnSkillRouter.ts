@@ -95,7 +95,12 @@ async function requestRouterJson(
         signal: controller.signal,
       },
     );
-    if (!response.ok) return null;
+    if (!response.ok) {
+      // 非 2xx 与「模型判无匹配」原本都走 return null → 调用方落成空候选，日志里
+      // 只剩一句 `Candidates none.`，分不清是路由坏了还是真没匹配（见 catch 块注释）。
+      console.warn('[SkillRouter] router request returned', response.status, '; treating as no match.');
+      return null;
+    }
     const payload = await response.json() as {
       choices?: Array<{ message?: { content?: unknown; reasoning_content?: unknown } }>;
     };
@@ -104,7 +109,15 @@ async function requestRouterJson(
       .filter((value): value is string => typeof value === 'string')
       .join('\n');
     return extractFirstJsonObject(content);
-  } catch {
+  } catch (error) {
+    // ⚠️ 这里必须留痕。2026-10-21 查「我是谁？我有企业管理权限吗？」答不出来时，
+    // 主日志只有 `[SkillRouter] routing completed. Candidates none. Selected none.`
+    // —— 超时 / 连接失败 / JSON 解析失败全都被这个 catch 吞成 null，而
+    // shortlistTurnSkills 又把 null 映射成 []，于是「路由调用挂了」与「模型确实
+    // 判无匹配」在日志里长得一模一样，只能靠 Elapsed 反推（那次 1636ms = 300ms
+    // 错开 + 约 1.3s 短名单，远在 2000ms 预算内 → 排除超时）。返回值保持 null
+    // （调用方 fail-open，不因路由失败阻断本轮），只是把原因沉到日志里。
+    console.warn('[SkillRouter] router request failed; treating as no match.', error);
     return null;
   } finally {
     clearTimeout(timer);
@@ -126,7 +139,15 @@ export async function shortlistTurnSkills(
     request: options.prompt,
     skills: index,
   });
-  if (!Array.isArray(parsed?.candidateIds)) return [];
+  // 空列表是「模型判无匹配」的唯一合法形态，必须与上面几种失败区分开：只有走到
+  // 这里、且 parsed 非 null，才说明短名单真的看过索引后回了空。
+  if (!Array.isArray(parsed?.candidateIds)) {
+    console.warn(
+      '[SkillRouter] shortlist reply carried no candidateIds array; treating as no candidates.',
+      parsed === null ? '(no JSON parsed)' : JSON.stringify(parsed).slice(0, 200),
+    );
+    return [];
+  }
 
   const indexById = new Map(index.map(entry => [entry.id, entry]));
   const seen = new Set<string>();
