@@ -7,6 +7,7 @@ import {
   LibraryThumbnailError,
   LibraryThumbnailFailureCode,
   LibraryThumbnailPresentationStamp,
+  type LibraryThumbnailPresentationStampColor,
   type LibraryThumbnailRenderMetrics,
   type LibraryThumbnailRenderRequest,
   type LibraryThumbnailRenderResult,
@@ -104,6 +105,10 @@ const waitForStableLayout = async (): Promise<void> => {
   await nextFrame();
 };
 
+const formatStampColor = (color: LibraryThumbnailPresentationStampColor): string => (
+  `rgb(${color.red}, ${color.green}, ${color.blue})`
+);
+
 const configureDocument = (request: LibraryThumbnailRenderRequest): void => {
   const documentHeight = request.height + LibraryThumbnailPresentationStamp.Height;
   document.documentElement.style.width = `${request.width}px`;
@@ -112,11 +117,26 @@ const configureDocument = (request: LibraryThumbnailRenderRequest): void => {
   document.body.style.height = `${documentHeight}px`;
   root.style.width = `${request.width}px`;
   root.style.height = `${request.height}px`;
-  const stampColor = getLibraryThumbnailPresentationStampColor(request.renderGeneration);
   presentationStamp.style.top = `${request.height}px`;
   presentationStamp.style.width = `${request.width}px`;
   presentationStamp.style.height = `${LibraryThumbnailPresentationStamp.Height}px`;
-  presentationStamp.style.backgroundColor = `rgb(${stampColor.red}, ${stampColor.green}, ${stampColor.blue})`;
+  // 先涂「未就绪」色：本轮渲染在 fit（缩放 + 居中）完成之前一直是这个色，
+  // 截图端只认 markPresentationReady 之后才换上的 gen 色，因此「fit 之前」
+  // 那一帧（页面 1:1、贴左上、右边被裁）会被拒绝重取而不是被收下。
+  presentationStamp.style.backgroundColor = formatStampColor(
+    LibraryThumbnailPresentationStamp.PendingColor,
+  );
+};
+
+/**
+ * 本轮渲染真正画完（含 fit）之后把 stamp 换成 gen 色 —— 这是写给截图端的
+ * 「可以收了」。颜色本身回答「这是第几轮」，换色这个动作才回答「这一轮画完
+ * 没有」；两者合起来才能把「同一轮里早于 fit 的帧」排除掉。
+ */
+const markPresentationReady = (request: LibraryThumbnailRenderRequest): void => {
+  presentationStamp.style.backgroundColor = formatStampColor(
+    getLibraryThumbnailPresentationStampColor(request.renderGeneration),
+  );
 };
 
 const resetRoot = (): void => {
@@ -738,6 +758,11 @@ window.renderLibraryThumbnail = async request => {
   try {
     const output = await renderRequest(request);
     await waitForStableLayout();
+    // 画完了才亮 gen 色：这一刻之前截到的帧（页面 1:1、贴左上）都不合格。
+    markPresentationReady(request);
+    // 换色本身要再被合成一次，主进程才可能截到它。这里只把提交推出去，不等它
+    // ——主机若合成慢，主进程的轮询会一直重取到看见 gen 色为止。
+    await nextFrame();
     const { pngBase64, ...metrics } = output;
     return {
       success: true,

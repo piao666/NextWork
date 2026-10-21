@@ -29,7 +29,13 @@ if (!filePath) {
   process.exit(2);
 }
 
-const SIZE = { width: 480, height: 320 };
+// 复现 Retina 主机：THUMB_DPR=2 时捕获位图是请求尺寸的 2 倍，
+// 用来验证「.crop(请求尺寸) 切的是左上角那一象限」这条假设。
+if (process.env.THUMB_DPR) {
+  app.commandLine.appendSwitch('force-device-scale-factor', process.env.THUMB_DPR);
+}
+
+const SIZE = { width: 480, height: 270 };
 
 app.whenReady().then(async () => {
   console.log('[debug] repo   =', REPO);

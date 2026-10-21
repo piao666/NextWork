@@ -64,14 +64,31 @@ export const LibraryThumbnailCacheVersion = {
   // page box nor a half-empty page can leave the container's grey showing down
   // both sides. v5 entries still carry that grey, and cached entries outlive
   // upgrades until the source file itself changes.
-  PresentedFrame: 'presentation-stamp-v6',
+  // v7 (2026-10-21): the captured frame is cropped by its own reported size
+  // instead of the requested one. On a Retina host the offscreen route hands
+  // back a 2x bitmap that reports itself as 960x544, so cropping 480x270 took
+  // the top-left quadrant: every thumbnail of every type this route served came
+  // out magnified 2x and running off the right edge. Applies to html/pdf/xlsx
+  // and the rest of the types this key covers, not just docx.
+  PresentedFrame: 'presentation-stamp-v7',
   // v7: docx goes back to fitting the body box. v6's width fill cropped the page
   // to its first paragraphs — a portrait body box cannot both span 480px and
   // stay inside 270px — which turned out to be harder to recognise than the grey
   // it removed. Its own key rather than a PresentedFrame bump, so html
   // thumbnails (whose rendering did not change) keep their cache.
-  DocxBodyBoxFit: 'docx-body-box-fit-v1',
-  PptxFirstSlidePresentedFrame: 'pptx-source-aware-presentation-stamp-v6',
+  // v2 (2026-10-21): two fixes landed together, both of which make v1 entries
+  // unusable. (a) The presentation stamp now only lights up after the render has
+  // finished positioning the page, so the capture barrier can tell the pre-fit
+  // frame from the ready one -- v1 entries are pictures of the page at 1:1
+  // anchored top-left with its right side cropped. (b) The captured frame is
+  // cropped by its own reported size rather than the requested one, so a Retina
+  // host no longer keeps the top-left quadrant of a 2x bitmap. Either one alone
+  // leaves broken images that live forever until the source changes.
+  DocxBodyBoxFit: 'docx-body-box-fit-v2',
+  // v7 (2026-10-21): same two fixes as DocxBodyBoxFit v2 — the first slide is
+  // fitted and captured the same way, so its cached pre-fit frames and its
+  // 2x-cropped Retina frames have to go too.
+  PptxFirstSlidePresentedFrame: 'pptx-source-aware-presentation-stamp-v7',
 } as const;
 // A rendered thumbnail that lands under this many bytes is a solid-background
 // blank frame (a 480x270 fill is ~1.3 KB). Older builds cached those permanently;

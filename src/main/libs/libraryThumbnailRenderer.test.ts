@@ -196,6 +196,38 @@ const createFrame = (
   };
 };
 
+// Retina 主机上离屏 paint 帧的样子：位图是请求尺寸的 2 倍，而这张图是按 1x 位图
+// 构造的 —— `getSize()` 报的是 960x544，不是 480x272。裁剪必须照帧自己报的尺寸
+// 算，否则切走的是左上角那一象限（成图放大 2 倍、纸贴右缘溢出）。
+const createScaledFrame = (
+  png: Buffer,
+  renderGeneration = 1,
+  scale = 2,
+) => {
+  const frameWidth = 480 * scale;
+  const frameHeight = (270 + LibraryThumbnailPresentationStamp.Height) * scale;
+  const frameBitmap = Buffer.alloc(frameWidth * frameHeight * 4);
+  const color = getLibraryThumbnailPresentationStampColor(renderGeneration);
+  for (let y = 270 * scale; y < frameHeight; y += 1) {
+    for (let x = 0; x < frameWidth; x += 1) {
+      frameBitmap.set([color.blue, color.green, color.red, 255], ((y * frameWidth) + x) * 4);
+    }
+  }
+  const croppedImage = {
+    getSize: () => ({ width: 480, height: 270 }),
+    isEmpty: () => false,
+    toBitmap: () => Buffer.alloc(480 * 270 * 4),
+    toPNG: () => png,
+  };
+  return {
+    crop: vi.fn(() => croppedImage),
+    getSize: () => ({ width: frameWidth, height: frameHeight }),
+    isEmpty: () => false,
+    toBitmap: () => frameBitmap,
+    toPNG: () => png,
+  };
+};
+
 const createVisibleBitmap = (): Buffer => {
   const bitmap = Buffer.alloc(480 * 270 * 4);
   const pixelCount = bitmap.length / 4;
@@ -282,6 +314,49 @@ describe('LibraryThumbnailRenderer', () => {
     // capturePage 那条降级路径一次都没走到。
     expect(electronMocks.windows[0]?.webContents.invalidate).toHaveBeenCalledTimes(2);
     expect(electronMocks.windows[0]?.webContents.capturePage).not.toHaveBeenCalled();
+  });
+
+  test('crops a 1:1 frame by the requested size', async () => {
+    const frame = createFrame(PNG_BYTES, undefined, 1);
+    electronMocks.presentationFrames.push(frame);
+    electronMocks.renderResponses.push(request => ({
+      success: true,
+      renderGeneration: request.renderGeneration,
+      metrics: { renderDurationMs: 1 },
+    }));
+    renderer = new LibraryThumbnailRenderer({
+      presentationTimeoutMs: 1_000,
+      productionHtmlPath: '/tmp/thumbnail.html',
+    });
+
+    await expect(
+      renderer.render(await writeMarkdownFile(), { width: 480, height: 270 }),
+    ).resolves.toEqual(PNG_BYTES);
+
+    // 帧自家报的就是 480x272，切掉页底 2px 的 stamp = 与修复前逐字节一致。
+    expect(frame.crop).toHaveBeenCalledWith({ x: 0, y: 0, width: 480, height: 270 });
+  });
+
+  test('crops a Retina frame by the frame size instead of the requested size', async () => {
+    const frame = createScaledFrame(PNG_BYTES, 1);
+    electronMocks.presentationFrames.push(frame);
+    electronMocks.renderResponses.push(request => ({
+      success: true,
+      renderGeneration: request.renderGeneration,
+      metrics: { renderDurationMs: 1 },
+    }));
+    renderer = new LibraryThumbnailRenderer({
+      presentationTimeoutMs: 1_000,
+      productionHtmlPath: '/tmp/thumbnail.html',
+    });
+
+    await expect(
+      renderer.render(await writeMarkdownFile(), { width: 480, height: 270 }),
+    ).resolves.toEqual(PNG_BYTES);
+
+    // 960x544 的帧要切掉的是页底那条 4px 的 stamp（2px × 2 倍缩放）。按请求尺寸
+    // 切 480x270 拿到的是左上角那一象限：成图放大 2 倍、纸贴右缘溢出。
+    expect(frame.crop).toHaveBeenCalledWith({ x: 0, y: 0, width: 960, height: 540 });
   });
 
   test('rejects a blank Windows PPTX frame when the source first slide has content', async () => {

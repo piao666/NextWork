@@ -59,6 +59,23 @@ export const PdfVisionMaxTotalBytes = 12 * 1024 * 1024;
 export const LibraryThumbnailPresentationStamp = {
   Height: 2,
   ColorTolerance: 12,
+  /**
+   * 本轮渲染「还没定位完成」时涂的色（2026-10-21）。
+   *
+   * 截图端的接受条件是「stamp == 本轮 renderGeneration 的色」，而 fit（缩放 +
+   * 居中）是渲染中途才做的 DOM 改动 —— 只用 gen 色的话，同一轮里「fit 之前」
+   * 那一帧同样是合格帧，先被截到就先被收下。渲染一开始先涂这个色，渲染真正画完
+   * （含 fit）才换成 gen 色，截图端便只能收到画完的那一帧。
+   *
+   * 注意：这条**只治「同一轮里早于 fit 的帧」**，它在 Windows 上没复现过（纯属
+   * 合成时序走运）。Retina 主机上「缩略图整体放大 2 倍、纸贴右缘溢出」是另一回事
+   * —— 那是捕获帧按请求尺寸被切成了左上角象限，见
+   * libraryThumbnailRenderer.ts 的 resolveCapturedContentRect，别把两者混为一谈。
+   *
+   * 取值必须与任何 gen 色都可区分：gen 色每个分量落在 [32, 223]，全 0 与它
+   * 相差至少 32，远大于 ColorTolerance。
+   */
+  PendingColor: { red: 0, green: 0, blue: 0 },
 } as const;
 
 export interface LibraryThumbnailPresentationStampColor {

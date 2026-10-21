@@ -1,4 +1,4 @@
-import { BrowserWindow, type NativeImage } from 'electron';
+import { BrowserWindow, type NativeImage, type Rectangle } from 'electron';
 import fs from 'fs';
 import path from 'path';
 
@@ -60,6 +60,36 @@ const isRenderResult = (value: unknown): value is LibraryThumbnailRenderResult =
   && value !== null
   && typeof (value as LibraryThumbnailRenderResult).success === 'boolean'
 );
+
+/**
+ * 从捕获帧里切出成图区域 —— 要切掉的只有页底那条 2px 的 presentation stamp。
+ *
+ * 这里**不能拿请求尺寸当裁剪矩形**。捕获帧的像素数不必等于请求尺寸：Retina
+ * （DPR=2）主机上 offscreen 路线的 `paint` 帧是 Chromium 按 2 倍光栅化推过来的
+ * 位图，而它自称 `getSize() = 960x544`（paint 帧按 1x 位图构造，不带 scaleFactor），
+ * 于是按 480x270 去切，切到的是**左上角那一象限**：成图整体放大 2 倍、纸贴着右缘
+ * 往右溢出。采集端所有判定（stamp 采样）都是按位图实际尺寸换算的
+ * （见 resolveThumbnailBitmapGeometry），只有这一刀没换算，Intel Mac 上每张 docx
+ * 缩略图因此都是这个形态（2026-10-21）。而另一条路线（capturePage）给回的图自带
+ * scaleFactor，`crop()` 的矩形按 DIP 解释，按请求尺寸切反而是对的 —— 两条路线语义
+ * 不同，只有「照帧自己报的尺寸切」在两边都成立。
+ *
+ * 宽度取整帧宽度、高度按帧宽与请求宽的比例折算，所以矩形永远不会越过帧边界；
+ * 1:1 主机上算出来仍是 480x270，与修复前逐字节一致。
+ */
+const resolveCapturedContentRect = (
+  frame: Pick<NativeImage, 'getSize'>,
+  size: ThumbnailSize,
+): Rectangle => {
+  const frameSize = frame.getSize();
+  const frameScale = size.width > 0 ? frameSize.width / size.width : 1;
+  return {
+    x: 0,
+    y: 0,
+    width: frameSize.width,
+    height: Math.max(1, Math.min(frameSize.height, Math.round(size.height * frameScale))),
+  };
+};
 
 export class LibraryThumbnailRenderer {
   private readonly developmentServerUrl?: string;
@@ -271,18 +301,14 @@ export class LibraryThumbnailRenderer {
     renderGeneration: number,
     metrics?: LibraryThumbnailRenderMetrics,
   ): Promise<Buffer> {
-    const image = (await this.captureCommittedFrame(
+    const frame = await this.captureCommittedFrame(
       rendererWindow,
       size,
       extension,
       renderGeneration,
       metrics,
-    )).crop({
-      x: 0,
-      y: 0,
-      width: size.width,
-      height: size.height,
-    });
+    );
+    const image = frame.crop(resolveCapturedContentRect(frame, size));
     const capturedSize = image.getSize();
     if (image.isEmpty() || capturedSize.width <= 0 || capturedSize.height <= 0) {
       throw new LibraryThumbnailError(
@@ -383,6 +409,7 @@ export class LibraryThumbnailRenderer {
         extension,
         renderGeneration,
         size,
+        frame: this.describeCapturedFrame(image, size),
         fallbacks,
         metrics,
       });
@@ -431,6 +458,7 @@ export class LibraryThumbnailRenderer {
         extension,
         renderGeneration,
         size,
+        frame: this.describeCapturedFrame(image, size),
         fallbacks,
         metrics,
       });
@@ -470,6 +498,7 @@ export class LibraryThumbnailRenderer {
           extension,
           renderGeneration,
           size,
+          frame: this.describeCapturedFrame(image, size),
           fallbacks,
           metrics,
         });
@@ -614,6 +643,7 @@ export class LibraryThumbnailRenderer {
       extension: string;
       renderGeneration: number;
       size: ThumbnailSize;
+      frame: Record<string, unknown>;
       fallbacks: Array<Record<string, unknown>>;
       metrics?: LibraryThumbnailRenderMetrics;
     },
@@ -624,10 +654,47 @@ export class LibraryThumbnailRenderer {
       renderGeneration: context.renderGeneration,
       width: context.size.width,
       height: context.size.height,
+      frame: context.frame,
       elapsedMs: Date.now() - startedAt,
       sourceSizeBytes: context.metrics?.sourceSizeBytes,
       fallbacks: context.fallbacks,
     });
+  }
+
+  /**
+   * 这一帧到底是几位图像素 —— 捕获日志里最该有、却一直没有的那个数。
+   *
+   * 请求尺寸回答的是「要多大」，不回答「拿回来的是什么」。Retina 主机上
+   * offscreen 路线给回的帧是 2 倍位图、capturePage 给回的是带 scaleFactor 的
+   * 1 倍 DIP 图，两者在只打请求尺寸的日志里长得一模一样 —— 2026-10-21 那次
+   * Intel Mac「docx 缩略图放大 2 倍、纸贴右缘」的排障，只能靠让用户把缩略图
+   * 缓存打包回来逐张量像素才定位到，代价本可以只是一行日志。
+   * `pixelScale` 是位图像素相对请求尺寸的倍数，>1 就说明这一帧的高清像素
+   * 需要靠 resolveCapturedContentRect 才切得对。
+   */
+  private describeCapturedFrame(
+    image: NativeImage,
+    size: ThumbnailSize,
+  ): Record<string, unknown> {
+    const probe = (read: () => unknown): unknown => {
+      try {
+        return read();
+      } catch (error) {
+        return error instanceof Error ? `unavailable: ${error.message}` : 'unavailable';
+      }
+    };
+    const frameSize = probe(() => image.getSize());
+    const readable = typeof frameSize === 'object' && frameSize !== null
+      && typeof (frameSize as { width?: unknown }).width === 'number'
+      && typeof (frameSize as { height?: unknown }).height === 'number';
+    if (!readable) return { size: frameSize };
+    const width = (frameSize as { width: number }).width;
+    const height = (frameSize as { height: number }).height;
+    return {
+      width,
+      height,
+      pixelScale: size.width > 0 ? Math.round((width / size.width) * 100) / 100 : null,
+    };
   }
 
   /**
