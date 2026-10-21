@@ -72,3 +72,48 @@ test('不传 onRetry 时不渲染任何按钮（纯告知形态，如模型切�
   expect(html).not.toContain(`>${i18nService.t('retry')}<`);
   expect(html).not.toContain(`>${i18nService.t('coworkOutputLimitNewChat')}<`);
 });
+
+/**
+ * 余额不足的错误条上，按钮文案也**就是「重试」**。
+ *
+ * 2026-10-21 用户拍板（原话：「不是稍后重试，就是重试」）：这类错误不给「稍后重试」
+ * 之类的变体说法，按钮与别的错误一字不差 —— 具体做什么由调用方决定（定时任务轮是
+ * 重跑那个任务，见 errorBarCronJobId），组件这边只有一个词。
+ */
+test('余额不足的错误条上按钮文案就是「重试」', () => {
+  const html = renderToStaticMarkup(
+    <CoworkModelErrorNotice
+      title={i18nService.t('coworkErrorEnterpriseInsufficientBalance')}
+      detailText="原始错误: HTTP 403: 用户额度不足, 剩余额度: ¥0.000000"
+      onRetry={() => {}}
+    />,
+  );
+
+  expect(html).toContain(`>${i18nService.t('retry')}<`);
+  expect(html).not.toContain('稍后重试');
+});
+
+/**
+ * 「按会话/按错误换按钮文案」的口子已删除，钉住别再装回来。
+ *
+ * 定时任务会话曾经传 `retryLabel` 把按钮写成「重新运行该任务」（1.0.4 包里的样子），
+ * 2026-10-19 先把值统一成「重试」，2026-10-21 用户拍板连这个**槽位**一起删掉 ——
+ * 文案不许按场景分叉，动作差异（重跑 job）留在 CoworkSessionDetail 的 errorBarCronJobId。
+ *
+ * 扫的是 JSX 传参形态（`retryLabel={`）而不是裸词：那两处的注释里正当地提到了这个
+ * 已删的 prop，拿裸词比会误报。
+ */
+test('按场景换按钮文案的口子已删除（retryLabel / 定时任务专用文案）', () => {
+  const jsxPropUsage = /retryLabel\s*=\s*\{/;
+  for (const relative of [
+    'src/renderer/components/cowork/CoworkSessionDetail.tsx',
+    'src/renderer/components/cowork/CoworkModelErrorNotice.tsx',
+  ]) {
+    const source = readFileSync(path.resolve(relative), 'utf8');
+    expect(source, `${relative} 又在按场景给按钮换文案了`).not.toMatch(jsxPropUsage);
+  }
+
+  // 文案表里的定时任务专用条目也一并删了：留着一个没人用的 key，下次就会被顺手接回去。
+  const rendererI18n = readFileSync(path.resolve('src/renderer/services/i18n.ts'), 'utf8');
+  expect(rendererI18n).not.toMatch(/coworkErrorRerunScheduledTask\s*:/);
+});

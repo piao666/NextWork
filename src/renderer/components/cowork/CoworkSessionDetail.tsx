@@ -7482,8 +7482,9 @@ if (isAgentBrowserPreviewTabOpen) {
               // 上下文装不下的三种形态已挪到下面的交互槽位去问（走提问卡片），
               // 走到这里的都是其余错误 —— 照旧「重试」；唯一的例外是定时任务
               // 跑出来的那一轮，按钮的**动作**换成重跑那个任务（见 errorBarCronJobId）。
-              // 文案 2026-10-19 起也统一是「重试」（原「重新运行该任务」），所以两处
-              // 传给 retryLabel 的值与默认一致 —— 别据此删掉这条分支，动作不同。
+              // 文案**不跟着换**：2026-10-21 用户拍板按钮只有「重试」一个说法
+              //（余额不足这类也一视同仁），原先给定时任务轮传的 retryLabel 已删，
+              // 别再把那条分支按「文案不同」复活 —— 这里的差别只在动作。
               onRetry={
                 // 内容审核拦下的这一轮**不给重试入口**（2026-10-21 用户拍板，判据见
                 // ActiveCoworkError.contentFiltered）：按钮的动作是把上一条用户消息
@@ -7495,11 +7496,6 @@ if (isAgentBrowserPreviewTabOpen) {
                   : errorBarCronJobId
                     ? () => handleRerunScheduledTask(errorBarCronJobId)
                     : handleRetryActiveError
-              }
-              retryLabel={
-                errorBarCronJobId
-                  ? i18nService.t('coworkErrorRerunScheduledTask')
-                  : undefined
               }
               // 判据与 handleRetryActiveError 同源：错误条可见就说明这一轮已经终态，
               // 此时 isSessionBusy 只可能是残留位（终态事件没送到 renderer）。拿它

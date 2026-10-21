@@ -2454,15 +2454,12 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkHandoffSummaryLastWork: '我已经做到的：',
     coworkHandoffSummaryAsk: '要接着往下做吗？回复「继续」我就开工；也可以直接告诉我新的方向。',
     coworkErrorTechnicalDetails: '技术详情',
-    // 定时任务会话里错误条的主按钮：**动作**是重跑那个任务（而不是重发上一条用户
-    // 消息）—— 重发走普通对话轮，没有 job 上下文，引擎不会投递钉钉、运行历史也不
-    // 记一条（2026-10-13 用户现场）。
-    //
-    // ⚠️ 文案与动作**刻意不再一一对应**：2026-10-19 用户看诊断包时拍板统一成
-    //「重试」（原为「重新运行该任务」）。点下去仍走重跑 job（见 CoworkSessionDetail
-    // 的 errorBarCronJobId 分支），只是按钮不再为此换一个说法 —— 保持不变的是
-    // **文案槽位**本身，将来若要再区分，改这一个值即可，别动那边的动作分支。
-    coworkErrorRerunScheduledTask: '重试',
+    // 定时任务会话那颗主按钮的专用文案 2026-10-21 删除（原值也叫「重试」）：
+    // 错误条按钮**只有「重试」一个说法**，余额不足这类同样不例外，不再开按场景换
+    // 文案的口子（先例见 CoworkModelErrorNotice 的组件注释）。
+    // ⚠️ 动作差异**不在这里**：定时任务轮点下去仍是重跑那个 job（重发上一条用户消息
+    // 没有 job 上下文，引擎不会投递渠道、运行历史也不记一条 —— 2026-10-13 用户现场），
+    // 落点是 CoworkSessionDetail 的 errorBarCronJobId 分支。别把这条文案装回来。
     coworkErrorModelLabel: '模型',
     coworkErrorModelSourceNextWorkPlan: 'NextWork 平台',
     coworkErrorModelSourceCustomModel: '自定义模型',
@@ -6764,13 +6761,11 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkHandoffSummaryLastWork: 'What I got done: ',
     coworkHandoffSummaryAsk: 'Shall I keep going? Reply "Continue" and I will start; or just tell me the new direction.',
     coworkErrorTechnicalDetails: 'Technical details',
-    // Primary button on the error bar inside a scheduled-task session: the **action** is
-    // to re-run the job itself (a plain resend has no job context, so the engine never
-    // delivers to the channel and no run is recorded).
-    //
-    // The label deliberately no longer spells that out: 2026-10-19 the user unified it
-    // to "Retry" (was "Run this task again"). The click still re-runs the job.
-    coworkErrorRerunScheduledTask: 'Retry',
+    // The scheduled-task-only label for that primary button was removed 2026-10-21 (it
+    // read "Retry" too by then): the error bar has exactly one wording, "Retry", for
+    // every error including insufficient balance. The **action** difference (re-running
+    // the job) still lives in CoworkSessionDetail's errorBarCronJobId branch — see the
+    // zh entry above.
     coworkErrorModelLabel: 'Model',
     coworkErrorModelSourceNextWorkPlan: 'NextWork platform',
     coworkErrorModelSourceCustomModel: 'Custom model',
