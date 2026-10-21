@@ -295,7 +295,6 @@ interface CronJobServiceDeps {
    * 限流重试的等待时长，缺省 = RATE_LIMIT_RETRY_DELAY_MS（用户 2026-10-10 拍板的
    * 5 分钟）。留这个口子只为测试不必真等 5 分钟 —— 生产调用点一个都不传。
    */
-  rateLimitRetryDelayMs?: number;
 }
 
 /** Delivery routing summary cached per job for synchronous lookups. */
@@ -941,22 +940,6 @@ function extractRunTitle(summary?: string): string | undefined {
   return firstLine.length > 30 ? `${firstLine.slice(0, 30)}...` : firstLine;
 }
 
-/**
- * 单个任务的限流重试账本（见 maybeScheduleRateLimitRetry）。
- *
- * 为什么要账本而不是「看到失败就重跑」：轮询每 15s 跑一次，同一轮失败会被反复
- * 观察到（state hash 还会因为 nextRunAtMs 之类与失败无关的字段变化而重放），
- * 没有账本的话三次额度会在几秒内烧光，而 TPM 是**分钟**窗口 —— 等待本身就是
- * 这套兜底的全部意义。
- */
-interface RateLimitRetryLedger {
-  /** 已经排出去的重试次数（0..RATE_LIMIT_RETRY_MAX_ATTEMPTS）。 */
-  attempts: number;
-  /** 已经做过决议的那一轮失败的 `lastRunAtMs`，挡住同一轮被重复结算。 */
-  countedRunAtMs: number;
-  /** 正在等待中的那一次重试；null = 没有排队。 */
-  timer: ReturnType<typeof setTimeout> | null;
-}
 
 export class CronJobService {
   private readonly getGatewayClient: () => GatewayClientLike | null;
@@ -1005,7 +988,6 @@ export class CronJobService {
   /** jobId -> 限流重试账本（见 maybeScheduleRateLimitRetry）：上游限流没有换模型
    *  这条后路可走（TPM 是按模型的分钟窗口，同档候选往往一起被限），只能等窗口
    *  过去再跑 —— 每任务最多三次、每次隔 5 分钟，成功一次即清零。 */
-  private rateLimitRetries: Map<string, RateLimitRetryLedger> = new Map();
   /** jobId -> the `nextRunAtMs` whose pre-run model check already ran. Keyed by
    *  the upcoming run rather than by time so one run gets exactly one check no
    *  matter how many polls land inside the pre-run window. */
@@ -1037,10 +1019,8 @@ export class CronJobService {
   private static readonly CONTEXT_OVERFLOW_RETRY_COOLDOWN_MS = 60_000;
   /** 限流轮的自动重试间隔（2026-10-10 用户拍板：**5 分钟一次**）。TPM 是每分钟
    *  窗口，等待本身就是这套兜底的要点 —— 立刻重驱必然撞回同一堵墙。 */
-  private static readonly RATE_LIMIT_RETRY_DELAY_MS = 5 * 60_000;
   /** 限流轮的自动重试次数上限（用户拍板：**三次**）。用尽就交回正常的调度周期，
    *  不再无限打转 —— 三次都撞墙说明不是瞬时抖动，等下去也不会有结果。 */
-  private static readonly RATE_LIMIT_RETRY_MAX_ATTEMPTS = 3;
   /** How close to `nextRunAtMs` a job must be before the pre-run model check
    *  fires. Wide enough to cover the slow (15s) poll cadence several times over,
    *  narrow enough that a job is not checked on every poll all day long. */
@@ -1054,8 +1034,6 @@ export class CronJobService {
     this.onModelUnavailableFailure = deps.onModelUnavailableFailure;
     this.onRunPreflightModelCheck = deps.onRunPreflightModelCheck;
     this.onRateLimitRetriesExhausted = deps.onRateLimitRetriesExhausted;
-    this.rateLimitRetryDelayMs =
-      deps.rateLimitRetryDelayMs ?? CronJobService.RATE_LIMIT_RETRY_DELAY_MS;
     this.taskSnapshot = deps.taskSnapshot;
   }
 
@@ -1416,7 +1394,6 @@ export class CronJobService {
     });
     // 取消成功后清除 App 侧在途恢复簿记
     if (result?.cancelled) {
-      this.clearRateLimitRetry(id);
       this.lastModelAutoRetryAtMs.delete(id);
       this.preflightCheckedNextRunAtMs.delete(id);
     }
@@ -1678,10 +1655,6 @@ export class CronJobService {
     this.lastModelAutoRetryAtMs.clear();
     // 排队中的限流重试一并撤掉：轮询停了就没人再观察状态，让定时器悬着只会在
     // 引擎早关掉之后凭空触发一次 cron.run。
-    for (const ledger of this.rateLimitRetries.values()) {
-      if (ledger.timer) clearTimeout(ledger.timer);
-    }
-    this.rateLimitRetries.clear();
     this.preflightCheckedNextRunAtMs.clear();
     this.jobNameCache.clear();
     this.jobDeliveryCache.clear();
@@ -1764,7 +1737,6 @@ export class CronJobService {
             // 连这一层都进不来。2026-10-19 客户机的 job 97ac8c7c 就是这么整轮静默的
             //（对照：同一天同型号的 job 2306c101 / 338c483e 都正常重试了）—— 完整判据与
             // 现场数据见 maybeScheduleRateLimitRetry 的注释，别在这里重写一遍。
-            this.maybeScheduleRateLimitRetry(job, task);
           } else {
             // [C1a/P-17] 首轮：error 不重放（刻意取舍），非 error 状态推事件。
             const task = mapGatewayJob(job);
@@ -2303,10 +2275,5 @@ export class CronJobService {
    * 任务从列表里消失、stopPolling。前一条是语义，后两条是防悬空 —— 定时器一旦
    * 留在空气里，引擎关掉之后还会凭空发一次 cron.run。
    */
-  private clearRateLimitRetry(jobId: string): void {
-    const ledger = this.rateLimitRetries.get(jobId);
-    if (!ledger) return;
-    if (ledger.timer) clearTimeout(ledger.timer);
-    this.rateLimitRetries.delete(jobId);
-  }
+  
 }
