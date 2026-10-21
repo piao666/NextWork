@@ -216,8 +216,14 @@ const ImageGenerateSchema = Type.Object({
   n: Type.Optional(Type.Number({ description: 'Number of images to generate. Default: 1. Alias of count for models that use n.', minimum: 1, maximum: 10 })),
   count: Type.Optional(Type.Number({ description: 'Number of images to generate. Default: 1.', minimum: 1, maximum: 10 })),
   quality: Type.Optional(Type.String({ description: 'Output quality, e.g. "low", "medium", "high", "auto".' })),
-  outputFormat: Type.Optional(Type.String({ description: 'Output image format, e.g. "png", "jpeg", "webp".' })),
-  output_format: Type.Optional(Type.String({ description: 'Output image format, e.g. "png", "jpeg", "webp". Alias of outputFormat.' })),
+  // 2026-10-21: description used to list only "png", "jpeg", "webp" — the values
+  // OpenAI's gpt-image family accepts. Models read that as "gif is not an option"
+  // and silently downgraded an animated-avatar request to a still image without
+  // ever asking the server. The parameter itself is a free-form string that is
+  // passed straight through, so the server, not this description, decides what is
+  // valid. Listing gif here lets the request actually reach the server.
+  outputFormat: Type.Optional(Type.String({ description: 'Output image format, e.g. "png", "jpeg", "webp", "gif". Valid values depend on the selected model.' })),
+  output_format: Type.Optional(Type.String({ description: 'Output image format, e.g. "png", "jpeg", "webp", "gif". Alias of outputFormat. Valid values depend on the selected model.' })),
   temperature: Type.Optional(Type.Number({ description: 'Sampling temperature for image models that support it.', minimum: 0, maximum: 2 })),
   filename: Type.Optional(Type.String({ description: 'Suggested filename for the output.' })),
   taskId: Type.Optional(Type.String({ description: 'Task ID for status queries.' })),
