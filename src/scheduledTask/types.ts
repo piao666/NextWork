@@ -146,6 +146,12 @@ export interface ScheduledTaskInput {
   delivery?: ScheduledTaskDelivery;
   agentId?: string | null;
   sessionKey?: string | null;
+  /**
+   * [S3] 声明式收敛身份（引擎 cron.add 已支持 declarationKey 匹配去重）。
+   * 迁移场景下用 legacy id 派生（如 migrated-legacy-<oldId>），重放时
+   * 引擎不新建同名 job——修 P-16 迁移非幂等。
+   */
+  declarationKey?: string;
 }
 
 export interface ScheduledTaskStatusEvent {

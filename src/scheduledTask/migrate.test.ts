@@ -22,13 +22,14 @@
  *       - run rows migrated to JSONL files in runs/ directory
  *       - duplicate timestamps deduplicated on re-run
  */
-import { test, expect } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { migrateScheduledTasksToOpenclaw, migrateScheduledTaskRunsToOpenclaw } from './migrate';
+import { expect,test } from 'vitest';
+
 import { MigrationKey } from './constants';
+import { migrateScheduledTaskRunsToOpenclaw,migrateScheduledTasksToOpenclaw } from './migrate';
 import type { ScheduledTaskInput } from './types';
 
 // ---- fake helpers -----------------------------------------------------------
@@ -100,6 +101,26 @@ function makeCronService() {
     addJob: async (input: ScheduledTaskInput) => {
       if (shouldThrow) throw new Error('gateway unavailable');
       jobs.push(input);
+      // [S3] mock 返回带 id 的任务对象（migration 用 task.id 记 kv 成功账本）
+      return {
+        id: `migrated-${jobs.length}`,
+        name: input.name,
+        description: input.description,
+        enabled: input.enabled,
+        schedule: input.schedule,
+        sessionTarget: input.sessionTarget,
+        wakeMode: input.wakeMode,
+        payload: input.payload,
+        delivery: input.delivery ?? { mode: 'none' },
+        agentId: input.agentId ?? null,
+        sessionKey: input.sessionKey ?? null,
+        state: {
+          nextRunAtMs: null, lastRunAtMs: null, lastStatus: null, lastError: null,
+          lastDurationMs: null, runningAtMs: null, consecutiveErrors: 0,
+        },
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      } as import('./types').ScheduledTask;
     },
     forceError: () => { shouldThrow = true; },
     jobs,

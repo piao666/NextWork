@@ -1264,6 +1264,11 @@ export class CronJobService {
       ...(gatewayDelivery ? { delivery: gatewayDelivery } : {}),
       ...(input.agentId?.trim() ? { agentId: input.agentId.trim() } : {}),
       ...(input.sessionKey?.trim() ? { sessionKey: input.sessionKey.trim() } : {}),
+      // [S3/P-16] 声明式收敛身份：引擎按 declarationKey 匹配已有 job 去重
+      //（ops-mutations.ts:332——同 key 的 add 走 update 路径不新建）
+      ...(input.declarationKey?.trim()
+        ? { declarationKey: input.declarationKey.trim() }
+        : {}),
     });
     const mapped = mapGatewayJob(job);
     this.jobNameCache.set(mapped.id, mapped.name);
