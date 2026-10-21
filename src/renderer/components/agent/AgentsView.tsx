@@ -1,8 +1,8 @@
-import { ChevronDownIcon, FolderIcon, XMarkIcon } from '@heroicons/react/24/outline';
+import { ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, FolderIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import { DefaultAgentAvatarIcon, isExternalAgentImageAvatarIcon } from '@shared/agent/avatar';
 import type { Platform } from '@shared/platform';
 import { PlatformRegistry } from '@shared/platform';
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useSelector } from 'react-redux';
 
@@ -25,12 +25,15 @@ import { getCompactFolderName } from '../../utils/path';
 import { getVisibleIMPlatforms } from '../../utils/regionFilter';
 import Toast from '../common/Toast';
 import FolderSelectorPopover from '../cowork/FolderSelectorPopover';
+import EmployeeIcon from '../icons/EmployeeIcon';
+import { EmployeeIconName } from '../icons/employeeIconData';
 import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 // AgentSummary 类型现在�?Redux store 导入，不需要在这里重复定义
 // �?src/renderer/store/slices/agentSlice.ts
 import MarkdownContent from '../MarkdownContent';
 import { getModelSelectorModels } from '../modelSelectorModels';
+import Tooltip, { TooltipPosition } from '../ui/Tooltip';
 import WindowTitleBar from '../window/WindowTitleBar';
 import AgentAvatar from './AgentAvatar';
 import AgentCreateModal from './AgentCreateModal';
@@ -52,13 +55,10 @@ interface AgentSwitchOptions {
 
 type TabType = 'pending' | 'myAgents' | `primary-${number}`;
 
-const PRIMARY_TAB_WIDTH = 112;
-const PRIMARY_TAB_GAP = 2;
-const PRIMARY_TAB_VISIBLE_COUNT = 4;
-const PRIMARY_TAB_VIEWPORT_WIDTH =
-  PRIMARY_TAB_WIDTH * PRIMARY_TAB_VISIBLE_COUNT + PRIMARY_TAB_GAP * Math.floor(PRIMARY_TAB_VISIBLE_COUNT);
 const PRIMARY_CATEGORY_NAME_MAX_LENGTH = 4;
 const SECONDARY_CATEGORY_NAME_MAX_LENGTH = 4;
+const MARKET_CARD_ACTION_CLASS_NAME = 'relative flex h-6 w-6 shrink-0 items-center justify-center gap-0.5 rounded-md bg-black/[0.05] p-2 text-[#585858] transition-colors hover:bg-black/10 hover:text-black disabled:cursor-wait dark:bg-white/10 dark:text-foreground dark:hover:bg-white/20';
+const MARKET_CARD_GRID_CLASS_NAME = 'grid grid-cols-[repeat(auto-fill,minmax(min(100%,280px),1fr))] gap-4';
 // 预设头像统一使用 .webp 版本（由 scripts/convert-avatars-webp.cjs 生成），大幅减小体积
 const FALLBACK_AGENT_AVATAR_SRC = `${import.meta.env.BASE_URL}${FALLBACK_AGENT_AVATAR_FILENAME}`;
 // IM 绑定 toggle 的引擎 sync 防抖窗口：写库仍立即生效，但引擎 sync+restart
@@ -224,8 +224,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
     () => orderPrimaryCategoriesForTabs(primaryCategories),
     [primaryCategories],
   );
-  const primaryTabCount = primaryCategories.length + 1;
-  const shouldShowPrimaryTabArrows = primaryTabCount > PRIMARY_TAB_VISIBLE_COUNT;
+  const primaryTabCount = primaryCategories.length;
   const primaryTabsRef = useRef<HTMLDivElement>(null);
   const [canScrollPrimaryTabsLeft, setCanScrollPrimaryTabsLeft] = useState(false);
   const [canScrollPrimaryTabsRight, setCanScrollPrimaryTabsRight] = useState(false);
@@ -271,7 +270,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
   // 加载员工市场数据
   const updatePrimaryTabScrollButtons = useCallback(() => {
     const container = primaryTabsRef.current;
-    if (!container || !shouldShowPrimaryTabArrows) {
+    if (!container) {
       setCanScrollPrimaryTabsLeft(false);
       setCanScrollPrimaryTabsRight(false);
       return;
@@ -282,7 +281,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
     setCanScrollPrimaryTabsRight(
       container.scrollLeft + container.clientWidth < container.scrollWidth - tolerance,
     );
-  }, [shouldShowPrimaryTabArrows]);
+  }, []);
 
   const scrollPrimaryTabs = (direction: 'left' | 'right') => {
     primaryTabsRef.current?.scrollBy({
@@ -300,6 +299,8 @@ const AgentsView: React.FC<AgentsViewProps> = ({
     if (!container) return;
 
     const handleResize = () => updatePrimaryTabScrollButtons();
+    const resizeObserver = new ResizeObserver(handleResize);
+    resizeObserver.observe(container);
     container.addEventListener('scroll', updatePrimaryTabScrollButtons, { passive: true });
     window.addEventListener('resize', handleResize);
     updatePrimaryTabScrollButtons();
@@ -307,6 +308,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
     return () => {
       container.removeEventListener('scroll', updatePrimaryTabScrollButtons);
       window.removeEventListener('resize', handleResize);
+      resizeObserver.disconnect();
     };
   }, [updatePrimaryTabScrollButtons]);
 
@@ -1003,310 +1005,159 @@ const AgentsView: React.FC<AgentsViewProps> = ({
   return (
     <div
       data-skin-management-page="true"
-      className="relative z-10 flex-1 flex flex-col bg-background h-full"
+      className="relative z-10 flex min-w-0 flex-1 flex-col bg-white h-full dark:bg-background"
     >
-      {/* 白色内容区域 - 添加圆角，支持暗色模�?*/}
-      <div className="flex-1 flex flex-col bg-background min-h-0 overflow-hidden">
-        {/* Header - 添加背景色确保与内容区一�?*/}
-        <div className="draggable flex h-16 items-center justify-between px-4 shrink-0 bg-background">
-          <div className="flex items-center space-x-3 h-8">
-            {isSidebarCollapsed && !isWindows && (
-              <div className="non-draggable pl-[68px] flex items-center gap-1 translate-y-[-8px]">
-                <button
-                  type="button"
-                  onClick={onToggleSidebar}
-                  className="h-8 w-8 inline-flex items-center justify-center rounded-lg text-secondary hover:bg-surface-raised transition-colors"
-                >
-                  <SidebarToggleIcon className="h-4 w-4" isCollapsed={true} />
-                </button>
-                <button
-                  type="button"
-                  onClick={onNewChat}
-                  className="h-8 w-8 inline-flex items-center justify-center rounded-lg text-secondary hover:bg-surface-raised transition-colors"
-                >
-                  <SidebarMenuIcon name={SidebarMenuIconName.NewTask} className="h-4 w-4" />
-                </button>
-                {updateBadge}
-              </div>
-            )}
-            <div className="flex items-baseline gap-2">
-              <div className="relative flex items-baseline">
-                <img
-                  src={`${import.meta.env.BASE_URL}employee-top.png`}
-                  alt={i18nService.t('digitalEmployeeTitle')}
-                  className="h-3.5 w-3.5 mr-0.5 relative -left-0.5"
-                  draggable={false}
-                />
-                <h1 className="text-[16px] font-semibold leading-[22px] text-foreground">{i18nService.t('digitalEmployeeTitle')}</h1>
-              </div>
-              <span className="text-[14px] font-normal leading-[22px] text-secondary ml-1">{i18nService.t('digitalEmployeeSubtitle')}</span>
-            </div>
-          </div>
-          <div className="non-draggable flex items-center gap-3 ml-auto">
-            {/* 创建/添加数字员工按钮 */}
-            {activeTab === 'myAgents' ? (
-              <button
-                type="button"
-                onClick={() => setIsCreateOpen(true)}
-                className="px-[10px] py-[7px] text-[14px] font-normal leading-[22px] text-white bg-primary hover:bg-primary-hover rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap"
-              >
-                <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M12 4v16m8-8H4" />
-                </svg>
-                {i18nService.t('createDigitalEmployee')}
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setIsCreateOpen(true)}
-                className="px-[10px] py-[7px] text-[14px] font-normal leading-[22px] text-white bg-primary hover:bg-primary-hover rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap"
-              >
-                <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M12 4v16m8-8H4" />
-                </svg>
-                {i18nService.t('createDigitalEmployee')}
-              </button>
-            )}
-            {isMac && <WindowTitleBar inline />}
-          </div>
-        </div>
-
-        {/* Tabs - 根据activeTab决定是否显示底部边框 */}
-        <div className={`flex items-center justify-between gap-4 px-4 -mt-1 pb-3 shrink-0 ${
-          activeTab === 'myAgents' ? 'border-b border-border' : ''
-        }`}>
-          <div
-            className="flex items-center rounded-lg bg-surface-raised min-w-0"
-            style={{
-              padding: '3px',
-              gap: '4px',
-              height: '38px',
-              maxWidth: shouldShowPrimaryTabArrows ? '820px' : 'fit-content',
-            }}
-          >
-            {shouldShowPrimaryTabArrows && canScrollPrimaryTabsLeft && (
-              <button
-                type="button"
-                onClick={() => scrollPrimaryTabs('left')}
-                className="shrink-0 flex flex-row items-center justify-center bg-surface hover:bg-surface-raised transition-colors"
-                style={{
-                  width: '20px',
-                  height: '24px',
-                  borderRadius: '6px',
-                  opacity: 1,
-                  padding: '5px 4px',
-                  gap: '4px',
-                }}
-                aria-label="向左滚动一级分类"
-              >
-                <svg
-                  style={{
-                    width: '10px',
-                    height: '10px',
-                    transform: 'rotate(90deg)',
-                    opacity: 1,
-                    color: 'var(--lobster-text-muted)',
-                  }}
-                  fill="none"
-                  viewBox="0 0 24 24"
-                  stroke="currentColor"
-                  strokeWidth={2.5}
-                >
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M6 9l6 6 6-6" />
-                </svg>
-              </button>
-            )}
-            <div
-              ref={primaryTabsRef}
-              className="flex items-center overflow-x-auto employee-primary-tabs"
-              style={{
-                gap: `${PRIMARY_TAB_GAP}px`,
-                height: '32px',
-                maxWidth: shouldShowPrimaryTabArrows ? `${PRIMARY_TAB_VIEWPORT_WIDTH}px` : 'none',
-                scrollbarWidth: 'none',
-                msOverflowStyle: 'none'
-              }}
-            >
-              <style>{`
-                .employee-primary-tabs::-webkit-scrollbar {
-                  display: none;
-                }
-              `}</style>
-              {orderedPrimaryCategories.map((category) => {
-                const tabKey = getPrimaryTabKey(category.id);
-                const displayName = formatPrimaryCategoryName(category.categoryName);
-                return (
-                  <CategoryNameTooltip
-                    key={category.id}
-                    text={category.categoryName}
-                    className="order-0"
-                    enabled={displayName !== category.categoryName}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setActiveTab(tabKey);
-                        setSearchKeyword('');
-                      }}
-                      className={`flex items-center justify-center text-[14px] leading-[22px] rounded-md transition-colors shrink-0 whitespace-nowrap overflow-hidden text-ellipsis ${
-                        activeTab === tabKey
-                          ? 'bg-surface dark:bg-surface-raised text-foreground dark:text-white font-semibold'
-                          : 'bg-transparent text-secondary font-normal hover:text-primary-hover'
-                      }`}
-                      style={{ height: '32px', padding: '5px 10px' }}
-                    >
-                      {displayName}
-                    </button>
-                  </CategoryNameTooltip>
-                );
-              })}
-              <CategoryNameTooltip text={i18nService.t('myAgentsTab')} className="order-2" enabled={false}>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveTab('myAgents');
-                    setSearchKeyword(''); // 切换到我的员工时清空搜索
-                  }}
-                  className={`flex items-center justify-center text-[14px] leading-[22px] rounded-md transition-colors shrink-0 whitespace-nowrap overflow-hidden text-ellipsis ${
-                    activeTab === 'myAgents'
-                      ? 'bg-surface dark:bg-surface-raised text-foreground dark:text-white font-semibold'
-                      : 'bg-transparent text-secondary font-normal hover:text-primary-hover'
-                  }`}
-                  style={{ height: '32px', padding: '5px 10px' }}
-                >
-                  {i18nService.t('myAgentsTab')}
-                </button>
-              </CategoryNameTooltip>
-            </div>
-            {shouldShowPrimaryTabArrows && canScrollPrimaryTabsRight && (
-              <button
-                type="button"
-                onClick={() => scrollPrimaryTabs('right')}
-                className="shrink-0 flex flex-row items-center justify-center bg-surface hover:bg-surface-raised transition-colors"
-                style={{
-                  width: '20px',
-                  height: '24px',
-                  borderRadius: '6px',
-                  opacity: 1,
-                  padding: '5px 4px',
-                  gap: '4px',
-                }}
-                aria-label="向右滚动一级分类"
-              >
-                <svg
-                  style={{
-                    width: '10px',
-                    height: '10px',
-                    transform: 'rotate(-90deg)',
-                    opacity: 1,
-                    color: 'var(--lobster-text-muted)',
-                  }}
-                  fill="none"
-                  viewBox="0 0 24 24"
-                  stroke="currentColor"
-                  strokeWidth={2.5}
-                >
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M6 9l6 6 6-6" />
-                </svg>
-              </button>
-            )}
-          </div>
-
-        <div className="flex items-center gap-3 flex-1 justify-end">
-          {/* 更新全部按钮 - 只在员工市场且有可更新员工时显示，在搜索框左�?*/}
-          {isEmployeeListTab(activeTab) && updatableCount > 0 && (
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <div
+        data-employee-toolbar="true"
+        className="draggable flex h-[54px] shrink-0 items-center gap-3 bg-white px-6 py-[11px] dark:bg-background"
+      >
+        {isSidebarCollapsed && !isWindows && (
+          <div className="non-draggable flex shrink-0 items-center gap-1 pl-[68px]">
             <button
               type="button"
-              onClick={() => {
-                // 显示批量更新确认对话�?
-                setBatchUpdateConfirm({ show: true, count: updatableCount });
-              }}
-              className="relative flex items-center justify-center gap-1 hover:bg-primary/10 transition-colors"
-              style={{
-                minWidth: '112px',
-                height: '36px',
-                borderRadius: '18px',
-                padding: '0 16px'
-              }}
+              onClick={onToggleSidebar}
+              className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-secondary transition-colors hover:bg-surface-raised"
             >
-              <span
-                style={{
-                  fontFamily: 'PingFang SC, PingFang SC',
-                  fontWeight: 400,
-                  fontSize: '14px',
-                  color: 'var(--lobster-primary-hover)',
-                  lineHeight: '20px',
-                  whiteSpace: 'nowrap'
-                }}
-              >
-                更新全部
-              </span>
-              <span
-                className="flex items-center justify-center text-white"
-                style={{
-                  width: '16px',
-                  height: '16px',
-                  background: '#F00E0E',
-                  borderRadius: '8px',
-                  fontFamily: 'PingFang SC, PingFang SC',
-                  fontWeight: 400,
-                  fontSize: '12px',
-                  lineHeight: '16px'
-                }}
-              >
-                {updatableCount}
-              </span>
+              <SidebarToggleIcon className="h-4 w-4" isCollapsed={true} />
+            </button>
+            <button
+              type="button"
+              onClick={onNewChat}
+              className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-secondary transition-colors hover:bg-surface-raised"
+            >
+              <SidebarMenuIcon name={SidebarMenuIconName.NewTask} className="h-4 w-4" />
+            </button>
+            {updateBadge}
+          </div>
+        )}
+        <div className="non-draggable flex min-w-0 flex-1 items-center gap-2">
+          {canScrollPrimaryTabsLeft && (
+            <button
+              type="button"
+              onClick={() => scrollPrimaryTabs('left')}
+              aria-label={i18nService.t('employeeCategoriesScrollLeft')}
+              className="flex h-8 w-5 shrink-0 items-center justify-center rounded-md text-[#868686] hover:bg-surface-raised dark:text-secondary"
+            >
+              <ChevronLeftIcon className="h-3 w-3" aria-hidden="true" />
             </button>
           )}
-
-          {/* 搜索�?- 只在员工市场显示 */}
+          <div
+            ref={primaryTabsRef}
+            data-employee-primary-tabs="true"
+            className="scrollbar-hidden flex h-8 min-w-0 items-center gap-6 overflow-x-auto"
+          >
+            {orderedPrimaryCategories.map((category) => {
+              const tabKey = getPrimaryTabKey(category.id);
+              const displayName = formatPrimaryCategoryName(category.categoryName);
+              return (
+                <CategoryNameTooltip
+                  key={category.id}
+                  text={category.categoryName}
+                  enabled={displayName !== category.categoryName}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveTab(tabKey);
+                      setSearchKeyword('');
+                    }}
+                    aria-current={activeTab === tabKey ? 'page' : undefined}
+                    className={`flex h-8 shrink-0 items-center whitespace-nowrap text-[16px] font-medium leading-[22px] transition-colors ${
+                      activeTab === tabKey
+                        ? 'text-black dark:text-foreground'
+                        : 'text-[#868686] hover:text-black dark:text-secondary dark:hover:text-foreground'
+                    }`}
+                  >
+                    {displayName}
+                  </button>
+                </CategoryNameTooltip>
+              );
+            })}
+          </div>
+          {canScrollPrimaryTabsRight && (
+            <button
+              type="button"
+              onClick={() => scrollPrimaryTabs('right')}
+              aria-label={i18nService.t('employeeCategoriesScrollRight')}
+              className="flex h-8 w-5 shrink-0 items-center justify-center rounded-md text-[#868686] hover:bg-surface-raised dark:text-secondary"
+            >
+              <ChevronRightIcon className="h-3 w-3" aria-hidden="true" />
+            </button>
+          )}
+        </div>
+        <div data-employee-toolbar-actions="true" className="non-draggable ml-auto flex shrink-0 items-center gap-3">
           {isEmployeeListTab(activeTab) && (
-            <div className="relative w-[240px]">
-              <svg
-                className="absolute left-3 top-1/2 -translate-y-1/2 h-[18px] w-[18px] text-muted pointer-events-none"
-                fill="none"
-                viewBox="0 0 24 24"
-                stroke="currentColor"
-                strokeWidth={2}
-              >
-                <path strokeLinecap="round" strokeLinejoin="round" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
-              </svg>
+            <div data-employee-search="true" className="flex h-8 w-[180px] items-center gap-2 rounded-lg border border-[#EBEBEB] bg-white px-3 dark:border-border dark:bg-surface">
+              <EmployeeIcon name={EmployeeIconName.Search} className="h-4 w-4 shrink-0 text-[#868686] dark:text-secondary" />
               <input
                 type="text"
-                placeholder="搜索数字员工"
+                aria-label={i18nService.t('searchDigitalEmployee')}
+                placeholder={i18nService.t('searchDigitalEmployee')}
                 value={searchKeyword}
-                onChange={(e) => setSearchKeyword(e.target.value)}
-                onKeyDown={(e) => {
-                  // 回车立即重新查询：绕过 300ms 防抖，清空关键词时则恢复当前分类默认列表
-                  if (e.key === 'Enter') {
+                onChange={(event) => setSearchKeyword(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') {
                     loadEmployeesBySearchRef.current(searchKeyword);
                   }
                 }}
-                className={`w-full h-9 pl-10 pr-10 text-sm bg-[rgba(5,19,62,0.06)] dark:bg-surface-raised text-foreground placeholder:text-muted rounded-[18px] border focus:outline-none focus:ring-0 transition-colors ${
-                  searchKeyword ? 'border-transparent' : 'border-transparent focus:border-primary'
-                }`}
+                className="min-w-0 flex-1 border-0 bg-transparent p-0 text-[13px] leading-[22px] text-black outline-none placeholder:text-muted focus:ring-0 dark:text-foreground"
               />
-              {/* 清空按钮 */}
               {searchKeyword && (
                 <button
                   type="button"
                   onClick={() => setSearchKeyword('')}
-                  className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 rounded-full bg-[#AAAAAA] flex items-center justify-center hover:bg-[#999999] transition-colors"
-                  aria-label="清空搜索"
+                  aria-label={i18nService.t('employeeSearchClear')}
+                  className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-secondary hover:text-foreground"
                 >
-                  <svg
-                    className="w-2.5 h-2.5 text-white"
-                    fill="none"
-                    viewBox="0 0 24 24"
-                    stroke="currentColor"
-                    strokeWidth={3}
-                  >
-                    <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
-                  </svg>
+                  <XMarkIcon className="h-3 w-3" aria-hidden="true" />
                 </button>
               )}
             </div>
           )}
+          {isEmployeeListTab(activeTab) && (
+            <Tooltip portal content={i18nService.t(updatableCount > 0 ? 'employeeUpdateAll' : 'employeeUpdatesCurrent')}>
+              <button
+                type="button"
+                data-employee-update-all="true"
+                onClick={() => setBatchUpdateConfirm({ show: true, count: updatableCount })}
+                disabled={updatableCount === 0}
+                aria-label={i18nService.t(updatableCount > 0 ? 'employeeUpdateAll' : 'employeeUpdatesCurrent')}
+                className="relative flex h-8 w-8 shrink-0 items-center justify-center gap-1 rounded-lg border border-[#EBEBEB] text-[#2B2B2B] transition-colors hover:bg-surface-raised disabled:cursor-not-allowed disabled:text-muted dark:border-border dark:text-foreground"
+              >
+                <EmployeeIcon name={updatableCount > 0 ? EmployeeIconName.Update : EmployeeIconName.Updated} className={`h-4 w-4 shrink-0 ${updatableCount === 0 ? 'text-[#B5B5B5]' : ''}`} />
+                {updatableCount > 0 && (
+                  <span className="absolute -right-1.5 -top-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-[#294AFB] px-1 text-[10px] leading-4 text-white">
+                    {updatableCount}
+                  </span>
+                )}
+              </button>
+            </Tooltip>
+          )}
+          <button
+            type="button"
+            data-employee-added-entry="true"
+            onClick={() => {
+              setActiveTab('myAgents');
+              setSearchKeyword('');
+            }}
+            aria-pressed={activeTab === 'myAgents'}
+            className={`relative z-[2] flex h-8 w-[106px] shrink-0 items-center justify-center gap-1 rounded-lg border border-[#EBEBEB] px-3 text-[13px] leading-[22px] text-[#2B2B2B] transition-colors hover:bg-surface-raised dark:border-border dark:text-foreground ${activeTab === 'myAgents' ? 'bg-[#F2F2F2] dark:bg-surface-raised' : 'bg-white dark:bg-surface'}`}
+          >
+            <EmployeeIcon name={EmployeeIconName.Added} className="h-4 w-4 shrink-0" />
+            <span className="whitespace-nowrap">{i18nService.t('employeeAddedEntry')}</span>
+            <span className="min-w-3 shrink-0 rounded-full bg-[#F5F5F5] px-0.5 text-center text-[10px] leading-3 text-[#868686] dark:bg-surface-raised dark:text-secondary">{enabledAgents.length}</span>
+          </button>
+          <button
+            type="button"
+            data-employee-add="true"
+            onClick={() => setIsCreateOpen(true)}
+            className="flex h-8 w-[72px] shrink-0 items-center justify-center gap-1 rounded-lg bg-[#181818] px-3 text-[13px] leading-[22px] text-white transition-colors hover:bg-[#2B2B2B] dark:bg-foreground dark:text-background"
+          >
+            <EmployeeIcon name={EmployeeIconName.Add} className="h-4 w-4 shrink-0" />
+            <span className="whitespace-nowrap">{i18nService.t('add')}</span>
+          </button>
+          {isMac && <WindowTitleBar inline />}
         </div>
       </div>
 
@@ -1330,7 +1181,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
               {/* Category Tabs - 仅在无搜索关键词时展示；一旦进入搜索状态（无论有无结果）都隐藏 */}
               {!searchKeyword.trim() && (
                 isLoading && categories.length === 0 ? (
-                  <div className="relative px-4 shrink-0 flex items-center gap-2" style={{ height: 38 }}>
+                  <div className="flex h-11 shrink-0 items-center gap-2 px-5 pb-2 pt-1">
                     {[0, 1, 2, 3].map((i) => (
                       <div
                         key={i}
@@ -3050,36 +2901,14 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
   );
 };
 
-/* ── 员工市场卡片描述：1 行垂直居中，2 行顶部对齐 ── */
-const MarketCardDescription: React.FC<{ text: string }> = ({ text }) => {
-  const innerRef = useRef<HTMLDivElement>(null);
-  const [isMultiline, setIsMultiline] = useState(false);
-
-  useEffect(() => {
-    const el = innerRef.current;
-    if (!el) return;
-    // 行高固定 20px、上限截断两行：1 行 → clientHeight 20，2 行 → 40；>25 判定多行。
-    // 单行时垂直居中填满头部下方的剩余空间，两行时顶部对齐。
-    setIsMultiline(el.clientHeight > 25);
-  }, [text]);
-
-  return (
-    <div className={`flex min-h-0 flex-1 flex-col ${isMultiline ? 'justify-start' : 'justify-center'}`}>
-      <div
-        ref={innerRef}
-        className="text-[12px] leading-[20px] text-secondary overflow-hidden"
-        style={{
-          display: '-webkit-box',
-          WebkitLineClamp: 2,
-          WebkitBoxOrient: 'vertical',
-          maxHeight: '48px',
-        }}
-      >
-        {text}
-      </div>
-    </div>
-  );
-};
+const MarketCardDescription: React.FC<{ text: string }> = ({ text }) => (
+  <p
+    data-employee-card-description="true"
+    className="m-0 min-h-0 flex-1 overflow-hidden text-[12px] leading-[17px] text-[#585858] dark:text-secondary"
+  >
+    <span className="line-clamp-2">{text}</span>
+  </p>
+);
 
 /* ── Market Tab ─────────────────────────── */
 
@@ -3104,10 +2933,10 @@ const CategoryTabs = React.memo<{
   selectedCategoryId: number | null;
   onCategoryChange: (categoryId: number | null) => void;
 }>(({ categories, selectedCategoryId, onCategoryChange }) => {
-  const [underlineStyle, setUnderlineStyle] = useState<{ left: number; width: number }>({ left: 0, width: 0 });
+  const [canScrollCategoriesLeft, setCanScrollCategoriesLeft] = useState(false);
+  const [canScrollCategoriesRight, setCanScrollCategoriesRight] = useState(false);
   const [isDraggingCategories, setIsDraggingCategories] = useState(false);
   const categoryScrollRef = useRef<HTMLDivElement | null>(null);
-  const categoryRefs = useRef<{ [key: number]: HTMLButtonElement | null }>({});
   const categoryDragRef = useRef({
     isDragging: false,
     didDrag: false,
@@ -3153,58 +2982,49 @@ const CategoryTabs = React.memo<{
     onCategoryChange(categoryId);
   };
 
-  // 更新下划线位置
-  useLayoutEffect(() => {
-    // 同步计算下划线位置，避免 useEffect + rAF 造成数据挂载后再闪烁一次高亮
-    if (selectedCategoryId !== null && categoryRefs.current[selectedCategoryId]) {
-        const button = categoryRefs.current[selectedCategoryId];
-        if (button) {
-          const parent = button.parentElement;
-          if (parent) {
-            // 获取文字的实际宽度（不包�?padding�?
-            const textWidth = button.scrollWidth - parseFloat(getComputedStyle(button).paddingLeft) - parseFloat(getComputedStyle(button).paddingRight);
-            const paddingLeft = parseFloat(getComputedStyle(button).paddingLeft);
-            const scrollContainer = categoryScrollRef.current;
-            const buttonRect = button.getBoundingClientRect();
-            const containerRect = scrollContainer?.getBoundingClientRect();
+  const updateCategoryScrollButtons = useCallback(() => {
+    const container = categoryScrollRef.current;
+    if (!container) return;
+    setCanScrollCategoriesLeft(container.scrollLeft > 1);
+    setCanScrollCategoriesRight(container.scrollLeft + container.clientWidth < container.scrollWidth - 1);
+  }, []);
 
-            setUnderlineStyle({
-              left: containerRect
-                ? buttonRect.left - containerRect.left + (scrollContainer?.scrollLeft ?? 0) + paddingLeft
-                : button.offsetLeft + paddingLeft,
-              width: textWidth,
-            });
-          }
-        }
-      }
-  }, [selectedCategoryId, categories]);
+  useEffect(() => {
+    const container = categoryScrollRef.current;
+    if (!container) return;
+    const observer = new ResizeObserver(updateCategoryScrollButtons);
+    observer.observe(container);
+    updateCategoryScrollButtons();
+    return () => observer.disconnect();
+  }, [categories, updateCategoryScrollButtons]);
 
   if (categories.length === 0) {
     return null;
   }
 
   return (
-    <div className="relative px-4 shrink-0">
-      <div className="pointer-events-none absolute bottom-0 left-4 right-4 h-[1px] bg-border" />
+    <div data-employee-secondary-tabs="true" className="flex h-11 shrink-0 items-center gap-2 px-5 pb-2 pt-1">
+      {canScrollCategoriesLeft && (
+        <button
+          type="button"
+          onClick={() => categoryScrollRef.current?.scrollBy({ left: -180, behavior: 'smooth' })}
+          aria-label={i18nService.t('employeeCategoriesScrollLeft')}
+          className="flex h-8 w-5 shrink-0 items-center justify-center rounded-lg text-[#585858] hover:bg-surface-raised dark:text-secondary"
+        >
+          <ChevronLeftIcon className="h-3 w-3" aria-hidden="true" />
+        </button>
+      )}
       <div
         ref={categoryScrollRef}
-        className={`relative flex items-center gap-1 overflow-x-auto category-scroll select-none ${
+        onScroll={updateCategoryScrollButtons}
+        className={`scrollbar-hidden flex h-8 min-w-0 flex-1 items-center gap-2 overflow-x-auto select-none ${
           isDraggingCategories ? 'cursor-grabbing' : 'cursor-grab'
         }`}
         onMouseDown={handleCategoryMouseDown}
         onMouseLeave={stopCategoryDrag}
         onMouseMove={handleCategoryMouseMove}
         onMouseUp={stopCategoryDrag}
-        style={{
-          scrollbarWidth: 'none',
-          msOverflowStyle: 'none',
-        }}
       >
-        <style>{`
-          .category-scroll::-webkit-scrollbar {
-            display: none;
-          }
-        `}</style>
         {categories.map((category) => {
           const displayName = formatSecondaryCategoryName(category.categoryName);
           return (
@@ -3214,17 +3034,14 @@ const CategoryTabs = React.memo<{
               enabled={displayName !== category.categoryName}
             >
               <button
-                ref={(el) => (categoryRefs.current[category.id] = el)}
                 type="button"
                 onClick={(event) => handleCategoryClick(event, category.id)}
-                className={`relative px-3 pb-2 pt-1 text-[14px] leading-6 whitespace-nowrap transition-colors shrink-0 ${
+                aria-pressed={selectedCategoryId === category.id}
+                className={`flex h-8 shrink-0 items-center whitespace-nowrap rounded-lg px-3 py-1 text-[13px] leading-6 transition-colors ${
                   selectedCategoryId === category.id
-                    ? 'text-foreground dark:text-white'
-                    : 'text-secondary hover:text-primary-hover'
+                    ? 'bg-[#F2F2F2] font-medium text-black dark:bg-surface-raised dark:text-foreground'
+                    : 'font-normal text-[#585858] hover:bg-surface-raised dark:text-secondary'
                 }`}
-                style={{
-                  fontWeight: selectedCategoryId === category.id ? 600 : 400
-                }}
               >
                 {displayName}
               </button>
@@ -3232,20 +3049,21 @@ const CategoryTabs = React.memo<{
           );
         })}
 
-        {/* 蓝色下划�?*/}
-        <div
-          className="absolute bottom-0 h-[2px] bg-[var(--lobster-tab-indicator)] transition-all duration-200 ease-out z-10"
-          style={{
-            left: `${underlineStyle.left}px`,
-            width: `${underlineStyle.width}px`,
-          }}
-        />
       </div>
+      {canScrollCategoriesRight && (
+        <button
+          type="button"
+          onClick={() => categoryScrollRef.current?.scrollBy({ left: 180, behavior: 'smooth' })}
+          aria-label={i18nService.t('employeeCategoriesScrollRight')}
+          className="flex h-8 w-5 shrink-0 items-center justify-center rounded-lg text-[#585858] hover:bg-surface-raised dark:text-secondary"
+        >
+          <ChevronRightIcon className="h-3 w-3" aria-hidden="true" />
+        </button>
+      )}
     </div>
   );
 }, (prevProps, nextProps) => {
   // 自定义比较：只有真正需要变化时才重新渲�?
-  // 1. selectedCategoryId 变化时需要重渲染（更新选中状态和下划线）
   if (prevProps.selectedCategoryId !== nextProps.selectedCategoryId) {
     return false; // props 不相等，需要重渲染
   }
@@ -3488,25 +3306,21 @@ const MarketTab: React.FC<MarketTabProps> = ({
 
   if (isLoading) {
     return (
-      <div className="flex-1 overflow-y-auto px-5 pt-4 pb-4">
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+      <div data-employee-list-loading="true" className="flex-1 overflow-y-auto px-5 pt-2 pb-5">
+        <div className={MARKET_CARD_GRID_CLASS_NAME}>
           {Array.from({ length: 9 }).map((_, i) => (
             <div
               key={i}
-              className="h-[122px] rounded-2xl overflow-hidden bg-surface border border-border"
+              className="flex h-32 min-w-0 flex-col gap-3 rounded-xl border-[0.5px] border-[#DEDEDE] bg-white p-5 dark:border-border dark:bg-surface"
             >
-              <div className="flex flex-col p-4 gap-2 h-full">
-                <div className="flex items-start justify-between gap-3">
-                  <div className="flex items-center gap-3 min-w-0">
-                    <div className="w-10 h-10 rounded-full bg-surface-raised animate-pulse flex-shrink-0" />
-                    <div className="h-[20px] w-2/3 rounded bg-surface-raised animate-pulse" />
-                  </div>
-                  <div className="w-[62px] h-[30px] rounded-[8px] bg-surface-raised animate-pulse flex-shrink-0" />
-                </div>
-                <div className="flex flex-1 flex-col">
-                  <div className="h-[20px] w-full rounded bg-surface-raised animate-pulse" />
-                  <div className="h-[20px] w-4/5 rounded bg-surface-raised animate-pulse" />
-                </div>
+              <div className="flex h-10 shrink-0 items-start gap-3">
+                <div className="h-10 w-10 shrink-0 animate-pulse rounded-xl bg-surface-raised" />
+                <div className="h-4 min-w-0 flex-1 self-center animate-pulse rounded bg-surface-raised" />
+                <div className="h-6 w-6 shrink-0 animate-pulse rounded-md bg-surface-raised" />
+              </div>
+              <div className="flex min-h-0 flex-1 flex-col gap-2">
+                <div className="h-3 w-full animate-pulse rounded bg-surface-raised" />
+                <div className="h-3 w-4/5 animate-pulse rounded bg-surface-raised" />
               </div>
             </div>
           ))}
@@ -3544,7 +3358,7 @@ const MarketTab: React.FC<MarketTabProps> = ({
   return (
     <div className="flex flex-col h-full">
       {/* Employee Cards Grid */}
-      <div className="flex-1 overflow-y-auto px-5 pt-4 pb-4">
+      <div data-employee-list="true" className="flex-1 overflow-y-auto px-5 pt-2 pb-5">
         {employees.length === 0 ? (
           <div className="flex items-center justify-center h-full text-secondary">
             当前分类暂无可用员工
@@ -3552,7 +3366,7 @@ const MarketTab: React.FC<MarketTabProps> = ({
         ) : (
           <div
             key={`category-${selectedCategoryId}`}
-            className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 animate-fadeIn"
+            className={MARKET_CARD_GRID_CLASS_NAME}
             style={{
               animation: 'fadeIn 0.2s ease-in-out'
             }}
@@ -3577,122 +3391,85 @@ const MarketTab: React.FC<MarketTabProps> = ({
               return (
                 <div
                   key={employee.id}
-                  className="group relative w-full h-[122px] rounded-2xl shadow-subtle hover:border-primary/50 hover:shadow-card transition-all cursor-pointer overflow-hidden bg-surface border border-border"
+                  data-employee-card="true"
+                  className="group relative flex h-32 w-full min-w-0 grow cursor-pointer flex-col gap-3 rounded-xl border-[0.5px] border-[#DEDEDE] bg-white p-5 transition-shadow hover:shadow-[0_4px_12px_rgba(0,0,0,0.06)] dark:border-border dark:bg-surface"
                   onClick={() => setSelectedEmployee(displayData)}
                 >
-                  <div className="flex flex-col p-4 gap-2 h-full">
-                    {/* Header: Avatar + Add/Update Button */}
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="flex items-center gap-3 min-w-0">
-                      <AgentAvatar
+                  <div className="flex h-10 shrink-0 items-start gap-3">
+                    <div data-employee-card-avatar="true" className="h-10 w-10 shrink-0 overflow-hidden rounded-xl bg-surface-raised">
+                      <img
                         src={displayData.avatar || `${import.meta.env.BASE_URL}default.webp`}
                         alt={displayData.name}
-                        size={40}
-                        onError={(e) => {
-                          // 图片加载失败时，使用默认头像
-                          e.currentTarget.src = `${import.meta.env.BASE_URL}default.webp`;
+                        className="h-full w-full object-cover"
+                        onError={(event) => {
+                          const fallback = new URL(`${import.meta.env.BASE_URL}default.webp`, window.location.href).href;
+                          if (event.currentTarget.src !== fallback) event.currentTarget.src = fallback;
                         }}
                       />
-
-                      {/* Employee Name - 与头像同一行展示，最多两行超出才省略号，行高 20px */}
-                      <h3 className="text-sm font-medium text-foreground min-w-0 leading-[20px] line-clamp-2">
-                        {displayData.name}
-                      </h3>
-                      </div>
-
-                      {/* Add/Update Button */}
-                      {isUpdatable && isAdded ? (
-                        <div className="flex items-center" style={{ gap: '4px' }}>
-                          {/* 更新按钮 - 带红�?*/}
+                    </div>
+                    <h3 className="m-0 min-w-0 flex-1 self-center text-[14px] font-semibold leading-5 text-black line-clamp-2 dark:text-foreground">
+                      {displayData.name}
+                    </h3>
+                    <div className="ml-auto flex shrink-0 items-start gap-1">
+                      {isUpdatable && isAdded && (
+                        <Tooltip portal content={i18nService.t('employeeCardUpdate')} position={TooltipPosition.Top} delay={150}>
                           <button
                             type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
+                            aria-label={i18nService.t('employeeCardUpdate')}
+                            onClick={(event) => {
+                              event.stopPropagation();
                               onShowUpdateConfirm({ show: true, employeeId: employee.id, employeeName: employee.name });
                             }}
-                            className="flex items-center justify-center text-primary font-medium transition-all"
-                            style={{
-                              width: '56px',
-                              height: '32px',
-                              borderRadius: '18px',
-                              fontSize: '14px',
-                              lineHeight: '22px',
-                              backgroundColor: 'transparent'
-                            }}
-                            onMouseEnter={(e) => {
-                              e.currentTarget.style.backgroundColor = 'rgba(41,74,251,0.1)';
-                            }}
-                            onMouseLeave={(e) => {
-                              e.currentTarget.style.backgroundColor = 'transparent';
-                            }}
+                            className={MARKET_CARD_ACTION_CLASS_NAME}
                           >
-                            <span
-                                className="relative flex-1 min-w-0 truncate after:content-[''] after:absolute after:top-[2px] after:left-full after:ml-[2px] after:h-2 after:w-2 after:rounded-full after:bg-[#F00E0E] after:border after:border-white"
-                                style={{ fontSize: '14px', lineHeight: '22px', color: 'var(--lobster-primary)' }}
-                              >
-                              更新
-                              {/* 红点 - 向下移动贴着"�?字的"�?的撇那一�?*/}
-                              </span>
+                            <EmployeeIcon name={EmployeeIconName.Update} className="h-3.5 w-3.5 shrink-0" />
+                            <span className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-[#294AFB]" aria-hidden="true" />
                           </button>
-                          {/* 已添加按�?*/}
+                        </Tooltip>
+                      )}
+                      {isAdded ? (
+                        <Tooltip portal content={i18nService.t('employeeCardUse')} position={TooltipPosition.Top} delay={150}>
                           <button
                             type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              const agent = allAgents.find(a => a.presetId === `market-${employee.id}` && a.enabled);
-                              if (agent) {
-                                handleUseInstalledAgent(agent);
-                              }
+                            aria-label={i18nService.t('employeeCardUse')}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              const agent = allAgents.find(candidate => candidate.presetId === `market-${employee.id}` && candidate.enabled);
+                              if (agent) handleUseInstalledAgent(agent);
                             }}
-                            className="flex items-center justify-center shrink-0 bg-primary/[0.12] dark:bg-surface hover:bg-primary dark:hover:bg-primary text-primary hover:text-white dark:border dark:border-primary font-medium leading-[22px] transition-all rounded-[8px] px-[8px] h-[26px]"
-                            style={{ gap: '2px' }}
+                            className={MARKET_CARD_ACTION_CLASS_NAME}
                           >
-                            <span style={{ fontSize: '12px', lineHeight: '22px' }}>使用</span>
+                            <EmployeeIcon name={EmployeeIconName.Use} className="h-3.5 w-3.5 shrink-0" />
                           </button>
-                        </div>
-                      ) : isAdded ? (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            const agent = allAgents.find(a => a.presetId === `market-${employee.id}` && a.enabled);
-                            if (agent) {
-                              handleUseInstalledAgent(agent);
-                            }
-                          }}
-                          className="flex items-center justify-center shrink-0 bg-primary/[0.12] dark:bg-surface hover:bg-primary dark:hover:bg-primary text-primary hover:text-white dark:border dark:border-primary font-medium leading-[22px] transition-all rounded-[8px] px-[8px] h-[26px]"
-                          style={{ gap: '2px' }}
-                        >
-                          <span style={{ fontSize: '12px', lineHeight: '22px' }}>使用</span>
-                        </button>
+                        </Tooltip>
                       ) : isHiring ? (
                         <button
                           type="button"
                           disabled
-                          className="flex items-center justify-center gap-1 text-muted text-[12px] font-normal leading-[22px]"
+                          aria-busy="true"
+                          aria-label={i18nService.t('employeeCardAdding')}
+                          className={MARKET_CARD_ACTION_CLASS_NAME}
                         >
-                          创建中...
+                          <span className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-[#294AFB]/20 border-t-[#294AFB]" aria-hidden="true" />
                         </button>
                       ) : (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleHireEmployee(employee, employee.defaultModel);
-                          }}
-                          className="flex items-center justify-center shrink-0 bg-primary/[0.12] dark:bg-surface hover:bg-primary dark:hover:bg-primary text-primary hover:text-white dark:border dark:border-primary font-medium leading-[22px] transition-all rounded-[8px] px-[8px] h-[26px]"
-                          style={{
-                            gap: '2px'
-                          }}
-                        >
-                          <span style={{ fontSize: '12px', lineHeight: '22px' }}>添加</span>
-                        </button>
+                        <Tooltip portal content={i18nService.t('employeeCardInstall')} position={TooltipPosition.Top} delay={150}>
+                          <button
+                            type="button"
+                            aria-label={i18nService.t('employeeCardInstall')}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              handleHireEmployee(employee, employee.defaultModel);
+                            }}
+                            className={MARKET_CARD_ACTION_CLASS_NAME}
+                          >
+                            <EmployeeIcon name={EmployeeIconName.Add} className="h-4 w-4 shrink-0" />
+                          </button>
+                        </Tooltip>
                       )}
                     </div>
-
-                    {/* Employee Description - 限制2�?*/}
-                    <MarketCardDescription text={displayData.description} />
                   </div>
+                  <MarketCardDescription text={displayData.description} />
                 </div>
               );
             })}

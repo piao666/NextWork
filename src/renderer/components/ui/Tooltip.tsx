@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 
 export const TooltipPosition = {
   Top: 'top',
@@ -13,6 +14,31 @@ export const TooltipAlign = {
 } as const;
 export type TooltipAlign = typeof TooltipAlign[keyof typeof TooltipAlign];
 
+export function getTooltipCoordinates(
+  anchor: Pick<DOMRect, 'left' | 'right' | 'top' | 'bottom' | 'width'>,
+  tooltip: Pick<DOMRect, 'width' | 'height'>,
+  viewport: { width: number; height: number },
+  position: TooltipPosition,
+  align: TooltipAlign,
+): { left: number; top: number } {
+  const gap = 8;
+  const left = align === TooltipAlign.Start
+    ? anchor.left
+    : align === TooltipAlign.End
+      ? anchor.right - tooltip.width
+      : anchor.left + (anchor.width - tooltip.width) / 2;
+  const above = anchor.top - tooltip.height - gap;
+  const below = anchor.bottom + gap;
+  const preferred = position === TooltipPosition.Top ? above : below;
+  const alternative = position === TooltipPosition.Top ? below : above;
+  const fits = (top: number) => top >= gap && top + tooltip.height <= viewport.height - gap;
+  const top = fits(preferred) ? preferred : fits(alternative) ? alternative : preferred;
+  return {
+    left: Math.max(gap, Math.min(left, viewport.width - tooltip.width - gap)),
+    top: Math.max(gap, Math.min(top, viewport.height - tooltip.height - gap)),
+  };
+}
+
 interface TooltipProps {
   content: React.ReactNode;
   children: React.ReactNode;
@@ -25,6 +51,7 @@ interface TooltipProps {
   maxWidth?: string;
   disabled?: boolean;
   multiline?: boolean;
+  portal?: boolean;
 }
 
 const Tooltip: React.FC<TooltipProps> = ({
@@ -38,8 +65,12 @@ const Tooltip: React.FC<TooltipProps> = ({
   maxWidth = '18rem',
   disabled = false,
   multiline = false,
+  portal = false,
 }) => {
   const [isVisible, setIsVisible] = useState(false);
+  const [coordinates, setCoordinates] = useState({ left: 0, top: 0 });
+  const anchorRef = useRef<HTMLDivElement>(null);
+  const tooltipRef = useRef<HTMLDivElement>(null);
   const timeoutRef = useRef<NodeJS.Timeout | null>(null);
 
   const positionClassName = position === TooltipPosition.Top
@@ -82,8 +113,49 @@ const Tooltip: React.FC<TooltipProps> = ({
     }
   }, []);
 
+  useLayoutEffect(() => {
+    if (!portal || !isVisible) return;
+    const updatePosition = () => {
+      if (!anchorRef.current || !tooltipRef.current) return;
+      setCoordinates(getTooltipCoordinates(
+        anchorRef.current.getBoundingClientRect(),
+        tooltipRef.current.getBoundingClientRect(),
+        { width: window.innerWidth, height: window.innerHeight },
+        position,
+        align,
+      ));
+    };
+    updatePosition();
+    const observer = new ResizeObserver(updatePosition);
+    if (anchorRef.current) observer.observe(anchorRef.current);
+    if (tooltipRef.current) observer.observe(tooltipRef.current);
+    window.addEventListener('resize', updatePosition);
+    window.addEventListener('scroll', hideTooltip, true);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', updatePosition);
+      window.removeEventListener('scroll', hideTooltip, true);
+    };
+  }, [portal, isVisible, position, align, content, hideTooltip]);
+
+  const tooltip = isVisible && content ? (
+    <div
+      ref={tooltipRef}
+      role="tooltip"
+      style={portal ? { maxWidth: `min(${maxWidth}, calc(100vw - 16px))`, ...coordinates } : { maxWidth }}
+      className={`${portal ? 'fixed z-[10000]' : 'absolute z-[100]'} pointer-events-none rounded-md border border-border
+        px-2 py-1 text-[11px] leading-4 shadow-lg
+        ${contentClassName || 'bg-surface-overlay text-foreground backdrop-blur-sm'}
+        ${multiline ? 'w-max whitespace-pre-wrap break-words text-left' : 'whitespace-nowrap'}
+        ${portal ? '' : `${positionClassName} ${alignClassName}`}`}
+    >
+      {content}
+    </div>
+  ) : null;
+
   return (
     <div
+      ref={anchorRef}
       className={`relative ${className}`}
       onMouseEnter={showTooltip}
       onMouseLeave={hideTooltip}
@@ -96,19 +168,7 @@ const Tooltip: React.FC<TooltipProps> = ({
       }}
     >
       {children}
-      {isVisible && content && (
-        <div
-          role="tooltip"
-          style={{ maxWidth }}
-          className={`absolute z-[100] pointer-events-none rounded-md border border-border
-            px-2 py-1 text-[11px] leading-4 shadow-lg
-            ${contentClassName || 'bg-surface-overlay text-foreground backdrop-blur-sm'}
-            ${multiline ? 'w-max whitespace-pre-wrap break-words text-left' : 'whitespace-nowrap'}
-            ${positionClassName} ${alignClassName}`}
-        >
-          {content}
-        </div>
-      )}
+      {tooltip && (portal ? createPortal(tooltip, document.body) : tooltip)}
     </div>
   );
 };
