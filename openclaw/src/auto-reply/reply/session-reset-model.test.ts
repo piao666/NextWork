@@ -18,6 +18,8 @@ const tempDirs = useAutoCleanupTempDirTracker(afterEach);
 vi.mock("../../agents/prepared-model-catalog.js", () => ({
   loadProviderScopedThinkingCatalog: vi.fn(async () => []),
   loadPreparedModelCatalog,
+  // 容错读在成功路径上与 exact 读等价；指向同一个 mock，原有的 toHaveBeenCalledWith 断言不变。
+  loadPreparedModelCatalogToleratingConfigReplacement: loadPreparedModelCatalog,
 }));
 
 import { applyResetModelOverride } from "./session-reset-model.js";

@@ -109,6 +109,11 @@ vi.mock("../../agents/prepared-model-catalog.js", () => ({
     const entries = await modelCatalogMocks.loadModelCatalog(...args);
     return { entries, routeVariants: entries };
   },
+  // commands-models 走的是 snapshot 形态的容错读，替身保持一致。
+  loadPreparedModelCatalogSnapshotToleratingConfigReplacement: async (...args: unknown[]) => {
+    const entries = await modelCatalogMocks.loadModelCatalog(...args);
+    return { entries, routeVariants: entries };
+  },
 }));
 
 vi.mock("../../agents/model-auth-label.js", () => ({

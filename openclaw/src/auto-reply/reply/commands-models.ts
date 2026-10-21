@@ -35,7 +35,7 @@ import {
 import { createModelVisibilityPolicy } from "../../agents/model-visibility-policy.js";
 import { openAIModelCatalogRoutePolicy } from "../../agents/openai-model-routes.js";
 import { listOpenAIAuthProfileProvidersForAgentRuntime } from "../../agents/openai-routing.js";
-import { loadPreparedModelCatalogSnapshot } from "../../agents/prepared-model-catalog.js";
+import { loadPreparedModelCatalogSnapshotToleratingConfigReplacement } from "../../agents/prepared-model-catalog.js";
 import { resolveDefaultAgentWorkspaceDir } from "../../agents/workspace.js";
 import { getChannelPlugin } from "../../channels/plugins/index.js";
 import type { SessionEntry } from "../../config/sessions.js";
@@ -181,7 +181,7 @@ export async function buildPreparedModelsProviderData(
     agentId,
     view: options.view ?? "default",
     loadCatalog: ({ readOnly }) =>
-      loadPreparedModelCatalogSnapshot({
+      loadPreparedModelCatalogSnapshotToleratingConfigReplacement({
         config: cfg,
         readOnly,
         ...(agentId ? { agentId, agentDir: resolveAgentDir(cfg, agentId) } : {}),

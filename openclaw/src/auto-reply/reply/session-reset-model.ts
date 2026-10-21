@@ -37,8 +37,10 @@ async function loadResetModelCatalog(params: {
   agentDir?: string;
   workspaceDir?: string;
 }): Promise<ModelCatalogEntry[]> {
-  const { loadPreparedModelCatalog } = await import("../../agents/prepared-model-catalog.js");
-  return loadPreparedModelCatalog({
+  const { loadPreparedModelCatalogToleratingConfigReplacement } = await import(
+    "../../agents/prepared-model-catalog.js"
+  );
+  return loadPreparedModelCatalogToleratingConfigReplacement({
     config: params.cfg,
     ...(params.agentId ? { agentId: params.agentId } : {}),
     ...(params.agentDir ? { agentDir: params.agentDir } : {}),

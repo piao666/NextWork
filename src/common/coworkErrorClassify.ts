@@ -821,6 +821,16 @@ const ERROR_RULES: Array<[RegExp, string]> = [
     /prepared model runtime plugin generation was superseded|PreparedModelRuntimeOwnerNotPublished|bundle-mcp runtime disposed/i,
     CoworkErrorI18nKey.RuntimeReloaded,
   ],
+  // 上一条的近亲，同一场「配置/世代切换」的另一个出口：配置热重载换代之后，长驻读方
+  // （渠道回复解析、cron 轮次、子智能体派发）手里还是 run 启动时捕获的 config，跟已发布
+  // owner 的 config 对不上，exact 读就抛这句（`openclaw/src/agents/prepared-model-catalog.errors.ts`）。
+  // 2026-10-21 钉钉机器人确诊：整条渠道哑掉且**不会自愈**，重启引擎才恢复。
+  // 引擎侧已在 `prepared-model-catalog.ts` 加 published 兜底；这条规则留给旧引擎与漏网出口，
+  // 让桌面端至少落成「运行时已重载」的译文而不是兜底瞎话。
+  [
+    /PreparedModelCatalogConfigReplaced|prepared model catalog owner config was replaced/i,
+    CoworkErrorI18nKey.RuntimeReloaded,
+  ],
   // 操作者把定时任务停用了，正在跑的那一轮被引擎中止（见
   // CoworkErrorI18nKey.CronRunDisabledByOperator）。2026-10-10 客户诊断包
   // b5cf3031 实机：界面点停用 → `cron.update`(enabled:false) → 引擎立刻中止在跑的

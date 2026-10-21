@@ -36,6 +36,13 @@ vi.mock("../agents/model-catalog.runtime.js", () => ({
   loadProviderScopedThinkingCatalog: async () => [],
   loadPreparedModelCatalog: (...args: unknown[]) =>
     replyRuntimeMockState.mocks.loadModelCatalog(...args),
+  // 容错读（配置热重载换代后的兜底）在成功路径上与 exact 读等价，替身指向同一个 mock。
+  loadPreparedModelCatalogToleratingConfigReplacement: (...args: unknown[]) =>
+    replyRuntimeMockState.mocks.loadModelCatalog(...args),
+  loadPreparedModelCatalogSnapshotToleratingConfigReplacement: async (...args: unknown[]) => {
+    const entries = await replyRuntimeMockState.mocks.loadModelCatalog(...args);
+    return { entries, routeVariants: entries };
+  },
 }));
 
 vi.mock("../agents/auth-profiles/session-override.js", () => ({

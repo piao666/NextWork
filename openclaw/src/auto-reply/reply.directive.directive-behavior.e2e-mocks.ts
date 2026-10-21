@@ -107,6 +107,12 @@ vi.mock("../agents/embedded-agent.runtime.js", () => ({
 vi.mock("../agents/prepared-model-catalog.js", () => ({
   loadProviderScopedThinkingCatalog: vi.fn(async () => []),
   loadPreparedModelCatalog: loadModelCatalogMock,
+  // 容错读（配置热重载换代后的兜底）在成功路径上与 exact 读等价，替身指向同一个 mock。
+  loadPreparedModelCatalogToleratingConfigReplacement: loadModelCatalogMock,
+  loadPreparedModelCatalogSnapshotToleratingConfigReplacement: async (...args: unknown[]) => {
+    const entries = await loadModelCatalogMock(...args);
+    return { entries, routeVariants: entries };
+  },
 }));
 
 vi.mock("../agents/thinking-runtime.js", async (importOriginal) => {

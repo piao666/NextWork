@@ -138,6 +138,49 @@ function patchDingtalkSessionIdHint(messageHandlerPath, label, log) {
   log(`Patched ${label}: injects the per-bot session id so different DingTalk bots answer different conversation ids`);
 }
 
+/**
+ * 引擎错误原文外泄修复（2026-10-21）。
+ *
+ * 症状：机器人对**每条**消息都回「抱歉，处理请求时出错: <引擎异常原文>」。客户机实测收到的
+ * 是带本机绝对路径的
+ * `prepared model catalog owner config was replaced during the read
+ *  (/Users/<user>/Library/Application Support/NextWorkTest/openclaw-8.1/state/agents/main/agent)`。
+ *
+ * 根因：最外层 catch 把 `err.message` 直接拼进用户可见文案。引擎侧异常文本会带上客户机的
+ * 绝对路径与内部标识 —— 既泄露环境信息，又对用户毫无意义。原始错误上一行 `log.error` 已经
+ * 记下，排障看网关日志即可。改成与 `reply-dispatcher.ts` 的 `unknown` 兜底一致的固定文案。
+ *
+ * 本补丁只管**不让它外泄**；**病因**（引擎读模型目录在配置热重载换代后必抛）另行在引擎侧
+ * 修，见 docs/2026-10-21-钉钉机器人配置热重载后必报错-根因诊断.md。
+ */
+function patchDingtalkLeakyErrorMessage(messageHandlerPath, label, log) {
+  if (!fs.existsSync(messageHandlerPath)) {
+    return;
+  }
+
+  let src = fs.readFileSync(messageHandlerPath, 'utf8');
+  const patchMarker = 'dingtalk_leaky_error_message_patch';
+  if (src.includes(patchMarker)) {
+    log(`${label} leaky error message patch already applied, skipping`);
+    return;
+  }
+
+  // 锚点在 src（4 空格缩进）与 dist（1 tab 缩进）中形态一致，缩进靠捕获组自适应。
+  const pattern = /([ \t]*)text: \{ content: `抱歉，处理请求时出错: \$\{err\.message\}` \}/;
+  const match = src.match(pattern);
+  if (!match) {
+    log(`${label}: leaky error message pattern not found, skipping`);
+    return;
+  }
+
+  src = src.replace(
+    pattern,
+    `${match[1]}text: { content: '⚠️ 抱歉，处理您的请求时出错，请稍后重试' /* ${patchMarker} */ }`
+  );
+  fs.writeFileSync(messageHandlerPath, src);
+  log(`Patched ${label}: the fallback reply no longer leaks the raw engine error (and its absolute paths)`);
+}
+
 function findDingtalkDistMessageHandlers(pluginDir) {
   const distDir = path.join(pluginDir, 'dist');
   if (!fs.existsSync(distDir)) {
@@ -360,6 +403,7 @@ function patchDingtalk({ runtimeExtensionsDir, log }) {
     patchMessageHandler(messageHandlerPath, log);
     patchDingtalkSenderLabel(messageHandlerPath, label, log);
     patchDingtalkSessionIdHint(messageHandlerPath, label, log);
+    patchDingtalkLeakyErrorMessage(messageHandlerPath, label, log);
   }
 
   patchDingtalkAgentWorkspaceResolver(

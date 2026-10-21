@@ -409,12 +409,14 @@ export async function loadProviderScopedThinkingCatalog(params: {
       staticEntries: manifestCatalog,
     });
   }
-  const scopedStatic = await loadPreparedModelCatalogSnapshot(scopedParams);
+  const scopedStatic = await loadPreparedModelCatalogSnapshotToleratingConfigReplacement(
+    scopedParams,
+  );
   if (entryResolved(scopedStatic.entries)) {
     return await augmentHarnessCatalog(scopedStatic);
   }
   return await augmentHarnessCatalog(
-    await loadPreparedModelCatalogSnapshot({
+    await loadPreparedModelCatalogSnapshotToleratingConfigReplacement({
       ...scopedParams,
       scopedLiveProviderDiscovery: true,
     }),
@@ -458,6 +460,40 @@ export async function loadPreparedModelCatalog(
   params: LoadPreparedModelCatalogParams = {},
 ): Promise<ModelCatalogEntry[]> {
   return (await loadPreparedModelCatalogSnapshot(params)).entries;
+}
+
+/**
+ * Read-path variants that survive a Gateway config hot reload.
+ *
+ * The exact readers above compare the caller's captured config against the published owner's. A
+ * config hot reload replaces that owner, while a run keeps the config it captured at start — so
+ * every later exact read throws `PreparedModelCatalogConfigReplacedError`, and keeps throwing with
+ * no self-healing until the Gateway restarts. On 2026-10-21 a 17:29 hot reload left a DingTalk bot
+ * mute for good: every inbound message died in the reply resolver with this error while the same
+ * Gateway answered desktop turns normally (desktop goes through embedded runs, channels through
+ * this resolver). See docs/2026-10-21-钉钉机器人配置热重载后必报错-根因诊断.md.
+ *
+ * Callers that want "the catalog in force right now" — channel reply resolvers, cron turns, model
+ * pickers — should use these. The exact readers keep their hard failure, which is what generation
+ * and write paths need and what `prepared-model-catalog.test.ts` pins.
+ */
+export async function loadPreparedModelCatalogSnapshotToleratingConfigReplacement(
+  params: LoadPreparedModelCatalogParams = {},
+): Promise<ModelCatalogSnapshot> {
+  try {
+    return await loadPreparedModelCatalogSnapshot(params);
+  } catch (error) {
+    if (!(error instanceof PreparedModelCatalogConfigReplacedError)) {
+      throw error;
+    }
+    return (await loadPublishedPreparedModelCatalogOwnerSnapshot(params)).modelCatalog;
+  }
+}
+
+export async function loadPreparedModelCatalogToleratingConfigReplacement(
+  params: LoadPreparedModelCatalogParams = {},
+): Promise<ModelCatalogEntry[]> {
+  return (await loadPreparedModelCatalogSnapshotToleratingConfigReplacement(params)).entries;
 }
 
 /** Reads the committed owner generation for long-lived runtime work. */

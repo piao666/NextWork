@@ -192,11 +192,15 @@ export async function createModelSelectionState(params: {
     defaultProvider,
     defaultModel,
   } = params;
+  // Tolerating variant: the caller's `cfg` is captured when the run starts, so a Gateway config
+  // hot reload leaves it permanently stale against the published owner — the exact read then
+  // fails every turn with `PreparedModelCatalogConfigReplacedError` (2026-10-21: DingTalk bot
+  // mute until Gateway restart, see docs/2026-10-21-钉钉机器人配置热重载后必报错-根因诊断.md).
   const loadRuntimeCatalogSnapshot = async (): Promise<ModelCatalogSnapshot> =>
     params.preparedModelCatalog ??
     (await (
       await loadPreparedModelCatalogRuntime()
-    ).loadPreparedModelCatalogSnapshot({
+    ).loadPreparedModelCatalogSnapshotToleratingConfigReplacement({
       config: cfg,
       ...(params.agentId ? { agentId: params.agentId } : {}),
     }));
