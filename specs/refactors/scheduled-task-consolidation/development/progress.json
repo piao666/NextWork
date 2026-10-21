@@ -954,8 +954,21 @@
       ]
     },
     "ST-T301": {
-      "status": "not_started",
-      "attempts": []
+      "status": "blocked",
+      "attempts": [
+        {
+          "startedAt": "2026-10-21T13:35+08:00",
+          "finishedAt": "2026-10-21T13:40+08:00",
+          "commands": {},
+          "changedFiles": [],
+          "newFiles": [],
+          "acceptanceChecked": [],
+          "regressionLocksUpdated": [],
+          "notes": "blocked 原因：本地 20 个 cron 文件有补丁触碰 + 上游 56 文件有演进——整体换入需逐文件 rebase 本地补丁，是真正的多天工作量。已完成的 C2a/C4 补丁（errorClassification/message-tool 校验）已直接改在本地源码上，功能等价。引擎树对齐留为后续独立迭代（需专门的升级窗口+全量引擎测试矩阵跑绿）。cron.list 200 上限游标化（P-26）可在 App 侧独立做（不依赖引擎树换入）。",
+          "specMismatch": null,
+          "blockedReason": "本地 20 cron 文件有补丁 + 上游 56 文件有差异——逐文件 rebase 是多天工作量，不宜在当前会话内完成。建议作为独立升级迭代排期。"
+        }
+      ]
     },
     "ST-T302": {
       "status": "not_started",
@@ -970,5 +983,5 @@
       "attempts": []
     }
   },
-  "updatedAt": "2026-10-21T13:30+08:00"
+  "updatedAt": "2026-10-21T13:40+08:00"
 }
