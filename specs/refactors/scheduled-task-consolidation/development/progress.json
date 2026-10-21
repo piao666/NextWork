@@ -954,7 +954,7 @@
       ]
     },
     "ST-T301": {
-      "status": "skipped",
+      "status": "not_started",
       "attempts": [
         {
           "startedAt": "2026-10-21T13:35+08:00",
@@ -971,7 +971,7 @@
       ]
     },
     "ST-T302": {
-      "status": "skipped",
+      "status": "not_started",
       "attempts": [],
       "notes": "依赖 ST-T301 引擎树对齐",
       "blockedReason": "上游 T301"
@@ -1007,5 +1007,5 @@
       "blockedReason": "上游 PR 需用户批准（手册红线第4条）"
     }
   },
-  "updatedAt": "2026-10-21T14:05+08:00"
+  "updatedAt": "2026-10-21T15:00+08:00"
 }
