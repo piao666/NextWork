@@ -1699,10 +1699,8 @@ export class CronJobService {
     if (this.pollingTimer) {
       clearTimeout(this.pollingTimer);
     }
-    const fast = this.runningJobIds.size > 0 || Date.now() < this.fastPollUntilMs;
-    const delay = fast
-      ? CronJobService.ACTIVE_POLL_INTERVAL_MS
-      : CronJobService.POLL_INTERVAL_MS;
+    // [C1b] 固定 30s + 0-5s 随机抖动——不再有快慢两档。
+    const delay = CronJobService.POLL_INTERVAL_MS + Math.floor(Math.random() * 5_000);
     this.pollingTimer = setTimeout(() => {
       void this.pollOnce().finally(() => this.scheduleNextPoll());
     }, delay);
