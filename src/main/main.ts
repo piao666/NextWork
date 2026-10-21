@@ -15020,6 +15020,31 @@ if (sessionAgentId !== 'main') {
     getCoworkSessionTitle: (sessionId: string) =>
       getCoworkStore().getSession(sessionId, 0)?.title ?? null,
     /**
+     * 定时任务改名后回写它名下那些 "[定时] xxx" 会话的标题 —— 判据与保护（只改
+     * 自动标题，不覆盖用户手动重命名过的）在 handlers 的
+     * syncScheduledTaskSessionTitles 里。
+     *
+     * `touchUpdatedAt: false`：改名不是一次活动，不该把这个会话顶到列表最前面
+     *（与 fork 换绑时给旧会话摘前缀同一口径，见上面 CoworkFork 那段）。
+     *
+     * 写完还要**自己推一次** `cowork:sessions:changed`：这条写入是主进程发起的，
+     * 而渲染侧刷新会话列表只有这一个入口（services/cowork.ts 的 onSessionsChanged
+     * → loadSessions），发出它的 openclawRuntimeAdapter.notifySessionsChanged 是私有的、
+     * 只由引擎事件驱动。不推的话左侧列表要等下一次任务真跑一轮才拉到新名字 ——
+     * 2026-10-21 用户实证：第一次改名看起来"成功"（任务刚跑过，顺带刷了），
+     * 第二次就一直挂着上一版名字（用户原话「只成功了一次？」）。
+     */
+    listScheduledTaskSessions: (taskId: string, agentId: string) =>
+      getCoworkStore().listScheduledTaskSessions(taskId, agentId),
+    updateCoworkSessionTitle: (sessionId: string, title: string) => {
+      getCoworkStore().updateSession(sessionId, { title }, { touchUpdatedAt: false });
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) {
+          win.webContents.send(CoworkIpcChannel.SessionsChanged, { sessionIds: [sessionId] });
+        }
+      }
+    },
+    /**
      * 手动运行前的模型兜底：与“失败后自动兜底”共用同一套决议
      * （applyCronModelFallback）。目录不在这里刷 —— 渲染层的 runManually 已经先
      * 调过 refreshServerModels，那一步落到 main 的就是同一份目录缓存。

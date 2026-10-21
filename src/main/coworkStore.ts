@@ -1278,19 +1278,32 @@ this.writeSessionProjections([id], () => {
    * 任务改走 IM 播报后要回收本地会话，必须按这个口径删干净。
    */
   listSessionIdsByScheduledTaskId(scheduledTaskId: string, agentId: string): string[] {
+    return this.listScheduledTaskSessions(scheduledTaskId, agentId).map((session) => session.id);
+  }
+
+  /**
+   * 与 listSessionIdsByScheduledTaskId 同口径（同一批会话），但连标题一起取。
+   *
+   * 为什么要标题：任务改名后要回写这些会话的标题，而**只有自动生成的那几条**该改
+   * ——判据是标题里的 `[定时] ` 前缀（用户手动重命名过的没有前缀）。分两趟查会把
+   * 同一批行读两遍。
+   */
+  listScheduledTaskSessions(
+    scheduledTaskId: string,
+    agentId: string,
+  ): Array<{ id: string; title: string }> {
     const normalizedTaskId = scheduledTaskId.trim();
     const normalizedAgentId = agentId.trim() || AgentId.Main;
     if (!normalizedTaskId) return [];
 
-    const rows = this.getAll<{ id: string }>(
-      `SELECT id
+    return this.getAll<{ id: string; title: string }>(
+      `SELECT id, title
        FROM cowork_sessions
        WHERE scheduled_task_id = ?
          AND parent_session_id IS NULL
          AND COALESCE(NULLIF(TRIM(agent_id), ''), ?) = ?`,
       [normalizedTaskId, AgentId.Main, normalizedAgentId],
     );
-    return rows.map((row) => row.id);
   }
 
   /**

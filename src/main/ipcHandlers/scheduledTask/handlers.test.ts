@@ -20,6 +20,7 @@ import {
   WakeMode,
 } from '../../../scheduledTask/constants';
 import type { CronJobService } from '../../../scheduledTask/cronJobService';
+import { t } from '../../i18n';
 import { OpenClawEnginePhase } from '../../../shared/openclawEngine/constants';
 import {
   downgradeJobsWithMissingDeliveryChannels,
@@ -27,6 +28,9 @@ import {
   registerScheduledTaskHandlers,
   type ScheduledTaskHandlerDeps,
 } from './handlers';
+
+/** 定时任务会话标题的前缀（`[定时] `），与 ChannelSessionSync 建壳时用的是同一个 key。 */
+const cronPrefix = t('cronSessionPrefix');
 
 function makeDeps(
   enginePhase: OpenClawEnginePhase = OpenClawEnginePhase.Running,
@@ -797,6 +801,73 @@ describe('registerScheduledTaskHandlers', () => {
       mode: DeliveryMode.Announce,
       channel: 'openclaw-weixin',
       to: 'wxid_zhangsan@im.wechat',
+    });
+  });
+
+  /**
+   * 任务改名要跟着走到它名下那条会话的标题上（2026-10-21 用户实证：详情页把
+   * 「测试1」改成「测试2」，左侧列表还挂着「测试1」——列表渲染的是
+   * `cowork_sessions.title`，而那个标题只在首跑建壳时从 job name 抄过一次）。
+   */
+  describe('renaming a task', () => {
+    const makeRenameDeps = (sessions: Array<{ id: string; title: string }>) => {
+      const { cronJobService, deps } = makeDeps();
+      const updateCoworkSessionTitle = vi.fn();
+      return {
+        cronJobService,
+        updateCoworkSessionTitle,
+        deps: {
+          ...deps,
+          listScheduledTaskSessions: vi.fn(() => sessions),
+          updateCoworkSessionTitle,
+        } as ScheduledTaskHandlerDeps,
+      };
+    };
+
+    test('rewrites the auto-generated "[定时] xxx" session title', async () => {
+      const { cronJobService, deps, updateCoworkSessionTitle } = makeRenameDeps([
+        { id: 'session-1', title: `[${cronPrefix}] 测试1` },
+      ]);
+      cronJobService.updateJob.mockResolvedValueOnce({ id: 'job-1', name: '测试2' });
+      registerScheduledTaskHandlers(deps);
+
+      const result = await registeredHandlers.get(ScheduledTaskIpc.Update)?.(
+        undefined,
+        'job-1',
+        { name: '测试2' },
+      );
+
+      expect(result).toMatchObject({ success: true });
+      expect(updateCoworkSessionTitle).toHaveBeenCalledWith('session-1', `[${cronPrefix}] 测试2`);
+    });
+
+    test('leaves a session the user renamed by hand alone', async () => {
+      const { cronJobService, deps, updateCoworkSessionTitle } = makeRenameDeps([
+        { id: 'session-1', title: '我自己起的名字' },
+      ]);
+      cronJobService.updateJob.mockResolvedValueOnce({ id: 'job-1', name: '测试2' });
+      registerScheduledTaskHandlers(deps);
+
+      await registeredHandlers.get(ScheduledTaskIpc.Update)?.(undefined, 'job-1', {
+        name: '测试2',
+      });
+
+      expect(updateCoworkSessionTitle).not.toHaveBeenCalled();
+    });
+
+    test('does not rewrite when the title already matches the new name', async () => {
+      const { cronJobService, deps, updateCoworkSessionTitle } = makeRenameDeps([
+        { id: 'session-1', title: `[${cronPrefix}] 测试2` },
+      ]);
+      // delivery 之类的字段改动也走同一个 handler，name 没变时不该产生一次会话投影通知。
+      cronJobService.updateJob.mockResolvedValueOnce({ id: 'job-1', name: '测试2' });
+      registerScheduledTaskHandlers(deps);
+
+      await registeredHandlers.get(ScheduledTaskIpc.Update)?.(undefined, 'job-1', {
+        delivery: { mode: DeliveryMode.None },
+      });
+
+      expect(updateCoworkSessionTitle).not.toHaveBeenCalled();
     });
   });
 });

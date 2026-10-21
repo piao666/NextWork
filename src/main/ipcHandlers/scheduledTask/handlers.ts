@@ -12,6 +12,7 @@ import {
   peekRecentOpenClawTokenProxyQuotaError,
 } from '../../libs/openclawTokenProxy';
 import { peekQuotaExhaustionEvidence } from '../../libs/quotaExhaustionEvidence';
+import { t } from '../../i18n';
 import {
   DeliveryMode as STDeliveryMode,
   IpcChannel as ScheduledTaskIpc,
@@ -27,6 +28,7 @@ import type {
   ScheduledTaskPayload,
 } from '../../../scheduledTask/types';
 import { AgentId } from '../../../shared/agent/constants';
+import { hasLegacyScheduledTaskTitle } from '../../../shared/cowork/scheduledTaskSessionTitle';
 import { OpenClawEnginePhase } from '../../../shared/openclawEngine/constants';
 import {
   imConversationDisplayName,
@@ -330,6 +332,16 @@ export interface ScheduledTaskHandlerDeps {
    * 2026-09-24 用户要求：模型报错也要走其他模型兜底，不是让用户自己改。
    */
   ensureCronTaskModelRunnable?: (jobId: string) => Promise<{ switchedTo: string | null }>;
+  /**
+   * 该定时任务名下**仍然绑着**它的本地会话（id + 当前标题），改名后要回写标题。
+   * 可选：轻量测试替身不实现就跳过同步（见 syncScheduledTaskSessionTitles）。
+   */
+  listScheduledTaskSessions?: (
+    taskId: string,
+    agentId: string,
+  ) => Array<{ id: string; title: string }>;
+  /** 写回会话标题。实现在 main，走 CoworkStore.updateSession（会通知渲染层刷侧边栏）。 */
+  updateCoworkSessionTitle?: (sessionId: string, title: string) => void;
 }
 
 /** Structural view of the OpenClaw gateway client needed for session lookups. */
@@ -842,6 +854,38 @@ async function ensureScheduledTaskGatewayClient(
   return Boolean(adapter.getGatewayClient());
 }
 
+/**
+ * 任务改名后，把它名下那条会话的标题从 `[定时] 旧名` 改成 `[定时] 新名`。
+ *
+ * 会话标题是 ChannelSessionSync 第一次为这个任务建壳时**从 job name 抄下来写死一次**的
+ *（openclawChannelSessionSync 里那句 "a title is written exactly once"），任务侧改名
+ * 从不回写 —— 2026-10-21 用户实证：详情页把「测试1」改成「测试2」，左侧列表还挂着
+ * 「测试1」。左侧渲染的是 `cowork_sessions.title`（AgentTaskRow 取 task.title），不是
+ * job name，所以只改引擎侧的 job 永远追不上。
+ *
+ * 只改**自动生成**的标题，判据就是那个 `[定时] `/`[cron] ` 前缀：用户在侧边栏手动
+ * 重命名过的会话没有前缀（cowork:session:rename 写的是用户输入的原样标题），那是一个
+ * 明确的人工选择，不能被任务改名覆盖掉。
+ *
+ * 重名不写、非自动标题不写 —— 两者都会白白触发一次会话投影通知，让渲染层刷一遍列表。
+ */
+const syncScheduledTaskSessionTitles = (
+  task: ScheduledTask,
+  deps: Pick<ScheduledTaskHandlerDeps, 'listScheduledTaskSessions' | 'updateCoworkSessionTitle'>,
+): void => {
+  const taskName = task.name?.trim();
+  const { listScheduledTaskSessions, updateCoworkSessionTitle } = deps;
+  if (!taskName || !listScheduledTaskSessions || !updateCoworkSessionTitle) return;
+
+  const nextTitle = `[${t('cronSessionPrefix')}] ${taskName}`;
+  // agentId 为空 = main（与 createSession / listSessionIdsByScheduledTaskId 的口径一致）。
+  for (const session of listScheduledTaskSessions(task.id, task.agentId?.trim() || AgentId.Main)) {
+    if (session.title === nextTitle) continue;
+    if (!hasLegacyScheduledTaskTitle(session.title)) continue;
+    updateCoworkSessionTitle(session.id, nextTitle);
+  }
+};
+
 export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): void {
   const { getCronJobService, getIMGatewayManager, getOpenClawRuntimeAdapter, getCoworkSessionTitle, ensureCronTaskModelRunnable } = deps;
 
@@ -908,6 +952,10 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
       });
 
       const task = await getCronJobService().updateJob(id, normalizedInput);
+      // 改名要跟着走到它名下那条会话的标题上。改别的字段（delivery / schedule 等）
+      // 也走这个 handler，那种情况下面的「标题已经等于新名」会直接跳过。
+      // 判据与保护见 syncScheduledTaskSessionTitles。
+      syncScheduledTaskSessionTitles(task, deps);
       return { success: true, task };
     } catch (error) {
       return {
