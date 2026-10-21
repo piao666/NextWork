@@ -192,6 +192,35 @@ export function readToolSearchId(args: unknown): string {
   return value.trim();
 }
 
+/**
+ * Normalize a target-tool input that some models wrap under `parameters`.
+ *
+ * Observed 2026-10-21 with qwen models calling the `tool_call` dispatcher: the
+ * payload arrived as `{ id, parameters: "<json text>" }` — neither the `args`
+ * wrapper key nor an object. `parameters` fell through to the flattened-argument
+ * path, so the target tool received `{ parameters: "…" }` instead of its real
+ * input, the upstream rejected the empty call, and the model retried until the
+ * runaway-tool-loop guard killed the turn.
+ *
+ * Only a JSON object string or a plain object qualifies, so a tool that
+ * legitimately takes a string `parameters` argument is left untouched.
+ */
+function readWrappedToolInput(value: unknown): Record<string, unknown> | undefined {
+  if (typeof value === "string") {
+    const text = value.trim();
+    if (!text.startsWith("{")) {
+      return undefined;
+    }
+    try {
+      const parsed: unknown = JSON.parse(text);
+      return isRecord(parsed) ? parsed : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return isRecord(value) ? value : undefined;
+}
+
 export function readToolSearchCallArgs(
   args: unknown,
   catalog?: ToolSearchCatalogSession,
@@ -202,7 +231,8 @@ export function readToolSearchCallArgs(
       .filter(([key]) => key.startsWith("args.") && key.length > 5)
       .map(([key, value]) => [key.slice(5), value]),
   );
-  const nestedInput = params.args ?? params.input;
+  // `parameters` is a model-specific wrapper key, not a real target-tool argument.
+  const nestedInput = params.args ?? params.input ?? readWrappedToolInput(params.parameters);
   if (nestedInput != null) {
     return {
       id: readToolSearchId(params),
@@ -253,7 +283,8 @@ export function prepareToolSearchDispatcherArguments(args: unknown): unknown {
   if (!isRecord(args) || TOOL_SEARCH_SELECTOR_KEYS.some((key) => Object.hasOwn(args, key))) {
     return args;
   }
-  const nestedInput = args.args ?? args.input;
+  // Same model-specific `parameters` wrapper as in readToolSearchCallArgs.
+  const nestedInput = args.args ?? args.input ?? readWrappedToolInput(args.parameters);
   if (!isRecord(nestedInput)) {
     return args;
   }
@@ -261,7 +292,14 @@ export function prepareToolSearchDispatcherArguments(args: unknown): unknown {
   if (selectorValue === undefined) {
     return args;
   }
-  const { args: _wrappedArgs, input: _wrappedInput, ...outerRest } = args;
+  // Drop every wrapper key that was considered, so a normalized `parameters`
+  // wrapper cannot survive into the target input as a stray argument.
+  const {
+    args: _wrappedArgs,
+    input: _wrappedInput,
+    parameters: _wrappedParameters,
+    ...outerRest
+  } = args;
   return { ...outerRest, ...nestedInput, id: selectorValue };
 }
 

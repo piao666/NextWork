@@ -14353,6 +14353,12 @@ this.logAssistantModelLabel(
    * its own — 2026-09-14 weather case) shows up as an unbroken streak of failed
    * results, not as a large call count. Because any success clears the streak,
    * a long task that keeps making progress is never cut off here.
+   *
+   * 2026-10-21: the same streak also comes from a malformed call the model keeps
+   * repeating — a wrapped `parameters` payload reached the media tool as an empty
+   * input, upstream answered 400 twelve times. That kind never recovers on retry,
+   * so the user-facing copy must not blame the external service: all this guard
+   * actually did was stop the loop.
    */
   private stopTurnOnConsecutiveToolErrors(sessionId: string, turn: ActiveTurn): void {
     const cap = resolveMaxConsecutiveToolErrors();
@@ -14361,7 +14367,7 @@ this.logAssistantModelLabel(
     );
     const runawayMessage = this.store.addMessage(sessionId, {
       type: 'assistant',
-      content: `已自动停止：连续 ${turn.consecutiveToolErrorCount} 次工具调用失败，疑似外部服务不可用导致的循环重试。请稍后再试，或换一种问法。`,
+      content: `已自动停止：连续 ${turn.consecutiveToolErrorCount} 次工具调用失败，为避免无限重试已中止本轮。请稍后重试，或换一种问法。`,
     });
     this.emit('message', sessionId, runawayMessage);
     this.stopSession(sessionId);

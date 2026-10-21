@@ -149,6 +149,24 @@ describe("Tool Search flattened call arguments", () => {
       arguments: { id: "inspect_resource", toolId: "inspect_resource", name: "inspect_resource" },
       expected: {},
     },
+    // 2026-10-21: qwen models wrapped the target input under a JSON-string
+    // `parameters` key; it leaked through as a real argument and the target tool
+    // got an empty input.
+    {
+      label: "target input nested under a JSON-string parameters key",
+      arguments: { id: "inspect_resource", parameters: JSON.stringify({ command: "wrapped" }) },
+      expected: { command: "wrapped" },
+    },
+    {
+      label: "target input nested under an object parameters key",
+      arguments: { id: "inspect_resource", parameters: { command: "wrapped" } },
+      expected: { command: "wrapped" },
+    },
+    {
+      label: "a plain string parameters argument is left alone",
+      arguments: { id: "inspect_resource", parameters: "not json" },
+      expected: { parameters: "not json" },
+    },
   ])("preserves target arguments for $label", ({ arguments: args, expected }) => {
     const { catalogRef } = createRuntime([fakeTool("inspect_resource")]);
 
@@ -288,6 +306,11 @@ describe("Tool Search dispatcher argument preparation", () => {
       label: "sibling keys alongside the wrapper are preserved",
       input: { extra: "keep", args: { id: "example_tool" } },
       expected: { extra: "keep", id: "example_tool" },
+    },
+    {
+      label: "parameters-wrapped selector and args",
+      input: { parameters: { id: "example_tool", args: { path: "/x" } } },
+      expected: { id: "example_tool", args: { path: "/x" } },
     },
   ])("hoists a double-wrapped $label to the top level", ({ input, expected }) => {
     expect(prepareToolSearchDispatcherArguments(input)).toEqual(expected);
