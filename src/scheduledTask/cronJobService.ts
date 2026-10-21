@@ -864,25 +864,14 @@ export function mapGatewayJob(job: GatewayJob): ScheduledTask {
 
 export function mapGatewayRun(
   entry: GatewayRunLogEntry,
-  delivery?: DeliveryModeType | GatewayDelivery,
+  _delivery?: DeliveryModeType | GatewayDelivery,
 ): ScheduledTaskRun {
   let status =
     entry.action && entry.action !== 'finished'
       ? TaskStatus.Running
       : (mapGatewayResultStatus(entry.status) ?? TaskStatus.Error);
 
-  // Same downgrade rule as mapGatewayTaskState: jobs without an explicit
-  // delivery target (mode=none, or announce defaulting to "channel: last")
-  // must not show delivery failures as failed runs — the agent turn completed
-  // and the user never picked a channel to be notified through. Jobs with an
-  // explicit target keep the failure and the raw error text.
-  const ctx = resolveDeliveryFailureContext(delivery);
-  if (
-    status === TaskStatus.Error &&
-    isNoTargetDeliveryFailure({ error: entry.error, ctx })
-  ) {
-    status = TaskStatus.Success;
-  }
+  // [P-56/S10a] 2026-10-21：不再洗白——保留引擎真实终态（同 mapGatewayTaskState）。
 
   const tsMs = safeFiniteNumber(entry.runAtMs ?? entry.ts, Date.now());
 

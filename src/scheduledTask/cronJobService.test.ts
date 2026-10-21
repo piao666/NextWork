@@ -291,7 +291,9 @@ describe('CronJobService run history filtering', () => {
 
     const runs = await service.listAllRuns(10, 0, { status: TaskStatus.Success });
 
-    expect(runs.map(run => run.id)).toEqual(['job-1-3', 'job-1-2']);
+    // [P-56/S10a] 2026-10-21：渠道解析失败不再被洗白为 success——job-1-2 保持
+    // error，status=success 过滤器只匹配真正的成功轮（job-1-3）。
+    expect(runs.map(run => run.id)).toEqual(['job-1-3']);
     expect(runRequests.every(params => !('status' in (params as Record<string, unknown>)))).toBe(
       true,
     );
@@ -717,7 +719,7 @@ describe('mapGatewayRun', () => {
     expect(run.error).toBe('agent crashed mid-turn');
   });
 
-  test('downgrades engine channel-required failure for a none-mode job run', () => {
+  test('preserves engine channel-required failure for a none-mode job run', () => {
     const rawError =
       'Channel is required (no configured channels detected). Run 企业AI工作台 channels add to configure one.';
     const run = mapGatewayRun(
@@ -729,8 +731,8 @@ describe('mapGatewayRun', () => {
       },
       DeliveryMode.None,
     );
-    expect(run.status).toBe(TaskStatus.Success);
-    expect(run.error).toBeNull();
+    expect(run.status).toBe(TaskStatus.Error);
+    expect(run.error).toContain('Channel is required');
     expect(run.summary).toBe('Agent produced a valid summary');
   });
 
@@ -749,7 +751,7 @@ describe('mapGatewayRun', () => {
     expect(run.error).toBe(rawError);
   });
 
-  test('downgrades channel-required failure for an announce run without an explicit target', () => {
+  test('preserves channel-required failure for an announce run without an explicit target', () => {
     // The job has no channel/to: the engine routes it to "channel: last"
     // (whatever session was recently active). The user never picked a channel,
     // so a channel-resolution failure must not show up as a failed run.
@@ -762,11 +764,11 @@ describe('mapGatewayRun', () => {
       },
       { mode: DeliveryMode.Announce },
     );
-    expect(run.status).toBe(TaskStatus.Success);
-    expect(run.error).toBeNull();
+    expect(run.status).toBe(TaskStatus.Error);
+    expect(run.error).toContain('Channel is required');
   });
 
-  test('downgrades channel-required failure for an announce run routed to last', () => {
+  test('preserves channel-required failure for an announce run routed to last', () => {
     const run = mapGatewayRun(
       {
         ...baseEntry,
@@ -776,8 +778,8 @@ describe('mapGatewayRun', () => {
       },
       { mode: DeliveryMode.Announce, channel: 'last' },
     );
-    expect(run.status).toBe(TaskStatus.Success);
-    expect(run.error).toBeNull();
+    expect(run.status).toBe(TaskStatus.Error);
+    expect(run.error).toContain('Channel is required');
   });
 
   test('keeps delivery failure visible for an announce run with an explicit target', () => {
