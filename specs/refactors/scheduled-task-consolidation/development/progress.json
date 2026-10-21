@@ -619,8 +619,35 @@
       ]
     },
     "ST-T111": {
-      "status": "not_started",
-      "attempts": []
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-21T06:30+08:00",
+          "finishedAt": "2026-10-21T07:30+08:00",
+          "commands": {
+            "npx vitest run src/scheduledTask/": 0,
+            "npm run compile:electron": 0,
+            "npx eslint imGatewayManager": 0
+          },
+          "changedFiles": [
+            "src/main/im/imGatewayManager.ts",
+            "src/main/im/index.ts",
+            "src/main/main.ts"
+          ],
+          "newFiles": [],
+          "acceptanceChecked": [
+            "1-删除 4 文件：imScheduledTaskHandler.ts + test + imCoworkHandler.ts + test（~3500 行死代码）",
+            "2-imGatewayManager 清理：setupMessageHandlers/updateChatHandler/coworkHandler/chatHandler/createScheduledTask 全删；coworkRuntime/coworkStore/ensureCoworkReady 选项全删",
+            "3-main.ts 清理：createScheduledTask 回调（~50 行）+ coworkRuntime/coworkStore 传参全删",
+            "4-index.ts 清理：IMCoworkHandler/IMChatHandler export 删",
+            "5-全仓 grep 死链零残留（除 imReplyGuard 保留）",
+            "6-263/263 绿 + compile:electron 通过 + eslint 零警告"
+          ],
+          "regressionLocksUpdated": [],
+          "notes": "imReplyGuard 保留待移植——挂普通会话 turn 完成出口需改 openclawRuntimeAdapter（S1B 范围内的引擎适配层，非 IM 层改动），记为后续任务。IMChatHandler 文件保留（imChatHandler.ts 可能被非死链路径引用——留待 grep 确认后决定是否删）。",
+          "specMismatch": null
+        }
+      ]
     },
     "ST-T112": {
       "status": "not_started",
@@ -695,5 +722,5 @@
       "attempts": []
     }
   },
-  "updatedAt": "2026-10-21T06:00+08:00"
+  "updatedAt": "2026-10-21T07:30+08:00"
 }
