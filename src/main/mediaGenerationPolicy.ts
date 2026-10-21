@@ -167,6 +167,40 @@ export const prefersPlatformMediaTools = (input: {
 }): boolean => hasActiveMediaGenerationSelection(input.selection)
   && input.hasExplicitMediaSkillRequest !== true;
 
+export type MediaModelResolutionSource = 'tool' | 'selection' | 'none';
+
+/**
+ * 这一轮最终用哪个媒体模型：**调用方显式点名的优先，selection 只做兜底**。
+ *
+ * 2026-10-21 之前是反过来的 —— selection 无条件覆盖显式模型（那时代码里有个
+ * `selectedModelSource='selection-override'`）。现场（客户机包 d3131d3d，1.0.4 测试档）：
+ * nextppt 技能的设计是让生图模型**逐字画出整页中文**，技能为此点名
+ * `qwen-image-2.0-pro`（中文长文本能逐字写对），被覆盖成
+ * `doubao-seedream-5-0-260128` 之后 8 页幻灯片中文全糊 ——「内部领导」→「内部各表」、
+ * 「10分钟」→「100分钟」、印章里是自造字，客户报「字符展示错乱、可读性差」。
+ *
+ * 那一轮的 `selectionMode` 是 `auto`，按本文件 `prefersPlatformMediaTools` 的注释，
+ * auto 下的模型是 MediaModelPicker「没有手选记忆时兜底填的平台默认图模型」
+ * （服务端 isDefaultImage），**不是用户选的**。拿一个没人选过的默认值去否决技能里
+ * 写死的模型，就是这轮乱码的直接原因。
+ *
+ * 同提示词 A/B 实测（2026-10-21，唯一变量是模型）：`qwen-image-2.0` 与
+ * `qwen-image-2.0-pro` 全部逐字正确，`doubao-seedream-5-0-260128` 整页错字。
+ *
+ * 别再让 selection 覆盖显式模型：被顶掉的那个往往是技能为某项能力（这里是中文文本
+ * 准确性）特意选的。用户手选模型仍然生效 —— 只是不在"调用方已经点名了另一个模型"时。
+ */
+export const resolveEffectiveMediaModel = (input: {
+  explicitModel?: string;
+  selectionModel?: string;
+}): { model: string; source: MediaModelResolutionSource } => {
+  const explicit = input.explicitModel?.trim() ?? '';
+  if (explicit) return { model: explicit, source: 'tool' };
+  const fromSelection = input.selectionModel?.trim() ?? '';
+  if (fromSelection) return { model: fromSelection, source: 'selection' };
+  return { model: '', source: 'none' };
+};
+
 export type MediaGenerationGateResult =
   | { allowed: true }
   | { allowed: false; reason: MediaGenerationGateReason; message: string };

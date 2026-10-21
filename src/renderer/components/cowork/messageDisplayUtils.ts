@@ -1687,8 +1687,9 @@ export const collectMediaPollCounts = (items: ConsolidatedItem[]): Map<string, n
  * 模型」）。标签本身读的是 metadata.model（= 本轮的对话模型），所以这里从本轮的
  * 工具结果里把真正干活的媒体模型捞出来，由 AssistantMessageMeta 覆盖显示。
  *
- * 取值点是工具结果 details.model（main.ts 的 mediaModelIdForOutput 写入，且已按
- * selection-override 收敛成最终生效的模型）。一轮里有多条媒体结果时取最后一条；
+ * 取值点是工具结果 details.model（main.ts 的 mediaModelIdForOutput 写入，写的是**最终
+ * 生效**的模型：调用方显式点名的优先，没点名才落到会话 selection）。一轮里有多条媒体
+ * 结果时取最后一条；
  * 只查询/取消这类没生成模型的工具会被 'default' 挡掉。
  */
 export const collectTurnMediaDisplayModel = (items: ConsolidatedItem[]): string | null => {

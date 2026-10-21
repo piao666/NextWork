@@ -7,6 +7,7 @@ import {
   MediaGenerationSkillId,
   MediaGenerationTool,
   MediaSelectionMode,
+  resolveEffectiveMediaModel,
   resolveExplicitMediaGenerationSkillIds,
   resolveMediaExclusiveSkillFilter,
   resolveMediaGenerationGate,
@@ -133,4 +134,32 @@ test('does not activate a media skill that the user explicitly rejects', () => {
   expect(resolveExplicitMediaGenerationSkillIds({
     prompt: '不要用 qwen-image，直接生成一张小猫图片',
   })).toEqual([]);
+});
+
+test('honors the model the caller named explicitly', () => {
+  // 客户机包 d3131d3d：nextppt 技能点名 qwen-image-2.0-pro（中文长文本能逐字写对），
+  // 被 auto 兜底的 doubao-seedream-5-0-260128 覆盖后 8 页幻灯片中文全糊。
+  expect(resolveEffectiveMediaModel({
+    explicitModel: 'qwen-image-2.0-pro',
+    selectionModel: 'doubao-seedream-5-0-260128',
+  })).toEqual({ model: 'qwen-image-2.0-pro', source: 'tool' });
+});
+
+test('falls back to the session selection when the caller names no model', () => {
+  expect(resolveEffectiveMediaModel({
+    selectionModel: 'doubao-seedream-5-0-260128',
+  })).toEqual({ model: 'doubao-seedream-5-0-260128', source: 'selection' });
+});
+
+test('reports no model when neither side names one', () => {
+  expect(resolveEffectiveMediaModel({})).toEqual({ model: '', source: 'none' });
+  expect(resolveEffectiveMediaModel({ explicitModel: '  ', selectionModel: '' }))
+    .toEqual({ model: '', source: 'none' });
+});
+
+test('treats a model the caller named that matches the selection as the caller choice', () => {
+  expect(resolveEffectiveMediaModel({
+    explicitModel: 'wan2.7-image-pro',
+    selectionModel: 'wan2.7-image-pro',
+  })).toEqual({ model: 'wan2.7-image-pro', source: 'tool' });
 });

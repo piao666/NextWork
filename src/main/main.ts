@@ -604,6 +604,7 @@ import {
   MediaGenerationTool,
   MediaSelectionMode,
   type MediaSelectionState,
+  resolveEffectiveMediaModel,
   resolveMediaGenerationGate,
 } from './mediaGenerationPolicy';
 import {
@@ -7769,6 +7770,8 @@ if (!gotTheLock) {
     //   selectedModelSource=selection-override   (2026-09-28 main log)
     // So: video falls back to `modelId` only when `mode` says that model IS a
     // video model; image keeps the old fallback except under `mode:'video'`.
+    // 2026-10-21: `selection-override` 这个 source 取值已移除（见下方 honoring 注释），
+    // 上面这行是历史日志原文，别再按它去找当前代码里的分支。
     const selectionModelForTool = isImageMediaGenerationTool(tool)
       ? (selection?.imageModelId
         || (selection?.mode !== MediaSelectionMode.Video ? selection?.modelId : '')
@@ -7777,8 +7780,10 @@ if (!gotTheLock) {
         || (selection?.mode === MediaSelectionMode.Video ? selection?.modelId : '')
         || '');
     const resolvedModelFromSelection = canonicalizeMediaModelId(selectionModelForTool);
-    let selectedModel = explicitModel || resolvedModelFromSelection;
-    let selectedModelSource = explicitModel ? 'tool' : resolvedModelFromSelection ? 'selection' : 'none';
+    const { model: selectedModel, source: selectedModelSource } = resolveEffectiveMediaModel({
+      explicitModel,
+      selectionModel: resolvedModelFromSelection,
+    });
 
     if (action === 'generate' && tool === MediaGenerationTool.Image) {
       const skinPreflight = await skinRuntime.preflightLobsterImageGeneration(
@@ -7788,10 +7793,13 @@ if (!gotTheLock) {
       if (skinPreflight) return skinPreflight;
     }
 
+    // 2026-10-21：优先级现在是"调用方显式点名优先、selection 兜底"，规则本体与完整取证
+    // 见 mediaGenerationPolicy 的 `resolveEffectiveMediaModel`。此处原先是用 selection
+    // 无条件覆盖显式模型（`selectedModelSource='selection-override'`），把技能为中文文本
+    // 准确性特意选的 qwen-image-2.0-pro 顶成 seedream，8 页幻灯片中文全糊
+    // （客户机包 d3131d3d；同提示词 A/B 实测 qwen 逐字正确、seedream 整页错字）。
     if (action === 'generate' && resolvedModelFromSelection && explicitModel && explicitModel !== resolvedModelFromSelection) {
-      console.warn(`[MediaGeneration] overriding LLM model choice "${explicitModel}" with user selection "${resolvedModelFromSelection}"`);
-      selectedModel = resolvedModelFromSelection;
-      selectedModelSource = 'selection-override';
+      console.log(`[MediaGeneration] honoring explicit model "${explicitModel}" over session selection "${resolvedModelFromSelection}" (selectionMode=${selection?.mode ?? 'none'}).`);
     }
     console.log('[MediaGeneration] received tool request:', serializeForLog({
       tool,
@@ -7835,8 +7843,13 @@ if (!gotTheLock) {
               return line;
             }).join('\n\n')}`
           : `No ${mediaType} models available.`;
+        // 2026-10-21：措辞从「You MUST use this model / Do NOT choose a different model」
+        // 改成"不点名才走它"。原来那句把**兜底默认**说成了硬约束：nextppt 技能点名
+        // qwen-image-2.0-pro（中文长文本能逐字写对）时，这句要它用 seedream、技能要它用
+        // qwen，两边打架（客户机包 d3131d3d，8 页幻灯片中文全糊）。现在显式点名优先，
+        // 这句只交代"没点名时的默认是谁"。
         if (resolvedModelFromSelection) {
-          text += `\n\n---\n**Note:** The user has already selected model "${resolvedModelFromSelection}" for this session. You MUST use this model for the generate action. Do NOT choose a different model.`;
+          text += `\n\n---\n**Note:** If you pass \`model\` explicitly, that choice wins. When you omit \`model\`, generation runs with "${resolvedModelFromSelection}" — the model currently selected in this session.`;
         }
         return { content: [{ type: 'text', text }], details: { status: 'succeeded', models } };
       }
