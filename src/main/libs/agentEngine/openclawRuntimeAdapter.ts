@@ -220,7 +220,8 @@ import {
   extractCronFinishedSessionKey,
   extractCronRunSessionKey,
   isSystemOwnedCronJob,
-} from './cronDeliveryTarget';
+  extractCronJobName,
+} from "./cronDeliveryTarget";
 import {
   buildSkillContextHint,
   CLASSIFY_WITH_SKILLS_TIMEOUT_MS,
@@ -11849,6 +11850,11 @@ this.logAssistantModelLabel(
     // see OpenClawChannelSessionSync.resolveOrCreateCronSession).
     let sessionId = this.channelSessionSync.findExistingCronSessionId(sessionKey);
 
+    // [#59] 2026-10-21：复用已有会话时纠正标题——任务名可能晚于首次创建才可用
+    // （冷缓存首建顶着 jobId 前 8 位），此后每次 run 都检查一遍。
+    if (sessionId) {
+      this.channelSessionSync.updateCronSessionTitleIfNeeded?.(sessionId, (isRecord(payload) && typeof payload.jobId === "string") ? payload.jobId : "", extractCronJobName(payload));
+    }
     if (!sessionId) {
       sessionId = this.channelSessionSync.resolveOrCreateCronSession(sessionKey, payload);
     }
