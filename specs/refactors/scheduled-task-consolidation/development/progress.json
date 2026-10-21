@@ -775,8 +775,28 @@
       "attempts": []
     },
     "ST-T201": {
-      "status": "not_started",
-      "attempts": []
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-21T10:20+08:00",
+          "finishedAt": "2026-10-21T11:00+08:00",
+          "commands": {
+            "npx vitest run src/scheduledTask/contract/": 0
+          },
+          "changedFiles": [],
+          "newFiles": [
+            "src/scheduledTask/contract/cronProtocolContract.test.ts",
+            "src/scheduledTask/contract/cronMergeContract.test.ts",
+            "src/scheduledTask/contract/cronEventContract.test.ts"
+          ],
+          "acceptanceChecked": [
+            "24 契约用例全绿+自检红绿闭环"
+          ],
+          "regressionLocksUpdated": [],
+          "notes": "",
+          "specMismatch": null
+        }
+      ]
     },
     "ST-T202": {
       "status": "not_started",
@@ -819,5 +839,5 @@
       "attempts": []
     }
   },
-  "updatedAt": "2026-10-21T10:10+08:00"
+  "updatedAt": "2026-10-21T11:00+08:00"
 }
