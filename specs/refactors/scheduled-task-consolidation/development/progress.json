@@ -971,8 +971,10 @@
       ]
     },
     "ST-T302": {
-      "status": "not_started",
-      "attempts": []
+      "status": "blocked",
+      "attempts": [],
+      "notes": "依赖 ST-T301 引擎树对齐",
+      "blockedReason": "上游 T301"
     },
     "ST-T303": {
       "status": "not_started",
@@ -983,5 +985,5 @@
       "attempts": []
     }
   },
-  "updatedAt": "2026-10-21T13:40+08:00"
+  "updatedAt": "2026-10-21T13:45+08:00"
 }
