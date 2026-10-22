@@ -16,7 +16,7 @@ vi.mock('electron', () => ({
   },
 }));
 
-import { classifyErrorKey } from '../../../common/coworkErrorClassify';
+import { classifyErrorKey, CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
 import {
   ContextCompactionStatus,
   CoworkSystemMessageKind,
@@ -966,12 +966,108 @@ test('resolveOpenClawRuntimeErrorMessage classifies generic error from safe time
   })).toContain('模型响应超时');
 });
 
+// 2026-10-22 上游 504 现场（诊断包 ac62432f，会话 ac62432f-8325-44c7-89b5-ccd354c79303）：
+// 上游 nginx 把 120s 网关超时回成**一页 504 HTML**，于是引擎的 providerRuntimeFailureKind
+// 是 `upstream_html` —— 它描述的是「响应载体」，不是原因；原因写在 failoverReason 上。
+// 原先 failureKind 查在 failoverReason 之前，`upstream_html → ServerError` 就把超时盖成了
+// 「服务端出现错误，请稍后重试。」，用户拿不到「换个模型」这个真正的解法。
+// 这条把「timeout 证据优先于载体描述」的优先级锁住。
+test('resolveOpenClawRuntimeErrorMessage prefers timeout evidence over the upstream_html carrier', () => {
+  const displayMessage = resolveOpenClawRuntimeErrorMessage(
+    'The provider returned an HTML error page instead of an API response. '
+    + 'This usually means a CDN or gateway (e.g. Cloudflare) blocked the request. '
+    + 'Retry in a moment or check provider status.',
+    {
+      provider: 'lobsterai-server',
+      model: 'qwen3.8-max',
+      failoverReason: 'timeout',
+      providerRuntimeFailureKind: 'upstream_html',
+      rawErrorPreview: '504 <html><head><title>504 Gateway Time-out</title></head>'
+        + '<body><center><h1>504 Gateway Time-out</h1></center>'
+        + '<hr><center>nginx</center></body></html>',
+    },
+  );
+
+  expect(displayMessage).toContain('模型响应超时');
+  expect(displayMessage).toContain('或更换模型');
+  expect(displayMessage).not.toContain('服务端出现错误');
+});
+
+// ⚠️ 这条是 ac62432f 的**真实落库形态**：metadata 里只有 `stopReason:"timeout"`，
+// failoverReason 与 providerRuntimeFailureKind 一个都没传下来（见会话消息 metadata 的
+// errorDetail）。只认 failoverReason 的话，这条最典型的超时反而修不到 —— 它会原样落进
+// ModelRequestFailed 的通用文案，用户看到的是「模型请求失败…展开技术详情看看具体原因」，
+// 等于把判断推回给用户。落库证据是 errorKey=coworkErrorModelRequestFailed。
+test('resolveOpenClawRuntimeErrorMessage classifies a timeout carried only on stopReason', () => {
+  const displayMessage = resolveOpenClawRuntimeErrorMessage(
+    'The provider returned an HTML error page instead of an API response. '
+    + 'This usually means a CDN or gateway (e.g. Cloudflare) blocked the request. '
+    + 'Retry in a moment or check provider status.',
+    {
+      provider: 'lobsterai-server',
+      model: 'qwen3.8-max',
+      stopReason: 'timeout',
+      rawErrorPreview: '504 <html><head><title>504 Gateway Time-out</title></head></html>',
+    },
+  );
+
+  expect(displayMessage).toContain('模型响应超时');
+  expect(displayMessage).not.toContain('模型请求失败');
+});
+
+// 反向护栏：载体是 HTML **而原因不是超时**的形态（403 拦截页 / 登录页 / 挑战页）必须照旧，
+// 不能被上面那条判据顺手改成「超时」—— 那会把一个真的访问问题说成网络抖动。
+test('resolveOpenClawRuntimeErrorMessage keeps upstream_html as a server error without timeout evidence', () => {
+  expect(resolveOpenClawRuntimeErrorMessage('LLM request failed.', {
+    provider: 'lobsterai-server',
+    model: 'qwen3.8-max',
+    providerRuntimeFailureKind: 'upstream_html',
+  })).toContain('服务端出现错误');
+});
+
 test('resolveOpenClawRuntimeErrorMessage classifies generic error from safe fetch failure preview', () => {
   expect(resolveOpenClawRuntimeErrorMessage('LLM request failed.', {
     provider: 'minimax',
     model: 'MiniMax-M2.7',
     rawErrorPreview: 'TypeError: fetch failed; causeName=ConnectTimeoutError; causeCode=UND_ERR_CONNECT_TIMEOUT',
   })).toContain('网络连接失败');
+});
+
+// 突然断开（引擎在 failover 层报 `proxy` / `dns`）与超时同属「用户点名要特殊处理」的三类
+// 之一，也同样会被引擎自己合成的那句英文挡在通用模板判断之外 —— 这里把同一个口一起锁住。
+// 判据仍是机器字段，不是文本：`LLM request failed.` 那条通用模板路径照旧会走到（见上一条）。
+test('resolveOpenClawRuntimeErrorMessage promotes a disconnect carried on metadata without the generic template', () => {
+  const disconnected = resolveOpenClawRuntimeErrorMessage(
+    'The provider returned an HTML error page instead of an API response. '
+    + 'This usually means a CDN or gateway (e.g. Cloudflare) blocked the request.',
+    {
+      provider: 'lobsterai-server',
+      model: 'qwen3.8-max',
+      providerRuntimeFailureKind: 'proxy',
+    },
+  );
+  expect(disconnected).toContain('网络连接失败');
+  expect(disconnected).not.toContain('模型请求失败');
+});
+
+// 反向护栏：这张白名单**只**放超时与突然断开两类。同样是「引擎给的是它自己的英文模板」，
+// `upstream_html`（服务端错误）不许被顺手提上来。它落到 ModelRequestFailed 是**现状、也是
+// 对的** —— 那句英文确实什么都没说清，展开技术详情才是正路；而且这条文案不带「点重试」这种
+// 假承诺，用户不会被误导。真正的扣分点只有一条：这几类英文模板一个中文都没有，所以用户
+// 只能靠「技术详情」自救，这也是这次把超时/断连单独提上来的原因。
+test('resolveOpenClawRuntimeErrorMessage keeps non-whitelisted metadata behind the engine copy', () => {
+  const upstreamHtml = resolveOpenClawRuntimeErrorMessage(
+    'The provider returned an HTML error page instead of an API response. '
+    + 'This usually means a CDN or gateway (e.g. Cloudflare) blocked the request.',
+    {
+      provider: 'lobsterai-server',
+      model: 'qwen3.8-max',
+      providerRuntimeFailureKind: 'upstream_html',
+    },
+  );
+  expect(upstreamHtml).toContain('模型请求失败');
+  expect(upstreamHtml).not.toContain('网络连接失败');
+  expect(upstreamHtml).not.toContain('模型响应超时');
 });
 
 test('resolveOpenClawRuntimeErrorMessage prefers Qwen 503 capacity evidence over rate-limit wrappers', () => {
@@ -10283,6 +10379,310 @@ test('visible short tool final uses short confirmation when only large tool resu
     ))).toBe(false);
   } finally {
     vi.useRealTimers();
+  }
+});
+
+// 2026-10-22 线上现场（会话 f64a3efe-991c-499b-80fd-ab9507a51f2e，50 页 PPT 长任务）。
+// 形态：多步任务本轮已有大工具结果；模型以**长承诺句**收尾（现场 1785 / 2783 字符），
+// 末跳 content 只有 text 块、零 toolCall、stopReason=stop、output 仅 1017 / 1650 tokens
+// —— 远未触顶，所以不是截断、不是超时，是模型把「规划」当成了交付
+// （seq 150 原话："由于时间关系，我先规划好，然后开始构建。……先解包蓝版。"）。
+//
+// 修复前这一格**零兜底**：shouldWaitForVisibleFinalContinuation 只认「短收尾(≤600)」，
+// 1785 字符直接放行；自愈链又在 classifyTurnRetryFailure 那一步判它「形态未知」
+// （既没有错误文本、stopReason 也不是 error）而返回 null。于是整轮静默收工，
+// 用户只能自己猜着发「继续」—— 而现场两次「继续」都真的推动了任务。
+// 现在它接进既有预算：同模型重发一次，重发的是 buildTurnRecoveryPrompt 包出的
+// 「从中断处继续」，不是重放。
+test('a long visible tool final that only promises more work re-drives the turn', async () => {
+  vi.useFakeTimers();
+  try {
+    const promiseBody = [
+      '我继续处理。先把蓝版文件解包，作为新的工作基准（蓝版和原始文件的幻灯片顺序不同）。',
+      '现在我有蓝版解包目录。先仔细看 slide10 的完整 XML，因为它含 graphicFrame（表格）和背景/标题。',
+      '让我先看一个现有圆角卡片 + 文本框的完整 XML 模板，仿照其结构构造新形状。',
+      '由于时间关系，我先规划好，然后开始构建。让我先把蓝版整体解到新目录，以蓝版为基准工作。',
+      '我来构造函数生成单个卡片 XML。让我写这个生成脚本。先解包蓝版。',
+    ].join('\n\n');
+    // 现场这两段收尾是 1785 / 2783 字符；判据只看**尾部窗口**与长度，
+    // 所以这里重复铺满到同等量级，并保证真实的承诺句就落在尾部。
+    const promiseTail = `${promiseBody}\n\n`.repeat(8).trimEnd();
+    expect(promiseTail.length).toBeGreaterThan(1_785);
+
+    const largeToolResult = 'T'.repeat(30_226);
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '第24~40页按第10页的样式改', timestamp: 1, metadata: {} },
+      { id: 'msg-2', type: 'tool_use', content: 'Using exec', timestamp: 2, metadata: { toolUseId: 'call-1' } },
+      { id: 'msg-3', type: 'tool_result', content: 'partial', timestamp: 3, metadata: { toolUseId: 'call-1' } },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    const completeSpy = vi.fn();
+    const errorSpy = vi.fn();
+
+    const retryAdapter = adapter as unknown as {
+      runTurn(sessionId: string, prompt: string, options: Record<string, unknown>): Promise<void>;
+      syncFinalAssistantWithHistory(): Promise<void>;
+    };
+    const runTurnSpy = vi.spyOn(retryAdapter, 'runTurn').mockResolvedValue();
+    vi.spyOn(retryAdapter, 'syncFinalAssistantWithHistory').mockResolvedValue();
+
+    session.status = 'running';
+    adapter.on('complete', completeSpy);
+    adapter.on('error', errorSpy);
+    const turn = createActiveTurn(session.id, sessionKey, 'run-long-visible');
+    // 真实轮次上 turn.model 一定是模型 ref；重发靠 autoFailover 载荷驱动。
+    turn.model = 'lobsterai-server/deepseek-v4.1-flash';
+    turn.autoFailover = {
+      prompt: '第24~40页按第10页的样式改',
+      options: {},
+      triedModels: [],
+    };
+    turn.toolUseMessageIdByToolCallId.set('call-1', 'msg-2');
+    turn.toolResultMessageIdByToolCallId.set('call-1', 'msg-3');
+    turn.toolResultTextByToolCallId.set('call-1', largeToolResult);
+    adapter.activeTurns.set(session.id, turn);
+    adapter.sessionIdByRunId.set('run-long-visible', session.id);
+    adapter.rememberSessionKey(session.id, sessionKey);
+
+    adapter.handleChatEvent({
+      state: 'final',
+      runId: 'run-long-visible',
+      sessionKey,
+      message: { role: 'assistant', content: promiseTail },
+    }, 1);
+    await Promise.resolve();
+    await Promise.resolve();
+    // 非限流走指数退避，第 1 次 = 1s。
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(runTurnSpy).toHaveBeenCalledOnce();
+    expect(runTurnSpy).toHaveBeenCalledWith(
+      session.id,
+      expect.stringContaining('从中断处继续'),
+      expect.objectContaining({
+        skipInitialUserMessage: true,
+        turnRetrySameModelAttempts: 1,
+      }),
+    );
+    expect(session.status).toBe('running');
+    expect(completeSpy).not.toHaveBeenCalled();
+    expect(errorSpy).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+// 反面（防误伤）：同样是「长收尾 + 本轮有工具工作」，但结尾是完成态总结 —— 不该白追一轮。
+// 判据取窄的全部意义都在这条上：误判会给一个已经做完的任务追加一轮，比漏判更伤。
+test('a long visible final that reports completion still completes without a re-drive', async () => {
+  vi.useFakeTimers();
+  try {
+    const completionTail = (
+      '第24~40页的配色已全部改好，第10页的表格换成四张卡片，PPT 已打包完成，'
+      + '产物在 资料4/中企华智元系统_阶段汇报 2026-10-22_蓝版.pptx。\n\n'
+    ).repeat(24).trimEnd();
+    expect(completionTail.length).toBeGreaterThan(1_785);
+
+    const largeToolResult = 'T'.repeat(30_226);
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '第24~40页按第10页的样式改', timestamp: 1, metadata: {} },
+      { id: 'msg-2', type: 'tool_use', content: 'Using exec', timestamp: 2, metadata: { toolUseId: 'call-1' } },
+      { id: 'msg-3', type: 'tool_result', content: 'partial', timestamp: 3, metadata: { toolUseId: 'call-1' } },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    const completeSpy = vi.fn();
+
+    const retryAdapter = adapter as unknown as {
+      runTurn(sessionId: string, prompt: string, options: Record<string, unknown>): Promise<void>;
+      syncFinalAssistantWithHistory(): Promise<void>;
+    };
+    const runTurnSpy = vi.spyOn(retryAdapter, 'runTurn').mockResolvedValue();
+    vi.spyOn(retryAdapter, 'syncFinalAssistantWithHistory').mockResolvedValue();
+
+    session.status = 'running';
+    adapter.on('complete', completeSpy);
+    const turn = createActiveTurn(session.id, sessionKey, 'run-completed-copy');
+    turn.model = 'lobsterai-server/deepseek-v4.1-flash';
+    turn.autoFailover = {
+      prompt: '第24~40页按第10页的样式改',
+      options: {},
+      triedModels: [],
+    };
+    turn.toolUseMessageIdByToolCallId.set('call-1', 'msg-2');
+    turn.toolResultMessageIdByToolCallId.set('call-1', 'msg-3');
+    turn.toolResultTextByToolCallId.set('call-1', largeToolResult);
+    adapter.activeTurns.set(session.id, turn);
+    adapter.sessionIdByRunId.set('run-completed-copy', session.id);
+    adapter.rememberSessionKey(session.id, sessionKey);
+
+    adapter.handleChatEvent({
+      state: 'final',
+      runId: 'run-completed-copy',
+      sessionKey,
+      message: { role: 'assistant', content: completionTail },
+    }, 1);
+    await Promise.resolve();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(2_000);
+
+    expect(runTurnSpy).not.toHaveBeenCalled();
+    expect(completeSpy).toHaveBeenCalledWith(session.id, 'run-completed-copy');
+    expect(session.status).toBe('completed');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+// 预算烧完之后**不能什么都不留下**（2026-10-22 补，用户口径「先自动重试3次，失败再友好提示」）。
+//
+// 这条链路与别的失败出口根本不同：引擎报 isError=false，会话里一条错误都没有 —— 所以
+// 预算用尽后如果什么都不写，界面照常「已完成」，用户只能自己猜着再发一遍「继续」。
+// 补的是**对话流里一条中性提示**（与 surfaceSilentCronCompletion 同构：只带 errorKey、
+// 不带 metadata.error ⇒ 不进错误组/错误条/失败计数），文案落点是「换模型 / 稍后再发起」，
+// **刻意不提「重试」**——那 3 次客户端已经撞完了，让用户再点一次等于从头再撞。
+test('exhausted turn-retry budget on a deferred promise leaves a notice instead of silence', async () => {
+  vi.useFakeTimers();
+  try {
+    const promiseBody = [
+      '我继续处理。先把蓝版文件解包，作为新的工作基准（蓝版和原始文件的幻灯片顺序不同）。',
+      '现在我有蓝版解包目录。先仔细看 slide10 的完整 XML，因为它含 graphicFrame（表格）和背景/标题。',
+      '让我先看一个现有圆角卡片 + 文本框的完整 XML 模板，仿照其结构构造新形状。',
+      '由于时间关系，我先规划好，然后开始构建。让我先把蓝版整体解到新目录，以蓝版为基准工作。',
+      '我来构造函数生成单个卡片 XML。让我写这个生成脚本。先解包蓝版。',
+    ].join('\n\n');
+    const promiseTail = `${promiseBody}\n\n`.repeat(8).trimEnd();
+    expect(promiseTail.length).toBeGreaterThan(1_785);
+
+    const largeToolResult = 'T'.repeat(30_226);
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '第24~40页按第10页的样式改', timestamp: 1, metadata: {} },
+      { id: 'msg-2', type: 'tool_use', content: 'Using exec', timestamp: 2, metadata: { toolUseId: 'call-1' } },
+      { id: 'msg-3', type: 'tool_result', content: 'partial', timestamp: 3, metadata: { toolUseId: 'call-1' } },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    const completeSpy = vi.fn();
+    const errorSpy = vi.fn();
+
+    const retryAdapter = adapter as unknown as {
+      runTurn(sessionId: string, prompt: string, options: Record<string, unknown>): Promise<void>;
+      syncFinalAssistantWithHistory(): Promise<void>;
+    };
+    const runTurnSpy = vi.spyOn(retryAdapter, 'runTurn').mockResolvedValue();
+    vi.spyOn(retryAdapter, 'syncFinalAssistantWithHistory').mockResolvedValue();
+
+    session.status = 'running';
+    adapter.on('complete', completeSpy);
+    adapter.on('error', errorSpy);
+    // 会话级总步数硬闸已用尽（默认 6）—— 「真预算用尽」的两条出口之一。
+    // 另一条是手选态落 switch-not-allowed，两者对用户是同一句话。
+    adapter.turnRecoveryStepCounters.set(session.id, 6);
+
+    const turn = createActiveTurn(session.id, sessionKey, 'run-budget-spent');
+    turn.model = 'lobsterai-server/deepseek-v4.1-flash';
+    turn.autoFailover = {
+      prompt: '第24~40页按第10页的样式改',
+      options: {},
+      triedModels: [],
+    };
+    turn.toolUseMessageIdByToolCallId.set('call-1', 'msg-2');
+    turn.toolResultMessageIdByToolCallId.set('call-1', 'msg-3');
+    turn.toolResultTextByToolCallId.set('call-1', largeToolResult);
+    adapter.activeTurns.set(session.id, turn);
+    adapter.sessionIdByRunId.set('run-budget-spent', session.id);
+    adapter.rememberSessionKey(session.id, sessionKey);
+
+    adapter.handleChatEvent({
+      state: 'final',
+      runId: 'run-budget-spent',
+      sessionKey,
+      message: { role: 'assistant', content: promiseTail },
+    }, 1);
+    await Promise.resolve();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(2_000);
+
+    expect(runTurnSpy).not.toHaveBeenCalled();
+    const notice = session.messages.find((message) => message.type === 'system');
+    expect(notice).toBeDefined();
+    expect(String(notice?.content)).toContain('换个模型');
+    const noticeMetadata = notice?.metadata as Record<string, unknown>;
+    expect(noticeMetadata.errorKey).toBe(CoworkErrorI18nKey.TurnRetriesExhausted);
+    // 只带 errorKey：带 metadata.error 就会被 isCoworkErrorBearingMessage 收进错误组，
+    // 顶上挂一颗「重试」（点下去重跑的是整个任务）—— 这一轮在引擎那边是成功的。
+    expect(noticeMetadata.error).toBeUndefined();
+    expect(errorSpy).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+// 回归：COWORK_TURN_RECOVERY=0 必须能一键回退到「改了跟没改一样」。
+// 开关关掉时 plan 停在 retry-same-model（预算一步没走），走 notRetrying 那条 —— 而
+// surfaceStalledTurnRetriesExhausted 只在 give-up 分支里，所以这里一条消息都不该多。
+test('a deferred promise with turn recovery switched off stays silent', async () => {
+  vi.useFakeTimers();
+  const originalEnv = process.env.COWORK_TURN_RECOVERY;
+  process.env.COWORK_TURN_RECOVERY = '0';
+  try {
+    const promiseBody = [
+      '我继续处理。先把蓝版文件解包，作为新的工作基准（蓝版和原始文件的幻灯片顺序不同）。',
+      '现在我有蓝版解包目录。先仔细看 slide10 的完整 XML，因为它含 graphicFrame（表格）和背景/标题。',
+      '让我先看一个现有圆角卡片 + 文本框的完整 XML 模板，仿照其结构构造新形状。',
+      '由于时间关系，我先规划好，然后开始构建。让我先把蓝版整体解到新目录，以蓝版为基准工作。',
+      '我来构造函数生成单个卡片 XML。让我写这个生成脚本。先解包蓝版。',
+    ].join('\n\n');
+    const promiseTail = `${promiseBody}\n\n`.repeat(8).trimEnd();
+
+    const largeToolResult = 'T'.repeat(30_226);
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '第24~40页按第10页的样式改', timestamp: 1, metadata: {} },
+      { id: 'msg-2', type: 'tool_use', content: 'Using exec', timestamp: 2, metadata: { toolUseId: 'call-1' } },
+      { id: 'msg-3', type: 'tool_result', content: 'partial', timestamp: 3, metadata: { toolUseId: 'call-1' } },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+
+    const retryAdapter = adapter as unknown as {
+      runTurn(sessionId: string, prompt: string, options: Record<string, unknown>): Promise<void>;
+      syncFinalAssistantWithHistory(): Promise<void>;
+    };
+    const runTurnSpy = vi.spyOn(retryAdapter, 'runTurn').mockResolvedValue();
+    vi.spyOn(retryAdapter, 'syncFinalAssistantWithHistory').mockResolvedValue();
+
+    session.status = 'running';
+    const turn = createActiveTurn(session.id, sessionKey, 'run-recovery-off');
+    turn.model = 'lobsterai-server/deepseek-v4.1-flash';
+    turn.autoFailover = {
+      prompt: '第24~40页按第10页的样式改',
+      options: {},
+      triedModels: [],
+    };
+    turn.toolUseMessageIdByToolCallId.set('call-1', 'msg-2');
+    turn.toolResultMessageIdByToolCallId.set('call-1', 'msg-3');
+    turn.toolResultTextByToolCallId.set('call-1', largeToolResult);
+    adapter.activeTurns.set(session.id, turn);
+    adapter.sessionIdByRunId.set('run-recovery-off', session.id);
+    adapter.rememberSessionKey(session.id, sessionKey);
+
+    adapter.handleChatEvent({
+      state: 'final',
+      runId: 'run-recovery-off',
+      sessionKey,
+      message: { role: 'assistant', content: promiseTail },
+    }, 1);
+    await Promise.resolve();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(2_000);
+
+    expect(runTurnSpy).not.toHaveBeenCalled();
+    expect(session.messages.some((message) => message.type === 'system')).toBe(false);
+  } finally {
+    vi.useRealTimers();
+    if (originalEnv === undefined) delete process.env.COWORK_TURN_RECOVERY;
+    else process.env.COWORK_TURN_RECOVERY = originalEnv;
   }
 });
 

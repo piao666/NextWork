@@ -4,6 +4,7 @@ import {
   buildTurnRecoveryPrompt,
   classifyTurnRetryFailure,
   isTurnRecoveryEnabled,
+  looksLikeDeferredExecutionPromise,
   resolveTurnRecoveryDelayMs,
   resolveTurnRecoveryMaxSteps,
   resolveTurnRetryBackoffMs,
@@ -400,5 +401,43 @@ describe('buildTurnRecoveryPrompt 恢复提示', () => {
     const prompt = buildTurnRecoveryPrompt('');
     expect(prompt).toContain('从中断处继续');
     expect(prompt).not.toContain('原始任务要求');
+  });
+});
+
+/**
+ * 承诺句收尾判据（2026-10-22 线上 50 页 PPT 现场）。
+ *
+ * 这条判据刻意取窄 —— 误判会给一个**已经做完**的任务白追一轮，比漏判更伤。
+ * 所以正例用现场原文，反例把「长收尾 + 完成态」「长收尾 + 纯解释」都钉住。
+ */
+describe('looksLikeDeferredExecutionPromise 承诺句收尾', () => {
+  test('现场两段收尾都判为承诺句', () => {
+    expect(looksLikeDeferredExecutionPromise(
+      '由于时间关系，我先规划好，然后开始构建。让我先把蓝版整体解到新目录，以蓝版为基准工作。\n\n先解包蓝版。',
+    )).toBe(true);
+    expect(looksLikeDeferredExecutionPromise(
+      '我来构造函数生成单个卡片 XML。让我写这个生成脚本。',
+    )).toBe(true);
+  });
+
+  test('完成态总结不算承诺句', () => {
+    expect(looksLikeDeferredExecutionPromise(
+      '第24~40页的配色已全部改好，PPT 已打包完成，产物在 资料4/中企华智元系统_阶段汇报_蓝版.pptx。',
+    )).toBe(false);
+  });
+
+  test('空文本与纯解释型收尾不算承诺句', () => {
+    expect(looksLikeDeferredExecutionPromise('')).toBe(false);
+    expect(looksLikeDeferredExecutionPromise('   ')).toBe(false);
+    expect(looksLikeDeferredExecutionPromise(
+      '这张表格一共 5 行 3 列，表头分别是目标层次、目标描述、验证方式。',
+    )).toBe(false);
+  });
+
+  test('只看尾部窗口：承诺词出现在很早的位置不算', () => {
+    const long = `让我先说明整体思路。${'补充说明。'.repeat(60)}`
+      + '以上就是我对这份材料的全部理解，你确认后我再往下走。';
+    expect(long.length).toBeGreaterThan(160);
+    expect(looksLikeDeferredExecutionPromise(long)).toBe(false);
   });
 });

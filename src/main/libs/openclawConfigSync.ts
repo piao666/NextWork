@@ -693,6 +693,15 @@ const providerApiKeyEnvVar = (providerName: string): string => {
 
 const BUNDLED_BROWSER_PLUGIN_ID = 'browser';
 
+// 2026-10-22 (live case, session f64a3efe — a 50-page deck): added the
+// "never end a turn on a promise to act" bullet. Twice in one session the model
+// closed with a full plan restatement plus "由于时间关系，我先规划好，然后开始构建" /
+// "让我写这个生成脚本" — zero tool calls in that turn, stopReason=stop, output only
+// 1017 / 1650 tokens (nowhere near the ceiling). The engine reported the run as
+// successful (isError=false), so nothing downstream could treat it as a failure and
+// the user had to type "continue" both times to move the task forward. The bullet is
+// the prevention half; the adapter's looksLikeDeferredExecutionPromise + turn
+// recovery budget is the catch half.
 const MANAGED_MULTISTEP_PLAN_DISCIPLINE_PROMPT = [
   '## Multi-Step Task Plan Discipline',
   '',
@@ -701,6 +710,7 @@ const MANAGED_MULTISTEP_PLAN_DISCIPLINE_PROMPT = [
   '- On each later turn, advance only the next step with a one-line progress note. Never restate the full plan or re-list already-fetched data between tool calls.',
   '- Persist fetched data into a working file (script constant, JSON, or markdown) on the SAME turn you first obtain it, then edit that file incrementally in later turns. Do not re-extract numbers from raw tool output or re-derive them in thinking on later turns.',
   '- If a data source fails and you switch sources, record the switch in your response text in one line ("source A failed: <reason>; switching to B") and continue. Do not re-enumerate source options in thinking on every retry.',
+  '- Never end a turn on a promise to act. A turn that closes with "let me ..." / "first I will ..." / "I will write the script ..." and NO tool call in that same turn hands the work back to the user: the run ends, nothing advances, and they must type "continue" to move it forward. State the action in one line, then call the tool that performs it in the SAME turn. End a turn without a tool call only when the deliverable is genuinely complete and you are saying what was produced.',
 ].join('\n');
 
 // Extends MANAGED_MULTISTEP_PLAN_DISCIPLINE_PROMPT with the "what happens after

@@ -2291,7 +2291,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkErrorGatewayDisconnected: 'AI 引擎连接中断，请重试。如果问题持续，请尝试重启应用。',
     coworkErrorServiceRestart: 'AI 引擎正在重启，请稍后重试。',
     coworkErrorGatewayDraining: 'AI 引擎正在重启中，请稍等片刻后重试。',
-    coworkErrorModelResponseTimeout: '模型响应超时，请稍后重试。',
+    // 2026-10-22 补「或更换模型」，与 main/i18n.ts 逐字相同。改因见
+    // classifyOpenClawSafeRuntimeErrorMetadata 的 isTimeoutFailure：上游 504 现场
+    // （诊断包 ac62432f）原先认不出超时，用户只看到「模型请求失败…展开技术详情」。
+    coworkErrorModelResponseTimeout: '模型响应超时，请稍后重试，或更换模型。',
     coworkErrorNetworkError: '网络连接失败，请检查网络设置后重试。',
     coworkErrorRateLimit: '访问流量太密集啦，短暂等待后重试，或者切换其他模型',
     coworkErrorModelOverloaded: '模型服务当前繁忙或容量不足，请稍后重试。',
@@ -2397,6 +2400,11 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // ⚠️ 与 main 侧一字不差：渲染侧判「这条错误说没说清原因」是整句比对，分叉就永远
     // 比不中。详见 CoworkErrorI18nKey.CronRateLimitExhausted。
     coworkErrorCronRateLimitExhausted: '访问流量太密集啦，这个任务自动重试 3 次也没成功。可以给这个任务换个模型，或者晚点再跑一次。',
+    // 普通对话里那一轮「只承诺、不执行」（模型把规划当成交付，末跳零 tool call），
+    // 客户端自动续写预算已烧完。与上面那条同构：是**告知**不是待办，**刻意不提「重试」**
+    //（那 3 次客户端已经撞完了）。落点与判据见 CoworkErrorI18nKey.TurnRetriesExhausted。
+    // ⚠️ 与 main 侧一字不差（渲染侧整句比对，分叉就永远比不中）。
+    coworkErrorTurnRetriesExhausted: '这一轮停在了“准备开始”上，没真正往下做，自动续写几次仍未推进。可以给这次任务换个模型，或者稍后再发起一次。',
     // 引擎拒收了一条没有 agent 归属的会话 key（多 agent 机器上的老会话，claude_session_id
     // 里还是裸 uuid）。文案只讲用户能验证的三件事：谁的问题、能做什么、退路是什么。
     // ⚠️ 与 main 侧一字不差：渲染侧判「这条错误说没说清原因」是整句比对，分叉就永远
@@ -2648,6 +2656,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     skillUpgradingCurrent: '当前：{name} v{version}',
     skillUpgradeFailed: '更新失败',
     skillUpgradeComplete: '技能更新完成',
+    skillVersionNotAdvanced: '已下载的安装包仍是旧版本，技能保持 v{version}。请稍后重试，或联系管理员更新技能包。',
     skillUpgradeAllFailedSummary: '更新失败 {failed}/{total}：{name}，{error}',
     skillFilesLocked: '技能文件被占用或没有写入权限，操作未完成。请完全退出应用后重试；若仍然失败，请以管理员身份运行。',
     skillAlreadyInstalledHint: '该技能已安装，无需重复安装。',
@@ -6635,7 +6644,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
       'AI engine connection lost. Please retry. If the issue persists, try restarting the app.',
     coworkErrorServiceRestart: 'AI engine is restarting. Please try again later.',
     coworkErrorGatewayDraining: 'AI engine is restarting. Please wait a moment and try again.',
-    coworkErrorModelResponseTimeout: 'The model response timed out. Please try again.',
+    coworkErrorModelResponseTimeout: 'The model response timed out. Please try again, or switch to a different model.',
     coworkErrorNetworkError:
       'Network connection failed. Please check your network settings and try again.',
     coworkErrorFileWriteFailed:
@@ -6712,6 +6721,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // Cron run hit an upstream rate limit and burned through the automatic retry budget.
     // Keep identical to the main-process copy. See CoworkErrorI18nKey.CronRateLimitExhausted.
     coworkErrorCronRateLimitExhausted: 'Too many requests — this task retried 3 times on its own and still did not get through. Try giving this task a different model, or run it again later.',
+    // Same shape as the entry above: an advisory, not a to-do — and deliberately without the
+    // word "retry", since the client already spent its automatic attempts. See
+    // CoworkErrorI18nKey.TurnRetriesExhausted. Keep identical to the main-process copy.
+    coworkErrorTurnRetriesExhausted: 'This turn stopped at "about to start" without actually doing the work, and several automatic continuations did not move it forward. Try giving this task a different model, or start it again later.',
     // The engine refused a session key that carries no agent namespace. Keep identical to
     // the main-process copy; see CoworkErrorI18nKey.AgentSelectionRequired.
     coworkErrorAgentSelectionRequired: 'This conversation\'s engine session binding is no longer valid, so the message could not be sent. Select "Retry" to send it again; if it keeps failing, start a new conversation.',
@@ -6957,6 +6970,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     skillUpgradingCurrent: 'Current: {name} v{version}',
     skillUpgradeFailed: 'Update failed',
     skillUpgradeComplete: 'Skill update complete',
+    skillVersionNotAdvanced: 'The downloaded package is still the previous build, so the skill stayed at v{version}. Try again later, or ask an administrator to refresh the skill package.',
     skillUpgradeAllFailedSummary: 'Update failed {failed}/{total}: {name}, {error}',
     skillFilesLocked: 'The skill files are in use or not writable, so the action could not complete. Quit the app completely and try again; if it still fails, run the app as administrator.',
     skillAlreadyInstalledHint: 'This skill is already installed — nothing to add.',

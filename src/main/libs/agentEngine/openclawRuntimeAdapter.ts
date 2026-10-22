@@ -211,6 +211,7 @@ import {
   buildTurnRecoveryPrompt,
   classifyTurnRetryFailure,
   isTurnRecoveryEnabled,
+  looksLikeDeferredExecutionPromise,
   resolveTurnRecoveryMaxSteps,
   resolveTurnRetryPlan,
 } from './coworkTurnRecovery';
@@ -2858,6 +2859,30 @@ function classifyOpenClawSafeRuntimeErrorMetadata(
     return rawErrorClassifiedKey;
   }
 
+  // ⚠️ 「超时」优先于 providerRuntimeFailureKind 的**载体描述**（2026-10-22 上游 504 现场）。
+  //
+  // 病灶：上游 nginx 把 120s 网关超时回成一页 **504 HTML**，于是引擎同时给出两路信号 ——
+  // `providerRuntimeFailureKind:"upstream_html"`（说的是「响应是一页 HTML」这个**载体**）
+  // 和 `failoverReason`/`stopReason:"timeout"`（说的是「为什么」）。下面那张 failureKind
+  // 表里有 `upstream_html → ServerError`，而原先 failureKind 查在 failoverReason 之前 ——
+  // 谁先查谁说话，「服务端出现错误，请稍后重试。」就这样盖掉了「模型响应超时，请稍后
+  // 重试，或更换模型。」，用户拿不到「换个模型」这个真正的解法（现场：诊断包 ac62432f，
+  // 会话 ac62432f-8325-44c7-89b5-ccd354c79303，12:02~12:08，重试三次每次 120.3s 全被切）。
+  //
+  // 判据刻意**只认 timeout 这个明确值**，不看 HTML 原文、不看 5xx 码：载体是 HTML 但原因
+  // 不是超时的形态（403 拦截页 / 登录页 / 挑战页）在这里一律照旧，仍走各自那几条规则。
+  //
+  // 为什么 `stopReason` 也要认：线上那次落库的 metadata 里**只有 `stopReason:"timeout"`**，
+  // `failoverReason` 与 `providerRuntimeFailureKind` 一个都没传下来 —— 只认 failoverReason
+  // 的话，这条最典型的超时反而修不到（它原样落进了 ModelRequestFailed 的通用文案，用户看到
+  // 的是「模型请求失败…展开技术详情看看具体原因」，等于把判断推回给用户）。
+  // 引擎正常的 stopReason 是 stop / length / toolUse / error，没有 'timeout' 这个值，
+  // 所以这一位不会误伤输出长度上限那类判定（它们走 isIncompleteStopReason）。
+  const isTimeoutFailure =
+    metadata.failoverReason?.trim() === 'timeout'
+    || metadata.stopReason?.trim() === 'timeout';
+  if (isTimeoutFailure) return CoworkErrorI18nKey.ModelResponseTimeout;
+
   const failureKind = metadata.providerRuntimeFailureKind?.trim();
   if (failureKind && COWORK_ERROR_KEY_BY_OPENCLAW_RUNTIME_FAILURE_KIND[failureKind]) {
     return COWORK_ERROR_KEY_BY_OPENCLAW_RUNTIME_FAILURE_KIND[failureKind];
@@ -3288,6 +3313,40 @@ export function resolveOpenClawRuntimeError(
     // died). Fall back to localized copy instead of leaking the English template;
     // the raw text stays in the technical-details disclosure.
     return buildResolvedRuntimeErrorFromKey(CoworkErrorI18nKey.ModelRequestFailed);
+  }
+
+  // ⚠️ 这几类必须**无条件**采纳，不能只在引擎给通用模板时才采纳（2026-10-22 上游 504 现场）。
+  //
+  // 上面那个 if 块（isOpenClawGenericLlmRequestFailed）的门槛本意是对的 —— 引擎自己说了
+  // 原因时，让它的文案说话，别拿 metadata 去盖。但它有个盲区：引擎对上游 504 吐的**不是**
+  // `LLM request failed.` 这个通用模板，而是它自己合成的一句英文（`The provider returned an
+  // HTML error page instead of an API response. This usually means a CDN or gateway (e.g.
+  // Cloudflare) blocked the request.`）。于是整份 metadata（含 `stopReason:"timeout"`）被
+  // 整段跳过，文本分类又认不出这句英文，最后落到 ModelRequestFailed「模型请求失败…展开技术
+  // 详情看看具体原因」—— 把判断推回给用户，而真正的两条出路（等一下 / 换个模型）一个字都
+  // 没说。现场：诊断包 ac62432f，会话 ac62432f-8325-44c7-89b5-ccd354c79303。
+  //
+  // ⚠️ 位置必须在这一层（块**外**）：这条一度写在上面那个块的中间，看着像「块尾」，实际
+  // 那儿只闭合了内层 `if (metadataClassifiedKey)`，整个块要到 ModelRequestFailed 兜底才
+  // 结束 —— 于是这口永远不执行（2026-10-22 两条回归用例当场抓出）。
+  //
+  // 白名单只放「用户点名要特殊处理」的三类里、**引擎会在结构化字段里直接点名**的那些：
+  //   - ModelResponseTimeout —— 超时（failoverReason / stopReason / failureKind = timeout）
+  //   - NetworkError —— 突然断开（failureKind = dns / proxy，见上面那张 failureKind 表）
+  // 安全政策断开（ContentFiltered）**故意不在**这张白名单里：它的判据不是 metadata 字段，
+  // 而是 token proxy 握着的上游原文（输入侧见 3114、输出侧见 3123 两条翻案），那两条已有
+  // 覆盖。放宽到这里会把它从「只认 60s 内新鲜证据」变成「任何失败都去查一遍 proxy 证据」，
+  // 误报面会跟着铺开 —— 而审核误报是会把用户正常内容说成违规的，代价比漏报大。
+  //
+  // 不放宽成「metadata 一律优先」：这几类是引擎在**结构化字段里点名**的原因，可信度高于
+  // 它自己合成的那句英文模板；别的 key 仍照旧「引擎说了原因就以引擎为准」，免得这条口变成
+  // metadata 全面压过引擎文案的通道。判据本身与上面 classifyOpenClawSafeRuntimeErrorMetadata
+  // 完全同源，这里只是把它的结论从「仅通用模板」提升为「无条件」。
+  if (
+    metadataClassifiedKey === CoworkErrorI18nKey.ModelResponseTimeout
+    || metadataClassifiedKey === CoworkErrorI18nKey.NetworkError
+  ) {
+    return buildResolvedRuntimeErrorFromKey(metadataClassifiedKey);
   }
 
   const classifiedKey = classifyErrorKey(normalized);
@@ -12512,6 +12571,53 @@ this.logAssistantModelLabel(
   }
 
   /**
+   * 「这一轮只承诺、不执行」的自动续写预算用尽 → 往会话里补一条**中性提示**。
+   *
+   * 为什么必须有这一条（2026-10-22 线上会话 f64a3efe，50 页 PPT）：这条链路与别的失败
+   * 出口**根本不同** —— 引擎报 `isError=false` / `stopReason=stop`，会话里一条错误都
+   * 没有，界面上是正常的「已完成」。所以预算烧完后如果什么都不写，用户看到的就是
+   * 「它说要开始做，然后就没有然后了」，只能自己猜着再发一遍「继续」（现场两次都是）。
+   *
+   * 与相邻两条的分工：
+   *   - surfaceSilentCronCompletion：cron 无人值守 run 正常静默（NO_REPLY）；
+   *   - writeRateLimitExhaustedNotice：cron 撞限流、重试额度用尽；
+   *   - 本条：普通对话里模型把「规划」当成交付，客户端的重试预算用尽。
+   * 三条同构（`type:'system'` + 只带 errorKey），**都刻意不动会话 status** —— 理由同
+   * writeRateLimitExhaustedNotice 那段：这一轮失败/成功早由各自的出口结算过，这里只是
+   * 补一句人能读懂的话。
+   *
+   * ⚠️ 只带 errorKey、**不带 `metadata.error`**：`isCoworkErrorBearingMessage` 判据是
+   * `type` +（`isError` 或 `metadata.error`），所以这条永远不会进错误组、错误条、失败
+   * 计数，只渲染成对话流里一条中性提示条 —— 这一轮在引擎那边是成功的，渲染成红色待办
+   * 会误导用户去点那颗「重试」（它重跑的是整个任务）。
+   *
+   * `reason` 只用来写日志：线上要能分辨「会话总步数硬闸用尽」与「手选态不许换模型」，
+   * 两者对用户是同一句话，对排查是两回事。
+   */
+  private surfaceStalledTurnRetriesExhausted(
+    sessionId: string,
+    reason: 'total-budget' | 'switch-not-allowed',
+  ): void {
+    if (!this.store.getSession(sessionId)) return;
+
+    const content = t(CoworkErrorI18nKey.TurnRetriesExhausted);
+    if (this.findAlreadySurfacedError(sessionId, content)) return;
+
+    const noticeMessage = this.store.addMessage(sessionId, {
+      type: 'system',
+      content,
+      metadata: { errorKey: CoworkErrorI18nKey.TurnRetriesExhausted },
+    });
+    console.warn(
+      '[OpenClawRuntime] turn auto-retry budget exhausted on a deferred-execution promise; surfacing a notice.',
+      `sessionId=${sessionId}`,
+      `reason=${reason}`,
+    );
+    this.emit('message', sessionId, noticeMessage);
+    this.notifySessionsChanged(sessionId);
+  }
+
+  /**
    * 这一轮里是否已经报过同一条错误（同一次失败的多条出口合并）。
    *
    * 判据两层：
@@ -15973,6 +16079,29 @@ this.logAssistantModelLabel(
       return;
     }
 
+    // 2026-10-22（线上 50 页 PPT 现场）：本轮有工具工作，模型却以「让我…／先…」这类
+    // 将来时承诺收尾、同轮零 tool call —— 它把规划当成了交付。引擎报 isError=false，
+    // 所以自愈链原先在 classifyTurnRetryFailure 那一步就判它「形态未知」（返回 null），
+    // 一个字都不做，整轮静默收工；现场用户两次都是自己猜着发「继续」才推动的，
+    // 而「继续」恰恰是有效的。这里把它接进既有预算 —— 重发的是
+    // buildTurnRecoveryPrompt 包出来的「从中断处继续」，不是重放（依据同 10-20 那条注释）。
+    if (
+      !turn.stopRequested
+      && this.hasTurnToolWork(sessionId, turn)
+      && looksLikeDeferredExecutionPromise(visibleFinalTextForDecision)
+    ) {
+      if (this.maybeAutoRetryTurn(sessionId, turn, { stalledWithoutToolCall: true })) {
+        return;
+      }
+      console.warn(
+        '[OpenClawRuntime] a turn ended on a deferred-execution promise but no auto-retry took over; '
+        + 'completing it as-is.',
+        `sessionId=${sessionId}`,
+        `runId=${payload.runId ?? turn.runId}`,
+        `visibleTextLen=${visibleFinalTextForDecision.trim().length}`,
+      );
+    }
+
     this.deferChatFinalCompletion(sessionId, turn, payload.runId ?? turn.runId);
   }
 
@@ -16805,6 +16934,13 @@ this.logAssistantModelLabel(
       errorMessage?: string | null;
       stopReason?: string | null;
       emptyResponse?: boolean;
+      /**
+       * 承诺句收尾（2026-10-22 线上）：本轮有工具工作，模型却以「让我…／先…」这类
+       * 将来时承诺结束、同轮零 tool call。引擎报 isError=false，所以既没有错误文本、
+       * stopReason 也不是 error —— 不传这一位，分类会把它判成「形态未知」而不重试。
+       * 判据与取窄的理由见 coworkTurnRecovery 的 looksLikeDeferredExecutionPromise。
+       */
+      stalledWithoutToolCall?: boolean;
       /** chat 载荷里的结构化失败字段（failoverReason / 403 / failureKind / stopReason）
        *  —— 归类优先看它。用本文件的 OpenClawSafeRuntimeErrorMetadata：它比
        *  coworkAutoFailover 的结构子集多带 stopReason，调用点直接传归一化结果即可。 */
@@ -16967,6 +17103,7 @@ this.logAssistantModelLabel(
         providerRuntimeFailureKind: input.errorMetadata?.providerRuntimeFailureKind,
         provider: input.errorMetadata?.provider,
         httpCode: input.errorMetadata?.httpCode,
+        stalledWithoutToolCall: input.stalledWithoutToolCall === true,
       });
     const plan = resolveTurnRetryPlan({
       errorMessage: input.errorMessage,
@@ -16997,6 +17134,20 @@ this.logAssistantModelLabel(
         `[CoworkTurnRetry] session=${sessionId} not auto-retrying (reason=${plan.reason}); `
         + 'surfacing the terminal state.',
       );
+      // 承诺句收尾那条链路（2026-10-22）**引擎认为这一轮成功**，会话里没有任何错误条 ——
+      // 预算烧完之后原本什么都不留下：界面照常「已完成」，用户只能自己猜着发「继续」
+      //（现场两次都是这么推动的）。所以这里补一条对话流里的中性提示，与用户 2026-10-19
+      // 定的口径一致（「先自动重试3次，失败再友好提示」）。
+      //
+      // 只认**真预算用尽**这两类：`not-eligible` / `account` 不该出现在这条链路上，
+      // `retry-disabled` / `switch-disabled` 走的是 notRetrying 那条（根本到不了这里），
+      // 而它们本来就该静默 —— COWORK_TURN_RECOVERY=0 必须能一键回退到「改了跟没改一样」。
+      if (
+        input.stalledWithoutToolCall === true
+        && (plan.reason === 'total-budget' || plan.reason === 'switch-not-allowed')
+      ) {
+        this.surfaceStalledTurnRetriesExhausted(sessionId, plan.reason);
+      }
       return false;
     }
 

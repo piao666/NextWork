@@ -240,6 +240,17 @@ export type TurnRetryEligibilityInput = {
   /** provider 名（如 lobsterai-server）与 HTTP 码，用于识别「后端下线模型」。 */
   provider?: string | null;
   httpCode?: string | null;
+  /**
+   * 承诺句收尾：本轮有工具工作，模型却以「让我…／先…」这类将来时承诺结束，
+   * 同轮零 tool call —— 它把规划当成了交付。
+   *
+   * 这是本类型里唯一**由客户端自己判定**的失败形态：引擎那边一切正常
+   * （isError=false / aborted=false），所以既没有错误文本、stopReason 也不是
+   * error —— 不加这一位，classifyTurnRetryFailure 会把它归进「形态未知」而不重试
+   * （2026-10-22 线上 50 页 PPT 那个现场就是这么静默收工的）。判据见
+   * looksLikeDeferredExecutionPromise。
+   */
+  stalledWithoutToolCall?: boolean;
 };
 
 /**
@@ -281,6 +292,11 @@ export function classifyTurnRetryFailure(
 
   if (message) return 'retryable';
   if (input.stopReason?.trim() === 'error') return 'retryable';
+  // 承诺句收尾（2026-10-22）：引擎认为这一轮正常跑完了，所以上面两条都拿不到信号。
+  // 但它**明确属于「这一轮没拿到结果」**，按本模块 2026-10-14 那条口径（默认重试，
+  // 只在明确知道重试无意义时才排除）应当进重试集合 —— 重发的是「从中断处继续」，
+  // 不是重放。放在最后：真实的错误文本 / stopReason=error 一律优先按原分类走。
+  if (input.stalledWithoutToolCall) return 'retryable';
   return null;
 }
 
@@ -386,4 +402,34 @@ export function buildTurnRecoveryPrompt(originalPrompt: string): string {
     '请继续完成之前的任务；已完成的部分不要重复，从中断处继续。',
     ...(trimmed ? ['原始任务要求如下：', trimmed] : []),
   ].join('\n');
+}
+
+/**
+ * 这一跳的可见文本，是不是「只报计划、不动手」的承诺句收尾（2026-10-22 线上新增）。
+ *
+ * 现场（会话 f64a3efe，50 页 PPT 长任务）：长上下文下模型把「规划」当成了交付 ——
+ * 末跳 content 只有 text 块、零 toolCall、stopReason=stop、output 仅 1017 / 1650
+ * tokens（离上限差得远，所以既不是截断也不是超时），结尾停在
+ *   「…由于时间关系，我先规划好，然后开始构建。让我先把蓝版整体解到新目录…先解包蓝版。」
+ *   「我来构造函数生成单个卡片 XML。让我写这个生成脚本。」
+ * 引擎那边报 isError=false，客户端又只认「短收尾」，于是整轮静默收工，
+ * 用户只能自己猜着再发一遍「继续」（现场两次都是这样才被推动的）。
+ *
+ * 判据刻意**取窄**：只看尾部窗口，且尾部一旦出现完成态标记就一律不算。
+ * 取窄的代价只是少一次自动续写；取宽的代价是给一个**已经做完**的任务白追一轮
+ * （模型还得再解释一遍「已完成」），那比漏判更伤。
+ */
+const DEFERRED_PROMISE_TAIL_WINDOW = 160;
+/** 将来时承诺引导词 —— 模型用它们引出「下一步要动手」。 */
+const DEFERRED_PROMISE_MARKERS =
+  /(?:让我|我来|接下来|下面我|先(?:把|去|来|解|看|写|做|处理|构造|生成|执行|打包|跑|试|规划|整理|提取|读))/;
+/** 完成态标记 —— 尾部出现它们就说明这是收工总结，不是承诺。 */
+const DEFERRED_PROMISE_COMPLETION_MARKERS =
+  /(?:已完成|已全部|已经完成|完成了|搞定了|做好了|改好了|打包完成|已生成|已更新|已交付|已保存|已输出)/;
+
+export function looksLikeDeferredExecutionPromise(text: string): boolean {
+  const tail = text.trimEnd().slice(-DEFERRED_PROMISE_TAIL_WINDOW);
+  if (!tail) return false;
+  if (DEFERRED_PROMISE_COMPLETION_MARKERS.test(tail)) return false;
+  return DEFERRED_PROMISE_MARKERS.test(tail);
 }

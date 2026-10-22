@@ -385,7 +385,7 @@ test('端到端 · 限流这类普通错误不该被提问卡片接管', () => {
     {
       id: 'e1',
       type: 'system',
-      content: '模型响应超时，请稍后重试。',
+      content: '模型响应超时，请稍后重试，或更换模型。',
       timestamp: 2,
       metadata: { error: 'LLM idle timeout', isError: true },
     },

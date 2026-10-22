@@ -410,6 +410,29 @@ export const CoworkErrorI18nKey = {
    */
   CronSilentCompletion: 'coworkErrorCronSilentCompletion',
   /**
+   * 普通对话里那一轮「只承诺、不执行」，客户端的自动续写预算已经用尽 —— 补一条中性提示。
+   *
+   * 与 CronRateLimitExhausted **同构**（都是「客户端自己那条重试链路走完了 → 说清状况 +
+   * 给出路」），但**这条压根不是错误**：现场（2026-10-22 会话 f64a3efe，50 页 PPT 长任务）
+   * 引擎报的是 `isError=false` / `stopReason=stop`，会话里没有任何错误条 —— 模型把「规划」
+   * 当成了交付，末跳零 tool call 就收了工（收尾原文「…由于时间关系，我先规划好，然后开始
+   * 构建。…先解包蓝版。」），两次都靠用户自己发「继续」才推动。客户端已经自动续写了
+   * 3 次（auto 态还会换模型再试），再让用户「稍后重试」等于让他把那 3 次从头再撞一遍 ——
+   * 所以文案的落点是**换模型 / 稍后再发起**，与用户 2026-10-19 定下的口径一致
+   *（原话「先自动重试3次，失败再友好提示」）。
+   *
+   * 落点在 openclawRuntimeAdapter 的 surfaceStalledTurnRetriesExhausted，由
+   * maybeAutoRetryTurn 的 give-up 分支唤起 —— 只认 `stalledWithoutToolCall` 那条链路
+   * **且真预算用尽**（total-budget / switch-not-allowed）；`retry-disabled` 那种被开关
+   * 关掉的不发，COWORK_TURN_RECOVERY=0 必须能一键回退到「改了跟没改一样」。
+   *
+   * ⚠️ 只带 errorKey、**不带 `metadata.error`**（与 CronSilentCompletion 同构）：这样它
+   * 永远不进错误组、错误条、失败计数，只渲染成对话流里一条中性的提示条。这一轮在引擎那边
+   * 是**成功**的，把它渲染成红色待办会误导用户去点「重试」（那颗按钮重跑的是整个任务）。
+   * 会话 status 同样**刻意不动**（理由同 CronRateLimitExhausted 那段）。
+   */
+  TurnRetriesExhausted: 'coworkErrorTurnRetriesExhausted',
+  /**
    * 引擎拒收了一条**没有 agent 归属**的会话 key。
    *
    * 引擎原文（客户机 2026-10-19 16:22:59 逐字）：

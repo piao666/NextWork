@@ -27,7 +27,7 @@ test('尾部有未处理的错误时才给出可重试的错误状态', () => {
   ]);
 
   expect(result?.messageId).toBe('e1');
-  expect(result?.title).toBe('模型响应超时，请稍后重试。');
+  expect(result?.title).toBe('模型响应超时，请稍后重试，或更换模型。');
   expect(result?.retryPrompt).toBe('帮我看下这个');
   expect(result?.detailLine).toBeNull();
 });

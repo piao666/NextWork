@@ -163,6 +163,25 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
   const findMarketplaceForInstalledSkill = useCallback((installedSkill: Skill): MarketplaceSkill | undefined => (
     marketplaceSkills.find(skill => matchesInstalledMarketplaceSkill(skill, installedSkill))
   ), [marketplaceSkills]);
+
+  /**
+   * An install/upgrade can report success while the copy on disk is still the
+   * previous build — the 2026-10-22 report, where a green "技能更新完成" toast
+   * left the card on v2.0.0 and still offering 更新. Two ways in: the zip
+   * download used to be served out of Chromium's HTTP cache (see
+   * skillManager.downloadZipUrl), and cpRecursiveSync skips files that already
+   * exist on disk. Either one leaves the marketplace version (fetched over node
+   * https, never cached) ahead of the installed one, which is exactly the state
+   * the user sees as "更新完成但没变". Treat that as a failure instead of a
+   * success. Skills that declare no version are skipped — there is nothing to
+   * compare against, so they can never be flagged by mistake.
+   */
+  const landedVersionIsStale = useCallback((marketplaceSkill: MarketplaceSkill, skills: Skill[]): boolean => {
+    if (!marketplaceSkill.version) return false;
+    const landed = skills.find(skill => matchesInstalledMarketplaceSkill(marketplaceSkill, skill))?.version;
+    if (!landed) return false;
+    return compareVersions(landed, marketplaceSkill.version) < 0;
+  }, []);
   const addSkillButtonRef = useRef<HTMLButtonElement>(null);
   const importInputRef = useRef<HTMLInputElement>(null);
 
@@ -731,6 +750,19 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
       }
       if (result.skills) {
         dispatch(setSkills(result.skills));
+        if (landedVersionIsStale(skill, result.skills)) {
+          setSkillActionError(
+            i18nService.t('skillVersionNotAdvanced').replace('{version}', installedSkill?.version ?? ''),
+          );
+          reportSkillAction('upgrade_failed', {
+            source: 'skills_manager',
+            activeTab,
+            result: 'failed',
+            errorCode: 'version_not_advanced',
+            ...getMarketplaceSkillAnalyticsParams(skill, installedSkill),
+          });
+          return;
+        }
       }
       reportSkillAction('upgrade_success', {
         source: 'skills_manager',
@@ -873,6 +905,19 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
       }
       if (result.skills) {
         dispatch(setSkills(result.skills));
+        if (landedVersionIsStale(skill, result.skills)) {
+          setSkillActionError(
+            i18nService.t('skillVersionNotAdvanced').replace('{version}', installedSkill?.version ?? ''),
+          );
+          reportSkillAction('marketplace_install_failed', {
+            source: 'skills_manager',
+            activeTab,
+            result: 'failed',
+            errorCode: 'version_not_advanced',
+            ...getMarketplaceSkillAnalyticsParams(skill, installedSkill),
+          });
+          return;
+        }
       }
       reportSkillAction('marketplace_install_success', {
         source: 'skills_manager',

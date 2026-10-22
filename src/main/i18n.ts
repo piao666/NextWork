@@ -252,7 +252,13 @@ browserCredentialApprovalHeader: '保存的登录信息',
     coworkErrorGatewayDisconnected: 'AI 引擎连接中断，请重试。',
     coworkErrorServiceRestart: 'AI 引擎正在重启，请稍后重试。',
     coworkErrorGatewayDraining: 'AI 引擎正在重启中，请稍等片刻后重试。',
-    coworkErrorModelResponseTimeout: '模型响应超时，请稍后重试。',
+    // 2026-10-22 补「或更换模型」。改因：上游 504 现场（诊断包 ac62432f）里引擎把
+    // nginx 120s 网关超时回成 HTML 页，客户端原有判据认不出超时，用户只看到
+    // 「模型请求失败…展开技术详情看看具体原因」——把判断推回给了用户。补上超时归类后
+    // （见 classifyOpenClawSafeRuntimeErrorMetadata 的 isTimeoutFailure），这句就是用户
+    // 唯一的行动指引，得说清两条路：等一下，或者换个模型。与 coworkErrorRateLimit 的
+    // 「或者切换其他模型」同一口径。⚠️ 必须与 renderer/services/i18n.ts 逐字相同。
+    coworkErrorModelResponseTimeout: '模型响应超时，请稍后重试，或更换模型。',
     coworkErrorNetworkError: '网络连接失败，请检查网络设置后重试。',
     coworkErrorRateLimit: '访问流量太密集啦，短暂等待后重试，或者切换其他模型',
     coworkErrorModelOverloaded: '模型服务当前繁忙或容量不足，请稍后重试。',
@@ -376,6 +382,15 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // 要说清的是「为什么界面上什么都没有」：模型判断无需回复，所以这轮正常结束了。
     // 落点与判据见 CoworkErrorI18nKey.CronSilentCompletion。
     coworkErrorCronSilentCompletion: '这个任务这一轮没有需要发送的内容，模型判断无需回复，已正常完成。',
+    // 普通对话里那一轮「只承诺、不执行」（模型把规划当成交付，末跳零 tool call），
+    // 客户端的自动续写预算已经烧完 —— 补一条**中性提示**（不是错误条）。文案沿用
+    // CronRateLimitExhausted 那套口径：说清状况（没真正往下做）+ 给出路（换模型 /
+    // 稍后再发起），**刻意不提「重试」** —— 客户端已经把 3 次重试撞完了，再让用户
+    // 自己点一次等于把那 3 次从头再撞一遍。落点与判据见
+    // CoworkErrorI18nKey.TurnRetriesExhausted。
+    // ⚠️ 与 renderer 侧一字不差（渲染侧判「这条说没说清原因」是整句比对，分叉就永远
+    // 比不中）；也**刻意不带插值**（渲染侧 t(key) 不支持参数，会露出占位符）。
+    coworkErrorTurnRetriesExhausted: '这一轮停在了“准备开始”上，没真正往下做，自动续写几次仍未推进。可以给这次任务换个模型，或者稍后再发起一次。',
     // 引擎拒收了一条没有 agent 归属的会话 key（多 agent 机器上的老会话，claude_session_id
     // 里还是裸 uuid）。文案只讲用户能验证的三件事：谁的问题（这个对话）、能做什么（重试）、
     // 重试也不行时的退路（新建对话）。**刻意不写「模型」「网络」**——它俩都不是原因，
@@ -882,7 +897,9 @@ browserCredentialApprovalHeader: 'Saved login',
     coworkErrorGatewayDisconnected: 'AI engine connection lost. Please retry.',
     coworkErrorServiceRestart: 'AI engine is restarting. Please try again later.',
     coworkErrorGatewayDraining: 'AI engine is restarting. Please wait a moment and try again.',
-    coworkErrorModelResponseTimeout: 'The model response timed out. Please try again.',
+    // 2026-10-22: added "or switch to a different model" alongside the Chinese copy
+    // (upstream 504 diagnosis bundle ac62432f). Keep identical to renderer/services/i18n.ts.
+    coworkErrorModelResponseTimeout: 'The model response timed out. Please try again, or switch to a different model.',
     coworkErrorNetworkError: 'Network connection failed. Please check your network settings and try again.',
     coworkErrorFileWriteFailed: 'File write failed. Check that the save path exists, or try another file name.',
     coworkErrorRateLimit: 'Too many requests. Please try again later.',
@@ -970,6 +987,13 @@ browserCredentialApprovalHeader: 'Saved login',
     // the task again — there was nothing to deliver, so a rerun lands in the same place. See
     // CoworkErrorI18nKey.CronSilentCompletion.
     coworkErrorCronSilentCompletion: 'This run had nothing to send. The model judged no reply was needed, so it finished normally.',
+    // A turn ended on a "here is what I am about to do" promise with no tool call at all, and
+    // the client's automatic continuation budget is now spent. Following the
+    // CronRateLimitExhausted pattern: state the situation, then point at the way out
+    // (different model / start it again later). Deliberately does NOT say "retry" — the
+    // client already burned three automatic attempts, so a manual retry is the one thing
+    // known not to help. See CoworkErrorI18nKey.TurnRetriesExhausted.
+    coworkErrorTurnRetriesExhausted: 'This turn stopped at "about to start" without actually doing the work, and several automatic continuations did not move it forward. Try giving this task a different model, or start it again later.',
     // The engine refused a session key that carries no agent namespace (an old conversation
     // whose claude_session_id is still a bare uuid on a multi-agent machine). Says only what
     // the user can act on: which conversation, retry, and the fallback if retrying fails.

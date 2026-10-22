@@ -989,6 +989,26 @@ const readSkillDirIdentity = (skillDir: string): { id: string; skillKey: string 
   }
 };
 
+/**
+ * Version of a skill directory, for install/upgrade logs. Reads the same
+ * frontmatter fields parseSkillDir does, so the number here is the number the
+ * card will show — which makes "source package vs. what actually landed"
+ * decidable from a single log line on a customer machine, instead of inferring.
+ */
+const readSkillDirVersionForLog = (skillDir: string): string => {
+  try {
+    const raw = fs.readFileSync(path.join(skillDir, SKILL_FILE_NAME), 'utf8');
+    const { frontmatter } = parseFrontmatter(raw);
+    const meta = frontmatter.metadata as Record<string, unknown> | undefined;
+    const version = frontmatter.version ?? meta?.version;
+    if (typeof version === 'string') return version;
+    if (typeof version === 'number') return String(version);
+    return 'none';
+  } catch {
+    return 'unreadable';
+  }
+};
+
 type SkillRuntimeRequirements = {
   bins: string[];
   anyBins: string[];
@@ -1927,10 +1947,36 @@ const isRemoteZipUrl = (source: string): boolean => {
   }
 };
 
+/**
+ * Downloads a skill zip through Chromium's network stack (session.fetch), so the
+ * HTTP cache has to be explicitly disabled here.
+ *
+ * Skill zips live at a fixed OSS path (`prod/skills/<name>.zip`) that gets
+ * overwritten in place, and Aliyun OSS answers them with no Cache-Control and no
+ * Expires — only a Last-Modified. Chromium treats that shape as heuristically
+ * fresh, so re-installing the same URL could be served entirely from the local
+ * cache and quietly land the previous build. That is the 2026-10-22 "升级完成但
+ * 版本没变 / 重装还是旧版" report: the marketplace list is fetched with node
+ * `https.get` (no cache) and shows 2.1.0, while the zip came back from cache as
+ * 2.0.0, so the installed card kept offering 更新 forever. Overwriting the
+ * upload never helped because the URL never changes.
+ *
+ * no-store plus the no-cache request headers ask Chromium to skip the cache, and
+ * the cache-busting query below makes it unconditional: Electron's net.fetch is
+ * not guaranteed to forward RequestInit.cache, but a unique URL can never hit an
+ * existing cache entry. OSS ignores the extra parameter and answers 200 with the
+ * current object either way (verified against both prod skill zips).
+ */
 const downloadZipUrl = async (zipUrl: string, tempRoot: string): Promise<string> => {
-  const response = await session.defaultSession.fetch(zipUrl, {
+  const bustedUrl = `${zipUrl}${zipUrl.includes('?') ? '&' : '?'}t=${Date.now()}`;
+  const response = await session.defaultSession.fetch(bustedUrl, {
     method: 'GET',
-    headers: { 'User-Agent': 'LobsterAI Skill Downloader' },
+    cache: 'no-store',
+    headers: {
+      'User-Agent': 'LobsterAI Skill Downloader',
+      'Cache-Control': 'no-cache',
+      'Pragma': 'no-cache',
+    },
   });
 
   if (!response.ok) {
@@ -3094,6 +3140,10 @@ export class SkillManager {
         cleanupPath = null;
         return { success: false, error: t('skillErrNoSkillMd') };
       }
+      console.log('[SkillManager] downloadSkill: staged %d dir(s) from %s → %j',
+        skillDirs.length,
+        localSource,
+        skillDirs.map(dir => `${path.basename(dir)}@v${readSkillDirVersionForLog(dir)}`));
 
       const installedIdentitySnapshot = new Set(
         this.listSkills().map(skill => canonicalSkillKey(skill.skillKey, skill.id)),
@@ -3173,7 +3223,14 @@ export class SkillManager {
           continue;
         }
         const targetDir = resolveWithin(root, canonicalKey);
+        console.log('[SkillManager] installing "%s": targetExists=%s source=v%s',
+          canonicalKey, fs.existsSync(targetDir), readSkillDirVersionForLog(skillDir));
         cpRecursiveSync(skillDir, targetDir);
+        console.log('[SkillManager] installed "%s": source=v%s landed=v%s at %s',
+          canonicalKey,
+          readSkillDirVersionForLog(skillDir),
+          readSkillDirVersionForLog(targetDir),
+          targetDir);
         installedCount += 1;
         try {
           this.ensureSkillChineseFields(targetDir);
@@ -3356,7 +3413,8 @@ export class SkillManager {
         cleanupPath = null;
         return { success: false, error: `Update package does not contain exactly one matching skill: ${skillId}` };
       }
-      console.log('[SkillUpgrade] staged package dir: %s {%s}', matchingSkillDir, describeSkillDirForLog(matchingSkillDir));
+      console.log('[SkillUpgrade] staged package dir: %s v=%s {%s}',
+        matchingSkillDir, readSkillDirVersionForLog(matchingSkillDir), describeSkillDirForLog(matchingSkillDir));
 
       // Security scan
       let auditReport: SkillSecurityReport | null = null;
