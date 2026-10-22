@@ -174,6 +174,17 @@ import type {
   SkinGetActiveResponse,
   SkinListResponse,
 } from '../../shared/skin/types';
+import type {
+  SkillHistoryScanResult,
+  SkillProposalApplyResult,
+  SkillProposalEvaluateResult,
+  SkillProposalInspectResult,
+  SkillProposalListResult,
+  SkillProposalRecord,
+  SkillProposalRequestRevisionResult,
+  SkillWorkshopIpcResponse,
+  SkillWorkshopSettings,
+} from '../../shared/skills/workshop';
 import type { CoworkTempDirPreview } from './cowork';
 interface ApiResponse {
   ok: boolean;
@@ -713,6 +724,47 @@ interface IElectronAPI {
     fetchCustomMarketplace: () => Promise<{ success: boolean; data?: any; error?: string }>;
     refreshPluginSkillIds: () => Promise<{ success: boolean; pluginSkillIds?: string[]; error?: string }>;
     onChanged: (callback: () => void) => () => void;
+  };
+  /** 技能自进化（进化工坊），全部转发引擎 skills.proposals.* */
+  skillWorkshop: {
+    list: (options?: { agentId?: string }) => Promise<SkillWorkshopIpcResponse<SkillProposalListResult>>;
+    inspect: (options: {
+      agentId?: string;
+      proposalId: string;
+    }) => Promise<SkillWorkshopIpcResponse<SkillProposalInspectResult>>;
+    apply: (options: {
+      agentId?: string;
+      proposalId: string;
+      expectedRevisionHash: string;
+    }) => Promise<SkillWorkshopIpcResponse<SkillProposalApplyResult>>;
+    reject: (options: {
+      agentId?: string;
+      proposalId: string;
+      expectedRevisionHash: string;
+      reason?: string;
+    }) => Promise<SkillWorkshopIpcResponse<SkillProposalRecord>>;
+    evaluate: (options: {
+      agentId?: string;
+      proposalId: string;
+      expectedRevisionHash?: string;
+    }) => Promise<SkillWorkshopIpcResponse<SkillProposalEvaluateResult>>;
+    requestRevision: (options: {
+      agentId?: string;
+      coworkSessionId: string;
+      proposalId: string;
+      expectedRevisionHash: string;
+      instructions: string;
+      idempotencyKey: string;
+    }) => Promise<SkillWorkshopIpcResponse<SkillProposalRequestRevisionResult>>;
+    historyStatus: (options?: { agentId?: string }) => Promise<SkillWorkshopIpcResponse<SkillHistoryScanResult>>;
+    historyScan: (options?: {
+      agentId?: string;
+      direction?: 'older' | 'newer';
+    }) => Promise<SkillWorkshopIpcResponse<SkillHistoryScanResult>>;
+    getSettings: () => Promise<SkillWorkshopIpcResponse<SkillWorkshopSettings>>;
+    setSettings: (
+      patch: { autonomousEnabled?: boolean },
+    ) => Promise<SkillWorkshopIpcResponse<SkillWorkshopSettings>>;
   };
   mcp: {
     list: () => Promise<{ success: boolean; servers?: McpServerConfigIPC[]; error?: string }>;

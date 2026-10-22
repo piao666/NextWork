@@ -1,57 +1,71 @@
 /**
- * 【Demo】进化工坊「列表」—— 原型「自进化-列表页」（图 9）。
+ * 进化工坊「列表」—— 对应 openclaw 的 board 模式（原型「自进化-列表页」）。
  *
- * 需求 3.3.1：历史扫描过的会话与提案按状态归档；提案详情支持 应用 / 修改 / 拒绝。
- * 「已隔离」这个 tab 需求文档里没定义进入条件，demo 保留 tab 并做空态。
+ * 数据全部来自引擎：列表来自 skills.proposals.list，右侧详情来自 skills.proposals.inspect。
+ * 本组件不发请求，只呈现 + 回调；请求编排在 WorkshopView。
+ *
+ * 动作文案沿用原型列表详情的一套（应用 / 修改 / 拒绝），看板那套是另一套
+ * （使用它 / 调整它 / 跳过）——openclaw 英文侧同样两套，不是设计疏漏。
  */
-import { ArrowDownIcon, ArrowUpIcon, MagnifyingGlassIcon } from '@heroicons/react/24/outline';
+import {
+  ArrowDownIcon,
+  ArrowUpIcon,
+  MagnifyingGlassIcon,
+  ShieldCheckIcon,
+} from '@heroicons/react/24/outline';
 import React, { useMemo, useState } from 'react';
 
-import { type Proposal, PROPOSAL_STATUS_LABEL, type ProposalStatus } from './mockProposals';
+import type {
+  SkillProposalInspectResult,
+  SkillProposalManifestEntry,
+  SkillProposalStatus,
+} from '../../../shared/skills/workshop';
+import {
+  formatAgeLabel,
+  formatEditedAt,
+  PROPOSAL_TABS,
+  proposalStatusStyle,
+  type ProposalTabKey,
+  RECENCY_GROUP_ORDER,
+  recencyGroupOf,
+  SCAN_STATE_LABEL,
+  SKILL_PROPOSAL_STATUS_LABEL,
+  sourceSessionLabel,
+} from './proposalView';
 
 interface ProposalListProps {
-  proposals: Proposal[];
+  proposals: SkillProposalManifestEntry[];
   selectedId: string | null;
   onSelect: (id: string) => void;
-  onApply: (proposal: Proposal) => void;
-  onAdjust: (proposal: Proposal) => void;
-  onReject: (proposal: Proposal) => void;
+  /** 当前选中提案的 inspect 结果；未加载完为 null */
+  detail: SkillProposalInspectResult | null;
+  detailLoading: boolean;
+  detailError: string | null;
+  /** 有请求在飞时禁用动作按钮，避免乐观锁连撞 */
+  busy: boolean;
+  onApply: (entry: SkillProposalManifestEntry) => void;
+  onAdjust: (entry: SkillProposalManifestEntry) => void;
+  onReject: (entry: SkillProposalManifestEntry) => void;
+  onEvaluate: (entry: SkillProposalManifestEntry) => void;
 }
-
-type TabKey = 'all' | ProposalStatus;
-
-const TABS: { key: TabKey; label: string }[] = [
-  { key: 'all', label: '全部' },
-  { key: 'pending', label: '待处理' },
-  { key: 'applied', label: '已应用' },
-  { key: 'rejected', label: '已拒绝' },
-  { key: 'isolated', label: '已隔离' },
-  { key: 'outdated', label: '已过时' },
-];
-
-/** 原型按「今天 / 更早」两段分组 */
-const groupOf = (proposal: Proposal): string => (/[mh]/.test(proposal.age) ? '今天' : '本周较早时候');
-
-const STATUS_STYLE: Record<ProposalStatus, { color: string; background: string }> = {
-  pending: { color: '#FF9719', background: 'rgba(255,151,25,0.12)' },
-  applied: { color: '#12B76A', background: 'rgba(18,183,106,0.12)' },
-  rejected: { color: '#6B6B6B', background: 'rgba(107,107,107,0.12)' },
-  isolated: { color: '#8B8FA4', background: 'rgba(139,143,164,0.12)' },
-  outdated: { color: '#8B8FA4', background: 'rgba(139,143,164,0.12)' },
-};
 
 const ProposalList: React.FC<ProposalListProps> = ({
   proposals,
   selectedId,
   onSelect,
+  detail,
+  detailLoading,
+  detailError,
+  busy,
   onApply,
   onAdjust,
   onReject,
+  onEvaluate,
 }) => {
-  const [activeTab, setActiveTab] = useState<TabKey>('pending');
+  const [activeTab, setActiveTab] = useState<ProposalTabKey>('pending');
   const [search, setSearch] = useState('');
 
-  const countOf = (key: TabKey): number =>
+  const countOf = (key: ProposalTabKey): number =>
     key === 'all' ? proposals.length : proposals.filter((p) => p.status === key).length;
 
   const filtered = useMemo(() => {
@@ -59,18 +73,25 @@ const ProposalList: React.FC<ProposalListProps> = ({
     return proposals.filter((p) => {
       if (activeTab !== 'all' && p.status !== activeTab) return false;
       if (!q) return true;
-      return p.title.toLowerCase().includes(q) || p.summary.toLowerCase().includes(q);
+      return (
+        p.title.toLowerCase().includes(q) ||
+        p.description.toLowerCase().includes(q) ||
+        p.skillKey.toLowerCase().includes(q)
+      );
     });
   }, [proposals, activeTab, search]);
 
-  const groups = useMemo(() => {
-    const order = ['今天', '本周较早时候'];
-    return order
-      .map((name) => ({ name, items: filtered.filter((p) => groupOf(p) === name) }))
-      .filter((g) => g.items.length > 0);
-  }, [filtered]);
+  const groups = useMemo(
+    () =>
+      RECENCY_GROUP_ORDER.map((name) => ({
+        name,
+        items: filtered.filter((p) => recencyGroupOf(p.updatedAt) === name),
+      })).filter((g) => g.items.length > 0),
+    [filtered],
+  );
 
   const flat = useMemo(() => groups.flatMap((g) => g.items), [groups]);
+  // 选中项可能因为切 tab 掉出当前列表，此时回落到第一条，避免右侧空着。
   const selected = flat.find((p) => p.id === selectedId) ?? flat[0] ?? null;
   const selectedIdx = selected ? flat.findIndex((p) => p.id === selected.id) : -1;
 
@@ -80,11 +101,14 @@ const ProposalList: React.FC<ProposalListProps> = ({
     onSelect(flat[next].id);
   };
 
+  const record = detail?.record ?? null;
+  const supportFileCount = record?.supportFiles?.length ?? 0;
+
   return (
     <div className="flex h-full min-h-0 flex-col px-8 pb-6">
       {/* 状态 tab */}
       <div className="flex shrink-0 items-center gap-7 border-b border-border pb-2.5">
-        {TABS.map((tab) => (
+        {PROPOSAL_TABS.map((tab) => (
           <button
             key={tab.key}
             type="button"
@@ -121,7 +145,11 @@ const ProposalList: React.FC<ProposalListProps> = ({
           <div className="min-h-0 flex-1 overflow-y-auto pr-1">
             {flat.length === 0 ? (
               <div className="flex h-full items-center justify-center rounded-xl border border-dashed border-border px-4 text-center text-[13px] text-secondary">
-                {activeTab === 'isolated' ? '暂无已隔离的提案（需求未定义进入条件）' : '没有符合条件的提案'}
+                {activeTab === 'quarantined'
+                  ? '没有已隔离的提案。提案在应用前重跑安全扫描未通过时才会被隔离。'
+                  : activeTab === 'stale'
+                    ? '没有已过时的提案。目标技能或支持文件在提案生成后被改动过，才会标记为已过时。'
+                    : '没有符合条件的提案'}
               </div>
             ) : (
               groups.map((group) => (
@@ -144,9 +172,9 @@ const ProposalList: React.FC<ProposalListProps> = ({
                           )}
                           <span className="min-w-0 flex-1">
                             <span className="block truncate text-[13px] font-medium text-foreground">{item.title}</span>
-                            <span className="mt-0.5 block truncate text-xs text-secondary">{item.summary}</span>
+                            <span className="mt-0.5 block truncate text-xs text-secondary">{item.description}</span>
                           </span>
-                          <span className="shrink-0 text-xs text-muted">{item.age}</span>
+                          <span className="shrink-0 text-xs text-muted">{formatAgeLabel(item.updatedAt)}</span>
                         </button>
                       );
                     })}
@@ -169,19 +197,18 @@ const ProposalList: React.FC<ProposalListProps> = ({
                     <h3 className="truncate text-lg font-semibold text-foreground" title={selected.title}>
                       {selected.title}
                     </h3>
-                    <span
-                      className="shrink-0 rounded px-1.5 py-0.5 text-[11px]"
-                      style={STATUS_STYLE[selected.status]}
-                    >
-                      {PROPOSAL_STATUS_LABEL[selected.status]}
+                    <span className="shrink-0 rounded px-1.5 py-0.5 text-[11px]" style={proposalStatusStyle(selected.status)}>
+                      {SKILL_PROPOSAL_STATUS_LABEL[selected.status]}
                     </span>
                   </div>
-                  <p className="mt-1.5 text-[13px] leading-[20px] text-secondary">{selected.summary}</p>
+                  <p className="mt-1.5 text-[13px] leading-[20px] text-secondary">{selected.description}</p>
                   <div className="mt-2 flex flex-wrap items-center gap-x-2 text-xs text-muted">
-                    <span>{selected.editedAt}</span>
-                    <span>· v{selected.version}</span>
-                    <span>· {selected.supportFileCount} 个支持文件</span>
-                    <span>· 来源会话：{selected.sourceSession}</span>
+                    <span>{formatEditedAt(record?.updatedAt ?? selected.updatedAt)}</span>
+                    <span>· v{record?.proposedVersion ?? '—'}</span>
+                    {record && <span>· {supportFileCount} 个支持文件</span>}
+                    {record?.origin?.sessionKey && (
+                      <span>· 来源会话：{sourceSessionLabel(record.origin.sessionKey)}</span>
+                    )}
                   </div>
                 </div>
                 <div className="flex shrink-0 items-center gap-1">
@@ -207,59 +234,89 @@ const ProposalList: React.FC<ProposalListProps> = ({
               </div>
 
               <div className="mx-5 mt-4 min-h-0 flex-1 overflow-y-auto rounded-xl bg-surface-raised px-4 py-3">
-                <div className="mb-2 text-sm font-medium text-foreground">{selected.title}</div>
-                <pre className="whitespace-pre-wrap text-xs leading-5 text-secondary">{selected.content}</pre>
-
-                {selected.revisions.length > 0 && (
-                  <div className="mt-4 border-t border-border pt-3">
-                    <div className="text-xs font-medium text-foreground">修订记录</div>
-                    <ul className="mt-1.5 space-y-1">
-                      {selected.revisions.map((rev) => (
-                        <li key={rev.version} className="text-xs text-secondary">
-                          · v{rev.version}（{rev.at}）：{rev.note}
-                        </li>
-                      ))}
-                    </ul>
+                {detailLoading && !detail ? (
+                  <div className="py-8 text-center text-xs text-secondary">正在读取提案内容…</div>
+                ) : detailError ? (
+                  <div className="py-8 text-center text-xs" style={{ color: '#E5484D' }}>
+                    {detailError}
                   </div>
+                ) : (
+                  <>
+                    <pre className="whitespace-pre-wrap text-xs leading-5 text-secondary">{detail?.content ?? ''}</pre>
+
+                    {/* 扫描结果与状态原因：已隔离/已过时的解释都在这里，不能省——
+                        否则用户只看到「已过时」三个字，不知道目标技能被谁改了。 */}
+                    {record && (
+                      <div className="mt-4 space-y-1 border-t border-border pt-3">
+                        <div className="flex items-center gap-1.5 text-xs text-secondary">
+                          <ShieldCheckIcon className="h-3.5 w-3.5" />
+                          <span>{SCAN_STATE_LABEL[record.scan.state]}</span>
+                          {record.scan.state !== 'pending' && (
+                            <span className="text-muted">
+                              · {record.scan.critical} 严重 / {record.scan.warn} 警告 / {record.scan.info} 提示
+                            </span>
+                          )}
+                        </div>
+                        {record.statusReason && (
+                          <div className="text-xs text-secondary">状态原因：{record.statusReason}</div>
+                        )}
+                        {record.evaluation && (
+                          <div className="text-xs text-secondary">
+                            评测：
+                            {record.evaluation.outcomes
+                              .map((o) => `${o.evaluatorId}=${o.result?.decision ?? o.status}`)
+                              .join('、') || '无评测器'}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
 
               <div className="flex items-center justify-between px-5 py-4">
                 <div className="min-w-0 text-xs text-secondary">
-                  {selected.decisionNote ?? (selected.status === 'pending' ? '等待审核' : '')}
+                  {record?.statusReason ?? (selected.status === 'pending' ? '等待审核' : '')}
                 </div>
                 {selected.status === 'pending' ? (
                   <div className="flex shrink-0 items-center gap-2">
                     <button
                       type="button"
+                      onClick={() => onEvaluate(selected)}
+                      disabled={busy}
+                      className="rounded-lg border border-border px-4 py-2 text-sm font-medium text-foreground transition-colors hover:bg-surface-raised disabled:opacity-50"
+                    >
+                      评测
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => onApply(selected)}
-                      className="rounded-lg bg-primary px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-primary-hover"
+                      disabled={busy || !detail?.revisionHash}
+                      title={detail?.revisionHash ? undefined : '尚未取到提案版本哈希，无法应用'}
+                      className="rounded-lg bg-primary px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-primary-hover disabled:opacity-50"
                     >
                       应用
                     </button>
                     <button
                       type="button"
                       onClick={() => onAdjust(selected)}
-                      className="rounded-lg border border-border px-4 py-2 text-sm font-medium text-foreground transition-colors hover:bg-surface-raised"
+                      disabled={busy}
+                      className="rounded-lg border border-border px-4 py-2 text-sm font-medium text-foreground transition-colors hover:bg-surface-raised disabled:opacity-50"
                     >
                       修改
                     </button>
                     <button
                       type="button"
                       onClick={() => onReject(selected)}
-                      className="rounded-lg border border-border px-4 py-2 text-sm font-medium text-foreground transition-colors hover:bg-surface-raised"
+                      disabled={busy || !detail?.revisionHash}
+                      title={detail?.revisionHash ? undefined : '尚未取到提案版本哈希，无法拒绝'}
+                      className="rounded-lg border border-border px-4 py-2 text-sm font-medium text-foreground transition-colors hover:bg-surface-raised disabled:opacity-50"
                     >
                       拒绝
                     </button>
                   </div>
                 ) : (
-                  <button
-                    type="button"
-                    onClick={() => onAdjust(selected)}
-                    className="shrink-0 rounded-lg border border-border px-4 py-2 text-sm font-medium text-foreground transition-colors hover:bg-surface-raised"
-                  >
-                    修改
-                  </button>
+                  <div className="shrink-0 text-xs text-muted">该提案已是终态</div>
                 )}
               </div>
             </>
@@ -271,3 +328,5 @@ const ProposalList: React.FC<ProposalListProps> = ({
 };
 
 export default ProposalList;
+
+export type { SkillProposalStatus };

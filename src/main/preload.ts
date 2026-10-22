@@ -132,6 +132,7 @@ import {
   type SiteUpdateAccessStatusInput,
   type SiteUpdateTitleInput,
 } from '../shared/site/constants';
+import { SkillWorkshopIpcChannel } from '../shared/skills/workshop';
 import { SkinIpc } from '../shared/skin/constants';
 import type {
   SkinApplyResponse,
@@ -196,6 +197,37 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.on('skills:changed', handler);
       return () => ipcRenderer.removeListener('skills:changed', handler);
     },
+  },
+  skillWorkshop: {
+    list: (options?: { agentId?: string }) =>
+      ipcRenderer.invoke(SkillWorkshopIpcChannel.List, options),
+    inspect: (options: { agentId?: string; proposalId: string }) =>
+      ipcRenderer.invoke(SkillWorkshopIpcChannel.Inspect, options),
+    apply: (options: { agentId?: string; proposalId: string; expectedRevisionHash: string }) =>
+      ipcRenderer.invoke(SkillWorkshopIpcChannel.Apply, options),
+    reject: (options: {
+      agentId?: string;
+      proposalId: string;
+      expectedRevisionHash: string;
+      reason?: string;
+    }) => ipcRenderer.invoke(SkillWorkshopIpcChannel.Reject, options),
+    evaluate: (options: { agentId?: string; proposalId: string; expectedRevisionHash?: string }) =>
+      ipcRenderer.invoke(SkillWorkshopIpcChannel.Evaluate, options),
+    requestRevision: (options: {
+      agentId?: string;
+      coworkSessionId: string;
+      proposalId: string;
+      expectedRevisionHash: string;
+      instructions: string;
+      idempotencyKey: string;
+    }) => ipcRenderer.invoke(SkillWorkshopIpcChannel.RequestRevision, options),
+    historyStatus: (options?: { agentId?: string }) =>
+      ipcRenderer.invoke(SkillWorkshopIpcChannel.HistoryStatus, options),
+    historyScan: (options?: { agentId?: string; direction?: 'older' | 'newer' }) =>
+      ipcRenderer.invoke(SkillWorkshopIpcChannel.HistoryScan, options),
+    getSettings: () => ipcRenderer.invoke(SkillWorkshopIpcChannel.GetSettings),
+    setSettings: (patch: { autonomousEnabled?: boolean }) =>
+      ipcRenderer.invoke(SkillWorkshopIpcChannel.SetSettings, patch),
   },
   mcp: {
     list: () => ipcRenderer.invoke(McpIpcChannel.List),

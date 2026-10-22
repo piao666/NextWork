@@ -1,0 +1,293 @@
+/**
+ * 技能自进化（进化工坊）IPC —— 把引擎的 skills.proposals.* 转发给渲染层。
+ *
+ * 契约见 src/shared/skills/workshop.ts 顶部注释；这里只做三件事：
+ *   ① 引擎就绪闸（没就绪就回 engineNotReady，别让渲染层把「引擎没起」报成「操作失败」）
+ *   ② 把网关错误压成 { error, code }（乐观锁冲突靠 details.code 判，不能按文案匹配）
+ *   ③ 自主进化开关落客户端配置 → 触发配置同步（引擎侧不看这个字段时默认是 auto，会
+ *      自动应用提案，所以必须显式下发）
+ *
+ * 注意 historyScan 是一次**长耗时阻塞调用**（引擎内部跑一整个模型 run，且同方向并发会
+ * 被去重复用、反方向并发直接 reject），所以它的超时给得比其他方法宽得多，前端靠 await
+ * 而不是轮询拿结果——引擎没有进度/ job id 的对外接口。
+ */
+import { ipcMain } from 'electron';
+
+import {
+  type SkillHistoryScanResult,
+  type SkillProposalApplyResult,
+  type SkillProposalEvaluateResult,
+  type SkillProposalInspectResult,
+  type SkillProposalListResult,
+  type SkillProposalRecord,
+  type SkillProposalRequestRevisionResult,
+  SkillWorkshopIpcChannel,
+  type SkillWorkshopIpcResponse,
+  type SkillWorkshopSettings,
+} from '../../../shared/skills/workshop';
+
+export interface SkillWorkshopHandlerDeps {
+  getOpenClawRuntimeAdapter: () => {
+    connectGatewayIfNeeded: () => Promise<void>;
+    getEngineStatusSnapshot: () => { phase: string };
+    getGatewayClient: () => {
+      request: <T = Record<string, unknown>>(
+        method: string,
+        params?: unknown,
+        opts?: { timeoutMs?: number },
+      ) => Promise<T>;
+    } | null;
+  } | null;
+  getSettings: () => SkillWorkshopSettings;
+  saveSettings: (patch: Partial<SkillWorkshopSettings>) => void;
+  /**
+   * 把本产品的会话 id 换成引擎能路由的 sessionKey。格式权威在
+   * openclawChannelSessionSync.resolveEngineSessionKey（裸 uuid 会被引擎拒收），
+   * 所以不在这里拼字符串，也不让渲染层自己拼。
+   */
+  resolveSessionKey: (coworkSessionId: string) => { sessionKey: string; agentId: string } | null;
+  /** 配置变更后推给引擎。restartGatewayIfRunning 走既有护栏（有活跃任务会推迟）。 */
+  syncOpenClawConfig: (options: {
+    reason: string;
+    restartGatewayIfRunning?: boolean;
+  }) => Promise<{ success: boolean; changed: boolean }>;
+}
+
+const DEFAULT_TIMEOUT_MS = 20_000;
+/**
+ * historyScan 内部是一个完整模型 run，扫描越多会话越久。既不能像普通 RPC 那样 20s 掐死，
+ * 也不该无限等——30 分钟封顶，超出说明引擎卡住了，让它失败比让界面永远转圈好。
+ */
+const HISTORY_SCAN_TIMEOUT_MS = 30 * 60_000;
+/** 修订请求同样要起一个完整 agent run，但比全历史扫描轻，2 分钟封顶。 */
+const REQUEST_REVISION_TIMEOUT_MS = 120_000;
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  Boolean(value && typeof value === 'object' && !Array.isArray(value));
+
+const errorMessage = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error);
+
+/**
+ * 引擎错误码。优先取 details.code：乐观锁冲突时顶层 code 是通用的 INVALID_REQUEST，
+ * 真正的判据 SKILL_PROPOSAL_REVISION_CHANGED 在 details 里。
+ */
+const gatewayErrorCode = (error: unknown): string | undefined => {
+  if (!isRecord(error)) return undefined;
+  const details = error.details;
+  if (isRecord(details) && typeof details.code === 'string' && details.code) {
+    return details.code;
+  }
+  return typeof error.code === 'string' && error.code ? error.code : undefined;
+};
+
+export function registerSkillWorkshopHandlers(deps: SkillWorkshopHandlerDeps): void {
+  const { getOpenClawRuntimeAdapter } = deps;
+
+  /**
+   * 统一的网关调用 + 响应包装。注意这里**不做** skills:refreshPluginSkillIds 那种「只认
+   * running」的硬闸：那条闸是为了挡住 App 挂载期的无条件连接（会把网关 fork 在配置同步
+   * 之前，触发引擎整杀重启）。本组 IPC 全部由用户点击触发，跟 skills:setEnabled 同类，
+   * 按需连接是对的。
+   */
+  const respond = async <T>(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs: number = DEFAULT_TIMEOUT_MS,
+  ): Promise<SkillWorkshopIpcResponse<T>> => {
+    const adapter = getOpenClawRuntimeAdapter();
+    if (!adapter) {
+      return { success: false, error: 'openclaw-runtime-unavailable', engineNotReady: true };
+    }
+    try {
+      await adapter.connectGatewayIfNeeded();
+    } catch (error) {
+      return { success: false, error: errorMessage(error), engineNotReady: true };
+    }
+    const client = adapter.getGatewayClient();
+    if (!client) {
+      return { success: false, error: 'gateway-client-not-connected', engineNotReady: true };
+    }
+    try {
+      const value = await client.request<T>(method, params, { timeoutMs });
+      return { success: true, data: value };
+    } catch (error) {
+      const code = gatewayErrorCode(error);
+      return {
+        success: false,
+        error: errorMessage(error),
+        ...(code ? { code } : {}),
+      };
+    }
+  };
+
+  /**
+   * agentId 省略时引擎取默认 agent，所以参数可以为空对象。全部走这个 helper，
+   * 避免各处手写 `...(agentId ? { agentId } : {})` 时漏一处导致打到错的 agent。
+   */
+  const withAgent = (agentId: string | undefined, params: Record<string, unknown>) =>
+    agentId ? { agentId, ...params } : params;
+
+  ipcMain.handle(
+    SkillWorkshopIpcChannel.List,
+    async (_event, options?: { agentId?: string }): Promise<SkillWorkshopIpcResponse<SkillProposalListResult>> =>
+      respond<SkillProposalListResult>(
+        'skills.proposals.list',
+        withAgent(options?.agentId, {}),
+      ),
+  );
+
+  ipcMain.handle(
+    SkillWorkshopIpcChannel.Inspect,
+    async (
+      _event,
+      options: { agentId?: string; proposalId: string },
+    ): Promise<SkillWorkshopIpcResponse<SkillProposalInspectResult>> =>
+      respond<SkillProposalInspectResult>(
+        'skills.proposals.inspect',
+        withAgent(options?.agentId, { proposalId: options?.proposalId }),
+      ),
+  );
+
+  ipcMain.handle(
+    SkillWorkshopIpcChannel.Apply,
+    async (
+      _event,
+      options: { agentId?: string; proposalId: string; expectedRevisionHash: string },
+    ): Promise<SkillWorkshopIpcResponse<SkillProposalApplyResult>> =>
+      respond<SkillProposalApplyResult>(
+        'skills.proposals.apply',
+        withAgent(options?.agentId, {
+          proposalId: options?.proposalId,
+          expectedRevisionHash: options?.expectedRevisionHash,
+        }),
+      ),
+  );
+
+  ipcMain.handle(
+    SkillWorkshopIpcChannel.Reject,
+    async (
+      _event,
+      options: { agentId?: string; proposalId: string; expectedRevisionHash: string; reason?: string },
+    ): Promise<SkillWorkshopIpcResponse<SkillProposalRecord>> =>
+      // reject 返回的是裸 record，不是包装对象——别照 apply 的壳去解。
+      respond<SkillProposalRecord>(
+        'skills.proposals.reject',
+        withAgent(options?.agentId, {
+          proposalId: options?.proposalId,
+          expectedRevisionHash: options?.expectedRevisionHash,
+          ...(options?.reason ? { reason: options.reason } : {}),
+        }),
+      ),
+  );
+
+  ipcMain.handle(
+    SkillWorkshopIpcChannel.Evaluate,
+    async (
+      _event,
+      options: { agentId?: string; proposalId: string; expectedRevisionHash?: string },
+    ): Promise<SkillWorkshopIpcResponse<SkillProposalEvaluateResult>> =>
+      respond<SkillProposalEvaluateResult>(
+        'skills.proposals.evaluate',
+        withAgent(options?.agentId, {
+          proposalId: options?.proposalId,
+          ...(options?.expectedRevisionHash
+            ? { expectedRevisionHash: options.expectedRevisionHash }
+            : {}),
+        }),
+      ),
+  );
+
+  ipcMain.handle(
+    SkillWorkshopIpcChannel.RequestRevision,
+    async (
+      _event,
+      options: {
+        agentId?: string;
+        /** 本产品的会话 id。引擎要求 sessionKey 必填——修订请求是被转发进 chat.send 执行的。 */
+        coworkSessionId: string;
+        proposalId: string;
+        expectedRevisionHash: string;
+        instructions: string;
+        idempotencyKey: string;
+      },
+    ): Promise<SkillWorkshopIpcResponse<SkillProposalRequestRevisionResult>> => {
+      const resolved = deps.resolveSessionKey(options?.coworkSessionId);
+      if (!resolved) {
+        return { success: false, error: `cowork-session-not-found:${options?.coworkSessionId}` };
+      }
+      return respond<SkillProposalRequestRevisionResult>(
+        'skills.proposals.requestRevision',
+        {
+          agentId: options?.agentId ?? resolved.agentId,
+          proposalId: options?.proposalId,
+          expectedRevisionHash: options?.expectedRevisionHash,
+          instructions: options?.instructions,
+          sessionKey: resolved.sessionKey,
+          sessionId: options?.coworkSessionId,
+          idempotencyKey: options?.idempotencyKey,
+        },
+        // 修订要起一整个 agent run，给宽一点。
+        REQUEST_REVISION_TIMEOUT_MS,
+      );
+    },
+  );
+
+  ipcMain.handle(
+    SkillWorkshopIpcChannel.HistoryStatus,
+    async (_event, options?: { agentId?: string }): Promise<SkillWorkshopIpcResponse<SkillHistoryScanResult>> =>
+      respond<SkillHistoryScanResult>(
+        'skills.proposals.historyStatus',
+        withAgent(options?.agentId, {}),
+      ),
+  );
+
+  ipcMain.handle(
+    SkillWorkshopIpcChannel.HistoryScan,
+    async (
+      _event,
+      options?: { agentId?: string; direction?: 'older' | 'newer' },
+    ): Promise<SkillWorkshopIpcResponse<SkillHistoryScanResult>> =>
+      respond<SkillHistoryScanResult>(
+        'skills.proposals.historyScan',
+        withAgent(options?.agentId, options?.direction ? { direction: options.direction } : {}),
+        HISTORY_SCAN_TIMEOUT_MS,
+      ),
+  );
+
+  ipcMain.handle(
+    SkillWorkshopIpcChannel.GetSettings,
+    async (): Promise<SkillWorkshopIpcResponse<SkillWorkshopSettings>> => {
+      try {
+        return { success: true, data: deps.getSettings() };
+      } catch (error) {
+        return { success: false, error: errorMessage(error) };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    SkillWorkshopIpcChannel.SetSettings,
+    async (
+      _event,
+      patch: Partial<SkillWorkshopSettings>,
+    ): Promise<SkillWorkshopIpcResponse<SkillWorkshopSettings>> => {
+      try {
+        deps.saveSettings(patch);
+      } catch (error) {
+        return { success: false, error: errorMessage(error) };
+      }
+      // 配置已经落盘，接下来推给引擎。推失败不回滚本地设置：本地是权威值，下次任意一次
+      // 配置同步都会把它再带过去，回滚只会让用户看到开关自己弹回去。
+      try {
+        await deps.syncOpenClawConfig({
+          reason: 'skill-workshop-settings',
+          restartGatewayIfRunning: true,
+        });
+      } catch (error) {
+        console.warn('[skill-workshop] config sync after settings change failed:', error);
+      }
+      return { success: true, data: deps.getSettings() };
+    },
+  );
+}

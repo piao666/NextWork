@@ -1,23 +1,27 @@
 /**
- * 【Demo】「调整提案」弹窗 —— 原型「自进化-调整他」（图 11）。
+ * 【进化工坊】「调整提案」弹窗 —— 原型「自进化-调整他」。
  *
- * 需求 3.3.1：调整它 → 弹出可编辑框；文档补充说明「提案保持待处理状态，工作坊将创建一个修订版本」。
- * demo 只把修订记录写进本地 state，不落盘、不通知引擎。
+ * 提交后由 WorkshopView 调引擎 skills.proposals.requestRevision：提案保持 pending，
+ * 引擎起一个 agent run 去产出修订版本。本组件只管收集这段说明文字。
  */
 import { XMarkIcon } from '@heroicons/react/24/outline';
 import React, { useState } from 'react';
 
-import type { Proposal } from './mockProposals';
-
 interface AdjustProposalDialogProps {
-  proposal: Proposal;
+  proposalTitle: string;
+  submitting: boolean;
   onClose: () => void;
   onSubmit: (note: string) => void;
 }
 
 const isDarkMode = (): boolean => document.documentElement.classList.contains('dark');
 
-const AdjustProposalDialog: React.FC<AdjustProposalDialogProps> = ({ proposal, onClose, onSubmit }) => {
+const AdjustProposalDialog: React.FC<AdjustProposalDialogProps> = ({
+  proposalTitle,
+  submitting,
+  onClose,
+  onSubmit,
+}) => {
   const [note, setNote] = useState('');
 
   return (
@@ -31,8 +35,8 @@ const AdjustProposalDialog: React.FC<AdjustProposalDialogProps> = ({ proposal, o
             <div className="text-xs font-medium" style={{ color: 'var(--lobster-primary-hover)' }}>
               调整提案
             </div>
-            <h3 className="mt-1 truncate text-lg font-semibold text-foreground" title={proposal.title}>
-              {proposal.title}
+            <h3 className="mt-1 truncate text-lg font-semibold text-foreground" title={proposalTitle}>
+              {proposalTitle}
             </h3>
           </div>
           <button type="button" onClick={onClose} className="p-1 rounded-lg hover:bg-surface-raised" aria-label="关闭">
@@ -69,10 +73,10 @@ const AdjustProposalDialog: React.FC<AdjustProposalDialogProps> = ({ proposal, o
           <button
             type="button"
             onClick={() => onSubmit(note.trim())}
-            disabled={!note.trim()}
+            disabled={!note.trim() || submitting}
             className="rounded-lg bg-primary px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-primary-hover disabled:opacity-50"
           >
-            发送修订
+            {submitting ? '提交中…' : '发送修订'}
           </button>
         </div>
       </div>

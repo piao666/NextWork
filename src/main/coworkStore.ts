@@ -22,6 +22,10 @@ import {
   type CoworkGoal,
   normalizeCoworkGoal,
 } from '../shared/cowork/goal';
+// 「这一条消息属于哪一轮定时任务 run」。同一个 run 的全部 assistant 消息共用同一个值，
+// 权威 entry 由 openclawCronRunHistorySync.withCronRunHistoryMetadata 打上、本地行由
+// app 落库时打上 —— 两侧同源同名（见 shared/cowork/openclawCronSessionKey.ts）。
+import { OpenClawCronRunMetadataKey } from '../shared/cowork/openclawCronSessionKey';
 import {
   COWORK_RAIL_TOOLTIP_PREVIEW_MAX_LENGTH,
   type CoworkMessageRailIndexItem,
@@ -34,10 +38,6 @@ import {
 // 续接会话的标题生成：「（续）」会累积成「（续）（续）」，改为编号（续1）/(续2)。
 // 判据与理由见该文件头。
 import { buildContinuationSessionTitle } from '../shared/cowork/sessionContinuationTitle';
-// 「这一条消息属于哪一轮定时任务 run」。同一个 run 的全部 assistant 消息共用同一个值，
-// 权威 entry 由 openclawCronRunHistorySync.withCronRunHistoryMetadata 打上、本地行由
-// app 落库时打上 —— 两侧同源同名（见 shared/cowork/openclawCronSessionKey.ts）。
-import { OpenClawCronRunMetadataKey } from '../shared/cowork/openclawCronSessionKey';
 import type {
   KitReference,
   ResolvedKitCapabilities,
@@ -141,6 +141,9 @@ const DEFAULT_DREAMING_ENABLED = false;
 const DEFAULT_DREAMING_FREQUENCY = '0 3 * * *';
 const DEFAULT_DREAMING_MODEL = '';
 const DEFAULT_DREAMING_TIMEZONE = '';
+
+// 技能自进化「自主进化」默认开，理由见 CoworkConfig.skillWorkshopAutonomousEnabled 的注释。
+const DEFAULT_SKILL_WORKSHOP_AUTONOMOUS_ENABLED = true;
 
 // Regexes and helper inlined from the removed coworkMemoryExtractor module.
 // Used only by shouldAutoDeleteMemoryText() during startup memory cleanup.
@@ -798,6 +801,16 @@ export interface CoworkConfig {
   dreamingFrequency: string;
   dreamingModel: string;
   dreamingTimezone: string;
+  /**
+   * 技能自进化（进化工坊）的「自主进化」开关。见 shared/skills/workshop.ts 的
+   * SKILL_WORKSHOP_AUTONOMOUS_*：开 → 引擎侧 skills.workshop.autonomous.mode = propose，
+   * 关 → off。
+   *
+   * 默认 true 的两个理由：① 原型上这个开关是开着的；② 引擎不管这个字段时默认是 auto
+   * （提案过扫描后**自动应用**），对带审核队列的客户端来说比 propose 更激进——显式写
+   * propose 反而更安全。
+   */
+  skillWorkshopAutonomousEnabled: boolean;
 }
 
 export type CoworkConfigUpdate = Partial<Pick<
@@ -823,6 +836,7 @@ CoworkConfig,
   | 'dreamingFrequency'
   | 'dreamingModel'
   | 'dreamingTimezone'
+  | 'skillWorkshopAutonomousEnabled'
 >>;
 
 export type PluginSource = 'npm' | 'clawhub' | 'git' | 'local' | 'openclaw';
@@ -3038,6 +3052,7 @@ this.writeSessionProjections([id], () => {
       'dreamingFrequency',
       'dreamingModel',
       'dreamingTimezone',
+      'skillWorkshopAutonomousEnabled',
     ] as const;
     const configRows = this.getAll<{ key: string; value: string }>(
       `SELECT key, value FROM cowork_config
@@ -3077,6 +3092,7 @@ this.writeSessionProjections([id], () => {
       dreamingFrequency: cfg.get('dreamingFrequency') || DEFAULT_DREAMING_FREQUENCY,
       dreamingModel: cfg.get('dreamingModel') || DEFAULT_DREAMING_MODEL,
       dreamingTimezone: cfg.get('dreamingTimezone') || DEFAULT_DREAMING_TIMEZONE,
+      skillWorkshopAutonomousEnabled: parseBooleanConfig(cfg.get('skillWorkshopAutonomousEnabled'), DEFAULT_SKILL_WORKSHOP_AUTONOMOUS_ENABLED),
     };
   }
 
@@ -3145,6 +3161,9 @@ this.writeSessionProjections([id], () => {
     }
     if (config.dreamingTimezone !== undefined) {
       this.upsertConfig('dreamingTimezone', String(config.dreamingTimezone), now);
+    }
+    if (config.skillWorkshopAutonomousEnabled !== undefined) {
+      this.upsertConfig('skillWorkshopAutonomousEnabled', config.skillWorkshopAutonomousEnabled ? '1' : '0', now);
     }
   }
 

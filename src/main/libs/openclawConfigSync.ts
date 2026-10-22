@@ -47,6 +47,10 @@ import {
   supportsLobsterAIRequestOptionsV1,
 } from '../../shared/providers/lobsterAIRequestOptions';
 import type { ModelThinkingConfig } from '../../shared/providers/modelThinking';
+import {
+  SKILL_WORKSHOP_AUTONOMOUS_DISABLED_MODE,
+  SKILL_WORKSHOP_AUTONOMOUS_ENABLED_MODE,
+} from '../../shared/skills/workshop';
 import type { Agent, CoworkConfig, CoworkExecutionMode } from '../coworkStore';
 import { cpRecursiveSync } from '../fsCompat';
 import type { DiscordInstanceConfig, IMSettings, TelegramInstanceConfig } from '../im/types';
@@ -67,8 +71,8 @@ import {
   getCoworkOpenAICompatProxyBaseURL,
   getCoworkOpenAICompatProxyToken,
 } from './coworkOpenAICompatProxy';
-import { buildNextclawAgentCliEnvVars } from './nextclawAgentCli';
 import type { LobsterBrowserMcpStdioLaunch } from './lobsterBrowserMcpServer';
+import { buildNextclawAgentCliEnvVars } from './nextclawAgentCli';
 import {
   buildAgentEntry,
   buildManagedAgentEntries,
@@ -3563,6 +3567,14 @@ export class OpenClawConfigSync {
         },
         workshop: {
           allowSymlinkTargetWrites: true,
+          // 技能自进化（进化工坊）。引擎不看这个字段时的默认值是 auto——提案过扫描门控就
+          // **自动应用**，而本产品界面上有「使用它/调整它/跳过」的审核队列，语义冲突。
+          // 所以这里永远显式下发，不留给引擎默认。
+          autonomous: {
+            mode: coworkConfig.skillWorkshopAutonomousEnabled
+              ? SKILL_WORKSHOP_AUTONOMOUS_ENABLED_MODE
+              : SKILL_WORKSHOP_AUTONOMOUS_DISABLED_MODE,
+          },
         },
       },
       cron: {
@@ -5410,6 +5422,12 @@ export class OpenClawConfigSync {
         },
         workshop: {
           allowSymlinkTargetWrites: true,
+          // 与全量同步保持一致：最小化配置也不能留给引擎 auto 默认值（那等于自动应用提案）。
+          autonomous: {
+            mode: this.getCoworkConfig().skillWorkshopAutonomousEnabled
+              ? SKILL_WORKSHOP_AUTONOMOUS_ENABLED_MODE
+              : SKILL_WORKSHOP_AUTONOMOUS_DISABLED_MODE,
+          },
         },
       },
       // Don't enable plugins in minimal config — plugin loading via jiti happens

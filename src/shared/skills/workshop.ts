@@ -1,0 +1,250 @@
+/**
+ * 技能自进化（Skill Workshop）的跨进程契约。
+ *
+ * 权威来源是引擎侧，不是本文件：
+ * - 方法名 / 权限：openclaw/src/gateway/methods/core-descriptors.ts
+ * - 入参与结果 schema：openclaw/packages/gateway-protocol/src/schema/agents-models-skills.ts
+ * - 业务类型：openclaw/src/skills/workshop/types.ts
+ *
+ * 本文件只声明渲染层真正用到的字段。引擎 record 里还有 schema / createdBy / draftHash /
+ * autonomousCapture / originRunIds 等字段，那侧照给，我们不透传。
+ *
+ * 与引擎对齐时注意两处已知的「引擎类型 ⊃ 协议 schema」溢出，别按引擎源码硬编：
+ * - SkillProposalManifestEntry 我们有 workspaceMismatch / degradedState 两个可选字段
+ * - SkillProposalRecord.draftFile 引擎里是 "PROPOSAL.md" | `generations/<x>/PROPOSAL.md`，
+ *   出网关前被强制投影成 "PROPOSAL.md"
+ */
+
+/** IPC 通道。命名跟 skills:* 一脉相承，单独分组便于与技能增删改区分。 */
+export const SkillWorkshopIpcChannel = {
+  List: 'skillWorkshop:list',
+  Inspect: 'skillWorkshop:inspect',
+  Apply: 'skillWorkshop:apply',
+  Reject: 'skillWorkshop:reject',
+  Evaluate: 'skillWorkshop:evaluate',
+  RequestRevision: 'skillWorkshop:requestRevision',
+  HistoryStatus: 'skillWorkshop:historyStatus',
+  HistoryScan: 'skillWorkshop:historyScan',
+  GetSettings: 'skillWorkshop:getSettings',
+  SetSettings: 'skillWorkshop:setSettings',
+} as const;
+
+/**
+ * 提案状态。五处定义等价（引擎类型 / SQLite CHECK / 落盘 zod / 协议 typebox / 前端 union），
+ * 我们跟随协议层。
+ */
+export type SkillProposalStatus = 'pending' | 'applied' | 'rejected' | 'quarantined' | 'stale';
+
+export const SKILL_PROPOSAL_STATUS_LABEL: Record<SkillProposalStatus, string> = {
+  pending: '待处理',
+  applied: '已应用',
+  rejected: '已拒绝',
+  quarantined: '已隔离',
+  stale: '已过时',
+};
+
+/**
+ * 扫描门控状态，与上面的提案状态是两个不同枚举，别混。
+ * quarantined 表示 apply 前重跑扫描没过（安全扫描失败），由引擎侧写入。
+ */
+export type SkillProposalScanState = 'pending' | 'clean' | 'failed' | 'quarantined';
+
+export type SkillProposalKind = 'create' | 'update';
+
+export interface SkillProposalSupportFile {
+  path: string;
+  sizeBytes: number;
+  hash: string;
+  targetExisted?: boolean;
+  targetContentHash?: string;
+}
+
+export interface SkillProposalTarget {
+  skillName: string;
+  skillKey: string;
+  skillDir: string;
+  skillFile: string;
+  source?: string;
+  currentContentHash?: string;
+}
+
+export interface SkillProposalScanFinding {
+  ruleId: string;
+  severity: 'info' | 'warn' | 'critical';
+  file: string;
+  line: number;
+  message: string;
+  evidence: string;
+}
+
+export interface SkillProposalScan {
+  state: SkillProposalScanState;
+  scannedAt: string;
+  critical: number;
+  warn: number;
+  info: number;
+  findings: SkillProposalScanFinding[];
+}
+
+export interface SkillProposalEvaluationOutcome {
+  pluginId: string;
+  pluginVersion?: string;
+  evaluatorId: string;
+  status: 'completed' | 'skipped' | 'error';
+  result?: {
+    summary?: string;
+    evaluatorVersion?: string;
+    mode?: string;
+    decision?: 'pass' | 'revise' | 'block';
+    decisionReason?: string;
+  };
+  error?: string;
+}
+
+export interface SkillProposalEvaluation {
+  id: string;
+  proposedVersion: string;
+  revisionHash: string;
+  trigger: 'manual' | 'apply';
+  startedAt: string;
+  completedAt: string;
+  correlationId?: string;
+  targetTreeSha256?: string;
+  outcomes: SkillProposalEvaluationOutcome[];
+}
+
+/** 提案完整记录，apply / reject / evaluate 的返回主体。 */
+export interface SkillProposalRecord {
+  id: string;
+  kind: SkillProposalKind;
+  status: SkillProposalStatus;
+  title: string;
+  description: string;
+  createdAt: string;
+  updatedAt: string;
+  origin?: {
+    agentId?: string;
+    sessionKey?: string;
+    runId?: string;
+    messageId?: string;
+  };
+  proposedVersion: string;
+  draftFile: string;
+  draftHash: string;
+  supportFiles?: SkillProposalSupportFile[];
+  target: SkillProposalTarget;
+  scan: SkillProposalScan;
+  evaluation?: SkillProposalEvaluation;
+  goal?: string;
+  evidence?: string;
+  appliedAt?: string;
+  rejectedAt?: string;
+  quarantinedAt?: string;
+  staleAt?: string;
+  /** 状态原因。stale 的「目标技能已变更」、quarantined 的「扫描失败」都写在这里。 */
+  statusReason?: string;
+}
+
+/** list 返回的轻量条目，不含正文。 */
+export interface SkillProposalManifestEntry {
+  id: string;
+  kind: SkillProposalKind;
+  status: SkillProposalStatus;
+  title: string;
+  description: string;
+  skillName: string;
+  skillKey: string;
+  createdAt: string;
+  updatedAt: string;
+  scanState: SkillProposalScanState;
+  /** 引擎类型有、协议 schema 没有的溢出字段，防御性保留为可选 */
+  workspaceMismatch?: true;
+  degradedState?: 'draft-missing';
+}
+
+export interface SkillProposalListResult {
+  schema: string;
+  updatedAt: string;
+  proposals: SkillProposalManifestEntry[];
+}
+
+export interface SkillProposalInspectResult {
+  record: SkillProposalRecord;
+  /**
+   * 乐观锁用的哈希。引擎 inspect 必给，但协议 schema 标为可选、前端历史上按 null 处理，
+   * 所以这里也按可选收——拿不到就不发写请求，别拿 undefined 去撞乐观锁。
+   */
+  revisionHash?: string;
+  content: string;
+  supportFiles?: { path: string; content: string }[];
+}
+
+export interface SkillProposalApplyResult {
+  record: SkillProposalRecord;
+  targetSkillFile: string;
+}
+
+export interface SkillProposalEvaluateResult {
+  record: SkillProposalRecord;
+  evaluation: SkillProposalEvaluation;
+}
+
+export interface SkillProposalRequestRevisionResult {
+  runId: string;
+  status: 'started' | 'in_flight' | 'ok' | 'timeout' | 'error';
+}
+
+/** historyStatus 与 historyScan 返回同一个结构。 */
+export interface SkillHistoryScanResult {
+  schema: string;
+  hasScanned: boolean;
+  /** 累计已审阅会话数 */
+  reviewedSessions: number;
+  /** 累计已找到创意数 */
+  ideasFound: number;
+  hasMore: boolean;
+  lastScanReviewed: number;
+  lastScanIdeas: number;
+  lastScanAt?: string;
+  oldestReviewedAt?: string;
+  newestReviewedAt?: string;
+}
+
+/**
+ * 自主进化开关。引擎侧 skills.workshop.autonomous.mode 只有三态，界面上是一个开关，
+ * 这里显式记录映射，避免以后有人以为是布尔透传：
+ *   开 → propose（生成待处理提案，走人工审核）
+ *   关 → off（完全不自主捕获）
+ * auto（提案经扫描门控后自动 apply）本产品不暴露，因为界面上有审核队列，语义冲突。
+ */
+export type SkillWorkshopAutonomousMode = 'off' | 'propose' | 'auto';
+
+export const SKILL_WORKSHOP_AUTONOMOUS_ENABLED_MODE: SkillWorkshopAutonomousMode = 'propose';
+export const SKILL_WORKSHOP_AUTONOMOUS_DISABLED_MODE: SkillWorkshopAutonomousMode = 'off';
+
+export interface SkillWorkshopSettings {
+  autonomousEnabled: boolean;
+}
+
+/**
+ * 乐观锁冲突的判据。引擎在 details.code 里给 SKILL_PROPOSAL_REVISION_CHANGED，
+ * 并附 expected/current 两个哈希；message 文本本身不可靠，别按文案匹配。
+ */
+export const SKILL_PROPOSAL_REVISION_CHANGED_CODE = 'SKILL_PROPOSAL_REVISION_CHANGED';
+
+export interface SkillProposalRevisionChangedDetails {
+  code: typeof SKILL_PROPOSAL_REVISION_CHANGED_CODE;
+  expectedRevisionHash?: string;
+  currentRevisionHash?: string;
+}
+
+/** 所有 workshop IPC 的统一返回外壳。 */
+export interface SkillWorkshopIpcResponse<T> {
+  success: boolean;
+  data?: T;
+  error?: string;
+  /** 引擎错误码，如 INVALID_REQUEST；乐观锁冲突时为 SKILL_PROPOSAL_REVISION_CHANGED */
+  code?: string;
+  /** 引擎就绪闸拦下来的情形，渲染层据此提示「引擎未就绪」而不是「操作失败」 */
+  engineNotReady?: boolean;
+}

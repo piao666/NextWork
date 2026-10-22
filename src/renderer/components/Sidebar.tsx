@@ -42,7 +42,7 @@ interface SidebarProps {
   onShowLogin?: () => void;
   systemName?: string | null;
   appVersion?: string;
-  activeView: 'cowork' | 'skills' | 'scheduledTasks' | 'kits' | 'mcp' | 'agents' | 'sites' | 'library' | 'workshop';
+  activeView: 'cowork' | 'skills' | 'scheduledTasks' | 'kits' | 'mcp' | 'agents' | 'sites' | 'library';
   onShowSkills: () => void;
   onShowMcp: () => void;
   onShowKits: () => void;
@@ -807,8 +807,7 @@ const Sidebar: React.FC<SidebarProps> = ({
               setIsSearchOpen(false);
               onShowWorkshop();
             }}
-            className={activeView === 'workshop' ? activeSidebarNavItemClassName : sidebarNavItemClassName}
-            aria-current={activeView === 'workshop' ? 'page' : undefined}
+            className={sidebarNavItemClassName}
             title="进化工坊"
           >
             <svg

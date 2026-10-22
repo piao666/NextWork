@@ -37,7 +37,6 @@ import Tooltip, { TooltipPosition } from '../ui/Tooltip';
 import WindowTitleBar from '../window/WindowTitleBar';
 import AgentAvatar from './AgentAvatar';
 import AgentCreateModal from './AgentCreateModal';
-import AgentDistillModalDemo from './AgentDistillModalDemo';
 import AgentSettingsPanel from './AgentSettingsPanel';
 import AgentSkillSelector from './AgentSkillSelector';
 
@@ -208,8 +207,6 @@ const AgentsView: React.FC<AgentsViewProps> = ({
   const [searchKeyword, setSearchKeyword] = useState<string>(''); // 搜索关键�?
   const [refreshMarketTrigger, setRefreshMarketTrigger] = useState<number>(0); // 用于触发市场数据刷新
   const [isCreateOpen, setIsCreateOpen] = useState(false);
-  // 【Demo】1030 需求的新版「新建数字分身」表单入口，设计未定稿，只有 UI 不接保存链路
-  const [isDistillDemoOpen, setIsDistillDemoOpen] = useState(false);
   const [settingsAgentId, setSettingsAgentId] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [showCreateSuccessToast, setShowCreateSuccessToast] = useState(false);
@@ -1160,17 +1157,6 @@ const AgentsView: React.FC<AgentsViewProps> = ({
             <EmployeeIcon name={EmployeeIconName.Add} className="h-4 w-4 shrink-0" />
             <span className="whitespace-nowrap">{i18nService.t('add')}</span>
           </button>
-          {/* 【Demo】1030 需求的新版「新建数字分身」表单，设计定稿后并入上面的「添加」流程 */}
-          {isEmployeeListTab(activeTab) && (
-            <button
-              type="button"
-              data-employee-distill-demo="true"
-              onClick={() => setIsDistillDemoOpen(true)}
-              className="flex h-8 shrink-0 items-center justify-center gap-1 rounded-lg border border-dashed border-[#294AFB] px-3 text-[13px] leading-[22px] text-[#294AFB] transition-colors hover:bg-[rgba(41,74,251,0.06)] dark:border-primary dark:text-primary"
-            >
-              <span className="whitespace-nowrap">数字分身表单 Demo</span>
-            </button>
-          )}
           {isMac && <WindowTitleBar inline />}
         </div>
       </div>
@@ -1240,11 +1226,6 @@ const AgentsView: React.FC<AgentsViewProps> = ({
         isOpen={isCreateOpen}
         onClose={() => setIsCreateOpen(false)}
         onCreateSuccess={() => setShowCreateSuccessToast(true)}
-      />
-      {/* 【Demo】1030 需求的新版新建数字分身表单，独立入口，不接保存链路 */}
-      <AgentDistillModalDemo
-        isOpen={isDistillDemoOpen}
-        onClose={() => setIsDistillDemoOpen(false)}
       />
       <AgentSettingsPanel
         agentId={settingsAgentId}

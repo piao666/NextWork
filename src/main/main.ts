@@ -254,7 +254,7 @@ import {
 } from './ipcHandlers/scheduledTask';
 import { registerSessionDiagnosticsHandlers } from './ipcHandlers/sessionDiagnostics';
 import { registerSiteIpcHandlers } from './ipcHandlers/site';
-import { registerSkillHandlers } from './ipcHandlers/skills';
+import { registerSkillHandlers, registerSkillWorkshopHandlers } from './ipcHandlers/skills';
 import { LibraryIndexService } from './library/libraryIndexService';
 import { registerLibraryIpcHandlers } from './library/libraryIpc';
 import { LibraryLocalStore } from './library/libraryLocalStore';
@@ -497,6 +497,7 @@ import {
   buildManagedSessionKey,
   DEFAULT_MANAGED_AGENT_ID,
   OpenClawChannelSessionSync,
+  resolveEngineSessionKey,
 } from './libs/openclawChannelSessionSync';
 import { CONFIG_DELIVERY_FALLBACK_REASON_PREFIX, deliverOpenClawConfigToGateway, OpenClawConfigDeliveryMode } from './libs/openclawConfigDelivery';
 import {
@@ -10799,6 +10800,32 @@ if (!gotTheLock) {
     getSkillManager,
     getSkillStoreUrl,
     getOpenClawRuntimeAdapter: () => openClawRuntimeAdapter,
+  });
+
+  // 技能自进化（进化工坊）：转发引擎的 skills.proposals.*，见 ipcHandlers/skills/workshop.ts
+  registerSkillWorkshopHandlers({
+    getOpenClawRuntimeAdapter: () => openClawRuntimeAdapter,
+    getSettings: () => ({
+      autonomousEnabled: getCoworkStore().getConfig().skillWorkshopAutonomousEnabled,
+    }),
+    saveSettings: (patch) => {
+      if (patch.autonomousEnabled !== undefined) {
+        getCoworkStore().setConfig({ skillWorkshopAutonomousEnabled: patch.autonomousEnabled });
+      }
+    },
+    resolveSessionKey: (coworkSessionId) => {
+      const session = getCoworkStore().getSession(coworkSessionId);
+      if (!session) return null;
+      return {
+        // 裸 uuid 形态（遗留 claude_session_id）会被引擎拒收，归一逻辑在这里，
+        // 见 openclawChannelSessionSync.resolveEngineSessionKey 的注释。
+        sessionKey: resolveEngineSessionKey(coworkSessionId, session.agentId, session.claudeSessionId),
+        agentId: session.agentId,
+      };
+    },
+    // 开关值走 openclawConfigSync 的 skills.workshop.autonomous.mode 下发，不用 config.patch：
+    // 那份耦合在 openclawConfigSync.ts 有详细说明（全量重写会抹掉 RPC 写进去的值）。
+    syncOpenClawConfig: (options) => syncOpenClawConfig(options),
   });
 
   // Fetch custom skills marketplace (避免 CORS)
