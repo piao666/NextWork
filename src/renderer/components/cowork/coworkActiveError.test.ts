@@ -838,7 +838,9 @@ describe('balance error does not carry task failure label (bug #29 regression lo
       '../../../common/coworkErrorClassify'
     );
     // 两个 key 不同——余额不足错误不应命中 coworkActivityFailed 文案。
-    expect(CoworkErrorI18nKey.InsufficientBalance).not.toBe(CoworkErrorI18nKey.ActivityFailed);
+    // coworkActivityFailed 是 i18n 原生键（messageDisplayUtils/AgentTaskRow
+    // 直用字符串，不在 CoworkErrorI18nKey 枚举里），故用字面量对照。
+    expect(CoworkErrorI18nKey.InsufficientBalance).not.toBe('coworkActivityFailed');
     // isLobsterAIQuotaExhaustedError 只认 403 证据文案，不认通用失败文案。
     expect(isLobsterAIQuotaExhaustedError('当前余额不足，请充值后重试')).toBe(true);
     expect(isLobsterAIQuotaExhaustedError('任务执行失败')).toBe(false);
