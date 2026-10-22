@@ -1,0 +1,127 @@
+[
+ {
+  "id": "ST-T101",
+  "package": "P1A-纯App修复",
+  "title": "S2a：restoreAutoSwitchedModel 换回判定修复（先修判定，防激活循环）",
+  "milestone": "M1",
+  "dependsOn": ["ST-T002"],
+  "sourceFiles": [
+    "src/scheduledTask/cronJobService.ts",
+    "src/scheduledTask/modelUnavailable.ts",
+    "src/main/main.ts"
+  ],
+  "newFiles": [],
+  "exports": ["restoreAutoSwitchedModel（行为变更）"],
+  "testFiles": ["src/scheduledTask/cronJobService.test.ts"],
+  "testCommands": [
+    "npx vitest run src/scheduledTask/cronJobService.test.ts",
+    "npx eslint --ext ts,tsx --max-warnings 0 src/scheduledTask/cronJobService.ts"
+  ],
+  "acceptance": [
+    "换回条件从『from 在目录』扩为『from 在目录 且 原失败形态已解除』：403/配额类需 proxy 证据无该模型的新 403（保守版：TTL 窗口内无新证据）；上下文溢出类需该 job 无溢出失败史",
+    "无法判定时不换回（保守方向：宁可停在便宜模型）",
+    "两用例：原模型回目录但失败形态未解除→不换回；解除→换回（含既有换回用例的口径更新，引用 P-05）"
+  ],
+  "refs": ["报告P-05-CONFIRMED", "设计§S2"],
+  "regressionWatch": ["#18", "#30"],
+  "effortDays": 0.5,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构设计.md"
+ },
+ {
+  "id": "ST-T102",
+  "package": "P1A-纯App修复",
+  "title": "S2b：模型切换标记改 kv 存储 + 存量清洗 + 发送前剥离",
+  "milestone": "M1",
+  "dependsOn": ["ST-T101"],
+  "sourceFiles": [
+    "src/scheduledTask/cronJobService.ts",
+    "src/main/main.ts",
+    "src/main/ipcHandlers/scheduledTask/handlers.ts"
+  ],
+  "newFiles": ["src/scheduledTask/modelSwitchLedger.ts", "src/scheduledTask/modelSwitchLedger.test.ts"],
+  "exports": ["recordModelSwitch", "readModelSwitch", "clearModelSwitch"],
+  "testFiles": ["src/scheduledTask/modelSwitchLedger.test.ts", "src/scheduledTask/cronJobService.test.ts"],
+  "testCommands": [
+    "npx vitest run src/scheduledTask/modelSwitchLedger.test.ts src/scheduledTask/cronJobService.test.ts",
+    "npm run compile:electron"
+  ],
+  "acceptance": [
+    "新模块 modelSwitchLedger：kv 键 scheduled_task:model_switch:<jobId> 存 {from,to,at}（kv 走 sqliteStore kv 表，参照 scheduled_tasks_snapshot:local 写法 main.ts 约 :14957）",
+    "recordModelAutoSwitch（约 :1368）改写 kv；restoreAutoSwitchedModel（约 :1775）读 kv 不再读 payload；notifyModelAutoSwitched 的 toast 文案与 kv 写入结果一致（不虚报『稍后自动换回』）",
+    "toGatewayPayload（约 :532-566）删除 modelAutoSwitchFrom/To 透传分支（ST-T002 已证必被拒）",
+    "存量清洗：启动迁移挂 main.ts:19049 同族入口——cron.list 遍历 payload 含该字段的 job：写 kv → cron.update patch 去字段；幂等用例",
+    "契约最小断言：对 toGatewayPayload 输出做字段白名单断言（未知字段不出现）——ST-T201 全面契约测试的先行版"
+  ],
+  "refs": ["报告P-04-CONFIRMED", "设计§S2"],
+  "regressionWatch": ["#18", "#30", "#57"],
+  "effortDays": 1,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构设计.md"
+ },
+ {
+  "id": "ST-T103",
+  "package": "P1A-纯App修复",
+  "title": "S1：Stop 接线（引擎 tasks.cancel 原语已在，App 侧接真）",
+  "milestone": "M1",
+  "dependsOn": [],
+  "sourceFiles": [
+    "src/main/ipcHandlers/scheduledTask/handlers.ts",
+    "src/scheduledTask/cronJobService.ts",
+    "src/renderer/services/scheduledTask.ts",
+    "src/renderer/components/scheduledTasks/TaskDetail.tsx",
+    "src/renderer/components/scheduledTasks/TaskList.tsx",
+    "src/renderer/services/i18n.ts"
+  ],
+  "newFiles": [],
+  "exports": ["stopRun"],
+  "testFiles": ["src/main/ipcHandlers/scheduledTask/handlers.test.ts", "src/scheduledTask/cronJobService.test.ts"],
+  "testCommands": [
+    "npx vitest run src/main/ipcHandlers/scheduledTask/handlers.test.ts src/scheduledTask/cronJobService.test.ts",
+    "npm run compile:electron"
+  ],
+  "acceptance": [
+    "cronJobService 新增 stopRun(jobId)：gateway RPC tasks.cancel（参数按 openclaw/src/gateway/server-methods/tasks.ts:141 的 schema；引擎侧 task-registry-cancel 对 runtime=cron 走 cancelActiveCronTaskRun）",
+    "Stop handler（约 :861）改调 stopRun 并如实返回（删硬编码 success:true,result:false）",
+    "渲染层 stopTask（scheduledTask.ts 约 :515，现零调用方）激活；TaskDetail/TaskList 运行中入口加『停止本轮』（i18n 键 scheduledTasksStop 已定义未用，i18n.ts 约 :3923 接线）",
+    "取消-重跑循环防护：stop 成功后清除该 job 的在途恢复簿记（限流账本/模型冷却条目）",
+    "测试：Stop 成功/引擎拒绝两路径 + mock tasks.cancel 被调 + UI 按钮条件渲染；真机验收：长跑任务点停→轮次终止、状态回 idle、不自动重跑"
+  ],
+  "refs": ["报告P-01-PARTIAL", "设计§S1"],
+  "regressionWatch": [],
+  "effortDays": 1,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构设计.md"
+ },
+ {
+  "id": "ST-T104",
+  "package": "P1A-纯App修复",
+  "title": "S3：迁移幂等（declarationKey）+ ID 映射 + 运行历史直写 task_runs",
+  "milestone": "M1",
+  "dependsOn": [],
+  "sourceFiles": [
+    "src/scheduledTask/migrate.ts",
+    "src/scheduledTask/cronJobService.ts",
+    "src/main/main.ts"
+  ],
+  "newFiles": ["src/scheduledTask/migrationLedger.ts", "src/scheduledTask/migrationLedger.test.ts"],
+  "exports": ["addJob 支持 declarationKey", "recordMigratedTask", "getMappedJobId"],
+  "testFiles": ["src/scheduledTask/migrationLedger.test.ts", "src/scheduledTask/migrate.test.ts", "src/scheduledTask/cronJobService.test.ts"],
+  "testCommands": [
+    "npx vitest run src/scheduledTask/migrationLedger.test.ts src/scheduledTask/migrate.test.ts src/scheduledTask/cronJobService.test.ts",
+    "npm run compile:electron"
+  ],
+  "acceptance": [
+    "addJob 支持声明式身份 declarationKey（legacy id 派生，如 migrated-legacy-<oldId>）——引擎收敛去重已支持（openclaw ops-mutations.ts:332 附近 matches 走 declarationKey 不新建）",
+    "逐任务成功账本：kv scheduled_task:migrated:<oldId>=newJobId；重放只重试失败项；全成功才置全量 MigrationKey（旧闸门保留兼容）",
+    "运行历史迁移改直写引擎 task_runs（source_id 用新 jobId、写法参照 openclawLegacyHomeAdoption.ts:864 的 backfillCronTaskRunsFromReceipts；不再走 JSONL 中转）",
+    "JSONL 写失败不置完成标志（统计失败数，零失败才置位；ts 去重保证可重放）",
+    "测试：对含一条必失败任务（非法 cron 表达式）的假 legacy 库跑两次迁移→引擎任务数不变；映射正确性；写失败不置位"
+  ],
+  "refs": ["报告P-16-CONFIRMED", "报告P-03-PARTIAL", "设计§S3"],
+  "regressionWatch": ["#1", "#8"],
+  "effortDays": 1.5,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构设计.md"
+ }
+]

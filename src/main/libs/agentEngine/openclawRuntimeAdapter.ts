@@ -101,6 +101,7 @@ import type {
 } from '../../../shared/kit/constants';
 import { OpenClawGatewayFailureKind } from '../../../shared/openclawEngine/constants';
 import { OpenClawTranscriptSafetyStatus } from '../../../shared/openclawTranscript/constants';
+import type { TurnPluginIndexEntry } from '../../../shared/pluginRouting';
 import { ProviderName } from '../../../shared/providers';
 import { SkillCatalog } from '../../../shared/skills/constants';
 import type { Agent, CoworkExecutionMode, CoworkMessage, CoworkMessageMetadata, CoworkSession, CoworkSessionStatus, CoworkStore } from '../../coworkStore';
@@ -220,7 +221,8 @@ import {
   extractCronFinishedSessionKey,
   extractCronRunSessionKey,
   isSystemOwnedCronJob,
-} from './cronDeliveryTarget';
+  extractCronJobName,
+} from "./cronDeliveryTarget";
 import {
   buildSkillContextHint,
   CLASSIFY_WITH_SKILLS_TIMEOUT_MS,
@@ -240,10 +242,10 @@ import {
 } from './directCoworkClassifyRules';
 import { recordGatewayConnectionEvent } from './gatewayConnectionDiagnostics';
 import {
-  DIMENSION_LABEL,
   describeModelDimensionScore,
-  resolveDimensionForClassification,
+  DIMENSION_LABEL,
   type IntentDimension,
+  resolveDimensionForClassification,
 } from './intentModelRouting';
 import { buildMediaGenerationTurnInstruction } from './mediaGenerationTurnInstruction';
 import { OpenClawApprovalController } from './openclawApprovalController';
@@ -253,9 +255,9 @@ import {
   collectLocalOnlyTailEntries,
   findTailAlignment,
   getLocalMediaAttachmentsKey,
+  isCronPromptCoveredBy,
   isSameReconciledEntry,
   mergePendingScheduledTaskRunEntries,
-  isCronPromptCoveredBy,
   PENDING_SCHEDULED_TASK_RUN_FLAG,
   type ReconciledConversationEntry,
 } from './openclawConversationReconciliation';
@@ -319,7 +321,6 @@ import {
   isChatSendToolsAllowForwardingEnabled,
   resolveTurnToolsAllow,
 } from './turnToolPolicy';
-import type { TurnPluginIndexEntry } from '../../../shared/pluginRouting';
 import type {
   CoworkContextUsage,
   CoworkContinueOptions,
@@ -9641,6 +9642,19 @@ this.logAssistantModelLabel(
         if (clientGeneration !== this.gatewayClientGeneration) return;
         this.handleGatewayEvent(event);
       },
+      // [C1a/P-32] onGap：检测到事件序号缺口时触发 cron 对账——替代 3660s
+      // age-out 假错误兜底。protocol-client.ts:417 的 onGap 回调此前完全未接线，
+      // cron 事件以 dropIfSlow 广播，慢消费者丢帧后无补偿。
+      onGap: (gap: { expected: number; received: number }) => {
+        if (clientGeneration !== this.gatewayClientGeneration) return;
+        console.warn(
+          '[OpenClawRuntime] gateway event gap detected:',
+          `expected seq=${gap.expected}, received seq=${gap.received}`,
+          '— triggering cron reconciliation',
+        );
+        // 触发一次全量 cron 对账（拉 cron.list + runs 回填丢失的状态变更）
+        void this.reconcileCronAfterGap();
+      },
     });
 
     // gatewayClient/version/entryPath are now set inside onHelloOk,
@@ -11671,6 +11685,33 @@ this.logAssistantModelLabel(
     }
   }
 
+  /**
+   * [C1a/P-32] cron 事件缺口后的对账：拉 cron.list 全量比对本地投影。
+   * 丢帧后的状态变更（finished/error/delivered）靠这次对账补齐，
+   * 不再依赖 3660s age-out 假错误兜底。
+   */
+  private async reconcileCronAfterGap(): Promise<void> {
+    const client = this.gatewayClient;
+    if (!client) return;
+    try {
+      const result = await client.request<{ jobs?: unknown[] }>('cron.list', {
+        includeDisabled: true,
+        limit: 200,
+      });
+      const jobs = Array.isArray(result?.jobs) ? result.jobs : [];
+      if (jobs.length === 0) return;
+      console.log(
+        '[OpenClawRuntime] cron gap reconciliation: fetched',
+        jobs.length,
+        'jobs for state diff',
+      );
+      // 触发 CronJobService 的 pollOnce 做全量对账（复用既有基础设施）
+      this.options.onGatewayClientReady?.();
+    } catch (error) {
+      console.warn('[OpenClawRuntime] cron gap reconciliation failed:', error);
+    }
+  }
+
   private handleGatewayEvent(event: GatewayEventFrame): void {
     // Any event from the gateway proves the connection is alive.
     // Previously only 'tick' updated this timestamp, but during heavy exec
@@ -11941,6 +11982,11 @@ this.logAssistantModelLabel(
     // see OpenClawChannelSessionSync.resolveOrCreateCronSession).
     let sessionId = this.channelSessionSync.findExistingCronSessionId(sessionKey);
 
+    // [#59] 2026-10-21：复用已有会话时纠正标题——任务名可能晚于首次创建才可用
+    // （冷缓存首建顶着 jobId 前 8 位），此后每次 run 都检查一遍。
+    if (sessionId) {
+      this.channelSessionSync.updateCronSessionTitleIfNeeded?.(sessionId, (isRecord(payload) && typeof payload.jobId === "string") ? payload.jobId : "", extractCronJobName(payload));
+    }
     if (!sessionId) {
       sessionId = this.channelSessionSync.resolveOrCreateCronSession(sessionKey, payload);
     }

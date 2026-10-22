@@ -9,9 +9,10 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useSelector } from 'react-redux';
 
 import { ScheduledTaskDataStatus, TaskStatus } from '../../../scheduledTask/constants';
+import { createRunFilter } from '../../../scheduledTask/runFilter';
 import type { RunFilter, ScheduledTask, ScheduledTaskRun } from '../../../scheduledTask/types';
 import { i18nService } from '../../services/i18n';
-import { scheduledTaskService, RUN_PAGE_SIZE } from '../../services/scheduledTask';
+import { RUN_PAGE_SIZE,scheduledTaskService } from '../../services/scheduledTask';
 import { RootState } from '../../store';
 import { getFilterAnalyticsParams, getRunAnalyticsParams, getTaskAnalyticsParams, reportScheduledTaskAction } from './analytics';
 import DateInput from './DateInput';
@@ -63,14 +64,19 @@ const RunStatusIcon: React.FC<{ status: TaskStatus }> = ({ status }) => {
   return <MinusCircleIcon className="h-4 w-4 shrink-0 text-yellow-500" />;
 };
 
-function applyClientFilter(runs: ScheduledTaskRun[], filter: RunFilter): ScheduledTaskRun[] {
-  return runs.filter(run => {
-    if (filter.status && run.status !== filter.status) return false;
-    if (filter.startDate && run.startedAt < filter.startDate + 'T00:00:00') return false;
-    if (filter.endDate && run.startedAt > filter.endDate + 'T23:59:59') return false;
-    return true;
-  });
-}
+const deliveryStatusKeys: Record<string, string> = {
+  delivered: 'scheduledTasksRunDeliveryDelivered',
+  'not-delivered': 'scheduledTasksRunDeliveryNotDelivered',
+  unknown: 'scheduledTasksRunDeliveryUnknown',
+  'not-requested': 'scheduledTasksRunDeliveryNotRequested',
+};
+
+const deliveryBadgeClass: Record<string, string> = {
+  delivered: 'text-emerald-600',
+  'not-delivered': 'text-red-500',
+  unknown: 'text-yellow-600',
+  'not-requested': 'text-secondary/60',
+};
 
 const EMPTY_FILTER: RunFilter = {};
 
@@ -102,7 +108,7 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
   const remaining = !hasActiveFilter && runsTotal > runs.length ? runsTotal - runs.length : 0;
 
   const displayedRuns = useMemo(
-    () => (hasActiveFilter ? applyClientFilter(runs, filter) : runs),
+    () => (hasActiveFilter ? runs.filter(createRunFilter(filter)) : runs),
     [runs, filter, hasActiveFilter],
   );
   const taskAnalyticsParams = useMemo(
@@ -317,6 +323,22 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
                     title={run.model}
                   >
                     {run.model}
+                  </span>
+                )}
+                {/* [P-48] 投递结果徽标：引擎 run 行已交付 deliveryStatus，此前被
+                    mapGatewayRun 丢弃——「显示成功但群里没收到」无法区分。四种取值
+                    都渲染；not-requested（任务没配投递）用最弱样式，避免每行噪音。 */}
+                {run.deliveryStatus && (
+                  <span
+                    className={`shrink-0 text-xs ${
+                      deliveryBadgeClass[run.deliveryStatus] ?? 'text-secondary/60'
+                    }`}
+                    title={run.deliveryChannel ?? undefined}
+                  >
+                    {i18nService.t(
+                      deliveryStatusKeys[run.deliveryStatus] ??
+                        'scheduledTasksRunDeliveryUnknown',
+                    )}
                   </span>
                 )}
                 {run.status === 'error' && run.error && (

@@ -1,15 +1,14 @@
+import Database from 'better-sqlite3';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import Database from 'better-sqlite3';
 
+import type { LegacyCronMigrationRunner } from './openclawCronLegacyMigration';
 import {
   adoptLegacyOpenClawHome,
   LegacyHomeAdoptionStatus,
 } from './openclawLegacyHomeAdoption';
-import type { LegacyCronMigrationRunner } from './openclawCronLegacyMigration';
 
 const MARKER = '.adopted-from-legacy-home.json';
 const DB_RELATIVE = path.join('state', 'state', 'openclaw.sqlite');
@@ -540,8 +539,16 @@ describe('adoptLegacyOpenClawHome', () => {
     const check = new Database(newDbPath(userData), { readonly: true });
     try {
       const rows = check
-        .prepare("SELECT task_id, status, label, detail_json FROM task_runs WHERE runtime = 'cron' ORDER BY ended_at")
-        .all() as Array<{ task_id: string; status: string; label: string; detail_json: string }>;
+        .prepare(
+          "SELECT task_id, status, label, detail_json, cleanup_after FROM task_runs WHERE runtime = 'cron' ORDER BY ended_at",
+        )
+        .all() as Array<{
+          task_id: string;
+          status: string;
+          label: string;
+          detail_json: string;
+          cleanup_after: number | null;
+        }>;
       // 2 pre-existing + 3 reconstructed: the live lease and the two receipts
       // already present in another form stay out.
       expect(rows).toHaveLength(5);
@@ -551,6 +558,18 @@ describe('adoptLegacyOpenClawHome', () => {
       expect(byId.get('cron-runlog-import:job-heartbeat:1700000230000:1')?.status).toBe('failed');
       // The job name, so the row is identifiable in the history pane.
       expect(byId.get('cron-runlog-import:job-heartbeat:1700000030000:1')?.label).toBe('每日古诗');
+      // [P-22 回归锁] b6e22c8f：回填行必须写远期 cleanup_after（4102444800000 = 2100-01-01），
+      // 否则引擎 7 天保留清扫会把用户运行历史再次清掉（2026-10-16 事故）。只锁三条
+      // 本次回填重建的行；1700000530500:1 是回填前已存在的行，不在此判据内。
+      expect(byId.get('cron-runlog-import:job-heartbeat:1700000030000:1')?.cleanup_after).toBe(
+        4102444800000,
+      );
+      expect(byId.get('cron-runlog-import:job-heartbeat:1700000130000:1')?.cleanup_after).toBe(
+        4102444800000,
+      );
+      expect(byId.get('cron-runlog-import:job-heartbeat:1700000230000:1')?.cleanup_after).toBe(
+        4102444800000,
+      );
       // Only the three genuinely missing runs came back, and the exact id set
       // proves it: a row reconstructed for the live lease, the natively-written
       // run or the hand-repaired one would show up here under a timestamp of

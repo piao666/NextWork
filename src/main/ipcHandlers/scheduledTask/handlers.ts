@@ -7,11 +7,6 @@ import {
   isUpstreamContentInspectionError,
   looksLikeLocalizedErrorCopy,
 } from '../../../common/coworkErrorClassify';
-import {
-  peekRecentOpenClawTokenProxyContentInspectionError,
-  peekRecentOpenClawTokenProxyQuotaError,
-} from '../../libs/openclawTokenProxy';
-import { peekQuotaExhaustionEvidence } from '../../libs/quotaExhaustionEvidence';
 import { t } from '../../i18n';
 import {
   DeliveryMode as STDeliveryMode,
@@ -19,8 +14,8 @@ import {
   PayloadKind as STPayloadKind,
   SessionTarget as STSessionTarget,
 } from '../../../scheduledTask/constants';
-import { resolveCronSessionTargetFix } from '../../../scheduledTask/sessionTargetPolicy';
 import type { CronJobService } from '../../../scheduledTask/cronJobService';
+import { resolveCronSessionTargetFix } from '../../../scheduledTask/sessionTargetPolicy';
 import type {
   ScheduledTask,
   ScheduledTaskDelivery,
@@ -38,6 +33,11 @@ import {
   type Platform,
   PlatformRegistry,
 } from '../../../shared/platform';
+import {
+  peekRecentOpenClawTokenProxyContentInspectionError,
+  peekRecentOpenClawTokenProxyQuotaError,
+} from '../../libs/openclawTokenProxy';
+import { peekQuotaExhaustionEvidence } from '../../libs/quotaExhaustionEvidence';
 import {
   dedupeConversationMappings,
   filterConversationMappingsForSelectedAccount,
@@ -1022,10 +1022,25 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
     }
   });
 
-  ipcMain.handle(ScheduledTaskIpc.Stop, async (_event, _id: string) => {
-    // OpenClaw doesn't expose a direct stop API for running cron jobs
-    // The job will complete or timeout on its own
-    return { success: true, result: false };
+  ipcMain.handle(ScheduledTaskIpc.Stop, async (_event, id: string) => {
+    // [S1/P-01] 2026-10-21：Stop 接真——此前硬编码 {success:true, result:false}
+    // 是欺骗性空壳（渲染层 stopTask/按钮三层死代码掩盖了能力缺失）。
+    // 引擎已有 tasks.cancel 原语（task-registry-cancel.ts:101 对 runtime=cron
+    // 走 cancelActiveCronTaskRun），App 侧接上即可。
+    try {
+      const result = await getCronJobService().stopRun(id);
+      return {
+        success: true,
+        found: result.found,
+        cancelled: result.cancelled,
+        reason: result.reason ?? null,
+      };
+    } catch (error) {
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Failed to stop task',
+      };
+    }
   });
 
   ipcMain.handle(

@@ -50,6 +50,7 @@ import {
 import type { RunCronAgentTurnResult } from "./run.types.js";
 import { cleanupCronRunSessionAfterRun } from "./session-cleanup.js";
 
+import { classifyFailoverReason } from "../../agents/failover/classify.js";
 type CronExecutionRuntime = typeof import("./run-executor.runtime.js");
 type CronExecutionResult = Awaited<ReturnType<CronExecutionRuntime["executeCronRun"]>>;
 
@@ -362,6 +363,23 @@ export async function finalizeCronRun(params: {
     finalStatus: hasFatalErrorPayload ? "error" : "ok",
   });
   const runDiagnostics = mergeCronRunDiagnostics(prepared.preflightDiagnostics, agentDiagnostics);
+  // [C2a/P-12] 2026-10-21：errorClassification 补丁——引擎 failover 层已算出
+  // 结构化 reason，此处透传到 CronRunOutcome（此前从不赋值，App 侧被迫用五份
+  // 正则镜像做文本推断）。P-12 CONFIRMED 的根修点。
+  const runErrorClassification = hasFatalErrorPayload && embeddedRunError
+    ? (() => {
+        try {
+          const reason = classifyFailoverReason(embeddedRunError);
+          if (reason) {
+            return { kind: "reason" as const, reason };
+          }
+          return { kind: "permanent" as const };
+        } catch {
+          return undefined;
+        }
+      })()
+    : undefined;
+
   const resolveRunOutcome = (result?: {
     deliveryState?: RunCronAgentTurnResult["deliveryState"];
     delivered?: boolean;
@@ -375,6 +393,7 @@ export async function finalizeCronRun(params: {
       ...(hasFatalErrorPayload
         ? { error: embeddedRunError ?? "cron isolated run returned an error payload" }
         : {}),
+      ...(runErrorClassification ? { errorClassification: runErrorClassification } : {}),
       summary,
       outputText,
       deliveryState: result?.deliveryState,

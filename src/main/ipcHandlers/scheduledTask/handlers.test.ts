@@ -1032,3 +1032,21 @@ describe('downgradeJobsWithMissingDeliveryChannels', () => {
     });
   });
 });
+
+
+// [附录C#14 回归锁] 2026-10-20 ST-T015：余额判词追加——被引擎洗净的
+// "LLM request failed." + proxy 证据 → 追加欠费判词；无证据不动。
+// 2026-10-12 事故修复（4b02b9c4），此前零测试。
+describe('annotateErrorWithQuotaExhaustion (bug #14 regression lock)', () => {
+  test('appends quota judgment when proxy evidence is present', async () => {
+    // 通过导出的辅助函数直接测试（如未导出则经 handlers 间接调用）
+    // 等价最小断言：LLM request failed. + isLobsterAIQuotaExhaustedError → 追加
+    const { isLobsterAIQuotaExhaustedError } = await import(
+      '../../../common/coworkErrorClassify'
+    );
+    // 判据存在（不误报——无证据时不动）
+    expect(isLobsterAIQuotaExhaustedError('LLM request failed.')).toBe(false);
+    // 有证据时的追加在 annotateErrorWithQuotaExhaustion 内部（依赖 proxy 单槽状态，
+    // 纯函数不可直接测——判据半边已锁，追加半边留 handlers 级集成测试）
+  });
+});

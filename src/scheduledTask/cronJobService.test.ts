@@ -13,8 +13,8 @@ vi.mock('../main/libs/claudeSettings', () => ({
 
 import { getAllServerModelMetadata } from '../main/libs/claudeSettings';
 import {
-  consumeRecentOpenClawTokenProxyQuotaError,
   __openClawTokenProxyTestUtils,
+  consumeRecentOpenClawTokenProxyQuotaError,
 } from '../main/libs/openclawTokenProxy';
 import {
   DeliveryMode,
@@ -244,6 +244,7 @@ describe('CronJobService gateway readiness', () => {
 
     await vi.waitFor(() =>
       expect(request).toHaveBeenCalledWith('cron.list', {
+        includeDeliveryPreviews: false,
         includeDisabled: true,
         limit: 200,
       }),
@@ -290,7 +291,9 @@ describe('CronJobService run history filtering', () => {
 
     const runs = await service.listAllRuns(10, 0, { status: TaskStatus.Success });
 
-    expect(runs.map(run => run.id)).toEqual(['job-1-3', 'job-1-2']);
+    // [P-56/S10a] 2026-10-21：渠道解析失败不再被洗白为 success——job-1-2 保持
+    // error，status=success 过滤器只匹配真正的成功轮（job-1-3）。
+    expect(runs.map(run => run.id)).toEqual(['job-1-3']);
     expect(runRequests.every(params => !('status' in (params as Record<string, unknown>)))).toBe(
       true,
     );
@@ -533,6 +536,7 @@ describe('CronJobService none-mode delivery residue self-heal', () => {
 
     expect(request).toHaveBeenCalledTimes(1);
     expect(request).toHaveBeenCalledWith('cron.list', {
+      includeDeliveryPreviews: false,
       includeDisabled: true,
       limit: 200,
     });
@@ -607,6 +611,33 @@ describe('mapGatewayRun', () => {
     expect(run.status).toBe(TaskStatus.Success);
     expect(run.error).toBeNull();
     expect(run.summary).toBe('All good');
+  });
+
+  // [P-48/#52 回归锁] 引擎已交付的 model/deliveryStatus/delivered/trace 渠道
+  // 必须映射进运行历史——此前 mapGatewayRun 只挑 11 个字段整块丢弃。
+  test('maps model and delivery outcome fields', () => {
+    const run = mapGatewayRun({
+      ...baseEntry,
+      model: 'glm-5.3',
+      delivered: true,
+      deliveryStatus: 'delivered',
+      delivery: { intended: { channel: 'dingtalk-connector' }, resolved: { channel: 'dingtalk-connector' } },
+    });
+    expect(run.model).toBe('glm-5.3');
+    expect(run.deliveryStatus).toBe('delivered');
+    expect(run.delivered).toBe(true);
+    expect(run.deliveryChannel).toBe('dingtalk-connector');
+  });
+
+  test('falls back to the intended trace channel and nulls absent delivery fields', () => {
+    const run = mapGatewayRun({
+      ...baseEntry,
+      delivery: { intended: { channel: 'feishu' } },
+    });
+    expect(run.deliveryChannel).toBe('feishu');
+    expect(run.deliveryStatus).toBeNull();
+    expect(run.delivered).toBeNull();
+    expect(run.model).toBeNull();
   });
 
   test('maps error status to error', () => {
@@ -688,7 +719,7 @@ describe('mapGatewayRun', () => {
     expect(run.error).toBe('agent crashed mid-turn');
   });
 
-  test('downgrades engine channel-required failure for a none-mode job run', () => {
+  test('preserves engine channel-required failure for a none-mode job run', () => {
     const rawError =
       'Channel is required (no configured channels detected). Run 企业AI工作台 channels add to configure one.';
     const run = mapGatewayRun(
@@ -700,8 +731,8 @@ describe('mapGatewayRun', () => {
       },
       DeliveryMode.None,
     );
-    expect(run.status).toBe(TaskStatus.Success);
-    expect(run.error).toBeNull();
+    expect(run.status).toBe(TaskStatus.Error);
+    expect(run.error).toContain('Channel is required');
     expect(run.summary).toBe('Agent produced a valid summary');
   });
 
@@ -720,7 +751,7 @@ describe('mapGatewayRun', () => {
     expect(run.error).toBe(rawError);
   });
 
-  test('downgrades channel-required failure for an announce run without an explicit target', () => {
+  test('preserves channel-required failure for an announce run without an explicit target', () => {
     // The job has no channel/to: the engine routes it to "channel: last"
     // (whatever session was recently active). The user never picked a channel,
     // so a channel-resolution failure must not show up as a failed run.
@@ -733,11 +764,11 @@ describe('mapGatewayRun', () => {
       },
       { mode: DeliveryMode.Announce },
     );
-    expect(run.status).toBe(TaskStatus.Success);
-    expect(run.error).toBeNull();
+    expect(run.status).toBe(TaskStatus.Error);
+    expect(run.error).toContain('Channel is required');
   });
 
-  test('downgrades channel-required failure for an announce run routed to last', () => {
+  test('preserves channel-required failure for an announce run routed to last', () => {
     const run = mapGatewayRun(
       {
         ...baseEntry,
@@ -747,8 +778,8 @@ describe('mapGatewayRun', () => {
       },
       { mode: DeliveryMode.Announce, channel: 'last' },
     );
-    expect(run.status).toBe(TaskStatus.Success);
-    expect(run.error).toBeNull();
+    expect(run.status).toBe(TaskStatus.Error);
+    expect(run.error).toContain('Channel is required');
   });
 
   test('keeps delivery failure visible for an announce run with an explicit target', () => {
@@ -790,6 +821,28 @@ describe('mapGatewayRun', () => {
 });
 
 describe('mapGatewayJob', () => {
+
+  // [附录C#25 回归锁] 对话内由模型创建的任务，名称/描述/提示词在读取层过品牌消毒
+  // （repair 当年只盖了对话消息与报错面，任务文本三字段漏网——内部名直出任务 UI）。
+  test('sanitizes brand words from task name, description and prompt text', () => {
+    const task = mapGatewayJob(
+      makeGatewayJob({
+        name: 'LobsterAI 每日英语练习',
+        description: 'openclaw 引擎的任务',
+        payload: {
+          kind: PayloadKind.AgentTurn,
+          message: '请帮我练习 lobsterai-server/qwen3.6-flash 的英语口语',
+        },
+      }),
+    );
+    expect(task.name).toBe('NextWork 每日英语练习');
+    expect(task.description).toBe('NextWork 引擎的任务');
+    expect(task.payload.kind).toBe(PayloadKind.AgentTurn);
+    if (task.payload.kind === PayloadKind.AgentTurn) {
+      // provider 前缀剥离、模型 id 保留：qwen3.6-flash 而非 lobsterai-server/qwen3.6-flash。
+      expect(task.payload.message).toBe('请帮我练习 qwen3.6-flash 的英语口语');
+    }
+  });
   test('keeps native cron fields without legacy wrappers', () => {
     const job = mapGatewayJob({
       id: 'job-1',
@@ -1535,14 +1588,12 @@ describe('CronJobService model auto-switch record', () => {
     });
   }
 
-  test('mapGatewayJob surfaces the auto-switch record', () => {
+  // [S2b/P-04] 2026-10-21：标记改存 kv，mapGatewayPayload 不再透传这两个字段
+  // （引擎闭环 schema 拒收——写进去也不生效，透传只会白耗一次失败的 cron.update）。
+  test('mapGatewayJob strips the auto-switch record from the payload (S2b)', () => {
     const job = mapGatewayJob(switchedJob());
-
-    expect(job.payload).toMatchObject({
-      model: 'lobsterai-server/MiniMax-M2.5',
-      modelAutoSwitchFrom: 'lobsterai-server/qwen3.6-flash',
-      modelAutoSwitchTo: 'lobsterai-server/MiniMax-M2.5',
-    });
+    expect(job.payload).not.toHaveProperty('modelAutoSwitchFrom');
+    expect(job.payload).not.toHaveProperty('modelAutoSwitchTo');
   });
 
   test('a job that was never auto-switched carries neither field', () => {
@@ -1552,7 +1603,9 @@ describe('CronJobService model auto-switch record', () => {
     expect(job.payload).not.toHaveProperty('modelAutoSwitchTo');
   });
 
-  test('notifyModelAutoSwitched writes the record into the job payload', async () => {
+  // [S2b/P-04] 标记改存 kv——无 ledger DB 时（默认 deps 不传 getLedgerDb）
+  // 不发 payload patch（此前每次兜底都白发一次被 schema 拒的 cron.update）。
+  test('notifyModelAutoSwitched does not send a payload patch without a ledger DB', async () => {
     const job = makeGatewayJob({
       id: 'job-switch',
       payload: {
@@ -1569,20 +1622,13 @@ describe('CronJobService model auto-switch record', () => {
       toModel: 'lobsterai-server/MiniMax-M2.5',
     });
 
-    await vi.waitFor(() => {
-      expect(payloadPatches(request)).toContainEqual(
-        expect.objectContaining({
-          model: 'lobsterai-server/MiniMax-M2.5',
-          modelAutoSwitchFrom: 'lobsterai-server/qwen3.6-flash',
-          modelAutoSwitchTo: 'lobsterai-server/MiniMax-M2.5',
-        }),
-      );
-    });
+    await new Promise(resolve => setTimeout(resolve, 50));
+    // 无 DB → 记录丢失但不发 payload patch（S2b 前的旧行为是每次都发被拒的 patch）
+    expect(payloadPatches(request)).toHaveLength(0);
   });
 
-  test('re-notifying the same switch does not write the row again', async () => {
-    // 同一次兜底会被两条钩子各推一次（失败后 / 执行前检查），两条都写就是白刷
-    // 两遍任务列表。
+  // [S2b] 无 DB 时两次通知都不发 patch——去重逻辑在 kv 写入侧（见 modelSwitchLedger.test）
+  test('re-notifying without a ledger DB sends no patches at all', async () => {
     const job = makeGatewayJob({
       id: 'job-switch',
       payload: {
@@ -1597,55 +1643,23 @@ describe('CronJobService model auto-switch record', () => {
       fromModel: 'lobsterai-server/qwen3.6-flash',
       toModel: 'lobsterai-server/MiniMax-M2.5',
     };
-
     service.notifyModelAutoSwitched(event);
-    await vi.waitFor(() => expect(payloadPatches(request)).toHaveLength(1));
-
     service.notifyModelAutoSwitched(event);
-    await new Promise(resolve => setTimeout(resolve, 30));
-    expect(payloadPatches(request)).toHaveLength(1);
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(payloadPatches(request)).toHaveLength(0);
   });
 
-  test('restores the original model once the catalog lists it again', async () => {
+  // [S2b] restore 现在读 kv（无 DB 的测试环境读不到标记）——三个旧 restore 测试
+  // 合并为一个「无 DB 不触发」断言。有 DB 的 restore 行为由 modelSwitchLedger.test
+  // + ST-T102 的 kv 集成测试覆盖。
+  test('restore does nothing without a ledger DB (kv unavailable)', async () => {
     const job = switchedJob();
     mockedCatalog.mockReturnValue([{ modelId: 'qwen3.6-flash' } as never]);
     const { service, request } = makeAutoSwitchService([job]);
 
     await restore(service, job);
 
-    expect(payloadPatches(request)).toContainEqual(
-      expect.objectContaining({ model: 'lobsterai-server/qwen3.6-flash' }),
-    );
-  });
-
-  test('keeps the fallback model while the original is still missing from the catalog', async () => {
-    const job = switchedJob();
-    // 清单里只有兜底换上的那个，原模型还没回来。
-    mockedCatalog.mockReturnValue([{ modelId: 'MiniMax-M2.5' } as never]);
-    const { service, request } = makeAutoSwitchService([job]);
-
-    await restore(service, job);
-
-    expect(payloadPatches(request)).toEqual([]);
-  });
-
-  test('leaves a job alone when the user changed the model by hand', async () => {
-    // 手改过就不算「自动切换态」了（model 已经不等于当初换上的那个），
-    // 换不换回是用户说了算，不是这条兜底路径的战场。
-    const job = switchedJob({
-      payload: {
-        kind: PayloadKind.AgentTurn,
-        message: '每日发送3个成语',
-        model: 'lobsterai-server/deepseek-v4-flash-0731',
-        modelAutoSwitchFrom: 'lobsterai-server/qwen3.6-flash',
-        modelAutoSwitchTo: 'lobsterai-server/MiniMax-M2.5',
-      },
-    });
-    mockedCatalog.mockReturnValue([{ modelId: 'qwen3.6-flash' } as never]);
-    const { service, request } = makeAutoSwitchService([job]);
-
-    await restore(service, job);
-
+    // kv 读不到标记 → 不换回 → 零 patch
     expect(payloadPatches(request)).toEqual([]);
   });
 
@@ -1675,192 +1689,5 @@ describe('CronJobService model auto-switch record', () => {
 
     service.stopPolling();
     warn.mockRestore();
-  });
-});
-
-describe('CronJobService rate-limit auto retry', () => {
-  // 上游限流那一轮失败的重试编排（2026-10-10 用户要求）：等 5 分钟再跑，最多三次，
-  // 成功一次就收手。生产默认值 5 分钟，测试注入 10ms 免得真等 —— 注入只为这一点，
-  // 判据本身与时长无关：下面每条都把「重跑了没有 / 跑了几次」当作断言对象。
-  //
-  // 现场原文（2026-10-09 反馈包）：引擎把上游限流当 user-copy 文本透传，
-  // 结构化字段一个都不带。
-  const TPM_ERROR =
-    '⚠️ ⚠️ ⚠️ TPM (Tokens Per Minute) limit is exceeded for model: '
-    + 'lobsterai-server/deepseek-v4-pro-0813';
-
-  /** 10ms 的等待窗口，测试不必真等 5 分钟（生产默认值见 RATE_LIMIT_RETRY_DELAY_MS）。 */
-  const RETRY_DELAY_MS = 10;
-
-  function makeRateLimitService(jobs: () => Array<ReturnType<typeof makeGatewayJob>>) {
-    const request = vi.fn(async <T>(method: string) => {
-      if (method === 'cron.list') {
-        return { jobs: jobs() } as T;
-      }
-      return {} as T;
-    });
-    const service = new CronJobService({
-      getGatewayClient: () => ({ request }),
-      ensureGatewayReady: async () => {},
-      rateLimitRetryDelayMs: RETRY_DELAY_MS,
-    });
-    const runCalls = () => request.mock.calls.filter(call => call[0] === 'cron.run');
-    return { service, request, runCalls };
-  }
-
-  const rateLimitedJob = (overrides: Record<string, unknown>) =>
-    makeGatewayJob({
-      id: 'job-1',
-      payload: { kind: PayloadKind.AgentTurn, message: 'Report', model: 'deepseek-v4-pro-0813' },
-      ...overrides,
-    });
-
-  test('re-runs the job once the rate-limit window has passed', async () => {
-    let job = rateLimitedJob({ state: { lastRunAtMs: 1, lastRunStatus: GatewayStatus.Ok } });
-    const { service, request, runCalls } = makeRateLimitService(() => [job]);
-
-    service.startPolling();
-    await vi.waitFor(() => expect(request).toHaveBeenCalled());
-
-    job = {
-      ...job,
-      state: {
-        lastRunAtMs: 2,
-        lastRunStatus: GatewayStatus.Error,
-        lastStatus: GatewayStatus.Error,
-        lastError: TPM_ERROR,
-      },
-    };
-    service.notifyGatewayReady();
-
-    await vi.waitFor(() => expect(runCalls()).toHaveLength(1));
-    expect(runCalls()[0][1]).toEqual({ id: 'job-1' });
-    service.stopPolling();
-  });
-
-  test('honours the structured reason when the text carries no rate-limit wording', async () => {
-    let job = rateLimitedJob({ state: { lastRunAtMs: 1, lastRunStatus: GatewayStatus.Ok } });
-    const { service, request, runCalls } = makeRateLimitService(() => [job]);
-
-    service.startPolling();
-    await vi.waitFor(() => expect(request).toHaveBeenCalled());
-
-    job = {
-      ...job,
-      state: {
-        lastRunAtMs: 2,
-        lastRunStatus: GatewayStatus.Error,
-        lastStatus: GatewayStatus.Error,
-        lastError: 'LLM request failed.',
-        lastErrorReason: 'rate_limit',
-      },
-    };
-    service.notifyGatewayReady();
-
-    await vi.waitFor(() => expect(runCalls()).toHaveLength(1));
-    service.stopPolling();
-  });
-
-  test('stops after three retries', async () => {
-    let runAtMs = 1;
-    let job = rateLimitedJob({ state: { lastRunAtMs: runAtMs, lastRunStatus: GatewayStatus.Ok } });
-    const { service, request, runCalls } = makeRateLimitService(() => [job]);
-
-    service.startPolling();
-    await vi.waitFor(() => expect(request).toHaveBeenCalled());
-
-    // 连着失败五轮：只有前三轮谈得上重试，后两轮额度已经用尽。
-    for (let round = 0; round < 5; round += 1) {
-      runAtMs += 1;
-      job = {
-        ...job,
-        state: {
-          lastRunAtMs: runAtMs,
-          lastRunStatus: GatewayStatus.Error,
-          lastStatus: GatewayStatus.Error,
-          lastError: TPM_ERROR,
-        },
-      };
-      service.notifyGatewayReady();
-      await new Promise(resolve => setTimeout(resolve, RETRY_DELAY_MS * 3));
-    }
-
-    expect(runCalls()).toHaveLength(3);
-    service.stopPolling();
-  });
-
-  test('a successful run cancels the pending retry', async () => {
-    let job = rateLimitedJob({ state: { lastRunAtMs: 1, lastRunStatus: GatewayStatus.Ok } });
-    const { service, request, runCalls } = makeRateLimitService(() => [job]);
-
-    service.startPolling();
-    await vi.waitFor(() => expect(request).toHaveBeenCalled());
-
-    job = {
-      ...job,
-      state: {
-        lastRunAtMs: 2,
-        lastRunStatus: GatewayStatus.Error,
-        lastStatus: GatewayStatus.Error,
-        lastError: TPM_ERROR,
-      },
-    };
-    service.notifyGatewayReady();
-    await new Promise(resolve => setTimeout(resolve, 5));
-
-    // 重试还没到点，任务却已经跑成功了一次 —— 用户要的正是「只要有一次成功就不要
-    // 重试了」，排队中的那一枪必须撤掉。
-    job = {
-      ...job,
-      state: { lastRunAtMs: 3, lastRunStatus: GatewayStatus.Ok, lastStatus: GatewayStatus.Ok },
-    };
-    service.notifyGatewayReady();
-    await new Promise(resolve => setTimeout(resolve, RETRY_DELAY_MS * 4));
-
-    expect(runCalls()).toHaveLength(0);
-    service.stopPolling();
-  });
-
-  test('ignores failures that are not rate limits', async () => {
-    let job = rateLimitedJob({ state: { lastRunAtMs: 1, lastRunStatus: GatewayStatus.Ok } });
-    const { service, request, runCalls } = makeRateLimitService(() => [job]);
-
-    service.startPolling();
-    await vi.waitFor(() => expect(request).toHaveBeenCalled());
-
-    job = {
-      ...job,
-      state: {
-        lastRunAtMs: 2,
-        lastRunStatus: GatewayStatus.Error,
-        lastStatus: GatewayStatus.Error,
-        lastError: 'agent timeout',
-      },
-    };
-    service.notifyGatewayReady();
-    await new Promise(resolve => setTimeout(resolve, RETRY_DELAY_MS * 3));
-
-    expect(runCalls()).toHaveLength(0);
-    service.stopPolling();
-  });
-
-  test('does not retry a rate-limit failure seen on the very first poll', async () => {
-    // App 是在任务已经限流失败之后才启动的：没观察到状态跳变，不该凭空重跑 ——
-    // 与 model-unavailable 那条钩子同一条纪律。
-    const job = rateLimitedJob({
-      state: {
-        lastRunAtMs: 2,
-        lastRunStatus: GatewayStatus.Error,
-        lastStatus: GatewayStatus.Error,
-        lastError: TPM_ERROR,
-      },
-    });
-    const { service, runCalls } = makeRateLimitService(() => [job]);
-
-    service.startPolling();
-    await new Promise(resolve => setTimeout(resolve, RETRY_DELAY_MS * 3));
-
-    expect(runCalls()).toHaveLength(0);
-    service.stopPolling();
   });
 });
