@@ -73,6 +73,7 @@ import {
   OPENCLAW_CHAT_SEND_PAYLOAD_SAFE_LIMIT_BYTES,
   OpenClawRuntimeAdapter,
   pickPersistedAssistantSegment,
+  resolveFriendlyNoticeKey,
   resolveMaxConsecutiveToolErrors,
   resolveMaxToolCallsPerTurn,
   resolveOpenClawOutputLimitErrorMessage,
@@ -1068,6 +1069,56 @@ test('resolveOpenClawRuntimeErrorMessage keeps non-whitelisted metadata behind t
   expect(upstreamHtml).toContain('模型请求失败');
   expect(upstreamHtml).not.toContain('网络连接失败');
   expect(upstreamHtml).not.toContain('模型响应超时');
+});
+
+// ── 中性提示：超时 / 突然断开不落错误条 ──────────────────────────────────────
+//
+// 2026-10-22 用户拍板：这两类落一条中性提示，**界面上不出现那颗「重试」按钮**。用户原话：
+//「这块友好提示不要出现点击重试，因为这个报错咱没展示 ask_user，是稍后再试，或更换其他
+// 模型」「应该是这种消息提示懂么？但是里面文案不对」。
+//
+// 病灶：原错误条右边那颗「重试」按钮重发的是**整轮**，而这两类的现场恰恰是「原样重发必然
+// 再撞」—— 上游 120s 网关超时那次（诊断包 ac62432f，3MB 请求体），引擎自己已经撞完三次了。
+// 判据是归类出口带下来的 errorKey，不是再从文案反推。
+
+test('resolveFriendlyNoticeKey：超时与突然断开改落中性提示', () => {
+  expect(resolveFriendlyNoticeKey(CoworkErrorI18nKey.ModelResponseTimeout, false))
+    .toBe(CoworkErrorI18nKey.ModelResponseTimeoutNotice);
+  expect(resolveFriendlyNoticeKey(CoworkErrorI18nKey.NetworkError, false))
+    .toBe(CoworkErrorI18nKey.NetworkErrorNotice);
+});
+
+test('resolveFriendlyNoticeKey：白名单外的失败照旧走错误条', () => {
+  // 用户划的范围：「我们只对突然断开、超时、安全政策断开做处理。其他的时候 3 次重试，
+  // 报错还是显示该报错」。安全政策断开（ContentFiltered）也不在白名单里。
+  for (const key of [
+    CoworkErrorI18nKey.ServerError,
+    CoworkErrorI18nKey.ModelRequestFailed,
+    CoworkErrorI18nKey.ContentFiltered,
+    CoworkErrorI18nKey.RateLimit,
+    CoworkErrorI18nKey.InsufficientBalance,
+    undefined,
+  ]) {
+    expect(resolveFriendlyNoticeKey(key, false)).toBeUndefined();
+  }
+});
+
+test('resolveFriendlyNoticeKey：cron 会话轮一律不落中性提示', () => {
+  // 定时任务的失败要带 jobId 才能把错误条那颗按钮的动作换成「重跑那个任务」；落成中性提示
+  // 会把唯一的重跑入口摘掉。
+  expect(resolveFriendlyNoticeKey(CoworkErrorI18nKey.ModelResponseTimeout, true)).toBeUndefined();
+  expect(resolveFriendlyNoticeKey(CoworkErrorI18nKey.NetworkError, true)).toBeUndefined();
+});
+
+test('两条中性提示的文案里不许出现「重试」二字', () => {
+  // 用户强调过两遍。文案里带上「重试」会让用户去找那颗已经不存在的按钮 —— 而它本来就在
+  // 这次改动里被去掉了。
+  for (const key of [
+    CoworkErrorI18nKey.ModelResponseTimeoutNotice,
+    CoworkErrorI18nKey.NetworkErrorNotice,
+  ]) {
+    expect(t(key)).not.toContain('重试');
+  }
 });
 
 test('resolveOpenClawRuntimeErrorMessage prefers Qwen 503 capacity evidence over rate-limit wrappers', () => {

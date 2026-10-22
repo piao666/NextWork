@@ -2759,6 +2759,44 @@ const COWORK_ERROR_KEY_BY_OPENCLAW_RUNTIME_FAILURE_KIND: Record<string, string> 
 };
 
 /**
+ * 这两类失败落「中性提示」而不是错误条（2026-10-22 用户拍板）。
+ *
+ * 键是归类出来的 errorKey，值是那条中性提示自己的 key。理由见
+ * `CoworkErrorI18nKey.ModelResponseTimeoutNotice` 的注释：错误条右边那颗「重试」按钮重发的
+ * 是**整轮**，而这两类恰恰是「原样重发必然再撞」（上游 120s 网关超时那次，引擎自己已经
+ * 撞完三次了），让用户看到「重试」二字等于给了一个假的出路。用户原话：「这块友好提示不要
+ * 出现点击重试，因为这个报错咱没展示 ask_user，是稍后再试，或更换其他模型」。
+ *
+ * ⚠️ 只认这两个 key。用户明确划了范围 ——「我们只对突然断开、超时、安全政策断开做处理。
+ * 其他的时候 3 次重试，报错还是显示该报错」。**安全政策断开（ContentFiltered）不在这里**：
+ * 它的判据是 token proxy 握着的上游原文而不是 metadata 字段，改口径要先有现场。
+ *
+ * ⚠️ cron 会话轮不走这条（见 handleChatError 的调用点）：定时任务的失败要带 jobId、要让
+ * 用户能重跑那个任务，落成中性提示会把唯一的重跑入口摘掉。
+ */
+const FRIENDLY_NOTICE_KEY_BY_ERROR_KEY: Record<string, string> = {
+  [CoworkErrorI18nKey.ModelResponseTimeout]: CoworkErrorI18nKey.ModelResponseTimeoutNotice,
+  [CoworkErrorI18nKey.NetworkError]: CoworkErrorI18nKey.NetworkErrorNotice,
+};
+
+/**
+ * 这一轮的失败该不该落成中性提示（而不是错误条）—— 返回中性提示自己的 key，不该落则
+ * 返回 `undefined`。抽出来单独导出是为了能直接测：唯一的调用点 `handleChatError` 是
+ * private，而它的入参（ActiveTurn + 引擎 payload）在单测里造起来成本很高。
+ *
+ * 两条判据：① key 在 `FRIENDLY_NOTICE_KEY_BY_ERROR_KEY` 白名单里；② 不是 cron 会话轮
+ *（定时任务的失败要带 jobId 才能把错误条那颗按钮的动作换成「重跑那个任务」，落成中性提示
+ * 会把唯一的重跑入口摘掉）。
+ */
+export function resolveFriendlyNoticeKey(
+  errorKey: string | undefined,
+  isCronTurn: boolean,
+): string | undefined {
+  if (isCronTurn) return undefined;
+  return FRIENDLY_NOTICE_KEY_BY_ERROR_KEY[errorKey ?? ''];
+}
+
+/**
  * 引擎 metadata 里可能带「凭证被本地冷却」复述的字段（按可信度排序）。
  *
  * 用于 `classifyOpenClawSafeRuntimeErrorMetadata` 与 `resolveOpenClawRuntimeError`：
@@ -17567,6 +17605,20 @@ this.logAssistantModelLabel(
     // 比的是**归类后的文案**（errorMessage），不是引擎原文，而且只在**这一轮**里找
     //（其后还有新的用户消息就是新的一轮，那属于「又撞了一次同样的墙」，必须照实报）
     // —— 判据与理由都收在 findAlreadySurfacedError 里，别在这里重写一遍。
+    // 超时 / 突然断开这两类不落错误条，改落一条中性提示（2026-10-22 用户拍板，判据与理由
+    // 见 FRIENDLY_NOTICE_KEY_BY_ERROR_KEY）。
+    //
+    // ⚠️ 判据取 `resolvedError.errorKey`（归类出口自己带下来的那个 key），**不是**再从
+    // `errorMessage` 反推文案 —— 反推在多条 key 共用同一句译文时按枚举顺序裁决，正是
+    // ResolvedOpenClawRuntimeError.errorKey 当初被加出来的原因。
+    //
+    // ⚠️ cron 会话轮排除在外：定时任务的失败要带 jobId 才能把错误条那颗按钮的动作换成
+    // 「重跑那个任务」，落成中性提示会把唯一的重跑入口摘掉。
+    const friendlyNoticeKey = resolveFriendlyNoticeKey(
+      resolvedError.errorKey,
+      isCronSessionKey(turn.sessionKey),
+    );
+
     const alreadySurfaced = this.findAlreadySurfacedError(sessionId, errorMessage);
 
     if (alreadySurfaced) {
@@ -17586,6 +17638,33 @@ this.logAssistantModelLabel(
         this.store.updateMessage(sessionId, alreadySurfaced.id, { metadata: mergedMetadata });
         this.emit('messageUpdate', sessionId, alreadySurfaced.id, alreadySurfaced.content, mergedMetadata);
       }
+    } else if (friendlyNoticeKey) {
+      // 中性提示：只带 errorKey、**不带 `metadata.error`**（与 surfaceStalledTurnRetriesExhausted
+      // 同构）—— 于是不进错误组、错误条、失败计数，也**不会出现那颗「重试」按钮**，只渲染成
+      // 对话流里一条中性提示条。这一轮确实失败了，但唯一的出路不是重发整轮。
+      //
+      // 刻意**不 emit('error')**：错误条的判据是转录里带 error 的消息（见 coworkActiveError
+      // 的文件头注释），这里本来就不该有错误条；界面流式标记的清除走上面那句
+      // emitSessionStatus(sessionId, 'error')，与这条消息无关。
+      // 刻意**不**在这一支里改 `emit('error')` 的行为：错误条的判据是转录里**带 error 的
+      // 消息**（见 coworkActiveError 的文件头注释），这条提示不带那个字段，所以不会长出
+      // 错误条；而 'error' 事件本身是另一路信号 —— main.ts 转发给 renderer 清流式标记、
+      // coworkEngineRouter 清 sessionEngine 映射、imCoworkHandler 发 IM 回执。少了它界面
+      // 会停在「正在思考」（2026-09-28 那条实测教训，见上面 emitSessionStatus 的注释）。
+      const noticeContent = t(friendlyNoticeKey);
+      const noticeMessage = this.store.addMessage(sessionId, {
+        type: 'system',
+        content: noticeContent,
+        metadata: { errorKey: friendlyNoticeKey },
+      });
+      console.log(
+        '[OpenClawRuntime] surfacing a neutral notice instead of an error bar.',
+        `sessionId=${sessionId}`,
+        `errorKey=${resolvedError.errorKey}`,
+        `noticeKey=${friendlyNoticeKey}`,
+      );
+      this.emit('message', sessionId, noticeMessage);
+      this.emit('error', sessionId, noticeContent);
     } else {
       // Persist error message to SQLite so it survives session switches
       const errorMsg = this.store.addMessage(sessionId, {

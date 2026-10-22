@@ -433,6 +433,27 @@ export const CoworkErrorI18nKey = {
    */
   TurnRetriesExhausted: 'coworkErrorTurnRetriesExhausted',
   /**
+   * 超时 / 突然断开这两类失败，**不落错误条，改落一条中性提示**（2026-10-22 用户拍板）。
+   *
+   * 用户原话：「这块友好提示不要出现点击重试，因为这个报错咱没展示 ask_user，是稍后再试，
+   * 或更换其他模型」「应该是这种消息提示（＝ TurnRetriesExhausted 那条）懂么？但是里面
+   * 文案不对」。
+   *
+   * 病灶：这两类失败原先落的是普通错误条 —— 右边挂着一颗「重试」按钮。可那颗按钮重发的是
+   * **整轮**，而这两类的现场（诊断包 ac62432f：3,038,331 bytes 请求体，上游 nginx 120s
+   * 网关超时）恰恰是「原样重发必然再撞」：引擎侧那三次 120.3s 的重试已经撞完了。用户看到
+   * 「重试」二字会以为点一下就能好，实际只是把 3MB 再送一遍。
+   *
+   * 与 TurnRetriesExhausted **同构**：只带 errorKey、**不带 `metadata.error`** —— 于是不进
+   * 错误组 / 错误条 / 失败计数，也不出现那颗按钮，只渲染成对话流里一条中性提示。
+   *
+   * ⚠️ 文案里**不许出现「重试」二字**（用户强调过两遍）：出路只写「稍后再试 / 更换其他模型」。
+   * 判据与落点见 openclawRuntimeAdapter 的 FRIENDLY_NOTICE_KEY_BY_ERROR_KEY。
+   */
+  ModelResponseTimeoutNotice: 'coworkErrorModelResponseTimeoutNotice',
+  /** 突然断开的中性提示，与 ModelResponseTimeoutNotice 成对（理由同那一条）。 */
+  NetworkErrorNotice: 'coworkErrorNetworkErrorNotice',
+  /**
    * 引擎拒收了一条**没有 agent 归属**的会话 key。
    *
    * 引擎原文（客户机 2026-10-19 16:22:59 逐字）：

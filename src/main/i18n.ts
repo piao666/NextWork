@@ -391,6 +391,14 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // ⚠️ 与 renderer 侧一字不差（渲染侧判「这条说没说清原因」是整句比对，分叉就永远
     // 比不中）；也**刻意不带插值**（渲染侧 t(key) 不支持参数，会露出占位符）。
     coworkErrorTurnRetriesExhausted: '这一轮停在了“准备开始”上，没真正往下做，自动续写几次仍未推进。可以给这次任务换个模型，或者稍后再发起一次。',
+    // 超时 / 突然断开：不落错误条，落一条中性提示（2026-10-22 用户拍板，理由与判据见
+    // CoworkErrorI18nKey.ModelResponseTimeoutNotice）。
+    // ⚠️ 文案里**不许出现「重试」二字**（用户强调过两遍）：这两类失败原先那条错误条右边挂着
+    // 一颗「重试」按钮，可它重发的是整轮，而原样重发必然再撞（上游 120s 网关超时那次，
+    // 引擎自己已经撞完三次了）。出路只写「稍后再试 / 更换其他模型」。
+    // ⚠️ 与 renderer 侧一字不差（渲染侧判「这条说没说清原因」是整句比对）。
+    coworkErrorModelResponseTimeoutNotice: '模型响应超时，稍后再试，或更换其他模型。',
+    coworkErrorNetworkErrorNotice: '连接中断，稍后再试，或更换其他模型。',
     // 引擎拒收了一条没有 agent 归属的会话 key（多 agent 机器上的老会话，claude_session_id
     // 里还是裸 uuid）。文案只讲用户能验证的三件事：谁的问题（这个对话）、能做什么（重试）、
     // 重试也不行时的退路（新建对话）。**刻意不写「模型」「网络」**——它俩都不是原因，
@@ -994,6 +1002,11 @@ browserCredentialApprovalHeader: 'Saved login',
     // client already burned three automatic attempts, so a manual retry is the one thing
     // known not to help. See CoworkErrorI18nKey.TurnRetriesExhausted.
     coworkErrorTurnRetriesExhausted: 'This turn stopped at "about to start" without actually doing the work, and several automatic continuations did not move it forward. Try giving this task a different model, or start it again later.',
+    // Timeout / disconnect: a neutral notice, not an error bar (2026-10-22). The copy must not
+    // contain the word "retry" — the error bar's retry button re-sends the whole turn, and a
+    // verbatim resend is bound to hit the same wall. Keep identical to renderer/services/i18n.ts.
+    coworkErrorModelResponseTimeoutNotice: 'The model response timed out. Try again later, or switch to a different model.',
+    coworkErrorNetworkErrorNotice: 'The connection was interrupted. Try again later, or switch to a different model.',
     // The engine refused a session key that carries no agent namespace (an old conversation
     // whose claude_session_id is still a bare uuid on a multi-agent machine). Says only what
     // the user can act on: which conversation, retry, and the fallback if retrying fails.

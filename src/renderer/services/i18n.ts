@@ -2405,6 +2405,11 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     //（那 3 次客户端已经撞完了）。落点与判据见 CoworkErrorI18nKey.TurnRetriesExhausted。
     // ⚠️ 与 main 侧一字不差（渲染侧整句比对，分叉就永远比不中）。
     coworkErrorTurnRetriesExhausted: '这一轮停在了“准备开始”上，没真正往下做，自动续写几次仍未推进。可以给这次任务换个模型，或者稍后再发起一次。',
+    // 超时 / 突然断开：不落错误条，落一条中性提示（2026-10-22 用户拍板）。
+    // ⚠️ 不许出现「重试」二字 —— 原错误条那颗「重试」按钮重发的是整轮，而原样重发必然
+    // 再撞。⚠️ 与 main/i18n.ts 一字不差。
+    coworkErrorModelResponseTimeoutNotice: '模型响应超时，稍后再试，或更换其他模型。',
+    coworkErrorNetworkErrorNotice: '连接中断，稍后再试，或更换其他模型。',
     // 引擎拒收了一条没有 agent 归属的会话 key（多 agent 机器上的老会话，claude_session_id
     // 里还是裸 uuid）。文案只讲用户能验证的三件事：谁的问题、能做什么、退路是什么。
     // ⚠️ 与 main 侧一字不差：渲染侧判「这条错误说没说清原因」是整句比对，分叉就永远
@@ -6725,6 +6730,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // word "retry", since the client already spent its automatic attempts. See
     // CoworkErrorI18nKey.TurnRetriesExhausted. Keep identical to the main-process copy.
     coworkErrorTurnRetriesExhausted: 'This turn stopped at "about to start" without actually doing the work, and several automatic continuations did not move it forward. Try giving this task a different model, or start it again later.',
+    // Timeout / disconnect: a neutral notice, not an error bar (2026-10-22). Never say "retry".
+    // Keep identical to main/i18n.ts.
+    coworkErrorModelResponseTimeoutNotice: 'The model response timed out. Try again later, or switch to a different model.',
+    coworkErrorNetworkErrorNotice: 'The connection was interrupted. Try again later, or switch to a different model.',
     // The engine refused a session key that carries no agent namespace. Keep identical to
     // the main-process copy; see CoworkErrorI18nKey.AgentSelectionRequired.
     coworkErrorAgentSelectionRequired: 'This conversation\'s engine session binding is no longer valid, so the message could not be sent. Select "Retry" to send it again; if it keeps failing, start a new conversation.',
