@@ -13,11 +13,24 @@ afterEach(() => {
 });
 
 describe('employee icon data', () => {
+  test('uses the exact remote return and delete symbol names', () => {
+    expect(EmployeeIconName.Back).toBe('icon-Nw_icon_fanhui');
+    expect(EmployeeIconName.Delete).toBe('icon-NC_icon_shanchu1');
+  });
+
   test('reads all requested symbols from the remote bundle as data', () => {
     const icons = parseEmployeeIcons(`window.icons='<svg>${sprite}</svg>'`);
     expect(Object.keys(icons)).toEqual(Object.values(EmployeeIconName));
     expect(icons[EmployeeIconName.Use]).toEqual({ viewBox: '0 0 1024 1024', paths: ['M0 0L20 20Z'] });
-    expect(JSON.stringify(icons)).not.toContain('fill');
+    expect(icons[EmployeeIconName.Use]).not.toHaveProperty('fills');
+    expect(icons[EmployeeIconName.Search]).not.toHaveProperty('fills');
+  });
+
+  test('preserves the remote success check colors and rejects external paint references', () => {
+    const success = `<symbol id="${EmployeeIconName.Success}" viewBox="0 0 1024 1024"><path d="M0 0L20 20Z" fill="#06BC64"/><path d="M2 2L8 8Z" fill="#FFFFFF"/></symbol>`;
+    const modified = sprite.replace(new RegExp(`<symbol id="${EmployeeIconName.Success}"[\\s\\S]*?</symbol>`), success);
+    expect(parseEmployeeIcons(modified)[EmployeeIconName.Success].fills).toEqual(['#06BC64', '#FFFFFF']);
+    expect(parseEmployeeIcons(modified.replace('#06BC64', 'url(https://invalid.test/paint)'))[EmployeeIconName.Success].fills).toEqual(['currentColor', '#FFFFFF']);
   });
 
   test('rejects missing icons and invalid path data', () => {

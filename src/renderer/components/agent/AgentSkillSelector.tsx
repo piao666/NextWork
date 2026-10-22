@@ -8,6 +8,9 @@ import {
   skillService,
 } from '../../services/skill';
 import { RootState } from '../../store';
+import EmployeeIcon from '../icons/EmployeeIcon';
+import { EmployeeIconName } from '../icons/employeeIconData';
+import EmployeeTaskErrorIcon from './EmployeeTaskErrorIcon';
 
 interface AgentSkillSelectorProps {
   selectedSkillIds: string[];
@@ -68,15 +71,15 @@ const AgentSkillSelector: React.FC<AgentSkillSelectorProps> = ({ selectedSkillId
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="mb-4 flex items-center gap-2 text-xs leading-5 text-secondary">
-        <i className="iconfont icon-ico_warning" style={{ fontSize: 14, color: 'var(--lobster-primary-hover)' }} />
+      <div data-employee-skill-hint="true" className="mb-4 flex items-center gap-2 text-xs leading-5 text-secondary">
+        <EmployeeTaskErrorIcon className="employee-task-error-icon" aria-hidden="true" />
         <span>{i18nService.t('agentSkillsHint')}</span>
       </div>
 
-      <div className="mb-4 shrink-0">
+      <div data-employee-skill-search="true" className="mb-4 shrink-0">
         <div className="relative min-w-0 flex-1 mr-[10px]">
           <div className="absolute left-3 top-1/2 -translate-y-1/2">
-          <i className="iconfont icon-search" style={{ fontSize: 14 }} />
+          <EmployeeIcon name={EmployeeIconName.Search} className="h-4 w-4 text-[#868686]" />
         </div>
           <input
             type="text"
@@ -88,7 +91,7 @@ const AgentSkillSelector: React.FC<AgentSkillSelectorProps> = ({ selectedSkillId
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto pr-1" style={{ paddingBottom: '20px' }}>
+      <div data-employee-skill-list="true" className="min-h-0 flex-1 overflow-y-auto pr-1" style={{ paddingBottom: '20px' }}>
         {filteredSkills.length === 0 ? (
           <div className="flex h-full items-center justify-center rounded-xl border border-dashed border-border text-sm text-secondary/60">
             {enabledSkills.length === 0
@@ -107,6 +110,7 @@ const AgentSkillSelector: React.FC<AgentSkillSelectorProps> = ({ selectedSkillId
               return (
                 <div
                   key={skill.skillKey}
+                  data-employee-skill-card="true"
                   className="group relative flex min-h-[96px] items-start gap-3 rounded-lg border border-border bg-surface px-3.5 py-3 text-left transition-colors hover:border-primary"
                 >
                   {/* 技能图标盒子（当前暂时注释掉，不展示图标） */}
@@ -136,6 +140,8 @@ const AgentSkillSelector: React.FC<AgentSkillSelectorProps> = ({ selectedSkillId
                   </div>
                   <button
                     type="button"
+                    aria-label={nameParts.zh || nameParts.en}
+                    data-employee-skill-toggle="true"
                     aria-pressed={isSelected}
                     onClick={() => toggle(skill.skillKey)}
                     className={`absolute right-3.5 top-3.5 flex h-4 w-7 cursor-pointer items-center rounded-full transition-colors focus:outline-none ${

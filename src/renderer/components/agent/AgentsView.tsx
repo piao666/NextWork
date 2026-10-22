@@ -1,3 +1,5 @@
+import './employeeAppearance.css';
+
 import { ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, FolderIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import { DefaultAgentAvatarIcon, isExternalAgentImageAvatarIcon } from '@shared/agent/avatar';
 import type { Platform } from '@shared/platform';
@@ -18,7 +20,7 @@ import { RootState } from '../../store';
 import { selectCoworkConfig } from '../../store/selectors/coworkSelectors';
 import type { Agent } from '../../types/agent';
 import type { IMGatewayConfig } from '../../types/im';
-import { FALLBACK_AGENT_AVATAR_FILENAME, handleAvatarImgError, PRESET_AVATAR_NAMES, toWebpPresetAvatar } from '../../utils/agentAvatar';
+import { FALLBACK_AGENT_AVATAR_FILENAME, handleAvatarImgError, toWebpPresetAvatar } from '../../utils/agentAvatar';
 import { isDefaultQuickCommand, resolveDefaultQuickCommandPrompt } from '../../utils/agentQuickCommands';
 import { matchesOpenClawModelRef, resolveOpenClawModelRef, toOpenClawModelRef } from '../../utils/openclawModelRef';
 import { getCompactFolderName } from '../../utils/path';
@@ -33,12 +35,17 @@ import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 // �?src/renderer/store/slices/agentSlice.ts
 import MarkdownContent from '../MarkdownContent';
 import { getModelSelectorModels } from '../modelSelectorModels';
-import Tooltip, { TooltipPosition } from '../ui/Tooltip';
+import Tooltip, { TooltipAppearance, TooltipPosition } from '../ui/Tooltip';
 import WindowTitleBar from '../window/WindowTitleBar';
 import AgentAvatar from './AgentAvatar';
 import AgentCreateModal from './AgentCreateModal';
 import AgentSettingsPanel from './AgentSettingsPanel';
 import AgentSkillSelector from './AgentSkillSelector';
+import { EMPLOYEE_AVATAR_PATHS } from './employeeAvatars';
+import EmployeeDeleteDialog from './EmployeeDeleteDialog';
+import { EmployeeFeedbackKind, EmployeeUpdateButtonState, getEmployeeUpdateButtonState } from './employeeFeedback';
+import EmployeeFeedbackToast from './EmployeeFeedbackToast';
+import EmployeeTaskErrorIcon from './EmployeeTaskErrorIcon';
 
 interface AgentsViewProps {
   isSidebarCollapsed?: boolean;
@@ -57,7 +64,7 @@ type TabType = 'pending' | 'myAgents' | `primary-${number}`;
 
 const PRIMARY_CATEGORY_NAME_MAX_LENGTH = 4;
 const SECONDARY_CATEGORY_NAME_MAX_LENGTH = 4;
-const MARKET_CARD_ACTION_CLASS_NAME = 'relative flex h-6 w-6 shrink-0 items-center justify-center gap-0.5 rounded-md bg-black/[0.05] p-2 text-[#585858] transition-colors hover:bg-black/10 hover:text-black disabled:cursor-wait dark:bg-white/10 dark:text-foreground dark:hover:bg-white/20';
+const MARKET_CARD_ACTION_CLASS_NAME = 'relative flex h-6 w-6 shrink-0 items-center justify-center gap-0.5 rounded-md bg-black/[0.05] p-2 text-[#181818] transition-colors hover:bg-black/[0.08] disabled:cursor-wait dark:bg-white/10 dark:text-foreground dark:hover:bg-white/20';
 const MARKET_CARD_GRID_CLASS_NAME = 'grid grid-cols-[repeat(auto-fill,minmax(min(100%,280px),1fr))] gap-4';
 // 预设头像统一使用 .webp 版本（由 scripts/convert-avatars-webp.cjs 生成），大幅减小体积
 const FALLBACK_AGENT_AVATAR_SRC = `${import.meta.env.BASE_URL}${FALLBACK_AGENT_AVATAR_FILENAME}`;
@@ -99,46 +106,19 @@ const CategoryNameTooltip: React.FC<{
   children: React.ReactNode;
   className?: string;
   enabled?: boolean;
-}> = ({ text, children, className = '', enabled = true }) => {
-  const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
-  const tooltipRef = useRef<HTMLDivElement>(null);
-
-  const showTooltip = (event: React.MouseEvent<HTMLDivElement>) => {
-    if (!enabled) return;
-    const rect = event.currentTarget.getBoundingClientRect();
-    setPosition({
-      left: rect.left + rect.width / 2,
-      top: rect.top - 8,
-    });
-  };
-
-  return (
-    <div
-      className={`relative shrink-0 ${className}`}
-      onMouseEnter={showTooltip}
-      onMouseLeave={() => setPosition(null)}
-    >
-      {children}
-      {enabled && position && (
-        <div
-          ref={tooltipRef}
-          className="pointer-events-none fixed z-[9999] flex flex-col items-center"
-          style={{
-            left: position.left,
-            top: position.top,
-            transform: 'translate(-50%, -100%)',
-          }}
-        >
-          <div className="rounded-lg bg-[#1E1F26] px-3 py-1.5 text-[13px] font-medium leading-[18px] text-white shadow-[0px_4px_12px_0px_rgba(0,0,0,0.25)] whitespace-nowrap">
-            {text}
-          </div>
-          {/* 小三角箭头 */}
-          <div className="h-0 w-0 border-l-[5px] border-r-[5px] border-t-[5px] border-l-transparent border-r-transparent border-t-[#1E1F26]" />
-        </div>
-      )}
-    </div>
-  );
-};
+}> = ({ text, children, className = '', enabled = true }) => (
+  <Tooltip
+    portal
+    appearance={TooltipAppearance.Employee}
+    content={text}
+    disabled={!enabled}
+    className={`shrink-0 ${className}`}
+    position={TooltipPosition.Top}
+    delay={150}
+  >
+    {children}
+  </Tooltip>
+);
 
 const simplifyQuickCommands = (commands?: Employee['quickCommands']) => (
   commands?.map(cmd => ({
@@ -156,8 +136,8 @@ const PresetAvatarOption: React.FC<{ src: string; onSelect: () => void }> = ({ s
     <button
       type="button"
       onClick={onSelect}
-      className="w-16 h-16 rounded-full relative overflow-hidden bg-surface p-[2px] transition-all flex-shrink-0"
-      style={{ boxShadow: '0px 4px 10px 0px rgba(0, 0, 0, 0.1)' }}
+      aria-label={i18nService.t('employeeChooseAvatar')}
+      className="employee-avatar-option"
     >
       <img
         src={src}
@@ -214,12 +194,39 @@ const AgentsView: React.FC<AgentsViewProps> = ({
   const [updatableEmployeeIds, setUpdatableEmployeeIds] = useState<Set<number>>(new Set()); // 可更新的员工ID集合
   const [batchUpdateConfirm, setBatchUpdateConfirm] = useState<{ show: boolean; count: number }>({ show: false, count: 0 }); // 批量更新确认对话�?
   const [showUpdateConfirm, setShowUpdateConfirm] = useState<{ show: boolean; employeeId: number; employeeName: string } | null>(null); // 单个更新确认对话�?
-  const [successModal, setSuccessModal] = useState<{ show: boolean; employeeName: string; agentId: string; prefillPrompt?: string }>({
-    show: false,
-    employeeName: '',
-    agentId: '',
-  });
+  const [feedback, setFeedback] = useState<{ kind: EmployeeFeedbackKind } | null>(null);
+  const dismissFeedback = useCallback(() => setFeedback(null), []);
+  const handleHireFailure = useCallback(() => setFeedback({ kind: EmployeeFeedbackKind.AddFailure }), []);
+  const [completedUpdate, setCompletedUpdate] = useState(false);
+  const updateVisitRef = useRef(0);
+  const lastMarketOpenRequestRef = useRef(0);
   const [primaryCategoriesLoaded, setPrimaryCategoriesLoaded] = useState(false);
+  const [updatingEmployeeIds, setUpdatingEmployeeIds] = useState<Set<number>>(new Set());
+  const updateInProgressRef = useRef(false);
+  const [isSearchExpanded, setIsSearchExpanded] = useState(false);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const searchContainerRef = useRef<HTMLDivElement>(null);
+  const isUpdating = updatingEmployeeIds.size > 0;
+  const updateButtonState = getEmployeeUpdateButtonState(updatableCount, isUpdating, completedUpdate);
+
+  useEffect(() => {
+    updateVisitRef.current += 1;
+    setCompletedUpdate(false);
+  }, [activeTab, forceMarketOpenRequestId]);
+
+  useEffect(() => {
+    if (!isSearchExpanded) return;
+    document.body.classList.add('employee-search-expanded');
+    searchInputRef.current?.focus();
+    const closeSearch = (event: PointerEvent) => {
+      if (!searchContainerRef.current?.contains(event.target as Node)) setIsSearchExpanded(false);
+    };
+    document.addEventListener('pointerdown', closeSearch, true);
+    return () => {
+      document.body.classList.remove('employee-search-expanded');
+      document.removeEventListener('pointerdown', closeSearch, true);
+    };
+  }, [isSearchExpanded]);
   const orderedPrimaryCategories = useMemo(
     () => orderPrimaryCategoriesForTabs(primaryCategories),
     [primaryCategories],
@@ -247,15 +254,13 @@ const AgentsView: React.FC<AgentsViewProps> = ({
   const activePrimaryCategoryId = getPrimaryCategoryIdFromTab(activeTab);
   const currentPrimaryCategoryId = activePrimaryCategoryId;
   // @ts-ignore - used in JSX
-  const [errorModal, setErrorModal] = useState<{ show: boolean; message: string }>({
-    show: false,
-    message: '',
-  });
+
 
   // ==================== 函数定义�?====================
 
   useEffect(() => {
-    if (!forceMarketOpenRequestId) return;
+    if (!forceMarketOpenRequestId || !primaryCategoriesLoaded || lastMarketOpenRequestRef.current === forceMarketOpenRequestId) return;
+    lastMarketOpenRequestRef.current = forceMarketOpenRequestId;
     hasAppliedInitialPrimaryTabRef.current = true;
     const firstCategory = orderedPrimaryCategories[0];
     setActiveTab(
@@ -265,7 +270,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
     );
     setSelectedCategoryId(null);
     setSearchKeyword('');
-  }, [forceMarketOpenRequestId, orderedPrimaryCategories, primaryCategories]);
+  }, [forceMarketOpenRequestId, orderedPrimaryCategories, primaryCategoriesLoaded]);
 
   // 加载员工市场数据
   const updatePrimaryTabScrollButtons = useCallback(() => {
@@ -327,7 +332,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
       setAllMarketEmployees(allEmployees);
       if (!hasAppliedInitialPrimaryTabRef.current) {
         hasAppliedInitialPrimaryTabRef.current = true;
-        const firstCategory = data[0];
+        const firstCategory = orderPrimaryCategoriesForTabs(categories)[0];
         setActiveTab(
           firstCategory
             ? getPrimaryTabKey(firstCategory.id)
@@ -381,6 +386,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
   const refreshMarketCascade = useCallback(async (): Promise<Employee[]> => {
     const tree = await employeesService.fetchEmployeeCascade();
     cascadeTreeRef.current = tree;
+    setPrimaryCategories(employeesService.toPrimaryCategories(tree));
     const allEmployees = employeesService.flattenCascadeEmployees(tree);
     setAllMarketEmployees(allEmployees);
     return allEmployees;
@@ -799,24 +805,12 @@ const AgentsView: React.FC<AgentsViewProps> = ({
     onShowCowork?.(prefillPrompt ? { prefillPrompt } : undefined);
   };
 
-  const handleUseEmployee = async (agentId: string) => {
-    console.log('[AgentsView] handleUseEmployee 开�? agentId:', agentId);
-    const prefillPrompt = successModal.agentId === agentId ? successModal.prefillPrompt : undefined;
-    setSuccessModal({ show: false, employeeName: '', agentId: '' });
-    setActiveTab('myAgents');
 
-    // 不在这里标记为已使用，而是在发送第一条消息时标记
-    // 这样"�?标签会保留到真正使用（发送消息）时才消失
 
-    // 切换到该员工
-    console.log('[AgentsView] 调用 handleSwitchAgent...');
-    handleSwitchAgent(agentId, prefillPrompt ? { prefillPrompt } : undefined);
-    console.log('[AgentsView] handleUseEmployee 完成');
-  };
 
-  // @ts-ignore - used in MarketTab
   const showErrorModal = (message: string) => {
-    setErrorModal({ show: true, message });
+    console.error('[EmployeeUpdate] Update failed', message);
+    setFeedback({ kind: EmployeeFeedbackKind.UpdateFailure });
   };
 
   // 获取所有可更新的员工ID列表：只有后台 WSS 推送过的已添加员工才显示更新
@@ -829,6 +823,12 @@ const AgentsView: React.FC<AgentsViewProps> = ({
 
   // 处理更新员工
   const handleUpdateEmployee = async (employeeId: number, employeeName: string) => {
+    if (updateInProgressRef.current) return;
+    updateInProgressRef.current = true;
+    const updateVisit = updateVisitRef.current;
+    setCompletedUpdate(false);
+    setUpdatingEmployeeIds(new Set([employeeId]));
+    setShowUpdateConfirm(null);
     console.log('[AgentsView] 更新员工:', employeeId, employeeName);
 
     try {
@@ -856,7 +856,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
       const latestQuickCommands = latestEmployee.quickCommands ?? [];
       const simplifiedQuickCommands = simplifyQuickCommands(latestQuickCommands);
 
-      await agentService.updateAgent(localAgent.id, {
+      const updatedAgent = await agentService.updateAgent(localAgent.id, {
         name: latestEmployee.name,
         description: latestEmployee.description,
         usageExample: latestEmployee.usageExample, // 使用示例
@@ -871,6 +871,8 @@ const AgentsView: React.FC<AgentsViewProps> = ({
         marketUpdateTime: latestEmployee.updateTime, // 更新市场更新时间（所有更新）
         marketContentUpdateTime: latestEmployee.contentUpdateTime || latestEmployee.updateTime, // 更新内容更新时间（只有内容变化）
       });
+
+      if (!updatedAgent) throw new Error('Employee update failed');
 
       console.log('[AgentsView] 员工更新成功');
 
@@ -892,19 +894,29 @@ const AgentsView: React.FC<AgentsViewProps> = ({
       setRefreshMarketTrigger(prev => prev + 1);
       console.log('[AgentsView] 市场数据刷新触发完成');
 
-      // TODO: 显示成功提示
+      setFeedback({ kind: EmployeeFeedbackKind.UpdateSuccess });
+      if (updateVisitRef.current === updateVisit) setCompletedUpdate(true);
 
     } catch (error) {
       console.error('[AgentsView] 更新员工出错:', error);
       showErrorModal('更新失败，请检查网络后重试');
     } finally {
+      updateInProgressRef.current = false;
+      setUpdatingEmployeeIds(new Set());
       setShowUpdateConfirm(null);
     }
   };
 
   // 处理批量更新
   const handleBatchUpdate = async () => {
+    if (updateInProgressRef.current) return;
     const updatableIds = getUpdatableEmployeeIds();
+    if (updatableIds.length === 0) return;
+    updateInProgressRef.current = true;
+    const updateVisit = updateVisitRef.current;
+    setCompletedUpdate(false);
+    setUpdatingEmployeeIds(new Set(updatableIds));
+    setBatchUpdateConfirm({ show: false, count: 0 });
     console.log('[AgentsView] 开始批量更新员�?', updatableIds);
 
     try {
@@ -913,6 +925,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
 
       let successCount = 0;
       let failCount = 0;
+      const successfulIds: number[] = [];
 
       // 2. 遍历所有可更新的员工ID
       for (const employeeId of updatableIds) {
@@ -938,7 +951,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
           const simplifiedQuickCommands = simplifyQuickCommands(latestQuickCommands);
 
           // 更新 Agent
-          await agentService.updateAgent(localAgent.id, {
+          const updatedAgent = await agentService.updateAgent(localAgent.id, {
             name: latestEmployee.name,
             description: latestEmployee.description,
             usageExample: latestEmployee.usageExample, // 使用示例
@@ -954,7 +967,10 @@ const AgentsView: React.FC<AgentsViewProps> = ({
             marketContentUpdateTime: latestEmployee.contentUpdateTime || latestEmployee.updateTime, // 更新内容更新时间（只有内容变化）
           });
 
+          if (!updatedAgent) throw new Error('Employee update failed');
+
           successCount++;
+          successfulIds.push(employeeId);
           console.log('[AgentsView] 员工更新成功:', latestEmployee.name);
 
         } catch (error) {
@@ -965,19 +981,21 @@ const AgentsView: React.FC<AgentsViewProps> = ({
 
       console.log('[AgentsView] 批量更新完成，成�?', successCount, '失败:', failCount);
 
-      // 3. 清空 WebSocket 推送的可更新列表（updateTime 对比会自动判断）
-      setUpdatableEmployeeIds(new Set());
-      websocketService.clearPendingEmployeeUpdateIds(updatableIds);
+      setUpdatableEmployeeIds(previous => new Set([...previous].filter(id => !successfulIds.includes(id))));
+      websocketService.clearPendingEmployeeUpdateIds(successfulIds);
 
       // 4. 重新加载员工列表
       await agentService.loadAgents();
 
-      // TODO: 显示成功提示（显示成功和失败的数量）
+      setFeedback({ kind: failCount === 0 ? EmployeeFeedbackKind.UpdateSuccess : EmployeeFeedbackKind.UpdateFailure });
+      if (updateVisitRef.current === updateVisit) setCompletedUpdate(failCount === 0 && successCount > 0);
 
     } catch (error) {
       console.error('[AgentsView] 批量更新出错:', error);
       showErrorModal('批量更新失败，请检查网络后重试');
     } finally {
+      updateInProgressRef.current = false;
+      setUpdatingEmployeeIds(new Set());
       setBatchUpdateConfirm({ show: false, count: 0 });
     }
   };
@@ -991,26 +1009,28 @@ const AgentsView: React.FC<AgentsViewProps> = ({
   }, [loadEmployeesByCategory]);
 
   // 使用 useCallback 包裹添加员工成功回调
-  const handleHireSuccess = useCallback((employeeName: string, agentId: string, prefillPrompt: string | undefined, employeeId: number) => {
+  const handleHireSuccess = useCallback((employeeId: number) => {
     setUpdatableEmployeeIds(prev => {
       const next = new Set(prev);
       next.delete(employeeId);
       return next;
     });
     websocketService.clearPendingEmployeeUpdateIds([employeeId]);
-    setSuccessModal({ show: true, employeeName, agentId, prefillPrompt });
+    setFeedback({ kind: EmployeeFeedbackKind.AddSuccess });
     agentService.loadAgents();
   }, []);
 
   return (
     <div
       data-skin-management-page="true"
-      className="relative z-10 flex min-w-0 flex-1 flex-col bg-white h-full dark:bg-background"
+      className="employee-page relative z-10 flex min-w-0 flex-1 flex-col bg-white h-full dark:bg-background"
     >
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
       <div
         data-employee-toolbar="true"
-        className="draggable flex h-[54px] shrink-0 items-center gap-3 bg-white px-6 py-[11px] dark:bg-background"
+        data-employee-installed={activeTab === 'myAgents'}
+        data-search-expanded={isSearchExpanded}
+        className={`${isSearchExpanded ? 'non-draggable' : 'draggable'} relative z-20 flex h-16 shrink-0 items-center gap-2 bg-white px-6 py-4 dark:bg-background`}
       >
         {isSidebarCollapsed && !isWindows && (
           <div className="non-draggable flex shrink-0 items-center gap-1 pl-[68px]">
@@ -1031,7 +1051,22 @@ const AgentsView: React.FC<AgentsViewProps> = ({
             {updateBadge}
           </div>
         )}
-        <div className="non-draggable flex min-w-0 flex-1 items-center gap-2">
+
+        {activeTab === 'myAgents' ? (
+          <button
+            type="button"
+            className="employee-installed-back non-draggable"
+            onClick={() => {
+              const firstCategory = orderedPrimaryCategories[0];
+              if (firstCategory) setActiveTab(getPrimaryTabKey(firstCategory.id));
+              setSearchKeyword('');
+            }}
+          >
+            <EmployeeIcon name={EmployeeIconName.Back} className="h-[18px] w-[18px]" />
+            {i18nService.t('employeeMyEmployees')}
+          </button>
+        ) : (
+        <div className="employee-primary-group non-draggable flex min-w-0 flex-1 items-center gap-2">
           {canScrollPrimaryTabsLeft && (
             <button
               type="button"
@@ -1086,48 +1121,62 @@ const AgentsView: React.FC<AgentsViewProps> = ({
             </button>
           )}
         </div>
-        <div data-employee-toolbar-actions="true" className="non-draggable ml-auto flex shrink-0 items-center gap-3">
+        )}
+        <div
+          data-employee-toolbar-actions="true"
+          data-search-expanded={isSearchExpanded}
+          className="non-draggable ml-auto flex shrink-0 items-center gap-3"
+        >
           {isEmployeeListTab(activeTab) && (
-            <div data-employee-search="true" className="flex h-8 w-[180px] items-center gap-2 rounded-lg border border-[#EBEBEB] bg-white px-3 dark:border-border dark:bg-surface">
+            <div data-employee-search-shell="true" data-expanded={isSearchExpanded} className="relative min-w-0">
+              <button data-employee-search-toggle="true" type="button" aria-label={i18nService.t('searchDigitalEmployee')} aria-expanded={isSearchExpanded} onClick={() => setIsSearchExpanded(previous => !previous)} className="h-8 w-8 items-center justify-center rounded-lg border border-[#EBEBEB] text-[#181818] dark:text-foreground">
+                <EmployeeIcon name={EmployeeIconName.Search} className="h-4 w-4" />
+              </button>
+            <div ref={searchContainerRef} data-employee-search="true" data-expanded={isSearchExpanded} data-disabled={!primaryCategoriesLoaded} className="flex h-8 w-[180px] max-w-full items-center gap-2 rounded-lg border border-[#EBEBEB] bg-white px-3 dark:border-border dark:bg-surface">
               <EmployeeIcon name={EmployeeIconName.Search} className="h-4 w-4 shrink-0 text-[#868686] dark:text-secondary" />
               <input
+                ref={searchInputRef}
+                disabled={!primaryCategoriesLoaded}
                 type="text"
                 aria-label={i18nService.t('searchDigitalEmployee')}
                 placeholder={i18nService.t('searchDigitalEmployee')}
                 value={searchKeyword}
                 onChange={(event) => setSearchKeyword(event.target.value)}
                 onKeyDown={(event) => {
+                  if (event.key === 'Escape') setIsSearchExpanded(false);
                   if (event.key === 'Enter') {
                     loadEmployeesBySearchRef.current(searchKeyword);
                   }
                 }}
-                className="min-w-0 flex-1 border-0 bg-transparent p-0 text-[13px] leading-[22px] text-black outline-none placeholder:text-muted focus:ring-0 dark:text-foreground"
+                className="min-w-0 flex-1 border-0 bg-transparent p-0 text-[14px] leading-[22px] text-black outline-none placeholder:text-[#BFBFBF] focus:ring-0 disabled:cursor-not-allowed dark:text-foreground"
               />
               {searchKeyword && (
                 <button
                   type="button"
                   onClick={() => setSearchKeyword('')}
                   aria-label={i18nService.t('employeeSearchClear')}
-                  className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-secondary hover:text-foreground"
+                  className="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full bg-[#B5B5B5] text-white hover:bg-[#868686]"
                 >
                   <XMarkIcon className="h-3 w-3" aria-hidden="true" />
                 </button>
               )}
             </div>
+            </div>
           )}
-          {isEmployeeListTab(activeTab) && (
-            <Tooltip portal content={i18nService.t(updatableCount > 0 ? 'employeeUpdateAll' : 'employeeUpdatesCurrent')}>
+          {isEmployeeListTab(activeTab) && updateButtonState !== EmployeeUpdateButtonState.Hidden && (
+            <Tooltip className="employee-toolbar-update-control" portal appearance={TooltipAppearance.EmployeeCount} content={isUpdating ? i18nService.t('employeeUpdating') : updatableCount > 0 ? i18nService.t('employeeUpdatesPending').replace('{count}', String(updatableCount)) : i18nService.t('employeeUpdatesCurrent')}>
               <button
                 type="button"
                 data-employee-update-all="true"
                 onClick={() => setBatchUpdateConfirm({ show: true, count: updatableCount })}
-                disabled={updatableCount === 0}
-                aria-label={i18nService.t(updatableCount > 0 ? 'employeeUpdateAll' : 'employeeUpdatesCurrent')}
+                disabled={updatableCount === 0 || isUpdating}
+                aria-busy={isUpdating}
+                aria-label={i18nService.t(isUpdating ? 'employeeUpdating' : updatableCount > 0 ? 'employeeUpdateAll' : 'employeeUpdatesCurrent')}
                 className="relative flex h-8 w-8 shrink-0 items-center justify-center gap-1 rounded-lg border border-[#EBEBEB] text-[#2B2B2B] transition-colors hover:bg-surface-raised disabled:cursor-not-allowed disabled:text-muted dark:border-border dark:text-foreground"
               >
-                <EmployeeIcon name={updatableCount > 0 ? EmployeeIconName.Update : EmployeeIconName.Updated} className={`h-4 w-4 shrink-0 ${updatableCount === 0 ? 'text-[#B5B5B5]' : ''}`} />
-                {updatableCount > 0 && (
-                  <span className="absolute -right-1.5 -top-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-[#294AFB] px-1 text-[10px] leading-4 text-white">
+                {isUpdating ? <span className="employee-update-spinner" aria-hidden="true" /> : <EmployeeIcon name={updatableCount > 0 ? EmployeeIconName.Update : EmployeeIconName.Updated} className={`h-4 w-4 shrink-0 ${updatableCount === 0 ? 'text-[#B5B5B5]' : ''}`} />}
+                {updatableCount > 0 && !isUpdating && (
+                  <span className="absolute -right-1.5 -top-1.5 flex h-4 w-4 items-center justify-center rounded-full bg-[#294AFB] text-[10px] leading-[10px] text-white">
                     {updatableCount}
                   </span>
                 )}
@@ -1137,6 +1186,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
           <button
             type="button"
             data-employee-added-entry="true"
+            aria-label={i18nService.t('employeeAddedEntry')}
             onClick={() => {
               setActiveTab('myAgents');
               setSearchKeyword('');
@@ -1151,6 +1201,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
           <button
             type="button"
             data-employee-add="true"
+            aria-label={i18nService.t('add')}
             onClick={() => setIsCreateOpen(true)}
             className="flex h-8 w-[72px] shrink-0 items-center justify-center gap-1 rounded-lg bg-[#181818] px-3 text-[13px] leading-[22px] text-white transition-colors hover:bg-[#2B2B2B] dark:bg-foreground dark:text-background"
           >
@@ -1168,6 +1219,9 @@ const AgentsView: React.FC<AgentsViewProps> = ({
           ) : activeTab === 'myAgents' ? (
             <div className="h-full">
               <MyAgentsTab
+                updatableIds={new Set(getUpdatableEmployeeIds())}
+                updatingIds={updatingEmployeeIds}
+                onRequestUpdate={(employeeId, employeeName) => setShowUpdateConfirm({ show: true, employeeId, employeeName })}
                 agents={enabledAgents}
                 selectedAgentId={selectedAgentId}
                 onSelectedAgentIdChange={setSelectedAgentId}
@@ -1210,10 +1264,12 @@ const AgentsView: React.FC<AgentsViewProps> = ({
                   onSwitchAgent={handleSwitchAgent}
                   allAgents={agents}
                   updatableEmployeeIds={updatableEmployeeIds}
+                  updatingEmployeeIds={updatingEmployeeIds}
                   onUpdateEmployee={handleUpdateEmployee}
                   showUpdateConfirm={showUpdateConfirm}
                   onShowUpdateConfirm={setShowUpdateConfirm}
                   onHireSuccess={handleHireSuccess}
+                  onHireFailure={handleHireFailure}
                 />
               </div>
             </div>
@@ -1388,113 +1444,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
         </div>
       )}
 
-      {/* Success Modal */}
-      {successModal.show && (
-        <div className="absolute inset-0 flex items-center justify-center z-50" style={{ backgroundColor: 'rgba(0, 0, 0, 0.5)' }}>
-          <div className="bg-surface rounded-2xl p-8 w-[400px] mx-4 shadow-xl relative">
-            {/* Close Button */}
-            <button
-              type="button"
-              onClick={() => setSuccessModal({ show: false, employeeName: '', agentId: '' })}
-              className="absolute top-4 right-4 p-1.5 rounded-lg text-muted hover:bg-surface-raised transition-colors"
-              aria-label="关闭"
-            >
-              <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
-              </svg>
-            </button>
-
-            <div className="flex flex-col items-center text-center pt-2">
-              {/* Green Check Circle - 48px */}
-              <div
-                className="w-12 h-12 rounded-full flex items-center justify-center mb-6"
-                style={{ background: '#06BC64' }}
-              >
-                <svg className="w-6 h-6 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={3}>
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
-                </svg>
-              </div>
-
-              <h3 className="text-[18px] font-semibold mb-3" style={{ color: 'var(--lobster-foreground)' }}>
-                添加成功
-              </h3>
-              <p className="text-[14px] leading-[22px] mb-8" style={{ color: 'var(--lobster-text-secondary)' }}>
-                数字员工 <span style={{ fontWeight: 600, color: 'var(--lobster-foreground)' }}>{successModal.employeeName}</span> 已添加，快去使用吧！
-              </p>
-
-              {/* Go Use Button - 122px width, 36px height */}
-              <button
-                type="button"
-                onClick={() => handleUseEmployee(successModal.agentId)}
-                className="text-[14px] font-medium text-white bg-primary hover:bg-primary-hover rounded-lg transition-colors mb-2"
-                style={{
-                  width: '122px',
-                  height: '36px',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center'
-                }}
-              >
-                去使用
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Error Modal */}
-      {errorModal.show && (
-        <div className="absolute inset-0 flex items-center justify-center z-50" style={{ backgroundColor: 'rgba(0, 0, 0, 0.5)' }}>
-          <div className="bg-surface rounded-2xl p-8 w-[400px] mx-4 shadow-xl relative">
-            {/* Close Button */}
-            <button
-              type="button"
-              onClick={() => setErrorModal({ show: false, message: '' })}
-              className="absolute top-4 right-4 p-1.5 rounded-lg text-muted hover:bg-surface-raised transition-colors"
-              aria-label="关闭"
-            >
-              <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
-              </svg>
-            </button>
-
-            <div className="flex flex-col items-center text-center pt-2">
-              {/* Red X Circle - 48px */}
-              <div
-                className="w-12 h-12 rounded-full flex items-center justify-center mb-6"
-                style={{ background: '#F00E0E' }}
-              >
-                <svg className="w-6 h-6 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={3}>
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
-                </svg>
-              </div>
-
-              <h3 className="text-[18px] font-semibold mb-3" style={{ color: 'var(--lobster-foreground)' }}>
-                添加失败
-              </h3>
-              <p className="text-[14px] leading-[22px] mb-8" style={{ color: 'var(--lobster-text-secondary)' }}>
-                {errorModal.message}
-              </p>
-
-              {/* Close Button - 122px width, 36px height */}
-              <button
-                type="button"
-                onClick={() => setErrorModal({ show: false, message: '' })}
-                className="text-[14px] font-medium text-white bg-primary hover:bg-primary-hover rounded-lg transition-colors mb-2"
-                style={{
-                  width: '122px',
-                  height: '36px',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center'
-                }}
-              >
-                知道了
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {feedback && <EmployeeFeedbackToast feedback={feedback} onDismiss={dismissFeedback} />}
 
       {/* 创建成功提示 */}
       {showCreateSuccessToast && (
@@ -1512,6 +1462,9 @@ const AgentsView: React.FC<AgentsViewProps> = ({
 /* ── My Agents Tab ─────────────────────────── */
 
 interface MyAgentsTabProps {
+  updatableIds: Set<number>;
+  updatingIds: Set<number>;
+  onRequestUpdate: (employeeId: number, employeeName: string) => void;
   agents: any[];
   selectedAgentId: string | null;
   onSelectedAgentIdChange: (id: string | null) => void;
@@ -1521,6 +1474,9 @@ interface MyAgentsTabProps {
 }
 
 const MyAgentsTab: React.FC<MyAgentsTabProps> = ({
+  updatableIds,
+  updatingIds,
+  onRequestUpdate,
   agents,
   selectedAgentId,
   onSelectedAgentIdChange,
@@ -1578,12 +1534,11 @@ const MyAgentsTab: React.FC<MyAgentsTabProps> = ({
   });
 
   const selectedAgent = sortedAgents.find(a => a.id === selectedAgentId);
-  const isDark = document.documentElement.classList.contains('dark');
 
   return (
-    <div className="flex h-full bg-background">
+    <div className="employee-installed-layout flex h-full min-w-0 bg-background">
       {/* 左侧员工列表 - 1/4 宽度 */}
-      <div className="w-1/4 border-r border-border overflow-y-auto bg-background">
+      <div className="employee-installed-list border-r border-border overflow-y-auto bg-background">
         {agents.length === 0 ? (
           <div className="flex flex-col items-center justify-center py-16 px-4 text-center">
             <p className="text-secondary mb-4">还没有数字员工</p>
@@ -1596,30 +1551,22 @@ const MyAgentsTab: React.FC<MyAgentsTabProps> = ({
             </button>
           </div>
         ) : (
-          <div className="p-4">
-            <div className="text-sm text-secondary mb-3 px-3">
-              数字员工 <span style={{ color: 'var(--lobster-primary-hover)', fontWeight: 600 }}>{agents.length}</span> 个
+          <div className="employee-installed-list-inner">
+            <div className="employee-installed-count">
+              {i18nService.t('myAgents')} <span>{agents.length}</span> {i18nService.t('employeeCountUnit')}
             </div>
-            <div className="space-y-2">
+            <div className="flex flex-col gap-1">
               {sortedAgents.map((agent) => (
                 <div
                   key={agent.id}
-                  className={`flex items-center justify-between h-[38px] px-3 rounded-lg cursor-pointer transition-all relative ${
-                    agent.sidebarReadAt === null && agent.agentsViewReadAt === null ? 'em-new-dot' : ''
-                  }`}
-                  style={{
-                    backgroundColor: agent.id === selectedAgentId
-                      ? (isDark ? 'rgba(141, 141, 141, 0.1)' : 'rgba(5, 19, 62, 0.06)')
-                      : 'transparent'
-                  }}
-                  onMouseEnter={(e) => {
-                    if (agent.id !== selectedAgentId) {
-                      e.currentTarget.style.backgroundColor = 'rgba(5, 19, 62, 0.04)';
-                    }
-                  }}
-                  onMouseLeave={(e) => {
-                    if (agent.id !== selectedAgentId) {
-                      e.currentTarget.style.backgroundColor = 'transparent';
+                  className="employee-installed-row"
+                  role="button"
+                  tabIndex={0}
+                  aria-pressed={agent.id === selectedAgentId}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' || event.key === ' ') {
+                      event.preventDefault();
+                      event.currentTarget.click();
                     }
                   }}
                   onClick={() => {
@@ -1656,14 +1603,12 @@ const MyAgentsTab: React.FC<MyAgentsTabProps> = ({
                         />
                       </div>
                     )}
-                    <div
-                      className="text-[14px] font-normal truncate"
-                      style={{
-                        color: agent.id === selectedAgentId ? 'var(--lobster-foreground)' : 'var(--lobster-text-secondary)'
-                      }}
-                    >
+                    <div className="employee-installed-name">
                       {agent.name}
                     </div>
+                    {agent.sidebarReadAt === null && agent.agentsViewReadAt === null && (
+                      <span className="employee-unread-dot" aria-label={i18nService.t('employeeUnread')} />
+                    )}
                   </div>
                 </div>
               ))}
@@ -1673,9 +1618,12 @@ const MyAgentsTab: React.FC<MyAgentsTabProps> = ({
       </div>
 
       {/* 右侧员工详情 - 3/4 宽度 */}
-      <div className="flex-1 overflow-hidden bg-background">
+      <div className="min-w-0 flex-1 overflow-hidden bg-background">
         {selectedAgent ? (
           <AgentDetailPanel
+            isUpdatable={updatableIds.has(Number(selectedAgent.presetId?.replace('market-', '')))}
+            isUpdating={updatingIds.has(Number(selectedAgent.presetId?.replace('market-', '')))}
+            onRequestUpdate={() => onRequestUpdate(Number(selectedAgent.presetId?.replace('market-', '')), selectedAgent.name)}
             key={selectedAgent.id}
             agent={selectedAgent}
             onOpenSettings={onOpenSettings}
@@ -1694,12 +1642,15 @@ const MyAgentsTab: React.FC<MyAgentsTabProps> = ({
 /* ── Agent Detail Panel (右侧详情面板) ─────────────────────────── */
 
 interface AgentDetailPanelProps {
+  isUpdatable: boolean;
+  isUpdating: boolean;
+  onRequestUpdate: () => void;
   agent: any;
   onOpenSettings: (id: string) => void;
   onSwitchAgent: (id: string, options?: AgentSwitchOptions) => void;
 }
 
-const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgent }) => {
+const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgent, isUpdatable, isUpdating, onRequestUpdate }) => {
   const defaultPrefillPrompt = resolveDefaultQuickCommandPrompt(agent.quickCommands);
   const [editedName, setEditedName] = useState('');
   const [editedDescription, setEditedDescription] = useState('');
@@ -1751,7 +1702,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
 
   // 预设头像列表（avatar-one.png �?avatar-eleven.png�?
   const presetAvatars = useMemo(
-    () => PRESET_AVATAR_NAMES.map(name => `${import.meta.env.BASE_URL}${name}.webp`),
+    () => EMPLOYEE_AVATAR_PATHS.map(avatarPath => `${import.meta.env.BASE_URL}${avatarPath}`),
     []
   );
 
@@ -1929,11 +1880,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
   };
 
   const handleDelete = async () => {
-    const success = await agentService.deleteAgent(agent.id);
-    if (success) {
-      setShowDeleteConfirm(false);
-      // 删除成功后会自动刷新列表
-    }
+    return agentService.deleteAgent(agent.id);
   };
 
   const handleToggleIMBinding = async (key: string) => {
@@ -2000,6 +1947,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
 
   const renderIMToggle = (isOn: boolean) => (
     <div
+      data-employee-im-toggle={isOn}
       className={`relative w-9 h-5 rounded-full transition-colors ${
         isOn ? 'bg-primary' : 'bg-gray-300 dark:bg-gray-600'
       }`}
@@ -2088,10 +2036,11 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
   // const isMainAgent = agent.id === 'main';
 
   return (
-    <div className="flex flex-col h-full">
-      <div className="px-6 pt-3 shrink-0">
+    <div className="employee-installed-detail flex flex-col h-full min-w-0">
+      <div className="employee-installed-header shrink-0">
         {/* 最上方：员工信息卡片（只读�?*/}
         <div
+          data-employee-detail-header="true"
           className="flex items-center justify-between p-3 rounded-2xl mb-3 bg-surface border border-border dark:border-0"
           style={{
             gap: '48px'
@@ -2129,6 +2078,8 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
                 src={getAvatarSrc(agent.icon)}
                 alt={agent.name}
                 size={64}
+                className="employee-portrait"
+                shadow="none"
                 onError={(e) => {
                   // webp 缺失时兜底到 svg，避免裂图
                   e.currentTarget.src = handleAvatarImgError(e.currentTarget.src);
@@ -2152,6 +2103,8 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
                 src={FALLBACK_AGENT_AVATAR_SRC}
                 alt={agent.name}
                 size={64}
+                className="employee-portrait"
+                shadow="none"
               >
                 {/* 悬停遮罩�?*/}
                 {isAvatarHovering && (
@@ -2171,12 +2124,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
             {/* 头像选择器弹出层 */}
             {showAvatarPicker && (
               <div
-                className="absolute left-0 rounded-2xl shadow-lg z-50 bg-surface border border-border"
-                style={{
-                  minWidth: '420px',
-                  top: 'calc(100% + 4px)',
-                  padding: '32px'
-                }}
+                className="employee-avatar-picker absolute left-0 z-50"
                 onMouseEnter={() => {
                   if (avatarHoverTimeoutRef.current) {
                     clearTimeout(avatarHoverTimeoutRef.current);
@@ -2216,7 +2164,8 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
                         }, 0);
                       }
                     }}
-                    className="w-16 h-16 rounded-full bg-surface-raised flex items-center justify-center transition-all flex-shrink-0"
+                    aria-label={i18nService.t('employeeUploadAvatar')}
+                    className="employee-avatar-option employee-avatar-upload"
                     style={{
                       boxShadow: 'none'
                     }}
@@ -2230,9 +2179,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
                       e.currentTarget.style.boxShadow = 'none';
                     }}
                   >
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-                      <path d="M12 5V19M5 12H19" stroke="#6B6B6B" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"/>
-                    </svg>
+                    <EmployeeIcon name={EmployeeIconName.Add} className="h-5 w-5" />
                   </button>
                 </div>
               </div>
@@ -2241,7 +2188,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
 
           <div className="flex-1 min-w-0">
             <h2 className="text-[16px] font-semibold text-foreground mb-1">{agent.name}</h2>
-            <p className="text-[12px] leading-[20px] text-secondary line-clamp-2">{agent.description || '暂无描述'}</p>
+            <p className="text-[12px] leading-[20px] text-secondary line-clamp-2">{agent.description || i18nService.t('employeeNoDescription')}</p>
           </div>
 
           {/* 隐藏的文件输�?- 移到外部以避�?Mac 上的问题 */}
@@ -2254,131 +2201,45 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
             style={{ display: 'none' }}
           />
         </div>
-        <div className="flex items-center gap-3 flex-shrink-0">
-          <button
-            type="button"
-            onClick={() => setShowDeleteConfirm(true)}
-            className="flex items-center justify-center w-[36px] h-[36px] rounded-lg cursor-pointer transition-colors bg-transparent"
-            onMouseEnter={(e) => {
-              e.currentTarget.style.backgroundColor = 'var(--lobster-primary)';
-              const svg = e.currentTarget.querySelector('svg');
-              if (svg) {
-                const path = svg.querySelector('path');
-                if (path) path.setAttribute('fill', '#FFFFFF');
-              }
-            }}
-            onMouseLeave={(e) => {
-              e.currentTarget.style.backgroundColor = '';
-              const svg = e.currentTarget.querySelector('svg');
-              if (svg) {
-                const path = svg.querySelector('path');
-                if (path) path.setAttribute('fill', '#8B8FA4');
-              }
-            }}
-            title="删除"
-          >
-            <svg xmlns="http://www.w3.org/2000/svg" fill="none" width="12.83" height="14" viewBox="0 0 12.8330078125 14">
-              <path d="M9.333333,1.75L12.249999,1.75C12.6,1.7499998,12.833334,1.9833331,12.833334,2.3333333C12.833334,2.6833334,12.599999,2.9166665,12.25,2.9166665L11.666666,2.9166665L11.666666,12.541666C11.666666,13.358334,11.025,14,10.208333,14L2.6249998,14C1.8083332,14,1.1666665,13.358334,1.1666665,12.541667L1.1666665,2.9166667L0.58333325,2.9166667C0.2333333,2.9166667,0,2.6833334,0,2.3333335C0,1.9833333,0.2333333,1.75,0.58333325,1.75L3.4999995,1.75L3.4999995,1.4583333C3.4999995,0.64166665,4.1416664,0,4.9583335,0L7.8749995,0C8.6916666,0,9.3333321,0.64166665,9.333333,1.4583334L9.333333,1.75ZM4.9583335,1.1666666C4.7833328,1.1666666,4.666666,1.2833333,4.666666,1.4583333L4.666666,1.75L8.166666,1.75L8.166666,1.4583333C8.166666,1.2833333,8.0499992,1.1666666,7.8749995,1.1666666L4.9583335,1.1666666ZM10.208332,12.833334C10.383332,12.833334,10.499998,12.716667,10.499998,12.541667L10.499998,2.9166665L2.3333325,2.9166665L2.3333325,12.541667C2.3333325,12.716667,2.4499991,12.833334,2.6249993,12.833334L10.208332,12.833334ZM8.1660156,10.85013L8.1660156,6.1834641C8.1660156,5.8917966,8.3410149,5.7167969,8.6326809,5.7167969C8.9243488,5.7167969,9.0993481,5.95013,9.0993481,6.1834636L9.0993481,10.85013C9.0993481,11.141796,8.9243479,11.316796,8.6326809,11.316796C8.3410149,11.316796,8.1660156,11.083464,8.1660156,10.85013ZM3.7910156,6.1834641C3.7910156,5.8917971,4.0243487,5.7167974,4.2576823,5.7167974C4.4910159,5.7167969,4.6660156,5.8917966,4.6660156,6.1834636L4.6660156,10.85013C4.6660156,11.083464,4.5493488,11.316796,4.2576823,11.316796C3.9660153,11.316796,3.7910156,11.083464,3.7910156,10.85013L3.7910156,6.1834641ZM5.9493489,6.1834641C5.9493489,5.8917971,6.182682,5.7167974,6.4160156,5.7167974C6.6493483,5.7167969,6.8826818,5.8917966,6.8826818,6.1834636L6.8826818,10.85013C6.8826818,11.141796,6.7076826,11.316796,6.4160156,11.316796C6.1243486,11.316796,5.9493489,11.083464,5.9493489,10.85013L5.9493489,6.1834641Z" fillRule="evenodd" fill="#8B8FA4" fillOpacity="1"/>
-            </svg>
-          </button>
+        <div className="flex items-center gap-2.5 flex-shrink-0">
+          {(isUpdatable || isUpdating) && (
+            <Tooltip portal appearance={TooltipAppearance.Employee} content={i18nService.t('employeeCardUpdate')} position={TooltipPosition.Top}>
+              <button type="button" aria-label={i18nService.t('employeeCardUpdate')} disabled={isUpdating} aria-busy={isUpdating} onClick={onRequestUpdate} className="employee-detail-action">
+                {isUpdating ? <span className="h-4 w-4 animate-spin rounded-full border-[2.5px] border-[#294AFB]/20 border-t-[#294AFB]" aria-hidden="true" /> : <><EmployeeIcon name={EmployeeIconName.Update} className="h-4 w-4" /><span className="absolute -right-px -top-px h-2 w-2 rounded-full bg-[#294AFB]" /></>}
+              </button>
+            </Tooltip>
+          )}
+          <Tooltip portal appearance={TooltipAppearance.Employee} content={i18nService.t('delete')} position={TooltipPosition.Top}>
+            <button type="button" onClick={() => setShowDeleteConfirm(true)} disabled={isUpdating} className="employee-detail-action" aria-label={i18nService.t('delete')}>
+              <EmployeeIcon name={EmployeeIconName.Delete} className="h-4 w-4" />
+            </button>
+          </Tooltip>
           <button
             type="button"
             onClick={() => onSwitchAgent(agent.id, defaultPrefillPrompt ? { prefillPrompt: defaultPrefillPrompt } : undefined)}
-            className="flex items-center px-3 text-[14px] rounded-lg transition-colors bg-primary text-white hover:bg-primary-hover"
-            style={{
-              height: '36px',
-              fontWeight: 500,
-              gap: '4px'
-            }}
+            className="employee-primary-action"
+            disabled={isUpdating}
           >
-            去使用
+            <EmployeeIcon name={EmployeeIconName.Use} className="h-4 w-4" />
+            {i18nService.t('employeeGoUse')}
           </button>
         </div>
       </div>
       </div>
 
-      {/* 删除确认弹框 */}
-      {showDeleteConfirm && createPortal(
-        <div className="fixed inset-0 flex items-center justify-center z-[999]" style={{ backgroundColor: 'rgba(0, 0, 0, 0.5)' }}>
-          <div className="bg-surface rounded-2xl p-6 mx-4 shadow-xl" style={{ width: 'auto', minWidth: '400px', maxWidth: '90vw' }}>
-            <div className="flex gap-3">
-              {/* 警告图标 */}
-              <div
-                className="w-4 h-4 rounded-full flex items-center justify-center flex-shrink-0 mt-1.5"
-                style={{ backgroundColor: '#FF9719' }}
-              >
-                <span className="text-white text-xs font-bold">!</span>
-              </div>
-
-              {/* 内容 */}
-              <div className="flex-1">
-                <h3
-                  className="text-[16px] mb-2"
-                  style={{
-                    color: 'var(--lobster-foreground)',
-                    fontWeight: 600
-                  }}
-                >
-                  确定删除数字员工【{agent.name}】吗？
-                </h3>
-                <p
-                  className="text-[14px] leading-[22px] whitespace-nowrap"
-                  style={{ color: 'var(--lobster-text-secondary)' }}
-                >
-                  删除后将清空历史对话记录，确认后从列表移除该员工。
-                </p>
-              </div>
-            </div>
-
-            {/* 按钮 */}
-            <div className="flex justify-end mt-6" style={{ gap: '10px' }}>
-              <button
-                type="button"
-                onClick={() => setShowDeleteConfirm(false)}
-                className="flex items-center justify-center px-5 text-[14px] font-normal rounded-lg transition-colors border"
-                style={{
-                  height: '36px',
-                  backgroundColor: isDarkMode() ? 'transparent' : '#F5F6F7',
-                  color: isDarkMode() ? '#8B8FA4' : '#6B6B6B',
-                  borderColor: isDarkMode() ? '#3A3D4F' : '#EAEAEA'
-                }}
-                onMouseEnter={(e) => {
-                  e.currentTarget.style.backgroundColor = isDarkMode() ? 'transparent' : '#EBEDF0';
-                }}
-                onMouseLeave={(e) => {
-                  e.currentTarget.style.backgroundColor = isDarkMode() ? 'transparent' : '#F5F6F7';
-                }}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                onClick={handleDelete}
-                className="flex items-center justify-center px-5 text-[14px] font-normal text-white rounded-lg transition-colors"
-                style={{
-                  height: '36px',
-                  backgroundColor: 'var(--lobster-primary)'
-                }}
-                onMouseEnter={(e) => {
-                  e.currentTarget.style.backgroundColor = 'var(--lobster-primary-hover)';
-                }}
-                onMouseLeave={(e) => {
-                  e.currentTarget.style.backgroundColor = 'var(--lobster-primary)';
-                }}
-              >
-                确定
-              </button>
-            </div>
-          </div>
-        </div>,
-        document.body
+      {showDeleteConfirm && (
+        <EmployeeDeleteDialog
+          name={agent.name}
+          onClose={() => setShowDeleteConfirm(false)}
+          onConfirm={handleDelete}
+        />
       )}
 
       {/* Tab 切换和内�?- 可滚动区�?*/}
-      <div className="flex-1 overflow-y-auto overflow-x-hidden min-h-0 px-5" style={{ paddingTop: '4px' }}>
+      <div className="employee-installed-content flex-1 overflow-y-auto min-h-0" data-detail-tab={activeTab}>
         {/* Tab 切换 */}
         <div className="border-b border-border mb-4 relative">
-          <div className="flex items-center gap-4 max-sm:gap-2">
+          <div data-employee-detail-tabs="true" className="flex items-center gap-4 max-sm:gap-2">
             <button
             type="button"
             onClick={() => setActiveTab('basic')}
@@ -2386,7 +2247,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
               activeTab === 'basic' ? 'font-semibold text-foreground dark:text-white' : 'font-normal text-secondary hover:text-foreground'
             }`}
           >
-            基础信息
+            {i18nService.t('agentTabBasic')}
             {activeTab === 'basic' && (
               <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-[var(--lobster-tab-indicator)]" style={{ bottom: '-1px' }} />
             )}
@@ -2405,7 +2266,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
               activeTab === 'skills' ? 'font-semibold text-foreground dark:text-white' : 'font-normal text-secondary hover:text-foreground'
             }`}
           >
-            技能
+            {i18nService.t('agentSkills')}
             {activeTab === 'skills' && (
               <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-[var(--lobster-tab-indicator)]" style={{ bottom: '-1px' }} />
             )}
@@ -2417,7 +2278,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
               activeTab === 'settings' ? 'font-semibold text-foreground dark:text-white' : 'font-normal text-secondary hover:text-foreground'
             }`}
           >
-            设定
+            {i18nService.t('employeeSettings')}
             {activeTab === 'settings' && (
               <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-[var(--lobster-tab-indicator)]" style={{ bottom: '-1px' }} />
             )}
@@ -2429,7 +2290,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
               activeTab === 'im' ? 'font-semibold text-foreground dark:text-white' : 'font-normal text-secondary hover:text-foreground'
             }`}
           >
-            IM机器人
+            {i18nService.t('employeeIMBots')}
             {activeTab === 'im' && (
               <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-[var(--lobster-tab-indicator)]" style={{ bottom: '-1px' }} />
             )}
@@ -2440,11 +2301,11 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
         {/* Tab 内容 */}
         {activeTab === 'basic' && (
         <>
-          <div className="flex flex-col space-y-3">
+          <div className="employee-basic-fields flex flex-col">
           {/* 名称 */}
           <div>
             <label className="block text-[14px] font-medium text-foreground mb-2.5">
-              名称<span className="text-red-500 ml-0.5">*</span>
+              {i18nService.t('agentName')}<span className="text-red-500 ml-0.5">*</span>
             </label>
             <div className="relative">
               <input
@@ -2453,7 +2314,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
                 onChange={(e) => setEditedName(e.target.value)}
                 data-agent-form-field="true"
                 className="w-full px-4 py-2 pr-16 h-10 text-[14px] rounded-lg focus:outline-none focus:ring-2 focus:ring-primary placeholder-muted bg-surface border border-border text-foreground"
-                placeholder="请输入数字员工名称"
+                placeholder={i18nService.t('agentNamePlaceholder')}
                 maxLength={20}
               />
               <div className="absolute text-xs pointer-events-none" style={{ right: '16px', bottom: '10px', color: 'var(--lobster-text-muted)' }}>
@@ -2465,7 +2326,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
           {/* 描述 */}
           <div>
             <label className="block text-[14px] font-medium text-foreground mb-2.5">
-              描述<span className="text-red-500 ml-0.5">*</span>
+              {i18nService.t('agentDescription')}<span className="text-red-500 ml-0.5">*</span>
             </label>
             <div className="relative">
               <textarea
@@ -2474,7 +2335,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
                 rows={2}
                 data-agent-form-field="true"
                 className="w-full px-4 py-2 pb-8 pr-16 text-[14px] rounded-lg focus:outline-none focus:ring-2 focus:ring-primary resize-none placeholder-muted bg-surface border border-border text-foreground"
-                placeholder="请输入数字员工描述"
+                placeholder={i18nService.t('agentDescriptionPlaceholder')}
                 maxLength={100}
               />
               <div className="absolute text-xs bg-surface-raised px-2 py-1 rounded" style={{ right: '8px', bottom: '12px', color: 'var(--lobster-text-muted)', zIndex: 10 }}>
@@ -2489,7 +2350,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
 
           {/* 默认模型 */}
           <div>
-            <label className="block text-[14px] font-medium text-foreground mb-2.5">默认模型</label>
+            <label className="block text-[14px] font-medium text-foreground mb-2.5">{i18nService.t('employeeDefaultModel')}</label>
             <div ref={modelDropdownRef} className="relative">
               <button
                 type="button"
@@ -2592,7 +2453,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
       )}
 
       {activeTab === 'skills' && (
-        <div className="flex flex-col my-employee-skill-picker" style={{ height: '100%', maxHeight: '100%' }}>
+        <div className="flex min-h-0 flex-1 flex-col my-employee-skill-picker">
           <AgentSkillSelector
             selectedSkillIds={editedSkillIds}
             onChange={async (skillIds: string[]) => {
@@ -2618,19 +2479,20 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
 
       {activeTab === 'settings' && (
         <>
-          <div className="space-y-3">
+          <div className="employee-settings-fields">
           {/* 系统提示词和员工身份�?Tab 切换 */}
           <div
-            className="flex items-center rounded-lg w-fit bg-surface-raised"
+            className="employee-settings-switch flex items-center rounded-lg w-fit bg-surface-raised"
             style={{
               padding: '3px',
-              gap: '4px',
+              gap: '6px',
               height: '38px'
             }}
           >
             <button
               type="button"
               onClick={() => setSettingsSubTab('systemPrompt')}
+              aria-pressed={settingsSubTab === 'systemPrompt'}
               className={`flex items-center justify-center px-5 text-[14px] leading-[22px] rounded-md transition-colors ${
                 settingsSubTab === 'systemPrompt'
                   ? 'bg-surface dark:bg-surface-raised text-foreground dark:text-white font-semibold'
@@ -2638,11 +2500,12 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
               }`}
               style={{ height: '32px' }}
             >
-              系统提示词
+              {i18nService.t('employeeSystemPrompt')}
             </button>
             <button
               type="button"
               onClick={() => setSettingsSubTab('identity')}
+              aria-pressed={settingsSubTab === 'identity'}
               className={`flex items-center justify-center px-5 text-[14px] leading-[22px] rounded-md transition-colors ${
                 settingsSubTab === 'identity'
                   ? 'bg-surface dark:bg-surface-raised text-foreground dark:text-white font-semibold'
@@ -2650,20 +2513,18 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
               }`}
               style={{ height: '32px' }}
             >
-              员工身份
+              {i18nService.t('employeeIdentity')}
             </button>
           </div>
 
           {/* 说明文字 */}
-          <p className="text-[13px] leading-[20px]" style={{ color: isDarkMode() ? '#8B8FA4' : '#6B6B6B' }}>
-            {settingsSubTab === 'systemPrompt'
-              ? '员工的性格、语气和行为准则，会强制数字员工遵循此设定（SOUL.md）'
-              : '身份描述（IDENTITY.md）'
-            }
+          <p className="employee-settings-hint">
+            <EmployeeTaskErrorIcon className="employee-task-error-icon" aria-hidden="true" />
+            {i18nService.t(settingsSubTab === 'systemPrompt' ? 'employeeSystemPromptHint' : 'employeeIdentityHint')}
           </p>
 
           {/* 输入�?*/}
-          <div className="relative">
+          <div className="employee-settings-editor relative">
             {settingsSubTab === 'systemPrompt' ? (
               <>
                 <textarea
@@ -2671,9 +2532,8 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
                   onChange={(e) => setEditedSystemPrompt(e.target.value)}
                   data-agent-form-field="true"
                   className="w-full px-4 py-3 pb-10 text-[14px] rounded-lg focus:outline-none focus:ring-2 focus:ring-primary resize-none bg-surface border border-border text-foreground"
-                  placeholder="请输入系统提示词"
+                  placeholder={i18nService.t('employeeSystemPromptPlaceholder')}
                   maxLength={10000}
-                  style={{ height: '305px' }}
                 />
                 <div className="absolute text-xs bg-surface-raised px-2 py-1 rounded" style={{ right: '8px', bottom: '12px', color: 'var(--lobster-text-muted)', zIndex: 10 }}>
                   {editedSystemPrompt.length}/10000
@@ -2686,8 +2546,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
                   onChange={(e) => setEditedIdentity(e.target.value)}
                   data-agent-form-field="true"
                   className="w-full px-4 py-3 pb-10 text-[14px] rounded-lg focus:outline-none focus:ring-2 focus:ring-primary resize-none bg-surface border border-border text-foreground"
-                  placeholder="请输入员工身份描述"
-                  style={{ height: '305px' }}
+                  placeholder={i18nService.t('employeeIdentityPlaceholder')}
                   maxLength={10000}
                 />
                 <div className="absolute text-xs bg-surface-raised px-2 py-1 rounded" style={{ right: '8px', bottom: '12px', color: 'var(--lobster-text-muted)', zIndex: 10 }}>
@@ -2702,7 +2561,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
       )}
 
       {activeTab === 'im' && (
-        <div>
+        <div className="employee-im-panel">
           <p className="text-[13px] leading-[20px] mb-4" style={{ color: isDarkMode() ? '#8B8FA4' : '#6B6B6B' }}>
             {i18nService.t('agentIMBindHint') || '选择此员工响应的 IM 渠道'}
           </p>
@@ -2737,37 +2596,31 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
                     );
                   }
                   return (
-                    <div key={platform} className="rounded-lg border border-border overflow-hidden bg-surface">
-                      <div className="flex items-center gap-3 px-4 py-2.5" style={{ backgroundColor: 'rgba(0,0,0,0.03)' }}>
-                        <div className="flex h-8 w-8 items-center justify-center">
-                          <img src={logo} alt={i18nService.t(platform)} className="w-full h-full object-contain rounded" />
-                        </div>
-                        <span className="text-sm font-semibold text-foreground">{i18nService.t(platform)}</span>
-                      </div>
-                      {enabledInstances.map((inst, idx) => {
+                    <React.Fragment key={platform}>
+                      {enabledInstances.map((inst) => {
                         const bindingKey = `${platform}:${inst.instanceId}`;
                         const bound = boundPlatforms.has(bindingKey);
                         return (
-                          <div
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={bound}
                             key={inst.instanceId}
-                            className={idx < enabledInstances.length - 1 ? 'border-b border-border' : ''}
+                            className="employee-im-row"
+                            onClick={() => void handleToggleIMBinding(bindingKey)}
                           >
-                            <div
-                              className="flex items-center justify-between px-4 py-2 pl-14 cursor-pointer transition-colors"
-                              onClick={() => handleToggleIMBinding(bindingKey)}
-                              onMouseEnter={(e) => { e.currentTarget.style.backgroundColor = 'rgba(36,75,255,0.04)'; }}
-                              onMouseLeave={(e) => { e.currentTarget.style.backgroundColor = ''; }}
-                            >
-                              <div className="flex items-center gap-2">
-                                <span className="w-1.5 h-1.5 rounded-full bg-green-500 flex-shrink-0" />
-                                <span className="text-sm text-foreground">{inst.instanceName}</span>
+                            <div className="flex min-w-0 items-center gap-3">
+                              <img src={logo} alt="" className="h-8 w-8 shrink-0 object-contain" />
+                              <div className="min-w-0 text-left">
+                                <div className="truncate text-sm font-medium text-foreground">{i18nService.t(platform)}</div>
+                                <div className="truncate text-xs text-secondary">{inst.instanceName}</div>
                               </div>
-                              {renderIMToggle(bound)}
                             </div>
-                          </div>
+                            {renderIMToggle(bound)}
+                          </button>
                         );
                       })}
-                    </div>
+                    </React.Fragment>
                   );
                 }
 
@@ -2776,6 +2629,16 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
                 return (
                   <div
                     key={platform}
+                    role="switch"
+                    aria-checked={bound}
+                    aria-disabled={!configured}
+                    tabIndex={configured ? 0 : -1}
+                    onKeyDown={event => {
+                      if (configured && (event.key === 'Enter' || event.key === ' ')) {
+                        event.preventDefault();
+                        void handleToggleIMBinding(platform);
+                      }
+                    }}
                     className={`flex items-center justify-between rounded-lg transition-all bg-surface border border-border ${
                       configured
                         ? 'cursor-pointer'
@@ -2831,50 +2694,10 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
       )}
       </div>
 
-      {/* 底部操作按钮 - 固定层，不随内容滚动 */}
       {(activeTab === 'basic' || activeTab === 'settings') && (
-        <div className="flex justify-end border-t border-border bg-background" style={{ gap: '10px', padding: '12px 24px' }}>
-          <button
-            type="button"
-            onClick={handleCancel}
-            className="flex items-center justify-center px-5 text-[14px] font-normal rounded-lg transition-colors border"
-            style={{
-              height: '36px',
-              backgroundColor: isDarkMode() ? 'transparent' : '#F5F6F7',
-              color: isDarkMode() ? '#8B8FA4' : '#6B6B6B',
-              borderColor: isDarkMode() ? '#3A3D4F' : '#EAEAEA'
-            }}
-            onMouseEnter={(e) => {
-              e.currentTarget.style.backgroundColor = isDarkMode() ? 'transparent' : '#EBEDF0';
-            }}
-            onMouseLeave={(e) => {
-              e.currentTarget.style.backgroundColor = isDarkMode() ? 'transparent' : '#F5F6F7';
-            }}
-          >
-            取消
-          </button>
-          <button
-            type="button"
-            onClick={handleSave}
-            disabled={!editedName.trim() || !editedDescription.trim()}
-            className="flex items-center justify-center px-5 text-[14px] font-normal text-white rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-            style={{
-              height: '36px',
-              backgroundColor: 'var(--lobster-primary)'
-            }}
-            onMouseEnter={(e) => {
-              if (!e.currentTarget.disabled) {
-                e.currentTarget.style.backgroundColor = 'var(--lobster-primary-hover)';
-              }
-            }}
-            onMouseLeave={(e) => {
-              if (!e.currentTarget.disabled) {
-                e.currentTarget.style.backgroundColor = 'var(--lobster-primary)';
-              }
-            }}
-          >
-            保存
-          </button>
+        <div className="employee-form-actions employee-installed-footer">
+          <button type="button" onClick={handleCancel}>{i18nService.t('cancel')}</button>
+          <button type="button" onClick={handleSave} disabled={!editedName.trim() || !editedDescription.trim()}>{i18nService.t('save')}</button>
         </div>
       )}
 
@@ -2904,7 +2727,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
 const MarketCardDescription: React.FC<{ text: string }> = ({ text }) => (
   <p
     data-employee-card-description="true"
-    className="m-0 min-h-0 flex-1 overflow-hidden text-[12px] leading-[17px] text-[#585858] dark:text-secondary"
+    className="m-0 h-10 shrink-0 overflow-hidden text-[12px] leading-5 text-[#585858] dark:text-secondary"
   >
     <span className="line-clamp-2">{text}</span>
   </p>
@@ -2913,12 +2736,14 @@ const MarketCardDescription: React.FC<{ text: string }> = ({ text }) => (
 /* ── Market Tab ─────────────────────────── */
 
 interface MarketTabProps {
+  updatingEmployeeIds: Set<number>;
   employees: Employee[];
   categories: EmployeeCategory[];
   selectedCategoryId: number | null;
   isLoading: boolean;
   loadError: string | null;
-  onHireSuccess?: (employeeName: string, agentId: string, prefillPrompt: string | undefined, employeeId: number) => void;
+  onHireSuccess?: (employeeId: number) => void;
+  onHireFailure: () => void;
   onSwitchAgent: (agentId: string, options?: AgentSwitchOptions) => void;
   allAgents: any[];
   updatableEmployeeIds: Set<number>; // 可更新的员工ID集合
@@ -3009,11 +2834,12 @@ const CategoryTabs = React.memo<{
           type="button"
           onClick={() => categoryScrollRef.current?.scrollBy({ left: -180, behavior: 'smooth' })}
           aria-label={i18nService.t('employeeCategoriesScrollLeft')}
-          className="flex h-8 w-5 shrink-0 items-center justify-center rounded-lg text-[#585858] hover:bg-surface-raised dark:text-secondary"
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white text-[#181818] hover:bg-[#F2F2F2] dark:bg-background dark:text-secondary"
         >
-          <ChevronLeftIcon className="h-3 w-3" aria-hidden="true" />
+          <ChevronLeftIcon className="h-3.5 w-3.5" aria-hidden="true" />
         </button>
       )}
+      <div className="employee-category-scroll" data-left={canScrollCategoriesLeft} data-right={canScrollCategoriesRight}>
       <div
         ref={categoryScrollRef}
         onScroll={updateCategoryScrollButtons}
@@ -3050,14 +2876,15 @@ const CategoryTabs = React.memo<{
         })}
 
       </div>
+      </div>
       {canScrollCategoriesRight && (
         <button
           type="button"
           onClick={() => categoryScrollRef.current?.scrollBy({ left: 180, behavior: 'smooth' })}
           aria-label={i18nService.t('employeeCategoriesScrollRight')}
-          className="flex h-8 w-5 shrink-0 items-center justify-center rounded-lg text-[#585858] hover:bg-surface-raised dark:text-secondary"
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white text-[#181818] hover:bg-[#F2F2F2] dark:bg-background dark:text-secondary"
         >
-          <ChevronRightIcon className="h-3 w-3" aria-hidden="true" />
+          <ChevronRightIcon className="h-3.5 w-3.5" aria-hidden="true" />
         </button>
       )}
     </div>
@@ -3097,17 +2924,17 @@ const MarketTab: React.FC<MarketTabProps> = ({
   isLoading,
   loadError,
   onHireSuccess,
+  onHireFailure,
   onSwitchAgent,
   allAgents,
   updatableEmployeeIds,
+  updatingEmployeeIds,
   onShowUpdateConfirm
 }) => {
   const [selectedEmployee, setSelectedEmployee] = useState<Employee | null>(null);
   const [hiringEmployeeIds, setHiringEmployeeIds] = useState<Set<number>>(new Set());
-  const [errorModal, setErrorModal] = useState<{ show: boolean; message: string }>({
-    show: false,
-    message: '',
-  });
+  const hiringEmployeeIdsRef = useRef(new Set<number>());
+
   // 市场新增的数字员工同样预填默认 projects 目录，与手动新建保持一致。
   const coworkConfig = useSelector(selectCoworkConfig);
   const defaultProjectsDirectory = (coworkConfig.workingDirectory || '').trim();
@@ -3130,6 +2957,8 @@ const MarketTab: React.FC<MarketTabProps> = ({
   // 不再需要前端过滤，直接使用 employees（已经通过后端接口筛选过了）
 
   const handleHireEmployee = async (employee: Employee, selectedModel?: string) => {
+    if (hiringEmployeeIdsRef.current.has(employee.id) || isEmployeeAdded(employee.id)) return;
+    hiringEmployeeIdsRef.current.add(employee.id);
     console.log('[MarketTab] 开始添加数字员�?', employee.name);
     console.log('[MarketTab] 员工技能列�?', employee.skillIds);
     console.log('[MarketTab] 选中的模�?', selectedModel);
@@ -3249,19 +3078,20 @@ const MarketTab: React.FC<MarketTabProps> = ({
 
         // 调用成功回调，显示成功弹�?
         if (onHireSuccess) {
-          onHireSuccess(employee.name, newAgent.id, resolveDefaultQuickCommandPrompt(newAgent.quickCommands), employee.id);
+          onHireSuccess(employee.id);
         }
       } else {
         console.error('[MarketTab] 数字员工添加失败');
         // 显示错误提示
-        showErrorModal('添加失败，请检查网络后重试');
+        onHireFailure();
       }
     } catch (error) {
       console.error('[MarketTab] 添加数字员工出错:', error);
       // 显示错误提示
-      showErrorModal('添加失败，请检查网络后重试');
+      onHireFailure();
     } finally {
       // 从正在创建的集合中移�?
+      hiringEmployeeIdsRef.current.delete(employee.id);
       setHiringEmployeeIds(prev => {
         const next = new Set(prev);
         next.delete(employee.id);
@@ -3270,9 +3100,7 @@ const MarketTab: React.FC<MarketTabProps> = ({
     }
   };
 
-  const showErrorModal = (message: string) => {
-    setErrorModal({ show: true, message });
-  };
+
 
   // 只有后台 WSS 推送过的已添加员工才显示更新
   const isEmployeeUpdatable = (employee: Employee): boolean => {
@@ -3313,8 +3141,8 @@ const MarketTab: React.FC<MarketTabProps> = ({
               key={i}
               className="flex h-32 min-w-0 flex-col gap-3 rounded-xl border-[0.5px] border-[#DEDEDE] bg-white p-5 dark:border-border dark:bg-surface"
             >
-              <div className="flex h-10 shrink-0 items-start gap-3">
-                <div className="h-10 w-10 shrink-0 animate-pulse rounded-xl bg-surface-raised" />
+              <div className="flex h-9 shrink-0 items-start gap-3">
+                <div className="h-9 w-9 shrink-0 animate-pulse rounded-xl bg-surface-raised" />
                 <div className="h-4 min-w-0 flex-1 self-center animate-pulse rounded bg-surface-raised" />
                 <div className="h-6 w-6 shrink-0 animate-pulse rounded-md bg-surface-raised" />
               </div>
@@ -3387,16 +3215,20 @@ const MarketTab: React.FC<MarketTabProps> = ({
               const isAdded = isEmployeeAdded(employee.id);
               const isHiring = isEmployeeHiring(employee.id);
               const isUpdatable = isEmployeeUpdatable(employee);
+              const isUpdatingEmployee = updatingEmployeeIds.has(employee.id);
               const displayData = getEmployeeDisplayData(employee);
               return (
                 <div
                   key={employee.id}
                   data-employee-card="true"
+                  data-added={isAdded}
+                  data-updatable={isUpdatable && isAdded}
+                  aria-busy={isHiring || isUpdatingEmployee}
                   className="group relative flex h-32 w-full min-w-0 grow cursor-pointer flex-col gap-3 rounded-xl border-[0.5px] border-[#DEDEDE] bg-white p-5 transition-shadow hover:shadow-[0_4px_12px_rgba(0,0,0,0.06)] dark:border-border dark:bg-surface"
                   onClick={() => setSelectedEmployee(displayData)}
                 >
-                  <div className="flex h-10 shrink-0 items-start gap-3">
-                    <div data-employee-card-avatar="true" className="h-10 w-10 shrink-0 overflow-hidden rounded-xl bg-surface-raised">
+                  <div className="flex h-9 shrink-0 items-start gap-3">
+                    <div data-employee-card-avatar="true" className="h-9 w-9 shrink-0 overflow-hidden rounded-xl bg-surface-raised">
                       <img
                         src={displayData.avatar || `${import.meta.env.BASE_URL}default.webp`}
                         alt={displayData.name}
@@ -3407,31 +3239,37 @@ const MarketTab: React.FC<MarketTabProps> = ({
                         }}
                       />
                     </div>
-                    <h3 className="m-0 min-w-0 flex-1 self-center text-[14px] font-semibold leading-5 text-black line-clamp-2 dark:text-foreground">
+                    <h3 title={displayData.name} className="m-0 min-w-0 flex-1 self-center truncate text-[14px] font-semibold leading-[22px] text-[#181818] dark:text-foreground">
                       {displayData.name}
                     </h3>
-                    <div className="ml-auto flex shrink-0 items-start gap-1">
-                      {isUpdatable && isAdded && (
-                        <Tooltip portal content={i18nService.t('employeeCardUpdate')} position={TooltipPosition.Top} delay={150}>
+                    <div className="ml-auto flex shrink-0 items-start gap-2">
+                      {(isUpdatable || isUpdatingEmployee) && isAdded && (
+                        <Tooltip portal appearance={TooltipAppearance.Employee} content={i18nService.t(isUpdatingEmployee ? 'employeeUpdating' : 'employeeCardUpdate')} position={TooltipPosition.Top} delay={150}>
                           <button
                             type="button"
-                            aria-label={i18nService.t('employeeCardUpdate')}
+                            data-employee-card-update="true"
+                            aria-label={i18nService.t(isUpdatingEmployee ? 'employeeUpdating' : 'employeeCardUpdate')}
+                            disabled={isUpdatingEmployee}
+                            aria-busy={isUpdatingEmployee}
                             onClick={(event) => {
                               event.stopPropagation();
                               onShowUpdateConfirm({ show: true, employeeId: employee.id, employeeName: employee.name });
                             }}
                             className={MARKET_CARD_ACTION_CLASS_NAME}
                           >
-                            <EmployeeIcon name={EmployeeIconName.Update} className="h-3.5 w-3.5 shrink-0" />
-                            <span className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-[#294AFB]" aria-hidden="true" />
+                            {isUpdatingEmployee ? <span className="employee-update-spinner" aria-hidden="true" /> : <>
+                              <EmployeeIcon name={EmployeeIconName.Update} className="h-3.5 w-3.5 shrink-0" />
+                              <span className="absolute -right-px -top-px h-2 w-2 rounded-full bg-[#294AFB]" aria-hidden="true" />
+                            </>}
                           </button>
                         </Tooltip>
                       )}
                       {isAdded ? (
-                        <Tooltip portal content={i18nService.t('employeeCardUse')} position={TooltipPosition.Top} delay={150}>
+                        <Tooltip portal appearance={TooltipAppearance.Employee} content={i18nService.t('employeeCardUse')} position={TooltipPosition.Top} delay={150}>
                           <button
                             type="button"
                             aria-label={i18nService.t('employeeCardUse')}
+                            disabled={isUpdatingEmployee}
                             onClick={(event) => {
                               event.stopPropagation();
                               const agent = allAgents.find(candidate => candidate.presetId === `market-${employee.id}` && candidate.enabled);
@@ -3450,10 +3288,10 @@ const MarketTab: React.FC<MarketTabProps> = ({
                           aria-label={i18nService.t('employeeCardAdding')}
                           className={MARKET_CARD_ACTION_CLASS_NAME}
                         >
-                          <span className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-[#294AFB]/20 border-t-[#294AFB]" aria-hidden="true" />
+                          <span className="h-4 w-4 shrink-0 animate-spin rounded-full border-[2.5px] border-[#294AFB]/20 border-t-[#294AFB]" aria-hidden="true" />
                         </button>
                       ) : (
-                        <Tooltip portal content={i18nService.t('employeeCardInstall')} position={TooltipPosition.Top} delay={150}>
+                        <Tooltip portal appearance={TooltipAppearance.Employee} content={i18nService.t('employeeCardInstall')} position={TooltipPosition.Top} delay={150}>
                           <button
                             type="button"
                             aria-label={i18nService.t('employeeCardInstall')}
@@ -3463,7 +3301,7 @@ const MarketTab: React.FC<MarketTabProps> = ({
                             }}
                             className={MARKET_CARD_ACTION_CLASS_NAME}
                           >
-                            <EmployeeIcon name={EmployeeIconName.Add} className="h-4 w-4 shrink-0" />
+                            <EmployeeIcon name={EmployeeIconName.Add} className="h-3.5 w-3.5 shrink-0" />
                           </button>
                         </Tooltip>
                       )}
@@ -3480,8 +3318,7 @@ const MarketTab: React.FC<MarketTabProps> = ({
       {/* Employee Detail Modal — portal 到 body + fixed 全屏遮罩，压暗含左侧边栏在内的整屏 */}
       {selectedEmployee && createPortal((
         <div
-          className="fixed inset-0 flex items-center justify-center z-[999]"
-          style={{ backgroundColor: 'rgba(0, 0, 0, 0.5)' }}
+          className="employee-market-detail-backdrop fixed inset-0 z-[999] flex items-center justify-center"
           onClick={() => setSelectedEmployee(null)}
         >
           <div
@@ -3490,8 +3327,7 @@ const MarketTab: React.FC<MarketTabProps> = ({
             <EmployeeDetailPanel
               employee={selectedEmployee}
               onHire={(employee, selectedModel) => {
-                handleHireEmployee(employee, selectedModel);
-                setSelectedEmployee(null);
+                void handleHireEmployee(employee, selectedModel);
               }}
               onUse={(employeeId) => {
                 // 根据员工市场ID找到对应的agent
@@ -3509,55 +3345,7 @@ const MarketTab: React.FC<MarketTabProps> = ({
         </div>
       ), document.body)}
 
-      {errorModal.show && (
-        <div className="absolute inset-0 flex items-center justify-center z-50" style={{ backgroundColor: 'rgba(0, 0, 0, 0.5)' }}>
-          <div className="bg-surface rounded-2xl p-8 w-[400px] mx-4 shadow-xl relative">
-            <button
-              type="button"
-              onClick={() => setErrorModal({ show: false, message: '' })}
-              className="absolute top-4 right-4 p-1.5 rounded-lg text-muted hover:bg-surface-raised transition-colors"
-              aria-label="关闭"
-            >
-              <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
-              </svg>
-            </button>
 
-            <div className="flex flex-col items-center text-center pt-2">
-              <div
-                className="w-12 h-12 rounded-full flex items-center justify-center mb-6"
-                style={{ background: '#F00E0E' }}
-              >
-                <svg className="w-6 h-6 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={3}>
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
-                </svg>
-              </div>
-
-              <h3 className="text-[18px] font-semibold mb-3" style={{ color: 'var(--lobster-foreground)' }}>
-                添加失败
-              </h3>
-              <p className="text-[14px] leading-[22px] mb-8" style={{ color: 'var(--lobster-text-secondary)' }}>
-                {errorModal.message}
-              </p>
-
-              <button
-                type="button"
-                onClick={() => setErrorModal({ show: false, message: '' })}
-                className="text-[14px] font-medium text-white bg-primary hover:bg-primary-hover rounded-lg transition-colors mb-2"
-                style={{
-                  width: '122px',
-                  height: '36px',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center'
-                }}
-              >
-                知道了
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 };
@@ -3574,132 +3362,96 @@ interface EmployeeDetailPanelProps {
 }
 
 const EmployeeDetailPanel: React.FC<EmployeeDetailPanelProps> = ({ employee, onHire, onUse, onClose, isHiring, isAdded }) => {
-  const [selectedModel, setSelectedModel] = useState<string>(employee.defaultModel || '');
+  const panelRef = useRef<HTMLDivElement>(null);
 
-  // 当员工改变时，重置选中的模�?
   useEffect(() => {
-    setSelectedModel(employee.defaultModel || '');
-  }, [employee.id, employee.defaultModel]);
+    const previousFocus = document.activeElement;
+    panelRef.current?.focus();
+    return () => {
+      if (previousFocus instanceof HTMLElement && previousFocus.isConnected) previousFocus.focus();
+    };
+  }, []);
 
   return (
-    <div className="w-[520px] max-h-[80vh] bg-surface rounded-2xl overflow-hidden flex flex-col">
-      {/* Close Button - 单独一行，右上�?*/}
-      <div className="flex justify-end px-5 pt-4 bg-surface">
-        <button
-          type="button"
-          onClick={onClose}
-          className="p-1.5 rounded-lg text-secondary hover:bg-surface-raised transition-colors"
-          aria-label="关闭"
-        >
-          <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-            <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
-          </svg>
-        </button>
-      </div>
-
-      {/* Header with avatar, title and button */}
-      <div className="px-7 pt-1 pb-6 bg-surface">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <AgentAvatar
-              src={employee.avatar || `${import.meta.env.BASE_URL}default.webp`}
-              alt={employee.name}
-              size={64}
-              onError={(e) => {
-                // 图片加载失败时，使用默认头像
-                e.currentTarget.src = `${import.meta.env.BASE_URL}default.webp`;
-              }}
-            />
-            <h2 className="text-[18px] font-semibold text-foreground mr-3">{employee.name}</h2>
-          </div>
-          <div className="flex items-center gap-3">
-            {!isAdded && !isHiring && (
-              <button
-                type="button"
-                onClick={() => onHire(employee, selectedModel)}
-                className="flex items-center justify-center gap-1 text-[14px] font-medium text-white bg-primary hover:bg-primary-hover rounded-lg transition-colors w-[66px] h-[36px] shrink-0"
-              >
-                <span>添加</span>
-              </button>
-            )}
-            {isAdded && (
-              <>
-                {/* 已添加 状态（临时注释：flex items-center gap-1 text-secondary） */}
-                {/* <div className="flex items-center gap-1 text-secondary">
-                  <svg width="14" height="14" viewBox="0 0 14 14" fill="none" xmlns="http://www.w3.org/2000/svg">
-                    <path d="M2 7L5.5 10.5L12 4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
-                  </svg>
-                  <span className="text-[14px]">已添加</span>
-                </div> */}
-                <button
-                  type="button"
-                  onClick={() => onUse(employee.id)}
-                  className="flex items-center justify-center gap-1 text-[14px] font-medium text-white bg-primary hover:bg-primary-hover rounded-lg transition-colors w-[66px] h-[36px] shrink-0"
-                >
-                  <span>去使用</span>
-                </button>
-              </>
-            )}
-            {isHiring && (
-              <button
-                type="button"
-                disabled
-                className="flex items-center justify-center gap-2 px-4 py-1.5 text-[14px] font-normal text-white bg-[#8BA4FB] rounded-lg cursor-not-allowed"
-              >
-                <svg className="animate-spin h-4 w-4 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
-                  <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
-                  <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
-                </svg>
-                <span>创建中</span>
-              </button>
-            )}
-          </div>
-        </div>
-      </div>
-
-      {/* Content */}
-      <div className="px-7 pb-7 space-y-5 overflow-y-auto flex-1 dark:bg-surface">
-        {/* 描述 */}
-        <div className="bg-surface-raised rounded-xl p-4">
-          <h3 className="text-[15px] font-semibold text-foreground mb-1">描述</h3>
-          <p className="text-[14px] text-secondary leading-[22px] dark:text-[13px] dark:leading-[24px]">{employee.description}</p>
-        </div>
-
-        {/* 使用示例 */}
-        {employee.usageExample && (
-          <div className="bg-surface-raised rounded-xl p-4 pb-7">
-            <h3 className="text-[15px] font-semibold text-foreground mb-1">使用示例</h3>
-            <div
-              className="text-[14px] leading-[22px]"
-              style={{
-                color: 'var(--lobster-text-secondary)',
-                ['--tw-prose-body' as any]: 'var(--lobster-text-secondary)',
-                ['--tw-prose-headings' as any]: 'var(--lobster-text-secondary)',
-                ['--tw-prose-bold' as any]: 'var(--lobster-text-secondary)',
-                ['--tw-prose-links' as any]: 'var(--lobster-text-secondary)'
-              }}
+    <div
+      ref={panelRef}
+      className="employee-market-detail"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="employee-market-detail-title"
+      tabIndex={-1}
+      onKeyDown={(event) => {
+        if (event.key === 'Escape') {
+          event.stopPropagation();
+          onClose();
+        }
+        if (event.key !== 'Tab') return;
+        const controls = panelRef.current?.querySelectorAll<HTMLElement>('button:not(:disabled), a[href], input:not(:disabled), [tabindex="0"]');
+        if (!controls?.length) return;
+        const first = controls[0];
+        const last = controls[controls.length - 1];
+        if (event.shiftKey && (document.activeElement === first || document.activeElement === panelRef.current)) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault();
+          first.focus();
+        }
+      }}
+    >
+      <header className="employee-market-detail-header">
+        <img
+          src={employee.avatar || FALLBACK_AGENT_AVATAR_SRC}
+          alt=""
+          className="employee-market-detail-avatar"
+          onError={(event) => {
+            const fallback = new URL(FALLBACK_AGENT_AVATAR_SRC, window.location.href).href;
+            if (event.currentTarget.src !== fallback) event.currentTarget.src = fallback;
+          }}
+          draggable={false}
+        />
+        <div className="employee-market-detail-identity">
+          <h2 id="employee-market-detail-title" title={employee.name}>{employee.name}</h2>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={isHiring}
+              aria-busy={isHiring}
+              onClick={() => isAdded ? onUse(employee.id) : onHire(employee, employee.defaultModel)}
+              className="employee-primary-action"
             >
-              <MarkdownContent
-                content={employee.usageExample}
-                className="prose prose-sm dark:prose-invert max-w-none dark:text-[13px] dark:leading-[24px] [&>*]:!text-secondary [&_p]:!text-secondary [&_li]:!text-secondary [&_span]:!text-secondary [&_strong]:!text-secondary [&_em]:!text-secondary [&_code]:!text-secondary"
-              />
-            </div>
+              {isHiring ? (
+                <span className="h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-white/30 border-t-white" aria-hidden="true" />
+              ) : (
+                <EmployeeIcon name={isAdded ? EmployeeIconName.Use : EmployeeIconName.Add} className="h-4 w-4 shrink-0" />
+              )}
+              {i18nService.t(isHiring ? 'employeeCardAdding' : isAdded ? 'employeeGoUse' : 'add')}
+            </button>
           </div>
-        )}
-
-        {/* 安全提示 - 无背景色，增加上下间�?*/}
-        <div className="flex items-start gap-2 px-1 py-2">
-          <img
-            src={`${import.meta.env.BASE_URL}safe.png`}
-            alt="安全"
-            className="w-4 h-4 flex-shrink-0 mt-0.5"
-            draggable={false}
-          />
-          <p className="text-[12px] text-secondary leading-[18px]">
-            已通过安全合规验证，无恶意代码或数据泄漏风险。
-          </p>
         </div>
-      </div>
+        <button type="button" onClick={onClose} className="employee-market-detail-close" aria-label={i18nService.t('close')}>
+          <XMarkIcon className="h-5 w-5" aria-hidden="true" />
+        </button>
+      </header>
+      <section className="employee-market-detail-description">
+        <h3>{i18nService.t('employeeDetailDescription')}</h3>
+        <p>{employee.description}</p>
+      </section>
+      {employee.usageExample && (
+        <>
+          <div className="employee-market-detail-divider" aria-hidden="true" />
+          <section className="employee-market-detail-example">
+            <h3>{i18nService.t('employeeDetailExample')}</h3>
+            <div className="employee-market-detail-example-body">
+              <MarkdownContent content={employee.usageExample} className="employee-market-detail-markdown" />
+            </div>
+          </section>
+        </>
+      )}
+      <footer className="employee-market-detail-safety">
+        <img src={`${import.meta.env.BASE_URL}safe.png`} alt="" className="h-3.5 w-3.5 shrink-0" draggable={false} />
+        <span>{i18nService.t('employeeDetailSafety')}</span>
+      </footer>
     </div>
   );
 };

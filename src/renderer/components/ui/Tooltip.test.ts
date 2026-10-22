@@ -40,4 +40,14 @@ describe('portal tooltip positioning', () => {
     expect(source).toContain("window.removeEventListener('scroll', hideTooltip, true)");
     expect(source).toContain('observer.disconnect()');
   });
+
+  test('keeps the default appearance while providing both employee tooltip sizes and flipped arrows', () => {
+    const source = readFileSync(path.resolve('src/renderer/components/ui/Tooltip.tsx'), 'utf8');
+    expect(source).toContain('appearance = TooltipAppearance.Default');
+    expect(source).toContain("'rounded-lg px-2 py-1.5' : 'rounded px-1.5 py-[3px]'");
+    expect(source).toContain('bg-black/80 text-[12px] font-normal leading-[18px] text-white');
+    expect(source).toContain('above: nextCoordinates.top < anchorRect.top');
+    expect(source).toContain('border-x-[6px] border-x-transparent');
+    expect(source).toContain('tooltipRect.width - 18');
+  });
 });

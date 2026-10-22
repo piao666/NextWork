@@ -1,28 +1,239 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 
+import postcss from 'postcss';
 import { describe, expect, test } from 'vitest';
 
 const source = readFileSync(path.resolve('src/renderer/components/agent/AgentsView.tsx'), 'utf8');
+const skillSelector = readFileSync(path.resolve('src/renderer/components/agent/AgentSkillSelector.tsx'), 'utf8');
 const translations = readFileSync(path.resolve('src/renderer/services/i18n.ts'), 'utf8');
+const appearance = readFileSync(path.resolve('src/renderer/components/agent/employeeAppearance.css'), 'utf8');
+const globalAppearance = readFileSync(path.resolve('src/renderer/index.css'), 'utf8');
 const toolbar = source.slice(source.indexOf('data-employee-toolbar="true"'), source.indexOf('{/* Content */}'));
 const secondaryTabs = source.slice(source.indexOf('const CategoryTabs ='), source.indexOf("CategoryTabs.displayName ="));
 const market = source.slice(source.indexOf('const MarketTab:'));
 
+const declarationsFor = (selector: string) => {
+  const declarations: Record<string, string> = {};
+  postcss.parse(appearance).walkRules(rule => {
+    if (rule.selector !== selector) return;
+    if (rule.parent?.type === 'atrule') return;
+    rule.walkDecls(declaration => { declarations[declaration.prop] = declaration.value; });
+  });
+  return declarations;
+};
+
+describe('employee design component states', () => {
+  test('keeps market categories and gives the installed view a separate back entry', () => {
+    expect(toolbar).not.toContain('employeeAddedTitle');
+    expect(appearance).not.toContain("[data-installed='true']");
+    expect(declarationsFor('.employee-page .employee-primary-group')).toMatchObject({ flex: '1 1 240px', 'min-width': '104px' });
+    expect(declarationsFor('.employee-page [data-employee-primary-tabs]')).toMatchObject({ flex: '1 1 0', 'min-width': '64px' });
+    expect(toolbar).toContain('overflow-x-auto');
+    expect(toolbar).toContain('orderedPrimaryCategories.map');
+    expect(toolbar).toContain("activeTab === 'myAgents' ? (");
+    expect(toolbar).toContain('EmployeeIconName.Back');
+    expect(toolbar).toContain('setActiveTab(getPrimaryTabKey(firstCategory.id))');
+  });
+
+  test('uses a 32px secondary category row and single-column 500px cards at a 540px content width', () => {
+    const compact = appearance.slice(appearance.indexOf('@container employee-page (max-width: 540px)'));
+    expect(compact).toContain('[data-employee-secondary-tabs]');
+    expect(compact).toContain('height: 32px');
+    expect(compact).toContain('padding-top: 0');
+    expect(compact).toContain('padding-bottom: 0');
+    const iconsOnly = appearance.slice(appearance.indexOf('@container employee-page (max-width: 760px)'));
+    expect(iconsOnly).toContain('[data-employee-added-entry] > span:last-child');
+    expect(iconsOnly).toContain('width: 32px');
+    expect(source).toContain('grid-cols-[repeat(auto-fill,minmax(min(100%,280px),1fr))]');
+    expect(market).toContain('px-5 pt-2 pb-5');
+  });
+
+  test('synchronizes primary categories when refreshing the market cascade without resetting the selected tab', () => {
+    const refresh = source.slice(source.indexOf('const refreshMarketCascade ='), source.indexOf('const loadMarketData ='));
+    expect(refresh).toContain('setPrimaryCategories(employeesService.toPrimaryCategories(tree))');
+    expect(refresh).not.toContain('setActiveTab');
+  });
+
+  test('uses the design backdrop and lets description height follow its content', () => {
+    expect(market).toContain('employee-market-detail-backdrop fixed inset-0');
+    expect(declarationsFor('.employee-market-detail-backdrop')).toMatchObject({
+      background: 'rgba(176, 176, 176, 0.64)', 'backdrop-filter': 'blur(5px) saturate(150%)',
+    });
+    const descriptionRules: Record<string, string> = {};
+    postcss.parse(appearance).walkRules(rule => {
+      if (!rule.selectors.includes('.employee-market-detail-description')
+        && !rule.selectors.includes('.employee-market-detail-description p')) return;
+      rule.walkDecls(declaration => { descriptionRules[declaration.prop] = declaration.value; });
+    });
+    expect(descriptionRules).toMatchObject({ gap: '8px', 'line-height': '24px', 'white-space': 'pre-wrap' });
+    expect(descriptionRules).not.toHaveProperty('height');
+    expect(descriptionRules).not.toHaveProperty('min-height');
+    expect(descriptionRules).not.toHaveProperty('max-height');
+    expect(descriptionRules).not.toHaveProperty('-webkit-line-clamp');
+  });
+
+  test('matches the 152 by 56 result toast without a mask', () => {
+    expect(declarationsFor('.employee-feedback')).toMatchObject({
+      'min-width': '152px', 'min-height': '56px', padding: '16px 20px', gap: '12px',
+      'border-radius': '8px', 'font-size': '16px', 'line-height': '24px',
+      'box-shadow': '0 0 10px rgba(0, 0, 0, 0.08)',
+    });
+  });
+
+  test('matches the transitional detail dialog, keeps rich examples, and supports keyboard dismissal', () => {
+    expect(declarationsFor('.employee-market-detail')).toMatchObject({
+      width: '550px', padding: '32px', gap: '16px', 'border-radius': '16px',
+      'max-width': 'calc(100vw - 32px)', 'max-height': 'calc(100vh - 48px)',
+    });
+    expect(declarationsFor('.employee-market-detail-avatar')).toMatchObject({ width: '72px', height: '72px' });
+    expect(declarationsFor('.employee-market-detail-example-body')).toMatchObject({ 'min-height': '200px', padding: '16px', background: '#f7f7f7' });
+    const detail = source.slice(source.indexOf('const EmployeeDetailPanel:'));
+    expect(detail).toContain('role="dialog"');
+    expect(detail).toContain("event.key === 'Escape'");
+    expect(detail).toContain('content={employee.usageExample}');
+    expect(detail).toContain('isAdded ? onUse(employee.id) : onHire(employee, employee.defaultModel)');
+    expect(detail).toContain('disabled={isHiring}');
+    expect(detail).not.toContain('w-[520px]');
+  });
+
+  test('distinguishes installed, hovered and busy card shadows without shrinking their contents', () => {
+    expect(declarationsFor('.employee-page [data-employee-card]')).toMatchObject({
+      border: '0', outline: '0.5px solid #dedede', 'outline-offset': '-0.5px',
+    });
+    expect(declarationsFor(".employee-page [data-employee-card][data-added='true']")['box-shadow']).toBe('0 4px 10px rgba(0, 0, 0, 0.02)');
+    expect(appearance).toContain("[data-employee-card][aria-busy='true']");
+    expect(market).toContain('data-added={isAdded}');
+    expect(market).toContain('data-updatable={isUpdatable && isAdded}');
+    expect(market).toContain('aria-busy={isHiring || isUpdatingEmployee}');
+  });
+
+  test('provides hover, focus and disabled search states and compact toolbar expansion', () => {
+    expect(appearance).toContain('border-color: #294afb');
+    expect(appearance).toContain('box-shadow: 0 0 0 2px rgba(5, 145, 255, 0.1)');
+    expect(declarationsFor(".employee-page [data-employee-search][data-disabled='true']").background).toBe('#f3f4f6');
+    expect(appearance).toContain('@container employee-page (max-width: 760px)');
+    expect(toolbar).toContain('data-employee-search-toggle="true"');
+    expect(toolbar).toContain('data-employee-search-shell="true"');
+    expect(toolbar).toContain('<div ref={searchContainerRef} data-employee-search="true"');
+    expect(toolbar).not.toContain('<div ref={searchContainerRef} data-employee-search-shell="true"');
+    expect(toolbar).toContain('data-search-expanded={isSearchExpanded}');
+    expect(toolbar).toContain('className="employee-toolbar-update-control"');
+    expect(toolbar).toContain('data-expanded={isSearchExpanded}');
+    expect(toolbar).toContain('data-disabled={!primaryCategoriesLoaded}');
+    expect(source).toContain('searchInputRef.current?.focus()');
+    expect(source).toContain("document.addEventListener('pointerdown', closeSearch, true)");
+    expect(source).toContain("document.removeEventListener('pointerdown', closeSearch, true)");
+    expect(source).not.toContain("document.addEventListener('mousedown', closeSearch)");
+    expect(source).toContain("document.body.classList.add('employee-search-expanded')");
+    expect(source).toContain("document.body.classList.remove('employee-search-expanded')");
+    expect(globalAppearance).toContain('body.employee-search-expanded .draggable');
+    expect(toolbar).toContain("isSearchExpanded ? 'non-draggable' : 'draggable'");
+    const compact = appearance.slice(appearance.indexOf('@container employee-page (max-width: 760px)'));
+    expect(compact).toContain("width: min(180px, 100%)");
+    expect(appearance).not.toContain('top: 44px;\n    right: 0;\n    width: min(260px, calc(100cqw - 48px))');
+    expect(compact).toContain("[data-search-expanded='true'] .employee-toolbar-update-control");
+    expect(compact).toContain("[data-search-expanded='true'] [data-employee-added-entry]");
+    expect(compact).toContain("[data-search-expanded='true'] [data-employee-add]");
+    expect(compact).not.toContain("[data-employee-toolbar][data-search-expanded='true'] .employee-primary-group");
+  });
+
+  test('preserves pending updates on failure and prevents duplicate updates while loading', () => {
+    expect(source.match(/if \(updateInProgressRef.current\) return;/g)).toHaveLength(2);
+    expect(source.match(/if \(!updatedAgent\) throw new Error\('Employee update failed'\);/g)).toHaveLength(2);
+    expect(source).toContain('successfulIds.push(employeeId)');
+    expect(source).toContain('websocketService.clearPendingEmployeeUpdateIds(successfulIds)');
+    expect(source).toContain('!successfulIds.includes(id)');
+    expect(toolbar).toContain('updatableCount > 0 && !isUpdating');
+    expect(market).toContain('disabled={isUpdatingEmployee}');
+  });
+
+  test('scopes skill cards and detail tabs to employee pages without changing shared avatar styling', () => {
+    expect(declarationsFor('.my-employee-skill-picker [data-employee-skill-card]')).toMatchObject({ height: '92px', padding: '12px 16px' });
+    expect(declarationsFor(".my-employee-skill-picker [data-employee-skill-toggle][aria-pressed='true']").background).toBe('#244bff');
+    expect(declarationsFor('.employee-page [data-employee-detail-tabs] > button')).toMatchObject({ height: '48px', padding: '12px 24px' });
+    expect(source).toContain('className="employee-portrait"');
+    expect(appearance).not.toContain('var(--lobster-bg)');
+  });
+});
+
+describe('installed employee design', () => {
+  test('matches the sidebar rows and preserves the existing unread condition', () => {
+    const installed = source.slice(source.indexOf('const MyAgentsTab:'), source.indexOf('const AgentDetailPanel:'));
+    expect(declarationsFor('.employee-installed-list')).toMatchObject({ width: '240px', flex: '0 0 240px' });
+    expect(declarationsFor('.employee-installed-row')).toMatchObject({ height: '44px', padding: '10px 8px', 'border-radius': '8px' });
+    expect(declarationsFor('.employee-unread-dot')).toMatchObject({ width: '6px', height: '6px', background: '#294afb' });
+    expect(installed).toContain('agent.sidebarReadAt === null && agent.agentsViewReadAt === null');
+    expect(installed).toContain("agentService.markAgentReadAtEntry(agent.id, 'agentsView')");
+    expect(installed).not.toContain('em-new-dot');
+    expect(installed).toContain('aria-pressed={agent.id === selectedAgentId}');
+  });
+
+  test('keeps settings editors responsive and uses the same footer for both editors', () => {
+    expect(source).not.toContain("height: '305px'");
+    expect(source).toContain('employee-settings-editor relative');
+    expect(declarationsFor('.employee-settings-fields')).toMatchObject({ display: 'flex', flex: '1', gap: '12px' });
+    expect(declarationsFor('.employee-settings-editor')).toMatchObject({ flex: '1', 'min-height': '200px' });
+    expect(declarationsFor('.employee-installed-footer')).toMatchObject({ padding: '8px 20px 20px' });
+    expect(source).toContain('onClick={handleSave}');
+    expect(source).toContain('onClick={handleCancel}');
+  });
+
+  test('keeps skill and settings hint icons aligned and visible', () => {
+    expect(source).toContain('<EmployeeTaskErrorIcon className="employee-task-error-icon"');
+    expect(skillSelector).toContain('<EmployeeTaskErrorIcon className="employee-task-error-icon"');
+    expect(source).not.toContain('InformationCircleIcon');
+    expect(declarationsFor('.employee-settings-hint')).toMatchObject({ 'align-items': 'flex-start', color: '#868686' });
+    expect(declarationsFor('.my-employee-skill-picker [data-employee-skill-hint]')).toMatchObject({
+      'align-items': 'flex-start', gap: '6px', padding: '0 4px', color: '#868686',
+    });
+    expect(appearance).not.toContain("[data-employee-skill-hint] > i {\n  display: none;");
+  });
+
+  test('uses independent IM instance cards without changing binding keys', () => {
+    expect(source).toContain('className="employee-im-row"');
+    expect(source).toContain('`${platform}:${inst.instanceId}`');
+    expect(source).toContain('handleToggleIMBinding(bindingKey)');
+    expect(source).toContain('aria-checked={bound}');
+    expect(declarationsFor('.employee-im-row')).toMatchObject({ 'min-height': '64px', padding: '12px 16px' });
+    expect(declarationsFor('[data-employee-im-toggle]')).toMatchObject({ width: '28px', height: '16px' });
+  });
+
+  test('matches avatar grid and deletion dialog sizes with accessible confirmation', () => {
+    expect(declarationsFor('.employee-avatar-picker')).toMatchObject({ width: '376px', padding: '32px', 'border-radius': '16px' });
+    expect(declarationsFor('.employee-avatar-option')).toMatchObject({ width: '60px', height: '60px', 'border-radius': '20px' });
+    expect(declarationsFor('.employee-delete-dialog')).toMatchObject({ width: '400px', padding: '24px', 'border-radius': '16px' });
+    expect(declarationsFor('.employee-delete-dialog .employee-delete-confirm').background).toBe('#f00e0e');
+    const dialog = readFileSync(path.resolve('src/renderer/components/agent/EmployeeDeleteDialog.tsx'), 'utf8');
+    expect(dialog).toContain('dialog?.showModal()');
+    expect(dialog).toContain('onCancel=');
+    expect(dialog).toContain('if (pendingRef.current) return');
+    expect(dialog).toContain('autoFocus disabled={isDeleting}');
+    expect(source).toContain('EmployeeIconName.Delete');
+  });
+});
+
 describe('employee market toolbar appearance', () => {
+  test('offsets the 16px toolbar count badge by 6px but card update dots by only 1px', () => {
+    expect(toolbar).toContain('absolute -right-1.5 -top-1.5 flex h-4 w-4 items-center justify-center rounded-full bg-[#294AFB]');
+    expect(toolbar).not.toContain('h-4 min-w-4');
+    expect(market).toContain('absolute -right-px -top-px h-2 w-2 rounded-full bg-[#294AFB]');
+    expect(market).not.toContain('-right-0.5 -top-0.5');
+  });
+
   test('uses remote icons and switches the update icon by availability', () => {
     expect(toolbar).toContain('name={EmployeeIconName.Search}');
     expect(toolbar).toContain('name={EmployeeIconName.Added}');
     expect(toolbar).toContain('name={EmployeeIconName.Add}');
     expect(toolbar).toContain('updatableCount > 0 ? EmployeeIconName.Update : EmployeeIconName.Updated');
     expect(market).toContain('name={EmployeeIconName.Use}');
-    expect(market).toContain("<Tooltip portal content={i18nService.t('employeeCardInstall')}");
-    expect(market).toContain("<Tooltip portal content={i18nService.t('employeeCardUse')}");
+    expect(market).toContain("<Tooltip portal appearance={TooltipAppearance.Employee} content={i18nService.t('employeeCardInstall')}");
+    expect(market).toContain("<Tooltip portal appearance={TooltipAppearance.Employee} content={i18nService.t('employeeCardUse')}");
   });
 
-  test('places primary categories and all actions in one 54px header without the old title row', () => {
-    expect(toolbar).toContain('h-[54px]');
-    expect(toolbar).toContain('px-6 py-[11px]');
+  test('places primary categories and all actions in the 64px design header', () => {
+    expect(toolbar).toContain('h-16');
+    expect(toolbar).toContain('px-6 py-4');
     expect(toolbar).toContain('data-employee-primary-tabs="true"');
     expect(source).not.toContain('employee-top.png');
     expect(source).not.toContain("i18nService.t('digitalEmployeeSubtitle')");
@@ -53,7 +264,7 @@ describe('employee market toolbar appearance', () => {
     expect(toolbar).toContain("setActiveTab('myAgents')");
     expect(toolbar).toContain('enabledAgents.length');
     expect(toolbar).toContain('onClick={() => setIsCreateOpen(true)}');
-    expect(toolbar).toContain('disabled={updatableCount === 0}');
+    expect(toolbar).toContain('disabled={updatableCount === 0 || isUpdating}');
     expect(toolbar).toContain('setBatchUpdateConfirm({ show: true, count: updatableCount })');
   });
 
@@ -98,19 +309,19 @@ describe('employee market cards', () => {
     expect(market).not.toContain('h-[122px]');
   });
 
-  test('uses 128px cards, 40px rounded avatars and top-aligned icon actions', () => {
+  test('uses 128px cards, 36px rounded avatars and top-aligned icon actions', () => {
     expect(market).toContain('data-employee-card="true"');
     expect(market).toContain('h-32 w-full min-w-0 grow');
     expect(market).toContain('gap-3 rounded-xl border-[0.5px] border-[#DEDEDE] bg-white p-5');
-    expect(market).toContain('data-employee-card-avatar="true" className="h-10 w-10 shrink-0 overflow-hidden rounded-xl');
-    expect(market).toContain('flex h-10 shrink-0 items-start gap-3');
-    expect(market).toContain('min-w-0 flex-1 self-center text-[14px]');
+    expect(market).toContain('data-employee-card-avatar="true" className="h-9 w-9 shrink-0 overflow-hidden rounded-xl');
+    expect(market).toContain('flex h-9 shrink-0 items-start gap-3');
+    expect(market).toContain('min-w-0 flex-1 self-center truncate text-[14px]');
     expect(source).toContain('h-6 w-6 shrink-0 items-center justify-center gap-0.5 rounded-md bg-black/[0.05] p-2');
   });
 
   test('clamps descriptions to two lines without changing card heights', () => {
     const description = source.slice(source.indexOf('const MarketCardDescription:'), source.indexOf('interface MarketTabProps'));
-    expect(description).toContain('min-h-0 flex-1 overflow-hidden text-[12px]');
+    expect(description).toContain('h-10 shrink-0 overflow-hidden text-[12px]');
     expect(description).toContain('text-[#585858]');
     expect(description).toContain('line-clamp-2');
     expect(description).not.toContain('isMultiline');
@@ -125,9 +336,30 @@ describe('employee market cards', () => {
     expect(cards.match(/event.stopPropagation\(\)/g)).toHaveLength(3);
     expect(cards).toContain('aria-busy="true"');
     expect(cards).toContain('animate-spin');
-    for (const key of ['employeeCardInstall', 'employeeCardUse', 'employeeCardUpdate', 'employeeCardAdding']) {
+    expect(cards).toContain('data-employee-card-update="true"');
+    expect(cards).toContain("isUpdatingEmployee ? 'employeeUpdating' : 'employeeCardUpdate'");
+    expect(cards).toContain('employee-update-spinner');
+    for (const key of ['employeeCardInstall', 'employeeCardUse', 'employeeCardAdding']) {
       expect(cards).toContain(`i18nService.t('${key}')`);
       expect(translations.match(new RegExp(`${key}:`, 'g'))).toHaveLength(2);
     }
+    for (const key of ['employeeCardUpdate', 'employeeUpdating']) {
+      expect(cards).toContain(`'${key}'`);
+      expect(translations.match(new RegExp(`${key}:`, 'g'))).toHaveLength(2);
+    }
+  });
+
+  test('shares the update spinner while preserving the separate install-progress background', () => {
+    expect(toolbar).toContain('employee-update-spinner');
+    expect(declarationsFor('.employee-update-spinner')).toMatchObject({
+      width: '16px', height: '16px', 'flex-shrink': '0',
+      border: '2.5px solid rgba(41, 74, 251, 0.2)',
+      'border-top-color': '#294afb', 'border-radius': '999px',
+      animation: 'spin 1s linear infinite',
+    });
+    expect(declarationsFor(".employee-page [data-employee-card] button[data-employee-card-update][aria-busy='true']")).toMatchObject({
+      'background-color': '#fff', 'box-shadow': 'inset 0 0 0 1px #ebebeb',
+    });
+    expect(source).toContain('employeeCardAdding');
   });
 });

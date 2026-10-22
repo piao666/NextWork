@@ -740,7 +740,8 @@ select::-ms-expand {
    所有窗口拖拽区。向上弹的下拉顶部会伸进标题栏拖拽带（CoworkView 顶部 h-12
    的 .draggable），Electron 的 app-region 在原生输入层吞掉点击（变成拖窗口），
    z-index 无解，只能下拉在开期间禁 drag。收起即恢复。 */
-body.model-dropdown-open .draggable {
+body.model-dropdown-open .draggable,
+body.employee-search-expanded .draggable {
   -webkit-app-region: no-drag;
   app-region: no-drag;
 }

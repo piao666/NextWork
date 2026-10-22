@@ -1,4 +1,5 @@
-import { ArrowPathIcon, ChatBubbleLeftEllipsisIcon, CheckCircleIcon, MagnifyingGlassIcon, PlusIcon, UsersIcon } from '@heroicons/react/24/outline';
+import { ArrowPathIcon, ArrowUturnLeftIcon, ChatBubbleLeftEllipsisIcon, CheckCircleIcon, MagnifyingGlassIcon, PlusIcon, TrashIcon, UsersIcon } from '@heroicons/react/24/outline';
+import { CheckCircleIcon as SolidCheckCircleIcon, XCircleIcon as SolidXCircleIcon } from '@heroicons/react/24/solid';
 import React, { useEffect, useState } from 'react';
 
 import { EmployeeIconName, getCachedEmployeeIcons, loadEmployeeIcons } from './employeeIconData';
@@ -10,6 +11,10 @@ const fallbackIcons = {
   [EmployeeIconName.Update]: ArrowPathIcon,
   [EmployeeIconName.Updated]: CheckCircleIcon,
   [EmployeeIconName.Use]: ChatBubbleLeftEllipsisIcon,
+  [EmployeeIconName.Success]: SolidCheckCircleIcon,
+  [EmployeeIconName.Failure]: SolidXCircleIcon,
+  [EmployeeIconName.Back]: ArrowUturnLeftIcon,
+  [EmployeeIconName.Delete]: TrashIcon,
 };
 
 const EmployeeIcon: React.FC<{ name: EmployeeIconName; className?: string }> = ({ name, className = '' }) => {
@@ -29,7 +34,7 @@ const EmployeeIcon: React.FC<{ name: EmployeeIconName; className?: string }> = (
   }
   return (
     <svg className={`${name} ${className}`} viewBox={icon.viewBox} fill="currentColor" aria-hidden="true" focusable="false">
-      {icon.paths.map((path, index) => <path key={index} d={path} />)}
+      {icon.paths.map((path, index) => <path key={index} d={path} fill={icon.fills?.[index]} />)}
     </svg>
   );
 };

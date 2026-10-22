@@ -5,6 +5,10 @@ export const EmployeeIconName = {
   Update: 'icon-NW_icon_yougengxin',
   Updated: 'icon-NW_icon_gengxinchenggong',
   Use: 'icon-NW_icon_xinduihua',
+  Success: 'icon-NC_icon_tianjiawancheng1',
+  Failure: 'icon-NC_icon_tianjiashibai1',
+  Back: 'icon-Nw_icon_fanhui',
+  Delete: 'icon-NC_icon_shanchu1',
 } as const;
 export type EmployeeIconName = typeof EmployeeIconName[keyof typeof EmployeeIconName];
 
@@ -13,15 +17,24 @@ export const EMPLOYEE_ICON_URL = 'https://at.alicdn.com/t/c/font_5158110_yleeaoa
 export interface EmployeeIconData {
   viewBox: string;
   paths: string[];
+  fills?: string[];
 }
 
 export function parseEmployeeIcons(source: string): Record<EmployeeIconName, EmployeeIconData> {
   const entries = Object.values(EmployeeIconName).map(name => {
     const symbol = source.match(new RegExp(`<symbol\\s+id="${name}"[^>]*>([\\s\\S]*?)</symbol>`));
     const viewBox = symbol?.[0].match(/viewBox="([\d.\s-]+)"/)?.[1];
-    const paths = Array.from(symbol?.[1].matchAll(/<path\s[^>]*\bd="([^"]+)"/g) ?? [], match => match[1]);
+    const pathElements = Array.from(symbol?.[1].matchAll(/<path\s[^>]*>/g) ?? [], match => match[0]);
+    const paths = pathElements.map(element => element.match(/\bd="([^"]+)"/)?.[1] ?? '');
     if (!viewBox || paths.length === 0 || paths.some(path => !/^[MmZzLlHhVvCcSsQqTtAaEe\d.,\s+-]+$/.test(path))) {
       throw new Error(`Missing or invalid employee icon: ${name}`);
+    }
+    if (name === EmployeeIconName.Success || name === EmployeeIconName.Failure) {
+      const fills = pathElements.map(element => {
+        const fill = element.match(/\bfill="([^"]+)"/)?.[1];
+        return fill && /^#(?:[\da-fA-F]{3,4}|[\da-fA-F]{6}|[\da-fA-F]{8})$/.test(fill) ? fill : 'currentColor';
+      });
+      return [name, { viewBox, paths, fills }];
     }
     return [name, { viewBox, paths }];
   });

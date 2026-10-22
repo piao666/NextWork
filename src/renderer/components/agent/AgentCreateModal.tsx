@@ -1,4 +1,7 @@
+import './employeeCreateAppearance.css';
+
 import { XMarkIcon } from '@heroicons/react/24/outline';
+import { PlatformRegistry } from '@shared/platform';
 import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useSelector } from 'react-redux';
@@ -15,22 +18,14 @@ import { getVisibleIMPlatforms } from '../../utils/regionFilter';
 import Toast from '../common/Toast';
 import { getModelSelectorModels } from '../modelSelectorModels';
 import AgentSkillSelector from './AgentSkillSelector';
-import AvatarPicker from './AvatarPicker';
+import { EMPLOYEE_AVATAR_PATHS } from './employeeAvatars';
+import EmployeeCreateAvatarPicker from './EmployeeCreateAvatarPicker';
+import EmployeeTaskErrorIcon from './EmployeeTaskErrorIcon';
 
-type CreateTab = 'basic' | 'skills' | 'settings' | 'im';
-
-const IM_PLATFORMS: { key: IMPlatform; logo: string }[] = [
-  { key: 'dingtalk', logo: 'dingding.png' },
-  { key: 'feishu', logo: 'feishu.png' },
-  { key: 'qq', logo: 'qq_bot.jpeg' },
-  { key: 'telegram', logo: 'telegram.svg' },
-  { key: 'discord', logo: 'discord.svg' },
-  { key: 'nim', logo: 'nim.png' },
-  { key: 'xiaomifeng', logo: 'xiaomifeng.png' },
-  { key: 'weixin', logo: 'weixin.png' },
-  { key: 'wecom', logo: 'wecom.png' },
-  { key: 'popo', logo: 'popo.png' },
-];
+const CreateTab = { Basic: 'basic', Skills: 'skills', Settings: 'settings', IM: 'im' } as const;
+type CreateTab = typeof CreateTab[keyof typeof CreateTab];
+const SettingsTab = { SystemPrompt: 'systemPrompt', Identity: 'identity' } as const;
+type SettingsTab = typeof SettingsTab[keyof typeof SettingsTab];
 
 interface AgentCreateModalProps {
   isOpen: boolean;
@@ -52,13 +47,13 @@ const AgentCreateModal: React.FC<AgentCreateModalProps> = ({ isOpen, onClose, on
   const [description, setDescription] = useState('');
   const [systemPrompt, setSystemPrompt] = useState('');
   const [identity, setIdentity] = useState('');
-  const [icon, setIcon] = useState(FALLBACK_AGENT_AVATAR_FILENAME);
+  const [icon, setIcon] = useState(EMPLOYEE_AVATAR_PATHS[2]);
   const [agentModel, setAgentModel] = useState('');
   const [skillIds, setSkillIds] = useState<string[]>([]);
   const [creating, setCreating] = useState(false);
-  const [activeTab, setActiveTab] = useState<CreateTab>('basic');
+  const [activeTab, setActiveTab] = useState<CreateTab>(CreateTab.Basic);
   const [isModelDropdownOpen, setIsModelDropdownOpen] = useState(false);
-  const [settingsSubTab, setSettingsSubTab] = useState<'systemPrompt' | 'identity'>('systemPrompt');
+  const [settingsSubTab, setSettingsSubTab] = useState<SettingsTab>(SettingsTab.SystemPrompt);
   const [errorToast, setErrorToast] = useState<string | null>(null);
   const modelDropdownRef = React.useRef<HTMLDivElement>(null);
   const modelOptions = React.useMemo(() => getModelSelectorModels(availableModels).orderedModels, [availableModels]);
@@ -72,18 +67,17 @@ const AgentCreateModal: React.FC<AgentCreateModalProps> = ({ isOpen, onClose, on
   const MULTI_INSTANCE_PLATFORMS: ReadonlySet<string> = new Set(['dingtalk','feishu','qq','wecom','nim','telegram','discord','popo']);
   const isMultiInstancePlatform = (platform: string): boolean => MULTI_INSTANCE_PLATFORMS.has(platform);
 
-// 取消类按钮：深色下去掉白底，改用主题边框色
-const isDarkMode = (): boolean => document.documentElement.classList.contains('dark');
-
   const resetForm = () => {
     setName('');
     setDescription('');
     setSystemPrompt('');
     setIdentity('');
-    setIcon(FALLBACK_AGENT_AVATAR_FILENAME);
+    setIcon(EMPLOYEE_AVATAR_PATHS[2]);
     setAgentModel('');
     setSkillIds([]);
-    setActiveTab('basic');
+    setActiveTab(CreateTab.Basic);
+    setSettingsSubTab(SettingsTab.SystemPrompt);
+    setIsModelDropdownOpen(false);
     setBoundPlatforms(new Set());
     setErrorToast(null);
   };
@@ -127,7 +121,8 @@ const isDarkMode = (): boolean => document.documentElement.classList.contains('d
   const selectedAgentModel = resolveOpenClawModelRef(agentModel, availableModels);
 
   const showRequiredFieldToast = (fieldLabel: string) => {
-    setErrorToast(`请填写${fieldLabel}`);
+    setErrorToast(i18nService.t('employeeRequiredField').replace('{field}', fieldLabel));
+    setActiveTab(CreateTab.Basic);
   };
 
   const handleCreate = async () => {
@@ -224,41 +219,46 @@ const isDarkMode = (): boolean => document.documentElement.classList.contains('d
   };
 
   const tabs: { key: CreateTab; label: string }[] = [
-    { key: 'basic', label: i18nService.t('agentTabBasic') || 'Basic Info' },
-    { key: 'skills', label: i18nService.t('agentTabSkills') || 'Skills' },
-    { key: 'settings', label: '设定' },
-    { key: 'im', label: 'IM机器人' },
+    { key: CreateTab.Basic, label: i18nService.t('agentTabBasic') || 'Basic Info' },
+    { key: CreateTab.Skills, label: i18nService.t('agentTabSkills') || 'Skills' },
+    { key: CreateTab.Settings, label: i18nService.t('employeeSettings') },
+    { key: CreateTab.IM, label: i18nService.t('employeeIMBots') },
   ];
 
   const isSaveInvalid = !name.trim() || !description.trim() || name.trim().length > 20 || description.trim().length > 100;
 
   const modalContent = (
     <div
-      className={`${inline ? 'absolute' : 'fixed'} inset-0 z-[999] flex items-center justify-center`}
-      style={{ backgroundColor: 'rgba(0, 0, 0, 0.5)' }}
+      className={`${inline ? 'absolute' : 'fixed'} employee-create-backdrop inset-0 z-[999] flex items-center justify-center`}
       onClick={(event) => event.stopPropagation()}
     >
       <div
-        className="w-full max-w-2xl mx-4 rounded-xl shadow-xl bg-surface border border-border flex flex-col"
-        style={{ height: 'min(660px, calc(100vh - 100px))' }}
+        className="employee-create-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="employee-create-title"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between px-6 py-4">
-          <h3 className="text-base font-semibold text-foreground">
-            {i18nService.t('createAgent') || '创建数字员工'}
+        <div className="employee-create-header">
+          <h3 id="employee-create-title">
+            {i18nService.t('employeeCreateWelcome')}
           </h3>
-          <button type="button" onClick={onClose} className="p-1 rounded-lg hover:bg-surface-raised non-draggable">
+          <button type="button" onClick={onClose} aria-label={i18nService.t('close')} className="employee-create-close non-draggable">
             <XMarkIcon className="h-5 w-5 text-secondary" />
           </button>
         </div>
 
-        <div className="px-6">
-          <div className="flex gap-8 border-b border-border-subtle dark:border-border">
+        <div className="employee-create-tabs">
+          <div role="tablist">
             {tabs.map((tab) => (
               <button
                 key={tab.key}
                 type="button"
-                onClick={() => setActiveTab(tab.key)}
+                onClick={() => { setActiveTab(tab.key); setIsModelDropdownOpen(false); }}
+                role="tab"
+                aria-selected={activeTab === tab.key}
+                aria-controls="employee-create-panel"
+                id={`employee-create-tab-${tab.key}`}
                 className={`px-4 py-2.5 text-sm transition-colors relative ${
                   activeTab === tab.key
                     ? 'text-foreground dark:text-white font-medium'
@@ -277,51 +277,53 @@ const isDarkMode = (): boolean => document.documentElement.classList.contains('d
           </div>
         </div>
 
-        <div className="px-6 pt-3 pb-0 flex-1 overflow-y-auto min-h-0">
-          {activeTab === 'basic' && (
-            <div className="space-y-6">
-              <div>
-                <AvatarPicker
-                  currentAvatar={icon}
-                  onAvatarChange={setIcon}
-                  size="small"
-                />
-              </div>
-              <div>
-                <label className="block text-sm font-medium mb-3 text-foreground">
-                  {i18nService.t('agentName') || 'Name'}<span className="text-red-500">*</span>
-                </label>
-                <div className="relative">
-                  <input
-                    type="text"
-                    value={name}
-                    onChange={(e) => {
-                      const value = e.target.value;
-                      if (value.length <= 20) {
-                        setName(value);
-                      }
-                    }}
-                    placeholder={i18nService.t('agentNamePlaceholder') || 'Agent name'}
-                    className="w-full px-4 py-3 pr-16 rounded-lg text-foreground text-sm border-0 focus:outline-none bg-surface-raised placeholder-muted"
-                    autoFocus
-                  />
-                  <span className="absolute text-xs pointer-events-none" style={{ right: '16px', bottom: '10px', color: 'var(--lobster-text-muted)' }}>
-                    {name.length}/20
-                  </span>
+        <div className="employee-create-content"
+          data-active-tab={activeTab}
+          role="tabpanel"
+          id="employee-create-panel"
+          aria-labelledby={`employee-create-tab-${activeTab}`}>
+          {activeTab === CreateTab.Basic && (
+            <div className="employee-create-basic">
+              <div className="employee-create-name-row">
+                <EmployeeCreateAvatarPicker currentAvatar={icon} onAvatarChange={setIcon} onError={setErrorToast} />
+                <div className="employee-create-name">
+                  <label htmlFor="employee-create-name" className="block text-sm font-medium mb-3 text-foreground">
+                    {i18nService.t('agentName') || 'Name'}<span className="text-red-500">*</span>
+                  </label>
+                  <div className="relative">
+                    <input
+                      type="text"
+                      id="employee-create-name"
+                      maxLength={20}
+                      value={name}
+                      onChange={(e) => {
+                        const value = e.target.value;
+                        if (value.length <= 20) {
+                          setName(value);
+                        }
+                      }}
+                      placeholder={i18nService.t('agentNamePlaceholder') || 'Agent name'}
+                      className="w-full px-4 py-3 pr-16 rounded-lg text-foreground text-sm border-0 focus:outline-none bg-surface-raised placeholder-muted"
+                    />
+                    <span className="absolute text-xs pointer-events-none" style={{ right: '16px', bottom: '10px', color: 'var(--lobster-text-muted)' }}>
+                      {name.length}/20
+                    </span>
+                  </div>
+                  {name.length > 0 && name.trim().length === 0 && (
+                    <p className="text-xs text-red-500 mt-1">{i18nService.t('employeeNameRequired')}</p>
+                  )}
+                  {name.length > 20 && (
+                    <p className="text-xs text-red-500 mt-1">{i18nService.t('employeeNameTooLong')}</p>
+                  )}
                 </div>
-                {name.length > 0 && name.trim().length === 0 && (
-                  <p className="text-xs text-red-500 mt-1">名称不能为空</p>
-                )}
-                {name.length > 20 && (
-                  <p className="text-xs text-red-500 mt-1">名称不能超过 20 个字符</p>
-                )}
               </div>
-              <div>
-                <label className="block text-sm font-medium mb-3 text-foreground">
+              <div className="employee-create-description">
+                <label htmlFor="employee-create-description" className="block text-sm font-medium mb-3 text-foreground">
                   {i18nService.t('agentDescription') || 'Description'}<span className="text-red-500">*</span>
                 </label>
                 <div className="relative">
                   <textarea
+                    id="employee-create-description"
                     value={description}
                     onChange={(e) => {
                       const value = e.target.value;
@@ -339,24 +341,26 @@ const isDarkMode = (): boolean => document.documentElement.classList.contains('d
                   </div>
                 </div>
                 {description.length > 100 && (
-                  <p className="text-xs text-red-500 mt-1">描述不能超过 100 个字符</p>
+                  <p className="text-xs text-red-500 mt-1">{i18nService.t('employeeDescriptionTooLong')}</p>
                 )}
               </div>
 
               <div>
                 <label className="block text-sm font-medium mb-3 text-foreground">
-                  默认模型
+                  {i18nService.t('employeeDefaultModel')}
                 </label>
                 <div ref={modelDropdownRef} className="relative">
                   <button
                     type="button"
                     onClick={() => setIsModelDropdownOpen(!isModelDropdownOpen)}
-                    className="w-full px-4 py-2 text-[14px] rounded-lg focus:outline-none cursor-pointer flex items-center justify-between bg-surface-raised border-0"
+                    aria-expanded={isModelDropdownOpen}
+                    aria-label={i18nService.t('employeeDefaultModel')}
+                    className="employee-create-model-trigger"
                   >
                     <span className="text-foreground">
                       {agentModel
                         ? (selectedAgentModel?.name || agentModel)
-                        : (selectedModel?.name || '请选择模型')
+                        : (selectedModel?.name || i18nService.t('selectModel'))
                       }
                     </span>
                     <svg className="w-4 h-4 text-secondary" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -395,99 +399,51 @@ const isDarkMode = (): boolean => document.documentElement.classList.contains('d
             </div>
           )}
 
-          {activeTab === 'skills' && (
+          {activeTab === CreateTab.Skills && (
             <AgentSkillSelector
               selectedSkillIds={skillIds}
               onChange={setSkillIds}
             />
           )}
 
-          {activeTab === 'settings' && (
-            <div className="space-y-4">
-              <div
-                className="flex items-center rounded-lg w-fit bg-surface-raised"
-                style={{
-                  padding: '3px',
-                  gap: '4px',
-                  height: '38px'
-                }}
-              >
-                <button
-                  type="button"
-                  onClick={() => setSettingsSubTab('systemPrompt')}
-                  className={`flex items-center justify-center px-4 py-[5px] text-[14px] leading-[22px] rounded-md transition-colors ${
-                    settingsSubTab === 'systemPrompt'
-                      ? 'bg-surface dark:bg-surface-raised text-foreground dark:text-white font-semibold'
-                      : 'bg-transparent text-secondary font-normal'
-                  }`}
-                  style={{ height: '32px' }}
-                >
-                  系统提示词
+          {activeTab === CreateTab.Settings && (
+            <div className="employee-create-settings">
+              <div className="employee-create-settings-switch">
+                <button type="button" aria-pressed={settingsSubTab === SettingsTab.SystemPrompt} onClick={() => setSettingsSubTab(SettingsTab.SystemPrompt)}>
+                  {i18nService.t('employeeSystemPrompt')}
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setSettingsSubTab('identity')}
-                  className={`flex items-center justify-center px-4 py-[5px] text-[14px] leading-[22px] rounded-md transition-colors ${
-                    settingsSubTab === 'identity'
-                      ? 'bg-surface dark:bg-surface-raised text-foreground dark:text-white font-semibold'
-                      : 'bg-transparent text-secondary font-normal'
-                  }`}
-                  style={{ height: '32px' }}
-                >
-                  员工身份
+                <button type="button" aria-pressed={settingsSubTab === SettingsTab.Identity} onClick={() => setSettingsSubTab(SettingsTab.Identity)}>
+                  {i18nService.t('employeeIdentity')}
                 </button>
               </div>
-
-              <p className="text-[13px] leading-[20px]" style={{ color: isDarkMode() ? '#8B8FA4' : '#6B6B6B' }}>
-                {settingsSubTab === 'systemPrompt'
-                  ? '员工的性格、语气和行为准则，会强制数字员工遵循此设定（SOUL.md）'
-                  : '身份描述（IDENTITY.md）'
-                }
+              <p className="employee-create-hint">
+                <EmployeeTaskErrorIcon className="employee-task-error-icon" aria-hidden="true" />
+                {i18nService.t(settingsSubTab === SettingsTab.SystemPrompt ? 'employeeSystemPromptHint' : 'employeeIdentityHint')}
               </p>
-
-              <div className="relative mt-4">
-                {settingsSubTab === 'systemPrompt' ? (
-                  <>
-                    <textarea
-                      value={systemPrompt}
-                      onChange={(e) => setSystemPrompt(e.target.value)}
-                      maxLength={10000}
-                      className="w-full px-4 py-3 pb-10 text-[14px] rounded-lg focus:outline-none focus:ring-2 focus:ring-primary resize-none bg-surface-raised border-0 text-foreground placeholder-muted"
-                      style={{ height: '418px' }}
-                      placeholder="请输入系统提示词"
-                    />
-                    <div className="absolute text-xs bg-surface-raised px-2 py-1 rounded" style={{ right: '8px', bottom: '12px', color: 'var(--lobster-text-muted)', zIndex: 10 }}>
-                      {systemPrompt.length}/10000
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    <textarea
-                      value={identity}
-                      onChange={(e) => setIdentity(e.target.value)}
-                      maxLength={10000}
-                      className="w-full px-4 py-3 pb-10 text-[14px] rounded-lg focus:outline-none focus:ring-2 focus:ring-primary resize-none bg-surface-raised border-0 text-foreground placeholder-muted"
-                      style={{ height: '418px' }}
-                      placeholder="请输入员工身份描述"
-                    />
-                    <div className="absolute text-xs bg-surface-raised px-2 py-1 rounded" style={{ right: '8px', bottom: '12px', color: 'var(--lobster-text-muted)', zIndex: 10 }}>
-                      {identity.length}/10000
-                    </div>
-                  </>
-                )}
+              <div className="employee-create-editor">
+                <textarea
+                  aria-label={i18nService.t(settingsSubTab === SettingsTab.SystemPrompt ? 'employeeSystemPrompt' : 'employeeIdentity')}
+                  value={settingsSubTab === SettingsTab.SystemPrompt ? systemPrompt : identity}
+                  onChange={(event) => settingsSubTab === SettingsTab.SystemPrompt ? setSystemPrompt(event.target.value) : setIdentity(event.target.value)}
+                  maxLength={10000}
+                  placeholder={i18nService.t(settingsSubTab === SettingsTab.SystemPrompt ? 'employeeSystemPromptPlaceholder' : 'employeeIdentityPlaceholder')}
+                />
+                <span className="employee-create-counter">
+                  {(settingsSubTab === SettingsTab.SystemPrompt ? systemPrompt : identity).length}/10000
+                </span>
               </div>
             </div>
           )}
 
-          {activeTab === 'im' && (
-            <div>
-              <p className="text-[13px] leading-[20px] mb-3" style={{ color: isDarkMode() ? '#8B8FA4' : '#6B6B6B' }}>
+          {activeTab === CreateTab.IM && (
+            <div className="employee-create-im">
+              <p className="employee-create-im-hint">
                 {i18nService.t('agentIMBindHint') || '选择此员工响应的 IM 渠道'}
               </p>
-              <div className="space-y-2">
-                {IM_PLATFORMS
-                  .filter(({ key }) => (getVisibleIMPlatforms(i18nService.getLanguage()) as readonly string[]).includes(key))
-                  .map(({ key: platform, logo }) => {
+              <div className="employee-create-im-list">
+                {getVisibleIMPlatforms(i18nService.getLanguage())
+                  .map((platform) => {
+                    const logo = PlatformRegistry.get(platform).logo;
                     const configured = isPlatformConfigured(platform);
 
                     // 多实例渠道：每题一个 binding key，渲染成「平台头 + 每题 toggle 子行」
@@ -514,44 +470,27 @@ const isDarkMode = (): boolean => document.documentElement.classList.contains('d
                         );
                       }
                       return (
-                        <div key={platform} className="rounded-lg border border-border overflow-hidden bg-surface">
-                          <div className="flex items-center gap-3 px-4 py-2.5" style={{ backgroundColor: 'rgba(0,0,0,0.03)' }}>
-                            <div className="flex h-8 w-8 items-center justify-center">
-                              <img src={logo} alt={i18nService.t(platform)} className="w-full h-full object-contain rounded" />
-                            </div>
-                            <span className="text-sm font-semibold text-foreground">{i18nService.t(platform)}</span>
-                          </div>
-                          {enabledInstances.map((inst, idx) => {
-                            const bindingKey = `${platform}:${inst.instanceId}`;
+                        <div key={platform} className="employee-create-im-instances">
+                          {enabledInstances.map((instance) => {
+                            const bindingKey = platform + ':' + instance.instanceId;
                             const bound = boundPlatforms.has(bindingKey);
                             return (
-                              <div
-                                key={inst.instanceId}
-                                className={idx < enabledInstances.length - 1 ? 'border-b border-border' : ''}
+                              <button
+                                key={instance.instanceId}
+                                type="button"
+                                className="employee-create-im-instance"
+                                role="switch"
+                                aria-checked={bound}
+                                aria-label={i18nService.t(platform) + ' ' + instance.instanceName}
+                                onClick={() => handleToggleIMBinding(bindingKey)}
                               >
-                                <div
-                                  className="flex items-center justify-between px-4 py-2 pl-14 cursor-pointer transition-colors"
-                                  onClick={() => handleToggleIMBinding(bindingKey)}
-                                  onMouseEnter={(e) => { e.currentTarget.style.backgroundColor = 'rgba(36,75,255,0.04)'; }}
-                                  onMouseLeave={(e) => { e.currentTarget.style.backgroundColor = ''; }}
-                                >
-                                  <div className="flex items-center gap-2">
-                                    <span className="w-1.5 h-1.5 rounded-full bg-green-500 flex-shrink-0" />
-                                    <span className="text-sm text-foreground">{inst.instanceName}</span>
-                                  </div>
-                                  <div
-                                    className={`relative w-9 h-5 rounded-full transition-colors ${
-                                      bound ? 'bg-primary' : 'bg-gray-300 dark:bg-gray-600'
-                                    }`}
-                                  >
-                                    <div
-                                      className={`absolute top-0.5 w-4 h-4 rounded-full bg-surface shadow transition-transform ${
-                                        bound ? 'translate-x-4' : 'translate-x-0.5'
-                                      }`}
-                                    />
-                                  </div>
-                                </div>
-                              </div>
+                                <img src={logo} alt="" />
+                                <span className="employee-create-im-instance-name">
+                                  <span>{i18nService.t(platform)}</span>
+                                  <span>{instance.instanceName}</span>
+                                </span>
+                                <span data-employee-create-toggle={bound}><span /></span>
+                              </button>
                             );
                           })}
                         </div>
@@ -571,6 +510,17 @@ const isDarkMode = (): boolean => document.documentElement.classList.contains('d
                         style={{
                           padding: '12px 16px',
                           height: '64px'
+                        }}
+                        role="switch"
+                        aria-checked={bound}
+                        aria-disabled={!configured}
+                        aria-label={i18nService.t(platform)}
+                        tabIndex={configured ? 0 : -1}
+                        onKeyDown={(event) => {
+                          if (configured && (event.key === 'Enter' || event.key === ' ')) {
+                            event.preventDefault();
+                            handleToggleIMBinding(platform);
+                          }
                         }}
                         onClick={() => configured && handleToggleIMBinding(platform)}
                         onMouseEnter={(e) => {
@@ -604,6 +554,7 @@ const isDarkMode = (): boolean => document.documentElement.classList.contains('d
                         <div className="flex items-center gap-2">
                           {configured ? (
                             <div
+                              data-employee-create-toggle={bound}
                               className={`relative w-9 h-5 rounded-full transition-colors ${
                                 bound ? 'bg-primary' : 'bg-gray-300 dark:bg-gray-600'
                               }`}
@@ -628,34 +579,18 @@ const isDarkMode = (): boolean => document.documentElement.classList.contains('d
           )}
         </div>
 
-        <div className="flex justify-end px-6" style={{ gap: '10px', paddingTop: '16px', paddingBottom: '16px' }}>
-          <button
-            type="button"
-            onClick={onClose}
-            className="flex items-center justify-center w-[73px] py-2 text-sm font-medium rounded-lg transition-colors border"
-            style={{
-              backgroundColor: isDarkMode() ? 'transparent' : '#F5F6F7',
-              color: isDarkMode() ? '#8B8FA4' : '#6B6B6B',
-              borderColor: isDarkMode() ? '#3A3D4F' : '#EAEAEA'
-            }}
-            onMouseEnter={(e) => {
-              e.currentTarget.style.backgroundColor = isDarkMode() ? 'transparent' : '#EBEDF0';
-            }}
-            onMouseLeave={(e) => {
-              e.currentTarget.style.backgroundColor = isDarkMode() ? 'transparent' : '#F5F6F7';
-            }}
-          >
-            {i18nService.t('cancel') || 'Cancel'}
+        <div className="employee-create-actions">
+          <button type="button" onClick={onClose}>
+            {i18nService.t('cancel')}
           </button>
           <button
             type="button"
             onClick={handleSaveClick}
             aria-disabled={creating || isSaveInvalid}
             disabled={creating}
-            className="flex items-center justify-center w-[73px] py-2 text-sm font-medium rounded-lg text-white disabled:opacity-50 disabled:cursor-not-allowed transition-colors bg-primary hover:bg-primary-hover"
-            style={isSaveInvalid ? { opacity: 0.5, cursor: 'not-allowed' } : undefined}
+            data-primary="true"
           >
-            {creating ? (i18nService.t('creating') || 'Creating...') : '保存'}
+            {i18nService.t(creating ? 'creating' : 'save')}
           </button>
         </div>
       </div>
