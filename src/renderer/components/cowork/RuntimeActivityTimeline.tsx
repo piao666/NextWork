@@ -168,9 +168,17 @@ const RuntimeActivityTimeline: React.FC<{
         // 屏幕上（用户 2026-10-13 的原话：「不然加载中显示报错，以为出错了」）。
         <LoadingIcon className="h-4 w-4 shrink-0 animate-spin text-secondary" aria-hidden="true" />
       ) : isActive ? (
-        // 进行中的蓝点已隐藏，原实现留档备查。
-        // <span className="activity-indicator-dot ml-1 h-2 w-2 shrink-0 rounded-full bg-primary" aria-hidden="true" />
-        null
+        // 进行中必须有动效。这个蓝点 2026-09-22（342a0fa8f）被隐藏过：那时只有执行
+        // 阶段落到这条行上，而执行阶段模型正在流式输出、别处已经有动效，底部再挂
+        // 一个显得重复。前提后来变了 —— 准备阶段也走这条行（2026-09-28），子 Agent
+        // 在后台接力时主会话更是**完全没有流式输出**，整屏只剩一句灰字、没有任何
+        // 在动的东西，用户以为连接断了（2026-10-22 测试反馈：「没有加载中的状态，
+        // 结果后来完成了…别人家用户以为断开了」）。故恢复，沿用原实现与现成的
+        // `activity-indicator-dot` 呼吸动画；「失败后重试」继续用转圈，两档语义不同。
+        <span
+          className="activity-indicator-dot ml-1 h-2 w-2 shrink-0 rounded-full bg-primary"
+          aria-hidden="true"
+        />
       ) : (
         <i
           className={`iconfont icon-NW_icon_duigou shrink-0 text-[16px] ${
