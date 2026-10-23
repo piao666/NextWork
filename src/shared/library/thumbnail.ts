@@ -21,7 +21,7 @@ export interface LibraryThumbnailSize {
  * 就会自己编人名（测试实测：陶维婷的简历被读成「黄晓轩、男」）。
  *
  * 2026-10-12 起由 CoworkPromptInput 的 pdfVisionRender 直接使用；在此之前它靠
- * 「借道图库缩略图管道」传入（那条路每次只出一张图，见下方 PdfVisionMaxPages）。
+ * 「借道图库缩略图管道」传入（那条路每次只出一张图，见下方 PdfVisionBatchPages）。
  * 图库卡片缩略图仍走 LibraryThumbnailDimensions，与本常量无关。
  */
 export const PdfVisionRenderSize: LibraryThumbnailSize = {
@@ -30,31 +30,58 @@ export const PdfVisionRenderSize: LibraryThumbnailSize = {
 };
 
 /**
- * cowork 的 PDF 附件单轮最多读取页数（2026-10-12）。
+ * 单份 PDF 附件的页数硬顶（2026-10-23 由 10 页放宽到 200 页）。
  *
- * 在此之前只渲染第 1 页 —— 多页需求文档的后几页对模型完全不存在，而且模型
- * 不知道还有更多页，会拿封面页当全文给结论。改成全页渲染后必须有上限，因为
- * 每页都是一张 1240x1754 的无损 PNG，全量 base64 会进同一个 chat.send 帧，
- * 而那一帧有 30MB 硬上限（openclawRuntimeAdapter 的
- * OPENCLAW_CHAT_SEND_PAYLOAD_LIMIT_BYTES，安全线 29.5MB）。
+ * 原来这里是 10 页硬闸门，触发时**拒绝添加附件** —— 落到用户身上就是
+ * 「这份文档压根读不了」（2026-10-23 用户报）。现在改成：整份照渲，
+ * 按 PdfVisionBatchPages / PdfVisionBatchMaxBytes 切批，一批一轮自动续发
+ * （见 renderer/components/cowork/pdfVisionBatching.ts 与
+ * services/coworkPdfBatchQueue.ts）。
  *
- * 超过此页数由调用方**拒绝添加附件**并提示（用户 2026-10-12 拍板的口径，
- * 不做静默截断 —— 静默丢页正是这次要修的毛病）。
+ * 硬顶不能没有：渲染进程要一次性持有整份页图的 base64（每页 1240x1754 的无损
+ * PNG）。200 页 = 20 批，正好等于 steer 排队容量（COWORK_STEER_QUEUE_LIMIT）。
+ * 超过仍是**明确拒绝并提示**，不静默截断。
  */
-export const PdfVisionMaxPages = 10;
+export const PdfVisionMaxPages = 200;
 
 /**
- * 一整个 PDF 附件的页图总预算（解码后字节，2026-10-12）。
+ * 一整个 PDF 附件的页图总预算（解码后字节，2026-10-23 放宽）。
  *
- * 页数闸门挡不住「页数在限内但每页都很重」的情况：扫描件页没有文本层，
- * PNG 压不动，单页可以远超文字页的均值。这道闸门与 PdfVisionMaxPages 并列，
- * 触发时同样拒绝上传。
- *
- * 初值 12MB 是按「base64 膨胀 4/3 后约 16MB，给 chat.send 的 29.5MB 安全线留出
- * prompt、system 与其它附件的余量」倒推的；真实单页体积尚未实测，实现后需按
- * 日志校准（文字页与扫描件各测一次）。
+ * 与 PdfVisionMaxPages 并列的防 OOM 闸门：页数在上限内、但每页都是扫描件时，
+ * 200 页 × 单页数 MB 会把渲染进程顶爆。上限 = 20 批 × 每批 12MB，
+ * 与分批口径自洽。
  */
-export const PdfVisionMaxTotalBytes = 12 * 1024 * 1024;
+export const PdfVisionMaxTotalBytes = 240 * 1024 * 1024;
+
+/**
+ * 一批（= 一轮模型请求）最多带多少页（2026-10-23）。
+ *
+ * 就是原来那条 10 页限制的数值，只是语义从「单轮最多读取页数，超了拒收」
+ * 变成「单批发给模型的页数，超了自动切下一批」。10 页 ≈ 12MB 的 base64，
+ * 离 chat.send 的 29.5MB 安全线还有余量给 prompt、system 与其它附件。
+ */
+export const PdfVisionBatchPages = 10;
+
+/**
+ * 每批页图的总预算（解码后字节，2026-10-23 由 PdfVisionMaxTotalBytes 改名）。
+ *
+ * 页数一道条件挡不住「页数在限内但每页都很重」：扫描件页没有文本层，PNG 压不
+ * 动，单页可以远超文字页的均值。所以切批时页数与字节任一生效就断批
+ * （见 planPdfVisionBatches）。
+ *
+ * 12MB 是按「base64 膨胀 4/3 后约 16MB，给 chat.send 的 29.5MB 安全线留出
+ * prompt、system 与其它附件的余量」倒推的。
+ */
+export const PdfVisionBatchMaxBytes = 12 * 1024 * 1024;
+
+/**
+ * 单份 PDF 最多切多少批（2026-10-23）。
+ *
+ * 与 steer 排队容量对齐：`COWORK_STEER_QUEUE_LIMIT` = 20（store/slices/coworkSlice.ts），
+ * 首批随本轮直接发出、不进队列，所以剩下 19 批进队列 —— 20 批是这套机制的上限。
+ * 切批超过这个数时提交被拒并提示（同样不静默丢页）。
+ */
+export const PdfVisionMaxBatches = 20;
 
 export const LibraryThumbnailPresentationStamp = {
   Height: 2,

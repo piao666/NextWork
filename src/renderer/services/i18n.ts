@@ -2130,11 +2130,23 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkInputFileLabel: '输入文件',
     coworkAttachmentRemove: '移除',
     // PDF 附件一页渲一张图送模型（见 renderer/components/cowork/pdfVisionRender.ts）。
-    // 下面两条是页数/体积双闸门触发时的拒绝提示 —— 宁可不让上传，也不静默丢页。
-    coworkPdfTooManyPages: 'PDF「{name}」共 {count} 页，超过单次 {limit} 页的上限，请拆分后再添加。',
-    coworkPdfTooLarge: 'PDF「{name}」转成图片后体积超过 {limit}，请拆分或压缩后再添加。',
+    // 超过单批上限的页由 pdfVisionBatching 切批、services/coworkPdfBatchQueue 排队续发，
+    // 所以下面两条只剩「防 OOM」的宽闸门（整份页数/体积）触发时才出现 ——
+    // 宁可不让上传，也不静默丢页。
+    coworkPdfTooManyPages: 'PDF「{name}」共 {count} 页，超过单份 {limit} 页的上限，请拆分后再添加。',
+    coworkPdfTooLarge: 'PDF「{name}」转成图片后总体积超过 {limit}，请拆分或压缩后再添加。',
     coworkPdfRenderFailed: 'PDF「{name}」读取失败，请确认文件是否损坏，或换一种格式。',
     coworkAttachmentPageCount: '{count} 页',
+    // PDF 分批发送（2026-10-23）：首批随本轮发出，其余批次排队，每轮结束后自动继续。
+    // 文案同时喂给模型（前三条）和用户（后三条），所以都写清页范围与批号。
+    coworkPdfBatchNotice: '（本文件「{name}」共 {pages} 页，分为 {batches} 批发送：本轮是第 1 批，含第 1-{to} 页。请先只依据本批内容作答，不要现在就下整体结论，后续批次会自动送到。）',
+    coworkPdfBatchFollowUp: '（这是「{name}」的第 {index}/{total} 批续页，含第 {from}-{to} 页。请只看本批页图，继续并补充前面的分析，不要重复已经确认过的内容。）',
+    coworkPdfBatchFollowUpLast: '（这是「{name}」的最后一批，第 {index}/{total} 批，含第 {from}-{to} 页。看完本批后请给出整份文件的完整结论。）',
+    coworkPdfSplitQueued: 'PDF「{name}」共 {pages} 页，已分 {batches} 批：本轮先发第 1 批，后续 {rest} 批会自动继续。',
+    coworkPdfBatchQueueFull: '排队消息已有 {count} 条，放不下这份 PDF 的 {batches} 个批次。请先清空排队消息，或拆分文件后再发送。',
+    coworkPdfBatchQueueFailed: 'PDF 的后续批次没能排队，请在本轮结束后手动发送剩余页。',
+    coworkPdfBatchTooMany: 'PDF「{name}」转成图片后需要 {count} 批，超过单份 {limit} 批的上限，请拆分或压缩后再添加。',
+    coworkPdfBatchPlanMode: 'Plan 模式下本轮只发送「{name}」的前 {to} 页（共 {pages} 页）；确认计划后再发送一次即可读到剩余页。',
     coworkShareSession: '分享',
     coworkExportImageInProgress: '正在导出图片...',
     coworkExportImageSuccess: '图片导出成功',
@@ -6511,13 +6523,25 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkInputFileLabel: 'Input file',
     coworkAttachmentRemove: 'Remove',
     // PDF attachments are rendered one image per page (see
-    // renderer/components/cowork/pdfVisionRender.ts). The two messages below are the
-    // refusals for the page-count / total-size gates: we reject the upload rather
-    // than silently dropping pages.
-    coworkPdfTooManyPages: 'This PDF (“{name}”) has {count} pages, which exceeds the {limit}-page limit. Split it and try again.',
-    coworkPdfTooLarge: 'This PDF (“{name}”) exceeds {limit} once converted to images. Split or compress it and try again.',
+    // renderer/components/cowork/pdfVisionRender.ts). Pages beyond one batch are split
+    // by pdfVisionBatching and queued by services/coworkPdfBatchQueue, so the two
+    // messages below now only fire for the OOM guards (whole-file page/size limits):
+    // we reject the upload rather than silently dropping pages.
+    coworkPdfTooManyPages: 'This PDF (“{name}”) has {count} pages, which exceeds the {limit}-page limit for a single file. Split it and try again.',
+    coworkPdfTooLarge: 'This PDF (“{name}”) exceeds {limit} in total once converted to images. Split or compress it and try again.',
     coworkPdfRenderFailed: 'Could not read the PDF “{name}”. Check that the file is not damaged, or try another format.',
     coworkAttachmentPageCount: '{count} pages',
+    // Batched PDF sending (2026-10-23): the first batch rides the current turn, the rest
+    // are queued and continue automatically after each turn. The first three strings go
+    // to the model, the last three to the user, so all of them name pages and batch index.
+    coworkPdfBatchNotice: '(This file “{name}” has {pages} pages and is sent in {batches} batches: this turn carries batch 1, pages 1-{to}. Answer from this batch only for now — do not give an overall conclusion yet; the remaining batches arrive automatically.)',
+    coworkPdfBatchFollowUp: '(This is batch {index}/{total} of “{name}”, pages {from}-{to}. Read only these page images, continue and extend the earlier analysis, and do not repeat what is already established.)',
+    coworkPdfBatchFollowUpLast: '(This is the final batch of “{name}”, batch {index}/{total}, pages {from}-{to}. After reading it, give the complete conclusion for the whole file.)',
+    coworkPdfSplitQueued: 'PDF “{name}” has {pages} pages and was split into {batches} batches: this turn sends batch 1, the remaining {rest} continue automatically.',
+    coworkPdfBatchQueueFull: 'There are already {count} queued messages, which cannot hold this PDF’s {batches} batches. Clear the queue or split the file before sending.',
+    coworkPdfBatchQueueFailed: 'The remaining PDF batches could not be queued. Send the leftover pages manually after this turn finishes.',
+    coworkPdfBatchTooMany: 'PDF “{name}” needs {count} batches once rendered to images, which exceeds the {limit}-batch limit for a single file. Split or compress it and try again.',
+    coworkPdfBatchPlanMode: 'In Plan mode this turn only sends pages 1-{to} of “{name}” ({pages} pages in total). Send again after confirming the plan to read the remaining pages.',
     coworkShareSession: 'Share',
     coworkExportImageInProgress: 'Exporting image...',
     coworkExportImageSuccess: 'Image exported successfully',

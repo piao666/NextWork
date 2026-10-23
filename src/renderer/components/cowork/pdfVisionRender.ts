@@ -1,5 +1,5 @@
 /**
- * PDF 附件 → 多页图片（2026-10-12）。
+ * PDF 附件 → 多页图片（2026-10-12，2026-10-23 改为「全页渲染 + 分批发送」）。
  *
  * 为什么要给 PDF 单独开这条路：引擎确实认 `application/pdf`（归 document 类、上限
  * 100MB），但 document 附件会被 `hydrationSuppressed` —— 模型只拿到
@@ -15,6 +15,12 @@
  * 的「PDF 被识别成了图片」就是从这条链路看出来的）。改成在这里一次性渲染全部页的
  * 好处：不必给缩略图管道加页码维度（那会牵连它的缓存键、缓存版本与只用于日志的
  * metrics 回传），也省掉把十几 MB base64 穿过 executeJavaScript。
+ *
+ * 2026-10-23 的改动：本模块**不再**按页数拒绝（原来是 10 页，触发即拒绝添加附件，
+ * 用户手里的 50 页文档等于压根读不了）。现在照渲全部页，切批交给
+ * `pdfVisionBatching.planPdfVisionBatches`，一批一轮自动续发。这里只剩两个防 OOM 的
+ * 宽闸门：整份页数（PdfVisionMaxPages）与整份页图总字节（PdfVisionMaxTotalBytes），
+ * 两者都是「明确拒绝并提示」，不是静默截断。
  *
  * 尺寸仍必须是 PdfVisionRenderSize 那样的高分辨率竖版：图库卡片的 480x270 横版下
  * A4 正文的小字不足 4px，模型认不出就会自己编人名 —— 测试实测：陶维婷的简历被读成
@@ -88,8 +94,12 @@ const readFileAsBytes = async (nativePath: string): Promise<Uint8Array | null> =
 /**
  * 把 PDF 的每一页渲成 PNG data URL。
  *
- * 两道闸门（页数与总字节）任一触发都整体失败、不产图 —— 调用方据此**拒绝添加
- * 附件**并提示。刻意不做「读前 N 页」的静默截断：静默丢内容正是这次要修的毛病。
+ * 只剩两道**防 OOM** 的宽闸门（整份页数、整份总字节），任一触发都整体失败、
+ * 不产图 —— 调用方据此拒绝添加附件并提示。刻意不做「读前 N 页」的静默截断：
+ * 静默丢内容正是 2026-10-12 那次要修的毛病。
+ *
+ * 「单轮装不下」不再是本模块的事：整份渲完之后由 planPdfVisionBatches 切批，
+ * 超出的批次走排队续发（见 services/coworkPdfBatchQueue.ts）。
  */
 export async function renderPdfPagesForVision(nativePath: string): Promise<PdfVisionRenderResult> {
   let bytes: Uint8Array | null = null;
@@ -175,9 +185,9 @@ export async function renderPdfPagesForVision(nativePath: string): Promise<PdfVi
 
       const pageBytes = estimateBase64DecodedBytes(dataUrl);
       totalBytes += pageBytes;
-      // 逐页体积进日志：PdfVisionMaxTotalBytes 是按「base64 膨胀 4/3 + 给 chat.send
-      // 留余量」倒推的初值，真实单页体积（文字页 vs 扫描件）差很多，出问题时
-      // 靠这行校准，而不是继续猜。
+      // 逐页体积进日志：切批的 12MB 预算（PdfVisionBatchMaxBytes）是按「base64 膨胀
+      // 4/3 + 给 chat.send 留余量」倒推的，真实单页体积（文字页 vs 扫描件）差很多，
+      // 出问题时靠这行校准，而不是继续猜。
       console.debug('[pdfVisionRender] page rendered', {
         pageNumber,
         pageCount,

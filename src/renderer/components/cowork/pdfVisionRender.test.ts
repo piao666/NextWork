@@ -12,6 +12,10 @@ import { isPdfFilePath, renderPdfPagesForVision } from './pdfVisionRender';
  * 页数超限、总体积超限都必须**整体拒绝**（而不是静默只带前几页 ——
  * 那正是客户反馈「多页文档只被读成一张图」的病根），且每页的 canvas
  * 渲完就释放（这个尺寸下一张 live canvas 就是几 MB）。
+ *
+ * 2026-10-23 起闸门阈值大幅放宽（10 页 → 200 页）：单轮装不下的部分不再拒绝上传，
+ * 改由 pdfVisionBatching 切批 + 排队续发。所以这里既测「远超旧上限也照渲全部页」，
+ * 也测新的防 OOM 闸门仍然整体拒绝。
  */
 const pdfEnv = vi.hoisted(() => ({
   numPages: 2,
@@ -143,6 +147,21 @@ describe('renderPdfPagesForVision', () => {
     expect(canvases).toHaveLength(3);
     expect(canvases.every(canvas => canvas.width === 0 && canvas.height === 0)).toBe(true);
     expect(pdfEnv.cleanedPages).toBe(3);
+  });
+
+  test('renders a document well past the old 10-page limit in full', async () => {
+    // 回归：2026-10-23 之前 11 页就被拒（用户报「这份文档压根读不了」）。
+    const canvases = stubCanvasEnvironment();
+    pdfEnv.numPages = 25;
+
+    const result = await renderPdfPagesForVision('C:/docs/年度报告.pdf');
+
+    expect(result.success).toBe(true);
+    if (!result.success) return;
+    expect(result.pageCount).toBe(25);
+    expect(result.dataUrls).toHaveLength(25);
+    expect(canvases).toHaveLength(25);
+    expect(canvases.every(canvas => canvas.width === 0 && canvas.height === 0)).toBe(true);
   });
 
   test('refuses a pdf that is over the page limit without rendering anything', async () => {

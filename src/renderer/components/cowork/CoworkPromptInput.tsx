@@ -54,6 +54,11 @@ import {
   shouldAllowAutomaticSkillRouting,
 } from '../../services/coworkCapabilitySelection';
 import {
+  buildPdfBatchFollowUpSteer,
+  resolvePdfBatchSessionId,
+  toPdfBatchSteerAttachments,
+} from '../../services/coworkPdfBatchQueue';
+import {
   CoworkPromptPayloadFailureCode,
   prepareCoworkPromptPayload,
   type PreparedCoworkPromptPayload,
@@ -180,6 +185,7 @@ import {
   resolveMediaMentionTrigger,
 } from './mediaMentionUtils';
 import MediaModelPicker from './MediaModelPicker';
+import { planPdfVisionBatches } from './pdfVisionBatching';
 import { isPdfFilePath, renderPdfPagesForVision } from './pdfVisionRender';
 import {
   getAttachmentAnalyticsParams,
@@ -2741,10 +2747,40 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         });
         return;
       }
-      if (pendingSteers.length >= COWORK_STEER_QUEUE_LIMIT) {
+      // 单轮装不下的 PDF 在排队这条路上同样要切批（2026-10-23）：整份入队会在投递时
+      // 撞上 30MB 单帧上限。顺带修掉一个更隐蔽的坏：这条路的附件此前不带页图
+      // （queuedAttachments 只对 inline: 附件带 dataUrl），协调器投递时只能按 path
+      // 重新读文件，而 .pdf 读出来是 application/pdf 字节 —— 被当图片送给模型。
+      const pdfBatchResult = planPdfVisionBatches(attachments);
+      if (!pdfBatchResult.ok) {
+        const { failure } = pdfBatchResult;
+        logCoworkSteer(
+          'warn',
+          `queued follow-up rejected because the pdf needs too many batches; `
+          + `file=${failure.fileName}; batches=${failure.batchCount}; limit=${failure.limit}.`,
+        );
+        showToast(
+          i18nService.t('coworkPdfBatchTooMany')
+            .replace('{name}', failure.fileName)
+            .replace('{count}', String(failure.batchCount))
+            .replace('{limit}', String(failure.limit)),
+        );
+        reportPromptControl('submit_blocked', {
+          blockedReason: 'pdf_too_many_batches',
+          submitMethod: effectiveSubmitMethod,
+          ...getPromptTextAnalyticsParams(followUpText),
+        });
+        return;
+      }
+      const pdfBatchPlan = pdfBatchResult.plan;
+      const pdfFollowUpBatches = pdfBatchPlan.followUpBatches;
+      // 容量按「本条 + 它的后续批次」一起算：addPendingSteer 队列满时是静默 return 的，
+      // 只看本条会把后续批次丢在半路。
+      if (pendingSteers.length + 1 + pdfFollowUpBatches.length > COWORK_STEER_QUEUE_LIMIT) {
         logCoworkSteer(
           'warn',
           `queued follow-up rejected because queue is full for session ${sessionId}; `
+          + `queued=${pendingSteers.length}; batches=${pdfFollowUpBatches.length}; `
           + `limit=${COWORK_STEER_QUEUE_LIMIT}.`,
         );
         reportPromptControl('submit_blocked', {
@@ -2756,24 +2792,30 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         showToast(i18nService.t('coworkSteerQueueFull'));
         return;
       }
+      // 首批随这一条排队项发出，其余批次排在它后面。提示文案必须写进正文：这一轮的
+      // 附件卡片上只显示本批页数（见 planPdfVisionBatches），不说明白模型会以为这就是全文。
+      const queuedBatchNotice = pdfFollowUpBatches.length > 0
+        ? i18nService.t('coworkPdfBatchNotice')
+          .replace('{name}', pdfFollowUpBatches[0].fileName)
+          .replace('{pages}', String(pdfBatchPlan.splitPageCount))
+          .replace('{batches}', String(pdfBatchPlan.maxBatchesInFile))
+          .replace('{to}', String(pdfFollowUpBatches[0].pageFrom - 1))
+        : '';
+      const queuedFollowUpText = queuedBatchNotice
+        ? `${followUpText}\n\n${queuedBatchNotice}`
+        : followUpText;
       const queuedPayload = await preparePromptPayload({
-        basePrompt: followUpText,
-        attachments,
+        basePrompt: queuedFollowUpText,
+        attachments: pdfBatchPlan.primaryAttachments,
         selectedTextSnippets,
         submitMethod: effectiveSubmitMethod,
       });
       if (!queuedPayload) {
         return;
       }
-      const queuedAttachments = attachments.map((attachment) => ({
-        path: attachment.path,
-        name: attachment.name,
-        isImage: attachment.isImage,
-        isDirectory: attachment.isDirectory,
-        ...(attachment.path.startsWith('inline:') && attachment.dataUrl
-          ? { dataUrl: attachment.dataUrl }
-          : {}),
-      }));
+      // 页图必须连同队列项一起带走（toPdfBatchSteerAttachments）：投递时只有 path
+      // 可读，而读 .pdf 拿到的是 application/pdf 字节 —— 当图片送给模型必坏。
+      const queuedAttachments = toPdfBatchSteerAttachments(pdfBatchPlan.primaryAttachments) ?? [];
       const queuedCapabilities = buildCoworkCapabilitySelection(
         activeSkillIds,
         activeKitIds,
@@ -2804,13 +2846,16 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         `queued follow-up input for active session ${sessionId}; `
         + `id=${queuedSteerId}; chars=${followUpText.length}; `
         + `attachments=${attachments.length}; `
-        + `queuedAttachmentDataUrls=${queuedAttachments.filter(attachment => Boolean(attachment.dataUrl)).length}; `
+        + `queuedAttachmentImages=${queuedAttachments.reduce(
+          (sum, attachment) => sum + (attachment.dataUrls?.length ?? (attachment.dataUrl ? 1 : 0)),
+          0,
+        )}; `
         + `mediaReferences=${queuedPayload.mediaReferences?.length ?? 0}.`,
       );
       dispatch(addPendingSteer({
         id: queuedSteerId,
         sessionId,
-        text: followUpText,
+        text: queuedFollowUpText,
         attachments: queuedAttachments.length > 0 ? queuedAttachments : undefined,
         selectedTextSnippets: queuedPayload.selectedTextSnippets,
         browserAnnotations: normalizeBrowserAnnotationBatches(browserAnnotationBatches),
@@ -2840,6 +2885,54 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         createdAt: now,
         updatedAt: now,
       }));
+      // 后续批次接在同一条队列项后面（2026-10-23）。协调器按 FIFO 投递，所以第 2 批
+      // 会在这一条跑完之后自动发出（services/coworkQueuedFollowUpCoordinator.ts）。
+      // 这里不带 selectedSkillIds / kitIds —— 投递成功时协调器会按它们重置用户界面上
+      // 选着的技能/知识包，自动批次不该动用户的选择（同 buildPdfBatchFollowUpSteer）。
+      if (pdfFollowUpBatches.length > 0 && isPlanMode) {
+        // 与主链路同一口径：Plan 模式不自动续发（后续批次会撞上「等用户确认计划」），
+        // 明确告诉用户本轮只读到哪一页，别让他以为整份都读了。
+        showToast(
+          i18nService.t('coworkPdfBatchPlanMode')
+            .replace('{name}', pdfFollowUpBatches[0].fileName)
+            .replace('{pages}', String(pdfBatchPlan.splitPageCount))
+            .replace('{to}', String(pdfFollowUpBatches[0].pageFrom - 1)),
+        );
+      } else if (pdfFollowUpBatches.length > 0) {
+        showToast(
+          i18nService.t('coworkPdfSplitQueued')
+            .replace('{name}', pdfFollowUpBatches[0].fileName)
+            .replace('{pages}', String(pdfBatchPlan.splitPageCount))
+            .replace('{batches}', String(pdfBatchPlan.maxBatchesInFile))
+            .replace('{rest}', String(pdfFollowUpBatches.length)),
+        );
+        pdfFollowUpBatches.forEach((batch, index) => {
+          dispatch(addPendingSteer(buildPdfBatchFollowUpSteer({
+            batch,
+            sessionId,
+            steerId: `pdf-batch-${now}-${index}-${Math.random().toString(36).slice(2, 8)}`,
+            skillPrompt: queuedSkillPrompt,
+            activeSkillIds: queuedCapabilities.directSkillIds.length > 0
+              ? queuedCapabilities.directSkillIds
+              : undefined,
+            runtimeSkillIds: queuedRuntimeSkillFilter,
+            allowAutomaticSkillRouting: shouldAllowAutomaticSkillRouting(
+              props.contextAgentId ?? currentAgentId,
+              queuedCapabilities.runtimeSkillIds,
+              activeKitIds,
+              isPlanMode,
+            ),
+            modelSupportsImage,
+            createdAt: now,
+          })));
+        });
+        logCoworkSteer(
+          'debug',
+          `queued ${pdfFollowUpBatches.length} pdf batch follow-up(s) behind the queued input; `
+          + `session=${sessionId}; pages=${pdfBatchPlan.splitPageCount}; `
+          + `file=${pdfFollowUpBatches[0].fileName}.`,
+        );
+      }
       setValue('');
       dispatch(setDraftPrompt({ sessionId: draftKey, draft: '' }));
       dispatch(clearDraftAttachments(draftKey));
@@ -3072,9 +3165,51 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         ...placement,
         offset: Math.min(trimmedValue.length, Math.max(0, placement.offset - leadingWhitespaceLength)),
       }));
+    // PDF 分批（2026-10-23）：多页 PDF 在这里拆成若干批，第 1 批随本轮发出，其余批次
+    // 在提交成功后入队、每轮结束后自动续发（见 services/coworkPdfBatchQueue.ts）。
+    // 拆批失败（批数超队伍容量）明确拒绝并提示，绝不静默只发前几页。
+    const pdfBatchResult = planPdfVisionBatches(attachments);
+    if (!pdfBatchResult.ok) {
+      const { failure } = pdfBatchResult;
+      showToast(
+        i18nService.t('coworkPdfBatchTooMany')
+          .replace('{name}', failure.fileName)
+          .replace('{count}', String(failure.batchCount))
+          .replace('{limit}', String(failure.limit)),
+      );
+      reportPromptControl('submit_blocked', {
+        blockedReason: 'pdf_too_many_batches',
+        submitMethod: effectiveSubmitMethod,
+        ...getPromptTextAnalyticsParams(trimmedValue),
+      });
+      return;
+    }
+    const pdfBatchPlan = pdfBatchResult.plan;
+    // Plan 模式下不续发（后续批次会撞上「等用户确认计划」那一步），所以也不写
+    // 「后续会自动送到」那句 —— 只提示用户本轮读了多少页。
+    const pdfBatchFollowUpEnabled = !effectivePlanMode;
+    if (!pdfBatchFollowUpEnabled && pdfBatchPlan.followUpBatches.length > 0) {
+      showToast(
+        i18nService.t('coworkPdfBatchPlanMode')
+          .replace('{name}', pdfBatchPlan.followUpBatches[0].fileName)
+          .replace('{pages}', String(pdfBatchPlan.splitPageCount))
+          .replace('{to}', String(pdfBatchPlan.followUpBatches[0].pageFrom - 1)),
+      );
+    }
+    // 首批的说明写进本轮 prompt：不告诉模型「后面还有批次」，它会拿前 10 页当全文下结论。
+    const pdfBatchNotice = pdfBatchFollowUpEnabled && pdfBatchPlan.followUpBatches.length > 0
+      ? i18nService.t('coworkPdfBatchNotice')
+        .replace('{name}', pdfBatchPlan.followUpBatches[0].fileName)
+        .replace('{pages}', String(pdfBatchPlan.splitPageCount))
+        .replace('{batches}', String(pdfBatchPlan.maxBatchesInFile))
+        .replace('{to}', String(pdfBatchPlan.followUpBatches[0].pageFrom - 1))
+      : '';
+    const submitBasePrompt = pdfBatchNotice
+      ? `${goalCommandPrompt}\n\n${pdfBatchNotice}`
+      : goalCommandPrompt;
     const promptPayload = await preparePromptPayload({
-      basePrompt: goalCommandPrompt,
-      attachments,
+      basePrompt: submitBasePrompt,
+      attachments: pdfBatchPlan.primaryAttachments,
       selectedTextSnippets,
       submitMethod: effectiveSubmitMethod,
     });
@@ -3198,6 +3333,112 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         console.debug(`[CoworkGoal] applying optimistic goal after submit for session ${sessionId}.`);
         dispatch(updateSessionGoal({ sessionId, goal: optimisticGoal }));
       }
+    }
+
+    // 后续批次的排队（2026-10-23）。投递不需要新机制：既有的 queued follow-up 协调器
+    // 会在每轮 completed 之后自动从队首取一条发出去（services/coworkQueuedFollowUpCoordinator.ts，
+    // 触发点见 services/cowork.ts 的 onStreamComplete 与 status→completed）。
+    // 入队必须在提交成功之后 —— 首批被拒（模型门、网关拒绝）时排队续发会跑在错误的上下文里。
+    if (pdfBatchFollowUpEnabled && pdfBatchPlan.followUpBatches.length > 0) {
+      const followUpBatches = pdfBatchPlan.followUpBatches;
+      showToast(
+        i18nService.t('coworkPdfSplitQueued')
+          .replace('{name}', followUpBatches[0].fileName)
+          .replace('{pages}', String(pdfBatchPlan.splitPageCount))
+          .replace('{batches}', String(pdfBatchPlan.maxBatchesInFile))
+          .replace('{rest}', String(followUpBatches.length)),
+      );
+      // 技能上下文与「排队跟进」那条路同源：这一批和首批看到同一套能力。
+      // 不带 selectedSkillIds / kitIds —— 协调器投递成功后会按它们重置用户选择的技能，
+      // 自动批次不该动用户界面上选着的东西（见 buildPdfBatchFollowUpSteer 的注释）。
+      const batchSkillContext = (() => {
+        const capabilitySelection = buildCoworkCapabilitySelection(
+          activeSkillIds,
+          activeKitIds,
+          skills,
+          installedKits,
+          marketplaceKits,
+        );
+        const kitSkillIds = activeKitIds.flatMap(kitId => getInstalledKitSkillIds(installedKits[kitId]));
+        const batchSkillIds = [...new Set([...activeSkillIds, ...kitSkillIds])];
+        const batchSkills = batchSkillIds
+          .map(skillKey => skills.find(skill => skill.skillKey === skillKey))
+          .filter((skill): skill is Skill => skill !== undefined);
+        return {
+          skillPrompt: [
+            buildSelectedKitContextPrompt(activeKitIds, marketplaceKits, installedKits),
+            buildSelectedSkillRoutingPrompt(batchSkills),
+          ].filter(Boolean).join('\n\n') || undefined,
+          activeSkillIds: capabilitySelection.directSkillIds.length > 0
+            ? capabilitySelection.directSkillIds
+            : undefined,
+          runtimeSkillIds: resolveCoworkRuntimeSkillFilter(
+            props.contextAgentId ?? currentAgentId,
+            capabilitySelection.runtimeSkillIds,
+            isPlanMode,
+          ),
+          allowAutomaticSkillRouting: shouldAllowAutomaticSkillRouting(
+            props.contextAgentId ?? currentAgentId,
+            capabilitySelection.runtimeSkillIds,
+            activeKitIds,
+            isPlanMode,
+          ),
+        };
+      })();
+      void (async () => {
+        // 会话 id 必须先稳定：home 页首条消息提交后 currentSession 会从 temp-* 换成
+        // 正式会话，而队列按 sessionId 键控 —— 用 temp id 入队会永远等不到投递。
+        const targetSessionId = await resolvePdfBatchSessionId({
+          getState: store.getState,
+          subscribe: store.subscribe,
+          knownSessionId: sessionId ?? sessionBeforeSubmit?.id ?? null,
+        });
+        if (!targetSessionId) {
+          logCoworkSteer(
+            'warn',
+            `pdf batch follow-ups could not be queued because no stable session id appeared; `
+            + `batches=${followUpBatches.length}.`,
+          );
+          showToast(i18nService.t('coworkPdfBatchQueueFailed'));
+          return;
+        }
+        const queuedCount = store.getState().cowork.pendingSteers[targetSessionId]?.length ?? 0;
+        if (queuedCount + followUpBatches.length > COWORK_STEER_QUEUE_LIMIT) {
+          // addPendingSteer 队列满时是静默 return 的，所以容量必须自己先算 ——
+          // 否则用户以为还有后续批次，实际被丢掉一半。
+          logCoworkSteer(
+            'warn',
+            `pdf batch follow-ups exceed the steer queue; session=${targetSessionId}; `
+            + `queued=${queuedCount}; batches=${followUpBatches.length}; `
+            + `limit=${COWORK_STEER_QUEUE_LIMIT}.`,
+          );
+          showToast(
+            i18nService.t('coworkPdfBatchQueueFull')
+              .replace('{count}', String(queuedCount))
+              .replace('{batches}', String(followUpBatches.length)),
+          );
+          return;
+        }
+        const queuedAt = Date.now();
+        followUpBatches.forEach((batch, index) => {
+          dispatch(addPendingSteer(buildPdfBatchFollowUpSteer({
+            batch,
+            sessionId: targetSessionId,
+            steerId: `pdf-batch-${queuedAt}-${index}-${Math.random().toString(36).slice(2, 8)}`,
+            skillPrompt: batchSkillContext.skillPrompt,
+            activeSkillIds: batchSkillContext.activeSkillIds,
+            runtimeSkillIds: batchSkillContext.runtimeSkillIds,
+            allowAutomaticSkillRouting: batchSkillContext.allowAutomaticSkillRouting,
+            modelSupportsImage,
+            createdAt: queuedAt,
+          })));
+        });
+        logCoworkSteer(
+          'debug',
+          `queued ${followUpBatches.length} pdf batch follow-up(s); session=${targetSessionId}; `
+          + `pages=${pdfBatchPlan.splitPageCount}; file=${followUpBatches[0].fileName}.`,
+        );
+      })();
     }
     const promptLineCount = trimmedValue.length > 0 ? trimmedValue.split('\n').length : 0;
     reportPromptSubmit({
