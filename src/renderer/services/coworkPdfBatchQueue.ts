@@ -91,8 +91,18 @@ export const toPdfBatchSteerAttachments = (
 /**
  * 后续批次的提示文案。
  *
- * 必须点明三件事，否则模型会拿第 2 批当全文重新分析一遍、或者只在最后一批才干活：
- * 它是同一个 PDF 的续批、本批覆盖哪些页、以及最后一批到齐才给整体结论。
+ * **分批只是传输手段，不是产出节奏**（2026-10-23 用户口径：他分批发是因为单帧装不下，
+ * 但「结果不能分批次」，要的是**一份完整结果**，不是每批一份半成品）。所以中间各批
+ * 一律「只读不答」—— 明确禁止输出总结 / 分析 / 结论（含暂定结论），只回一行
+ * 「已读第 x-y 页」；整体结论只在**最后一批**要，且要求一次给全、不逐批复述。
+ *
+ * 两个「为什么不」记在这里：
+ * 1. **不要求「本轮完全不要输出」**：模型零文本会被引擎当成空响应
+ *    （`empty_response` 属 switch-now 类，会直接换模型 —— 下一批就换了个模型接着读，
+ *    那是灾难）。留一行回执既让用户看得见进度，也不碰这条线。
+ * 2. **回执文案不含「先… / 让我… / 接下来…」这类将来时承诺词**：历史里一旦有过工具调用
+ *    （`hasTurnToolWork` 含 `lastHistoryHadToolWork`），这种收尾会被 coworkTurnRecovery
+ *    的承诺句判据抓走、白重试一轮（判据见 looksLikeDeferredExecutionPromise）。
  */
 export const buildPdfBatchFollowUpText = (batch: PdfVisionFollowUpBatch): string => {
   const isLast = batch.batchIndex >= batch.batchTotal;

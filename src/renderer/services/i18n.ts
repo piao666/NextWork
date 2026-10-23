@@ -2139,9 +2139,9 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkAttachmentPageCount: '{count} 页',
     // PDF 分批发送（2026-10-23）：首批随本轮发出，其余批次排队，每轮结束后自动继续。
     // 文案同时喂给模型（前三条）和用户（后三条），所以都写清页范围与批号。
-    coworkPdfBatchNotice: '（本文件「{name}」共 {pages} 页，分为 {batches} 批发送：本轮是第 1 批，含第 1-{to} 页。请先只依据本批内容作答，不要现在就下整体结论，后续批次会自动送到。）',
-    coworkPdfBatchFollowUp: '（这是「{name}」的第 {index}/{total} 批续页，含第 {from}-{to} 页。请只看本批页图，继续并补充前面的分析，不要重复已经确认过的内容。）',
-    coworkPdfBatchFollowUpLast: '（这是「{name}」的最后一批，第 {index}/{total} 批，含第 {from}-{to} 页。看完本批后请给出整份文件的完整结论。）',
+    coworkPdfBatchNotice: '（本文件「{name}」共 {pages} 页，分 {batches} 批送入，本轮是第 1 批，含第 1-{to} 页。这一批只用于读入：本轮不要输出任何总结、分析或结论（暂定结论也不要），只回一行「已读第 1-{to} 页」即可，不要写别的话。后续批次会自动送到，全部到齐后再一次性给出完整结果。）',
+    coworkPdfBatchFollowUp: '（这是「{name}」的第 {index}/{total} 批，含第 {from}-{to} 页。同样只读不答：不要输出任何分析或结论，只回一行「已读第 {from}-{to} 页」即可。后续批次会自动送到。）',
+    coworkPdfBatchFollowUpLast: '（这是「{name}」的最后一批，第 {index}/{total} 批，含第 {from}-{to} 页。全部页已读入，现在请把整份文件合起来，一次性给出完整结论 —— 不要逐批复述，也不要分成几段结论。）',
     coworkPdfSplitQueued: 'PDF「{name}」共 {pages} 页，已分 {batches} 批：本轮先发第 1 批，后续 {rest} 批会自动继续。',
     coworkPdfBatchQueueFull: '排队消息已有 {count} 条，放不下这份 PDF 的 {batches} 个批次。请先清空排队消息，或拆分文件后再发送。',
     coworkPdfBatchQueueFailed: 'PDF 的后续批次没能排队，请在本轮结束后手动发送剩余页。',
@@ -6534,9 +6534,9 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // Batched PDF sending (2026-10-23): the first batch rides the current turn, the rest
     // are queued and continue automatically after each turn. The first three strings go
     // to the model, the last three to the user, so all of them name pages and batch index.
-    coworkPdfBatchNotice: '(This file “{name}” has {pages} pages and is sent in {batches} batches: this turn carries batch 1, pages 1-{to}. Answer from this batch only for now — do not give an overall conclusion yet; the remaining batches arrive automatically.)',
-    coworkPdfBatchFollowUp: '(This is batch {index}/{total} of “{name}”, pages {from}-{to}. Read only these page images, continue and extend the earlier analysis, and do not repeat what is already established.)',
-    coworkPdfBatchFollowUpLast: '(This is the final batch of “{name}”, batch {index}/{total}, pages {from}-{to}. After reading it, give the complete conclusion for the whole file.)',
+    coworkPdfBatchNotice: '(This file “{name}” has {pages} pages and is sent in {batches} batches; this turn carries batch 1, pages 1-{to}. This batch is for reading in only: do not output any summary, analysis or conclusion this turn — not even a provisional one. Reply with the single line “read pages 1-{to}” and nothing else. The remaining batches arrive automatically; give the complete result in one go once they are all in.)',
+    coworkPdfBatchFollowUp: '(This is batch {index}/{total} of “{name}”, pages {from}-{to}. Read only again: no analysis or conclusion, just the single line “read pages {from}-{to}”. The remaining batches arrive automatically.)',
+    coworkPdfBatchFollowUpLast: '(This is the final batch of “{name}”, batch {index}/{total}, pages {from}-{to}. All pages are now read in: put the whole file together and give the complete conclusion in one go — do not recap batch by batch, and do not split it into several conclusions.)',
     coworkPdfSplitQueued: 'PDF “{name}” has {pages} pages and was split into {batches} batches: this turn sends batch 1, the remaining {rest} continue automatically.',
     coworkPdfBatchQueueFull: 'There are already {count} queued messages, which cannot hold this PDF’s {batches} batches. Clear the queue or split the file before sending.',
     coworkPdfBatchQueueFailed: 'The remaining PDF batches could not be queued. Send the leftover pages manually after this turn finishes.',
