@@ -1076,6 +1076,52 @@ const v20260801StrongPatchValidators = {
       ],
     },
   ],
+  'openclaw-skill-history-scan-cron.patch': [
+    {
+      file: 'src/config/zod-schema.root-shape.ts',
+      snippets: ['historyScanIntervalDays: z.number().int().min(0).max(30).optional()'],
+    },
+    {
+      file: 'src/cron/types.ts',
+      snippets: ['kind is "heartbeat" | "skillCollectionReview" | "skillHistoryScan"'],
+    },
+    {
+      file: 'src/cron/skill-history-scan-monitor.ts',
+      snippets: [
+        'export const SKILL_HISTORY_SCAN_DECLARATION_PREFIX = "skill-history-scan:"',
+        'export function resolveSkillHistoryScanMonitorSpecs(',
+        'payload: { kind: "skillHistoryScan" }',
+      ],
+    },
+    {
+      file: 'src/cron/system-owned-declaration.ts',
+      snippets: ['SKILL_HISTORY_SCAN_DECLARATION_PREFIX'],
+    },
+    {
+      file: 'src/skills/workshop/history-scan-cron.ts',
+      snippets: ['export async function runSkillHistoryScanForAgent('],
+    },
+    {
+      file: 'src/skills/workshop/config.ts',
+      snippets: ['historyScanIntervalDays: 0'],
+    },
+    {
+      file: 'src/cron/service/timer-execution.ts',
+      snippets: ['summary: "skill history scan runner unavailable"'],
+    },
+    {
+      file: 'src/gateway/server-cron.ts',
+      snippets: ['runSkillHistoryScan: ({ agentId, abortSignal }) =>'],
+    },
+    {
+      file: 'src/gateway/config-reload-plan.ts',
+      snippets: ['prefix: "skills.workshop.autonomous"'],
+    },
+    {
+      file: 'packages/gateway-protocol/src/schema/cron.ts',
+      snippets: ['closedObject({ kind: Type.Literal("skillHistoryScan") })'],
+    },
+  ],
   'openclaw-skip-disabled-web-search-discovery.patch': [
     {
       file: 'src/secrets/runtime-web-tools.ts',

@@ -72,7 +72,8 @@ export type CronFormState = {
     | "command"
     | "script"
     | "heartbeat"
-    | "skillCollectionReview";
+    | "skillCollectionReview"
+    | "skillHistoryScan";
   payloadLocked: boolean;
   payloadText: string;
   payloadModel: string;

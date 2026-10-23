@@ -373,6 +373,14 @@ different visible skill set per agent.
 See [Self-learning](/tools/self-learning) for eligibility, privacy, cost,
 proposal-only permissions, and troubleshooting.
 
+<ParamField path="skills.workshop.autonomous.historyScanIntervalDays" type="number" default="0">
+  Days between automatic Skill Workshop history scans, which mine past
+  conversations for new skill ideas. `0` disables the scheduled scan; `1`-`30`
+  sets the interval. Scans only ever produce pending proposals, so they do not
+  depend on `autonomous.mode`, and changing the value converges the
+  system-owned `skillHistoryScan` job without a Gateway restart.
+</ParamField>
+
 <ParamField path="skills.workshop.approvalPolicy" type='"pending" | "auto"' default='"auto"'>
   `auto` allows agent-initiated apply, reject, or quarantine without an
   additional approval prompt. `pending` requires operator approval.

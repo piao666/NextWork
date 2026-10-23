@@ -58,22 +58,25 @@ describe("cron protocol schema", () => {
     );
   });
 
-  it("keeps system-owned payloads out of client create and patch schemas", () => {
-    const payload = { kind: "skillCollectionReview" };
-    expect(
-      Value.Check(CronAddParamsSchema, {
-        name: "skill review",
-        schedule: { kind: "every", everyMs: 604_800_000 },
-        sessionTarget: "main",
-        wakeMode: "next-heartbeat",
-        payload,
-      }),
-    ).toBe(false);
-    expect(
-      Value.Check(CronUpdateParamsSchema, {
-        id: "job-1",
-        patch: { payload },
-      }),
-    ).toBe(false);
-  });
+  it.each(["skillCollectionReview", "skillHistoryScan"])(
+    "keeps the system-owned %s payload out of client create and patch schemas",
+    (kind) => {
+      const payload = { kind };
+      expect(
+        Value.Check(CronAddParamsSchema, {
+          name: "skill review",
+          schedule: { kind: "every", everyMs: 604_800_000 },
+          sessionTarget: "main",
+          wakeMode: "next-heartbeat",
+          payload,
+        }),
+      ).toBe(false);
+      expect(
+        Value.Check(CronUpdateParamsSchema, {
+          id: "job-1",
+          patch: { payload },
+        }),
+      ).toBe(false);
+    },
+  );
 });

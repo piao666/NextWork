@@ -12,6 +12,38 @@ describe("config schema regressions", () => {
     }
   });
 
+  it.each([0, 1, 3, 7, 30])(
+    "accepts the skill history scan interval %i",
+    (historyScanIntervalDays) => {
+      const result = validateConfigObject({
+        skills: { workshop: { autonomous: { historyScanIntervalDays } } },
+      });
+
+      expect(result.ok).toBe(true);
+      if (result.ok) {
+        expect(result.config.skills?.workshop?.autonomous?.historyScanIntervalDays).toBe(
+          historyScanIntervalDays,
+        );
+      }
+    },
+  );
+
+  it.each([-1, 1.5, 31, "3", null])(
+    "rejects the invalid skill history scan interval %s",
+    (historyScanIntervalDays) => {
+      const result = validateConfigObject({
+        skills: { workshop: { autonomous: { historyScanIntervalDays } } },
+      });
+
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.issues.map((issue) => issue.path)).toContain(
+          "skills.workshop.autonomous.historyScanIntervalDays",
+        );
+      }
+    },
+  );
+
   it.each([0, 3_000])(
     "accepts the documented global exec approval running notice delay %i",
     (approvalRunningNoticeMs) => {

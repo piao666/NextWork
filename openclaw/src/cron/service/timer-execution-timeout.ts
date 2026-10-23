@@ -147,7 +147,8 @@ export function runsDetachedFromMainSession(job: CronJob): boolean {
   return (
     job.sessionTarget !== "main" ||
     job.payload.kind === "script" ||
-    job.payload.kind === "skillCollectionReview"
+    job.payload.kind === "skillCollectionReview" ||
+    job.payload.kind === "skillHistoryScan"
   );
 }
 

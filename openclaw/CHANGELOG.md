@@ -162,6 +162,7 @@
 - **Control UI assistant actions:** keep assistant name and time first while placing hover actions beside them on the left instead of at the far edge. (#104884) Thanks @shakkernerd.
 - **Linux desktop companion:** connect to local or remote Gateways from a tray application with guided setup, private managed CLI prerequisites, systemd service control, LAN discovery, multiple Gateway windows, and desktop integration. (#106352, #106533, #109236, #108115, #111932)
 - **Android Accessibility Control:** let agents inspect and operate a paired Android screen through the third-party app build after Accessibility Control is explicitly enabled, with actions bound to observed controls and sensitive-control confirmation. (#112232, #112241, #112255)
+- **Scheduled skill idea scans:** set `skills.workshop.autonomous.historyScanIntervalDays` (1-30, `0` disables) to mine past conversations for new skill ideas on a schedule, converging a system-owned `skillHistoryScan` job that leaves every result pending and applies interval changes without a Gateway restart.
 
 ### Fixes
 

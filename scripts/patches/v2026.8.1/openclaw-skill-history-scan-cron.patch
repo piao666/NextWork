@@ -1,0 +1,1263 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 994417730..4829d08b9 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -162,6 +162,7 @@
+ - **Control UI assistant actions:** keep assistant name and time first while placing hover actions beside them on the left instead of at the far edge. (#104884) Thanks @shakkernerd.
+ - **Linux desktop companion:** connect to local or remote Gateways from a tray application with guided setup, private managed CLI prerequisites, systemd service control, LAN discovery, multiple Gateway windows, and desktop integration. (#106352, #106533, #109236, #108115, #111932)
+ - **Android Accessibility Control:** let agents inspect and operate a paired Android screen through the third-party app build after Accessibility Control is explicitly enabled, with actions bound to observed controls and sensitive-control confirmation. (#112232, #112241, #112255)
++- **Scheduled skill idea scans:** set `skills.workshop.autonomous.historyScanIntervalDays` (1-30, `0` disables) to mine past conversations for new skill ideas on a schedule, converging a system-owned `skillHistoryScan` job that leaves every result pending and applies interval changes without a Gateway restart.
+ 
+ ### Fixes
+ 
+diff --git a/docs/automation/cron-jobs.md b/docs/automation/cron-jobs.md
+index 1fa095b69..08b2292c0 100644
+--- a/docs/automation/cron-jobs.md
++++ b/docs/automation/cron-jobs.md
+@@ -231,9 +231,13 @@ Every job carries exactly one payload kind, chosen by flag:
+ | Command       | `--command <shell>` or `--command-argv <json>` | A shell/process on the Gateway host, no model call         |
+ | Script        | `--script <file\|->`                           | A headless code-mode script using the owning agent's tools |
+ 
+-System-owned payload kinds are gateway-converged and cannot be created or edited through the CLI or API. The `heartbeat` kind creates one heartbeat monitor job per heartbeat-enabled agent (see [Heartbeat](/gateway/heartbeat)). The `skillCollectionReview` kind creates one Skill Workshop review job per writable workspace. Both appear in `openclaw cron list`; use `--all` to include disabled rows.
++System-owned payload kinds are gateway-converged and cannot be created or edited through the CLI or API. The `heartbeat` kind creates one heartbeat monitor job per heartbeat-enabled agent (see [Heartbeat](/gateway/heartbeat)). The `skillCollectionReview` kind creates one Skill Workshop review job per writable workspace, and the `skillHistoryScan` kind creates one autonomous history-scan job per writable workspace while an interval is configured. Both appear in `openclaw cron list`; use `--all` to include disabled rows.
+ 
+-Skill collection review runs every 7 days. It is enabled when `skills.workshop.autonomous.mode` is `auto`; `propose` and `off` keep the system-owned job disabled. The Gateway converges these jobs at startup and after config reload. Scheduled reviews require automations. When `cron.enabled` is `false` or `OPENCLAW_SKIP_CRON=1`, the Gateway logs a startup warning and does not run scheduled reviews. There is no separate weekly Gateway timer.
++Skill collection review runs every 7 days. It is enabled when `skills.workshop.autonomous.mode` is `auto`; `propose` and `off` keep the system-owned job disabled.
++
++The autonomous history scan runs every `skills.workshop.autonomous.historyScanIntervalDays` days (allowed range 1-30) and converges away entirely when that value is `0` or unset. It does not depend on `autonomous.mode`, because a scan only ever produces pending proposals. Changing the interval converges the job without a Gateway restart.
++
++The Gateway converges these jobs at startup and after config reload. Scheduled reviews require automations. When `cron.enabled` is `false` or `OPENCLAW_SKIP_CRON=1`, the Gateway logs a startup warning and does not run scheduled reviews. There is no separate weekly Gateway timer.
+ 
+ ### Agent-turn options
+ 
+diff --git a/docs/tools/self-learning.md b/docs/tools/self-learning.md
+index c2568bb90..55ecffc21 100644
+--- a/docs/tools/self-learning.md
++++ b/docs/tools/self-learning.md
+@@ -287,6 +287,7 @@ result pending regardless of autonomous mode.
+ | Setting                                    | Default  | Effect                                                                                                                   |
+ | ------------------------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------ |
+ | `skills.workshop.autonomous.mode`          | `"auto"` | Chooses capture behavior; `auto` also enables weekly collection review.                                                  |
++| `skills.workshop.autonomous.historyScanIntervalDays` | `0` | Days between automatic history scans that look for new skill ideas. `0` disables the scheduled scan; `1`-`30` sets the interval. |
+ | `skills.workshop.approvalPolicy`           | `"auto"` | Controls prompts for normal agent-initiated lifecycle calls. It never expands the isolated reviewer tool surface.        |
+ | `skills.workshop.maxPending`               | `50`     | Caps pending and quarantined proposals per workspace.                                                                    |
+ | `skills.workshop.maxSkillBytes`            | `40000`  | Caps proposal body size in bytes.                                                                                        |
+diff --git a/docs/tools/skills-config.md b/docs/tools/skills-config.md
+index e3f1a7355..a34876a99 100644
+--- a/docs/tools/skills-config.md
++++ b/docs/tools/skills-config.md
+@@ -373,6 +373,14 @@ different visible skill set per agent.
+ See [Self-learning](/tools/self-learning) for eligibility, privacy, cost,
+ proposal-only permissions, and troubleshooting.
+ 
++<ParamField path="skills.workshop.autonomous.historyScanIntervalDays" type="number" default="0">
++  Days between automatic Skill Workshop history scans, which mine past
++  conversations for new skill ideas. `0` disables the scheduled scan; `1`-`30`
++  sets the interval. Scans only ever produce pending proposals, so they do not
++  depend on `autonomous.mode`, and changing the value converges the
++  system-owned `skillHistoryScan` job without a Gateway restart.
++</ParamField>
++
+ <ParamField path="skills.workshop.approvalPolicy" type='"pending" | "auto"' default='"auto"'>
+   `auto` allows agent-initiated apply, reject, or quarantine without an
+   additional approval prompt. `pending` requires operator approval.
+diff --git a/packages/gateway-protocol/src/schema/cron.ts b/packages/gateway-protocol/src/schema/cron.ts
+index 8b2f7d772..812e434e9 100644
+--- a/packages/gateway-protocol/src/schema/cron.ts
++++ b/packages/gateway-protocol/src/schema/cron.ts
+@@ -326,6 +326,7 @@ const CronReportedPayloadSchema = Type.Union([
+   CronScriptPayloadSchema,
+   closedObject({ kind: Type.Literal("heartbeat") }),
+   closedObject({ kind: Type.Literal("skillCollectionReview") }),
++  closedObject({ kind: Type.Literal("skillHistoryScan") }),
+ ]);
+ 
+ /** Partial cron payload for job updates. */
+diff --git a/src/config/config.schema-regressions.test.ts b/src/config/config.schema-regressions.test.ts
+index e9bf978fb..10f73f5e8 100644
+--- a/src/config/config.schema-regressions.test.ts
++++ b/src/config/config.schema-regressions.test.ts
+@@ -12,6 +12,38 @@ describe("config schema regressions", () => {
+     }
+   });
+ 
++  it.each([0, 1, 3, 7, 30])(
++    "accepts the skill history scan interval %i",
++    (historyScanIntervalDays) => {
++      const result = validateConfigObject({
++        skills: { workshop: { autonomous: { historyScanIntervalDays } } },
++      });
++
++      expect(result.ok).toBe(true);
++      if (result.ok) {
++        expect(result.config.skills?.workshop?.autonomous?.historyScanIntervalDays).toBe(
++          historyScanIntervalDays,
++        );
++      }
++    },
++  );
++
++  it.each([-1, 1.5, 31, "3", null])(
++    "rejects the invalid skill history scan interval %s",
++    (historyScanIntervalDays) => {
++      const result = validateConfigObject({
++        skills: { workshop: { autonomous: { historyScanIntervalDays } } },
++      });
++
++      expect(result.ok).toBe(false);
++      if (!result.ok) {
++        expect(result.issues.map((issue) => issue.path)).toContain(
++          "skills.workshop.autonomous.historyScanIntervalDays",
++        );
++      }
++    },
++  );
++
+   it.each([0, 3_000])(
+     "accepts the documented global exec approval running notice delay %i",
+     (approvalRunningNoticeMs) => {
+diff --git a/src/config/schema.help.runtime.ts b/src/config/schema.help.runtime.ts
+index 04d880829..e9c52cbf4 100644
+--- a/src/config/schema.help.runtime.ts
++++ b/src/config/schema.help.runtime.ts
+@@ -496,6 +496,8 @@ export const RUNTIME_FIELD_HELP: Record<string, string> = {
+     "Enable filesystem watching for skill-definition changes so updates can be applied without full process restart. Keep enabled in development workflows and disable in immutable production images.",
+   "skills.workshop.autonomous.mode":
+     'Controls background learning: "off" keeps only the suggestion nudge, "propose" creates pending proposals, and "auto" applies captured proposals and runs daily scanner-gated cleanup that can rewrite or drop eligible writable skills. Default: "auto".',
++  "skills.workshop.autonomous.historyScanIntervalDays":
++    "Sets how many days pass between automatic skill-history scans that mine past conversations for new skill ideas. Use 0 to disable the scheduled scan, or 1-30 for an interval. Scans only ever produce pending proposals, and changing this value takes effect without an engine restart. Default: 0.",
+   "skills.workshop.allowSymlinkTargetWrites":
+     "Allows Skill Workshop apply to write through symlinked workspace skill paths whose real target is already trusted by skills.load.allowSymlinkTargets. Keep disabled unless operators intentionally want generated proposal applies to mutate those shared skill roots.",
+   approvals:
+diff --git a/src/config/schema.labels.ts b/src/config/schema.labels.ts
+index 85f4dc1a7..eb87049c6 100644
+--- a/src/config/schema.labels.ts
++++ b/src/config/schema.labels.ts
+@@ -463,6 +463,7 @@ export const FIELD_LABELS: Record<string, string> = {
+   "skills.load.allowSymlinkTargets": "Allowed Skill Symlink Targets",
+   "skills.load.watch": "Watch Skills",
+   "skills.workshop.autonomous.mode": "Skill Workshop Autonomous Mode",
++  "skills.workshop.autonomous.historyScanIntervalDays": "Skill History Scan Interval (Days)",
+   "skills.workshop.allowSymlinkTargetWrites": "Allow Skill Workshop Symlink Writes",
+   "agents.defaults.skills": "Skills",
+   "agents.defaults.subagents.delegationMode": "Sub-agent Delegation Mode",
+diff --git a/src/config/types.skills.ts b/src/config/types.skills.ts
+index 6c23b2d33..90c7d15b8 100644
+--- a/src/config/types.skills.ts
++++ b/src/config/types.skills.ts
+@@ -62,6 +62,11 @@ export type SkillsWorkshopConfig = {
+   autonomous?: {
+     /** Capture policy for durable conversation signals and substantial completed work. */
+     mode?: SkillsWorkshopAutonomousMode;
++    /**
++     * Days between automatic skill-history scans (0 disables; 1-30 accepted).
++     * Drives the system-owned `skillHistoryScan` cron job; independent of `mode`.
++     */
++    historyScanIntervalDays?: number;
+   };
+   /** Allow Skill Workshop apply to write through trusted skill symlink targets. */
+   allowSymlinkTargetWrites?: boolean;
+diff --git a/src/config/zod-schema.root-shape.ts b/src/config/zod-schema.root-shape.ts
+index 4133f18a2..24c2d45b9 100644
+--- a/src/config/zod-schema.root-shape.ts
++++ b/src/config/zod-schema.root-shape.ts
+@@ -473,6 +473,7 @@ export const OpenClawSchemaShape = {
+           autonomous: z
+             .strictObject({
+               mode: z.union([z.literal("off"), z.literal("propose"), z.literal("auto")]).optional(),
++              historyScanIntervalDays: z.number().int().min(0).max(30).optional(),
+             })
+             .optional(),
+           approvalPolicy: z.union([z.literal("pending"), z.literal("auto")]).optional(),
+diff --git a/src/cron/cron-protocol-schema.test.ts b/src/cron/cron-protocol-schema.test.ts
+index 95b6989f6..3807e72aa 100644
+--- a/src/cron/cron-protocol-schema.test.ts
++++ b/src/cron/cron-protocol-schema.test.ts
+@@ -58,22 +58,25 @@ describe("cron protocol schema", () => {
+     );
+   });
+ 
+-  it("keeps system-owned payloads out of client create and patch schemas", () => {
+-    const payload = { kind: "skillCollectionReview" };
+-    expect(
+-      Value.Check(CronAddParamsSchema, {
+-        name: "skill review",
+-        schedule: { kind: "every", everyMs: 604_800_000 },
+-        sessionTarget: "main",
+-        wakeMode: "next-heartbeat",
+-        payload,
+-      }),
+-    ).toBe(false);
+-    expect(
+-      Value.Check(CronUpdateParamsSchema, {
+-        id: "job-1",
+-        patch: { payload },
+-      }),
+-    ).toBe(false);
+-  });
++  it.each(["skillCollectionReview", "skillHistoryScan"])(
++    "keeps the system-owned %s payload out of client create and patch schemas",
++    (kind) => {
++      const payload = { kind };
++      expect(
++        Value.Check(CronAddParamsSchema, {
++          name: "skill review",
++          schedule: { kind: "every", everyMs: 604_800_000 },
++          sessionTarget: "main",
++          wakeMode: "next-heartbeat",
++          payload,
++        }),
++      ).toBe(false);
++      expect(
++        Value.Check(CronUpdateParamsSchema, {
++          id: "job-1",
++          patch: { payload },
++        }),
++      ).toBe(false);
++    },
++  );
+ });
+diff --git a/src/cron/normalize-payload.ts b/src/cron/normalize-payload.ts
+index 38e272bcd..9f7a45e63 100644
+--- a/src/cron/normalize-payload.ts
++++ b/src/cron/normalize-payload.ts
+@@ -79,6 +79,8 @@ export function normalizeCronPayload(payload: UnknownRecord): UnknownRecord {
+     next.kind = "script";
+   } else if (kindRaw === "skillcollectionreview") {
+     next.kind = "skillCollectionReview";
++  } else if (kindRaw === "skillhistoryscan") {
++    next.kind = "skillHistoryScan";
+   } else if (kindRaw) {
+     next.kind = kindRaw;
+   }
+diff --git a/src/cron/service/state.ts b/src/cron/service/state.ts
+index 0763e2bf3..b6a0ff784 100644
+--- a/src/cron/service/state.ts
++++ b/src/cron/service/state.ts
+@@ -191,6 +191,13 @@ export type CronServiceDeps = {
+     | { status: "ok" | "skipped"; summary: string }
+     | { status: "error"; summary: string; error: string }
+   >;
++  runSkillHistoryScan?: (params: {
++    agentId: string;
++    abortSignal?: AbortSignal;
++  }) => Promise<
++    | { status: "ok" | "skipped"; summary: string }
++    | { status: "error"; summary: string; error: string }
++  >;
+   /**
+    * WakeMode=now: max time to wait for runHeartbeatOnce to stop returning
+    * { status:"skipped", reason:"requests-in-flight" } before falling back to
+diff --git a/src/cron/service/timer-execution-timeout.ts b/src/cron/service/timer-execution-timeout.ts
+index f101c4b0e..91c3e484b 100644
+--- a/src/cron/service/timer-execution-timeout.ts
++++ b/src/cron/service/timer-execution-timeout.ts
+@@ -147,7 +147,8 @@ export function runsDetachedFromMainSession(job: CronJob): boolean {
+   return (
+     job.sessionTarget !== "main" ||
+     job.payload.kind === "script" ||
+-    job.payload.kind === "skillCollectionReview"
++    job.payload.kind === "skillCollectionReview" ||
++    job.payload.kind === "skillHistoryScan"
+   );
+ }
+ 
+diff --git a/src/cron/service/timer-execution.ts b/src/cron/service/timer-execution.ts
+index 4cea05e35..10a15198c 100644
+--- a/src/cron/service/timer-execution.ts
++++ b/src/cron/service/timer-execution.ts
+@@ -199,6 +199,18 @@ export async function executeJobCore(
+       : { status: "skipped" as const, summary: "skill collection review runner unavailable" };
+     return triggerEval ? { ...result, triggerEval } : result;
+   }
++  if (effectiveJob.payload.kind === "skillHistoryScan") {
++    const result = state.deps.runSkillHistoryScan
++      ? await state.deps.runSkillHistoryScan({
++          agentId: resolveCronJobEffectiveAgentId(
++            effectiveJob,
++            state.deps.resolveDefaultAgentId?.() ?? state.deps.defaultAgentId,
++          ),
++          ...(abortSignal ? { abortSignal } : {}),
++        })
++      : { status: "skipped" as const, summary: "skill history scan runner unavailable" };
++    return triggerEval ? { ...result, triggerEval } : result;
++  }
+ 
+   const heartbeatTask = isHeartbeatTaskCronJob(effectiveJob) ? effectiveJob : undefined;
+   if (effectiveJob.payload.kind === "heartbeat" || heartbeatTask) {
+diff --git a/src/cron/service/timer.test.ts b/src/cron/service/timer.test.ts
+index e01c03dd7..ee99791dc 100644
+--- a/src/cron/service/timer.test.ts
++++ b/src/cron/service/timer.test.ts
+@@ -314,7 +314,14 @@ describe("cron service timer seam coverage", () => {
+     });
+   });
+ 
+-  it.each(["command", "script", "systemEvent", "heartbeat", "skillCollectionReview"] as const)(
++  it.each([
++    "command",
++    "script",
++    "systemEvent",
++    "heartbeat",
++    "skillCollectionReview",
++    "skillHistoryScan",
++  ] as const)(
+     "does not run a %s payload when trigger evaluation resolves after cancellation",
+     async (kind) => {
+       const { storePath } = await makeStorePath();
+@@ -332,6 +339,9 @@ describe("cron service timer seam coverage", () => {
+       const runSkillCollectionReview = vi.fn(() =>
+         Promise.resolve({ status: "ok" as const, summary: "Review complete" }),
+       );
++      const runSkillHistoryScan = vi.fn(() =>
++        Promise.resolve({ status: "ok" as const, summary: "Scan complete" }),
++      );
+       const runIsolatedAgentJob = vi.fn(() => Promise.resolve({ status: "ok" as const }));
+       const state = createCronServiceState({
+         storePath,
+@@ -345,6 +355,7 @@ describe("cron service timer seam coverage", () => {
+         runCommandJob,
+         runScriptJob,
+         runSkillCollectionReview,
++        runSkillHistoryScan,
+         runIsolatedAgentJob,
+       });
+       const baseJob =
+@@ -352,7 +363,9 @@ describe("cron service timer seam coverage", () => {
+           ? createDueCommandJob({ now })
+           : kind === "script"
+             ? createDueScriptJob({ now })
+-            : kind === "heartbeat" || kind === "skillCollectionReview"
++            : kind === "heartbeat" ||
++                kind === "skillCollectionReview" ||
++                kind === "skillHistoryScan"
+               ? {
+                   ...createDueMainJob({ now, wakeMode: "next-heartbeat" }),
+                   payload: { kind },
+@@ -375,6 +388,7 @@ describe("cron service timer seam coverage", () => {
+       expect(runCommandJob).not.toHaveBeenCalled();
+       expect(runScriptJob).not.toHaveBeenCalled();
+       expect(runSkillCollectionReview).not.toHaveBeenCalled();
++      expect(runSkillHistoryScan).not.toHaveBeenCalled();
+       expect(runIsolatedAgentJob).not.toHaveBeenCalled();
+     },
+   );
+@@ -410,6 +424,62 @@ describe("cron service timer seam coverage", () => {
+     expect(runSkillCollectionReview).toHaveBeenCalledWith({ agentId: "ops" });
+   });
+ 
++  it("runs skill history scan payloads through the injected runner", async () => {
++    const { storePath } = await makeStorePath();
++    const now = Date.parse("2026-07-27T12:00:00.000Z");
++    const runSkillHistoryScan = vi.fn(async ({ agentId }: { agentId: string }) => ({
++      status: "ok" as const,
++      summary: `scanned ${agentId}`,
++    }));
++    const state = createCronServiceState({
++      storePath,
++      cronEnabled: true,
++      cronConfig: { triggers: { enabled: true } },
++      log: logger,
++      nowMs: () => now,
++      enqueueSystemEvent: vi.fn(),
++      requestHeartbeat: vi.fn(),
++      runSkillHistoryScan,
++      runIsolatedAgentJob: vi.fn(async () => ({ status: "ok" as const })),
++    });
++    const job: CronJob = {
++      ...createDueMainJob({ now, wakeMode: "next-heartbeat" }),
++      agentId: "ops",
++      payload: { kind: "skillHistoryScan" },
++    };
++
++    await expect(executeJobCore(state, job)).resolves.toMatchObject({
++      status: "ok",
++      summary: "scanned ops",
++    });
++    expect(runSkillHistoryScan).toHaveBeenCalledWith({ agentId: "ops" });
++  });
++
++  it("skips skill history scan payloads when the runner is unavailable", async () => {
++    const { storePath } = await makeStorePath();
++    const now = Date.parse("2026-07-27T12:00:00.000Z");
++    const state = createCronServiceState({
++      storePath,
++      cronEnabled: true,
++      cronConfig: { triggers: { enabled: true } },
++      log: logger,
++      nowMs: () => now,
++      enqueueSystemEvent: vi.fn(),
++      requestHeartbeat: vi.fn(),
++      runIsolatedAgentJob: vi.fn(async () => ({ status: "ok" as const })),
++    });
++    const job: CronJob = {
++      ...createDueMainJob({ now, wakeMode: "next-heartbeat" }),
++      agentId: "ops",
++      payload: { kind: "skillHistoryScan" },
++    };
++
++    await expect(executeJobCore(state, job)).resolves.toMatchObject({
++      status: "skipped",
++      summary: "skill history scan runner unavailable",
++    });
++  });
++
+   it("runs command cron jobs without isolated agent setup", async () => {
+     const { storePath } = await makeStorePath();
+     const now = Date.parse("2026-03-23T12:00:00.000Z");
+diff --git a/src/cron/skill-history-scan-monitor.test.ts b/src/cron/skill-history-scan-monitor.test.ts
+new file mode 100644
+index 000000000..b3b22eba3
+--- /dev/null
++++ b/src/cron/skill-history-scan-monitor.test.ts
+@@ -0,0 +1,85 @@
++import { describe, expect, it } from "vitest";
++import type { OpenClawConfig } from "../config/types.openclaw.js";
++import { resolveSkillHistoryScanMonitorSpecs } from "./skill-history-scan-monitor.js";
++
++const AGENTS = {
++  list: [
++    { id: "main", default: true, workspace: "/tmp/openclaw-shared" },
++    { id: "ops", workspace: "/tmp/openclaw-shared" },
++    { id: "solo", workspace: "/tmp/openclaw-solo" },
++  ],
++  defaults: {},
++};
++
++function configFor(historyScanIntervalDays: number | undefined, mode?: string) {
++  return {
++    agents: AGENTS,
++    skills: {
++      workshop: {
++        autonomous: {
++          ...(mode ? { mode } : {}),
++          ...(historyScanIntervalDays === undefined ? {} : { historyScanIntervalDays }),
++        },
++      },
++    },
++  } as OpenClawConfig;
++}
++
++describe("resolveSkillHistoryScanMonitorSpecs", () => {
++  it("creates one job per canonical workspace at the configured interval", () => {
++    const specs = resolveSkillHistoryScanMonitorSpecs(configFor(3), {
++      schedulerSeed: "test-seed",
++    });
++
++    expect(specs.map(({ agentId }) => agentId)).toEqual(["main", "solo"]);
++    expect(specs.map(({ input }) => input.declarationKey)).toEqual([
++      "skill-history-scan:main",
++      "skill-history-scan:solo",
++    ]);
++    expect(specs[0]?.input).toMatchObject({
++      name: "skill-history-scan-main",
++      displayName: "Skill history scan (main)",
++      enabled: true,
++      payload: { kind: "skillHistoryScan" },
++      schedule: {
++        kind: "every",
++        everyMs: 3 * 24 * 60 * 60_000,
++        anchorMs: expect.any(Number),
++      },
++      sessionTarget: "main",
++      wakeMode: "next-heartbeat",
++    });
++  });
++
++  it.each([1, 3, 7, 30])("converts an interval of %i days into everyMs", (days) => {
++    const [spec] = resolveSkillHistoryScanMonitorSpecs(configFor(days), {
++      schedulerSeed: "test-seed",
++    });
++    expect(spec?.input.schedule).toMatchObject({ everyMs: days * 24 * 60 * 60_000 });
++  });
++
++  it("converges no jobs while the interval is disabled or unset", () => {
++    expect(resolveSkillHistoryScanMonitorSpecs(configFor(0), { schedulerSeed: "test-seed" })).toEqual(
++      [],
++    );
++    expect(
++      resolveSkillHistoryScanMonitorSpecs(configFor(undefined), { schedulerSeed: "test-seed" }),
++    ).toEqual([]);
++  });
++
++  it("stays enabled regardless of the autonomous mode gate", () => {
++    // Scans only ever produce pending proposals, so "off" does not disable them.
++    const [spec] = resolveSkillHistoryScanMonitorSpecs(configFor(1, "off"), {
++      schedulerSeed: "test-seed",
++    });
++    expect(spec?.input.enabled).toBe(true);
++  });
++
++  it("derives a deterministic anchor from the scheduler seed", () => {
++    const first = resolveSkillHistoryScanMonitorSpecs(configFor(3), { schedulerSeed: "test-seed" });
++    const repeated = resolveSkillHistoryScanMonitorSpecs(configFor(3), {
++      schedulerSeed: "test-seed",
++    });
++    expect(repeated[0]?.input.schedule).toEqual(first[0]?.input.schedule);
++  });
++});
+\ No newline at end of file
+diff --git a/src/cron/skill-history-scan-monitor.ts b/src/cron/skill-history-scan-monitor.ts
+new file mode 100644
+index 000000000..43b66e391
+--- /dev/null
++++ b/src/cron/skill-history-scan-monitor.ts
+@@ -0,0 +1,82 @@
++/**
++ * Canonical projection from the skill workshop history-scan interval to
++ * system-owned cron jobs. Unlike the weekly collection review, this interval is
++ * user-configurable, so the schedule is re-derived from config on every converge.
++ */
++import { listAgentIds, resolveAgentWorkspaceDir } from "../agents/agent-scope.js";
++import { canonicalizePath } from "../agents/utils/paths.js";
++import type { OpenClawConfig } from "../config/types.openclaw.js";
++import { resolveHeartbeatSchedulerSeed } from "../infra/heartbeat-runner.js";
++import { resolveHeartbeatPhaseMs } from "../infra/heartbeat-schedule.js";
++import { resolveSkillWorkshopConfig } from "../skills/workshop/config.js";
++import type { CronJob, CronJobCreate } from "./types.js";
++
++export const SKILL_HISTORY_SCAN_DECLARATION_PREFIX = "skill-history-scan:";
++const MS_PER_DAY = 24 * 60 * 60_000;
++
++export function skillHistoryScanMonitorAgentId(job: CronJob): string | undefined {
++  const key = job.declarationKey;
++  if (
++    !key?.startsWith(SKILL_HISTORY_SCAN_DECLARATION_PREFIX) ||
++    job.payload.kind !== "skillHistoryScan"
++  ) {
++    return undefined;
++  }
++  return key.slice(SKILL_HISTORY_SCAN_DECLARATION_PREFIX.length) || undefined;
++}
++
++export function resolveSkillHistoryScanMonitorSpecs(
++  cfg: OpenClawConfig,
++  options: { schedulerSeed?: string } = {},
++): Array<{ agentId: string; input: CronJobCreate }> {
++  const intervalDays = resolveSkillWorkshopConfig(cfg).autonomous.historyScanIntervalDays;
++  // 0 means disabled. Emit no jobs at all rather than a disabled job with a
++  // zero interval: "every" schedules reject everyMs < 1, and dropping the spec
++  // lets the reconciler remove any previously converged row (interval turned off
++  // or config key removed) instead of leaving a stale one behind.
++  if (intervalDays < 1) {
++    return [];
++  }
++
++  const workspaceAgents = new Map<string, string[]>();
++  for (const agentId of listAgentIds(cfg)) {
++    const workspaceDir = canonicalizePath(resolveAgentWorkspaceDir(cfg, agentId));
++    const agentIds = workspaceAgents.get(workspaceDir) ?? [];
++    agentIds.push(agentId);
++    workspaceAgents.set(workspaceDir, agentIds);
++  }
++
++  const schedulerSeed = resolveHeartbeatSchedulerSeed(options.schedulerSeed);
++  const everyMs = intervalDays * MS_PER_DAY;
++  return [...workspaceAgents.values()].flatMap((agentIds) => {
++    const agentId = agentIds[0];
++    if (!agentId) {
++      return [];
++    }
++    return [
++      {
++        agentId,
++        input: {
++          declarationKey: `${SKILL_HISTORY_SCAN_DECLARATION_PREFIX}${agentId}`,
++          name: `skill-history-scan-${agentId}`,
++          displayName: `Skill history scan (${agentId})`,
++          agentId,
++          enabled: true,
++          schedule: {
++            kind: "every",
++            everyMs,
++            anchorMs: resolveHeartbeatPhaseMs({
++              schedulerSeed,
++              agentId,
++              intervalMs: everyMs,
++            }),
++          },
++          payload: { kind: "skillHistoryScan" },
++          // Main is the only valid target for a no-turn system-owned payload; the timer invokes the runner directly.
++          sessionTarget: "main",
++          wakeMode: "next-heartbeat",
++        },
++      },
++    ];
++  });
++}
+\ No newline at end of file
+diff --git a/src/cron/system-owned-declaration.ts b/src/cron/system-owned-declaration.ts
+index 698c16b86..8d297c7e1 100644
+--- a/src/cron/system-owned-declaration.ts
++++ b/src/cron/system-owned-declaration.ts
+@@ -1,10 +1,12 @@
+ import { HEARTBEAT_TASK_DECLARATION_PREFIX } from "./heartbeat-task.js";
+ import { SKILL_COLLECTION_REVIEW_DECLARATION_PREFIX } from "./skill-collection-review-monitor.js";
++import { SKILL_HISTORY_SCAN_DECLARATION_PREFIX } from "./skill-history-scan-monitor.js";
+ 
+ /** Declaration-key namespaces reserved for jobs the gateway converges itself. */
+ const SYSTEM_OWNED_DECLARATION_PREFIXES = [
+   HEARTBEAT_TASK_DECLARATION_PREFIX,
+   SKILL_COLLECTION_REVIEW_DECLARATION_PREFIX,
++  SKILL_HISTORY_SCAN_DECLARATION_PREFIX,
+ ];
+ 
+ export function systemOwnedDeclarationKeyNamespace(
+diff --git a/src/cron/types.ts b/src/cron/types.ts
+index 8644d1936..2b3d8f4e8 100644
+--- a/src/cron/types.ts
++++ b/src/cron/types.ts
+@@ -312,7 +312,11 @@ export type CronPayload =
+   | ({ kind: "heartbeat" } & CronPayloadToolAllow)
+   // System-owned skill collection review: execution invokes the workshop
+   // runner. Gateway-converged only; not accepted from client create/patch APIs.
+-  | ({ kind: "skillCollectionReview" } & CronPayloadToolAllow);
++  | ({ kind: "skillCollectionReview" } & CronPayloadToolAllow)
++  // System-owned skill history scan: execution invokes the workshop
++  // history-scan runner. Gateway-converged only; not accepted from client
++  // create/patch APIs.
++  | ({ kind: "skillHistoryScan" } & CronPayloadToolAllow);
+ 
+ /** Partial payload update shape used by cron patch/edit flows. */
+ export type CronPayloadPatch =
+@@ -323,12 +327,16 @@ export type CronPayloadPatch =
+   // Representable so the service can reject it with a typed boundary error;
+   // transports and tools never accept it.
+   | ({ kind: "heartbeat" } & CronPayloadToolAllowPatch)
+-  | ({ kind: "skillCollectionReview" } & CronPayloadToolAllowPatch);
++  | ({ kind: "skillCollectionReview" } & CronPayloadToolAllowPatch)
++  | ({ kind: "skillHistoryScan" } & CronPayloadToolAllowPatch);
+ 
+ export function isSystemOwnedCronPayloadKind(
+   kind: unknown,
+-): kind is "heartbeat" | "skillCollectionReview" {
+-  return typeof kind === "string" && (kind === "heartbeat" || kind === "skillCollectionReview");
++): kind is "heartbeat" | "skillCollectionReview" | "skillHistoryScan" {
++  return (
++    typeof kind === "string" &&
++    (kind === "heartbeat" || kind === "skillCollectionReview" || kind === "skillHistoryScan")
++  );
+ }
+ 
+ type CronPayloadToolAllow = {
+diff --git a/src/gateway/config-reload-plan.ts b/src/gateway/config-reload-plan.ts
+index eee26df46..ce86d9f23 100644
+--- a/src/gateway/config-reload-plan.ts
++++ b/src/gateway/config-reload-plan.ts
+@@ -136,7 +136,9 @@ const BASE_RELOAD_RULES: ReloadRule[] = [
+   { prefix: "agents.ownership", kind: "hot", actions: ["refresh-hooks-policy"] },
+   { prefix: "agent.heartbeat", kind: "hot", actions: ["restart-heartbeat"] },
+   {
+-    prefix: "skills.workshop.autonomous.mode",
++    // Covers `mode` and the history-scan interval; both converge the same
++    // system-owned job set, so one prefix keeps them on one hot path.
++    prefix: "skills.workshop.autonomous",
+     kind: "hot",
+     actions: ["reconcile-skill-review-jobs"],
+   },
+diff --git a/src/gateway/config-reload.test.ts b/src/gateway/config-reload.test.ts
+index 104d429cc..c7285aa00 100644
+--- a/src/gateway/config-reload.test.ts
++++ b/src/gateway/config-reload.test.ts
+@@ -461,8 +461,10 @@ describe("buildGatewayReloadPlan", () => {
+     });
+   });
+ 
+-  it("hot reloads Skill Workshop autonomous mode changes", () => {
+-    const path = "skills.workshop.autonomous.mode";
++  it.each([
++    "skills.workshop.autonomous.mode",
++    "skills.workshop.autonomous.historyScanIntervalDays",
++  ])("hot reloads Skill Workshop autonomous changes at %s", (path) => {
+     const plan = buildGatewayReloadPlan([path]);
+ 
+     expect(plan).toMatchObject({
+diff --git a/src/gateway/server-cron-skill-history-jobs.test.ts b/src/gateway/server-cron-skill-history-jobs.test.ts
+new file mode 100644
+index 000000000..98b60efbc
+--- /dev/null
++++ b/src/gateway/server-cron-skill-history-jobs.test.ts
+@@ -0,0 +1,100 @@
++import { describe, expect, it, vi } from "vitest";
++import type { OpenClawConfig } from "../config/types.openclaw.js";
++import type { CronJob } from "../cron/types.js";
++import { reconcileSkillHistoryScanJobs } from "./server-cron-skill-history-jobs.js";
++
++const logger = {
++  debug: vi.fn(),
++  info: vi.fn(),
++  warn: vi.fn(),
++  error: vi.fn(),
++};
++
++function monitorJob(agentId: string, id = `job-${agentId}`): CronJob {
++  return {
++    id,
++    declarationKey: `skill-history-scan:${agentId}`,
++    name: `skill-history-scan-${agentId}`,
++    displayName: `Skill history scan (${agentId})`,
++    enabled: true,
++    createdAtMs: 1,
++    updatedAtMs: 1,
++    agentId,
++    schedule: { kind: "every", everyMs: 3 * 24 * 60 * 60_000 },
++    sessionTarget: "main",
++    wakeMode: "next-heartbeat",
++    payload: { kind: "skillHistoryScan" },
++    state: {},
++  } as CronJob;
++}
++
++describe("reconcileSkillHistoryScanJobs", () => {
++  it("adds desired monitors and prunes stale monitors", async () => {
++    const add = vi.fn(
++      async (
++        input: { declarationKey?: string },
++        _options?: { enabledExplicit?: boolean; systemOwned?: boolean },
++      ) => ({ job: input }),
++    );
++    const remove = vi.fn(async () => ({ ok: true }));
++    const list = vi.fn(async () => [
++      monitorJob("main"),
++      monitorJob("stale"),
++      {
++        ...monitorJob("collider"),
++        id: "user-job",
++        payload: { kind: "systemEvent", text: "user job" },
++      } as CronJob,
++    ]);
++    const cfg = {
++      agents: {
++        list: [
++          { id: "main", default: true, workspace: "/tmp/openclaw-shared" },
++          { id: "ops", workspace: "/tmp/openclaw-shared" },
++        ],
++      },
++      skills: { workshop: { autonomous: { historyScanIntervalDays: 3 } } },
++    } as OpenClawConfig;
++
++    await reconcileSkillHistoryScanJobs({
++      cron: { add, list, remove } as never,
++      cfg,
++      logger,
++    });
++
++    expect(add).toHaveBeenCalledOnce();
++    expect(add.mock.calls[0]?.[0]).toMatchObject({
++      declarationKey: "skill-history-scan:main",
++      enabled: true,
++      payload: { kind: "skillHistoryScan" },
++      schedule: { kind: "every", everyMs: 3 * 24 * 60 * 60_000 },
++    });
++    expect(add.mock.calls[0]?.[1]).toMatchObject({
++      enabledExplicit: true,
++      systemOwned: true,
++    });
++    expect(remove).toHaveBeenCalledWith("job-stale", { systemOwned: true });
++    expect(remove).toHaveBeenCalledTimes(1);
++  });
++
++  it("prunes every monitor row once the interval is disabled", async () => {
++    const add = vi.fn(async () => ({ ok: true }));
++    const remove = vi.fn(async () => ({ ok: true }));
++    const list = vi.fn(async () => [monitorJob("main"), monitorJob("ops")]);
++    const cfg = {
++      agents: { list: [{ id: "main", workspace: "/tmp/openclaw-shared" }] },
++      skills: { workshop: { autonomous: { historyScanIntervalDays: 0 } } },
++    } as OpenClawConfig;
++
++    await reconcileSkillHistoryScanJobs({
++      cron: { add, list, remove } as never,
++      cfg,
++      logger,
++    });
++
++    expect(add).not.toHaveBeenCalled();
++    expect(remove).toHaveBeenCalledWith("job-main", { systemOwned: true });
++    expect(remove).toHaveBeenCalledWith("job-ops", { systemOwned: true });
++    expect(remove).toHaveBeenCalledTimes(2);
++  });
++});
+\ No newline at end of file
+diff --git a/src/gateway/server-cron-skill-history-jobs.ts b/src/gateway/server-cron-skill-history-jobs.ts
+new file mode 100644
+index 000000000..f426180f9
+--- /dev/null
++++ b/src/gateway/server-cron-skill-history-jobs.ts
+@@ -0,0 +1,70 @@
++// Converges the system-owned skill history scan jobs at startup and reload.
++import type { OpenClawConfig } from "../config/types.openclaw.js";
++import {
++  resolveSkillHistoryScanMonitorSpecs,
++  skillHistoryScanMonitorAgentId,
++} from "../cron/skill-history-scan-monitor.js";
++import type { CronJob } from "../cron/types.js";
++import type { GatewayCronServiceContract } from "./server-cron-contract.js";
++
++type SkillHistoryScanJobCron = Pick<GatewayCronServiceContract, "add" | "list" | "remove">;
++
++export async function reconcileSkillHistoryScanJobs(params: {
++  cron: SkillHistoryScanJobCron;
++  cfg: OpenClawConfig;
++  logger: { warn: (obj: unknown, msg?: string) => void };
++  commitGuard?: () => void;
++}): Promise<{ ok: boolean }> {
++  let ok = true;
++  let jobs: CronJob[];
++  try {
++    jobs = await params.cron.list({ includeDisabled: true });
++  } catch (error) {
++    params.logger.warn({ err: String(error) }, "cron-skill-history-scan: monitor inventory failed");
++    return { ok: false };
++  }
++  params.commitGuard?.();
++
++  const specs = resolveSkillHistoryScanMonitorSpecs(params.cfg);
++  const desired = new Set(specs.map((spec) => spec.agentId));
++  for (const spec of specs) {
++    try {
++      await params.cron.add(spec.input, {
++        enabledExplicit: true,
++        systemOwned: true,
++        matchesExisting: (job) => skillHistoryScanMonitorAgentId(job) !== undefined,
++        ...(params.commitGuard ? { commitGuard: params.commitGuard } : {}),
++      });
++    } catch (error) {
++      params.commitGuard?.();
++      ok = false;
++      params.logger.warn(
++        { agentId: spec.agentId, err: String(error) },
++        "cron-skill-history-scan: monitor convergence failed",
++      );
++    }
++  }
++
++  // A disabled or removed interval yields no specs, so any row left from a
++  // previous interval converges away here.
++  for (const job of jobs) {
++    const agentId = skillHistoryScanMonitorAgentId(job);
++    if (!agentId || desired.has(agentId)) {
++      continue;
++    }
++    try {
++      await params.cron.remove(job.id, {
++        systemOwned: true,
++        ...(params.commitGuard ? { commitGuard: params.commitGuard } : {}),
++      });
++    } catch (error) {
++      params.commitGuard?.();
++      ok = false;
++      params.logger.warn(
++        { agentId, err: String(error) },
++        "cron-skill-history-scan: stale monitor cleanup failed",
++      );
++    }
++  }
++  return { ok };
++}
+\ No newline at end of file
+diff --git a/src/gateway/server-cron.ts b/src/gateway/server-cron.ts
+index 5ad6e2289..4b1bc0c22 100644
+--- a/src/gateway/server-cron.ts
++++ b/src/gateway/server-cron.ts
+@@ -99,6 +99,7 @@ import {
+ import { defaultRuntime } from "../runtime.js";
+ import { parseAgentSessionKey } from "../sessions/session-key-utils.js";
+ import { runSkillCollectionReviewForAgent } from "../skills/workshop/collection-review.js";
++import { runSkillHistoryScanForAgent } from "../skills/workshop/history-scan-cron.js";
+ import {
+   createCronExitWatchers,
+   type CronExitResult,
+@@ -120,6 +121,7 @@ import {
+   sendGatewayCronWebhook,
+   sendGatewayCronFailureAlert,
+ } from "./server-cron-notifications.js";
++import { reconcileSkillHistoryScanJobs } from "./server-cron-skill-history-jobs.js";
+ import { reconcileSkillCollectionReviewJobs } from "./server-cron-skill-review-jobs.js";
+ import type { GatewayRequestContext } from "./server-methods/types.js";
+ import {
+@@ -914,6 +916,12 @@ export function buildGatewayCronService(params: {
+         agentId,
+         ...(abortSignal ? { abortSignal } : {}),
+       }),
++    runSkillHistoryScan: ({ agentId, abortSignal }) =>
++      runSkillHistoryScanForAgent({
++        config: getRuntimeConfig(),
++        agentId,
++        ...(abortSignal ? { abortSignal } : {}),
++      }),
+     runIsolatedAgentJob: async ({
+       job,
+       message,
+@@ -1612,14 +1620,23 @@ export function buildGatewayCronService(params: {
+       if (epoch !== heartbeatReconcileEpoch) {
+         return "superseded";
+       }
+-      if (!heartbeatOk || !skillReviewOk) {
++      const { ok: skillHistoryScanOk } = await reconcileSkillHistoryScanJobs({
++        cron,
++        cfg: cfgOverride ?? getRuntimeConfig(),
++        logger: cronLogger,
++        commitGuard: assertCurrent,
++      });
++      if (epoch !== heartbeatReconcileEpoch) {
++        return "superseded";
++      }
++      if (!heartbeatOk || !skillReviewOk || !skillHistoryScanOk) {
+         heartbeatRetryTimer = setTimeout(() => {
+           heartbeatRetryTimer = undefined;
+           void reconcileHeartbeatJobs(cfgOverride);
+         }, 30_000);
+         heartbeatRetryTimer.unref?.();
+       }
+-      return heartbeatOk && skillReviewOk ? "converged" : "retry-scheduled";
++      return heartbeatOk && skillReviewOk && skillHistoryScanOk ? "converged" : "retry-scheduled";
+     };
+     heartbeatReconcileTail = heartbeatReconcileTail.then(pass, pass).catch((error: unknown) => {
+       if (error instanceof GatewayHeartbeatReconciliationSupersededError) {
+diff --git a/src/skills/workshop/config.test.ts b/src/skills/workshop/config.test.ts
+index 44f010d57..b2b8ab336 100644
+--- a/src/skills/workshop/config.test.ts
++++ b/src/skills/workshop/config.test.ts
+@@ -20,4 +20,28 @@ describe("resolveSkillWorkshopConfig", () => {
+       } as never).autonomous.mode,
+     ).toBe("auto");
+   });
++
++  it("defaults the history scan interval to disabled", () => {
++    expect(resolveSkillWorkshopConfig().autonomous.historyScanIntervalDays).toBe(0);
++  });
++
++  it.each([1, 3, 7, 30])("reads a history scan interval of %i days", (days) => {
++    expect(readInterval(days)).toBe(days);
++  });
++
++  it("clamps out-of-range history scan intervals", () => {
++    expect(readInterval(-5)).toBe(0);
++    expect(readInterval(31)).toBe(30);
++    expect(readInterval(2.7)).toBe(2);
++  });
++
++  it("falls back to disabled when the history scan interval is not a number", () => {
++    expect(readInterval("3" as never)).toBe(0);
++  });
+ });
++
++function readInterval(historyScanIntervalDays: unknown): number {
++  return resolveSkillWorkshopConfig({
++    skills: { workshop: { autonomous: { historyScanIntervalDays } } },
++  } as never).autonomous.historyScanIntervalDays;
++}
+diff --git a/src/skills/workshop/config.ts b/src/skills/workshop/config.ts
+index 8ec1181ce..9f299574e 100644
+--- a/src/skills/workshop/config.ts
++++ b/src/skills/workshop/config.ts
+@@ -7,6 +7,7 @@ import type { SkillsWorkshopAutonomousMode } from "../../config/types.skills.js"
+ type SkillWorkshopConfig = {
+   autonomous: {
+     mode: SkillsWorkshopAutonomousMode;
++    historyScanIntervalDays: number;
+   };
+   allowSymlinkTargetWrites: boolean;
+   approvalPolicy: "pending" | "auto";
+@@ -17,6 +18,7 @@ type SkillWorkshopConfig = {
+ const DEFAULT_CONFIG: SkillWorkshopConfig = {
+   autonomous: {
+     mode: "auto",
++    historyScanIntervalDays: 0,
+   },
+   allowSymlinkTargetWrites: false,
+   approvalPolicy: "auto",
+@@ -51,6 +53,12 @@ export function resolveSkillWorkshopConfig(config?: OpenClawConfig): SkillWorksh
+   return {
+     autonomous: {
+       mode: readAutonomousMode(autonomous.mode, DEFAULT_CONFIG.autonomous.mode),
++      historyScanIntervalDays: readInteger(
++        autonomous.historyScanIntervalDays,
++        DEFAULT_CONFIG.autonomous.historyScanIntervalDays,
++        0,
++        30,
++      ),
+     },
+     allowSymlinkTargetWrites: readBooleanOr(
+       raw.allowSymlinkTargetWrites,
+diff --git a/src/skills/workshop/history-scan-cron.test.ts b/src/skills/workshop/history-scan-cron.test.ts
+new file mode 100644
+index 000000000..790e9c214
+--- /dev/null
++++ b/src/skills/workshop/history-scan-cron.test.ts
+@@ -0,0 +1,116 @@
++import { beforeEach, describe, expect, it, vi } from "vitest";
++import type { OpenClawConfig } from "../../config/types.openclaw.js";
++import { runSkillHistoryScanForAgent } from "./history-scan-cron.js";
++
++const mocks = vi.hoisted(() => ({
++  lookup: vi.fn(),
++  runSkillHistoryScan: vi.fn(),
++}));
++
++vi.mock("../../agents/agent-scope.js", () => ({
++  resolveAgentWorkspaceDir: () => "/tmp/openclaw-workshop",
++}));
++vi.mock("../../agents/utils/paths.js", () => ({ canonicalizePath: (value: string) => value }));
++vi.mock("../../config/sessions/paths.js", () => ({
++  resolveSessionStorePathCore: () => "/tmp/openclaw-sessions",
++}));
++vi.mock("./history-scan.js", () => ({ runSkillHistoryScan: mocks.runSkillHistoryScan }));
++vi.mock("./history-scan-state.js", () => ({
++  historyScanStateKey: () => "state-key",
++  historyScanStore: () => ({ lookup: mocks.lookup }),
++  isStoredHistoryScanState: (value: unknown) => typeof value === "object" && value !== null,
++}));
++
++function configFor(historyScanIntervalDays: number): OpenClawConfig {
++  return {
++    skills: { workshop: { autonomous: { historyScanIntervalDays } } },
++  } as OpenClawConfig;
++}
++
++describe("runSkillHistoryScanForAgent", () => {
++  beforeEach(() => {
++    vi.clearAllMocks();
++    mocks.runSkillHistoryScan.mockResolvedValue({ hasScanned: true });
++  });
++
++  it("skips without touching the scan core while the interval is disabled", async () => {
++    await expect(
++      runSkillHistoryScanForAgent({ config: configFor(0), agentId: "main" }),
++    ).resolves.toMatchObject({ status: "skipped", summary: "skill history scan disabled" });
++    expect(mocks.runSkillHistoryScan).not.toHaveBeenCalled();
++  });
++
++  it("scans the older direction on a fresh workspace", async () => {
++    mocks.lookup.mockReturnValue(undefined);
++
++    await expect(
++      runSkillHistoryScanForAgent({ config: configFor(3), agentId: "main" }),
++    ).resolves.toMatchObject({ status: "ok", summary: "skill history scan completed" });
++
++    expect(mocks.runSkillHistoryScan).toHaveBeenCalledWith(
++      expect.objectContaining({
++        agentId: "main",
++        direction: "older",
++        workspaceDir: "/tmp/openclaw-workshop",
++      }),
++    );
++  });
++
++  it("keeps scanning older while more history remains", async () => {
++    mocks.lookup.mockReturnValue({ hasScanned: true, hasMore: true });
++
++    await runSkillHistoryScanForAgent({ config: configFor(3), agentId: "main" });
++
++    expect(mocks.runSkillHistoryScan).toHaveBeenCalledWith(
++      expect.objectContaining({ direction: "older" }),
++    );
++  });
++
++  it("flips to the newer direction once the backlog is exhausted", async () => {
++    mocks.lookup.mockReturnValue({ hasScanned: true, hasMore: false });
++
++    await runSkillHistoryScanForAgent({ config: configFor(3), agentId: "main" });
++
++    expect(mocks.runSkillHistoryScan).toHaveBeenCalledWith(
++      expect.objectContaining({ direction: "newer" }),
++    );
++  });
++
++  it("reuses the stored direction of an interrupted batch", async () => {
++    // The scan core rejects a direction flip mid-batch, so an interrupted
++    // "newer" run must resume as "newer" even though the backlog looks empty.
++    mocks.lookup.mockReturnValue({ hasScanned: true, hasMore: true, pending: { direction: "newer" } });
++
++    await runSkillHistoryScanForAgent({ config: configFor(3), agentId: "main" });
++
++    expect(mocks.runSkillHistoryScan).toHaveBeenCalledWith(
++      expect.objectContaining({ direction: "newer" }),
++    );
++  });
++
++  it("wraps scan failures into an error outcome", async () => {
++    mocks.lookup.mockReturnValue(undefined);
++    mocks.runSkillHistoryScan.mockRejectedValue(new Error("scan exploded"));
++
++    await expect(
++      runSkillHistoryScanForAgent({ config: configFor(3), agentId: "main" }),
++    ).resolves.toMatchObject({
++      status: "error",
++      summary: expect.stringContaining("scan exploded"),
++    });
++  });
++
++  it("refuses to start when the signal is already aborted", async () => {
++    const controller = new AbortController();
++    controller.abort(new Error("cancelled"));
++
++    await expect(
++      runSkillHistoryScanForAgent({
++        config: configFor(3),
++        agentId: "main",
++        abortSignal: controller.signal,
++      }),
++    ).rejects.toThrow(/cancelled/);
++    expect(mocks.runSkillHistoryScan).not.toHaveBeenCalled();
++  });
++});
+\ No newline at end of file
+diff --git a/src/skills/workshop/history-scan-cron.ts b/src/skills/workshop/history-scan-cron.ts
+new file mode 100644
+index 000000000..6180e2548
+--- /dev/null
++++ b/src/skills/workshop/history-scan-cron.ts
+@@ -0,0 +1,86 @@
++/**
++ * Cron entry point for the autonomous skill history scan: resolves the scan
++ * direction from durable state, then delegates to the shared history-scan core.
++ */
++import { resolveAgentWorkspaceDir } from "../../agents/agent-scope.js";
++import { canonicalizePath } from "../../agents/utils/paths.js";
++import { resolveSessionStorePathCore } from "../../config/sessions/paths.js";
++import type { OpenClawConfig } from "../../config/types.openclaw.js";
++import { resolveSkillWorkshopConfig } from "./config.js";
++import { runSkillHistoryScan } from "./history-scan.js";
++import {
++  historyScanStateKey,
++  historyScanStore,
++  isStoredHistoryScanState,
++  type SkillHistoryScanDirection,
++} from "./history-scan-state.js";
++
++export async function runSkillHistoryScanForAgent(params: {
++  config: OpenClawConfig;
++  agentId: string;
++  env?: NodeJS.ProcessEnv;
++  /**
++   * Accepted for parity with the other cron runners. The scan core does not
++   * thread cancellation into its embedded-agent run yet, so an abort only
++   * prevents a scan from starting.
++   */
++  abortSignal?: AbortSignal;
++}): Promise<
++  | { status: "ok" | "skipped"; summary: string }
++  | { status: "error"; summary: string; error: string }
++> {
++  params.abortSignal?.throwIfAborted();
++  // The interval is the only switch. A disabled interval should not have
++  // converged a job at all, so treat it as a no-op instead of running a scan.
++  if (resolveSkillWorkshopConfig(params.config).autonomous.historyScanIntervalDays < 1) {
++    return { status: "skipped", summary: "skill history scan disabled" };
++  }
++  const workspaceDir = canonicalizePath(
++    resolveAgentWorkspaceDir(params.config, params.agentId, params.env),
++  );
++  try {
++    const direction = resolveHistoryScanDirection({
++      config: params.config,
++      agentId: params.agentId,
++      workspaceDir,
++      ...(params.env ? { env: params.env } : {}),
++    });
++    await runSkillHistoryScan({
++      agentId: params.agentId,
++      config: params.config,
++      workspaceDir,
++      direction,
++      ...(params.env ? { env: params.env } : {}),
++    });
++    return { status: "ok", summary: "skill history scan completed" };
++  } catch (error) {
++    const summary = `Skill history scan failed for ${workspaceDir}: ${String(error)}`;
++    return { status: "error", summary, error: summary };
++  }
++}
++
++function resolveHistoryScanDirection(params: {
++  config: OpenClawConfig;
++  agentId: string;
++  workspaceDir: string;
++  env?: NodeJS.ProcessEnv;
++}): SkillHistoryScanDirection {
++  const storePath = resolveSessionStorePathCore(params.config.session?.store, {
++    agentId: params.agentId,
++    ...(params.env ? { env: params.env } : {}),
++  });
++  const stored = historyScanStore(params.env).lookup(
++    historyScanStateKey(params.agentId, params.workspaceDir, storePath),
++  );
++  const state = isStoredHistoryScanState(stored) ? stored : undefined;
++  // The public status projection strips `pending`, so read the raw store to spot
++  // an interrupted batch: the core rejects a direction flip until it finishes.
++  if (state?.pending) {
++    return state.pending.direction;
++  }
++  if (!state?.hasScanned) {
++    return "older";
++  }
++  // Same three-state rule the Control UI applies when the user scans manually.
++  return state.hasMore ? "older" : "newer";
++}
+\ No newline at end of file
+diff --git a/ui/src/lib/cron/index.ts b/ui/src/lib/cron/index.ts
+index fd3ff0cdd..e366d6a61 100644
+--- a/ui/src/lib/cron/index.ts
++++ b/ui/src/lib/cron/index.ts
+@@ -72,7 +72,8 @@ export type CronFormState = {
+     | "command"
+     | "script"
+     | "heartbeat"
+-    | "skillCollectionReview";
++    | "skillCollectionReview"
++    | "skillHistoryScan";
+   payloadLocked: boolean;
+   payloadText: string;
+   payloadModel: string;
+diff --git a/ui/src/lib/presenter.ts b/ui/src/lib/presenter.ts
+index 021b2fee2..67d4589db 100644
+--- a/ui/src/lib/presenter.ts
++++ b/ui/src/lib/presenter.ts
+@@ -86,6 +86,9 @@ export function formatCronPayload(job: CronJob) {
+   if (p.kind === "skillCollectionReview") {
+     return "Skill collection review";
+   }
++  if (p.kind === "skillHistoryScan") {
++    return "Skill history scan";
++  }
+   const base = `Agent: ${p.message}`;
+   const delivery = job.delivery;
+   if (delivery && delivery.mode !== "none") {
+diff --git a/ui/src/pages/cron/view.editor.test.ts b/ui/src/pages/cron/view.editor.test.ts
+index 27743d815..45eb19b1b 100644
+--- a/ui/src/pages/cron/view.editor.test.ts
++++ b/ui/src/pages/cron/view.editor.test.ts
+@@ -576,7 +576,7 @@ describe("cron view editor", () => {
+     expect(onDetailTabChange).toHaveBeenCalledWith("history");
+   });
+ 
+-  it.each(["heartbeat", "skillCollectionReview"] as const)(
++  it.each(["heartbeat", "skillCollectionReview", "skillHistoryScan"] as const)(
+     "renders %s jobs as view-and-run only",
+     (kind) => {
+       const job = createJob(`system-${kind}`, { payload: { kind } });
+diff --git a/ui/src/pages/cron/view.ts b/ui/src/pages/cron/view.ts
+index e890f9a86..b3fdffcd3 100644
+--- a/ui/src/pages/cron/view.ts
++++ b/ui/src/pages/cron/view.ts
+@@ -1344,6 +1344,7 @@ const CRON_PAYLOAD_CODE_LANGUAGES: Record<CronFormState["payloadKind"], string>
+   command: "bash",
+   heartbeat: "",
+   skillCollectionReview: "",
++  skillHistoryScan: "",
+   systemEvent: "",
+   agentTurn: "",
+ };
+@@ -1359,7 +1360,9 @@ function renderPromptSection(
+         ? "Heartbeat monitor"
+         : props.form.payloadKind === "skillCollectionReview"
+           ? "Skill collection review"
+-          : t("cron.form.command");
++          : props.form.payloadKind === "skillHistoryScan"
++            ? "Skill history scan"
++            : t("cron.form.command");
+   const promptLabel = ctx.payloadLocked
+     ? lockedPayloadLabel
+     : props.form.payloadKind === "systemEvent"

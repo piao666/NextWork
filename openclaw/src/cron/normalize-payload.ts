@@ -79,6 +79,8 @@ export function normalizeCronPayload(payload: UnknownRecord): UnknownRecord {
     next.kind = "script";
   } else if (kindRaw === "skillcollectionreview") {
     next.kind = "skillCollectionReview";
+  } else if (kindRaw === "skillhistoryscan") {
+    next.kind = "skillHistoryScan";
   } else if (kindRaw) {
     next.kind = kindRaw;
   }

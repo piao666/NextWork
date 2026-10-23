@@ -287,6 +287,7 @@ result pending regardless of autonomous mode.
 | Setting                                    | Default  | Effect                                                                                                                   |
 | ------------------------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------ |
 | `skills.workshop.autonomous.mode`          | `"auto"` | Chooses capture behavior; `auto` also enables weekly collection review.                                                  |
+| `skills.workshop.autonomous.historyScanIntervalDays` | `0` | Days between automatic history scans that look for new skill ideas. `0` disables the scheduled scan; `1`-`30` sets the interval. |
 | `skills.workshop.approvalPolicy`           | `"auto"` | Controls prompts for normal agent-initiated lifecycle calls. It never expands the isolated reviewer tool surface.        |
 | `skills.workshop.maxPending`               | `50`     | Caps pending and quarantined proposals per workspace.                                                                    |
 | `skills.workshop.maxSkillBytes`            | `40000`  | Caps proposal body size in bytes.                                                                                        |

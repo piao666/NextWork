@@ -62,6 +62,11 @@ export type SkillsWorkshopConfig = {
   autonomous?: {
     /** Capture policy for durable conversation signals and substantial completed work. */
     mode?: SkillsWorkshopAutonomousMode;
+    /**
+     * Days between automatic skill-history scans (0 disables; 1-30 accepted).
+     * Drives the system-owned `skillHistoryScan` cron job; independent of `mode`.
+     */
+    historyScanIntervalDays?: number;
   };
   /** Allow Skill Workshop apply to write through trusted skill symlink targets. */
   allowSymlinkTargetWrites?: boolean;

@@ -326,6 +326,7 @@ const CronReportedPayloadSchema = Type.Union([
   CronScriptPayloadSchema,
   closedObject({ kind: Type.Literal("heartbeat") }),
   closedObject({ kind: Type.Literal("skillCollectionReview") }),
+  closedObject({ kind: Type.Literal("skillHistoryScan") }),
 ]);
 
 /** Partial cron payload for job updates. */

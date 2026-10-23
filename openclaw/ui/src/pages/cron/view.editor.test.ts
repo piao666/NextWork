@@ -576,7 +576,7 @@ describe("cron view editor", () => {
     expect(onDetailTabChange).toHaveBeenCalledWith("history");
   });
 
-  it.each(["heartbeat", "skillCollectionReview"] as const)(
+  it.each(["heartbeat", "skillCollectionReview", "skillHistoryScan"] as const)(
     "renders %s jobs as view-and-run only",
     (kind) => {
       const job = createJob(`system-${kind}`, { payload: { kind } });

@@ -81,6 +81,7 @@ const RETAINED_PATCHES = [
   'openclaw-session-goal-rpc.patch',
   'openclaw-session-migration-duplicate-headers.patch',
   'openclaw-shell-snapshot-electron-node-env.patch',
+  'openclaw-skill-history-scan-cron.patch',
   'openclaw-skill-loader-log-dedupe.patch',
   'openclaw-skip-derive-prompt-segments-deadloop.patch',
   'openclaw-skip-disabled-web-search-discovery.patch',

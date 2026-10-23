@@ -86,6 +86,9 @@ export function formatCronPayload(job: CronJob) {
   if (p.kind === "skillCollectionReview") {
     return "Skill collection review";
   }
+  if (p.kind === "skillHistoryScan") {
+    return "Skill history scan";
+  }
   const base = `Agent: ${p.message}`;
   const delivery = job.delivery;
   if (delivery && delivery.mode !== "none") {

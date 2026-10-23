@@ -461,8 +461,10 @@ describe("buildGatewayReloadPlan", () => {
     });
   });
 
-  it("hot reloads Skill Workshop autonomous mode changes", () => {
-    const path = "skills.workshop.autonomous.mode";
+  it.each([
+    "skills.workshop.autonomous.mode",
+    "skills.workshop.autonomous.historyScanIntervalDays",
+  ])("hot reloads Skill Workshop autonomous changes at %s", (path) => {
     const plan = buildGatewayReloadPlan([path]);
 
     expect(plan).toMatchObject({

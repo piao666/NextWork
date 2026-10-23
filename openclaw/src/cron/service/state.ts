@@ -191,6 +191,13 @@ export type CronServiceDeps = {
     | { status: "ok" | "skipped"; summary: string }
     | { status: "error"; summary: string; error: string }
   >;
+  runSkillHistoryScan?: (params: {
+    agentId: string;
+    abortSignal?: AbortSignal;
+  }) => Promise<
+    | { status: "ok" | "skipped"; summary: string }
+    | { status: "error"; summary: string; error: string }
+  >;
   /**
    * WakeMode=now: max time to wait for runHeartbeatOnce to stop returning
    * { status:"skipped", reason:"requests-in-flight" } before falling back to

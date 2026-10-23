@@ -99,6 +99,7 @@ import {
 import { defaultRuntime } from "../runtime.js";
 import { parseAgentSessionKey } from "../sessions/session-key-utils.js";
 import { runSkillCollectionReviewForAgent } from "../skills/workshop/collection-review.js";
+import { runSkillHistoryScanForAgent } from "../skills/workshop/history-scan-cron.js";
 import {
   createCronExitWatchers,
   type CronExitResult,
@@ -120,6 +121,7 @@ import {
   sendGatewayCronWebhook,
   sendGatewayCronFailureAlert,
 } from "./server-cron-notifications.js";
+import { reconcileSkillHistoryScanJobs } from "./server-cron-skill-history-jobs.js";
 import { reconcileSkillCollectionReviewJobs } from "./server-cron-skill-review-jobs.js";
 import type { GatewayRequestContext } from "./server-methods/types.js";
 import {
@@ -914,6 +916,12 @@ export function buildGatewayCronService(params: {
         agentId,
         ...(abortSignal ? { abortSignal } : {}),
       }),
+    runSkillHistoryScan: ({ agentId, abortSignal }) =>
+      runSkillHistoryScanForAgent({
+        config: getRuntimeConfig(),
+        agentId,
+        ...(abortSignal ? { abortSignal } : {}),
+      }),
     runIsolatedAgentJob: async ({
       job,
       message,
@@ -1612,14 +1620,23 @@ export function buildGatewayCronService(params: {
       if (epoch !== heartbeatReconcileEpoch) {
         return "superseded";
       }
-      if (!heartbeatOk || !skillReviewOk) {
+      const { ok: skillHistoryScanOk } = await reconcileSkillHistoryScanJobs({
+        cron,
+        cfg: cfgOverride ?? getRuntimeConfig(),
+        logger: cronLogger,
+        commitGuard: assertCurrent,
+      });
+      if (epoch !== heartbeatReconcileEpoch) {
+        return "superseded";
+      }
+      if (!heartbeatOk || !skillReviewOk || !skillHistoryScanOk) {
         heartbeatRetryTimer = setTimeout(() => {
           heartbeatRetryTimer = undefined;
           void reconcileHeartbeatJobs(cfgOverride);
         }, 30_000);
         heartbeatRetryTimer.unref?.();
       }
-      return heartbeatOk && skillReviewOk ? "converged" : "retry-scheduled";
+      return heartbeatOk && skillReviewOk && skillHistoryScanOk ? "converged" : "retry-scheduled";
     };
     heartbeatReconcileTail = heartbeatReconcileTail.then(pass, pass).catch((error: unknown) => {
       if (error instanceof GatewayHeartbeatReconciliationSupersededError) {

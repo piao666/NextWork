@@ -136,7 +136,9 @@ const BASE_RELOAD_RULES: ReloadRule[] = [
   { prefix: "agents.ownership", kind: "hot", actions: ["refresh-hooks-policy"] },
   { prefix: "agent.heartbeat", kind: "hot", actions: ["restart-heartbeat"] },
   {
-    prefix: "skills.workshop.autonomous.mode",
+    // Covers `mode` and the history-scan interval; both converge the same
+    // system-owned job set, so one prefix keeps them on one hot path.
+    prefix: "skills.workshop.autonomous",
     kind: "hot",
     actions: ["reconcile-skill-review-jobs"],
   },

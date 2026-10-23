@@ -199,6 +199,18 @@ export async function executeJobCore(
       : { status: "skipped" as const, summary: "skill collection review runner unavailable" };
     return triggerEval ? { ...result, triggerEval } : result;
   }
+  if (effectiveJob.payload.kind === "skillHistoryScan") {
+    const result = state.deps.runSkillHistoryScan
+      ? await state.deps.runSkillHistoryScan({
+          agentId: resolveCronJobEffectiveAgentId(
+            effectiveJob,
+            state.deps.resolveDefaultAgentId?.() ?? state.deps.defaultAgentId,
+          ),
+          ...(abortSignal ? { abortSignal } : {}),
+        })
+      : { status: "skipped" as const, summary: "skill history scan runner unavailable" };
+    return triggerEval ? { ...result, triggerEval } : result;
+  }
 
   const heartbeatTask = isHeartbeatTaskCronJob(effectiveJob) ? effectiveJob : undefined;
   if (effectiveJob.payload.kind === "heartbeat" || heartbeatTask) {

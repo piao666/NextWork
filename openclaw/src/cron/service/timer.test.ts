@@ -314,7 +314,14 @@ describe("cron service timer seam coverage", () => {
     });
   });
 
-  it.each(["command", "script", "systemEvent", "heartbeat", "skillCollectionReview"] as const)(
+  it.each([
+    "command",
+    "script",
+    "systemEvent",
+    "heartbeat",
+    "skillCollectionReview",
+    "skillHistoryScan",
+  ] as const)(
     "does not run a %s payload when trigger evaluation resolves after cancellation",
     async (kind) => {
       const { storePath } = await makeStorePath();
@@ -332,6 +339,9 @@ describe("cron service timer seam coverage", () => {
       const runSkillCollectionReview = vi.fn(() =>
         Promise.resolve({ status: "ok" as const, summary: "Review complete" }),
       );
+      const runSkillHistoryScan = vi.fn(() =>
+        Promise.resolve({ status: "ok" as const, summary: "Scan complete" }),
+      );
       const runIsolatedAgentJob = vi.fn(() => Promise.resolve({ status: "ok" as const }));
       const state = createCronServiceState({
         storePath,
@@ -345,6 +355,7 @@ describe("cron service timer seam coverage", () => {
         runCommandJob,
         runScriptJob,
         runSkillCollectionReview,
+        runSkillHistoryScan,
         runIsolatedAgentJob,
       });
       const baseJob =
@@ -352,7 +363,9 @@ describe("cron service timer seam coverage", () => {
           ? createDueCommandJob({ now })
           : kind === "script"
             ? createDueScriptJob({ now })
-            : kind === "heartbeat" || kind === "skillCollectionReview"
+            : kind === "heartbeat" ||
+                kind === "skillCollectionReview" ||
+                kind === "skillHistoryScan"
               ? {
                   ...createDueMainJob({ now, wakeMode: "next-heartbeat" }),
                   payload: { kind },
@@ -375,6 +388,7 @@ describe("cron service timer seam coverage", () => {
       expect(runCommandJob).not.toHaveBeenCalled();
       expect(runScriptJob).not.toHaveBeenCalled();
       expect(runSkillCollectionReview).not.toHaveBeenCalled();
+      expect(runSkillHistoryScan).not.toHaveBeenCalled();
       expect(runIsolatedAgentJob).not.toHaveBeenCalled();
     },
   );
@@ -408,6 +422,62 @@ describe("cron service timer seam coverage", () => {
       summary: "reviewed ops",
     });
     expect(runSkillCollectionReview).toHaveBeenCalledWith({ agentId: "ops" });
+  });
+
+  it("runs skill history scan payloads through the injected runner", async () => {
+    const { storePath } = await makeStorePath();
+    const now = Date.parse("2026-07-27T12:00:00.000Z");
+    const runSkillHistoryScan = vi.fn(async ({ agentId }: { agentId: string }) => ({
+      status: "ok" as const,
+      summary: `scanned ${agentId}`,
+    }));
+    const state = createCronServiceState({
+      storePath,
+      cronEnabled: true,
+      cronConfig: { triggers: { enabled: true } },
+      log: logger,
+      nowMs: () => now,
+      enqueueSystemEvent: vi.fn(),
+      requestHeartbeat: vi.fn(),
+      runSkillHistoryScan,
+      runIsolatedAgentJob: vi.fn(async () => ({ status: "ok" as const })),
+    });
+    const job: CronJob = {
+      ...createDueMainJob({ now, wakeMode: "next-heartbeat" }),
+      agentId: "ops",
+      payload: { kind: "skillHistoryScan" },
+    };
+
+    await expect(executeJobCore(state, job)).resolves.toMatchObject({
+      status: "ok",
+      summary: "scanned ops",
+    });
+    expect(runSkillHistoryScan).toHaveBeenCalledWith({ agentId: "ops" });
+  });
+
+  it("skips skill history scan payloads when the runner is unavailable", async () => {
+    const { storePath } = await makeStorePath();
+    const now = Date.parse("2026-07-27T12:00:00.000Z");
+    const state = createCronServiceState({
+      storePath,
+      cronEnabled: true,
+      cronConfig: { triggers: { enabled: true } },
+      log: logger,
+      nowMs: () => now,
+      enqueueSystemEvent: vi.fn(),
+      requestHeartbeat: vi.fn(),
+      runIsolatedAgentJob: vi.fn(async () => ({ status: "ok" as const })),
+    });
+    const job: CronJob = {
+      ...createDueMainJob({ now, wakeMode: "next-heartbeat" }),
+      agentId: "ops",
+      payload: { kind: "skillHistoryScan" },
+    };
+
+    await expect(executeJobCore(state, job)).resolves.toMatchObject({
+      status: "skipped",
+      summary: "skill history scan runner unavailable",
+    });
   });
 
   it("runs command cron jobs without isolated agent setup", async () => {

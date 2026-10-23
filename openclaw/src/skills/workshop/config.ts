@@ -7,6 +7,7 @@ import type { SkillsWorkshopAutonomousMode } from "../../config/types.skills.js"
 type SkillWorkshopConfig = {
   autonomous: {
     mode: SkillsWorkshopAutonomousMode;
+    historyScanIntervalDays: number;
   };
   allowSymlinkTargetWrites: boolean;
   approvalPolicy: "pending" | "auto";
@@ -17,6 +18,7 @@ type SkillWorkshopConfig = {
 const DEFAULT_CONFIG: SkillWorkshopConfig = {
   autonomous: {
     mode: "auto",
+    historyScanIntervalDays: 0,
   },
   allowSymlinkTargetWrites: false,
   approvalPolicy: "auto",
@@ -51,6 +53,12 @@ export function resolveSkillWorkshopConfig(config?: OpenClawConfig): SkillWorksh
   return {
     autonomous: {
       mode: readAutonomousMode(autonomous.mode, DEFAULT_CONFIG.autonomous.mode),
+      historyScanIntervalDays: readInteger(
+        autonomous.historyScanIntervalDays,
+        DEFAULT_CONFIG.autonomous.historyScanIntervalDays,
+        0,
+        30,
+      ),
     },
     allowSymlinkTargetWrites: readBooleanOr(
       raw.allowSymlinkTargetWrites,

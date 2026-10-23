@@ -473,6 +473,7 @@ export const OpenClawSchemaShape = {
           autonomous: z
             .strictObject({
               mode: z.union([z.literal("off"), z.literal("propose"), z.literal("auto")]).optional(),
+              historyScanIntervalDays: z.number().int().min(0).max(30).optional(),
             })
             .optional(),
           approvalPolicy: z.union([z.literal("pending"), z.literal("auto")]).optional(),

@@ -312,7 +312,11 @@ export type CronPayload =
   | ({ kind: "heartbeat" } & CronPayloadToolAllow)
   // System-owned skill collection review: execution invokes the workshop
   // runner. Gateway-converged only; not accepted from client create/patch APIs.
-  | ({ kind: "skillCollectionReview" } & CronPayloadToolAllow);
+  | ({ kind: "skillCollectionReview" } & CronPayloadToolAllow)
+  // System-owned skill history scan: execution invokes the workshop
+  // history-scan runner. Gateway-converged only; not accepted from client
+  // create/patch APIs.
+  | ({ kind: "skillHistoryScan" } & CronPayloadToolAllow);
 
 /** Partial payload update shape used by cron patch/edit flows. */
 export type CronPayloadPatch =
@@ -323,12 +327,16 @@ export type CronPayloadPatch =
   // Representable so the service can reject it with a typed boundary error;
   // transports and tools never accept it.
   | ({ kind: "heartbeat" } & CronPayloadToolAllowPatch)
-  | ({ kind: "skillCollectionReview" } & CronPayloadToolAllowPatch);
+  | ({ kind: "skillCollectionReview" } & CronPayloadToolAllowPatch)
+  | ({ kind: "skillHistoryScan" } & CronPayloadToolAllowPatch);
 
 export function isSystemOwnedCronPayloadKind(
   kind: unknown,
-): kind is "heartbeat" | "skillCollectionReview" {
-  return typeof kind === "string" && (kind === "heartbeat" || kind === "skillCollectionReview");
+): kind is "heartbeat" | "skillCollectionReview" | "skillHistoryScan" {
+  return (
+    typeof kind === "string" &&
+    (kind === "heartbeat" || kind === "skillCollectionReview" || kind === "skillHistoryScan")
+  );
 }
 
 type CronPayloadToolAllow = {

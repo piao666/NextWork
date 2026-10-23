@@ -1344,6 +1344,7 @@ const CRON_PAYLOAD_CODE_LANGUAGES: Record<CronFormState["payloadKind"], string> 
   command: "bash",
   heartbeat: "",
   skillCollectionReview: "",
+  skillHistoryScan: "",
   systemEvent: "",
   agentTurn: "",
 };
@@ -1359,7 +1360,9 @@ function renderPromptSection(
         ? "Heartbeat monitor"
         : props.form.payloadKind === "skillCollectionReview"
           ? "Skill collection review"
-          : t("cron.form.command");
+          : props.form.payloadKind === "skillHistoryScan"
+            ? "Skill history scan"
+            : t("cron.form.command");
   const promptLabel = ctx.payloadLocked
     ? lockedPayloadLabel
     : props.form.payloadKind === "systemEvent"
