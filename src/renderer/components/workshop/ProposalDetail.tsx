@@ -1,0 +1,263 @@
+/**
+ * 进化工坊「看板」右侧的提案详情（设计稿 2026-10-23 的宽屏右栏 / 窄屏全宽）。
+ *
+ * 版式跟「待处理」tab 那张大卡**同源不同壳**：徽章、等待时长、V2 圆标、起草者这些
+ * 与 `ProposalBoard` 是同一套设计语言（类名也共用 `proposalView.ts` 里的常量），
+ * 但这边**没有卡片外壳**——设计稿里它是直接铺在内容区上的（无边框、无圆角底、无阴影），
+ * 下面接一个浅灰圆角正文块，正文块底部渐隐。
+ * 别「顺手」把它也套进 `rounded-3xl border-2 border-surface` 那层里。
+ *
+ * 两条与设计稿不一致、**刻意**的地方：
+ * - 设计稿元信息行里有一项「V1.0」（技能当前版本），**没渲染**：引擎侧没有这个字段。
+ *   `SkillProposalTarget` 只有 skillName / skillKey / skillDir / skillFile / source /
+ *   currentContentHash，manifest 与 record 都没有版本号。与其编一个，不如不显示。
+ * - 底部按钮只有「不采纳 / 修改 / 采纳」三个。旧版这里还有一个「评测」按钮
+ *   （`skills.proposals.evaluate`），**设计稿没有它的入口**，已按稿移除。
+ */
+import { ClockIcon } from '@heroicons/react/24/outline';
+import React from 'react';
+
+import type { SkillProposalInspectResult, SkillProposalManifestEntry } from '../../../shared/skills/workshop';
+import {
+  AuthorLine,
+  KindBadge,
+  MetaSeparator,
+  PROPOSAL_ACTION_BUTTON_CLASS,
+  ProposalStatusIndicator,
+} from './ProposalChrome';
+import { displayProposalTitle, formatEditedAt } from './proposalView';
+
+interface ProposalDetailProps {
+  entry: SkillProposalManifestEntry;
+  /** inspect 结果；未加载完为 null */
+  detail: SkillProposalInspectResult | null;
+  detailLoading: boolean;
+  detailError: string | null;
+  /** 有请求在飞时禁用动作按钮，避免乐观锁连撞 */
+  busy: boolean;
+  onApply: (entry: SkillProposalManifestEntry) => void;
+  onAdjust: (entry: SkillProposalManifestEntry) => void;
+  onReject: (entry: SkillProposalManifestEntry) => void;
+}
+
+const ProposalDetail: React.FC<ProposalDetailProps> = ({
+  entry,
+  detail,
+  detailLoading,
+  detailError,
+  busy,
+  onApply,
+  onAdjust,
+  onReject,
+}) => {
+  const record = detail?.record ?? null;
+  const isPending = entry.status === 'pending';
+  // 写动作要带乐观锁哈希，哈希只从 inspect 拿。拿不到就禁用，别硬发。
+  const canAct = isPending && !busy && Boolean(detail?.revisionHash);
+  const supportFileCount = record?.supportFiles?.length ?? 0;
+
+  return (
+    // `w-full` + `min-w-0 flex-1`（2026-10-23 用户点名这条类串：「这块右侧要能根据客户端的
+    // 屏幕，宽度剩余 100%」）。`flex-1` 管的是**在父 flex 行里分到剩余空间**，`w-full` 管的是
+    // **这个盒子自己的基准宽度就是 100%** —— 两个都得在：只写 `flex-1` 时它的 flex-basis 是
+    // `0%`，内容越窄越容易被压成一条；`w-full` 让它先按整行宽度要地，再被左栏挤掉。
+    // `min-w-0` 保留：正文块里有 `<pre>`，不加这个下限，长行会把整列顶宽、把左栏挤变形。
+    //
+    // ⚠️ **2026-10-23 加了内边距 `py-4 px-5`（上下 16 / 左右 20）**（用户：「这块 padding
+    // 改成 16px 20px」）—— 跟左栏那处**同一天、同一个手法**（外层不留白，各栏自己给）。
+    // · 左右 20 跟左栏的 24 **不是一个数**，**别顺手拉平**：他这两处是分两条消息给的。
+    // · 左边界：左栏那条 `border-r` 紧贴本栏（父级 `gap-6` 当天已去掉），
+    //   所以分割线到正文的实际间距 = 20px；左栏内容到线的间距 = 24px（左栏自己的 `px-6`）。
+    // · ⚠️ **`pt-4` 顶的是「tab 行下面」那道留白**：内容容器那个 `pt-4` 当天被删且没恢复，
+    //   所以右栏顶部的 16px 现在由**这里**给（它跟左栏的 `py-4` 是同一天补的一对）。
+    // · ⚠️ **底边当天又单独收窄成 `pb-1`（4px）**（用户：「这块下 padding 4px」）——
+    //   上下不再对称：`pt-4`(16) / `pb-1`(4)。收这 12px 是让按钮行更贴窗口底
+    //   （正文块 `flex-1` 会把省下的高度自己吃掉，所以正文块只会变更高，不会留空档）。
+    //
+    // ⚠️ **2026-10-23 同一天又给本栏加了封顶 `max-w-[972px]`**（用户：「这块做大的宽度 972px，
+    // 如果大于那么左右留白」）—— **这是把「放开 100%」补上另一半**：放开的是下限（不再被压窄），
+    // 这里封的是上限（宽屏下不再无限拉长）。
+    // · 「左右留白」按**两侧都留**落 ⇒ `mx-auto`（多出来的宽度平分到左右）。
+    //   ⚠️ 若他要的其实是**贴着分割线、只在右侧留白**，把 `mx-auto` 去掉即可（一个类的事）。
+    // · ⚠️ **972 跟他之前否掉的那个数不是一回事，别记混**：文件头 / `WorkshopView` 里那个
+    //   `max-w-[1020px]` 是**待处理那屏的内容区**（≈ 972 + 24×2 的根容器 padding，早作废）；
+    //   这 972 是**看板右栏这一栏自己**的总宽，**含本栏的 `px-5`**。
+    // · `w-full` 仍在：`max-w` 只管上限，没有 `w-full` 时它在 flex 行里会被内容顶宽而不是先要满。
+    // · ⚠️ **`mx-auto` 在 flex item 上是有效的**（父级是 flex 行）—— 自动外边距会吃掉剩余空间并居中，
+    //   不需要给父级加 `justify-center`（那会把左栏也一起推走）。
+    <div className="mx-auto flex min-h-0 w-full min-w-0 max-w-[972px] flex-1 flex-col pt-4 pb-1 px-5">
+      {/* 头部一行：左 kind 胶囊、右状态（待处理给等待时长、终态给胶囊）。
+          两样都在 `ProposalChrome.tsx` 里，与「待处理」那张大卡共用同一份实现。 */}
+      <div className="flex shrink-0 items-center justify-between gap-3">
+        <KindBadge kind={entry.kind} />
+        <ProposalStatusIndicator entry={entry} />
+      </div>
+
+      {/* 标题：设计稿（2026-10-23）是「<英文标识> / <中文名>」**两段**。
+          · **最初只渲染了第一段** —— 当时判「第二段在数据里没有干净来源」：
+            `skillName` 与 `title` 在**引擎给的记录**里是同一个值，拼起来会重复。
+          · **2026-10-23 用户明确要求把右边那段补上**（「这块右侧还有一个中文的符号，
+            符号左右间距……**8px**」）⇒ 两段都渲染，中间一个 `/`，**斜杠左右各 8px**（`mx-2`）。
+          · 分隔符与两段**同一字阶**（16px / 500 / 24px、T1 `text-foreground`）：
+            用户给的样式只有这一套，**没给斜杠单独的颜色** ⇒ 不另设色。
+          · ⚠️ **两段之间的空白全靠 `mx-2`**：JSX 会把**只含空白的整行**去掉，
+            所以下面三行**不会**额外插空格 —— **别把这三行并成一行写**，
+            并了就会多出一个空格（间距变成 8 + 一个空格宽）。
+          · ⚠️ **真实引擎数据下这两段可能撞车**：demo 里 `title` 是英文
+            （`Office-output-verification`）、`skillName` 是中文，拼起来正好是设计稿那样；
+            但**引擎**给的 title 是 `Create X` / `Update X`，剥掉前缀后**就是中文名**，
+            会显示成「办公文档输出验证 / 办公文档输出验证」。**已向用户点出** ——
+            要避免得先定第一段读哪个字段（`skillKey` 是现成的英文标识）。
+          · 颜色保留 `text-foreground`（设计稿标 T1 `#000000`，主题浅色下 `#0D0D0D`，同属近黑；
+            而它深色主题下会翻白，写死就把主题弄坏了）。
+          · **2026-10-23 用户给了这个标题的完整字阶：16px / 500 / 24px / 字距 0**
+          ⇒ 原来是 `text-[22px] font-semibold leading-[30px]`，**三个值全改了**
+          （22→16、semibold(600)→**medium(500)**、30→24）。**这是设计稿的更新，不是笔误** ——
+          他给的就是 16px，比原来小一档。 */}
+      <h3 className="mt-5 shrink-0 text-[16px] font-medium leading-6 tracking-normal text-foreground">
+        {displayProposalTitle(entry.title)}
+        <span className="mx-2">/</span>
+        {entry.skillName}
+      </h3>
+      {/* 描述：设计稿给它 T4 那档中性灰，主题里最近的 `text-secondary` 偏蓝（#6B7280），
+          所以写精确值。与详情卡那边同一口径。
+          ⚠️ **2026-10-23 用户给了字阶 + 上间距**：13px / normal / 22px / T4 `#868686`，
+          **上间距 4px** ⇒ 字号 `text-[14px]`→**`text-[13px]`**（行高 22 不变）、
+          `mt-3`(12px)→**`mt-1`(4px)**。**两个值都改了，别只改一个。** */}
+      <p className="mt-1 shrink-0 text-[13px] font-normal leading-[22px] tracking-normal text-[#868686]">
+        {entry.description}
+      </p>
+
+      {/* 元信息行：版本圆标 + 起草者 | 编辑于… | V1.0 | N 个支持文件。
+          「圆标 + 起草者」这一组直接挂 `AuthorLine`，与「待处理」那张大卡**同一份实现**。
+          ⚠️ **2026-10-23 用户给了上间距 12px** ⇒ `mt-4`(16px)→**`mt-3`(12px)**。
+          ⚠️ **同一天又给了行内文字的完整样式**：12px / normal / **18px** / Flex + `align-items:center`
+          / 字距 0 / T4 `#868686`，并点名「**这块 gap 12px**」。
+          · **`leading-5`(20px) → `leading-[18px]`**：行高是这次唯一要改的值。
+          · **`gap-x-3` 本来就等于 12px，没动**（他念的 12 跟现值同数，别「顺手」再调一档）。
+          · `gap-y-1.5`（换行后的行距 6px）**他没提，没动**；`flex-wrap` 同理。
+          · 每段自己的 `flex items-center gap-1` 就是样式里那个 `display:flex / align-items:center`。
+          · ⚠️ 设计稿里这行还有一项 **`V1.0`（技能当前版本）**，**仍然没渲染**：
+            引擎侧没有这个字段（`SkillProposalTarget` / manifest / record 都没版本号），
+            编一个不如不显示 —— **这是已知缺口，等他给数据源**。
+          · ⚠️ 支持文件那段**改成 0 也显示**：设计稿上是「0个支持文件」，
+            原来卡在 `supportFileCount > 0`，一条支持文件都没有时整段消失（他报「这块还少内容」）。
+            只保留 `record` 这个条件（inspect 还没回来时不显示，免得先闪一个 0）。 */}
+      <div className="mt-3 flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 text-[12px] leading-[18px] text-[#868686]">
+        <AuthorLine version={record?.proposedVersion} />
+        <MetaSeparator />
+        <span className="flex items-center gap-1">
+          <ClockIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          {formatEditedAt(record?.updatedAt ?? entry.updatedAt)}
+        </span>
+        {record && (
+          <>
+            <MetaSeparator />
+            {/* 文件夹图标 2026-10-23 换成项目自己的图标字体（用户点名 `icon-Nw_icon_wenjianjia1`）
+                —— 原来是 heroicons 的 `FolderIcon`（`h-3.5 w-3.5`）。
+                ⚠️ **大小写别抄错**：这个是 `Nw`，搜索框那颗是 `NW`（`icon-NW_icon_sousuo`），
+                图标字体类名区分大小写，抄错就是一格空白。
+                尺寸仍按 `h-3.5` 那一档 = 14px ⇒ 图标字体是文本，走 `text-[14px] leading-none`
+                （跟搜索框那处同一手法）。
+                ⚠️ **外面的 `span` 必须留着**：图标与「N 个支持文件」是同一个小分组，
+                  间距靠这个 `span` 自己的 `gap-1`（4px）；拆开直接挂在元信息行上的话，
+                  两者会变成父级 flex 的两个子项、被 `gap-x-3` 拉开成 12px。 */}
+            <span className="flex items-center gap-1">
+              <i
+                className="iconfont icon-Nw_icon_wenjianjia1 shrink-0 text-[14px] leading-none"
+                aria-hidden="true"
+              />
+              {supportFileCount} 个支持文件
+            </span>
+          </>
+        )}
+      </div>
+
+      {/* 正文块：浅灰圆角、**吃满剩余高度**（`flex-1`），内容自己滚。
+          底部那道渐隐是**遮罩**不是装饰：滚动到底时最后一行会被冲淡，暗示「下面还有」。
+          ⚠️ 渐隐色必须跟正文块底色一致（`#F3F4F6` → 同色 0 alpha），
+          写 `to-transparent` 会插值出黑色、中间透出一层灰。
+          ⚠️ **2026-10-23 上间距 20px→16px**（用户：「这块上间距 16px」）⇒ `mt-5`→**`mt-4`**。
+          ⚠️ **高度他不给固定值**（「这块的高度直接剩余拉伸就行了」）⇒ 保持 `flex-1`，
+          别改成 `h-[Npx]`：上面按钮行那 8px（`mt-6`→`mt-4`）和根容器底部收掉的 12px
+          都由这里消化 —— 固定高会把这些留成空档。
+          ⚠️ **底色当天从 `#F7F7F7` 换成 `#F3F4F6`**：用户给的 `#F3F4F6` 是**内层滚动容器**的，
+          但内层 `h-full` 铺满整块 ⇒ 两层不同色的话，下面这层只会在 loading / 报错态露出来，
+          而底部那道渐隐是照着本层底色画的 ⇒ 不一起换就会在滚动到底时透出一条 `#F7F7F7` 的带子。
+          **渐隐色永远跟着本层底色走，改一个必须改另一个**（含 `to-` 那端的 0 alpha 同色）。 */}
+      <div className="relative mt-4 min-h-0 flex-1 overflow-hidden rounded-2xl bg-[#F3F4F6]">
+        {detailLoading && !detail ? (
+          <div className="py-10 text-center text-[13px] text-[#868686]">正在读取提案内容…</div>
+        ) : detailError ? (
+          <div className="py-10 text-center text-[13px] text-destructive">{detailError}</div>
+        ) : (
+          // ⚠️ **2026-10-23 用户给了这一层的底色与内边距**：背景 `#F3F4F6`、
+          // `padding: 12px 16px 0`（上 12 / 左右 16 / **下 0** —— 底部留白由那道渐隐遮罩顶掉）。
+          // 原来是 `px-5 py-4`（20/16 全对称）。
+          // ⚠️ **下面那个 `<pre>` 必须显式清样式** —— `index.css` 里有一条全局
+          // `pre { background-color: var(--lobster-surface-raised); padding: 1em !important;
+          //  margin: 1em 0 !important; }`，也就是它一直自带浅灰底 + 13px 内边距 + 上下 13px 外距。
+          // 不清掉的话，这层的 12px 上方留白会叠成 `12 + 13(margin) + 13(padding) = 38px`。
+          // · `bg-transparent`（普通类就够：类选择器特异性高于 `pre` 元素选择器）；
+          // · `!m-0 !p-0` **必须带 `!`**：全局那条是 `!important`，普通工具类打不过
+          //   （Tailwind 3.4 的写法是**前缀** `!`，不是后缀）。
+          // · ⚠️ **正文字阶当天又改了一版**（用户：「里面字体样式……」）：12px / normal / 22px /
+          //   字距 0 / `#3D3D3D` ⇒ 原来是 13px / 26px / `#585858`，**三个值全改**
+          //   （13→12、26→22、`#585858`→`#3D3D3D`）。`font-sans` 保留（设计稿那行 `PingFang SC`
+          //   是导出时附带的字体族，本模块一贯不动这个类）。
+          <div className="h-full overflow-y-auto bg-[#F3F4F6] pt-3 px-4 pb-0">
+            <pre className="whitespace-pre-wrap bg-transparent !m-0 !p-0 font-sans text-[12px] leading-[22px] tracking-normal text-[#3D3D3D]">
+              {detail?.content ?? ''}
+            </pre>
+          </div>
+        )}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-[#F3F4F6] to-[#F3F4F600]"
+        />
+      </div>
+
+      {/* 按钮行。按设计稿靠右排（`justify-end`），左边**不留状态原因文字**（旧版在那儿写过 statusReason，
+          设计稿这版没有；状态原因仍可由右上角状态行与「已隔离 / 已过时」本身看出）。
+          ⚠️ **2026-10-23 上间距 24px→16px**（用户：「这块上间距 16px」）⇒ `mt-6`→**`mt-4`**。
+          「底部对齐」不靠本行自己 —— 它排在根容器的 `pb-1` 之上，上面正文块 `flex-1`
+          把剩余高度全吃掉 ⇒ 这一行自然停在底部（**别给根容器换回居中/两端对齐**）。 */}
+      <div className="mt-4 flex shrink-0 items-center justify-end gap-3">
+        {isPending ? (
+          <>
+            <button
+              type="button"
+              onClick={() => onReject(entry)}
+              disabled={!canAct}
+              title={detail?.revisionHash ? undefined : '尚未取到提案版本哈希，无法不采纳'}
+              className={`${PROPOSAL_ACTION_BUTTON_CLASS} border border-border bg-surface text-foreground transition-colors hover:bg-surface-raised`}
+            >
+              不采纳
+            </button>
+            <button
+              type="button"
+              onClick={() => onAdjust(entry)}
+              disabled={busy}
+              className={`${PROPOSAL_ACTION_BUTTON_CLASS} border border-border bg-surface text-foreground transition-colors hover:bg-surface-raised`}
+            >
+              修改
+            </button>
+            <button
+              type="button"
+              onClick={() => onApply(entry)}
+              disabled={!canAct}
+              title={detail?.revisionHash ? undefined : '尚未取到提案版本哈希，无法采纳'}
+              className={`${PROPOSAL_ACTION_BUTTON_CLASS} bg-foreground text-background transition-opacity hover:opacity-90`}
+            >
+              采纳
+            </button>
+          </>
+        ) : (
+          <span className="text-[13px] text-[#868686]">该提案已处理，不能撤销</span>
+        )}
+      </div>
+    </div>
+  );
+};
+
+export default ProposalDetail;

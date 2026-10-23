@@ -1,16 +1,35 @@
 /**
  * 【设计走查用假数据】—— 界面还原阶段用来把进化工坊铺满，**不接引擎**。
  *
- * 为什么要有这个文件：引擎侧 skills.proposals.* 已经接好了，但真实环境里引擎还没扫出提案，
+ * ⚠️ **2026-10-23 已停用**（用户：「不要假数据了，整体需求逻辑打通」）：
+ * `WorkshopView` 里的 `DEMO_MODE` 常量与七处短路全部删除，本文件**已经没有任何 import**
+ * ⇒ 不进包、界面上看不到它。文件先留着（git 里本来也有），要删随时删。
+ * **别再往这里加数据，也别再让界面回落到它**。
+ *
+ * 为什么当初要有这个文件：引擎侧 skills.proposals.* 已经接好了，但真实环境里引擎还没扫出提案，
  * 界面上什么都看不到，没法跟设计稿比对。所以先用这一组假数据把「待处理 / 看板」两个 tab、
  * 缩略卡条、五种状态都撑起来。
  *
- * 设计定稿、引擎里真有提案之后，**连同 WorkshopView 里的 DEMO_MODE 常量一起删掉本文件**。
  * 别把它变成常态化兜底：一旦引擎真返回空列表，界面应该老老实实显示空态，
  * 而不是拿假提案骗用户（那会让「采纳」变成假动作）。
  *
  * 数字口径对着设计稿来：已审阅 145 个会话 / 已进化 36 个 SKILLS / 6 个 SKILLS 等待中。
  * 「已进化」是前端按 skillKey 去重数 applied 提案，所以 applied 这里必须铺满 36 个不同技能。
+ *
+ * ⚠️ **中文/英文的分工（2026-10-23 用户：「标题都改成英文」）**：
+ * 设计稿的标题是**两行** —— 上面英文 `Office-output-verification`、下面中文 `办公文档输出验证`。
+ * 所以这里：**`title` 一律写英文 slug**（大卡标题、缩略卡标题、看板左栏列表项都取它），
+ * **`skillName` 保持中文**（就是下面那行中文名）。
+ * · 英文是**连字符连接的短 slug，不是人话**（`Office-output-verification` 而不是
+ *   `Office output verification`）—— 设计稿就是这种形态，首字母大写、词间 `-`；
+ * · `title` 与 `skillName` **不再是同一个值**了，改任意一条别连带改另一条；
+ * · **`skillKey` / `skillDir` 仍由 `skillName`（中文）生成**（见 `skillKeyOf`）。
+ *   真实引擎那边 key 应该是英文目录名，但改它要连带动 applied 的 36 个去重口径，
+ *   这次没动 —— 演示数据的 key 长什么样不影响界面。
+ * · 详情正文（`content` 里 `# 办公文档输出验证` 那些 markdown）**没改**，还是中文：
+ *   那是正文块里的内容，不在用户点名的两处标题上。
+ * · 英文名全是**按中文意译的**，不是从引擎拿的 —— 真实环境里 `title` 由引擎生成
+ *   （`Create X` / `Update X` 那种机器串，展示层会剥前缀，见 `displayProposalTitle`）。
  */
 import type {
   SkillHistoryScanResult,
@@ -59,7 +78,7 @@ const PENDING_SEEDS: DemoSeed[] = [
     id: 'demo-1',
     kind: 'update',
     status: 'pending',
-    title: '办公文档输出验证',
+    title: 'Office-output-verification',
     skillName: '办公文档输出验证',
     description:
       '验证生成的 Word、PPT 文件，尤其适用于未安装 Office 或 LibreOffice 的环境，以及交付前的检查；核对 XML 文件、幻灯片、表格和媒体结构。',
@@ -92,7 +111,7 @@ const PENDING_SEEDS: DemoSeed[] = [
     id: 'demo-2',
     kind: 'create',
     status: 'pending',
-    title: '产品原型交互审查',
+    title: 'Prototype-interaction-review',
     skillName: '产品原型交互审查',
     description: '梳理页面操作流程，发现入口不清、反馈缺失和状态不明确的地方。',
     goal: '把原型走查变成固定动作，不依赖当时的状态和记性。',
@@ -119,7 +138,7 @@ const PENDING_SEEDS: DemoSeed[] = [
     id: 'demo-3',
     kind: 'create',
     status: 'pending',
-    title: '设计规范自动沉淀',
+    title: 'Design-spec-distillation',
     skillName: '设计规范自动沉淀',
     description: '从历史设计讨论中提取反复确认的尺寸、样式和交互约定，形成可复用条目。',
     goal: '让每次讨论出来的约定不再散落在聊天记录里。',
@@ -148,7 +167,7 @@ const PENDING_SEEDS: DemoSeed[] = [
     id: 'demo-4',
     kind: 'update',
     status: 'pending',
-    title: '响应式布局适配优化',
+    title: 'Responsive-layout-adaptation',
     skillName: '响应式布局适配优化',
     description: '分析不同窗口宽度下的布局表现，优化卡片排列、内边距与断点切换。',
     goal: '窄窗口下不出现挤压、截断和横向滚动条。',
@@ -171,7 +190,7 @@ const PENDING_SEEDS: DemoSeed[] = [
     id: 'demo-5',
     kind: 'create',
     status: 'pending',
-    title: '设计评审意见汇总',
+    title: 'Design-review-consolidation',
     skillName: '设计评审意见汇总',
     description: '合并多轮评审中的意见，标出冲突与遗漏，输出可执行的修改清单。',
     goal: '避免同一份稿子被不同的人来回改。',
@@ -193,7 +212,7 @@ const PENDING_SEEDS: DemoSeed[] = [
     id: 'demo-6',
     kind: 'update',
     status: 'pending',
-    title: '交付前自检清单',
+    title: 'Pre-delivery-checklist',
     skillName: '交付前自检清单',
     description: '在交付前核对命名、导出格式与版本号，避免重复沟通。',
     goal: '让交付物一次到位。',
@@ -206,44 +225,50 @@ const PENDING_SEEDS: DemoSeed[] = [
   },
 ];
 
-/** 已进化技能名。36 个不同 skillKey，对上设计稿的「已进化 36 个 SKILLS」。 */
-const EVOLVED_SKILL_NAMES = [
-  '会议纪要结构化',
-  '需求文档拆解',
-  '竞品分析框架',
-  '数据看板搭建',
-  '周报自动生成',
-  '客户反馈归类',
-  '测试用例补全',
-  '接口文档同步',
-  '版本发布清单',
-  '灰度回滚预案',
-  '日志排查手册',
-  '性能瓶颈定位',
-  '图片批量压缩',
-  'PPT 版式规范',
-  '表格公式校验',
-  '邮件模板管理',
-  '合同条款比对',
-  '发票信息核对',
-  '行程安排优化',
-  '报销单据整理',
-  '知识库条目归档',
-  'FAQ 自动应答',
-  '培训材料编排',
-  '招聘 JD 生成',
-  '简历初筛规则',
-  '面试题库维护',
-  '员工入职引导',
-  '绩效考核表生成',
-  '项目排期估算',
-  '任务优先级排序',
-  '会议邀请模板',
-  '数据口径对齐',
-  '埋点方案设计',
-  'A/B 实验复盘',
-  '用户访谈提纲',
-  '视觉走查清单',
+/**
+ * 已进化技能：`[中文名, 英文标题]`。36 个不同 skillKey，对上设计稿的「已进化 36 个 SKILLS」。
+ *
+ * 2026-10-23 用户要求「**标题都改成英文**」（见 `PENDING_SEEDS` 上方那段注），
+ * 所以这里用元组把中英绑在一起，而不是两个并列数组 —— 并列数组一旦哪边漏一项，
+ * 后面全部**错位**，而错位在界面上只表现为「名字对不上」、很难一眼看出。
+ */
+const EVOLVED_SKILLS: ReadonlyArray<readonly [name: string, titleEn: string]> = [
+  ['会议纪要结构化', 'Meeting-notes-structuring'],
+  ['需求文档拆解', 'Requirement-decomposition'],
+  ['竞品分析框架', 'Competitor-analysis-framework'],
+  ['数据看板搭建', 'Data-dashboard-setup'],
+  ['周报自动生成', 'Weekly-report-generation'],
+  ['客户反馈归类', 'Customer-feedback-triage'],
+  ['测试用例补全', 'Test-case-completion'],
+  ['接口文档同步', 'API-doc-sync'],
+  ['版本发布清单', 'Release-checklist'],
+  ['灰度回滚预案', 'Canary-rollback-plan'],
+  ['日志排查手册', 'Log-troubleshooting-guide'],
+  ['性能瓶颈定位', 'Performance-bottleneck-locating'],
+  ['图片批量压缩', 'Batch-image-compression'],
+  ['PPT 版式规范', 'PPT-layout-spec'],
+  ['表格公式校验', 'Spreadsheet-formula-check'],
+  ['邮件模板管理', 'Email-template-management'],
+  ['合同条款比对', 'Contract-clause-comparison'],
+  ['发票信息核对', 'Invoice-info-verification'],
+  ['行程安排优化', 'Itinerary-optimization'],
+  ['报销单据整理', 'Expense-receipt-organizing'],
+  ['知识库条目归档', 'Knowledge-base-archiving'],
+  ['FAQ 自动应答', 'FAQ-auto-reply'],
+  ['培训材料编排', 'Training-material-authoring'],
+  ['招聘 JD 生成', 'Job-description-generation'],
+  ['简历初筛规则', 'Resume-screening-rules'],
+  ['面试题库维护', 'Interview-question-bank'],
+  ['员工入职引导', 'Employee-onboarding-guide'],
+  ['绩效考核表生成', 'Performance-review-form'],
+  ['项目排期估算', 'Project-schedule-estimation'],
+  ['任务优先级排序', 'Task-priority-ranking'],
+  ['会议邀请模板', 'Meeting-invite-template'],
+  ['数据口径对齐', 'Metric-definition-alignment'],
+  ['埋点方案设计', 'Tracking-plan-design'],
+  ['A/B 实验复盘', 'AB-test-retrospective'],
+  ['用户访谈提纲', 'User-interview-outline'],
+  ['视觉走查清单', 'Visual-walkthrough-checklist'],
 ];
 
 /** 另外铺两种终态，让「看板」tab 的各个筛选都不至于空着。 */
@@ -252,7 +277,7 @@ const OTHER_SEEDS: DemoSeed[] = [
     id: 'demo-r1',
     kind: 'update',
     status: 'rejected',
-    title: '日程冲突自动提醒',
+    title: 'Calendar-conflict-alert',
     skillName: '日程冲突自动提醒',
     description: '在创建日程时检查与既有安排的重叠，并给出调整建议。',
     waitedMs: 8 * DAY,
@@ -263,7 +288,7 @@ const OTHER_SEEDS: DemoSeed[] = [
     id: 'demo-r2',
     kind: 'create',
     status: 'rejected',
-    title: '语音转写后自动分段',
+    title: 'Transcript-auto-segmentation',
     skillName: '语音转写后自动分段',
     description: '把长段转写文本按话题切分，并补上小标题。',
     waitedMs: 11 * DAY,
@@ -274,7 +299,7 @@ const OTHER_SEEDS: DemoSeed[] = [
     id: 'demo-q1',
     kind: 'create',
     status: 'quarantined',
-    title: '外部接口批量探测',
+    title: 'External-endpoint-probe',
     skillName: '外部接口批量探测',
     description: '批量请求外部地址并汇总可用性结果。',
     waitedMs: 9 * DAY,
@@ -288,7 +313,7 @@ const OTHER_SEEDS: DemoSeed[] = [
     id: 'demo-s1',
     kind: 'update',
     status: 'stale',
-    title: '本地文件批量重命名',
+    title: 'Local-file-batch-rename',
     skillName: '本地文件批量重命名',
     description: '按规则批量调整文件名并生成映射表。',
     waitedMs: 13 * DAY,
@@ -298,14 +323,15 @@ const OTHER_SEEDS: DemoSeed[] = [
 ];
 
 const appliedSeeds = (): DemoSeed[] =>
-  EVOLVED_SKILL_NAMES.map((name, index) => ({
+  EVOLVED_SKILLS.map(([name, titleEn], index) => ({
     id: `demo-a${index + 1}`,
     kind: 'update' as const,
     status: 'applied' as const,
-    title: name,
+    // 标题走英文、skillName 留中文：界面上「英文标题 + 中文名」是两行（见 ProposalBoard）。
+    title: titleEn,
     skillName: name,
     description: `从历史会话中归纳出「${name}」的执行步骤与检查项。`,
-    // 分散在过去两三周，让列表页的「今天 / 本周较早时候」两段都有内容。
+    // 分散在过去两三周，让列表页的「今天 / 更早」两段都有内容。
     waitedMs: 2 * DAY + index * 9 * HOUR,
     proposedVersion: 'v1',
   }));

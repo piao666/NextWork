@@ -8,8 +8,10 @@
  * - **本视图是侧边栏主视图，不是浮层弹窗**（`App.tsx` 里 mainView === 'workshop'）。
  *   设计稿 22 画的是弹窗形态、23/26 画的是独立界面形态，**以 23/26 为准**：铺满内容区、
  *   无遮罩、左侧边栏始终可见。别再加回 Modal。
- * - 内容区**固定 972 宽**，窗口再宽也不跟着变，只在内容区里居中留白；
- *   所以内层容器是 972 + 左右各 24 内边距 = `max-w-[1020px] mx-auto`。
+ * - ⚠️ **内容区宽度：设计稿写的是「固定 972、窗口再宽也不跟着变」，但 2026-10-23 用户
+ *   两次要求跟随窗口**（先「右侧要能吃满客户端屏幕」给看板、再「这块宽度为啥没 100%」
+ *   给待处理）⇒ **两屏现在都是 100%，`max-w-[1020px]` 与 `mx-auto` 都已去掉**。
+ *   设计稿那条口径**当前不再生效**，别再按它把封顶加回去（历史原委见下面那层的注释）。
  * - **≤960** 才开始响应式，做法是隐藏部分次要内容（hero 插画、上次扫描文字、
  *   tab 图标），不是重排主结构。
  *   **断点为什么是 960 而不是设计稿写的 540**：媒体查询量的是**视口**宽度，而内容区
@@ -67,12 +69,10 @@ import {
   type SkillHistoryScanResult,
   type SkillProposalInspectResult,
   type SkillProposalManifestEntry,
-  type SkillProposalStatus,
   type SkillWorkshopSettings,
 } from '../../../shared/skills/workshop';
 import Toast from '../common/Toast';
 import AdjustProposalDialog from './AdjustProposalDialog';
-import { DEMO_DETAILS, DEMO_HISTORY, DEMO_PROPOSALS, DEMO_SETTINGS } from './demoData';
 import ProposalBoard from './ProposalBoard';
 import ProposalList from './ProposalList';
 import { BOARD_CARD_COLUMN_CLASS, countEvolvedSkills, countPending } from './proposalView';
@@ -100,14 +100,18 @@ const ILLUSTRATION_IMAGE = `${import.meta.env.BASE_URL}skill/IdentIficon.webp`;
 type WorkshopTabKey = 'pending' | 'board';
 
 /**
- * 【设计走查开关】true 时全部走本地演示数据（demoData.ts），一次 IPC 都不发。
+ * 【已停用】原来的设计走查开关 `DEMO_MODE`（true 时全部走 `demoData.ts`、一次 IPC 都不发）
+ * 于 2026-10-23 **撤掉了**（用户：「不要假数据了，整体需求逻辑打通」）。
  *
- * 为什么要有它：引擎侧 skills.proposals.* 已经接好了，但真实环境里还没扫出提案，
- * 界面空着没法跟设计稿比对。设计定稿、引擎里真有提案之后，把这个常量改成 false
- * 并删掉 demoData.ts —— 别让它变成常态化兜底，真列表为空时应该老实显示空态，
- * 否则「采纳」会变成一个用户以为生效、实际什么都没发生的假动作。
+ * · 七处短路全部删除，现在**所有读写都走引擎** `skills.proposals.*`；
+ * · `demoData.ts` **文件暂时留着没删**（git 里也有，随时可切回走查）；
+ *   它已经没有任何 import ⇒ **不会进包**，但别再往它里面添数据；
+ * · ⚠️ 撤掉之后界面必须自己扛住**空列表**：引擎里一条提案都没有时，
+ *   待处理页与看板页都只有空态 —— 这条路径以前被 DEMO_MODE 遮着，**从没走过**。
+ *
+ * 特别提醒（当时写这个开关的原因，现在仍然成立）：**真列表为空时应该老实显示空态**，
+ * 不能让「采纳」变成用户以为生效、实际什么都没发生的假动作。
  */
-const DEMO_MODE = true;
 
 /**
  * 「待处理 / 看板」两个 tab。
@@ -203,10 +207,6 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
   };
 
   const loadList = useCallback(async (): Promise<SkillProposalManifestEntry[]> => {
-    if (DEMO_MODE) {
-      setProposals(DEMO_PROPOSALS);
-      return DEMO_PROPOSALS;
-    }
     setListLoading(true);
     setListError(null);
     try {
@@ -228,11 +228,6 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
 
   const loadDetail = useCallback(
     async (proposalId: string, force = false): Promise<SkillProposalInspectResult | null> => {
-      if (DEMO_MODE) {
-        const demo = DEMO_DETAILS[proposalId] ?? null;
-        if (demo) setDetails((prev) => ({ ...prev, [proposalId]: demo }));
-        return demo;
-      }
       if (!force && detailsRef.current[proposalId]) return detailsRef.current[proposalId];
       setDetailLoadingId(proposalId);
       setDetailError(null);
@@ -256,10 +251,6 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
   );
 
   const loadHistory = useCallback(async () => {
-    if (DEMO_MODE) {
-      setHistory(DEMO_HISTORY);
-      return;
-    }
     try {
       const response = await window.electron.skillWorkshop.historyStatus();
       if (response?.success && response.data) setHistory(response.data);
@@ -269,10 +260,6 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
   }, []);
 
   const loadSettings = useCallback(async () => {
-    if (DEMO_MODE) {
-      setSettings(DEMO_SETTINGS);
-      return;
-    }
     try {
       const response = await window.electron.skillWorkshop.getSettings();
       if (response?.success && response.data) setSettings(response.data);
@@ -365,8 +352,6 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
     successMessage: string | null,
     /** 成功后是否往前跳一条待处理（待处理页的「采纳 / 不采纳」要跳，看板里点的不用）。 */
     advance = false,
-    /** 演示模式下把这条提案置成的终态。真数据下用不上——状态由引擎给。 */
-    demoStatus: SkillProposalStatus = 'applied',
     /**
      * 成功提示的样式。设计稿（25）里「采纳 / 修改」是绿勾（success），
      * 「不采纳」是灰色信息图标（info）——不采纳不是失败，别用红色，也别用绿勾。
@@ -376,25 +361,6 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
     if (busy) return;
     setBusy(true);
     try {
-      if (DEMO_MODE) {
-        // 演示数据上的动作只改本地 state：引擎里根本没有这些 proposalId，
-        // 真发 IPC 只会一律失败，界面上看起来就是坏的。
-        const demoDetail = await ensureDetail(proposalId);
-        if (!demoDetail?.revisionHash) {
-          notify('尚未取到提案版本哈希，请刷新后重试', 'error');
-          return;
-        }
-        const next = proposals.map((p) => (p.id === proposalId ? { ...p, status: demoStatus } : p));
-        setProposals(next);
-        setDetails((prev) => {
-          const current = prev[proposalId];
-          if (!current) return prev;
-          return { ...prev, [proposalId]: { ...current, record: { ...current.record, status: demoStatus } } };
-        });
-        if (successMessage) notify(successMessage, successType);
-        if (advance) advanceToNextPending(next.filter((p) => p.status === 'pending'), proposalId);
-        return;
-      }
       const detail = await ensureDetail(proposalId);
       const revisionHash = detail?.revisionHash;
       if (!revisionHash) {
@@ -425,7 +391,6 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
       // 「技能未采纳」那条设计稿里不带，别为了统一硬加。
       '技能已进化！',
       advance,
-      'applied',
     );
 
   /** 看板列表里的「拒绝」。 */
@@ -436,7 +401,6 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
         window.electron.skillWorkshop.reject({ proposalId: entry.id, expectedRevisionHash, reason: '已拒绝' }),
       '技能未采纳',
       false,
-      'rejected',
       // 「不采纳」在设计稿里是灰色信息图标，不是绿勾。
       'info',
     );
@@ -449,42 +413,8 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
         window.electron.skillWorkshop.reject({ proposalId: entry.id, expectedRevisionHash, reason: '不适合我' }),
       '技能未采纳',
       advance,
-      'rejected',
       'info',
     );
-
-  /** 评测：跑引擎侧评测器，结果直接告诉用户能不能采纳。 */
-  const handleEvaluate = (entry: SkillProposalManifestEntry) => {
-    if (DEMO_MODE) {
-      // 演示数据没有真评测器可跑。给一个代表性结论，别让按钮点下去毫无反应。
-      notify('评测通过，可以应用', 'success');
-      return Promise.resolve();
-    }
-    return runWriteAction(
-      entry.id,
-      async (expectedRevisionHash) => {
-        const response = await window.electron.skillWorkshop.evaluate({ proposalId: entry.id, expectedRevisionHash });
-        if (response?.success && response.data) {
-          const outcomes = response.data.evaluation.outcomes;
-          const blocking = outcomes.find((o) => o.result?.decision === 'block');
-          const needsRevision = outcomes.find((o) => o.result?.decision === 'revise');
-          if (blocking) {
-            notify(`评测未通过：${blocking.result?.decisionReason ?? blocking.evaluatorId}`, 'error');
-          } else if (needsRevision) {
-            notify(`评测建议修订：${needsRevision.result?.decisionReason ?? needsRevision.evaluatorId}`, 'info');
-          } else if (outcomes.length > 0) {
-            notify('评测通过，可以应用', 'success');
-          } else {
-            // 引擎没配评测器时 outcomes 为空。不能报「通过」——那等于替引擎打了包票。
-            notify('没有可用的评测器，未产出评测结论', 'info');
-          }
-        }
-        return response;
-      },
-      // 结论已在上面给过，别再补一条「评测完成」盖掉它。
-      null,
-    );
-  };
 
   /** 修改：提交修订请求，引擎起一个 agent run 生成新版本。 */
   const handleSubmitRevision = async (note: string) => {
@@ -492,13 +422,6 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
     if (!target || submittingRevision) return;
     setSubmittingRevision(true);
     try {
-      if (DEMO_MODE) {
-        // 演示数据没有真会话可投递，别假装跳进会话——只提示一句就关掉弹窗。
-        // 文案跟真实分支保持一致（设计稿 25：成功提示带感叹号）。
-        setAdjustTarget(null);
-        notify('技能已修改！', 'success');
-        return;
-      }
       const detail = await ensureDetail(target.id);
       const revisionHash = detail?.revisionHash;
       if (!revisionHash) {
@@ -545,17 +468,25 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
   /**
    * 顶栏的自主进化开关。乐观更新 + 失败回滚，别让界面停在没生效的值上。
    * 只有「自动发现提案」一项可配——其余字段引擎不支持，见文件头的说明。
+   *
+   * ⚠️ **成功 toast 于 2026-10-23 删过一次、当天又加回来了**：
+   * · 删：用户先说「自进化不要弹出这个 message，状态就这几个」，理由是开关本身就是状态显示；
+   * · 加回：用户随后「**自进化开启关闭的消息弹窗加回来**」+ 一张截图（绿勾 + 文案）。
+   *   **原话是「加回来」，所以文案与结构都按原版恢复**，没顺手改成别的样子。
+   *   ⚠️ **截图里那句是「自主进化已开启!」，代码原版是「已开启自主进化」**（词序不同、带感叹号）
+   *   —— 全仓（含历史）**从来没有过截图那句**，它多半来自别处的旧包或他手写示意。
+   *   我按**原版**文案恢复；**要改成截图那版说一声，一行的事**。
+   * · ⚠️ **播报位置跟原版不同：挪到了成功分支**。原版在乐观更新后**立刻**播报，
+   *   于是失败时会**先弹绿勾再弹红字**（「已开启自主进化」紧跟「保存失败…」）。
+   *   现在只有真存住了才播报，失败只剩下面那条 `explainFailure` ——
+   *   **用户能看到的成功提示没变**，只是不再出现自相矛盾的两连弹。
+   * · **失败那条必须留着**（`explainFailure`）：乐观更新已经先把 UI 拨过去了，
+   *   不报错的话失败会静默回滚，用户看到开关自己弹回来却不知道为什么。
    */
   const handleToggleAutonomous = async () => {
     if (!settings || savingSettings) return;
     const next = !settings.autonomousEnabled;
     const previous = settings;
-    if (DEMO_MODE) {
-      // 引擎里没有真配置可写，只改本地值把两种视觉状态都走查一遍。
-      setSettings({ ...settings, autonomousEnabled: next });
-      notify(next ? '已开启自主进化' : '已关闭自主进化', 'success');
-      return;
-    }
     setSavingSettings(true);
     setSettings({ ...settings, autonomousEnabled: next });
     try {
@@ -614,29 +545,99 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
     <>
       {/* 主视图铺满内容区，不再是浮层：没有遮罩、没有固定宽高，左侧边栏始终可见。
           设计稿 23（有数据）与 26（未开启引导）都是这个形态。
-          左右 24px（`px-6`）加在**这一层**：让顶栏和内容区共用同一道留白，
-          不用各自算（2026-10-23 用户要求）。
-          ⚠️ 但内层还有各自的左右留白，会**叠加**：顶栏 header 自己的 `px-6`、
-          看板列表的 `px-8` —— 加起来是 48/56px。缩略条那层已按用户要求去掉。
-          要彻底统一到这一层，还得把顶栏和看板列表那两处也去掉。 */}
-      {/* 主色氛围光（根容器这一层）：**只有一段**径向渐变 —— 蓝色 30% → 白色 0%
-          （2026-10-23 用户更正：「这里是一个径向渐变 蓝色30% 到白色0%」）。
-          几何取他先前给的 CSS 导出的第二段 `40% 43% at 50% 53%`；
-          第一次落地时我**把导出里的两段都铺在了根上**，用户指出其中一段（贴底那圈
-          `47% 25% at 50% 110%`）不属于这里 —— 它是「卡片底部」那道，已挪回下面的
-          `max-w-[1020px]` 卡片列容器（见那处的注释）。
+          ⚠️ **本层的 `px-6` 当天撤掉、又加了回来、最后改成「按 tab 分」**（2026-10-23，三条消息）：
+          · 先「`flex h-full min-h-0 flex-col overflow-hidden px-6`，这块的 padding」⇒ 我删了；
+          · 紧接着「这块左右padding改回来」⇒ **加回 `px-6`**（原样恢复，数值没变）；
+          · 再「**切换到看板界面的时候**……隐藏左右padding」⇒ **看板 tab 下不挂 `px-6`**。
+          ⇒ 最终 `px-6` 跟氛围光**同一支条件**：`看板 ? '' : 'px-6 + 渐变'`。
+          **看板是左右分栏的实底工作区**（跟那段渐变不挂是同一个理由），
+          左右留白交给**左栏自己的 `px-5`**（这也是他给左栏那 20px 的用处）。
+          · ⚠️ **纵向没跟着分**：同一批删掉的 `pt-4`（内容容器那处）他**没提**，保持删除状态
+            —— 看板那屏的上边留白靠左栏自己的 `py-4` 顶。
+          · ⚠️ **「待处理」屏下的左边界仍是两层叠加的 44px**（本层 24 + 左栏 20）；
+            看板屏下则是**单层 20px**。**两屏口径不同是刻意的，别去「统一」它们。**
+          · 连带：`ProposalBoard` 缩略条那对 `-mx-6 px-6` 的理由**依旧成立** ——
+            它只出现在「待处理」屏（`看板` 分支下根本不渲染），而那屏本层带着 `px-6`。 */}
+      {/* 主色氛围光（根容器这一层）—— 中部那段：蓝色 30% → 白色 0%。
+          2026-10-23 用户连着给了**六句**，拼起来才定住这两段光的形态：
+          ①「这块咱之前不是说了么？**背景色去掉**」→ 删的是 `bg-background`（纯色底），
+            **渐变保留**；
+          ② 指着卡片列那层（只有渐变、没有 `bg-background`）又说「这块背景色去掉」
+            → 我判成「那段 20% 渐变是多余的」**给删了 —— 判错了**；
+          ③「**按照设计这块定位的，这里是一个径向渐变 蓝色30% 到白色0%**」
+            → 该句说的是**它当时正指着的那一处**（本层），不是「全设计只有一段」；
+          ④ 用户补了 **Figma 截图**（红箭头指内容区底部中间，色标 `294AFB 20% → 0%`）
+            → 卡片列那段**加回来**；
+          ⑤⑥ 是本层圆心位置的两次调整（见下方）。
+          ⚠️ **「背景色」在两层上指的不是同一个东西**（本层 = `bg-background`；
+            卡片列那层 = 我当时**误判**成多余的渐变）。**别拿一句去套另一句**，
+            也别把 ③ 的「**一个**」当成全局量词 —— 我这两步都套错过，
+            结果是**两段渐变被我删了两轮**（第一轮两段全删、第二轮删卡片列那段），
+            每次都要用户再补一句/一张图才回滚。**涉及删东西时，话没说全就先不删。**
+          · **设计里一共两段**：本层 `40% 43% at 50% 53%`（30%）+
+            卡片列那层 `47% 25% at 50% 110%`（20%，贴底、界面底部中间）。
+            **两段都要有** —— 我一度把卡片列那段删了，用户随后用 Figma 截图把它要了回来。
+          · 几何基数取 `40% 43% at 50% 53%`（用户先前给的 CSS 导出第二段），
+            但 **2026-10-23 用户看真机截图后要求整体平移**：
+            「**中间这部分背景，我感觉应该整体向下，整体向左 60px**」
+            ⇒ `at calc(50% - 60px) calc(53% + 60px)`，圆心**左 60px、下 60px**。
+            · 用 `calc()` 而不是换算成百分比：**他要的是固定像素位移**，
+              而百分比是宽度的函数 —— 换算成 `≈45.2%` 之类，窗口一宽就又不准了。
+            · **向下那一份是我按同量补的**（他只对「向左」给了 60px，
+              另半句「**或者减少这么多**」读着像「这个量可以小一点」）。
+              **两个方向都是 60px，他要减就说个数**；只减一个方向也行
+              （`calc(50% - 60px) calc(53% + 20px)` 这种）。
+            · ⚠️ Tailwind 的 arbitrary value 里**空格必须写成 `_`**，且
+              `calc()` 内运算符**两侧的空格不能省**（CSS 语法要求）⇒ 落成
+              `at_calc(50%_-_60px)_calc(53%_+_60px)`；探针验过生成的 CSS 是
+              `at calc(50% - 60px) calc(53% + 60px)`。
           · 收尾按用户原话写 `#ffffff00`（白色 0 alpha），不写 `transparent`：
-            两者在 CSS 里按预乘 alpha 插值其实等价，但用户点名了「白色」，
+            两者按预乘 alpha 插值其实等价，但用户点名了「白色」，
             写同色透明也跟本文件另一处渐隐（`to-[#ffffff00]`）的口径一致。
           · 起点走 `color-mix(in_srgb,var(--lobster-primary)_30%,transparent)`
             而不是写死 `#294afb4d`：`--lobster-primary` 浅色下就是 `#294afb`，
             渲染结果一样，但换主题时这层雾会跟着主色走。
-          · `bg-background` 给 background-color、`bg-[radial-gradient(...)]` 给 background-image，
-            两者叠加，不冲突。 */}
-      <div className="flex h-full min-h-0 flex-col overflow-hidden bg-background bg-[radial-gradient(40%_43%_at_50%_53%,color-mix(in_srgb,var(--lobster-primary)_30%,transparent)_0%,#ffffff00_100%)] px-6">
+          · `bg-background` **已删**（①）：它整块不透明、会把外层盖住，而且与渐变叠着没有意义。
+          ⚠️ **`看板` tab 下整层渐变都不挂**（2026-10-23 用户：「切换到看板 tab 的时候，
+            这块底下咱刚才加的两个背景渐变去掉」）—— 看板是左右分栏的实底工作区，
+            要干净的白底；氛围光是 `待处理` 那屏（hero 卡 + 大卡列）的装饰。
+            **两段要一起去掉**（本层这段 + 卡片列那层那段），别只关一处、留下半张脸。
+          ⚠️ **后来 `px-6` 也并进了同一支条件**（用户：「切换到看板界面的时候……
+            隐藏左右 padding」）⇒ 看板那屏本层**什么都不加**（没 padding、没渐变），
+            左右留白交给左栏自己的 `px-5`。
+            · 这两条并成一支**不是为了省代码**，是因为理由相同：看板是自成一体的分栏工作区，
+              外层那些「整屏铺开」的装饰都该让位。
+            · ⚠️ **顶栏（标题 / 分段控件 / 开关）跟着一起贴到窗口左右边缘** —— 他知道，
+              看板那屏的左边线本来就由左栏的 `px-5` 定，顶栏不再跟内容对齐。 */}
+      <div
+        className={`flex h-full min-h-0 flex-col overflow-hidden ${
+          activeTab === 'board'
+            ? ''
+            : 'px-6 bg-[radial-gradient(40%_43%_at_calc(50%_-_60px)_calc(53%_+_60px),color-mix(in_srgb,var(--lobster-primary)_30%,transparent)_0%,#ffffff00_100%)]'
+        }`}
+      >
         {/* 顶栏：左标题 / 中分段切换 / 右状态与开关。左右都用 flex-1 才能让 tab 落在正中。 */}
-        {/* 顶栏 pb-3(12px)：下面那个内容容器距上面 12px。 */}
-        <header className="flex shrink-0 items-center gap-3 px-6 pb-3 pt-4 max-[960px]:px-4">
+        {/* ⚠️ **顶栏自己的 `px-6` 已去掉**（2026-10-23 按看板设计稿）：它跟根容器的 `px-6`
+            会叠成 48px，而设计稿里「进化工坊」标题、状态 tab 胶囊、内容块**共用同一条左边的留白线**。
+            整条链路的左右留白**由根容器的 `px-6` 统一给 —— 但只在非看板 tab 下**
+            （`px-6` 被撤过、加回来、最后跟渐变并成按 tab 分的一支，见上）。
+            · ⚠️ **所以看板那屏顶栏是贴窗口左右边缘的**（本层没 padding 了），
+              而内容区左边界由左栏的 `px-5` 给 ⇒ **顶栏与内容不对齐，是刻意的**。
+            · `待处理` 那屏的顶栏则与内容对齐（都吃本层的 `px-6`）。
+            · `ProposalList` 早先去掉的 `px-8` 不用加回来（就是为消除叠加去的）；
+              `ProposalBoard` 缩略条的 `-mx-6 px-6` 照旧抵消本层的 24px，
+              **它只在 `待处理` 那屏渲染，那屏本层有 `px-6` ⇒ 理由依旧成立**。 */}
+        {/* 顶栏 pb-3(12px)：下面那个内容容器距上面 12px。
+            ⚠️ **看板 tab 下这里自己补 `px-6`（24px）**（2026-10-23 用户：「tab 是看板界面的时候：
+            `flex shrink-0 items-center gap-3 pb-3 pt-4`……左右 padding 24px」）——
+            因为根容器那 `px-6` 在看板下**不挂**，顶栏会一直贴到窗口边；这一条把它补回来。
+            · **待处理那屏不加**（根容器已经给了 24px，加了会叠成 48px）。
+            · ⚠️ **跟左栏内容对齐**：左栏自己的 padding 当天从 `px-5`(20) 改成了 `px-6`(24)
+              ⇒ **两边都是 24px**，「进化工坊」标题与下面左栏第一张卡片对得齐
+              （曾差 4px，已消解 —— **别再单独动其中一处**）。 */}
+        <header
+          className={`flex shrink-0 items-center gap-3 pb-3 pt-4 ${activeTab === 'board' ? 'px-6' : ''}`}
+        >
           <div className="flex min-w-0 flex-1 items-center">
             <h1 className="truncate text-[16px] font-medium leading-[22px] text-foreground">进化工坊</h1>
           </div>
@@ -843,24 +844,88 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
           </div>
         </header>
 
-        {/* 内容区列容器：`max-w-[1020px]` 封顶宽度、`flex-1` 吃掉剩余高度。
+        {/* 内容区列容器：`flex-1` 吃掉剩余高度。
             **2026-10-23 去掉了左右内边距（原 `px-6 max-[960px]:px-4`）**：左右那 24px
             现在由各块自己管（大卡的列容器、底部缩略条的 `px-6`），两层叠起来会变成 48px，
             卡条会离内容区边界远一截。
             **`mx-auto` 也一并去掉**（用户明确要求「左右 margin 去掉」）：所以宽屏下整块
-            从**靠左**开始排，不再居中——`max-w-[1020px]` 保留，它只封顶宽度。
-            要还原居中就把 `mx-auto` 加回来。
+            从**靠左**开始排，不再居中。要还原居中就把 `mx-auto` 加回来。
 
-            ⚠️ **底色已不在这层了**：这里原本自己铺着一底主色氛围光，是我按
-            `进化工坊_设计稿确认/23.png` 逐点采样反推出来的（当时还据此把第二段判成「设计稿里
-            不存在」而删掉）。**同一天稍后用户直接给了设计稿的 CSS 导出**，两段 radial-gradient
-            都挂在**根帧**上，位置/尺寸/alpha 跟我反推的不是一套（导出是 `47% 25% at 50% 110%`
-            20% + `40% 43% at 50% 53%` 30%，我采样那版是 `32% 10% at 50% 100%` 11%）。
-            **以导出为准**：氛围光整体上移到根容器（见上面的长注释），这一层的背景类已删。
-            采样错在哪：我只采了**内容区**这一块的剖面，而那段中部底光铺的是**整帧**，
-            范围一大就摊薄到看不出来了；「采不到」不等于「不存在」。
-            现在这层是透明的，别再把氛围光加回来 —— 会和根上那两段叠成双份。 */}
-        <div className="flex min-h-0 w-full max-w-[1020px] flex-1 flex-col pb-5">
+            ⚠️ **宽度按 tab 分**（2026-10-23 用户要求：「这块右侧要能根据客户端的屏幕，
+            宽度剩余 100%」）。原来是无条件 `max-w-[1020px]`，宽屏下整个内容区被封在
+            1020，看板详情栏的 `flex-1` 就**永远吃不到屏幕右边**、右边空一大片。
+            · **看板**：不封顶 —— 详情要跟着窗口宽到底。
+            · ⚠️ **待处理原本保留 `max-w-[1020px]`，当天又被用户放开了**（他指着这一层的类串问
+              「**这块宽度为啥没 100%**」，我答了原委（设计稿写的是内容区固定 972：
+              972 + 左右 24×2 = 1020），他选**「放开成 100%」**）⇒ 现在**两屏都不封顶**。
+              · ⇒ 条件分支里**只剩渐变一支**了（`max-w` 已删），别再把 `max-w-[1020px]` 加回去。
+              · ⚠️ **文件头那句「内容区固定 972 宽，窗口再宽也不跟着变」就此作废** ——
+                设计稿是那么画的，但**用户当前要的是跟随窗口**（跟看板那条同一个诉求）。
+              · ⚠️ **连带**：hero 卡（`w-full`）、计数行、底部缩略条**都会跟着变宽**；
+                大卡列不受影响（`BOARD_CARD_COLUMN_CLASS` 自带 `mx-auto max-w-[540px]` 封顶）；
+                **这层底部那道氛围光的半径是相对本层宽度算的（`32%`）**，
+                层变宽 ⇒ 绝对半径跟着变大，圆心仍居中贴底（是宽度的函数，不是 bug）。
+                · **hero 底纹不会变形**：它是 `object-cover` 的 `img`（**只裁不拉**），
+                  卡片变宽后底纹跟着放大、上下被裁掉一些。
+                  （我先前写过「一起放开会让 hero 底纹被拉变形」——**那句是错的**，
+                  `object-cover` 不会拉伸；插画是固定 `h-[122px] w-auto`，文字有 `max-w-[520px]`，都不受影响。）
+
+            ⚠️ **卡片底部那道氛围光在这一层**（2026-10-23 用户给 Figma 渐变面板佐证）：
+            面板色标 **`0% → 294AFB 20%`、`100% → 294AFB 0%`**，位置是「**界面底部中间**」。
+            几何取 `32% 16% at 50% 100%` —— 圆心**水平居中、正好落在底边上**，
+            所以可见的是半圆形的上半，贴着内容区下沿往上晕开。
+            这跟根容器那段（`calc(50% - 60px) calc(53% + 60px)`，30%）**不是同一处**。
+            ⚠️ **半径与 alpha 被连降三档**（2026-10-23 用户看了真机、在 DevTools 里选中本层后）：
+            · 第一档：「**这块底下的部分浅一点，范围小一点**」（相对描述、没给数）
+              ⇒ `47% 25%` → `40% 20%`、`20%` → `15%`；
+            · 第二档：「**继续，底部减少 20%**」⇒ 在**上一档的值上**各项 ×0.8
+              ⇒ `40% 20%` → `32% 16%`、`15%` → `12%`；
+            · 第三档：「**底部颜色跟右侧一样，颜色浅一点**」⇒ alpha `12%` → **`8%`**
+              （「右侧」= **内容区右侧那片雾**，即根容器那段铺到右边的部分，用户已确认）。
+            · ⚠️ **第三档的 `8%` 是算出来的、不是量出来的**：根容器那段是
+              `40% 43% at (50% - 60px, 53% + 60px)`、起点 30%、线性衰减到椭圆边缘。
+              按内容区 ≈1204×780 估，界面右侧那片（x≈900、y≈450 一带）归一化距离 t≈0.75
+              ⇒ 该处 alpha ≈ 30% × (1−0.75) ≈ **7~8%**。所以取 `8%`「跟右侧一样」。
+              **估算值，没在真机取样**；还偏浓就 `6%`，或者反过来。
+            · ⚠️ **第二档的基准是我的读法**：「继续」+「减少 20%」我读成
+              「在刚改的那版上再减 20%」。若他其实指「相对**设计稿导出值**减 20%」
+              （= `38% 20%` / `16%`），说一声就改回来。
+            · 现在这些**全都不是导出值了**（导出是 `47% 25%` / 20%）
+              —— 别拿导出稿来「纠正」这里；要对齐得用户开口。
+            · **圆心 `100%` 全程没跟上强度/范围那三档**（位置和浓淡是两回事）。
+            ⚠️ **纵向圆心：`110%` ↔ `100%` 来回三次，最后落在 `100%`**（2026-10-23）。
+            几何含义：**圆心从「底边下方 10%」抬到「正好落在底边上」**，可见弧整体上移。
+            · 三次的原话依次是：①「**底部好像还偏下**」→ 我收到 `100%`；
+              ②「这块底部的位置**还要偏下**」→ 我读成「要更靠下」，**放回 `110%`**；
+              ③「我们界面底部有个背景色**太下了，往上去**」→ 再收到 `100%`。
+            · ⚠️ **我中间那次回 `110%` 是多余的**：②里的「还要偏下」大概率**不是**「再往下」，
+              而是接着①在说同一件事（**太靠下**）。同一个人连着两次表达同一个不满、
+              措辞还都带「偏下」，我却第二次读反成了相反方向 —— **白绕一轮**。
+            · **教训**：**同一个元素连着来两条同向的抱怨时，先假设他在重复、别假设他改了方向**；
+              真要换方向，多半会带上「反过来 / 现在太靠上」这类明确转折词。
+            · ⚠️ **这层的导出版就是 `110%`** —— 也就是说**设计稿这里是比自己想要的更低**的，
+              **别拿导出值当准绳**（我②就是拿它当理由把人说服回 `110%` 的，理由不成立）。
+            · 还要更上就往 `90%` / `80%` 走（圆心升到容器内，可见弧变宽、往上爬）。
+            ⚠️ **本层一度被我删掉过，已回滚**：中间我把它连同根容器那段一起读了「背景色」，
+            判成「设计里只有一段」——**错的，设计里是两段**。用户随后补了这张 Figma 截图，
+            红箭头指着内容区底部中间，色标正是 `294AFB 20% → 0%`。
+            · **为什么必须在**这**层而不是根**：`47%` 是相对**本层宽度**算的
+              （对 1020 宽 ≈ 470px 半径），挂到根上会按整窗宽度放大。
+              ⚠️ 半径现在已经改成 `32%` 了（见上），**「相对本层宽度」这条理由仍然成立** ——
+              只是换成「`32%` 是相对本层宽度算的」。**别因为数值变了就把这条删掉**。
+            · 收尾写 `#294afb00`（主色 0 alpha，用户给的原值）；跟 CSS 的 `transparent`
+              等价（预乘 alpha 插值），写同色是为了跟根容器那层的 `#ffffff00` 一个口径。
+            · **别把根容器那段挪到这儿**（圆心 `50% 53%` vs `50% 100%`、alpha 30% vs 8% 都不同），
+              也**别再加第三段** —— 设计里就这两段。
+            ⚠️ **`看板` tab 下本层渐变也不挂**（跟根容器那层一起去掉，见那边的注释）：
+              看板要干净白底。两段是**联动**的 —— 只关一处会留下半张脸。 */}
+        <div
+          className={`flex min-h-0 w-full flex-1 flex-col pb-5 ${
+            activeTab === 'board'
+              ? ''
+              : 'bg-[radial-gradient(32%_16%_at_50%_100%,color-mix(in_srgb,var(--lobster-primary)_8%,transparent)_0%,#294afb00_100%)]'
+          }`}
+        >
           {activeTab === 'pending' && (
             <>
               {/* Hero：底纹与插画都是设计给的两倍图，按逻辑尺寸摆，别按原始像素。
@@ -982,7 +1047,6 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
                 onApply={(entry) => void handleApply(entry)}
                 onAdjust={setAdjustTarget}
                 onReject={(entry) => void handleReject(entry)}
-                onEvaluate={(entry) => void handleEvaluate(entry)}
               />
             )}
           </div>

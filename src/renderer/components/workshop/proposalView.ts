@@ -45,6 +45,28 @@ export const formatAgeLabel = (iso: string | undefined | null, now: number = Dat
   return `${Math.floor(diff / DAY)}d`;
 };
 
+/**
+ * 列表里右侧那个时间标签（设计稿 2026-10-23 的看板左栏）：
+ * **今天的直接给钟点**「11:30」，更早的给相对量「3天前 / 1周前 / 1月前」。
+ * 与 `formatAgeLabel`（「刚刚 / 31m / 8d」，看板缩略卡与旧列表用的那套）是**两套口径**，
+ * 设计稿给的是这套，别互相替换。
+ * 解析失败给空串，别在列表里冒出一个「NaN月前」。
+ */
+export const formatListAge = (iso: string | undefined | null, now: number = Date.now()): string => {
+  const ts = toTimestamp(iso);
+  if (!ts) return '';
+  const at = new Date(ts);
+  const today = new Date(now);
+  const startOfToday = new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime();
+  const startOfAt = new Date(at.getFullYear(), at.getMonth(), at.getDate()).getTime();
+  const dayDiff = Math.round((startOfToday - startOfAt) / DAY);
+  // 同一天（含跨零点的几小时）走钟点——「0天前」不是人话。
+  if (dayDiff <= 0) return `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`;
+  if (dayDiff < 7) return `${dayDiff}天前`;
+  if (dayDiff < 30) return `${Math.floor(dayDiff / 7)}周前`;
+  return `${Math.floor(dayDiff / 30)}月前`;
+};
+
 /** 详情里的完整说法：「编辑于 32 分钟前」。 */
 export const formatEditedAt = (iso: string | undefined | null, now: number = Date.now()): string => {
   const ts = toTimestamp(iso);
@@ -95,36 +117,39 @@ export const formatLastScan = (iso: string | undefined | null, now: number = Dat
   return `${at.getMonth() + 1}月${at.getDate()}日 ${hhmm}`;
 };
 
-export type RecencyGroupName = '今天' | '本周较早时候';
+export type RecencyGroupName = '今天' | '更早';
 
 /**
  * 原型把列表分成「今天 / 更早」两段。这里按自然日切：同一日历日算今天，
  * 其余一律归到第二段（原型也只有两段，不再细分）。
+ * 2026-10-23 按设计稿把第二段的文案从「本周较早时候」改成**「更早」**——
+ * 它本来就不只覆盖本周（`recencyGroupOf` 只按自然日切，一个月前的也落这里），
+ * 旧文案是错的。
  */
 export const recencyGroupOf = (iso: string | undefined | null, now: number = Date.now()): RecencyGroupName => {
   const ts = toTimestamp(iso);
-  if (!ts) return '本周较早时候';
+  if (!ts) return '更早';
   const then = new Date(ts);
   const today = new Date(now);
   const sameDay =
     then.getFullYear() === today.getFullYear() &&
     then.getMonth() === today.getMonth() &&
     then.getDate() === today.getDate();
-  return sameDay ? '今天' : '本周较早时候';
+  return sameDay ? '今天' : '更早';
 };
 
-export const RECENCY_GROUP_ORDER: RecencyGroupName[] = ['今天', '本周较早时候'];
+export const RECENCY_GROUP_ORDER: RecencyGroupName[] = ['今天', '更早'];
 
 /**
  * 状态徽标配色。已隔离与已过时共用灰调——两者都是「不用你管了」的终态，
  * 区分它们的是 statusReason 文案而不是颜色。
  */
 const STATUS_BADGE_CLASS: Record<SkillProposalStatus, string> = {
-  pending: 'bg-warning/10 text-warning border-warning/25',
-  applied: 'bg-success/10 text-success border-success/25',
-  rejected: 'bg-surface-raised text-secondary border-border',
-  quarantined: 'bg-surface-raised text-muted border-border',
-  stale: 'bg-surface-raised text-muted border-border',
+  pending: 'text-warning',
+  applied: 'text-success',
+  rejected: 'text-secondary',
+  quarantined: 'text-muted',
+  stale: 'text-muted',
 };
 
 /**
@@ -173,14 +198,31 @@ export const PROPOSAL_KIND_BADGE_CLASS =
  */
 export const BOARD_CARD_COLUMN_CLASS = 'mx-auto w-full max-w-[540px]';
 
-/** `md` 给看板详情卡的状态胶囊（带等待时长，比列表里的小徽标大一号）。 */
+/**
+ * 状态胶囊。`sm` 给列表徽标与详情头部（跟 26px 的 kind 胶囊并排，高度对得上），
+ * `md` 大一号。
+ * `sm` 原来没有 `gap` —— 那时胶囊里只有文字；2026-10-23 用户要求详情头部复用这颗胶囊
+ * 并且**前面带圆点**（`ProposalChrome.tsx` 的 `ProposalStatusIndicator`），
+ * 补 `gap-1` 让点与字不贴在一起。
+ *
+ * ⚠️ **2026-10-23 五档一起去掉了背景色与边框**（用户贴出当前渲染串
+ * `… rounded-lg border … bg-surface-raised text-muted border-border`，
+ * 说「这块去掉背景色，边框」；问过范围后选的是**五档全去**，不是只去灰底那三档）。
+ * ⇒ 基串里的 `border`（宽度）删掉，各档的 `bg-*` 与 `border-*` 全删，**只留文字色**。
+ * · `rounded-lg` / padding / `inline-flex` 都留着 —— 它现在是个纯文字标签，
+ *   但**换回带底色的形态时这些还得用**，删了就是一串连锁改动。
+ * · 于是这颗胶囊与它前面那颗圆点（`ProposalStatusIndicator` / `boardStatusDotClass`）
+ *   **成了唯一的颜色载体**：颜色只从文字色和圆点来，别再加底/框。
+ * · ⚠️ 它是**共用**的：`ProposalBoard`（待处理大卡）与 `ProposalDetail`（看板详情）
+ *   同时受影响。两处一起变，不要只按其中一处调。
+ */
 export const proposalStatusBadgeClass = (
   status: SkillProposalStatus,
   size: 'sm' | 'md' = 'sm',
 ): string => {
   const sizeClass =
-    size === 'sm' ? 'px-2 py-0.5 text-[11px] leading-[18px]' : 'gap-1.5 px-2.5 py-1 text-[13px] leading-[20px]';
-  return `inline-flex shrink-0 items-center rounded-lg border ${sizeClass} ${STATUS_BADGE_CLASS[status]}`;
+    size === 'sm' ? 'gap-1 px-2 py-0.5 text-[11px] leading-[18px]' : 'gap-1.5 px-2.5 py-1 text-[13px] leading-[20px]';
+  return `inline-flex shrink-0 items-center rounded-lg ${sizeClass} ${STATUS_BADGE_CLASS[status]}`;
 };
 
 /**
@@ -204,6 +246,41 @@ export const boardStatusDotClass = (status: SkillProposalStatus): string | null 
 
 /** 看板上代表「这条提案还没人管」的小圆点样式，与 `boardStatusDotClass('pending')` 同源。 */
 export const PENDING_DOT_CLASS = PENDING_DOT_STYLE;
+
+/**
+ * 「看板」左栏列表项状态行那颗点（设计稿 2026-10-23 给了每个状态的精确值）。
+ *
+ * 与 `boardStatusDotClass` **不是同一个函数**，别合并：
+ * - 那个是给详情卡用的 —— 终态一律不画点（返回 null），且 pending 那颗带**白描边 + 橙色光晕**；
+ * - 这个是给列表用的 —— **终态也要画点**（灰点，正是靠它区分「已拒绝 / 已隔离 / 已过时」）。
+ *
+ * ⚠️ **2026-10-23 用户给了三档精确值，全是写死的（都不是主题 token）**：
+ * · 待处理 `#FC8C15`、已采纳 `#06BC64`、已拒绝 `#B5B5B5`，**三颗都带 `1px solid #FFFFFF` 白边**。
+ * · 白边这一条**推翻了本文档早先的写法**：原来我判「列表底色是浅灰、白描边会显白圈」所以没画边，
+ *   用户直接给了 `border: 1px solid #FFFFFF` ⇒ **白边照画**（`h-2 w-2` 是含边框的总尺寸 8px，
+ *   `border-box` 下内容盒自动让出 1px）。
+ * · `#06BC64` **不是** `--lobster-success`（那是 `#22c55e`，亮一档）——所以没沿用 `bg-success`。
+ * · ⚠️ **已隔离 / 已过时用户没单独给**：这里跟「已拒绝」共用 `#B5B5B5`。要是它们该有别的灰，说一声。
+ */
+export const listStatusDotClass = (status: SkillProposalStatus): string => {
+  if (status === 'pending') return 'bg-[#FC8C15]';
+  if (status === 'applied') return 'bg-[#06BC64]';
+  return 'bg-[#B5B5B5]';
+};
+
+/**
+ * 列表项状态文案的颜色，跟上面那颗点配对（pending 橙 / applied 绿 / 终态中性灰）。
+ * 字号 12px / 字重 500 / 行高 16px 是共用规格，写在 JSX 那层，这里只管颜色。
+ *
+ * ⚠️ **待处理的文字色跟点不同**：点 `#FC8C15`、文字 **`#ED871A`**（设计稿两个值，别拉平）。
+ * ⚠️ **已采纳的文字色用户没给**：这里跟着点走 `#06BC64`（原来是 `text-success` = `#22c55e`，
+ *   跟点会是两种绿，所以改掉了）。**这条是配的、不是他给的**。
+ */
+export const listStatusTextClass = (status: SkillProposalStatus): string => {
+  if (status === 'pending') return 'text-[#ED871A]';
+  if (status === 'applied') return 'text-[#06BC64]';
+  return 'text-[#868686]';
+};
 
 /**
  * 看板详情卡的状态胶囊文案。待处理态带等待时长，其余显示终态名。

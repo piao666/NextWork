@@ -25,6 +25,8 @@ import {
   type SkillWorkshopIpcResponse,
   type SkillWorkshopSettings,
 } from '../../../shared/skills/workshop';
+// 只管要那个常量（默认托管 agent = 'main'），别把整个 channel sync 的语义带进来。
+import { DEFAULT_MANAGED_AGENT_ID } from '../../libs/openclawChannelSessionSync';
 
 export interface SkillWorkshopHandlerDeps {
   getOpenClawRuntimeAdapter: () => {
@@ -122,11 +124,26 @@ export function registerSkillWorkshopHandlers(deps: SkillWorkshopHandlerDeps): v
   };
 
   /**
-   * agentId 省略时引擎取默认 agent，所以参数可以为空对象。全部走这个 helper，
-   * 避免各处手写 `...(agentId ? { agentId } : {})` 时漏一处导致打到错的 agent。
+   * 给每个网关调用补上 agentId。
+   *
+   * ⚠️ **2026-10-23：这里以前是「调用方没传就不带 agentId」**（原注释还写着「省略时引擎取
+   * 默认 agent」）—— **那个假设只在单 agent 配置下成立**。引擎侧 `agent-scope-config.ts:47`
+   * 的规则是：配了多个 agent 时，凡是「没有明确 owner」的 surface 一律拒绝，报
+   * `Multiple agents are configured, but skills workspace has no explicit owner.`
+   * 本机（dev）就是多 agent 配置 ⇒ **整组 skills.proposals.* 全部 INVALID_REQUEST**。
+   *
+   * 这个坑被假数据遮了一整天：`WorkshopView` 的 `DEMO_MODE` 短路时一次 IPC 都不发，
+   * 所以「列表根本拉不到」直到撤掉假数据当天才暴露。
+   *
+   * 兜底值取客户端的默认托管 agent（`DEFAULT_MANAGED_AGENT_ID` = `main`），
+   * **不把 agent 概念引入渲染层**：工坊界面没有 agent 选择器，语义上只有一个 owner。
+   * 调用方仍可显式覆盖（`options.agentId` 优先）。
+   * requestRevision 那条更特殊 —— 它用会话解析出来的 agentId，见下面那处。
    */
-  const withAgent = (agentId: string | undefined, params: Record<string, unknown>) =>
-    agentId ? { agentId, ...params } : params;
+  const withAgent = (agentId: string | undefined, params: Record<string, unknown>) => ({
+    agentId: agentId?.trim() || DEFAULT_MANAGED_AGENT_ID,
+    ...params,
+  });
 
   ipcMain.handle(
     SkillWorkshopIpcChannel.List,

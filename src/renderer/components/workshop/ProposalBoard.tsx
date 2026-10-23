@@ -20,13 +20,12 @@ import React, { useEffect, useRef } from 'react';
 
 import type { SkillProposalInspectResult, SkillProposalManifestEntry } from '../../../shared/skills/workshop';
 import {
-  BOARD_CARD_COLUMN_CLASS,
-  boardStatusDotClass,
-  boardStatusLabel,
-  displayProposalTitle,
-  PROPOSAL_KIND_BADGE_CLASS,
-  proposalKindLabel,
-} from './proposalView';
+  AuthorLine,
+  KindBadge,
+  PROPOSAL_ACTION_BUTTON_CLASS,
+  ProposalStatusIndicator,
+} from './ProposalChrome';
+import { BOARD_CARD_COLUMN_CLASS, displayProposalTitle } from './proposalView';
 
 interface ProposalBoardProps {
   /** **只含待处理提案**，按上层给的顺序（引擎按 updatedAt 倒序） */
@@ -45,33 +44,37 @@ interface ProposalBoardProps {
 }
 
 // 引擎侧没有「人」的概念，起草者统一写产品名，别造一个假作者。
-const AUTHOR = 'Nextwork';
+// （常量与组件都挪到了 `ProposalChrome.tsx`，与「看板」详情共用。）
 
 /**
- * 底部缩略卡的两段文字规格。**选中态和未选中态只有颜色不同**（各降一档：
- * 标题 T1/T4、描述 T4/T5），字号字重行高字距完全一样，所以抽成常量共用——
+ * 底部缩略卡的三段文字规格。**选中态和未选中态只有颜色不同**（各降一档：
+ * 标题 T1/T4、中文名 T3/T4、描述 T4/T5），字号字重行高字距完全一样，所以抽成常量共用——
  * 两处各写一遍，改一处漏一处是最容易出的错。
+ *
+ * ⚠️ 2026-10-23 多出中间**中文名**那行（用户要求「标题都改成英文」后，英文进了标题、
+ * 中文名没地方去了 —— 设计稿里本来就是两行标题）。行高按截图量的是 18px、字号 12px，
+ * **跟描述同档**（`d:/tmp/wsmeasure/thumb1.png`，原图 3 倍放大：四行文字行距均匀 ≈19px）。
+ * 颜色比描述深一档：截图里中文名跟未选中态的标题几乎同深，描述明显更浅。
+ * ⚠️ 三行行高加起来 24 + 18 + 36（描述 line-clamp-2）= 78，加 `gap-1`×2 = 8、
+ * 再加 `p-4` 上下 32 = **118** ⇒ 卡片高度必须从 `h-24`（96）抬到 `h-[120px]`，
+ * 否则第四行会被卡片底边切掉。**动其中任何一行的行高，都要回头核对这个 120。**
  */
 const THUMB_TITLE_CLASS = 'truncate text-[14px] font-medium leading-[24px] tracking-[0.05em]';
+const THUMB_NAME_CLASS = 'truncate text-[12px] font-normal leading-[18px]';
 const THUMB_DESC_CLASS = 'line-clamp-2 text-[12px] font-normal leading-[18px]';
 
 /**
- * 详情卡底部三个操作按钮的**共同规格**（设计稿 2026-10-23）：
- * 上下 padding 5px、左右 16px、圆角 **8px**（原来是 `rounded-xl` 12px）、
- * 字号 14px / 字重 **400**（原来的 `font-medium` 是 500，要降）/ 行高 22px / 字距 0。
- * 三个按钮抽一份共用 —— 各写一遍必然改一处漏一处。
- * 按钮之间间距 12px，在按钮行的 `gap-3` 上，不在这里。
- * 底色/边框/悬停，以及 `transition-colors` 与 `transition-opacity` 的差别留给调用点：
- * 主按钮（采纳）设计稿给的是 `#181818` 底 + `#FFFFFF` 字，对应主题 `bg-foreground` + `text-background`
- * 这组反色对（浅色下 `#0D0D0D` / `#F8F9FB`），**不写死** —— 它俩要跟着深色主题一起翻转。
+ * 底部三个操作按钮的规格与「看板」详情共用（`ProposalChrome.tsx` 的
+ * `PROPOSAL_ACTION_BUTTON_CLASS`）：上下 padding 5px、左右 16px、圆角 8px、
+ * 字号 14px / 字重 400 / 行高 22px。按钮之间 12px 在按钮行的 `gap-3` 上。
+ * 底色/边框/悬停留给调用点：主按钮（采纳）设计稿给的是 `#181818` 底 + `#FFFFFF` 字，
+ * 对应主题 `bg-foreground` + `text-background` 这组反色对，**不写死**（要跟主题一起翻）。
  */
-const ACTION_BUTTON_CLASS =
-  'rounded-lg px-4 py-[5px] text-sm font-normal leading-[22px] disabled:opacity-50';
 
 /** 空态插画，两倍图（560x373），显示按逻辑尺寸 280x187 给。 */
 const EMPTY_IMAGE = `${import.meta.env.BASE_URL}skill/normal.webp`;
 
-/** 缩略卡右上角「选中」角标（2026-10-23 用户给的设计素材，逻辑尺寸 8×8）。
+/** 缩略卡右上角「选中」角标（2026-10-23 用户给的设计素材，逻辑尺寸 38×38）。
     同目录 `WorkshopView.tsx` 的 `BANNER_IMAGE` / `ILLUSTRATION_IMAGE` 一个写法：
     `public/` 下的资源用 `import.meta.env.BASE_URL` 拼，别写死 `/skill/...`
     （打包后 html 不在站点根目录时写死的路径会 404）。 */
@@ -225,7 +228,6 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
   const isPending = current.status === 'pending';
   // 写动作要带乐观锁哈希，哈希只从 inspect 拿。拿不到就禁用，别硬发。
   const canAct = isPending && !busy && Boolean(detail?.revisionHash);
-  const dotClass = boardStatusDotClass(current.status);
   // `extraText`（evidence/goal 那段补充说明）2026-10-23 已按用户要求**去掉**：
   // 卡片里不再有第二个文本段落，描述区自己固定高 + 滚动来兜长文案。
 
@@ -234,8 +236,19 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
       {/* 卡片区自己滚：高度不够时先滚卡片，底部缩略条始终留在原地。
           整条链路都是 flex 纵列，大卡走 flex-1 **拉伸填满可用高度**——
           2026-10-23 去掉了写死的 min-h-[355px]：窗口高时卡下方会空一截，
-          把缩略条推得离卡片很远。 */}
-      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+          把缩略条推得离卡片很远。
+          ⚠️ **2026-10-23 补 `overflow-x-hidden`**（用户：「在 682 的时候有个横向滚动条去掉」）。
+          · 成因：`overflow-y: auto` 会把 `overflow-x` 一起算成 `auto`，于是**任何**横向溢出
+            都变成滚动条；本层里的横向溢出只有一处 —— 左右翻页箭头挂在卡片列外侧
+            `-left/-right-[92px]`，而卡片列是 `max-w-[540px]` **居中**的
+            ⇒ 窗口宽 682 时（内容区 682 − 根容器 `px-6` 48 = 634，卡片列两侧各约 47px）
+            箭头探出约 **45px** ⇒ 冒出横向滚动条。**宽屏下箭头落在容器内，不溢出，所以看不见这问题。**
+          · 缩略条那条 `-mx-6 px-6` **不是**成因：它的父级自带 `px-6`，负边距正好吃掉，不溢出。
+          · ⚠️ **代价（已知，未处置）**：窄屏下箭头同样被裁掉 —— 它本来就已在容器外，
+            裁了之后**彻底不可见也点不到**（宽屏不受影响）。要不要给窄屏另做处置
+            （把箭头收进容器 / 改成上下按钮）**等他表态**，别自己动。
+          · 别用 `overflow-hidden` 一把梭 —— `overflow-y` 还得是 `auto`，卡片区要高时能滚。 */}
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden">
         {/* 详情大卡 + 左右箭头，只在有上/下一条时可用。
             卡片列宽走 BOARD_CARD_COLUMN_CLASS（`w-full max-w-[540px]`，跟 WorkshopView 的计数行共用同一个类，
             左右边界才始终对齐）。箭头挂在**卡片列自己的**左右外侧 96px 处——
@@ -276,7 +289,10 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
         <article
           // key 跟着提案走，切换时重放一次淡入，视觉上能看出换了一条。
           key={current.id}
-          // `relative z-10`：WORKSHOP 外层容器铺了一底主色氛围光（radial-gradient），大卡要压在它上面。
+          // `relative z-10`：`relative` **必须留**（选中角标 `absolute` 的包含块就是这张卡），
+          // `z-10` 现在其实**没有对照物了** —— 它原本是为了压住 WORKSHOP 外层那层主色氛围光，
+          // 而那两层氛围光 2026-10-23 已按用户要求删掉（见 WorkshopView 顶部的注释）。
+          // 留着不是为了好看，是**万一氛围光回来**不用再想起来加一次。别当成多余类删掉。
           // 卡片底色按设计稿：白底 + 两片极淡的角部雾（左下紫、右上蓝），
           // `bg-surface` 给 background-color、`bg-[radial-gradient(...)]` 给 background-image，两者叠加。
           // ⚠️ 紫色 `#8d34db` 主题里**没有对应 token**（primary 是 #294afb，对不上），
@@ -287,20 +303,14 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
           className="relative z-10 flex w-full min-h-0 flex-1 animate-fade-in flex-col rounded-3xl border-2 border-surface bg-surface bg-[radial-gradient(27%_58%_at_0%_99%,color-mix(in_srgb,#8d34db_5%,transparent)_0%,transparent_100%),radial-gradient(21%_59%_at_100%_0%,color-mix(in_srgb,var(--lobster-primary)_8%,transparent)_0%,transparent_100%)] p-6 shadow-[0px_2px_20px_10px_rgba(0,0,0,0.02)] max-[960px]:rounded-2xl max-[960px]:p-5"
           aria-live="polite"
         >
-          {/* 头部一行：左 kind 胶囊（26px）、右状态行（16px 行高），两者高度不同，
-              按设计稿**上下居中**对齐（原来是 items-start，两颗元素的顶边齐、
-              视觉重心反而错开）。 */}
+          {/* 头部一行：左 kind 胶囊（26px）、右状态（待处理给等待时长、终态给状态胶囊）。
+              两者高度不同，按设计稿**上下居中**对齐（原来是 items-start，两颗元素的顶边齐、
+              视觉重心反而错开）。
+              状态那块的两种形态都在 `ProposalChrome.tsx` 的 `ProposalStatusIndicator` 里，
+              与本页「看板」详情共用 —— 2026-10-23 用户点名要求复用，别在这边另写一遍。 */}
           <div className="flex items-center justify-between gap-3">
-            <span className={PROPOSAL_KIND_BADGE_CLASS}>{proposalKindLabel(current.kind)}</span>
-            {/* 右上角状态行：圆点 + 文案（「已等待 2小时35分钟」）。
-                设计稿（2026-10-23）：点与文字间距 6px（= gap-1.5）、文字 12px/400/行高16px/字距 0.05em。
-                ⚠️ 颜色写精确值 `#585858`（设计稿 文字/T3），**不是 `text-secondary`**——
-                主题的 `--lobster-text-secondary` 是 `#6B7280`，偏蓝灰，跟这条中性灰对不上。
-                左右内边距 8px（`px-2`）：加完之后文字不再贴着卡片右边缘，与右边留 8px 空。 */}
-            <span className="flex shrink-0 items-center gap-1.5 px-2 text-[12px] font-normal leading-4 tracking-[0.05em] text-[#585858]">
-              {dotClass && <span className={`h-2 w-2 rounded-full ${dotClass}`} />}
-              {boardStatusLabel(current)}
-            </span>
+            <KindBadge kind={current.kind} />
+            <ProposalStatusIndicator entry={current} />
           </div>
 
           {/* 标题。设计稿（2026-10-23）：18px / 字重 500 / 行高 24px / 字距 0；
@@ -313,11 +323,22 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
           <h2 className="mt-[25px] text-[18px] font-medium leading-6 text-foreground max-[960px]:text-lg">
             {displayProposalTitle(current.title)}
           </h2>
+          {/* 中文名（设计稿里英文标题**下面**那行，2026-10-23 用户：「标题都改成英文」+ 截图）。
+              数据来源是 `skillName`：英文进了 `title`、中文留在 `skillName`（见 demoData 文件头）。
+              规格是**从截图量的**（`d:/tmp/wsmeasure/cardtitle.png`，原图 3 倍放大）：
+              字号 15px（中文字面高 ≈ 15px）、行高 24px、颜色比标题浅一档、比描述深一档
+              ⇒ 取 文字/T3 `#585858`。**不写 `mt-*`**：量下来它紧贴标题行（标题行高 24px 已经把
+              两行自然分开了），中间再加 margin 会明显比设计稿松。
+              `truncate`：中文名也可能很长，别让它把卡片顶宽。 */}
+          <p className="truncate text-[15px] leading-6 text-[#585858]">{current.skillName}</p>
           {/* 描述区：**固定 128px 高（`h-32`），内容超出自己滚**，别让长描述把卡片撑变形。
               设计稿（2026-10-23）原话「固定高度是128px，有滚动条」。
               ⚠️ 行高是 `1.85 × 15px ≈ 27.75px`，所以 128px 里大约放得下 4 行半。
-              原来的第二个段落（evidence/goal，`text-muted` 那个）已删，见上面 `extraText` 注。 */}
-          <p className="mt-3 h-32 overflow-y-auto text-[15px] leading-[1.85] text-secondary max-[960px]:text-[14px] max-[960px]:leading-[1.7]">
+              原来的第二个段落（evidence/goal，`text-muted` 那个）已删，见上面 `extraText` 注。
+              ⚠️ 间距从 `mt-3`（12px）收到 `mt-1`（4px）：插进中文名那行之后重量的 ——
+              截图里标题 / 中文名 / 描述三行是**紧排**的（中文名盒底到描述盒顶只有 1~4px），
+              留着原来那 12px 会把描述整体往下推、跟设计稿对不上。 */}
+          <p className="mt-1 h-32 overflow-y-auto text-[15px] leading-[1.85] text-secondary max-[960px]:text-[14px] max-[960px]:leading-[1.7]">
             {current.description}
           </p>
 
@@ -337,32 +358,11 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
           <div className="mt-auto flex flex-col gap-6 pt-6">
             {/* 设计稿（23）这行只有「头像 + 起草者 Nextwork」——相对时间不在这里重复：
                 等待时长在右上角那条状态里已经给过（「已等待 2小时35分钟」）。
-                设计稿（2026-10-23）：整体 12px / 行高 16px；「起草者」是 文字/T3 `#585858`、
-                「Nextwork」是 文字/T2 且字重 500；**两者间距 4px**（`gap-1`，不靠空格——空格宽度
-                随字体变，量不准）；圆标与文字块之间仍是 8px（容器 `gap-x-2`）。
-                ⚠️ `#585858` 写精确值：主题 `text-secondary` 是 `#6B7280`（偏蓝灰）对不上；
-                「Nextwork」保留 `text-foreground`（浅色下 `#0D0D0D`，与设计稿 `#181818` 同属近黑、
-                看不出差别，而它深色主题下会翻白，写死就坏了）。 */}
+                整组（版本圆标 + 文案）挂 `AuthorLine`，与「看板」详情**同一份实现**；
+                「Nextwork」的字重、圆标里那个 1px 居中补偿都在那边，别在这边重写。
+                容器 gap 8px（`gap-x-2`）是圆标与文字块之间那一档。 */}
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] leading-4">
-              {/* 引擎给的是 `v1`/`v2`，设计稿（16/23）里这个圆内是大写「V2」，所以加 uppercase
-                  而不改数据本身。这里**不要**再拼 v 前缀。
-                  设计稿（2026-10-23）：24×24 / 圆 / 文字 10px-500-行高16px / 字距 0。
-                  **颜色保留 `bg-foreground` + `text-background`**：设计稿标的是 `#181818` / `#FFFFFF`，
-                  主题这组反色对浅色下是 `#0D0D0D` / `#F8F9FB`，各差一档但都在近黑/近白里看不出来；
-                  而它俩是**成对随主题翻转**的（深色主题下会变成亮底暗字），写死就把主题弄坏了。
-                  ⚠️ `translate-y-[1px]` 不是随手加的：无头像素台实测（`d:/tmp/dotlab/measure-center.cjs`）
-                  —— **1 倍缩放下这行 10px 大写文字在 24px 圆里偏上 1.5px**（字顶留白 7 / 字底 10），
-                  推 1px 后降到 0.5px 偏差（8 / 9）；2 倍缩放下是 0.5px 上下互换（16/18 → 18/16），
-                  两种缩放都不亏。而且把行高换成 24px 或 1 **量出来一模一样** ⇒ **不是行高的问题**，
-                  是字体 ascent/descent 不对称 —— 想靠调行高修居中，方向就是错的。删掉这行位移，
-                  文字在 1x 屏上会明显偏上。 */}
-              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-foreground text-[10px] font-medium uppercase leading-4 text-background">
-                <span className="translate-y-[1px]">{record?.proposedVersion ?? 'v1'}</span>
-              </span>
-              <span className="flex items-center gap-1 text-[#585858]">
-                起草者
-                <span className="font-medium text-foreground">{AUTHOR}</span>
-              </span>
+              <AuthorLine version={record?.proposedVersion} />
             </div>
 
             <div className="flex flex-wrap items-center justify-end gap-3">
@@ -373,7 +373,7 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
                     onClick={() => onSkip(current)}
                     disabled={!canAct}
                     title={detail?.revisionHash ? undefined : '尚未取到提案版本哈希，无法不采纳'}
-                    className={`${ACTION_BUTTON_CLASS} border border-border bg-surface text-foreground transition-colors hover:bg-surface-raised`}
+                    className={`${PROPOSAL_ACTION_BUTTON_CLASS} border border-border bg-surface text-foreground transition-colors hover:bg-surface-raised`}
                   >
                     不采纳
                   </button>
@@ -381,7 +381,7 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
                     type="button"
                     onClick={() => onAdjust(current)}
                     disabled={busy}
-                    className={`${ACTION_BUTTON_CLASS} border border-border bg-surface text-foreground transition-colors hover:bg-surface-raised`}
+                    className={`${PROPOSAL_ACTION_BUTTON_CLASS} border border-border bg-surface text-foreground transition-colors hover:bg-surface-raised`}
                   >
                     修改
                   </button>
@@ -390,7 +390,7 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
                     onClick={() => onUse(current)}
                     disabled={!canAct}
                     title={detail?.revisionHash ? undefined : '尚未取到提案版本哈希，无法采纳'}
-                    className={`${ACTION_BUTTON_CLASS} bg-foreground text-background transition-opacity hover:opacity-90`}
+                    className={`${PROPOSAL_ACTION_BUTTON_CLASS} bg-foreground text-background transition-opacity hover:opacity-90`}
                   >
                     采纳
                   </button>
@@ -472,7 +472,7 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
                 // （Home/End 只在这种情况下接管，否则会抢内容区的滚动）。
                 data-workshop-thumb="true"
                 onClick={() => onIndexChange(idx)}
-                className={`relative flex h-24 w-[200px] shrink-0 snap-center flex-col gap-1 rounded-2xl border-[0.5px] p-4 text-left transition-shadow max-[960px]:w-[180px] max-[960px]:p-3 ${
+                className={`relative flex h-[120px] w-[200px] shrink-0 snap-center flex-col gap-1 rounded-2xl border-[0.5px] p-4 text-left transition-shadow max-[960px]:w-[180px] max-[960px]:p-3 ${
                   selected
                     ? 'border-border bg-surface shadow-[0px_2px_20px_10px_rgba(0,0,0,0.05)]'
                     : // 不要 hover 位移：卡片在可拖拽的条子里，悬停时上浮会跟拖拽手感打架。
@@ -491,21 +491,48 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
                         把条子自己的指针拖拽滚动顶掉 —— 这颗角标正好长在卡片右上角，
                         是拖拽起手最常见的落点之一。
                         ⚠️ `pointer-events-none` 同理：角标不吃指针，点选/拖拽一律穿透到卡上。
-                        尺寸 8×8 = `h-2 w-2`（用户给的逻辑尺寸）；素材若是两倍图，
-                        这里也按逻辑尺寸写，浏览器会自己缩。
-                        `right-2 top-2`（8,8）沿用原值。 */}
+                        **尺寸 38×38 = `h-[38px] w-[38px]`**（用户念了三回：先 8×8，再
+                        「这块选中项的右上角图标，也就是图片大一点，14 * 14」，最后给定值
+                        「superscript.webp，这块尺寸 38 * 38」）。
+                        **38 跟素材本身对得上**：那张 webp 是 76×76 的位图，按 2 倍图出的话
+                        逻辑尺寸就是 38 —— 14×14 是他当时目测「大一点」的中间值，38 才是原值。
+                        Tailwind 里没有 38 这档间距（`h-9`=36 / `h-10`=40），所以走任意值。
+                        ⚠️ **位置：上/右各 −8px = `-top-2 -right-2`（最终值）**。这个值用户**改了四次**：
+                        8px（原值）→「上右 5px」→「top- 13，right -13」→「改成负数 -13」→
+                        「**改成 -8**」。⇒ **以 `-8` 为准**，前三个全作废。
+                        角标**骑在卡片的右上角上、一半探出卡片外**，这正是素材名 `superscript.webp`
+                        （上标）的语义；中间那两版正值是「往卡片内部收」，**方向相反**，别混。
+                        负号走 Tailwind 的**前缀写法**（`-right-2`，与全仓 `-left-[92px]` / `-mx-6`
+                        一个口径），不是 `right-[-8px]`；8 有默认档位（`2` = 0.5rem），不用任意值。
+                        ⚠️ 探出去会不会被裁：卡片自己**没有 `overflow-hidden`**，能探出；
+                        条子是 `overflow-x-auto`（会把 overflow-y 一起算成 auto、两轴都裁），
+                        但卡片上方有 `pt-12`（48px）内边距 —— 探出的 8px 落在**内边距区**里，
+                        **裁的是 padding box 之外**，所以安全。右侧探出 8px 落在 `gap-4`（16px）里，
+                        离下一张卡还有 8px，不会叠上。
+                        **包含块 = 下面这颗缩略卡**（用户专门点名了整条父级串：「父级是他：
+                        `relative flex h-24 w-[200px] … p-4 … border-border bg-surface
+                        shadow-[0px_2px_20px_10px_rgba(0,0,0,0.05)]`」）—— 它是 `relative`，
+                        所以这 8px 是相对**它**算的，跟条子、跟大卡都无关。三点值得对上：
+                        · 那条串就是**选中态**那支（`border-border` + .05 阴影），而角标**也只在
+                          `selected` 时渲染** —— 两者同进同出，不会出现「角标跟着未选中的卡」；
+                        · 卡片有 `p-4`（16px），但**绝对定位不吃 padding**，这 8px 只跟卡片边有关；
+                        · 卡片还有 `border-[0.5px]`，而绝对定位的包含块边界在 **border 内侧**
+                          ⇒ 视觉上探出卡片**外沿** 8.5px（0.5px，可忽略，别为它加偏移）。 */}
                     <img
                       src={SUPERSCRIPT_IMAGE}
                       alt=""
                       aria-hidden="true"
                       draggable={false}
-                      className="pointer-events-none absolute right-2 top-2 h-2 w-2"
+                      className="pointer-events-none absolute -right-2 -top-2 h-[38px] w-[38px]"
                     />
                   </>
                 )}
-                {/* 选中/未选中只差颜色，字形走 THUMB_*_CLASS 共用常量。 */}
+                {/* 三行：英文标题 / 中文名 / 描述。选中与未选中只差颜色，字形走 THUMB_*_CLASS 常量。 */}
                 <span className={`${THUMB_TITLE_CLASS} ${selected ? 'text-foreground' : 'text-[#868686]'}`}>
                   {displayProposalTitle(item.title)}
+                </span>
+                <span className={`${THUMB_NAME_CLASS} ${selected ? 'text-[#585858]' : 'text-[#868686]'}`}>
+                  {item.skillName}
                 </span>
                 <span className={`${THUMB_DESC_CLASS} ${selected ? 'text-[#868686]' : 'text-[#B5B5B5]'}`}>
                   {item.description}
