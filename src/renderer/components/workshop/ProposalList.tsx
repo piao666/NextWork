@@ -21,10 +21,11 @@ import type {
   SkillProposalStatus,
 } from '../../../shared/skills/workshop';
 import {
+  displayProposalTitle,
   formatAgeLabel,
   formatEditedAt,
   PROPOSAL_TABS,
-  proposalStatusStyle,
+  proposalStatusBadgeClass,
   type ProposalTabKey,
   RECENCY_GROUP_ORDER,
   recencyGroupOf,
@@ -73,8 +74,10 @@ const ProposalList: React.FC<ProposalListProps> = ({
     return proposals.filter((p) => {
       if (activeTab !== 'all' && p.status !== activeTab) return false;
       if (!q) return true;
+      // 搜索要匹配**用户看到的标题**：引擎的 title 是 `Create X` / `Update X` 机器串，
+      // 界面上剥了前缀，拿原文匹配的话搜「办公文档」能中、搜「创建办公文档」反而中不了。
       return (
-        p.title.toLowerCase().includes(q) ||
+        displayProposalTitle(p.title).toLowerCase().includes(q) ||
         p.description.toLowerCase().includes(q) ||
         p.skillKey.toLowerCase().includes(q)
       );
@@ -119,10 +122,7 @@ const ProposalList: React.FC<ProposalListProps> = ({
           >
             {tab.label} {countOf(tab.key)}
             {activeTab === tab.key && (
-              <span
-                className="absolute -bottom-[11px] left-0 right-0 h-0.5 rounded-full"
-                style={{ backgroundColor: 'var(--lobster-primary-hover)' }}
-              />
+              <span className="absolute -bottom-[11px] left-0 right-0 h-0.5 rounded-full bg-primary" />
             )}
           </button>
         ))}
@@ -168,10 +168,12 @@ const ProposalList: React.FC<ProposalListProps> = ({
                           }`}
                         >
                           {item.status === 'pending' && (
-                            <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full" style={{ backgroundColor: '#FF9719' }} />
+                            <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-warning" />
                           )}
                           <span className="min-w-0 flex-1">
-                            <span className="block truncate text-[13px] font-medium text-foreground">{item.title}</span>
+                            <span className="block truncate text-[13px] font-medium text-foreground">
+                              {displayProposalTitle(item.title)}
+                            </span>
                             <span className="mt-0.5 block truncate text-xs text-secondary">{item.description}</span>
                           </span>
                           <span className="shrink-0 text-xs text-muted">{formatAgeLabel(item.updatedAt)}</span>
@@ -194,17 +196,22 @@ const ProposalList: React.FC<ProposalListProps> = ({
               <div className="flex items-start gap-3 px-5 pt-5">
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
-                    <h3 className="truncate text-lg font-semibold text-foreground" title={selected.title}>
-                      {selected.title}
+                    <h3
+                      className="truncate text-lg font-semibold text-foreground"
+                      title={displayProposalTitle(selected.title)}
+                    >
+                      {displayProposalTitle(selected.title)}
                     </h3>
-                    <span className="shrink-0 rounded px-1.5 py-0.5 text-[11px]" style={proposalStatusStyle(selected.status)}>
+                    <span className={proposalStatusBadgeClass(selected.status)}>
                       {SKILL_PROPOSAL_STATUS_LABEL[selected.status]}
                     </span>
                   </div>
                   <p className="mt-1.5 text-[13px] leading-[20px] text-secondary">{selected.description}</p>
                   <div className="mt-2 flex flex-wrap items-center gap-x-2 text-xs text-muted">
                     <span>{formatEditedAt(record?.updatedAt ?? selected.updatedAt)}</span>
-                    <span>· v{record?.proposedVersion ?? '—'}</span>
+                    {/* 引擎的 proposedVersion 本身就带 v 前缀（`v1`/`v2`，见 service-propose.ts:143、
+                        service.ts:123），这里**不要再拼一个 v**，否则会显示成 `vv2`。 */}
+                    <span>· {record?.proposedVersion ?? '—'}</span>
                     {record && <span>· {supportFileCount} 个支持文件</span>}
                     {record?.origin?.sessionKey && (
                       <span>· 来源会话：{sourceSessionLabel(record.origin.sessionKey)}</span>
@@ -237,9 +244,7 @@ const ProposalList: React.FC<ProposalListProps> = ({
                 {detailLoading && !detail ? (
                   <div className="py-8 text-center text-xs text-secondary">正在读取提案内容…</div>
                 ) : detailError ? (
-                  <div className="py-8 text-center text-xs" style={{ color: '#E5484D' }}>
-                    {detailError}
-                  </div>
+                  <div className="py-8 text-center text-xs text-destructive">{detailError}</div>
                 ) : (
                   <>
                     <pre className="whitespace-pre-wrap text-xs leading-5 text-secondary">{detail?.content ?? ''}</pre>

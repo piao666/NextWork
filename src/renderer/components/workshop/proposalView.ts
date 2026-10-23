@@ -4,9 +4,15 @@
  * 数据本体来自引擎 skills.proposals.*（类型见 shared/skills/workshop.ts），本文件只把
  * 引擎给的时间戳/状态换算成界面用的标签与配色，不做任何业务判断——尤其不要再琢磨
  * 「这个提案该不该变成已过时」，那是引擎侧的判定（见 apply-transition.ts）。
+ *
+ * 配色一律返回 Tailwind 类名（走 theme/tailwind/plugin.cjs 里那套 --lobster-* 语义色），
+ * 不返回行内 style 对象。原型的 hex 值只在语义能对上时采样，对不上就用最近的语义色，
+ * 别把设计稿的十六进制搬进代码。
  */
 import {
   SKILL_PROPOSAL_STATUS_LABEL,
+  type SkillProposalKind,
+  type SkillProposalManifestEntry,
   type SkillProposalScanState,
   type SkillProposalStatus,
 } from '../../../shared/skills/workshop';
@@ -50,6 +56,45 @@ export const formatEditedAt = (iso: string | undefined | null, now: number = Dat
   return `编辑于 ${Math.floor(diff / DAY)} 天前`;
 };
 
+/**
+ * 看板状态胶囊里的等待时长：「1小时28分钟」。
+ * 粒度到分钟就够了——提案是给人审的，秒级变化没有意义。
+ */
+export const formatWaitDuration = (iso: string | undefined | null, now: number = Date.now()): string => {
+  const ts = toTimestamp(iso);
+  if (!ts) return '';
+  const totalMinutes = Math.floor(Math.max(0, now - ts) / MINUTE);
+  if (totalMinutes < 1) return '不到 1 分钟';
+  const days = Math.floor(totalMinutes / (60 * 24));
+  const hours = Math.floor((totalMinutes % (60 * 24)) / 60);
+  const minutes = totalMinutes % 60;
+  // **分钟补零到两位**（2026-10-23 用户要求）：「1小时05分钟」而不是「1小时5分钟」。
+  // **小时不补** —— 设计稿写的就是「2小时35分钟」，补成「02小时」反而跟稿子对不上。
+  // 天数同理不补（「3天5小时」）。
+  const mm = String(minutes).padStart(2, '0');
+  if (days > 0) return hours > 0 ? `${days}天${hours}小时` : `${days}天`;
+  if (hours > 0) return minutes > 0 ? `${hours}小时${mm}分钟` : `${hours}小时`;
+  return `${mm}分钟`;
+};
+
+/**
+ * 上次扫描的短标签：「今天 10:30 / 昨天 10:30 / 3月5日 10:30」。
+ * 引擎从没扫过时不给 lastScanAt，此时如实说「尚未扫描」，不要落成「今天 00:00」。
+ */
+export const formatLastScan = (iso: string | undefined | null, now: number = Date.now()): string => {
+  const ts = toTimestamp(iso);
+  if (!ts) return '尚未扫描';
+  const at = new Date(ts);
+  const hhmm = `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`;
+  const today = new Date(now);
+  const startOfToday = new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime();
+  const startOfAt = new Date(at.getFullYear(), at.getMonth(), at.getDate()).getTime();
+  const dayDiff = Math.round((startOfToday - startOfAt) / DAY);
+  if (dayDiff <= 0) return `今天 ${hhmm}`;
+  if (dayDiff === 1) return `昨天 ${hhmm}`;
+  return `${at.getMonth() + 1}月${at.getDate()}日 ${hhmm}`;
+};
+
 export type RecencyGroupName = '今天' | '本周较早时候';
 
 /**
@@ -71,18 +116,117 @@ export const recencyGroupOf = (iso: string | undefined | null, now: number = Dat
 export const RECENCY_GROUP_ORDER: RecencyGroupName[] = ['今天', '本周较早时候'];
 
 /**
- * 状态配色。已隔离与已过时共用灰色——两者都是「不用你管了」的终态，
+ * 状态徽标配色。已隔离与已过时共用灰调——两者都是「不用你管了」的终态，
  * 区分它们的是 statusReason 文案而不是颜色。
  */
-const STATUS_STYLE: Record<SkillProposalStatus, { color: string; background: string }> = {
-  pending: { color: '#FF9719', background: 'rgba(255,151,25,0.12)' },
-  applied: { color: '#12B76A', background: 'rgba(18,183,106,0.12)' },
-  rejected: { color: '#6B6B6B', background: 'rgba(107,107,107,0.12)' },
-  quarantined: { color: '#8B8FA4', background: 'rgba(139,143,164,0.12)' },
-  stale: { color: '#8B8FA4', background: 'rgba(139,143,164,0.12)' },
+const STATUS_BADGE_CLASS: Record<SkillProposalStatus, string> = {
+  pending: 'bg-warning/10 text-warning border-warning/25',
+  applied: 'bg-success/10 text-success border-success/25',
+  rejected: 'bg-surface-raised text-secondary border-border',
+  quarantined: 'bg-surface-raised text-muted border-border',
+  stale: 'bg-surface-raised text-muted border-border',
 };
 
-export const proposalStatusStyle = (status: SkillProposalStatus) => STATUS_STYLE[status];
+/**
+ * 引擎的 title 是 `Create X` / `Update X` 这样的机器串（见引擎 service-propose.ts），
+ * 直接显示等于把动词当标题。展示时剥掉前缀——设计稿的卡片标题是「办公文档输出验证」
+ * 这样的人话，不是「Update 办公文档输出验证」。
+ * 剥完为空就退回原文，别把标题弄没了。
+ */
+export const displayProposalTitle = (title: string): string => {
+  const stripped = title.replace(/^(Create|Update)\s+/i, '').trim();
+  return stripped || title;
+};
+
+/**
+ * 详情卡左上角那颗蓝色 pill（设计稿的「SKILL UPDATE」）。
+ * 直接用引擎的 kind，不要从 title 文案里猜——title 是机器串（`Create X` / `Update X`），
+ * 虽然现在恰好能对上，但那是实现细节不是契约。
+ */
+export const proposalKindLabel = (kind: SkillProposalKind): string =>
+  kind === 'create' ? 'SKILL CREATE' : 'SKILL UPDATE';
+
+/**
+ * 设计稿（2026-10-23）：
+ *   height 26px / border-radius 6px / padding 5px 8px / background rgba(41,74,251,0.1)；
+ *   文字 PingFang SC 13px / 500 / 行高 16px / 字距 0 / #294AFB。
+ * 背景**不写 `bg-primary/10`**：`--lobster-primary-muted` 就是 `rgba(41,74,251,0.10)`，
+ * 跟设计稿那个值一模一样，但它是语义 token，跟随主题。
+ * **纵向 padding 那 5px 没落** —— 高度由 `h-[26px]` 钉死，再给 `py` 就是同一个维度两个来源，
+ * 改一个忘一个必然出事。横向 8px = `px-2`。
+ */
+export const PROPOSAL_KIND_BADGE_CLASS =
+  'inline-flex h-[26px] shrink-0 items-center rounded-[6px] bg-primary-muted px-2 text-[13px] font-medium uppercase leading-4 tracking-normal text-primary';
+
+/**
+ * 「待处理」tab 的卡片列宽。
+ *
+ * 设计稿：右侧内容区满宽 1020、中间卡片 **540**。落成 `w-full max-w-[540px] mx-auto`：
+ * 窄屏跟着内容区收缩（不留空），宽屏**封顶 540**。
+ *
+ * ⚠️ **原来写的是百分比 `w-[52.94%]`，已改掉** —— 百分比是相对**内容盒**算的，
+ * 而这张卡挂在带 `px-6` 的容器里，内容盒只有 972 宽，`52.94%` 渲染出来只有 **515px**，
+ * 比设计稿窄 25px。当时注释里写「要实打实 540 得写 55.56%」——那只是把 padding 的
+ * 24×2 硬算进去，**容器 padding 一改就又跑偏**。硬上限 `max-w` 跟 padding 无关，不会再悄悄漂。
+ *
+ * 上面的计数行（「N 个 SKILLS 等待中 / 当前第 N 个」）共用这个类，左右边界才对得齐。
+ */
+export const BOARD_CARD_COLUMN_CLASS = 'mx-auto w-full max-w-[540px]';
+
+/** `md` 给看板详情卡的状态胶囊（带等待时长，比列表里的小徽标大一号）。 */
+export const proposalStatusBadgeClass = (
+  status: SkillProposalStatus,
+  size: 'sm' | 'md' = 'sm',
+): string => {
+  const sizeClass =
+    size === 'sm' ? 'px-2 py-0.5 text-[11px] leading-[18px]' : 'gap-1.5 px-2.5 py-1 text-[13px] leading-[20px]';
+  return `inline-flex shrink-0 items-center rounded-lg border ${sizeClass} ${STATUS_BADGE_CLASS[status]}`;
+};
+
+/**
+ * 看板状态胶囊前面那个小圆点。原型里只有「待处理」那颗是**带白描边的橙色发光点**，
+ * 所以这套描边+光晕只给 pending；`applied` 是后加的素色点，仍只给颜色；
+ * 其余终态返回 null，表示不画点（**别再按「终态一律 null」改回去**，`applied` 是要点的）。
+ *
+ * 设计稿（2026-10-23）：
+ *   8×8 / `linear-gradient(180deg, #fc8c15cc 0%, #fc8c15 100%)` /
+ *   `border: 1px solid #FFFFFF` / `box-shadow: 0 1px 4px 2px rgba(252,140,21,0.15)`。
+ * ⚠️ **橙色写精确值，没走 `warning` token**：`--lobster-warning` 是 `#f59e0b`（琥珀，偏黄一档），
+ * 跟设计稿这颗偏红的橙 `#fc8c15` **不是一个色**。10 套主题里 warning 都是同一个值，
+ * 说明它是固定色板而非随主题变的语义色，所以用精确值不损失主题化能力。
+ * 形状走 `border-box`：`h-2 w-2` 是含边框的总尺寸 8px，内容盒自动让出 1px 白边。
+ */
+const PENDING_DOT_STYLE =
+  'border border-surface bg-gradient-to-b from-[#fc8c15cc] to-[#fc8c15] shadow-[0px_1px_4px_2px_rgba(252,140,21,0.15)]';
+
+export const boardStatusDotClass = (status: SkillProposalStatus): string | null =>
+  status === 'pending' ? PENDING_DOT_STYLE : status === 'applied' ? 'bg-success' : null;
+
+/** 看板上代表「这条提案还没人管」的小圆点样式，与 `boardStatusDotClass('pending')` 同源。 */
+export const PENDING_DOT_CLASS = PENDING_DOT_STYLE;
+
+/**
+ * 看板详情卡的状态胶囊文案。待处理态带等待时长，其余显示终态名。
+ * 「跳过」与「拒绝」在引擎里同一个 rejected 状态，只是看板沿用原型的说法。
+ */
+export const boardStatusLabel = (entry: SkillProposalManifestEntry, now: number = Date.now()): string => {
+  switch (entry.status) {
+    case 'pending': {
+      const wait = formatWaitDuration(entry.createdAt, now);
+      return wait ? `已等待 ${wait}` : '等待审核';
+    }
+    case 'applied':
+      return '已应用';
+    case 'rejected':
+      return '已跳过';
+    case 'quarantined':
+      return '已隔离';
+    case 'stale':
+      return '已过时';
+    default:
+      return '';
+  }
+};
 
 /**
  * 扫描状态文案。只用于详情里的补充信息；提案状态才是主状态。
@@ -115,3 +259,19 @@ export const sourceSessionLabel = (sessionKey: string | undefined | null): strin
   const parts = raw.split(':');
   return parts[parts.length - 1] || raw;
 };
+
+/**
+ * 「已进化 N 个 SKILL」——必须按技能去重，不能数提案条数：
+ * 同一个技能可能被反复修订，每次修订都是一条独立的 applied 提案。
+ */
+export const countEvolvedSkills = (proposals: SkillProposalManifestEntry[]): number => {
+  const keys = new Set<string>();
+  for (const p of proposals) {
+    if (p.status === 'applied') keys.add(p.skillKey || p.id);
+  }
+  return keys.size;
+};
+
+/** 待处理提案数（含看板计数与「N 个提案等待中」）。 */
+export const countPending = (proposals: SkillProposalManifestEntry[]): number =>
+  proposals.filter((p) => p.status === 'pending').length;

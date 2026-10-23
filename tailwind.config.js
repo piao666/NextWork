@@ -25,7 +25,14 @@ export default {
       thin: '100',
       extralight: '200',
       light: '300',
-      normal: 'var(--lobster-ui-font-weight-normal, 445)',
+      // 2026-10-23：回退值 445 → **400**。
+      // `--lobster-ui-font-weight-normal` **全仓没有任何定义点**（grep `ui-font-weight` 只命中本文件），
+      // 所以 `font-normal` 实际一直渲染成 **445** —— 比设计稿的 `font-weight: normal`(400) 重一档，
+      // 而且跟 `<strong>`/`<b>` 的 600 之间对比度被压扁（上游同一个修复 `ff9f91442`：
+      // 「PingFang SC 权重轴上限 600，正文 445 与 strong 对比度塌陷」）。
+      // **变量本身保留**，只改回退值：万一以后真有皮肤定义它，仍然能覆盖。
+      // ⚠️ 这是**全局**改动 —— 所有 `font-normal` 的正文都会细一档，不止进化工坊。
+      normal: 'var(--lobster-ui-font-weight-normal, 400)',
       medium: 'var(--lobster-ui-font-weight-medium, 500)',
       semibold: '600',
       bold: '700',

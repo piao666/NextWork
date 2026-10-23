@@ -42,7 +42,7 @@ interface SidebarProps {
   onShowLogin?: () => void;
   systemName?: string | null;
   appVersion?: string;
-  activeView: 'cowork' | 'skills' | 'scheduledTasks' | 'kits' | 'mcp' | 'agents' | 'sites' | 'library';
+  activeView: 'cowork' | 'skills' | 'scheduledTasks' | 'kits' | 'mcp' | 'agents' | 'sites' | 'library' | 'workshop';
   onShowSkills: () => void;
   onShowMcp: () => void;
   onShowKits: () => void;
@@ -764,6 +764,34 @@ const Sidebar: React.FC<SidebarProps> = ({
               </span>
             )}
           </button>
+          {/* 【Demo】进化工坊（1030 需求 3.3 自进化），设计定稿后转正。
+              位置按设计稿放在「数字分身」和「我的文件」之间。 */}
+          <button
+            type="button"
+            onClick={() => {
+              reportSidebarAction('open_workshop', { activeView, isCollapsed });
+              setIsSearchOpen(false);
+              onShowWorkshop();
+            }}
+            className={sidebarNavItemClassName}
+            title="进化工坊"
+          >
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth={1.5}
+              className={sidebarMenuIconClassName}
+            >
+              <path
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                d="M9.813 15.904 9 18.75l-.813-2.846a4.5 4.5 0 0 0-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 0 0 3.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 0 0 3.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 0 0-3.09 3.09ZM18.259 8.715 18 9.75l-.259-1.035a3.375 3.375 0 0 0-2.455-2.456L14.25 6l1.036-.259a3.375 3.375 0 0 0 2.455-2.456L18 2.25l.259 1.035a3.375 3.375 0 0 0 2.456 2.456L21.75 6l-1.035.259a3.375 3.375 0 0 0-2.456 2.456Z"
+              />
+            </svg>
+            <span className="min-w-0 truncate">进化工坊</span>
+          </button>
           {/* [网站功能已注释] 隐藏侧边栏「网站」入口
           <button
             type="button"
@@ -799,34 +827,7 @@ const Sidebar: React.FC<SidebarProps> = ({
             />
             <span className="min-w-0 truncate">{i18nService.t('librarySidebarTitle')}</span>
           </button>
-          {/* 【Demo】进化工坊（1030 需求 3.3 自进化），设计定稿后转正 */}
-          <button
-            type="button"
-            onClick={() => {
-              reportSidebarAction('open_workshop', { activeView, isCollapsed });
-              setIsSearchOpen(false);
-              onShowWorkshop();
-            }}
-            className={sidebarNavItemClassName}
-            title="进化工坊"
-          >
-            <svg
-              aria-hidden="true"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth={1.5}
-              className={sidebarMenuIconClassName}
-            >
-              <path
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                d="M9.813 15.904 9 18.75l-.813-2.846a4.5 4.5 0 0 0-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 0 0 3.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 0 0 3.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 0 0-3.09 3.09ZM18.259 8.715 18 9.75l-.259-1.035a3.375 3.375 0 0 0-2.455-2.456L14.25 6l1.036-.259a3.375 3.375 0 0 0 2.455-2.456L18 2.25l.259 1.035a3.375 3.375 0 0 0 2.456 2.456L21.75 6l-1.035.259a3.375 3.375 0 0 0-2.456 2.456Z"
-              />
-            </svg>
-            <span className="min-w-0 truncate">进化工坊</span>
-          </button>
-        </div>
+          </div>
       </div>
       <div className="relative min-h-0 flex-1">
         {/* 侧边栏底部广告位（client banner）已于 2026-09-29 整体下线，

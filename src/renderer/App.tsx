@@ -183,9 +183,7 @@ const App: React.FC = () => {
   const [showLoginView, setShowLoginView] = useState(false);
   const [welcomeLoginPending, setWelcomeLoginPending] = useState(false);
   const [settingsOptions, setSettingsOptions] = useState<SettingsOpenOptions & { requestId: number }>({ requestId: 0 });
-const [mainView, setMainView] = useState<'cowork' | 'skills' | 'scheduledTasks' | 'kits' | 'mcp' | 'agents' | 'sites' | 'library'>('cowork');
-  // 【Demo】进化工坊（1030 需求 3.3 自进化）：点击侧边栏弹出，不占主视图
-  const [isWorkshopOpen, setIsWorkshopOpen] = useState(false);
+const [mainView, setMainView] = useState<'cowork' | 'skills' | 'scheduledTasks' | 'kits' | 'mcp' | 'agents' | 'sites' | 'library' | 'workshop'>('cowork');
   const [agentsMarketOpenRequestId, setAgentsMarketOpenRequestId] = useState(0);
   const [libraryNavigationRequest, setLibraryNavigationRequest] = useState<{
     source: LibrarySourceFilter;
@@ -759,9 +757,10 @@ const handleShowAgents = useCallback(() => {
     setMainView('agents');
   }, []);
 
-  // 进化工坊（技能自进化）：点击侧边栏弹出面板
+  // 进化工坊（技能自进化）：跟「数字分身」「我的文件」同级的主视图，不是浮层弹窗
+  // （设计稿 23/26 都是铺满内容区的独立界面，左侧边栏一直可见）。
   const handleShowWorkshop = useCallback(() => {
-    setIsWorkshopOpen(true);
+    setMainView('workshop');
   }, []);
 
   /**
@@ -1988,6 +1987,8 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
                     updateBadge={isSidebarCollapsed ? updateBadge : null}
                     forceMarketOpenRequestId={agentsMarketOpenRequestId}
                   />
+                ) : mainView === 'workshop' ? (
+                  <WorkshopView resolveRevisionSession={handleResolveRevisionSession} />
                 ) : (
                   <CoworkView
                     onRequestAppSettings={handleShowSettings}
@@ -2004,12 +2005,6 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
               </div>
             </div>
           </div>
-        {/* 【Demo】进化工坊：侧边栏点击后弹出的面板，全模拟数据 */}
-        <WorkshopView
-          isOpen={isWorkshopOpen}
-          onClose={() => setIsWorkshopOpen(false)}
-          resolveRevisionSession={handleResolveRevisionSession}
-        />
         {isUpdateInteractionBlocked && (
           <AppUpdateInteractionOverlay>
             <AppUpdateBlockingPanel updateState={appUpdateState} />
