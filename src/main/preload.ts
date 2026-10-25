@@ -684,6 +684,8 @@ contextBridge.exposeInMainWorld('electron', {
       title?: string;
       agentId?: string;
       modelOverride?: string;
+      /** 带显式 title 的非对话用途（进化工坊修订会话）允许空 prompt，见主进程同名注释 */
+      allowEmptyPrompt?: boolean;
     }) => ipcRenderer.invoke('cowork:session:createDirect', options) as Promise<{
       success: boolean;
       session?: unknown;

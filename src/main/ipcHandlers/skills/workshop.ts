@@ -290,17 +290,22 @@ export function registerSkillWorkshopHandlers(deps: SkillWorkshopHandlerDeps): v
       patch: Partial<SkillWorkshopSettings>,
     ): Promise<SkillWorkshopIpcResponse<SkillWorkshopSettings>> => {
       try {
+        // 调试探针（2026-10-25）：与渲染层 [workshop:toggle] 配对。排查完删。
+        console.log('[skillWorkshop:setSettings] patch received:', JSON.stringify(patch));
         deps.saveSettings(patch);
+        console.log('[skillWorkshop:setSettings] local save done');
       } catch (error) {
         return { success: false, error: errorMessage(error) };
       }
       // 配置已经落盘，接下来推给引擎。推失败不回滚本地设置：本地是权威值，下次任意一次
       // 配置同步都会把它再带过去，回滚只会让用户看到开关自己弹回去。
       try {
+        const syncT0 = Date.now();
         await deps.syncOpenClawConfig({
           reason: 'skill-workshop-settings',
           restartGatewayIfRunning: true,
         });
+        console.log(`[skillWorkshop:setSettings] engine sync+restart done in ${Date.now() - syncT0}ms`);
       } catch (error) {
         console.warn('[skill-workshop] config sync after settings change failed:', error);
       }

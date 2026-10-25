@@ -25,7 +25,7 @@ import {
   PROPOSAL_ACTION_BUTTON_CLASS,
   ProposalStatusIndicator,
 } from './ProposalChrome';
-import { displayProposalTitle, formatEditedAt } from './proposalView';
+import { displayProposalSkillName, displayProposalTitle, formatEditedAt } from './proposalView';
 
 interface ProposalDetailProps {
   entry: SkillProposalManifestEntry;
@@ -35,6 +35,8 @@ interface ProposalDetailProps {
   detailError: string | null;
   /** 有请求在飞时禁用动作按钮，避免乐观锁连撞 */
   busy: boolean;
+  /** 引擎未 running：按钮组整组换「引擎启动中」加载行（写操作都要引擎） */
+  engineStarting?: boolean;
   onApply: (entry: SkillProposalManifestEntry) => void;
   onAdjust: (entry: SkillProposalManifestEntry) => void;
   onReject: (entry: SkillProposalManifestEntry) => void;
@@ -46,6 +48,7 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
   detailLoading,
   detailError,
   busy,
+  engineStarting,
   onApply,
   onAdjust,
   onReject,
@@ -117,7 +120,7 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
       <h3 className="mt-5 shrink-0 text-[16px] font-medium leading-6 tracking-normal text-foreground">
         {displayProposalTitle(entry.title)}
         <span className="mx-2">/</span>
-        {entry.skillName}
+        {displayProposalSkillName(entry)}
       </h3>
       {/* 描述：设计稿给它 T4 那档中性灰，主题里最近的 `text-secondary` 偏蓝（#6B7280），
           所以写精确值。与详情卡那边同一口径。
@@ -205,7 +208,7 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
           //   字距 0 / `#3D3D3D` ⇒ 原来是 13px / 26px / `#585858`，**三个值全改**
           //   （13→12、26→22、`#585858`→`#3D3D3D`）。`font-sans` 保留（设计稿那行 `PingFang SC`
           //   是导出时附带的字体族，本模块一贯不动这个类）。
-          <div className="h-full overflow-y-auto bg-[#F3F4F6] pt-3 px-4 pb-0">
+          <div className="h-full overflow-y-auto bg-[#F3F4F6] pt-3 px-4 pb-5">
             <pre className="whitespace-pre-wrap bg-transparent !m-0 !p-0 font-sans text-[12px] leading-[22px] tracking-normal text-[#3D3D3D]">
               {detail?.content ?? ''}
             </pre>
@@ -223,7 +226,22 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
           「底部对齐」不靠本行自己 —— 它排在根容器的 `pb-1` 之上，上面正文块 `flex-1`
           把剩余高度全吃掉 ⇒ 这一行自然停在底部（**别给根容器换回居中/两端对齐**）。 */}
       <div className="mt-4 flex shrink-0 items-center justify-end gap-3">
-        {isPending ? (
+        {engineStarting ? (
+          /* 引擎启动中：按钮组整组让位给这一行（2026-10-25 用户方案）。running 后
+             自动换回按钮组——按钮回来了本身就是「可以操作了」，不另弹提示。 */
+          <span className="flex items-center gap-2 text-[13px] text-muted">
+            <span className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent" />
+            引擎启动中…
+          </span>
+        ) : detailLoading && !detail?.revisionHash ? (
+          /* inspect 在飞：按钮点亮靠 revisionHash，引擎侧 lease 冷态串行时能等 8s+，
+             全灰一片没说法 —— 换加载行（上面正文区已有「正在读取提案内容…」，
+             这一行管按钮组自己的位置）。 */
+          <span className="flex items-center gap-2 text-[13px] text-muted">
+            <span className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent" />
+            正在读取提案…
+          </span>
+        ) : isPending ? (
           <>
             <button
               type="button"

@@ -25,7 +25,7 @@ import {
   PROPOSAL_ACTION_BUTTON_CLASS,
   ProposalStatusIndicator,
 } from './ProposalChrome';
-import { BOARD_CARD_COLUMN_CLASS, displayProposalTitle } from './proposalView';
+import { BOARD_CARD_COLUMN_CLASS, displayProposalSkillName, displayProposalTitle } from './proposalView';
 
 interface ProposalBoardProps {
   /** **只含待处理提案**，按上层给的顺序（引擎按 updatedAt 倒序） */
@@ -34,10 +34,20 @@ interface ProposalBoardProps {
   onIndexChange: (index: number) => void;
   detail: SkillProposalInspectResult | null;
   busy: boolean;
+  /** 引擎未 running：按钮组整组换成「引擎启动中」加载行（写操作都要引擎）。
+      running 后自动换回按钮组——按钮回来了本身就是「可以操作了」的提示，不另弹。 */
+  engineStarting?: boolean;
+  /** 当前提案的 inspect 在飞：按钮点亮靠 revisionHash（只在 inspect 结果里），
+      引擎侧 workshop lease 冷态串行时这能跑好几秒（2026-10-25 真机 8.4s），
+      期间按钮全灰又没说法 —— 换成「正在读取提案…」加载行（与引擎启动同一方案）。 */
+  detailLoading?: boolean;
   /** 库里到底有没有提案——用来区分「还没扫出提案」和「待处理的都处理完了」两种空态 */
   hasAnyProposal: boolean;
   /** 顶栏「自主进化」开关是否开着。没开时的空态是设计稿 26 的缺省引导，版式完全不同。 */
   autonomousEnabled: boolean;
+  /** 首次列表还在拉（引擎冷启动可达 20~40s）。此时空态不说「还没有提案」——
+      那是拉完之后的结论，加载中说它就是误导。文案换成「正在加载」。 */
+  listLoading?: boolean;
   onUse: (entry: SkillProposalManifestEntry) => void;
   onAdjust: (entry: SkillProposalManifestEntry) => void;
   onSkip: (entry: SkillProposalManifestEntry) => void;
@@ -89,8 +99,11 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
   onIndexChange,
   detail,
   busy,
+  engineStarting,
+  detailLoading,
   hasAnyProposal,
   autonomousEnabled,
+  listLoading,
   onUse,
   onAdjust,
   onSkip,
@@ -121,6 +134,21 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
   }, [safeIndex, total]);
 
   if (!current) {
+    // 首次加载中：版式照常（插画 + 标题 + 副文案），只换文案——
+    // 「还没有任何提案」和「去开自主进化」都是**拉完之后**才成立的结论。
+    if (listLoading) {
+      return (
+        <div className="flex h-full flex-col items-center justify-center px-8 text-center">
+          <div className="flex h-[187px] w-[280px] items-center justify-center max-[960px]:h-[131px] max-[960px]:w-[196px]">
+            <span className="h-8 w-8 animate-spin rounded-full border-2 border-muted border-t-transparent" />
+          </div>
+          <div className="mt-3 text-lg font-semibold text-foreground">正在加载提案…</div>
+          <div className="mt-1.5 max-w-[360px] text-[13px] leading-[20px] text-secondary">
+            稍候
+          </div>
+        </div>
+      );
+    }
     return (
       <div className="flex h-full flex-col items-center justify-center px-8 text-center">
         {/* 设计稿（26）：自进化没开时是指引，不说「没有数据」——因为「没有」正是开关关着造成的，
@@ -330,7 +358,7 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
               ⇒ 取 文字/T3 `#585858`。**不写 `mt-*`**：量下来它紧贴标题行（标题行高 24px 已经把
               两行自然分开了），中间再加 margin 会明显比设计稿松。
               `truncate`：中文名也可能很长，别让它把卡片顶宽。 */}
-          <p className="truncate text-[15px] leading-6 text-[#585858]">{current.skillName}</p>
+          <p className="truncate text-[15px] leading-6 text-[#585858]">{displayProposalSkillName(current)}</p>
           {/* 描述区：**固定 128px 高（`h-32`），内容超出自己滚**，别让长描述把卡片撑变形。
               设计稿（2026-10-23）原话「固定高度是128px，有滚动条」。
               ⚠️ 行高是 `1.85 × 15px ≈ 27.75px`，所以 128px 里大约放得下 4 行半。
@@ -366,7 +394,23 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center justify-end gap-3">
-              {isPending ? (
+              {engineStarting ? (
+                /* 引擎启动中：按钮组整组让位给这一行（2026-10-25 用户方案）。
+                   loading 态对齐模块里通用的转圈口径（13px 文字 + 3.5 转圈），
+                   右对齐占位——按钮组回来时位置不跳。 */
+                <span className="flex items-center gap-2 text-[13px] text-muted">
+                  <span className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent" />
+                  引擎启动中…
+                </span>
+              ) : detailLoading && !detail?.revisionHash ? (
+                /* inspect 在飞（引擎侧 workshop lease 冷态串行，真机能到 8s+）：
+                   按钮点亮靠 revisionHash，拿不到就是全灰一片 —— 同一方案换加载行，
+                   别让用户对着一排灰按钮猜。 */
+                <span className="flex items-center gap-2 text-[13px] text-muted">
+                  <span className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent" />
+                  正在读取提案…
+                </span>
+              ) : isPending ? (
                 <>
                   <button
                     type="button"
@@ -532,7 +576,7 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
                   {displayProposalTitle(item.title)}
                 </span>
                 <span className={`${THUMB_NAME_CLASS} ${selected ? 'text-[#585858]' : 'text-[#868686]'}`}>
-                  {item.skillName}
+                  {displayProposalSkillName(item)}
                 </span>
                 <span className={`${THUMB_DESC_CLASS} ${selected ? 'text-[#868686]' : 'text-[#B5B5B5]'}`}>
                   {item.description}

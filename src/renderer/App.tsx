@@ -56,7 +56,7 @@ import { shouldShowAppUpdateNotice } from './components/update/appUpdateNoticeSt
 import WelcomeDialog from './components/WelcomeDialog';
 import WindowsAppTitleBar from './components/window/WindowsAppTitleBar';
 import WindowTitleBar from './components/window/WindowTitleBar';
-import WorkshopView from './components/workshop/WorkshopView';
+import WorkshopView, { prefetchWorkshopList } from './components/workshop/WorkshopView';
 import { defaultConfig, getProviderDisplayName, ShortcutAction } from './config';
 import { SkinProvider } from './providers/SkinProvider';
 import { agentService } from './services/agent';
@@ -274,6 +274,10 @@ const initPassRunningRef = useRef(false);
       void window.electron.skills.refreshPluginSkillIds()
         .catch(() => undefined)
         .then(refreshSkills);
+      // 进化工坊提案列表预热（2026-10-25）：引擎 ready 后台拉一次进缓存，
+      // 用户打开工坊时瞬开。与上面 refreshPluginSkillIds 同一模式（ready 边沿触发一次），
+      // 失败静默（下次引擎 ready / 用户打开工坊时自然重试），不 await。
+      void prefetchWorkshopList();
     });
     const unsubscribe = skillService.onSkillsChanged(() => { void refreshSkills(); });
     return () => {
@@ -774,6 +778,10 @@ const handleShowAgents = useCallback(() => {
       const session = await coworkService.createDirectSession({
         prompt: '',
         title: `调整技能提案：${proposalTitle}`.slice(0, 80),
+        // 修订会话不承载首轮用户消息（引擎起 agent run 生成新版本），标题已给全；
+        // 不带这个口会被主进程的空 prompt 校验拒掉 —— 那条「请先在对话里发起一次
+        // 会话再试」的报错就是这么来的（2026-10-25 真机实测，App 侧一直传空串）。
+        allowEmptyPrompt: true,
       });
       if (!session) return null;
       dispatch(setCurrentSession(session));

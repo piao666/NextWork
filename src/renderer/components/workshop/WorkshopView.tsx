@@ -63,6 +63,7 @@ import {
   ChevronDownIcon,
 } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useSelector } from 'react-redux';
 
 import {
   SKILL_PROPOSAL_REVISION_CHANGED_CODE,
@@ -72,10 +73,13 @@ import {
   type SkillWorkshopSettings,
 } from '../../../shared/skills/workshop';
 import Toast from '../common/Toast';
+import { skillService } from '../../services/skill';
+import { coworkService } from '../../services/cowork';
+import { OpenClawEnginePhase } from '../../../shared/openclawEngine/constants';
 import AdjustProposalDialog from './AdjustProposalDialog';
 import ProposalBoard from './ProposalBoard';
 import ProposalList from './ProposalList';
-import { BOARD_CARD_COLUMN_CLASS, countEvolvedSkills, countPending } from './proposalView';
+import { BOARD_CARD_COLUMN_CLASS, countEvolvedSkills, countPending, dedupeProposals } from './proposalView';
 
 interface WorkshopViewProps {
   /**
@@ -88,6 +92,118 @@ interface WorkshopViewProps {
 /** 引擎没就绪时的统一说法，别让用户以为是操作失败。 */
 const ENGINE_NOT_READY_MESSAGE = '引擎尚未就绪，请稍后再试';
 const REVISION_CHANGED_MESSAGE = '该提案已被修改，已为你刷新，请重新操作';
+
+/**
+ * 提案列表的**模块级**缓存（2026-10-25 用户：「打开的时候不能直接加载出来么？」）。
+ * 组件卸载不丢、重挂载瞬开（切视图回来不再盯「正在加载提案…」）；
+ * 同时落 localStorage，**刷新页面/重启应用也瞬开**（数据回填后照旧后台校准）。
+ * 拿到新数据时**有 diff 才 setState**（按 id+status+updatedAt+skillName 逐条比）——引擎侧会在
+ * 后台 reconcile 改状态，写操作后也走这条校准，没变化时界面一动不动。
+ * ⚠️ 写操作（采纳/拒绝/调整）后仍必须 loadList() 校准：缓存只省「读」的等待，
+ * 不碰写路径的刷新。
+ * ⚠️ localStorage 里的是**陈旧快照**，只当首屏占位用——校准失败且有快照时保持现状
+ * （旧数据好过一条报错），别把它当权威数据。
+ */
+const WORKSHOP_LIST_CACHE_KEY = 'workshop-proposals-cache-v1';
+const readCachedProposals = (): SkillProposalManifestEntry[] | null => {
+  try {
+    const raw = window.localStorage.getItem(WORKSHOP_LIST_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as SkillProposalManifestEntry[]) : null;
+  } catch { return null; } // 缓存损坏不影响主流程，当作没有
+};
+const workshopListCache = (() => {
+  let cached: SkillProposalManifestEntry[] | null = readCachedProposals();
+  const differs = (a: SkillProposalManifestEntry[], b: SkillProposalManifestEntry[]) => {
+    if (a.length !== b.length) return true;
+    return a.some((item, i) =>
+      item.id !== b[i]?.id
+      || item.status !== b[i]?.status
+      || item.updatedAt !== b[i]?.updatedAt
+      || item.skillName !== b[i]?.skillName,
+    );
+  };
+  return {
+    get: () => cached,
+    set: (next: SkillProposalManifestEntry[]) => {
+      cached = next;
+      try { window.localStorage.setItem(WORKSHOP_LIST_CACHE_KEY, JSON.stringify(next)); }
+      catch { /* 写不进就算了，内存缓存仍有效 */ }
+    },
+    differs,
+  };
+})();
+
+/**
+ * 上次修订意见的本地回显（2026-10-25）：引擎把 instructions 当一条聊天消息投进会话
+ * （skills.ts 的 forwardSkillWorkshopRevisionToChatSend），提案记录上没有存它的字段，
+ * 「点击修改时看到上次写了什么」只能客户端自记——提交成功时按 proposalId 落
+ * localStorage，弹窗打开时带回。
+ * ⚠️ 这是**本地单机**的记录：换机器/清了 localStorage 就没有，且只存最新一次
+ * （多次修订会被覆盖）——引擎侧没有权威数据源，回显属于尽力而为。
+ */
+const REVISION_NOTE_CACHE_KEY = 'workshop-revision-note-v1';
+const readCachedRevisionNotes = (): Record<string, { note: string; updatedAt: number }> => {
+  try {
+    const raw = window.localStorage.getItem(REVISION_NOTE_CACHE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, { note: string; updatedAt: number }>)
+      : {};
+  } catch { return {}; } // 缓存损坏不影响主流程，当作没有
+};
+const revisionNoteCache = (() => {
+  let cached = readCachedRevisionNotes();
+  return {
+    get: (proposalId: string): string | undefined => cached[proposalId]?.note,
+    set: (proposalId: string, note: string) => {
+      cached[proposalId] = { note, updatedAt: Date.now() };
+      try { window.localStorage.setItem(REVISION_NOTE_CACHE_KEY, JSON.stringify(cached)); }
+      catch { /* 写不进就算了，内存里的仍有效（本次会话内还能回显） */ }
+    },
+  };
+})();
+
+/**
+ * proposals.list 的 in-flight 去重（2026-10-25）：引擎 ready 边沿的 prefetch 和用户
+ * 打开工坊触发的 loadList 会在同一窗口并发（真机 13:34 两个 list 同时发、同时 7.8s
+ * 超时——引擎侧 Skill Workshop 有 target lease，并发请求互相等锁）。共享同一个
+ * Promise，lease 只被抢一次。
+ */
+let proposalsFetchInFlight: Promise<
+  Awaited<ReturnType<typeof window.electron.skillWorkshop.list>>
+> | null = null;
+const fetchProposalsShared = () => {
+  if (!proposalsFetchInFlight) {
+    proposalsFetchInFlight = window.electron.skillWorkshop.list().finally(() => {
+      proposalsFetchInFlight = null;
+    });
+  }
+  return proposalsFetchInFlight;
+};
+
+/**
+ * 后台预热提案列表（App 启动 / 引擎 running 时调，见 App.tsx 的 engine status 回调）：
+ * 只拉数据进缓存，**不碰任何 React 状态**——等用户真打开工坊时 loadList 从缓存瞬开。
+ * 引擎没就绪（engineNotReady / 异常）返回 false，调用方可择机重试。fire-and-forget，别 await 它。
+ */
+export const prefetchWorkshopList = async (): Promise<boolean> => {
+  try {
+    const response = await fetchProposalsShared();
+    if (!response?.success || !response.data) return false;
+    // 去重见 proposalView.dedupeProposals：引擎会攒同技能重复提案，缓存与界面
+    // 都只存去重后的（每技能每状态一条最新）。
+    const next = dedupeProposals(response.data.proposals ?? []);
+    const prev = workshopListCache.get();
+    if (!prev || workshopListCache.differs(prev, next)) workshopListCache.set(next);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 
 /**
  * hero 的两张图来自 public/skill/，是**两倍图**（1944x715 与 640x320），
@@ -165,7 +281,6 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
 
   const [history, setHistory] = useState<SkillHistoryScanResult | null>(null);
   const [settings, setSettings] = useState<SkillWorkshopSettings | null>(null);
-  const [savingSettings, setSavingSettings] = useState(false);
 
   const [activeTab, setActiveTab] = useState<WorkshopTabKey>('pending');
   const [boardIndex, setBoardIndex] = useState(0);
@@ -209,18 +324,41 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
   const loadList = useCallback(async (): Promise<SkillProposalManifestEntry[]> => {
     setListLoading(true);
     setListError(null);
+    // 缓存命中：先瞬开（零等待），再后台校准——数据回来了有 diff 才 setState，
+    // 没变化就什么都不做（不闪不跳）。引擎热着时 list 只要 ~50ms，这次校准
+    // 用户基本无感；引擎冷启动时（首拉 8~9s）界面也早就有内容了。
+    const cached = workshopListCache.get();
+    if (cached) {
+      setProposals(cached);
+      setListLoading(false);
+      setListError(null);
+    }
     try {
-      const response = await window.electron.skillWorkshop.list();
+      // 走共享 in-flight 口：引擎 ready 边沿的 prefetch 若正在跑同一次 list，这里
+      // 直接搭它的车（引擎侧 workshop lease 冷态串行，并发两个 list 会双双超时）。
+      const response = await fetchProposalsShared();
       if (!response?.success) {
-        setListError(response?.engineNotReady ? ENGINE_NOT_READY_MESSAGE : response?.error ?? '加载提案失败');
-        return [];
+        // 校准失败且**没有缓存可显示**时才亮错误；有缓存时保持现状（上次的数据
+        // 好过一条报错，失败只 console 留痕）——用户下次重进自然重试。
+        if (!cached) {
+          setListError(response?.engineNotReady ? ENGINE_NOT_READY_MESSAGE : response?.error ?? '加载提案失败');
+        } else {
+          console.warn('[WorkshopView] list refresh failed (showing cached proposals):', response?.error);
+        }
+        return cached ?? [];
       }
-      const next = response.data?.proposals ?? [];
-      setProposals(next);
+      // 去重口径与 prefetch 一致：界面与缓存都不见引擎攒出来的同技能重复条目。
+      const next = dedupeProposals(response.data?.proposals ?? []);
+      workshopListCache.set(next);
+      if (!cached || workshopListCache.differs(cached, next)) setProposals(next);
       return next;
     } catch (error) {
-      setListError(error instanceof Error ? error.message : '加载提案失败');
-      return [];
+      if (!cached) {
+        setListError(error instanceof Error ? error.message : '加载提案失败');
+      } else {
+        console.warn('[WorkshopView] list refresh threw (showing cached proposals):', error);
+      }
+      return cached ?? [];
     } finally {
       setListLoading(false);
     }
@@ -262,10 +400,15 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
   const loadSettings = useCallback(async () => {
     try {
       const response = await window.electron.skillWorkshop.getSettings();
-      if (response?.success && response.data) setSettings(response.data);
+      if (response?.success && response.data) {
+        setSettings(response.data);
+        // 引擎侧当前已同步的开关值——防抖提交靠它判断「拨回原值就不用发」。
+        autonomousSyncedRef.current = response.data.autonomousEnabled;
+      }
     } catch {
       // 同上，开关读不到就保持未加载态。
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // 作为主视图挂载时拉一次数据。切到别的视图时本组件会卸载，回来重新拉，
@@ -292,6 +435,42 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
     if (detailsRef.current[activeProposalId]) return;
     void loadDetail(activeProposalId);
   }, [activeProposalId, loadDetail]);
+
+  // 提案技能名的中文补译（2026-10-25 用户点名「复用技能界面的翻译逻辑」）：
+  // 名单一到就触发，复用 skillService 的 dict-translate / LLM 兜底链与同一套缓存；
+  // 渲染侧走 displayProposalSkillName 同步取值，译名落地后靠下面的订阅 bump 重渲染。
+  // ensureNameTranslationsForNames 内部过滤「已有中文 / 已命中缓存」的名单，重复调用不产生请求。
+  // ⚠️ deps 里有 loginReady（Redux 登录态）：LLM 兜底那一段要 access token，而工坊
+  // list 首拉经常落在**登录态注水完成之前**（引擎冷启动 20~40s，登录恢复也在异步跑），
+  // 没这一条的话那次 fire-and-forget 会静默死掉且永不重试（真机 12:58 已复现：
+  // dict 全 miss 后 /api/translate 零请求）。登录态翻真后重跑，名单滤过不重复发。
+  const loginReady = useSelector((s: { login?: { isLoggedIn?: boolean } }) => Boolean(s.login?.isLoggedIn));
+
+  // 引擎非 running（starting/ready/installing…）时，操作按钮组整组换成「引擎启动中」
+  // 加载行（2026-10-25 用户：「等启动好了再显示原来的按钮组」）——写操作（采纳/不采纳/
+  // 调整）本来就要引擎，禁用按钮让用户自己猜为什么点不动，不如直接告诉他。
+  // onOpenClawEngineStatus 注册时若已有快照会**立即回调一次**（见 cowork.ts），所以
+  // 首帧就能拿到状态，不用等下一个事件。
+  const [engineStarting, setEngineStarting] = useState(
+    () => coworkService.getOpenClawEngineStatusSnapshot()?.phase !== OpenClawEnginePhase.Running,
+  );
+  useEffect(
+    () => coworkService.onOpenClawEngineStatus((status) => {
+      setEngineStarting(status?.phase !== OpenClawEnginePhase.Running);
+    }),
+    [],
+  );
+  useEffect(() => {
+    const names = proposals.map((p) => p.skillName);
+    if (names.length > 0) void skillService.ensureNameTranslationsForNames(names);
+  }, [proposals, loginReady]);
+
+  // 译名落地（dict 或 LLM 异步批次返回）后强制重渲染一次，否则界面停在英文初值上。
+  const [, bumpNameTranslationTick] = useState(0);
+  useEffect(
+    () => skillService.onNameTranslationsUpdated(() => bumpNameTranslationTick((t) => t + 1)),
+    [],
+  );
 
   /** 详情缺失时先补，拿不到就返回 null——调用方据此放弃写操作。 */
   const ensureDetail = async (proposalId: string): Promise<SkillProposalInspectResult | null> =>
@@ -445,7 +624,14 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
         notify(explainFailure(response), 'error');
         return;
       }
+      // 修订意见落本地缓存：引擎不存 instructions，下次打开弹窗要靠它回显。
+      revisionNoteCache.set(target.id, note);
       setAdjustTarget(null);
+      // 修订也是写操作（2026-10-25 补）：引擎起 run 产出新版本后，record 的
+      // content/description 已变，detail 必须强刷，列表也照「写操作后校准」的
+      // 既有口径走一次——之前只关弹窗弹 toast，看板和下次弹窗都停在旧快照上。
+      void loadDetail(target.id, true);
+      void loadList();
       // 设计稿（25）是**留在工坊**弹「技能已修改！」，不切走。若 resolveRevisionSession
       // 新建了会话，它内部会自己切到 cowork，那种情况下用户能直接看到 agent 在跑。
       notify('技能已修改！', 'success');
@@ -483,25 +669,63 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
    * · **失败那条必须留着**（`explainFailure`）：乐观更新已经先把 UI 拨过去了，
    *   不报错的话失败会静默回滚，用户看到开关自己弹回来却不知道为什么。
    */
-  const handleToggleAutonomous = async () => {
-    if (!settings || savingSettings) return;
-    const next = !settings.autonomousEnabled;
-    const previous = settings;
-    setSavingSettings(true);
-    setSettings({ ...settings, autonomousEnabled: next });
+  /**
+   * 【2026-10-25 重做】自进化开关的提交策略——用户拍板的三条：
+   *   ① UI **立即拨动**（乐观更新，不被 IPC 锁死）：setSettings 本地落盘后要
+   *      syncOpenClawConfig → 引擎网关硬重启，一次 20~40s，之前 `disabled={savingSettings}`
+   *      把这段等待伪装成「开关卡住打不动」。
+   *   ② **1 秒防抖取终值**：快速连点只提交最后一次的值——每次提交都触发一次引擎重启，
+   *      连点几下就是连环重启（真机日志实锤：两次开关各触发一次 HARD RESTART）。
+   *   ③ 防抖窗口结束后，**终值与引擎已同步值相同就不发**（拨来拨去拨回原值 = 零请求）。
+   * 失败不回滚 UI（本地设置是权威值，既有哲学见 IPC handler 注释），只报错 toast；
+   * 成功也**不用 response.data 回填 UI**——40s 的往返期间用户可能又拨了，回填会把
+   * 用户刚拨的新值拉回旧值，只更新 syncedRef 记账即可。
+   */
+  const autonomousSyncedRef = useRef<boolean | null>(null);
+  const toggleDebounceRef = useRef<number | null>(null);
+
+  const commitAutonomous = async (next: boolean) => {
+    // 拨回原值：引擎那边已经就是这个状态，零请求零重启。
+    if (next === autonomousSyncedRef.current) {
+      console.log('[workshop:toggle] debounced back to synced value, skip commit');
+      return;
+    }
+    const t0 = performance.now();
     try {
       const response = await window.electron.skillWorkshop.setSettings({ autonomousEnabled: next });
+      console.log(`[workshop:toggle] commit done in ${(performance.now() - t0).toFixed(0)}ms, success=`, response?.success, 'err=', response?.error);
       if (!response?.success) {
-        setSettings(previous);
         notify(explainFailure(response), 'error');
-        return;
+        return; // UI 不回滚：本地是权威值，下次同步会再带过去
       }
-      if (response.data) setSettings(response.data);
-      notify(next ? '已开启自主进化' : '已关闭自主进化', 'success');
-    } finally {
-      setSavingSettings(false);
+      autonomousSyncedRef.current = next;
+      // 成功不再弹：提示已经在点击那一刻弹过了（见 handleToggleAutonomous）；
+      // 这里失败时仍弹错误（乐观提示 + 失败报错并存，好过静默失败）。
+    } catch (error) {
+      console.warn('[workshop:toggle] commit threw:', error);
+      notify('保存失败，稍后配置同步会再尝试', 'error');
     }
   };
+
+  const handleToggleAutonomous = () => {
+    if (!settings) return;
+    // UI 立刻拨动（防抖窗口内连点 = 视觉上自由切换），真正提交的永远是最后一次的值。
+    const next = !settings.autonomousEnabled;
+    setSettings({ ...settings, autonomousEnabled: next });
+    // 【2026-10-25 用户要求】每次掰**立即**弹提示——不等提交完成、也不是「值变了才弹」。
+    // 提交要 20~40s（引擎重启），等成功再弹就成了「过半天才响一次」。
+    notify(next ? '已开启自主进化' : '已关闭自主进化', 'success');
+    if (toggleDebounceRef.current !== null) window.clearTimeout(toggleDebounceRef.current);
+    toggleDebounceRef.current = window.setTimeout(() => {
+      toggleDebounceRef.current = null;
+      void commitAutonomous(next);
+    }, 1000);
+  };
+
+  // 组件卸载时清掉还没到点的防抖（工坊切走即卸载，别在背后发提交）。
+  useEffect(() => () => {
+    if (toggleDebounceRef.current !== null) window.clearTimeout(toggleDebounceRef.current);
+  }, []);
 
   // 键盘切换提案。输入框聚焦时不抢左右键，否则在搜索框里没法移动光标。
   useEffect(() => {
@@ -540,6 +764,9 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
   // 详情还没加载完时就是空串，不要从别处拼一段假的顶上。
   const adjustRecord = adjustTarget ? details[adjustTarget.id]?.record : undefined;
   const adjustEvidence = adjustRecord?.evidence?.trim() || adjustRecord?.goal?.trim() || '';
+  // 弹窗描述与 evidence 同口径（2026-10-25）：优先用 inspect 出来的 record——manifest
+  // 是列表快照，修订产出新版本后它不会自己变，之前弹窗一直显示 v1 旧描述就是这个洞。
+  const adjustDescription = adjustRecord?.description?.trim() || adjustTarget?.description || '';
 
   return (
     <>
@@ -710,7 +937,10 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
                 role="switch"
                 aria-checked={autonomousOn}
                 aria-label="自主进化"
-                disabled={!settings || savingSettings}
+                // 【2026-10-25】只挡「设置还没加载」，不再挡提交中：提交要 20~40s
+                // （引擎硬重启），锁住开关就是「打不动」。提交中允许继续拨，
+                // 防抖会取最后一次的值；连点的视觉反馈始终即时。
+                disabled={!settings}
                 onClick={() => void handleToggleAutonomous()}
                 // 尺寸按设计给：轨道 26×16 / padding 2 / 圆角 999，滑块 12×12，
                 // 所以滑块位移 = 26 − 2×2 − 12 = 10px（translate-x-2.5）。
@@ -1020,15 +1250,52 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
                 </button>
               </div>
             ) : listLoading && proposals.length === 0 ? (
-              // 首次加载时先占位：不然会闪一下空态。
-              <div className="py-16 text-center text-[13px] text-secondary">正在加载提案…</div>
+              // 首次加载**不整块换成 spinner**（2026-10-25 用户：「结果界面都看不到，不合理」）：
+              // 引擎冷启动要 20~40s，skills.proposals.list 又是 ready 后的首件大事，
+              // 界面不陪它干等 —— 版式（顶栏 / tab / 空态插画）全部照常渲染，
+              // 子组件拿 listLoading 把空态文案换成「正在加载」，数据到了自然顶掉。
+              // 旧的整块「正在加载提案…」分支已删。
+              activeTab === 'pending' ? (
+                <ProposalBoard
+                  proposals={pendingProposals}
+                  currentIndex={boardIndex}
+                  onIndexChange={setBoardIndex}
+                  detail={activeDetail}
+                detailLoading={detailLoadingId === activeProposalId}
+                  busy={busy}
+                engineStarting={engineStarting}
+                  hasAnyProposal={proposals.length > 0}
+                  autonomousEnabled={autonomousOn}
+                  listLoading
+                  onUse={(entry) => void handleApply(entry, true)}
+                  onAdjust={setAdjustTarget}
+                  onSkip={(entry) => void handleSkip(entry, true)}
+                />
+              ) : (
+                <ProposalList
+                  proposals={proposals}
+                  selectedId={selectedId}
+                  onSelect={setSelectedId}
+                  detail={activeDetail}
+                detailLoading={detailLoadingId === activeProposalId}
+                  detailError={detailError}
+                  busy={busy}
+                engineStarting={engineStarting}
+                  listLoading
+                  onApply={(entry) => void handleApply(entry)}
+                  onAdjust={setAdjustTarget}
+                  onReject={(entry) => void handleReject(entry)}
+                />
+              )
             ) : activeTab === 'pending' ? (
               <ProposalBoard
                 proposals={pendingProposals}
                 currentIndex={boardIndex}
                 onIndexChange={setBoardIndex}
                 detail={activeDetail}
+                detailLoading={detailLoadingId === activeProposalId}
                 busy={busy}
+                engineStarting={engineStarting}
                 hasAnyProposal={proposals.length > 0}
                 autonomousEnabled={autonomousOn}
                 onUse={(entry) => void handleApply(entry, true)}
@@ -1044,6 +1311,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
                 detailLoading={detailLoadingId === activeProposalId}
                 detailError={detailError}
                 busy={busy}
+                engineStarting={engineStarting}
                 onApply={(entry) => void handleApply(entry)}
                 onAdjust={setAdjustTarget}
                 onReject={(entry) => void handleReject(entry)}
@@ -1056,8 +1324,9 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
       {adjustTarget && (
         <AdjustProposalDialog
           proposalTitle={adjustTarget.title}
-          proposalDescription={adjustTarget.description}
+          proposalDescription={adjustDescription}
           proposalEvidence={adjustEvidence}
+          initialNote={revisionNoteCache.get(adjustTarget.id)}
           submitting={submittingRevision}
           onClose={() => setAdjustTarget(null)}
           onSubmit={(note) => void handleSubmitRevision(note)}

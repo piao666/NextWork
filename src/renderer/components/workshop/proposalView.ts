@@ -16,6 +16,7 @@ import {
   type SkillProposalScanState,
   type SkillProposalStatus,
 } from '../../../shared/skills/workshop';
+import { skillService } from '../../services/skill';
 
 export { SKILL_PROPOSAL_STATUS_LABEL };
 export type { SkillProposalStatus };
@@ -32,6 +33,57 @@ const toTimestamp = (iso: string | undefined | null): number => {
   if (!iso) return 0;
   const parsed = Date.parse(iso);
   return Number.isFinite(parsed) ? parsed : 0;
+};
+
+/**
+ * 同技能重复提案去重（2026-10-25，当天按用户口径重做）：引擎对「该技能已有 pending
+ * 提案」只有提示词层面的建议，没有硬校验，同一个技能会攒出多条（真机 8.1 库：
+ * pptx×3 pending、dingtalk-chat×4）。展示层两级裁决：
+ *
+ * ① **技能终态优先**：一个技能存在 rejected / applied 终态条目时，只展示该技能
+ *    **最新终态**那条——其余 pending 全部隐藏（旧 pending 是被拒/被采纳版本的
+ *    过时旧稿，不该再顶上来让人处理一遍；真机场景：拒掉 dingtalk v2 后 9 月的
+ *    v1 旧稿又冒回待处理，用户 2026-10-25 实测打回）。
+ * ② 无终态的技能：按 (技能, 状态) 分组留 updatedAt 最新一条。
+ *
+ * ⚠️ quarantined / stale 是引擎自动判的作废终态，**不**参与①的压制——技能有一条
+ * stale 的旧稿不该遮住它更新的 pending（否则一次作废就永远堵死该技能的待处理）。
+ * ⚠️ 版本号不参与裁决（只按 updatedAt）：引擎版本号是草稿稿次，不是单调时间
+ * （revise 起点可能是 v3，旧稿可以是 v1），按版本号排会错；updatedAt 才是权威时序。
+ * ⚠️ skillKey 缺失（老数据）按 skillName 兜底；时间戳解析失败按 0（很旧）。
+ */
+const TERMINAL_DECIDED_STATUSES = new Set<SkillProposalStatus>(['applied', 'rejected']);
+
+export const dedupeProposals = (
+  entries: readonly SkillProposalManifestEntry[],
+): SkillProposalManifestEntry[] => {
+  // 第一遍：每个技能各自找出「最新的已决终态」和「各状态最新一条」。
+  const skillKeyOf = (entry: SkillProposalManifestEntry): string =>
+    `${entry.skillKey || entry.skillName}`;
+  const latestDecided = new Map<string, SkillProposalManifestEntry>(); // 技能 → 最新 applied/rejected
+  const latestPerStatus = new Map<string, SkillProposalManifestEntry>(); // (技能,状态) → 最新
+  for (const entry of entries) {
+    const skill = skillKeyOf(entry);
+    if (TERMINAL_DECIDED_STATUSES.has(entry.status)) {
+      const current = latestDecided.get(skill);
+      if (!current || toTimestamp(entry.updatedAt) > toTimestamp(current.updatedAt)) {
+        latestDecided.set(skill, entry);
+      }
+    }
+    const key = `${skill}\u0000${entry.status}`;
+    const current = latestPerStatus.get(key);
+    if (!current || toTimestamp(entry.updatedAt) > toTimestamp(current.updatedAt)) {
+      latestPerStatus.set(key, entry);
+    }
+  }
+  // 第二遍：逐条裁决——技能有已决终态时，只放行那条终态条目本身。
+  return entries.filter((entry) => {
+    const skill = skillKeyOf(entry);
+    const decided = latestDecided.get(skill);
+    if (decided) return entry === decided;
+    const key = `${skill}\u0000${entry.status}`;
+    return latestPerStatus.get(key) === entry;
+  });
 };
 
 /** 列表右侧的短标签：「刚刚 / 31m / 8d」。 */
@@ -161,6 +213,36 @@ const STATUS_BADGE_CLASS: Record<SkillProposalStatus, string> = {
 export const displayProposalTitle = (title: string): string => {
   const stripped = title.replace(/^(Create|Update)\s+/i, '').trim();
   return stripped || title;
+};
+
+/**
+ * 提案技能名的中文化展示（2026-10-25 用户点名「跟技能、已安装这块的翻译逻辑一致」）。
+ * 直接走技能界面那条 `resolveSkillNameParts` 链，**且 L1/L2 也对齐**：
+ *   L1 nameZh —— 从**已装技能表**按名/前缀捞出该技能的 nameZh（SKILL.md frontmatter，
+ *      主进程 skills:list 时已带出，见 skillManager 的 [skills:nameZh] 日志）。工坊提案
+ *      多数是已装技能的升级，`dingtalk-chat` → 「钉钉群聊 / 消息 Skill」就是这层命中的
+ *      —— 2026-10-25 第一版只递了 dict/LLM 兜底（漏 L1），结果 LLM 现翻出
+ *      「Dingtalk-对话」，与已安装界面不一致，被用户打回。
+ *   L2 市场缓存 nameZh（getMarketplaceNameZh，走 resolveSkillNameParts 内部）。
+ *   之后 dict-translate / LLM 兜底同链路。
+ * 名单的**补译触发**在 WorkshopView（ensureNameTranslationsForNames），译名落地后靠
+ * onNameTranslationsUpdated 订阅重渲染；已装技能表为空时（loadSkills 未完）L1 自然
+ * miss，落到 L2 以下，行为不变。
+ */
+export const displayProposalSkillName = (entry: { skillName: string; skillKey?: string }): string => {
+  // 已装表里按两条键找：name 精确等值，或 id/skillKey 尾段等值（提案的 skillKey 可能是
+  // `agentId/name` 这种复合形式，尾部才是技能名）。
+  const bare = entry.skillKey ? entry.skillKey.split('/').pop() : undefined;
+  const installed = skillService.getSkills().find(
+    s => s.name === entry.skillName
+      || (bare !== undefined && (s.id === bare || s.id === entry.skillKey || s.name === bare)),
+  );
+  const parts = skillService.resolveInstalledSkillNameParts({
+    id: entry.skillKey || entry.skillName,
+    name: entry.skillName,
+    nameZh: installed?.nameZh,
+  });
+  return parts.zh ?? parts.en;
 };
 
 /**

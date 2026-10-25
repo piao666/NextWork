@@ -39,6 +39,11 @@ interface ProposalListProps {
   detailError: string | null;
   /** 有请求在飞时禁用动作按钮，避免乐观锁连撞 */
   busy: boolean;
+  /** 引擎未 running：详情按钮组整组换「引擎启动中」加载行（透传给 ProposalDetail） */
+  engineStarting?: boolean;
+  /** 首次列表还在拉（引擎冷启动可达 20~40s）。左栏空态不说「没有符合条件的提案」——
+      那是拉完之后的结论，加载中说它就是误导。 */
+  listLoading?: boolean;
   onApply: (entry: SkillProposalManifestEntry) => void;
   onAdjust: (entry: SkillProposalManifestEntry) => void;
   onReject: (entry: SkillProposalManifestEntry) => void;
@@ -52,6 +57,8 @@ const ProposalList: React.FC<ProposalListProps> = ({
   detailLoading,
   detailError,
   busy,
+  engineStarting,
+  listLoading,
   onApply,
   onAdjust,
   onReject,
@@ -209,11 +216,18 @@ const ProposalList: React.FC<ProposalListProps> = ({
           <div className="scrollbar-hidden min-h-0 flex-1 overflow-y-auto">
             {flat.length === 0 ? (
               <div className="flex h-full items-center justify-center rounded-xl border border-dashed border-border px-4 text-center text-[13px] text-secondary">
-                {activeTab === 'quarantined'
-                  ? '没有已隔离的提案。提案在应用前重跑安全扫描未通过时才会被隔离。'
-                  : activeTab === 'stale'
-                    ? '没有已过时的提案。目标技能或支持文件在提案生成后被改动过，才会标记为已过时。'
-                    : '没有符合条件的提案'}
+                {listLoading ? (
+                  <span className="flex items-center gap-2">
+                    <span className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent" />
+                    正在加载提案…
+                  </span>
+                ) : activeTab === 'quarantined' ? (
+                  '没有已隔离的提案。提案在应用前重跑安全扫描未通过时才会被隔离。'
+                ) : activeTab === 'stale' ? (
+                  '没有已过时的提案。目标技能或支持文件在提案生成后被改动过，才会标记为已过时。'
+                ) : (
+                  '没有符合条件的提案'
+                )}
               </div>
             ) : (
               groups.map((group) => (
@@ -337,6 +351,7 @@ const ProposalList: React.FC<ProposalListProps> = ({
             detailLoading={detailLoading}
             detailError={detailError}
             busy={busy}
+            engineStarting={engineStarting}
             onApply={onApply}
             onAdjust={onAdjust}
             onReject={onReject}

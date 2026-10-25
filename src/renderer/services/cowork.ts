@@ -1674,6 +1674,8 @@ class CoworkService {
     title?: string;
     agentId?: string;
     modelOverride?: string;
+    /** 带显式 title 的非对话用途（进化工坊修订会话）允许空 prompt，见主进程同名注释 */
+    allowEmptyPrompt?: boolean;
   }): Promise<CoworkSession | null> {
     const cowork = window.electron?.cowork;
     if (!cowork?.createDirectSession) return null;

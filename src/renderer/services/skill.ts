@@ -1040,6 +1040,97 @@ class SkillService {
   }
 
   /**
+   * 按名单补译技能名（进化工坊提案的 skillName 等**非已安装技能**来源的英文名）：
+   * 与 ensureDictTranslations / runLlmFallbackTranslations 共用同一套缓存（dictZhByKey /
+   * llmNameZhByKey）与同一批订阅通知（onNameTranslationsUpdated），译名落地后调用方靠订阅
+   * 重渲染、渲染时走 resolveInstalledSkillNameParts 同步取值。
+   * 链路与已装技能一致：dict-translate 先查（整串 + 拆词）；dict miss 的再走 /api/translate
+   * LLM 兜底（整名 20 条一批 + 拆词 token 独立请求后拼接）。fire-and-forget，失败静默。
+   * 已有中文 / 已命中缓存的名单入参直接被滤掉，重复调用不产生多余请求。
+   */
+  async ensureNameTranslationsForNames(names: string[]): Promise<void> {
+    try {
+      const pending = [...new Set(
+        names.map(name => (name || '').trim()).filter(Boolean),
+      )].filter(name =>
+        !containsChinese(name)
+        && !isClassNameLike(name)
+        && !this.getDictZhByName(name)
+        && !this.getLlmZhByName(name),
+      );
+      if (pending.length === 0) return;
+      await this.fillDictZhForNames(pending); // 整串+拆词同批，命中即通知订阅者
+      const llmPending = pending.filter(name => !this.getDictZhByName(name));
+      if (llmPending.length === 0) return;
+      await this.fillLlmZhForNames(llmPending);
+    } catch (error) {
+      console.warn('[skill:name-translate] failed (names stay original):', error);
+    }
+  }
+
+  /** ensureNameTranslationsForNames 的 LLM 段：整名 20 条一批 + 拆词 token 独立请求，
+   * token 间互不干扰（同 runLlmFallbackTranslations 的口径：品牌词混批会被 LLM 保留不译）；
+   * 整串 miss 且拆词译文能拼出中文时拼接。落译写 llmNameZhByKey、持久化并通知订阅者。 */
+  private async fillLlmZhForNames(names: string[]): Promise<void> {
+    const accessToken = authService.getAccessToken();
+    if (!accessToken) return; // 与 runLlmFallbackTranslations 同一闸：未登录不动大模型接口
+    const url = getGeneralTranslateUrl();
+    const post = async (singleTexts: string[]): Promise<[string, string][]> => {
+      const response = await window.electron.api.fetch({
+        url,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}` },
+        body: JSON.stringify({ texts: singleTexts, targetLang: 'zh' }),
+      });
+      if (!response.ok) return [];
+      const data = response.data as { code?: number; data?: Record<string, string> };
+      if (data?.code !== 200 || !data.data) return [];
+      return Object.entries(data.data);
+    };
+    const tokens = [...new Set(names.flatMap(tokenizeSkillNameWords))]
+      .filter(word => !this.llmRawByKey.has(normalizeSkillNameKey(word)));
+    const requests: Promise<[string, string][]>[] = [];
+    for (let i = 0; i < names.length; i += 20) { // 接口单次最多 20 条，批次并发
+      requests.push(post(names.slice(i, i + 20)));
+    }
+    for (const token of tokens) {
+      requests.push(post([token]));
+    }
+    const results = await Promise.all(requests);
+    const nameKeys = new Set(names.map(normalizeSkillNameKey));
+    let addedCount = 0;
+    for (const entries of results) {
+      for (const [raw, zh] of entries) {
+        const zhText = sanitizeUserFacingSkillText(String(zh || ''));
+        if (!zhText) continue;
+        const key = normalizeSkillNameKey(raw);
+        // 原文返回也记着（品牌保留翻译如 openai→OpenAI），供拆词拼接用
+        this.llmRawByKey.set(key, zhText);
+        if (containsChinese(zhText) && nameKeys.has(key)) {
+          this.llmNameZhByKey.set(key, zhText);
+          addedCount += 1;
+        }
+      }
+    }
+    // 整串大模型没翻（品牌等）→ 用拆词的译文拼回：office + verification → 办公-验证
+    for (const name of names) {
+      const key = normalizeSkillNameKey(name);
+      if (this.llmNameZhByKey.has(key)) continue;
+      const joined = this.joinSplitNameZh(name);
+      if (joined) {
+        this.llmNameZhByKey.set(key, sanitizeUserFacingSkillText(joined));
+        addedCount += 1;
+      }
+    }
+    if (addedCount > 0) {
+      this.persistLlmCaches();
+      for (const callback of this.runtimeTranslationListeners) {
+        try { callback(); } catch { /* 订阅者渲染异常不影响翻译落地 */ }
+      }
+    }
+  }
+
+  /**
    * POST /api/skills/dict-translate 批量查表：整串名 + 拆词单词同一批发出，
    * 整串命中直接缓存；整串 miss 但单词全部命中时拼接成整名中文（web + search → 网页搜索）。
    * 返回本次新增的中文译名数量。

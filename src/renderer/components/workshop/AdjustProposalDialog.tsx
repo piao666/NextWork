@@ -4,9 +4,12 @@
  * 提交后由 WorkshopView 调引擎 skills.proposals.requestRevision：提案保持 pending，
  * 引擎起一个完整的 agent run 去产出修订版本。本组件只管收集这段说明文字。
  *
- * 说明文字**不会回显**：引擎把 instructions 当作一条聊天消息投给会话，提案记录上没有
+ * 说明文字引擎不落盘——它把 instructions 当一条聊天消息投给会话，提案记录上没有
  * 存它的字段（见 server-methods/skills.ts 的 forwardSkillWorkshopRevisionToChatSend）。
- * 所以这里给的是「提交后会生成修订版本」的预期，而不是「保存下来下次还能看到」。
+ * 所以回显走**客户端本地缓存**：WorkshopView 提交成功时按 proposalId 存进
+ * localStorage（revisionNoteCache），打开时通过 initialNote 带回来。
+ * ⚠️ 只存最新一次、且是单机记录（换机器/清缓存就没了）——引擎没有权威数据源，
+ * 这是尽力而为的回显，不是历史记录。
  *
  * 外壳用公共 Modal —— 它带 Esc 层级管理，弹在工坊之上时 Esc 只会关掉本弹窗。
  */
@@ -21,6 +24,8 @@ interface AdjustProposalDialogProps {
   proposalDescription: string;
   /** 第二段（证据 / 进化目标）。设计稿里跟描述放在同一块信息面板内。 */
   proposalEvidence?: string;
+  /** 上次提交的修订意见（客户端本地缓存）。打开弹窗时回显到输入框，方便接着上次的改。 */
+  initialNote?: string;
   submitting: boolean;
   onClose: () => void;
   onSubmit: (note: string) => void;
@@ -33,11 +38,13 @@ const AdjustProposalDialog: React.FC<AdjustProposalDialogProps> = ({
   proposalTitle,
   proposalDescription,
   proposalEvidence,
+  initialNote,
   submitting,
   onClose,
   onSubmit,
 }) => {
-  const [note, setNote] = useState('');
+  // 回显上次提交的意见（截到上限，缓存里的旧数据不该把计数顶爆）。
+  const [note, setNote] = useState(initialNote?.slice(0, NOTE_MAX_LENGTH) ?? '');
 
   return (
     <Modal

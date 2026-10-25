@@ -12989,13 +12989,18 @@ if (sessionAgentId !== 'main') {
         title?: string;
         agentId?: string;
         modelOverride?: string;
+        /** 带显式 title 的非对话用途（如进化工坊的修订会话）允许空 prompt：
+         * 那条链路不起首轮用户消息、标题自己给全，prompt 的「非空」校验对它没有
+         * 语义。2026-10-25 真机实测：修订提交传 prompt='' 被这里拒掉，报
+         * 「请先在对话里发起一次会话再试」——那条路从没通过过（App 侧一直是空串）。 */
+        allowEmptyPrompt?: boolean;
       },
     ): Promise<{ success: boolean; session?: CoworkSession; error?: string }> => {
       try {
         // 同 'cowork:session:start'：agent 已经不存在的话，这条直连会话永远打不通模型。
         options.agentId = resolveKnownCoworkAgentId(options.agentId);
         const prompt = stripNullChars(options?.prompt ?? '');
-        if (!prompt.trim()) {
+        if (!prompt.trim() && !(options?.allowEmptyPrompt && options?.title?.trim())) {
           return { success: false, error: 'direct_session_prompt_missing' };
         }
         const store = getCoworkStore();

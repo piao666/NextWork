@@ -1232,6 +1232,8 @@ interface IElectronAPI {
       title?: string;
       agentId?: string;
       modelOverride?: string;
+      /** 带显式 title 的非对话用途（进化工坊修订会话）允许空 prompt，见主进程同名注释 */
+      allowEmptyPrompt?: boolean;
     }) => Promise<{ success: boolean; session?: CoworkSession; error?: string }>;
     /** 把直连轮的助手回复写进已落库的会话。 */
     appendDirectReply: (options: {
