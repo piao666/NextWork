@@ -188,7 +188,17 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
           但内层 `h-full` 铺满整块 ⇒ 两层不同色的话，下面这层只会在 loading / 报错态露出来，
           而底部那道渐隐是照着本层底色画的 ⇒ 不一起换就会在滚动到底时透出一条 `#F7F7F7` 的带子。
           **渐隐色永远跟着本层底色走，改一个必须改另一个**（含 `to-` 那端的 0 alpha 同色）。 */}
-      <div className="relative mt-4 min-h-0 flex-1 overflow-hidden rounded-2xl bg-[#F3F4F6]">
+      {/* ⚠️ **2026-10-26 补皮肤/深色主题挂点**（`data-workshop-detail-code` / `-fade`）。
+          下面这层 + 内层滚动容器 + 底部那道渐隐，**三处原本都是写死的 `#F3F4F6`**，
+          而皮肤态下只有 `bg-[#F3F4F6]` 这个类被翻成皮肤 raised 档、`from-[#F3F4F6]` 没跟
+          ⇒ 滚到底透出一条**浅灰白的带子**（用户：「底下是白色的，是不是得改成完全透明啊？」）。
+          实测证据：皮肤「浪漫花海」下采样 `#65545b` = `#3d2630`(panelRaised) 与 `#F3F4F6`
+          按 **22%** 混合，RGB 三通道都是 22% —— 那条白就是渐隐本身。
+          ⇒ 挂点交给 CSS：**底色与渐隐永远走同一支变量**（规则在 skinPresentation.css）。 */}
+      <div
+        data-workshop-detail-code="true"
+        className="relative mt-4 min-h-0 flex-1 overflow-hidden rounded-2xl bg-[#F3F4F6]"
+      >
         {detailLoading && !detail ? (
           <div className="py-10 text-center text-[13px] text-[#868686]">正在读取提案内容…</div>
         ) : detailError ? (
@@ -208,7 +218,10 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
           //   字距 0 / `#3D3D3D` ⇒ 原来是 13px / 26px / `#585858`，**三个值全改**
           //   （13→12、26→22、`#585858`→`#3D3D3D`）。`font-sans` 保留（设计稿那行 `PingFang SC`
           //   是导出时附带的字体族，本模块一贯不动这个类）。
-          <div className="h-full overflow-y-auto bg-[#F3F4F6] pt-3 px-4 pb-5">
+          <div
+            data-workshop-detail-code="true"
+            className="h-full overflow-y-auto bg-[#F3F4F6] pt-3 px-4 pb-5"
+          >
             <pre className="whitespace-pre-wrap bg-transparent !m-0 !p-0 font-sans text-[12px] leading-[22px] tracking-normal text-[#3D3D3D]">
               {detail?.content ?? ''}
             </pre>
@@ -216,6 +229,7 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
         )}
         <div
           aria-hidden="true"
+          data-workshop-detail-fade="true"
           className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-[#F3F4F6] to-[#F3F4F600]"
         />
       </div>

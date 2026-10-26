@@ -877,6 +877,15 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
               ⇒ 它是多余的，别再"顺手加回来"。
             · 上面「两段要一起去掉」说的是 2026-10-23「切到看板时才关」那一轮，跟这次不是一回事。 */}
       <div
+        // ⚠️ **2026-10-26 补挂皮肤接管挂点**（用户：「这块的颜色好像跟咱的主题没任何关系，
+        //   都是黑色，你看下还有啥没挂接的」）。皮肤的 `immersive_shell` 是**按挂点接管 token** 的
+        //   （`src/renderer/components/skin/skinPresentation.css`）：只有挂了这个属性的子树，
+        //   `--lobster-surface` / `--lobster-foreground` / `--lobster-border` 才会被换成皮肤那套。
+        //   本视图原来**什么都没挂** ⇒ 里面的 `bg-surface` / `text-foreground` 取的都是主题默认值
+        //   （浅色下就是白卡黑字），深色皮肤下整块「跟皮肤没关系」就是这个原因。
+        //   ⇒ 与其他管理页（KitsView / SkillsView / McpView / LibraryView / ScheduledTasksView …）
+        //   **同一口径**，别再删。皮肤那侧还会顺手给这层一个 canvas 40% 的透明底，也是预期内的。
+        data-skin-management-page="true"
         className={`flex h-full min-h-0 flex-col overflow-hidden ${
           activeTab === 'board' ? '' : 'px-6'
         }`}
@@ -901,6 +910,22 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
               ⇒ **两边都是 24px**，「进化工坊」标题与下面左栏第一张卡片对得齐
               （曾差 4px，已消解 —— **别再单独动其中一处**）。 */}
         <header
+          // ⚠️ **2026-10-26 顶栏发浅的事，试过挂 `data-skin-management-toolbar="true"`，当天回退**。
+          //   那条规则（KitsManager / McpManager / SkillsManager / LibraryView 共用）给的是
+          //   `--lobster-skin-canvas` 18% 渐变 + `backdrop-filter: blur(14px) saturate(0.82)`。
+          //   那 4 个管理页背后是**纯色底**，糊了看不出来；工坊这屏背后铺着**整幅花海图**，
+          //   一 blur 就把花糊成一坨灰（用户原话：「怎么冒出一个灰色的透明」）。
+          //   ⇒ **工坊顶栏不要用那套模糊口径，别再挂这个属性。**
+          //   顶栏发浅的根因：本行 className 里**一个 `bg-*` 都没有**，皮肤态下直接透出背后的
+          //   花海，而它那块背后正好是花海最亮的花盘（采样：顶栏 `#5d4833`/`#685442` vs
+          //   内容区背后 `#3a2813`/`#2e2011`）。要治得给它一个**不模糊**的底（`bg-*` 走 token），
+          //   不是靠 backdrop-filter。
+          //   ⇒ **定案（2026-10-26 用户）：「这块能改成透明么？完全透明，如果是非浅色模式」**
+          //     —— 顶栏**不加任何底**：本行本来就没有 `bg-*`，非浅色模式下也维持这样，
+          //     让背后的花海原原本本透出来。
+          //     （同日先试过管理页那套 `blur` 口径 → 糊成灰被否；又试过半透明面板 → 也被否。
+          //      两次都别再走：**顶栏保持无底**。真要压背后的花盘，只能从花海底图那边想办法。）
+          //     ⚠️ 浅色模式下顶栏本来就是透明的，这条口径对它没有影响。
           className={`flex shrink-0 items-center gap-3 pb-3 pt-4 ${activeTab === 'board' ? 'px-6' : ''}`}
         >
           <div className="flex min-w-0 flex-1 items-center">
@@ -985,6 +1010,17 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
                 // 用 flex 摆滑块而不是 absolute：按钮有默认内边距，absolute 不带 left 时
                 // 会按「静态位置」落位，再加上 translate 就顶出轨道右沿了（踩过）。
                 // 设计稿给的是 justify-content: flex-end，那没法过渡动画，所以仍用 translate 摆位。
+                // ⚠️ **2026-10-26 这颗开关的颜色一律走主题 token，不许写死**。
+                //   这次的经过值得留一笔，别再走一遍：测试反馈「皮肤下开启态发灰、不明显」，
+                //   先按他给的值把开启态写死成 `#000000` —— **深色皮肤下当场翻车**：
+                //   黑色轨道糊在深色顶栏上，压根看不见（他截图打回）。他又补了一句口径：
+                //   「这块不能写死，得按照系统的环境变量来……原来咱的设置按照浅色的默认」。
+                //   ⇒ 结论：**浅色默认下 token 本来就是近黑**，皮肤/深色主题各自取自己那套
+                //   （`foreground` 深色下自动翻白），写死任何一种颜色都只对一种皮肤成立。
+                //   三处全部保持 token：轨道开启 `bg-foreground` / 关闭 `bg-border`、
+                //   滑块 `bg-background` —— **别再提「写死成某个 hex」**。
+                //   ⚠️ 也别把这几处换成 `#000000` + `dark:` 之类的分档写法：主题有 10 套、
+                //   皮肤还能各自绑主题，分档口径对不上（见 memory: 设计稿 vs 主题 token）。
                 className={`inline-flex h-4 w-[26px] shrink-0 items-center rounded-full p-0.5 transition-colors disabled:opacity-50 ${
                   autonomousOn ? 'bg-foreground' : 'bg-border'
                 }`}

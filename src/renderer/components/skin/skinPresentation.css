@@ -64,6 +64,180 @@
   ) !important;
 }
 
+/* ── 管理页里写死的那批中性色 / 浅色块，皮肤态下按皮肤 token 重绑 ────────────
+   皮肤（`immersive_shell`）是**换绑主题变量**的实现。底色翻深之后，组件里那批
+   **设计稿点名的精确 hex**（浅色主题那套）不会跟着翻，两头都会瞎：
+   · 深底上的近黑文字：`#181818` 落在皮肤面板 `#2d1a22` 上对比只有 0.93:1 —— 等于没写；
+   · 深底上的 T3 深灰：`#585858` 只有 2.3:1，副标题整行发闷（`#6B6B6B` 同病）；
+   · 反过来，banner（`bg-[#EDEEFF]`）与统计胶囊那类**写死浅底**上的 `text-foreground`
+     会翻成近白，白字落在浅紫/白底上照样看不见。
+   2026-10-26 用户：「这块都是皮肤，结果咱的 div 盒子都是深色，看不清」。
+   ⇒ 口径：**组件里的精确值一个字不改**（浅色主题下必须与设计稿一致，那条注释写在各组件里），
+      只在皮肤态这一支把它们重绑到皮肤 token —— 与下面
+      `[data-skin-sidebar-header] .text-[#181818]` 是同一手法。
+   ⚠️ 值一律写成 `var(...)` / `color-mix(...)`，**不要落成 `#F3F4F6` 这类字面量**：
+      本文件的测试是按 `declaration.value` 逐个抓取断言的（见 SkinPresentationScope.test.ts）。
+   ⚠️ 三档灰不合并成一档：T3 → `--lobster-skin-muted`，T4 直接复用本挂点里已定义的
+      `--lobster-text-muted`（= muted 78%），T5 再淡一档 —— 保住原来「越高阶越淡」的层次。 */
+[data-skin-presentation="immersive_shell"]
+  [data-skin-management-page="true"]
+  :is(.text-\[\#181818\], .text-\[\#3D3D3D\]) {
+  color: var(--lobster-skin-foreground) !important;
+}
+
+[data-skin-presentation="immersive_shell"]
+  [data-skin-management-page="true"]
+  :is(.text-\[\#585858\], .text-\[\#6B6B6B\], .text-\[\#797979\]) {
+  color: var(--lobster-skin-muted) !important;
+}
+
+[data-skin-presentation="immersive_shell"]
+  [data-skin-management-page="true"]
+  .text-\[\#868686\] {
+  color: var(--lobster-text-muted) !important;
+}
+
+[data-skin-presentation="immersive_shell"]
+  [data-skin-management-page="true"]
+  .text-\[\#B5B5B5\] {
+  color: color-mix(in srgb, var(--lobster-skin-muted) 58%, transparent) !important;
+}
+
+/* 浅色底块（卡片选中底 / 输入区底 / chip 底）⇒ 皮肤面板的抬升档 */
+[data-skin-presentation="immersive_shell"]
+  [data-skin-management-page="true"]
+  :is(.bg-\[\#F3F4F6\], .bg-\[\#F7F7F7\]) {
+  background-color: var(--lobster-skin-panel-raised) !important;
+}
+
+/* 同一个底色的 hover 变体（`hover:bg-[#F3F4F6]/60`）—— 类名带变体前缀，
+   上面那条 `:is()` 抓不到，得单独带 `:hover` 写，否则会把静止态也一起刷了。 */
+[data-skin-presentation="immersive_shell"]
+  [data-skin-management-page="true"]
+  .hover\:bg-\[\#F3F4F6\]\/60:hover {
+  background-color: var(--lobster-skin-panel-raised) !important;
+}
+
+/* 浅色描边与分隔竖线 ⇒ 皮肤描边色（`bg-` 与 `border-` 是不同属性，拆两条） */
+[data-skin-presentation="immersive_shell"]
+  [data-skin-management-page="true"]
+  .border-\[\#EBEBEB\] {
+  border-color: var(--lobster-skin-border) !important;
+}
+
+[data-skin-presentation="immersive_shell"]
+  [data-skin-management-page="true"]
+  .bg-\[\#EBEBEB\] {
+  background-color: var(--lobster-skin-border) !important;
+}
+
+[data-skin-presentation="immersive_shell"]
+  [data-skin-management-page="true"]
+  .placeholder-\[\#B5B5B5\]::placeholder {
+  color: color-mix(in srgb, var(--lobster-skin-muted) 58%, transparent) !important;
+}
+
+/* banner 与统计胶囊是**反例**：底纹图的紫、玻璃底的白都是写死值，不跟皮肤走
+   （banner 那段注释在 WorkshopView 里写明了为什么底色必须是 `#EDEEFF`）。
+   ⇒ 里面的 `text-foreground` 在皮肤态下必须**回到深色** —— 否则它翻成皮肤前景色（近白），
+      落在浅紫底 / 白胶囊上就是白字白底。这一处**刻意写死深色**：底是固定的，字就必须配对固定。 */
+[data-skin-presentation="immersive_shell"]
+  [data-skin-management-page="true"]
+  .bg-\[\#EDEEFF\]
+  :is(.text-foreground, .text-primary) {
+  color: #0D0D0D !important;
+}
+
+/* 工坊的卡片（「待处理」屏的大卡 + 缩略卡）：**非白底主题下走透明、不留阴影**。
+   用户口径（2026-10-26 亲口复述确认）：「如果是白色的时候有阴影，非白色的主题，都是透明」
+   —— 卡片怎么跟背景分层，按主题明暗分**两套互斥的手段**：
+     · 白卡（浅色主题，`--lobster-surface` = `#FFFFFF`）⇒ 实底 + 设计稿投的那条阴影；
+     · 非白（内置深色主题 classic-dark 等，以及**任何**皮肤）⇒ 不做实底、阴影清零，
+       靠「背后的东西透出来」分层。
+   起因：深色主题下面板是实心 `#1A1D27`，压在 `#0F1117` 的底上就是一块暗块；
+   皮肤态更极端 —— 工坊这屏背后铺着**亮度很高的花海底图**，一块实心 `#2d1a22` 压上去
+   （用户：「这块为啥感觉还是那么深色呢？深色这块怎么来的找到定位一下，比如卡片的深色」；
+   当时追出来的链路：`bg-surface` → `--lobster-surface` → `--lobster-skin-panel` →
+   皮肤 palette.panel，工坊自己一行深色都没写）。
+   ⚠️ 底色取 `var(--lobster-surface)`，**不是** `var(--lobster-skin-panel)`：
+      皮肤态下它已被上面那条 hook 规则重绑成 `--lobster-skin-panel`（本文件开头的变量表），
+      所以**一条规则同时管住「内置深色主题」与「皮肤」两支**，不需要两套值、更不需要
+      为哪套主题/皮肤单独补一条。
+   ⚠️ 命中的两支是 `html.dark` 与 `[data-skin-presentation="immersive_shell"]`。
+      **不需要再判「非白」**：本仓 11 套主题里，凡是浅色（无 `.dark`）的
+      `--lobster-surface` 一律是 `#FFFFFF`（themes.css），凡是深色的都非白 ——
+      「白 / 非白」与「无 `.dark` / 有 `.dark`」实测完全等价。
+      浅色主题 + 没挂皮肤 ⇒ 两支都不命中，卡片与设计稿**一字不差**（白底 + 原阴影）。
+   ⚠️ `box-shadow: none` 是这条口径的另一半，别当成顺手删的：非白底上那圈
+      `rgba(0,0,0,.02)`（缩略卡选中态是 `.05`）本来就是**为白卡投影设计的**，
+      压在深色面板/花海上既看不见、也已经不是分层手段 —— 白卡用阴影、非白用透明，二选一。
+      legacy：**不要**改成「顺着主题给非白主题配一条深色阴影」，那是把两套手段又混回去。
+   ⚠️ **不带 `backdrop-filter`** —— 当天用户看过真机后明确要去掉：「这块的模糊能改成透明的颜色么」。
+      他要的是背后的花海**清楚地**透出来，不是毛玻璃（那层模糊会把底图糊成一块色斑）。
+      `[data-skin-quick-actions] button` 那一组是 82% 面板 **+ blur(8px) saturate(1.04)**，
+      这里**只借它的透明度档**（82%），**别把 blur 一起抄过来、也别顺手加回去**。
+   ⚠️ **只动 `background-color` 和 `box-shadow`**。卡片的氛围光（组件里的
+      `bg-[radial-gradient(...)]`，给的是 `background-image`）、边框一律保持原样 ——
+      那是设计稿的东西；`box-shadow` 与 `background-image` 是两个属性，清阴影碰不到氛围光。
+   ⚠️ 定位靠卡片**自己的挂点**：大卡 `.workshop-board-card`（自定义类）、缩略卡
+      `[data-workshop-thumb="true"]`（ProposalBoard 里给键盘处理用的属性，正好是缩略卡唯一标识）。
+      **不要改成泛匹配 `bg-surface`** —— 工坊里搜索框、分段控件的选中态、「调整SKILL」弹窗
+      也是 `bg-surface`，那些是控件/模态，不该半透明。 */
+:is(.dark, [data-skin-presentation="immersive_shell"])
+  [data-skin-management-page="true"]
+  :is(.workshop-board-card, [data-workshop-thumb="true"]) {
+  background-color: color-mix(in srgb, var(--lobster-surface) 82%, transparent) !important;
+  box-shadow: none !important;
+}
+
+/* 工坊顶栏（`header`）—— **不加底，保持完全透明**。
+   2026-10-26 这条走了两个来回，**两个方向都别再试**：
+   · ① 挂管理页那套 `data-skin-management-toolbar="true"`（KitsManager / McpManager /
+        SkillsManager / LibraryView 共用，规则是 `canvas 18% 渐变 + backdrop-filter: blur(14px)`）
+        —— 那 4 个页面背后是**纯色底**、糊了看不出来，工坊背后是**整幅花海图**，
+        一 blur 就成一坨灰，用户原话：「怎么冒出一个灰色的透明」⇒ 否。
+   · ② 铺一层 `--lobster-surface` 82% 的半透明面板（与工坊卡片同档）⇒ 也被否。
+   · 定案：用户「这块能改成透明么？**完全透明**，如果是非浅色模式」⇒ **顶栏无底**，
+     背后花海原样透出（顶栏发浅的观感由此而来，这是用户接受的取舍）。
+   ⚠️ 所以工坊顶栏**没有**对应的 CSS 规则，`WorkshopView` 的 `header` 上也没有挂点 ——
+      是刻意的，别"顺手补一个底"。浅色模式下顶栏同样是透明的，这条口径对它无影响。 */
+
+/* 工坊详情页的正文阅读块（`pre` 所在的滚动区，`ProposalDetail` 里 191/211 两层）
+   与它**底部那道渐隐**。三处原本都是写死的 `#F3F4F6`，可只有 `bg-[#F3F4F6]` 这个类
+   进了上面的重绑名单、`from-[#F3F4F6]` 没进 —— 于是底色翻了、渐隐没翻，
+   滚到底就透出一条**浅灰白的带子**（2026-10-26 用户：「底下是白色的，是不是得改成完全透明啊？」）。
+   实测证据：皮肤「浪漫花海」下 y 采样 `#65545b` = `#3d2630`(panelRaised) 与 `#F3F4F6`
+   按 **22%** 混合，RGB 三通道都是 22% —— 那条白就是渐隐本身。
+   ⚠️ 用户问的「改成完全透明」**不能照做**：这是代码阅读区，正文色在非白主题下已翻成近白，
+      底色一透就露出**很亮的花海底图**，白字压白底直接不可读。
+      正解就是 `ProposalDetail.tsx` 里那句早就写下的话：「**渐隐色永远跟着本层底色走**，
+      改一个必须改另一个」—— 浅色下你看不出渐隐存在，正因为 `from-` 与底色是同一个值。
+   ⚠️ 底色与渐隐取**同一个** `color-mix(...)` 值，一个都不能单独调：接缝会立刻显形。
+      档位沿用 raised（这块原本就是 `#F3F4F6`，比 surface 亮一档），82% 与工坊卡片同档。
+      渐隐落在内容之上，自身会与底色叠成约 97% 不透明（0.82 + 0.82×0.18），
+      正好够把滚到底的内容淡掉 —— **别为了「更透」把渐隐调淡**，那样内容会直接露出来。
+   ⚠️ 底色是 `background-color`、渐隐是 Tailwind `bg-gradient-to-t` 给的 `background-image`，
+      **两个属性**，所以拆两条规则、别合并。
+   ⚠️ 挂点写在组件里（`data-workshop-detail-code` / `data-workshop-detail-fade`），
+      改 `ProposalDetail` 时**别把它们删掉** —— 删了这条白带子就回来了。 */
+:is(.dark, [data-skin-presentation="immersive_shell"])
+  [data-skin-management-page="true"]
+  [data-workshop-detail-code="true"] {
+  background-color: color-mix(in srgb, var(--lobster-surface-raised) 82%, transparent) !important;
+}
+
+:is(.dark, [data-skin-presentation="immersive_shell"])
+  [data-skin-management-page="true"]
+  [data-workshop-detail-fade="true"] {
+  background-image: linear-gradient(
+    to top,
+    color-mix(in srgb, var(--lobster-surface-raised) 82%, transparent),
+    transparent
+  ) !important;
+}
+
+/* 工坊顶栏在非浅色模式下**没有底，完全透明** —— 见上面那段说明。 */
+
 /* 浅色下 cowork 对话区走 surface（#FFFFFF），不再跟外壳的 background（#F8F9FB）
    一样发灰；管理页维持原来的 background 底色。AI 换肤时由上面的
    immersive_shell 规则接管，权重更高（0-2-0 > 0-1-1）。 */
