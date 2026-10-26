@@ -1,6 +1,5 @@
 import { XCircleIcon as XCircleIconSolid } from '@heroicons/react/20/solid';
 import { XMarkIcon } from '@heroicons/react/24/outline';
-import { replaceOpenClawBrandText } from '@shared/branding/openClawBrandText';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useDispatch, useSelector } from 'react-redux';
@@ -26,7 +25,6 @@ import { RootState } from '../../store';
 import { normalizePersistedSkillKey, setSkills } from '../../store/slices/skillSlice';
 import { MarketplaceSkill, MarketTag, Skill } from '../../types/skill';
 import Modal from '../common/Modal';
-import ErrorMessage from '../ErrorMessage';
 import EditIcon from '../icons/EditIcon';
 import FolderOpenIcon from '../icons/FolderOpenIcon';
 import LinkIcon from '../icons/LinkIcon';
@@ -62,8 +60,8 @@ const describeSkillActionError = (raw: string | undefined | null, fallback: stri
 
 /**
  * "Already installed" is a no-op, not a failure — the user asked for a skill
- * that is already on disk. Raising it through the red action-error banner (as
- * in the 2026-10-21 report) reads like something broke.
+ * that is already on disk. It gets the neutral toast instead of the failure
+ * wording, so a no-op never reads like something broke.
  */
 const isAlreadyInstalledMessage = (message: string | undefined | null): boolean =>
   !!message && /already installed/i.test(message);
@@ -116,7 +114,6 @@ const SkillsManager: React.FC<SkillsManagerProps> = ({ readOnly, onCreateByChat,
 
   const [skillSearchQuery, setSkillSearchQuery] = useState('');
   const [skillDownloadSource, setSkillDownloadSource] = useState('');
-  const [skillActionError, setSkillActionError] = useState('');
   const [isDownloadingSkill, setIsDownloadingSkill] = useState(false);
   const [isAddSkillMenuOpen, setIsAddSkillMenuOpen] = useState(false);
   const [isRemoteImportOpen, setIsRemoteImportOpen] = useState(false);
@@ -396,18 +393,16 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
       if (targetEnabled) {
         onUseSkill?.(skillKey);
       }
-      setSkillActionError('');
     } catch (error) {
-      setSkillActionError(error instanceof Error ? error.message : i18nService.t('skillUpdateFailed'));
+      showToast(error instanceof Error ? error.message : i18nService.t('skillUpdateFailed'));
     }
   };
 
   const handleRequestDeleteSkill = (skill: Skill) => {
     if (skill.isBuiltIn) {
-      setSkillActionError(i18nService.t('skillBuiltInCannotDelete'));
+      showToast(i18nService.t('skillBuiltInCannotDelete'));
       return;
     }
-    setSkillActionError('');
     setSkillPendingDelete(skill);
   };
 
@@ -419,10 +414,9 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
   const handleConfirmDeleteSkill = async () => {
     if (!skillPendingDelete || isDeletingSkill) return;
     setIsDeletingSkill(true);
-    setSkillActionError('');
     const result = await skillService.deleteSkill(skillPendingDelete.skillKey);
     if (!result.success) {
-      setSkillActionError(result.error || i18nService.t('skillDeleteFailed'));
+      showToast(describeSkillActionError(result.error, i18nService.t('skillDeleteFailed')));
       setIsDeletingSkill(false);
       return;
     }
@@ -437,7 +431,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
     const trimmedSource = source.trim();
     if (!trimmedSource) return;
     setIsDownloadingSkill(true);
-    setSkillActionError('');
     const result = await skillService.downloadSkill(trimmedSource);
     setIsDownloadingSkill(false);
     console.log('[SkillsManager] downloadSkill result:', JSON.stringify({
@@ -452,7 +445,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
       if (isAlreadyInstalledMessage(result.error)) {
         showToast(i18nService.t('skillAlreadyInstalledHint'));
       } else {
-        setSkillActionError(describeSkillActionError(result.error, i18nService.t('skillDownloadFailed')));
+        showToast(describeSkillActionError(result.error, i18nService.t('skillDownloadFailed')));
       }
       return;
     }
@@ -495,7 +488,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
 
   const handleOpenRemoteImport = () => {
     setIsAddSkillMenuOpen(false);
-    setSkillActionError('');
     setSkillDownloadSource('');
     setIsRemoteImportOpen(true);
   };
@@ -534,17 +526,17 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
       const url = new URL(trimmed);
       const host = url.hostname.toLowerCase();
       if (importTab === 'clawhub' && host !== 'clawhub.ai' && host !== 'www.clawhub.ai') {
-        setSkillActionError(i18nService.t('importSourceMismatchClawhub'));
+        showToast(i18nService.t('importSourceMismatchClawhub'));
         return;
       }
       if (importTab === 'github' && !host.includes('github.com') && !host.includes('github.io')) {
-        setSkillActionError(i18nService.t('importSourceMismatchGithub'));
+        showToast(i18nService.t('importSourceMismatchGithub'));
         return;
       }
     } catch {
       // Not a URL (e.g. "owner/repo" shorthand for GitHub) — only allow on GitHub tab
       if (importTab === 'clawhub') {
-        setSkillActionError(i18nService.t('importSourceMismatchClawhub'));
+        showToast(i18nService.t('importSourceMismatchClawhub'));
         return;
       }
     }
@@ -578,12 +570,10 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
   const handleUpgradeSkill = async (skill: MarketplaceSkill) => {
     if (upgradeState?.isActive) return;
     if (!hasSkillDownloadUrl(skill)) {
-      setSkillActionError(i18nService.t('skillUpgradeDownloadUrlMissing'));
       showToast(i18nService.t('skillUpgradeDownloadUrlMissing'));
       return;
     }
     const installedSkill = findInstalledMarketplaceSkill(skill);
-    setSkillActionError('');
     setUpgradeState({
       isActive: true,
       total: 1,
@@ -594,7 +584,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
     try {
       const result = await skillService.upgradeSkill(normalizeMarketplaceSkillId(skill.id), skill.url);
       if (!result.success) {
-        setSkillActionError(describeSkillActionError(result.error, i18nService.t('skillUpgradeFailed')));
+        showToast(describeSkillActionError(result.error, i18nService.t('skillUpgradeFailed')));
         setUpgradeState(null);
         return;
       }
@@ -609,7 +599,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
       if (result.skills) {
         dispatch(setSkills(result.skills));
         if (landedVersionIsStale(skill, result.skills)) {
-          setSkillActionError(
+          showToast(
             i18nService.t('skillVersionNotAdvanced').replace('{version}', installedSkill?.version ?? ''),
           );
           return;
@@ -617,7 +607,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
       }
       showToast(i18nService.t('skillUpgradeComplete'));
     } catch {
-      setSkillActionError(i18nService.t('skillUpgradeFailed'));
+      showToast(i18nService.t('skillUpgradeFailed'));
     } finally {
       setUpgradeState(null);
     }
@@ -625,7 +615,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
 
   const handleUpgradeAll = async () => {
     if (upgradeState?.isActive || updatableSkills.length === 0) return;
-    setSkillActionError('');
     upgradeCancelledRef.current = false;
 
     const toUpdate = [...updatableSkills];
@@ -688,7 +677,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
         .replace('{total}', String(toUpdate.length))
         .replace('{name}', firstFailure.name)
         .replace('{error}', firstFailure.error);
-      setSkillActionError(message);
       showToast(message);
     } else if (!upgradeCancelledRef.current && successCount > 0) {
       showToast(i18nService.t('skillUpgradeComplete'));
@@ -699,14 +687,13 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
     if (installingSkillId || !skill.url) return;
     const installedSkill = findInstalledMarketplaceSkill(skill);
     setInstallingSkillId(skill.id);
-    setSkillActionError('');
     try {
       const result = await skillService.downloadSkill(skill.url);
       if (!result.success) {
         if (isAlreadyInstalledMessage(result.error)) {
           showToast(i18nService.t('skillAlreadyInstalledHint'));
         } else {
-          setSkillActionError(describeSkillActionError(result.error, i18nService.t('skillInstallFailed')));
+          showToast(describeSkillActionError(result.error, i18nService.t('skillInstallFailed')));
         }
         return;
       }
@@ -721,14 +708,14 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
       if (result.skills) {
         dispatch(setSkills(result.skills));
         if (landedVersionIsStale(skill, result.skills)) {
-          setSkillActionError(
+          showToast(
             i18nService.t('skillVersionNotAdvanced').replace('{version}', installedSkill?.version ?? ''),
           );
           return;
         }
       }
     } catch {
-      setSkillActionError(i18nService.t('skillInstallFailed'));
+      showToast(i18nService.t('skillInstallFailed'));
     } finally {
       setInstallingSkillId(null);
     }
@@ -749,11 +736,11 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
         if (isAlreadyInstalledMessage(result.error)) {
           showToast(i18nService.t('skillAlreadyInstalledHint'));
         } else {
-          setSkillActionError(describeSkillActionError(result.error, i18nService.t('skillInstallFailed')));
+          showToast(describeSkillActionError(result.error, i18nService.t('skillInstallFailed')));
         }
       }
     } catch {
-      setSkillActionError(i18nService.t('skillInstallFailed'));
+      showToast(i18nService.t('skillInstallFailed'));
     } finally {
       setSecurityReport(null);
       setPendingInstallId(null);
@@ -774,13 +761,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
           {i18nService.t('skillsDescription')}
         </p>
       </div>
-
-      {skillActionError && !isRemoteImportOpen && (
-        <ErrorMessage
-          message={replaceOpenClawBrandText(skillActionError)}
-          onClose={() => setSkillActionError('')}
-        />
-      )}
 
       {/* Sticky toolbar: Description + Search + Tabs + Tag pills */}
       <div
@@ -1454,11 +1434,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
             <p className="mt-2 text-sm text-secondary">
               {i18nService.t('skillDeleteConfirm').replace('{name}', sanitizeUserFacingSkillText(skillPendingDelete.name))}
             </p>
-            {skillActionError && (
-              <div className="mt-3 text-xs text-red-500">
-                {replaceOpenClawBrandText(skillActionError)}
-              </div>
-            )}
             <div className="mt-4 flex items-center justify-end gap-2">
               <button
                 type="button"
@@ -1484,7 +1459,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
         <Modal
           onClose={() => {
             setIsRemoteImportOpen(false);
-            setSkillActionError('');
           }}
           overlayClassName="fixed inset-0 z-50 flex items-center justify-center bg-black/60"
           className="w-full max-w-md mx-4 rounded-2xl bg-surface border border-border shadow-2xl p-6"
@@ -1497,7 +1471,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
                 type="button"
                 onClick={() => {
                   setIsRemoteImportOpen(false);
-                  setSkillActionError('');
                 }}
                 className="p-1.5 rounded-lg text-secondary hover:text-foreground hover:bg-surface-raised transition-colors"
               >
@@ -1513,7 +1486,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
                   onClick={() => {
                     setImportTab(type);
                     setSkillDownloadSource('');
-                    setSkillActionError('');
                   }}
                   className={`px-3 py-1.5 text-sm font-medium transition-colors relative ${
                     importTab === type
@@ -1547,11 +1519,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
               <p className="text-xs text-secondary">
                 {i18nService.t(importTabConfig[importTab].examplesKey)}
               </p>
-              {skillActionError && (
-                <div className="text-xs text-red-500">
-                  {replaceOpenClawBrandText(skillActionError)}
-                </div>
-              )}
               <button
                 type="button"
                 onClick={handleImportFromDialog}
