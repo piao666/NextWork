@@ -141,11 +141,25 @@ export function extractOpenClawAssistantStreamParts(payload: unknown): { text: s
  * （2026-10-12 用户截图里那条「北京天气 今天 2026年10月12日 </minimax:tool_call>」）。
  *
  * 只剥明确是工具调用的形态，没匹配到就原样返回 —— 误删正文比漏删更糟。
+ *
+ * ⚠️ 成对块**必须连块内正文一起吞**。老版正则只把 `<invoke>…</invoke>` 列进「整段吞」
+ * 那一支，`<tool_call>` 落在只删标签那一支 —— 于是 `<tool_call>{json}</tool_call>` 被
+ * 脱壳成光秃秃的 JSON 摆到用户面前（2026-10-26 客户机 kimi-k2.6 复现：模型把 ask_user
+ * 写成正文文本，`stripToolCallXmlTags` 会整段吞、本函数只删壳，两边行为不一致）。
+ * 引擎侧同名实现是 stripToolCallXmlTags，改这里时对着它对齐。
  */
 const TOOL_CALL_XML_QUICK_RE =
   /minimax:tool_call|<\/?(?:antml:)?(?:invoke|function_calls?|tool_calls?)\b/i;
-const TOOL_CALL_XML_RE =
-  /<(?:antml:)?invoke\b[^>]*>[\s\S]*?<\/(?:antml:)?invoke>|<\/?(?:minimax:tool_call|antml:invoke|antml:parameter|tool_call|tool_calls|function_calls?)\b[^>]*>/gi;
+const TOOL_CALL_BLOCK_TAG = '(?:antml:)?(?:invoke|tool_calls?|function_calls?)';
+const TOOL_CALL_XML_RE = new RegExp(
+  [
+    // 成对块（含块内载荷）整段吞。
+    `<\\s*${TOOL_CALL_BLOCK_TAG}\\b[^>]*>[\\s\\S]*?<\\s*/\\s*${TOOL_CALL_BLOCK_TAG}\\s*>`,
+    // 没配成对的那一侧，以及 minimax 那种只有闭合壳的残渣。
+    `</?\\s*(?:minimax:tool_call|antml:invoke|antml:parameter|${TOOL_CALL_BLOCK_TAG})\\b[^>]*>`,
+  ].join('|'),
+  'gi',
+);
 
 /**
  * 代码区（围栏块与行内 code）。里面的工具调用字样是用户要看的示例 —— 引擎侧
@@ -178,4 +192,120 @@ export function stripToolCallXmlFromAssistantText(text: string): string {
   }
   result += text.slice(cursor);
   return result.trim();
+}
+
+/**
+ * 模型把 `ask_user` 写成正文文本时，从这里把那次提问**捞回来**。
+ *
+ * 现场（2026-10-26 客户机 `存储选型-a67854f1`，Mac / 1.0.4 / kimi-k2.6）：
+ *
+ *     <tool_call>
+ *     {"tool_name": "ask_user", "args": {"questions": [{"id": …, "header": …,
+ *      "question": …, "options": [{"label": …, "description": …}]}]}}
+ *     </tool_call>
+ *
+ * 引擎认得这个形态（`detectToolCallShapedText` 也报出了 toolName），但只 warn 一句
+ * 「treating it as text」就放过了 —— 它那边的 DSML recoverer 只对
+ * `compat.thinkingFormat === "deepseek"` 开，且只认带竖线的 `|DSML|` 标记，这条
+ * 裸 `<tool_call>` 不匹配。于是 assistant 消息只带一个 text block、toolCalls=0，
+ * 客户端把正文一剥，用户就只看到「我需要确认几个关键点：」后面一片空白。
+ *
+ * 所以这里把 questions 原样取出来，交给渲染层弹成真正的提问卡片 —— 题面字段与
+ * `parseQuestionItems` 的契约逐字一致（id / header / question / options[{label,
+ * description}]），不需要做任何转译。
+ *
+ * 判据从严：只认**标签包裹**的 JSON、工具名必须精确是 `ask_user`，且 questions 是
+ * 非空数组、每项都带 question 字符串。正文里合法聊到这段格式的（围栏代码块）不碰。
+ * 认不出就返回 null，由调用方照常走「整段剥掉」—— 误弹一张假卡片比漏弹更糟。
+ */
+const ASK_USER_TOOL_NAMES = new Set(['ask_user', 'askuserquestion']);
+
+const READ_ASK_USER_TOOL_NAME_KEYS = ['tool_name', 'name', 'tool', 'function_name'] as const;
+const READ_ASK_USER_ARGS_KEYS = ['args', 'arguments', 'input', 'parameters'] as const;
+
+const asPlainRecord = (value: unknown): Record<string, unknown> | null =>
+  (value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null);
+
+const readAskUserToolName = (value: Record<string, unknown>): string => {
+  for (const key of READ_ASK_USER_TOOL_NAME_KEYS) {
+    const raw = value[key];
+    if (typeof raw === 'string' && raw.trim()) return raw.trim().toLowerCase();
+  }
+  const nested = asPlainRecord(value.function);
+  if (nested && typeof nested.name === 'string' && nested.name.trim()) {
+    return nested.name.trim().toLowerCase();
+  }
+  return '';
+};
+
+const readAskUserArgs = (value: Record<string, unknown>): Record<string, unknown> | null => {
+  for (const key of READ_ASK_USER_ARGS_KEYS) {
+    const raw = value[key];
+    const direct = asPlainRecord(raw);
+    if (direct) return direct;
+    // OpenAI 风格会把参数再序列化一层字符串。
+    if (typeof raw === 'string' && raw.trim()) {
+      try {
+        const parsed = asPlainRecord(JSON.parse(raw));
+        if (parsed) return parsed;
+      } catch { /* 不是 JSON 串就继续找下一个键 */ }
+    }
+  }
+  const nested = asPlainRecord(value.function);
+  return nested ? readAskUserArgs(nested) : null;
+};
+
+/** questions 必须是「能渲染成卡片」的形状，否则宁可不当成一次提问。 */
+const isRenderableQuestions = (value: unknown): value is Record<string, unknown>[] => {
+  if (!Array.isArray(value) || value.length === 0) return false;
+  return value.every((item) => {
+    const record = asPlainRecord(item);
+    return Boolean(record) && typeof record.question === 'string' && record.question.trim() !== '';
+  });
+};
+
+/** 标签内可能只有 JSON，也可能前后带一句说明 —— 退一步取最外层的 `{…}`。 */
+const parseAskUserCallJson = (payload: string): Record<string, unknown> | null => {
+  const trimmed = payload.trim();
+  if (!trimmed) return null;
+  try {
+    return asPlainRecord(JSON.parse(trimmed));
+  } catch { /* 落到下面的截取 */ }
+  const start = trimmed.indexOf('{');
+  const end = trimmed.lastIndexOf('}');
+  if (start === -1 || end <= start) return null;
+  try {
+    return asPlainRecord(JSON.parse(trimmed.slice(start, end + 1)));
+  } catch {
+    return null;
+  }
+};
+
+const ASK_USER_CALL_BLOCK_RE = new RegExp(
+  `<\\s*${TOOL_CALL_BLOCK_TAG}\\b[^>]*>([\\s\\S]*?)<\\s*/\\s*${TOOL_CALL_BLOCK_TAG}\\s*>`,
+  'gi',
+);
+
+export function extractAskUserCallFromAssistantText(
+  text: string,
+): Record<string, unknown>[] | null {
+  if (!text || !TOOL_CALL_XML_QUICK_RE.test(text)) return null;
+  const codeRegions = findAssistantCodeRegions(text);
+  const isInsideCode = (index: number): boolean =>
+    codeRegions.some(([start, end]) => index >= start && index < end);
+
+  for (const match of text.matchAll(ASK_USER_CALL_BLOCK_RE)) {
+    if (isInsideCode(match.index ?? 0)) continue;
+    const call = parseAskUserCallJson(match[1] ?? '');
+    if (!call) continue;
+    if (!ASK_USER_TOOL_NAMES.has(readAskUserToolName(call))) continue;
+    const args = readAskUserArgs(call);
+    if (!args) continue;
+    const questions = args.questions;
+    if (!isRenderableQuestions(questions)) continue;
+    return questions;
+  }
+  return null;
 }

@@ -118,6 +118,7 @@ import type { SubagentRunStore } from '../../subagentRunStore';
 import { hasInFlightConfigSync, waitForConfigSyncSettled } from '../configSyncGate';
 import { setCoworkProxySessionId } from '../coworkOpenAICompatProxy';
 import {
+  extractAskUserCallFromAssistantText,
   extractOpenClawAssistantStreamDelta,
   extractOpenClawAssistantStreamParts,
   extractOpenClawAssistantStreamText,
@@ -635,6 +636,43 @@ type PendingNativeQuestion = {
   requestId: string;
   sessionId: string;
   questions: NativeQuestionItem[];
+};
+
+/**
+ * 模型把 `ask_user` 写成**正文文本**时，从正文里捞回来的那次提问。
+ *
+ * 与 `PendingNativeQuestion` 的关键差别：引擎那侧**没有**待答记录 —— 它压根没把这段
+ * 当工具调用（`toolCalls=0`，只 warn 一句 treating it as text）。所以回执不能走
+ * `QuestionResolve`，答案也回不到工具里，只能接成一轮新的用户消息把上下文续上，
+ * 见 `resolveRecoveredAskUserCall`。来路见 extractAskUserCallFromAssistantText。
+ */
+type RecoveredAskUserCall = {
+  requestId: string;
+  sessionId: string;
+  questions: Record<string, unknown>[];
+};
+
+/**
+ * 恢复出来的提问、起跑续轮撞上「上一轮还没收尾」时，隔多久补一次。见
+ * `startRecoveredAskUserContinuation`。
+ */
+const RECOVERED_ASK_USER_CONTINUE_RETRY_MS = 1_000;
+
+/**
+ * 卡片提交上来的答案。单选是字符串，多选是 `a|||b`（见 CoworkQuestionWizard 的
+ * getSelectedValues），这里统一拍平成一句人话再喂回对话。
+ */
+const readRecoveredAskUserAnswer = (value: unknown): string => {
+  if (typeof value === 'string') {
+    return value.split('|||').map((part) => part.trim()).filter(Boolean).join('、');
+  }
+  if (Array.isArray(value)) {
+    return value
+      .filter((item): item is string => typeof item === 'string' && item.trim() !== '')
+      .map((item) => item.trim())
+      .join('、');
+  }
+  return '';
 };
 
 type GatewayClientLike = {
@@ -4170,6 +4208,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   private readonly pendingBtwRunBySessionId = new Map<string, PendingBtwRun>();
   private readonly terminalBtwRunIds = new Map<string, number>();
   private readonly pendingNativeQuestions = new Map<string, PendingNativeQuestion>();
+  private readonly recoveredAskUserCalls = new Map<string, RecoveredAskUserCall>();
   private readonly pendingTurns = new Map<
     string,
     { resolve: () => void; reject: (error: Error) => void }
@@ -7583,6 +7622,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     const nativeQuestion = this.pendingNativeQuestions.get(requestId);
     if (nativeQuestion) {
       await this.resolveNativeQuestion(nativeQuestion, result);
+      return;
+    }
+    // 排在 native question 之后：那一种引擎侧真有人在等，回执必须走 QuestionResolve；
+    // 这一种没有，只能接成用户消息（见 resolveRecoveredAskUserCall）。两者 requestId
+    // 前缀不同，不会撞。**刻意不 await**：它不等续轮跑完，见
+    // startRecoveredAskUserContinuation 的说明。
+    const recoveredAskUser = this.recoveredAskUserCalls.get(requestId);
+    if (recoveredAskUser) {
+      this.resolveRecoveredAskUserCall(recoveredAskUser, result);
       return;
     }
     this.approvalController.respondToPermission(requestId, result);
@@ -11741,6 +11789,120 @@ this.logAssistantModelLabel(
     this.handleNativeQuestionResolved({ id: pending.requestId });
   }
 
+  /**
+   * 模型把 `ask_user` 写成正文文本时，把那几个问题接回来当卡片弹。
+   *
+   * 现场见 extractAskUserCallFromAssistantText 的注释。只在 chat.final 这一条路上调，
+   * 一轮一次；requestId 由 assistantMessageId 派生，同一轮重复进入不会弹两张卡片。
+   *
+   * 正文那一段**照旧会被剥掉**（resolveAssistantSegmentText 收口），这里只是顺手把
+   * 内容捞出来给渲染层用 —— 剥与捞互不影响。
+   */
+  private recoverAskUserCallFromAssistantText(
+    sessionId: string,
+    turn: ActiveTurn,
+    rawText: string,
+  ): void {
+    const questions = extractAskUserCallFromAssistantText(rawText);
+    if (!questions) return;
+    const messageKey = turn.assistantMessageId ?? `started-${turn.startedAtMs}`;
+    const requestId = `recovered-ask-user:${sessionId}:${messageKey}`;
+    if (this.recoveredAskUserCalls.has(requestId)) return;
+
+    this.recoveredAskUserCalls.set(requestId, { requestId, sessionId, questions });
+    console.warn(
+      '[OpenClawRuntime] recovered an ask_user call that the model emitted as plain text; surfacing it as a question card.',
+      `sessionId=${sessionId}`,
+      `questions=${questions.length}`,
+    );
+    this.emit('permissionRequest', sessionId, {
+      requestId,
+      toolName: ASK_USER_QUESTION_TOOL_NAME,
+      toolInput: { questions },
+    });
+  }
+
+  /**
+   * 恢复出来的提问收到回执了。
+   *
+   * 引擎那侧没有待答记录（它没把这段当工具调用），所以答案**回不到工具里** ——
+   * 拼成一段用户消息接着往下跑，上下文才不会断在「我需要确认几个关键点：」后面。
+   *
+   * 用户关掉卡片（deny）时什么都不做：这一轮本来就结束了，没有非补不可的东西。
+   */
+  private resolveRecoveredAskUserCall(
+    pending: RecoveredAskUserCall,
+    result: PermissionResult,
+  ): void {
+    this.recoveredAskUserCalls.delete(pending.requestId);
+    this.emit('permissionResolved', pending.sessionId, pending.requestId);
+    if (result.behavior !== 'allow') return;
+
+    const rawAnswers = isRecord(result.updatedInput) && isRecord(result.updatedInput.answers)
+      ? result.updatedInput.answers
+      : {};
+    const lines: string[] = [];
+    for (const question of pending.questions) {
+      // 与渲染层取答案的键**逐字**一致：CoworkQuestionWizard 的
+      // `getAnswerKey = question.id ?? question.question`。刻意不对 id 做「非空才用」
+      // 的收窄 —— id 是空串时渲染层会拿空串当 key，两边判据一旦不同，用户明明答了、
+      // 续轮的正文里却没有这一条。
+      const answerKey = typeof question.id === 'string'
+        ? question.id
+        : (typeof question.question === 'string' ? question.question : '');
+      const answer = answerKey ? readRecoveredAskUserAnswer(rawAnswers[answerKey]) : '';
+      if (!answer) continue;
+      const title = typeof question.question === 'string' && question.question.trim()
+        ? question.question.trim()
+        : answerKey;
+      lines.push(`- ${title} → ${answer}`);
+    }
+    if (lines.length === 0) return;
+
+    this.startRecoveredAskUserContinuation(
+      pending.sessionId,
+      `（回答你刚才的提问）\n${lines.join('\n')}`,
+    );
+  }
+
+  /**
+   * 续轮起跑，**不等它跑完**。
+   *
+   * 回执这条链一路都是 await 的（coworkEngineRouter → main.ts 的
+   * `cowork:permission:respond` → respondToPermission → 这里），而 continueSession
+   * 末了要 `await completionPromise` —— 也就是**等到整轮结束**才 resolve（见 runTurn
+   * 倒数第二行）。在这里 await 的话，IPC 会一直挂到新一轮跑完（几十秒到几分钟），
+   * 而渲染层是在拿到 success 回执时才 `dequeuePendingPermission` 撤卡片的
+   * （services/cowork.ts），卡片就白挂在输入框上 —— 正是「回答完了卡片不消失」。
+   *
+   * 引擎原生的提问不带这个问题：resolveNativeQuestion 只发一条 QuestionResolve RPC，
+   * 续轮由引擎自己负责，所以它 await 得起。这条恢复出来的提问引擎侧没有待答记录，
+   * 续轮只能 app 侧发，也就只能发后即忘。
+   *
+   * 唯一会撞的时序缝隙：上一轮的 chat.final 收尾与 activeTurns 清空之间用户就点了提交，
+   * 起跑会抛 `Session … is still running`。隔一拍补一次就够（那时上一轮必然已经收尾）；
+   * 再失败只记账 —— 用户重新发一条消息也能接上。
+   */
+  private startRecoveredAskUserContinuation(
+    sessionId: string,
+    prompt: string,
+    attempt = 0,
+  ): void {
+    void this.continueSession(sessionId, prompt).catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error ?? '');
+      if (attempt < 1 && /still running/i.test(message)) {
+        setTimeout(() => {
+          this.startRecoveredAskUserContinuation(sessionId, prompt, attempt + 1);
+        }, RECOVERED_ASK_USER_CONTINUE_RETRY_MS);
+        return;
+      }
+      console.warn(
+        '[OpenClawRuntime] failed to continue the session with recovered ask_user answers:',
+        error,
+      );
+    });
+  }
+
   private async syncPendingNativeQuestions(client: GatewayClientLike): Promise<void> {
     const localRequestIdsAtStart = new Set(this.pendingNativeQuestions.keys());
     try {
@@ -15570,6 +15732,10 @@ this.logAssistantModelLabel(
     if (finalSegmentText) {
       this.logFirstResponseTiming(sessionId, turn, 'chat', finalSegmentText.length);
     }
+    // 取**未剥的**原文：那段工具调用文本马上要被 resolveAssistantSegmentText 剥干净，
+    // 剥完正文就只剩「我需要确认几个关键点：」后面一片空白。在这里把问题捞走，
+    // 转成一张真卡片，用户才答得上话。
+    this.recoverAskUserCallFromAssistantText(sessionId, turn, finalText);
 
     // Collect media URLs and backfill tool result text from chat.history.
     // The agent tool event does not carry the result text (gateway strips it),

@@ -1,9 +1,11 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, test, vi } from 'vitest';
 
+import { CUSTOMER_PLAIN_TEXT_ASK_USER } from '../../../../tests/fixtures/askUserPlainText';
 import { ASK_USER_QUESTION_TOOL_NAME } from '../../../shared/cowork/constants';
+import { extractAskUserCallFromAssistantText } from '../../../main/libs/openclawAssistantText';
 import type { CoworkPermissionRequest } from '../../types/cowork';
-import CoworkQuestionWizard from './CoworkQuestionWizard';
+import CoworkQuestionWizard, { parseQuestionItems } from './CoworkQuestionWizard';
 
 // i18n 返回 key 本身，断言就能直接盯住用了哪几个文案槽位。
 vi.mock('../../services/i18n', () => ({ i18nService: { t: (key: string) => key } }));
@@ -178,5 +180,41 @@ describe('CoworkQuestionWizard（输入框槽位的提问卡片）', () => {
       />,
     );
     expect(html).toBe('');
+  });
+});
+
+/**
+ * 2026-10-26 客户机 `存储选型-a67854f1` 那条链的收口：模型把 ask_user 写成正文文本后，
+ * 主进程从正文里把 questions 捞回来（openclawAssistantText 的
+ * extractAskUserCallFromAssistantText），渲染层得把它认成一张真卡片。
+ *
+ * 这一条**跨层**测的就是这个接缝 —— 两层各测各的时候，只要中间的字段形状漂一格就都
+ * 是绿的，用户看到的却是空槽位。判据（`id`/`header`/`question`/`options[{label,
+ * description}]`）任意一动都必须让这条红。
+ */
+describe('恢复出来的正文提问能渲染成卡片', () => {
+  test('逐字现场文本 → 捞回 questions → 卡片上有题面、选项与说明', () => {
+    const questions = extractAskUserCallFromAssistantText(CUSTOMER_PLAIN_TEXT_ASK_USER);
+    expect(questions).not.toBeNull();
+
+    const permission: CoworkPermissionRequest = {
+      sessionId: 'session-1',
+      toolName: ASK_USER_QUESTION_TOOL_NAME,
+      requestId: 'recovered-ask-user:session-1:msg-1',
+      toolInput: { questions },
+    };
+    expect(parseQuestionItems(permission.toolName, permission.toolInput)).toHaveLength(3);
+
+    const html = renderToStaticMarkup(
+      <CoworkQuestionWizard permission={permission} onRespond={() => {}} />,
+    );
+    expect(html).toContain('你目前的文件存储服务器用的是什么技术方案？');
+    expect(html).toContain('本地文件系统/NAS（Linux挂载目录）');
+    expect(html).toContain('最常见，应用直接读写本地目录');
+    // 三问是一组多步提问：卡片要能一路走到第 3 步，而不是只弹第一问。
+    expect(html).toContain('coworkQuestionWizardNext');
+    expect(html).toMatch(/1<span class="mx-1">\/<\/span>3/);
+    // 绝对不能把 JSON 当正文渲染出来 —— 那正是客户截图里的样子。
+    expect(html).not.toContain('tool_name');
   });
 });
