@@ -1647,6 +1647,23 @@ v20260801StrongPatchValidators['zzz-openclaw-nextwork-product-identity.patch'] =
   },
 ];
 
+v20260801StrongPatchValidators['openclaw-identical-args-tool-loop-breaker.patch'] = [
+  {
+    file: 'src/agents/tool-loop-detection.ts',
+    snippets: ['Critical identical-arguments loop detected'],
+    // The breaker must sit between the outcome-based critical branch and the
+    // argument-churn warning. A partial revert that dropped only the new branch
+    // would restore the 2026-10-26 runaway loop (30 identical web_search calls
+    // with no brake) while leaving every neighbouring line intact, so pin the
+    // order of the three thresholds.
+    orderedSnippets: [
+      'noProgressStreak >= CRITICAL_THRESHOLD',
+      'recentCount >= CRITICAL_THRESHOLD',
+      'if (argumentChurn.count >= TOOL_LOOP_WARNING_THRESHOLD) {',
+    ],
+  },
+];
+
 const strongPatchValidators = openclawVersion === 'v2026.8.1'
   ? v20260801StrongPatchValidators
   : legacyStrongPatchValidators;

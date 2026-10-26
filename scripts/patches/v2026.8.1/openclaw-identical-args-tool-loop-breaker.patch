@@ -1,0 +1,53 @@
+diff --git a/src/agents/tool-loop-detection.ts b/src/agents/tool-loop-detection.ts
+index 7fe95a15b..1e0d49e40 100644
+--- a/src/agents/tool-loop-detection.ts
++++ b/src/agents/tool-loop-detection.ts
+@@ -638,8 +638,9 @@ export function detectToolCallLoop(
+     };
+   }
+ 
+-  // Generic detector: warn on repeated identical calls, then block only after
+-  // outcomes prove the calls are not making progress.
++  // Generic detector: warn on repeated identical calls, then block once either
++  // the outcomes prove no progress or the identical arguments reach the
++  // critical count.
+   const recentCount = history.filter(
+     (h) => h.toolName === toolName && h.argsHash === currentHash,
+   ).length;
+@@ -655,6 +656,36 @@ export function detectToolCallLoop(
+     };
+   }
+ 
++  // Identical arguments alone are enough to break the loop for a tool whose result
++  // can carry a fresh volatile field on every call: the no-progress hash cannot
++  // certify those, so the streak above never grows past one and its branch never
++  // arms. 2026-10-26: one web_search query ran 30 times over three minutes, each
++  // result hashing differently, and only the log-only warning path fired — the
++  // model was never told it was looping. exec and send-like message actions stay
++  // exempt because repeating them is not by itself a loop: changing exec output
++  // *is* progress (and exec already has the terminal-failure and aborted-outcome
++  // breakers), while send repeats carry volatile per-delivery ids by design
++  // (#89090). Both still reach the critical branch above once their outcomes
++  // genuinely stop changing.
++  if (
++    !knownPollTool &&
++    toolName !== "exec" &&
++    !isVolatileSendResult(toolName, params) &&
++    recentCount >= CRITICAL_THRESHOLD
++  ) {
++    log.error(
++      `Critical identical-arguments loop detected: ${toolName} repeated ${recentCount} times`,
++    );
++    return {
++      stuck: true,
++      level: "critical",
++      detector: "generic_repeat",
++      count: recentCount,
++      message: `CRITICAL: Called ${toolName} with identical arguments ${recentCount} times. Session execution blocked to prevent runaway loops.`,
++      warningKey: `generic-args:${toolName}:${currentHash}`,
++    };
++  }
++
+   if (argumentChurn.count >= TOOL_LOOP_WARNING_THRESHOLD) {
+     log.warn(`Argument churn warning: ${toolName} cycled through stable argument patterns`);
+     return buildArgumentChurnWarning(toolName, argumentChurn);
