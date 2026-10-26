@@ -9348,25 +9348,43 @@ if (!gotTheLock) {
   const NEXTCLAW_CLI_OWNER_KEY = 'nextclaw_cli_creds_owner_account_id';
 
   /**
-   * 只有 gateway 真的在跑（phase==='running'）才需要重启，其余都不必：
-   * not_installed / error 没有进程可刷；'ready' 只代表运行组件在位、网关还没起
-   * （冷启动初期就是这个态），下一次 startGateway 自己会读到新凭证。
+   * 重启判据，按顺序三道：
    *
-   * 'starting' 要等：fork 可能已经发生、进程 env 是登录前那份，此刻又正是
-   * 2026-09-08/09「就绪即被杀」restart-loop 的现场（见 syncOpenClawConfig 里
-   * bootedFromCurrentConfig 的说明），所以不打断冷启动，等它跑起来再补一次 ——
-   * 只补一次，不是轮询重启。「开客户端 → 冷启动还没完就登录 → 直接提问」这条
-   * 路正是这么漏的。
+   * 1. 引擎若是在**凭证更新之后**才 fork 的，它那一刻读到的就是新的，不必重启。
+   *    这条挡的是「同一件事别人已经重启过一遍」——登出时 config-sync 会硬重启
+   *    （2026-10-26 实测日志：`needsHardRestart=true (envChanged=false
+   *    configChanged=true restartImpact=restart)`，服务端模型被清空所致），那次
+   *    fork 已经带上了清空后的 token。没有这条守卫的后果实测过：登出后 0.5s 重启
+   *    一次、引擎 55s 后刚 ready 又被这个钩子重启一次，两次冷启动叠着白等近一分半。
+   *
+   * 2. 只有 gateway 真的在跑（phase==='running'）才重启，其余都不必：
+   *    not_installed / error 没有进程可刷；'ready' 只代表运行组件在位、网关还没起
+   *    （冷启动初期就是这个态），下一次 startGateway 自己会读到新凭证。
+   *
+   * 3. phase==='starting' 就等它起来再按 1、2 复核：fork 可能已经发生、进程 env
+   *    还是登录前那份，而此刻又正是 2026-09-08/09「就绪即被杀」restart-loop 的现场
+   *    （见 syncOpenClawConfig 里 bootedFromCurrentConfig 的说明）。只补一次，不是
+   *    轮询重启。「开客户端 → 冷启动还没完就登录 → 直接提问」这条路就是这么漏的。
    */
   const NEXTCLAW_CLI_RESTART_SETTLE_TIMEOUT_MS = 60_000;
   const NEXTCLAW_CLI_RESTART_SETTLE_INTERVAL_MS = 1_000;
 
-  const restartGatewayForNextclawCliCredentials = (): void => {
+  const restartGatewayForNextclawCliCredentials = (credentialsUpdatedAt: number): void => {
     const manager = getOpenClawEngineManager();
     const deadline = Date.now() + NEXTCLAW_CLI_RESTART_SETTLE_TIMEOUT_MS;
+    const at = (ms: number): string => new Date(ms).toISOString().slice(11, 19);
 
     const attempt = (): void => {
       const phase = manager.getStatus().phase;
+      const spawnedAt = manager.getGatewaySpawnedAt();
+      if (spawnedAt && spawnedAt >= credentialsUpdatedAt) {
+        coworkLog(
+          'INFO',
+          'nextclaw-auth',
+          `引擎 fork 于 ${at(spawnedAt)}，晚于凭证更新 ${at(credentialsUpdatedAt)}，env 已是最新，跳过重启`,
+        );
+        return;
+      }
       if (phase === 'running') {
         void manager.restartGateway('nextclaw-cli-credentials-changed').catch((error) => {
           coworkLog(
@@ -9432,7 +9450,8 @@ if (!gotTheLock) {
       'nextclaw-auth',
       `nextclaw CLI 凭证归属变化（${previousOwner ?? '(未登录)'} → ${accountId}）`,
     );
-    restartGatewayForNextclawCliCredentials();
+    // 取此刻而非 saveAuthTokens 那一刻：略晚是安全方向（宁多重启一次，不可漏刷）。
+    restartGatewayForNextclawCliCredentials(Date.now());
   };
 
   /**
@@ -9452,7 +9471,7 @@ if (!gotTheLock) {
         `登出清理 nextclaw 凭证归属失败：${error instanceof Error ? error.message : String(error)}`,
       );
     }
-    restartGatewayForNextclawCliCredentials();
+    restartGatewayForNextclawCliCredentials(Date.now());
   };
 
   const clearLocalAuthSession = (options: {
