@@ -65,17 +65,18 @@ import {
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
+import { OpenClawEnginePhase } from '../../../shared/openclawEngine/constants';
 import {
   SKILL_PROPOSAL_REVISION_CHANGED_CODE,
+  SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS,
   type SkillHistoryScanResult,
   type SkillProposalInspectResult,
   type SkillProposalManifestEntry,
   type SkillWorkshopSettings,
 } from '../../../shared/skills/workshop';
-import Toast from '../common/Toast';
-import { skillService } from '../../services/skill';
 import { coworkService } from '../../services/cowork';
-import { OpenClawEnginePhase } from '../../../shared/openclawEngine/constants';
+import { skillService } from '../../services/skill';
+import Toast from '../common/Toast';
 import AdjustProposalDialog from './AdjustProposalDialog';
 import ProposalBoard from './ProposalBoard';
 import ProposalList from './ProposalList';
@@ -252,23 +253,28 @@ const STAT_PILL_CLASS =
 const STAT_VALUE_CLASS = 'text-[14px] font-medium leading-[20px] text-foreground';
 
 /**
- * 【待接引擎·视觉件】顶栏「1天 ⌄」的可选项。
+ * 顶栏「1天 ⌄」的可选项 —— 就是引擎侧 `skills.workshop.autonomous.historyScanIntervalDays`。
  *
- * **现在它不落盘、也不生效**：引擎侧 `skills.workshop` 是 strictObject、只有五个字段，
- * 没有任何周期字段（zod-schema.root-shape.ts:471-483），周期硬编码 7 天且锚点由心跳相位
- * 派生（heartbeat-schedule.ts:35-43）。所以这里选了什么，实际扫描周期都不变。
+ * ⚠️ **2026-10-26：这段原来写的是「【待接引擎·视觉件】……现在它不落盘、也不生效」，
+ * 那句已经作废，别再照它办事。** 「引擎侧 strictObject 没有周期字段、周期硬编码 7 天」
+ * 在写下它的那天是对的，但引擎后来把字段补上了（`zod-schema.root-shape.ts` 的
+ * `skills.workshop.autonomous` 收了 `historyScanIntervalDays`，0-30；实际运行的
+ * `vendor/openclaw-runtime` 里也有），**客户端一直没跟上**。
  *
- * 之所以还是做出来：设计走查阶段要先把界面画全（设计稿 29 给了展开态）。
- * 等引擎补上周期字段再接真实配置——清单见 docs/2026-10-22-技能自进化-后端接口需求.md。
- * **接引擎之前别把它写进 CoworkConfig**，否则会让人以为它已经生效。
+ * 后果不是「选了不起作用」这么轻 —— 引擎侧**这个字段才是「扫不扫」的唯一开关**
+ * （0 = 不扫：连 skill-history-scan 的 cron job 都不会排），而 `autonomousEnabled`
+ * 对应的 `mode` 只管扫出来的提案是待审还是自动应用。只发 mode 不发周期 ⇒ 引擎永远读
+ * 默认 0 ⇒ 永远不扫 ⇒ 界面永远停在「尚未扫描」「已审阅 0 个会话」。**这就是测试反馈
+ * 「开了自主进化也检测不到任何技能」的根因。**
+ *
+ * 现在它**已经落盘且生效**：选中写 `CoworkConfig.skillWorkshopScanIntervalDays`，
+ * 由 `openclawConfigSync` 随 mode 一起下发。**别再当视觉件删掉。**
  */
 const EVOLUTION_PERIODS = [
-  { key: '1d', label: '1天' },
-  { key: '3d', label: '3天' },
-  { key: '7d', label: '7天' },
+  { days: 1, label: '1天' },
+  { days: 3, label: '3天' },
+  { days: 7, label: '7天' },
 ] as const;
-
-type EvolutionPeriodKey = (typeof EVOLUTION_PERIODS)[number]['key'];
 
 /**
  * ⚠️ 临时开关（2026-10-26）：把引擎拉回来的提案全部丢弃、强制走空态，方便单看空态那块。
@@ -302,8 +308,8 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
 
   const [toast, setToast] = useState<string | null>(null);
   const [toastType, setToastType] = useState<'success' | 'info' | 'error'>('success');
-  // 进化周期下拉。纯视觉件，见 EVOLUTION_PERIODS 的说明——不落盘。
-  const [evolutionPeriod, setEvolutionPeriod] = useState<EvolutionPeriodKey>('1d');
+  // 进化周期下拉的值**不另立 state**：界面显示的永远是真值（settings 还没回来时用默认档兜住）。
+  const evolutionPeriodDays = settings?.scanIntervalDays ?? SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS[0];
   const [periodMenuOpen, setPeriodMenuOpen] = useState(false);
 
   const pendingCount = countPending(proposals);
@@ -419,7 +425,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
     } catch {
       // 同上，开关读不到就保持未加载态。
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+     
   }, []);
 
   // 作为主视图挂载时拉一次数据。切到别的视图时本组件会卸载，回来重新拉，
@@ -471,6 +477,68 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
     }),
     [],
   );
+
+  /**
+   * 拨开「自主进化」后补一次「立刻扫描」（2026-10-26 定案）。
+   *
+   * 引擎侧那个 `skill-history-scan` 定时任务的首次触发时刻是
+   * `hash(seed:agentId) % intervalMs` —— **0~一个周期内的随机点**，1 天周期下最坏要等 24
+   * 小时。对刚拨开开关、正盯着「尚未扫描」角标等结果的用户来说，那跟没反应没区别。
+   * 引擎侧 `historyScan` 本来就是给控制台用的手动入口（本产品按设计稿没有它的按钮），
+   * 这里替用户补一次。
+   *
+   * ⚠️ **不能拨开就发**：拨开开关会走配置同步 → 引擎重启（20~40s；有活跃任务时还会被
+   * 推迟，最多 5 分钟），那一刻发必然撞在「引擎没起来」上；而且重启**不是立刻开始**的
+   * （同步要几秒才把它发起来），所以「先看一眼 running 再发」也会漏。这里干脆**轮询等**：
+   * 引擎不在 running 就等下一轮，返回 `engineNotReady` 也等下一轮 —— 两种时序都能兜住。
+   *
+   * ⚠️ 这是**后台**补的一次：失败不弹错（引擎自己那个周期任务照常会扫）；扫完刷一次列表，
+   * 「扫描中」角标与提案会自己出现。
+   */
+  const initialScanInFlightRef = useRef(false);
+
+  const runInitialScanWhenReady = async () => {
+    // 连点开关（关→开→关→开）会重复进这里，只留一个等待循环。
+    if (initialScanInFlightRef.current) return;
+    initialScanInFlightRef.current = true;
+    // 5 分钟与配置同步那边「有活跃任务就推迟」的硬上限同量级；到点放弃，交给周期任务。
+    const deadline = Date.now() + 5 * 60_000;
+    let announced = false;
+    try {
+      while (Date.now() < deadline) {
+        const ready =
+          coworkService.getOpenClawEngineStatusSnapshot()?.phase === OpenClawEnginePhase.Running;
+        if (ready) {
+          if (!announced) {
+            // 提示放在真正要发的那一刻：引擎若被推迟几分钟，拨开时弹的提示早消失了。
+            announced = true;
+            notify('正在扫描历史会话…', 'info');
+          }
+          const response = await window.electron.skillWorkshop.historyScan({});
+          if (response?.success) {
+            // 扫完两边都要刷：提案列表、以及「扫描中 / 尚未扫描」角标（都读引擎侧状态）。
+            await loadList();
+            void loadHistory();
+            return;
+          }
+          // 只有「引擎还没就绪」值得再等（重启刚起来、网关还没连上）；其余是真失败，
+          // 继续转下去就是死循环。
+          if (!response?.engineNotReady) {
+            console.warn('[workshop:scan] initial history scan failed:', response?.error);
+            return;
+          }
+        }
+        await new Promise((resolve) => {
+          window.setTimeout(resolve, 5000);
+        });
+      }
+      console.warn('[workshop:scan] gave up waiting for a ready engine to run the initial scan');
+    } catch (error) {
+      console.warn('[workshop:scan] initial history scan threw:', error);
+    } finally {
+      initialScanInFlightRef.current = false;
+    }
+  };
   // 已装技能表就绪后再算一次：技能名与描述的中文**头一层都从这张表取**（nameZh /
   // descriptionZh，见 proposalView 那两条 display 函数），表没加载完时两处都会退成英文。
   // loadSkills 内部有 promise 去重，这里重复调用不产生多余请求；译名/描述落地另有
@@ -732,10 +800,32 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
         return; // UI 不回滚：本地是权威值，下次同步会再带过去
       }
       autonomousSyncedRef.current = next;
+      // 刚打开：补一次「立刻扫描」。**不在这里直接发** —— 引擎此刻多半正要重启（这次
+      // setSettings 触发的配置同步），交给 runInitialScanWhenReady 自己去等就绪：
+      // 它两种时序都兜得住，见那处的注释。
+      if (next) void runInitialScanWhenReady();
       // 成功不再弹：提示已经在点击那一刻弹过了（见 handleToggleAutonomous）；
       // 这里失败时仍弹错误（乐观提示 + 失败报错并存，好过静默失败）。
     } catch (error) {
       console.warn('[workshop:toggle] commit threw:', error);
+      notify('保存失败，稍后配置同步会再尝试', 'error');
+    }
+  };
+
+  /**
+   * 选「进化周期」。跟开关走同一条提交路径（setSettings → 配置同步 → 引擎侧重新 converge
+   * 那个 skill-history-scan 的 cron job），差别只是**不走防抖** —— 下拉是一次点击选定，
+   * 没有连点。
+   * 失败不回滚 UI：本地配置是权威值，下次任意一次同步都会把它再带过去（与开关同一理由）。
+   */
+  const handleSelectPeriod = async (days: number) => {
+    if (!settings || settings.scanIntervalDays === days) return;
+    setSettings({ ...settings, scanIntervalDays: days });
+    try {
+      const response = await window.electron.skillWorkshop.setSettings({ scanIntervalDays: days });
+      if (!response?.success) notify(explainFailure(response), 'error');
+    } catch (error) {
+      console.warn('[workshop:period] commit threw:', error);
       notify('保存失败，稍后配置同步会再尝试', 'error');
     }
   };
@@ -1065,7 +1155,9 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
                     periodMenuOpen ? 'bg-surface-raised' : ''
                   }`}
                 >
-                  {EVOLUTION_PERIODS.find((p) => p.key === evolutionPeriod)?.label}
+                  {/* 直接显示配置里的天数，**不反查 EVOLUTION_PERIODS**：配置里若出现 1/3/7 之外的
+                      档位（引擎侧合法范围是 0-30），反查会落成空字符串。 */}
+                  {evolutionPeriodDays}天
                   {/* 设计稿（2026-10-23）：这颗 chevron「宽度 6.5px」，量的是**字形本身**
                       （矢量节点的边界就是图形，约 6.5 × 3.25，正好 2:1）。
                       我们的图标是 24 网格、chevrondown 的 path 只占 x 4.5→19.5 = **62.5%**，
@@ -1104,16 +1196,16 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
                           颜色写精确值，主题的 `border` 是另一档灰。 */}
                       <div className="my-2 border-t border-[#EBEBEB]" aria-hidden="true" />
                       {EVOLUTION_PERIODS.map((period) => {
-                        const selected = period.key === evolutionPeriod;
+                        const selected = period.days === evolutionPeriodDays;
                         return (
                           <button
-                            key={period.key}
+                            key={period.days}
                             type="button"
                             role="option"
                             aria-selected={selected}
                             onClick={() => {
-                              setEvolutionPeriod(period.key);
                               setPeriodMenuOpen(false);
+                              void handleSelectPeriod(period.days);
                             }}
                             // hover 值设计给的是 `rgba(225,227,232,0.5)`，**不用改**：
                             // 它叠在选项底色 `bg-surface`(#FFFFFF) 上 = `(240,241,244)` = `#F0F1F4`，

@@ -763,7 +763,7 @@ interface IElectronAPI {
     }) => Promise<SkillWorkshopIpcResponse<SkillHistoryScanResult>>;
     getSettings: () => Promise<SkillWorkshopIpcResponse<SkillWorkshopSettings>>;
     setSettings: (
-      patch: { autonomousEnabled?: boolean },
+      patch: Partial<SkillWorkshopSettings>,
     ) => Promise<SkillWorkshopIpcResponse<SkillWorkshopSettings>>;
   };
   mcp: {

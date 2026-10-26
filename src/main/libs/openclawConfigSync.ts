@@ -3574,6 +3574,15 @@ export class OpenClawConfigSync {
             mode: coworkConfig.skillWorkshopAutonomousEnabled
               ? SKILL_WORKSHOP_AUTONOMOUS_ENABLED_MODE
               : SKILL_WORKSHOP_AUTONOMOUS_DISABLED_MODE,
+            // ⚠️ **2026-10-26：扫描周期必须跟着 mode 一起发，否则整个自主进化是空转的。**
+            // 引擎侧 `historyScanIntervalDays` 才是「扫不扫」的**唯一**开关（0 = 不扫 —— 连
+            // skill-history-scan 的 cron job 都不会排，还会把已有的清理掉），而 `mode` 只管
+            // 扫出来的提案是待审还是自动应用。此前只发 mode ⇒ 引擎永远读默认 0 ⇒ 界面永远停在
+            // 「尚未扫描」、「已审阅 0 个会话」（测试反馈「开了自主进化也检测不到任何技能」的根因）。
+            // 关闸时显式发 0：否则用户关掉开关后引擎仍在按周期扫、仍在产提案。
+            historyScanIntervalDays: coworkConfig.skillWorkshopAutonomousEnabled
+              ? coworkConfig.skillWorkshopScanIntervalDays
+              : 0,
           },
         },
       },
@@ -5427,6 +5436,11 @@ export class OpenClawConfigSync {
             mode: this.getCoworkConfig().skillWorkshopAutonomousEnabled
               ? SKILL_WORKSHOP_AUTONOMOUS_ENABLED_MODE
               : SKILL_WORKSHOP_AUTONOMOUS_DISABLED_MODE,
+            // 与全量同步同一口径：扫描周期是「扫不扫」的**唯一**开关，漏发就是永不扫描
+            // （详见上面全量同步那处的说明）。关闸时显式发 0。
+            historyScanIntervalDays: this.getCoworkConfig().skillWorkshopAutonomousEnabled
+              ? this.getCoworkConfig().skillWorkshopScanIntervalDays
+              : 0,
           },
         },
       },

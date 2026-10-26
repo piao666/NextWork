@@ -222,8 +222,25 @@ export type SkillWorkshopAutonomousMode = 'off' | 'propose' | 'auto';
 export const SKILL_WORKSHOP_AUTONOMOUS_ENABLED_MODE: SkillWorkshopAutonomousMode = 'propose';
 export const SKILL_WORKSHOP_AUTONOMOUS_DISABLED_MODE: SkillWorkshopAutonomousMode = 'off';
 
+/**
+ * 自动扫描历史会话的间隔天数，界面上是顶栏那个「1天 ⌄」。
+ *
+ * ⚠️ **2026-10-26：这才是「扫不扫」的开关，`autonomousEnabled` 不是。** 引擎侧
+ * `skills.workshop.autonomous` 是两个独立字段：
+ *   · `mode`（= 本文件的 autonomousEnabled）只管**扫出来的提案是待审还是自动应用**；
+ *   · `historyScanIntervalDays` 才是**唯一的扫描开关**（引擎 `history-scan-cron.ts` 原话：
+ *     "The interval is the only switch"），**0 = 不扫**，此时 `resolveSkillHistoryScanMonitorSpecs`
+ *     直接 `return []`，连 cron job 都不会排（还会把已有的清理掉）。
+ * 所以只发 mode 不发这个字段 = 引擎读到默认 0 = **永远不扫** —— 界面永远停在「尚未扫描」、
+ * 「已审阅 0 个会话」。这正是测试反馈「开了自主进化也检测不到任何技能」的根因。
+ * 引擎 schema 只收 0-30 的整数，界面上给的档位是 1/3/7 天。
+ */
+export const SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS = [1, 3, 7] as const;
+
 export interface SkillWorkshopSettings {
   autonomousEnabled: boolean;
+  /** 见 SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS。0 = 不扫（关掉自主进化时下发 0）。 */
+  scanIntervalDays: number;
 }
 
 /**

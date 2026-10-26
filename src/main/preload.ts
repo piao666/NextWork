@@ -132,7 +132,7 @@ import {
   type SiteUpdateAccessStatusInput,
   type SiteUpdateTitleInput,
 } from '../shared/site/constants';
-import { SkillWorkshopIpcChannel } from '../shared/skills/workshop';
+import { SkillWorkshopIpcChannel, type SkillWorkshopSettings } from '../shared/skills/workshop';
 import { SkinIpc } from '../shared/skin/constants';
 import type {
   SkinApplyResponse,
@@ -226,7 +226,7 @@ contextBridge.exposeInMainWorld('electron', {
     historyScan: (options?: { agentId?: string; direction?: 'older' | 'newer' }) =>
       ipcRenderer.invoke(SkillWorkshopIpcChannel.HistoryScan, options),
     getSettings: () => ipcRenderer.invoke(SkillWorkshopIpcChannel.GetSettings),
-    setSettings: (patch: { autonomousEnabled?: boolean }) =>
+    setSettings: (patch: Partial<SkillWorkshopSettings>) =>
       ipcRenderer.invoke(SkillWorkshopIpcChannel.SetSettings, patch),
   },
   mcp: {

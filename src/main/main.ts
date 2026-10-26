@@ -5467,6 +5467,73 @@ const normalizeNewapiBaseUrl = (baseUrl: string): string => {
   return normalized.endsWith('/v1') ? normalized : `${normalized}/v1`;
 };
 
+/**
+ * 视频直连分支发给网关的时长上限，取自网关自己的报错文案：
+ * `{"code":"invalid_seconds","message":"seconds must be between 1 and 3600"}`。
+ */
+const DIRECT_NEWAPI_VIDEO_SECONDS_MAX = 3600;
+
+/** `resolution` → 短边像素。认不出的档位按 720p 算（客户端默认就是它）。 */
+const DIRECT_NEWAPI_VIDEO_SHORT_SIDE: Record<string, number> = {
+  '480p': 480,
+  '720p': 720,
+  '1080p': 1080,
+};
+const DIRECT_NEWAPI_VIDEO_DEFAULT_SHORT_SIDE = 720;
+
+/**
+ * 视频直连要发的 `seconds`（**字符串**，不是数字）。
+ *
+ * 2026-10-26 实测（测试网关 model-api-test.maas.com.cn，`POST /v1/video/generations`）：
+ * 网关的 Go 结构体里 `seconds` 是 `string`，传数字会被 400 拒：
+ *   `json: cannot unmarshal number into Go struct field .Alias.seconds of type string`
+ * 而客户端此前发的字段名是 `duration`（数字）—— 网关不认这个名字：**没带 `seconds` 时
+ * 它被整个丢掉**（两次真机生成，用户选 12 秒 / 16:9，产物恒为 5.088s / 1280×720，
+ * 正是上游火山方舟 doubao-seedance 的默认值）；若它真被转到上游，上游反而直接拒绝：
+ *   `the parameter duration specified in the request is not valid for model
+ *    doubao-seedance-2-0 in t2v`
+ * —— 所以 `duration` 这个名字两边都不能留。
+ *
+ * 插件 schema 允许 `durationSeconds = -1`（交给模型自己定时长），网关不收这个值，
+ * 这种情况**不发**，让上游用默认时长，而不是发一个必然 400 的数字。
+ */
+const resolveDirectNewapiVideoSeconds = (params: Record<string, unknown>): string | undefined => {
+  const value = params.durationSeconds;
+  if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
+  if (value < 1 || value > DIRECT_NEWAPI_VIDEO_SECONDS_MAX) return undefined;
+  return String(value);
+};
+
+/**
+ * 视频直连要发的 `size`（`"宽x高"`）：网关只认这一个分辨率字段，比例得先换算成像素。
+ *
+ * 名字与格式的权威参考是**同一条直连上的图片分支**（下面 `explicitSize` 那段）——
+ * 它一直发 `size: "1792x1024"` 且工作正常，这里的形状照抄它。
+ *
+ * 而 `aspectRatio` / `resolution` 这两个名字网关**一个都不认**：往它们塞数字都不会触发
+ * 类型错误（同样试 `size` / `seconds` 就会报 `cannot unmarshal number ... of type string`），
+ * 说明结构体里根本没有这两个字段。客户端此前发的 `aspect_ratio` / `resolution` 于是全被
+ * 静默丢弃 —— 用户选的比例从来没到过上游。
+ *
+ * 换算：以 `resolution`（默认 720p）定短边，按 `aspectRatio` 的比算出长边并取偶数。
+ * 比例缺失、写不成 `W:H` 或两数含 0 时返回 undefined —— 宁可不发、让上游用默认，
+ * 也不猜一个尺寸，猜错会让整条请求在上游失败。
+ */
+const resolveDirectNewapiVideoSize = (params: Record<string, unknown>): string | undefined => {
+  const ratio = typeof params.aspectRatio === 'string' ? params.aspectRatio.trim() : '';
+  const matched = /^(\d+)\s*:\s*(\d+)$/.exec(ratio);
+  if (!matched) return undefined;
+  const ratioWidth = Number(matched[1]);
+  const ratioHeight = Number(matched[2]);
+  if (!ratioWidth || !ratioHeight) return undefined;
+
+  const resolution = typeof params.resolution === 'string' ? params.resolution.trim().toLowerCase() : '';
+  const shortSide = DIRECT_NEWAPI_VIDEO_SHORT_SIDE[resolution] ?? DIRECT_NEWAPI_VIDEO_DEFAULT_SHORT_SIDE;
+  const scale = shortSide / Math.min(ratioWidth, ratioHeight);
+  const toEven = (value: number): number => Math.max(2, Math.round(value / 2) * 2);
+  return `${toEven(ratioWidth * scale)}x${toEven(ratioHeight * scale)}`;
+};
+
 const pickFirstString = (...values: unknown[]): string | undefined => {
   for (const value of values) {
     if (typeof value === 'string' && value.trim()) return value.trim();
@@ -8363,14 +8430,15 @@ if (!gotTheLock) {
         } else if (Array.isArray(params.images) && typeof params.images[0] === 'string') {
           directPayload.image = params.images[0];
         }
-        if (typeof params.durationSeconds === 'number') {
-          directPayload.duration = params.durationSeconds;
+        // 时长与比例必须发网关认的那两个名字：`seconds`（字符串）和 `size`（"宽x高"）。
+        // 为什么不是 duration / aspect_ratio / resolution，见两个 resolve 函数上的注释。
+        const seconds = resolveDirectNewapiVideoSeconds(params);
+        if (seconds !== undefined) {
+          directPayload.seconds = seconds;
         }
-        if (typeof params.resolution === 'string' && params.resolution) {
-          directPayload.resolution = params.resolution;
-        }
-        if (typeof params.aspectRatio === 'string' && params.aspectRatio) {
-          directPayload.aspect_ratio = params.aspectRatio;
+        const size = resolveDirectNewapiVideoSize(params);
+        if (size !== undefined) {
+          directPayload.size = size;
         }
 
         const requestUrl = `${baseUrl}/video/generations`;
@@ -8381,9 +8449,8 @@ if (!gotTheLock) {
           promptLength: prompt.length,
           promptPreview: prompt.slice(0, 120),
           hasImage: typeof directPayload.image === 'string',
-          duration: directPayload.duration,
-          resolution: directPayload.resolution,
-          aspectRatio: directPayload.aspect_ratio,
+          seconds: directPayload.seconds,
+          size: directPayload.size,
         }));
 
         const resp = await fetch(requestUrl, {
@@ -10807,10 +10874,14 @@ if (!gotTheLock) {
     getOpenClawRuntimeAdapter: () => openClawRuntimeAdapter,
     getSettings: () => ({
       autonomousEnabled: getCoworkStore().getConfig().skillWorkshopAutonomousEnabled,
+      scanIntervalDays: getCoworkStore().getConfig().skillWorkshopScanIntervalDays,
     }),
     saveSettings: (patch) => {
       if (patch.autonomousEnabled !== undefined) {
         getCoworkStore().setConfig({ skillWorkshopAutonomousEnabled: patch.autonomousEnabled });
+      }
+      if (patch.scanIntervalDays !== undefined) {
+        getCoworkStore().setConfig({ skillWorkshopScanIntervalDays: patch.scanIntervalDays });
       }
     },
     resolveSessionKey: (coworkSessionId) => {

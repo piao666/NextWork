@@ -144,6 +144,12 @@ const DEFAULT_DREAMING_TIMEZONE = '';
 
 // 技能自进化「自主进化」默认开，理由见 CoworkConfig.skillWorkshopAutonomousEnabled 的注释。
 const DEFAULT_SKILL_WORKSHOP_AUTONOMOUS_ENABLED = true;
+// 技能自进化「进化周期」默认 1 天（界面顶栏那个「1天 ⌄」）。**默认必须 ≥1**：
+// 引擎侧 historyScanIntervalDays 的 0 是「不扫」，默认落 0 等于整个自主进化空转
+// （2026-10-26 测试反馈「开了也检测不到技能」的根因之一）。
+const DEFAULT_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS = 1;
+/** 引擎 side schema 的边界：0-30 的整数（见 openclaw zod-schema.root-shape.ts）。 */
+const MAX_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS = 30;
 
 // Regexes and helper inlined from the removed coworkMemoryExtractor module.
 // Used only by shouldAutoDeleteMemoryText() during startup memory cleanup.
@@ -193,6 +199,16 @@ function parseEmbeddingVectorWeight(value: string | undefined): number {
   const parsed = Number(value);
   if (!Number.isFinite(parsed)) return DEFAULT_EMBEDDING_VECTOR_WEIGHT;
   return Math.max(0, Math.min(1, parsed));
+}
+
+/**
+ * 进化周期（天）。夹到引擎 schema 的 [0, 30]；非数字一律回默认 1 天
+ * （**不是 0** —— 0 是「不扫」，一个坏值不该把扫描整个关掉）。
+ */
+function parseSkillWorkshopScanIntervalDays(value: string | undefined): number {
+  const parsed = Number.parseInt(value ?? '', 10);
+  if (!Number.isFinite(parsed)) return DEFAULT_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS;
+  return Math.max(0, Math.min(MAX_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS, parsed));
 }
 
 function normalizeMemoryText(value: string): string {
@@ -811,6 +827,16 @@ export interface CoworkConfig {
    * propose 反而更安全。
    */
   skillWorkshopAutonomousEnabled: boolean;
+  /**
+   * 自动扫描历史会话的间隔天数（引擎侧 `skills.workshop.autonomous.historyScanIntervalDays`），
+   * 界面上是顶栏那个「1天 ⌄」。
+   *
+   * ⚠️ **2026-10-26：这才是「扫不扫」的开关**。引擎侧 `autonomous.mode` 只管扫出来的提案
+   * 是待审还是自动应用；扫描本身由这个字段控制，**0 = 不扫**（详见 shared/skills/workshop.ts
+   * 里 SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS 的说明）。默认 1 天；关掉「自主进化」时
+   * 下发层（openclawConfigSync）会显式发 0。
+   */
+  skillWorkshopScanIntervalDays: number;
 }
 
 export type CoworkConfigUpdate = Partial<Pick<
@@ -837,6 +863,7 @@ CoworkConfig,
   | 'dreamingModel'
   | 'dreamingTimezone'
   | 'skillWorkshopAutonomousEnabled'
+  | 'skillWorkshopScanIntervalDays'
 >>;
 
 export type PluginSource = 'npm' | 'clawhub' | 'git' | 'local' | 'openclaw';
@@ -3053,6 +3080,7 @@ this.writeSessionProjections([id], () => {
       'dreamingModel',
       'dreamingTimezone',
       'skillWorkshopAutonomousEnabled',
+      'skillWorkshopScanIntervalDays',
     ] as const;
     const configRows = this.getAll<{ key: string; value: string }>(
       `SELECT key, value FROM cowork_config
@@ -3093,6 +3121,7 @@ this.writeSessionProjections([id], () => {
       dreamingModel: cfg.get('dreamingModel') || DEFAULT_DREAMING_MODEL,
       dreamingTimezone: cfg.get('dreamingTimezone') || DEFAULT_DREAMING_TIMEZONE,
       skillWorkshopAutonomousEnabled: parseBooleanConfig(cfg.get('skillWorkshopAutonomousEnabled'), DEFAULT_SKILL_WORKSHOP_AUTONOMOUS_ENABLED),
+      skillWorkshopScanIntervalDays: parseSkillWorkshopScanIntervalDays(cfg.get('skillWorkshopScanIntervalDays')),
     };
   }
 
@@ -3164,6 +3193,9 @@ this.writeSessionProjections([id], () => {
     }
     if (config.skillWorkshopAutonomousEnabled !== undefined) {
       this.upsertConfig('skillWorkshopAutonomousEnabled', config.skillWorkshopAutonomousEnabled ? '1' : '0', now);
+    }
+    if (config.skillWorkshopScanIntervalDays !== undefined) {
+      this.upsertConfig('skillWorkshopScanIntervalDays', String(config.skillWorkshopScanIntervalDays), now);
     }
   }
 
