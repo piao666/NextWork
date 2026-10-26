@@ -553,7 +553,7 @@ import {
 import { migrateMainAgentWorkspace } from './libs/openclawWorkspaceMigration';
 import { resolveLegacyOpenClawWorkspacePath } from './libs/openclawWorkspacePathMigration';
 import { ensurePythonRuntimeReady } from './libs/pythonRuntime';
-import { isAnalyticsEndpointUrl, sanitizeUrlForLog, serializeForLog } from './libs/sanitizeForLog';
+import { sanitizeUrlForLog, serializeForLog } from './libs/sanitizeForLog';
 import { hasCompleteServerModelDefaults, ServerModelSyncRecovery } from './libs/serverModelSyncRecovery';
 import { packageNodeServiceDeployment } from './libs/shareDeployment/nodeServiceDeploymentPackager';
 import {
@@ -6082,7 +6082,6 @@ type AppConfigSettings = {
   language?: string;
   useSystemProxy?: boolean;
   sqliteAutoBackupEnabled?: boolean;
-  usageAnalyticsEnabled?: boolean;
   notificationSettings?: Partial<NotificationSettings>;
   browserWebAccess?: Partial<BrowserWebAccessConfig>;
 };
@@ -9319,6 +9318,143 @@ if (!gotTheLock) {
     }
   };
 
+  /**
+   * nextclaw CLI 凭证归属判定：账号换了就重启引擎，同账号不动。
+   *
+   * 与钉钉那条同为「换账号要处理残留」，但生效方式不同：钉钉凭证存在 sqlite，
+   * 引擎每次 resolve 时现取，清掉即生效、不必重启。nextclaw CLI 的 4 个变量
+   * （accessToken / baseUrl / 两个 AES key）只被引擎内的脚本现读、不写进
+   * openclaw.json 的 ${VAR} 占位符（见 nextclawAgentCli.ts 的设计说明），于是
+   * 它们只活在引擎进程 fork 那一刻的 env 快照里；而重启判据只比对「被占位符
+   * 引用到的」secret 变量（见 syncOpenClawConfig 的 needsHardRestart，日志原文
+   * 是 referenced keys），这 4 个不在其中 —— 换账号后没有任何机制会把它们刷进
+   * 已经在跑的引擎。
+   *
+   * 症状（客户机 2026-10-22）：换账号后 CLI 拿旧 token 打服务端 → exit 3 →
+   * 模型答「登录状态可能已过期，请重新登录」。但重登同样不重启引擎，照做还是
+   * 失败，只有重启客户端才生效 —— 界面上明明已登录，用户却陷在死循环里。更重的
+   * 一种是旧 token 尚未失效时，用上一个账号的身份与权限返回数据。
+   *
+   * 只在账号真的变了（含首次登录）时动手：同一账号的 token 轮换不该重启引擎
+   * —— 那正是规格 §6 用 env、不写占位符换来的好处，别在这里抵掉。
+   *
+   * 刻意走硬重启（restartGateway）而**不是** syncOpenClawConfig 那套「有活跃任务就
+   * 推迟」：换账号那一刻旧凭证已经失效，还在跑的 turn 本来就是在用错身份；而延迟重
+   * 启要等 hasActiveGatewayWorkloads() 归零，它把后台会话、定时任务都算在内，可能
+   * 十几分钟等不到 —— 用户换完账号立刻提问照样报 exit 3，等于没修（2026-10-09
+   * deferred 被自身守卫拦成「永不重启」是同一个坑）。唯一的例外是 phase==='starting'，
+   * 见下面 restartGatewayForNextclawCliCredentials。
+   */
+  const NEXTCLAW_CLI_OWNER_KEY = 'nextclaw_cli_creds_owner_account_id';
+
+  /**
+   * 只有 gateway 真的在跑（phase==='running'）才需要重启，其余都不必：
+   * not_installed / error 没有进程可刷；'ready' 只代表运行组件在位、网关还没起
+   * （冷启动初期就是这个态），下一次 startGateway 自己会读到新凭证。
+   *
+   * 'starting' 要等：fork 可能已经发生、进程 env 是登录前那份，此刻又正是
+   * 2026-09-08/09「就绪即被杀」restart-loop 的现场（见 syncOpenClawConfig 里
+   * bootedFromCurrentConfig 的说明），所以不打断冷启动，等它跑起来再补一次 ——
+   * 只补一次，不是轮询重启。「开客户端 → 冷启动还没完就登录 → 直接提问」这条
+   * 路正是这么漏的。
+   */
+  const NEXTCLAW_CLI_RESTART_SETTLE_TIMEOUT_MS = 60_000;
+  const NEXTCLAW_CLI_RESTART_SETTLE_INTERVAL_MS = 1_000;
+
+  const restartGatewayForNextclawCliCredentials = (): void => {
+    const manager = getOpenClawEngineManager();
+    const deadline = Date.now() + NEXTCLAW_CLI_RESTART_SETTLE_TIMEOUT_MS;
+
+    const attempt = (): void => {
+      const phase = manager.getStatus().phase;
+      if (phase === 'running') {
+        void manager.restartGateway('nextclaw-cli-credentials-changed').catch((error) => {
+          coworkLog(
+            'WARN',
+            'nextclaw-auth',
+            `重启引擎以刷新 nextclaw 凭证失败：${error instanceof Error ? error.message : String(error)}`,
+          );
+        });
+        return;
+      }
+      if (phase !== 'starting') {
+        coworkLog('INFO', 'nextclaw-auth', `引擎 phase=${phase}，无需重启（下次启动会带上新凭证）`);
+        return;
+      }
+      if (Date.now() >= deadline) {
+        coworkLog(
+          'WARN',
+          'nextclaw-auth',
+          `引擎仍在启动（phase=${phase}），放弃补重启；nextclaw 凭证可能仍是登录前那份`,
+        );
+        return;
+      }
+      setTimeout(attempt, NEXTCLAW_CLI_RESTART_SETTLE_INTERVAL_MS);
+    };
+
+    // 放到下一个 tick：登录出口后面还跟着服务端模型元数据同步等动作，让它们先把
+    // 这一轮跑完，别和 stopGateway 抢。
+    setImmediate(attempt);
+  };
+
+  const reconcileNextclawCliCredentialOwner = (user: Record<string, unknown> | null): void => {
+    const accountId = resolveAccountIdForOwnership(user);
+    if (!accountId) {
+      coworkLog('WARN', 'nextclaw-auth', '登录后 nextclaw 凭证归属判定：账号标识为空，跳过');
+      return;
+    }
+
+    let previousOwner: string | null = null;
+    try {
+      const stored = getStore().get(NEXTCLAW_CLI_OWNER_KEY);
+      previousOwner = typeof stored === 'string' && stored.trim() ? stored.trim() : null;
+    } catch (error) {
+      coworkLog(
+        'WARN',
+        'nextclaw-auth',
+        `登录后 nextclaw 凭证归属判定：读归属记录失败：${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+
+    try {
+      getStore().set(NEXTCLAW_CLI_OWNER_KEY, accountId);
+    } catch (error) {
+      coworkLog(
+        'WARN',
+        'nextclaw-auth',
+        `登录后 nextclaw 凭证归属判定：写归属记录失败：${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+
+    if (previousOwner === accountId) return;
+    coworkLog(
+      'INFO',
+      'nextclaw-auth',
+      `nextclaw CLI 凭证归属变化（${previousOwner ?? '(未登录)'} → ${accountId}）`,
+    );
+    restartGatewayForNextclawCliCredentials();
+  };
+
+  /**
+   * 登出：清归属键，并让引擎把 env 里那份 token 也刷掉。
+   *
+   * 不清的话，登出后引擎 env 里仍是上一个账号的 token —— 用户明明已登出，问一句
+   * 「公司有多少人」照样能拿到数据。RefreshRejected 不走这条（用户是要重登同一个
+   * 账号，理由同钉钉）。
+   */
+  const clearNextclawCliCredentialOwnerOnLogout = (): void => {
+    try {
+      getStore().delete(NEXTCLAW_CLI_OWNER_KEY);
+    } catch (error) {
+      coworkLog(
+        'WARN',
+        'nextclaw-auth',
+        `登出清理 nextclaw 凭证归属失败：${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    restartGatewayForNextclawCliCredentials();
+  };
+
   const clearLocalAuthSession = (options: {
     reason: AuthSessionChangeReason;
     notifyRenderer: boolean;
@@ -9335,6 +9471,9 @@ if (!gotTheLock) {
     // 重登同一个账号，清掉等于让人白连一次钉钉（A 轨要重扫码、B 轨要重新授权）。
     if (options.reason === AuthSessionChangeReason.UserLogout) {
       clearDingtalkCredentials('登出清理');
+      // nextclaw CLI 同理，但多一步重启引擎：它的 token 活在引擎进程 env 快照里，
+      // 不清就一直在 —— 用户已登出，问「公司有多少人」照样能拿到数据。
+      clearNextclawCliCredentialOwnerOnLogout();
     }
 
     // newapi 凭证（登录时服务端下发的 apiKey/apiUrl，落 sqlite 的 `newapi_config`）
@@ -9554,6 +9693,11 @@ if (!gotTheLock) {
       // 钉钉凭证归属：换账号就清（覆盖「token 过期后用另一个账号登录」这条不经
       // 登出的路），同账号重登不动。必须放在 saveAuthUser 之后——判定要用新账号。
       reconcileDingtalkCredentialOwner(body.data.user);
+      // nextclaw CLI 凭证归属：同一条判据，但**要重启引擎**才生效（那 4 个变量不在
+      // openclaw.json 的占位符里，引擎进程 env 是 fork 快照）。同样放在
+      // saveAuthUser 之后 —— 判定与随后的 refreshSecretEnvVarsFromProvider 都要读
+      // 新账号。
+      reconcileNextclawCliCredentialOwner(body.data.user);
       console.log('[Auth] exchange user data:', JSON.stringify(body.data.user));
       const previousQuotaGateState = getAuthQuotaGateState();
       const quota = normalizeQuota(body.data.quota);
@@ -17442,14 +17586,9 @@ if (sessionAgentId !== 'main') {
       },
     ) => {
       const sanitizedUrl = sanitizeUrlForLog(options.url);
-      // Analytics beacons are traced by the reporter itself ([LogReporter]
-      // lines); logging them here again would only add noise.
-      const logTraffic = !isAnalyticsEndpointUrl(options.url);
-      if (logTraffic) {
-        console.log(
-          `[api:fetch] ${options.method} ${sanitizedUrl}, headers: ${serializeForLog(options.headers)}, body: ${options.body}`,
-        );
-      }
+      console.log(
+        `[api:fetch] ${options.method} ${sanitizedUrl}, headers: ${serializeForLog(options.headers)}, body: ${options.body}`,
+      );
 
       const doFetch = async (headers: Record<string, string>) => {
         // noAuth 请求：接口不需要携带任何登录态，发之前必须把目标站点在
@@ -17500,14 +17639,12 @@ if (sessionAgentId !== 'main') {
           : session.defaultSession;
 
         const startedAt = Date.now();
-        // 分三段埋点：发出 / 收到响应头 / 读完 body。只打一条「-> 200」的话，请求一旦
+        // 分三段打日志：发出 / 收到响应头 / 读完 body。只打一条「-> 200」的话，请求一旦
         // 挂在读 body 上（body 流既不结束也不报错），日志里就只剩「发出」没有「回来」，
         // 与「请求根本没发出去」无法区分。
-        if (logTraffic) {
-          console.log(
-            `[api:fetch] ${options.method} ${sanitizedUrl} -> sent (noAuth=${options.noAuth === true}, timeoutMs=${options.timeoutMs ?? 'none'})`,
-          );
-        }
+        console.log(
+          `[api:fetch] ${options.method} ${sanitizedUrl} -> sent (noAuth=${options.noAuth === true}, timeoutMs=${options.timeoutMs ?? 'none'})`,
+        );
 
         const response = await fetchSession.fetch(options.url, {
           method: options.method,
@@ -17519,11 +17656,9 @@ if (sessionAgentId !== 'main') {
         const contentType = response.headers.get('content-type') || '';
         let data: string | object;
 
-        if (logTraffic) {
-          console.log(
-            `[api:fetch] ${options.method} ${sanitizedUrl} <- headers ${response.status} (${Date.now() - startedAt}ms, contentType=${contentType || 'none'})`,
-          );
-        }
+        console.log(
+          `[api:fetch] ${options.method} ${sanitizedUrl} <- headers ${response.status} (${Date.now() - startedAt}ms, contentType=${contentType || 'none'})`,
+        );
 
         const bodyStartedAt = Date.now();
         if (contentType.includes('text/event-stream')) {
@@ -17533,11 +17668,9 @@ if (sessionAgentId !== 'main') {
         } else {
           data = await response.text();
         }
-        if (logTraffic) {
-          console.log(
-            `[api:fetch] ${options.method} ${sanitizedUrl} <- body done (${Date.now() - bodyStartedAt}ms)`,
-          );
-        }
+        console.log(
+          `[api:fetch] ${options.method} ${sanitizedUrl} <- body done (${Date.now() - bodyStartedAt}ms)`,
+        );
 
         return {
           ok: response.ok,
@@ -17550,12 +17683,10 @@ if (sessionAgentId !== 'main') {
 
       try {
         let result = await doFetch(options.headers);
-        if (logTraffic) {
-          console.log(
-            `[api:fetch] ${options.method} ${sanitizedUrl} -> ${result.status} ${result.statusText}`,
-            typeof result.data === 'object' ? JSON.stringify(result.data) : result.data,
-          );
-        }
+        console.log(
+          `[api:fetch] ${options.method} ${sanitizedUrl} -> ${result.status} ${result.statusText}`,
+          typeof result.data === 'object' ? JSON.stringify(result.data) : result.data,
+        );
 
         // Auto-retry once for Copilot 401/403
         if (
