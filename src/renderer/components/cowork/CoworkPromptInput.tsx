@@ -1666,20 +1666,30 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     if (isModelAgenticBlocked(effectiveSelectedModel)) {
       return ModelAccessPromptKind.AgenticNotReady;
     }
-    if (
-      !isCustomLoggedIn
-      && effectiveSelectedModel?.providerKey === ProviderName.LobsteraiServer
-      && effectiveSelectedModel.accessible === false
-    ) {
-      return isLoggedIn ? ModelAccessPromptKind.Subscribe : ModelAccessPromptKind.Login;
-    }
+    // 2026-10-26：这里原本还有一条「已登录 + 套餐模型且 accessible=false → 弹
+    // 『套餐模型 · 去购买』」—— 按钮跳的是网易门户定价页（c.youdao.com 的
+    // nextclaw-portal），我们没有对应站点，充值也只有左下角一个出口
+    // （见 services/recharge.ts）。购买引导整条删掉，该形态改由提交处的
+    // submitRestrictedPlanModel 轻提示拦截（弹窗形态只剩登录/能力验证两种）。
     return null;
   }, [
     effectiveSelectedModel,
     hasAccessibleUserModel,
-    isCustomLoggedIn,
     isLoggedIn,
   ]);
+
+  /**
+   * 选中的是「当前账号无权使用的套餐模型」—— 模型在清单里可见但置灰
+   * （`accessible === false`，服务端按账号下发），发出去必然失败。
+   *
+   * 2026-10-26 用户报障现场（发普通提问被弹「套餐模型 / 去购买」）就是这个形态。
+   * 我们不再引导购买，只提示并拦下这一轮。
+   */
+  const submitRestrictedPlanModel = useMemo(() => (
+    isLoggedIn
+    && effectiveSelectedModel?.providerKey === ProviderName.LobsteraiServer
+    && effectiveSelectedModel.accessible === false
+  ), [effectiveSelectedModel, isLoggedIn]);
 
   const handleChatLoginExperienceStart = useCallback(async (
     source: 'chat_login_experience_prompt' | 'new_user_welcome_task' = 'chat_login_experience_prompt',
@@ -2746,6 +2756,18 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         return;
       }
       setModelAccessPrompt(accessPrompt);
+      return;
+    }
+
+    if (submitRestrictedPlanModel) {
+      // 2026-10-26：原来这条走「套餐模型 · 去购买」弹窗（跳网易门户定价页，用户报障
+      // 原话「点去购买，去网易那了」）。购买引导已整条删除 —— 充值只有左下角一个出口。
+      // 模型本身确实跑不通（服务端按账号下发 accessible=false），所以拦下这一轮并如实提示。
+      logPromptModelSelection(
+        'debug',
+        `blocked submit because selected plan model is restricted; model=${effectiveSelectedModel?.id ?? 'none'}`,
+      );
+      showToast(i18nService.t('coworkErrorModelAccessDenied'));
       return;
     }
 
@@ -5592,7 +5614,9 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       return;
     }
     setShowVoiceQuotaPrompt(false);
-    await window.electron.shell.openExternal(getPortalPricingUrl());
+    // 2026-10-26：原本跳网易门户定价页（getPortalPricingUrl）。购买引导统一走
+    // 我们自己的充值出口（左下角那套），不再出现第二个购买入口。
+    await openOwnRechargePage('voice_quota');
   };
   const normalizedGoalEditDraft = goalEditDraft.trim();
   const canSaveGoalEdit = Boolean(
@@ -6122,7 +6146,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
           promptKind={ModelAccessPromptKind.Login}
           titleKey="voiceInputLoginTitle"
           descriptionKey="voiceInputLoginDesc"
-          showLearnMore={false}
           onClose={() => setShowVoiceLoginPrompt(false)}
         />
       )}

@@ -62,7 +62,6 @@ import { isScheduledTaskSession } from '../agentSidebar/scheduledTaskSession';
 import CreditsResetCampaignFloat from '../CreditsResetCampaignFloat';
 import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
-import { ModelAccessPromptKind, ModelAccessPromptModal } from '../ModelSelector';
 import { PromptPanel, QuickActionBar } from '../quick-actions';
 import type { SettingsOpenOptions } from '../Settings';
 import SkinAmbientEffects from '../skin/SkinAmbientEffects';
@@ -182,9 +181,6 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     const isWindows = window.electron?.platform === 'win32';
   const [openClawStatus, setOpenClawStatus] = useState<OpenClawEngineStatus | null>(null);
   const [isRestartingGateway, setIsRestartingGateway] = useState(false);
-  // Shown when a session start is blocked because no usable model config exists;
-  // guides the user to plan models instead of pushing them into custom-model settings.
-  const [modelAccessPrompt, setModelAccessPrompt] = useState<ModelAccessPromptKind | null>(null);
   // Track if we're starting/continuing a session to prevent duplicate submissions
   const isStartingRef = useRef(false);
   const isContinuingRef = useRef(false);
@@ -227,7 +223,6 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   const currentSession = useSelector(selectCurrentSession);
   const sessionNavigationTargetId = useSelector(selectSessionNavigationTargetId);
   const isStreaming = useSelector(selectIsStreaming);
-  const isLoggedIn = useSelector((state: RootState) => state.auth.isLoggedIn);
   const currentSessionIdRef = useRef<string | null>(currentSession?.id ?? null);
   const config = useSelector(selectCoworkConfig);
 
@@ -858,11 +853,13 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       try {
         const apiConfig = await coworkService.checkApiConfig();
         if (apiConfig && !apiConfig.hasConfig) {
-          // No usable model config: steer toward plan models (login/subscribe)
-          // rather than opening the custom-model settings page uninvited.
-          setModelAccessPrompt(
-            isLoggedIn ? ModelAccessPromptKind.Subscribe : ModelAccessPromptKind.Login,
-          );
+          // 2026-10-26：这里原来弹「套餐模型 · 去购买」（未登录时「去登录」）。购买引导
+          // 整条删掉 —— 那个弹窗的按钮跳的是网易门户定价页（c.youdao.com 的
+          // nextclaw-portal），我们没有对应站点，充值也只有左下角一个出口
+          // （见 services/recharge.ts）。改为就地提示去配置模型。
+          window.dispatchEvent(new CustomEvent('app:showToast', {
+            detail: i18nService.t('coworkModelSettingsRequired'),
+          }));
           isStartingRef.current = false;
           return false;
         }
@@ -1971,12 +1968,6 @@ const CoworkView: React.FC<CoworkViewProps> = ({
             </div>
           </div>
         </>
-      )}
-      {modelAccessPrompt && (
-        <ModelAccessPromptModal
-          promptKind={modelAccessPrompt}
-          onClose={() => setModelAccessPrompt(null)}
-        />
       )}
     </div>
   );

@@ -22,6 +22,15 @@ import ModelSelectionCheckIcon from './icons/ModelSelectionCheckIcon';
 import ModelIcon, { needsDarkInvert } from './ModelIcon';
 import { getModelSelectorModels, getServerModelCategory, SERVER_MODEL_CATEGORIES, type ServerModelCategory } from './modelSelectorModels';
 
+/** 轻提示。与仓库既有惯例一致：派发 app:showToast，由 App 顶层统一渲染。 */
+const showToast = (detail: string): void => {
+  try {
+    window.dispatchEvent(new CustomEvent('app:showToast', { detail }));
+  } catch {
+    // 提示是尽力而为，不能打断选择流程
+  }
+};
+
 interface ModelSelectorProps {
   dropdownDirection?: 'up' | 'down' | 'auto';
   /**
@@ -127,10 +136,19 @@ export interface ModelSelectorChangeMeta {
   group: ModelSelectorGroup;
 }
 
+/**
+ * 模型访问拦截弹窗的形态。
+ *
+ * 2026-10-26：**删掉了 `Subscribe`（套餐模型 · 去购买）这一形态**。原来选定不可用
+ * 的套餐模型时弹「订阅套餐或购买加油包后即可使用更多模型 / 去购买」，按钮跳的是
+ * 网易门户定价页（`c.youdao.com/dict/hardware/.../nextclaw-portal.html#/pricing`）——
+ * LobsterAI 时期的站点，NextWork 没有对应页面。用户报障原话「点去购买，去网易那了」。
+ * 我们的充值只有一个出口（左下角，见 services/recharge.ts），所以这里不再有购买引导：
+ * 选到不可用的模型改为轻提示（toast），不再弹窗。
+ */
 export const ModelAccessPromptKind = {
   AgenticNotReady: 'agentic_not_ready',
   Login: 'login',
-  Subscribe: 'subscribe',
 } as const;
 export type ModelAccessPromptKind = typeof ModelAccessPromptKind[keyof typeof ModelAccessPromptKind];
 
@@ -140,7 +158,6 @@ interface ModelAccessPromptModalProps {
   titleKey?: string;
   descriptionKey?: string;
   primaryButtonKey?: string;
-  showLearnMore?: boolean;
 }
 
 export const ModelAccessPromptModal: React.FC<ModelAccessPromptModalProps> = ({
@@ -149,31 +166,17 @@ export const ModelAccessPromptModal: React.FC<ModelAccessPromptModalProps> = ({
   titleKey,
   descriptionKey,
   primaryButtonKey,
-  showLearnMore = true,
 }) => {
   const agenticNotReadyPrompt = promptKind === ModelAccessPromptKind.AgenticNotReady;
-  const loginPrompt = promptKind === ModelAccessPromptKind.Login;
   const resolvedTitleKey = titleKey ?? (
-    agenticNotReadyPrompt
-      ? 'modelSelectorAgenticNotReadyTitle'
-      : loginPrompt ? 'modelSelectorLoginTitle' : 'modelSelectorSubscribeTitle'
+    agenticNotReadyPrompt ? 'modelSelectorAgenticNotReadyTitle' : 'modelSelectorLoginTitle'
   );
   const resolvedDescriptionKey = descriptionKey ?? (
-    agenticNotReadyPrompt
-      ? 'serverModelAgenticNotReady'
-      : loginPrompt ? 'modelSelectorLoginDesc' : 'modelSelectorSubscribeDesc'
+    agenticNotReadyPrompt ? 'serverModelAgenticNotReady' : 'modelSelectorLoginDesc'
   );
   const resolvedPrimaryButtonKey = primaryButtonKey ?? (
-    agenticNotReadyPrompt
-      ? 'modelSelectorAgenticNotReadyBtn'
-      : loginPrompt ? 'modelSelectorLoginBtn' : 'modelSelectorSubscribeBtn'
+    agenticNotReadyPrompt ? 'modelSelectorAgenticNotReadyBtn' : 'modelSelectorLoginBtn'
   );
-
-  const openSubscriptionPage = async () => {
-    onClose();
-    const { getPortalPricingUrl } = await import('../services/endpoints');
-    await window.electron.shell.openExternal(getPortalPricingUrl());
-  };
 
   const handlePrimary = async () => {
     if (promptKind === ModelAccessPromptKind.Login) {
@@ -181,11 +184,7 @@ export const ModelAccessPromptModal: React.FC<ModelAccessPromptModalProps> = ({
       await authService.login();
       return;
     }
-    if (promptKind === ModelAccessPromptKind.AgenticNotReady) {
-      onClose();
-      return;
-    }
-    await openSubscriptionPage();
+    onClose();
   };
 
   return (
@@ -219,15 +218,6 @@ export const ModelAccessPromptModal: React.FC<ModelAccessPromptModalProps> = ({
       >
         {i18nService.t(resolvedPrimaryButtonKey)}
       </button>
-      {loginPrompt && showLearnMore && (
-        <button
-          type="button"
-          onClick={() => { void openSubscriptionPage(); }}
-          className="mt-3 w-full text-center text-sm text-secondary transition-colors hover:text-foreground"
-        >
-          {i18nService.t('modelSelectorLearnMore')}
-        </button>
-      )}
     </Modal>
   );
 };
@@ -651,9 +641,16 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
       return;
     }
     if (model && isActuallyRestrictedModel(model)) {
-      setRestrictedPrompt(isLoggedIn ? ModelAccessPromptKind.Subscribe : ModelAccessPromptKind.Login);
+      // 2026-10-26：这里原来弹「套餐模型 · 去购买」，按钮跳网易门户定价页。我们的
+      // 充值只有一个出口（左下角，见 services/recharge.ts），所以不再做购买引导：
+      // 未登录照旧引导登录，已登录只提示模型不可用。
       setHoveredModel(null);
       setIsOpen(false);
+      if (!isLoggedIn) {
+        setRestrictedPrompt(ModelAccessPromptKind.Login);
+        return;
+      }
+      showToast(i18nService.t('coworkErrorModelAccessDenied'));
       return;
     }
     if (controlled) {
