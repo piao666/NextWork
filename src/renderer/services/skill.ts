@@ -390,11 +390,6 @@ class SkillService {
   private initialized = false;
   private skillsLoadPromise: Promise<Skill[]> | null = null;
   private skillsGeneration = 0;
-  private availableSkillCount = 0;
-
-  getAvailableSkillCount(): number {
-    return this.availableSkillCount;
-  }
 
   constructor() {
     // 把已落地的通用大模型翻译缓存（localStorage）读回来，跨启动不重复调 LLM 计费
@@ -447,9 +442,6 @@ class SkillService {
         return this.skills;
       }
       this.skills = result.success && result.skills ? result.skills : [];
-      this.availableSkillCount = result.success
-        ? (result.availableCount ?? this.skills.filter(skill => skill.enabled).length)
-        : 0;
       await this.loadInstalledKitSkillDescriptions();
       // fire-and-forget：服务端离线词典批量翻译已装技能名（失败静默 → 展示 prettify 英文）；
       // 词典 miss 的旧已装技能名/详情后面再走通用大模型翻译兜底（慢，单独链路）。

@@ -300,6 +300,24 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
     });
   }, [skills, skillSearchQuery]);
 
+  /**
+   * 「已安装」徽标上的数字：与下面那排卡片同一口径（同一份 redux skills、同一套
+   * C 端隐藏过滤），只是不吃搜索词 —— 搜索时卡片会变少，但徽标报告的是总数。
+   *
+   * 2026-10-26 报告「增删技能后数字更新有延迟」。这里曾经读
+   * skillService.getAvailableSkillCount()，那是主进程技能目录（catalog）的条目
+   * 数：只在启动、网关 ready、或技能变更后走完一轮 syncOpenClawConfig + 网关
+   * skills.status 才重建（本机日志实测 18~28s），而且装/删成功的分支只
+   * dispatch(setSkills) 更新列表、从不碰这个字段。三个后果叠在一起 —— 卡片当场
+   * 增删、数字挂在旧值上，必须切走再切回「已安装」tab（那个 effect 会重新
+   * loadSkills）才跳，用户看到的就是「数字更新有延迟」。改回由 skills 派生：
+   * dispatch 一发生就跟着变，不再依赖主进程那一轮往返。
+   */
+  const installedVisibleCount = useMemo(
+    () => skills.filter(skill => !isHiddenCSkill(skill.id, skill.name)).length,
+    [skills],
+  );
+
   const marketplaceTagOptions = useMemo(() => {
     const groupedTags = new Map<string, { id: string; label: string; aliasIds: string[] }>();
 
@@ -1120,9 +1138,9 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
             }`}
           >
             {i18nService.t('skillInstalled')}
-            {skillService.getAvailableSkillCount() > 0 && (
+            {installedVisibleCount > 0 && (
               <span className="ml-1.5 rounded-full bg-surface-raised px-1.5 py-0.5 text-[10px] font-medium text-secondary">
-                {skillService.getAvailableSkillCount()}
+                {installedVisibleCount}
               </span>
             )}
             <div className={`absolute bottom-[-1px] left-0 right-0 h-0.5 rounded-full transition-colors ${
