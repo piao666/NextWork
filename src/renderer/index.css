@@ -283,6 +283,153 @@ body {
   }
 }
 
+/*
+ * 进化工坊·待处理页的纵向留白：**只在窗口高 < 800px 时收紧**。
+ *
+ * ⚠️ 口径是用户 2026-10-26 亲口定的：「我们这块的改动点，都是在 800 以下的时候生效，懂么？」
+ * —— 他当时刚发现「我这块放大，结果原来的间距都被你改小了」。**别再退回"全局连续收缩"**：
+ * 上一版用 `vmin` 连续收、不分档，大窗口下 vmin≈1000 照样被缩成设计值的一半，
+ * 正是他看见的那个 bug。**大窗口必须原样保留设计值。**
+ *
+ * 这一格当天翻过三次车，改之前先读完：
+ *   ① `max-[960px]`（按宽度）—— 窗口宽约 1024，不命中；
+ *   ② `vh` —— 只认高度，缩宽度时纹丝不动；
+ *   ③ `vmin` 全局连续 —— 大小窗口一起缩，把大窗口的设计值也改小了（用户当场发现）。
+ * 现在是 **④ 两段式**：无条件的只有"与窗口无关"的四条（设计值 30 / 合并后的 28 /
+ * `mb-5` 归零 / 缩略条 pb 上限 42），其余全部关进 `@media (max-height: 800px)`。
+ *
+ * 档内仍用 `clamp(下限, 系数×vmin, 800px 高的目标值)` —— 窗口越矮越小，到 800 就封顶。
+ * **799 ↔ 800 之间会有一次台阶**（设计值 ⇄ 收紧档），这是这套口径的固有代价，是用户点名要的。
+ * 值只改这里；组件里那些类名（workshop-board-*）是挂点，别在 TSX 里再写一套。
+ * `!important` 是故意的：前面几版都死于"没生效"，不再赌 Tailwind utilities 的层叠顺序。
+ */
+
+/* —— 与窗口高度无关的四条（大窗口下直接就是这些设计值） —— */
+/* 「N 个 SKILLS 等待中」那行的上间距（原 `mt-[30px]`）。 */
+.workshop-board-count {
+  margin-top: 1.875rem !important;
+}
+
+/* 计数行内层 `mb-5` 的**显式归零**：2026-10-26 用户要求把「计数行 → 内容区」的两道 margin
+   合并成一档（原话：「一个上 margin，一个下 margin，统一改成一个……不然两个来回调整，
+   费劲不准」）。TSX 里那个类名留着当设计记录，**别删也别改值**，它已不参与排版。
+   ⚠️ 归零与窗口高度无关，**别把它挪进下面的媒体查询**。 */
+.workshop-board-count-row {
+  margin-bottom: 0 !important;
+}
+
+/* 合并后的**唯一**那道间距（原 `mb-5` 20 + `mt-3` 12；28 是用户给的合成值）。 */
+.workshop-board-content {
+  margin-top: 1.75rem !important;
+}
+
+/* ⚠️ **空态（一条数据都没有）时这道间距要归零** —— 2026-10-26 用户报「没数据的时候整个图标
+   上下没居中，我怀疑是这块有什么上间距顶下来了」。
+   查下来就是上面那 28px：它的本意是「计数行 → 内容区」的距离，而计数行 `pendingCount > 0`
+   才渲染（`WorkshopView.tsx`），0 条时整行不渲染 ⇒ 这 28px 成了凭空往下推，
+   连 `justify-center` 的居中基准一起带下去 **14px**（高度少了 28 且起点又下移 28 ⇒ 中心 +14）。
+   用**双类**写法（特异性 0,2,0）压过上面那条，不受两条规则的先后顺序影响。
+   挂点见 `WorkshopView.tsx` 里 `workshop-board-content-empty` 那个三元。 */
+.workshop-board-content.workshop-board-content-empty {
+  margin-top: 0 !important;
+}
+
+/* 缩略条下内边距的**上限**：用户把设计值从 58 改成 42（「原来的下 padding 默认改成 42 最大值」）。
+   大窗口下就是这 42；<800 时下面那档覆盖它。 */
+.workshop-board-strip {
+  padding-bottom: 2.625rem !important;
+}
+
+/* ⚠️ **2026-10-26 试过的错路，别再来一遍**：曾把卡片那圈紫从「背景渐变」改成
+   `.workshop-board-card { box-shadow: ... }` 外阴影光晕（用户提的"也可以通过阴影实现"）。
+   **当天就回退了**，用户的两个反馈：① 上方有一部分被裁切/遮挡；② 左右范围跟设计对不上。
+   原因（结构性，换参数救不回来）：
+     · `box-shadow` 只能沿元素**边框外扩**，外延 ≈ offset + blur − spread。要做成设计里
+       「铺满整块内容区」那种范围，blur 得开到几百像素 —— 那不是光晕，是一团糊；
+     · 溢出到容器外的部分会被 `overflow-hidden` 裁成**硬直边**（实测顶部出现一条横向色带）；
+     · 而且它挂在卡片上 ⇒ **空态没有卡片就完全没有这圈紫**，等于把状态和装饰绑死了。
+   ⇒ 这块紫**只能用背景色**（`radial-gradient`）画：
+     挂点在 `WorkshopView.tsx` 内容区那层，值见那边的注释，别在这个文件里再写一条阴影。 */
+
+/* —— 窗口高 < 800px 才收紧（档内连续，到 800 封顶） —— */
+@media (max-height: 800px) {
+  /* 卡片上下内边距（原 `p-6` = 24） */
+  .workshop-board-card {
+    padding-top: clamp(0.625rem, 2vmin, 1rem) !important;
+    padding-bottom: clamp(0.625rem, 2vmin, 1rem) !important;
+  }
+
+  /* 「SKILL UPDATE 行 → 标题」那道间距（原 `mt-[25px]`） */
+  .workshop-board-card-title {
+    margin-top: clamp(0.5rem, 1.2vmin, 0.75rem) !important;
+  }
+
+  /* 底部块：上间距 + 作者行 → 按钮行的行距（原 `pt-6` / `gap-6`，各 24）。
+     这两条是用户逐条点名收下来的，比卡片里其他项更小，**别"顺手拉平"**。 */
+  .workshop-board-card-footer {
+    padding-top: clamp(0.5rem, 1vmin, 0.625rem) !important;
+    row-gap: clamp(0.5rem, 1vmin, 0.625rem) !important;
+  }
+
+  /* 缩略条上下内边距（原 `pt-12` 48 / `pb-[58px]`→42）。
+     下限是给那圈阴影留的（外延约 20~30px，跟左右方向那 24px 同一口径，
+     见 ProposalBoard 里 `-mx-6 px-6` 那段注释），再小会切阴影。 */
+  .workshop-board-strip {
+    padding-top: clamp(0.875rem, 2.5vmin, 1.25rem) !important;
+    padding-bottom: clamp(1rem, 3vmin, 1.5rem) !important;
+  }
+
+  /* 计数行上间距 / 计数行 → 内容区那道合并间距 */
+  .workshop-board-count {
+    margin-top: clamp(0.5rem, 1.25vmin, 0.625rem) !important;
+  }
+
+  .workshop-board-content {
+    margin-top: clamp(0.5rem, 1.2vmin, 0.625rem) !important;
+  }
+}
+
+/*
+ * 进化工坊·左栏（ProposalList）宽度：**随窗口宽连续变化，不是断点跳档**。
+ *
+ * 2026-10-26 用户：「800 以上慢慢展开的时候，这块一下弹出了，不是很顺滑，
+ * 我想让左侧一点变大，然后右侧再自适应，而不是一下改。」
+ * —— 上一版是两档断点（`w-[328px]` + `max-[800px]:w-[200px]`），
+ * 800 → 801 那一跳就是 **128px**，拖窗口时看着像「弹出」。
+ *
+ * ⇒ 线性插值：**≤800 恒 200 / ≥1024 恒 328 / 中间按窗口宽线性**（每 100px 窗口宽约变 57px）。
+ *   上界取 **1024** 而不是跟下界凑整数（1200）：客户机窗口就是 1024×768
+ *   （见「看板屏幕高度小必须按窗口高度适配」那条留痕）——
+ *   取 1024 到顶 ⇒ **客户机上左栏仍是设计稿的 328、跟改前完全一致**，只有更窄的窗口才收窄。
+ *   右栏是 `flex-1`（`ProposalDetail`），**一个字都不用改**，它自然吃掉左栏之外的宽度
+ *   —— 用户说的「右侧再自适应」本来就是它现有的行为。
+ *
+ * 公式（128 = 328 − 200；224 = 1024 − 800；写成 `* 128 / 224` 而不是小数，避开舍入）：
+ *   栏宽 = clamp(200px, 200px + (100vw − 800px) × 128 ÷ 224, 328px)
+ *   卡片 = clamp(151px, 151px + (100vw − 800px) × 125 ÷ 224, 276px)   ← 125 = 276 − 151
+ * 用 `100vw` 而不是容器查询：这个容器不是 `container-type`；滚动条那 6px 折算过来 ≤4px，
+ * 不值得为它引一层容器查询（`BOARD_CARD_COLUMN_CLASS` 那边是另一回事）。
+ *
+ * ⚠️ **两个公式是配对的，改一个必须一起改**。验算「栏宽 − 卡片」这一列：
+ *   窄端 `200 − 151 = 49`（= `px-6`×2 + 1px 右边框，正好放下）；
+ *   宽端 `328 − 276 = 52`（设计稿那 3px 余量）；
+ *   中间 = `49 + 3t`（t 从 0 到 1）⇒ **单调、恒 ≥ 49，任何宽度下都不会溢出**。
+ *   要动端点值，就把这一列重算一遍再落。
+ * ⚠️ **故意不共用变量**：端点要精确等于他念过的数（200 / 328、151 / 276），
+ *   写成「栏宽 − 49」会让宽屏卡片变 279、跟设计稿的 276 差 3px。
+ * ⚠️ 值只改这里；TSX 里那两个类名（`workshop-proposal-rail` / `workshop-proposal-card`）
+ *   是挂点 —— **宽度类已经从 TSX 删掉了，别再加 `w-[...]` 回去**（加了就是两套值打架，
+ *   跟 `workshop-board-*` 那批同一个规矩）。
+ * ⚠️ **不加 `transition`**：拖动窗口时宽度是即时重排，加过渡反而会让左栏滞后于窗口。
+ */
+.workshop-proposal-rail {
+  width: clamp(200px, calc(200px + (100vw - 800px) * 128 / 224), 328px);
+}
+
+.workshop-proposal-card {
+  width: clamp(151px, calc(151px + (100vw - 800px) * 125 / 224), 276px);
+}
+
 .cowork-home-scroll-container {
   container-type: size;
   overflow-anchor: none;

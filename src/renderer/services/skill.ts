@@ -1068,6 +1068,90 @@ class SkillService {
     }
   }
 
+  /**
+   * 按名单补译**描述**（进化工坊提案卡片那类「不在已装技能表里、也不是名字」的英文文案，
+   * 2026-10-26 用户：「看板里这块里面的内容没翻译」）。
+   *
+   * 与 runLlmFallbackTranslations 的描述段**共用同一份缓存**（llmDescZhBySkillId，
+   * localStorage 持久化、跨启动复用，避免重复计费）与同一批订阅通知
+   * （onNameTranslationsUpdated）：渲染侧走 displayProposalDescription 同步取值，
+   * 译文落地后调用方靠订阅重渲染。
+   * 入参 id 用**已装技能记录的 id**（与 getLocalizedSkillDescription 的查找键一致）；
+   * 技能还没装过的提案退到 skillKey —— 这类没有 L1/L2 可命中，只有大模型这一条路。
+   * fire-and-forget，失败静默 → 描述保持英文原文。
+   *
+   * ⚠️ 两道过滤都得在**发请求之前**：接口单条上限 200 字符（超长连送都别送），
+   * 已命中前几层（descriptionZh / 市场 / 内置 kit）的也直接跳过 —— 那层已经给过中文，
+   * 再调一次大模型是白花钱。
+   */
+  async ensureDescriptionTranslationsForEntries(
+    entries: { id: string; name: string; description: string }[],
+  ): Promise<void> {
+    try {
+      const seen = new Set<string>();
+      const idsByKey = new Map<string, string[]>(); // 归一化描述 → 提案 id 列表（同文本只发一次）
+      const textsByDesc = new Map<string, string>(); // 归一化描述 → 描述原文（发给接口的是原文）
+      for (const entry of entries) {
+        const id = (entry.id || '').trim();
+        const desc = (entry.description || '').trim();
+        if (!id || !desc || seen.has(id)) continue;
+        if (desc.length > 200 || containsChinese(desc)) continue;
+        if (this.llmDescZhBySkillId.has(id)) continue;
+        // 前面几层已经给过中文（descriptionZh / 市场 / 内置 kit）的不必再调大模型
+        if (containsChinese(this.getLocalizedSkillDescription(id, entry.name, desc))) continue;
+        seen.add(id);
+        const key = normalizeSkillNameKey(desc);
+        const ids = idsByKey.get(key);
+        if (ids) { ids.push(id); continue; }
+        idsByKey.set(key, [id]);
+        textsByDesc.set(key, desc);
+      }
+      if (idsByKey.size === 0) return;
+      const accessToken = authService.getAccessToken();
+      if (!accessToken) return; // 与其余 LLM 段同一闸：未登录不动大模型接口（登录态翻真后重跑）
+      const url = getGeneralTranslateUrl();
+      const post = async (batch: string[]): Promise<[string, string][]> => {
+        const response = await window.electron.api.fetch({
+          url,
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}` },
+          body: JSON.stringify({ texts: batch, targetLang: 'zh' }),
+        });
+        if (!response.ok) return [];
+        const data = response.data as { code?: number; data?: Record<string, string> };
+        if (data?.code !== 200 || !data.data) return [];
+        return Object.entries(data.data);
+      };
+      const texts = [...textsByDesc.values()];
+      const requests: Promise<[string, string][]>[] = [];
+      for (let i = 0; i < texts.length; i += 20) { // 接口单次最多 20 条，批次并发
+        requests.push(post(texts.slice(i, i + 20)));
+      }
+      const results = await Promise.all(requests);
+      let addedCount = 0;
+      for (const entries of results) {
+        for (const [raw, zh] of entries) {
+          const zhText = sanitizeUserFacingSkillText(String(zh || ''));
+          if (!containsChinese(zhText)) continue; // 原文返回（未翻出中文）不冒充译文
+          const ids = idsByKey.get(normalizeSkillNameKey(String(raw)));
+          if (!ids) continue;
+          for (const id of ids) {
+            this.llmDescZhBySkillId.set(id, zhText);
+            addedCount += 1;
+          }
+        }
+      }
+      if (addedCount > 0) {
+        this.persistLlmCaches();
+        for (const callback of this.runtimeTranslationListeners) {
+          try { callback(); } catch { /* 订阅者渲染异常不影响翻译落地 */ }
+        }
+      }
+    } catch (error) {
+      console.warn('[skill:desc-translate] failed (descriptions stay original):', error);
+    }
+  }
+
   /** ensureNameTranslationsForNames 的 LLM 段：整名 20 条一批 + 拆词 token 独立请求，
    * token 间互不干扰（同 runLlmFallbackTranslations 的口径：品牌词混批会被 LLM 保留不译）；
    * 整串 miss 且拆词译文能拼出中文时拼接。落译写 llmNameZhByKey、持久化并通知订阅者。 */

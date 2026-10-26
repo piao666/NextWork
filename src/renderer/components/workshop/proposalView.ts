@@ -16,9 +16,11 @@ import {
   type SkillProposalScanState,
   type SkillProposalStatus,
 } from '../../../shared/skills/workshop';
-import { skillService } from '../../services/skill';
+import { resolveInstalledSkillDescriptionSync, skillService } from '../../services/skill';
 
 export { SKILL_PROPOSAL_STATUS_LABEL };
+
+type InstalledSkill = ReturnType<typeof skillService.getSkills>[number];
 export type { SkillProposalStatus };
 
 const MINUTE = 60_000;
@@ -216,6 +218,21 @@ export const displayProposalTitle = (title: string): string => {
 };
 
 /**
+ * 提案 → 已装技能表里的**同一条技能记录**，找不到返回 undefined。
+ * 两条键：`name` 精确等值，或 `id`/`skillKey` 尾段等值（提案的 skillKey 可能是
+ * `agentId/name` 这种复合形式，尾部才是技能名）。
+ * ⚠️ **技能名与描述的中文取值共用它**（同名同描述两条链要是各查各的，同一张卡片
+ * 上会出现「中文名 + 另一条技能的中文描述」这种错配），改口径只改这里一处。
+ */
+const findInstalledSkillForProposal = (entry: { skillName: string; skillKey?: string }): InstalledSkill | undefined => {
+  const bare = entry.skillKey ? entry.skillKey.split('/').pop() : undefined;
+  return skillService.getSkills().find(
+    s => s.name === entry.skillName
+      || (bare !== undefined && (s.id === bare || s.id === entry.skillKey || s.name === bare)),
+  );
+};
+
+/**
  * 提案技能名的中文化展示（2026-10-25 用户点名「跟技能、已安装这块的翻译逻辑一致」）。
  * 直接走技能界面那条 `resolveSkillNameParts` 链，**且 L1/L2 也对齐**：
  *   L1 nameZh —— 从**已装技能表**按名/前缀捞出该技能的 nameZh（SKILL.md frontmatter，
@@ -225,24 +242,64 @@ export const displayProposalTitle = (title: string): string => {
  *      「Dingtalk-对话」，与已安装界面不一致，被用户打回。
  *   L2 市场缓存 nameZh（getMarketplaceNameZh，走 resolveSkillNameParts 内部）。
  *   之后 dict-translate / LLM 兜底同链路。
+ * 那条「已装技能记录」的查找见 `findInstalledSkillForProposal`（与描述共用）。
  * 名单的**补译触发**在 WorkshopView（ensureNameTranslationsForNames），译名落地后靠
  * onNameTranslationsUpdated 订阅重渲染；已装技能表为空时（loadSkills 未完）L1 自然
  * miss，落到 L2 以下，行为不变。
  */
 export const displayProposalSkillName = (entry: { skillName: string; skillKey?: string }): string => {
-  // 已装表里按两条键找：name 精确等值，或 id/skillKey 尾段等值（提案的 skillKey 可能是
-  // `agentId/name` 这种复合形式，尾部才是技能名）。
-  const bare = entry.skillKey ? entry.skillKey.split('/').pop() : undefined;
-  const installed = skillService.getSkills().find(
-    s => s.name === entry.skillName
-      || (bare !== undefined && (s.id === bare || s.id === entry.skillKey || s.name === bare)),
-  );
+  const installed = findInstalledSkillForProposal(entry);
   const parts = skillService.resolveInstalledSkillNameParts({
     id: entry.skillKey || entry.skillName,
     name: entry.skillName,
     nameZh: installed?.nameZh,
   });
   return parts.zh ?? parts.en;
+};
+
+/**
+ * 提案描述的**中文展示**（2026-10-26 用户：「看板里这块里面的内容没翻译」——
+ * 提案卡片的描述一直是引擎给的英文原文，而技能名那行早就有中文）。
+ *
+ * 走**技能界面那条描述链**（`getLocalizedSkillDescription`，与技能名用同一条
+ * 「已装技能记录」查找）：
+ *   L1 descriptionZh —— 已装技能 SKILL.md frontmatter 自带的中文描述（skill-creator
+ *      产出的技能都有，见主进程 `[skills:nameZh]` 日志），**绝大多数 update 类提案走这层**；
+ *   L2 市场缓存描述 → L3 内置 kit 描述 → L4 LLM 翻译兜底（`ensureDescriptionTranslationsForEntries`
+ *      异步填空，见 WorkshopView）→ 全 miss 回英文原文。
+ *
+ * ⚠️ **描述是「按技能身份」取中文，不是「按这段英文」翻译** —— 与技能名同一取舍：
+ * 提案若改写了 description，这里显示的是该技能**当前已装版本**的中文描述（可能与提案
+ * 里的英文有新差）。要消除这点只能让引擎在提案里直接下发 descriptionZh，别在渲染侧
+ * 自作聪明去比对英文串（比对不出「这版改了没改」）。
+ * ⚠️ `resolveInstalledSkillDescriptionSync` 只是 i18n 取值 + 文案清洗，非中文界面下
+ * 它会返回英文原文，不用在这里判语言。
+ */
+export const displayProposalDescription = (
+  entry: { skillName: string; skillKey?: string; description: string },
+): string => {
+  const installed = findInstalledSkillForProposal(entry);
+  return resolveInstalledSkillDescriptionSync(
+    skillService.getLocalizedSkillDescription(
+      // 查找键优先用**已装记录的 id**（市场/LLM 层都按它缓存），没有再退回提案的 skillKey/name
+      installed?.id || entry.skillKey || entry.skillName,
+      entry.skillName,
+      entry.description,
+      installed?.descriptionZh,
+    ),
+  );
+};
+
+/** 提案描述的**补译入参**（WorkshopView 起翻译用）：查找键与 displayProposalDescription 同一口径。 */
+export const proposalDescriptionTranslationEntry = (
+  entry: { skillName: string; skillKey?: string; description: string },
+): { id: string; name: string; description: string } => {
+  const installed = findInstalledSkillForProposal(entry);
+  return {
+    id: installed?.id || entry.skillKey || entry.skillName,
+    name: entry.skillName,
+    description: entry.description,
+  };
 };
 
 /**

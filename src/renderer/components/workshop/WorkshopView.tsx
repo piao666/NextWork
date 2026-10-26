@@ -79,7 +79,7 @@ import { OpenClawEnginePhase } from '../../../shared/openclawEngine/constants';
 import AdjustProposalDialog from './AdjustProposalDialog';
 import ProposalBoard from './ProposalBoard';
 import ProposalList from './ProposalList';
-import { BOARD_CARD_COLUMN_CLASS, countEvolvedSkills, countPending, dedupeProposals } from './proposalView';
+import { BOARD_CARD_COLUMN_CLASS, countEvolvedSkills, countPending, dedupeProposals, proposalDescriptionTranslationEntry } from './proposalView';
 
 interface WorkshopViewProps {
   /**
@@ -270,8 +270,19 @@ const EVOLUTION_PERIODS = [
 
 type EvolutionPeriodKey = (typeof EVOLUTION_PERIODS)[number]['key'];
 
+/**
+ * ⚠️ 临时开关（2026-10-26）：把引擎拉回来的提案全部丢弃、强制走空态，方便单看空态那块。
+ * **现在置 false** —— 用户要验有数据时「卡片那圈紫改用外阴影」的效果（见 `index.css`
+ * 的 `.workshop-board-card`），置空就看不到卡片了。要看空态再置 true。
+ * 调试彻底收尾时**整段删掉，别留进提交**。
+ */
+const FORCE_EMPTY_PROPOSALS = false;
+const EMPTY_PROPOSALS: SkillProposalManifestEntry[] = [];
+
 const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) => {
-  const [proposals, setProposals] = useState<SkillProposalManifestEntry[]>([]);
+  // 引擎拉回来的原始列表。⚠️ 临时：下面 proposals 被 FORCE_EMPTY_PROPOSALS 挡成空数组。
+  const [proposalsRaw, setProposals] = useState<SkillProposalManifestEntry[]>([]);
+  const proposals = FORCE_EMPTY_PROPOSALS ? EMPTY_PROPOSALS : proposalsRaw;
   const [listLoading, setListLoading] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
 
@@ -460,10 +471,32 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
     }),
     [],
   );
+  // 已装技能表就绪后再算一次：技能名与描述的中文**头一层都从这张表取**（nameZh /
+  // descriptionZh，见 proposalView 那两条 display 函数），表没加载完时两处都会退成英文。
+  // loadSkills 内部有 promise 去重，这里重复调用不产生多余请求；译名/描述落地另有
+  // onNameTranslationsUpdated 订阅 bump，两条路互不替代。
+  // ⚠️ 必须声明在下面那个补译 effect **之前**：它的值要被写进那个 effect 的 deps。
+  const [installedSkillsTick, bumpInstalledSkillsTick] = useState(0);
+  useEffect(() => {
+    let cancelled = false;
+    void skillService.loadSkills().then(() => {
+      if (!cancelled) bumpInstalledSkillsTick((t) => t + 1);
+    });
+    return () => { cancelled = true; };
+  }, []);
+
   useEffect(() => {
     const names = proposals.map((p) => p.skillName);
     if (names.length > 0) void skillService.ensureNameTranslationsForNames(names);
-  }, [proposals, loginReady]);
+    // 描述同批补译（2026-10-26 用户：「这块里面的内容没翻译」——看板卡片的描述一直是
+    // 引擎给的英文）。与技能名同一条链，只是落地缓存不同（llmDescZhBySkillId）：
+    // 入参 id 按**已装技能记录**建键，与渲染侧 displayProposalDescription 同一口径
+    // （proposalDescriptionTranslationEntry 里抽好了，别在两边各写一套键）。
+    const descriptions = proposals
+      .filter((p) => p.description)
+      .map((p) => proposalDescriptionTranslationEntry(p));
+    if (descriptions.length > 0) void skillService.ensureDescriptionTranslationsForEntries(descriptions);
+  }, [proposals, loginReady, installedSkillsTick]);
 
   // 译名落地（dict 或 LLM 异步批次返回）后强制重渲染一次，否则界面停在英文初值上。
   const [, bumpNameTranslationTick] = useState(0);
@@ -835,12 +868,17 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
             · 这两条并成一支**不是为了省代码**，是因为理由相同：看板是自成一体的分栏工作区，
               外层那些「整屏铺开」的装饰都该让位。
             · ⚠️ **顶栏（标题 / 分段控件 / 开关）跟着一起贴到窗口左右边缘** —— 他知道，
-              看板那屏的左边线本来就由左栏的 `px-5` 定，顶栏不再跟内容对齐。 */}
+              看板那屏的左边线本来就由左栏的 `px-5` 定，顶栏不再跟内容对齐。
+          ⚠️ **2026-10-26 本层的氛围光删掉后没有恢复**（当天先删，随后按设计稿重做的只有**内容区那一层**）。
+            删的是 `bg-[radial-gradient(40%_43%_at_calc(50%_-_60px)_calc(53%_+_60px),color-mix(in_srgb,var(--lobster-primary)_30%,transparent)_0%,#ffffff00_100%)]`
+            （主色 30% 那段），`px-6` 保留 ⇒ 这支条件现在只剩「看板不给 padding」一件事。
+            · **依据**：用户后来在 Figma 里选中设计稿的那一层，标注里这块背景只有**一个盒子的一处**
+              `radial-gradient(...) + #FFFFFF`（见内容区那层的注释）。设计里**没有**根容器这一层
+              ⇒ 它是多余的，别再"顺手加回来"。
+            · 上面「两段要一起去掉」说的是 2026-10-23「切到看板时才关」那一轮，跟这次不是一回事。 */}
       <div
         className={`flex h-full min-h-0 flex-col overflow-hidden ${
-          activeTab === 'board'
-            ? ''
-            : 'px-6 bg-[radial-gradient(40%_43%_at_calc(50%_-_60px)_calc(53%_+_60px),color-mix(in_srgb,var(--lobster-primary)_30%,transparent)_0%,#ffffff00_100%)]'
+          activeTab === 'board' ? '' : 'px-6'
         }`}
       >
         {/* 顶栏：左标题 / 中分段切换 / 右状态与开关。左右都用 flex-1 才能让 tab 落在正中。 */}
@@ -1148,12 +1186,41 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
             · **别把根容器那段挪到这儿**（圆心 `50% 53%` vs `50% 100%`、alpha 30% vs 8% 都不同），
               也**别再加第三段** —— 设计里就这两段。
             ⚠️ **`看板` tab 下本层渐变也不挂**（跟根容器那层一起去掉，见那边的注释）：
-              看板要干净白底。两段是**联动**的 —— 只关一处会留下半张脸。 */}
+              看板要干净白底。两段是**联动**的 —— 只关一处会留下半张脸。
+            ⚠️ **2026-10-26 删掉原来的 `pb-5`（20px）**（用户：「这块下 padding 直接去掉」）。
+              它和缩略条自己的 `padding-bottom` 是**两层叠加**，窗口矮时缩略卡下方会空出一大块。
+              下方留白现在**只由** `index.css` 的 `.workshop-board-strip` 一处管，别在这儿再加回来。
+            ⚠️ **2026-10-26 本层氛围光当天走了三步，别只看注释里的"删了"就以为它没了**：
+              ① 先按用户要求把两处旧氛围光删掉（根容器那层 + 本层）；
+              ② 用户在 Figma 里选中本层给了标注 `radial-gradient(51% 51% at 50% 50%, #294afb1a 0%, #294afb00 100%), #FFFFFF`
+                 （该元素 972×548 / flex-grow 1 / align-self stretch / left 24 ⇒ 就是本层）⇒ 按它重建；
+              ③ 用户拿设计稿比对后说「**颜色还是浅**」，并直接给出本层**真正的两段**（= 当前值）。
+              ⚠️ **当前值 = 用户最后给的那两段，逐字照抄，别自己换算错**：
+                `radial-gradient(47% 25% at 50% 110%, #294afb33 0%, #294afb00 100%),`
+                `radial-gradient(40% 43% at 50% 53%, #294afb4d 0%, #ffffff00 100%)`
+                · `#294afb33` → `0x33` = 51 ⇒ **20%**；`#294afb4d` → `0x4d` = 77 ⇒ **30%**。
+                  主色一律走 `color-mix(in srgb, var(--lobster-primary) N%, transparent)`，
+                  **不写死 `#294afb`** —— 深色主题要跟着 token 走。
+                · 第 1 段圆心 `at 50% 110%`（在容器底边**再往下 10%**）= 贴底的扁半圆，
+                  专门给底部加深 —— 就是用户说的「**人家底部的这块阴影**」。
+                · 第 2 段圆心 `at 50% 53%`（略低于正中）= 整层的主紫。
+                · 收尾色**照抄原值、不要统一**：第 1 段 `#294afb00`、第 2 段 `#ffffff00`。
+                · 写在前面的段**在上面**（CSS 多层背景先写的盖后写的），顺序别调。
+                · ⚠️ **别再加第三段，也别把两段合并** —— 这组是用户逐段比出来的。
+              ⚠️ **`#FFFFFF` 那层底色没落**：本层下面本来就是主题的 surface 白，写了也只多一层；
+                深色主题下写死白反而会糊一块。只取渐变（②那版标注里的 `+ #FFFFFF` 同理）。
+              ⚠️ **看板 tab 不挂**（2026-10-23 用户要求：看板要干净白底）—— 这个条件保留。
+              ⚠️ **根容器那层不恢复**：本层这两段已经把「整层 + 贴底」都包了，根容器那段是多余的。
+              ⚠️ **本层一度加过「只在空态挂」的状态判断，当天回退** ——
+                那段判断是为了避让它跟卡片外阴影叠加（用户提的"通过阴影实现"），
+                但阴影方案整体被否掉了（原因见 `index.css` 那段），阴影一撤就没有可叠的东西。
+                ⇒ **本层无条件挂（非看板 tab 都挂）**，有数据没数据都在。
+                挂点判据就是 `activeTab === 'board' ? '' : ...`，**别再往里面加 `pendingProposals` 之类**。 */}
         <div
-          className={`flex min-h-0 w-full flex-1 flex-col pb-5 ${
+          className={`flex min-h-0 w-full flex-1 flex-col ${
             activeTab === 'board'
               ? ''
-              : 'bg-[radial-gradient(32%_16%_at_50%_100%,color-mix(in_srgb,var(--lobster-primary)_8%,transparent)_0%,#294afb00_100%)]'
+              : 'bg-[radial-gradient(47%_25%_at_50%_110%,color-mix(in_srgb,var(--lobster-primary)_20%,transparent)_0%,#294afb00_100%),radial-gradient(40%_43%_at_50%_53%,color-mix(in_srgb,var(--lobster-primary)_30%,transparent)_0%,#ffffff00_100%)]'
           }`}
         >
           {activeTab === 'pending' && (
@@ -1206,10 +1273,18 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
               {/* 计数行。**0 个时整行不渲染**：设计稿（26，未开启引导）里 hero 下方直接就是
                   引导版式，没有「0 个 SKILLS 等待中」这一行；只有设计稿（23，有数据）才有。
                   两层：外层走 BOARD_CARD_COLUMN_CLASS，跟下面的大卡同一列宽，左右边界才对得齐；
-                  里层再收 12px——设计稿（23）里这行文字就是从卡片边缘往里缩约 12px 摆的。 */}
+                  里层再收 12px——设计稿（23）里这行文字就是从卡片边缘往里缩约 12px 摆的。
+                  ⚠️ **2026-10-26：上间距 `mt-[30px]` 已由 `index.css` 的 `.workshop-board-count` 接管** ——
+                  **窗口高 < 800px 时**才收紧（连续收到约 9px），≥800 保持这 30px 不动。
+                  类名留在这儿、`mt-[30px]` 也留着不删：它是设计值、也是样式没加载时的兜底。 */}
               {pendingCount > 0 && (
-                <div className={`mt-[30px] shrink-0 ${BOARD_CARD_COLUMN_CLASS}`}>
-                  <div className="mb-5 flex items-center justify-between px-3 leading-6">
+                <div className={`workshop-board-count mt-[30px] shrink-0 ${BOARD_CARD_COLUMN_CLASS}`}>
+                  <div className="workshop-board-count-row mb-5 flex items-center justify-between px-3 leading-6">
+                    {/* ⚠️ 上面这个 `mb-5` **已经不参与排版了**：2026-10-26 用户要求把「计数行→内容区」
+                        的两道 margin（这里 20 + 内容区 `mt-3` 12）**合并成一档 28**，落在
+                        `index.css` 的 `.workshop-board-content` 上，这一处的 `margin-bottom` 被
+                        显式归零。类名留着当设计记录 —— **别删、别改值、别在别处补间距**，
+                        否则又变成两个来源互相打架（用户原话：「两个来回调整，费劲不准」）。 */}
                     {/* 「SKILLS 等待中」14/500/24，T2 色。设计稿导出的 font-family、
                         text-align:justify、font-variation-settings 都是 Figma 噪音，不落代码。
                         「个」在设计稿里是**独立的文本节点、字重 400**，比后面那截细一档，所以单独包一层。 */}
@@ -1237,7 +1312,20 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
             </>
           )}
 
-          <div className="mt-3 min-h-0 flex-1">
+          {/* 内容区（看板/列表都在里面）。`mt-3`(12px) 是计数行到它的距离。
+              ⚠️ **2026-10-26：上间距交给 `index.css` 的 `.workshop-board-content` 接管** ——
+              那里是**无条件**的 28px（用户把计数行的 `mb-5` 20 与这里的 `mt-3` 12 合并成一档），
+              **窗口高 < 800 时**再收到约 9px。`mt-3` 留着不删 —— 它是设计记录，
+              也是样式没加载时的兜底；改值去 index.css，别在这里写变体。
+              ⚠️ **0 条数据时额外挂 `workshop-board-content-empty` 把这 28px 归零**（2026-10-26）：
+              上面那行计数是 `pendingCount > 0` 才渲染的，空态时它不在，这道间距就成了凭空
+              往下推 —— 空态整块是 `justify-center` 的，被推下去 28px 后插画看着偏下 14px
+              （用户报「上下没居中」）。**只有有数据、计数行在的时候才需要这段距离。** */}
+          <div
+            className={`workshop-board-content mt-3 min-h-0 flex-1${
+              proposals.length === 0 ? ' workshop-board-content-empty' : ''
+            }`}
+          >
             {listError && proposals.length === 0 ? (
               <div className="flex flex-col items-center justify-center gap-3 py-16">
                 <div className="text-[13px] text-destructive">{listError}</div>
@@ -1266,6 +1354,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
                 engineStarting={engineStarting}
                   hasAnyProposal={proposals.length > 0}
                   autonomousEnabled={autonomousOn}
+                  onEnableAutonomous={handleToggleAutonomous}
                   listLoading
                   onUse={(entry) => void handleApply(entry, true)}
                   onAdjust={setAdjustTarget}
@@ -1298,6 +1387,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
                 engineStarting={engineStarting}
                 hasAnyProposal={proposals.length > 0}
                 autonomousEnabled={autonomousOn}
+                onEnableAutonomous={handleToggleAutonomous}
                 onUse={(entry) => void handleApply(entry, true)}
                 onAdjust={setAdjustTarget}
                 onSkip={(entry) => void handleSkip(entry, true)}

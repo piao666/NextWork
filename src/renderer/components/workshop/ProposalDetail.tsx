@@ -25,7 +25,7 @@ import {
   PROPOSAL_ACTION_BUTTON_CLASS,
   ProposalStatusIndicator,
 } from './ProposalChrome';
-import { displayProposalSkillName, displayProposalTitle, formatEditedAt } from './proposalView';
+import { displayProposalDescription, displayProposalSkillName, displayProposalTitle, formatEditedAt } from './proposalView';
 
 interface ProposalDetailProps {
   entry: SkillProposalManifestEntry;
@@ -128,7 +128,7 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
           **上间距 4px** ⇒ 字号 `text-[14px]`→**`text-[13px]`**（行高 22 不变）、
           `mt-3`(12px)→**`mt-1`(4px)**。**两个值都改了，别只改一个。** */}
       <p className="mt-1 shrink-0 text-[13px] font-normal leading-[22px] tracking-normal text-[#868686]">
-        {entry.description}
+        {displayProposalDescription(entry)}
       </p>
 
       {/* 元信息行：版本圆标 + 起草者 | 编辑于… | V1.0 | N 个支持文件。

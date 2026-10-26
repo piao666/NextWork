@@ -3,12 +3,24 @@
  *
  * 版式（设计稿 2026-10-23，宽屏 + 小屏两张）：
  *   顶部状态 tab（全部 / 待处理 / 已采纳 / 已拒绝 / 已隔离 / 已过时，**选中项是一颗浅灰胶囊**）
- *   ├ 左栏（`w-[280px]`）：搜索框 + 按「今天 / 更早」分组的卡片式列表
+ *   ├ 左栏（`200px`~`328px`，**随窗口宽连续变化**，公式在 index.css）：搜索框 + 按「今天 / 更早」分组的卡片式列表
  *   └ 右栏（`flex-1`）：提案详情（见 `ProposalDetail.tsx`）
  *
- * ⚠️ **小屏（≤960px）左栏整列隐藏、详情占满全宽**（设计稿小屏那张就是这个形态：
- * 状态 tab 紧下面是详情，中间没有列表）。所以窄屏下**没有选提案的入口** ——
- * 设计稿也没画返回/抽屉，这一条是已知缺口，不是遗漏；要补得先定交互（返回按钮？抽屉？）。
+ * ⚠️ **「小屏（≤960px）左栏整列隐藏」这条口径已于 2026-10-26 撤掉**（原 `max-[960px]:hidden`；
+ * 设计稿小屏那张画的就是「tab 紧下面是详情、中间没有列表」）。
+ * 撤的理由：左栏要收窄，而隐藏区间（≤960）正好把收窄断点包在里面
+ * ⇒ 不撤的话那条响应式**在真机上永远看不到**。
+ * ⇒ 现在左栏**任何窗口宽都在场**，「窄屏下没有选提案的入口」这个已知缺口**随之消失**。
+ * ⚠️ **宽度同一天走过三版**（两档断点 → 连续公式），别按前两版改回去：
+ *   ① 设计稿的 **540** 断点 —— 他真机撞到的是 **800**（「屏幕宽度到了 800，收不下去了」，
+ *      右栏的「采纳 / 修改 / 不采纳」已经挤到换行）⇒ 判据是**右栏还站不站得住**，
+ *      不是「设计稿写了多少」；
+ *   ② `w-[328px]` + `max-[800px]:w-[200px]` 两档 —— 800→801 一跳 128px，
+ *      他拖窗口时看着「一下弹出、不顺滑」；
+ *   ③ **现状**：值搬进 index.css（`.workshop-proposal-rail` / `.workshop-proposal-card`），
+ *      **≤800 恒 200 / ≥1024 恒 328 / 中间线性**，右栏 `flex-1` 自然吃剩下的
+ *      （这就是他要的「左侧一点变大、右侧再自适应」）。
+ *      上界取 1024 是为了**客户机（1024×768）上左栏仍是设计稿的 328、跟改前一致**。
  * tab 行在窄屏下横向滚动（设计稿里最后一项被裁在右边缘，没有渐隐遮罩）。
  *
  * 本组件不发请求，只呈现 + 回调；请求编排在 WorkshopView。
@@ -18,6 +30,7 @@ import React, { useMemo, useState } from 'react';
 import type { SkillProposalInspectResult, SkillProposalManifestEntry } from '../../../shared/skills/workshop';
 import ProposalDetail from './ProposalDetail';
 import {
+  displayProposalSkillName,
   displayProposalTitle,
   formatListAge,
   listStatusDotClass,
@@ -151,12 +164,17 @@ const ProposalList: React.FC<ProposalListProps> = ({
             · ⚠️ **分割线两侧的间距因此不对称、是刻意的**：
               左栏内容 → 线 = **24px**（左栏 `px-6`）；线 → 右栏正文 = **20px**（右栏 `px-5`）。
               **别为了「看着对称」把其中一个改掉**。
-            · 窄屏（≤960）左栏整列 `hidden`，右栏自己撑满，不受影响。 */}
+            · ~~窄屏（≤960）左栏整列 `hidden`，右栏自己撑满，不受影响~~ ——
+              **这条随 2026-10-26 撤掉 `max-[960px]:hidden` 一起作废**（见文件头）：
+              窄屏下左栏只是收窄，右栏始终跟它并排，`gap-6` 这条「无间隙」的结论**不受影响**
+              （两栏本来就是靠各自的 padding 隔开的）。 */}
       <div className="flex min-h-0 flex-1">
-        {/* 左：搜索 + 分组列表。窄屏整列隐藏（见文件头）。
+        {/* 左：搜索 + 分组列表。**2026-10-26 起窄屏不再隐藏、只收窄**（见文件头与下面那段）。
             ⚠️ **2026-10-23 加了右侧分割线**（用户给了 `border-width: 0 1px 0 0` +
             `#EBEBEB`）⇒ `border-r border-[#EBEBEB]`。
-            · 窄屏整列 `hidden` 时边框一起消失（它挂在这个元素上），不会留一条孤线。
+            · 这条线挂在**本元素**上（不是父级的 `gap`/伪元素）⇒ 整列隐藏时它会一起消失、
+              不会留一条孤线。**这条性质现在暂时用不上**（窄屏不再 `hidden` 了），
+              但别因此就把线挪到父级去。
             ⚠️ **2026-10-23 加了自己的内边距，且当天改过一次**：
             · 先 `py-4 px-5`（上下 16 / 左右 20，用户：「这块的 padding，16px 20px」）；
             · **随即改成 `px-6`**（用户：「这块左右padding **24px**」）—— 改它的目的是
@@ -167,7 +185,8 @@ const ProposalList: React.FC<ProposalListProps> = ({
             · ⚠️ **`py-4` 是画在滚动容器外面的**：本元素是 `flex-col`，上面是搜索框、
               下面是 `overflow-y-auto` 的列表区 ⇒ 那 16px **不随列表滚动**，
               滚动时卡片不会从这条留白里穿过去（这才是「给栏加 padding」而不是「给列表加」）。
-            ⚠️ **栏宽随之从 320 加到 `w-[328px]`** —— 这**不是他念的数，是算出来的**：
+            ⚠️ **栏宽随之从 320 加到 `w-[328px]`**（那个类现已搬进 index.css，
+            见下面那段）—— 这**不是他念的数，是算出来的**：
             卡片固定 `276` + `px-6`(24×2) + 1px 右边框 = **325**，再留 3px 余量 ⇒ **328**
             （**余量口径跟上一版 320 一致**）。
             · **「加宽栏、不动卡片」这条口径是他定的**：`px-5` 那次我给了
@@ -175,8 +194,24 @@ const ProposalList: React.FC<ProposalListProps> = ({
               这次 `px-5`→`px-6` **沿用同一口径、没再问**，卡片那 276 一直没动。
             · ⇒ **328 跟卡片 276 是配对的，别再单独动其中一个**：
               要调栏宽先按 `276 + 左右 padding×2 + 1` 算；
-              想让栏窄回去（回 280 / 320），卡片得先改成自适应宽。 */}
-        <div className="flex w-[328px] shrink-0 flex-col border-r border-[#EBEBEB] py-4 px-6 max-[960px]:hidden">
+              想让栏窄回去（回 280 / 320），卡片得先改成自适应宽。
+              ⚠️ **这套手算 2026-10-26 起作废、改去 index.css 改公式**（见下）。
+            ⚠️ **宽度当天先落成两档断点、又改成连续公式，值是搬去 index.css 的**：
+              · 第一版：`w-[328px]` + `max-[800px]:w-[200px]`（用户：「如果是小于 800 的时候，
+                左侧侧边栏，宽度 200px」；那之前断点还是设计稿的 540，他真机撞到 800 才改的）。
+              · 第二版（现状）：**没有 `w-[...]` 了**，走 `workshop-proposal-rail` ——
+                用户「800 以上慢慢展开的时候，这块一下弹出了，不是很顺滑，我想让左侧
+                一点变大，然后右侧再自适应」⇒ 两档之间那一跳是 128px，太硬，改成
+                **≤800 恒 200 / ≥1024 恒 328 / 中间线性**。
+              · **公式、配对关系、验算全在 index.css 那段注释里**（`.workshop-proposal-rail`
+                与 `.workshop-proposal-card` 两条），改值只改那儿。
+                端点 200/328、151/276 都没变，变的只是「怎么从一档走到另一档」。
+              · ⚠️ **卡片那 156→151 是被 200 逼的**：156 塞进 200 的栏里会溢出 5px
+                （滚动区把 `overflow-x` 一并算成 `auto` ⇒ 卡片右侧被裁）。
+                **栏宽 − 卡片必须 ≥ 49**（= `px-6`×2 + 1px 边框），这条约束在 CSS 里已验算。
+              · ⚠️ **`max-[960px]:hidden` 同批撤掉了**：收窄断点落在隐藏区间内，
+                不撤则那条响应式在真机上永远看不到（理由见文件头）。⇒ 窄屏改成收窄、不再隐藏。 */}
+        <div className="workshop-proposal-rail flex shrink-0 flex-col border-r border-[#EBEBEB] py-4 px-6">
           <div className="relative mb-4 shrink-0">
             {/* 图标 2026-10-23 换成项目自己的图标字体（用户点名 `icon-NW_icon_sousuo`，
                 16×16、色 `#868686`）—— 原来是 heroicons 的 `MagnifyingGlassIcon`
@@ -284,7 +319,14 @@ const ProposalList: React.FC<ProposalListProps> = ({
                           //   **它跟父栏宽度是配对的**，改动任一侧前先算一遍：
                           //   父栏 `w-[328px]` − 1px 右边框 − `px-6`(24×2) = **279**，余 3px。
                           //   （2026-10-23 栏宽就是为保住这个 276、一路从 280 加到 328 的。）
-                          className={`relative flex min-h-[88px] w-[276px] shrink-0 flex-col rounded-xl p-3 text-left transition-colors ${
+                          // ⚠️ **2026-10-26 这个宽度类已从 TSX 删掉、搬进 index.css**
+                          //   （`workshop-proposal-card`）：先落成窄屏那一档 `max-[800px]:w-[151px]`
+                          //   （父栏同批 `max-[800px]:w-[200px]`，151 = 200 − 48 − 1，他被 200 逼着从
+                          //   156 改过来的），随后因为「800 以上慢慢展开时会一下弹出」改成
+                          //   **跟父栏配对的连续公式**（`clamp(151px, …, 276px)`）。
+                          //   ⇒ **别在这儿再加 `w-[...]` 回去**：加了就是两套值打架。
+                          //   公式与验算在 index.css 那段注释里，改值去那儿。
+                          className={`workshop-proposal-card relative flex min-h-[88px] shrink-0 flex-col rounded-xl p-3 text-left transition-colors ${
                             isSelected ? 'bg-[#F3F4F6]' : 'hover:bg-[#F3F4F6]/60'
                           }`}
                         >
@@ -322,9 +364,17 @@ const ProposalList: React.FC<ProposalListProps> = ({
                           <span className="mt-1.5 block truncate text-[14px] font-medium leading-[22px] text-foreground">
                             {displayProposalTitle(item.title)}
                           </span>
-                          {/* 描述：12px / normal / 18px / `#868686`（文字/T4）。 */}
+                          {/* 副标题 = **技能名的中文**（2026-10-26 用户：「这块内容挂接的不对，
+                              应该是副标题，技能名称的翻译，结果现在是正文翻译了」——
+                              ⇒ 这行原来挂的是 `description`（正文），挂错了）。
+                              实现**复用**「待处理」那张大卡副标题那一行的 `displayProposalSkillName`
+                              （ProposalBoard 里 `h-6 shrink-0 truncate text-[15px] leading-6
+                              text-[#585858]` 那行），别再写第二套取值。
+                              字阶不变：12px / normal / 18px / `#868686`（文字/T4）——
+                              用户只说了挂接内容不对，样式没让改。
+                              描述**不在本卡渲染**（这张是窄栏的紧凑卡，两行文字就是标题 + 副标题）。 */}
                           <span className="mt-0.5 block truncate text-[12px] leading-[18px] text-[#868686]">
-                            {item.description}
+                            {displayProposalSkillName(item)}
                           </span>
                         </button>
                       );
