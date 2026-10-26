@@ -411,6 +411,7 @@ import {
   getHtmlSharePublicBaseUrl,
   getKitStoreUrl,
   getModelChannelsUrl,
+  getNextclawAdminBaseUrl,
   getServerApiBaseUrl,
   getShareApiBaseUrl,
   getSkillStoreUrl,
@@ -6512,6 +6513,10 @@ if (!gotTheLock) {
     const previousAuthTokens = key === 'auth_tokens'
       ? getStore().get<{ accessToken?: string }>('auth_tokens')
       : undefined;
+    // newapi_config 的前一版：下面那条同步要先判断内容是不是真的变了（理由见该分支注释）。
+    const previousNewapiConfig = key === 'newapi_config'
+      ? getStore().get<{ apiKey?: string; apiUrl?: string }>('newapi_config')
+      : undefined;
     getStore().set(key, value);
     if (key === 'app_config') {
       const nextAppConfig = value as AppConfigSettings | undefined;
@@ -6583,13 +6588,32 @@ if (!gotTheLock) {
       }
     } else if (key === 'newapi_config') {
       // NewAPI 配置变化时也需要同步 OpenClaw 配置
-      console.log('[Main] newapi_config changed, syncing OpenClaw config...');
-      const syncResult = await syncOpenClawConfig({
-        reason: 'newapi-config-change',
-        restartGatewayIfRunning: false,
-      });
-      if (!syncResult.success) {
-        console.error('[OpenClaw] Failed to sync config after newapi_config update:', syncResult.error);
+      //
+      // 但**内容没变就别 sync**：登录/登出流程会连续写多个 store key
+      //（auth_tokens / newapi_config / app_config），每个 key 各触发一次 config sync →
+      // 引擎侧连续多次 config reload。而引擎侧用来去重的 `restartPending` 会被新 reload 的
+      // `supersedeRequest()` 清掉（连 5 分钟计时器一起 cancel），重启计时器反复归零 ——
+      // 2026-10-26 客户现场（诊断包 c60883ef）30 秒内 6 次写入、7 次 reload，全部落在
+      //「gateway.auth 需重启」上却一次都没真的重启。详见
+      // docs/2026-10-26-网关重启被反复取消-根因与修法.md。
+      //
+      // 内容相同的一次写入对引擎没有任何新信息，跳过是纯收益。这与本 handler 里
+      // app_config 分支「impact 为 None 就不 sync」是同一个思路。
+      const nextNewapiConfig = value as { apiKey?: string; apiUrl?: string } | undefined;
+      const newapiConfigUnchanged = Boolean(previousNewapiConfig)
+        && previousNewapiConfig?.apiKey === nextNewapiConfig?.apiKey
+        && previousNewapiConfig?.apiUrl === nextNewapiConfig?.apiUrl;
+      if (newapiConfigUnchanged) {
+        console.log('[Main] newapi_config unchanged, skipping OpenClaw config sync.');
+      } else {
+        console.log('[Main] newapi_config changed, syncing OpenClaw config...');
+        const syncResult = await syncOpenClawConfig({
+          reason: 'newapi-config-change',
+          restartGatewayIfRunning: false,
+        });
+        if (!syncResult.success) {
+          console.error('[OpenClaw] Failed to sync config after newapi_config update:', syncResult.error);
+        }
       }
     } else if (key === 'auth_tokens') {
       // 登录落地的那一刻补一次 config sync。
@@ -7073,8 +7097,27 @@ if (!gotTheLock) {
   const authSessionManager = new AuthSessionManager({
     getTokens: getAuthTokens,
     saveTokens: tokens => saveAuthTokens(tokens.accessToken, tokens.refreshToken),
-    fetch: (url, options) => net.fetch(url, options),
-    getRefreshUrl: () => `${getServerApiBaseUrl()}/api/auth/refresh`,
+    fetch: (url, options) => {
+      // tenant-id 与 zs-admin 的登录/登出链路保持一致：refresh 打的是同一套网关。
+      const headers = new Headers(options?.headers);
+      headers.set('tenant-id', '1');
+      return net.fetch(url, { ...options, headers });
+    },
+    // refreshToken 是 zs-admin 签发的，刷新就必须回 zs-admin —— 绝不能复用
+    // getServerApiBaseUrl()。那个函数有两个取值，**都到不了 zs-admin**：
+    //   ① newapi_config.apiUrl（模型网关）：实测 POST /api/auth/refresh → 404
+    //   ② 回退 https://lobsterai-server.youdao.com（门户网关）：不认 zs-admin 的
+    //      token，实测 → 401 {"code":40100,"message":"登录已过期，请重新登录"}
+    //
+    // 2026-10-26 客户现场（诊断包 c60883ef）两条分支先后都撞上了，刷新**从未成功
+    // 过一次**：11:39:06 走 ① 拿 404；16:45:31 走 ② 拿 40100。后果是 token 一过期
+    // 就只能靠用户手动重登，且重登成功后 787ms，一个登出前遗留的 in-flight 请求拿到
+    // 401 又触发这里，被误判终态后把刚写入的新 token 一并清掉（详见下方
+    // TERMINAL_REFRESH_ERROR_CODES 与 authSessionManager 的 superseded 检查）。
+    //
+    // 端点实测（2026-10-26）：POST https://zs-admin.maas.com.cn/admin-api/system/auth/refresh
+    // → HTTP 200 信封体，假 token 返回 {"code":401,"msg":"账号未登录"}，路径确认存在。
+    getRefreshUrl: () => `${getNextclawAdminBaseUrl()}/admin-api/system/auth/refresh`,
     buildRefreshRequestBody: refreshToken => JSON.stringify(withKeyfromBody({ refreshToken })),
     // 凭证确认作废时唯一的自救出口：清认证态 + 通知渲染层回登录页（弹
     // coworkErrorNextWorkLoginExpired 提示）。只动认证相关的 kv 与模型元数据，
@@ -9660,7 +9703,7 @@ if (!gotTheLock) {
       const tokens = getAuthTokens();
       if (tokens) {
         await net
-          .fetch(`${getServerApiBaseUrl()}/api/auth/logout`, {
+          .fetch(`${getNextclawAdminBaseUrl()}/admin-api/system/auth/logout`, {
             method: 'POST',
             headers: {
               Authorization: `Bearer ${tokens.accessToken}`,
@@ -9886,8 +9929,9 @@ if (!gotTheLock) {
     try {
       const tokens = getAuthTokens();
       if (tokens) {
-        const serverBaseUrl = getServerApiBaseUrl();
-        const logoutUrl = `${serverBaseUrl}/api/auth/logout`;
+        // 同 refresh：token 是 zs-admin 签发的，登出也必须回 zs-admin 作废它。
+        // 走 getServerApiBaseUrl() 会打到模型网关/门户域名，服务端那次登出实际没生效。
+        const logoutUrl = `${getNextclawAdminBaseUrl()}/admin-api/system/auth/logout`;
         console.log(`[Auth] requesting logout at ${logoutUrl}`);
         await net
           .fetch(logoutUrl, {

@@ -132,6 +132,34 @@ describe('AuthSessionManager refresh', () => {
     expect(testManager.onTerminalFailure).toHaveBeenCalledOnce();
   });
 
+  // zs-admin 的刷新端点是**信封体**：业务错误包在 HTTP 200 里
+  //（{"code":401,"msg":"账号未登录"}），`response.status === 401` 那道 HTTP 判断
+  // 命不中，只能靠业务码。2026-10-26 客户现场（诊断包 c60883ef）就是漏了这条：
+  // refreshToken 作废时被判成瞬态失败，用户卡在「暂时不可用」的循环里干等，
+  // 永远等不到「去重新登录」。
+  test('treats a zs-admin envelope 401 (HTTP 200) as terminal', async () => {
+    const testManager = createTestManager({
+      fetch: vi.fn(async () => new Response(JSON.stringify({
+        code: 401,
+        msg: '账号未登录',
+        data: '账号未登录',
+      }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })),
+    });
+
+    const result = await testManager.manager.refresh('openclaw-proxy');
+
+    expect(result).toMatchObject({
+      outcome: AuthRefreshOutcome.TerminalFailure,
+      failureKind: AuthRefreshFailureKind.Rejected,
+      httpStatus: 200,
+      errorCode: 401,
+    });
+    expect(testManager.onTerminalFailure).toHaveBeenCalledOnce();
+  });
+
   test('treats enterprise membership revocation during refresh as terminal', async () => {
     const testManager = createTestManager({
       fetch: vi.fn(async () => new Response(JSON.stringify({

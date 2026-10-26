@@ -1923,6 +1923,16 @@ class AuthService {
         };
       } else {
         console.log('[AuthService] Get balance failed:', data.msg);
+        // zs-admin 把「未登录」包在 HTTP 200 里：`{"code":401,"msg":"账号未登录"}`。
+        // 这条链路直连 window.electron.api.fetch，**不走** apiClient.apiRequest 那道
+        // `response.status === 401 → forceLogout` 的闸门，所以过去 token 过期时界面
+        // 既不登出也不提示，只表现为余额一直取不到 —— 用户看到的就是「金额对不上」。
+        // 2026-10-26 客户现场：balance 每秒轮询 1~2 次、次次 code 401，连刷几小时
+        // 没有一次提示，用户完全无从判断该重新登录。
+        if (data.code === 401 || data.code === 40100 || data.code === 40101) {
+          await this.forceLogout('登录已过期，请重新登录');
+          return { success: false, message: '登录已过期，请重新登录' };
+        }
         return {
           success: false,
           message: data.msg || '获取余额失败',

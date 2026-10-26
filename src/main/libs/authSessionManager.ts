@@ -57,7 +57,14 @@ type PendingRefresh = {
 const DEFAULT_REFRESH_TIMEOUT_MS = 15_000;
 // 41602（企业成员已被移出/本地企业上下文失效）必须走终态失败：继续重试只会
 // 拿着已失效的企业上下文反复打刷新接口，客户端该做的是登出并让用户重新登录。
+//
+// 401 是 zs-admin 刷新端点的「账号未登录」业务码，**必须列在这里**：zs-admin 把
+// 业务错误包在 HTTP 200 里（`{"code":401,"msg":"账号未登录"}`），所以下面
+// `response.status === 401` 那道 HTTP 判断根本命不中。漏掉它的话，refreshToken
+// 真作废时会被判成瞬态失败，用户卡在「暂时不可用」的循环里，永远等不到去重新登录
+//（这正是 main.ts 接线处注释警告的那个坑）。
 const TERMINAL_REFRESH_ERROR_CODES = new Set([
+  401,
   40100,
   40101,
   EnterpriseApiErrorCode.NotMember,
