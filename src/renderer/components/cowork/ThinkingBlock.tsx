@@ -3,11 +3,6 @@ import React, { useEffect, useState } from 'react';
 
 import { i18nService } from '../../services/i18n';
 import type { CoworkMessage } from '../../types/cowork';
-import {
-  bucketLength,
-  getMessageLineCount,
-  reportConversationBlockAction,
-} from './conversationAnalytics';
 
 const URL_PATTERN = /https?:\/\/[^\s<>"'`]+/g;
 /** URL 尾部常见的句读符号不算链接本身，剥出来当普通文本。 */
@@ -76,18 +71,7 @@ const ThinkingBlock: React.FC<{
   const displayContent = mapDisplayText ? mapDisplayText(message.content) : message.content;
 
   const handleToggleExpanded = () => {
-    const nextExpanded = !isExpanded;
-    reportConversationBlockAction({
-      actionType: nextExpanded ? 'thinking_expand' : 'thinking_collapse',
-      blockType: 'thinking',
-      params: {
-        isStreaming: isCurrentlyStreaming,
-        thinkingLength: displayContent.length,
-        thinkingLengthBucket: bucketLength(displayContent.length),
-        thinkingLineCount: getMessageLineCount(displayContent),
-      },
-    });
-    setIsExpanded(nextExpanded);
+    setIsExpanded(!isExpanded);
   };
 
   useEffect(() => {

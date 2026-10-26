@@ -1,5 +1,4 @@
 import type { PublishingSubscriptionRecoveryMode } from '@shared/publishing/constants';
-import { type MouseEvent, useEffect, useRef } from 'react';
 
 import { i18nService } from '@/services/i18n';
 
@@ -9,64 +8,21 @@ interface PublishingSubscriptionRecoveryButtonProps {
   recoveryMode: PublishingSubscriptionRecoveryMode;
   onClick: () => void;
   compact?: boolean;
-  exposureKey?: string;
-  onExposure?: () => void;
-  onAcceptedClick?: (event: MouseEvent<HTMLButtonElement>) => void;
 }
 
 const PublishingSubscriptionRecoveryButton = ({
   recoveryMode,
   onClick,
   compact = false,
-  exposureKey,
-  onExposure,
-  onAcceptedClick,
 }: PublishingSubscriptionRecoveryButtonProps) => {
-  const buttonRef = useRef<HTMLButtonElement>(null);
-  const reportedExposureKeyRef = useRef<string>();
   const label = i18nService.t(getPublishingSubscriptionRecoveryLabelKey(recoveryMode));
-
-  useEffect(() => {
-    if (!onExposure || !exposureKey || reportedExposureKeyRef.current === exposureKey) {
-      return undefined;
-    }
-    const report = (): void => {
-      if (reportedExposureKeyRef.current === exposureKey) return;
-      reportedExposureKeyRef.current = exposureKey;
-      onExposure();
-    };
-    if (!compact || typeof IntersectionObserver === 'undefined') {
-      const frameId = window.requestAnimationFrame(report);
-      return () => window.cancelAnimationFrame(frameId);
-    }
-    const element = buttonRef.current;
-    if (!element) return undefined;
-    const observer = new IntersectionObserver(entries => {
-      if (entries.some(entry => entry.isIntersecting)) {
-        report();
-        observer.disconnect();
-      }
-    }, { threshold: 0.25 });
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, [compact, exposureKey, onExposure]);
 
   return (
     <button
-      ref={buttonRef}
       type="button"
       onClick={event => {
         event.preventDefault();
         event.stopPropagation();
-        if (
-          onExposure
-          && exposureKey
-          && reportedExposureKeyRef.current !== exposureKey
-        ) {
-          reportedExposureKeyRef.current = exposureKey;
-          onExposure();
-        }
-        onAcceptedClick?.(event);
         onClick();
       }}
       aria-label={label}

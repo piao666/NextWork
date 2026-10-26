@@ -7,11 +7,6 @@ import mediaGeneratingAnimation from '../../assets/lottie/media-generating.json'
 import { i18nService } from '../../services/i18n';
 import { selectIsStreaming } from '../../store/selectors/coworkSelectors';
 import ExecutionIcon from '../icons/ExecutionIcon';
-import {
-  bucketLength,
-  getMessageLineCount,
-  reportConversationBlockAction,
-} from './conversationAnalytics';
 import DiffView, { extractDiffFromToolInput } from './DiffView';
 import {
   formatToolInput,
@@ -19,7 +14,6 @@ import {
   getRetainedMediaPollCount,
   getToolActivityDetail,
   getToolActivityText,
-  getToolDisplayName,
   getToolResultCollapsedDisplay,
   getToolResultDisplay,
   getToolRowStatusIcon,
@@ -36,47 +30,6 @@ import {
   type ToolGroupItem,
   truncatePreview,
 } from './messageDisplayUtils';
-
-const getFriendlyToolLabel = (rawToolName: string): string => {
-  const normalized = rawToolName.toLowerCase().replace(/[\s_]+/g, '');
-  switch (normalized) {
-    case 'cron':
-      return '定时任务';
-    case 'exec':
-    case 'bash':
-    case 'shell':
-      return '命令执行';
-    case 'read':
-    case 'readfile':
-      return '读取文件';
-    case 'write':
-    case 'writefile':
-      return '写入文件';
-    case 'edit':
-    case 'editfile':
-      return '编辑文件';
-    case 'multiedit':
-      return '批量编辑';
-    case 'process':
-      return '进程管理';
-    case 'sessionsspawn':
-      return '子代理';
-    case 'nextclawimagegenerate':
-    case 'nextworkimagegenerate':
-    case 'mcpnextclawmediatoolsgenerateimage':
-    case 'mcpnextworkmediatoolsgenerateimage':
-    case 'lobsteraiimagegenerate':
-      return '图片生成';
-    case 'nextclawvideogenerate':
-    case 'nextworkvideogenerate':
-    case 'mcpnextclawmediatoolsgeneratevideo':
-    case 'mcpnextworkmediatoolsgeneratevideo':
-    case 'lobsteraivideogenerate':
-      return '视频生成';
-    default:
-      return getToolDisplayName(rawToolName);
-  }
-};
 
 const getFriendlyMediaSummary = (
   rawToolName: string,
@@ -185,7 +138,6 @@ const ToolCallGroup: React.FC<{
   const shouldExpandByDefault = isMediaStatusPoll(group);
   const isSessionStreaming = useSelector(selectIsStreaming);
   const rawToolName = typeof toolUse.metadata?.toolName === 'string' ? toolUse.metadata.toolName : 'Tool';
-  const toolName = getFriendlyToolLabel(rawToolName);
   const toolInput = toolUse.metadata?.toolInput;
   const isTodoWriteTool = isTodoWriteToolName(rawToolName);
   const todoItems = isTodoWriteTool ? parseTodoWriteItems(toolInput) : null;
@@ -239,26 +191,6 @@ const ToolCallGroup: React.FC<{
     [rawToolName, toolInput],
   );
   const isEditWithDiff = diffDataList !== null && diffDataList.length > 0;
-  const reportToolToggle = (nextExpanded: boolean) => {
-    const resultLength = toolResultDisplayRaw.length || collapsedToolResult?.text?.length || 0;
-    reportConversationBlockAction({
-      actionType: nextExpanded ? 'tool_expand' : 'tool_collapse',
-      blockType: 'tool',
-      params: {
-        toolName: rawToolName,
-        displayToolName: toolName,
-        hasResult: Boolean(toolResult),
-        hasResultText: Boolean(collapsedToolResult?.hasText || hasExpandedToolResultText),
-        isError: isToolError,
-        isStreaming: isSessionStreaming,
-        resultLengthBucket: bucketLength(resultLength),
-        resultLineCount: getMessageLineCount(toolResultDisplayRaw || collapsedToolResult?.text || ''),
-        isBashTool,
-        isTodoWriteTool,
-        isEditWithDiff,
-      },
-    });
-  };
 
   // 行内容（图标 + 文案 + 摘要）两种形态共用：常规行包在 button 里可点开详情，
   // 组内紧凑行包在 div 里、只读。
@@ -317,9 +249,7 @@ const ToolCallGroup: React.FC<{
       {/* 常规行与组内紧凑行只差 group hover 语义，点击行为一致：都能展开详情。 */}
       <button
         onClick={() => {
-          const nextExpanded = !isExpanded;
-          reportToolToggle(nextExpanded);
-          setIsExpandedState(nextExpanded);
+          setIsExpandedState(!isExpanded);
         }}
         className={`group/tool-heading w-full flex items-center gap-2 text-left text-[15px] font-[400] leading-6 text-[#868686] hover:text-foreground transition-colors relative z-10 ${compact ? '' : 'group'}`}
         aria-expanded={isExpanded}

@@ -1,4 +1,3 @@
-import { PublishingRecoveryAnalyticsSurface } from '@shared/analytics/constants';
 import {
   HtmlShareAccessMode,
   type HtmlShareAccessMode as HtmlShareAccessModeValue,
@@ -45,11 +44,6 @@ import {
 import type { RootState } from '@/store';
 import type { Artifact } from '@/types/artifact';
 
-import {
-  type ArtifactPreviewActionSource as ArtifactPreviewActionSourceValue,
-  type ArtifactPublishEntryPoint as ArtifactPublishEntryPointValue,
-  reportArtifactPreviewAction,
-} from './artifactAnalytics';
 import { buildArtifactFileShareCopyText } from './artifactFileShareCopy';
 import {
   ArtifactFileShareCopyStatus,
@@ -76,7 +70,6 @@ import {
   type ArtifactFileShareRequest,
   ArtifactFileShareRequestSource,
   buildArtifactFileShareRequest,
-  getArtifactFileShareSourceType,
   isArtifactFileShareable,
 } from './artifactFileSharePolicy';
 import {
@@ -87,31 +80,10 @@ import {
 import ArtifactSubscriptionPromptDialog from './ArtifactSubscriptionPromptDialog';
 import { formatHtmlShareFailure } from './htmlShareErrorPresentation';
 import {
-  createPublishingAnalyticsAttempt,
-  createPublishingAnalyticsDialog,
-  createPublishingAnalyticsOperationId,
-  createPublishingRecoveryAnalyticsContextFromAttempt,
-  getPublishingErrorCategory,
-  PublishingAnalyticsActionType,
-  type PublishingAnalyticsAttemptContext,
-  PublishingAnalyticsCtaId,
-  type PublishingAnalyticsDialogContext,
-  PublishingAnalyticsDialogType,
-  PublishingAnalyticsErrorCategory,
-  PublishingAnalyticsOperationType,
-  PublishingAnalyticsResult,
-  PublishingAnalyticsTarget,
-  type PublishingRecoveryAnalyticsContext,
-  reportPublishingCopyShareLink,
-  reportPublishingDialogAction,
-  reportPublishingDialogExposure,
-  reportPublishingEntryAction,
-  reportPublishingOperationResult,
-  reportPublishingRecoveryCtaAction,
-  reportPublishingRecoveryCtaExposure,
-  reportPublishingShareResult,
-  updatePublishingAnalyticsAttempt,
-} from './publishingAnalytics';
+  createPublishingRecoveryContext,
+  createRecoveryTraceId,
+  type PublishingRecoveryContext,
+} from './publishingRecoveryContext';
 import { snapshotDocumentShareContent } from './share/documentShareSnapshot';
 
 const t = (key: string) => i18nService.t(key);
@@ -149,17 +121,7 @@ interface PreparedArtifactFileShare {
 
 interface ArtifactFileShareControllerValue {
   isOverlayOpen: boolean;
-  openShare: (
-    artifact: Artifact,
-    context: ArtifactFileShareOpenContext,
-  ) => Promise<void>;
-}
-
-interface ArtifactFileShareOpenContext {
-  source: ArtifactPreviewActionSourceValue;
-  entryPoint: ArtifactPublishEntryPointValue;
-  surface?: string;
-  pageViewId?: string;
+  openShare: (artifact: Artifact) => Promise<void>;
 }
 
 interface ArtifactFileShareProviderProps {
@@ -425,8 +387,7 @@ export function ArtifactFileShareProvider({ sessionId, children }: ArtifactFileS
   const feedbackTimerRef = useRef<number | undefined>(undefined);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
-  const analyticsAttemptRef = useRef<PublishingAnalyticsAttemptContext | null>(null);
-  const analyticsDialogRef = useRef<PublishingAnalyticsDialogContext | null>(null);
+  const recoveryTraceIdRef = useRef<string | null>(null);
 
   const clearFeedbackTimer = useCallback(() => {
     if (feedbackTimerRef.current !== undefined) {
@@ -445,23 +406,13 @@ export function ArtifactFileShareProvider({ sessionId, children }: ArtifactFileS
     generationRef.current += 1;
     setDialog(null);
     setSubscriptionPrompt(null);
-    analyticsAttemptRef.current = null;
-    analyticsDialogRef.current = null;
+    recoveryTraceIdRef.current = null;
     resetFeedback();
   }, [resetFeedback, sessionId]);
 
   useEffect(() => () => clearFeedbackTimer(), [clearFeedbackTimer]);
 
   const closeDialog = useCallback(() => {
-    const analyticsDialog = analyticsDialogRef.current;
-    if (analyticsDialog) {
-      reportPublishingDialogAction(analyticsDialog, {
-        actionType: PublishingAnalyticsActionType.Close,
-        ctaId: PublishingAnalyticsCtaId.Close,
-        target: PublishingAnalyticsTarget.Dismiss,
-      });
-    }
-    analyticsDialogRef.current = null;
     generationRef.current += 1;
     setDialog(null);
     resetFeedback();
@@ -657,13 +608,6 @@ export function ArtifactFileShareProvider({ sessionId, children }: ArtifactFileS
           selectedPermission: ArtifactFileSharePermission.Code,
           message: t('artifactFileShareChecking'),
         });
-        if (analyticsAttemptRef.current) {
-          analyticsDialogRef.current = createPublishingAnalyticsDialog(
-            analyticsAttemptRef.current,
-            PublishingAnalyticsDialogType.ShareEditor,
-          );
-          reportPublishingDialogExposure(analyticsDialogRef.current);
-        }
         if (!api) {
           throw new ArtifactFileShareRequestError({
             code: HtmlShareErrorCode.FeatureUnavailable,
@@ -704,24 +648,7 @@ export function ArtifactFileShareProvider({ sessionId, children }: ArtifactFileS
 
         const prepared = await loadShare(api, resolvedRequest);
         if (generationRef.current !== runId) return;
-        if (analyticsAttemptRef.current) {
-          analyticsAttemptRef.current = updatePublishingAnalyticsAttempt(
-            analyticsAttemptRef.current,
-            {
-              operationType: prepared.share
-                ? PublishingAnalyticsOperationType.Manage
-                : PublishingAnalyticsOperationType.Create,
-              hasExistingResource: Boolean(prepared.share),
-            },
-          );
-          if (analyticsDialogRef.current) {
-            analyticsDialogRef.current = {
-              ...analyticsDialogRef.current,
-              attempt: analyticsAttemptRef.current,
-            };
-          }
-        }
-const intent = prepared.share
+        const intent = prepared.share
           ? ArtifactFileShareIntent.Manage
           : ArtifactFileShareIntent.Create;
         const selectedPermission = prepared.share
@@ -737,13 +664,7 @@ const intent = prepared.share
         });
       } catch (error) {
         if (generationRef.current !== runId) return;
-        if (analyticsAttemptRef.current) {
-          reportPublishingOperationResult(analyticsAttemptRef.current, {
-            result: PublishingAnalyticsResult.Failure,
-            errorCategory: getPublishingErrorCategory(error),
-          });
-        }
-const failure = getFailureFromError(error);
+        const failure = getFailureFromError(error);
         const diagnosticMessage = failure.error || 'Unknown HTML share error';
         logShare(
           'warn',
@@ -762,32 +683,8 @@ const failure = getFailureFromError(error);
   );
 
   const openShare = useCallback(
-    async (
-      artifact: Artifact,
-      context: ArtifactFileShareOpenContext,
-    ): Promise<void> => {
-      const sourceType = getArtifactFileShareSourceType(artifact);
-      analyticsDialogRef.current = null;
-      const analyticsAttempt = createPublishingAnalyticsAttempt({
-        feature: ArtifactSubscriptionFeature.Share,
-        resourceKind: PublishingResourceKind.File,
-        operationType: PublishingAnalyticsOperationType.Unknown,
-        source: context.source,
-        entryPoint: context.entryPoint,
-        surface: context.surface,
-        pageViewId: context.pageViewId,
-      });
-      analyticsAttemptRef.current = analyticsAttempt;
-      reportPublishingEntryAction(analyticsAttempt);
-      reportArtifactPreviewAction({
-        actionType: 'share_html_click',
-        source: context.source,
-        artifact,
-        params: {
-          entryPoint: context.entryPoint,
-          shareSourceType: sourceType ?? undefined,
-        },
-      });
+    async (artifact: Artifact): Promise<void> => {
+      recoveryTraceIdRef.current = createRecoveryTraceId();
 
       const request = isArtifactFileShareable(artifact)
         ? buildArtifactFileShareRequest(
@@ -797,10 +694,6 @@ const failure = getFailureFromError(error);
         )
         : null;
       if (!request) {
-        reportPublishingOperationResult(analyticsAttempt, {
-          result: PublishingAnalyticsResult.Failure,
-          errorCategory: PublishingAnalyticsErrorCategory.InvalidSource,
-        });
         generationRef.current += 1;
         setDialog({
           artifact,
@@ -868,16 +761,6 @@ const failure = getFailureFromError(error);
     const api = window.electron?.htmlShare;
     const accessMode = getArtifactFileShareCreateAccessMode(targetPermission);
     if (!api || !accessMode) return;
-    const operationId = createPublishingAnalyticsOperationId();
-    const operationStartedAt = Date.now();
-    if (analyticsDialogRef.current) {
-      reportPublishingDialogAction(analyticsDialogRef.current, {
-        actionType: PublishingAnalyticsActionType.Click,
-        ctaId: PublishingAnalyticsCtaId.Primary,
-        target: PublishingAnalyticsTarget.CreateShare,
-        operationId,
-      });
-    }
     const runId = generationRef.current + 1;
     generationRef.current = runId;
     let releaseMutationBarrier: (() => void) | undefined;
@@ -925,48 +808,9 @@ const failure = getFailureFromError(error);
         'debug',
         `Created ${snapshot.request.sourceType} share for artifact ${snapshot.request.artifactId}.`,
       );
-      if (analyticsAttemptRef.current) {
-        const resultOptions = {
-          result: PublishingAnalyticsResult.Success,
-          operationType: PublishingAnalyticsOperationType.Create,
-          operationId,
-          exposureId: analyticsDialogRef.current?.exposureId,
-          shareId: share.shareId,
-          accessPermission: targetPermission,
-          durationMs: Date.now() - operationStartedAt,
-        } as const;
-        reportPublishingShareResult(analyticsAttemptRef.current, resultOptions);
-        reportPublishingOperationResult(analyticsAttemptRef.current, resultOptions);
-        analyticsAttemptRef.current = updatePublishingAnalyticsAttempt(
-          analyticsAttemptRef.current,
-          {
-            operationType: PublishingAnalyticsOperationType.Manage,
-            hasExistingResource: true,
-          },
-        );
-        if (analyticsDialogRef.current) {
-          analyticsDialogRef.current = {
-            ...analyticsDialogRef.current,
-            attempt: analyticsAttemptRef.current,
-          };
-        }
-      }
     } catch (error) {
       if (generationRef.current !== runId) return;
-      if (analyticsAttemptRef.current) {
-        const resultOptions = {
-          result: PublishingAnalyticsResult.Failure,
-          operationType: PublishingAnalyticsOperationType.Create,
-          operationId,
-          exposureId: analyticsDialogRef.current?.exposureId,
-          accessPermission: targetPermission,
-          durationMs: Date.now() - operationStartedAt,
-          errorCategory: getPublishingErrorCategory(error),
-        } as const;
-        reportPublishingShareResult(analyticsAttemptRef.current, resultOptions);
-        reportPublishingOperationResult(analyticsAttemptRef.current, resultOptions);
-      }
-const failure = getFailureFromError(error);
+      const failure = getFailureFromError(error);
       const diagnosticMessage = failure.error || 'Unknown HTML share error';
       logShare(
         'warn',
@@ -1023,16 +867,6 @@ const failure = getFailureFromError(error);
 
     const api = window.electron?.htmlShare;
     if (!api) return;
-    const operationId = createPublishingAnalyticsOperationId();
-    const operationStartedAt = Date.now();
-    if (analyticsDialogRef.current) {
-      reportPublishingDialogAction(analyticsDialogRef.current, {
-        actionType: PublishingAnalyticsActionType.Click,
-        ctaId: PublishingAnalyticsCtaId.Primary,
-        target: PublishingAnalyticsTarget.UpdatePermission,
-        operationId,
-      });
-    }
     const runId = generationRef.current + 1;
     generationRef.current = runId;
     let releaseMutationBarrier: (() => void) | undefined;
@@ -1104,35 +938,8 @@ const failure = getFailureFromError(error);
             }
           : previous,
       );
-      if (analyticsAttemptRef.current) {
-        const resultOptions = {
-          result: PublishingAnalyticsResult.Success,
-          operationType: PublishingAnalyticsOperationType.UpdatePermission,
-          operationId,
-          exposureId: analyticsDialogRef.current?.exposureId,
-          shareId: nextShare.shareId,
-          accessPermission: targetPermission,
-          durationMs: Date.now() - operationStartedAt,
-        } as const;
-        reportPublishingShareResult(analyticsAttemptRef.current, resultOptions);
-        reportPublishingOperationResult(analyticsAttemptRef.current, resultOptions);
-      }
     } catch (error) {
       if (generationRef.current !== runId) return;
-      if (analyticsAttemptRef.current) {
-        const resultOptions = {
-          result: PublishingAnalyticsResult.Failure,
-          operationType: PublishingAnalyticsOperationType.UpdatePermission,
-          operationId,
-          exposureId: analyticsDialogRef.current?.exposureId,
-          shareId: snapshot.share.shareId,
-          accessPermission: targetPermission,
-          durationMs: Date.now() - operationStartedAt,
-          errorCategory: getPublishingErrorCategory(error),
-        } as const;
-        reportPublishingShareResult(analyticsAttemptRef.current, resultOptions);
-        reportPublishingOperationResult(analyticsAttemptRef.current, resultOptions);
-      }
       const refreshedShare = await refreshShare(api, snapshot.request, lastConfirmedShare);
       if (generationRef.current !== runId) return;
       const retryPlan = buildArtifactFileSharePermissionPlan(refreshedShare, targetPermission);
@@ -1178,16 +985,6 @@ const failure = getFailureFromError(error);
     }
     const api = window.electron?.htmlShare;
     if (!api) return;
-    const operationId = createPublishingAnalyticsOperationId();
-    const operationStartedAt = Date.now();
-    if (analyticsDialogRef.current) {
-      reportPublishingDialogAction(analyticsDialogRef.current, {
-        actionType: PublishingAnalyticsActionType.Click,
-        ctaId: PublishingAnalyticsCtaId.Primary,
-        target: PublishingAnalyticsTarget.UpdateContent,
-        operationId,
-      });
-    }
     const runId = generationRef.current + 1;
     generationRef.current = runId;
     let releaseMutationBarrier: (() => void) | undefined;
@@ -1229,35 +1026,8 @@ const failure = getFailureFromError(error);
           : previous,
       );
       showTimedUpdateSuccess();
-      if (analyticsAttemptRef.current) {
-        const resultOptions = {
-          result: PublishingAnalyticsResult.Success,
-          operationType: PublishingAnalyticsOperationType.UpdateContent,
-          operationId,
-          exposureId: analyticsDialogRef.current?.exposureId,
-          shareId: share.shareId,
-          accessPermission: deriveArtifactFileSharePermission(share),
-          durationMs: Date.now() - operationStartedAt,
-        } as const;
-        reportPublishingShareResult(analyticsAttemptRef.current, resultOptions);
-        reportPublishingOperationResult(analyticsAttemptRef.current, resultOptions);
-      }
     } catch (error) {
       if (generationRef.current !== runId) return;
-      if (analyticsAttemptRef.current) {
-        const resultOptions = {
-          result: PublishingAnalyticsResult.Failure,
-          operationType: PublishingAnalyticsOperationType.UpdateContent,
-          operationId,
-          exposureId: analyticsDialogRef.current?.exposureId,
-          shareId: snapshot.share.shareId,
-          accessPermission: deriveArtifactFileSharePermission(snapshot.share),
-          durationMs: Date.now() - operationStartedAt,
-          errorCategory: getPublishingErrorCategory(error),
-        } as const;
-        reportPublishingShareResult(analyticsAttemptRef.current, resultOptions);
-        reportPublishingOperationResult(analyticsAttemptRef.current, resultOptions);
-      }
       const failure = getFailureFromError(error);
       setDialog(previous =>
         previous && previous.artifact.id === snapshot.artifact.id
@@ -1282,16 +1052,6 @@ const failure = getFailureFromError(error);
     ) {
       return;
     }
-    const operationId = createPublishingAnalyticsOperationId();
-    const operationStartedAt = Date.now();
-    if (analyticsDialogRef.current) {
-      reportPublishingDialogAction(analyticsDialogRef.current, {
-        actionType: PublishingAnalyticsActionType.Click,
-        ctaId: PublishingAnalyticsCtaId.Secondary,
-        target: PublishingAnalyticsTarget.CopyLink,
-        operationId,
-      });
-    }
     const copyResult = buildArtifactFileShareCopyText({
       accessMode: share.accessMode,
       status:
@@ -1306,17 +1066,6 @@ const failure = getFailureFromError(error);
     });
     if (!copyResult.copyable) {
       showTimedCopyStatus(ArtifactFileShareCopyStatus.Failed);
-      if (analyticsAttemptRef.current) {
-        reportPublishingCopyShareLink(analyticsAttemptRef.current, {
-          operationId,
-          exposureId: analyticsDialogRef.current?.exposureId,
-          shareId: share.shareId,
-          accessPermission: deriveArtifactFileSharePermission(share),
-          durationMs: Date.now() - operationStartedAt,
-          result: PublishingAnalyticsResult.Failure,
-          errorCategory: PublishingAnalyticsErrorCategory.InvalidSource,
-        });
-      }
       return;
     }
     const runId = generationRef.current;
@@ -1325,21 +1074,6 @@ const failure = getFailureFromError(error);
     showTimedCopyStatus(
       copied ? ArtifactFileShareCopyStatus.Copied : ArtifactFileShareCopyStatus.Failed,
     );
-    if (analyticsAttemptRef.current) {
-      reportPublishingCopyShareLink(analyticsAttemptRef.current, {
-        operationId,
-        exposureId: analyticsDialogRef.current?.exposureId,
-        shareId: share.shareId,
-        accessPermission: deriveArtifactFileSharePermission(share),
-        durationMs: Date.now() - operationStartedAt,
-        result: copied
-          ? PublishingAnalyticsResult.Success
-          : PublishingAnalyticsResult.Failure,
-        ...(!copied
-          ? { errorCategory: PublishingAnalyticsErrorCategory.Unknown }
-          : {}),
-      });
-    }
   }, [dialog, showTimedCopyStatus]);
 
   const openLoginPage = useCallback(() => {
@@ -1348,20 +1082,19 @@ const failure = getFailureFromError(error);
   }, [closeSubscriptionPrompt]);
 
 const share = dialog?.share;
-  const recoveryAnalyticsContext = useMemo<PublishingRecoveryAnalyticsContext | null>(() => {
-    const analyticsAttempt = analyticsAttemptRef.current;
+  const recoveryContext = useMemo<PublishingRecoveryContext | null>(() => {
     if (
-      !analyticsAttempt
-      || !authState.ownerAccountKey
+      !authState.ownerAccountKey
       || !share?.shareId
       || share.subscriptionRecoveryMode !== PublishingSubscriptionRecoveryMode.Automatic
     ) {
       return null;
     }
-    return createPublishingRecoveryAnalyticsContextFromAttempt(analyticsAttempt, {
+    return createPublishingRecoveryContext({
+      attemptId: recoveryTraceIdRef.current ?? undefined,
       ownerAccountKey: authState.ownerAccountKey,
       resourceKey: share.shareId,
-      recoverySurface: PublishingRecoveryAnalyticsSurface.TaskFileShareDialog,
+      resourceKind: PublishingResourceKind.File,
       subscriptionRecoveryMode: share.subscriptionRecoveryMode,
     });
   }, [
@@ -1387,9 +1120,9 @@ const share = dialog?.share;
       resourceKind: PublishingResourceKind.File,
       resourceKey: share.shareId,
       recoveryMode,
-      traceId: recoveryAnalyticsContext?.attemptId
-        ?? analyticsAttemptRef.current?.attemptId
-        ?? createPublishingAnalyticsOperationId(),
+      traceId: recoveryContext?.attemptId
+        ?? recoveryTraceIdRef.current
+        ?? createRecoveryTraceId(),
       refresh: async () => {
         const currentDialog = dialogRef.current;
         const fallback = currentDialog?.share;
@@ -1422,26 +1155,25 @@ const share = dialog?.share;
     authState.ownerAccountKey,
     dialog?.request,
     lookupShare,
-    recoveryAnalyticsContext?.attemptId,
+    recoveryContext?.attemptId,
     share?.shareId,
     share?.subscriptionRecoveryMode,
   ]);
 
   const openRecoverySubscriptionPage = useCallback(() => {
-    if (!recoveryAnalyticsContext) return;
-    reportPublishingRecoveryCtaAction(recoveryAnalyticsContext);
+    if (!recoveryContext) return;
     armPublishingSubscriptionRecovery({
-      ownerAccountKey: recoveryAnalyticsContext.ownerAccountKey,
-      resourceKind: recoveryAnalyticsContext.resourceKind,
-      resourceKey: recoveryAnalyticsContext.resourceKey,
-      recoveryMode: recoveryAnalyticsContext.subscriptionRecoveryMode,
-      traceId: recoveryAnalyticsContext.attemptId,
+      ownerAccountKey: recoveryContext.ownerAccountKey,
+      resourceKind: recoveryContext.resourceKind,
+      resourceKey: recoveryContext.resourceKey,
+      recoveryMode: recoveryContext.subscriptionRecoveryMode,
+      traceId: recoveryContext.attemptId,
     });
     void window.electron?.shell?.openExternal(getPortalPricingUrl(
       PortalPricingKeyfrom.HtmlShare,
-      { traceId: recoveryAnalyticsContext.attemptId },
+      { traceId: recoveryContext.attemptId },
     ));
-  }, [recoveryAnalyticsContext]);
+  }, [recoveryContext]);
 
   const contextValue = useMemo<ArtifactFileShareControllerValue>(
     () => ({
@@ -1564,8 +1296,6 @@ const share = dialog?.share;
             ownerAccountKey={authState.ownerAccountKey}
             subscriptionStatus={authState.quota?.subscriptionStatus}
             recoveryMode={share?.subscriptionRecoveryMode}
-            recoveryAnalyticsContext={recoveryAnalyticsContext}
-            recoveryExposureKey={recoveryAnalyticsContext?.exposureId}
             canRetry={Boolean(dialog.request)}
             canCreate={canCreate}
             canSubmitPermission={canSubmitPermission}
@@ -1582,10 +1312,7 @@ const share = dialog?.share;
             onSubmitPermission={() => void submitPermissionChange()}
             onUpdateFile={() => void updateFile()}
             onCopy={() => void copyShare()}
-            onRecoveryExposure={recoveryAnalyticsContext
-              ? () => reportPublishingRecoveryCtaExposure(recoveryAnalyticsContext)
-              : undefined}
-            onRecoveryClick={recoveryAnalyticsContext
+            onRecoveryClick={recoveryContext
               ? openRecoverySubscriptionPage
               : undefined}
           />,
@@ -1599,7 +1326,6 @@ const share = dialog?.share;
       reason={subscriptionPrompt.reason}
       onCancel={closeSubscriptionPrompt}
       onLogin={openLoginPage}
-      analyticsAttempt={analyticsAttemptRef.current}
     />
   ) : null;
 

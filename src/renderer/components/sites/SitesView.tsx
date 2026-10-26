@@ -21,7 +21,6 @@ import { StarIcon as StarSolidIcon } from '@heroicons/react/24/solid';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
-import { PublishingRecoveryAnalyticsSurface } from '../../../shared/analytics/constants';
 import { HtmlShareAccessMode, HtmlShareStatus } from '../../../shared/htmlShare/constants';
 import {
   PublishingResourceKind,
@@ -52,22 +51,12 @@ import {
 } from '../../services/publishingSubscriptionRecovery';
 import type { RootState } from '../../store';
 import { showToast } from '../../utils/localFileActions';
-import {
-  ArtifactPreviewActionSource,
-  ArtifactPublishEntryPoint,
-} from '../artifacts/artifactAnalytics';
 import { buildArtifactFileShareCopyText } from '../artifacts/artifactFileShareCopy';
-import { ArtifactSubscriptionFeature } from '../artifacts/artifactSubscriptionGate';
-import {
-  createPublishingRecoveryAnalyticsContext,
-  reportPublishingRecoveryCtaAction,
-  reportPublishingRecoveryCtaExposure,
-} from '../artifacts/publishingAnalytics';
+import { createPublishingRecoveryContext } from '../artifacts/publishingRecoveryContext';
 import { shouldShowFreePublishingDeleteQuotaNotice } from '../artifacts/publishingDeleteNoticePolicy';
 import PublishingSubscriptionRecoveryButton from '../artifacts/PublishingSubscriptionRecoveryButton';
 import { shouldShowPublishingSubscriptionRecovery } from '../artifacts/publishingSubscriptionRecoveryPolicy';
 import { usePublishingTrialStatus } from '../artifacts/PublishingTrialStatus';
-import { usePublishingRecoveryExposureLifecycle } from '../artifacts/usePublishingRecoveryExposureLifecycle';
 import {
   MANAGEMENT_BODY_TEXT,
   MANAGEMENT_META_TEXT,
@@ -79,7 +68,6 @@ import { MessageCopyButton } from '../cowork/MessageActionButton';
 import Cog6ToothIcon from '../icons/Cog6ToothIcon';
 import EllipsisHorizontalIcon from '../icons/EllipsisHorizontalIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
-import { LibraryAnalyticsSurface } from '../library/libraryAnalytics';
 import Tooltip, { TooltipAlign, TooltipPosition } from '../ui/Tooltip';
 import SiteAnalyticsChart from './SiteAnalyticsChart';
 import SiteDefaultIcon from './SiteDefaultIcon';
@@ -108,7 +96,6 @@ interface SitesViewProps {
   updateBadge?: React.ReactNode;
   readOnly?: boolean;
   embedded?: boolean;
-  analyticsPageViewId?: string;
   initialShareId?: string;
   initialAccessExpired?: boolean;
   initialDetailTab?: DetailTab;
@@ -343,7 +330,6 @@ const SitesView: React.FC<SitesViewProps> = ({
   updateBadge,
   readOnly = false,
   embedded = false,
-  analyticsPageViewId,
   initialShareId,
   initialAccessExpired = false,
   initialDetailTab = 'analytics',
@@ -429,7 +415,7 @@ const SitesView: React.FC<SitesViewProps> = ({
     : initialAccessExpired;
   const selectedSiteRecoveryMode = selectedSite?.subscriptionRecoveryMode;
   const selectedSiteShareId = selectedSite?.shareId;
-  const recoveryAnalyticsContext = useMemo(() => {
+  const recoveryContext = useMemo(() => {
     if (
       !embedded
       || !ownerAccountKey
@@ -441,27 +427,20 @@ const SitesView: React.FC<SitesViewProps> = ({
     ) {
       return null;
     }
-    return createPublishingRecoveryAnalyticsContext({
+    return createPublishingRecoveryContext({
       ownerAccountKey,
       resourceKey: selectedSiteShareId,
-      feature: ArtifactSubscriptionFeature.Deployment,
       resourceKind: PublishingResourceKind.Site,
-      source: ArtifactPreviewActionSource.LibraryPreview,
-      entryPoint: ArtifactPublishEntryPoint.LibrarySettings,
-      surface: LibraryAnalyticsSurface.MyFiles,
-      pageViewId: analyticsPageViewId,
-      recoverySurface: PublishingRecoveryAnalyticsSurface.LibrarySiteDetail,
       subscriptionRecoveryMode: selectedSiteRecoveryMode,
     });
   }, [
-    analyticsPageViewId,
     embedded,
     ownerAccountKey,
     selectedSiteRecoveryMode,
     selectedSiteShareId,
   ]);
   const showSubscriptionRecovery = Boolean(
-    recoveryAnalyticsContext
+    recoveryContext
     && selectedSite
     && shouldShowPublishingSubscriptionRecovery({
       ownerAccountKey,
@@ -472,10 +451,6 @@ const SitesView: React.FC<SitesViewProps> = ({
         && selectedSite.shareStatus === HtmlShareStatus.Live
         && !selectedSiteAccessExpired,
     }),
-  );
-  usePublishingRecoveryExposureLifecycle(
-    recoveryAnalyticsContext,
-    showSubscriptionRecovery,
   );
 
   useEffect(() => {
@@ -788,15 +763,15 @@ const SitesView: React.FC<SitesViewProps> = ({
   applyRecoverySiteUpdateRef.current = applyUpdatedSite;
 
   useEffect(() => {
-    if (!recoveryAnalyticsContext || !selectedSiteShareId) return undefined;
+    if (!recoveryContext || !selectedSiteShareId) return undefined;
     const shareId = selectedSiteShareId;
-    const recoveryMode = recoveryAnalyticsContext.subscriptionRecoveryMode;
+    const recoveryMode = recoveryContext.subscriptionRecoveryMode;
     return registerPublishingSubscriptionRecoveryTarget({
-      ownerAccountKey: recoveryAnalyticsContext.ownerAccountKey,
+      ownerAccountKey: recoveryContext.ownerAccountKey,
       resourceKind: PublishingResourceKind.Site,
-      resourceKey: recoveryAnalyticsContext.resourceKey,
+      resourceKey: recoveryContext.resourceKey,
       recoveryMode,
-      traceId: recoveryAnalyticsContext.attemptId,
+      traceId: recoveryContext.attemptId,
       refresh: async () => {
         const result = await window.electron.sites.get(shareId);
         if (!result.success || !result.data) {
@@ -814,21 +789,20 @@ const SitesView: React.FC<SitesViewProps> = ({
         });
       },
     });
-  }, [recoveryAnalyticsContext, selectedSiteShareId]);
+  }, [recoveryContext, selectedSiteShareId]);
 
   const openSubscriptionRecoveryPricing = (): void => {
-    if (!recoveryAnalyticsContext) return;
-    reportPublishingRecoveryCtaAction(recoveryAnalyticsContext);
+    if (!recoveryContext) return;
     armPublishingSubscriptionRecovery({
-      ownerAccountKey: recoveryAnalyticsContext.ownerAccountKey,
+      ownerAccountKey: recoveryContext.ownerAccountKey,
       resourceKind: PublishingResourceKind.Site,
-      resourceKey: recoveryAnalyticsContext.resourceKey,
-      recoveryMode: recoveryAnalyticsContext.subscriptionRecoveryMode,
-      traceId: recoveryAnalyticsContext.attemptId,
+      resourceKey: recoveryContext.resourceKey,
+      recoveryMode: recoveryContext.subscriptionRecoveryMode,
+      traceId: recoveryContext.attemptId,
     });
     void window.electron.shell.openExternal(getPortalPricingUrl(
       PortalPricingKeyfrom.SiteDeployment,
-      { traceId: recoveryAnalyticsContext.attemptId },
+      { traceId: recoveryContext.attemptId },
     ));
   };
 
@@ -1371,14 +1345,10 @@ const SitesView: React.FC<SitesViewProps> = ({
                         ? 'libraryCloudAvailability_available'
                         : 'libraryCloudAvailability_unavailable')}
                     </span>
-                    {showSubscriptionRecovery && recoveryAnalyticsContext && (
+                    {showSubscriptionRecovery && recoveryContext && (
                       <PublishingSubscriptionRecoveryButton
                         compact
-                        recoveryMode={recoveryAnalyticsContext.subscriptionRecoveryMode}
-                        exposureKey={recoveryAnalyticsContext.exposureId}
-                        onExposure={() => reportPublishingRecoveryCtaExposure(
-                          recoveryAnalyticsContext,
-                        )}
+                        recoveryMode={recoveryContext.subscriptionRecoveryMode}
                         onClick={openSubscriptionRecoveryPricing}
                       />
                     )}

@@ -21,7 +21,6 @@ import { LocalizedText, MarketplaceSkill, MarketTag, Skill } from '../types/skil
 import { authService } from './auth';
 import { getGeneralTranslateUrl, getSkillDictTranslateUrl } from './endpoints';
 import { i18nService } from './i18n';
-import { LogReporterAction, reportYdAnalyzer } from './logReporter';
 const FORBIDDEN_USER_FACING_BRAND_RE = /lobster(?:[\s-]*ai)?/ig;
 
 /** 应保持大写的缩写：prettify 时不得变成 "Hr" / "Ai"。 */
@@ -340,12 +339,6 @@ export function compareVersions(a: string, b: string): number {
   return 0;
 }
 
-function getSkillAnalyticsSource(skill: Skill): string {
-  if (skill.isBuiltIn) return 'built_in';
-  if (skill.isOfficial) return 'official';
-  return 'custom';
-}
-
 type EmailConnectivityCheck = {
   code: 'imap_connection' | 'smtp_connection';
   level: 'pass' | 'fail';
@@ -460,22 +453,9 @@ class SkillService {
 
   async setSkillEnabled(skillKey: string, enabled: boolean): Promise<Skill[]> {
     try {
-      const previousSkill = this.skills.find(skill => skill.skillKey === skillKey);
       const result = await window.electron.skills.setEnabled({ id: skillKey, enabled });
       if (result.success && result.skills) {
         this.skills = result.skills;
-        const updatedSkill = this.skills.find(skill => skill.skillKey === skillKey) ?? previousSkill;
-        if (enabled && previousSkill?.enabled !== true && updatedSkill) {
-          void reportYdAnalyzer({
-            action: LogReporterAction.SkillEnabled,
-            skillId: updatedSkill.skillKey,
-            skillName: updatedSkill.name,
-            skillSource: getSkillAnalyticsSource(updatedSkill),
-            isBuiltIn: updatedSkill.isBuiltIn,
-            isOfficial: updatedSkill.isOfficial,
-            version: updatedSkill.version,
-          });
-        }
         return this.skills;
       }
       throw new Error(result.error || 'Failed to update skill');

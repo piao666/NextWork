@@ -22,12 +22,6 @@ import ConnectorIcon from '../icons/ConnectorIcon';
 import EditIcon from '../icons/EditIcon';
 import SearchIcon from '../icons/SearchIcon';
 import TrashIcon from '../icons/TrashIcon';
-import {
-  getFormAnalyticsParams,
-  getRegistryAnalyticsParams,
-  getServerAnalyticsParams,
-  reportMcpAction,
-} from './analytics';
 import McpServerFormModal from './McpServerFormModal';
 
 const TRANSPORT_BADGE_COLORS: Record<string, string> = {
@@ -467,113 +461,33 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
     return entries;
   }, [marketplaceEntries, searchQuery, activeCategory, getRegistryEntryDescription]);
 
-  useEffect(() => {
-    const query = searchQuery.trim();
-    if (!query) return undefined;
-    const resultCount = activeTab === 'marketplace'
-      ? filteredMarketplace.length
-      : activeTab === 'custom'
-        ? filteredCustom.length
-        : filteredInstalled.length;
-    const timer = window.setTimeout(() => {
-      reportMcpAction('search', {
-        source: 'mcp_manager',
-        activeTab,
-        activeCategory,
-        searchKeywordLength: query.length,
-        resultCount,
-      });
-    }, 600);
-    return () => window.clearTimeout(timer);
-  }, [
-    activeCategory,
-    activeTab,
-    filteredCustom.length,
-    filteredInstalled.length,
-    filteredMarketplace.length,
-    searchQuery,
-  ]);
-
   const handleToggleEnabled = async (serverId: string) => {
     const targetServer = servers.find(s => s.id === serverId);
     if (!targetServer) return;
-    const registryEntry = getRegistryEntryForServer(targetServer);
     const targetEnabled = !targetServer.enabled;
-    reportMcpAction('toggle_enabled', {
-      source: 'mcp_manager',
-      activeTab,
-      targetEnabled,
-      ...getServerAnalyticsParams(targetServer, registryEntry),
-    });
     try {
       const updatedServers = await mcpService.setServerEnabled(serverId, targetEnabled);
       dispatch(setMcpServers(updatedServers));
       setActionError('');
-      reportMcpAction('toggle_enabled_success', {
-        source: 'mcp_manager',
-        activeTab,
-        targetEnabled,
-        result: 'success',
-        ...getServerAnalyticsParams(targetServer, registryEntry),
-      });
     } catch (error) {
       setActionError(error instanceof Error ? error.message : i18nService.t('mcpUpdateFailed'));
-      reportMcpAction('toggle_enabled_failed', {
-        source: 'mcp_manager',
-        activeTab,
-        targetEnabled,
-        result: 'failed',
-        errorCode: 'toggle_failed',
-        ...getServerAnalyticsParams(targetServer, registryEntry),
-      });
     }
   };
 
   const handleRetryLaunchResolution = async (serverId: string) => {
-    const targetServer = servers.find(s => s.id === serverId);
-    const registryEntry = targetServer ? getRegistryEntryForServer(targetServer) : undefined;
     setActionError('');
-    if (targetServer) {
-      reportMcpAction('launch_retry_submit', {
-        source: 'mcp_manager',
-        activeTab,
-        ...getServerAnalyticsParams(targetServer, registryEntry),
-      });
-    }
     const result = await mcpService.retryLaunchResolution(serverId);
     if (!result.success) {
       setActionError(result.error || i18nService.t('mcpUpdateFailed'));
-      if (targetServer) {
-        reportMcpAction('launch_retry_failed', {
-          source: 'mcp_manager',
-          activeTab,
-          result: 'failed',
-          errorCode: 'launch_retry_failed',
-          ...getServerAnalyticsParams(targetServer, registryEntry),
-        });
-      }
       return;
     }
     if (result.servers) {
       dispatch(setMcpServers(result.servers));
     }
-    if (targetServer) {
-      reportMcpAction('launch_retry_success', {
-        source: 'mcp_manager',
-        activeTab,
-        result: 'success',
-        ...getServerAnalyticsParams(targetServer, registryEntry),
-      });
-    }
   };
 
   const handleRequestDelete = (server: McpServerConfig) => {
     setActionError('');
-    reportMcpAction('delete_confirm_open', {
-      source: 'mcp_manager',
-      activeTab,
-      ...getServerAnalyticsParams(server, getRegistryEntryForServer(server)),
-    });
     setPendingDelete({ kind: 'server', id: server.id, name: server.name, server });
   };
 
@@ -584,13 +498,6 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
     registryEntry?: McpRegistryEntry,
   ) => {
     setActionError('');
-    reportMcpAction('delete_confirm_open', {
-      source: 'mcp_manager',
-      activeTab,
-      ...(registryEntry
-        ? getRegistryAnalyticsParams(registryEntry)
-        : { registryId, mcpName: name }),
-    });
     setPendingDelete({
       kind: 'registryGroup',
       id: registryId,
@@ -603,17 +510,6 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
 
   const handleCancelDelete = () => {
     if (isDeleting) return;
-    if (pendingDelete) {
-      reportMcpAction('delete_confirm_cancel', {
-        source: 'mcp_manager',
-        activeTab,
-        ...(pendingDelete.kind === 'server'
-          ? getServerAnalyticsParams(pendingDelete.server, getRegistryEntryForServer(pendingDelete.server))
-          : pendingDelete.registryEntry
-            ? getRegistryAnalyticsParams(pendingDelete.registryEntry)
-            : { registryId: pendingDelete.registryId, mcpName: pendingDelete.name }),
-      });
-    }
     setPendingDelete(null);
   };
 
@@ -686,17 +582,6 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
       }
       setActionError(result.error || i18nService.t('mcpDeleteFailed'));
       setIsDeleting(false);
-      reportMcpAction('delete_failed', {
-        source: 'mcp_manager',
-        activeTab,
-        result: 'failed',
-        errorCode: 'delete_failed',
-        ...(pendingDelete.kind === 'server'
-          ? getServerAnalyticsParams(pendingDelete.server, getRegistryEntryForServer(pendingDelete.server))
-          : pendingDelete.registryEntry
-            ? getRegistryAnalyticsParams(pendingDelete.registryEntry)
-            : { registryId: pendingDelete.registryId, mcpName: pendingDelete.name }),
-      });
       return;
     }
     if (result.servers) {
@@ -709,67 +594,24 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
     // 授权清理也已经走完（主进程是 await 完才返回的），所以不再需要卡在响应
     // 路径上等它——那正是「点了十几秒没反应」的来源。
     if (isDingtalkUninstall) refreshDingtalkAuth();
-    reportMcpAction('delete_success', {
-      source: 'mcp_manager',
-      activeTab,
-      result: 'success',
-      ...(pendingDelete.kind === 'server'
-        ? getServerAnalyticsParams(pendingDelete.server, getRegistryEntryForServer(pendingDelete.server))
-        : pendingDelete.registryEntry
-          ? getRegistryAnalyticsParams(pendingDelete.registryEntry)
-          : { registryId: pendingDelete.registryId, mcpName: pendingDelete.name }),
-    });
     setIsDeleting(false);
   };
 
   const handleToggleRegistryEnabled = async (
     registryId: string,
     registryServers: McpServerConfig[],
-    registryEntry?: McpRegistryEntry,
   ) => {
     const targetEnabled = !registryServers.some(server => server.enabled);
-    reportMcpAction('toggle_enabled', {
-      source: 'mcp_manager',
-      activeTab,
-      targetEnabled,
-      ...(registryEntry
-        ? getRegistryAnalyticsParams(registryEntry)
-        : { registryId, mcpName: registryId }),
-    });
     try {
       const updatedServers = await mcpService.setRegistryEnabled(registryId, targetEnabled);
       dispatch(setMcpServers(updatedServers));
       setActionError('');
-      reportMcpAction('toggle_enabled_success', {
-        source: 'mcp_manager',
-        activeTab,
-        targetEnabled,
-        result: 'success',
-        ...(registryEntry
-          ? getRegistryAnalyticsParams(registryEntry)
-          : { registryId, mcpName: registryId }),
-      });
     } catch (error) {
       setActionError(error instanceof Error ? error.message : i18nService.t('mcpUpdateFailed'));
-      reportMcpAction('toggle_enabled_failed', {
-        source: 'mcp_manager',
-        activeTab,
-        targetEnabled,
-        result: 'failed',
-        errorCode: 'toggle_failed',
-        ...(registryEntry
-          ? getRegistryAnalyticsParams(registryEntry)
-          : { registryId, mcpName: registryId }),
-      });
     }
   };
 
   const handleOpenEditForm = (server: McpServerConfig) => {
-    reportMcpAction('edit_open', {
-      source: 'mcp_manager',
-      activeTab,
-      ...getServerAnalyticsParams(server, getRegistryEntryForServer(server)),
-    });
     setEditingServer(server);
     setInstallingRegistry(getRegistryEntryForServer(server) ?? null);
     setIsFormOpen(true);
@@ -782,12 +624,6 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
    * 「已链接」，不需要用户再跑一趟「已安装」点第二次连接。
    */
   const handleInstallFromRegistry = (entry: McpRegistryEntry) => {
-    reportMcpAction('marketplace_install_open', {
-      source: 'mcp_manager',
-      activeTab,
-      activeCategory,
-      ...getRegistryAnalyticsParams(entry),
-    });
     if (isOAuthRegistryEntry(entry)) {
       const isDingtalk = isDingtalkRegistryEntry(entry);
       const connectFn = isDingtalk ? () => mcpService.connectDingtalk() : () => mcpService.connectQichacha();
@@ -814,14 +650,6 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
           } else {
             console.error(`[MCP] ${actionBase} failed:`, result.error ?? failedKey);
           }
-          reportMcpAction(`${actionBase}_failed`, {
-            source: 'mcp_manager',
-            activeTab,
-            activeCategory,
-            result: 'failed',
-            errorCode: `${actionBase}_${cancelled ? 'cancelled' : 'failed'}`,
-            ...getRegistryAnalyticsParams(entry),
-          });
           // 钉钉两轨（应用扫码 + dws CLI 授权）全部走不通时，光靠卡片状态
           // 用户不知道为什么连不上——弹出强提示说明两条路的结果，并给出重试/
           // 换浏览器授权入口。扫码主动取消（cancelled）除外，那是正常退出。
@@ -861,13 +689,6 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
         if (isDingtalk && patGranted === false) {
           setActionError(`钉钉已连接，但本次扫码只拿到身份权限。组织数据权限（发消息/待办/文档)未批准，后续可在卡片上点「浏览器授权」补齐后再使用。`);
         }
-        reportMcpAction(`${actionBase}_success`, {
-          source: 'mcp_manager',
-          activeTab,
-          activeCategory,
-          result: 'success',
-          ...getRegistryAnalyticsParams(entry),
-        });
       }).catch(error => {
         console.error(`[MCP] ${actionBase} error:`, error);
       }).finally(() => {
@@ -881,16 +702,6 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
   };
 
   const handleCloseForm = () => {
-    reportMcpAction('form_close', {
-      source: 'mcp_manager',
-      activeTab,
-      mode: editingServer ? 'edit' : installingRegistry ? 'marketplace_install' : 'create',
-      ...(editingServer
-        ? getServerAnalyticsParams(editingServer, getRegistryEntryForServer(editingServer))
-        : installingRegistry
-          ? getRegistryAnalyticsParams(installingRegistry)
-          : {}),
-    });
     setIsFormOpen(false);
     setEditingServer(null);
     setInstallingRegistry(null);
@@ -899,62 +710,23 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
   const handleSaveForm = async (data: McpServerFormData) => {
     setActionError('');
     if (editingServer && editingServer.id) {
-      reportMcpAction('edit_submit', {
-        source: 'mcp_manager',
-        activeTab,
-        ...getServerAnalyticsParams(editingServer, getRegistryEntryForServer(editingServer)),
-        ...getFormAnalyticsParams(data, installingRegistry),
-      });
       const result = await mcpService.updateServer(editingServer.id, data);
       if (!result.success) {
         setActionError(result.error || i18nService.t('mcpUpdateFailed'));
-        reportMcpAction('edit_failed', {
-          source: 'mcp_manager',
-          activeTab,
-          result: 'failed',
-          errorCode: 'edit_failed',
-          ...getServerAnalyticsParams(editingServer, getRegistryEntryForServer(editingServer)),
-          ...getFormAnalyticsParams(data, installingRegistry),
-        });
         return;
       }
       if (result.servers) {
         dispatch(setMcpServers(result.servers));
       }
-      reportMcpAction('edit_success', {
-        source: 'mcp_manager',
-        activeTab,
-        result: 'success',
-        ...getServerAnalyticsParams(editingServer, getRegistryEntryForServer(editingServer)),
-        ...getFormAnalyticsParams(data, installingRegistry),
-      });
     } else {
-      reportMcpAction('create_submit', {
-        source: 'mcp_manager',
-        activeTab,
-        ...getFormAnalyticsParams(data, installingRegistry),
-      });
       const result = await mcpService.createServer(data);
       if (!result.success) {
         setActionError(result.error || i18nService.t('mcpCreateFailed'));
-        reportMcpAction('create_failed', {
-          source: 'mcp_manager',
-          activeTab,
-          result: 'failed',
-          errorCode: 'create_failed',
-          ...getFormAnalyticsParams(data, installingRegistry),
-        });
         return;
       }
       if (result.servers) {
         dispatch(setMcpServers(result.servers));
       }
-      reportMcpAction('create_success', {
-        source: 'mcp_manager',
-        activeTab,
-        result: 'success',
-        ...getFormAnalyticsParams(data, installingRegistry),
-      });
     }
     handleCloseForm();
   };
@@ -963,24 +735,12 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
     list: McpServerFormData[],
   ): Promise<{ success: boolean; error?: string }> => {
     setActionError('');
-    reportMcpAction('json_import_submit', {
-      source: 'mcp_manager',
-      activeTab,
-      serverCount: list.length,
-    });
     let latestServers: McpServerConfig[] | undefined;
     for (const data of list) {
       const result = await mcpService.createServer(data);
       if (!result.success) {
         // Keep the servers created before the failure visible in the UI.
         if (latestServers) dispatch(setMcpServers(latestServers));
-        reportMcpAction('json_import_failed', {
-          source: 'mcp_manager',
-          activeTab,
-          result: 'failed',
-          errorCode: 'json_import_failed',
-          serverCount: list.length,
-        });
         return {
           success: false,
           error: `${data.name}: ${result.error || i18nService.t('mcpCreateFailed')}`,
@@ -989,21 +749,11 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
       latestServers = result.servers ?? latestServers;
     }
     if (latestServers) dispatch(setMcpServers(latestServers));
-    reportMcpAction('json_import_success', {
-      source: 'mcp_manager',
-      activeTab,
-      result: 'success',
-      serverCount: list.length,
-    });
     handleCloseForm();
     return { success: true };
   };
 
   const handleOpenCreateForm = () => {
-    reportMcpAction('custom_create_open', {
-      source: 'mcp_manager',
-      activeTab,
-    });
     setEditingServer(null);
     setInstallingRegistry(null);
     setIsFormOpen(true);
@@ -1149,17 +899,6 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
               <button
                 type="button"
                 onClick={() => {
-                  reportMcpAction('clear_search', {
-                    source: 'mcp_manager',
-                    activeTab,
-                    activeCategory,
-                    searchKeywordLength: searchQuery.trim().length,
-                    resultCount: activeTab === 'marketplace'
-                      ? filteredMarketplace.length
-                      : activeTab === 'custom'
-                        ? filteredCustom.length
-                        : filteredInstalled.length,
-                  });
                   setSearchQuery('');
                 }}
                 className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded text-secondary hover:text-primary transition-colors"
@@ -1175,11 +914,6 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
           <button
             type="button"
             onClick={() => {
-              reportMcpAction('tab_change', {
-                source: 'mcp_manager',
-                activeTab,
-                targetTab: 'installed',
-              });
               setActiveTab('installed');
             }}
             className={tabClass('installed')}
@@ -1195,11 +929,6 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
           <button
             type="button"
             onClick={() => {
-              reportMcpAction('tab_change', {
-                source: 'mcp_manager',
-                activeTab,
-                targetTab: 'marketplace',
-              });
               setActiveTab('marketplace');
             }}
             className={tabClass('marketplace')}
@@ -1215,11 +944,6 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
           <button
             type="button"
             onClick={() => {
-              reportMcpAction('tab_change', {
-                source: 'mcp_manager',
-                activeTab,
-                targetTab: 'custom',
-              });
               setActiveTab('custom');
             }}
             className={tabClass('custom')}
@@ -1242,13 +966,6 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                 key={cat.id}
                 type="button"
                 onClick={() => {
-                  reportMcpAction('category_change', {
-                    source: 'mcp_manager',
-                    activeTab,
-                    activeCategory,
-                    targetCategory: cat.id,
-                    resultCount: filteredMarketplace.length,
-                  });
                   setActiveCategory(cat.id);
                 }}
                 className={`rounded-full px-3 py-1 text-xs font-medium transition-colors ${
@@ -1322,7 +1039,6 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                             onClick={() => handleToggleRegistryEnabled(
                               item.registryId,
                               item.servers,
-                              item.registryEntry,
                             )}
                           >
                             <div

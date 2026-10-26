@@ -9,9 +9,7 @@ import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 import SkillIcon from '../icons/SkillIcon';
 import KitsManager from '../kits/KitsManager';
 import { McpManager } from '../mcp';
-import { reportMcpAction } from '../mcp/analytics';
 import { SkillsManager } from '../skills';
-import { reportSkillAction } from '../skills/analytics';
 import {
   SKILLS_CONNECTORS_SECTION_LABEL_KEYS,
   SKILLS_CONNECTORS_SECTION_ORDER,
@@ -62,12 +60,6 @@ const SkillsAndConnectorsView: React.FC<SkillsAndConnectorsViewProps> = ({
 
   const handleSectionSelect = (section: SkillsConnectorsSection) => {
     if (section === activeSection) return;
-    const report = section === SkillsConnectorsSection.Connectors ? reportMcpAction : reportSkillAction;
-    report('section_change', {
-      source: 'skills_connectors_view',
-      fromSection: activeSection,
-      targetSection: section,
-    });
     onSectionChange(section);
   };
 

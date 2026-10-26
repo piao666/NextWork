@@ -15,7 +15,6 @@ import {
 import { StarIcon as StarSolidIcon } from '@heroicons/react/24/solid';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 
-import { PublishingRecoveryAnalyticsSurface } from '../../../shared/analytics/constants';
 import {
   HtmlShareAccessMode,
   type HtmlShareAccessMode as HtmlShareAccessModeValue,
@@ -63,10 +62,6 @@ import {
 } from '../../services/publishingSubscriptionRecovery';
 import { showToast } from '../../utils/localFileActions';
 import { getPortalPricingUrl, PortalPricingKeyfrom } from '../../services/endpoints';
-import {
-  ArtifactPreviewActionSource,
-  ArtifactPublishEntryPoint,
-} from '../artifacts/artifactAnalytics';
 import { buildArtifactFileShareCopyText } from '../artifacts/artifactFileShareCopy';
 import type {
   ArtifactFileSharePermission as ArtifactFileSharePermissionValue,
@@ -79,38 +74,10 @@ import {
   deriveArtifactFileSharePermission,
   resolveArtifactFileSharePermissionConfirmation,
 } from '../artifacts/artifactFileSharePermission';
-import { ArtifactSubscriptionFeature } from '../artifacts/artifactSubscriptionGate';
-import {
-  createPublishingAnalyticsAttempt,
-  createPublishingAnalyticsDialog,
-  createPublishingAnalyticsOperationId,
-  createPublishingRecoveryAnalyticsContext,
-  getPublishingErrorCategory,
-  PublishingAnalyticsActionType,
-  type PublishingAnalyticsAttemptContext,
-  PublishingAnalyticsCtaId,
-  type PublishingAnalyticsDialogContext,
-  PublishingAnalyticsDialogType,
-  PublishingAnalyticsErrorCategory,
-  PublishingAnalyticsFinalStatus,
-  PublishingAnalyticsOperationType,
-  PublishingAnalyticsResult,
-  PublishingAnalyticsTarget,
-  reportPublishingCopyDeployLink,
-  reportPublishingCopyShareLink,
-  reportPublishingDialogAction,
-  reportPublishingDialogExposure,
-  reportPublishingEntryAction,
-  reportPublishingOperationResult,
-  reportPublishingRecoveryCtaAction,
-  reportPublishingRecoveryCtaExposure,
-  reportPublishingShareResult,
-  updatePublishingAnalyticsAttempt,
-} from '../artifacts/publishingAnalytics';
+import { createPublishingRecoveryContext } from '../artifacts/publishingRecoveryContext';
 import PublishingSubscriptionRecoveryButton from '../artifacts/PublishingSubscriptionRecoveryButton';
 import { shouldShowPublishingSubscriptionRecovery } from '../artifacts/publishingSubscriptionRecoveryPolicy';
 import { getPublishingRemainingMinutes } from '../artifacts/PublishingTrialStatus';
-import { usePublishingRecoveryExposureLifecycle } from '../artifacts/usePublishingRecoveryExposureLifecycle';
 import CardOverflowMenu, { type CardOverflowMenuItem } from '../common/CardOverflowMenu';
 import {
   MANAGEMENT_BODY_TEXT,
@@ -122,7 +89,6 @@ import FileTypeIcon from '../icons/fileTypes/FileTypeIcon';
 import { SitesView } from '../sites';
 import Tooltip, { TooltipAlign, TooltipPosition } from '../ui/Tooltip';
 import { LIBRARY_ACTION_MENU_WIDTH_PX } from './libraryActionMenuPresentation';
-import { LibraryAnalyticsSurface } from './libraryAnalytics';
 import LibraryAvailabilityDropdown from './LibraryAvailabilityDropdown';
 import LibraryCategoryDropdown from './LibraryCategoryDropdown';
 import {
@@ -176,7 +142,6 @@ const STATUS_FILTERS = [
 ] as const;
 
 interface LibraryCloudViewProps {
-  analyticsPageViewId: string;
   data: LibraryCloudListData;
   loadingFeedback: LibraryLoadingPresentation;
   hasResolvedSnapshot: boolean;
@@ -495,27 +460,27 @@ const CloudAvailabilityLabel: React.FC<{
 };
 
 const LibraryCloudRecoveryActionCell: React.FC<{
-  analyticsPageViewId: string;
   item: LibraryCloudItem;
   now: number;
   ownerAccountKey?: string | null;
   subscriptionStatus?: string | null;
   onItemUpdated: (item: LibraryCloudItem) => void;
 }> = ({
-  analyticsPageViewId,
   item,
   now,
   ownerAccountKey,
   subscriptionStatus,
   onItemUpdated,
 }) => {
-  const [armedExposureId, setArmedExposureId] = useState<string>();
+  // 列表单元格与详情视图的注册时机不同：单元格只在用户点过恢复 CTA 之后才注册恢复目标，
+  // 恢复轮拿到终态后解绑。attemptId 既是恢复会话标识，也充当这里的“已武装”标记。
+  const [armedTraceId, setArmedTraceId] = useState<string>();
   const recoveryItemRef = useRef(item);
   const recoveryOnItemUpdatedRef = useRef(onItemUpdated);
   recoveryItemRef.current = item;
   recoveryOnItemUpdatedRef.current = onItemUpdated;
   const recoveryMode = item.subscriptionRecoveryMode;
-  const recoveryAnalyticsContext = useMemo(() => {
+  const recoveryContext = useMemo(() => {
     if (
       !ownerAccountKey
       || (
@@ -525,30 +490,22 @@ const LibraryCloudRecoveryActionCell: React.FC<{
     ) {
       return null;
     }
-    return createPublishingRecoveryAnalyticsContext({
+    return createPublishingRecoveryContext({
       ownerAccountKey,
       resourceKey: item.itemId,
-      feature: item.itemKind === LibraryItemKind.SharedFile
-        ? ArtifactSubscriptionFeature.Share
-        : ArtifactSubscriptionFeature.Deployment,
       resourceKind: item.itemKind === LibraryItemKind.SharedFile
         ? PublishingResourceKind.File
         : PublishingResourceKind.Site,
-      source: ArtifactPreviewActionSource.LibraryList,
-      entryPoint: ArtifactPublishEntryPoint.SubscriptionRecoveryCta,
-      surface: LibraryAnalyticsSurface.MyFiles,
-      pageViewId: analyticsPageViewId,
-      recoverySurface: PublishingRecoveryAnalyticsSurface.LibraryCloudList,
       subscriptionRecoveryMode: recoveryMode,
     });
-  }, [analyticsPageViewId, item.itemId, item.itemKind, ownerAccountKey, recoveryMode]);
+  }, [item.itemId, item.itemKind, ownerAccountKey, recoveryMode]);
   const isAvailable = matchesLibraryCloudAvailability(
     item,
     LibraryCloudAvailabilityFilter.Available,
     now,
   );
   const showRecovery = Boolean(
-    recoveryAnalyticsContext
+    recoveryContext
     && shouldShowPublishingSubscriptionRecovery({
       ownerAccountKey,
       subscriptionStatus,
@@ -557,23 +514,17 @@ const LibraryCloudRecoveryActionCell: React.FC<{
       isAvailable,
     }),
   );
-  usePublishingRecoveryExposureLifecycle(recoveryAnalyticsContext, showRecovery);
 
   useEffect(() => {
-    if (
-      !recoveryAnalyticsContext
-      || armedExposureId !== recoveryAnalyticsContext.exposureId
-    ) {
-      return undefined;
-    }
-    const recoveryMode = recoveryAnalyticsContext.subscriptionRecoveryMode;
-    const exposureId = recoveryAnalyticsContext.exposureId;
+    if (!recoveryContext || armedTraceId !== recoveryContext.attemptId) return undefined;
+    const registeredMode = recoveryContext.subscriptionRecoveryMode;
+    const traceId = recoveryContext.attemptId;
     return registerPublishingSubscriptionRecoveryTarget({
-      ownerAccountKey: recoveryAnalyticsContext.ownerAccountKey,
-      resourceKind: recoveryAnalyticsContext.resourceKind,
-      resourceKey: recoveryAnalyticsContext.resourceKey,
-      recoveryMode,
-      traceId: recoveryAnalyticsContext.attemptId,
+      ownerAccountKey: recoveryContext.ownerAccountKey,
+      resourceKind: recoveryContext.resourceKind,
+      resourceKey: recoveryContext.resourceKey,
+      recoveryMode: registeredMode,
+      traceId: recoveryContext.attemptId,
       refresh: async () => {
         const current = recoveryItemRef.current;
         let refreshed: LibraryCloudItem;
@@ -581,7 +532,7 @@ const LibraryCloudRecoveryActionCell: React.FC<{
         if (current.itemKind === LibraryItemKind.SharedFile) {
           refreshed = await loadLatestSharedFileItem(current);
           outcome = resolvePublishingSubscriptionRecoveryRefreshOutcome({
-            expectedMode: recoveryMode,
+            expectedMode: registeredMode,
             currentMode: refreshed.subscriptionRecoveryMode,
             isRestored: refreshed.status === HtmlShareStatus.Live
               && refreshed.accessExpiresAt === null,
@@ -595,7 +546,7 @@ const LibraryCloudRecoveryActionCell: React.FC<{
           }
           refreshed = mergeSiteDetail(current, result.data);
           outcome = resolvePublishingSubscriptionRecoveryRefreshOutcome({
-            expectedMode: recoveryMode,
+            expectedMode: registeredMode,
             currentMode: refreshed.subscriptionRecoveryMode,
             isRestored: refreshed.siteStatus === SiteStatus.Online
               && refreshed.shareStatus === HtmlShareStatus.Live
@@ -605,42 +556,37 @@ const LibraryCloudRecoveryActionCell: React.FC<{
         recoveryItemRef.current = refreshed;
         recoveryOnItemUpdatedRef.current(refreshed);
         if (outcome !== PublishingSubscriptionRecoveryRefreshOutcome.Pending) {
-          setArmedExposureId(currentExposureId => (
-            currentExposureId === exposureId ? undefined : currentExposureId
-          ));
+          setArmedTraceId(current => (current === traceId ? undefined : current));
         }
         return outcome;
       },
     });
-  }, [armedExposureId, recoveryAnalyticsContext]);
+  }, [armedTraceId, recoveryContext]);
 
   const openPricing = (): void => {
-    if (!recoveryAnalyticsContext) return;
-    setArmedExposureId(recoveryAnalyticsContext.exposureId);
-    reportPublishingRecoveryCtaAction(recoveryAnalyticsContext);
+    if (!recoveryContext) return;
+    setArmedTraceId(recoveryContext.attemptId);
     armPublishingSubscriptionRecovery({
-      ownerAccountKey: recoveryAnalyticsContext.ownerAccountKey,
-      resourceKind: recoveryAnalyticsContext.resourceKind,
-      resourceKey: recoveryAnalyticsContext.resourceKey,
-      recoveryMode: recoveryAnalyticsContext.subscriptionRecoveryMode,
-      traceId: recoveryAnalyticsContext.attemptId,
+      ownerAccountKey: recoveryContext.ownerAccountKey,
+      resourceKind: recoveryContext.resourceKind,
+      resourceKey: recoveryContext.resourceKey,
+      recoveryMode: recoveryContext.subscriptionRecoveryMode,
+      traceId: recoveryContext.attemptId,
     });
     void window.electron.shell.openExternal(getPortalPricingUrl(
       item.itemKind === LibraryItemKind.SharedFile
         ? PortalPricingKeyfrom.HtmlShare
         : PortalPricingKeyfrom.SiteDeployment,
-      { traceId: recoveryAnalyticsContext.attemptId },
+      { traceId: recoveryContext.attemptId },
     ));
   };
 
   return (
     <div className="flex min-w-0 -translate-x-12 items-center justify-start overflow-visible py-1">
-      {showRecovery && recoveryAnalyticsContext && (
+      {showRecovery && recoveryContext && (
         <PublishingSubscriptionRecoveryButton
           compact
-          recoveryMode={recoveryAnalyticsContext.subscriptionRecoveryMode}
-          exposureKey={recoveryAnalyticsContext.exposureId}
-          onExposure={() => reportPublishingRecoveryCtaExposure(recoveryAnalyticsContext)}
+          recoveryMode={recoveryContext.subscriptionRecoveryMode}
           onClick={openPricing}
         />
       )}
@@ -748,7 +694,6 @@ const getLibrarySharePermissionLabel = (
 //   (typeof LibraryShareDetailView)[keyof typeof LibraryShareDetailView];
 
 const LibraryShareSettingsView: React.FC<{
-  analyticsPageViewId: string;
   initialItem: SharedFileItem;
   now: number;
   ownerAccountKey?: string | null;
@@ -760,7 +705,6 @@ const LibraryShareSettingsView: React.FC<{
   onOpenSession: (session: LibrarySessionRef) => void;
   onToggleFavorite: (item: SharedFileItem) => void;
 }> = ({
-  analyticsPageViewId,
   initialItem,
   now,
   ownerAccountKey,
@@ -788,10 +732,6 @@ const LibraryShareSettingsView: React.FC<{
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string>();
-  const publishingAnalyticsAttemptRef =
-    useRef<PublishingAnalyticsAttemptContext | null>(null);
-  const publishingAnalyticsDialogRef =
-    useRef<PublishingAnalyticsDialogContext | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -801,7 +741,6 @@ const LibraryShareSettingsView: React.FC<{
 setDeleteConfirmOpen(false);
     setDeleting(false);
     setDeleteError(undefined);
-    publishingAnalyticsAttemptRef.current = null;
     // setDetailView(LibraryShareDetailView.Settings);
     void loadLatestSharedFileItem(initialItem).then(item => {
       if (!active) return;
@@ -824,63 +763,26 @@ setDeleteConfirmOpen(false);
     };
   }, [initialItem]);
 
-  useEffect(() => {
-    const analyticsAttempt = createPublishingAnalyticsAttempt({
-      feature: ArtifactSubscriptionFeature.Share,
-      resourceKind: PublishingResourceKind.File,
-      operationType: PublishingAnalyticsOperationType.Manage,
-      source: ArtifactPreviewActionSource.LibraryPreview,
-      entryPoint: ArtifactPublishEntryPoint.LibrarySettings,
-      surface: LibraryAnalyticsSurface.MyFiles,
-      pageViewId: analyticsPageViewId,
-      hasExistingResource: true,
-    });
-    const analyticsDialog = createPublishingAnalyticsDialog(
-      analyticsAttempt,
-      PublishingAnalyticsDialogType.ShareEditor,
-    );
-    publishingAnalyticsAttemptRef.current = analyticsAttempt;
-    publishingAnalyticsDialogRef.current = analyticsDialog;
-    reportPublishingEntryAction(analyticsAttempt);
-    reportPublishingDialogExposure(analyticsDialog);
-    return () => {
-      if (publishingAnalyticsDialogRef.current === analyticsDialog) {
-        reportPublishingDialogAction(analyticsDialog, {
-          actionType: PublishingAnalyticsActionType.Close,
-          ctaId: PublishingAnalyticsCtaId.Close,
-          target: PublishingAnalyticsTarget.Dismiss,
-        });
-        publishingAnalyticsDialogRef.current = null;
-      }
-    };
-  }, [analyticsPageViewId, initialItem.shareId]);
-
   const item = state.item;
   const recoveryItemRef = useRef(item);
   const recoveryOnItemUpdatedRef = useRef(onItemUpdated);
   recoveryItemRef.current = item;
   recoveryOnItemUpdatedRef.current = onItemUpdated;
   const recoveryMode = item.subscriptionRecoveryMode;
-  const recoveryAnalyticsContext = useMemo(() => {
+  const recoveryContext = useMemo(() => {
     if (
       !ownerAccountKey
       || recoveryMode !== PublishingSubscriptionRecoveryMode.Automatic
     ) {
       return null;
     }
-    return createPublishingRecoveryAnalyticsContext({
+    return createPublishingRecoveryContext({
       ownerAccountKey,
       resourceKey: item.shareId,
-      feature: ArtifactSubscriptionFeature.Share,
       resourceKind: PublishingResourceKind.File,
-      source: ArtifactPreviewActionSource.LibraryPreview,
-      entryPoint: ArtifactPublishEntryPoint.LibrarySettings,
-      surface: LibraryAnalyticsSurface.MyFiles,
-      pageViewId: analyticsPageViewId,
-      recoverySurface: PublishingRecoveryAnalyticsSurface.LibraryFileDetail,
       subscriptionRecoveryMode: recoveryMode,
     });
-  }, [analyticsPageViewId, item.shareId, ownerAccountKey, recoveryMode]);
+  }, [item.shareId, ownerAccountKey, recoveryMode]);
   const contentUpdatedAt = readDateMillis(item.contentUpdatedAt)
     ?? (Number.isFinite(item.createdAt) ? item.createdAt : item.sortTime);
   const committedPermission = deriveArtifactFileSharePermission(item);
@@ -911,7 +813,7 @@ setDeleteConfirmOpen(false);
     && !hasPendingChanges;
   const canCopyShareInformation = canUseShare && !state.saving && copyResult.copyable;
   const showRecovery = Boolean(
-    recoveryAnalyticsContext
+    recoveryContext
     && shouldShowPublishingSubscriptionRecovery({
       ownerAccountKey,
       subscriptionStatus,
@@ -920,44 +822,42 @@ setDeleteConfirmOpen(false);
       isAvailable: canUseShare,
     }),
   );
-  usePublishingRecoveryExposureLifecycle(recoveryAnalyticsContext, showRecovery);
 
   useEffect(() => {
-    if (!recoveryAnalyticsContext) return undefined;
+    if (!recoveryContext) return undefined;
     return registerPublishingSubscriptionRecoveryTarget({
-      ownerAccountKey: recoveryAnalyticsContext.ownerAccountKey,
+      ownerAccountKey: recoveryContext.ownerAccountKey,
       resourceKind: PublishingResourceKind.File,
-      resourceKey: recoveryAnalyticsContext.resourceKey,
-      recoveryMode: recoveryAnalyticsContext.subscriptionRecoveryMode,
-      traceId: recoveryAnalyticsContext.attemptId,
+      resourceKey: recoveryContext.resourceKey,
+      recoveryMode: recoveryContext.subscriptionRecoveryMode,
+      traceId: recoveryContext.attemptId,
       refresh: async () => {
         const refreshed = await loadLatestSharedFileItem(recoveryItemRef.current);
         setState(current => ({ ...current, item: refreshed, error: undefined }));
         setSelectedPermission(deriveArtifactFileSharePermission(refreshed));
         recoveryOnItemUpdatedRef.current(refreshed);
         return resolvePublishingSubscriptionRecoveryRefreshOutcome({
-          expectedMode: recoveryAnalyticsContext.subscriptionRecoveryMode,
+          expectedMode: recoveryContext.subscriptionRecoveryMode,
           currentMode: refreshed.subscriptionRecoveryMode,
           isRestored: refreshed.status === HtmlShareStatus.Live
             && refreshed.accessExpiresAt === null,
         });
       },
     });
-  }, [recoveryAnalyticsContext]);
+  }, [recoveryContext]);
 
   const openRecoveryPricing = (): void => {
-    if (!recoveryAnalyticsContext) return;
-    reportPublishingRecoveryCtaAction(recoveryAnalyticsContext);
+    if (!recoveryContext) return;
     armPublishingSubscriptionRecovery({
-      ownerAccountKey: recoveryAnalyticsContext.ownerAccountKey,
+      ownerAccountKey: recoveryContext.ownerAccountKey,
       resourceKind: PublishingResourceKind.File,
-      resourceKey: recoveryAnalyticsContext.resourceKey,
-      recoveryMode: recoveryAnalyticsContext.subscriptionRecoveryMode,
-      traceId: recoveryAnalyticsContext.attemptId,
+      resourceKey: recoveryContext.resourceKey,
+      recoveryMode: recoveryContext.subscriptionRecoveryMode,
+      traceId: recoveryContext.attemptId,
     });
     void window.electron.shell.openExternal(getPortalPricingUrl(
       PortalPricingKeyfrom.HtmlShare,
-      { traceId: recoveryAnalyticsContext.attemptId },
+      { traceId: recoveryContext.attemptId },
     ));
   };
 
@@ -972,39 +872,12 @@ setDeleteConfirmOpen(false);
 
   const copyShareInformation = (): void => {
     if (!canCopyShareInformation || !copyResult.copyable) return;
-    const operationId = createPublishingAnalyticsOperationId();
-    const operationStartedAt = Date.now();
-    const analyticsAttempt = publishingAnalyticsAttemptRef.current;
-    const analyticsDialog = publishingAnalyticsDialogRef.current;
-    if (analyticsDialog) {
-      reportPublishingDialogAction(analyticsDialog, {
-        actionType: PublishingAnalyticsActionType.Click,
-        ctaId: PublishingAnalyticsCtaId.Secondary,
-        target: PublishingAnalyticsTarget.CopyLink,
-        operationId,
-      });
-    }
     void copyTextToClipboard(copyResult.text).then(copied => {
       if (copied) {
         setState(current => ({ ...current, error: undefined }));
         showToast(i18nService.t('copied'));
       } else {
         setState(current => ({ ...current, error: i18nService.t('copyFailed') }));
-      }
-      if (analyticsAttempt) {
-        reportPublishingCopyShareLink(analyticsAttempt, {
-          operationId,
-          exposureId: analyticsDialog?.exposureId,
-          shareId: item.shareId,
-          accessPermission: committedPermission,
-          durationMs: Date.now() - operationStartedAt,
-          result: copied
-            ? PublishingAnalyticsResult.Success
-            : PublishingAnalyticsResult.Failure,
-          ...(!copied
-            ? { errorCategory: PublishingAnalyticsErrorCategory.Unknown }
-            : {}),
-        });
       }
     });
   };
@@ -1025,59 +898,6 @@ setDeleteConfirmOpen(false);
       }));
       return;
     }
-
-    const analyticsAttempt = publishingAnalyticsAttemptRef.current
-      ? updatePublishingAnalyticsAttempt(publishingAnalyticsAttemptRef.current, {
-          operationType: PublishingAnalyticsOperationType.UpdatePermission,
-          hasExistingResource: true,
-        })
-      : createPublishingAnalyticsAttempt({
-          feature: ArtifactSubscriptionFeature.Share,
-          resourceKind: PublishingResourceKind.File,
-          operationType: PublishingAnalyticsOperationType.UpdatePermission,
-          source: ArtifactPreviewActionSource.LibraryPreview,
-          entryPoint: ArtifactPublishEntryPoint.LibrarySettings,
-          surface: LibraryAnalyticsSurface.MyFiles,
-          pageViewId: analyticsPageViewId,
-          hasExistingResource: true,
-        });
-    publishingAnalyticsAttemptRef.current = analyticsAttempt;
-    if (publishingAnalyticsDialogRef.current) {
-      publishingAnalyticsDialogRef.current = {
-        ...publishingAnalyticsDialogRef.current,
-        attempt: analyticsAttempt,
-      };
-    } else {
-      reportPublishingEntryAction(analyticsAttempt);
-    }
-    const operationId = createPublishingAnalyticsOperationId();
-    const operationStartedAt = Date.now();
-    const analyticsDialog = publishingAnalyticsDialogRef.current;
-    if (analyticsDialog) {
-      reportPublishingDialogAction(analyticsDialog, {
-        actionType: PublishingAnalyticsActionType.Click,
-        ctaId: PublishingAnalyticsCtaId.Primary,
-        target: PublishingAnalyticsTarget.UpdatePermission,
-        operationId,
-      });
-    }
-    const reportPermissionResult = (
-      result: PublishingAnalyticsResult,
-      errorCategory?: PublishingAnalyticsErrorCategory,
-    ): void => {
-      const resultOptions = {
-        result,
-        operationType: PublishingAnalyticsOperationType.UpdatePermission,
-        operationId,
-        exposureId: analyticsDialog?.exposureId,
-        shareId: item.shareId,
-        accessPermission: targetPermission,
-        durationMs: Date.now() - operationStartedAt,
-        errorCategory,
-      };
-      reportPublishingShareResult(analyticsAttempt, resultOptions);
-      reportPublishingOperationResult(analyticsAttempt, resultOptions);
-    };
 
     setState(current => ({ ...current, saving: true, error: undefined }));
     let workingItem = item;
@@ -1121,12 +941,7 @@ setDeleteConfirmOpen(false);
       setConfirmationKind(undefined);
       onItemUpdated(committedItem);
       showToast(i18nService.t('artifactFileSharePermissionUpdated'));
-      reportPermissionResult(PublishingAnalyticsResult.Success);
     } catch (error) {
-      reportPermissionResult(
-        PublishingAnalyticsResult.Failure,
-        getPublishingErrorCategory(error),
-      );
       const reconciledItem = await loadLatestSharedFileItem(workingItem);
       setState({
         item: reconciledItem,
@@ -1321,14 +1136,10 @@ setDeleteConfirmOpen(false);
                 textClassName={MANAGEMENT_META_TEXT}
                 now={now}
               />
-              {showRecovery && recoveryAnalyticsContext && (
+              {showRecovery && recoveryContext && (
                 <PublishingSubscriptionRecoveryButton
                   compact
-                  recoveryMode={recoveryAnalyticsContext.subscriptionRecoveryMode}
-                  exposureKey={recoveryAnalyticsContext.exposureId}
-                  onExposure={() => reportPublishingRecoveryCtaExposure(
-                    recoveryAnalyticsContext,
-                  )}
+                  recoveryMode={recoveryContext.subscriptionRecoveryMode}
                   onClick={openRecoveryPricing}
                 />
               )}
@@ -1624,7 +1435,6 @@ setDeleteConfirmOpen(false);
 };
 
 const LibraryCloudView: React.FC<LibraryCloudViewProps> = ({
-  analyticsPageViewId,
   data,
   loadingFeedback,
   hasResolvedSnapshot,
@@ -1683,7 +1493,6 @@ const LibraryCloudView: React.FC<LibraryCloudViewProps> = ({
   if (activeItem) {
     return (
       <LibraryShareSettingsView
-        analyticsPageViewId={analyticsPageViewId}
         initialItem={activeItem}
         now={effectiveNow}
         ownerAccountKey={ownerAccountKey}
@@ -1712,7 +1521,6 @@ const LibraryCloudView: React.FC<LibraryCloudViewProps> = ({
         onToggleSidebar={() => undefined}
         readOnly={sitesReadOnly}
         embedded
-        analyticsPageViewId={analyticsPageViewId}
         initialShareId={activeSite.shareId}
         initialAccessExpired={isLibraryCloudAccessExpired(activeSite, effectiveNow)}
         initialDetailTab="settings"
@@ -1734,62 +1542,8 @@ const LibraryCloudView: React.FC<LibraryCloudViewProps> = ({
   }
 
   const copyLink = (item: LibraryCloudItem): void => {
-    const isDeployment = item.itemKind === LibraryItemKind.DeployedSite;
-    const analyticsAttempt = createPublishingAnalyticsAttempt({
-      feature: isDeployment
-        ? ArtifactSubscriptionFeature.Deployment
-        : ArtifactSubscriptionFeature.Share,
-      resourceKind: isDeployment
-        ? PublishingResourceKind.Site
-        : PublishingResourceKind.File,
-      operationType: PublishingAnalyticsOperationType.Manage,
-      source: ArtifactPreviewActionSource.LibraryList,
-      entryPoint: ArtifactPublishEntryPoint.LibraryMenu,
-      surface: LibraryAnalyticsSurface.MyFiles,
-      pageViewId: analyticsPageViewId,
-      hasExistingResource: true,
-    });
-    const operationId = createPublishingAnalyticsOperationId();
-    const operationStartedAt = Date.now();
-    reportPublishingEntryAction(analyticsAttempt);
     void copyTextToClipboard(withShareCacheBuster(item.url, getShareContentVersion(item))).then(copied => {
       if (!copied) setInteractionError(i18nService.t('copyFailed'));
-      const result = copied
-        ? PublishingAnalyticsResult.Success
-        : PublishingAnalyticsResult.Failure;
-      const errorCategory = copied
-        ? undefined
-        : PublishingAnalyticsErrorCategory.Unknown;
-      if (item.itemKind === LibraryItemKind.SharedFile) {
-        reportPublishingCopyShareLink(analyticsAttempt, {
-          operationId,
-          shareId: item.shareId,
-          accessPermission: item.accessMode,
-          durationMs: Date.now() - operationStartedAt,
-          result,
-          errorCategory,
-        });
-        return;
-      }
-      if (!item.deploymentId) return;
-      const finalStatus = item.siteStatus === SiteStatus.Online
-        ? PublishingAnalyticsFinalStatus.Live
-        : item.siteStatus === SiteStatus.AccessStopped
-          ? PublishingAnalyticsFinalStatus.Stopped
-          : item.siteStatus === SiteStatus.Failed || item.siteStatus === SiteStatus.Blocked
-            ? PublishingAnalyticsFinalStatus.Failed
-            : PublishingAnalyticsFinalStatus.Publishing;
-      reportPublishingCopyDeployLink(analyticsAttempt, {
-        operationId,
-        siteId: item.shareId,
-        deploymentId: item.deploymentId,
-        finalStatus,
-        rawDeploymentStatus: item.deploymentStatus ?? item.siteStatus,
-        accessPermission: item.accessMode,
-        durationMs: Date.now() - operationStartedAt,
-        result,
-        errorCategory,
-      });
     });
   };
 
@@ -2048,7 +1802,6 @@ const LibraryCloudView: React.FC<LibraryCloudViewProps> = ({
               </div>
               <CloudAvailabilityLabel item={item} now={effectiveNow} centered />
 <LibraryCloudRecoveryActionCell
-                analyticsPageViewId={analyticsPageViewId}
                 item={item}
                 now={effectiveNow}
                 ownerAccountKey={ownerAccountKey}

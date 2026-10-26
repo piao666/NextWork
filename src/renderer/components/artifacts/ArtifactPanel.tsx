@@ -7,7 +7,6 @@ import {
   PlusIcon as AddIcon,
   ShareIcon,
 } from '@heroicons/react/24/outline';
-import { PublishingRecoveryAnalyticsSurface } from '@shared/analytics/constants';
 import { ArtifactBrowserPartition } from '@shared/artifactPreview/constants';
 import { AuthSubscriptionStatus } from '@shared/auth/constants';
 import {
@@ -106,12 +105,6 @@ import { openLocalPathWithToast, revealLocalPathWithToast } from '@/utils/localF
 import { ENABLE_ARTIFACT_SHARE } from '../../../shared/featureFlags';
 import CopyIcon from '../icons/CopyIcon';
 import ServiceDeploymentIcon from '../icons/ServiceDeploymentIcon';
-import {
-  ArtifactPreviewActionSource,
-  ArtifactPublishEntryPoint,
-  getArtifactBrowserUrlType,
-  reportArtifactPreviewAction,
-} from './artifactAnalytics';
 import { useOptionalArtifactFileShare } from './ArtifactFileShareController';
 import {
   type ArtifactFileShareRequest as HtmlSharePendingRequest,
@@ -133,14 +126,6 @@ import {
   resolveBrowserToolbarPublishTarget,
 } from './artifactToolbarPublishPolicy';
 import { resolveRemovedActiveBrowserAnnotationBatch } from './browserAnnotationSession';
-import {
-  type DeploymentAnalyticsOperationContext,
-  getDeploymentAnalyticsFinalStatus,
-  reportDeploymentAccepted,
-  reportDeploymentImmediateResult,
-  reportDeploymentRejected,
-  reportDeploymentTerminal,
-} from './deploymentAnalytics';
 import FileDirectoryView from './FileDirectoryView';
 import { formatHtmlShareFailure } from './htmlShareErrorPresentation';
 import {
@@ -169,30 +154,7 @@ import NodeDeploymentPersistenceOperationStatus, {
   NodeDeploymentPersistenceOperationPhase,
   type NodeDeploymentPersistenceOperationState,
 } from './NodeDeploymentPersistenceOperationStatus';
-import {
-  createPublishingAnalyticsAttempt,
-  createPublishingAnalyticsDialog,
-  createPublishingAnalyticsOperationId,
-  createPublishingRecoveryAnalyticsContextFromAttempt,
-  getPublishingErrorCategory,
-  PublishingAnalyticsActionType,
-  type PublishingAnalyticsAttemptContext,
-  PublishingAnalyticsCtaId,
-  type PublishingAnalyticsDialogContext,
-  PublishingAnalyticsDialogType,
-  PublishingAnalyticsErrorCategory,
-  PublishingAnalyticsOperationType,
-  PublishingAnalyticsResult,
-  PublishingAnalyticsTarget,
-  reportDeploymentDialogAction,
-  reportDeploymentDialogExposure,
-  reportPublishingCopyDeployLink,
-  reportPublishingEntryAction,
-  reportPublishingOperationResult,
-  reportPublishingRecoveryCtaAction,
-  reportPublishingRecoveryCtaExposure,
-  updatePublishingAnalyticsAttempt,
-} from './publishingAnalytics';
+import { createPublishingRecoveryContext } from './publishingRecoveryContext';
 import { getPublishingRecoveryFooterActions } from './publishingRecoveryFooterModel';
 import PublishingSubscriptionRecoveryButton from './PublishingSubscriptionRecoveryButton';
 import { shouldShowPublishingSubscriptionRecovery } from './publishingSubscriptionRecoveryPolicy';
@@ -207,7 +169,6 @@ import {
   type OfficePreviewZoomControlsConfig,
 } from './renderers/OfficePreviewActionsContext';
 import { OfficeZoomControls } from './renderers/OfficeZoomControls';
-import { usePublishingRecoveryExposureLifecycle } from './usePublishingRecoveryExposureLifecycle';
 
 const t = (key: string) => i18nService.t(key);
 
@@ -376,8 +337,6 @@ interface NodeDeploymentLaunchContext {
   localService: LocalWebService;
   projectDirectory?: string;
   projectCandidates?: ShareDeploymentProjectCandidate[];
-  source?: ArtifactPreviewActionSource;
-  entryPoint?: ArtifactPublishEntryPoint;
 }
 
 function isNodeDeploymentDialogForLocalService(
@@ -871,8 +830,6 @@ const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
   const [isNodeDeploymentLookupPending, setIsNodeDeploymentLookupPending] = useState(false);
   const [isNodeDeploymentBusy, setIsNodeDeploymentBusy] = useState(false);
   const [isNodeDeploymentAccessUpdating, setIsNodeDeploymentAccessUpdating] = useState(false);
-const [pendingDeploymentAnalyticsOperations, setPendingDeploymentAnalyticsOperations] =
-    useState<Record<string, DeploymentAnalyticsOperationContext>>({});
   const [isHtmlShareStatusUpdating, setIsHtmlShareStatusUpdating] = useState(false);
   const [htmlShareCopyStatus, setHtmlShareCopyStatus] =
     useState<HtmlShareCopyStatus>(HtmlShareCopyStatus.Idle);
@@ -894,13 +851,6 @@ const [pendingDeploymentAnalyticsOperations, setPendingDeploymentAnalyticsOperat
   const nodeDeploymentActionRunIdRef = useRef(0);
   const nodeDeploymentAccessRunIdRef = useRef(0);
   const nodeDeploymentPersistenceOperationRunIdRef = useRef(0);
-  const publishingAnalyticsAttemptRef =
-    useRef<PublishingAnalyticsAttemptContext | null>(null);
-  const deploymentAnalyticsDialogRef =
-    useRef<PublishingAnalyticsDialogContext | null>(null);
-  const deploymentAnalyticsDialogSignatureRef = useRef('');
-  const deploymentAnalyticsPollInFlightRef = useRef(new Set<string>());
-  const completedDeploymentAnalyticsOperationIdsRef = useRef(new Set<string>());
   const handledLocalServiceDeploymentRequestIdRef = useRef<number | null>(null);
 const localServiceDeploymentRequestRef = useRef(localServiceDeploymentRequest);
   const onLocalServiceDeploymentRequestConsumedRef =
@@ -958,23 +908,6 @@ const localServiceDeploymentRequestRef = useRef(localServiceDeploymentRequest);
     ),
     [onAddSelectedText, selectedTextEnabled],
   );
-  const reportSelectedArtifactAction = useCallback((
-    actionType: string,
-    params?: Record<string, string | number | boolean | null | undefined>,
-  ) => {
-    reportArtifactPreviewAction({
-      actionType,
-      source: ArtifactPreviewActionSource.ArtifactPanel,
-      artifact: selectedArtifact,
-      params: {
-        tabCount: artifacts.length,
-        isPanelExpanded,
-        contentView: activeTab,
-        ...params,
-      },
-    });
-  }, [activeTab, artifacts.length, isPanelExpanded, selectedArtifact]);
-
   const isResizing = useRef(false);
   const startX = useRef(0);
   const startWidth = useRef(0);
@@ -1266,22 +1199,15 @@ const localServiceDeploymentRequestRef = useRef(localServiceDeploymentRequest);
 
   const toggleFileListDrawer = useCallback(() => {
     if (showFileListDrawer && isFileListDrawerVisible) {
-      reportSelectedArtifactAction('file_list_drawer_toggle', {
-        targetOpen: false,
-      });
       closeFileListDrawer();
       return;
     }
 
-    reportSelectedArtifactAction('file_list_drawer_toggle', {
-      targetOpen: true,
-    });
     openFileListDrawer();
   }, [
     closeFileListDrawer,
     isFileListDrawerVisible,
     openFileListDrawer,
-    reportSelectedArtifactAction,
     showFileListDrawer,
   ]);
 
@@ -1404,48 +1330,12 @@ const localServiceDeploymentRequestRef = useRef(localServiceDeploymentRequest);
     setNodeDeploymentLookup(null);
     setNodeDeploymentDialog(null);
     setNodeDeploymentPersistenceOperations({});
-    setPendingDeploymentAnalyticsOperations({});
-    deploymentAnalyticsDialogRef.current = null;
-    deploymentAnalyticsDialogSignatureRef.current = '';
-    deploymentAnalyticsPollInFlightRef.current.clear();
-    completedDeploymentAnalyticsOperationIdsRef.current.clear();
     setIsNodeDeploymentDialogOpen(false);
     setIsNodeDeploymentLookupPending(false);
     setIsNodeDeploymentBusy(false);
     setIsNodeDeploymentAccessUpdating(false);
     setIsHtmlShareStatusUpdating(false);
   }, [authState.accountGeneration, authState.ownerAccountKey]);
-
-  useEffect(() => {
-    if (
-      !isNodeDeploymentDialogOpen
-      || !isNodeDeploymentEditorDialogKind(nodeDeploymentDialog?.kind)
-    ) {
-      deploymentAnalyticsDialogRef.current = null;
-      deploymentAnalyticsDialogSignatureRef.current = '';
-      return;
-    }
-    const attempt = publishingAnalyticsAttemptRef.current;
-    if (!attempt || attempt.feature !== ArtifactSubscriptionFeature.Deployment) return;
-    const dialogType = nodeDeploymentDialog?.kind === NodeDeploymentDialogKind.Status
-      ? PublishingAnalyticsDialogType.DeploymentStatus
-      : PublishingAnalyticsDialogType.DeploymentEditor;
-    const resourceIdentity = nodeDeploymentDialog?.deployment?.deploymentId
-      ?? nodeDeploymentDialog?.localService?.url
-      ?? 'new';
-    const signature = `${attempt.attemptId}:${dialogType}:${resourceIdentity}`;
-    if (deploymentAnalyticsDialogSignatureRef.current === signature) return;
-
-    const context = createPublishingAnalyticsDialog(attempt, dialogType);
-    deploymentAnalyticsDialogRef.current = context;
-    deploymentAnalyticsDialogSignatureRef.current = signature;
-    reportDeploymentDialogExposure(context);
-  }, [
-    isNodeDeploymentDialogOpen,
-    nodeDeploymentDialog?.deployment?.deploymentId,
-    nodeDeploymentDialog?.kind,
-    nodeDeploymentDialog?.localService?.url,
-  ]);
 
   useEffect(() => {
     if (
@@ -1688,15 +1578,6 @@ const localServiceDeploymentRequestRef = useRef(localServiceDeploymentRequest);
   const handleSelectArtifact = useCallback(
     (id: string) => {
       const artifact = artifacts.find(item => item.id === id);
-      reportArtifactPreviewAction({
-        actionType: 'file_list_select_artifact',
-        source: 'artifact_panel',
-        artifact,
-        params: {
-          tabCount: artifacts.length,
-          entry: 'file_list',
-        },
-      });
       if (artifact && openLocalServiceArtifact(artifact)) return;
       if (artifact?.type === ArtifactTypeValue.Html && artifact.filePath && onOpenHtmlFileInBrowser) {
         onOpenHtmlFileInBrowser(artifact);
@@ -1718,15 +1599,6 @@ const localServiceDeploymentRequestRef = useRef(localServiceDeploymentRequest);
   const handleSelectArtifactFromDrawer = useCallback(
     (id: string) => {
       const artifact = artifacts.find(item => item.id === id);
-      reportArtifactPreviewAction({
-        actionType: 'file_list_select_artifact',
-        source: 'artifact_panel',
-        artifact,
-        params: {
-          tabCount: artifacts.length,
-          entry: 'drawer',
-        },
-      });
       if (artifact && openLocalServiceArtifact(artifact)) {
         closeFileListDrawer();
         return;
@@ -1752,9 +1624,6 @@ const localServiceDeploymentRequestRef = useRef(localServiceDeploymentRequest);
   const handleSetContentView = useCallback(
     (contentView: ArtifactContentView) => {
       if (!activePreviewTab) return;
-      reportSelectedArtifactAction('content_view_change', {
-        targetContentView: contentView,
-      });
       dispatch(
         setPreviewTabContentView({
           sessionId,
@@ -1763,15 +1632,12 @@ const localServiceDeploymentRequestRef = useRef(localServiceDeploymentRequest);
         }),
       );
     },
-    [activePreviewTab, dispatch, reportSelectedArtifactAction, sessionId],
+    [activePreviewTab, dispatch, sessionId],
   );
 
   const handleShareSelectedArtifact = useCallback(() => {
     if (!artifactFileShare || !artifactToolbarPublishTarget) return;
-    void artifactFileShare.openShare(artifactToolbarPublishTarget.artifact, {
-      source: ArtifactPreviewActionSource.ArtifactPanel,
-      entryPoint: ArtifactPublishEntryPoint.ArtifactToolbar,
-    });
+    void artifactFileShare.openShare(artifactToolbarPublishTarget.artifact);
   }, [artifactFileShare, artifactToolbarPublishTarget]);
 
   const handleCopy = useCallback(async () => {
@@ -1783,7 +1649,6 @@ const localServiceDeploymentRequestRef = useRef(localServiceDeploymentRequest);
             selectedArtifact.filePath,
           );
           if (!result?.success) {
-            reportSelectedArtifactAction('copy_content', { result: 'failed' });
             window.dispatchEvent(
               new CustomEvent('app:showToast', { detail: localizeArtifactErrorText(result?.error) || t('copyFailed') }),
             );
@@ -1806,7 +1671,6 @@ const localServiceDeploymentRequestRef = useRef(localServiceDeploymentRequest);
               throw new Error('Failed to copy artifact content');
             }
           } else {
-            reportSelectedArtifactAction('copy_content', { result: 'failed' });
             window.dispatchEvent(new CustomEvent('app:showToast', { detail: localizeArtifactErrorText(result?.error) || t('copyFailed') }));
             return;
           }
@@ -1816,27 +1680,19 @@ const localServiceDeploymentRequestRef = useRef(localServiceDeploymentRequest);
           }
         }
       }
-      reportSelectedArtifactAction('copy_content', { result: 'success' });
       window.dispatchEvent(new CustomEvent('app:showToast', { detail: t('messageCopied') }));
     } catch {
-      reportSelectedArtifactAction('copy_content', { result: 'failed' });
       window.dispatchEvent(new CustomEvent('app:showToast', { detail: t('copyFailed') }));
     }
-  }, [reportSelectedArtifactAction, selectedArtifact]);
+  }, [selectedArtifact]);
 
   const handleRevealInFolder = useCallback(() => {
     if (!selectedArtifact?.filePath) return;
-    reportSelectedArtifactAction('reveal_in_folder', {
-      openTarget: 'folder',
-    });
     void revealLocalPathWithToast(selectedArtifact.filePath);
-  }, [reportSelectedArtifactAction, selectedArtifact]);
+  }, [selectedArtifact]);
 
   const handleOpenInBrowser = useCallback(() => {
     if (!selectedArtifact) return;
-    reportSelectedArtifactAction('open_in_browser', {
-      openTarget: selectedArtifact.type === ArtifactTypeValue.Html ? 'lobster_browser' : 'external_browser',
-    });
 
     if (
       selectedArtifact.type === ArtifactTypeValue.Html &&
@@ -1872,7 +1728,7 @@ const localServiceDeploymentRequestRef = useRef(localServiceDeploymentRequest);
     if (html) {
       window.electron?.shell?.openHtmlInBrowser(html);
     }
-  }, [onOpenHtmlFileInBrowser, reportSelectedArtifactAction, selectedArtifact]);
+  }, [onOpenHtmlFileInBrowser, selectedArtifact]);
 
   const closeSubscriptionPrompt = useCallback(() => {
     const feature = subscriptionPrompt?.feature;
@@ -1936,47 +1792,13 @@ const localServiceDeploymentRequestRef = useRef(localServiceDeploymentRequest);
     async (
       url?: string,
       shareCode?: string,
-      deployment?: ShareDeploymentRecord,
     ) => {
       if (!url) return;
-      const analyticsAttempt = deployment
-        && publishingAnalyticsAttemptRef.current?.feature ===
-          ArtifactSubscriptionFeature.Deployment
-        ? publishingAnalyticsAttemptRef.current
-        : null;
-      const operationId = createPublishingAnalyticsOperationId();
-      const operationStartedAt = Date.now();
-      if (deployment && deploymentAnalyticsDialogRef.current) {
-        reportDeploymentDialogAction(deploymentAnalyticsDialogRef.current, {
-          actionType: PublishingAnalyticsActionType.Click,
-          ctaId: PublishingAnalyticsCtaId.Secondary,
-          target: PublishingAnalyticsTarget.CopyLink,
-          operationId,
-        });
-      }
       const copied = await copyTextToClipboard(formatShareClipboardText(url, shareCode));
       if (copied) {
         showHtmlShareCopyStatus(HtmlShareCopyStatus.Copied);
       } else {
         showHtmlShareCopyStatus(HtmlShareCopyStatus.Failed);
-      }
-      if (analyticsAttempt && deployment?.shareId) {
-        reportPublishingCopyDeployLink(analyticsAttempt, {
-          operationId,
-          exposureId: deploymentAnalyticsDialogRef.current?.exposureId,
-          siteId: deployment.shareId,
-          deploymentId: deployment.deploymentId,
-          finalStatus: getDeploymentAnalyticsFinalStatus(deployment.status),
-          rawDeploymentStatus: deployment.status,
-          accessPermission: deployment.accessMode,
-          durationMs: Date.now() - operationStartedAt,
-          result: copied
-            ? PublishingAnalyticsResult.Success
-            : PublishingAnalyticsResult.Failure,
-          ...(!copied
-            ? { errorCategory: PublishingAnalyticsErrorCategory.Unknown }
-            : {}),
-        });
       }
     },
     [formatShareClipboardText, showHtmlShareCopyStatus],
@@ -2284,8 +2106,6 @@ const localServiceDeploymentRequestRef = useRef(localServiceDeploymentRequest);
       localService,
       projectDirectory: contextProjectDirectory,
       projectCandidates = [],
-      source = ArtifactPreviewActionSource.ArtifactPanel,
-      entryPoint = ArtifactPublishEntryPoint.ArtifactToolbar,
     } = launchContext;
     if (
       isHtmlSharing ||
@@ -2294,38 +2114,11 @@ const localServiceDeploymentRequestRef = useRef(localServiceDeploymentRequest);
     ) {
       return;
     }
-    const analyticsAttempt = createPublishingAnalyticsAttempt({
-      feature: ArtifactSubscriptionFeature.Deployment,
-      resourceKind: PublishingResourceKind.Site,
-      operationType: nodeDeploymentDialog?.deployment
-        ? PublishingAnalyticsOperationType.Manage
-        : PublishingAnalyticsOperationType.Unknown,
-      source,
-      entryPoint,
-      hasExistingResource: nodeDeploymentDialog
-        ? Boolean(nodeDeploymentDialog.deployment)
-        : undefined,
-    });
-    publishingAnalyticsAttemptRef.current = analyticsAttempt;
-    reportPublishingEntryAction(analyticsAttempt);
     if (
       nodeDeploymentDialog &&
       (isNodeDeploymentBusy ||
         isNodeDeploymentDialogForLocalService(nodeDeploymentDialog, localService))
     ) {
-      if (isNodeDeploymentEditorDialogKind(nodeDeploymentDialog.kind)) {
-        const dialogType = nodeDeploymentDialog.kind === NodeDeploymentDialogKind.Status
-          ? PublishingAnalyticsDialogType.DeploymentStatus
-          : PublishingAnalyticsDialogType.DeploymentEditor;
-        const dialogContext = createPublishingAnalyticsDialog(analyticsAttempt, dialogType);
-        deploymentAnalyticsDialogRef.current = dialogContext;
-        deploymentAnalyticsDialogSignatureRef.current = [
-          analyticsAttempt.attemptId,
-          dialogType,
-          nodeDeploymentDialog.deployment?.deploymentId ?? localService.url,
-        ].join(':');
-        reportDeploymentDialogExposure(dialogContext);
-      }
       setIsNodeDeploymentDialogOpen(true);
       return;
     }
@@ -2384,15 +2177,6 @@ const localServiceDeploymentRequestRef = useRef(localServiceDeploymentRequest);
         existingDeployment = existing.deployment ?? null;
         rememberNodeDeployment(lookupKey, existingDeployment);
       }
-      publishingAnalyticsAttemptRef.current = updatePublishingAnalyticsAttempt(
-        analyticsAttempt,
-        {
-          operationType: existingDeployment
-            ? PublishingAnalyticsOperationType.Manage
-            : PublishingAnalyticsOperationType.Create,
-          hasExistingResource: Boolean(existingDeployment),
-        },
-      );
       const quota = await fetchSiteDeploymentQuota(
         existingDeployment?.shareId,
       );
@@ -2416,13 +2200,6 @@ const localServiceDeploymentRequestRef = useRef(localServiceDeploymentRequest);
       openNodeDeploymentCreateDialog(localService, projectDirectory);
     } catch (error) {
       if (nodeDeploymentActionRunIdRef.current !== runId) return;
-      reportPublishingOperationResult(
-        publishingAnalyticsAttemptRef.current ?? analyticsAttempt,
-        {
-          result: PublishingAnalyticsResult.Failure,
-          errorCategory: getPublishingErrorCategory(error),
-        },
-      );
       clearNodeDeploymentLookupDialogTimer();
       setIsNodeDeploymentDialogOpen(true);
       setNodeDeploymentDialog({
@@ -2461,10 +2238,7 @@ const localServiceDeploymentRequestRef = useRef(localServiceDeploymentRequest);
     ) {
       return;
     }
-    void artifactFileShare.openShare(browserToolbarPublishTarget.artifact, {
-      source: ArtifactPreviewActionSource.ArtifactBrowser,
-      entryPoint: ArtifactPublishEntryPoint.BrowserToolbar,
-    });
+    void artifactFileShare.openShare(browserToolbarPublishTarget.artifact);
   }, [artifactFileShare, browserToolbarPublishTarget]);
 
   const handleDeployBrowserLocalService = useCallback(() => {
@@ -2491,30 +2265,10 @@ const localServiceDeploymentRequestRef = useRef(localServiceDeploymentRequest);
         ? { projectCandidates }
         : {}),
     };
-    const currentLookup = selectedNodeDeploymentLookupKey &&
-      nodeDeploymentLookupRef.current?.sourceKey === selectedNodeDeploymentLookupKey
-      ? nodeDeploymentLookupRef.current
-      : null;
-    reportArtifactPreviewAction({
-      actionType: 'deployment_entry_click',
-      source: ArtifactPreviewActionSource.ArtifactBrowser,
-      artifact: browserLocalServiceArtifact,
-      params: {
-        entryPoint: ArtifactPublishEntryPoint.BrowserToolbar,
-        browserUrlType: getArtifactBrowserUrlType(currentLocalService.url),
-        hasArtifactContext: Boolean(
-          browserLocalServiceArtifact || browserLocalServiceContextMatches,
-        ),
-        hasProjectDirectory: Boolean(projectDirectory),
-        hasExistingDeployment: Boolean(currentLookup?.deployment),
-      },
-    });
     void handleShareLocalServiceDeployment({
       localService,
       projectDirectory,
       projectCandidates,
-      source: ArtifactPreviewActionSource.ArtifactBrowser,
-      entryPoint: ArtifactPublishEntryPoint.BrowserToolbar,
     });
   }, [
     browserAddress,
@@ -2525,7 +2279,6 @@ const localServiceDeploymentRequestRef = useRef(localServiceDeploymentRequest);
     browserToolbarPublishTarget,
     browserUrl,
     handleShareLocalServiceDeployment,
-    selectedNodeDeploymentLookupKey,
   ]);
 
   useEffect(() => {
@@ -2570,8 +2323,6 @@ const localServiceDeploymentRequestRef = useRef(localServiceDeploymentRequest);
         localService,
         projectDirectory: request.projectDirectory,
         projectCandidates: request.projectCandidates,
-        source: ArtifactPreviewActionSource.ConversationArtifactCard,
-        entryPoint: ArtifactPublishEntryPoint.PreviewCard,
       });
     }, 0);
 
@@ -3074,47 +2825,10 @@ const localServiceDeploymentRequestRef = useRef(localServiceDeploymentRequest);
       snapshot.deployment,
       selectedPermission,
     );
-    const analyticsAttempt =
-      publishingAnalyticsAttemptRef.current?.feature === ArtifactSubscriptionFeature.Deployment
-        ? updatePublishingAnalyticsAttempt(publishingAnalyticsAttemptRef.current, {
-            operationType: PublishingAnalyticsOperationType.UpdatePermission,
-            hasExistingResource: true,
-          })
-        : null;
-    if (analyticsAttempt) publishingAnalyticsAttemptRef.current = analyticsAttempt;
-    const operationId = createPublishingAnalyticsOperationId();
-    const operationStartedAt = Date.now();
-    if (deploymentAnalyticsDialogRef.current) {
-      reportDeploymentDialogAction(deploymentAnalyticsDialogRef.current, {
-        actionType: PublishingAnalyticsActionType.Click,
-        ctaId: PublishingAnalyticsCtaId.Primary,
-        target: PublishingAnalyticsTarget.UpdatePermission,
-        operationId,
-      });
-    }
-    const analyticsOperation: DeploymentAnalyticsOperationContext | null = analyticsAttempt
-      ? {
-          attempt: analyticsAttempt,
-          operationId,
-          operationType: PublishingAnalyticsOperationType.UpdatePermission,
-          startedAt: operationStartedAt,
-          exposureId: deploymentAnalyticsDialogRef.current?.exposureId,
-          accessPermission: selectedPermission,
-          siteId: snapshot.deployment.shareId,
-          deploymentId: snapshot.deployment.deploymentId,
-        }
-      : null;
 
     const api = window.electron?.htmlShare;
     const shareId = snapshot.deployment.shareId;
     if (!api || !shareId) {
-      if (analyticsOperation) {
-        reportDeploymentRejected(
-          analyticsOperation,
-          PublishingAnalyticsErrorCategory.ApiUnavailable,
-          snapshot.deployment,
-        );
-      }
       setNodeDeploymentDialog(previous => previous
         ? {
             ...previous,
@@ -3208,23 +2922,8 @@ const localServiceDeploymentRequestRef = useRef(localServiceDeploymentRequest);
             }
           : previous,
       );
-      if (analyticsOperation) {
-        reportDeploymentImmediateResult(
-          analyticsOperation,
-          confirmedDeployment,
-          PublishingAnalyticsResult.Success,
-        );
-      }
     } catch (error) {
       if (nodeDeploymentAccessRunIdRef.current !== runId) return;
-      if (analyticsOperation) {
-        reportDeploymentImmediateResult(
-          analyticsOperation,
-          confirmedDeployment,
-          PublishingAnalyticsResult.Failure,
-          getPublishingErrorCategory(error),
-        );
-      }
       let authoritativeDeployment = confirmedDeployment;
       if (snapshot.localService) {
         try {
@@ -3357,16 +3056,6 @@ const localServiceDeploymentRequestRef = useRef(localServiceDeploymentRequest);
 
   const closeNodeDeploymentDialog = useCallback(() => {
     if (isNodeDeploymentAccessUpdating) return;
-    const analyticsDialog = deploymentAnalyticsDialogRef.current;
-    if (analyticsDialog) {
-      reportDeploymentDialogAction(analyticsDialog, {
-        actionType: PublishingAnalyticsActionType.Close,
-        ctaId: PublishingAnalyticsCtaId.Close,
-        target: PublishingAnalyticsTarget.Dismiss,
-      });
-    }
-    deploymentAnalyticsDialogRef.current = null;
-    deploymentAnalyticsDialogSignatureRef.current = '';
     setIsNodeDeploymentDialogOpen(false);
     setNodeDeploymentDialog(previous => {
       const committedPermission = getCommittedLocalServiceDeploymentPermission(
@@ -3477,53 +3166,11 @@ const localServiceDeploymentRequestRef = useRef(localServiceDeploymentRequest);
     ) {
       return;
     }
-    const analyticsOperationType = currentDialog.deployment
-      ? PublishingAnalyticsOperationType.Redeploy
-      : PublishingAnalyticsOperationType.Create;
-    const analyticsAttempt =
-      publishingAnalyticsAttemptRef.current?.feature === ArtifactSubscriptionFeature.Deployment
-        ? updatePublishingAnalyticsAttempt(publishingAnalyticsAttemptRef.current, {
-            operationType: analyticsOperationType,
-            hasExistingResource: Boolean(currentDialog.deployment),
-          })
-        : null;
-    if (analyticsAttempt) publishingAnalyticsAttemptRef.current = analyticsAttempt;
-    const operationId = createPublishingAnalyticsOperationId();
-    const operationStartedAt = Date.now();
-    if (deploymentAnalyticsDialogRef.current) {
-      reportDeploymentDialogAction(deploymentAnalyticsDialogRef.current, {
-        actionType: PublishingAnalyticsActionType.Click,
-        ctaId: PublishingAnalyticsCtaId.Primary,
-        target: currentDialog.deployment
-          ? PublishingAnalyticsTarget.Redeploy
-          : PublishingAnalyticsTarget.CreateDeployment,
-        operationId,
-      });
-    }
-    const analyticsOperation: DeploymentAnalyticsOperationContext | null = analyticsAttempt
-      ? {
-          attempt: analyticsAttempt,
-          operationId,
-          operationType: analyticsOperationType,
-          startedAt: operationStartedAt,
-          exposureId: deploymentAnalyticsDialogRef.current?.exposureId,
-          accessPermission: selectedPermission,
-          siteId: currentDialog.deployment?.shareId,
-          deploymentId: currentDialog.deployment?.deploymentId,
-        }
-      : null;
 
     const runId = nodeDeploymentActionRunIdRef.current + 1;
     nodeDeploymentActionRunIdRef.current = runId;
     const port = Number(currentDialog.port);
     if (!Number.isInteger(port) || port <= 0 || port > 65535) {
-      if (analyticsOperation) {
-        reportDeploymentRejected(
-          analyticsOperation,
-          PublishingAnalyticsErrorCategory.InvalidSource,
-          currentDialog.deployment ?? undefined,
-        );
-      }
       setNodeDeploymentDialog(previous => previous
         ? { ...previous, error: t('nodeDeploymentInvalidPort') }
         : previous);
@@ -3569,13 +3216,6 @@ const localServiceDeploymentRequestRef = useRef(localServiceDeploymentRequest);
       });
       if (!reservation?.success || !reservation.data?.reservationId) {
         if (reservation?.code === SiteErrorCode.DeploymentQuotaExceeded) {
-          if (analyticsOperation) {
-            reportDeploymentRejected(
-              analyticsOperation,
-              PublishingAnalyticsErrorCategory.Quota,
-              currentDialog.deployment ?? undefined,
-            );
-          }
           if (showPublishingQuotaDialog(reservation.quota)) return;
           await fetchSiteDeploymentQuota(
             currentDialog.deployment?.shareId,
@@ -3623,13 +3263,6 @@ const localServiceDeploymentRequestRef = useRef(localServiceDeploymentRequest);
       if (nodeDeploymentActionRunIdRef.current !== runId) return;
       if (!result?.success || !result.deployment) {
         if (result?.code === SiteErrorCode.DeploymentQuotaExceeded) {
-          if (analyticsOperation) {
-            reportDeploymentRejected(
-              analyticsOperation,
-              PublishingAnalyticsErrorCategory.Quota,
-              currentDialog.deployment ?? undefined,
-            );
-          }
           await fetchSiteDeploymentQuota(
             currentDialog.deployment?.shareId,
           );
@@ -3671,29 +3304,8 @@ const localServiceDeploymentRequestRef = useRef(localServiceDeploymentRequest);
         accessSyncError: accessStatusError,
       }, true);
       setNodeDeploymentPersistenceRefreshVersion(version => version + 1);
-      if (analyticsOperation) {
-        const acceptedOperation: DeploymentAnalyticsOperationContext = {
-          ...analyticsOperation,
-          siteId: deployment.shareId,
-          deploymentId: deployment.deploymentId,
-        };
-        reportDeploymentAccepted(acceptedOperation, deployment);
-        if (!reportDeploymentTerminal(acceptedOperation, deployment)) {
-          setPendingDeploymentAnalyticsOperations(previous => ({
-            ...previous,
-            [acceptedOperation.operationId]: acceptedOperation,
-          }));
-        }
-      }
     } catch (error) {
       if (nodeDeploymentActionRunIdRef.current !== runId) return;
-      if (analyticsOperation) {
-        reportDeploymentRejected(
-          analyticsOperation,
-          getPublishingErrorCategory(error),
-          currentDialog.deployment ?? undefined,
-        );
-      }
       setNodeDeploymentDialog(previous => previous
         ? {
             ...previous,
@@ -3917,51 +3529,6 @@ const localServiceDeploymentRequestRef = useRef(localServiceDeploymentRequest);
     rememberNodeDeployment,
     sessionId,
   ]);
-
-  useEffect(() => {
-    const operations = Object.values(pendingDeploymentAnalyticsOperations);
-    if (operations.length === 0) return undefined;
-
-    let isCancelled = false;
-    const pollPendingAnalytics = async (): Promise<void> => {
-      const api = window.electron?.shareDeployment;
-      if (!api) return;
-      await Promise.all(operations.map(async operation => {
-        const deploymentId = operation.deploymentId;
-        if (
-          !deploymentId
-          || deploymentAnalyticsPollInFlightRef.current.has(operation.operationId)
-          || completedDeploymentAnalyticsOperationIdsRef.current.has(operation.operationId)
-        ) {
-          return;
-        }
-        deploymentAnalyticsPollInFlightRef.current.add(operation.operationId);
-        try {
-          const result = await api.get(deploymentId);
-          if (isCancelled || !result?.success || !result.deployment) return;
-          if (!reportDeploymentTerminal(operation, result.deployment)) return;
-          completedDeploymentAnalyticsOperationIdsRef.current.add(operation.operationId);
-          setPendingDeploymentAnalyticsOperations(previous => {
-            if (!previous[operation.operationId]) return previous;
-            const next = { ...previous };
-            delete next[operation.operationId];
-            return next;
-          });
-        } catch {
-          // Deployment status polling is best-effort and must not affect the product flow.
-        } finally {
-          deploymentAnalyticsPollInFlightRef.current.delete(operation.operationId);
-        }
-      }));
-    };
-
-    void pollPendingAnalytics();
-    const timer = window.setInterval(() => void pollPendingAnalytics(), 3000);
-    return () => {
-      isCancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [pendingDeploymentAnalyticsOperations]);
 
   useEffect(() => {
     if (
@@ -4450,9 +4017,6 @@ await handleHtmlShareResult(result);
 
   const handleOpenWithApp = useCallback(() => {
     if (selectedArtifact?.filePath) {
-      reportSelectedArtifactAction('open_with_app', {
-        openTarget: 'external_app',
-      });
       let filePath = selectedArtifact.filePath;
       if (filePath.startsWith('file:///')) {
         filePath = filePath.slice(7);
@@ -4467,7 +4031,7 @@ await handleHtmlShareResult(result);
       }
       void openLocalPathWithToast(filePath);
     }
-  }, [reportSelectedArtifactAction, selectedArtifact]);
+  }, [selectedArtifact]);
 
   const handleRefresh = useCallback(async () => {
     if (!selectedArtifact?.filePath) return;
@@ -4476,7 +4040,6 @@ await handleHtmlShareResult(result);
         sessionId: selectedArtifact.sessionId,
         artifact: { ...selectedArtifact, createdAt: Date.now() },
       }));
-      reportSelectedArtifactAction('refresh_preview', { result: 'success' });
       return;
     }
     try {
@@ -4488,7 +4051,6 @@ await handleHtmlShareResult(result);
             contentVersion: Date.now(),
           },
         }));
-        reportSelectedArtifactAction('refresh_preview', { result: 'success' });
         return;
       }
 
@@ -4500,9 +4062,6 @@ await handleHtmlShareResult(result);
             sessionId: selectedArtifact.sessionId,
             artifact: { ...selectedArtifact, content: result.content, contentVersion: Date.now() },
           }));
-          reportSelectedArtifactAction('refresh_preview', { result: 'success' });
-        } else {
-          reportSelectedArtifactAction('refresh_preview', { result: 'failed' });
         }
         return;
       }
@@ -4527,15 +4086,11 @@ await handleHtmlShareResult(result);
             artifact: { ...selectedArtifact, content },
           }),
         );
-        reportSelectedArtifactAction('refresh_preview', { result: 'success' });
-      } else {
-        reportSelectedArtifactAction('refresh_preview', { result: 'failed' });
       }
     } catch {
-      reportSelectedArtifactAction('refresh_preview', { result: 'failed' });
       // File unreadable or missing
     }
-  }, [selectedArtifact, dispatch, reportSelectedArtifactAction]);
+  }, [selectedArtifact, dispatch]);
 
   const handleRefreshRef = useRef(handleRefresh);
   handleRefreshRef.current = handleRefresh;
@@ -4634,11 +4189,9 @@ await handleHtmlShareResult(result);
   const nodeDeploymentRecoveryMode = nodeDeployment?.subscriptionRecoveryMode;
   const nodeDeploymentRecoveryResourceKey = nodeDeployment?.shareId
     ?? nodeDeployment?.deploymentId;
-  const nodeDeploymentAnalyticsAttempt = publishingAnalyticsAttemptRef.current;
-  const nodeDeploymentRecoveryAnalyticsContext = useMemo(() => {
+  const nodeDeploymentRecoveryContext = useMemo(() => {
     if (
-      !nodeDeploymentAnalyticsAttempt
-      || !authState.ownerAccountKey
+      !authState.ownerAccountKey
       || !nodeDeploymentRecoveryResourceKey
       || (
         nodeDeploymentRecoveryMode !== PublishingSubscriptionRecoveryMode.Automatic
@@ -4647,23 +4200,19 @@ await handleHtmlShareResult(result);
     ) {
       return null;
     }
-    return createPublishingRecoveryAnalyticsContextFromAttempt(
-      nodeDeploymentAnalyticsAttempt,
-      {
-        ownerAccountKey: authState.ownerAccountKey,
-        resourceKey: nodeDeploymentRecoveryResourceKey,
-        recoverySurface: PublishingRecoveryAnalyticsSurface.TaskSiteDeploymentDialog,
-        subscriptionRecoveryMode: nodeDeploymentRecoveryMode,
-      },
-    );
+    return createPublishingRecoveryContext({
+      ownerAccountKey: authState.ownerAccountKey,
+      resourceKey: nodeDeploymentRecoveryResourceKey,
+      resourceKind: PublishingResourceKind.Site,
+      subscriptionRecoveryMode: nodeDeploymentRecoveryMode,
+    });
   }, [
     authState.ownerAccountKey,
-    nodeDeploymentAnalyticsAttempt,
     nodeDeploymentRecoveryMode,
     nodeDeploymentRecoveryResourceKey,
   ]);
   const showNodeDeploymentSubscriptionRecovery = Boolean(
-    nodeDeploymentRecoveryAnalyticsContext
+    nodeDeploymentRecoveryContext
     && shouldShowPublishingSubscriptionRecovery({
       ownerAccountKey: authState.ownerAccountKey,
       subscriptionStatus: authState.quota?.subscriptionStatus,
@@ -4671,10 +4220,6 @@ await handleHtmlShareResult(result);
       isExpired: nodeDeploymentTrialStatus.isExpired,
       isAvailable: !isNodeDeploymentShareDisabled,
     }),
-  );
-  usePublishingRecoveryExposureLifecycle(
-    nodeDeploymentRecoveryAnalyticsContext,
-    showNodeDeploymentSubscriptionRecovery,
   );
   const isNodeDeploymentSubscriptionRedeployReady = Boolean(
     nodeDeploymentTrialStatus.isExpired
@@ -4686,17 +4231,17 @@ await handleHtmlShareResult(result);
     ? { ...nodeDeployment, disabledSource: null }
     : nodeDeployment;
   useEffect(() => {
-    if (!nodeDeploymentRecoveryAnalyticsContext || !nodeDeployment?.deploymentId) {
+    if (!nodeDeploymentRecoveryContext || !nodeDeployment?.deploymentId) {
       return undefined;
     }
     const deploymentId = nodeDeployment.deploymentId;
-    const recoveryMode = nodeDeploymentRecoveryAnalyticsContext.subscriptionRecoveryMode;
+    const recoveryMode = nodeDeploymentRecoveryContext.subscriptionRecoveryMode;
     return registerPublishingSubscriptionRecoveryTarget({
-      ownerAccountKey: nodeDeploymentRecoveryAnalyticsContext.ownerAccountKey,
+      ownerAccountKey: nodeDeploymentRecoveryContext.ownerAccountKey,
       resourceKind: PublishingResourceKind.Site,
-      resourceKey: nodeDeploymentRecoveryAnalyticsContext.resourceKey,
+      resourceKey: nodeDeploymentRecoveryContext.resourceKey,
       recoveryMode,
-      traceId: nodeDeploymentRecoveryAnalyticsContext.attemptId,
+      traceId: nodeDeploymentRecoveryContext.attemptId,
       refresh: async () => {
         const result = await window.electron?.shareDeployment?.get(deploymentId);
         if (!result?.success) {
@@ -4730,7 +4275,7 @@ await handleHtmlShareResult(result);
         return outcome;
       },
     });
-  }, [nodeDeployment?.deploymentId, nodeDeploymentRecoveryAnalyticsContext]);
+  }, [nodeDeployment?.deploymentId, nodeDeploymentRecoveryContext]);
   const isDynamicNodeDeployment = Boolean(
     nodeDeployment && nodeDeployment.deploymentKind !== ShareDeploymentKind.StaticSite,
   );
@@ -4831,18 +4376,17 @@ await handleHtmlShareResult(result);
         ? t('copied')
         : t('htmlShareCopyLink');
   const openNodeDeploymentRecoverySubscriptionPage = (): void => {
-    if (!nodeDeploymentRecoveryAnalyticsContext) return;
-    reportPublishingRecoveryCtaAction(nodeDeploymentRecoveryAnalyticsContext);
+    if (!nodeDeploymentRecoveryContext) return;
     armPublishingSubscriptionRecovery({
-      ownerAccountKey: nodeDeploymentRecoveryAnalyticsContext.ownerAccountKey,
+      ownerAccountKey: nodeDeploymentRecoveryContext.ownerAccountKey,
       resourceKind: PublishingResourceKind.Site,
-      resourceKey: nodeDeploymentRecoveryAnalyticsContext.resourceKey,
-      recoveryMode: nodeDeploymentRecoveryAnalyticsContext.subscriptionRecoveryMode,
-      traceId: nodeDeploymentRecoveryAnalyticsContext.attemptId,
+      resourceKey: nodeDeploymentRecoveryContext.resourceKey,
+      recoveryMode: nodeDeploymentRecoveryContext.subscriptionRecoveryMode,
+      traceId: nodeDeploymentRecoveryContext.attemptId,
     });
     void window.electron?.shell?.openExternal(
       getPortalPricingUrl(PortalPricingKeyfrom.SiteDeployment, {
-        traceId: nodeDeploymentRecoveryAnalyticsContext.attemptId,
+        traceId: nodeDeploymentRecoveryContext.attemptId,
       }),
     );
   };
@@ -5010,13 +4554,7 @@ await handleHtmlShareResult(result);
                   <button
                     ref={artifactActionsMenuButtonRef}
                     type="button"
-                    onClick={() => setIsArtifactActionsMenuOpen(value => {
-                      const nextOpen = !value;
-                      reportSelectedArtifactAction('actions_menu_toggle', {
-                        targetOpen: nextOpen,
-                      });
-                      return nextOpen;
-                    })}
+                    onClick={() => setIsArtifactActionsMenuOpen(value => !value)}
                     className={`p-1 rounded transition-colors ${
                       isArtifactActionsMenuOpen
                         ? 'bg-surface text-foreground'
@@ -5484,11 +5022,6 @@ await handleHtmlShareResult(result);
           reason={subscriptionPrompt.reason}
           onCancel={closeSubscriptionPrompt}
           onLogin={openLoginPage}
-          analyticsAttempt={
-            publishingAnalyticsAttemptRef.current?.feature === subscriptionPrompt.feature
-              ? publishingAnalyticsAttemptRef.current
-              : null
-          }
         />
       )}
       {nodeDeploymentDialog && isNodeDeploymentDialogOpen &&
@@ -5997,7 +5530,6 @@ await handleHtmlShareResult(result);
                           shouldUseHtmlShareCode(nodeDeployment.accessMode)
                             ? nodeDeployment.shareCode
                             : undefined,
-                          nodeDeployment,
                         )
                       }
                       className={`inline-flex h-10 min-w-[112px] items-center justify-center rounded-lg px-4 text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${nodeDeploymentCopyActionClassName}`}
@@ -6006,13 +5538,9 @@ await handleHtmlShareResult(result);
                     </button>
                   )}
                   {nodeDeploymentFooterActions.showRecovery
-                    && nodeDeploymentRecoveryAnalyticsContext && (
+                    && nodeDeploymentRecoveryContext && (
                     <PublishingSubscriptionRecoveryButton
-                      recoveryMode={nodeDeploymentRecoveryAnalyticsContext.subscriptionRecoveryMode}
-                      exposureKey={nodeDeploymentRecoveryAnalyticsContext.exposureId}
-                      onExposure={() => reportPublishingRecoveryCtaExposure(
-                        nodeDeploymentRecoveryAnalyticsContext,
-                      )}
+                      recoveryMode={nodeDeploymentRecoveryContext.subscriptionRecoveryMode}
                       onClick={openNodeDeploymentRecoverySubscriptionPage}
                     />
                   )}
@@ -6702,31 +6230,6 @@ const BrowserTabContent: React.FC<BrowserTabContentProps> = ({
     () => getSessionLocalServices(sessionArtifacts),
     [sessionArtifacts],
   );
-  const reportBrowserAction = useCallback((
-    actionType: string,
-    params?: Record<string, string | number | boolean | null | undefined>,
-  ) => {
-    reportArtifactPreviewAction({
-      actionType,
-      source: 'artifact_browser',
-      params: {
-        browserUrlType: getArtifactBrowserUrlType(currentUrl || address),
-        hasCurrentUrl: Boolean(currentUrl),
-        isDeviceToolbarVisible,
-        browserZoomPercent: Math.round(browserZoomFactor * 100),
-        devicePreset: devicePresetId,
-        deviceScalePercent: Math.round(deviceScale * 100),
-        ...params,
-      },
-    });
-  }, [
-    address,
-    browserZoomFactor,
-    currentUrl,
-    devicePresetId,
-    deviceScale,
-    isDeviceToolbarVisible,
-  ]);
 
   const sendAnnotationCommand = useCallback((
     type: string,
@@ -7289,9 +6792,6 @@ const BrowserTabContent: React.FC<BrowserTabContentProps> = ({
 
   const handleNavigate = useCallback(() => {
     const trimmedAddress = address.trim();
-    reportBrowserAction('browser_address_submit', {
-      browserUrlType: getArtifactBrowserUrlType(trimmedAddress),
-    });
     if (
       autoRefreshFilePath &&
       localHtmlPreviewUrl &&
@@ -7316,22 +6816,16 @@ const BrowserTabContent: React.FC<BrowserTabContentProps> = ({
     onAddressChange,
     onCurrentUrlChange,
     onTitleChange,
-    reportBrowserAction,
   ]);
 
   const handleOpenLocalService = useCallback(
     (service: LocalWebService) => {
-      reportBrowserAction('browser_open_local_service', {
-        browserUrlType: 'localhost',
-        servicePort: service.port,
-        serviceOnline: service.online,
-      });
       onLocalServiceOpen?.(service);
       onTitleChange?.('');
       onCurrentUrlChange(service.url);
       onAddressChange(service.url);
     },
-    [onAddressChange, onCurrentUrlChange, onLocalServiceOpen, onTitleChange, reportBrowserAction],
+    [onAddressChange, onCurrentUrlChange, onLocalServiceOpen, onTitleChange],
   );
 
   const handleAddressKeyDown = useCallback(
@@ -7380,70 +6874,41 @@ const BrowserTabContent: React.FC<BrowserTabContentProps> = ({
 
   const handleOpenExternal = useCallback(() => {
     if (!currentUrl) return;
-    reportBrowserAction('browser_open_external', {
-      browserUrlType: getArtifactBrowserUrlType(currentUrl),
-    });
     window.electron?.shell?.openExternal(currentUrl);
-  }, [currentUrl, reportBrowserAction]);
+  }, [currentUrl]);
 
   const handleToggleDeviceToolbar = useCallback(() => {
-    setIsDeviceToolbarVisible(value => {
-      const nextVisible = !value;
-      reportBrowserAction('browser_device_toolbar_toggle', {
-        targetOpen: nextVisible,
-      });
-      return nextVisible;
-    });
+    setIsDeviceToolbarVisible(value => !value);
     setIsBrowserMenuOpen(false);
-  }, [reportBrowserAction]);
+  }, []);
 
   const handleDevicePresetChange = useCallback((value: string) => {
     const preset = BROWSER_DEVICE_PRESETS.find(item => item.id === value);
     if (!preset) return;
-    reportBrowserAction('browser_device_preset_change', {
-      targetDevicePreset: preset.id,
-      targetDeviceWidth: preset.width,
-      targetDeviceHeight: preset.height,
-    });
     setDevicePresetId(preset.id);
     setDeviceWidth(preset.width);
     setDeviceHeight(preset.height);
-  }, [reportBrowserAction]);
+  }, []);
 
   const handleDeviceWidthChange = useCallback((value: string) => {
-    reportBrowserAction('browser_device_size_change', {
-      dimension: 'width',
-      targetDeviceSize: clampBrowserDeviceSize(Number(value)),
-    });
     setDevicePresetId(BrowserDevicePresetId.Responsive);
     setDeviceWidth(clampBrowserDeviceSize(Number(value)));
-  }, [reportBrowserAction]);
+  }, []);
 
   const handleDeviceHeightChange = useCallback((value: string) => {
-    reportBrowserAction('browser_device_size_change', {
-      dimension: 'height',
-      targetDeviceSize: clampBrowserDeviceSize(Number(value)),
-    });
     setDevicePresetId(BrowserDevicePresetId.Responsive);
     setDeviceHeight(clampBrowserDeviceSize(Number(value)));
-  }, [reportBrowserAction]);
+  }, []);
 
   const handleRotateDevice = useCallback(() => {
-    reportBrowserAction('browser_device_rotate', {
-      targetDeviceWidth: deviceHeight,
-      targetDeviceHeight: deviceWidth,
-    });
     setDevicePresetId(BrowserDevicePresetId.Responsive);
     setDeviceWidth(deviceHeight);
     setDeviceHeight(deviceWidth);
-  }, [deviceHeight, deviceWidth, reportBrowserAction]);
+  }, [deviceHeight, deviceWidth]);
 
   const handleDeviceScaleChange = useCallback((value: string) => {
-    reportBrowserAction('browser_device_scale_change', {
-      targetDeviceScalePercent: Math.round(clampBrowserDeviceScale(Number(value)) * 100),
-    });
     setDeviceScale(clampBrowserDeviceScale(Number(value)));
-  }, [reportBrowserAction]);
+  }, []);
 
   const applyBrowserZoom = useCallback(
     (nextFactor: number) => {
@@ -7455,42 +6920,30 @@ const BrowserTabContent: React.FC<BrowserTabContentProps> = ({
   );
 
   const handleZoomOut = useCallback(() => {
-    reportBrowserAction('browser_zoom_out', {
-      targetBrowserZoomPercent: Math.round(clampBrowserZoomFactor(browserZoomFactor - BrowserZoom.Step) * 100),
-    });
     applyBrowserZoom(browserZoomFactor - BrowserZoom.Step);
-  }, [applyBrowserZoom, browserZoomFactor, reportBrowserAction]);
+  }, [applyBrowserZoom, browserZoomFactor]);
 
   const handleZoomIn = useCallback(() => {
-    reportBrowserAction('browser_zoom_in', {
-      targetBrowserZoomPercent: Math.round(clampBrowserZoomFactor(browserZoomFactor + BrowserZoom.Step) * 100),
-    });
     applyBrowserZoom(browserZoomFactor + BrowserZoom.Step);
-  }, [applyBrowserZoom, browserZoomFactor, reportBrowserAction]);
+  }, [applyBrowserZoom, browserZoomFactor]);
 
   const handleResetZoom = useCallback(() => {
-    reportBrowserAction('browser_zoom_reset', {
-      targetBrowserZoomPercent: Math.round(BrowserZoom.Default * 100),
-    });
     applyBrowserZoom(BrowserZoom.Default);
-  }, [applyBrowserZoom, reportBrowserAction]);
+  }, [applyBrowserZoom]);
 
   const handleOpenBlankPage = useCallback(() => {
-    reportBrowserAction('browser_open_blank_page');
     setIsBrowserMenuOpen(false);
     lastRequestedUrlRef.current = '';
     lastRequestedWebviewRef.current = null;
     onAddressChange('');
     onCurrentUrlChange('');
     onTitleChange?.('');
-  }, [onAddressChange, onCurrentUrlChange, onTitleChange, reportBrowserAction]);
+  }, [onAddressChange, onCurrentUrlChange, onTitleChange]);
 
   const handleClearBrowserCookies = useCallback(async () => {
     setIsBrowserMenuOpen(false);
-    let success = false;
     try {
       const result = await window.electron?.artifact?.clearBrowserCookies?.();
-      success = Boolean(result?.success);
       window.dispatchEvent(
         new CustomEvent('app:showToast', {
           detail: result?.success
@@ -7504,19 +6957,13 @@ const BrowserTabContent: React.FC<BrowserTabContentProps> = ({
           detail: t('artifactBrowserClearCookiesFailed'),
         }),
       );
-    } finally {
-      reportBrowserAction('browser_clear_cookies', {
-        result: success ? 'success' : 'failed',
-      });
     }
-  }, [reportBrowserAction]);
+  }, []);
 
   const handleClearBrowserCache = useCallback(async () => {
     setIsBrowserMenuOpen(false);
-    let success = false;
     try {
       const result = await window.electron?.artifact?.clearBrowserCache?.();
-      success = Boolean(result?.success);
       window.dispatchEvent(
         new CustomEvent('app:showToast', {
           detail: result?.success
@@ -7530,12 +6977,8 @@ const BrowserTabContent: React.FC<BrowserTabContentProps> = ({
           detail: t('artifactBrowserClearCacheFailed'),
         }),
       );
-    } finally {
-      reportBrowserAction('browser_clear_cache', {
-        result: success ? 'success' : 'failed',
-      });
     }
-  }, [reportBrowserAction]);
+  }, []);
 
   const setTemporaryScreenshotStatus = useCallback((status: BrowserScreenshotStatus) => {
     setScreenshotStatus(status);
@@ -7558,9 +7001,6 @@ const BrowserTabContent: React.FC<BrowserTabContentProps> = ({
         throw new Error(result?.error || 'Failed to write browser screenshot to clipboard');
       }
       setTemporaryScreenshotStatus(BrowserScreenshotStatus.Copied);
-      reportBrowserAction('browser_screenshot', {
-        result: 'success',
-      });
       window.dispatchEvent(
         new CustomEvent('app:showToast', {
           detail: t('artifactBrowserScreenshotCopied'),
@@ -7568,9 +7008,6 @@ const BrowserTabContent: React.FC<BrowserTabContentProps> = ({
       );
     } catch {
       setTemporaryScreenshotStatus(BrowserScreenshotStatus.Error);
-      reportBrowserAction('browser_screenshot', {
-        result: 'failed',
-      });
       window.dispatchEvent(
         new CustomEvent('app:showToast', {
           detail: t('artifactBrowserScreenshotFailed'),
@@ -7579,7 +7016,7 @@ const BrowserTabContent: React.FC<BrowserTabContentProps> = ({
     } finally {
       setIsCapturingScreenshot(false);
     }
-  }, [currentUrl, isCapturingScreenshot, reportBrowserAction, setTemporaryScreenshotStatus, webviewNode]);
+  }, [currentUrl, isCapturingScreenshot, setTemporaryScreenshotStatus, webviewNode]);
 
   const handleCaptureScreenshotFromMenu = useCallback(() => {
     setIsBrowserMenuOpen(false);
@@ -7589,13 +7026,11 @@ const BrowserTabContent: React.FC<BrowserTabContentProps> = ({
   const handleToggleAnnotation = useCallback(async () => {
     if (!webviewNode?.send || !webviewNode.capturePage || !currentUrl) return;
     if (isAnnotating) {
-      reportBrowserAction('browser_annotate_cancel');
       const batch = annotationBatchRef.current;
       if (batch) sendAnnotationCommand(BrowserAnnotationGuestCommandType.Stop, batch);
       setIsAnnotating(false);
       return;
     }
-    reportBrowserAction('browser_annotate_start');
     const now = Date.now();
     const currentNormalizedUrl = normalizeBrowserPreviewUrlForMatch(currentUrl);
     const existing = annotationBatchRef.current?.pageUrl
@@ -7660,7 +7095,7 @@ const BrowserTabContent: React.FC<BrowserTabContentProps> = ({
         complexText: t('artifactBrowserAnnotationComplexText'),
       },
     });
-  }, [commitAnnotationBatch, currentUrl, isAnnotating, reportBrowserAction, sendAnnotationCommand, webviewNode]);
+  }, [commitAnnotationBatch, currentUrl, isAnnotating, sendAnnotationCommand, webviewNode]);
 
   const screenshotButtonTitle =
     screenshotStatus === BrowserScreenshotStatus.Copied
@@ -7683,7 +7118,6 @@ const BrowserTabContent: React.FC<BrowserTabContentProps> = ({
         <button
           type="button"
           onClick={() => {
-            reportBrowserAction('browser_back');
             webviewNode?.goBack?.();
           }}
           disabled={!canGoBack}
@@ -7695,7 +7129,6 @@ const BrowserTabContent: React.FC<BrowserTabContentProps> = ({
         <button
           type="button"
           onClick={() => {
-            reportBrowserAction('browser_forward');
             webviewNode?.goForward?.();
           }}
           disabled={!canGoForward}
@@ -7707,7 +7140,6 @@ const BrowserTabContent: React.FC<BrowserTabContentProps> = ({
         <button
           type="button"
           onClick={() => {
-            reportBrowserAction(isLoading ? 'browser_stop' : 'browser_reload');
             if (isLoading) {
               webviewNode?.stop?.();
             } else {
@@ -7814,13 +7246,7 @@ const BrowserTabContent: React.FC<BrowserTabContentProps> = ({
           <button
             ref={browserMenuButtonRef}
             type="button"
-            onClick={() => setIsBrowserMenuOpen(value => {
-              const nextOpen = !value;
-              reportBrowserAction('browser_more_menu_toggle', {
-                targetOpen: nextOpen,
-              });
-              return nextOpen;
-            })}
+            onClick={() => setIsBrowserMenuOpen(value => !value)}
             className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/45 ${
               isBrowserMenuOpen
                 ? 'bg-surface text-foreground'

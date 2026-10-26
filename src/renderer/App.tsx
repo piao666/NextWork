@@ -73,8 +73,6 @@ import {
   invalidateLatestAsyncRequest,
   isLatestAsyncRequest,
 } from './services/latestAsyncRequest';
-import { LogReporterAction, reportYdAnalyzer } from './services/logReporter';
-import { getOnboardingErrorCode, reportOnboardingAction } from './services/onboardingAnalytics';
 import { scheduledTaskService } from './services/scheduledTask';
 import { matchesShortcut, matchesShortcutWhileEditing } from './services/shortcuts';
 import { skillService } from './services/skill';
@@ -223,7 +221,6 @@ const [mainView, setMainView] = useState<'cowork' | 'skills' | 'scheduledTasks' 
   const pendingEmployeeProtocolRequestRef = useRef<EmployeeProtocolOpenRequest | null>(null);
   const askAiFocusTimerRef = useRef<number | null>(null);
   const hasInitialized = useRef(false);
-  const hasReportedAppStartedRef = useRef(false);
 const initPassRunningRef = useRef(false);
   const initRetryTimerRef = useRef<number | null>(null);
   const initAutoRetryCountRef = useRef(0);
@@ -318,10 +315,6 @@ const initPassRunningRef = useRef(false);
   useEffect(() => {
     if (!shouldShowNewUserOnboarding) return;
     console.log(`[Onboarding] showing new user onboarding step=${newUserOnboardingStep}`);
-    reportOnboardingAction('guide_exposure', {
-      source: 'first_run_gate',
-      step: newUserOnboardingStep,
-    });
     setMainView('cowork');
     setIsSidebarCollapsed(false);
   }, [newUserOnboardingStep, shouldShowNewUserOnboarding]);
@@ -454,19 +447,11 @@ const initPassRunningRef = useRef(false);
       setIsInitialized(true);
       setInitError(null);
       mark(readyLabel);
-      // Startup telemetry: main shell is now interactive. Engine startup runs
-      // in parallel and must NOT gate this — the conversation view is usable
-      // immediately, engine warms up in the background.
+      // The main shell is now interactive. Engine startup runs in parallel and
+      // must NOT gate this — the conversation view is usable immediately, engine
+      // warms up in the background.
       const readyElapsed = Math.round(performance.now() - t0);
       console.log(`[CoworkStartTiming] main shell interactive at +${readyElapsed}ms (providerModels=${providerModelCount})`);
-      if (!hasReportedAppStartedRef.current) {
-        hasReportedAppStartedRef.current = true;
-        void reportYdAnalyzer({
-          action: LogReporterAction.AppStarted,
-          providerModelCount,
-          hasLoggedInUser: !!store.getState().auth.user?.yid,
-        });
-      }
     };
 
     try {
@@ -874,13 +859,6 @@ const handleShowAgents = useCallback(() => {
     } catch {
       // Logging should never block sidebar interactions.
     }
-    void reportYdAnalyzer({
-      action: LogReporterAction.SidebarAction,
-      source: 'home_sidebar',
-      actionType: isSidebarCollapsed ? 'expand_sidebar' : 'collapse_sidebar',
-      activeView: mainView,
-      isCollapsed: isSidebarCollapsed,
-    });
     setIsSidebarCollapsed((prev) => !prev);
   }, [isSidebarCollapsed, mainView]);
 
@@ -1296,53 +1274,29 @@ useEffect(() => {
             `[Onboarding] new user welcome task seed returned no session source=${source}: `
             + `${result.error ?? 'unknown error'}`,
           );
-          reportOnboardingAction('welcome_task_open_result', {
-            source,
-            result: 'failed',
-            errorCode: result.error ? 'seed_failed' : 'unknown',
-          });
           showToast(i18nService.t('newUserWelcomeTaskCreateFailed'));
           return;
         }
         console.log(
           `[Onboarding] new user welcome task opened source=${source} session=${result.session.id}`,
         );
-        reportOnboardingAction('welcome_task_open_result', {
-          source,
-          result: 'success',
-          created: result.created === true,
-        });
       })
       .catch((error) => {
         console.warn(`[Onboarding] failed to open new user welcome task source=${source}:`, error);
-        reportOnboardingAction('welcome_task_open_result', {
-          source,
-          result: 'failed',
-          errorCode: getOnboardingErrorCode(error),
-        });
         showToast(i18nService.t('newUserWelcomeTaskCreateFailed'));
       });
   }, [showToast]);
 
   const handleNewUserOnboardingSkip = useCallback(() => {
-    reportOnboardingAction('guide_skip_click', {
-      source: 'new_user_onboarding',
-      step: newUserOnboardingStep,
-    });
     finishNewUserOnboarding('skip');
     if (privacyAgreed !== false) return;
 
     openNewUserWelcomeTask('skip');
-  }, [finishNewUserOnboarding, newUserOnboardingStep, openNewUserWelcomeTask, privacyAgreed]);
+  }, [finishNewUserOnboarding, openNewUserWelcomeTask, privacyAgreed]);
 
   const handleNewUserOnboardingNext = useCallback(() => {
     if (newUserOnboardingStep === NewUserOnboardingStep.NewTask) {
       console.log('[Onboarding] advancing new user onboarding step=new-task next=prompt-input');
-      reportOnboardingAction('guide_next_click', {
-        source: 'new_user_onboarding',
-        step: newUserOnboardingStep,
-        nextStep: NewUserOnboardingStep.PromptInput,
-      });
       setNewUserOnboardingStep(NewUserOnboardingStep.PromptInput);
       return;
     }
@@ -1356,13 +1310,9 @@ useEffect(() => {
   // no external browser.
   const handleNewUserOnboardingStartExperience = useCallback(() => {
     console.log('[Onboarding] start experience clicked; opening welcome task directly');
-    reportOnboardingAction('guide_start_experience_click', {
-      source: 'new_user_onboarding',
-      step: newUserOnboardingStep,
-    });
     finishNewUserOnboarding('start_experience');
     openNewUserWelcomeTask('start_experience');
-  }, [finishNewUserOnboarding, newUserOnboardingStep, openNewUserWelcomeTask]);
+  }, [finishNewUserOnboarding, openNewUserWelcomeTask]);
 
   const handleCloseSettings = () => {
     setShowSettings(false);

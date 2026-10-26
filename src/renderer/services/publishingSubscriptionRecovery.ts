@@ -1,4 +1,3 @@
-import { PublishingRecoveryAnalyticsOutcome } from '@shared/analytics/constants';
 import { AccountOwnerKeyPrefix } from '@shared/auth/accountOwner';
 import { AuthSubscriptionStatus } from '@shared/auth/constants';
 import {
@@ -14,10 +13,6 @@ import {
   PublishingSubscriptionRecoveryMode,
 } from '@shared/publishing/constants';
 
-import {
-  clearPublishingRecoveryAnalyticsState,
-  reportPublishingRecoveryResult,
-} from '@/components/artifacts/publishingAnalytics';
 import { store } from '@/store';
 
 export const PublishingSubscriptionRecoveryCoordinatorEvent = {
@@ -60,13 +55,6 @@ interface StoredRecoveryIntent extends PublishingSubscriptionRecoveryIntent {
   focusRefreshArmed: boolean;
 }
 
-interface PendingRecoveryResult {
-  ownerAccountKey: string;
-  resourceKey: string;
-  outcome: PublishingRecoveryAnalyticsOutcome;
-  reporting: boolean;
-}
-
 export interface PublishingSubscriptionRecoveryDependencies {
   now: () => number;
   listCloud: (ownerAccountKey: string) => Promise<{
@@ -75,8 +63,6 @@ export interface PublishingSubscriptionRecoveryDependencies {
   }>;
   getAuthSnapshot: () => PublishingSubscriptionRecoveryAuthSnapshot;
   emitLibraryInvalidated: (ownerAccountKey: string) => void;
-  reportResult: typeof reportPublishingRecoveryResult;
-  clearAnalyticsState: typeof clearPublishingRecoveryAnalyticsState;
   setTimer: (callback: () => void, delayMs: number) => ReturnType<typeof setTimeout>;
   clearTimer: (timer: ReturnType<typeof setTimeout>) => void;
 }
@@ -143,8 +129,6 @@ const createDefaultDependencies = (): PublishingSubscriptionRecoveryDependencies
       { detail: { ownerAccountKey } },
     ));
   },
-  reportResult: reportPublishingRecoveryResult,
-  clearAnalyticsState: clearPublishingRecoveryAnalyticsState,
   setTimer: (callback, delayMs) => setTimeout(callback, delayMs),
   clearTimer: timer => clearTimeout(timer),
 });
@@ -153,7 +137,6 @@ export class PublishingSubscriptionRecoveryCoordinator {
   private readonly dependencies: PublishingSubscriptionRecoveryDependencies;
   private intent: StoredRecoveryIntent | null = null;
   private readonly targets = new Map<string, PublishingSubscriptionRecoveryTarget>();
-  private readonly knownOwnerAccountKeys = new Set<string>();
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private retryResolve: (() => void) | null = null;
   private runningOwner: string | null = null;
@@ -161,7 +144,6 @@ export class PublishingSubscriptionRecoveryCoordinator {
   private runGeneration = 0;
   private readonly exhaustedOwners = new Set<string>();
   private observedOwnerAccountKey: string | null = null;
-  private readonly pendingResults = new Map<string, PendingRecoveryResult>();
 
   constructor(dependencies: PublishingSubscriptionRecoveryDependencies = createDefaultDependencies()) {
     this.dependencies = dependencies;
@@ -169,9 +151,7 @@ export class PublishingSubscriptionRecoveryCoordinator {
 
   arm(input: PublishingSubscriptionRecoveryIntent): void {
     if (!isPersonalOwner(input.ownerAccountKey)) return;
-    this.knownOwnerAccountKeys.add(input.ownerAccountKey);
     this.exhaustedOwners.delete(input.ownerAccountKey);
-    this.pendingResults.delete(this.getResultKey(input.ownerAccountKey, input.resourceKey));
     this.intent = {
       ...input,
       createdAt: this.dependencies.now(),
@@ -180,7 +160,6 @@ export class PublishingSubscriptionRecoveryCoordinator {
   }
 
   registerTarget(target: PublishingSubscriptionRecoveryTarget): () => void {
-    this.knownOwnerAccountKeys.add(target.ownerAccountKey);
     const key = this.getTargetKey(target.ownerAccountKey, target.resourceKind, target.resourceKey);
     this.targets.set(key, target);
     const snapshot = this.dependencies.getAuthSnapshot();
@@ -225,7 +204,6 @@ export class PublishingSubscriptionRecoveryCoordinator {
     ) {
       void this.startRecovery(snapshot.ownerAccountKey);
     }
-    if (isActivePersonalSnapshot(snapshot)) this.retryPendingResults(snapshot.ownerAccountKey);
   }
 
   reconcile(ownerAccountKey: string | null | undefined): void {
@@ -243,15 +221,7 @@ export class PublishingSubscriptionRecoveryCoordinator {
     return true;
   }
 
-  clearAnalytics(): void {
-    this.pendingResults.clear();
-    this.dependencies.clearAnalyticsState();
-  }
-
   reset(): void {
-    const previousOwnerAccountKeys = new Set(this.knownOwnerAccountKeys);
-    if (this.intent?.ownerAccountKey) previousOwnerAccountKeys.add(this.intent.ownerAccountKey);
-    if (this.runningOwner) previousOwnerAccountKeys.add(this.runningOwner);
     this.runGeneration += 1;
     this.runningOwner = null;
     this.runPromise = null;
@@ -264,12 +234,7 @@ export class PublishingSubscriptionRecoveryCoordinator {
     this.intent = null;
     this.exhaustedOwners.clear();
     this.observedOwnerAccountKey = null;
-    this.pendingResults.clear();
     this.targets.clear();
-    previousOwnerAccountKeys.forEach(ownerAccountKey => {
-      this.dependencies.clearAnalyticsState(ownerAccountKey);
-    });
-    this.knownOwnerAccountKeys.clear();
   }
 
   private getCurrentIntent(): StoredRecoveryIntent | null {
@@ -319,14 +284,7 @@ export class PublishingSubscriptionRecoveryCoordinator {
         }
       } else {
         const intent = this.intent?.ownerAccountKey === ownerAccountKey ? this.intent : null;
-        if (intent) {
-          this.queueResult({
-            ownerAccountKey,
-            resourceKey: intent.resourceKey,
-            outcome: PublishingRecoveryAnalyticsOutcome.RetryExhausted,
-          });
-          if (this.intent === intent) this.intent = null;
-        }
+        if (intent && this.intent === intent) this.intent = null;
         this.exhaustedOwners.add(ownerAccountKey);
         this.runningOwner = null;
       }
@@ -347,15 +305,6 @@ export class PublishingSubscriptionRecoveryCoordinator {
     const terminalIntent = intentOutcome !== undefined
       && intentOutcome !== PublishingSubscriptionRecoveryRefreshOutcome.Pending;
     if (terminalIntent && intent) {
-      this.queueResult({
-        ownerAccountKey,
-        resourceKey: intent.resourceKey,
-        outcome: intentOutcome === PublishingSubscriptionRecoveryRefreshOutcome.Restored
-          ? PublishingRecoveryAnalyticsOutcome.Restored
-          : intentOutcome === PublishingSubscriptionRecoveryRefreshOutcome.RedeployReady
-            ? PublishingRecoveryAnalyticsOutcome.RedeployReady
-            : PublishingRecoveryAnalyticsOutcome.ResourceUnavailable,
-      });
       this.intent = null;
     }
 
@@ -370,13 +319,6 @@ export class PublishingSubscriptionRecoveryCoordinator {
       return;
     }
 
-    if (recoveryPending && intent && this.intent === intent) {
-      this.queueResult({
-        ownerAccountKey,
-        resourceKey: intent.resourceKey,
-        outcome: PublishingRecoveryAnalyticsOutcome.RetryExhausted,
-      });
-    }
     if (recoveryPending) this.exhaustedOwners.add(ownerAccountKey);
     else if (intentOutcome !== undefined) this.exhaustedOwners.delete(ownerAccountKey);
     this.runningOwner = null;
@@ -435,37 +377,6 @@ export class PublishingSubscriptionRecoveryCoordinator {
     });
   }
 
-  private getResultKey(ownerAccountKey: string, resourceKey: string): string {
-    return JSON.stringify([ownerAccountKey, resourceKey]);
-  }
-
-  private queueResult(input: Omit<PendingRecoveryResult, 'reporting'>): void {
-    const key = this.getResultKey(input.ownerAccountKey, input.resourceKey);
-    this.pendingResults.set(key, { ...input, reporting: false });
-    this.reportPendingResult(key);
-  }
-
-  private retryPendingResults(ownerAccountKey: string): void {
-    this.pendingResults.forEach((result, key) => {
-      if (result.ownerAccountKey === ownerAccountKey) this.reportPendingResult(key);
-    });
-  }
-
-  private reportPendingResult(key: string): void {
-    const pending = this.pendingResults.get(key);
-    if (!pending || pending.reporting) return;
-    pending.reporting = true;
-    void this.dependencies.reportResult({
-      ownerAccountKey: pending.ownerAccountKey,
-      resourceKey: pending.resourceKey,
-      outcome: pending.outcome,
-    }).then(success => {
-      if (success && this.pendingResults.get(key) === pending) this.pendingResults.delete(key);
-    }).catch(() => undefined).finally(() => {
-      if (this.pendingResults.get(key) === pending) pending.reporting = false;
-    });
-  }
-
   private waitForRetry(delayMs: number): Promise<void> {
     return new Promise<void>(resolve => {
       this.retryResolve = resolve;
@@ -510,7 +421,3 @@ export const registerPublishingSubscriptionRecoveryTarget = (
 export const reconcilePublishingSubscriptionRecovery = (
   ownerAccountKey: string | null | undefined,
 ): void => publishingSubscriptionRecoveryCoordinator.reconcile(ownerAccountKey);
-
-export const clearPublishingSubscriptionRecoveryAnalytics = (): void => {
-  publishingSubscriptionRecoveryCoordinator.clearAnalytics();
-};

@@ -34,11 +34,6 @@ import PlusCircleIcon from '../icons/PlusCircleIcon';
 import SearchIcon from '../icons/SearchIcon';
 import TrashIcon from '../icons/TrashIcon';
 import UploadIcon from '../icons/UploadIcon';
-import {
-  getInstalledSkillAnalyticsParams,
-  getMarketplaceSkillAnalyticsParams,
-  reportSkillAction,
-} from './analytics';
 import { SkillActionButton } from './SkillActionButton';
 import { matchesInstalledMarketplaceSkill } from './skillIdentity';
 import SkillSecurityReport from './SkillSecurityReport';
@@ -139,7 +134,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
   const [securityReport, setSecurityReport] = useState<SkillSecurityReportData | null>(null);
   const [pendingInstallId, setPendingInstallId] = useState<string | null>(null);
   const [pendingOperation, setPendingOperation] = useState<'install' | 'upgrade' | null>(null);
-  const [pendingImportSource, setPendingImportSource] = useState<DirectImportSource | null>(null);
+  const [, setPendingImportSource] = useState<DirectImportSource | null>(null);
   const [isConfirmingInstall, setIsConfirmingInstall] = useState(false);
   const [upgradeState, setUpgradeState] = useState<{
     isActive: boolean;
@@ -385,40 +380,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
     setActiveMarketTag('all');
   }, [activeMarketTag, marketplaceTagOptions]);
 
-  useEffect(() => {
-    const query = skillSearchQuery.trim();
-    if (!query) return undefined;
-    const resultCount = activeTab === 'marketplace'
-      ? filteredMarketplaceSkills.length
-      : filteredSkills.length;
-    const timer = window.setTimeout(() => {
-      reportSkillAction('search', {
-        source: 'skills_manager',
-        activeTab,
-        activeMarketTag,
-        searchKeywordLength: query.length,
-        resultCount,
-      });
-    }, 600);
-    return () => window.clearTimeout(timer);
-  }, [
-    activeMarketTag,
-    activeTab,
-    filteredMarketplaceSkills.length,
-    filteredSkills.length,
-    skillSearchQuery,
-  ]);
-
-  useEffect(() => {
-    if (!securityReport) return;
-    reportSkillAction('security_report_open', {
-      source: 'skills_manager',
-      sourceType: pendingImportSource ?? 'marketplace',
-      riskLevel: securityReport.riskLevel,
-      findingsCount: securityReport.findings?.length ?? 0,
-    });
-  }, [pendingImportSource, securityReport]);
-
   const formatSkillDate = (timestamp: number) => {
     const date = new Date(timestamp);
     const locale = i18nService.getLanguage() === 'zh' ? 'zh-CN' : 'en-US';
@@ -428,14 +389,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
   const handleToggleSkill = async (skillKey: string) => {
     const targetSkill = skills.find(skill => skill.skillKey === skillKey);
     if (!targetSkill) return;
-    const marketplaceSkill = findMarketplaceForInstalledSkill(targetSkill);
     const targetEnabled = !targetSkill.enabled;
-    reportSkillAction('toggle_enabled', {
-      source: 'skills_manager',
-      activeTab,
-      targetEnabled,
-      ...getInstalledSkillAnalyticsParams(targetSkill, marketplaceSkill),
-    });
     try {
       const updatedSkills = await skillService.setSkillEnabled(skillKey, targetEnabled);
       dispatch(setSkills(updatedSkills));
@@ -443,23 +397,8 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
         onUseSkill?.(skillKey);
       }
       setSkillActionError('');
-      reportSkillAction('toggle_enabled_success', {
-        source: 'skills_manager',
-        activeTab,
-        targetEnabled,
-        result: 'success',
-        ...getInstalledSkillAnalyticsParams(targetSkill, marketplaceSkill),
-      });
     } catch (error) {
       setSkillActionError(error instanceof Error ? error.message : i18nService.t('skillUpdateFailed'));
-      reportSkillAction('toggle_enabled_failed', {
-        source: 'skills_manager',
-        activeTab,
-        targetEnabled,
-        result: 'failed',
-        errorCode: 'toggle_failed',
-        ...getInstalledSkillAnalyticsParams(targetSkill, marketplaceSkill),
-      });
     }
   };
 
@@ -469,26 +408,11 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
       return;
     }
     setSkillActionError('');
-    reportSkillAction('delete_confirm_open', {
-      source: 'skills_manager',
-      activeTab,
-      ...getInstalledSkillAnalyticsParams(skill, findMarketplaceForInstalledSkill(skill)),
-    });
     setSkillPendingDelete(skill);
   };
 
   const handleCancelDeleteSkill = () => {
     if (isDeletingSkill) return;
-    if (skillPendingDelete) {
-      reportSkillAction('delete_confirm_cancel', {
-        source: 'skills_manager',
-        activeTab,
-        ...getInstalledSkillAnalyticsParams(
-          skillPendingDelete,
-          findMarketplaceForInstalledSkill(skillPendingDelete),
-        ),
-      });
-    }
     setSkillPendingDelete(null);
   };
 
@@ -500,30 +424,11 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
     if (!result.success) {
       setSkillActionError(result.error || i18nService.t('skillDeleteFailed'));
       setIsDeletingSkill(false);
-      reportSkillAction('delete_failed', {
-        source: 'skills_manager',
-        activeTab,
-        result: 'failed',
-        errorCode: 'delete_failed',
-        ...getInstalledSkillAnalyticsParams(
-          skillPendingDelete,
-          findMarketplaceForInstalledSkill(skillPendingDelete),
-        ),
-      });
       return;
     }
     if (result.skills) {
       dispatch(setSkills(result.skills));
     }
-    reportSkillAction('delete_success', {
-      source: 'skills_manager',
-      activeTab,
-      result: 'success',
-      ...getInstalledSkillAnalyticsParams(
-        skillPendingDelete,
-        findMarketplaceForInstalledSkill(skillPendingDelete),
-      ),
-    });
     setIsDeletingSkill(false);
     setSkillPendingDelete(null);
   };
@@ -533,12 +438,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
     if (!trimmedSource) return;
     setIsDownloadingSkill(true);
     setSkillActionError('');
-    reportSkillAction('import_submit', {
-      source: 'skills_manager',
-      sourceType,
-      importTab,
-      activeTab,
-    });
     const result = await skillService.downloadSkill(trimmedSource);
     setIsDownloadingSkill(false);
     console.log('[SkillsManager] downloadSkill result:', JSON.stringify({
@@ -555,13 +454,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
       } else {
         setSkillActionError(describeSkillActionError(result.error, i18nService.t('skillDownloadFailed')));
       }
-      reportSkillAction('import_failed', {
-        source: 'skills_manager',
-        sourceType,
-        importTab,
-        result: 'failed',
-        errorCode: 'import_failed',
-      });
       return;
     }
     // Security audit returned — show report modal
@@ -577,12 +469,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
       dispatch(setSkills(result.skills));
     }
     showToast(i18nService.t('skillImportSuccess'));
-    reportSkillAction('import_success', {
-      source: 'skills_manager',
-      sourceType,
-      importTab,
-      result: 'success',
-    });
     setSkillDownloadSource('');
     setIsAddSkillMenuOpen(false);
     setIsRemoteImportOpen(false);
@@ -590,11 +476,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
 
   const handleUploadSkillZip = async () => {
     if (isDownloadingSkill) return;
-    reportSkillAction('upload_zip_open', {
-      source: 'skills_manager',
-      activeTab,
-      sourceType: 'zip',
-    });
     const result = await window.electron.dialog.selectFile({
       title: i18nService.t('uploadSkillZip'),
       filters: [{ name: 'Zip', extensions: ['zip'] }],
@@ -606,11 +487,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
 
   const handleUploadSkillFolder = async () => {
     if (isDownloadingSkill) return;
-    reportSkillAction('upload_folder_open', {
-      source: 'skills_manager',
-      activeTab,
-      sourceType: 'folder',
-    });
     const result = await window.electron.dialog.selectDirectory();
     if (result.success && result.path) {
       await handleAddSkillFromSource(result.path, 'folder');
@@ -621,31 +497,17 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
     setIsAddSkillMenuOpen(false);
     setSkillActionError('');
     setSkillDownloadSource('');
-    reportSkillAction('remote_import_open', {
-      source: 'skills_manager',
-      activeTab,
-      importTab,
-    });
     setIsRemoteImportOpen(true);
   };
 
   const handleCreateByChat = () => {
     setIsAddSkillMenuOpen(false);
     const skillCreator = skills.find(skill => skill.skillKey === 'skill-creator');
-    reportSkillAction('create_by_chat', {
-      source: 'skills_manager',
-      activeTab,
-    });
 
     if (!skillCreator) {
       // Not installed → switch to marketplace tab and search
       setActiveTab('marketplace');
       setSkillSearchQuery('skill-creator');
-      reportSkillAction('create_by_chat_missing_skill', {
-        source: 'skills_manager',
-        activeTab: 'marketplace',
-        skillId: 'skill-creator',
-      });
       window.dispatchEvent(new CustomEvent('app:showToast', { detail: i18nService.t('skillCreatorNotInstalled') }));
       return;
     }
@@ -654,11 +516,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
       // Installed but disabled → switch to installed tab and search
       setActiveTab('installed');
       setSkillSearchQuery('skill-creator');
-      reportSkillAction('create_by_chat_disabled_skill', {
-        source: 'skills_manager',
-        activeTab: 'installed',
-        ...getInstalledSkillAnalyticsParams(skillCreator, findMarketplaceForInstalledSkill(skillCreator)),
-      });
       window.dispatchEvent(new CustomEvent('app:showToast', { detail: i18nService.t('skillCreatorNotEnabled') }));
       return;
     }
@@ -692,11 +549,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
       }
     }
 
-    reportSkillAction('remote_import_submit', {
-      source: 'skills_manager',
-      importTab,
-      sourceType: 'remote',
-    });
     await handleAddSkillFromSource(trimmed, 'remote');
   };
 
@@ -732,11 +584,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
     }
     const installedSkill = findInstalledMarketplaceSkill(skill);
     setSkillActionError('');
-    reportSkillAction('upgrade_submit', {
-      source: 'skills_manager',
-      activeTab,
-      ...getMarketplaceSkillAnalyticsParams(skill, installedSkill),
-    });
     setUpgradeState({
       isActive: true,
       total: 1,
@@ -749,13 +596,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
       if (!result.success) {
         setSkillActionError(describeSkillActionError(result.error, i18nService.t('skillUpgradeFailed')));
         setUpgradeState(null);
-        reportSkillAction('upgrade_failed', {
-          source: 'skills_manager',
-          activeTab,
-          result: 'failed',
-          errorCode: 'upgrade_failed',
-          ...getMarketplaceSkillAnalyticsParams(skill, installedSkill),
-        });
         return;
       }
       if (result.auditReport && result.pendingInstallId) {
@@ -772,32 +612,12 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
           setSkillActionError(
             i18nService.t('skillVersionNotAdvanced').replace('{version}', installedSkill?.version ?? ''),
           );
-          reportSkillAction('upgrade_failed', {
-            source: 'skills_manager',
-            activeTab,
-            result: 'failed',
-            errorCode: 'version_not_advanced',
-            ...getMarketplaceSkillAnalyticsParams(skill, installedSkill),
-          });
           return;
         }
       }
-      reportSkillAction('upgrade_success', {
-        source: 'skills_manager',
-        activeTab,
-        result: 'success',
-        ...getMarketplaceSkillAnalyticsParams(skill, installedSkill),
-      });
       showToast(i18nService.t('skillUpgradeComplete'));
     } catch {
       setSkillActionError(i18nService.t('skillUpgradeFailed'));
-      reportSkillAction('upgrade_failed', {
-        source: 'skills_manager',
-        activeTab,
-        result: 'failed',
-        errorCode: 'upgrade_failed',
-        ...getMarketplaceSkillAnalyticsParams(skill, installedSkill),
-      });
     } finally {
       setUpgradeState(null);
     }
@@ -807,11 +627,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
     if (upgradeState?.isActive || updatableSkills.length === 0) return;
     setSkillActionError('');
     upgradeCancelledRef.current = false;
-    reportSkillAction('upgrade_all_submit', {
-      source: 'skills_manager',
-      activeTab,
-      updatableCount: updatableSkills.length,
-    });
 
     const toUpdate = [...updatableSkills];
     const failedUpdates: Array<{ name: string; error: string }> = [];
@@ -878,12 +693,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
     } else if (!upgradeCancelledRef.current && successCount > 0) {
       showToast(i18nService.t('skillUpgradeComplete'));
     }
-    reportSkillAction('upgrade_all_finished', {
-      source: 'skills_manager',
-      activeTab,
-      updatableCount: toUpdate.length,
-      result: upgradeCancelledRef.current ? 'cancel' : 'success',
-    });
   };
 
   const handleInstallMarketplaceSkill = async (skill: MarketplaceSkill) => {
@@ -891,11 +700,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
     const installedSkill = findInstalledMarketplaceSkill(skill);
     setInstallingSkillId(skill.id);
     setSkillActionError('');
-    reportSkillAction('marketplace_install_submit', {
-      source: 'skills_manager',
-      activeTab,
-      ...getMarketplaceSkillAnalyticsParams(skill, installedSkill),
-    });
     try {
       const result = await skillService.downloadSkill(skill.url);
       if (!result.success) {
@@ -904,13 +708,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
         } else {
           setSkillActionError(describeSkillActionError(result.error, i18nService.t('skillInstallFailed')));
         }
-        reportSkillAction('marketplace_install_failed', {
-          source: 'skills_manager',
-          activeTab,
-          result: 'failed',
-          errorCode: 'install_failed',
-          ...getMarketplaceSkillAnalyticsParams(skill, installedSkill),
-        });
         return;
       }
       // Security audit returned — show report modal
@@ -927,31 +724,11 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
           setSkillActionError(
             i18nService.t('skillVersionNotAdvanced').replace('{version}', installedSkill?.version ?? ''),
           );
-          reportSkillAction('marketplace_install_failed', {
-            source: 'skills_manager',
-            activeTab,
-            result: 'failed',
-            errorCode: 'version_not_advanced',
-            ...getMarketplaceSkillAnalyticsParams(skill, installedSkill),
-          });
           return;
         }
       }
-      reportSkillAction('marketplace_install_success', {
-        source: 'skills_manager',
-        activeTab,
-        result: 'success',
-        ...getMarketplaceSkillAnalyticsParams(skill, installedSkill),
-      });
     } catch {
       setSkillActionError(i18nService.t('skillInstallFailed'));
-      reportSkillAction('marketplace_install_failed', {
-        source: 'skills_manager',
-        activeTab,
-        result: 'failed',
-        errorCode: 'install_failed',
-        ...getMarketplaceSkillAnalyticsParams(skill, installedSkill),
-      });
     } finally {
       setInstallingSkillId(null);
     }
@@ -960,14 +737,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
   const handleSecurityReportAction = async (action: 'install' | 'installDisabled' | 'cancel') => {
     if (!pendingInstallId) return;
     setIsConfirmingInstall(true);
-    reportSkillAction('security_report_action', {
-      source: 'skills_manager',
-      securityAction: action,
-      sourceType: pendingImportSource ?? 'marketplace',
-      riskLevel: securityReport?.riskLevel,
-      findingsCount: securityReport?.findings?.length ?? 0,
-      result: action === 'cancel' ? 'cancel' : undefined,
-    });
     try {
       const result = await skillService.confirmInstall(pendingInstallId, action);
       if (result.success && result.skills) {
@@ -1033,15 +802,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
             <button
               type="button"
               onClick={() => {
-                reportSkillAction('clear_search', {
-                  source: 'skills_manager',
-                  activeTab,
-                  activeMarketTag,
-                  searchKeywordLength: skillSearchQuery.trim().length,
-                  resultCount: activeTab === 'marketplace'
-                    ? filteredMarketplaceSkills.length
-                    : filteredSkills.length,
-                });
                 setSkillSearchQuery('');
               }}
               className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded text-secondary hover:text-primary transition-colors"
@@ -1055,16 +815,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
             ref={addSkillButtonRef}
             type="button"
             onClick={() => {
-              setIsAddSkillMenuOpen(prev => {
-                const next = !prev;
-                if (next) {
-                  reportSkillAction('add_menu_open', {
-                    source: 'skills_manager',
-                    activeTab,
-                  });
-                }
-                return next;
-              });
+              setIsAddSkillMenuOpen(prev => !prev);
             }}
             className="px-3 py-2 text-sm rounded-xl border transition-colors bg-surface border-border text-foreground hover:bg-surface-raised flex items-center gap-2"
           >
@@ -1124,11 +875,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
           <button
             type="button"
             onClick={() => {
-              reportSkillAction('tab_change', {
-                source: 'skills_manager',
-                activeTab,
-                targetTab: 'installed',
-              });
               setActiveTab('installed');
             }}
             className={`relative px-2.5 pb-2.5 pt-0.5 text-[13px] font-semibold transition-colors ${
@@ -1150,11 +896,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
           <button
             type="button"
             onClick={() => {
-              reportSkillAction('tab_change', {
-                source: 'skills_manager',
-                activeTab,
-                targetTab: 'marketplace',
-              });
               setActiveTab('marketplace');
             }}
             className={`relative px-2.5 pb-2.5 pt-0.5 text-[13px] font-semibold transition-colors ${
@@ -1188,13 +929,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
             <button
               type="button"
               onClick={() => {
-                reportSkillAction('market_tag_change', {
-                  source: 'skills_manager',
-                  activeTab,
-                  activeMarketTag,
-                  targetMarketTag: 'all',
-                  resultCount: filteredMarketplaceSkills.length,
-                });
                 setActiveMarketTag('all');
               }}
               className={`rounded-lg px-3 py-1 text-xs font-medium transition-colors border dark:rounded-[6px] dark:text-[13px] ${
@@ -1210,13 +944,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
                 key={tag.id}
                 type="button"
                 onClick={() => {
-                  reportSkillAction('market_tag_change', {
-                    source: 'skills_manager',
-                    activeTab,
-                    activeMarketTag,
-                    targetMarketTag: tag.id,
-                    resultCount: filteredMarketplaceSkills.length,
-                  });
                   setActiveMarketTag(tag.id);
                 }}
                 className={`rounded-lg px-3 py-1 text-xs font-medium transition-colors border dark:rounded-[6px] dark:text-[13px] ${
@@ -1243,15 +970,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
         ) : (
           filteredSkills.map((skill) => {
             const openInstalledDetail = () => {
-              reportSkillAction('open_installed_detail', {
-                source: 'skills_manager',
-                activeTab,
-                resultCount: filteredSkills.length,
-                ...getInstalledSkillAnalyticsParams(
-                  skill,
-                  findMarketplaceForInstalledSkill(skill),
-                ),
-              });
               setSelectedSkillKey(skill.skillKey);
             };
             return (
@@ -1396,16 +1114,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
               <div className="grid grid-cols-[repeat(auto-fill,minmax(280px,1fr))] gap-3">
                 {filteredMarketplaceSkills.map((skill) => {
                   const openMarketplaceDetail = () => {
-                    reportSkillAction('open_marketplace_detail', {
-                      source: 'skills_manager',
-                      activeTab,
-                      activeMarketTag,
-                      resultCount: filteredMarketplaceSkills.length,
-                      ...getMarketplaceSkillAnalyticsParams(
-                        skill,
-                        findInstalledMarketplaceSkill(skill),
-                      ),
-                    });
                     setSelectedMarketplaceSkill(skill);
                     // 定位：技能市场弹窗 URL 为空 —— 打印弹窗实际拿到的那条数据
                     console.warn(
@@ -1513,14 +1221,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
       {selectedMarketplaceSkill && createPortal(
         <Modal
           onClose={() => {
-            reportSkillAction('close_marketplace_detail', {
-              source: 'skills_manager',
-              activeTab,
-              ...getMarketplaceSkillAnalyticsParams(
-                selectedMarketplaceSkill,
-                findInstalledMarketplaceSkill(selectedMarketplaceSkill),
-              ),
-            });
             setSelectedMarketplaceSkill(null);
           }}
           overlayClassName="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
@@ -1540,14 +1240,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
               <button
                 type="button"
                 onClick={() => {
-                  reportSkillAction('close_marketplace_detail', {
-                    source: 'skills_manager',
-                    activeTab,
-                    ...getMarketplaceSkillAnalyticsParams(
-                      selectedMarketplaceSkill,
-                      findInstalledMarketplaceSkill(selectedMarketplaceSkill),
-                    ),
-                  });
                   setSelectedMarketplaceSkill(null);
                 }}
                 className="p-1.5 rounded-lg text-secondary hover:text-foreground hover:bg-surface-raised transition-colors flex-shrink-0"
@@ -1639,14 +1331,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
       {selectedSkill && createPortal(
         <Modal
           onClose={() => {
-            reportSkillAction('close_installed_detail', {
-              source: 'skills_manager',
-              activeTab,
-              ...getInstalledSkillAnalyticsParams(
-                selectedSkill,
-                findMarketplaceForInstalledSkill(selectedSkill),
-              ),
-            });
             setSelectedSkillKey(null);
           }}
           overlayClassName="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
@@ -1666,14 +1350,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
               <button
                 type="button"
                 onClick={() => {
-                  reportSkillAction('close_installed_detail', {
-                    source: 'skills_manager',
-                    activeTab,
-                    ...getInstalledSkillAnalyticsParams(
-                      selectedSkill,
-                      findMarketplaceForInstalledSkill(selectedSkill),
-                    ),
-                  });
                   setSelectedSkillKey(null);
                 }}
                 className="p-1.5 rounded-lg text-secondary hover:text-foreground hover:bg-surface-raised transition-colors flex-shrink-0"
@@ -1807,11 +1483,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
       {isRemoteImportOpen && createPortal(
         <Modal
           onClose={() => {
-            reportSkillAction('remote_import_close', {
-              source: 'skills_manager',
-              importTab,
-              sourceType: 'remote',
-            });
             setIsRemoteImportOpen(false);
             setSkillActionError('');
           }}
@@ -1825,11 +1496,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
               <button
                 type="button"
                 onClick={() => {
-                  reportSkillAction('remote_import_close', {
-                    source: 'skills_manager',
-                    importTab,
-                    sourceType: 'remote',
-                  });
                   setIsRemoteImportOpen(false);
                   setSkillActionError('');
                 }}
@@ -1845,11 +1511,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
                   key={type}
                   type="button"
                   onClick={() => {
-                    reportSkillAction('remote_import_open', {
-                      source: 'skills_manager',
-                      importTab: type,
-                      sourceType: type,
-                    });
                     setImportTab(type);
                     setSkillDownloadSource('');
                     setSkillActionError('');

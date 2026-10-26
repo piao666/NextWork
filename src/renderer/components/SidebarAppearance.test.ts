@@ -185,7 +185,13 @@ test('enterprise name is bold and the bottom enterprise logo is cropped into a c
 
 test('the skills flyout uses matching 16px font glyphs and explicit 400-weight labels', () => {
   const source = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8');
-  const menu = source.slice(source.indexOf('{skillsMenuPosition && ('), source.indexOf("reportSidebarAction('open_agents'"));
+  // 切片终点取紧跟浮层之后的「我的数字员工」按钮点击：原锚点
+  // reportSidebarAction('open_agents') 随埋点一起删除，indexOf 恒为 -1 会让切片退化成
+  // 近乎整文件、哨兵失效（断言仍会通过，但已测不到浮层本身）。锚点失效时直接变红。
+  const menuStart = source.indexOf('{skillsMenuPosition && (');
+  const menuEnd = source.indexOf('onShowAgents();', menuStart);
+  expect(menuEnd).toBeGreaterThan(menuStart);
+  const menu = source.slice(menuStart, menuEnd);
   expect(menu).toContain("icon: 'icon-NW_icon_jineng1'");
   expect(menu).toContain("icon: 'icon-NW_icon_lianjieqi'");
   expect(menu).toContain("icon: 'icon-NW_icon_zhuanjiataojian'");
@@ -197,7 +203,13 @@ test('the skills flyout uses matching 16px font glyphs and explicit 400-weight l
 
 test('skills flyout marks the active view with a blue 9 by 7 check instead of a selected background', () => {
   const source = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8');
-  const menu = source.slice(source.indexOf('{skillsMenuPosition && ('), source.indexOf("reportSidebarAction('open_agents'"));
+  // 切片终点取紧跟浮层之后的「我的数字员工」按钮点击：原锚点
+  // reportSidebarAction('open_agents') 随埋点一起删除，indexOf 恒为 -1 会让切片退化成
+  // 近乎整文件、哨兵失效（断言仍会通过，但已测不到浮层本身）。锚点失效时直接变红。
+  const menuStart = source.indexOf('{skillsMenuPosition && (');
+  const menuEnd = source.indexOf('onShowAgents();', menuStart);
+  expect(menuEnd).toBeGreaterThan(menuStart);
+  const menu = source.slice(menuStart, menuEnd);
   expect(menu).not.toContain('sidebar-navigation-item-selected');
   expect(menu).toContain('sidebar-interactive-row');
   expect(menu).toContain("aria-current={activeView === item.key ? 'page' : undefined}");

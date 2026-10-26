@@ -5,7 +5,6 @@ import { localizeEngineFallbackAssistantText } from '../../services/coworkErrorD
 import type { CoworkMessage, CoworkMessageMetadata } from '../../types/cowork';
 import MarkdownContent from '../MarkdownContent';
 import AssistantMessageMeta from './AssistantMessageMeta';
-import { reportConversationMessageAction } from './conversationAnalytics';
 import ImagePreviewModal, { type ImagePreviewSource } from './ImagePreviewModal';
 import { MEDIA_TOKEN_DISPLAY_RE } from './messageDisplayUtils';
 import ProposedPlanBlock from './ProposedPlanBlock';
@@ -60,15 +59,8 @@ const AssistantMessageItem: React.FC<{
   const displayContent = proposedPlan.visibleText.replace(MEDIA_TOKEN_DISPLAY_RE, '').trimEnd();
   const showMeta = showCopyButton && !deferMeta;
   const handleImageClick = useCallback((image: ImagePreviewSource) => {
-    reportConversationMessageAction({
-      actionType: 'open_message_image',
-      message,
-      params: {
-        messageRole: 'assistant',
-      },
-    });
     setExpandedImage(image);
-  }, [message]);
+  }, []);
   useEffect(() => {
     if (!proposedPlan.didNormalizePlanText) return;
     window.electron?.log?.fromRenderer?.(

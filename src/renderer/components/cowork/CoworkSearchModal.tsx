@@ -5,7 +5,6 @@ import { useSelector } from 'react-redux';
 
 import { coworkService } from '../../services/cowork';
 import { i18nService } from '../../services/i18n';
-import { LogReporterAction, reportYdAnalyzer } from '../../services/logReporter';
 import { RootState } from '../../store';
 import { CoworkSessionStatusValue, type CoworkSessionSummary } from '../../types/cowork';
 import { getAgentDisplayNameById } from '../../utils/agentDisplay';
@@ -15,34 +14,8 @@ import SkinPresentationScope from '../skin/SkinPresentationScope';
 
 const SEARCH_SESSION_LIMIT = 100;
 const SEARCH_DEBOUNCE_MS = 180;
-const TASK_SEARCH_ANALYTICS_SOURCE = 'home_task_search';
 
 const getSessionAgentId = (session: CoworkSessionSummary) => session.agentId?.trim() || AgentId.Main;
-
-const getSessionAgentType = (session: CoworkSessionSummary): 'main' | 'custom' =>
-  getSessionAgentId(session) === AgentId.Main ? 'main' : 'custom';
-
-const reportTaskSearchAction = (
-  actionType: string,
-  options: {
-    agentType?: 'main' | 'custom';
-    hasQuery?: boolean;
-    isCurrentSession?: boolean;
-    resultCount?: number;
-    sessionStatus?: string;
-  } = {},
-): void => {
-  void reportYdAnalyzer({
-    action: LogReporterAction.TaskSearchAction,
-    source: TASK_SEARCH_ANALYTICS_SOURCE,
-    actionType,
-    hasQuery: options.hasQuery,
-    resultCount: options.resultCount,
-    isCurrentSession: options.isCurrentSession,
-    sessionStatus: options.sessionStatus,
-    agentType: options.agentType,
-  });
-};
 
 const mergeUniqueSessions = (
   primary: CoworkSessionSummary[],
@@ -105,8 +78,6 @@ const CoworkSearchModal: React.FC<CoworkSearchModalProps> = ({
   const [activeIndex, setActiveIndex] = useState(0);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const requestIdRef = useRef(0);
-  const reportedOpenRef = useRef(false);
-  const reportedEmptyResultKeyRef = useRef<string | null>(null);
   const navigationSourceRef = useRef<'keyboard' | 'pointer'>('keyboard');
 
   const displayedSessions = useMemo(() => {
@@ -140,13 +111,6 @@ const CoworkSearchModal: React.FC<CoworkSearchModalProps> = ({
 
   useEffect(() => {
     if (isOpen) {
-      if (!reportedOpenRef.current) {
-        reportedOpenRef.current = true;
-        reportTaskSearchAction('open', {
-          hasQuery: false,
-          resultCount: sessions.length,
-        });
-      }
       requestAnimationFrame(() => {
         searchInputRef.current?.focus();
         searchInputRef.current?.select();
@@ -157,9 +121,7 @@ const CoworkSearchModal: React.FC<CoworkSearchModalProps> = ({
     setSearchQuery('');
     setDebouncedSearchQuery('');
     setSearchResultQuery('');
-    reportedOpenRef.current = false;
-    reportedEmptyResultKeyRef.current = null;
-  }, [isOpen, sessions.length]);
+  }, [isOpen]);
 
   useEffect(() => {
     if (!isOpen) {
@@ -212,24 +174,13 @@ const CoworkSearchModal: React.FC<CoworkSearchModalProps> = ({
   }, [displayedSessions]);
 
   const handleSelectSession = useCallback(async (session: CoworkSessionSummary) => {
-    reportTaskSearchAction('select_result', {
-      agentType: getSessionAgentType(session),
-      hasQuery: searchQuery.trim().length > 0,
-      isCurrentSession: session.id === currentSessionId,
-      resultCount: displayedSessions.length,
-      sessionStatus: session.status,
-    });
     await onSelectSession(session);
     onClose();
-  }, [currentSessionId, displayedSessions.length, onClose, onSelectSession, searchQuery]);
+  }, [onClose, onSelectSession]);
 
   const handleClose = useCallback(() => {
-    reportTaskSearchAction('close', {
-      hasQuery: searchQuery.trim().length > 0,
-      resultCount: displayedSessions.length,
-    });
     onClose();
-  }, [displayedSessions.length, onClose, searchQuery]);
+  }, [onClose]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -261,17 +212,6 @@ const CoworkSearchModal: React.FC<CoworkSearchModalProps> = ({
     document.addEventListener('keydown', handleKeyDown);
     return () => document.removeEventListener('keydown', handleKeyDown);
   }, [activeIndex, displayedSessions, handleClose, handleSelectSession, isOpen]);
-
-  useEffect(() => {
-    if (!isOpen || isLoading || displayedSessions.length > 0) return;
-    const emptyResultKey = `${searchQuery.trim().length > 0 ? 'query' : 'recent'}:${searchResultQuery}`;
-    if (reportedEmptyResultKeyRef.current === emptyResultKey) return;
-    reportedEmptyResultKeyRef.current = emptyResultKey;
-    reportTaskSearchAction('empty_result', {
-      hasQuery: searchQuery.trim().length > 0,
-      resultCount: 0,
-    });
-  }, [displayedSessions.length, isLoading, isOpen, searchQuery, searchResultQuery]);
 
   if (!isOpen) return null;
 

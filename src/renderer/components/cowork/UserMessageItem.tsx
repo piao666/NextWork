@@ -26,7 +26,6 @@ import { parseUserMessageForDisplay } from '../../utils/userMessageDisplay';
 import GoalIcon from '../icons/GoalIcon';
 import SidebarKitsIcon from '../icons/SidebarKitsIcon';
 import SkillIcon from '../icons/SkillIcon';
-import { reportConversationMessageAction } from './conversationAnalytics';
 import ImagePreviewModal, { type ImagePreviewSource } from './ImagePreviewModal';
 import {
   COWORK_DETAIL_CONTENT_CLASS,
@@ -291,24 +290,12 @@ const UserMessageItem: React.FC<{
   const displayImageAttachments = allImageAttachments;
   const hasCapabilityBadges = messageKitReferences.length > 0 || messageSkills.length > 0;
   const handleImagePreviewOpen = useCallback((image: ImagePreviewSource) => {
-    reportConversationMessageAction({
-      actionType: 'open_message_image',
-      message,
-    });
     setExpandedImage(image);
-  }, [message]);
+  }, []);
   const handleReEditClick = useCallback(() => {
-    reportConversationMessageAction({
-      actionType: 'reedit_user_message',
-      message,
-    });
     onReEdit?.(message);
   }, [message, onReEdit]);
   const handleResendClick = useCallback(() => {
-    reportConversationMessageAction({
-      actionType: 'resend_user_message',
-      message,
-    });
     onResend?.(message);
   }, [message, onResend]);
 
@@ -432,15 +419,6 @@ const UserMessageItem: React.FC<{
                   )}
                   <CopyButton
                     content={message.content}
-                    onCopy={(result) => reportConversationMessageAction({
-                      actionType: 'copy_message',
-                      message,
-                      params: {
-                        result,
-                        copySource: 'user_message',
-                        copiedLength: message.content.length,
-                      },
-                    })}
                   />
                 </div>
                 {isGoalSettingMessage && (

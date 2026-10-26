@@ -80,7 +80,6 @@ import CoworkPromptInput, { type CoworkPromptInputRef } from './CoworkPromptInpu
 import CoworkSessionDetail from './CoworkSessionDetail';
 import { createDirectTypewriter } from './directTypewriter';
 import EnginePreparingPanel from './EnginePreparingPanel';
-import { reportPromptTemplateAction } from './promptAnalytics';
 import { buildCoworkSystemPrompt } from './skillSystemPrompt';
 import { useHomePromptLayout } from './useHomePromptLayout';
 
@@ -266,9 +265,6 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   const [failedHomeEmblemUrl, setFailedHomeEmblemUrl] = useState<string | null>(null);
   const shouldUseHomeEmblem = currentAgentId === 'main'
     && Boolean(homeEmblemUrl && failedHomeEmblemUrl !== homeEmblemUrl);
-  const homeDraftCollaborationMode = useSelector((state: RootState) => (
-    state.cowork.draftCollaborationModes.__home__ || CoworkCollaborationMode.Default
-  ));
   const mediaSelection = useSelector((state: RootState) => {
     const key = currentSession?.id || '__home__';
     return state.cowork.mediaSelection[key];
@@ -1516,24 +1512,6 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     const action = quickActions.find(a => a.id === actionId);
     if (action) {
       const targetSkill = skills.find(s => s.skillKey === action.skillMapping);
-      console.debug(`[CoworkView] reporting prompt template analytics: template_card_click ${action.id}`);
-      reportPromptTemplateAction({
-        templateActionType: 'template_card_click',
-        templateId: action.id,
-        templateName: action.label,
-        templateIndex: quickActions.findIndex(item => item.id === action.id),
-        mappedSkillId: action.skillMapping,
-        mappedSkillName: targetSkill?.name,
-        hasAutoEnabledSkill: Boolean(targetSkill),
-        params: {
-          promptCount: action.prompts.length,
-          modelId: currentAgentSelectedModel?.id,
-          modelName: currentAgentSelectedModel?.name,
-          agentId: currentAgentId,
-          isMainAgent: currentAgentId === 'main',
-          isPlanMode: homeDraftCollaborationMode === CoworkCollaborationMode.Plan,
-        },
-      });
       if (targetSkill) {
         dispatch(setActiveSkillIds([targetSkill.skillKey]));
       }
@@ -1626,32 +1604,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   }, [activeSkillIds, dispatch, quickActions, selectedActionId, skills]);
 
   // Handle prompt selection from QuickAction
-  const handleQuickActionPromptSelect = (prompt: string, promptId?: string) => {
-    if (selectedAction) {
-      const selectedPrompt = selectedAction.prompts.find(item => item.id === promptId);
-      const targetSkill = skills.find(skill => skill.skillKey === selectedAction.skillMapping);
-      console.debug(`[CoworkView] reporting prompt template analytics: template_prompt_click ${selectedAction.id}/${promptId ?? 'unknown'}`);
-      reportPromptTemplateAction({
-        templateActionType: 'template_prompt_click',
-        templateId: selectedAction.id,
-        templateName: selectedAction.label,
-        templateIndex: quickActions.findIndex(item => item.id === selectedAction.id),
-        mappedSkillId: selectedAction.skillMapping,
-        mappedSkillName: targetSkill?.name,
-        promptId,
-        promptName: selectedPrompt?.label,
-        promptIndex: selectedAction.prompts.findIndex(item => item.id === promptId),
-        promptLength: prompt.length,
-        hasAutoEnabledSkill: activeSkillIds.includes(selectedAction.skillMapping),
-        params: {
-          modelId: currentAgentSelectedModel?.id,
-          modelName: currentAgentSelectedModel?.name,
-          agentId: currentAgentId,
-          isMainAgent: currentAgentId === 'main',
-          isPlanMode: homeDraftCollaborationMode === CoworkCollaborationMode.Plan,
-        },
-      });
-    }
+  const handleQuickActionPromptSelect = (prompt: string) => {
     // Fill the prompt into input
     promptInputRef.current?.setValue(prompt, 'template');
     promptInputRef.current?.focus();

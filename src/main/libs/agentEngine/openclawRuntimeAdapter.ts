@@ -22,10 +22,6 @@ import {
   OpenClawSessionReasoningLevel,
 } from '../../../common/openclawSession';
 import {
-  PromptAnalyticsConversationState,
-  type PromptAnalyticsConversationState as PromptAnalyticsConversationStateValue,
-} from '../../../shared/analytics/constants';
-import {
   type AgentBrowserToolEvent,
   AgentBrowserToolPhase,
   type BrowserControlGatewayRequest,
@@ -912,12 +908,6 @@ const collectGeneratedSkillCatalogReadIds = (messages: unknown[]): Set<string> =
 
 type OpenClawRuntimeAdapterOptions = {
   normalizeModelRef?: (modelRef: string) => string;
-  onChannelPromptSubmit?: (event: {
-    agentId: string;
-    conversationState: PromptAnalyticsConversationStateValue;
-    isMainAgent: boolean;
-    platform: string;
-  }) => void;
   onGatewayClientReady?: () => void;
   onBrowserToolEvent?: (event: AgentBrowserToolEvent) => void;
   resolveSkillFilterKeys?: (ids: readonly string[]) => string[];
@@ -1311,8 +1301,6 @@ type ActiveTurn = {
   startedAtMs: number;
   firstResponseTiming: FirstResponseTiming;
   knownRunIds: Set<string>;
-  /** Prevents duplicate IM prompt analytics when a later event supplies the real run id. */
-  promptAnalyticsReported?: boolean;
   assistantMessageId: string | null;
   committedAssistantText: string;
   /** Last visible assistant segment finalized before a tool call. */
@@ -4392,7 +4380,6 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    * machinery: no local "[定时]" row may be created for them from any path.
    */
   private readonly systemOwnedCronJobIds = new Set<string>();
-  private readonly reportedChannelPromptRunIds = new Set<string>();
   private channelPollingTimer: ReturnType<typeof setInterval> | null = null;
   private channelEventReconcileTimer: ReturnType<typeof setTimeout> | null = null;
   private channelSessionPollInFlight: Promise<void> | null = null;
@@ -4410,7 +4397,6 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    * 赶在判定之前生效。过期只是让判定回到旧行为，不会漏判 —— 下一轮轮询还会再判。
    */
   private static readonly USER_TURN_START_GRACE_MS = 15_000;
-  private static readonly REPORTED_CHANNEL_PROMPT_RUN_ID_LIMIT = 2_000;
   private static readonly EMPTY_POLLED_MAIN_SESSION_CACHE_LIMIT = 64;
   private static readonly GATEWAY_SESSION_SUBSCRIBE_TIMEOUT_MS = 5_000;
   /** Delay before pulling a cron delivery mirror into the mapped conversation,
@@ -12130,9 +12116,9 @@ this.logAssistantModelLabel(
     if (isNewlyKnownSession) {
       this.notifySessionsChanged(sessionId);
     }
-    if (phase === AgentLifecyclePhase.Start && runId) {
-      this.reportChannelPromptSubmit(sessionId, sessionKey, runId, activeTurn);
-    }
+    // 这里原本还有一次渠道会话埋点上报（reportChannelPromptSubmit）。该埋点连同
+    // 它依赖的 PromptAnalyticsConversationState 一起被删除，调用点此前漏删，
+    // 导致 tsc 报 TS2339 挡住整个 compile:electron。整块一并去掉。
     // 渠道会话在 app 侧没有实时流：引擎把该 run 的事件发给 connector 自己，不向本地
     // 客户端广播，所以助手的回复只能靠历史同步补。此前唯一的补偿是每
     // CHANNEL_POLL_INTERVAL_MS 一轮的轮询，turn 一结束就得等下一轮才可能上屏。
@@ -19524,73 +19510,7 @@ this.logAssistantModelLabel(
 
     // For channel sessions, prefetch user messages before streaming starts
     if (isChannel) {
-      this.reportChannelPromptSubmit(sessionId, sessionKey, turnRunId, activeTurn);
       void this.prefetchChannelUserMessages(sessionId, sessionKey);
-    }
-  }
-
-  private rememberReportedChannelPromptRunId(runId: string): void {
-    if (!runId) return;
-    this.reportedChannelPromptRunIds.add(runId);
-    while (
-      this.reportedChannelPromptRunIds.size
-      > OpenClawRuntimeAdapter.REPORTED_CHANNEL_PROMPT_RUN_ID_LIMIT
-    ) {
-      const oldestRunId = this.reportedChannelPromptRunIds.values().next().value;
-      if (typeof oldestRunId !== 'string') break;
-      this.reportedChannelPromptRunIds.delete(oldestRunId);
-    }
-  }
-
-  private reportChannelPromptSubmit(
-    sessionId: string,
-    sessionKey: string,
-    runId: string,
-    activeTurn?: ActiveTurn,
-  ): void {
-    const onChannelPromptSubmit = this.options.onChannelPromptSubmit;
-    if (!onChannelPromptSubmit || !this.channelSessionSync) return;
-
-    try {
-      if (this.heartbeatSessionKeys.has(sessionKey)) return;
-
-      const channel = parseChannelSessionKey(sessionKey);
-      if (!channel || !this.channelSessionSync.isCurrentBindingKey(sessionKey)) return;
-
-      const normalizedRunId = runId.trim();
-      if (activeTurn?.promptAnalyticsReported) {
-        this.rememberReportedChannelPromptRunId(normalizedRunId);
-        return;
-      }
-      if (normalizedRunId && this.reportedChannelPromptRunIds.has(normalizedRunId)) {
-        if (activeTurn) activeTurn.promptAnalyticsReported = true;
-        return;
-      }
-
-      const session = this.store.getSession(sessionId);
-      if (!session) return;
-
-      const agentId = session.agentId?.trim() || extractAgentIdFromKey(sessionKey) || 'main';
-      const conversationState = session.messages.some(message => message.type === 'assistant')
-        ? PromptAnalyticsConversationState.ContinueSession
-        : PromptAnalyticsConversationState.NewTask;
-
-      this.rememberReportedChannelPromptRunId(normalizedRunId);
-      if (activeTurn) activeTurn.promptAnalyticsReported = true;
-
-      onChannelPromptSubmit({
-        agentId,
-        conversationState,
-        isMainAgent: agentId === 'main',
-        platform: channel.platform,
-      });
-    } catch (error) {
-      const errorName = error instanceof Error && error.name.trim()
-        ? error.name.trim()
-        : 'UnknownError';
-      console.warn(
-        `[OpenClawRuntime] failed to report IM prompt submission analytics (${errorName})`,
-      );
     }
   }
 

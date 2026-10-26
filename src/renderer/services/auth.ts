@@ -1,6 +1,4 @@
 import {
-  type AuthLifecycleEvent,
-  AuthLifecycleEventType,
   type AuthLoginResult,
   type AuthSessionChangedEvent,
   AuthSessionStatus,
@@ -33,7 +31,6 @@ import {
   pickPrimaryEnterpriseRole,
 } from '../utils/enterpriseRole';
 import { i18nService } from './i18n';
-import { LogReporterAction, reportYdAnalyzer } from './logReporter';
 import { localStore } from './store';
 import { websocketService } from './websocket';
 
@@ -283,20 +280,6 @@ const writeAuthRendererLog = (
   }
 };
 
-const reportAuthLifecycleEvent = (event: AuthLifecycleEvent): void => {
-  void reportYdAnalyzer({
-    action: LogReporterAction.AuthLifecycle,
-    event_type: event.eventType,
-    outcome: event.outcome,
-    reason: 'reason' in event ? event.reason : undefined,
-    duration_ms: 'durationMs' in event ? event.durationMs : undefined,
-    failure_kind: 'failureKind' in event ? event.failureKind : undefined,
-    http_status: 'httpStatus' in event ? event.httpStatus : undefined,
-    error_code: 'errorCode' in event ? event.errorCode : undefined,
-    joined_requests: 'joinedRequests' in event ? event.joinedRequests : undefined,
-  });
-};
-
 export function mapPricingCatalogTextModelsToServerModels(
   textModels: PricingCatalogTextModel[],
 ): Model[] {
@@ -396,7 +379,6 @@ export function mapAvailableServerModelsToModels(
 
 class AuthService {
   private unsubCallback: (() => void) | null = null;
-  private unsubLifecycleEvent: (() => void) | null = null;
   private unsubQuotaChanged: (() => void) | null = null;
   private unsubSessionChanged: (() => void) | null = null;
   private unsubWindowState: (() => void) | null = null;
@@ -442,7 +424,6 @@ class AuthService {
     this.unsubSessionChanged = window.electron.auth.onSessionChanged(event => {
       void this.handleSessionChanged(event);
     });
-    this.unsubLifecycleEvent = window.electron.auth.onLifecycleEvent(reportAuthLifecycleEvent);
     this.unsubQuotaChanged = window.electron.auth.onQuotaChanged(() => {
       this.refreshQuota();
       void this.fetchProfileSummary();
@@ -568,7 +549,7 @@ class AuthService {
         // 旧版企业账号登录只写 user_config，portal auth slice 从未初始化，
         // 导致文件云端/站点把这些已登录账号当未登录。这里预热一次 portal auth，
         // 把账号快照持久化到 auth_user 并填充 state.auth（不清理失败无副作用）。
-        void this.refreshAuthState({ reportLifecycle: false });
+        void this.refreshAuthState();
         return;
       }
 
@@ -581,7 +562,6 @@ class AuthService {
       if (!handledPendingCode) {
         await this.refreshAuthState({
           clearOnFailure: true,
-          reportLifecycle: true,
         });
       }
     } catch (error) {
@@ -589,10 +569,6 @@ class AuthService {
       store.dispatch(setAuthTemporarilyUnavailable({
         hasCredentials: store.getState().auth.isLoggedIn,
       }));
-      reportAuthLifecycleEvent({
-        eventType: AuthLifecycleEventType.Restore,
-        outcome: AuthSessionStatus.TemporarilyUnavailable,
-      });
     }
   }
 
@@ -680,7 +656,6 @@ class AuthService {
   async refreshAuthState(
     options: {
       clearOnFailure?: boolean;
-      reportLifecycle?: boolean;
     } = {},
   ): Promise<AuthStateRefreshResult> {
     try {
@@ -689,12 +664,6 @@ class AuthService {
         store.dispatch(setLoggedIn({ user: result.user, quota: result.quota }));
         await this.loadServerModels();
         void this.fetchProfileSummary();
-        if (options.reportLifecycle) {
-          reportAuthLifecycleEvent({
-            eventType: AuthLifecycleEventType.Restore,
-            outcome: AuthSessionStatus.Authenticated,
-          });
-        }
         return { isLoggedIn: true, user: result.user, quota: result.quota ?? null };
       }
 
@@ -703,12 +672,6 @@ class AuthService {
           ? AuthSessionStatus.TemporarilyUnavailable
           : AuthSessionStatus.Unauthenticated
       );
-      if (options.reportLifecycle) {
-        reportAuthLifecycleEvent({
-          eventType: AuthLifecycleEventType.Restore,
-          outcome: status,
-        });
-      }
 
       if (status === AuthSessionStatus.TemporarilyUnavailable) {
         store.dispatch(setAuthTemporarilyUnavailable({
@@ -724,12 +687,6 @@ class AuthService {
       store.dispatch(setAuthTemporarilyUnavailable({
         hasCredentials: store.getState().auth.isLoggedIn,
       }));
-      if (options.reportLifecycle) {
-        reportAuthLifecycleEvent({
-          eventType: AuthLifecycleEventType.Restore,
-          outcome: AuthSessionStatus.TemporarilyUnavailable,
-        });
-      }
     }
 
     const current = store.getState().auth;
@@ -1154,8 +1111,6 @@ class AuthService {
   destroy() {
     this.unsubCallback?.();
     this.unsubCallback = null;
-    this.unsubLifecycleEvent?.();
-    this.unsubLifecycleEvent = null;
     this.unsubQuotaChanged?.();
     this.unsubQuotaChanged = null;
     this.unsubSessionChanged?.();

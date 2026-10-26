@@ -2,7 +2,6 @@ import { XMarkIcon } from '@heroicons/react/24/outline';
 import { AgentLegacyIdentityCleanupStatus } from '@shared/agent';
 import type { Platform } from '@shared/platform';
 import { PlatformRegistry } from '@shared/platform';
-import { ProviderName } from '@shared/providers';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
@@ -10,12 +9,10 @@ import { agentService } from '../../services/agent';
 import { coworkService } from '../../services/cowork';
 import { i18nService } from '../../services/i18n';
 import { imService } from '../../services/im';
-import { LogReporterAction, reportYdAnalyzer } from '../../services/logReporter';
 import { RootState } from '../../store';
 import type { Model } from '../../store/slices/modelSlice';
 import type { Agent } from '../../types/agent';
 import type { DingTalkInstanceConfig, DiscordInstanceConfig, FeishuInstanceConfig, IMGatewayConfig, NimInstanceConfig, PopoInstanceConfig, QQInstanceConfig, TelegramInstanceConfig, WecomInstanceConfig } from '../../types/im';
-import type { Skill } from '../../types/skill';
 import { getAgentDisplayName, getAgentDisplayNameById, isDefaultAgentId } from '../../utils/agentDisplay';
 import { resolveOpenClawModelRef, toOpenClawModelRef } from '../../utils/openclawModelRef';
 import { getVisibleIMPlatforms } from '../../utils/regionFilter';
@@ -35,42 +32,9 @@ const MULTI_INSTANCE_PLATFORMS: MultiInstancePlatform[] = ['dingtalk', 'feishu',
 const isMultiInstancePlatform = (platform: Platform): platform is MultiInstancePlatform =>
   MULTI_INSTANCE_PLATFORMS.includes(platform as MultiInstancePlatform);
 
-type AgentSettingsActionType =
-  | 'open'
-  | 'close'
-  | 'tab_change'
-  | 'save_submit'
-  | 'save_success'
-  | 'save_failed'
-  | 'discard_confirm_open'
-  | 'discard_confirm_submit'
-  | 'discard_confirm_cancel';
-
-const AGENT_SETTINGS_ANALYTICS_SOURCE = 'agent_settings_panel';
-
 // 与「我的员工」编辑页（AgentsView）和新建数字员工弹窗（AgentCreateModal）保持同一套长度规则
 const AGENT_NAME_MAX_LENGTH = 20;
 const AGENT_DESCRIPTION_MAX_LENGTH = 100;
-
-const serializeAnalyticsList = (values: string[]): string | undefined => {
-  const normalizedValues = values
-    .map(value => value.trim())
-    .filter(Boolean);
-  return normalizedValues.length > 0 ? normalizedValues.join(',') : undefined;
-};
-
-const getModelAnalyticsSource = (model: Model | null): 'package' | 'custom' | undefined => {
-  if (!model) return undefined;
-  if (model.isServerModel || model.providerKey === ProviderName.LobsteraiServer) {
-    return 'package';
-  }
-  return 'custom';
-};
-
-const getModelSelectorGroup = (model: Model | null): 'server' | 'user' | undefined => {
-  if (!model) return undefined;
-  return model.isServerModel || model.providerKey === ProviderName.LobsteraiServer ? 'server' : 'user';
-};
 
 interface AgentSettingsPanelProps {
   agentId: string | null;
@@ -82,7 +46,6 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
   const agents = useSelector((state: RootState) => state.agent.agents);
   const availableModels = useSelector((state: RootState) => state.model.availableModels);
   const defaultSelectedModel = useSelector((state: RootState) => state.model.defaultSelectedModel);
-  const skills = useSelector((state: RootState) => state.skill.skills);
   const [, setAgent] = useState<Agent | null>(null);
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
@@ -99,7 +62,6 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [showUnsavedConfirm, setShowUnsavedConfirm] = useState(false);
   const [activeTab, setActiveTab] = useState<AgentDetailTab>(AgentDetailTab.Prompt);
-  const openedAgentIdRef = useRef<string | null>(null);
 
   // IM binding state �?keys are platform names or `platform:<instanceId>` for multi-instance platforms.
   const [imConfig, setImConfig] = useState<IMGatewayConfig | null>(null);
@@ -157,80 +119,6 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
     subagentAllowAgentIds,
     systemPrompt,
     userInfo,
-    workingDirectory,
-  ]);
-
-  const getSelectedSkills = useCallback((): Skill[] => (
-    skillIds
-      .map(skillId => skills.find(skill => skill.skillKey === skillId))
-      .filter((skill): skill is Skill => Boolean(skill))
-  ), [skillIds, skills]);
-
-  const getImPlatformsForAnalytics = useCallback((): string[] => {
-    const platforms = new Set<string>();
-    boundKeys.forEach((key) => {
-      const platform = key.split(':')[0]?.trim();
-      if (platform) {
-        platforms.add(platform);
-      }
-    });
-    return Array.from(platforms).sort();
-  }, [boundKeys]);
-
-  const reportAgentSettingsAction = useCallback((
-    actionType: AgentSettingsActionType,
-    options: {
-      activeTab?: AgentDetailTab;
-      changedFields?: string[];
-      includeConfigDetails?: boolean;
-      isDirty?: boolean;
-      result?: 'success' | 'failed';
-      targetTab?: AgentDetailTab;
-    } = {},
-  ): void => {
-    const changedFields = options.changedFields ?? [];
-    const selectedSkills = options.includeConfigDetails ? getSelectedSkills() : [];
-    const imPlatforms = options.includeConfigDetails ? getImPlatformsForAnalytics() : [];
-    console.debug(`[AgentSettingsPanel] reporting analytics action ${actionType}`);
-    void reportYdAnalyzer({
-      action: LogReporterAction.AgentSettingsAction,
-      source: AGENT_SETTINGS_ANALYTICS_SOURCE,
-      actionType,
-      agentType: isDefaultAgentId(agentId) ? 'main' : 'custom',
-      activeTab: options.activeTab ?? activeTab,
-      targetTab: options.targetTab,
-      isDirty: options.isDirty,
-      changedFieldCount: changedFields.length,
-      changedFields: changedFields.length > 0 ? changedFields.join(',') : undefined,
-      skillCount: skillIds.length,
-      imBindingCount: boundKeys.size,
-      hasModel: Boolean(model),
-      hasWorkingDirectory: workingDirectory.trim().length > 0,
-      result: options.result,
-      modelId: options.includeConfigDetails ? model?.id : undefined,
-      modelName: options.includeConfigDetails ? model?.name : undefined,
-      modelSource: options.includeConfigDetails ? getModelAnalyticsSource(model) : undefined,
-      providerKey: options.includeConfigDetails ? model?.providerKey : undefined,
-      provider: options.includeConfigDetails ? model?.provider : undefined,
-      selectorGroup: options.includeConfigDetails ? getModelSelectorGroup(model) : undefined,
-      skillIds: options.includeConfigDetails ? serializeAnalyticsList(selectedSkills.map(skill => skill.skillKey)) : undefined,
-      skillNames: options.includeConfigDetails ? serializeAnalyticsList(selectedSkills.map(skill => skill.name)) : undefined,
-      builtInSkillCount: options.includeConfigDetails
-        ? selectedSkills.filter(skill => skill.isBuiltIn).length
-        : undefined,
-      customSkillCount: options.includeConfigDetails
-        ? selectedSkills.filter(skill => !skill.isBuiltIn).length
-        : undefined,
-      imPlatforms: options.includeConfigDetails ? serializeAnalyticsList(imPlatforms) : undefined,
-    });
-  }, [
-    activeTab,
-    agentId,
-    boundKeys.size,
-    getImPlatformsForAnalytics,
-    getSelectedSkills,
-    model,
-    skillIds.length,
     workingDirectory,
   ]);
 
@@ -318,63 +206,28 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
     };
   }, [agentId, availableModels, defaultSelectedModel]);
 
-  useEffect(() => {
-    if (!agentId) {
-      openedAgentIdRef.current = null;
-      return;
-    }
-    if (openedAgentIdRef.current === agentId) return;
-    openedAgentIdRef.current = agentId;
-    reportAgentSettingsAction('open', {
-      activeTab: AgentDetailTab.Identity,
-      isDirty: false,
-    });
-  }, [agentId, reportAgentSettingsAction]);
-
-  const isDirty = useCallback((): boolean => {
-    return getChangedFields().length > 0;
-  }, [getChangedFields]);
-
   if (!agentId) return null;
 
   const handleClose = () => {
     const changedFields = getChangedFields();
     if (changedFields.length > 0) {
-      reportAgentSettingsAction('discard_confirm_open', {
-        changedFields,
-        isDirty: true,
-      });
       setShowUnsavedConfirm(true);
     } else {
-      reportAgentSettingsAction('close', { isDirty: false });
       onClose();
     }
   };
 
   const handleConfirmDiscard = () => {
-    reportAgentSettingsAction('discard_confirm_submit', {
-      changedFields: getChangedFields(),
-      isDirty: true,
-    });
     setShowUnsavedConfirm(false);
     onClose();
   };
 
   const handleCancelDiscard = () => {
-    reportAgentSettingsAction('discard_confirm_cancel', {
-      changedFields: getChangedFields(),
-      isDirty: true,
-    });
     setShowUnsavedConfirm(false);
   };
 
   const handleTabChange = (targetTab: AgentDetailTab) => {
     if (targetTab === activeTab) return;
-    reportAgentSettingsAction('tab_change', {
-      activeTab,
-      isDirty: isDirty(),
-      targetTab,
-    });
     setActiveTab(targetTab);
   };
 
@@ -382,11 +235,6 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
     // 与「我的员工」编辑页 / 新建数字员工弹窗同一套规则：名称、描述均为必填
     if (!name.trim() || !description.trim()) return;
     const changedFields = getChangedFields();
-    reportAgentSettingsAction('save_submit', {
-      changedFields,
-      includeConfigDetails: true,
-      isDirty: changedFields.length > 0,
-    });
     setSaving(true);
     try {
       const result = await agentService.updateAgent(agentId, {
@@ -410,12 +258,6 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
             }),
       });
       if (!result) {
-        reportAgentSettingsAction('save_failed', {
-          changedFields,
-          includeConfigDetails: true,
-          isDirty: changedFields.length > 0,
-          result: 'failed',
-        });
         window.dispatchEvent(new CustomEvent('app:showToast', { detail: i18nService.t('agentSaveFailed') }));
         return;
       }
@@ -431,12 +273,6 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
       if (bootstrapWrites.length > 0) {
         const bootstrapSaved = await Promise.all(bootstrapWrites);
         if (bootstrapSaved.some((saved) => !saved)) {
-          reportAgentSettingsAction('save_failed', {
-            changedFields,
-            includeConfigDetails: true,
-            isDirty: changedFields.length > 0,
-            result: 'failed',
-          });
           window.dispatchEvent(new CustomEvent('app:showToast', { detail: i18nService.t('agentSaveFailed') }));
           return;
         }
@@ -479,20 +315,8 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
         });
         await imService.saveAndSyncConfig();
       }
-      reportAgentSettingsAction('save_success', {
-        changedFields,
-        includeConfigDetails: true,
-        isDirty: false,
-        result: 'success',
-      });
       onClose();
     } catch {
-      reportAgentSettingsAction('save_failed', {
-        changedFields,
-        includeConfigDetails: true,
-        isDirty: changedFields.length > 0,
-        result: 'failed',
-      });
       window.dispatchEvent(new CustomEvent('app:showToast', { detail: i18nService.t('agentSaveFailed') }));
     } finally {
       setSaving(false);

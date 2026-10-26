@@ -147,7 +147,6 @@ import {
   UserAttachmentPanelContent,
   type UserAttachmentPreviewPayload,
 } from '../artifacts';
-import { reportArtifactPreviewAction } from '../artifacts/artifactAnalytics';
 // 分享已切自研 nextclaw-server(见《分享功能切换自研服务端-前端对接文档》),重新挂载 Provider 放开分享入口。
 import { ArtifactFileShareProvider } from '../artifacts/ArtifactFileShareController';
 import {
@@ -165,12 +164,6 @@ import type { AgentSelectorOption } from './AgentContextAvatar';
 import AssistantTurnBlock, { ContextCompactionDivider } from './AssistantTurnBlock';
 import { type CoworkOpenShareOptionsEventDetail, CoworkUiEvent } from './constants';
 import ContextUsageIndicator from './ContextUsageIndicator';
-import {
-  bucketCount,
-  bucketDistance,
-  bucketLength,
-  reportConversationNavigationAction,
-} from './conversationAnalytics';
 import {
   canScrollElementInWheelDirection,
   isWheelScrollingAwayFromBottom,
@@ -1828,18 +1821,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const [isExportingDiagnostics, setIsExportingDiagnostics] = useState(false);
   const [showExportOptions, setShowExportOptions] = useState(false);
 
-  const getConversationControlAnalyticsParams = useCallback(() => ({
-    sessionMessageCountBucket: bucketCount(currentSession?.messages.length ?? 0),
-    totalMessageCountBucket: bucketCount(currentSession?.totalMessages ?? currentSession?.messages.length ?? 0),
-    isStreaming,
-    isSessionBusy,
-  }), [
-    currentSession?.messages.length,
-    currentSession?.totalMessages,
-    isSessionBusy,
-    isStreaming,
-  ]);
-
   useEffect(() => {
     userDetachedFromBottomRef.current = false;
     updateShouldAutoScroll(true);
@@ -1852,57 +1833,28 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     }
     if (isContextBusy) {
       console.debug('[CoworkSessionDetail] manual context compaction was ignored because compaction is already running.');
-      reportConversationNavigationAction({
-        actionType: 'context_compact_blocked',
-        params: {
-          ...getConversationControlAnalyticsParams(),
-          reason: 'context_busy',
-        },
-      });
       return;
     }
     if (isSessionBusy || currentSession.status === CoworkSessionStatusValue.Running) {
       console.debug('[CoworkSessionDetail] manual context compaction was ignored because the session is still running.');
-      reportConversationNavigationAction({
-        actionType: 'context_compact_blocked',
-        params: {
-          ...getConversationControlAnalyticsParams(),
-          reason: 'session_running',
-        },
-      });
       window.dispatchEvent(new CustomEvent('app:showToast', {
         detail: i18nService.t('coworkContextCompactBlockedRunning'),
       }));
       return;
     }
     console.debug('[CoworkSessionDetail] manual context compaction confirmation toggled.');
-    setShowCompactConfirm(prev => {
-      const targetOpen = !prev;
-      reportConversationNavigationAction({
-        actionType: targetOpen ? 'context_compact_confirm_open' : 'context_compact_confirm_close',
-        params: {
-          ...getConversationControlAnalyticsParams(),
-          targetOpen,
-        },
-      });
-      return targetOpen;
-    });
+    setShowCompactConfirm(prev => !prev);
   }, [
     currentSession?.id,
     currentSession?.status,
-    getConversationControlAnalyticsParams,
     isContextBusy,
     isSessionBusy,
   ]);
 
   const handleCancelCompactContext = useCallback(() => {
     console.debug('[CoworkSessionDetail] manual context compaction was canceled by the user.');
-    reportConversationNavigationAction({
-      actionType: 'context_compact_cancel',
-      params: getConversationControlAnalyticsParams(),
-    });
     setShowCompactConfirm(false);
-  }, [getConversationControlAnalyticsParams]);
+  }, []);
 
   const handleConfirmCompactContext = useCallback(() => {
     if (!currentSession?.id) {
@@ -1911,13 +1863,9 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       return;
     }
     console.log(`[CoworkSessionDetail] manual context compaction confirmed for session ${currentSession.id}.`);
-    reportConversationNavigationAction({
-      actionType: 'context_compact_confirm',
-      params: getConversationControlAnalyticsParams(),
-    });
     setShowCompactConfirm(false);
     void coworkService.compactContext(currentSession.id);
-  }, [currentSession?.id, getConversationControlAnalyticsParams]);
+  }, [currentSession?.id]);
 
   const handleForkMessage = useCallback((messageId: string) => {
     if (!currentSession?.id) {
@@ -2043,16 +1991,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       || 'unknown source';
     const result = normalizeCoworkSelectedTextSnippets([...selectedDraftSnippets, snippet]);
     if (result.success === false) {
-      reportConversationNavigationAction({
-        actionType: 'selected_text_add_blocked',
-        params: {
-          ...getConversationControlAnalyticsParams(),
-          sourceType,
-          selectedTextLengthBucket: bucketLength(snippet.text.length),
-          selectedSnippetCount: selectedDraftSnippets.length,
-          errorCode: result.error,
-        },
-      });
       logDetailDiagnostic(
         `rejected a selected text excerpt for session ${currentSession.id}; `
         + `source type is ${sourceType}, source is ${sourceLabel}, and reason is ${result.error}`,
@@ -2063,23 +2001,13 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       return;
     }
     dispatch(addDraftSelectedTextSnippet({ draftKey: currentSession.id, snippet }));
-    reportConversationNavigationAction({
-      actionType: 'selected_text_add_to_prompt',
-      params: {
-        ...getConversationControlAnalyticsParams(),
-        sourceType,
-        selectedTextLengthBucket: bucketLength(snippet.text.length),
-        selectedSnippetCount: result.snippets.length,
-        selectedTextTotalLengthBucket: bucketLength(result.snippets.reduce((total, item) => total + item.text.length, 0)),
-      },
-    });
     logDetailDiagnostic(
       `added a selected text excerpt to the draft for session ${currentSession.id}; `
       + `source type is ${sourceType}, source is ${sourceLabel}; `
       + `${result.snippets.length} excerpts now contain ${result.snippets.reduce((total, item) => total + item.text.length, 0)} characters`,
     );
     promptInputRef.current?.focus();
-  }, [currentSession?.id, dispatch, getConversationControlAnalyticsParams, selectedDraftSnippets]);
+  }, [currentSession?.id, dispatch, selectedDraftSnippets]);
 
   const handleAddSelectedText = useCallback(() => {
     if (!selectedTextAction) return;
@@ -2136,19 +2064,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       sessionId,
       selectedTextSnippets: normalized.snippets,
     }));
-    reportConversationNavigationAction({
-      actionType: 'selected_text_open_side_chat',
-      params: {
-        ...getConversationControlAnalyticsParams(),
-        sourceType: CoworkSelectedTextSource.AssistantMessage,
-        selectedTextLengthBucket: bucketLength(selectedTextSnippet.text.length),
-        selectedSnippetCount: normalized.snippets.length,
-        selectedTextTotalLengthBucket: bucketLength(normalized.snippets.reduce(
-          (total, snippet) => total + snippet.text.length,
-          0,
-        )),
-      },
-    });
     logDetailDiagnostic(
       `opened side chat from selected assistant text for session ${sessionId}; `
       + `source is ${sourceMessageId}; mode=${shouldAppendToOpenThread ? 'append' : 'replace'}; `
@@ -2161,7 +2076,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     closeSelectedTextAction,
     currentSession?.id,
     dispatch,
-    getConversationControlAnalyticsParams,
     selectedTextAction,
   ]);
 
@@ -2213,31 +2127,17 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       container?.querySelectorAll<HTMLElement>('[data-cowork-assistant-message-id]') ?? [],
     ).find(candidate => candidate.dataset.coworkAssistantMessageId === sourceMessageId);
     if (!element) {
-      reportConversationNavigationAction({
-        actionType: 'selected_text_locate_source',
-        params: {
-          ...getConversationControlAnalyticsParams(),
-          result: 'failed',
-        },
-      });
       window.dispatchEvent(new CustomEvent('app:showToast', {
         detail: i18nService.t('coworkSelectedTextSourceUnavailable'),
       }));
       return;
     }
-    reportConversationNavigationAction({
-      actionType: 'selected_text_locate_source',
-      params: {
-        ...getConversationControlAnalyticsParams(),
-        result: 'success',
-      },
-    });
     element.scrollIntoView({ behavior: 'smooth', block: 'center' });
     element.classList.add('ring-2', 'ring-primary/50', 'rounded-lg');
     window.setTimeout(() => {
       element.classList.remove('ring-2', 'ring-primary/50', 'rounded-lg');
     }, 1600);
-  }, [getConversationControlAnalyticsParams]);
+  }, []);
 
   // 鈹€鈹€鈹€ Artifact detection 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
   const isPanelOpen = useSelector((state: RootState) => selectIsPanelOpen(state, sessionId));
@@ -3024,45 +2924,21 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   }, [patchActiveBrowserTabSnapshot, sessionId]);
 
   const handleOpenArtifactFileListTab = useCallback(() => {
-    reportArtifactPreviewAction({
-      actionType: 'panel_tab_open',
-      source: 'artifact_panel',
-      params: {
-        tabType: 'file_list',
-        tabCount: artifactTabsWithArtifacts.length,
-      },
-    });
     setSessionFileListPreviewTabOpen(true);
     setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.FileList);
     if (sessionId) {
       dispatch(activateArtifactFileListTab({ sessionId }));
     }
-  }, [artifactTabsWithArtifacts.length, dispatch, sessionId, setSessionActiveSpecialPreviewTab, setSessionFileListPreviewTabOpen]);
+  }, [dispatch, sessionId, setSessionActiveSpecialPreviewTab, setSessionFileListPreviewTabOpen]);
 
   const handleActivateArtifactFileListTab = useCallback(() => {
     if (!sessionId) return;
-    reportArtifactPreviewAction({
-      actionType: 'panel_tab_switch',
-      source: 'artifact_panel',
-      params: {
-        tabType: 'file_list',
-        tabCount: artifactTabsWithArtifacts.length,
-      },
-    });
     setSessionFileListPreviewTabOpen(true);
     setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.FileList);
     dispatch(activateArtifactFileListTab({ sessionId }));
-  }, [artifactTabsWithArtifacts.length, dispatch, sessionId, setSessionActiveSpecialPreviewTab, setSessionFileListPreviewTabOpen]);
+  }, [dispatch, sessionId, setSessionActiveSpecialPreviewTab, setSessionFileListPreviewTabOpen]);
 
   const handleOpenArtifactBrowserTab = useCallback(() => {
-    reportArtifactPreviewAction({
-      actionType: 'panel_tab_open',
-      source: 'artifact_panel',
-      params: {
-        tabType: 'browser',
-        tabCount: artifactTabsWithArtifacts.length,
-      },
-    });
     // 「+」是新建标签页语义：在已有标签页之外新开一张空白标签页，绝不覆盖原来的。
     createBrowserPreviewTab();
     setShowArtifactAddMenu(false);
@@ -3071,17 +2947,9 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       return;
     }
     dispatch(activateArtifactBrowserTab({ sessionId }));
-  }, [artifactTabsWithArtifacts.length, createBrowserPreviewTab, dispatch, sessionId, setSessionActiveSpecialPreviewTab]);
+  }, [createBrowserPreviewTab, dispatch, sessionId, setSessionActiveSpecialPreviewTab]);
 
   const handleOpenArtifactSubagentTab = useCallback(() => {
-    reportArtifactPreviewAction({
-      actionType: 'panel_tab_open',
-      source: 'artifact_panel',
-      params: {
-        tabType: 'subagents',
-        tabCount: artifactTabsWithArtifacts.length,
-      },
-    });
     setShowArtifactAddMenu(false);
     setSelectedSubagent(null);
     setSessionSubagentPreviewTabOpen(true);
@@ -3090,7 +2958,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     dispatch(activateArtifactSubagentTab({ sessionId }));
     void fetchSubagents(sessionId, { showLoading: subagents.length === 0 });
   }, [
-    artifactTabsWithArtifacts.length,
     dispatch,
     fetchSubagents,
     sessionId,
@@ -3146,21 +3013,13 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const handleToggleArtifactPanelExpanded = useCallback(() => {
     setIsArtifactPanelExpanded(value => {
       const nextValue = !value;
-      reportArtifactPreviewAction({
-        actionType: 'panel_expand_toggle',
-        source: 'artifact_panel',
-        params: {
-          targetExpanded: nextValue,
-          tabCount: artifactTabsWithArtifacts.length,
-        },
-      });
       if (!nextValue) {
         setIsExpandedPromptInputHidden(false);
         setIsExpandedConversationPreviewOpen(false);
       }
       return nextValue;
     });
-  }, [artifactTabsWithArtifacts.length]);
+  }, []);
 
   const handleToggleExpandedPromptInput = useCallback(() => {
     setIsExpandedPromptInputHidden(value => {
@@ -3174,14 +3033,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
 
   const handleOpenHtmlFileInBrowser = useCallback(async (artifact: Artifact) => {
     if (!sessionId || artifact.type !== ArtifactTypeValue.Html || !artifact.filePath) return;
-    reportArtifactPreviewAction({
-      actionType: 'open_lobster_browser',
-      source: 'artifact_panel',
-      artifact,
-      params: {
-        openTarget: 'lobster_browser',
-      },
-    });
 
     setShowArtifactAddMenu(false);
     // 每个 HTML 产物单独开一个浏览器标签页：互不覆盖，也互不销毁对方的预览会话
@@ -3218,14 +3069,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
             clearBrowserHtmlPreviewState();
           }
           void window.electron?.shell?.openHtmlInBrowser(artifact.content);
-          reportArtifactPreviewAction({
-            actionType: 'browser_preview_session_create',
-            source: 'artifact_panel',
-            artifact,
-            params: {
-              result: 'fallback_content',
-            },
-          });
           return;
         }
         throw new Error(result?.error || i18nService.t('artifactSourceLoadFailed'));
@@ -3257,14 +3100,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       handleBrowserPreviewAddressChange(artifact.filePath);
       handleBrowserPreviewUrlChange(result.url);
       handleBrowserPreviewTitleChange('');
-      reportArtifactPreviewAction({
-        actionType: 'browser_preview_session_create',
-        source: 'artifact_panel',
-        artifact,
-        params: {
-          result: 'success',
-        },
-      });
     } catch (error) {
       if (!previousPreviewSessionId) {
         clearBrowserHtmlPreviewState();
@@ -3272,14 +3107,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       window.dispatchEvent(new CustomEvent('app:showToast', {
         detail: localizeArtifactErrorText(error instanceof Error ? error.message : null) || i18nService.t('artifactSourceLoadFailed'),
       }));
-      reportArtifactPreviewAction({
-        actionType: 'browser_preview_session_create',
-        source: 'artifact_panel',
-        artifact,
-        params: {
-          result: 'failed',
-        },
-      });
     }
   }, [
     clearBrowserHtmlPreviewState,
@@ -3300,14 +3127,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     if (!url) return;
     const origin = artifact.localService?.origin || normalizeLocalServiceOrigin(url);
     const projectDirectory = artifact.localService?.projectDirectory?.trim();
-    reportArtifactPreviewAction({
-      actionType: 'open_local_service',
-      source: 'artifact_panel',
-      artifact,
-      params: {
-        openTarget: 'lobster_browser',
-      },
-    });
     handleOpenArtifactBrowserTab();
     setSessionBrowserLocalServiceContext({
       artifactId: artifact.id,
@@ -3363,15 +3182,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
 
   const handleCloseArtifactFileListTab = useCallback(() => {
     const wasActive = !activeArtifactPreviewTab && activeSpecialPreviewTab === ArtifactSpecialTab.FileList;
-    reportArtifactPreviewAction({
-      actionType: 'panel_tab_close',
-      source: 'artifact_panel',
-      params: {
-        tabType: 'file_list',
-        wasActive,
-        tabCount: artifactTabsWithArtifacts.length,
-      },
-    });
     setSessionFileListPreviewTabOpen(false);
     if (!sessionId) {
       dispatch(closePanel(undefined));
@@ -3420,35 +3230,18 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
 
   const handleActivateArtifactBrowserTab = useCallback((targetTabId: string) => {
     if (!sessionId) return;
-    reportArtifactPreviewAction({
-      actionType: 'panel_tab_switch',
-      source: 'artifact_panel',
-      params: {
-        tabType: 'browser',
-        tabCount: artifactTabsWithArtifacts.length,
-      },
-    });
     activateBrowserPreviewTabById(targetTabId);
     setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.Browser);
     dispatch(activateArtifactBrowserTab({ sessionId }));
-  }, [activateBrowserPreviewTabById, artifactTabsWithArtifacts.length, dispatch, sessionId, setSessionActiveSpecialPreviewTab]);
+  }, [activateBrowserPreviewTabById, dispatch, sessionId, setSessionActiveSpecialPreviewTab]);
 
   const handleActivateArtifactAgentBrowserTab = useCallback(() => {
     if (!sessionId) return;
-    reportArtifactPreviewAction({
-      actionType: 'panel_tab_switch',
-      source: 'artifact_panel',
-      params: {
-        tabType: 'agent_browser',
-        tabCount: artifactTabsWithArtifacts.length,
-      },
-    });
     setSessionAgentBrowserPreviewTabOpen(true);
     setSessionAgentBrowserUnread(false);
     setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.AgentBrowser);
     dispatch(activateArtifactAgentBrowserTab({ sessionId }));
   }, [
-    artifactTabsWithArtifacts.length,
     dispatch,
     sessionId,
     setSessionActiveSpecialPreviewTab,
@@ -3458,20 +3251,11 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
 
   const handleActivateArtifactSubagentTab = useCallback(() => {
     if (!sessionId) return;
-    reportArtifactPreviewAction({
-      actionType: 'panel_tab_switch',
-      source: 'artifact_panel',
-      params: {
-        tabType: 'subagents',
-        tabCount: artifactTabsWithArtifacts.length,
-      },
-    });
     setSessionSubagentPreviewTabOpen(true);
     setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.Subagents);
     dispatch(activateArtifactSubagentTab({ sessionId }));
     void fetchSubagents(sessionId, { showLoading: subagents.length === 0 });
   }, [
-    artifactTabsWithArtifacts.length,
     dispatch,
     fetchSubagents,
     sessionId,
@@ -3484,15 +3268,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     const wasActive = !activeArtifactPreviewTab
       && activeSpecialPreviewTab === ArtifactSpecialTab.Browser
       && targetTabId === activeBrowserPreviewTabIdRef.current;
-    reportArtifactPreviewAction({
-      actionType: 'panel_tab_close',
-      source: 'artifact_panel',
-      params: {
-        tabType: 'browser',
-        wasActive,
-        tabCount: artifactTabsWithArtifacts.length,
-      },
-    });
     // 只关掉这一个标签页，其余浏览器标签页原样保留。
     const closingTab = (sessionId ? browserPreviewTabsBySessionRef.current[sessionId] ?? [] : [])
       .find(tab => tab.id === targetTabId);
@@ -3568,15 +3343,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const handleCloseArtifactAgentBrowserTab = useCallback(() => {
     const wasActive = !activeArtifactPreviewTab
       && activeSpecialPreviewTab === ArtifactSpecialTab.AgentBrowser;
-    reportArtifactPreviewAction({
-      actionType: 'panel_tab_close',
-      source: 'artifact_panel',
-      params: {
-        tabType: 'agent_browser',
-        wasActive,
-        tabCount: artifactTabsWithArtifacts.length,
-      },
-    });
     setSessionAgentBrowserPreviewTabOpen(false);
     setSessionAgentBrowserUnread(false);
     if (!sessionId) {
@@ -3628,15 +3394,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
 
   const handleCloseArtifactSubagentTab = useCallback(() => {
     const wasActive = !activeArtifactPreviewTab && activeSpecialPreviewTab === ArtifactSpecialTab.Subagents;
-    reportArtifactPreviewAction({
-      actionType: 'panel_tab_close',
-      source: 'artifact_panel',
-      params: {
-        tabType: 'subagents',
-        wasActive,
-        tabCount: artifactTabsWithArtifacts.length,
-      },
-    });
     // 用户亲手关掉 —— 把 notBefore 推到当下，此刻之前的 run 别再自动跳出来。
     markSubagentPanelDismissed(sessionId);
     setSessionSubagentPreviewTabOpen(false);
@@ -3695,32 +3452,12 @@ if (isAgentBrowserPreviewTabOpen) {
 
   const handleActivateArtifactTab = useCallback((tabId: string) => {
     if (!sessionId) return;
-    const artifact = artifactTabsWithArtifacts.find(item => item.tab.id === tabId)?.artifact;
-    reportArtifactPreviewAction({
-      actionType: 'panel_tab_switch',
-      source: 'artifact_panel',
-      artifact,
-      params: {
-        tabType: 'artifact',
-        tabCount: artifactTabsWithArtifacts.length,
-      },
-    });
     dispatch(activateArtifactPreviewTab({ sessionId, tabId }));
-  }, [artifactTabsWithArtifacts, dispatch, sessionId]);
+  }, [dispatch, sessionId]);
 
   const handleCloseArtifactTab = useCallback((tabId: string) => {
     if (!sessionId) return;
-    const artifact = artifactTabsWithArtifacts.find(item => item.tab.id === tabId)?.artifact;
     const remainingTabs = artifactTabsWithArtifacts.filter(({ tab }) => tab.id !== tabId);
-    reportArtifactPreviewAction({
-      actionType: 'panel_tab_close',
-      source: 'artifact_panel',
-      artifact,
-      params: {
-        tabType: 'artifact',
-        tabCount: artifactTabsWithArtifacts.length,
-      },
-    });
     dispatch(closeArtifactPreviewTab({ sessionId, tabId }));
     if (
       remainingTabs.length === 0
@@ -3742,14 +3479,6 @@ if (isAgentBrowserPreviewTabOpen) {
   ]);
 
   const handleToggleArtifactPanel = useCallback(() => {
-    reportArtifactPreviewAction({
-      actionType: 'panel_toggle',
-      source: 'artifact_panel',
-      params: {
-        targetOpen: !isPanelOpen,
-        tabCount: artifactTabsWithArtifacts.length,
-      },
-    });
     if (isPanelOpen) {
       setShowArtifactAddMenu(false);
       if (sessionId && autoPreviewPendingTurnId) {
@@ -3808,19 +3537,8 @@ if (isAgentBrowserPreviewTabOpen) {
   }, [handleToggleArtifactPanel]);
 
   const handleToggleArtifactAddMenu = useCallback(() => {
-    setShowArtifactAddMenu(open => {
-      const nextOpen = !open;
-      reportArtifactPreviewAction({
-        actionType: 'panel_add_menu_toggle',
-        source: 'artifact_panel',
-        params: {
-          targetOpen: nextOpen,
-          tabCount: artifactTabsWithArtifacts.length,
-        },
-      });
-      return nextOpen;
-    });
-  }, [artifactTabsWithArtifacts.length]);
+    setShowArtifactAddMenu(open => !open);
+  }, []);
 
   useLayoutEffect(() => {
     if (!showArtifactAddMenu) {
@@ -4241,10 +3959,6 @@ if (isAgentBrowserPreviewTabOpen) {
     const handleOpenShareOptions = (event: Event) => {
       const detail = (event as CustomEvent<CoworkOpenShareOptionsEventDetail>).detail;
       if (!detail?.sessionId || detail.sessionId !== currentSession?.id) return;
-      reportConversationNavigationAction({
-        actionType: 'export_options_open',
-        params: getConversationControlAnalyticsParams(),
-      });
       setShowExportOptions(true);
     };
 
@@ -4252,7 +3966,7 @@ if (isAgentBrowserPreviewTabOpen) {
     return () => {
       window.removeEventListener(CoworkUiEvent.OpenShareOptions, handleOpenShareOptions);
     };
-  }, [currentSession?.id, getConversationControlAnalyticsParams]);
+  }, [currentSession?.id]);
 
   useEffect(() => {
     if (!currentSession?.id || messageRailIndex.length > 0) return;
@@ -4297,13 +4011,6 @@ if (isAgentBrowserPreviewTabOpen) {
   const handleExportText = useCallback(async (format: CoworkTextExportFormatValue) => {
     if (!currentSession || isExportingText) return;
     setIsExportingText(true);
-    reportConversationNavigationAction({
-      actionType: 'export_text_submit',
-      params: {
-        ...getConversationControlAnalyticsParams(),
-        exportFormat: format,
-      },
-    });
     const timestamp = new Date().toISOString().slice(0, 10);
     const fileName = sanitizeExportFileName(`${currentSession.title}-${timestamp}.${format}`);
     try {
@@ -4317,38 +4024,13 @@ if (isAgentBrowserPreviewTabOpen) {
         fileExtension: format,
       });
       if (result.success && !result.canceled) {
-        reportConversationNavigationAction({
-          actionType: 'export_text_result',
-          params: {
-            ...getConversationControlAnalyticsParams(),
-            exportFormat: format,
-            result: 'success',
-          },
-        });
         window.dispatchEvent(new CustomEvent('app:showToast', {
           detail: i18nService.t('coworkExportTextSuccess'),
         }));
-      } else if (result.canceled) {
-        reportConversationNavigationAction({
-          actionType: 'export_text_result',
-          params: {
-            ...getConversationControlAnalyticsParams(),
-            exportFormat: format,
-            result: 'cancelled',
-          },
-        });
-      } else if (!result.success) {
+      } else if (!result.canceled) {
         throw new Error(result.error || 'Export failed');
       }
     } catch (error) {
-      reportConversationNavigationAction({
-        actionType: 'export_text_result',
-        params: {
-          ...getConversationControlAnalyticsParams(),
-          exportFormat: format,
-          result: 'failed',
-        },
-      });
       console.error('Failed to export session text:', error);
       window.dispatchEvent(new CustomEvent('app:showToast', {
         detail: i18nService.t('coworkExportTextFailed'),
@@ -4356,14 +4038,10 @@ if (isAgentBrowserPreviewTabOpen) {
     } finally {
       setIsExportingText(false);
     }
-  }, [currentSession, getConversationControlAnalyticsParams, isExportingText, loadTextExportMessages]);
+  }, [currentSession, isExportingText, loadTextExportMessages]);
 
   const handleExportDiagnostics = useCallback(async () => {
     if (!currentSession?.id || isExportingDiagnostics) return;
-    reportConversationNavigationAction({
-      actionType: 'export_diagnostics_submit',
-      params: getConversationControlAnalyticsParams(),
-    });
 
     setIsExportingDiagnostics(true);
     // Announced up front: the export keeps running for up to a minute after the
@@ -4374,14 +4052,6 @@ if (isAgentBrowserPreviewTabOpen) {
 
     try {
       const result = await coworkService.exportSessionDiagnostics({ sessionId: currentSession.id });
-      const outcome = result.canceled ? 'cancelled' : result.success ? 'success' : 'failed';
-      reportConversationNavigationAction({
-        actionType: 'export_diagnostics_result',
-        params: {
-          ...getConversationControlAnalyticsParams(),
-          result: outcome,
-        },
-      });
       if (result.canceled) return;
 
       window.dispatchEvent(new CustomEvent('app:showToast', {
@@ -4392,16 +4062,12 @@ if (isAgentBrowserPreviewTabOpen) {
     } finally {
       setIsExportingDiagnostics(false);
     }
-  }, [currentSession?.id, getConversationControlAnalyticsParams, isExportingDiagnostics]);
+  }, [currentSession?.id, isExportingDiagnostics]);
 
   const handleShareClick = (e: React.MouseEvent) => {
     e.stopPropagation();
     if (!currentSession || isExportingImage) return;
     setIsExportingImage(true);
-    reportConversationNavigationAction({
-      actionType: 'export_image_submit',
-      params: getConversationControlAnalyticsParams(),
-    });
 
     window.requestAnimationFrame(() => {
       void (async () => {
@@ -4537,13 +4203,6 @@ if (isAgentBrowserPreviewTabOpen) {
               defaultFileName: sanitizeExportFileName(`${currentSession.title}-${timestamp}.png`),
             });
             if (saveResult.success && !saveResult.canceled) {
-              reportConversationNavigationAction({
-                actionType: 'export_image_result',
-                params: {
-                  ...getConversationControlAnalyticsParams(),
-                  result: 'success',
-                },
-              });
               window.dispatchEvent(new CustomEvent('app:showToast', {
                 detail: i18nService.t('coworkExportImageSuccess'),
               }));
@@ -4552,24 +4211,10 @@ if (isAgentBrowserPreviewTabOpen) {
             if (!saveResult.success) {
               throw new Error(saveResult.error || 'Failed to export image');
             }
-            reportConversationNavigationAction({
-              actionType: 'export_image_result',
-              params: {
-                ...getConversationControlAnalyticsParams(),
-                result: 'cancelled',
-              },
-            });
           } finally {
             scrollContainer.scrollTop = initialScrollTop;
           }
         } catch (error) {
-          reportConversationNavigationAction({
-            actionType: 'export_image_result',
-            params: {
-              ...getConversationControlAnalyticsParams(),
-              result: 'failed',
-            },
-          });
           console.error('Failed to export session image:', error);
           window.dispatchEvent(new CustomEvent('app:showToast', {
             detail: i18nService.t('coworkExportImageFailed'),
@@ -4763,17 +4408,6 @@ if (isAgentBrowserPreviewTabOpen) {
     const scrollLogMessage = `Scroll to bottom requested for session ${currentSession?.id ?? 'unknown'}; distance was ${Math.max(0, Math.round(distanceToBottom))}px.`;
     console.debug(`[CoworkSessionDetail] ${scrollLogMessage}`);
     window.electron?.log?.fromRenderer?.('debug', 'CoworkSessionDetail', scrollLogMessage);
-    reportConversationNavigationAction({
-      actionType: 'scroll_to_bottom_click',
-      params: {
-        distanceToBottomBucket: bucketDistance(Math.max(0, distanceToBottom)),
-        railItemCount: railItemCountRef.current,
-        currentRailIndex: currentRailIndexRef.current,
-        sessionMessageCountBucket: bucketCount(currentSession?.messages.length ?? 0),
-        totalMessageCountBucket: bucketCount(currentSession?.totalMessages ?? currentSession?.messages.length ?? 0),
-        isStreaming,
-      },
-    });
     clearScrollToBottomSettleTimers();
     userDetachedFromBottomRef.current = false;
     scrollToBottomIntentRef.current = true;
@@ -4896,23 +4530,10 @@ if (isAgentBrowserPreviewTabOpen) {
 
   const navigateToRailItem = useCallback((
     railIndex: number,
-    actionType: 'rail_item_click' | 'rail_prev_click' | 'rail_next_click' = 'rail_item_click',
   ) => {
     if (railIndex < 0 || railIndex >= railItemCountRef.current) return;
     const item = railItemsRef.current[railIndex];
     if (!item) return;
-
-    reportConversationNavigationAction({
-      actionType,
-      params: {
-        currentRailIndex: currentRailIndexRef.current,
-        targetRailIndex: railIndex,
-        railItemCount: railItemCountRef.current,
-        sessionMessageCountBucket: bucketCount(currentSession?.messages.length ?? 0),
-        totalMessageCountBucket: bucketCount(currentSession?.totalMessages ?? currentSession?.messages.length ?? 0),
-        isStreaming,
-      },
-    });
 
     const isNavigatingToLastRailItem = railIndex >= railItemCountRef.current - 1;
     if (!isNavigatingToLastRailItem) {
@@ -7151,7 +6772,7 @@ if (isAgentBrowserPreviewTabOpen) {
               onClick={() => {
                 const resolvedRail = currentRailIndex < 0 ? railItemCountRef.current - 1 : currentRailIndex;
                 if (resolvedRail <= 0) return;
-                navigateToRailItem(resolvedRail - 1, 'rail_prev_click');
+                navigateToRailItem(resolvedRail - 1);
               }}
               onMouseEnter={() => { setHoveredRailIndex(null); }}
               className={`shrink-0 flex items-center justify-center w-5 h-5 mb-2 -mr-[5px] rounded-full transition-all text-secondary
@@ -7191,7 +6812,7 @@ if (isAgentBrowserPreviewTabOpen) {
                     key={msg.key}
                     type="button"
                     onClick={() => {
-                      navigateToRailItem(idx, 'rail_item_click');
+                      navigateToRailItem(idx);
                     }}
                     onMouseEnter={(e) => {
                       setHoveredRailIndex(idx);
@@ -7230,7 +6851,7 @@ if (isAgentBrowserPreviewTabOpen) {
                 const maxRail = railItemCountRef.current - 1;
                 const resolvedRail = currentRailIndex < 0 ? maxRail : currentRailIndex;
                 if (resolvedRail >= maxRail) return;
-                navigateToRailItem(resolvedRail + 1, 'rail_next_click');
+                navigateToRailItem(resolvedRail + 1);
               }}
               onMouseEnter={() => { setHoveredRailIndex(null); }}
               className={`shrink-0 flex items-center justify-center w-5 h-5 mt-2 -mr-[5px] rounded-full transition-all text-secondary
@@ -7543,7 +7164,6 @@ if (isAgentBrowserPreviewTabOpen) {
               {planConfirmationMessageId && latestProposedPlan && (
                 <PlanConfirmationCard
                   key={planConfirmationMessageId}
-                  planText={latestProposedPlan.planText}
                   onConfirm={() => { void handleConfirmPlan(planConfirmationMessageId); }}
                   onAdjust={() => handleAdjustPlan(planConfirmationMessageId)}
                 />

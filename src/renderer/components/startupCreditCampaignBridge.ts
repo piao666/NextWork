@@ -1,9 +1,18 @@
 import { useSyncExternalStore } from 'react';
 
-import {
-  StartupCreditCampaignSource,
-  type StartupCreditCampaignSource as StartupCreditCampaignSourceType,
-} from './startupCreditCampaignAnalytics';
+/**
+ * Where the startup-credit campaign was opened from. It travels with the
+ * {@link STARTUP_CREDIT_OPEN_EVENT} detail so listeners can tell the auto
+ * popup apart from an explicit entry click.
+ */
+export const StartupCreditCampaignSource = {
+  AutoPopup: 'auto_popup',
+  HomeNewConversation: 'home_new_conversation',
+  LoginReturn: 'login_return',
+} as const;
+
+export type StartupCreditCampaignSource =
+  typeof StartupCreditCampaignSource[keyof typeof StartupCreditCampaignSource];
 
 export const STARTUP_CREDIT_OPEN_EVENT = 'lobster:startup-credit-campaign-open';
 
@@ -55,7 +64,7 @@ export function resetStartupCreditCampaignEntry(): void {
 }
 
 export function openStartupCreditCampaign(
-  source: StartupCreditCampaignSourceType = StartupCreditCampaignSource.HomeNewConversation,
+  source: StartupCreditCampaignSource = StartupCreditCampaignSource.HomeNewConversation,
 ): void {
   window.dispatchEvent(new CustomEvent(STARTUP_CREDIT_OPEN_EVENT, {
     detail: { source },

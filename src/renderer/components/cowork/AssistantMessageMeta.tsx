@@ -13,7 +13,6 @@ import { formatMessageDateTime } from '../../utils/tokenFormat';
 import GoalIcon from '../icons/GoalIcon';
 import MessageForkIcon from '../icons/MessageForkIcon';
 import ModelIcon from '../ModelIcon';
-import { reportConversationMessageAction } from './conversationAnalytics';
 import { MessageCopyButton } from './MessageActionButton';
 import {
   getMessageModelLabel,
@@ -40,17 +39,12 @@ export const getAssistantMessageCopyContent = (
 };
 
 const ForkButton: React.FC<{
-  message: CoworkMessage;
   onFork: () => void;
-}> = ({ message, onFork }) => (
+}> = ({ onFork }) => (
   <button
     type="button"
     onClick={(event) => {
       event.stopPropagation();
-      reportConversationMessageAction({
-        actionType: 'fork_from_assistant_message',
-        message,
-      });
       onFork();
     }}
     className="rounded-md hover:bg-surface-raised transition-all duration-200 opacity-100"
@@ -131,19 +125,9 @@ const AssistantMessageMeta: React.FC<{
         <MessageCopyButton
           flush
           content={copyContent}
-          onCopy={(result) => reportConversationMessageAction({
-            actionType: 'copy_message',
-            message,
-            params: {
-              result,
-              copySource: 'assistant_message',
-              copiedLength: copyContent.length,
-            },
-          })}
         />
         {onFork && (
           <ForkButton
-            message={message}
             onFork={() => onFork(message.id)}
           />
         )}

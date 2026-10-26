@@ -2,15 +2,8 @@ import { DocumentCheckIcon } from '@heroicons/react/24/outline';
 import React from 'react';
 
 import { i18nService } from '../../services/i18n';
-import {
-  bucketLength,
-  getMessageLineCount,
-  reportConversationBlockAction,
-} from './conversationAnalytics';
 
 interface PlanConfirmationCardProps {
-  /** 计划正文，只用于埋点参数（原来的埋点跟着按钮从 ProposedPlanBlock 搬过来）。 */
-  planText: string;
   onConfirm: () => void;
   onAdjust: () => void;
 }
@@ -22,33 +15,14 @@ interface PlanConfirmationCardProps {
  * 计划正文仍留在对话流里可读，动作就地占用输入框的位置。
  */
 const PlanConfirmationCard: React.FC<PlanConfirmationCardProps> = ({
-  planText,
   onConfirm,
   onAdjust,
 }) => {
   const handleConfirm = () => {
-    reportConversationBlockAction({
-      actionType: 'plan_confirm_execute',
-      blockType: 'proposed_plan',
-      params: {
-        planLength: planText.length,
-        planLengthBucket: bucketLength(planText.length),
-        planLineCount: getMessageLineCount(planText),
-      },
-    });
     onConfirm();
   };
 
   const handleAdjust = () => {
-    reportConversationBlockAction({
-      actionType: 'plan_adjust',
-      blockType: 'proposed_plan',
-      params: {
-        planLength: planText.length,
-        planLengthBucket: bucketLength(planText.length),
-        planLineCount: getMessageLineCount(planText),
-      },
-    });
     onAdjust();
   };
 

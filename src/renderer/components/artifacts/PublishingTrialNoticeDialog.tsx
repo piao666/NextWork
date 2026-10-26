@@ -2,7 +2,7 @@ import {
   type PublishingQuotaErrorData,
   type PublishingTrialPolicy,
 } from '@shared/publishing/constants';
-import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 
 import { i18nService } from '@/services/i18n';
 
@@ -10,16 +10,6 @@ import {
   ArtifactSubscriptionFeature,
   type ArtifactSubscriptionFeature as ArtifactSubscriptionFeatureValue,
 } from './artifactSubscriptionGate';
-import {
-  createPublishingAnalyticsDialog,
-  PublishingAnalyticsActionType,
-  type PublishingAnalyticsAttemptContext,
-  PublishingAnalyticsCtaId,
-  PublishingAnalyticsDialogType,
-  PublishingAnalyticsTarget,
-  reportPublishingDialogAction,
-  reportPublishingDialogExposure,
-} from './publishingAnalytics';
 import PublishingRestrictionDialogShell from './PublishingRestrictionDialogShell';
 
 interface PublishingTrialNoticeDialogProps {
@@ -28,7 +18,6 @@ interface PublishingTrialNoticeDialogProps {
   onCancel: () => void;
   onContinue: () => void;
   onSubscribe: () => void;
-  analyticsAttempt?: PublishingAnalyticsAttemptContext | null;
 }
 
 const t = (key: string): string => i18nService.t(key);
@@ -54,52 +43,14 @@ const PublishingTrialNoticeDialog: React.FC<PublishingTrialNoticeDialogProps> = 
   onCancel,
   onContinue,
   onSubscribe,
-  analyticsAttempt,
 }) => {
   const titleId = useId();
   const descriptionId = useId();
   const initialButtonRef = useRef<HTMLButtonElement>(null);
-  const openedAtRef = useRef(Date.now());
   const [trialPolicy, setTrialPolicy] = useState<PublishingTrialPolicy | null>(null);
   const [isTrialPolicyLoading, setIsTrialPolicyLoading] = useState(true);
   const isShare = feature === ArtifactSubscriptionFeature.Share;
   const resourcePolicy = isShare ? trialPolicy?.file : trialPolicy?.site;
-  const analyticsDialog = useMemo(() => (
-    analyticsAttempt && !isTrialPolicyLoading
-      ? {
-          ...createPublishingAnalyticsDialog(
-            analyticsAttempt,
-            PublishingAnalyticsDialogType.TrialNotice,
-            quota,
-            resourcePolicy?.accessTtlSeconds,
-          ),
-          openedAt: openedAtRef.current,
-        }
-      : null
-  ), [analyticsAttempt, isTrialPolicyLoading, quota, resourcePolicy?.accessTtlSeconds]);
-
-  useEffect(() => {
-    if (analyticsDialog) reportPublishingDialogExposure(analyticsDialog);
-  }, [analyticsDialog]);
-
-  const reportAction = useCallback((
-    actionType: PublishingAnalyticsActionType,
-    ctaId: PublishingAnalyticsCtaId,
-    target: PublishingAnalyticsTarget,
-  ) => {
-    if (analyticsDialog) {
-      reportPublishingDialogAction(analyticsDialog, { actionType, ctaId, target });
-    }
-  }, [analyticsDialog]);
-
-  const handleClose = useCallback(() => {
-    reportAction(
-      PublishingAnalyticsActionType.Close,
-      PublishingAnalyticsCtaId.Close,
-      PublishingAnalyticsTarget.Dismiss,
-    );
-    onCancel();
-  }, [onCancel, reportAction]);
 
   useEffect(() => {
     let active = true;
@@ -146,7 +97,7 @@ const PublishingTrialNoticeDialog: React.FC<PublishingTrialNoticeDialogProps> = 
     <PublishingRestrictionDialogShell
       titleId={titleId}
       descriptionId={descriptionId}
-      onClose={handleClose}
+      onClose={onCancel}
       initialFocusRef={initialButtonRef}
       maxWidthClassName="max-w-[448px]"
     >
@@ -179,11 +130,6 @@ const PublishingTrialNoticeDialog: React.FC<PublishingTrialNoticeDialogProps> = 
             ref={initialButtonRef}
             type="button"
             onClick={() => {
-              reportAction(
-                PublishingAnalyticsActionType.Click,
-                PublishingAnalyticsCtaId.Primary,
-                PublishingAnalyticsTarget.Continue,
-              );
               onContinue();
             }}
             disabled={isTrialPolicyLoading}
@@ -195,11 +141,6 @@ const PublishingTrialNoticeDialog: React.FC<PublishingTrialNoticeDialogProps> = 
           <button
             type="button"
             onClick={() => {
-              reportAction(
-                PublishingAnalyticsActionType.Click,
-                PublishingAnalyticsCtaId.Secondary,
-                PublishingAnalyticsTarget.LearnBenefits,
-              );
               onSubscribe();
             }}
             className="self-center text-sm text-muted transition-colors hover:text-foreground"

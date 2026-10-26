@@ -116,7 +116,6 @@ import {
   HOME_CONTEXT_KEY,
   isManualModelSelectionForSession,
 } from './modelModePreference';
-import { reportOnboardingAction } from './onboardingAnalytics';
 import {
   readSessionHandoffHandledMap,
   writeSessionHandoffHandled,
@@ -1386,10 +1385,6 @@ class CoworkService {
       'debug',
       `starting new user welcome task stream animation; session=${session.id}; chars=${characters.length}.`,
     );
-    reportOnboardingAction('welcome_stream_start', {
-      source: 'new_user_welcome_task',
-      charCount: characters.length,
-    });
 
     this.newUserWelcomeAnimationTimer = setInterval(() => {
       visibleCount = Math.min(
@@ -1414,10 +1409,6 @@ class CoworkService {
           'debug',
           `completed new user welcome task stream animation; session=${session.id}.`,
         );
-        reportOnboardingAction('welcome_stream_complete', {
-          source: 'new_user_welcome_task',
-          charCount: characters.length,
-        });
       }
     }, NEW_USER_WELCOME_STREAM_INTERVAL_MS);
   }

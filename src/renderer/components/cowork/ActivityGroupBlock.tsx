@@ -3,7 +3,6 @@ import React, { useEffect, useMemo, useState } from 'react';
 
 import { i18nService } from '../../services/i18n';
 import ExecutionIcon from '../icons/ExecutionIcon';
-import { bucketCount, reportConversationBlockAction } from './conversationAnalytics';
 import { computeDiffStats, type DiffStats, extractDiffFromToolInput } from './DiffView';
 import {
   type ActivityChunkEntry,
@@ -11,7 +10,6 @@ import {
   type ConsolidatedItem,
   getActivityGroupHeaderLabel,
   getActivityGroupStatusIcon,
-  getActivityGroupSummary,
   normalizeToolName,
 } from './messageDisplayUtils';
 
@@ -77,7 +75,6 @@ const ActivityGroupBlock: React.FC<{
   const [expandedRepeatIndexes, setExpandedRepeatIndexes] = useState<number[]>([]);
 
   const items = useMemo(() => entries.map((entry) => entry.item), [entries]);
-  const summary = useMemo(() => getActivityGroupSummary(items), [items]);
   const diffStats = useMemo(() => getActivityGroupDiffStats(items), [items]);
   // 组头图标走组内主语义：和组头文案同一个语义候选（生成 pdf=查看、删除=删除…）。
   const statusIcon = useMemo(() => getActivityGroupStatusIcon(items), [items]);
@@ -90,18 +87,7 @@ const ActivityGroupBlock: React.FC<{
   const isThoughtGroup = headerLabel === i18nService.t('coworkActivityThoughtProcess');
 
   const handleToggle = () => {
-    const nextExpanded = !isExpanded;
-    reportConversationBlockAction({
-      actionType: nextExpanded ? 'activity_group_expand' : 'activity_group_collapse',
-      blockType: 'activity_group',
-      params: {
-        stepCount: summary.stepCount,
-        stepCountBucket: bucketCount(summary.stepCount),
-        itemCount: entries.length,
-        isStreaming: isStreamingTail,
-      },
-    });
-    setIsExpanded(nextExpanded);
+    setIsExpanded(!isExpanded);
   };
 
   const toggleRepeatDetails = (index: number) => {

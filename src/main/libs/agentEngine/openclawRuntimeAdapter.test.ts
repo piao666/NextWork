@@ -3141,94 +3141,12 @@ test('sessions.changed drives IM loading status without creating a local active 
   ]);
 });
 
-test('sessions.changed start reports an IM prompt once across lifecycle and ActiveTurn paths', () => {
-  const sessionKey = 'agent:main:openclaw-weixin:bot-1:direct:user-1';
-  const { session, store } = createReconcileStore([], {
-    sessionId: 'session-1',
-  });
-  const observedStatuses: string[] = [];
-  const onChannelPromptSubmit = vi.fn(() => {
-    observedStatuses.push(session.status);
-  });
-  const adapter = new OpenClawRuntimeAdapter(store, {}, { onChannelPromptSubmit });
-  adapter.channelSessionSync = {
-    isChannelSessionKey: (key: string) => key === sessionKey,
-    isCurrentBindingKey: () => true,
-    resolveOrCreateSession: () => session.id,
-  };
-  adapter.prefetchChannelUserMessages = vi.fn();
-  adapter.startTurnTimeoutWatchdog = vi.fn();
-
-  const lifecycleStart = {
-    event: 'sessions.changed',
-    payload: {
-      sessionKey,
-      runId: 'im-run-lifecycle',
-      phase: 'start',
-      status: 'running',
-    },
-  };
-  adapter.handleGatewayEvent(lifecycleStart);
-  adapter.handleGatewayEvent(lifecycleStart);
-
-  expect(onChannelPromptSubmit).toHaveBeenCalledOnce();
-  expect(onChannelPromptSubmit).toHaveBeenLastCalledWith({
-    agentId: 'main',
-    conversationState: 'new_task',
-    isMainAgent: true,
-    platform: 'weixin',
-  });
-  expect(observedStatuses).toEqual(['running']);
-  expect(adapter.activeTurns.has(session.id)).toBe(false);
-
-  adapter.ensureActiveTurn(session.id, sessionKey, 'im-run-lifecycle');
-
-  expect(adapter.activeTurns.has(session.id)).toBe(true);
-  expect(onChannelPromptSubmit).toHaveBeenCalledOnce();
-});
-
-test('IM prompt analytics remains once when the ActiveTurn starts before its real run id arrives', () => {
-  const sessionKey = 'agent:main:openclaw-weixin:bot-1:direct:user-1';
-  const { session, store } = createReconcileStore([], {
-    sessionId: 'session-1',
-  });
-  const onChannelPromptSubmit = vi.fn();
-  const adapter = new OpenClawRuntimeAdapter(store, {}, { onChannelPromptSubmit });
-  adapter.channelSessionSync = {
-    isChannelSessionKey: (key: string) => key === sessionKey,
-    isCurrentBindingKey: () => true,
-    resolveOrCreateSession: () => session.id,
-  };
-  adapter.prefetchChannelUserMessages = vi.fn();
-  adapter.startTurnTimeoutWatchdog = vi.fn();
-
-  adapter.ensureActiveTurn(session.id, sessionKey, '');
-  expect(onChannelPromptSubmit).toHaveBeenCalledOnce();
-
-  adapter.handleGatewayEvent({
-    event: 'sessions.changed',
-    payload: {
-      sessionKey,
-      runId: 'im-run-real',
-      phase: 'start',
-      status: 'running',
-    },
-  });
-
-  expect(onChannelPromptSubmit).toHaveBeenCalledOnce();
-  expect(adapter.reportedChannelPromptRunIds.has('im-run-real')).toBe(true);
-  expect(adapter.activeTurns.get(session.id)?.promptAnalyticsReported).toBe(true);
-  expect(adapter.activeTurns.get(session.id)?.knownRunIds.has('im-run-real')).toBe(true);
-  expect(adapter.sessionIdByRunId.get('im-run-real')).toBe(session.id);
-});
-
 test('sessions.changed IM status handling excludes desktop, cron, main, subagent, and stale bindings', () => {
   const validSessionKey = 'agent:main:feishu:dm:ou_123';
   const { session, store, getUpdateSessionCalls } = createReconcileStore([], {
     sessionId: 'session-1',
   });
-  const onChannelPromptSubmit = vi.fn();
-  const adapter = new OpenClawRuntimeAdapter(store, {}, { onChannelPromptSubmit });
+  const adapter = new OpenClawRuntimeAdapter(store, {});
   const resolveOrCreateSession = vi.fn(() => session.id);
   adapter.channelSessionSync = {
     isCurrentBindingKey: (key: string) => key !== validSessionKey,
@@ -3255,78 +3173,15 @@ test('sessions.changed IM status handling excludes desktop, cron, main, subagent
 
   expect(session.status).toBe('completed');
   expect(resolveOrCreateSession).not.toHaveBeenCalled();
-  expect(onChannelPromptSubmit).not.toHaveBeenCalled();
   expect(getUpdateSessionCalls().some((call) => 'status' in call.patch)).toBe(false);
 });
 
-test('IM prompt submit analytics reports each channel run once with routing context', () => {
-  const sessionKey = 'agent:ops:feishu:direct:ou_123';
-  const { session, store } = createReconcileStore([], {
-    sessionId: 'session-1',
-  });
-  const onChannelPromptSubmit = vi.fn();
-  const adapter = new OpenClawRuntimeAdapter(store, {}, { onChannelPromptSubmit });
-  adapter.channelSessionSync = {
-    isCurrentBindingKey: () => true,
-  };
-
-  adapter.reportChannelPromptSubmit(session.id, sessionKey, 'im-run-1');
-  adapter.reportChannelPromptSubmit(session.id, sessionKey, 'im-run-1');
-
-  expect(onChannelPromptSubmit).toHaveBeenCalledTimes(1);
-  expect(onChannelPromptSubmit).toHaveBeenLastCalledWith({
-    agentId: 'ops',
-    conversationState: 'new_task',
-    isMainAgent: false,
-    platform: 'feishu',
-  });
-
-  session.messages.push({
-    id: 'assistant-1',
-    type: 'assistant',
-    content: 'done',
-    timestamp: 2,
-    metadata: {},
-  });
-  adapter.reportChannelPromptSubmit(session.id, sessionKey, 'im-run-2');
-
-  expect(onChannelPromptSubmit).toHaveBeenCalledTimes(2);
-  expect(onChannelPromptSubmit).toHaveBeenLastCalledWith({
-    agentId: 'ops',
-    conversationState: 'continue_session',
-    isMainAgent: false,
-    platform: 'feishu',
-  });
-});
-
-test('IM prompt submit analytics keeps its run deduplication memory bounded', () => {
-  const sessionKey = 'agent:main:feishu:direct:ou_123';
-  const { session, store } = createReconcileStore([], {
-    sessionId: 'session-1',
-  });
-  const onChannelPromptSubmit = vi.fn();
-  const adapter = new OpenClawRuntimeAdapter(store, {}, { onChannelPromptSubmit });
-  adapter.channelSessionSync = {
-    isCurrentBindingKey: () => true,
-  };
-
-  for (let index = 0; index <= 2_000; index += 1) {
-    adapter.reportChannelPromptSubmit(session.id, sessionKey, `im-run-${index}`);
-  }
-
-  expect(onChannelPromptSubmit).toHaveBeenCalledTimes(2_001);
-  expect(adapter.reportedChannelPromptRunIds.size).toBe(2_000);
-  expect(adapter.reportedChannelPromptRunIds.has('im-run-0')).toBe(false);
-  expect(adapter.reportedChannelPromptRunIds.has('im-run-2000')).toBe(true);
-});
-
-test('channel ActiveTurn creation emits IM prompt submit analytics without blocking turn startup', () => {
+test('channel ActiveTurn creation does not block turn startup', () => {
   const sessionKey = 'agent:main:telegram:direct:user-1';
   const { session, store } = createReconcileStore([], {
     sessionId: 'session-1',
   });
-  const onChannelPromptSubmit = vi.fn();
-  const adapter = new OpenClawRuntimeAdapter(store, {}, { onChannelPromptSubmit });
+  const adapter = new OpenClawRuntimeAdapter(store, {});
   adapter.channelSessionSync = {
     isChannelSessionKey: () => true,
     isCurrentBindingKey: () => true,
@@ -3337,62 +3192,12 @@ test('channel ActiveTurn creation emits IM prompt submit analytics without block
   adapter.ensureActiveTurn(session.id, sessionKey, 'im-run-start');
 
   expect(adapter.activeTurns.has(session.id)).toBe(true);
-  expect(onChannelPromptSubmit).toHaveBeenCalledOnce();
   expect(adapter.prefetchChannelUserMessages).toHaveBeenCalledWith(session.id, sessionKey);
 
   adapter.activeTurns.delete(session.id);
   adapter.ensureActiveTurn(session.id, sessionKey, 'im-run-start');
 
   expect(adapter.activeTurns.has(session.id)).toBe(true);
-  expect(onChannelPromptSubmit).toHaveBeenCalledOnce();
-});
-
-test('IM prompt submit analytics excludes stale channel bindings', () => {
-  const sessionKey = 'agent:main:telegram:direct:user-1';
-  const { session, store } = createReconcileStore([], {
-    sessionId: 'session-1',
-  });
-  const onChannelPromptSubmit = vi.fn();
-  const adapter = new OpenClawRuntimeAdapter(store, {}, { onChannelPromptSubmit });
-  adapter.channelSessionSync = {
-    isCurrentBindingKey: () => false,
-  };
-
-  adapter.reportChannelPromptSubmit(session.id, sessionKey, 'im-run-stale');
-
-  expect(onChannelPromptSubmit).not.toHaveBeenCalled();
-
-  adapter.channelSessionSync = {
-    isCurrentBindingKey: () => true,
-  };
-  adapter.heartbeatSessionKeys.add(sessionKey);
-  adapter.reportChannelPromptSubmit(session.id, sessionKey, 'im-run-heartbeat');
-
-  expect(onChannelPromptSubmit).not.toHaveBeenCalled();
-});
-
-test('IM prompt submit analytics failures do not escape into the channel turn', () => {
-  const sessionKey = 'agent:main:telegram:direct:user-1';
-  const { session, store } = createReconcileStore([], {
-    sessionId: 'session-1',
-  });
-  const adapter = new OpenClawRuntimeAdapter(store, {}, {
-    onChannelPromptSubmit: () => {
-      throw new Error('analytics unavailable');
-    },
-  });
-  adapter.channelSessionSync = {
-    isCurrentBindingKey: () => true,
-  };
-  const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-
-  try {
-    expect(() => {
-      adapter.reportChannelPromptSubmit(session.id, sessionKey, 'im-run-error');
-    }).not.toThrow();
-  } finally {
-    consoleWarn.mockRestore();
-  }
 });
 
 test('explicit IM lifecycle start prevents polling from clearing loading mid-run', async () => {

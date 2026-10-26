@@ -17,7 +17,6 @@ import {
   type ArtifactFileSharePermission as ArtifactFileSharePermissionValue,
 } from './artifactFileSharePermission';
 import ArtifactPreviewIdentity from './ArtifactPreviewIdentity';
-import type { PublishingRecoveryAnalyticsContext } from './publishingAnalytics';
 import { getPublishingRecoveryFooterActions } from './publishingRecoveryFooterModel';
 import PublishingSubscriptionRecoveryButton from './PublishingSubscriptionRecoveryButton';
 import { shouldShowPublishingSubscriptionRecovery } from './publishingSubscriptionRecoveryPolicy';
@@ -25,7 +24,6 @@ import {
   PublishingTrialStatus,
   usePublishingTrialStatus,
 } from './PublishingTrialStatus';
-import { usePublishingRecoveryExposureLifecycle } from './usePublishingRecoveryExposureLifecycle';
 
 const t = (key: string) => i18nService.t(key);
 
@@ -89,8 +87,6 @@ interface ArtifactFileShareDialogProps {
   ownerAccountKey?: string | null;
   subscriptionStatus?: string | null;
   recoveryMode?: PublishingSubscriptionRecoveryMode;
-  recoveryAnalyticsContext?: PublishingRecoveryAnalyticsContext | null;
-  recoveryExposureKey?: string;
   canRetry: boolean;
   canCreate: boolean;
   canSubmitPermission: boolean;
@@ -107,7 +103,6 @@ interface ArtifactFileShareDialogProps {
   onSubmitPermission: () => void;
   onUpdateFile: () => void;
   onCopy: () => void;
-  onRecoveryExposure?: () => void;
   onRecoveryClick?: () => void;
 }
 
@@ -293,8 +288,6 @@ const ArtifactFileShareDialog = ({
   ownerAccountKey,
   subscriptionStatus,
   recoveryMode,
-  recoveryAnalyticsContext,
-  recoveryExposureKey,
   canRetry,
   canCreate,
   canSubmitPermission,
@@ -311,7 +304,6 @@ const ArtifactFileShareDialog = ({
   onSubmitPermission,
   onUpdateFile,
   onCopy,
-  onRecoveryExposure,
   onRecoveryClick,
 }: ArtifactFileShareDialogProps) => {
   const trialStatus = usePublishingTrialStatus(accessExpiresAt);
@@ -398,10 +390,6 @@ const ArtifactFileShareDialog = ({
       isAvailable: !trialStatus.isExpired
         && committedPermission !== ArtifactFileSharePermission.Stopped,
     }),
-  );
-  usePublishingRecoveryExposureLifecycle(
-    recoveryAnalyticsContext,
-    showSubscriptionRecovery,
   );
   const footerActions = getPublishingRecoveryFooterActions({
     showRecovery: showSubscriptionRecovery,
@@ -648,8 +636,6 @@ const ArtifactFileShareDialog = ({
           {footerActions.showRecovery && recoveryMode && onRecoveryClick && (
             <PublishingSubscriptionRecoveryButton
               recoveryMode={recoveryMode}
-              exposureKey={recoveryExposureKey}
-              onExposure={onRecoveryExposure}
               onClick={onRecoveryClick}
             />
           )}

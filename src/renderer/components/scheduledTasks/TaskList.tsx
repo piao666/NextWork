@@ -20,7 +20,6 @@ import { selectTask, setViewMode } from '../../store/slices/scheduledTaskSlice';
 import EditIcon from '../icons/EditIcon';
 import LoadingIcon from '../icons/LoadingIcon';
 import TrashIcon from '../icons/TrashIcon';
-import { getTaskAnalyticsParams, reportScheduledTaskAction } from './analytics';
 import ScheduledTaskDataState from './ScheduledTaskDataState';
 import TaskStatusChip from './TaskStatusChip';
 import {
@@ -61,7 +60,7 @@ interface MenuPosition {
 
 interface TaskCardProps {
   task: ScheduledTask;
-  onRequestDelete: (taskId: string, taskName: string, source?: string) => void;
+  onRequestDelete: (taskId: string, taskName: string) => void;
 }
 
 const TaskCard: React.FC<TaskCardProps> = ({ task, onRequestDelete }) => {
@@ -146,67 +145,27 @@ const TaskCard: React.FC<TaskCardProps> = ({ task, onRequestDelete }) => {
   // Saved model no longer resolves: flag it on the card so the problem is
   // visible from the list, not only after opening the edit form.
   const modelUnavailable = isScheduledTaskModelUnavailable(task, availableModels);
-  const analyticsParams = React.useMemo(
-    () => getTaskAnalyticsParams(task, availableModels),
-    [availableModels, task],
-  );
 
   const handleSelectTask = React.useCallback(() => {
-    reportScheduledTaskAction('select_task', {
-      source: 'scheduled_tasks_list',
-      ...analyticsParams,
-    });
     dispatch(selectTask(task.id));
-  }, [analyticsParams, dispatch, task.id]);
+  }, [dispatch, task.id]);
 
   const handleToggleTask = React.useCallback(async () => {
     const targetEnabled = !task.enabled;
-    reportScheduledTaskAction('toggle_enabled', {
-      source: 'scheduled_tasks_list',
-      targetEnabled,
-      ...analyticsParams,
-    });
     try {
       await scheduledTaskService.toggleTask(task.id, targetEnabled);
-      reportScheduledTaskAction('toggle_enabled_success', {
-        source: 'scheduled_tasks_list',
-        targetEnabled,
-        result: 'success',
-        ...analyticsParams,
-      });
     } catch {
       // The service already rolled back the optimistic flip and toasted.
-      reportScheduledTaskAction('toggle_enabled_failed', {
-        source: 'scheduled_tasks_list',
-        targetEnabled,
-        result: 'failed',
-        errorCode: 'toggle_failed',
-        ...analyticsParams,
-      });
     }
-  }, [analyticsParams, task.enabled, task.id]);
+  }, [task.enabled, task.id]);
 
   const handleRunManually = React.useCallback(async () => {
-    reportScheduledTaskAction('run_manually', {
-      source: 'scheduled_tasks_list',
-      ...analyticsParams,
-    });
     try {
       await scheduledTaskService.runManually(task.id);
-      reportScheduledTaskAction('run_manually_success', {
-        source: 'scheduled_tasks_list',
-        result: 'success',
-        ...analyticsParams,
-      });
     } catch {
-      reportScheduledTaskAction('run_manually_failed', {
-        source: 'scheduled_tasks_list',
-        result: 'failed',
-        errorCode: 'run_manually_failed',
-        ...analyticsParams,
-      });
+      // The service already surfaced the failure to the user.
     }
-  }, [analyticsParams, task.id]);
+  }, [task.id]);
 
   const handleCardKeyDown = React.useCallback(
     (event: React.KeyboardEvent<HTMLDivElement>) => {
@@ -250,16 +209,7 @@ const TaskCard: React.FC<TaskCardProps> = ({ task, onRequestDelete }) => {
               title={i18nService.t('scheduledTasksMoreActions')}
               onClick={event => {
                 event.stopPropagation();
-                setShowMenu(value => {
-                  const nextShowMenu = !value;
-                  if (nextShowMenu) {
-                    reportScheduledTaskAction('task_menu_open', {
-                      source: 'scheduled_tasks_list',
-                      ...analyticsParams,
-                    });
-                  }
-                  return nextShowMenu;
-                });
+                setShowMenu(value => !value);
               }}
               className="rounded-md p-1 text-secondary/70 transition-colors hover:bg-surface-raised hover:text-foreground"
             >
@@ -298,10 +248,6 @@ const TaskCard: React.FC<TaskCardProps> = ({ task, onRequestDelete }) => {
                     onClick={event => {
                       event.stopPropagation();
                       setShowMenu(false);
-                      reportScheduledTaskAction('edit_task', {
-                        source: 'scheduled_tasks_list',
-                        ...analyticsParams,
-                      });
                       dispatch(selectTask(task.id));
                       dispatch(setViewMode('edit'));
                     }}
@@ -315,7 +261,7 @@ const TaskCard: React.FC<TaskCardProps> = ({ task, onRequestDelete }) => {
                     onClick={event => {
                       event.stopPropagation();
                       setShowMenu(false);
-                      onRequestDelete(task.id, task.name, 'scheduled_tasks_list');
+                      onRequestDelete(task.id, task.name);
                     }}
                     className={destructiveMenuItemClassName}
                   >
@@ -440,7 +386,7 @@ const TemplateGallery: React.FC<TemplateGalleryProps> = ({
 );
 
 interface TaskListProps {
-  onRequestDelete: (taskId: string, taskName: string, source?: string) => void;
+  onRequestDelete: (taskId: string, taskName: string) => void;
   onCreateNew: () => void;
   onCreateFromTemplate: (template: ScheduledTaskTemplate) => void;
 }
@@ -526,10 +472,6 @@ const TaskList: React.FC<TaskListProps> = ({
             status={status}
             error={error}
             onRetry={() => {
-              reportScheduledTaskAction('retry_load_tasks', {
-                source: 'scheduled_tasks_list',
-                result: 'retry',
-              });
               void scheduledTaskService.loadTasks();
             }}
           />

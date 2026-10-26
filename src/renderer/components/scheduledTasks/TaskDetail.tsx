@@ -16,7 +16,6 @@ import { sanitizeUserVisibleBrandText } from '../../utils/brandSanitizer';
 import EditIcon from '../icons/EditIcon';
 import LoadingIcon from '../icons/LoadingIcon';
 import TrashIcon from '../icons/TrashIcon';
-import { getTaskAnalyticsParams, reportScheduledTaskAction } from './analytics';
 import TaskRunHistory from './TaskRunHistory';
 import TaskStatusChip from './TaskStatusChip';
 import TaskToggle from './TaskToggle';
@@ -51,7 +50,7 @@ const lastRunStatusTones: Record<TaskStatus, string> = {
 
 interface TaskDetailProps {
   task: ScheduledTask;
-  onRequestDelete: (taskId: string, taskName: string, source?: string) => void;
+  onRequestDelete: (taskId: string, taskName: string) => void;
 }
 
 const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
@@ -139,67 +138,26 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
     }
   }, [runningAtMs, task.id]);
 
-  const analyticsParams = React.useMemo(
-    () => getTaskAnalyticsParams(task, availableModels),
-    [availableModels, task],
-  );
-
   const handleEdit = React.useCallback(() => {
-    reportScheduledTaskAction('detail_edit', {
-      source: 'scheduled_task_detail',
-      ...analyticsParams,
-    });
     dispatch(setViewMode('edit'));
-  }, [analyticsParams, dispatch]);
+  }, [dispatch]);
 
   const handleRunManually = React.useCallback(async () => {
-    reportScheduledTaskAction('detail_run_manually', {
-      source: 'scheduled_task_detail',
-      ...analyticsParams,
-    });
     try {
       await scheduledTaskService.runManually(task.id);
-      reportScheduledTaskAction('detail_run_manually_success', {
-        source: 'scheduled_task_detail',
-        result: 'success',
-        ...analyticsParams,
-      });
     } catch {
-      reportScheduledTaskAction('detail_run_manually_failed', {
-        source: 'scheduled_task_detail',
-        result: 'failed',
-        errorCode: 'run_manually_failed',
-        ...analyticsParams,
-      });
+      // The service already surfaced the failure to the user.
     }
-  }, [analyticsParams, task.id]);
+  }, [task.id]);
 
   const handleToggle = React.useCallback(async () => {
     const targetEnabled = !task.enabled;
-    reportScheduledTaskAction('toggle_enabled', {
-      source: 'scheduled_task_detail',
-      targetEnabled,
-      ...analyticsParams,
-    });
     try {
       await scheduledTaskService.toggleTask(task.id, targetEnabled);
-      reportScheduledTaskAction('toggle_enabled_success', {
-        source: 'scheduled_task_detail',
-        targetEnabled,
-        result: 'success',
-        ...analyticsParams,
-      });
     } catch {
       // The service already rolled back the optimistic flip and toasted.
-      reportScheduledTaskAction('toggle_enabled_failed', {
-        source: 'scheduled_task_detail',
-        targetEnabled,
-        result: 'failed',
-        errorCode: 'toggle_failed',
-        ...analyticsParams,
-      });
     }
-  }, [analyticsParams, task.enabled, task.id]);
+  }, [task.enabled, task.id]);
 
   const promptText = task.payload.kind === 'systemEvent' ? task.payload.text : task.payload.message;
   const deliveryLabel = formatDeliveryLabel(task.delivery, {
@@ -284,7 +242,7 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
           </button>
           <button
             type="button"
-            onClick={() => onRequestDelete(task.id, task.name, 'scheduled_task_detail')}
+            onClick={() => onRequestDelete(task.id, task.name)}
             className="rounded-lg p-2 text-secondary transition-colors hover:bg-red-50 hover:text-red-500 dark:hover:bg-red-900/20"
             title={i18nService.t('scheduledTasksDelete')}
           >

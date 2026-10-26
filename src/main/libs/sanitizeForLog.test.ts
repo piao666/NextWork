@@ -1,8 +1,6 @@
 import { describe, expect, test } from 'vitest';
 
-import { LogReporterEndpoint } from '../../shared/analytics/constants';
 import {
-  isAnalyticsEndpointUrl,
   sanitizeLogArguments,
   sanitizeTextForLog,
   sanitizeUrlForLog,
@@ -150,12 +148,12 @@ describe('serializeForLog', () => {
 describe('sanitizeUrlForLog', () => {
   test('removes query values and fragments from valid URLs', () => {
     const result = sanitizeUrlForLog(
-      'https://rlogs.youdao.com/rlog.php?action=lobsterai_app_started&log_Usid=user-1#result',
+      'https://example.com/api/report?token=secret-value&userId=user-1#result',
     );
 
-    expect(result).toBe('https://rlogs.youdao.com/rlog.php?[redacted]#[redacted]');
+    expect(result).toBe('https://example.com/api/report?[redacted]#[redacted]');
     expect(result).not.toContain('user-1');
-    expect(result).not.toContain('lobsterai_app_started');
+    expect(result).not.toContain('secret-value');
   });
 
   test('returns a safe marker for invalid URLs', () => {
@@ -201,28 +199,5 @@ describe('sanitizeLogArguments', () => {
     expect(safeError.stack).toContain('Error: request failed with Bearer [redacted]');
     expect(JSON.stringify([payload, safeError])).not.toContain('secret-token-value');
     expect(JSON.stringify([payload, safeError])).not.toContain('another-secret');
-  });
-});
-
-// ---------------------------------------------------------------------------
-// isAnalyticsEndpointUrl — api:fetch skips its traffic log for these
-// ---------------------------------------------------------------------------
-describe('isAnalyticsEndpointUrl', () => {
-  test('matches the analyzer endpoint regardless of query or fragment', () => {
-    expect(isAnalyticsEndpointUrl(LogReporterEndpoint.YoudaoAnalyzer)).toBe(true);
-    expect(isAnalyticsEndpointUrl(`${LogReporterEndpoint.YoudaoAnalyzer}?_npid=wisdom&action=lobsterai_app_started&uts=1`)).toBe(true);
-    expect(isAnalyticsEndpointUrl(`${LogReporterEndpoint.YoudaoAnalyzer}#x`)).toBe(true);
-  });
-
-  test('does not match other hosts, paths, or schemes', () => {
-    expect(isAnalyticsEndpointUrl('https://lobsterai-server.youdao.com/api/user/profile-summary?uuid=1')).toBe(false);
-    expect(isAnalyticsEndpointUrl('https://rlogs.youdao.com/other.php')).toBe(false);
-    expect(isAnalyticsEndpointUrl('http://rlogs.youdao.com/rlog.php')).toBe(false);
-    expect(isAnalyticsEndpointUrl('https://rlogs.youdao.com.evil.example/rlog.php')).toBe(false);
-  });
-
-  test('returns false for unparsable input', () => {
-    expect(isAnalyticsEndpointUrl('not a url')).toBe(false);
-    expect(isAnalyticsEndpointUrl('')).toBe(false);
   });
 });

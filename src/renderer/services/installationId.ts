@@ -1,6 +1,7 @@
-import { LogReporterStoreKey } from '../../shared/analytics/constants';
 import { store } from '../store';
 import { localStore } from './store';
+
+const INSTALLATION_UUID_STORE_KEY = 'installation_uuid';
 
 let cachedId: string | null = null;
 
@@ -16,7 +17,7 @@ export const getInstallationId = async (): Promise<string | null> => {
       return cachedId;
     }
 
-    const existing = await localStore.getItem<string>(LogReporterStoreKey.InstallationUuid);
+    const existing = await localStore.getItem<string>(INSTALLATION_UUID_STORE_KEY);
     if (existing) {
       cachedId = existing;
       console.log(`[InstallationId] loaded from store: ${cachedId}`);
@@ -26,7 +27,7 @@ export const getInstallationId = async (): Promise<string | null> => {
     const newId = crypto.randomUUID();
 
     try {
-      await localStore.setItem(LogReporterStoreKey.InstallationUuid, newId);
+      await localStore.setItem(INSTALLATION_UUID_STORE_KEY, newId);
       console.log(`[InstallationId] generated and persisted new id: ${newId}`);
     } catch (writeError) {
       // Persist failed (SQLite corruption, overlay install, etc.)

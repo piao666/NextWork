@@ -1,12 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 
 import { DshEngineErrorCode, DshEnginePhase, DshInstallStage } from '../../shared/dshEngine/constants';
-import {
-  DshAnalyticsResult,
-  reportDshEnabledChanged,
-  reportDshOpenWorkbench,
-  resolveDshOpenWorkbenchErrorCode,
-} from '../services/dshAnalytics';
 import { i18nService } from '../services/i18n';
 
 interface DshInstallView {
@@ -70,20 +64,6 @@ function installLabel(install: DshInstallView): string {
   }
 }
 
-// Best-effort reads for analytics context; the bridge may be missing on an
-// older main process, in which case the caller's fallback is used.
-async function readEngineState(): Promise<DshEngineStateView | null> {
-  try {
-    return await window.electron.dsh.getState();
-  } catch {
-    return null;
-  }
-}
-
-async function readEnginePhase(fallback: string): Promise<string> {
-  return (await readEngineState())?.phase ?? fallback;
-}
-
 interface DshExperimentalSettingsProps {
   /**
    * 值变化时自动触发一次「打开工作台」（等同用户点击按钮）。
@@ -131,13 +111,11 @@ export const DshExperimentalSettings: React.FC<DshExperimentalSettingsProps> = (
   }, [refresh, busy]);
 
   const handleToggle = useCallback(async () => {
-    const previous = enabled;
-    const next = !previous;
+    const next = !enabled;
     setEnabled(next);
     setOpenError(null);
     try {
       await window.electron.dsh.setEnabled(next);
-      reportDshEnabledChanged(previous, next);
     } finally {
       void refresh();
     }
@@ -146,27 +124,16 @@ export const DshExperimentalSettings: React.FC<DshExperimentalSettingsProps> = (
   const handleOpenWorkbench = useCallback(async () => {
     setOpening(true);
     setOpenError(null);
-    // Read the phase fresh rather than from the polled copy: a first open
-    // right after enabling is the case where the two most often differ.
-    const phaseBefore = await readEnginePhase(engineState.phase);
     try {
       await window.electron.dsh.openWorkbench();
-      reportDshOpenWorkbench({ phaseBefore, result: DshAnalyticsResult.Success });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       setOpenError(localizeOpenError(message));
-      const stateAfter = await readEngineState();
-      reportDshOpenWorkbench({
-        phaseBefore,
-        result: DshAnalyticsResult.Failed,
-        errorCode: resolveDshOpenWorkbenchErrorCode(stateAfter, error),
-        error,
-      });
     } finally {
       if (mountedRef.current) setOpening(false);
       void refresh();
     }
-  }, [engineState.phase, refresh]);
+  }, [refresh]);
 
   // 外部入口（Harness 徽标）跳转过来时自动点一次「打开工作台」。
   // ref 守卫按 requestId 只触发一次：handleOpenWorkbench 的引用随轮询的

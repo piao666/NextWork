@@ -27,14 +27,6 @@ import {
   shouldShowDailyCheckInSidebar,
 } from './dailyCheckInActivityState';
 import {
-  DailyCheckInAnalyticsActionType,
-  DailyCheckInAnalyticsResult,
-  DailyCheckInAnalyticsSource,
-  getDailyCheckInAnalyticsContext,
-  getDailyCheckInAnalyticsErrorCode,
-  reportDailyCheckInAction,
-} from './dailyCheckInAnalytics';
-import {
   DailyCheckInRequestError,
   type DailyCheckInSnapshot,
   DailyCheckInStaleRequestError,
@@ -221,7 +213,6 @@ interface DailyCheckInEntryControllerOptions {
   loadOnMount?: boolean;
   suppressed?: boolean;
   showClaimedToday?: boolean;
-  source: DailyCheckInAnalyticsSource;
   successDurationMs?: number | null;
 }
 
@@ -268,7 +259,6 @@ const useDailyCheckInEntryController = ({
   loadOnMount = true,
   suppressed = false,
   showClaimedToday = false,
-  source,
   successDurationMs = CLAIM_SUCCESS_DURATION_MS,
 }: DailyCheckInEntryControllerOptions) => {
   const isLoggedIn = useSelector((state: RootState) => state.auth.isLoggedIn);
@@ -319,28 +309,12 @@ const useDailyCheckInEntryController = ({
 
   const handleClaim = useCallback(async () => {
     if (!snapshot || claiming || success) return;
-    const analyticsContext = getDailyCheckInAnalyticsContext({
-      context: snapshot.context,
-      descriptor: snapshot.descriptor,
-      isLoggedIn,
-      source,
-    });
-    reportDailyCheckInAction(analyticsContext, {
-      actionType: DailyCheckInAnalyticsActionType.ClaimClick,
-    });
     console.debug('[DailyCheckInActivity] claim requested', {
-      source,
       activityCode: snapshot.descriptor.activityCode,
       configRevision: snapshot.descriptor.configRevision,
     });
     if (!isLoggedIn || !snapshot.context.authenticated) {
-      reportDailyCheckInAction(analyticsContext, {
-        actionType: DailyCheckInAnalyticsActionType.LoginRequired,
-        result: DailyCheckInAnalyticsResult.Failed,
-        errorCode: 'login_required',
-      });
       console.debug('[DailyCheckInActivity] login required before claim', {
-        source,
         activityCode: snapshot.descriptor.activityCode,
       });
       setLoginModalOpen(true);
@@ -357,13 +331,8 @@ const useDailyCheckInEntryController = ({
         ),
       });
       console.debug('[DailyCheckInActivity] claim succeeded', {
-        source,
         activityCode: response.result.activityCode,
         creditsGranted: response.result.creditsGranted,
-      });
-      reportDailyCheckInAction(analyticsContext, {
-        actionType: DailyCheckInAnalyticsActionType.ClaimSuccess,
-        result: DailyCheckInAnalyticsResult.Success,
       });
     } catch (error) {
       if (error instanceof DailyCheckInStaleRequestError) return;
@@ -373,50 +342,26 @@ const useDailyCheckInEntryController = ({
             credits: snapshot.context.state.rewardCredits,
             validityDays: null,
           });
-          reportDailyCheckInAction(analyticsContext, {
-            actionType: DailyCheckInAnalyticsActionType.ClaimAlreadyClaimed,
-            result: DailyCheckInAnalyticsResult.Success,
-            errorCode: getDailyCheckInAnalyticsErrorCode(error.code),
-          });
           return;
         }
         if (error.code === ActivityServerErrorCode.LoginRequired) {
           console.debug('[DailyCheckInActivity] server requested login before claim', {
-            source,
             activityCode: snapshot.descriptor.activityCode,
-          });
-          reportDailyCheckInAction(analyticsContext, {
-            actionType: DailyCheckInAnalyticsActionType.LoginRequired,
-            result: DailyCheckInAnalyticsResult.Failed,
-            errorCode: getDailyCheckInAnalyticsErrorCode(error.code),
           });
           setLoginModalOpen(true);
           return;
         }
         if (error.code === ActivityServerErrorCode.NotActive
             || error.code === ActivityServerErrorCode.NotFound) {
-          reportDailyCheckInAction(analyticsContext, {
-            actionType: DailyCheckInAnalyticsActionType.ClaimUnavailable,
-            result: DailyCheckInAnalyticsResult.Failed,
-            errorCode: getDailyCheckInAnalyticsErrorCode(error.code),
-          });
           return;
         }
       }
       console.warn('[DailyCheckInActivity] claim failed', {
-        source,
         activityCode: snapshot.descriptor.activityCode,
       }, error);
-      reportDailyCheckInAction(analyticsContext, {
-        actionType: DailyCheckInAnalyticsActionType.ClaimFailed,
-        result: DailyCheckInAnalyticsResult.Failed,
-        errorCode: error instanceof DailyCheckInRequestError
-          ? getDailyCheckInAnalyticsErrorCode(error.code)
-          : 'unknown',
-      });
       showToast(i18nService.t('dailyCheckInClaimFailed'));
     }
-  }, [claim, claiming, isLoggedIn, showSuccess, snapshot, source, success]);
+  }, [claim, claiming, isLoggedIn, showSuccess, snapshot, success]);
 
   const stateAllowsEntry = snapshot
     ? showClaimedToday
@@ -462,7 +407,6 @@ export const DailyCheckInHeaderEntry: React.FC<
   } = useDailyCheckInEntryController({
     enabled,
     suppressed,
-    source: DailyCheckInAnalyticsSource.HomeHeader,
   });
 
   if (!isVisible) return null;
@@ -530,7 +474,6 @@ export const DailyCheckInAccountMenuEntry: React.FC<
     loadOnMount,
     suppressed,
     showClaimedToday: true,
-    source: DailyCheckInAnalyticsSource.AccountMenu,
   });
 
   if (!isVisible) return null;

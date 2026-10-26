@@ -24,7 +24,6 @@ import {
   getPortalRechargeUrl,
 } from '../services/endpoints';
 import { i18nService } from '../services/i18n';
-import { LogReporterAction, reportYdAnalyzer } from '../services/logReporter';
 import { RootState } from '../store';
 import type {
   CreditItem,
@@ -54,40 +53,6 @@ import {
   loadDailyCheckInSnapshot,
   useDailyCheckInActivity,
 } from './useDailyCheckInActivity';
-
-const ACCOUNT_MENU_ANALYTICS_SOURCE = 'home_account_menu';
-const reportAccountMenuAction = (
-  actionType: string,
-  options: {
-    accountMode?: AccountPlanAnalyticsContext['accountMode'];
-    creditItemCount?: number;
-    canUpgrade?: boolean;
-    errorCode?: string;
-    hasCredits?: boolean;
-    hasSubscriptionPlan?: boolean;
-    isLoggedIn?: boolean;
-    planTier?: AccountPlanAnalyticsContext['planTier'];
-    result?: 'success' | 'failed';
-    subscriptionStatus?: string;
-  } = {},
-): void => {
-  console.debug('[LoginButton] reporting account menu analytics');
-  void reportYdAnalyzer({
-    action: LogReporterAction.AccountMenuAction,
-    source: ACCOUNT_MENU_ANALYTICS_SOURCE,
-    actionType,
-    accountMode: options.accountMode,
-    canUpgrade: options.canUpgrade,
-    errorCode: options.errorCode,
-    result: options.result,
-    isLoggedIn: options.isLoggedIn ?? true,
-    hasCredits: options.hasCredits,
-    hasSubscriptionPlan: options.hasSubscriptionPlan,
-    creditItemCount: options.creditItemCount,
-    planTier: options.planTier,
-    subscriptionStatus: options.subscriptionStatus,
-  });
-};
 
 const writeAccountMenuRendererLog = (
   level: 'debug' | 'warn',
@@ -407,22 +372,8 @@ const UserMenu: React.FC<UserMenuProps> = ({
   };
 
   const handleLogout = async () => {
-    try {
-      await authService.logout();
-      reportAccountMenuAction('logout', {
-        creditItemCount: creditItems.length,
-        hasCredits,
-        result: 'success',
-      });
-      onClose();
-    } catch (error) {
-      reportAccountMenuAction('logout', {
-        creditItemCount: creditItems.length,
-        hasCredits,
-        result: 'failed',
-      });
-      throw error;
-    }
+    await authService.logout();
+    onClose();
   };
 
   const handleCreditsDetail = async () => {
@@ -430,52 +381,16 @@ const UserMenu: React.FC<UserMenuProps> = ({
       // The summary never loaded (e.g. offline); clicking retries the fetch
       // instead of opening a portal page that would fail the same way.
       if (summaryLoading) return;
-      reportAccountMenuAction('retry_profile_summary', {
-        creditItemCount: creditItems.length,
-        hasCredits,
-      });
       await refreshProfileSummary();
       return;
     }
-    try {
-      await openPortalUrl(getPortalCreditsDetailUrl());
-      reportAccountMenuAction('open_credits_detail', {
-        creditItemCount: creditItems.length,
-        hasCredits,
-        result: 'success',
-      });
-    } catch (error) {
-      reportAccountMenuAction('open_credits_detail', {
-        creditItemCount: creditItems.length,
-        hasCredits,
-        result: 'failed',
-      });
-      throw error;
-    }
+    await openPortalUrl(getPortalCreditsDetailUrl());
   };
   const handleUsageOverview = async () => {
-    try {
-      await openPortalUrl(getPortalProfileUrl());
-      reportAccountMenuAction('open_usage_overview', {
-        creditItemCount: creditItems.length,
-        hasCredits,
-        result: 'success',
-      });
-    } catch (error) {
-      reportAccountMenuAction('open_usage_overview', {
-        creditItemCount: creditItems.length,
-        hasCredits,
-        result: 'failed',
-      });
-      throw error;
-    }
+    await openPortalUrl(getPortalProfileUrl());
   };
 
   const handleRecharge = async () => {
-    reportAccountMenuAction('open_recharge', {
-      creditItemCount: creditItems.length,
-      hasCredits,
-    });
     try {
       const message = 'opening recharge portal from account menu';
       console.debug(`[LoginButton] ${message}`);
@@ -487,12 +402,6 @@ const UserMenu: React.FC<UserMenuProps> = ({
           'warn',
           `failed to open recharge portal from account menu: ${result.error ?? 'unknown'}`,
         );
-        reportAccountMenuAction('open_recharge_failed', {
-          creditItemCount: creditItems.length,
-          errorCode: 'open_external_failed',
-          hasCredits,
-          result: 'failed',
-        });
         return;
       }
       onClose();
@@ -503,12 +412,6 @@ const UserMenu: React.FC<UserMenuProps> = ({
         'warn',
         `failed to open recharge portal from account menu: ${errorMessage}`,
       );
-      reportAccountMenuAction('open_recharge_failed', {
-        creditItemCount: creditItems.length,
-        errorCode: 'unknown',
-        hasCredits,
-        result: 'failed',
-      });
     }
   };
 
@@ -524,12 +427,6 @@ const UserMenu: React.FC<UserMenuProps> = ({
       console.debug(`[LoginButton] ${logMessage}`);
       writeAccountMenuRendererLog('debug', logMessage);
       await openPortalUrl(getPortalPricingUrl());
-      reportAccountMenuAction('open_plan_upgrade', {
-        ...accountPlanAnalytics,
-        creditItemCount: creditItems.length,
-        hasCredits,
-        result: 'success',
-      });
     } catch (error) {
       const errorName = error instanceof Error ? error.name : 'UnknownError';
       const logMessage = getPlanUpgradeLogMessage(
@@ -539,58 +436,19 @@ const UserMenu: React.FC<UserMenuProps> = ({
       );
       console.warn(`[LoginButton] ${logMessage}`, error);
       writeAccountMenuRendererLog('warn', logMessage);
-      reportAccountMenuAction('open_plan_upgrade', {
-        ...accountPlanAnalytics,
-        creditItemCount: creditItems.length,
-        hasCredits,
-        result: 'failed',
-      });
       throw error;
     }
   };
 
   const handleInvite = async () => {
-    try {
-      await openPortalUrl(getPortalInvitationUrl());
-      reportAccountMenuAction('open_invitation', {
-        creditItemCount: creditItems.length,
-        hasCredits,
-        result: 'success',
-      });
-    } catch (error) {
-      reportAccountMenuAction('open_invitation', {
-        creditItemCount: creditItems.length,
-        hasCredits,
-        result: 'failed',
-      });
-      throw error;
-    }
+    await openPortalUrl(getPortalInvitationUrl());
   };
 
   const handleCreditsResetActivity = async () => {
-    try {
-      await openPortalUrl(getPortalCreditsResetActivityUrl());
-      reportAccountMenuAction('open_credits_reset_campaign', {
-        creditItemCount: creditItems.length,
-        hasCredits,
-        result: 'success',
-      });
-    } catch (error) {
-      reportAccountMenuAction('open_credits_reset_campaign', {
-        creditItemCount: creditItems.length,
-        hasCredits,
-        result: 'failed',
-      });
-      throw error;
-    }
+    await openPortalUrl(getPortalCreditsResetActivityUrl());
   };
 
   const handleFinalReward = (reward: FreeCreditsReward) => {
-    reportAccountMenuAction('open_credits_final_reward', {
-      creditItemCount: creditItems.length,
-      hasCredits,
-      result: 'success',
-    });
     onClose();
     onOpenFinalReward(reward.campaignCode);
   };
@@ -640,11 +498,6 @@ const UserMenu: React.FC<UserMenuProps> = ({
   const handleDailyCheckIn = async () => {
     try {
       const response = await claimDailyCheckIn();
-      reportAccountMenuAction('claim_daily_check_in', {
-        creditItemCount: creditItems.length,
-        hasCredits,
-        result: 'success',
-      });
       window.dispatchEvent(new CustomEvent('app:showToast', {
         detail: i18nService.t('dailyCheckInClaimSuccess').replace(
           '{credits}',
@@ -652,11 +505,6 @@ const UserMenu: React.FC<UserMenuProps> = ({
         ),
       }));
     } catch (error) {
-      reportAccountMenuAction('claim_daily_check_in', {
-        creditItemCount: creditItems.length,
-        hasCredits,
-        result: 'failed',
-      });
       window.dispatchEvent(new CustomEvent('app:showToast', {
         detail: error instanceof Error
           ? error.message
@@ -929,16 +777,10 @@ const LoginButton: React.FC<LoginButtonProps> = ({
 
   const handleClick = async () => {
     if (isLoggedIn) {
-      const creditItemCount = profileSummary?.creditItems?.length ?? 0;
       if (showMenu) {
         menuOpenRequestRef.current += 1;
         setMenuOpening(false);
         setShowMenu(false);
-        reportAccountMenuAction('close_menu', {
-          creditItemCount,
-          hasCredits: creditItemCount > 0,
-          isLoggedIn: true,
-        });
         return;
       }
       if (menuOpening) return;
@@ -951,11 +793,6 @@ const LoginButton: React.FC<LoginButtonProps> = ({
       setMenuOpening(true);
       setMenuStartupCreditEntry(selectedStartupCreditEntry);
       setMenuDailyCheckInSnapshot(null);
-      reportAccountMenuAction('open_menu', {
-        creditItemCount,
-        hasCredits: creditItemCount > 0,
-        isLoggedIn: true,
-      });
       let dailyCheckInSnapshot: DailyCheckInSnapshot | null = null;
       try {
         if (shouldLoadDailyCheckIn) {
@@ -995,16 +832,8 @@ const LoginButton: React.FC<LoginButtonProps> = ({
     writeAccountMenuRendererLog('debug', `login requested variant=${loginVariant}`);
     try {
       await authService.login();
-      reportAccountMenuAction('login', {
-        isLoggedIn: false,
-        result: 'success',
-      });
     } catch (error) {
       writeAccountMenuRendererLog('warn', `login request failed variant=${loginVariant}`);
-      reportAccountMenuAction('login', {
-        isLoggedIn: false,
-        result: 'failed',
-      });
       throw error;
     }
   };
