@@ -29,7 +29,6 @@ export interface AgentHandlerDeps {
   getIMGatewayManager: () => IMGatewayManager | null;
   refreshImSessionWorkingDirectoriesForAgent: (agentId: string) => number;
   resolveAgentWorkspacePath: (agentId: string) => string;
-  resolveDefaultAgentModelRef: () => string;
   syncOpenClawConfig: SyncOpenClawConfig;
 }
 
@@ -77,7 +76,6 @@ export function registerAgentHandlers(deps: AgentHandlerDeps): void {
     getCoworkEngineRouter,
     getIMGatewayManager,
     refreshImSessionWorkingDirectoriesForAgent,
-    resolveDefaultAgentModelRef,
     syncOpenClawConfig,
   } = deps;
 
@@ -109,7 +107,7 @@ export function registerAgentHandlers(deps: AgentHandlerDeps): void {
     AgentIpcChannel.Create,
     async (_event, request: CreateAgentRequest) => {
       try {
-        const agent = getAgentManager().createAgent(request, resolveDefaultAgentModelRef());
+        const agent = getAgentManager().createAgent(request);
         syncOpenClawConfig({ reason: 'agent-created' }).catch(err => {
           console.error('[OpenClaw] config sync after agent-created failed:', err);
         });
@@ -300,7 +298,7 @@ export function registerAgentHandlers(deps: AgentHandlerDeps): void {
 
   ipcMain.handle(AgentIpcChannel.AddPreset, async (_event, presetId: string) => {
     try {
-      const agent = getAgentManager().addPresetAgent(presetId, resolveDefaultAgentModelRef());
+      const agent = getAgentManager().addPresetAgent(presetId);
       syncOpenClawConfig({ reason: 'agent-preset-added' }).catch(err => {
         console.error('[OpenClaw] config sync after agent-preset-added failed:', err);
       });

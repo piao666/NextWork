@@ -14369,7 +14369,6 @@ if (sessionAgentId !== 'main') {
     getIMGatewayManager,
     refreshImSessionWorkingDirectoriesForAgent,
     resolveAgentWorkspacePath,
-    resolveDefaultAgentModelRef,
     syncOpenClawConfig,
   });
 
@@ -19381,17 +19380,22 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
 
     // Agent model migration — runs after cache warmup so resolveMatchedProvider
     // can match lobsterai-server models without falling back.
+    //
+    // ⚠️ 这里**不再回填空的 agent model**（2026-10-26 之四，原先调的是
+    // `backfillEmptyAgentModels(defaultAgentModelRef)`）：`agents.model` 现在的语义是
+    // 「这个员工最后一次的档位」，**空 = 跟随 auto**（见 agentManager.createAgent 与
+    // renderer 的 persistAgentModelChoice）。回填会让用户每次拨到 auto、重启一轮就变回
+    // 手选某个具体模型 —— 那条口径当场作废。要看"哪些员工是 auto"，看 model 是否为空。
     const defaultAgentModelRef = resolveDefaultAgentModelRef();
-    const backfilledAgentModels = getCoworkStore().backfillEmptyAgentModels(defaultAgentModelRef);
     const qualifiedAgentModels = migrateAgentModelRefs({
       defaultModelRef: defaultAgentModelRef,
       availableProviders: buildAvailableOpenClawProviders(),
       agents: getAgentManager().listAgents(),
       updateAgent: (id, patch) => getCoworkStore().updateAgent(id, patch),
     });
-    if (backfilledAgentModels > 0 || qualifiedAgentModels > 0) {
+    if (qualifiedAgentModels > 0) {
       console.log(
-        `[Main] migrated agent model bindings: backfilled=${backfilledAgentModels}, qualified=${qualifiedAgentModels}`,
+        `[Main] migrated agent model bindings: qualified=${qualifiedAgentModels}`,
       );
     }
 

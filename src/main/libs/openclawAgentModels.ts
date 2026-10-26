@@ -501,11 +501,20 @@ export function migrateAgentModelRefs(options: {
       qualification.status === 'qualified'
       && isDanglingAgentModelRef(qualification.primaryModel, availableProviders)
     ) {
+      // 落到哪儿按**主 / 非主 agent** 分流（2026-10-26 之四）：
+      // - 主 agent 回落平台默认 —— 它的 model 是 auto 的意图分类基线，必须有值；
+      // - 非主 agent **清空**：`agents.model` 非空现在的含义是"用户选过这个模型"，
+      //   把下架的引用悄悄换成平台默认等于**伪造一次用户选择**（数字员工设置页会
+      //   显示一个他从没选过的模型，且它从此按手选跑、不再走 auto）。清空 = 跟随
+      //   auto，而 auto 那条路本来就有自愈链接住失效基线（见 CoworkPromptInput 的
+      //   auto heal effect）。
+      const isPrimaryAgent = agent.id === 'main' || agent.isDefault === true;
+      const fallbackModel = isPrimaryAgent ? defaultModelRef : '';
       console.warn(
         `[Main] Agent "${agent.id}" pinned the retired model "${agent.model.trim()}"; `
-        + `falling back to "${defaultModelRef}".`,
+        + `falling back to "${fallbackModel || '(none — auto)'}".`,
       );
-      updateAgent(agent.id, { model: defaultModelRef });
+      updateAgent(agent.id, { model: fallbackModel });
       changed += 1;
       continue;
     }

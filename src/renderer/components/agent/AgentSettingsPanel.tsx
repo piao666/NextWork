@@ -155,7 +155,14 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
       setIdentity(nextIdentity);
       setUserInfo(nextUserInfo);
       setIcon(a.icon);
-      const resolvedModel = resolveOpenClawModelRef(a.model, availableModels) ?? defaultSelectedModel ?? null;
+      // `agents.model` 空 = 这个员工跟随 auto（2026-10-26 之四，见 CoworkPromptInput
+      // 的 persistAgentModelChoice）。**非主 agent 不再兜底成全局默认模型** —— 兜底
+      // 会让设置页显示一个用户从没选过的模型，与对话里的 Auto 自相矛盾（用户截图里
+      // 「设置页写着默认模型、新对话却是 Auto」那类困惑的来源之一）。空就显示 Auto。
+      // 主 agent 的 model 就是 auto 的意图分类基线，保留兜底（它空着时显示服务端默认
+      // 才是实话）。
+      const resolvedModel = resolveOpenClawModelRef(a.model, availableModels)
+        ?? (isMainAgent ? defaultSelectedModel : null);
       const resolvedModelRef = resolvedModel ? toOpenClawModelRef(resolvedModel) : '';
       setModel(resolvedModel);
       setWorkingDirectory(a.workingDirectory ?? '');
@@ -204,7 +211,7 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
     return () => {
       cancelled = true;
     };
-  }, [agentId, availableModels, defaultSelectedModel]);
+  }, [agentId, availableModels, defaultSelectedModel, isMainAgent]);
 
   if (!agentId) return null;
 

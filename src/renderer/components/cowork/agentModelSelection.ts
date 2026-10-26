@@ -1,6 +1,7 @@
 import { useMemo } from 'react';
 import { useSelector } from 'react-redux';
 
+import type { HomeModelContextOptions } from '../../services/modelModePreference';
 import type { RootState } from '../../store';
 import { type Model,selectAgentSelectedModel } from '../../store/slices/modelSlice';
 import type { CoworkAgentEngine } from '../../types/cowork';
@@ -93,6 +94,50 @@ export function resolveAutoBaselineModel(availableModels: Model[]): Model | null
     ?? serverTextModels[0]
     ?? textModels[0]
     ?? null;
+}
+
+/**
+ * 组装「新建对话上下文」的判定输入（2026-10-26 之二 / 之三 / 之四）。
+ *
+ * 喂给 `modelModePreference.resolveHomeContextManualMode` / `resolveManualModelMode`
+ * 的 `homeContext`。三个调用点（CoworkPromptInput 的显示态、CoworkView 的建会话、
+ * cowork.ts 的提交侧）**必须同源** —— 各写一套的话，胶囊显示员工模型、主进程却按
+ * auto 交给复杂度路由换档，就是"看着对了但没按它跑"。
+ *
+ * 四条口径的输入映射（详见 modelModePreference.ts 文件头 2026-10-26 之二 / 之四）：
+ * - ① 主 agent 的新建对话恒 auto → `isPrimaryAgent`（`id === 'main'` 或 `isDefault`，
+ *   与 CoworkPromptInput 里 `syncDefaultModel` 的判法一致）；
+ * - ③ 员工 `model` 非空且能解析 → 手选；④ 空 / 解析不出来 → auto。
+ *
+ * ⚠️ 这里**刻意不算 auto 基线**：2026-10-26 之二曾比过「员工 model 是否等于
+ * `resolveAutoBaselineModel`」，当晚被真机证伪 —— 服务端清单里唯一 `isDefaultText=1`
+ * 的 `qwen3.6-flash` 同时又是新建员工的自动填充值，于是在数字员工设置页看到的是
+ * 「默认模型 qwen3.6-flash」、进新对话却是 auto（详见 modelModePreference.ts 文件头）。
+ * 判据现在只认"字段有没有 + 能不能解析"，与设置页显示的值恒等。
+ *
+ * 「配了模型的员工岂不是都得走手选」这个之三的代价，已由**之四**从数据层消掉：
+ * `agents.model` 改成「该员工最后一次的档位」（空 = auto），用户拨一次 auto 就清空它，
+ * 这个员工的新对话随即回到 auto 的复杂度升降档（写回侧见 CoworkPromptInput 的
+ * persistAgentModelChoice / clearAgentModelChoice）。
+ */
+export function buildHomeModelContext({
+  agentId,
+  agentIsDefault,
+  agentModel,
+  availableModels,
+}: {
+  agentId?: string | null;
+  /** `agents.isDefault` —— 主 agent 的平台标记。 */
+  agentIsDefault?: boolean;
+  /** `agents.model` —— 该员工**最后一次的档位**（非空且能解析 = 手选，空 = 跟随 auto）。 */
+  agentModel?: string | null;
+  availableModels: Model[];
+}): HomeModelContextOptions {
+  return {
+    isPrimaryAgent: agentId?.trim() === 'main' || agentIsDefault === true,
+    agentModel,
+    isModelResolvable: (ref) => isModelRefResolvable(ref, availableModels),
+  };
 }
 
 export function resolveAgentModelSelection({

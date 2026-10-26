@@ -29,6 +29,9 @@ import {
   migrateSessionModelMode,
   readSessionManualModel,
   readSessionModelMode,
+  rememberSessionManualModel,
+  resolveHomeContextManualMode,
+  writeSessionModelMode,
 } from '../../services/modelModePreference';
 import { quickActionService } from '../../services/quickAction';
 import { skillService } from '../../services/skill';
@@ -70,6 +73,7 @@ import {
   useStartupCreditCampaignEntry,
 } from '../startupCreditCampaignBridge';
 import {
+  buildHomeModelContext,
   isModelRefResolvable,
   useAgentSelectedModel,
 } from './agentModelSelection';
@@ -518,7 +522,16 @@ const CoworkView: React.FC<CoworkViewProps> = ({
    * currentSession），它们的 modelOverride 才是准确值。
    */
   const resolveManualModelSelection = (sessionId: string, sessionModelOverride?: string): boolean =>
-    isManualModelSelectionForSession(sessionId, sessionModelOverride);
+    isManualModelSelectionForSession(sessionId, sessionModelOverride, buildHomeModelContext({
+      // 没有 sessionId 时（新建对话上下文）判定要看当前数字员工配的模型，见
+      // services/modelModePreference.ts 文件头 2026-10-26 之二四条口径。这里的两个
+      // 调用点传的都是 temp / 真会话的 id，第三参用不上，但两个调用点必须同源，留着
+      // 它免得将来有人把无会话的路径接进来又漏掉。
+      agentId: currentAgentId,
+      agentIsDefault: currentAgent?.isDefault,
+      agentModel: currentAgent?.model ?? '',
+      availableModels,
+    }));
 
   /**
    * Tier-1 send: engine still booting and this is plain text, so stream the
@@ -941,7 +954,22 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       // 选中模型，语义与「manual 记录 + 无 override → 引擎跑 agent 默认」一致。
       const homePickedModelRef = readSessionManualModel(HOME_CONTEXT_KEY)
         || (currentAgentSelectedModel ? toOpenClawModelRef(currentAgentSelectedModel) : '');
-      const sessionModelOverride = readSessionModelMode(HOME_CONTEXT_KEY) === 'manual'
+      // 这个新建上下文按手选处理吗（2026-10-26 四条口径，逐条见
+      // services/modelModePreference.ts 文件头 / buildHomeModelContext）：用户自己在这个
+      // 新对话里拨过开关就按记录；主 agent 一律 auto；非主 agent 的 `model` **非空且能
+      // 解析**就按手选（之四起 `agents.model` 是「该员工最后一次的档位」，空 = auto）。
+      // 解析不出来（下架 / 清单为空）时按 auto —— 失效引用绝不下发（旧代码留空的理由，
+      // 见上面那段注释）。
+      //
+      // `homePickedModelRef` 的第二级回落（agent 级选中模型）在这里正好就是员工的
+      // 模型，所以"没记录 + 员工设置了模型"时预填的就是员工模型，无需另取来源。
+      const homeContextManual = resolveHomeContextManualMode(buildHomeModelContext({
+        agentId: currentAgentId,
+        agentIsDefault: currentAgent?.isDefault,
+        agentModel: currentAgent?.model ?? '',
+        availableModels,
+      }));
+      const sessionModelOverride = homeContextManual
         && homePickedModelRef
         && isModelRefResolvable(homePickedModelRef, availableModels)
         ? homePickedModelRef
@@ -1031,6 +1059,19 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       // 的空 override 判 auto（见 services/modelModePreference.ts 文件头 09-29 段）。
       // 迁移之前先记下首页的手选态：这一轮要是失败得把它还回去（见下面失败分支）。
       const homeModelModeBeforeSend = readSessionModelMode(HOME_CONTEXT_KEY);
+      // 物化「该员工的模型 = 这个新建上下文的模型」：原本没有记录时补写一条 manual +
+      // 模型存档，好让下面那次迁移把它交给新会话。为什么要写这一笔：会话内判定走的是
+      // "override 恰好等于 agent 默认"那一档（这里预填的 override 恒等于 agent 默认），
+      // 没有记录就只剩「用户曾经手选过吗」这个全局标记兜底 —— 胶囊会在发完首条消息后
+      // 跳回 auto，用户报的就是"选了员工还是 auto"。
+      //
+      // 用户已经拨过开关（记录存在，含 auto）时不覆盖：那是他在这个新对话里的明确选择。
+      // 写的是**会话级**记录，不碰 app 级键（员工模型不是用户手选，不能污染
+      // "用户曾经手选过吗"，见 modelModePreference.markUserPickedModelOnce）。
+      if (homeContextManual && !homeModelModeBeforeSend && sessionModelOverride) {
+        writeSessionModelMode(HOME_CONTEXT_KEY, 'manual');
+        rememberSessionManualModel(HOME_CONTEXT_KEY, sessionModelOverride);
+      }
       logCoworkViewModel(`model mode handoff: home → ${tempSessionId} (override=${sessionModelOverride || '(empty)'})`);
       migrateSessionModelMode(HOME_CONTEXT_KEY, tempSessionId);
       // 清掉首页"本次选中"态：该文件夹已通过 onWorkingDirectoryChange 写回 agent

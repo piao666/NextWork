@@ -31,10 +31,20 @@ export class AgentManager {
     return agents.find(a => a.isDefault) || agents[0];
   }
 
-  createAgent(request: CreateAgentRequest, defaultModel?: string): Agent {
+  /**
+   * 新建数字员工。
+   *
+   * ⚠️ **不再用 `defaultModel` 填空**（2026-10-26 之四）：`agents.model` 现在承载
+   * 「这个员工最后一次的档位」，**空 = 跟随 auto**（见 CoworkPromptInput 的
+   * persistAgentModelChoice，以及下面的 backfill 纪律）。以前这里 `|| defaultModel`
+   * 会给每个新建/预设员工自动填上平台默认模型，于是"显式设过模型"与"从没设过"在
+   * 数据层完全同形 —— 用户看到设置页写着某个模型、进对话却是 auto，就是这一层
+   * 造成的。用户显式填了（`request.model`）才写。
+   */
+  createAgent(request: CreateAgentRequest): Agent {
     return this.store.createAgent({
       ...request,
-      model: request.model?.trim() || defaultModel?.trim() || '',
+      model: request.model?.trim() || '',
       workingDirectory: request.workingDirectory?.trim() || '',
     });
   }
@@ -79,7 +89,7 @@ export class AgentManager {
     return PRESET_AGENTS;
   }
 
-  addPresetAgent(presetId: string, defaultModel?: string): Agent | null {
+  addPresetAgent(presetId: string): Agent | null {
     const preset = PRESET_AGENTS.find(p => p.id === presetId);
     if (!preset) return null;
 
@@ -87,9 +97,10 @@ export class AgentManager {
     const existing = this.store.getAgent(preset.id);
     if (existing) return existing;
 
+    // 预设员工不写 model：空 = 跟随 auto（2026-10-26 之四，见 createAgent 注释）。
     return this.store.createAgent({
       ...presetToCreateRequest(preset),
-      model: defaultModel?.trim() || '',
+      model: '',
       workingDirectory: '',
     });
   }

@@ -3942,16 +3942,14 @@ this.writeSessionProjections([id], () => {
     return this.getAgent(id)!;
   }
 
-  backfillEmptyAgentModels(modelId: string): number {
-    const normalizedModelId = modelId.trim();
-    if (!normalizedModelId) return 0;
-
-    const result = this.db
-      .prepare("UPDATE agents SET model = ?, updated_at = ? WHERE TRIM(COALESCE(model, '')) = ''")
-      .run(normalizedModelId, Date.now());
-
-    return result.changes;
-  }
+  // ⚠️ `backfillEmptyAgentModels(modelId)` 已于 2026-10-26 删除（曾由 main.ts 启动时调用）。
+  //
+  // 它把 `model` 为空的 agent 一律回填成平台默认模型。而 2026-10-26 起
+  // `agents.model` 的语义是「这个员工最后一次的档位」—— **空 = 跟随 auto**（见
+  // AgentManager.createAgent 与 renderer 的 persistAgentModelChoice）。留着它，
+  // 用户每次拨到 auto、重启一轮就变回手选某个具体模型。
+  //
+  // 别再把它加回来，也别写任何"给空 model 补默认值"的迁移：空是有含义的状态。
 
   updateAgent(id: string, updates: UpdateAgentRequest): Agent | null {
     const existing = this.getAgent(id);

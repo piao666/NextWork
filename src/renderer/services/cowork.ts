@@ -29,6 +29,7 @@ import {
   type CoworkSteerRequest,
   CoworkSteerStatus,
 } from '../../shared/cowork/steer';
+import { buildHomeModelContext } from '../components/cowork/agentModelSelection';
 import {
   createDirectTypewriter,
   type DirectTypewriter,
@@ -114,6 +115,7 @@ import { i18nService } from './i18n';
 import {
   forgetSessionModelMode,
   HOME_CONTEXT_KEY,
+  type HomeModelContextOptions,
   isManualModelSelectionForSession,
 } from './modelModePreference';
 import {
@@ -324,7 +326,37 @@ class CoworkService {
     // 传 undefined（＝未知 → 回落 app 级预设），别传空串（＝误判成新会话）。
     const { currentSession } = store.getState().cowork;
     const session = currentSession?.id === sid ? currentSession : undefined;
-    return isManualModelSelectionForSession(sid, session?.modelOverride);
+    // 没有 sessionId 的调用方（新建对话上下文）还得知道"当前数字员工配的是哪个
+    // 模型"：2026-10-26 口径 ③ 起，员工的 `model` **非空且能解析**（之四起这个字段
+    // 表示"该员工最后一次的档位"，空 = auto）时提交按手选透传，否则界面显示着员工模型、
+    // 主进程却按 auto 把它交给复杂度路由换档。主 agent 与"跟随 auto"的员工仍是 auto
+    // （口径 ①④）。
+    return isManualModelSelectionForSession(sid, session?.modelOverride, this.resolveHomeContextAgentModel());
+  }
+
+  /**
+   * 新建对话上下文判定要用的「当前数字员工的模型」。
+   *
+   * 只在没有 sessionId 时被用到（见 isManualModelSelectionForSession 的第三个参数）。
+   * 内容由 `buildHomeModelContext` 组装（主 agent 标记 / 员工模型 / 可解析性），
+   * 与显示侧（CoworkPromptInput 的 resolveModeForCurrentContext）、建会话侧
+   * （CoworkView 的 handleStartSession）**同一份函数**，否则会出现"界面显示模型名、
+   * 提交却是 auto"的错位。
+   *
+   * `resolveHomeContextManualMode` 内部拿 `isModelResolvable` 用当前账号的模型清单判
+   * —— 员工模型被上游下架、或清单还没拉回来时判成解析不出来，那条判定就按 auto 走，
+   * 交给 auto 的自愈链去修基线，而不是把一个失效引用钉成手选（钉了就是发送前被
+   * "模型不可用"闸门拦死）。
+   */
+  private resolveHomeContextAgentModel(): HomeModelContextOptions {
+    const state = store.getState();
+    const agent = state.agent.agents.find((item) => item.id === state.agent.currentAgentId);
+    return buildHomeModelContext({
+      agentId: state.agent.currentAgentId,
+      agentIsDefault: agent?.isDefault,
+      agentModel: agent?.model ?? '',
+      availableModels: state.model.availableModels,
+    });
   }
 
   private logDiagnostic(

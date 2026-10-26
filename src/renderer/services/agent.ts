@@ -27,6 +27,7 @@ import { clearAgentSelectedModel } from '../store/slices/modelSlice';
 import { clearActiveSkills, setActiveSkillIds } from '../store/slices/skillSlice';
 import type { Agent, PresetAgent } from '../types/agent';
 import { sanitizeBrandText, sanitizeQuickCommands } from '../utils/brandText';
+import { forgetSessionModelMode, HOME_CONTEXT_KEY } from './modelModePreference';
 
 const toAgentSummary = (agent: Agent) => {
   const skillIds = agent.skillIds ?? [];
@@ -397,6 +398,9 @@ class AgentService {
   }
 
   switchAgent(agentId: string, options: SwitchAgentOptions = {}): void {
+    // 换员工 = 换「新建对话」上下文，这一步要在最前面取值：下面会 dispatch
+    // setCurrentAgentId，之后再读就是新值了。
+    const previousAgentId = store.getState().agent.currentAgentId;
     // 切换前先清空当前 session 的草稿，防止组件卸载重挂载后恢复旧内容
     const currentSessionId = store.getState().cowork.currentSessionId;
     if (currentSessionId) {
@@ -412,6 +416,14 @@ class AgentService {
     store.dispatch(setDraftSkillIds({ draftKey: '__home__', skillIds: [] }));
 
     store.dispatch(setCurrentAgentId(agentId));
+    // 「新建对话」上下文的模型模式记录（HOME_CONTEXT_KEY）跟着上下文一起换：
+    // 2026-10-26 起这个上下文的模型默认由**当前员工配置的模型**决定，上一个员工
+    // （或换人之前在首页手选的模型 / 拨的 auto）的意图留下来就会串给新员工 ——
+    // 用户报的「选了数字员工，模型却是 auto」正是这个形状。老会话不受影响：
+    // 它们的模式记录挂在 sessionId 上，override 也在会话自己身上。
+    if (previousAgentId !== agentId) {
+      forgetSessionModelMode(HOME_CONTEXT_KEY);
+    }
     store.dispatch(clearCurrentSession(options.targetSessionId
       ? { sessionNavigationTargetId: options.targetSessionId }
       : undefined));

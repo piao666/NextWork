@@ -1404,25 +1404,10 @@ test('getConfig defaults OpenClaw heartbeat to disabled when config is missing',
   expect(config.openClawHeartbeatEnabled).toBe(false);
 });
 
-test('backfillEmptyAgentModels assigns the current default model to empty agents only', () => {
-  const now = Date.now();
-  db.prepare(
-    `INSERT INTO agents (id, name, model, icon, skill_ids, enabled, is_default, source, preset_id, description, system_prompt, identity, created_at, updated_at)
-     VALUES
-     ('main', 'main', '', '', '[]', 1, 1, 'custom', '', '', '', '', ?, ?),
-     ('writer', 'Writer', '', '', '[]', 1, 0, 'custom', '', '', '', '', ?, ?),
-     ('stockexpert', 'Stock Expert', 'qwen3.5-plus', '', '[]', 1, 0, 'preset', 'stockexpert', '', '', '', ?, ?)`,
-  ).run(now, now, now, now, now, now);
-
-  expect(store.backfillEmptyAgentModels('deepseek-v3.2')).toBe(2);
-
-  const rows = (db.prepare(`SELECT id, model FROM agents ORDER BY id`).all() as Array<{ id: string; model: string }>).map((r) => [r.id, r.model]);
-  expect(rows).toEqual([
-    ['main', 'deepseek-v3.2'],
-    ['stockexpert', 'qwen3.5-plus'],
-    ['writer', 'deepseek-v3.2'],
-  ]);
-});
+// 原 `backfillEmptyAgentModels assigns the current default model to empty agents only`
+// 于 2026-10-26 删除：该方法连同 main.ts 里的启动调用一起下线（`agents.model` 空
+// 现在的语义是「这个员工跟随 auto」，回填会让那条口径每次重启就作废，见
+// coworkStore.ts 里那段说明）。
 
 test('session projection notifications cover creation, fork and listener disposal after commit', () => {
   const events: SessionProjectionChanges[] = [];

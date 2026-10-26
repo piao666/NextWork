@@ -191,6 +191,126 @@
  * 复现/验证判据：首页选模型 → 发消息 → 在会话里拨开 auto 再关掉 → 切走切回。
  * 期望界面仍是模型名；日志里应看到 `anchoring session … to manual model …`，
  * 且**没有** `reconcile … manual → auto (no override on the session)`。
+ *
+ * ## 2026-10-26：数字员工自带的模型 = 这个新建上下文的模型（用户口径）
+ *
+ * ⚠️ **本节已被下面「之二」取代**：取值范围从"所有员工（含主 agent）"收窄成
+ * "设过模型的非主 agent"。留着它是为了记住当时的判断依据与踩过的坑，**判定链以之二为准**。
+ *
+ * 报障（用户原话）：「数字员工设置了模型，结果对话的时候，选择该数字员工的时候，
+ * 之前的模型变成了 auto」。他要的行为（AskUserQuestion 钉死）：**选中一个数字员工
+ * = 按该员工配置的模型跑**，胶囊显示该模型名、提交时按手选透传（不走 auto 复杂度
+ * 路由）；改的范围**只限"新建对话"上下文**（点员工名开新对话），已存在的会话维持
+ * 原判定（override 为空 = auto），免得重现 09-29 之四那次「历史对话集体跟着 agent
+ * 默认模型漂」。
+ *
+ * **为什么以前不是这样**：09-29 的口径是「新建对话一律 auto」，于是点员工 → 新对话
+ * 永远是 Auto 字样。执行上 auto 的基线本来就是这个员工的模型，看着"没错"，但
+ * ① 界面上看不出员工配了什么模型；② auto 档的复杂度路由会照常换档（简单消息降档、
+ * 复杂升档），员工点名要的模型可能压根没被执行。
+ *
+ * **判据顺序（缺一不可）**：先看这个上下文自己的记录 —— 'manual' 采信、**'auto'
+ * 也采信**（那是用户刚在这个新对话里拨开关写的，见下），都没有记录才按员工模型判。
+ * 与 `resolveManualModelMode` 里"auto 记录让位给数据层"那条**刻意不同**：那条防的是
+ * 用户机器上批量脏 auto 记录（09-29 之三），而 HOME 记录只会由用户拨开关或下面这次
+ * 物化写下，且每次回首页/换员工都清；这里若让位，用户在新对话里刚拨的 auto 会被
+ * 员工模型立刻顶回去，正是 2026-10-09「压根没办法切换 auto」那种报障的形状。
+ *
+ * **"没有记录"不等于"一直按员工模型"**：判定按员工模型，但记录只在**发消息那一刻**
+ * 物化一次（CoworkView.handleStartSession），好让既有的 migrate 把它交给新会话 ——
+ * 会话内判定走的是"override == agent 默认"那一档，没有记录就只剩全局标记兜底。
+ * 物化写的是会话级记录，**绝不碰 app 级键**（`markUserPickedModelOnce`）：那是
+ * "用户曾经手选过吗"的全局历史标记，员工模型不是用户手选，不能去污染它。
+ *
+ * **切员工要重置**：换员工 = 换上下文，`agentService.switchAgent` 会把 HOME 记录清掉，
+ * 否则上一个员工（或上一个新对话）的手选/auto 意图会串到新员工身上。
+ *
+ * **模型解析不出来时按 auto**（员工模型被上游下架、未登录清单为空）：那时该由 auto
+ * 的自愈去修基线，而不是把一个失效引用钉成手选（钉了就是发送前被"模型不可用"拦死）。
+ *
+ * ## 2026-10-26 之二：四条口径（用户原话逐条钉死，推翻上一版的"所有员工一律按 model 跑"）
+ *
+ * 上一版把**主 agent 也**锁成了手选，用户当场在界面上抓到「主 agent 新建对话显示
+ * qwen3.6-flash、auto 开关是关的」。当天补的四条口径，按顺序就是判定链：
+ *
+ * ① **主 agent 的新建对话 = auto**（`isPrimaryAgent`）。主 agent 就是"默认助手"，
+ *    它的 model 是 auto 的意图分类基线，不是用户的选择。
+ * ② **已有对话**：用户手选过 → 回显他选的模型；auto → 回显 auto。**这条没改**，
+ *    既有判定链（override ≠ agent 默认 → 手选）本来就是它，别再自作主张去动。
+ * ③ **数字员工设了模型 → 点它进新对话就显示该模型**（并按它执行）。
+ * ④ **数字员工没设模型 → auto**；此时**关掉 auto 要回显"最近一次手选的模型"**。
+ *
+ * ⚠️ ③④ 的「设过 / 没设过」判据**当天晚上又改过一次**（见下面「之三」）：
+ * 曾用「`agents.model` 等于 auto 基线就算没设」，被真机证伪。**现行判据 = 字段非空且能解析**。
+ *
+ * 「最近一次手选的模型」是**跨对话**的 app 级存档（`RECENT_MANUAL_MODEL_KEY`）：
+ * 关掉 auto 时，先看这个新建上下文自己的存档，没有才用它 —— 否则"关掉 auto 回显之前
+ * 用的模型"这句话在没手选过的新上下文里等于没生效（只会显示 auto 基线那个名字）。
+ *
+ * ⚠️ 它**只由用户点模型写下**（`rememberRecentManualModel`），系统锚定（restoreAutoModelMode
+ * 的存档）不算手选，别往里塞。
+ *
+ * ## 2026-10-26 之三：「设过模型」不认基线，只认"字段非空 + 能解析"（当晚真机证伪之二）
+ *
+ * 用户贴来两张截图质疑：「我当前不是数字员工么？我的模型默认是3.6qwen，为我开始对话，
+ * 这块是auto？」—— 左边是数字员工设置页写着「默认模型 qwen3.6-flash」，右边是新对话
+ * 胶囊写着 **Auto**。追问后他的口径：**一律显示它自己的模型**。
+ *
+ * **证伪过程**：从 `nextclaw.sqlite` 里挖出全量模型元数据（grep `"isDefaultText"`）——
+ * 服务端下发的 31 个模型里**唯一** `isDefaultText=1` 的就是 `qwen3.6-flash`。而它同时
+ * 又是给新建/预设员工**自动填**的默认模型（`AgentManager.createAgent` 的
+ * `request.model?.trim() || defaultModel?.trim() || ''`）。两件事撞在一起：用户看到设置页
+ * 明明白白写着这个模型，判定却说"等于基线 = 没设置过" → auto。界面自己跟自己打架。
+ *
+ * 之二的判据还有更根本的问题：它依赖 `resolveAutoBaselineModel` 的**降级链**（服务端
+ * 没有 `isDefaultText` 标记时会退到"清单第一条"，见 0921 那次下架）。基线随清单漂，
+ * 员工模型与它撞车/错开都变成不可预期的判据 —— 一条"内容相等"的规则，实际上在比两个
+ * 会各自漂移的值。
+ *
+ * **现行判据（③④ 只剩两档）**：
+ * - 非主 agent + `agents.model` 非空 + 能解析 → **手选**（显示该模型、按它执行）；
+ * - 空 / 解析不出来 → auto（交给 auto 自愈链去修基线）。
+ *
+ * 好处是渲染层显示的值与**数字员工设置页显示的值恒等** —— 那正是用户反复在问的东西。
+ * 代价（得知道）：所有配了模型的数字员工，其新对话都按手选走，**不再享受 auto 的复杂度
+ * 升降档**；反过来说，以前那条"恰好等于平台默认就被降级成 auto"的路没有了。
+ * 主 agent 不受影响（口径①仍短路成 auto）。
+ *
+ * ## 2026-10-26 之四：`agents.model` 改成「这个员工最后一次的档位」（用户口径）
+ *
+ * 之三 上线当场被用户否掉的不是判据，是它的**代价**：「所有配了模型的员工新对话都按
+ * 手选走、不再走 auto 的复杂度升降档」。他给的方向是**让数据层跟着用户的操作走**
+ * （原话：「如果她切换了模型，auto非auto要更新数字员工这块对应的模型，如果她设置的
+ * 是auto，那么数字员工也要更新」，追问后钉死三点：任何入口都写 / auto 就是**清空
+ * model** / 主 agent 不跟着更新）。
+ *
+ * - 用户在**任何地方**切模型（新建对话、已有会话、关掉 auto 钉回某个模型）→
+ *   写回 `agents.model`；
+ * - 用户拨到 **auto** → `agents.model` **清空**；
+ * - **主 agent 一律不写**（口径①：它的 model 是 auto 的意图分类基线，写它 =
+ *   2026-10-09 之三 那次「普通对话影响了我 auto 的意图分类」的报障原形状）。
+ *
+ * 于是 `agents.model` 的语义从"这个员工配的模型"变成"**这个员工最后一次的档位**"：
+ * **空 = 跟随 auto**，非空且能解析 = 手选。之三那条判据一个字都不用改，代价却没了
+ * —— auto 与手选两态都能表达，用户拨成 auto 之后这个员工的新对话就真走复杂度升降档。
+ *
+ * 配套（缺一条这套就自相矛盾，全部同一轮落地）：
+ * - `AgentManager.createAgent` 不再 `|| defaultModel` 自动填平台默认模型：新员工
+ *   model 为空 = auto。这正是之三那个「设置页写着模型、对话却显示 auto」的病根 ——
+ *   自动填的值与用户显式设置的值在数据层同形。
+ * - `coworkStore.backfillEmptyAgentModels` 连同 main.ts 里的启动调用**已删除**：
+ *   它每次启动把所有空 model 回填成平台默认，用户拨一次 auto、重启一轮就白拨。
+ * - `CoworkPromptInput.restoreAutoModelMode` 的 ② 分支（把 agent 默认拉回服务端
+ *   基线）**只对主 agent 生效**，否则非主 agent 一拨 auto 就被"恢复基线"改回手选。
+ * - `migrateAgentModelRefs` 的悬空 ref 纠正按主 / 非主分流：主 agent 回落平台默认，
+ *   非主 agent **清空**（把下架的引用悄悄换成平台默认 = 伪造一次用户选择）。
+ * - 数字员工设置页的模型栏不再对非主 agent 兜底成全局默认模型：空就显示 Auto。
+ *
+ * ⚠️ 与 2026-10-09 之三 的关系：那一刀（首页手选不落库）现在**只对主 agent 有效**，
+ * 而且是被 `persistAgentModelChoice` 内部短路实现的，不是靠调用点自觉。非主 agent
+ * 的 model 没有"auto 基线"那层含义，它就是这个员工自己的档位，写它正是用户要的。
+ *
+ * 相关：`docs/2026-10-26-数字员工模型在新建对话显示成auto-根因与修法.md`。
  */
 export type ModelModePreference = 'auto' | 'manual';
 
@@ -221,6 +341,21 @@ const SESSION_PREFERENCE_KEY = 'cowork.manualModelMode.bySession';
  * 与模式记录一起清。
  */
 const SESSION_MANUAL_MODEL_KEY = 'cowork.manualModel.bySession';
+/**
+ * **app 级**：用户**最近一次手选的模型**（单个 openclaw model ref，跨对话）。
+ *
+ * 2026-10-26 之二第 ④ 条：数字员工没有 model（或引用已失效）时这个新对话是 auto，
+ * 用户**关掉 auto** 要回显"我最近一次手选的模型"。没有这枚键的话，关掉 auto 只能显示
+ * auto 基线那个名字（这个上下文自己的存档是空的），用户的原话就落不了地。
+ *
+ * 与会话级那份 `SESSION_MANUAL_MODEL_KEY` 的分工：那份回答"**这个对话**上次选的是
+ * 什么"（会话内关掉 auto 时钉回去用，见 restoreManualModelAnchor）；这份回答
+ * "**我**最近一次选的是什么"（新对话/没有自己存档的上下文用）。
+ *
+ * ⚠️ 只由**用户点模型**写下（`rememberRecentManualModel`）：`restoreAutoModelMode`
+ * 打开 auto 前那次"存档"是系统锚定，不算用户这一次的选择，别往这里塞。
+ */
+const RECENT_MANUAL_MODEL_KEY = 'cowork.manualModel.recent';
 /**
  * 首页 / 新建对话上下文（还没有 sessionId）在这张表里的 id。刻意与草稿的
  * `draftKey`（CoworkPromptInput 的 `sessionId || '__home__'`）用同一字面量：
@@ -444,24 +579,116 @@ export function rememberSessionManualModel(
 }
 
 /**
+ * 读「用户最近一次手选的模型」（跨对话的 app 级存档）；没记过返回 null。
+ *
+ * 只服务 2026-10-26 之二第 ④ 条：数字员工没设置模型时新对话是 auto，用户关掉 auto
+ * 要回显"我最近一次手选的模型"。它与 `readSessionManualModel(HOME_CONTEXT_KEY)` 的
+ * 分工见常量注释。
+ */
+export function readRecentManualModel(): string | null {
+  try {
+    const raw = window.localStorage.getItem(RECENT_MANUAL_MODEL_KEY);
+    const ref = raw?.trim() ?? '';
+    return ref || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 记下「用户最近一次手选的模型」。**只由用户在下拉里点模型触发**。
+ *
+ * ⚠️ 别在系统路径上调它：`restoreAutoModelMode` 拨开 auto 前对 override 的那次存档是
+ * 系统锚定（用户那一下的意图是"这个对话改回 auto"），写进来会让用户下次关掉 auto 时
+ * 回显一个他根本没选过的模型。详见常量注释。
+ */
+export function rememberRecentManualModel(modelRef?: string | null): void {
+  const ref = modelRef?.trim() ?? '';
+  if (!ref) return;
+  try {
+    if (window.localStorage.getItem(RECENT_MANUAL_MODEL_KEY) === ref) return;
+    logModeStore(`remember recent manual model → ${ref}`);
+    window.localStorage.setItem(RECENT_MANUAL_MODEL_KEY, ref);
+  } catch {
+    // 与其它存档同一降级口径：localStorage 不可用时退化成内存态。
+  }
+}
+
+/**
+ * 「新建对话」上下文的判定输入（2026-10-26 之二）。
+ *
+ * 三个调用点（CoworkPromptInput 的显示态、CoworkView 的建会话、cowork.ts 的提交侧）
+ * 必须喂同一份值 —— 组装建议走 `agentModelSelection.buildHomeModelContext`，别各写一套。
+ */
+export type HomeModelContextOptions = {
+  /** 当前 agent 是不是主 agent（main / isDefault）：主 agent 的新建对话一律 auto。 */
+  isPrimaryAgent?: boolean;
+  /** 当前 agent 配置的模型引用（`agents.model`）。 */
+  agentModel?: string | null;
+  /** 模型引用能不能解析成当前清单里的模型。 */
+  isModelResolvable?: (ref: string) => boolean;
+};
+
+/**
+ * 「新建对话」上下文（首页 / 侧边栏点数字员工）是不是手选（= auto 开关关着）。
+ *
+ * 判定顺序见文件头 2026-10-26 之二，四条口径逐条对应：
+ * ① 这个上下文自己的记录优先（'manual' 与 'auto' **都采信** —— 后者是用户刚在这里
+ *    拨的开关，不能像会话那套那样"让位给数据层"，否则开关会被员工模型顶回去）；
+ * ② 没有记录时，**主 agent 一律 auto**（`isPrimaryAgent`）；
+ * ③ 非主 agent 且它的 `agents.model` **非空、且能解析出来** → 手选（胶囊显示该模型、
+ *    提交按手选透传）；
+ * ④ 没有 model（空）/ 解析不出来（上游下架、清单还没拉回来）→ auto。
+ *
+ * ⚠️ 判据曾经是"`agents.model` 等于 auto 基线就算没设置过"，**2026-10-26 晚真机证伪**：
+ * 服务端清单里恰好只有 `qwen3.6-flash` 一个模型带 `isDefaultText=1`（= auto 基线），
+ * 而它同时又是给新员工**自动填**的默认模型，于是用户在数字员工设置页看到
+ * 「默认模型 qwen3.6-flash」、进新对话却是 auto —— 界面自己跟自己打架。而且那条判据
+ * 还依赖客户端的基线降级链（服务端没标记时会退到"清单第一条"），员工模型与它撞车或
+ * 错开都不可预期。现在只认"字段有没有 + 能不能解析"，与员工设置页显示的值**恒等**。
+ *
+ * ⚠️ 这里**不需要**判"用户是不是显式设过"：`agents.model` 的语义已经改成"这个员工
+ * 最后一次的档位"（**空 = auto**），由写回侧维护 —— 见文件头 2026-10-26 之四 与
+ * `CoworkPromptInput` 的 `persistAgentModelChoice` / `clearAgentModelChoice`。
+ */
+export function resolveHomeContextManualMode(options: HomeModelContextOptions = {}): boolean {
+  const stored = readSessionModelMode(HOME_CONTEXT_KEY);
+  if (stored === 'manual') return true;
+  if (stored === 'auto') return false;
+  // ② 主 agent 的新建对话就是 auto —— 它的 model 是 auto 的意图分类基线，不是用户的选择。
+  if (options.isPrimaryAgent) return false;
+  const ref = options.agentModel?.trim() ?? '';
+  // ④ 压根没有 model：没有可执行的模型，只能 auto。
+  if (!ref) return false;
+  // ④ 模型解析不出来（下架 / 清单为空）时按 auto，交给 auto 的自愈链去修基线。
+  if (options.isModelResolvable && !options.isModelResolvable(ref)) return false;
+  // ③ 员工的 model 就是这个新对话的模型（设置页显示什么，这里就显示什么、就跑什么）。
+  return true;
+}
+
+/**
  * 用户在当前上下文是不是「手选模式」（= auto 开关关着）。
  *
  * @param sessionId            当前会话；空 = 新建任务/首页上下文。
  * @param sessionModelOverride 会话自身的模型 override（数据层事实）。
- * @param agentDefaultModel    当前 agent 的默认模型。
+ * @param agentDefaultModel    当前 agent 的默认模型（会话分支判"override 是否偏离
+ *                             agent 默认"用）。
  * @param isSameModelRef       比较两个模型引用是否同一个模型（调用方带模型列表时
  *                             能比字符串更宽容，缺省退化为字符串比较）。
+ * @param homeContext          没有 sessionId 时喂给 `resolveHomeContextManualMode`
+ *                             的那份输入（主 agent / 员工模型 / 可解析性…）。
  */
 export function resolveManualModelMode(options: {
   sessionId?: string | null;
   sessionModelOverride?: string | null;
   agentDefaultModel?: string | null;
   isSameModelRef?: (a: string, b: string) => boolean;
+  homeContext?: HomeModelContextOptions;
 }): boolean {
   const sid = options.sessionId?.trim() ?? '';
-  // 新建对话（首页大输入框，还没有会话）：只看它自己的记录，没有就是 auto ——
-  // 用户上一次在别处手选过什么，不该漏进一个全新的对话（见文件头 09-29 段）。
-  if (!sid) return readSessionModelMode(HOME_CONTEXT_KEY) === 'manual';
+  // 新建对话（首页大输入框，还没有会话）：四条口径见 resolveHomeContextManualMode
+  // 与文件头 2026-10-26 之二。用户在**别处**（别的会话）手选过什么，仍然不漏进这里。
+  if (!sid) return resolveHomeContextManualMode(options.homeContext ?? {});
 
   const stored = readSessionModelMode(sid);
   // 记录说手选 = 用户意图，直接采信。脏记录（被 pin 自动钉出来、override 却是空的）
@@ -627,13 +854,20 @@ export function resolveManualModelModeBeforeSessionLoad(sessionId?: string | nul
  * - `sessionModelOverride` 是 **undefined** = 调用方压根拿不到这个会话（不认识这个
  *   id），override 未知 → 保持旧行为回落 app 级预设，别把一个看不清的手选会话误降。
  * - override 非空（老会话的预填态）→ 也回落 app 级预设，与旧行为一致。
+ *
+ * 没有 sessionId（新建对话上下文）时按 `resolveHomeContextManualMode` 判 —— 必须
+ * 与显示态同源，否则会出现"胶囊显示模型名、提交却告诉主进程这是 auto"（模型被
+ * 复杂度路由换掉），或反过来的"显示 auto、提交却是手选"。`homeContext` 就是喂给
+ * 那条判定的那份输入，建议走 `agentModelSelection.buildHomeModelContext` 组装（三个
+ * 调用点同一份值）。
  */
 export function isManualModelSelectionForSession(
   sessionId?: string | null,
   sessionModelOverride?: string | null,
+  homeContext?: HomeModelContextOptions,
 ): boolean {
   const sid = sessionId?.trim() ?? '';
-  if (!sid) return readSessionModelMode(HOME_CONTEXT_KEY) === 'manual';
+  if (!sid) return resolveHomeContextManualMode(homeContext ?? {});
   const stored = readSessionModelMode(sid);
   if (stored === 'manual') return true;
   // stored === 'auto' 同样不直接采信（可能是脏记录，理由见 resolveManualModelMode），
