@@ -262,7 +262,10 @@ const isRenderableQuestions = (value: unknown): value is Record<string, unknown>
   if (!Array.isArray(value) || value.length === 0) return false;
   return value.every((item) => {
     const record = asPlainRecord(item);
-    return Boolean(record) && typeof record.question === 'string' && record.question.trim() !== '';
+    // ⚠️ 不能用 `Boolean(record) && …`：`Boolean()` 不是类型守卫，TS 不会据此把 `null`
+    // 从 `record` 上摘掉（TS18047，2026-10-26 让 mac 打包挂在 `tsc` 这一步）。
+    if (!record) return false;
+    return typeof record.question === 'string' && record.question.trim() !== '';
   });
 };
 
