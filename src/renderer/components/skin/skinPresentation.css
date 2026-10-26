@@ -103,6 +103,23 @@
   color: color-mix(in srgb, var(--lobster-skin-muted) 58%, transparent) !important;
 }
 
+/* Toast 是**恒定浮层：不跟主题、也不跟皮肤**（用户口径 2026-10-26：
+   「我这块 message 应该不用跟着主题变，都是白色」）。
+   它在 DOM 上落在**触发它的那个页面里** —— 工坊的 toast 就在 `data-skin-management-page`
+   子树内，上面那批文字重绑会连它的 `.text-[#181818]` 一起翻成皮肤前景色（近白），
+   而它的底在组件里已经改成写死的白色 ⇒ **白底白字**。这里按挂点把它豁免回深色。
+   原病：底是 `bg-surface`（跟主题翻）、字是写死的 `#181818`（不跟）—— 两头不一致，
+   主题/皮肤一深就是黑字压深底（用户：「结果主题换了，这块看不见」）。
+   ⚠️ 这是「底与字都不跟主题」的**完整配对**：底在 `Toast.tsx` 写死 `bg-white`，
+      字在这里写死 `#181818`。**只做一头就会重新出现「一头翻、一头不翻」**。
+   ⚠️ 组件里那个 `data-toast-constant` 属性别删；将来若有别的管理页加同款文字重绑，
+      这条豁免对它同样有效（挂点是组件级的，不绑定工坊）。 */
+[data-skin-presentation="immersive_shell"]
+  [data-skin-management-page="true"]
+  [data-toast-constant="true"] .text-\[\#181818\] {
+  color: #181818 !important;
+}
+
 /* 浅色底块（卡片选中底 / 输入区底 / chip 底）⇒ 皮肤面板的抬升档 */
 [data-skin-presentation="immersive_shell"]
   [data-skin-management-page="true"]

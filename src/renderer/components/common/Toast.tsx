@@ -33,8 +33,19 @@ const Toast: React.FC<ToastProps> = ({ message, type = 'success', duration = 200
       className="fixed z-[9999]"
       style={positionStyles}
     >
-      <div 
-        className="flex items-center justify-center gap-2 rounded-lg bg-surface dark:bg-surface-raised"
+      <div
+        // ⚠️ **2026-10-26：这个 toast 是「恒定浮层」，不跟主题、也不跟皮肤。**
+        //   用户口径：「我这块 message 应该不用跟着主题变，都是白色」。
+        //   原来底是 `bg-surface dark:bg-surface-raised`（**跟着主题翻**），而下面文案是
+        //   写死的 T2 `#181818`（**不跟**）—— 两头不一致，主题/皮肤一深就是**黑字压深底**
+        //   （用户：「结果主题换了，这块看不见」）。⇒ **底写死白色**，与写死的字色配对，
+        //   两边都不再跟主题走（与 banner「底写死、字就必须配对写死」同一个手法）。
+        //   ⚠️ `data-toast-constant` 是给皮肤态**豁免**用的：Toast 在 DOM 上落在触发它的页面里，
+        //   工坊的 toast 就在 `data-skin-management-page` 子树内，会被皮肤那批文字重绑
+        //   （`.text-[#181818]` → 皮肤前景色）翻成近白 ⇒ 白底白字。
+        //   豁免规则在 `skinPresentation.css`，**删了这个属性就会中招**。
+        data-toast-constant="true"
+        className="flex items-center justify-center gap-2 rounded-lg bg-white"
         style={{
           padding: '12px 20px',
           boxShadow: '0px 0px 10px 0px rgba(0, 0, 0, 0.08)'
