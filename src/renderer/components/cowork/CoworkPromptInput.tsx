@@ -63,7 +63,6 @@ import {
   prepareCoworkPromptPayload,
   type PreparedCoworkPromptPayload,
 } from '../../services/coworkPromptPayload';
-import { getPortalPricingUrl } from '../../services/endpoints';
 import { i18nService } from '../../services/i18n';
 import { getInstalledKitSkillIds } from '../../services/kitCapability';
 import { isLoginRequiredModel } from '../../services/loginRequiredModel';
@@ -79,6 +78,7 @@ import {
   resolveManualModelMode,
   resolveManualModelModeBeforeSessionLoad,
 } from '../../services/modelModePreference';
+import { openOwnRechargePage } from '../../services/recharge';
 import { resolveInstalledSkillNameSync, resolveLocalizedText } from '../../services/skill';
 import { RootState, store } from '../../store';
 import { selectDraftPrompts } from '../../store/selectors/coworkSelectors';
@@ -6178,7 +6178,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
             onClick={() => { void handleVoiceQuotaPrimary(); }}
             className="mt-5 w-full rounded-lg bg-primary px-3 py-2.5 text-sm font-medium text-white transition-colors hover:bg-primary/90"
           >
-            {i18nService.t(isAsrSubscribed ? 'voiceInputQuotaAcknowledge' : 'voiceInputUpgradeSubscription')}
+            {i18nService.t(isAsrSubscribed ? 'voiceInputQuotaAcknowledge' : 'authGoRecharge')}
           </button>
         </Modal>
       )}

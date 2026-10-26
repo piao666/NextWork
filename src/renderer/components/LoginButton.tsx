@@ -8,22 +8,15 @@ import React, {
 } from 'react';
 import { useSelector } from 'react-redux';
 
-import inviteCreditsIconUrl from '../assets/icons/invite-credits.svg';
 import logoutIconUrl from '../assets/icons/logout.svg';
-import promoSubscriptionIconUrl from '../assets/icons/promo-subscription.svg';
 import rechargeIconUrl from '../assets/icons/recharge.svg';
 import soccerBallIconUrl from '../assets/icons/soccer-ball.svg';
-import usageOverviewIconUrl from '../assets/icons/usage-overview.svg';
 import { authService } from '../services/auth';
-import {
-  getPortalCreditsDetailUrl,
-  getPortalCreditsResetActivityUrl,
-  getPortalInvitationUrl,
-  getPortalPricingUrl,
-  getPortalProfileUrl,
-  getPortalRechargeUrl,
-} from '../services/endpoints';
 import { i18nService } from '../services/i18n';
+// 2026-10-26：账号菜单原先有 5 个入口跳网易门户（积分明细 / 用量概览 / 套餐升级 / 邀请 /
+// 积分活动，全是 c.youdao.com 的 lobsterai 站点）。用户拍板：我们没有积分明细、没有邀请、
+// 也没有网易的那些页面，一律删掉；「买 / 升级 / 充值」只留自有充值页这一个出口。
+import { openOwnRechargePage } from '../services/recharge';
 import { RootState } from '../store';
 import type {
   CreditItem,
@@ -366,53 +359,23 @@ const UserMenu: React.FC<UserMenuProps> = ({
     void refreshProfileSummary();
   }, [refreshProfileSummary]);
 
-  const openPortalUrl = async (url: string) => {
-    await window.electron.shell.openExternal(url);
-    onClose();
-  };
-
   const handleLogout = async () => {
     await authService.logout();
     onClose();
   };
 
-  const handleCreditsDetail = async () => {
-    if (!profileSummary) {
-      // The summary never loaded (e.g. offline); clicking retries the fetch
-      // instead of opening a portal page that would fail the same way.
-      if (summaryLoading) return;
-      await refreshProfileSummary();
-      return;
-    }
-    await openPortalUrl(getPortalCreditsDetailUrl());
-  };
-  const handleUsageOverview = async () => {
-    await openPortalUrl(getPortalProfileUrl());
-  };
+  // 2026-10-26：以下 handleCreditsDetail / handleUsageOverview / handleInvite /
+  // handleCreditsResetActivity 原样跳网易门户（c.youdao.com 的积分明细页、个人中心、
+  // 邀请页、积分活动页）。这些页面 NextWork 这边不存在，点过去就是网易域名下的旧站，
+  // 按用户口径整条删除，不再保留入口。
 
   const handleRecharge = async () => {
-    try {
-      const message = 'opening recharge portal from account menu';
-      console.debug(`[LoginButton] ${message}`);
-      writeAccountMenuRendererLog('debug', message);
-      const result = await window.electron.shell.openExternal(getPortalRechargeUrl());
-      if (!result.success) {
-        console.warn('[LoginButton] failed to open recharge portal:', result.error);
-        writeAccountMenuRendererLog(
-          'warn',
-          `failed to open recharge portal from account menu: ${result.error ?? 'unknown'}`,
-        );
-        return;
-      }
-      onClose();
-    } catch (error) {
-      console.warn('[LoginButton] failed to open recharge portal:', error);
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      writeAccountMenuRendererLog(
-        'warn',
-        `failed to open recharge portal from account menu: ${errorMessage}`,
-      );
-    }
+    // 购买出口收口到 services/recharge.ts（左下角那套自有充值页）。
+    const message = 'opening own recharge page from account menu';
+    console.debug(`[LoginButton] ${message}`);
+    writeAccountMenuRendererLog('debug', message);
+    await openOwnRechargePage('account_menu');
+    onClose();
   };
 
   const handleUpgradePlan = async () => {
@@ -426,7 +389,9 @@ const UserMenu: React.FC<UserMenuProps> = ({
       const logMessage = getPlanUpgradeLogMessage(accountPlanAnalytics, hasCredits);
       console.debug(`[LoginButton] ${logMessage}`);
       writeAccountMenuRendererLog('debug', logMessage);
-      await openPortalUrl(getPortalPricingUrl());
+      // 原本跳网易门户定价页；现在与「去充值」同一个出口（我们没有第二个购买入口）。
+      await openOwnRechargePage('account_plan_upgrade');
+      onClose();
     } catch (error) {
       const errorName = error instanceof Error ? error.name : 'UnknownError';
       const logMessage = getPlanUpgradeLogMessage(
@@ -438,14 +403,6 @@ const UserMenu: React.FC<UserMenuProps> = ({
       writeAccountMenuRendererLog('warn', logMessage);
       throw error;
     }
-  };
-
-  const handleInvite = async () => {
-    await openPortalUrl(getPortalInvitationUrl());
-  };
-
-  const handleCreditsResetActivity = async () => {
-    await openPortalUrl(getPortalCreditsResetActivityUrl());
   };
 
   const handleFinalReward = (reward: FreeCreditsReward) => {
@@ -485,13 +442,8 @@ const UserMenu: React.FC<UserMenuProps> = ({
     && profileSummary !== null
     && visibleAccountPlan === null
   );
-  const availableResetCount = profileSummary?.availableResetCount ?? 0;
-  const availablePromoSubscriptionCount = profileSummary?.availablePromoSubscriptionCount ?? 0;
-  const campaignActionLabel = availableResetCount > 0
-    ? i18nService.t('authCreditsResetActionCount').replace('{count}', String(availableResetCount))
-    : availablePromoSubscriptionCount > 0
-      ? i18nService.t('authPromoSubscriptionAction')
-      : null;
+  // 2026-10-26：availableResetCount / availablePromoSubscriptionCount / campaignActionLabel
+  // 原本驱动「积分重置活动」菜单项，那一项跳的是网易活动页，已随门户链接一并删除。
   const finalReward = getFinalRewards(profileSummary?.creditsResetCampaign)[0];
   const finalRewardText = getFinalRewardText(finalReward);
 
@@ -617,19 +569,16 @@ const UserMenu: React.FC<UserMenuProps> = ({
               {creditsTrailingContent}
             </span>
           )}
-          onClick={handleCreditsDetail}
+          onClick={() => {
+            // 2026-10-26：原先点这里跳网易的积分明细页。我们那边没有明细页，
+            // 改为就地展开/收起积分构成（本地数据，不再外链任何页面）。
+            setCreditsExpanded((prev) => !prev);
+          }}
         />
       </div>
 
       {/* Actions */}
       <div className="py-1">
-        {campaignActionLabel && (
-          <AccountMenuAction
-            icon={<PortalMenuIcon src={promoSubscriptionIconUrl} darkInvert />}
-            label={campaignActionLabel}
-            onClick={handleCreditsResetActivity}
-          />
-        )}
         {finalReward ? (
           <AccountMenuAction
             icon={<PortalMenuIcon src={finalReward.presentation?.iconUrl || soccerBallIconUrl} darkInvert />}
@@ -638,19 +587,9 @@ const UserMenu: React.FC<UserMenuProps> = ({
           />
         ) : null}
         <AccountMenuAction
-          icon={<PortalMenuIcon src={usageOverviewIconUrl} darkInvert />}
-          label={i18nService.t('authUsageOverview')}
-          onClick={handleUsageOverview}
-        />
-        <AccountMenuAction
           icon={<PortalMenuIcon src={rechargeIconUrl} darkInvert />}
           label={i18nService.t('authGoRecharge')}
           onClick={handleRecharge}
-        />
-        <AccountMenuAction
-          icon={<PortalMenuIcon src={inviteCreditsIconUrl} darkInvert />}
-          label={i18nService.t('authInviteFriendsForCredits')}
-          onClick={handleInvite}
         />
         <AccountMenuAction
           icon={<PortalMenuIcon src={logoutIconUrl} darkInvert />}

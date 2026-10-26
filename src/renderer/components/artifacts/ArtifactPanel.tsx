@@ -62,7 +62,7 @@ import { useDispatch, useSelector } from 'react-redux';
 
 import { authService } from '@/services/auth';
 import { copyTextToClipboard } from '@/services/clipboard';
-import { getPortalPricingUrl, PortalPricingKeyfrom } from '@/services/endpoints';
+import { openOwnRechargePage } from '@/services/recharge';
 import { i18nService } from '@/services/i18n';
 import {
   readLocalServiceProjectDirectory as readNodeDeploymentProjectDirectory,
@@ -4384,11 +4384,8 @@ await handleHtmlShareResult(result);
       recoveryMode: nodeDeploymentRecoveryContext.subscriptionRecoveryMode,
       traceId: nodeDeploymentRecoveryContext.attemptId,
     });
-    void window.electron?.shell?.openExternal(
-      getPortalPricingUrl(PortalPricingKeyfrom.SiteDeployment, {
-        traceId: nodeDeploymentRecoveryContext.attemptId,
-      }),
-    );
+    // 2026-10-26：原本跳网易门户定价页（c.youdao.com）。购买/升级只保留自有充值出口。
+    void openOwnRechargePage('site_deployment_recovery');
   };
   const nodeDeploymentSubmitLabel = (() => {
     switch (nodeDeploymentDialog?.phase) {

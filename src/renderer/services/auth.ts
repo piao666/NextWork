@@ -595,7 +595,12 @@ class AuthService {
   }
 
   /**
-   * Fetch login URL from overmind, fallback to server base + /login.
+   * Fetch login URL from overmind.
+   *
+   * 2026-10-26：这里原本在接口失败时回落到网易门户登录页（`getPortalLoginUrl()` →
+   * c.youdao.com 的 lobsterai 站点）。用户拍板「凡是网易相关的都删了，不要出现网易链接」，
+   * 所以宁可明确失败让用户重试，也不把用户送去网易域名。取不到地址时抛错，
+   * 并派发 toast —— 调用方有 `void authService.login()` 这种不接异常的写法，没 toast 就静默了。
    */
   private async fetchLoginUrl(): Promise<string> {
     const { getLoginOvermindUrl } = await import('./endpoints');
@@ -616,10 +621,10 @@ class AuthService {
     } catch (e) {
       writeAuthRendererLog('warn', 'failed to resolve login URL from overmind', e);
     }
-    // Fallback: use Portal login page directly
-    const { getPortalLoginUrl } = await import('./endpoints');
-    writeAuthRendererLog('info', 'using fallback portal login URL');
-    return getPortalLoginUrl();
+    writeAuthRendererLog('warn', 'login URL unavailable; aborting login (no NetEase fallback)');
+    const message = i18nService.t('welcomeLoginFailed');
+    window.dispatchEvent(new CustomEvent('app:showToast', { detail: message }));
+    throw new Error(message);
   }
 
   /**

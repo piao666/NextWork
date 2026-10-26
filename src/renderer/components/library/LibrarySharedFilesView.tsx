@@ -61,7 +61,7 @@ import {
   resolvePublishingSubscriptionRecoveryRefreshOutcome,
 } from '../../services/publishingSubscriptionRecovery';
 import { showToast } from '../../utils/localFileActions';
-import { getPortalPricingUrl, PortalPricingKeyfrom } from '../../services/endpoints';
+import { openOwnRechargePage } from '../../services/recharge';
 import { buildArtifactFileShareCopyText } from '../artifacts/artifactFileShareCopy';
 import type {
   ArtifactFileSharePermission as ArtifactFileSharePermissionValue,
@@ -573,12 +573,10 @@ const LibraryCloudRecoveryActionCell: React.FC<{
       recoveryMode: recoveryContext.subscriptionRecoveryMode,
       traceId: recoveryContext.attemptId,
     });
-    void window.electron.shell.openExternal(getPortalPricingUrl(
-      item.itemKind === LibraryItemKind.SharedFile
-        ? PortalPricingKeyfrom.HtmlShare
-        : PortalPricingKeyfrom.SiteDeployment,
-      { traceId: recoveryContext.attemptId },
-    ));
+    // 2026-10-26：原本跳网易门户定价页（c.youdao.com）。购买/升级只保留自有充值出口。
+    void openOwnRechargePage(
+      item.itemKind === LibraryItemKind.SharedFile ? 'library_share_recovery' : 'library_site_recovery',
+    );
   };
 
   return (
@@ -855,10 +853,8 @@ setDeleteConfirmOpen(false);
       recoveryMode: recoveryContext.subscriptionRecoveryMode,
       traceId: recoveryContext.attemptId,
     });
-    void window.electron.shell.openExternal(getPortalPricingUrl(
-      PortalPricingKeyfrom.HtmlShare,
-      { traceId: recoveryContext.attemptId },
-    ));
+    // 2026-10-26：原本跳网易门户定价页（c.youdao.com）。购买/升级只保留自有充值出口。
+    void openOwnRechargePage('library_file_recovery');
   };
 
   const openLink = (): void => {

@@ -59,7 +59,6 @@ import { toOpenClawModelRef } from '../../utils/openclawModelRef';
 import AgentAvatarIcon from '../agent/AgentAvatarIcon';
 import RecoverableAgentImageAvatar from '../agent/RecoverableAgentImageAvatar';
 import { isScheduledTaskSession } from '../agentSidebar/scheduledTaskSession';
-import CreditsResetCampaignFloat from '../CreditsResetCampaignFloat';
 import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 import { PromptPanel, QuickActionBar } from '../quick-actions';
@@ -1938,7 +1937,6 @@ const CoworkView: React.FC<CoworkViewProps> = ({
                       />
                     </div>
                   )}
-                  <CreditsResetCampaignFloat />
                 </div>
               ) : currentAgent?.quickCommands && currentAgent.quickCommands.length > 0 ? (
                 <div

@@ -183,12 +183,9 @@ export const getSkillStoreUrl = (): string => (
 );
 
 // Portal 页面
-const PORTAL_BASE_TEST = 'https://lobsterai.inner.youdao.com/portal#';
-const PORTAL_BASE_PROD = 'https://lobsterai.youdao.com/portal#';
-
-const getPortalBase = (): string => isTestModeEnabled() ? PORTAL_BASE_TEST : PORTAL_BASE_PROD;
-
-export const getPortalTasksUrl = (): string => `${getPortalBase()}/profile/detail?tab=tasks`;
+// 2026-10-26：这里原本有 getPortalTasksUrl()，指向网易域名
+// (lobsterai.youdao.com / lobsterai.inner.youdao.com 的 /portal#/profile/detail?tab=tasks)。
+// 全仓库已无调用者，且属于网易门户入口，直接删除。
 
 export const getKitStoreUrl = (): string => (
   isTestModeEnabled()

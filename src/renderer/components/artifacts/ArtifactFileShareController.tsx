@@ -30,10 +30,6 @@ import { useSelector } from 'react-redux';
 
 import { authService } from '@/services/auth';
 import { copyTextToClipboard } from '@/services/clipboard';
-import {
-  getPortalPricingUrl,
-  PortalPricingKeyfrom,
-} from '@/services/endpoints';
 import { i18nService } from '@/services/i18n';
 import {
   armPublishingSubscriptionRecovery,
@@ -41,6 +37,7 @@ import {
   registerPublishingSubscriptionRecoveryTarget,
   resolvePublishingSubscriptionRecoveryRefreshOutcome,
 } from '@/services/publishingSubscriptionRecovery';
+import { openOwnRechargePage } from '@/services/recharge';
 import type { RootState } from '@/store';
 import type { Artifact } from '@/types/artifact';
 
@@ -1169,10 +1166,8 @@ const share = dialog?.share;
       recoveryMode: recoveryContext.subscriptionRecoveryMode,
       traceId: recoveryContext.attemptId,
     });
-    void window.electron?.shell?.openExternal(getPortalPricingUrl(
-      PortalPricingKeyfrom.HtmlShare,
-      { traceId: recoveryContext.attemptId },
-    ));
+    // 2026-10-26：原本跳网易门户定价页（c.youdao.com）。购买/升级只保留自有充值出口。
+    void openOwnRechargePage('html_share_recovery');
   }, [recoveryContext]);
 
   const contextValue = useMemo<ArtifactFileShareControllerValue>(

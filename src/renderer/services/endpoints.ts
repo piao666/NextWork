@@ -178,42 +178,21 @@ export const getLoginOvermindUrl = () => isEnterpriseAuthTestMode()
   : 'https://api-overmind.youdao.com/openapi/get/luna/hardware/nextclaw/prod/login-url';
 
 // Portal 页面
+//
+// 2026-10-26：这里原先挂着整套网易门户 NextClaw 站点
+// （c.youdao.com/dict/hardware/{cowork,octopus}/nextclaw-portal.html#），由它派生出
+// 定价页 / 个人中心 / 积分明细 / 充值 / 邀请 / 积分活动 / 登录页等 URL。用户报障
+// 「点去购买，去网易那了」，随后拍板：我们没有积分明细、没有邀请、没有网易的服务条款，
+// 凡是网易链接一律删掉，购买/充值只保留自有出口（renderer/services/recharge.ts）。
+// 那些派生函数已随入口一并删除；登录兜底（getPortalLoginUrl）也已删除 —— 登录取不到
+// 地址就明确报错，不再把用户送去网易域名。
+//
+// 下面这个 base 现在只服务于企业账号菜单（企业控制台可能是企业客户在用的既有页面，
+// 2026-10-26 与用户确认后保留）。别在此基础上新增调用。
 const PORTAL_BASE_TEST = 'https://c.youdao.com/dict/hardware/cowork/nextclaw-portal.html#';
 const PORTAL_BASE_PROD = 'https://c.youdao.com/dict/hardware/octopus/nextclaw-portal.html#';
 
 const getPortalBase = () => isTestMode() ? PORTAL_BASE_TEST : PORTAL_BASE_PROD;
-
-export const PortalPricingKeyfrom = {
-  HtmlShare: 'html_share',
-  RechargeActivity: 'recharge_activity',
-  SiteDeployment: 'site_deployment',
-} as const;
-export type PortalPricingKeyfrom =
-  typeof PortalPricingKeyfrom[keyof typeof PortalPricingKeyfrom];
-
-export interface PortalPricingUrlOptions {
-  traceId?: string;
-}
-
-export const getPortalLoginUrl = () => `${getPortalBase()}/login`;
-export const getPortalPricingUrl = (
-  keyfrom?: PortalPricingKeyfrom,
-  options: PortalPricingUrlOptions = {},
-) => {
-  const query = new URLSearchParams();
-  if (keyfrom) query.set('keyfrom', keyfrom);
-  if (options.traceId) query.set('trace_id', options.traceId);
-  const queryString = query.toString();
-  const suffix = queryString ? `?${queryString}` : '';
-  return `${getPortalBase()}/pricing${suffix}`;
-};
-export const getPortalProfileUrl = () => `${getPortalBase()}/profile`;
-export const getPortalCreditsDetailUrl = () => `${getPortalBase()}/profile/detail`;
-export const getPortalRechargeUrl = () => `${getPortalBase()}/`;
-export const getPortalInvitationUrl = () => `${getPortalBase()}/invitation`;
-export const getPortalCreditsResetActivityUrl = (campaignCode?: string) => (
-  `${getPortalBase()}/profile?activity=credits_reset${campaignCode ? `&campaignCode=${encodeURIComponent(campaignCode)}` : ''}`
-);
 
 export const getEnterpriseMemberProfileUrl = (enterpriseId: number) => (
   `${getPortalBase()}/enterprise/profile/${encodeURIComponent(String(enterpriseId))}`

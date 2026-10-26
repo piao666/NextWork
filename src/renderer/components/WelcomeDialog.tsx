@@ -2,7 +2,10 @@ import React from 'react';
 
 import { i18nService } from '@/services/i18n';
 
-const SERVICE_TERMS_URL = 'https://c.youdao.com/dict/hardware/lobsterai/lobsterai_service.html';
+// 2026-10-26：这里原本是 https://c.youdao.com/dict/hardware/lobsterai/lobsterai_service.html
+// —— 网易旧站（LobsterAI 时期）的协议页，文案却写的是《NextWork 服务协议》，点开就是网易域名。
+// 用户口径：没有网易的服务条款，凡是网易链接一律去掉。自有的服务协议 URL 还没给，
+// 所以先把这段降级成不可点的纯文本，等拿到我们自己的协议地址再接上。
 
 // Ripple rings radiating from the logo: diameter and opacity per ring.
 const LOGO_RINGS: Array<{ size: number; opacity: number }> = [
@@ -27,11 +30,6 @@ const WelcomeDialog: React.FC<WelcomeDialogProps> = ({
   onCancelLogin,
   onCustomModel,
 }) => {
-  const handleTermsClick = async (e: React.MouseEvent) => {
-    e.preventDefault();
-    await window.electron.shell.openExternal(SERVICE_TERMS_URL);
-  };
-
   const notice = i18nService.t('welcomeAgreementNotice');
   const linkText = i18nService.t('welcomeAgreementLinkText');
   const [noticeBefore, noticeAfter] = notice.split('{link}');
@@ -138,13 +136,7 @@ const WelcomeDialog: React.FC<WelcomeDialogProps> = ({
       <div className="relative z-10 flex flex-col items-center gap-1 pb-8 px-8 text-center">
         <p className="text-xs text-secondary leading-relaxed">
           {noticeBefore}
-          <a
-            href={SERVICE_TERMS_URL}
-            onClick={handleTermsClick}
-            className="underline underline-offset-2 hover:text-foreground outline-none"
-          >
-            {linkText}
-          </a>
+          <span className="underline underline-offset-2">{linkText}</span>
           {noticeAfter}
         </p>
         <p className="text-xs text-secondary/70">{copyright}</p>
