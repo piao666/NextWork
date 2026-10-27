@@ -33,7 +33,16 @@ CREATE TABLE IF NOT EXISTS skill_usage (
   first_used_at_ms INTEGER NOT NULL,
   last_used_at_ms INTEGER NOT NULL,
   use_count INTEGER NOT NULL,
-  last_agent_id TEXT
+  last_agent_id TEXT,
+  -- 2026-10-27 需求方口径：门槛算的是「**多少个会话真的读过它**」，不是「读了多少次」。
+  -- 同一个会话里读十遍仍然只算一次触发，所以这两个列跟 use_count 并行存在：
+  -- session_count 是会话数，last_session_id 用来把「同一会话的重复读」折叠掉。
+  --
+  -- 两列都**刻意可空、无默认值**：老库靠 CLAW_LAZY_ADDITIVE_STATE_COLUMN_DEFINITIONS
+  -- 现补列，补出来是 NULL —— 读侧用 COALESCE(session_count, use_count) 把老行的
+  -- 累计读次数当成会话数兜底，已经在门槛上的技能不会因为这次改口径掉档。
+  session_count INTEGER,
+  last_session_id TEXT
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_skill_usage_key

@@ -128,29 +128,27 @@ describe("Skill Workshop history scan", () => {
     const prompt = buildSkillHistoryScanPrompt({
       sessions,
       skillUsage: new Map([
-        ["diagram-maker", { skillDirectories: ["diagram-maker"], useCount: 3 }],
-        ["remotion-best-practices", { skillDirectories: ["remotion"], useCount: 4 }],
-        ["resume-review", { skillDirectories: ["resume-review"], useCount: 2 }],
-        ["xlsx", { skillDirectories: ["xlsx"], useCount: 9 }],
+        ["diagram-maker", { skillDirectories: ["diagram-maker"], sessionCount: 3 }],
+        ["remotion-best-practices", { skillDirectories: ["remotion"], sessionCount: 4 }],
+        ["resume-review", { skillDirectories: ["resume-review"], sessionCount: 2 }],
+        ["xlsx", { skillDirectories: ["xlsx"], sessionCount: 9 }],
       ]),
     });
 
-    expect(prompt).toContain("only after 3 recorded calls");
-    expect(prompt).toContain("- diagram-maker — 3 recorded calls");
-    expect(prompt).toContain("- xlsx — 9 recorded calls");
+    expect(prompt).toContain("only after 3 separate sessions read it");
+    expect(prompt).toContain("- diagram-maker — read in 3 sessions");
+    expect(prompt).toContain("- xlsx — read in 9 sessions");
     // key 与目录同名时不啰嗦；不同名时必须给出目录名 —— 转写里只出现路径。
     expect(prompt).not.toContain("skill directory in transcripts: diagram-maker");
     expect(prompt).toContain(
-      "- remotion-best-practices — 4 recorded calls — skill directory in transcripts: remotion",
+      "- remotion-best-practices — read in 4 sessions — skill directory in transcripts: remotion",
     );
     // 差一次也不放行。
     expect(prompt).not.toContain("resume-review");
 
     const noneEligible = buildSkillHistoryScanPrompt({
       sessions,
-      skillUsage: new Map([
-        ["resume-review", { skillDirectories: ["resume-review"], useCount: 2 }],
-      ]),
+      skillUsage: new Map([["resume-review", { skillDirectories: ["resume-review"], sessionCount: 2 }]]),
     });
     expect(noneEligible).toContain("No skill has reached that threshold yet.");
     // 2026-10-27 现场事故回归：这句原本写成 "...and answer NOTHING_TO_LEARN"，

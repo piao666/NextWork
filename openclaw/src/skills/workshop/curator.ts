@@ -92,15 +92,20 @@ export function readSkillUsageByFile(
   );
 }
 
-export type SkillUsageByKey = { skillDirectories: string[]; useCount: number };
+export type SkillUsageByKey = { skillDirectories: string[]; sessionCount: number };
 
 /**
- * 累计调用次数，按规范化后的 `skill_key` 聚合（2026-10-26 需求方定案）。
+ * 累计**会话数**，按规范化后的 `skill_key` 聚合（2026-10-26 需求方定案，10-27 改口径）。
  *
  * `skill_usage` 是按 `skill_file` 整条路径聚合的，所以同一个技能会横跨多行 ——
  * 开发态与生产态的 skills 根、workspace 副本、vendor runtime 副本各占一行
  * （实测 `pdf` 就有 3 行：1 + 10 + 11）。工坊的频率门槛说的是**技能**不是文件，
  * 所以这里求和。
+ *
+ * **数的是会话不是次数**（2026-10-27 需求方）：「只要这个技能被真实读取过 ≥1 次，
+ * 并且是新建对话，就算一次触发；总次数 ≥3 就能被扫到」。同一个会话里读十遍仍然算 1。
+ * 老行没有会话维度（`session_count` 是 NULL），用累计读次数 `use_count` 兜底，
+ * 免得改口径当场把已经在门槛上的技能全部打回原形。
  *
  * **故意带上目录名**：历史转写里只出现 `read …/SKILLs/<目录>/SKILL.md`，
  * 而 frontmatter 里的 key 并不总等于目录名（`remotion-best-practices` 住在 `remotion/`），
@@ -112,7 +117,9 @@ export function readSkillUsageByKey(
   const { database, kysely } = curatorDb(options);
   const rows = executeSqliteQuerySync(
     database.db,
-    kysely.selectFrom("skill_usage").select(["skill_file", "skill_key", "use_count"]),
+    kysely
+      .selectFrom("skill_usage")
+      .select(["skill_file", "skill_key", "use_count", "session_count"]),
   ).rows;
   const usageByKey = new Map<string, SkillUsageByKey>();
   for (const row of rows) {
@@ -122,8 +129,8 @@ export function readSkillUsageByKey(
       continue;
     }
     const directory = path.basename(path.dirname(row.skill_file));
-    const entry = usageByKey.get(skillKey) ?? { skillDirectories: [], useCount: 0 };
-    entry.useCount += row.use_count;
+    const entry = usageByKey.get(skillKey) ?? { skillDirectories: [], sessionCount: 0 };
+    entry.sessionCount += row.session_count ?? row.use_count;
     if (directory && !entry.skillDirectories.includes(directory)) {
       entry.skillDirectories.push(directory);
     }
@@ -214,7 +221,10 @@ export function getSkillCuratorStatus(
 }
 
 function recordSkillUsage(
-  event: Pick<DiagnosticSkillUsedEvent, "agentId" | "skillName" | "skillSource" | "ts"> & {
+  event: Pick<
+    DiagnosticSkillUsedEvent,
+    "agentId" | "skillName" | "skillSource" | "ts" | "sessionId" | "sessionKey"
+  > & {
     skillFile?: string;
   },
   options: OpenClawStateDatabaseOptions = {},
@@ -227,6 +237,9 @@ function recordSkillUsage(
   }
   const skillFile = canonicalizePath(path.resolve(rawSkillFile));
   const skillKey = canonicalSkillKey(event.skillName);
+  // 2026-10-27 需求方口径：门槛数的是「多少个会话真的读过它」。优先用会话实例 id；
+  // 只有 sessionKey 时退而用它 —— 至少能把同一段对话里的重复读折叠掉。
+  const sessionId = event.sessionId?.trim() || event.sessionKey?.trim() || undefined;
   runOpenClawStateWriteTransaction(({ db }) => {
     const kysely = getNodeSqliteKysely<CuratorDatabase>(db);
     executeSqliteQuerySync(
@@ -242,6 +255,8 @@ function recordSkillUsage(
           last_used_at_ms: event.ts,
           use_count: 1,
           last_agent_id: event.agentId ?? null,
+          session_count: 1,
+          last_session_id: sessionId ?? null,
         })
         .onConflict((conflict) =>
           conflict.column("skill_file").doUpdateSet((eb) => ({
@@ -251,6 +266,24 @@ function recordSkillUsage(
             first_used_at_ms: eb.fn<number>("min", [eb.ref("first_used_at_ms"), eb.val(event.ts)]),
             last_used_at_ms: eb.fn<number>("max", [eb.ref("last_used_at_ms"), eb.val(event.ts)]),
             use_count: eb("use_count", "+", 1),
+            // 会话数：老行（session_count 还是 NULL）先拿累计读次数垫底 —— 那些会话早就数过，
+            // 不该在这次改口径时凭空 +1；同一会话再读不涨；换了会话才 +1。
+            session_count: sessionId
+              ? eb
+                  .case()
+                  .when("session_count", "is", null)
+                  .then(eb.ref("use_count"))
+                  .when("last_session_id", "=", sessionId)
+                  .then(eb.ref("session_count"))
+                  .else(eb("session_count", "+", 1))
+                  .end()
+              : eb
+                  .case()
+                  .when("session_count", "is", null)
+                  .then(eb.ref("use_count"))
+                  .else(eb.ref("session_count"))
+                  .end(),
+            last_session_id: sessionId ?? eb.ref("last_session_id"),
             last_agent_id: eb
               .case()
               .when("last_used_at_ms", "<=", event.ts)

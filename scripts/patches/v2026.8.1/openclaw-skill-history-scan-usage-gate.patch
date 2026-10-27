@@ -1,20 +1,25 @@
 diff --git a/src/skills/workshop/curator.ts b/src/skills/workshop/curator.ts
-index 2cdbb6589..0bb14ef46 100644
+index 2cdbb6589d..d7033e3d9f 100644
 --- a/src/skills/workshop/curator.ts
 +++ b/src/skills/workshop/curator.ts
-@@ -92,6 +92,46 @@ export function readSkillUsageByFile(
+@@ -92,6 +92,53 @@ export function readSkillUsageByFile(
    );
  }
  
-+export type SkillUsageByKey = { skillDirectories: string[]; useCount: number };
++export type SkillUsageByKey = { skillDirectories: string[]; sessionCount: number };
 +
 +/**
-+ * 累计调用次数，按规范化后的 `skill_key` 聚合（2026-10-26 需求方定案）。
++ * 累计**会话数**，按规范化后的 `skill_key` 聚合（2026-10-26 需求方定案，10-27 改口径）。
 + *
 + * `skill_usage` 是按 `skill_file` 整条路径聚合的，所以同一个技能会横跨多行 ——
 + * 开发态与生产态的 skills 根、workspace 副本、vendor runtime 副本各占一行
 + * （实测 `pdf` 就有 3 行：1 + 10 + 11）。工坊的频率门槛说的是**技能**不是文件，
 + * 所以这里求和。
++ *
++ * **数的是会话不是次数**（2026-10-27 需求方）：「只要这个技能被真实读取过 ≥1 次，
++ * 并且是新建对话，就算一次触发；总次数 ≥3 就能被扫到」。同一个会话里读十遍仍然算 1。
++ * 老行没有会话维度（`session_count` 是 NULL），用累计读次数 `use_count` 兜底，
++ * 免得改口径当场把已经在门槛上的技能全部打回原形。
 + *
 + * **故意带上目录名**：历史转写里只出现 `read …/SKILLs/<目录>/SKILL.md`，
 + * 而 frontmatter 里的 key 并不总等于目录名（`remotion-best-practices` 住在 `remotion/`），
@@ -26,7 +31,9 @@ index 2cdbb6589..0bb14ef46 100644
 +  const { database, kysely } = curatorDb(options);
 +  const rows = executeSqliteQuerySync(
 +    database.db,
-+    kysely.selectFrom("skill_usage").select(["skill_file", "skill_key", "use_count"]),
++    kysely
++      .selectFrom("skill_usage")
++      .select(["skill_file", "skill_key", "use_count", "session_count"]),
 +  ).rows;
 +  const usageByKey = new Map<string, SkillUsageByKey>();
 +  for (const row of rows) {
@@ -36,8 +43,8 @@ index 2cdbb6589..0bb14ef46 100644
 +      continue;
 +    }
 +    const directory = path.basename(path.dirname(row.skill_file));
-+    const entry = usageByKey.get(skillKey) ?? { skillDirectories: [], useCount: 0 };
-+    entry.useCount += row.use_count;
++    const entry = usageByKey.get(skillKey) ?? { skillDirectories: [], sessionCount: 0 };
++    entry.sessionCount += row.session_count ?? row.use_count;
 +    if (directory && !entry.skillDirectories.includes(directory)) {
 +      entry.skillDirectories.push(directory);
 +    }
@@ -49,8 +56,64 @@ index 2cdbb6589..0bb14ef46 100644
  export function getSkillCuratorStatus(
    options: OpenClawStateDatabaseOptions = {},
  ): SkillCuratorStatus {
+@@ -174,7 +221,10 @@ export function getSkillCuratorStatus(
+ }
+ 
+ function recordSkillUsage(
+-  event: Pick<DiagnosticSkillUsedEvent, "agentId" | "skillName" | "skillSource" | "ts"> & {
++  event: Pick<
++    DiagnosticSkillUsedEvent,
++    "agentId" | "skillName" | "skillSource" | "ts" | "sessionId" | "sessionKey"
++  > & {
+     skillFile?: string;
+   },
+   options: OpenClawStateDatabaseOptions = {},
+@@ -187,6 +237,9 @@ function recordSkillUsage(
+   }
+   const skillFile = canonicalizePath(path.resolve(rawSkillFile));
+   const skillKey = canonicalSkillKey(event.skillName);
++  // 2026-10-27 需求方口径：门槛数的是「多少个会话真的读过它」。优先用会话实例 id；
++  // 只有 sessionKey 时退而用它 —— 至少能把同一段对话里的重复读折叠掉。
++  const sessionId = event.sessionId?.trim() || event.sessionKey?.trim() || undefined;
+   runOpenClawStateWriteTransaction(({ db }) => {
+     const kysely = getNodeSqliteKysely<CuratorDatabase>(db);
+     executeSqliteQuerySync(
+@@ -202,6 +255,8 @@ function recordSkillUsage(
+           last_used_at_ms: event.ts,
+           use_count: 1,
+           last_agent_id: event.agentId ?? null,
++          session_count: 1,
++          last_session_id: sessionId ?? null,
+         })
+         .onConflict((conflict) =>
+           conflict.column("skill_file").doUpdateSet((eb) => ({
+@@ -211,6 +266,24 @@ function recordSkillUsage(
+             first_used_at_ms: eb.fn<number>("min", [eb.ref("first_used_at_ms"), eb.val(event.ts)]),
+             last_used_at_ms: eb.fn<number>("max", [eb.ref("last_used_at_ms"), eb.val(event.ts)]),
+             use_count: eb("use_count", "+", 1),
++            // 会话数：老行（session_count 还是 NULL）先拿累计读次数垫底 —— 那些会话早就数过，
++            // 不该在这次改口径时凭空 +1；同一会话再读不涨；换了会话才 +1。
++            session_count: sessionId
++              ? eb
++                  .case()
++                  .when("session_count", "is", null)
++                  .then(eb.ref("use_count"))
++                  .when("last_session_id", "=", sessionId)
++                  .then(eb.ref("session_count"))
++                  .else(eb("session_count", "+", 1))
++                  .end()
++              : eb
++                  .case()
++                  .when("session_count", "is", null)
++                  .then(eb.ref("use_count"))
++                  .else(eb.ref("session_count"))
++                  .end(),
++            last_session_id: sessionId ?? eb.ref("last_session_id"),
+             last_agent_id: eb
+               .case()
+               .when("last_used_at_ms", "<=", event.ts)
 diff --git a/src/skills/workshop/history-scan-review.ts b/src/skills/workshop/history-scan-review.ts
-index b31c26c3b..83df716d0 100644
+index b31c26c3bf..83df716d02 100644
 --- a/src/skills/workshop/history-scan-review.ts
 +++ b/src/skills/workshop/history-scan-review.ts
 @@ -4,9 +4,12 @@ import { resolveDefaultModelForAgent } from "../../agents/model-selection-config
@@ -104,3 +167,54 @@ index b31c26c3b..83df716d0 100644
        }),
        provider: modelRef.provider,
        model: modelRef.model,
+diff --git a/src/state/openclaw-state-db-additive-columns.ts b/src/state/openclaw-state-db-additive-columns.ts
+index 6bd87fd108..9fc85e0659 100644
+--- a/src/state/openclaw-state-db-additive-columns.ts
++++ b/src/state/openclaw-state-db-additive-columns.ts
+@@ -46,6 +46,10 @@ export const CLAW_LAZY_ADDITIVE_STATE_COLUMN_DEFINITIONS = [
+     dataType: "INTEGER",
+     tableName: "skill_workshop_proposals",
+   },
++  // 2026-10-27：技能进化门槛从「累计读次数」改成「会话数」，老库现补这两列。
++  // 补出来是 NULL ⇒ 读侧 COALESCE 到 use_count 兜底，现有达标技能不掉档。
++  { columnName: "session_count", dataType: "INTEGER", tableName: "skill_usage" },
++  { columnName: "last_session_id", dataType: "TEXT", tableName: "skill_usage" },
+ ] as const satisfies readonly LazyAdditiveStateColumnDefinition[];
+ 
+ function isFirstUseAdditiveStateColumn({
+diff --git a/src/state/openclaw-state-db.generated.d.ts b/src/state/openclaw-state-db.generated.d.ts
+index 421156c83e..299ced67e1 100644
+--- a/src/state/openclaw-state-db.generated.d.ts
++++ b/src/state/openclaw-state-db.generated.d.ts
+@@ -1144,7 +1144,9 @@ export interface SkillUploads {
+ export interface SkillUsage {
+   first_used_at_ms: number;
+   last_agent_id: string | null;
++  last_session_id: string | null;
+   last_used_at_ms: number;
++  session_count: number | null;
+   skill_file: string;
+   skill_key: string;
+   skill_name: string;
+diff --git a/src/state/openclaw-state-schema.sql b/src/state/openclaw-state-schema.sql
+index ab99a7eb09..e07e130a0e 100644
+--- a/src/state/openclaw-state-schema.sql
++++ b/src/state/openclaw-state-schema.sql
+@@ -33,7 +33,16 @@ CREATE TABLE IF NOT EXISTS skill_usage (
+   first_used_at_ms INTEGER NOT NULL,
+   last_used_at_ms INTEGER NOT NULL,
+   use_count INTEGER NOT NULL,
+-  last_agent_id TEXT
++  last_agent_id TEXT,
++  -- 2026-10-27 需求方口径：门槛算的是「**多少个会话真的读过它**」，不是「读了多少次」。
++  -- 同一个会话里读十遍仍然只算一次触发，所以这两个列跟 use_count 并行存在：
++  -- session_count 是会话数，last_session_id 用来把「同一会话的重复读」折叠掉。
++  --
++  -- 两列都**刻意可空、无默认值**：老库靠 CLAW_LAZY_ADDITIVE_STATE_COLUMN_DEFINITIONS
++  -- 现补列，补出来是 NULL —— 读侧用 COALESCE(session_count, use_count) 把老行的
++  -- 累计读次数当成会话数兜底，已经在门槛上的技能不会因为这次改口径掉档。
++  session_count INTEGER,
++  last_session_id TEXT
+ ) STRICT;
+ 
+ CREATE INDEX IF NOT EXISTS idx_skill_usage_key

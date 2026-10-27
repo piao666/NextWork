@@ -9,7 +9,7 @@ export type SkillHistoryScanPromptSession = {
 };
 
 /**
- * 2026-10-27 需求方口径：「技能调用大于 2 次（即 ≥3 次）才进化」。
+ * 2026-10-27 需求方口径：「技能被真实读取过的**新建对话**数 ≥3 才进化」。
  *
  * 门槛落在**提示词**上而不是准入上：准入是按会话判的，一个会话可能读过多个技能
  * （部分达标、部分没达标），在准入侧整会话放行/拦截会把达标技能一起误伤。
@@ -17,11 +17,11 @@ export type SkillHistoryScanPromptSession = {
  */
 export const HISTORY_SCAN_MIN_SKILL_USE_COUNT = 3;
 
-/** 累计调用次数，按 `skill_key` 聚合（同名技能可能横跨多个 skill_file）。 */
+/** 累计**会话数**，按 `skill_key` 聚合（同名技能可能横跨多个 skill_file）。 */
 export type SkillHistoryScanSkillUsage = {
   /** skill_file 的目录名。转写里只出现 `read …/SKILLs/<目录>/SKILL.md`，用于对齐。 */
   skillDirectories: readonly string[];
-  useCount: number;
+  sessionCount: number;
 };
 
 export function buildSkillHistoryScanPrompt(params: {
@@ -30,7 +30,7 @@ export function buildSkillHistoryScanPrompt(params: {
   skillUsage?: ReadonlyMap<string, SkillHistoryScanSkillUsage>;
 }): string {
   const eligibleSkills = [...(params.skillUsage ?? [])]
-    .filter(([, usage]) => usage.useCount >= HISTORY_SCAN_MIN_SKILL_USE_COUNT)
+    .filter(([, usage]) => usage.sessionCount >= HISTORY_SCAN_MIN_SKILL_USE_COUNT)
     .map(([skillKey, usage]) => ({ skillKey, ...usage }))
     .toSorted((left, right) => left.skillKey.localeCompare(right.skillKey));
   const evidence = params.sessions
@@ -48,8 +48,8 @@ export function buildSkillHistoryScanPrompt(params: {
   return [
     "Review these completed sessions for reusable Skill Workshop ideas.",
     "",
-    // 2026-10-27 需求方：调用次数 ≥3 的技能才允许进化。清单里的次数是 `skill_usage`
-    // 按 skill_key 聚合的**累计**值（该表没有时间分桶、也没有会话维度，所以只能按累计算）。
+    // 2026-10-27 需求方：会话数 ≥3 的技能才允许进化。清单里的数字是 `skill_usage`
+    // 按 skill_key 聚合的**会话数**（同一个会话里读十遍也只算一次触发）。
     // 目录名一并给出：转写里只出现 `read …/SKILLs/<目录>/SKILL.md`，而 frontmatter 的 key
     // 并不总等于目录名（`remotion-best-practices` 就住在 `remotion/` 下）。
     // 三态，别合并：
@@ -62,15 +62,15 @@ export function buildSkillHistoryScanPrompt(params: {
     //   skillUsage 存在、清单非空 ⇒ 列出达标技能，只许对它们动手。
     //
     // 阈值说明那句也必须待在这个分支里 —— 放在外面会在读库失败时留下一句
-    // 「调用 ≥3 次才够格」却没有任何清单，等于凭空收紧。
+    // 「会话数 ≥3 才够格」却没有任何清单，等于凭空收紧。
     ...(params.skillUsage === undefined
       ? []
       : [
-          // 2026-10-27 需求方：调用次数 ≥3 的技能才允许进化。清单里的次数是 `skill_usage`
-          // 按 skill_key 聚合的**累计**值（该表没有时间分桶、也没有会话维度，只能按累计算）。
+          // 2026-10-27 需求方：会话数 ≥3 的技能才允许进化。清单里的数字是 `skill_usage`
+          // 按 skill_key 聚合的**会话数**（同一个会话里读十遍也只算一次触发）。
           // 目录名一并给出：转写里只出现 `read …/SKILLs/<目录>/SKILL.md`，而 frontmatter 的
           // key 并不总等于目录名（`remotion-best-practices` 就住在 `remotion/` 下）。
-          `Skill call threshold: a skill becomes eligible for a proposal only after ${HISTORY_SCAN_MIN_SKILL_USE_COUNT} recorded calls.`,
+          `Skill call threshold: a skill becomes eligible for a proposal only after ${HISTORY_SCAN_MIN_SKILL_USE_COUNT} separate sessions read it.`,
           "",
           ...(eligibleSkills.length > 0
             ? [
@@ -83,7 +83,7 @@ export function buildSkillHistoryScanPrompt(params: {
                     directories.length > 0
                       ? ` — skill directory in transcripts: ${directories.join(", ")}`
                       : "";
-                  return `- ${skill.skillKey} — ${skill.useCount} recorded calls${alias}`;
+                  return `- ${skill.skillKey} — read in ${skill.sessionCount} sessions${alias}`;
                 }),
                 "",
                 "Propose changes only for the skills on that list. When a reviewed session used a skill that is not on it, do not create, revise, or reinforce any proposal for that skill — it has not been called often enough to earn one. Its evidence may still corroborate a proposal for an eligible skill.",

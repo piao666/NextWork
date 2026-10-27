@@ -1144,7 +1144,9 @@ export interface SkillUploads {
 export interface SkillUsage {
   first_used_at_ms: number;
   last_agent_id: string | null;
+  last_session_id: string | null;
   last_used_at_ms: number;
+  session_count: number | null;
   skill_file: string;
   skill_key: string;
   skill_name: string;

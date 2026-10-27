@@ -46,6 +46,10 @@ export const CLAW_LAZY_ADDITIVE_STATE_COLUMN_DEFINITIONS = [
     dataType: "INTEGER",
     tableName: "skill_workshop_proposals",
   },
+  // 2026-10-27：技能进化门槛从「累计读次数」改成「会话数」，老库现补这两列。
+  // 补出来是 NULL ⇒ 读侧 COALESCE 到 use_count 兜底，现有达标技能不掉档。
+  { columnName: "session_count", dataType: "INTEGER", tableName: "skill_usage" },
+  { columnName: "last_session_id", dataType: "TEXT", tableName: "skill_usage" },
 ] as const satisfies readonly LazyAdditiveStateColumnDefinition[];
 
 function isFirstUseAdditiveStateColumn({
