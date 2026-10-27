@@ -74,6 +74,39 @@ test('不传 onRetry 时不渲染任何按钮（纯告知形态，如模型切�
 });
 
 /**
+ * 错误条上的「重试」**没有禁用态**。
+ *
+ * 2026-10-27 用户现场：限流（429，「访问流量太密集啦」）之后按钮被置灰，用户稍后想
+ * 自己重试也点不动 —— 这是这一轮唯一的人工出口，置灰等于把它藏掉。原 `retryDisabled`
+ * prop（判据是「尾部错误前面没有可重发的 user 消息」）已整条删除，别再装回来。
+ */
+test('错误条按钮没有禁用态（不再有 retryDisabled）', () => {
+  const html = renderToStaticMarkup(
+    <CoworkModelErrorNotice title="访问流量太密集啦" onRetry={() => {}} />,
+  );
+
+  expect(html).toContain(`>${i18nService.t('retry')}<`);
+  expect(html).not.toContain('disabled');
+  expect(html).not.toContain('cursor-not-allowed');
+
+  const source = readFileSync(path.resolve('src/renderer/components/cowork/CoworkModelErrorNotice.tsx'), 'utf8');
+  expect(source).not.toContain('retryDisabled');
+});
+
+/**
+ * 内容审核拦下的那一轮**也照常给重试**。
+ *
+ * 2026-10-21 曾按 `activeError.contentFiltered` 传 undefined 把按钮整条摘掉；
+ * 2026-10-27 用户推翻：提示文案自己就写着「请调整相关内容后重新发送」，点不点由用户
+ * 判断，界面不再替他把出口拿掉。扫的是 JSX 里的判据形态，注释里正当提到 contentFiltered
+ * 不算。
+ */
+test('内容审核错误不再按 contentFiltered 摘掉重试按钮', () => {
+  const source = readFileSync(path.resolve('src/renderer/components/cowork/CoworkSessionDetail.tsx'), 'utf8');
+  expect(source).not.toMatch(/activeError\.contentFiltered\s*\?/);
+});
+
+/**
  * 余额不足的错误条上，按钮文案也**就是「重试」**。
  *
  * 2026-10-21 用户拍板（原话：「不是稍后重试，就是重试」）：这类错误不给「稍后重试」

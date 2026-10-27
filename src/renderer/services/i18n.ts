@@ -2214,6 +2214,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkContextCompactBlockedRunning: '当前任务仍在运行，完成后再压缩上下文。',
     coworkContextCompacting: '上下文压缩中',
     coworkContextCompactingSendBlocked: '正在压缩上下文，请稍后继续。',
+    // 错误条「重试」的兜底提示（2026-10-27）：这一轮前面根本找不到可重发的用户消息
+    //（长会话分页后窗口里没有、或那条消息只有附件）。按钮照常可点，点下去给这句，
+    // 而不是发一条注定被引擎以 `Prompt is required.` 拒掉的空消息。
+    coworkRetryNoPayload: '没有可重发的内容，请在下方输入框里重新发送。',
     coworkContextAutoCompacted: '上下文压缩已完成',
     coworkContextManualCompacted: '上下文压缩已完成',
     coworkContextManualCompactNoop: '当前上下文无需压缩',
@@ -2344,9 +2348,11 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // 「换个话题」在那儿根本不可执行（用户原话：「我已经说了 5 次了」）。
     // 「请调整内容」同时覆盖手动对话与定时任务两个入口。
     // ⚠️ 不要再改回「换个话题」：文案口径必须与 ContentFiltered 这条归类的判定范围一致。
-    // 2026-10-21 把「重试」去掉了 —— 这条错误不再给重试按钮（判据见 coworkActiveError
-    // 的 contentFiltered），文案不能把人往一个不存在的按钮上引。与 src/main/i18n.ts
-    // 的同名 key 保持一字不差（两张表无同步机制）。
+    // 2026-10-21 把「重试」去掉了。原写法假设「这条错误不给重试按钮」（判据见
+    // coworkActiveError 的 contentFiltered），文案因此不能把人往按钮上引。
+    // ⚠️ **2026-10-27 用户推翻**：按钮照常渲染、正常重试，处置建议就由这句文案
+    // 自己说（「请调整相关内容后重新发送」），界面不再替用户拿掉出口。
+    // 与 src/main/i18n.ts 的同名 key 保持一字不差（两张表无同步机制）。
     coworkErrorContentFiltered: '当前内容未通过模型服务的安全审核，本轮已停止。请调整相关内容后重新发送。',
     coworkErrorMultimodalContentUnavailable: '附件内容读取失败，请确认文件可访问后重新发送。',
     coworkErrorResourceUnavailable: '请求的服务或资源不可用，请切换模型后重试。',
@@ -6601,6 +6607,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
       'The current task is still running. Compact context after it finishes.',
     coworkContextCompacting: 'Context compaction in progress',
     coworkContextCompactingSendBlocked: 'Context compaction is running. Please try again shortly.',
+    coworkRetryNoPayload: 'Nothing to resend. Please type your message in the input box below.',
     coworkContextAutoCompacted: 'Context compaction completed',
     coworkContextManualCompacted: 'Context compaction completed',
     coworkContextManualCompactNoop: 'No context compaction was needed',
@@ -6732,8 +6739,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // family) lands on this same key, and in scheduled-task runs the user has to
     // edit the task prompt/source material, not "change the topic". Keep in sync
     // with the Chinese entry above and with the ContentFiltered classification.
-    // Changed again 2026-10-21: the retry button is gone for this failure, so the copy no
-    // longer points at it (see the Chinese entry above for the whole reasoning).
+    // Changed again 2026-10-21: the copy stopped pointing at the retry button, on the
+    // assumption that this failure had none. 2026-10-27 用户推翻 that: the button is
+    // back for every error, so the entry only states the situation (see the Chinese
+    // entry above for the whole reasoning).
     coworkErrorContentFiltered:
       'The content did not pass the model service\'s safety review, so this turn was stopped. Please adjust it and send again.',
     coworkErrorMultimodalContentUnavailable: 'Unable to read the attachment. Make sure the file is accessible and send it again.',

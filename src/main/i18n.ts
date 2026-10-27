@@ -272,9 +272,9 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // （Mac 会话 918493c7）：错误条上那颗「重试」的动作是**把上一条用户消息原样再发
     // 一次**，而拦下它的正是那条消息本身 —— 她连着点了六次，六次原样被拦，输入 token
     // 从 207k 涨到 270k。后端同日的结论也是「这种情况按之前的友好提示」。
-    // 按钮那半边已由 coworkActiveError 的 contentFiltered 摘掉（消费方在
-    // CoworkSessionDetail 的通用错误条分支），所以文案这里也不能再把人往重试上引 ——
-    // 两处是同一条要求的两半，别只改一边。
+    // 按钮那半边原本由 coworkActiveError 的 contentFiltered 摘掉（消费方在
+    // CoworkSessionDetail 的通用错误条分支）；**2026-10-27 用户推翻**，按钮照常
+    // 渲染、正常重试 —— 处置建议由这句文案自己说，界面不替用户拿掉出口。
     // ⚠️ 改这条时同步 src/renderer/services/i18n.ts 里的同名 key（两张表无同步机制）。
     coworkErrorContentFiltered: '当前内容未通过模型服务的安全审核，本轮已停止。请调整相关内容后重新发送。',
     coworkErrorMultimodalContentUnavailable: '附件内容读取失败，请确认文件可访问后重新发送。',

@@ -10441,8 +10441,8 @@ this.logAssistantModelLabel(
     // 翻案之后，技术摘要（错误条副标题那行 `模型 | 错误描述`）也要跟着换成
     // **上游那句原文** —— 只改主文案会留下这个现场（2026-09-28 15:59 用户截图）：
     //   第一行「当前内容未通过模型服务的安全审核，请调整内容后重试。」（翻案结果；
-    //   ⚠️ 录的是**当时**那句话，文案已于 2026-10-21 改成不引导重试的版本 ——
-    //   这条错误不再给重试按钮，见 coworkActiveError 的 contentFiltered）
+    //   ⚠️ 录的是**当时**那句话，文案已于 2026-10-21 改成不引导重试的版本；
+    //   2026-10-27 起这条错误照常给重试按钮，见 coworkActiveError 的 contentFiltered）
     //   第二行「deepseek-v4-flash-0731 | LLM 请求失败: provider rejected the request
     //          schema or tool payload.」（引擎合成的模板）
     // 两句并排是**互相矛盾**的：一个说内容有问题，一个说请求格式有问题。副标题的
