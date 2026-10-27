@@ -14,12 +14,34 @@ vi.mock('electron', () => ({
 import {
   buildOpenClawCompileCacheEnv,
   buildOpenClawGatewayExecArgv,
+  gatewayPortSegmentStartForProfile,
   isOpenClawConfigStartupFailure,
   isOpenClawGatewayHeapOutOfMemory,
   isOpenClawGatewayNonRetryableStartupFailure,
   isStrippedProviderEnvKey,
   probeOpenClawGatewayStartup,
 } from './openclawEngineManager';
+import type { NextworkAppProfile } from '../../shared/runtimeEnvironment';
+
+describe('gatewayPortSegmentStartForProfile', () => {
+  test('gives every profile its own 81-port segment, back to back', () => {
+    // 2026-10-26「测试包与正式包要能同时开」：每个 profile 的完整扫描区间是
+    // [start, start + GATEWAY_PORT_SCAN_LIMIT]，段长必须正好是「上限 + 1」，
+    // 少一个就会在段边界上和相邻 profile 撞同一个端口。
+    const profiles: NextworkAppProfile[] = ['prod', 'test', 'dev-prod', 'dev'];
+    const starts = profiles.map(profile => gatewayPortSegmentStartForProfile(profile));
+
+    // 步长 81（扫描上限 + 1）加上首尾相接，等价于「任意两个 profile 的完整扫描
+    // 区间 [start, start + 80] 互不相交」。
+    for (let i = 1; i < starts.length; i += 1) {
+      expect(starts[i] - starts[i - 1]).toBe(81);
+    }
+  });
+
+  test('keeps production on the port it already runs on', () => {
+    expect(gatewayPortSegmentStartForProfile('prod')).toBe(18_789);
+  });
+});
 
 describe('buildOpenClawCompileCacheEnv', () => {
   test('prevents the packaged launcher from respawning Electron Helper', () => {

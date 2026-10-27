@@ -16,6 +16,8 @@ import {
   type OpenClawGatewayFailureSnapshot,
 } from '../../shared/openclawEngine/constants';
 import { OPENCLAW_ENGINE_HOME_DIRNAME } from '../../shared/openclawEngineHome';
+import type { NextworkAppProfile } from '../../shared/runtimeEnvironment';
+import { APP_PROFILE } from '../appConstants';
 import { configureGatewayConnectionDiagnostics } from './agentEngine/gatewayConnectionDiagnostics';
 import { appendSkillNodeLibsToEnv, ensureElectronNodeShim, getElectronNodeRuntimePath, getSkillsRoot } from './coworkUtil';
 import {
@@ -66,8 +68,40 @@ import { isSystemProxyEnabled, resolveSystemProxyUrlForTargets, setActiveSystemP
 type GatewayProcess = ChildProcess;
 
 const DEFAULT_OPENCLAW_VERSION = '2026.2.23';
-const DEFAULT_GATEWAY_PORT = 18789;
 const GATEWAY_PORT_SCAN_LIMIT = 80;
+
+/**
+ * 网关端口**按 app profile 分段**（2026-10-26「测试包与正式包要能同时开」）。
+ *
+ * 分段前四个 profile 的第一候选都是 18789，同机双开时后启动的那个必然抢不到。
+ * 但真正伤人的不是抢不到，是**连错了**：`readGatewayPort()` 读的是自己上次写下的
+ * 端口，而那个端口可能已经被另一个包占走；`GatewayClient` 又按
+ * `this.gatewayPort ?? readGatewayPort()` 直连、**不走可用性探测**，于是扑到别人家
+ * 的网关上换回 `gateway token mismatch`，外加一句误导性的
+ * `recommendedNextStep: 'update_auth_credentials'`。
+ * 现场（2026-10-26 客户机）：正式包在 18789、测试包在 18790，测试包每次发消息都被拒。
+ *
+ * 段长取「扫描上限 + 1」，让每个 profile 的完整扫描区间
+ * `[DEFAULT_GATEWAY_PORT, DEFAULT_GATEWAY_PORT + GATEWAY_PORT_SCAN_LIMIT]`
+ * 首尾相接且互不重叠。改这里的顺序等于改线上端口，别乱动。
+ */
+const GATEWAY_PORT_SEGMENT_INDEX: Record<NextworkAppProfile, number> = {
+  prod: 0,
+  test: 1,
+  'dev-prod': 2,
+  dev: 3,
+};
+const GATEWAY_PORT_SEGMENT_SPAN = GATEWAY_PORT_SCAN_LIMIT + 1;
+/** prod 段的首个端口 —— 生产一直在用的值，不要改。 */
+const GATEWAY_PORT_PROD_SEGMENT_START = 18_789;
+
+/** 某个 profile 的段起点。导出给测试断言「各段互不重叠」。 */
+export function gatewayPortSegmentStartForProfile(profile: NextworkAppProfile): number {
+  return GATEWAY_PORT_PROD_SEGMENT_START
+    + GATEWAY_PORT_SEGMENT_INDEX[profile] * GATEWAY_PORT_SEGMENT_SPAN;
+}
+
+const DEFAULT_GATEWAY_PORT = gatewayPortSegmentStartForProfile(APP_PROFILE);
 const GATEWAY_BOOT_TIMEOUT_MS = 300 * 1000;
 /**
  * 网关就绪等待期的进度上报时间常数。取本机实测的冷启动量级（waitForGatewayReady
@@ -2382,12 +2416,32 @@ export class OpenClawEngineManager extends EventEmitter {
     fs.writeFileSync(this.gatewayPortPath, JSON.stringify({ port, updatedAt: Date.now() }, null, 2), 'utf8');
   }
 
+  /**
+   * 这条端口记录是否落在**本 profile 的段内**。
+   *
+   * 段外的记录一律当没有 —— 那是别的 profile 的包（或旧版本、或手改过的文件）
+   * 留下的值，照它去连就会连到别人家的网关。分段与这条校验的分工：分段保证两个包
+   * **不会写同一个端口**，校验保证**不会去读别人的端口**（旧残留、手改）。理由与
+   * 现场证据见 DEFAULT_GATEWAY_PORT 的注释。
+   */
+  private isGatewayPortInOwnSegment(port: number): boolean {
+    return port >= DEFAULT_GATEWAY_PORT
+      && port <= DEFAULT_GATEWAY_PORT + GATEWAY_PORT_SCAN_LIMIT;
+  }
+
   private readGatewayPort(): number | null {
     const payload = parseJsonFile<{ port?: number }>(this.gatewayPortPath);
     if (!payload || typeof payload.port !== 'number' || !Number.isInteger(payload.port)) {
       return null;
     }
     if (payload.port <= 0 || payload.port > 65535) {
+      return null;
+    }
+    if (!this.isGatewayPortInOwnSegment(payload.port)) {
+      console.warn(
+        `[OpenClaw] ignoring persisted gateway port ${payload.port}: outside this profile's `
+        + `segment [${DEFAULT_GATEWAY_PORT}, ${DEFAULT_GATEWAY_PORT + GATEWAY_PORT_SCAN_LIMIT}]; re-resolving.`,
+      );
       return null;
     }
     return payload.port;
