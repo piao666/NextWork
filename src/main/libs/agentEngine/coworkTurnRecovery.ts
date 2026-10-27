@@ -11,9 +11,13 @@
  * **一条带预算的状态机**，并**把顺序倒过来**：
  *
  *   一轮失败
- *    ├─ 账号类（quota / billing / auth / 登录 / 配额 / 余额）→ 停，如实报错
+ *    ├─ 限流文本（429 / TPM / OpenAI 的 exceeded-your-current-quota）→ 可重试
+ *    │     ⚠️ 必须排在账号类**之前**：那句 429 文案里带着裸词 `quota` +
+ *    │        `billing`，会被账号表抢答（2026-10-27 客户机 37457abc 现场，
+ *    │        理由见 classifyTurnRetryFailure 开头那段）
+ *    ├─ 账号类（billing / auth / 登录 / 配额 / 余额）→ 停，如实报错
  *    ├─ 模型类（model not allowed / 已下架）→ 直接换模型（重试必然同败）
- *    └─ 其余任何报错（含 429 / 空响应 / 5xx / stopReason=error / 未知形态）
+ *    └─ 其余任何报错（含空响应 / 5xx / stopReason=error / 未知形态）
  *          ├─ 本模型重试次数 < 3 → 退避等待 → 同模型重发
  *          └─ 次数用尽 → 换下一个候选（计数归零，新模型是新的 3 次）
  *                       候选耗尽 / 总步数用尽 → 停，如实报错
@@ -167,6 +171,14 @@ export function resolveTurnRetryDelayMs(input: TurnRetryEligibilityInput, attemp
 /**
  * 账号类阻断词 —— 重试与换模型**都**无意义（问题跟着账号走，不跟着模型走），
  * 命中即停、如实报错。留着各自文案体系的入口（欠费 / 登录 / 配额）。
+ *
+ * ⚠️ 这是**裸子串**匹配（`lowered.includes`），`quota` 与 `billing` 两个词因此各咬过
+ * 一次人：OpenAI 的 429 文案 `You exceeded your current quota, please check your
+ * plan and billing details` **两个词全中**，被抢答成 account（2026-10-27 客户机
+ * 37457abc）。分类层早在 2026-10-19 就把这句认领成 RateLimit 了，是这里没跟上 ——
+ * 兜底见 classifyTurnRetryFailure 开头那条 isProviderRateLimitText 优先判定。
+ * **别删掉上下这两处注释去「收窄那两个词」**：真欠费的文案形态太多，收窄必漏判，
+ * 同一个坑在分类表的 billing 规则上也记着一笔（2026-10-10 诊断包 c4de398a）。
  */
 const ACCOUNT_BLOCKING_MARKERS = [
   'quota',
@@ -278,6 +290,32 @@ export function classifyTurnRetryFailure(
 
   const message = input.errorMessage?.trim() ?? '';
   const lowered = message.toLowerCase();
+
+  /**
+   * 限流文本**优先于**账号类阻断词（2026-10-27 客户机 37457abc 现场）。
+   *
+   * 病灶是两张表口径打架。`coworkErrorClassify` 的 ERROR_RULES 里，OpenAI 那句 429
+   * 文案（`You exceeded your current quota, please check your plan and billing
+   * details`）在 2026-10-19 被**特意**认领成 RateLimit，那条注释写明的目的就是「让
+   * isProviderRateLimitText 认得出它，auto 的自动换模型才会生效」；可下面
+   * ACCOUNT_BLOCKING_MARKERS 里那**两个裸词 `quota` 与 `billing`** 把同一句又抢答
+   * 成 account —— 而且抢在限流判据之前（本函数只管分类；`isRateLimitSignal` 只在
+   * 算重试延迟时才轮到，到那时已经 give-up 了）。于是界面照着分类层说「短暂等待后
+   * 重试」，重试层却一次都不试。
+   *
+   * 现场判据（10-27 10:48:55，auto 态跑 kimi-k2.5，会话 37457abc）：上游
+   * `status=429` + `You exceeded your current quota…`；分类层给了正确的 RateLimit
+   *（display="访问流量太密集啦，短暂等待后重试，或者切换其他模型"），紧接着
+   * `[CoworkTurnRetry] … not auto-retrying (reason=account)` 把终态直接交出去。
+   * 而**那一整天同一模型只有这 1 次 429**，1.5 分钟后（10:50:26）它就恢复 200：
+   * 这是个等分钟窗口就能自愈的抖动，本该被限流那条 60s 等待重试接住。
+   *
+   * 只认**文本路**、刻意不并 isRateLimitSignal 的结构化那半：真欠费
+   *（`403 用户额度不足, 剩余额度: ¥0`）在分类表里落的是 InsufficientBalance 而不是
+   * RateLimit，绝不会被这里抢走 —— 那正是 insufficient-balance-vs-model-unavailable-0927
+   * 的坑；反过来结构化字段不可信（引擎曾把欠费说成 auth），少认一路更稳。
+   */
+  if (isProviderRateLimitText(message)) return 'retryable';
 
   if (ACCOUNT_BLOCKING_MARKERS.some((marker) => lowered.includes(marker))) {
     return 'account';
