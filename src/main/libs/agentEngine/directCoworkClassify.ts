@@ -228,18 +228,44 @@ export function resolveClassifyModel(): string {
 /**
  * Second leg of the dual-model race (0914 领导评审#2: a fixed single
  * classifier is a single point of failure — a 429 on it inverts the fix).
- * doubao-seed-2-0-lite is the §三 measured runner-up: stable thinking
- * (~219 tokens), clean JSON, just slower (total 5.6s) — as the second leg
- * only its fast tail matters; the slow tail loses the race harmlessly.
- * Disable the second leg (single-model behavior) by setting
+ *
+ * 2026-10-27: the previous pick, doubao-seed-2-0-lite (§三 measured runner-up:
+ * stable thinking ~219 tokens, clean JSON, slower at 5.6s — as the second leg
+ * only its fast tail mattered), went down with the doubao line. The backend
+ * now hands us a MAPPING KEY instead: NewAPI resolves `ic-model` to whatever
+ * concrete classifier it currently points at, so a model swap on their side
+ * needs no client release — the client binds a key, not a model.
+ *
+ * Disable every fallback leg (single-leg behavior) by setting
  * COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL to an empty value.
  */
-export const DIRECT_CLASSIFY_FALLBACK_MODEL = 'doubao-seed-2-0-lite';
+export const DIRECT_CLASSIFY_FALLBACK_MODEL = 'ic-model';
 
-export function resolveClassifyFallbackModel(): string {
-  const raw = process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL;
-  if (raw === undefined) return DIRECT_CLASSIFY_FALLBACK_MODEL;
-  return raw.trim();
+/**
+ * Third leg (2026-10-27 佳彤要求「加两个保底」): one mapping key is still a
+ * single point — if the backend retires that key, or its mapping target goes
+ * down wholesale, the leg is simply gone. Two keys can cover for each other.
+ * Same contract as the first: the client binds a key, never a model.
+ */
+export const DIRECT_CLASSIFY_FALLBACK_MODEL_BK = 'ic-model-bk';
+
+/**
+ * The fallback legs that actually fire (env overrides applied, in order).
+ *
+ * env semantics — the 0917 one-shot rollback is preserved:
+ * - `COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL` unset → the default first key;
+ * - set to empty/blank → **every** fallback leg is disabled (back to a
+ *   single-leg race; the incident rollback);
+ * - set to anything else → overrides the first key (experiments only).
+ * The second key is overridden on its own by
+ * `COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL_BK` (empty → drops just that one).
+ */
+export function resolveClassifyFallbackModels(): string[] {
+  const rawPrimary = process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL;
+  if (rawPrimary !== undefined && !rawPrimary.trim()) return [];
+  const secondary =
+    (process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL_BK ?? DIRECT_CLASSIFY_FALLBACK_MODEL_BK).trim();
+  return [rawPrimary?.trim() || DIRECT_CLASSIFY_FALLBACK_MODEL, secondary].filter(Boolean);
 }
 
 /**
@@ -283,17 +309,17 @@ export type ClassifyDirectRaceOptions = ClassifyDirectComplexityOptions & {
 };
 
 /**
- * Dual-model classification race (0914 领导评审#2/#3): primary and fallback
- * classifiers fire CONCURRENTLY with the same window; the first VALID
- * verdict wins. Losing legs are left to their own timeout abort — the race
- * window bounds them, no cross-leg cancellation needed. Never rejects.
+ * Classifier race (0914 领导评审#2/#3): the primary and every fallback leg
+ * fire CONCURRENTLY with the same window; the first VALID verdict wins.
+ * Losing legs are left to their own timeout abort — the race window bounds
+ * them, no cross-leg cancellation needed. Never rejects.
  *
  * 2026-09-17 failover chaining (leader follow-up to "auto 模式不能写死，
- * 需要有保底" — the classifier's two legs are no longer hard-wired):
- * - Catalog pre-check: a leg missing from the snapshot (retired server-side,
- *   the "后端把模型关了" case) is replaced by the next live candidate from
- *   the auto-failover default chain BEFORE the race fires — a dead leg
- *   would otherwise burn its HTTP-error path every single turn.
+ * 需要有保底" — the classifier's legs are no longer hard-wired):
+ * - Catalog pre-check: the PRIMARY leg missing from the snapshot (retired
+ *   server-side, the "后端把模型关了" case) is replaced by the next live
+ *   candidate from the auto-failover default chain BEFORE the race fires —
+ *   a dead leg would otherwise burn its HTTP-error path every single turn.
  * - Both legs null (429/overload double-hit or no snapshot) → exactly ONE
  *   more single-leg attempt on the next untried chain candidate. One, not
  *   the whole chain: each extra leg costs a full classify window (2.5s) of
@@ -302,15 +328,25 @@ export type ClassifyDirectRaceOptions = ClassifyDirectComplexityOptions & {
  *   CLASSIFIER alive, it must not buy that with user-visible latency.
  *   COWORK_AUTO_FAILOVER=0 disables the chaining (incident rollback, the
  *   same switch as the main-conversation failover).
+ *
+ * 2026-10-27 — two changes, both from the doubao retirement:
+ * - THREE legs: primary + two backend mapping keys (see the constants above).
+ * - Fallback legs are EXEMPT from the catalog pre-check. They are keys the
+ *   backend maintains; being absent from the platform model list is their
+ *   NORMAL state, not evidence of retirement. Measured that day: the gateway
+ *   answered `ic-model` with HTTP 200 (mapping to qwen3.5-flash) while the
+ *   list carried no such id — the pre-check was silently swapping a live leg
+ *   for a default-chain candidate, so the key never got used at all. Only the
+ *   PRIMARY leg is still pre-checked.
  */
 export async function classifyDirectComplexityRace(
   options: ClassifyDirectRaceOptions,
 ): Promise<ClassifyDirectRaceResult> {
-  const fallbackModel = resolveClassifyFallbackModel();
+  const fallbackModels = resolveClassifyFallbackModels();
   const availableModelIds = options.availableModelIds && options.availableModelIds.size > 0
     ? options.availableModelIds
     : null;
-  const { legs, usedModels } = resolveRaceLegs(options.model, fallbackModel, availableModelIds);
+  const { legs, usedModels } = resolveRaceLegs(options.model, fallbackModels, availableModelIds);
   // Both legs retired with no live replacement on the chain: nothing to
   // fire. Return the honest all-null shape (callers fall to the default
   // tier) instead of hanging on an empty race.
@@ -335,19 +371,23 @@ export async function classifyDirectComplexityRace(
 
 /**
  * Resolve the legs the race actually fires. Without a snapshot the legs run
- * as configured (a dead leg fails fast on its HTTP error and the other leg
- * covers; the post-race chain retry still applies). With a snapshot, a leg
- * absent from the catalog is replaced by the next live default-chain
- * candidate — the replacement, not the dead name, is what gets called.
+ * as configured (a dead leg fails fast on its HTTP error and the others
+ * cover; the post-race chain retry still applies). With a snapshot, the
+ * PRIMARY leg absent from the catalog is replaced by the next live
+ * default-chain candidate — the replacement, not the dead name, is what gets
+ * called. Fallback legs are never pre-checked: they are backend mapping keys,
+ * absent from the platform list by design (see the race docblock above).
  */
 function resolveRaceLegs(
   primaryModel: string,
-  fallbackModel: string,
+  fallbackModels: readonly string[],
   availableModelIds: ReadonlySet<string> | null,
 ): { legs: string[]; usedModels: string[] } {
   const dedupe = (models: string[]): string[] => [...new Set(models.filter(Boolean))];
+  // Drop blanks and any fallback that merely repeats the primary.
+  const fallbacks = dedupe(fallbackModels.filter(model => model !== primaryModel));
   if (!availableModelIds) {
-    const legs = dedupe([primaryModel, fallbackModel]);
+    const legs = dedupe([primaryModel, ...fallbacks]);
     return { legs, usedModels: legs };
   }
   const inCatalog = (model: string): boolean =>
@@ -356,25 +396,16 @@ function resolveRaceLegs(
     ? primaryModel
     : resolveNextAutoFailoverModel({
         tier: 'default',
-        triedModels: [primaryModel],
+        triedModels: [primaryModel, ...fallbackModels],
         availableModelIds,
       }) ?? '';
-  const liveFallback = fallbackModel && fallbackModel !== primaryModel
-    ? (inCatalog(fallbackModel)
-        ? fallbackModel
-        : resolveNextAutoFailoverModel({
-            tier: 'default',
-            triedModels: [primaryModel, fallbackModel],
-            availableModelIds,
-          }) ?? '')
-    : '';
   // usedModels feeds the post-race chain retry: every leg that actually
   // ran (or was about to) must be excluded, so the retry never re-selects
   // a known-dead model. The dead names stay in the list too — harmless
   // when a catalog filter exists, load-bearing when it does not.
   return {
-    legs: dedupe([livePrimary, liveFallback]),
-    usedModels: dedupe([primaryModel, fallbackModel, livePrimary, liveFallback]),
+    legs: dedupe([livePrimary, ...fallbacks]),
+    usedModels: dedupe([primaryModel, ...fallbackModels, livePrimary]),
   };
 }
 

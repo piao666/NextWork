@@ -143,16 +143,25 @@ describe('classifyDirectComplexity 解析', () => {
   });
 });
 
-describe('classifyDirectComplexityRace 双路并发（0914 领导评审#2）', () => {
+describe('classifyDirectComplexityRace 多路并发（0914 领导评审#2；1027 起三腿）', () => {
   const PRIMARY = 'deepseek-v4-flash-0731';
-  const FALLBACK = 'doubao-seed-2-0-lite';
+  const FALLBACK = 'ic-model';
+  // 第二保底键（1027 佳彤要求「一个不够」）：后端各维护一套映射，
+  // 一个键被退役或它指向的模型整片挂掉时，另一个还能顶。
+  const FALLBACK_BK = 'ic-model-bk';
 
   beforeEach(() => {
     delete process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL;
+    delete process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL_BK;
   });
 
-  /** 按 body.model 分流两路 mock。 */
-  function mockTwoLegs(byModel: Record<string, string[]>): FetchCall[] {
+  afterEach(() => {
+    delete process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL;
+    delete process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL_BK;
+  });
+
+  /** 按 body.model 分流各腿 mock。 */
+  function mockLegs(byModel: Record<string, string[]>): FetchCall[] {
     const calls: FetchCall[] = [];
     fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
       const call = { url: String(url), init: init ?? {} };
@@ -163,43 +172,58 @@ describe('classifyDirectComplexityRace 双路并发（0914 领导评审#2）', (
     return calls;
   }
 
-  test('主路有效即赢（两路并发都发请求）', async () => {
-    const calls = mockTwoLegs({
+  test('主路有效即赢（三路并发都发请求）', async () => {
+    const calls = mockLegs({
       [PRIMARY]: [chunkEvent('{"category": "chitchat", "complexity": "simple"}'), DONE],
       [FALLBACK]: [chunkEvent('{"category": "chitchat", "complexity": "simple"}'), DONE],
+      [FALLBACK_BK]: [chunkEvent('{"category": "chitchat", "complexity": "simple"}'), DONE],
     });
     const race = await classifyDirectComplexityRace({ ...OPTIONS });
     expect(race.classification).toEqual({ category: 'chitchat', complexity: 'simple' });
     expect(race.model).toBe(OPTIONS.model);
-    expect(calls.length).toBe(2);
+    expect(calls.length).toBe(3);
   });
 
   test('主路 null 备路有效 → 备路赢（429/慢尾兜底）', async () => {
-    mockTwoLegs({
+    mockLegs({
       [PRIMARY]: [chunkEvent('主路思考未出结果')],  // 截断 → null
       [FALLBACK]: [chunkEvent('{"category": "code:debugging", "complexity": "complex"}'), DONE],
+      [FALLBACK_BK]: [chunkEvent('截断')],
     });
     const race = await classifyDirectComplexityRace({ ...OPTIONS });
     expect(race.classification).toEqual({ category: 'code:debugging', complexity: 'complex' });
     expect(race.model).toBe(FALLBACK);
   });
 
-  test('双路全 null → classification null、model 空', async () => {
-    mockTwoLegs({
+  test('第一备路 null、第二备路有效 → 第二备路赢（两把保底互相顶）', async () => {
+    mockLegs({
       [PRIMARY]: [chunkEvent('截断')],
       [FALLBACK]: [chunkEvent('截断')],
+      [FALLBACK_BK]: [chunkEvent('{"category": "code:debugging", "complexity": "complex"}'), DONE],
+    });
+    const race = await classifyDirectComplexityRace({ ...OPTIONS });
+    expect(race.classification).toEqual({ category: 'code:debugging', complexity: 'complex' });
+    expect(race.model).toBe(FALLBACK_BK);
+  });
+
+  test('三路全 null → classification null、model 空', async () => {
+    mockLegs({
+      [PRIMARY]: [chunkEvent('截断')],
+      [FALLBACK]: [chunkEvent('截断')],
+      [FALLBACK_BK]: [chunkEvent('截断')],
     });
     const race = await classifyDirectComplexityRace({ ...OPTIONS });
     expect(race.classification).toBeNull();
     expect(race.model).toBe('');
   });
 
-  test('备路禁用（env 空串）→ 单路行为', async () => {
+  test('备路禁用（env 空串）→ 单路行为（两把保底一起摘掉）', async () => {
     process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL = '';
     try {
-      const calls = mockTwoLegs({
+      const calls = mockLegs({
         [PRIMARY]: [chunkEvent('{"category": "chitchat", "complexity": "simple"}'), DONE],
         [FALLBACK]: [chunkEvent('{"category": "chitchat", "complexity": "simple"}'), DONE],
+        [FALLBACK_BK]: [chunkEvent('{"category": "chitchat", "complexity": "simple"}'), DONE],
       });
       const race = await classifyDirectComplexityRace({ ...OPTIONS });
       expect(race.classification).toEqual({ category: 'chitchat', complexity: 'simple' });
@@ -209,21 +233,40 @@ describe('classifyDirectComplexityRace 双路并发（0914 领导评审#2）', (
     }
   });
 
-  test('主路与备路同模型 → 去重单路', async () => {
-    const calls = mockTwoLegs({
+  test('第二备路 env 置空 → 只摘第二把，第一把照跑', async () => {
+    process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL_BK = '';
+    try {
+      const calls = mockLegs({
+        [PRIMARY]: [chunkEvent('截断')],
+        [FALLBACK]: [chunkEvent('{"category": "code:debugging", "complexity": "complex"}'), DONE],
+        [FALLBACK_BK]: [chunkEvent('{"category": "chitchat", "complexity": "simple"}'), DONE],
+      });
+      const race = await classifyDirectComplexityRace({ ...OPTIONS });
+      expect(race.classification).toEqual({ category: 'code:debugging', complexity: 'complex' });
+      expect(race.model).toBe(FALLBACK);
+      expect(calls.length).toBe(2);
+    } finally {
+      delete process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL_BK;
+    }
+  });
+
+  test('主路与第一备路同模型 → 去重（主路 + 第二备路两腿）', async () => {
+    const calls = mockLegs({
       [PRIMARY]: [chunkEvent('{"category": "chitchat", "complexity": "simple"}'), DONE],
       [FALLBACK]: [chunkEvent('{"category": "chitchat", "complexity": "simple"}'), DONE],
+      [FALLBACK_BK]: [chunkEvent('{"category": "chitchat", "complexity": "simple"}'), DONE],
     });
     const race = await classifyDirectComplexityRace({ ...OPTIONS, model: FALLBACK });
     expect(race.classification).toEqual({ category: 'chitchat', complexity: 'simple' });
-    expect(calls.length).toBe(1);
+    expect(calls.length).toBe(2);
   });
 });
 
 describe('classifyDirectComplexityRace 候选链化（0917 领导跟进：分类器腿不写死）', () => {
   const PRIMARY = 'deepseek-v4-flash-0731';
-  const FALLBACK = 'doubao-seed-2-0-lite';
-  // 双 null 后的补跑候选 = default 链上第一个不在双腿里的模型，由
+  const FALLBACK = 'ic-model';
+  const FALLBACK_BK = 'ic-model-bk';
+  // 多腿全 null 后的补跑候选 = default 链上第一个不在三条腿里的模型，由
   // classifyDirectComplexityRace 经 resolveNextAutoFailoverModel(tier:'default')
   // 选出。⚠️ 不要自己重算这个候选，两种写法都踩过：
   //   - 写死名字：0917 写死 qwen3.6-flash，0921 链按综合分重排后链头成了
@@ -232,10 +275,11 @@ describe('classifyDirectComplexityRace 候选链化（0917 领导跟进：分类
   //     （MiniMax-M2.5，能力证伪）过滤后，实现跳过链头改挑 qwen3.6-flash，
   //     这里却还算出 MiniMax-M2.5 —— mock 按请求体的 model 取响应，键对不上
   //     就返回空数组、解析成 null，两条用例再次静默变红（2026-10-19 定位）。
-  // 直接问实现要，链与过滤怎么变都不会再漂。
+  // 直接问实现要，链与过滤怎么变都不会再漂。triedModels 必须列全三条腿 ——
+  // 少写一把保底，算出来的候选就会是实际已经跑过的那个。
   const CHAIN_NEXT = resolveNextAutoFailoverModel({
     tier: 'default',
-    triedModels: [PRIMARY, FALLBACK],
+    triedModels: [PRIMARY, FALLBACK, FALLBACK_BK],
     availableModelIds: null,
   }) ?? '';
   const TRUNCATED = [chunkEvent('截断')]; // 无 [DONE] 无 JSON → null
@@ -244,11 +288,13 @@ describe('classifyDirectComplexityRace 候选链化（0917 领导跟进：分类
   beforeEach(() => {
     delete process.env.COWORK_AUTO_FAILOVER;
     delete process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL;
+    delete process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL_BK;
   });
 
   afterEach(() => {
     delete process.env.COWORK_AUTO_FAILOVER;
     delete process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL;
+    delete process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL_BK;
   });
 
   function mockByModel(byModel: Record<string, string[]>): FetchCall[] {
@@ -267,6 +313,7 @@ describe('classifyDirectComplexityRace 候选链化（0917 领导跟进：分类
       [PRIMARY]: VALID, // 死主路：若仍发包会赢，用于证伪
       [CHAIN_NEXT]: VALID,
       [FALLBACK]: TRUNCATED,
+      [FALLBACK_BK]: TRUNCATED,
     });
     const race = await classifyDirectComplexityRace({
       ...OPTIONS,
@@ -277,87 +324,102 @@ describe('classifyDirectComplexityRace 候选链化（0917 领导跟进：分类
     const sentModels = calls.map(c => (JSON.parse(String(c.init.body)) as { model?: string }).model);
     expect(sentModels).not.toContain(PRIMARY);
     expect(sentModels).toContain(CHAIN_NEXT);
+    expect(calls.length).toBe(3);
   });
 
-  test('预检：备路不在目录且链上无替补 → 单腿跑（不再补发死备路）', async () => {
+  test('预检豁免：两把保底键不在目录也照发（映射键本就不进平台清单）', async () => {
+    // 1027 实测：网关 `ic-model` → HTTP 200（映射到 qwen3.5-flash），
+    // 平台清单里却没有这个 id。若照旧预检，活腿会被静默换成链上候选，
+    // 键等于白改 —— 所以备路腿一律不过预检。
     const calls = mockByModel({
-      [PRIMARY]: VALID,
-      [FALLBACK]: VALID, // 死备路：若仍发包会是两条
+      [PRIMARY]: TRUNCATED,
+      [FALLBACK]: TRUNCATED,
+      [FALLBACK_BK]: VALID,
     });
     const race = await classifyDirectComplexityRace({
       ...OPTIONS,
-      availableModelIds: new Set([PRIMARY]), // 只有主路活着
+      availableModelIds: new Set([PRIMARY]), // 只有主路在清单里
     });
     expect(race.classification).toEqual({ category: 'chitchat', complexity: 'simple' });
-    expect(race.model).toBe(PRIMARY);
-    expect(calls.length).toBe(1);
+    expect(race.model).toBe(FALLBACK_BK);
+    const sentModels = calls.map(c => (JSON.parse(String(c.init.body)) as { model?: string }).model);
+    expect(sentModels).toContain(FALLBACK);
+    expect(sentModels).toContain(FALLBACK_BK);
+    expect(calls.length).toBe(3);
   });
 
-  test('空 Set 当无快照：两腿照旧（瞬态拉取态不清腿）', async () => {
+  test('空 Set 当无快照：三腿照旧（瞬态拉取态不清腿）', async () => {
     const calls = mockByModel({
       [PRIMARY]: VALID,
       [FALLBACK]: VALID,
+      [FALLBACK_BK]: VALID,
     });
     const race = await classifyDirectComplexityRace({
       ...OPTIONS,
       availableModelIds: new Set<string>(),
     });
     expect(race.classification).toEqual({ category: 'chitchat', complexity: 'simple' });
-    expect(calls.length).toBe(2);
+    expect(calls.length).toBe(3);
   });
 
-  test('双 null → 链上下一个候选补跑一轮（qwen3.6-flash 赢，model 记它）', async () => {
+  test('全 null → 链上下一个候选补跑一轮（model 记它）', async () => {
     const calls = mockByModel({
       [PRIMARY]: TRUNCATED,
       [FALLBACK]: TRUNCATED,
+      [FALLBACK_BK]: TRUNCATED,
       [CHAIN_NEXT]: VALID,
     });
     const race = await classifyDirectComplexityRace({ ...OPTIONS });
     expect(race.classification).toEqual({ category: 'chitchat', complexity: 'simple' });
     expect(race.model).toBe(CHAIN_NEXT);
-    expect(calls.length).toBe(3); // 双腿 + 一次补跑，不多不少
+    expect(calls.length).toBe(4); // 三腿 + 一次补跑，不多不少
   });
 
   test('补跑也 null → 维持全 null（不再拉链上第二个）', async () => {
     const calls = mockByModel({
       [PRIMARY]: TRUNCATED,
       [FALLBACK]: TRUNCATED,
+      [FALLBACK_BK]: TRUNCATED,
       [CHAIN_NEXT]: TRUNCATED,
     });
     const race = await classifyDirectComplexityRace({ ...OPTIONS });
     expect(race.classification).toBeNull();
     expect(race.model).toBe('');
-    expect(calls.length).toBe(3);
+    expect(calls.length).toBe(4);
   });
 
-  test('COWORK_AUTO_FAILOVER=0 → 双 null 不补跑（事故回退与主对话同闸）', async () => {
+  test('COWORK_AUTO_FAILOVER=0 → 全 null 不补跑（事故回退与主对话同闸）', async () => {
     process.env.COWORK_AUTO_FAILOVER = '0';
     try {
       const calls = mockByModel({
         [PRIMARY]: TRUNCATED,
         [FALLBACK]: TRUNCATED,
+        [FALLBACK_BK]: TRUNCATED,
         [CHAIN_NEXT]: VALID, // 若补跑会赢，用于证伪
       });
       const race = await classifyDirectComplexityRace({ ...OPTIONS });
       expect(race.classification).toBeNull();
-      expect(calls.length).toBe(2);
+      expect(calls.length).toBe(3);
     } finally {
       delete process.env.COWORK_AUTO_FAILOVER;
     }
   });
 
-  test('双腿全下架且链上无活候选 → 不发任何请求，直接全 null', async () => {
+  test('主路下架且链上无活候选 → 两条备路键照跑（不再直接全 null）', async () => {
     const calls = mockByModel({
-      [PRIMARY]: VALID,
+      [PRIMARY]: VALID, // 死主路：若仍发包会赢，用于证伪
       [FALLBACK]: VALID,
+      [FALLBACK_BK]: TRUNCATED,
     });
     const race = await classifyDirectComplexityRace({
       ...OPTIONS,
       availableModelIds: new Set(['some-unrelated-model']),
     });
-    expect(race.classification).toBeNull();
-    expect(race.model).toBe('');
-    expect(calls.length).toBe(0);
+    expect(race.classification).toEqual({ category: 'chitchat', complexity: 'simple' });
+    expect(race.model).toBe(FALLBACK);
+    const sentModels = calls.map(c => (JSON.parse(String(c.init.body)) as { model?: string }).model);
+    expect(sentModels).not.toContain(PRIMARY);
+    expect(calls.length).toBe(2);
   });
 });
 
