@@ -120,6 +120,23 @@
   color: #181818 !important;
 }
 
+/* 【2026-10-27】`info` 档 toast 的图标色 —— `Toast.tsx` 里 `icon-NC_icon_tishiS` 那颗用的
+   `text-[#3A3A3A]`（当天先落 `#868686`，同日用户二次定案改成这个更深的灰）。
+   与上面 `#181818` 那条同挂点、同口径：**底恒为白 ⇒ 颜色必须恒深**，不能被皮肤那批重绑翻掉。
+   ⚠️ **查过了：上面那四批重绑（`#181818/#3D3D3D`、`#585858/#6B6B6B/#797979`、`#868686`、
+      `#B5B5B5`）里**没有** `#3A3A3A`** —— 所以这条此刻是**空转的防御条**，删了不影响现状。
+      留着是因为以后很可能有人把这个值补进上面那批名单（它就是同一个工坊灰阶家族），
+      那时若这里没兜住，就是**白底浅灰、静默看不清**。**成本一行、收益是断掉那条坑。**
+   ⚠️ **本条的类名必须与 `Toast.tsx` 里写的那串逐字一致**（`#3A3A3A` 大写）：
+      Tailwind 生成的转义类名照原样保留大小写，写成小写 `#3a3a3a` 就选不中 ——
+      表面对得上、实际没生效。
+   ⚠️ 以后给 Toast 再加写死色的图标，照这条补，别只改组件。 */
+[data-skin-presentation="immersive_shell"]
+  [data-skin-management-page="true"]
+  [data-toast-constant="true"] .text-\[\#3A3A3A\] {
+  color: #3a3a3a !important;
+}
+
 /* 浅色底块（卡片选中底 / 输入区底 / chip 底）⇒ 皮肤面板的抬升档 */
 [data-skin-presentation="immersive_shell"]
   [data-skin-management-page="true"]

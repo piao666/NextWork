@@ -58,6 +58,41 @@ const Toast: React.FC<ToastProps> = ({ message, type = 'success', duration = 200
             className="w-5 h-5 flex-shrink-0"
           />
         )}
+        {/* 【2026-10-27 用户定案】`info` 档的图标。
+            用户原话：「技能未采纳，点击的时候没有加图标：icon-NC_icon_tishiS，public 里面的，
+            补一下」「就是 message 消息弹窗里面的图标」。
+            工坊的「不采纳 / 技能未采纳」走的正是 `type='info'`（见 `WorkshopView` 的
+            `handleReject` / `handleSkip`，那两处注释早就写着「设计稿里是灰色信息图标，不是绿勾」）
+            —— 而本组件原来**只给 `success` 渲染图标**，info / error 一律光板，所以那条 toast
+            一直缺图标。全应用只有工坊在用 `info`（另两个调用方 AgentCreateModal / AgentsView
+            只传 error 与 success）⇒ 补这一档不影响别处。
+
+            · 图标走 **iconfont 字体**，不是图片：`public/iconfont/iconfont.css:692` 的
+              `.icon-NC_icon_tishiS`（content `\e6a4`）。与上面 `success` 那张 svg 是两套来源，
+              这里照用户点名的来。
+            · 尺寸对齐上面那张 `w-5 h-5`（20px）；`inline-flex + items-center justify-center`
+              是仓内 iconfont 的通用写法（见 `ExecutionIcon` / `Sidebar`），用来把字形的
+              advance width 收进正方形容器，免得撑歪这一行的居中。
+            · 颜色 **2026-10-27 二次定案：`#3A3A3A`**。用户原话：「这块未采纳的字体图标，
+              颜色给我改成这个：background: #3A3A3A;」—— 他给的是设计标注里的 `background`，
+              但**字体图标是字形，没有可填的底**（`background` 上去只会糊出一个方块），
+              真要改的就是字形的 `color`，所以落点是 `text-[#3A3A3A]`。
+              （前值是 `#868686` = 工坊 T4 中性灰。现在这个更深，且**不在工坊那套 T1-T5 灰阶里**
+              —— 它是用户直接点的值，就按他给的写精确值。）
+            · 颜色写精确值、**不套 token** —— 本模块的口径就是「T2 以下不套 token」
+              （见 `ProposalBoard` 的注释），而且本 toast 是**恒定浮层**（底在下面写死白），
+              颜色必须跟底配对写死。
+            · ⚠️ **写了 `text-[#3A3A3A]` 就必须同时去 `skinPresentation.css` 加豁免**：那边
+              `[data-skin-management-page] .text-[#3A3A3A]`（或同类灰阶重绑）会把它翻成
+              皮肤的前景色，而本 toast 底恒为白 ⇒ 白底浅色看不清。
+              豁免已经加在同一文件的 `[data-toast-constant="true"]` 挂点下，
+              **改这里的色值就要同步改那条规则的类名，两头必须一致**。 */}
+        {type === 'info' && (
+          <i
+            className="iconfont icon-NC_icon_tishiS inline-flex h-5 w-5 shrink-0 items-center justify-center text-[20px] leading-none text-[#3A3A3A]"
+            aria-hidden="true"
+          />
+        )}
         {/* 文案（设计稿 2026-10-23 用户给的截图指向这个弹窗）：
             `16px / normal / 行高 24px / 字距 0 / 居中`，颜色 = **文字/T2 `#181818`**。
             原来是 `text-sm font-medium text-foreground`（14px / 500 / `#0D0D0D`）。
