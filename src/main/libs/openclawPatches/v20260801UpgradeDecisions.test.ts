@@ -87,6 +87,8 @@ const RETAINED_PATCHES = [
   'openclaw-skill-history-scan-skill-usage-admission.patch',
   'openclaw-skill-history-scan-usage-gate.patch',
   'openclaw-skill-loader-log-dedupe.patch',
+  'openclaw-skill-usage-path-canonicalization.patch',
+  'openclaw-skill-workshop-create-name-alias.patch',
   'openclaw-skip-derive-prompt-segments-deadloop.patch',
   'openclaw-skip-disabled-web-search-discovery.patch',
   'openclaw-skip-turn-replay-after-model-call.patch',
@@ -147,6 +149,18 @@ test('ships exactly the reviewed patch set', () => {
       '+      call.partialArgs = "{}";',
       '+  const missingNameCall = toolCalls.find(',
       '+      repairStringLiterals: true,',
+    ]);
+  });
+
+  test('keeps both skill-directory spellings matching when a skill file is read', () => {
+    // 技能目录在用户数据区同时以 junction 形态（workspace-main/skills）和真实
+    // 目录形态（SKILLs）存在，模型读哪条都有可能。少登记一条形态，技能真读了
+    // 也发不出 skill.used，工坊按会话数筛选时永远看不见它。
+    expectPatchContains('openclaw-skill-usage-path-canonicalization.patch', [
+      '+function canonicalSkillReadPath(value: string): string {',
+      '+  return canonicalizePath(path.resolve(value));',
+      '+  const canonical = canonicalSkillReadPath(resolved);',
+      '+    const canonical = canonicalSkillReadPath(candidate);',
     ]);
   });
 

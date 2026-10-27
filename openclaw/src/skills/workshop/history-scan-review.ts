@@ -140,6 +140,14 @@ export async function runSkillHistoryScanReview(params: {
   } finally {
     preparedRunAdmission.close();
   }
+  // 2026-10-27：failedMutations 不再单独判死整批（见 review-outcome.ts 的注释），
+  // 但也不能静默吞掉 —— 这里留一条 warn，排查时能看见「哪些 run 有变更没落盘」。
+  if (proposalMutationBudget.failedMutations > 0) {
+    log.warn(
+      `history scan finished with ${proposalMutationBudget.failedMutations} failed proposal mutation(s), `
+        + `${proposalMutationBudget.successfulMutations} succeeded`,
+    );
+  }
   if (proposalReviewCompletion?.completed) {
     return proposalMutationBudget.completed;
   }

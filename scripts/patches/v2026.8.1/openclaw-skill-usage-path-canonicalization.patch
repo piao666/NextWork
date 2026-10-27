@@ -1,0 +1,94 @@
+diff --git a/src/agents/agent-tools.before-tool-call.diagnostics.ts b/src/agents/agent-tools.before-tool-call.diagnostics.ts
+index cca1d76bcc..e25c46eaed 100644
+--- a/src/agents/agent-tools.before-tool-call.diagnostics.ts
++++ b/src/agents/agent-tools.before-tool-call.diagnostics.ts
+@@ -334,14 +334,60 @@ function resolveRelativeToolPath(candidate: string, ctx?: HookContext): string |
+   return base ? path.resolve(base, trimmed) : undefined;
+ }
+ 
++/**
++ * 2026-10-27：同一个技能目录在用户数据区有**两个名字** —— 技能根目录
++ * `<userData>/SKILLs`，以及工作区里的 `<workspace>/skills`（客户端建链，
++ * 前者是 junction 目标，见 openclawConfigSync 的 symlinkSync）。快照登记的
++ * 是工作区那条（它才是 `<location>` 里给模型的），而客户端的能力提示词又把
++ * `SKILLs` 这条一并告诉了模型，于是模型读哪条都有可能。
++ *
++ * 下面的匹配全程按**字符串**比对（`path.resolve` 不解链接），两条形态对不上
++ * ⇒ 技能真读了也发不出 skill.used ⇒ 进不了 skill_usage ⇒ 工坊按会话数筛时
++ * 永远看不见它。所以这里统一把 realpath 形态一并算作候选/key，两条路径等价。
++ */
++function canonicalSkillReadPath(value: string): string {
++  // `node://` 是虚拟技能文件，没有磁盘路径可解。
++  if (value.startsWith("node://")) {
++    return value;
++  }
++  return canonicalizePath(path.resolve(value));
++}
++
++/** 登记一条技能路径，原形态与 realpath 形态各占一个 key。 */
++function registerSkillInstructionPath(
++  matches: Map<string, SkillUsageMatch>,
++  candidate: string,
++  match: SkillUsageMatch,
++): void {
++  const resolved = path.resolve(candidate);
++  // 先到先得：两条形态指向同一个 match 时重复写入无害，但跨技能撞 key 时
++  // 应当保留先登记的那条真实路径，别被后来的 realpath 覆盖掉。
++  if (!matches.has(resolved)) {
++    matches.set(resolved, match);
++  }
++  const canonical = canonicalSkillReadPath(resolved);
++  if (canonical !== resolved && !matches.has(canonical)) {
++    matches.set(canonical, match);
++  }
++}
++
+ function readToolPathCandidates(params: unknown, ctx?: HookContext): string[] {
+   if (!isPlainObject(params)) {
+     return [];
+   }
+   const candidates = typeof params.path === "string" ? [params.path] : [];
+-  return candidates
++  const resolved = candidates
+     .map((candidate) => resolveRelativeToolPath(normalizeFileToolPathParam(candidate), ctx))
+     .filter((candidate): candidate is string => Boolean(candidate));
++  const expanded: string[] = [];
++  for (const candidate of resolved) {
++    expanded.push(candidate);
++    const canonical = canonicalSkillReadPath(candidate);
++    if (canonical !== candidate) {
++      expanded.push(canonical);
++    }
++  }
++  return expanded;
+ }
+ 
+ function skillInstructionPaths(snapshot: SkillSnapshot | undefined): Map<string, SkillUsageMatch> {
+@@ -357,12 +403,12 @@ function skillInstructionPaths(snapshot: SkillSnapshot | undefined): Map<string,
+       if (filePath.startsWith("node://")) {
+         matches.set(filePath, match);
+       } else if (path.isAbsolute(filePath)) {
+-        matches.set(path.resolve(filePath), match);
++        registerSkillInstructionPath(matches, filePath, match);
+       }
+     }
+     const baseDir = typeof skill.baseDir === "string" ? skill.baseDir.trim() : "";
+     if (baseDir && path.isAbsolute(baseDir)) {
+-      matches.set(path.resolve(baseDir, "SKILL.md"), match);
++      registerSkillInstructionPath(matches, path.resolve(baseDir, "SKILL.md"), match);
+     }
+   }
+   return matches;
+@@ -371,8 +417,10 @@ function skillInstructionPaths(snapshot: SkillSnapshot | undefined): Map<string,
+ function materializedSkillInstructionPaths(paths: SkillUsagePath[] | undefined) {
+   const matches = new Map<string, SkillUsageMatch>();
+   for (const entry of paths ?? []) {
+-    matches.set(path.resolve(entry.readPath), {
+-      skillFile: entry.skillFile,
++    registerSkillInstructionPath(matches, entry.readPath, {
++      // 与快照分支同口径：落库用的 skill_file 一律走 realpath，否则同一条链
++      // 会因 junction/真实目录两种写法在 skill_usage 里落成两行（该列是主键）。
++      skillFile: canonicalSkillFile(entry.skillFile) ?? entry.skillFile,
+       skillName: entry.skillName,
+       skillSource: entry.skillSource,
+       activation: "read",

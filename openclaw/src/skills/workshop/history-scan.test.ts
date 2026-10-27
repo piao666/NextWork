@@ -445,6 +445,17 @@ describe("Skill Workshop history scan", () => {
         successfulMutations: 0,
       }),
     ).toThrow("failed proposal mutations to retry");
+    // 2026-10-27 现场：有成功产出时不再判死。「字段名猜错」这种能被模型自己修好的失败
+    // 不该让整批扫描白跑 —— 当时提案已经落库，收尾的 complete 却被永久拒绝，审阅官
+    // 只能反复重试同一个 complete，47 秒后整批以 INVALID_REQUEST 收场并弹英文报错。
+    expect(
+      resolveSkillHistoryScanReviewOutcome({
+        failedMutations: 2,
+        ideasFound: 1,
+        proposalMutationBudgetRemaining: 1,
+        successfulMutations: 1,
+      }),
+    ).toBe(1);
     expect(() =>
       resolveSkillHistoryScanReviewOutcome({
         ideasFound: 2,

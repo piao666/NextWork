@@ -111,6 +111,75 @@ const ENGINE_NOT_READY_MESSAGE = '引擎尚未就绪，请稍后再试';
 const REVISION_CHANGED_MESSAGE = '该提案已被修改，已为你刷新，请重新操作';
 
 /**
+ * 引擎**已知**英文错误消息 → 中文。
+ *
+ * 【2026-10-27 用户定案】原话：「这块消息提示冒出来一个什么英文的 project 啥玩野的，
+ * 我不要这个英文的 message 提示」——他看到的是扫描失败那条 toast（一闪 2 秒）。
+ *
+ * 背景：`explainFailure` 一直**原样透传**引擎消息，理由是「引擎那侧的消息比我们编的更准」。
+ * 这个判断对**业务类**错误成立（「技能在提案创建后被改过」这种，引擎确实比我们准），
+ * 但引擎的**内部失败消息**是写给开发者的（`Historical skill scan has failed proposal
+ * mutations to retry.` 之类），直接摊在 toast 上就是外星语。
+ *
+ * ⚠️ key 必须与引擎里的字面量**逐字一致**（含句末的 `.`）。引擎改了这里不会报错，
+ *    只会静默退化成下面的兜底文案 —— 改引擎这几处时同步改这里：
+ *      `openclaw/src/skills/workshop/review-outcome.ts`（扫描收尾判定）
+ *      `openclaw/src/skills/workshop/history-scan-review.ts`（模型 run 失败）
+ *      `openclaw/src/skills/workshop/history-scan.ts`（进度/完成 checkpoint）
+ *      `openclaw/src/skills/workshop/service*.ts`（提案写操作）
+ */
+const ENGINE_ERROR_MESSAGES_ZH: Record<string, string> = {
+  'Historical skill scan has failed proposal mutations to retry.':
+    '扫描未完成：有提案没能保存，稍后重试即可',
+  'Historical skill scan proposal accounting is inconsistent.':
+    '扫描未完成：提案计数异常，请重新扫描',
+  'Historical skill scan model run failed.': '扫描未完成：审阅模型运行失败，请稍后重试',
+  'Historical skill scan was aborted.': '扫描未完成：审阅被中断，请稍后重试',
+  'Historical skill scan did not confirm batch completion.':
+    '扫描未完成：审阅没有正常收尾，请稍后重试',
+  'Historical skill scan progress checkpoint changed.':
+    '扫描未完成：扫描进度已变化，请重新扫描',
+  'Historical skill scan completion checkpoint changed.':
+    '扫描未完成：扫描状态已变化，请重新扫描',
+  'Skill review model run failed.': '审阅模型运行失败，请稍后重试',
+  'Skill review model run aborted.': '审阅模型被中断，请稍后重试',
+  'Skill target changed after evaluation; retry the operation.':
+    '技能在评估后被改动过，请重新操作',
+  'Skill proposal evaluation changed before apply; retry the operation.':
+    '提案在采纳前被改动过，请重新操作',
+  'Skill proposal changed before revision commit.': '提案在提交修改前被改动过，请重新操作',
+  'Skill proposal is too large.': '提案内容超出大小限制',
+  'Skill proposal support files exceed the total size limit.': '附带文件总大小超出限制',
+  'Skill name must contain at least one letter or number.': '技能名至少要含一个字母或数字',
+  'Skill Workshop can only update SKILL.md targets.': '只能修改 SKILL.md 这个文件',
+};
+
+/**
+ * 兜底：引擎消息里**一个汉字都没有**时用它，把英文挡在界面外。
+ * 原文走 `console.warn`（DevTools 里查得到），不塞进 toast —— 用户的诉求就是「别再给我看英文」。
+ * 有中文的消息（业务类错误、或引擎本来就写的中文）照旧原样透传，不碰。
+ */
+const UNTRANSLATED_ENGINE_ERROR_MESSAGE = '操作未完成，请稍后重试';
+const CJK_PATTERN = /[一-鿿]/;
+
+/**
+ * 引擎消息 → 界面可读文案。空消息返回空串，由调用方补自己的默认文案。
+ * 模块级（不是组件内）是因为 `loadList` / `loadDetail` 和写动作三处都要用同一套口径，
+ * 免得「toast 说中文、卡片里还挂英文」这种半拉子状态。
+ */
+const translateEngineErrorMessage = (raw: string | undefined, code?: string): string => {
+  const message = raw?.trim();
+  if (!message) return '';
+  const known = ENGINE_ERROR_MESSAGES_ZH[message];
+  if (known) return known;
+  if (!CJK_PATTERN.test(message)) {
+    console.warn('[workshop] 未翻译的引擎错误，已用中文兜底:', code ?? '(无 code)', message);
+    return UNTRANSLATED_ENGINE_ERROR_MESSAGE;
+  }
+  return message;
+};
+
+/**
  * 提案列表的**模块级**缓存（2026-10-25 用户：「打开的时候不能直接加载出来么？」）。
  * 组件卸载不丢、重挂载瞬开（切视图回来不再盯「正在加载提案…」）；
  * 同时落 localStorage，**刷新页面/重启应用也瞬开**（数据回填后照旧后台校准）。
@@ -293,14 +362,23 @@ const EVOLUTION_PERIODS = [
 ] as const;
 
 /**
- * 「开关开着就有扫描」那两道闸的间隔（2026-10-26）。两个都跟「引擎硬重启 ≈48.6 秒」同量级 ——
- * 重启期间发出去的扫描会被掐死，所以窗口不能短于它。
- * · `INITIAL_SCAN_MIN_GAP_MS`：组件挂载 / 开关变 ON 时，距上次扫描不足这个间隔就不补。
- * · `REALTIME_RESCAN_INTERVAL_MS`：周期选「1 天」时，在工坊页挂载期间按这个间隔持续扫。
+ * 进这个页面时补那一枪的**短防抖**（2026-10-26 立，2026-10-27 改）。
+ *
+ * 2026-10-27 用户定案（二）原话：「**我要点击：进化工坊菜单的时候就要触发**」「**不点不触发**」。
+ * ⇒ **这是现在全应用唯一的「一直扫」入口**，自动循环已整段删除（App.tsx 那边的常驻定时器没了）。
+ *
+ * 两道旧闸的下场：
+ * - 引擎侧 `lastScanAt` 新鲜度（5 分钟）⇒ 已删。它让「进页面常常一枪都不发」。
+ * - 本会话尝试间隔 ⇒ **保留，但从 10 秒收紧到 3 秒**。它挡的不是「重复点击」而是
+ *   `loadHistory()` 每次都换新对象导致 effect 依赖抖动 ⇒ **没有它就会「取历史→触发→取历史」死循环**。
+ *   3 秒对「点一下切走再点回来」足够短，又不会让死循环跑起来。
+ *
+ * 短防抖是安全的：真撞上引擎硬重启时 `runHistoryScanOnce` 会返回 `engineNotReady`，
+ * 由 `runInitialScanWhenReady` 的轮询接手，不会丢。
+ *
  * **必须声明在组件外**：声明在组件体内会被 `react-hooks/exhaustive-deps` 当成缺失依赖报警。
  */
-const INITIAL_SCAN_MIN_GAP_MS = 5 * 60_000;
-const REALTIME_RESCAN_INTERVAL_MS = 5 * 60_000;
+const INITIAL_SCAN_DEBOUNCE_MS = 3_000;
 
 const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) => {
   // 引擎拉回来的提案列表。
@@ -324,6 +402,16 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
 
   const [toast, setToast] = useState<string | null>(null);
   const [toastType, setToastType] = useState<'success' | 'info' | 'error'>('success');
+  /**
+   * 【2026-10-27】toast 停留时长（毫秒）。
+   *
+   * `Toast` 组件默认 `duration = 2000`（2 秒），对原来那些四五个字的短提示够用
+   * （「扫描完成」「已开启自主进化」）。但 2026-10-27 起「扫描完成」要带上本次的真实计数
+   * （见 `runHistoryScanOnce` 里那段注释），文案变成二十多个字 —— **2 秒读不完等于没提示**，
+   * 用户那句「要么你更新完了给我提示」就白说了。
+   * 所以改成按条给时长：长文案显式传 4 秒，其余调用点不传、行为一个字没变。
+   */
+  const [toastDuration, setToastDuration] = useState<number>(2000);
   // 进化周期下拉的值**不另立 state**：界面显示的永远是真值（settings 还没回来时用默认档兜住）。
   const evolutionPeriodDays = settings?.scanIntervalDays ?? SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS[0];
   const [periodMenuOpen, setPeriodMenuOpen] = useState(false);
@@ -352,9 +440,15 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
   const detailsRef = useRef(details);
   detailsRef.current = details;
 
-  const notify = (message: string, type: 'success' | 'info' | 'error' = 'success') => {
+  const notify = (
+    message: string,
+    type: 'success' | 'info' | 'error' = 'success',
+    /** 省略 = 沿用 `Toast` 的默认 2 秒。只有长文案才需要显式加长，见 `toastDuration` 的注释。 */
+    duration?: number,
+  ) => {
     setToastType(type);
     setToast(message);
+    setToastDuration(duration ?? 2000);
   };
 
   const loadList = useCallback(async (): Promise<SkillProposalManifestEntry[]> => {
@@ -377,7 +471,11 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
         // 校准失败且**没有缓存可显示**时才亮错误；有缓存时保持现状（上次的数据
         // 好过一条报错，失败只 console 留痕）——用户下次重进自然重试。
         if (!cached) {
-          setListError(response?.engineNotReady ? ENGINE_NOT_READY_MESSAGE : response?.error ?? '加载提案失败');
+          setListError(
+            response?.engineNotReady
+              ? ENGINE_NOT_READY_MESSAGE
+              : translateEngineErrorMessage(response?.error, response?.code) || '加载提案失败',
+          );
         } else {
           console.warn('[WorkshopView] list refresh failed (showing cached proposals):', response?.error);
         }
@@ -408,7 +506,11 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
       try {
         const response = await window.electron.skillWorkshop.inspect({ proposalId });
         if (!response?.success || !response.data) {
-          setDetailError(response?.engineNotReady ? ENGINE_NOT_READY_MESSAGE : response?.error ?? '读取提案失败');
+          setDetailError(
+            response?.engineNotReady
+              ? ENGINE_NOT_READY_MESSAGE
+              : translateEngineErrorMessage(response?.error, response?.code) || '读取提案失败',
+          );
           return null;
         }
         const detail = response.data;
@@ -506,9 +608,16 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
    * 【2026-10-26 更新：调用方现在有三条路，方向口径也变了】
    * - ① 拨开自主进化那一刻（`commitAutonomous` → `runInitialScanWhenReady`）
    * - ② 带着开关启动 / 重新进工坊页（下面那个 switch-on effect → `runInitialScanWhenReady`）
-   * - ③ 周期选「1 天」时的实时循环（`REALTIME_RESCAN_INTERVAL_MS`，**静默**）
-   * ①②③ **一律走 `'newer'`**，理由见下方 `directionOverride` 那段注释；
+   * - ③ ~~周期选「1 天」时的常驻实时循环~~ —— **2026-10-27 已整段删除，别再复活**。
+   *   用户原话：「**我要点击：进化工坊菜单的时候就要触发**」「**不点不触发**」——
+   *   他要的是**动作触发**，不是周期触发。当时先挪到 `App.tsx` 顶层（本想让它切到对话页也不停），
+   *   随后被用户否决，连 `App.tsx` 那个常驻定时器一起删干净了。
+   * ①② **一律走 `'newer'`**，理由见下方 `directionOverride` 那段注释；
    * 原来那句「调用方只有拨开开关那一条路」已经作废。
+   *
+   * ⚠️ **`silent` 参数现在没有任何调用方传 `true`**（唯一的甲方是上面那个已删的实时循环）。
+   * 留着它是因为 API 形状合理、且内部两处 `notify` 都受它管辖；但**别据此以为「后台静默扫描」
+   * 还存在** —— 现在应用里唯一会发起扫描的动作就是「进工坊页面」这一个。
    * 顶栏那个手动「立即扫描」按钮 2026-10-26 已按用户要求删掉
    * （原话「只要自进化的 switch 开启，里面就调用扫描」）—— **别再第三次加回来**。
    *
@@ -571,7 +680,31 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
         // 扫完两边都要刷：提案列表、以及「扫描中 / 尚未扫描」角标（都读引擎侧状态）。
         await loadList();
         await loadHistory();
-        if (!silent) notify('扫描完成', 'success');
+        // 【2026-10-27 用户定案】原话：「我刚才在第一次的时候，来回在技能工坊，点击好几次了，
+        // 我看到上面提示说扫描完成了，结果数据没更新你明白么？**要么你更新完了给我提示要么**」。
+        //
+        // 旧版这里是 `notify('扫描完成', 'success')` **无条件弹** —— 它读的是「接口没报错」，
+        // 不是「真的有产出」，于是**在骗人**。因为**空转是常态**：游标已经推到最新时，引擎
+        // 130ms 就返回 success、`lastScanReviewed = 0`、一条提案都不会有。用户来回点几次工坊，
+        // 就被这句假提示骗几次 —— 正是他要的那个「要么」。
+        //
+        // 现在按**引擎返回的真实计数**分档说人话。数字取自 `SkillHistoryScanResult`：
+        // `lastScanReviewed` = 本次这一枪审阅的会话数、`lastScanIdeas` = 本次这一枪产出的
+        // 提案数（引擎侧 `history-scan.ts` 的 `toStoredState` 写的是**本批**的量，不是累计值 ——
+        // 别拿 `reviewedSessions` / `ideasFound` 那对累计值来显示，那会越报越离谱）。
+        //
+        // 空转（`reviewed === 0`）**故意一条都不弹**：用户抱怨的正是「来回点好几次每次都提示」，
+        // 而什么都没扫到这件事本身没有播报价值，顶栏那个「扫描中」角标闪一下就够了。
+        if (!silent) {
+          const reviewed = response.data?.lastScanReviewed ?? 0;
+          const ideas = response.data?.lastScanIdeas ?? 0;
+          if (ideas > 0) {
+            // 二十多个字，2 秒读不完 —— 显式给 4 秒。
+            notify(`扫描完成：审阅 ${reviewed} 个会话，新增 ${ideas} 条提案`, 'success', 4000);
+          } else if (reviewed > 0) {
+            notify(`扫描完成：审阅 ${reviewed} 个会话，暂无新提案`, 'info', 4000);
+          }
+        }
         return true;
       }
       // 只有「引擎还没就绪」值得让调用方再等（重启刚起来、网关还没连上）；其余是真失败，
@@ -671,24 +804,25 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
    * 上一版只把补枪绑在 `commitAutonomous` 的「关→开」那个边沿上，**重启后开关本来就是开的**
    * 就永远不补，正是他抱怨的「一直开着却拿不到数据」。
    *
-   * 两道闸都是必需的：
+   * 现在只剩一道闸：
    * - **闸①（本会话尝试间隔）**：`loadHistory()` 每次都换新对象 ⇒ effect 的 `history` 依赖
    *   每次都会变；没有这道闸就是「取历史 → 触发 → 取历史 → 触发」的死循环。
-   * - **闸②（引擎侧 lastScanAt 新鲜度）**：工坊切走即卸载、回来重新挂载并重新 `loadSettings`；
-   *   没有这道闸就是「切一次页面扫一次」。
+   *
+   * ~~闸②（引擎侧 lastScanAt 新鲜度）~~ **2026-10-27 已删**：用户原话「或者点击这个菜单：
+   * 进化工坊的时候更新一下啊」。那道闸本意是防「切一次页面扫一次」，实测后果是进页面常常
+   * 一枪都不发。现在每次重新挂载都补一枪，只留 `INITIAL_SCAN_DEBOUNCE_MS` 短防抖挡连发。
    *
    * ⚠️ **`document.hidden` 故意不判**：这是「用户离开工坊页之后就不扫了」之外的**第二**重限制，
-   * 叠上去会让「一直扫」名不副实。真正的跨页面/跨重启的持续性只能靠引擎侧的周期任务。
+   * 叠上去会让「一直扫」名不副实。跨页面/跨重启的持续性现在由 App.tsx 的常驻定时器 +
+   * 引擎侧周期任务共同负责，本组件不再承担。
    *
-   * 间隔常量 `INITIAL_SCAN_MIN_GAP_MS` 声明在**组件外**（连同实时那一档），理由见那边的注释。
+   * 间隔常量 `INITIAL_SCAN_DEBOUNCE_MS` 声明在**组件外**，理由见那边的注释。
    */
   const lastInitialScanAttemptRef = useRef(0);
   // effect 里要调 `runInitialScanWhenReady`，但它是每渲染重建的普通函数，直接进 deps 会每次
   // 渲染都重跑。用 ref 拿最新一份，deps 里只留真状态。
   const runInitialScanWhenReadyRef = useRef(runInitialScanWhenReady);
   runInitialScanWhenReadyRef.current = runInitialScanWhenReady;
-  const runHistoryScanOnceRef = useRef(runHistoryScanOnce);
-  runHistoryScanOnceRef.current = runHistoryScanOnce;
 
   // ⚠️ **这两个 ref 从 commitAutonomous 那边挪上来了**（原来在它紧上面）。挪的原因：
   // 下面两个 effect 都要拿 `autonomousSyncedRef` 当闸，而 effect 的回调虽然晚于整段渲染执行、
@@ -711,49 +845,29 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
     if (settings.autonomousEnabled !== autonomousSyncedRef.current) return; // 乐观窗口内，让路
     if (!history) return; // 引擎侧状态还没回来，判不了「刚扫过没有」，等下一轮
     const now = Date.now();
-    if (now - lastInitialScanAttemptRef.current < INITIAL_SCAN_MIN_GAP_MS) return;
-    const lastScanAtMs = history.lastScanAt ? Date.parse(history.lastScanAt) : Number.NaN;
-    if (Number.isFinite(lastScanAtMs) && now - lastScanAtMs < INITIAL_SCAN_MIN_GAP_MS) return;
+    // 【2026-10-27 用户定案】原话：「或者点击这个菜单：进化工坊的时候更新一下啊」。
+    // 旧版这里还有第二道闸 —— 引擎侧 `lastScanAt` 5 分钟内就跳过（当时的理由见下方
+    // 「闸②」那段，为的是防「切一次页面扫一次」）。实测后果是用户进工坊**常常毫无反应**，
+    // 正是他抱怨的。现在改成：**每次重新进页面都补一枪**，只留一个很短的防抖，
+    // 挡住快速来回切页面时的连发；不再看引擎侧新鲜度。
+    if (now - lastInitialScanAttemptRef.current < INITIAL_SCAN_DEBOUNCE_MS) return;
     lastInitialScanAttemptRef.current = now;
     void runInitialScanWhenReadyRef.current();
   }, [settings?.autonomousEnabled, history]);
 
   /**
-   * 「1 天」这一档改成**实时**（2026-10-26 用户定案）。
+   * 「1 天档实时循环」**已于 2026-10-27 挪到 `App.tsx` 的常驻定时器**。
    *
-   * 用户原话：「我们**默认的第一天周期就是当前状态一直扫描，只要他不关闭**，懂么？
-   * **一天给我改成实时的**。不然上来扫不到数据有什么用呢？」
+   * 用户原话：「我现在要求，只要一天的时候，自动开关开在这里就要实时的扫描懂么？」
+   * 旧版这个 `useEffect` 有个硬边界：`App.tsx` 是
+   * `mainView === 'workshop' ? <WorkshopView/> : <CoworkView/>` 的条件渲染，
+   * **切到对话页就卸载** ⇒ 定时器跟着死，「一直扫」名不副实。
    *
-   * 为什么是客户端定时器而不是改周期任务：引擎侧 `skill-history-scan` 的首次触发锚点是
-   * `hash(seed:agentId) % 周期`（实测落在凌晨 2:15），**跟「开启时刻」无关**，
-   * 而用户要的正是「**按照开启的周期开始算**，往后推」。改锚点属引擎侧改动 ——
-   * 按约定引擎侧只写文档不改代码，所以这一档先在客户端补上可感知的部分。
-   *
-   * ⚠️ **明确的能力边界**：这个定时器**只在工坊页挂载期间**有效
-   * （App.tsx 是 `mainView === 'workshop' ? <WorkshopView/> : <CoworkView/>` 的条件渲染，
-   * 切到对话页就卸载）。跨页面、跨重启的「一直扫」必须落在引擎侧。
-   *
+   * 现在定时器挂在 App 顶层（不随页面切换卸载），每 tick 现读
+   * `skillWorkshop.getSettings()` 判「开 + 1 天」再发 `historyScan({ direction: 'newer' })`。
    * 代价可忽略：没有新会话时引擎在 `batch.sessions.length === 0` 处 early return，
-   * **不解析模型、不产生 LLM 调用**（history-scan.ts:216 的 `eligible.length > 0` 三元）。
-   *
-   * 间隔常量 `REALTIME_RESCAN_INTERVAL_MS` 声明在**组件外**，理由同上一处。
+   * **不解析模型、不产生 LLM 调用**。理由与完整注释见 `App.tsx` 里那段。
    */
-  useEffect(() => {
-    if (!settings?.autonomousEnabled) return;
-    // 只有「1 天」这档是实时；3/7 天按用户口径是「到了那天再扫」，客户端不抢引擎的活。
-    if (settings.scanIntervalDays !== 1) return;
-    const timer = window.setInterval(() => {
-      // 每次 tick 现读同步值（不能只在建立定时器时判一次）：刚拨开的头 ~50 秒引擎还在重启，
-      // 那期间 `autonomousSyncedRef` 还是旧值；提交失败也停在这。ref 不进 deps，所以只能这样读。
-      if (autonomousSyncedRef.current !== true) return;
-      // **直接调单次扫描、且静默**，不走 `runInitialScanWhenReady`：
-      // ① 那个函数自带「等引擎就绪」的 5 分钟轮询，后台 tick 不需要 —— 引擎没就绪就跳过这一轮，
-      //    5 分钟后下一 tick 自然会再试（`runHistoryScanOnce` 返回 false 正是这个信号）。
-      // ② 静默见 `runHistoryScanOnce` 的 `silent` 参数说明（否则每 5 分钟一个 toast）。
-      void runHistoryScanOnceRef.current('newer', true);
-    }, REALTIME_RESCAN_INTERVAL_MS);
-    return () => window.clearInterval(timer);
-  }, [settings?.autonomousEnabled, settings?.scanIntervalDays]);
   // 已装技能表就绪后再算一次：技能名与描述的中文**头一层都从这张表取**（nameZh /
   // descriptionZh，见 proposalView 那两条 display 函数），表没加载完时两处都会退成英文。
   // loadSkills 内部有 promise 去重，这里重复调用不产生多余请求；译名/描述落地另有
@@ -793,14 +907,15 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
     detailsRef.current[proposalId] ?? (await loadDetail(proposalId));
 
   /**
-   * 写动作的统一错误翻译。engineNotReady 和乐观锁冲突要分开说，其余原样透传引擎消息
-   * （引擎那侧的消息比我们编的更准，比如「Target skill changed after proposal creation.」）。
+   * 写动作的统一错误翻译。engineNotReady 和乐观锁冲突要分开说；其余先查
+   * `ENGINE_ERROR_MESSAGES_ZH`（引擎内部失败消息的中文对照），再按「消息里有没有汉字」
+   * 决定原样透传还是中文兜底 —— 两个常量的注释里写了口径和理由。
    */
   const explainFailure = (response: { error?: string; code?: string; engineNotReady?: boolean } | undefined): string => {
     if (!response) return '操作失败';
     if (response.engineNotReady) return ENGINE_NOT_READY_MESSAGE;
     if (response.code === SKILL_PROPOSAL_REVISION_CHANGED_CODE) return REVISION_CHANGED_MESSAGE;
-    return response.error ?? '操作失败';
+    return translateEngineErrorMessage(response.error, response.code) || '操作失败';
   };
 
   /**
@@ -1768,7 +1883,15 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
       )}
 
       {/* 设计稿（25）：操作反馈在**顶部居中**，不在右侧。 */}
-      {toast && <Toast message={toast} type={toastType} onClose={() => setToast(null)} position="top-center" />}
+      {toast && (
+        <Toast
+          message={toast}
+          type={toastType}
+          duration={toastDuration}
+          onClose={() => setToast(null)}
+          position="top-center"
+        />
+      )}
     </>
   );
 };

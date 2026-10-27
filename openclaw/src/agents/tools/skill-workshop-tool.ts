@@ -92,6 +92,26 @@ function requireProposalContent(content: string | undefined): string {
   return content;
 }
 
+/**
+ * action=create 的技能名。模型会写成 `name` / `skill_name` / `skillName` 三种拼法，
+ * 但只有 `name` 是 create 的正式字段（`skill_name` 属于 update/prepare_patch/patch/read 系）。
+ *
+ * 2026-10-27 现场：审阅官写 `skillName` → 校验拒 → 被提示引到 `skill_name` → 仍然拒
+ * （这里报 `name required`）。两次失败被计进 `failedMutations`，收尾的 `action=complete`
+ * 因此被 `resolveSkillHistoryScanReviewOutcome` 永久拒绝，整批扫描白跑并弹英文报错。
+ * ⇒ 三种拼法都收，让「猜字段名」不再可能拖垮一整个 run。
+ */
+function readCreateSkillName(params: Record<string, unknown>): string {
+  const name =
+    readToolStringParam(params, "name") ??
+    readToolStringParam(params, "skill_name") ??
+    readToolStringParam(params, "skillName");
+  if (name === undefined) {
+    throw new ToolInputError("name required");
+  }
+  return name;
+}
+
 function bindProposalRevisionConstraint(
   params: Record<string, unknown>,
   action: string,
@@ -593,7 +613,7 @@ export function createSkillWorkshopTool(options: SkillWorkshopToolOptions): AnyA
             eventActor: skillWorkshopAgentEventActor(options.agentId),
             config: options.config,
             env: options.env,
-            name: readToolStringParam(params, "name", { required: true }),
+            name: readCreateSkillName(params),
             description: readToolStringParam(params, "description", { required: true }),
             content: requireProposalContent(proposalContent),
             supportFiles,

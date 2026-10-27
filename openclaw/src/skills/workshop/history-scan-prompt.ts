@@ -86,7 +86,14 @@ export function buildSkillHistoryScanPrompt(params: {
                   return `- ${skill.skillKey} — read in ${skill.sessionCount} sessions${alias}`;
                 }),
                 "",
-                "Propose changes only for the skills on that list. When a reviewed session used a skill that is not on it, do not create, revise, or reinforce any proposal for that skill — it has not been called often enough to earn one. Its evidence may still corroborate a proposal for an eligible skill.",
+                // 2026-10-27 现场：这句原来只禁止「为不达标技能提任何提案」，审阅官钻了
+                // 字面空子 —— 它拿一个只被读过 1 个会话的股票技能（stock-analyzer，会话数 1，
+                // 远低于门槛 3）的证据，**新建**了一个名字对不上的技能提案
+                // （nextclaw-financial-query），用户看到卡片时完全对不上自己刚用过的技能。
+                // 原句的 "for that skill" 只覆盖「改那一个技能」，建新技能不在字面范围内。
+                // ⇒ 句尾补上「证据只能佐证达标技能、绝不能拿去新建」，并明说
+                //    「只看得到不达标技能的缺口时，什么都不提才是正确结果」。
+                "Propose changes only for the skills on that list. When a reviewed session used a skill that is not on it, do not create, revise, or reinforce any proposal for that skill — it has not been called often enough to earn one. Its evidence may still corroborate a proposal for an eligible skill, but it never justifies creating a brand-new skill: never attach evidence from an ineligible skill to a create proposal under a different name. If the only gap you can see comes from an ineligible skill, propose nothing for it.",
               ]
             : [
                 "No skill has reached that threshold yet.",

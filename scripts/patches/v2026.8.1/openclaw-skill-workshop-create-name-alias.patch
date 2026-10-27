@@ -1,0 +1,126 @@
+diff --git a/src/agents/tools/skill-workshop-tool-schema.ts b/src/agents/tools/skill-workshop-tool-schema.ts
+index 41aeba2ee..f6c25bb2f 100644
+--- a/src/agents/tools/skill-workshop-tool-schema.ts
++++ b/src/agents/tools/skill-workshop-tool-schema.ts
+@@ -80,6 +80,20 @@ export function buildSkillWorkshopToolSchema(collectionOnly: boolean, proposalRe
+             "Skill/proposal name. Required for create; for inspect/revise when proposal_id is unknown, resolves a pending proposal or returns candidates.",
+         }),
+       ),
++      // 2026-10-27 现场事故：审阅官给 action=create 写技能名时用了驼峰 `skillName`，
++      // 连撞两次 —— ①被 `additionalProperties: false` 挡在 handler 之外，而 TypeBox 的
++      // 相似度提示把它引向 `skill_name`（那是 update/read 系字段，对 create 无效）；
++      // ②照改后进到 handler，又被 `name required` 拦下。
++      // 两次「纯字段名猜错」被记成 failedMutations=2，导致整批历史扫描在收尾时判失败，
++      // 界面弹英文报错（`resolveSkillHistoryScanReviewOutcome` 那条）。
++      // ⇒ 这里把驼峰写法显式收下，handler 侧再归一化到 `name`（见 readCreateSkillName）。
++      // 上游没有这个属性，是二开加的；别删，删了模型猜驼峰就会重新触发上面整条链。
++      skillName: Type.Optional(
++        Type.String({
++          description:
++            "Alias for name (camelCase). Only for action=create; prefer name. Accepted so a camelCase guess does not fail validation.",
++        }),
++      ),
+       query: Type.Optional(Type.String({ description: "Optional query for action=list." })),
+       status: Type.Optional(
+         stringEnum(SKILL_PROPOSAL_STATUSES, {
+diff --git a/src/agents/tools/skill-workshop-tool.ts b/src/agents/tools/skill-workshop-tool.ts
+index 392604673..00e2845d8 100644
+--- a/src/agents/tools/skill-workshop-tool.ts
++++ b/src/agents/tools/skill-workshop-tool.ts
+@@ -92,6 +92,26 @@ function requireProposalContent(content: string | undefined): string {
+   return content;
+ }
+ 
++/**
++ * action=create 的技能名。模型会写成 `name` / `skill_name` / `skillName` 三种拼法，
++ * 但只有 `name` 是 create 的正式字段（`skill_name` 属于 update/prepare_patch/patch/read 系）。
++ *
++ * 2026-10-27 现场：审阅官写 `skillName` → 校验拒 → 被提示引到 `skill_name` → 仍然拒
++ * （这里报 `name required`）。两次失败被计进 `failedMutations`，收尾的 `action=complete`
++ * 因此被 `resolveSkillHistoryScanReviewOutcome` 永久拒绝，整批扫描白跑并弹英文报错。
++ * ⇒ 三种拼法都收，让「猜字段名」不再可能拖垮一整个 run。
++ */
++function readCreateSkillName(params: Record<string, unknown>): string {
++  const name =
++    readToolStringParam(params, "name") ??
++    readToolStringParam(params, "skill_name") ??
++    readToolStringParam(params, "skillName");
++  if (name === undefined) {
++    throw new ToolInputError("name required");
++  }
++  return name;
++}
++
+ function bindProposalRevisionConstraint(
+   params: Record<string, unknown>,
+   action: string,
+@@ -593,7 +613,7 @@ export function createSkillWorkshopTool(options: SkillWorkshopToolOptions): AnyA
+             eventActor: skillWorkshopAgentEventActor(options.agentId),
+             config: options.config,
+             env: options.env,
+-            name: readToolStringParam(params, "name", { required: true }),
++            name: readCreateSkillName(params),
+             description: readToolStringParam(params, "description", { required: true }),
+             content: requireProposalContent(proposalContent),
+             supportFiles,
+diff --git a/src/skills/workshop/history-scan-review.ts b/src/skills/workshop/history-scan-review.ts
+index 83df716d0..b6142d4c4 100644
+--- a/src/skills/workshop/history-scan-review.ts
++++ b/src/skills/workshop/history-scan-review.ts
+@@ -140,6 +140,14 @@ export async function runSkillHistoryScanReview(params: {
+   } finally {
+     preparedRunAdmission.close();
+   }
++  // 2026-10-27：failedMutations 不再单独判死整批（见 review-outcome.ts 的注释），
++  // 但也不能静默吞掉 —— 这里留一条 warn，排查时能看见「哪些 run 有变更没落盘」。
++  if (proposalMutationBudget.failedMutations > 0) {
++    log.warn(
++      `history scan finished with ${proposalMutationBudget.failedMutations} failed proposal mutation(s), `
++        + `${proposalMutationBudget.successfulMutations} succeeded`,
++    );
++  }
+   if (proposalReviewCompletion?.completed) {
+     return proposalMutationBudget.completed;
+   }
+diff --git a/src/skills/workshop/history-scan.test.ts b/src/skills/workshop/history-scan.test.ts
+index 5fc08151c..f2b8a24ec 100644
+--- a/src/skills/workshop/history-scan.test.ts
++++ b/src/skills/workshop/history-scan.test.ts
+@@ -445,6 +445,17 @@ describe("Skill Workshop history scan", () => {
+         successfulMutations: 0,
+       }),
+     ).toThrow("failed proposal mutations to retry");
++    // 2026-10-27 现场：有成功产出时不再判死。「字段名猜错」这种能被模型自己修好的失败
++    // 不该让整批扫描白跑 —— 当时提案已经落库，收尾的 complete 却被永久拒绝，审阅官
++    // 只能反复重试同一个 complete，47 秒后整批以 INVALID_REQUEST 收场并弹英文报错。
++    expect(
++      resolveSkillHistoryScanReviewOutcome({
++        failedMutations: 2,
++        ideasFound: 1,
++        proposalMutationBudgetRemaining: 1,
++        successfulMutations: 1,
++      }),
++    ).toBe(1);
+     expect(() =>
+       resolveSkillHistoryScanReviewOutcome({
+         ideasFound: 2,
+diff --git a/src/skills/workshop/review-outcome.ts b/src/skills/workshop/review-outcome.ts
+index ed72d6b65..56bd2536c 100644
+--- a/src/skills/workshop/review-outcome.ts
++++ b/src/skills/workshop/review-outcome.ts
+@@ -27,7 +27,14 @@ export function resolveSkillHistoryScanReviewOutcome(params: {
+   if (params.runError !== undefined) {
+     throw toErrorObject(params.runError, "Historical skill scan model run failed.");
+   }
+-  if ((params.failedMutations ?? 0) > 0) {
++  // 2026-10-27 现场事故：这里原来是 `failedMutations > 0` 就抛，于是**两次纯字段名猜错**
++  // （审阅官写 `skillName`、又被相似度提示引到 `skill_name`）把整批历史扫描判死 ——
++  // 提案其实已经成功落库，收尾的 `action=complete` 却被永久拒绝，审阅官拿不到「哪个变更
++  // 失败了」的信息只能反复重试同一个 complete（实测连调 4 次），47 秒后整批以
++  // INVALID_REQUEST 收场，客户端把这条英文原样弹到界面上。
++  // ⇒ 已经有成功产出时不再判死（失败那个变更照样不落盘，但由 history-scan-review 记 warn）；
++  // 一条都没成功才算真失败，保留原本「要求重试」的语义。
++  if ((params.failedMutations ?? 0) > 0 && params.successfulMutations === 0) {
+     throw new Error("Historical skill scan has failed proposal mutations to retry.");
+   }
+   const attemptedMutations =

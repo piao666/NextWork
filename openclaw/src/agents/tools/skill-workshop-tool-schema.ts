@@ -80,6 +80,20 @@ export function buildSkillWorkshopToolSchema(collectionOnly: boolean, proposalRe
             "Skill/proposal name. Required for create; for inspect/revise when proposal_id is unknown, resolves a pending proposal or returns candidates.",
         }),
       ),
+      // 2026-10-27 现场事故：审阅官给 action=create 写技能名时用了驼峰 `skillName`，
+      // 连撞两次 —— ①被 `additionalProperties: false` 挡在 handler 之外，而 TypeBox 的
+      // 相似度提示把它引向 `skill_name`（那是 update/read 系字段，对 create 无效）；
+      // ②照改后进到 handler，又被 `name required` 拦下。
+      // 两次「纯字段名猜错」被记成 failedMutations=2，导致整批历史扫描在收尾时判失败，
+      // 界面弹英文报错（`resolveSkillHistoryScanReviewOutcome` 那条）。
+      // ⇒ 这里把驼峰写法显式收下，handler 侧再归一化到 `name`（见 readCreateSkillName）。
+      // 上游没有这个属性，是二开加的；别删，删了模型猜驼峰就会重新触发上面整条链。
+      skillName: Type.Optional(
+        Type.String({
+          description:
+            "Alias for name (camelCase). Only for action=create; prefer name. Accepted so a camelCase guess does not fail validation.",
+        }),
+      ),
       query: Type.Optional(Type.String({ description: "Optional query for action=list." })),
       status: Type.Optional(
         stringEnum(SKILL_PROPOSAL_STATUSES, {
