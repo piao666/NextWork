@@ -452,6 +452,8 @@ const getTurnEndTimestamp = (turn: ConversationTurn): number | null => {
  * （15px / 行高 24 / #868686）—— 这一行同时是本轮「过程区」的折叠开关：
  * 还在跑时写「已处理 45s」并逐秒递增、过程始终展开；跑完写「已完成 · 45s」
  * 并自动收起过程（思考过程 + 工具调用），正文与产物照常可见（2026-09-24）。
+ * 折叠箭头 2026-10-26 起常驻可见（原先要悬停才显形，用户反馈「没有折叠箭头」）；
+ * 过程区里各段思考块自身另有一层折叠，见 ThinkingBlock。
  * 本轮那颗「译成中文」也挂在这一行右端，与耗时同一行。
  * 名字统一走 getAgentDisplayName：数字员工显示员工名，主 agent 显示侧边栏
  * 同一个名字（用户在设置里改过就用改后的，未改走 i18n 的「主 Agent」）。
@@ -541,8 +543,10 @@ const AssistantTurnHeader: React.FC<{
           >
             <span className="truncate">{summaryText}</span>
             {canToggleProcess && (
+              // 2026-10-26：箭头常驻可见（原先 opacity-0 + group-hover 才显形）。
+              // 用户反馈「思考过程没有折叠箭头」—— 不悬停就看不出这行能点开。
               <ChevronRightIcon
-                className={`h-3.5 w-3.5 flex-shrink-0 opacity-0 group-hover/process-heading:opacity-100 group-focus-visible/process-heading:opacity-100 transition-[transform,opacity] duration-200 ${
+                className={`h-3.5 w-3.5 flex-shrink-0 transition-transform duration-200 ${
                   isProcessCollapsed ? '' : 'rotate-90'
                 }`}
               />
@@ -1232,7 +1236,9 @@ const AssistantTurnBlock: React.FC<{
   );
 
   // 过程区 = 逐条思考块 + 所有活动组（工具调用 / 评论）。跑完自动收起，
-  // 点顶部「已完成 · Xs」这行展开；流式中恒展开。正文、系统消息与产物不受影响。
+  // 点顶部「已完成 · Xs」这行展开；流式中过程区整体仍展开，但**每条思考块自身默认收起**
+  //（2026-10-26 用户反馈「对话过程中思考内容直接输出出来了」，收在 ThinkingBlock 那一层）。
+  // 正文、系统消息与产物不受影响。
   // 折叠入口挂在头像名字下面那行上 —— 没有那行（headerAgent 缺省）时不许折叠，
   // 否则内容会被收起来却找不到展开的地方。
   const hasThinkingContent = thinkingMessages.some((msg) => hasText(msg.content));

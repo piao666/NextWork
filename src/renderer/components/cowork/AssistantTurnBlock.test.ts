@@ -7,7 +7,9 @@ import type { CoworkMessage } from '../../types/cowork';
 import AssistantTurnBlock, { ActivityIndicator } from './AssistantTurnBlock';
 import type { ConversationTurn } from './messageDisplayUtils';
 
-test.each(['', '正在分析问题'])('keeps a single deep thinking header when streaming content exists (%j)', (content) => {
+// 2026-10-26：流式轮次里的思考块也默认收起（原先恒展开，用户反馈「对话过程中
+// 思考内容直接输出出来了」），箭头常驻可见 —— 所以这里断言正文不外露、箭头在。
+test.each(['', '正在分析问题'])('keeps a single collapsed deep thinking header when streaming content exists (%j)', (content) => {
   const turn: ConversationTurn = {
     id: 'turn-thinking',
     userMessage: null,
@@ -32,8 +34,9 @@ test.each(['', '正在分析问题'])('keeps a single deep thinking header when 
   expect(html.split(i18nService.t('coworkActivityThoughtProcess'))).toHaveLength(content ? 2 : 1);
   if (content) {
     expect(html).toContain('icon-NW_icon_duihua_shendusikao');
-    expect(html).toContain('group-hover/thinking:opacity-100');
-    expect(html).toContain(content);
+    expect(html).toContain('h-3 w-3 flex-shrink-0 transition-transform duration-200');
+    expect(html).not.toContain('group-hover/thinking');
+    expect(html).not.toContain(content);
   }
 });
 
@@ -110,9 +113,15 @@ test('keeps every thinking segment in place instead of merging them into one top
   }));
 
   // 两段思考 = 两行「深度思考」，中间夹着那一步工具调用，不再并成顶部一整块。
+  // 思考正文 2026-10-26 起默认收起，所以这里按下标比较的是**两行标题 + 那步工具调用**
+  // 的先后，顺序判据不变。
   expect(html.split(i18nService.t('coworkActivityThoughtProcess'))).toHaveLength(3);
-  expect(html.indexOf('First thought.')).toBeGreaterThan(-1);
-  expect(html.indexOf('First thought.')).toBeLessThan(html.indexOf('Second thought.'));
+  const firstRow = html.indexOf(i18nService.t('coworkActivityThoughtProcess'));
+  const toolRow = html.indexOf('run_command');
+  const secondRow = html.lastIndexOf(i18nService.t('coworkActivityThoughtProcess'));
+  expect(firstRow).toBeGreaterThan(-1);
+  expect(toolRow).toBeGreaterThan(firstRow);
+  expect(secondRow).toBeGreaterThan(toolRow);
 });
 
 test('system message file links resolve against the session working directory', () => {

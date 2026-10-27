@@ -1,9 +1,17 @@
+import { useState } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 
 import { formatAssistantDisplayText } from '../../../shared/branding/assistantDisplayText';
 import type { CoworkMessage } from '../../types/cowork';
 import ThinkingBlock from './ThinkingBlock';
+
+// 思考块 2026-10-26 起一律默认收起（对话进行中也是），这里断言的是**展开后的正文**，
+// 所以把 useState 的首值钉成展开态 —— 否则整块不渲染内容，测不到品牌替换。
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>();
+  return { ...actual, useState: vi.fn(actual.useState) };
+});
 
 /**
  * 思考过程是纯文本渲染（whitespace-pre-wrap），渲染前统一走 CoworkSessionDetail 的
@@ -18,9 +26,12 @@ const thinkingMessage = (content: string): CoworkMessage => ({
   metadata: { isThinking: true, isStreaming: true },
 });
 
-const renderThinking = (content: string): string => renderToStaticMarkup(
-  <ThinkingBlock message={thinkingMessage(content)} mapDisplayText={formatAssistantDisplayText} />,
-);
+const renderThinking = (content: string): string => {
+  vi.mocked(useState).mockReturnValueOnce([true, vi.fn()] as never);
+  return renderToStaticMarkup(
+    <ThinkingBlock message={thinkingMessage(content)} mapDisplayText={formatAssistantDisplayText} />,
+  );
+};
 
 describe('thinking block branding', () => {
   test('renders the skin-kit thinking without leaking the internal tool name', () => {

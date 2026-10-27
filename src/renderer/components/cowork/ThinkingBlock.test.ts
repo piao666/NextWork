@@ -37,7 +37,9 @@ test('hides streaming content when collapsed and shows the latest text when reop
   }
 });
 
-test.each([true, false])('keeps exactly one deep thinking header while streaming is %s', (isStreaming) => {
+// 2026-10-26 用户口径：思考过程在**对话进行中也要折叠** —— 流式与否都默认收起，
+// 只留一行「深度思考」；折叠箭头常驻可见（原先流式恒展开、箭头 hover 才显形）。
+test.each([true, false])('keeps the deep thinking row collapsed with a visible chevron while streaming is %s', (isStreaming) => {
   const html = renderToStaticMarkup(React.createElement(ThinkingBlock, {
     message: {
       id: 'thinking-1',
@@ -50,20 +52,13 @@ test.each([true, false])('keeps exactly one deep thinking header while streaming
 
   expect(html.split(i18nService.t('coworkActivityThoughtProcess'))).toHaveLength(2);
   expect(html).not.toContain(i18nService.t('reasoning'));
-  expect(html).toContain('opacity-0 group-hover/thinking:opacity-100');
-  expect(html).toContain('group-focus-visible/thinking:opacity-100');
-  if (isStreaming) {
-    expect(html).toContain('分析内容');
-    expect(html).toContain('text-[15px] leading-relaxed text-[#868686]');
-    expect(html).toContain('aria-expanded="true"');
-  } else {
-    expect(html).toContain(`${i18nService.t('coworkActivityThoughtProcess')}</span><svg`);
-    expect(html).toContain('aria-expanded="false"');
-    expect(html).toContain('opacity-0 group-hover/thinking:opacity-100');
-    expect(html).toContain('group-focus-visible/thinking:opacity-100');
-    expect(html).not.toContain('分析内容');
-    expect(html).not.toContain('rotate-90');
-  }
+  // 箭头常驻：不再有 opacity-0 / group-hover 那套「悬停才显形」。
+  expect(html).toContain('h-3 w-3 flex-shrink-0 transition-transform duration-200');
+  expect(html).not.toContain('opacity-0');
+  expect(html).toContain(`${i18nService.t('coworkActivityThoughtProcess')}</span><svg`);
+  expect(html).toContain('aria-expanded="false"');
+  expect(html).not.toContain('rotate-90');
+  expect(html).not.toContain('分析内容');
 });
 
 test.each([true, false])('places translation beside the thinking heading while streaming is %s', (isStreaming) => {

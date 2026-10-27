@@ -32,6 +32,19 @@ const expectHeadingAppearance = (html: string, groupName: string) => {
   expect(arrow).toContain(`group-focus-visible/${groupName}:opacity-100`);
 };
 
+/**
+ * 2026-10-26 起，「思考过程」这一类折叠入口（思考块那一行、过程区那行标题）的箭头
+ * 常驻可见 —— 用户反馈「思考过程没有折叠箭头」，悬停才显形等于看不出能点开。
+ * 工具行 / 活动行 / 媒体行的箭头不动，仍是悬停才显形（见上面那个 helper）。
+ */
+const expectAlwaysVisibleArrow = (html: string) => {
+  const arrows = [...html.matchAll(/<svg\b[^>]*class="[^"]*transition-transform[^"]*"[^>]*>/g)]
+    .map(match => match[0]);
+  expect(arrows).toHaveLength(1);
+  expect(arrows[0]).not.toContain('opacity-0');
+  expect(arrows[0]).not.toContain('group-hover/');
+};
+
 test.each([true, false])('styles activity group headings consistently while streaming is %s', (isStreamingTail) => {
   const html = renderToStaticMarkup(React.createElement(ActivityGroupBlock, {
     entries: [{ item: { type: 'tool_group', group: toolGroup }, index: 0 }],
@@ -68,7 +81,7 @@ test.each([true, false])('gives compact=%s tool rows their own hover target', (c
   expect(arrow).not.toContain('text-[#868686]');
 });
 
-test('styles the completed thinking title without changing its hover-only arrow', () => {
+test('styles the completed thinking title with an always-visible collapse arrow', () => {
   const html = renderToStaticMarkup(React.createElement(ThinkingBlock, {
     message: {
       id: 'thinking-1',
@@ -79,8 +92,12 @@ test('styles the completed thinking title without changing its hover-only arrow'
     },
   }));
 
-  expectHeadingAppearance(html, 'thinking');
+  expect(html).toContain('text-[15px]');
+  expect(html).toContain('text-[#868686]');
+  expect(html).toContain('hover:text-foreground');
   expect(html).toContain('font-[400]');
+  // 箭头从「悬停才显形」改成常驻，其余 heading 样式照旧。
+  expectAlwaysVisibleArrow(html);
 });
 
 test('styles media task headings and hides the details arrow until hover', () => {
@@ -143,7 +160,7 @@ test.each([true, false])('keeps file details expandable without subtitles or ste
   }
 });
 
-test('styles the overall process heading and hides its arrow until hover', () => {
+test('styles the overall process heading with an always-visible collapse arrow', () => {
   const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
     turn: {
       id: 'turn-1',
@@ -153,5 +170,8 @@ test('styles the overall process heading and hides its arrow until hover', () =>
     headerAgent: { id: 'main' },
   }));
 
-  expectHeadingAppearance(html, 'process-heading');
+  expect(html).toContain('text-[15px]');
+  expect(html).toContain('text-[#868686]');
+  expect(html).toContain('hover:text-foreground');
+  expectAlwaysVisibleArrow(html);
 });

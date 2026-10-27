@@ -1,5 +1,5 @@
 import { ChevronRightIcon } from '@heroicons/react/24/outline';
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 
 import { i18nService } from '../../services/i18n';
 import type { CoworkMessage } from '../../types/cowork';
@@ -50,6 +50,8 @@ const renderContentWithLinks = (text: string): React.ReactNode => {
  * 单段思考的折叠块：按它在本轮里的原始位置逐条渲染，跟在它对应的步骤附近
  * （2026-10-19 改回 —— 09-24 起曾把整轮思考并成顶部一个块，用户要求还回
  * 逐条穿插的形态）。外观与步骤条里那些行同构：
+ *
+ * 折叠口径（2026-10-26）：一律默认收起，对话进行中也不例外；箭头常驻可见。
  */
 const ThinkingBlock: React.FC<{
   message: CoworkMessage;
@@ -66,21 +68,16 @@ const ThinkingBlock: React.FC<{
   externalShowTranslation = false,
   action,
 }) => {
-  const isCurrentlyStreaming = Boolean(message.metadata?.isStreaming);
-  const [isExpanded, setIsExpanded] = useState(isCurrentlyStreaming);
+  // 2026-10-26 用户口径：思考过程**对话进行中也要折叠**。原先这块由 isStreaming 驱动 ——
+  // 流式期间一进来就 setIsExpanded(true)，整段思考在屏上滚着铺开，用户反馈「思考内容直接
+  // 输出出来了」。现在一律默认收起（只留一行「深度思考」），展开与否完全由用户点击决定；
+  // 不再跟随 isStreaming 自动收起，用户手动点开的那一段不会被下一帧顶回去。
+  const [isExpanded, setIsExpanded] = useState(false);
   const displayContent = mapDisplayText ? mapDisplayText(message.content) : message.content;
 
   const handleToggleExpanded = () => {
     setIsExpanded(!isExpanded);
   };
-
-  useEffect(() => {
-    if (isCurrentlyStreaming) {
-      setIsExpanded(true);
-    } else {
-      setIsExpanded(false);
-    }
-  }, [isCurrentlyStreaming]);
 
   // 翻不翻整块由回复块那颗按钮说了算，这里只负责照它给的显示。
   const isTranslated = externalTranslation !== null && externalShowTranslation;
@@ -105,8 +102,10 @@ const ThinkingBlock: React.FC<{
           <span className="min-w-0 truncate">
             {i18nService.t('coworkActivityThoughtProcess')}
           </span>
+          {/* 2026-10-26：箭头常驻可见。原先 opacity-0 + group-hover 才显形，用户反馈
+              「思考过程没有折叠箭头」—— 看不出这行能点开。 */}
           <ChevronRightIcon
-            className={`h-3 w-3 flex-shrink-0 opacity-0 group-hover/thinking:opacity-100 group-focus-visible/thinking:opacity-100 transition-[transform,opacity] duration-200 ${
+            className={`h-3 w-3 flex-shrink-0 transition-transform duration-200 ${
               isExpanded ? 'rotate-90' : ''
             }`}
           />
