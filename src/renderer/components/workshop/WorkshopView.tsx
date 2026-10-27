@@ -1337,14 +1337,6 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
                 />
               </button>
               </label>
-              {/* 【2026-10-27 需求方】进化门槛：技能的**累计调用次数要大于 2 次**（即 ≥3）
-                  才允许为它产出提案。引擎侧同一口径落在 `HISTORY_SCAN_MIN_SKILL_USE_COUNT`
-                  （审阅提示词里只列达标的技能，那句阈值的数字就是这个常量）。
-                  窄屏跟「自主进化」一起隐藏 —— 否则只剩一行孤零零的灰字。
-                  `leading-[20px]` 是需求方给的值（比 12px 字大一圈），别改成 `leading-none`。 */}
-              <span className="mt-1 text-[12px] font-normal leading-[20px] text-[#585858] max-[960px]:hidden">
-                （技能调用大于2次）
-              </span>
             </div>
             {/* switch 与「天数」之间一条 1px 竖线（#EBEBEB / 高 14）。左边距 12 由容器 gap-3 给，
                 右边距要 14，补 mr-0.5(2px)。跟着「天数」一起只在开关开着时出现。 */}
