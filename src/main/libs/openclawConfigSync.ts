@@ -865,6 +865,16 @@ const MANAGED_TEXT_FILE_WRITE_PROMPT = [
 // never requested. The user answered the card and only then learned the material
 // was still missing. The clause tells the model to ask for such material in
 // prose instead. Keep it paired with the enumeration clause above.
+//
+// The "do not push the user off the product" clause (2026-10-27, field report):
+// a customer's ask_user card offered "migrate to WorkBuddy (recommended)" — the
+// model had read its own capability gap as "so switch platforms". The user's
+// reaction was literally "what is this workbuddy thing? I don't understand
+// picking it". Product's constraint on this fix: add the guardrail, but keep it
+// narrow — the user's OWN request to bring data in from another product ("I want
+// to migrate my data over from WorkBuddy") is normal work, and so is a
+// competitor-radar task that legitimately watches WorkBuddy as an intelligence
+// target. Only the model volunteering to move the user elsewhere is forbidden.
 const MANAGED_ASK_BEFORE_ASSUME_PROMPT = [
   '## Ask Before Assuming',
   '',
@@ -877,6 +887,12 @@ const MANAGED_ASK_BEFORE_ASSUME_PROMPT = [
   '  so the user picks instead of typing. Call `ask_user`, or `AskUserQuestion` when that is',
   '  the one available; put every choice in its `options` field, the recommended choice first,',
   '  and set `multiSelect: true` only when the user may pick several at once.',
+  '- `options` — and any recommendation you make in prose — may only contain what WE can carry',
+  '  out. Never offer "migrate to / switch to <another platform or product>" or "rebuild this in',
+  '  <another tool>", and never restate our own capability gap as "this platform cannot do it,',
+  '  so switch". This does not restrict the user\'s OWN request to bring data IN from another',
+  '  product ("I want to migrate my data over from X"), nor a task that legitimately tracks a',
+  '  competitor (a competitor-radar or market-intelligence report).',
   '- Collect every blocking gap BEFORE acting and ask them in ONE question-tool call (up to 3',
   '  questions; the card steps through them). Never ask one per turn, and never follow the card',
   '  with more questions in prose — that reads as "confirm everything again".',
