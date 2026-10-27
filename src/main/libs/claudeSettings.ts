@@ -7,16 +7,16 @@ import {
   resolveServerModelSupportsImage,
 } from '../../shared/providers';
 import {
+  type LobsterAIRequestCapability,
+  parseLobsterAIRequestCapabilities,
+} from '../../shared/providers/lobsterAIRequestOptions';
+import {
   applyModelRuntimeProfileMetadata,
   ModelRuntimeProfile,
   type ModelRuntimeProfile as ModelRuntimeProfileType,
   normalizeModelIdForComparison,
   parseModelRuntimeProfile,
 } from '../../shared/providers/modelRuntimeProfiles';
-import {
-  type LobsterAIRequestCapability,
-  parseLobsterAIRequestCapabilities,
-} from '../../shared/providers/lobsterAIRequestOptions';
 import {
   type ModelThinkingConfig,
   parseModelThinkingConfig,
@@ -704,7 +704,7 @@ function tryLobsteraiServerFallback(modelId?: string): MatchedProvider | null {
   };
 }
 
-function resolveMatchedProvider(appConfig: AppConfig): { matched: MatchedProvider | null; error?: string } {
+function resolveMatchedProvider(appConfig: AppConfig, explicitSelection = false): { matched: MatchedProvider | null; error?: string } {
   const providers = appConfig.providers ?? {};
 
   const resolveFallbackModel = (): {
@@ -747,7 +747,7 @@ function resolveMatchedProvider(appConfig: AppConfig): { matched: MatchedProvide
     preferredProviderName === ProviderName.LobsteraiServer || // 明确指定了 lobsterai-server
     configuredModelId; // 有配置的模型 ID（可能是从 NewAPI 获取的）
   
-  if (shouldTryLobsteraiServer) {
+  if (shouldTryLobsteraiServer && (!explicitSelection || preferredProviderName === ProviderName.LobsteraiServer)) {
     console.log('[ClaudeSettings] Trying lobsterai-server fallback...');
     const serverFallback = tryLobsteraiServerFallback(configuredModelId);
     if (serverFallback) {
@@ -1034,7 +1034,7 @@ export function getCurrentApiConfig(target: OpenAICompatProxyTarget = 'local'): 
  * without requiring the OpenAI compatibility proxy.
  * Used by OpenClaw config sync which has its own model routing.
  */
-export function resolveRawApiConfig(): ApiConfigResolution {
+export function resolveRawApiConfig(selection?: { modelId: string; providerName: string }): ApiConfigResolution {
   const sqliteStore = getStore();
   if (!sqliteStore) {
     return { config: null, error: 'Store is not initialized.' };
@@ -1043,7 +1043,20 @@ export function resolveRawApiConfig(): ApiConfigResolution {
   if (!appConfig) {
     return { config: null, error: 'Application config not found.' };
   }
-  const { matched, error } = resolveMatchedProvider(appConfig);
+  const selectedConfig = selection ? {
+    ...appConfig,
+    model: { ...appConfig.model, defaultModel: selection.modelId, defaultModelProvider: selection.providerName },
+  } : appConfig;
+  if (selection && selection.providerName !== ProviderName.LobsteraiServer) {
+    const provider = appConfig.providers?.[selection.providerName];
+    if (!provider?.enabled || !provider.models?.some(model => model.id === selection.modelId)) {
+      return { config: null, error: 'Selected model is not available in the configured provider.' };
+    }
+  }
+  const { matched, error } = resolveMatchedProvider(selectedConfig, Boolean(selection));
+  if (selection && matched && (matched.modelId !== selection.modelId || matched.providerName !== selection.providerName)) {
+    return { config: null, error: 'Selected model is unavailable; automatic fallback is disabled.' };
+  }
   if (!matched) {
     return { config: null, error };
   }

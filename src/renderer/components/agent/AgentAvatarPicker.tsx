@@ -13,9 +13,10 @@ import AgentAvatarIcon, {
 interface AgentAvatarPickerProps {
   value: string;
   onChange: (value: string) => void;
+  size?: 'default' | 'large';
 }
 
-const AgentAvatarPicker: React.FC<AgentAvatarPickerProps> = ({ value, onChange }) => {
+const AgentAvatarPicker: React.FC<AgentAvatarPickerProps> = ({ value, onChange, size = 'default' }) => {
   const [isOpen, setIsOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -56,8 +57,8 @@ const AgentAvatarPicker: React.FC<AgentAvatarPickerProps> = ({ value, onChange }
       >
         <AgentAvatarIcon
           value={value}
-          className="h-11 w-11"
-          iconClassName="h-[22px] w-[22px]"
+          className={size === 'large' ? 'h-16 w-16' : 'h-11 w-11'}
+          iconClassName={size === 'large' ? 'h-8 w-8' : 'h-[22px] w-[22px]'}
           legacyClassName="text-2xl"
         />
       </button>

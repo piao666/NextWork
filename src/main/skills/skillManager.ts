@@ -6,6 +6,7 @@ import fs from 'fs';
 import yaml from 'js-yaml';
 import path from 'path';
 
+import { DISTILLED_SKILL_PREFIX } from '../../shared/agentDistillation/contracts';
 import { ComputerUseSkillId } from '../../shared/computerUse/constants';
 import type { TurnSkillIndexEntry } from '../../shared/skillRouting';
 import { SkillCatalog } from '../../shared/skills/constants';
@@ -2241,7 +2242,7 @@ export class SkillManager {
     // 判据与理由见 mediaSkillVisibility.ts。
     const arkApiKeyAvailable = isArkApiKeyAvailableForEngine();
     const entries = this.listSkills()
-      .filter(skill => skill.id !== SkillCatalog.Id && skill.enabled && skill.skillPath.trim())
+      .filter(skill => skill.id !== SkillCatalog.Id && !skill.id.startsWith(DISTILLED_SKILL_PREFIX) && skill.enabled && skill.skillPath.trim())
       .filter(skill => !isSkillHiddenFromModel(skill.skillKey, arkApiKeyAvailable))
       .map(skill => ({
         skillKey: skill.skillKey,
@@ -2262,7 +2263,7 @@ export class SkillManager {
     // 过一道（判据见 mediaSkillVisibility.ts）。
     const arkApiKeyAvailable = isArkApiKeyAvailableForEngine();
     const localEntries = this.listSkills()
-      .filter(skill => skill.id !== SkillCatalog.Id && skill.enabled && skill.skillPath.trim())
+      .filter(skill => skill.id !== SkillCatalog.Id && !skill.id.startsWith(DISTILLED_SKILL_PREFIX) && skill.enabled && skill.skillPath.trim())
       .filter(skill => !isSkillHiddenFromModel(skill.skillKey, arkApiKeyAvailable))
       .map(skill => ({
         skillKey: skill.skillKey,
@@ -2274,7 +2275,7 @@ export class SkillManager {
       }));
     const skillsRoot = this.getSkillsRoot();
     const openClawEntries = buildOpenClawSkillCatalogEntries(
-      entries.filter(entry => !entry.baseDir || !isPathInsideRealRoot(entry.baseDir, skillsRoot)),
+      entries.filter(entry => !entry.skillKey.startsWith(DISTILLED_SKILL_PREFIX) && (!entry.baseDir || !isPathInsideRealRoot(entry.baseDir, skillsRoot))),
     );
     this.writeSkillCatalogEntries([...localEntries, ...openClawEntries]);
   }
@@ -2866,7 +2867,7 @@ export class SkillManager {
 
   buildAutoRoutingPrompt(): string | null {
     const skills = this.listSkills();
-    const enabled = skills.filter(s => s.enabled && s.prompt);
+    const enabled = skills.filter(skill => skill.enabled && skill.prompt && !skill.id.startsWith(DISTILLED_SKILL_PREFIX));
     if (enabled.length === 0) return null;
 
     const skillEntries = enabled

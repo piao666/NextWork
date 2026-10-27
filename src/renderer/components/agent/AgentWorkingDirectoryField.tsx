@@ -9,6 +9,7 @@ interface AgentWorkingDirectoryFieldProps {
   value: string;
   onChange: (value: string) => void;
   compact?: boolean;
+  emptyLabel?: string;
 }
 
 const truncatePath = (value: string, maxLength = 72): string => {
@@ -16,7 +17,12 @@ const truncatePath = (value: string, maxLength = 72): string => {
   return getCompactFolderName(value, maxLength) || value;
 };
 
-const AgentWorkingDirectoryField: React.FC<AgentWorkingDirectoryFieldProps> = ({ value, onChange, compact = false }) => {
+const AgentWorkingDirectoryField: React.FC<AgentWorkingDirectoryFieldProps> = ({
+  value,
+  onChange,
+  compact = false,
+  emptyLabel,
+}) => {
   const [showFolderMenu, setShowFolderMenu] = useState(false);
   const buttonRef = useRef<HTMLButtonElement>(null);
 
@@ -44,7 +50,7 @@ const AgentWorkingDirectoryField: React.FC<AgentWorkingDirectoryFieldProps> = ({
           >
             <FolderIcon className="h-4 w-4 flex-shrink-0" />
             <span className={`truncate ${hasValue ? 'text-foreground' : 'text-secondary'}`}>
-              {truncatePath(value, 40)}
+              {hasValue ? truncatePath(value, 40) : emptyLabel || truncatePath(value, 40)}
             </span>
           </button>
           {hasValue && (

@@ -4,6 +4,7 @@ import { OpenClawEnginePhase } from '../../shared/openclawEngine/constants';
 import {
   __resetOpenClawConfigDeliveryStateForTests,
   deliverOpenClawConfigToGateway,
+  flushPendingOpenClawConfigDelivery,
   OpenClawConfigDeliveryMode,
   type OpenClawConfigRpcClient,
   stripPluginIndexManagedKeysFromRawConfig,
@@ -167,6 +168,123 @@ describe('deliverOpenClawConfigToGateway', () => {
     expect(result.mode).toBe(OpenClawConfigDeliveryMode.Skipped);
     expect(ensureRpcClient).not.toHaveBeenCalled();
     expect(scheduleDeferredRestart).not.toHaveBeenCalled();
+  });
+
+  test('replays the latest startup collaboration config once after gateway readiness', async () => {
+    const { client, calls } = createClient({});
+    const ensureRpcClient = vi.fn(async () => client);
+    const configPath = '/state/openclaw.json';
+    const scheduleDeferredRestart = vi.fn();
+    let raw = JSON.stringify({ agents: { entries: { meeting: { subagents: { allowAgents: ['meeting'] } } } } });
+    const input = baseInput({
+      gatewayPhase: OpenClawEnginePhase.Starting,
+      configPath,
+      readConfigFile: () => raw,
+      ensureRpcClient,
+      scheduleDeferredRestart,
+    });
+    await deliverOpenClawConfigToGateway(input);
+    await deliverOpenClawConfigToGateway({ ...input, reason: 'agent-profile-published' });
+    raw = JSON.stringify({ agents: { entries: { meeting: { subagents: { allowAgents: ['meeting', 'equipment', 'exhibition'] } } } } });
+    expect(ensureRpcClient).not.toHaveBeenCalled();
+
+    const result = await flushPendingOpenClawConfigDelivery(configPath, OpenClawEnginePhase.Running);
+
+    expect(result?.mode).toBe(OpenClawConfigDeliveryMode.Rpc);
+    expect(calls.map(call => call.method)).toEqual(['config.get', 'config.set']);
+    expect(calls[1].params).toEqual({ raw, baseHash: 'hash-1' });
+    expect(scheduleDeferredRestart).not.toHaveBeenCalled();
+    expect(await flushPendingOpenClawConfigDelivery(configPath, OpenClawEnginePhase.Running)).toBeNull();
+    expect(ensureRpcClient).toHaveBeenCalledTimes(1);
+  });
+
+  test('retains pending delivery until running without starting an unavailable gateway', async () => {
+    const { client, calls } = createClient({});
+    await deliverOpenClawConfigToGateway(baseInput({
+      gatewayPhase: OpenClawEnginePhase.Starting,
+      ensureRpcClient: async () => client,
+    }));
+
+    expect(await flushPendingOpenClawConfigDelivery(undefined, OpenClawEnginePhase.Starting)).toBeNull();
+    expect(await flushPendingOpenClawConfigDelivery(undefined, OpenClawEnginePhase.Ready)).toBeNull();
+    expect(calls).toEqual([]);
+    expect((await flushPendingOpenClawConfigDelivery(undefined, OpenClawEnginePhase.Running))?.mode)
+      .toBe(OpenClawConfigDeliveryMode.Rpc);
+  });
+
+  test('does not replay stopped-gateway writes or another state directory', async () => {
+    const ensureRpcClient = vi.fn(async () => null);
+    await deliverOpenClawConfigToGateway(baseInput({
+      gatewayPhase: OpenClawEnginePhase.Ready,
+      configPath: '/stopped/openclaw.json',
+      ensureRpcClient,
+    }));
+    await deliverOpenClawConfigToGateway(baseInput({
+      gatewayPhase: OpenClawEnginePhase.Starting,
+      configPath: '/starting/openclaw.json',
+      ensureRpcClient,
+    }));
+
+    expect(await flushPendingOpenClawConfigDelivery('/stopped/openclaw.json', OpenClawEnginePhase.Running)).toBeNull();
+    expect(await flushPendingOpenClawConfigDelivery('/other/openclaw.json', OpenClawEnginePhase.Running)).toBeNull();
+    expect(ensureRpcClient).not.toHaveBeenCalled();
+  });
+
+  test('a normal running delivery supersedes the pending startup delivery', async () => {
+    const { client, calls } = createClient({});
+    const input = baseInput({ ensureRpcClient: async () => client });
+    await deliverOpenClawConfigToGateway({ ...input, gatewayPhase: OpenClawEnginePhase.Starting });
+    await deliverOpenClawConfigToGateway(input);
+
+    expect(await flushPendingOpenClawConfigDelivery(undefined, OpenClawEnginePhase.Running)).toBeNull();
+    expect(calls.filter(call => call.method === 'config.set')).toHaveLength(1);
+  });
+
+  test('duplicate readiness callbacks do not replay concurrently', async () => {
+    const { client, calls } = createClient({});
+    await deliverOpenClawConfigToGateway(baseInput({
+      gatewayPhase: OpenClawEnginePhase.Starting,
+      ensureRpcClient: async () => client,
+    }));
+
+    const results = await Promise.all([
+      flushPendingOpenClawConfigDelivery(undefined, OpenClawEnginePhase.Running),
+      flushPendingOpenClawConfigDelivery(undefined, OpenClawEnginePhase.Running),
+    ]);
+
+    expect(results[0]?.mode).toBe(OpenClawConfigDeliveryMode.Rpc);
+    expect(results[1]).toBeNull();
+    expect(calls.filter(call => call.method === 'config.set')).toHaveLength(1);
+  });
+
+  test('a new startup write during replay remains queued for the next readiness event', async () => {
+    const { client, calls } = createClient({});
+    const input = baseInput({
+      gatewayPhase: OpenClawEnginePhase.Starting,
+      ensureRpcClient: async () => client,
+    });
+    await deliverOpenClawConfigToGateway(input);
+    const replay = flushPendingOpenClawConfigDelivery(undefined, OpenClawEnginePhase.Running);
+    await deliverOpenClawConfigToGateway(input);
+    await replay;
+
+    expect((await flushPendingOpenClawConfigDelivery(undefined, OpenClawEnginePhase.Running))?.mode)
+      .toBe(OpenClawConfigDeliveryMode.Rpc);
+    expect(calls.filter(call => call.method === 'config.set')).toHaveLength(2);
+  });
+
+  test('startup replay retains the existing deferred-restart fallback on RPC failure', async () => {
+    const scheduleDeferredRestart = vi.fn();
+    await deliverOpenClawConfigToGateway(baseInput({
+      gatewayPhase: OpenClawEnginePhase.Starting,
+      scheduleDeferredRestart,
+    }));
+
+    const result = await flushPendingOpenClawConfigDelivery(undefined, OpenClawEnginePhase.Running);
+
+    expect(result?.mode).toBe(OpenClawConfigDeliveryMode.Fallback);
+    expect(result?.restartScheduled).toBe(true);
+    expect(scheduleDeferredRestart).toHaveBeenCalledTimes(1);
   });
 
   test('unavailable gateway client falls back with a scheduled restart after retrying', async () => {

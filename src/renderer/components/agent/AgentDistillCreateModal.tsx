@@ -1,0 +1,552 @@
+import './employeeCreateAppearance.css';
+import './employeeDistillAppearance.css';
+
+import { CloudArrowUpIcon, TrashIcon, XMarkIcon } from '@heroicons/react/24/outline';
+import { PlatformRegistry } from '@shared/platform';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { useSelector } from 'react-redux';
+
+import { DISTILLATION_EXTENSIONS, DistillationLimits, DistillationStatus } from '../../../shared/agentDistillation/contracts';
+import { unwrapDistillation, useDistillationJobs } from '../../services/agentDistillation';
+import { i18nService } from '../../services/i18n';
+import { imService } from '../../services/im';
+import type { RootState } from '../../store';
+import type { Model } from '../../store/slices/modelSlice';
+import type { IMGatewayConfig, IMPlatform } from '../../types/im';
+import { getAgentDisplayName } from '../../utils/agentDisplay';
+import { toOpenClawModelRef } from '../../utils/openclawModelRef';
+import { getVisibleIMPlatforms } from '../../utils/regionFilter';
+import GeneratedFileTypeIcon from '../artifacts/GeneratedFileTypeIcon';
+import Toast from '../common/Toast';
+import AgentAvatarIcon from './AgentAvatarIcon';
+import { DistillationJobDetails } from './AgentDistillationJobs';
+import AgentSkillSelector from './AgentSkillSelector';
+import DigitalTwinModelSelector from './DigitalTwinModelSelector';
+import { EMPLOYEE_AVATAR_PATHS } from './employeeAvatars';
+import EmployeeCreateAvatarPicker from './EmployeeCreateAvatarPicker';
+import EmployeeTaskErrorIcon from './EmployeeTaskErrorIcon';
+
+const DistillTab = {
+  Basic: 'basic',
+  Settings: 'settings',
+  Skills: 'skills',
+  Collaboration: 'collaboration',
+  IM: 'im',
+} as const;
+
+type DistillTab = typeof DistillTab[keyof typeof DistillTab];
+
+const SettingsSection = {
+  Role: 'role',
+  Identity: 'identity',
+  Soul: 'soul',
+  User: 'user',
+} as const;
+
+type SettingsSection = typeof SettingsSection[keyof typeof SettingsSection];
+
+const FileUploadStatus = {
+  Uploading: 'uploading',
+  Success: 'success',
+  Error: 'error',
+} as const;
+
+type FileUploadStatus = typeof FileUploadStatus[keyof typeof FileUploadStatus];
+
+interface AgentDistillCreateModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  onCreated?: (agentId: string) => void;
+  inline?: boolean;
+}
+
+interface ExperienceFile {
+  id: string;
+  file: File;
+  note: string;
+  status: FileUploadStatus;
+  progress: number;
+  errorMessage?: string;
+}
+
+interface TooltipPosition {
+  left: number;
+  top: number;
+}
+
+const MAX_NAME_LENGTH = DistillationLimits.Name;
+const MAX_MATERIAL_NOTE_LENGTH = 100;
+const MAX_FILE_COUNT = DistillationLimits.FileCount;
+const MAX_FILE_SIZE = DistillationLimits.FileBytes;
+const ACCEPTED_FILE_EXTENSIONS = new Set(DISTILLATION_EXTENSIONS);
+
+const MULTI_INSTANCE_PLATFORMS: ReadonlySet<string> = new Set(['dingtalk', 'feishu', 'qq', 'wecom', 'nim', 'telegram', 'discord', 'popo']);
+
+const getFileExtension = (fileName: string): string => fileName.split('.').pop()?.toLowerCase() || '';
+
+const formatFileSize = (bytes: number): string => {
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+};
+
+const createSettingsValues = (): Record<SettingsSection, string> => ({
+  [SettingsSection.Role]: i18nService.t('employeeDistillRoleDefault'),
+  [SettingsSection.Identity]: i18nService.t('employeeDistillIdentityDefault'),
+  [SettingsSection.Soul]: i18nService.t('employeeDistillSoulDefault'),
+  [SettingsSection.User]: i18nService.t('employeeDistillUserDefault'),
+});
+
+const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpen, onClose, onCreated, inline }) => {
+  const uploadInputRef = useRef<HTMLInputElement>(null);
+  const requestId = useRef(crypto.randomUUID());
+  const openedJob = useRef('');
+  const [jobId, setJobId] = useState('');
+  const [starting, setStarting] = useState(false);
+  const { jobs, refresh } = useDistillationJobs();
+  const job = jobs.find(item => item.id === jobId);
+  const agents = useSelector((state: RootState) => state.agent.agents);
+  const { availableModels, selectedModel: currentModel } = useSelector((state: RootState) => state.model);
+  const [modelOverride, setModelOverride] = useState<Model | null>(null);
+  const selectedModel = modelOverride ?? currentModel;
+  const [activeTab, setActiveTab] = useState<DistillTab>(DistillTab.Basic);
+  const [activeSettingsSection, setActiveSettingsSection] = useState<SettingsSection>(SettingsSection.Role);
+  const [icon, setIcon] = useState(EMPLOYEE_AVATAR_PATHS[2]);
+  const [name, setName] = useState('');
+  const [goal, setGoal] = useState('');
+  const [taskPlan, setTaskPlan] = useState('');
+  const [materialNote, setMaterialNote] = useState('');
+  const [experienceFiles, setExperienceFiles] = useState<ExperienceFile[]>([]);
+  const [settingsValues] = useState<Record<SettingsSection, string>>(createSettingsValues);
+  const [isDragging, setIsDragging] = useState(false);
+  const [errorToast, setErrorToast] = useState<string | null>(null);
+  const [fileRequirementsTooltip, setFileRequirementsTooltip] = useState<TooltipPosition | null>(null);
+  const [skillIds, setSkillIds] = useState<string[]>([]);
+  const [collaboratorAgentIds, setCollaboratorAgentIds] = useState<string[]>([]);
+  const [imConfig, setImConfig] = useState<IMGatewayConfig | null>(null);
+  const [boundPlatforms] = useState<Set<string>>(new Set());
+
+  const resetForm = useCallback(() => {
+    requestId.current = crypto.randomUUID();
+    setJobId('');
+    setStarting(false);
+    setActiveTab(DistillTab.Basic);
+    setActiveSettingsSection(SettingsSection.Role);
+    setIcon(EMPLOYEE_AVATAR_PATHS[2]);
+    setName('');
+    setModelOverride(null);
+    setGoal('');
+    setTaskPlan('');
+    setMaterialNote('');
+    setExperienceFiles([]);
+    setIsDragging(false);
+    setErrorToast(null);
+    setFileRequirementsTooltip(null);
+    setSkillIds([]);
+    setCollaboratorAgentIds([]);
+  }, []);
+
+  useEffect(() => {
+    if (!isOpen) resetForm();
+  }, [isOpen, resetForm]);
+
+  useEffect(() => {
+    if (!isOpen || !job || job.status !== DistillationStatus.Succeeded || openedJob.current === job.id) return;
+    if (job.warnings.length || job.files.some(file => file.errorCode)) return;
+    openedJob.current = job.id;
+    onCreated?.(job.agentId);
+    onClose();
+  }, [isOpen, job, onClose, onCreated]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    void imService.loadConfig().then((config) => {
+      if (config) setImConfig(config);
+    });
+  }, [isOpen]);
+
+  if (!isOpen) return null;
+
+  const tabs: { key: DistillTab; label: string }[] = [
+    { key: DistillTab.Basic, label: i18nService.t('agentTabBasic') },
+    { key: DistillTab.Settings, label: i18nService.t('employeeSettings') },
+    { key: DistillTab.Skills, label: i18nService.t('agentTabSkills') },
+    { key: DistillTab.Collaboration, label: i18nService.t('employeeDistillCollaboration') },
+    { key: DistillTab.IM, label: i18nService.t('employeeIMBots') },
+  ];
+
+  const settingsSections: { key: SettingsSection; label: string; limit: number }[] = [
+    { key: SettingsSection.Role, label: i18nService.t('employeeDistillRole'), limit: 8000 },
+    { key: SettingsSection.Identity, label: i18nService.t('employeeDistillIdentity'), limit: 600 },
+    { key: SettingsSection.Soul, label: i18nService.t('employeeDistillSoul'), limit: 3000 },
+    { key: SettingsSection.User, label: i18nService.t('employeeDistillUser'), limit: 4000 },
+  ];
+
+  const removeExperienceFile = (id: string) => {
+    setExperienceFiles(current => current.filter(item => item.id !== id));
+  };
+
+  const addFiles = (files: File[]) => {
+    const availableSlots = Math.max(0, MAX_FILE_COUNT - experienceFiles.length);
+    if (availableSlots === 0) {
+      setErrorToast(i18nService.t('employeeDistillFileCountError'));
+      return;
+    }
+    const queuedFiles: ExperienceFile[] = [];
+    for (const file of files) {
+      if (queuedFiles.length >= availableSlots) break;
+      const id = `${file.name}-${file.size}-${file.lastModified}-${crypto.randomUUID()}`;
+      if (!ACCEPTED_FILE_EXTENSIONS.has(getFileExtension(file.name))) {
+        const errorMessage = i18nService.t('employeeDistillFileFormatError').replace('{name}', file.name);
+        setErrorToast(errorMessage);
+        continue;
+      }
+      if (file.size > MAX_FILE_SIZE) {
+        const errorMessage = i18nService.t('employeeDistillFileSizeError').replace('{name}', file.name);
+        setErrorToast(errorMessage);
+        continue;
+      }
+      queuedFiles.push({ id, file, note: '', status: FileUploadStatus.Success, progress: 100 });
+    }
+    if (files.length > availableSlots) setErrorToast(i18nService.t('employeeDistillFileCountError'));
+    if (queuedFiles.length > 0) {
+      setExperienceFiles(current => [...current, ...queuedFiles]);
+    }
+  };
+
+  const handleSubmit = async () => {
+    if (starting || jobId) return;
+    const submittedRequestId = requestId.current;
+    if (!name.trim()) {
+      setActiveTab(DistillTab.Basic);
+      setErrorToast(i18nService.t('employeeDistillNameRequired'));
+      return;
+    }
+    if (!goal.trim()) {
+      setActiveTab(DistillTab.Basic);
+      setErrorToast(i18nService.t('employeeDistillGoalRequired'));
+      return;
+    }
+    setStarting(true);
+    try {
+      const model = selectedModel ? toOpenClawModelRef(selectedModel) : '';
+      if (!model) throw new Error(i18nService.t('distillation.error.model_unavailable'));
+      const created = await unwrapDistillation(window.electron.agents.distillation.start({
+        requestId: submittedRequestId, name: name.trim(), goal: goal.trim(), taskPlan,
+        model,
+        icon, skillIds, collaboratorAgentIds,
+        files: experienceFiles.map(item => ({
+          path: window.electron.dialog.getPathForFile?.(item.file) ?? '', name: item.file.name,
+          note: [materialNote, item.note].filter(Boolean).join('\n').slice(0, DistillationLimits.Note),
+        })),
+      }));
+      if (requestId.current !== submittedRequestId) return;
+      setJobId(created.id);
+      await refresh();
+    } catch (reason) {
+      if (requestId.current === submittedRequestId) setErrorToast(reason instanceof Error ? reason.message : i18nService.t('distillation.error.model_failed'));
+    } finally { if (requestId.current === submittedRequestId) setStarting(false); }
+  };
+
+  const isSubmitDisabled = starting || Boolean(jobId) || !name.trim() || !goal.trim();
+  const currentSettings = settingsSections.find((section) => section.key === activeSettingsSection) || settingsSections[0];
+  const currentSettingsValue = settingsValues[activeSettingsSection];
+  const uploadTitle = experienceFiles.length > 0
+    ? i18nService.t('employeeDistillUploadRemaining').replace('{count}', String(MAX_FILE_COUNT - experienceFiles.length))
+    : i18nService.t('employeeDistillUploadTitle');
+
+  const showFileRequirementsTooltip = (element: HTMLElement) => {
+    const rect = element.getBoundingClientRect();
+    setFileRequirementsTooltip({
+      left: Math.max(8, Math.min(rect.left - 98, window.innerWidth - 273)),
+      top: Math.max(8, rect.top - 70),
+    });
+  };
+
+  const toggleIMBinding = () => setErrorToast(i18nService.t('distillation.imAfter'));
+
+  const toggleCollaborator = (agentId: string) => {
+    setCollaboratorAgentIds((current) => (
+      current.includes(agentId)
+        ? current.filter((id) => id !== agentId)
+        : [...current, agentId]
+    ));
+  };
+
+  const isPlatformConfigured = (platform: IMPlatform): boolean => {
+    if (!imConfig) return false;
+    const config = (imConfig as unknown as Record<string, { enabled?: boolean; instances?: Array<{ enabled: boolean }> }>)[platform];
+    if (!config) return false;
+    return Array.isArray(config.instances) ? config.instances.some((instance) => instance.enabled) : config.enabled === true;
+  };
+
+  const getEnabledInstances = (platform: string): Array<{ instanceId: string; instanceName: string }> => {
+    if (!imConfig) return [];
+    const config = (imConfig as unknown as Record<string, { instances?: Array<{ instanceId: string; instanceName: string; enabled: boolean }> }>)[platform];
+    return config?.instances?.filter((instance) => instance.enabled) || [];
+  };
+
+  const availableCollaborators = agents.filter((agent) => agent.enabled && agent.id !== 'main');
+
+  const modalContent = (
+    <div className={`${inline ? 'absolute' : 'fixed'} employee-distill-backdrop inset-0 z-[999]`} onClick={(event) => event.stopPropagation()}>
+      <section className="employee-distill-modal" data-active-tab={activeTab} role="dialog" aria-modal="true" aria-labelledby="employee-distill-title">
+        <header className="employee-distill-header">
+          <div className="employee-distill-title-row">
+            <div className="employee-distill-title-copy">
+              <h2 id="employee-distill-title">{i18nService.t('employeeDistillCreateTitle')}</h2>
+              <span aria-hidden="true" />
+              <p>{i18nService.t('employeeDistillIntroTitle')}</p>
+            </div>
+            <button type="button" className="employee-distill-close" aria-label={i18nService.t('close')} onClick={onClose}>
+              <XMarkIcon />
+            </button>
+          </div>
+          <nav className="employee-distill-tabs" aria-label={i18nService.t('employeeDistillCreateTitle')}>
+            {tabs.map((tab) => (
+              <button
+                key={tab.key}
+                type="button"
+                aria-pressed={activeTab === tab.key}
+                onClick={() => setActiveTab(tab.key)}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </nav>
+        </header>
+
+        {!jobId && !starting && <>
+        {activeTab === DistillTab.Basic && (
+          <div className="employee-distill-basic-scroll">
+            <div className="employee-distill-basic-form">
+              <div className="employee-distill-name-row">
+                <EmployeeCreateAvatarPicker currentAvatar={icon} onAvatarChange={setIcon} onError={setErrorToast} />
+                <div className="employee-distill-form-section employee-distill-name-section">
+                  <label htmlFor="employee-distill-name">{i18nService.t('employeeDistillName')}<span>*</span></label>
+                  <div className="employee-distill-input-wrap">
+                    <input id="employee-distill-name" value={name} maxLength={MAX_NAME_LENGTH} placeholder={i18nService.t('employeeDistillNamePlaceholder')} onChange={(event) => setName(event.target.value)} />
+                    <span>{name.length}/{MAX_NAME_LENGTH}</span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="employee-distill-form-section">
+                <label htmlFor="employee-distill-goal">{i18nService.t('employeeDistillGoal')}<span>*</span></label>
+                <textarea id="employee-distill-goal" maxLength={DistillationLimits.Goal} value={goal} placeholder={i18nService.t('employeeDistillGoalPlaceholder')} onChange={(event) => setGoal(event.target.value)} />
+              </div>
+
+              <div className="employee-distill-form-section">
+                <label htmlFor="employee-distill-task-plan">{i18nService.t('employeeDistillTaskPlan')}</label>
+                <textarea id="employee-distill-task-plan" maxLength={DistillationLimits.TaskPlan} value={taskPlan} placeholder={i18nService.t('employeeDistillTaskPlanPlaceholder')} onChange={(event) => setTaskPlan(event.target.value)} />
+              </div>
+
+              <div className="employee-distill-model-section">
+                <label>{i18nService.t('distillation.model')}</label>
+                <DigitalTwinModelSelector availableModels={availableModels} value={selectedModel} onChange={setModelOverride}
+                  placeholder={i18nService.t('distillation.model')} disabled={starting || Boolean(jobId)} compactMenu />
+              </div>
+              <div className="employee-distill-upload-section">
+                <div className="employee-distill-upload-heading">
+                  <label>{i18nService.t('employeeDistillExperience')}</label>
+                  <div
+                    className="employee-distill-file-requirements"
+                    tabIndex={0}
+                    onMouseEnter={(event) => showFileRequirementsTooltip(event.currentTarget)}
+                    onMouseLeave={() => setFileRequirementsTooltip(null)}
+                    onFocus={(event) => showFileRequirementsTooltip(event.currentTarget)}
+                    onBlur={() => setFileRequirementsTooltip(null)}
+                  >
+                    <EmployeeTaskErrorIcon />
+                    <span>{i18nService.t('employeeDistillFileRequirements')}</span>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  className="employee-distill-dropzone"
+                  data-dragging={isDragging}
+                  onClick={() => uploadInputRef.current?.click()}
+                  onDragEnter={(event) => { event.preventDefault(); setIsDragging(true); }}
+                  onDragOver={(event) => event.preventDefault()}
+                  onDragLeave={(event) => { event.preventDefault(); setIsDragging(false); }}
+                  onDrop={(event) => { event.preventDefault(); setIsDragging(false); addFiles(Array.from(event.dataTransfer.files)); }}
+                >
+                  <CloudArrowUpIcon />
+                  <span>{uploadTitle}</span>
+                </button>
+                <input ref={uploadInputRef} type="file" multiple hidden accept=".jpg,.jpeg,.png,.pdf,.ppt,.pptx,.doc,.docx,.xls,.xlsx,.csv,.txt,.md" onChange={(event) => { addFiles(Array.from(event.target.files || [])); event.target.value = ''; }} />
+
+                {experienceFiles.length > 0 && (
+                  <div className="employee-distill-file-list">
+                    {experienceFiles.map((item) => {
+                      const isUploading = item.status === FileUploadStatus.Uploading;
+                      const isError = item.status === FileUploadStatus.Error;
+                      return (
+                        <div key={item.id}><div className="employee-distill-file-row" data-status={item.status}>
+                          <span className="employee-distill-file-type" aria-hidden="true">
+                            <GeneratedFileTypeIcon fileName={item.file.name} className="employee-distill-file-icon" />
+                          </span>
+                          <span className="employee-distill-file-name" title={item.file.name}>{item.file.name}</span>
+                          {isUploading && (
+                            <span className="employee-distill-file-progress" aria-hidden="true">
+                              <span style={{ width: `${item.progress}%` }} />
+                            </span>
+                          )}
+                          <small title={item.errorMessage}>
+                            {isUploading
+                              ? `${item.progress}%`
+                              : isError
+                                ? i18nService.t('employeeDistillUploadFailed')
+                                : formatFileSize(item.file.size)}
+                          </small>
+                          <button
+                            type="button"
+                            aria-label={`${i18nService.t(isUploading ? 'cancel' : 'delete')} ${item.file.name}`}
+                            onClick={() => removeExperienceFile(item.id)}
+                          >
+                            {isUploading ? <XMarkIcon /> : <TrashIcon />}
+                                   </button>
+                        </div>
+                        <textarea className="w-full rounded border p-2 text-sm" aria-label={`${item.file.name}: ${i18nService.t('employeeDistillMaterialNotePlaceholder')}`} value={item.note} maxLength={DistillationLimits.Note - MAX_MATERIAL_NOTE_LENGTH - 1} placeholder={i18nService.t('employeeDistillMaterialNotePlaceholder')} onChange={event => setExperienceFiles(current => current.map(file => file.id === item.id ? { ...file, note: event.target.value } : file))} />
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <div className="employee-distill-material-note">
+                  <textarea value={materialNote} maxLength={MAX_MATERIAL_NOTE_LENGTH} placeholder={i18nService.t('employeeDistillMaterialNotePlaceholder')} onChange={(event) => setMaterialNote(event.target.value)} />
+                  <span>{materialNote.length}/{MAX_MATERIAL_NOTE_LENGTH}</span>
+                </div>
+
+
+              </div>
+            </div>
+          </div>
+        )}
+
+        {activeTab === DistillTab.Settings && (
+          <div className="employee-distill-settings-page">
+            <div className="employee-distill-settings-switch" role="tablist">
+              {settingsSections.map((section) => (
+                <button key={section.key} type="button" role="tab" aria-selected={activeSettingsSection === section.key} onClick={() => setActiveSettingsSection(section.key)}>
+                  {section.label}
+                </button>
+              ))}
+            </div>
+            <div className="employee-distill-settings-editor">
+              <textarea value={currentSettingsValue} readOnly />
+              <span>{currentSettingsValue.length}/{currentSettings.limit}</span>
+            </div>
+          </div>
+        )}
+
+        {activeTab === DistillTab.Skills && (
+          <div className="employee-distill-selection-page employee-distill-real-skills">
+            <AgentSkillSelector selectedSkillIds={skillIds} onChange={setSkillIds} />
+          </div>
+        )}
+
+        {activeTab === DistillTab.Collaboration && (
+          <div className="employee-distill-selection-page employee-distill-collaboration-page">
+            <div className="employee-distill-selection-hint">
+              <EmployeeTaskErrorIcon className="employee-task-error-icon" aria-hidden="true" />
+              <span>{i18nService.t('employeeDistillCollaborationHint')}</span>
+            </div>
+            {availableCollaborators.length === 0 ? (
+              <div className="employee-distill-empty-state">{i18nService.t('agentSubagentsEmpty')}</div>
+            ) : (
+              <div className="employee-distill-collaboration-list">
+                {availableCollaborators.map((agent) => {
+                  const selected = collaboratorAgentIds.includes(agent.id);
+                  const displayName = getAgentDisplayName(agent);
+                  return (
+                    <button
+                      key={agent.id}
+                      type="button"
+                      className="employee-distill-collaboration-card"
+                      aria-pressed={selected}
+                      onClick={() => toggleCollaborator(agent.id)}
+                    >
+                      <AgentAvatarIcon
+                        value={agent.icon}
+                        className="employee-distill-collaboration-avatar"
+                        iconClassName="h-5 w-5"
+                        fallbackText={displayName.slice(0, 1)}
+                      />
+                      <span className="employee-distill-collaboration-copy">
+                        <strong>{displayName}</strong>
+                        <small>{agent.description || agent.dialogSubTitle}</small>
+                      </span>
+                      <span className="employee-distill-checkbox" aria-hidden="true" />
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {activeTab === DistillTab.IM && (
+          <div className="employee-distill-selection-page employee-distill-im-page">
+            <p className="employee-distill-im-hint">{i18nService.t('agentIMBindHint')}</p>
+            <p>{i18nService.t('distillation.imAfter')}</p>
+            <div className="employee-distill-im-list">
+              {getVisibleIMPlatforms(i18nService.getLanguage()).flatMap((platform) => {
+                const logo = PlatformRegistry.get(platform).logo;
+                const configured = isPlatformConfigured(platform);
+                if (MULTI_INSTANCE_PLATFORMS.has(platform)) {
+                  const instances = getEnabledInstances(platform);
+                  if (instances.length > 0) return instances.map((instance) => {
+                    const bindingKey = `${platform}:${instance.instanceId}`;
+                    const bound = boundPlatforms.has(bindingKey);
+                    return (
+                      <button key={bindingKey} type="button" className="employee-distill-im-row" role="switch" aria-checked={bound} onClick={() => toggleIMBinding()}>
+                        <img src={logo} alt="" />
+                        <span><strong>{i18nService.t(platform)}</strong><small>{instance.instanceName}</small></span>
+                        <span className="employee-distill-switch" aria-checked={bound}><span /></span>
+                      </button>
+                    );
+                  });
+                }
+                const bound = boundPlatforms.has(platform);
+                return [(
+                  <button key={platform} type="button" className="employee-distill-im-row" role="switch" aria-checked={bound} aria-disabled={!configured} disabled={!configured} onClick={() => toggleIMBinding()}>
+                    <img src={logo} alt="" />
+                    <span><strong>{i18nService.t(platform)}</strong>{!configured && <small>{i18nService.t('agentIMNotConfiguredHint')}</small>}</span>
+                    {configured ? <span className="employee-distill-switch" aria-checked={bound}><span /></span> : <em>{i18nService.t('agentIMNotConfigured')}</em>}
+                  </button>
+                )];
+              })}
+            </div>
+          </div>
+        )}
+
+        </>}
+        {(starting || jobId) && <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-6">
+          <p role="status">{i18nService.t('distillation.background')}</p>
+          {job && <DistillationJobDetails job={job} refresh={refresh} onOpen={id => { onCreated?.(id); onClose(); }} />}
+        </div>}
+        <footer className="employee-distill-actions">
+          <button type="button" onClick={onClose}>{i18nService.t(jobId || starting ? 'close' : 'cancelSpaced')}</button>
+          <button type="button" data-primary="true" disabled={isSubmitDisabled} onClick={handleSubmit}>{i18nService.t('employeeDistillStart')}</button>
+        </footer>
+      </section>
+      {fileRequirementsTooltip && (
+        <div
+          className="employee-distill-requirements-tooltip"
+          role="tooltip"
+          style={{ left: fileRequirementsTooltip.left, top: fileRequirementsTooltip.top }}
+        >
+          {i18nService.t('employeeDistillFileRequirementsDetail')}
+        </div>
+      )}
+      {errorToast && <Toast message={errorToast} type="error" onClose={() => setErrorToast(null)} position="top-center" />}
+    </div>
+  );
+
+  return inline ? modalContent : createPortal(modalContent, document.body);
+};
+
+export default AgentDistillCreateModal;

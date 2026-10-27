@@ -12,6 +12,7 @@ type BuildManagedAgentEntriesInput = {
   availableProviders?: ProviderModelCatalog;
   omitCwd?: boolean;
   resolveSkillKey?: (skillId: string) => string;
+  defaultSkillKeys?: string[];
 };
 
 export type ProviderModelCatalog = Record<string, { models: Array<{ id: string }> }>;
@@ -382,6 +383,7 @@ export function buildAgentEntry(
     /** v2026.8.x schema rejects agents.*.cwd; set true to omit it. */
     omitCwd?: boolean;
     resolveSkillKey?: (skillId: string) => string;
+    defaultSkillKeys?: string[];
   },
 ): Record<string, unknown> {
   const qualified = resolveQualifiedAgentModelRef({
@@ -404,7 +406,7 @@ export function buildAgentEntry(
     .filter(skillKey => skillKey !== SkillCatalog.Id);
   const skillAllowlist = normalizedSkillIds?.length
     ? Array.from(new Set(normalizedSkillIds))
-    : undefined;
+    : options?.defaultSkillKeys;
 
   return {
     id: agent.id,
@@ -432,6 +434,7 @@ export function buildManagedAgentEntries({
   availableProviders,
   omitCwd = false,
   resolveSkillKey,
+  defaultSkillKeys,
 }: BuildManagedAgentEntriesInput): Array<Record<string, unknown>> {
   return agents
     .filter((agent) => agent.id !== 'main' && agent.enabled)
@@ -440,6 +443,7 @@ export function buildManagedAgentEntries({
       availableProviders,
       omitCwd,
       resolveSkillKey,
+      defaultSkillKeys,
     }));
 }
 

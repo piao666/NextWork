@@ -502,8 +502,8 @@
   flex: 0 0 64px;
   width: 64px;
   height: 64px;
+  border: 3px solid #FFFFFF;
   border-radius: 20px;
-  outline: 3px solid var(--create-surface);
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08);
 }
 

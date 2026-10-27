@@ -59,6 +59,7 @@ nul
 .sisyphus/
 .dev-run-logs/
 .codex/run-logs/
+/outputs/
 
 # Local package-manager caches and development logs
 .cache/

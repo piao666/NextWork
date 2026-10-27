@@ -1,0 +1,91 @@
+import { net } from 'electron';
+
+import { DistillationErrorCode, DistillationLimits } from '../../shared/agentDistillation/contracts';
+import { ApiFormat, ProviderName } from '../../shared/providers';
+import { buildAnthropicMessagesUrl, buildGeminiGenerateContentUrl, extractTextFromAnthropicResponse, extractTextFromGeminiResponse } from '../libs/coworkModelApi';
+import { getOpenClawTokenProxyPort } from '../libs/openclawTokenProxy';
+import { checkCancelled, DistillationError } from './errors';
+import type { GenerateText } from './generation';
+import { resolveDistillationModel } from './modelSelection';
+import { modelRequestTimeoutMs } from './requestPolicy';
+
+export function createDistillationModelClient(onModel: (model: string) => void): GenerateText {
+  return async ({ system, input, image, signal, expectedModel, selectedModel, extractionKey, stage, maxOutputTokens }) => {
+    checkCancelled(signal);
+    const resolution = resolveDistillationModel(selectedModel || expectedModel);
+    const config = resolution.config;
+    if (!config?.model) throw new DistillationError(DistillationErrorCode.ModelUnavailable);
+    const modelRef = `${resolution.providerMetadata?.providerName ?? config.baseURL}/${config.model}`;
+    if (expectedModel && expectedModel !== modelRef) throw new DistillationError(DistillationErrorCode.Conflict);
+    if (image && !resolution.providerMetadata?.supportsImage) throw new DistillationError(DistillationErrorCode.OcrRequired);
+    if (resolution.providerMetadata?.authType === 'oauth'
+      && resolution.providerMetadata.providerName !== ProviderName.Minimax) {
+      throw new DistillationError(DistillationErrorCode.ModelUnavailable, 'This OAuth provider requires its runtime transport');
+    }
+    const contextLimit = resolution.providerMetadata?.contextWindow ?? 32000;
+    const maxTokens = Math.min(maxOutputTokens ?? DistillationLimits.ModelOutputTokens,
+      DistillationLimits.ResolvedOutputTokens, resolution.providerMetadata?.maxTokens ?? DistillationLimits.ModelOutputTokens);
+    if (system.length + input.length + (maxOutputTokens ? maxTokens : 6000) > contextLimit) throw new DistillationError(DistillationErrorCode.TooLarge);
+    const anthropic = config.apiType === ApiFormat.Anthropic;
+    const gemini = resolution.providerMetadata?.providerName === ProviderName.Gemini;
+    const server = resolution.providerMetadata?.providerName === ProviderName.LobsteraiServer;
+    const proxyPort = getOpenClawTokenProxyPort();
+    if (server && !proxyPort) throw new DistillationError(DistillationErrorCode.ModelUnavailable);
+    const base = server ? `http://127.0.0.1:${proxyPort}/v1` : config.baseURL.replace(/\/+$/, '');
+    const endpoint = gemini ? buildGeminiGenerateContentUrl(base, config.model) : anthropic ? buildAnthropicMessagesUrl(base)
+      : /\/chat\/completions$/.test(base) ? base : `${base}${new URL(base).pathname === '/' ? '/v1' : ''}/chat/completions`;
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (!server) {
+      if (gemini) headers['x-goog-api-key'] = config.apiKey;
+      else if (anthropic) { headers['x-api-key'] = config.apiKey; headers['anthropic-version'] = '2023-06-01'; }
+      else headers.Authorization = `Bearer ${config.apiKey}`;
+    }
+    const textContent = image ? anthropic
+      ? [{ type: 'text', text: input }, { type: 'image', source: { type: 'base64', media_type: image.split(';')[0].slice(5), data: image.split(',')[1] } }]
+      : [{ type: 'text', text: input }, { type: 'image_url', image_url: { url: image } }]
+      : input;
+    const body = gemini ? {
+      systemInstruction: { parts: [{ text: system }] },
+      contents: [{ role: 'user', parts: [{ text: input }, ...(image ? [{ inlineData: { mimeType: image.split(';')[0].slice(5), data: image.split(',')[1] } }] : [])] }],
+      generationConfig: { maxOutputTokens: maxTokens },
+    } : {
+      model: config.model, stream: false,
+      max_tokens: maxTokens,
+      ...(anthropic ? { system, messages: [{ role: 'user', content: textContent }] }
+        : { messages: [{ role: 'system', content: system }, { role: 'user', content: textContent }] }),
+    };
+    onModel(modelRef);
+    const timeoutMs = modelRequestTimeoutMs(extractionKey, stage);
+    const timeout = AbortSignal.timeout(timeoutMs);
+    try {
+      const response = await net.fetch(endpoint, {
+        method: 'POST', headers, body: JSON.stringify(body), signal: AbortSignal.any([signal, timeout]),
+      });
+      if (!response.ok || !response.body) throw new DistillationError(DistillationErrorCode.ModelFailed, `HTTP ${response.status}`);
+      const reader = response.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let bytes = 0;
+      try {
+        for (;;) {
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          bytes += chunk.value.byteLength;
+          if (bytes > DistillationLimits.ModelResponseBytes) throw new DistillationError(DistillationErrorCode.TooLarge);
+          chunks.push(chunk.value);
+        }
+      } finally { await reader.cancel(); }
+      const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      if (gemini) return extractTextFromGeminiResponse(payload);
+      if (anthropic) return extractTextFromAnthropicResponse(payload);
+      const content = payload.choices?.[0]?.message?.content;
+      if (typeof content === 'string') return content;
+      if (Array.isArray(content)) return content.map(part => typeof part.text === 'string' ? part.text : '').join('\n');
+      throw new DistillationError(DistillationErrorCode.InvalidOutput);
+    } catch (error) {
+      checkCancelled(signal);
+      if (timeout.aborted) throw new DistillationError(DistillationErrorCode.Timeout, `Model request exceeded ${timeoutMs / 1000}s (${extractionKey ?? stage ?? 'generation'})`);
+      if (error instanceof DistillationError) throw error;
+      throw new DistillationError(DistillationErrorCode.ModelFailed);
+    }
+  };
+}

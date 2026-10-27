@@ -1,4 +1,6 @@
 export const AgentDetailTab = {
+  Basic: 'basic',
+  Settings: 'settings',
   Prompt: 'prompt',
   Identity: 'identity',
   User: 'user',

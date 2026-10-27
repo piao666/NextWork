@@ -6,6 +6,7 @@ import path from 'path';
 import { isDeepStrictEqual } from 'util';
 
 import { AgentId, DefaultAgentProfile } from '../../shared/agent';
+import { DISTILLED_SKILL_PREFIX } from '../../shared/agentDistillation/contracts';
 import { NEXTWORK_IDENTITY_POLICY_PROMPT } from '../../shared/branding/identityPrompt';
 import { ProtectedBrandPhrase } from '../../shared/branding/protectedBrandPhrases';
 import {
@@ -5172,8 +5173,12 @@ export class OpenClawConfigSync {
     agentsOverride?: Agent[],
   ): { entries: Record<string, Record<string, unknown>> } {
     const agents = agentsOverride ?? this.getAgents?.() ?? [];
+    const availableSkills = this.getSkillsList?.() ?? [];
+    const defaultSkillKeys = availableSkills.some(skill => skill.id.startsWith(DISTILLED_SKILL_PREFIX))
+      ? availableSkills.filter(skill => skill.enabled && !skill.id.startsWith(DISTILLED_SKILL_PREFIX)).map(skill => skill.skillKey)
+      : undefined;
     const skillKeyById = new Map(
-      (this.getSkillsList?.() ?? []).map(skill => [
+      availableSkills.map(skill => [
         skill.id,
         skill.skillKey,
       ]),
@@ -5191,9 +5196,11 @@ export class OpenClawConfigSync {
             omitCwd,
             workspace,
             resolveSkillKey,
+            defaultSkillKeys,
           })
         : {
             id: AgentId.Main,
+            ...(defaultSkillKeys ? { skills: defaultSkillKeys } : {}),
             ...(workspace ? { workspace } : {}),
             identity: {
               name: DefaultAgentProfile.Name,
@@ -5209,6 +5216,7 @@ export class OpenClawConfigSync {
         availableProviders,
         omitCwd,
         resolveSkillKey,
+        defaultSkillKeys,
       }),
     ];
 
