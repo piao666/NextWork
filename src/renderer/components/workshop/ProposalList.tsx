@@ -52,7 +52,8 @@ interface ProposalListProps {
   detailError: string | null;
   /** 有请求在飞时禁用动作按钮，避免乐观锁连撞 */
   busy: boolean;
-  /** 引擎未 running：详情按钮组整组换「引擎启动中」加载行（透传给 ProposalDetail） */
+  /** 引擎未 running：详情按钮组整组换「扫描中…」加载行（透传给 ProposalDetail）。
+      【2026-10-26 文案】界面说「扫描中…」不说「引擎启动中…」（用户：「用户不知道啥叫引擎」）。 */
   engineStarting?: boolean;
   /** 首次列表还在拉（引擎冷启动可达 20~40s）。左栏空态不说「没有符合条件的提案」——
       那是拉完之后的结论，加载中说它就是误导。 */

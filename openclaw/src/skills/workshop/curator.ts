@@ -92,6 +92,46 @@ export function readSkillUsageByFile(
   );
 }
 
+export type SkillUsageByKey = { skillDirectories: string[]; useCount: number };
+
+/**
+ * 累计调用次数，按规范化后的 `skill_key` 聚合（2026-10-26 需求方定案）。
+ *
+ * `skill_usage` 是按 `skill_file` 整条路径聚合的，所以同一个技能会横跨多行 ——
+ * 开发态与生产态的 skills 根、workspace 副本、vendor runtime 副本各占一行
+ * （实测 `pdf` 就有 3 行：1 + 10 + 11）。工坊的频率门槛说的是**技能**不是文件，
+ * 所以这里求和。
+ *
+ * **故意带上目录名**：历史转写里只出现 `read …/SKILLs/<目录>/SKILL.md`，
+ * 而 frontmatter 里的 key 并不总等于目录名（`remotion-best-practices` 住在 `remotion/`），
+ * 审阅官要靠这个对齐「这段话用的是哪个技能」。
+ */
+export function readSkillUsageByKey(
+  options: OpenClawStateDatabaseOptions = {},
+): Map<string, SkillUsageByKey> {
+  const { database, kysely } = curatorDb(options);
+  const rows = executeSqliteQuerySync(
+    database.db,
+    kysely.selectFrom("skill_usage").select(["skill_file", "skill_key", "use_count"]),
+  ).rows;
+  const usageByKey = new Map<string, SkillUsageByKey>();
+  for (const row of rows) {
+    // 纯中文等无法规范化的 key 会得到空串，退回原值，别把它们并成一条。
+    const skillKey = normalizeSkillIndexName(row.skill_key) || row.skill_key.trim();
+    if (!skillKey) {
+      continue;
+    }
+    const directory = path.basename(path.dirname(row.skill_file));
+    const entry = usageByKey.get(skillKey) ?? { skillDirectories: [], useCount: 0 };
+    entry.useCount += row.use_count;
+    if (directory && !entry.skillDirectories.includes(directory)) {
+      entry.skillDirectories.push(directory);
+    }
+    usageByKey.set(skillKey, entry);
+  }
+  return usageByKey;
+}
+
 export function getSkillCuratorStatus(
   options: OpenClawStateDatabaseOptions = {},
 ): SkillCuratorStatus {

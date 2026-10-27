@@ -36,8 +36,11 @@ interface ProposalBoardProps {
   onIndexChange: (index: number) => void;
   detail: SkillProposalInspectResult | null;
   busy: boolean;
-  /** 引擎未 running：按钮组整组换成「引擎启动中」加载行（写操作都要引擎）。
-      running 后自动换回按钮组——按钮回来了本身就是「可以操作了」的提示，不另弹。 */
+  /** 引擎未 running：按钮组整组换成「扫描中…」加载行（写操作都要引擎）。
+      running 后自动换回按钮组——按钮回来了本身就是「可以操作了」的提示，不另弹。
+      【2026-10-26 文案】界面说「扫描中…」不说「引擎启动中…」——用户不知道啥叫引擎
+      （他原话：「这块引擎启动中改成扫描中，合理。用户不知道啥叫引擎」）。
+      技术侧仍是「等引擎 running」这件事，**只有写法变了，触发条件没变**。 */
   engineStarting?: boolean;
   /** 当前提案的 inspect 在飞：按钮点亮靠 revisionHash（只在 inspect 结果里），
       引擎侧 workshop lease 冷态串行时这能跑好几秒（2026-10-25 真机 8.4s），
@@ -644,12 +647,15 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
 
             <div className="flex flex-wrap items-center justify-end gap-3">
               {engineStarting ? (
-                /* 引擎启动中：按钮组整组让位给这一行（2026-10-25 用户方案）。
+                /* 引擎未 running：按钮组整组让位给这一行（2026-10-25 用户方案）。
                    loading 态对齐模块里通用的转圈口径（13px 文字 + 3.5 转圈），
-                   右对齐占位——按钮组回来时位置不跳。 */
+                   右对齐占位——按钮组回来时位置不跳。
+                   【2026-10-26 文案】对用户说「扫描中…」，不说「引擎启动中…」——
+                   用户不知道啥叫引擎（他原话：「这块引擎启动中改成扫描中，合理。
+                   用户不知道啥叫引擎」）。技术原因留在注释里，别写上界面。 */
                 <span className="flex items-center gap-2 text-[13px] text-muted">
                   <span className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent" />
-                  引擎启动中…
+                  扫描中…
                 </span>
               ) : detailLoading && !detail?.revisionHash ? (
                 /* inspect 在飞（引擎侧 workshop lease 冷态串行，真机能到 8s+）：

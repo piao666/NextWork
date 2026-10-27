@@ -1,3 +1,4 @@
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { readTranscriptStatsSync } from "../../config/sessions/session-accessor.js";
 import { readSessionMessagesAsync } from "../../gateway/session-transcript-readers.js";
 import type { SkillHistoryScanCandidate } from "./history-scan-candidates.js";
@@ -17,6 +18,50 @@ const HISTORY_SCAN_MAX_SESSIONS = 20;
 export const HISTORY_SCAN_MAX_SESSION_CHARS = 16_000;
 export const HISTORY_SCAN_SESSION_OVERHEAD_CHARS = 256;
 const HISTORY_SCAN_MIN_MODEL_ITERATIONS = 6;
+
+/** Tool-call block types that carry a skill instruction read across transcript shapes. */
+const SKILL_READ_TOOL_BLOCK_TYPES = ["toolCall", "tool_use", "function_call"] as const;
+
+/**
+ * Whether a session invoked a skill.
+ *
+ * Mirrors the runtime judgement in `findSkillUsageMatch`
+ * (agents/agent-tools.before-tool-call.diagnostics.ts): a `read` tool call whose
+ * argument is a skill's `SKILL.md`. Historical transcripts carry the same
+ * structured tool-call blocks, so the scan can rebuild this without a hook ctx.
+ *
+ * A session that used a skill must always be reviewed, however short it was:
+ * "invite the skill, get a proposal" is the whole point of the workshop, and
+ * `HISTORY_SCAN_MIN_MODEL_ITERATIONS` alone excludes every one-shot request.
+ */
+export function sessionUsedSkill(messages: readonly unknown[]): boolean {
+  for (const message of messages) {
+    if (!isRecord(message) || !Array.isArray(message.content)) {
+      continue;
+    }
+    for (const block of message.content) {
+      if (!isRecord(block)) {
+        continue;
+      }
+      if (!SKILL_READ_TOOL_BLOCK_TYPES.includes(block.type as (typeof SKILL_READ_TOOL_BLOCK_TYPES)[number])) {
+        continue;
+      }
+      if (block.name !== "read") {
+        continue;
+      }
+      const args = block.arguments ?? block.input ?? block.args;
+      if (!isRecord(args)) {
+        continue;
+      }
+      for (const value of Object.values(args)) {
+        if (typeof value === "string" && /(?:^|[\\/])SKILL\.md$/i.test(value.trim())) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
 
 export async function readHistoryScanSession(params: {
   agentId: string;
@@ -47,7 +92,17 @@ export async function readHistoryScanSession(params: {
     reason: "Skill Workshop legacy hook provenance check",
   });
   const review = prepareSkillHistoryScanReviewMessages(allMessages, params.heartbeatPrompt);
-  if (!review || review.modelIterations < HISTORY_SCAN_MIN_MODEL_ITERATIONS) {
+  if (!review) {
+    return undefined;
+  }
+  // Either a skill was actually invoked (any length is enough), or the session
+  // is long enough to be worth a speculative read. Judged over the full
+  // transcript, not the bounded review window, so an early skill read cannot
+  // age out of the admission check.
+  if (
+    review.modelIterations < HISTORY_SCAN_MIN_MODEL_ITERATIONS &&
+    !sessionUsedSkill(allMessages)
+  ) {
     return undefined;
   }
   const transcript = formatSkillHistoryScanTranscript(review.messages, params.maxTranscriptChars);

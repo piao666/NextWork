@@ -85,6 +85,7 @@ const RETAINED_PATCHES = [
   'openclaw-skill-history-scan-cron.patch',
   'openclaw-skill-history-scan-prompt-encourage-proposals.patch',
   'openclaw-skill-history-scan-skill-usage-admission.patch',
+  'openclaw-skill-history-scan-usage-gate.patch',
   'openclaw-skill-loader-log-dedupe.patch',
   'openclaw-skip-derive-prompt-segments-deadloop.patch',
   'openclaw-skip-disabled-web-search-discovery.patch',

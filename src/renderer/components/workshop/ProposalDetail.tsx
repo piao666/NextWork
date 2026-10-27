@@ -35,7 +35,8 @@ interface ProposalDetailProps {
   detailError: string | null;
   /** 有请求在飞时禁用动作按钮，避免乐观锁连撞 */
   busy: boolean;
-  /** 引擎未 running：按钮组整组换「引擎启动中」加载行（写操作都要引擎） */
+  /** 引擎未 running：按钮组整组换「扫描中…」加载行（写操作都要引擎）。
+      【2026-10-26 文案】界面说「扫描中…」不说「引擎启动中…」（用户：「用户不知道啥叫引擎」）。 */
   engineStarting?: boolean;
   onApply: (entry: SkillProposalManifestEntry) => void;
   onAdjust: (entry: SkillProposalManifestEntry) => void;
@@ -241,11 +242,13 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
           把剩余高度全吃掉 ⇒ 这一行自然停在底部（**别给根容器换回居中/两端对齐**）。 */}
       <div className="mt-4 flex shrink-0 items-center justify-end gap-3">
         {engineStarting ? (
-          /* 引擎启动中：按钮组整组让位给这一行（2026-10-25 用户方案）。running 后
-             自动换回按钮组——按钮回来了本身就是「可以操作了」，不另弹提示。 */
+          /* 引擎未 running：按钮组整组让位给这一行（2026-10-25 用户方案）。running 后
+             自动换回按钮组——按钮回来了本身就是「可以操作了」，不另弹提示。
+             【2026-10-26 文案】对用户说「扫描中…」，不说「引擎启动中…」——用户不知道
+             啥叫引擎（他原话：「这块引擎启动中改成扫描中，合理。用户不知道啥叫引擎」）。 */
           <span className="flex items-center gap-2 text-[13px] text-muted">
             <span className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent" />
-            引擎启动中…
+            扫描中…
           </span>
         ) : detailLoading && !detail?.revisionHash ? (
           /* inspect 在飞：按钮点亮靠 revisionHash，引擎侧 lease 冷态串行时能等 8s+，

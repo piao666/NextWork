@@ -1,0 +1,106 @@
+diff --git a/src/skills/workshop/curator.ts b/src/skills/workshop/curator.ts
+index 2cdbb6589..0bb14ef46 100644
+--- a/src/skills/workshop/curator.ts
++++ b/src/skills/workshop/curator.ts
+@@ -92,6 +92,46 @@ export function readSkillUsageByFile(
+   );
+ }
+ 
++export type SkillUsageByKey = { skillDirectories: string[]; useCount: number };
++
++/**
++ * 累计调用次数，按规范化后的 `skill_key` 聚合（2026-10-26 需求方定案）。
++ *
++ * `skill_usage` 是按 `skill_file` 整条路径聚合的，所以同一个技能会横跨多行 ——
++ * 开发态与生产态的 skills 根、workspace 副本、vendor runtime 副本各占一行
++ * （实测 `pdf` 就有 3 行：1 + 10 + 11）。工坊的频率门槛说的是**技能**不是文件，
++ * 所以这里求和。
++ *
++ * **故意带上目录名**：历史转写里只出现 `read …/SKILLs/<目录>/SKILL.md`，
++ * 而 frontmatter 里的 key 并不总等于目录名（`remotion-best-practices` 住在 `remotion/`），
++ * 审阅官要靠这个对齐「这段话用的是哪个技能」。
++ */
++export function readSkillUsageByKey(
++  options: OpenClawStateDatabaseOptions = {},
++): Map<string, SkillUsageByKey> {
++  const { database, kysely } = curatorDb(options);
++  const rows = executeSqliteQuerySync(
++    database.db,
++    kysely.selectFrom("skill_usage").select(["skill_file", "skill_key", "use_count"]),
++  ).rows;
++  const usageByKey = new Map<string, SkillUsageByKey>();
++  for (const row of rows) {
++    // 纯中文等无法规范化的 key 会得到空串，退回原值，别把它们并成一条。
++    const skillKey = normalizeSkillIndexName(row.skill_key) || row.skill_key.trim();
++    if (!skillKey) {
++      continue;
++    }
++    const directory = path.basename(path.dirname(row.skill_file));
++    const entry = usageByKey.get(skillKey) ?? { skillDirectories: [], useCount: 0 };
++    entry.useCount += row.use_count;
++    if (directory && !entry.skillDirectories.includes(directory)) {
++      entry.skillDirectories.push(directory);
++    }
++    usageByKey.set(skillKey, entry);
++  }
++  return usageByKey;
++}
++
+ export function getSkillCuratorStatus(
+   options: OpenClawStateDatabaseOptions = {},
+ ): SkillCuratorStatus {
+diff --git a/src/skills/workshop/history-scan-review.ts b/src/skills/workshop/history-scan-review.ts
+index b31c26c3b..83df716d0 100644
+--- a/src/skills/workshop/history-scan-review.ts
++++ b/src/skills/workshop/history-scan-review.ts
+@@ -4,9 +4,12 @@ import { resolveDefaultModelForAgent } from "../../agents/model-selection-config
+ import { SessionManager } from "../../agents/sessions/index.js";
+ import type { OpenClawConfig } from "../../config/types.openclaw.js";
+ import { CommandLane } from "../../process/lanes.js";
++import { createSubsystemLogger } from "../../logging/subsystem.js";
++import { readSkillUsageByKey } from "./curator.js";
+ import {
+   buildSkillHistoryScanPrompt,
+   type SkillHistoryScanPromptSession,
++  type SkillHistoryScanSkillUsage,
+ } from "./history-scan-prompt.js";
+ import {
+   HISTORY_SCAN_MAX_PROPOSAL_MUTATIONS,
+@@ -17,6 +20,29 @@ import type { SkillWorkshopProposalReviewProgress } from "./types.js";
+ 
+ export const HISTORY_SCAN_SESSION_SEGMENT = "skill-workshop-history-scan";
+ const HISTORY_SCAN_TIMEOUT_MS = 10 * 60_000;
++const log = createSubsystemLogger("skills/workshop");
++
++/**
++ * 审阅官的「调用次数 ≥3 才进化」清单。
++ *
++ * **必须带上 `params.env`**：测试与多实例都靠 `OPENCLAW_STATE_DIR` 指向各自的 state 库，
++ * 用默认 env 会去读真实的 `%APPDATA%` 库（打破隔离）。
++ *
++ * 读不到就**退化成不限**（返回 undefined ⇒ prompt 里不出现门槛段）：本地 state 库
++ * 偶发读失败不该把整个进化链路打成零产出，留一条 warning 可查即可。
++ */
++function readHistoryScanSkillUsage(
++  env: NodeJS.ProcessEnv | undefined,
++): ReadonlyMap<string, SkillHistoryScanSkillUsage> | undefined {
++  try {
++    return readSkillUsageByKey(env ? { env } : {});
++  } catch (error) {
++    log.warn(
++      `history scan skill usage unavailable, skipping the call threshold: ${error instanceof Error ? error.message : String(error)}`,
++    );
++    return undefined;
++  }
++}
+ 
+ export async function runSkillHistoryScanReview(params: {
+   agentId: string;
+@@ -85,6 +111,7 @@ export async function runSkillHistoryScanReview(params: {
+       prompt: buildSkillHistoryScanPrompt({
+         sessions: params.sessions,
+         requireCompletion: proposalReviewCompletion !== undefined,
++        skillUsage: readHistoryScanSkillUsage(params.env),
+       }),
+       provider: modelRef.provider,
+       model: modelRef.model,

@@ -47,24 +47,32 @@
  *   【2026-10-26 已接真】它写 `CoworkConfig.skillWorkshopScanIntervalDays`，一路下发到引擎的
  *   `skills.workshop.autonomous.historyScanIntervalDays` —— **这才是「扫不扫」的唯一开关**
  *   （0 = 不扫，连 cron job 都不排）。此前它只是个不落盘的视觉件（可选值见 EVOLUTION_PERIODS）。
- * - ✅ **开关打开 = 立刻扫一次，之后按周期**（2026-10-26 用户定案，原话「大白话就是说首次
- *   开启立马加载，后面是按照这块的开启时间来」）。拨开开关做两件事：
- *     ① 补一枪「首次立即加载」（runInitialScanWhenReady）：**拨开那一刻立刻发**，不等引擎
- *        重启（配置同步到真正重启之间隔着几秒，此刻旧引擎还在跑，赶得上）。它绑的是
- *        「拨开关」这个**动作**，不是「开关处于开着」这个状态 —— 换包/重启后客户端读到的
- *        本来就是「开着」，不产生边沿事件，这一枪不打。
- *     ② 把周期下发给引擎 → 引擎**排一个定时任务**，之后按这个周期自己扫。
- *   ⚠️ ① 是 2026-10-26 补上的闭环。此前的形态就是用户反馈的「开了也永远扫不到」
+ * - ✅ **开关「开着」= 一直在扫**（2026-10-26 用户定案，当天两次纠正后的最终口径）。
+ *   用户原话：「**只要自进化的 switch 开启，里面就调用扫描**」「**我们默认的第一天周期就是当前
+ *   状态一直扫描，只要他不关闭**」「**一天给我改成实时的**」「如果引擎启动中发现已经开启，
+ *   但是这块扫描默认一天，你告诉我说拿不到数据？**这肯定不合理啊**？」
+ *   ⇒ 触发条件**不再绑「拨开关」这个动作**，改绑「开关处于开着」这个状态，一共三条路：
+ *     ① 拨开那一刻（`commitAutonomous` 成功返回后补一枪，都走 `'newer'`）。
+ *     ② 带着开关启动 / 重新进工坊页（`settings.autonomousEnabled === true` 即补，`'newer'`）。
+ *     ③ 周期选「1 天」时的**实时循环**（每 5 分钟一枪，静默）—— 「1天」这一档就是「实时」。
+ *   ⚠️ **方向固定 `'newer'`**：用户要的是「点开启就扫到**我刚才那段对话**里的技能」。
+ *   引擎默认的三态在 `hasMore=true` 时给 `'older'`，而 older **只取比 oldestCursor 更旧**的
+ *   会话，刚聊的在 `newestCursor` 之后 ⇒ 够不着，这正是「开着也扫不到 docx」的根因。
+ *   ⚠️ 这套闭环是 2026-10-26 补的。此前的形态就是用户反馈的「开了也永远扫不到」
  *   （铁证：`cron_run_receipts` 里 `skill-history-scan` **0 条回执**、
  *   `plugin_state_entries` 里 `namespace='history-scan'` **一行都没有** ⇒ hasScanned 恒 false）：
- *   定时任务首次触发时刻是 `hash(seed:agentId) % 周期`（0~一个周期内的随机点，1 天周期最坏
- *   等 24h，真机实测锚点落在凌晨 2:15，当天排的任务当天不跑），而补枪那一版还要求先等引擎
- *   回到 running —— 两条路一起断。
- *   ⇒ 顶栏那个显式的「立即扫描」按钮是**用户随时可用的即时入口**：首次开启会自动发一次，
- *   但换包/换机器后客户端读到的本来就是「开着」，那时只能手动点，不能删。
- *   历史：2026-10-22 按设计稿（23 顶栏没有它）删过一次，原地留了句「去掉入口后它就不会自己
- *   走了」—— 10-26 应验，当天恢复，见 handleScan 的注释。
- *   引擎侧 historyScan **不受 mode 门控**（history-scan.ts 里没有 mode 引用），随时可调。
+ *   引擎周期任务首次触发时刻是 `hash(seed:agentId) % 周期`（0~一个周期内的随机点，实测锚点落在
+ *   凌晨 2:15，当天排的任务当天不跑）⇒ **锚点跟「开启时刻」无关**，而用户要的正是「按开启时刻起算」。
+ *   那一半属引擎侧改动（按约定引擎侧只写文档不改代码），客户端先在 ③ 里补上可感知的部分。
+ * - ⛔ **顶栏没有「立即扫描」按钮**（2026-10-26 用户明确要求删掉：「这块我没让你加这个功能，
+ *   删了。只要自进化的 switch 开启，里面就调用扫描」）。同一天稍早我曾按「旧注释说删掉按钮后
+ *   它就不会自己走了」恢复过它，**被否**：不该在界面上再开一个手动入口（原话接续：
+ *   「这块状态变成，扫描中，原来的逻辑，不要添加多余的按钮」）。
+ *   10-22 那次按设计稿 23 删按钮是对的，不要第三次加回来。
+ *   **进行中的状态由顶栏那个「扫描中 / 尚未扫描」角标承载** —— 拨开开关那一刻就变「扫描中」
+ *   （`scanning` 标记），不等引擎把结果报回来。
+ *   引擎侧 historyScan **不受 mode 门控**（history-scan.ts 里没有 mode 引用），随时可调 ——
+ *   但「能不能调」不等于「界面上该有这个按钮」。
  */
 import {
   CheckIcon,
@@ -285,18 +293,18 @@ const EVOLUTION_PERIODS = [
 ] as const;
 
 /**
- * ⚠️ 临时开关（2026-10-26）：把引擎拉回来的提案全部丢弃、强制走空态，方便单看空态那块。
- * **现在置 false** —— 用户要验有数据时「卡片那圈紫改用外阴影」的效果（见 `index.css`
- * 的 `.workshop-board-card`），置空就看不到卡片了。要看空态再置 true。
- * 调试彻底收尾时**整段删掉，别留进提交**。
+ * 「开关开着就有扫描」那两道闸的间隔（2026-10-26）。两个都跟「引擎硬重启 ≈48.6 秒」同量级 ——
+ * 重启期间发出去的扫描会被掐死，所以窗口不能短于它。
+ * · `INITIAL_SCAN_MIN_GAP_MS`：组件挂载 / 开关变 ON 时，距上次扫描不足这个间隔就不补。
+ * · `REALTIME_RESCAN_INTERVAL_MS`：周期选「1 天」时，在工坊页挂载期间按这个间隔持续扫。
+ * **必须声明在组件外**：声明在组件体内会被 `react-hooks/exhaustive-deps` 当成缺失依赖报警。
  */
-const FORCE_EMPTY_PROPOSALS = false;
-const EMPTY_PROPOSALS: SkillProposalManifestEntry[] = [];
+const INITIAL_SCAN_MIN_GAP_MS = 5 * 60_000;
+const REALTIME_RESCAN_INTERVAL_MS = 5 * 60_000;
 
 const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) => {
-  // 引擎拉回来的原始列表。⚠️ 临时：下面 proposals 被 FORCE_EMPTY_PROPOSALS 挡成空数组。
-  const [proposalsRaw, setProposals] = useState<SkillProposalManifestEntry[]>([]);
-  const proposals = FORCE_EMPTY_PROPOSALS ? EMPTY_PROPOSALS : proposalsRaw;
+  // 引擎拉回来的提案列表。
+  const [proposals, setProposals] = useState<SkillProposalManifestEntry[]>([]);
   const [listLoading, setListLoading] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
 
@@ -319,8 +327,8 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
   // 进化周期下拉的值**不另立 state**：界面显示的永远是真值（settings 还没回来时用默认档兜住）。
   const evolutionPeriodDays = settings?.scanIntervalDays ?? SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS[0];
   const [periodMenuOpen, setPeriodMenuOpen] = useState(false);
-  // 顶栏「立即扫描」的在途标记。扫描是一次**长耗时阻塞调用**（引擎内部跑一整个模型 run，
-  // IPC 超时给到 30 分钟），期间按钮要禁用并显示「扫描中…」，否则用户会连点。
+  // 「拨开自主进化后那一枪在飞」的标记。**只用来驱动顶栏那个角标**（进行中显示「扫描中」），
+  // 2026-10-26 用户口径：状态就落在这块角标上，**不加按钮**（见文件头 ⛔ 那条）。
   const [scanning, setScanning] = useState(false);
 
   const pendingCount = countPending(proposals);
@@ -474,9 +482,12 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
   // dict 全 miss 后 /api/translate 零请求）。登录态翻真后重跑，名单滤过不重复发。
   const loginReady = useSelector((s: { login?: { isLoggedIn?: boolean } }) => Boolean(s.login?.isLoggedIn));
 
-  // 引擎非 running（starting/ready/installing…）时，操作按钮组整组换成「引擎启动中」
+  // 引擎非 running（starting/ready/installing…）时，操作按钮组整组换成「扫描中…」
   // 加载行（2026-10-25 用户：「等启动好了再显示原来的按钮组」）——写操作（采纳/不采纳/
   // 调整）本来就要引擎，禁用按钮让用户自己猜为什么点不动，不如直接告诉他。
+  // 【2026-10-26 文案】说的是「扫描中…」不是「引擎启动中…」——用户不知道啥叫引擎
+  // （他原话：「这块引擎启动中改成扫描中，合理。用户不知道啥叫引擎」）。
+  // **判断条件一个字没动**（仍是等引擎 running），只换了写给用户的那句话。
   // onOpenClawEngineStatus 注册时若已有快照会**立即回调一次**（见 cowork.ts），所以
   // 首帧就能拿到状态，不用等下一个事件。
   const [engineStarting, setEngineStarting] = useState(
@@ -490,50 +501,88 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
   );
 
   /**
-   * 发一次历史扫描。两条入口共用：顶栏「立即扫描」按钮（`announce: true`），
-   * 以及「首次开启自主进化」补的那一枪（`announce: false`，见下面的 runInitialScanWhenReady）。
+   * 发一次历史扫描。
    *
-   * `announce` 只控制要不要弹「正在扫描历史会话…」：首次开启那条路径**不弹** —— 界面同一
-   * 时刻刚弹过「已开启自主进化」，而 notify 是单条 toast，后一条会把前一条盖掉；那时顶栏
-   * 按钮正显示「扫描中…」，反馈已经够了。
+   * 【2026-10-26 更新：调用方现在有三条路，方向口径也变了】
+   * - ① 拨开自主进化那一刻（`commitAutonomous` → `runInitialScanWhenReady`）
+   * - ② 带着开关启动 / 重新进工坊页（下面那个 switch-on effect → `runInitialScanWhenReady`）
+   * - ③ 周期选「1 天」时的实时循环（`REALTIME_RESCAN_INTERVAL_MS`，**静默**）
+   * ①②③ **一律走 `'newer'`**，理由见下方 `directionOverride` 那段注释；
+   * 原来那句「调用方只有拨开开关那一条路」已经作废。
+   * 顶栏那个手动「立即扫描」按钮 2026-10-26 已按用户要求删掉
+   * （原话「只要自进化的 switch 开启，里面就调用扫描」）—— **别再第三次加回来**。
    *
-   * 返回值：true = 这一趟有结论（成功、或真失败已报错）；false = 引擎还没就绪，调用方可以再等。
-   *
-   * 【方向读引擎侧状态，不读本地记录】引擎自己的控制台就是这么定的
-   * （ui/src/pages/skill-workshop/history-scan.ts:131-135）：没扫过 → 从最旧开始；
-   * 扫过但还有没审完的 → 继续往旧；都审完了 → 往新扫一遍（捡这之后新增的会话）。
-   * `history` 还没拉回来时按「没扫过」处理，引擎侧默认方向也是 older。
+   * 不弹「正在扫描历史会话…」：拨开开关那一刻界面刚弹过「已开启自主进化」，而 notify 是
+   * 单条 toast，后一条会把前一条盖掉。
    *
    * 【失败也回读 historyStatus】扫描中断时引擎会在 pending 里留断点，下一次同方向调用是
    * **续跑**而不是重来；界面不把这条状态同步回来，方向就可能跟引擎对不上。
    */
-  // ref 管重入（state 在同一 tick 内读到的是旧值），state 只管驱动按钮文案。
+  // ref 管重入（state 在当前 tick 内读到的是旧值）。
   const scanInFlightRef = useRef(false);
 
-  const runHistoryScanOnce = async (announce: boolean): Promise<boolean> => {
-    if (scanInFlightRef.current) return true;
+  /**
+   * 跑一次历史扫描。
+   *
+   * 返回值：`true` = 这一枪已经处理完（成功，或真失败且已报过），调用方不必再等；
+   * `false` = **只有**「引擎还没就绪」这一种，调用方可以稍后再试。
+   *
+   * @param directionOverride 指定方向；省略则按引擎那套三态自算（见下方注释）。
+   * @param silent **后台那一枪**用（周期选「1 天」时的实时循环）：不出任何 toast。
+   *   实时循环每 5 分钟一次，照常弹「扫描完成」就是**每 5 分钟扰一次民**。
+   *   注意扫描进行中的角标（`scanning`）**照旧亮** —— 那是正在发生的事实，不是提示。
+   */
+  const runHistoryScanOnce = async (
+    directionOverride?: 'older' | 'newer',
+    silent = false,
+  ): Promise<boolean> => {
+    if (scanInFlightRef.current) {
+      return true;
+    }
     scanInFlightRef.current = true;
     setScanning(true);
-    if (announce) notify('正在扫描历史会话…', 'info');
     try {
-      const direction = history?.hasScanned && !history.hasMore ? 'newer' : 'older';
-      const response = await window.electron.skillWorkshop.historyScan({ direction });
+      // 【2026-10-26 用户定案】调用方可以指定方向。开关开启那条路固定传 `'newer'`
+      // （见 runInitialScanWhenReady）—— 用户要的是「点开启就扫到我刚聊的那段对话」。
+      // 引擎的三态裁决在 `hasMore=true` 时给的是 `'older'`，而 older 的实现是
+      // **只取「比 oldestCursor 更旧」的会话**（history-scan-candidates.ts 的
+      // candidateOlderThanCursor），刚聊的会话在 newestCursor 之后，older 窗口够不着 ——
+      // 这就是「开着也扫不到 docx」的根因。
+      // 引擎接受传入值（history-scan.ts: `params.direction ?? "older"`），三态裁决只在
+      // **周期任务**那条路上（history-scan-cron.ts）；旧历史仍由引擎的 cron 按三态补，两边不冲突。
+      const threeState = history?.hasScanned && !history.hasMore ? 'newer' : 'older';
+      const preferred = directionOverride ?? threeState;
+      const send = (direction: 'older' | 'newer') =>
+        window.electron.skillWorkshop.historyScan({ direction });
+
+      let response = await send(preferred);
+
+      // 【2026-10-26 兜底：被中断的批次】引擎侧另有一条硬约束 —— state 里若留着**扫到一半就被
+      // 掐死的批次**（`stored.pending`），传入方向与 `stored.pending.direction` 不同就直接 throw
+      // （`history-scan.ts` 的 "...must finish first."）。开关那一枪写死 `newer` 之后正好会撞上它，
+      // 而「扫到一半时拨开关 ⇒ 引擎硬重启掐死这一枪」是很现实的路径。
+      // 退回**引擎自己的三态方向**再发一次即可 —— 中断批次的方向就是三态算出来的那个，必然对得上。
+      // 只在「方向本来就有分歧」时退，三态同向时不退（否则就是同一个请求发两遍）。
+      if (!response?.success && !response?.engineNotReady && preferred !== threeState) {
+        response = await send(threeState);
+      }
+
       if (response?.success) {
         // 扫完两边都要刷：提案列表、以及「扫描中 / 尚未扫描」角标（都读引擎侧状态）。
         await loadList();
         await loadHistory();
-        notify('扫描完成', 'success');
+        if (!silent) notify('扫描完成', 'success');
         return true;
       }
       // 只有「引擎还没就绪」值得让调用方再等（重启刚起来、网关还没连上）；其余是真失败，
       // 再转下去就是死循环。
       if (response?.engineNotReady) return false;
-      notify(explainFailure(response), 'error');
+      if (!silent) notify(explainFailure(response), 'error');
       void loadHistory();
       return true;
     } catch (error) {
       console.warn('[workshop:scan] history scan threw:', error);
-      notify('扫描失败，稍后可重试', 'error');
+      if (!silent) notify('扫描失败，稍后可重试', 'error');
       void loadHistory();
       return true;
     } finally {
@@ -580,11 +629,21 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
   const initialScanLoopRef = useRef(false);
 
   const runInitialScanWhenReady = async () => {
-    if (initialScanLoopRef.current) return;
+    if (initialScanLoopRef.current) {
+      return;
+    }
     initialScanLoopRef.current = true;
     try {
-      // ① 立刻发 —— 赶在配置同步把重启发起来之前。
-      if (await runHistoryScanOnce(false)) return;
+      // ① 立刻发。
+      // 【2026-10-26 方向定案】这条路**固定走 `'newer'`**，不再跟着引擎三态自算。
+      // 用户原话：「我就要点击扫描能触发我这块之前对话，你说的技能，现在没显示」「为啥我的
+      // docx 出不出来啊」。根因是引擎三态在 `hasMore=true` 时给 `'older'`，而 older 的取窗是
+      // 「**只取比 oldestCursor 更旧**的会话」（history-scan-candidates.ts 的
+      // `candidateOlderThanCursor`）—— 真机上 oldestCursor ≈ 10-22 11:20，用户刚聊的会话在
+      // `newestCursor`（≈10-26 14:55）**之后**，older 窗口永远够不着 ⇒ 开了也扫不到刚聊的。
+      // `'newer'` 取的是「比 newestCursor 更新」的会话 = 刚聊的那批，正是他要的。
+      // 旧历史仍由引擎的周期任务按三态继续往更旧挖，两边不冲突、不会互相吃掉。
+      if (await runHistoryScanOnce('newer')) return;
       // ② 引擎确实没就绪：退回轮询等。5 分钟与配置同步那边「有活跃任务就推迟」的硬上限
       //    同量级；到点放弃，交给周期任务。
       const deadline = Date.now() + 5 * 60_000;
@@ -592,16 +651,109 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
         await new Promise((resolve) => {
           window.setTimeout(resolve, 5000);
         });
-        if (coworkService.getOpenClawEngineStatusSnapshot()?.phase !== OpenClawEnginePhase.Running) {
+        const phase = coworkService.getOpenClawEngineStatusSnapshot()?.phase;
+        if (phase !== OpenClawEnginePhase.Running) {
           continue;
         }
-        if (await runHistoryScanOnce(false)) return;
+        if (await runHistoryScanOnce('newer')) return;
       }
       console.warn('[workshop:scan] gave up waiting for a ready engine to run the initial scan');
     } finally {
       initialScanLoopRef.current = false;
     }
   };
+
+  /**
+   * 开关「开着」本身就是触发条件（2026-10-26 用户定案）。
+   *
+   * 用户原话：「**只要自进化的 switch 开启，里面就调用扫描**」「如果引擎启动中发现已经开启，
+   * 但是这块扫描默认一天，你告诉我说拿不到数据？**这肯定不合理啊**？」——
+   * 上一版只把补枪绑在 `commitAutonomous` 的「关→开」那个边沿上，**重启后开关本来就是开的**
+   * 就永远不补，正是他抱怨的「一直开着却拿不到数据」。
+   *
+   * 两道闸都是必需的：
+   * - **闸①（本会话尝试间隔）**：`loadHistory()` 每次都换新对象 ⇒ effect 的 `history` 依赖
+   *   每次都会变；没有这道闸就是「取历史 → 触发 → 取历史 → 触发」的死循环。
+   * - **闸②（引擎侧 lastScanAt 新鲜度）**：工坊切走即卸载、回来重新挂载并重新 `loadSettings`；
+   *   没有这道闸就是「切一次页面扫一次」。
+   *
+   * ⚠️ **`document.hidden` 故意不判**：这是「用户离开工坊页之后就不扫了」之外的**第二**重限制，
+   * 叠上去会让「一直扫」名不副实。真正的跨页面/跨重启的持续性只能靠引擎侧的周期任务。
+   *
+   * 间隔常量 `INITIAL_SCAN_MIN_GAP_MS` 声明在**组件外**（连同实时那一档），理由见那边的注释。
+   */
+  const lastInitialScanAttemptRef = useRef(0);
+  // effect 里要调 `runInitialScanWhenReady`，但它是每渲染重建的普通函数，直接进 deps 会每次
+  // 渲染都重跑。用 ref 拿最新一份，deps 里只留真状态。
+  const runInitialScanWhenReadyRef = useRef(runInitialScanWhenReady);
+  runInitialScanWhenReadyRef.current = runInitialScanWhenReady;
+  const runHistoryScanOnceRef = useRef(runHistoryScanOnce);
+  runHistoryScanOnceRef.current = runHistoryScanOnce;
+
+  // ⚠️ **这两个 ref 从 commitAutonomous 那边挪上来了**（原来在它紧上面）。挪的原因：
+  // 下面两个 effect 都要拿 `autonomousSyncedRef` 当闸，而 effect 的回调虽然晚于整段渲染执行、
+  // 不会真踩 TDZ，但把闸的声明留在 200 行之后没法读。语义一个字没改，`handleToggleAutonomous` /
+  // `commitAutonomous` 用的还是同两个 ref。
+  //
+  // 【为什么闸必须是它、不能直接用 `settings.autonomousEnabled`】`handleToggleAutonomous` 是
+  // **乐观更新**（本地立刻拨、不等 IPC），而引擎那边要过 1 秒防抖 + 一次**约 48 秒的硬重启**
+  // （实测 15:52:20 → 15:53:09 = 48620ms）。effect 若跟着乐观值走，就会在重启前把扫描发出去，
+  // 而「有活跃任务就推迟重启」那条护栏**对扫描无效**（扫描不占 activeTurn，见
+  // runInitialScanWhenReady 的注释）⇒ 这一枪必被紧随的重启掐死。
+  // `autonomousSyncedRef.current` 才是「引擎真正确认过的值」：拨动瞬间两者不等 ⇒ effect 让路，
+  // 由 `commitAutonomous` 在 setSettings 返回后自己补那一枪；启动时 loadSettings 直接把它写成
+  // 引擎值 ⇒ 两者相等 ⇒ effect 放行，这正是用户要的「引擎启动中发现已经开启也要扫」。
+  const autonomousSyncedRef = useRef<boolean | null>(null);
+  const toggleDebounceRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!settings?.autonomousEnabled) return;
+    if (settings.autonomousEnabled !== autonomousSyncedRef.current) return; // 乐观窗口内，让路
+    if (!history) return; // 引擎侧状态还没回来，判不了「刚扫过没有」，等下一轮
+    const now = Date.now();
+    if (now - lastInitialScanAttemptRef.current < INITIAL_SCAN_MIN_GAP_MS) return;
+    const lastScanAtMs = history.lastScanAt ? Date.parse(history.lastScanAt) : Number.NaN;
+    if (Number.isFinite(lastScanAtMs) && now - lastScanAtMs < INITIAL_SCAN_MIN_GAP_MS) return;
+    lastInitialScanAttemptRef.current = now;
+    void runInitialScanWhenReadyRef.current();
+  }, [settings?.autonomousEnabled, history]);
+
+  /**
+   * 「1 天」这一档改成**实时**（2026-10-26 用户定案）。
+   *
+   * 用户原话：「我们**默认的第一天周期就是当前状态一直扫描，只要他不关闭**，懂么？
+   * **一天给我改成实时的**。不然上来扫不到数据有什么用呢？」
+   *
+   * 为什么是客户端定时器而不是改周期任务：引擎侧 `skill-history-scan` 的首次触发锚点是
+   * `hash(seed:agentId) % 周期`（实测落在凌晨 2:15），**跟「开启时刻」无关**，
+   * 而用户要的正是「**按照开启的周期开始算**，往后推」。改锚点属引擎侧改动 ——
+   * 按约定引擎侧只写文档不改代码，所以这一档先在客户端补上可感知的部分。
+   *
+   * ⚠️ **明确的能力边界**：这个定时器**只在工坊页挂载期间**有效
+   * （App.tsx 是 `mainView === 'workshop' ? <WorkshopView/> : <CoworkView/>` 的条件渲染，
+   * 切到对话页就卸载）。跨页面、跨重启的「一直扫」必须落在引擎侧。
+   *
+   * 代价可忽略：没有新会话时引擎在 `batch.sessions.length === 0` 处 early return，
+   * **不解析模型、不产生 LLM 调用**（history-scan.ts:216 的 `eligible.length > 0` 三元）。
+   *
+   * 间隔常量 `REALTIME_RESCAN_INTERVAL_MS` 声明在**组件外**，理由同上一处。
+   */
+  useEffect(() => {
+    if (!settings?.autonomousEnabled) return;
+    // 只有「1 天」这档是实时；3/7 天按用户口径是「到了那天再扫」，客户端不抢引擎的活。
+    if (settings.scanIntervalDays !== 1) return;
+    const timer = window.setInterval(() => {
+      // 每次 tick 现读同步值（不能只在建立定时器时判一次）：刚拨开的头 ~50 秒引擎还在重启，
+      // 那期间 `autonomousSyncedRef` 还是旧值；提交失败也停在这。ref 不进 deps，所以只能这样读。
+      if (autonomousSyncedRef.current !== true) return;
+      // **直接调单次扫描、且静默**，不走 `runInitialScanWhenReady`：
+      // ① 那个函数自带「等引擎就绪」的 5 分钟轮询，后台 tick 不需要 —— 引擎没就绪就跳过这一轮，
+      //    5 分钟后下一 tick 自然会再试（`runHistoryScanOnce` 返回 false 正是这个信号）。
+      // ② 静默见 `runHistoryScanOnce` 的 `silent` 参数说明（否则每 5 分钟一个 toast）。
+      void runHistoryScanOnceRef.current('newer', true);
+    }, REALTIME_RESCAN_INTERVAL_MS);
+    return () => window.clearInterval(timer);
+  }, [settings?.autonomousEnabled, settings?.scanIntervalDays]);
   // 已装技能表就绪后再算一次：技能名与描述的中文**头一层都从这张表取**（nameZh /
   // descriptionZh，见 proposalView 那两条 display 函数），表没加载完时两处都会退成英文。
   // loadSkills 内部有 promise 去重，这里重复调用不产生多余请求；译名/描述落地另有
@@ -805,22 +957,6 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
   };
 
   /**
-   * 顶栏「立即扫描」（2026-10-26 恢复；原按钮 2026-10-22 按设计稿 23 删掉）。
-   *
-   * 【为什么必须恢复】删掉那天原地留了一句话：「去掉入口后它就不会自己走了」——**10-26 应验**。
-   * 换包重启后客户端读到的自主进化本来就是「开着」，不产生关→开的边沿，补枪
-   * （runInitialScanWhenReady）打不出去；定时任务的首次触发又落在「每天第
-   * hash(seed:agentId) 毫秒」那个相位点（真机实测是凌晨 2:15），当天排的任务当天不跑。
-   * 三条路一起断，功能就成了「开了也永远扫不到」。这个按钮是唯一的即时入口。
-   *
-   * 具体怎么发（方向判定、失败回读、重入保护）都在 runHistoryScanOnce 里，这里只是
-   * 「用户主动点了」那一档 —— 与「首次开启补枪」共用同一条实现，差别只有弹不弹提示。
-   */
-  const handleScan = async () => {
-    await runHistoryScanOnce(true);
-  };
-
-  /**
    * 顶栏的自主进化开关。乐观更新 + 失败回滚，别让界面停在没生效的值上。
    * 只有「自动发现提案」一项可配——其余字段引擎不支持，见文件头的说明。
    *
@@ -850,9 +986,6 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
    * 成功也**不用 response.data 回填 UI**——40s 的往返期间用户可能又拨了，回填会把
    * 用户刚拨的新值拉回旧值，只更新 syncedRef 记账即可。
    */
-  const autonomousSyncedRef = useRef<boolean | null>(null);
-  const toggleDebounceRef = useRef<number | null>(null);
-
   const commitAutonomous = async (next: boolean) => {
     // 拨回原值：引擎那边已经就是这个状态，零请求零重启。
     if (next === autonomousSyncedRef.current) {
@@ -872,6 +1005,10 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
       // **必须放在这里（setSettings 返回之后）**：上面那个 await 返回时，这次配置同步（含引擎
       // **硬重启**，实测 48.6 秒）已经走完，此刻发扫描才不会被重启掐死 —— 引擎内部的扫描 run
       // 不算「活跃任务」，重启不会为它让路（详见 runInitialScanWhenReady 的注释）。
+      // 【2026-10-26 方向定案】固定 `'newer'` —— 用户要的是「点开启就扫到我刚聊的那段对话」，
+      // 理由见 runInitialScanWhenReady 里那段注释。上面那个 switch-on effect 因为
+      // `autonomousSyncedRef` 此刻才被写成 next，赶不上这一次（它的 deps 里没有这个 ref），
+      // 所以这一枪**不能删**，否则拨开这条路上就没人发了。
       if (next) void runInitialScanWhenReady();
       // 成功不再弹：提示已经在点击那一刻弹过了（见 handleToggleAutonomous）；
       // 这里失败时仍弹错误（乐观提示 + 失败报错并存，好过静默失败）。
@@ -1139,37 +1276,29 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
                     别改成 `h-[4px] w-[4px]`。灰点不带边框，同样是 6px 实心。
                     灰 `#868686` / `#B5B5B5` 写精确值：主题里的中性灰一律偏蓝（最近的 `text-muted` 是
                     `#9CA3AF`），跟设计稿的 T3/T5 中性灰对不上。 */}
+                {/* 【2026-10-26 用户口径】拨开自主进化那一刻这一枪就在飞（`scanning`）—— 角标要
+                    立刻变「扫描中」，而不是停在「尚未扫描」干等引擎把结果报回来。
+                    状态就落在这块角标上，**不加按钮**。`history.hasScanned` 那半是原有的逻辑
+                    （引擎侧扫过之后一直是「扫描中」），两者取或。 */}
                 <span
                   className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                    history.hasScanned
+                    scanning || history.hasScanned
                       ? 'border border-surface bg-primary shadow-[0px_0px_4px_2px_rgba(41,74,251,0.15)]'
                       : 'bg-[#B5B5B5]'
                   }`}
                   aria-hidden="true"
                 />
-                {history.hasScanned ? '扫描中' : '尚未扫描'}
+                {scanning || history.hasScanned ? '扫描中' : '尚未扫描'}
               </span>
             )}
-            {/* 顶栏「立即扫描」：2026-10-26 恢复（10-22 曾按设计稿 23 删掉，原委见 handleScan）。
-                ① 只在开关开着时出现，与右边周期下拉同一口径（设计稿 29：关态顶栏没有这两个控件）；
-                   引擎侧 historyScan 本身不受 mode 门控，这条纯粹是产品口径。
-                ② 样式照隔壁周期下拉的规格（h-8 / rounded-lg / px-2.5 / 12px），保持同一档高度圆角；
-                   文字色同样写 `#181818`（不是 token）—— 与周期按钮一致，别只改一处。
-                ③ `disabled` 挡两种「点了也白点」：引擎没 running（engineStarting）、本趟还没回来。 */}
-            {autonomousOn && (
-              <button
-                type="button"
-                onClick={() => void handleScan()}
-                disabled={scanning || engineStarting}
-                className="flex h-8 shrink-0 items-center rounded-lg px-2.5 text-[12px] font-normal leading-[22px] text-[#181818] transition-colors hover:bg-surface-raised disabled:opacity-50"
-              >
-                {scanning ? '扫描中…' : '立即扫描'}
-              </button>
-            )}
             {/* 「自主进化」这块离左侧 20px。外层容器已有 gap-3(12px)，这里补 ml-2(8px) 凑够 20。
-                2026-10-26：它左边现在是「立即扫描」按钮（开关关着时按钮不渲染，左边就退回角标），
-                这 8px 挂在 label 上跟着「自主进化」走，间距口径不变。 */}
-            <label className="ml-2 flex shrink-0 cursor-pointer items-center gap-2">
+                2026-10-26：它左边是「扫描中/尚未扫描」角标（开关关着时角标也不渲染，左边退回更前面）。
+                这 8px 挂在 label 上跟着「自主进化」走，间距口径不变。
+                2026-10-27：【需求方】门槛小字挂在开关正下方（见下），所以这里多包一层 `flex-col`，
+                **`ml-2` 从 label 挪到本层** —— 好让「自主进化」和下面那行灰字左对齐；
+                label 自己仍是 `flex + items-center + gap-2`，文字与开关的横向间距口径没变。 */}
+            <div className="ml-2 flex shrink-0 flex-col items-start">
+              <label className="flex shrink-0 cursor-pointer items-center gap-2">
               <span className="text-[13px] text-foreground max-[960px]:hidden">自主进化</span>
               <button
                 type="button"
@@ -1207,7 +1336,16 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
                   }`}
                 />
               </button>
-            </label>
+              </label>
+              {/* 【2026-10-27 需求方】进化门槛：技能的**累计调用次数要大于 2 次**（即 ≥3）
+                  才允许为它产出提案。引擎侧同一口径落在 `HISTORY_SCAN_MIN_SKILL_USE_COUNT`
+                  （审阅提示词里只列达标的技能，那句阈值的数字就是这个常量）。
+                  窄屏跟「自主进化」一起隐藏 —— 否则只剩一行孤零零的灰字。
+                  `leading-[20px]` 是需求方给的值（比 12px 字大一圈），别改成 `leading-none`。 */}
+              <span className="mt-1 text-[12px] font-normal leading-[20px] text-[#585858] max-[960px]:hidden">
+                （技能调用大于2次）
+              </span>
+            </div>
             {/* switch 与「天数」之间一条 1px 竖线（#EBEBEB / 高 14）。左边距 12 由容器 gap-3 给，
                 右边距要 14，补 mr-0.5(2px)。跟着「天数」一起只在开关开着时出现。 */}
             {autonomousOn && (
