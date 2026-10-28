@@ -2448,8 +2448,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // 普通对话里那一轮「只承诺、不执行」（模型把规划当成交付，末跳零 tool call），
     // 客户端自动续写预算已烧完。与上面那条同构：是**告知**不是待办，**刻意不提「重试」**
     //（那 3 次客户端已经撞完了）。落点与判据见 CoworkErrorI18nKey.TurnRetriesExhausted。
+    // ⚠️ 「没真正往下做」已于 2026-10-28 删掉 —— 判据会误伤（客户机 TWT 那次模型已经
+    // 答对了），说「没做事」会诱导用户重跑把好结果盖掉。详见 main/i18n.ts 同一条注释。
     // ⚠️ 与 main 侧一字不差（渲染侧整句比对，分叉就永远比不中）。
-    coworkErrorTurnRetriesExhausted: '这一轮停在了“准备开始”上，没真正往下做，自动续写几次仍未推进。可以给这次任务换个模型，或者稍后再发起一次。',
+    coworkErrorTurnRetriesExhausted: '这一轮自动续写几次仍未推进，回答可能还不完整。可以给这次任务换个模型，或者稍后再发起一次。',
     // 超时 / 突然断开：不落错误条，落一条中性提示（2026-10-22 用户拍板）。
     // ⚠️ 不许出现「重试」二字 —— 原错误条那颗「重试」按钮重发的是整轮，而原样重发必然
     // 再撞。⚠️ 与 main/i18n.ts 一字不差。
@@ -6812,8 +6814,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkErrorCronRateLimitExhausted: 'Too many requests — this task retried 3 times on its own and still did not get through. Try giving this task a different model, or run it again later.',
     // Same shape as the entry above: an advisory, not a to-do — and deliberately without the
     // word "retry", since the client already spent its automatic attempts. See
-    // CoworkErrorI18nKey.TurnRetriesExhausted. Keep identical to the main-process copy.
-    coworkErrorTurnRetriesExhausted: 'This turn stopped at "about to start" without actually doing the work, and several automatic continuations did not move it forward. Try giving this task a different model, or start it again later.',
+    // CoworkErrorI18nKey.TurnRetriesExhausted. "without actually doing the work" was dropped
+    // on 2026-10-28 (the detector can misfire; see main/i18n.ts for the incident).
+    // Keep identical to the main-process copy.
+    coworkErrorTurnRetriesExhausted: 'Several automatic continuations did not move this turn forward, so the answer may be incomplete. Try giving this task a different model, or start it again later.',
     // Timeout / disconnect: a neutral notice, not an error bar (2026-10-22). Never say "retry".
     // Keep identical to main/i18n.ts.
     coworkErrorModelResponseTimeoutNotice: 'The model response timed out. Try again later, or switch to a different model.',

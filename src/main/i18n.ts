@@ -384,13 +384,19 @@ browserCredentialApprovalHeader: '保存的登录信息',
     coworkErrorCronSilentCompletion: '这个任务这一轮没有需要发送的内容，模型判断无需回复，已正常完成。',
     // 普通对话里那一轮「只承诺、不执行」（模型把规划当成交付，末跳零 tool call），
     // 客户端的自动续写预算已经烧完 —— 补一条**中性提示**（不是错误条）。文案沿用
-    // CronRateLimitExhausted 那套口径：说清状况（没真正往下做）+ 给出路（换模型 /
-    // 稍后再发起），**刻意不提「重试」** —— 客户端已经把 3 次重试撞完了，再让用户
-    // 自己点一次等于把那 3 次从头再撞一遍。落点与判据见
-    // CoworkErrorI18nKey.TurnRetriesExhausted。
+    // CronRateLimitExhausted 那套口径：说清状况 + 给出路（换模型 / 稍后再发起），
+    // **刻意不提「重试」** —— 客户端已经把 3 次重试撞完了，再让用户自己点一次等于
+    // 把那 3 次从头再撞一遍。落点与判据见 CoworkErrorI18nKey.TurnRetriesExhausted。
+    //
+    // ⚠️ 「没真正往下做」这句已于 2026-10-28 删掉（客户机 TWT，会话 2b336b16）：
+    // 那条链路**不保证**这一轮真没做事 —— 判据 `looksLikeDeferredExecutionPromise`
+    // 本身会误伤（那次模型 43 秒就给出了完整正确的回答，只因末句「建议今天先把…」
+    // 命中引导词就被判成承诺句）。对着一个已经答完的现场说「没真正往下做」，用户
+    // 会以为自己什么都没拿到，反而重启一次把好结果盖掉。改成「可能还不完整」——
+    // 两种现场都成立，把「这个结果够不够用」的判断权交回给看得见内容的人。
     // ⚠️ 与 renderer 侧一字不差（渲染侧判「这条说没说清原因」是整句比对，分叉就永远
     // 比不中）；也**刻意不带插值**（渲染侧 t(key) 不支持参数，会露出占位符）。
-    coworkErrorTurnRetriesExhausted: '这一轮停在了“准备开始”上，没真正往下做，自动续写几次仍未推进。可以给这次任务换个模型，或者稍后再发起一次。',
+    coworkErrorTurnRetriesExhausted: '这一轮自动续写几次仍未推进，回答可能还不完整。可以给这次任务换个模型，或者稍后再发起一次。',
     // 超时 / 突然断开：不落错误条，落一条中性提示（2026-10-22 用户拍板，理由与判据见
     // CoworkErrorI18nKey.ModelResponseTimeoutNotice）。
     // ⚠️ 文案里**不许出现「重试」二字**（用户强调过两遍）：这两类失败原先那条错误条右边挂着
@@ -1001,7 +1007,13 @@ browserCredentialApprovalHeader: 'Saved login',
     // (different model / start it again later). Deliberately does NOT say "retry" — the
     // client already burned three automatic attempts, so a manual retry is the one thing
     // known not to help. See CoworkErrorI18nKey.TurnRetriesExhausted.
-    coworkErrorTurnRetriesExhausted: 'This turn stopped at "about to start" without actually doing the work, and several automatic continuations did not move it forward. Try giving this task a different model, or start it again later.',
+    // "without actually doing the work" was dropped on 2026-10-28: the detector behind this
+    // notice can misfire (customer machine TWT, session 2b336b16 — the model had answered
+    // correctly in 43s and only tripped on a trailing "you should first…" sentence). Telling
+    // someone their finished answer did nothing invites them to re-run and overwrite it.
+    // "may be incomplete" holds in both cases and leaves the judgement to whoever can see
+    // the content. Keep identical to renderer/services/i18n.ts.
+    coworkErrorTurnRetriesExhausted: 'Several automatic continuations did not move this turn forward, so the answer may be incomplete. Try giving this task a different model, or start it again later.',
     // Timeout / disconnect: a neutral notice, not an error bar (2026-10-22). The copy must not
     // contain the word "retry" — the error bar's retry button re-sends the whole turn, and a
     // verbatim resend is bound to hit the same wall. Keep identical to renderer/services/i18n.ts.
