@@ -73,6 +73,17 @@
  *   （`scanning` 标记），不等引擎把结果报回来。
  *   引擎侧 historyScan **不受 mode 门控**（history-scan.ts 里没有 mode 引用），随时可调 ——
  *   但「能不能调」不等于「界面上该有这个按钮」。
+ * - **提案三个动作的 toast 是写死的死文案，且「点下去就弹」**（2026-10-28 用户定案）。
+ *   原话：「按道理我们这块只有这几种状态，只要他点击编辑，那么就是编辑的 message，
+ *   修改了，就是已修改，没有其他的懂么？…不要直接把 error，或者成功的消息展示，
+ *   需要判定状态，然后写死返回内容」。
+ *   ⇒ 界面上**只有这三句**：`技能已修改！`(success) / `技能已进化！`(success) / `技能未采纳！`(info)。
+ *   ⇒ **失败一条都不弹**：引擎英文原文、`UNTRANSLATED_ENGINE_ERROR_MESSAGE` 兜底句、
+ *      「尚未取到版本哈希」「建不出修订会话」这些全部退出 toast，改用 `logProposalFailure`
+ *      落 `main-*.log`（渲染层 console 不落盘，见该函数的注释）。
+ *   ⚠️ 扫描完成 / 扫描失败 / 自主进化开关 / 列表与详情加载这几路**没有收口**（用户选的是
+ *      「只收口提案三个动作」），它们仍走 `explainFailure` → 兜底句那条老路。
+ *      所以在这几路上看到「操作未完成，请稍后重试」是**预期内的**，别再当 bug 查。
  */
 import {
   CheckIcon,
@@ -100,8 +111,12 @@ import { BOARD_CARD_COLUMN_CLASS, countEvolvedSkills, countPending, dedupePropos
 
 interface WorkshopViewProps {
   /**
-   * 取一个能承载修订 run 的 cowork 会话 id：有当前会话就复用，没有就新建并切过去。
+   * 取一个能承载修订 run 的 cowork 会话 id：有当前会话就复用，没有就新建。
    * 返回 null 表示建不出来（此时不要发 requestRevision）。
+   *
+   * ⚠️ 【2026-10-28 改】**实现方不得切走主视图**（不能 `setMainView('cowork')`）。
+   * 本组件在 `App.tsx` 里是条件渲染，一旦切走就会被卸载，`handleSubmitRevision` 末尾
+   * 那句「技能已修改！」根本没机会渲染出来 —— 用户原话「我这块 message，弹出人家看不到」。
    */
   resolveRevisionSession: (proposalTitle: string) => Promise<string | null>;
 }
@@ -177,6 +192,33 @@ const translateEngineErrorMessage = (raw: string | undefined, code?: string): st
     return UNTRANSLATED_ENGINE_ERROR_MESSAGE;
   }
   return message;
+};
+
+/**
+ * 提案三个动作（采纳 / 不采纳 / 修改）失败时的留痕。
+ *
+ * 【2026-10-28 用户定案】这块 toast **只许出现固定的那几句话**，失败一律不弹。
+ * 原话：「不要直接把 error，或者成功的消息展示，需要判定状态，然后写死返回内容」。
+ * ⇒ 失败反馈彻底退出界面，那就必须留一条能事后查的记录，否则等于把问题藏起来。
+ *
+ * ⚠️ 为什么不能只写 `console.warn`：**渲染层 console 不落主进程日志**（实测
+ *    `main-*.log` 里 `[renderer]` 计数为 0），只有走 `log.fromRenderer` 才会写进
+ *    `main-*.log`。2026-10-28 那条兜底文案之所以查不出来，就是这个原因 ——
+ *    原文只进了 DevTools，事后翻日志一片空白。
+ */
+const logProposalFailure = (
+  action: string,
+  response: { error?: string; code?: string; engineNotReady?: boolean } | undefined,
+): void => {
+  const detail =
+    `action=${action} engineNotReady=${Boolean(response?.engineNotReady)} ` +
+    `code=${response?.code ?? '(none)'} error=${response?.error ?? '(none)'}`;
+  console.warn('[workshop] 提案动作失败（按要求不弹 toast，仅留痕）:', detail);
+  try {
+    window.electron?.log?.fromRenderer?.('warn', 'WorkshopView', detail);
+  } catch {
+    // 日志通道缺失不该影响主流程
+  }
 };
 
 /**
@@ -298,6 +340,25 @@ export const prefetchWorkshopList = async (): Promise<boolean> => {
 const BANNER_IMAGE = `${import.meta.env.BASE_URL}skill/baniner.webp`;
 const ILLUSTRATION_IMAGE = `${import.meta.env.BASE_URL}skill/IdentIficon.webp`;
 
+/**
+ * **临时调试开关 —— 2026-10-28 已按用户要求关闭，保持 `false`**。
+ *
+ * 为 `true` 时把引擎返回的提案列表**在界面层当空**（一次 IPC 照发、引擎侧数据一条没动），
+ * 让「待处理」落到空态 —— 当年配合已开启的自主进化，用来调 `WorkshopScanningStage`
+ * 那套「文案轮播 + 扫描动画」的样式。样式调完了，用户原话：「这块样式调试完了，
+ * 我们把这块的空数据赋值写死的先关闭吧」。
+ *
+ * ⚠️ **发版前它必须是 `false`**，否则列表永远是空的，用户看不到自己真有的提案。
+ * 只有再要单独调扫描舞台 / 空态的版式时才临时打开，调完立刻改回来。
+ *
+ * 为什么不做成 URL 参数：Electron 窗口没有地址栏，生产又是 `file://`，
+ * 参数加不进去。就一个常量，改回去改这一行。
+ */
+const FORCE_EMPTY_PROPOSALS = false;
+
+/** `FORCE_EMPTY_PROPOSALS` 用，避免每次渲染新建空数组把下游 memo 打穿。 */
+const EMPTY_PROPOSALS: SkillProposalManifestEntry[] = [];
+
 /** 「待处理」是卡片流（引擎 today），「看板」是列表详情（引擎 board）。 */
 type WorkshopTabKey = 'pending' | 'board';
 
@@ -382,7 +443,10 @@ const INITIAL_SCAN_DEBOUNCE_MS = 3_000;
 
 const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) => {
   // 引擎拉回来的提案列表。
-  const [proposals, setProposals] = useState<SkillProposalManifestEntry[]>([]);
+  const [loadedProposals, setProposals] = useState<SkillProposalManifestEntry[]>([]);
+  /** 界面真正消费的列表。见顶部 `FORCE_EMPTY_PROPOSALS`：调试时这里恒为空，
+      引擎侧照常拉取、数据一条没动（只是不给界面看）。 */
+  const proposals = FORCE_EMPTY_PROPOSALS ? EMPTY_PROPOSALS : loadedProposals;
   const [listLoading, setListLoading] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
 
@@ -910,6 +974,13 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
    * 写动作的统一错误翻译。engineNotReady 和乐观锁冲突要分开说；其余先查
    * `ENGINE_ERROR_MESSAGES_ZH`（引擎内部失败消息的中文对照），再按「消息里有没有汉字」
    * 决定原样透传还是中文兜底 —— 两个常量的注释里写了口径和理由。
+   *
+   * ⚠️ **2026-10-28 起，提案三个动作（采纳 / 不采纳 / 修改）已经不用它了** ——
+   *   用户定案「这块 message 只有那几种状态、按动作写死、失败一律不弹」，于是
+   *   `runWriteAction` / `handleSubmitRevision` 失败时只走 `logProposalFailure` 留痕。
+   *   现在还在用的只有顶栏自主进化开关（`commitAutonomous` / `handleSelectPeriod`）
+   *   与扫描失败 —— 这两类没被收口（用户选的是「只收口提案三个动作」）。
+   *   要动它先看 `runWriteAction` 上方那段注释。
    */
   const explainFailure = (response: { error?: string; code?: string; engineNotReady?: boolean } | undefined): string => {
     if (!response) return '操作失败';
@@ -952,39 +1023,55 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
     return next;
   };
 
+  /**
+   * 提案写动作的统一执行体（采纳 / 不采纳 / 修改三个动作共用）。
+   *
+   * 【2026-10-28 用户定案】**这块 message 只有几种状态，按动作写死，没有别的。**
+   * 原话：「按道理我们这块只有这几种状态，只要他点击编辑，那么就是编辑的 message，
+   * 修改了，就是已修改，没有其他的懂么？…不要直接把 error，或者成功的消息展示，
+   * 需要判定状态，然后写死返回内容」。
+   * ⇒ 两条硬规矩：
+   *   ① **点下去就弹**（不等引擎回话，也不看它回什么），文案 = 调用方写死的这一句；
+   *   ② **失败一条都不弹** —— 引擎原文、兜底句、「尚未取到哈希」之类全部退出界面，
+   *      只走 `logProposalFailure` 留痕。这条路与顶栏自主进化开关同款（那边也是
+   *      「每次掰立即弹，不等提交完成」）。
+   * ⚠️ 别再往这里加 `notify(..., 'error')`：用户要的就是「界面上永远只有那三句」。
+   *    真出问题时靠 `main-*.log` 里的 `[WorkshopView]` 记录定位。
+   */
   const runWriteAction = async (
     proposalId: string,
     action: (revisionHash: string) => Promise<{ success: boolean; error?: string; code?: string; engineNotReady?: boolean }>,
-    /**
-     * 成功提示。传 null 表示这次动作自己已经在 action 里给过更具体的提示了
-     * （评测就是这种，它的结论比一句「评测完成」有用得多），别再补一条盖掉它。
-     */
-    successMessage: string | null,
+    /** 这个动作**写死**的提示文案。只有这三种：技能已进化！/ 技能未采纳！/ 技能已修改！ */
+    successMessage: string,
     /** 成功后是否往前跳一条待处理（待处理页的「采纳 / 不采纳」要跳，看板里点的不用）。 */
     advance = false,
     /**
-     * 成功提示的样式。设计稿（25）里「采纳 / 修改」是绿勾（success），
+     * 提示的样式。设计稿（25）里「采纳 / 修改」是绿勾（success），
      * 「不采纳」是灰色信息图标（info）——不采纳不是失败，别用红色，也别用绿勾。
      */
     successType: 'success' | 'info' = 'success',
   ) => {
     if (busy) return;
     setBusy(true);
+    // ①「点下去就弹」：先播报，再干活。
+    notify(successMessage, successType);
     try {
       const detail = await ensureDetail(proposalId);
       const revisionHash = detail?.revisionHash;
       if (!revisionHash) {
-        notify('尚未取到提案版本哈希，请刷新后重试', 'error');
+        logProposalFailure('write-action:missing-revision-hash', {
+          error: `no revisionHash for ${proposalId}`,
+        });
         return;
       }
       const response = await action(revisionHash);
       if (!response?.success) {
-        notify(explainFailure(response), 'error');
-        // 失败也可能是状态真的变了（例如 apply 被隔离），刷新让界面追上引擎。
+        // ② 失败不弹（见上面的定案）。但界面要追上引擎——失败也可能是状态真的变了
+        // （例如 apply 撞上隔离），刷新后按钮就按新状态消失，而不是让用户反复点。
+        logProposalFailure('write-action', response);
         await refreshAfterMutation(proposalId);
         return;
       }
-      if (successMessage) notify(successMessage, successType);
       const next = await refreshAfterMutation(proposalId);
       if (advance) advanceToNextPending(next.filter((p) => p.status === 'pending'), proposalId);
     } finally {
@@ -997,8 +1084,12 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
     runWriteAction(
       entry.id,
       (expectedRevisionHash) => window.electron.skillWorkshop.apply({ proposalId: entry.id, expectedRevisionHash }),
-      // 文案对齐设计稿（25）：「技能已进化！」是采纳后的提示，**带感叹号**；
-      // 「技能未采纳」那条设计稿里不带，别为了统一硬加。
+      // 文案对齐设计稿（25）：「技能已进化！」是采纳后的提示，**带感叹号**。
+      // 【2026-10-28 更新】「技能未采纳」按新设计稿（20.png）**也补上了感叹号** ——
+      // 那张稿子上三行分别是「技能已修改！」「技能已进化！」「技能未采纳！」，
+      // 三条都带。旧注释说「那条设计稿里不带」，是上一版稿子的事，已作废。
+      // 图标：20.png 里前两条共用同一颗绿勾（`icon-NC_icon_tianjiawancheng`），
+      // 第三颗是深灰感叹号 —— 那正是 `success` / `info` 两档各自现在用的图标，不用改。
       '技能已进化！',
       advance,
     );
@@ -1009,7 +1100,9 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
       entry.id,
       (expectedRevisionHash) =>
         window.electron.skillWorkshop.reject({ proposalId: entry.id, expectedRevisionHash, reason: '已拒绝' }),
-      '技能未采纳',
+      // 【2026-10-28】20.png 设计稿写的是「技能未采纳！」，**带感叹号**（旧版无）。
+      // 图标 = `info` 档那颗深灰感叹号 `icon-NC_icon_tishiS`，与稿子一致，不用动。
+      '技能未采纳！',
       false,
       // 「不采纳」在设计稿里是灰色信息图标，不是绿勾。
       'info',
@@ -1021,7 +1114,8 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
       entry.id,
       (expectedRevisionHash) =>
         window.electron.skillWorkshop.reject({ proposalId: entry.id, expectedRevisionHash, reason: '不适合我' }),
-      '技能未采纳',
+      // 文案与图标同 `handleReject`（2026-10-28：补感叹号，见那里的注释）。
+      '技能未采纳！',
       advance,
       'info',
     );
@@ -1031,16 +1125,24 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
     const target = adjustTarget;
     if (!target || submittingRevision) return;
     setSubmittingRevision(true);
+    // 【2026-10-28 用户定案】「点下去就弹『技能已修改！』，失败不再弹第二条」
+    // —— 与 `runWriteAction` 同一口径（那边注释写了完整理由）。所以这句必须放在
+    // **任何 await 之前**：一旦等 `ensureDetail` / 建会话回来，就成了「有时弹有时不弹」。
+    notify('技能已修改！', 'success');
     try {
       const detail = await ensureDetail(target.id);
       const revisionHash = detail?.revisionHash;
       if (!revisionHash) {
-        notify('尚未取到提案版本哈希，请刷新后重试', 'error');
+        logProposalFailure('revision:missing-revision-hash', {
+          error: `no revisionHash for ${target.id}`,
+        });
         return;
       }
       const sessionId = await resolveRevisionSession(target.title);
       if (!sessionId) {
-        notify('无法创建用于执行修订的会话，请先在对话里发起一次会话再试', 'error');
+        // 这条以前会弹「无法创建用于执行修订的会话…」。按新定案失败不弹，只留痕；
+        // 真出现时去 `main-*.log` 搜 `[WorkshopView]` + `revision:no-session`。
+        logProposalFailure('revision:no-session', { error: 'resolveRevisionSession returned null' });
         return;
       }
       const response = await window.electron.skillWorkshop.requestRevision({
@@ -1052,7 +1154,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
         idempotencyKey: `skill-workshop-revision:${target.id}:${Date.now()}`,
       });
       if (!response?.success) {
-        notify(explainFailure(response), 'error');
+        logProposalFailure('revision', response);
         return;
       }
       // 修订意见落本地缓存：引擎不存 instructions，下次打开弹窗要靠它回显。
@@ -1063,9 +1165,12 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
       // 既有口径走一次——之前只关弹窗弹 toast，看板和下次弹窗都停在旧快照上。
       void loadDetail(target.id, true);
       void loadList();
-      // 设计稿（25）是**留在工坊**弹「技能已修改！」，不切走。若 resolveRevisionSession
-      // 新建了会话，它内部会自己切到 cowork，那种情况下用户能直接看到 agent 在跑。
-      notify('技能已修改！', 'success');
+      // 【2026-10-28 修】上一版这里写着「若 resolveRevisionSession 新建了会话，它内部会
+      // 自己切到 cowork」—— 那正是 bug：`App.tsx` 对工坊是条件渲染，
+      // 一 `setMainView('cowork')` 本组件当场卸载，那个 toast 连渲染的机会都没有。
+      // 用户原话：「我这块 message，弹出人家看不到」。现在 `handleResolveRevisionSession`
+      // 只建会话、只 `setCurrentSession`，**不动 mainView**。
+      // ⚠️ 2026-10-28 起这句提示已上移到函数开头（点下去就弹），这里不再重复播报。
     } finally {
       setSubmittingRevision(false);
     }
@@ -1204,6 +1309,16 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
   const safeBoardIndex =
     pendingProposals.length === 0 ? 0 : Math.min(Math.max(boardIndex, 0), pendingProposals.length - 1);
   const autonomousOn = settings?.autonomousEnabled ?? false;
+  /**
+   * 顶栏「扫描中 / 尚未扫描」角标的**进行中**判据（2026-10-28）。
+   *
+   * 必须与 `autonomousOn` 取与：`hasScanned` / `hasMore` 都是引擎侧**累计量**，不是「此刻在不在扫」。
+   * `hasScanned` 扫过一次就永久 true，`hasMore` 只要还有更旧的会话没审完也永久 true（分批扫描下
+   * 实际恒真）⇒ 单看它们的话，关掉自主进化之后角标照样亮着「扫描中」（用户截图打回的那个 bug）。
+   * 开关才是「扫不扫」的权威：关 = 引擎 `mode:off` + `historyScanIntervalDays:0`，连 cron 都不排。
+   * 关态下这颗角标**不消失，退回「尚未扫描」的灰态**（2026-10-28 用户口径：「只改这块的状态」）。
+   */
+  const scanBadgeActive = autonomousOn && (scanning || Boolean(history?.hasScanned));
   // 调整弹窗的第二段。evidence 在 inspect 里，manifest 上只有 description——
   // 详情还没加载完时就是空串，不要从别处拼一段假的顶上。
   const adjustRecord = adjustTarget ? details[adjustTarget.id]?.record : undefined;
@@ -1287,17 +1402,32 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
               `radial-gradient(...) + #FFFFFF`（见内容区那层的注释）。设计里**没有**根容器这一层
               ⇒ 它是多余的，别再"顺手加回来"。
             · 上面「两段要一起去掉」说的是 2026-10-23「切到看板时才关」那一轮，跟这次不是一回事。 */}
+      {/* ⚠️ **2026-10-28 起本屏固定「经典浅色」，不再跟主题/皮肤**（用户：「这块不做环境变量的
+            主题切换了，固定使用原本默认的样式设置」）。
+            · 做法：根节点挂 `workshop-fixed-classic-light`（`index.css` 里把整组 `--lobster-*`
+              重绑成 `classic-light` 那套值）⇒ 里面的 `bg-surface` / `text-foreground` /
+              `text-secondary` 一个字不用改，浅色/深色、10 套主题、皮肤都影响不到它。
+            · ⚠️ **原来的 `data-skin-management-page="true"` 已摘掉**（2026-10-26 挂的那个皮肤接管挂点）：
+              `skinPresentation.css` 里那批规则特异性比本类高，留着就会被皮肤改写回深色。
+              别再挂回来 —— 挂着就是「跟着皮肤走」。
+            · ⚠️ 同时也**别把 `classic-light` 的变量写回组件里**：色值只留在 `index.css` 那一处，
+              组件继续只用语义类名（`bg-surface` 等），将来要换口径只改那一格。
+            · ⚠️ **整屏底色由本类自己给**（`index.css` 里那条 `background-color: #fff !important`），
+              别在这儿加 `bg-background` / `bg-surface`：摘掉皮肤挂点后这层一点底都没有，
+              会直接露出皮肤的花海底图（2026-10-28 用户已撞到：「切皮肤导致后面变成透明的了」）。
+              写回来就成了两处值打架，将来又不知道哪处在生效。
+            · ⚠️ **`relative` 是必须的、且不要换成 `z-*`**（2026-10-28 第二次撞到，DevTools 实拍坐实）：
+              皮肤那边在 `data-skin-management-frame` 里塞了一层
+              `<div data-skin-backdrop="management" class="absolute inset-0 z-0">`（花海图 + 压暗 overlay），
+              它是**定位元素**（层叠第 6 步），而本 div 原来是 **static**（第 3 步）
+              ⇒ 本层就算 `background-color` 算出来是 `rgb(248,249,251)`，照样被花海盖住，
+              在 DevTools 里看 Computed 一切正常、画面上却是透的。
+              `position: relative` + `z-index: auto` **不建立层叠上下文**，但会把本层拉进第 6 步，
+              又因为它在 DOM 里排在 backdrop **之后** ⇒ 按顺序画在上面，正好盖住。
+              **别改成 `z-[1]` / `z-10`**：那会建立层叠上下文，里面那个 `fixed inset-0 z-10`
+              的「点外面关下拉」遮罩会被关进本层的层叠上下文里，行为和现在不一样。 */}
       <div
-        // ⚠️ **2026-10-26 补挂皮肤接管挂点**（用户：「这块的颜色好像跟咱的主题没任何关系，
-        //   都是黑色，你看下还有啥没挂接的」）。皮肤的 `immersive_shell` 是**按挂点接管 token** 的
-        //   （`src/renderer/components/skin/skinPresentation.css`）：只有挂了这个属性的子树，
-        //   `--lobster-surface` / `--lobster-foreground` / `--lobster-border` 才会被换成皮肤那套。
-        //   本视图原来**什么都没挂** ⇒ 里面的 `bg-surface` / `text-foreground` 取的都是主题默认值
-        //   （浅色下就是白卡黑字），深色皮肤下整块「跟皮肤没关系」就是这个原因。
-        //   ⇒ 与其他管理页（KitsView / SkillsView / McpView / LibraryView / ScheduledTasksView …）
-        //   **同一口径**，别再删。皮肤那侧还会顺手给这层一个 canvas 40% 的透明底，也是预期内的。
-        data-skin-management-page="true"
-        className={`flex h-full min-h-0 flex-col overflow-hidden ${
+        className={`workshop-fixed-classic-light relative flex h-full min-h-0 flex-col overflow-hidden ${
           activeTab === 'board' ? '' : 'px-6'
         }`}
       >
@@ -1337,6 +1467,9 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
           //     （同日先试过管理页那套 `blur` 口径 → 糊成灰被否；又试过半透明面板 → 也被否。
           //      两次都别再走：**顶栏保持无底**。真要压背后的花盘，只能从花海底图那边想办法。）
           //     ⚠️ 浅色模式下顶栏本来就是透明的，这条口径对它没有影响。
+          //   ⚠️ **2026-10-28 起上面整段变成历史注记**：工坊固定经典浅色后，背后不再有花海，
+          //     「透出花盘发浅」的现场没了；结论不变 —— 顶栏依旧**不加底、不挂 `blur` 那套**。
+          //     别因为"现在背景是干净的"就顺手补个 `bg-*`：设计稿里顶栏与内容区同底，补了反而多一道色差。
           className={`flex shrink-0 items-center gap-3 pb-3 pt-4 ${activeTab === 'board' ? 'px-6' : ''}`}
         >
           <div className="flex min-w-0 flex-1 items-center">
@@ -1368,13 +1501,20 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
           </div>
 
           <div className="flex min-w-0 flex-1 items-center justify-end gap-3">
-            {/* 扫描状态角标：只有两种状态要说话 —— 引擎从没扫过（尚未扫描）、
-                扫了但还有会话没审完（扫描中）。都扫完了就整个不渲染。
-                判据走引擎侧字段：`hasScanned=false` → 尚未扫描；`hasMore=true` → 扫描中。 */}
-            {history && (!history.hasScanned || history.hasMore) && (
+            {/* 扫描状态角标：只有两种状态要说话 —— 尚未扫描、扫描中。
+                都扫完了（开态下）就整个不渲染。
+                ⚠️ **开关关着时这块也要在，只是退回灰态「尚未扫描」**（2026-10-28 用户口径：
+                「开关的时候，**只改这块的状态**」）。即拨开关时这里的文案与配色跟着切，
+                **整块不消失** —— 别再用 `autonomousOn` 把它整块摘掉（那是上一版的错解法）。
+                为什么必须读开关：`hasScanned` / `hasMore` 都是引擎侧**累计量**，不是「此刻在不在扫」。
+                `hasScanned` 扫过一次就永久 true，`hasMore` 只要还有更旧的会话没审完也永久 true
+                ⇒ 单看它们，关掉自主进化之后角标照样亮着蓝色的「扫描中」（用户截图打回的那个 bug）。
+                判据统一收在 `scanBadgeActive`（见组件上方那段注释）。
+                外层条件：关态恒渲染；开态沿用原设计「扫完全部就不显示」。 */}
+            {history && (!autonomousOn || !history.hasScanned || history.hasMore) && (
               <span
                 className={`flex shrink-0 items-center gap-1.5 text-[12px] font-normal leading-[20px] max-[960px]:hidden ${
-                  history.hasScanned ? 'text-primary' : 'text-[#868686]'
+                  scanBadgeActive ? 'text-primary' : 'text-[#868686]'
                 }`}
               >
                 {/* 这颗点**两种状态各一套色**（设计稿 2026-10-23 分两次给的）：
@@ -1393,21 +1533,26 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
                     `#9CA3AF`），跟设计稿的 T3/T5 中性灰对不上。 */}
                 {/* 【2026-10-26 用户口径】拨开自主进化那一刻这一枪就在飞（`scanning`）—— 角标要
                     立刻变「扫描中」，而不是停在「尚未扫描」干等引擎把结果报回来。
-                    状态就落在这块角标上，**不加按钮**。`history.hasScanned` 那半是原有的逻辑
-                    （引擎侧扫过之后一直是「扫描中」），两者取或。 */}
+                    状态就落在这块角标上，**不加按钮**。
+                    【2026-10-28】这里的判据从 `scanning || history.hasScanned` 改成
+                    `scanBadgeActive`（= 开关开着 且 上述两者之一）：关掉开关时文案与配色
+                    **一起退回灰态「尚未扫描」**，而不是整块摘掉。三处（文字色 / 圆点 / 文案）
+                    必须同源，别再各写一份表达式。 */}
                 <span
                   className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                    scanning || history.hasScanned
+                    scanBadgeActive
                       ? 'border border-surface bg-primary shadow-[0px_0px_4px_2px_rgba(41,74,251,0.15)]'
                       : 'bg-[#B5B5B5]'
                   }`}
                   aria-hidden="true"
                 />
-                {scanning || history.hasScanned ? '扫描中' : '尚未扫描'}
+                {scanBadgeActive ? '扫描中' : '尚未扫描'}
               </span>
             )}
             {/* 「自主进化」这块离左侧 20px。外层容器已有 gap-3(12px)，这里补 ml-2(8px) 凑够 20。
-                2026-10-26：它左边是「扫描中/尚未扫描」角标（开关关着时角标也不渲染，左边退回更前面）。
+                2026-10-26：它左边是「扫描中/尚未扫描」角标。
+                ⚠️ 2026-10-28 更正：**开关关着时角标不消失，会退回灰态「尚未扫描」一直占位**
+                （用户口径「只改这块的状态」）—— 所以这 8px 的左边永远是这个角标，别按旧注释当它会消失。
                 这 8px 挂在 label 上跟着「自主进化」走，间距口径不变。
                 2026-10-27：【需求方】门槛小字挂在开关正下方（见下），所以这里多包一层 `flex-col`，
                 **`ml-2` 从 label 挪到本层** —— 好让「自主进化」和下面那行灰字左对齐；
@@ -1674,10 +1819,21 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
                 那段判断是为了避让它跟卡片外阴影叠加（用户提的"通过阴影实现"），
                 但阴影方案整体被否掉了（原因见 `index.css` 那段），阴影一撤就没有可叠的东西。
                 ⇒ **本层无条件挂（非看板 tab 都挂）**，有数据没数据都在。
-                挂点判据就是 `activeTab === 'board' ? '' : ...`，**别再往里面加 `pendingProposals` 之类**。 */}
+                挂点判据就是 `activeTab === 'board' ? '' : ...`。
+              ⚠️ **2026-10-28 新增一个例外：扫描舞台（`autonomousOn && proposals.length === 0`）不挂**。
+                用户原话：「加载这个动画的时候，去掉周围的渐变背景色，是白色」
+                —— 空态那屏只有文案卡 + 扫描动画，两段紫往外铺成了整屏的"雾"，
+                跟动画本身抢视觉；去掉后露出的是工坊整屏底色（`#fff`，见 `index.css` 里本类的
+                `background-color` —— **必须是纯白**，扫描视频本身就是白底，浅灰白会压出一个白方框）。
+                · 判据必须与 `ProposalBoard` 里那支三元**逐字一致**
+                  （`autonomousEnabled && !hasAnyProposal`，Props 就是从这里的 `autonomousOn` /
+                  `proposals.length > 0` 传下去的）：两处一旦不同步，
+                  就会出现「动画出来了、紫雾还在」或者「动画没了、紫雾也没了」。
+                · ⚠️ 上面那句「别再往里面加 pendingProposals 之类」说的是**当年**为了避让卡片外阴影
+                  （阴影方案已被否掉）；这次是产品点名要的例外，不冲突 —— 但**别再往里加第三种条件**。 */}
         <div
           className={`flex min-h-0 w-full flex-1 flex-col ${
-            activeTab === 'board'
+            activeTab === 'board' || (autonomousOn && proposals.length === 0)
               ? ''
               : 'bg-[radial-gradient(47%_25%_at_50%_110%,color-mix(in_srgb,var(--lobster-primary)_20%,transparent)_0%,#294afb00_100%),radial-gradient(40%_43%_at_50%_53%,color-mix(in_srgb,var(--lobster-primary)_30%,transparent)_0%,#ffffff00_100%)]'
           }`}

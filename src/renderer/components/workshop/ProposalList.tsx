@@ -27,7 +27,10 @@
  */
 import React, { useMemo, useState } from 'react';
 
-import type { SkillProposalInspectResult, SkillProposalManifestEntry } from '../../../shared/skills/workshop';
+import type {
+  SkillProposalInspectResult,
+  SkillProposalManifestEntry,
+} from '../../../shared/skills/workshop';
 import ProposalDetail from './ProposalDetail';
 import {
   displayProposalSkillName,
@@ -41,6 +44,10 @@ import {
   recencyGroupOf,
   SKILL_PROPOSAL_STATUS_LABEL,
 } from './proposalView';
+
+/** 看板空态插画（`public/skill/noData.webp`，480×325 的两倍图）。
+    跟同目录其它素材一样用 `BASE_URL` 拼，别写死 `/skill/...`（生产环境 vite base 是 `./`）。 */
+const EMPTY_IMAGE = `${import.meta.env.BASE_URL}skill/noData.webp`;
 
 interface ProposalListProps {
   proposals: SkillProposalManifestEntry[];
@@ -81,11 +88,11 @@ const ProposalList: React.FC<ProposalListProps> = ({
   const [search, setSearch] = useState('');
 
   const countOf = (key: ProposalTabKey): number =>
-    key === 'all' ? proposals.length : proposals.filter((p) => p.status === key).length;
+    key === 'all' ? proposals.length : proposals.filter(p => p.status === key).length;
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return proposals.filter((p) => {
+    return proposals.filter(p => {
       if (activeTab !== 'all' && p.status !== activeTab) return false;
       if (!q) return true;
       // 搜索要匹配**用户看到的标题**：引擎的 title 是 `Create X` / `Update X` 机器串，
@@ -100,16 +107,16 @@ const ProposalList: React.FC<ProposalListProps> = ({
 
   const groups = useMemo(
     () =>
-      RECENCY_GROUP_ORDER.map((name) => ({
+      RECENCY_GROUP_ORDER.map(name => ({
         name,
-        items: filtered.filter((p) => recencyGroupOf(p.updatedAt) === name),
-      })).filter((g) => g.items.length > 0),
+        items: filtered.filter(p => recencyGroupOf(p.updatedAt) === name),
+      })).filter(g => g.items.length > 0),
     [filtered],
   );
 
-  const flat = useMemo(() => groups.flatMap((g) => g.items), [groups]);
+  const flat = useMemo(() => groups.flatMap(g => g.items), [groups]);
   // 选中项可能因为切 tab 掉出当前列表，此时回落到第一条，避免右侧空着。
-  const selected = flat.find((p) => p.id === selectedId) ?? flat[0] ?? null;
+  const selected = flat.find(p => p.id === selectedId) ?? flat[0] ?? null;
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -133,7 +140,7 @@ const ProposalList: React.FC<ProposalListProps> = ({
             gap 改成：8px」）—— 这是**胶囊之间的间距**，跟下面内容容器那个被删掉的 `gap-6`
             是**两处不同的东西**（那个是左右两栏之间的间距）。**别把两个 `gap` 混着改**。 */}
       <div className="scrollbar-hidden flex shrink-0 items-center gap-2 overflow-x-auto border-b border-border px-6 pb-4">
-        {PROPOSAL_TABS.map((tab) => {
+        {PROPOSAL_TABS.map(tab => {
           const active = activeTab === tab.key;
           return (
             <button
@@ -169,8 +176,46 @@ const ProposalList: React.FC<ProposalListProps> = ({
               **这条随 2026-10-26 撤掉 `max-[960px]:hidden` 一起作废**（见文件头）：
               窄屏下左栏只是收窄，右栏始终跟它并排，`gap-6` 这条「无间隙」的结论**不受影响**
               （两栏本来就是靠各自的 padding 隔开的）。 */}
-      <div className="flex min-h-0 flex-1">
-        {/* 左：搜索 + 分组列表。**2026-10-26 起窄屏不再隐藏、只收窄**（见文件头与下面那段）。
+      {/* ⚠️ **2026-10-28 新增：整个看板区在「当前 tab 没数据」时整块换成空态插画**。
+          用户截图定的版式：插画居中 + 底下一行「暂无待处理的Skills」，
+          **左栏（搜索 + 列表）和右侧「选择左侧提案查看详情」占位都不展示**。
+          用户原话：「看板没数据的时候：`workshop-proposal-rail ...`、
+          `mx-auto flex w-full ... 选择左侧提案查看详情` 这块应该不展示」。
+
+          ⚠️ 判据是 **`flat.length === 0`（过滤后的当前 tab 结果）**，不是 `proposals.length`：
+          用户明确要「当前 tab 没数据就显示」，所以点「已拒绝 (0)」这种空 tab 也要出插画，
+          哪怕「全部」里还有东西。文案则**固定这一句、不随 tab 变**（同一次确认的）。
+
+          ⚠️ 两个**必须排除**的情况，少一个就会出真机事故：
+          · `listLoading` —— 引擎冷启动 20~40s 期间列表还是空的，这时候说「暂无」是误导
+            （同文件里那条「加载中不说没有符合条件」的旧口径）。加载中仍走原两栏，
+            左栏显示 spinner + 「正在加载提案…」。
+          · 搜索词非空 —— 用户在搜索框里打了字、结果为空，这时候把搜索框一起藏掉，
+            他就**没法清空搜索**了，界面直接卡死在这屏。搜索无结果仍走原两栏的左栏提示。
+          ⚠️ 拉取失败（`listError`）**不需要在这里判**：本组件根本没有这个 prop，
+            上层 `WorkshopView` 在 `listError && proposals.length === 0` 时渲染的是自己的
+            错误块 + 重试按钮，压根不会渲染本组件。别为一个不存在的状态加分支。
+
+          插画规格（用户给的）：**宽 240px、高度自适应**（素材 480×325 两倍图 ⇒ 逻辑 240×162.5），
+          与下方文字间距 **16px**（`mb-4`）。
+          文字规格（设计稿给的）：13px / 400 / 行高 24px / `#868686`。
+          `text-justify` 按规格写上 —— 跟扫描舞台那张卡片同一个已知空转（单行不拉伸），
+          视觉等同左对齐，别改成 `text-align-last` 那是另一个决定。 */}
+      {flat.length === 0 && !listLoading && !search.trim() ? (
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center">
+          <img
+            src={EMPTY_IMAGE}
+            alt=""
+            aria-hidden="true"
+            className="mb-4 w-[240px] max-w-full select-none"
+          />
+          <p className="text-justify text-[13px] font-normal leading-6 text-[#868686]">
+            暂无待处理的Skills
+          </p>
+        </div>
+      ) : (
+        <div className="flex min-h-0 flex-1">
+          {/* 左：搜索 + 分组列表。**2026-10-26 起窄屏不再隐藏、只收窄**（见文件头与下面那段）。
             ⚠️ **2026-10-23 加了右侧分割线**（用户给了 `border-width: 0 1px 0 0` +
             `#EBEBEB`）⇒ `border-r border-[#EBEBEB]`。
             · 这条线挂在**本元素**上（不是父级的 `gap`/伪元素）⇒ 整列隐藏时它会一起消失、
@@ -212,18 +257,18 @@ const ProposalList: React.FC<ProposalListProps> = ({
                 **栏宽 − 卡片必须 ≥ 49**（= `px-6`×2 + 1px 边框），这条约束在 CSS 里已验算。
               · ⚠️ **`max-[960px]:hidden` 同批撤掉了**：收窄断点落在隐藏区间内，
                 不撤则那条响应式在真机上永远看不到（理由见文件头）。⇒ 窄屏改成收窄、不再隐藏。 */}
-        <div className="workshop-proposal-rail flex shrink-0 flex-col border-r border-[#EBEBEB] py-4 px-6">
-          <div className="relative mb-4 shrink-0">
-            {/* 图标 2026-10-23 换成项目自己的图标字体（用户点名 `icon-NW_icon_sousuo`，
+          <div className="workshop-proposal-rail flex shrink-0 flex-col border-r border-[#EBEBEB] py-4 px-6">
+            <div className="relative mb-4 shrink-0">
+              {/* 图标 2026-10-23 换成项目自己的图标字体（用户点名 `icon-NW_icon_sousuo`，
                 16×16、色 `#868686`）—— 原来是 heroicons 的 `MagnifyingGlassIcon`
                 （`h-4 w-4` + `text-[#B5B5B5]`）。**尺寸碰巧都是 16**，但色从 T5 提到了 T4。
                 写法跟 `WorkshopView` 顶栏那两个 tab 图标一致（`iconfont` + `icon-NW_icon_*`
                 + `text-[16px] leading-none`）；图标字体是文本，所以尺寸走 `text-[16px]` 而不是 `h-4 w-4`。 */}
-            <i
-              className="iconfont icon-NW_icon_sousuo pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[16px] leading-none text-[#868686]"
-              aria-hidden="true"
-            />
-            {/* 输入框（2026-10-23 用户给的自动布局导出）：`h 32 / radius 8 / padding 0 12 / gap 8 / 白底 / 1px #EBEBEB`。
+              <i
+                className="iconfont icon-NW_icon_sousuo pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[16px] leading-none text-[#868686]"
+                aria-hidden="true"
+              />
+              {/* 输入框（2026-10-23 用户给的自动布局导出）：`h 32 / radius 8 / padding 0 12 / gap 8 / 白底 / 1px #EBEBEB`。
                 原来是 `h-10`(40) + `rounded-xl`(12)。
                 · **左侧留位 `pl-9`(36px) 保留**：设计稿是 `padding 0 12` → 图标 16 → `gap 8`，
                   文字正好从 `12+16+8 = 36` 起 —— 跟 `pl-9` 精确对上，别改成 `pl-3`。
@@ -233,42 +278,42 @@ const ProposalList: React.FC<ProposalListProps> = ({
                   颜色太深了，浅一点」）—— 原来是 `focus:ring-primary`（实心主色 `#294afb`），
                   现在是 **`focus:ring-primary/30`**（主色 30% alpha）。**只调浓度、没动 1px 宽度**。
                   还嫌深就 `/20`。 */}
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="搜索技能"
-              className="h-8 w-full rounded-lg border border-[#EBEBEB] bg-surface pl-9 pr-3 text-[13px] text-foreground placeholder-[#B5B5B5] focus:outline-none focus:ring-1 focus:ring-primary/30"
-            />
-          </div>
+              <input
+                type="text"
+                value={search}
+                onChange={e => setSearch(e.target.value)}
+                placeholder="搜索技能"
+                className="h-8 w-full rounded-lg border border-[#EBEBEB] bg-surface pl-9 pr-3 text-[13px] text-foreground placeholder-[#B5B5B5] focus:outline-none focus:ring-1 focus:ring-primary/30"
+              />
+            </div>
 
-          {/* 滚动条隐藏（2026-10-23 用户：「`min-h-0 flex-1 overflow-y-auto`，这个滚动条隐藏」）
+            {/* 滚动条隐藏（2026-10-23 用户：「`min-h-0 flex-1 overflow-y-auto`，这个滚动条隐藏」）
               —— 走项目自己的 `scrollbar-hidden`（跟顶部 tab 行那处同一个类，不是新造）。
               顺带把 `w-[276px]` 的隐患也解了：没有滚动条占位，
               可视宽就是 279px（328 − 1px 右边框 − `px-6` 的 24×2），276 放得下、不会冒横向滚动条。
               ⚠️ **这个 279 是「栏宽 328」算出来的**，栏宽一动它就跟着动。
               ⚠️ 别的滚动区（`ProposalBoard` 大卡列、`ProposalDetail` 正文块）
               **类串跟这条不一样，没跟着改** —— 他只念了这一条。 */}
-          <div className="scrollbar-hidden min-h-0 flex-1 overflow-y-auto">
-            {flat.length === 0 ? (
-              <div className="flex h-full items-center justify-center rounded-xl border border-dashed border-border px-4 text-center text-[13px] text-secondary">
-                {listLoading ? (
-                  <span className="flex items-center gap-2">
-                    <span className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent" />
-                    正在加载提案…
-                  </span>
-                ) : activeTab === 'quarantined' ? (
-                  '没有已隔离的提案。提案在应用前重跑安全扫描未通过时才会被隔离。'
-                ) : activeTab === 'stale' ? (
-                  '没有已过时的提案。目标技能或支持文件在提案生成后被改动过，才会标记为已过时。'
-                ) : (
-                  '没有符合条件的提案'
-                )}
-              </div>
-            ) : (
-              groups.map((group) => (
-                <div key={group.name} className="mb-4 last:mb-0">
-                  {/* ⚠️ 注释**只能写在元素内部**（也就是这儿）—— 上面 `=> (` 之后是
+            <div className="scrollbar-hidden min-h-0 flex-1 overflow-y-auto">
+              {flat.length === 0 ? (
+                <div className="flex h-full items-center justify-center rounded-xl border border-dashed border-border px-4 text-center text-[13px] text-secondary">
+                  {listLoading ? (
+                    <span className="flex items-center gap-2">
+                      <span className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent" />
+                      正在加载提案…
+                    </span>
+                  ) : activeTab === 'quarantined' ? (
+                    '没有已隔离的提案。提案在应用前重跑安全扫描未通过时才会被隔离。'
+                  ) : activeTab === 'stale' ? (
+                    '没有已过时的提案。目标技能或支持文件在提案生成后被改动过，才会标记为已过时。'
+                  ) : (
+                    '没有符合条件的提案'
+                  )}
+                </div>
+              ) : (
+                groups.map(group => (
+                  <div key={group.name} className="mb-4 last:mb-0">
+                    {/* ⚠️ 注释**只能写在元素内部**（也就是这儿）—— 上面 `=> (` 之后是
                       **箭头函数的返回位置**，直接挂 JSX 注释会被当成对象字面量/语句块，
                       TS1005/TS1381 一串报错（我这次就是这么写坏的，跟 `ProposalList`
                       空态那次是同一个坑：**大括号注释不是哪里都能放**）。
@@ -276,96 +321,96 @@ const ProposalList: React.FC<ProposalListProps> = ({
                       这块上间距 16px」）—— 原来是 `mb-5` = 20px。他说的「上间距」我按
                       **组与组的间距**落（`mb-4` + `last:mb-0` 跟「每组 `margin-top: 16`」
                       在渲染上等效，且不会让末尾多出一段空白）。 */}
-                  {/* 分组头：左组名、右「N Skills」。
+                    {/* 分组头：左组名、右「N Skills」。
                       两边都是中性灰精确值（主题的 secondary/muted 偏蓝，对不上设计稿）。
                       ⚠️ **2026-10-23 用户把下面那道 1px 横线去掉了**（「去掉这个下边线」）
                       —— 原来是 `border-b border-[#EBEBEB] pb-2`，现在**两个都去掉**
                       （`pb-2` 也去：间距改由下方的 `mt-[15px]` 一处给，两处都留会叠成 23px）。
                       头 → 卡片的间距是 **15px**。 */}
-                  <div className="flex items-baseline justify-between gap-2 text-[12px] leading-4 text-[#868686]">
-                    <span>{group.name}</span>
-                    <span>{group.items.length} Skills</span>
-                  </div>
-                  {/* 分组头 → 列表 **15px**（用户给的数，不是 16）。
+                    <div className="flex items-baseline justify-between gap-2 text-[12px] leading-4 text-[#868686]">
+                      <span>{group.name}</span>
+                      <span>{group.items.length} Skills</span>
+                    </div>
+                    {/* 分组头 → 列表 **15px**（用户给的数，不是 16）。
                       卡片之间 **2px**（`space-y-0.5`，用户：「卡片下间距 2px」，没改，别动）。 */}
-                  <div className="mt-[15px] space-y-0.5">
-                    {group.items.map((item) => {
-                      const isSelected = selected?.id === item.id;
-                      return (
-                        <button
-                          key={item.id}
-                          type="button"
-                          onClick={() => onSelect(item.id)}
-                          // 选中项：浅灰底 + 圆角，右侧一条**贴着右边缘的黑色竖条**。
-                          // `relative` 是给竖条定位用的（它是绝对定位，不占流）。
-                          //
-                          // ⚠️ **2026-10-23 用户给了这张卡的完整盒模型**（一整段自动布局导出）：
-                          // `w 276 / h 88 / radius 12 / padding 12 / flex column`，
-                          // 选中底 `#F3F4F6`（设计稿标注是「右侧/对话框下bg」那一档）。
-                          // ⚠️ **高度没写成固定 `h-[88px]`**（用户随后补：「height88 可以去掉，
-                          //   按照内容自动撑大，或者最大高度 88px」）⇒ 落成 **`min-h-[88px]`**：
-                          //   保底 88、内容多就撑开，**两边都不裁**。
-                          //   眼下三行都 `truncate`（单行），所以实际高度恒等于 88，
-                          //   跟固定值等价；换成像样多行时才会体现差别。
-                          // ⚠️ 88 这个数是能对上的，**别随手改任一项**：
-                          //   padding 12×2 + 状态行 16 + `mt-1.5`(6) + 标题 22
-                          //   + `mt-0.5`(2) + 描述 18 = **88** ✓
-                          // ⚠️ 所以**行间距不是统一的 gap**：状态行→标题 6px、标题→描述 **2px**
-                          //   （用户：「这块上下间距 6，2px」）。**别合并成一个父级 gap** ——
-                          //   合并成 6px 会让高度变成 96，跟设计稿差一档。
-                          // ⚠️ `#F3F4F6` 跟主题的 `--lobster-surface-raised`（`#F0F1F4`）**不是一个值**，
-                          //   用户点名要 `#F3F4F6` ⇒ 写精确值、不走 token（深色主题下会偏亮，已知欠账）。
-                          //   `rounded-xl` = 12px；`p-3` = 12px。
-                          // ⚠️ `w-[276px]` 是按设计稿写的**固定宽**（他给的自动布局导出里就是这个数）。
-                          //   **它跟父栏宽度是配对的**，改动任一侧前先算一遍：
-                          //   父栏 `w-[328px]` − 1px 右边框 − `px-6`(24×2) = **279**，余 3px。
-                          //   （2026-10-23 栏宽就是为保住这个 276、一路从 280 加到 328 的。）
-                          // ⚠️ **2026-10-26 这个宽度类已从 TSX 删掉、搬进 index.css**
-                          //   （`workshop-proposal-card`）：先落成窄屏那一档 `max-[800px]:w-[151px]`
-                          //   （父栏同批 `max-[800px]:w-[200px]`，151 = 200 − 48 − 1，他被 200 逼着从
-                          //   156 改过来的），随后因为「800 以上慢慢展开时会一下弹出」改成
-                          //   **跟父栏配对的连续公式**（`clamp(151px, …, 276px)`）。
-                          //   ⇒ **别在这儿再加 `w-[...]` 回去**：加了就是两套值打架。
-                          //   公式与验算在 index.css 那段注释里，改值去那儿。
-                          className={`workshop-proposal-card relative flex min-h-[88px] shrink-0 flex-col rounded-xl p-3 text-left transition-colors ${
-                            isSelected ? 'bg-[#F3F4F6]' : 'hover:bg-[#F3F4F6]/60'
-                          }`}
-                        >
-                          {isSelected && (
-                            // 选中竖条：设计稿 2026-10-23 给了精确值 `3 × 24 / radius 99 /
-                            // background #000000`（标注「文字/T1」⇒ 色走 token `bg-foreground`，
-                            // 跟标题同一档口径）。
-                            // ⚠️ 原来是 `h-10 w-1`（40×4），**两个数都改小了**；
-                            // `right-1` / `top-1/2 -translate-y-1/2` 这次没动（他没给位置）。
-                            <span
-                              aria-hidden="true"
-                              className="absolute right-1 top-1/2 h-6 w-[3px] -translate-y-1/2 rounded-full bg-foreground"
-                            />
-                          )}
-                          <span className="flex items-center justify-between gap-2">
-                            {/* 状态行：12px / 字重 500 / 行高 16px（共用规格，颜色按状态给）。
+                    <div className="mt-[15px] space-y-0.5">
+                      {group.items.map(item => {
+                        const isSelected = selected?.id === item.id;
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            onClick={() => onSelect(item.id)}
+                            // 选中项：浅灰底 + 圆角，右侧一条**贴着右边缘的黑色竖条**。
+                            // `relative` 是给竖条定位用的（它是绝对定位，不占流）。
+                            //
+                            // ⚠️ **2026-10-23 用户给了这张卡的完整盒模型**（一整段自动布局导出）：
+                            // `w 276 / h 88 / radius 12 / padding 12 / flex column`，
+                            // 选中底 `#F3F4F6`（设计稿标注是「右侧/对话框下bg」那一档）。
+                            // ⚠️ **高度没写成固定 `h-[88px]`**（用户随后补：「height88 可以去掉，
+                            //   按照内容自动撑大，或者最大高度 88px」）⇒ 落成 **`min-h-[88px]`**：
+                            //   保底 88、内容多就撑开，**两边都不裁**。
+                            //   眼下三行都 `truncate`（单行），所以实际高度恒等于 88，
+                            //   跟固定值等价；换成像样多行时才会体现差别。
+                            // ⚠️ 88 这个数是能对上的，**别随手改任一项**：
+                            //   padding 12×2 + 状态行 16 + `mt-1.5`(6) + 标题 22
+                            //   + `mt-0.5`(2) + 描述 18 = **88** ✓
+                            // ⚠️ 所以**行间距不是统一的 gap**：状态行→标题 6px、标题→描述 **2px**
+                            //   （用户：「这块上下间距 6，2px」）。**别合并成一个父级 gap** ——
+                            //   合并成 6px 会让高度变成 96，跟设计稿差一档。
+                            // ⚠️ `#F3F4F6` 跟主题的 `--lobster-surface-raised`（`#F0F1F4`）**不是一个值**，
+                            //   用户点名要 `#F3F4F6` ⇒ 写精确值、不走 token（深色主题下会偏亮，已知欠账）。
+                            //   `rounded-xl` = 12px；`p-3` = 12px。
+                            // ⚠️ `w-[276px]` 是按设计稿写的**固定宽**（他给的自动布局导出里就是这个数）。
+                            //   **它跟父栏宽度是配对的**，改动任一侧前先算一遍：
+                            //   父栏 `w-[328px]` − 1px 右边框 − `px-6`(24×2) = **279**，余 3px。
+                            //   （2026-10-23 栏宽就是为保住这个 276、一路从 280 加到 328 的。）
+                            // ⚠️ **2026-10-26 这个宽度类已从 TSX 删掉、搬进 index.css**
+                            //   （`workshop-proposal-card`）：先落成窄屏那一档 `max-[800px]:w-[151px]`
+                            //   （父栏同批 `max-[800px]:w-[200px]`，151 = 200 − 48 − 1，他被 200 逼着从
+                            //   156 改过来的），随后因为「800 以上慢慢展开时会一下弹出」改成
+                            //   **跟父栏配对的连续公式**（`clamp(151px, …, 276px)`）。
+                            //   ⇒ **别在这儿再加 `w-[...]` 回去**：加了就是两套值打架。
+                            //   公式与验算在 index.css 那段注释里，改值去那儿。
+                            className={`workshop-proposal-card relative flex min-h-[88px] shrink-0 flex-col rounded-xl p-3 text-left transition-colors ${
+                              isSelected ? 'bg-[#F3F4F6]' : 'hover:bg-[#F3F4F6]/60'
+                            }`}
+                          >
+                            {isSelected && (
+                              // 选中竖条：设计稿 2026-10-23 给了精确值 `3 × 24 / radius 99 /
+                              // background #000000`（标注「文字/T1」⇒ 色走 token `bg-foreground`，
+                              // 跟标题同一档口径）。
+                              // ⚠️ 原来是 `h-10 w-1`（40×4），**两个数都改小了**；
+                              // `right-1` / `top-1/2 -translate-y-1/2` 这次没动（他没给位置）。
+                              <span
+                                aria-hidden="true"
+                                className="absolute right-1 top-1/2 h-6 w-[3px] -translate-y-1/2 rounded-full bg-foreground"
+                              />
+                            )}
+                            <span className="flex items-center justify-between gap-2">
+                              {/* 状态行：12px / 字重 500 / 行高 16px（共用规格，颜色按状态给）。
                                 时间那半边是 12px / normal / 16px / `#B5B5B5`（用户单独确认过，
                                 已经是这个值，别被这里的 `font-medium` 顺带改掉 —— 它是兄弟节点）。 */}
-                            <span className="flex min-w-0 items-center gap-1.5 text-[12px] font-medium leading-4">
-                              <span
-                                className={`h-2 w-2 shrink-0 rounded-full border border-white ${listStatusDotClass(item.status)}`}
-                                aria-hidden="true"
-                              />
-                              <span className={`truncate ${listStatusTextClass(item.status)}`}>
-                                {SKILL_PROPOSAL_STATUS_LABEL[item.status]}
+                              <span className="flex min-w-0 items-center gap-1.5 text-[12px] font-medium leading-4">
+                                <span
+                                  className={`h-2 w-2 shrink-0 rounded-full border border-white ${listStatusDotClass(item.status)}`}
+                                  aria-hidden="true"
+                                />
+                                <span className={`truncate ${listStatusTextClass(item.status)}`}>
+                                  {SKILL_PROPOSAL_STATUS_LABEL[item.status]}
+                                </span>
+                              </span>
+                              <span className="shrink-0 text-[12px] leading-4 text-[#B5B5B5]">
+                                {formatListAge(item.updatedAt)}
                               </span>
                             </span>
-                            <span className="shrink-0 text-[12px] leading-4 text-[#B5B5B5]">
-                              {formatListAge(item.updatedAt)}
-                            </span>
-                          </span>
-                          {/* 标题：14px / 500 / 22px。色走 token `text-foreground`
+                            {/* 标题：14px / 500 / 22px。色走 token `text-foreground`
                               （设计稿标注是「文字/T1」= `#000000`，但 T1 这一档按本模块既定口径
                               **走 token、让深色主题翻**；T2 以下的精确值才写死）。 */}
-                          <span className="mt-1.5 block truncate text-[14px] font-medium leading-[22px] text-foreground">
-                            {displayProposalTitle(item.title)}
-                          </span>
-                          {/* 副标题 = **技能名的中文**（2026-10-26 用户：「这块内容挂接的不对，
+                            <span className="mt-1.5 block truncate text-[14px] font-medium leading-[22px] text-foreground">
+                              {displayProposalTitle(item.title)}
+                            </span>
+                            {/* 副标题 = **技能名的中文**（2026-10-26 用户：「这块内容挂接的不对，
                               应该是副标题，技能名称的翻译，结果现在是正文翻译了」——
                               ⇒ 这行原来挂的是 `description`（正文），挂错了）。
                               实现**复用**「待处理」那张大卡副标题那一行的 `displayProposalSkillName`
@@ -374,20 +419,20 @@ const ProposalList: React.FC<ProposalListProps> = ({
                               字阶不变：12px / normal / 18px / `#868686`（文字/T4）——
                               用户只说了挂接内容不对，样式没让改。
                               描述**不在本卡渲染**（这张是窄栏的紧凑卡，两行文字就是标题 + 副标题）。 */}
-                          <span className="mt-0.5 block truncate text-[12px] leading-[18px] text-[#868686]">
-                            {displayProposalSkillName(item)}
-                          </span>
-                        </button>
-                      );
-                    })}
+                            <span className="mt-0.5 block truncate text-[12px] leading-[18px] text-[#868686]">
+                              {displayProposalSkillName(item)}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
-                </div>
-              ))
-            )}
+                ))
+              )}
+            </div>
           </div>
-        </div>
 
-        {/* 右：提案详情。空态占位跟 `ProposalDetail` 的根容器用**同一组宽度类**
+          {/* 右：提案详情。空态占位跟 `ProposalDetail` 的根容器用**同一组宽度类**
             （`mx-auto w-full min-w-0 max-w-[972px] flex-1`），否则有没有选中项，右栏宽度会跳一下。
             ⚠️ **2026-10-23 详情加了封顶 `max-w-[972px] mx-auto`（左右留白）后这里必须跟着加**
             —— 这条配对关系是本文件里唯一容易漏的地方，改一边就得改另一边。
@@ -395,24 +440,25 @@ const ProposalList: React.FC<ProposalListProps> = ({
             写进去会直接是语法错误（TS1005/TS1381）。
             ⚠️ 也别在这段注释正文里写出 JSX 注释的**字面开闭标记**：里面的结束标记会把注释
             提前闭合掉，后面半句就变成代码了（这一版第一次就是这么写坏的）。 */}
-        {selected ? (
-          <ProposalDetail
-            entry={selected}
-            detail={detail}
-            detailLoading={detailLoading}
-            detailError={detailError}
-            busy={busy}
-            engineStarting={engineStarting}
-            onApply={onApply}
-            onAdjust={onAdjust}
-            onReject={onReject}
-          />
-        ) : (
-          <div className="mx-auto flex w-full min-w-0 max-w-[972px] flex-1 items-center justify-center py-4 px-5 text-[13px] text-secondary">
-            选择左侧提案查看详情
-          </div>
-        )}
-      </div>
+          {selected ? (
+            <ProposalDetail
+              entry={selected}
+              detail={detail}
+              detailLoading={detailLoading}
+              detailError={detailError}
+              busy={busy}
+              engineStarting={engineStarting}
+              onApply={onApply}
+              onAdjust={onAdjust}
+              onReject={onReject}
+            />
+          ) : (
+            <div className="mx-auto flex w-full min-w-0 max-w-[972px] flex-1 items-center justify-center py-4 px-5 text-[13px] text-secondary">
+              选择左侧提案查看详情
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 };

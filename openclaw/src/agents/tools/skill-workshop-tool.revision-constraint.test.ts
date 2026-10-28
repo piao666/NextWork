@@ -55,6 +55,13 @@ describe("skill_workshop operator revision constraint", () => {
       (revisionTool.parameters as { properties: { action: { enum: string[] } } }).properties.action
         .enum,
     ).toEqual(["inspect", "revise"]);
+    // 2026-10-28：修订模式**不许**再声明 `collection`。现场（15:36 那轮「调整技能提案」）：
+    // 模型把新正文写进 collection[].content，revise 分支根本不读它，
+    // 于是 `requires at least one changed field` 连撞 12 次被 runaway 保护掐掉整轮。
+    // 这条断言就是那次事故的回归闸：schema 里看得见 collection，模型就有走岔的入口。
+    expect(
+      (revisionTool.parameters as { properties: Record<string, unknown> }).properties,
+    ).not.toHaveProperty("collection");
     await expect(revisionTool.execute("inspect", { action: "inspect" })).resolves.toMatchObject({
       details: { id: reviewed.id, revisionHash: reviewed.revisionHash },
     });

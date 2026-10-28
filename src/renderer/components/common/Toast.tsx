@@ -10,6 +10,13 @@ interface ToastProps {
 
 const Toast: React.FC<ToastProps> = ({ message, type = 'success', duration = 2000, onClose, position = 'top-center' }) => {
   useEffect(() => {
+    // `duration <= 0` = **常驻，不自动关闭**。
+    // 这个分支原本是给工坊调样式临时加的（配合样板一直挂着看间距），那个调试开关已经删了，
+    // **当前没有任何调用方传 0**。机制本身保留：以后要盯住某条提示（比如排查一闪而过的
+    // 报错）时，传 0 就能让它停在那儿，比改代码加日志快。
+    // ⚠️ 常驻态**没有手动关闭入口**（本组件没做点击关闭），别在正式提示上传 0，
+    //   否则它会永远糊在界面顶部。
+    if (duration <= 0) return undefined;
     const timer = setTimeout(() => {
       onClose();
     }, duration);
@@ -51,11 +58,32 @@ const Toast: React.FC<ToastProps> = ({ message, type = 'success', duration = 200
           boxShadow: '0px 0px 10px 0px rgba(0, 0, 0, 0.08)'
         }}
       >
+        {/* 【2026-10-28 用户定案】`success` 档图标换成 **iconfont 字体图标**。
+            用户原话：「然后icon用这个，icon-NC_icon_tianjiawancheng，左侧显示，20 * 20」
+            —— 这条是冲着工坊「技能已修改！」那条 toast 说的，但 `success` 档是**全应用共用**的，
+            换一次「技能已修改！」「技能已进化！」以及别处所有 success 提示都跟着换（这是他要的效果：
+            20.png 里「技能已修改！」「技能已进化！」两张稿子用的是同一颗绿勾）。
+            · 原来是 `public/addtoast.svg`（20×20 的**绿实心圆底 + 白色对勾**，两色拼成的图）。
+              换成字体图标后只剩**单色字形**，圆底没有了 —— 这是换字体图标的必然结果，
+              别为了"保留圆底"再套一层 `rounded-full bg-[#06BC64]`。
+            · 类名 `.icon-NC_icon_tianjiawancheng`（content `\e6a6`，见
+              `public/iconfont/iconfont.css:700`）。⚠️ **别抄成带 `1` 的
+              `icon-NC_icon_tianjiawancheng1`** —— 那是另一颗（`employeeIconData.ts` 的 `Success`
+              在用），用户点名的是**不带 1** 的这个。图标字体类名区分大小写与后缀。
+            · 尺寸 20×20 = 上面 `info` 档那颗同规格（`h-5 w-5` + `text-[20px]`），
+              `inline-flex + items-center justify-center` 用来把字形 advance width 收进正方形容器。
+            · **左侧显示**由外层容器的 flex 顺序 + `gap-2` 天然保证（图标在文案之前），
+              不用额外写 `order` / `mr-*`。
+            · 颜色 `#06BC64`：**用户没给**这一档的字色，取的是被替换掉那张 svg 圆底的绿
+              （`addtoast.svg` 里 `fill="#06BC64"`），与 20.png 那颗绿勾同色。
+              写死值不套 token：本 toast 是**恒定浮层**（底在下层写死白），颜色必须跟底配对写死；
+              而且工坊那套「已采纳」色也是 `#06BC64`（见 `proposalView.ts:401` 的注释），同一个绿。
+            · ⚠️ 写了 `text-[#06BC64]` 就必须同步在 `skinPresentation.css` 的
+              `[data-toast-constant="true"]` 挂点下补一条同名豁免 —— 与 `#3A3A3A` 那条同手法。 */}
         {type === 'success' && (
-          <img
-            src={`${import.meta.env.BASE_URL}addtoast.svg`}
-            alt="success"
-            className="w-5 h-5 flex-shrink-0"
+          <i
+            className="iconfont icon-NC_icon_tianjiawancheng inline-flex h-5 w-5 shrink-0 items-center justify-center text-[20px] leading-none text-[#06BC64]"
+            aria-hidden="true"
           />
         )}
         {/* 【2026-10-27 用户定案】`info` 档的图标。
@@ -68,8 +96,8 @@ const Toast: React.FC<ToastProps> = ({ message, type = 'success', duration = 200
             只传 error 与 success）⇒ 补这一档不影响别处。
 
             · 图标走 **iconfont 字体**，不是图片：`public/iconfont/iconfont.css:692` 的
-              `.icon-NC_icon_tishiS`（content `\e6a4`）。与上面 `success` 那张 svg 是两套来源，
-              这里照用户点名的来。
+              `.icon-NC_icon_tishiS`（content `\e6a4`）。
+              （注：`success` 档 2026-10-28 也已从图片换成字体图标，两档现在是同一套来源。）
             · 尺寸对齐上面那张 `w-5 h-5`（20px）；`inline-flex + items-center justify-center`
               是仓内 iconfont 的通用写法（见 `ExecutionIcon` / `Sidebar`），用来把字形的
               advance width 收进正方形容器，免得撑歪这一行的居中。

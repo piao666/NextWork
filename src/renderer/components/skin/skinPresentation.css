@@ -137,6 +137,19 @@
   color: #3a3a3a !important;
 }
 
+/* 【2026-10-28】`success` 档 toast 图标换成字体图标后的绿色 —— `Toast.tsx` 里
+   `icon-NC_icon_tianjiawancheng` 那颗用的 `text-[#06BC64]`（取代原来那张自带绿底的
+   `addtoast.svg`；绿取自那张 svg 的圆底，与 20.png 那颗绿勾同色）。
+   与上面 `#181818` / `#3A3A3A` 两条同挂点、同口径：**底恒为白 ⇒ 图标色必须恒绿**。
+   ⚠️ 查过了：上面那四批重绑里**没有** `#06BC64` —— 所以这条此刻同样是**空转的防御条**，
+      但以后若有人把品牌绿补进重绑名单，没这条就是**白底上的绿被翻成皮肤前景色**。
+   ⚠️ 类名必须与 `Toast.tsx` 里那串逐字一致（`#06BC64` 大写）：Tailwind 的转义类名保留大小写。 */
+[data-skin-presentation="immersive_shell"]
+  [data-skin-management-page="true"]
+  [data-toast-constant="true"] .text-\[\#06BC64\] {
+  color: #06bc64 !important;
+}
+
 /* 浅色底块（卡片选中底 / 输入区底 / chip 底）⇒ 皮肤面板的抬升档 */
 [data-skin-presentation="immersive_shell"]
   [data-skin-management-page="true"]

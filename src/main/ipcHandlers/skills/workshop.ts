@@ -68,6 +68,37 @@ const HISTORY_SCAN_TIMEOUT_MS = 30 * 60_000;
 /** 修订请求同样要起一个完整 agent run，但比全历史扫描轻，2 分钟封顶。 */
 const REQUEST_REVISION_TIMEOUT_MS = 120_000;
 
+/**
+ * 【2026-10-28】修订指令的**硬约束前缀**，与用户填的修订意见拼成一段再发给引擎。
+ *
+ * 为什么要在客户端拼：引擎侧 `buildRevisionAgentInstruction`
+ * （openclaw/src/gateway/server-methods/skills.ts）拼的那段固定指令里**一个字都没提字段名**
+ * —— 只说了 inspect → revise、id/hash 由 run 绑定、不要 apply/reject。而
+ * `skill_workshop` 的 schema 在**所有模式**下都挂着 `collection`
+ * （skill-workshop-tool-schema.ts:175），`proposal_content` 的描述又写着
+ * 「On revise, omit this field to preserve the current body」，模型于是把正文写进了
+ * `collection[].content`。可 revise 分支根本不读 `collection`
+ * （唯一消费点是 reconcile 的 `readCollectionPlanParam`），于是 `reviseSkillProposal`
+ * 的五字段闸直接抛 `Skill proposal revision requires at least one changed field.`。
+ *
+ * 现场（2026-10-28 15:36 那条「调整技能提案」会话）：同一个错误连撞 12 次，
+ * 被 runaway 保护掐掉整轮，界面上只剩一句「连续 12 次工具调用失败」——
+ * 跟真实原因（字段名用错）毫无关系，用户完全无从下手。
+ *
+ * 为什么两边都改：引擎侧那三处（schema 去掉 revise 的 `collection`、`proposal_content`
+ * 描述改写、固定指令补字段名）是根治，但要重建 vendor runtime 才在开发机生效；
+ * 这一段是**立即生效**的兜底，重启 dev 就能验。两处说法必须一致 ——
+ * 改引擎那份指令时记得回来同步这里，别让模型收到互相矛盾的指引。
+ */
+const REVISION_INSTRUCTIONS_PREFIX = [
+  '调用 `skill_workshop` 时请遵守以下约束：',
+  '- `action=revise` 必须至少给出 `proposal_content` / `description` / `goal` / `evidence` 中的一个，否则引擎会直接报错拒绝。',
+  '- 要改技能正文（含 frontmatter）时，把**完整新正文**放进 `proposal_content`，不要用 `collection`；`collection` 只用于 inventory 模式，revise 模式会完全忽略它。',
+  '- `proposal_content` 要给完整正文，不要只给差异片段。',
+  '',
+  '修订意见：',
+].join('\n');
+
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   Boolean(value && typeof value === 'object' && !Array.isArray(value));
 
@@ -243,7 +274,12 @@ export function registerSkillWorkshopHandlers(deps: SkillWorkshopHandlerDeps): v
           agentId: options?.agentId ?? resolved.agentId,
           proposalId: options?.proposalId,
           expectedRevisionHash: options?.expectedRevisionHash,
-          instructions: options?.instructions,
+          // 2026-10-28：如果给用户的修订意见前面拼上字段约束（见 REVISION_INSTRUCTIONS_PREFIX
+          // 的注释，那里写了根因与现场）。用户没写意见时不要拼——空指令会让引擎那边
+          // 收到一段「只有约束、没有要求」的话，模型更不知道该改什么。
+          instructions: options?.instructions?.trim()
+            ? `${REVISION_INSTRUCTIONS_PREFIX}\n${options.instructions}`
+            : options?.instructions,
           sessionKey: resolved.sessionKey,
           sessionId: options?.coworkSessionId,
           idempotencyKey: options?.idempotencyKey,

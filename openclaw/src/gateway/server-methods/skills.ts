@@ -162,12 +162,27 @@ function buildRevisionAgentInstruction(proposal: Awaited<ReturnType<typeof inspe
   if (!proposal) {
     return "";
   }
+  // 2026-10-28 现场事故（「调整技能提案：Create test-helper programmatic import」已自动停止）：
+  // 这段指令原来只讲流程（inspect → revise、id/hash 由 run 绑定、不许 apply/reject），
+  // **一个字都没提参数该写进哪个字段**。修订模式的 schema 当时还挂着 `collection`，
+  // 模型就一路往 collection[].content 里写正文，每次都撞
+  // `Skill proposal revision requires at least one changed field.`，
+  // 12 次后被 runaway 保护掐掉整轮 —— 用户只在界面上看到「连续 12 次工具调用失败」。
+  // ⇒ 这里把字段名写死进指令：正向点名 `proposal_content`，反向点名 `collection` 不可用。
+  // ⚠️ schema 侧（skill-workshop-tool-schema.ts）已让修订模式不再声明 `collection`，
+  //    两处是同一件事的两半，改一处必须看另一处。
   return [
     `Revise Skill Workshop proposal \`${proposal.record.id}\` (${proposal.record.target.skillKey}).`,
     "",
     "Use `skill_workshop` with `action=inspect` first, then `action=revise` for that pending proposal.",
     "The proposal ID and expected revision hash are bound by this run; do not substitute them.",
     "Do not apply, approve, reject, quarantine, or install the proposal.",
+    "",
+    "How to pass the changes to `action=revise`:",
+    "- Give at least one of `proposal_content` / `description` / `goal` / `evidence`. A revise with none of them is rejected outright.",
+    "- To change the skill body (including its frontmatter), pass the COMPLETE new body in `proposal_content` — full file content, not a diff or a change description.",
+    "- Do not use `collection` for this; it is not available in this mode and any content put there is ignored.",
+    "- Only omit `proposal_content` when the requested change is not about body text at all (for example only the description or the evidence).",
     "",
     "Requested changes:",
   ].join("\n");

@@ -1,0 +1,99 @@
+diff --git a/src/skills/workshop/frontmatter.ts b/src/skills/workshop/frontmatter.ts
+index b1c41a0b6..341bef80a 100644
+--- a/src/skills/workshop/frontmatter.ts
++++ b/src/skills/workshop/frontmatter.ts
+@@ -12,6 +12,32 @@ function yamlScalar(value: string): string {
+   return JSON.stringify(value);
+ }
+ 
++/**
++ * 修订依据段的标题。`goal` / `evidence` 在库里是独立字段，历史上**不进 PROPOSAL.md**
++ * ⇒ 修订若只改这两个字段，draft 正文与上一版逐字节相同，apply 到 SKILL.md 也是空操作
++ * （2026-10-28 现场：用户写 test1，模型塞进 evidence，看板/技能页两处都看不到改动）。
++ * 现在这段会随正文一起渲染，apply 时经 stripProposalFrontmatterForSkill 原样进 SKILL.md。
++ */
++const REVISION_CONTEXT_HEADING = "## 修订依据";
++
++/** 把正文里已有的修订依据段剥掉（含标题行的前置换行），避免每次修订越堆越长。 */
++function stripRevisionContextSection(body: string): string {
++  const headingIndex = body.indexOf(`${REVISION_CONTEXT_HEADING}\n`);
++  if (headingIndex < 0) {
++    return body;
++  }
++  return body.slice(0, headingIndex).replace(/\n+$/, "\n");
++}
++
++/** 修订依据段：goal 与 evidence 各占一小段，两者都空时不渲染。 */
++function renderRevisionContextSection(goal?: string, evidence?: string): string {
++  const parts = [
++    goal ? `**目标**：${goal}` : "",
++    evidence ? `**依据**：${evidence}` : "",
++  ].filter(Boolean);
++  return parts.length === 0 ? "" : `${REVISION_CONTEXT_HEADING}\n\n${parts.join("\n\n")}\n`;
++}
++
+ /** Renders proposal markdown while preserving allowed original frontmatter fields. */
+ export function renderProposalMarkdown(params: {
+   name: string;
+@@ -20,6 +46,10 @@ export function renderProposalMarkdown(params: {
+   fallbackFrontmatterContent?: string;
+   version?: string;
+   date?: string;
++  /** 修订目标。与 evidence 一起渲染成正文末尾的「修订依据」段。 */
++  goal?: string;
++  /** 修订依据（模型的说明 / 用户诉求的转写）。同上。 */
++  evidence?: string;
+ }): string {
+   const originalFrontmatter =
+     extractFrontmatterBlock(params.content)?.block ??
+@@ -36,7 +66,9 @@ export function renderProposalMarkdown(params: {
+       ])
+     : "";
+   const extracted = extractFrontmatterBlock(params.content);
+-  const body = (extracted?.body ?? normalizeNewlines(params.content)).trimStart();
++  const rawBody = (extracted?.body ?? normalizeNewlines(params.content)).trimStart();
++  // 每次修订都先剥旧的依据段再重渲染，否则 v3、v4… 会把这一段一层层叠上去。
++  const body = stripRevisionContextSection(rawBody);
+   const version = params.version ?? "v1";
+   const date = params.date ?? new Date().toISOString();
+   const frontmatter = [
+@@ -49,7 +81,10 @@ export function renderProposalMarkdown(params: {
+   ]
+     .filter(Boolean)
+     .join("\n");
+-  const markdown = `---\n${frontmatter}\n---\n\n${body}`;
++  const revisionContext = renderRevisionContextSection(params.goal, params.evidence);
++  // 依据段拼在正文末尾、单个尾换行内（`body` 已由上层 trim，这里补一个空行分隔）。
++  const bodyWithContext = revisionContext ? `${body.replace(/\n+$/, "")}\n\n${revisionContext}` : body;
++  const markdown = `---\n${frontmatter}\n---\n\n${bodyWithContext}`;
+   return markdown.endsWith("\n") ? markdown : `${markdown}\n`;
+ }
+ 
+diff --git a/src/skills/workshop/proposal-draft.ts b/src/skills/workshop/proposal-draft.ts
+index 56dfecffb..da64e1359 100644
+--- a/src/skills/workshop/proposal-draft.ts
++++ b/src/skills/workshop/proposal-draft.ts
+@@ -56,6 +56,11 @@ export function prepareSkillProposalDraft(input: {
+     assertProposalDescriptionWithinLimit(input.description);
+     assertProposalContentWithinLimit(input.content, input.maxSkillBytes);
+     const supportFiles = prepareSkillProposalSupportFiles(input.supportFiles);
++    // `goal` / `evidence` 也进 PROPOSAL.md（2026-10-28）：它们原先只存 record 元数据，
++    // 于是「只改依据」的修订在 draft 正文上零差异 —— apply 到 SKILL.md 变成空操作，
++    // 看板详情、技能页两处都看不到用户的改动。渲染细节见 frontmatter.ts。
++    const goal = normalizeOptionalString(input.goal);
++    const evidence = normalizeOptionalString(input.evidence);
+     const content = renderProposalMarkdown({
+       name: input.name,
+       description: input.description,
+@@ -63,9 +68,9 @@ export function prepareSkillProposalDraft(input: {
+       fallbackFrontmatterContent: input.fallbackFrontmatterContent,
+       version: input.version,
+       date: input.date,
++      goal,
++      evidence,
+     });
+-    const goal = normalizeOptionalString(input.goal);
+-    const evidence = normalizeOptionalString(input.evidence);
+     const scan = scanProposalBundle(content, supportFiles, [
+       ...(input.secretScanMetadata ?? []),
+       { file: "description", content: input.description },

@@ -28,6 +28,7 @@ import {
   ProposalStatusIndicator,
 } from './ProposalChrome';
 import { BOARD_CARD_COLUMN_CLASS, displayProposalDescription, displayProposalSkillName, displayProposalTitle } from './proposalView';
+import { WorkshopScanningStage } from './WorkshopScanningStage';
 
 interface ProposalBoardProps {
   /** **只含待处理提案**，按上层给的顺序（引擎按 updatedAt 倒序） */
@@ -142,109 +143,6 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
     });
   }, [safeIndex, total]);
 
-  // ⚠️ 临时调试探针（2026-10-26，排查「index.css 的 `.workshop-board-*` 为什么没生效」）
-  // —— **排查完删**。它一次性把三件事的证据打出来，省得来回复盘：
-  //   ① 当前样式表里**到底有没有** `.workshop-board-card` 这条规则 —— 一条都没有 = CSS 没进
-  //      bundle（Vite 没热更/构建缓存），有 = 规则在，问题只在层叠或元素上没这个类名；
-  //   ② 元素上**到底有没有**这个类名（`hasClass`）；
-  //   ③ **计算值**是多少 —— 仍是 24px 说明规则没赢；落到 12~17px 说明生效了、只是幅度不够。
-  // 走 `console.error` 是**故意**的：主进程那个 console-message 钩子只转发 error 级别到
-  // main-*.log（见 src/main/main.ts 的「渲染进程 console.error 落盘转发」），
-  // `console.log` 一关 DevTools 就没了。窗口缩放时会重打一次（resize + ResizeObserver）。
-  const cardRef = useRef<HTMLElement | null>(null);
-  useEffect(() => {
-    const report = () => {
-      const el = cardRef.current;
-      if (!el) return;
-      const cs = getComputedStyle(el);
-      const titleEl = el.querySelector('.workshop-board-card-title');
-      const footerEl = el.querySelector('.workshop-board-card-footer');
-      // 「描述底 → 底部块顶」那段才是用户绿框圈的地方：它 = footer 的 padding-top **加上**
-      // 卡片被 `flex-1` 撑满后余下来的空白（`mt-auto` 把余量全堆在这儿）。
-      // 分开量才能判断"看着没变小"到底赖哪一段。
-      const descEl = el.querySelector('.workshop-board-card-desc');
-      const cardRect = el.getBoundingClientRect();
-      const descToFooterPx =
-        footerEl && descEl
-          ? Math.round(footerEl.getBoundingClientRect().top - descEl.getBoundingClientRect().bottom)
-          : -1;
-      // 卡片内容总高（含 padding）：> 卡片高就说明内容溢出、卡内必然出滚动条。
-      const contentHeight = Math.round(
-        Array.from(el.children).reduce((sum, child) => sum + child.getBoundingClientRect().height, 0),
-      );
-      let sheetRules: string[] = [];
-      try {
-        const rules = Array.from(document.styleSheets).flatMap((sheet) => {
-          try {
-            return Array.from(sheet.cssRules);
-          } catch {
-            return [];
-          }
-        });
-        sheetRules = rules
-          .filter((rule) => rule.cssText.includes('workshop-board-'))
-          .map((rule) => rule.cssText.slice(0, 200));
-      } catch {
-        // 拿不到 cssRules 就算了，不是排查重点
-      }
-      // 缩略条与计数行不在卡片里，得从文档里捞（用户 2026-10-26 追问「这块空白很多」
-      // 指的就是缩略条上下那两段 padding）。
-      const stripEl = document.querySelector('.workshop-board-strip');
-      const countEl = document.querySelector('.workshop-board-count');
-      const countRowEl = document.querySelector('.workshop-board-count-row');
-      const contentEl = document.querySelector('.workshop-board-content');
-      console.error(
-        '[workshop:card-metrics]',
-        JSON.stringify({
-          viewport: `${window.innerWidth}x${window.innerHeight}`,
-          vminPx: Number((Math.min(window.innerWidth, window.innerHeight) / 100).toFixed(2)),
-          dpr: window.devicePixelRatio,
-          hasClass: el.matches('.workshop-board-card'),
-          computedPaddingTop: cs.paddingTop,
-          computedPaddingBottom: cs.paddingBottom,
-          cardHeight: Math.round(cardRect.height),
-          contentHeight,
-          /** 卡片高 - 内容高 = 被 `mt-auto` 堆在描述与作者行之间的余量（负数=内容溢出） */
-          slackPx: Math.round(cardRect.height - contentHeight),
-          /** 用户绿框那段：描述底 → 底部块顶 */
-          descToFooterPx,
-          titleMarginTop: titleEl ? getComputedStyle(titleEl).marginTop : 'no-title-el',
-          footerPaddingTop: footerEl ? getComputedStyle(footerEl).paddingTop : 'no-footer-el',
-          footerRowGap: footerEl ? getComputedStyle(footerEl).rowGap : 'no-footer-el',
-          /** 缩略条上下 padding（用户要收的就是这两段）+ 它离窗口底还有多远 */
-          stripFound: Boolean(stripEl),
-          stripPaddingTop: stripEl ? getComputedStyle(stripEl).paddingTop : '',
-          stripPaddingBottom: stripEl ? getComputedStyle(stripEl).paddingBottom : '',
-          stripBottomToViewportPx: stripEl
-            ? Math.round(window.innerHeight - stripEl.getBoundingClientRect().bottom)
-            : -1,
-          countMarginTop: countEl ? getComputedStyle(countEl).marginTop : '',
-          countRowMarginBottom: countRowEl ? getComputedStyle(countRowEl).marginBottom : '',
-          contentMarginTop: contentEl ? getComputedStyle(contentEl).marginTop : '',
-          /** 挂点类名在 DOM 里的**个数** —— 0 就说明 WorkshopView 的新代码没热更进渲染进程 */
-          workshopClassCounts: [
-            '.workshop-board-strip',
-            '.workshop-board-count',
-            '.workshop-board-count-row',
-            '.workshop-board-content',
-          ]
-            .map((sel) => `${sel}=${document.querySelectorAll(sel).length}`)
-            .join(' '),
-          sheetRuleHits: sheetRules.length,
-          sheetRules,
-        }),
-      );
-    };
-    report();
-    window.addEventListener('resize', report);
-    const observer = new ResizeObserver(report);
-    if (cardRef.current) observer.observe(cardRef.current);
-    return () => {
-      window.removeEventListener('resize', report);
-      observer.disconnect();
-    };
-  }, [current ? current.id : null]);
-
   if (!current) {
     // 首次加载中：版式照常（插画 + 标题 + 副文案），只换文案——
     // 「还没有任何提案」和「去开自主进化」都是**拉完之后**才成立的结论。
@@ -279,8 +177,19 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
     // ⚠️ 加在**这个根 div**（三套空态共用它）上，所以「正在加载 / 开启自主进化 / 还没有任何提案」
     // 三套抬升量一致，切换时不会跳。用 transform 不用 padding：只想挪视觉位置，不想动 flex
     // 的居中基准，也不想让容器高度跟着变。**要撤掉直接删这个类即可。**
+    // ⚠️ **2026-10-27 起这条只对非扫描舞台生效**：已开启且库里还没有提案时主区是
+    // 「文案轮播 + 扫描动画」，它自己按主区正中排（264×36 卡片 + 30px + 动画），
+    // 再抬 60px 会整体偏上。
+    // ⚠️ **2026-10-28：`px-8` 也归到同一支条件里**（扫描舞台时不加）。
+    //   舞台自己要「左右各 150px」（用户原话），如果这里再叠 32，实际就成了 182，不是他要的数。
+    //   另外这 32px 还会顺带改掉舞台的可用宽 ⇒ 盒子（视频）跟着缩小，与设计比例对不上。
+    //   ⇒ 扫描舞台那支不挂 `px-8`，留白**只由舞台自己给**（`index.css` 的 `.workshop-scan-stage`）。
     return (
-      <div className="flex h-full -translate-y-[60px] flex-col items-center justify-center px-8 text-center">
+      <div
+        className={`flex h-full flex-col items-center justify-center text-center${
+          autonomousEnabled && !hasAnyProposal ? '' : ' -translate-y-[60px] px-8'
+        }`}
+      >
         {/* 设计稿（26）：自进化没开时是指引，不说「没有数据」——因为「没有」正是开关关着造成的，
             光说没数据用户不知道下一步该干嘛。
             ⚠️ 2026-10-26 照设计稿重做这一套，四处改动：
@@ -344,6 +253,14 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
               开启
             </button>
           </>
+        ) : !hasAnyProposal ? (
+          /* 【2026-10-27 产品口径】「点击开启的时候才切换，展示」——
+             点开启 ⇒ `autonomousEnabled` 立刻变 true ⇒ 主区当场换成「文案轮播 + 扫描动画」，
+             之后**一直保持**（系统开着就在扫），关掉开关才回到引导版式。
+             ⚠️ 所以判据是「已开启 **且** 库里一条提案都没有」，**别看 `scanning`**：
+             那一枪要等引擎硬重启（实测 ~50s）才发得出去，且扫完就落，动画会一闪就没。
+             `hasAnyProposal` 为真时仍走下面那套 —— 那是「处理完了」不是「扫描中」。 */
+          <WorkshopScanningStage />
         ) : (
           <>
             <img
@@ -501,8 +418,6 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
         <article
           // key 跟着提案走，切换时重放一次淡入，视觉上能看出换了一条。
           key={current.id}
-          // ⚠️ 临时调试探针用的 ref（见上面 `cardRef` 那段，排查完跟那段一起删）。
-          ref={cardRef}
           // `relative z-10`：`relative` **必须留**（选中角标 `absolute` 的包含块就是这张卡），
           // `z-10` 现在其实**没有对照物了** —— 它原本是为了压住 WORKSHOP 外层那层主色氛围光，
           // 而那两层氛围光 2026-10-23 已按用户要求删掉（见 WorkshopView 顶部的注释）。
@@ -638,11 +553,13 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
           <div className="workshop-board-card-footer mt-auto flex shrink-0 flex-col gap-6 pt-6">
             {/* 设计稿（23）这行只有「头像 + 起草者 Nextwork」——相对时间不在这里重复：
                 等待时长在右上角那条状态里已经给过（「已等待 2小时35分钟」）。
-                整组（版本圆标 + 文案）挂 `AuthorLine`，与「看板」详情**同一份实现**；
-                「Nextwork」的字重、圆标里那个 1px 居中补偿都在那边，别在这边重写。
-                容器 gap 8px（`gap-x-2`）是圆标与文字块之间那一档。 */}
+                整组（logo + 文案）挂 `AuthorLine`，与「看板」详情**同一份实现**；
+                「Nextwork」的字重、头像的 18×18 都在那边，别在这边重写。
+                容器 gap 8px（`gap-x-2`）是头像与文字块之间那一档。
+                ⚠️ **2026-10-28 起这块只有一个 webp 头像**（用户：「原来icon的样式删了，
+                只有一个webp懂么」）：圆标 / 版本号 / 底色那一套全删了，`AuthorLine` 无参。 */}
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] leading-4">
-              <AuthorLine version={record?.proposedVersion} />
+              <AuthorLine />
             </div>
 
             <div className="flex flex-wrap items-center justify-end gap-3">

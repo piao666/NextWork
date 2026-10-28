@@ -765,7 +765,18 @@ const handleShowAgents = useCallback(() => {
   /**
    * 进化工坊「调整它」需要一个会话承载引擎起的修订 run（引擎侧 requestRevision 的
    * sessionKey 必填，它会把请求转发进 chat.send）。
-   * 有当前会话就复用；没有就建一个直连会话并切过去，让用户直接看到 agent 在改。
+   * 有当前会话就复用；没有就建一个直连会话。
+   *
+   * 【2026-10-28 改】**建完会话不再切视图**，用户留在工坊。用户原话：
+   * 「这块我们修改的时候，结果他不是自动发送对话了么？然后还切换到了对话弹出里面了？
+   *   ……我这块 message，弹出人家看不到」。
+   * 为什么那条 message 看不到：`Toast` 是 `WorkshopView` 内部渲染的（见该文件末尾的
+   * `<Toast/>`），而本文件对工坊是 `mainView === 'workshop' ? <WorkshopView/> : <CoworkView/>`
+   * 的**条件渲染** —— 一 `setMainView('cowork')`，WorkshopView 当场卸载，
+   * `handleSubmitRevision` 里那句「技能已修改！」跟着整个消失，用户什么都没看着就被踢到对话页。
+   * 现在：会话照建、`setCurrentSession` 照发（左侧会话列表会选中它，用户想看 agent 怎么改
+   * 就自己点过去），只是**不碰 `mainView`**。修订 run 在后台照跑，切回工坊时列表已刷新。
+   * ⚠️ 别把 `setMainView('cowork')` 加回来「顺手带用户看一眼」——那正是这条 toast 消失的原因。
    */
   const handleResolveRevisionSession = useCallback(
     async (proposalTitle: string): Promise<string | null> => {
@@ -780,7 +791,6 @@ const handleShowAgents = useCallback(() => {
       });
       if (!session) return null;
       dispatch(setCurrentSession(session));
-      setMainView('cowork');
       return session.id;
     },
     [currentSessionId, dispatch],

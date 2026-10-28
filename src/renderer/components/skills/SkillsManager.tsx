@@ -1,5 +1,5 @@
 import { XCircleIcon as XCircleIconSolid } from '@heroicons/react/20/solid';
-import { XMarkIcon } from '@heroicons/react/24/outline';
+import { XMarkIcon, ChevronRightIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useDispatch, useSelector } from 'react-redux';
@@ -1389,6 +1389,31 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
                   );
                 })()}
               </div>
+
+              {/* 技能内容（2026-10-28）：进化工坊「采纳」改的是 SKILL.md **正文**，
+                  而 `## 修订依据` 同样是正文段、不进 frontmatter ⇒ 上面那句 description
+                  不会跟着变（它只读 frontmatter.description）。现场「工坊改了 test1、
+                  技能页看不到」就是这里没有正文出口。
+                  ⇒ 把 `selectedSkill.prompt` 摊出来。这个字段是主进程 `parseSkillDir` 里的
+                  `content.trim()`（已剥掉 frontmatter），正好就是正文。
+                  ⚠️ 默认收起：有的技能正文很长，展开会把弹窗撑满、把下面的删除/开关挤没。
+                  ⚠️ 样式跟这个弹窗自己的主题走（`text-secondary` / `border-border`），
+                  别把工坊那套固定经典浅色（`#3D3D3D` / `#F3F4F6`）带进来。
+                  ⚠️ **用 `div` 不用 `pre`**：`index.css` 里有一条全局
+                  `pre { padding: 1em !important; margin: 1em 0 !important; }`，
+                  在别处能用 `!` 前缀压过去，但这里没必要为了语义多打三四颗 `!`；
+                  `whitespace-pre-wrap` 已经把换行和连续空格保住了。 */}
+              {selectedSkill.prompt?.trim() && (
+                <details className="group mb-5">
+                  <summary className="flex cursor-pointer select-none items-center gap-1.5 text-xs text-secondary">
+                    <ChevronRightIcon className="h-3.5 w-3.5 transition-transform group-open:rotate-90" />
+                    {i18nService.t('skillDetailContent')}
+                  </summary>
+                  <div className="mt-2 max-h-64 overflow-y-auto whitespace-pre-wrap break-words rounded-xl bg-surface-raised px-3 py-2 font-sans text-xs leading-relaxed text-foreground">
+                    {selectedSkill.prompt.trim()}
+                  </div>
+                </details>
+              )}
             </div>
 
             <div className="flex flex-shrink-0 items-center justify-between">

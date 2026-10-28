@@ -80,7 +80,17 @@ export async function reviseSkillProposal(
     input.goal === undefined &&
     input.evidence === undefined
   ) {
-    throw new Error("Skill proposal revision requires at least one changed field.");
+    // 2026-10-28：文案带上「该用哪个字段」。原来只有一句干巴巴的
+    // "requires at least one changed field."，模型拿到这个才去猜字段名，
+    // 猜到了 `collection`（inventory 专用、revise 根本不读），于是同一个错误连撞 12 次
+    // 被 runaway 保护掐掉整轮。工具结果里点名可用字段，模型一次就能改对。
+    // ⚠️ 前半句 "Skill proposal revision requires at least one changed field." 是既有接口文案，
+    //    `service-evaluation.test.ts` 用子串断言它，**别改动这半句的措辞**，指导写在后面。
+    throw new Error(
+      "Skill proposal revision requires at least one changed field. " +
+        "Pass the complete new skill body in `proposal_content`, or set one of `description` / `goal` / `evidence`. " +
+        "`collection` is not read by action=revise — do not use it here.",
+    );
   }
   const config = resolveSkillWorkshopConfig(input.config);
   const revision = withPendingSkillProposalMutation(input, "revised", async (read) => {

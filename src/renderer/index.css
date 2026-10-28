@@ -284,6 +284,92 @@ body {
 }
 
 /*
+ * 进化工坊：**整页固定「经典浅色」这一套 token，不跟主题切换、也不跟皮肤接管**。
+ *
+ * 2026-10-28 用户定案：「这块不做环境变量的主题切换了，固定使用原本默认的样式设置」
+ * —— 无论是浅色/深色切换、还是 10 套主题、还是「浪漫花海」那类皮肤，工坊这一屏
+ * 都按设计稿的浅色长（hero 紫渐变、白卡、近黑文字）。
+ *
+ * 实现方式：**在工坊根节点上重绑整组 `--lobster-*` 变量** —— 组件里的
+ * `bg-surface` / `text-foreground` / `text-secondary` 一个字都不用改，取值会被这一层截住。
+ * ⚠️ 同时**必须**去掉根节点上的 `data-skin-management-page="true"`（2026-10-26 加的那个
+ *   皮肤接管挂点）：`skinPresentation.css` 里那批规则特异性是 0,3,0（`[data-skin-presentation]`
+ *   + `[data-skin-management-page]` + 伪类），比本类（0,1,0）高，挂着就会被皮肤改写回去。
+ *   `ProposalDetail` 里的 `data-workshop-detail-code` / `-fade` 两个挂点保留（同一批规则的前缀
+ *   也是 `data-skin-management-page`，去挂点后自然不命中，删不删都一样，留着当说明）。
+ * ⚠️ 值**逐字抄** `src/renderer/theme/themes/classic-light.ts`（落点见 `theme/css/themes.css` 的
+ *   `:root`）。别写成 `var(--lobster-surface)` 这类自引用 —— 那就是"继承原值"，等于没钉。
+ * ⚠️ 别把这个类挂到别处去试：它只服务于工坊整屏；别的页面要跟主题就继续跟。
+ *
+ * ⚠️ **底色写在这里、不交给 `bg-background` 那个 utility（2026-10-28 用户当场撞到）**：
+ *   切到「浪漫花海」那类皮肤后，工坊整块变成**透明**的，背后的向日葵整幅透了出来
+ *   （用户：「我这块切换皮肤导致后面变成透明的了，如果切皮肤默认是白底」）。
+ *   原因是皮肤那侧给管理页挂点的规则是
+ *   `background-color: color-mix(in srgb, var(--lobster-skin-canvas) 40%, transparent) !important`
+ *   —— 本来就只有 40% 的底，摘掉挂点后这层更是**一点底都没有**，直接露出 `SkinBackdrop` 的花海。
+ *   而组件里 `bg-surface` / `text-*` 都只描内容，**没有任何一层负责铺整屏底色**
+ *   ⇒ 底色必须由本类自己给，且必须是**不透明字面量**（走 token 的话一旦哪天又被重绑就白给）。
+ *   ⚠️ 光有底还不够：皮肤那层 `data-skin-backdrop` 是 `absolute z-0`，会盖在**非定位**的工坊根节点上
+ *   （DevTools 里 Computed 明明算出 `rgb(248,249,251)`、画面上还是花海，就是这个）。
+ *   根节点那个 `relative` 的来龙去脉写在 `WorkshopView.tsx` 挂点上方，改这里之前先去读那段。
+ */
+.workshop-fixed-classic-light {
+  /* 固定不透明底 = **纯白**（2026-10-28 用户定案，从 `#F8F9FB` 改过来）。
+     依据：扫描动画 `public/skill/scanning.mp4` **本身就是纯白底**（真机截图采样：视频内部
+     `RGB(254,254,254)` / `RGB(255,255,255)`，页面底色是 `RGB(248,249,251)`）
+     ⇒ 视频那块会压出一个比页面更亮的**白方框**，边缘能看见。
+     用户原话：「周围颜色跟咱这块的视频里面的颜色好像对不上」「这块要改成白色：#fff」。
+     ⚠️ 所以这层的底色**不是** `--lobster-background`（那是 `#F8F9FB`）—— 两个值别"统一"回去；
+        真要统一，只能去改视频，不能改这里。
+     `!important` 是故意的：皮肤那批规则几乎全带 `!important`，这条是"整屏底色"的最后一道闸，
+     不需要也不应该再被别处覆盖。 */
+  background-color: #fff !important;
+  color-scheme: light;
+  --lobster-primary: #294AFB;
+  --lobster-primary-foreground: #ffffff;
+  --lobster-primary-hover: #1E3FD9;
+  --lobster-primary-muted: rgba(41,74,251,0.10);
+  --lobster-accent: #294AFB;
+  --lobster-accent-foreground: #ffffff;
+  --lobster-background: #F8F9FB;
+  --lobster-foreground: #0D0D0D;
+  --lobster-surface: #FFFFFF;
+  --lobster-surface-foreground: #0D0D0D;
+  --lobster-surface-raised: #F0F1F4;
+  --lobster-surface-overlay: rgba(240,241,244,0.92);
+  --lobster-chat-user: #DBEAFE;
+  --lobster-chat-user-foreground: #1e3a8a;
+  --lobster-chat-bot: #F0F1F4;
+  --lobster-chat-bot-foreground: #0D0D0D;
+  --lobster-text-primary: #0D0D0D;
+  --lobster-text-secondary: #6B7280;
+  --lobster-text-muted: #9CA3AF;
+  --lobster-border: rgba(224,226,231,0.6);
+  --lobster-border-subtle: rgba(224,226,231,0.3);
+  --lobster-input-border: rgba(224,226,231,0.6);
+  --lobster-scroll-thumb: #9CA3AF;
+  --lobster-scroll-thumb-hover: #6B7280;
+  --lobster-gradient-1: rgba(59,130,246,0.06);
+  --lobster-gradient-2: rgba(59,130,246,0.02);
+  --lobster-destructive: #ef4444;
+  --lobster-destructive-foreground: #ffffff;
+  --lobster-success: #22c55e;
+  --lobster-warning: #f59e0b;
+  --lobster-gray-1: #F8F9FB;
+  --lobster-gray-2: #F0F1F4;
+  --lobster-gray-3: #EBEDF0;
+  --lobster-gray-4: #E0E2E7;
+  --lobster-gray-5: #9CA3AF;
+  --lobster-gray-6: #6B7280;
+  --lobster-gray-7: #4B5563;
+  --lobster-gray-8: #374151;
+  --lobster-gray-9: #1F2937;
+  --lobster-gray-10: #1A1D23;
+  --lobster-gray-11: #111827;
+  --lobster-radius: 0.5rem;
+}
+
+/*
  * 进化工坊·待处理页的纵向留白：**只在窗口高 < 800px 时收紧**。
  *
  * ⚠️ 口径是用户 2026-10-26 亲口定的：「我们这块的改动点，都是在 800 以下的时候生效，懂么？」
@@ -338,6 +424,127 @@ body {
    大窗口下就是这 42；<800 时下面那档覆盖它。 */
 .workshop-board-strip {
   padding-bottom: 2.625rem !important;
+}
+
+/* 扫描舞台的**尺寸链**（`WorkshopScanningStage`）：
+   `.workshop-scan-stage`（容器）→ `.workshop-scan-stack`（文案卡 + 视频盒子，**竖排**）
+   → `.workshop-scan-box`（视频盒子，裁掉上下白边）+ 文案卡。
+
+   **2026-10-28 用户定案的最终版式**：「给外套一个盒子放视频文件，然后这个盒子上面紧贴着放 title，
+   这样永远不会重叠，并且 title 在视频上面」。也就是说文案卡**不再 absolute 定位叠在画面上**，
+   而是竖排流里的上一行 —— 卡片底边紧贴视频盒子顶边，永不重叠，也彻底摆脱了「百分比 top 参照谁」
+   这类定位推导（之前的 30px → 10px → 16px → 2.2222% 全部作废）。
+   ⇒ 今后要调卡片离画面多远，加 `gap`/`margin` 即可，不要再回到绝对定位。
+
+   容器查询单位 `cqh` 需要上面那层 `container-type: size`（舞台有 `h-full`，尺寸是确定的）。
+   ⚠️ `cqh` 参照的是**内容盒**，所以舞台自己的 `p-6`（四边各 24px，用户 2026-10-28 先后指定
+      「父级盒子加个上 padding24」→「上下左右都改成 padding24」）会先被扣掉，
+      下面那个宽度公式不用再手动减它 —— 不要在公式里重复计算内边距。
+   素材 960×720 里画面内容只占竖向中间 470 行（推法见 `.workshop-scan-box` 注释），
+   所以宽度公式里的 470、以及 `.workshop-scan-video` 里 `object-position` 的 48% 是同一套数字。 */
+.workshop-scan-stage {
+  container-type: size;
+  /* ⚠️ **宽度必须显式 100%，别删 —— 删了整块会塌成「正中一个白色小胶囊」**
+     （2026-10-28 真机症状：内容区空白，只剩那张 264×36 的文案卡悬在中间）。
+     机理：舞台的父级（`ProposalBoard` 空态根）是 `items-center` 的 flex 纵列，
+     舞台作为 flex item **不再被 stretch**，宽度退化成 shrink-to-fit；
+     而内层盒子的宽度要参照舞台宽度 ⇒ 两者互为依赖（循环），CSS 只能按 `auto` 处理
+     ⇒ 整块塌成 `0` 宽，视频与卡片全部消失。
+     这里给个确定的 100% 就把循环打断。无头 Electron 复刻同一条挂载链实测：
+     改前 `box 0×150` / 改后 `937×703`（窗口 1440×900）。 */
+  width: 100%;
+}
+
+/* 竖排栈：文案卡在上、视频盒子在下，**宽度由这里一次性算定**。
+   ⚠️ 宽度必须写在这一层，不能写在 `.workshop-scan-box` 上：盒子宽度一旦用
+      `min(100%, …)` 而 `100%` 又要参照本层宽度，就是上面说的那种循环依赖。
+      这里算死之后，盒子只需要 `width: 100%`。
+   公式含义：可用高要先让出文案卡那 `2.25rem`（36px）**再加卡片下方的 `1.5rem`（24px）间隙**
+   ⇒ 合计 `3.75rem`（60px）；剩下的高才是视频能占的。
+   视频按 960:470 换算成宽 ⇒ `(可用高 - 60px) × 960 / 470`，再与可用宽、高度上限取**较小者**。
+   ⚠️ 那 60px 里的 24px 是用户 2026-10-28 要求的「title 向上 24px」，加在 TSX 卡片的 `mb-6` 上；
+      **改 `mb` 就必须同步改这里的扣减项**，否则矮窗口下整栈会顶出舞台底边。
+   ⚠️ **第三个参数是高度上限，别删（2026-10-28 用户真机反馈「客户端放到最大，
+      这块父级盒没设置最大的高度限制」）**。前两个参数只做「按可用空间等比缩放」，
+      窗口越大它就跟着越大，最大化时画面会被撑到占满整屏，构图完全失衡。
+   ⚠️ 上限是用**高度**表达的：`calc(322px * 960 / 470)`。
+      用户 2026-10-28 定案「视频的高度整个减少 48」→ 封顶高度从素材内容带的 470px 收到 422px，
+      紧接着「再小 100」→ 再收到 **322px**，按盒子的 `aspect-ratio: 960/470` 换算成宽度上限（≈ 658px）。
+      **别把它写成一个孤零零的宽度数字**（比如直接写 658px），那样以后想调高度还得反算一遍；
+      保留 `* 960 / 470` 就能一眼看出「这是从高度倒推来的」。
+   ⇒ 封顶时：盒子 658 × 322，加文案卡 36px、卡片间隙 24px = **整栈最高 382px**。
+   ⇒ 想调上限只改 `322px` 这一个数字（它已经被 `calc` 换算好了，改完不用动别处）。 */
+.workshop-scan-stack {
+  width: min(100%, calc((100cqh - 3.75rem) * 960 / 470), calc(322px * 960 / 470));
+}
+
+.workshop-scan-box {
+  /* 960 × 470 = 裁掉上下白边后的画面内容带比例（推法见下面 `-video` 那段）。
+     ⚠️ 裁切现在**由视频自己的 `object-fit: cover` 完成**（2026-10-28 改成直接给高度）；
+        这里的 `overflow: hidden` 仍然保留，作为 mask 羽化之外的第二道保险：
+        万一视频元数据还没加载完（首帧前 `object-fit` 拿不到尺寸），加底也不会溢出盒子。 */
+  width: 100%;
+  aspect-ratio: 960 / 470;
+  overflow: hidden;
+  /* ⚠️ **四边羽化（2026-10-28 用户要求）**：素材自带一层浅紫底色，盒子硬裁之后四条边是
+     「一刀切」的矩形硬边，压在白色页面背景上非常显眼 —— 用户原话「这个视频有底色…导致周围
+     被截断了，而后面的背景是白色，很容易露馅」。
+     这里用 `mask` 让画面在边缘**淡出到透明**（而不是画一圈白边去盖）：淡出后透出来的是
+     工坊内容区自己的背景渐变，换皮肤也自然过渡，不用改这里。
+     · 过渡带按**盒子自身的百分比**写，窗口缩放时自动等比。
+     · 左右 5%：逐行量素材横向内容带，左边界中位数在 24.9%、右边界中位数在 72.6%
+       （换算成「距左右边的空白」各约 25%），5% 的羽化完全落在真空白区里，不会吃掉卡片图案。
+     · 上下 3%：上下是**已裁过**的内容带边界（素材 120~590 行），再往里就是扫描圆环本体了。
+       3%（≈ 15px 显示高）足够柔化硬边，又不碰 80% 帧都命中的 `[130, 596]` 那段主体。
+       想更柔可以加到 5%，再多就会把动画顶边擦掉。
+     · 两层渐变必须 `intersect`（交集）合成，直接写两层只会取最后一层。
+     · Electron 43 的 Chromium 直接支持标准写法，不需要 `-webkit-` 前缀。
+       无头 Electron 最小复现已确认生效（纯色块采样：边缘 1 像素内从 `(167,158,249)` 过渡到背景白）。 */
+  mask-image:
+    linear-gradient(to right, transparent 0, #000 5%, #000 95%, transparent 100%),
+    linear-gradient(to bottom, transparent 0, #000 3%, #000 97%, transparent 100%);
+  mask-composite: intersect;
+}
+
+/* 视频**直接给高度**，让它的布局盒就等于盒子可见区（2026-10-28 用户要求：
+   「不行需要直接给 workshop-scan-video 设置高度」）。
+   旧写法是 `height: auto` + 负 `margin-top` 把上白边顶出去，靠盒子的 `overflow: hidden` 裁。
+   那种写法**视觉上是对的，但布局盒比可见区大一圈**：盒子 931×455.8 时视频读数是 931×698.25
+   （= 931 × 720/960，素材原始比例），DevTools 选中视频时蓝色高亮会画出 698 高的一大块，
+   看起来像「父级的高度限制没起作用」。用户真机就是这样误判的。
+   ⇒ 现在宽度、高度都给满，改用 `object-fit: cover` 让画面自己填满、多出来的上下白边由
+      object-fit 自己在内部裁掉，视频的布局盒与可见区**完全一致**。
+   ⚠️ `object-position` 的纵向 48% 不是随便取的，它和旧的负 margin 等价：
+      素材 720 行里，画面内容带是 [120, 590]，也就是**上面有 120 行白边、下面有 130 行白边**，
+      可滑动的总量 = 720 - 470 = **250 行**，需要上移的比例 = 120 / 250 = **48%**。
+      （cover 在等宽缩放下的位移公式是 offset = (素材高 - 盒高) × p，代入 p=0.48 正好得到
+        旧的 -116.375px，两者逐像素等价。）
+      这个比例与盒子实际像素宽高无关，窗口缩放时不用重新算。
+      ⇒ 这 48% 与 `.workshop-scan-box` 注释里的 120/590 那套行号是同一套数字，**改一个必须改另一个**。
+   ⚠️ 不要改回 `height: auto` + 负 margin，也不要加 `object-fit: contain`：
+      contain 会把 960×720 整帧塞进 960×470 的盒子里，画面缩成一条、四周露出大片白。 */
+.workshop-scan-video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: 50% 48%;
+  user-select: none;
+}
+
+/* 扫描舞台的文案切换过渡：每换一句 React 用 `key` 重挂载，靠这条淡入，
+   避免 3.5 秒一次的硬切。挂点见 `WorkshopScanningStage.tsx` 的 `workshop-scan-caption`。 */
+@keyframes workshop-scan-caption-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.workshop-scan-caption {
+  animation: workshop-scan-caption-in 220ms ease-out;
 }
 
 /* ⚠️ **2026-10-26 试过的错路，别再来一遍**：曾把卡片那圈紫从「背景渐变」改成

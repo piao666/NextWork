@@ -133,8 +133,16 @@ export function buildSkillWorkshopToolSchema(collectionOnly: boolean, proposalRe
       ),
       proposal_content: Type.Optional(
         Type.String({
-          description:
-            "Complete final skill body for action=create or action=update, or when action=revise changes the body. Must be the full skill content ready to become the active SKILL.md — not a plan, diff, change description, or implementation notes. On revise, omit this field to preserve the current body. On update/revise, preserve all existing content except changes the user explicitly requested. Proposal frontmatter is added automatically. Keep under configured skills.workshop.maxSkillBytes; default max is 40000 bytes.",
+          // 2026-10-28 现场（「调整技能提案：Create test-helper programmatic import」那一轮）：
+          // 修订 run 在这个模式下把正文写进了 `collection[].content`，连撞 12 次
+          // `Skill proposal revision requires at least one changed field.` 后被 runaway
+          // 保护掐掉整轮。两个诱因叠加：① 本字段原来的描述里有一句
+          // "On revise, omit this field to preserve the current body"，容易被读成「revise 不该给正文」；
+          // ② 同一份 schema 对所有模式都挂着 `collection`，在 additionalProperties:false 下它是
+          // 唯一像「写内容」的入口。⇒ 修订模式给一份**只讲 revise 怎么用**的描述。
+          description: proposalRevision
+            ? "The revised full skill body for action=revise. Put the COMPLETE new SKILL.md here (including its frontmatter) — never a diff, plan, or change description. At least one of proposal_content / description / goal / evidence must be given or the revise is rejected by the engine. Do not use `collection` for this — it is not part of the revise path. Omit this field only when the requested change touches no body text at all (e.g. only description/goal/evidence)."
+            : "Complete final skill body for action=create or action=update, or when action=revise changes the body. Must be the full skill content ready to become the active SKILL.md — not a plan, diff, change description, or implementation notes. On revise, omit this field to preserve the current body. On update/revise, preserve all existing content except changes the user explicitly requested. Proposal frontmatter is added automatically. Keep under configured skills.workshop.maxSkillBytes; default max is 40000 bytes.",
         }),
       ),
       support_files: Type.Optional(
@@ -172,7 +180,18 @@ export function buildSkillWorkshopToolSchema(collectionOnly: boolean, proposalRe
             "Optional orchestration or experiment correlation id carried into lifecycle events.",
         }),
       ),
-      collection: skillCollectionPlanSchema,
+      // 2026-10-28：`collection` **不再挂在修订模式上**。
+      // 现场证据：修订 run 的 action 只允许 inspect/revise（见上面 action 那段），而
+      // `collection` 的唯一消费点是 inventory 模式的 `executeSkillCollectionReconcile`
+      // （skill-workshop-tool-collection.ts:107 的 readCollectionPlanParam），revise 分支
+      // （skill-workshop-tool.ts 的 `action === "revise"`）**根本不会读它**。
+      // 但 `additionalProperties: false` 会把模型的所有猜测压回已声明字段，而这份 schema 里
+      // 唯一形似「往里写内容」的就是 `collection` ⇒ 模型把新正文塞进 collection[].content，
+      // 五字段闸于是抛「requires at least one changed field」，连撞 12 次掐掉整轮。
+      // ⇒ 修订模式干脆不声明它：模型在 schema 里看不到这个错选项，就不会走岔。
+      // ⚠️ 别把它改成无条件挂回：那正是这次事故的入口。collectionOnly（inventory/reconcile）
+      //    与非修订模式**照旧**需要它，条件里只排除 proposalRevision。
+      ...(proposalRevision ? {} : { collection: skillCollectionPlanSchema }),
     },
     { additionalProperties: false },
   );

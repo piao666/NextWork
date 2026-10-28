@@ -1,7 +1,7 @@
 /**
  * 进化工坊「看板」右侧的提案详情（设计稿 2026-10-23 的宽屏右栏 / 窄屏全宽）。
  *
- * 版式跟「待处理」tab 那张大卡**同源不同壳**：徽章、等待时长、V2 圆标、起草者这些
+ * 版式跟「待处理」tab 那张大卡**同源不同壳**：徽章、等待时长、起草者头像、起草者这些
  * 与 `ProposalBoard` 是同一套设计语言（类名也共用 `proposalView.ts` 里的常量），
  * 但这边**没有卡片外壳**——设计稿里它是直接铺在内容区上的（无边框、无圆角底、无阴影），
  * 下面接一个浅灰圆角正文块，正文块底部渐隐。
@@ -59,6 +59,28 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
   // 写动作要带乐观锁哈希，哈希只从 inspect 拿。拿不到就禁用，别硬发。
   const canAct = isPending && !busy && Boolean(detail?.revisionHash);
   const supportFileCount = record?.supportFiles?.length ?? 0;
+  // 修订依据（2026-10-28）：`goal` / `evidence` 是 record 上的**独立字段**，
+  // 引擎的 `renderProposalMarkdown` 早期只渲染 name/description/content/version/date，
+  // **这两个字段不进 PROPOSAL.md** ⇒ `detail.content` 里一个字都看不到。
+  // 现场：用户在「修改」里写 test1，模型把 test1 追加进 `evidence`，看板详情毫无变化，
+  // 用户判「我修了内容看板没更新」。所以正文块下面单开一段把它们亮出来。
+  // ⚠️ 两个都要显示，别学 `WorkshopView` 那处 adjust 面板的 `evidence || goal` 二选一 ——
+  // 那里是「给模型的上下文」，这里是「改了什么」，少一个就少一份证据。
+  const revisionContext = (() => {
+    const goal = record?.goal?.trim();
+    const evidence = record?.evidence?.trim();
+    if (!goal && !evidence) return '';
+    return [goal ? `目标：${goal}` : '', evidence ? `依据：${evidence}` : '']
+      .filter(Boolean)
+      .join('\n\n');
+  })();
+  // 引擎侧从 2026-10-28 起也把这两个字段渲染进 draft 正文末尾（`## 修订依据`），
+  // 并随 apply 原样写进 SKILL.md。**新 runtime 下 `detail.content` 自带这一段** ——
+  // 这里再补一遍就显示两遍。所以按 content 是否已含该标题决定补不补：
+  // 旧 runtime（引擎补丁还没重建）时补上，新 runtime 时让正文那一段自己说话。
+  // 用的是 `includes` 而非行首匹配：正文里若出现同名标题，宁可少补一次也别重复。
+  const contentHasRevisionContext = (detail?.content ?? '').includes('## 修订依据');
+  const showRevisionContext = Boolean(revisionContext) && !contentHasRevisionContext;
 
   return (
     // `w-full` + `min-w-0 flex-1`（2026-10-23 用户点名这条类串：「这块右侧要能根据客户端的
@@ -132,8 +154,11 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
         {displayProposalDescription(entry)}
       </p>
 
-      {/* 元信息行：版本圆标 + 起草者 | 编辑于… | V1.0 | N 个支持文件。
-          「圆标 + 起草者」这一组直接挂 `AuthorLine`，与「待处理」那张大卡**同一份实现**。
+      {/* 元信息行：起草者头像 + 起草者 | 编辑于… | V1.0 | N 个支持文件。
+          「头像 + 起草者」这一组直接挂 `AuthorLine`，与「待处理」那张大卡**同一份实现**。
+          ⚠️ **2026-10-28 这个位置只有一张 18×18 的 webp 头像**（用户：「原来icon的样式
+          删了，只有一个webp懂么」）—— 原先的版本圆标及其所有样式已全部删除，
+          `AuthorLine` 无参调用，行内也不再有任何版本号。
           ⚠️ **2026-10-23 用户给了上间距 12px** ⇒ `mt-4`(16px)→**`mt-3`(12px)**。
           ⚠️ **同一天又给了行内文字的完整样式**：12px / normal / **18px** / Flex + `align-items:center`
           / 字距 0 / T4 `#868686`，并点名「**这块 gap 12px**」。
@@ -148,7 +173,7 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
             原来卡在 `supportFileCount > 0`，一条支持文件都没有时整段消失（他报「这块还少内容」）。
             只保留 `record` 这个条件（inspect 还没回来时不显示，免得先闪一个 0）。 */}
       <div className="mt-3 flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 text-[12px] leading-[18px] text-[#868686]">
-        <AuthorLine version={record?.proposedVersion} />
+        <AuthorLine />
         <MetaSeparator />
         <span className="flex items-center gap-1">
           <ClockIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -195,7 +220,12 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
           ⇒ 滚到底透出一条**浅灰白的带子**（用户：「底下是白色的，是不是得改成完全透明啊？」）。
           实测证据：皮肤「浪漫花海」下采样 `#65545b` = `#3d2630`(panelRaised) 与 `#F3F4F6`
           按 **22%** 混合，RGB 三通道都是 22% —— 那条白就是渐隐本身。
-          ⇒ 挂点交给 CSS：**底色与渐隐永远走同一支变量**（规则在 skinPresentation.css）。 */}
+          ⇒ 挂点交给 CSS：**底色与渐隐永远走同一支变量**（规则在 skinPresentation.css）。
+          ⚠️ **2026-10-28 起这两个挂点不再起作用**：用户定案「工坊这块固定经典浅色、不跟主题/皮肤」
+          ⇒ `WorkshopView` 根节点摘掉了 `data-skin-management-page`，而 skinPresentation.css 里
+          那两条工坊规则的**前缀正是它**，于是整条链自然不命中。
+          ⇒ 挂点与那两条 CSS **都留着**（成本为零、能说明原委），别因为"没生效"就删；
+          万一哪天又要跟皮肤，重新挂上根节点那一个属性就恢复。 */}
       <div
         data-workshop-detail-code="true"
         className="relative mt-4 min-h-0 flex-1 overflow-hidden rounded-2xl bg-[#F3F4F6]"
@@ -226,6 +256,22 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
             <pre className="whitespace-pre-wrap bg-transparent !m-0 !p-0 font-sans text-[12px] leading-[22px] tracking-normal text-[#3D3D3D]">
               {detail?.content ?? ''}
             </pre>
+            {/* 修订依据段（2026-10-28）：早期 `goal` / `evidence` 只写 record、不进 PROPOSAL.md，
+                现场「改了 test1 看板没变化」就是这段没出口。引擎侧现在也会把它们渲染进
+                draft 正文末尾（`## 修订依据`）；**那段已经在正文里时这里不再补**，
+                否则同一条改动显示两遍（判据见上面 `showRevisionContext`）。
+                ⚠️ 样式跟上面 `<pre>` 同一套字阶（12/22/`#3D3D3D`），只是标题和字段名加深一档。
+                不要用 `prose` 类——工坊固定经典浅色、不吃 markdown 渲染管线。 */}
+            {showRevisionContext && (
+              <div className="mt-4 border-t border-[#E5E7EB] pt-3" data-workshop-detail-revision-context="true">
+                <p className="!m-0 text-[12px] font-medium leading-[22px] tracking-normal text-[#1F2329]">
+                  修订依据
+                </p>
+                <pre className="mt-1 whitespace-pre-wrap bg-transparent !m-0 !p-0 font-sans text-[12px] leading-[22px] tracking-normal text-[#3D3D3D]">
+                  {revisionContext}
+                </pre>
+              </div>
+            )}
           </div>
         )}
         <div
