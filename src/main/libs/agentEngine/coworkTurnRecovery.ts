@@ -52,7 +52,7 @@
  * coworkAutoFailover.ts.
  */
 
-import { isProviderRateLimitText } from '../../../common/coworkErrorClassify';
+import { classifyErrorKey, CoworkErrorI18nKey, isProviderRateLimitText } from '../../../common/coworkErrorClassify';
 import { isRetiredServerModelText, PROVIDER_LOBSTERAI_SERVER } from './coworkAutoFailover';
 
 /** Auto retry is on by default (兜底要的就是默认生效). Opt out for an
@@ -338,12 +338,69 @@ export function classifyTurnRetryFailure(
   return null;
 }
 
+/**
+ * 这一轮失败是不是「本机断网」—— 断网时**一步预算都不该烧**（2026-10-28）。
+ *
+ * 现场（诊断包 b2b0956d，测试做断网测试）：整机断网后同一形态在三个会话里逐字
+ * 重演同一条链 ——
+ *
+ *   turn failed (error=HTTP 503: Token proxy upstream error: ERR_NAME_NOT_RESOLVED)
+ *   → 同模型重试 1/3、2/3、3/3（1s / 2s / 4s 退避）
+ *   → 换模型（step 4/6）→ 新模型上又 1/3、2/3（step 5、6/6）
+ *   → re-drive failed → give-up reason=total-budget
+ *
+ * 也就是**明知网断了，还是把整个会话的 6 步预算在 7 秒内烧光**。断网不是抖动：
+ * 网卡回来之前，重试多少次、换多少个模型，走的是同一条不通的路。烧光预算之后
+ * 还有一个更坏的后果 —— `totalStepsUsed` 是**会话级累计、成功不清零**的，用户
+ * 把网接回来再发一条，自愈链一上来就是「预算用尽」，连一次都不再试（这是本次
+ * 刻意不修的另一半，见 coworkTurnRecovery 的 D 项）。
+ *
+ * 判据为什么是「两步与」而不是单看 `isOnline()`：
+ *   - `net.isOnline()` 报 false 是**强证据**（网卡 / 适配器层就没有链路），它报
+ *     true 则**什么都不能说明** —— 「有网卡、但 DNS 解析不出去」在它看来是 online
+ *     （这正是本现场：`ERR_NAME_NOT_RESOLVED`）。所以**不能反过来**用它判「在线
+ *     就重试」，那会多一道无意义的门槛；
+ *   - 光看错误文本也不够：`ERR_NAME_NOT_RESOLVED` 也可能是上游域名真的挂了（服务端
+ *     侧配置事故），那种情况换模型未必无用，缓存/重试也有意义。加上「本机明确
+ *     离线」这一位，两条判据同时成立才拦。
+ *
+ * **接不住的那一半**：「网卡在、DNS 挂了」`isOnline()` 返回 true，闸门不生效，仍旧
+ * 走原自愈链（烧 6 步）。那一半靠 `coworkErrorClassify` 的码表把文案说成人话
+ *（`ERR_NAME_NOT_RESOLVED` 已于同日在 `UNAVAILABLE_NETWORK_CODE_PATTERN` 补齐），
+ * 至少不再把它说成「服务端出现错误」把对接方支去查后端。
+ *
+ * 结构化那两位（`dns` / `proxy`）一并认：那是引擎**在字段里点名**了网络原因，
+ * 可信度不低于文本，且这两种形态的错误文本常被引擎替换成通用模板。
+ */
+export function isOfflineNetworkFailure(
+  input: Pick<TurnRetryEligibilityInput, 'errorMessage' | 'providerRuntimeFailureKind'>,
+  isOnline: boolean,
+): boolean {
+  // `isOnline()` 为 true 时信息量为零（见上），一律不拦 —— 保守：宁可多烧预算，
+  // 也不要在「其实有网」的现场把一轮能自愈的失败提前判死。
+  if (isOnline) return false;
+  const kind = input.providerRuntimeFailureKind?.trim();
+  if (kind === 'dns' || kind === 'proxy') return true;
+  const message = input.errorMessage?.trim();
+  if (!message) return false;
+  return classifyErrorKey(message) === CoworkErrorI18nKey.NetworkError;
+}
+
 /** 放弃自动自愈的原因 —— 只用来写日志，让线上能区分「为什么没兜」。 */
 export type TurnRetryGiveUpReason =
   | 'not-eligible'
   | 'account'
   | 'total-budget'
-  | 'switch-not-allowed';
+  | 'switch-not-allowed'
+  /**
+   * 本机明确离线（见 isOfflineNetworkFailure）。**刻意不走 `resolveTurnRetryPlan`**：
+   * 那个函数只回答「按预算该怎么走」，而这一位是「路根本不通」，与预算无关 ——
+   * 判据里有 `net.isOnline()` 这个 electron 依赖，塞进纯模块会把它的可测性毁掉。
+   * 由此它只出现在调用方的 `notRetrying('offline', …)` 日志里，而**不**出现在
+   * `TurnRetryPlan` 的 give-up 分支上；加在这里是为了让「放弃自愈的原因」只有
+   * 一处出处，grep 得到全集。
+   */
+  | 'offline';
 
 export type TurnRetryPlan =
   | { action: 'retry-same-model'; attempt: number; maxAttempts: number; delayMs: number }
@@ -458,9 +515,38 @@ export function buildTurnRecoveryPrompt(originalPrompt: string): string {
  * （模型还得再解释一遍「已完成」），那比漏判更伤。
  */
 const DEFERRED_PROMISE_TAIL_WINDOW = 160;
-/** 将来时承诺引导词 —— 模型用它们引出「下一步要动手」。 */
+/**
+ * 将来时承诺引导词 —— 模型用它们引出「下一步要动手」。
+ *
+ * **必须带第一人称主语，或落在句界之后**（2026-10-28 客户机 TWT 现场收窄）。
+ *
+ * 病灶：`先把／先去／先看／…` 那一串原先**不带主语**，于是把「面向用户的建议句」
+ * 也吃成了模型自述。现场（会话 2b336b16，上门服务专员 + 手选 qwen3.6-flash）
+ * 这一轮 43 秒就答完了，答案是完整正确的一条：
+ *
+ *   不可以。资料不齐时不得上门。依据：禁止规则（A-FORBID-01）…
+ *   建议**今天先把**所需资料清单核对一遍，补齐后再前往。
+ *
+ * 最后那句的主语是**客户**，`先把` 却命中 ⇒ 判「只承诺不执行」⇒ 同模型重驱 3 次
+ * （日志 18:08:42 / 48 / 53 三条 `turn failed (error=)`，每次入库 125 字符，与首轮
+ * 那条 203 字符正文的末段逐字相同）⇒ 用户看到同一段答案刷了 4 遍 ⇒ 预算烧完落
+ * `switch-not-allowed`，还叠一条「停在『准备开始』上、没真正往下做」的提示 ——
+ * 而这一轮其实早就做完了。
+ *
+ * 收窄方式：`先…` 只在**句界之后**才算（`^`、`。`、`！`、`？`、`\n`、`；`）——
+ * 模型自述的典型形态就是句首独立一段「先解包蓝版。」；而「建议今天**先**把清单
+ * 核对一遍」里 `先` 前面是「今天」，不是句界，不命中。
+ *
+ * **刻意不认「，」和「：」当句界**：「建议：先把清单核对一遍」是同一误判的另一种
+ * 写法（主语仍是用户）。模型真自述时也很少只有一个孤零零的「先…」分句 —— 那种
+ * 形态漏判只是少一次自动续写，符合本文件「取窄更安全」的取舍。
+ *
+ * `让我|我来|接下来|下面我` 四位**原样保留**：它们本身已含第一人称或强前指语义，
+ * 10-22 那次 PPT 现场就是靠它们命中的，别顺手一起改（改了没有证据支撑，只会削弱
+ * 一条已经验证过的判据）。
+ */
 const DEFERRED_PROMISE_MARKERS =
-  /(?:让我|我来|接下来|下面我|先(?:把|去|来|解|看|写|做|处理|构造|生成|执行|打包|跑|试|规划|整理|提取|读))/;
+  /(?:让我|我来|接下来|下面我|(?:^|[。！？\n；])\s*先(?:把|去|来|解|看|写|做|处理|构造|生成|执行|打包|跑|试|规划|整理|提取|读))/;
 /** 完成态标记 —— 尾部出现它们就说明这是收工总结，不是承诺。 */
 const DEFERRED_PROMISE_COMPLETION_MARKERS =
   /(?:已完成|已全部|已经完成|完成了|搞定了|做好了|改好了|打包完成|已生成|已更新|已交付|已保存|已输出)/;

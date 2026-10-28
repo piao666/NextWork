@@ -657,6 +657,18 @@ test('network: 本机断网经 proxy 出口带上了原始码', () => {
     .toBe('coworkErrorNetworkError');
 });
 
+test('network: 整机断网时 Chromium 先报的是 DNS 解析失败', () => {
+  // 断网测试现场（2026-10-23 诊断包 b2b0956d）：网卡还在、只是解析不出去，Chromium
+  // 在 TCP/TLS 之前就吐 `ERR_NAME_NOT_RESOLVED`，比 ERR_INTERNET_DISCONNECTED 更常见。
+  // 上面那条 2026-10-19 的用例补了两个码却漏了这一个，同一类失败换个码就重新被
+  // 下面 ServerError 的 \b50[023]\b 抢走 —— 断网被说成「服务端出现错误」，用户和
+  // 对接方一起跑去查后端。这里锁住「带 HTTP 5xx 前缀也照样认成网络」这一形态。
+  expect(classifyError('HTTP 503: Token proxy upstream error: ERR_NAME_NOT_RESOLVED'))
+    .toBe('coworkErrorNetworkError');
+  // 裸码与 Chromium 的 `net::` 前缀形态同样要认（客户端侧其它链路会直接透传）。
+  expect(classifyError('net::ERR_NAME_NOT_RESOLVED')).toBe('coworkErrorNetworkError');
+});
+
 // ==================== Server errors ====================
 
 test('server: internal server error', () => {

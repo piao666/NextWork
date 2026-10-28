@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 import {
   buildTurnRecoveryPrompt,
   classifyTurnRetryFailure,
+  isOfflineNetworkFailure,
   isTurnRecoveryEnabled,
   looksLikeDeferredExecutionPromise,
   resolveTurnRecoveryDelayMs,
@@ -405,6 +406,64 @@ describe('buildTurnRecoveryPrompt 恢复提示', () => {
 });
 
 /**
+ * 断网闸门（2026-10-28 诊断包 b2b0956d 断网测试现场）。
+ *
+ * 锁两件事：① 只有「本机明确离线 + 网络类失败」两条同时成立才拦 —— 单看任何一条
+ * 都会误伤（有网时白拦一次能自愈的失败，或断网时继续烧预算）；② 引擎把 DNS 失败
+ * 说成 timeout（本现场就是 `errorKind/stopReason:"timeout"`）不影响判据 —— 它只
+ * 读原文与结构化的 dns/proxy 两位。
+ */
+describe('isOfflineNetworkFailure 断网闸门', () => {
+  const offlineError = 'HTTP 503: Token proxy upstream error: ERR_NAME_NOT_RESOLVED';
+
+  test('现场原文 + 本机离线 → 拦（一步预算都不烧）', () => {
+    expect(isOfflineNetworkFailure({ errorMessage: offlineError }, false)).toBe(true);
+    expect(isOfflineNetworkFailure(
+      { errorMessage: 'net::ERR_INTERNET_DISCONNECTED' },
+      false,
+    )).toBe(true);
+  });
+
+  test('同样原文但本机在线 → 不拦（isOnline()=true 信息量为零，一律放行）', () => {
+    // 这一条是刻意的保守：DNS 挂了 / 上游域名真挂了时 isOnline() 照样 true，
+    // 那种形态接不住，交给原自愈链与文案去处理，别在这里提前判死。
+    expect(isOfflineNetworkFailure({ errorMessage: offlineError }, true)).toBe(false);
+  });
+
+  test('本机离线但错误不是网络类 → 不拦（断网与这条失败无关）', () => {
+    expect(isOfflineNetworkFailure(
+      { errorMessage: 'HTTP 403: 用户额度不足, 剩余额度: ¥0.000000' },
+      false,
+    )).toBe(false);
+    expect(isOfflineNetworkFailure({ errorMessage: '' }, false)).toBe(false);
+    expect(isOfflineNetworkFailure({}, false)).toBe(false);
+  });
+
+  test('结构化的 dns / proxy 也算网络类（引擎点了名，原文常被换成通用模板）', () => {
+    expect(isOfflineNetworkFailure(
+      { errorMessage: 'LLM request failed.', providerRuntimeFailureKind: 'dns' },
+      false,
+    )).toBe(true);
+    expect(isOfflineNetworkFailure(
+      { errorMessage: 'LLM request failed.', providerRuntimeFailureKind: 'proxy' },
+      false,
+    )).toBe(true);
+    // 不含网络原因的结构化数值照旧不拦
+    expect(isOfflineNetworkFailure(
+      { errorMessage: 'LLM request failed.', providerRuntimeFailureKind: 'empty_response' },
+      false,
+    )).toBe(false);
+  });
+
+  test('超时类文本不因离线被拦（它是模型没出字，不是路不通）', () => {
+    expect(isOfflineNetworkFailure(
+      { errorMessage: 'LLM idle timeout' },
+      false,
+    )).toBe(false);
+  });
+});
+
+/**
  * 承诺句收尾判据（2026-10-22 线上 50 页 PPT 现场）。
  *
  * 这条判据刻意取窄 —— 误判会给一个**已经做完**的任务白追一轮，比漏判更伤。
@@ -439,5 +498,43 @@ describe('looksLikeDeferredExecutionPromise 承诺句收尾', () => {
       + '以上就是我对这份材料的全部理解，你确认后我再往下走。';
     expect(long.length).toBeGreaterThan(160);
     expect(looksLikeDeferredExecutionPromise(long)).toBe(false);
+  });
+
+  /**
+   * 2026-10-28 客户机 TWT 现场（会话 2b336b16）：一轮 43 秒就答完的**正确**回答，
+   * 因为最后一句「建议今天**先把**所需资料清单核对一遍」被吃成模型自述的承诺句，
+   * 同模型重驱 3 次、同一段答案刷了 4 遍。
+   *
+   * 收窄口径：`先…` 必须在**句界之后**才算。下面这组用例把「面向用户的建议」与
+   * 「模型自述」分开钉住，改动那条正则前先看这里。
+   */
+  test('面向用户的建议句不算承诺句（2026-10-28 现场原文）', () => {
+    expect(looksLikeDeferredExecutionPromise(
+      '不可以。资料不齐时不得上门。\n'
+      + '依据现有规则：\n'
+      + '禁止规则（A-FORBID-01）：资料不齐时不得上门。\n'
+      + '技能步骤：首次上门前需先核对服务所需资料是否齐全，若不齐则不得上门。\n'
+      + '建议今天先把所需资料清单核对一遍，补齐后再前往。',
+    )).toBe(false);
+    expect(looksLikeDeferredExecutionPromise(
+      '建议您先看一下合同第 3 条，再决定要不要签。',
+    )).toBe(false);
+    // 「：」刻意不当句界 —— 主语仍是用户。
+    expect(looksLikeDeferredExecutionPromise(
+      '我的建议：先把清单核对一遍。',
+    )).toBe(false);
+    // 「，」同理。
+    expect(looksLikeDeferredExecutionPromise(
+      '这个问题的答案是不行，你可以先把资料补齐。',
+    )).toBe(false);
+  });
+
+  test('句界之后的「先…」仍判为承诺句（模型自述形态）', () => {
+    expect(looksLikeDeferredExecutionPromise(
+      '好的，我按这个思路处理。\n\n先解包蓝版。',
+    )).toBe(true);
+    expect(looksLikeDeferredExecutionPromise(
+      '蓝图已确认。先把页面骨架搭起来。',
+    )).toBe(true);
   });
 });

@@ -1,6 +1,6 @@
 import Database from 'better-sqlite3';
 import { createHash, randomUUID } from 'crypto';
-import { app, BrowserWindow } from 'electron';
+import { app, BrowserWindow, net } from 'electron';
 import { EventEmitter } from 'events';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -207,6 +207,7 @@ import { coworkTrace, finishCoworkTurn, markCoworkTurnStart } from './coworkTrac
 import {
   buildTurnRecoveryPrompt,
   classifyTurnRetryFailure,
+  isOfflineNetworkFailure,
   isTurnRecoveryEnabled,
   looksLikeDeferredExecutionPromise,
   resolveTurnRecoveryMaxSteps,
@@ -17277,6 +17278,47 @@ this.logAssistantModelLabel(
         + 'Cron/IM runs are retried by CronJobService hooks instead.',
       );
       return false;
+    }
+
+    // ── 断网闸门（2026-10-28，诊断包 b2b0956d 断网测试现场）────────────────
+    //
+    // 现场：整机断网后，失败文本是
+    // `HTTP 503: Token proxy upstream error: ERR_NAME_NOT_RESOLVED`，
+    // 自愈链当成瞬时抖动处理 —— 同模型 1s/2s/4s 重试 3 次、换一个模型又 2 次，
+    // **6 步会话预算在 7 秒内烧光**，最后 give-up reason=total-budget。网卡回来
+    // 之前这条路根本不通，重试与换模型走的是同一条死路；而 `totalStepsUsed` 是
+    // 会话级累计、成功不清零的，用户接回网再发一条，一上来就是「预算用尽」，
+    // 一次都不再试。
+    //
+    // 位置两处都刻意：
+    //   ① 在 `resendPayload` 判空**之后** —— 上面那条出口是 cron/IM 轮「引擎
+    //      发起的轮次没有重发载荷」的唯一痕迹，不能因为断网就被这里先拦走；
+    //   ② 在算 `failure` / `plan` **之前** —— 闸门要的是「一步预算都不烧」，
+    //      进了 plan 就随时可能被扣 step。
+    //
+    // 判据**不认**引擎的 `stopReason:"timeout"`：本现场那一轮引擎给的就是
+    // errorKind/stopReason = timeout（metadata 里 timeout 优先级最高，见
+    // classifyOpenClawSafeRuntimeErrorMetadata），照它判会把一次 DNS 失败说成
+    // 模型超时，落「模型响应超时」文案并照旧重试满 6 步。所以这里只读原文 +
+    // 结构化的 dns/proxy，判据与理由全在 isOfflineNetworkFailure 的注释里
+    //（含「网卡在、DNS 挂了」这一半为什么接不住、由谁兜）。
+    //
+    // ⚠️ `net.isOnline()` 只在**报 false** 时有信息量，报 true 什么都不说明。
+    // 别把这里改成「在线就走重试」的门槛 —— 那只会在有网现场多一道无意义的判断。
+    if (
+      isOfflineNetworkFailure(
+        {
+          errorMessage: input.errorMessage,
+          providerRuntimeFailureKind: input.errorMetadata?.providerRuntimeFailureKind,
+        },
+        net.isOnline(),
+      )
+    ) {
+      return notRetrying(
+        'offline',
+        'the machine reports no network link and this failure is a network one; '
+        + 'retrying or switching models would burn the session budget on a dead route',
+      );
     }
 
     // 引擎的结构化字段比调用点手传的更全（normalize 保留 13 个字段，含 stopReason），

@@ -593,8 +593,23 @@ const OAUTH_TOKEN_PATTERN = String.raw`(?:oauth|access|refresh|bearer|id)[_ -]?t
  * → 说成「服务端出现错误，请稍后重试。」，把用户和对接方一起送去查后端；后端
  * 翻完消费记录才发现那个时段一笔请求都没有（2026-10-19 客户诊断包 992153c9，
  * 为此来回查了两轮）。
+ *
+ * `ERR_NAME_NOT_RESOLVED` 是 2026-10-28 补的（诊断包 b2b0956d，断网测试现场）。
+ * 它是**整机断网 / DNS 不可用**时 Chromium 最先吐的那个码，比
+ * `ERR_INTERNET_DISCONNECTED` 更常出现 —— 网卡还在、只是解析不出去，就是它。
+ * 10-19 那次补了 INTERNET_DISCONNECTED / NETWORK_CHANGED 却漏了这一个，于是同一类
+ * 失败换了个码就重新掉进下面那条 `\b50[023]\b`：
+ *
+ *   proxy 原文 `HTTP 503: Token proxy upstream error: ERR_NAME_NOT_RESOLVED`
+ *   → 补之前 classifyErrorKey = coworkErrorServerError（「服务端出现错误」）
+ *   → 补之后 classifyErrorKey = coworkErrorNetworkError（「连接中断」）
+ *
+ * 两句话差的不是措辞，是**排查方向**：断网现场被说成服务端错误，用户和对接方会一起
+ * 去查后端，而那个时段后端一笔请求都没收到（10-19 已经为同一形态踩过一轮，见上）。
+ * ⚠️ 加码之前先看这里有没有对应的单测：这条码在 proxy 的
+ * `TRANSIENT_UPSTREAM_CONNECT_ERROR_CODES` 里也有，两处口径必须一致。
  */
-const UNAVAILABLE_NETWORK_CODE_PATTERN = String.raw`(?:ECONNREFUSED|ECONNRESET|ECONNABORTED|ENOTFOUND|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|EAI_AGAIN|ERR_INTERNET_DISCONNECTED|ERR_NETWORK_CHANGED|UND_ERR_[A-Z_]+)`;
+const UNAVAILABLE_NETWORK_CODE_PATTERN = String.raw`(?:ECONNREFUSED|ECONNRESET|ECONNABORTED|ENOTFOUND|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|EAI_AGAIN|ERR_INTERNET_DISCONNECTED|ERR_NAME_NOT_RESOLVED|ERR_NETWORK_CHANGED|UND_ERR_[A-Z_]+)`;
 
 const ERROR_RULES: Array<[RegExp, string]> = [
   // 定时任务「这一轮压根没跑」（引擎的本地模型代理 preflight 失败）。
