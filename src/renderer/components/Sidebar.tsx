@@ -585,18 +585,11 @@ const Sidebar: React.FC<SidebarProps> = ({
             className={`${activeView === 'agents' ? activeSidebarNavItemClassName : sidebarNavItemClassName} h-[30px] mt-1`}
             style={{ paddingRight: 0 }}
             aria-current={activeView === 'agents' ? 'page' : undefined}
+            data-distillation-anchor="true"
             title={i18nService.t('myAgents')}
           >
             <SidebarMenuIcon name={SidebarMenuIconName.DigitalEmployee} className={sidebarMenuIconClassName} />
             <span className="min-w-0 truncate">{i18nService.t('myAgents')}</span>
-            {i18nService.getLanguage() === 'zh' && (
-              <span
-                className="ml-auto shrink-0 text-[11px] font-normal text-[#7E7E7E]"
-                style={{ lineHeight: '14px', padding: '6px 10px 6px 0' }}
-              >
-                {i18nService.t('soloCompany')}
-              </span>
-            )}
           </button>
           {/* 【Demo】进化工坊（1030 需求 3.3 自进化），设计定稿后转正。
               位置按设计稿放在「数字分身」和「我的文件」之间。 */}

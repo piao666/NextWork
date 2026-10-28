@@ -6,8 +6,9 @@ import { buildAnthropicMessagesUrl, buildGeminiGenerateContentUrl, extractTextFr
 import { getOpenClawTokenProxyPort } from '../libs/openclawTokenProxy';
 import { checkCancelled, DistillationError } from './errors';
 import type { GenerateText } from './generation';
+import { assertModelResponseComplete } from './modelResponse';
 import { resolveDistillationModel } from './modelSelection';
-import { modelRequestTimeoutMs } from './requestPolicy';
+import { modelRequestThinking, modelRequestTimeoutMs } from './requestPolicy';
 
 export function createDistillationModelClient(onModel: (model: string) => void): GenerateText {
   return async ({ system, input, image, signal, expectedModel, selectedModel, extractionKey, stage, maxOutputTokens }) => {
@@ -23,8 +24,9 @@ export function createDistillationModelClient(onModel: (model: string) => void):
       throw new DistillationError(DistillationErrorCode.ModelUnavailable, 'This OAuth provider requires its runtime transport');
     }
     const contextLimit = resolution.providerMetadata?.contextWindow ?? 32000;
-    const maxTokens = Math.min(maxOutputTokens ?? DistillationLimits.ModelOutputTokens,
-      DistillationLimits.ResolvedOutputTokens, resolution.providerMetadata?.maxTokens ?? DistillationLimits.ModelOutputTokens);
+    const maximumOutputTokens = Math.min(DistillationLimits.ResolvedOutputTokens,
+      resolution.providerMetadata?.maxTokens ?? DistillationLimits.ModelOutputTokens);
+    const maxTokens = Math.min(maxOutputTokens ?? DistillationLimits.ModelOutputTokens, maximumOutputTokens);
     if (system.length + input.length + (maxOutputTokens ? maxTokens : 6000) > contextLimit) throw new DistillationError(DistillationErrorCode.TooLarge);
     const anthropic = config.apiType === ApiFormat.Anthropic;
     const gemini = resolution.providerMetadata?.providerName === ProviderName.Gemini;
@@ -50,6 +52,7 @@ export function createDistillationModelClient(onModel: (model: string) => void):
       generationConfig: { maxOutputTokens: maxTokens },
     } : {
       model: config.model, stream: false,
+      ...modelRequestThinking(resolution.providerMetadata?.providerName, config.model, config.apiType),
       max_tokens: maxTokens,
       ...(anthropic ? { system, messages: [{ role: 'user', content: textContent }] }
         : { messages: [{ role: 'system', content: system }, { role: 'user', content: textContent }] }),
@@ -75,6 +78,7 @@ export function createDistillationModelClient(onModel: (model: string) => void):
         }
       } finally { await reader.cancel(); }
       const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      assertModelResponseComplete(payload, maxTokens, maximumOutputTokens);
       if (gemini) return extractTextFromGeminiResponse(payload);
       if (anthropic) return extractTextFromAnthropicResponse(payload);
       const content = payload.choices?.[0]?.message?.content;

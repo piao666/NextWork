@@ -7,11 +7,12 @@ import {
   AgentLegacyIdentityCleanupStatus,
 } from '../../../shared/agent/constants';
 import type { AgentManager } from '../../agentManager';
-import type { AgentReadEntry, CoworkStore, CreateAgentRequest, UpdateAgentRequest } from '../../coworkStore';
+import type { AgentReadEntry, CoworkStore, UpdateAgentRequest } from '../../coworkStore';
 import type { IMGatewayManager } from '../../im';
 import type { CoworkEngineRouter } from '../../libs/agentEngine';
 import { recordGatewayConnectionEvent } from '../../libs/agentEngine/gatewayConnectionDiagnostics';
 import { cleanupLegacyAgentsMdIdentityBlockInWorkspace } from '../../libs/openclawAgentsMdIdentityMigration';
+import { createAgentWithProfile, type CreateAgentWithProfileRequest } from './createWithProfile';
 
 type SyncOpenClawConfig = (options: {
   reason: string;
@@ -105,9 +106,9 @@ export function registerAgentHandlers(deps: AgentHandlerDeps): void {
 
   ipcMain.handle(
     AgentIpcChannel.Create,
-    async (_event, request: CreateAgentRequest) => {
+    async (_event, request: CreateAgentWithProfileRequest) => {
       try {
-        const agent = getAgentManager().createAgent(request);
+        const agent = createAgentWithProfile(request, getAgentManager(), deps.resolveAgentWorkspacePath);
         syncOpenClawConfig({ reason: 'agent-created' }).catch(err => {
           console.error('[OpenClaw] config sync after agent-created failed:', err);
         });

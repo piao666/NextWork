@@ -53,6 +53,7 @@ export interface PresetAgent {
 }
 
 export interface CreateAgentRequest {
+  initialRole?: string;
   id?: string;
   name: string;
   description?: string;
