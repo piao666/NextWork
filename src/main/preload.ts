@@ -8,6 +8,7 @@ import {
   ActivityIpc,
 } from '../shared/activity/constants';
 import { AgentIpcChannel, AgentLegacyIdentityCleanupStatus } from '../shared/agent/constants';
+import { type DistillationInput, DistillationIpc, type ProfileSaveInput } from '../shared/agentDistillation/contracts';
 import { AppIpcChannel } from '../shared/app/constants';
 import { AppSettingsIpc } from '../shared/appSettings/constants';
 import { AppUpdateIpc } from '../shared/appUpdate/constants';
@@ -522,6 +523,14 @@ contextBridge.exposeInMainWorld('electron', {
     },
   },
   agents: {
+    distillation: {
+      start: (input: DistillationInput) => ipcRenderer.invoke(DistillationIpc.Start, input),
+      list: () => ipcRenderer.invoke(DistillationIpc.List),
+      retry: (id: string) => ipcRenderer.invoke(DistillationIpc.Retry, id),
+      cancel: (id: string) => ipcRenderer.invoke(DistillationIpc.Cancel, id),
+      readProfile: (id: string) => ipcRenderer.invoke(DistillationIpc.ProfileRead, id),
+      saveProfile: (input: ProfileSaveInput) => ipcRenderer.invoke(DistillationIpc.ProfileSave, input),
+    },
     list: async () => {
       const result = await ipcRenderer.invoke(AgentIpcChannel.List);
       return result?.success ? result.agents : [];

@@ -14,6 +14,11 @@ import {
 import { clearActiveSkills, setActiveSkillIds } from '../store/slices/skillSlice';
 import type { Agent } from '../types/agent';
 import { agentService } from './agent';
+import {
+  HOME_CONTEXT_KEY,
+  readSessionModelMode,
+  writeSessionModelMode,
+} from './modelModePreference';
 
 const makeAgent = (overrides: Partial<Agent> = {}): Agent => ({
   id: 'agent-1',
@@ -191,6 +196,22 @@ describe('agentService.switchAgent', () => {
 
     expect(store.getState().cowork.draftKitIds.__home__).toBeUndefined();
     expect(store.getState().cowork.draftSkillIds.__home__).toBeUndefined();
+  });
+
+  test('clears the one-session home model preference before switching agents', () => {
+    const values = new Map<string, string>();
+    (globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: (key: string) => values.get(key) ?? null,
+        setItem: (key: string, value: string) => values.set(key, value),
+        removeItem: (key: string) => values.delete(key),
+      },
+    };
+    writeSessionModelMode(HOME_CONTEXT_KEY, 'auto');
+
+    agentService.switchAgent('agent-2');
+
+    expect(readSessionModelMode(HOME_CONTEXT_KEY)).toBeNull();
   });
 });
 

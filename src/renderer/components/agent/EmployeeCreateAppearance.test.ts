@@ -6,7 +6,7 @@ import { describe, expect, test } from 'vitest';
 const source = readFileSync('src/renderer/components/agent/AgentCreateModal.tsx', 'utf8');
 const avatar = readFileSync('src/renderer/components/agent/EmployeeCreateAvatarPicker.tsx', 'utf8');
 const skillSelector = readFileSync('src/renderer/components/agent/AgentSkillSelector.tsx', 'utf8');
-const appearance = readFileSync('src/renderer/components/agent/employeeCreateAppearance.css', 'utf8');
+const appearance = readFileSync('src/renderer/components/agent/employeeCreateAppearance.css', 'utf8').replace(/\r\n/g, '\n');
 
 const declarationsFor = (selector: string) => {
   const declarations: Record<string, string> = {};

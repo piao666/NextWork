@@ -1,0 +1,130 @@
+import { beforeEach, describe, expect, test, vi } from 'vitest';
+
+import { DistillationErrorCode, DistillationLimits, DistillationStage } from '../../shared/agentDistillation/contracts';
+import { ExtractionKey } from '../../shared/agentDistillation/v13';
+import { ApiFormat, ProviderName } from '../../shared/providers';
+import type { ApiConfigResolution } from '../libs/claudeSettings';
+import { createDistillationModelClient } from './modelClient';
+
+const mocks = vi.hoisted(() => ({ fetch: vi.fn(), resolve: vi.fn(), port: vi.fn() }));
+vi.mock('electron', () => ({ net: { fetch: mocks.fetch } }));
+vi.mock('../libs/claudeSettings', () => ({ resolveRawApiConfig: mocks.resolve, listProviderSourceEntries: () => [{ providerName: ProviderName.OpenAI }] }));
+vi.mock('../libs/openclawTokenProxy', () => ({ getOpenClawTokenProxyPort: mocks.port }));
+
+beforeEach(() => {
+  vi.resetAllMocks();
+  mocks.port.mockReturnValue(12345);
+  mocks.resolve.mockReturnValue({ config: { apiKey: 'test-key', baseURL: 'https://model.example', model: 'test-model', apiType: ApiFormat.OpenAI },
+    providerMetadata: { providerName: ProviderName.OpenAI, codingPlanEnabled: false, supportsImage: true } } satisfies ApiConfigResolution);
+  mocks.fetch.mockResolvedValue(new Response(JSON.stringify({ choices: [{ message: { content: '{"ok":true}' } }] })));
+});
+
+describe('tool-free model transport', () => {
+  test('allows larger full-candidate output only when requested and supported by the selected model', async () => {
+    const config = mocks.resolve() as ApiConfigResolution;
+    config.providerMetadata!.maxTokens = 32768;
+    const generate = createDistillationModelClient(() => {});
+    const request = { system: 'instructions', input: 'data', signal: new AbortController().signal };
+    for (const expected of [DistillationLimits.ModelOutputTokens, DistillationLimits.ResolvedOutputTokens, 4096]) {
+      if (expected === 4096) config.providerMetadata!.maxTokens = 4096;
+      mocks.fetch.mockResolvedValue(new Response(JSON.stringify({ choices: [{ message: { content: '{}' } }] })));
+      await generate({ ...request, ...(expected === DistillationLimits.ModelOutputTokens ? {} : { maxOutputTokens: DistillationLimits.ResolvedOutputTokens }) });
+      expect(JSON.parse(mocks.fetch.mock.calls.at(-1)![1].body).max_tokens).toBe(expected);
+    }
+  });
+
+  test('uses a bounded complex-stage budget for reconciliation, resolution, verification and rendering', async () => {
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(new AbortController().signal);
+    try {
+      for (const stage of [DistillationStage.Reconcile, DistillationStage.Resolve, DistillationStage.Verify, DistillationStage.Render, DistillationStage.Extract]) {
+        mocks.fetch.mockResolvedValue(new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] })));
+        await createDistillationModelClient(() => {})({ system: 'instructions', input: 'data', signal: new AbortController().signal, stage, selectedModel: 'openai/test-model' });
+        expect(timeout).toHaveBeenLastCalledWith(stage === DistillationStage.Extract ? DistillationLimits.ModelTimeoutMs : DistillationLimits.StructuredExtractionTimeoutMs);
+        expect(JSON.parse(mocks.fetch.mock.calls.at(-1)![1].body).model).toBe('test-model');
+      }
+      expect(mocks.fetch).toHaveBeenCalledTimes(5);
+    } finally { timeout.mockRestore(); }
+  });
+
+  test('applies the longer budget only to skill and role extraction without automatic retries', async () => {
+    const controller = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(controller.signal);
+    try {
+      const generate = createDistillationModelClient(() => {});
+      for (const extractionKey of [ExtractionKey.Skills, ExtractionKey.Agents, ExtractionKey.Identity, undefined]) {
+        mocks.fetch.mockResolvedValue(new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] })));
+        await generate({ system: 'instructions', input: 'data', signal: new AbortController().signal, extractionKey });
+        expect(timeout).toHaveBeenLastCalledWith(extractionKey === ExtractionKey.Skills || extractionKey === ExtractionKey.Agents
+          ? DistillationLimits.StructuredExtractionTimeoutMs : DistillationLimits.ModelTimeoutMs);
+      }
+      mocks.fetch.mockImplementation((_url, options) => new Promise((_resolve, reject) => options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true })));
+      const result = generate({ system: 'instructions', input: 'data', signal: new AbortController().signal, extractionKey: ExtractionKey.Agents });
+      const rejected = expect(result).rejects.toMatchObject({ code: DistillationErrorCode.Timeout, message: 'Model request exceeded 180s (agents)' });
+      controller.abort();
+      await rejected;
+      expect(mocks.fetch).toHaveBeenCalledTimes(5);
+    } finally { timeout.mockRestore(); }
+  });
+
+  test('user cancellation interrupts the longer extraction budget immediately', async () => {
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(new AbortController().signal);
+    try {
+      const controller = new AbortController();
+      mocks.fetch.mockImplementation((_url, options) => new Promise((_resolve, reject) => options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true })));
+      const result = createDistillationModelClient(() => {})({ system: 'instructions', input: 'data', signal: controller.signal, extractionKey: ExtractionKey.Skills });
+      const rejected = expect(result).rejects.toMatchObject({ code: DistillationErrorCode.Cancelled });
+      controller.abort();
+      await rejected;
+      expect(mocks.fetch).toHaveBeenCalledOnce();
+    } finally { timeout.mockRestore(); }
+  });
+
+  test('resolves the explicitly selected model and preserves it across retries', async () => {
+    const generate = createDistillationModelClient(() => {});
+    await generate({ system: 'instructions', input: 'data', signal: new AbortController().signal, selectedModel: 'openai/test-model' });
+    expect(mocks.resolve).toHaveBeenCalledWith({ modelId: 'test-model', providerName: ProviderName.OpenAI });
+    expect(JSON.parse(mocks.fetch.mock.calls[0][1].body).model).toBe('test-model');
+  });
+
+  test('uses OpenAI-compatible chat completion without granting tools', async () => {
+    const model = vi.fn();
+    const result = await createDistillationModelClient(model)({ system: 'instructions', input: 'data', signal: new AbortController().signal });
+    expect(result).toBe('{"ok":true}');
+    expect(mocks.fetch.mock.calls[0][0]).toBe('https://model.example/v1/chat/completions');
+    const body = JSON.parse(mocks.fetch.mock.calls[0][1].body);
+    expect(body.stream).toBe(false);
+    expect(body.tools).toBeUndefined();
+    expect(model).toHaveBeenCalledWith('openai/test-model');
+  });
+
+  test('uses the local server proxy without embedding authentication tokens', async () => {
+    const config = mocks.resolve() as ApiConfigResolution;
+    config.providerMetadata!.providerName = ProviderName.LobsteraiServer;
+    await createDistillationModelClient(() => {})({ system: 'instructions', input: 'data', signal: new AbortController().signal });
+    expect(mocks.fetch.mock.calls[0][0]).toBe('http://127.0.0.1:12345/v1/chat/completions');
+    expect(mocks.fetch.mock.calls[0][1].headers.Authorization).toBeUndefined();
+  });
+
+  test('rejects changed models, missing vision and failed HTTP responses explicitly', async () => {
+    const generate = createDistillationModelClient(() => {});
+    const request = { system: 'instructions', input: 'data', signal: new AbortController().signal };
+    await expect(generate({ ...request, expectedModel: 'openai/another-model' })).rejects.toMatchObject({ code: DistillationErrorCode.Conflict });
+    await expect(generate({ ...request, expectedModel: 'unknown/model' })).rejects.toMatchObject({ code: DistillationErrorCode.ModelUnavailable });
+    const config = mocks.resolve() as ApiConfigResolution;
+    config.providerMetadata!.supportsImage = false;
+    await expect(generate({ ...request, image: 'data:image/png;base64,a' })).rejects.toMatchObject({ code: DistillationErrorCode.OcrRequired });
+    expect(mocks.fetch).not.toHaveBeenCalled();
+    mocks.fetch.mockResolvedValue(new Response('quota exceeded', { status: 429 }));
+    await expect(generate(request)).rejects.toMatchObject({ code: DistillationErrorCode.ModelFailed });
+  });
+
+  test('supports Gemini native content and extracts only response text', async () => {
+    const config = mocks.resolve() as ApiConfigResolution;
+    config.providerMetadata!.providerName = ProviderName.Gemini;
+    config.config!.baseURL = 'https://generativelanguage.googleapis.com';
+    mocks.fetch.mockResolvedValue(new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'result' }] } }] })));
+    expect(await createDistillationModelClient(() => {})({ system: 'instructions', input: 'data', signal: new AbortController().signal })).toBe('result');
+    expect(mocks.fetch.mock.calls[0][0]).toContain('/v1beta/models/test-model:generateContent');
+    expect(JSON.parse(mocks.fetch.mock.calls[0][1].body).systemInstruction.parts[0].text).toBe('instructions');
+  });
+});

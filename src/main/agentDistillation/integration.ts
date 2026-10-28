@@ -1,0 +1,109 @@
+import path from 'node:path';
+
+import type Database from 'better-sqlite3';
+import { app, ipcMain, nativeImage } from 'electron';
+
+import {
+  DistillationErrorCode,   type DistillationInput, DistillationIpc, type DistillationResult,
+type ProfileSaveInput,
+} from '../../shared/agentDistillation/contracts';
+import type { AgentManager } from '../agentManager';
+import { scanSkillSecurity } from '../libs/skillSecurity/skillSecurityScanner';
+import type { SkillManager } from '../skills/skillManager';
+import { validateArtifacts } from './artifacts';
+import { checkCancelled, DistillationError, errorCode } from './errors';
+import { createDistillationModelClient } from './modelClient';
+import { parseInWorker } from './parser';
+import { AgentProfileService } from './profileService';
+import { loadDistillationPrompts } from './prompts';
+import { publishDistillation } from './publication';
+import { writeProfileText } from './safeFiles';
+import { DistillationService } from './service';
+import { DistillationStore } from './store';
+import { copySkillAssets } from './v13/assets';
+import { scanDistilledProfile } from './v13/security';
+
+interface IntegrationDependencies {
+  db: Database.Database;
+  agents: AgentManager;
+  skills: SkillManager;
+  owner: () => string;
+  account?: () => Record<string, unknown> | null;
+  workspace: (agentId: string) => string;
+  defaultModel: () => string;
+  sync: () => Promise<{ success: boolean }>;
+  transaction: (operation: () => void) => void;
+  refreshWorkingDirectory?: (agentId: string) => void;
+}
+
+export function registerDistillationHandlers(deps: IntegrationDependencies): void {
+  const root = path.join(app.getPath('userData'), 'distillation');
+  const store = new DistillationStore(deps.db);
+  const assertOwner = (agentId: string): void => {
+    if (!deps.agents.getAgent(agentId)) throw new DistillationError(DistillationErrorCode.NotFound);
+    const owner = store.ownerForAgent(agentId);
+    if (owner && owner !== deps.owner()) throw new DistillationError(DistillationErrorCode.AccountChanged);
+  };
+  const profiles = new AgentProfileService({ ...deps, assertOwner }, store);
+  for (const agent of deps.agents.listAgents()) {
+    try { profiles.recover(agent.id); }
+    catch (error) { console.error(`[Distillation] Profile recovery failed for ${agent.id}`, error); }
+  }
+  let model = '';
+  const generate = createDistillationModelClient(value => { model = value; });
+  const service = new DistillationService(store, {
+    root, owner: deps.owner, account: deps.account,
+    prompts: () => loadDistillationPrompts(path.join(app.getPath('userData'), 'distillation-prompts.json')),
+    generate, model: () => model, runtimeModel: deps.defaultModel, parse: parseInWorker,
+    imageText: async (filePath, prompts, signal, expectedModel, selectedModel) => {
+      const image = nativeImage.createFromPath(filePath);
+      const size = image.getSize();
+      if (image.isEmpty() || size.width * size.height > 40_000_000) throw new DistillationError(DistillationErrorCode.TooLarge);
+      const scaled = Math.max(size.width, size.height) > 2048 ? image.resize(size.width >= size.height ? { width: 2048 } : { height: 2048 }) : image;
+      const data = scaled.toJPEG(85);
+      if (data.byteLength > 5 * 1024 * 1024) throw new DistillationError(DistillationErrorCode.TooLarge);
+      return generate({ system: prompts.vision, input: path.basename(filePath), image: `data:image/jpeg;base64,${data.toString('base64')}`, signal, expectedModel, selectedModel });
+    },
+    publish: async (stored, signal) => {
+      checkCancelled(signal);
+      if (stored.owner !== deps.owner()) throw new DistillationError(DistillationErrorCode.AccountChanged);
+      const artifacts = stored.artifacts!;
+      validateArtifacts(artifacts);
+      for (const [name, content] of Object.entries(artifacts.files)) {
+        if (scanDistilledProfile(content, name).length) throw new DistillationError(DistillationErrorCode.Security);
+      }
+      const available = deps.skills.listSkills();
+      if (stored.input.skillIds.some(id => !available.some(skill => (skill.id === id || skill.skillKey === id) && skill.enabled))) throw new DistillationError(DistillationErrorCode.Conflict);
+      for (const id of stored.input.collaboratorAgentIds) {
+        assertOwner(id);
+        if (!deps.agents.getAgent(id)?.enabled) throw new DistillationError(DistillationErrorCode.Conflict);
+      }
+      const staging = path.join(root, stored.job.id, 'skills');
+      for (const skill of artifacts.skills) {
+        const directory = path.join(staging, skill.id);
+        writeProfileText(path.join(directory, 'SKILL.md'), skill.content);
+        copySkillAssets(skill, stored.job.files, path.join(root, stored.job.id), directory);
+        const report = await scanSkillSecurity(directory);
+        if (report.riskLevel !== 'safe') throw new DistillationError(DistillationErrorCode.Security);
+      }
+      checkCancelled(signal);
+      if (stored.owner !== deps.owner()) throw new DistillationError(DistillationErrorCode.AccountChanged);
+      await publishDistillation(stored, signal, {
+        ...deps, profiles, store, skillRoot: deps.skills.getSkillsRoot(), sourceRoot: path.join(root, stored.job.id),
+      });
+    },
+  });
+  const respond = async <Result>(operation: () => Result | Promise<Result>): Promise<DistillationResult<Result>> => {
+    try { return { success: true, value: await operation() }; }
+    catch (error) {
+      console.error('[Distillation] Request failed', error);
+      return { success: false, errorCode: errorCode(error), detail: error instanceof DistillationError && error.code === DistillationErrorCode.InvalidInput ? error.message.slice(0, 1200) : undefined };
+    }
+  };
+  ipcMain.handle(DistillationIpc.Start, (_event, input: DistillationInput) => respond(() => service.start(input)));
+  ipcMain.handle(DistillationIpc.List, () => respond(() => service.list()));
+  ipcMain.handle(DistillationIpc.Retry, (_event, id: string) => respond(() => service.retry(id)));
+  ipcMain.handle(DistillationIpc.Cancel, (_event, id: string) => respond(() => service.cancel(id)));
+  ipcMain.handle(DistillationIpc.ProfileRead, (_event, id: string) => respond(() => profiles.read(id)));
+  ipcMain.handle(DistillationIpc.ProfileSave, (_event, input: ProfileSaveInput) => respond(() => profiles.save(input)));
+}

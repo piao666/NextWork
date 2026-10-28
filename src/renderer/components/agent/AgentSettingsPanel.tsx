@@ -1,3 +1,5 @@
+import './employeeAppearance.css';
+
 import { XMarkIcon } from '@heroicons/react/24/outline';
 import { AgentLegacyIdentityCleanupStatus } from '@shared/agent';
 import type { Platform } from '@shared/platform';
@@ -5,8 +7,10 @@ import { PlatformRegistry } from '@shared/platform';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
+import { ProfileFile } from '../../../shared/agentDistillation/contracts';
 import { agentService } from '../../services/agent';
-import { coworkService } from '../../services/cowork';
+import { useAgentCollaborationAutosave, waitForAgentCollaborationSave } from '../../services/agentCollaboration';
+import { unwrapDistillation } from '../../services/agentDistillation';
 import { i18nService } from '../../services/i18n';
 import { imService } from '../../services/im';
 import { RootState } from '../../store';
@@ -17,12 +21,13 @@ import { getAgentDisplayName, getAgentDisplayNameById, isDefaultAgentId } from '
 import { resolveOpenClawModelRef, toOpenClawModelRef } from '../../utils/openclawModelRef';
 import { getVisibleIMPlatforms } from '../../utils/regionFilter';
 import Modal from '../common/Modal';
-import TrashIcon from '../icons/TrashIcon';
 import AgentAvatarPicker from './AgentAvatarPicker';
+import AgentCollaborationSelector from './AgentCollaborationSelector';
 import AgentConfirmDialog from './AgentConfirmDialog';
-import AgentDetailToolbar from './AgentDetailToolbar';
 import AgentSkillSelector from './AgentSkillSelector';
 import { AgentConfirmDialogVariant, AgentDetailTab } from './constants';
+import DigitalTwinModelSelector from './DigitalTwinModelSelector';
+import EmployeeDeleteDialog from './EmployeeDeleteDialog';
 
 type MultiInstancePlatform = 'dingtalk' | 'feishu' | 'qq' | 'wecom' | 'nim' | 'telegram' | 'discord' | 'popo';
 type MultiInstanceConfig = DingTalkInstanceConfig | FeishuInstanceConfig | QQInstanceConfig | WecomInstanceConfig | NimInstanceConfig | TelegramInstanceConfig | DiscordInstanceConfig | PopoInstanceConfig;
@@ -49,6 +54,7 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
   const [, setAgent] = useState<Agent | null>(null);
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
+  const [role, setRole] = useState('');
   const [systemPrompt, setSystemPrompt] = useState('');
   const [identity, setIdentity] = useState('');
   const [userInfo, setUserInfo] = useState('');
@@ -59,9 +65,11 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
   const [subagentAllowAgentIds, setSubagentAllowAgentIds] = useState<string[]>([]);
   const [nameTouched, setNameTouched] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [profileRevision, setProfileRevision] = useState('');
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [showUnsavedConfirm, setShowUnsavedConfirm] = useState(false);
-  const [activeTab, setActiveTab] = useState<AgentDetailTab>(AgentDetailTab.Prompt);
+  const [activeTab, setActiveTab] = useState<AgentDetailTab>(AgentDetailTab.Basic);
+  const [settingsSubTab, setSettingsSubTab] = useState<'role' | 'identity' | 'soul' | 'user'>('role');
 
   // IM binding state �?keys are platform names or `platform:<instanceId>` for multi-instance platforms.
   const [imConfig, setImConfig] = useState<IMGatewayConfig | null>(null);
@@ -73,6 +81,7 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
   const initialValuesRef = useRef({
     name: '',
     description: '',
+    role: '',
     systemPrompt: '',
     identity: '',
     userInfo: '',
@@ -83,11 +92,21 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
     subagentAllowAgentIds: [] as string[],
   });
 
+  const collaboration = useAgentCollaborationAutosave({
+    agentId, revision: profileRevision, selectedAgentIds: subagentAllowAgentIds,
+    disabled: saving, onChange: setSubagentAllowAgentIds,
+    onSaved: (profile, agentIds) => {
+      setProfileRevision(profile.revision);
+      initialValuesRef.current.subagentAllowAgentIds = agentIds;
+    },
+  });
+
   const getChangedFields = useCallback((): string[] => {
     const init = initialValuesRef.current;
     const changedFields: string[] = [];
     if (name !== init.name) changedFields.push('name');
     if (description !== init.description) changedFields.push('description');
+    if (role !== init.role) changedFields.push('role');
     if (systemPrompt !== init.systemPrompt) changedFields.push('systemPrompt');
     if (identity !== init.identity) changedFields.push('identity');
     if (userInfo !== init.userInfo) changedFields.push('userInfo');
@@ -115,6 +134,7 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
     initialBoundKeys,
     model,
     name,
+    role,
     skillIds,
     subagentAllowAgentIds,
     systemPrompt,
@@ -125,32 +145,33 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
   useEffect(() => {
     if (!agentId) return;
     let cancelled = false;
-    setActiveTab(AgentDetailTab.Identity);
+    setAgent(null);
+    setProfileRevision('');
+    setActiveTab(AgentDetailTab.Basic);
+    setSettingsSubTab('role');
     setShowDeleteConfirm(false);
     setShowUnsavedConfirm(false);
     setNameTouched(false);
 
     void (async () => {
+      await waitForAgentCollaborationSave(agentId);
       const a = await window.electron?.agents?.get(agentId);
       if (!a || cancelled) return;
 
-      let nextSystemPrompt = a.systemPrompt;
-      let nextIdentity = a.identity;
-      const nextUserInfo = await coworkService.readBootstrapFile('USER.md', { agentId });
+      const profile = await unwrapDistillation(window.electron.agents.distillation.readProfile(agentId));
+      const nextRole = profile.files[ProfileFile.Agents];
+      const bootstrapIdentity = profile.files[ProfileFile.Identity];
+      const bootstrapSoul = profile.files[ProfileFile.Soul];
+      const nextUserInfo = profile.files[ProfileFile.User];
       if (cancelled) return;
-      if (isDefaultAgentId(agentId)) {
-        const [mainIdentity, mainSoul] = await Promise.all([
-          coworkService.readBootstrapFile('IDENTITY.md', { agentId }),
-          coworkService.readBootstrapFile('SOUL.md', { agentId }),
-        ]);
-        if (cancelled) return;
-        nextSystemPrompt = mainSoul;
-        nextIdentity = mainIdentity;
-      }
+      const nextSystemPrompt = bootstrapSoul || a.systemPrompt;
+      const nextIdentity = bootstrapIdentity || a.identity;
 
+      setProfileRevision(profile.revision);
       setAgent(a);
       setName(a.name);
       setDescription(a.description);
+      setRole(nextRole);
       setSystemPrompt(nextSystemPrompt);
       setIdentity(nextIdentity);
       setUserInfo(nextUserInfo);
@@ -171,6 +192,7 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
       initialValuesRef.current = {
         name: a.name,
         description: a.description,
+        role: nextRole,
         systemPrompt: nextSystemPrompt,
         identity: nextIdentity,
         userInfo: nextUserInfo,
@@ -180,7 +202,9 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
         skillIds: a.skillIds ?? [],
         subagentAllowAgentIds: a.subagentAllowAgentIds ?? [],
       };
-    })();
+    })().catch(reason => {
+      if (!cancelled) window.dispatchEvent(new CustomEvent('app:showToast', { detail: reason instanceof Error ? reason.message : i18nService.t('agentSaveFailed') }));
+    });
 
     // Load IM config and status for bindings
     imService.loadConfig().then((cfg) => {
@@ -239,51 +263,23 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
   };
 
   const handleSave = async () => {
+    if (collaboration.saving) return;
     // 与「我的员工」编辑页 / 新建数字员工弹窗同一套规则：名称、描述均为必填
     if (!name.trim() || !description.trim()) return;
     const changedFields = getChangedFields();
     setSaving(true);
     try {
-      const result = await agentService.updateAgent(agentId, {
-        name: name.trim(),
-        description: description.trim(),
-        systemPrompt: systemPrompt.trim(),
-        identity: identity.trim(),
-        model: model ? toOpenClawModelRef(model) : '',
-        workingDirectory: workingDirectory.trim(),
-        icon: icon.trim(),
-        skillIds,
-        subagentAllowAgentIds,
-        // 非主 Agent 的对话页大标题/副标题就是名称与描述的镜像（创建时即按此写入），
-        // 这里若不跟着写，dialogMainTitle 仍是非空的旧值，首页标题不会回落到 name，
-        // 会出现「改了名字、对话页还是旧名」。主 Agent 的这两个字段是独立配置，不动。
-        ...(isMainAgent
-          ? {}
-          : {
-              dialogMainTitle: name.trim(),
-              dialogSubTitle: description.trim(),
-            }),
-      });
-      if (!result) {
-        window.dispatchEvent(new CustomEvent('app:showToast', { detail: i18nService.t('agentSaveFailed') }));
-        return;
-      }
-      const bootstrapWrites = isMainAgent
-        ? [
-            coworkService.writeBootstrapFile('IDENTITY.md', identity, { agentId }),
-            coworkService.writeBootstrapFile('SOUL.md', systemPrompt, { agentId }),
-            coworkService.writeBootstrapFile('USER.md', userInfo, { agentId }),
-          ]
-        : [
-            coworkService.writeBootstrapFile('USER.md', userInfo, { agentId }),
-          ];
-      if (bootstrapWrites.length > 0) {
-        const bootstrapSaved = await Promise.all(bootstrapWrites);
-        if (bootstrapSaved.some((saved) => !saved)) {
-          window.dispatchEvent(new CustomEvent('app:showToast', { detail: i18nService.t('agentSaveFailed') }));
-          return;
-        }
-      }
+      const saved = await unwrapDistillation(window.electron.agents.distillation.saveProfile({
+        agentId, revision: profileRevision,
+        files: { [ProfileFile.Agents]: role, [ProfileFile.Identity]: identity, [ProfileFile.Soul]: systemPrompt, [ProfileFile.User]: userInfo },
+        updates: {
+          name: name.trim(), description: description.trim(), model: model ? toOpenClawModelRef(model) : '',
+          workingDirectory: workingDirectory.trim(), icon: icon.trim(), skillIds, subagentAllowAgentIds,
+          ...(isMainAgent ? {} : { dialogMainTitle: name.trim(), dialogSubTitle: description.trim() }),
+        },
+      }));
+      setProfileRevision(saved.revision);
+      await agentService.refreshAgentConfiguration(agentId);
       if (changedFields.includes('identity')) {
         const cleanupResult = await agentService.cleanupLegacyIdentityBlock(agentId);
         if (cleanupResult.status === AgentLegacyIdentityCleanupStatus.Failed) {
@@ -323,19 +319,19 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
         await imService.saveAndSyncConfig();
       }
       onClose();
-    } catch {
-      window.dispatchEvent(new CustomEvent('app:showToast', { detail: i18nService.t('agentSaveFailed') }));
+    } catch (reason) {
+      window.dispatchEvent(new CustomEvent('app:showToast', { detail: reason instanceof Error ? reason.message : i18nService.t('agentSaveFailed') }));
     } finally {
       setSaving(false);
     }
   };
 
-  const handleDelete = async () => {
+  const handleDelete = async (): Promise<boolean> => {
     const success = await agentService.deleteAgent(agentId);
     if (success) {
-      setShowDeleteConfirm(false);
       onClose();
     }
+    return success;
   };
 
   const handleToggleIMBinding = (key: string) => {
@@ -376,120 +372,120 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
     return getAgentDisplayNameById(aid, agents);
   };
 
-  const availableSubagentAgents = agents
-    .filter((candidate) => candidate.enabled && candidate.id !== agentId)
-    .sort((left, right) => getAgentDisplayName(left).localeCompare(getAgentDisplayName(right)));
-
-  const handleToggleSubagentAllowAgent = (targetAgentId: string) => {
-    setSubagentAllowAgentIds((current) => {
-      if (current.includes(targetAgentId)) {
-        return current.filter(id => id !== targetAgentId);
-      }
-      return [...current, targetAgentId];
-    });
-  };
-
   const nameInputValue = isMainAgent && !nameTouched
     ? getAgentDisplayName({ id: agentId, name })
     : name;
 
   const tabs: { key: AgentDetailTab; label: string }[] = [
-    { key: AgentDetailTab.Identity, label: i18nService.t('coworkBootstrapIdentityTitle') },
-    { key: AgentDetailTab.Prompt, label: i18nService.t('coworkBootstrapSoulTitle') },
-    { key: AgentDetailTab.User, label: i18nService.t('coworkBootstrapUserTitle') },
+    { key: AgentDetailTab.Basic, label: i18nService.t('agentTabBasic') },
+    { key: AgentDetailTab.Settings, label: i18nService.t('employeeSettings') },
     { key: AgentDetailTab.Skills, label: i18nService.t('agentTabSkills') },
-    { key: AgentDetailTab.Collaboration, label: i18nService.t('agentTabCollaboration') },
-    { key: AgentDetailTab.Im, label: i18nService.t('agentTabIM') },
+    { key: AgentDetailTab.Collaboration, label: i18nService.t('employeeDistillCollaboration') },
+    { key: AgentDetailTab.Im, label: i18nService.t('employeeIMBots') },
   ];
 
-  const renderTextEditor = (
-    value: string,
-    onChange: (value: string) => void,
-    placeholder: string,
-    ariaLabel: string,
-    hint?: string,
-  ) => (
-    <div className="flex h-full min-h-0 flex-col gap-2">
-      {hint && (
-        <p className="shrink-0 text-xs leading-5 text-secondary">
-          {hint}
-        </p>
-      )}
-      <textarea
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        placeholder={placeholder}
-        aria-label={ariaLabel}
-        className="min-h-0 flex-1 w-full resize-none border border-transparent bg-transparent text-sm leading-6 text-foreground placeholder:text-secondary/45 focus:outline-none"
-      />
+  const settingsConfig = settingsSubTab === 'role'
+    ? { value: role, onChange: setRole, limit: 8000, label: 'employeeDistillRole', placeholder: 'employeeDistillRoleDefault' }
+    : settingsSubTab === 'identity'
+      ? { value: identity, onChange: setIdentity, limit: 600, label: 'employeeDistillIdentity', placeholder: 'employeeDistillIdentityDefault' }
+      : settingsSubTab === 'soul'
+        ? { value: systemPrompt, onChange: setSystemPrompt, limit: 3000, label: 'employeeDistillSoul', placeholder: 'employeeDistillSoulDefault' }
+        : { value: userInfo, onChange: setUserInfo, limit: 4000, label: 'employeeDistillUser', placeholder: 'employeeDistillUserDefault' };
+
+  const renderBasicSettings = () => (
+    <div className="agent-settings-basic">
+      <label>
+        <span>{i18nService.t('employeeDistillName')}<b>*</b></span>
+        <span className="agent-settings-field">
+          <input
+            type="text"
+            value={nameInputValue}
+            onChange={(event) => {
+              setNameTouched(true);
+              setName(event.target.value.slice(0, AGENT_NAME_MAX_LENGTH));
+            }}
+            maxLength={AGENT_NAME_MAX_LENGTH}
+            placeholder={i18nService.t('agentNamePlaceholder')}
+          />
+          <small>{nameInputValue.length}/{AGENT_NAME_MAX_LENGTH}</small>
+        </span>
+      </label>
+      <label>
+        <span>{i18nService.t('agentDescription')}<b>*</b></span>
+        <span className="agent-settings-field agent-settings-description-field">
+          <textarea
+            value={description}
+            onChange={(event) => setDescription(event.target.value.slice(0, AGENT_DESCRIPTION_MAX_LENGTH))}
+            maxLength={AGENT_DESCRIPTION_MAX_LENGTH}
+            placeholder={i18nService.t('agentDescriptionPlaceholder')}
+          />
+          <small>{description.length}/{AGENT_DESCRIPTION_MAX_LENGTH}</small>
+        </span>
+      </label>
+      <div className="agent-settings-model-field">
+        <span>{i18nService.t('employeeDefaultModel')}</span>
+        <DigitalTwinModelSelector
+          availableModels={availableModels}
+          value={model}
+          placeholder={i18nService.t('selectModel')}
+          onChange={setModel}
+          compactMenu
+        />
+      </div>
+    </div>
+  );
+
+  const renderSettingsEditor = () => (
+    <div className="agent-settings-editor-page">
+      <div className="agent-settings-subtabs" role="tablist">
+        {([
+          ['role', 'employeeDistillRole'],
+          ['identity', 'employeeDistillIdentity'],
+          ['soul', 'employeeDistillSoul'],
+          ['user', 'employeeDistillUser'],
+        ] as const).map(([key, labelKey]) => (
+          <button
+            key={key}
+            type="button"
+            role="tab"
+            aria-selected={settingsSubTab === key}
+            onClick={() => setSettingsSubTab(key)}
+          >
+            {i18nService.t(labelKey)}
+          </button>
+        ))}
+      </div>
+      <div className="agent-settings-editor-input">
+        <textarea
+          value={settingsConfig.value}
+          onChange={(event) => settingsConfig.onChange(event.target.value)}
+          maxLength={settingsConfig.limit}
+          placeholder={i18nService.t(settingsConfig.placeholder)}
+          aria-label={i18nService.t(settingsConfig.label)}
+        />
+        <small>{settingsConfig.value.length}/{settingsConfig.limit}</small>
+      </div>
     </div>
   );
 
   const renderCollaborationSettings = () => (
-    <div className="h-full overflow-y-auto">
-      <div className="mb-4">
-        <div className="text-sm font-semibold text-foreground">
-          {i18nService.t('agentSubagentsTitle')}
-        </div>
-        <p className="mt-1 text-xs leading-5 text-secondary">
-          {i18nService.t('agentSubagentsHint')}
-        </p>
-      </div>
-      {availableSubagentAgents.length === 0 ? (
-        <div className="rounded-lg border border-dashed border-border px-4 py-6 text-center text-sm text-secondary">
-          {i18nService.t('agentSubagentsEmpty')}
-        </div>
-      ) : (
-        <div className="space-y-1">
-          {availableSubagentAgents.map((candidate) => {
-            const checked = subagentAllowAgentIds.includes(candidate.id);
-            return (
-              <label
-                key={candidate.id}
-                className="flex cursor-pointer items-center justify-between gap-4 rounded-lg px-3 py-2.5 transition-colors hover:bg-surface-raised"
-              >
-                <div className="flex min-w-0 items-center gap-3">
-                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-surface-raised text-sm">
-                    <span className="font-medium text-secondary">
-                      {getAgentDisplayName(candidate).slice(0, 1).toUpperCase()}
-                    </span>
-                  </div>
-                  <div className="min-w-0">
-                    <div className="truncate text-sm font-medium text-foreground">
-                      {getAgentDisplayName(candidate)}
-                    </div>
-                    <div className="truncate text-xs text-secondary">
-                      {candidate.id}
-                    </div>
-                  </div>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={checked}
-                  onChange={() => handleToggleSubagentAllowAgent(candidate.id)}
-                  className="h-4 w-4 rounded border-border text-primary focus:ring-primary"
-                  aria-label={getAgentDisplayName(candidate)}
-                />
-              </label>
-            );
-          })}
-        </div>
-      )}
-    </div>
+    <AgentCollaborationSelector
+      agents={agents}
+      currentAgentId={agentId}
+      selectedAgentIds={subagentAllowAgentIds}
+      hint={i18nService.t('employeeDistillCollaborationHint')}
+      emptyText={i18nService.t('agentSubagentsEmpty')}
+      onToggle={collaboration.toggle}
+      saving={collaboration.saving}
+      disabled={saving || !profileRevision}
+      className="agent-settings-collaboration"
+    />
   );
 
   const renderToggle = (isOn: boolean) => (
-    <div
-      className={`relative w-9 h-5 rounded-full transition-colors ${
-        isOn ? 'bg-primary' : 'bg-gray-300 dark:bg-gray-600'
-      }`}
-    >
-      <div
-        className={`absolute top-0.5 w-4 h-4 rounded-full bg-surface shadow transition-transform ${
-          isOn ? 'translate-x-4' : 'translate-x-0.5'
-        }`}
-      />
-    </div>
+    <span className="agent-settings-im-switch" aria-checked={isOn}>
+      <span />
+    </span>
   );
 
   const renderMultiInstancePlatform = (platform: MultiInstancePlatform) => {
@@ -500,34 +496,21 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
     if (enabledInstances.length === 0) {
       // No enabled instances �?show disabled row like single-instance unconfigured
       return (
-        <div
-          key={platform}
-          className="flex items-center justify-between px-3 py-2.5 rounded-lg opacity-50"
-        >
-          <div className="flex items-center gap-3">
-            <div className="flex h-8 w-8 items-center justify-center">
-              <img src={logo} alt={i18nService.t(platform)} className="w-6 h-6 object-contain rounded" />
-            </div>
-            <div>
-              <div className="text-sm font-medium text-foreground">
-                {i18nService.t(platform)}
-              </div>
-              <div className="text-xs text-secondary/50">
-                {i18nService.t('agentIMNotConfiguredHint') || 'Please configure in Settings > IM Bots first'}
-              </div>
-            </div>
-          </div>
-          <span className="text-xs text-secondary/50">
-            {i18nService.t('agentIMNotConfigured') || 'Not configured'}
+        <div key={platform} className="agent-settings-im-row" aria-disabled="true">
+          <img src={logo} alt="" />
+          <span className="agent-settings-im-copy">
+            <strong>{i18nService.t(platform)}</strong>
+            <small>{i18nService.t('agentIMNotConfiguredHint')}</small>
           </span>
+          <em>{i18nService.t('agentIMNotConfigured')}</em>
         </div>
       );
     }
 
     return (
-      <div key={platform} className="rounded-lg border border-border overflow-hidden">
+      <div key={platform} className="agent-settings-im-multi">
         {/* Platform header */}
-        <div className="flex items-center gap-3 px-3 py-2.5 bg-surface-raised">
+        <div className="hidden">
           <div className="flex h-8 w-8 items-center justify-center">
             <img src={logo} alt={i18nService.t(platform)} className="w-6 h-6 object-contain rounded" />
           </div>
@@ -536,7 +519,7 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
           </span>
         </div>
         {/* Instance list */}
-        {enabledInstances.map((inst: MultiInstanceConfig, idx: number) => {
+        {enabledInstances.map((inst: MultiInstanceConfig) => {
           const bindingKey = `${platform}:${inst.instanceId}`;
           const otherAgentId = bindings[bindingKey];
           const claimingForMain = isMainAgent && boundKeys.has(bindingKey);
@@ -548,20 +531,20 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
           return (
             <div
               key={inst.instanceId}
-              className={idx < enabledInstances.length - 1 ? 'border-b border-border-subtle' : ''}
+              className="agent-settings-im-instance"
             >
               {/* Instance toggle row */}
               <div
-                className={`flex items-center justify-between px-3 py-2 pl-14 transition-colors ${
-                  canToggle ? 'cursor-pointer hover:bg-surface-raised' : ''
-                }`}
+                className="agent-settings-im-row"
                 onClick={() => canToggle && handleToggleIMBinding(bindingKey)}
               >
-                <div className="flex items-center gap-2">
+                <img src={logo} alt="" />
+                <div className="agent-settings-im-copy">
                   <span className="w-1.5 h-1.5 rounded-full bg-green-500 flex-shrink-0" />
                   <span className="text-sm text-foreground">
-                    {inst.instanceName}
+                    {i18nService.t(platform)}
                   </span>
+                  {enabledInstances.length > 1 && <small>{inst.instanceName}</small>}
                   {boundToOther && otherAgentName && (
                     <span className="text-xs text-amber-600 dark:text-amber-400 bg-amber-500/10 px-1.5 py-0.5 rounded">
                       {(i18nService.t('agentIMBoundToOther') || '绑给 {agent}').replace('{agent}', otherAgentName)}
@@ -591,26 +574,21 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
     return (
       <div
         key={platform}
-        className={`flex items-center justify-between px-3 py-2.5 rounded-lg transition-colors ${
-          !configured
-            ? 'opacity-50'
-            : canToggle
-                ? 'hover:bg-surface-raised cursor-pointer'
-                : ''
-        }`}
+        className="agent-settings-im-row agent-settings-im-row-single"
+        aria-disabled={!configured}
         onClick={() => canToggle && handleToggleIMBinding(platform)}
       >
-        <div className="flex items-center gap-3">
-          <div className="flex h-8 w-8 items-center justify-center">
+        <div className="agent-settings-im-content">
+          <div className="agent-settings-im-logo">
             <img src={logo} alt={i18nService.t(platform)} className="w-6 h-6 object-contain rounded" />
           </div>
-          <div>
+          <div className="agent-settings-im-copy">
             <div className="text-sm font-medium text-foreground">
               {i18nService.t(platform)}
             </div>
             {!configured && (
               <div className="text-xs text-secondary/50">
-                {i18nService.t('agentIMNotConfiguredHint') || 'Please configure in Settings > IM Bots first'}
+                {i18nService.t('agentIMNotConfiguredHint')}
               </div>
             )}
           </div>
@@ -620,12 +598,12 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
             </span>
           )}
         </div>
-        <div className="flex items-center gap-2">
+        <div className="agent-settings-im-status">
           {configured ? (
             renderToggle(isBound)
           ) : (
             <span className="text-xs text-secondary/50">
-              {i18nService.t('agentIMNotConfigured') || 'Not configured'}
+              {i18nService.t('agentIMNotConfigured')}
             </span>
           )}
         </div>
@@ -637,56 +615,29 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
     <>
       <Modal
         onClose={handleClose}
-        overlayClassName="fixed inset-0 z-50 flex items-center justify-center bg-black/10 dark:bg-black/50"
-        className="w-[calc(100vw-56px)] max-w-[854px] h-[82vh] max-h-[664px] rounded-xl shadow-[0_12px_40px_rgba(0,0,0,0.16)] bg-surface border border-surface flex flex-col overflow-hidden"
+        overlayClassName="agent-settings-overlay"
+        className="agent-settings-modal"
       >
-        <div className="flex shrink-0 items-start justify-between gap-4 px-7 py-5">
-          <div className="flex min-w-0 flex-1 items-start gap-3">
-            <AgentAvatarPicker value={icon} onChange={setIcon} />
-            <div className="min-w-0 flex-1 pt-0.5">
-              <div className="relative">
-                <input
-                  type="text"
-                  value={nameInputValue}
-                  onChange={(e) => {
-                    setNameTouched(true);
-                    // 硬截断：不受 IME 组合输入/受控回写时序影响，超长一律砍掉
-                    setName(e.target.value.slice(0, AGENT_NAME_MAX_LENGTH));
-                  }}
-                  maxLength={AGENT_NAME_MAX_LENGTH}
-                  placeholder={i18nService.t('agentNamePlaceholder')}
-                  aria-label={i18nService.t('agentName')}
-                  className="w-full bg-transparent text-lg font-semibold leading-6 text-foreground placeholder:text-secondary/40 focus:outline-none"
-                />
-              </div>
-              <div className="relative mt-0.5">
-                <input
-                  type="text"
-                  value={description}
-                  onChange={(e) => {
-                    setDescription(e.target.value.slice(0, AGENT_DESCRIPTION_MAX_LENGTH));
-                  }}
-                  maxLength={AGENT_DESCRIPTION_MAX_LENGTH}
-                  placeholder={i18nService.t('agentDescriptionPlaceholder')}
-                  aria-label={i18nService.t('agentDescription')}
-                  className="w-full bg-transparent text-sm leading-5 text-secondary placeholder:text-secondary/50 focus:outline-none"
-                />
-              </div>
+        <div className="agent-settings-header">
+          <div className="agent-settings-summary">
+            <AgentAvatarPicker value={icon} onChange={setIcon} size="large" />
+            <div className="agent-settings-summary-copy">
+              <strong>{nameInputValue}</strong>
+              <span>{description}</span>
             </div>
           </div>
-          <button type="button" onClick={handleClose} className="mt-1 p-2 rounded-lg hover:bg-surface-raised transition-colors">
+          <button type="button" onClick={handleClose} className="agent-settings-close">
             <XMarkIcon className="h-5 w-5 text-secondary" />
           </button>
         </div>
-
         {/* Tab bar */}
-        <div className="flex shrink-0 border-b border-border px-7">
+        <div className="agent-settings-tabs">
           {tabs.map((tab) => (
             <button
               key={tab.key}
               type="button"
               onClick={() => handleTabChange(tab.key)}
-              className={`px-4 py-2.5 text-sm font-medium transition-colors relative ${
+              className={`relative ${
                 activeTab === tab.key
                   ? 'text-foreground'
                   : 'text-secondary hover:text-foreground'
@@ -694,47 +645,30 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
             >
               {tab.label}
               {activeTab === tab.key && (
-                <div className="absolute bottom-[-1px] left-0 right-0 h-0.5 bg-[var(--lobster-tab-indicator)] rounded-full" />
+                <div className="agent-settings-tab-indicator" />
               )}
             </button>
           ))}
         </div>
 
         {/* Tab content */}
-        <div className="px-7 py-7 overflow-hidden flex-1 min-h-0">
-          {activeTab === AgentDetailTab.Prompt && renderTextEditor(
-            systemPrompt,
-            setSystemPrompt,
-            i18nService.t('coworkBootstrapPlaceholder'),
-            i18nService.t('coworkBootstrapSoulTitle'),
-            i18nService.t('coworkBootstrapSoulHint'),
-          )}
+        <div className="agent-settings-content">
+          {activeTab === AgentDetailTab.Basic && renderBasicSettings()}
 
-          {activeTab === AgentDetailTab.Identity && renderTextEditor(
-            identity,
-            setIdentity,
-            i18nService.t('coworkBootstrapPlaceholder'),
-            i18nService.t('coworkBootstrapIdentityTitle'),
-            i18nService.t('coworkBootstrapIdentityHint'),
-          )}
-
-          {activeTab === AgentDetailTab.User && renderTextEditor(
-            userInfo,
-            setUserInfo,
-            i18nService.t('coworkBootstrapPlaceholder'),
-            i18nService.t('coworkBootstrapUserTitle'),
-            i18nService.t('coworkBootstrapUserHint'),
-          )}
+          {activeTab === AgentDetailTab.Settings && renderSettingsEditor()}
 
           {activeTab === AgentDetailTab.Skills && (
-            <AgentSkillSelector selectedSkillIds={skillIds} onChange={setSkillIds} />
+            <div className="agent-settings-real-skills">
+              <AgentSkillSelector selectedSkillIds={skillIds} onChange={setSkillIds} />
+            </div>
           )}
 
           {activeTab === AgentDetailTab.Collaboration && renderCollaborationSettings()}
 
           {activeTab === AgentDetailTab.Im && (
-            <div className="h-full overflow-y-auto">
-              <div className="space-y-1">
+            <div className="agent-settings-im-page">
+              <p className="agent-settings-im-hint">{i18nService.t('agentIMBindHint')}</p>
+              <div className="agent-settings-im-list">
                 {PlatformRegistry.platforms
                   .filter((platform) => (getVisibleIMPlatforms(i18nService.getLanguage()) as readonly string[]).includes(platform))
                   .map((platform) => {
@@ -749,29 +683,22 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
         </div>
 
         {/* Footer */}
-        <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 px-5 py-3.5 border-t border-border">
-          <AgentDetailToolbar
-            model={model}
-            onModelChange={setModel}
-            workingDirectory={workingDirectory}
-            onWorkingDirectoryChange={setWorkingDirectory}
-          />
-          <div className="flex shrink-0 gap-2">
+        <div className="agent-settings-footer">
+          <div className="agent-settings-footer-actions">
             {!isMainAgent && (
               <button
                 type="button"
                 onClick={() => setShowDeleteConfirm(true)}
-                className="inline-flex h-9 items-center gap-1.5 px-3 text-sm font-medium rounded-lg text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20 transition-colors"
+                className="agent-settings-delete"
               >
-                <TrashIcon className="h-4 w-4" />
-                {i18nService.t('delete')}
+                {i18nService.t('employeeDeleteTwin')}
               </button>
             )}
             <button
               type="button"
               onClick={handleSave}
-              disabled={!name.trim() || !description.trim() || saving}
-              className="h-9 px-5 text-sm font-medium rounded-lg bg-primary text-white hover:bg-primary-hover disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+              disabled={!name.trim() || !description.trim() || saving || collaboration.saving}
+              className="agent-settings-save"
             >
               {saving ? i18nService.t('saving') : i18nService.t('save')}
             </button>
@@ -780,13 +707,9 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
       </Modal>
 
       {showDeleteConfirm && (
-        <AgentConfirmDialog
-          variant={AgentConfirmDialogVariant.Delete}
-          title={i18nService.t('agentDeleteConfirmTitle')}
-          message={i18nService.t('agentDeleteConfirmMessage').replace('{name}', name)}
-          cancelLabel={i18nService.t('cancel')}
-          confirmLabel={i18nService.t('delete')}
-          onCancel={() => setShowDeleteConfirm(false)}
+        <EmployeeDeleteDialog
+          name={name}
+          onClose={() => setShowDeleteConfirm(false)}
           onConfirm={handleDelete}
         />
       )}

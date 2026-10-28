@@ -201,6 +201,7 @@ import {
 import type { ShellOpenFailureReason as ShellOpenFailureReasonType } from '../shared/shell/constants';
 import { type ShellGetBrowserAppsInput, ShellIpc, ShellOpenFailureReason } from '../shared/shell/constants';
 import { buildAccountOwnerKey, LOCAL_ACCOUNT_OWNER_KEY } from './accountOwner';
+import { registerDistillationHandlers } from './agentDistillation/integration';
 import { AgentManager } from './agentManager';
 import { APP_NAME, APP_PROFILE, APP_USER_MODEL_ID, DB_FILENAME, DEEP_LINK_PROTOCOLS, PRODUCT_NAME } from './appConstants';
 import { applyMacAppMenu } from './appMenu';
@@ -500,7 +501,7 @@ import {
   OpenClawChannelSessionSync,
   resolveEngineSessionKey,
 } from './libs/openclawChannelSessionSync';
-import { CONFIG_DELIVERY_FALLBACK_REASON_PREFIX, deliverOpenClawConfigToGateway, OpenClawConfigDeliveryMode } from './libs/openclawConfigDelivery';
+import { CONFIG_DELIVERY_FALLBACK_REASON_PREFIX, deliverOpenClawConfigToGateway, flushPendingOpenClawConfigDelivery, OpenClawConfigDeliveryMode } from './libs/openclawConfigDelivery';
 import {
   classifyAppConfigChange,
   classifyCoworkConfigChange,
@@ -4630,6 +4631,14 @@ const getCoworkEngineRouter = () => {
           getAutoFailoverAvailableModelIds: () => getAutoFailoverAvailableModelIds(),
           getVisionCapableModelIds: () => getVisionCapableModelIds(),
           onGatewayClientReady: () => {
+            const replay = trackConfigSync(openClawConfigApplyQueue.then(() => {
+              const manager = getOpenClawEngineManager();
+              return flushPendingOpenClawConfigDelivery(manager.getConfigPath(), manager.getStatus().phase);
+            }));
+            openClawConfigApplyQueue = replay.then(
+              (): void => undefined,
+              (error): void => { console.error('[ConfigDelivery] Startup replay failed:', error); },
+            );
             getCronJobService().notifyGatewayReady();
             handleGatewaySelfRestartSettled();
             setTimeout(() => {
@@ -18975,6 +18984,19 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     store = await initStore();
     profiler.measure('initStore');
     console.log('[Main] initApp: store initialized');
+
+    registerDistillationHandlers({
+      refreshWorkingDirectory: refreshImSessionWorkingDirectoriesForAgent,
+      db: store.getDatabase(),
+      transaction: operation => getCoworkStore().runSessionTransaction(operation),
+      agents: getAgentManager(),
+      skills: getSkillManager(),
+      owner: getCurrentOwnerAccountKey,
+      workspace: resolveAgentWorkspacePath,
+      account: getCurrentOwnerUser,
+      defaultModel: resolveDefaultAgentModelRef,
+      sync: () => syncOpenClawConfig({ reason: 'agent-profile-published', restartGatewayIfRunning: false }),
+    });
 
     // MCP 重置的阶段 2：清 `mcp_launch_resolutions`（假的 ready + 失效 install_dir）
     // 与引擎侧 `mcp_oauth_stores`（过期的远程 MCP 令牌）。`mcp_servers` 与 `im_config`

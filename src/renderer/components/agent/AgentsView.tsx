@@ -1,6 +1,6 @@
 import './employeeAppearance.css';
 
-import { ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, FolderIcon, XMarkIcon } from '@heroicons/react/24/outline';
+import { ChevronLeftIcon, ChevronRightIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import { DefaultAgentAvatarIcon, isExternalAgentImageAvatarIcon } from '@shared/agent/avatar';
 import type { Platform } from '@shared/platform';
 import { PlatformRegistry } from '@shared/platform';
@@ -8,7 +8,10 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom';
 import { useSelector } from 'react-redux';
 
+import { ProfileFile, type ProfileSnapshot } from '../../../shared/agentDistillation/contracts';
 import { agentService } from '../../services/agent';
+import { useAgentCollaborationAutosave, waitForAgentCollaborationSave } from '../../services/agentCollaboration';
+import { unwrapDistillation } from '../../services/agentDistillation';
 import { coworkService } from '../../services/cowork';
 import { findMissingInstalledSkillIds } from '../../services/employeeProtocol';
 import { type Employee, type EmployeeCascadePrimaryNode, type EmployeeCategory, type EmployeePrimaryCategory, employeesService } from '../../services/employees';
@@ -22,11 +25,9 @@ import type { Agent } from '../../types/agent';
 import type { IMGatewayConfig } from '../../types/im';
 import { FALLBACK_AGENT_AVATAR_FILENAME, handleAvatarImgError, toWebpPresetAvatar } from '../../utils/agentAvatar';
 import { isDefaultQuickCommand, resolveDefaultQuickCommandPrompt } from '../../utils/agentQuickCommands';
-import { matchesOpenClawModelRef, resolveOpenClawModelRef, toOpenClawModelRef } from '../../utils/openclawModelRef';
-import { getCompactFolderName } from '../../utils/path';
+import { resolveOpenClawModelRef, toOpenClawModelRef } from '../../utils/openclawModelRef';
 import { getVisibleIMPlatforms } from '../../utils/regionFilter';
 import Toast from '../common/Toast';
-import FolderSelectorPopover from '../cowork/FolderSelectorPopover';
 import EmployeeIcon from '../icons/EmployeeIcon';
 import { EmployeeIconName } from '../icons/employeeIconData';
 import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
@@ -34,18 +35,19 @@ import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 // AgentSummary 类型现在�?Redux store 导入，不需要在这里重复定义
 // �?src/renderer/store/slices/agentSlice.ts
 import MarkdownContent from '../MarkdownContent';
-import { getModelSelectorModels } from '../modelSelectorModels';
 import Tooltip, { TooltipAppearance, TooltipPosition } from '../ui/Tooltip';
 import WindowTitleBar from '../window/WindowTitleBar';
 import AgentAvatar from './AgentAvatar';
-import AgentCreateModal from './AgentCreateModal';
+import AgentCollaborationSelector from './AgentCollaborationSelector';
+import AgentDistillationJobs from './AgentDistillationJobs';
+import AgentDistillCreateModal from './AgentDistillCreateModal';
 import AgentSettingsPanel from './AgentSettingsPanel';
 import AgentSkillSelector from './AgentSkillSelector';
+import DigitalTwinModelSelector from './DigitalTwinModelSelector';
 import { EMPLOYEE_AVATAR_PATHS } from './employeeAvatars';
 import EmployeeDeleteDialog from './EmployeeDeleteDialog';
 import { EmployeeFeedbackKind, EmployeeUpdateButtonState, getEmployeeUpdateButtonState } from './employeeFeedback';
 import EmployeeFeedbackToast from './EmployeeFeedbackToast';
-import EmployeeTaskErrorIcon from './EmployeeTaskErrorIcon';
 
 interface AgentsViewProps {
   isSidebarCollapsed?: boolean;
@@ -129,13 +131,14 @@ const simplifyQuickCommands = (commands?: Employee['quickCommands']) => (
 );
 
 /** 头像选择器里的单个预设头像项：直接渲染 webp，缺失时兜底到默认头像 */
-const PresetAvatarOption: React.FC<{ src: string; onSelect: () => void }> = ({ src, onSelect }) => {
+const PresetAvatarOption: React.FC<{ src: string; selected: boolean; onSelect: () => void }> = ({ src, selected, onSelect }) => {
   const [shadowed, setShadowed] = useState(false);
 
   return (
     <button
       type="button"
       onClick={onSelect}
+      aria-pressed={selected}
       aria-label={i18nService.t('employeeChooseAvatar')}
       className="employee-avatar-option"
     >
@@ -1192,21 +1195,21 @@ const AgentsView: React.FC<AgentsViewProps> = ({
               setSearchKeyword('');
             }}
             aria-pressed={activeTab === 'myAgents'}
-            className={`relative z-[2] flex h-8 w-[106px] shrink-0 items-center justify-center gap-1 rounded-lg border border-[#EBEBEB] px-3 text-[13px] leading-[22px] text-[#2B2B2B] transition-colors hover:bg-surface-raised dark:border-border dark:text-foreground ${activeTab === 'myAgents' ? 'bg-[#F2F2F2] dark:bg-surface-raised' : 'bg-white dark:bg-surface'}`}
+            className={`relative z-[2] flex h-8 w-[120px] shrink-0 items-center justify-center gap-1 rounded-lg border border-[#EBEBEB] px-3 text-[13px] leading-[22px] text-[#2B2B2B] transition-colors hover:bg-surface-raised dark:border-border dark:text-foreground ${activeTab === 'myAgents' ? 'bg-[#F2F2F2] dark:bg-surface-raised' : 'bg-white dark:bg-surface'}`}
           >
             <EmployeeIcon name={EmployeeIconName.Added} className="h-4 w-4 shrink-0" />
             <span className="whitespace-nowrap">{i18nService.t('employeeAddedEntry')}</span>
-            <span className="min-w-3 shrink-0 rounded-full bg-[#F5F5F5] px-0.5 text-center text-[10px] leading-3 text-[#868686] dark:bg-surface-raised dark:text-secondary">{enabledAgents.length}</span>
+            <span className="min-w-3 shrink-0 rounded-full bg-[#E1E3E8] px-0.5 text-center text-[10px] leading-3 text-[#585858] dark:bg-surface-raised dark:text-secondary">{enabledAgents.length}</span>
           </button>
           <button
             type="button"
             data-employee-add="true"
-            aria-label={i18nService.t('add')}
+            aria-label={i18nService.t('create')}
             onClick={() => setIsCreateOpen(true)}
             className="flex h-8 w-[72px] shrink-0 items-center justify-center gap-1 rounded-lg bg-[#181818] px-3 text-[13px] leading-[22px] text-white transition-colors hover:bg-[#2B2B2B] dark:bg-foreground dark:text-background"
           >
             <EmployeeIcon name={EmployeeIconName.Add} className="h-4 w-4 shrink-0" />
-            <span className="whitespace-nowrap">{i18nService.t('add')}</span>
+            <span className="whitespace-nowrap">{i18nService.t('create')}</span>
           </button>
           {isMac && <WindowTitleBar inline />}
         </div>
@@ -1278,10 +1281,11 @@ const AgentsView: React.FC<AgentsViewProps> = ({
       </div>
 
       {/* Modals */}
-      <AgentCreateModal
+      <AgentDistillationJobs onOpen={setSettingsAgentId} visible={!settingsAgentId && !isCreateOpen} />
+      <AgentDistillCreateModal
+        onCreated={setSettingsAgentId}
         isOpen={isCreateOpen}
         onClose={() => setIsCreateOpen(false)}
-        onCreateSuccess={() => setShowCreateSuccessToast(true)}
       />
       <AgentSettingsPanel
         agentId={settingsAgentId}
@@ -1654,15 +1658,28 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
   const defaultPrefillPrompt = resolveDefaultQuickCommandPrompt(agent.quickCommands);
   const [editedName, setEditedName] = useState('');
   const [editedDescription, setEditedDescription] = useState('');
+  const [editedRole, setEditedRole] = useState('');
   const [editedSystemPrompt, setEditedSystemPrompt] = useState(agent.systemPrompt || '');
   const [editedIdentity, setEditedIdentity] = useState(agent.identity || '');
+  const [editedUserInfo, setEditedUserInfo] = useState('');
+  const [profileSnapshot, setProfileSnapshot] = useState<ProfileSnapshot | null>(null);
+  const [saving, setSaving] = useState(false);
   const [editedModel, setEditedModel] = useState(agent.model || '');
   const [editedWorkingDirectory, setEditedWorkingDirectory] = useState(agent.workingDirectory || '');
-  const [showFolderMenu, setShowFolderMenu] = useState(false);
-  const folderButtonRef = useRef<HTMLButtonElement>(null);
   const [editedSkillIds, setEditedSkillIds] = useState<string[]>(agent.skillIds || []);
-  const [activeTab, setActiveTab] = useState<'basic' | 'skills' | 'settings' | 'im'>('basic');
-  const [settingsSubTab, setSettingsSubTab] = useState<'systemPrompt' | 'identity'>('systemPrompt');
+  const [editedSubagentAllowAgentIds, setEditedSubagentAllowAgentIds] = useState<string[]>(agent.subagentAllowAgentIds || []);
+  const savedCollaborationIds = useRef<string[]>(agent.subagentAllowAgentIds || []);
+  const collaboration = useAgentCollaborationAutosave({
+    agentId: agent.id, revision: profileSnapshot && profileSnapshot.agentId === agent.id ? profileSnapshot.revision : '',
+    selectedAgentIds: editedSubagentAllowAgentIds, disabled: saving,
+    onChange: setEditedSubagentAllowAgentIds,
+    onSaved: (profile, agentIds) => {
+      setProfileSnapshot(profile);
+      savedCollaborationIds.current = agentIds;
+    },
+  });
+  const [activeTab, setActiveTab] = useState<'basic' | 'skills' | 'settings' | 'collaboration' | 'im'>('basic');
+  const [settingsSubTab, setSettingsSubTab] = useState<'role' | 'identity' | 'soul' | 'user'>('role');
   const [imConfig, setImConfig] = useState<IMGatewayConfig | null>(null);
   // 存「完整绑定 key」：多实例渠道为 `platform:instanceId`，单实例渠道为裸 `platform`
   const [boundPlatforms, setBoundPlatforms] = useState<Set<string>>(new Set());
@@ -1670,8 +1687,6 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
   // boundRef 始终持有最新累积的已绑 key（与 boundPlatforms state 同步），
   // 供连续 toggle 时计算 next —— 避免 React 渲染时序导致闭包读到陈旧 state 丢 key。
   const boundRef = useRef<Set<string>>(new Set());
-  const [isModelDropdownOpen, setIsModelDropdownOpen] = useState(false);
-  const modelDropdownRef = useRef<HTMLDivElement>(null);
   const [isAvatarHovering, setIsAvatarHovering] = useState(false);
   const [showAvatarPicker, setShowAvatarPicker] = useState(false);
   const avatarHoverTimeoutRef = useRef<NodeJS.Timeout | null>(null);
@@ -1686,19 +1701,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
 
   const availableModels = useSelector((state: RootState) => state.model.availableModels);
   const allAgents = useSelector((state: RootState) => state.agent.agents);
-  const agentRecentFolders = Array.from(
-    new Set(
-      allAgents
-        .map(a => a.workingDirectory?.trim())
-        .filter((d): d is string => !!d)
-    )
-  ).slice(0, 10);
   const selectedEditedModel = resolveOpenClawModelRef(editedModel, availableModels);
-  const textModels = useMemo(() => getModelSelectorModels(availableModels).orderedModels, [availableModels]);
-  const selectedModelLabel = selectedEditedModel?.name
-    || selectedEditedModel?.id
-    || (editedModel.includes('/') ? editedModel.slice(editedModel.indexOf('/') + 1) : editedModel)
-    || (textModels.length > 0 ? textModels[0].name : '请选择模型');
 
   // 预设头像列表（avatar-one.png �?avatar-eleven.png�?
   const presetAvatars = useMemo(
@@ -1726,22 +1729,6 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
     }, 300);
     return () => clearTimeout(timer);
   }, [presetAvatars]);
-
-  useEffect(() => {
-    const handleClickOutside = (event: MouseEvent) => {
-      if (modelDropdownRef.current && !modelDropdownRef.current.contains(event.target as Node)) {
-        setIsModelDropdownOpen(false);
-      }
-    };
-
-    if (isModelDropdownOpen) {
-      document.addEventListener('mousedown', handleClickOutside);
-    }
-
-    return () => {
-      document.removeEventListener('mousedown', handleClickOutside);
-    };
-  }, [isModelDropdownOpen]);
 
   // Load IM config when component mounts or agent changes
   useEffect(() => {
@@ -1777,13 +1764,36 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
 
   // Reset edited values when agent changes
   useEffect(() => {
+    let cancelled = false;
+    setProfileSnapshot(null);
     setEditedName(agent.name || '');
     setEditedDescription(agent.description || '');
+    setEditedRole('');
     setEditedSystemPrompt(agent.systemPrompt || '');
     setEditedIdentity(agent.identity || '');
+    setEditedUserInfo('');
     setEditedModel(agent.model || '');
     setEditedWorkingDirectory(agent.workingDirectory || '');
     setEditedSkillIds(agent.skillIds || []);
+    setEditedSubagentAllowAgentIds(agent.subagentAllowAgentIds || []);
+    void waitForAgentCollaborationSave(agent.id).then(() => Promise.all([
+      unwrapDistillation(window.electron.agents.distillation.readProfile(agent.id)),
+      window.electron.agents.get(agent.id),
+    ])).then(([profile, latestAgent]) => {
+      if (cancelled) return;
+      savedCollaborationIds.current = latestAgent?.subagentAllowAgentIds ?? [];
+      setEditedSubagentAllowAgentIds(savedCollaborationIds.current);
+      setProfileSnapshot(profile);
+      setEditedRole(profile.files[ProfileFile.Agents]);
+      setEditedIdentity(profile.files[ProfileFile.Identity] || agent.identity || '');
+      setEditedSystemPrompt(profile.files[ProfileFile.Soul] || agent.systemPrompt || '');
+      setEditedUserInfo(profile.files[ProfileFile.User]);
+    }).catch(reason => {
+      if (!cancelled) setErrorToast(reason instanceof Error ? reason.message : i18nService.t('agentSaveFailed'));
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [agent]);
 
   const isImageUrl = (icon: string): boolean => {
@@ -1802,81 +1812,86 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
   };
 
   const handleSave = async () => {
-    console.log('保存:', {
-      name: editedName,
-      description: editedDescription,
-      systemPrompt: editedSystemPrompt,
-      identity: editedIdentity,
-      model: editedModel,
-      skillIds: editedSkillIds
-    });
-
-    // 校验：名称和描述都是必填�?
+    if (collaboration.saving) return;
+    if (saving || !profileSnapshot || profileSnapshot.agentId !== agent.id) return;
     const trimmedName = editedName.trim();
     const trimmedDescription = editedDescription.trim();
-
     if (!trimmedName) {
-      console.warn('[AgentsView] 名称不能为空');
-      setErrorToast('请输入名称');
+      setErrorToast(i18nService.t('employeeNameRequired'));
       return;
     }
-
     if (!trimmedDescription) {
-      console.warn('[AgentsView] 描述不能为空');
-      setErrorToast('请输入描述');
+      setErrorToast(i18nService.t('employeeDescriptionRequired'));
       return;
     }
 
-    await agentService.updateAgent(agent.id, {
-      name: trimmedName,
-      description: trimmedDescription,
-      systemPrompt: editedSystemPrompt.trim(),
-      identity: editedIdentity.trim(),
-      model: editedModel.trim(),
-      workingDirectory: editedWorkingDirectory.trim(),
-      skillIds: editedSkillIds,
-      dialogMainTitle: trimmedName,
-      dialogSubTitle: trimmedDescription,
-    });
+    setSaving(true);
+    try {
+      const saved = await unwrapDistillation(window.electron.agents.distillation.saveProfile({
+        agentId: agent.id,
+        revision: profileSnapshot.revision,
+        files: {
+          [ProfileFile.Agents]: editedRole,
+          [ProfileFile.Identity]: editedIdentity,
+          [ProfileFile.Soul]: editedSystemPrompt,
+          [ProfileFile.User]: editedUserInfo,
+        },
+        updates: {
+          name: trimmedName,
+          description: trimmedDescription,
+          model: editedModel.trim(),
+          workingDirectory: editedWorkingDirectory.trim(),
+          icon: agent.icon || '',
+          skillIds: editedSkillIds,
+          subagentAllowAgentIds: editedSubagentAllowAgentIds,
+          dialogMainTitle: trimmedName,
+          dialogSubTitle: trimmedDescription,
+        },
+      }));
+      setProfileSnapshot(saved);
 
-    // Persist IM bindings if changed
-    const bindingsChanged =
-      boundPlatforms.size !== initialBoundPlatforms.size ||
-      [...boundPlatforms].some((p) => !initialBoundPlatforms.has(p));
-    if (bindingsChanged && imConfig) {
-      const currentBindings = { ...(imConfig.settings?.platformAgentBindings || {}) };
-      // Remove old bindings for this agent
-      for (const key of Object.keys(currentBindings)) {
-        if (currentBindings[key] === agent.id) {
-          delete currentBindings[key];
+      const bindingsChanged =
+        boundPlatforms.size !== initialBoundPlatforms.size ||
+        [...boundPlatforms].some(platform => !initialBoundPlatforms.has(platform));
+      if (bindingsChanged && imConfig) {
+        const currentBindings = { ...(imConfig.settings?.platformAgentBindings || {}) };
+        for (const key of Object.keys(currentBindings)) {
+          if (currentBindings[key] === agent.id) {
+            delete currentBindings[key];
+          }
         }
+        for (const key of boundPlatforms) {
+          currentBindings[key] = agent.id;
+        }
+        await imService.persistConfig({
+          settings: { ...imConfig.settings, platformAgentBindings: currentBindings },
+        });
+        await imService.saveAndSyncConfig();
       }
-      // Add new bindings (full bindingKey: `platform` or `platform:instanceId`)
-      for (const key of boundPlatforms) {
-        currentBindings[key] = agent.id;
-      }
-      await imService.persistConfig({
-        settings: { ...imConfig.settings, platformAgentBindings: currentBindings },
-      });
-      await imService.saveAndSyncConfig();
+
+      await agentService.refreshAgentConfiguration(agent.id);
+      setShowToast(true);
+    } catch (reason) {
+      setErrorToast(reason instanceof Error ? reason.message : i18nService.t('agentSaveFailed'));
+    } finally {
+      setSaving(false);
     }
-
-    // 重新加载agents列表以确保UI更新
-    await agentService.loadAgents();
-
-    // 显示成功提示
-    setShowToast(true);
   };
 
   const handleCancel = () => {
+    if (collaboration.saving) return;
+    if (saving || !profileSnapshot || profileSnapshot.agentId !== agent.id) return;
     // 重置为原始�?
     setEditedName(agent.name || '');
     setEditedDescription(agent.description || '');
-    setEditedSystemPrompt(agent.systemPrompt || '');
-    setEditedIdentity(agent.identity || '');
+    setEditedRole(profileSnapshot.files[ProfileFile.Agents]);
+    setEditedSystemPrompt(profileSnapshot.files[ProfileFile.Soul] || agent.systemPrompt || '');
+    setEditedIdentity(profileSnapshot.files[ProfileFile.Identity] || agent.identity || '');
+    setEditedUserInfo(profileSnapshot.files[ProfileFile.User]);
     setEditedModel(agent.model || '');
     setEditedWorkingDirectory(agent.workingDirectory || '');
     setEditedSkillIds(agent.skillIds || []);
+    setEditedSubagentAllowAgentIds(savedCollaborationIds.current);
   };
 
   const handleDelete = async () => {
@@ -1948,6 +1963,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
   const renderIMToggle = (isOn: boolean) => (
     <div
       data-employee-im-toggle={isOn}
+      aria-hidden="true"
       className={`relative w-9 h-5 rounded-full transition-colors ${
         isOn ? 'bg-primary' : 'bg-gray-300 dark:bg-gray-600'
       }`}
@@ -2041,12 +2057,9 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
         {/* 最上方：员工信息卡片（只读�?*/}
         <div
           data-employee-detail-header="true"
-          className="flex items-center justify-between p-3 rounded-2xl mb-3 bg-surface border border-border dark:border-0"
-          style={{
-            gap: '48px'
-          }}
+          className="employee-installed-summary flex items-center justify-between"
         >
-        <div className="flex items-center gap-4 flex-1">
+        <div className="employee-installed-summary-main flex items-center gap-4 flex-1">
           {/* 头像部分 - 添加悬停效果和头像选择�?*/}
           <div
             className="relative flex-shrink-0"
@@ -2087,16 +2100,13 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
               >
                 {/* 悬停遮罩�?*/}
                 {isAvatarHovering && (
-                  <div
-                    className="absolute inset-0 flex flex-col items-center justify-center cursor-pointer rounded-full"
-                    style={{ backgroundColor: 'rgba(0, 0, 0, 0.6)' }}
-                  >
-                    {/* 白色切换图标 */}
-                    <svg xmlns="http://www.w3.org/2000/svg" fill="none" width="20" height="20" viewBox="0 0 16 16">
-                      <path d="M14.068740734375,6.63865236875C14.372958734375,6.63865236875,14.647334734375,6.45537086875,14.763896734375,6.17412086875C14.880459734375,5.89318326875,14.815928734375,5.56943316875,14.600928734375,5.3541207687500005L11.155771734375,1.90927743875C11.041708934375,1.79521489175,10.857021334375,1.79521489175,10.742959034375,1.90927743875L10.091552734375,2.56068372875C9.977490434375,2.67474627875,9.977490434375,2.85959006875,10.091552734375,2.9734961687499997L12.252177734375,5.13396496875L1.348740224375,5.13396496875C1.189521434375,5.13396496875,1.060302734375,5.26302766875,1.060302734375,5.422402368749999L1.060302734375,6.35037086875C1.060302734375,6.50958966875,1.1893652643750001,6.63880826875,1.348740224375,6.63880826875L14.068740734375,6.63880826875L14.068740734375,6.63865236875ZM14.650771734375,9.35505816875L1.9343652743750002,9.35505816875C1.6301465043749999,9.35505816875,1.355771544375,9.53833916875,1.239208934375,9.81958916875C1.122646451375,10.10052676875,1.1871776543750001,10.42427636875,1.402177694375,10.63958926875L4.847334134375,14.08458946875C4.9613964343750006,14.19865046875,5.146083834375,14.19865046875,5.260147134375,14.08458946875L5.911553334375,13.43318146875C6.025615734375,13.31912046875,6.025615734375,13.13427546875,5.911553334375,13.02037046875L3.750927734375,10.85974696875L14.650771734375,10.85974696875C14.812021734375,10.85974696875,14.942646734375,10.72896576875,14.942646734375,10.56787106875L14.942646734375,9.647090468750001C14.942646734375,9.48584036875,14.812021734375,9.35505916875,14.650771734375,9.35505816875Z" fill="#FFFFFF" fillOpacity="1"/>
-                    </svg>
+                  <div className="employee-avatar-mask">
+                    <i className="iconfont icon-NC_icon_qiehuan1" aria-hidden="true" />
                   </div>
                 )}
+                <span className="employee-avatar-switch" aria-hidden="true">
+                  <i className="iconfont icon-NC_icon_qiehuan1" />
+                </span>
               </AgentAvatar>
             ) : (
               <AgentAvatar
@@ -2108,16 +2118,13 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
               >
                 {/* 悬停遮罩�?*/}
                 {isAvatarHovering && (
-                  <div
-                    className="absolute inset-0 flex flex-col items-center justify-center cursor-pointer rounded-full"
-                    style={{ backgroundColor: 'rgba(0, 0, 0, 0.6)' }}
-                  >
-                    {/* 白色切换图标 */}
-                    <svg xmlns="http://www.w3.org/2000/svg" fill="none" width="20" height="20" viewBox="0 0 16 16">
-                      <path d="M14.068740734375,6.63865236875C14.372958734375,6.63865236875,14.647334734375,6.45537086875,14.763896734375,6.17412086875C14.880459734375,5.89318326875,14.815928734375,5.56943316875,14.600928734375,5.3541207687500005L11.155771734375,1.90927743875C11.041708934375,1.79521489175,10.857021334375,1.79521489175,10.742959034375,1.90927743875L10.091552734375,2.56068372875C9.977490434375,2.67474627875,9.977490434375,2.85959006875,10.091552734375,2.9734961687499997L12.252177734375,5.13396496875L1.348740224375,5.13396496875C1.189521434375,5.13396496875,1.060302734375,5.26302766875,1.060302734375,5.422402368749999L1.060302734375,6.35037086875C1.060302734375,6.50958966875,1.1893652643750001,6.63880826875,1.348740224375,6.63880826875L14.068740734375,6.63880826875L14.068740734375,6.63865236875ZM14.650771734375,9.35505816875L1.9343652743750002,9.35505816875C1.6301465043749999,9.35505816875,1.355771544375,9.53833916875,1.239208934375,9.81958916875C1.122646451375,10.10052676875,1.1871776543750001,10.42427636875,1.402177694375,10.63958926875L4.847334134375,14.08458946875C4.9613964343750006,14.19865046875,5.146083834375,14.19865046875,5.260147134375,14.08458946875L5.911553334375,13.43318146875C6.025615734375,13.31912046875,6.025615734375,13.13427546875,5.911553334375,13.02037046875L3.750927734375,10.85974696875L14.650771734375,10.85974696875C14.812021734375,10.85974696875,14.942646734375,10.72896576875,14.942646734375,10.56787106875L14.942646734375,9.647090468750001C14.942646734375,9.48584036875,14.812021734375,9.35505916875,14.650771734375,9.35505816875Z" fill="#FFFFFF" fillOpacity="1"/>
-                    </svg>
+                  <div className="employee-avatar-mask">
+                    <i className="iconfont icon-NC_icon_qiehuan1" aria-hidden="true" />
                   </div>
                 )}
+                <span className="employee-avatar-switch" aria-hidden="true">
+                  <i className="iconfont icon-NC_icon_qiehuan1" />
+                </span>
               </AgentAvatar>
             )}
 
@@ -2144,6 +2151,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
                     <PresetAvatarOption
                       key={avatarUrl}
                       src={avatarUrl}
+                      selected={getAvatarSrc(agent.icon) === avatarUrl}
                       onSelect={() => handleAvatarChange(avatarUrl)}
                     />
                   ))}
@@ -2214,15 +2222,18 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
               <EmployeeIcon name={EmployeeIconName.Delete} className="h-4 w-4" />
             </button>
           </Tooltip>
-          <button
-            type="button"
-            onClick={() => onSwitchAgent(agent.id, defaultPrefillPrompt ? { prefillPrompt: defaultPrefillPrompt } : undefined)}
-            className="employee-primary-action"
-            disabled={isUpdating}
-          >
-            <EmployeeIcon name={EmployeeIconName.Use} className="h-4 w-4" />
-            {i18nService.t('employeeGoUse')}
-          </button>
+          <Tooltip portal appearance={TooltipAppearance.Employee} content={i18nService.t('employeeCardUse')} position={TooltipPosition.Top} delay={150}>
+            <button
+              type="button"
+              onClick={() => onSwitchAgent(agent.id, defaultPrefillPrompt ? { prefillPrompt: defaultPrefillPrompt } : undefined)}
+              className="employee-primary-action"
+              disabled={isUpdating}
+              aria-label={i18nService.t('employeeCardUse')}
+            >
+              <EmployeeIcon name={EmployeeIconName.Use} className="h-4 w-4" />
+              {i18nService.t('employeeGoUse')}
+            </button>
+          </Tooltip>
         </div>
       </div>
       </div>
@@ -2236,14 +2247,15 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
       )}
 
       {/* Tab 切换和内�?- 可滚动区�?*/}
-      <div className="employee-installed-content flex-1 overflow-y-auto min-h-0" data-detail-tab={activeTab}>
+      <div className="employee-installed-content" data-detail-tab={activeTab}>
         {/* Tab 切换 */}
-        <div className="border-b border-border mb-4 relative">
-          <div data-employee-detail-tabs="true" className="flex items-center gap-4 max-sm:gap-2">
+        <div className="employee-installed-tabs">
+          <div data-employee-detail-tabs="true" className="employee-installed-tab-list flex items-center">
             <button
             type="button"
+            data-active={activeTab === 'basic'}
             onClick={() => setActiveTab('basic')}
-            className={`pb-3 flex-1 whitespace-nowrap text-[14px] leading-[24px] transition-colors relative ${
+            className={`employee-installed-tab whitespace-nowrap text-[14px] leading-[24px] transition-colors relative ${
               activeTab === 'basic' ? 'font-semibold text-foreground dark:text-white' : 'font-normal text-secondary hover:text-foreground'
             }`}
           >
@@ -2254,27 +2266,9 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
           </button>
           <button
             type="button"
-            onClick={() => {
-              console.log('[SkillSync] 点击「技能」tab', {
-                agentId: agent.id,
-                agentName: agent.name,
-                currentEditedSkillIds: editedSkillIds,
-              });
-              setActiveTab('skills');
-            }}
-            className={`pb-3 flex-1 whitespace-nowrap text-[14px] leading-[24px] transition-colors relative ${
-              activeTab === 'skills' ? 'font-semibold text-foreground dark:text-white' : 'font-normal text-secondary hover:text-foreground'
-            }`}
-          >
-            {i18nService.t('agentSkills')}
-            {activeTab === 'skills' && (
-              <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-[var(--lobster-tab-indicator)]" style={{ bottom: '-1px' }} />
-            )}
-          </button>
-          <button
-            type="button"
+            data-active={activeTab === 'settings'}
             onClick={() => setActiveTab('settings')}
-            className={`pb-3 flex-1 whitespace-nowrap text-[14px] leading-[24px] transition-colors relative ${
+            className={`employee-installed-tab whitespace-nowrap text-[14px] leading-[24px] transition-colors relative ${
               activeTab === 'settings' ? 'font-semibold text-foreground dark:text-white' : 'font-normal text-secondary hover:text-foreground'
             }`}
           >
@@ -2285,8 +2279,42 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
           </button>
           <button
             type="button"
+            data-active={activeTab === 'skills'}
+            onClick={() => {
+              console.log('[SkillSync] 点击「技能」tab', {
+                agentId: agent.id,
+                agentName: agent.name,
+                currentEditedSkillIds: editedSkillIds,
+              });
+              setActiveTab('skills');
+            }}
+            className={`employee-installed-tab whitespace-nowrap text-[14px] leading-[24px] transition-colors relative ${
+              activeTab === 'skills' ? 'font-semibold text-foreground dark:text-white' : 'font-normal text-secondary hover:text-foreground'
+            }`}
+          >
+            {i18nService.t('agentSkills')}
+            {activeTab === 'skills' && (
+              <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-[var(--lobster-tab-indicator)]" style={{ bottom: '-1px' }} />
+            )}
+          </button>
+          <button
+            type="button"
+            data-active={activeTab === 'collaboration'}
+            onClick={() => setActiveTab('collaboration')}
+            className={`employee-installed-tab whitespace-nowrap text-[14px] leading-[24px] transition-colors relative ${
+              activeTab === 'collaboration' ? 'font-semibold text-foreground dark:text-white' : 'font-normal text-secondary hover:text-foreground'
+            }`}
+          >
+            {i18nService.t('employeeDistillCollaboration')}
+            {activeTab === 'collaboration' && (
+              <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-[var(--lobster-tab-indicator)]" style={{ bottom: '-1px' }} />
+            )}
+          </button>
+          <button
+            type="button"
+            data-active={activeTab === 'im'}
             onClick={() => setActiveTab('im')}
-            className={`pb-3 flex-1 whitespace-nowrap text-[14px] leading-[24px] transition-colors relative ${
+            className={`employee-installed-tab whitespace-nowrap text-[14px] leading-[24px] transition-colors relative ${
               activeTab === 'im' ? 'font-semibold text-foreground dark:text-white' : 'font-normal text-secondary hover:text-foreground'
             }`}
           >
@@ -2299,12 +2327,13 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
         </div>
 
         {/* Tab 内容 */}
+        <div className="employee-installed-tab-body">
         {activeTab === 'basic' && (
         <>
           <div className="employee-basic-fields flex flex-col">
           {/* 名称 */}
-          <div>
-            <label className="block text-[14px] font-medium text-foreground mb-2.5">
+          <div className="employee-basic-field">
+            <label className="employee-basic-label">
               {i18nService.t('agentName')}<span className="text-red-500 ml-0.5">*</span>
             </label>
             <div className="relative">
@@ -2313,19 +2342,19 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
                 value={editedName}
                 onChange={(e) => setEditedName(e.target.value)}
                 data-agent-form-field="true"
-                className="w-full px-4 py-2 pr-16 h-10 text-[14px] rounded-lg focus:outline-none focus:ring-2 focus:ring-primary placeholder-muted bg-surface border border-border text-foreground"
+                className="employee-basic-input"
                 placeholder={i18nService.t('agentNamePlaceholder')}
                 maxLength={20}
               />
-              <div className="absolute text-xs pointer-events-none" style={{ right: '16px', bottom: '10px', color: 'var(--lobster-text-muted)' }}>
+              <div className="employee-basic-count pointer-events-none">
                 {editedName.length}/20
               </div>
             </div>
           </div>
 
           {/* 描述 */}
-          <div>
-            <label className="block text-[14px] font-medium text-foreground mb-2.5">
+          <div className="employee-basic-field">
+            <label className="employee-basic-label">
               {i18nService.t('agentDescription')}<span className="text-red-500 ml-0.5">*</span>
             </label>
             <div className="relative">
@@ -2334,118 +2363,26 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
                 onChange={(e) => setEditedDescription(e.target.value)}
                 rows={2}
                 data-agent-form-field="true"
-                className="w-full px-4 py-2 pb-8 pr-16 text-[14px] rounded-lg focus:outline-none focus:ring-2 focus:ring-primary resize-none placeholder-muted bg-surface border border-border text-foreground"
+                className="employee-basic-textarea"
                 placeholder={i18nService.t('agentDescriptionPlaceholder')}
                 maxLength={100}
               />
-              <div className="absolute text-xs bg-surface-raised px-2 py-1 rounded" style={{ right: '8px', bottom: '12px', color: 'var(--lobster-text-muted)', zIndex: 10 }}>
+              <div className="employee-basic-count pointer-events-none">
                 {editedDescription.length}/100
               </div>
             </div>
-            {/* 错误提示 */}
-            {editedDescription.length > 0 && editedDescription.trim().length === 0 && (
-              <p className="text-xs text-red-500 mt-1">请输入描述</p>
-            )}
           </div>
 
           {/* 默认模型 */}
-          <div>
-            <label className="block text-[14px] font-medium text-foreground mb-2.5">{i18nService.t('employeeDefaultModel')}</label>
-            <div ref={modelDropdownRef} className="relative">
-              <button
-                type="button"
-                onClick={() => setIsModelDropdownOpen(!isModelDropdownOpen)}
-                data-agent-form-field="true"
-                className="w-full px-4 py-2 h-10 text-[14px] rounded-lg focus:outline-none focus:ring-2 focus:ring-primary cursor-pointer flex items-center justify-between bg-surface border border-border"
-              >
-                <span className="text-foreground">
-                  {selectedModelLabel}
-                </span>
-                <svg className="w-4 h-4 text-secondary" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
-                </svg>
-              </button>
-
-              {isModelDropdownOpen && (
-                <div className="absolute bottom-full mb-1 w-full bg-surface rounded-xl shadow-lg z-50 border border-border overflow-hidden">
-                  <div className="max-h-64 overflow-y-auto">
-                    {textModels.map((m) => {
-                      const modelRef = toOpenClawModelRef(m);
-                      const isSelected = matchesOpenClawModelRef(editedModel, m);
-
-                      return (
-                        <button
-                          key={modelRef}
-                          type="button"
-                          onClick={() => {
-                            setEditedModel(modelRef);
-                            setIsModelDropdownOpen(false);
-                          }}
-                          className={`w-full px-4 py-2.5 text-left text-foreground hover:bg-surface-raised flex items-center justify-between transition-colors ${
-                            isSelected ? 'bg-surface-raised/50' : ''
-                          }`}
-                        >
-                          <span className="text-sm">{m.name || m.id}</span>
-                          {isSelected && (
-                            <svg className="h-4 w-4 text-primary" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
-                            </svg>
-                          )}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* Working directory */}
-          <div>
-            <label className="block text-[14px] font-medium text-foreground mb-2.5">
-              {i18nService.t('folderAttachmentType')}
-            </label>
-            <div className="relative min-w-0 shrink">
-              <button
-                ref={folderButtonRef}
-                type="button"
-                onClick={() => {
-                  setShowFolderMenu(!showFolderMenu);
-                }}
-                data-agent-form-field="true"
-                className="px-4 py-2 text-[14px] rounded-lg focus:outline-none cursor-pointer flex items-center bg-surface border border-border"
-              >
-                <FolderIcon className="h-4 w-4 shrink-0" />
-                <span className="min-w-0 truncate pl-4 pr-6 text-foreground">
-                  {editedWorkingDirectory
-                    ? getCompactFolderName(editedWorkingDirectory)
-                    : i18nService.t('folderAttachmentType')}
-                </span>
-                {editedWorkingDirectory ? (
-                  <XMarkIcon
-                    className="h-3.5 w-3.5 shrink-0"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setEditedWorkingDirectory('');
-                    }}
-                  />
-                ) : (
-                  <ChevronDownIcon className="h-3.5 w-3.5 shrink-0" />
-                )}
-              </button>
-              <FolderSelectorPopover
-                isOpen={showFolderMenu}
-                onClose={() => setShowFolderMenu(false)}
-                onSelectFolder={(path) => {
-                  setEditedWorkingDirectory(path);
-                  setShowFolderMenu(false);
-                }}
-                anchorRef={folderButtonRef as React.RefObject<HTMLElement>}
-                portal
-                placement="top"
-                customRecentFolders={agentRecentFolders}
-              />
-            </div>
+          <div className="employee-basic-field">
+            <label className="employee-basic-label">{i18nService.t('employeeDefaultModel')}</label>
+            <DigitalTwinModelSelector
+              availableModels={availableModels}
+              value={selectedEditedModel}
+              onChange={(model) => setEditedModel(model ? toOpenClawModelRef(model) : '')}
+              placeholder={i18nService.t('employeeDefaultModel')}
+              compactMenu
+            />
           </div>
         </div>
 
@@ -2478,94 +2415,75 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
       )}
 
       {activeTab === 'settings' && (
-        <>
-          <div className="employee-settings-fields">
-          {/* 系统提示词和员工身份�?Tab 切换 */}
-          <div
-            className="employee-settings-switch flex items-center rounded-lg w-fit bg-surface-raised"
-            style={{
-              padding: '3px',
-              gap: '6px',
-              height: '38px'
-            }}
-          >
-            <button
-              type="button"
-              onClick={() => setSettingsSubTab('systemPrompt')}
-              aria-pressed={settingsSubTab === 'systemPrompt'}
-              className={`flex items-center justify-center px-5 text-[14px] leading-[22px] rounded-md transition-colors ${
-                settingsSubTab === 'systemPrompt'
-                  ? 'bg-surface dark:bg-surface-raised text-foreground dark:text-white font-semibold'
-                  : 'bg-transparent text-secondary font-normal'
-              }`}
-              style={{ height: '32px' }}
-            >
-              {i18nService.t('employeeSystemPrompt')}
-            </button>
-            <button
-              type="button"
-              onClick={() => setSettingsSubTab('identity')}
-              aria-pressed={settingsSubTab === 'identity'}
-              className={`flex items-center justify-center px-5 text-[14px] leading-[22px] rounded-md transition-colors ${
-                settingsSubTab === 'identity'
-                  ? 'bg-surface dark:bg-surface-raised text-foreground dark:text-white font-semibold'
-                  : 'bg-transparent text-secondary font-normal'
-              }`}
-              style={{ height: '32px' }}
-            >
-              {i18nService.t('employeeIdentity')}
-            </button>
+        <div className="employee-settings-fields">
+          <div className="employee-settings-switch" role="tablist">
+            {([
+              ['role', 'employeeDistillRole'],
+              ['identity', 'employeeDistillIdentity'],
+              ['soul', 'employeeDistillSoul'],
+              ['user', 'employeeDistillUser'],
+            ] as const).map(([key, labelKey]) => (
+              <button
+                key={key}
+                type="button"
+                role="tab"
+                aria-selected={settingsSubTab === key}
+                aria-pressed={settingsSubTab === key}
+                onClick={() => setSettingsSubTab(key)}
+              >
+                {i18nService.t(labelKey)}
+              </button>
+            ))}
           </div>
 
-          {/* 说明文字 */}
-          <p className="employee-settings-hint">
-            <EmployeeTaskErrorIcon className="employee-task-error-icon" aria-hidden="true" />
-            {i18nService.t(settingsSubTab === 'systemPrompt' ? 'employeeSystemPromptHint' : 'employeeIdentityHint')}
-          </p>
-
-          {/* 输入�?*/}
           <div className="employee-settings-editor relative">
-            {settingsSubTab === 'systemPrompt' ? (
-              <>
-                <textarea
-                  value={editedSystemPrompt}
-                  onChange={(e) => setEditedSystemPrompt(e.target.value)}
-                  data-agent-form-field="true"
-                  className="w-full px-4 py-3 pb-10 text-[14px] rounded-lg focus:outline-none focus:ring-2 focus:ring-primary resize-none bg-surface border border-border text-foreground"
-                  placeholder={i18nService.t('employeeSystemPromptPlaceholder')}
-                  maxLength={10000}
-                />
-                <div className="absolute text-xs bg-surface-raised px-2 py-1 rounded" style={{ right: '8px', bottom: '12px', color: 'var(--lobster-text-muted)', zIndex: 10 }}>
-                  {editedSystemPrompt.length}/10000
-                </div>
-              </>
-            ) : (
-              <>
-                <textarea
-                  value={editedIdentity}
-                  onChange={(e) => setEditedIdentity(e.target.value)}
-                  data-agent-form-field="true"
-                  className="w-full px-4 py-3 pb-10 text-[14px] rounded-lg focus:outline-none focus:ring-2 focus:ring-primary resize-none bg-surface border border-border text-foreground"
-                  placeholder={i18nService.t('employeeIdentityPlaceholder')}
-                  maxLength={10000}
-                />
-                <div className="absolute text-xs bg-surface-raised px-2 py-1 rounded" style={{ right: '8px', bottom: '12px', color: 'var(--lobster-text-muted)', zIndex: 10 }}>
-                  {editedIdentity.length}/10000
-                </div>
-              </>
-            )}
+            {(() => {
+              const config = settingsSubTab === 'role'
+                ? { value: editedRole, onChange: setEditedRole, limit: 8000, placeholder: i18nService.t('employeeDistillRoleDefault') }
+                : settingsSubTab === 'identity'
+                  ? { value: editedIdentity, onChange: setEditedIdentity, limit: 600, placeholder: i18nService.t('employeeDistillIdentityDefault') }
+                  : settingsSubTab === 'soul'
+                    ? { value: editedSystemPrompt, onChange: setEditedSystemPrompt, limit: 3000, placeholder: i18nService.t('employeeDistillSoulDefault') }
+                    : { value: editedUserInfo, onChange: setEditedUserInfo, limit: 4000, placeholder: i18nService.t('employeeDistillUserDefault') };
+              return (
+                <>
+                  <textarea
+                    value={config.value}
+                    disabled={saving || profileSnapshot?.agentId !== agent.id}
+                    onChange={(event) => config.onChange(event.target.value)}
+                    data-agent-form-field="true"
+                    placeholder={config.placeholder}
+                    maxLength={config.limit}
+                  />
+                  <div className="employee-settings-count">
+                    {config.value.length}/{config.limit}
+                  </div>
+                </>
+              );
+            })()}
           </div>
         </div>
-
-        </>
       )}
 
+      {activeTab === 'collaboration' && (
+        <AgentCollaborationSelector
+          agents={allAgents}
+          currentAgentId={agent.id}
+          selectedAgentIds={editedSubagentAllowAgentIds}
+          hint={i18nService.t('employeeDistillCollaborationHint')}
+          emptyText={i18nService.t('agentSubagentsEmpty')}
+          onToggle={collaboration.toggle}
+          saving={collaboration.saving}
+          disabled={saving || profileSnapshot?.agentId !== agent.id}
+          className="my-employee-collaboration"
+        />
+      )}
       {activeTab === 'im' && (
         <div className="employee-im-panel">
-          <p className="text-[13px] leading-[20px] mb-4" style={{ color: isDarkMode() ? '#8B8FA4' : '#6B6B6B' }}>
+          <p className="employee-im-hint">
             {i18nService.t('agentIMBindHint') || '选择此员工响应的 IM 渠道'}
           </p>
-          <div className="space-y-2">
+          <div className="employee-im-list">
             {PlatformRegistry.platforms
               .filter((platform) => (getVisibleIMPlatforms(i18nService.getLanguage()) as readonly string[]).includes(platform))
               .map((platform) => {
@@ -2577,7 +2495,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
                   const enabledInstances = getEnabledInstances(platform);
                   if (enabledInstances.length === 0) {
                     return (
-                      <div key={platform} className="flex items-center justify-between rounded-lg bg-surface border border-border opacity-50" style={{ padding: '12px 16px', height: '64px' }}>
+                      <div key={platform} className="employee-im-row employee-im-row-unconfigured">
                         <div className="flex items-center gap-3">
                           <div className="flex h-8 w-8 items-center justify-center">
                             <img src={logo} alt={i18nService.t(platform)} className="w-full h-full object-contain rounded" />
@@ -2639,28 +2557,8 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
                         void handleToggleIMBinding(platform);
                       }
                     }}
-                    className={`flex items-center justify-between rounded-lg transition-all bg-surface border border-border ${
-                      configured
-                        ? 'cursor-pointer'
-                        : 'opacity-50'
-                    }`}
-                    style={{
-                      padding: '12px 16px',
-                      height: '64px'
-                    }}
+                    className={`employee-im-row ${configured ? 'cursor-pointer' : 'employee-im-row-unconfigured'}`}
                     onClick={() => configured && handleToggleIMBinding(platform)}
-                    onMouseEnter={(e) => {
-                      if (configured) {
-                        e.currentTarget.style.borderColor = 'var(--lobster-primary-hover)';
-                        e.currentTarget.style.boxShadow = '0px 0px 10px 0px rgba(36, 75, 255, 0.2)';
-                      }
-                    }}
-                    onMouseLeave={(e) => {
-                      if (configured) {
-                        e.currentTarget.style.borderColor = '';
-                        e.currentTarget.style.boxShadow = 'none';
-                      }
-                    }}
                   >
                     <div className="flex items-center gap-3">
                       <div className="flex h-8 w-8 items-center justify-center">
@@ -2692,14 +2590,15 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
           </div>
         </div>
       )}
-      </div>
-
-      {(activeTab === 'basic' || activeTab === 'settings') && (
-        <div className="employee-form-actions employee-installed-footer">
-          <button type="button" onClick={handleCancel}>{i18nService.t('cancel')}</button>
-          <button type="button" onClick={handleSave} disabled={!editedName.trim() || !editedDescription.trim()}>{i18nService.t('save')}</button>
         </div>
-      )}
+
+        {(activeTab === 'basic' || activeTab === 'settings' || activeTab === 'collaboration') && (
+          <div className="employee-form-actions employee-installed-footer">
+            <button type="button" onClick={handleCancel} disabled={saving || collaboration.saving || profileSnapshot?.agentId !== agent.id}>{i18nService.t('cancel')}</button>
+            <button type="button" onClick={handleSave} disabled={saving || collaboration.saving || profileSnapshot?.agentId !== agent.id || !editedName.trim() || !editedDescription.trim()}>{i18nService.t('save')}</button>
+          </div>
+        )}
+      </div>
 
       {/* 保存成功提示 */}
       {showToast && (

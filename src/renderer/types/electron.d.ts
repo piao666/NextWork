@@ -8,6 +8,7 @@ import type {
   ActivityResult,
   ActivitySlotResponse,
 } from '../../shared/activity/constants';
+import type { DistillationApi } from '../../shared/agentDistillation/contracts';
 import type { AppUpdateActiveWorkloads, AppUpdateCheckResult, AppUpdateRuntimeState } from '../../shared/appUpdate/constants';
 import type {
   AsrTranscribeAudioRequest,
@@ -167,14 +168,6 @@ import type {
   SiteUpdateTitleInput,
 } from '../../shared/site/constants';
 import type {
-  SkinApplyResponse,
-  SkinBindThemeResponse,
-  SkinDeactivateResponse,
-  SkinDeleteResponse,
-  SkinGetActiveResponse,
-  SkinListResponse,
-} from '../../shared/skin/types';
-import type {
   SkillHistoryScanResult,
   SkillProposalApplyResult,
   SkillProposalEvaluateResult,
@@ -185,6 +178,14 @@ import type {
   SkillWorkshopIpcResponse,
   SkillWorkshopSettings,
 } from '../../shared/skills/workshop';
+import type {
+  SkinApplyResponse,
+  SkinBindThemeResponse,
+  SkinDeactivateResponse,
+  SkinDeleteResponse,
+  SkinGetActiveResponse,
+  SkinListResponse,
+} from '../../shared/skin/types';
 import type { CoworkTempDirPreview } from './cowork';
 interface ApiResponse {
   ok: boolean;
@@ -557,9 +558,8 @@ interface McpMarketplaceData {
 import type { AgentLegacyIdentityCleanupResult } from '@shared/agent';
 import type { Platform } from '@shared/platform';
 
-import type { IMPairingListResult } from '../../shared/im/pairing';
-
 import type { CoworkGoal } from '../../shared/cowork/goal';
+import type { IMPairingListResult } from '../../shared/im/pairing';
 import type { Agent, PresetAgent } from './agent';
 
 interface CreditItem {
@@ -878,6 +878,7 @@ interface IElectronAPI {
     onChanged: (callback: () => void) => () => void;
   };
   agents: {
+    distillation: DistillationApi;
     list: () => Promise<Agent[]>;
     get: (id: string) => Promise<Agent | null>;
     create: (request: {

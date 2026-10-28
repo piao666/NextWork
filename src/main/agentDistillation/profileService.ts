@@ -1,0 +1,149 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+
+import { z } from 'zod';
+
+import {
+  AGENTS_MANAGED_MARKER, DistillationErrorCode, PROFILE_FILES, ProfileFile,
+  type ProfileSaveInput, profileSaveSchema, type ProfileSnapshot,
+} from '../../shared/agentDistillation/contracts';
+import type { AgentManager } from '../agentManager';
+import type { Agent, UpdateAgentRequest } from '../coworkStore';
+import { DistillationError } from './errors';
+import { assertSafePath, writeProfileText } from './safeFiles';
+import type { DistillationStore } from './store';
+
+interface ProfileDependencies {
+  agents: Pick<AgentManager, 'getAgent' | 'updateAgent'>;
+  workspace: (agentId: string) => string;
+  sync: () => Promise<{ success: boolean }>;
+  assertOwner: (agentId: string) => void;
+  refreshWorkingDirectory?: (agentId: string) => void;
+}
+
+const JOURNAL_NAME = '.nextwork-profile-pending.json';
+const journalFilesSchema = z.object({ 'AGENTS.md': z.string(), 'IDENTITY.md': z.string(), 'SOUL.md': z.string(), 'USER.md': z.string() }).strict();
+const journalUpdatesSchema = profileSaveSchema.shape.updates.unwrap().extend({ systemPrompt: z.string(), identity: z.string() });
+const journalSchema = z.object({ agentId: z.string(), before: journalFilesSchema, next: journalFilesSchema, updates: journalUpdatesSchema, nextUpdates: journalUpdatesSchema }).strict();
+
+function profileMetadata(agent: Agent): UpdateAgentRequest {
+  return {
+    name: agent.name, description: agent.description, systemPrompt: agent.systemPrompt, identity: agent.identity,
+    model: agent.model, workingDirectory: agent.workingDirectory ?? '', icon: agent.icon, skillIds: agent.skillIds ?? [],
+    subagentAllowAgentIds: agent.subagentAllowAgentIds ?? [], dialogMainTitle: agent.dialogMainTitle, dialogSubTitle: agent.dialogSubTitle,
+  };
+}
+
+export function profileRevision(files: Record<ProfileFile, string>, metadata?: UpdateAgentRequest): string {
+  return crypto.createHash('sha256').update(JSON.stringify([PROFILE_FILES.map(file => [file, files[file]]), metadata])).digest('hex');
+}
+
+export function editableAgentsContent(content: string): string {
+  return content.split(AGENTS_MANAGED_MARKER)[0].trimEnd();
+}
+
+export function composeAgentsContent(editable: string, previous: string): string {
+  if (editable.includes(AGENTS_MANAGED_MARKER)) throw new DistillationError(DistillationErrorCode.Security);
+  const marker = previous.indexOf(AGENTS_MANAGED_MARKER);
+  return `${editable.trimEnd()}${marker >= 0 ? `\n\n${previous.slice(marker).trimEnd()}` : ''}\n`;
+}
+
+export class AgentProfileService {
+  private readonly locks = new Set<string>();
+
+  constructor(private readonly deps: ProfileDependencies, private readonly store: Pick<DistillationStore, 'saveProfile'>) {}
+
+  read(agentId: string): ProfileSnapshot {
+    this.deps.assertOwner(agentId);
+    if (!this.locks.has(agentId)) this.recover(agentId);
+    const files = this.readRaw(agentId);
+    files[ProfileFile.Agents] = editableAgentsContent(files[ProfileFile.Agents]);
+    const agent = this.deps.agents.getAgent(agentId);
+    if (!agent) throw new DistillationError(DistillationErrorCode.NotFound);
+    return { agentId, revision: profileRevision(files, profileMetadata(agent)), files };
+  }
+
+  async save(raw: ProfileSaveInput): Promise<ProfileSnapshot> {
+    const parsed = profileSaveSchema.safeParse(raw);
+    if (!parsed.success) throw new DistillationError(DistillationErrorCode.InvalidInput);
+    const input = parsed.data;
+    this.deps.assertOwner(input.agentId);
+    if (this.locks.has(input.agentId)) throw new DistillationError(DistillationErrorCode.Conflict);
+    if (this.read(input.agentId).revision !== input.revision) throw new DistillationError(DistillationErrorCode.Conflict);
+    if (input.files[ProfileFile.Agents].includes(AGENTS_MANAGED_MARKER)) throw new DistillationError(DistillationErrorCode.Security);
+    const agent = this.deps.agents.getAgent(input.agentId);
+    if (!agent) throw new DistillationError(DistillationErrorCode.NotFound);
+    const before = this.readRaw(input.agentId);
+    const directory = this.deps.workspace(input.agentId);
+    const journalPath = path.join(directory, JOURNAL_NAME);
+    if (fs.existsSync(journalPath)) throw new DistillationError(DistillationErrorCode.Conflict);
+    const updates = profileMetadata(agent);
+    const next = { ...input.files, [ProfileFile.Agents]: composeAgentsContent(input.files[ProfileFile.Agents], before[ProfileFile.Agents]) };
+    const nextUpdates = { ...updates, ...input.updates, systemPrompt: input.files[ProfileFile.Soul].trim(), identity: input.files[ProfileFile.Identity].trim() };
+    this.locks.add(input.agentId);
+    let journalWritten = false;
+    try {
+      writeProfileText(journalPath, JSON.stringify({ agentId: input.agentId, before, next, updates, nextUpdates }));
+      journalWritten = true;
+      this.deps.agents.updateAgent(input.agentId, nextUpdates);
+      for (const file of PROFILE_FILES) writeProfileText(path.join(directory, file), next[file]);
+      if (!(await this.deps.sync()).success) throw new DistillationError(DistillationErrorCode.PublishFailed);
+      this.deps.assertOwner(input.agentId);
+      const snapshot = this.read(input.agentId);
+      if (PROFILE_FILES.some(file => snapshot.files[file].trim() !== input.files[file].trim())) throw new DistillationError(DistillationErrorCode.Conflict);
+      this.store.saveProfile(input.agentId, snapshot.revision, snapshot);
+      fs.unlinkSync(journalPath);
+      if (updates.workingDirectory !== nextUpdates.workingDirectory) {
+        try { this.deps.refreshWorkingDirectory?.(input.agentId); }
+        catch (error) { console.error('[Distillation] Session directory refresh failed', error); }
+      }
+      return snapshot;
+    } catch (error) {
+      if (journalWritten) {
+        this.recover(input.agentId);
+        await this.deps.sync().catch(() => ({ success: false }));
+      }
+      throw error;
+    } finally { this.locks.delete(input.agentId); }
+  }
+
+  recover(agentId: string): void {
+    this.deps.assertOwner(agentId);
+    const directory = this.deps.workspace(agentId);
+    const journalPath = path.join(directory, JOURNAL_NAME);
+    assertSafePath(journalPath);
+    if (!fs.existsSync(journalPath)) return;
+    if (fs.statSync(journalPath).size > 20 * 1024 * 1024) throw new DistillationError(DistillationErrorCode.Security);
+    const journal = journalSchema.parse(JSON.parse(fs.readFileSync(journalPath, 'utf8')));
+    if (journal.agentId !== agentId) throw new DistillationError(DistillationErrorCode.Security);
+    const current = this.readRaw(agentId);
+    for (const file of PROFILE_FILES) {
+      const normalize = file === ProfileFile.Agents ? editableAgentsContent
+        : file === ProfileFile.Soul || file === ProfileFile.Identity ? (content: string) => content.trim() : (content: string) => content;
+      const text = normalize(current[file]);
+      if (text !== normalize(journal.before[file]) && text !== normalize(journal.next[file])) throw new DistillationError(DistillationErrorCode.Conflict);
+    }
+    const agent = this.deps.agents.getAgent(agentId);
+    if (!agent) throw new DistillationError(DistillationErrorCode.NotFound);
+    const metadata = profileMetadata(agent);
+    for (const key of Object.keys(metadata) as Array<keyof typeof journal.updates>) {
+      const value = JSON.stringify(metadata[key]);
+      if (value !== JSON.stringify(journal.updates[key]) && value !== JSON.stringify(journal.nextUpdates[key])) throw new DistillationError(DistillationErrorCode.Conflict);
+    }
+    for (const file of PROFILE_FILES) writeProfileText(path.join(directory, file), journal.before[file]);
+    this.deps.agents.updateAgent(agentId, journal.updates);
+    fs.unlinkSync(journalPath);
+  }
+
+  private readRaw(agentId: string): Record<ProfileFile, string> {
+    const directory = this.deps.workspace(agentId);
+    return Object.fromEntries(PROFILE_FILES.map(file => {
+      const filePath = path.join(directory, file);
+      assertSafePath(filePath);
+      if (!fs.existsSync(filePath)) return [file, ''];
+      if (fs.statSync(filePath).size > 1024 * 1024) throw new DistillationError(DistillationErrorCode.TooLarge);
+      return [file, fs.readFileSync(filePath, 'utf8')];
+    })) as Record<ProfileFile, string>;
+  }
+}

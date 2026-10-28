@@ -2,13 +2,13 @@ import {
   OPENCLAW_PLUGIN_INDEX_MANAGED_KEYS,
   OpenClawEnginePhase,
 } from '../../shared/openclawEngine/constants';
-import { logOpenClawConfigLockDiagnostics } from './openclawConfigDiagnostics';
 import {
   CONFIG_APPLICATION_CHECK_TIMEOUT_MS,
   confirmOpenClawConfigApplied,
   isOpenClawConfigApplied,
   type OpenClawConfigSnapshot,
 } from './openclawConfigApplication';
+import { logOpenClawConfigLockDiagnostics } from './openclawConfigDiagnostics';
 
 /**
  * Reliable delivery of openclaw.json changes to a RUNNING gateway.
@@ -32,7 +32,7 @@ import {
 export const OpenClawConfigDeliveryMode = {
   /** Gateway acked config.set — the live config now matches the file. */
   Rpc: 'rpc',
-  /** Gateway not running; the file on disk will be read at next start. */
+  /** Gateway not running; delivery waits for readiness or the next start. */
   Skipped: 'skipped',
   /** RPC path failed; a deferred gateway restart guarantees convergence. */
   Fallback: 'fallback',
@@ -73,7 +73,7 @@ export type OpenClawConfigDeliveryInput = {
   gatewayPhase: OpenClawEnginePhase;
   /** Final on-disk config content (post enterprise merge). */
   readConfigFile: () => string;
-  /** Used only for read-only diagnostics when config.set reports lock contention. */
+  /** Config identity for startup delivery coalescing and read-only lock diagnostics. */
   configPath?: string;
   /**
    * Resolve a connected gateway RPC client, waiting for a starting gateway to
@@ -98,9 +98,26 @@ const CONFIG_SET_TIMEOUT_MS = 15_000;
 const FALLBACK_RESTART_MIN_INTERVAL_MS = 10 * 60 * 1000;
 
 let lastFallbackRestartAtMs = 0;
+const pendingStartupDeliveries = new Map<string | undefined, OpenClawConfigDeliveryInput>();
 
 export function __resetOpenClawConfigDeliveryStateForTests(): void {
   lastFallbackRestartAtMs = 0;
+  pendingStartupDeliveries.clear();
+}
+
+export async function flushPendingOpenClawConfigDelivery(
+  configPath: string | undefined,
+  gatewayPhase: OpenClawEnginePhase,
+): Promise<OpenClawConfigDeliveryResult | null> {
+  const pending = pendingStartupDeliveries.get(configPath);
+  if (!pending || gatewayPhase !== OpenClawEnginePhase.Running) {
+    return null;
+  }
+  return deliverOpenClawConfigToGateway({
+    ...pending,
+    reason: `gateway-ready:${pending.reason}`,
+    gatewayPhase,
+  });
 }
 
 const isBaseHashConflict = (error: unknown): boolean => {
@@ -260,19 +277,21 @@ export async function deliverOpenClawConfigToGateway(
     }
   };
 
-  // Only a fully booted gateway can ack config.set. For Starting, the RPC
-  // handshake + config.get/set waits against a gateway whose event loop is
-  // still blocked in its own startup stall for tens of seconds (field log:
-  // 78.5s on a cold 8.1 boot), and the gateway will read the already-written
-  // file itself at the end of boot anyway. Sending against Starting therefore
-  // only adds the wait for nothing — the boot completion path (deferred-recheck
-  // / waitForGatewayStartup) delivers afterward.
   if (input.gatewayPhase !== OpenClawEnginePhase.Running) {
+    if (input.gatewayPhase === OpenClawEnginePhase.Starting) {
+      pendingStartupDeliveries.set(input.configPath, input);
+      return finish(
+        OpenClawConfigDeliveryMode.Skipped,
+        'gateway starting; delivery queued until gateway client is ready',
+      );
+    }
     return finish(
       OpenClawConfigDeliveryMode.Skipped,
       `gateway not running (phase=${input.gatewayPhase}); config loads at next start`,
     );
   }
+
+  pendingStartupDeliveries.delete(input.configPath);
 
   let raw: string;
   try {

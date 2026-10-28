@@ -24,6 +24,7 @@ import {
 } from '../../services/coworkCapabilitySelection';
 import { i18nService } from '../../services/i18n';
 import {
+  forgetSessionModelMode,
   HOME_CONTEXT_KEY,
   isManualModelSelectionForSession,
   migrateSessionModelMode,
@@ -1162,6 +1163,8 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         // agent 基线换成了别的模型）。
         if (homeModelModeBeforeSend === 'manual') {
           migrateSessionModelMode(tempSessionId, HOME_CONTEXT_KEY);
+        } else if (homeContextManual && !homeModelModeBeforeSend && sessionModelOverride) {
+          forgetSessionModelMode(tempSessionId);
         }
         logCoworkViewModel(`session start failed: ${startError}`);
         dispatch(updateSessionStatus({ sessionId: tempSessionId, status: 'error' }));

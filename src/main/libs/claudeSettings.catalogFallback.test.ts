@@ -36,6 +36,27 @@ const CATALOG = [
 ];
 
 describe('tryLobsteraiServerFallback 悬空服务端模型回退', () => {
+  test('explicit server model overrides the global default without mutating settings', () => {
+    updateServerModelMetadata(CATALOG);
+    const config = { model: { defaultModel: 'glm-5.3' } };
+    setStoreGetter(() => makeStore(config));
+    expect(resolveRawApiConfig({ modelId: 'MiniMax-M2.5', providerName: 'lobsterai-server' }).config?.model).toBe('MiniMax-M2.5');
+    expect(config.model.defaultModel).toBe('glm-5.3');
+    expect(resolveRawApiConfig({ modelId: 'removed-model', providerName: 'lobsterai-server' }).config).toBeNull();
+  });
+
+  test('explicit local provider is not replaced by a same-ID server model', () => {
+    updateServerModelMetadata(CATALOG);
+    const config = { model: { defaultModel: 'glm-5.3' }, providers: {
+      openai: { enabled: true, apiKey: 'local-key', baseUrl: 'https://local.test/v1', apiFormat: 'openai', models: [{ id: 'glm-5.3', name: 'Local model' }] },
+    } };
+    setStoreGetter(() => makeStore(config));
+    const result = resolveRawApiConfig({ modelId: 'glm-5.3', providerName: 'openai' });
+    expect(result.config?.baseURL).toBe('https://local.test/v1');
+    expect(result.providerMetadata?.providerName).toBe('openai');
+    expect(resolveRawApiConfig({ modelId: 'missing', providerName: 'openai' }).config).toBeNull();
+  });
+
   beforeEach(() => {
     clearServerModelMetadata();
     setAuthTokensGetter(() => ({ accessToken: 'test-token', refreshToken: '' }));

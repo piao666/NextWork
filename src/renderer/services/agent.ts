@@ -155,6 +155,12 @@ class AgentService {
     }
   }
 
+  async refreshAgentConfiguration(agentId: string): Promise<void> {
+    await this.loadAgents();
+    const agent = store.getState().agent.agents.find(item => item.id === agentId);
+    if (agent) syncActiveSkillsForCurrentAgent(agent.id, agent.skillIds ?? []);
+  }
+
   private async repairMarketAgentAvatars(agents: AgentSummary[]): Promise<void> {
     if (this.isRepairingMarketAvatars || !canRefreshMarketAvatar()) return;
 

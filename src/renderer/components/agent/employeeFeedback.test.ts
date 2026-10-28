@@ -25,7 +25,7 @@ describe('employee update button lifecycle', () => {
 
   test('keeps completion local to the visit and does not reopen categories on every refresh', () => {
     const source = readFileSync(path.resolve('src/renderer/components/agent/AgentsView.tsx'), 'utf8');
-    expect(source).toContain('useState(false);\n  const updateVisitRef');
+    expect(source.replace(/\r\n/g, '\n')).toContain('useState(false);\n  const updateVisitRef');
     expect(source).toContain('updateVisitRef.current += 1;');
     expect(source).toContain('}, [activeTab, forceMarketOpenRequestId]);');
     expect(source).toContain('updateVisitRef.current === updateVisit');

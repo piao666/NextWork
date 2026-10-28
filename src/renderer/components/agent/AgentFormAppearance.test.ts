@@ -4,20 +4,34 @@ import path from 'node:path';
 import postcss from 'postcss';
 import { expect, test } from 'vitest';
 
-test('outlines all employee basic and settings fields without removing focus rings', () => {
+test('outlines employee basic and shared settings fields with a visible focus state', () => {
   const source = readFileSync(path.resolve('src/renderer/components/agent/AgentsView.tsx'), 'utf8');
-  const fields = [...source.matchAll(/data-agent-form-field="true"\s+className="([^"]+)"/g)];
-  expect(fields).toHaveLength(6);
-  for (const [, classes] of fields) {
-    expect(classes).toContain('border border-border');
-    expect(classes).not.toContain('border-none');
-    expect(classes).toContain('rounded-lg');
+  const fields = [...source.matchAll(/<(?:input|textarea)\b[\s\S]*?\/>/g)]
+    .map(([field]) => field)
+    .filter(field => field.includes('data-agent-form-field="true"'));
+  expect(fields).toHaveLength(3);
+  for (const [value, className] of [['editedName', 'employee-basic-input'], ['editedDescription', 'employee-basic-textarea']]) {
+    const field = fields.find(candidate => candidate.includes(`value={${value}}`));
+    expect(field).toContain(`className="${className}"`);
   }
-  expect(fields.filter(([, classes]) => classes.includes('focus:ring-2 focus:ring-primary'))).toHaveLength(5);
-  for (const value of ['editedName', 'editedDescription', 'editedSystemPrompt', 'editedIdentity']) {
-    const fieldStart = source.indexOf(`value={${value}}`);
-    const field = source.slice(fieldStart, source.indexOf('/>', fieldStart));
-    expect(field).toContain('data-agent-form-field="true"');
+  const settingsField = fields.find(field => field.includes('value={config.value}'));
+  expect(settingsField).toContain('maxLength={config.limit}');
+  for (const value of ['editedRole', 'editedSystemPrompt', 'editedIdentity', 'editedUserInfo']) {
+    expect(source).toContain(`value: ${value}, onChange:`);
+  }
+
+  const css = postcss.parse(readFileSync(path.resolve('src/renderer/components/agent/employeeAppearance.css'), 'utf8'));
+  const declarationsFor = (selector: string): Record<string, string> => {
+    const declarations: Record<string, string> = {};
+    css.walkRules(rule => {
+      if (!rule.selectors.includes(selector) || rule.parent?.type === 'atrule') return;
+      rule.walkDecls(declaration => { declarations[declaration.prop] = declaration.value; });
+    });
+    return declarations;
+  };
+  for (const selector of ['.employee-basic-input', '.employee-basic-textarea', '.employee-settings-editor textarea']) {
+    expect(declarationsFor(selector)).toMatchObject({ border: '1px solid #ebebeb', 'border-radius': '8px' });
+    expect(declarationsFor(`${selector}:focus`)).toMatchObject({ 'border-color': '#294afb' });
   }
 });
 
