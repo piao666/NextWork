@@ -20,6 +20,7 @@ import type { SkillProposalKind, SkillProposalManifestEntry } from '../../../sha
 import {
   boardStatusDotClass,
   boardStatusLabel,
+  PENDING_DOT_CLASS,
   PROPOSAL_KIND_BADGE_CLASS,
   proposalKindLabel,
   proposalStatusBadgeClass,
@@ -48,14 +49,27 @@ export const PROPOSAL_AUTHOR = 'Nextwork';
  * 图片本来就有自己的样子，不跟主题翻反色。
  *
  * 路径用 `BASE_URL` 拼，别写死 `/skill/...`（生产 vite base 是 `./`，写死会 404）。
+ *
+ * ⚠️ **2026-10-28 加了深色版** `logoblack.webp`（用户给，1200B 一版的深色 logo）。
+ * 与工坊其它插画同一个手法：**两张都渲染，显隐交给 `index.css` 的
+ * `.workshop-author-logo--*`**（判据全在 CSS，组件不读主题 state）。
+ * 只认 `classic-dark`，其余主题与 AI 换肤一律落回浅色那张。
  */
 export const AuthorLogo: React.FC = () => (
-  <img
-    src={`${import.meta.env.BASE_URL}skill/logo.webp`}
-    alt=""
-    aria-hidden="true"
-    className="h-[18px] w-[18px] shrink-0 select-none"
-  />
+  <>
+    <img
+      src={`${import.meta.env.BASE_URL}skill/logo.webp`}
+      alt=""
+      aria-hidden="true"
+      className="workshop-author-logo--light h-[18px] w-[18px] shrink-0 select-none"
+    />
+    <img
+      src={`${import.meta.env.BASE_URL}skill/logoblack.webp`}
+      alt=""
+      aria-hidden="true"
+      className="workshop-author-logo--dark hidden h-[18px] w-[18px] shrink-0 select-none"
+    />
+  </>
 );
 
 /** 左上角那颗 kind 胶囊（SKILL CREATE / SKILL UPDATE）。规格在 `PROPOSAL_KIND_BADGE_CLASS`。 */
@@ -87,9 +101,13 @@ export const ProposalStatusIndicator: React.FC<{ entry: SkillProposalManifestEnt
   // 待处理那支左右各留 8px（`px-2`）：设计稿里这行文字不贴着卡片右边缘。
   // 那是「待处理」大卡的规格；看板右栏的容器本身已有 24px 留白，多这 8px 也无妨，
   // 两处用同一个数比各写一个更好维护。
+  //
+  // ⚠️ **2026-10-28 这颗点的类串改成走 `PENDING_DOT_CLASS`**（原来是手抄的一份副本）：
+  // 用户当天给了它的深色态精确值，改动落在 `proposalView.ts` 的那支常量上 ——
+  // 这里再抄一遍就会两处漂移。**以后别再往这行里写死类名。**
   return (
     <span className="flex shrink-0 items-center gap-1.5 px-2 text-[12px] font-normal leading-4 tracking-[0.05em] text-[#585858]">
-      <span className="h-2 w-2 shrink-0 rounded-full border border-surface bg-gradient-to-b from-[#fc8c15cc] to-[#fc8c15] shadow-[0px_1px_4px_2px_rgba(252,140,21,0.15)]" />
+      <span className={`h-2 w-2 shrink-0 rounded-full ${PENDING_DOT_CLASS}`} />
       {boardStatusLabel(entry)}
     </span>
   );

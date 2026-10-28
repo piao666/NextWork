@@ -284,14 +284,35 @@ body {
 }
 
 /*
- * 进化工坊：**整页固定「经典浅色」这一套 token，不跟主题切换、也不跟皮肤接管**。
+ * 进化工坊：**只认「经典浅色 / 经典深色」这两套，其余主题与 AI 换肤一律按浅色**。
  *
- * 2026-10-28 用户定案：「这块不做环境变量的主题切换了，固定使用原本默认的样式设置」
- * —— 无论是浅色/深色切换、还是 10 套主题、还是「浪漫花海」那类皮肤，工坊这一屏
- * 都按设计稿的浅色长（hero 紫渐变、白卡、近黑文字）。
+ * 2026-10-28 用户两句口径合起来才是完整的：
+ *   ① 「这块不做环境变量的主题切换了，固定使用原本默认的样式设置」
+ *   ② 「这块现在写死的是浅色模式，还需要适配深色模式，**只有这两种**，
+ *      其他的 ai 换肤、或者其他的主题都不适配，如果是其他主题默认按照浅色来」
+ * ⇒ 判据**只有一条**：`html[data-theme="classic-dark"]` 命中 ⇒ 深色；否则一律浅色。
+ *   包括另外 13 套内置主题（`daylight` / `paper` / `midnight` / `nord` …），
+ *   也包括任何皮肤（皮肤最终也落成某个 themeId，走 `themeService.applySkinTheme`）。
+ *
+ * ⚠️ **别改用别的判据，两个都试过、都不对**：
+ *   · `.dark` class：9 套深色主题全为真、5 套浅色全为假 —— 那是「明暗」不是「经典」，
+ *     拿它判会让 `midnight` / `nord` 这些主题也影响工坊；
+ *   · `config.theme`（`'light' | 'dark' | 'system'`）：`system` 会随 OS 变，
+ *     同一台机器上换个系统设置工坊就翻脸，不是「用户选了经典深色」。
+ *   判据**全部留在 CSS**：`data-theme` 由 `theme-manager.ts:109` 写在
+ *   `document.documentElement` 上，工坊根节点是它的后代 ⇒ 选择器天然成立，
+ *   组件里不读任何 React state。也**不要**改成监听主题事件：
+ *   `ThemeServiceEvent.DefaultChanged` 只在「默认主题选择变更」时发，
+ *   皮肤应用（`applySkinTheme`）不发它，靠它驱动本来就会漏。
  *
  * 实现方式：**在工坊根节点上重绑整组 `--lobster-*` 变量** —— 组件里的
  * `bg-surface` / `text-foreground` / `text-secondary` 一个字都不用改，取值会被这一层截住。
+ * 浅色这套在 `:is(.workshop-fixed-classic-light, .workshop-adjust-dialog)` 里（无条件，即默认），
+ * 深色那套在下面 `html:where([data-theme="classic-dark"])` 前缀的那组里整组盖回来。
+ * ⚠️ 为什么是两个类名：整屏用 `.workshop-fixed-classic-light`（挂在 `WorkshopView` 根节点），
+ *   「调整SKILL」弹窗用 `.workshop-adjust-dialog` —— 它走公共 `Modal`，
+ *   `createPortal(..., document.body)`（`Modal.tsx:106`）把 DOM 挪到工坊子树**之外**，
+ *   带 `.workshop-fixed-classic-light` 前缀的规则一条都命中不了它。**改一边必须改另一边。**
  * ⚠️ 同时**必须**去掉根节点上的 `data-skin-management-page="true"`（2026-10-26 加的那个
  *   皮肤接管挂点）：`skinPresentation.css` 里那批规则特异性是 0,3,0（`[data-skin-presentation]`
  *   + `[data-skin-management-page]` + 伪类），比本类（0,1,0）高，挂着就会被皮肤改写回去。
@@ -314,7 +335,9 @@ body {
  *   根节点那个 `relative` 的来龙去脉写在 `WorkshopView.tsx` 挂点上方，改这里之前先去读那段。
  */
 .workshop-fixed-classic-light {
-  /* 固定不透明底 = **纯白**（2026-10-28 用户定案，从 `#F8F9FB` 改过来）。
+  /* 浅色这一支**无条件**生效，即默认值（其他主题、皮肤、未适配的情形全落到这里）；
+     深色那一支在下面 `html:where([data-theme="classic-dark"])` 里整组盖回来。
+     底 = **纯白**（2026-10-28 用户定案，从 `#F8F9FB` 改过来）。
      依据：扫描动画 `public/skill/scanning.mp4` **本身就是纯白底**（真机截图采样：视频内部
      `RGB(254,254,254)` / `RGB(255,255,255)`，页面底色是 `RGB(248,249,251)`）
      ⇒ 视频那块会压出一个比页面更亮的**白方框**，边缘能看见。
@@ -322,8 +345,17 @@ body {
      ⚠️ 所以这层的底色**不是** `--lobster-background`（那是 `#F8F9FB`）—— 两个值别"统一"回去；
         真要统一，只能去改视频，不能改这里。
      `!important` 是故意的：皮肤那批规则几乎全带 `!important`，这条是"整屏底色"的最后一道闸，
-     不需要也不应该再被别处覆盖。 */
+     不需要也不应该再被别处覆盖（深色那支权重更高，同样带 `!important`，压得住它）。 */
   background-color: #fff !important;
+}
+
+/* 变量组：工坊整屏 **+ 「调整SKILL」弹窗**。
+   弹窗必须列进来：它走公共 `Modal`，而 Modal 是 `createPortal(..., document.body)`
+   （`Modal.tsx:106`）⇒ 它的 DOM 在工坊子树**之外**，挂 `html[data-theme] .workshop-fixed-classic-light`
+   这类带子树前缀的规则一条都命中不了它。所以它有自己的挂点 `.workshop-adjust-dialog`
+   （挂在 `AdjustProposalDialog` 的 `className` 上），两组规则**并排列出**、值完全一样。
+   ⚠️ 改这里请两处一起改（浅色这段 + 下面深色那段），别只改一支。 */
+:is(.workshop-fixed-classic-light, .workshop-adjust-dialog) {
   color-scheme: light;
   --lobster-primary: #294AFB;
   --lobster-primary-foreground: #ffffff;
@@ -367,6 +399,384 @@ body {
   --lobster-gray-10: #1A1D23;
   --lobster-gray-11: #111827;
   --lobster-radius: 0.5rem;
+}
+
+/*
+ * 进化工坊·**经典深色**那一支 —— 全仓唯一会让工坊翻深色的情形。
+ *
+ * 判据：`html[data-theme="classic-dark"]`（见上面那段注释里为什么只认它）。
+ * 额外排除 `[data-skin-active="true"]` 子树：皮肤最终也落成某个 themeId，
+ * 绑定的主题若正好是 `classic-dark`（`themeService.resolveSkinThemeId` 会这么选），
+ * 光看 `data-theme` 会把「皮肤」误判成「用户选了经典深色」。用户口径写得很清楚
+ * ——「其他主题、ai 换肤都不适配」，皮肤态一律按浅色。
+ * ⚠️ 排除写法沿用本仓既有先例 `:not(:where([data-skin-active="true"] *))`
+ *   （`skinPresentation.css:311/323/327`），`:where()` 里特异性归零，不影响本条的权重。
+ *
+ * 变量值**逐字抄** `src/renderer/theme/css/themes.css` 的 `[data-theme="classic-dark"]` 那一段。
+ * ⚠️ 上面浅色那一套是**无条件**的（写在 `.workshop-fixed-classic-light` 里），
+ *   所以这一支不是"补充"，而是**整组覆盖回去** —— 少写一个变量，那个变量就还是浅色主题的值，
+ *   深色下就会出现"一半翻了一半没翻"。改的时候请整段对照 themes.css。
+ *
+ * 整屏底色 `#0F1117` 取的是 classic-dark 的 `--lobster-background`，**不能取 `#1A1D27`**：
+ * 后者是 `--lobster-surface`，工坊里的卡片/弹窗都是它，根底同色就分不出层了
+ * （浅色那支之所以用 `#fff` 而不是 `#F8F9FB`，是同一条思路的另一面 —— 那边是为了贴扫描视频）。
+ */
+/* 整屏底色只给工坊根节点。**弹窗不能跟着写成 `#0F1117`**：它自己是 `bg-surface`
+   的浮层，跟整屏同色就糊成一片、分不出层次（浅色那支同理 —— 白底 `#fff` 只写在
+   `.workshop-fixed-classic-light` 上，弹窗保留 `bg-surface` 的 `#FFFFFF`）。 */
+html:where([data-theme="classic-dark"])
+  .workshop-fixed-classic-light:not(:where([data-skin-active="true"] *)) {
+  background-color: #0F1117 !important;
+}
+
+/* 变量组：**工坊整屏 + 「调整SKILL」弹窗**，与上面浅色那条一一对应，值整组换掉。
+   弹窗由 `createPortal` 落到 body 下（`Modal.tsx:106`），不在工坊子树里，
+   所以必须跟浅色侧一样并排列出，别只改一支。 */
+html:where([data-theme="classic-dark"])
+  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog):not(:where([data-skin-active="true"] *)) {
+  color-scheme: dark;
+  --lobster-primary: #294AFB;
+  --lobster-primary-foreground: #ffffff;
+  --lobster-primary-hover: #1E3FD9;
+  --lobster-primary-muted: rgba(41,74,251,0.12);
+  --lobster-accent: #294AFB;
+  --lobster-accent-foreground: #ffffff;
+  --lobster-background: #0F1117;
+  --lobster-foreground: #E4E5E9;
+  --lobster-surface: #1A1D27;
+  --lobster-surface-foreground: #E4E5E9;
+  --lobster-surface-raised: #242830;
+  --lobster-surface-overlay: rgba(26,29,39,0.95);
+  --lobster-chat-user: rgba(59,130,246,0.15);
+  --lobster-chat-user-foreground: #BFDBFE;
+  --lobster-chat-bot: #1A1D27;
+  --lobster-chat-bot-foreground: #E4E5E9;
+  --lobster-text-primary: #E4E5E9;
+  --lobster-text-secondary: #8B8FA3;
+  --lobster-text-muted: #6B7280;
+  --lobster-border: rgba(42,46,56,0.6);
+  --lobster-border-subtle: rgba(42,46,56,0.3);
+  --lobster-input-border: rgba(42,46,56,0.6);
+  --lobster-scroll-thumb: #374151;
+  --lobster-scroll-thumb-hover: #4B5563;
+  --lobster-gradient-1: rgba(59,130,246,0.08);
+  --lobster-gradient-2: rgba(59,130,246,0.04);
+  --lobster-destructive: #ef4444;
+  --lobster-destructive-foreground: #ffffff;
+  --lobster-success: #22c55e;
+  --lobster-warning: #f59e0b;
+  --lobster-gray-1: #E4E5E9;
+  --lobster-gray-2: #C9CBD0;
+  --lobster-gray-3: #8B8FA3;
+  --lobster-gray-4: #5A5F70;
+  --lobster-gray-5: #3A3F4B;
+  --lobster-gray-6: #2A2E38;
+  --lobster-gray-7: #242830;
+  --lobster-gray-8: #1A1D27;
+  --lobster-gray-9: #151820;
+  --lobster-gray-10: #0F1117;
+  --lobster-gray-11: #0C0E14;
+  --lobster-radius: 0.5rem;
+}
+
+/*
+ * 进化工坊·经典深色下**写死的浅色 hex 的重绑**。
+ *
+ * 为什么需要这一整批：组件里的 `text-[#585858]` / `bg-[#F3F4F6]` 这类是照着**设计稿浅色**
+ * 逐字落的精确值（T2/T3/T4/T5 那套中性灰在主题里没有对应 token，见各组件里的注释），
+ * 上面那组 `--lobster-*` 重绑对它们**完全无效** —— 它们根本不走变量。
+ * 不重绑的话，深色下就是「近黑文字压深底」= 整屏看不见。
+ *
+ * 手法与 `skinPresentation.css:82-196` 的皮肤那批**一模一样**（那一批是给皮肤写的，
+ * 工坊摘掉 `data-skin-management-page` 之后就不再命中它了），这次是按经典深色重建一份：
+ *   · **组件里的精确值一个字不改** —— 浅色下必须与设计稿一字不差，这是那条口径的前提；
+ *   · 值一律走 `var(...)` / `color-mix(...)`，不落字面量（同 skinPresentation.css 的规矩）；
+ *   · 四档灰**不合并**：T2→text-primary、T3→text-secondary、T4→text-muted、T5 再淡一档，
+ *     保住原来「越次要越淡」的层次。
+ *
+ * ⚠️ 三处**刻意不翻**，别顺手加进来：
+ *   ① `bg-white` + `text-[#4239D4]`（`WorkshopScanningStage` 的扫描文案卡）——
+ *      它跟扫描视频（`scanning.mp4`，纯白底）是一对，深色下也必须保持白底深字；
+ *   ② `#FC8C15` / `#ED871A`（待处理橙）、`#06BC64`（已采纳绿）—— 品牌状态色，与明暗无关；
+ *   ③ Toast（`[data-toast-constant="true"]`）—— 恒定浮层，底写死白、字就必须写死深，
+ *      它落在工坊子树内，不豁免就会被下面这批文字重绑翻成浅色 ⇒ 白底白字。
+ *
+ * ⚠️ 特异性：每条都带 `html:where(...)` + 根类，合起来 0,2,1，压得住组件里的 0,1,0。
+ *   代价是 `hover:text-foreground`（0,2,0）这类悬停变体会被一起压住 —— 工坊里只有
+ *   `ProposalList` 左栏 tab 那一处，观感上是「悬停不再变亮」，可用但不理想。
+ *   真要修，单独给那一处加一条 `:hover` 规则，别把整批降成 `!important`。
+ */
+
+/* —— 文字：T2 档（近黑，深色下必须变成近白）—— */
+html:where([data-theme="classic-dark"])
+  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog)
+  :is(.text-\[\#181818\], .text-\[\#3D3D3D\], .text-\[\#1F2329\]):not(:where([data-toast-constant="true"] *)) {
+  color: var(--lobster-text-primary);
+}
+
+/* —— 文字：T3 档 —— */
+html:where([data-theme="classic-dark"])
+  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog)
+  :is(.text-\[\#585858\], .text-\[\#6B6B6B\]):not(:where([data-toast-constant="true"] *)) {
+  color: var(--lobster-text-secondary);
+}
+
+/* —— 文字：T4 档 —— */
+html:where([data-theme="classic-dark"])
+  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog)
+  .text-\[\#868686\]:not(:where([data-toast-constant="true"] *)) {
+  color: var(--lobster-text-muted);
+}
+
+/* —— 文字：T5 档（再淡一档，与皮肤那批同一个 58% 系数）—— */
+html:where([data-theme="classic-dark"])
+  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog)
+  .text-\[\#B5B5B5\]:not(:where([data-toast-constant="true"] *)) {
+  color: color-mix(in srgb, var(--lobster-text-secondary) 58%, transparent);
+}
+
+html:where([data-theme="classic-dark"])
+  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog)
+  .placeholder-\[\#B5B5B5\]::placeholder {
+  color: color-mix(in srgb, var(--lobster-text-secondary) 58%, transparent);
+}
+
+/* —— 浅色底块（列表选中行 / 输入区 / 阅读块 / 计数胶囊）⇒ raised 档 —— */
+html:where([data-theme="classic-dark"])
+  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog)
+  :is(.bg-\[\#F3F4F6\], .bg-\[\#F7F7F7\]) {
+  background-color: var(--lobster-surface-raised);
+}
+
+/* 同一个底色的悬停变体。类名带变体前缀，上面那条 `:is()` 抓不到，得单写一条，
+   否则静止态翻了、悬停态没翻（悬停时反而亮回浅灰）。 */
+html:where([data-theme="classic-dark"])
+  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog)
+  .hover\:bg-\[\#F3F4F6\]\/60:hover {
+  background-color: color-mix(in srgb, var(--lobster-surface-raised) 60%, transparent);
+}
+
+/* —— 浅色描边 / 分隔线 ⇒ 一条在深浅两档底色上都看得见的细线 ——
+   `--lobster-border` 是 `rgba(42,46,56,0.6)`，压在 `#0F1117` 上几乎不可见，
+   所以这里不用它，改用前景色 16% 的通用细线。 */
+html:where([data-theme="classic-dark"])
+  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog)
+  :is(.border-\[\#EBEBEB\], .border-\[\#E5E7EB\]) {
+  border-color: color-mix(in srgb, var(--lobster-text-primary) 16%, transparent);
+}
+
+html:where([data-theme="classic-dark"])
+  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog)
+  .bg-\[\#EBEBEB\] {
+  background-color: color-mix(in srgb, var(--lobster-text-primary) 16%, transparent);
+}
+
+/* —— 详情阅读块（正文代码块 + 底部渐隐）——
+   【2026-10-28 用户给的精确值】：`h-full overflow-y-auto bg-[#F3F4F6] pt-3 px-4 pb-5`
+   这块的底色改成 `background: #1B1D27`（与左侧未选中提案卡同色）。
+   上面那条通用重绑会把 `bg-[#F3F4F6]` 翻成 `--lobster-surface-raised`（#242830），
+   但用户点名这块要更暗一档 ⇒ 用挂点单独盖掉。
+   ⚠️ 挂点 `[data-workshop-detail-code="true"]` 在**两个元素**上（外层圆角壳 + 内层滚动容器），
+      两个都一起翻 —— 内层 `h-full` 铺满，但 loading / 报错态露的是外层，不一翻就闪白。
+   ⚠️ 渐隐 `from-[#F3F4F6]` 必须同步成同一色：本组件里那句口径是「渐隐色永远跟着本层底色走，
+      改一个必须改另一个」，不同步就是滚到底透出一条 `--lobster-surface-raised` 的亮带。
+   ⚠️ 这条写在通用重绑**之后**，靠"同特异性、后写者胜"压过去；别把它挪到前面。
+      特异性同样都是 0,2,1（`html` + `:is(挂点)` + 目标选择器）。 */
+html:where([data-theme="classic-dark"])
+  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog)
+  [data-workshop-detail-code="true"] {
+  background-color: #1b1d27;
+}
+
+html:where([data-theme="classic-dark"])
+  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog)
+  [data-workshop-detail-fade="true"] {
+  --tw-gradient-from: #1b1d27;
+}
+
+/* 正文本身的字色（2026-10-28 用户：「这块里面的字体颜色：color: #8B8FA4」）。
+   ⚠️ 上面那条 T2 通用重绑（`.text-[#3D3D3D]` → `--lobster-text-primary`，近白）会先命中，
+      在 `#1B1D27` 的深底上就是一片刺眼的白。用户点名这一档要压到 `#8B8FA4`（灰紫，低对比）。
+   ⚠️ 两支 `<pre>` 用的是**同一串类名**（正文 + 「修订依据」那段），选一支就中两处 ——
+      用户贴的就是那串类名，两处一起翻才是一套。而「修订依据」那个小标题是 `text-[#1F2329]`，
+      **不在本条覆盖范围内**，保持它自己的 T2 档。
+   ⚠️ 特异性 0,3,1（`html` + `:is(根类)` + `[data-...]` + `.text-[...]`），高于那条 T2 重绑的
+      0,2,1 ⇒ 不依赖书写顺序也能压住。放在这里只是就近，挪位置不影响生效。 */
+html:where([data-theme="classic-dark"])
+  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog)
+  [data-workshop-detail-code="true"] .text-\[\#3D3D3D\] {
+  color: #8b8fa4;
+}
+
+/* —— 「调整SKILL」弹窗右上角那颗关闭 ×（2026-10-28 用户：「这块icon颜色是白色」）——
+   浅色下它还是设计稿的 `#6B6B6B`（白 × 压白弹窗等于消失），**只深色翻白**。
+   ⚠️ 上面那条 T3 重绑已经把 `.text-[#6B6B6B]` 翻成 `--lobster-text-secondary`（偏暗的灰），
+      在深色弹窗上仍然偏闷，用户点名要纯白 ⇒ 这条必须压过它。
+      所以选择器带上 `.text-[#6B6B6B]`（特异性 0,3,1，比那条的 0,2,1 高一档），
+      **不靠书写顺序**；但为了可读性仍放在它之后。
+   ⚠️ heroicons 的 `XMarkIcon` 是 `stroke="currentColor"` ⇒ 改 `color` 就够，
+      不要额外去写 `fill` / `stroke`。
+   ⚠️ 挂点 `workshop-adjust-close` 在 `AdjustProposalDialog.tsx` 的 button 上；
+      这个弹窗走公共 `Modal`，只有它有 `.workshop-adjust-dialog` 前缀，别的弹窗不受影响。 */
+html:where([data-theme="classic-dark"])
+  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog)
+  .workshop-adjust-close.text-\[\#6B6B6B\] {
+  color: #ffffff;
+}
+
+/* —— 待处理页左侧的提案卡片（`workshop-proposal-card`）——
+   【2026-10-28 用户给的精确值，点名只改深色态】：
+     选中：`background: #2C3141; border: 1px solid rgba(241,244,255,0.2);`
+           `box-shadow: 0px 2px 8px 0px rgba(0,0,0,0.08);`（他标的「对话框投影-hover」）
+     未选中：`background: #1B1D27; border: 1px solid #242731;`
+   ⇒ 深色下这两张卡**不再是"浅灰块翻成 raised"**，而是自带边框的实底，与浅色设计稿的
+      纯色块形态不同 —— 要改就改这里，别回头去动上面那条 `.bg-[#F3F4F6]` 的通用重绑
+      （那条还管着阅读块、计数胶囊等一堆东西）。
+   ⚠️ 选中态的写法带 `card.bg-[#F3F4F6]` 两个类（特异性 0,3,0），必须压过上面那条
+      通用重绑的 0,2,0 —— 只写 `.workshop-proposal-card` 会被它盖掉。
+   ⚠️ 卡片在深色下**多了 1px 边框**，`min-h-[88px]` 是下限、高度由内容自适应
+      ⇒ 实际渲染会比浅色高 2px。用户给的就是 border，不是 inset 阴影，照写。
+   未选中态的悬停色用户没给：取「未选中 ↔ 选中」的中点（`#2C3141` 50% 混 `#1B1D27`）。
+   必须单独写 —— 只为选中态写了的话，未选中卡悬停时会被上面
+   `.hover:bg-[#F3F4F6]/60:hover`（特异性 0,3,1）翻成一片亮灰。 */
+html:where([data-theme="classic-dark"])
+  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog)
+  .workshop-proposal-card {
+  background-color: #1b1d27;
+  border: 1px solid #242731;
+}
+
+html:where([data-theme="classic-dark"])
+  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog)
+  .workshop-proposal-card:not(.bg-\[\#F3F4F6\]):hover {
+  background-color: color-mix(in srgb, #2c3141 50%, #1b1d27);
+}
+
+html:where([data-theme="classic-dark"])
+  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog)
+  .workshop-proposal-card.bg-\[\#F3F4F6\] {
+  background-color: #2c3141;
+  border-color: rgba(241, 244, 255, 0.2);
+  box-shadow: 0px 2px 8px 0px rgba(0, 0, 0, 0.08);
+}
+
+/* —— 状态点外面那圈 `border-white`（ProposalList 的状态圆点）——
+   ⚠️ **2026-10-28 用户改口径：白边在深色下也不翻**。他连给了两支精确值
+   （待处理那颗 `border: 1px solid #FFFFFF`、已采纳那颗 `border: 1px solid #FFFFFF`），
+   ⇒ 原来那条「深色下把 `border-white` 翻成 `--lobster-surface`（≈ 无描边）」的规则**已删除**。
+   现在 `border-white` 在工坊子树内恒定是白色（`#FFFFFF`），明暗都一样。
+   玻璃统计胶囊那圈白边不受影响 —— 它挂在 `bg-[#EDEEFF]` 下面，由下面那条单独的规则管。 */
+
+/* —— 深色模式的两组「换图」——
+   【2026-10-28 用户定案】工坊深色适配里凡是**插画/底纹**，一律"同一位置放两张图，
+   深色下把显隐翻过来"，不再用 CSS 给浅色图调色。用户原话：
+   「不就是找到对应的原图片名称，如果是深色模式的时候，替换成深色的图片名称？」
+   「不需要用你这块的处理，直接替换深色模式的图片就行」
+   （前值是把 `bg-[#EDEEFF]` 用 color-mix 调成深靛来"假装"深色底纹，已被否）。
+   ⚠️ 组件侧永远渲染两张，浅色那张不带 `hidden`、深色那张带 `hidden` —— 下面这两对规则
+      负责在经典深色下反过来。别的 14 套主题（含 AI 换肤）不命中 ⇒ 自动落回浅色，符合用户
+      「其他主题默认按浅色来」。特异性 0,2,0 压得住 Tailwind `hidden` 的 0,1,0。 */
+html:where([data-theme="classic-dark"])
+  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog)
+  .workshop-hero-banner--light {
+  display: none;
+}
+
+html:where([data-theme="classic-dark"])
+  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog)
+  .workshop-hero-banner--dark {
+  display: block;
+}
+
+html:where([data-theme="classic-dark"])
+  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog)
+  .workshop-empty-illustration--light {
+  display: none;
+}
+
+html:where([data-theme="classic-dark"])
+  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog)
+  .workshop-empty-illustration--dark {
+  display: block;
+}
+
+/* 起草者 logo（`logo.webp` ↔ `logoblack.webp`）：同一个换图手法，尺寸两侧都是 18×18。 */
+html:where([data-theme="classic-dark"])
+  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog)
+  .workshop-author-logo--light {
+  display: none;
+}
+
+html:where([data-theme="classic-dark"])
+  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog)
+  .workshop-author-logo--dark {
+  display: block;
+}
+
+/* —— hero 的底色（`bg-[#EDEEFF]`）——
+   深色底纹 `baninerBlack.webp` 是**半透明**的（一半像素 alpha≈51 的深蓝），所以底下必须垫一层，
+   否则那层深蓝会直接压到整屏底色上、糊成一团灰。
+   垫的就是 `--lobster-surface`（#1A1D27）—— 让深蓝浮在卡片色上，与工坊其它卡片同一个底。
+   ⚠️ 只动 `background-color`，**别碰 `background-image`**（纹样由上面那两张 `<img>` 给）。 */
+html:where([data-theme="classic-dark"])
+  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog)
+  .bg-\[\#EDEEFF\] {
+  background-color: var(--lobster-surface);
+}
+
+/* hero 里那两个玻璃统计胶囊：浅色是"白渐变 + 白描边"，
+   深色必须整体反过来（淡白渐变 + 淡白描边），否则那块白会糊在深靛底上。
+   ⚠️ 只改 Tailwind 的渐变**起点/终点变量**，`--tw-gradient-stops` 是引用这两个变量的，
+      会跟着变 —— 别去重写 `background-image`，那会跟组件里的 `bg-gradient-to-b` 打架。 */
+html:where([data-theme="classic-dark"])
+  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog)
+  .from-\[\#ffffff80\] {
+  --tw-gradient-from: rgba(255, 255, 255, 0.06);
+}
+
+html:where([data-theme="classic-dark"])
+  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog)
+  .to-\[\#ffffffcc\] {
+  --tw-gradient-to: rgba(255, 255, 255, 0.14);
+}
+
+html:where([data-theme="classic-dark"])
+  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog)
+  .bg-\[\#EDEEFF\] .border-white {
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+/* 胶囊里的说明文字（`#7E8096`）：这一档只出现在胶囊上，跟着上面那层底一起翻。 */
+html:where([data-theme="classic-dark"])
+  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog)
+  .text-\[\#7E8096\] {
+  color: var(--lobster-text-secondary);
+}
+
+/* —— 详情阅读块的底部渐隐（`from-[#F3F4F6] to-[#F3F4F600]`）——
+   `ProposalDetail.tsx` 里那句口径：「渐隐色永远跟着本层底色走，改一个必须改另一个」。
+   上面已经把 `bg-[#F3F4F6]` 翻成 raised，这里必须同步，否则滚到底会透出一条**浅灰带子**
+   （皮肤那轮踩过一模一样的坑，见 `skinPresentation.css:252`）。 */
+html:where([data-theme="classic-dark"])
+  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog)
+  .from-\[\#F3F4F6\] {
+  --tw-gradient-from: var(--lobster-surface-raised);
+}
+
+/* —— 工坊卡片（看板大卡 + 待处理页的缩略卡）：深色下**透明 + 不留阴影** ——
+   用户 2026-10-26 的原话：「如果是白色的时候有阴影，非白色的主题，都是透明」。
+   经典深色就是「非白」那一支：实心 `#1A1D27` 压在 `#0F1117` 上只是一块暗块，
+   阴影在黑底上本来也不存在，两者都是为白卡设计的手段。
+   ⚠️ 只动 `background-color` 与 `box-shadow`；卡片自己的氛围光（`bg-[radial-gradient(...)]`
+      给的是 `background-image`）与边框一律保持原样。
+   ⚠️ 挂点用卡片自己的类/属性（`.workshop-board-card` / `[data-workshop-thumb="true"]`），
+      **别改成泛匹配 `bg-surface`** —— 搜索框、分段控件、下拉面板也是 `bg-surface`，
+      那些是控件，不该半透明。 */
+html:where([data-theme="classic-dark"])
+  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog)
+  :is(.workshop-board-card, [data-workshop-thumb="true"]) {
+  background-color: color-mix(in srgb, var(--lobster-surface) 82%, transparent) !important;
+  box-shadow: none !important;
 }
 
 /*

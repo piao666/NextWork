@@ -8,9 +8,10 @@
  * 别「顺手」把它也套进 `rounded-3xl border-2 border-surface` 那层里。
  *
  * 两条与设计稿不一致、**刻意**的地方：
- * - 设计稿元信息行里有一项「V1.0」（技能当前版本），**没渲染**：引擎侧没有这个字段。
- *   `SkillProposalTarget` 只有 skillName / skillKey / skillDir / skillFile / source /
- *   currentContentHash，manifest 与 record 都没有版本号。与其编一个，不如不显示。
+ * - ~~设计稿元信息行里有一项「V1.0」（技能当前版本），没渲染~~ —— **2026-10-28 已补上**，
+ *   用户点名「这块前面要加个一个版本号」。⚠️ 补的是 **`record.proposedVersion`（提案版本）**，
+ *   不是「技能当前安装的版本」：后者引擎侧至今没有字段（`SkillProposalTarget` 只有
+ *   skillName / skillKey / skillDir / skillFile / source / currentContentHash）。
  * - 底部按钮只有「不采纳 / 修改 / 采纳」三个。旧版这里还有一个「评测」按钮
  *   （`skills.proposals.evaluate`），**设计稿没有它的入口**，已按稿移除。
  */
@@ -81,6 +82,20 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
   // 用的是 `includes` 而非行首匹配：正文里若出现同名标题，宁可少补一次也别重复。
   const contentHasRevisionContext = (detail?.content ?? '').includes('## 修订依据');
   const showRevisionContext = Boolean(revisionContext) && !contentHasRevisionContext;
+  // 元信息行里那个版本号（2026-10-28 用户：「这块前面要加个一个版本号」，指「N 个支持文件」
+  // 之前、截图里那个 `V1.0` 的位置）。
+  // 数据源 = `record.proposedVersion`，引擎给的形如 `v1` / `v2` / `v3`（见
+  // openclaw/src/skills/workshop/service-propose.ts:143 与 service.test.ts:623 那串断言）。
+  // ⇒ 展示层补成 `V1.0` 这种两位写法（大写的 V + 一位小数），只做格式化、不改语义。
+  // ⚠️ 这是**提案版本**（这条提案改到第几版），不是「技能当前安装的版本」——
+  // 后者引擎侧仍然没有字段（见文件头那条「刻意不一致」）。名字上别写成 skillVersion。
+  // 已经是 `1.0.0` 这类带点的值就原样保留，别硬补成 `V1.0.0.0`。
+  const proposedVersionLabel = (() => {
+    const raw = record?.proposedVersion?.trim();
+    if (!raw) return null;
+    const bare = raw.replace(/^v/i, '');
+    return `V${/^\d+$/.test(bare) ? `${bare}.0` : bare}`;
+  })();
 
   return (
     // `w-full` + `min-w-0 flex-1`（2026-10-23 用户点名这条类串：「这块右侧要能根据客户端的
@@ -179,6 +194,16 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
           <ClockIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           {formatEditedAt(record?.updatedAt ?? entry.updatedAt)}
         </span>
+        {proposedVersionLabel && (
+          <>
+            <MetaSeparator />
+            {/* 版本号（2026-10-28 用户）：位置照截图，「编辑于…」与「N 个支持文件」之间。
+                文字样式跟随父级（12px / 18px / T4 `#868686`），不单独再写一套字阶。
+                数据源是 `record.proposedVersion` ⇒ 只在 inspect 回来之后出现，
+                没拿到 record 时整项不渲染（跟下面支持文件同一个条件，别先闪一个假版本）。 */}
+            <span className="flex items-center gap-1">{proposedVersionLabel}</span>
+          </>
+        )}
         {record && (
           <>
             <MetaSeparator />

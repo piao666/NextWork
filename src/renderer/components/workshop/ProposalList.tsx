@@ -45,9 +45,16 @@ import {
   SKILL_PROPOSAL_STATUS_LABEL,
 } from './proposalView';
 
-/** 看板空态插画（`public/skill/noData.webp`，480×325 的两倍图）。
-    跟同目录其它素材一样用 `BASE_URL` 拼，别写死 `/skill/...`（生产环境 vite base 是 `./`）。 */
+/** 待处理页空态插画（`public/skill/noData.webp`，480×325 的两倍图）。
+    跟同目录其它素材一样用 `BASE_URL` 拼，别写死 `/skill/...`（生产环境 vite base 是 `./`）。
+    ⚠️ 2026-10-28 加了**深色版** `noDataBlack.webp`（用户给）。
+    · 整图比例两者一致（480/325 = 1.477 vs 2040/1376 = 1.483），所以 `w-[240px]` 给哪张
+      框都是 240×162 —— **尺寸类原样共用，只换图源**。
+    · 但深色那张**画布四周是大片透明**（真内容只占中间 288×394，约画布宽 14%），
+      内容看起来会明显比浅色那张小。这是素材本身的样子，不是尺寸没对上。
+    显隐由 `index.css` 里 `.workshop-empty-illustration--*` 切，组件不读主题 state。 */
 const EMPTY_IMAGE = `${import.meta.env.BASE_URL}skill/noData.webp`;
+const EMPTY_DARK_IMAGE = `${import.meta.env.BASE_URL}skill/noDataBlack.webp`;
 
 interface ProposalListProps {
   proposals: SkillProposalManifestEntry[];
@@ -203,11 +210,20 @@ const ProposalList: React.FC<ProposalListProps> = ({
           视觉等同左对齐，别改成 `text-align-last` 那是另一个决定。 */}
       {flat.length === 0 && !listLoading && !search.trim() ? (
         <div className="flex min-h-0 flex-1 flex-col items-center justify-center">
+          {/* 深浅两版插画都渲染，靠 `index.css` 里 `.workshop-empty-illustration--*` 切显隐
+              （工坊的硬约束：判据全在 CSS，组件不读主题 state）。
+              ⚠️ 其它 14 套主题（含 AI 换肤）一律落回浅色那张 —— 规则只认 `classic-dark`。 */}
           <img
             src={EMPTY_IMAGE}
             alt=""
             aria-hidden="true"
-            className="mb-4 w-[240px] max-w-full select-none"
+            className="workshop-empty-illustration--light mb-4 w-[240px] max-w-full select-none"
+          />
+          <img
+            src={EMPTY_DARK_IMAGE}
+            alt=""
+            aria-hidden="true"
+            className="workshop-empty-illustration--dark mb-4 hidden w-[240px] max-w-full select-none"
           />
           <p className="text-justify text-[13px] font-normal leading-6 text-[#868686]">
             暂无待处理的Skills
@@ -331,9 +347,15 @@ const ProposalList: React.FC<ProposalListProps> = ({
                       <span>{group.name}</span>
                       <span>{group.items.length} Skills</span>
                     </div>
-                    {/* 分组头 → 列表 **15px**（用户给的数，不是 16）。
-                      卡片之间 **2px**（`space-y-0.5`，用户：「卡片下间距 2px」，没改，别动）。 */}
-                    <div className="mt-[15px] space-y-0.5">
+                    {/* 分组头 → 列表、以及卡片之间，**都是 12px**（`mt-3` + `space-y-3`）。
+                       ⚠️ **2026-10-28 用户改的**：「`workshop-proposal-card ... hover:bg-[#F3F4F6]/60`，
+                       这块上 margin 改成 12px」⇒ 卡片的上 margin 统一 12px。
+                       前值是「分组头 → 列表 15px（`mt-[15px]`）+ 卡片之间 2px（`space-y-0.5`）」，
+                       **两个都跟着改成 12**：`space-y-3` 生成的正是每张卡的 `margin-top: 12px`，
+                       第一张也吃得到，所以不用再给卡片单独加 `mt-3`（加了会变成 24px）。
+                       ⚠️ 别再往卡片上加 `mt-*` —— 这条 `space-y-3` 的特异性（0,2,0）比 `mt-3`（0,1,0）高，
+                       加了也不生效，只会让人以为改错了地方。 */}
+                    <div className="mt-3 space-y-3">
                       {group.items.map(item => {
                         const isSelected = selected?.id === item.id;
                         return (
@@ -359,7 +381,11 @@ const ProposalList: React.FC<ProposalListProps> = ({
                             //   （用户：「这块上下间距 6，2px」）。**别合并成一个父级 gap** ——
                             //   合并成 6px 会让高度变成 96，跟设计稿差一档。
                             // ⚠️ `#F3F4F6` 跟主题的 `--lobster-surface-raised`（`#F0F1F4`）**不是一个值**，
-                            //   用户点名要 `#F3F4F6` ⇒ 写精确值、不走 token（深色主题下会偏亮，已知欠账）。
+                            //   用户点名要 `#F3F4F6` ⇒ 浅色这里写精确值、不走 token。
+                            //   **深色态已单独定案**（2026-10-28）：选中 `#2C3141` + 20% 淡白描边 + 投影、
+                            //   未选中 `#1B1D27` + `#242731` 描边，规则在 `index.css` 的
+                            //   `.workshop-proposal-card` 那段 —— **别在这里加 `dark:` 类**（工坊判据一律在 CSS）。
+                            //   ⇒ 上面那两个 `bg-[...]` 只管浅色，深色下被 CSS 整体盖掉。
                             //   `rounded-xl` = 12px；`p-3` = 12px。
                             // ⚠️ `w-[276px]` 是按设计稿写的**固定宽**（他给的自动布局导出里就是这个数）。
                             //   **它跟父栏宽度是配对的**，改动任一侧前先算一遍：

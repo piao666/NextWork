@@ -185,7 +185,9 @@
 }
 
 /* banner 与统计胶囊是**反例**：底纹图的紫、玻璃底的白都是写死值，不跟皮肤走
-   （banner 那段注释在 WorkshopView 里写明了为什么底色必须是 `#EDEEFF`）。
+   （皮肤**不**命中工坊的深色换图规则 —— 那批只认 `html[data-theme="classic-dark"]`，
+   见 `index.css` 里 `.workshop-hero-banner--*` 那段；用户口径是「其他主题/换肤默认按浅色来」
+   ⇒ 皮肤态渲染的仍是浅色那套：`baniner.webp` + `#EDEEFF` 底）。
    ⇒ 里面的 `text-foreground` 在皮肤态下必须**回到深色** —— 否则它翻成皮肤前景色（近白），
       落在浅紫底 / 白胶囊上就是白字白底。这一处**刻意写死深色**：底是固定的，字就必须配对固定。 */
 [data-skin-presentation="immersive_shell"]

@@ -376,12 +376,28 @@ export const proposalStatusBadgeClass = (
  * 跟设计稿这颗偏红的橙 `#fc8c15` **不是一个色**。10 套主题里 warning 都是同一个值，
  * 说明它是固定色板而非随主题变的语义色，所以用精确值不损失主题化能力。
  * 形状走 `border-box`：`h-2 w-2` 是含边框的总尺寸 8px，内容盒自动让出 1px 白边。
+ *
+ * ⚠️ **2026-10-28 描边从 `border-surface` 改成 `border-white`**：用户贴出这串类名，给了
+ * 深色模式的精确值 `border: 1px solid #FFFFFF`。原来写 `border-surface` 是靠主题变量在浅色下
+ * 取到 `#FFFFFF`、深色下翻成 `#1A1D27`（≈ 无描边）—— 用户要的是**两种模式都是白边**，
+ * 所以这里改成恒定白，别改回 `border-surface`（那会把深色态又翻暗）。
+ * 渐变与投影两项用户给的值与现状完全一致，**没动**。
  */
 const PENDING_DOT_STYLE =
-  'border border-surface bg-gradient-to-b from-[#fc8c15cc] to-[#fc8c15] shadow-[0px_1px_4px_2px_rgba(252,140,21,0.15)]';
+  'border border-white bg-gradient-to-b from-[#fc8c15cc] to-[#fc8c15] shadow-[0px_1px_4px_2px_rgba(252,140,21,0.15)]';
+
+/**
+ * 同一处的「已采纳」那颗点（2026-10-28 用户：「采纳是这个：`background: #06BC64;
+ * border: 1px solid #FFFFFF`」）。
+ *
+ * ⚠️ 值是用户给的**写死值**，没走 `bg-success`：`--lobster-success` 是 `#22c55e`，
+ * 比这个绿亮一档（同 `listStatusDotClass` 那条注释的结论）。
+ * `border-white` 而不是 `border-surface`，理由同上一颗 —— 白边与明暗无关。
+ */
+const APPLIED_DOT_STYLE = 'border border-white bg-[#06BC64]';
 
 export const boardStatusDotClass = (status: SkillProposalStatus): string | null =>
-  status === 'pending' ? PENDING_DOT_STYLE : status === 'applied' ? 'bg-success' : null;
+  status === 'pending' ? PENDING_DOT_STYLE : status === 'applied' ? APPLIED_DOT_STYLE : null;
 
 /** 看板上代表「这条提案还没人管」的小圆点样式，与 `boardStatusDotClass('pending')` 同源。 */
 export const PENDING_DOT_CLASS = PENDING_DOT_STYLE;

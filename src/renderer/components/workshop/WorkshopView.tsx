@@ -334,19 +334,37 @@ export const prefetchWorkshopList = async (): Promise<boolean> => {
 
 
 /**
- * hero 的两张图来自 public/skill/，是**两倍图**（1944x715 与 640x320），
- * 显示尺寸要按逻辑尺寸给，别按原始像素。走 BASE_URL 是因为生产环境 vite base 是 './'。
+ * hero 的图来自 public/skill/。显示尺寸要按逻辑尺寸给，别按原始像素。
+ * 走 BASE_URL 是因为生产环境 vite base 是 './'。
+ *
+ * ⚠️ **底纹有两张，不是一张图的两种配色**（2026-10-28 用户给的第二张）：
+ * · 浅色 `baniner.webp`   1944×715（两倍图，逻辑 972×357.5），配 `#EDEEFF` 底色；
+ *   它自带 alpha=102（40%），本身不含卡片底色，**底色不能省**。
+ * · 深色 `baninerBlack.webp` 1944×272 —— **既不是两倍图，也不是同一画板**：
+ *   高度只有浅色那张的 38%，且自带一层 20% alpha 的深蓝底纹。
+ * 两张都靠 `object-cover` 铺满 hero，但**裁切轴相反**（浅色图更「高」⇒ 裁上下，
+ * 深色图更「扁」⇒ 裁左右各约 86px），这是素材比例决定的，别当成同一张图去调。
+ *
+ * 插画 `IdentIficon.webp` 是 640×320 的两倍图，浅深共用（深色没换素材）。
  */
 const BANNER_IMAGE = `${import.meta.env.BASE_URL}skill/baniner.webp`;
+const BANNER_DARK_IMAGE = `${import.meta.env.BASE_URL}skill/baninerBlack.webp`;
 const ILLUSTRATION_IMAGE = `${import.meta.env.BASE_URL}skill/IdentIficon.webp`;
 
 /**
  * **临时调试开关 —— 2026-10-28 已按用户要求关闭，保持 `false`**。
  *
  * 为 `true` 时把引擎返回的提案列表**在界面层当空**（一次 IPC 照发、引擎侧数据一条没动），
- * 让「待处理」落到空态 —— 当年配合已开启的自主进化，用来调 `WorkshopScanningStage`
- * 那套「文案轮播 + 扫描动画」的样式。样式调完了，用户原话：「这块样式调试完了，
- * 我们把这块的空数据赋值写死的先关闭吧」。
+ * 让「待处理」落到空态。它已经用过两轮，两轮都由用户点名关掉：
+ *   · 第一轮调 `WorkshopScanningStage` 那套「文案轮播 + 扫描动画」的样式 ——
+ *     「这块样式调试完了，我们把这块的空数据赋值写死的先关闭吧」；
+ *   · 第二轮看空态插画那套 ——「好了，关闭这个设置。代码赋值空的改回来」。
+ *
+ * ⚠️ 它能落到**两套**完全不同的空态，取决于顶栏「自主进化」开关：
+ *   · 开关**关** ⇒ `ProposalBoard` 走「开启自主进化，让经验沉淀为SKILL」那套（插画
+ *     `normal.webp` / `normalBlack.webp` + 92×36 的「开启」实心按钮）；
+ *   · 开关**开** ⇒ 走 `WorkshopScanningStage`（文案轮播 + 扫描动画），**不出插画**。
+ *   想看哪一套，去拨那个开关，别改这里。
  *
  * ⚠️ **发版前它必须是 `false`**，否则列表永远是空的，用户看不到自己真有的提案。
  * 只有再要单独调扫描舞台 / 空态的版式时才临时打开，调完立刻改回来。
@@ -1402,20 +1420,29 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
               `radial-gradient(...) + #FFFFFF`（见内容区那层的注释）。设计里**没有**根容器这一层
               ⇒ 它是多余的，别再"顺手加回来"。
             · 上面「两段要一起去掉」说的是 2026-10-23「切到看板时才关」那一轮，跟这次不是一回事。 */}
-      {/* ⚠️ **2026-10-28 起本屏固定「经典浅色」，不再跟主题/皮肤**（用户：「这块不做环境变量的
-            主题切换了，固定使用原本默认的样式设置」）。
+      {/* ⚠️ **本屏只认「经典浅色 / 经典深色」，其余主题与 AI 换肤一律按浅色**。
+            用户两句口径合起来才是完整的：① 2026-10-28「这块不做环境变量的主题切换了，固定使用
+            原本默认的样式设置」；② 同日「这块现在写死的是浅色模式，还需要适配深色模式，**只有这两种**，
+            其他的 ai 换肤、或者其他的主题都不适配，如果是其他主题默认按照浅色来」。
             · 做法：根节点挂 `workshop-fixed-classic-light`（`index.css` 里把整组 `--lobster-*`
-              重绑成 `classic-light` 那套值）⇒ 里面的 `bg-surface` / `text-foreground` /
-              `text-secondary` 一个字不用改，浅色/深色、10 套主题、皮肤都影响不到它。
+              重绑成 `classic-light` 那套值，并另有一支 `html[data-theme="classic-dark"]` 整组盖成深色）
+              ⇒ 里面的 `bg-surface` / `text-foreground` / `text-secondary` 一个字不用改，
+              15 套主题里的其余 13 套、以及任何皮肤都影响不到它。
+              **判据全在 CSS**（`html[data-theme="classic-dark"]`），组件里不读任何主题 state
+              —— 别在这儿加 `useSelector(config.theme)`：`'system'` 会随 OS 变，不是「用户选了经典深色」。
             · ⚠️ **原来的 `data-skin-management-page="true"` 已摘掉**（2026-10-26 挂的那个皮肤接管挂点）：
               `skinPresentation.css` 里那批规则特异性比本类高，留着就会被皮肤改写回深色。
               别再挂回来 —— 挂着就是「跟着皮肤走」。
+            · ⚠️ **「调整SKILL」弹窗不在本子树里**（它走公共 `Modal` → `createPortal(..., document.body)`），
+              所以 `AdjustProposalDialog` 自己挂了 `workshop-adjust-dialog`，`index.css` 里浅色/深色
+              两组规则都是 `:is(.workshop-fixed-classic-light, .workshop-adjust-dialog)` 并排列出。
+              新增工坊弹窗时**要么用同一个挂点，要么在两个 CSS 组里都加上自己的类**。
             · ⚠️ 同时也**别把 `classic-light` 的变量写回组件里**：色值只留在 `index.css` 那一处，
               组件继续只用语义类名（`bg-surface` 等），将来要换口径只改那一格。
-            · ⚠️ **整屏底色由本类自己给**（`index.css` 里那条 `background-color: #fff !important`），
-              别在这儿加 `bg-background` / `bg-surface`：摘掉皮肤挂点后这层一点底都没有，
-              会直接露出皮肤的花海底图（2026-10-28 用户已撞到：「切皮肤导致后面变成透明的了」）。
-              写回来就成了两处值打架，将来又不知道哪处在生效。
+            · ⚠️ **整屏底色由本类自己给**（`index.css` 里那条 `background-color: #fff !important`，
+              深色那支盖成 `#0F1117`），别在这儿加 `bg-background` / `bg-surface`：摘掉皮肤挂点后
+              这层一点底都没有，会直接露出皮肤的花海底图（2026-10-28 用户已撞到：
+              「切皮肤导致后面变成透明的了」）。写回来就成了两处值打架，将来又不知道哪处在生效。
             · ⚠️ **`relative` 是必须的、且不要换成 `z-*`**（2026-10-28 第二次撞到，DevTools 实拍坐实）：
               皮肤那边在 `data-skin-management-frame` 里塞了一层
               `<div data-skin-backdrop="management" class="absolute inset-0 z-0">`（花海图 + 压暗 overlay），
@@ -1847,13 +1874,28 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
                   底色 #EDEEFF 是从设计稿反推的：按「设计 = 0.4×图 + 0.6×底」解出的六个
                   采样点收敛在 #EDEEFF±4，收敛就说明图和摆放位置都没错，缺的正是这一层。
                   不用 bg-primary-muted：它在默认主题下算出来是 #EAEDFF、数值上够近，
-                  但它跟着主题换色，而这张底纹图的紫是写死的，换主题后两者会各走各的。 */}
+                  但它跟着主题换色，而这张底纹图的紫是写死的，换主题后两者会各走各的。
+
+                  【深色：换图，不换「处理」】用户 2026-10-28 给了第二张底纹 `baninerBlack.webp`
+                  并明确否掉了上一版「把 #EDEEFF 用 color-mix 调成深靛」的做法：
+                  「不需要用你这块的处理，直接替换深色模式的图片就行」。
+                  所以这里放**两张 `<img>`，靠 CSS 显隐**（跟工坊其它深色适配同一个手法：
+                  判据全在 `index.css`，组件不读主题 state —— 见下面 `.workshop-fixed-classic-light` 那段注释）。
+                  ⚠️ 深色那张也是**半透明的**（一半像素 alpha=51 的深蓝），所以底色还是得垫，
+                  只是垫的不再是 #EDEEFF —— `.bg-[#EDEEFF]` 在经典深色下被重绑成 `--lobster-surface`，
+                  让那层深蓝压出卡片的暗蓝调，而不是压在白底上糊成浅紫。 */}
               <section className="relative w-full shrink-0 overflow-hidden rounded-2xl bg-[#EDEEFF] px-7 py-6 max-[960px]:px-5 max-[960px]:py-5">
                 <img
                   src={BANNER_IMAGE}
                   alt=""
                   aria-hidden="true"
-                  className="pointer-events-none absolute inset-0 h-full w-full select-none object-cover"
+                  className="workshop-hero-banner workshop-hero-banner--light pointer-events-none absolute inset-0 h-full w-full select-none object-cover"
+                />
+                <img
+                  src={BANNER_DARK_IMAGE}
+                  alt=""
+                  aria-hidden="true"
+                  className="workshop-hero-banner workshop-hero-banner--dark pointer-events-none absolute inset-0 hidden h-full w-full select-none object-cover"
                 />
                 <img
                   src={ILLUSTRATION_IMAGE}

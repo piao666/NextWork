@@ -90,8 +90,14 @@ const THUMB_DESC_CLASS = 'line-clamp-2 text-[12px] font-normal leading-[18px]';
  * 对应主题 `bg-foreground` + `text-background` 这组反色对，**不写死**（要跟主题一起翻）。
  */
 
-/** 空态插画，两倍图（560x373），显示按逻辑尺寸 280x187 给。 */
+/** 空态插画，两倍图（560x373），显示按逻辑尺寸 280x187 给。
+    ⚠️ 2026-10-28 加了**深色版** `normalBlack.webp`（用户给）。这两张是**同一个画板导出的
+    深浅两版**，不是两张不同的画：整图比例 1.501 vs 1.500、内容 bbox 比例 1.623 vs 1.628，
+    逐项对得上 ⇒ **尺寸类可以原样共用**（含 `max-[960px]` 那档 196×131），只换图源。
+    与 hero 那两张不同（那两张比例差 2.6 倍、裁切轴相反），别把这一套推论搬过去。
+    显隐由 `index.css` 里 `.workshop-empty-illustration--*` 的规则切，组件不读主题 state。 */
 const EMPTY_IMAGE = `${import.meta.env.BASE_URL}skill/normal.webp`;
+const EMPTY_DARK_IMAGE = `${import.meta.env.BASE_URL}skill/normalBlack.webp`;
 
 /** 缩略卡右上角「选中」角标（2026-10-23 用户给的设计素材，逻辑尺寸 38×38）。
     同目录 `WorkshopView.tsx` 的 `BANNER_IMAGE` / `ILLUSTRATION_IMAGE` 一个写法：
@@ -204,7 +210,13 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
               src={EMPTY_IMAGE}
               alt=""
               aria-hidden="true"
-              className="pointer-events-none h-[187px] w-[280px] select-none max-[960px]:h-[131px] max-[960px]:w-[196px]"
+              className="workshop-empty-illustration--light pointer-events-none h-[187px] w-[280px] select-none max-[960px]:h-[131px] max-[960px]:w-[196px]"
+            />
+            <img
+              src={EMPTY_DARK_IMAGE}
+              alt=""
+              aria-hidden="true"
+              className="workshop-empty-illustration--dark pointer-events-none hidden h-[187px] w-[280px] select-none max-[960px]:h-[131px] max-[960px]:w-[196px]"
             />
             {/* 标题规格（用户 2026-10-26 二次确认，来自设计稿标注）：
                 PingFang SC / **22px** / 字重 **500** / 行高 **32px** / 字距 0 / 文字-T1。
@@ -267,7 +279,13 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
               src={EMPTY_IMAGE}
               alt=""
               aria-hidden="true"
-              className="pointer-events-none h-[187px] w-[280px] select-none max-[960px]:h-[131px] max-[960px]:w-[196px]"
+              className="workshop-empty-illustration--light pointer-events-none h-[187px] w-[280px] select-none max-[960px]:h-[131px] max-[960px]:w-[196px]"
+            />
+            <img
+              src={EMPTY_DARK_IMAGE}
+              alt=""
+              aria-hidden="true"
+              className="workshop-empty-illustration--dark pointer-events-none hidden h-[187px] w-[280px] select-none max-[960px]:h-[131px] max-[960px]:w-[196px]"
             />
             {/* ⚠️ 2026-10-26 排版骨架与上面两套**逐项对齐**（`mt-6` / 22px / 500 / 32px 标题，
                 `mt-2` / 14px / 400 / 24px 副文案）—— 用户要求「这个界面的样式也要同步，

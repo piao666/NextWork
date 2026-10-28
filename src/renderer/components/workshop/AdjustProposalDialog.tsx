@@ -51,7 +51,12 @@ const AdjustProposalDialog: React.FC<AdjustProposalDialogProps> = ({
       onClose={onClose}
       onEscape={onClose}
       overlayClassName="non-draggable fixed inset-0 z-[80] flex items-center justify-center bg-black/40"
-      className="flex max-h-[calc(100vh-48px)] w-[600px] max-w-[90vw] flex-col overflow-hidden rounded-2xl border border-border bg-surface p-6 shadow-modal"
+      // `workshop-adjust-dialog` 是**深色适配的挂点**，别删：本弹窗走公共 Modal，
+      // 被 `createPortal(..., document.body)` 挪到 body 下（Modal.tsx:106），DOM 上
+      // **不在工坊子树里** —— `index.css` 里那批「工坊只认经典浅色/经典深色」的规则
+      // 全是 `html[data-theme] .workshop-fixed-classic-light ...` 的子选择器，一条都命中不了它。
+      // 所以给弹窗单独一个挂点，CSS 那边浅色与深色两组都把 `:is(..., .workshop-adjust-dialog)` 并排列出。
+      className="workshop-adjust-dialog flex max-h-[calc(100vh-48px)] w-[600px] max-w-[90vw] flex-col overflow-hidden rounded-2xl border border-border bg-surface p-6 shadow-modal"
     >
       {/* 弹窗改成了**纵向 flex 容器**（2026-10-23 用户要求：「整个客户端的高度会缩，
           刚才设的固定高度也得跟着变成响应式的」）。
@@ -90,14 +95,25 @@ const AdjustProposalDialog: React.FC<AdjustProposalDialogProps> = ({
             设计工具里量到的往往是图形节点）。按钮本身的 `h-8 w-8`（32×32）**保留**：
             14px 的点击区鼠标得瞄着点，且 hover 圆角底也会缩成一小坨。
             颜色写精确值：`text-secondary` 是 `#6B7280`（偏蓝灰），跟设计稿的中性 `#6B6B6B` 对不上
-            —— 同模块 T3/T5 也是这么处理的。 */}
+            —— 同模块 T3/T5 也是这么处理的。
+            ⚠️ **2026-10-28 用户把尺寸改成 20×20、并要「白色」**：
+            · **按钮和图标都是 20×20**（用户原话「这块icon颜色是白色。20 * 20」，
+              紧接着补一句「大小都要改成20」⇒ 按钮的 `h-8 w-8`(32) 与图标的
+              `h-3.5 w-3.5`(14) **两个都改成 `h-5 w-5`**）。
+              于是点击区 = 图标本身 20×20，没有额外内边距 —— 这是用户点名的尺寸，
+              别「顺手」把按钮放大回 32。
+            · 白色**只限经典深色**（问过：浅色保持 `#6B6B6B`，否则白 × 压白弹窗等于消失）。
+              所以这里**不写 `text-white`**，改成给按钮加挂点类 `workshop-adjust-close`，
+              由 `index.css` 的深色组单独把图标翻白 —— 判据全在 CSS，组件不读主题 state。
+            · ⚠️ 别指望上面那批 T3 重绑（`.text-[#6B6B6B]` → `--lobster-text-secondary`）够用：
+              那是灰档，不是纯白。 */}
         <button
           type="button"
           onClick={onClose}
           aria-label="关闭"
-          className="-mr-1 -mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[#6B6B6B] transition-colors hover:bg-surface-raised"
+          className="workshop-adjust-close -mr-1 -mt-1 flex h-5 w-5 shrink-0 items-center justify-center rounded-lg text-[#6B6B6B] transition-colors hover:bg-surface-raised"
         >
-          <XMarkIcon className="h-3.5 w-3.5" />
+          <XMarkIcon className="h-5 w-5" />
         </button>
       </div>
 
@@ -106,13 +122,19 @@ const AdjustProposalDialog: React.FC<AdjustProposalDialogProps> = ({
           上边距 24px = `mt-6`、内边距四边 16px = `p-4`、**固定高度 160px = `h-40`**
           （2026-10-23 用户分三次给：先给上边距，原 `mt-5`=20px；再给内边距，原 `px-5 py-4`
           左右是 20px；最后给固定高度）。
-          ⚠️ 固定高度是**写死的**，面板里是提案标题 + 描述 + 证据，**长提案会被裁**：
-          配 `overflow-hidden`（= Figma 帧的默认裁剪语义，也就是设计稿看到的那样子）。
-          内容区实高 160-32 = 128px，标题 24px + 描述/证据各 13px/22px 行高，
-          常规两三条正好落在里面；真被裁了再改 `overflow-y-auto` 或去掉这条。
+          ⚠️ 固定高度是**写死的**，面板里是提案标题 + 描述 + 证据。
+          · 原来配的是 `overflow-hidden`（= Figma 帧的默认裁剪语义，也就是设计稿看到的那样子），
+            **2026-10-28 用户改成可滚动**：真机上证据/描述一长就被裁掉尾巴，
+            他原话「这块右侧是不是应该加滚动条，底下内容被截断了看到了么」。
+          · ⇒ `overflow-hidden` → **`overflow-x-hidden overflow-y-auto`**（内容超出时右侧出滚动条）。
+            `overflow-x` 必须显式写 `hidden`：只写 `overflow-y-auto` 时另一轴按规范会算成 `auto`，
+            证据里出现长 URL 就会多出一条横向滚动条。
+          · 圆角裁剪不受影响（`overflow` 非 visible 仍会裁），`rounded-xl` 照旧生效。
+          · `h-40`(160px) 与 `min-h-28`(112px) **都没动**：滚动解决的是「装不下」，不是「太小」。
+            内容区实高 160-32 = 128px，标题 24px + 描述/证据各 13px/22px 行高。
           ⚠️ `min-h-28`(112px) 是**响应式下限**（2026-10-23 用户要求）：窗口变矮时
           这块和下面的输入框一起让位，正常窗口下够不着、渲染与设计稿一致。 */}
-      <div className="mt-6 h-40 min-h-28 overflow-hidden rounded-xl bg-surface-raised p-4">
+      <div className="mt-6 h-40 min-h-28 overflow-x-hidden overflow-y-auto rounded-xl bg-surface-raised p-4">
         {/* 面板里的提案标题（设计稿 2026-10-23 用户给）：`18px / normal(500) / 行高 24px /
             字距 0em`，颜色 = **文字/T1**。原来是 `17px font-semibold leading-[26px] text-foreground`
             （17px / 600 / 26px）。
