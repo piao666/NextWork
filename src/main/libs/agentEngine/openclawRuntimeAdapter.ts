@@ -8,6 +8,7 @@ import * as path from 'path';
 import {
   classifyErrorKey,
   CoworkErrorI18nKey,
+  isDeterministicLinkFailureCode,
   isGenericLlmRequestFailedText,
   looksLikeLocalizedErrorCopy,
 } from '../../../common/coworkErrorClassify';
@@ -2923,6 +2924,30 @@ function classifyOpenClawSafeRuntimeErrorMetadata(
   if (rawErrorClassifiedKey === CoworkErrorI18nKey.ModelOverloaded) {
     return rawErrorClassifiedKey;
   }
+
+  // ⚠️ 「确定性链路码」优先于**结构化 timeout**（2026-10-28 断网短路验证现场）。
+  //
+  // 病灶：整机断网 / DNS 不可用时 proxy 报上来的原文是
+  // `HTTP 503: Token proxy upstream error: ERR_NAME_NOT_RESOLVED`，而引擎在同一份
+  // 载荷里把它标成 `errorKind/stopReason:"timeout"`（对它来说「请求没在超时窗口内
+  // 拿到响应」就是 timeout）。于是下面那段「超时优先」先命中，用户看到的文案是
+  // 「模型响应超时，请稍后重试，**或更换模型**」—— 一个**假出路**：proxy 的
+  // upstreamUrl 全来自同一个 `apiUrl` 域名（见 openclawTokenProxy 的 isNewAPI
+  // 分支），解析不出去时换任何模型解析的都是同一个域名。
+  //
+  // 判据是 `isDeterministicLinkFailureCode`（DNS 解析失败 / 网卡级断链 / 路由不可
+  // 达，见 coworkErrorClassify 那张表的注释）—— 它是**事实**，timeout 只是引擎
+  // 对「这次没拿到响应」的**描述**，事实优先。
+  //
+  // 位置刻意在 `isTimeoutFailure` **之前**、在 ModelOverloaded 那条**之后**：
+  // 招行那族「200 SSE 里裹一个 503 容量失败」是上游**明确回话**了，比链路码更具体，
+  // 让它先说话。只读 3 个原文类字段（复用 COOLDOWN_COPY_METADATA_FIELDS 那三个），
+  // 不认 `providerRuntimeFailureKind` —— 后者若真点名 dns/proxy，下面那张 failureKind
+  // 表本来就会给 NetworkError，不必在这里抢。
+  const deterministicLinkFailure = COOLDOWN_COPY_METADATA_FIELDS
+    .map(field => metadata[field])
+    .find(candidate => isDeterministicLinkFailureCode(candidate));
+  if (deterministicLinkFailure) return CoworkErrorI18nKey.NetworkError;
 
   // ⚠️ 「超时」优先于 providerRuntimeFailureKind 的**载体描述**（2026-10-22 上游 504 现场）。
   //
@@ -17297,14 +17322,15 @@ this.logAssistantModelLabel(
     //      进了 plan 就随时可能被扣 step。
     //
     // 判据**不认**引擎的 `stopReason:"timeout"`：本现场那一轮引擎给的就是
-    // errorKind/stopReason = timeout（metadata 里 timeout 优先级最高，见
-    // classifyOpenClawSafeRuntimeErrorMetadata），照它判会把一次 DNS 失败说成
-    // 模型超时，落「模型响应超时」文案并照旧重试满 6 步。所以这里只读原文 +
-    // 结构化的 dns/proxy，判据与理由全在 isOfflineNetworkFailure 的注释里
-    //（含「网卡在、DNS 挂了」这一半为什么接不住、由谁兜）。
+    // errorKind/stopReason = timeout（对引擎来说「没在窗口内拿到响应」就是 timeout），
+    // 照它判会把一次 DNS 失败说成模型超时，落「模型响应超时」文案并照旧重试满 6 步。
+    // 所以这里只读原文的**确定性链路码** + 结构化的 dns/proxy，判据与理由全在
+    // isOfflineNetworkFailure 的注释里。
     //
-    // ⚠️ `net.isOnline()` 只在**报 false** 时有信息量，报 true 什么都不说明。
-    // 别把这里改成「在线就走重试」的门槛 —— 那只会在有网现场多一道无意义的判断。
+    // ⚠️ 判据是「链路码自证」，**不看 `isOnline()`**（2026-10-28 第二版）：真机短路
+    // 验证证明「只挂 DNS」时 `isOnline()` 恒为 true，第一版的两步与闸门一次都没生效
+    //（日志 `reason=total-budget` 而非 `reason=offline`）。`isOnline()===false` 只是
+    // 一条**加强路径**（放宽到整张网络表），别把它改回成前置门槛。
     if (
       isOfflineNetworkFailure(
         {
@@ -17316,7 +17342,7 @@ this.logAssistantModelLabel(
     ) {
       return notRetrying(
         'offline',
-        'the machine reports no network link and this failure is a network one; '
+        'this failure is a deterministic link failure (DNS / no link / unreachable route); '
         + 'retrying or switching models would burn the session budget on a dead route',
       );
     }

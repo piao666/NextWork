@@ -8845,9 +8845,10 @@ test('chat final error switches the candidate once the same-model attempts are s
 // 断网闸门（2026-10-28，诊断包 b2b0956d 断网测试现场）。
 //
 // 现场链：整机断网 → `ERR_NAME_NOT_RESOLVED` → 同模型 1s/2s/4s 重试 3 次 → 换模型
-// 又 2 次 → 6 步预算 7 秒烧光。下面两条锁住接线：断网时**一步都不烧**（runTurn 一次
-// 不被调用、直接落诚实终态），有网时同一原文照旧重试（闸门只认 isOnline=false，
-// 不许变成「凡是网络类错误都不重试」的新门槛）。
+// 又 2 次 → 6 步预算 7 秒烧光。下面两条锁住接线：**确定性链路码**（DNS 解析失败 /
+// 网卡级断链 / 路由不可达）时一步都不烧（runTurn 一次不被调用、直接落诚实终态），
+// 而「连上了、然后出问题」那类（ECONNREFUSED / socket hang up）照旧重试 —— 闸门
+// 只认那一小撮能自证的码，不许变成「凡是网络类错误都不重试」的新门槛。
 test('offline failures surface immediately instead of burning the session budget', async () => {
   vi.useFakeTimers();
   const originalEnv = process.env;
@@ -8882,19 +8883,22 @@ test('offline failures surface immediately instead of burning the session budget
   }
 });
 
-test('the same network failure still retries while the machine is online', async () => {
+test('a deterministic link failure is caught even while the machine reports online', async () => {
   vi.useFakeTimers();
   const originalEnv = process.env;
   process.env = { ...originalEnv, COWORK_TURN_RETRY_BACKOFF_MS: '1' };
   try {
     const h = createTurnRecoveryHarness('run-error-online-dns');
-    // 默认 mock 就是 true（见文件顶部的 electron mock），这里显式写出来表明是被测条件。
+    // 2026-10-28 真机短路验证：只挂 DNS 时 net.isOnline() **恒为 true**（改的是解析
+    // 不是网卡）。第一版闸门要求它报 false，于是现场一次都没生效 —— 6 步预算照旧
+    // 烧光。第二版改成链路码自证，这一条就是那天打穿闸门的现场形态。
     vi.spyOn(net, 'isOnline').mockReturnValue(true);
 
     h.adapter.handleChatEvent({
       state: 'error',
       runId: h.turn.runId,
       sessionKey: h.sessionKey,
+      stopReason: 'timeout',
       errorMessage: 'HTTP 503: Token proxy upstream error: ERR_NAME_NOT_RESOLVED',
       message: { role: 'assistant', content: '' },
     }, 1);
@@ -8902,8 +8906,39 @@ test('the same network failure still retries while the machine is online', async
     await Promise.resolve();
     await vi.advanceTimersByTimeAsync(1_200);
 
-    // 「网卡在、DNS 挂了」这一半闸门接不住（isOnline 返回 true 信息量为零），
-    // 仍旧走原自愈链 —— 那一半靠文案说人话，不靠这里拦。
+    expect(h.runTurnSpy).not.toHaveBeenCalled();
+    expect(h.inner.turnRecoveryStepCounters.get(h.session.id) ?? 0).toBe(0);
+    expect(h.errorSpy).toHaveBeenCalled();
+    expect(h.session.status).toBe('error');
+  } finally {
+    vi.restoreAllMocks();
+    process.env = originalEnv;
+    vi.useRealTimers();
+  }
+});
+
+// 反向护栏：闸门**不能**扩大到「连上了、然后出问题」那一类。ECONNREFUSED /
+// socket hang up 既可能是本机网络，也可能是上游那台机器自己挂了 / 正在重启，
+// 后者重试有效（1009 那次 `503 无可用渠道` 就是这么自愈的）。
+test('a non-deterministic connection error still retries while the machine is online', async () => {
+  vi.useFakeTimers();
+  const originalEnv = process.env;
+  process.env = { ...originalEnv, COWORK_TURN_RETRY_BACKOFF_MS: '1' };
+  try {
+    const h = createTurnRecoveryHarness('run-error-online-refused');
+    vi.spyOn(net, 'isOnline').mockReturnValue(true);
+
+    h.adapter.handleChatEvent({
+      state: 'error',
+      runId: h.turn.runId,
+      sessionKey: h.sessionKey,
+      errorMessage: 'HTTP 502: Token proxy upstream error: ECONNREFUSED',
+      message: { role: 'assistant', content: '' },
+    }, 1);
+    await Promise.resolve();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(1_200);
+
     expect(h.runTurnSpy).toHaveBeenCalledOnce();
     expect(h.errorSpy).not.toHaveBeenCalled();
   } finally {

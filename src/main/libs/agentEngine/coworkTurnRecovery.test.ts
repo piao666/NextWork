@@ -408,10 +408,12 @@ describe('buildTurnRecoveryPrompt 恢复提示', () => {
 /**
  * 断网闸门（2026-10-28 诊断包 b2b0956d 断网测试现场）。
  *
- * 锁两件事：① 只有「本机明确离线 + 网络类失败」两条同时成立才拦 —— 单看任何一条
- * 都会误伤（有网时白拦一次能自愈的失败，或断网时继续烧预算）；② 引擎把 DNS 失败
- * 说成 timeout（本现场就是 `errorKind/stopReason:"timeout"`）不影响判据 —— 它只
- * 读原文与结构化的 dns/proxy 两位。
+ * 锁三件事：① **确定性链路码自证** —— 不必等 `isOnline()===false`（2026-10-28 真机
+ * 短路验证证明「只挂 DNS」时它恒为 true，第一版闸门一次都没生效）；② 本机明确离线时
+ * 放宽到整张网络表；③ 引擎把 DNS 失败说成 timeout（本现场就是
+ * `errorKind/stopReason:"timeout"`）不影响判据 —— 它只读原文与结构化的 dns/proxy 两位。
+ *
+ * ⚠️ 用例 ② 曾经是「在线就一律放行」，那条口径已被真机推翻，别再改回去。
  */
 describe('isOfflineNetworkFailure 断网闸门', () => {
   const offlineError = 'HTTP 503: Token proxy upstream error: ERR_NAME_NOT_RESOLVED';
@@ -424,10 +426,26 @@ describe('isOfflineNetworkFailure 断网闸门', () => {
     )).toBe(true);
   });
 
-  test('同样原文但本机在线 → 不拦（isOnline()=true 信息量为零，一律放行）', () => {
-    // 这一条是刻意的保守：DNS 挂了 / 上游域名真挂了时 isOnline() 照样 true，
-    // 那种形态接不住，交给原自愈链与文案去处理，别在这里提前判死。
-    expect(isOfflineNetworkFailure({ errorMessage: offlineError }, true)).toBe(false);
+  test('同样原文但本机在线 → 仍然拦（链路码自证，不看 isOnline）', () => {
+    // 2026-10-28 真机短路验证：只挂 DNS 时 net.isOnline() 恒为 true，第一版
+    // 「require isOnline=false」的闸门一次都没生效，6 步预算照旧烧光
+    //（日志 reason=total-budget 而非 offline）。DNS 解析不出去时换任何模型解析的
+    // 都是同一个 apiUrl 域名，重试必同败。
+    expect(isOfflineNetworkFailure({ errorMessage: offlineError }, true)).toBe(true);
+    expect(isOfflineNetworkFailure({ errorMessage: 'getaddrinfo ENOTFOUND api.x.com' }, true)).toBe(true);
+    expect(isOfflineNetworkFailure({ errorMessage: 'EAI_AGAIN' }, true)).toBe(true);
+    expect(isOfflineNetworkFailure({ errorMessage: 'connect ENETUNREACH 1.2.3.4:443' }, true)).toBe(true);
+  });
+
+  // 「连上了、然后出问题」这一类**不能**自证：ECONNREFUSED / ECONNRESET / ETIMEDOUT
+  // 既可能是本机网络，也可能是上游那台机器自己挂了 / 正在重启 —— 后者重试是有效的
+  //（本仓 1009 那次 `503 无可用渠道` 就是这么自愈的）。
+  test('可疑但不定性的连接错误 + 本机在线 → 不拦，照旧走自愈链', () => {
+    expect(isOfflineNetworkFailure({ errorMessage: 'connect ECONNREFUSED 127.0.0.1:443' }, true)).toBe(false);
+    expect(isOfflineNetworkFailure({ errorMessage: 'socket hang up' }, true)).toBe(false);
+    expect(isOfflineNetworkFailure({ errorMessage: 'undici UND_ERR_CONNECT_TIMEOUT' }, true)).toBe(false);
+    // 本机明确离线时，这几种同样算「这条路不通」—— 那时连本机 proxy 都够不着。
+    expect(isOfflineNetworkFailure({ errorMessage: 'connect ECONNREFUSED 127.0.0.1:443' }, false)).toBe(true);
   });
 
   test('本机离线但错误不是网络类 → 不拦（断网与这条失败无关）', () => {

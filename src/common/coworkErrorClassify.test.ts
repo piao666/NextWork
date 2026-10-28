@@ -3,7 +3,7 @@ import path from 'node:path';
 
 import { expect,test } from 'vitest';
 
-import { classifyErrorKey, COWORK_ERROR_UI_LABEL_KEYS, CoworkErrorI18nKey, isLobsterAIQuotaExhaustedError, isProviderRateLimitText } from './coworkErrorClassify';
+import { classifyErrorKey, COWORK_ERROR_UI_LABEL_KEYS, CoworkErrorI18nKey, isDeterministicLinkFailureCode, isLobsterAIQuotaExhaustedError, isProviderRateLimitText } from './coworkErrorClassify';
 
 const classifyError = (error: string) => classifyErrorKey(error) ?? error;
 
@@ -669,8 +669,44 @@ test('network: 整机断网时 Chromium 先报的是 DNS 解析失败', () => {
   expect(classifyError('net::ERR_NAME_NOT_RESOLVED')).toBe('coworkErrorNetworkError');
 });
 
-// ==================== Server errors ====================
+/**
+ * 确定性链路码（2026-10-28 加，供断网闸门与错误文案优先级使用）。
+ *
+ * 与上面那张 `UNAVAILABLE_NETWORK_CODE_PATTERN` 是**两个集合、用途不同**：那张宽表
+ * 决定「这条失败该说成什么」，本函数决定「这条路是不是确定不通」（据此不再重试 /
+ * 不再换模型）。所以 `ECONNREFUSED` 这类「可能是上游自己挂了」的码必须留在外面。
+ */
+test('isDeterministicLinkFailureCode: 只认 DNS / 无链路 / 路由不可达这一小撮', () => {
+  for (const text of [
+    'HTTP 503: Token proxy upstream error: ERR_NAME_NOT_RESOLVED',
+    'net::ERR_NAME_NOT_RESOLVED',
+    'getaddrinfo ENOTFOUND model-api-test.maas.com.cn',
+    'EAI_AGAIN',
+    'net::ERR_INTERNET_DISCONNECTED',
+    'net::ERR_NETWORK_CHANGED',
+    'connect ENETUNREACH 1.2.3.4:443',
+    'connect EHOSTUNREACH 1.2.3.4:443',
+    'net::ERR_ADDRESS_UNREACHABLE',
+  ]) {
+    expect(isDeterministicLinkFailureCode(text)).toBe(true);
+  }
+  // 「连上了、然后出问题」—— 上游那台机器自己挂了 / 正在重启也会是这个形态，
+  // 重试有效（1009 那次 `503 无可用渠道` 就是这么自愈的），不能拿来判死。
+  for (const text of [
+    'connect ECONNREFUSED 127.0.0.1:443',
+    'ECONNRESET',
+    'request timed out (ETIMEDOUT)',
+    'undici UND_ERR_CONNECT_TIMEOUT',
+    'HTTP 502 Bad Gateway',
+    '',
+  ]) {
+    expect(isDeterministicLinkFailureCode(text)).toBe(false);
+  }
+  expect(isDeterministicLinkFailureCode(null)).toBe(false);
+  expect(isDeterministicLinkFailureCode(undefined)).toBe(false);
+});
 
+// ==================== Server errors ====================
 test('server: internal server error', () => {
   expect(classifyError('Internal Server Error')).toBe('coworkErrorServerError');
 });

@@ -52,7 +52,7 @@
  * coworkAutoFailover.ts.
  */
 
-import { classifyErrorKey, CoworkErrorI18nKey, isProviderRateLimitText } from '../../../common/coworkErrorClassify';
+import { classifyErrorKey, CoworkErrorI18nKey, isDeterministicLinkFailureCode, isProviderRateLimitText } from '../../../common/coworkErrorClassify';
 import { isRetiredServerModelText, PROVIDER_LOBSTERAI_SERVER } from './coworkAutoFailover';
 
 /** Auto retry is on by default (兜底要的就是默认生效). Opt out for an
@@ -339,7 +339,7 @@ export function classifyTurnRetryFailure(
 }
 
 /**
- * 这一轮失败是不是「本机断网」—— 断网时**一步预算都不该烧**（2026-10-28）。
+ * 这一轮失败是不是「这条路根本不通」—— 不通时**一步预算都不该烧**（2026-10-28）。
  *
  * 现场（诊断包 b2b0956d，测试做断网测试）：整机断网后同一形态在三个会话里逐字
  * 重演同一条链 ——
@@ -352,38 +352,53 @@ export function classifyTurnRetryFailure(
  * 也就是**明知网断了，还是把整个会话的 6 步预算在 7 秒内烧光**。断网不是抖动：
  * 网卡回来之前，重试多少次、换多少个模型，走的是同一条不通的路。烧光预算之后
  * 还有一个更坏的后果 —— `totalStepsUsed` 是**会话级累计、成功不清零**的，用户
- * 把网接回来再发一条，自愈链一上来就是「预算用尽」，连一次都不再试（这是本次
- * 刻意不修的另一半，见 coworkTurnRecovery 的 D 项）。
+ * 把网接回来再发一条，自愈链一上来就是「预算用尽」，连一次都不再试。这一半
+ * （累计预算不清零）是另一件事，本次刻意没动。
  *
- * 判据为什么是「两步与」而不是单看 `isOnline()`：
- *   - `net.isOnline()` 报 false 是**强证据**（网卡 / 适配器层就没有链路），它报
- *     true 则**什么都不能说明** —— 「有网卡、但 DNS 解析不出去」在它看来是 online
- *     （这正是本现场：`ERR_NAME_NOT_RESOLVED`）。所以**不能反过来**用它判「在线
- *     就重试」，那会多一道无意义的门槛；
- *   - 光看错误文本也不够：`ERR_NAME_NOT_RESOLVED` 也可能是上游域名真的挂了（服务端
- *     侧配置事故），那种情况换模型未必无用，缓存/重试也有意义。加上「本机明确
- *     离线」这一位，两条判据同时成立才拦。
+ * ── 判据（2026-10-28 第二版：链路码自证，不再要求 `isOnline()===false`）──────
  *
- * **接不住的那一半**：「网卡在、DNS 挂了」`isOnline()` 返回 true，闸门不生效，仍旧
- * 走原自愈链（烧 6 步）。那一半靠 `coworkErrorClassify` 的码表把文案说成人话
- *（`ERR_NAME_NOT_RESOLVED` 已于同日在 `UNAVAILABLE_NETWORK_CODE_PATTERN` 补齐），
- * 至少不再把它说成「服务端出现错误」把对接方支去查后端。
+ * 第一版是「本机明确离线 ∧ 错误是网络类」的两步与，理由是 `net.isOnline()` 报 true
+ * 时信息量为零。但真机短路验证（18:45 那轮）把这条判据打穿了：**只挂 DNS 时
+ * `isOnline()` 恒为 true**，于是闸门一次都没生效（日志里是
+ * `reason=total-budget`，本该是 `reason=offline`），6 步照旧烧光。
  *
- * 结构化那两位（`dns` / `proxy`）一并认：那是引擎**在字段里点名**了网络原因，
- * 可信度不低于文本，且这两种形态的错误文本常被引擎替换成通用模板。
+ * 第二版把「**确定性链路码**」本身当成充分条件（码表见
+ * `coworkErrorClassify.isDeterministicLinkFailureCode`，只认 DNS 解析失败 / 网卡级
+ * 断链 / 路由不可达这一小撮，不含 `ECONNREFUSED` 这类「可能上游自己挂了」的码）：
+ *
+ *   - 这类失败**要么由本机决定**（DNS 配置、网卡状态），**要么由整条路由决定**，
+ *     跟「选哪个模型」「重发第几次」无关 —— proxy 的 upstreamUrl 全来自同一个
+ *     `apiUrl` 域名（见 openclawTokenProxy 的 isNewAPI 分支），解析不出去时换任何
+ *     模型解析的都是同一个域名，重试必同败；
+ *   - 短时间的 DNS 抖动当然有可能自愈，但那属于**用户重发一次**就能验证的事，
+ *     不该拿会话级预算替它试六次 —— 六次全撞同一堵墙的代价是「网接回来后这条
+ *     会话预算已空」，比一次诚实的「网络连接失败」重得多。
+ *
+ * `isOnline()===false` 仍保留，作为**加强路径**：本机明确没链路时，整张
+ * `NetworkError` 表（含 `ECONNREFUSED` / `ETIMEDOUT`）都算「这条路不通」——
+ * 那时连本机 proxy 都够不着，换模型同样无意义。反过来**不能**用它判「在线就
+ * 重试」，那会在有网现场多一道无意义的门槛（报 true 什么都不说明，见上）。
+ *
+ * 结构化那两位（`dns` / `proxy`）也自证：那是引擎**在字段里点名**了网络原因
+ *（`dns` = 解析 provider 端点失败、`proxy` = 代理/隧道配置拦住），可信度不低于
+ * 文本，且这两种形态的错误文本常被引擎替换成通用模板。
  */
 export function isOfflineNetworkFailure(
   input: Pick<TurnRetryEligibilityInput, 'errorMessage' | 'providerRuntimeFailureKind'>,
   isOnline: boolean,
 ): boolean {
-  // `isOnline()` 为 true 时信息量为零（见上），一律不拦 —— 保守：宁可多烧预算，
-  // 也不要在「其实有网」的现场把一轮能自愈的失败提前判死。
-  if (isOnline) return false;
   const kind = input.providerRuntimeFailureKind?.trim();
   if (kind === 'dns' || kind === 'proxy') return true;
   const message = input.errorMessage?.trim();
-  if (!message) return false;
-  return classifyErrorKey(message) === CoworkErrorI18nKey.NetworkError;
+  // ① 确定性链路码：自证，不看 `isOnline()`（见上，第一版就是被这一位打穿的）。
+  if (isDeterministicLinkFailureCode(message)) return true;
+  // ② 本机明确离线：放宽到整张网络表（此时连本机 proxy 都够不着，换模型同败）。
+  //    `isOnline()` 报 true 时**不下任何结论**，直接放行给原自愈链。
+  if (!isOnline) {
+    if (!message) return false;
+    return classifyErrorKey(message) === CoworkErrorI18nKey.NetworkError;
+  }
+  return false;
 }
 
 /** 放弃自动自愈的原因 —— 只用来写日志，让线上能区分「为什么没兜」。 */
@@ -393,12 +408,12 @@ export type TurnRetryGiveUpReason =
   | 'total-budget'
   | 'switch-not-allowed'
   /**
-   * 本机明确离线（见 isOfflineNetworkFailure）。**刻意不走 `resolveTurnRetryPlan`**：
-   * 那个函数只回答「按预算该怎么走」，而这一位是「路根本不通」，与预算无关 ——
-   * 判据里有 `net.isOnline()` 这个 electron 依赖，塞进纯模块会把它的可测性毁掉。
-   * 由此它只出现在调用方的 `notRetrying('offline', …)` 日志里，而**不**出现在
-   * `TurnRetryPlan` 的 give-up 分支上；加在这里是为了让「放弃自愈的原因」只有
-   * 一处出处，grep 得到全集。
+   * 这条路根本不通（见 isOfflineNetworkFailure）—— 断网 / DNS 挂了 / 路由不可达。
+   * **刻意不走 `resolveTurnRetryPlan`**：那个函数只回答「按预算该怎么走」，而这一位
+   * 是「路根本不通」，与预算无关 —— 判据要读 `net.isOnline()` 这个 electron 依赖，
+   * 塞进纯模块会把它的可测性毁掉。由此它只出现在调用方的
+   * `notRetrying('offline', …)` 日志里，而**不**出现在 `TurnRetryPlan` 的 give-up
+   * 分支上；加在这里是为了让「放弃自愈的原因」只有一处出处，grep 得到全集。
    */
   | 'offline';
 

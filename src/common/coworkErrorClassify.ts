@@ -611,6 +611,48 @@ const OAUTH_TOKEN_PATTERN = String.raw`(?:oauth|access|refresh|bearer|id)[_ -]?t
  */
 const UNAVAILABLE_NETWORK_CODE_PATTERN = String.raw`(?:ECONNREFUSED|ECONNRESET|ECONNABORTED|ENOTFOUND|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|EAI_AGAIN|ERR_INTERNET_DISCONNECTED|ERR_NAME_NOT_RESOLVED|ERR_NETWORK_CHANGED|UND_ERR_[A-Z_]+)`;
 
+/**
+ * 上面那张码表里**能自证「这条路本身不通」**的一小撮（2026-10-28 加）。
+ *
+ * 用途只有一个：断网闸门（`coworkTurnRecovery.isOfflineNetworkFailure`）与错误文案
+ * 优先级（`openclawRuntimeAdapter.classifyOpenClawSafeRuntimeErrorMetadata`）要挑出
+ * 「重试必同败」的失败。**它不参与 `classifyErrorKey` 的归类** —— 归类仍用上面那张
+ * 宽表（`ECONNREFUSED` 之类也该说「连接中断」，只是不该据此判死重试）。
+ *
+ * 为什么这七个能自证、而 `ECONNREFUSED / ECONNRESET / ETIMEDOUT / UND_ERR_*` 不能：
+ *
+ *   本组全是**解析 / 链路可达性**层面的失败 —— 名字都解析不出来（
+ *   `ERR_NAME_NOT_RESOLVED` / `ENOTFOUND` / `EAI_AGAIN`）、网卡级就没有链路
+ *   （`ERR_INTERNET_DISCONNECTED` / `ERR_NETWORK_CHANGED`）、或者路由到不了对端
+ *   （`ENETUNREACH` / `EHOSTUNREACH` / `ERR_ADDRESS_UNREACHABLE`）。这三类要么由
+ *   **本机**决定（DNS 配置 / 网卡状态），要么由**整条路由**决定，跟「选哪个模型」
+ *   「重发第几次」无关：proxy 的 upstreamUrl 全来自同一个 `apiUrl` 域名
+ *   （见 openclawTokenProxy 的 isNewAPI 分支），换模型解析的仍是同一个域名。
+ *
+ *   而 `ECONNREFUSED` / `ECONNRESET` / `ETIMEDOUT` / `UND_ERR_*` 说的是「连上了、
+ *   然后出问题」—— 对端进程没起来、连接被重置、握手超时，这三种既可能是本机网络，
+ *   也可能是**上游那台机器自己挂了 / 正在重启**。后者重试是有效的（本仓 1009 那次
+ *   `503 无可用渠道` 就是这么自愈的），所以它们只归类文案、不当判死依据。
+ *
+ * ⚠️ 与 proxy 的 `TRANSIENT_UPSTREAM_CONNECT_ERROR_CODES` **不是同一个集合、也不该
+ * 合并**：那张表回答「这个连接错误值不值得在 proxy 层立刻重发一次」（宽，含
+ * ECONNREFUSED），本表回答「这条路是不是确定不通」（窄）。改任一张前先看这里的理由。
+ */
+const DETERMINISTIC_LINK_FAILURE_CODE_PATTERN = String.raw`(?:ERR_NAME_NOT_RESOLVED|ENOTFOUND|EAI_AGAIN|ERR_INTERNET_DISCONNECTED|ERR_NETWORK_CHANGED|ENETUNREACH|EHOSTUNREACH|ERR_ADDRESS_UNREACHABLE)`;
+
+const DETERMINISTIC_LINK_FAILURE_CODE_RE = new RegExp(DETERMINISTIC_LINK_FAILURE_CODE_PATTERN, 'i');
+
+/**
+ * 这段文本里有没有「确定不通」的链路码（见上面那张表的注释）。
+ *
+ * 调用方用它做**判死依据**（不再重试 / 不再换模型），所以它只认本机或整条路由
+ * 决定的那几个码，任何「可能是上游自己挂了」的码都不在此列。
+ */
+export function isDeterministicLinkFailureCode(text: string | null | undefined): boolean {
+  if (!text) return false;
+  return DETERMINISTIC_LINK_FAILURE_CODE_RE.test(text);
+}
+
 const ERROR_RULES: Array<[RegExp, string]> = [
   // 定时任务「这一轮压根没跑」（引擎的本地模型代理 preflight 失败）。
   //
