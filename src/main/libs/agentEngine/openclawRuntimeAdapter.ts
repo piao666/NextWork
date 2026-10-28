@@ -8210,6 +8210,13 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
             ? this.options.getSkillRouterPort()
             : getOpenClawTokenProxyPort();
           if (enabledSkillIndex.length > 0 && proxyPort) {
+            // `model` 只是**第一条腿**：turnSkillRouter 内部会再按
+            // `resolveClassifyFallbackModels()`（ic-model / ic-model-bk）依次兜底，
+            // 与档位分类器共用同一对 NewAPI 映射键和同一个 env 开关。主腿被网关
+            // 拒绝（下线 / 403 / 返不出 JSON）时换腿重试，且腿之间共享本段那
+            // 2000ms 预算 —— 兜底不会让这一轮变慢（见 turnSkillRouter 的
+            // MIN_LEG_BUDGET_MS 注释）。2026-10-28 之前这里零兜底，主腿一挂
+            // 自动技能选择就全场静默失效。
             candidates = await (this.options.shortlistTurnSkills ?? shortlistTurnSkills)({
               prompt: effectivePrompt,
               index: routableSkillIndex,
