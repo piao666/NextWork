@@ -97,9 +97,11 @@ const normalizeMarketplaceSkillId = (id: string): string => (
   normalizePersistedSkillKey(id.trim().toLowerCase())
 );
 
-const hasSkillDownloadUrl = (skill: MarketplaceSkill): boolean => (
-  typeof skill.url === 'string' && skill.url.trim().length > 0
-);
+// 只判「非空字符串」会把服务端给内置技能下发的占位 url（"0" 等）放行：
+// 卡片据此渲染出「更新」，点下去主进程还会把 "0" 当 npm 包名去 npm pack 一个空壳包，
+// 最后报「来源中未找到 SKILL.md」（2026-10-28 content-planner 现场）。
+// 占位值统一走 isUsableSourceUrl 判空，和市场弹窗的「来源链接」用同一套判据。
+const hasSkillDownloadUrl = (skill: MarketplaceSkill): boolean => isUsableSourceUrl(skill.url);
 
 interface SkillsManagerProps {
   readOnly?: boolean;
@@ -684,7 +686,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
   };
 
   const handleInstallMarketplaceSkill = async (skill: MarketplaceSkill) => {
-    if (installingSkillId || !skill.url) return;
+    if (installingSkillId || !hasSkillDownloadUrl(skill)) return;
     const installedSkill = findInstalledMarketplaceSkill(skill);
     setInstallingSkillId(skill.id);
     try {
@@ -1037,23 +1039,20 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
                 <span>{formatSkillDate(skill.updatedAt)}</span>
                 </div>
                 {(() => {
+                  // 和市场卡片共用 getSkillInstallStatus，别再手写一份条件：
+                  // 之前这份漏了 isBuiltIn（内置技能靠应用升级，市场给的是占位 url，
+                  // 不该出现「更新」），也漏了 hasSkillDownloadUrl 之外的一致性，
+                  // 于是在 2026-10-28 给内置的 content-planner 渲染出了「更新」按钮。
                   const mp = findMarketplaceForInstalledSkill(skill);
-                  if (
-                    mp
-                    && mp.version
-                    && hasSkillDownloadUrl(mp)
-                    && compareVersions(mp.version, skill.version || '0.0.0') > 0
-                  ) {
-                    return (
-                      <SkillActionButton
-                        variant="upgrade"
-                        label={i18nService.t('skillUpgrade')}
-                        onClick={(e) => { e.stopPropagation(); handleUpgradeSkill(mp); }}
-                        disabled={upgradeState?.isActive === true}
-                      />
-                    );
-                  }
-                  return null;
+                  if (!mp || getSkillInstallStatus(mp) !== 'update_available') return null;
+                  return (
+                    <SkillActionButton
+                      variant="upgrade"
+                      label={i18nService.t('skillUpgrade')}
+                      onClick={(e) => { e.stopPropagation(); handleUpgradeSkill(mp); }}
+                      disabled={upgradeState?.isActive === true}
+                    />
+                  );
                 })()}
               </div>
             </div>

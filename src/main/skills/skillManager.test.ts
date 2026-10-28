@@ -45,6 +45,8 @@ const {
   resolveOpenClawModelVisibility,
   isSkillEligibleForDefaultMaterialization,
   isLegacyOpenClawBundledCopy,
+  isPlaceholderSource,
+  isNpmPackageSpec,
 } = __skillManagerTestUtils;
 
 afterEach(() => {
@@ -1044,4 +1046,73 @@ test('clawhub: invalid URL returns null', () => {
 
 test('clawhub: empty string returns null', () => {
   expect(parseClawhubUrl('')).toBeNull();
+});
+
+// ---------------------------------------------------------------------------
+// 占位来源（服务端对内置技能下发 url="0"）
+//
+// 2026-10-28 现场：市场里内置技能 content-planner 带 url="0"，渲染层只判非空就
+// 放行 → 卡片长出「更新」→ "0" 通过 isNpmPackageSpec 被当成 npm 包名 → npm pack
+// 拉下 registry 上真实存在的 0@0.0.0 空壳包 → 无 SKILL.md → 报「来源中未找到 SKILL.md」。
+// ---------------------------------------------------------------------------
+
+test('placeholder source: 服务端占位值全部识别为空', () => {
+  for (const value of ['0', '-', 'none', 'NONE', 'null', 'undefined', ' 0 ']) {
+    expect(isPlaceholderSource(value)).toBe(true);
+  }
+});
+
+test('placeholder source: 真实来源不被误判', () => {
+  for (const value of [
+    'https://example.com/skill.zip',
+    'owner/repo',
+    '@scope/pkg',
+    'npm-package',
+    '',
+    '10',
+  ]) {
+    expect(isPlaceholderSource(value)).toBe(false);
+  }
+});
+
+test('npm spec: 纯数字占位值不再被当成包名', () => {
+  expect(isNpmPackageSpec('0')).toBe(false);
+  expect(isNpmPackageSpec('1')).toBe(false);
+  expect(isNpmPackageSpec('0.0.1')).toBe(false);
+});
+
+test('npm spec: 合法包名仍然识别', () => {
+  expect(isNpmPackageSpec('lodash')).toBe(true);
+  expect(isNpmPackageSpec('lodash@4.17.21')).toBe(true);
+  expect(isNpmPackageSpec('@scope/pkg')).toBe(true);
+  expect(isNpmPackageSpec('@scope/pkg@1.0.0')).toBe(true);
+  expect(isNpmPackageSpec('owner/repo')).toBe(false);
+});
+
+test('upgradeSkill 拒绝占位 url，不触发任何下载', async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nextclaw-placeholder-upgrade-'));
+  electronMocks.appPath = path.join(tempRoot, 'app');
+  electronMocks.userData = path.join(tempRoot, 'user');
+  try {
+    const manager = new SkillManager(() => createStore() as never);
+    const result = await manager.upgradeSkill('content-planner', '0');
+    expect(result.success).toBe(false);
+    expect(result.error).toBe('No update package is available for this skill');
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('downloadSkill 拒绝占位 source，不触发任何下载', async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nextclaw-placeholder-download-'));
+  electronMocks.appPath = path.join(tempRoot, 'app');
+  electronMocks.userData = path.join(tempRoot, 'user');
+  try {
+    const manager = new SkillManager(() => createStore() as never);
+    const result = await manager.downloadSkill('0');
+    expect(result.success).toBe(false);
+    expect(result.error).toBe('No download source is available for this skill');
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
 });

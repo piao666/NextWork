@@ -6,6 +6,7 @@ import {
   containsChinese,
   containsLatinLetter,
   isClassNameLike,
+  isUsableSourceUrl,
   normalizeMarketplaceSkillLocalization,
   resolveInstalledSkillNameParts,
   resolveInstalledSkillNameSync,
@@ -618,5 +619,33 @@ describe('descriptions (server-translate only, offline whole-sentence fallback)'
     const junk = 'text-xs text-secondary line-clamp-2 mb-3';
     expect(resolveMarketplaceSkillDescriptionSync(junk)).toBe(junk);
     expect(resolveMarketplaceSkillDescriptionSync('Plain English Desc')).toBe('Plain English Desc');
+  });
+});
+describe('isUsableSourceUrl', () => {
+  // 2026-10-28：测试环境 marketplace 对内置技能下发 url="0"，只判非空会把占位值放行，
+  // 卡片长出「更新」，点下去主进程把 "0" 当 npm 包名去 npm pack 一个空壳包，
+  // 最后报「来源中未找到 SKILL.md」。判空必须与主进程 isPlaceholderSource 保持一致。
+  test('服务端占位值一律视为不可用', () => {
+    for (const value of ['0', ' 0 ', '-', 'none', 'NONE', 'null', 'undefined', '', '   ']) {
+      expect(isUsableSourceUrl(value)).toBe(false);
+    }
+  });
+
+  test('非字符串一律视为不可用', () => {
+    for (const value of [undefined, null, 0, false, {}, []]) {
+      expect(isUsableSourceUrl(value)).toBe(false);
+    }
+  });
+
+  test('真实来源照常放行', () => {
+    for (const value of [
+      'https://example.com/skill.zip',
+      'owner/repo',
+      '@scope/pkg',
+      'npm-package',
+      '10',
+    ]) {
+      expect(isUsableSourceUrl(value)).toBe(true);
+    }
   });
 });

@@ -1709,6 +1709,19 @@ const downloadGithubArchive = async (
 };
 
 /**
+ * 服务端对「没有真实下载地址」的技能会下发占位值——测试环境 marketplace 里
+ * 内置技能的 url 就是字符串 "0"（同一条的 source.url 也是 "0"）。这些值 truthy，
+ * 但没有任何东西可下。判空必须发生在「源类型分派」之前：`"0"` 能通过
+ * isNpmPackageSpec，会被当成 npm 包名去 registry 拉一个同名空壳包（npm 上真有
+ * 叫 "0" 的包，解开只有一个 package.json），最后报成「来源中未找到 SKILL.md」。
+ * 2026-10-28 content-planner 现场。渲染层同判据见 renderer/services/skill.ts
+ * 的 isUsableSourceUrl，两边保持一致。
+ */
+const PLACEHOLDER_SOURCE_VALUES = new Set(['0', '-', 'none', 'null', 'undefined']);
+const isPlaceholderSource = (source: string): boolean =>
+  PLACEHOLDER_SOURCE_VALUES.has(source.trim().toLowerCase());
+
+/**
  * Check if a source string looks like an npm package spec.
  * Supports: package-name, @scope/package, package@version, @scope/package@version
  */
@@ -1720,7 +1733,11 @@ const isNpmPackageSpec = (source: string): boolean => {
   // Scoped package: @scope/name or @scope/name@version
   if (/^@[\w-]+\/[\w.-]+(@[\w.^~>=<*-]+)?$/.test(source)) return true;
   // Unscoped package: name or name@version (must not contain '/' which would be owner/repo)
-  if (/^[\w.-]+(@[\w.^~>=<*-]+)?$/.test(source) && !source.includes('/')) return true;
+  if (/^[\w.-]+(@[\w.^~>=<*-]+)?$/.test(source) && !source.includes('/')) {
+    // 包名必须含字母。纯数字/标点的「名字」是服务端占位值（"0"、"1" 之类），
+    // 不是包名——放行只会去 npm 装一个没有 SKILL.md 的空壳包。
+    return /[a-zA-Z]/.test(source.split('@')[0]);
+  }
 
   return false;
 };
@@ -3024,6 +3041,12 @@ export class SkillManager {
       if (!trimmed) {
         return { success: false, error: 'Missing skill source' };
       }
+      // 同 upgradeSkill：服务端给内置技能下发的是占位 url="0"，不是可下载源。
+      // 本地导入走文件选择器给的绝对路径，不会是 "0" 这种裸值，直接拦掉即可。
+      if (isPlaceholderSource(trimmed)) {
+        console.warn('[SkillManager] downloadSkill: placeholder source "%s" rejected', trimmed);
+        return { success: false, error: 'No download source is available for this skill' };
+      }
 
       console.log(`[SkillManager] downloadSkill: source="${trimmed}"`);
       const root = this.ensureSkillsRoot();
@@ -3277,6 +3300,12 @@ export class SkillManager {
     );
     if (!trimmedDownloadUrl) {
       console.warn('[SkillUpgrade] aborted: no download url for "%s"', skillId);
+      return { success: false, error: 'No update package is available for this skill' };
+    }
+    // 占位地址（服务端对内置技能下发 url="0"）在渲染层已被 isUsableSourceUrl 拦掉，
+    // 这里再兜一层：老版本客户端 / 其它调用方仍可能把它送进来，放行只会白跑一次下载。
+    if (isPlaceholderSource(trimmedDownloadUrl)) {
+      console.warn('[SkillUpgrade] aborted: placeholder url "%s" for "%s"', trimmedDownloadUrl, skillId);
       return { success: false, error: 'No update package is available for this skill' };
     }
 
@@ -4616,6 +4645,8 @@ export const __skillManagerTestUtils = {
   isTruthy,
   extractDescription,
   parseClawhubUrl,
+  isPlaceholderSource,
+  isNpmPackageSpec,
   isWindowsDeletePermissionError,
   sanitizeZipEntryPermissions,
   getSkillScriptRuntimeCandidates,
