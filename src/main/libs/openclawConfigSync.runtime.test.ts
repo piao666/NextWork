@@ -3552,6 +3552,22 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(agentsMd).toContain('dingtalk_call');
   });
 
+  // 2026-10-28 live incident: a session restricted to configured agents
+  // (`requireAgentId: true`) rejected all three of a turn's first spawns because
+  // the model passed self-invented `taskName`s instead of an `agentId`. The
+  // delegation prompt never said the id was mandatory. Pin the clause so it
+  // cannot be quietly dropped while trimming this section against the 20k budget.
+  test('requires an explicit agentId in the sub-agent delegation policy', async () => {
+    const sync = await createSync();
+
+    expect(sync.sync('subagent-agentid').ok).toBe(true);
+    const agentsMd = fs.readFileSync(path.join(stateDir, 'workspace-main', 'AGENTS.md'), 'utf8');
+
+    expect(agentsMd).toContain('## Sub-Agent Delegation');
+    expect(agentsMd).toContain('Pass `agentId` on every `sessions_spawn` call');
+    expect(agentsMd).toContain('cannot stand in for an id');
+  });
+
   test('preserves customized AGENTS.md content above the managed marker byte-for-byte', async () => {
     const sync = await createSync();
     const workspaceDir = path.join(stateDir, 'workspace-main');

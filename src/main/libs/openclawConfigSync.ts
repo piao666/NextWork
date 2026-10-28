@@ -810,6 +810,12 @@ const MANAGED_SUBAGENT_DELEGATION_PROMPT = [
   '- Keep a step inline when it writes shared state, deletes, sends, deploys or mutates external resources, when it is the shared input other steps depend on, or when it is a quick lookup or single read that produces no deliverable of its own.',
   '- When several independent steps can be delegated at once, put every `sessions_spawn` call in the same tool batch so the children run concurrently, and keep one batch at or below 5 children.',
   '- Brief each child with objective, expected deliverable path, success criteria and the evidence you will check it against, and set `label` to the step name so its result maps back to the plan.',
+  // 2026-10-28 live incident: a turn restricted to configured agents (`requireAgentId: true`,
+  // set by buildSubagentConfig) rejected all three of its first spawns because the model had
+  // passed self-invented `taskName`s ("word-report", "ppt-outline") and no `agentId`. Each
+  // rejection surfaces in the UI as a red "sub-agent failed" entry, so one avoidable mistake
+  // costs a full visible failure even when the retry with real ids succeeds.
+  '- Pass `agentId` on every `sessions_spawn` call, using an id `agents_list` returns — check that list before the first spawn of a turn. A session that limits which agents may be used rejects a spawn that omits it, and `label` / `taskName` are display names that cannot stand in for an id.',
   '- While children run, do only non-overlapping work — never do a child\'s job.',
   '- Use hidden children (the default) for internal legwork; use `visible=true` only when the user should follow that child or it owns its own deliverable.',
   '- Collect every child\'s terminal result (`sessions_resume` / `sessions_read`) before summarizing the task. Do not spawn the same step twice; a child result that misses the step\'s success criteria is a failed step, not a success. Sub-agents are leaves and cannot spawn further children.',
