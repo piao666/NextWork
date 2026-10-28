@@ -407,6 +407,23 @@ contextBridge.exposeInMainWorld('electron', {
     openWorkbench: () => ipcRenderer.invoke(DshIpcChannel.OpenWorkbench),
     stop: () => ipcRenderer.invoke(DshIpcChannel.Stop),
   },
+  // ⚠️ 补回（2026-10-28，同 2792d8a0f 那次误删）。main 侧 handler 在
+  // main.ts 的 `ipcMain.handle('app:readDocument', …)`，renderer 调用点是登录页的
+  // DocumentModal（用户协议 / 隐私政策弹窗）。缺了它点「查看协议」只会落到
+  // `Cannot read properties of undefined` 分支，弹窗里显示「加载文档失败」。
+  readDocument: (documentName: string) => ipcRenderer.invoke('app:readDocument', documentName),
+  // ⚠️ 补回（2026-10-28，同上）。main 侧 handler 在 main.ts 的
+  // `ipcMain.handle('employee-protocol:getPendingOpen')`，renderer 用
+  // `electronApi?.employeeProtocol` 做了存在性判断（App.tsx 的 effect 首行就 return），
+  // 所以缺了它**整条「从外部协议唤起员工」的链路静默失效** —— 连 warn 都没有。
+  employeeProtocol: {
+    getPendingOpen: () => ipcRenderer.invoke('employee-protocol:getPendingOpen'),
+    onOpen: (callback: (request: { employeeId: number; employeeName: string }) => void) => {
+      const handler = (_event: any, request: { employeeId: number; employeeName: string }) => callback(request);
+      ipcRenderer.on('employee-protocol:open', handler);
+      return () => ipcRenderer.removeListener('employee-protocol:open', handler);
+    },
+  },
   openclaw: {
     engine: {
       getStatus: () => ipcRenderer.invoke(OpenClawEngineIpc.GetStatus),
@@ -567,6 +584,18 @@ contextBridge.exposeInMainWorld('electron', {
       const result = await ipcRenderer.invoke(AgentIpcChannel.Delete, id);
       return result?.success ? result.deleted : false;
     },
+    // ⚠️ 补回（2026-10-28）。`markAsUsed` 曾在 2792d8a0f（2026-09-16「钉钉服务端探活」，
+    // 一个 message 讲钉钉、diff 却删了 60 行 preload 桥的合并 commit）里被连带删掉，
+    // 而 main 侧 handler（ipcHandlers/agents/handlers.ts 的 AgentIpcChannel.MarkAsUsed）
+    // 与 renderer 调用点（services/agent.ts 的 markAgentAsUsed）一直都在 —— 断的只有这一层。
+    // 症状是客户机日志里那条 `Failed to mark agent as used: TypeError: _b.markAsUsed is
+    // not a function`（调用方用 `window.electron?.agents?.markAsUsed(...)` 兜了空值，所以
+    // 不崩，只 warn，数字员工的「最近使用」排序在重启后归零）。
+    // 同一个洞在 b4ebb660a 补回过一次 markReadAtEntry，但只补了那一个。
+    markAsUsed: async (id: string) => {
+      const result = await ipcRenderer.invoke(AgentIpcChannel.MarkAsUsed, id);
+      return result?.success ?? false;
+    },
     markReadAtEntry: async (id: string, entry: 'sidebar' | 'agentsView') => {
       const result = await ipcRenderer.invoke(AgentIpcChannel.MarkReadAtEntry, id, entry);
       return result?.success ?? false;
@@ -654,6 +683,13 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke('cowork:session:pin', options),
     renameSession: (options: { sessionId: string; title: string }) =>
       ipcRenderer.invoke('cowork:session:rename', options),
+    // ⚠️ 补回（2026-10-28，同 2792d8a0f 那次误删）。main 侧 handler 在 main.ts 的
+    // `ipcMain.handle(CoworkIpcChannel.UpdateSessionCwd, …)`，renderer 调用点是
+    // services/cowork.ts 的 updateSessionCwd（会话详情里改工作目录）。那边同样写了
+    // `if (!cowork?.updateSessionCwd) return false;` ⇒ 缺了它**改工作目录静默失败**、
+    // 界面无任何提示，只有 caller 拿到一个 false。
+    updateSessionCwd: (options: { sessionId: string; cwd: string }) =>
+      ipcRenderer.invoke(CoworkIpcChannel.UpdateSessionCwd, options),
     forkSession: (options: {
       sessionId: string;
       forkedFromMessageId?: string | null;
@@ -747,6 +783,12 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(CoworkIpcChannel.SubagentListByAgent, options),
     deleteSubagentSession: (options: { parentSessionId: string; runId: string }) =>
       ipcRenderer.invoke(CoworkIpcChannel.SubagentDelete, options),
+    // ⚠️ 补回（2026-10-28，同 2792d8a0f 那次误删）。main 侧 handler 在 main.ts 的
+    // `ipcMain.handle(CoworkIpcChannel.ArchiveWorkspaceArtifact, …)`，renderer 调用点
+    // 在 CoworkSessionDetail 的会话收尾归档。那边有 `if (…archiveWorkspaceArtifact)`
+    // 的存在性判断 ⇒ 缺了它**归档动作静默跳过**，产物不落到会话 cwd。
+    archiveWorkspaceArtifact: (options: { sessionId: string; sourcePath: string }) =>
+      ipcRenderer.invoke(CoworkIpcChannel.ArchiveWorkspaceArtifact, options),
 
     // Media task management
     cancelMediaTask: (taskId: string) =>
