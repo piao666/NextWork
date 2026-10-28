@@ -33,7 +33,7 @@ import SearchIcon from '../icons/SearchIcon';
 import TrashIcon from '../icons/TrashIcon';
 import UploadIcon from '../icons/UploadIcon';
 import { SkillActionButton } from './SkillActionButton';
-import { matchesInstalledMarketplaceSkill } from './skillIdentity';
+import { isConfidentMarketplaceMatch, matchesInstalledMarketplaceSkill } from './skillIdentity';
 import SkillSecurityReport from './SkillSecurityReport';
 
 type SkillTab = 'installed' | 'marketplace';
@@ -546,24 +546,37 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
     await handleAddSkillFromSource(trimmed, 'remote');
   };
 
+  /**
+   * 市场卡片 / 已装卡片共用的安装状态判定。
+   *
+   * **这里刻意从严：判断不了，就当「已安装」，绝不提示更新。**
+   * 2026-10-28 用户明确要求「如果某个字段判定不对，但版本号又有更新，那就不要提醒更新，
+   * 收紧这块的更新判定」。三个收紧点：
+   *
+   * 1. `installed.isBuiltIn` —— 内置技能靠应用升级，市场包不该覆盖它。
+   * 2. `!isConfidentMarketplaceMatch` —— 只靠中文展示名撞上的匹配不算数
+   *    （两个技能可以共用展示名，认错了会把别人的版本号套过来）。
+   * 3. `!installed.version` —— 本地没有版本号就无从比较。旧代码用 `'0.0.0'` 兜底，
+   *    等于「没有版本号 = 永远落后 = 永远显示更新」，而更新完版本号还是空，
+   *    于是点一次提示一次、点多少次都不消失。宁可这次不提示。
+   */
   const getSkillInstallStatus = (marketplaceSkill: MarketplaceSkill): 'not_installed' | 'installed' | 'update_available' => {
     const installed = findInstalledMarketplaceSkill(marketplaceSkill);
     if (!installed) return 'not_installed';
     if (installed.isBuiltIn) return 'installed';
     if (!marketplaceSkill.version) return 'installed';
-    const localVersion = installed.version || '0.0.0';
-    if (compareVersions(marketplaceSkill.version, localVersion) > 0) return 'update_available';
+    if (!isConfidentMarketplaceMatch(marketplaceSkill, installed)) return 'installed';
+    if (!installed.version) return 'installed';
+    if (compareVersions(marketplaceSkill.version, installed.version) > 0) return 'update_available';
     return 'installed';
   };
 
+  // 「全部更新」也必须和单张卡片同一套判定，否则会出现「卡片没按钮、批量更新却带上它」。
   const updatableSkills = useMemo(() => {
-    return marketplaceSkills.filter(ms => {
-      const installed = findInstalledMarketplaceSkill(ms);
-      if (!installed || installed.isBuiltIn || !ms.version || !hasSkillDownloadUrl(ms)) return false;
-      const localVersion = installed.version || '0.0.0';
-      return compareVersions(ms.version, localVersion) > 0;
-    });
-  }, [findInstalledMarketplaceSkill, marketplaceSkills]);
+    return marketplaceSkills.filter(ms => (
+      hasSkillDownloadUrl(ms) && getSkillInstallStatus(ms) === 'update_available'
+    ));
+  }, [getSkillInstallStatus, marketplaceSkills]);
 
   const getInstalledVersion = (marketplaceSkill: MarketplaceSkill): string | undefined => {
     return findInstalledMarketplaceSkill(marketplaceSkill)?.version;
@@ -584,7 +597,14 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
       currentSkillVersion: skill.version,
     });
     try {
-      const result = await skillService.upgradeSkill(normalizeMarketplaceSkillId(skill.id), skill.url);
+      // 用**已装技能的 skillKey** 定位目标，而不是市场 id：落地 key 来自包内 SKILL.md 的
+      // name，和 市场 id 可能完全不同（openpods：youdaoopenpods vs openpods-personal-api），
+      // 拿市场 id 去找会直接报 "not installed"。市场 id 单独作为来源绑定传下去。
+      const result = await skillService.upgradeSkill(
+        installedSkill?.skillKey ?? normalizeMarketplaceSkillId(skill.id),
+        skill.url,
+        skill.id,
+      );
       if (!result.success) {
         showToast(describeSkillActionError(result.error, i18nService.t('skillUpgradeFailed')));
         setUpgradeState(null);
@@ -642,7 +662,13 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
       });
 
       try {
-        const result = await skillService.upgradeSkill(normalizeMarketplaceSkillId(skill.id), skill.url);
+        // 同 handleUpgradeSkill：定位用已装技能的 skillKey，市场 id 只作来源绑定传下去。
+        const installed = findInstalledMarketplaceSkill(skill);
+        const result = await skillService.upgradeSkill(
+          installed?.skillKey ?? normalizeMarketplaceSkillId(skill.id),
+          skill.url,
+          skill.id,
+        );
         if (!result.success) {
           console.warn('[SkillsManager] upgrade failed for', skill.id, result.error);
           failedUpdates.push({
@@ -690,7 +716,9 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
     const installedSkill = findInstalledMarketplaceSkill(skill);
     setInstallingSkillId(skill.id);
     try {
-      const result = await skillService.downloadSkill(skill.url);
+      // 第二个参数是市场条目 id：主进程据此把「市场 id → 落地 key」写进 skills_state。
+      // 缺了它，包内 name 与市场 id 不一致的技能装完仍会显示「安装」（openpods 现场）。
+      const result = await skillService.downloadSkill(skill.url, skill.id);
       if (!result.success) {
         if (isAlreadyInstalledMessage(result.error)) {
           showToast(i18nService.t('skillAlreadyInstalledHint'));

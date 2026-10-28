@@ -171,9 +171,12 @@ contextBridge.exposeInMainWorld('electron', {
     setEnabled: (options: { id: string; enabled: boolean }) =>
       ipcRenderer.invoke('skills:setEnabled', options),
     delete: (id: string) => ipcRenderer.invoke('skills:delete', id),
-    download: (source: string) => ipcRenderer.invoke('skills:download', source),
-    upgrade: (skillId: string, downloadUrl: string) =>
-      ipcRenderer.invoke('skills:upgrade', skillId, downloadUrl),
+    // marketplaceId：从技能市场安装时带上的市场条目 id，主进程会把它记进 skills_state
+    // 作为「市场 id → 落地技能 key」的绑定（见 skillManager 的 SkillMarketplaceOrigin）。
+    download: (source: string, marketplaceId?: string) =>
+      ipcRenderer.invoke('skills:download', source, marketplaceId),
+    upgrade: (skillId: string, downloadUrl: string, marketplaceId?: string) =>
+      ipcRenderer.invoke('skills:upgrade', skillId, downloadUrl, marketplaceId),
     confirmInstall: (pendingId: string, action: string) =>
       ipcRenderer.invoke('skills:confirmInstall', pendingId, action),
     getRoot: () => ipcRenderer.invoke('skills:getRoot'),

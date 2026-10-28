@@ -567,9 +567,82 @@ export type SkillRecord = {
   nameZh?: string;
   /** SKILL.md frontmatter 可选中文描述（skill-creator 生成时产出），前端中文环境直接用 */
   descriptionZh?: string;
+  /**
+   * 市场来源绑定：这条技能当初是从市场的哪一条装下来的（市场 `id`）。
+   *
+   * 为什么需要它：落地目录/key 由**包内 SKILL.md 的 frontmatter `name`** 决定，
+   * 而市场 `id` 是后端数据库里的另一套命名。两者正常是同一个值，但 2026-10-28
+   * 的 `openpods-personal-api` 是例外 —— 包内写的是 `name: YoudaoOpenPods`，
+   * 落地成 `youdaoopenpods`，于是前端拿市场 id 反查永远查不到，卡片上明明是已装的
+   * 技能却显示「安装」，点下去才弹「该技能已安装，无需重复安装」。
+   * 这一项把「市场 id → 落地 key」这条对应关系记下来，匹配时直接用，不再靠猜。
+   */
+  marketplaceId?: string;
+  /** 市场来源绑定：当初用的下载地址（含唯一时间戳前缀），身份匹配最可靠的一路。 */
+  sourceUrl?: string;
 };
 
-type SkillStateMap = Record<string, { enabled: boolean }>;
+/**
+ * 每个技能的持久化状态。
+ *
+ * 注意：`enabled` 之外的字段是**来源绑定**，写入时必须整体展开（`{ ...previous, enabled }`），
+ * 不能整条覆盖 —— 覆盖会静默清掉绑定，把已修好的「已安装」判定打回原形。
+ *
+ * `enabled` 之所以可选：写来源绑定时若这条本来没有状态记录，**不能顺手写一个
+ * `enabled: true`** —— 那会把 `skills.config.json` 里默认关闭的技能打开。
+ * 留空即表示「尚未记录，按默认值走」，与历史数据的语义一致。
+ */
+type SkillStateEntry = {
+  enabled?: boolean;
+  marketplaceId?: string;
+  sourceUrl?: string;
+};
+type SkillStateMap = Record<string, SkillStateEntry>;
+
+/**
+ * 「这条技能是从技能市场的哪一条装下来的」。
+ *
+ * 渲染层匹配「市场卡片 ↔ 已装技能」时，靠 `id/name/nameZh` 文本比对；落地 key 却由
+ * **包内 SKILL.md 的 frontmatter `name`** 决定。两者正常同名，但 2026-10-28 的
+ * `openpods-personal-api` 例外：包内 `name: YoudaoOpenPods` → 落地 `youdaoopenpods`
+ * → 文本比对零交集 → 卡片明明装着却显示「安装」，点下去才弹「该技能已安装」。
+ *
+ * 所以安装/升级时把市场 id 与下载地址一并落到技能状态里，匹配时直接命中，
+ * 不再依赖两套命名的巧合。**这是客户端侧的兜底，不需要后端改包。**
+ */
+export type SkillMarketplaceOrigin = {
+  /** 市场条目的 `id`（后端数据库命名，可能和落地 key 完全不同）。 */
+  marketplaceId?: string;
+  /** 当初用的下载地址；市场包的 URL 带唯一前缀，比名字可靠得多。 */
+  sourceUrl?: string;
+};
+
+/**
+ * 把「市场来源」绑到某个**已落地**的技能 key 上。
+ *
+ * 写入策略是合并而非覆盖：只补传进来的字段，`enabled` 与另一路来源原样保留。
+ * 这条合并语义是硬要求 —— 整条覆盖会静默清掉绑定与开关状态
+ * （`setSkillEnabled` 曾经就是整条覆盖，见该函数注释）。
+ */
+const mergeSkillOrigin = (
+  state: SkillStateMap,
+  skillKey: string,
+  origin: SkillMarketplaceOrigin,
+): boolean => {
+  const key = canonicalSkillKey(skillKey, skillKey);
+  const previous = state[key];
+  const marketplaceId = origin.marketplaceId?.trim() || undefined;
+  const sourceUrl = origin.sourceUrl?.trim() || undefined;
+  if ((!marketplaceId || marketplaceId === previous?.marketplaceId)
+    && (!sourceUrl || sourceUrl === previous?.sourceUrl)) {
+    return false;
+  }
+  const next: SkillStateEntry = { ...previous };
+  if (marketplaceId) next.marketplaceId = marketplaceId;
+  if (sourceUrl) next.sourceUrl = sourceUrl;
+  state[key] = next;
+  return true;
+};
 
 type EmailConnectivityCheckCode = 'imap_connection' | 'smtp_connection';
 type EmailConnectivityCheckLevel = 'pass' | 'fail';
@@ -2092,6 +2165,15 @@ export class SkillManager {
     timer: NodeJS.Timeout;
     isUpgrade?: boolean;
     existingSkillDir?: string;
+    /**
+     * 市场来源绑定（见 SkillMarketplaceOrigin）。
+     *
+     * 为什么挂在 pending 上：安全扫描判定有风险时会先缓存、等用户点确认，
+     * 真正的落盘发生在 confirmPendingInstall 里。来源绑定必须跟着这条 pending 走，
+     * 否则「走安全确认的技能」永远写不进 marketplaceId —— 而带脚本的第三方技能
+     * 恰恰最常走这条路，漏了等于对最容易翻车的那批没兜底。
+     */
+    origin?: SkillMarketplaceOrigin;
   }>();
   private upgradingSkillIds = new Set<string>();
   private deletingSkillIds = new Set<string>();
@@ -2912,7 +2994,9 @@ export class SkillManager {
   setSkillEnabled(skillKey: string, enabled: boolean): SkillRecord[] {
     const canonicalKey = canonicalSkillKey(skillKey, skillKey);
     const state = this.loadSkillStateMap();
-    state[canonicalKey] = { enabled };
+    // 必须展开旧条目：整条覆盖 `{ enabled }` 会把 marketplaceId / sourceUrl 静默抹掉，
+    // 直接让「已安装」判定退回按名字猜（2026-10-28 的 openpods 就是这么翻车的）。
+    state[canonicalKey] = { ...state[canonicalKey], enabled };
     this.saveSkillStateMap(state);
     this.notifySkillsChanged();
     return this.listSkills();
@@ -3028,7 +3112,19 @@ export class SkillManager {
     }
   }
 
-  async downloadSkill(source: string): Promise<{
+  /**
+   * 安装一个技能来源（本地目录/zip、远程 zip、npm 包、git、clawhub）。
+   *
+   * `marketplaceId` 只有**从技能市场安装**时才传（市场条目的 `id`）。下载地址本来就由
+   * `source` 给出，所以这里只需要补这一项，主进程自己拼成 SkillMarketplaceOrigin。
+   * 它会被持久化到 `skills_state` 并随 `listSkills()` 带回渲染层，用来解决
+   * 「包内 SKILL.md 的 name 与市场 id 完全不同」时前端匹配不到已装技能的问题
+   * （2026-10-28 openpods）。本地导入/手工安装不传，保持「无市场来源」语义。
+   */
+  async downloadSkill(
+    source: string,
+    marketplaceId?: string,
+  ): Promise<{
     success: boolean;
     skills?: SkillRecord[];
     error?: string;
@@ -3047,6 +3143,11 @@ export class SkillManager {
         console.warn('[SkillManager] downloadSkill: placeholder source "%s" rejected', trimmed);
         return { success: false, error: 'No download source is available for this skill' };
       }
+      // 市场来源绑定：只有调用方明确说是「从市场来的」（传了 marketplaceId）才记。
+      // 下载地址同时记一份 —— 市场包的 url 带唯一时间戳前缀，反查最可靠。
+      const origin: SkillMarketplaceOrigin | undefined = marketplaceId?.trim()
+        ? { marketplaceId: marketplaceId.trim(), sourceUrl: trimmed }
+        : undefined;
 
       console.log(`[SkillManager] downloadSkill: source="${trimmed}"`);
       const root = this.ensureSkillsRoot();
@@ -3180,6 +3281,13 @@ export class SkillManager {
         cleanupPathSafely(cleanupPath);
         cleanupPath = null;
         console.log('[skills] install skipped: every downloaded skill is already installed (source=%s, dirs=%j)', localSource, skillDirs);
+        // 历史自愈：包里的技能本地已经有了 —— 这正是 openpods 现场（装过了，但当时
+        // 没有来源绑定，前端拿市场 id 反查不到，卡片一直显示「安装」）。既然刚下载的
+        // 包身份与已装技能一致（上面就是用同一个判据判的 already installed），
+        // 顺手把绑定补上，下一次列表刷新卡片就翻成「已安装」，且以后都能对上。
+        if (origin && this.bindOriginToInstalled(origin, skillDirs)) {
+          this.notifySkillsChanged();
+        }
         return { success: false, error: 'All downloaded skills are already installed' };
       }
 
@@ -3223,6 +3331,7 @@ export class SkillManager {
           root,
           skillDirs,
           timer,
+          origin,
         });
 
         return {
@@ -3238,6 +3347,9 @@ export class SkillManager {
         this.listSkills().map(skill => normalizeSkillIdentity(skill.skillKey, skill.id)),
       );
       let installedCount = 0;
+      // 来源绑定单独攒一份、落盘一次：装多个技能目录时不该每条都写一次 sqlite。
+      const originState = origin ? this.loadSkillStateMap() : null;
+      let originDirty = false;
       for (const skillDir of skillDirs) {
         const { id: sourceId, skillKey } = readSkillDirIdentity(skillDir);
         const canonicalKey = canonicalSkillKey(skillKey, sourceId);
@@ -3255,6 +3367,9 @@ export class SkillManager {
           readSkillDirVersionForLog(targetDir),
           targetDir);
         installedCount += 1;
+        if (originState && mergeSkillOrigin(originState, canonicalKey, origin!)) {
+          originDirty = true;
+        }
         try {
           this.ensureSkillChineseFields(targetDir);
         } catch (error) {
@@ -3275,6 +3390,12 @@ export class SkillManager {
       cleanupPathSafely(cleanupPath);
       cleanupPath = null;
 
+      // 来源绑定落盘：与技能目录落盘分开，放在「确实装了至少一条」之后。
+      // 提前写没有意义 —— 全部已装时我们什么都没落地，不该凭空写一条绑定。
+      if (originState && originDirty) {
+        this.saveSkillStateMap(originState);
+      }
+
       this.startWatching();
       this.notifySkillsChanged();
       return { success: true, skills: this.listSkills() };
@@ -3284,7 +3405,18 @@ export class SkillManager {
     }
   }
 
-  async upgradeSkill(skillId: string, downloadUrl: string): Promise<{
+  /**
+   * 用市场包升级一个已装技能。
+   *
+   * `marketplaceId` 与 downloadSkill 同理：市场侧会带上条目 `id`，升级成功后连同
+   * 下载地址一并写进 `skills_state`，让「已装 ↔ 市场条目」这条绑定在升级后依然成立 ——
+   * 老 home 迁移来的技能第一次升级就是它被补上绑定的时机（历史数据的自愈入口之一）。
+   */
+  async upgradeSkill(
+    skillId: string,
+    downloadUrl: string,
+    marketplaceId?: string,
+  ): Promise<{
     success: boolean;
     skills?: SkillRecord[];
     error?: string;
@@ -3339,19 +3471,28 @@ export class SkillManager {
 
     this.upgradingSkillIds.add(skillId);
     try {
-      return await this.performUpgradeDownload(skillId, trimmedDownloadUrl, existingSkillDir);
+      const origin: SkillMarketplaceOrigin | undefined = marketplaceId?.trim()
+        ? { marketplaceId: marketplaceId.trim(), sourceUrl: trimmedDownloadUrl }
+        : undefined;
+      return await this.performUpgradeDownload(skillId, trimmedDownloadUrl, existingSkillDir, origin);
     } finally {
       this.upgradingSkillIds.delete(skillId);
     }
   }
 
-  private async performUpgradeDownload(skillId: string, downloadUrl: string, existingSkillDir: string): Promise<{
+  private async performUpgradeDownload(
+    skillId: string,
+    downloadUrl: string,
+    existingSkillDir: string,
+    origin?: SkillMarketplaceOrigin,
+  ): Promise<{
     success: boolean;
     skills?: SkillRecord[];
     error?: string;
     auditReport?: SkillSecurityReport;
     pendingInstallId?: string;
-  }> {    let cleanupPath: string | null = null;
+  }> {
+    let cleanupPath: string | null = null;
     const phaseStartedAt = Date.now();
     try {
       console.log(`[SkillManager] starting upgrade for skill "${skillId}"`);
@@ -3479,6 +3620,7 @@ export class SkillManager {
           timer,
           isUpgrade: true,
           existingSkillDir,
+          origin,
         });
 
         // Ownership of cleanupPath transferred to pendingInstalls
@@ -3497,6 +3639,20 @@ export class SkillManager {
 
       cleanupPathSafely(cleanupPath);
       cleanupPath = null;
+
+      // 来源绑定要在 `listSkills()` 之前落盘 —— 下面这次读取就是给渲染层的返回值，
+      // 晚一步写这轮返回的技能列表里 marketplaceId 还是空的，界面会继续显示「安装」。
+      // key 必须和 `parseSkillDir` 算出来的完全一致：`canonicalSkillKey(包内 name, 目录名)`。
+      // 不能直接用目录名，也不能用包内 name —— 前者对 ASCII name 的技能不成立
+      // （那样算出来的是 name，不是目录名），后者对中文 name + ASCII 目录名不成立。
+      if (origin) {
+        const state = this.loadSkillStateMap();
+        const landedIdentity = readSkillDirIdentity(existingSkillDir);
+        const landedKey = canonicalSkillKey(landedIdentity.skillKey, landedIdentity.id);
+        if (mergeSkillOrigin(state, landedKey, origin)) {
+          this.saveSkillStateMap(state);
+        }
+      }
 
       const refreshed = this.listSkills();
       console.log(
@@ -3710,7 +3866,10 @@ export class SkillManager {
       try {
         for (const skillDir of pending.skillDirs) {
           this.performSkillUpgrade(skillDir, pending.existingSkillDir);
-          installedIds.push(path.basename(pending.existingSkillDir));
+          // 用与 parseSkillDir 完全相同的口径算落地 key，而不是直接拿目录名 ——
+          // 下面写来源绑定时按这个 key 存，口径不一致就会写到一个永远读不到的键上。
+          const landedIdentity = readSkillDirIdentity(pending.existingSkillDir);
+          installedIds.push(canonicalSkillKey(landedIdentity.skillKey, landedIdentity.id));
         }
       } finally {
         this.startWatching();
@@ -3741,6 +3900,18 @@ export class SkillManager {
       cleanupPathSafely(pending.cleanupPath);
       console.log('[skills] pending install skipped: every staged dir is already installed (dirs=%d)', pending.skillDirs.length);
       return { success: false, error: 'All downloaded skills are already installed' };
+    }
+
+    // 来源绑定：走安全确认这条路的安装/升级同样要写（pending.origin 是当初
+    // downloadSkill/upgradeSkill 带进来的）。必须早于下面的 listSkills()，
+    // 否则这轮返回给渲染层的列表里还没有绑定。
+    if (pending.origin && installedIds.length > 0) {
+      const state = this.loadSkillStateMap();
+      let dirty = false;
+      for (const id of installedIds) {
+        if (mergeSkillOrigin(state, id, pending.origin)) dirty = true;
+      }
+      if (dirty) this.saveSkillStateMap(state);
     }
 
     cleanupPathSafely(pending.cleanupPath);
@@ -3946,6 +4117,9 @@ export class SkillManager {
       const descriptionZh = String(
         frontmatter.descriptionZh ?? frontmatter.description_zh ?? meta?.descriptionZh ?? '',
       ).trim() || undefined;
+      // 来源绑定：只有「从技能市场装下来的」技能才有。渲染层拿它直接对上市场条目，
+      // 不再靠 name/nameZh 猜（openpods 那条就是靠名字猜不到的，见 SkillRecord 注释）。
+      const stateEntry = state[skillKey];
       console.log(`[skills:nameZh] id=${id} name="${name}" nameZh="${nameZh ?? ''}" descZh="${descriptionZh ?? ''}"`);
       return {
         id,
@@ -3961,6 +4135,8 @@ export class SkillManager {
         version,
         nameZh,
         descriptionZh,
+        marketplaceId: stateEntry?.marketplaceId,
+        sourceUrl: stateEntry?.sourceUrl,
       };
     } catch (error) {
       console.warn('[skills] Failed to parse skill:', dir, error);
@@ -4007,6 +4183,42 @@ export class SkillManager {
   }
   private saveSkillStateMap(state: SkillStateMap): void {
     this.getStore().set(SKILL_STATE_KEY, state);
+  }
+
+  /**
+   * 历史自愈：把一个市场来源绑定到**已经装在本地**的技能上。
+   *
+   * 适用场景（2026-10-28 openpods）：技能早已装好，但那时还没有来源绑定字段，
+   * 前端拿市场 id 反查不到，卡片一直显示「安装」，用户点一次才弹「该技能已安装」。
+   * 用户点「安装」时主进程刚下载过这个市场的包，包里技能的落地 key 与已装技能
+   * 按同一个判据（`reserveSkillIdentity`）判定为同一个 —— 那一刻是唯一的、
+   * 不需要额外网络请求的绑定时机。
+   *
+   * 只在「本地确实有这个 key」时才写，避免凭一个下载包凭空造出绑定。
+   *
+   * @returns 是否真的写入了新绑定（决定要不要 notify，避免无谓刷新）。
+   */
+  private bindOriginToInstalled(origin: SkillMarketplaceOrigin, stagedSkillDirs: readonly string[]): boolean {
+    if (!origin.marketplaceId && !origin.sourceUrl) return false;
+    const installedKeys = new Set(
+      this.listSkills().map(skill => canonicalSkillKey(skill.skillKey, skill.id)),
+    );
+    const targets: string[] = [];
+    for (const skillDir of stagedSkillDirs) {
+      const identity = readSkillDirIdentity(skillDir);
+      const key = canonicalSkillKey(identity.skillKey, identity.id);
+      if (installedKeys.has(key)) targets.push(key);
+    }
+    if (targets.length === 0) return false;
+    const state = this.loadSkillStateMap();
+    let dirty = false;
+    for (const key of targets) {
+      if (mergeSkillOrigin(state, key, origin)) dirty = true;
+    }
+    if (!dirty) return false;
+    this.saveSkillStateMap(state);
+    console.log('[skills] bound marketplace origin %s → %j (already installed)', origin.marketplaceId ?? origin.sourceUrl, targets);
+    return true;
   }
   private loadSkillsDefaults(roots: string[]): Record<string, SkillDefaultConfig> {
     const merged: Record<string, SkillDefaultConfig> = {};
@@ -4662,4 +4874,5 @@ export const __skillManagerTestUtils = {
   isSkillEligibleForDefaultMaterialization,
   buildOpenClawSkillVisibilityIndex,
   resolveOpenClawModelVisibility,
+  mergeSkillOrigin,
 };

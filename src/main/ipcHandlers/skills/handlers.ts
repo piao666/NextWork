@@ -82,17 +82,20 @@ export function registerSkillHandlers(deps: SkillHandlerDeps): void {
     }
   });
 
-  ipcMain.handle('skills:download', async (_event, source: string) => {
-    return getSkillManager().downloadSkill(source);
+  // marketplaceId：从市场安装时渲染层带上的市场条目 id。主进程用它把「市场 id →
+  // 落地技能 key」这条绑定记进 skills_state（包内 SKILL.md 的 name 可能与市场 id
+  // 完全不同，2026-10-28 openpods）。本地导入不传。
+  ipcMain.handle('skills:download', async (_event, source: string, marketplaceId?: string) => {
+    return getSkillManager().downloadSkill(source, marketplaceId);
   });
 
-  ipcMain.handle('skills:upgrade', async (_event, skillKey: string, downloadUrl: string) => {
+  ipcMain.handle('skills:upgrade', async (_event, skillKey: string, downloadUrl: string, marketplaceId?: string) => {
     const manager = getSkillManager();
     const skill = manager.listSkills().find(candidate => candidate.skillKey === skillKey);
     if (!skill) {
       return { success: false, error: `Skill not found: ${skillKey}` };
     }
-    return manager.upgradeSkill(skill.skillKey, downloadUrl);
+    return manager.upgradeSkill(skill.skillKey, downloadUrl, marketplaceId);
   });
 
   ipcMain.handle('skills:confirmInstall', async (_event, pendingId: string, action: string) => {
