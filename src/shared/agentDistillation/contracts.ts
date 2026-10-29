@@ -23,6 +23,11 @@ export const DistillationStage = {
 } as const;
 export type DistillationStage = typeof DistillationStage[keyof typeof DistillationStage];
 
+export const DistillationWorkflow = { BaseThenExperience: 'base-then-experience-v1' } as const;
+export type DistillationWorkflow = typeof DistillationWorkflow[keyof typeof DistillationWorkflow];
+export const DistillationPhase = { Base: 'base', Experience: 'experience', Publication: 'publication' } as const;
+export type DistillationPhase = typeof DistillationPhase[keyof typeof DistillationPhase];
+
 export const DistillationWarning = {
   PendingCapabilities: 'pending_capabilities',
   FutureRule: 'future_rule', RejectedRule: 'rejected_rule', SupersededRule: 'superseded_rule',
@@ -125,6 +130,7 @@ export interface DistillationFile {
   errorCode?: DistillationErrorCode; blockCount?: number; unitCount?: number; acceptedCount?: number; ocrUsed?: boolean;
 }
 export interface DistillationJob {
+  phase?: DistillationPhase;
   icon?: string;
   activeModelRequests?: Array<{ id: number; extractionKey?: ExtractionKey; stage?: DistillationStage; startedAt: number; timeoutMs: number }>;
   failedModelRequest?: { extractionKey?: ExtractionKey; stage?: DistillationStage; timeoutMs: number };

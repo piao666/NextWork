@@ -64,6 +64,7 @@ export async function decideBusiness(options: {
   original: ExtractionV13; prompts: DistillationPrompts; sources: EvidenceInput[]; generate: GenerateText; signal: AbortSignal; directory: string;
   checkpoint?: BusinessDecisionCheckpoint; previous?: unknown; save: (checkpoint: BusinessDecisionCheckpoint) => void;
   onStage: (stage: DistillationStage) => void; onValidationError?: (feedback: ValidationFeedback) => void;
+  validateCandidate?: (candidate: ExtractionV13) => void;
 }): Promise<BusinessDecisionCheckpoint> {
   const original = compactEvidenceReferences(options.original, options.sources);
   const reviewBaseline = restoreFormMission(structuredClone(original), options.sources);
@@ -83,6 +84,7 @@ export async function decideBusiness(options: {
     checkpoint.candidate = candidate;
     save();
     try {
+      options.validateCandidate?.(candidate);
       await reviewBusinessRisk({ original: reviewBaseline, candidate, sources: options.sources, generate: options.generate, signal: options.signal,
         history: checkpoint.reviews, save, onStage: options.onStage, onValidationError: options.onValidationError });
     } catch (error) {

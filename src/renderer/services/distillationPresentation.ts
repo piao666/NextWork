@@ -1,4 +1,4 @@
-import { type DistillationFile, type DistillationJob, DistillationStage, DistillationStatus } from '../../shared/agentDistillation/contracts';
+import { type DistillationFile, type DistillationJob, DistillationPhase, DistillationStage, DistillationStatus } from '../../shared/agentDistillation/contracts';
 
 export const DISTILLATION_COPY_INTERVAL_MS = 4000;
 export const DISTILLATION_BACKGROUND_DELAY_MS = 45000;
@@ -27,19 +27,23 @@ const progressRanges: Record<DistillationStage, readonly [number, number]> = {
   [DistillationStage.Publish]: [98, 99], [DistillationStage.Complete]: [99, 99],
 };
 
-export function distillationProgress(job: Pick<DistillationJob, 'status' | 'stage' | 'completed' | 'total'>): number {
+export function distillationProgress(job: Pick<DistillationJob, 'status' | 'stage' | 'completed' | 'total' | 'phase'>): number {
   if (job.status === DistillationStatus.Succeeded) return 100;
   if (job.status === DistillationStatus.Queued) return 0;
   const [start, end] = progressRanges[job.stage] ?? [0, 0];
   const fraction = Number.isFinite(job.completed) && Number.isFinite(job.total) && job.total > 0
     ? Math.min(1, Math.max(0, job.completed / job.total)) : 0;
-  return Math.min(99, Math.round(start + (end - start) * fraction));
+  const progress = start + (end - start) * fraction;
+  if (job.phase === DistillationPhase.Base) return Math.round(progress * 0.4);
+  if (job.phase === DistillationPhase.Experience) return Math.round(40 + progress * 0.55);
+  if (job.phase === DistillationPhase.Publication) return 99;
+  return Math.min(99, Math.round(progress));
 }
 
-export function distillationWaitingCopy(elapsedMs: number, stage?: DistillationStage): DistillationWaitingCopy {
+export function distillationWaitingCopy(elapsedMs: number, stage?: DistillationStage, phase?: DistillationPhase): DistillationWaitingCopy {
   const elapsed = Number.isFinite(elapsedMs) ? Math.max(0, elapsedMs) : 0;
   if (elapsed >= DISTILLATION_BACKGROUND_DELAY_MS) return DistillationWaitingCopy.Background;
-  if (elapsed >= waitingCopies.length * DISTILLATION_COPY_INTERVAL_MS && stage && finishingStages.has(stage)) {
+  if (phase !== DistillationPhase.Base && elapsed >= waitingCopies.length * DISTILLATION_COPY_INTERVAL_MS && stage && finishingStages.has(stage)) {
     return DistillationWaitingCopy.Finishing;
   }
   return waitingCopies[Math.floor(elapsed / DISTILLATION_COPY_INTERVAL_MS) % waitingCopies.length];

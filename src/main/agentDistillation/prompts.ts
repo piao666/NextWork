@@ -25,7 +25,7 @@ export function loadDistillationPrompts(overridePath?: string): DistillationProm
       if (fs.statSync(overridePath).size > 256 * 1024) throw new DistillationError(DistillationErrorCode.TooLarge);
       return promptSchema.parse(JSON.parse(fs.readFileSync(overridePath, 'utf8').replace(/^\uFEFF/, '')));
     }
-    return promptSchema.parse({ ...defaults, version: 'engineer-v1.3.1-adapter.10', v13: v131Prompts });
+    return promptSchema.parse({ ...defaults, version: 'engineer-v1.3.1-adapter.12', v13: v131Prompts });
   } catch (error) {
     if (error instanceof DistillationError) throw error;
     throw new DistillationError(DistillationErrorCode.InvalidInput, 'Invalid distillation prompt configuration');

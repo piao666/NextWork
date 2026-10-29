@@ -60,7 +60,7 @@ export default function DistillationProgressDialog({ job, onBackground, inline =
   const [elapsedMs, setElapsedMs] = useState(0);
   const [language, setLanguage] = useState(i18nService.getLanguage());
   const titleId = useId();
-  const copy = distillationWaitingCopy(elapsedMs, job?.stage);
+  const copy = distillationWaitingCopy(elapsedMs, job?.stage, job?.phase);
   const background = copy === DistillationWaitingCopy.Background;
   useEffect(() => i18nService.subscribe(() => setLanguage(i18nService.getLanguage())), []);
   useEffect(() => {

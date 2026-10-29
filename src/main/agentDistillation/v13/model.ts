@@ -16,6 +16,7 @@ export async function runPrompt<Result>(options: {
   structuredRepair?: boolean;
   initialCandidate?: unknown;
   initialFeedback?: string;
+  candidateInstructions?: string;
   onValidationError?: (feedback: ValidationFeedback) => void;
 }): Promise<Result> {
   const instructions = `${v13SafetyBoundary}\n${options.prompt}\n${options.schema ?? ''}`;
@@ -36,7 +37,7 @@ export async function runPrompt<Result>(options: {
         try { candidate = parseModelJson(correction.previousOutput); } catch { candidate = undefined; }
       }
       if (candidate !== undefined) repairBase = JSON.stringify(candidate);
-      output = await options.generate({ system: candidate === undefined ? system : `${system}\n\n${structuredRepairInstructions}`,
+      output = await options.generate({ system: candidate === undefined ? system : `${system}\n\n${options.candidateInstructions ?? structuredRepairInstructions}`,
         input: JSON.stringify(candidate === undefined ? { inputs: options.variables, correction }
           : { inputs: options.variables, candidate, errors: correction?.errors }), signal: options.signal, attempt: attempt + 1,
         extractionKey: options.extractionKey, ...(maxOutputTokens ? { maxOutputTokens } : {}) });

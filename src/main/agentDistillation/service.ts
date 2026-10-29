@@ -2,12 +2,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-import { DistillationWarning } from '../../shared/agentDistillation/contracts';
+import { DistillationWarning, DistillationWorkflow } from '../../shared/agentDistillation/contracts';
 import {
 DISTILLATION_EXTENSIONS,
 DistillationErrorCode,   type DistillationInput, distillationInputSchema, type DistillationJob, DistillationLimits,   DistillationStage, DistillationStatus,
   type DocumentBlock, extractionSchema, isDistillationActive, type ParsedDocument,
 planSchema, } from '../../shared/agentDistillation/contracts';
+import { ResolutionContract } from '../../shared/agentDistillation/v131';
 import { renderArtifacts, upgradeDefaultUserProfile } from './artifacts';
 import { logDistillationResult, logDistillationStarted } from './diagnostics';
 import { checkCancelled, DistillationError, errorCode } from './errors';
@@ -20,6 +21,7 @@ import { modelRequestTimeoutMs } from './requestPolicy';
 import { DistillationStore, type StoredJob } from './store';
 import { pickAccountFacts } from './v13/account';
 import { runV13Pipeline } from './v13/pipeline';
+import { runTwoPhasePipeline } from './v13/twoPhase';
 
 export interface DistillationDependencies {
   root: string;
@@ -50,6 +52,7 @@ export class DistillationService {
     const prompts = this.deps.prompts();
     const id = crypto.randomUUID();
     const stored: StoredJob = {
+      workflow: prompts.v13?.resolutionContract === ResolutionContract.V131 ? DistillationWorkflow.BaseThenExperience : undefined,
       accountFacts: prompts.v13 ? pickAccountFacts(this.deps.account?.() ?? null) : undefined,
       owner, input, prompts, prepared: false, candidates: {}, runtimeModel: input.model || this.deps.runtimeModel?.(),
       job: { id, agentId: `twin-${id}`, name: input.name, icon: input.icon, status: DistillationStatus.Queued,
@@ -193,7 +196,8 @@ export class DistillationService {
         this.store.save(stored);
       }
       if (stored.prompts.v13) {
-        const ready = await runV13Pipeline({ stored, deps: this.deps, directory, generate, signal, stage, assertActive, save: () => this.store.save(stored) });
+        const pipeline = stored.workflow === DistillationWorkflow.BaseThenExperience ? runTwoPhasePipeline : runV13Pipeline;
+        const ready = await pipeline({ stored, deps: this.deps, directory, generate, signal, stage, assertActive, save: () => this.store.save(stored) });
         if (!ready) return;
         stage(DistillationStage.Publish);
         await this.deps.publish(stored, signal);
