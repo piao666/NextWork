@@ -1,6 +1,7 @@
 import { type DistillationFile, type DistillationJob, DistillationStage, DistillationStatus } from '../../shared/agentDistillation/contracts';
 
 export const DISTILLATION_COPY_INTERVAL_MS = 4000;
+export const DISTILLATION_BACKGROUND_DELAY_MS = 45000;
 export const DISTILLATION_SUCCESS_DURATION_MS = 3000;
 
 export function hasSkippedDistillationFiles(job?: DistillationJob): boolean {
@@ -35,10 +36,13 @@ export function distillationProgress(job: Pick<DistillationJob, 'status' | 'stag
   return Math.min(99, Math.round(start + (end - start) * fraction));
 }
 
-export function distillationWaitingCopy(tick: number, stage?: DistillationStage): DistillationWaitingCopy {
-  if (stage && finishingStages.has(stage)) return DistillationWaitingCopy.Finishing;
-  if (tick < 1 || !Number.isFinite(tick)) return DistillationWaitingCopy.Background;
-  return waitingCopies[(Math.floor(tick) - 1) % waitingCopies.length];
+export function distillationWaitingCopy(elapsedMs: number, stage?: DistillationStage): DistillationWaitingCopy {
+  const elapsed = Number.isFinite(elapsedMs) ? Math.max(0, elapsedMs) : 0;
+  if (elapsed >= DISTILLATION_BACKGROUND_DELAY_MS) return DistillationWaitingCopy.Background;
+  if (elapsed >= waitingCopies.length * DISTILLATION_COPY_INTERVAL_MS && stage && finishingStages.has(stage)) {
+    return DistillationWaitingCopy.Finishing;
+  }
+  return waitingCopies[Math.floor(elapsed / DISTILLATION_COPY_INTERVAL_MS) % waitingCopies.length];
 }
 
 export function distillationNeedsAttention(job: DistillationJob): boolean {

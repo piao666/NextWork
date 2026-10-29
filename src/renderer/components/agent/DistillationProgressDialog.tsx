@@ -7,7 +7,7 @@ import type { DistillationJob } from '../../../shared/agentDistillation/contract
 import closeIcon from '../../assets/distillation/close.svg';
 import flaskAnimation from '../../assets/distillation/flask.gif';
 import flaskStill from '../../assets/distillation/flask-still.png';
-import { DISTILLATION_COPY_INTERVAL_MS, DistillationWaitingCopy, distillationWaitingCopy } from '../../services/distillationPresentation';
+import { DISTILLATION_BACKGROUND_DELAY_MS, DISTILLATION_COPY_INTERVAL_MS, DistillationWaitingCopy, distillationWaitingCopy } from '../../services/distillationPresentation';
 import { i18nService } from '../../services/i18n';
 
 export function DistillationDialogFrame({ children, onClose, label, className = '', inline = false }: {
@@ -57,15 +57,24 @@ export function DistillationDialogFrame({ children, onClose, label, className = 
 export default function DistillationProgressDialog({ job, onBackground, inline = false }: {
   job?: DistillationJob; onBackground: () => void; inline?: boolean;
 }) {
-  const [tick, setTick] = useState(0);
+  const [elapsedMs, setElapsedMs] = useState(0);
   const [language, setLanguage] = useState(i18nService.getLanguage());
   const titleId = useId();
-  const copy = distillationWaitingCopy(tick, job?.stage);
+  const copy = distillationWaitingCopy(elapsedMs, job?.stage);
   const background = copy === DistillationWaitingCopy.Background;
   useEffect(() => i18nService.subscribe(() => setLanguage(i18nService.getLanguage())), []);
   useEffect(() => {
-    const interval = window.setInterval(() => setTick(value => value + 1), DISTILLATION_COPY_INTERVAL_MS);
-    return () => window.clearInterval(interval);
+    const startedAt = performance.now();
+    let timer: number | undefined;
+    const update = () => {
+      const elapsed = performance.now() - startedAt;
+      setElapsedMs(elapsed);
+      if (elapsed >= DISTILLATION_BACKGROUND_DELAY_MS) return;
+      const nextCopy = DISTILLATION_COPY_INTERVAL_MS - elapsed % DISTILLATION_COPY_INTERVAL_MS;
+      timer = window.setTimeout(update, Math.ceil(Math.min(nextCopy, DISTILLATION_BACKGROUND_DELAY_MS - elapsed)));
+    };
+    update();
+    return () => window.clearTimeout(timer);
   }, []);
   return <DistillationDialogFrame inline={inline} onClose={onBackground} label={i18nService.t('employeeDistillCreateTitle')}
     className={background ? 'distillation-state-background' : 'distillation-state-waiting'}>
