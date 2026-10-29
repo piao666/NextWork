@@ -2225,14 +2225,41 @@ const normalizeCaptureRect = (rect?: Partial<CaptureRect> | null): CaptureRect |
 // 各写一份路径迟早会漂。
 const resolveDefaultProjectDirectory = (): string => path.join(os.homedir(), 'NextWork', 'project');
 
-const isUsableWorkingDirectory = (dir: string): boolean => {
+/**
+ * 检查（必要时**创建**）工作目录，并把「这次真的新建了哪几级」一并返回。
+ *
+ * 2026-10-29 客户机 23265 现场留下的坑：产物卡片宣传的路径是
+ * `C:\Users\23265\Desktop\NextWork\…md`，而那个 `Desktop\NextWork` 目录的 CreationTime
+ * 是 15:35:14 —— **早于会话 22 分钟**，既不可能是这个函数在那次会话建的，也没人能说清
+ * 是谁建的。排查时最需要的一句「这个目录是被谁、在什么时候、为哪个会话建出来的」，
+ * 恰恰是原先**没有任何痕迹**的：`mkdirSync(recursive: true)` 成功后一声不响，回滚到
+ * 日记里只剩一个「目录存在」的既成事实。
+ *
+ * 所以这里不再用一条 recursive mkdir 完事，而是先把**实际缺失的层级**逐级找出来，
+ * 建完之后由调用点记一行日志。取 `createdPaths` 的两个约束：
+ *   1. 只列出真正要新建的那几级（已存在的祖先不算）—— 「`C:\Users\23265` 也在里面」
+ *      这种噪音反而盖住要看的那一级；
+ *   2. 目录**已存在**时返回空数组，保证「正常路径」一行日志都不会多。
+ */
+const isUsableWorkingDirectory = (dir: string): { usable: boolean; createdPaths: string[] } => {
   try {
+    let createdPaths: string[] = [];
     if (!fs.existsSync(dir)) {
+      // 逐级向上找到第一个存在的祖先，再把缺失的层级按「从浅到深」排好。
+      const missing: string[] = [];
+      let probe = path.resolve(dir);
+      while (!fs.existsSync(probe)) {
+        missing.unshift(probe);
+        const parent = path.dirname(probe);
+        if (parent === probe) break;
+        probe = parent;
+      }
       fs.mkdirSync(dir, { recursive: true });
+      createdPaths = missing;
     }
-    return fs.statSync(dir).isDirectory();
+    return { usable: fs.statSync(dir).isDirectory(), createdPaths };
   } catch {
-    return false;
+    return { usable: false, createdPaths: [] };
   }
 };
 
@@ -2260,16 +2287,35 @@ const resolveTaskWorkingDirectory = (workspaceRoot: string): string => {
       `Cannot use a drive root as the working directory (${resolvedWorkspaceRoot}). Please select a subfolder instead, for example: ${resolvedWorkspaceRoot}Projects`,
     );
   }
-  if (isUsableWorkingDirectory(resolvedWorkspaceRoot)) {
+  const selected = isUsableWorkingDirectory(resolvedWorkspaceRoot);
+  if (selected.usable) {
+    if (selected.createdPaths.length > 0) {
+      // 原先是**一声不响**地 recursive mkdir 出来（2026-10-29 客户机 23265 现场：
+      // `C:\Users\23265\Desktop\NextWork` 的 CreationTime 比那次会话早 22 分钟，而
+      // 会话里模型却把产物路径指向它 —— 谁建的、什么时候建的，没有任何痕迹可查）。
+      // 正常路径（目录本就在）不会走到这里，所以这里放开说，不算噪音。
+      console.warn(
+        '[Cowork] created the missing working directory before starting a session:',
+        `requested=${resolvedWorkspaceRoot}`,
+        `createdLevels=${selected.createdPaths.length}`,
+        `created=${selected.createdPaths.join(' | ')}`,
+      );
+    }
     return resolvedWorkspaceRoot;
   }
 
   const fallbackDirectory = resolveDefaultProjectDirectory();
-  if (resolvedWorkspaceRoot !== fallbackDirectory && isUsableWorkingDirectory(fallbackDirectory)) {
-    console.warn(
-      `[Cowork] working directory "${resolvedWorkspaceRoot}" is unusable; falling back to "${fallbackDirectory}".`,
-    );
-    return fallbackDirectory;
+  if (resolvedWorkspaceRoot !== fallbackDirectory) {
+    const fallback = isUsableWorkingDirectory(fallbackDirectory);
+    if (fallback.usable) {
+      console.warn(
+        `[Cowork] working directory "${resolvedWorkspaceRoot}" is unusable; falling back to "${fallbackDirectory}".`,
+        `fallbackCreatedLevels=${fallback.createdPaths.length}`,
+        // 空串会留个空尾巴，只在真建了目录时才多打一段。
+        ...(fallback.createdPaths.length > 0 ? [`fallbackCreated=${fallback.createdPaths.join(' | ')}`] : []),
+      );
+      return fallbackDirectory;
+    }
   }
   throw new Error(`Selected workspace is not usable: ${resolvedWorkspaceRoot}`);
 };

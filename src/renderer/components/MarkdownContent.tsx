@@ -657,11 +657,14 @@ const createMarkdownComponents = (
             const fallbackResult = await window.electron.shell.openPath(fallbackPath);
             if (!fallbackResult?.success) {
               console.error('Failed to open file (fallback):', fallbackPath, fallbackResult?.error);
-              showShellFailureToast(fallbackResult, 'openFileFailed');
+              // 带上实际试过的路径（2026-10-29）：客户点正文里的文件链接打不开时，提示原先
+              // 只说「文件不存在」，他无法确认说的是哪条路径、也没法念回来核对。这里传的是
+              // fallback 路径 —— 首选的 filePath 已经失败过一次，最后真正没打开的是它。
+              showShellFailureToast(fallbackResult, 'openFileFailed', fallbackPath);
             }
           } else {
             console.error('Failed to open file:', filePath, result?.error);
-            showShellFailureToast(result, 'openFileFailed');
+            showShellFailureToast(result, 'openFileFailed', filePath);
           }
         } catch (error) {
           console.error('Failed to open file:', filePath, error);
@@ -675,8 +678,13 @@ const createMarkdownComponents = (
         const anchor = e.currentTarget.parentElement?.querySelector('a');
         const linkedAnchor = anchor instanceof HTMLAnchorElement ? anchor : null;
         let lastResult: ShellActionResult | null = null;
+        // 记下最后一次真正试过的路径，带进失败提示里（2026-10-29）：首选路径失败后会
+        // 换 fallback 再试一次，界面上必须说清**最后没打开的是哪条**，否则客户拿到的
+        // 路径跟他点的那个对不上。
+        let lastAttemptedPath = filePath;
 
         const tryReveal = async (targetPath: string): Promise<boolean> => {
+          lastAttemptedPath = targetPath;
           const result = await window.electron.shell.showItemInFolder(targetPath);
           lastResult = result ?? null;
           if (result?.success) {
@@ -700,7 +708,7 @@ const createMarkdownComponents = (
             return;
           }
 
-          showShellFailureToast(lastResult, 'showInFolderFailed');
+          showShellFailureToast(lastResult, 'showInFolderFailed', lastAttemptedPath);
         } catch (error) {
           console.error('Failed to show item in folder:', filePath, error);
           showToast(i18nService.t('showInFolderFailed'));

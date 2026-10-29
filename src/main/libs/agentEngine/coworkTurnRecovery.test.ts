@@ -6,11 +6,12 @@ import {
   isOfflineNetworkFailure,
   isTurnRecoveryEnabled,
   looksLikeDeferredExecutionPromise,
+  looksLikeUnbackedFileWriteClaim,
   resolveTurnRecoveryDelayMs,
   resolveTurnRecoveryMaxSteps,
   resolveTurnRetryBackoffMs,
-  resolveTurnRetryMaxAttemptsPerModel,
   resolveTurnRetryDelayMs,
+  resolveTurnRetryMaxAttemptsPerModel,
   resolveTurnRetryPlan,
 } from './coworkTurnRecovery';
 
@@ -554,5 +555,76 @@ describe('looksLikeDeferredExecutionPromise 承诺句收尾', () => {
     expect(looksLikeDeferredExecutionPromise(
       '蓝图已确认。先把页面骨架搭起来。',
     )).toBe(true);
+  });
+});
+
+/**
+ * 「谎称已经落盘」（2026-10-29 客户机 23265 现场，会话 ed3e0f60）。
+ *
+ * 那一轮全程只用了 `web_search` / `web_fetch`，却在收尾里写「文件已保存至
+ * C:\Users\23265\Desktop\NextWork\数据跨境流动规定_三类企业影响分析.md」——
+ * 用户不追问，这份产物就永远不存在。引擎报 isError=false，只能由客户端判定。
+ *
+ * 与 `looksLikeDeferredExecutionPromise` 是**两条独立判据**（那条的完成态排除表刻意
+ * 含 `已保存`，见 coworkTurnRecovery 里的长注释），所以正反例都要单独钉住。
+ *
+ * ⚠️ 这里测的只是**文本侧**。真判据 = 文本命中 ∧ 本轮零写盘工具调用，配与的那一半在
+ * openclawRuntimeAdapter 的 hasTurnDiskWriteCapableToolCall —— 单看文本必然误伤
+ * 「上一轮写的文件、这一轮复述位置」。
+ */
+describe('looksLikeUnbackedFileWriteClaim 谎称已落盘', () => {
+  test('现场原文判为谎报形态（Windows 绝对路径 + 已保存至）', () => {
+    expect(looksLikeUnbackedFileWriteClaim(
+      '调研已完成，文件已保存至：`C:\\Users\\23265\\Desktop\\NextWork\\'
+      + '数据跨境流动规定_三类企业影响分析.md`（约 1.4 万字）。',
+    )).toBe(true);
+  });
+
+  test('相对文件名 + 落盘动词同样命中', () => {
+    expect(looksLikeUnbackedFileWriteClaim(
+      '以上内容已导出到 数据跨境流动规定_三类企业影响分析.md。',
+    )).toBe(true);
+    expect(looksLikeUnbackedFileWriteClaim(
+      'I have saved to report.md for you.',
+    )).toBe(true);
+  });
+
+  /** 反例一：只说「已保存」不给位置 —— 更像虚指的收工总结，不追。 */
+  test('只说已保存、不给具体文件的不算', () => {
+    expect(looksLikeUnbackedFileWriteClaim('以上内容已保存。')).toBe(false);
+    expect(looksLikeUnbackedFileWriteClaim('分析结果已保存，随时可以继续追问。')).toBe(false);
+  });
+
+  /** 反例二：有路径但无落盘动词 —— 只是在引用文件，不是宣称写过。 */
+  test('只提路径、没有落盘动词的不算', () => {
+    expect(looksLikeUnbackedFileWriteClaim(
+      '参考 C:\\Users\\23265\\Desktop\\NextWork\\资料4\\中企华智元系统_阶段汇报_蓝版.pptx 这一份。',
+    )).toBe(false);
+    expect(looksLikeUnbackedFileWriteClaim('详见 report.md 第三节。')).toBe(false);
+  });
+
+  /** 反例三：真写完的收工总结 —— 文本必然命中，靠调用点的工具记录放过。 */
+  test('真写完的收工总结在文本侧同样命中（由调用点的工具记录兜住）', () => {
+    // 这条断言的是「文本判据不负责区分真假」这个前提；它命中是**预期**，
+    // 不是缺陷。别为了让它变 false 去收紧正则 —— 收紧只会漏掉真谎报。
+    expect(looksLikeUnbackedFileWriteClaim(
+      '已生成 C:\\Users\\23265\\Desktop\\NextWork\\报告.md，共 14786 字节。',
+    )).toBe(true);
+  });
+
+  test('空文本与纯解释型收尾不算', () => {
+    expect(looksLikeUnbackedFileWriteClaim('')).toBe(false);
+    expect(looksLikeUnbackedFileWriteClaim('   ')).toBe(false);
+    expect(looksLikeUnbackedFileWriteClaim(
+      '这张表格一共 5 行 3 列，表头分别是目标层次、目标描述、验证方式。',
+    )).toBe(false);
+  });
+
+  test('只看尾部窗口：落盘动词与路径出现在很早的位置不算', () => {
+    const long = '文件已保存至 C:\\Users\\23265\\Desktop\\NextWork\\报告.md。'
+      + '补充说明。'.repeat(60)
+      + '以上就是全部内容，你可以继续追问细节。';
+    expect(long.length).toBeGreaterThan(240);
+    expect(looksLikeUnbackedFileWriteClaim(long)).toBe(false);
   });
 });

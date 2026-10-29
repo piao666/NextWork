@@ -246,14 +246,17 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
   // default application instead.
   const handleOpenArtifactPreview = useCallback((artifact: Artifact) => {
     if (!artifact.filePath) return;
+    // 失败提示带原路径（2026-10-29）：定时任务产物常常是「模型说写了、其实没写」，
+    // 客户拿到「文件不存在」却不知道该去哪找，也没法把路径发回来核对。
+    const targetPath = artifact.filePath;
     void (async () => {
       try {
-        const result = await window.electron?.shell?.openPath(artifact.filePath!);
+        const result = await window.electron?.shell?.openPath(targetPath);
         if (!result?.success) {
-          showShellFailureToast(result, 'openFileFailed');
+          showShellFailureToast(result, 'openFileFailed', targetPath);
         }
       } catch {
-        showShellFailureToast(null, 'openFileFailed');
+        showShellFailureToast(null, 'openFileFailed', targetPath);
       }
     })();
   }, []);

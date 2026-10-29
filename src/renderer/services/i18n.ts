@@ -1175,6 +1175,13 @@ const translations: Record<LanguageType, Record<string, string>> = {
     imageReadError: '读取图片失败',
     imageInputNotSupported: '当前模型不支持图像输入',
     localFileNotFound: '文件不存在，可能已被移动或删除',
+    // 带原路径的版本（2026-10-29 客户机 23265 现场新增）。
+    // 现场：客户点产物卡片的「在文件夹中显示」只得到一句「文件不存在，可能已被移动或删除」，
+    // 而那条路径本身是模型在正文里念出来的（实际从未落盘），客户既不知道去哪找，也没法
+    // 把路径发回来核对 —— 排查只能反过来跟客户要诊断包。
+    // ⚠️ `{path}` 是**调用侧自己替换**的，不是插值：i18nService.t(key) 不收参数，写在这
+    // 里当模板用会原样露出占位符。见 renderer/utils/localFileActions.ts 的 fillPathPlaceholder。
+    localFileNotFoundWithPath: '文件不存在：{path}（可能已被移动或删除）',
     localFilePermissionDenied: '没有权限打开该文件',
 
     // 模型选择
@@ -5650,6 +5657,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     imageReadError: 'Failed to read image',
     imageInputNotSupported: 'Current model does not support images',
     localFileNotFound: 'The file does not exist. It may have been moved or deleted.',
+    // With the original path. `{path}` is substituted by the caller — i18nService.t(key) takes
+    // no interpolation arguments, so a template used here would render the placeholder literally.
+    // See fillPathPlaceholder in renderer/utils/localFileActions.ts.
+    localFileNotFoundWithPath: 'The file does not exist: {path} (it may have been moved or deleted).',
     localFilePermissionDenied: 'You do not have permission to open this file.',
 
     // Model Selection
