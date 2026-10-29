@@ -73,7 +73,7 @@ const installMissingSkills = async (skillIds: string[]): Promise<void> => {
       continue;
     }
 
-    const downloadResult = await skillService.downloadSkill(marketplaceSkill.url);
+    const downloadResult = await skillService.downloadSkill(marketplaceSkill.url, marketplaceSkill.id);
     if (!downloadResult.success) {
       console.warn('[EmployeeProtocol] 数字员工关联技能安装失败:', skillId, downloadResult.error);
       continue;
