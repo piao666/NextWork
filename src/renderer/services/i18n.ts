@@ -1175,6 +1175,13 @@ const translations: Record<LanguageType, Record<string, string>> = {
     imageReadError: '读取图片失败',
     imageInputNotSupported: '当前模型不支持图像输入',
     localFileNotFound: '文件不存在，可能已被移动或删除',
+    // 带原路径的版本（2026-10-29 客户机 23265 现场新增）。
+    // 现场：客户点产物卡片的「在文件夹中显示」只得到一句「文件不存在，可能已被移动或删除」，
+    // 而那条路径本身是模型在正文里念出来的（实际从未落盘），客户既不知道去哪找，也没法
+    // 把路径发回来核对 —— 排查只能反过来跟客户要诊断包。
+    // ⚠️ `{path}` 是**调用侧自己替换**的，不是插值：i18nService.t(key) 不收参数，写在这
+    // 里当模板用会原样露出占位符。见 renderer/utils/localFileActions.ts 的 fillPathPlaceholder。
+    localFileNotFoundWithPath: '文件不存在：{path}（可能已被移动或删除）',
     localFilePermissionDenied: '没有权限打开该文件',
 
     // 模型选择
@@ -2455,6 +2462,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkErrorOutputLimitReachedWithSettings: '模型单次回复达到了输出长度上限，任务没有完成。点「继续」让它接着写，或在模型设置里调大「最大输出 Token」。',
     coworkGatewaySessionSyncTimeout: 'NextWork 引擎响应缓慢，消息尚未发送。请等待 1~2 分钟后重新发送；若频繁出现，请检查系统内存与磁盘占用，并将 NextWork 加入杀毒软件白名单。',
     coworkErrorTranscriptOversized: '该任务的历史记录过大。为保护 AI 引擎，本次消息未发送；请新建任务继续，原任务记录仍会保留。',
+    // 与 main/i18n.ts 逐字相同。引擎侧投影重建期 fail-fast 的可重试态。
+    coworkErrorTranscriptProjectionRebuilding: 'AI 引擎正在整理这段对话的记录，稍等几秒后重新发送即可，本轮内容不会丢失。',
     coworkErrorGatewayHeapOutOfMemory: '本地 AI 引擎内存不足并已自动重启。当前任务可能过大，请等待恢复后在新任务中继续。',
     coworkErrorGatewayDisconnected: 'AI 引擎连接中断，请重试。如果问题持续，请尝试重启应用。',
     coworkErrorServiceRestart: 'AI 引擎正在重启，请稍后重试。',
@@ -5648,6 +5657,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     imageReadError: 'Failed to read image',
     imageInputNotSupported: 'Current model does not support images',
     localFileNotFound: 'The file does not exist. It may have been moved or deleted.',
+    // With the original path. `{path}` is substituted by the caller — i18nService.t(key) takes
+    // no interpolation arguments, so a template used here would render the placeholder literally.
+    // See fillPathPlaceholder in renderer/utils/localFileActions.ts.
+    localFileNotFoundWithPath: 'The file does not exist: {path} (it may have been moved or deleted).',
     localFilePermissionDenied: 'You do not have permission to open this file.',
 
     // Model Selection
@@ -6978,6 +6991,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
       'The NextWork engine is responding slowly and your message has not been sent. Please wait a minute or two and resend. If this happens frequently, check system memory and disk usage, and add NextWork to your antivirus allowlist.',
     coworkErrorTranscriptOversized:
       'This task history is too large. The message was not sent to protect the AI engine. Continue in a new task; the original task will be preserved.',
+    coworkErrorTranscriptProjectionRebuilding:
+      'The AI engine is reorganizing this conversation\'s records. Please resend in a few seconds; nothing from this turn is lost.',
     coworkErrorGatewayHeapOutOfMemory:
       'The local AI engine ran out of memory and is restarting automatically. This task may be too large; wait for recovery and continue in a new task.',
     coworkErrorGatewayDisconnected:

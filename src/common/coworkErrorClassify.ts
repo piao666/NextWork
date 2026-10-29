@@ -101,6 +101,29 @@ export const CoworkErrorI18nKey = {
   ModelRequestFailed: 'coworkErrorModelRequestFailed',
   ServerError: 'coworkErrorServerError',
   TranscriptOversized: 'coworkErrorTranscriptOversized',
+  /**
+   * 引擎的 SQLite transcript 投影正在后台重建，这一轮读不到就绪的投影。
+   *
+   * 引擎原文（`SessionTranscriptProjectionUnavailableError`，
+   * openclaw/src/config/sessions/session-transcript-projection-error.ts）：
+   *   `Session transcript projection is rebuilding: <sessionId>`
+   *
+   * 它**不是**模型/额度/网络问题，也**不是**上下文溢出：引擎在
+   * `withCurrentProjectionSnapshot()` 里 fail-fast，同时已经
+   * `startSessionTranscriptIndexReconcile()` 排好了后台 reconcile，几秒内自愈。
+   * 正确的用户动作只有「稍等重试」。
+   *
+   * 2026-10-29 线上现场（诊断包 c61c1563，13 页 PPT 逐页 2K 出图，会话 367 条）：
+   * 两次完整触发链都是「mid-turn 预检判溢出 → 选 truncate_tool_results_only →
+   * 持久化侧 truncatedCount=0（无事可做）→ early recovery 仍报 handled 并重试 →
+   * 引擎没打 owned 标记 ⇒ dispatch 不等投影 ⇒ 抛这句」。原本这句在 ERROR_RULES
+   * 里一条规则都认不出，落到兜底 ModelRequestFailed「模型请求失败…」，
+   * 用户照着「检查模型配置 / 换模型」查完全是白费。
+   *
+   * ⚠️ 治本在引擎侧（那两处已同批修掉），这条只是**别再说错方向**。
+   * 文案刻意不提「历史过大」：那句会把用户支去新建对话，而这里重试就能继续。
+   */
+  TranscriptProjectionRebuilding: 'coworkErrorTranscriptProjectionRebuilding',
   GatewayHeapOutOfMemory: 'coworkErrorGatewayHeapOutOfMemory',
   FileWriteFailed: 'coworkErrorFileWriteFailed',
   ContentFiltered: 'coworkErrorContentFiltered',
@@ -893,6 +916,13 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   [/该模型正在进行任务能力验证/, CoworkErrorI18nKey.ModelUnavailable],
   // Gateway / connection issues
   [new RegExp(OpenClawTranscriptSafetyErrorCode.ActiveTranscriptOversized, 'i'), CoworkErrorI18nKey.TranscriptOversized],
+  // transcript 投影正在重建（见 CoworkErrorI18nKey.TranscriptProjectionRebuilding）。
+  // 引擎原文 `Session transcript projection is rebuilding: <sessionId>`，是可重试的
+  // 瞬时态：reconcile 已经在后台跑，等几秒再来就好。落点必须在下面那几条
+  // `gateway.*` / 兜底规则之前 —— 它既不含 gateway 也不含 unknown，但把它放表尾会让
+  // 将来任何含 `session` 的宽规则抢答。也不与 TranscriptOversized 那条重叠：
+  // 那边认的是 `OPENCLAW_ACTIVE_TRANSCRIPT_OVERSIZED` 这个错误码。
+  [/session transcript projection is rebuilding|transcript projection (?:is )?(?:being )?rebuil|projection.*needs? reconcile/i, CoworkErrorI18nKey.TranscriptProjectionRebuilding],
   [new RegExp(`gatewayFailureKind=${OpenClawGatewayFailureKind.HeapOutOfMemory}|JavaScript heap out of memory`, 'i'), CoworkErrorI18nKey.GatewayHeapOutOfMemory],
   [/gateway request timeout for sessions\.patch/i, 'coworkGatewaySessionSyncTimeout'],
   [/gateway.*disconnect|client disconnected/i, 'coworkErrorGatewayDisconnected'],

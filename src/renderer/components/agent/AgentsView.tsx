@@ -2889,7 +2889,7 @@ const MarketTab: React.FC<MarketTabProps> = ({
           if (marketSkill && marketSkill.url) {
             console.log('[MarketTab] 正在安装技�?', marketSkill.name, '(', skillId, ')');
             try {
-              const downloadResult = await skillService.downloadSkill(marketSkill.url);
+              const downloadResult = await skillService.downloadSkill(marketSkill.url, marketSkill.id);
 
               if (downloadResult.success) {
                 console.log('[MarketTab] 技能安装成�?', skillId);

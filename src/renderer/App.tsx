@@ -1974,7 +1974,13 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
                     forceMarketOpenRequestId={agentsMarketOpenRequestId}
                   />
                 ) : mainView === 'workshop' ? (
-                  <WorkshopView resolveRevisionSession={handleResolveRevisionSession} />
+                  <WorkshopView
+                    resolveRevisionSession={handleResolveRevisionSession}
+                    isSidebarCollapsed={isSidebarCollapsed}
+                    onToggleSidebar={handleToggleSidebar}
+                    onNewChat={handleNewChat}
+                    updateBadge={collapsedHeaderUpdateBadge}
+                  />
                 ) : (
                   <CoworkView
                     onRequestAppSettings={handleShowSettings}

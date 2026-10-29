@@ -2688,10 +2688,22 @@ export class SkillManager {
         const identity = readSkillDirIdentity(sourceDir);
         const skillKey = canonicalSkillKey(identity.skillKey, sourceId);
         const targetDir = path.join(targetRoot, skillKey);
-        const enabled = state[skillKey]?.enabled ?? defaults[skillKey]?.enabled ?? true;
+        const stateEntry = state[skillKey];
+        const enabled = stateEntry?.enabled ?? defaults[skillKey]?.enabled ?? true;
         if (!enabled || !(await isSkillEligibleForDefaultMaterializationAsync(sourceDir, skillEnv, hasAvailableCommand))) {
-          if (isLegacyOpenClawBundledCopy(targetDir, sourceDir)) {
+          // 2026-10-29 现场：`remove-legacy` 曾把**用户从技能市场装的**技能整目录删掉。
+          // 判据只看「落地目录没有运行时元数据 / _meta.json + SKILL.md 带 metadata.openclaw」，
+          // 而市场上架的 OpenClaw 同源技能正好逐条命中 —— 用户 16:32 装的 apple-notes、
+          // apple-reminders，16:44 装的 github，全在下一次启动（16:45:17、17:03:11）被 rm，
+          // 表现就是「已安装 119 → 进一趟市场再回来变 115」。
+          // 有市场来源绑定 = 用户主动装的，这条捷径永远不许碰它。
+          const hasMarketplaceOrigin = Boolean(stateEntry?.marketplaceId?.trim() || stateEntry?.sourceUrl?.trim());
+          if (!hasMarketplaceOrigin && isLegacyOpenClawBundledCopy(targetDir, sourceDir)) {
             return { kind: 'remove-legacy', skillKey, targetDir };
+          }
+          if (hasMarketplaceOrigin) {
+            console.log(`[skills] Keeping ineligible skill "${skillKey}" because it was installed from the marketplace`);
+            return { kind: 'skip' };
           }
           console.log(`[skills] Skipping ineligible OpenClaw bundled skill "${skillKey}"`);
           return { kind: 'skip' };

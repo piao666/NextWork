@@ -104,6 +104,8 @@ import {
 import { coworkService } from '../../services/cowork';
 import { skillService } from '../../services/skill';
 import Toast from '../common/Toast';
+import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
+import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 import AdjustProposalDialog from './AdjustProposalDialog';
 import ProposalBoard from './ProposalBoard';
 import ProposalList from './ProposalList';
@@ -119,6 +121,23 @@ interface WorkshopViewProps {
    * 那句「技能已修改！」根本没机会渲染出来 —— 用户原话「我这块 message，弹出人家看不到」。
    */
   resolveRevisionSession: (proposalTitle: string) => Promise<string | null>;
+  /**
+   * 侧边栏收起后的「展开」按钮 + 「新建任务」入口。
+   *
+   * ⚠️ 为什么本组件也要这一套：侧边栏收起时 `Sidebar` 整条宽度归 0，
+   * 里面的 `onToggleCollapse` 按钮跟着一起消失。其它主视图（`CoworkView` /
+   * `AgentsView` / `LibraryView` / `ScheduledTasksView` …）都在自己的顶栏里补一份
+   * `isSidebarCollapsed && !isWindows` 的按钮组，**工坊漏了** ⇒ Mac 上收起后
+   * 没有任何入口能再展开，用户只能重启。2026-10-29 用户真机截图点名。
+   *
+   * - Windows 不给：那边 `WindowsAppTitleBar` 常驻独立标题栏，收起态按钮在它身上，
+   *   再补一份会重复（与其它视图口径一致）。
+   * - `pl-[68px]` 是躲 Mac 左上角红绿灯那三颗按钮，跟 `CoworkView` 的 `homeHeader` 同值。
+   */
+  isSidebarCollapsed?: boolean;
+  onToggleSidebar?: () => void;
+  onNewChat?: () => void;
+  updateBadge?: React.ReactNode;
 }
 
 /** 引擎没就绪时的统一说法，别让用户以为是操作失败。 */
@@ -352,10 +371,10 @@ const BANNER_DARK_IMAGE = `${import.meta.env.BASE_URL}skill/baninerBlack.webp`;
 const ILLUSTRATION_IMAGE = `${import.meta.env.BASE_URL}skill/IdentIficon.webp`;
 
 /**
- * **临时调试开关 —— 当前为 `false`（2026-10-29 第四轮调完，按用户要求已关回）**。
+ * **临时调试开关 —— 当前为 `false`（2026-10-29 第五轮调完，按用户要求已关回）**。
  *
  * 为 `true` 时把引擎返回的提案列表**在界面层当空**（一次 IPC 照发、引擎侧数据一条没动），
- * 让「待处理」落到空态。它已经用过四轮，每轮都由用户点名开关：
+ * 让「待处理」落到空态。它已经用过五轮，每轮都由用户点名开关：
  *   · 第一轮调 `WorkshopScanningStage` 那套「文案轮播 + 扫描动画」的样式 ——
  *     「这块样式调试完了，我们把这块的空数据赋值写死的先关闭吧」；
  *   · 第二轮看空态插画那套 ——「好了，关闭这个设置。代码赋值空的改回来」；
@@ -363,12 +382,16 @@ const ILLUSTRATION_IMAGE = `${import.meta.env.BASE_URL}skill/IdentIficon.webp`;
  *     文案卡深色底色与白字）——「这个界面，有个数据控制，我现在要调整样式，你把这块赋值为空」，
  *     调完「这块样式调整好了，你把这块的，上面数据空赋值改回吧」；
  *   · 第四轮（2026-10-29，素材转成动画 WebP 之后）——「还是把数据给我设置成空，不然看不到」，
- *     提交时漏关了一次，用户当场指出「空数据的赋值去掉了么？没去改」，随即改回 `false`。
+ *     提交时漏关了一次，用户当场指出「空数据的赋值去掉了么？没去改」，随即改回 `false`；
+ *   · 第五轮（2026-10-29）——「进化工坊这块显示，数据赋值为空大哥」，重新置 `true`；
+ *     改完「扫描没数据改成展示扫描舞台」之后，用户说「数据空的改回来」，随即关回 `false`。
  *
  * ⚠️ 它能落到**两套**完全不同的空态，取决于顶栏「自主进化」开关：
  *   · 开关**关** ⇒ `ProposalBoard` 走「开启自主进化，让经验沉淀为SKILL」那套（插画
  *     `normal.webp` / `normalBlack.webp` + 92×36 的「开启」实心按钮）；
  *   · 开关**开** ⇒ 走 `WorkshopScanningStage`（文案轮播 + 扫描动画），**不出插画**。
+ *   （2026-10-29 起「开关开」只剩这一支：原「待处理的提案都看完了」那套空态已按产品要求整个删掉，
+ *    详见 `ProposalBoard` 里那个分支的注释。）
  *   想看哪一套，去拨那个开关，别改这里。
  *
  * ⚠️ **发版前它必须是 `false`**，否则列表永远是空的，用户看不到自己真有的提案。
@@ -479,7 +502,14 @@ const EVOLUTION_PERIODS = [
  */
 const INITIAL_SCAN_DEBOUNCE_MS = 3_000;
 
-const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) => {
+const WorkshopView: React.FC<WorkshopViewProps> = ({
+  resolveRevisionSession,
+  isSidebarCollapsed,
+  onToggleSidebar,
+  onNewChat,
+  updateBadge,
+}) => {
+  const isWindows = window.electron?.platform === 'win32';
   // 引擎拉回来的提案列表。
   const [loadedProposals, setProposals] = useState<SkillProposalManifestEntry[]>([]);
   /** 界面真正消费的列表。见顶部 `FORCE_EMPTY_PROPOSALS`：调试时这里恒为空，
@@ -1676,7 +1706,37 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
           className={`flex shrink-0 items-center gap-3 pb-3 pt-4 ${activeTab === 'board' ? 'px-6' : ''}`}
         >
           <div className="flex min-w-0 flex-1 items-center">
-            <h1 className="truncate text-[16px] font-medium leading-[22px] text-foreground">进化工坊</h1>
+            {/* 侧边栏收起态的「展开 + 新建任务」按钮组（2026-10-29 补）。
+                ⚠️ 别删：侧边栏收起后宽度归 0，`Sidebar` 里那个 `onToggleCollapse` 按钮
+                跟着一起没了，而工坊此前**没有任何替代入口** ⇒ Mac 上收起来就再也展不回去。
+                写法与 `CoworkView` 的 `homeHeader` / `AgentsView` 的 `data-employee-toolbar`
+                完全一致：只在「收起 且 非 Windows」时出现，`pl-[68px]` 躲 Mac 红绿灯。
+                Windows 由常驻的 `WindowsAppTitleBar` 负责，别在这儿补第二份。
+                **放在这个 flex-1 容器内部**（不是在它前面另起一个兄弟）：外面是
+                「左 flex-1 / tab / 右 flex-1」的三段式，多一个定宽兄弟会把中间的 tab
+                顶偏、不再居中。 */}
+            {isSidebarCollapsed && !isWindows && (
+              <div className="flex shrink-0 items-center gap-1 pl-[68px]">
+                <button
+                  type="button"
+                  onClick={onToggleSidebar}
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-secondary transition-colors hover:bg-surface-raised"
+                  aria-label="展开侧边栏"
+                >
+                  <SidebarToggleIcon className="h-4 w-4" isCollapsed={true} />
+                </button>
+                <button
+                  type="button"
+                  onClick={onNewChat}
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-secondary transition-colors hover:bg-surface-raised"
+                  aria-label="新建任务"
+                >
+                  <SidebarMenuIcon name={SidebarMenuIconName.NewTask} className="h-4 w-4" />
+                </button>
+                {updateBadge}
+              </div>
+            )}
+            <h1 className="min-w-0 truncate text-[16px] font-medium leading-[22px] text-foreground">进化工坊</h1>
           </div>
 
           {/* 分段控件按设计给的规格：外层 h40 / 圆角 99 / padding 4 / gap 4，
@@ -2023,20 +2083,24 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
                 但阴影方案整体被否掉了（原因见 `index.css` 那段），阴影一撤就没有可叠的东西。
                 ⇒ **本层无条件挂（非看板 tab 都挂）**，有数据没数据都在。
                 挂点判据就是 `activeTab === 'board' ? '' : ...`。
-              ⚠️ **2026-10-28 新增一个例外：扫描舞台（`autonomousOn && proposals.length === 0`）不挂**。
+              ⚠️ **2026-10-28 新增一个例外：扫描舞台不挂**。
                 用户原话：「加载这个动画的时候，去掉周围的渐变背景色，是白色」
                 —— 空态那屏只有文案卡 + 扫描动画，两段紫往外铺成了整屏的"雾"，
                 跟动画本身抢视觉；去掉后露出的是工坊整屏底色（`#fff`，见 `index.css` 里本类的
                 `background-color` —— **必须是纯白**，扫描视频本身就是白底，浅灰白会压出一个白方框）。
-                · 判据必须与 `ProposalBoard` 里那支三元**逐字一致**
-                  （`autonomousEnabled && !hasAnyProposal`，Props 就是从这里的 `autonomousOn` /
-                  `proposals.length > 0` 传下去的）：两处一旦不同步，
+                · 判据必须与 `ProposalBoard` 里那支三元**逐字一致**（现在是
+                  `autonomousEnabled`，Props 就是从这里的 `autonomousOn` 传下去的）：两处一旦不同步，
                   就会出现「动画出来了、紫雾还在」或者「动画没了、紫雾也没了」。
+                · ⚠️ **2026-10-29 判据从 `autonomousOn && proposals.length === 0` 改成
+                  `autonomousOn && pendingProposals.length === 0`** —— 同一天产品把
+                  「待处理的提案都看完了」那套空态整个删了，`ProposalBoard` 现在只要
+                  **没有待处理提案**（库里一条都没有，或者全处理完了）就停在扫描舞台。
+                  这里若还按「库里一条都没有」判，就会出现「提案全处理完了 ⇒ 舞台出来了、紫雾还挂着」。
                 · ⚠️ 上面那句「别再往里面加 pendingProposals 之类」说的是**当年**为了避让卡片外阴影
                   （阴影方案已被否掉）；这次是产品点名要的例外，不冲突 —— 但**别再往里加第三种条件**。 */}
         <div
           className={`flex min-h-0 w-full flex-1 flex-col ${
-            activeTab === 'board' || (autonomousOn && proposals.length === 0)
+            activeTab === 'board' || (autonomousOn && pendingProposals.length === 0)
               ? ''
               : 'bg-[radial-gradient(47%_25%_at_50%_110%,color-mix(in_srgb,var(--lobster-primary)_20%,transparent)_0%,#294afb00_100%),radial-gradient(40%_43%_at_50%_53%,color-mix(in_srgb,var(--lobster-primary)_30%,transparent)_0%,#ffffff00_100%)]'
           }`}
@@ -2187,7 +2251,6 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
                 engineStarting={engineStarting}
                   revisionRunning={isRevisionRunning(boardCurrent?.id)}
                   onAdjustBlocked={handleAdjustBlocked}
-                  hasAnyProposal={proposals.length > 0}
                   autonomousEnabled={autonomousOn}
                   onEnableAutonomous={handleToggleAutonomous}
                   listLoading
@@ -2224,7 +2287,6 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
                 engineStarting={engineStarting}
                 revisionRunning={isRevisionRunning(boardCurrent?.id)}
                 onAdjustBlocked={handleAdjustBlocked}
-                hasAnyProposal={proposals.length > 0}
                 autonomousEnabled={autonomousOn}
                 onEnableAutonomous={handleToggleAutonomous}
                 onUse={(entry) => void handleApply(entry, true)}

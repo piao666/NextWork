@@ -352,7 +352,9 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         }
 
         setBrandSkillsDownloading(prev => new Set(prev).add(skillConfig.id));
-        skillService.downloadSkill(marketSkill.url)
+        // 第二个参数是市场条目 id：主进程据此写「市场 id → 落地 key」绑定，
+        // 缺了它，包内 name 与市场 id 不一致的技能装完仍会显示「安装」（openpods 现场）。
+        skillService.downloadSkill(marketSkill.url, marketSkill.id)
           .then(async (downloadResult) => {
             if (downloadResult.success) {
               if (downloadResult.pendingInstallId) {
@@ -1568,6 +1570,8 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     const marketplaceSkill = marketplaceSkills.find(skill => skill.id === skillId);
 
     let installSource = marketplaceSkill?.url ?? null;
+    // 只有真用市场包时才带市场 id；退回内置源来的没有市场条目，不传。
+    const marketplaceId: string | undefined = installSource ? marketplaceSkill?.id : undefined;
     if (!installSource) {
       installSource = await skillService.getBundledSkillSource(skillId);
     }
@@ -1575,7 +1579,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       throw new Error('Skill install source not found: ' + skillId);
     }
 
-    const downloadResult = await skillService.downloadSkill(installSource);
+    const downloadResult = await skillService.downloadSkill(installSource, marketplaceId);
     if (!downloadResult.success) {
       throw new Error(downloadResult.error || ('Failed to download skill: ' + skillId));
     }

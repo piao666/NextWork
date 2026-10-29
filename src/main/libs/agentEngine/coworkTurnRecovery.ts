@@ -263,6 +263,16 @@ export type TurnRetryEligibilityInput = {
    * looksLikeDeferredExecutionPromise。
    */
   stalledWithoutToolCall?: boolean;
+  /**
+   * 谎称已落盘：本轮正文宣告「文件已保存至 X」，而这一轮**没有任何具备写盘能力的
+   * 工具调用**（写文件类与 shell/exec 类都算有，见 adapter 的
+   * hasTurnDiskWriteCapableToolCall）—— 产物实际上并不存在。
+   *
+   * 与 `stalledWithoutToolCall` 是**同族但不同形态**：那条是「说要做却没做」（将来时），
+   * 这条是「说做完了其实没做」（完成态谎报）。引擎两种都报 isError=false，所以同样
+   * 只能由客户端自己判定。判据见 looksLikeUnbackedFileWriteClaim。
+   */
+  unbackedFileWriteClaim?: boolean;
 };
 
 /**
@@ -335,6 +345,12 @@ export function classifyTurnRetryFailure(
   // 只在明确知道重试无意义时才排除）应当进重试集合 —— 重发的是「从中断处继续」，
   // 不是重放。放在最后：真实的错误文本 / stopReason=error 一律优先按原分类走。
   if (input.stalledWithoutToolCall) return 'retryable';
+  // 谎称已落盘（2026-10-29）：与上面那条同族 —— 引擎同样报「一切正常」，但这一轮
+  // **明确没拿到结果**（产物根本不存在）。重发的是「从中断处继续」，这个场景里模型
+  // 会看到自己上一跳已经宣告过「已保存」、而工具记录里没有 write，于是去补那次写盘
+  //（现场用户追问后模型正是这么自愈的：「I didn't actually write the file to disk …
+  // let me write it now」）。
+  if (input.unbackedFileWriteClaim) return 'retryable';
   return null;
 }
 
@@ -572,4 +588,54 @@ export function looksLikeDeferredExecutionPromise(text: string): boolean {
   if (!tail) return false;
   if (DEFERRED_PROMISE_COMPLETION_MARKERS.test(tail)) return false;
   return DEFERRED_PROMISE_MARKERS.test(tail);
+}
+
+/**
+ * 「谎称已经落盘」判据（2026-10-29 客户机 23265 现场）。
+ *
+ * 现场（会话 ed3e0f60，「数据跨境流动规定」调研）：第一轮 15:57:49 起跑，全程只用了
+ * `web_search` / `web_fetch`，**零 `write`**，却在 16:00:28 的收尾里写了
+ *   「文件已保存至：`C:\Users\23265\Desktop\NextWork\数据跨境流动规定_三类企业影响分析.md`」
+ * 用户 16:07:53 追问「文件放哪里了，为啥没有」，模型下一条 thinking 自认
+ *   「But I didn't actually write the file to disk - I only stated it in the response.」
+ * 然后 16:09:01 才真的 `write` 落盘 14786 字节 —— 也就是说**用户不问，这份产物就不存在**。
+ *
+ * 为什么不能复用 looksLikeDeferredExecutionPromise：那条判据的排除表
+ * `DEFERRED_PROMISE_COMPLETION_MARKERS` 里**刻意含 `已保存`**（它要用完成态标记把
+ * 「收工总结」排除掉，否则每个正常收尾都会被当成承诺重驱一轮）。谎报恰恰长着完成态的
+ * 面孔，撞在这条排除上必被判成「正常收尾」。改那张表会削弱一条已经真机验证过的判据，
+ * 所以另立一条。
+ *
+ * 判据刻意**取窄**，两道同时成立才算：
+ *   1. 有完成态的落盘动词（已保存至 / 已写入 / 已导出到 / saved to …）；
+ *   2. 同一窗口里有**形似具体文件**的目标 —— 带盘符的绝对路径，或带产物类扩展名的文件名。
+ * 只写「以上内容已保存」而不给位置的一律不算（那更像虚指的收工总结）；判宽了会给一个
+ * 真写完的轮次白追一轮，那比漏判更伤 —— 与本文件既有取舍一致。
+ *
+ * ⚠️ 这条判据**只管文本**，判不出「到底写没写」。真正的硬证据是工具调用记录，
+ * 由调用点（openclawRuntimeAdapter 的 hasTurnDiskWriteCapableToolCall）配成与：文本命中 ∧
+ * 本轮零写文件工具，才认定为谎报。单用这一条必然误伤「上一轮写的文件、这一轮复述位置」。
+ */
+const UNBACKED_WRITE_CLAIM_TAIL_WINDOW = 240;
+/**
+ * 完成态的落盘动词 —— 模型用它宣告「东西已经在磁盘上了」。
+ *
+ * 「已保存 / 已生成」的裸形态**必须收**：模型最常见的写法就是「已生成报告.md」「已保存
+ * report.md」，不带「至／到」。收宽一点在这里是安全的 —— 同一条判据还要求同一个窗口里
+ * 出现形似具体文件的目标（见下一条），「以上内容已保存」这类虚指仍然不会命中。
+ */
+const UNBACKED_WRITE_CLAIM_VERB =
+  /(?:已保存(?:至|到|为)?|已写入|已导出(?:至|到)?|已生成(?:至|到)?|保存至|保存到|saved to|written to)/i;
+/**
+ * 落盘目标必须形似**具体文件**：带盘符的绝对路径，或带产物类扩展名的文件名。
+ * 扩展名只列会被当成「交付物」的那几种，别把 `.log` / `.tmp` 这类流水账放进来自找麻烦。
+ */
+const UNBACKED_WRITE_CLAIM_TARGET =
+  /(?:[A-Za-z]:[\\/])|(?:[^\s'"`，。；、）)）]*\.(?:md|markdown|txt|xlsx?|docx?|pptx?|pdf|csv|json|html?|png|jpe?g|zip)\b)/i;
+
+export function looksLikeUnbackedFileWriteClaim(text: string): boolean {
+  const tail = text.trimEnd().slice(-UNBACKED_WRITE_CLAIM_TAIL_WINDOW);
+  if (!tail) return false;
+  if (!UNBACKED_WRITE_CLAIM_VERB.test(tail)) return false;
+  return UNBACKED_WRITE_CLAIM_TARGET.test(tail);
 }

@@ -611,7 +611,8 @@ const Sidebar: React.FC<SidebarProps> = ({
               setIsSearchOpen(false);
               onShowWorkshop();
             }}
-            className={sidebarNavItemClassName}
+            className={activeView === 'workshop' ? activeSidebarNavItemClassName : sidebarNavItemClassName}
+            aria-current={activeView === 'workshop' ? 'page' : undefined}
             title="进化工坊"
           >
             {/* 图标 2026-10-30 按用户点名换成项目图标字体 `icon-NW_icon_jinhua`

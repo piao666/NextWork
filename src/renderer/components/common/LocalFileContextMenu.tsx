@@ -185,11 +185,13 @@ const LocalFileContextMenu: React.FC<LocalFileContextMenuProps> = ({
       const result = await window.electron?.shell?.openPathWithApp(normalizedPath, appItem.path);
       if (!result?.success) {
         logContextMenuFailure(`open with ${appItem.name}`, result?.error);
-        showShellFailureToast(result, 'openFileFailed');
+        // 带原路径（2026-10-29）：菜单常挂在产物卡片上，而卡片路径可能来自模型正文里
+        // 一句「文件已保存至 X」—— 那份文件未必存在，提示里必须说清是哪条路径。
+        showShellFailureToast(result, 'openFileFailed', normalizedPath);
       }
     } catch (error) {
       logContextMenuFailure(`open with ${appItem.name}`, error);
-      showShellFailureToast(null, 'openFileFailed');
+      showShellFailureToast(null, 'openFileFailed', normalizedPath);
     }
   }, [normalizedPath, onClose]);
 

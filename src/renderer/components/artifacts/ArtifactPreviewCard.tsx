@@ -190,14 +190,17 @@ const OpenDropdown: React.FC<OpenDropdownProps> = ({
           showShellFailureToast(result, 'openFileFailed');
         }
       } else if (filePath) {
-        const result = await window.electron?.shell?.openPathWithApp(normalizeFilePath(filePath), app.path);
+        const targetPath = normalizeFilePath(filePath);
+        const result = await window.electron?.shell?.openPathWithApp(targetPath, app.path);
         if (!result?.success) {
           console.warn('[ArtifactPreviewCard] system app open request failed:', {
             appName: app.name,
             targetType: 'file',
             error: result?.error,
           });
-          showShellFailureToast(result, 'openFileFailed');
+          // 带原路径（2026-10-29）：产物卡片上的路径可能来自模型正文的「已保存至 X」，
+          // 而那份文件未必真的存在。提示里带路径，客户才能自己核对 / 把路径发回来。
+          showShellFailureToast(result, 'openFileFailed', targetPath);
         }
       }
     } catch (error) {
@@ -213,10 +216,10 @@ const OpenDropdown: React.FC<OpenDropdownProps> = ({
     try {
       const result = await window.electron?.shell?.openPath(normalized);
       if (!result?.success) {
-        showShellFailureToast(result, 'openFileFailed');
+        showShellFailureToast(result, 'openFileFailed', normalized);
       }
     } catch {
-      showShellFailureToast(null, 'openFileFailed');
+      showShellFailureToast(null, 'openFileFailed', normalized);
     }
     onClose();
   }, [filePath, onClose]);

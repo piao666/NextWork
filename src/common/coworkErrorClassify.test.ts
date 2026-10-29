@@ -455,6 +455,26 @@ test('gateway: oversized active transcript has a dedicated recovery message', ()
   )).toBe('coworkErrorTranscriptOversized');
 });
 
+/**
+ * 2026-10-29 线上现场（诊断包 c61c1563）：13 页 PPT 逐页 2K 出图把上下文顶到
+ * 110 万 token，mid-turn 预检判溢出 → `truncate_tool_results_only` 在持久化侧
+ * 无事可做（truncatedCount=0）→ early recovery 仍重试 → 引擎没打 owned 标记
+ * ⇒ dispatch 不等投影 ⇒ 抛 `Session transcript projection is rebuilding: <id>`
+ * ⇒ 客户端落兜底「模型请求失败…」，用户被支去查模型配置。
+ */
+test('gateway: transcript projection rebuild is retryable, not a model failure', () => {
+  expect(classifyError(
+    'Session transcript projection is rebuilding: f10bc7fa-8271-4c72-9792-edfea15246b9',
+  )).toBe('coworkErrorTranscriptProjectionRebuilding');
+  // 引擎的另两种措辞也要认得出，别只认死一种。
+  expect(classifyError('transcript projection rebuild in progress'))
+    .toBe('coworkErrorTranscriptProjectionRebuilding');
+  // 不许抢答「历史记录过大」那一类：两者动作相反（等几秒重试 vs 新建任务）。
+  expect(classifyError(
+    'OPENCLAW_ACTIVE_TRANSCRIPT_OVERSIZED: active OpenClaw transcript is 70000000 bytes',
+  )).toBe('coworkErrorTranscriptOversized');
+});
+
 test('gateway: heap OOM is not classified as a generic disconnect', () => {
   expect(classifyError(
     'OpenClaw gateway failed: gatewayFailureKind=heap_out_of_memory; code=134',

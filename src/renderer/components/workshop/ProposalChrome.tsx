@@ -72,7 +72,11 @@ export const AuthorLogo: React.FC = () => (
   </>
 );
 
-/** 左上角那颗 kind 胶囊（SKILL CREATE / SKILL UPDATE）。规格在 `PROPOSAL_KIND_BADGE_CLASS`。 */
+/**
+ * 左上角那颗 kind 胶囊。规格在 `PROPOSAL_KIND_BADGE_CLASS`。
+ * ⚠️ **2026-10-29 起文案不随 kind 变**（两支统一「SKILL UPDATE」，见 `proposalKindLabel`），
+ * 但 `kind` 参数照旧传 —— 要恢复区分只改那个函数即可。
+ */
 export const KindBadge: React.FC<{ kind: SkillProposalKind }> = ({ kind }) => (
   <span className={PROPOSAL_KIND_BADGE_CLASS}>{proposalKindLabel(kind)}</span>
 );

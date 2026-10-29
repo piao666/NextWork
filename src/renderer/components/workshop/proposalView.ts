@@ -439,11 +439,19 @@ export const proposalDescriptionTranslationEntry = (
 
 /**
  * 详情卡左上角那颗蓝色 pill（设计稿的「SKILL UPDATE」）。
- * 直接用引擎的 kind，不要从 title 文案里猜——title 是机器串（`Create X` / `Update X`），
- * 虽然现在恰好能对上，但那是实现细节不是契约。
+ *
+ * ⚠️ **2026-10-29 用户定案：`create` 也显示「SKILL UPDATE」** —— 原来这里是
+ * `kind === 'create' ? 'SKILL CREATE' : 'SKILL UPDATE'`，用户贴出「SKILL CREATE」那张图
+ * 要求「这个换成这个（SKILL UPDATE）」，追问后确认是**两支统一成一个文案**，
+ * 不是把 create 换成别的新词。⇒ 现在**不看 kind**，恒返回同一个串。
+ *
+ * 参数留着（改名 `_kind` 只为过 `noUnusedParameters`）：调用点还是按 kind 传，
+ * 将来要恢复区分就改这一行、不用动两个调用点（`ProposalBoard` / `ProposalDetail`
+ * 都经由 `ProposalChrome.tsx` 的 `KindBadge`）。
+ * 也**别改成从 title 文案里猜** —— title 是机器串（`Create X` / `Update X`），
+ * 那是实现细节不是契约。
  */
-export const proposalKindLabel = (kind: SkillProposalKind): string =>
-  kind === 'create' ? 'SKILL CREATE' : 'SKILL UPDATE';
+export const proposalKindLabel = (_kind: SkillProposalKind): string => 'SKILL UPDATE';
 
 /**
  * 设计稿（2026-10-23）：

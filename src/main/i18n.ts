@@ -248,6 +248,10 @@ browserCredentialApprovalHeader: '保存的登录信息',
     coworkErrorModelNotFound: '请求的模型不存在或不可用。',
     coworkGatewaySessionSyncTimeout: 'NextWork 引擎响应缓慢，消息尚未发送。请等待 1~2 分钟后重新发送；若频繁出现，请检查系统内存与磁盘占用，并将 NextWork 加入杀毒软件白名单。',
     coworkErrorTranscriptOversized: '该任务的历史记录过大。为保护 AI 引擎，本次消息未发送；请新建任务继续，原任务记录仍会保留。',
+    // 引擎的 transcript 投影正在后台重建（SessionTranscriptProjectionUnavailableError）。
+    // 几秒内自愈，用户唯一该做的是「稍等重试」——别写成「新建对话」，那不是必需的。
+    // ⚠️ 必须与 renderer/services/i18n.ts 逐字相同。
+    coworkErrorTranscriptProjectionRebuilding: 'AI 引擎正在整理这段对话的记录，稍等几秒后重新发送即可，本轮内容不会丢失。',
     coworkErrorGatewayHeapOutOfMemory: '本地 AI 引擎内存不足并已自动重启。当前任务可能过大，请等待恢复后在新任务中继续。',
     coworkErrorSessionFileLocked: '检测到该对话仍有任务在执行，暂时无法发送新消息。任务完成后将自动恢复。',
     coworkErrorGatewayDisconnected: 'AI 引擎连接中断，请重试。',
@@ -909,6 +913,7 @@ browserCredentialApprovalHeader: 'Saved login',
     coworkErrorModelNotFound: 'The requested model does not exist or is unavailable.',
     coworkGatewaySessionSyncTimeout: 'The NextWork engine is responding slowly and your message has not been sent. Please wait a minute or two and resend. If this happens frequently, check system memory and disk usage, and add NextWork to your antivirus allowlist.',
     coworkErrorTranscriptOversized: 'This task history is too large. The message was not sent to protect the AI engine. Continue in a new task; the original task will be preserved.',
+    coworkErrorTranscriptProjectionRebuilding: 'The AI engine is reorganizing this conversation\'s records. Please resend in a few seconds; nothing from this turn is lost.',
     coworkErrorGatewayHeapOutOfMemory: 'The local AI engine ran out of memory and is restarting automatically. This task may be too large; wait for recovery and continue in a new task.',
     coworkErrorSessionFileLocked: 'A task is still running in this conversation. New messages are temporarily unavailable and will be restored automatically when the task finishes.',
     coworkErrorGatewayDisconnected: 'AI engine connection lost. Please retry.',
