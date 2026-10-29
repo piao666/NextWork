@@ -1862,7 +1862,12 @@ const openClawGatewayStartedBeforeConfigWrite = (): boolean => {
   }
 };
 
-const openClawGatewayLastGoodConfigHasServerModels = (modelIds: string[]): boolean => {
+/**
+ * 某份 openclaw 配置里是否已含全部指定的 server 模型。
+ *
+ * `openclaw.json` 与 `openclaw.json.last-good` 是同一套 schema，所以解析只此一份。
+ */
+const openClawConfigFileHasServerModels = (configPath: string, modelIds: string[]): boolean => {
   const normalizedModelRefs = modelIds
     .map(modelId => modelId.trim())
     .filter(Boolean)
@@ -1870,20 +1875,7 @@ const openClawGatewayLastGoodConfigHasServerModels = (modelIds: string[]): boole
   if (normalizedModelRefs.length === 0) return true;
 
   try {
-    const manager = getOpenClawEngineManager();
-    const spawnedAt = manager.getGatewaySpawnedAt();
-    if (!spawnedAt) return false;
-
-    const lastGoodPath = path.join(path.dirname(manager.getConfigPath()), 'openclaw.json.last-good');
-    const lastGoodStat = fs.statSync(lastGoodPath);
-    if (lastGoodStat.mtimeMs < spawnedAt - 1_000) {
-      console.debug(
-        `[OpenClawLastGood] stale last-good (mtime=${lastGoodStat.mtimeMs} spawned=${spawnedAt} age=${Math.round((spawnedAt - lastGoodStat.mtimeMs) / 1000)}s) for ${normalizedModelRefs.join(',')}`,
-      );
-      return false;
-    }
-
-    const parsed = JSON.parse(fs.readFileSync(lastGoodPath, 'utf8')) as {
+    const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as {
       models?: {
         providers?: Record<string, { models?: Array<{ id?: string }> }>;
       };
@@ -1909,21 +1901,104 @@ const openClawGatewayLastGoodConfigHasServerModels = (modelIds: string[]): boole
     const missingRefs = normalizedModelRefs.filter(modelRef => !loadedModelRefs.has(modelRef));
     if (missingRefs.length > 0) {
       console.debug(
-        `[OpenClawLastGood] last-good loaded ${loadedModelRefs.size} refs but missing ${missingRefs.join(',')} (providerIds in last-good: ${(parsed.models?.providers?.[OpenClawProviderId.LobsteraiServer]?.models ?? []).length})`,
+        `[OpenClawLastGood] ${path.basename(configPath)} loaded ${loadedModelRefs.size} refs but missing ${missingRefs.join(',')} (providerIds in it: ${(parsed.models?.providers?.[OpenClawProviderId.LobsteraiServer]?.models ?? []).length})`,
       );
     }
     return missingRefs.length === 0;
+  } catch (error) {
+    console.debug(`[Auth:getModels] failed to verify ${path.basename(configPath)}:`, error);
+    return false;
+  }
+};
+
+const openClawGatewayLastGoodConfigHasServerModels = (modelIds: string[]): boolean => {
+  const normalizedModelRefs = modelIds
+    .map(modelId => modelId.trim())
+    .filter(Boolean)
+    .map(modelId => `${OpenClawProviderId.LobsteraiServer}/${modelId}`);
+  if (normalizedModelRefs.length === 0) return true;
+
+  try {
+    const manager = getOpenClawEngineManager();
+    const spawnedAt = manager.getGatewaySpawnedAt();
+    if (!spawnedAt) return false;
+
+    const lastGoodPath = path.join(path.dirname(manager.getConfigPath()), 'openclaw.json.last-good');
+    const lastGoodStat = fs.statSync(lastGoodPath);
+    if (lastGoodStat.mtimeMs < spawnedAt - 1_000) {
+      console.debug(
+        `[OpenClawLastGood] stale last-good (mtime=${lastGoodStat.mtimeMs} spawned=${spawnedAt} age=${Math.round((spawnedAt - lastGoodStat.mtimeMs) / 1000)}s) for ${normalizedModelRefs.join(',')}`,
+      );
+      return false;
+    }
+    return openClawConfigFileHasServerModels(lastGoodPath, modelIds);
   } catch (error) {
     console.debug('[Auth:getModels] failed to verify the gateway last-good config:', error);
     return false;
   }
 };
 
-const waitForGatewayLastGoodServerModels = async (
+/**
+ * 网关是不是"从当前磁盘上的这份 openclaw.json 启动"的（或正按它在启动）。
+ *
+ * 判据与 syncOpenClawConfig 里的 `bootedFromCurrentConfig` 同源：配置落盘不晚于
+ * 网关 spawn（+100ms 容差）。成立即说明网关读到的就是这份内容。
+ *
+ * phase 收 `running`/`starting` 两态：starting 意味着进程已 spawn、正在加载这份
+ * 配置，ready 之后模型必然在里面。`ready`（已安装未启动）与 `error` 不算。
+ */
+const openClawGatewayBootedFromCurrentConfig = (): boolean => {
+  try {
+    const manager = getOpenClawEngineManager();
+    const phase = manager.getStatus().phase;
+    if (phase !== 'running' && phase !== 'starting') return false;
+    const spawnedAt = manager.getGatewaySpawnedAt();
+    if (!spawnedAt) return false;
+    const configStat = fs.statSync(manager.getConfigPath());
+    return configStat.mtimeMs <= spawnedAt + 100;
+  } catch (error) {
+    console.debug('[OpenClawLastGood] failed to compare gateway spawn and config mtime:', error);
+    return false;
+  }
+};
+
+/**
+ * 本轮 run 能否认为"网关已加载这些 server 模型"。两条独立证据：
+ *
+ *  1. last-good 快照新鲜且含该模型 —— 正常路径；
+ *  2. 网关已 running、且是从当前这份 openclaw.json 启动的，而这份配置里就含该模型。
+ *
+ * 第 2 条是 2026-10-29 客户机冷启动误报的修复。last-good 是网关启动成功后
+ * `promoteConfigSnapshotToLastKnownGood` 写出的快照，但它排在 `[gateway] ready`
+ * 之后，还要跟 ready 之后的工作抢主线程。那台机器 ready 用 43.9s，之后 34 个 agent
+ * 的 `[skills] Applying skill filter` 串行解析又占了 17s，last-good 直到 spawn 后
+ * 115s 才落盘 —— 而 run gate 只等 25s，于是把"模型明明可用"误报成"平台模型信息
+ * 暂不可用"（12:09:43 实录一条，且 recovery 被 bootedFromCurrentConfig 短路由。
+ * 快照没写出来 ≠ 模型没加载：网关既然 running 且读的就是这份配置，模型就是可用的。
+ */
+const isGatewayServingServerModels = (modelIds: string[]): boolean => {
+  if (openClawGatewayLastGoodConfigHasServerModels(modelIds)) return true;
+  if (!openClawGatewayBootedFromCurrentConfig()) return false;
+  try {
+    return openClawConfigFileHasServerModels(getOpenClawEngineManager().getConfigPath(), modelIds);
+  } catch (error) {
+    console.debug('[OpenClawLastGood] failed to verify the running gateway config:', error);
+    return false;
+  }
+};
+
+/**
+ * 轮询等网关进入"确实能服务这些 server 模型"的状态。
+ *
+ * 两条证据任一成立即返回（见 isGatewayServingServerModels）。引擎已停/出错时不再空等。
+ * 预算 25s 只覆盖"等 last-good 落盘"这一条；`[gateway] ready` 之后是否还有别的证据
+ * 可用，取决于网关是不是从当前这份配置起来的。
+ */
+const waitForGatewayServingServerModels = async (
   modelIds: string[],
   timeoutMs = 25_000,
 ): Promise<boolean> => {
-  if (openClawGatewayLastGoodConfigHasServerModels(modelIds)) return true;
+  if (isGatewayServingServerModels(modelIds)) return true;
   // F4 同款竞态的 run-gate 补齐：网关冷启动 ~13s 内 last-good 尚未落盘，
   // 立即判 false 会把"引擎还在启动"误报成"平台模型信息暂不可用"。
   // 引擎在 starting/running 时轮询等它写完；引擎已停/出错时不再空等。
@@ -1931,7 +2006,7 @@ const waitForGatewayLastGoodServerModels = async (
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     await sleep(GATEWAY_LAST_GOOD_VERIFY_INTERVAL_MS);
-    if (openClawGatewayLastGoodConfigHasServerModels(modelIds)) return true;
+    if (isGatewayServingServerModels(modelIds)) return true;
     const phase = manager.getStatus().phase;
     if (phase !== 'running' && phase !== 'starting' && phase !== 'ready') return false;
   }
@@ -3940,20 +4015,24 @@ const _syncOpenClawConfigImpl = async (
     }
     if (
       options.expectedServerModelIds
-      && !openClawGatewayLastGoodConfigHasServerModels(options.expectedServerModelIds)
+      && !isGatewayServingServerModels(options.expectedServerModelIds)
     ) {
       // F4(重启死循环修复)：stopGateway+startGateway 一返回就立即判 last-good，
       // 必然误判——OpenClaw 网关完整启动要数秒，last-good 往往是 spawn 之后才落盘的。
       // 立即判 false → 下方成功路径(见"F2 快照锚定")不执行 → 快照不更新 → 下一轮
       // getModels 又判"模型变了" → 再硬重启，形成死循环(9s 一轮，见 2026-08-27 主日志
-      // server-models-restored)。这里轮询等到 last-good 追上 spawn 时间戳，超时才真正判失败。
+      // server-models-restored)。这里轮询等到网关真正能服务这些模型，超时才真正判失败。
+      //
+      // 判据已从"只认 last-good 落盘"放宽为 isGatewayServingServerModels（2026-10-29）：
+      // 慢机上 last-good 会被 ready 之后的技能过滤等活拖上几分钟，只看它就等于把
+      // "快照写得慢"误判成"配置没生效"。网关 running 且读的就是这份配置，同样成立。
       const verifyDeadline = Date.now() + GATEWAY_LAST_GOOD_VERIFY_TIMEOUT_MS;
-      let lastGoodOk = openClawGatewayLastGoodConfigHasServerModels(options.expectedServerModelIds);
-      while (!lastGoodOk && Date.now() < verifyDeadline) {
+      let servedOk = isGatewayServingServerModels(options.expectedServerModelIds);
+      while (!servedOk && Date.now() < verifyDeadline) {
         await sleep(GATEWAY_LAST_GOOD_VERIFY_INTERVAL_MS);
-        lastGoodOk = openClawGatewayLastGoodConfigHasServerModels(options.expectedServerModelIds);
+        servedOk = isGatewayServingServerModels(options.expectedServerModelIds);
       }
-      if (!lastGoodOk) {
+      if (!servedOk) {
         return {
           success: false,
           changed: true,
@@ -7734,17 +7813,17 @@ if (!gotTheLock) {
       gate = evaluateServerModelRunGate(resolution.modelId);
     }
     if (gate.allowed === true) {
-      let lastGoodOk = openClawGatewayLastGoodConfigHasServerModels([resolution.modelId]);
-      if (!lastGoodOk) {
+      let servedOk = isGatewayServingServerModels([resolution.modelId]);
+      if (!servedOk) {
         // 冷启动窗口（spawn→last-good ~13s）内先等待而非立刻报错；等不到才走 recovery。
-        lastGoodOk = await waitForGatewayLastGoodServerModels([resolution.modelId]);
-        if (lastGoodOk) {
+        servedOk = await waitForGatewayServingServerModels([resolution.modelId]);
+        if (servedOk) {
           console.info(
-            `[Cowork] server model "${resolution.modelId}" last-good arrived after cold-start wait.`,
+            `[Cowork] server model "${resolution.modelId}" became available after cold-start wait.`,
           );
         }
       }
-      if (!lastGoodOk) {
+      if (!servedOk) {
         console.warn(
           `[Cowork] gateway has not loaded server model "${resolution.modelId}"; forcing config apply before run.`,
         );
@@ -7753,10 +7832,26 @@ if (!gotTheLock) {
           restartGatewayIfRunning: true,
           expectedServerModelIds: [resolution.modelId],
         });
-        if (
-          !syncResult.success
-          || !openClawGatewayLastGoodConfigHasServerModels([resolution.modelId])
-        ) {
+        if (!syncResult.success) {
+          // sync 报失败不等于模型不可用：硬重启后的 last-good 校验（12s）在慢机上
+          // 同样会超时，而那时网关其实已经从这份配置跑起来了。以网关实际状态为准，
+          // 只把失败记进日志便于取证。
+          console.warn(
+            `[Cowork] config recovery for "${resolution.modelId}" reported failure (${syncResult.error ?? 'unknown'}); judging by the gateway's actual state instead.`,
+          );
+        }
+        // sync 返回成功**不等于** last-good 已落盘：`restartGatewayIfRunning:true` 在
+        // 「配置无变化 + 网关从当前配置启动」时走 `bootedFromCurrentConfig` 短路，
+        // 1ms 返回 success 但没重启（2026-10-29 客户机 12:09:43 实录）。原代码在这里
+        // 同步复查一次 last-good 就判死，于是短路的成功被读成失败。改成再给一轮等待：
+        // 新判据能凭「网关 running + 读的就是这份配置且含该模型」立刻成立；
+        // sync 真重启了的场景，也留出 phase 切 running 的余量。
+        servedOk = isGatewayServingServerModels([resolution.modelId])
+          || await waitForGatewayServingServerModels(
+            [resolution.modelId],
+            GATEWAY_LAST_GOOD_VERIFY_TIMEOUT_MS,
+          );
+        if (!servedOk) {
           console.warn(
             `[Cowork] blocked server model run for "${resolution.modelId}"; gateway allowlist is not ready after recovery.`,
           );
@@ -7765,6 +7860,14 @@ if (!gotTheLock) {
             error: t('serverModelMetadataUnavailable'),
           };
         }
+      }
+      if (!openClawGatewayLastGoodConfigHasServerModels([resolution.modelId])) {
+        // 放行了但 last-good 还没落盘 —— 这正是 2026-10-29 那台慢机的形态。
+        // 留一条正向记录，下次再有人报「平台模型信息暂不可用」时能一眼区分
+        // 「走了新判据放行」还是「根本没走到这里」。
+        console.info(
+          `[Cowork] server model "${resolution.modelId}" served by the running gateway from the current config; last-good snapshot still pending.`,
+        );
       }
       return { allowed: true };
     }
