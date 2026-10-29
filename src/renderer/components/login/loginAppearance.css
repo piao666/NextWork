@@ -1,0 +1,20 @@
+.dark .enterprise-login {
+  --login-panel-surface: var(--lobster-surface);
+  --login-brand-background: linear-gradient(180deg, var(--lobster-surface) 0%, var(--lobster-surface-raised) 100%);
+  --login-card-hover: var(--lobster-surface-raised);
+  --login-card-border: var(--lobster-border);
+  --login-role-surface: var(--lobster-surface-raised);
+  --login-role-hover: var(--lobster-primary-muted);
+  --login-role-text: var(--lobster-text-secondary);
+  --login-link: color-mix(in srgb, var(--lobster-primary) 55%, var(--lobster-foreground));
+  color-scheme: dark;
+}
+
+.dark .enterprise-login [role='tablist'] {
+  border-color: var(--lobster-border);
+}
+
+.dark .enterprise-login [role='tab'][aria-selected='true'] {
+  border-color: var(--login-link);
+  color: var(--login-link);
+}

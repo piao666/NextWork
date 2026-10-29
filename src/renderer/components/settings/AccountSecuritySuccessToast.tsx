@@ -19,7 +19,7 @@ export default function AccountSecuritySuccessToast({
       <div
         role="status"
         aria-live="polite"
-        className="flex h-[56px] w-[392px] max-w-full items-center justify-center gap-[12px] rounded-[16px] bg-white px-4 shadow-[0px_0px_10px_0px_rgba(0,0,0,0.08)]"
+        className="flex h-[56px] w-[392px] max-w-full items-center justify-center gap-[12px] rounded-[16px] bg-white px-4 shadow-[0px_0px_10px_0px_rgba(0,0,0,0.08)] dark:bg-surface-raised dark:shadow-elevated dark:ring-1 dark:ring-border"
       >
         <span
           aria-hidden="true"
@@ -27,7 +27,7 @@ export default function AccountSecuritySuccessToast({
         >
           <img src={`${import.meta.env.BASE_URL}new/baocun.svg`} alt="" className="h-[8.4px] w-[11.7px]" draggable={false} />
         </span>
-        <span className="min-w-0 text-center text-[16px] font-normal leading-[24px] text-[#181818]">
+        <span className="min-w-0 text-center text-[16px] font-normal leading-[24px] text-[#181818] dark:text-foreground">
           {message}
         </span>
       </div>

@@ -44,6 +44,7 @@ import {
   AuthIpcChannel,
   type AuthLifecycleEvent,
   AuthLifecycleEventType,
+  type AuthLogoutOptions,
   AuthRefreshOutcome,
   AuthRefreshReason,
   type AuthSessionChangedEvent,
@@ -9734,6 +9735,7 @@ if (!gotTheLock) {
   });
 
   ipcMain.handle(AuthIpcChannel.Exchange, async (_event, { code }: { code: string }) => {
+    const accountGeneration = authAccountGeneration;
     try {
       const serverBaseUrl = getAppBackendBaseUrl();
       const exchangeUrl = `${serverBaseUrl}/api/auth/exchange`;
@@ -9758,6 +9760,9 @@ if (!gotTheLock) {
       };
       if (body.code !== 0 || !body.data) {
         return { success: false, error: body.message || 'Exchange failed' };
+      }
+      if (accountGeneration !== authAccountGeneration) {
+        return { success: false, error: 'Login session changed during exchange' };
       }
       saveAuthTokens(body.data.accessToken, body.data.refreshToken);
       saveAuthUser(body.data.user);
@@ -9785,6 +9790,7 @@ if (!gotTheLock) {
   });
 
   ipcMain.handle(AuthIpcChannel.GetUser, async () => {
+    const accountGeneration = authAccountGeneration;
     try {
       const tokens = getAuthTokens();
       if (!tokens) {
@@ -9826,6 +9832,9 @@ if (!gotTheLock) {
           cachedUser: getAuthUser(),
         };
       }
+      if (accountGeneration !== authAccountGeneration) {
+        return { success: false, status: AuthSessionStatus.Unauthenticated, hasCredentials: false };
+      }
       saveAuthUser(profileBody.data);
       // Fetch quota separately
       const quotaResp = await fetchWithAuth(`${serverBaseUrl}/api/user/quota`);
@@ -9835,6 +9844,9 @@ if (!gotTheLock) {
           code: number;
           data: Record<string, unknown>;
         };
+        if (accountGeneration !== authAccountGeneration) {
+          return { success: false, status: AuthSessionStatus.Unauthenticated, hasCredentials: false };
+        }
         if (quotaBody.code === 0 && quotaBody.data) {
           const previousQuotaGateState = getAuthQuotaGateState();
           quota = normalizeQuota(quotaBody.data);
@@ -9865,6 +9877,7 @@ if (!gotTheLock) {
   });
 
   ipcMain.handle(AuthIpcChannel.GetQuota, async () => {
+    const accountGeneration = authAccountGeneration;
     try {
       const tokens = getAuthTokens();
       if (!tokens) return { success: false };
@@ -9874,6 +9887,7 @@ if (!gotTheLock) {
       if (resp.status === 404) noteBusinessApiMeltdown('user/quota');
       if (!resp.ok) return { success: false };
       const body = (await resp.json()) as { code: number; data: Record<string, unknown> };
+      if (accountGeneration !== authAccountGeneration) return { success: false };
       if (body.code !== 0 || !body.data) return { success: false };
       const previousQuotaGateState = getAuthQuotaGateState();
       const quota = normalizeQuota(body.data);
@@ -9935,10 +9949,10 @@ if (!gotTheLock) {
   // 原 GetActiveClientBanner / GetActiveClientBanners / GetClientBannerSnapshot
   // 三个 handler 连同 shared 常量、preload 暴露与渲染层组件一并移除，
   // 服务端 /api/client-banners/* 不再有客户端调用方。
-  ipcMain.handle(AuthIpcChannel.Logout, async () => {
+  ipcMain.handle(AuthIpcChannel.Logout, async (_event, options?: AuthLogoutOptions) => {
     try {
       const tokens = getAuthTokens();
-      if (tokens) {
+      if (tokens && options?.localOnly !== true) {
         // 同 refresh：token 是 zs-admin 签发的，登出也必须回 zs-admin 作废它。
         // 走 getServerApiBaseUrl() 会打到模型网关/门户域名，服务端那次登出实际没生效。
         const logoutUrl = `${getNextclawAdminBaseUrl()}/admin-api/system/auth/logout`;
@@ -17757,7 +17771,15 @@ if (sessionAgentId !== 'main') {
       };
 
       try {
-        let result = await doFetch(options.headers);
+        const { fetchWithSessionRecovery } = await import('./libs/authenticatedApiRecovery');
+        let result = await fetchWithSessionRecovery(options, doFetch, {
+          getTokens: getAuthTokens,
+          getSessionKey: () => `${authAccountGeneration}:${getCurrentOwnerAccountKey()}`,
+          getRendererToken: () => getStore().get<{ userInfo?: { token?: string } }>('user_config')?.userInfo?.token,
+          trustedOrigins: [getNextclawAdminBaseUrl(), getAppBackendBaseUrl()].map(url => new URL(url).origin),
+          refresh: reason => authSessionManager.refresh(reason),
+          expire: () => clearLocalAuthSession({ reason: AuthSessionChangeReason.RefreshRejected, notifyRenderer: true }),
+        });
         console.log(
           `[api:fetch] ${options.method} ${sanitizedUrl} -> ${result.status} ${result.statusText}`,
           serializeApiPayloadForLog(options.url, result.data),

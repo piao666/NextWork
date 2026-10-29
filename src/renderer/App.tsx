@@ -241,6 +241,7 @@ const initPassRunningRef = useRef(false);
   const authUser = useSelector((state: RootState) => state.auth.user);
   const isCustomLoggedIn = useSelector((state: RootState) => state.login.isLoggedIn);
   const enterpriseLoginUser = useSelector((state: RootState) => state.login.userInfo);
+  const logoutNotice = useSelector((state: RootState) => state.login.logoutNotice);
   const isLoggedIn = isPortalLoggedIn || isCustomLoggedIn;
 
   const { logoUrl, systemName } = useEnterpriseLogo();
@@ -1085,14 +1086,14 @@ useEffect(() => {
   }, [isCustomLoggedIn]);
 
   useEffect(() => {
-    if (!isInitialized || enterpriseConfig?.ui?.login === 'hide') {
+    if (!isInitialized || (enterpriseConfig?.ui?.login === 'hide' && !logoutNotice)) {
       return;
     }
     if (!isLoggedIn) {
       setShowSettings(false);
       setShowLoginView(true);
     }
-  }, [enterpriseConfig?.ui?.login, isInitialized, isLoggedIn]);
+  }, [enterpriseConfig?.ui?.login, isInitialized, isLoggedIn, logoutNotice]);
 
   const runUpdateCheck = useCallback(async (): Promise<boolean> => {
     try {

@@ -26,6 +26,7 @@ import {
 import {
   AuthIpcChannel,
   type AuthLifecycleEvent,
+  type AuthLogoutOptions,
   type AuthSessionChangedEvent,
 } from '../shared/auth/constants';
 import {
@@ -1602,7 +1603,7 @@ contextBridge.exposeInMainWorld('electron', {
     exchange: (code: string) => ipcRenderer.invoke(AuthIpcChannel.Exchange, { code }),
     getUser: () => ipcRenderer.invoke(AuthIpcChannel.GetUser),
     getQuota: () => ipcRenderer.invoke(AuthIpcChannel.GetQuota),
-    logout: () => ipcRenderer.invoke(AuthIpcChannel.Logout),
+    logout: (options?: AuthLogoutOptions) => ipcRenderer.invoke(AuthIpcChannel.Logout, options),
     refreshToken: () => ipcRenderer.invoke(AuthIpcChannel.RefreshToken),
     getAccessToken: () => ipcRenderer.invoke(AuthIpcChannel.GetAccessToken),
     // force=true 跳过主进程的清单 TTL 缓存，强制重新抓取（显式刷新场景用）。

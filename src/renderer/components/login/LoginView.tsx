@@ -1,3 +1,5 @@
+import './loginAppearance.css';
+
 import { ArrowLeftIcon, CheckCircleIcon, ExclamationCircleIcon } from '@heroicons/react/24/solid';
 import { EnterpriseLoginMethod, EnterpriseLoginNextAction } from '@shared/auth/enterpriseAuth';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -28,7 +30,7 @@ const inputClassName = 'block h-[44px] w-full px-4 rounded-lg bg-surface border 
 
 export default function LoginView({ onLoginSuccess }: LoginViewProps) {
   const dispatch = useDispatch();
-  const { isLoading, error, countdown } = useSelector((state: RootState) => state.login);
+  const { isLoading, error, countdown, logoutNotice } = useSelector((state: RootState) => state.login);
   const [method, setMethod] = useState<EnterpriseLoginMethod>(EnterpriseLoginMethod.Sms);
   const [phone, setPhone] = useState('');
   const [code, setCode] = useState('');
@@ -196,7 +198,7 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
   const isPhoneValid = authService.isValidPhone(phone);
   const isCodeValid = /^\d{4}$/.test(code);
   const loginError = error && (
-    <div id="enterprise-login-error" role="alert" title={error} className="h-[24px] min-w-0 flex-1 truncate text-[12px] leading-[24px] text-[#F00E0E]">
+    <div id="enterprise-login-error" role="alert" title={error} className="h-[24px] min-w-0 flex-1 truncate text-[12px] leading-[24px] text-[#F00E0E] dark:text-red-400">
       {error}
     </div>
   );
@@ -234,7 +236,7 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
                   <label htmlFor="enterprise-login-terms" style={{ color: 'var(--lobster-foreground)' }}>{i18nService.t('enterpriseAuthTermsPrefix')}</label>
                   <a
                     href="#"
-                    style={{ color: 'var(--lobster-primary-hover)', textDecoration: 'none', cursor: 'pointer' }}
+                    style={{ color: 'var(--login-link, var(--lobster-primary-hover))', textDecoration: 'none', cursor: 'pointer' }}
                     onClick={(event) => {
                       event.preventDefault();
                       setDocument(AgreementDocument.User);
@@ -245,7 +247,7 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
                   <span style={{ color: 'var(--lobster-foreground)' }}>{i18nService.t('enterpriseAuthTermsJoin')}</span>
                   <a
                     href="#"
-                    style={{ color: 'var(--lobster-primary-hover)', textDecoration: 'none', cursor: 'pointer' }}
+                    style={{ color: 'var(--login-link, var(--lobster-primary-hover))', textDecoration: 'none', cursor: 'pointer' }}
                     onClick={(event) => {
                       event.preventDefault();
                       setDocument(AgreementDocument.Privacy);
@@ -260,7 +262,13 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
   );
 
   return (
-    <div className="non-draggable fixed inset-0 z-[200] overflow-hidden">
+    <div className="enterprise-login non-draggable fixed inset-0 z-[200] overflow-hidden">
+      {logoutNotice && (
+        <div role="alert" className="absolute left-1/2 top-4 z-10 flex max-w-[calc(100%-32px)] -translate-x-1/2 items-center gap-2 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 shadow-lg dark:border-red-900 dark:bg-surface dark:text-red-400">
+          <ExclamationCircleIcon className="h-5 w-5 shrink-0" aria-hidden="true" />
+          <span>{logoutNotice}</span>
+        </div>
+      )}
       <div
         className="absolute inset-0"
         style={{
@@ -280,13 +288,14 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
         >
 
           <div
-            className="flex flex-col relative overflow-hidden"
-            style={{ width: selectingEnterprise ? '360px' : '480px', height: '540px', transition: 'width 0.3s ease', background: 'linear-gradient(180deg, #f3f3fd00 0%, #f3f3fd 100%)' }}
+            className="enterprise-login-brand flex flex-col relative overflow-hidden"
+            style={{ width: selectingEnterprise ? '360px' : '480px', height: '540px', transition: 'width 0.3s ease', background: 'var(--login-brand-background, linear-gradient(180deg, #f3f3fd00 0%, #f3f3fd 100%))' }}
           >
             <div style={{ padding: '48px 40px 0 40px' }}>
               <div className="mb-8">
                 <img
                   src={`${import.meta.env.BASE_URL}secondaryhomeicon-white.png`}
+                  className="block dark:hidden"
                   alt="NextWork"
                   style={{
                     height: '36px',
@@ -295,6 +304,13 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
                     imageRendering: '-webkit-optimize-contrast',
                     WebkitFontSmoothing: 'antialiased'
                   }}
+                  draggable={false}
+                />
+                <img
+                  src={`${import.meta.env.BASE_URL}secondaryhomeicon-black.png`}
+                  alt="NextWork"
+                  className="hidden dark:block"
+                  style={{ height: '36px', width: 'auto', objectFit: 'contain' }}
                   draggable={false}
                 />
               </div>
@@ -351,12 +367,12 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
           </div>
 
           <div
-            className="flex shrink-0 flex-col overflow-y-auto border-l border-border-subtle"
+            className="enterprise-login-panel flex shrink-0 flex-col overflow-y-auto border-l border-border-subtle"
             style={{
               width: selectingEnterprise ? '540px' : '420px',
               height: '540px',
               padding: selectingEnterprise ? '48px 40px' : '40px 39px 40px 40px',
-              backgroundColor: '#FFFFFF',
+              backgroundColor: 'var(--login-panel-surface, #FFFFFF)',
               transition: 'width 0.3s ease'
             }}
           >
@@ -403,7 +419,7 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
                       window.electron.shell.openExternal(getEnterpriseRegisterUrl());
                     }}
                     style={{
-                      color: 'var(--lobster-primary-hover)',
+                      color: 'var(--login-link, var(--lobster-primary-hover))',
                       textDecoration: 'none',
                       marginLeft: '4px',
                       cursor: 'pointer'
@@ -594,7 +610,7 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
                       fontFamily: 'PingFang SC, -apple-system, BlinkMacSystemFont, sans-serif',
                       fontSize: '14px',
                       fontWeight: 400,
-                      color: 'var(--lobster-primary-hover)',
+                      color: 'var(--login-link, var(--lobster-primary-hover))',
                       padding: 0
                     }}
                   >
@@ -633,17 +649,17 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
                         }}
                         onMouseEnter={() => setHoveredKey(enterpriseKey)}
                         onMouseLeave={() => setHoveredKey(null)}
-                        className="cursor-pointer transition-all"
+                        className="enterprise-login-card cursor-pointer transition-all"
                         style={{
                           width: '100%',
                           maxWidth: '460px',
                           height: '98px',
                           borderRadius: '12px',
                           opacity: 1,
-                          background: isHovered ? 'rgba(36, 75, 255, 0.05)' : '#FFFFFF',
+                          background: isHovered ? 'var(--login-card-hover, rgba(36, 75, 255, 0.05))' : 'var(--login-panel-surface, #FFFFFF)',
                           border: isHovered
-                            ? '2px solid #244BFF'
-                            : '1px solid #EAEAEA',
+                            ? '2px solid var(--login-link, #244BFF)'
+                            : '1px solid var(--login-card-border, #EAEAEA)',
                           padding: '16px 20px',
                           display: 'flex',
                           alignItems: 'center',
@@ -707,12 +723,12 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
                               display: 'inline-block',
                               padding: '2px 10px',
                               borderRadius: '4px',
-                              backgroundColor: isHovered ? '#D9DFFF' : '#EEEEEE',
+                              backgroundColor: isHovered ? 'var(--login-role-hover, #D9DFFF)' : 'var(--login-role-surface, #EEEEEE)',
                               fontFamily: 'PingFang SC, -apple-system, BlinkMacSystemFont, sans-serif',
                               fontSize: '14px',
                               fontWeight: 500,
                               lineHeight: '18px',
-                              color: isHovered ? 'var(--lobster-primary-hover)' : '#3D3D3D'
+                              color: isHovered ? 'var(--login-link, var(--lobster-primary-hover))' : 'var(--login-role-text, #3D3D3D)'
                             }}
                           >
                             {getEnterpriseRoleDisplayLabel(enterprise.roleId, enterprise.role)}
@@ -742,11 +758,11 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
                               height: '40px',
                               borderRadius: '6px',
                               opacity: 1,
-                              backgroundColor: isHovered ? 'var(--lobster-primary-hover)' : '#FFFFFF',
-                              color: isHovered ? '#FFFFFF' : 'var(--lobster-primary-hover)',
+                              backgroundColor: isHovered ? 'var(--lobster-primary-hover)' : 'var(--login-panel-surface, #FFFFFF)',
+                              color: isHovered ? '#FFFFFF' : 'var(--login-link, var(--lobster-primary-hover))',
                               fontSize: '14px',
                               fontWeight: 500,
-                              border: isHovered ? 'none' : '1px solid #244BFF',
+                              border: isHovered ? 'none' : '1px solid var(--login-link, #244BFF)',
                               cursor: isLoading ? 'not-allowed' : 'pointer',
                               transition: 'all 0.2s',
                               display: 'flex',
@@ -756,12 +772,12 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
                             }}
                             onMouseEnter={(event) => {
                               if (!isLoading && !isHovered) {
-                                event.currentTarget.style.backgroundColor = '#F5F7FF';
+                                event.currentTarget.style.backgroundColor = 'var(--login-card-hover, #F5F7FF)';
                               }
                             }}
                             onMouseLeave={(event) => {
                               if (!isHovered) {
-                                event.currentTarget.style.backgroundColor = '#FFFFFF';
+                                event.currentTarget.style.backgroundColor = 'var(--login-panel-surface, #FFFFFF)';
                               }
                             }}
                           >
@@ -788,7 +804,7 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
                           >
                             <path
                               d="M6 12L10 8L6 4"
-                              stroke={isHovered ? 'var(--lobster-primary-hover)' : '#808183'}
+                              stroke={isHovered ? 'var(--login-link, var(--lobster-primary-hover))' : 'var(--login-role-text, #808183)'}
                               strokeWidth="1.5"
                               strokeLinecap="round"
                               strokeLinejoin="round"
@@ -802,9 +818,9 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
                 </div>
 
                 {error && (
-                  <div id="enterprise-login-error" role="alert" className="mt-4 flex items-center gap-2 p-3 rounded-xl bg-red-50 border border-red-200">
+                  <div id="enterprise-login-error" role="alert" className="mt-4 flex items-center gap-2 p-3 rounded-xl bg-red-50 border border-red-200 dark:bg-red-950/30 dark:border-red-900">
                     <ExclamationCircleIcon className="h-5 w-5 text-red-500 shrink-0" />
-                    <span className="text-sm text-red-600">{error}</span>
+                    <span className="text-sm text-red-600 dark:text-red-400">{error}</span>
                   </div>
                 )}
               </div>

@@ -196,3 +196,28 @@
 .dark .digital-twin-model-menu > button[aria-pressed='true'] {
   background: rgba(41, 74, 251, 0.2);
 }
+
+.dark .digital-twin-model-trigger:hover {
+  border-color: var(--lobster-text-muted);
+}
+
+.dark .digital-twin-model-trigger[aria-expanded='true'],
+.dark .digital-twin-model-trigger:focus-visible {
+  border-color: var(--lobster-primary);
+}
+
+.dark .digital-twin-model-trigger > svg {
+  color: var(--lobster-text-secondary);
+}
+
+.dark .digital-twin-model-divider {
+  background: var(--lobster-border);
+}
+
+.dark .digital-twin-model-auto-switch {
+  background: var(--lobster-text-muted);
+}
+
+.dark .digital-twin-model-auto[aria-checked='true'] .digital-twin-model-auto-switch {
+  background: var(--lobster-primary);
+}

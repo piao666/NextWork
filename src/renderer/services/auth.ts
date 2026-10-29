@@ -2,6 +2,7 @@ import {
   type AuthLoginResult,
   type AuthSessionChangedEvent,
   AuthSessionStatus,
+  AuthWebSocketEvent,
 } from '@shared/auth/constants';
 import {
   ENTERPRISE_AUTH_TIMEOUT_MS,
@@ -13,6 +14,7 @@ import {
   type UpdateOwnPasswordRequest,
   type UpdateOwnPasswordResult,
 } from '@shared/auth/enterpriseAuth';
+import { isSessionRejected, type SessionProbeResult, SessionProbeStatus } from '@shared/auth/sessionRecovery';
 import { parseModelThinkingConfig, ProviderName } from '@shared/providers';
 import { parseLobsterAIRequestCapabilities } from '@shared/providers/lobsterAIRequestOptions';
 import type { ModelRuntimeProfile } from '@shared/providers/modelRuntimeProfiles';
@@ -29,8 +31,8 @@ import {
   type UserProfile,
   type UserQuota,
 } from '../store/slices/authSlice';
-import { clearPendingPermissions, setSessions } from '../store/slices/coworkSlice';
-import type { UserInfo } from '../store/slices/loginSlice';
+import { clearCurrentSession, clearPendingPermissions, setSessions } from '../store/slices/coworkSlice';
+import { logout as logoutAction, setLogoutNotice, type UserInfo } from '../store/slices/loginSlice';
 import type { Model } from '../store/slices/modelSlice';
 import {
   clearServerModels,
@@ -417,6 +419,10 @@ class AuthService {
   private handleModelListUpdateBound: (() => void) | null = null;
   private lastRefreshTime = 0;
   private loginAttemptSequence = 0;
+  private forceLogoutTask: Promise<void> | null = null;
+  private readonly handleAccountDisabled = () => {
+    void this.forceLogout(i18nService.t('enterpriseAuthAccountDisabled'), { persistentNotice: true });
+  };
 
   /**
    * Initialize: try to restore login state from persisted token.
@@ -424,6 +430,7 @@ class AuthService {
   async init() {
     // Clean up any existing listeners to prevent stacking on repeated init()
     this.destroy();
+    websocketService.on(AuthWebSocketEvent.AccountDisabled, this.handleAccountDisabled);
 
     // Register WebSocket-driven model refresh before any early return paths
     // so restored login sessions also receive live model-list updates.
@@ -676,16 +683,20 @@ class AuthService {
    * Handle OAuth callback with auth code.
    */
   async handleCallback(code: string): Promise<boolean> {
+    const sequence = this.enterpriseLoginSequence;
     writeAuthRendererLog('info', 'received login callback; starting token exchange');
     try {
       const result = await window.electron.auth.exchange(code);
+      if (sequence !== this.enterpriseLoginSequence) return false;
       if (result.success) {
         writeAuthRendererLog('info', 'login callback exchange succeeded');
         const canContinueLogin = await this.loadServerModels();
+        if (sequence !== this.enterpriseLoginSequence) return false;
         if (!canContinueLogin) {
           return false;
         }
         store.dispatch(setLoggedIn({ user: result.user, quota: result.quota }));
+        store.dispatch(setLogoutNotice(null));
         void this.fetchProfileSummary();
         this.refreshQuota();
         // 登录是账号切换的入口：把 Redux 里可能残留的上一个账号的会话清掉再重拉。
@@ -708,8 +719,13 @@ class AuthService {
       clearOnFailure?: boolean;
     } = {},
   ): Promise<AuthStateRefreshResult> {
+    const sequence = this.enterpriseLoginSequence;
     try {
       const result = await window.electron.auth.getUser();
+      if (sequence !== this.enterpriseLoginSequence) {
+        const current = store.getState().auth;
+        return { isLoggedIn: current.isLoggedIn, user: current.user, quota: current.quota };
+      }
       if (result.success && result.user) {
         store.dispatch(setLoggedIn({ user: result.user, quota: result.quota }));
         await this.loadServerModels();
@@ -729,7 +745,7 @@ class AuthService {
           cachedUser: result.cachedUser ?? null,
         }));
       } else if (status === AuthSessionStatus.Expired) {
-        await this.applyLoggedOutState(true);
+        await this.forceLogout(i18nService.t('enterpriseAuthLoginExpired'), { expired: true });
       } else if (options.clearOnFailure) {
         await this.applyLoggedOutState(false);
       }
@@ -855,35 +871,71 @@ class AuthService {
   /**
    * 强制登出并清理所有状态（用于参数校验失败或 401 错误）
    */
-  async forceLogout(reason: string = '登录已过期，请重新登录') {
+  forceLogout(reason: string = i18nService.t('coworkErrorNextWorkLoginExpired'), options: { persistentNotice?: boolean; expired?: boolean } = {}): Promise<void> {
+    if (options.persistentNotice) store.dispatch(setLogoutNotice(reason));
+    if (this.forceLogoutTask) return this.forceLogoutTask;
     this.cancelEnterpriseLogin();
+    this.loginAttemptSequence += 1;
     console.log('[AuthService] Force logout:', reason);
-    
-    // 断开 WebSocket 连接
+    writeAuthRendererLog('info', `Forced logout started; persistentNotice=${!!options.persistentNotice}; wsConnected=${websocketService.isConnected()}`);
     websocketService.disconnect();
-    
-    // 清理本地状态
     this.clearCountdown();
-    this.clearUserFromConfig();
-    await this.clearNewapiConfig();
-    
-    // 清除 sqliteStore 中的 auth_tokens
-    await window.electron.store.set('auth_tokens', null);
-    
-    // 调用原有的 Electron logout 方法
-    await window.electron.auth.logout();
-    
-    // 更新 Redux 状态
-    const { logout: logoutAction } = await import('../store/slices/loginSlice');
     store.dispatch(logoutAction());
-    store.dispatch(setLoggedOut());
+    store.dispatch(options.expired ? setAuthExpired() : setLoggedOut());
     store.dispatch(clearServerModels());
+    store.dispatch(setSessions([]));
+    store.dispatch(clearCurrentSession());
+    store.dispatch(clearPendingPermissions());
+    if (!store.getState().login.logoutNotice) {
+      window.dispatchEvent(new CustomEvent('app:showToast', { detail: reason }));
+    }
+    const cleanup = async () => {
+      const results = await Promise.allSettled([
+        Promise.resolve().then(() => window.electron.auth.logout({ localOnly: true })),
+        localStore.setItem(USER_CONFIG_KEY, { isLoggedIn: false, userInfo: null }),
+        localStore.setItem(EnterpriseAuthStorageKey.Tokens, null),
+        this.clearNewapiConfig(),
+      ]);
+      for (const result of results) {
+        if (result.status === 'rejected') console.error('[AuthService] Forced logout cleanup failed:', result.reason);
+      }
+      await this.resetCoworkViewForAccountChange();
+      writeAuthRendererLog('info', 'Forced logout finished');
+    };
+    this.forceLogoutTask = cleanup().finally(() => { this.forceLogoutTask = null; });
+    return this.forceLogoutTask;
+  }
 
-    // 显示提示信息
-    console.warn('[AuthService] 用户已被强制登出:', reason);
-    
-    // 触发全局 Toast 提示
-    window.dispatchEvent(new CustomEvent('app:showToast', { detail: reason }));
+  async checkWebSocketSession(): Promise<SessionProbeResult> {
+    const attempt = this.enterpriseLoginSequence;
+    const user = this.getUserInfo();
+    if (!user || this.forceLogoutTask) return { status: SessionProbeStatus.Superseded };
+    const current = () => attempt === this.enterpriseLoginSequence;
+    try {
+      const token = await window.electron.auth.getAccessToken();
+      if (!current()) return { status: SessionProbeStatus.Superseded };
+      if (!token) {
+        await this.forceLogout(i18nService.t('enterpriseAuthLoginExpired'));
+        return { status: SessionProbeStatus.Expired };
+      }
+      if (!user.deptId) return { status: SessionProbeStatus.Unavailable };
+      const { getEnterpriseBalanceUrl } = await import('./endpoints');
+      const response = await window.electron.api.fetch({
+        url: `${getEnterpriseBalanceUrl()}?id=${encodeURIComponent(user.deptId)}`,
+        method: 'GET', timeoutMs: ENTERPRISE_AUTH_TIMEOUT_MS,
+        headers: { Authorization: `Bearer ${token}`, 'tenant-id': '1' },
+      });
+      if (!current()) return { status: SessionProbeStatus.Superseded };
+      if (isSessionRejected(response)) {
+        await this.forceLogout(i18nService.t('enterpriseAuthLoginExpired'));
+        return { status: SessionProbeStatus.Expired };
+      }
+      if (!response.ok || response.data?.code !== EnterpriseAuthCode.Success) return { status: SessionProbeStatus.Unavailable };
+      const accessToken = await window.electron.auth.getAccessToken();
+      return current() ? { status: SessionProbeStatus.Valid, accessToken: accessToken || token } : { status: SessionProbeStatus.Superseded };
+    } catch {
+      return { status: current() ? SessionProbeStatus.Unavailable : SessionProbeStatus.Superseded };
+    }
   }
 
   // ==================== 私有方法 ====================
@@ -1026,8 +1078,10 @@ class AuthService {
    * Refresh quota information.
    */
   async refreshQuota() {
+    const sequence = this.enterpriseLoginSequence;
     try {
       const result = await window.electron.auth.getQuota();
+      if (sequence !== this.enterpriseLoginSequence) return;
       if (result.success) {
         store.dispatch(updateQuota(result.quota));
       }
@@ -1062,8 +1116,10 @@ class AuthService {
    * Fetch profile summary (credits breakdown).
    */
   async fetchProfileSummary() {
+    const sequence = this.enterpriseLoginSequence;
     try {
       const result = await window.electron.auth.getProfileSummary();
+      if (sequence !== this.enterpriseLoginSequence) return;
       if (result.success && result.data) {
         store.dispatch(setProfileSummary(result.data));
       }
@@ -1120,6 +1176,7 @@ class AuthService {
 
   destroy() {
     this.cancelEnterpriseLogin();
+    websocketService.off(AuthWebSocketEvent.AccountDisabled, this.handleAccountDisabled);
     this.unsubCallback?.();
     this.unsubCallback = null;
     this.unsubQuotaChanged?.();
@@ -1136,13 +1193,9 @@ class AuthService {
 
   private async handleSessionChanged(event: AuthSessionChangedEvent): Promise<void> {
     if (event.status !== AuthSessionStatus.Expired) return;
-    this.cancelEnterpriseLogin();
+    if (this.forceLogoutTask || store.getState().login.logoutNotice) return;
     writeAuthRendererLog('warn', `login session expired (${event.reason})`);
-    const cleanup = this.applyLoggedOutState(true);
-    window.dispatchEvent(new CustomEvent('app:showToast', {
-      detail: i18nService.t('coworkErrorNextWorkLoginExpired'),
-    }));
-    await cleanup;
+    await this.forceLogout(i18nService.t('coworkErrorNextWorkLoginExpired'), { expired: true });
   }
 
   private async applyLoggedOutState(expired: boolean): Promise<void> {
@@ -1227,8 +1280,10 @@ class AuthService {
     _accessToken?: string,
     options: { force?: boolean } = {},
   ): Promise<boolean> {
+    const sequence = this.enterpriseLoginSequence;
     try {
       const modelsResult = await window.electron.auth.getModels({ force: options.force === true });
+      if (sequence !== this.enterpriseLoginSequence) return false;
       if (!modelsResult.success) {
         if (modelsResult.error === 'MISSING_DEPT_ID') {
           await this.forceLogout('登录信息不完整，请重新登录');
@@ -1342,7 +1397,7 @@ class AuthService {
       stage = nextStage;
       trace.log(stage, EnterpriseAuthOutcome.Started);
     };
-    const task = this.enterpriseSessionTask.then(() => completeEnterpriseLoginSession(input, {
+    const task = Promise.all([this.enterpriseSessionTask, this.forceLogoutTask]).then(() => completeEnterpriseLoginSession(input, {
       isCurrent: () => attempt === this.enterpriseLoginSequence,
       getProfile: async (userId, token) => {
         enterStage(EnterpriseAuthStage.Profile);
@@ -1766,6 +1821,7 @@ class AuthService {
         // 2026-10-26 客户现场：balance 每秒轮询 1~2 次、次次 code 401，连刷几小时
         // 没有一次提示，用户完全无从判断该重新登录。
         if (data.code === 401 || data.code === 40100 || data.code === 40101) {
+          writeAuthRendererLog('warn', `Balance API rejected authentication; code=${data.code}; wsConnected=${websocketService.isConnected()}`);
           await this.forceLogout('登录已过期，请重新登录');
           return { success: false, message: '登录已过期，请重新登录' };
         }

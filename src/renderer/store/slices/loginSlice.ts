@@ -38,6 +38,7 @@ export interface LoginState {
   isLoading: boolean;
   userInfo: UserInfo | null;
   error: string | null;
+  logoutNotice: string | null;
   countdown: number;
 }
 
@@ -46,6 +47,7 @@ const initialState: LoginState = {
   isLoading: false,
   userInfo: null,
   error: null,
+  logoutNotice: null,
   countdown: 0,
 };
 
@@ -58,6 +60,7 @@ const loginSlice = createSlice({
       if (action.payload) state.error = null;
     },
     loginSuccess: (state, action: PayloadAction<UserInfo>) => {
+      state.logoutNotice = null;
       state.isLoggedIn = true;
       state.isLoading = false;
       state.userInfo = action.payload;
@@ -69,6 +72,7 @@ const loginSlice = createSlice({
       state.error = action.payload;
     },
     logout: (state) => {
+      state.isLoading = false;
       state.isLoggedIn = false;
       state.userInfo = null;
       state.error = null;
@@ -80,6 +84,9 @@ const loginSlice = createSlice({
     clearError: (state) => {
       state.error = null;
     },
+    setLogoutNotice: (state, action: PayloadAction<string | null>) => {
+      state.logoutNotice = action.payload;
+    },
     updateUserInfo: (state, action: PayloadAction<Partial<UserInfo>>) => {
       if (state.userInfo) {
         state.userInfo = { ...state.userInfo, ...action.payload };
@@ -88,5 +95,5 @@ const loginSlice = createSlice({
   },
 });
 
-export const { setLoading, loginSuccess, loginFailure, logout, setCountdown, clearError, updateUserInfo } = loginSlice.actions;
+export const { setLoading, loginSuccess, loginFailure, logout, setCountdown, clearError, setLogoutNotice, updateUserInfo } = loginSlice.actions;
 export default loginSlice.reducer;

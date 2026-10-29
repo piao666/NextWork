@@ -11,8 +11,8 @@ interface AccountSecuritySettingsProps {
 }
 
 const inputClassName =
-  'mt-[8px] block h-[40px] w-full rounded-[8px] border bg-white px-[16px] py-[5px] text-[14px] text-[#2B2B2B] placeholder-muted outline-none disabled:opacity-60';
-const labelClassName = 'block text-[14px] leading-[24px] text-[#2B2B2B]';
+  'mt-[8px] block h-[40px] w-full rounded-[8px] border bg-white px-[16px] py-[5px] text-[14px] text-[#2B2B2B] placeholder-muted outline-none disabled:opacity-60 dark:bg-surface dark:text-foreground dark:placeholder:text-secondary';
+const labelClassName = 'block text-[14px] leading-[24px] text-[#2B2B2B] dark:text-foreground';
 
 export default function AccountSecuritySettings({
   onClose,
@@ -28,7 +28,7 @@ export default function AccountSecuritySettings({
   const oldPasswordRef = useRef<HTMLInputElement>(null);
   const mountedRef = useRef(false);
   const submittingRef = useRef(false);
-  const fieldClassName = `${inputClassName} ${error ? 'border-[#F00E0E] focus:border-[#F00E0E] focus:ring-0' : 'border-[#EAEAEA] focus:border-[#294AFB] focus:ring-2 focus:ring-primary/20'}`;
+  const fieldClassName = `${inputClassName} ${error ? 'border-[#F00E0E] focus:border-[#F00E0E] focus:ring-0 dark:border-red-400 dark:focus:border-red-400' : 'border-[#EAEAEA] focus:border-[#294AFB] focus:ring-2 focus:ring-primary/20 dark:border-border dark:focus:border-blue-400 dark:focus:ring-blue-400/20'}`;
   const handleClose = useCallback(() => {
     if (!submittingRef.current) onClose();
   }, [onClose]);
@@ -91,20 +91,20 @@ export default function AccountSecuritySettings({
     >
       <div className="flex-1 overflow-y-auto px-6 pt-[8px] pb-4">
         <div className="w-full min-w-0">
-          <div className="border-b border-[#EAEBEF]">
+          <div className="border-b border-[#EAEBEF] dark:border-border">
             <h4
               id="account-security-title"
-              className="mb-[-1px] flex h-[46px] w-fit min-w-[64px] items-center border-b-2 border-solid border-[#294AFB] py-[12px] text-[16px] font-medium leading-[20px] text-[#294AFB]"
+              className="mb-[-1px] flex h-[46px] w-fit min-w-[64px] items-center border-b-2 border-solid border-[#294AFB] py-[12px] text-[16px] font-medium leading-[20px] text-[#294AFB] dark:border-blue-400 dark:text-blue-400"
             >
               {i18nService.t('enterpriseAuthChangePassword')}
             </h4>
           </div>
           <div
-            className={`relative mt-[20px] w-full rounded-[16px] bg-[#F8F9FB] px-[16px] pt-[16px] pb-[24px] ${error ? 'h-[336px]' : 'h-[304px]'}`}
+            className={`relative mt-[20px] w-full rounded-[16px] bg-[#F8F9FB] px-[16px] pt-[16px] pb-[24px] ${error ? 'h-[336px]' : 'h-[304px]'} dark:bg-surface-raised`}
           >
             <div
               aria-hidden="true"
-              className="pointer-events-none absolute inset-0 rounded-[16px] border border-[#EAEBEF]"
+              className="pointer-events-none absolute inset-0 rounded-[16px] border border-[#EAEBEF] dark:border-border"
             />
             <div className="flex flex-col gap-[24px]">
               <label className={labelClassName} htmlFor="account-current-password">
@@ -174,7 +174,7 @@ export default function AccountSecuritySettings({
                 id="account-password-error"
                 role="alert"
                 title={error}
-                className="mt-[8px] h-[24px] truncate text-[12px] leading-[24px] text-[#F00E0E]"
+                className="mt-[8px] h-[24px] truncate text-[12px] leading-[24px] text-[#F00E0E] dark:text-red-400"
               >
                 {error}
               </p>
@@ -193,14 +193,14 @@ export default function AccountSecuritySettings({
           type="button"
           onClick={handleClose}
           disabled={isSubmitting}
-          className="rounded-xl border border-[#EAEBEF] px-4 py-2 text-sm font-medium text-foreground hover:bg-surface-raised disabled:opacity-60"
+          className="rounded-xl border border-[#EAEBEF] px-4 py-2 text-sm font-medium text-foreground hover:bg-surface-raised disabled:opacity-60 dark:border-border"
         >
           {i18nService.t('cancel')}
         </button>
         <button
           type="submit"
           disabled={isSubmitting}
-          className="rounded-xl bg-[#294AFB] px-4 py-2 text-sm font-medium text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
+          className="rounded-xl bg-[#294AFB] px-4 py-2 text-sm font-medium text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-primary dark:text-primary-foreground dark:hover:bg-primary-hover"
         >
           {i18nService.t(isSubmitting ? 'saving' : 'save')}
         </button>

@@ -91,7 +91,7 @@ export default function PasswordLoginForm({ isLoading, error, onError, onSubmit,
       <div className={`mt-auto pb-[22px] ${error ? 'pt-[18px]' : 'pt-[24px]'}`}>
         <div className={`flex min-w-0 items-center justify-between gap-2 ${error ? 'h-[24px]' : 'min-h-[18px]'}`}>
           {children}
-          <p className={`ml-auto shrink-0 text-right text-[12px] text-[#2B2B2B] ${error ? 'leading-[24px]' : 'leading-[18px]'}`}>
+          <p className={`ml-auto shrink-0 text-right text-[12px] text-[#2B2B2B] dark:text-secondary ${error ? 'leading-[24px]' : 'leading-[18px]'}`}>
             {i18nService.t('enterpriseAuthPasswordHelp')}
           </p>
         </div>
