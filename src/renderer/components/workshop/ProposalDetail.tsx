@@ -137,9 +137,9 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
     //   所以分割线到正文的实际间距 = 20px；左栏内容到线的间距 = 24px（左栏自己的 `px-6`）。
     // · ⚠️ **`pt-4` 顶的是「tab 行下面」那道留白**：内容容器那个 `pt-4` 当天被删且没恢复，
     //   所以右栏顶部的 16px 现在由**这里**给（它跟左栏的 `py-4` 是同一天补的一对）。
-    // · ⚠️ **底边当天又单独收窄成 `pb-1`（4px）**（用户：「这块下 padding 4px」）——
-    //   上下不再对称：`pt-4`(16) / `pb-1`(4)。收这 12px 是让按钮行更贴窗口底
-    //   （正文块 `flex-1` 会把省下的高度自己吃掉，所以正文块只会变更高，不会留空档）。
+    // · ⚠️ **底边当天先收窄成 `pb-1`（4px），2026-10-29 又改回 `pb-6`（24px）**
+    //   （用户：「这块下 padding 改成 24px」）—— 现在**下比上还宽**：`pt-4`(16) / `pb-6`(24)。
+    //   正文块 `flex-1` 会把多出来的高度自己吃掉，所以正文块只会变矮，不会留空档。
     //
     // ⚠️ **2026-10-23 同一天又给本栏加了封顶 `max-w-[972px]`**（用户：「这块做大的宽度 972px，
     // 如果大于那么左右留白」）—— **这是把「放开 100%」补上另一半**：放开的是下限（不再被压窄），
@@ -152,7 +152,7 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
     // · `w-full` 仍在：`max-w` 只管上限，没有 `w-full` 时它在 flex 行里会被内容顶宽而不是先要满。
     // · ⚠️ **`mx-auto` 在 flex item 上是有效的**（父级是 flex 行）—— 自动外边距会吃掉剩余空间并居中，
     //   不需要给父级加 `justify-center`（那会把左栏也一起推走）。
-    <div className="mx-auto flex min-h-0 w-full min-w-0 max-w-[972px] flex-1 flex-col pt-4 pb-1 px-5">
+    <div className="mx-auto flex min-h-0 w-full min-w-0 max-w-[972px] flex-1 flex-col pt-4 pb-6 px-5">
       {/* 头部一行：左 kind 胶囊、右状态（待处理给等待时长、终态给胶囊）。
           两样都在 `ProposalChrome.tsx` 里，与「待处理」那张大卡共用同一份实现。 */}
       <div className="flex shrink-0 items-center justify-between gap-3">
