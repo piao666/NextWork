@@ -15,7 +15,7 @@
  * 内容高 = 36 - 8×2 = **20px**，正好是 `leading-5`；最长那句（20 字 + 省略号）
  * 在 12px/240px 可用宽里刚好压线，所以必须 `truncate` 兜底，别改回 13px。
  */
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 
 /**
  * 轮播文案，**次序就是产品定的次序**（每个阶段取一句，按阶段推进）：
@@ -40,72 +40,58 @@ const SCAN_CAPTIONS = [
 const SCAN_CAPTION_INTERVAL_MS = 3500;
 
 /** 扫描动画素材（`public/skill/` 下的资源统一走 BASE_URL 拼，别写死 `/skill/...`）。 */
-const SCAN_ANIMATION = `${import.meta.env.BASE_URL}skill/scanning.mp4`;
+const SCAN_ANIMATION = `${import.meta.env.BASE_URL}skill/scanning.webp`;
 
 /**
- * 深色模式的扫描动画素材（2026-10-29 用户点名：深色下这块换成 `scanningBlack.mp4`）。
+ * 深色模式的扫描动画素材（2026-10-29 用户点名：深色下换成 `scanningBlack.webp`）。
  *
  * 做法沿用工坊深色适配的**既定手法**（见 `index.css` 里那三组"换图"规则：hero 底纹、
- * 空态插画、起草者 logo）：同一位置渲染两个 `<video>`，浅色不带 `hidden`、深色带 `hidden`，
+ * 空态插画、起草者 logo）：同一位置渲染两个元素，浅色不带 `hidden`、深色带 `hidden`，
  * 显隐由 `index.css` 的 `html:where([data-theme="classic-dark"]) …--light/--dark` 翻过来。
  * **组件不读主题 state** —— 这是那一整套做法的前提，别改成事件监听换 `src`。
  *
  * ⚠️ 两版素材的几何**互相等价**（无头 Electron 逐帧量过内容带，判据=与角落像素差 >30
  *    的像素在行内占比的中位数 >3%）：
- *      · `scanning.mp4`（浅色）1436×1080，内容带 257~793 共 537 行，宽/内容高 = 2.674
- *      · `scanningBlack.mp4`（深色）1664×1248，内容带 295~917 共 623 行，宽/内容高 = 2.671
+ *      · `scanning.webp`（浅色）718×540，内容带 128~396 共 269 行，宽/内容高 = 2.669
+ *      · `scanningBlack.webp`（深色）832×624，内容带 147~458 共 312 行，宽/内容高 = 2.667
  *    两版宽高比与「内容带在原始画面里的相对位置」都几乎相同，所以套同一组
  *    `object-fit: cover` + `object-position: 50% 48%` 之后，内容带在 960×470 盒子里的落位
  *    逐像素对齐（算下来都是距盒顶约 50px、距盒底约 61px）——
- *    ⇒ `index.css` 里 `.workshop-scan-box` 的 `aspect-ratio` 与 `.workshop-scan-video` 的
+ *    ⇒ `index.css` 里 `.workshop-scan-box` 的 `aspect-ratio` 与 `.workshop-scan-img` 的
  *      `object-position` **不用分深浅各写一套**。换素材要重算，别拿这两个比例当常量抄。
+ *     （`object-fit` / `object-position` 对 `<img>` 与 `<video>` 语义完全一致，
+ *       所以 media 从 mp4 换成 webp 之后这套几何数字一个字都不用改。）
+ *
+ * 📦 **2026-10-29 换成动画 WebP（用户要求"直接用工具转好"）**：
+ *    原始 mp4 是 1436×1080 / 1664×1248、4.1MB / 6.1MB，而页面上最大只显示到 964×470。
+ *    已用 `D:/软件/ffmpeg/bin/ffmpeg.exe` 转成动画 WebP（`libwebp_anim`、`-q:v 85`、
+ *    `-loop 0`、`-an` 丢音轨），尺寸按目标显示尺寸缩到 718 / 832 宽：
+ *      · `scanning.webp`      682,152 字节（原 4,112,172，省 83.4%）
+ *      · `scanningBlack.webp` 950,668 字节（原 6,124,544，省 84.5%）
+ *    原件备份在 `d:/tmp/skill-backup/`，要回退直接拷回来并改回 `.mp4` 后缀。
+ *
+ *    ⚠️ 用 `<img>` 而不是 `<video>`：**动画 WebP 只有 `<img>` 能放**，`<video>` 放不了。
+ *      所以 `autoPlay` / `loop` / `muted` / `playsInline` / `preload` 这些属性全部不再需要 ——
+ *      动画 WebP 的循环是文件自己带的（`-loop 0` = 无限循环），一挂上 DOM 就自己跑。
+ *      相应地，原来那两个 effect（补 `muted`、按 `display` 暂停藏起来那支）**已经删掉**：
+ *      `<img>` 没有 `pause()`，动画 webp 的播放也停不住。
+ *
+ *    ⚠️ **代价（已知并接受）**：藏起来的那支会继续解码，等于双份全帧软解。
+ *      实测这两份加起来不到 1.6MB、单帧 718×540 / 832×624，Chromium 软解一帧是微秒级，
+ *      在扫描页这种整页只有一张图的场景里可以接受。**如果以后这里成了性能瓶颈**，
+ *      解法不是改回 mp4，而是把「同一位置渲染两个元素」改成真按主题切 `src`
+ *      —— 那时才需要组件读主题 state，与工坊其它换图手法分道扬镳。
  */
-const SCAN_ANIMATION_DARK = `${import.meta.env.BASE_URL}skill/scanningBlack.mp4`;
+const SCAN_ANIMATION_DARK = `${import.meta.env.BASE_URL}skill/scanningBlack.webp`;
 
 export function WorkshopScanningStage() {
   const [captionIndex, setCaptionIndex] = useState(0);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const darkVideoRef = useRef<HTMLVideoElement | null>(null);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
       setCaptionIndex((prev) => (prev + 1) % SCAN_CAPTIONS.length);
     }, SCAN_CAPTION_INTERVAL_MS);
     return () => window.clearInterval(timer);
-  }, []);
-
-  useEffect(() => {
-    // React 的 `muted` 属性在部分版本里不会真的落到 DOM，自动播放会被拦。
-    // 显式再设一次，双保险（静音是 autoplay 的前提）。**两支视频都要**。
-    for (const video of [videoRef.current, darkVideoRef.current]) {
-      if (video) video.muted = true;
-    }
-  }, []);
-
-  useEffect(() => {
-    // 深浅两版**同时挂在 DOM 上**（换图那套做法），但视频比图片贵：藏起来的那支不该继续解码。
-    // ⚠️ 判据仍然全在 CSS —— 这里只是问一句「你被 CSS 藏起来了吗」，不自己判断主题，
-    //    所以 `classic-dark` 之外 14 套主题（含 AI 换肤）一律落回浅色这支的行为自动一致。
-    // 主题切换只会改 `html` 的 `data-theme`（极少数皮肤会动 `class`），观察这两个属性即可。
-    const syncPlayback = () => {
-      for (const video of [videoRef.current, darkVideoRef.current]) {
-        if (!video) continue;
-        if (window.getComputedStyle(video).display === 'none') {
-          video.pause();
-        } else if (video.paused) {
-          // `play()` 返回的 Promise 在极少数情况下会 reject（窗口不可见等），吞掉即可，
-          // 下次主题变化/重挂载会再试一次。
-          void video.play().catch(() => {});
-        }
-      }
-    };
-    syncPlayback();
-    const observer = new MutationObserver(syncPlayback);
-    observer.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ['data-theme', 'class'],
-    });
-    return () => observer.disconnect();
   }, []);
 
   return (
@@ -120,7 +106,7 @@ export function WorkshopScanningStage() {
     //      不裁的话盒子高 = 整段素材高，窗口一大被拉到 774，画面在盒子中间、四周全是白，
     //      卡片贴在盒子顶上会离画面老远（用户原话「视频周围的最大高度影响到咱的定位了」）。
     //      裁法现在是**视频自己 `width/height: 100%` + `object-fit: cover` + `object-position: 50% 48%`**，
-    //      数值推法全在 `index.css` 的 `.workshop-scan-video` 注释里。
+    //      数值推法全在 `index.css` 的 `.workshop-scan-img` 注释里。
     //      2026-10-28 从「`height: auto` + 负 `margin-top`」改成这套，是因为旧写法视频的**布局盒**
     //      总比盒子可见区高一大截（931×698 vs 931×455），DevTools 选中视频时高亮出一大块，
     //      用户会误判成「父级的高度限制没生效」。改成 cover 之后两者尺寸完全一致。
@@ -167,36 +153,31 @@ export function WorkshopScanningStage() {
           </span>
         </div>
         {/* 视频盒子：裁切掉上下白边的画面内容带。宽 100% 由 `.workshop-scan-stack` 定死。
-            ⚠️ 里面是**两支视频、只显示一支**（2026-10-29 深色换 `scanningBlack.mp4`）：
-               浅色那支不带 `hidden`、深色那支带 `hidden`，显隐由 `index.css` 的
-               `.workshop-scan-video--light/--dark` 规则在 `classic-dark` 下翻过来 ——
+            ⚠️ 里面是**两份动画、只显示一份**（2026-10-29 深色用 `scanningBlack.webp`）：
+               浅色那份不带 `hidden`、深色那份带 `hidden`，显隐由 `index.css` 的
+               `.workshop-scan-img--light/--dark` 规则在 `classic-dark` 下翻过来 ——
                跟工坊 hero 底纹/空态插画/起草者 logo 那三组完全同一个手法，组件不读主题 state。
-               两支的 `src` 不同，浏览器按各自元素缓存/解码，不共享；被藏起来的那支由上面那个
-               effect 暂停，避免双份解码。
-               深色那支**不写 `autoPlay`、只 `preload="metadata"`**：它默认被 `hidden` 藏住，
-               自动播放等于白解一份 6.1MB 的码；但留 `metadata` 是为了让切到深色时首帧出得快
-               （只拉 moov，不拉全片。写成 `none` 会先空一瞬再出画面）。
-               切到深色时上面的 effect 会调 `play()` 把它拉起来。 */}
+            ⚠️ 元素从 `<video>` 换成了 `<img>`（2026-10-29 素材转成动画 WebP 之后）：
+               动画 WebP 只有 `<img>` 能放。所以 `autoPlay` / `loop` / `muted` / `playsInline` /
+               `preload` 全部不再需要 —— 循环写在文件里（`-loop 0`），挂上 DOM 自己就跑。
+               原来那两个 effect（补 `muted`、被 CSS 藏起来时 `pause()`）也一并删了：
+               `<img>` 没有 `pause()`，动画 webp 的播放停不住。
+               代价是藏起来的那份也会继续解码（双份软解），已评估可接受，理由见常量处注释。
+               `draggable={false}` 防止用户拖拽画面拽出一张图来（`<video>` 时代不需要）。 */}
         <div className="workshop-scan-box shrink-0">
-          <video
-            ref={videoRef}
-            className="workshop-scan-video workshop-scan-video--light"
+          <img
+            className="workshop-scan-img workshop-scan-img--light"
             src={SCAN_ANIMATION}
-            autoPlay
-            loop
-            muted
-            playsInline
+            alt=""
             aria-hidden="true"
+            draggable={false}
           />
-          <video
-            ref={darkVideoRef}
-            className="workshop-scan-video workshop-scan-video--dark hidden"
+          <img
+            className="workshop-scan-img workshop-scan-img--dark hidden"
             src={SCAN_ANIMATION_DARK}
-            preload="metadata"
-            loop
-            muted
-            playsInline
+            alt=""
             aria-hidden="true"
+            draggable={false}
           />
         </div>
       </div>
