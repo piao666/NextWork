@@ -8,7 +8,7 @@ import type {
   ActivityResult,
   ActivitySlotResponse,
 } from '../../shared/activity/constants';
-import type { DistillationApi } from '../../shared/agentDistillation/contracts';
+import type { DistillationApi, InitialProfile } from '../../shared/agentDistillation/contracts';
 import type { AppUpdateActiveWorkloads, AppUpdateCheckResult, AppUpdateRuntimeState } from '../../shared/appUpdate/constants';
 import type {
   AsrTranscribeAudioRequest,
@@ -886,6 +886,8 @@ interface IElectronAPI {
       id?: string;
       name: string;
       initialRole?: string;
+      initialProfile?: InitialProfile;
+      imBindings?: string[];
       description?: string;
       usageExample?: string;
       systemPrompt?: string;

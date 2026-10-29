@@ -8,7 +8,7 @@ import {
   ActivityIpc,
 } from '../shared/activity/constants';
 import { AgentIpcChannel, AgentLegacyIdentityCleanupStatus } from '../shared/agent/constants';
-import { type DistillationInput, DistillationIpc, type ProfileSaveInput } from '../shared/agentDistillation/contracts';
+import { type DistillationInput, DistillationIpc, type InitialProfile, type ProfileSaveInput } from '../shared/agentDistillation/contracts';
 import { ApiIpcChannel } from '../shared/api/constants';
 import { AppIpcChannel } from '../shared/app/constants';
 import { AppSettingsIpc } from '../shared/appSettings/constants';
@@ -547,6 +547,8 @@ contextBridge.exposeInMainWorld('electron', {
       id?: string;
       name: string;
       initialRole?: string;
+      initialProfile?: InitialProfile;
+      imBindings?: string[];
       description?: string;
       systemPrompt?: string;
       identity?: string;

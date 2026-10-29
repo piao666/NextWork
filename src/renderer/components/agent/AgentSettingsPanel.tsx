@@ -9,7 +9,7 @@ import { useSelector } from 'react-redux';
 
 import { ProfileFile } from '../../../shared/agentDistillation/contracts';
 import { agentService } from '../../services/agent';
-import { useAgentCollaborationAutosave, waitForAgentCollaborationSave } from '../../services/agentCollaboration';
+import { waitForAgentCollaborationSave } from '../../services/agentCollaboration';
 import { unwrapDistillation } from '../../services/agentDistillation';
 import { i18nService } from '../../services/i18n';
 import { imService } from '../../services/im';
@@ -92,14 +92,11 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
     subagentAllowAgentIds: [] as string[],
   });
 
-  const collaboration = useAgentCollaborationAutosave({
-    agentId, revision: profileRevision, selectedAgentIds: subagentAllowAgentIds,
-    disabled: saving, onChange: setSubagentAllowAgentIds,
-    onSaved: (profile, agentIds) => {
-      setProfileRevision(profile.revision);
-      initialValuesRef.current.subagentAllowAgentIds = agentIds;
-    },
-  });
+  const handleToggleCollaboration = (collaboratorId: string) => {
+    if (saving || !profileRevision) return;
+    setSubagentAllowAgentIds(current => current.includes(collaboratorId)
+      ? current.filter(id => id !== collaboratorId) : [...current, collaboratorId]);
+  };
 
   const getChangedFields = useCallback((): string[] => {
     const init = initialValuesRef.current;
@@ -263,7 +260,7 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
   };
 
   const handleSave = async () => {
-    if (collaboration.saving) return;
+    if (saving || !profileRevision) return;
     // 与「我的员工」编辑页 / 新建数字员工弹窗同一套规则：名称、描述均为必填
     if (!name.trim() || !description.trim()) return;
     const changedFields = getChangedFields();
@@ -279,6 +276,7 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
         },
       }));
       setProfileRevision(saved.revision);
+      initialValuesRef.current.subagentAllowAgentIds = [...subagentAllowAgentIds];
       await agentService.refreshAgentConfiguration(agentId);
       if (changedFields.includes('identity')) {
         const cleanupResult = await agentService.cleanupLegacyIdentityBlock(agentId);
@@ -475,8 +473,8 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
       selectedAgentIds={subagentAllowAgentIds}
       hint={i18nService.t('employeeDistillCollaborationHint')}
       emptyText={i18nService.t('agentSubagentsEmpty')}
-      onToggle={collaboration.toggle}
-      saving={collaboration.saving}
+      onToggle={handleToggleCollaboration}
+      saving={saving}
       disabled={saving || !profileRevision}
       className="agent-settings-collaboration"
     />
@@ -697,7 +695,7 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
             <button
               type="button"
               onClick={handleSave}
-              disabled={!name.trim() || !description.trim() || saving || collaboration.saving}
+              disabled={!name.trim() || !description.trim() || saving || !profileRevision}
               className="agent-settings-save"
             >
               {saving ? i18nService.t('saving') : i18nService.t('save')}

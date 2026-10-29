@@ -10,7 +10,7 @@ import { useSelector } from 'react-redux';
 
 import { type DistillationJob, ProfileFile, type ProfileSnapshot } from '../../../shared/agentDistillation/contracts';
 import { agentService } from '../../services/agent';
-import { useAgentCollaborationAutosave, waitForAgentCollaborationSave } from '../../services/agentCollaboration';
+import { waitForAgentCollaborationSave } from '../../services/agentCollaboration';
 import { unwrapDistillation } from '../../services/agentDistillation';
 import { coworkService } from '../../services/cowork';
 import { findMissingInstalledSkillIds } from '../../services/employeeProtocol';
@@ -1670,15 +1670,11 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
   const [editedSkillIds, setEditedSkillIds] = useState<string[]>(agent.skillIds || []);
   const [editedSubagentAllowAgentIds, setEditedSubagentAllowAgentIds] = useState<string[]>(agent.subagentAllowAgentIds || []);
   const savedCollaborationIds = useRef<string[]>(agent.subagentAllowAgentIds || []);
-  const collaboration = useAgentCollaborationAutosave({
-    agentId: agent.id, revision: profileSnapshot && profileSnapshot.agentId === agent.id ? profileSnapshot.revision : '',
-    selectedAgentIds: editedSubagentAllowAgentIds, disabled: saving,
-    onChange: setEditedSubagentAllowAgentIds,
-    onSaved: (profile, agentIds) => {
-      setProfileSnapshot(profile);
-      savedCollaborationIds.current = agentIds;
-    },
-  });
+  const handleToggleCollaboration = (agentId: string) => {
+    if (saving || profileSnapshot?.agentId !== agent.id) return;
+    setEditedSubagentAllowAgentIds(current => current.includes(agentId)
+      ? current.filter(id => id !== agentId) : [...current, agentId]);
+  };
   const [activeTab, setActiveTab] = useState<'basic' | 'skills' | 'settings' | 'collaboration' | 'im'>('basic');
   const [settingsSubTab, setSettingsSubTab] = useState<'role' | 'identity' | 'soul' | 'user'>('role');
   const [imConfig, setImConfig] = useState<IMGatewayConfig | null>(null);
@@ -1813,7 +1809,6 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
   };
 
   const handleSave = async () => {
-    if (collaboration.saving) return;
     if (saving || !profileSnapshot || profileSnapshot.agentId !== agent.id) return;
     const trimmedName = editedName.trim();
     const trimmedDescription = editedDescription.trim();
@@ -1850,6 +1845,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
         },
       }));
       setProfileSnapshot(saved);
+      savedCollaborationIds.current = [...editedSubagentAllowAgentIds];
 
       const bindingsChanged =
         boundPlatforms.size !== initialBoundPlatforms.size ||
@@ -1880,7 +1876,6 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
   };
 
   const handleCancel = () => {
-    if (collaboration.saving) return;
     if (saving || !profileSnapshot || profileSnapshot.agentId !== agent.id) return;
     // 重置为原始�?
     setEditedName(agent.name || '');
@@ -2473,8 +2468,8 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
           selectedAgentIds={editedSubagentAllowAgentIds}
           hint={i18nService.t('employeeDistillCollaborationHint')}
           emptyText={i18nService.t('agentSubagentsEmpty')}
-          onToggle={collaboration.toggle}
-          saving={collaboration.saving}
+          onToggle={handleToggleCollaboration}
+          saving={saving}
           disabled={saving || profileSnapshot?.agentId !== agent.id}
           className="my-employee-collaboration"
         />
@@ -2595,8 +2590,8 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
 
         {(activeTab === 'basic' || activeTab === 'settings' || activeTab === 'collaboration') && (
           <div className="employee-form-actions employee-installed-footer">
-            <button type="button" onClick={handleCancel} disabled={saving || collaboration.saving || profileSnapshot?.agentId !== agent.id}>{i18nService.t('cancel')}</button>
-            <button type="button" onClick={handleSave} disabled={saving || collaboration.saving || profileSnapshot?.agentId !== agent.id || !editedName.trim() || !editedDescription.trim()}>{i18nService.t('save')}</button>
+            <button type="button" onClick={handleCancel} disabled={saving || profileSnapshot?.agentId !== agent.id}>{i18nService.t('cancel')}</button>
+            <button type="button" onClick={handleSave} disabled={saving || profileSnapshot?.agentId !== agent.id || !editedName.trim() || !editedDescription.trim()}>{i18nService.t('save')}</button>
           </div>
         )}
       </div>

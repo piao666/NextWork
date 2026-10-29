@@ -7,7 +7,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useSelector } from 'react-redux';
 
-import { DISTILLATION_EXTENSIONS, type DistillationJob, DistillationLimits, DistillationStatus, isDistillationActive } from '../../../shared/agentDistillation/contracts';
+import { DISTILLATION_EXTENSIONS, type DistillationJob, DistillationLimits, DistillationStatus, type InitialProfile, isDistillationActive, ProfileFile } from '../../../shared/agentDistillation/contracts';
 import { agentService } from '../../services/agent';
 import { unwrapDistillation, useDistillationJobs } from '../../services/agentDistillation';
 import { agentFormCreationRequest } from '../../services/agentFormCreation';
@@ -48,6 +48,13 @@ const SettingsSection = {
 
 type SettingsSection = typeof SettingsSection[keyof typeof SettingsSection];
 
+const settingsProfileFiles: Record<SettingsSection, ProfileFile> = {
+  [SettingsSection.Role]: ProfileFile.Agents,
+  [SettingsSection.Identity]: ProfileFile.Identity,
+  [SettingsSection.Soul]: ProfileFile.Soul,
+  [SettingsSection.User]: ProfileFile.User,
+};
+
 const FileUploadStatus = {
   Uploading: 'uploading',
   Success: 'success',
@@ -83,7 +90,7 @@ const MAX_FILE_COUNT = DistillationLimits.FileCount;
 const MAX_FILE_SIZE = DistillationLimits.FileBytes;
 const ACCEPTED_FILE_EXTENSIONS = new Set(DISTILLATION_EXTENSIONS);
 
-const MULTI_INSTANCE_PLATFORMS: ReadonlySet<string> = new Set(['dingtalk', 'feishu', 'qq', 'wecom', 'nim', 'telegram', 'discord', 'popo']);
+const MULTI_INSTANCE_PLATFORMS: ReadonlySet<string> = new Set(['dingtalk', 'feishu', 'qq', 'wecom', 'nim', 'telegram', 'discord', 'popo', 'email']);
 
 const getFileExtension = (fileName: string): string => fileName.split('.').pop()?.toLowerCase() || '';
 
@@ -120,14 +127,15 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
   const [taskPlan, setTaskPlan] = useState('');
   const [materialNote, setMaterialNote] = useState('');
   const [experienceFiles, setExperienceFiles] = useState<ExperienceFile[]>([]);
-  const [settingsValues] = useState<Record<SettingsSection, string>>(createSettingsValues);
+  const [settingsValues, setSettingsValues] = useState<Record<SettingsSection, string>>(createSettingsValues);
+  const [initialProfile, setInitialProfile] = useState<InitialProfile>({});
   const [isDragging, setIsDragging] = useState(false);
   const [errorToast, setErrorToast] = useState<string | null>(null);
   const [fileRequirementsTooltip, setFileRequirementsTooltip] = useState<TooltipPosition | null>(null);
   const [skillIds, setSkillIds] = useState<string[]>([]);
   const [collaboratorAgentIds, setCollaboratorAgentIds] = useState<string[]>([]);
   const [imConfig, setImConfig] = useState<IMGatewayConfig | null>(null);
-  const [boundPlatforms] = useState<Set<string>>(new Set());
+  const [boundPlatforms, setBoundPlatforms] = useState<Set<string>>(new Set());
 
   const resetForm = useCallback(() => {
     requestId.current = crypto.randomUUID();
@@ -147,6 +155,10 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
     setFileRequirementsTooltip(null);
     setSkillIds([]);
     setCollaboratorAgentIds([]);
+    setSettingsValues(createSettingsValues());
+    setInitialProfile({});
+    setBoundPlatforms(new Set());
+    setImConfig(null);
   }, []);
 
   useEffect(() => {
@@ -166,9 +178,11 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
 
   useEffect(() => {
     if (!isOpen) return;
+    let active = true;
     void imService.loadConfig().then((config) => {
-      if (config) setImConfig(config);
+      if (active && config) setImConfig(config);
     });
+    return () => { active = false; };
   }, [isOpen]);
 
   if (!isOpen) return null;
@@ -246,7 +260,8 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
       const model = selectedModel ? toOpenClawModelRef(selectedModel) : '';
       if (selectedModel && !model) throw new Error(i18nService.t('distillation.error.model_unavailable'));
       if (!experienceFiles.length) {
-        const agent = await agentService.createAgent(agentFormCreationRequest({ name, goal, taskPlan, model, icon, skillIds, collaboratorAgentIds }));
+        const agent = await agentService.createAgent(agentFormCreationRequest({ name, goal, taskPlan, model, icon, skillIds, collaboratorAgentIds,
+          initialProfile, imBindings: [...boundPlatforms] }));
         if (!agent) throw new Error(i18nService.t('agentCreateFailed'));
         onCreated?.(agent.id);
         if (requestId.current === submittedRequestId) onClose();
@@ -256,6 +271,7 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
         requestId: submittedRequestId, name: name.trim(), goal: goal.trim(), taskPlan,
         model,
         icon, skillIds, collaboratorAgentIds,
+        initialProfile, imBindings: [...boundPlatforms],
         files: experienceFiles.map(item => ({
           path: window.electron.dialog.getPathForFile?.(item.file) ?? '', name: item.file.name,
           note: materialNote.slice(0, DistillationLimits.Note),
@@ -285,7 +301,12 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
     });
   };
 
-  const toggleIMBinding = () => setErrorToast(i18nService.t('distillation.imAfter'));
+  const toggleIMBinding = (bindingKey: string) => setBoundPlatforms(current => {
+    const next = new Set(current);
+    if (next.has(bindingKey)) next.delete(bindingKey);
+    else next.add(bindingKey);
+    return next;
+  });
 
   const toggleCollaborator = (agentId: string) => {
     setCollaboratorAgentIds((current) => (
@@ -454,7 +475,12 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
               ))}
             </div>
             <div className="employee-distill-settings-editor">
-              <textarea value={currentSettingsValue} readOnly />
+              <textarea value={currentSettingsValue} maxLength={currentSettings.limit} aria-label={currentSettings.label}
+                disabled={starting || Boolean(jobId)} onChange={event => {
+                  const value = event.target.value;
+                  setSettingsValues(current => ({ ...current, [activeSettingsSection]: value }));
+                  setInitialProfile(current => ({ ...current, [settingsProfileFiles[activeSettingsSection]]: value }));
+                }} />
               <span>{currentSettingsValue.length}/{currentSettings.limit}</span>
             </div>
           </div>
@@ -509,7 +535,6 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
         {activeTab === DistillTab.IM && (
           <div className="employee-distill-selection-page employee-distill-im-page">
             <p className="employee-distill-im-hint">{i18nService.t('agentIMBindHint')}</p>
-            <p>{i18nService.t('distillation.imAfter')}</p>
             <div className="employee-distill-im-list">
               {getVisibleIMPlatforms(i18nService.getLanguage()).flatMap((platform) => {
                 const logo = PlatformRegistry.get(platform).logo;
@@ -520,7 +545,7 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
                     const bindingKey = `${platform}:${instance.instanceId}`;
                     const bound = boundPlatforms.has(bindingKey);
                     return (
-                      <button key={bindingKey} type="button" className="employee-distill-im-row" role="switch" aria-checked={bound} onClick={() => toggleIMBinding()}>
+                      <button key={bindingKey} type="button" className="employee-distill-im-row" role="switch" aria-checked={bound} disabled={starting || Boolean(jobId)} onClick={() => toggleIMBinding(bindingKey)}>
                         <img src={logo} alt="" />
                         <span><strong>{i18nService.t(platform)}</strong><small>{instance.instanceName}</small></span>
                         <span className="employee-distill-switch" aria-checked={bound}><span /></span>
@@ -530,7 +555,7 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
                 }
                 const bound = boundPlatforms.has(platform);
                 return [(
-                  <button key={platform} type="button" className="employee-distill-im-row" role="switch" aria-checked={bound} aria-disabled={!configured} disabled={!configured} onClick={() => toggleIMBinding()}>
+                  <button key={platform} type="button" className="employee-distill-im-row" role="switch" aria-checked={bound} aria-disabled={!configured} disabled={!configured || starting || Boolean(jobId)} onClick={() => toggleIMBinding(platform)}>
                     <img src={logo} alt="" />
                     <span><strong>{i18nService.t(platform)}</strong>{!configured && <small>{i18nService.t('agentIMNotConfiguredHint')}</small>}</span>
                     {configured ? <span className="employee-distill-switch" aria-checked={bound}><span /></span> : <em>{i18nService.t('agentIMNotConfigured')}</em>}
