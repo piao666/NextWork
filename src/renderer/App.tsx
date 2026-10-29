@@ -34,6 +34,7 @@ import NewUserOnboardingOverlay, {
 } from './components/NewUserOnboardingOverlay';
 import { ScheduledTasksView } from './components/scheduledTasks';
 import Settings, { type SettingsOpenOptions } from './components/Settings';
+import AccountSecuritySuccessToast from './components/settings/AccountSecuritySuccessToast';
 import Sidebar from './components/Sidebar';
 // import { SitesView } from './components/sites'; // [网站功能已注释]
 import { SkillsAndConnectorsView, SkillsConnectorsSection } from './components/skillsAndConnectors';
@@ -194,6 +195,8 @@ const [mainView, setMainView] = useState<'cowork' | 'skills' | 'scheduledTasks' 
   const [initError, setInitError] = useState<string | null>(null);
   const [initErrorDetail, setInitErrorDetail] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [accountSecuritySuccessMessage, setAccountSecuritySuccessMessage] = useState<string | null>(null);
+  const closeAccountSecuritySuccess = useCallback(() => setAccountSecuritySuccessMessage(null), []);
   const [, forceLanguageRefresh] = useState(0);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [sidebarWidth, setSidebarWidth] = useState(DEFAULT_SIDEBAR_WIDTH);
@@ -237,6 +240,7 @@ const initPassRunningRef = useRef(false);
   const isPortalLoggedIn = useSelector((state: RootState) => state.auth.isLoggedIn);
   const authUser = useSelector((state: RootState) => state.auth.user);
   const isCustomLoggedIn = useSelector((state: RootState) => state.login.isLoggedIn);
+  const enterpriseLoginUser = useSelector((state: RootState) => state.login.userInfo);
   const isLoggedIn = isPortalLoggedIn || isCustomLoggedIn;
 
   const { logoUrl, systemName } = useEnterpriseLogo();
@@ -1913,6 +1917,9 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
             data-skin-management-frame={mainView !== 'cowork' ? 'true' : undefined}
             className="relative h-full min-h-0 rounded-xl border border-border bg-white dark:bg-[#0F1117] overflow-hidden"
           >
+            {accountSecuritySuccessMessage && (
+              <AccountSecuritySuccessToast message={accountSecuritySuccessMessage} onClose={closeAccountSecuritySuccess} />
+            )}
             <div className="flex h-full flex-col">
               <div className="flex-1 min-h-0">
                 {mainView !== 'cowork' && (
@@ -2023,6 +2030,8 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
       {showSettings && (
         <Settings
           onClose={handleCloseSettings}
+          accountSecurityUserKey={isCustomLoggedIn && !showLoginView ? `${enterpriseLoginUser?.id}:${enterpriseLoginUser?.deptId}` : undefined}
+          onAccountSecuritySuccess={setAccountSecuritySuccessMessage}
           onStartAiSkin={handleStartAiSkinFromSettings}
           initialTab={settingsOptions.initialTab}
           initialTabRequestId={settingsOptions.requestId}

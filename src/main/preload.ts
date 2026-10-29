@@ -9,6 +9,7 @@ import {
 } from '../shared/activity/constants';
 import { AgentIpcChannel, AgentLegacyIdentityCleanupStatus } from '../shared/agent/constants';
 import { type DistillationInput, DistillationIpc, type ProfileSaveInput } from '../shared/agentDistillation/contracts';
+import { ApiIpcChannel } from '../shared/api/constants';
 import { AppIpcChannel } from '../shared/app/constants';
 import { AppSettingsIpc } from '../shared/appSettings/constants';
 import { AppUpdateIpc } from '../shared/appUpdate/constants';
@@ -315,7 +316,9 @@ contextBridge.exposeInMainWorld('electron', {
       method: string;
       headers: Record<string, string>;
       body?: string;
-    }) => ipcRenderer.invoke('api:fetch', options),
+      noAuth?: boolean;
+      timeoutMs?: number;
+    }) => ipcRenderer.invoke(ApiIpcChannel.Fetch, options),
 
     // 流式 API 请求
     stream: (options: {

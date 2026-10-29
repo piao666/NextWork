@@ -1,7 +1,14 @@
 import { afterEach, expect, test, vi } from 'vitest';
 
+import { EnterpriseAuthEndpoint } from '../../shared/auth/enterpriseAuth';
 import { configService } from './config';
-import { getEmployeeCascadeUrl } from './endpoints';
+import {
+  getEmployeeCascadeUrl,
+  getEnterpriseContractCreditUrl,
+  getPasswordLoginUrl,
+  getSmsLoginUrl,
+  getUpdateOwnPasswordUrl,
+} from './endpoints';
 
 const mockTestMode = (testMode: boolean) => {
   vi.spyOn(configService, 'getConfig').mockReturnValue({
@@ -11,6 +18,30 @@ const mockTestMode = (testMode: boolean) => {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+});
+
+test.each(['test', 'prod'])('enterprise contract credit uses the login backend in %s', environment => {
+  vi.stubEnv('NEXTWORK_API_ENV', environment);
+  const credit = new URL(getEnterpriseContractCreditUrl(300));
+  expect(credit.origin).toBe(new URL(getSmsLoginUrl()).origin);
+  expect(credit.pathname).toBe('/admin-api/contract/contract/credit');
+  expect(Object.fromEntries(credit.searchParams)).toEqual({ enterpriseId: '300', group_name: 'nextclaw' });
+});
+
+test.each([
+  ['test', 'zs-admin-test.maas.com.cn'],
+  ['prod', 'zs-admin.maas.com.cn'],
+])('password endpoints follow the SMS authentication environment %s', (environment, hostname) => {
+  vi.stubEnv('NEXTWORK_API_ENV', environment);
+  const login = new URL(getPasswordLoginUrl());
+  const update = new URL(getUpdateOwnPasswordUrl());
+  const sms = new URL(getSmsLoginUrl());
+  expect(login.hostname).toBe(hostname);
+  expect(update.origin).toBe(sms.origin);
+  expect(login.origin).toBe(sms.origin);
+  expect(login.pathname).toBe(EnterpriseAuthEndpoint.PasswordLogin);
+  expect(update.pathname).toBe(EnterpriseAuthEndpoint.UpdateOwnPassword);
 });
 
 // 2026-10-26：原先这里还有 4 个用例断言网易门户 URL

@@ -3,10 +3,11 @@
  * 后续新增的业务接口也应在此文件中配置。
  */
 
+import { EnterpriseAuthEndpoint } from '../../shared/auth/enterpriseAuth';
 import {
+  type NextworkAppProfile,
   normalizeNextworkApiEnv,
   normalizeNextworkAppProfile,
-  type NextworkAppProfile,
 } from '../../shared/runtimeEnvironment';
 import { configService } from './config';
 
@@ -222,17 +223,19 @@ export const getEnterpriseRegisterUrl = () => isTestMode()
   : 'http://nextwork.maas.com.cn/register';
 
 // NextClaw 自定义登录接口
-export const getSendSmsCodeUrl = () => isEnterpriseAuthTestMode()
-  ? 'https://zs-admin-test.maas.com.cn/admin-api/system/auth/send-sms-code'
-  : 'https://zs-admin.maas.com.cn/admin-api/system/auth/send-sms-code';
+const getEnterpriseAuthBaseUrl = () => isEnterpriseAuthTestMode()
+  ? 'https://zs-admin-test.maas.com.cn'
+  : 'https://zs-admin.maas.com.cn';
 
-export const getSmsLoginUrl = () => isEnterpriseAuthTestMode()
-  ? 'https://zs-admin-test.maas.com.cn/admin-api/system/auth/sms-login'
-  : 'https://zs-admin.maas.com.cn/admin-api/system/auth/sms-login';
-
-export const getSmsLoginConfirmUrl = () => isEnterpriseAuthTestMode()
-  ? 'https://zs-admin-test.maas.com.cn/admin-api/system/auth/sms-login-confirm'
-  : 'https://zs-admin.maas.com.cn/admin-api/system/auth/sms-login-confirm';
+export const getSendSmsCodeUrl = () => `${getEnterpriseAuthBaseUrl()}${EnterpriseAuthEndpoint.SendSmsCode}`;
+export const getSmsLoginUrl = () => `${getEnterpriseAuthBaseUrl()}${EnterpriseAuthEndpoint.SmsLogin}`;
+export const getSmsLoginConfirmUrl = () => `${getEnterpriseAuthBaseUrl()}${EnterpriseAuthEndpoint.SmsLoginConfirm}`;
+export const getPasswordLoginUrl = () => `${getEnterpriseAuthBaseUrl()}${EnterpriseAuthEndpoint.PasswordLogin}`;
+export const getUpdateOwnPasswordUrl = () => `${getEnterpriseAuthBaseUrl()}${EnterpriseAuthEndpoint.UpdateOwnPassword}`;
+export const getEnterpriseContractCreditUrl = (enterpriseId: number) => {
+  const params = new URLSearchParams({ enterpriseId: String(enterpriseId), group_name: 'nextclaw' });
+  return `${getEnterpriseAuthBaseUrl()}/admin-api/contract/contract/credit?${params.toString()}`;
+};
 
 export const getLogoutUrl = () => isEnterpriseAuthTestMode()
   ? 'https://zs-admin-test.maas.com.cn/admin-api/system/auth/logout'

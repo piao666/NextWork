@@ -1,13 +1,16 @@
 import { createSlice, PayloadAction } from '@reduxjs/toolkit';
+import type { EnterpriseTokenExpiry } from '@shared/auth/enterpriseAuth';
+import type { EnterprisePaymentConfig } from '@shared/enterpriseAccount/types';
 
 export interface UserInfo {
   id: string;
   phone: string;
+  username?: string;
   nickname?: string;
   avatar?: string;
   token?: string;
   refreshToken?: string;
-  expiresTime?: string;
+  expiresTime?: EnterpriseTokenExpiry;
   deptId?: string; // 部门ID
   
   // 多企业登录新增字段
@@ -17,6 +20,7 @@ export interface UserInfo {
   role?: string;               // 当前角色（如：企业管理、普通角色、财务管理等）
   roleId?: number;             // 当前角色ID（用于权限判断）
   computeBalance?: number;     // 企业算力余额
+  paymentConfig?: EnterprisePaymentConfig;
 }
 
 // 企业身份信息
@@ -51,7 +55,7 @@ const loginSlice = createSlice({
   reducers: {
     setLoading: (state, action: PayloadAction<boolean>) => {
       state.isLoading = action.payload;
-      state.error = null;
+      if (action.payload) state.error = null;
     },
     loginSuccess: (state, action: PayloadAction<UserInfo>) => {
       state.isLoggedIn = true;

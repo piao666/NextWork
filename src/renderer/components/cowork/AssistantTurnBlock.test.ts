@@ -2,10 +2,41 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, test } from 'vitest';
 
+import { CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
 import { i18nService } from '../../services/i18n';
 import type { CoworkMessage } from '../../types/cowork';
 import AssistantTurnBlock, { ActivityIndicator } from './AssistantTurnBlock';
 import type { ConversationTurn } from './messageDisplayUtils';
+
+test.each([
+  CoworkErrorI18nKey.InsufficientBalance,
+  CoworkErrorI18nKey.EnterpriseInsufficientBalance,
+  CoworkErrorI18nKey.EnterpriseInsufficientCredit,
+  CoworkErrorI18nKey.QuotaExhausted,
+  CoworkErrorI18nKey.FreeQuotaExhausted,
+])('postpaid %s preserves the ordinary error markup and only changes the copy', content => {
+  const systemMessage: CoworkMessage = {
+    id: 'payment-error',
+    type: 'system',
+    content,
+    timestamp: 1,
+    metadata: { isError: true },
+  };
+  const turn: ConversationTurn = {
+    id: 'payment-turn',
+    userMessage: null,
+    assistantItems: [{ type: 'system', message: systemMessage }],
+  };
+  const prepaid = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
+  const postpaid = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn, isPostpaid: true }));
+
+  expect(prepaid).toContain(i18nService.t('coworkErrorEnterpriseInsufficientBalance'));
+  expect(postpaid).toContain('您的企业使用授信额度不足，请联系商务人员');
+  expect(postpaid).not.toContain('充值');
+  expect(postpaid).toBe(prepaid
+    .replace(i18nService.t('coworkErrorEnterpriseInsufficientBalance'), i18nService.t('coworkErrorEnterpriseInsufficientCredit'))
+    .replace(i18nService.t('coworkCreditQuotaBannerDescription'), i18nService.t('coworkEnterpriseCreditBannerDescription')));
+});
 
 // 2026-10-26：流式轮次里的思考块也默认收起（原先恒展开，用户反馈「对话过程中
 // 思考内容直接输出出来了」），箭头常驻可见 —— 所以这里断言正文不外露、箭头在。

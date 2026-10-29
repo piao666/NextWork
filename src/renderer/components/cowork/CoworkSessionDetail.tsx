@@ -44,6 +44,7 @@ import {
 import type { CoworkSkillPlacement } from '../../../shared/cowork/skillPlacement';
 import { ShareDeploymentCandidateSource } from '../../../shared/shareDeployment/constants';
 import { resolveArtifactAutoPreviewEnabled } from '../../config';
+import { selectIsPostpaidEnterpriseAccount } from '../../features/enterpriseAccount/selectors';
 import { agentService } from '../../services/agent';
 import {
   collectSessionArtifacts,
@@ -1398,6 +1399,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const isWindows = window.electron?.platform === 'win32';
   const currentSession = useSelector(selectCurrentSession);
   const isStreaming = useSelector(selectIsStreaming);
+  const isPostpaid = useSelector(selectIsPostpaidEnterpriseAccount);
   const currentActivity = useSelector(selectCurrentActivity);
   const currentActivityTimeline = useSelector(selectCurrentActivityTimeline);
   // 「需要用户确认」的三类系统交互（提问 / 执行权限 / 计划确认）统一内联在
@@ -4442,7 +4444,7 @@ if (isAgentBrowserPreviewTabOpen) {
       }, delayMs);
       scrollToBottomSettleTimersRef.current.push(timer);
     });
-  }, [clearScrollToBottomSettleTimers, currentSession?.id, currentSession?.messages.length, currentSession?.totalMessages, isStreaming, updateShouldAutoScroll]);
+  }, [clearScrollToBottomSettleTimers, currentSession?.id, updateShouldAutoScroll]);
 
   const handleScrollToBottomWheel = useCallback((event: React.WheelEvent<HTMLButtonElement>) => {
     const container = scrollContainerRef.current;
@@ -4669,7 +4671,7 @@ if (isAgentBrowserPreviewTabOpen) {
 
     currentRailIndexRef.current = railIndex;
     setCurrentRailIndex(railIndex);
-  }, [currentSession?.id, currentSession?.messages.length, currentSession?.totalMessages, isStreaming, updateShouldAutoScroll]);
+  }, [currentSession?.id, updateShouldAutoScroll]);
 
   // lastMessageContent and messagesLength are now sourced from memoized
   // selectors (selectLastMessageContent / selectCurrentMessagesLength)
@@ -4946,7 +4948,7 @@ if (isAgentBrowserPreviewTabOpen) {
     // 2026-09-29 补：sessionId 只喂给「错误条没弹」那条日志（用户要求方便下次报错
     // 回收、快速定位），不参与判断。所以依赖里加上 currentSession?.id —— 它是会话
     // 自身的标识，一个会话内不变，不会引起多余重算。
-    const resolved = resolveActiveCoworkError(messages, { sessionId: currentSession?.id });
+    const resolved = resolveActiveCoworkError(messages, { sessionId: currentSession?.id, isPostpaid });
     if (resolved && resolved.messageId === dismissedErrorMessageId) return null;
     // 已经处理过的超限错误（点过 ❌ 或「新建对话」）不再当活动错误 —— 这是「切换会话
     // 再点回来，卡片不许复活」的判据。与上面那条 dismissedErrorMessageId 分工不同：
@@ -4954,7 +4956,7 @@ if (isAgentBrowserPreviewTabOpen) {
     if (resolved && resolvedOutputLimitMessageIds.has(resolved.messageId)) return null;
     if (resolved) return resolved;
     return null;
-  }, [currentSession?.id, dismissedErrorMessageId, messages, resolvedOutputLimitMessageIds]);
+  }, [currentSession?.id, dismissedErrorMessageId, isPostpaid, messages, resolvedOutputLimitMessageIds]);
   // 这条活动错误是不是定时任务跑出来的（有 jobId）。有的话错误条按钮走「重新运行
   // 该任务」（见 handleRerunScheduledTask），没有才是普通的「重试」。
   const errorBarCronJobId = activeError?.cronJobId ?? null;
@@ -5258,7 +5260,7 @@ if (isAgentBrowserPreviewTabOpen) {
       finishResend();
       return false;
     }
-  }, [activeError, beginErrorBarResend, buildSkillRoutingFromSelection, messages, onContinue]);
+  }, [beginErrorBarResend, buildSkillRoutingFromSelection, messages, onContinue]);
 
   /**
    * 错误条上的「重试」按钮：点一下 = 把上一条用户消息原样再发一次（动作本身全在
@@ -6121,6 +6123,7 @@ if (isAgentBrowserPreviewTabOpen) {
       return (
         <div data-export-role="assistant-block">
           <AssistantTurnBlock
+            isPostpaid={isPostpaid}
             turn={{
               id: 'streaming-only',
               userMessage: null,
@@ -6200,6 +6203,7 @@ if (isAgentBrowserPreviewTabOpen) {
             >
               <AssistantTurnBlock
                 turn={turn}
+                isPostpaid={isPostpaid}
                 artifacts={turnArtifacts}
                 resolveLocalFilePath={resolveLocalFilePath}
                 mapDisplayText={mapDisplayText}

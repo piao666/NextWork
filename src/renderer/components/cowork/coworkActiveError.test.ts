@@ -20,6 +20,36 @@ const idleTimeoutError = (id: string): CoworkMessage => message({
   metadata: { error: 'LLM idle timeout', isError: true },
 });
 
+test('postpaid active and historical errors change only the balance title', () => {
+  const userMessage = message({ id: 'postpaid-user', type: 'user', content: '生成报告' });
+  const errorMessage = message({
+    id: 'postpaid-error',
+    type: 'system',
+    content: CoworkErrorI18nKey.InsufficientBalance,
+    metadata: {
+      isError: true,
+      error: 'insufficient_balance',
+      errorDetail: { httpCode: '402', rawErrorPreview: 'insufficient_balance' },
+    },
+  });
+  const messages = [userMessage, errorMessage];
+  const prepaid = resolveActiveCoworkError(messages, { isPostpaid: false });
+  const postpaid = resolveActiveCoworkError(messages, { isPostpaid: true });
+  expect(prepaid).not.toBeNull();
+  expect(prepaid?.title).toBe(i18nService.t('coworkErrorEnterpriseInsufficientBalance'));
+  expect(postpaid).toEqual({
+    ...prepaid,
+    title: '您的企业使用授信额度不足，请联系商务人员',
+  });
+  expect(resolveCoworkErrorGroupDisplay([errorMessage], {
+    turnStart: userMessage,
+    isPostpaid: true,
+  })).toEqual({
+    ...resolveCoworkErrorGroupDisplay([errorMessage], { turnStart: userMessage }),
+    title: postpaid?.title,
+  });
+});
+
 test('尾部有未处理的错误时才给出可重试的错误状态', () => {
   const result = resolveActiveCoworkError([
     message({ id: 'u1', type: 'user', content: '帮我看下这个' }),

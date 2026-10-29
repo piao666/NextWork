@@ -1,3 +1,4 @@
+import { EnterpriseAuthEndpoint } from '../../shared/auth/enterpriseAuth';
 const LOG_PREVIEW_MAX_CHARS = 400;
 const MAX_LOG_ARRAY_ITEMS = 10;
 const MAX_LOG_OBJECT_KEYS = 20;
@@ -137,6 +138,27 @@ export function serializeForLog(value: unknown, maxChars = LOG_PREVIEW_MAX_CHARS
   }
 }
 
+export function serializeApiPayloadForLog(url: string, payload: unknown): string {
+  try {
+    const pathname = new URL(url).pathname;
+    if (pathname.startsWith('/admin-api/system/auth/')
+      || pathname.startsWith('/api/auth/')
+      || pathname === EnterpriseAuthEndpoint.UpdateOwnPassword
+      || pathname === EnterpriseAuthEndpoint.User) {
+      return REDACTED_VALUE;
+    }
+    if (typeof payload === 'string') {
+      try {
+        return serializeForLog(JSON.parse(payload));
+      } catch {
+        return REDACTED_VALUE;
+      }
+    }
+    return serializeForLog(payload);
+  } catch {
+    return REDACTED_VALUE;
+  }
+}
 export function sanitizeUrlForLog(value: string): string {
   try {
     const url = new URL(value);

@@ -35,6 +35,7 @@ import type { ScheduledTask } from '../scheduledTask/types';
 import {
   AgentId,
 } from '../shared/agent/constants';
+import { ApiIpcChannel } from '../shared/api/constants';
 import { AppIpcChannel } from '../shared/app/constants';
 import { AppSettingsAutoLaunchErrorCode, AppSettingsIpc } from '../shared/appSettings/constants';
 import { type AppUpdateActiveWorkloads, AppUpdateIpc } from '../shared/appUpdate/constants';
@@ -555,7 +556,7 @@ import {
 import { migrateMainAgentWorkspace } from './libs/openclawWorkspaceMigration';
 import { resolveLegacyOpenClawWorkspacePath } from './libs/openclawWorkspacePathMigration';
 import { ensurePythonRuntimeReady } from './libs/pythonRuntime';
-import { sanitizeUrlForLog, serializeForLog } from './libs/sanitizeForLog';
+import { sanitizeUrlForLog, serializeApiPayloadForLog, serializeForLog } from './libs/sanitizeForLog';
 import { hasCompleteServerModelDefaults, ServerModelSyncRecovery } from './libs/serverModelSyncRecovery';
 import { packageNodeServiceDeployment } from './libs/shareDeployment/nodeServiceDeploymentPackager';
 import {
@@ -17644,7 +17645,7 @@ if (sessionAgentId !== 'main') {
 
   // API 代理处理程序 - 解决 CORS 问题
   ipcMain.handle(
-    'api:fetch',
+    ApiIpcChannel.Fetch,
     async (
       _event,
       options: {
@@ -17658,7 +17659,7 @@ if (sessionAgentId !== 'main') {
     ) => {
       const sanitizedUrl = sanitizeUrlForLog(options.url);
       console.log(
-        `[api:fetch] ${options.method} ${sanitizedUrl}, headers: ${serializeForLog(options.headers)}, body: ${options.body}`,
+        `[api:fetch] ${options.method} ${sanitizedUrl}, headers: ${serializeForLog(options.headers)}, body: ${serializeApiPayloadForLog(options.url, options.body)}`,
       );
 
       const doFetch = async (headers: Record<string, string>) => {
@@ -17719,9 +17720,12 @@ if (sessionAgentId !== 'main') {
 
         const response = await fetchSession.fetch(options.url, {
           method: options.method,
-          headers,
+          headers: options.noAuth
+            ? Object.fromEntries(Object.entries(headers).filter(([name]) => !['authorization', 'proxy-authorization', 'cookie'].includes(name.toLowerCase())))
+            : headers,
           body: options.body,
           signal: timeoutSignal,
+          ...(options.noAuth ? { credentials: 'omit' as const } : {}),
         });
 
         const contentType = response.headers.get('content-type') || '';
@@ -17756,7 +17760,7 @@ if (sessionAgentId !== 'main') {
         let result = await doFetch(options.headers);
         console.log(
           `[api:fetch] ${options.method} ${sanitizedUrl} -> ${result.status} ${result.statusText}`,
-          typeof result.data === 'object' ? JSON.stringify(result.data) : result.data,
+          serializeApiPayloadForLog(options.url, result.data),
         );
 
         // Auto-retry once for Copilot 401/403
