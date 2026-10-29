@@ -382,6 +382,21 @@ const FORCE_EMPTY_PROPOSALS = false;
 /** `FORCE_EMPTY_PROPOSALS` 用，避免每次渲染新建空数组把下游 memo 打穿。 */
 const EMPTY_PROPOSALS: SkillProposalManifestEntry[] = [];
 
+/**
+ * 【2026-10-29】修订锁的兜底超时（10 分钟）。
+ *
+ * 修订锁的正常出口是 `cowork:stream:complete` / `cowork:stream:error`（见下面那个 effect）。
+ * 但这两种信标都有可能**整份丢失**：主进程 `isPrewarmTurn` 的轮次不发 complete、
+ * 引擎硬重启会把在跑的 run 掐掉而不发 error、界面在此期间被卸载重挂也不会补发。
+ * 一旦丢了，那颗「修改」按钮就永远灰着 —— 比误锁更糟。所以再压一道时间上限：
+ * 到点无条件放行，让用户自己去点，真撞上乐观锁会按既有口径静默留痕。
+ *
+ * 取值依据：`REQUEST_REVISION_TIMEOUT_MS`（主进程 IPC 超时）是 2 分钟，只是**建 run**；
+ * 引擎侧一个修订 agent run 含模型多轮工具调用，现场最长见过 6 分多钟（压缩阶段 364s）。
+ * 10 分钟足够覆盖正常耗时，又不至于让用户对着灰按钮干等。
+ */
+const REVISION_LOCK_TIMEOUT_MS = 10 * 60_000;
+
 /** 「待处理」是卡片流（引擎 today），「看板」是列表详情（引擎 board）。 */
 type WorkshopTabKey = 'pending' | 'board';
 
@@ -485,6 +500,32 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [adjustTarget, setAdjustTarget] = useState<SkillProposalManifestEntry | null>(null);
   const [submittingRevision, setSubmittingRevision] = useState(false);
+  /**
+   * 【2026-10-29】正在执行的修订 run 台账：`proposalId -> { sessionId, startedAt }`。
+   *
+   * 背景（用户报的「第三次修改没有自动关闭 就没有生效」）：`submittingRevision` 只在
+   * `requestRevision` 这一次 IPC 往返期间为 true，而修订本身是引擎侧**一整个 agent run**
+   * （`forwardSkillWorkshopRevisionToChatSend` 转成 `chat.send`，`queueMode:"followup"`，
+   * 几十秒到几分钟）。ACK 一回来按钮就恢复可点 ⇒ 用户连点三次，三个修订 run 排进
+   * **同一个会话**的 followup 队列，第三个要等前两个跑完，看起来就是「没生效」。
+   *
+   * 引擎侧没有「这条提案有没有修订在跑」的查询接口（`skills.proposals.requestRevision`
+   * 只校验 status 与 hash，见 openclaw/src/gateway/server-methods/skills.ts），
+   * 渲染层也没有查会话忙闲的 IPC ⇒ 只能自己记账、自己解锁。
+   *
+   * 解锁信标用 `cowork:stream:complete` 的 `sessionId`：`resolveRevisionSession` 返回的就是
+   * 它，而主进程 `runtime.on('complete', (sessionId, ...))` 推的就是同一个 id
+   * （main.ts 的 `cowork:stream:complete` 转发）。
+   *
+   * ⚠️ `sessionId` 会**被多条提案共用**（`App.tsx` 的 `handleResolveRevisionSession` 复用
+   * `currentSessionId`）。解锁时按 `sessionId` 匹配、把**所有**挂着它的提案一起放行：
+   * 那一个 run 结束不代表别的提案也被改好了，但它们本来就排在这同一队列里，
+   * 逐个精确归属做不到（complete 只带 sessionId 不带 runId）。
+   * 宁可一起放行 + 立刻强刷 detail（拿到最新 revisionHash），也不要留一串永远灰的按钮。
+   */
+  const [revisionRuns, setRevisionRuns] = useState<
+    Record<string, { sessionId: string; startedAt: number }>
+  >({});
   const [busy, setBusy] = useState(false);
 
   const [toast, setToast] = useState<string | null>(null);
@@ -522,6 +563,24 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
       : pendingProposals[Math.min(Math.max(boardIndex, 0), pendingProposals.length - 1)];
   /** 当前该展示详情的提案：看板 tab 看列表选中项，否则看待处理那张卡。 */
   const activeProposalId = activeTab === 'board' ? selectedId : boardCurrent?.id ?? null;
+
+  /**
+   * 【2026-10-29】这条提案的修订 run 是否还在跑。
+   *
+   * 作用是给「修改 / 采纳 / 不采纳」上锁：引擎侧修订 run 期间持有 target lease
+   * （`skill-workshop-target`），这期间 inspect / apply / reject 都会撞，
+   * 现场表现就是用户报的「第三次修改没生效」+「这块数据没显示」。
+   * 台账与解锁见 `revisionRuns` 那段注释。
+   */
+  const isRevisionRunning = (proposalId: string | null | undefined): boolean =>
+    Boolean(proposalId && revisionRuns[proposalId]);
+
+  /**
+   * `revisionRuns` 的 ref 孪生。订阅回调 / `handleSubmitRevision` 都要在**不重建回调**的
+   * 前提下读到最新的台账，所以每次渲染同步一次（与 `detailsRef` 同一手法）。
+   */
+  const revisionRunsRef = useRef(revisionRuns);
+  revisionRunsRef.current = revisionRuns;
 
   // details 的读取要用 ref，避免把 loadDetail 变成 details 的依赖而无限重建。
   const detailsRef = useRef(details);
@@ -688,6 +747,100 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
     }),
     [],
   );
+
+  /**
+   * 【2026-10-29】修订 run 的解锁：`complete` / `error` 任一到达，就把挂着该 sessionId 的
+   * 提案全放行，并强刷它们的 detail + 列表（理由见 `revisionRuns` 的注释）。
+   *
+   * ⚠️ 这里**不能**在 cleanup 之外持有 `revisionRuns` 的闭包旧值 —— 所以解锁动作走
+   * `setRevisionRuns` 的函数式更新，副作用（loadDetail / loadList）在 updater **外面**
+   * 从 `revisionRunsRef` 读，避免 React 18 严格模式下 updater 被调两次导致重复请求。
+   */
+  useEffect(() => {
+    const release = (sessionId: string) => {
+      const released = Object.entries(revisionRunsRef.current)
+        .filter(([, run]) => run.sessionId === sessionId)
+        .map(([proposalId]) => proposalId);
+      if (released.length === 0) return;
+      // 兜底超时也走这里：超时那一枪同样要刷一遍，否则界面停在旧正文上。
+      console.warn(`[workshop] 修订 run 结束，解锁 ${released.length} 条提案:`, released.join(','));
+      try {
+        window.electron?.log?.fromRenderer?.(
+          'info',
+          'WorkshopView',
+          `revision-unlock sessionId=${sessionId} proposals=${released.join(',')}`,
+        );
+      } catch {
+        // 日志通道缺失不该影响主流程
+      }
+      setRevisionRuns((prev) => {
+        const next = { ...prev };
+        for (const proposalId of released) delete next[proposalId];
+        return next;
+      });
+      for (const proposalId of released) void loadDetail(proposalId, true);
+      void loadList();
+    };
+    // 主进程在 run 正常结束 / 失败时都会推，两个都听（失败那条不发 complete）。
+    const offComplete = window.electron.cowork.onStreamComplete(({ sessionId }) => release(sessionId));
+    const offError = window.electron.cowork.onStreamError(({ sessionId }) => release(sessionId));
+    return () => {
+      offComplete();
+      offError();
+    };
+    // loadDetail / loadList 都是 useCallback 稳定引用，但放进 deps 会让 lint 每次渲染重订阅；
+    // 它们内部只读 ref / setState，语义上与挂载期一致 ⇒ 刻意留空的 deps 见下面那行 disable。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  /**
+   * 修订锁的兜底超时（2026-10-29）。`revisionRuns` 一变就重排一次定时器：
+   * 到点仍挂着就无条件放行（理由见 `REVISION_LOCK_TIMEOUT_MS`）。
+   *
+   * 这里**只清台账、不刷 detail**：超时意味着「不知道引擎那边到底跑完没」，
+   * 此时刷 detail 很可能又撞上 target lease 等满 5 秒后抛错，反而把正文换成报错。
+   * 让用户自己点一次，那时按用户动作的既有口径走。
+   */
+  useEffect(() => {
+    const entries = Object.entries(revisionRuns);
+    if (entries.length === 0) return;
+    const nextExpiry = Math.min(...entries.map(([, run]) => run.startedAt + REVISION_LOCK_TIMEOUT_MS));
+    const timer = window.setTimeout(() => {
+      const now = Date.now();
+      const expired = Object.entries(revisionRunsRef.current)
+        .filter(([, run]) => now - run.startedAt >= REVISION_LOCK_TIMEOUT_MS)
+        .map(([proposalId]) => proposalId);
+      if (expired.length === 0) return;
+      console.warn(`[workshop] 修订锁超时放行:`, expired.join(','));
+      try {
+        window.electron?.log?.fromRenderer?.(
+          'warn',
+          'WorkshopView',
+          `revision-lock-timeout proposals=${expired.join(',')}`,
+        );
+      } catch {
+        // 同上
+      }
+      setRevisionRuns((prev) => {
+        const next = { ...prev };
+        for (const proposalId of expired) delete next[proposalId];
+        return next;
+      });
+    }, Math.max(0, nextExpiry - Date.now()) + 50);
+    return () => window.clearTimeout(timer);
+  }, [revisionRuns]);
+
+  /**
+   * 「修改」被锁住时点下去的提示（2026-10-29）。
+   *
+   * 用户原话：「修改应该加禁用，并且点击的时候有个消息提示，正在修改中，要等修改完了才能继续修改」。
+   * ⚠️ 这句是 `notify` 的**第四种文案** —— 与既有「只有三句死文案」（`技能已修改！` /
+   * `技能已进化！` / `技能未采纳！`，2026-10-28 定案）**不冲突**：那三句管的是「动作的结果」，
+   * 这一句是「动作没被发起」的原因，走 `info` 档、停留 3 秒（够读完十来个字）。
+   */
+  const handleAdjustBlocked = () => {
+    notify('当前修改任务正在执行中，请等修改完成后再操作', 'info', 3000);
+  };
 
   /**
    * 发一次历史扫描。
@@ -1147,6 +1300,13 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
   const handleSubmitRevision = async (note: string) => {
     const target = adjustTarget;
     if (!target || submittingRevision) return;
+    // 【2026-10-29】兜底：弹窗开着的这段时间里这条提案可能已经被另一次修订锁上
+    // （比如用户从看板进来、弹窗没关、另一条路上又发起过一次）。界面已把「修改」灰掉，
+    // 但弹窗的提交按钮在弹窗内部，那道闸拦不到这里 ⇒ 再挡一次，别排第二个 run。
+    if (revisionRunsRef.current[target.id]) {
+      notify('当前修改任务正在执行中，请等修改完成后再操作', 'info', 3000);
+      return;
+    }
     setSubmittingRevision(true);
     // 【2026-10-28 用户定案】「点下去就弹『技能已修改！』，失败不再弹第二条」
     // —— 与 `runWriteAction` 同一口径（那边注释写了完整理由）。所以这句必须放在
@@ -1180,6 +1340,11 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
         logProposalFailure('revision', response);
         return;
       }
+      // 【2026-10-29】登记这颗修订 run，把「修改 / 采纳 / 不采纳」锁到它跑完为止
+      // （理由见 `revisionRuns` 的注释）。**必须在 ACK 成功之后登记**：失败的话引擎
+      // 根本没起 run，锁上就没人会来解。
+      // ACK 的 `status` 恒为 `"started"`，拿不到「排在第几位」，所以不区分。
+      setRevisionRuns((prev) => ({ ...prev, [target.id]: { sessionId, startedAt: Date.now() } }));
       // 修订意见落本地缓存：引擎不存 instructions，下次打开弹窗要靠它回显。
       revisionNoteCache.set(target.id, note);
       setAdjustTarget(null);
@@ -1194,6 +1359,12 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
       // 用户原话：「我这块 message，弹出人家看不到」。现在 `handleResolveRevisionSession`
       // 只建会话、只 `setCurrentSession`，**不动 mainView**。
       // ⚠️ 2026-10-28 起这句提示已上移到函数开头（点下去就弹），这里不再重复播报。
+    } catch (error) {
+      // 【2026-10-29 补】此前这一段只有 try/finally —— `resolveRevisionSession` 或
+      // `requestRevision` 抛异常时会**静默穿过**：不弹提示（合口径）、不关弹窗、
+      // 也不落一条日志，事后只在 DevTools 里看到一条 Uncaught。补 catch 只为留痕，
+      // 用户可见行为不变（失败仍然一条 toast 都不弹）。
+      logProposalFailure('revision:threw', { error: error instanceof Error ? error.message : String(error) });
     } finally {
       setSubmittingRevision(false);
     }
@@ -2014,6 +2185,8 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
                 detailLoading={detailLoadingId === activeProposalId}
                   busy={busy}
                 engineStarting={engineStarting}
+                  revisionRunning={isRevisionRunning(boardCurrent?.id)}
+                  onAdjustBlocked={handleAdjustBlocked}
                   hasAnyProposal={proposals.length > 0}
                   autonomousEnabled={autonomousOn}
                   onEnableAutonomous={handleToggleAutonomous}
@@ -2032,6 +2205,8 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
                   detailError={detailError}
                   busy={busy}
                 engineStarting={engineStarting}
+                  revisionRunning={isRevisionRunning(activeProposalId)}
+                  onAdjustBlocked={handleAdjustBlocked}
                   listLoading
                   onApply={(entry) => void handleApply(entry)}
                   onAdjust={setAdjustTarget}
@@ -2047,6 +2222,8 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
                 detailLoading={detailLoadingId === activeProposalId}
                 busy={busy}
                 engineStarting={engineStarting}
+                revisionRunning={isRevisionRunning(boardCurrent?.id)}
+                onAdjustBlocked={handleAdjustBlocked}
                 hasAnyProposal={proposals.length > 0}
                 autonomousEnabled={autonomousOn}
                 onEnableAutonomous={handleToggleAutonomous}
@@ -2064,6 +2241,8 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
                 detailError={detailError}
                 busy={busy}
                 engineStarting={engineStarting}
+                revisionRunning={isRevisionRunning(activeProposalId)}
+                onAdjustBlocked={handleAdjustBlocked}
                 onApply={(entry) => void handleApply(entry)}
                 onAdjust={setAdjustTarget}
                 onReject={(entry) => void handleReject(entry)}
