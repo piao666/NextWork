@@ -15,6 +15,8 @@ const fallbackIcons = {
   [EmployeeIconName.Failure]: SolidXCircleIcon,
   [EmployeeIconName.Back]: ArrowUturnLeftIcon,
   [EmployeeIconName.Delete]: TrashIcon,
+  [EmployeeIconName.DistillationDelete]: TrashIcon,
+  [EmployeeIconName.Retry]: ArrowPathIcon,
 };
 
 const EmployeeIcon: React.FC<{ name: EmployeeIconName; className?: string }> = ({ name, className = '' }) => {

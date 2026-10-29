@@ -8,7 +8,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom';
 import { useSelector } from 'react-redux';
 
-import { ProfileFile, type ProfileSnapshot } from '../../../shared/agentDistillation/contracts';
+import { type DistillationJob, ProfileFile, type ProfileSnapshot } from '../../../shared/agentDistillation/contracts';
 import { agentService } from '../../services/agent';
 import { useAgentCollaborationAutosave, waitForAgentCollaborationSave } from '../../services/agentCollaboration';
 import { unwrapDistillation } from '../../services/agentDistillation';
@@ -44,6 +44,7 @@ import AgentDistillCreateModal from './AgentDistillCreateModal';
 import AgentSettingsPanel from './AgentSettingsPanel';
 import AgentSkillSelector from './AgentSkillSelector';
 import DigitalTwinModelSelector from './DigitalTwinModelSelector';
+import DistillationSuccessToast from './DistillationSuccessToast';
 import { EMPLOYEE_AVATAR_PATHS } from './employeeAvatars';
 import EmployeeDeleteDialog from './EmployeeDeleteDialog';
 import { EmployeeFeedbackKind, EmployeeUpdateButtonState, getEmployeeUpdateButtonState } from './employeeFeedback';
@@ -192,7 +193,9 @@ const AgentsView: React.FC<AgentsViewProps> = ({
   const [isCreateOpen, setIsCreateOpen] = useState(false);
   const [settingsAgentId, setSettingsAgentId] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
-  const [showCreateSuccessToast, setShowCreateSuccessToast] = useState(false);
+  const [createSuccessJob, setCreateSuccessJob] = useState<DistillationJob | null>(null);
+  const [directCreatedAgentId, setDirectCreatedAgentId] = useState('');
+  const [recentDistillationJob, setRecentDistillationJob] = useState<DistillationJob | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [updatableEmployeeIds, setUpdatableEmployeeIds] = useState<Set<number>>(new Set()); // 可更新的员工ID集合
   const [batchUpdateConfirm, setBatchUpdateConfirm] = useState<{ show: boolean; count: number }>({ show: false, count: 0 }); // 批量更新确认对话�?
@@ -1281,9 +1284,11 @@ const AgentsView: React.FC<AgentsViewProps> = ({
       </div>
 
       {/* Modals */}
-      <AgentDistillationJobs onOpen={setSettingsAgentId} visible={!settingsAgentId && !isCreateOpen} />
+      <AgentDistillationJobs visible={!settingsAgentId && !isCreateOpen}
+        recentJob={recentDistillationJob} onSucceeded={setCreateSuccessJob} />
       <AgentDistillCreateModal
-        onCreated={setSettingsAgentId}
+        onCreated={(agentId, job) => { if (job) setCreateSuccessJob(job); else setDirectCreatedAgentId(agentId); }}
+        onStarted={setRecentDistillationJob}
         isOpen={isCreateOpen}
         onClose={() => setIsCreateOpen(false)}
       />
@@ -1451,13 +1456,9 @@ const AgentsView: React.FC<AgentsViewProps> = ({
       {feedback && <EmployeeFeedbackToast feedback={feedback} onDismiss={dismissFeedback} />}
 
       {/* 创建成功提示 */}
-      {showCreateSuccessToast && (
-        <Toast
-          message="创建成功"
-          type="success"
-          onClose={() => setShowCreateSuccessToast(false)}
-          position="center-right"
-        />
+      {(createSuccessJob || directCreatedAgentId) && (
+        <DistillationSuccessToast key={createSuccessJob?.id ?? directCreatedAgentId} job={createSuccessJob ?? undefined}
+          onDismiss={() => { setCreateSuccessJob(null); setDirectCreatedAgentId(''); }} />
       )}
     </div>
   );

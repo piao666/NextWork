@@ -542,6 +542,7 @@ contextBridge.exposeInMainWorld('electron', {
     create: async (request: {
       id?: string;
       name: string;
+      initialRole?: string;
       description?: string;
       systemPrompt?: string;
       identity?: string;

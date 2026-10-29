@@ -9,7 +9,7 @@ import { assertSafePath } from '../safeFiles';
 
 export function copySkillAssets(skill: GeneratedSkill, files: DistillationFile[], sourceRoot: string, targetRoot: string): void {
   for (const asset of skill.assets ?? []) {
-    const file = files.find(item => item.id === asset.fileId && item.hash === asset.hash && item.name === asset.name);
+    const file = files.find(item => item.id === asset.fileId && item.hash === asset.hash && item.name === (asset.sourceName ?? asset.name));
     if (!file || /[\\/:\x00-\x1f]/.test(asset.name) || /[. ]$/.test(asset.name) || /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(asset.name)
       || !/^file-\d+\.[a-z0-9]+$/.test(file.id)) throw new DistillationError(DistillationErrorCode.Security);
     const source = path.join(sourceRoot, file.id);

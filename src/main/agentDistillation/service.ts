@@ -9,6 +9,7 @@ DistillationErrorCode,   type DistillationInput, distillationInputSchema, type D
   type DocumentBlock, extractionSchema, isDistillationActive, type ParsedDocument,
 planSchema, } from '../../shared/agentDistillation/contracts';
 import { renderArtifacts, upgradeDefaultUserProfile } from './artifacts';
+import { logDistillationResult, logDistillationStarted } from './diagnostics';
 import { checkCancelled, DistillationError, errorCode } from './errors';
 import {
   applyExperienceDecision, chunkBlocks, type GenerateText, generateValidated, materializeExperience,
@@ -51,7 +52,7 @@ export class DistillationService {
     const stored: StoredJob = {
       accountFacts: prompts.v13 ? pickAccountFacts(this.deps.account?.() ?? null) : undefined,
       owner, input, prompts, prepared: false, candidates: {}, runtimeModel: input.model || this.deps.runtimeModel?.(),
-      job: { id, agentId: `twin-${id}`, name: input.name, status: DistillationStatus.Queued,
+      job: { id, agentId: `twin-${id}`, name: input.name, icon: input.icon, status: DistillationStatus.Queued,
         stage: DistillationStage.Prepare, completed: 0, total: input.files.length,
         files: [], warnings: [], createdAt: Date.now(), updatedAt: Date.now(),
         promptVersion: promptFingerprint(prompts), model: '' },
@@ -98,6 +99,8 @@ export class DistillationService {
   }
 
   private async execute(stored: StoredJob): Promise<void> {
+    const runId = crypto.randomUUID();
+    const startedAt = Date.now();
     const controller = new AbortController();
     this.running.set(stored.job.id, controller);
     const signal = controller.signal;
@@ -147,6 +150,7 @@ export class DistillationService {
       }
     };
     try {
+      logDistillationStarted(stored, runId, startedAt);
       if (stored.published) {
         stored.job.status = DistillationStatus.Succeeded;
         this.store.save(stored);
@@ -316,6 +320,10 @@ export class DistillationService {
       stored.job.status = signal.aborted ? DistillationStatus.Cancelled : DistillationStatus.Failed;
       this.store.save(stored);
       console.error(`[Distillation] Job ${stored.job.id} failed at ${stored.job.stage}`, error);
-    } finally { this.running.delete(stored.job.id); }
+    } finally {
+      this.running.delete(stored.job.id);
+      try { logDistillationResult(stored, runId, startedAt); }
+      catch (error) { console.warn(`[Distillation] Could not record diagnostics job=${stored.job.id}`, error); }
+    }
   }
 }

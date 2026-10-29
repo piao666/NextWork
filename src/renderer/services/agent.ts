@@ -244,6 +244,7 @@ class AgentService {
 
   async createAgent(request: {
     name: string;
+    initialRole?: string;
     description?: string;
     usageExample?: string;
     systemPrompt?: string;

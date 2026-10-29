@@ -113,6 +113,7 @@ export interface DistillationFile {
   errorCode?: DistillationErrorCode; blockCount?: number; unitCount?: number; acceptedCount?: number; ocrUsed?: boolean;
 }
 export interface DistillationJob {
+  icon?: string;
   activeModelRequests?: Array<{ id: number; extractionKey?: ExtractionKey; stage?: DistillationStage; startedAt: number; timeoutMs: number }>;
   failedModelRequest?: { extractionKey?: ExtractionKey; stage?: DistillationStage; timeoutMs: number };
   validationIssues?: Array<{ stage: DistillationStage; extractionKey?: ExtractionKey; attempt: number; detail: string; at: number }>;

@@ -1,0 +1,88 @@
+import './distillationStates.css';
+
+import { type ReactNode, useEffect, useId, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+
+import type { DistillationJob } from '../../../shared/agentDistillation/contracts';
+import closeIcon from '../../assets/distillation/close.svg';
+import flaskAnimation from '../../assets/distillation/flask.gif';
+import flaskStill from '../../assets/distillation/flask-still.png';
+import { DISTILLATION_COPY_INTERVAL_MS, DistillationWaitingCopy, distillationWaitingCopy } from '../../services/distillationPresentation';
+import { i18nService } from '../../services/i18n';
+
+export function DistillationDialogFrame({ children, onClose, label, className = '', inline = false }: {
+  children: ReactNode; onClose: () => void; label: string; className?: string; inline?: boolean;
+}) {
+  const dialogRef = useRef<HTMLElement>(null);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  useEffect(() => {
+    const previous = document.activeElement;
+    dialogRef.current?.focus();
+    const handleKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        closeRef.current();
+      }
+      if (event.key !== 'Tab') return;
+      const controls = Array.from(dialogRef.current?.querySelectorAll<HTMLElement>('button:not(:disabled), a[href], input:not(:disabled), summary, [tabindex="0"]') ?? [])
+        .filter(element => element.getClientRects().length > 0);
+      const first = controls[0];
+      const last = controls[controls.length - 1];
+      if (!first) { event.preventDefault(); return; }
+      if (event.shiftKey && (document.activeElement === first || document.activeElement === dialogRef.current)) {
+        event.preventDefault(); last.focus();
+      } else if (!event.shiftKey && (document.activeElement === last || document.activeElement === dialogRef.current)) {
+        event.preventDefault(); first.focus();
+      }
+    };
+    document.addEventListener('keydown', handleKey, true);
+    return () => {
+      document.removeEventListener('keydown', handleKey, true);
+      if (previous instanceof HTMLElement && previous.isConnected) previous.focus();
+    };
+  }, []);
+  const content = <div className="distillation-state-backdrop">
+    <section ref={dialogRef} tabIndex={-1} className={`distillation-state-dialog ${className}`} role="dialog" aria-modal="true" aria-label={label}>
+      {children}
+      <button className="distillation-state-close" type="button" aria-label={i18nService.t('close')} onClick={onClose}>
+        <img src={closeIcon} alt="" />
+      </button>
+    </section>
+  </div>;
+  return inline ? content : createPortal(content, document.body);
+}
+
+export default function DistillationProgressDialog({ job, onBackground, inline = false }: {
+  job?: DistillationJob; onBackground: () => void; inline?: boolean;
+}) {
+  const [tick, setTick] = useState(0);
+  const [language, setLanguage] = useState(i18nService.getLanguage());
+  const titleId = useId();
+  const copy = distillationWaitingCopy(tick, job?.stage);
+  const background = copy === DistillationWaitingCopy.Background;
+  useEffect(() => i18nService.subscribe(() => setLanguage(i18nService.getLanguage())), []);
+  useEffect(() => {
+    const interval = window.setInterval(() => setTick(value => value + 1), DISTILLATION_COPY_INTERVAL_MS);
+    return () => window.clearInterval(interval);
+  }, []);
+  return <DistillationDialogFrame inline={inline} onClose={onBackground} label={i18nService.t('employeeDistillCreateTitle')}
+    className={background ? 'distillation-state-background' : 'distillation-state-waiting'}>
+    <picture className="distillation-state-flask">
+      <source media="(prefers-reduced-motion: reduce)" srcSet={flaskStill} />
+      <img src={flaskAnimation} alt="" />
+    </picture>
+    <div className="distillation-state-copy" data-copy={copy} lang={language} role="status" aria-live="polite" aria-atomic="true">
+      <p id={titleId} className="distillation-state-title">
+        {copy === DistillationWaitingCopy.Finishing ? i18nService.t('distillation.copy.finishing.title')
+          : <>{i18nService.t(background ? 'distillation.copy.background.prefix' : 'distillation.copy.prefix')}
+            <strong>{i18nService.t(`distillation.copy.${copy}.subject`)}</strong>{i18nService.t('distillation.copy.suffix')}</>}
+      </p>
+      <p className="distillation-state-subtitle">{i18nService.t(`distillation.copy.${copy}.subtitle`)}</p>
+    </div>
+    {background && <button className="distillation-state-continue" type="button" onClick={onBackground}>
+      {i18nService.t('distillation.continueInBackground')}
+    </button>}
+  </DistillationDialogFrame>;
+}

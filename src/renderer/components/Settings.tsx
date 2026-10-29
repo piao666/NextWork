@@ -1,4 +1,5 @@
 import { ArchiveBoxIcon, ArrowPathIcon, ArrowPathRoundedSquareIcon, ChatBubbleLeftIcon, CpuChipIcon, CubeIcon, EnvelopeIcon, ExclamationTriangleIcon, GlobeAltIcon, InformationCircleIcon, MagnifyingGlassIcon, SignalIcon, SunIcon, TrashIcon, WrenchScrewdriverIcon, XMarkIcon } from '@heroicons/react/24/outline';
+import { replaceOpenClawBrandText } from '@shared/branding/openClawBrandText';
 import React, { useCallback,useEffect, useMemo, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
@@ -17,7 +18,6 @@ import {
   TaskCompletionNotificationMode,
 } from '../../shared/notifications/constants';
 import { OpenClawGatewayRepairErrorCode } from '../../shared/openclawEngine/constants';
-import { replaceOpenClawBrandText } from '@shared/branding/openClawBrandText';
 import {
   applyModelRuntimeProfileMetadata,
   findKimiK3ReservedCustomParamKeys,
@@ -67,6 +67,7 @@ import PlugIcon from './icons/PlugIcon';
 import PlusCircleIcon from './icons/PlusCircleIcon';
 import IMSettings from './im/IMSettings';
 import PluginsSettings, { type PluginsSettingsHandle } from './plugins/PluginsSettings';
+import AboutVersionRow from './settings/AboutVersionRow';
 import BrowserWebAccessSettings from './settings/BrowserWebAccessSettings';
 import {
   buildOpenAICompatibleChatCompletionsUrl,
@@ -4696,8 +4697,7 @@ const Settings: React.FC<SettingsProps> = ({
 
             {/* Info Card */}
             <div className="w-full rounded-xl border border-border overflow-hidden">
-              <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-3">
-                <span className="shrink-0 text-sm text-foreground">{i18nService.t('aboutVersion')}</span>
+              <AboutVersionRow>
                 <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
                   <span className="text-sm text-secondary">{appVersion}</span>
                   {!enterpriseConfig?.disableUpdate && (
@@ -4719,7 +4719,7 @@ const Settings: React.FC<SettingsProps> = ({
                   </span>
                   )}
                 </div>
-              </div>
+              </AboutVersionRow>
               {testModeUnlocked && (
                 <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-3">
                   <span className="shrink-0 text-sm text-foreground">{i18nService.t('testMode')}</span>

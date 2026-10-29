@@ -83,13 +83,15 @@ export function validateProfile(file: ProfileFile, text: string, extraction: Ext
   return text;
 }
 
-export function assertRenderable(extraction: ExtractionV13): void {
+export function assertRenderable(extraction: ExtractionV13, allowPartialSkills = false): void {
   const missing: string[] = [];
   if (!extraction.identity.name) missing.push('identity.name');
   if (!extraction.agents.mission.responsible) missing.push('agents.mission.responsible');
   if (!extraction.user.observed || !validDate(extraction.user.observed.value)) missing.push('user.observed');
-  for (const skill of extraction.skills) {
-    if (!skill.name || !(skill.description || skill.scope.applies) || !skill.steps.length || !skill.outputs.length) missing.push(`${skill.id}: name, description/scope.applies, steps, outputs`);
+  for (const skill of allowPartialSkills ? [] : extraction.skills) {
+    const fields = [!skill.name ? 'name' : '', !(skill.description || skill.scope.applies) ? 'description/scope.applies' : '',
+      !skill.steps.length ? 'steps' : '', !skill.outputs.length ? 'outputs' : ''].filter(Boolean);
+    if (fields.length) missing.push(`${skill.id}: ${fields.join(', ')}`);
   }
   if (missing.length) throw new DistillationError(DistillationErrorCode.MissingFacts, missing.join('; '));
 }

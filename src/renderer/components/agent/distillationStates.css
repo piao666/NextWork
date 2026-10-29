@@ -1,0 +1,79 @@
+.distillation-state-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(0, 0, 0, 0.35);
+  backdrop-filter: blur(2px);
+  -webkit-app-region: no-drag;
+}
+
+.distillation-state-dialog {
+  --distillation-text: #181818;
+  --distillation-secondary: #585858;
+  position: relative;
+  width: 300px;
+  max-width: calc(100vw - 32px);
+  max-height: calc(100dvh - 32px);
+  overflow: auto;
+  border-radius: 16px;
+  background: #ffffff;
+  color: var(--distillation-text);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08);
+  font-family: "PingFang SC", "Microsoft YaHei", sans-serif;
+  outline: none;
+}
+
+.distillation-state-background { height: 270px; }
+.distillation-state-waiting { height: 226px; }
+.distillation-state-flask { display: block; width: 100px; height: 100px; margin: 24px auto 0; }
+.distillation-state-flask img { display: block; width: 100%; height: 100%; border-radius: 24px; object-fit: contain; }
+.distillation-state-copy { margin-top: 16px; padding: 0 16px; text-align: center; }
+.distillation-state-title { margin: 0; color: var(--distillation-text); font-size: 15px; font-weight: 400; line-height: 20px; }
+.distillation-state-title strong { font-weight: 500; }
+.distillation-state-background .distillation-state-title strong { font-weight: 600; }
+.distillation-state-subtitle { margin: 6px 0 0; color: var(--distillation-secondary); font-size: 13px; font-weight: 400; line-height: 20px; }
+.distillation-state-continue { display: block; height: 36px; margin: 16px auto 32px; padding: 8px 16px; border: 0.5px solid #b8b8b8; border-radius: 50px; background: transparent; color: #000000; font-size: 15px; font-weight: 600; line-height: 20px; white-space: nowrap; }
+.distillation-state-continue:hover { background: #f5f6f7; }
+.distillation-state-close { position: absolute; top: 16px; right: 16px; width: 16px; height: 16px; padding: 0; border: 0; background: transparent; }
+.distillation-state-close img { position: absolute; left: 2.655517578125px; top: 2.465484619140625px; width: 11.172403335571289px; height: 11.335180282592773px; }
+.distillation-state-close:hover { filter: brightness(0.65); }
+.distillation-state-dialog button:focus-visible, .distillation-jobs button:focus-visible, .distillation-jobs-badge:focus-visible { outline: 2px solid #294afb; outline-offset: 3px; }
+.distillation-state-background:has([lang='en']) { height: auto; min-height: 270px; }
+.distillation-state-waiting:has([lang='en']) { height: auto; min-height: 226px; padding-bottom: 40px; }
+
+.distillation-success-toast { position: fixed; z-index: 10001; top: 70px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 12px; min-width: 152px; min-height: 56px; max-width: calc(100vw - 32px); padding: 16px 20px; border-radius: 8px; background: #ffffff; color: #181818; box-shadow: 0 0 10px rgba(0, 0, 0, 0.08); font: 400 16px/24px "PingFang SC", "Microsoft YaHei", sans-serif; pointer-events: none; }
+.distillation-success-toast img { flex: none; width: 20px; height: 20px; }
+.distillation-jobs-badge { position: fixed; z-index: 45; display: flex; align-items: center; justify-content: center; height: 22px; padding: 0; border: 0; background: transparent; color: #585858; font: 400 12px/22px "PingFang SC", "Microsoft YaHei", sans-serif; white-space: nowrap; -webkit-app-region: no-drag; }
+.distillation-jobs { position: fixed; z-index: 50; width: 276px; max-width: calc(100vw - 16px); max-height: calc(100dvh - 32px); padding: 4px 16px; overflow-y: auto; border-radius: 8px; background: #ffffff; color: #000000; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08); font-family: "PingFang SC", "Microsoft YaHei", sans-serif; -webkit-app-region: no-drag; }
+.distillation-jobs-heading { display: flex; align-items: center; height: 36px; min-height: 36px; margin: 0; padding: 8px 0; border-bottom: 0.5px solid #ebebeb; color: #000000; font-size: 14px; font-weight: 500; line-height: 20px; }
+.distillation-job { display: flex; align-items: center; gap: 8px; height: 58px; min-height: 58px; padding: 10px 0; border-bottom: 0.5px solid #eaeaea; }
+.distillation-job:last-child { border-bottom: 0; }
+.distillation-job-main { display: flex; flex: 1; align-items: center; gap: 8px; min-width: 0; padding: 0; border: 0; background: transparent; color: inherit; text-align: left; }
+.distillation-job-avatar { flex: none; width: 28px; height: 28px; overflow: hidden; border-radius: 8px; }
+.distillation-job-avatar > * { width: 28px; height: 28px; border-radius: 8px; }
+.distillation-job-info { flex: 1; min-width: 0; }
+.distillation-job-name { display: block; overflow: hidden; color: #000000; font-size: 13px; font-weight: 400; line-height: 18px; text-overflow: ellipsis; white-space: nowrap; }
+.distillation-job-progress { display: flex; align-items: center; gap: 8px; height: 18px; margin-top: 2px; }
+.distillation-job-track { flex: 1; height: 3px; overflow: hidden; border-radius: 999px; background: #ebebeb; }
+.distillation-job-fill { display: block; height: 3px; border-radius: 999px; background: #294afb; transition: width 0.25s ease; }
+.distillation-job-percent { width: 30px; flex: none; color: #b5b5b5; font-size: 12px; line-height: 18px; text-align: right; font-variant-numeric: tabular-nums; }
+.distillation-job[data-attention='true'] { height: 60px; min-height: 60px; }
+.distillation-job[data-attention='true'] .distillation-job-main { gap: 12px; }
+.distillation-job-status { display: block; margin-top: 4px; overflow: hidden; color: #f00e0e; font-size: 12px; line-height: 18px; text-overflow: ellipsis; white-space: nowrap; }
+.distillation-job-status[data-success='true'] { color: #585858; }
+.distillation-job[data-partial='true'] { height: auto; min-height: 60px; }
+.distillation-job[data-partial='true'] .distillation-job-status { color: #868686; white-space: normal; overflow-wrap: anywhere; }
+.distillation-job-actions { display: flex; flex: none; align-items: center; gap: 8px; }
+.distillation-job-actions button { position: relative; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 6px; background: transparent; }
+.distillation-job-actions button:hover, .distillation-job-main:hover { background: #f5f6f7; }
+.distillation-job-actions button:disabled { cursor: wait; opacity: 0.5; }
+.distillation-job-delete, .distillation-job-retry { position: absolute; left: 6px; top: 6px; width: 16px; height: 16px; color: #181818; }
+.distillation-jobs-error { margin: 8px 0; color: #f00e0e; font-size: 12px; line-height: 18px; overflow-wrap: anywhere; }
+
+@media (prefers-reduced-motion: reduce) {
+  .distillation-job-fill { transition: none; }
+}
