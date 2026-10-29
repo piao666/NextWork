@@ -104,6 +104,8 @@ import {
 import { coworkService } from '../../services/cowork';
 import { skillService } from '../../services/skill';
 import Toast from '../common/Toast';
+import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
+import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 import AdjustProposalDialog from './AdjustProposalDialog';
 import ProposalBoard from './ProposalBoard';
 import ProposalList from './ProposalList';
@@ -119,6 +121,23 @@ interface WorkshopViewProps {
    * 那句「技能已修改！」根本没机会渲染出来 —— 用户原话「我这块 message，弹出人家看不到」。
    */
   resolveRevisionSession: (proposalTitle: string) => Promise<string | null>;
+  /**
+   * 侧边栏收起后的「展开」按钮 + 「新建任务」入口。
+   *
+   * ⚠️ 为什么本组件也要这一套：侧边栏收起时 `Sidebar` 整条宽度归 0，
+   * 里面的 `onToggleCollapse` 按钮跟着一起消失。其它主视图（`CoworkView` /
+   * `AgentsView` / `LibraryView` / `ScheduledTasksView` …）都在自己的顶栏里补一份
+   * `isSidebarCollapsed && !isWindows` 的按钮组，**工坊漏了** ⇒ Mac 上收起后
+   * 没有任何入口能再展开，用户只能重启。2026-10-29 用户真机截图点名。
+   *
+   * - Windows 不给：那边 `WindowsAppTitleBar` 常驻独立标题栏，收起态按钮在它身上，
+   *   再补一份会重复（与其它视图口径一致）。
+   * - `pl-[68px]` 是躲 Mac 左上角红绿灯那三颗按钮，跟 `CoworkView` 的 `homeHeader` 同值。
+   */
+  isSidebarCollapsed?: boolean;
+  onToggleSidebar?: () => void;
+  onNewChat?: () => void;
+  updateBadge?: React.ReactNode;
 }
 
 /** 引擎没就绪时的统一说法，别让用户以为是操作失败。 */
@@ -479,7 +498,14 @@ const EVOLUTION_PERIODS = [
  */
 const INITIAL_SCAN_DEBOUNCE_MS = 3_000;
 
-const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) => {
+const WorkshopView: React.FC<WorkshopViewProps> = ({
+  resolveRevisionSession,
+  isSidebarCollapsed,
+  onToggleSidebar,
+  onNewChat,
+  updateBadge,
+}) => {
+  const isWindows = window.electron?.platform === 'win32';
   // 引擎拉回来的提案列表。
   const [loadedProposals, setProposals] = useState<SkillProposalManifestEntry[]>([]);
   /** 界面真正消费的列表。见顶部 `FORCE_EMPTY_PROPOSALS`：调试时这里恒为空，
@@ -1676,7 +1702,37 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({ resolveRevisionSession }) =
           className={`flex shrink-0 items-center gap-3 pb-3 pt-4 ${activeTab === 'board' ? 'px-6' : ''}`}
         >
           <div className="flex min-w-0 flex-1 items-center">
-            <h1 className="truncate text-[16px] font-medium leading-[22px] text-foreground">进化工坊</h1>
+            {/* 侧边栏收起态的「展开 + 新建任务」按钮组（2026-10-29 补）。
+                ⚠️ 别删：侧边栏收起后宽度归 0，`Sidebar` 里那个 `onToggleCollapse` 按钮
+                跟着一起没了，而工坊此前**没有任何替代入口** ⇒ Mac 上收起来就再也展不回去。
+                写法与 `CoworkView` 的 `homeHeader` / `AgentsView` 的 `data-employee-toolbar`
+                完全一致：只在「收起 且 非 Windows」时出现，`pl-[68px]` 躲 Mac 红绿灯。
+                Windows 由常驻的 `WindowsAppTitleBar` 负责，别在这儿补第二份。
+                **放在这个 flex-1 容器内部**（不是在它前面另起一个兄弟）：外面是
+                「左 flex-1 / tab / 右 flex-1」的三段式，多一个定宽兄弟会把中间的 tab
+                顶偏、不再居中。 */}
+            {isSidebarCollapsed && !isWindows && (
+              <div className="flex shrink-0 items-center gap-1 pl-[68px]">
+                <button
+                  type="button"
+                  onClick={onToggleSidebar}
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-secondary transition-colors hover:bg-surface-raised"
+                  aria-label="展开侧边栏"
+                >
+                  <SidebarToggleIcon className="h-4 w-4" isCollapsed={true} />
+                </button>
+                <button
+                  type="button"
+                  onClick={onNewChat}
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-secondary transition-colors hover:bg-surface-raised"
+                  aria-label="新建任务"
+                >
+                  <SidebarMenuIcon name={SidebarMenuIconName.NewTask} className="h-4 w-4" />
+                </button>
+                {updateBadge}
+              </div>
+            )}
+            <h1 className="min-w-0 truncate text-[16px] font-medium leading-[22px] text-foreground">进化工坊</h1>
           </div>
 
           {/* 分段控件按设计给的规格：外层 h40 / 圆角 99 / padding 4 / gap 4，
