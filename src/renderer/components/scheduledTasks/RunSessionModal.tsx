@@ -1,7 +1,9 @@
 import { ArrowPathIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useSelector } from 'react-redux';
 
+import { selectIsPostpaidEnterpriseAccount } from '../../features/enterpriseAccount/selectors';
 import { collectSessionArtifacts, loadDetectedFileArtifact } from '../../services/artifactDetection';
 import { i18nService } from '../../services/i18n';
 import { type Artifact, PREVIEWABLE_ARTIFACT_TYPES } from '../../types/artifact';
@@ -68,6 +70,7 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
   runError,
   onClose,
 }) => {
+  const isPostpaid = useSelector(selectIsPostpaidEnterpriseAccount);
   const [session, setSession] = useState<CoworkSession | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -357,6 +360,7 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
                     )}
                     {showAssistantBlock && (
                       <AssistantTurnBlock
+                        isPostpaid={isPostpaid}
                         turn={turn}
                         artifacts={turnArtifacts}
                         localServiceDirectory={sessionCwd}

@@ -1,13 +1,16 @@
 import { createSlice, PayloadAction } from '@reduxjs/toolkit';
+import type { EnterpriseTokenExpiry } from '@shared/auth/enterpriseAuth';
+import type { EnterprisePaymentConfig } from '@shared/enterpriseAccount/types';
 
 export interface UserInfo {
   id: string;
   phone: string;
+  username?: string;
   nickname?: string;
   avatar?: string;
   token?: string;
   refreshToken?: string;
-  expiresTime?: string;
+  expiresTime?: EnterpriseTokenExpiry;
   deptId?: string; // 部门ID
   
   // 多企业登录新增字段
@@ -17,6 +20,7 @@ export interface UserInfo {
   role?: string;               // 当前角色（如：企业管理、普通角色、财务管理等）
   roleId?: number;             // 当前角色ID（用于权限判断）
   computeBalance?: number;     // 企业算力余额
+  paymentConfig?: EnterprisePaymentConfig;
 }
 
 // 企业身份信息
@@ -34,6 +38,7 @@ export interface LoginState {
   isLoading: boolean;
   userInfo: UserInfo | null;
   error: string | null;
+  logoutNotice: string | null;
   countdown: number;
 }
 
@@ -42,6 +47,7 @@ const initialState: LoginState = {
   isLoading: false,
   userInfo: null,
   error: null,
+  logoutNotice: null,
   countdown: 0,
 };
 
@@ -51,9 +57,10 @@ const loginSlice = createSlice({
   reducers: {
     setLoading: (state, action: PayloadAction<boolean>) => {
       state.isLoading = action.payload;
-      state.error = null;
+      if (action.payload) state.error = null;
     },
     loginSuccess: (state, action: PayloadAction<UserInfo>) => {
+      state.logoutNotice = null;
       state.isLoggedIn = true;
       state.isLoading = false;
       state.userInfo = action.payload;
@@ -65,6 +72,7 @@ const loginSlice = createSlice({
       state.error = action.payload;
     },
     logout: (state) => {
+      state.isLoading = false;
       state.isLoggedIn = false;
       state.userInfo = null;
       state.error = null;
@@ -76,6 +84,9 @@ const loginSlice = createSlice({
     clearError: (state) => {
       state.error = null;
     },
+    setLogoutNotice: (state, action: PayloadAction<string | null>) => {
+      state.logoutNotice = action.payload;
+    },
     updateUserInfo: (state, action: PayloadAction<Partial<UserInfo>>) => {
       if (state.userInfo) {
         state.userInfo = { ...state.userInfo, ...action.payload };
@@ -84,5 +95,5 @@ const loginSlice = createSlice({
   },
 });
 
-export const { setLoading, loginSuccess, loginFailure, logout, setCountdown, clearError, updateUserInfo } = loginSlice.actions;
+export const { setLoading, loginSuccess, loginFailure, logout, setCountdown, clearError, setLogoutNotice, updateUserInfo } = loginSlice.actions;
 export default loginSlice.reducer;

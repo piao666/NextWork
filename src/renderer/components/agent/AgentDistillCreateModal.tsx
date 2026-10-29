@@ -363,11 +363,6 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
                 <textarea id="employee-distill-task-plan" maxLength={DistillationLimits.TaskPlan} value={taskPlan} placeholder={i18nService.t('employeeDistillTaskPlanPlaceholder')} onChange={(event) => setTaskPlan(event.target.value)} />
               </div>
 
-              <div className="employee-distill-model-section">
-                <label>{i18nService.t('distillation.model')}</label>
-                <DigitalTwinModelSelector availableModels={availableModels} value={selectedModel} onChange={setModelOverride}
-                  placeholder={i18nService.t('distillation.model')} disabled={starting || Boolean(jobId)} compactMenu />
-              </div>
               <div className="employee-distill-upload-section">
                 <div className="employee-distill-upload-heading">
                   <label>{i18nService.t('employeeDistillExperience')}</label>
@@ -439,8 +434,11 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
                   <textarea value={materialNote} maxLength={MAX_MATERIAL_NOTE_LENGTH} placeholder={i18nService.t('employeeDistillMaterialNotePlaceholder')} onChange={(event) => setMaterialNote(event.target.value)} />
                   <span>{materialNote.length}/{MAX_MATERIAL_NOTE_LENGTH}</span>
                 </div>
-
-
+              </div>
+              <div className="employee-distill-model-section">
+                <label>{i18nService.t('distillation.model')}</label>
+                <DigitalTwinModelSelector availableModels={availableModels} value={selectedModel} onChange={setModelOverride}
+                  placeholder={i18nService.t('distillation.model')} disabled={starting || Boolean(jobId)} compactMenu />
               </div>
             </div>
           </div>

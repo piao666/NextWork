@@ -1,8 +1,14 @@
 import type {
   EnterpriseMemberRole,
+  EnterprisePaymentMethod,
   EnterpriseQuotaReason,
   EnterpriseQuotaRequestType,
 } from './constants';
+
+export interface EnterprisePaymentConfig {
+  paymentMethod: EnterprisePaymentMethod;
+  showComputeBalance: boolean;
+}
 
 export interface EnterpriseAccountPermissions {
   manageEnterprise: boolean;

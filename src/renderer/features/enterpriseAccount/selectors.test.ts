@@ -1,11 +1,18 @@
 import { AuthSubscriptionStatus } from '@shared/auth/constants';
-import { EnterpriseAccountMode } from '@shared/enterpriseAccount/constants';
+import { EnterpriseAccountMode, EnterprisePaymentMethod } from '@shared/enterpriseAccount/constants';
+import type { EnterprisePaymentConfig } from '@shared/enterpriseAccount/types';
 import { describe, expect, test } from 'vitest';
 
 import type { RootState } from '../../store';
-import { selectIsEnterpriseAccount } from './selectors';
+import {
+  selectIsEnterpriseAccount,
+  selectIsPostpaidEnterpriseAccount,
+  selectShowEnterpriseComputeBalance,
+} from './selectors';
 
 interface SelectorStateOptions {
+  paymentConfig?: EnterprisePaymentConfig;
+  isLoggedIn?: boolean;
   contextPresent?: boolean;
   ownerAccountKey?: string | null;
   quotaAccountMode?: 'personal' | 'enterprise';
@@ -14,12 +21,21 @@ interface SelectorStateOptions {
 }
 
 const createState = ({
+  paymentConfig,
+  isLoggedIn = true,
   contextPresent = false,
   ownerAccountKey = 'personal:6',
   quotaAccountMode = EnterpriseAccountMode.Personal,
   subscriptionStatus = AuthSubscriptionStatus.Free,
   userAccountMode = EnterpriseAccountMode.Personal,
 }: SelectorStateOptions = {}): RootState => ({
+  login: {
+    isLoggedIn,
+    isLoading: false,
+    userInfo: { id: '6', phone: '', paymentConfig },
+    error: null,
+    countdown: 0,
+  },
   auth: {
     isLoggedIn: true,
     isLoading: false,
@@ -48,6 +64,47 @@ const createState = ({
       : null,
   },
 } as RootState);
+
+describe('enterprise payment presentation', () => {
+  test('hides compute balance and its recharge entry for postpaid enterprises', () => {
+    const state = createState({
+      paymentConfig: { paymentMethod: EnterprisePaymentMethod.Postpaid, showComputeBalance: false },
+    });
+    expect(selectIsPostpaidEnterpriseAccount(state)).toBe(true);
+    expect(selectShowEnterpriseComputeBalance(state)).toBe(false);
+  });
+
+  test('keeps prepaid and legacy users on the existing presentation', () => {
+    for (const state of [createState(), createState({
+      paymentConfig: { paymentMethod: EnterprisePaymentMethod.Prepaid, showComputeBalance: true },
+    })]) {
+      expect(selectIsPostpaidEnterpriseAccount(state)).toBe(false);
+      expect(selectShowEnterpriseComputeBalance(state)).toBe(true);
+    }
+  });
+
+  test('never shows postpaid balance even if the backend visibility flag is inconsistent', () => {
+    const state = createState({
+      paymentConfig: { paymentMethod: EnterprisePaymentMethod.Postpaid, showComputeBalance: true },
+    });
+    expect(selectShowEnterpriseComputeBalance(state)).toBe(false);
+  });
+
+  test('respects an explicit backend request to hide the balance', () => {
+    const state = createState({
+      paymentConfig: { paymentMethod: EnterprisePaymentMethod.Prepaid, showComputeBalance: false },
+    });
+    expect(selectShowEnterpriseComputeBalance(state)).toBe(false);
+  });
+
+  test('ignores cached payment configuration after logout', () => {
+    const state = createState({
+      isLoggedIn: false,
+      paymentConfig: { paymentMethod: EnterprisePaymentMethod.Postpaid, showComputeBalance: false },
+    });
+    expect(selectIsPostpaidEnterpriseAccount(state)).toBe(false);
+  });
+});
 
 describe('selectIsEnterpriseAccount', () => {
   test('allows a personal account to participate in personal credit campaigns', () => {

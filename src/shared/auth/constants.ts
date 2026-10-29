@@ -25,6 +25,18 @@ export interface AuthLoginResult {
   error?: string;
 }
 
+export interface AuthLogoutOptions {
+  localOnly?: boolean;
+}
+
+export const AuthNotificationType = {
+  AccountDisabled: 'ACCOUNT_DISABLED',
+} as const;
+
+export const AuthWebSocketEvent = {
+  AccountDisabled: 'account-disabled',
+} as const;
+
 export const AuthSessionStatus = {
   Authenticated: 'authenticated',
   Expired: 'expired',

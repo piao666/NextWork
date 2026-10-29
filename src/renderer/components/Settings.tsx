@@ -68,6 +68,7 @@ import PlusCircleIcon from './icons/PlusCircleIcon';
 import IMSettings from './im/IMSettings';
 import PluginsSettings, { type PluginsSettingsHandle } from './plugins/PluginsSettings';
 import AboutVersionRow from './settings/AboutVersionRow';
+import AccountSecuritySettings from './settings/AccountSecuritySettings';
 import BrowserWebAccessSettings from './settings/BrowserWebAccessSettings';
 import {
   buildOpenAICompatibleChatCompletionsUrl,
@@ -102,7 +103,11 @@ import SkinPresentationScope from './skin/SkinPresentationScope';
 import SkinSettingsSection from './skin/SkinSettingsSection';
 import ThemedSelect from './ui/ThemedSelect';
 
-type TabType = 'general' | 'appearance' | 'coworkAgentEngine' | 'model' | 'browserWebAccess' | 'coworkMemory' | 'coworkDreaming' | 'shortcuts' | 'im' | 'email' | 'plugins' | 'about';
+const SettingsTab = {
+  AccountSecurity: 'accountSecurity',
+} as const;
+
+type TabType = 'general' | 'appearance' | 'coworkAgentEngine' | 'model' | 'browserWebAccess' | 'coworkMemory' | 'coworkDreaming' | 'shortcuts' | 'im' | 'email' | 'plugins' | 'about' | typeof SettingsTab.AccountSecurity;
 
 const CUSTOM_MODEL_SETTINGS_ENABLED = false;
 
@@ -385,6 +390,8 @@ export type SettingsOpenOptions = {
 
 interface SettingsProps extends SettingsOpenOptions {
   onClose: () => void;
+  accountSecurityUserKey?: string;
+  onAccountSecuritySuccess?: (message: string) => void;
   onStartAiSkin?: (text: string, kitId: string) => void;
   initialTabRequestId?: number;
   onUpdateFound?: (info: AppUpdateInfo) => void;
@@ -819,6 +826,8 @@ const SettingsNumberInputRow: React.FC<{
 
 const Settings: React.FC<SettingsProps> = ({
   onClose,
+  accountSecurityUserKey,
+  onAccountSecuritySuccess,
   onStartAiSkin,
   initialTab,
   initialTabRequestId,
@@ -838,6 +847,16 @@ const Settings: React.FC<SettingsProps> = ({
   } = useSkin();
   // 状态
   const [activeTab, setActiveTab] = useState<TabType>(() => resolveVisibleSettingsTab(initialTab));
+  const accountSecuritySubmittingRef = useRef(false);
+  const handleAccountSecuritySubmittingChange = useCallback((submitting: boolean) => {
+    accountSecuritySubmittingRef.current = submitting;
+  }, []);
+
+  useEffect(() => {
+    if (!accountSecurityUserKey && activeTab === SettingsTab.AccountSecurity) {
+      setActiveTab('general');
+    }
+  }, [accountSecurityUserKey, activeTab]);
   const [theme, setTheme] = useState<'light' | 'dark' | 'system'>('system');
   const [themeId, setThemeId] = useState<string>(themeService.getDefaultThemeId());
   const [uiFontSize, setUiFontSize] = useState<number>(FontPreferences.UiFontSizeDefault);
@@ -2725,6 +2744,7 @@ const Settings: React.FC<SettingsProps> = ({
   }, []);
 
   const handleTabChange = useCallback((tab: TabType) => {
+    if (accountSecuritySubmittingRef.current) return;
     if (isBackingUpOpenClawData || isRestoringOpenClawData) return;
     if (activeTab === 'plugins' && pluginsSettingsRef.current?.guardLeave(() => doTabChange(tab))) {
       return;
@@ -2734,6 +2754,7 @@ const Settings: React.FC<SettingsProps> = ({
 
   // Guarded close: check plugin dirty state before closing
   const guardedClose = useCallback(() => {
+    if (accountSecuritySubmittingRef.current) return;
     if (isBackingUpOpenClawData || isRestoringOpenClawData) return;
     if (activeTab === 'plugins' && pluginsSettingsRef.current?.guardLeave(() => onClose())) {
       return;
@@ -3525,6 +3546,7 @@ const Settings: React.FC<SettingsProps> = ({
       { key: 'coworkDreaming' as TabType, label: i18nService.t('coworkMemoryTabDreaming'), icon: <DreamingTabIcon className="h-5 w-5" /> },
       { key: 'plugins' as TabType,        label: i18nService.t('pluginsTab'),     icon: <PlugIcon className="h-5 w-5" /> },
       { key: 'shortcuts' as TabType,      label: i18nService.t('shortcuts'),      icon: <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="h-5 w-5"><rect x="2" y="4" width="20" height="14" rx="2" /><line x1="6" y1="8" x2="8" y2="8" /><line x1="10" y1="8" x2="12" y2="8" /><line x1="14" y1="8" x2="16" y2="8" /><line x1="6" y1="12" x2="8" y2="12" /><line x1="10" y1="12" x2="14" y2="12" /><line x1="16" y1="12" x2="18" y2="12" /><line x1="8" y1="15.5" x2="16" y2="15.5" /></svg> },
+      ...(accountSecurityUserKey ? [{ key: SettingsTab.AccountSecurity, label: i18nService.t('enterpriseAuthAccountSecurity'), icon: <span aria-hidden="true" className="block h-5 w-5 bg-current" style={{ mask: `url("${import.meta.env.BASE_URL}new/NW_icon_safe.svg") center / 16px 16px no-repeat`, WebkitMask: `url("${import.meta.env.BASE_URL}new/NW_icon_safe.svg") center / 16px 16px no-repeat` }} /> }] : []),
       { key: 'about' as TabType,          label: i18nService.t('about'),          icon: <InformationCircleIcon className="h-5 w-5" /> },
     ];
     const visibleTabs = CUSTOM_MODEL_SETTINGS_ENABLED
@@ -4820,6 +4842,14 @@ const Settings: React.FC<SettingsProps> = ({
             </div>
           )}
 
+          {activeTab === SettingsTab.AccountSecurity && accountSecurityUserKey ? (
+            <AccountSecuritySettings
+              key={accountSecurityUserKey}
+              onClose={guardedClose}
+              onSuccess={onAccountSecuritySuccess ?? setNoticeMessage}
+              onSubmittingChange={handleAccountSecuritySubmittingChange}
+            />
+          ) : (
           <form onSubmit={handleSubmit} className="flex flex-col flex-1 overflow-hidden">
             {/* Tab content */}
             <div
@@ -4856,6 +4886,7 @@ const Settings: React.FC<SettingsProps> = ({
               </div>
             </div>
           </form>
+          )}
 
         </div>
 

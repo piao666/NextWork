@@ -245,6 +245,115 @@
 .employee-distill-preview-state { display: flex; align-items: center; gap: 8px; margin-right: auto; color: #868686; font-size: 12px; line-height: 18px; }
 .employee-distill-preview-state > span { width: 14px; height: 14px; border: 2px solid #d3d2d2; border-top-color: #181818; border-radius: 50%; animation: employee-distill-spin 0.8s linear infinite; }
 
+.dark .employee-distill-modal {
+  --distill-text: var(--lobster-text-primary);
+  --distill-secondary: var(--lobster-text-secondary);
+  --distill-placeholder: var(--lobster-text-muted);
+  --distill-border: var(--lobster-border);
+  --create-surface: var(--lobster-surface);
+  --create-text: var(--lobster-text-primary);
+  background: var(--lobster-surface);
+  color-scheme: dark;
+}
+
+.dark .employee-distill-title-row h2,
+.dark .employee-distill-close,
+.dark .employee-distill-tabs button[aria-pressed='true'],
+.dark .employee-distill-form-section > label,
+.dark .employee-distill-upload-heading > label,
+.dark .employee-distill-model-section > label,
+.dark .employee-distill-collaboration-copy strong,
+.dark .employee-distill-im-row strong { color: var(--distill-text); }
+
+.dark .employee-distill-title-copy > p,
+.dark .employee-distill-file-requirements,
+.dark .employee-distill-dropzone svg,
+.dark .employee-distill-file-row > small,
+.dark .employee-distill-file-row > button,
+.dark .employee-distill-settings-switch button,
+.dark .employee-distill-selection-hint,
+.dark .employee-distill-real-skills [data-employee-skill-hint],
+.dark .employee-distill-real-skills [data-employee-skill-card] .line-clamp-2,
+.dark .employee-distill-collaboration-copy small,
+.dark .employee-distill-empty-state,
+.dark .employee-distill-im-hint,
+.dark .employee-distill-im-row small,
+.dark .employee-distill-im-row em,
+.dark .employee-distill-preview-state { color: var(--distill-secondary); }
+
+.dark .employee-distill-title-copy > span { background: var(--distill-secondary); }
+.dark .employee-distill-tabs button[aria-pressed='true']::after { background: var(--distill-text); }
+.dark .employee-distill-name-row .employee-create-avatar { border-color: var(--lobster-surface); }
+.dark .employee-distill-name-row .employee-create-avatar > span { background: var(--lobster-surface); }
+
+.dark .employee-distill-input-wrap input,
+.dark .employee-distill-form-section textarea,
+.dark .employee-distill-material-note textarea,
+.dark .employee-distill-settings-editor textarea,
+.dark .employee-distill-real-skills [data-employee-skill-search] input,
+.dark .employee-distill-real-skills [data-employee-skill-card],
+.dark .employee-distill-collaboration-card,
+.dark .employee-distill-im-row {
+  border-color: var(--distill-border);
+  background: var(--lobster-surface);
+  color: var(--distill-text);
+}
+
+.dark .employee-distill-modal :is(input, textarea):hover,
+.dark .employee-distill-real-skills [data-employee-skill-card]:hover { border-color: var(--lobster-text-muted); }
+.dark .employee-distill-modal :is(input, textarea):focus { border-color: var(--lobster-primary); }
+.dark .employee-distill-modal :is(input, textarea)::placeholder { color: var(--distill-placeholder); }
+.dark .employee-distill-real-skills [data-employee-skill-card] .text-foreground { color: var(--distill-text); }
+
+.dark .employee-distill-input-wrap > span,
+.dark .employee-distill-material-note > span,
+.dark .employee-distill-settings-editor > span {
+  background: var(--lobster-surface-raised);
+  color: var(--distill-secondary);
+}
+
+.dark .employee-distill-dropzone {
+  border-color: var(--lobster-text-muted);
+  background: var(--lobster-background);
+  color: var(--distill-text);
+}
+.dark .employee-distill-dropzone:hover,
+.dark .employee-distill-dropzone[data-dragging='true'] {
+  border-color: var(--lobster-primary);
+  background: var(--lobster-surface-raised);
+}
+.dark .employee-distill-file-row { border-color: var(--distill-border); color: var(--distill-text); }
+.dark .employee-distill-file-row[data-status='error'] > small { color: var(--lobster-destructive); }
+.dark .employee-distill-file-progress,
+.dark .employee-distill-settings-switch,
+.dark .employee-distill-collaboration-avatar,
+.dark .employee-distill-file-row:hover,
+.dark .employee-distill-file-row > button:hover,
+.dark .employee-distill-close:hover,
+.dark .employee-distill-collaboration-card[aria-pressed='true'] { background: var(--lobster-surface-raised); }
+.dark .employee-distill-close:hover,
+.dark .employee-distill-file-row > button:hover,
+.dark .employee-distill-file-requirements:hover,
+.dark .employee-distill-file-requirements:focus-visible,
+.dark .employee-distill-settings-switch button:hover { color: var(--distill-text); }
+.dark .employee-distill-settings-switch button[aria-selected='true'] { background: var(--lobster-surface); color: var(--distill-text); }
+.dark .employee-distill-checkbox,
+.dark .employee-distill-empty-state { border-color: var(--distill-border); }
+.dark .employee-distill-real-skills [data-employee-skill-toggle],
+.dark .employee-distill-switch { background: var(--lobster-text-muted); }
+.dark .employee-distill-real-skills [data-employee-skill-toggle][aria-pressed='true'],
+.dark .employee-distill-switch[aria-checked='true'],
+.dark .employee-distill-collaboration-card[aria-pressed='true'] .employee-distill-checkbox {
+  border-color: var(--lobster-primary);
+  background: var(--lobster-primary);
+}
+.dark .employee-distill-actions > button { background: var(--lobster-surface-raised); color: var(--distill-text); }
+.dark .employee-distill-actions > button[data-primary='true'] { background: var(--lobster-text-primary); color: var(--lobster-background); }
+.dark .employee-distill-actions > button[data-primary='true']:disabled { background: var(--lobster-surface-raised); color: var(--lobster-text-muted); }
+.dark .employee-distill-preview-state > span { border-color: var(--distill-border); border-top-color: var(--distill-text); }
+.dark .employee-distill-basic-scroll,
+.dark .employee-distill-im-list { scrollbar-color: var(--lobster-scroll-thumb) transparent; }
+
 @keyframes employee-distill-spin {
   to { transform: rotate(360deg); }
 }

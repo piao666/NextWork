@@ -24,6 +24,7 @@ import type {
 import type {
   AuthLifecycleEvent,
   AuthLoginResult,
+  AuthLogoutOptions,
   AuthRefreshOutcome,
   AuthSessionChangedEvent,
   AuthSessionStatus,
@@ -2261,7 +2262,7 @@ interface IElectronAPI {
       quota?: any;
     }>;
     getQuota: () => Promise<{ success: boolean; quota?: any }>;
-    logout: () => Promise<{ success: boolean }>;
+    logout: (options?: AuthLogoutOptions) => Promise<{ success: boolean }>;
     refreshToken: () => Promise<{
       success: boolean;
       accessToken?: string;
@@ -2430,7 +2431,7 @@ interface IElectronAPI {
         creditsRemaining: number;
       };
     }>;
-    logout: () => Promise<{ success: boolean }>;
+    logout: (options?: AuthLogoutOptions) => Promise<{ success: boolean }>;
     refreshToken: () => Promise<{
       success: boolean;
       accessToken?: string;

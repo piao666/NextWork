@@ -74,6 +74,36 @@
 .distillation-job-delete, .distillation-job-retry { position: absolute; left: 6px; top: 6px; width: 16px; height: 16px; color: #181818; }
 .distillation-jobs-error { margin: 8px 0; color: #f00e0e; font-size: 12px; line-height: 18px; overflow-wrap: anywhere; }
 
+.dark .distillation-state-dialog {
+  --distillation-text: var(--lobster-text-primary);
+  --distillation-secondary: var(--lobster-text-secondary);
+  background: var(--lobster-surface);
+}
+.dark .distillation-state-continue {
+  border-color: var(--lobster-border);
+  background: var(--lobster-surface);
+  color: var(--lobster-text-primary);
+}
+.dark .distillation-state-continue:hover { background: var(--lobster-surface-raised); }
+.dark .distillation-state-close:hover { filter: brightness(1.4); }
+.dark .distillation-success-toast,
+.dark .distillation-jobs { background: var(--lobster-surface); color: var(--lobster-text-primary); }
+.dark .distillation-jobs-heading,
+.dark .distillation-job-name,
+.dark .distillation-job-delete,
+.dark .distillation-job-retry { color: var(--lobster-text-primary); }
+.dark .distillation-jobs-heading,
+.dark .distillation-job { border-color: var(--lobster-border); }
+.dark .distillation-jobs-badge,
+.dark .distillation-job-percent,
+.dark .distillation-job-status[data-success='true'],
+.dark .distillation-job[data-partial='true'] .distillation-job-status { color: var(--lobster-text-secondary); }
+.dark .distillation-job-track { background: var(--lobster-surface-raised); }
+.dark .distillation-job-actions button:hover,
+.dark .distillation-job-main:hover { background: var(--lobster-surface-raised); }
+.dark .distillation-job-status,
+.dark .distillation-jobs-error { color: var(--lobster-destructive); }
+
 @media (prefers-reduced-motion: reduce) {
   .distillation-job-fill { transition: none; }
 }
