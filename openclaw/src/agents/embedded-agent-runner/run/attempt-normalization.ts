@@ -276,9 +276,12 @@ export async function normalizeEmbeddedRunAttempt(input: {
         (retryingFromTranscript ? "retrying from current transcript" : "retrying prompt"),
     );
     if (retryingFromTranscript) {
-      if ((preflightRecovery.truncatedCount ?? 0) > 0) {
-        sessionPromptState.markOwnedTranscriptRetry();
-      }
+      // The retry reads the current transcript, which this run just mutated (compaction,
+      // truncation, or a no-op pass over an already-capped branch). Waiting for deferred
+      // projection work is about *who owns the transcript now*, not about whether the pass
+      // changed any rows: gating on truncatedCount > 0 let an unbounded retry dispatch
+      // straight into a still-rebuilding projection and fail the whole turn.
+      sessionPromptState.markOwnedTranscriptRetry();
       sessionPromptState.continueFromCurrentTranscript();
     }
     const retryKind = resolveRunRetryKind({

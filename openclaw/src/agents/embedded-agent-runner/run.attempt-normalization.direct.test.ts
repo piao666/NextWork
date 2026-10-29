@@ -209,7 +209,9 @@ describe("normalizeEmbeddedRunAttempt", () => {
     expect(state.continueFromCurrentTranscript).toHaveBeenCalledOnce();
   });
 
-  it("marks a successful no-op mid-turn retry as a progress continuation", async () => {
+  it("waits for the projection and charges the budget on a no-op mid-turn retry", async () => {
+    // The pass had nothing to trim, but the retry still reads the transcript this run
+    // owns, so it must wait for projection settle — and it must not run for free.
     const state = makePromptState();
     const attempt = makeAttempt({
       route: "truncate_tool_results_only",
@@ -227,8 +229,8 @@ describe("normalizeEmbeddedRunAttempt", () => {
     if (result.action !== "retry") {
       throw new Error(`expected retry, got ${result.action}`);
     }
-    expect(result.retryKind).toBe("progress_continuation");
-    expect(state.markOwnedTranscriptRetry).not.toHaveBeenCalled();
+    expect(result.retryKind).toBe("recovery");
+    expect(state.markOwnedTranscriptRetry).toHaveBeenCalledOnce();
     expect(state.continueFromCurrentTranscript).toHaveBeenCalledOnce();
   });
 
