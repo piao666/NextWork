@@ -57,6 +57,16 @@ export const DistillationLimits = {
 } as const;
 export const DISTILLATION_EXTENSIONS = ['jpg', 'jpeg', 'png', 'pdf', 'ppt', 'pptx', 'doc', 'docx', 'xls', 'xlsx', 'csv', 'txt', 'md'];
 
+export const initialProfileSchema = z.object({
+  [ProfileFile.Agents]: z.string().max(8000),
+  [ProfileFile.Identity]: z.string().max(600),
+  [ProfileFile.Soul]: z.string().max(3000),
+  [ProfileFile.User]: z.string().max(4000),
+}).partial().strict().refine(files => Object.values(files).every(content => content === undefined
+  || (!content.includes(AGENTS_MANAGED_MARKER) && !content.includes('\0'))));
+export type InitialProfile = z.infer<typeof initialProfileSchema>;
+export const initialIMBindingsSchema = z.array(z.string().min(1).max(200)).max(100);
+
 const singleLine = z.string().trim().min(1).max(180).refine(value => !/[\r\n]/.test(value));
 export const distillationInputSchema = z.object({
   requestId: z.string().uuid(),
@@ -71,6 +81,8 @@ export const distillationInputSchema = z.object({
   }).strict()).max(DistillationLimits.FileCount).default([]),
   skillIds: z.array(z.string().min(1).max(160)).max(100).default([]),
   collaboratorAgentIds: z.array(z.string().min(1).max(160)).max(100).default([]),
+  initialProfile: initialProfileSchema.optional(),
+  imBindings: initialIMBindingsSchema.optional(),
 }).strict();
 export type DistillationInput = z.infer<typeof distillationInputSchema>;
 

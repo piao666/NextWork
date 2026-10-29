@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
 
 interface ToastProps {
   message: string;
@@ -9,6 +9,11 @@ interface ToastProps {
 }
 
 const Toast: React.FC<ToastProps> = ({ message, type = 'success', duration = 2000, onClose, position = 'top-center' }) => {
+  const onCloseRef = useRef(onClose);
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
   useEffect(() => {
     // `duration <= 0` = **常驻，不自动关闭**。
     // 这个分支原本是给工坊调样式临时加的（配合样板一直挂着看间距），那个调试开关已经删了，
@@ -18,11 +23,11 @@ const Toast: React.FC<ToastProps> = ({ message, type = 'success', duration = 200
     //   否则它会永远糊在界面顶部。
     if (duration <= 0) return undefined;
     const timer = setTimeout(() => {
-      onClose();
+      onCloseRef.current();
     }, duration);
 
     return () => clearTimeout(timer);
-  }, [duration, onClose]);
+  }, [duration, message, type]);
 
   // 根据 position 计算样式
   const positionStyles = position === 'center-right' ? {

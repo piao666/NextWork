@@ -216,6 +216,7 @@ import { getComputerUseLogDir, getRecentComputerUseLogEntries } from './computer
 import { type CoworkForkContextMessage, type CoworkMessage, type CoworkSession, CoworkStore } from './coworkStore';
 import { setLanguage, t } from './i18n';
 import { IMGatewayConfig, IMGatewayManager } from './im';
+import { bindCreatedAgent } from './im/agentCreationBindings';
 import {
   approvePairingCode,
   IMPairingError,
@@ -19013,6 +19014,7 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
 
     registerDistillationHandlers({
       refreshWorkingDirectory: refreshImSessionWorkingDirectoriesForAgent,
+      bindIM: (agentId, bindings) => bindCreatedAgent(getIMGatewayManager, agentId, bindings),
       db: store.getDatabase(),
       transaction: operation => getCoworkStore().runSessionTransaction(operation),
       agents: getAgentManager(),

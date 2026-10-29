@@ -128,8 +128,9 @@ export function applyExperienceDecision(existing: ExperienceUnit[], candidate: E
   return { units: [...units, candidate] };
 }
 
-export function planModelInput(input: DistillationInput): Pick<DistillationInput, 'name' | 'goal' | 'taskPlan'> {
-  return { name: input.name, goal: input.goal, taskPlan: input.taskPlan };
+export function planModelInput(input: DistillationInput): Pick<DistillationInput, 'name' | 'goal' | 'taskPlan' | 'initialProfile'> {
+  return { name: input.name, goal: input.goal, taskPlan: input.taskPlan,
+    ...(input.initialProfile ? { initialProfile: input.initialProfile } : {}) };
 }
 
 export function scopedExperience(units: ExperienceUnit[], target: ExperienceTarget, taskIndex?: number): ExperienceUnit[] {

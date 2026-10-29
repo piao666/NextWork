@@ -8,6 +8,7 @@ import {
 type ProfileSaveInput,
 } from '../../shared/agentDistillation/contracts';
 import type { AgentManager } from '../agentManager';
+import type { BindCreatedAgent } from '../im/agentCreationBindings';
 import { scanSkillSecurity } from '../libs/skillSecurity/skillSecurityScanner';
 import type { SkillManager } from '../skills/skillManager';
 import { validateArtifacts } from './artifacts';
@@ -34,6 +35,7 @@ interface IntegrationDependencies {
   sync: () => Promise<{ success: boolean }>;
   transaction: (operation: () => void) => void;
   refreshWorkingDirectory?: (agentId: string) => void;
+  bindIM?: BindCreatedAgent;
 }
 
 export function registerDistillationHandlers(deps: IntegrationDependencies): void {

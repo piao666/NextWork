@@ -4,6 +4,7 @@ import {
   AgentLegacyIdentityCleanupStatus,
 } from '@shared/agent';
 import { DefaultAgentAvatarIcon } from '@shared/agent/avatar';
+import type { InitialProfile } from '@shared/agentDistillation/contracts';
 
 import { isScheduledTaskSession } from '../components/agentSidebar/scheduledTaskSession';
 import { store } from '../store';
@@ -245,6 +246,8 @@ class AgentService {
   async createAgent(request: {
     name: string;
     initialRole?: string;
+    initialProfile?: InitialProfile;
+    imBindings?: string[];
     description?: string;
     usageExample?: string;
     systemPrompt?: string;
