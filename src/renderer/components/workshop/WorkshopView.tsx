@@ -1997,13 +1997,13 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
               · ⚠️ **文件头那句「内容区固定 972 宽，窗口再宽也不跟着变」就此作废** ——
                 设计稿是那么画的，但**用户当前要的是跟随窗口**（跟看板那条同一个诉求）。
               · ⚠️ **连带**：hero 卡（`w-full`）、计数行、底部缩略条**都会跟着变宽**；
-                大卡列不受影响（`BOARD_CARD_COLUMN_CLASS` 自带 `mx-auto max-w-[540px]` 封顶）；
+                大卡列不受影响（`BOARD_CARD_COLUMN_CLASS` 自带 `mx-auto w-[52.94%]` 按比例封口）；
                 **这层底部那道氛围光的半径是相对本层宽度算的（`32%`）**，
                 层变宽 ⇒ 绝对半径跟着变大，圆心仍居中贴底（是宽度的函数，不是 bug）。
                 · **hero 底纹不会变形**：它是 `object-cover` 的 `img`（**只裁不拉**），
                   卡片变宽后底纹跟着放大、上下被裁掉一些。
                   （我先前写过「一起放开会让 hero 底纹被拉变形」——**那句是错的**，
-                  `object-cover` 不会拉伸；插画是固定 `h-[122px] w-auto`，文字有 `max-w-[520px]`，都不受影响。）
+                  `object-cover` 不会拉伸；插画是固定 `h-[122px] w-auto`，文字有 `w-[50.98%]`，都不受影响。）
 
             ⚠️ **卡片底部那道氛围光在这一层**（2026-10-23 用户给 Figma 渐变面板佐证）：
             面板色标 **`0% → 294AFB 20%`、`100% → 294AFB 0%`**，位置是「**界面底部中间**」。
@@ -2143,7 +2143,12 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                   aria-hidden="true"
                   className="pointer-events-none absolute right-7 top-1/2 hidden h-[122px] w-auto -translate-y-1/2 select-none min-[961px]:block"
                 />
-                <div className="relative min-[961px]:max-w-[520px]">
+                {/* ⚠️ **2026-10-29 文字区从 `max-w-[520px]` 改成宽度百分比 `w-[50.98%]`**
+                    （用户：「max-width 改成 width 百分比」）。
+                    50.98% = 520 / 1020（设计稿内容区宽），**在 1020 宽的内容区上仍是 520**，
+                    窗口变宽就按同一比例跟着放宽；窄屏（<961）不挂这个类、仍是满宽。
+                    作用没变：只是给右侧那张插画让出位置，别让标题压到画上。 */}
+                <div className="relative min-[961px]:w-[50.98%]">
                   <h2 className="text-[18px] font-semibold leading-[24px] tracking-[0.06em] text-foreground">
                     让每一次对话，沉淀为新的能力
                   </h2>

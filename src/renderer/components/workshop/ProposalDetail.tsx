@@ -152,7 +152,16 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
     // · `w-full` 仍在：`max-w` 只管上限，没有 `w-full` 时它在 flex 行里会被内容顶宽而不是先要满。
     // · ⚠️ **`mx-auto` 在 flex item 上是有效的**（父级是 flex 行）—— 自动外边距会吃掉剩余空间并居中，
     //   不需要给父级加 `justify-center`（那会把左栏也一起推走）。
-    <div className="mx-auto flex min-h-0 w-full min-w-0 max-w-[972px] flex-1 flex-col pt-4 pb-6 px-5">
+    //
+    // ⚠️ **2026-10-29 封顶从 `max-w-[972px]` 换成宽度百分比 `w-[95.29%]`**（用户：
+    //   「max-width 改成 width 百分比」）。理由跟待处理那张卡同一个：
+    //   2K/高 DPI 机器上 972 的硬上限让右栏只占一小条，两侧留白几百像素，跟他本机比例对不上。
+    //   95.29% = 972 / 1020（设计稿内容区），**在 1020 宽的内容区上仍是 972，跟改前完全一致**，
+    //   窗口变宽就按同一比例跟着放大。
+    //   · ⚠️ **别再加回 `max-w-[972px]`**，那是他明确要换掉的写法。
+    //   · ⚠️ 也**别把 `w-full` 留在这儿**：`w-full` 与 `w-[95.29%]` 都是 width utilities，
+    //     同时存在时要靠生成顺序决定谁赢，等于埋了个随机数。只用 `w-[95.29%]`。
+    <div className="mx-auto flex min-h-0 min-w-0 w-[95.29%] flex-1 flex-col pt-4 pb-6 px-5">
       {/* 头部一行：左 kind 胶囊、右状态（待处理给等待时长、终态给胶囊）。
           两样都在 `ProposalChrome.tsx` 里，与「待处理」那张大卡共用同一份实现。 */}
       <div className="flex shrink-0 items-center justify-between gap-3">

@@ -172,7 +172,7 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
               （2026-10-29 起只剩两套：这里的「正在加载」、未开启的引导版式。
                 原先第三套「还没有任何提案 / 待处理的提案都看完了」已删，见下方分支里的注释。） */}
           <div className="mt-6 text-[22px] font-medium leading-8 text-foreground max-[960px]:text-lg">正在加载提案…</div>
-          <div className="mt-2 max-w-[420px] text-[14px] leading-6 text-[#585858]">
+          <div className="mt-2 w-[41.18%] text-[14px] leading-6 text-[#585858]">
             稍候
           </div>
           {/* ⚠️ 2026-10-26 **透明占位**（两套空态都补了这一个）：未开启那套底下有「开启」按钮
@@ -242,7 +242,7 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
                 颜色按本模块口径**写精确值**（T2 以下不套 token）：T3 = `#585858` —— 仓内已有先例
                 （下方计数行的「当前第」就是 `text-[#585858]`）。
                 上下间距：**上 8px**（`mt-2`，与改前一致）、**下 24px**（落在下面按钮的 `mt-6` 上，原 `mt-5` 是 20）。 */}
-            <p className="mt-2 max-w-[420px] text-[14px] leading-6 text-[#585858]">
+            <p className="mt-2 w-[41.18%] text-[14px] leading-6 text-[#585858]">
               开启后，系统将自动分析会话，发现可复用的工作方法并生成Skill
             </p>
             {/* ⚠️ 2026-10-26 这是个**真按钮**：设计稿给的是「开启」这个动作，不是说明文字。
@@ -364,7 +364,7 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
           ⚠️ **2026-10-23 补 `overflow-x-hidden`**（用户：「在 682 的时候有个横向滚动条去掉」）。
           · 成因：`overflow-y: auto` 会把 `overflow-x` 一起算成 `auto`，于是**任何**横向溢出
             都变成滚动条；本层里的横向溢出只有一处 —— 左右翻页箭头挂在卡片列外侧
-            `-left/-right-[92px]`，而卡片列是 `max-w-[540px]` **居中**的
+            `-left/-right-[92px]`，而卡片列是 `w-[52.94%]` **居中**的
             ⇒ 窗口宽 682 时（内容区 682 − 根容器 `px-6` 48 = 634，卡片列两侧各约 47px）
             箭头探出约 **45px** ⇒ 冒出横向滚动条。**宽屏下箭头落在容器内，不溢出，所以看不见这问题。**
           · 缩略条那条 `-mx-6 px-6` **不是**成因：它的父级自带 `px-6`，负边距正好吃掉，不溢出。
@@ -374,7 +374,7 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
           · 别用 `overflow-hidden` 一把梭 —— `overflow-y` 还得是 `auto`，卡片区要高时能滚。 */}
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden">
         {/* 详情大卡 + 左右箭头，只在有上/下一条时可用。
-            卡片列宽走 BOARD_CARD_COLUMN_CLASS（`w-full max-w-[540px]`，跟 WorkshopView 的计数行共用同一个类，
+            卡片列宽走 BOARD_CARD_COLUMN_CLASS（`w-[52.94%]`，跟 WorkshopView 的计数行共用同一个类，
             左右边界才始终对齐）。箭头挂在**卡片列自己的**左右外侧 96px 处——
             不能让它们贴外层容器边缘：卡片列是居中的，贴边缘会离卡片两百多像素远。
             列本身也走 flex-1，好让下面那张大卡把剩余高度吃满。
@@ -448,15 +448,20 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
           //     「缩略条 pb 上限 42」是无条件覆盖 —— 那两条跟窗口高度无关
           //   · 窄屏（≤960）那个 `p-5` 是**宽度**那套、照旧生效（左右 20），与这套不冲突
           //
-          // ⚠️ **2026-10-26 最终形态：卡片自己滚（`min-h-0 overflow-y-auto`）**。
+          // ⚠️ **2026-10-26 最终形态：卡片自己滚（`min-h` + `overflow-y-auto`）**。
           // 这一格绕了三版，记住结论：**卡片高度被容器限制、内容超出时由卡片自己出滚动条**，
           // 这样卡片边框和**底部圆角永远完整可见**，按钮行再也不会被容器裁掉半截。
           //   · 第一版：两处 `min-h-0` 都在 ⇒ 卡片被压扁、内容溢出卡片，按钮跑到卡外；
           //   · 第二版：去掉 `min-h-0` ⇒ 卡片按内容高撑开、外层滚动 ⇒ 用户看到的是
           //     「按钮被截断、看不到卡片底部圆角」（他 2026-10-26 的原话），等于把截断
           //     从卡片挪到了外层容器，问题没解决；
-          //   · 现在：`min-h-0` 回来 + 本卡 `overflow-y-auto`。内容超出时滚的是**卡片内部**，
+          //   · 现在：`min-h-[330px]` + 本卡 `overflow-y-auto`。内容超出时滚的是**卡片内部**，
           //     卡片自己的高度始终等于容器给的高度 ⇒ 圆角/按钮行都在卡内。
+          //   · ⚠️ **2026-10-29 用户定案：`min-h-0` → `min-h-[330px]`**（原话：「这块
+          //     min-height 330」）。起因是截图里卡片被压得比内容还矮、卡内出现滚动条，
+          //     整屏高度不统一（有的长有的短）。330 是**高度下限**：容器够高时仍由
+          //     `flex-1` 拉满，不够高时卡片保底 330、由外层滚动容器兜（外层是 `overflow-y-auto`）。
+          //     **别再改回 `min-h-0`** —— 那等于把下限交还给内容，矮屏又会被压扁。
           //   · 由此**所有直接子项必须 `shrink-0`**（滚动容器 + flex 纵列时，子项默认
           //     `flex-shrink: 1` 会被压扁而不是溢出——压扁就没有滚动条了）。缺一个就会
           //     出现「这一块永远显示不全、也不滚」。
@@ -464,7 +469,7 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
           //     卡内没有任何横向溢出的东西，留着防止窄屏冒出横向滚动条。
           // ⚠️ 「按钮行 → 卡片底边」那段就是本卡的 `padding-bottom`（矮屏 8），
           // **不是挂在底部块上的** —— 用户点名底部块时别改错地方。
-          className="workshop-board-card relative z-10 flex min-h-0 w-full flex-1 animate-fade-in flex-col overflow-y-auto overflow-x-hidden rounded-3xl border-2 border-surface bg-surface bg-[radial-gradient(27%_58%_at_0%_99%,color-mix(in_srgb,#8d34db_5%,transparent)_0%,transparent_100%),radial-gradient(21%_59%_at_100%_0%,color-mix(in_srgb,var(--lobster-primary)_8%,transparent)_0%,transparent_100%)] p-6 shadow-[0px_2px_20px_10px_rgba(0,0,0,0.02)] max-[960px]:rounded-2xl max-[960px]:p-5"
+          className="workshop-board-card relative z-10 flex min-h-[330px] w-full flex-1 animate-fade-in flex-col overflow-y-auto overflow-x-hidden rounded-3xl border-2 border-surface bg-surface bg-[radial-gradient(27%_58%_at_0%_99%,color-mix(in_srgb,#8d34db_5%,transparent)_0%,transparent_100%),radial-gradient(21%_59%_at_100%_0%,color-mix(in_srgb,var(--lobster-primary)_8%,transparent)_0%,transparent_100%)] p-6 shadow-[0px_2px_20px_10px_rgba(0,0,0,0.02)] max-[960px]:rounded-2xl max-[960px]:p-5"
           aria-live="polite"
         >
           {/* 头部一行：左 kind 胶囊（26px）、右状态（待处理给等待时长、终态给状态胶囊）。
