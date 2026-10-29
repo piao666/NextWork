@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 
 import { configureStore } from '@reduxjs/toolkit';
 import { EnterpriseLoginMethod } from '@shared/auth/enterpriseAuth';
+import postcss from 'postcss';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { Provider } from 'react-redux';
@@ -21,10 +22,10 @@ afterEach(() => {
   i18nService.setLanguage('zh', { persist: false });
 });
 
-const renderLogin = (error: string | null = null) => {
+const renderLogin = (error: string | null = null, logoutNotice: string | null = null) => {
   const store = configureStore({
     reducer: { login: loginReducer },
-    preloadedState: { login: { isLoggedIn: false, isLoading: false, userInfo: null, error, countdown: 0 } },
+    preloadedState: { login: { isLoggedIn: false, isLoading: false, userInfo: null, error, logoutNotice, countdown: 0 } },
   });
   return renderToStaticMarkup(createElement(Provider, {
     store,
@@ -33,6 +34,35 @@ const renderLogin = (error: string | null = null) => {
 };
 
 describe('enterprise authentication UI structure', () => {
+  test('scopes login theme overrides to dark mode and uses existing logo assets', () => {
+    const html = renderLogin();
+    expect(html).toContain('secondaryhomeicon-white.png" class="block dark:hidden"');
+    expect(html).toContain('secondaryhomeicon-black.png" alt="NextWork" class="hidden dark:block"');
+    const appearance = postcss.parse(readFileSync('src/renderer/components/login/loginAppearance.css', 'utf8'));
+    appearance.walkRules(rule => {
+      expect(rule.selector.startsWith('.dark .enterprise-login')).toBe(true);
+    });
+    const properties: Record<string, string> = {};
+    appearance.walkRules('.dark .enterprise-login', rule => {
+      rule.walkDecls(declaration => { properties[declaration.prop] = declaration.value; });
+    });
+    expect(properties).toMatchObject({
+      '--login-panel-surface': 'var(--lobster-surface)',
+      '--login-card-hover': 'var(--lobster-surface-raised)',
+      '--login-role-text': 'var(--lobster-text-secondary)',
+      '--login-brand-background': 'linear-gradient(180deg, var(--lobster-surface) 0%, var(--lobster-surface-raised) 100%)',
+    });
+  });
+
+  test('shows an account-disabled notice independently of form errors', () => {
+    const notice = i18nService.t('enterpriseAuthAccountDisabled');
+    const html = renderLogin('Sign-in rejected', notice);
+    expect(html).toContain(notice);
+    expect(html).toContain('role="alert"');
+    expect(html).toContain('Sign-in rejected');
+    expect(renderLogin()).not.toContain(notice);
+  });
+
   test('preserves the original two-column login artwork, dimensions and input styling', () => {
     const html = renderLogin();
     expect(html).toContain('secondaryhomeicon-white.png');
@@ -100,8 +130,8 @@ describe('enterprise authentication UI structure', () => {
 
   test('uses the requested separate backgrounds for the artwork and login panels', () => {
     const html = renderLogin();
-    expect(html).toContain('background:linear-gradient(180deg, #f3f3fd00 0%, #f3f3fd 100%)');
-    expect(html).toContain('background-color:#FFFFFF');
+    expect(html).toContain('background:var(--login-brand-background, linear-gradient(180deg, #f3f3fd00 0%, #f3f3fd 100%))');
+    expect(html).toContain('background-color:var(--login-panel-surface, #FFFFFF)');
     expect(html).not.toContain('bg-gradient-to-br from-surface-raised/30 to-surface');
   });
 
@@ -113,7 +143,7 @@ describe('enterprise authentication UI structure', () => {
     expect(html).toContain('placeholder="请输入密码"');
     expect(html).toContain('忘记密码请联系管理员！');
     expect(html).toContain('mt-auto pb-[22px] pt-[24px]');
-    expect(html).toContain('ml-auto shrink-0 text-right text-[12px] text-[#2B2B2B] leading-[18px]');
+    expect(html).toContain('ml-auto shrink-0 text-right text-[12px] text-[#2B2B2B] dark:text-secondary leading-[18px]');
     expect(html).not.toContain('border-[#F00E0E]');
     expect(html).not.toContain('type="checkbox"');
     expect(html).not.toContain(i18nService.t('enterpriseAuthUserAgreement'));

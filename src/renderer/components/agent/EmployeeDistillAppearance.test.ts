@@ -4,6 +4,19 @@ import postcss from 'postcss';
 import { describe, expect, test } from 'vitest';
 
 const source = readFileSync('src/renderer/components/agent/AgentDistillCreateModal.tsx', 'utf8');
+
+test('places the default model after experience uploads and notes at the end of the basic form', () => {
+  const basicForm = source.slice(source.indexOf('{activeTab === DistillTab.Basic && ('), source.indexOf('{activeTab === DistillTab.Settings && ('));
+  const uploadPosition = basicForm.indexOf('className="employee-distill-upload-section"');
+  const notePosition = basicForm.indexOf('className="employee-distill-material-note"');
+  const modelPosition = basicForm.indexOf('className="employee-distill-model-section"');
+  expect(uploadPosition).toBeGreaterThan(-1);
+  expect(notePosition).toBeGreaterThan(uploadPosition);
+  expect(modelPosition).toBeGreaterThan(notePosition);
+  expect(basicForm.match(/<DigitalTwinModelSelector/g)).toHaveLength(1);
+  expect(basicForm.slice(modelPosition)).toMatch(/compactMenu\s*\/>\s*<\/div>\s*<\/div>\s*<\/div>\s*\)\}/);
+});
+
 const generatedIcon = readFileSync('src/renderer/components/artifacts/GeneratedFileTypeIcon.tsx', 'utf8');
 const modelSelector = readFileSync('src/renderer/components/agent/DigitalTwinModelSelector.tsx', 'utf8');
 const appearance = postcss.parse(readFileSync('src/renderer/components/agent/employeeDistillAppearance.css', 'utf8'));
@@ -76,13 +89,18 @@ describe('digital twin distillation create appearance', () => {
     expect(source).toContain('employeeDistillGoalRequired');
     expect(source).toContain('maxLength={MAX_NAME_LENGTH}');
     expect(source).toContain('<DigitalTwinModelSelector');
-    expect(source).toContain('modelOverride ?? currentModel');
+    expect(source).toContain('modelOverride === undefined ? currentModel : modelOverride');
+    expect(source).toContain('useState<Model | null | undefined>(undefined)');
+    expect(source).toContain('if (selectedModel && !model)');
     expect(source).toContain('toOpenClawModelRef(selectedModel)');
     expect(modelSelector).toContain('getModelSelectorModels(availableModels).orderedModels');
     expect(modelSelector).toContain('lastManualModelRef');
     expect(modelSelector).toContain('if (fallbackModel) onChange(fallbackModel);');
     expect(modelSelector).toContain("i18nService.t('modelAutoModeLabel')");
     expect(modelSelector).toContain('onChange(null)');
+    expect(source).not.toContain('value={item.note}');
+    expect(source).not.toContain('note: string;');
+    expect(source).toContain('note: materialNote.slice(0, DistillationLimits.Note)');
     expect(source).not.toContain('workingDirectory');
     expect(declarationsFor('.employee-distill-input-wrap input')).toMatchObject({ height: '40px' });
     expect(declarationsFor('.employee-distill-form-section textarea')).toMatchObject({ height: '120px' });

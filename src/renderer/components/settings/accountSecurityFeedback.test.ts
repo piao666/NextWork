@@ -25,6 +25,28 @@ afterEach(() => {
 });
 
 describe('account security feedback layout', () => {
+  test.each([null, '新密码不可与当前密码相同'])('adapts form colors without replacing the light design: %s', error => {
+    feedback.error = error;
+    const html = renderToStaticMarkup(createElement(AccountSecuritySettings, {
+      onClose: () => {}, onSuccess: () => {},
+    }));
+    const fields = html.match(/<input[^>]+>/g) ?? [];
+    expect(fields).toHaveLength(3);
+    for (const field of fields) {
+      expect(field).toContain('bg-white');
+      expect(field).toContain('text-[#2B2B2B]');
+      expect(field).toContain('dark:bg-surface dark:text-foreground dark:placeholder:text-secondary');
+      expect(field).toContain(error
+        ? 'dark:border-red-400 dark:focus:border-red-400'
+        : 'dark:border-border dark:focus:border-blue-400 dark:focus:ring-blue-400/20');
+    }
+    expect(html.match(/<label[^>]+dark:text-foreground/g)).toHaveLength(3);
+    expect(html).toContain('dark:bg-surface-raised');
+    expect(html).toContain('dark:border-blue-400 dark:text-blue-400');
+    expect(html).toContain('dark:bg-primary dark:text-primary-foreground dark:hover:bg-primary-hover');
+    if (error) expect(html).toContain('text-[#F00E0E] dark:text-red-400');
+  });
+
   test('adds exactly 32px for an inline error and highlights all three fields', () => {
     feedback.error = '新密码不可与当前密码相同';
     const html = renderToStaticMarkup(
@@ -75,6 +97,8 @@ describe('account security feedback layout', () => {
     expect(readFileSync('public/new/baocun.svg', 'utf8')).toContain('fill="#FFFFFF"');
     expect(html).toContain('text-center text-[16px] font-normal leading-[24px] text-[#181818]');
     expect(html).toContain('role="status"');
+    expect(html).toContain('dark:bg-surface-raised dark:shadow-elevated dark:ring-1 dark:ring-border');
+    expect(html).toContain('text-[#181818] dark:text-foreground');
     expect(html).toContain('密码已更新，新密码立即生效、旧密码作废！');
     const app = readFileSync('src/renderer/App.tsx', 'utf8');
     expect(app).toMatch(

@@ -1,9 +1,24 @@
 import { EnterprisePaymentMethod } from '@shared/enterpriseAccount/constants';
 import { describe, expect, test } from 'vitest';
 
-import loginReducer, { clearError, loginFailure, loginSuccess, logout, setLoading, updateUserInfo } from './loginSlice';
+import loginReducer, { clearError, loginFailure, loginSuccess, logout, setLoading, setLogoutNotice, updateUserInfo } from './loginSlice';
 
 describe('enterprise login loading state', () => {
+  test('keeps forced logout notice until a new login succeeds', () => {
+    const notice = 'Account disabled';
+    const notified = loginReducer(undefined, setLogoutNotice(notice));
+    let state = loginReducer(notified, logout());
+    state = loginReducer(state, clearError());
+    state = loginReducer(state, setLoading(true));
+    state = loginReducer(state, loginFailure('Login rejected'));
+    expect(state.logoutNotice).toBe(notice);
+    expect(loginReducer(state, loginSuccess({ id: '2', phone: '' })).logoutNotice).toBeNull();
+  });
+
+  test('stops the loading indicator when forced offline during sign-in', () => {
+    expect(loginReducer(loginReducer(undefined, setLoading(true)), logout()).isLoading).toBe(false);
+  });
+
   test('does not retain postpaid configuration when switching accounts or logging out', () => {
     const user = {
       id: '1024',

@@ -429,6 +429,7 @@ describe('auth state restoration', () => {
   test('clears the current login snapshot for terminal expiration', async () => {
     store.dispatch(setLoggedIn({ user, quota }));
     vi.stubGlobal('window', {
+      dispatchEvent: vi.fn(),
       electron: {
         auth: {
           getUser: vi.fn().mockResolvedValue({
