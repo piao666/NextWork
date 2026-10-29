@@ -115,6 +115,7 @@ import {
   setSteerDraft,
   updateCurrentSessionModelOverride,
   updateSessionGoal,
+  upsertDraftAttachment,
 } from '../../store/slices/coworkSlice';
 import { setActiveKitIds, toggleActiveKit } from '../../store/slices/kitSlice';
 import type { Model } from '../../store/slices/modelSlice';
@@ -171,7 +172,7 @@ import { getClipboardAttachmentFiles } from './clipboardAttachments';
 import { CoworkUiEvent } from './constants';
 import FolderSelectorPopover from './FolderSelectorPopover';
 import { getCaretPixelPosition } from './getCaretPosition';
-import { isImageAttachmentLike, shouldShowImageVisionHint } from './imageVisionHint';
+import { isImageAttachmentLike, isVisionCapableAttachment, shouldShowImageVisionHint } from './imageVisionHint';
 import InlineSkillEditor, { type InlineSkillEditorHandle } from './InlineSkillEditor';
 import MediaMentionPicker from './MediaMentionPicker';
 import {
@@ -2126,7 +2127,9 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     setSteerInputActive(false);
     setIsTemplateHeightLocked(false);
     // Re-derive imageVisionHint from the new session's draft attachments
-    const hasImageWithoutVision = !modelSupportsImage && attachments.some(a => a.isImage || isImagePath(a.path));
+    // 口径与派生值同源（isVisionCapableAttachment，含 PDF）：两边各写一套是 2026-10-29
+    // 「切到可读图模型提示不灭」的成因，见 imageVisionHint.ts。
+    const hasImageWithoutVision = shouldShowImageVisionHint(attachments, modelSupportsImage);
     setImageVisionHint(hasImageWithoutVision);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draftKey]); // intentionally omit other deps to only trigger on session switch
@@ -2410,10 +2413,10 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         count: payload.imageAttachments.length,
         base64Lengths: payload.imageAttachments.map(attachment => attachment.base64Data.length),
       });
-    } else if (sourceAttachments.some(a => a.isImage || isImagePath(a.path))) {
+    } else if (sourceAttachments.some(isVisionCapableAttachment)) {
       console.warn('[CoworkPromptInput] preparePromptPayload: has image-like attachments but imageAtts is EMPTY; images will not be sent as base64', {
-        imageAttachmentCount: sourceAttachments.filter(a => a.isImage || isImagePath(a.path)).length,
-        imageAttachmentDataUrlCount: sourceAttachments.filter(a => (a.isImage || isImagePath(a.path)) && a.dataUrl).length,
+        imageAttachmentCount: sourceAttachments.filter(isVisionCapableAttachment).length,
+        imageAttachmentDataUrlCount: sourceAttachments.filter(a => isVisionCapableAttachment(a) && a.dataUrl).length,
       });
     }
 
@@ -2422,6 +2425,87 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     effectiveSelectedModel?.id,
     modelSupportsImage,
   ]);
+
+  /**
+   * 发送前把「按路径落地的视觉附件」补齐成真图（2026-10-29）。
+   *
+   * 成因：模型不可读图时添加图片/PDF，走的都是降级分支 —— 附件只带 path 落草稿
+   * （见 imageVisionHint.ts 顶部注释）。之后切到可读图模型，横幅会正确熄灭（那是
+   * 本轮的另一半修复），但附件本身仍是纯路径：`prepareCoworkPromptPayload` 只看
+   * `isImage`，这样的附件进不了 `imageAttachments`；PDF 更惨，到模型那边只剩
+   * prompt 里一行文件路径 —— 模型不知道还有内容可读，这轮回答就成了「没见过附件」。
+   *
+   * 为什么放在发送这一刻、而不是切模型时：一次会话里连切十几次模型很常见（诊断包
+   * 73d74a1e 那次 13 分钟切了 19 次），逐次重渲一份几十页的 PDF 既卡又不必要。
+   * 渲染只在这一刻做一次，然后就地 upsert 回草稿。
+   *
+   * 失败不阻断发送：`readPdfAsImageDataUrls` 内部已按失败原因弹过提示，用户已知情；
+   * 一份读不出来不该连带整条消息发不出去。失败的那份按原样（纯路径）继续走，与
+   * 修复前的行为一致。
+   *
+   * 返回补齐后的数组供后续切批与组装使用。必须用在 `planPdfVisionBatches` 之前：
+   * 那个函数只看 `dataUrl(s)`，路径型 PDF 会被当普通文件整份带走。
+   */
+  const hydrateVisionAttachments = useCallback(async (
+    sourceAttachments: CoworkAttachment[],
+  ): Promise<CoworkAttachment[]> => {
+    if (!modelSupportsImage || sourceAttachments.length === 0) return sourceAttachments;
+
+    // 待补齐 = 视觉类型（图片或 PDF）但没有任何页图/图数据，且不是目录、不是内存里的
+    // inline: 伪路径（后者本来就带 dataUrl，走不到这里）。
+    const pending = sourceAttachments.filter(attachment => (
+      !attachment.isDirectory
+      && !attachment.path.startsWith('inline:')
+      && isVisionCapableAttachment(attachment)
+      && getCoworkAttachmentImageDataUrls(attachment).length === 0
+    ));
+    if (pending.length === 0) return sourceAttachments;
+
+    const upgraded = new Map<string, CoworkAttachment>();
+    const failures: string[] = [];
+    for (const attachment of pending) {
+      if (isPdfFilePath(attachment.path)) {
+        const dataUrls = await readPdfAsImageDataUrls(attachment.path, attachment.name);
+        if (!dataUrls || dataUrls.length === 0) {
+          failures.push(attachment.name);
+          continue;
+        }
+        const next: CoworkAttachment = { ...attachment, isImage: true, dataUrls, dataUrl: undefined };
+        upgraded.set(attachment.path, next);
+        // addDraftAttachment 按 path 去重、无法升级，这里必须用 upsert：
+        // 卡片也就地变成缩略图（AttachmentCard 认 dataUrl(s)）。
+        dispatch(upsertDraftAttachment({ draftKey, attachment: next }));
+        continue;
+      }
+
+      let dataUrl: string | undefined;
+      try {
+        const readResult = await window.electron.dialog.readFileAsDataUrl(attachment.path);
+        if (readResult?.success && readResult.dataUrl) dataUrl = readResult.dataUrl;
+      } catch (error) {
+        console.warn('[CoworkPromptInput] hydrateVisionAttachments: read image failed', error);
+      }
+      if (!dataUrl) {
+        failures.push(attachment.name);
+        continue;
+      }
+      const next: CoworkAttachment = { ...attachment, isImage: true, dataUrl, dataUrls: undefined };
+      upgraded.set(attachment.path, next);
+      dispatch(upsertDraftAttachment({ draftKey, attachment: next }));
+    }
+
+    // 走 logPromptModelSelection 才落主进程日志 —— 这条链出问题时用户多半只会说
+    // 「切了模型还是没读到附件」，事后要靠这行才知道到底升级了哪几份、哪份失败。
+    logPromptModelSelection(
+      failures.length > 0 ? 'warn' : 'debug',
+      `hydrate vision attachments for draft ${draftKey}: candidates=${pending.length}, `
+      + `upgraded=${upgraded.size}, failed=${failures.length}`
+      + (failures.length > 0 ? `, failedFiles=${failures.join('|')}` : ''),
+    );
+
+    if (upgraded.size === 0) return sourceAttachments;
+    return sourceAttachments.map(attachment => upgraded.get(attachment.path) ?? attachment);
+  }, [dispatch, draftKey, modelSupportsImage]);
 
   const handleSubmit = useCallback(async (submitMethod: 'button' | 'keyboard' | 'voice' = 'button') => {
     let effectiveSubmitMethod = submitMethod;
@@ -2529,7 +2613,11 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       // 撞上 30MB 单帧上限。顺带修掉一个更隐蔽的坏：这条路的附件此前不带页图
       // （queuedAttachments 只对 inline: 附件带 dataUrl），协调器投递时只能按 path
       // 重新读文件，而 .pdf 读出来是 application/pdf 字节 —— 被当图片送给模型。
-      const pdfBatchResult = planPdfVisionBatches(attachments);
+      //
+      // 先把「模型不可读图时按路径落地的图片/PDF」补齐成真图（2026-10-29）：必须在
+      // planPdfVisionBatches 之前，否则路径型 PDF 没有页图、会被当普通文件整份入队。
+      const hydratedAttachments = await hydrateVisionAttachments(attachments);
+      const pdfBatchResult = planPdfVisionBatches(hydratedAttachments);
       if (!pdfBatchResult.ok) {
         const { failure } = pdfBatchResult;
         logCoworkSteer(
@@ -2865,7 +2953,11 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     // PDF 分批（2026-10-23）：多页 PDF 在这里拆成若干批，第 1 批随本轮发出，其余批次
     // 在提交成功后入队、每轮结束后自动续发（见 services/coworkPdfBatchQueue.ts）。
     // 拆批失败（批数超队伍容量）明确拒绝并提示，绝不静默只发前几页。
-    const pdfBatchResult = planPdfVisionBatches(attachments);
+    //
+    // 2026-10-29：切批前先补齐「模型不可读图时按路径落地的图片/PDF」—— 模型现在可
+    // 读图了，这些附件要真的带上图内容再发（见 hydrateVisionAttachments）。
+    const hydratedAttachments = await hydrateVisionAttachments(attachments);
+    const pdfBatchResult = planPdfVisionBatches(hydratedAttachments);
     if (!pdfBatchResult.ok) {
       const { failure } = pdfBatchResult;
       showToast(
@@ -3148,7 +3240,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     dispatch(clearDraftBrowserAnnotationBatches(draftKey));
     setImageVisionHint(false);
     resetGoalInput(false);
-}, [value, steerInputActive, steerValue, isVoiceRecording, stopVoiceRecordingAndRecognize, goalInputActive, goalInputMode, resetGoalInput, isStreaming, canSteer, remoteManaged, disabled, isPatchingModel, onSubmit, onGoalCommand, activeSkillIds, skills, activeKitIds, marketplaceKits, installedKits, attachments, browserAnnotationBatches, workingDirectory, dispatch, draftKey, selectedTextSnippets, pendingSteers.length, resolveSubmitModelAccessPrompt, isLoggedIn, hasAccessibleUserModel, isPlanMode, planConfirmation, goal, sessionId, preparePromptPayload, modelSupportsImage, queuedMediaSelection, effectiveModelIsAvailable, modelSelectionRefreshPending, effectiveSelectedModel?.id, effectiveSelectedModel?.providerKey, currentAgentId, props.contextAgentId, props.sessionId, props.showFolderSelector, placeCaretAtEndAfterRestore]);
+}, [value, steerInputActive, steerValue, isVoiceRecording, stopVoiceRecordingAndRecognize, goalInputActive, goalInputMode, resetGoalInput, isStreaming, canSteer, remoteManaged, disabled, isPatchingModel, onSubmit, onGoalCommand, activeSkillIds, skills, activeKitIds, marketplaceKits, installedKits, attachments, browserAnnotationBatches, workingDirectory, dispatch, draftKey, selectedTextSnippets, pendingSteers.length, resolveSubmitModelAccessPrompt, isLoggedIn, hasAccessibleUserModel, isPlanMode, planConfirmation, goal, sessionId, preparePromptPayload, hydrateVisionAttachments, modelSupportsImage, queuedMediaSelection, effectiveModelIsAvailable, modelSelectionRefreshPending, effectiveSelectedModel?.id, effectiveSelectedModel?.providerKey, currentAgentId, props.contextAgentId, props.sessionId, props.showFolderSelector, placeCaretAtEndAfterRestore]);
   handleSubmitRef.current = handleSubmit;
 
   const handleSelectSkill = useCallback((skill: Skill) => {
