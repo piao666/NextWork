@@ -1575,6 +1575,28 @@ const coworkSlice = createSlice({
       state.draftAttachments[draftKey] = [...existing, attachment];
     },
 
+    /**
+     * 按 path 覆盖或追加（2026-10-29）。
+     *
+     * `addDraftAttachment` 按 path 去重，已存在的附件**永远无法升级** —— 模型不可读图
+     * 时添加的图片/PDF 以纯路径落草稿，之后切到可读图模型也没法把 `isImage` 与
+     * `dataUrl(s)` 补上去，发送时就只能当普通文件带过去（PDF 更是只有路径，见
+     * CoworkPromptInput 的 hydrateVisionAttachments 注释）。这里按 path 就地替换，
+     * 附件身份与顺序都不变。
+     */
+    upsertDraftAttachment(state, action: PayloadAction<{ draftKey: string; attachment: DraftAttachment }>) {
+      const { draftKey, attachment } = action.payload;
+      const existing = state.draftAttachments[draftKey] || [];
+      const index = existing.findIndex(a => a.path === attachment.path);
+      if (index === -1) {
+        state.draftAttachments[draftKey] = [...existing, attachment];
+        return;
+      }
+      const next = [...existing];
+      next[index] = attachment;
+      state.draftAttachments[draftKey] = next;
+    },
+
     clearDraftAttachments(state, action: PayloadAction<string>) {
       delete state.draftAttachments[action.payload];
     },
@@ -1705,6 +1727,7 @@ export const {
   clearSteerQueue,
   setDraftAttachments,
   addDraftAttachment,
+  upsertDraftAttachment,
   clearDraftAttachments,
   setDraftSelectedTextSnippets,
   addDraftSelectedTextSnippet,

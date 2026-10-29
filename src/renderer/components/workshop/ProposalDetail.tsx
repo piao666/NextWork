@@ -36,11 +36,34 @@ interface ProposalDetailProps {
   detailError: string | null;
   /** 有请求在飞时禁用动作按钮，避免乐观锁连撞 */
   busy: boolean;
+  /**
+   * 这条提案**正在被修订执行中**（2026-10-29）。
+   *
+   * 与 `busy` 的区别是时间尺度：`busy` 只覆盖一次 IPC 往返，而修订是引擎侧一个
+   * 完整的 agent run（`queueMode:"followup"` 异步跑，几十秒到几分钟）。此前没人追踪它，
+   * 于是 run 还在跑时「修改」照样可点 —— 用户连点三次，三个修订 run 排进同一个会话的
+   * 队列（`followup`），第三次自然「没生效」。
+   *
+   * 锁的范围与 `busy` 一致（采纳 / 不采纳 / 修改全锁）：引擎侧修订 run 期间持有
+   * target lease（`skill-workshop-target`），这时候 apply / reject 同样会撞，且
+   * inspect 会等满 5 秒后抛 —— 也就是用户报的「这块数据没显示」。
+   */
+  revisionRunning?: boolean;
   /** 引擎未 running：按钮组整组换「扫描中…」加载行（写操作都要引擎）。
       【2026-10-26 文案】界面说「扫描中…」不说「引擎启动中…」（用户：「用户不知道啥叫引擎」）。 */
   engineStarting?: boolean;
   onApply: (entry: SkillProposalManifestEntry) => void;
   onAdjust: (entry: SkillProposalManifestEntry) => void;
+  /**
+   * 「修改」被锁住时**点下去**的回调（2026-10-29）。
+   *
+   * 用户要求「修改要加禁用，**并且点击的时候有个消息提示**」—— 两条同时要。
+   * 原生 `disabled` 的按钮**不触发 click**，两个要求在同一个按钮上互斥
+   * ⇒ 「修改」不用 `disabled`，改用 `aria-disabled` + 灰化样式 + 这里拦一道，
+   * 视觉上是禁用的，点得动、点了就提示。
+   * ⚠️ 「采纳 / 不采纳」保持原生 `disabled`（用户没要求它们可点，弹提示会更吵）。
+   */
+  onAdjustBlocked?: () => void;
   onReject: (entry: SkillProposalManifestEntry) => void;
 }
 
@@ -50,15 +73,18 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
   detailLoading,
   detailError,
   busy,
+  revisionRunning,
   engineStarting,
   onApply,
   onAdjust,
+  onAdjustBlocked,
   onReject,
 }) => {
   const record = detail?.record ?? null;
   const isPending = entry.status === 'pending';
   // 写动作要带乐观锁哈希，哈希只从 inspect 拿。拿不到就禁用，别硬发。
-  const canAct = isPending && !busy && Boolean(detail?.revisionHash);
+  // 2026-10-29：修订 run 执行中一并算作不可写（理由见 props 里 `revisionRunning` 的注释）。
+  const canAct = isPending && !busy && !revisionRunning && Boolean(detail?.revisionHash);
   const supportFileCount = record?.supportFiles?.length ?? 0;
   // 修订依据（2026-10-28）：`goal` / `evidence` 是 record 上的**独立字段**，
   // 引擎的 `renderProposalMarkdown` 早期只渲染 name/description/content/version/date，
@@ -111,9 +137,9 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
     //   所以分割线到正文的实际间距 = 20px；左栏内容到线的间距 = 24px（左栏自己的 `px-6`）。
     // · ⚠️ **`pt-4` 顶的是「tab 行下面」那道留白**：内容容器那个 `pt-4` 当天被删且没恢复，
     //   所以右栏顶部的 16px 现在由**这里**给（它跟左栏的 `py-4` 是同一天补的一对）。
-    // · ⚠️ **底边当天又单独收窄成 `pb-1`（4px）**（用户：「这块下 padding 4px」）——
-    //   上下不再对称：`pt-4`(16) / `pb-1`(4)。收这 12px 是让按钮行更贴窗口底
-    //   （正文块 `flex-1` 会把省下的高度自己吃掉，所以正文块只会变更高，不会留空档）。
+    // · ⚠️ **底边当天先收窄成 `pb-1`（4px），2026-10-29 又改回 `pb-6`（24px）**
+    //   （用户：「这块下 padding 改成 24px」）—— 现在**下比上还宽**：`pt-4`(16) / `pb-6`(24)。
+    //   正文块 `flex-1` 会把多出来的高度自己吃掉，所以正文块只会变矮，不会留空档。
     //
     // ⚠️ **2026-10-23 同一天又给本栏加了封顶 `max-w-[972px]`**（用户：「这块做大的宽度 972px，
     // 如果大于那么左右留白」）—— **这是把「放开 100%」补上另一半**：放开的是下限（不再被压窄），
@@ -126,7 +152,7 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
     // · `w-full` 仍在：`max-w` 只管上限，没有 `w-full` 时它在 flex 行里会被内容顶宽而不是先要满。
     // · ⚠️ **`mx-auto` 在 flex item 上是有效的**（父级是 flex 行）—— 自动外边距会吃掉剩余空间并居中，
     //   不需要给父级加 `justify-center`（那会把左栏也一起推走）。
-    <div className="mx-auto flex min-h-0 w-full min-w-0 max-w-[972px] flex-1 flex-col pt-4 pb-1 px-5">
+    <div className="mx-auto flex min-h-0 w-full min-w-0 max-w-[972px] flex-1 flex-col pt-4 pb-6 px-5">
       {/* 头部一行：左 kind 胶囊、右状态（待处理给等待时长、终态给胶囊）。
           两样都在 `ProposalChrome.tsx` 里，与「待处理」那张大卡共用同一份实现。 */}
       <div className="flex shrink-0 items-center justify-between gap-3">
@@ -312,6 +338,18 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
           「底部对齐」不靠本行自己 —— 它排在根容器的 `pb-1` 之上，上面正文块 `flex-1`
           把剩余高度全吃掉 ⇒ 这一行自然停在底部（**别给根容器换回居中/两端对齐**）。 */}
       <div className="mt-4 flex shrink-0 items-center justify-end gap-3">
+        {/* 修订 run 执行中的说明（2026-10-29）。**这一行与「修改」按钮的点击提示是两回事**：
+            这里管「不用点也能知道为什么是灰的」，`onAdjustBlocked` 管「点了要有一句话」。
+            用户要的是后者（「点击的时候有个消息提示」），前者是既有的「扫描中…」同款惯例。 */}
+        {revisionRunning && !engineStarting && (
+          <span
+            data-workshop-revision-lock="true"
+            className="mr-auto flex items-center gap-2 text-[13px] text-[#868686]"
+          >
+            <span className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent" />
+            修改任务执行中，完成后才能继续
+          </span>
+        )}
         {engineStarting ? (
           /* 引擎未 running：按钮组整组让位给这一行（2026-10-25 用户方案）。running 后
              自动换回按钮组——按钮回来了本身就是「可以操作了」，不另弹提示。
@@ -342,9 +380,16 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => onAdjust(entry)}
-              disabled={busy}
-              className={`${PROPOSAL_ACTION_BUTTON_CLASS} border border-border bg-surface text-foreground transition-colors hover:bg-surface-raised`}
+              onClick={() => (revisionRunning ? onAdjustBlocked?.() : onAdjust(entry))}
+              // ⚠️ 「修改」**刻意不用原生 `disabled`**：用户同时要求「加禁用」和
+              // 「点击的时候有个消息提示」，而原生 disabled 的按钮不触发 click，
+              // 两条要求在同一个按钮上互斥。这里用 aria-disabled + 灰化样式 + onClick 里拦一道：
+              // 视觉上是禁用的、点得动、点了会有一句话（`onAdjustBlocked`）。
+              aria-disabled={busy || Boolean(revisionRunning)}
+              title={revisionRunning ? '修改任务执行中，完成后才能继续修改' : undefined}
+              className={`${PROPOSAL_ACTION_BUTTON_CLASS} border border-border bg-surface text-foreground transition-colors hover:bg-surface-raised${
+                busy || revisionRunning ? ' cursor-not-allowed opacity-50' : ''
+              }`}
             >
               修改
             </button>

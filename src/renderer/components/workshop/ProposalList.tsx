@@ -73,8 +73,13 @@ interface ProposalListProps {
   /** 首次列表还在拉（引擎冷启动可达 20~40s）。左栏空态不说「没有符合条件的提案」——
       那是拉完之后的结论，加载中说它就是误导。 */
   listLoading?: boolean;
+  /** 当前选中提案的修订 run 是否仍在执行（2026-10-29，透传给 ProposalDetail）。
+      语义与「busy」不同：busy 只覆盖一次 IPC 往返，修订是引擎侧一整个 agent run。 */
+  revisionRunning?: boolean;
   onApply: (entry: SkillProposalManifestEntry) => void;
   onAdjust: (entry: SkillProposalManifestEntry) => void;
+  /** 「修改」被锁住时点下去的回调（锁住仍可点，点了弹一句提示，见 ProposalDetail 同名 prop）。 */
+  onAdjustBlocked?: () => void;
   onReject: (entry: SkillProposalManifestEntry) => void;
 }
 
@@ -88,8 +93,10 @@ const ProposalList: React.FC<ProposalListProps> = ({
   busy,
   engineStarting,
   listLoading,
+  revisionRunning,
   onApply,
   onAdjust,
+  onAdjustBlocked,
   onReject,
 }) => {
   const [activeTab, setActiveTab] = useState<ProposalTabKey>('pending');
@@ -524,9 +531,11 @@ const ProposalList: React.FC<ProposalListProps> = ({
               detailLoading={detailLoading || detailMismatch}
               detailError={detailMismatch ? null : detailError}
               busy={busy}
+              revisionRunning={revisionRunning}
               engineStarting={engineStarting}
               onApply={onApply}
               onAdjust={onAdjust}
+              onAdjustBlocked={onAdjustBlocked}
               onReject={onReject}
             />
           ) : (

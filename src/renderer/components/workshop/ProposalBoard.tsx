@@ -57,8 +57,16 @@ interface ProposalBoardProps {
   /** 首次列表还在拉（引擎冷启动可达 20~40s）。此时空态不说「还没有提案」——
       那是拉完之后的结论，加载中说它就是误导。文案换成「正在加载」。 */
   listLoading?: boolean;
+  /**
+   * 当前这条提案的修订 run 正在执行（2026-10-29）。锁的范围与 `busy` 一致：
+   * 修订 run 期间引擎持有 target lease，「采纳 / 不采纳」同样会撞，inspect 还会等满
+   * 5 秒后抛（用户报的「这块数据没显示」就是这个）。详见 `ProposalDetail` 的同名 prop。
+   */
+  revisionRunning?: boolean;
   onUse: (entry: SkillProposalManifestEntry) => void;
   onAdjust: (entry: SkillProposalManifestEntry) => void;
+  /** 「修改」被锁时点下去的回调（用户要求「禁用 + 点击时给消息」，见 ProposalDetail）。 */
+  onAdjustBlocked?: () => void;
   onSkip: (entry: SkillProposalManifestEntry) => void;
 }
 
@@ -120,8 +128,10 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
   autonomousEnabled,
   onEnableAutonomous,
   listLoading,
+  revisionRunning,
   onUse,
   onAdjust,
+  onAdjustBlocked,
   onSkip,
 }) => {
   const total = proposals.length;
@@ -369,7 +379,8 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
   const record = detail?.record ?? null;
   const isPending = current.status === 'pending';
   // 写动作要带乐观锁哈希，哈希只从 inspect 拿。拿不到就禁用，别硬发。
-  const canAct = isPending && !busy && Boolean(detail?.revisionHash);
+  // 2026-10-29：修订 run 执行中一并算作不可写（理由见 props 里 `revisionRunning` 的注释）。
+  const canAct = isPending && !busy && !revisionRunning && Boolean(detail?.revisionHash);
   // `extraText`（evidence/goal 那段补充说明）2026-10-23 已按用户要求**去掉**：
   // 卡片里不再有第二个文本段落，描述区自己固定高 + 滚动来兜长文案。
 
@@ -581,6 +592,17 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center justify-end gap-3">
+              {/* 修订 run 执行中的说明（2026-10-29，与 ProposalDetail 同一句同一挂点）。
+                  这里管「不用点也知道为什么是灰的」，`onAdjustBlocked` 管「点了要有一句话」。 */}
+              {revisionRunning && !engineStarting && (
+                <span
+                  data-workshop-revision-lock="true"
+                  className="mr-auto flex items-center gap-2 text-[13px] text-muted"
+                >
+                  <span className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent" />
+                  修改任务执行中，完成后才能继续
+                </span>
+              )}
               {engineStarting ? (
                 /* 引擎未 running：按钮组整组让位给这一行（2026-10-25 用户方案）。
                    loading 态对齐模块里通用的转圈口径（13px 文字 + 3.5 转圈），
@@ -613,9 +635,15 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => onAdjust(current)}
-                    disabled={busy}
-                    className={`${PROPOSAL_ACTION_BUTTON_CLASS} border border-border bg-surface text-foreground transition-colors hover:bg-surface-raised`}
+                    onClick={() => (revisionRunning ? onAdjustBlocked?.() : onAdjust(current))}
+                    // 与 ProposalDetail 同一口径：**不用原生 `disabled`**，用 aria-disabled +
+                    // 灰化 + onClick 拦一道 —— 用户同时要「禁用」和「点了有提示」，
+                    // 而原生 disabled 不触发 click。详细理由见 ProposalDetail 的同名 prop。
+                    aria-disabled={busy || Boolean(revisionRunning)}
+                    title={revisionRunning ? '修改任务执行中，完成后才能继续修改' : undefined}
+                    className={`${PROPOSAL_ACTION_BUTTON_CLASS} border border-border bg-surface text-foreground transition-colors hover:bg-surface-raised${
+                      busy || revisionRunning ? ' cursor-not-allowed opacity-50' : ''
+                    }`}
                   >
                     修改
                   </button>
