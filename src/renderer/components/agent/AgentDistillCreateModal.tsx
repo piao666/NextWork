@@ -8,9 +8,7 @@ import { createPortal } from 'react-dom';
 import { useSelector } from 'react-redux';
 
 import { DISTILLATION_EXTENSIONS, type DistillationJob, DistillationLimits, DistillationStatus, type InitialProfile, isDistillationActive, ProfileFile } from '../../../shared/agentDistillation/contracts';
-import { agentService } from '../../services/agent';
 import { unwrapDistillation, useDistillationJobs } from '../../services/agentDistillation';
-import { agentFormCreationRequest } from '../../services/agentFormCreation';
 import { i18nService } from '../../services/i18n';
 import { imService } from '../../services/im';
 import type { RootState } from '../../store';
@@ -187,7 +185,7 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
 
   if (!isOpen) return null;
 
-  if ((starting && experienceFiles.length > 0) || jobId) {
+  if (starting || jobId) {
     if (!job || isDistillationActive(job.status) || job.status === DistillationStatus.Succeeded) {
       return <DistillationProgressDialog job={job} onBackground={onClose} inline={inline} />;
     }
@@ -259,14 +257,6 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
     try {
       const model = selectedModel ? toOpenClawModelRef(selectedModel) : '';
       if (selectedModel && !model) throw new Error(i18nService.t('distillation.error.model_unavailable'));
-      if (!experienceFiles.length) {
-        const agent = await agentService.createAgent(agentFormCreationRequest({ name, goal, taskPlan, model, icon, skillIds, collaboratorAgentIds,
-          initialProfile, imBindings: [...boundPlatforms] }));
-        if (!agent) throw new Error(i18nService.t('agentCreateFailed'));
-        onCreated?.(agent.id);
-        if (requestId.current === submittedRequestId) onClose();
-        return;
-      }
       const created = await unwrapDistillation(window.electron.agents.distillation.start({
         requestId: submittedRequestId, name: name.trim(), goal: goal.trim(), taskPlan,
         model,
