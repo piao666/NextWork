@@ -27,7 +27,7 @@ import {
   PROPOSAL_ACTION_BUTTON_CLASS,
   ProposalStatusIndicator,
 } from './ProposalChrome';
-import { BOARD_CARD_COLUMN_CLASS, displayProposalDescription, displayProposalSkillName, displayProposalTitle } from './proposalView';
+import { BOARD_CARD_COLUMN_CLASS, displayProposalDescription, displayProposalHeading, displayProposalSkillName } from './proposalView';
 import { WorkshopScanningStage } from './WorkshopScanningStage';
 
 interface ProposalBoardProps {
@@ -507,7 +507,7 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
               （`index.css` 里 `.workshop-board-card-title` 覆盖，见 article 上的注释）。
               宽屏（高窗口）仍是设计稿的 25px。 */}
           <h2 className="workshop-board-card-title mt-[25px] shrink-0 text-[18px] font-medium leading-6 text-foreground max-[960px]:text-lg">
-            {displayProposalTitle(current.title)}
+            {displayProposalHeading(current)}
           </h2>
           {/* 中文名（设计稿里英文标题**下面**那行，2026-10-23 用户：「标题都改成英文」+ 截图）。
               数据来源是 `skillName`：英文进了 `title`、中文留在 `skillName`（见 demoData 文件头）。
@@ -767,7 +767,7 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
                 )}
                 {/* 三行：英文标题 / 中文名 / 描述。选中与未选中只差颜色，字形走 THUMB_*_CLASS 常量。 */}
                 <span className={`${THUMB_TITLE_CLASS} ${selected ? 'text-foreground' : 'text-[#868686]'}`}>
-                  {displayProposalTitle(item.title)}
+                  {displayProposalHeading(item)}
                 </span>
                 <span className={`${THUMB_NAME_CLASS} ${selected ? 'text-[#585858]' : 'text-[#868686]'}`}>
                   {displayProposalSkillName(item)}
