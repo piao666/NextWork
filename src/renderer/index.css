@@ -338,7 +338,7 @@ body {
   /* 浅色这一支**无条件**生效，即默认值（其他主题、皮肤、未适配的情形全落到这里）；
      深色那一支在下面 `html:where([data-theme="classic-dark"])` 里整组盖回来。
      底 = **纯白**（2026-10-28 用户定案，从 `#F8F9FB` 改过来）。
-     依据：扫描动画 `public/skill/scanning.mp4` **本身就是纯白底**（真机截图采样：视频内部
+     依据：扫描动画 `public/skill/scanning.webp` **本身就是纯白底**（真机截图采样：画面内部
      `RGB(254,254,254)` / `RGB(255,255,255)`，页面底色是 `RGB(248,249,251)`）
      ⇒ 视频那块会压出一个比页面更亮的**白方框**，边缘能看见。
      用户原话：「周围颜色跟咱这块的视频里面的颜色好像对不上」「这块要改成白色：#fff」。
@@ -496,7 +496,10 @@ html:where([data-theme="classic-dark"])
  *
  * ⚠️ 三处**刻意不翻**，别顺手加进来：
  *   ① `bg-white` + `text-[#4239D4]`（`WorkshopScanningStage` 的扫描文案卡）——
- *      它跟扫描视频（`scanning.mp4`，纯白底）是一对，深色下也必须保持白底深字；
+ *      当初的口径是「它跟扫描画面（`scanning.webp`，纯白底）是一对，深色下也必须保持白底深字」。
+ *      **2026-10-29 用户推翻了这个口径**：深色下卡片底色换成半透明深靛
+ *      `rgba(49,43,129,0.8)`、阴影换深靛、文字换成**白色**（三条都在
+ *      `.workshop-scan-caption-card` 那组规则里单独写，不走这一批颜色重绑）。
  *   ② `#FC8C15` / `#ED871A`（待处理橙）、`#06BC64`（已采纳绿）—— 品牌状态色，与明暗无关；
  *   ③ Toast（`[data-toast-constant="true"]`）—— 恒定浮层，底写死白、字就必须写死深，
  *      它落在工坊子树内，不豁免就会被下面这批文字重绑翻成浅色 ⇒ 白底白字。
@@ -850,8 +853,10 @@ html:where([data-theme="classic-dark"])
    ⚠️ `cqh` 参照的是**内容盒**，所以舞台自己的 `p-6`（四边各 24px，用户 2026-10-28 先后指定
       「父级盒子加个上 padding24」→「上下左右都改成 padding24」）会先被扣掉，
       下面那个宽度公式不用再手动减它 —— 不要在公式里重复计算内边距。
-   素材 960×720 里画面内容只占竖向中间 470 行（推法见 `.workshop-scan-box` 注释），
-   所以宽度公式里的 470、以及 `.workshop-scan-video` 里 `object-position` 的 48% 是同一套数字。 */
+   盒子的宽高比是产品定的 960:470（= 设计稿素材 960×720 里画面内容只占竖向中间 470 行），
+   所以宽度公式里的 470、以及 `.workshop-scan-img` 里 `object-position` 的 48% 是同一套数字。
+   ⚠️ 实际素材 2026-10-29 转成了小尺寸动画 WebP（浅 718×540 / 深 832×624），但**内容带在画面里的
+      相对位置没变**（等比缩放的必然结果），所以这条尺寸链一个数字都不用改。 */
 .workshop-scan-stage {
   container-type: size;
   /* ⚠️ **宽度必须显式 100%，别删 —— 删了整块会塌成「正中一个白色小胶囊」**
@@ -889,10 +894,15 @@ html:where([data-theme="classic-dark"])
 }
 
 .workshop-scan-box {
-  /* 960 × 470 = 裁掉上下白边后的画面内容带比例（推法见下面 `-video` 那段）。
+  /* 960 × 470 = **产品定的显示宽高比**（设计稿素材 960×720 里画面内容只占中间 470 行）。
+     注意它**不是**从 `public/skill/` 里那份实际素材的比例推出来的 —— 实际素材换过尺寸
+     （2026-10-29 转码后浅色 718×540、深色 832×624），但内容带在画面里的相对位置没变，
+     所以这个盒子比例与下面的 `object-position: 48%` 依然成立（落位重新核过，见 `-video` 那段）。
      ⚠️ 裁切现在**由视频自己的 `object-fit: cover` 完成**（2026-10-28 改成直接给高度）；
         这里的 `overflow: hidden` 仍然保留，作为 mask 羽化之外的第二道保险：
-        万一视频元数据还没加载完（首帧前 `object-fit` 拿不到尺寸），加底也不会溢出盒子。 */
+        万一视频元数据还没加载完（首帧前 `object-fit` 拿不到尺寸），加底也不会溢出盒子。
+     `position: relative` 是给下面那个深色遮罩 `::after`（绝对定位铺满）当定位上下文。 */
+  position: relative;
   width: 100%;
   aspect-ratio: 960 / 470;
   overflow: hidden;
@@ -916,30 +926,100 @@ html:where([data-theme="classic-dark"])
   mask-composite: intersect;
 }
 
-/* 视频**直接给高度**，让它的布局盒就等于盒子可见区（2026-10-28 用户要求：
+/* —— 画面遮罩（2026-10-29 用户给死值，深浅各一套）——
+   浅色：`radial-gradient(47% 50% at 50% 50%, #ffffff00 76%, #ffffff 100%)`
+   深色：`radial-gradient(47% 50% at 50% 50%, #0f111700 47%, #0f1117 100%)`
+   两者圆心/半径相同（47% × 50% @ 中心），只是**内侧全透明的范围不一样**：
+   浅色留到 76% 才开始收，深色 47% 就收 —— 深色边缘要更早把画面压进 `#0f1117` 里，
+   因为深色底比白底更容易看出画面的硬边。别把两个百分比互相抄。
+   ⚠️ 挂在 `.workshop-scan-box`（视频盒子）上，**不是** `.workshop-scan-stack`：
+      文案卡在盒子外面（兄弟节点），盖在盒子上的遮罩不会糊到卡片；渐变百分比也按盒子算。
+      真要连文案卡那片一起当基准，说一声，改选择器即可。
+   ⚠️ 伪元素会被盒子自身的 `mask` 一起羽化（mask 作用于元素整体渲染结果），
+      所以最外圈是「遮罩 + 羽化」双重淡出，边缘不会出现一圈硬描边。
+   ⚠️ `pointer-events: none` 必须留：这层是纯视觉，别把视频上的鼠标事件吃掉。
+   ⚠️ 默认（浅色）就是 `display: block` —— 只有 `classic-dark` 才换值，其余 14 套主题（含 AI 换肤）
+      一律落浅色那套，与工坊其它深浅适配同一个口径。 */
+.workshop-scan-box::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: radial-gradient(47% 50% at 50% 50%, #ffffff00 76%, #ffffff 100%);
+}
+
+html:where([data-theme="classic-dark"])
+  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog)
+  .workshop-scan-box::after {
+  background: radial-gradient(47% 50% at 50% 50%, #0f111700 47%, #0f1117 100%);
+}
+
+/* 画面**直接给高度**，让它的布局盒就等于盒子可见区（2026-10-28 用户要求：
    「不行需要直接给 workshop-scan-video 设置高度」）。
    旧写法是 `height: auto` + 负 `margin-top` 把上白边顶出去，靠盒子的 `overflow: hidden` 裁。
    那种写法**视觉上是对的，但布局盒比可见区大一圈**：盒子 931×455.8 时视频读数是 931×698.25
    （= 931 × 720/960，素材原始比例），DevTools 选中视频时蓝色高亮会画出 698 高的一大块，
    看起来像「父级的高度限制没起作用」。用户真机就是这样误判的。
    ⇒ 现在宽度、高度都给满，改用 `object-fit: cover` 让画面自己填满、多出来的上下白边由
-      object-fit 自己在内部裁掉，视频的布局盒与可见区**完全一致**。
+      object-fit 自己在内部裁掉，画面元素的布局盒与可见区**完全一致**。
+   ⚠️ 元素 2026-10-29 从 `<video>` 换成了 `<img>`（素材改成动画 WebP），
+      所以类名从 `.workshop-scan-video` 改成了 `.workshop-scan-img`。
+      `object-fit` / `object-position` 对两者语义完全一致，**下面这些数值一个都没动**。
    ⚠️ `object-position` 的纵向 48% 不是随便取的，它和旧的负 margin 等价：
-      素材 720 行里，画面内容带是 [120, 590]，也就是**上面有 120 行白边、下面有 130 行白边**，
+      设计稿素材 960×720 里，画面内容带是 [120, 590]，也就是**上面有 120 行白边、下面有 130 行白边**，
       可滑动的总量 = 720 - 470 = **250 行**，需要上移的比例 = 120 / 250 = **48%**。
       （cover 在等宽缩放下的位移公式是 offset = (素材高 - 盒高) × p，代入 p=0.48 正好得到
         旧的 -116.375px，两者逐像素等价。）
       这个比例与盒子实际像素宽高无关，窗口缩放时不用重新算。
-      ⇒ 这 48% 与 `.workshop-scan-box` 注释里的 120/590 那套行号是同一套数字，**改一个必须改另一个**。
+      ⇒ 这 48% 与 `.workshop-scan-box` 注释里「内容带占中间 470 行」是同一套数字，**改一个必须改另一个**。
+      ⚠️ 2026-10-29 换过实际素材（见 `WorkshopScanningStage.tsx` 里 `--dark` 那段注释）之后重新量过：
+         · 浅色 718×540，内容带 [128, 396]（269 行），宽/内容高 = 2.669，object-position 实测 47.23%
+         · 深色 832×624，内容带 [147, 458]（312 行），宽/内容高 = 2.667，object-position 实测 47.12%
+         两者的「内容带占画面比例、可滑动总量」跟 960×720 那份**几乎一模一样**，所以 48% 原样保留。
+         实际落位核算：964 宽的盒子里两份的内容带都落在 [约 50px, 约 409px]，
+         即距盒顶 50px、距盒底 61px —— 与换素材前逐像素一致。换素材要重算，别抄这个结论。
    ⚠️ 不要改回 `height: auto` + 负 margin，也不要加 `object-fit: contain`：
       contain 会把 960×720 整帧塞进 960×470 的盒子里，画面缩成一条、四周露出大片白。 */
-.workshop-scan-video {
+.workshop-scan-img {
   display: block;
   width: 100%;
   height: 100%;
   object-fit: cover;
   object-position: 50% 48%;
   user-select: none;
+}
+
+/* —— 扫描动画的深浅两版（2026-10-29 用户点名：深色下换成 `scanningBlack.webp`）——
+   手法与上面那三组"换图"完全一致：**两份素材都在 DOM 里，浅色不带 `hidden`、
+   深色带 `hidden`**，显隐在这一层翻。组件不读主题 state。
+   ⚠️ **这几条必须写在 `.workshop-scan-img` 之后**，不能跟上面那三组并排放在 679 行附近：
+      `.workshop-scan-img` 自带 `display: block`，特异性 0,1,0，而且位置在 `@tailwind utilities`
+      之后 —— 它**压得住 Tailwind 的 `.hidden`（也是 0,1,0，但更靠前）**。
+      所以深色那份"默认藏起来"这句只能靠**同特异性、更靠后**来生效（下面第一条）。
+      把它挪到 `.workshop-scan-img` 之前，深色画面就会在浅色主题下直接露出来。
+   ⚠️ 几何参数两版**互相等价**，所以 `aspect-ratio` 与 `object-position` 不用分深浅各写一套。
+      无头 Electron 逐帧量出的内容带（判据=与角落像素差 >30 的像素在行内的占比中位数 >3%）：
+        · `scanning.webp`（浅色）718×540，内容带 128~396 共 269 行，宽/内容高 = 2.669
+        · `scanningBlack.webp`（深色）832×624，内容带 147~458 共 312 行，宽/内容高 = 2.667
+      两版宽高比、以及「内容带在原始画面里的相对位置」都几乎相同 ⇒ 套同一组 `cover` + `48%`
+      之后，内容带在 960×470 盒子里的落位逐像素对齐（都是距盒顶约 50px、距盒底约 61px）。
+      （原始素材是 1436×1080 / 1664×1248，2026-10-29 为省体积统一转成了上面的小尺寸；
+        转码用的等比缩放，所以内容带的相对位置一点没动。）
+      **换素材要重算，别拿这两个比例当常量抄。** */
+.workshop-scan-img--dark {
+  display: none;
+}
+
+html:where([data-theme="classic-dark"])
+  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog)
+  .workshop-scan-img--light {
+  display: none;
+}
+
+html:where([data-theme="classic-dark"])
+  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog)
+  .workshop-scan-img--dark {
+  display: block;
 }
 
 /* 扫描舞台的文案切换过渡：每换一句 React 用 `key` 重挂载，靠这条淡入，
@@ -955,6 +1035,28 @@ html:where([data-theme="classic-dark"])
 
 .workshop-scan-caption {
   animation: workshop-scan-caption-in 220ms ease-out;
+}
+
+/* —— 扫描文案卡的深色版（2026-10-29 用户给死值）——
+   浅色：白底 `bg-white` + `0 2px 12px rgba(108,100,252,0.1)` 淡紫阴影；
+   深色：`rgba(49, 43, 129, 0.8)` 半透明深靛底 + `0 2px 12px rgba(14, 12, 52, 0.1)` 深靛阴影。
+   ⚠️ 底是**半透明**的（0.8），压在深色工坊背景上会透出一点底色 —— 这是用户给的原值，别改成实色。
+   ⚠️ 这两条特异性 0,2,0（`html:where(...) :is(...) .hook`），压得住 `bg-white` / `shadow-[…]`
+      那两个 0,1,0 的 Tailwind 任意值类，所以**不用**给卡片加 `!important`。
+   文字色：浅色 `#4239D4`（深靛）**不变**；深色 2026-10-29 用户定案 **白色**（下面那条单独管）。
+   ⚠️ 文字色必须**单独写一条打到 `<span>` 上**，不能写在卡片上靠继承：卡片里那个
+      `text-[#4239D4]` 是 0,1,0 的直接声明，继承永远输给它。 */
+html:where([data-theme="classic-dark"])
+  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog)
+  .workshop-scan-caption-card {
+  background-color: rgba(49, 43, 129, 0.8);
+  box-shadow: 0px 2px 12px 0px rgba(14, 12, 52, 0.1);
+}
+
+html:where([data-theme="classic-dark"])
+  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog)
+  .workshop-scan-caption-card .workshop-scan-caption {
+  color: #ffffff;
 }
 
 /* ⚠️ **2026-10-26 试过的错路，别再来一遍**：曾把卡片那圈紫从「背景渐变」改成

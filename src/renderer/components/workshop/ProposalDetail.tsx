@@ -26,7 +26,7 @@ import {
   PROPOSAL_ACTION_BUTTON_CLASS,
   ProposalStatusIndicator,
 } from './ProposalChrome';
-import { displayProposalDescription, displayProposalSkillName, displayProposalTitle, formatEditedAt } from './proposalView';
+import { displayProposalDescription, displayProposalHeading, displayProposalSkillName, formatEditedAt } from './proposalView';
 
 interface ProposalDetailProps {
   entry: SkillProposalManifestEntry;
@@ -156,7 +156,7 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
           （22→16、semibold(600)→**medium(500)**、30→24）。**这是设计稿的更新，不是笔误** ——
           他给的就是 16px，比原来小一档。 */}
       <h3 className="mt-5 shrink-0 text-[16px] font-medium leading-6 tracking-normal text-foreground">
-        {displayProposalTitle(entry.title)}
+        {displayProposalHeading(entry)}
         <span className="mx-2">/</span>
         {displayProposalSkillName(entry)}
       </h3>

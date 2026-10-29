@@ -25,7 +25,7 @@
  *
  * 本组件不发请求，只呈现 + 回调；请求编排在 WorkshopView。
  */
-import React, { useMemo, useState } from 'react';
+import React, { useLayoutEffect, useMemo, useState } from 'react';
 
 import type {
   SkillProposalInspectResult,
@@ -33,6 +33,7 @@ import type {
 } from '../../../shared/skills/workshop';
 import ProposalDetail from './ProposalDetail';
 import {
+  displayProposalHeading,
   displayProposalSkillName,
   displayProposalTitle,
   formatListAge,
@@ -104,6 +105,12 @@ const ProposalList: React.FC<ProposalListProps> = ({
       if (!q) return true;
       // 搜索要匹配**用户看到的标题**：引擎的 title 是 `Create X` / `Update X` 机器串，
       // 界面上剥了前缀，拿原文匹配的话搜「办公文档」能中、搜「创建办公文档」反而中不了。
+      // ⚠️ **别在这里改用 `displayProposalHeading`**（2026-10-29）：本过滤在 `useMemo` 里，
+      // deps 只有 proposals/activeTab/search，而 heading 要读**已装技能表 + 翻译缓存**——
+      // 那两样异步落地时本 memo 不会重算 ⇒ 搜索用着一份陈旧的标题。
+      // 实际上也不必要：heading 只在命中已装技能时与 title 后缀不同，而命中要么是**同一条技能名**
+      // （exact，title 剥前缀后就是它），要么是**以它开头的派生 slug**（derived，title 里含它）
+      // ⇒ `displayProposalTitle` 的子串匹配本来就覆盖这两类，零损失。
       return (
         displayProposalTitle(p.title).toLowerCase().includes(q) ||
         p.description.toLowerCase().includes(q) ||
@@ -124,6 +131,44 @@ const ProposalList: React.FC<ProposalListProps> = ({
   const flat = useMemo(() => groups.flatMap(g => g.items), [groups]);
   // 选中项可能因为切 tab 掉出当前列表，此时回落到第一条，避免右侧空着。
   const selected = flat.find(p => p.id === selectedId) ?? flat[0] ?? null;
+
+  /**
+   * 【2026-10-29 修 bug：切 tab 后「标题变了、正文没变」】
+   *
+   * 上面那处回落**只在本组件内部生效**，而详情正文不在本组件手里 ——
+   * `ProposalDetail` 的 `detail` 由 `WorkshopView` 用 `details[activeProposalId]` 取，
+   * 看板 tab 下 `activeProposalId` **就是 `selectedId` 本身、没有任何回落**
+   * （见 `WorkshopView.tsx` 那行 `activeTab === 'board' ? selectedId : ...`）。
+   * 于是切「待处理 → 已应用」时两边各自算一套：
+   *   · 本组件：`selected` 已回落成新 tab 的第一条 ⇒ 标题 / 徽章 / 等待时长全换成新提案；
+   *   · 上层：`selectedId` 还是旧那条 ⇒ `detail` 仍是**旧提案的正文**。
+   * ⇒ 界面出现「标题是 A、正文是 B」（现场截图：标题 `nextclaw video generation`，
+   *   正文首行却是 `name: "weather-location-validation"`）。
+   *
+   * 回落的判据（tab 过滤 + 搜索过滤）住在本组件，上层**算不出来**，所以只有一条路：
+   * 把回落结果回灌上去，让上下层用同一个 id。
+   *
+   * ⚠️ 只在「当前选中项不在过滤结果里」时补：用户主动点的那条只要还在列表里就尊重他的选择
+   * （哪怕它排在第二位），别每次 `flat` 变化都无脑 `onSelect(flat[0])`。
+   * ⚠️ `flat.length === 0` 时提前返回：没有可选项，上层保持原 `selectedId`，
+   * 空态由 `ProposalDetail` 那边自己兜，这里补一下反而会把选中项无谓清掉。
+   * ⚠️ **必须是 `useLayoutEffect` 不是 `useEffect`**：后者在浏览器绘制**之后**才跑，
+   * 中间会有一帧「entry 已经是新的、detail 还是旧的」被画出来 —— 那正是用户报的那个画面。
+   * `useLayoutEffect` 在绘制前同步回灌，React 会在同一帧内重渲染，用户看不到错配帧。
+   */
+  useLayoutEffect(() => {
+    if (flat.length === 0) return;
+    if (selectedId && flat.some(p => p.id === selectedId)) return;
+    const first = flat[0];
+    if (first) onSelect(first.id);
+  }, [flat, selectedId, onSelect]);
+
+  // 详情正文是否属于**另一条**提案（切换 tab / 搜索导致 `selected` 回落后，
+  // 上层 `detail` 要等一次 setState + 一次 inspect 才跟上 ⇒ 中间这段是错配）。
+  // ⚠️ 只在 `detail` 非空且 id 不符时才为 true：`detail === null` 是「还没读到」或
+  // 「读失败」，那两种交给 `detailLoading` / `detailError` 自己表达，别在这里吞掉
+  // —— 否则 inspect 失败会永远停在「正在读取提案内容…」。
+  const detailMismatch = Boolean(selected && detail && detail.record?.id !== selected.id);
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -434,7 +479,7 @@ const ProposalList: React.FC<ProposalListProps> = ({
                               （设计稿标注是「文字/T1」= `#000000`，但 T1 这一档按本模块既定口径
                               **走 token、让深色主题翻**；T2 以下的精确值才写死）。 */}
                             <span className="mt-1.5 block truncate text-[14px] font-medium leading-[22px] text-foreground">
-                              {displayProposalTitle(item.title)}
+                              {displayProposalHeading(item)}
                             </span>
                             {/* 副标题 = **技能名的中文**（2026-10-26 用户：「这块内容挂接的不对，
                               应该是副标题，技能名称的翻译，结果现在是正文翻译了」——
@@ -469,9 +514,15 @@ const ProposalList: React.FC<ProposalListProps> = ({
           {selected ? (
             <ProposalDetail
               entry={selected}
-              detail={detail}
-              detailLoading={detailLoading}
-              detailError={detailError}
+              // ⚠️ **`detail` 必须跟 `selected` 是同一条提案**（2026-10-29）。
+              // 上面那段回灌要等一次 setState，而 `detail` 是从 `WorkshopView` 的
+              // `details[selectedId]` 里取的 —— 两者在切 tab 的一瞬间会短暂不同步。
+              // 对不上就传 `null` + loading，让正文显示「正在读取提案内容…」：
+              // **宁可空一帧也不要把 A 的正文配 B 的标题**。（现场就是那一帧被用户截到：
+              // 标题 `nextclaw video generation`、正文 `name: "weather-location-validation"`。）
+              detail={detailMismatch ? null : detail}
+              detailLoading={detailLoading || detailMismatch}
+              detailError={detailMismatch ? null : detailError}
               busy={busy}
               engineStarting={engineStarting}
               onApply={onApply}

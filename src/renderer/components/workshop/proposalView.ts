@@ -217,19 +217,109 @@ export const displayProposalTitle = (title: string): string => {
   return stripped || title;
 };
 
+/** 提案侧能提供的、用于「认出这是哪个已装技能」的全部字段。 */
+type ProposalIdentity = {
+  skillName: string;
+  skillKey?: string;
+  /** 引擎的 `Create X` / `Update X` 标题，取名字做点名判据用。 */
+  title?: string;
+  /** 提案描述（英文原文，引擎产物）。同样只用于点名判据。 */
+  description?: string;
+};
+
 /**
  * 提案 → 已装技能表里的**同一条技能记录**，找不到返回 undefined。
- * 两条键：`name` 精确等值，或 `id`/`skillKey` 尾段等值（提案的 skillKey 可能是
- * `agentId/name` 这种复合形式，尾部才是技能名）。
+ *
+ * 三档，按可靠性从高到低：
+ *   1. `name` 精确等值；
+ *   2. `id` / `skillKey` 尾段等值（提案的 skillKey 可能是 `agentId/name` 这种复合形式，
+ *      尾部才是技能名）；
+ *   3. **派生前缀**（2026-10-29 补，见 `findDerivedInstalledSkill`）—— 上面两档都 miss
+ *      时的兜底，专门收拾引擎把「改现有技能」写成 `create` 的情形。
+ *
  * ⚠️ **技能名与描述的中文取值共用它**（同名同描述两条链要是各查各的，同一张卡片
  * 上会出现「中文名 + 另一条技能的中文描述」这种错配），改口径只改这里一处。
  */
-const findInstalledSkillForProposal = (entry: { skillName: string; skillKey?: string }): InstalledSkill | undefined => {
+const findInstalledSkillForProposal = (entry: ProposalIdentity): InstalledSkill | undefined => {
   const bare = entry.skillKey ? entry.skillKey.split('/').pop() : undefined;
-  return skillService.getSkills().find(
+  const exact = skillService.getSkills().find(
     s => s.name === entry.skillName
       || (bare !== undefined && (s.id === bare || s.id === entry.skillKey || s.name === bare)),
   );
+  return exact ?? findDerivedInstalledSkill(entry);
+};
+
+/** 技能名里的分隔符：前缀回落必须落在这些字符上，否则 `pdf` 会匹配到 `pdfx-...`。 */
+const SKILL_NAME_BOUNDARY = new Set(['-', '_', '.', ' ', '/']);
+
+/** 与 `skillService` 里 `normalizeSkillNameKey` 同口径：去掉分隔符 + 转小写后做子串比较。 */
+const normalizeForNaming = (value: string): string => value.replace(/[\s_\-./（）()]/g, '').toLowerCase();
+
+/**
+ * 提案 slug 派生自哪个已装技能 —— 前缀命中 **且提案正文点到了这个名字**，取命中的最长的那个。
+ *
+ * 为什么需要这一档（2026-10-29 用户：「这俩技能一样么？…名称、英文、翻译对不上」）：
+ * 引擎把「给 `technology-search` 加范围边界与回退」这件事记成了一条 **create** 提案，
+ * 名字是 `technology-search-domain-fallback`。于是：
+ *   · 已装技能表里查不到它（表里只有 `technology-search`）⇒ 上面两档全 miss；
+ *   · 名称只能拿整串 slug 去 dict/LLM 硬翻 ⇒ 中文变成「技术搜索领域可依靠的东西」；
+ *   · 而技能页那条走的是 `technology-search` 的拆词（technology→技术、search→搜索）
+ *     ⇒「技术搜索」。
+ * 同一个技能，两处两套输入、两条兜底链，结果必然对不上。这一档把 create 提案接回
+ * 它派生自的那条已装技能，名称/描述于是和技能界面同源。
+ *
+ * ⚠️ **光有前缀不够，正文还必须点名**（2026-10-29 用户定案，真机 10 条 create 提案逐条验过）：
+ *   · 只按前缀 ⇒ `nextclaw-financial-query` 会被挂到「企业人员与账单」的 `nextclaw` 上，
+ *     而它讲的是股票行情、跟那个技能毫无关系 —— 标题和正文对不上，比不折叠更糟；
+ *   · 加上点名 ⇒ 上面这条 MISS（正文只有 Financial/stock quotes，没提 nextclaw），
+ *     而 `technology-search-domain-fallback`、`chinese-calendar-unified-exec-20261027`、
+ *     `resume-review flexible input`、`pptx chinese font` 全部命中。
+ *   点名判据 = 候选名归一化后是正文子串，**或**它的首段词（第一个分隔符之前、≥4 字符）
+ *   是正文子串 —— 后者兜住 `article-writer quick write` 这种正文只写 `article` 不提全名、
+ *   `resume-review flexible input` 这种正文写 `Resume review`（空格版）的情形。
+ *   正文只取 `title` + `description`：`goal` / `evidence` 不在清单条目上（要 inspect 才有），
+ *   而这张表在列表阶段就要用。
+ *
+ * ⚠️ **只做前缀匹配，不做子串/模糊匹配**：宁可认不出（落回提案自己的 slug），也不要
+ * 认错 —— 认错会把 A 技能的中文名和描述套到 B 技能的提案上。
+ * ⚠️ 候选名最短 4 个字符：3 个字母的短名（`pdf`）在任何英文正文里都会撞，而这类提案
+ * 本来就走上面两档精确命中，不需要这一档。
+ * ⚠️ 多个候选都命中时取**最长的**（`docx-pptx-xxx` 取 `docx-pptx` 而不是 `docx`）。
+ */
+const findDerivedInstalledSkill = (entry: ProposalIdentity): InstalledSkill | undefined => {
+  // 两个字段都试：引擎老数据里 `skillName` 可能带空格（`pptx chinese font`）而
+  // skillKey 是连字符形式（`pptx-chinese-font`），任一路能前缀命中就算数。
+  const slugs = [entry.skillKey, entry.skillName]
+    .map(slug => (slug || '').trim().toLowerCase())
+    .filter(Boolean);
+  if (slugs.length === 0) return undefined;
+  // 点名判据的取文：title + description，剔除提案**自己的 slug**（否则「自己点名自己」，
+  // `Create xlsx-style-inject` 里的 `xlsx` 会把每个立项提案都判成派生自 xlsx）。
+  let body = normalizeForNaming(`${entry.title ?? ''}\n${entry.description ?? ''}`);
+  for (const slug of new Set([entry.skillName, entry.skillKey, entry.skillKey?.split('/').pop()])) {
+    const normalized = normalizeForNaming(slug || '');
+    if (normalized) body = body.split(normalized).join('\u0000');
+  }
+  if (!body) return undefined;
+  let best: { skill: InstalledSkill; length: number } | undefined;
+  for (const skill of skillService.getSkills()) {
+    const candidates = [skill.skillKey, skill.id, skill.name]
+      .map(value => (value || '').trim().toLowerCase())
+      .filter(Boolean);
+    for (const candidate of candidates) {
+      if (candidate.length < 4) continue; // 见上：3 字符短名误配风险远大于收益
+      const normalized = normalizeForNaming(candidate);
+      const head = candidate.split(/[-_. /]/)[0];
+      const named = body.includes(normalized) || (head.length >= 4 && body.includes(head));
+      if (!named) continue;
+      for (const slug of slugs) {
+        if (slug === candidate || !slug.startsWith(candidate)) continue;
+        if (!SKILL_NAME_BOUNDARY.has(slug[candidate.length] ?? '')) continue;
+        if (!best || candidate.length > best.length) best = { skill, length: candidate.length };
+      }
+    }
+  }
+  return best?.skill;
 };
 
 /**
@@ -246,15 +336,60 @@ const findInstalledSkillForProposal = (entry: { skillName: string; skillKey?: st
  * 名单的**补译触发**在 WorkshopView（ensureNameTranslationsForNames），译名落地后靠
  * onNameTranslationsUpdated 订阅重渲染；已装技能表为空时（loadSkills 未完）L1 自然
  * miss，落到 L2 以下，行为不变。
+ *
+ * ⚠️ 入参要**带上 title / description**（`SkillProposalManifestEntry` 整个传进来即可）：
+ * 派生前缀那一档要靠提案正文点名才认（见 `findDerivedInstalledSkill`），只传名字认不出
+ * `technology-search-domain-fallback` 这类被引擎写成 create 的升级。
  */
-export const displayProposalSkillName = (entry: { skillName: string; skillKey?: string }): string => {
+export const displayProposalSkillName = (entry: ProposalIdentity): string => {
   const installed = findInstalledSkillForProposal(entry);
-  const parts = skillService.resolveInstalledSkillNameParts({
-    id: entry.skillKey || entry.skillName,
-    name: entry.skillName,
-    nameZh: installed?.nameZh,
-  });
+  // ⚠️ **命中原技能时三个入参必须整组取自那条已装记录**（2026-10-29 用户：「技能工坊的
+  // 技能名称、翻译，要跟技能界面一致」）。SkillsManager 那行渲染是
+  // `resolveInstalledSkillNameParts(skill)` —— 直接拿已装技能对象。这里如果只借
+  // `nameZh`、`id`/`name` 仍用提案自己的值，就会在下面这种场景与技能界面分叉：
+  //   · 提案的 skillKey 是复合形式（`agentId/name`）或与已装 id 不同名 ⇒
+  //     `getMarketplaceNameZh(传入 id)` 精确比较 miss ⇒ 跳过市场那一档，
+  //     落到 dict/LLM 现翻，而技能界面用真实 id 命中市场 nameZh ⇒ 两处中文不同。
+  // 所以命中就整组换成已装记录，只有查不到（create 类新技能）才退回提案自己的键。
+  // 「查得到」包含 `findDerivedInstalledSkill` 的前缀回落 —— 引擎把「改现有技能」写成
+  // create 提案时（`technology-search-domain-fallback`），正是靠那一档才能与技能页同源。
+  const parts = skillService.resolveInstalledSkillNameParts(
+    installed
+      ? { id: installed.id, name: installed.name, nameZh: installed.nameZh }
+      : { id: entry.skillKey || entry.skillName, name: entry.skillName },
+  );
   return parts.zh ?? parts.en;
+};
+
+/**
+ * 提案卡**第一行**（版式上那行英文标题）的取值。
+ *
+ * 技能界面的版式是「英文主标题 + 中文副标题」（`SkillsManager` 里 `parts.en` / `parts.zh`），
+ * 工坊是「标题 + 中文名」两行。2026-10-29 用户：「技能工坊的升级，这块的**技能名称、英文**、
+ * 翻译，要跟技能界面一致」—— 于是第一行也改成 `parts.en`，不再直接用引擎的 title：
+ *   · title 是机器串（`Create X` / `Update X`），剥掉前缀后**对 create 类提案就是那个 slug**
+ *     （`technology-search-domain-fallback`），跟技能页的 `technology-search` 对不上；
+ *   · 命中已装记录（含前缀回落）时改读 `parts.en`，与技能页两行取自同一个函数；
+ *   · **查不到已装记录**（真正的新技能，如 `node-script-execution`）只能退回 title ——
+ *     这时两处本来就没有同一个技能可比，退回原文比编一个假名字诚实。
+ * ⚠️ 别把它并入 `displayProposalTitle`：那个还用于搜索匹配与文案兜底，语义是「引擎给的
+ * 标题剥前缀」，保留原样。
+ */
+export const displayProposalHeading = (
+  entry: ProposalIdentity,
+): string => {
+  const installed = findInstalledSkillForProposal(entry);
+  // `title` 在 `ProposalIdentity` 上是可选的（列表阶段的入参可能不带），
+  // `displayProposalTitle` 只收 string ⇒ 这里先兜底成空串再交出去。
+  const fallbackTitle = displayProposalTitle(entry.title ?? '');
+  if (!installed) return fallbackTitle;
+  const parts = skillService.resolveInstalledSkillNameParts({
+    id: installed.id,
+    name: installed.name,
+    nameZh: installed.nameZh,
+  });
+  // parts.en 兜底成空串时（name 为空）退回 title，别让标题行整个消失。
+  return parts.en || fallbackTitle;
 };
 
 /**
