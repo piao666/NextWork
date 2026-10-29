@@ -47,8 +47,6 @@ interface ProposalBoardProps {
       引擎侧 workshop lease 冷态串行时这能跑好几秒（2026-10-25 真机 8.4s），
       期间按钮全灰又没说法 —— 换成「正在读取提案…」加载行（与引擎启动同一方案）。 */
   detailLoading?: boolean;
-  /** 库里到底有没有提案——用来区分「还没扫出提案」和「待处理的都处理完了」两种空态 */
-  hasAnyProposal: boolean;
   /** 顶栏「自主进化」开关是否开着。没开时的空态是设计稿 26 的缺省引导，版式完全不同。 */
   autonomousEnabled: boolean;
   /** 空态里「开启」按钮的回调（设计稿 26）。**走的是顶栏开关同一个 handler**，
@@ -124,7 +122,6 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
   busy,
   engineStarting,
   detailLoading,
-  hasAnyProposal,
   autonomousEnabled,
   onEnableAutonomous,
   listLoading,
@@ -161,23 +158,24 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
 
   if (!current) {
     // 首次加载中：版式照常（插画 + 标题 + 副文案），只换文案——
-    // 「还没有任何提案」和「去开自主进化」都是**拉完之后**才成立的结论。
+    // 「去开自主进化」是**拉完之后**才成立的结论。
     if (listLoading) {
       return (
         <div className="flex h-full flex-col items-center justify-center px-8 text-center">
           <div className="flex h-[187px] w-[280px] items-center justify-center max-[960px]:h-[131px] max-[960px]:w-[196px]">
             <span className="h-8 w-8 animate-spin rounded-full border-2 border-muted border-t-transparent" />
           </div>
-          {/* ⚠️ 2026-10-26：**三套空态共用同一套排版骨架**（插画 → `mt-6` / 22px / 500 / 32px 标题
+          {/* ⚠️ 2026-10-26：**空态共用同一套排版骨架**（插画 → `mt-6` / 22px / 500 / 32px 标题
               → `mt-2` / 14px / 400 / 24px 副文案）。用户原话：「这个界面的样式也要同步，
               不然我切换的时候，感觉位置上下偏移了」—— 字号行高不一致时，`justify-center`
-              的居中基准跟着变，切换就是一次上下跳。**改其中一套的 mt/字号/行高，回头必须同步另两套。**
-              （三套 = 这里的「正在加载」、未开启的引导版式、已开启的「还没有任何提案」。） */}
+              的居中基准跟着变，切换就是一次上下跳。**改其中一套的 mt/字号/行高，回头必须同步另一套。**
+              （2026-10-29 起只剩两套：这里的「正在加载」、未开启的引导版式。
+                原先第三套「还没有任何提案 / 待处理的提案都看完了」已删，见下方分支里的注释。） */}
           <div className="mt-6 text-[22px] font-medium leading-8 text-foreground max-[960px]:text-lg">正在加载提案…</div>
           <div className="mt-2 max-w-[420px] text-[14px] leading-6 text-[#585858]">
             稍候
           </div>
-          {/* ⚠️ 2026-10-26 **透明占位**（三套空态都补了这一个）：未开启那套底下有「开启」按钮
+          {/* ⚠️ 2026-10-26 **透明占位**（两套空态都补了这一个）：未开启那套底下有「开启」按钮
               （36px 高 + 上面 24px 间距 = 60），这一套没有，`justify-center` 的基准就差 30px，
               开关一开一关整块会上下跳。补一个**尺寸完全对齐按钮那一组**的空标签顶掉这个差。
               ⚠️ 改按钮的 `mt-*` 或高度时，**这里必须一起改**，否则又对不上了。
@@ -190,10 +188,10 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
     // 用户原话：「这块并不是上下去居中的，整体向上偏移 60px」「直接按照我给你的 class，向上 60px」。
     // 跟设计稿对得上：稿子里这段内容的中心比可用区中心**高约 60~70px**（我从设计稿截图量的），
     // 即设计本来就是偏上的，`justify-center` 的严格居中是错的。
-    // ⚠️ 加在**这个根 div**（三套空态共用它）上，所以「正在加载 / 开启自主进化 / 还没有任何提案」
-    // 三套抬升量一致，切换时不会跳。用 transform 不用 padding：只想挪视觉位置，不想动 flex
+    // ⚠️ 加在**这个根 div**（两套空态共用它）上，所以「正在加载 / 开启自主进化」
+    // 两套抬升量一致，切换时不会跳。用 transform 不用 padding：只想挪视觉位置，不想动 flex
     // 的居中基准，也不想让容器高度跟着变。**要撤掉直接删这个类即可。**
-    // ⚠️ **2026-10-27 起这条只对非扫描舞台生效**：已开启且库里还没有提案时主区是
+    // ⚠️ **2026-10-27 起这条只对非扫描舞台生效**：已开启时主区是
     // 「文案轮播 + 扫描动画」，它自己按主区正中排（264×36 卡片 + 30px + 动画），
     // 再抬 60px 会整体偏上。
     // ⚠️ **2026-10-28：`px-8` 也归到同一支条件里**（扫描舞台时不加）。
@@ -203,7 +201,7 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
     return (
       <div
         className={`flex h-full flex-col items-center justify-center text-center${
-          autonomousEnabled && !hasAnyProposal ? '' : ' -translate-y-[60px] px-8'
+          autonomousEnabled ? '' : ' -translate-y-[60px] px-8'
         }`}
       >
         {/* 设计稿（26）：自进化没开时是指引，不说「没有数据」——因为「没有」正是开关关着造成的，
@@ -275,49 +273,22 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
               开启
             </button>
           </>
-        ) : !hasAnyProposal ? (
+        ) : (
           /* 【2026-10-27 产品口径】「点击开启的时候才切换，展示」——
              点开启 ⇒ `autonomousEnabled` 立刻变 true ⇒ 主区当场换成「文案轮播 + 扫描动画」，
              之后**一直保持**（系统开着就在扫），关掉开关才回到引导版式。
-             ⚠️ 所以判据是「已开启 **且** 库里一条提案都没有」，**别看 `scanning`**：
+             ⚠️ 所以判据是「已开启」，**别看 `scanning`**：
              那一枪要等引擎硬重启（实测 ~50s）才发得出去，且扫完就落，动画会一闪就没。
-             `hasAnyProposal` 为真时仍走下面那套 —— 那是「处理完了」不是「扫描中」。 */
+
+             【2026-10-29 产品口径变更】**「待处理的提案都看完了」那一套整个删了**。
+             用户原话：「如果扫描没数据就展示这个：加载扫描中的……不要显示这些：
+             待处理的提案都看完了 / 新提案会在下一轮扫描后出现在这里，也可以切到「看板」回看已处理的记录。」
+             ⇒ 已开启、但**没有待处理提案**（不管是库里一条都没有，还是全都处理完了）时，
+               一律停在扫描舞台这一屏；扫到新提案自然被上层 `pendingProposals` 顶掉。
+             ⚠️ 这条同时把 `hasAnyProposal` 这个 prop 的用处抹平了（原来它专门用来分
+             「还没扫出提案」和「处理完了」两种空态），所以那个 prop 已从本组件删掉，
+             `WorkshopView` 不再传。**别为了「以后可能要用」再把它加回来。** */
           <WorkshopScanningStage />
-        ) : (
-          <>
-            <img
-              src={EMPTY_IMAGE}
-              alt=""
-              aria-hidden="true"
-              className="workshop-empty-illustration--light pointer-events-none h-[187px] w-[280px] select-none max-[960px]:h-[131px] max-[960px]:w-[196px]"
-            />
-            <img
-              src={EMPTY_DARK_IMAGE}
-              alt=""
-              aria-hidden="true"
-              className="workshop-empty-illustration--dark pointer-events-none hidden h-[187px] w-[280px] select-none max-[960px]:h-[131px] max-[960px]:w-[196px]"
-            />
-            {/* ⚠️ 2026-10-26 排版骨架与上面两套**逐项对齐**（`mt-6` / 22px / 500 / 32px 标题，
-                `mt-2` / 14px / 400 / 24px 副文案）—— 用户要求「这个界面的样式也要同步，
-                不然我切换的时候，感觉位置上下偏移了」。
-                改前是 `mt-3 text-lg font-semibold` + `mt-1.5 text-[13px] leading-[20px] text-secondary`，
-                跟引导版式差一档字号、两处间距，切换时就跳。
-                ⚠️ 唯一**必然**的差是：引导版式底部多一个 36px 按钮 + 24px 间距 = 60px，
-                那一套的内容总高就是比别人高 60 —— 见下方注释。 */}
-            <div className="mt-6 text-[22px] font-medium leading-8 text-foreground max-[960px]:text-lg">
-              {hasAnyProposal ? '待处理的提案都看完了' : '还没有任何提案'}
-            </div>
-            <div className="mt-2 max-w-[420px] text-[14px] leading-6 text-[#585858]">
-              {hasAnyProposal
-                ? '新提案会在下一轮扫描后出现在这里，也可以切到「看板」回看已处理的记录。'
-                : '系统会分析会话并把可复用的工作方法沉淀成提案，稍后再来看看。'}
-            </div>
-            {/* ⚠️ 2026-10-26 **透明占位** —— 用户原话：「这块开启自动进化的时候底下没有这个按钮，
-                导致这块开启关闭的时候，高度上下偏移了。所以这块放一个空标签，这样两边的元素就对应上了」。
-                高度/间距**必须与引导版式那个「开启」按钮逐项一致**（`mt-6` + `h-9`=36px）：
-                按钮是 36 + 24 = 60，这里就是同一个 60。**改一处必须改另一处。** */}
-            <div className="mt-6 h-9 w-[92px] shrink-0 invisible" aria-hidden="true" />
-          </>
         )}
       </div>
     );
