@@ -1612,6 +1612,15 @@ body.employee-search-expanded .draggable {
   app-region: no-drag;
 }
 
+body:has(.employee-create-backdrop, .employee-distill-backdrop) .draggable,
+.employee-create-backdrop,
+.employee-create-backdrop *,
+.employee-distill-backdrop,
+.employee-distill-backdrop * {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+
 .non-draggable {
   -webkit-app-region: no-drag;
   app-region: no-drag;
