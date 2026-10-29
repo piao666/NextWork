@@ -352,7 +352,7 @@ const BANNER_DARK_IMAGE = `${import.meta.env.BASE_URL}skill/baninerBlack.webp`;
 const ILLUSTRATION_IMAGE = `${import.meta.env.BASE_URL}skill/IdentIficon.webp`;
 
 /**
- * **临时调试开关 —— 当前为 `true`（2026-10-29 第四轮：换素材后重新验扫描动画/空态）**。
+ * **临时调试开关 —— 当前为 `false`（2026-10-29 第四轮调完，按用户要求已关回）**。
  *
  * 为 `true` 时把引擎返回的提案列表**在界面层当空**（一次 IPC 照发、引擎侧数据一条没动），
  * 让「待处理」落到空态。它已经用过四轮，每轮都由用户点名开关：
@@ -362,7 +362,8 @@ const ILLUSTRATION_IMAGE = `${import.meta.env.BASE_URL}skill/IdentIficon.webp`;
  *   · 第三轮（2026-10-29）改扫描舞台（深色换 `scanningBlack` 那支素材、画面遮罩、
  *     文案卡深色底色与白字）——「这个界面，有个数据控制，我现在要调整样式，你把这块赋值为空」，
  *     调完「这块样式调整好了，你把这块的，上面数据空赋值改回吧」；
- *   · 第四轮（2026-10-29，视频转码替换之后）——「还是把数据给我设置成空，不然看不到」。
+ *   · 第四轮（2026-10-29，素材转成动画 WebP 之后）——「还是把数据给我设置成空，不然看不到」，
+ *     提交时漏关了一次，用户当场指出「空数据的赋值去掉了么？没去改」，随即改回 `false`。
  *
  * ⚠️ 它能落到**两套**完全不同的空态，取决于顶栏「自主进化」开关：
  *   · 开关**关** ⇒ `ProposalBoard` 走「开启自主进化，让经验沉淀为SKILL」那套（插画
@@ -376,7 +377,7 @@ const ILLUSTRATION_IMAGE = `${import.meta.env.BASE_URL}skill/IdentIficon.webp`;
  * 为什么不做成 URL 参数：Electron 窗口没有地址栏，生产又是 `file://`，
  * 参数加不进去。就一个常量，改回去改这一行。
  */
-const FORCE_EMPTY_PROPOSALS = true;
+const FORCE_EMPTY_PROPOSALS = false;
 
 /** `FORCE_EMPTY_PROPOSALS` 用，避免每次渲染新建空数组把下游 memo 打穿。 */
 const EMPTY_PROPOSALS: SkillProposalManifestEntry[] = [];
