@@ -41,12 +41,10 @@ interface IntegrationDependencies {
 export function registerDistillationHandlers(deps: IntegrationDependencies): void {
   const root = path.join(app.getPath('userData'), 'distillation');
   const store = new DistillationStore(deps.db);
-  const assertOwner = (agentId: string): void => {
+  const assertAgentExists = (agentId: string): void => {
     if (!deps.agents.getAgent(agentId)) throw new DistillationError(DistillationErrorCode.NotFound);
-    const owner = store.ownerForAgent(agentId);
-    if (owner && owner !== deps.owner()) throw new DistillationError(DistillationErrorCode.AccountChanged);
   };
-  const profiles = new AgentProfileService({ ...deps, assertOwner }, store);
+  const profiles = new AgentProfileService({ ...deps, assertOwner: assertAgentExists }, store);
   for (const agent of deps.agents.listAgents()) {
     try { profiles.recover(agent.id); }
     catch (error) { console.error(`[Distillation] Profile recovery failed for ${agent.id}`, error); }
@@ -77,7 +75,7 @@ export function registerDistillationHandlers(deps: IntegrationDependencies): voi
       const available = deps.skills.listSkills();
       if (stored.input.skillIds.some(id => !available.some(skill => (skill.id === id || skill.skillKey === id) && skill.enabled))) throw new DistillationError(DistillationErrorCode.Conflict);
       for (const id of stored.input.collaboratorAgentIds) {
-        assertOwner(id);
+        assertAgentExists(id);
         if (!deps.agents.getAgent(id)?.enabled) throw new DistillationError(DistillationErrorCode.Conflict);
       }
       const staging = path.join(root, stored.job.id, 'skills');
