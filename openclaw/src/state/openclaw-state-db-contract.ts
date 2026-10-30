@@ -61,6 +61,8 @@ export const LAZY_ADDITIVE_STATE_TABLES = [
   "skill_workshop_collection_reviews",
   "skill_workshop_proposal_rollbacks",
   "skill_workshop_proposals",
+  // 2026-10-30：历史扫描按「技能 → 会话」明细反查候选会话，取代全量会话枚举。
+  "skill_usage_sessions",
   "worker_environment_ssh_fallback_ports",
   "worker_session_placement_moves",
 ] as const;
@@ -69,6 +71,7 @@ export const LAZY_ADDITIVE_STATE_INDEXES = [
   "idx_cron_run_receipts_active_job",
   "idx_cron_run_receipts_job_history",
   "idx_github_publication_requests_pending",
+  "idx_skill_usage_sessions_time",
   "idx_skill_workshop_collection_reviews_workspace_time",
   "secret_store_entries_live_idx",
 ] as const;

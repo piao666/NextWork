@@ -1,0 +1,117 @@
+diff --git a/src/agents/tools/skill-workshop-tool-schema.ts b/src/agents/tools/skill-workshop-tool-schema.ts
+index f6c25bb2f..ada63c3d7 100644
+--- a/src/agents/tools/skill-workshop-tool-schema.ts
++++ b/src/agents/tools/skill-workshop-tool-schema.ts
+@@ -133,8 +133,16 @@ export function buildSkillWorkshopToolSchema(collectionOnly: boolean, proposalRe
+       ),
+       proposal_content: Type.Optional(
+         Type.String({
+-          description:
+-            "Complete final skill body for action=create or action=update, or when action=revise changes the body. Must be the full skill content ready to become the active SKILL.md — not a plan, diff, change description, or implementation notes. On revise, omit this field to preserve the current body. On update/revise, preserve all existing content except changes the user explicitly requested. Proposal frontmatter is added automatically. Keep under configured skills.workshop.maxSkillBytes; default max is 40000 bytes.",
++          // 2026-10-28 现场（「调整技能提案：Create test-helper programmatic import」那一轮）：
++          // 修订 run 在这个模式下把正文写进了 `collection[].content`，连撞 12 次
++          // `Skill proposal revision requires at least one changed field.` 后被 runaway
++          // 保护掐掉整轮。两个诱因叠加：① 本字段原来的描述里有一句
++          // "On revise, omit this field to preserve the current body"，容易被读成「revise 不该给正文」；
++          // ② 同一份 schema 对所有模式都挂着 `collection`，在 additionalProperties:false 下它是
++          // 唯一像「写内容」的入口。⇒ 修订模式给一份**只讲 revise 怎么用**的描述。
++          description: proposalRevision
++            ? "The revised full skill body for action=revise. Put the COMPLETE new SKILL.md here (including its frontmatter) — never a diff, plan, or change description. At least one of proposal_content / description / goal / evidence must be given or the revise is rejected by the engine. Do not use `collection` for this — it is not part of the revise path. Omit this field only when the requested change touches no body text at all (e.g. only description/goal/evidence)."
++            : "Complete final skill body for action=create or action=update, or when action=revise changes the body. Must be the full skill content ready to become the active SKILL.md — not a plan, diff, change description, or implementation notes. On revise, omit this field to preserve the current body. On update/revise, preserve all existing content except changes the user explicitly requested. Proposal frontmatter is added automatically. Keep under configured skills.workshop.maxSkillBytes; default max is 40000 bytes.",
+         }),
+       ),
+       support_files: Type.Optional(
+@@ -172,7 +180,18 @@ export function buildSkillWorkshopToolSchema(collectionOnly: boolean, proposalRe
+             "Optional orchestration or experiment correlation id carried into lifecycle events.",
+         }),
+       ),
+-      collection: skillCollectionPlanSchema,
++      // 2026-10-28：`collection` **不再挂在修订模式上**。
++      // 现场证据：修订 run 的 action 只允许 inspect/revise（见上面 action 那段），而
++      // `collection` 的唯一消费点是 inventory 模式的 `executeSkillCollectionReconcile`
++      // （skill-workshop-tool-collection.ts:107 的 readCollectionPlanParam），revise 分支
++      // （skill-workshop-tool.ts 的 `action === "revise"`）**根本不会读它**。
++      // 但 `additionalProperties: false` 会把模型的所有猜测压回已声明字段，而这份 schema 里
++      // 唯一形似「往里写内容」的就是 `collection` ⇒ 模型把新正文塞进 collection[].content，
++      // 五字段闸于是抛「requires at least one changed field」，连撞 12 次掐掉整轮。
++      // ⇒ 修订模式干脆不声明它：模型在 schema 里看不到这个错选项，就不会走岔。
++      // ⚠️ 别把它改成无条件挂回：那正是这次事故的入口。collectionOnly（inventory/reconcile）
++      //    与非修订模式**照旧**需要它，条件里只排除 proposalRevision。
++      ...(proposalRevision ? {} : { collection: skillCollectionPlanSchema }),
+     },
+     { additionalProperties: false },
+   );
+diff --git a/src/agents/tools/skill-workshop-tool.revision-constraint.test.ts b/src/agents/tools/skill-workshop-tool.revision-constraint.test.ts
+index cc8039596..acfbfd22d 100644
+--- a/src/agents/tools/skill-workshop-tool.revision-constraint.test.ts
++++ b/src/agents/tools/skill-workshop-tool.revision-constraint.test.ts
+@@ -55,6 +55,13 @@ describe("skill_workshop operator revision constraint", () => {
+       (revisionTool.parameters as { properties: { action: { enum: string[] } } }).properties.action
+         .enum,
+     ).toEqual(["inspect", "revise"]);
++    // 2026-10-28：修订模式**不许**再声明 `collection`。现场（15:36 那轮「调整技能提案」）：
++    // 模型把新正文写进 collection[].content，revise 分支根本不读它，
++    // 于是 `requires at least one changed field` 连撞 12 次被 runaway 保护掐掉整轮。
++    // 这条断言就是那次事故的回归闸：schema 里看得见 collection，模型就有走岔的入口。
++    expect(
++      (revisionTool.parameters as { properties: Record<string, unknown> }).properties,
++    ).not.toHaveProperty("collection");
+     await expect(revisionTool.execute("inspect", { action: "inspect" })).resolves.toMatchObject({
+       details: { id: reviewed.id, revisionHash: reviewed.revisionHash },
+     });
+diff --git a/src/gateway/server-methods/skills.ts b/src/gateway/server-methods/skills.ts
+index 2fbe65645..7c3eba516 100644
+--- a/src/gateway/server-methods/skills.ts
++++ b/src/gateway/server-methods/skills.ts
+@@ -162,6 +162,15 @@ function buildRevisionAgentInstruction(proposal: Awaited<ReturnType<typeof inspe
+   if (!proposal) {
+     return "";
+   }
++  // 2026-10-28 现场事故（「调整技能提案：Create test-helper programmatic import」已自动停止）：
++  // 这段指令原来只讲流程（inspect → revise、id/hash 由 run 绑定、不许 apply/reject），
++  // **一个字都没提参数该写进哪个字段**。修订模式的 schema 当时还挂着 `collection`，
++  // 模型就一路往 collection[].content 里写正文，每次都撞
++  // `Skill proposal revision requires at least one changed field.`，
++  // 12 次后被 runaway 保护掐掉整轮 —— 用户只在界面上看到「连续 12 次工具调用失败」。
++  // ⇒ 这里把字段名写死进指令：正向点名 `proposal_content`，反向点名 `collection` 不可用。
++  // ⚠️ schema 侧（skill-workshop-tool-schema.ts）已让修订模式不再声明 `collection`，
++  //    两处是同一件事的两半，改一处必须看另一处。
+   return [
+     `Revise Skill Workshop proposal \`${proposal.record.id}\` (${proposal.record.target.skillKey}).`,
+     "",
+@@ -169,6 +178,12 @@ function buildRevisionAgentInstruction(proposal: Awaited<ReturnType<typeof inspe
+     "The proposal ID and expected revision hash are bound by this run; do not substitute them.",
+     "Do not apply, approve, reject, quarantine, or install the proposal.",
+     "",
++    "How to pass the changes to `action=revise`:",
++    "- Give at least one of `proposal_content` / `description` / `goal` / `evidence`. A revise with none of them is rejected outright.",
++    "- To change the skill body (including its frontmatter), pass the COMPLETE new body in `proposal_content` — full file content, not a diff or a change description.",
++    "- Do not use `collection` for this; it is not available in this mode and any content put there is ignored.",
++    "- Only omit `proposal_content` when the requested change is not about body text at all (for example only the description or the evidence).",
++    "",
+     "Requested changes:",
+   ].join("\n");
+ }
+diff --git a/src/skills/workshop/service.ts b/src/skills/workshop/service.ts
+index 8caa24198..88b4646fa 100644
+--- a/src/skills/workshop/service.ts
++++ b/src/skills/workshop/service.ts
+@@ -80,7 +80,17 @@ export async function reviseSkillProposal(
+     input.goal === undefined &&
+     input.evidence === undefined
+   ) {
+-    throw new Error("Skill proposal revision requires at least one changed field.");
++    // 2026-10-28：文案带上「该用哪个字段」。原来只有一句干巴巴的
++    // "requires at least one changed field."，模型拿到这个才去猜字段名，
++    // 猜到了 `collection`（inventory 专用、revise 根本不读），于是同一个错误连撞 12 次
++    // 被 runaway 保护掐掉整轮。工具结果里点名可用字段，模型一次就能改对。
++    // ⚠️ 前半句 "Skill proposal revision requires at least one changed field." 是既有接口文案，
++    //    `service-evaluation.test.ts` 用子串断言它，**别改动这半句的措辞**，指导写在后面。
++    throw new Error(
++      "Skill proposal revision requires at least one changed field. " +
++        "Pass the complete new skill body in `proposal_content`, or set one of `description` / `goal` / `evidence`. " +
++        "`collection` is not read by action=revise — do not use it here.",
++    );
+   }
+   const config = resolveSkillWorkshopConfig(input.config);
+   const revision = withPendingSkillProposalMutation(input, "revised", async (read) => {

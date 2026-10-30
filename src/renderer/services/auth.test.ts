@@ -3,11 +3,15 @@ import {
   AuthSessionChangeReason,
   AuthSessionStatus,
 } from '@shared/auth/constants';
+import { EnterpriseAuthCode, EnterpriseAuthStorageKey } from '@shared/auth/enterpriseAuth';
+import { EnterprisePaymentMethod } from '@shared/enterpriseAccount/constants';
+import type { EnterprisePaymentConfig } from '@shared/enterpriseAccount/types';
 import { ProviderName } from '@shared/providers';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import { store } from '../store';
 import { setLoggedIn } from '../store/slices/authSlice';
+import { logout, type UserInfo } from '../store/slices/loginSlice';
 import {
   authService,
   canEnterAppAfterModelSync,
@@ -15,6 +19,120 @@ import {
   mapPricingCatalogTextModelsToServerModels,
   mapPricingCatalogToPublicServerModels,
 } from './auth';
+import { getEnterpriseContractCreditUrl } from './endpoints';
+import { localStore } from './store';
+import { websocketService } from './websocket';
+
+describe('enterprise payment configuration restoration', () => {
+  afterEach(() => {
+    store.dispatch(logout());
+  });
+
+  const restoreEnterprise = async (
+    cached: EnterprisePaymentConfig | undefined,
+    remote: unknown,
+    options: { userInfo?: Partial<UserInfo>; ok?: boolean } = {},
+  ) => {
+    const userInfo: UserInfo = {
+      id: '1024',
+      phone: '',
+      deptId: '216',
+      enterpriseId: 216,
+      enterpriseName: 'Enterprise',
+      userName: 'Employee',
+      nickname: 'Employee',
+      role: 'Member',
+      roleId: 1,
+      token: 'restore-token',
+      refreshToken: 'restore-refresh-token',
+      paymentConfig: cached,
+      ...options.userInfo,
+    };
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(localStore, 'getItem').mockResolvedValue({ isLoggedIn: true, userInfo });
+    const persist = vi.spyOn(localStore, 'setItem').mockResolvedValue(undefined);
+    vi.spyOn(websocketService, 'connect').mockImplementation(() => {});
+    vi.spyOn(websocketService, 'disconnect').mockImplementation(() => {});
+    vi.spyOn(authService as unknown as { loadServerModels: () => Promise<boolean> }, 'loadServerModels')
+      .mockResolvedValue(true);
+    vi.spyOn(authService, 'fetchProfileSummary').mockResolvedValue(undefined);
+    vi.spyOn(authService, 'refreshQuota').mockResolvedValue(undefined);
+    vi.spyOn(authService, 'refreshAuthState').mockResolvedValue({ isLoggedIn: true, user: null, quota: null });
+    const fetch = vi.fn().mockResolvedValue({
+      ok: options.ok ?? true,
+      status: options.ok === false ? 503 : 200,
+      data: { code: EnterpriseAuthCode.Success, data: remote },
+    });
+    const subscribe = () => vi.fn();
+    vi.stubGlobal('window', {
+      electron: {
+        api: { fetch },
+        store: { set: vi.fn().mockResolvedValue(undefined) },
+        auth: {
+          onCallback: subscribe,
+          onSessionChanged: subscribe,
+          onLifecycleEvent: subscribe,
+          onQuotaChanged: subscribe,
+        },
+        window: { onStateChanged: subscribe },
+      },
+    });
+    await authService.init();
+    return { fetch, persist };
+  };
+
+  test('loads postpaid configuration for a previously saved session without payment fields', async () => {
+    const paymentConfig = { paymentMethod: EnterprisePaymentMethod.Postpaid, showComputeBalance: false };
+    const { fetch, persist } = await restoreEnterprise(undefined, {
+      paymentMethod: EnterprisePaymentMethod.Postpaid,
+      creditLimit: 10000,
+    });
+    expect(fetch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      url: getEnterpriseContractCreditUrl(216),
+    }));
+    expect(store.getState().login.userInfo?.paymentConfig).toEqual(paymentConfig);
+    expect(persist).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+      userInfo: expect.objectContaining({ paymentConfig }),
+    }));
+  });
+
+  test('refreshes a saved postpaid session when no active postpaid contract matches', async () => {
+    const paymentConfig = { paymentMethod: EnterprisePaymentMethod.Prepaid, showComputeBalance: true };
+    const { persist } = await restoreEnterprise({ paymentMethod: EnterprisePaymentMethod.Postpaid, showComputeBalance: false }, null);
+    expect(store.getState().login.userInfo?.paymentConfig).toEqual(paymentConfig);
+    expect(persist).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+      userInfo: expect.objectContaining({ paymentConfig }),
+    }));
+  });
+
+  test('retains known postpaid configuration if the payment service is unavailable', async () => {
+    const paymentConfig = { paymentMethod: EnterprisePaymentMethod.Postpaid, showComputeBalance: false };
+    await restoreEnterprise(paymentConfig, null, { ok: false });
+    expect(store.getState().login.isLoggedIn).toBe(true);
+    expect(store.getState().login.userInfo?.paymentConfig).toEqual(paymentConfig);
+  });
+
+  test('does not mistake missing contract data for a successful no-contract response', async () => {
+    const paymentConfig = { paymentMethod: EnterprisePaymentMethod.Postpaid, showComputeBalance: false };
+    await restoreEnterprise(paymentConfig, undefined);
+    expect(store.getState().login.userInfo?.paymentConfig).toEqual(paymentConfig);
+  });
+
+  test('uses the login department ID even when an internal enterprise ID differs', async () => {
+    const { fetch } = await restoreEnterprise(undefined, null, { userInfo: { enterpriseId: 300 } });
+    expect(fetch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      url: getEnterpriseContractCreditUrl(216),
+    }));
+  });
+
+  test('does not require an additional enterprise ID field in the login session', async () => {
+    const { fetch } = await restoreEnterprise(undefined, null, { userInfo: { enterpriseId: undefined } });
+    expect(fetch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      url: getEnterpriseContractCreditUrl(216),
+    }));
+  });
+});
 
 describe('model sync login gate', () => {
   test('allows entering the app only when models were loaded', () => {
@@ -28,9 +146,10 @@ describe('enterprise selection credential sync', () => {
   test('persists login tokens before saving NewAPI config can trigger engine sync', async () => {
     const credentials = { accessToken: 'test-access-token', refreshToken: 'test-refresh-token' };
     let tokensPersisted = false;
-    const set = vi.fn().mockImplementation(async () => {
+    const set = vi.fn().mockImplementation(async (key: string) => {
+      if (key === EnterpriseAuthStorageKey.NewapiConfig) expect(tokensPersisted).toBe(true);
       await new Promise(resolve => setTimeout(resolve, 0));
-      tokensPersisted = true;
+      if (key === EnterpriseAuthStorageKey.Tokens) tokensPersisted = true;
     });
     vi.spyOn(console, 'log').mockImplementation(() => {});
     vi.stubGlobal('window', {
@@ -46,16 +165,17 @@ describe('enterprise selection credential sync', () => {
     vi.spyOn(authService, 'getUserNewapiConfig').mockResolvedValue({
       success: true, apiKey: 'test-model-key', apiUrl: 'https://models.example.test',
     });
-    const saveNewapiConfig = vi.spyOn(authService, 'saveNewapiConfig').mockImplementation(async () => {
-      expect(set).toHaveBeenCalledExactlyOnceWith('auth_tokens', credentials);
-      expect(tokensPersisted).toBe(true);
-    });
+    vi.spyOn(websocketService, 'disconnect').mockImplementation(() => {});
+    vi.spyOn(websocketService, 'connect').mockImplementation(() => {});
 
     const result = await authService.confirmEnterpriseSelection('test-pre-login-token', 187);
 
     expect(result.success).toBe(true);
-    expect(saveNewapiConfig).toHaveBeenCalledOnce();
-    expect(set).toHaveBeenCalledExactlyOnceWith('auth_tokens', credentials);
+    expect(set).toHaveBeenNthCalledWith(1, EnterpriseAuthStorageKey.Tokens, credentials);
+    expect(set).toHaveBeenNthCalledWith(2, EnterpriseAuthStorageKey.NewapiConfig, {
+      apiKey: 'test-model-key', apiUrl: 'https://models.example.test',
+    });
+    expect(set).toHaveBeenNthCalledWith(3, EnterpriseAuthStorageKey.UserConfig, expect.objectContaining({ isLoggedIn: true }));
   });
 
   test('does not save model credentials when persisting login tokens fails', async () => {
@@ -63,21 +183,24 @@ describe('enterprise selection credential sync', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.stubGlobal('window', {
       electron: {
-        store: { set: vi.fn().mockRejectedValue(new Error('store unavailable')) },
+        store: { set: vi.fn().mockRejectedValue(new Error('store unavailable')), get: vi.fn().mockResolvedValue(null) },
         api: { fetch: vi.fn().mockResolvedValue({
           ok: true,
-          data: { code: 0, data: { userId: 405, accessToken: 'test-token', refreshToken: 'test-refresh' } },
+          data: { code: 0, data: { userId: 405, accessToken: 'test-token', refreshToken: 'test-refresh', expiresTime: 1799828580703 } },
         }) },
       },
     });
-    const getUserNewapiConfig = vi.spyOn(authService, 'getUserNewapiConfig');
-    const saveNewapiConfig = vi.spyOn(authService, 'saveNewapiConfig');
+    vi.spyOn(authService, 'getUserNewapiConfig').mockResolvedValue({ success: true, apiKey: 'model-key', apiUrl: 'https://models.example.test' });
+    vi.spyOn(authService, 'getEnterpriseBalance').mockResolvedValue({ success: true, balance: 100 });
+    const connect = vi.spyOn(websocketService, 'connect').mockImplementation(() => {});
 
     const result = await authService.confirmEnterpriseSelection('test-pre-login-token', 187);
 
     expect(result.success).toBe(false);
-    expect(getUserNewapiConfig).not.toHaveBeenCalled();
-    expect(saveNewapiConfig).not.toHaveBeenCalled();
+    expect(window.electron.store.set).toHaveBeenCalledExactlyOnceWith(EnterpriseAuthStorageKey.Tokens, {
+      accessToken: 'test-token', refreshToken: 'test-refresh',
+    });
+    expect(connect).not.toHaveBeenCalled();
   });
 });
 
@@ -306,6 +429,7 @@ describe('auth state restoration', () => {
   test('clears the current login snapshot for terminal expiration', async () => {
     store.dispatch(setLoggedIn({ user, quota }));
     vi.stubGlobal('window', {
+      dispatchEvent: vi.fn(),
       electron: {
         auth: {
           getUser: vi.fn().mockResolvedValue({

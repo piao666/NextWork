@@ -1,7 +1,9 @@
 import { ArrowPathIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useSelector } from 'react-redux';
 
+import { selectIsPostpaidEnterpriseAccount } from '../../features/enterpriseAccount/selectors';
 import { collectSessionArtifacts, loadDetectedFileArtifact } from '../../services/artifactDetection';
 import { i18nService } from '../../services/i18n';
 import { type Artifact, PREVIEWABLE_ARTIFACT_TYPES } from '../../types/artifact';
@@ -68,6 +70,7 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
   runError,
   onClose,
 }) => {
+  const isPostpaid = useSelector(selectIsPostpaidEnterpriseAccount);
   const [session, setSession] = useState<CoworkSession | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -243,14 +246,17 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
   // default application instead.
   const handleOpenArtifactPreview = useCallback((artifact: Artifact) => {
     if (!artifact.filePath) return;
+    // 失败提示带原路径（2026-10-29）：定时任务产物常常是「模型说写了、其实没写」，
+    // 客户拿到「文件不存在」却不知道该去哪找，也没法把路径发回来核对。
+    const targetPath = artifact.filePath;
     void (async () => {
       try {
-        const result = await window.electron?.shell?.openPath(artifact.filePath!);
+        const result = await window.electron?.shell?.openPath(targetPath);
         if (!result?.success) {
-          showShellFailureToast(result, 'openFileFailed');
+          showShellFailureToast(result, 'openFileFailed', targetPath);
         }
       } catch {
-        showShellFailureToast(null, 'openFileFailed');
+        showShellFailureToast(null, 'openFileFailed', targetPath);
       }
     })();
   }, []);
@@ -357,6 +363,7 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
                     )}
                     {showAssistantBlock && (
                       <AssistantTurnBlock
+                        isPostpaid={isPostpaid}
                         turn={turn}
                         artifacts={turnArtifacts}
                         localServiceDirectory={sessionCwd}

@@ -27,7 +27,8 @@ import {
   PROPOSAL_ACTION_BUTTON_CLASS,
   ProposalStatusIndicator,
 } from './ProposalChrome';
-import { BOARD_CARD_COLUMN_CLASS, displayProposalDescription, displayProposalSkillName, displayProposalTitle } from './proposalView';
+import { BOARD_CARD_COLUMN_CLASS, displayProposalDescription, displayProposalHeading, displayProposalSkillName } from './proposalView';
+import { WorkshopScanningStage } from './WorkshopScanningStage';
 
 interface ProposalBoardProps {
   /** **只含待处理提案**，按上层给的顺序（引擎按 updatedAt 倒序） */
@@ -46,8 +47,6 @@ interface ProposalBoardProps {
       引擎侧 workshop lease 冷态串行时这能跑好几秒（2026-10-25 真机 8.4s），
       期间按钮全灰又没说法 —— 换成「正在读取提案…」加载行（与引擎启动同一方案）。 */
   detailLoading?: boolean;
-  /** 库里到底有没有提案——用来区分「还没扫出提案」和「待处理的都处理完了」两种空态 */
-  hasAnyProposal: boolean;
   /** 顶栏「自主进化」开关是否开着。没开时的空态是设计稿 26 的缺省引导，版式完全不同。 */
   autonomousEnabled: boolean;
   /** 空态里「开启」按钮的回调（设计稿 26）。**走的是顶栏开关同一个 handler**，
@@ -56,8 +55,16 @@ interface ProposalBoardProps {
   /** 首次列表还在拉（引擎冷启动可达 20~40s）。此时空态不说「还没有提案」——
       那是拉完之后的结论，加载中说它就是误导。文案换成「正在加载」。 */
   listLoading?: boolean;
+  /**
+   * 当前这条提案的修订 run 正在执行（2026-10-29）。锁的范围与 `busy` 一致：
+   * 修订 run 期间引擎持有 target lease，「采纳 / 不采纳」同样会撞，inspect 还会等满
+   * 5 秒后抛（用户报的「这块数据没显示」就是这个）。详见 `ProposalDetail` 的同名 prop。
+   */
+  revisionRunning?: boolean;
   onUse: (entry: SkillProposalManifestEntry) => void;
   onAdjust: (entry: SkillProposalManifestEntry) => void;
+  /** 「修改」被锁时点下去的回调（用户要求「禁用 + 点击时给消息」，见 ProposalDetail）。 */
+  onAdjustBlocked?: () => void;
   onSkip: (entry: SkillProposalManifestEntry) => void;
 }
 
@@ -89,8 +96,14 @@ const THUMB_DESC_CLASS = 'line-clamp-2 text-[12px] font-normal leading-[18px]';
  * 对应主题 `bg-foreground` + `text-background` 这组反色对，**不写死**（要跟主题一起翻）。
  */
 
-/** 空态插画，两倍图（560x373），显示按逻辑尺寸 280x187 给。 */
+/** 空态插画，两倍图（560x373），显示按逻辑尺寸 280x187 给。
+    ⚠️ 2026-10-28 加了**深色版** `normalBlack.webp`（用户给）。这两张是**同一个画板导出的
+    深浅两版**，不是两张不同的画：整图比例 1.501 vs 1.500、内容 bbox 比例 1.623 vs 1.628，
+    逐项对得上 ⇒ **尺寸类可以原样共用**（含 `max-[960px]` 那档 196×131），只换图源。
+    与 hero 那两张不同（那两张比例差 2.6 倍、裁切轴相反），别把这一套推论搬过去。
+    显隐由 `index.css` 里 `.workshop-empty-illustration--*` 的规则切，组件不读主题 state。 */
 const EMPTY_IMAGE = `${import.meta.env.BASE_URL}skill/normal.webp`;
+const EMPTY_DARK_IMAGE = `${import.meta.env.BASE_URL}skill/normalBlack.webp`;
 
 /** 缩略卡右上角「选中」角标（2026-10-23 用户给的设计素材，逻辑尺寸 38×38）。
     同目录 `WorkshopView.tsx` 的 `BANNER_IMAGE` / `ILLUSTRATION_IMAGE` 一个写法：
@@ -109,12 +122,13 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
   busy,
   engineStarting,
   detailLoading,
-  hasAnyProposal,
   autonomousEnabled,
   onEnableAutonomous,
   listLoading,
+  revisionRunning,
   onUse,
   onAdjust,
+  onAdjustBlocked,
   onSkip,
 }) => {
   const total = proposals.length;
@@ -142,128 +156,26 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
     });
   }, [safeIndex, total]);
 
-  // ⚠️ 临时调试探针（2026-10-26，排查「index.css 的 `.workshop-board-*` 为什么没生效」）
-  // —— **排查完删**。它一次性把三件事的证据打出来，省得来回复盘：
-  //   ① 当前样式表里**到底有没有** `.workshop-board-card` 这条规则 —— 一条都没有 = CSS 没进
-  //      bundle（Vite 没热更/构建缓存），有 = 规则在，问题只在层叠或元素上没这个类名；
-  //   ② 元素上**到底有没有**这个类名（`hasClass`）；
-  //   ③ **计算值**是多少 —— 仍是 24px 说明规则没赢；落到 12~17px 说明生效了、只是幅度不够。
-  // 走 `console.error` 是**故意**的：主进程那个 console-message 钩子只转发 error 级别到
-  // main-*.log（见 src/main/main.ts 的「渲染进程 console.error 落盘转发」），
-  // `console.log` 一关 DevTools 就没了。窗口缩放时会重打一次（resize + ResizeObserver）。
-  const cardRef = useRef<HTMLElement | null>(null);
-  useEffect(() => {
-    const report = () => {
-      const el = cardRef.current;
-      if (!el) return;
-      const cs = getComputedStyle(el);
-      const titleEl = el.querySelector('.workshop-board-card-title');
-      const footerEl = el.querySelector('.workshop-board-card-footer');
-      // 「描述底 → 底部块顶」那段才是用户绿框圈的地方：它 = footer 的 padding-top **加上**
-      // 卡片被 `flex-1` 撑满后余下来的空白（`mt-auto` 把余量全堆在这儿）。
-      // 分开量才能判断"看着没变小"到底赖哪一段。
-      const descEl = el.querySelector('.workshop-board-card-desc');
-      const cardRect = el.getBoundingClientRect();
-      const descToFooterPx =
-        footerEl && descEl
-          ? Math.round(footerEl.getBoundingClientRect().top - descEl.getBoundingClientRect().bottom)
-          : -1;
-      // 卡片内容总高（含 padding）：> 卡片高就说明内容溢出、卡内必然出滚动条。
-      const contentHeight = Math.round(
-        Array.from(el.children).reduce((sum, child) => sum + child.getBoundingClientRect().height, 0),
-      );
-      let sheetRules: string[] = [];
-      try {
-        const rules = Array.from(document.styleSheets).flatMap((sheet) => {
-          try {
-            return Array.from(sheet.cssRules);
-          } catch {
-            return [];
-          }
-        });
-        sheetRules = rules
-          .filter((rule) => rule.cssText.includes('workshop-board-'))
-          .map((rule) => rule.cssText.slice(0, 200));
-      } catch {
-        // 拿不到 cssRules 就算了，不是排查重点
-      }
-      // 缩略条与计数行不在卡片里，得从文档里捞（用户 2026-10-26 追问「这块空白很多」
-      // 指的就是缩略条上下那两段 padding）。
-      const stripEl = document.querySelector('.workshop-board-strip');
-      const countEl = document.querySelector('.workshop-board-count');
-      const countRowEl = document.querySelector('.workshop-board-count-row');
-      const contentEl = document.querySelector('.workshop-board-content');
-      console.error(
-        '[workshop:card-metrics]',
-        JSON.stringify({
-          viewport: `${window.innerWidth}x${window.innerHeight}`,
-          vminPx: Number((Math.min(window.innerWidth, window.innerHeight) / 100).toFixed(2)),
-          dpr: window.devicePixelRatio,
-          hasClass: el.matches('.workshop-board-card'),
-          computedPaddingTop: cs.paddingTop,
-          computedPaddingBottom: cs.paddingBottom,
-          cardHeight: Math.round(cardRect.height),
-          contentHeight,
-          /** 卡片高 - 内容高 = 被 `mt-auto` 堆在描述与作者行之间的余量（负数=内容溢出） */
-          slackPx: Math.round(cardRect.height - contentHeight),
-          /** 用户绿框那段：描述底 → 底部块顶 */
-          descToFooterPx,
-          titleMarginTop: titleEl ? getComputedStyle(titleEl).marginTop : 'no-title-el',
-          footerPaddingTop: footerEl ? getComputedStyle(footerEl).paddingTop : 'no-footer-el',
-          footerRowGap: footerEl ? getComputedStyle(footerEl).rowGap : 'no-footer-el',
-          /** 缩略条上下 padding（用户要收的就是这两段）+ 它离窗口底还有多远 */
-          stripFound: Boolean(stripEl),
-          stripPaddingTop: stripEl ? getComputedStyle(stripEl).paddingTop : '',
-          stripPaddingBottom: stripEl ? getComputedStyle(stripEl).paddingBottom : '',
-          stripBottomToViewportPx: stripEl
-            ? Math.round(window.innerHeight - stripEl.getBoundingClientRect().bottom)
-            : -1,
-          countMarginTop: countEl ? getComputedStyle(countEl).marginTop : '',
-          countRowMarginBottom: countRowEl ? getComputedStyle(countRowEl).marginBottom : '',
-          contentMarginTop: contentEl ? getComputedStyle(contentEl).marginTop : '',
-          /** 挂点类名在 DOM 里的**个数** —— 0 就说明 WorkshopView 的新代码没热更进渲染进程 */
-          workshopClassCounts: [
-            '.workshop-board-strip',
-            '.workshop-board-count',
-            '.workshop-board-count-row',
-            '.workshop-board-content',
-          ]
-            .map((sel) => `${sel}=${document.querySelectorAll(sel).length}`)
-            .join(' '),
-          sheetRuleHits: sheetRules.length,
-          sheetRules,
-        }),
-      );
-    };
-    report();
-    window.addEventListener('resize', report);
-    const observer = new ResizeObserver(report);
-    if (cardRef.current) observer.observe(cardRef.current);
-    return () => {
-      window.removeEventListener('resize', report);
-      observer.disconnect();
-    };
-  }, [current ? current.id : null]);
-
   if (!current) {
     // 首次加载中：版式照常（插画 + 标题 + 副文案），只换文案——
-    // 「还没有任何提案」和「去开自主进化」都是**拉完之后**才成立的结论。
+    // 「去开自主进化」是**拉完之后**才成立的结论。
     if (listLoading) {
       return (
         <div className="flex h-full flex-col items-center justify-center px-8 text-center">
           <div className="flex h-[187px] w-[280px] items-center justify-center max-[960px]:h-[131px] max-[960px]:w-[196px]">
             <span className="h-8 w-8 animate-spin rounded-full border-2 border-muted border-t-transparent" />
           </div>
-          {/* ⚠️ 2026-10-26：**三套空态共用同一套排版骨架**（插画 → `mt-6` / 22px / 500 / 32px 标题
+          {/* ⚠️ 2026-10-26：**空态共用同一套排版骨架**（插画 → `mt-6` / 22px / 500 / 32px 标题
               → `mt-2` / 14px / 400 / 24px 副文案）。用户原话：「这个界面的样式也要同步，
               不然我切换的时候，感觉位置上下偏移了」—— 字号行高不一致时，`justify-center`
-              的居中基准跟着变，切换就是一次上下跳。**改其中一套的 mt/字号/行高，回头必须同步另两套。**
-              （三套 = 这里的「正在加载」、未开启的引导版式、已开启的「还没有任何提案」。） */}
+              的居中基准跟着变，切换就是一次上下跳。**改其中一套的 mt/字号/行高，回头必须同步另一套。**
+              （2026-10-29 起只剩两套：这里的「正在加载」、未开启的引导版式。
+                原先第三套「还没有任何提案 / 待处理的提案都看完了」已删，见下方分支里的注释。） */}
           <div className="mt-6 text-[22px] font-medium leading-8 text-foreground max-[960px]:text-lg">正在加载提案…</div>
-          <div className="mt-2 max-w-[420px] text-[14px] leading-6 text-[#585858]">
+          <div className="mt-2 w-[41.18%] text-[14px] leading-6 text-[#585858]">
             稍候
           </div>
-          {/* ⚠️ 2026-10-26 **透明占位**（三套空态都补了这一个）：未开启那套底下有「开启」按钮
+          {/* ⚠️ 2026-10-26 **透明占位**（两套空态都补了这一个）：未开启那套底下有「开启」按钮
               （36px 高 + 上面 24px 间距 = 60），这一套没有，`justify-center` 的基准就差 30px，
               开关一开一关整块会上下跳。补一个**尺寸完全对齐按钮那一组**的空标签顶掉这个差。
               ⚠️ 改按钮的 `mt-*` 或高度时，**这里必须一起改**，否则又对不上了。
@@ -276,11 +188,22 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
     // 用户原话：「这块并不是上下去居中的，整体向上偏移 60px」「直接按照我给你的 class，向上 60px」。
     // 跟设计稿对得上：稿子里这段内容的中心比可用区中心**高约 60~70px**（我从设计稿截图量的），
     // 即设计本来就是偏上的，`justify-center` 的严格居中是错的。
-    // ⚠️ 加在**这个根 div**（三套空态共用它）上，所以「正在加载 / 开启自主进化 / 还没有任何提案」
-    // 三套抬升量一致，切换时不会跳。用 transform 不用 padding：只想挪视觉位置，不想动 flex
+    // ⚠️ 加在**这个根 div**（两套空态共用它）上，所以「正在加载 / 开启自主进化」
+    // 两套抬升量一致，切换时不会跳。用 transform 不用 padding：只想挪视觉位置，不想动 flex
     // 的居中基准，也不想让容器高度跟着变。**要撤掉直接删这个类即可。**
+    // ⚠️ **2026-10-27 起这条只对非扫描舞台生效**：已开启时主区是
+    // 「文案轮播 + 扫描动画」，它自己按主区正中排（264×36 卡片 + 30px + 动画），
+    // 再抬 60px 会整体偏上。
+    // ⚠️ **2026-10-28：`px-8` 也归到同一支条件里**（扫描舞台时不加）。
+    //   舞台自己要「左右各 150px」（用户原话），如果这里再叠 32，实际就成了 182，不是他要的数。
+    //   另外这 32px 还会顺带改掉舞台的可用宽 ⇒ 盒子（视频）跟着缩小，与设计比例对不上。
+    //   ⇒ 扫描舞台那支不挂 `px-8`，留白**只由舞台自己给**（`index.css` 的 `.workshop-scan-stage`）。
     return (
-      <div className="flex h-full -translate-y-[60px] flex-col items-center justify-center px-8 text-center">
+      <div
+        className={`flex h-full flex-col items-center justify-center text-center${
+          autonomousEnabled ? '' : ' -translate-y-[60px] px-8'
+        }`}
+      >
         {/* 设计稿（26）：自进化没开时是指引，不说「没有数据」——因为「没有」正是开关关着造成的，
             光说没数据用户不知道下一步该干嘛。
             ⚠️ 2026-10-26 照设计稿重做这一套，四处改动：
@@ -295,7 +218,13 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
               src={EMPTY_IMAGE}
               alt=""
               aria-hidden="true"
-              className="pointer-events-none h-[187px] w-[280px] select-none max-[960px]:h-[131px] max-[960px]:w-[196px]"
+              className="workshop-empty-illustration--light pointer-events-none h-[187px] w-[280px] select-none max-[960px]:h-[131px] max-[960px]:w-[196px]"
+            />
+            <img
+              src={EMPTY_DARK_IMAGE}
+              alt=""
+              aria-hidden="true"
+              className="workshop-empty-illustration--dark pointer-events-none hidden h-[187px] w-[280px] select-none max-[960px]:h-[131px] max-[960px]:w-[196px]"
             />
             {/* 标题规格（用户 2026-10-26 二次确认，来自设计稿标注）：
                 PingFang SC / **22px** / 字重 **500** / 行高 **32px** / 字距 0 / 文字-T1。
@@ -313,7 +242,7 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
                 颜色按本模块口径**写精确值**（T2 以下不套 token）：T3 = `#585858` —— 仓内已有先例
                 （下方计数行的「当前第」就是 `text-[#585858]`）。
                 上下间距：**上 8px**（`mt-2`，与改前一致）、**下 24px**（落在下面按钮的 `mt-6` 上，原 `mt-5` 是 20）。 */}
-            <p className="mt-2 max-w-[420px] text-[14px] leading-6 text-[#585858]">
+            <p className="mt-2 w-[41.18%] text-[14px] leading-6 text-[#585858]">
               开启后，系统将自动分析会话，发现可复用的工作方法并生成Skill
             </p>
             {/* ⚠️ 2026-10-26 这是个**真按钮**：设计稿给的是「开启」这个动作，不是说明文字。
@@ -345,34 +274,21 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
             </button>
           </>
         ) : (
-          <>
-            <img
-              src={EMPTY_IMAGE}
-              alt=""
-              aria-hidden="true"
-              className="pointer-events-none h-[187px] w-[280px] select-none max-[960px]:h-[131px] max-[960px]:w-[196px]"
-            />
-            {/* ⚠️ 2026-10-26 排版骨架与上面两套**逐项对齐**（`mt-6` / 22px / 500 / 32px 标题，
-                `mt-2` / 14px / 400 / 24px 副文案）—— 用户要求「这个界面的样式也要同步，
-                不然我切换的时候，感觉位置上下偏移了」。
-                改前是 `mt-3 text-lg font-semibold` + `mt-1.5 text-[13px] leading-[20px] text-secondary`，
-                跟引导版式差一档字号、两处间距，切换时就跳。
-                ⚠️ 唯一**必然**的差是：引导版式底部多一个 36px 按钮 + 24px 间距 = 60px，
-                那一套的内容总高就是比别人高 60 —— 见下方注释。 */}
-            <div className="mt-6 text-[22px] font-medium leading-8 text-foreground max-[960px]:text-lg">
-              {hasAnyProposal ? '待处理的提案都看完了' : '还没有任何提案'}
-            </div>
-            <div className="mt-2 max-w-[420px] text-[14px] leading-6 text-[#585858]">
-              {hasAnyProposal
-                ? '新提案会在下一轮扫描后出现在这里，也可以切到「看板」回看已处理的记录。'
-                : '系统会分析会话并把可复用的工作方法沉淀成提案，稍后再来看看。'}
-            </div>
-            {/* ⚠️ 2026-10-26 **透明占位** —— 用户原话：「这块开启自动进化的时候底下没有这个按钮，
-                导致这块开启关闭的时候，高度上下偏移了。所以这块放一个空标签，这样两边的元素就对应上了」。
-                高度/间距**必须与引导版式那个「开启」按钮逐项一致**（`mt-6` + `h-9`=36px）：
-                按钮是 36 + 24 = 60，这里就是同一个 60。**改一处必须改另一处。** */}
-            <div className="mt-6 h-9 w-[92px] shrink-0 invisible" aria-hidden="true" />
-          </>
+          /* 【2026-10-27 产品口径】「点击开启的时候才切换，展示」——
+             点开启 ⇒ `autonomousEnabled` 立刻变 true ⇒ 主区当场换成「文案轮播 + 扫描动画」，
+             之后**一直保持**（系统开着就在扫），关掉开关才回到引导版式。
+             ⚠️ 所以判据是「已开启」，**别看 `scanning`**：
+             那一枪要等引擎硬重启（实测 ~50s）才发得出去，且扫完就落，动画会一闪就没。
+
+             【2026-10-29 产品口径变更】**「待处理的提案都看完了」那一套整个删了**。
+             用户原话：「如果扫描没数据就展示这个：加载扫描中的……不要显示这些：
+             待处理的提案都看完了 / 新提案会在下一轮扫描后出现在这里，也可以切到「看板」回看已处理的记录。」
+             ⇒ 已开启、但**没有待处理提案**（不管是库里一条都没有，还是全都处理完了）时，
+               一律停在扫描舞台这一屏；扫到新提案自然被上层 `pendingProposals` 顶掉。
+             ⚠️ 这条同时把 `hasAnyProposal` 这个 prop 的用处抹平了（原来它专门用来分
+             「还没扫出提案」和「处理完了」两种空态），所以那个 prop 已从本组件删掉，
+             `WorkshopView` 不再传。**别为了「以后可能要用」再把它加回来。** */
+          <WorkshopScanningStage />
         )}
       </div>
     );
@@ -434,7 +350,8 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
   const record = detail?.record ?? null;
   const isPending = current.status === 'pending';
   // 写动作要带乐观锁哈希，哈希只从 inspect 拿。拿不到就禁用，别硬发。
-  const canAct = isPending && !busy && Boolean(detail?.revisionHash);
+  // 2026-10-29：修订 run 执行中一并算作不可写（理由见 props 里 `revisionRunning` 的注释）。
+  const canAct = isPending && !busy && !revisionRunning && Boolean(detail?.revisionHash);
   // `extraText`（evidence/goal 那段补充说明）2026-10-23 已按用户要求**去掉**：
   // 卡片里不再有第二个文本段落，描述区自己固定高 + 滚动来兜长文案。
 
@@ -447,7 +364,7 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
           ⚠️ **2026-10-23 补 `overflow-x-hidden`**（用户：「在 682 的时候有个横向滚动条去掉」）。
           · 成因：`overflow-y: auto` 会把 `overflow-x` 一起算成 `auto`，于是**任何**横向溢出
             都变成滚动条；本层里的横向溢出只有一处 —— 左右翻页箭头挂在卡片列外侧
-            `-left/-right-[92px]`，而卡片列是 `max-w-[540px]` **居中**的
+            `-left/-right-[92px]`，而卡片列是 `w-[52.94%]` **居中**的
             ⇒ 窗口宽 682 时（内容区 682 − 根容器 `px-6` 48 = 634，卡片列两侧各约 47px）
             箭头探出约 **45px** ⇒ 冒出横向滚动条。**宽屏下箭头落在容器内，不溢出，所以看不见这问题。**
           · 缩略条那条 `-mx-6 px-6` **不是**成因：它的父级自带 `px-6`，负边距正好吃掉，不溢出。
@@ -457,7 +374,7 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
           · 别用 `overflow-hidden` 一把梭 —— `overflow-y` 还得是 `auto`，卡片区要高时能滚。 */}
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden">
         {/* 详情大卡 + 左右箭头，只在有上/下一条时可用。
-            卡片列宽走 BOARD_CARD_COLUMN_CLASS（`w-full max-w-[540px]`，跟 WorkshopView 的计数行共用同一个类，
+            卡片列宽走 BOARD_CARD_COLUMN_CLASS（`w-[52.94%]`，跟 WorkshopView 的计数行共用同一个类，
             左右边界才始终对齐）。箭头挂在**卡片列自己的**左右外侧 96px 处——
             不能让它们贴外层容器边缘：卡片列是居中的，贴边缘会离卡片两百多像素远。
             列本身也走 flex-1，好让下面那张大卡把剩余高度吃满。
@@ -501,8 +418,6 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
         <article
           // key 跟着提案走，切换时重放一次淡入，视觉上能看出换了一条。
           key={current.id}
-          // ⚠️ 临时调试探针用的 ref（见上面 `cardRef` 那段，排查完跟那段一起删）。
-          ref={cardRef}
           // `relative z-10`：`relative` **必须留**（选中角标 `absolute` 的包含块就是这张卡），
           // `z-10` 现在其实**没有对照物了** —— 它原本是为了压住 WORKSHOP 外层那层主色氛围光，
           // 而那两层氛围光 2026-10-23 已按用户要求删掉（见 WorkshopView 顶部的注释）。
@@ -533,15 +448,20 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
           //     「缩略条 pb 上限 42」是无条件覆盖 —— 那两条跟窗口高度无关
           //   · 窄屏（≤960）那个 `p-5` 是**宽度**那套、照旧生效（左右 20），与这套不冲突
           //
-          // ⚠️ **2026-10-26 最终形态：卡片自己滚（`min-h-0 overflow-y-auto`）**。
+          // ⚠️ **2026-10-26 最终形态：卡片自己滚（`min-h` + `overflow-y-auto`）**。
           // 这一格绕了三版，记住结论：**卡片高度被容器限制、内容超出时由卡片自己出滚动条**，
           // 这样卡片边框和**底部圆角永远完整可见**，按钮行再也不会被容器裁掉半截。
           //   · 第一版：两处 `min-h-0` 都在 ⇒ 卡片被压扁、内容溢出卡片，按钮跑到卡外；
           //   · 第二版：去掉 `min-h-0` ⇒ 卡片按内容高撑开、外层滚动 ⇒ 用户看到的是
           //     「按钮被截断、看不到卡片底部圆角」（他 2026-10-26 的原话），等于把截断
           //     从卡片挪到了外层容器，问题没解决；
-          //   · 现在：`min-h-0` 回来 + 本卡 `overflow-y-auto`。内容超出时滚的是**卡片内部**，
+          //   · 现在：`min-h-[330px]` + 本卡 `overflow-y-auto`。内容超出时滚的是**卡片内部**，
           //     卡片自己的高度始终等于容器给的高度 ⇒ 圆角/按钮行都在卡内。
+          //   · ⚠️ **2026-10-29 用户定案：`min-h-0` → `min-h-[330px]`**（原话：「这块
+          //     min-height 330」）。起因是截图里卡片被压得比内容还矮、卡内出现滚动条，
+          //     整屏高度不统一（有的长有的短）。330 是**高度下限**：容器够高时仍由
+          //     `flex-1` 拉满，不够高时卡片保底 330、由外层滚动容器兜（外层是 `overflow-y-auto`）。
+          //     **别再改回 `min-h-0`** —— 那等于把下限交还给内容，矮屏又会被压扁。
           //   · 由此**所有直接子项必须 `shrink-0`**（滚动容器 + flex 纵列时，子项默认
           //     `flex-shrink: 1` 会被压扁而不是溢出——压扁就没有滚动条了）。缺一个就会
           //     出现「这一块永远显示不全、也不滚」。
@@ -549,7 +469,7 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
           //     卡内没有任何横向溢出的东西，留着防止窄屏冒出横向滚动条。
           // ⚠️ 「按钮行 → 卡片底边」那段就是本卡的 `padding-bottom`（矮屏 8），
           // **不是挂在底部块上的** —— 用户点名底部块时别改错地方。
-          className="workshop-board-card relative z-10 flex min-h-0 w-full flex-1 animate-fade-in flex-col overflow-y-auto overflow-x-hidden rounded-3xl border-2 border-surface bg-surface bg-[radial-gradient(27%_58%_at_0%_99%,color-mix(in_srgb,#8d34db_5%,transparent)_0%,transparent_100%),radial-gradient(21%_59%_at_100%_0%,color-mix(in_srgb,var(--lobster-primary)_8%,transparent)_0%,transparent_100%)] p-6 shadow-[0px_2px_20px_10px_rgba(0,0,0,0.02)] max-[960px]:rounded-2xl max-[960px]:p-5"
+          className="workshop-board-card relative z-10 flex min-h-[330px] w-full flex-1 animate-fade-in flex-col overflow-y-auto overflow-x-hidden rounded-3xl border-2 border-surface bg-surface bg-[radial-gradient(27%_58%_at_0%_99%,color-mix(in_srgb,#8d34db_5%,transparent)_0%,transparent_100%),radial-gradient(21%_59%_at_100%_0%,color-mix(in_srgb,var(--lobster-primary)_8%,transparent)_0%,transparent_100%)] p-6 shadow-[0px_2px_20px_10px_rgba(0,0,0,0.02)] max-[960px]:rounded-2xl max-[960px]:p-5"
           aria-live="polite"
         >
           {/* 头部一行：左 kind 胶囊（26px）、右状态（待处理给等待时长、终态给状态胶囊）。
@@ -574,7 +494,7 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
               （`index.css` 里 `.workshop-board-card-title` 覆盖，见 article 上的注释）。
               宽屏（高窗口）仍是设计稿的 25px。 */}
           <h2 className="workshop-board-card-title mt-[25px] shrink-0 text-[18px] font-medium leading-6 text-foreground max-[960px]:text-lg">
-            {displayProposalTitle(current.title)}
+            {displayProposalHeading(current)}
           </h2>
           {/* 中文名（设计稿里英文标题**下面**那行，2026-10-23 用户：「标题都改成英文」+ 截图）。
               数据来源是 `skillName`：英文进了 `title`、中文留在 `skillName`（见 demoData 文件头）。
@@ -638,14 +558,27 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
           <div className="workshop-board-card-footer mt-auto flex shrink-0 flex-col gap-6 pt-6">
             {/* 设计稿（23）这行只有「头像 + 起草者 Nextwork」——相对时间不在这里重复：
                 等待时长在右上角那条状态里已经给过（「已等待 2小时35分钟」）。
-                整组（版本圆标 + 文案）挂 `AuthorLine`，与「看板」详情**同一份实现**；
-                「Nextwork」的字重、圆标里那个 1px 居中补偿都在那边，别在这边重写。
-                容器 gap 8px（`gap-x-2`）是圆标与文字块之间那一档。 */}
+                整组（logo + 文案）挂 `AuthorLine`，与「看板」详情**同一份实现**；
+                「Nextwork」的字重、头像的 18×18 都在那边，别在这边重写。
+                容器 gap 8px（`gap-x-2`）是头像与文字块之间那一档。
+                ⚠️ **2026-10-28 起这块只有一个 webp 头像**（用户：「原来icon的样式删了，
+                只有一个webp懂么」）：圆标 / 版本号 / 底色那一套全删了，`AuthorLine` 无参。 */}
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] leading-4">
-              <AuthorLine version={record?.proposedVersion} />
+              <AuthorLine />
             </div>
 
             <div className="flex flex-wrap items-center justify-end gap-3">
+              {/* 修订 run 执行中的说明（2026-10-29，与 ProposalDetail 同一句同一挂点）。
+                  这里管「不用点也知道为什么是灰的」，`onAdjustBlocked` 管「点了要有一句话」。 */}
+              {revisionRunning && !engineStarting && (
+                <span
+                  data-workshop-revision-lock="true"
+                  className="mr-auto flex items-center gap-2 text-[13px] text-muted"
+                >
+                  <span className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent" />
+                  修改任务执行中，完成后才能继续
+                </span>
+              )}
               {engineStarting ? (
                 /* 引擎未 running：按钮组整组让位给这一行（2026-10-25 用户方案）。
                    loading 态对齐模块里通用的转圈口径（13px 文字 + 3.5 转圈），
@@ -678,9 +611,15 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => onAdjust(current)}
-                    disabled={busy}
-                    className={`${PROPOSAL_ACTION_BUTTON_CLASS} border border-border bg-surface text-foreground transition-colors hover:bg-surface-raised`}
+                    onClick={() => (revisionRunning ? onAdjustBlocked?.() : onAdjust(current))}
+                    // 与 ProposalDetail 同一口径：**不用原生 `disabled`**，用 aria-disabled +
+                    // 灰化 + onClick 拦一道 —— 用户同时要「禁用」和「点了有提示」，
+                    // 而原生 disabled 不触发 click。详细理由见 ProposalDetail 的同名 prop。
+                    aria-disabled={busy || Boolean(revisionRunning)}
+                    title={revisionRunning ? '修改任务执行中，完成后才能继续修改' : undefined}
+                    className={`${PROPOSAL_ACTION_BUTTON_CLASS} border border-border bg-surface text-foreground transition-colors hover:bg-surface-raised${
+                      busy || revisionRunning ? ' cursor-not-allowed opacity-50' : ''
+                    }`}
                   >
                     修改
                   </button>
@@ -832,7 +771,7 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
                 )}
                 {/* 三行：英文标题 / 中文名 / 描述。选中与未选中只差颜色，字形走 THUMB_*_CLASS 常量。 */}
                 <span className={`${THUMB_TITLE_CLASS} ${selected ? 'text-foreground' : 'text-[#868686]'}`}>
-                  {displayProposalTitle(item.title)}
+                  {displayProposalHeading(item)}
                 </span>
                 <span className={`${THUMB_NAME_CLASS} ${selected ? 'text-[#585858]' : 'text-[#868686]'}`}>
                   {displayProposalSkillName(item)}

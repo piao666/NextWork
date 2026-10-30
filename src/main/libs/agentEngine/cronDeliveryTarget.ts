@@ -149,13 +149,21 @@ export function extractCronRunSessionKey(payload: unknown): string | null {
 }
 
 /**
- * Payload kinds the gateway owns outright: the heartbeat monitor and the skill
- * collection review (openclaw/src/cron/types.ts isSystemOwnedCronPayloadKind).
- * They converge from the gateway itself, are never created by a client, and are
- * not scheduled tasks the user can see — so they must not surface a local
- * "[定时]" session or an 执行中 state.
+ * Payload kinds the gateway owns outright: the heartbeat monitor, the skill
+ * collection review, and the skill workshop history scan
+ * (openclaw/src/cron/types.ts isSystemOwnedCronPayloadKind). They converge from
+ * the gateway itself, are never created by a client, and are not scheduled tasks
+ * the user can see — so they must not surface a local "[定时]" session or an
+ * 执行中 state.
+ *
+ * 与引擎的 `SYSTEM_OWNED_DECLARATION_PREFIXES` 逐项对齐，漏一项就会为系统任务
+ * 造出一条假的本地会话（1027 就是 `skillHistoryScan` 漏在这里）。
  */
-const SYSTEM_OWNED_CRON_PAYLOAD_KINDS = new Set(['heartbeat', 'skillCollectionReview']);
+const SYSTEM_OWNED_CRON_PAYLOAD_KINDS = new Set([
+  'heartbeat',
+  'skillCollectionReview',
+  'skillHistoryScan',
+]);
 
 /** Whether a cron event belongs to one of the gateway's own system jobs. */
 export function isSystemOwnedCronJob(payload: unknown): boolean {

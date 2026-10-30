@@ -16,13 +16,8 @@ const { packMultipleSources } = require('./pack-openclaw-tar.cjs');
 const { DIST_DIFFS_EXTENSION_DIR, DIST_EXTENSIONS_DIR, summarizeGatewayAsarEntries } = require('./openclaw-runtime-packaging.cjs');
 const { collectHostPeerLeftovers, measureDirectorySize } = require('./openclaw-plugin-host-peer-leftovers.cjs');
 
-// resedit only serves the manual Windows signing flow (NEXTWORK_MANUAL_WIN_SIGN=1).
-// Requiring it at file scope made every platform — including macOS and Linux, which
-// never call this — fail during electron-builder's config load with
-// "Cannot find module 'resedit'" whenever the package was absent from node_modules.
-// Load it lazily so only the Win32 manual-sign path depends on it.
-function editWindowsExecutableResources(exePath, options) {
-  return require('./edit-win-executable-resources.cjs').editWindowsExecutableResources(exePath, options);
+function prepareWindowsExecutableResources(context) {
+  return require('./configure-win-resource-editor.cjs').prepareWindowsExecutableResources(context);
 }
 
 function isWindowsTarget(context) {
@@ -1057,16 +1052,7 @@ async function afterPack(context) {
     // afterPack runs after extraResources are in place and before the NSIS
     // targets archive appOutDir, so the sizes measured here are exactly what
     // the installer will stage at install time.
-    if (process.env.NEXTWORK_MANUAL_WIN_SIGN === '1') {
-      const appInfo = context.packager.appInfo;
-      editWindowsExecutableResources(path.join(context.appOutDir, `${appInfo.productFilename}.exe`), {
-        productName: appInfo.productName,
-        version: appInfo.version,
-        companyName: appInfo.companyName || appInfo.productName,
-        copyright: appInfo.copyright,
-        iconPath: path.join(__dirname, '..', 'build', 'icons', 'win', 'icon.ico'),
-      });
-    }
+    await prepareWindowsExecutableResources(context);
     writeWindowsPayloadSizeFragment(context);
   }
 
@@ -1082,10 +1068,6 @@ async function afterPack(context) {
       console.warn(`[electron-builder-hooks] App not found at ${appPath}, skipping icon fix`);
     }
   }
-
-  // The manual Windows signing flow edits the exe above before signing.
-  // Other Windows builds continue using electron-builder's resource editor
-  // and scripts/win-sign.cjs for signing.
 }
 
 module.exports = {

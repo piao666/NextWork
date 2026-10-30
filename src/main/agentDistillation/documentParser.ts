@@ -72,13 +72,26 @@ async function convertLegacyOffice(filePath: string, extension: string): Promise
 }
 
 export async function parseDocument(filePath: string): Promise<ParsedDocument> {
-  const extension = path.extname(filePath).toLowerCase();
+  let extension = path.extname(filePath).toLowerCase();
   const stat = await fs.lstat(filePath);
   if (!stat.isFile() || stat.isSymbolicLink()) throw new DistillationError(DistillationErrorCode.Security);
   if (stat.size > DistillationLimits.FileBytes) throw new DistillationError(DistillationErrorCode.TooLarge);
   if (!stat.size) return { blocks: [] };
-  if (LEGACY_OFFICE_EXTENSIONS.has(extension)) return convertLegacyOffice(filePath, extension);
   const buffer = await fs.readFile(filePath);
+  if (LEGACY_OFFICE_EXTENSIONS.has(extension)) {
+    if (buffer.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04]))) {
+      validateZipBudget(buffer);
+      const archive = await JSZip.loadAsync(buffer);
+      const mainPart = extension === '.ppt' ? 'ppt/presentation.xml' : 'word/document.xml';
+      if (!archive.file(mainPart)) throw new DistillationError(DistillationErrorCode.ParseFailed);
+      extension = extension === '.ppt' ? '.pptx' : '.docx';
+    } else {
+      if (!buffer.subarray(0, 8).equals(Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]))) {
+        throw new DistillationError(DistillationErrorCode.ParseFailed);
+      }
+      return convertLegacyOffice(filePath, extension);
+    }
+  }
   const blocks: DocumentBlock[] = [];
   let characters = 0;
   const add = (text: string, locator: string): void => {
@@ -109,7 +122,9 @@ export async function parseDocument(filePath: string): Promise<ParsedDocument> {
       if ((range.e.r + 1) * (range.e.c + 1) > 200000) throw new DistillationError(DistillationErrorCode.TooLarge);
       const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, raw: false, defval: '', blankrows: true });
       const header = JSON.stringify(rows[0] ?? []);
-      rows.forEach((row, index) => add(`Headers: ${header}\nRow: ${JSON.stringify(row)}`, `${sheetName}!${index + 1}`));
+      rows.forEach((row, index) => {
+        if (row.some(cell => String(cell ?? '').trim())) add(`Headers: ${header}\nRow: ${JSON.stringify(row)}`, `${sheetName}!${index + 1}`);
+      });
     }
   } else if (extension === '.docx' || extension === '.pptx') {
     const archive = await JSZip.loadAsync(buffer);

@@ -198,6 +198,8 @@ export type RunEmbeddedAgentParams = {
   /** Mark proposals created by this internal review as autonomous captures. */
   skillWorkshopAutonomousCapture?: boolean;
   skillWorkshopUpdateProposals?: boolean;
+  /** 2026-10-30：本 run 只做更新、不做新建（历史扫描专用）。 */
+  skillWorkshopDenyCreate?: boolean;
   /** Preserve the foreground run as proposal provenance for an internal review run. */
   skillWorkshopOrigin?: SkillProposalOrigin;
   /** Run-scoped mutation budget shared across internal runner attempts. */

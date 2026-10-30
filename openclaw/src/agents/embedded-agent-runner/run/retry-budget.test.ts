@@ -18,7 +18,7 @@ describe("run retry budget", () => {
         resolveRunRetryKind({
           preflightRecovery: {
             route: "truncate_tool_results_only",
-            truncatedCount: 0,
+            truncatedCount: 1,
           },
           retryingFromTranscript: true,
           toolMetas: [{ toolName: "read", meta: `step=${step}`, isError: false }],
@@ -28,6 +28,18 @@ describe("run retry budget", () => {
 
     expect(budget).toEqual({ attemptsDispatched: 33, attemptsCounted: 0, maxAttempts: 32 });
     expect(isRunRetryBudgetExhausted(budget)).toBe(false);
+  });
+
+  it("charges a no-op mid-turn retry that trimmed nothing to the recovery budget", () => {
+    // The persisted branch had nothing oversized, so the retry re-renders the same
+    // oversized prompt. Letting it ride free is what produced unbounded empty loops.
+    expect(
+      resolveRunRetryKind({
+        preflightRecovery: { route: "truncate_tool_results_only", truncatedCount: 0 },
+        retryingFromTranscript: true,
+        toolMetas: [{ toolName: "read", isError: false }],
+      }),
+    ).toBe("recovery");
   });
 
   it("still stops 32 retries that make no progress", () => {

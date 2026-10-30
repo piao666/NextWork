@@ -1,61 +1,194 @@
-import { useState } from 'react';
+import './distillationStates.css';
+
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 
 import { type DistillationJob, DistillationStatus, isDistillationActive } from '../../../shared/agentDistillation/contracts';
 import { unwrapDistillation, useDistillationJobs } from '../../services/agentDistillation';
-import { distillationFileSummary } from '../../services/distillationPresentation';
+import { dismissDistillationJob, readDistillationDismissals } from '../../services/distillationDismissals';
+import { distillationProgress, hasSkippedDistillationFiles } from '../../services/distillationPresentation';
 import { i18nService } from '../../services/i18n';
+import EmployeeIcon from '../icons/EmployeeIcon';
+import { EmployeeIconName } from '../icons/employeeIconData';
+import Tooltip, { TooltipAppearance, TooltipPosition } from '../ui/Tooltip';
+import AgentAvatarIcon from './AgentAvatarIcon';
+import DistillationProgressDialog from './DistillationProgressDialog';
 
-export function DistillationJobDetails({ job, onOpen, refresh }: { job: DistillationJob; onOpen: (agentId: string) => void; refresh: () => Promise<void> }) {
-  const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
-  const act = async (cancel: boolean) => {
-    setBusy(true);
-    try {
-      await unwrapDistillation(cancel ? window.electron.agents.distillation.cancel(job.id) : window.electron.agents.distillation.retry(job.id));
-      setError('');
-      await refresh();
-    } catch (reason) { setError(reason instanceof Error ? reason.message : i18nService.t('distillation.error.model_failed')); }
-    finally { setBusy(false); }
-  };
-  const success = job.status === DistillationStatus.Succeeded;
-  return <section className="space-y-2 rounded-xl border border-gray-200 bg-white p-3 text-sm text-gray-800 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100" aria-live="polite">
-    <div className="flex justify-between gap-3"><strong>{job.name}</strong><span>{i18nService.t(`distillation.status.${job.status}`)}</span></div>
-    {job.model && <p className="break-all text-xs">{i18nService.t('distillation.model')}: {job.model}</p>}
-    <p className="break-all text-xs">{i18nService.t('distillation.promptVersion')}: {job.promptVersion}</p>
-    {job.modelCalls !== undefined && <p className="text-xs">{job.modelCalls} {i18nService.t('distillation.modelCalls')} · {i18nService.t('distillation.modelTime')}: {Math.round((job.modelDurationMs ?? 0) / 1000)}</p>}
-    {isDistillationActive(job.status) && job.activeModelRequests?.map(request => <p key={request.id} className="text-xs">{i18nService.t(request.extractionKey ? `distillation.extract.${request.extractionKey}` : `distillation.stage.${request.stage ?? job.stage}`)} · {i18nService.t('distillation.waiting')}: {Math.max(0, Math.floor((Date.now() - request.startedAt) / 1000))} · {i18nService.t('distillation.requestLimit')}: {request.timeoutMs / 1000}</p>)}
-    {isDistillationActive(job.status) && !job.activeModelRequests?.length && job.modelStartedAt && <p className="text-xs">{i18nService.t('distillation.waiting')}: {Math.max(0, Math.floor((Date.now() - job.modelStartedAt) / 1000))}</p>}
-    {isDistillationActive(job.status) && job.failedModelRequest && <p className="text-xs">{i18nService.t('distillation.draining')}</p>}
-    {isDistillationActive(job.status) && job.modelStartedAt && (job.modelAttempt ?? 1) > 1 && <p className="text-xs">{i18nService.t('distillation.repairing')} ({job.modelAttempt}/3)</p>}
-    {isDistillationActive(job.status) && <p>{i18nService.t(`distillation.stage.${job.stage}`)} {job.total > 0 ? `${job.completed}/${job.total}` : ''}</p>}
-    {job.errorCode && <p role="alert">{i18nService.t(`distillation.error.${job.errorCode}`)}</p>}
-    {job.failedModelRequest && <p className="text-xs">{i18nService.t('distillation.timeoutTask')}: {i18nService.t(job.failedModelRequest.extractionKey ? `distillation.extract.${job.failedModelRequest.extractionKey}` : `distillation.stage.${job.failedModelRequest.stage ?? job.stage}`)} · {i18nService.t('distillation.requestLimit')}: {job.failedModelRequest.timeoutMs / 1000}</p>}
-    {job.diagnostic && <details><summary>{i18nService.t('distillation.diagnostic')}</summary><pre className="whitespace-pre-wrap break-all text-xs">{job.diagnostic}</pre></details>}
-    {!!job.validationIssues?.length && <details><summary>{i18nService.t('distillation.validationHistory')}</summary><ul className="space-y-2 text-xs">
-      {job.validationIssues.map((issue, index) => <li key={`${issue.at}-${index}`}><p>{new Date(issue.at).toLocaleString()} · {i18nService.t(issue.extractionKey ? `distillation.extract.${issue.extractionKey}` : `distillation.stage.${issue.stage}`)} · {i18nService.t('distillation.attempt')} {issue.attempt}</p><pre className="whitespace-pre-wrap break-all">{issue.detail}</pre></li>)}
-    </ul></details>}
-    {success && (job.warnings.length > 0 || job.files.some(file => file.errorCode)) && <p>{i18nService.t('distillation.partial')}</p>}
-    {job.files.length > 0 && <details><summary>{i18nService.t('distillation.files')}</summary><ul className="mt-2 space-y-1">
-      {job.files.map(file => <li key={file.id}>{file.name}: {distillationFileSummary(file, job.status, key => i18nService.t(key))}</li>)}
-    </ul></details>}
-    {[...new Set(job.warnings)].map(warning => <p key={warning}>{i18nService.t(`distillation.warning.${warning}`)}</p>)}
-    {!!job.pendingCapabilities?.length && <p>{i18nService.t('distillation.pendingCapabilities')}: {job.pendingCapabilities.join('、')}</p>}
-    <div className="flex gap-4">
-      {success ? <button type="button" onClick={() => onOpen(job.agentId)}>{i18nService.t('distillation.open')}</button>
-        : isDistillationActive(job.status) ? <button type="button" disabled={busy} onClick={() => void act(true)}>{i18nService.t('cancel')}</button>
-          : <button type="button" disabled={busy} onClick={() => void act(false)}>{i18nService.t('distillation.retry')}</button>}
-    </div>
-    {error && <p role="alert">{error}</p>}
-  </section>;
+
+export function DistillationJobList({ jobs, onSelect, onRetry, onDismiss, busyId, error }: {
+  jobs: DistillationJob[]; onSelect: (job: DistillationJob) => void; onRetry: (job: DistillationJob) => void;
+  onDismiss: (job: DistillationJob) => void; busyId?: string; error?: string;
+}) {
+  return <>
+    <h2 className="distillation-jobs-heading">{i18nService.t('distillation.listTitle').replace('{count}', String(jobs.length))}</h2>
+    {jobs.map(job => {
+      const active = isDistillationActive(job.status);
+      const success = job.status === DistillationStatus.Succeeded;
+      const progress = distillationProgress(job);
+      const progressLabel = i18nService.t('distillation.progressLabel').replace('{name}', job.name)
+        .replace('{stage}', i18nService.t(`distillation.stage.${job.stage}`)).replace('{progress}', String(progress));
+      return <div className="distillation-job" key={job.id} data-attention={!active} data-partial={hasSkippedDistillationFiles(job)}>
+        <button type="button" className="distillation-job-main" onClick={() => { if (active) onSelect(job); }}
+          aria-disabled={!active} title={active ? progressLabel : job.name}>
+          <span className="distillation-job-avatar"><AgentAvatarIcon value={job.icon} className="h-7 w-7" /></span>
+          <span className="distillation-job-info">
+            <span className="distillation-job-name">{job.name}</span>
+            {active ? <span className="distillation-job-progress">
+              <span className="distillation-job-track" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress} aria-label={progressLabel}>
+                <span className="distillation-job-fill" style={{ width: `${progress}%` }} />
+              </span>
+              <span className="distillation-job-percent">{progress}%</span>
+            </span> : <span className="distillation-job-status" data-success={success}>
+              {i18nService.t(hasSkippedDistillationFiles(job) ? 'distillation.completedWithSkippedFiles'
+                : success ? 'distillation.resultNotes' : `distillation.status.${job.status}`)}
+            </span>}
+          </span>
+        </button>
+        {!active && !success && <div className="distillation-job-actions">
+          <Tooltip portal appearance={TooltipAppearance.Employee} content={i18nService.t('distillation.deleteTooltip')} position={TooltipPosition.Top} delay={150}>
+            <button type="button" aria-label={i18nService.t('distillation.removeFromList')}
+              disabled={busyId === job.id} onClick={() => onDismiss(job)}><EmployeeIcon className="distillation-job-delete" name={EmployeeIconName.DistillationDelete} /></button>
+          </Tooltip>
+          <Tooltip portal appearance={TooltipAppearance.Employee} content={i18nService.t('distillation.retryTooltip')} position={TooltipPosition.Top} delay={150}>
+            <button type="button" aria-label={i18nService.t('distillation.retry')}
+              disabled={busyId === job.id} onClick={() => onRetry(job)}><EmployeeIcon className="distillation-job-retry" name={EmployeeIconName.Retry} /></button>
+          </Tooltip>
+        </div>}
+      </div>;
+    })}
+    {error && <p role="alert" className="distillation-jobs-error">{error}</p>}
+  </>;
 }
 
-export default function AgentDistillationJobs({ onOpen, visible }: { onOpen: (id: string) => void; visible: boolean }) {
-  const { jobs, refresh } = useDistillationJobs();
-  if (!visible || !jobs.length) return null;
-  return <aside className="fixed bottom-5 right-5 z-40 max-h-[45vh] w-96 max-w-[90vw] overflow-y-auto rounded-xl shadow-xl">
-    <details className="rounded-xl bg-white p-2 dark:bg-gray-900" open={jobs.some(job => isDistillationActive(job.status) || job.status === DistillationStatus.AwaitingReview)}>
-      <summary className="cursor-pointer p-2">{i18nService.t('distillation.title')}</summary>
-      <div className="space-y-2">{jobs.slice(0, 10).map(job => <DistillationJobDetails key={job.id} job={job} onOpen={onOpen} refresh={refresh} />)}</div>
-    </details>
-  </aside>;
+export default function AgentDistillationJobs({ visible, onSucceeded, recentJob }: {
+  visible: boolean; onSucceeded?: (job: DistillationJob) => void; recentJob?: DistillationJob | null;
+}) {
+  const { jobs, refresh, error: listError } = useDistillationJobs();
+  const [selectedId, setSelectedId] = useState('');
+  const [expanded, setExpanded] = useState(false);
+  const closeTimer = useRef<ReturnType<typeof setTimeout>>();
+  const hoverRegion = useRef<HTMLDivElement>(null);
+  const openList = () => {
+    clearTimeout(closeTimer.current);
+    setExpanded(true);
+  };
+  const closeList = () => {
+    clearTimeout(closeTimer.current);
+    closeTimer.current = setTimeout(() => {
+      if (!hoverRegion.current?.querySelector(':hover') && !hoverRegion.current?.contains(document.activeElement)) {
+        setExpanded(false);
+      }
+    }, 150);
+  };
+  useEffect(() => () => clearTimeout(closeTimer.current), []);
+  const [dismissed, setDismissed] = useState(() => {
+    try { return readDistillationDismissals(); }
+    catch (reason) {
+      console.warn('[Distillation] Could not read dismissed jobs', reason);
+      return new Set<string>();
+    }
+  });
+  const [busyId, setBusyId] = useState('');
+  const [error, setError] = useState('');
+  const [position, setPosition] = useState({ left: 16, top: 110, badgeRight: 16, badgeTop: 80, maxHeight: 400 });
+  const statuses = useRef(new Map<string, DistillationStatus>());
+  const recentObserved = useRef('');
+  const allJobs = recentJob && !jobs.some(job => job.id === recentJob.id) && recentObserved.current !== recentJob.id
+    ? [recentJob, ...jobs] : jobs;
+  const shownJobs = allJobs.filter(job => !dismissed.has(job.id) && (isDistillationActive(job.status)
+    || job.status === DistillationStatus.Failed || job.status === DistillationStatus.Interrupted || hasSkippedDistillationFiles(job)));
+  const activeCount = shownJobs.filter(job => isDistillationActive(job.status)).length;
+  const hasPartialSuccess = shownJobs.some(hasSkippedDistillationFiles);
+  const selected = allJobs.find(job => job.id === selectedId);
+
+  useEffect(() => {
+    if (selected && !isDistillationActive(selected.status)) setSelectedId('');
+  }, [selected]);
+
+  useEffect(() => {
+    if (recentJob) {
+      if (!statuses.current.has(recentJob.id)) statuses.current.set(recentJob.id, DistillationStatus.Queued);
+      if (jobs.some(job => job.id === recentJob.id)) recentObserved.current = recentJob.id;
+    }
+    for (const job of jobs) {
+      const previous = statuses.current.get(job.id);
+      if (previous && previous !== DistillationStatus.Succeeded && job.status === DistillationStatus.Succeeded) {
+        onSucceeded?.(job);
+        setSelectedId(current => current === job.id ? '' : current);
+      }
+      statuses.current.set(job.id, job.status);
+    }
+  }, [jobs, recentJob, onSucceeded]);
+  useEffect(() => {
+    if (!visible || selectedId || !shownJobs.length) {
+      clearTimeout(closeTimer.current);
+      setExpanded(false);
+    }
+  }, [visible, selectedId, shownJobs.length]);
+  useLayoutEffect(() => {
+    if (!visible || !shownJobs.length) return;
+    const anchor = document.querySelector('[data-distillation-anchor]');
+    const updatePosition = () => {
+      const bounds = anchor?.getBoundingClientRect();
+      const hasAnchor = Boolean(bounds?.width && bounds?.height);
+      const top = hasAnchor ? Math.max(8, Math.min(bounds!.top, window.innerHeight - 100)) : 110;
+      setPosition({
+        left: hasAnchor ? Math.max(8, Math.min(bounds!.right + 3, window.innerWidth - 284)) : 16,
+        top, maxHeight: Math.max(80, window.innerHeight - top - 16),
+        badgeRight: hasAnchor ? Math.max(8, window.innerWidth - bounds!.right + 10) : 16,
+        badgeTop: hasAnchor ? bounds!.top + (bounds!.height - 22) / 2 : 80,
+      });
+    };
+    updatePosition();
+    const observer = new ResizeObserver(updatePosition);
+    if (anchor) observer.observe(anchor);
+    window.addEventListener('resize', updatePosition);
+    window.addEventListener('scroll', updatePosition, true);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', updatePosition);
+      window.removeEventListener('scroll', updatePosition, true);
+    };
+  }, [visible, shownJobs.length]);
+
+  const retry = async (job: DistillationJob) => {
+    if (busyId) return;
+    setBusyId(job.id);
+    setError('');
+    try {
+      await unwrapDistillation(window.electron.agents.distillation.retry(job.id));
+      await refresh();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : i18nService.t('distillation.error.model_failed'));
+    } finally { setBusyId(''); }
+  };
+  const dismiss = (job: DistillationJob) => {
+    try {
+      setDismissed(dismissDistillationJob(job.id));
+      setSelectedId(current => current === job.id ? '' : current);
+      setError('');
+    } catch (reason) {
+      console.error('[Distillation] Could not persist dismissed job', reason);
+      setError(i18nService.t('distillation.dismissFailed'));
+    }
+  };
+  if (!visible) return null;
+  return <>
+    {shownJobs.length > 0 && createPortal(<div ref={hoverRegion} style={{ display: 'contents' }}
+      onFocus={openList} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) closeList(); }}
+      onKeyDown={event => { if (event.key === 'Escape') { clearTimeout(closeTimer.current); setExpanded(false); } }}>
+      <button type="button" className="distillation-jobs-badge" aria-expanded={expanded}
+        style={{ right: position.badgeRight, top: position.badgeTop }} onMouseEnter={openList} onMouseLeave={closeList} onMouseMove={openList}>
+        {i18nService.t(activeCount > 0 ? 'distillation.activeCount' : hasPartialSuccess ? 'distillation.recordsCount' : 'distillation.failedCount')
+          .replace('{count}', String(activeCount > 0 ? activeCount : shownJobs.length))}
+      </button>
+      {expanded && <aside className="distillation-jobs" aria-label={i18nService.t('distillation.title')} onMouseEnter={openList} onMouseLeave={closeList}
+        style={{ left: position.left, top: position.top, maxHeight: position.maxHeight }}>
+        <DistillationJobList jobs={shownJobs} onSelect={job => setSelectedId(job.id)} onRetry={job => void retry(job)}
+          onDismiss={dismiss} busyId={busyId} error={error || listError} />
+      </aside>}
+    </div>, document.body)}
+    {selected && isDistillationActive(selected.status)
+      && <DistillationProgressDialog key={selected.id} job={selected} onBackground={() => setSelectedId('')} />}
+  </>;
 }

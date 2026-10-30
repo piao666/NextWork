@@ -8,6 +8,10 @@ test('prompt kit and skill badges share the requested compact geometry', () => {
     for (const token of ['inline-flex', 'items-center', 'h-[22px]', 'px-2', 'py-[3px]', 'gap-1', 'rounded-[10px]', 'leading-[16px]']) {
       expect(className.split(' ')).toContain(token);
     }
+    // 垂直对齐必须是 align-top：align-middle 要靠父字体的 x-height 定位，
+    // 换字体/换 DPI 就会下沉（2026-10-30 ARM Mac 现场）。别改回 align-middle。
+    expect(className.split(' ')).toContain('align-top');
+    expect(className.split(' ')).not.toContain('align-middle');
   }
 });
 

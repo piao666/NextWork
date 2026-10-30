@@ -54,23 +54,14 @@ interface CoworkModelErrorNoticeProps {
    * 按钮就是误导。
    */
   onRetry?: () => void;
-  /**
-   * 主按钮置灰。只在「没有可重发的上一条消息」时为真。
-   *
-   * 刻意**不**看会话是不是正在跑：错误条能显示，就说明这一轮已经落了终态，
-   * 此时那个「正在跑」只可能是没自愈的残留位（见 CoworkSessionDetail 的
-   * 状态异常重置与 openclawRuntimeAdapter 的 handleChatError）。拿它置灰等于把
-   * 唯一的出口藏掉，用户看到的就是「一直卡死」（2026-09-28 用户实证）。
-   */
-  retryDisabled?: boolean;
 }
 
 /**
  * 错误条按钮的公共档位：高度 / 圆角 / 字号 / 内边距。
  *
  * 宽度自适应（padding 0 12px），minWidth 52 只是原设计这一档的视觉下限 ——
- * 文案将来变长也不会被挤出去。底色在 hover / disabled 下都不变（设计稿要求），
- * 禁用只留一个鼠标指针提示。
+ * 文案将来变长也不会被挤出去。底色在任何状态下都不变（设计稿要求）。
+ * 2026-10-27 起这一档没有禁用态（见下面按钮上的注释）。
  */
 const ERROR_NOTICE_BUTTON_BASE_STYLE: React.CSSProperties = {
   minWidth: 52,
@@ -94,7 +85,6 @@ const CoworkModelErrorNotice: React.FC<CoworkModelErrorNoticeProps> = ({
   detailLine: rawDetailLine,
   detailText: rawDetailText,
   onRetry,
-  retryDisabled = false,
 }) => {
   // 最后一道闸：报错文案里不允许出现内部引擎名/旧品牌名（OpenClaw、LobsterAI，
   // 大小写都不算）。派生链路各自清洗过一轮，这里兜的是以后新接的错误来源 ——
@@ -203,9 +193,12 @@ const CoworkModelErrorNotice: React.FC<CoworkModelErrorNoticeProps> = ({
           <button
             type="button"
             onClick={onRetry}
-            disabled={retryDisabled}
-            // 底色在 hover / disabled 下都不变（设计稿要求恒定 #8F5858），禁用只留一个鼠标指针提示
-            className="ml-auto flex shrink-0 items-center justify-center text-white disabled:cursor-not-allowed"
+            // 底色在 hover 下不变（设计稿要求恒定 #8F5858）。2026-10-27 用户拍板
+            // 删掉整条禁用逻辑：限流（429）这类错误条上按钮曾被置灰，用户稍后
+            // 想自己重试也点不动 —— 这个入口是这一轮唯一的人工出口，任何置灰都等于
+            // 把它藏掉。按钮永远可点，载荷兜底见 CoworkSessionDetail 的
+            // retryActiveErrorOnce。
+            className="ml-auto flex shrink-0 items-center justify-center text-white"
             style={ERROR_NOTICE_PRIMARY_BUTTON_STYLE}
           >
             {/* 错误条只有一个动作：把上一条用户消息重发一次。2026-10-08 用户拍板

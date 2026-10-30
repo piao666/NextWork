@@ -19,6 +19,10 @@ export function beginRunAttempt(budget: RunRetryBudget): void {
   budget.attemptsCounted += 1;
 }
 
+// A mid-turn retry only counts as progress when the pass actually shrank the
+// transcript. `truncatedCount === 0` means the persisted branch had nothing to
+// trim, so the retry re-renders the same oversized prompt: charging it to the
+// recovery budget is what stops that empty loop instead of letting it run free.
 export function resolveRunRetryKind(params: {
   preflightRecovery: { route: string; truncatedCount?: number };
   retryingFromTranscript: boolean;
@@ -26,7 +30,7 @@ export function resolveRunRetryKind(params: {
 }): RunRetryKind {
   return params.retryingFromTranscript &&
     params.preflightRecovery.route === "truncate_tool_results_only" &&
-    params.preflightRecovery.truncatedCount === 0 &&
+    (params.preflightRecovery.truncatedCount ?? 0) > 0 &&
     params.toolMetas.some((tool) => tool.isError !== true)
     ? "progress_continuation"
     : "recovery";

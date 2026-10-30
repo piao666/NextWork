@@ -204,6 +204,7 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // 「请企业管理员充值」，IM 回执与定时任务运行历史也要跟它说同一句 —— 2026-09-26
     // 用户反馈同一个余额不足，运行历史和任务对话页并排看是两句不同的话。
     coworkErrorEnterpriseInsufficientBalance: '当前余额不足，请企业管理员充值后继续使用',
+    coworkErrorEnterpriseInsufficientCredit: '您的企业使用授信额度不足，请联系商务人员',
     // 企业套餐额度耗尽（41606~41608）。缺失这三条时 getEnterpriseQuotaErrorMessage
     // 会把 i18n key 原样透出到对话里，用户看到 coworkErrorEnterprise... 这种裸 key。
     coworkErrorEnterpriseMemberQuotaExhausted:
@@ -247,6 +248,10 @@ browserCredentialApprovalHeader: '保存的登录信息',
     coworkErrorModelNotFound: '请求的模型不存在或不可用。',
     coworkGatewaySessionSyncTimeout: 'NextWork 引擎响应缓慢，消息尚未发送。请等待 1~2 分钟后重新发送；若频繁出现，请检查系统内存与磁盘占用，并将 NextWork 加入杀毒软件白名单。',
     coworkErrorTranscriptOversized: '该任务的历史记录过大。为保护 AI 引擎，本次消息未发送；请新建任务继续，原任务记录仍会保留。',
+    // 引擎的 transcript 投影正在后台重建（SessionTranscriptProjectionUnavailableError）。
+    // 几秒内自愈，用户唯一该做的是「稍等重试」——别写成「新建对话」，那不是必需的。
+    // ⚠️ 必须与 renderer/services/i18n.ts 逐字相同。
+    coworkErrorTranscriptProjectionRebuilding: 'AI 引擎正在整理这段对话的记录，稍等几秒后重新发送即可，本轮内容不会丢失。',
     coworkErrorGatewayHeapOutOfMemory: '本地 AI 引擎内存不足并已自动重启。当前任务可能过大，请等待恢复后在新任务中继续。',
     coworkErrorSessionFileLocked: '检测到该对话仍有任务在执行，暂时无法发送新消息。任务完成后将自动恢复。',
     coworkErrorGatewayDisconnected: 'AI 引擎连接中断，请重试。',
@@ -272,9 +277,9 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // （Mac 会话 918493c7）：错误条上那颗「重试」的动作是**把上一条用户消息原样再发
     // 一次**，而拦下它的正是那条消息本身 —— 她连着点了六次，六次原样被拦，输入 token
     // 从 207k 涨到 270k。后端同日的结论也是「这种情况按之前的友好提示」。
-    // 按钮那半边已由 coworkActiveError 的 contentFiltered 摘掉（消费方在
-    // CoworkSessionDetail 的通用错误条分支），所以文案这里也不能再把人往重试上引 ——
-    // 两处是同一条要求的两半，别只改一边。
+    // 按钮那半边原本由 coworkActiveError 的 contentFiltered 摘掉（消费方在
+    // CoworkSessionDetail 的通用错误条分支）；**2026-10-27 用户推翻**，按钮照常
+    // 渲染、正常重试 —— 处置建议由这句文案自己说，界面不替用户拿掉出口。
     // ⚠️ 改这条时同步 src/renderer/services/i18n.ts 里的同名 key（两张表无同步机制）。
     coworkErrorContentFiltered: '当前内容未通过模型服务的安全审核，本轮已停止。请调整相关内容后重新发送。',
     coworkErrorMultimodalContentUnavailable: '附件内容读取失败，请确认文件可访问后重新发送。',
@@ -384,13 +389,19 @@ browserCredentialApprovalHeader: '保存的登录信息',
     coworkErrorCronSilentCompletion: '这个任务这一轮没有需要发送的内容，模型判断无需回复，已正常完成。',
     // 普通对话里那一轮「只承诺、不执行」（模型把规划当成交付，末跳零 tool call），
     // 客户端的自动续写预算已经烧完 —— 补一条**中性提示**（不是错误条）。文案沿用
-    // CronRateLimitExhausted 那套口径：说清状况（没真正往下做）+ 给出路（换模型 /
-    // 稍后再发起），**刻意不提「重试」** —— 客户端已经把 3 次重试撞完了，再让用户
-    // 自己点一次等于把那 3 次从头再撞一遍。落点与判据见
-    // CoworkErrorI18nKey.TurnRetriesExhausted。
+    // CronRateLimitExhausted 那套口径：说清状况 + 给出路（换模型 / 稍后再发起），
+    // **刻意不提「重试」** —— 客户端已经把 3 次重试撞完了，再让用户自己点一次等于
+    // 把那 3 次从头再撞一遍。落点与判据见 CoworkErrorI18nKey.TurnRetriesExhausted。
+    //
+    // ⚠️ 「没真正往下做」这句已于 2026-10-28 删掉（客户机 TWT，会话 2b336b16）：
+    // 那条链路**不保证**这一轮真没做事 —— 判据 `looksLikeDeferredExecutionPromise`
+    // 本身会误伤（那次模型 43 秒就给出了完整正确的回答，只因末句「建议今天先把…」
+    // 命中引导词就被判成承诺句）。对着一个已经答完的现场说「没真正往下做」，用户
+    // 会以为自己什么都没拿到，反而重启一次把好结果盖掉。改成「可能还不完整」——
+    // 两种现场都成立，把「这个结果够不够用」的判断权交回给看得见内容的人。
     // ⚠️ 与 renderer 侧一字不差（渲染侧判「这条说没说清原因」是整句比对，分叉就永远
     // 比不中）；也**刻意不带插值**（渲染侧 t(key) 不支持参数，会露出占位符）。
-    coworkErrorTurnRetriesExhausted: '这一轮停在了“准备开始”上，没真正往下做，自动续写几次仍未推进。可以给这次任务换个模型，或者稍后再发起一次。',
+    coworkErrorTurnRetriesExhausted: '这一轮自动续写几次仍未推进，回答可能还不完整。可以给这次任务换个模型，或者稍后再发起一次。',
     // 超时 / 突然断开：不落错误条，落一条中性提示（2026-10-22 用户拍板，理由与判据见
     // CoworkErrorI18nKey.ModelResponseTimeoutNotice）。
     // ⚠️ 文案里**不许出现「重试」二字**（用户强调过两遍）：这两类失败原先那条错误条右边挂着
@@ -873,6 +884,8 @@ browserCredentialApprovalHeader: 'Saved login',
     // page and the IM / scheduled-task surfaces say the same thing.
     coworkErrorEnterpriseInsufficientBalance:
       'Insufficient balance. Ask your enterprise administrator to recharge and try again.',
+    coworkErrorEnterpriseInsufficientCredit:
+      'Your enterprise has insufficient available credits. Please contact your sales representative.',
     // Enterprise plan quota exhaustion (41606~41608). Without these entries
     // getEnterpriseQuotaErrorMessage leaks the raw i18n key into the chat.
     coworkErrorEnterpriseMemberQuotaExhausted:
@@ -900,6 +913,7 @@ browserCredentialApprovalHeader: 'Saved login',
     coworkErrorModelNotFound: 'The requested model does not exist or is unavailable.',
     coworkGatewaySessionSyncTimeout: 'The NextWork engine is responding slowly and your message has not been sent. Please wait a minute or two and resend. If this happens frequently, check system memory and disk usage, and add NextWork to your antivirus allowlist.',
     coworkErrorTranscriptOversized: 'This task history is too large. The message was not sent to protect the AI engine. Continue in a new task; the original task will be preserved.',
+    coworkErrorTranscriptProjectionRebuilding: 'The AI engine is reorganizing this conversation\'s records. Please resend in a few seconds; nothing from this turn is lost.',
     coworkErrorGatewayHeapOutOfMemory: 'The local AI engine ran out of memory and is restarting automatically. This task may be too large; wait for recovery and continue in a new task.',
     coworkErrorSessionFileLocked: 'A task is still running in this conversation. New messages are temporarily unavailable and will be restored automatically when the task finishes.',
     coworkErrorGatewayDisconnected: 'AI engine connection lost. Please retry.',
@@ -1001,7 +1015,13 @@ browserCredentialApprovalHeader: 'Saved login',
     // (different model / start it again later). Deliberately does NOT say "retry" — the
     // client already burned three automatic attempts, so a manual retry is the one thing
     // known not to help. See CoworkErrorI18nKey.TurnRetriesExhausted.
-    coworkErrorTurnRetriesExhausted: 'This turn stopped at "about to start" without actually doing the work, and several automatic continuations did not move it forward. Try giving this task a different model, or start it again later.',
+    // "without actually doing the work" was dropped on 2026-10-28: the detector behind this
+    // notice can misfire (customer machine TWT, session 2b336b16 — the model had answered
+    // correctly in 43s and only tripped on a trailing "you should first…" sentence). Telling
+    // someone their finished answer did nothing invites them to re-run and overwrite it.
+    // "may be incomplete" holds in both cases and leaves the judgement to whoever can see
+    // the content. Keep identical to renderer/services/i18n.ts.
+    coworkErrorTurnRetriesExhausted: 'Several automatic continuations did not move this turn forward, so the answer may be incomplete. Try giving this task a different model, or start it again later.',
     // Timeout / disconnect: a neutral notice, not an error bar (2026-10-22). The copy must not
     // contain the word "retry" — the error bar's retry button re-sends the whole turn, and a
     // verbatim resend is bound to hit the same wall. Keep identical to renderer/services/i18n.ts.

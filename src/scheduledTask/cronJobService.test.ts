@@ -112,9 +112,18 @@ describe('CronJobService internal task filtering', () => {
       name: 'Skill collection review',
       payload: { kind: OpenClawSystemPayloadKind.SkillCollectionReview },
     });
+    // 1027 现场：工坊「自动查找周期」打开后，引擎按 workspace 各建一条这个任务，
+    // 客户端没过滤 ⇒ 用户看到一屏 skill-history-scan-<agentId>，点删除被引擎回
+    // `system-owned monitor jobs cannot be removed by cron clients`。
+    const historyScanJob = makeGatewayJob({
+      id: 'skill-history-scan-main',
+      name: 'skill-history-scan-main',
+      payload: { kind: OpenClawSystemPayloadKind.SkillHistoryScan },
+    });
     const service = new CronJobService({
       getGatewayClient: () => ({
-        request: async <T>() => ({ jobs: [heartbeatJob, skillReviewJob, userJob] }) as T,
+        request: async <T>() =>
+          ({ jobs: [heartbeatJob, skillReviewJob, historyScanJob, userJob] }) as T,
       }),
       ensureGatewayReady: async () => {},
     });

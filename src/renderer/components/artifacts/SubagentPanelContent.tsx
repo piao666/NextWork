@@ -7,6 +7,7 @@ import type { RootState } from '@/store';
 import type { CoworkMessage, SubagentSessionSummary } from '@/types/cowork';
 import { getSubagentDisplayInitial, getSubagentDisplayName } from '@/utils/subagentDisplay';
 
+import { selectIsPostpaidEnterpriseAccount } from '../../features/enterpriseAccount/selectors';
 import ConversationTurnsView from '../cowork/ConversationTurnsView';
 
 interface SubagentPanelContentProps {
@@ -92,6 +93,7 @@ const SubagentDetailContent: React.FC<{
   agents: RootState['agent']['agents'];
   onBack: () => void;
 }> = ({ subagent, agents, onBack }) => {
+  const isPostpaid = useSelector(selectIsPostpaidEnterpriseAccount);
   const [messages, setMessages] = useState<CoworkMessage[]>([]);
   const [loading, setLoading] = useState(true);
   const [status, setStatus] = useState<SubagentSessionSummary['status']>(subagent.status);
@@ -212,6 +214,7 @@ const SubagentDetailContent: React.FC<{
           </div>
         ) : (
           <ConversationTurnsView
+            isPostpaid={isPostpaid}
             messages={effectiveMessages}
             isStreaming={status === 'running'}
             readOnly

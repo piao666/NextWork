@@ -1,6 +1,6 @@
 import Database from 'better-sqlite3';
 import { createHash, randomUUID } from 'crypto';
-import { app, BrowserWindow } from 'electron';
+import { app, BrowserWindow, net } from 'electron';
 import { EventEmitter } from 'events';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -8,6 +8,7 @@ import * as path from 'path';
 import {
   classifyErrorKey,
   CoworkErrorI18nKey,
+  isDeterministicLinkFailureCode,
   isGenericLlmRequestFailedText,
   looksLikeLocalizedErrorCopy,
 } from '../../../common/coworkErrorClassify';
@@ -208,8 +209,10 @@ import { coworkTrace, finishCoworkTurn, markCoworkTurnStart } from './coworkTrac
 import {
   buildTurnRecoveryPrompt,
   classifyTurnRetryFailure,
+  isOfflineNetworkFailure,
   isTurnRecoveryEnabled,
   looksLikeDeferredExecutionPromise,
+  looksLikeUnbackedFileWriteClaim,
   resolveTurnRecoveryMaxSteps,
   resolveTurnRetryPlan,
 } from './coworkTurnRecovery';
@@ -1489,6 +1492,45 @@ const PLAN_MODE_BLOCKED_TOOL_NAMES = new Set([
   'write',
   'write_file',
 ]);
+/**
+ * 「具备写盘/执行能力」的工具名集合 —— 用来核对「模型宣称文件已保存」是否属实
+ *（见 `hasTurnDiskWriteCapableToolCall`）。
+ *
+ * 刻意与 `PLAN_MODE_BLOCKED_TOOL_NAMES` **分开另立**，不直接复用那个集合：那个集合的
+ * 语义是「计划模式下要拦掉的会改动世界的工具」，往后可能为新目的往里加名字（或删）；
+ * 这里的语义是「跑过它就有可能真的产生了文件」。两者今天高度重合（都是 write/编辑/
+ * shell 一类），但绑在一起改一处会静默影响另一件事。
+ *
+ * 成员在 `PLAN_MODE_BLOCKED_TOOL_NAMES`（19 个）基础上补了执行类 `exec`（引擎里真正的
+ * 命令执行工具名，见 `getPlanModeBlockedToolReason` 对 exec 的单列处理）以及搬运类
+ * `cp`/`mv`/`rm` —— 模型让 shell 干活时也可能直接写这些别名。
+ */
+const DISK_WRITE_CAPABLE_TOOL_NAMES = new Set([
+  'apply_patch',
+  'bash',
+  'cmd',
+  'copy',
+  'cp',
+  'create_file',
+  'delete_file',
+  'edit',
+  'exec',
+  'mkdir',
+  'move',
+  'move_file',
+  'mv',
+  'patch',
+  'powershell',
+  'remove',
+  'rename',
+  'replace',
+  'rm',
+  'shell',
+  'terminal',
+  'write',
+  'write_file',
+]);
+
 const PLAN_MODE_SAFE_EXEC_COMMANDS = new Set([
   'cat',
   'dir',
@@ -2927,6 +2969,30 @@ function classifyOpenClawSafeRuntimeErrorMetadata(
   if (rawErrorClassifiedKey === CoworkErrorI18nKey.ModelOverloaded) {
     return rawErrorClassifiedKey;
   }
+
+  // ⚠️ 「确定性链路码」优先于**结构化 timeout**（2026-10-28 断网短路验证现场）。
+  //
+  // 病灶：整机断网 / DNS 不可用时 proxy 报上来的原文是
+  // `HTTP 503: Token proxy upstream error: ERR_NAME_NOT_RESOLVED`，而引擎在同一份
+  // 载荷里把它标成 `errorKind/stopReason:"timeout"`（对它来说「请求没在超时窗口内
+  // 拿到响应」就是 timeout）。于是下面那段「超时优先」先命中，用户看到的文案是
+  // 「模型响应超时，请稍后重试，**或更换模型**」—— 一个**假出路**：proxy 的
+  // upstreamUrl 全来自同一个 `apiUrl` 域名（见 openclawTokenProxy 的 isNewAPI
+  // 分支），解析不出去时换任何模型解析的都是同一个域名。
+  //
+  // 判据是 `isDeterministicLinkFailureCode`（DNS 解析失败 / 网卡级断链 / 路由不可
+  // 达，见 coworkErrorClassify 那张表的注释）—— 它是**事实**，timeout 只是引擎
+  // 对「这次没拿到响应」的**描述**，事实优先。
+  //
+  // 位置刻意在 `isTimeoutFailure` **之前**、在 ModelOverloaded 那条**之后**：
+  // 招行那族「200 SSE 里裹一个 503 容量失败」是上游**明确回话**了，比链路码更具体，
+  // 让它先说话。只读 3 个原文类字段（复用 COOLDOWN_COPY_METADATA_FIELDS 那三个），
+  // 不认 `providerRuntimeFailureKind` —— 后者若真点名 dns/proxy，下面那张 failureKind
+  // 表本来就会给 NetworkError，不必在这里抢。
+  const deterministicLinkFailure = COOLDOWN_COPY_METADATA_FIELDS
+    .map(field => metadata[field])
+    .find(candidate => isDeterministicLinkFailureCode(candidate));
+  if (deterministicLinkFailure) return CoworkErrorI18nKey.NetworkError;
 
   // ⚠️ 「超时」优先于 providerRuntimeFailureKind 的**载体描述**（2026-10-22 上游 504 现场）。
   //
@@ -4783,6 +4849,49 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     }
 
     return { hasToolWork, toolResultChars };
+  }
+
+  /**
+   * 本轮是否跑过**具备写盘/执行能力**的工具 —— 只在「模型宣称文件已保存」时用来核对。
+   *
+   * 2026-10-29 客户机 23265 现场：会话 ed3e0f60 第一轮只调了 `web_search` / `web_fetch`，
+   * 却在收尾里写「文件已保存至 C:\Users\23265\Desktop\NextWork\…md」，用户不追问就永远
+   * 没有这个文件。判「有没有写过东西」不能看 `hasTurnToolWork` —— 那个只判「有没有工具
+   * 工作」，搜索也是工具工作，现场那一轮它是 true。
+   *
+   * 扫法与 `getLocalTurnToolWork` 一致（从上一条 user 消息往后扫 `session.messages`），
+   * 因为工具名**只存在 `message.metadata.toolName`**：`ActiveTurn` 上只有
+   * `toolUseMessageIdByToolCallId` 这类 id 映射，没有名字。历史回填出来的 tool_use 也走
+   * 同一条 addMessage 落库路径（metadata.toolName 由 call.toolName 写入），所以扫库能
+   * 覆盖「流式工具事件」与「回填可见工具」两条来源。
+   *
+   * ⚠️ 判据刻意**宽**（shell/exec 类都算写过）：这里多认一个工具，最坏只是把一次谎报
+   * 放过（退化成现在的行为）；少认一个，会把「模型用 bash 写文件、确实写成功了」的正常
+   * 轮次白追一轮。谎报判宽/漏判错的方向与 `looksLikeUnbackedFileWriteClaim` 相反。
+   */
+  private hasTurnDiskWriteCapableToolCall(sessionId: string): boolean {
+    const session = this.store.getSession(sessionId);
+    if (!session) return false;
+
+    let lastUserIdx = -1;
+    for (let i = session.messages.length - 1; i >= 0; i--) {
+      if (session.messages[i].type === 'user') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+
+    const startIdx = lastUserIdx >= 0 ? lastUserIdx + 1 : 0;
+    for (let i = startIdx; i < session.messages.length; i++) {
+      const message = session.messages[i];
+      if (message.type !== 'tool_use') continue;
+      const metadata = isRecord(message.metadata) ? message.metadata : {};
+      const toolName = typeof metadata.toolName === 'string'
+        ? metadata.toolName.trim().toLowerCase()
+        : '';
+      if (toolName && DISK_WRITE_CAPABLE_TOOL_NAMES.has(toolName)) return true;
+    }
+    return false;
   }
 
   private hasTurnToolWork(sessionId: string, turn: ActiveTurn): boolean {
@@ -8195,6 +8304,13 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
             ? this.options.getSkillRouterPort()
             : getOpenClawTokenProxyPort();
           if (enabledSkillIndex.length > 0 && proxyPort) {
+            // `model` 只是**第一条腿**：turnSkillRouter 内部会再按
+            // `resolveClassifyFallbackModels()`（ic-model / ic-model-bk）依次兜底，
+            // 与档位分类器共用同一对 NewAPI 映射键和同一个 env 开关。主腿被网关
+            // 拒绝（下线 / 403 / 返不出 JSON）时换腿重试，且腿之间共享本段那
+            // 2000ms 预算 —— 兜底不会让这一轮变慢（见 turnSkillRouter 的
+            // MIN_LEG_BUDGET_MS 注释）。2026-10-28 之前这里零兜底，主腿一挂
+            // 自动技能选择就全场静默失效。
             candidates = await (this.options.shortlistTurnSkills ?? shortlistTurnSkills)({
               prompt: effectivePrompt,
               index: routableSkillIndex,
@@ -10484,8 +10600,8 @@ this.logAssistantModelLabel(
     // 翻案之后，技术摘要（错误条副标题那行 `模型 | 错误描述`）也要跟着换成
     // **上游那句原文** —— 只改主文案会留下这个现场（2026-09-28 15:59 用户截图）：
     //   第一行「当前内容未通过模型服务的安全审核，请调整内容后重试。」（翻案结果；
-    //   ⚠️ 录的是**当时**那句话，文案已于 2026-10-21 改成不引导重试的版本 ——
-    //   这条错误不再给重试按钮，见 coworkActiveError 的 contentFiltered）
+    //   ⚠️ 录的是**当时**那句话，文案已于 2026-10-21 改成不引导重试的版本；
+    //   2026-10-27 起这条错误照常给重试按钮，见 coworkActiveError 的 contentFiltered）
     //   第二行「deepseek-v4-flash-0731 | LLM 请求失败: provider rejected the request
     //          schema or tool payload.」（引擎合成的模板）
     // 两句并排是**互相矛盾**的：一个说内容有问题，一个说请求格式有问题。副标题的
@@ -12800,17 +12916,24 @@ this.logAssistantModelLabel(
   }
 
   /**
-   * 「这一轮只承诺、不执行」的自动续写预算用尽 → 往会话里补一条**中性提示**。
+   * 「这一轮没推进到用户要的结果」的自动续写预算用尽 → 往会话里补一条**中性提示**。
+   *
+   * 目前有两个入口（**同一套预算、同一句文案**，只是形态不同）：
+   *   - `stalledWithoutToolCall`（2026-10-22）：只承诺、不执行 —— 末跳以「让我…／先…」
+   *     收尾、同轮零 tool call，模型把规划当成了交付；
+   *   - `unbackedFileWriteClaim`（2026-10-29）：谎称已落盘 —— 正文宣告「文件已保存至 X」，
+   *     而这一轮一个写盘工具都没跑，产物根本不存在。
    *
    * 为什么必须有这一条（2026-10-22 线上会话 f64a3efe，50 页 PPT）：这条链路与别的失败
    * 出口**根本不同** —— 引擎报 `isError=false` / `stopReason=stop`，会话里一条错误都
    * 没有，界面上是正常的「已完成」。所以预算烧完后如果什么都不写，用户看到的就是
    * 「它说要开始做，然后就没有然后了」，只能自己猜着再发一遍「继续」（现场两次都是）。
+   * 前一种形态如此，后一种更糟：用户会一直以为那份文件就在磁盘上。
    *
    * 与相邻两条的分工：
    *   - surfaceSilentCronCompletion：cron 无人值守 run 正常静默（NO_REPLY）；
    *   - writeRateLimitExhaustedNotice：cron 撞限流、重试额度用尽；
-   *   - 本条：普通对话里模型把「规划」当成交付，客户端的重试预算用尽。
+   *   - 本条：普通对话里模型把「规划 / 宣告」当成交付，客户端的重试预算用尽。
    * 三条同构（`type:'system'` + 只带 errorKey），**都刻意不动会话 status** —— 理由同
    * writeRateLimitExhaustedNotice 那段：这一轮失败/成功早由各自的出口结算过，这里只是
    * 补一句人能读懂的话。
@@ -12820,12 +12943,13 @@ this.logAssistantModelLabel(
    * 计数，只渲染成对话流里一条中性提示条 —— 这一轮在引擎那边是成功的，渲染成红色待办
    * 会误导用户去点那颗「重试」（它重跑的是整个任务）。
    *
-   * `reason` 只用来写日志：线上要能分辨「会话总步数硬闸用尽」与「手选态不许换模型」，
-   * 两者对用户是同一句话，对排查是两回事。
+   * `reason` / `form` 只用来写日志与去重：线上要能分辨「会话总步数硬闸用尽」与「手选态
+   * 不许换模型」，也要能分辨是哪一种形态触发的 —— 对用户是同一句话，对排查是两回事。
    */
   private surfaceStalledTurnRetriesExhausted(
     sessionId: string,
     reason: 'total-budget' | 'switch-not-allowed',
+    form: 'deferred-promise' | 'unbacked-write-claim' = 'deferred-promise',
   ): void {
     if (!this.store.getSession(sessionId)) return;
 
@@ -12838,9 +12962,10 @@ this.logAssistantModelLabel(
       metadata: { errorKey: CoworkErrorI18nKey.TurnRetriesExhausted },
     });
     console.warn(
-      '[OpenClawRuntime] turn auto-retry budget exhausted on a deferred-execution promise; surfacing a notice.',
+      '[OpenClawRuntime] turn auto-retry budget exhausted on an unfulfilled turn; surfacing a notice.',
       `sessionId=${sessionId}`,
       `reason=${reason}`,
+      `form=${form}`,
     );
     this.emit('message', sessionId, noticeMessage);
     this.notifySessionsChanged(sessionId);
@@ -16335,6 +16460,38 @@ this.logAssistantModelLabel(
       );
     }
 
+    // 2026-10-29（客户机 23265 现场）：模型在收尾里宣告「文件已保存至 X:\…\某文件.md」，
+    // 而这一轮**一个写盘工具都没跑**（只 web_search / web_fetch）—— 引擎照旧报
+    // isError=false，整轮当成正常收工，产物根本不存在。用户不追问就永远拿不到交付物：
+    // 现场是 16:07:53 用户问「文件放哪里了，为啥没有」，模型下一条 thinking 才自认
+    // 「I didn't actually write the file to disk」，16:09:01 补了一次 write 才真的落盘。
+    //
+    // 与上面那条承诺句分流**不同形态、同一后果**：那条是「说要做却没做」（将来时），
+    // 这条是「说做完了其实没做」（完成态谎报）。所以判据另立
+    // （coworkTurnRecovery 的 looksLikeUnbackedFileWriteClaim —— 不能复用承诺句判据，
+    // 它的完成态排除表刻意含 `已保存`），但**复用同一条重驱链路与同一套预算**：
+    // 重发的是 buildTurnRecoveryPrompt 包出来的「从中断处继续」，模型看到自己上一跳
+    // 宣告过已保存、工具记录里却没有 write，会去补那次写盘（现场自愈正是这么发生的）。
+    //
+    // 与：文本命中 ∧ 本轮**零**具备写盘能力的工具调用。两个条件缺一不可 —— 只看文本
+    // 会误伤「上一轮写的文件、这一轮复述路径」的正常收尾（那是最常见的形态）。
+    if (
+      !turn.stopRequested
+      && looksLikeUnbackedFileWriteClaim(visibleFinalTextForDecision)
+      && !this.hasTurnDiskWriteCapableToolCall(sessionId)
+    ) {
+      if (this.maybeAutoRetryTurn(sessionId, turn, { unbackedFileWriteClaim: true })) {
+        return;
+      }
+      console.warn(
+        '[OpenClawRuntime] a turn claimed a file was written but no disk-write tool ran in it; '
+        + 'completing it as-is.',
+        `sessionId=${sessionId}`,
+        `runId=${payload.runId ?? turn.runId}`,
+        `visibleTextLen=${visibleFinalTextForDecision.trim().length}`,
+      );
+    }
+
     this.deferChatFinalCompletion(sessionId, turn, payload.runId ?? turn.runId);
   }
 
@@ -17174,6 +17331,17 @@ this.logAssistantModelLabel(
        * 判据与取窄的理由见 coworkTurnRecovery 的 looksLikeDeferredExecutionPromise。
        */
       stalledWithoutToolCall?: boolean;
+      /**
+       * 谎称已落盘（2026-10-29 客户机 23265 现场）：本轮正文宣告「文件已保存至 X」，
+       * 而这一轮**没有任何具备写盘能力的工具调用** —— 产物实际上并不存在。
+       *
+       * 与 `stalledWithoutToolCall` 是同族不同形态：那条是「说要做却没做」（将来时），
+       * 这条是「说做完了其实没做」（完成态谎报）。引擎两种都报 isError=false，
+       * 所以同样只能由客户端自己判定（判据见 coworkTurnRecovery 的
+       * looksLikeUnbackedFileWriteClaim，与调用点的
+       * hasTurnDiskWriteCapableToolCall 配成与）。
+       */
+      unbackedFileWriteClaim?: boolean;
       /** chat 载荷里的结构化失败字段（failoverReason / 403 / failureKind / stopReason）
        *  —— 归类优先看它。用本文件的 OpenClawSafeRuntimeErrorMetadata：它比
        *  coworkAutoFailover 的结构子集多带 stopReason，调用点直接传归一化结果即可。 */
@@ -17322,6 +17490,48 @@ this.logAssistantModelLabel(
       return false;
     }
 
+    // ── 断网闸门（2026-10-28，诊断包 b2b0956d 断网测试现场）────────────────
+    //
+    // 现场：整机断网后，失败文本是
+    // `HTTP 503: Token proxy upstream error: ERR_NAME_NOT_RESOLVED`，
+    // 自愈链当成瞬时抖动处理 —— 同模型 1s/2s/4s 重试 3 次、换一个模型又 2 次，
+    // **6 步会话预算在 7 秒内烧光**，最后 give-up reason=total-budget。网卡回来
+    // 之前这条路根本不通，重试与换模型走的是同一条死路；而 `totalStepsUsed` 是
+    // 会话级累计、成功不清零的，用户接回网再发一条，一上来就是「预算用尽」，
+    // 一次都不再试。
+    //
+    // 位置两处都刻意：
+    //   ① 在 `resendPayload` 判空**之后** —— 上面那条出口是 cron/IM 轮「引擎
+    //      发起的轮次没有重发载荷」的唯一痕迹，不能因为断网就被这里先拦走；
+    //   ② 在算 `failure` / `plan` **之前** —— 闸门要的是「一步预算都不烧」，
+    //      进了 plan 就随时可能被扣 step。
+    //
+    // 判据**不认**引擎的 `stopReason:"timeout"`：本现场那一轮引擎给的就是
+    // errorKind/stopReason = timeout（对引擎来说「没在窗口内拿到响应」就是 timeout），
+    // 照它判会把一次 DNS 失败说成模型超时，落「模型响应超时」文案并照旧重试满 6 步。
+    // 所以这里只读原文的**确定性链路码** + 结构化的 dns/proxy，判据与理由全在
+    // isOfflineNetworkFailure 的注释里。
+    //
+    // ⚠️ 判据是「链路码自证」，**不看 `isOnline()`**（2026-10-28 第二版）：真机短路
+    // 验证证明「只挂 DNS」时 `isOnline()` 恒为 true，第一版的两步与闸门一次都没生效
+    //（日志 `reason=total-budget` 而非 `reason=offline`）。`isOnline()===false` 只是
+    // 一条**加强路径**（放宽到整张网络表），别把它改回成前置门槛。
+    if (
+      isOfflineNetworkFailure(
+        {
+          errorMessage: input.errorMessage,
+          providerRuntimeFailureKind: input.errorMetadata?.providerRuntimeFailureKind,
+        },
+        net.isOnline(),
+      )
+    ) {
+      return notRetrying(
+        'offline',
+        'this failure is a deterministic link failure (DNS / no link / unreachable route); '
+        + 'retrying or switching models would burn the session budget on a dead route',
+      );
+    }
+
     // 引擎的结构化字段比调用点手传的更全（normalize 保留 13 个字段，含 stopReason），
     // 所以 stopReason 缺省时从 metadata 里取 —— 调用点不必每处都抄一遍。
     const stopReason = input.stopReason ?? input.errorMetadata?.stopReason ?? null;
@@ -17337,6 +17547,7 @@ this.logAssistantModelLabel(
         provider: input.errorMetadata?.provider,
         httpCode: input.errorMetadata?.httpCode,
         stalledWithoutToolCall: input.stalledWithoutToolCall === true,
+        unbackedFileWriteClaim: input.unbackedFileWriteClaim === true,
       });
     const plan = resolveTurnRetryPlan({
       errorMessage: input.errorMessage,
@@ -17375,11 +17586,22 @@ this.logAssistantModelLabel(
       // 只认**真预算用尽**这两类：`not-eligible` / `account` 不该出现在这条链路上，
       // `retry-disabled` / `switch-disabled` 走的是 notRetrying 那条（根本到不了这里），
       // 而它们本来就该静默 —— COWORK_TURN_RECOVERY=0 必须能一键回退到「改了跟没改一样」。
+      //
+      // 2026-10-29 起这条提示同时覆盖**谎称已落盘**（`unbackedFileWriteClaim`）：那条链路
+      // 与承诺句同族 —— 引擎报成功、会话里没有错误条，预算烧完若什么都不留，用户会一直
+      // 以为文件在磁盘上。**刻意不新增一条专用文案**：多一条 key 就要同步三处（枚举 /
+      // 两份 i18n / 渲染侧整句比对），而这条链路的重试预算与承诺句完全共享，用户看到的
+      // 状况也确实是「这一轮没推进到你要的结果」；现有文案不含任何关于「做了什么」的
+      // 断言（2026-10-28 已把「没真正往下做」删掉），对两种现场都成立。
       if (
-        input.stalledWithoutToolCall === true
+        (input.stalledWithoutToolCall === true || input.unbackedFileWriteClaim === true)
         && (plan.reason === 'total-budget' || plan.reason === 'switch-not-allowed')
       ) {
-        this.surfaceStalledTurnRetriesExhausted(sessionId, plan.reason);
+        this.surfaceStalledTurnRetriesExhausted(
+          sessionId,
+          plan.reason,
+          input.unbackedFileWriteClaim === true ? 'unbacked-write-claim' : 'deferred-promise',
+        );
       }
       return false;
     }

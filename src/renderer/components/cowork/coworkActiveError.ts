@@ -132,20 +132,21 @@ export interface ActiveCoworkError {
   /**
    * 这一轮是被**上游内容安全审核**拦下来的（判据见 isContentFilteredMessage）。
    *
-   * 2026-10-21 用户拍板（冯岩现场，Mac 会话 918493c7 诊断包）：这类失败**只给一句
-   * 友好提示，不给重试入口** —— 错误条照常显示，但主按钮整条不渲染（消费方在
-   * CoworkSessionDetail 的通用错误条分支里）。
+   * 2026-10-21 用户曾拍板这类失败**不给重试入口**（冯岩现场，Mac 会话 918493c7
+   * 诊断包）：那颗按钮的动作恒为「把上一条用户消息原样再发一次」，而拦下它的正是
+   * 那条消息本身，用户当场连点六次、六次被拦，输入 token 从 207k 涨到 270k。
    *
-   * 为什么不能照旧给「重试」：那颗按钮的动作恒为**把上一条用户消息原样再发一次**，
-   * 而拦下它的正是那条消息本身（连同它带进来的文档 / 表格内容）。用户当场连着点了
-   * 六次，六次原样被拦，输入 token 从 207k 涨到 270k，会话预算跑完，拿到的还是同一句话。
-   * 后端同日的结论也是这句：「这种情况按之前的友好提示」，不要让用户重试。
+   * ⚠️ **2026-10-27 用户推翻**：按钮照常渲染，正常重试。理由是我们已经把处置建议
+   * 写进了提示文案（「当前内容未通过模型服务的安全审核，本轮已停止。请调整相关内容
+   * 后重新发送。」），点不点、怎么改由用户自己判断；界面不替他拿掉出口。字段本身
+   * 保留给文案/未来判据用，但**不再有任何地方据此摘按钮或置灰**。
    */
   contentFiltered: boolean;
   /**
    * 错误之前最近一条 user 消息的原文，重试就是把它原样再发一次。
-   * 错误条按钮恒为重试（见 CoworkErrorActionKind），所以它始终是重试载荷；
-   * 为空时按钮置灰 —— 没有可重发的上一条。
+   * 错误条按钮恒为重试（见 CoworkErrorActionKind），所以它始终是重试载荷。
+   * 为空时**不再置灰**（2026-10-27 用户拍板：按钮永远可点）；载荷怎么兜底见
+   * CoworkSessionDetail 的 retryActiveErrorOnce。
    */
   retryPrompt: string | null;
   /** 重发要一并带回的能力选择与附件。 */
@@ -499,7 +500,7 @@ const resolveTitleSourceMessage = (group: CoworkMessage[]): CoworkMessage => {
  * 组内**倒序**逐条试（与 hasNamedCause 的 some 同向）：组尾通常是最具体的那条，
  * 与下方 resolveTitleSourceMessage 的口径一致。
  */
-const resolveErrorTitle = (group: CoworkMessage[], scheduledTaskTurn: boolean): string => {
+const resolveErrorTitle = (group: CoworkMessage[], scheduledTaskTurn: boolean, isPostpaid = false): string => {
   if (scheduledTaskTurn) {
     for (let index = group.length - 1; index >= 0; index -= 1) {
       const ownKey = resolveScheduledTaskOwnErrorKey(group[index]);
@@ -520,6 +521,7 @@ const resolveErrorTitle = (group: CoworkMessage[], scheduledTaskTurn: boolean): 
     content: message.content,
     error: typeof message.metadata?.error === 'string' ? message.metadata.error : undefined,
     errorDetail: message.metadata?.errorDetail,
+    isPostpaid,
     localizeUnclassified: true,
   });
   if (friendly.trim()) return friendly.trim();
@@ -940,7 +942,7 @@ export interface CoworkErrorGroupDisplay {
  */
 export const resolveCoworkErrorGroupDisplay = (
   messages: readonly CoworkMessage[],
-  context?: { turnStart?: CoworkMessage | null },
+  context?: { turnStart?: CoworkMessage | null; isPostpaid?: boolean },
 ): CoworkErrorGroupDisplay | null => {
   const group = messages.filter(isCoworkErrorBearingMessage);
   if (group.length === 0) return null;
@@ -948,7 +950,7 @@ export const resolveCoworkErrorGroupDisplay = (
   const turnStart = context?.turnStart
     ?? (fallbackStartIndex >= 0 ? messages[fallbackStartIndex] : null);
   return {
-    title: resolveErrorTitle(group, isScheduledTaskTurnStart(turnStart)),
+    title: resolveErrorTitle(group, isScheduledTaskTurnStart(turnStart), context?.isPostpaid),
     detailSource: resolveTitleSourceMessage(group),
     messageIds: group.map(message => message.id),
   };
@@ -1176,7 +1178,7 @@ const resolveCronJobId = (
 
 export const resolveActiveCoworkError = (
   messages?: CoworkMessage[] | null,
-  context?: { sessionId?: string },
+  context?: { sessionId?: string; isPostpaid?: boolean },
 ): ActiveCoworkError | null => {
   if (!messages?.length) return null;
 
@@ -1236,7 +1238,7 @@ export const resolveActiveCoworkError = (
     const action = resolveErrorAction(errorGroup);
     return {
       messageId: message.id,
-      title: resolveErrorTitle(errorGroup, scheduledTaskTurn),
+      title: resolveErrorTitle(errorGroup, scheduledTaskTurn, context?.isPostpaid),
       detailLine: mergeGroupErrorDetailLine(errorGroup),
       detailText: withRepeatHint(mergeGroupErrorDetailText(errorGroup), messages, action),
       suppressedMessageIds: errorGroup.map(grouped => grouped.id),

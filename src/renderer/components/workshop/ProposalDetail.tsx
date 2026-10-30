@@ -1,16 +1,17 @@
 /**
  * 进化工坊「看板」右侧的提案详情（设计稿 2026-10-23 的宽屏右栏 / 窄屏全宽）。
  *
- * 版式跟「待处理」tab 那张大卡**同源不同壳**：徽章、等待时长、V2 圆标、起草者这些
+ * 版式跟「待处理」tab 那张大卡**同源不同壳**：徽章、等待时长、起草者头像、起草者这些
  * 与 `ProposalBoard` 是同一套设计语言（类名也共用 `proposalView.ts` 里的常量），
  * 但这边**没有卡片外壳**——设计稿里它是直接铺在内容区上的（无边框、无圆角底、无阴影），
  * 下面接一个浅灰圆角正文块，正文块底部渐隐。
  * 别「顺手」把它也套进 `rounded-3xl border-2 border-surface` 那层里。
  *
  * 两条与设计稿不一致、**刻意**的地方：
- * - 设计稿元信息行里有一项「V1.0」（技能当前版本），**没渲染**：引擎侧没有这个字段。
- *   `SkillProposalTarget` 只有 skillName / skillKey / skillDir / skillFile / source /
- *   currentContentHash，manifest 与 record 都没有版本号。与其编一个，不如不显示。
+ * - ~~设计稿元信息行里有一项「V1.0」（技能当前版本），没渲染~~ —— **2026-10-28 已补上**，
+ *   用户点名「这块前面要加个一个版本号」。⚠️ 补的是 **`record.proposedVersion`（提案版本）**，
+ *   不是「技能当前安装的版本」：后者引擎侧至今没有字段（`SkillProposalTarget` 只有
+ *   skillName / skillKey / skillDir / skillFile / source / currentContentHash）。
  * - 底部按钮只有「不采纳 / 修改 / 采纳」三个。旧版这里还有一个「评测」按钮
  *   （`skills.proposals.evaluate`），**设计稿没有它的入口**，已按稿移除。
  */
@@ -25,7 +26,7 @@ import {
   PROPOSAL_ACTION_BUTTON_CLASS,
   ProposalStatusIndicator,
 } from './ProposalChrome';
-import { displayProposalDescription, displayProposalSkillName, displayProposalTitle, formatEditedAt } from './proposalView';
+import { displayProposalDescription, displayProposalHeading, displayProposalSkillName, formatEditedAt } from './proposalView';
 
 interface ProposalDetailProps {
   entry: SkillProposalManifestEntry;
@@ -35,11 +36,34 @@ interface ProposalDetailProps {
   detailError: string | null;
   /** 有请求在飞时禁用动作按钮，避免乐观锁连撞 */
   busy: boolean;
+  /**
+   * 这条提案**正在被修订执行中**（2026-10-29）。
+   *
+   * 与 `busy` 的区别是时间尺度：`busy` 只覆盖一次 IPC 往返，而修订是引擎侧一个
+   * 完整的 agent run（`queueMode:"followup"` 异步跑，几十秒到几分钟）。此前没人追踪它，
+   * 于是 run 还在跑时「修改」照样可点 —— 用户连点三次，三个修订 run 排进同一个会话的
+   * 队列（`followup`），第三次自然「没生效」。
+   *
+   * 锁的范围与 `busy` 一致（采纳 / 不采纳 / 修改全锁）：引擎侧修订 run 期间持有
+   * target lease（`skill-workshop-target`），这时候 apply / reject 同样会撞，且
+   * inspect 会等满 5 秒后抛 —— 也就是用户报的「这块数据没显示」。
+   */
+  revisionRunning?: boolean;
   /** 引擎未 running：按钮组整组换「扫描中…」加载行（写操作都要引擎）。
       【2026-10-26 文案】界面说「扫描中…」不说「引擎启动中…」（用户：「用户不知道啥叫引擎」）。 */
   engineStarting?: boolean;
   onApply: (entry: SkillProposalManifestEntry) => void;
   onAdjust: (entry: SkillProposalManifestEntry) => void;
+  /**
+   * 「修改」被锁住时**点下去**的回调（2026-10-29）。
+   *
+   * 用户要求「修改要加禁用，**并且点击的时候有个消息提示**」—— 两条同时要。
+   * 原生 `disabled` 的按钮**不触发 click**，两个要求在同一个按钮上互斥
+   * ⇒ 「修改」不用 `disabled`，改用 `aria-disabled` + 灰化样式 + 这里拦一道，
+   * 视觉上是禁用的，点得动、点了就提示。
+   * ⚠️ 「采纳 / 不采纳」保持原生 `disabled`（用户没要求它们可点，弹提示会更吵）。
+   */
+  onAdjustBlocked?: () => void;
   onReject: (entry: SkillProposalManifestEntry) => void;
 }
 
@@ -49,16 +73,55 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
   detailLoading,
   detailError,
   busy,
+  revisionRunning,
   engineStarting,
   onApply,
   onAdjust,
+  onAdjustBlocked,
   onReject,
 }) => {
   const record = detail?.record ?? null;
   const isPending = entry.status === 'pending';
   // 写动作要带乐观锁哈希，哈希只从 inspect 拿。拿不到就禁用，别硬发。
-  const canAct = isPending && !busy && Boolean(detail?.revisionHash);
+  // 2026-10-29：修订 run 执行中一并算作不可写（理由见 props 里 `revisionRunning` 的注释）。
+  const canAct = isPending && !busy && !revisionRunning && Boolean(detail?.revisionHash);
   const supportFileCount = record?.supportFiles?.length ?? 0;
+  // 修订依据（2026-10-28）：`goal` / `evidence` 是 record 上的**独立字段**，
+  // 引擎的 `renderProposalMarkdown` 早期只渲染 name/description/content/version/date，
+  // **这两个字段不进 PROPOSAL.md** ⇒ `detail.content` 里一个字都看不到。
+  // 现场：用户在「修改」里写 test1，模型把 test1 追加进 `evidence`，看板详情毫无变化，
+  // 用户判「我修了内容看板没更新」。所以正文块下面单开一段把它们亮出来。
+  // ⚠️ 两个都要显示，别学 `WorkshopView` 那处 adjust 面板的 `evidence || goal` 二选一 ——
+  // 那里是「给模型的上下文」，这里是「改了什么」，少一个就少一份证据。
+  const revisionContext = (() => {
+    const goal = record?.goal?.trim();
+    const evidence = record?.evidence?.trim();
+    if (!goal && !evidence) return '';
+    return [goal ? `目标：${goal}` : '', evidence ? `依据：${evidence}` : '']
+      .filter(Boolean)
+      .join('\n\n');
+  })();
+  // 引擎侧从 2026-10-28 起也把这两个字段渲染进 draft 正文末尾（`## 修订依据`），
+  // 并随 apply 原样写进 SKILL.md。**新 runtime 下 `detail.content` 自带这一段** ——
+  // 这里再补一遍就显示两遍。所以按 content 是否已含该标题决定补不补：
+  // 旧 runtime（引擎补丁还没重建）时补上，新 runtime 时让正文那一段自己说话。
+  // 用的是 `includes` 而非行首匹配：正文里若出现同名标题，宁可少补一次也别重复。
+  const contentHasRevisionContext = (detail?.content ?? '').includes('## 修订依据');
+  const showRevisionContext = Boolean(revisionContext) && !contentHasRevisionContext;
+  // 元信息行里那个版本号（2026-10-28 用户：「这块前面要加个一个版本号」，指「N 个支持文件」
+  // 之前、截图里那个 `V1.0` 的位置）。
+  // 数据源 = `record.proposedVersion`，引擎给的形如 `v1` / `v2` / `v3`（见
+  // openclaw/src/skills/workshop/service-propose.ts:143 与 service.test.ts:623 那串断言）。
+  // ⇒ 展示层补成 `V1.0` 这种两位写法（大写的 V + 一位小数），只做格式化、不改语义。
+  // ⚠️ 这是**提案版本**（这条提案改到第几版），不是「技能当前安装的版本」——
+  // 后者引擎侧仍然没有字段（见文件头那条「刻意不一致」）。名字上别写成 skillVersion。
+  // 已经是 `1.0.0` 这类带点的值就原样保留，别硬补成 `V1.0.0.0`。
+  const proposedVersionLabel = (() => {
+    const raw = record?.proposedVersion?.trim();
+    if (!raw) return null;
+    const bare = raw.replace(/^v/i, '');
+    return `V${/^\d+$/.test(bare) ? `${bare}.0` : bare}`;
+  })();
 
   return (
     // `w-full` + `min-w-0 flex-1`（2026-10-23 用户点名这条类串：「这块右侧要能根据客户端的
@@ -74,9 +137,9 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
     //   所以分割线到正文的实际间距 = 20px；左栏内容到线的间距 = 24px（左栏自己的 `px-6`）。
     // · ⚠️ **`pt-4` 顶的是「tab 行下面」那道留白**：内容容器那个 `pt-4` 当天被删且没恢复，
     //   所以右栏顶部的 16px 现在由**这里**给（它跟左栏的 `py-4` 是同一天补的一对）。
-    // · ⚠️ **底边当天又单独收窄成 `pb-1`（4px）**（用户：「这块下 padding 4px」）——
-    //   上下不再对称：`pt-4`(16) / `pb-1`(4)。收这 12px 是让按钮行更贴窗口底
-    //   （正文块 `flex-1` 会把省下的高度自己吃掉，所以正文块只会变更高，不会留空档）。
+    // · ⚠️ **底边当天先收窄成 `pb-1`（4px），2026-10-29 又改回 `pb-6`（24px）**
+    //   （用户：「这块下 padding 改成 24px」）—— 现在**下比上还宽**：`pt-4`(16) / `pb-6`(24)。
+    //   正文块 `flex-1` 会把多出来的高度自己吃掉，所以正文块只会变矮，不会留空档。
     //
     // ⚠️ **2026-10-23 同一天又给本栏加了封顶 `max-w-[972px]`**（用户：「这块做大的宽度 972px，
     // 如果大于那么左右留白」）—— **这是把「放开 100%」补上另一半**：放开的是下限（不再被压窄），
@@ -89,7 +152,16 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
     // · `w-full` 仍在：`max-w` 只管上限，没有 `w-full` 时它在 flex 行里会被内容顶宽而不是先要满。
     // · ⚠️ **`mx-auto` 在 flex item 上是有效的**（父级是 flex 行）—— 自动外边距会吃掉剩余空间并居中，
     //   不需要给父级加 `justify-center`（那会把左栏也一起推走）。
-    <div className="mx-auto flex min-h-0 w-full min-w-0 max-w-[972px] flex-1 flex-col pt-4 pb-1 px-5">
+    //
+    // ⚠️ **2026-10-29 封顶从 `max-w-[972px]` 换成宽度百分比 `w-[95.29%]`**（用户：
+    //   「max-width 改成 width 百分比」）。理由跟待处理那张卡同一个：
+    //   2K/高 DPI 机器上 972 的硬上限让右栏只占一小条，两侧留白几百像素，跟他本机比例对不上。
+    //   95.29% = 972 / 1020（设计稿内容区），**在 1020 宽的内容区上仍是 972，跟改前完全一致**，
+    //   窗口变宽就按同一比例跟着放大。
+    //   · ⚠️ **别再加回 `max-w-[972px]`**，那是他明确要换掉的写法。
+    //   · ⚠️ 也**别把 `w-full` 留在这儿**：`w-full` 与 `w-[95.29%]` 都是 width utilities，
+    //     同时存在时要靠生成顺序决定谁赢，等于埋了个随机数。只用 `w-[95.29%]`。
+    <div className="mx-auto flex min-h-0 min-w-0 w-[95.29%] flex-1 flex-col pt-4 pb-6 px-5">
       {/* 头部一行：左 kind 胶囊、右状态（待处理给等待时长、终态给胶囊）。
           两样都在 `ProposalChrome.tsx` 里，与「待处理」那张大卡共用同一份实现。 */}
       <div className="flex shrink-0 items-center justify-between gap-3">
@@ -119,7 +191,7 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
           （22→16、semibold(600)→**medium(500)**、30→24）。**这是设计稿的更新，不是笔误** ——
           他给的就是 16px，比原来小一档。 */}
       <h3 className="mt-5 shrink-0 text-[16px] font-medium leading-6 tracking-normal text-foreground">
-        {displayProposalTitle(entry.title)}
+        {displayProposalHeading(entry)}
         <span className="mx-2">/</span>
         {displayProposalSkillName(entry)}
       </h3>
@@ -132,8 +204,11 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
         {displayProposalDescription(entry)}
       </p>
 
-      {/* 元信息行：版本圆标 + 起草者 | 编辑于… | V1.0 | N 个支持文件。
-          「圆标 + 起草者」这一组直接挂 `AuthorLine`，与「待处理」那张大卡**同一份实现**。
+      {/* 元信息行：起草者头像 + 起草者 | 编辑于… | V1.0 | N 个支持文件。
+          「头像 + 起草者」这一组直接挂 `AuthorLine`，与「待处理」那张大卡**同一份实现**。
+          ⚠️ **2026-10-28 这个位置只有一张 18×18 的 webp 头像**（用户：「原来icon的样式
+          删了，只有一个webp懂么」）—— 原先的版本圆标及其所有样式已全部删除，
+          `AuthorLine` 无参调用，行内也不再有任何版本号。
           ⚠️ **2026-10-23 用户给了上间距 12px** ⇒ `mt-4`(16px)→**`mt-3`(12px)**。
           ⚠️ **同一天又给了行内文字的完整样式**：12px / normal / **18px** / Flex + `align-items:center`
           / 字距 0 / T4 `#868686`，并点名「**这块 gap 12px**」。
@@ -148,12 +223,22 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
             原来卡在 `supportFileCount > 0`，一条支持文件都没有时整段消失（他报「这块还少内容」）。
             只保留 `record` 这个条件（inspect 还没回来时不显示，免得先闪一个 0）。 */}
       <div className="mt-3 flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 text-[12px] leading-[18px] text-[#868686]">
-        <AuthorLine version={record?.proposedVersion} />
+        <AuthorLine />
         <MetaSeparator />
         <span className="flex items-center gap-1">
           <ClockIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           {formatEditedAt(record?.updatedAt ?? entry.updatedAt)}
         </span>
+        {proposedVersionLabel && (
+          <>
+            <MetaSeparator />
+            {/* 版本号（2026-10-28 用户）：位置照截图，「编辑于…」与「N 个支持文件」之间。
+                文字样式跟随父级（12px / 18px / T4 `#868686`），不单独再写一套字阶。
+                数据源是 `record.proposedVersion` ⇒ 只在 inspect 回来之后出现，
+                没拿到 record 时整项不渲染（跟下面支持文件同一个条件，别先闪一个假版本）。 */}
+            <span className="flex items-center gap-1">{proposedVersionLabel}</span>
+          </>
+        )}
         {record && (
           <>
             <MetaSeparator />
@@ -195,7 +280,12 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
           ⇒ 滚到底透出一条**浅灰白的带子**（用户：「底下是白色的，是不是得改成完全透明啊？」）。
           实测证据：皮肤「浪漫花海」下采样 `#65545b` = `#3d2630`(panelRaised) 与 `#F3F4F6`
           按 **22%** 混合，RGB 三通道都是 22% —— 那条白就是渐隐本身。
-          ⇒ 挂点交给 CSS：**底色与渐隐永远走同一支变量**（规则在 skinPresentation.css）。 */}
+          ⇒ 挂点交给 CSS：**底色与渐隐永远走同一支变量**（规则在 skinPresentation.css）。
+          ⚠️ **2026-10-28 起这两个挂点不再起作用**：用户定案「工坊这块固定经典浅色、不跟主题/皮肤」
+          ⇒ `WorkshopView` 根节点摘掉了 `data-skin-management-page`，而 skinPresentation.css 里
+          那两条工坊规则的**前缀正是它**，于是整条链自然不命中。
+          ⇒ 挂点与那两条 CSS **都留着**（成本为零、能说明原委），别因为"没生效"就删；
+          万一哪天又要跟皮肤，重新挂上根节点那一个属性就恢复。 */}
       <div
         data-workshop-detail-code="true"
         className="relative mt-4 min-h-0 flex-1 overflow-hidden rounded-2xl bg-[#F3F4F6]"
@@ -226,6 +316,22 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
             <pre className="whitespace-pre-wrap bg-transparent !m-0 !p-0 font-sans text-[12px] leading-[22px] tracking-normal text-[#3D3D3D]">
               {detail?.content ?? ''}
             </pre>
+            {/* 修订依据段（2026-10-28）：早期 `goal` / `evidence` 只写 record、不进 PROPOSAL.md，
+                现场「改了 test1 看板没变化」就是这段没出口。引擎侧现在也会把它们渲染进
+                draft 正文末尾（`## 修订依据`）；**那段已经在正文里时这里不再补**，
+                否则同一条改动显示两遍（判据见上面 `showRevisionContext`）。
+                ⚠️ 样式跟上面 `<pre>` 同一套字阶（12/22/`#3D3D3D`），只是标题和字段名加深一档。
+                不要用 `prose` 类——工坊固定经典浅色、不吃 markdown 渲染管线。 */}
+            {showRevisionContext && (
+              <div className="mt-4 border-t border-[#E5E7EB] pt-3" data-workshop-detail-revision-context="true">
+                <p className="!m-0 text-[12px] font-medium leading-[22px] tracking-normal text-[#1F2329]">
+                  修订依据
+                </p>
+                <pre className="mt-1 whitespace-pre-wrap bg-transparent !m-0 !p-0 font-sans text-[12px] leading-[22px] tracking-normal text-[#3D3D3D]">
+                  {revisionContext}
+                </pre>
+              </div>
+            )}
           </div>
         )}
         <div
@@ -241,6 +347,18 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
           「底部对齐」不靠本行自己 —— 它排在根容器的 `pb-1` 之上，上面正文块 `flex-1`
           把剩余高度全吃掉 ⇒ 这一行自然停在底部（**别给根容器换回居中/两端对齐**）。 */}
       <div className="mt-4 flex shrink-0 items-center justify-end gap-3">
+        {/* 修订 run 执行中的说明（2026-10-29）。**这一行与「修改」按钮的点击提示是两回事**：
+            这里管「不用点也能知道为什么是灰的」，`onAdjustBlocked` 管「点了要有一句话」。
+            用户要的是后者（「点击的时候有个消息提示」），前者是既有的「扫描中…」同款惯例。 */}
+        {revisionRunning && !engineStarting && (
+          <span
+            data-workshop-revision-lock="true"
+            className="mr-auto flex items-center gap-2 text-[13px] text-[#868686]"
+          >
+            <span className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent" />
+            修改任务执行中，完成后才能继续
+          </span>
+        )}
         {engineStarting ? (
           /* 引擎未 running：按钮组整组让位给这一行（2026-10-25 用户方案）。running 后
              自动换回按钮组——按钮回来了本身就是「可以操作了」，不另弹提示。
@@ -271,9 +389,16 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => onAdjust(entry)}
-              disabled={busy}
-              className={`${PROPOSAL_ACTION_BUTTON_CLASS} border border-border bg-surface text-foreground transition-colors hover:bg-surface-raised`}
+              onClick={() => (revisionRunning ? onAdjustBlocked?.() : onAdjust(entry))}
+              // ⚠️ 「修改」**刻意不用原生 `disabled`**：用户同时要求「加禁用」和
+              // 「点击的时候有个消息提示」，而原生 disabled 的按钮不触发 click，
+              // 两条要求在同一个按钮上互斥。这里用 aria-disabled + 灰化样式 + onClick 里拦一道：
+              // 视觉上是禁用的、点得动、点了会有一句话（`onAdjustBlocked`）。
+              aria-disabled={busy || Boolean(revisionRunning)}
+              title={revisionRunning ? '修改任务执行中，完成后才能继续修改' : undefined}
+              className={`${PROPOSAL_ACTION_BUTTON_CLASS} border border-border bg-surface text-foreground transition-colors hover:bg-surface-raised${
+                busy || revisionRunning ? ' cursor-not-allowed opacity-50' : ''
+              }`}
             >
               修改
             </button>

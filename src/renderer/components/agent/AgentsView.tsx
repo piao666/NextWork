@@ -8,9 +8,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom';
 import { useSelector } from 'react-redux';
 
-import { ProfileFile, type ProfileSnapshot } from '../../../shared/agentDistillation/contracts';
+import { type DistillationJob, ProfileFile, type ProfileSnapshot } from '../../../shared/agentDistillation/contracts';
 import { agentService } from '../../services/agent';
-import { useAgentCollaborationAutosave, waitForAgentCollaborationSave } from '../../services/agentCollaboration';
+import { waitForAgentCollaborationSave } from '../../services/agentCollaboration';
 import { unwrapDistillation } from '../../services/agentDistillation';
 import { coworkService } from '../../services/cowork';
 import { findMissingInstalledSkillIds } from '../../services/employeeProtocol';
@@ -44,6 +44,7 @@ import AgentDistillCreateModal from './AgentDistillCreateModal';
 import AgentSettingsPanel from './AgentSettingsPanel';
 import AgentSkillSelector from './AgentSkillSelector';
 import DigitalTwinModelSelector from './DigitalTwinModelSelector';
+import DistillationSuccessToast from './DistillationSuccessToast';
 import { EMPLOYEE_AVATAR_PATHS } from './employeeAvatars';
 import EmployeeDeleteDialog from './EmployeeDeleteDialog';
 import { EmployeeFeedbackKind, EmployeeUpdateButtonState, getEmployeeUpdateButtonState } from './employeeFeedback';
@@ -192,7 +193,9 @@ const AgentsView: React.FC<AgentsViewProps> = ({
   const [isCreateOpen, setIsCreateOpen] = useState(false);
   const [settingsAgentId, setSettingsAgentId] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
-  const [showCreateSuccessToast, setShowCreateSuccessToast] = useState(false);
+  const [createSuccessJob, setCreateSuccessJob] = useState<DistillationJob | null>(null);
+  const [directCreatedAgentId, setDirectCreatedAgentId] = useState('');
+  const [recentDistillationJob, setRecentDistillationJob] = useState<DistillationJob | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [updatableEmployeeIds, setUpdatableEmployeeIds] = useState<Set<number>>(new Set()); // 可更新的员工ID集合
   const [batchUpdateConfirm, setBatchUpdateConfirm] = useState<{ show: boolean; count: number }>({ show: false, count: 0 }); // 批量更新确认对话�?
@@ -1281,9 +1284,11 @@ const AgentsView: React.FC<AgentsViewProps> = ({
       </div>
 
       {/* Modals */}
-      <AgentDistillationJobs onOpen={setSettingsAgentId} visible={!settingsAgentId && !isCreateOpen} />
+      <AgentDistillationJobs visible={!settingsAgentId && !isCreateOpen}
+        recentJob={recentDistillationJob} onSucceeded={setCreateSuccessJob} />
       <AgentDistillCreateModal
-        onCreated={setSettingsAgentId}
+        onCreated={(agentId, job) => { if (job) setCreateSuccessJob(job); else setDirectCreatedAgentId(agentId); }}
+        onStarted={setRecentDistillationJob}
         isOpen={isCreateOpen}
         onClose={() => setIsCreateOpen(false)}
       />
@@ -1451,13 +1456,9 @@ const AgentsView: React.FC<AgentsViewProps> = ({
       {feedback && <EmployeeFeedbackToast feedback={feedback} onDismiss={dismissFeedback} />}
 
       {/* 创建成功提示 */}
-      {showCreateSuccessToast && (
-        <Toast
-          message="创建成功"
-          type="success"
-          onClose={() => setShowCreateSuccessToast(false)}
-          position="center-right"
-        />
+      {(createSuccessJob || directCreatedAgentId) && (
+        <DistillationSuccessToast key={createSuccessJob?.id ?? directCreatedAgentId} job={createSuccessJob ?? undefined}
+          onDismiss={() => { setCreateSuccessJob(null); setDirectCreatedAgentId(''); }} />
       )}
     </div>
   );
@@ -1669,15 +1670,11 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
   const [editedSkillIds, setEditedSkillIds] = useState<string[]>(agent.skillIds || []);
   const [editedSubagentAllowAgentIds, setEditedSubagentAllowAgentIds] = useState<string[]>(agent.subagentAllowAgentIds || []);
   const savedCollaborationIds = useRef<string[]>(agent.subagentAllowAgentIds || []);
-  const collaboration = useAgentCollaborationAutosave({
-    agentId: agent.id, revision: profileSnapshot && profileSnapshot.agentId === agent.id ? profileSnapshot.revision : '',
-    selectedAgentIds: editedSubagentAllowAgentIds, disabled: saving,
-    onChange: setEditedSubagentAllowAgentIds,
-    onSaved: (profile, agentIds) => {
-      setProfileSnapshot(profile);
-      savedCollaborationIds.current = agentIds;
-    },
-  });
+  const handleToggleCollaboration = (agentId: string) => {
+    if (saving || profileSnapshot?.agentId !== agent.id) return;
+    setEditedSubagentAllowAgentIds(current => current.includes(agentId)
+      ? current.filter(id => id !== agentId) : [...current, agentId]);
+  };
   const [activeTab, setActiveTab] = useState<'basic' | 'skills' | 'settings' | 'collaboration' | 'im'>('basic');
   const [settingsSubTab, setSettingsSubTab] = useState<'role' | 'identity' | 'soul' | 'user'>('role');
   const [imConfig, setImConfig] = useState<IMGatewayConfig | null>(null);
@@ -1812,7 +1809,6 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
   };
 
   const handleSave = async () => {
-    if (collaboration.saving) return;
     if (saving || !profileSnapshot || profileSnapshot.agentId !== agent.id) return;
     const trimmedName = editedName.trim();
     const trimmedDescription = editedDescription.trim();
@@ -1849,6 +1845,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
         },
       }));
       setProfileSnapshot(saved);
+      savedCollaborationIds.current = [...editedSubagentAllowAgentIds];
 
       const bindingsChanged =
         boundPlatforms.size !== initialBoundPlatforms.size ||
@@ -1879,7 +1876,6 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
   };
 
   const handleCancel = () => {
-    if (collaboration.saving) return;
     if (saving || !profileSnapshot || profileSnapshot.agentId !== agent.id) return;
     // 重置为原始�?
     setEditedName(agent.name || '');
@@ -2472,8 +2468,8 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
           selectedAgentIds={editedSubagentAllowAgentIds}
           hint={i18nService.t('employeeDistillCollaborationHint')}
           emptyText={i18nService.t('agentSubagentsEmpty')}
-          onToggle={collaboration.toggle}
-          saving={collaboration.saving}
+          onToggle={handleToggleCollaboration}
+          saving={saving}
           disabled={saving || profileSnapshot?.agentId !== agent.id}
           className="my-employee-collaboration"
         />
@@ -2594,8 +2590,8 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
 
         {(activeTab === 'basic' || activeTab === 'settings' || activeTab === 'collaboration') && (
           <div className="employee-form-actions employee-installed-footer">
-            <button type="button" onClick={handleCancel} disabled={saving || collaboration.saving || profileSnapshot?.agentId !== agent.id}>{i18nService.t('cancel')}</button>
-            <button type="button" onClick={handleSave} disabled={saving || collaboration.saving || profileSnapshot?.agentId !== agent.id || !editedName.trim() || !editedDescription.trim()}>{i18nService.t('save')}</button>
+            <button type="button" onClick={handleCancel} disabled={saving || profileSnapshot?.agentId !== agent.id}>{i18nService.t('cancel')}</button>
+            <button type="button" onClick={handleSave} disabled={saving || profileSnapshot?.agentId !== agent.id || !editedName.trim() || !editedDescription.trim()}>{i18nService.t('save')}</button>
           </div>
         )}
       </div>
@@ -2893,7 +2889,7 @@ const MarketTab: React.FC<MarketTabProps> = ({
           if (marketSkill && marketSkill.url) {
             console.log('[MarketTab] 正在安装技�?', marketSkill.name, '(', skillId, ')');
             try {
-              const downloadResult = await skillService.downloadSkill(marketSkill.url);
+              const downloadResult = await skillService.downloadSkill(marketSkill.url, marketSkill.id);
 
               if (downloadResult.success) {
                 console.log('[MarketTab] 技能安装成�?', skillId);

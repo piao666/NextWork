@@ -35,6 +35,7 @@ import type { ScheduledTask } from '../scheduledTask/types';
 import {
   AgentId,
 } from '../shared/agent/constants';
+import { ApiIpcChannel } from '../shared/api/constants';
 import { AppIpcChannel } from '../shared/app/constants';
 import { AppSettingsAutoLaunchErrorCode, AppSettingsIpc } from '../shared/appSettings/constants';
 import { type AppUpdateActiveWorkloads, AppUpdateIpc } from '../shared/appUpdate/constants';
@@ -43,6 +44,7 @@ import {
   AuthIpcChannel,
   type AuthLifecycleEvent,
   AuthLifecycleEventType,
+  type AuthLogoutOptions,
   AuthRefreshOutcome,
   AuthRefreshReason,
   type AuthSessionChangedEvent,
@@ -214,6 +216,7 @@ import { getComputerUseLogDir, getRecentComputerUseLogEntries } from './computer
 import { type CoworkForkContextMessage, type CoworkMessage, type CoworkSession, CoworkStore } from './coworkStore';
 import { setLanguage, t } from './i18n';
 import { IMGatewayConfig, IMGatewayManager } from './im';
+import { bindCreatedAgent } from './im/agentCreationBindings';
 import {
   approvePairingCode,
   IMPairingError,
@@ -555,7 +558,7 @@ import {
 import { migrateMainAgentWorkspace } from './libs/openclawWorkspaceMigration';
 import { resolveLegacyOpenClawWorkspacePath } from './libs/openclawWorkspacePathMigration';
 import { ensurePythonRuntimeReady } from './libs/pythonRuntime';
-import { sanitizeUrlForLog, serializeForLog } from './libs/sanitizeForLog';
+import { sanitizeUrlForLog, serializeApiPayloadForLog, serializeForLog } from './libs/sanitizeForLog';
 import { hasCompleteServerModelDefaults, ServerModelSyncRecovery } from './libs/serverModelSyncRecovery';
 import { packageNodeServiceDeployment } from './libs/shareDeployment/nodeServiceDeploymentPackager';
 import {
@@ -1862,7 +1865,12 @@ const openClawGatewayStartedBeforeConfigWrite = (): boolean => {
   }
 };
 
-const openClawGatewayLastGoodConfigHasServerModels = (modelIds: string[]): boolean => {
+/**
+ * 某份 openclaw 配置里是否已含全部指定的 server 模型。
+ *
+ * `openclaw.json` 与 `openclaw.json.last-good` 是同一套 schema，所以解析只此一份。
+ */
+const openClawConfigFileHasServerModels = (configPath: string, modelIds: string[]): boolean => {
   const normalizedModelRefs = modelIds
     .map(modelId => modelId.trim())
     .filter(Boolean)
@@ -1870,20 +1878,7 @@ const openClawGatewayLastGoodConfigHasServerModels = (modelIds: string[]): boole
   if (normalizedModelRefs.length === 0) return true;
 
   try {
-    const manager = getOpenClawEngineManager();
-    const spawnedAt = manager.getGatewaySpawnedAt();
-    if (!spawnedAt) return false;
-
-    const lastGoodPath = path.join(path.dirname(manager.getConfigPath()), 'openclaw.json.last-good');
-    const lastGoodStat = fs.statSync(lastGoodPath);
-    if (lastGoodStat.mtimeMs < spawnedAt - 1_000) {
-      console.debug(
-        `[OpenClawLastGood] stale last-good (mtime=${lastGoodStat.mtimeMs} spawned=${spawnedAt} age=${Math.round((spawnedAt - lastGoodStat.mtimeMs) / 1000)}s) for ${normalizedModelRefs.join(',')}`,
-      );
-      return false;
-    }
-
-    const parsed = JSON.parse(fs.readFileSync(lastGoodPath, 'utf8')) as {
+    const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as {
       models?: {
         providers?: Record<string, { models?: Array<{ id?: string }> }>;
       };
@@ -1909,21 +1904,104 @@ const openClawGatewayLastGoodConfigHasServerModels = (modelIds: string[]): boole
     const missingRefs = normalizedModelRefs.filter(modelRef => !loadedModelRefs.has(modelRef));
     if (missingRefs.length > 0) {
       console.debug(
-        `[OpenClawLastGood] last-good loaded ${loadedModelRefs.size} refs but missing ${missingRefs.join(',')} (providerIds in last-good: ${(parsed.models?.providers?.[OpenClawProviderId.LobsteraiServer]?.models ?? []).length})`,
+        `[OpenClawLastGood] ${path.basename(configPath)} loaded ${loadedModelRefs.size} refs but missing ${missingRefs.join(',')} (providerIds in it: ${(parsed.models?.providers?.[OpenClawProviderId.LobsteraiServer]?.models ?? []).length})`,
       );
     }
     return missingRefs.length === 0;
+  } catch (error) {
+    console.debug(`[Auth:getModels] failed to verify ${path.basename(configPath)}:`, error);
+    return false;
+  }
+};
+
+const openClawGatewayLastGoodConfigHasServerModels = (modelIds: string[]): boolean => {
+  const normalizedModelRefs = modelIds
+    .map(modelId => modelId.trim())
+    .filter(Boolean)
+    .map(modelId => `${OpenClawProviderId.LobsteraiServer}/${modelId}`);
+  if (normalizedModelRefs.length === 0) return true;
+
+  try {
+    const manager = getOpenClawEngineManager();
+    const spawnedAt = manager.getGatewaySpawnedAt();
+    if (!spawnedAt) return false;
+
+    const lastGoodPath = path.join(path.dirname(manager.getConfigPath()), 'openclaw.json.last-good');
+    const lastGoodStat = fs.statSync(lastGoodPath);
+    if (lastGoodStat.mtimeMs < spawnedAt - 1_000) {
+      console.debug(
+        `[OpenClawLastGood] stale last-good (mtime=${lastGoodStat.mtimeMs} spawned=${spawnedAt} age=${Math.round((spawnedAt - lastGoodStat.mtimeMs) / 1000)}s) for ${normalizedModelRefs.join(',')}`,
+      );
+      return false;
+    }
+    return openClawConfigFileHasServerModels(lastGoodPath, modelIds);
   } catch (error) {
     console.debug('[Auth:getModels] failed to verify the gateway last-good config:', error);
     return false;
   }
 };
 
-const waitForGatewayLastGoodServerModels = async (
+/**
+ * 网关是不是"从当前磁盘上的这份 openclaw.json 启动"的（或正按它在启动）。
+ *
+ * 判据与 syncOpenClawConfig 里的 `bootedFromCurrentConfig` 同源：配置落盘不晚于
+ * 网关 spawn（+100ms 容差）。成立即说明网关读到的就是这份内容。
+ *
+ * phase 收 `running`/`starting` 两态：starting 意味着进程已 spawn、正在加载这份
+ * 配置，ready 之后模型必然在里面。`ready`（已安装未启动）与 `error` 不算。
+ */
+const openClawGatewayBootedFromCurrentConfig = (): boolean => {
+  try {
+    const manager = getOpenClawEngineManager();
+    const phase = manager.getStatus().phase;
+    if (phase !== 'running' && phase !== 'starting') return false;
+    const spawnedAt = manager.getGatewaySpawnedAt();
+    if (!spawnedAt) return false;
+    const configStat = fs.statSync(manager.getConfigPath());
+    return configStat.mtimeMs <= spawnedAt + 100;
+  } catch (error) {
+    console.debug('[OpenClawLastGood] failed to compare gateway spawn and config mtime:', error);
+    return false;
+  }
+};
+
+/**
+ * 本轮 run 能否认为"网关已加载这些 server 模型"。两条独立证据：
+ *
+ *  1. last-good 快照新鲜且含该模型 —— 正常路径；
+ *  2. 网关已 running、且是从当前这份 openclaw.json 启动的，而这份配置里就含该模型。
+ *
+ * 第 2 条是 2026-10-29 客户机冷启动误报的修复。last-good 是网关启动成功后
+ * `promoteConfigSnapshotToLastKnownGood` 写出的快照，但它排在 `[gateway] ready`
+ * 之后，还要跟 ready 之后的工作抢主线程。那台机器 ready 用 43.9s，之后 34 个 agent
+ * 的 `[skills] Applying skill filter` 串行解析又占了 17s，last-good 直到 spawn 后
+ * 115s 才落盘 —— 而 run gate 只等 25s，于是把"模型明明可用"误报成"平台模型信息
+ * 暂不可用"（12:09:43 实录一条，且 recovery 被 bootedFromCurrentConfig 短路由。
+ * 快照没写出来 ≠ 模型没加载：网关既然 running 且读的就是这份配置，模型就是可用的。
+ */
+const isGatewayServingServerModels = (modelIds: string[]): boolean => {
+  if (openClawGatewayLastGoodConfigHasServerModels(modelIds)) return true;
+  if (!openClawGatewayBootedFromCurrentConfig()) return false;
+  try {
+    return openClawConfigFileHasServerModels(getOpenClawEngineManager().getConfigPath(), modelIds);
+  } catch (error) {
+    console.debug('[OpenClawLastGood] failed to verify the running gateway config:', error);
+    return false;
+  }
+};
+
+/**
+ * 轮询等网关进入"确实能服务这些 server 模型"的状态。
+ *
+ * 两条证据任一成立即返回（见 isGatewayServingServerModels）。引擎已停/出错时不再空等。
+ * 预算 25s 只覆盖"等 last-good 落盘"这一条；`[gateway] ready` 之后是否还有别的证据
+ * 可用，取决于网关是不是从当前这份配置起来的。
+ */
+const waitForGatewayServingServerModels = async (
   modelIds: string[],
   timeoutMs = 25_000,
 ): Promise<boolean> => {
-  if (openClawGatewayLastGoodConfigHasServerModels(modelIds)) return true;
+  if (isGatewayServingServerModels(modelIds)) return true;
   // F4 同款竞态的 run-gate 补齐：网关冷启动 ~13s 内 last-good 尚未落盘，
   // 立即判 false 会把"引擎还在启动"误报成"平台模型信息暂不可用"。
   // 引擎在 starting/running 时轮询等它写完；引擎已停/出错时不再空等。
@@ -1931,7 +2009,7 @@ const waitForGatewayLastGoodServerModels = async (
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     await sleep(GATEWAY_LAST_GOOD_VERIFY_INTERVAL_MS);
-    if (openClawGatewayLastGoodConfigHasServerModels(modelIds)) return true;
+    if (isGatewayServingServerModels(modelIds)) return true;
     const phase = manager.getStatus().phase;
     if (phase !== 'running' && phase !== 'starting' && phase !== 'ready') return false;
   }
@@ -2148,14 +2226,41 @@ const normalizeCaptureRect = (rect?: Partial<CaptureRect> | null): CaptureRect |
 // 各写一份路径迟早会漂。
 const resolveDefaultProjectDirectory = (): string => path.join(os.homedir(), 'NextWork', 'project');
 
-const isUsableWorkingDirectory = (dir: string): boolean => {
+/**
+ * 检查（必要时**创建**）工作目录，并把「这次真的新建了哪几级」一并返回。
+ *
+ * 2026-10-29 客户机 23265 现场留下的坑：产物卡片宣传的路径是
+ * `C:\Users\23265\Desktop\NextWork\…md`，而那个 `Desktop\NextWork` 目录的 CreationTime
+ * 是 15:35:14 —— **早于会话 22 分钟**，既不可能是这个函数在那次会话建的，也没人能说清
+ * 是谁建的。排查时最需要的一句「这个目录是被谁、在什么时候、为哪个会话建出来的」，
+ * 恰恰是原先**没有任何痕迹**的：`mkdirSync(recursive: true)` 成功后一声不响，回滚到
+ * 日记里只剩一个「目录存在」的既成事实。
+ *
+ * 所以这里不再用一条 recursive mkdir 完事，而是先把**实际缺失的层级**逐级找出来，
+ * 建完之后由调用点记一行日志。取 `createdPaths` 的两个约束：
+ *   1. 只列出真正要新建的那几级（已存在的祖先不算）—— 「`C:\Users\23265` 也在里面」
+ *      这种噪音反而盖住要看的那一级；
+ *   2. 目录**已存在**时返回空数组，保证「正常路径」一行日志都不会多。
+ */
+const isUsableWorkingDirectory = (dir: string): { usable: boolean; createdPaths: string[] } => {
   try {
+    let createdPaths: string[] = [];
     if (!fs.existsSync(dir)) {
+      // 逐级向上找到第一个存在的祖先，再把缺失的层级按「从浅到深」排好。
+      const missing: string[] = [];
+      let probe = path.resolve(dir);
+      while (!fs.existsSync(probe)) {
+        missing.unshift(probe);
+        const parent = path.dirname(probe);
+        if (parent === probe) break;
+        probe = parent;
+      }
       fs.mkdirSync(dir, { recursive: true });
+      createdPaths = missing;
     }
-    return fs.statSync(dir).isDirectory();
+    return { usable: fs.statSync(dir).isDirectory(), createdPaths };
   } catch {
-    return false;
+    return { usable: false, createdPaths: [] };
   }
 };
 
@@ -2183,16 +2288,35 @@ const resolveTaskWorkingDirectory = (workspaceRoot: string): string => {
       `Cannot use a drive root as the working directory (${resolvedWorkspaceRoot}). Please select a subfolder instead, for example: ${resolvedWorkspaceRoot}Projects`,
     );
   }
-  if (isUsableWorkingDirectory(resolvedWorkspaceRoot)) {
+  const selected = isUsableWorkingDirectory(resolvedWorkspaceRoot);
+  if (selected.usable) {
+    if (selected.createdPaths.length > 0) {
+      // 原先是**一声不响**地 recursive mkdir 出来（2026-10-29 客户机 23265 现场：
+      // `C:\Users\23265\Desktop\NextWork` 的 CreationTime 比那次会话早 22 分钟，而
+      // 会话里模型却把产物路径指向它 —— 谁建的、什么时候建的，没有任何痕迹可查）。
+      // 正常路径（目录本就在）不会走到这里，所以这里放开说，不算噪音。
+      console.warn(
+        '[Cowork] created the missing working directory before starting a session:',
+        `requested=${resolvedWorkspaceRoot}`,
+        `createdLevels=${selected.createdPaths.length}`,
+        `created=${selected.createdPaths.join(' | ')}`,
+      );
+    }
     return resolvedWorkspaceRoot;
   }
 
   const fallbackDirectory = resolveDefaultProjectDirectory();
-  if (resolvedWorkspaceRoot !== fallbackDirectory && isUsableWorkingDirectory(fallbackDirectory)) {
-    console.warn(
-      `[Cowork] working directory "${resolvedWorkspaceRoot}" is unusable; falling back to "${fallbackDirectory}".`,
-    );
-    return fallbackDirectory;
+  if (resolvedWorkspaceRoot !== fallbackDirectory) {
+    const fallback = isUsableWorkingDirectory(fallbackDirectory);
+    if (fallback.usable) {
+      console.warn(
+        `[Cowork] working directory "${resolvedWorkspaceRoot}" is unusable; falling back to "${fallbackDirectory}".`,
+        `fallbackCreatedLevels=${fallback.createdPaths.length}`,
+        // 空串会留个空尾巴，只在真建了目录时才多打一段。
+        ...(fallback.createdPaths.length > 0 ? [`fallbackCreated=${fallback.createdPaths.join(' | ')}`] : []),
+      );
+      return fallbackDirectory;
+    }
   }
   throw new Error(`Selected workspace is not usable: ${resolvedWorkspaceRoot}`);
 };
@@ -3940,20 +4064,24 @@ const _syncOpenClawConfigImpl = async (
     }
     if (
       options.expectedServerModelIds
-      && !openClawGatewayLastGoodConfigHasServerModels(options.expectedServerModelIds)
+      && !isGatewayServingServerModels(options.expectedServerModelIds)
     ) {
       // F4(重启死循环修复)：stopGateway+startGateway 一返回就立即判 last-good，
       // 必然误判——OpenClaw 网关完整启动要数秒，last-good 往往是 spawn 之后才落盘的。
       // 立即判 false → 下方成功路径(见"F2 快照锚定")不执行 → 快照不更新 → 下一轮
       // getModels 又判"模型变了" → 再硬重启，形成死循环(9s 一轮，见 2026-08-27 主日志
-      // server-models-restored)。这里轮询等到 last-good 追上 spawn 时间戳，超时才真正判失败。
+      // server-models-restored)。这里轮询等到网关真正能服务这些模型，超时才真正判失败。
+      //
+      // 判据已从"只认 last-good 落盘"放宽为 isGatewayServingServerModels（2026-10-29）：
+      // 慢机上 last-good 会被 ready 之后的技能过滤等活拖上几分钟，只看它就等于把
+      // "快照写得慢"误判成"配置没生效"。网关 running 且读的就是这份配置，同样成立。
       const verifyDeadline = Date.now() + GATEWAY_LAST_GOOD_VERIFY_TIMEOUT_MS;
-      let lastGoodOk = openClawGatewayLastGoodConfigHasServerModels(options.expectedServerModelIds);
-      while (!lastGoodOk && Date.now() < verifyDeadline) {
+      let servedOk = isGatewayServingServerModels(options.expectedServerModelIds);
+      while (!servedOk && Date.now() < verifyDeadline) {
         await sleep(GATEWAY_LAST_GOOD_VERIFY_INTERVAL_MS);
-        lastGoodOk = openClawGatewayLastGoodConfigHasServerModels(options.expectedServerModelIds);
+        servedOk = isGatewayServingServerModels(options.expectedServerModelIds);
       }
-      if (!lastGoodOk) {
+      if (!servedOk) {
         return {
           success: false,
           changed: true,
@@ -7734,17 +7862,17 @@ if (!gotTheLock) {
       gate = evaluateServerModelRunGate(resolution.modelId);
     }
     if (gate.allowed === true) {
-      let lastGoodOk = openClawGatewayLastGoodConfigHasServerModels([resolution.modelId]);
-      if (!lastGoodOk) {
+      let servedOk = isGatewayServingServerModels([resolution.modelId]);
+      if (!servedOk) {
         // 冷启动窗口（spawn→last-good ~13s）内先等待而非立刻报错；等不到才走 recovery。
-        lastGoodOk = await waitForGatewayLastGoodServerModels([resolution.modelId]);
-        if (lastGoodOk) {
+        servedOk = await waitForGatewayServingServerModels([resolution.modelId]);
+        if (servedOk) {
           console.info(
-            `[Cowork] server model "${resolution.modelId}" last-good arrived after cold-start wait.`,
+            `[Cowork] server model "${resolution.modelId}" became available after cold-start wait.`,
           );
         }
       }
-      if (!lastGoodOk) {
+      if (!servedOk) {
         console.warn(
           `[Cowork] gateway has not loaded server model "${resolution.modelId}"; forcing config apply before run.`,
         );
@@ -7753,10 +7881,26 @@ if (!gotTheLock) {
           restartGatewayIfRunning: true,
           expectedServerModelIds: [resolution.modelId],
         });
-        if (
-          !syncResult.success
-          || !openClawGatewayLastGoodConfigHasServerModels([resolution.modelId])
-        ) {
+        if (!syncResult.success) {
+          // sync 报失败不等于模型不可用：硬重启后的 last-good 校验（12s）在慢机上
+          // 同样会超时，而那时网关其实已经从这份配置跑起来了。以网关实际状态为准，
+          // 只把失败记进日志便于取证。
+          console.warn(
+            `[Cowork] config recovery for "${resolution.modelId}" reported failure (${syncResult.error ?? 'unknown'}); judging by the gateway's actual state instead.`,
+          );
+        }
+        // sync 返回成功**不等于** last-good 已落盘：`restartGatewayIfRunning:true` 在
+        // 「配置无变化 + 网关从当前配置启动」时走 `bootedFromCurrentConfig` 短路，
+        // 1ms 返回 success 但没重启（2026-10-29 客户机 12:09:43 实录）。原代码在这里
+        // 同步复查一次 last-good 就判死，于是短路的成功被读成失败。改成再给一轮等待：
+        // 新判据能凭「网关 running + 读的就是这份配置且含该模型」立刻成立；
+        // sync 真重启了的场景，也留出 phase 切 running 的余量。
+        servedOk = isGatewayServingServerModels([resolution.modelId])
+          || await waitForGatewayServingServerModels(
+            [resolution.modelId],
+            GATEWAY_LAST_GOOD_VERIFY_TIMEOUT_MS,
+          );
+        if (!servedOk) {
           console.warn(
             `[Cowork] blocked server model run for "${resolution.modelId}"; gateway allowlist is not ready after recovery.`,
           );
@@ -7765,6 +7909,14 @@ if (!gotTheLock) {
             error: t('serverModelMetadataUnavailable'),
           };
         }
+      }
+      if (!openClawGatewayLastGoodConfigHasServerModels([resolution.modelId])) {
+        // 放行了但 last-good 还没落盘 —— 这正是 2026-10-29 那台慢机的形态。
+        // 留一条正向记录，下次再有人报「平台模型信息暂不可用」时能一眼区分
+        // 「走了新判据放行」还是「根本没走到这里」。
+        console.info(
+          `[Cowork] server model "${resolution.modelId}" served by the running gateway from the current config; last-good snapshot still pending.`,
+        );
       }
       return { allowed: true };
     }
@@ -9733,6 +9885,7 @@ if (!gotTheLock) {
   });
 
   ipcMain.handle(AuthIpcChannel.Exchange, async (_event, { code }: { code: string }) => {
+    const accountGeneration = authAccountGeneration;
     try {
       const serverBaseUrl = getAppBackendBaseUrl();
       const exchangeUrl = `${serverBaseUrl}/api/auth/exchange`;
@@ -9757,6 +9910,9 @@ if (!gotTheLock) {
       };
       if (body.code !== 0 || !body.data) {
         return { success: false, error: body.message || 'Exchange failed' };
+      }
+      if (accountGeneration !== authAccountGeneration) {
+        return { success: false, error: 'Login session changed during exchange' };
       }
       saveAuthTokens(body.data.accessToken, body.data.refreshToken);
       saveAuthUser(body.data.user);
@@ -9784,6 +9940,7 @@ if (!gotTheLock) {
   });
 
   ipcMain.handle(AuthIpcChannel.GetUser, async () => {
+    const accountGeneration = authAccountGeneration;
     try {
       const tokens = getAuthTokens();
       if (!tokens) {
@@ -9825,6 +9982,9 @@ if (!gotTheLock) {
           cachedUser: getAuthUser(),
         };
       }
+      if (accountGeneration !== authAccountGeneration) {
+        return { success: false, status: AuthSessionStatus.Unauthenticated, hasCredentials: false };
+      }
       saveAuthUser(profileBody.data);
       // Fetch quota separately
       const quotaResp = await fetchWithAuth(`${serverBaseUrl}/api/user/quota`);
@@ -9834,6 +9994,9 @@ if (!gotTheLock) {
           code: number;
           data: Record<string, unknown>;
         };
+        if (accountGeneration !== authAccountGeneration) {
+          return { success: false, status: AuthSessionStatus.Unauthenticated, hasCredentials: false };
+        }
         if (quotaBody.code === 0 && quotaBody.data) {
           const previousQuotaGateState = getAuthQuotaGateState();
           quota = normalizeQuota(quotaBody.data);
@@ -9864,6 +10027,7 @@ if (!gotTheLock) {
   });
 
   ipcMain.handle(AuthIpcChannel.GetQuota, async () => {
+    const accountGeneration = authAccountGeneration;
     try {
       const tokens = getAuthTokens();
       if (!tokens) return { success: false };
@@ -9873,6 +10037,7 @@ if (!gotTheLock) {
       if (resp.status === 404) noteBusinessApiMeltdown('user/quota');
       if (!resp.ok) return { success: false };
       const body = (await resp.json()) as { code: number; data: Record<string, unknown> };
+      if (accountGeneration !== authAccountGeneration) return { success: false };
       if (body.code !== 0 || !body.data) return { success: false };
       const previousQuotaGateState = getAuthQuotaGateState();
       const quota = normalizeQuota(body.data);
@@ -9934,10 +10099,10 @@ if (!gotTheLock) {
   // 原 GetActiveClientBanner / GetActiveClientBanners / GetClientBannerSnapshot
   // 三个 handler 连同 shared 常量、preload 暴露与渲染层组件一并移除，
   // 服务端 /api/client-banners/* 不再有客户端调用方。
-  ipcMain.handle(AuthIpcChannel.Logout, async () => {
+  ipcMain.handle(AuthIpcChannel.Logout, async (_event, options?: AuthLogoutOptions) => {
     try {
       const tokens = getAuthTokens();
-      if (tokens) {
+      if (tokens && options?.localOnly !== true) {
         // 同 refresh：token 是 zs-admin 签发的，登出也必须回 zs-admin 作废它。
         // 走 getServerApiBaseUrl() 会打到模型网关/门户域名，服务端那次登出实际没生效。
         const logoutUrl = `${getNextclawAdminBaseUrl()}/admin-api/system/auth/logout`;
@@ -17644,7 +17809,7 @@ if (sessionAgentId !== 'main') {
 
   // API 代理处理程序 - 解决 CORS 问题
   ipcMain.handle(
-    'api:fetch',
+    ApiIpcChannel.Fetch,
     async (
       _event,
       options: {
@@ -17658,7 +17823,7 @@ if (sessionAgentId !== 'main') {
     ) => {
       const sanitizedUrl = sanitizeUrlForLog(options.url);
       console.log(
-        `[api:fetch] ${options.method} ${sanitizedUrl}, headers: ${serializeForLog(options.headers)}, body: ${options.body}`,
+        `[api:fetch] ${options.method} ${sanitizedUrl}, headers: ${serializeForLog(options.headers)}, body: ${serializeApiPayloadForLog(options.url, options.body)}`,
       );
 
       const doFetch = async (headers: Record<string, string>) => {
@@ -17719,9 +17884,12 @@ if (sessionAgentId !== 'main') {
 
         const response = await fetchSession.fetch(options.url, {
           method: options.method,
-          headers,
+          headers: options.noAuth
+            ? Object.fromEntries(Object.entries(headers).filter(([name]) => !['authorization', 'proxy-authorization', 'cookie'].includes(name.toLowerCase())))
+            : headers,
           body: options.body,
           signal: timeoutSignal,
+          ...(options.noAuth ? { credentials: 'omit' as const } : {}),
         });
 
         const contentType = response.headers.get('content-type') || '';
@@ -17753,10 +17921,18 @@ if (sessionAgentId !== 'main') {
       };
 
       try {
-        let result = await doFetch(options.headers);
+        const { fetchWithSessionRecovery } = await import('./libs/authenticatedApiRecovery');
+        let result = await fetchWithSessionRecovery(options, doFetch, {
+          getTokens: getAuthTokens,
+          getSessionKey: () => `${authAccountGeneration}:${getCurrentOwnerAccountKey()}`,
+          getRendererToken: () => getStore().get<{ userInfo?: { token?: string } }>('user_config')?.userInfo?.token,
+          trustedOrigins: [getNextclawAdminBaseUrl(), getAppBackendBaseUrl()].map(url => new URL(url).origin),
+          refresh: reason => authSessionManager.refresh(reason),
+          expire: () => clearLocalAuthSession({ reason: AuthSessionChangeReason.RefreshRejected, notifyRenderer: true }),
+        });
         console.log(
           `[api:fetch] ${options.method} ${sanitizedUrl} -> ${result.status} ${result.statusText}`,
-          typeof result.data === 'object' ? JSON.stringify(result.data) : result.data,
+          serializeApiPayloadForLog(options.url, result.data),
         );
 
         // Auto-retry once for Copilot 401/403
@@ -18987,6 +19163,7 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
 
     registerDistillationHandlers({
       refreshWorkingDirectory: refreshImSessionWorkingDirectoriesForAgent,
+      bindIM: (agentId, bindings) => bindCreatedAgent(getIMGatewayManager, agentId, bindings),
       db: store.getDatabase(),
       transaction: operation => getCoworkStore().runSessionTransaction(operation),
       agents: getAgentManager(),

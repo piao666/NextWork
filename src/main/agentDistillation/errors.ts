@@ -7,6 +7,12 @@ export class DistillationError extends Error {
   }
 }
 
+export class TruncatedModelOutputError extends DistillationError {
+  constructor(public readonly finishReason: string, public readonly outputTokenLimit: number, public readonly maximumOutputTokens: number) {
+    super(DistillationErrorCode.InvalidOutput, `Model output was truncated (finish_reason=${finishReason}, outputTokenLimit=${outputTokenLimit}); partial output cannot be published`);
+  }
+}
+
 export function errorCode(error: unknown): DistillationErrorCode {
   return error instanceof DistillationError ? error.code : DistillationErrorCode.ModelFailed;
 }

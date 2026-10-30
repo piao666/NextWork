@@ -99,6 +99,9 @@ type GatewayPayload =
     }
   | {
       kind: typeof OpenClawSystemPayloadKind.SkillCollectionReview;
+    }
+  | {
+      kind: typeof OpenClawSystemPayloadKind.SkillHistoryScan;
     };
 
 interface GatewayDelivery {
@@ -359,6 +362,14 @@ export function normalizeScheduledTaskRuntimePaths(
     .replace(LINUX_APP_DATA_PATH_RE, replacement);
 }
 
+/**
+ * 引擎自有的 payload kind 集合。由 `OpenClawSystemPayloadKind` 派生，加新 kind
+ * 时只需改那个常量，这里和 `isInternalScheduledTaskJob` 自动跟着生效。
+ */
+const OPENCLAW_SYSTEM_PAYLOAD_KINDS: ReadonlySet<string> = new Set(
+  Object.values(OpenClawSystemPayloadKind),
+);
+
 export function isInternalScheduledTaskJob(job: InternalScheduledTaskCandidate): boolean {
   const description = job.description?.trim() ?? '';
   if (description.startsWith(InternalTaskMarker.MemoryCoreManagedDescriptionPrefix)) {
@@ -366,10 +377,10 @@ export function isInternalScheduledTaskJob(job: InternalScheduledTaskCandidate):
   }
 
   const payload = job.payload;
-  if (
-    payload?.kind === OpenClawSystemPayloadKind.Heartbeat ||
-    payload?.kind === OpenClawSystemPayloadKind.SkillCollectionReview
-  ) {
+  // 按枚举整体判，不再逐项字面比较：每加一种引擎自有 payload kind 都要在三处
+  // （这里、GatewayPayload 联合、cronDeliveryTarget）同步，而漏改一处就是系统任务
+  // 泄漏成用户任务（1027 skillHistoryScan 漏的就是这一处）。
+  if (payload?.kind && OPENCLAW_SYSTEM_PAYLOAD_KINDS.has(payload.kind)) {
     return true;
   }
 

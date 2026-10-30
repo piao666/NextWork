@@ -8,7 +8,7 @@ import type {
   ActivityResult,
   ActivitySlotResponse,
 } from '../../shared/activity/constants';
-import type { DistillationApi } from '../../shared/agentDistillation/contracts';
+import type { DistillationApi, InitialProfile } from '../../shared/agentDistillation/contracts';
 import type { AppUpdateActiveWorkloads, AppUpdateCheckResult, AppUpdateRuntimeState } from '../../shared/appUpdate/constants';
 import type {
   AsrTranscribeAudioRequest,
@@ -24,6 +24,7 @@ import type {
 import type {
   AuthLifecycleEvent,
   AuthLoginResult,
+  AuthLogoutOptions,
   AuthRefreshOutcome,
   AuthSessionChangedEvent,
   AuthSessionStatus,
@@ -674,7 +675,7 @@ interface IElectronAPI {
       enabled: boolean;
     }) => Promise<{ success: boolean; skills?: Skill[]; error?: string }>;
     delete: (id: string) => Promise<{ success: boolean; skills?: Skill[]; error?: string }>;
-    download: (source: string) => Promise<{
+    download: (source: string, marketplaceId?: string) => Promise<{
       success: boolean;
       skills?: Skill[];
       error?: string;
@@ -684,6 +685,7 @@ interface IElectronAPI {
     upgrade: (
       skillId: string,
       downloadUrl: string,
+      marketplaceId?: string,
     ) => Promise<{
       success: boolean;
       skills?: Skill[];
@@ -883,6 +885,9 @@ interface IElectronAPI {
     create: (request: {
       id?: string;
       name: string;
+      initialRole?: string;
+      initialProfile?: InitialProfile;
+      imBindings?: string[];
       description?: string;
       usageExample?: string;
       systemPrompt?: string;
@@ -2259,7 +2264,7 @@ interface IElectronAPI {
       quota?: any;
     }>;
     getQuota: () => Promise<{ success: boolean; quota?: any }>;
-    logout: () => Promise<{ success: boolean }>;
+    logout: (options?: AuthLogoutOptions) => Promise<{ success: boolean }>;
     refreshToken: () => Promise<{
       success: boolean;
       accessToken?: string;
@@ -2428,7 +2433,7 @@ interface IElectronAPI {
         creditsRemaining: number;
       };
     }>;
-    logout: () => Promise<{ success: boolean }>;
+    logout: (options?: AuthLogoutOptions) => Promise<{ success: boolean }>;
     refreshToken: () => Promise<{
       success: boolean;
       accessToken?: string;

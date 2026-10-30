@@ -3,9 +3,11 @@ import { AgentId } from '@shared/agent';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
+import { selectIsPostpaidEnterpriseAccount, selectShowEnterpriseComputeBalance } from '../features/enterpriseAccount/selectors';
 import { agentService } from '../services/agent';
 import { authService } from '../services/auth';
 import { coworkService } from '../services/cowork';
+import { fetchEnterprisePaymentConfig } from '../services/enterprisePayment';
 import { i18nService } from '../services/i18n';
 import { openOwnRechargePage } from '../services/recharge';
 import { RootState } from '../store';
@@ -13,7 +15,7 @@ import {
   selectCoworkSessions,
   selectCurrentSessionId,
 } from '../store/selectors/coworkSelectors';
-import { loginSuccess, logout as logoutAction } from '../store/slices/loginSlice';
+import { logout as logoutAction, updateUserInfo, type UserInfo } from '../store/slices/loginSlice';
 import type { CoworkSessionSummary } from '../types/cowork';
 import { getAgentDisplayNameById } from '../utils/agentDisplay';
 import { isEnterpriseAdminRole } from '../utils/enterpriseRole';
@@ -36,6 +38,7 @@ import SidebarToggleIcon from './icons/SidebarToggleIcon';
 // [网站功能已注释] 联系人侧边栏入口隐藏站点管理
 // import SidebarSitesIcon from './icons/SidebarSitesIcon';
 import TrashIcon from './icons/TrashIcon';
+import PostpaidUserMenu from './PostpaidUserMenu';
 
 interface SidebarProps {
   onShowSettings: () => void;
@@ -111,6 +114,8 @@ const Sidebar: React.FC<SidebarProps> = ({
     && normalizeAgentId(currentAgentId) === AgentId.Main;
   const isEnterpriseLoggedIn = useSelector((state: RootState) => state.login.isLoggedIn);
   const userInfo = useSelector((state: RootState) => state.login.userInfo);
+  const isPostpaid = useSelector(selectIsPostpaidEnterpriseAccount);
+  const showComputeBalance = useSelector(selectShowEnterpriseComputeBalance);
   const isLoggedIn = isPortalLoggedIn || isEnterpriseLoggedIn;
   const dispatch = useDispatch();
   const [isSearchOpen, setIsSearchOpen] = useState(false);
@@ -200,20 +205,26 @@ const Sidebar: React.FC<SidebarProps> = ({
     setShowUserMenu(willShow);
 
     if (willShow && userInfo?.deptId && userInfo.token && !isRefreshingBalance) {
+      const enterpriseId = Number(userInfo.deptId);
       setIsRefreshingBalance(true);
       try {
-        const balanceResult = await authService.getEnterpriseBalance(
-          parseInt(userInfo.deptId, 10),
-          userInfo.token,
-        );
-
+        const [balanceResult, paymentConfig] = await Promise.all([
+          authService.getEnterpriseBalance(parseInt(userInfo.deptId, 10), userInfo.token),
+          fetchEnterprisePaymentConfig(enterpriseId, userInfo.token),
+        ]);
+        const currentUser = authService.getUserInfo();
+        if (!currentUser
+          || currentUser.token !== userInfo.token
+          || currentUser.id !== userInfo.id
+          || currentUser.deptId !== userInfo.deptId) return;
+        const updates: Partial<UserInfo> = {};
         if (balanceResult.success && balanceResult.balance !== undefined) {
-          const nextUserInfo = {
-            ...userInfo,
-            computeBalance: balanceResult.balance,
-          };
-          dispatch(loginSuccess(nextUserInfo));
-          authService.saveUserToConfig(nextUserInfo);
+          updates.computeBalance = balanceResult.balance;
+        }
+        if (paymentConfig) updates.paymentConfig = paymentConfig;
+        if (Object.keys(updates).length > 0) {
+          dispatch(updateUserInfo(updates));
+          void authService.saveUserToConfig({ ...currentUser, ...updates });
         }
       } catch (error) {
         console.error('[Sidebar] Failed to refresh enterprise balance:', error);
@@ -239,6 +250,7 @@ const Sidebar: React.FC<SidebarProps> = ({
   // 这里原来内联了一套「签发 IdentityToken → 打开 zs 充值页」，账号菜单等处各有一份
   // 裸跳网易 portal 的版本；收口后「谁会打开外链」只剩一个可审计的点。
   const handleRecharge = useCallback(async () => {
+    if (!showComputeBalance) return;
     if (isRecharging) return;
 
     setIsRecharging(true);
@@ -249,7 +261,7 @@ const Sidebar: React.FC<SidebarProps> = ({
         setIsRecharging(false);
       }, 2000);
     }
-  }, [isRecharging]);
+  }, [isRecharging, showComputeBalance]);
 
   useEffect(() => {
     const handleSearch = () => {
@@ -585,18 +597,11 @@ const Sidebar: React.FC<SidebarProps> = ({
             className={`${activeView === 'agents' ? activeSidebarNavItemClassName : sidebarNavItemClassName} h-[30px] mt-1`}
             style={{ paddingRight: 0 }}
             aria-current={activeView === 'agents' ? 'page' : undefined}
+            data-distillation-anchor="true"
             title={i18nService.t('myAgents')}
           >
             <SidebarMenuIcon name={SidebarMenuIconName.DigitalEmployee} className={sidebarMenuIconClassName} />
             <span className="min-w-0 truncate">{i18nService.t('myAgents')}</span>
-            {i18nService.getLanguage() === 'zh' && (
-              <span
-                className="ml-auto shrink-0 text-[11px] font-normal text-[#7E7E7E]"
-                style={{ lineHeight: '14px', padding: '6px 10px 6px 0' }}
-              >
-                {i18nService.t('soloCompany')}
-              </span>
-            )}
           </button>
           {/* 【Demo】进化工坊（1030 需求 3.3 自进化），设计定稿后转正。
               位置按设计稿放在「数字分身」和「我的文件」之间。 */}
@@ -606,23 +611,17 @@ const Sidebar: React.FC<SidebarProps> = ({
               setIsSearchOpen(false);
               onShowWorkshop();
             }}
-            className={sidebarNavItemClassName}
+            className={activeView === 'workshop' ? activeSidebarNavItemClassName : sidebarNavItemClassName}
+            aria-current={activeView === 'workshop' ? 'page' : undefined}
             title="进化工坊"
           >
-            <svg
+            {/* 图标 2026-10-30 按用户点名换成项目图标字体 `icon-NW_icon_jinhua`
+                （public/iconfont，index.html 已引入），写法与上面技能菜单一致。 */}
+            <i
               aria-hidden="true"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth={1.5}
-              className={sidebarMenuIconClassName}
-            >
-              <path
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                d="M9.813 15.904 9 18.75l-.813-2.846a4.5 4.5 0 0 0-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 0 0 3.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 0 0 3.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 0 0-3.09 3.09ZM18.259 8.715 18 9.75l-.259-1.035a3.375 3.375 0 0 0-2.455-2.456L14.25 6l1.036-.259a3.375 3.375 0 0 0 2.455-2.456L18 2.25l.259 1.035a3.375 3.375 0 0 0 2.456 2.456L21.75 6l-1.035.259a3.375 3.375 0 0 0-2.456 2.456Z"
-              />
-            </svg>
+              className={`iconfont icon-NW_icon_jinhua inline-flex items-center justify-center ${sidebarMenuIconClassName}`}
+              style={{ fontSize: 16, lineHeight: 1 }}
+            />
             <span className="min-w-0 truncate">进化工坊</span>
           </button>
           {/* [网站功能已注释] 隐藏侧边栏「网站」入口
@@ -746,7 +745,15 @@ const Sidebar: React.FC<SidebarProps> = ({
                   <>
                     <div
                       ref={userMenuTriggerRef}
+                      role="button"
+                      tabIndex={0}
+                      aria-expanded={showUserMenu}
                       className="flex cursor-pointer items-center gap-2 rounded-lg py-2 pr-2"
+                      onKeyDown={event => {
+                        if (event.key !== 'Enter' && event.key !== ' ') return;
+                        event.preventDefault();
+                        void handleUserMenuClick();
+                      }}
                       onClick={() => {
                         void handleUserMenuClick();
                       }}
@@ -767,7 +774,17 @@ const Sidebar: React.FC<SidebarProps> = ({
                         )}
                       </div>
                     </div>
-                    {showUserMenu && userMenuPosition && (
+                    {showUserMenu && userMenuPosition && isPostpaid && (
+                      <PostpaidUserMenu
+                        ref={userMenuCardRef}
+                        userInfo={userInfo}
+                        logoUrl={logoUrl}
+                        position={userMenuPosition}
+                        isLoggingOut={isLoggingOut}
+                        onLogout={handleLogout}
+                      />
+                    )}
+                    {showUserMenu && userMenuPosition && !isPostpaid && (
                       <div
                         ref={userMenuCardRef}
                         className="fixed z-50 rounded-xl border border-[#E5E5E5] bg-white shadow-xl dark:border-border dark:bg-surface"
@@ -793,7 +810,7 @@ const Sidebar: React.FC<SidebarProps> = ({
                                     lineHeight: '22px',
                                   }}
                                 >
-                                  {userInfo.userName || userInfo.nickname || '用户'}
+                                  {userInfo.userName || userInfo.nickname || userInfo.username || i18nService.t('user')}
                                 </span>
                                 <span
                                   className="truncate text-secondary"
@@ -804,7 +821,7 @@ const Sidebar: React.FC<SidebarProps> = ({
                                     lineHeight: '18px',
                                   }}
                                 >
-                                  {userInfo.phone}
+                                  {userInfo.phone || userInfo.username}
                                 </span>
                               </div>
                               {userInfo.role && (
@@ -856,7 +873,7 @@ const Sidebar: React.FC<SidebarProps> = ({
                           </div>
                         </div>
 
-                        {typeof userInfo.computeBalance === 'number' && (
+                        {showComputeBalance && typeof userInfo.computeBalance === 'number' && (
                           <div
                             className="flex items-center justify-between dark:!bg-[linear-gradient(270deg,#2f3342_0%,#1e232f_100%)]"
                             style={{
@@ -901,7 +918,7 @@ const Sidebar: React.FC<SidebarProps> = ({
                         )}
 
                         <div className="flex w-full gap-3">
-                          {isEnterpriseAdminRole(userInfo.roleId) && (
+                          {showComputeBalance && isEnterpriseAdminRole(userInfo.roleId) && (
                             <button
                               type="button"
                               onClick={() => {

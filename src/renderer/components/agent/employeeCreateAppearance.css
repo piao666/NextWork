@@ -597,6 +597,12 @@
   color: var(--lobster-text-secondary);
 }
 
+.dark .employee-create-avatar { border-color: var(--lobster-surface); }
+.dark .employee-create-avatar-picker {
+  background: var(--lobster-surface);
+  box-shadow: inset 0 0 0 0.5px var(--lobster-border), 0 4px 12px rgba(0, 0, 0, 0.08);
+}
+
 @media (max-width: 540px) {
   .employee-create-modal {
     padding: 20px;

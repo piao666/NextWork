@@ -1,5 +1,5 @@
 import { XCircleIcon as XCircleIconSolid } from '@heroicons/react/20/solid';
-import { XMarkIcon } from '@heroicons/react/24/outline';
+import { XMarkIcon, ChevronRightIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useDispatch, useSelector } from 'react-redux';
@@ -33,7 +33,7 @@ import SearchIcon from '../icons/SearchIcon';
 import TrashIcon from '../icons/TrashIcon';
 import UploadIcon from '../icons/UploadIcon';
 import { SkillActionButton } from './SkillActionButton';
-import { matchesInstalledMarketplaceSkill } from './skillIdentity';
+import { isConfidentMarketplaceMatch, matchesInstalledMarketplaceSkill } from './skillIdentity';
 import SkillSecurityReport from './SkillSecurityReport';
 
 type SkillTab = 'installed' | 'marketplace';
@@ -97,9 +97,11 @@ const normalizeMarketplaceSkillId = (id: string): string => (
   normalizePersistedSkillKey(id.trim().toLowerCase())
 );
 
-const hasSkillDownloadUrl = (skill: MarketplaceSkill): boolean => (
-  typeof skill.url === 'string' && skill.url.trim().length > 0
-);
+// 只判「非空字符串」会把服务端给内置技能下发的占位 url（"0" 等）放行：
+// 卡片据此渲染出「更新」，点下去主进程还会把 "0" 当 npm 包名去 npm pack 一个空壳包，
+// 最后报「来源中未找到 SKILL.md」（2026-10-28 content-planner 现场）。
+// 占位值统一走 isUsableSourceUrl 判空，和市场弹窗的「来源链接」用同一套判据。
+const hasSkillDownloadUrl = (skill: MarketplaceSkill): boolean => isUsableSourceUrl(skill.url);
 
 interface SkillsManagerProps {
   readOnly?: boolean;
@@ -544,24 +546,37 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
     await handleAddSkillFromSource(trimmed, 'remote');
   };
 
+  /**
+   * 市场卡片 / 已装卡片共用的安装状态判定。
+   *
+   * **这里刻意从严：判断不了，就当「已安装」，绝不提示更新。**
+   * 2026-10-28 用户明确要求「如果某个字段判定不对，但版本号又有更新，那就不要提醒更新，
+   * 收紧这块的更新判定」。三个收紧点：
+   *
+   * 1. `installed.isBuiltIn` —— 内置技能靠应用升级，市场包不该覆盖它。
+   * 2. `!isConfidentMarketplaceMatch` —— 只靠中文展示名撞上的匹配不算数
+   *    （两个技能可以共用展示名，认错了会把别人的版本号套过来）。
+   * 3. `!installed.version` —— 本地没有版本号就无从比较。旧代码用 `'0.0.0'` 兜底，
+   *    等于「没有版本号 = 永远落后 = 永远显示更新」，而更新完版本号还是空，
+   *    于是点一次提示一次、点多少次都不消失。宁可这次不提示。
+   */
   const getSkillInstallStatus = (marketplaceSkill: MarketplaceSkill): 'not_installed' | 'installed' | 'update_available' => {
     const installed = findInstalledMarketplaceSkill(marketplaceSkill);
     if (!installed) return 'not_installed';
     if (installed.isBuiltIn) return 'installed';
     if (!marketplaceSkill.version) return 'installed';
-    const localVersion = installed.version || '0.0.0';
-    if (compareVersions(marketplaceSkill.version, localVersion) > 0) return 'update_available';
+    if (!isConfidentMarketplaceMatch(marketplaceSkill, installed)) return 'installed';
+    if (!installed.version) return 'installed';
+    if (compareVersions(marketplaceSkill.version, installed.version) > 0) return 'update_available';
     return 'installed';
   };
 
+  // 「全部更新」也必须和单张卡片同一套判定，否则会出现「卡片没按钮、批量更新却带上它」。
   const updatableSkills = useMemo(() => {
-    return marketplaceSkills.filter(ms => {
-      const installed = findInstalledMarketplaceSkill(ms);
-      if (!installed || installed.isBuiltIn || !ms.version || !hasSkillDownloadUrl(ms)) return false;
-      const localVersion = installed.version || '0.0.0';
-      return compareVersions(ms.version, localVersion) > 0;
-    });
-  }, [findInstalledMarketplaceSkill, marketplaceSkills]);
+    return marketplaceSkills.filter(ms => (
+      hasSkillDownloadUrl(ms) && getSkillInstallStatus(ms) === 'update_available'
+    ));
+  }, [getSkillInstallStatus, marketplaceSkills]);
 
   const getInstalledVersion = (marketplaceSkill: MarketplaceSkill): string | undefined => {
     return findInstalledMarketplaceSkill(marketplaceSkill)?.version;
@@ -582,7 +597,14 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
       currentSkillVersion: skill.version,
     });
     try {
-      const result = await skillService.upgradeSkill(normalizeMarketplaceSkillId(skill.id), skill.url);
+      // 用**已装技能的 skillKey** 定位目标，而不是市场 id：落地 key 来自包内 SKILL.md 的
+      // name，和 市场 id 可能完全不同（openpods：youdaoopenpods vs openpods-personal-api），
+      // 拿市场 id 去找会直接报 "not installed"。市场 id 单独作为来源绑定传下去。
+      const result = await skillService.upgradeSkill(
+        installedSkill?.skillKey ?? normalizeMarketplaceSkillId(skill.id),
+        skill.url,
+        skill.id,
+      );
       if (!result.success) {
         showToast(describeSkillActionError(result.error, i18nService.t('skillUpgradeFailed')));
         setUpgradeState(null);
@@ -640,7 +662,13 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
       });
 
       try {
-        const result = await skillService.upgradeSkill(normalizeMarketplaceSkillId(skill.id), skill.url);
+        // 同 handleUpgradeSkill：定位用已装技能的 skillKey，市场 id 只作来源绑定传下去。
+        const installed = findInstalledMarketplaceSkill(skill);
+        const result = await skillService.upgradeSkill(
+          installed?.skillKey ?? normalizeMarketplaceSkillId(skill.id),
+          skill.url,
+          skill.id,
+        );
         if (!result.success) {
           console.warn('[SkillsManager] upgrade failed for', skill.id, result.error);
           failedUpdates.push({
@@ -684,11 +712,13 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
   };
 
   const handleInstallMarketplaceSkill = async (skill: MarketplaceSkill) => {
-    if (installingSkillId || !skill.url) return;
+    if (installingSkillId || !hasSkillDownloadUrl(skill)) return;
     const installedSkill = findInstalledMarketplaceSkill(skill);
     setInstallingSkillId(skill.id);
     try {
-      const result = await skillService.downloadSkill(skill.url);
+      // 第二个参数是市场条目 id：主进程据此把「市场 id → 落地 key」写进 skills_state。
+      // 缺了它，包内 name 与市场 id 不一致的技能装完仍会显示「安装」（openpods 现场）。
+      const result = await skillService.downloadSkill(skill.url, skill.id);
       if (!result.success) {
         if (isAlreadyInstalledMessage(result.error)) {
           showToast(i18nService.t('skillAlreadyInstalledHint'));
@@ -1037,23 +1067,20 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
                 <span>{formatSkillDate(skill.updatedAt)}</span>
                 </div>
                 {(() => {
+                  // 和市场卡片共用 getSkillInstallStatus，别再手写一份条件：
+                  // 之前这份漏了 isBuiltIn（内置技能靠应用升级，市场给的是占位 url，
+                  // 不该出现「更新」），也漏了 hasSkillDownloadUrl 之外的一致性，
+                  // 于是在 2026-10-28 给内置的 content-planner 渲染出了「更新」按钮。
                   const mp = findMarketplaceForInstalledSkill(skill);
-                  if (
-                    mp
-                    && mp.version
-                    && hasSkillDownloadUrl(mp)
-                    && compareVersions(mp.version, skill.version || '0.0.0') > 0
-                  ) {
-                    return (
-                      <SkillActionButton
-                        variant="upgrade"
-                        label={i18nService.t('skillUpgrade')}
-                        onClick={(e) => { e.stopPropagation(); handleUpgradeSkill(mp); }}
-                        disabled={upgradeState?.isActive === true}
-                      />
-                    );
-                  }
-                  return null;
+                  if (!mp || getSkillInstallStatus(mp) !== 'update_available') return null;
+                  return (
+                    <SkillActionButton
+                      variant="upgrade"
+                      label={i18nService.t('skillUpgrade')}
+                      onClick={(e) => { e.stopPropagation(); handleUpgradeSkill(mp); }}
+                      disabled={upgradeState?.isActive === true}
+                    />
+                  );
                 })()}
               </div>
             </div>
@@ -1390,6 +1417,31 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
                   );
                 })()}
               </div>
+
+              {/* 技能内容（2026-10-28）：进化工坊「采纳」改的是 SKILL.md **正文**，
+                  而 `## 修订依据` 同样是正文段、不进 frontmatter ⇒ 上面那句 description
+                  不会跟着变（它只读 frontmatter.description）。现场「工坊改了 test1、
+                  技能页看不到」就是这里没有正文出口。
+                  ⇒ 把 `selectedSkill.prompt` 摊出来。这个字段是主进程 `parseSkillDir` 里的
+                  `content.trim()`（已剥掉 frontmatter），正好就是正文。
+                  ⚠️ 默认收起：有的技能正文很长，展开会把弹窗撑满、把下面的删除/开关挤没。
+                  ⚠️ 样式跟这个弹窗自己的主题走（`text-secondary` / `border-border`），
+                  别把工坊那套固定经典浅色（`#3D3D3D` / `#F3F4F6`）带进来。
+                  ⚠️ **用 `div` 不用 `pre`**：`index.css` 里有一条全局
+                  `pre { padding: 1em !important; margin: 1em 0 !important; }`，
+                  在别处能用 `!` 前缀压过去，但这里没必要为了语义多打三四颗 `!`；
+                  `whitespace-pre-wrap` 已经把换行和连续空格保住了。 */}
+              {selectedSkill.prompt?.trim() && (
+                <details className="group mb-5">
+                  <summary className="flex cursor-pointer select-none items-center gap-1.5 text-xs text-secondary">
+                    <ChevronRightIcon className="h-3.5 w-3.5 transition-transform group-open:rotate-90" />
+                    {i18nService.t('skillDetailContent')}
+                  </summary>
+                  <div className="mt-2 max-h-64 overflow-y-auto whitespace-pre-wrap break-words rounded-xl bg-surface-raised px-3 py-2 font-sans text-xs leading-relaxed text-foreground">
+                    {selectedSkill.prompt.trim()}
+                  </div>
+                </details>
+              )}
             </div>
 
             <div className="flex flex-shrink-0 items-center justify-between">

@@ -1,3 +1,5 @@
+import type { InitialProfile } from '../../shared/agentDistillation/contracts';
+
 export type AgentSource = 'custom' | 'preset';
 
 export interface QuickCommand {
@@ -53,6 +55,9 @@ export interface PresetAgent {
 }
 
 export interface CreateAgentRequest {
+  initialRole?: string;
+  initialProfile?: InitialProfile;
+  imBindings?: string[];
   id?: string;
   name: string;
   description?: string;

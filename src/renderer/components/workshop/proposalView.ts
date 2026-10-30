@@ -217,19 +217,109 @@ export const displayProposalTitle = (title: string): string => {
   return stripped || title;
 };
 
+/** 提案侧能提供的、用于「认出这是哪个已装技能」的全部字段。 */
+type ProposalIdentity = {
+  skillName: string;
+  skillKey?: string;
+  /** 引擎的 `Create X` / `Update X` 标题，取名字做点名判据用。 */
+  title?: string;
+  /** 提案描述（英文原文，引擎产物）。同样只用于点名判据。 */
+  description?: string;
+};
+
 /**
  * 提案 → 已装技能表里的**同一条技能记录**，找不到返回 undefined。
- * 两条键：`name` 精确等值，或 `id`/`skillKey` 尾段等值（提案的 skillKey 可能是
- * `agentId/name` 这种复合形式，尾部才是技能名）。
+ *
+ * 三档，按可靠性从高到低：
+ *   1. `name` 精确等值；
+ *   2. `id` / `skillKey` 尾段等值（提案的 skillKey 可能是 `agentId/name` 这种复合形式，
+ *      尾部才是技能名）；
+ *   3. **派生前缀**（2026-10-29 补，见 `findDerivedInstalledSkill`）—— 上面两档都 miss
+ *      时的兜底，专门收拾引擎把「改现有技能」写成 `create` 的情形。
+ *
  * ⚠️ **技能名与描述的中文取值共用它**（同名同描述两条链要是各查各的，同一张卡片
  * 上会出现「中文名 + 另一条技能的中文描述」这种错配），改口径只改这里一处。
  */
-const findInstalledSkillForProposal = (entry: { skillName: string; skillKey?: string }): InstalledSkill | undefined => {
+const findInstalledSkillForProposal = (entry: ProposalIdentity): InstalledSkill | undefined => {
   const bare = entry.skillKey ? entry.skillKey.split('/').pop() : undefined;
-  return skillService.getSkills().find(
+  const exact = skillService.getSkills().find(
     s => s.name === entry.skillName
       || (bare !== undefined && (s.id === bare || s.id === entry.skillKey || s.name === bare)),
   );
+  return exact ?? findDerivedInstalledSkill(entry);
+};
+
+/** 技能名里的分隔符：前缀回落必须落在这些字符上，否则 `pdf` 会匹配到 `pdfx-...`。 */
+const SKILL_NAME_BOUNDARY = new Set(['-', '_', '.', ' ', '/']);
+
+/** 与 `skillService` 里 `normalizeSkillNameKey` 同口径：去掉分隔符 + 转小写后做子串比较。 */
+const normalizeForNaming = (value: string): string => value.replace(/[\s_\-./（）()]/g, '').toLowerCase();
+
+/**
+ * 提案 slug 派生自哪个已装技能 —— 前缀命中 **且提案正文点到了这个名字**，取命中的最长的那个。
+ *
+ * 为什么需要这一档（2026-10-29 用户：「这俩技能一样么？…名称、英文、翻译对不上」）：
+ * 引擎把「给 `technology-search` 加范围边界与回退」这件事记成了一条 **create** 提案，
+ * 名字是 `technology-search-domain-fallback`。于是：
+ *   · 已装技能表里查不到它（表里只有 `technology-search`）⇒ 上面两档全 miss；
+ *   · 名称只能拿整串 slug 去 dict/LLM 硬翻 ⇒ 中文变成「技术搜索领域可依靠的东西」；
+ *   · 而技能页那条走的是 `technology-search` 的拆词（technology→技术、search→搜索）
+ *     ⇒「技术搜索」。
+ * 同一个技能，两处两套输入、两条兜底链，结果必然对不上。这一档把 create 提案接回
+ * 它派生自的那条已装技能，名称/描述于是和技能界面同源。
+ *
+ * ⚠️ **光有前缀不够，正文还必须点名**（2026-10-29 用户定案，真机 10 条 create 提案逐条验过）：
+ *   · 只按前缀 ⇒ `nextclaw-financial-query` 会被挂到「企业人员与账单」的 `nextclaw` 上，
+ *     而它讲的是股票行情、跟那个技能毫无关系 —— 标题和正文对不上，比不折叠更糟；
+ *   · 加上点名 ⇒ 上面这条 MISS（正文只有 Financial/stock quotes，没提 nextclaw），
+ *     而 `technology-search-domain-fallback`、`chinese-calendar-unified-exec-20261027`、
+ *     `resume-review flexible input`、`pptx chinese font` 全部命中。
+ *   点名判据 = 候选名归一化后是正文子串，**或**它的首段词（第一个分隔符之前、≥4 字符）
+ *   是正文子串 —— 后者兜住 `article-writer quick write` 这种正文只写 `article` 不提全名、
+ *   `resume-review flexible input` 这种正文写 `Resume review`（空格版）的情形。
+ *   正文只取 `title` + `description`：`goal` / `evidence` 不在清单条目上（要 inspect 才有），
+ *   而这张表在列表阶段就要用。
+ *
+ * ⚠️ **只做前缀匹配，不做子串/模糊匹配**：宁可认不出（落回提案自己的 slug），也不要
+ * 认错 —— 认错会把 A 技能的中文名和描述套到 B 技能的提案上。
+ * ⚠️ 候选名最短 4 个字符：3 个字母的短名（`pdf`）在任何英文正文里都会撞，而这类提案
+ * 本来就走上面两档精确命中，不需要这一档。
+ * ⚠️ 多个候选都命中时取**最长的**（`docx-pptx-xxx` 取 `docx-pptx` 而不是 `docx`）。
+ */
+const findDerivedInstalledSkill = (entry: ProposalIdentity): InstalledSkill | undefined => {
+  // 两个字段都试：引擎老数据里 `skillName` 可能带空格（`pptx chinese font`）而
+  // skillKey 是连字符形式（`pptx-chinese-font`），任一路能前缀命中就算数。
+  const slugs = [entry.skillKey, entry.skillName]
+    .map(slug => (slug || '').trim().toLowerCase())
+    .filter(Boolean);
+  if (slugs.length === 0) return undefined;
+  // 点名判据的取文：title + description，剔除提案**自己的 slug**（否则「自己点名自己」，
+  // `Create xlsx-style-inject` 里的 `xlsx` 会把每个立项提案都判成派生自 xlsx）。
+  let body = normalizeForNaming(`${entry.title ?? ''}\n${entry.description ?? ''}`);
+  for (const slug of new Set([entry.skillName, entry.skillKey, entry.skillKey?.split('/').pop()])) {
+    const normalized = normalizeForNaming(slug || '');
+    if (normalized) body = body.split(normalized).join('\u0000');
+  }
+  if (!body) return undefined;
+  let best: { skill: InstalledSkill; length: number } | undefined;
+  for (const skill of skillService.getSkills()) {
+    const candidates = [skill.skillKey, skill.id, skill.name]
+      .map(value => (value || '').trim().toLowerCase())
+      .filter(Boolean);
+    for (const candidate of candidates) {
+      if (candidate.length < 4) continue; // 见上：3 字符短名误配风险远大于收益
+      const normalized = normalizeForNaming(candidate);
+      const head = candidate.split(/[-_. /]/)[0];
+      const named = body.includes(normalized) || (head.length >= 4 && body.includes(head));
+      if (!named) continue;
+      for (const slug of slugs) {
+        if (slug === candidate || !slug.startsWith(candidate)) continue;
+        if (!SKILL_NAME_BOUNDARY.has(slug[candidate.length] ?? '')) continue;
+        if (!best || candidate.length > best.length) best = { skill, length: candidate.length };
+      }
+    }
+  }
+  return best?.skill;
 };
 
 /**
@@ -246,15 +336,60 @@ const findInstalledSkillForProposal = (entry: { skillName: string; skillKey?: st
  * 名单的**补译触发**在 WorkshopView（ensureNameTranslationsForNames），译名落地后靠
  * onNameTranslationsUpdated 订阅重渲染；已装技能表为空时（loadSkills 未完）L1 自然
  * miss，落到 L2 以下，行为不变。
+ *
+ * ⚠️ 入参要**带上 title / description**（`SkillProposalManifestEntry` 整个传进来即可）：
+ * 派生前缀那一档要靠提案正文点名才认（见 `findDerivedInstalledSkill`），只传名字认不出
+ * `technology-search-domain-fallback` 这类被引擎写成 create 的升级。
  */
-export const displayProposalSkillName = (entry: { skillName: string; skillKey?: string }): string => {
+export const displayProposalSkillName = (entry: ProposalIdentity): string => {
   const installed = findInstalledSkillForProposal(entry);
-  const parts = skillService.resolveInstalledSkillNameParts({
-    id: entry.skillKey || entry.skillName,
-    name: entry.skillName,
-    nameZh: installed?.nameZh,
-  });
+  // ⚠️ **命中原技能时三个入参必须整组取自那条已装记录**（2026-10-29 用户：「技能工坊的
+  // 技能名称、翻译，要跟技能界面一致」）。SkillsManager 那行渲染是
+  // `resolveInstalledSkillNameParts(skill)` —— 直接拿已装技能对象。这里如果只借
+  // `nameZh`、`id`/`name` 仍用提案自己的值，就会在下面这种场景与技能界面分叉：
+  //   · 提案的 skillKey 是复合形式（`agentId/name`）或与已装 id 不同名 ⇒
+  //     `getMarketplaceNameZh(传入 id)` 精确比较 miss ⇒ 跳过市场那一档，
+  //     落到 dict/LLM 现翻，而技能界面用真实 id 命中市场 nameZh ⇒ 两处中文不同。
+  // 所以命中就整组换成已装记录，只有查不到（create 类新技能）才退回提案自己的键。
+  // 「查得到」包含 `findDerivedInstalledSkill` 的前缀回落 —— 引擎把「改现有技能」写成
+  // create 提案时（`technology-search-domain-fallback`），正是靠那一档才能与技能页同源。
+  const parts = skillService.resolveInstalledSkillNameParts(
+    installed
+      ? { id: installed.id, name: installed.name, nameZh: installed.nameZh }
+      : { id: entry.skillKey || entry.skillName, name: entry.skillName },
+  );
   return parts.zh ?? parts.en;
+};
+
+/**
+ * 提案卡**第一行**（版式上那行英文标题）的取值。
+ *
+ * 技能界面的版式是「英文主标题 + 中文副标题」（`SkillsManager` 里 `parts.en` / `parts.zh`），
+ * 工坊是「标题 + 中文名」两行。2026-10-29 用户：「技能工坊的升级，这块的**技能名称、英文**、
+ * 翻译，要跟技能界面一致」—— 于是第一行也改成 `parts.en`，不再直接用引擎的 title：
+ *   · title 是机器串（`Create X` / `Update X`），剥掉前缀后**对 create 类提案就是那个 slug**
+ *     （`technology-search-domain-fallback`），跟技能页的 `technology-search` 对不上；
+ *   · 命中已装记录（含前缀回落）时改读 `parts.en`，与技能页两行取自同一个函数；
+ *   · **查不到已装记录**（真正的新技能，如 `node-script-execution`）只能退回 title ——
+ *     这时两处本来就没有同一个技能可比，退回原文比编一个假名字诚实。
+ * ⚠️ 别把它并入 `displayProposalTitle`：那个还用于搜索匹配与文案兜底，语义是「引擎给的
+ * 标题剥前缀」，保留原样。
+ */
+export const displayProposalHeading = (
+  entry: ProposalIdentity,
+): string => {
+  const installed = findInstalledSkillForProposal(entry);
+  // `title` 在 `ProposalIdentity` 上是可选的（列表阶段的入参可能不带），
+  // `displayProposalTitle` 只收 string ⇒ 这里先兜底成空串再交出去。
+  const fallbackTitle = displayProposalTitle(entry.title ?? '');
+  if (!installed) return fallbackTitle;
+  const parts = skillService.resolveInstalledSkillNameParts({
+    id: installed.id,
+    name: installed.name,
+    nameZh: installed.nameZh,
+  });
+  // parts.en 兜底成空串时（name 为空）退回 title，别让标题行整个消失。
+  return parts.en || fallbackTitle;
 };
 
 /**
@@ -304,11 +439,19 @@ export const proposalDescriptionTranslationEntry = (
 
 /**
  * 详情卡左上角那颗蓝色 pill（设计稿的「SKILL UPDATE」）。
- * 直接用引擎的 kind，不要从 title 文案里猜——title 是机器串（`Create X` / `Update X`），
- * 虽然现在恰好能对上，但那是实现细节不是契约。
+ *
+ * ⚠️ **2026-10-29 用户定案：`create` 也显示「SKILL UPDATE」** —— 原来这里是
+ * `kind === 'create' ? 'SKILL CREATE' : 'SKILL UPDATE'`，用户贴出「SKILL CREATE」那张图
+ * 要求「这个换成这个（SKILL UPDATE）」，追问后确认是**两支统一成一个文案**，
+ * 不是把 create 换成别的新词。⇒ 现在**不看 kind**，恒返回同一个串。
+ *
+ * 参数留着（改名 `_kind` 只为过 `noUnusedParameters`）：调用点还是按 kind 传，
+ * 将来要恢复区分就改这一行、不用动两个调用点（`ProposalBoard` / `ProposalDetail`
+ * 都经由 `ProposalChrome.tsx` 的 `KindBadge`）。
+ * 也**别改成从 title 文案里猜** —— title 是机器串（`Create X` / `Update X`），
+ * 那是实现细节不是契约。
  */
-export const proposalKindLabel = (kind: SkillProposalKind): string =>
-  kind === 'create' ? 'SKILL CREATE' : 'SKILL UPDATE';
+export const proposalKindLabel = (_kind: SkillProposalKind): string => 'SKILL UPDATE';
 
 /**
  * 设计稿（2026-10-23）：
@@ -325,17 +468,21 @@ export const PROPOSAL_KIND_BADGE_CLASS =
 /**
  * 「待处理」tab 的卡片列宽。
  *
- * 设计稿：右侧内容区满宽 1020、中间卡片 **540**。落成 `w-full max-w-[540px] mx-auto`：
- * 窄屏跟着内容区收缩（不留空），宽屏**封顶 540**。
+ * ⚠️ **2026-10-29 用户定案：改成百分比，不要 `max-w` 封顶**。
+ * 原话：「max-w-[540px]，改成百分比」「改成自适应的？类似我本地这种效果」。
+ * 起因是高 DPI / 大分辨率机器（窗口 2560 宽）上，540 封顶让卡片在内容区里只占
+ * 约 23%，四周空一大片，2K 屏看着像「卡片缩成一小条」；而他本机 1280 窗口下
+ * 卡片约占内容区 53%，那个比例才是设计稿给的比例。
  *
- * ⚠️ **原来写的是百分比 `w-[52.94%]`，已改掉** —— 百分比是相对**内容盒**算的，
- * 而这张卡挂在带 `px-6` 的容器里，内容盒只有 972 宽，`52.94%` 渲染出来只有 **515px**，
- * 比设计稿窄 25px。当时注释里写「要实打实 540 得写 55.56%」——那只是把 padding 的
- * 24×2 硬算进去，**容器 padding 一改就又跑偏**。硬上限 `max-w` 跟 padding 无关，不会再悄悄漂。
+ * 取值 `52.94%` = 设计稿 540 / 内容区 1020 —— **保持设计稿的比例，跟着窗口等比放大**：
+ * 内容区 1020 时仍是 540（跟改前完全一致），2560 窗口时自动变成 ≈1240，不再一小条。
+ *
+ * ⚠️ 别再加回 `max-w-*`：用户明确要的就是「不封顶、按比例」。
+ * 也别改回 `w-full`（那就是 100% 满宽，卡片会顶到内容区两边，比设计稿松得多）。
  *
  * 上面的计数行（「N 个 SKILLS 等待中 / 当前第 N 个」）共用这个类，左右边界才对得齐。
  */
-export const BOARD_CARD_COLUMN_CLASS = 'mx-auto w-full max-w-[540px]';
+export const BOARD_CARD_COLUMN_CLASS = 'mx-auto w-[52.94%]';
 
 /**
  * 状态胶囊。`sm` 给列表徽标与详情头部（跟 26px 的 kind 胶囊并排，高度对得上），
@@ -376,12 +523,28 @@ export const proposalStatusBadgeClass = (
  * 跟设计稿这颗偏红的橙 `#fc8c15` **不是一个色**。10 套主题里 warning 都是同一个值，
  * 说明它是固定色板而非随主题变的语义色，所以用精确值不损失主题化能力。
  * 形状走 `border-box`：`h-2 w-2` 是含边框的总尺寸 8px，内容盒自动让出 1px 白边。
+ *
+ * ⚠️ **2026-10-28 描边从 `border-surface` 改成 `border-white`**：用户贴出这串类名，给了
+ * 深色模式的精确值 `border: 1px solid #FFFFFF`。原来写 `border-surface` 是靠主题变量在浅色下
+ * 取到 `#FFFFFF`、深色下翻成 `#1A1D27`（≈ 无描边）—— 用户要的是**两种模式都是白边**，
+ * 所以这里改成恒定白，别改回 `border-surface`（那会把深色态又翻暗）。
+ * 渐变与投影两项用户给的值与现状完全一致，**没动**。
  */
 const PENDING_DOT_STYLE =
-  'border border-surface bg-gradient-to-b from-[#fc8c15cc] to-[#fc8c15] shadow-[0px_1px_4px_2px_rgba(252,140,21,0.15)]';
+  'border border-white bg-gradient-to-b from-[#fc8c15cc] to-[#fc8c15] shadow-[0px_1px_4px_2px_rgba(252,140,21,0.15)]';
+
+/**
+ * 同一处的「已采纳」那颗点（2026-10-28 用户：「采纳是这个：`background: #06BC64;
+ * border: 1px solid #FFFFFF`」）。
+ *
+ * ⚠️ 值是用户给的**写死值**，没走 `bg-success`：`--lobster-success` 是 `#22c55e`，
+ * 比这个绿亮一档（同 `listStatusDotClass` 那条注释的结论）。
+ * `border-white` 而不是 `border-surface`，理由同上一颗 —— 白边与明暗无关。
+ */
+const APPLIED_DOT_STYLE = 'border border-white bg-[#06BC64]';
 
 export const boardStatusDotClass = (status: SkillProposalStatus): string | null =>
-  status === 'pending' ? PENDING_DOT_STYLE : status === 'applied' ? 'bg-success' : null;
+  status === 'pending' ? PENDING_DOT_STYLE : status === 'applied' ? APPLIED_DOT_STYLE : null;
 
 /** 看板上代表「这条提案还没人管」的小圆点样式，与 `boardStatusDotClass('pending')` 同源。 */
 export const PENDING_DOT_CLASS = PENDING_DOT_STYLE;

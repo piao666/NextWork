@@ -44,6 +44,7 @@ import {
 import type { CoworkSkillPlacement } from '../../../shared/cowork/skillPlacement';
 import { ShareDeploymentCandidateSource } from '../../../shared/shareDeployment/constants';
 import { resolveArtifactAutoPreviewEnabled } from '../../config';
+import { selectIsPostpaidEnterpriseAccount } from '../../features/enterpriseAccount/selectors';
 import { agentService } from '../../services/agent';
 import {
   collectSessionArtifacts,
@@ -1398,6 +1399,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const isWindows = window.electron?.platform === 'win32';
   const currentSession = useSelector(selectCurrentSession);
   const isStreaming = useSelector(selectIsStreaming);
+  const isPostpaid = useSelector(selectIsPostpaidEnterpriseAccount);
   const currentActivity = useSelector(selectCurrentActivity);
   const currentActivityTimeline = useSelector(selectCurrentActivityTimeline);
   // 「需要用户确认」的三类系统交互（提问 / 执行权限 / 计划确认）统一内联在
@@ -4442,7 +4444,7 @@ if (isAgentBrowserPreviewTabOpen) {
       }, delayMs);
       scrollToBottomSettleTimersRef.current.push(timer);
     });
-  }, [clearScrollToBottomSettleTimers, currentSession?.id, currentSession?.messages.length, currentSession?.totalMessages, isStreaming, updateShouldAutoScroll]);
+  }, [clearScrollToBottomSettleTimers, currentSession?.id, updateShouldAutoScroll]);
 
   const handleScrollToBottomWheel = useCallback((event: React.WheelEvent<HTMLButtonElement>) => {
     const container = scrollContainerRef.current;
@@ -4669,7 +4671,7 @@ if (isAgentBrowserPreviewTabOpen) {
 
     currentRailIndexRef.current = railIndex;
     setCurrentRailIndex(railIndex);
-  }, [currentSession?.id, currentSession?.messages.length, currentSession?.totalMessages, isStreaming, updateShouldAutoScroll]);
+  }, [currentSession?.id, updateShouldAutoScroll]);
 
   // lastMessageContent and messagesLength are now sourced from memoized
   // selectors (selectLastMessageContent / selectCurrentMessagesLength)
@@ -4946,7 +4948,7 @@ if (isAgentBrowserPreviewTabOpen) {
     // 2026-09-29 补：sessionId 只喂给「错误条没弹」那条日志（用户要求方便下次报错
     // 回收、快速定位），不参与判断。所以依赖里加上 currentSession?.id —— 它是会话
     // 自身的标识，一个会话内不变，不会引起多余重算。
-    const resolved = resolveActiveCoworkError(messages, { sessionId: currentSession?.id });
+    const resolved = resolveActiveCoworkError(messages, { sessionId: currentSession?.id, isPostpaid });
     if (resolved && resolved.messageId === dismissedErrorMessageId) return null;
     // 已经处理过的超限错误（点过 ❌ 或「新建对话」）不再当活动错误 —— 这是「切换会话
     // 再点回来，卡片不许复活」的判据。与上面那条 dismissedErrorMessageId 分工不同：
@@ -4954,7 +4956,7 @@ if (isAgentBrowserPreviewTabOpen) {
     if (resolved && resolvedOutputLimitMessageIds.has(resolved.messageId)) return null;
     if (resolved) return resolved;
     return null;
-  }, [currentSession?.id, dismissedErrorMessageId, messages, resolvedOutputLimitMessageIds]);
+  }, [currentSession?.id, dismissedErrorMessageId, isPostpaid, messages, resolvedOutputLimitMessageIds]);
   // 这条活动错误是不是定时任务跑出来的（有 jobId）。有的话错误条按钮走「重新运行
   // 该任务」（见 handleRerunScheduledTask），没有才是普通的「重试」。
   const errorBarCronJobId = activeError?.cronJobId ?? null;
@@ -5203,24 +5205,48 @@ if (isAgentBrowserPreviewTabOpen) {
    * 完全同路；撞满三次之后交给 warning 错误条上的同一个「重试」。
    */
   const retryActiveErrorOnce = useCallback(async (): Promise<boolean> => {
-    // 「没有可重发的上一条消息」时按钮本来就是灰的，这里再挡一道 —— 顺带保证
-    // 不会白白把这组错误收起来。
-    if (!activeError?.retryPrompt) return false;
     const pending = beginErrorBarResend();
     if (!pending) return false;
     const { pendingError, finishResend } = pending;
+    // 重试载荷：优先「出错之前最近一条 user 消息」的正文（activeError 派生时就取好的
+    // retryPrompt）。取不到时退回当前已加载窗口里最后一条 user 消息 —— 长会话是分页
+    // 加载的，那条消息可能不在尾部窗口里；2026-10-27 起按钮不再置灰，点下去就必须
+    // 真的有东西发出去，不能亮着可点却静默返回（这正是本次现场「稍后自己重试不了」
+    // 的另一半）。
+    const fallbackSource = [...(messages ?? [])].reverse()
+      .find(message => message.type === 'user');
+    const retryPrompt = pendingError.retryPrompt ?? fallbackSource?.content ?? '';
+    const retryImageAttachments = pendingError.retryPayload.imageAttachments
+      ?? fallbackSource?.metadata?.imageAttachments;
+    const retryBrowserAnnotations = pendingError.retryPayload.browserAnnotations
+      ?? fallbackSource?.metadata?.browserAnnotations;
+    // 连兜底都取不到载荷（这一轮前面根本没有用户消息，比如 IM / 定时任务之外
+    // 的自动轮）：engine 的 runTurn 会以 `Prompt is required.` 拒绝，那句英文
+    // 既进不了错误条也不告诉用户下一步该干什么。所以在这里就收手，给一句能照做
+    // 的提示，而不是发一条注定被拒的空消息。
+    if (
+      !retryPrompt.trim()
+      && !retryImageAttachments?.length
+      && !retryBrowserAnnotations?.length
+    ) {
+      finishResend();
+      window.dispatchEvent(new CustomEvent('app:showToast', {
+        detail: i18nService.t('coworkRetryNoPayload'),
+      }));
+      return false;
+    }
     const retrySkillIds = pendingError.retryPayload.skillIds ?? [];
     const retryKitIds = pendingError.retryPayload.kitIds ?? [];
     const retrySkillPrompt = buildSkillRoutingFromSelection(retrySkillIds, retryKitIds);
     try {
       const started = await onContinue(
-        pendingError.retryPrompt as string,
+        retryPrompt,
         retrySkillPrompt,
-        pendingError.retryPayload.imageAttachments,
+        retryImageAttachments,
         // mediaReferences 不在消息 metadata 里，无法还原
         undefined,
         pendingError.retryPayload.selectedTextSnippets,
-        pendingError.retryPayload.browserAnnotations,
+        retryBrowserAnnotations,
         undefined,
         { skillIds: retrySkillIds, kitIds: retryKitIds },
       );
@@ -5234,7 +5260,7 @@ if (isAgentBrowserPreviewTabOpen) {
       finishResend();
       return false;
     }
-  }, [activeError, beginErrorBarResend, buildSkillRoutingFromSelection, onContinue]);
+  }, [beginErrorBarResend, buildSkillRoutingFromSelection, messages, onContinue]);
 
   /**
    * 错误条上的「重试」按钮：点一下 = 把上一条用户消息原样再发一次（动作本身全在
@@ -5363,7 +5389,7 @@ if (isAgentBrowserPreviewTabOpen) {
    *
    * 不拿 `isSessionBusy` 当闸：错误条那边专门记过这个坑 —— 终态事件没送到 renderer 时
    * `isStreaming` 会留着残留位，拿它当条件等于把唯一的出口焊死，用户看到的就是「一直卡死」
-   *（见 CoworkModelErrorNotice 的 retryDisabled 注释）。activeError 非空本身就说明这一轮
+   *（见 CoworkModelErrorNotice 里按钮「一律不禁用」的注释）。activeError 非空本身就说明这一轮
    * 已经落了终态（判据同 resolveActiveCoworkError）。
    *
    * 发送失败**不重发**：直接把计数顶到上限，让 warning 条立刻回来 —— 比原地连打三次
@@ -6097,6 +6123,7 @@ if (isAgentBrowserPreviewTabOpen) {
       return (
         <div data-export-role="assistant-block">
           <AssistantTurnBlock
+            isPostpaid={isPostpaid}
             turn={{
               id: 'streaming-only',
               userMessage: null,
@@ -6176,6 +6203,7 @@ if (isAgentBrowserPreviewTabOpen) {
             >
               <AssistantTurnBlock
                 turn={turn}
+                isPostpaid={isPostpaid}
                 artifacts={turnArtifacts}
                 resolveLocalFilePath={resolveLocalFilePath}
                 mapDisplayText={mapDisplayText}
@@ -7092,8 +7120,6 @@ if (isAgentBrowserPreviewTabOpen) {
               detailLine={activeError.detailLine}
               detailText={activeError.detailText}
               onRetry={handleRetryActiveError}
-              // 与普通错误条同源：尾部的错误前面没有可重发的 user 消息时才置灰。
-              retryDisabled={!activeError.retryPrompt}
             />
           ) : activeError && !outputLimitPromptMode ? (
             <CoworkModelErrorNotice
@@ -7107,24 +7133,20 @@ if (isAgentBrowserPreviewTabOpen) {
               //（余额不足这类也一视同仁），原先给定时任务轮传的 retryLabel 已删，
               // 别再把那条分支按「文案不同」复活 —— 这里的差别只在动作。
               onRetry={
-                // 内容审核拦下的这一轮**不给重试入口**（2026-10-21 用户拍板，判据见
-                // ActiveCoworkError.contentFiltered）：按钮的动作是把上一条用户消息
-                // 原样再发一次，而拦下它的正是那条消息本身 —— 点几次就被拦几次。
-                // 传 undefined 就等于整条不渲染按钮（组件既有语义：不传就没有按钮），
-                // 错误条本身照常显示那句友好提示。
-                activeError.contentFiltered
-                  ? undefined
-                  : errorBarCronJobId
-                    ? () => handleRerunScheduledTask(errorBarCronJobId)
-                    : handleRetryActiveError
+                // 2026-10-27 用户拍板：内容审核拦下的这一轮**也照常给「重试」**。
+                // 此前（2026-10-21）这里按 ActiveCoworkError.contentFiltered 传
+                // undefined 把按钮整条摘掉，理由是「拦下它的正是那条用户消息本身，
+                // 点几次被拦几次」。现在改为正常渲染：提示文案已经自己带上了处置
+                // 建议（「请调整相关内容后重新发送」），用户点的这一下由他自己判断，
+                // 界面不再替他把出口拿掉 —— 置灰与藏按钮都算把唯一出口焊死。
+                errorBarCronJobId
+                  ? () => handleRerunScheduledTask(errorBarCronJobId)
+                  : handleRetryActiveError
               }
-              // 判据与 handleRetryActiveError 同源：错误条可见就说明这一轮已经终态，
-              // 此时 isSessionBusy 只可能是残留位（终态事件没送到 renderer）。拿它
-              // 置灰等于把重试入口直接藏掉 —— 用户看到的就是「一直卡死」。
-              // 唯一会置灰的情况：尾部的错误前面没有可重发的 user 消息
-              //（`retryPrompt` 为空），重试没有载荷可发。重跑任务不吃这个载荷
-              //（jobId 就是全部所需），所以定时任务那条分支不置灰。
-              retryDisabled={!errorBarCronJobId && !activeError.retryPrompt}
+              // 2026-10-27 用户拍板：错误条上的按钮**一律不禁用**。此前「尾部的错误
+              // 前面没有可重发的 user 消息」会置灰，实际现场是限流（429）之后按钮
+              // 一直点不动，用户稍后想自己重试也没了入口。载荷怎么兜底见
+              // retryActiveErrorOnce。
             />
           ) : null}
           {/* 系统交互槽位：停下来等用户回答的几类交互（提问 / 执行权限 / 计划确认 /

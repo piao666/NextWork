@@ -2,6 +2,7 @@ import { ArrowLeftIcon } from '@heroicons/react/20/solid';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
+import { selectIsPostpaidEnterpriseAccount } from '../../features/enterpriseAccount/selectors';
 import { i18nService } from '../../services/i18n';
 import type { RootState } from '../../store';
 import type { CoworkMessage, SubagentSessionSummary } from '../../types/cowork';
@@ -27,6 +28,7 @@ const SubagentSessionDetail: React.FC<SubagentSessionDetailProps> = ({ subagent,
   const contentRef = useRef<HTMLDivElement>(null);
   const prevMessageCountRef = useRef(0);
   const agents = useSelector((state: RootState) => state.agent.agents);
+  const isPostpaid = useSelector(selectIsPostpaidEnterpriseAccount);
 
   // Auto-scroll to bottom when new messages arrive
   useEffect(() => {
@@ -182,6 +184,7 @@ const SubagentSessionDetail: React.FC<SubagentSessionDetailProps> = ({ subagent,
 
         {!loading && (
           <ConversationTurnsView
+            isPostpaid={isPostpaid}
             messages={effectiveMessages}
             isStreaming={status === 'running'}
             readOnly={true}

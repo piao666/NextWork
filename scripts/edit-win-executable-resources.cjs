@@ -3,25 +3,70 @@
 const fs = require('fs');
 const path = require('path');
 const ResEdit = require('resedit');
+const replacementRetryDelays = [100, 250, 500, 1000, 2000, 4000];
+const retryableReplacementErrors = new Set(['EPERM', 'EACCES', 'EBUSY']);
 
-function editWindowsExecutableResources(exePath, { productName, version, companyName, copyright, iconPath }) {
+async function replaceExecutable(temporaryPath, exePath) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      fs.renameSync(temporaryPath, exePath);
+      return;
+    } catch (error) {
+      if (!retryableReplacementErrors.has(error.code)) throw error;
+      if (attempt >= replacementRetryDelays.length) {
+        throw new Error(`[WinExeResources] Windows still blocks replacement of ${path.basename(exePath)} after bounded retries. Close processes using the package and inspect file-protection logs. The original executable was not deleted.`, { cause: error });
+      }
+      if (attempt === 0) console.warn('[WinExeResources] Executable replacement is temporarily blocked; waiting before retrying.');
+      await new Promise(resolve => setTimeout(resolve, replacementRetryDelays[attempt]));
+    }
+  }
+}
+
+function windowsVersionParts(version) {
+  const parts = String(version).split('.').map(Number);
+  if (!/^\d+(?:\.\d+){2,3}$/.test(String(version)) || parts.some(part => !Number.isInteger(part) || part > 65535)) {
+    throw new Error(`[WinExeResources] Invalid Windows version: ${version}`);
+  }
+  while (parts.length < 4) parts.push(0);
+  return parts;
+}
+
+function updateExecutionLevel(entries, level) {
+  if (level == null || level === 'asInvoker') return;
+  if (!['highestAvailable', 'requireAdministrator'].includes(level)) throw new Error(`[WinExeResources] Invalid execution level: ${level}`);
+  const manifests = entries.filter(entry => entry.type === 24);
+  if (!manifests.length) throw new Error('[WinExeResources] Executable is missing its application manifest.');
+  for (const manifest of manifests) {
+    const bytes = Buffer.from(manifest.bin);
+    const encoding = bytes[0] === 0xff && bytes[1] === 0xfe ? 'utf16le' : 'utf8';
+    let updated = false;
+    const text = bytes.toString(encoding).replace(/<requestedExecutionLevel\b[^>]*>/gi, tag => tag.replace(/\blevel\s*=\s*(["'])[^"']*\1/i, (_match, quote) => {
+      updated = true;
+      return `level=${quote}${level}${quote}`;
+    }));
+    if (!updated) throw new Error('[WinExeResources] Application manifest has no requested execution level.');
+    manifest.bin = Uint8Array.from(Buffer.from(text, encoding)).buffer;
+  }
+}
+
+async function editWindowsExecutableResources(exePath, {
+  productName, version, productVersion = version, companyName, copyright, iconPath,
+  internalName = productName, originalFilename = path.basename(exePath), legalTrademarks, requestedExecutionLevel,
+}) {
   const executable = ResEdit.NtExecutable.from(fs.readFileSync(exePath));
   const resources = ResEdit.NtExecutableResource.from(executable);
   const versions = ResEdit.Resource.VersionInfo.fromEntries(resources.entries);
   const iconGroups = ResEdit.Resource.IconGroupEntry.fromEntries(resources.entries);
-  if (versions.length === 0 || iconGroups.length === 0) {
+  if (versions.length === 0 || (iconPath && iconGroups.length === 0)) {
     throw new Error('[WinExeResources] Executable is missing version or icon resources.');
   }
 
-  const versionParts = version.split('.').map(Number);
-  if (versionParts.length < 3 || versionParts.length > 4 || versionParts.some((part) => !Number.isInteger(part) || part < 0 || part > 65535)) {
-    throw new Error(`[WinExeResources] Invalid Windows version: ${version}`);
-  }
-  while (versionParts.length < 4) versionParts.push(0);
+  const versionParts = windowsVersionParts(version);
+  const productVersionParts = windowsVersionParts(productVersion);
 
   for (const versionInfo of versions) {
     versionInfo.setFileVersion(...versionParts);
-    versionInfo.setProductVersion(...versionParts);
+    versionInfo.setProductVersion(...productVersionParts);
     const languages = versionInfo.getAvailableLanguages();
     if (languages.length === 0) {
       throw new Error('[WinExeResources] Executable has no version-info languages.');
@@ -32,15 +77,18 @@ function editWindowsExecutableResources(exePath, { productName, version, company
         ProductName: productName,
         CompanyName: companyName,
         LegalCopyright: copyright,
-        InternalName: productName,
-        OriginalFilename: `${productName}.exe`,
+        FileVersion: versionParts.join('.'),
+        ProductVersion: productVersionParts.join('.'),
+        InternalName: internalName,
+        OriginalFilename: originalFilename,
+        ...(legalTrademarks == null ? {} : { LegalTrademarks: legalTrademarks }),
       });
     }
     versionInfo.outputToResourceEntries(resources.entries);
   }
 
-  const icons = ResEdit.Data.IconFile.from(fs.readFileSync(iconPath));
-  for (const iconGroup of iconGroups) {
+  const icons = iconPath ? ResEdit.Data.IconFile.from(fs.readFileSync(iconPath)) : null;
+  for (const iconGroup of icons ? iconGroups : []) {
     ResEdit.Resource.IconGroupEntry.replaceIconsForResource(
       resources.entries,
       iconGroup.id,
@@ -48,28 +96,31 @@ function editWindowsExecutableResources(exePath, { productName, version, company
       icons.icons.map((icon) => icon.data),
     );
   }
+  updateExecutionLevel(resources.entries, requestedExecutionLevel);
 
   resources.outputResource(executable);
   const output = Buffer.from(executable.generate());
   const verified = ResEdit.NtExecutableResource.from(ResEdit.NtExecutable.from(output));
-  const editedVersion = ResEdit.Resource.VersionInfo.fromEntries(verified.entries)[0];
+  const editedVersions = ResEdit.Resource.VersionInfo.fromEntries(verified.entries);
   const editedIcons = ResEdit.Resource.IconGroupEntry.fromEntries(verified.entries);
-  if (!editedVersion.getAvailableLanguages().every((language) => {
+  if (editedVersions.length !== versions.length || !editedVersions.every(editedVersion => editedVersion.getAvailableLanguages().every((language) => {
     const values = editedVersion.getStringValues(language);
     return values.ProductName === productName && values.FileDescription === productName
-      && values.CompanyName === companyName && values.FileVersion === versionParts.join('.');
-  }) || editedIcons.length !== iconGroups.length || editedIcons.some((group) => group.icons.length !== icons.icons.length)) {
+      && values.CompanyName === companyName && values.FileVersion === versionParts.join('.') && values.ProductVersion === productVersionParts.join('.')
+      && values.InternalName === internalName && values.OriginalFilename === originalFilename && values.LegalCopyright === copyright
+      && (legalTrademarks == null || values.LegalTrademarks === legalTrademarks);
+  })) || editedIcons.length !== iconGroups.length || (icons && editedIcons.some((group) => group.icons.length !== icons.icons.length))) {
     throw new Error('[WinExeResources] Executable resource verification failed.');
   }
 
   const temporaryPath = `${exePath}.resources.tmp`;
   try {
     fs.writeFileSync(temporaryPath, output);
-    fs.renameSync(temporaryPath, exePath);
+    await replaceExecutable(temporaryPath, exePath);
   } finally {
     fs.rmSync(temporaryPath, { force: true });
   }
-  console.log(`[WinExeResources] Updated ${path.basename(exePath)} icon and version to ${versionParts.join('.')} before manual signing.`);
+  console.log(`[WinExeResources] Updated ${path.basename(exePath)} resources and verified version ${versionParts.join('.')} before signing.`);
 }
 
 module.exports = { editWindowsExecutableResources };

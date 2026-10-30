@@ -3,7 +3,7 @@ import path from 'node:path';
 
 import { expect,test } from 'vitest';
 
-import { classifyErrorKey, COWORK_ERROR_UI_LABEL_KEYS, CoworkErrorI18nKey, isLobsterAIQuotaExhaustedError, isProviderRateLimitText } from './coworkErrorClassify';
+import { classifyErrorKey, COWORK_ERROR_UI_LABEL_KEYS, CoworkErrorI18nKey, isDeterministicLinkFailureCode, isLobsterAIQuotaExhaustedError, isProviderRateLimitText } from './coworkErrorClassify';
 
 const classifyError = (error: string) => classifyErrorKey(error) ?? error;
 
@@ -455,6 +455,26 @@ test('gateway: oversized active transcript has a dedicated recovery message', ()
   )).toBe('coworkErrorTranscriptOversized');
 });
 
+/**
+ * 2026-10-29 线上现场（诊断包 c61c1563）：13 页 PPT 逐页 2K 出图把上下文顶到
+ * 110 万 token，mid-turn 预检判溢出 → `truncate_tool_results_only` 在持久化侧
+ * 无事可做（truncatedCount=0）→ early recovery 仍重试 → 引擎没打 owned 标记
+ * ⇒ dispatch 不等投影 ⇒ 抛 `Session transcript projection is rebuilding: <id>`
+ * ⇒ 客户端落兜底「模型请求失败…」，用户被支去查模型配置。
+ */
+test('gateway: transcript projection rebuild is retryable, not a model failure', () => {
+  expect(classifyError(
+    'Session transcript projection is rebuilding: f10bc7fa-8271-4c72-9792-edfea15246b9',
+  )).toBe('coworkErrorTranscriptProjectionRebuilding');
+  // 引擎的另两种措辞也要认得出，别只认死一种。
+  expect(classifyError('transcript projection rebuild in progress'))
+    .toBe('coworkErrorTranscriptProjectionRebuilding');
+  // 不许抢答「历史记录过大」那一类：两者动作相反（等几秒重试 vs 新建任务）。
+  expect(classifyError(
+    'OPENCLAW_ACTIVE_TRANSCRIPT_OVERSIZED: active OpenClaw transcript is 70000000 bytes',
+  )).toBe('coworkErrorTranscriptOversized');
+});
+
 test('gateway: heap OOM is not classified as a generic disconnect', () => {
   expect(classifyError(
     'OpenClaw gateway failed: gatewayFailureKind=heap_out_of_memory; code=134',
@@ -657,8 +677,56 @@ test('network: 本机断网经 proxy 出口带上了原始码', () => {
     .toBe('coworkErrorNetworkError');
 });
 
-// ==================== Server errors ====================
+test('network: 整机断网时 Chromium 先报的是 DNS 解析失败', () => {
+  // 断网测试现场（2026-10-23 诊断包 b2b0956d）：网卡还在、只是解析不出去，Chromium
+  // 在 TCP/TLS 之前就吐 `ERR_NAME_NOT_RESOLVED`，比 ERR_INTERNET_DISCONNECTED 更常见。
+  // 上面那条 2026-10-19 的用例补了两个码却漏了这一个，同一类失败换个码就重新被
+  // 下面 ServerError 的 \b50[023]\b 抢走 —— 断网被说成「服务端出现错误」，用户和
+  // 对接方一起跑去查后端。这里锁住「带 HTTP 5xx 前缀也照样认成网络」这一形态。
+  expect(classifyError('HTTP 503: Token proxy upstream error: ERR_NAME_NOT_RESOLVED'))
+    .toBe('coworkErrorNetworkError');
+  // 裸码与 Chromium 的 `net::` 前缀形态同样要认（客户端侧其它链路会直接透传）。
+  expect(classifyError('net::ERR_NAME_NOT_RESOLVED')).toBe('coworkErrorNetworkError');
+});
 
+/**
+ * 确定性链路码（2026-10-28 加，供断网闸门与错误文案优先级使用）。
+ *
+ * 与上面那张 `UNAVAILABLE_NETWORK_CODE_PATTERN` 是**两个集合、用途不同**：那张宽表
+ * 决定「这条失败该说成什么」，本函数决定「这条路是不是确定不通」（据此不再重试 /
+ * 不再换模型）。所以 `ECONNREFUSED` 这类「可能是上游自己挂了」的码必须留在外面。
+ */
+test('isDeterministicLinkFailureCode: 只认 DNS / 无链路 / 路由不可达这一小撮', () => {
+  for (const text of [
+    'HTTP 503: Token proxy upstream error: ERR_NAME_NOT_RESOLVED',
+    'net::ERR_NAME_NOT_RESOLVED',
+    'getaddrinfo ENOTFOUND model-api-test.maas.com.cn',
+    'EAI_AGAIN',
+    'net::ERR_INTERNET_DISCONNECTED',
+    'net::ERR_NETWORK_CHANGED',
+    'connect ENETUNREACH 1.2.3.4:443',
+    'connect EHOSTUNREACH 1.2.3.4:443',
+    'net::ERR_ADDRESS_UNREACHABLE',
+  ]) {
+    expect(isDeterministicLinkFailureCode(text)).toBe(true);
+  }
+  // 「连上了、然后出问题」—— 上游那台机器自己挂了 / 正在重启也会是这个形态，
+  // 重试有效（1009 那次 `503 无可用渠道` 就是这么自愈的），不能拿来判死。
+  for (const text of [
+    'connect ECONNREFUSED 127.0.0.1:443',
+    'ECONNRESET',
+    'request timed out (ETIMEDOUT)',
+    'undici UND_ERR_CONNECT_TIMEOUT',
+    'HTTP 502 Bad Gateway',
+    '',
+  ]) {
+    expect(isDeterministicLinkFailureCode(text)).toBe(false);
+  }
+  expect(isDeterministicLinkFailureCode(null)).toBe(false);
+  expect(isDeterministicLinkFailureCode(undefined)).toBe(false);
+});
+
+// ==================== Server errors ====================
 test('server: internal server error', () => {
   expect(classifyError('Internal Server Error')).toBe('coworkErrorServerError');
 });

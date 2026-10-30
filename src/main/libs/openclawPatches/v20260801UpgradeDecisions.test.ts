@@ -89,6 +89,13 @@ const RETAINED_PATCHES = [
   'openclaw-skill-loader-log-dedupe.patch',
   'openclaw-skill-usage-path-canonicalization.patch',
   'openclaw-skill-workshop-create-name-alias.patch',
+  // 2026-10-28 修订卡死那两个（必成对保留，见各自 patch 头注释）：
+  // ① guidance —— 修订模式的 schema 去掉 `collection`、`proposal_content` 改描述、
+  //    `buildRevisionAgentInstruction` 补字段名、五字段闸报错带指导；
+  // ② context-render —— `goal`/`evidence` 渲染进 PROPOSAL.md（只改这两个字段的修订
+  //    否则在 draft 上零差异，apply 到 SKILL.md 是空操作）。
+  'openclaw-skill-workshop-revision-context-render.patch',
+  'openclaw-skill-workshop-revision-field-guidance.patch',
   'openclaw-skip-derive-prompt-segments-deadloop.patch',
   'openclaw-skip-disabled-web-search-discovery.patch',
   'openclaw-skip-turn-replay-after-model-call.patch',
@@ -107,6 +114,10 @@ const RETAINED_PATCHES = [
   'openclaw-workspace-setup-recovery.patch',
   'openclaw-write-noop-no-terminate.patch',
   'zz-openclaw-channel-scheduling-authority.patch',
+  // 2026-10-30：历史扫描改成「窗口内 ≥3 会话调用过的技能 → 反查那些会话」。
+  // 必须是 `zz-` 前缀 —— 它改的正是 openclaw-skill-history-scan-usage-gate 与
+  // openclaw-skill-workshop-create-name-alias 动过的同一批文件，得叠加在它们之后。
+  'zz-openclaw-skill-history-scan-session-window.patch',
   'zz-openclaw-skill-sidecar-metadata.patch',
   'zz-openclaw-task-cwd-system-prompt.patch',
   'zzz-openclaw-chat-send-plugin-filter.patch',

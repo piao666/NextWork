@@ -12,6 +12,77 @@ const LANGUAGE_HINT_STORAGE_KEY = 'lobster-language';
 const translations: Record<LanguageType, Record<string, string>> = {
   zh: {
     ...distillationMessages.zh,
+    enterpriseAuthWelcome: '欢迎登录',
+    enterpriseAuthWorkspaceTitle: '企业级AI工作台',
+    enterpriseAuthWorkspacePrivacy: '本地安全、数据不外泄',
+    enterpriseAuthWorkspaceTagline: '让企业AI化从焦虑变为机遇',
+    enterpriseAuthLoginButton: '登 录',
+    enterpriseAuthEnteringEnterprise: '进入中',
+    enterpriseAuthChangePassword: '修改密码',
+    enterpriseAuthDescription: '使用手机号验证码登录，或切换至员工账号密码登录',
+    enterpriseAuthSmsLoginTab: '验证码登录',
+    enterpriseAuthPasswordLoginTab: '账号登录',
+    enterpriseAuthUsername: '账号',
+    enterpriseAuthUsernamePlaceholder: '请输入账号',
+    enterpriseAuthPassword: '密码',
+    enterpriseAuthPasswordPlaceholder: '请输入密码',
+    enterpriseAuthPasswordHelp: '忘记密码请联系管理员！',
+    enterpriseAuthLogin: '登录',
+    enterpriseAuthLoggingIn: '登录中...',
+    enterpriseAuthLoginSuccess: '登录成功',
+    enterpriseAuthLoginFailed: '登录失败，请重试',
+    enterpriseAuthAccountDisabled: '账号已被停用，请联系管理员',
+    enterpriseAuthInvalidResponse: '登录响应异常，请稍后重试',
+    enterpriseAuthPhone: '手机号',
+    enterpriseAuthPhonePlaceholder: '请输入手机号',
+    enterpriseAuthPhoneInvalid: '请输入正确的手机号',
+    enterpriseAuthCode: '验证码',
+    enterpriseAuthCodePlaceholder: '请输入验证码',
+    enterpriseAuthCodeInvalid: '请获取并输入4位数字验证码',
+    enterpriseAuthSendCode: '获取验证码',
+    enterpriseAuthCodeSent: '验证码已发送',
+    enterpriseAuthSendCodeFailed: '发送验证码失败，请重试',
+    enterpriseAuthTermsRequired: '请阅读并同意用户协议和隐私政策',
+    enterpriseAuthTermsPrefix: '您已阅读并同意 ',
+    enterpriseAuthTermsJoin: ' 和 ',
+    enterpriseAuthUserAgreement: '《用户协议》',
+    enterpriseAuthPrivacyPolicy: '《隐私政策》',
+    enterpriseAuthRegisterPrompt: '还没有账号？',
+    enterpriseAuthRegister: '企业注册',
+    enterpriseAuthSelectEnterprise: '选择要登录的企业',
+    enterpriseAuthEnterEnterprise: '进入企业',
+    enterpriseAuthNetworkError: '网络连接失败，请检查网络后重试',
+    enterpriseAuthLoginTimeout: '登录请求超时，请重试',
+    enterpriseAuthLoginExpired: '登录已过期，请重新登录',
+    enterpriseAuthProfileFailed: '登录信息初始化失败，请稍后重试',
+    enterpriseAuthSessionSaveFailed: '登录信息保存失败，请重试',
+    enterpriseAuthModelSyncFailed: '模型配置同步失败，请稍后重试',
+    enterpriseAuthLoginCancelled: '本次登录已取消',
+    enterpriseAuthUsernameRequired: '请输入员工账号',
+    enterpriseAuthUsernameTooLong: '账号不能超过64个字符',
+    enterpriseAuthPasswordRequired: '请输入密码',
+    enterpriseAuthPasswordRules: '8–16 位，至少包含英文字母和数字',
+    enterpriseAuthPasswordMismatch: '两次输入不一致',
+    enterpriseAuthPasswordUnchanged: '新密码不能与当前密码相同',
+    enterpriseAuthAccountSecurity: '账号安全',
+    enterpriseAuthPasswordTitle: '设置 / 修改密码',
+    enterpriseAuthOldPassword: '当前密码',
+    enterpriseAuthOldPasswordPlaceholder: '请输入当前密码',
+    enterpriseAuthOldPasswordHint: '已设置密码的账号需填写当前密码；若账号从未设置密码，可留空首次设置。',
+    enterpriseAuthNewPassword: '新密码',
+    enterpriseAuthNewPasswordPlaceholder: '请输入新密码 ≥8 位，含字母 + 数字',
+    enterpriseAuthPasswordUpdatedNotice: '密码已更新，新密码立即生效、旧密码作废！',
+    enterpriseAuthConfirmPassword: '确认新密码',
+    enterpriseAuthConfirmPasswordPlaceholder: '再次输入新密码',
+    enterpriseAuthSavePassword: '保存修改',
+    enterpriseAuthPasswordEffective: '新密码立即生效，旧密码作废；修改密码需校验当前密码。',
+    enterpriseAuthOldPasswordInvalid: '当前密码错误',
+    enterpriseAuthPasswordUpdateFailed: '修改密码失败，请重试',
+    enterpriseAuthPasswordUpdated: '密码已更新',
+    enterpriseAuthPasswordUpdateUnconfirmed: '修改结果暂未确认，请尝试使用新密码登录或联系管理员',
+    enterpriseAuthStrengthWeak: '密码强度：弱',
+    enterpriseAuthStrengthMedium: '密码强度：中',
+    enterpriseAuthStrengthStrong: '密码强度：强',
     // 通用
     save: '保存',
     cancel: '取消',
@@ -439,6 +510,11 @@ const translations: Record<LanguageType, Record<string, string>> = {
     authSubscribe: '订阅',
     authCurrentPlan: '当前套餐',
     authLogout: '退出登录',
+    authLoggingOut: '退出中...',
+    enterpriseProfileInfo: '企业信息',
+    enterpriseProfileId: 'ID {id}',
+    enterpriseProfileCopyId: '复制ID',
+    enterpriseProfileCopyIdTooltip: '点击复制ID',
     authLoginRequired: '请先登录后再开始对话。',
     authLoginRequiredBtn: '登录',
     chatLoginExperienceTitlePrefix: '欢迎使用',
@@ -1099,6 +1175,13 @@ const translations: Record<LanguageType, Record<string, string>> = {
     imageReadError: '读取图片失败',
     imageInputNotSupported: '当前模型不支持图像输入',
     localFileNotFound: '文件不存在，可能已被移动或删除',
+    // 带原路径的版本（2026-10-29 客户机 23265 现场新增）。
+    // 现场：客户点产物卡片的「在文件夹中显示」只得到一句「文件不存在，可能已被移动或删除」，
+    // 而那条路径本身是模型在正文里念出来的（实际从未落盘），客户既不知道去哪找，也没法
+    // 把路径发回来核对 —— 排查只能反过来跟客户要诊断包。
+    // ⚠️ `{path}` 是**调用侧自己替换**的，不是插值：i18nService.t(key) 不收参数，写在这
+    // 里当模板用会原样露出占位符。见 renderer/utils/localFileActions.ts 的 fillPathPlaceholder。
+    localFileNotFoundWithPath: '文件不存在：{path}（可能已被移动或删除）',
     localFilePermissionDenied: '没有权限打开该文件',
 
     // 模型选择
@@ -1637,6 +1720,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     subagentPanelTitle: '子任务',
     subagentPanelEmpty: '暂无子任务',
     subagentPanelRunning: '进行中',
+    subagentPanelCompleted: '已完成',
+    subagentPanelFailed: '失败',
     coworkDangerousOperation: '警告：此操作可能会修改文件或执行系统命令，请仔细检查。',
     coworkDestructiveOperation: '高危操作：此命令可能导致不可逆的数据丢失，请务必确认。',
     coworkCautionOperation: '注意：此命令可能会修改文件或系统状态，请仔细检查。',
@@ -1743,7 +1828,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     employeeDistillFileRequirements: '文件要求',
     employeeDistillFileRequirementsDetail: '支持jpg、jpeg、png、pdf、ppt、doc、pptx、\ndocx、txt、md、xlsx, xls, csv格式\n最多10个文件，单个不超过50MB',
     employeeDistillUploadRemaining: '拖拽文件或点击上传（还可上传{count}个）',
-    employeeDistillMaterialNotePlaceholder: '描述任务具体的处理场景（多个任务可换行整体），处理步骤、和典型案例参考，任务边界（禁止事项、什么时候触发反问。',
+    employeeDistillMaterialNotePlaceholder: '请描述上传资料:包含哪些内容、希望数字分身重点学习什么经验、适用于哪些业务场景;如有仅供参考或不可直接使用的内容，也请一并注明',
     employeeDistillRole: '岗位职责',
     employeeDistillIdentity: '身份',
     employeeDistillSoul: '性格',
@@ -2261,6 +2346,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkContextCompactBlockedRunning: '当前任务仍在运行，完成后再压缩上下文。',
     coworkContextCompacting: '上下文压缩中',
     coworkContextCompactingSendBlocked: '正在压缩上下文，请稍后继续。',
+    // 错误条「重试」的兜底提示（2026-10-27）：这一轮前面根本找不到可重发的用户消息
+    //（长会话分页后窗口里没有、或那条消息只有附件）。按钮照常可点，点下去给这句，
+    // 而不是发一条注定被引擎以 `Prompt is required.` 拒掉的空消息。
+    coworkRetryNoPayload: '没有可重发的内容，请在下方输入框里重新发送。',
     coworkContextAutoCompacted: '上下文压缩已完成',
     coworkContextManualCompacted: '上下文压缩已完成',
     coworkContextManualCompactNoop: '当前上下文无需压缩',
@@ -2318,6 +2407,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkCreditQuotaBannerTitle: '当前余额不足，请企业管理员充值后继续使用',
     coworkCreditQuotaBannerDescription: '如需继续使用，请联系企业管理员充值。',
     coworkErrorEnterpriseInsufficientBalance: '当前余额不足，请企业管理员充值后继续使用',
+    coworkErrorEnterpriseInsufficientCredit: '您的企业使用授信额度不足，请联系商务人员',
+    coworkEnterpriseCreditBannerDescription: '授信额度恢复后，再重试这条消息即可。',
     coworkErrorImageAttachmentTooLarge: '图片过大，超出当前模型可接收的范围。请压缩图片后再发送。',    coworkErrorInputTooLong: '输入内容过长，超出模型上下文限制，请缩短对话内容后重试。',
     // 会话上下文溢出、自动整理（auto-compaction）也救不回来。判据与现场见
     // common/coworkErrorClassify.ts 的 CoworkErrorI18nKey.ContextOverflow
@@ -2371,6 +2462,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkErrorOutputLimitReachedWithSettings: '模型单次回复达到了输出长度上限，任务没有完成。点「继续」让它接着写，或在模型设置里调大「最大输出 Token」。',
     coworkGatewaySessionSyncTimeout: 'NextWork 引擎响应缓慢，消息尚未发送。请等待 1~2 分钟后重新发送；若频繁出现，请检查系统内存与磁盘占用，并将 NextWork 加入杀毒软件白名单。',
     coworkErrorTranscriptOversized: '该任务的历史记录过大。为保护 AI 引擎，本次消息未发送；请新建任务继续，原任务记录仍会保留。',
+    // 与 main/i18n.ts 逐字相同。引擎侧投影重建期 fail-fast 的可重试态。
+    coworkErrorTranscriptProjectionRebuilding: 'AI 引擎正在整理这段对话的记录，稍等几秒后重新发送即可，本轮内容不会丢失。',
     coworkErrorGatewayHeapOutOfMemory: '本地 AI 引擎内存不足并已自动重启。当前任务可能过大，请等待恢复后在新任务中继续。',
     coworkErrorGatewayDisconnected: 'AI 引擎连接中断，请重试。如果问题持续，请尝试重启应用。',
     coworkErrorServiceRestart: 'AI 引擎正在重启，请稍后重试。',
@@ -2391,9 +2484,11 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // 「换个话题」在那儿根本不可执行（用户原话：「我已经说了 5 次了」）。
     // 「请调整内容」同时覆盖手动对话与定时任务两个入口。
     // ⚠️ 不要再改回「换个话题」：文案口径必须与 ContentFiltered 这条归类的判定范围一致。
-    // 2026-10-21 把「重试」去掉了 —— 这条错误不再给重试按钮（判据见 coworkActiveError
-    // 的 contentFiltered），文案不能把人往一个不存在的按钮上引。与 src/main/i18n.ts
-    // 的同名 key 保持一字不差（两张表无同步机制）。
+    // 2026-10-21 把「重试」去掉了。原写法假设「这条错误不给重试按钮」（判据见
+    // coworkActiveError 的 contentFiltered），文案因此不能把人往按钮上引。
+    // ⚠️ **2026-10-27 用户推翻**：按钮照常渲染、正常重试，处置建议就由这句文案
+    // 自己说（「请调整相关内容后重新发送」），界面不再替用户拿掉出口。
+    // 与 src/main/i18n.ts 的同名 key 保持一字不差（两张表无同步机制）。
     coworkErrorContentFiltered: '当前内容未通过模型服务的安全审核，本轮已停止。请调整相关内容后重新发送。',
     coworkErrorMultimodalContentUnavailable: '附件内容读取失败，请确认文件可访问后重新发送。',
     coworkErrorResourceUnavailable: '请求的服务或资源不可用，请切换模型后重试。',
@@ -2487,8 +2582,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // 普通对话里那一轮「只承诺、不执行」（模型把规划当成交付，末跳零 tool call），
     // 客户端自动续写预算已烧完。与上面那条同构：是**告知**不是待办，**刻意不提「重试」**
     //（那 3 次客户端已经撞完了）。落点与判据见 CoworkErrorI18nKey.TurnRetriesExhausted。
+    // ⚠️ 「没真正往下做」已于 2026-10-28 删掉 —— 判据会误伤（客户机 TWT 那次模型已经
+    // 答对了），说「没做事」会诱导用户重跑把好结果盖掉。详见 main/i18n.ts 同一条注释。
     // ⚠️ 与 main 侧一字不差（渲染侧整句比对，分叉就永远比不中）。
-    coworkErrorTurnRetriesExhausted: '这一轮停在了“准备开始”上，没真正往下做，自动续写几次仍未推进。可以给这次任务换个模型，或者稍后再发起一次。',
+    coworkErrorTurnRetriesExhausted: '这一轮自动续写几次仍未推进，回答可能还不完整。可以给这次任务换个模型，或者稍后再发起一次。',
     // 超时 / 突然断开：不落错误条，落一条中性提示（2026-10-22 用户拍板）。
     // ⚠️ 不许出现「重试」二字 —— 原错误条那颗「重试」按钮重发的是整轮，而原样重发必然
     // 再撞。⚠️ 与 main/i18n.ts 一字不差。
@@ -2729,6 +2826,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     skillDetailVersion: '版本',
     skillDetailSource: '来源',
     skillDetailAuthor: '作者',
+    skillDetailContent: '技能内容',
     skillsRoot: '技能目录',
     skillSourcePlaceholder: 'Git URL 或本地路径',
     downloadSkill: '下载技能',
@@ -4326,6 +4424,77 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
   },
   en: {
     ...distillationMessages.en,
+    enterpriseAuthWelcome: 'Welcome',
+    enterpriseAuthWorkspaceTitle: 'Enterprise AI workspace',
+    enterpriseAuthWorkspacePrivacy: 'Local security. Your data stays private.',
+    enterpriseAuthWorkspaceTagline: 'Turn enterprise AI into opportunity',
+    enterpriseAuthLoginButton: 'Sign in',
+    enterpriseAuthEnteringEnterprise: 'Entering',
+    enterpriseAuthChangePassword: 'Change password',
+    enterpriseAuthDescription: 'Sign in with a phone verification code or your employee username and password',
+    enterpriseAuthSmsLoginTab: 'Verification code',
+    enterpriseAuthPasswordLoginTab: 'Password',
+    enterpriseAuthUsername: 'Username',
+    enterpriseAuthUsernamePlaceholder: 'Enter your username',
+    enterpriseAuthPassword: 'Password',
+    enterpriseAuthPasswordPlaceholder: 'Enter your password',
+    enterpriseAuthPasswordHelp: 'Forgot your password? Contact your administrator!',
+    enterpriseAuthLogin: 'Sign in',
+    enterpriseAuthLoggingIn: 'Signing in…',
+    enterpriseAuthLoginSuccess: 'Signed in',
+    enterpriseAuthLoginFailed: 'Sign-in failed. Please try again.',
+    enterpriseAuthAccountDisabled: 'Your account has been disabled. Please contact your administrator.',
+    enterpriseAuthInvalidResponse: 'Invalid sign-in response. Please try again later.',
+    enterpriseAuthPhone: 'Phone number',
+    enterpriseAuthPhonePlaceholder: 'Enter your phone number',
+    enterpriseAuthPhoneInvalid: 'Enter a valid phone number',
+    enterpriseAuthCode: 'Verification code',
+    enterpriseAuthCodePlaceholder: 'Enter the code',
+    enterpriseAuthCodeInvalid: 'Request and enter a 4-digit verification code',
+    enterpriseAuthSendCode: 'Get code',
+    enterpriseAuthCodeSent: 'Verification code sent',
+    enterpriseAuthSendCodeFailed: 'Could not send the code. Please try again.',
+    enterpriseAuthTermsRequired: 'Please read and accept the User Agreement and Privacy Policy',
+    enterpriseAuthTermsPrefix: 'I have read and accept the ',
+    enterpriseAuthTermsJoin: ' and ',
+    enterpriseAuthUserAgreement: 'User Agreement',
+    enterpriseAuthPrivacyPolicy: 'Privacy Policy',
+    enterpriseAuthRegisterPrompt: 'Need an account?',
+    enterpriseAuthRegister: 'Register an enterprise',
+    enterpriseAuthSelectEnterprise: 'Choose an enterprise',
+    enterpriseAuthEnterEnterprise: 'Enter',
+    enterpriseAuthNetworkError: 'Connection failed. Check your network and try again.',
+    enterpriseAuthLoginTimeout: 'Sign-in timed out. Please try again.',
+    enterpriseAuthLoginExpired: 'Your session has expired. Please sign in again.',
+    enterpriseAuthProfileFailed: 'Could not initialize your account. Please try again later.',
+    enterpriseAuthSessionSaveFailed: 'Could not save your session. Please try again.',
+    enterpriseAuthModelSyncFailed: 'Could not sync model configuration. Please try again later.',
+    enterpriseAuthLoginCancelled: 'Sign-in cancelled',
+    enterpriseAuthUsernameRequired: 'Enter your employee username',
+    enterpriseAuthUsernameTooLong: 'Usernames cannot exceed 64 characters',
+    enterpriseAuthPasswordRequired: 'Enter your password',
+    enterpriseAuthPasswordRules: '8–16 characters, including an English letter and a number',
+    enterpriseAuthPasswordMismatch: 'Passwords do not match',
+    enterpriseAuthPasswordUnchanged: 'Your new password must differ from your current password',
+    enterpriseAuthAccountSecurity: 'Account security',
+    enterpriseAuthPasswordTitle: 'Set / change password',
+    enterpriseAuthOldPassword: 'Current password',
+    enterpriseAuthOldPasswordPlaceholder: 'Enter your current password',
+    enterpriseAuthOldPasswordHint: 'Enter your current password if you have one. Leave it blank only if a password has never been set.',
+    enterpriseAuthNewPassword: 'New password',
+    enterpriseAuthNewPasswordPlaceholder: 'Enter at least 8 characters with letters and numbers',
+    enterpriseAuthPasswordUpdatedNotice: 'Password updated. Your old password is no longer valid.',
+    enterpriseAuthConfirmPassword: 'Confirm new password',
+    enterpriseAuthConfirmPasswordPlaceholder: 'Enter your new password again',
+    enterpriseAuthSavePassword: 'Save changes',
+    enterpriseAuthPasswordEffective: 'Your new password takes effect immediately and replaces the old one. Changing it requires your current password.',
+    enterpriseAuthOldPasswordInvalid: 'Incorrect current password',
+    enterpriseAuthPasswordUpdateFailed: 'Could not update your password. Please try again.',
+    enterpriseAuthPasswordUpdated: 'Password updated',
+    enterpriseAuthPasswordUpdateUnconfirmed: 'The result could not be confirmed. Try signing in with your new password or contact your administrator.',
+    enterpriseAuthStrengthWeak: 'Password strength: Weak',
+    enterpriseAuthStrengthMedium: 'Password strength: Medium',
+    enterpriseAuthStrengthStrong: 'Password strength: Strong',
     // Common
     save: 'Save',
     cancel: 'Cancel',
@@ -4788,6 +4957,11 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     authSubscribe: 'Subscribe',
     authCurrentPlan: 'Current Plan',
     authLogout: 'Log Out',
+    authLoggingOut: 'Logging out...',
+    enterpriseProfileInfo: 'Enterprise information',
+    enterpriseProfileId: 'ID {id}',
+    enterpriseProfileCopyId: 'Copy ID',
+    enterpriseProfileCopyIdTooltip: 'Click to copy ID',
     authLoginRequired: 'Please log in to start a conversation.',
     authLoginRequiredBtn: 'Log In',
     chatLoginExperienceTitlePrefix: 'Welcome to',
@@ -5483,6 +5657,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     imageReadError: 'Failed to read image',
     imageInputNotSupported: 'Current model does not support images',
     localFileNotFound: 'The file does not exist. It may have been moved or deleted.',
+    // With the original path. `{path}` is substituted by the caller — i18nService.t(key) takes
+    // no interpolation arguments, so a template used here would render the placeholder literally.
+    // See fillPathPlaceholder in renderer/utils/localFileActions.ts.
+    localFileNotFoundWithPath: 'The file does not exist: {path} (it may have been moved or deleted).',
     localFilePermissionDenied: 'You do not have permission to open this file.',
 
     // Model Selection
@@ -6049,6 +6227,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     subagentPanelTitle: 'Subtask',
     subagentPanelEmpty: 'No subtasks yet',
     subagentPanelRunning: 'Running',
+    subagentPanelCompleted: 'Completed',
+    subagentPanelFailed: 'Failed',
     coworkDangerousOperation:
       'Warning: This operation may modify files or execute system commands. Please review carefully.',
     coworkDestructiveOperation:
@@ -6158,7 +6338,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     employeeDistillFileRequirements: 'File requirements',
     employeeDistillFileRequirementsDetail: 'Supports jpg, jpeg, png, pdf, ppt, doc, pptx,\ndocx, txt, md, xlsx, xls, and csv files.\nUp to 10 files, maximum 50 MB each.',
     employeeDistillUploadRemaining: 'Drop files here or click to upload ({count} remaining)',
-    employeeDistillMaterialNotePlaceholder: 'Describe the task scenarios, steps, examples, boundaries, prohibited actions, and when the twin should ask follow-up questions.',
+    employeeDistillMaterialNotePlaceholder: 'Describe the uploaded materials: what they contain, which experience the digital twin should focus on learning, and the applicable business scenarios. Please also identify any content that is for reference only or cannot be used directly.',
     employeeDistillRole: 'Responsibilities',
     employeeDistillIdentity: 'Identity',
     employeeDistillSoul: 'Personality',
@@ -6694,6 +6874,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
       'The current task is still running. Compact context after it finishes.',
     coworkContextCompacting: 'Context compaction in progress',
     coworkContextCompactingSendBlocked: 'Context compaction is running. Please try again shortly.',
+    coworkRetryNoPayload: 'Nothing to resend. Please type your message in the input box below.',
     coworkContextAutoCompacted: 'Context compaction completed',
     coworkContextManualCompacted: 'Context compaction completed',
     coworkContextManualCompactNoop: 'No context compaction was needed',
@@ -6740,6 +6921,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkCreditQuotaBannerDescription: 'Please ask your enterprise administrator to top up to continue.',
     coworkErrorEnterpriseInsufficientBalance:
       'Insufficient balance. Ask your enterprise administrator to recharge and try again.',
+    coworkErrorEnterpriseInsufficientCredit:
+      'Your enterprise has insufficient available credits. Please contact your sales representative.',
+    coworkEnterpriseCreditBannerDescription:
+      'Retry this message once your enterprise credit is available again.',
     coworkErrorImageAttachmentTooLarge:
       'The image is too large for the current model. Compress it and try again.',    coworkErrorInputTooLong:
       'Input too long, exceeding model context limit. Please shorten the conversation and try again.',
@@ -6806,6 +6991,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
       'The NextWork engine is responding slowly and your message has not been sent. Please wait a minute or two and resend. If this happens frequently, check system memory and disk usage, and add NextWork to your antivirus allowlist.',
     coworkErrorTranscriptOversized:
       'This task history is too large. The message was not sent to protect the AI engine. Continue in a new task; the original task will be preserved.',
+    coworkErrorTranscriptProjectionRebuilding:
+      'The AI engine is reorganizing this conversation\'s records. Please resend in a few seconds; nothing from this turn is lost.',
     coworkErrorGatewayHeapOutOfMemory:
       'The local AI engine ran out of memory and is restarting automatically. This task may be too large; wait for recovery and continue in a new task.',
     coworkErrorGatewayDisconnected:
@@ -6825,8 +7012,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // family) lands on this same key, and in scheduled-task runs the user has to
     // edit the task prompt/source material, not "change the topic". Keep in sync
     // with the Chinese entry above and with the ContentFiltered classification.
-    // Changed again 2026-10-21: the retry button is gone for this failure, so the copy no
-    // longer points at it (see the Chinese entry above for the whole reasoning).
+    // Changed again 2026-10-21: the copy stopped pointing at the retry button, on the
+    // assumption that this failure had none. 2026-10-27 用户推翻 that: the button is
+    // back for every error, so the entry only states the situation (see the Chinese
+    // entry above for the whole reasoning).
     coworkErrorContentFiltered:
       'The content did not pass the model service\'s safety review, so this turn was stopped. Please adjust it and send again.',
     coworkErrorMultimodalContentUnavailable: 'Unable to read the attachment. Make sure the file is accessible and send it again.',
@@ -6891,8 +7080,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkErrorCronRateLimitExhausted: 'Too many requests — this task retried 3 times on its own and still did not get through. Try giving this task a different model, or run it again later.',
     // Same shape as the entry above: an advisory, not a to-do — and deliberately without the
     // word "retry", since the client already spent its automatic attempts. See
-    // CoworkErrorI18nKey.TurnRetriesExhausted. Keep identical to the main-process copy.
-    coworkErrorTurnRetriesExhausted: 'This turn stopped at "about to start" without actually doing the work, and several automatic continuations did not move it forward. Try giving this task a different model, or start it again later.',
+    // CoworkErrorI18nKey.TurnRetriesExhausted. "without actually doing the work" was dropped
+    // on 2026-10-28 (the detector can misfire; see main/i18n.ts for the incident).
+    // Keep identical to the main-process copy.
+    coworkErrorTurnRetriesExhausted: 'Several automatic continuations did not move this turn forward, so the answer may be incomplete. Try giving this task a different model, or start it again later.',
     // Timeout / disconnect: a neutral notice, not an error bar (2026-10-22). Never say "retry".
     // Keep identical to main/i18n.ts.
     coworkErrorModelResponseTimeoutNotice: 'The model response timed out. Try again later, or switch to a different model.',
@@ -7126,6 +7317,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     skillDetailVersion: 'Version',
     skillDetailSource: 'Source',
     skillDetailAuthor: 'Author',
+    skillDetailContent: 'Skill content',
     skillsRoot: 'Skills folder',
     skillSourcePlaceholder: 'Git URL or local path',
     downloadSkill: 'Download Skill',

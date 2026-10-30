@@ -28,9 +28,16 @@ export type PayloadKind = typeof PayloadKind[keyof typeof PayloadKind];
 
 // OpenClaw owns these payload kinds and creates their cron jobs internally.
 // They must not be exposed as editable NextWork scheduled tasks.
+//
+// 必须与引擎 `openclaw/src/cron/types.ts` 的 `isSystemOwnedCronPayloadKind`
+// 逐项对齐（引擎侧 SYSTEM_OWNED_DECLARATION_PREFIXES：heartbeat /
+// skillCollectionReview / skill-history-scan）。漏一项的后果不是「多显示一条」，
+// 而是这条系统任务被当成用户任务：显示在列表里、可点删除，删除时被引擎回
+// `system-owned monitor jobs cannot be removed by cron clients`（1027 现场）。
 export const OpenClawSystemPayloadKind = {
   Heartbeat: 'heartbeat',
   SkillCollectionReview: 'skillCollectionReview',
+  SkillHistoryScan: 'skillHistoryScan',
 } as const;
 export type OpenClawSystemPayloadKind =
   typeof OpenClawSystemPayloadKind[keyof typeof OpenClawSystemPayloadKind];

@@ -203,8 +203,10 @@ describe("skill workshop proposals", () => {
     });
     expect(getSkillsSnapshotVersion(workspaceDir)).toBeGreaterThan(beforeVersion);
     expect(applied.targetSkillFile).toBe(proposal.record.target.skillFile);
+    // 2026-10-28：`goal` / `evidence` 现在随正文渲染成「## 修订依据」段并原样进 SKILL.md
+    // （见 frontmatter.ts 的 renderProposalMarkdown 注释）。本用例只给了 goal。
     await expect(fs.readFile(applied.targetSkillFile, "utf8")).resolves.toBe(
-      '---\nname: "weather-helper"\ndescription: "Check weather before planning outdoor tasks"\n---\n\n# Weather Helper\n\nUse the weather provider before answering.\n',
+      '---\nname: "weather-helper"\ndescription: "Check weather before planning outdoor tasks"\n---\n\n# Weather Helper\n\nUse the weather provider before answering.\n\n## 修订依据\n\n**目标**：Reuse weather lookup steps\n',
     );
     await expect(
       fs.readFile(
@@ -676,10 +678,13 @@ describe("skill workshop proposals", () => {
     ).rejects.toThrow();
 
     await applySkillProposal({ workspaceDir, proposalId: proposal.record.id });
+    // 2026-10-28：`goal` / `evidence` 随正文渲染成「## 修订依据」段并进 SKILL.md。
+    // 本用例初版给了 goal=「Original goal」+ evidence=「Original evidence」，
+    // 但 v2 那次修订把 evidence 显式清空了（`evidence: ""`）⇒ 只剩 goal 那一段。
     await expect(
       fs.readFile(path.join(workspaceDir, "skills", "draftable-skill", "SKILL.md"), "utf8"),
     ).resolves.toBe(
-      '---\nname: "draftable-skill"\ndescription: "Revised proposal"\n---\n\n# Draftable\n\nLater body.\n',
+      '---\nname: "draftable-skill"\ndescription: "Revised proposal"\n---\n\n# Draftable\n\nLater body.\n\n## 修订依据\n\n**目标**：Original goal\n',
     );
   });
 

@@ -5,6 +5,7 @@ vi.mock('electron', () => ({
 }));
 
 import {
+  resolveSkillRouteLegs,
   routeTurnSkill,
   shortlistTurnSkills,
   type TurnSkillIndexEntry,
@@ -81,6 +82,117 @@ describe('routeTurnSkill', () => {
       timeoutMs: 5,
       fetchFn: fetchFn as typeof fetch,
     })).resolves.toBeNull();
+  });
+});
+
+describe('classifier-leg fallback', () => {
+  test('resolveSkillRouteLegs puts the primary first, dedupes, and drops blanks', () => {
+    expect(resolveSkillRouteLegs({
+      model: 'deepseek-v4-flash-0731',
+      fallbackModels: ['ic-model', ' ', 'ic-model-bk', 'deepseek-v4-flash-0731'],
+    })).toEqual(['deepseek-v4-flash-0731', 'ic-model', 'ic-model-bk']);
+  });
+
+  test('resolveSkillRouteLegs without an explicit list shares the classify env switch', () => {
+    const original = process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL;
+    const originalBk = process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL_BK;
+    try {
+      delete process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL;
+      delete process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL_BK;
+      expect(resolveSkillRouteLegs({ model: 'primary' })).toEqual(['primary', 'ic-model', 'ic-model-bk']);
+      // 空值 = 全部兜底腿关闭，技能路由退回单腿（与档位分类器同一个 env 语义）
+      process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL = '';
+      expect(resolveSkillRouteLegs({ model: 'primary' })).toEqual(['primary']);
+    } finally {
+      if (original === undefined) delete process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL;
+      else process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL = original;
+      if (originalBk === undefined) delete process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL_BK;
+      else process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL_BK = originalBk;
+    }
+  });
+
+  test('falls through to the next leg when the gateway rejects the primary model', async () => {
+    const fetchFn = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(init?.body as string);
+      if (body.model === 'primary') {
+        return new Response('{"error":"model not found"}', { status: 404 });
+      }
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: '{"candidateIds":["article-writer"]}' } }],
+      }), { status: 200 });
+    });
+
+    await expect(shortlistTurnSkills({
+      prompt: '帮我写一篇公众号文章',
+      index,
+      port: 1234,
+      model: 'primary',
+      fallbackModels: ['ic-model', 'ic-model-bk'],
+      fetchFn: fetchFn as typeof fetch,
+    })).resolves.toEqual([index[0]]);
+
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(fetchFn.mock.calls[1]?.[1]?.body as string).model).toBe('ic-model');
+  });
+
+  test('does not retry a leg that merely answered "no match"', async () => {
+    const fetchFn = vi.fn(async () => new Response(JSON.stringify({
+      choices: [{ message: { content: '{"candidateIds":[]}' } }],
+    }), { status: 200 }));
+
+    await expect(shortlistTurnSkills({
+      prompt: '今天天气怎么样',
+      index,
+      port: 1234,
+      model: 'primary',
+      fallbackModels: ['ic-model', 'ic-model-bk'],
+      fetchFn: fetchFn as typeof fetch,
+    })).resolves.toEqual([]);
+
+    // 空判决是有效判决 —— 换腿重问只会得到同一个答案，白烧 token
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+  });
+
+  test('does not open another leg once the shared budget is spent by a timeout', async () => {
+    const fetchFn = vi.fn((_url: string | URL | Request, init?: RequestInit) => (
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+      })
+    ));
+
+    await expect(shortlistTurnSkills({
+      prompt: '写文章',
+      index,
+      port: 1234,
+      model: 'primary',
+      fallbackModels: ['ic-model', 'ic-model-bk'],
+      timeoutMs: 5,
+      fetchFn: fetchFn as typeof fetch,
+    })).resolves.toEqual([]);
+
+    // 超时已经吃光预算：换腿只会被立刻 abort —— 兜底不许让任何一轮变慢
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+  });
+
+  test('routeTurnSkill also falls through when the primary model is rejected', async () => {
+    const fetchFn = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(init?.body as string);
+      if (body.model === 'primary') {
+        return new Response('{"error":"forbidden"}', { status: 403 });
+      }
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: '{"skillId":"stock-analyzer"}' } }],
+      }), { status: 200 });
+    });
+
+    await expect(routeTurnSkill({
+      prompt: '分析一下这只股票',
+      candidates: index.slice(0, 3),
+      port: 1234,
+      model: 'primary',
+      fallbackModels: ['ic-model'],
+      fetchFn: fetchFn as typeof fetch,
+    })).resolves.toBe('stock-analyzer');
   });
 });
 

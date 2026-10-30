@@ -12,6 +12,7 @@ type FriendlyCoworkErrorInput = {
   content?: string;
   error?: string;
   errorDetail?: unknown;
+  isPostpaid?: boolean;
   /**
    * Set by callers that *know* they are rendering an error (the error banner, an
    * error-bearing system message, an error toast). Only then is unclassified
@@ -91,9 +92,19 @@ const LOGIN_SCOPED_AUTH_ERROR_KEYS: ReadonlySet<string> = new Set([
   CoworkErrorI18nKey.OAuthInvalid,
 ]);
 
-const translateCoworkErrorKey = (key: string, providerKey?: string): string => {
-  if (key === CoworkErrorI18nKey.InsufficientBalance) {
-    return i18nService.t('coworkErrorEnterpriseInsufficientBalance');
+const translateCoworkErrorKey = (key: string, providerKey?: string, isPostpaid = false): string => {
+  if (isPostpaid && (
+    key === CoworkErrorI18nKey.InsufficientBalance
+    || key === CoworkErrorI18nKey.EnterpriseInsufficientBalance
+    || key === CoworkErrorI18nKey.EnterpriseInsufficientCredit
+    || key === CoworkErrorI18nKey.QuotaExhausted
+    || key === CoworkErrorI18nKey.FreeQuotaExhausted
+  )) {
+    return i18nService.t(CoworkErrorI18nKey.EnterpriseInsufficientCredit);
+  }
+  if (key === CoworkErrorI18nKey.InsufficientBalance
+    || key === CoworkErrorI18nKey.EnterpriseInsufficientCredit) {
+    return i18nService.t(CoworkErrorI18nKey.EnterpriseInsufficientBalance);
   }
   if (LOGIN_SCOPED_AUTH_ERROR_KEYS.has(key) && isManagedProviderKey(providerKey)) {
     return i18nService.t(CoworkErrorI18nKey.LobsterAILoginExpired);
@@ -105,15 +116,16 @@ const buildFriendlyCoworkErrorText = ({
   content,
   error,
   errorDetail,
+  isPostpaid = false,
   localizeUnclassified = false,
 }: FriendlyCoworkErrorInput): string => {
   // 受管 provider 的判据只用得到 provider 归属，先取出来给 translateCoworkErrorKey。
   const detailProviderKey = parseCoworkErrorDetail(errorDetail)?.provider;
   if (hasBalanceEvidence(errorDetail)) {
-    return translateCoworkErrorKey(CoworkErrorI18nKey.InsufficientBalance, detailProviderKey);
+    return translateCoworkErrorKey(CoworkErrorI18nKey.InsufficientBalance, detailProviderKey, isPostpaid);
   }
   const detailKey = classifyRateLimitDetail(errorDetail);
-  if (detailKey) return translateCoworkErrorKey(detailKey, detailProviderKey);
+  if (detailKey) return translateCoworkErrorKey(detailKey, detailProviderKey, isPostpaid);
 
   const normalizedContent = content?.trim() ?? '';
   const normalizedError = error?.trim() ?? '';
@@ -124,7 +136,7 @@ const buildFriendlyCoworkErrorText = ({
     ?? (normalizedError ? classifyErrorKey(normalizedError) : null)
     ?? (normalizedContent ? classifyErrorKey(normalizedContent) : null);
 
-  if (key) return translateCoworkErrorKey(key, detailProviderKey);
+  if (key) return translateCoworkErrorKey(key, detailProviderKey, isPostpaid);
 
   // Nothing classified the text. Engine copy that already reads as Chinese (its
   // own friendly messages) is shown as-is either way. Anything else is a raw
@@ -136,7 +148,7 @@ const buildFriendlyCoworkErrorText = ({
   if (localizedCandidate) return localizedCandidate;
   if (!localizeUnclassified) return content ?? error ?? '';
   if (!normalizedError && !normalizedContent) return content ?? error ?? '';
-  return translateCoworkErrorKey(CoworkErrorI18nKey.ModelRequestFailed, detailProviderKey);
+  return translateCoworkErrorKey(CoworkErrorI18nKey.ModelRequestFailed, detailProviderKey, isPostpaid);
 };
 
 /**

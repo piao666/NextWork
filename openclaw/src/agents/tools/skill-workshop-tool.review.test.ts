@@ -206,6 +206,52 @@ describe("skill_workshop review mode", () => {
     expect(proposalMutationBudget.remaining).toBe(0);
   });
 
+  // 2026-10-30 需求方口径：历史扫描只做更新，不做新建。`denyCreate` 必须同时封死
+  // 三处，否则模型照样会往 create 上撞：schema 的动作枚举、工具描述的能力清单、
+  // 以及 handler 的独立硬拦（白名单只在 proposalOnly 时才生效，不能只靠它）。
+  it("hides and rejects create when the run only updates existing skills", async () => {
+    const workspaceDir = await tempDirs.make("openclaw-skill-workshop-review-no-create-");
+    await seedLiveSkill(
+      workspaceDir,
+      "weather-planner",
+      "Plan around the weather forecast",
+      "# Weather Planner\n\nCheck weather before outdoor recommendations.\n",
+    );
+    const reviewTool = createSkillWorkshopTool({
+      workspaceDir,
+      proposalOnly: true,
+      updateProposals: true,
+      denyCreate: true,
+      proposalMutationBudget: { remaining: 3 },
+    });
+
+    const actions = (reviewTool.parameters as { properties: { action: { enum: string[] } } })
+      .properties.action.enum;
+    expect(actions).not.toContain("create");
+    expect(actions).toContain("update");
+    expect(reviewTool.description).not.toContain("patch, create,");
+    expect(reviewTool.description).toContain("Never create a new skill");
+
+    await expect(
+      reviewTool.execute("denied-create", {
+        action: "create",
+        name: "Brand New Skill",
+        description: "Should never land",
+        proposal_content: "# Brand New Skill\n",
+      }),
+    ).rejects.toThrow(/creating a new skill is not allowed|review allows only/);
+
+    // 更新这条路必须照旧通：先 read 再 update，产出 kind=update 的 pending 提案。
+    await reviewTool.execute("review-read", { action: "read", skill_name: "weather-planner" });
+    const update = await reviewTool.execute("review-update", {
+      action: "update",
+      skill_name: "weather-planner",
+      proposal_content:
+        "# Weather Planner\n\nCheck weather before outdoor recommendations.\nCheck alerts and timing.\n",
+    });
+    expect(update.details).toMatchObject({ status: "pending", kind: "update" });
+  });
+
   it("keeps a user-authored update pending when detached review tries to apply it", async () => {
     const workspaceDir = await tempDirs.make("openclaw-skill-workshop-review-apply-");
     const skillName = "operator-runbook";

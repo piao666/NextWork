@@ -47,6 +47,11 @@
   background-color: rgba(24, 24, 24, 0.9);
 }
 
+.dark .employee-page [data-employee-add]:hover {
+  background-color: color-mix(in srgb, var(--lobster-foreground) 90%, var(--lobster-background));
+  color: var(--lobster-background);
+}
+
 .employee-page [data-employee-added-entry],
 .employee-page [data-employee-add] {
   font-size: 14px;
@@ -2032,6 +2037,120 @@
 .dark .employee-category-scroll[data-right='true']::after {
   background: linear-gradient(270deg, var(--lobster-background), transparent);
 }
+
+.dark .agent-settings-modal { color: var(--lobster-text-primary); color-scheme: dark; }
+.dark .agent-settings-overlay,
+.dark .employee-delete-dialog::backdrop { background: rgba(0, 0, 0, 0.35); }
+
+.dark .employee-basic-label,
+.dark .employee-collaboration-copy strong,
+.dark .agent-settings-summary-copy strong,
+.dark .agent-settings-tabs > button.text-foreground,
+.dark .agent-settings-basic > label,
+.dark .agent-settings-model-field,
+.dark .agent-settings-im-copy strong,
+.dark .agent-settings-im-copy > .text-sm,
+.dark .employee-im-row .text-sm { color: var(--lobster-text-primary); }
+
+.dark .employee-settings-switch button,
+.dark .employee-collaboration-hint,
+.dark .employee-collaboration-copy small,
+.dark .employee-collaboration-empty,
+.dark .agent-settings-summary-copy span,
+.dark .agent-settings-tabs > button,
+.dark .agent-settings-subtabs button,
+.dark .agent-settings-editor-hint,
+.dark .agent-settings-real-skills [data-employee-skill-hint],
+.dark .agent-settings-real-skills [data-employee-skill-card] .line-clamp-2,
+.dark .agent-settings-im-hint,
+.dark .agent-settings-im-copy small,
+.dark .agent-settings-im-copy > .text-xs,
+.dark .agent-settings-im-row em,
+.dark .agent-settings-im-status > span:not(.agent-settings-im-switch),
+.dark .employee-im-hint,
+.dark .employee-im-row .text-xs,
+.dark .employee-im-panel .text-secondary\/50,
+.dark .employee-delete-dialog p,
+.dark .employee-delete-close { color: var(--lobster-text-secondary); }
+
+.dark .employee-installed-tabs,
+.dark .agent-settings-tabs,
+.dark .employee-page [data-employee-toolbar][data-employee-installed='true'],
+.dark .employee-collaboration-check,
+.dark .employee-collaboration-empty { border-color: var(--lobster-border); }
+.dark .employee-installed-tab-list > button[data-active=true]::after,
+.dark .agent-settings-tab-indicator { background: var(--lobster-text-primary); }
+
+.dark .employee-basic-input,
+.dark .employee-basic-textarea,
+.dark .employee-settings-editor textarea,
+.dark .agent-settings-field input,
+.dark .agent-settings-field textarea,
+.dark .agent-settings-editor-input textarea,
+.dark .agent-settings-real-skills [data-employee-skill-search] input,
+.dark .agent-settings-real-skills [data-employee-skill-card],
+.dark .agent-settings-im-row,
+.dark .employee-collaboration-row {
+  border-color: var(--lobster-border);
+  background: var(--lobster-surface);
+  color: var(--lobster-text-primary);
+}
+.dark .employee-basic-input:focus,
+.dark .employee-basic-textarea:focus,
+.dark .employee-settings-editor textarea:focus,
+.dark .agent-settings-field input:focus,
+.dark .agent-settings-field textarea:focus,
+.dark .agent-settings-editor-input textarea:focus,
+.dark .agent-settings-real-skills [data-employee-skill-search] input:focus { border-color: var(--lobster-primary); }
+.dark .employee-basic-input::placeholder,
+.dark .employee-basic-textarea::placeholder,
+.dark .employee-settings-editor textarea::placeholder,
+.dark .agent-settings-field input::placeholder,
+.dark .agent-settings-field textarea::placeholder,
+.dark .agent-settings-editor-input textarea::placeholder { color: var(--lobster-text-muted); }
+.dark .agent-settings-real-skills [data-employee-skill-card]:hover { border-color: var(--lobster-text-muted); }
+.dark .agent-settings-real-skills [data-employee-skill-card] .text-foreground { color: var(--lobster-text-primary); }
+
+.dark .employee-basic-count { color: var(--lobster-text-secondary); }
+.dark .employee-settings-count,
+.dark .agent-settings-field small,
+.dark .agent-settings-editor-input small {
+  background: var(--lobster-surface-raised);
+  color: var(--lobster-text-secondary);
+}
+.dark .agent-settings-subtabs,
+.dark .agent-settings-folder-field > div > div:hover,
+.dark .employee-collaboration-row:hover,
+.dark .employee-collaboration-row[aria-pressed='true'],
+.dark .employee-collaboration-avatar,
+.dark .employee-avatar-option { background: var(--lobster-surface-raised); }
+.dark .employee-settings-switch button[aria-pressed='true'],
+.dark .agent-settings-subtabs button[aria-selected='true'] {
+  background: var(--lobster-surface);
+  color: var(--lobster-text-primary);
+}
+.dark .employee-avatar-upload { color: var(--lobster-text-secondary); }
+.dark .employee-avatar-switch { background: var(--lobster-surface); color: var(--lobster-text-primary); }
+.dark .employee-avatar-picker { box-shadow: inset 0 0 0 0.5px var(--lobster-border), 0 4px 12px rgba(0, 0, 0, 0.08); }
+
+.dark .agent-settings-real-skills [data-employee-skill-toggle],
+.dark .my-employee-skill-picker [data-employee-skill-toggle],
+.dark .agent-settings-im-switch,
+.dark [data-employee-im-toggle] { background: var(--lobster-text-muted); }
+.dark .agent-settings-real-skills [data-employee-skill-toggle][aria-pressed='true'],
+.dark .my-employee-skill-picker [data-employee-skill-toggle][aria-pressed='true'],
+.dark .agent-settings-im-switch[aria-checked='true'],
+.dark [data-employee-im-toggle='true'],
+.dark .employee-collaboration-row[aria-pressed='true'] .employee-collaboration-check {
+  border-color: var(--lobster-primary);
+  background: var(--lobster-primary);
+}
+.dark .employee-form-actions button { background: var(--lobster-surface-raised); color: var(--lobster-text-primary); }
+.dark .employee-form-actions button:last-child,
+.dark .agent-settings-save { background: var(--lobster-text-primary); color: var(--lobster-background); }
+.dark .agent-settings-delete { background: var(--lobster-surface); border-color: var(--lobster-destructive); color: var(--lobster-destructive); }
+.dark .employee-delete-dialog .employee-form-actions button.employee-delete-confirm { background: var(--lobster-destructive); color: var(--lobster-destructive-foreground); }
+.dark .agent-settings-im-list { scrollbar-color: var(--lobster-scroll-thumb) transparent; }
 
 @container employee-page (max-width: 760px) {
   .employee-page [data-employee-search-toggle] {

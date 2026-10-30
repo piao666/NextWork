@@ -52,7 +52,7 @@
  * coworkAutoFailover.ts.
  */
 
-import { isProviderRateLimitText } from '../../../common/coworkErrorClassify';
+import { classifyErrorKey, CoworkErrorI18nKey, isDeterministicLinkFailureCode, isProviderRateLimitText } from '../../../common/coworkErrorClassify';
 import { isRetiredServerModelText, PROVIDER_LOBSTERAI_SERVER } from './coworkAutoFailover';
 
 /** Auto retry is on by default (兜底要的就是默认生效). Opt out for an
@@ -263,6 +263,16 @@ export type TurnRetryEligibilityInput = {
    * looksLikeDeferredExecutionPromise。
    */
   stalledWithoutToolCall?: boolean;
+  /**
+   * 谎称已落盘：本轮正文宣告「文件已保存至 X」，而这一轮**没有任何具备写盘能力的
+   * 工具调用**（写文件类与 shell/exec 类都算有，见 adapter 的
+   * hasTurnDiskWriteCapableToolCall）—— 产物实际上并不存在。
+   *
+   * 与 `stalledWithoutToolCall` 是**同族但不同形态**：那条是「说要做却没做」（将来时），
+   * 这条是「说做完了其实没做」（完成态谎报）。引擎两种都报 isError=false，所以同样
+   * 只能由客户端自己判定。判据见 looksLikeUnbackedFileWriteClaim。
+   */
+  unbackedFileWriteClaim?: boolean;
 };
 
 /**
@@ -335,7 +345,76 @@ export function classifyTurnRetryFailure(
   // 只在明确知道重试无意义时才排除）应当进重试集合 —— 重发的是「从中断处继续」，
   // 不是重放。放在最后：真实的错误文本 / stopReason=error 一律优先按原分类走。
   if (input.stalledWithoutToolCall) return 'retryable';
+  // 谎称已落盘（2026-10-29）：与上面那条同族 —— 引擎同样报「一切正常」，但这一轮
+  // **明确没拿到结果**（产物根本不存在）。重发的是「从中断处继续」，这个场景里模型
+  // 会看到自己上一跳已经宣告过「已保存」、而工具记录里没有 write，于是去补那次写盘
+  //（现场用户追问后模型正是这么自愈的：「I didn't actually write the file to disk …
+  // let me write it now」）。
+  if (input.unbackedFileWriteClaim) return 'retryable';
   return null;
+}
+
+/**
+ * 这一轮失败是不是「这条路根本不通」—— 不通时**一步预算都不该烧**（2026-10-28）。
+ *
+ * 现场（诊断包 b2b0956d，测试做断网测试）：整机断网后同一形态在三个会话里逐字
+ * 重演同一条链 ——
+ *
+ *   turn failed (error=HTTP 503: Token proxy upstream error: ERR_NAME_NOT_RESOLVED)
+ *   → 同模型重试 1/3、2/3、3/3（1s / 2s / 4s 退避）
+ *   → 换模型（step 4/6）→ 新模型上又 1/3、2/3（step 5、6/6）
+ *   → re-drive failed → give-up reason=total-budget
+ *
+ * 也就是**明知网断了，还是把整个会话的 6 步预算在 7 秒内烧光**。断网不是抖动：
+ * 网卡回来之前，重试多少次、换多少个模型，走的是同一条不通的路。烧光预算之后
+ * 还有一个更坏的后果 —— `totalStepsUsed` 是**会话级累计、成功不清零**的，用户
+ * 把网接回来再发一条，自愈链一上来就是「预算用尽」，连一次都不再试。这一半
+ * （累计预算不清零）是另一件事，本次刻意没动。
+ *
+ * ── 判据（2026-10-28 第二版：链路码自证，不再要求 `isOnline()===false`）──────
+ *
+ * 第一版是「本机明确离线 ∧ 错误是网络类」的两步与，理由是 `net.isOnline()` 报 true
+ * 时信息量为零。但真机短路验证（18:45 那轮）把这条判据打穿了：**只挂 DNS 时
+ * `isOnline()` 恒为 true**，于是闸门一次都没生效（日志里是
+ * `reason=total-budget`，本该是 `reason=offline`），6 步照旧烧光。
+ *
+ * 第二版把「**确定性链路码**」本身当成充分条件（码表见
+ * `coworkErrorClassify.isDeterministicLinkFailureCode`，只认 DNS 解析失败 / 网卡级
+ * 断链 / 路由不可达这一小撮，不含 `ECONNREFUSED` 这类「可能上游自己挂了」的码）：
+ *
+ *   - 这类失败**要么由本机决定**（DNS 配置、网卡状态），**要么由整条路由决定**，
+ *     跟「选哪个模型」「重发第几次」无关 —— proxy 的 upstreamUrl 全来自同一个
+ *     `apiUrl` 域名（见 openclawTokenProxy 的 isNewAPI 分支），解析不出去时换任何
+ *     模型解析的都是同一个域名，重试必同败；
+ *   - 短时间的 DNS 抖动当然有可能自愈，但那属于**用户重发一次**就能验证的事，
+ *     不该拿会话级预算替它试六次 —— 六次全撞同一堵墙的代价是「网接回来后这条
+ *     会话预算已空」，比一次诚实的「网络连接失败」重得多。
+ *
+ * `isOnline()===false` 仍保留，作为**加强路径**：本机明确没链路时，整张
+ * `NetworkError` 表（含 `ECONNREFUSED` / `ETIMEDOUT`）都算「这条路不通」——
+ * 那时连本机 proxy 都够不着，换模型同样无意义。反过来**不能**用它判「在线就
+ * 重试」，那会在有网现场多一道无意义的门槛（报 true 什么都不说明，见上）。
+ *
+ * 结构化那两位（`dns` / `proxy`）也自证：那是引擎**在字段里点名**了网络原因
+ *（`dns` = 解析 provider 端点失败、`proxy` = 代理/隧道配置拦住），可信度不低于
+ * 文本，且这两种形态的错误文本常被引擎替换成通用模板。
+ */
+export function isOfflineNetworkFailure(
+  input: Pick<TurnRetryEligibilityInput, 'errorMessage' | 'providerRuntimeFailureKind'>,
+  isOnline: boolean,
+): boolean {
+  const kind = input.providerRuntimeFailureKind?.trim();
+  if (kind === 'dns' || kind === 'proxy') return true;
+  const message = input.errorMessage?.trim();
+  // ① 确定性链路码：自证，不看 `isOnline()`（见上，第一版就是被这一位打穿的）。
+  if (isDeterministicLinkFailureCode(message)) return true;
+  // ② 本机明确离线：放宽到整张网络表（此时连本机 proxy 都够不着，换模型同败）。
+  //    `isOnline()` 报 true 时**不下任何结论**，直接放行给原自愈链。
+  if (!isOnline) {
+    if (!message) return false;
+    return classifyErrorKey(message) === CoworkErrorI18nKey.NetworkError;
+  }
+  return false;
 }
 
 /** 放弃自动自愈的原因 —— 只用来写日志，让线上能区分「为什么没兜」。 */
@@ -343,7 +422,16 @@ export type TurnRetryGiveUpReason =
   | 'not-eligible'
   | 'account'
   | 'total-budget'
-  | 'switch-not-allowed';
+  | 'switch-not-allowed'
+  /**
+   * 这条路根本不通（见 isOfflineNetworkFailure）—— 断网 / DNS 挂了 / 路由不可达。
+   * **刻意不走 `resolveTurnRetryPlan`**：那个函数只回答「按预算该怎么走」，而这一位
+   * 是「路根本不通」，与预算无关 —— 判据要读 `net.isOnline()` 这个 electron 依赖，
+   * 塞进纯模块会把它的可测性毁掉。由此它只出现在调用方的
+   * `notRetrying('offline', …)` 日志里，而**不**出现在 `TurnRetryPlan` 的 give-up
+   * 分支上；加在这里是为了让「放弃自愈的原因」只有一处出处，grep 得到全集。
+   */
+  | 'offline';
 
 export type TurnRetryPlan =
   | { action: 'retry-same-model'; attempt: number; maxAttempts: number; delayMs: number }
@@ -458,9 +546,39 @@ export function buildTurnRecoveryPrompt(originalPrompt: string): string {
  * （模型还得再解释一遍「已完成」），那比漏判更伤。
  */
 const DEFERRED_PROMISE_TAIL_WINDOW = 160;
-/** 将来时承诺引导词 —— 模型用它们引出「下一步要动手」。 */
+/**
+ * 将来时承诺引导词 —— 模型用它们引出「下一步要动手」。
+ *
+ * **必须带第一人称主语，或落在句界之后**（2026-10-28 客户机 TWT 现场收窄）。
+ *
+ * 病灶：`先把／先去／先看／…` 那一串原先**不带主语**，于是把「面向用户的建议句」
+ * 也吃成了模型自述。现场（会话 2b336b16，上门服务专员 + 手选 qwen3.6-flash）
+ * 这一轮 43 秒就答完了，答案是完整正确的一条：
+ *
+ *   不可以。资料不齐时不得上门。依据：禁止规则（A-FORBID-01）…
+ *   建议**今天先把**所需资料清单核对一遍，补齐后再前往。
+ *
+ * 最后那句的主语是**客户**，`先把` 却命中 ⇒ 判「只承诺不执行」⇒ 同模型重驱 3 次
+ * （日志 18:08:42 / 48 / 53 三条 `turn failed (error=)`，每次入库 125 字符，与首轮
+ * 那条 203 字符正文的末段逐字相同）⇒ 用户看到同一段答案刷了 4 遍 ⇒ 预算烧完落
+ * `switch-not-allowed`，还叠一条「停在『准备开始』上、没真正往下做」的提示 ——
+ * 而这一轮其实早就做完了（那条提示的文案已于同日改口，见 `main/i18n.ts` 的
+ * `coworkErrorTurnRetriesExhausted`：这条链路**不保证**真没做事，不能替用户下结论）。
+ *
+ * 收窄方式：`先…` 只在**句界之后**才算（`^`、`。`、`！`、`？`、`\n`、`；`）——
+ * 模型自述的典型形态就是句首独立一段「先解包蓝版。」；而「建议今天**先**把清单
+ * 核对一遍」里 `先` 前面是「今天」，不是句界，不命中。
+ *
+ * **刻意不认「，」和「：」当句界**：「建议：先把清单核对一遍」是同一误判的另一种
+ * 写法（主语仍是用户）。模型真自述时也很少只有一个孤零零的「先…」分句 —— 那种
+ * 形态漏判只是少一次自动续写，符合本文件「取窄更安全」的取舍。
+ *
+ * `让我|我来|接下来|下面我` 四位**原样保留**：它们本身已含第一人称或强前指语义，
+ * 10-22 那次 PPT 现场就是靠它们命中的，别顺手一起改（改了没有证据支撑，只会削弱
+ * 一条已经验证过的判据）。
+ */
 const DEFERRED_PROMISE_MARKERS =
-  /(?:让我|我来|接下来|下面我|先(?:把|去|来|解|看|写|做|处理|构造|生成|执行|打包|跑|试|规划|整理|提取|读))/;
+  /(?:让我|我来|接下来|下面我|(?:^|[。！？\n；])\s*先(?:把|去|来|解|看|写|做|处理|构造|生成|执行|打包|跑|试|规划|整理|提取|读))/;
 /** 完成态标记 —— 尾部出现它们就说明这是收工总结，不是承诺。 */
 const DEFERRED_PROMISE_COMPLETION_MARKERS =
   /(?:已完成|已全部|已经完成|完成了|搞定了|做好了|改好了|打包完成|已生成|已更新|已交付|已保存|已输出)/;
@@ -470,4 +588,54 @@ export function looksLikeDeferredExecutionPromise(text: string): boolean {
   if (!tail) return false;
   if (DEFERRED_PROMISE_COMPLETION_MARKERS.test(tail)) return false;
   return DEFERRED_PROMISE_MARKERS.test(tail);
+}
+
+/**
+ * 「谎称已经落盘」判据（2026-10-29 客户机 23265 现场）。
+ *
+ * 现场（会话 ed3e0f60，「数据跨境流动规定」调研）：第一轮 15:57:49 起跑，全程只用了
+ * `web_search` / `web_fetch`，**零 `write`**，却在 16:00:28 的收尾里写了
+ *   「文件已保存至：`C:\Users\23265\Desktop\NextWork\数据跨境流动规定_三类企业影响分析.md`」
+ * 用户 16:07:53 追问「文件放哪里了，为啥没有」，模型下一条 thinking 自认
+ *   「But I didn't actually write the file to disk - I only stated it in the response.」
+ * 然后 16:09:01 才真的 `write` 落盘 14786 字节 —— 也就是说**用户不问，这份产物就不存在**。
+ *
+ * 为什么不能复用 looksLikeDeferredExecutionPromise：那条判据的排除表
+ * `DEFERRED_PROMISE_COMPLETION_MARKERS` 里**刻意含 `已保存`**（它要用完成态标记把
+ * 「收工总结」排除掉，否则每个正常收尾都会被当成承诺重驱一轮）。谎报恰恰长着完成态的
+ * 面孔，撞在这条排除上必被判成「正常收尾」。改那张表会削弱一条已经真机验证过的判据，
+ * 所以另立一条。
+ *
+ * 判据刻意**取窄**，两道同时成立才算：
+ *   1. 有完成态的落盘动词（已保存至 / 已写入 / 已导出到 / saved to …）；
+ *   2. 同一窗口里有**形似具体文件**的目标 —— 带盘符的绝对路径，或带产物类扩展名的文件名。
+ * 只写「以上内容已保存」而不给位置的一律不算（那更像虚指的收工总结）；判宽了会给一个
+ * 真写完的轮次白追一轮，那比漏判更伤 —— 与本文件既有取舍一致。
+ *
+ * ⚠️ 这条判据**只管文本**，判不出「到底写没写」。真正的硬证据是工具调用记录，
+ * 由调用点（openclawRuntimeAdapter 的 hasTurnDiskWriteCapableToolCall）配成与：文本命中 ∧
+ * 本轮零写文件工具，才认定为谎报。单用这一条必然误伤「上一轮写的文件、这一轮复述位置」。
+ */
+const UNBACKED_WRITE_CLAIM_TAIL_WINDOW = 240;
+/**
+ * 完成态的落盘动词 —— 模型用它宣告「东西已经在磁盘上了」。
+ *
+ * 「已保存 / 已生成」的裸形态**必须收**：模型最常见的写法就是「已生成报告.md」「已保存
+ * report.md」，不带「至／到」。收宽一点在这里是安全的 —— 同一条判据还要求同一个窗口里
+ * 出现形似具体文件的目标（见下一条），「以上内容已保存」这类虚指仍然不会命中。
+ */
+const UNBACKED_WRITE_CLAIM_VERB =
+  /(?:已保存(?:至|到|为)?|已写入|已导出(?:至|到)?|已生成(?:至|到)?|保存至|保存到|saved to|written to)/i;
+/**
+ * 落盘目标必须形似**具体文件**：带盘符的绝对路径，或带产物类扩展名的文件名。
+ * 扩展名只列会被当成「交付物」的那几种，别把 `.log` / `.tmp` 这类流水账放进来自找麻烦。
+ */
+const UNBACKED_WRITE_CLAIM_TARGET =
+  /(?:[A-Za-z]:[\\/])|(?:[^\s'"`，。；、）)）]*\.(?:md|markdown|txt|xlsx?|docx?|pptx?|pdf|csv|json|html?|png|jpe?g|zip)\b)/i;
+
+export function looksLikeUnbackedFileWriteClaim(text: string): boolean {
+  const tail = text.trimEnd().slice(-UNBACKED_WRITE_CLAIM_TAIL_WINDOW);
+  if (!tail) return false;
+  if (!UNBACKED_WRITE_CLAIM_VERB.test(tail)) return false;
+  return UNBACKED_WRITE_CLAIM_TARGET.test(tail);
 }

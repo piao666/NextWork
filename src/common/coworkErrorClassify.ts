@@ -101,6 +101,29 @@ export const CoworkErrorI18nKey = {
   ModelRequestFailed: 'coworkErrorModelRequestFailed',
   ServerError: 'coworkErrorServerError',
   TranscriptOversized: 'coworkErrorTranscriptOversized',
+  /**
+   * 引擎的 SQLite transcript 投影正在后台重建，这一轮读不到就绪的投影。
+   *
+   * 引擎原文（`SessionTranscriptProjectionUnavailableError`，
+   * openclaw/src/config/sessions/session-transcript-projection-error.ts）：
+   *   `Session transcript projection is rebuilding: <sessionId>`
+   *
+   * 它**不是**模型/额度/网络问题，也**不是**上下文溢出：引擎在
+   * `withCurrentProjectionSnapshot()` 里 fail-fast，同时已经
+   * `startSessionTranscriptIndexReconcile()` 排好了后台 reconcile，几秒内自愈。
+   * 正确的用户动作只有「稍等重试」。
+   *
+   * 2026-10-29 线上现场（诊断包 c61c1563，13 页 PPT 逐页 2K 出图，会话 367 条）：
+   * 两次完整触发链都是「mid-turn 预检判溢出 → 选 truncate_tool_results_only →
+   * 持久化侧 truncatedCount=0（无事可做）→ early recovery 仍报 handled 并重试 →
+   * 引擎没打 owned 标记 ⇒ dispatch 不等投影 ⇒ 抛这句」。原本这句在 ERROR_RULES
+   * 里一条规则都认不出，落到兜底 ModelRequestFailed「模型请求失败…」，
+   * 用户照着「检查模型配置 / 换模型」查完全是白费。
+   *
+   * ⚠️ 治本在引擎侧（那两处已同批修掉），这条只是**别再说错方向**。
+   * 文案刻意不提「历史过大」：那句会把用户支去新建对话，而这里重试就能继续。
+   */
+  TranscriptProjectionRebuilding: 'coworkErrorTranscriptProjectionRebuilding',
   GatewayHeapOutOfMemory: 'coworkErrorGatewayHeapOutOfMemory',
   FileWriteFailed: 'coworkErrorFileWriteFailed',
   ContentFiltered: 'coworkErrorContentFiltered',
@@ -303,6 +326,7 @@ export const CoworkErrorI18nKey = {
   CouldNotProcessPdf: 'coworkErrorCouldNotProcessPdf',
   EngineNotReady: 'coworkErrorEngineNotReady',
   EnterpriseInsufficientBalance: 'coworkErrorEnterpriseInsufficientBalance',
+  EnterpriseInsufficientCredit: 'coworkErrorEnterpriseInsufficientCredit',
   GatewayDisconnected: 'coworkErrorGatewayDisconnected',
   GatewayDraining: 'coworkErrorGatewayDraining',
   ImageAttachmentTooLarge: 'coworkErrorImageAttachmentTooLarge',
@@ -593,8 +617,65 @@ const OAUTH_TOKEN_PATTERN = String.raw`(?:oauth|access|refresh|bearer|id)[_ -]?t
  * → 说成「服务端出现错误，请稍后重试。」，把用户和对接方一起送去查后端；后端
  * 翻完消费记录才发现那个时段一笔请求都没有（2026-10-19 客户诊断包 992153c9，
  * 为此来回查了两轮）。
+ *
+ * `ERR_NAME_NOT_RESOLVED` 是 2026-10-28 补的（诊断包 b2b0956d，断网测试现场）。
+ * 它是**整机断网 / DNS 不可用**时 Chromium 最先吐的那个码，比
+ * `ERR_INTERNET_DISCONNECTED` 更常出现 —— 网卡还在、只是解析不出去，就是它。
+ * 10-19 那次补了 INTERNET_DISCONNECTED / NETWORK_CHANGED 却漏了这一个，于是同一类
+ * 失败换了个码就重新掉进下面那条 `\b50[023]\b`：
+ *
+ *   proxy 原文 `HTTP 503: Token proxy upstream error: ERR_NAME_NOT_RESOLVED`
+ *   → 补之前 classifyErrorKey = coworkErrorServerError（「服务端出现错误」）
+ *   → 补之后 classifyErrorKey = coworkErrorNetworkError（「连接中断」）
+ *
+ * 两句话差的不是措辞，是**排查方向**：断网现场被说成服务端错误，用户和对接方会一起
+ * 去查后端，而那个时段后端一笔请求都没收到（10-19 已经为同一形态踩过一轮，见上）。
+ * ⚠️ 加码之前先看这里有没有对应的单测：这条码在 proxy 的
+ * `TRANSIENT_UPSTREAM_CONNECT_ERROR_CODES` 里也有，两处口径必须一致。
  */
-const UNAVAILABLE_NETWORK_CODE_PATTERN = String.raw`(?:ECONNREFUSED|ECONNRESET|ECONNABORTED|ENOTFOUND|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|EAI_AGAIN|ERR_INTERNET_DISCONNECTED|ERR_NETWORK_CHANGED|UND_ERR_[A-Z_]+)`;
+const UNAVAILABLE_NETWORK_CODE_PATTERN = String.raw`(?:ECONNREFUSED|ECONNRESET|ECONNABORTED|ENOTFOUND|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|EAI_AGAIN|ERR_INTERNET_DISCONNECTED|ERR_NAME_NOT_RESOLVED|ERR_NETWORK_CHANGED|UND_ERR_[A-Z_]+)`;
+
+/**
+ * 上面那张码表里**能自证「这条路本身不通」**的一小撮（2026-10-28 加）。
+ *
+ * 用途只有一个：断网闸门（`coworkTurnRecovery.isOfflineNetworkFailure`）与错误文案
+ * 优先级（`openclawRuntimeAdapter.classifyOpenClawSafeRuntimeErrorMetadata`）要挑出
+ * 「重试必同败」的失败。**它不参与 `classifyErrorKey` 的归类** —— 归类仍用上面那张
+ * 宽表（`ECONNREFUSED` 之类也该说「连接中断」，只是不该据此判死重试）。
+ *
+ * 为什么这七个能自证、而 `ECONNREFUSED / ECONNRESET / ETIMEDOUT / UND_ERR_*` 不能：
+ *
+ *   本组全是**解析 / 链路可达性**层面的失败 —— 名字都解析不出来（
+ *   `ERR_NAME_NOT_RESOLVED` / `ENOTFOUND` / `EAI_AGAIN`）、网卡级就没有链路
+ *   （`ERR_INTERNET_DISCONNECTED` / `ERR_NETWORK_CHANGED`）、或者路由到不了对端
+ *   （`ENETUNREACH` / `EHOSTUNREACH` / `ERR_ADDRESS_UNREACHABLE`）。这三类要么由
+ *   **本机**决定（DNS 配置 / 网卡状态），要么由**整条路由**决定，跟「选哪个模型」
+ *   「重发第几次」无关：proxy 的 upstreamUrl 全来自同一个 `apiUrl` 域名
+ *   （见 openclawTokenProxy 的 isNewAPI 分支），换模型解析的仍是同一个域名。
+ *
+ *   而 `ECONNREFUSED` / `ECONNRESET` / `ETIMEDOUT` / `UND_ERR_*` 说的是「连上了、
+ *   然后出问题」—— 对端进程没起来、连接被重置、握手超时，这三种既可能是本机网络，
+ *   也可能是**上游那台机器自己挂了 / 正在重启**。后者重试是有效的（本仓 1009 那次
+ *   `503 无可用渠道` 就是这么自愈的），所以它们只归类文案、不当判死依据。
+ *
+ * ⚠️ 与 proxy 的 `TRANSIENT_UPSTREAM_CONNECT_ERROR_CODES` **不是同一个集合、也不该
+ * 合并**：那张表回答「这个连接错误值不值得在 proxy 层立刻重发一次」（宽，含
+ * ECONNREFUSED），本表回答「这条路是不是确定不通」（窄）。改任一张前先看这里的理由。
+ */
+const DETERMINISTIC_LINK_FAILURE_CODE_PATTERN = String.raw`(?:ERR_NAME_NOT_RESOLVED|ENOTFOUND|EAI_AGAIN|ERR_INTERNET_DISCONNECTED|ERR_NETWORK_CHANGED|ENETUNREACH|EHOSTUNREACH|ERR_ADDRESS_UNREACHABLE)`;
+
+const DETERMINISTIC_LINK_FAILURE_CODE_RE = new RegExp(DETERMINISTIC_LINK_FAILURE_CODE_PATTERN, 'i');
+
+/**
+ * 这段文本里有没有「确定不通」的链路码（见上面那张表的注释）。
+ *
+ * 调用方用它做**判死依据**（不再重试 / 不再换模型），所以它只认本机或整条路由
+ * 决定的那几个码，任何「可能是上游自己挂了」的码都不在此列。
+ */
+export function isDeterministicLinkFailureCode(text: string | null | undefined): boolean {
+  if (!text) return false;
+  return DETERMINISTIC_LINK_FAILURE_CODE_RE.test(text);
+}
 
 const ERROR_RULES: Array<[RegExp, string]> = [
   // 定时任务「这一轮压根没跑」（引擎的本地模型代理 preflight 失败）。
@@ -835,6 +916,13 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   [/该模型正在进行任务能力验证/, CoworkErrorI18nKey.ModelUnavailable],
   // Gateway / connection issues
   [new RegExp(OpenClawTranscriptSafetyErrorCode.ActiveTranscriptOversized, 'i'), CoworkErrorI18nKey.TranscriptOversized],
+  // transcript 投影正在重建（见 CoworkErrorI18nKey.TranscriptProjectionRebuilding）。
+  // 引擎原文 `Session transcript projection is rebuilding: <sessionId>`，是可重试的
+  // 瞬时态：reconcile 已经在后台跑，等几秒再来就好。落点必须在下面那几条
+  // `gateway.*` / 兜底规则之前 —— 它既不含 gateway 也不含 unknown，但把它放表尾会让
+  // 将来任何含 `session` 的宽规则抢答。也不与 TranscriptOversized 那条重叠：
+  // 那边认的是 `OPENCLAW_ACTIVE_TRANSCRIPT_OVERSIZED` 这个错误码。
+  [/session transcript projection is rebuilding|transcript projection (?:is )?(?:being )?rebuil|projection.*needs? reconcile/i, CoworkErrorI18nKey.TranscriptProjectionRebuilding],
   [new RegExp(`gatewayFailureKind=${OpenClawGatewayFailureKind.HeapOutOfMemory}|JavaScript heap out of memory`, 'i'), CoworkErrorI18nKey.GatewayHeapOutOfMemory],
   [/gateway request timeout for sessions\.patch/i, 'coworkGatewaySessionSyncTimeout'],
   [/gateway.*disconnect|client disconnected/i, 'coworkErrorGatewayDisconnected'],

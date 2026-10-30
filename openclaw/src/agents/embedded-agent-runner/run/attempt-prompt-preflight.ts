@@ -124,6 +124,11 @@ export function handleEmbeddedAttemptMidTurnPrecheck(input: {
       // The mid-turn estimate sees the in-memory prompt view, while persisted
       // recovery may already have capped the same tool results. Retry without
       // manufacturing compaction when the persisted branch has nothing to trim.
+      //
+      // This retry does not shrink anything, so it must not be free: the outer
+      // loop charges it to the recovery budget (see resolveRunRetryKind). It still
+      // waits for the projection this run owns before dispatching — an unbounded,
+      // wait-free retry is what failed the whole turn in the 2026-10-29 PPT session.
       logMidTurnPrecheck(
         request.route,
         `handled=true truncatedCount=0 truncateSkippedReason=${truncationResult.reason}`,

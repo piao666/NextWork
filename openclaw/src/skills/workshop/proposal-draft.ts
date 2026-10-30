@@ -56,6 +56,11 @@ export function prepareSkillProposalDraft(input: {
     assertProposalDescriptionWithinLimit(input.description);
     assertProposalContentWithinLimit(input.content, input.maxSkillBytes);
     const supportFiles = prepareSkillProposalSupportFiles(input.supportFiles);
+    // `goal` / `evidence` 也进 PROPOSAL.md（2026-10-28）：它们原先只存 record 元数据，
+    // 于是「只改依据」的修订在 draft 正文上零差异 —— apply 到 SKILL.md 变成空操作，
+    // 看板详情、技能页两处都看不到用户的改动。渲染细节见 frontmatter.ts。
+    const goal = normalizeOptionalString(input.goal);
+    const evidence = normalizeOptionalString(input.evidence);
     const content = renderProposalMarkdown({
       name: input.name,
       description: input.description,
@@ -63,9 +68,9 @@ export function prepareSkillProposalDraft(input: {
       fallbackFrontmatterContent: input.fallbackFrontmatterContent,
       version: input.version,
       date: input.date,
+      goal,
+      evidence,
     });
-    const goal = normalizeOptionalString(input.goal);
-    const evidence = normalizeOptionalString(input.evidence);
     const scan = scanProposalBundle(content, supportFiles, [
       ...(input.secretScanMetadata ?? []),
       { file: "description", content: input.description },

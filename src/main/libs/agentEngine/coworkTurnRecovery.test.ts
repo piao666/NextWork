@@ -3,13 +3,15 @@ import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 import {
   buildTurnRecoveryPrompt,
   classifyTurnRetryFailure,
+  isOfflineNetworkFailure,
   isTurnRecoveryEnabled,
   looksLikeDeferredExecutionPromise,
+  looksLikeUnbackedFileWriteClaim,
   resolveTurnRecoveryDelayMs,
   resolveTurnRecoveryMaxSteps,
   resolveTurnRetryBackoffMs,
-  resolveTurnRetryMaxAttemptsPerModel,
   resolveTurnRetryDelayMs,
+  resolveTurnRetryMaxAttemptsPerModel,
   resolveTurnRetryPlan,
 } from './coworkTurnRecovery';
 
@@ -405,6 +407,82 @@ describe('buildTurnRecoveryPrompt 恢复提示', () => {
 });
 
 /**
+ * 断网闸门（2026-10-28 诊断包 b2b0956d 断网测试现场）。
+ *
+ * 锁三件事：① **确定性链路码自证** —— 不必等 `isOnline()===false`（2026-10-28 真机
+ * 短路验证证明「只挂 DNS」时它恒为 true，第一版闸门一次都没生效）；② 本机明确离线时
+ * 放宽到整张网络表；③ 引擎把 DNS 失败说成 timeout（本现场就是
+ * `errorKind/stopReason:"timeout"`）不影响判据 —— 它只读原文与结构化的 dns/proxy 两位。
+ *
+ * ⚠️ 用例 ② 曾经是「在线就一律放行」，那条口径已被真机推翻，别再改回去。
+ */
+describe('isOfflineNetworkFailure 断网闸门', () => {
+  const offlineError = 'HTTP 503: Token proxy upstream error: ERR_NAME_NOT_RESOLVED';
+
+  test('现场原文 + 本机离线 → 拦（一步预算都不烧）', () => {
+    expect(isOfflineNetworkFailure({ errorMessage: offlineError }, false)).toBe(true);
+    expect(isOfflineNetworkFailure(
+      { errorMessage: 'net::ERR_INTERNET_DISCONNECTED' },
+      false,
+    )).toBe(true);
+  });
+
+  test('同样原文但本机在线 → 仍然拦（链路码自证，不看 isOnline）', () => {
+    // 2026-10-28 真机短路验证：只挂 DNS 时 net.isOnline() 恒为 true，第一版
+    // 「require isOnline=false」的闸门一次都没生效，6 步预算照旧烧光
+    //（日志 reason=total-budget 而非 offline）。DNS 解析不出去时换任何模型解析的
+    // 都是同一个 apiUrl 域名，重试必同败。
+    expect(isOfflineNetworkFailure({ errorMessage: offlineError }, true)).toBe(true);
+    expect(isOfflineNetworkFailure({ errorMessage: 'getaddrinfo ENOTFOUND api.x.com' }, true)).toBe(true);
+    expect(isOfflineNetworkFailure({ errorMessage: 'EAI_AGAIN' }, true)).toBe(true);
+    expect(isOfflineNetworkFailure({ errorMessage: 'connect ENETUNREACH 1.2.3.4:443' }, true)).toBe(true);
+  });
+
+  // 「连上了、然后出问题」这一类**不能**自证：ECONNREFUSED / ECONNRESET / ETIMEDOUT
+  // 既可能是本机网络，也可能是上游那台机器自己挂了 / 正在重启 —— 后者重试是有效的
+  //（本仓 1009 那次 `503 无可用渠道` 就是这么自愈的）。
+  test('可疑但不定性的连接错误 + 本机在线 → 不拦，照旧走自愈链', () => {
+    expect(isOfflineNetworkFailure({ errorMessage: 'connect ECONNREFUSED 127.0.0.1:443' }, true)).toBe(false);
+    expect(isOfflineNetworkFailure({ errorMessage: 'socket hang up' }, true)).toBe(false);
+    expect(isOfflineNetworkFailure({ errorMessage: 'undici UND_ERR_CONNECT_TIMEOUT' }, true)).toBe(false);
+    // 本机明确离线时，这几种同样算「这条路不通」—— 那时连本机 proxy 都够不着。
+    expect(isOfflineNetworkFailure({ errorMessage: 'connect ECONNREFUSED 127.0.0.1:443' }, false)).toBe(true);
+  });
+
+  test('本机离线但错误不是网络类 → 不拦（断网与这条失败无关）', () => {
+    expect(isOfflineNetworkFailure(
+      { errorMessage: 'HTTP 403: 用户额度不足, 剩余额度: ¥0.000000' },
+      false,
+    )).toBe(false);
+    expect(isOfflineNetworkFailure({ errorMessage: '' }, false)).toBe(false);
+    expect(isOfflineNetworkFailure({}, false)).toBe(false);
+  });
+
+  test('结构化的 dns / proxy 也算网络类（引擎点了名，原文常被换成通用模板）', () => {
+    expect(isOfflineNetworkFailure(
+      { errorMessage: 'LLM request failed.', providerRuntimeFailureKind: 'dns' },
+      false,
+    )).toBe(true);
+    expect(isOfflineNetworkFailure(
+      { errorMessage: 'LLM request failed.', providerRuntimeFailureKind: 'proxy' },
+      false,
+    )).toBe(true);
+    // 不含网络原因的结构化数值照旧不拦
+    expect(isOfflineNetworkFailure(
+      { errorMessage: 'LLM request failed.', providerRuntimeFailureKind: 'empty_response' },
+      false,
+    )).toBe(false);
+  });
+
+  test('超时类文本不因离线被拦（它是模型没出字，不是路不通）', () => {
+    expect(isOfflineNetworkFailure(
+      { errorMessage: 'LLM idle timeout' },
+      false,
+    )).toBe(false);
+  });
+});
+
+/**
  * 承诺句收尾判据（2026-10-22 线上 50 页 PPT 现场）。
  *
  * 这条判据刻意取窄 —— 误判会给一个**已经做完**的任务白追一轮，比漏判更伤。
@@ -439,5 +517,114 @@ describe('looksLikeDeferredExecutionPromise 承诺句收尾', () => {
       + '以上就是我对这份材料的全部理解，你确认后我再往下走。';
     expect(long.length).toBeGreaterThan(160);
     expect(looksLikeDeferredExecutionPromise(long)).toBe(false);
+  });
+
+  /**
+   * 2026-10-28 客户机 TWT 现场（会话 2b336b16）：一轮 43 秒就答完的**正确**回答，
+   * 因为最后一句「建议今天**先把**所需资料清单核对一遍」被吃成模型自述的承诺句，
+   * 同模型重驱 3 次、同一段答案刷了 4 遍。
+   *
+   * 收窄口径：`先…` 必须在**句界之后**才算。下面这组用例把「面向用户的建议」与
+   * 「模型自述」分开钉住，改动那条正则前先看这里。
+   */
+  test('面向用户的建议句不算承诺句（2026-10-28 现场原文）', () => {
+    expect(looksLikeDeferredExecutionPromise(
+      '不可以。资料不齐时不得上门。\n'
+      + '依据现有规则：\n'
+      + '禁止规则（A-FORBID-01）：资料不齐时不得上门。\n'
+      + '技能步骤：首次上门前需先核对服务所需资料是否齐全，若不齐则不得上门。\n'
+      + '建议今天先把所需资料清单核对一遍，补齐后再前往。',
+    )).toBe(false);
+    expect(looksLikeDeferredExecutionPromise(
+      '建议您先看一下合同第 3 条，再决定要不要签。',
+    )).toBe(false);
+    // 「：」刻意不当句界 —— 主语仍是用户。
+    expect(looksLikeDeferredExecutionPromise(
+      '我的建议：先把清单核对一遍。',
+    )).toBe(false);
+    // 「，」同理。
+    expect(looksLikeDeferredExecutionPromise(
+      '这个问题的答案是不行，你可以先把资料补齐。',
+    )).toBe(false);
+  });
+
+  test('句界之后的「先…」仍判为承诺句（模型自述形态）', () => {
+    expect(looksLikeDeferredExecutionPromise(
+      '好的，我按这个思路处理。\n\n先解包蓝版。',
+    )).toBe(true);
+    expect(looksLikeDeferredExecutionPromise(
+      '蓝图已确认。先把页面骨架搭起来。',
+    )).toBe(true);
+  });
+});
+
+/**
+ * 「谎称已经落盘」（2026-10-29 客户机 23265 现场，会话 ed3e0f60）。
+ *
+ * 那一轮全程只用了 `web_search` / `web_fetch`，却在收尾里写「文件已保存至
+ * C:\Users\23265\Desktop\NextWork\数据跨境流动规定_三类企业影响分析.md」——
+ * 用户不追问，这份产物就永远不存在。引擎报 isError=false，只能由客户端判定。
+ *
+ * 与 `looksLikeDeferredExecutionPromise` 是**两条独立判据**（那条的完成态排除表刻意
+ * 含 `已保存`，见 coworkTurnRecovery 里的长注释），所以正反例都要单独钉住。
+ *
+ * ⚠️ 这里测的只是**文本侧**。真判据 = 文本命中 ∧ 本轮零写盘工具调用，配与的那一半在
+ * openclawRuntimeAdapter 的 hasTurnDiskWriteCapableToolCall —— 单看文本必然误伤
+ * 「上一轮写的文件、这一轮复述位置」。
+ */
+describe('looksLikeUnbackedFileWriteClaim 谎称已落盘', () => {
+  test('现场原文判为谎报形态（Windows 绝对路径 + 已保存至）', () => {
+    expect(looksLikeUnbackedFileWriteClaim(
+      '调研已完成，文件已保存至：`C:\\Users\\23265\\Desktop\\NextWork\\'
+      + '数据跨境流动规定_三类企业影响分析.md`（约 1.4 万字）。',
+    )).toBe(true);
+  });
+
+  test('相对文件名 + 落盘动词同样命中', () => {
+    expect(looksLikeUnbackedFileWriteClaim(
+      '以上内容已导出到 数据跨境流动规定_三类企业影响分析.md。',
+    )).toBe(true);
+    expect(looksLikeUnbackedFileWriteClaim(
+      'I have saved to report.md for you.',
+    )).toBe(true);
+  });
+
+  /** 反例一：只说「已保存」不给位置 —— 更像虚指的收工总结，不追。 */
+  test('只说已保存、不给具体文件的不算', () => {
+    expect(looksLikeUnbackedFileWriteClaim('以上内容已保存。')).toBe(false);
+    expect(looksLikeUnbackedFileWriteClaim('分析结果已保存，随时可以继续追问。')).toBe(false);
+  });
+
+  /** 反例二：有路径但无落盘动词 —— 只是在引用文件，不是宣称写过。 */
+  test('只提路径、没有落盘动词的不算', () => {
+    expect(looksLikeUnbackedFileWriteClaim(
+      '参考 C:\\Users\\23265\\Desktop\\NextWork\\资料4\\中企华智元系统_阶段汇报_蓝版.pptx 这一份。',
+    )).toBe(false);
+    expect(looksLikeUnbackedFileWriteClaim('详见 report.md 第三节。')).toBe(false);
+  });
+
+  /** 反例三：真写完的收工总结 —— 文本必然命中，靠调用点的工具记录放过。 */
+  test('真写完的收工总结在文本侧同样命中（由调用点的工具记录兜住）', () => {
+    // 这条断言的是「文本判据不负责区分真假」这个前提；它命中是**预期**，
+    // 不是缺陷。别为了让它变 false 去收紧正则 —— 收紧只会漏掉真谎报。
+    expect(looksLikeUnbackedFileWriteClaim(
+      '已生成 C:\\Users\\23265\\Desktop\\NextWork\\报告.md，共 14786 字节。',
+    )).toBe(true);
+  });
+
+  test('空文本与纯解释型收尾不算', () => {
+    expect(looksLikeUnbackedFileWriteClaim('')).toBe(false);
+    expect(looksLikeUnbackedFileWriteClaim('   ')).toBe(false);
+    expect(looksLikeUnbackedFileWriteClaim(
+      '这张表格一共 5 行 3 列，表头分别是目标层次、目标描述、验证方式。',
+    )).toBe(false);
+  });
+
+  test('只看尾部窗口：落盘动词与路径出现在很早的位置不算', () => {
+    const long = '文件已保存至 C:\\Users\\23265\\Desktop\\NextWork\\报告.md。'
+      + '补充说明。'.repeat(60)
+      + '以上就是全部内容，你可以继续追问细节。';
+    expect(long.length).toBeGreaterThan(240);
+    expect(looksLikeUnbackedFileWriteClaim(long)).toBe(false);
   });
 });

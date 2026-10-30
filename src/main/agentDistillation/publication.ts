@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { DistillationErrorCode, PROFILE_FILES, ProfileFile } from '../../shared/agentDistillation/contracts';
+import { DistillationErrorCode, DistillationWorkflow, initialProfileSchema, PROFILE_FILES, ProfileFile } from '../../shared/agentDistillation/contracts';
 import type { AgentManager } from '../agentManager';
+import type { BindCreatedAgent } from '../im/agentCreationBindings';
 import { checkCancelled, DistillationError } from './errors';
 import { type AgentProfileService,composeAgentsContent, editableAgentsContent } from './profileService';
 import { assertSafePath, writeProfileText } from './safeFiles';
@@ -20,6 +21,7 @@ interface PublicationDependencies {
   transaction: (operation: () => void) => void;
   profiles: Pick<AgentProfileService, 'read'>;
   store: Pick<DistillationStore, 'save' | 'saveProfile'>;
+  bindIM?: BindCreatedAgent;
 }
 
 export async function publishDistillation(stored: StoredJob, signal: AbortSignal, deps: PublicationDependencies): Promise<void> {
@@ -30,11 +32,18 @@ export async function publishDistillation(stored: StoredJob, signal: AbortSignal
   assertActive();
   if (stored.published) return;
   const artifacts = stored.artifacts!;
+  const files = { ...artifacts.files };
+  const initialProfile = initialProfileSchema.parse(stored.input.initialProfile ?? {});
+  for (const file of PROFILE_FILES) {
+    const content = initialProfile[file];
+    if (content !== undefined && stored.workflow !== DistillationWorkflow.BaseThenExperience) files[file] = content;
+  }
+  if (stored.input.imBindings?.length && !deps.bindIM) throw new DistillationError(DistillationErrorCode.PublishFailed);
   const existing = deps.agents.getAgent(stored.job.agentId);
   if (existing && !stored.publicationPending) throw new DistillationError(DistillationErrorCode.Conflict);
   const workspace = deps.workspace(stored.job.agentId);
   const entries = [
-    ...PROFILE_FILES.map(file => ({ filePath: path.join(workspace, file), content: artifacts.files[file], agents: file === ProfileFile.Agents })),
+    ...PROFILE_FILES.map(file => ({ filePath: path.join(workspace, file), content: files[file], agents: file === ProfileFile.Agents })),
     ...artifacts.skills.map(skill => ({ filePath: path.join(deps.skillRoot, skill.id, 'SKILL.md'), content: skill.content, agents: false })),
   ];
   for (const entry of entries) {
@@ -47,8 +56,8 @@ export async function publishDistillation(stored: StoredJob, signal: AbortSignal
     }
   }
   if (existing && (existing.name !== stored.input.name || existing.description !== stored.input.goal
-    || existing.systemPrompt !== artifacts.files[ProfileFile.Soul].trim()
-    || existing.identity !== artifacts.files[ProfileFile.Identity].trim()
+    || existing.systemPrompt !== files[ProfileFile.Soul].trim()
+    || existing.identity !== files[ProfileFile.Identity].trim()
     || JSON.stringify([...(existing.skillIds ?? [])].sort()) !== JSON.stringify([...new Set([...stored.input.skillIds, ...artifacts.skills.map(skill => skill.id)])].sort())
     || JSON.stringify([...(existing.subagentAllowAgentIds ?? [])].sort()) !== JSON.stringify([...new Set(stored.input.collaboratorAgentIds)].sort()))) {
     throw new DistillationError(DistillationErrorCode.Conflict);
@@ -57,7 +66,7 @@ export async function publishDistillation(stored: StoredJob, signal: AbortSignal
   deps.store.save(stored);
   const create = {
     id: stored.job.agentId, name: stored.input.name, description: stored.input.goal,
-    systemPrompt: artifacts.files[ProfileFile.Soul].trim(), identity: artifacts.files[ProfileFile.Identity].trim(),
+    systemPrompt: files[ProfileFile.Soul].trim(), identity: files[ProfileFile.Identity].trim(),
     model: stored.runtimeModel ?? deps.defaultModel(), icon: stored.input.icon,
     skillIds: [...new Set([...stored.input.skillIds, ...artifacts.skills.map(skill => skill.id)])],
     subagentAllowAgentIds: stored.input.collaboratorAgentIds,
@@ -67,6 +76,7 @@ export async function publishDistillation(stored: StoredJob, signal: AbortSignal
     if (!existing) deps.agents.createAgent(create);
     deps.agents.updateAgent(stored.job.agentId, { enabled: false });
   });
+  let rollbackBindings: (() => void) | undefined;
   try {
     for (const entry of entries) writeProfileText(entry.filePath, entry.content);
     for (const skill of artifacts.skills) {
@@ -75,10 +85,11 @@ export async function publishDistillation(stored: StoredJob, signal: AbortSignal
     }
     assertActive();
     deps.agents.updateAgent(stored.job.agentId, { enabled: true });
+    if (stored.input.imBindings?.length) rollbackBindings = deps.bindIM!(stored.job.agentId, stored.input.imBindings);
     if (!(await deps.sync()).success) throw new DistillationError(DistillationErrorCode.PublishFailed);
     assertActive();
     const profile = deps.profiles.read(stored.job.agentId);
-    if (PROFILE_FILES.some(file => profile.files[file].trim() !== artifacts.files[file].trim())) throw new DistillationError(DistillationErrorCode.PublishFailed);
+    if (PROFILE_FILES.some(file => profile.files[file].trim() !== files[file].trim())) throw new DistillationError(DistillationErrorCode.PublishFailed);
     deps.transaction(() => {
       deps.store.saveProfile(profile.agentId, profile.revision, {
         profile, input: stored.input, candidates: stored.candidates, accepted: stored.accepted,
@@ -89,6 +100,8 @@ export async function publishDistillation(stored: StoredJob, signal: AbortSignal
       deps.store.save(stored);
     });
   } catch (error) {
+    try { rollbackBindings?.(); }
+    catch (cleanupError) { console.error('[Distillation] Could not restore IM bindings', cleanupError); }
     deps.agents.updateAgent(stored.job.agentId, { enabled: false });
     await deps.sync().catch(() => ({ success: false }));
     throw error;

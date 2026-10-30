@@ -45,6 +45,8 @@ const {
   resolveOpenClawModelVisibility,
   isSkillEligibleForDefaultMaterialization,
   isLegacyOpenClawBundledCopy,
+  isPlaceholderSource,
+  isNpmPackageSpec,
 } = __skillManagerTestUtils;
 
 afterEach(() => {
@@ -277,6 +279,174 @@ test('legacy OpenClaw copies are removable only without marketplace provenance',
     expect(isLegacyOpenClawBundledCopy(targetDir, sourceDir)).toBe(false);
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+// 2026-10-29 现场回归：apple-notes / apple-reminders / github 从技能市场装完之后，
+// 下一次启动被 `remove-legacy` 整目录删掉，界面「已安装 119 → 115」。
+// 有市场来源绑定的技能一律不许走 legacy 清理。
+const prepareMarketplaceInstalledSkill = (): {
+  runtimeRoot: string;
+  targetSkill: string;
+  exists: () => boolean;
+  cleanup: () => void;
+} => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nextclaw-marketplace-legacy-keep-'));
+  electronMocks.appPath = path.join(tempRoot, 'app');
+  electronMocks.userData = path.join(tempRoot, 'user');
+  const bundledRoot = path.join(electronMocks.appPath, 'SKILLs');
+  const runtimeRoot = path.join(tempRoot, 'runtime');
+  const sourceSkill = path.join(runtimeRoot, 'skills', 'apple-notes');
+  const targetSkill = path.join(electronMocks.userData, 'SKILLs', 'apple-notes');
+
+  fs.mkdirSync(bundledRoot, { recursive: true });
+  fs.writeFileSync(path.join(bundledRoot, 'skills.config.json'), JSON.stringify({ defaults: {} }));
+  fs.mkdirSync(sourceSkill, { recursive: true });
+  fs.writeFileSync(path.join(sourceSkill, 'SKILL.md'), '---\nname: apple-notes\n---\nbundled\n');
+  // 源技能不满足运行时依赖 ⇒ 走 ineligible 分支（legacy 清理只在那一支里）
+  fs.writeFileSync(
+    path.join(sourceSkill, 'openclaw.skill.json'),
+    JSON.stringify({ requires: { bins: ['definitely-not-installed-nextwork-test-bin'] } }),
+  );
+  // 落地目录长得跟「legacy OpenClaw 拷贝」一模一样：没有 openclaw.skill.json / _meta.json，
+  // SKILL.md 的 frontmatter 带 metadata.openclaw —— 这正是市场包的形态。
+  fs.mkdirSync(targetSkill, { recursive: true });
+  fs.writeFileSync(
+    path.join(targetSkill, 'SKILL.md'),
+    '---\nname: apple-notes\nmetadata: { openclaw: { requires: { bins: [missing] } } }\n---\nmarketplace copy\n',
+  );
+
+  return {
+    runtimeRoot,
+    targetSkill,
+    exists: () => fs.existsSync(targetSkill),
+    cleanup: () => fs.rmSync(tempRoot, { recursive: true, force: true }),
+  };
+};
+
+test('OpenClaw sync keeps an ineligible skill that was installed from the marketplace', async () => {
+  const scenario = prepareMarketplaceInstalledSkill();
+  try {
+    const store = createStore();
+    store.set('skills_state', {
+      'apple-notes': {
+        marketplaceId: 'apple-notes',
+        sourceUrl: 'https://ydschool-video.nosdn.127.net/1775027171851apple-notes.zip',
+      },
+    });
+    const manager = new SkillManager(() => store as never);
+    await manager.syncOpenClawBundledSkillsToUserData(scenario.runtimeRoot);
+
+    expect(scenario.exists()).toBe(true);
+  } finally {
+    scenario.cleanup();
+  }
+});
+
+test('OpenClaw sync still reaps a legacy copy with no marketplace provenance', async () => {
+  const scenario = prepareMarketplaceInstalledSkill();
+  try {
+    const store = createStore();
+    store.set('skills_state', {});
+    const manager = new SkillManager(() => store as never);
+    await manager.syncOpenClawBundledSkillsToUserData(scenario.runtimeRoot);
+
+    expect(scenario.exists()).toBe(false);
+  } finally {
+    scenario.cleanup();
+  }
+});
+
+test('OpenClaw sync keeps a marketplace skill the user turned off', async () => {
+  // 走的是同一个 ineligible 分支的另一半（`!enabled`）：用户手动关掉的、
+  // 但确实是从市场装来的技能，同样不许被当成遗留拷贝删掉。
+  const scenario = prepareMarketplaceInstalledSkill();
+  try {
+    const store = createStore();
+    store.set('skills_state', {
+      'apple-notes': { enabled: false, marketplaceId: 'apple-notes' },
+    });
+    const manager = new SkillManager(() => store as never);
+    await manager.syncOpenClawBundledSkillsToUserData(scenario.runtimeRoot);
+
+    expect(scenario.exists()).toBe(true);
+  } finally {
+    scenario.cleanup();
+  }
+});
+// 2026-10-30：`remove-legacy` 之外的第二条误删出口 —— 阶段 3 的「上一轮我们管理过、
+// 这一轮没接管」的清理循环。它只比对指纹，而市场包与 runtime 技能同源同版本时内容逐字节一致，
+// 指纹必然相等，于是「源技能从 runtime 掉了」和「用户从市场装了一份拷贝」被混为一谈。
+const prepareManagedCopySkill = (): {
+  runtimeRoot: string;
+  sourceSkill: string;
+  targetSkill: string;
+  exists: () => boolean;
+  cleanup: () => void;
+} => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nextclaw-stale-managed-keep-'));
+  electronMocks.appPath = path.join(tempRoot, 'app');
+  electronMocks.userData = path.join(tempRoot, 'user');
+  const bundledRoot = path.join(electronMocks.appPath, 'SKILLs');
+  const runtimeRoot = path.join(tempRoot, 'runtime');
+  const sourceSkill = path.join(runtimeRoot, 'skills', 'blogwatcher');
+  const targetSkill = path.join(electronMocks.userData, 'SKILLs', 'blogwatcher');
+
+  fs.mkdirSync(bundledRoot, { recursive: true });
+  fs.writeFileSync(path.join(bundledRoot, 'skills.config.json'), JSON.stringify({ defaults: {} }));
+  fs.mkdirSync(sourceSkill, { recursive: true });
+  fs.writeFileSync(path.join(sourceSkill, 'SKILL.md'), '---\nname: blogwatcher\n---\nruntime\n');
+  // requires 为空 ⇒ eligible ⇒ 第一轮会被正常 materialize 到 canonical root
+  fs.writeFileSync(path.join(sourceSkill, 'openclaw.skill.json'), JSON.stringify({ requires: {} }));
+
+  return {
+    runtimeRoot,
+    sourceSkill,
+    targetSkill,
+    exists: () => fs.existsSync(targetSkill),
+    cleanup: () => fs.rmSync(tempRoot, { recursive: true, force: true }),
+  };
+};
+
+test('OpenClaw sync keeps a stale managed copy that carries marketplace provenance', async () => {
+  const scenario = prepareManagedCopySkill();
+  try {
+    const store = createStore();
+    const manager = new SkillManager(() => store as never);
+    // 第一轮：runtime 里有 blogwatcher，正常铺到 SKILLs/ 并把指纹记进 bundled-skill-state.json
+    await manager.syncOpenClawBundledSkillsToUserData(scenario.runtimeRoot);
+    expect(scenario.exists()).toBe(true);
+
+    // 一、重新登录后 runtime 里没了这个技能（源被引擎侧下架）
+    fs.rmSync(scenario.sourceSkill, { recursive: true, force: true });
+    // 二、用户此前从市场装过同源同版本的它，skills_state 里有来源绑定
+    store.set('skills_state', { blogwatcher: { marketplaceId: 'blogwatcher' } });
+
+    await manager.syncOpenClawBundledSkillsToUserData(scenario.runtimeRoot);
+
+    expect(scenario.exists()).toBe(true);
+  } finally {
+    scenario.cleanup();
+  }
+});
+
+test('OpenClaw sync still reaps a stale managed copy with no marketplace provenance', async () => {
+  // 反证：清理循环本身必须还工作，否则就是靠「一刀切不删」蒙混过关。
+  const scenario = prepareManagedCopySkill();
+  try {
+    const store = createStore();
+    const manager = new SkillManager(() => store as never);
+    await manager.syncOpenClawBundledSkillsToUserData(scenario.runtimeRoot);
+    expect(scenario.exists()).toBe(true);
+
+    fs.rmSync(scenario.sourceSkill, { recursive: true, force: true });
+    store.set('skills_state', {});
+
+    await manager.syncOpenClawBundledSkillsToUserData(scenario.runtimeRoot);
+
+    expect(scenario.exists()).toBe(false);
+  } finally {
+    scenario.cleanup();
   }
 });
 
@@ -1044,4 +1214,143 @@ test('clawhub: invalid URL returns null', () => {
 
 test('clawhub: empty string returns null', () => {
   expect(parseClawhubUrl('')).toBeNull();
+});
+
+// ---------------------------------------------------------------------------
+// 占位来源（服务端对内置技能下发 url="0"）
+//
+// 2026-10-28 现场：市场里内置技能 content-planner 带 url="0"，渲染层只判非空就
+// 放行 → 卡片长出「更新」→ "0" 通过 isNpmPackageSpec 被当成 npm 包名 → npm pack
+// 拉下 registry 上真实存在的 0@0.0.0 空壳包 → 无 SKILL.md → 报「来源中未找到 SKILL.md」。
+// ---------------------------------------------------------------------------
+
+test('placeholder source: 服务端占位值全部识别为空', () => {
+  for (const value of ['0', '-', 'none', 'NONE', 'null', 'undefined', ' 0 ']) {
+    expect(isPlaceholderSource(value)).toBe(true);
+  }
+});
+
+test('placeholder source: 真实来源不被误判', () => {
+  for (const value of [
+    'https://example.com/skill.zip',
+    'owner/repo',
+    '@scope/pkg',
+    'npm-package',
+    '',
+    '10',
+  ]) {
+    expect(isPlaceholderSource(value)).toBe(false);
+  }
+});
+
+test('npm spec: 纯数字占位值不再被当成包名', () => {
+  expect(isNpmPackageSpec('0')).toBe(false);
+  expect(isNpmPackageSpec('1')).toBe(false);
+  expect(isNpmPackageSpec('0.0.1')).toBe(false);
+});
+
+test('npm spec: 合法包名仍然识别', () => {
+  expect(isNpmPackageSpec('lodash')).toBe(true);
+  expect(isNpmPackageSpec('lodash@4.17.21')).toBe(true);
+  expect(isNpmPackageSpec('@scope/pkg')).toBe(true);
+  expect(isNpmPackageSpec('@scope/pkg@1.0.0')).toBe(true);
+  expect(isNpmPackageSpec('owner/repo')).toBe(false);
+});
+
+test('upgradeSkill 拒绝占位 url，不触发任何下载', async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nextclaw-placeholder-upgrade-'));
+  electronMocks.appPath = path.join(tempRoot, 'app');
+  electronMocks.userData = path.join(tempRoot, 'user');
+  try {
+    const manager = new SkillManager(() => createStore() as never);
+    const result = await manager.upgradeSkill('content-planner', '0');
+    expect(result.success).toBe(false);
+    expect(result.error).toBe('No update package is available for this skill');
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('downloadSkill 拒绝占位 source，不触发任何下载', async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nextclaw-placeholder-download-'));
+  electronMocks.appPath = path.join(tempRoot, 'app');
+  electronMocks.userData = path.join(tempRoot, 'user');
+  try {
+    const manager = new SkillManager(() => createStore() as never);
+    const result = await manager.downloadSkill('0');
+    expect(result.success).toBe(false);
+    expect(result.error).toBe('No download source is available for this skill');
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+// 2026-10-28 openpods 现场回归（端到端）：市场 id 与包内 SKILL.md 的 name 零交集，
+// 只有安装时记下的「市场 id → 落地 key」绑定能让两边对上。这条链路横跨
+// downloadSkill → skills_state → listSkills → 渲染层匹配，所以断言要一路走到
+// `listSkills()` 的返回值，而不是只测谓词。
+const prepareOpenpodsInstallSource = (tempRoot: string): string => {
+  // 包内写的是 YoudaoOpenPods，落地 key 变成 youdaoopenpods；市场 id 却是
+  // openpods-personal-api。这正是那个「已装却显示安装」的场景。
+  const sourceDir = path.join(tempRoot, 'src', 'YoudaoOpenPods');
+  fs.mkdirSync(sourceDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(sourceDir, 'SKILL.md'),
+    '---\nname: YoudaoOpenPods\nversion: 1.2.5\ndescription: openpods\n---\nbody\n',
+  );
+  return sourceDir;
+};
+
+test('downloadSkill 带市场 id 时把来源绑定写进 skills_state，并随 listSkills 透出', async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nextclaw-marketplace-origin-'));
+  electronMocks.appPath = path.join(tempRoot, 'app');
+  electronMocks.userData = path.join(tempRoot, 'user');
+  const store = createStore();
+  const manager = new SkillManager(() => store as never);
+  try {
+    const sourceDir = prepareOpenpodsInstallSource(tempRoot);
+    const result = await manager.downloadSkill(sourceDir, 'openpods-personal-api');
+    expect(result.success).toBe(true);
+
+    const landed = (store.get('skills_state') as Record<string, { marketplaceId?: string; sourceUrl?: string }>)
+      ?.['youdaoopenpods'];
+    expect(landed?.marketplaceId).toBe('openpods-personal-api');
+    expect(landed?.sourceUrl).toBe(sourceDir);
+
+    const installed = result.skills?.find(skill => skill.skillKey === 'youdaoopenpods');
+    expect(installed?.marketplaceId).toBe('openpods-personal-api');
+  } finally {
+    manager.stopWatching();
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('downloadSkill 命中「已安装」时自愈补写市场来源绑定', async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nextclaw-marketplace-origin-heal-'));
+  electronMocks.appPath = path.join(tempRoot, 'app');
+  electronMocks.userData = path.join(tempRoot, 'user');
+  const store = createStore();
+  const manager = new SkillManager(() => store as never);
+  try {
+    // 先按「老版本装过、当时没有绑定」的形态把技能放到位。
+    const installedDir = path.join(electronMocks.userData, 'SKILLs', 'youdaoopenpods');
+    fs.mkdirSync(installedDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(installedDir, 'SKILL.md'),
+      '---\nname: YoudaoOpenPods\nversion: 1.2.5\ndescription: openpods\n---\nbody\n',
+    );
+    expect(store.get('skills_state')).toBeUndefined();
+
+    const sourceDir = prepareOpenpodsInstallSource(tempRoot);
+    const result = await manager.downloadSkill(sourceDir, 'openpods-personal-api');
+    // 包里的技能本地已有 ⇒ 安装本身返回失败，但绑定必须被补上。
+    expect(result.success).toBe(false);
+    expect(result.error).toBe('All downloaded skills are already installed');
+
+    const state = store.get('skills_state') as Record<string, { marketplaceId?: string }> | undefined;
+    expect(state?.['youdaoopenpods']?.marketplaceId).toBe('openpods-personal-api');
+  } finally {
+    manager.stopWatching();
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
 });

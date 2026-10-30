@@ -479,7 +479,13 @@ class SkillService {
     }
   }
 
-  async downloadSkill(source: string): Promise<{
+  /**
+   * 安装一个技能来源。
+   * `marketplaceId`：从技能市场安装时传市场条目的 `id`，主进程会把它 persist 进
+   * `skills_state`，作为「市场条目 ↔ 已装技能」的绑定。缺了它，包内 SKILL.md 的 name
+   * 与市场 id 不一致的技能（2026-10-28 的 openpods）在界面会一直显示「安装」。
+   */
+  async downloadSkill(source: string, marketplaceId?: string): Promise<{
     success: boolean;
     skills?: Skill[];
     error?: string;
@@ -487,7 +493,7 @@ class SkillService {
     pendingInstallId?: string;
   }> {
     try {
-      const result = await window.electron.skills.download(source);
+      const result = await window.electron.skills.download(source, marketplaceId);
       if (result.success && result.skills) {
         this.skills = result.skills;
       }
@@ -516,7 +522,12 @@ class SkillService {
     }
   }
 
-  async upgradeSkill(skillId: string, downloadUrl: string): Promise<{
+  /**
+   * 用市场包升级已装技能。
+   * `marketplaceId`：市场条目 id，升级成功后主进程会把它（连同下载 url）写进
+   * `skills_state`。老技能第一次走这条升级路径就是绑定被补上的时机。
+   */
+  async upgradeSkill(skillId: string, downloadUrl: string, marketplaceId?: string): Promise<{
     success: boolean;
     skills?: Skill[];
     error?: string;
@@ -524,7 +535,7 @@ class SkillService {
     pendingInstallId?: string;
   }> {
     try {
-      const result = await window.electron.skills.upgrade(skillId, downloadUrl);
+      const result = await window.electron.skills.upgrade(skillId, downloadUrl, marketplaceId);
       if (result.success && result.skills) {
         this.skills = result.skills;
       }

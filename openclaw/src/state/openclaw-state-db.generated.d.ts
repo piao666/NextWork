@@ -1154,6 +1154,14 @@ export interface SkillUsage {
   use_count: number;
 }
 
+export interface SkillUsageSessions {
+  agent_id: string | null;
+  first_used_at_ms: number;
+  last_used_at_ms: number;
+  session_id: string;
+  skill_file: string;
+}
+
 export interface SkillWorkshopCollectionReviews {
   backup_id: string;
   create_time: number;
@@ -1609,6 +1617,7 @@ export interface DB {
   skill_upload_chunks: SkillUploadChunks;
   skill_uploads: SkillUploads;
   skill_usage: SkillUsage;
+  skill_usage_sessions: SkillUsageSessions;
   skill_workshop_collection_reviews: SkillWorkshopCollectionReviews;
   skill_workshop_proposal_events: SkillWorkshopProposalEvents;
   skill_workshop_proposal_rollbacks: SkillWorkshopProposalRollbacks;
