@@ -97,6 +97,7 @@ import type {
 } from '../../../shared/kit/constants';
 import { OpenClawGatewayFailureKind } from '../../../shared/openclawEngine/constants';
 import { OpenClawTranscriptSafetyStatus } from '../../../shared/openclawTranscript/constants';
+import type { TurnPluginIndexEntry } from '../../../shared/pluginRouting';
 import { ProviderName } from '../../../shared/providers';
 import { SkillCatalog } from '../../../shared/skills/constants';
 import type { Agent, CoworkExecutionMode, CoworkMessage, CoworkMessageMetadata, CoworkSession, CoworkSessionStatus, CoworkStore } from '../../coworkStore';
@@ -238,11 +239,16 @@ import {
 } from './directCoworkClassifyRules';
 import { recordGatewayConnectionEvent } from './gatewayConnectionDiagnostics';
 import {
-  DIMENSION_LABEL,
   describeModelDimensionScore,
-  resolveDimensionForClassification,
+  DIMENSION_LABEL,
   type IntentDimension,
+  resolveDimensionForClassification,
 } from './intentModelRouting';
+// Laya M1 Shadow (2026-10-30 M1-04): read-only bypass observation. The
+// single-function import keeps the adapter's touch surface to one symbol;
+// the observer never writes back to any routing variable.
+import { enqueueShadowSnapshot } from './layaShadow/shadowObserver';
+import { setShadowLedgerDir } from './layaShadow/shadowConfig';
 import { buildMediaGenerationTurnInstruction } from './mediaGenerationTurnInstruction';
 import { OpenClawApprovalController } from './openclawApprovalController';
 import {
@@ -251,9 +257,9 @@ import {
   collectLocalOnlyTailEntries,
   findTailAlignment,
   getLocalMediaAttachmentsKey,
+  isCronPromptCoveredBy,
   isSameReconciledEntry,
   mergePendingScheduledTaskRunEntries,
-  isCronPromptCoveredBy,
   PENDING_SCHEDULED_TASK_RUN_FLAG,
   type ReconciledConversationEntry,
 } from './openclawConversationReconciliation';
@@ -317,7 +323,6 @@ import {
   isChatSendToolsAllowForwardingEnabled,
   resolveTurnToolsAllow,
 } from './turnToolPolicy';
-import type { TurnPluginIndexEntry } from '../../../shared/pluginRouting';
 import type {
   CoworkContextUsage,
   CoworkContinueOptions,
@@ -5619,6 +5624,12 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     this.store = store;
     this.engineManager = engineManager;
     this.options = options;
+    // M1-04 Shadow ledger must write into the App's userData directory — this
+    // is the only place with electron `app` access; the module itself stays
+    // electron-free for testability.
+    try {
+      setShadowLedgerDir(path.join(app.getPath('userData'), 'laya-shadow-logs'));
+    } catch { /* dev tests without electron */ }
     this.thinkingController = new OpenClawThinkingController({
       store: this.store,
       emitMessage: (sessionId, message, beforeMessageId) => {
@@ -8552,6 +8563,13 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     //   字符串      = 已校验命中索引的 id。
     // **只读阶段它不生效** —— 真正启用哪个技能仍由下面的 two-stage 决定。
     let classifySkillId: string | null | undefined;
+    // M1-04 Shadow carry-out (Shadow Design §5.4): Native two-stage skill
+    // shortlist. `candidateSkillIds` is block-scoped inside the skill await
+    // below; the Shadow enqueue happens at the payload freeze point (§5.1),
+    // far outside that block. Same carry pattern as `classifySkillId` above.
+    //   `undefined` = no skill routing this turn (non-auto / gate closed);
+    //   数组（≤3）= Native two-stage shortlist.
+    let skillRouteShortlistIds: string[] | undefined;
     // Phase 4：分类器直选的插件 id 列表，同样 carried out of the classify block ——
     // 台账写入点（appendRoutingLedgerEntry）、对比日志与 chatSendParamsValue 的
     // pluginFilter 都在块外，块内看不见。
@@ -8973,6 +8991,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     if (skillRoutePromise) {
       const skillRouteOutcome = await skillRoutePromise;
       turnSkillIds = skillRouteOutcome.selectedSkillId ? [skillRouteOutcome.selectedSkillId] : [];
+      // M1-04 Shadow carry-out: capture the shortlist for the §5.1 freeze point.
+      skillRouteShortlistIds = skillRouteOutcome.candidateSkillIds;
       // Phase 2 只读期一致率观测（2026-10-02）：分类器直选 vs two-stage 的结果
       // 在这里配对打印，grep 这一条统计匹配率 —— 连续观测 3~5 天、一致率 ≥90%
       // 才进 Phase 3a 写入切换。放在此处是因为分类台账的写入点在技能 await
@@ -9265,6 +9285,29 @@ this.logAssistantModelLabel(
       this.emitActivity(sessionId, CoworkActivityStage.SendingRequest, runId);
       const chatSendStartMs = Date.now();
       firstResponseTiming.chatSendStartedAtMs = chatSendStartMs;
+      // M1-04 Shadow (Shadow Design §5.1 freeze point): fire-and-forget
+      // enqueue of the frozen routing decision. Non-await, non-throwing,
+      // bounded queue — chat.send is not delayed in any scenario. The payload
+      // is frozen; all four routing decisions above are final; early-exit
+      // branches above are all bypassed. Enqueue sits AFTER the timing
+      // baseline so it is not measured into the chat.send latency stat.
+      enqueueShadowSnapshot({
+        runId,
+        sessionKey,
+        agentId,
+        taskText: effectivePrompt,
+        classifyPluginIds: classifyPluginIds ? [...classifyPluginIds] : undefined,
+        pluginCandidatePool: classifyPluginEntries,
+        turnSkillIds: turnSkillIds ? [...turnSkillIds] : undefined,
+        skillRouteShortlistIds: skillRouteShortlistIds ? [...skillRouteShortlistIds] : undefined,
+        skillIndex: enabledSkillIndex,
+        tags: {
+          isPrewarmTurn: options.isPrewarmTurn === true,
+          sessionIsScheduledTask,
+          failoverLeg: options.autoFailoverTriedModels?.length ? 'failover' : null,
+          promptOrigin: 'user',  // recovery prompts are tagged by their synthetic text; first phase does not distinguish.
+        },
+      });
       const sendResult = await client.request<Record<string, unknown>>(
         OpenClawGatewayMethod.ChatSend,
         chatSendParams,
