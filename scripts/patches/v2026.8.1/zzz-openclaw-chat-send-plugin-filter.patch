@@ -335,3 +335,14 @@ index 2fb1cae..4e44ac3 100644
    intent?: ChatSendIntent;
    thinking?: string;
    fastMode?: FastMode;
+diff --git a/src/agents/embedded-agent-runner/run/run-attempt-dispatch.ts b/src/agents/embedded-agent-runner/run/run-attempt-dispatch.ts
+--- a/src/agents/embedded-agent-runner/run/run-attempt-dispatch.ts
++++ b/src/agents/embedded-agent-runner/run/run-attempt-dispatch.ts
+@@ -496,6 +496,7 @@
+     scheduledRuntimeAuthority: params.scheduledRuntimeAuthority,
+     scheduledRuntimeAuthorityRecoveryRequired: params.scheduledRuntimeAuthorityRecoveryRequired,
+     toolsAllow: params.toolsAllow,
++    pluginFilter: params.pluginFilter,
+     toolExecutionAllow: params.toolExecutionAllow,
+     // Authorized prompt enrichment needs the exact prepared turn policy identity.
+     toolAuthorityFingerprint: params.toolAuthorityFingerprint,

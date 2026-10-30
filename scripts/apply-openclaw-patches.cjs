@@ -413,6 +413,30 @@ const legacyStrongPatchValidators = {
 };
 
 const v20260801StrongPatchValidators = {
+  'zzz-openclaw-chat-send-plugin-filter.patch': [
+    {
+      // The gateway embedded-runner attempt assembly is the mapping the
+      // original patch missed: without it chat.send pluginFilter dies between
+      // run params and attempt params (2026-10-30 M1-03 root cause) while the
+      // CLI path (attempt-execution.ts) carries it fine. orderedSnippets pins
+      // the mapping inside the attemptParams literal right after toolsAllow,
+      // so a partial revert that restores the type plumbing without the
+      // assembly line still fails loudly.
+      file: 'src/agents/embedded-agent-runner/run/run-attempt-dispatch.ts',
+      snippets: ['pluginFilter: params.pluginFilter,'],
+      orderedSnippets: [
+        'toolsAllow: params.toolsAllow,',
+        'pluginFilter: params.pluginFilter,',
+        'toolExecutionAllow: params.toolExecutionAllow,',
+      ],
+    },
+    {
+      // Consumer side must stay wired too: the filter applies after the
+      // tools-allow narrowing inside prepareEmbeddedAttemptToolBase.
+      file: 'src/agents/embedded-agent-runner/run/attempt-tool-prepare.ts',
+      snippets: ['applyEmbeddedAttemptPluginFilter', 'attempt.pluginFilter'],
+    },
+  ],
   'openclaw-ask-user-direct-only.patch': [
     {
       file: 'src/agents/tools/ask-user-tool.ts',

@@ -2043,3 +2043,50 @@ apiKey 是真凭证（登录 accessToken），熔断有语义；NextWork 迁到 
 本 patch 影响，要发新包才生效。
 
 **退役条件**：上游自带中文失败通报，或 App 侧接管 cron 失败通报渲染时删掉本 patch。
+
+## chat.send pluginFilter 的 attempt 装配缺行（1030）
+
+`zzz-openclaw-chat-send-plugin-filter.patch` 原始落地漏了 gateway 嵌入式 attempt 的装配行：
+`run-attempt-dispatch.ts` 的 `attemptParams` 字面量映射了 `toolsAllow: params.toolsAllow,`
+(L498) 却没有 `pluginFilter`。类型 `EmbeddedRunAttemptBase` 的 `Omit` 未剔除该可选字段，
+编译器无从报缺失；CLI 命令路径（`attempt-execution.ts:1303`）有该映射，而 gateway chat.send
+路径不加载那个模块。结果：`chat.send` 携带的 `pluginFilter` 活着穿过 wire schema / handler /
+dispatch / agent-runner turn.opts / run 级父 params，死在装配字面量内部——
+`attempt.pluginFilter` 恒为 undefined，`applyEmbeddedAttemptPluginFilter` 入口收到 undefined
+走第一道早退，对 Provider 工具集、Deferred Catalog、执行面**全部零效果**。运行时证据（入口级
+探针：函数入口第一句、模块身份 sha 绑定、live LLM）：修复前 CP6a=`undef tools=49`，
+修复后 CP6a=`object:len1`。
+
+**修法**：同一 patch 文件追加 `run-attempt-dispatch.ts` hunk——`toolsAllow: params.toolsAllow,`
+邻行补 `pluginFilter: params.pluginFilter,` 一行。`apply-openclaw-patches.cjs` 的
+`v20260801StrongPatchValidators` 登记强校验（orderedSnippets 钉死
+toolsAllow→pluginFilter→toolExecutionAllow 三行相邻；`attempt-tool-prepare.ts` 消费端
+`applyEmbeddedAttemptPluginFilter`/`attempt.pluginFilter` 同批断言）。同批源树已同步应用，
+复跑 `npm run openclaw:patch` 幂等：`Applied: 0, Skipped (already applied): 100`。
+
+**运行时产物热修（dev 立即生效，重启引擎起效）**：
+`scripts/patch-openclaw-runtime-plugin-filter-mapping.cjs`（锚定式 in-place，`--dry-run`、
+锚点唯一性硬断言、`.bak-plugin-filter-<stamp>` 备份）覆盖
+`openclaw/dist/embedded-agent-*.js` 与 `vendor/openclaw-runner/win-x64/dist/embedded-agent-*.js`
+两树（各命中 1 处，均已打上）；`worker/worker.mjs` ×2 与 `gateway-bundle.mjs` 经检测**已含
+同形映射**，脚本自动跳过。正式重建（`openclaw:runtime:win-x64`）由 patch 文件驱动自动收编
+全部产物——本 hunk 之后重建无需再跑热修脚本。
+
+**三层验收（1030，live LLM，隔离引擎）**：
+
+| 验收面 | 判据 | 结果 |
+| --- | --- | --- |
+| Provider 可见集合 | `['fixture-b']` 时 fa_* 从 tools 数组消失 | ✅ tools 49→42（fa=0、fb=2），SHA `41bafb222d`→`30ad484570`；无过滤对照 49/`41bafb222d` 不变 |
+| Deferred Catalog | DIR 模式目录扣留（修复前 B8 实测可检索） | ✅ 条目 47→40、目录内 fa=0；模型 3 次 tool_search 全部摸空 |
+| 执行阻断 | 被扣留工具不可被调用 | ✅ OFF 模式 fa 零 audit action（模型改走 exec）；DIR 模式同；正控 `['fixture-a']` fa 可见且执行成功 |
+| 无回归 | toolsAllow 通道 / 无过滤基线 | ✅ `toolsAllow=['fa_sheet_read']`→tools=1/`815e8acc53` 不变；core 面不受 pluginFilter 影响 |
+
+证据：`results-bc642722/m1-03b/t5-verify-{off,dir}.json`、`gateway-trace11.log`/`gateway-trace12.log`
+（CP6a/CP6b/CP6c 入口读数）、Provider req seq≥950。扣留清单（vs 基线 49）：
+`fa_sheet_read/fa_sheet_preview/memory_get/memory_search/node_inference/intent/browser` ——
+per-turn 窗口按插件属主收窄、core/bundle 豁免工具不动，与 patch 语义注释一致。
+
+**生效条件**：源码级修复。dist 两树已热修、重启即生效；发版/重建走
+`openclaw:runtime:win-x64` 自动收编。
+
+**退役条件**：上游 OpenClaw 官方仓自带等价的 attempt 装配映射后删本 hunk（升级清单核对）。
