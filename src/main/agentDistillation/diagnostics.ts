@@ -29,7 +29,7 @@ function write(event: DiagnosticEvent, jobId: string, data: Record<string, unkno
 
 export function logDistillationValidation(job: DistillationJob, issue: NonNullable<DistillationJob['validationIssues']>[number]): void {
   write(DistillationDiagnosticEvent.Validation, job.id, {
-    at: issue.at, stage: issue.stage, task: issue.extractionKey, attempt: issue.attempt,
+    at: issue.at, stage: issue.stage, phase: job.phase, task: issue.extractionKey, attempt: issue.attempt,
     modelCall: job.modelCalls, detailChunks: detailChunks(issue.detail),
   });
 }
@@ -47,7 +47,7 @@ export function logDistillationResult(stored: StoredJob, runId: string, startedA
   const job = stored.job;
   write(DistillationDiagnosticEvent.Result, job.id, {
     runId, at: Date.now(), name: safeText(job.name), agentId: job.agentId,
-    status: job.status, stage: job.stage, errorCode: job.errorCode,
+    status: job.status, stage: job.stage, phase: job.phase, workflow: stored.workflow, errorCode: job.errorCode,
     model: safeText(job.model || stored.input.model || stored.runtimeModel || ''), promptVersion: safeText(job.promptVersion),
     elapsedMs: startedAt === undefined ? undefined : Math.max(0, Date.now() - startedAt),
     cumulativeModelCalls: job.modelCalls ?? 0, cumulativeModelDurationMs: job.modelDurationMs ?? 0,

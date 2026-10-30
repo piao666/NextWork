@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { DistillationErrorCode, initialProfileSchema, PROFILE_FILES, ProfileFile } from '../../shared/agentDistillation/contracts';
+import { DistillationErrorCode, DistillationWorkflow, initialProfileSchema, PROFILE_FILES, ProfileFile } from '../../shared/agentDistillation/contracts';
 import type { AgentManager } from '../agentManager';
 import type { BindCreatedAgent } from '../im/agentCreationBindings';
 import { checkCancelled, DistillationError } from './errors';
@@ -36,7 +36,7 @@ export async function publishDistillation(stored: StoredJob, signal: AbortSignal
   const initialProfile = initialProfileSchema.parse(stored.input.initialProfile ?? {});
   for (const file of PROFILE_FILES) {
     const content = initialProfile[file];
-    if (content !== undefined) files[file] = content;
+    if (content !== undefined && stored.workflow !== DistillationWorkflow.BaseThenExperience) files[file] = content;
   }
   if (stored.input.imBindings?.length && !deps.bindIM) throw new DistillationError(DistillationErrorCode.PublishFailed);
   const existing = deps.agents.getAgent(stored.job.agentId);

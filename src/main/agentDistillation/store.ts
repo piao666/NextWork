@@ -3,14 +3,17 @@ import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 
 import {
-  type DistillationInput, type DistillationJob, type DistillationPlan, DistillationStatus, type ExperienceUnit,
+  type DistillationInput, type DistillationJob, type DistillationPlan, DistillationStatus, type DistillationWorkflow, type ExperienceUnit,
 } from '../../shared/agentDistillation/contracts';
 import type { DistillationArtifacts } from './artifacts';
 import { logDistillationResult } from './diagnostics';
 import type { DistillationPrompts } from './prompts';
 import type { V13Checkpoint } from './v13/pipeline';
+import type { TwoPhaseCheckpoint } from './v13/twoPhase';
 
 export interface StoredJob {
+  workflow?: DistillationWorkflow;
+  twoPhase?: TwoPhaseCheckpoint;
   listSessionId?: string;
   v13?: V13Checkpoint;
   accountFacts?: Record<string, string>;
