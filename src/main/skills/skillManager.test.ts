@@ -374,6 +374,81 @@ test('OpenClaw sync keeps a marketplace skill the user turned off', async () => 
     scenario.cleanup();
   }
 });
+// 2026-10-30：`remove-legacy` 之外的第二条误删出口 —— 阶段 3 的「上一轮我们管理过、
+// 这一轮没接管」的清理循环。它只比对指纹，而市场包与 runtime 技能同源同版本时内容逐字节一致，
+// 指纹必然相等，于是「源技能从 runtime 掉了」和「用户从市场装了一份拷贝」被混为一谈。
+const prepareManagedCopySkill = (): {
+  runtimeRoot: string;
+  sourceSkill: string;
+  targetSkill: string;
+  exists: () => boolean;
+  cleanup: () => void;
+} => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nextclaw-stale-managed-keep-'));
+  electronMocks.appPath = path.join(tempRoot, 'app');
+  electronMocks.userData = path.join(tempRoot, 'user');
+  const bundledRoot = path.join(electronMocks.appPath, 'SKILLs');
+  const runtimeRoot = path.join(tempRoot, 'runtime');
+  const sourceSkill = path.join(runtimeRoot, 'skills', 'blogwatcher');
+  const targetSkill = path.join(electronMocks.userData, 'SKILLs', 'blogwatcher');
+
+  fs.mkdirSync(bundledRoot, { recursive: true });
+  fs.writeFileSync(path.join(bundledRoot, 'skills.config.json'), JSON.stringify({ defaults: {} }));
+  fs.mkdirSync(sourceSkill, { recursive: true });
+  fs.writeFileSync(path.join(sourceSkill, 'SKILL.md'), '---\nname: blogwatcher\n---\nruntime\n');
+  // requires 为空 ⇒ eligible ⇒ 第一轮会被正常 materialize 到 canonical root
+  fs.writeFileSync(path.join(sourceSkill, 'openclaw.skill.json'), JSON.stringify({ requires: {} }));
+
+  return {
+    runtimeRoot,
+    sourceSkill,
+    targetSkill,
+    exists: () => fs.existsSync(targetSkill),
+    cleanup: () => fs.rmSync(tempRoot, { recursive: true, force: true }),
+  };
+};
+
+test('OpenClaw sync keeps a stale managed copy that carries marketplace provenance', async () => {
+  const scenario = prepareManagedCopySkill();
+  try {
+    const store = createStore();
+    const manager = new SkillManager(() => store as never);
+    // 第一轮：runtime 里有 blogwatcher，正常铺到 SKILLs/ 并把指纹记进 bundled-skill-state.json
+    await manager.syncOpenClawBundledSkillsToUserData(scenario.runtimeRoot);
+    expect(scenario.exists()).toBe(true);
+
+    // 一、重新登录后 runtime 里没了这个技能（源被引擎侧下架）
+    fs.rmSync(scenario.sourceSkill, { recursive: true, force: true });
+    // 二、用户此前从市场装过同源同版本的它，skills_state 里有来源绑定
+    store.set('skills_state', { blogwatcher: { marketplaceId: 'blogwatcher' } });
+
+    await manager.syncOpenClawBundledSkillsToUserData(scenario.runtimeRoot);
+
+    expect(scenario.exists()).toBe(true);
+  } finally {
+    scenario.cleanup();
+  }
+});
+
+test('OpenClaw sync still reaps a stale managed copy with no marketplace provenance', async () => {
+  // 反证：清理循环本身必须还工作，否则就是靠「一刀切不删」蒙混过关。
+  const scenario = prepareManagedCopySkill();
+  try {
+    const store = createStore();
+    const manager = new SkillManager(() => store as never);
+    await manager.syncOpenClawBundledSkillsToUserData(scenario.runtimeRoot);
+    expect(scenario.exists()).toBe(true);
+
+    fs.rmSync(scenario.sourceSkill, { recursive: true, force: true });
+    store.set('skills_state', {});
+
+    await manager.syncOpenClawBundledSkillsToUserData(scenario.runtimeRoot);
+
+    expect(scenario.exists()).toBe(false);
+  } finally {
+    scenario.cleanup();
+  }
+});
 
 
 test('sanitizeZipEntryPermissions makes zip directories writable before extraction', () => {

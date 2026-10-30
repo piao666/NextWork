@@ -2784,12 +2784,23 @@ export class SkillManager {
       }
     }
 
+    // 阶段 3：清理「上一轮由我们管理、这一轮没能重新接管」的落地目录。
+    // 2026-10-30：这条路径和 `remove-legacy` 是并列的两条误删出口，此前没有任何日志，
+    // 删了也查不到 —— 现场 11:45:20 的 5 连删之外若还有掉档，就是从这里静默消失的。
+    // 判据只有一条「指纹仍然等于上一轮我们写下去的那份」，它区分不了
+    // 「源技能真的从 runtime 消失了」（该删）和「用户从市场装了一份同源同版本的拷贝」（绝不能删）——
+    // 市场包与 runtime 同源，内容逐字节一致时指纹必然相等。所以先问来源绑定。
     for (const [skillKey, managed] of Object.entries(previousState)) {
       if (this.openClawBundledSkillIds.has(skillKey)) continue;
       const targetDir = path.join(targetRoot, skillKey);
-      if (fs.existsSync(targetDir) && (await fingerprintSkillDirectoryAsync(targetDir)) === managed.fingerprint) {
-        await fs.promises.rm(targetDir, { recursive: true, force: true });
+      if (!fs.existsSync(targetDir) || (await fingerprintSkillDirectoryAsync(targetDir)) !== managed.fingerprint) continue;
+      const marketplaceEntry = state[skillKey];
+      if (marketplaceEntry?.marketplaceId?.trim() || marketplaceEntry?.sourceUrl?.trim()) {
+        console.log(`[skills] Keeping managed copy of "${skillKey}" because it was installed from the marketplace`);
+        continue;
       }
+      await fs.promises.rm(targetDir, { recursive: true, force: true });
+      console.log(`[skills] Removed stale managed skill "${skillKey}"; its source is no longer in the runtime root`);
     }
 
     fs.mkdirSync(path.dirname(this.openClawBundledStatePath), { recursive: true });
