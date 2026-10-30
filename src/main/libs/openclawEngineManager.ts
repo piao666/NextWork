@@ -31,6 +31,7 @@ import { recoverInstallerResourcesFromTar } from './installerResourceRecovery';
 import { mergeNoProxyValue } from './noProxyEnv';
 import { getCodexHomeDir } from './openaiCodexAuth';
 import { migrateLegacyCronStorageWithDoctor } from './openclawCronLegacyMigration';
+import { redactGatewayForkArgs } from './openclawGatewayForkArgsRedaction';
 import {
   cleanupStaleGatewayLocks,
   GatewayLockCleanupAction,
@@ -1652,7 +1653,7 @@ export class OpenClawEngineManager extends EventEmitter {
     } else {
       console.log('[OpenClaw] gateway V8 old-space limit is controlled by existing NODE_OPTIONS');
     }
-    console.log(`[OpenClaw] forking gateway: entry=${openclawEntry}, cwd=${runtime.root}, port=${port}, args=${JSON.stringify(forkArgs)}`);
+    console.log(`[OpenClaw] forking gateway: entry=${openclawEntry}, cwd=${runtime.root}, port=${port}, args=${JSON.stringify(redactGatewayForkArgs(forkArgs))}`);
 
     const child = spawnOpenClawGatewayProcess({
       executablePath: electronNodeRuntimePath,
