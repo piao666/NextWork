@@ -109,7 +109,7 @@ import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 import AdjustProposalDialog from './AdjustProposalDialog';
 import ProposalBoard from './ProposalBoard';
 import ProposalList from './ProposalList';
-import { BOARD_CARD_COLUMN_CLASS, countEvolvedSkills, countPending, dedupeProposals, proposalDescriptionTranslationEntry } from './proposalView';
+import { BOARD_CARD_COLUMN_CLASS, countEvolvedSkills, countPending, dedupeProposals, displayProposalTitle, proposalDescriptionTranslationEntry } from './proposalView';
 
 interface WorkshopViewProps {
   /**
@@ -2321,7 +2321,11 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
 
       {adjustTarget && (
         <AdjustProposalDialog
-          proposalTitle={adjustTarget.title}
+          // 2026-10-30 用户：「这块面的 update，删除」——引擎 title 是 `Create X` / `Update X`
+          // 机器串（见引擎 service-propose.ts:135/288），弹窗原来直接透传原文，标题行就顶着
+          // 一个「Update 」。工坊其它三处（看板卡 / 详情 / 列表）走的都是 `displayProposalHeading`，
+          // 只有这个弹窗漏了 ⇒ 这里补剥前缀（同 `displayProposalTitle` 的口径，别另写正则）。
+          proposalTitle={displayProposalTitle(adjustTarget.title)}
           proposalDescription={adjustDescription}
           proposalEvidence={adjustEvidence}
           initialNote={revisionNoteCache.get(adjustTarget.id)}
