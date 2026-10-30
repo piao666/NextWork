@@ -113,6 +113,8 @@ export type SkillWorkshopRunOptions = {
   env?: NodeJS.ProcessEnv;
   proposalOnly?: boolean;
   updateProposals?: boolean;
+  /** 2026-10-30：这条 run 只做更新、不做新建（历史扫描专用，见 resolveProposalOnlyActions）。 */
+  denyCreate?: boolean;
   autonomousCapture?: boolean;
   origin?: SkillProposalOrigin;
   proposalMutationBudget?: SkillWorkshopProposalMutationBudget;

@@ -5,6 +5,7 @@ export function resolveSkillWorkshopAttemptParams(
     RunEmbeddedAgentParams,
     | "skillWorkshopAutonomousCapture"
     | "skillWorkshopUpdateProposals"
+    | "skillWorkshopDenyCreate"
     | "skillWorkshopOrigin"
     | "skillWorkshopProposalEnv"
     | "skillWorkshopProposalMutationBudget"
@@ -17,6 +18,7 @@ export function resolveSkillWorkshopAttemptParams(
   return {
     skillWorkshopAutonomousCapture: params.skillWorkshopAutonomousCapture,
     skillWorkshopUpdateProposals: params.skillWorkshopUpdateProposals,
+    skillWorkshopDenyCreate: params.skillWorkshopDenyCreate,
     skillWorkshopProposalOnly: params.skillWorkshopProposalOnly,
     skillWorkshopProposalEnv: params.skillWorkshopProposalEnv,
     skillWorkshopOrigin: params.skillWorkshopOrigin,

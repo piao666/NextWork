@@ -161,6 +161,12 @@ type SkillWorkshopToolOptions = {
   proposalOnly?: boolean;
   /** Allows proposal-only sessions to draft update proposals for existing live skills. */
   updateProposals?: boolean;
+  /**
+   * 2026-10-30 需求方口径：这条 run 只做更新、不做新建（历史扫描专用）。
+   * 置 true 时 `create` 会被移出本 run 的提案动作白名单；存量 create 提案的
+   * 采纳/不采纳走 apply/reject，不受影响。
+   */
+  denyCreate?: boolean;
   /** Marks proposals created by an autonomous capture pipeline. */
   autonomousCapture?: boolean;
   /** Run-scoped budget shared by every tool instance created across retries. */
@@ -200,10 +206,12 @@ export function createSkillWorkshopTool(options: SkillWorkshopToolOptions): AnyA
       autonomousMode: workshopConfig.autonomous.mode,
       collectionOnly: options.collectionReconcile !== undefined,
       proposalRevision: options.proposalRevision !== undefined,
+      denyCreate: options.denyCreate === true,
     }),
     parameters: buildSkillWorkshopToolSchema(
       options.collectionReconcile !== undefined,
       options.proposalRevision !== undefined,
+      options.denyCreate === true,
     ),
     execute: async (_toolCallId, args) => {
       const rawParams = asToolParamsRecord(args);
@@ -212,6 +220,7 @@ export function createSkillWorkshopTool(options: SkillWorkshopToolOptions): AnyA
       const proposalActions = resolveProposalOnlyActions(
         options.updateProposals === true,
         options.proposalReviewCompletion !== undefined,
+        options.denyCreate === true,
       );
 
       if (options.collectionReconcile && action !== "read" && action !== "reconcile") {
@@ -225,6 +234,15 @@ export function createSkillWorkshopTool(options: SkillWorkshopToolOptions): AnyA
       ) {
         throw new ToolInputError(
           `this Skill Workshop review allows only: ${proposalActions.join(", ")}`,
+        );
+      }
+
+      // 2026-10-30 需求方口径：denyCreate 的 run（历史扫描）只做更新、不做新建。
+      // 上面的白名单只在 proposalOnly 时生效，这里再补一道独立硬拦 —— 不管这条 run
+      // 是不是提案模式，create 一律拒绝。存量 create 提案的采纳走 apply，不受影响。
+      if (options.denyCreate === true && action === "create") {
+        throw new ToolInputError(
+          "this Skill Workshop session can only update existing skills; creating a new skill is not allowed",
         );
       }
 

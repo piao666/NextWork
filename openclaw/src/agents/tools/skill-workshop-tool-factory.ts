@@ -36,6 +36,7 @@ export function createConfiguredSkillWorkshopTool(params: {
       } satisfies SkillProposalOrigin),
     proposalOnly: params.run?.proposalOnly,
     ...(params.run?.updateProposals ? { updateProposals: true } : {}),
+    ...(params.run?.denyCreate ? { denyCreate: true } : {}),
     ...(params.run?.autonomousCapture ? { autonomousCapture: true } : {}),
     proposalMutationBudget:
       params.run?.proposalMutationBudget ??

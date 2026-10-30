@@ -313,6 +313,7 @@ export function prepareEmbeddedAttemptToolBase(params: {
             env: attempt.skillWorkshopProposalEnv,
             proposalOnly: attempt.skillWorkshopProposalOnly,
             ...(attempt.skillWorkshopUpdateProposals ? { updateProposals: true } : {}),
+            ...(attempt.skillWorkshopDenyCreate ? { denyCreate: true } : {}),
             ...(attempt.skillWorkshopAutonomousCapture ? { autonomousCapture: true } : {}),
             origin: attempt.skillWorkshopOrigin,
             proposalMutationBudget: attempt.skillWorkshopProposalMutationBudget,

@@ -56,6 +56,8 @@ describe("Skill Workshop history scan review", () => {
       expect.objectContaining({
         skillWorkshopProposalOnly: true,
         skillWorkshopUpdateProposals: true,
+        // 2026-10-30 需求方口径：历史扫描只做更新，不做新建。
+        skillWorkshopDenyCreate: true,
       }),
     );
   });

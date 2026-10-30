@@ -34,9 +34,22 @@ export const SKILL_PROPOSAL_STATUSES = [
   "stale",
 ] as const satisfies readonly SkillProposalStatus[];
 
-export function resolveProposalOnlyActions(updateProposals: boolean, supportsCompletion: boolean) {
+/**
+ * 2026-10-30 需求方口径：历史扫描**只做更新，不做新建**。
+ *
+ * `denyCreate` 只由 history scan 这条 run 传 `true`；经验沉淀（experience-review）、
+ * 集合校对（collection review）与普通对话里的 agent 自调 skill_workshop 都保持原样，
+ * 所以这里**不能**把 create 直接写死成摘掉。
+ *
+ * 存量 `kind="create"` 提案的采纳/不采纳与这里无关（走 apply/reject），不受影响。
+ */
+export function resolveProposalOnlyActions(
+  updateProposals: boolean,
+  supportsCompletion: boolean,
+  denyCreate = false,
+) {
   return [
-    "create",
+    ...(denyCreate ? [] : ["create"]),
     ...(updateProposals ? ["prepare_patch", "patch", "update", "read"] : []),
     "revise",
     "list",
@@ -45,7 +58,14 @@ export function resolveProposalOnlyActions(updateProposals: boolean, supportsCom
   ];
 }
 
-export function buildSkillWorkshopToolSchema(collectionOnly: boolean, proposalRevision = false) {
+export function buildSkillWorkshopToolSchema(
+  collectionOnly: boolean,
+  proposalRevision = false,
+  denyCreate = false,
+) {
+  const actions = denyCreate
+    ? SKILL_WORKSHOP_ACTIONS.filter((action) => action !== "create")
+    : [...SKILL_WORKSHOP_ACTIONS];
   return Type.Object(
     {
       action: stringEnum(
@@ -53,13 +73,15 @@ export function buildSkillWorkshopToolSchema(collectionOnly: boolean, proposalRe
           ? ["inspect", "revise"]
           : collectionOnly
             ? ["read", "reconcile"]
-            : [...SKILL_WORKSHOP_ACTIONS],
+            : [...actions],
         {
           description: proposalRevision
             ? "inspect = read the exact operator-reviewed proposal; revise = update only that proposal with the run-bound expected revision hash."
             : collectionOnly
               ? SKILL_COLLECTION_ACTION_DESCRIPTION
-              : "create = new skill; read = existing live skill when complete content fits; prepare_patch = authorize one exact non-empty span and return bounded context, with only one prepared span active per skill; patch = targeted find-and-replace after read or prepare_patch; update = full-body rewrite; history = show up to 20 recent collection review outcomes and drop reasons; restore_collection = restore the collection backup retained by the last cleanup; revise = existing pending proposal; list/inspect discover pending proposals (not filesystem search); evaluate runs plugin evaluators for the exact draft; apply/reject/quarantine are explicit lifecycle actions; complete = finish an internal review when available.",
+              : // 2026-10-30：denyCreate 的 run（历史扫描）**只做更新、不做新建**，
+                // 描述里也不能再留 "create = new skill" —— 模型看得见的每个字都是引导。
+                `${denyCreate ? "" : "create = new skill; "}read = existing live skill when complete content fits; prepare_patch = authorize one exact non-empty span and return bounded context, with only one prepared span active per skill; patch = targeted find-and-replace after read or prepare_patch; update = full-body rewrite; history = show up to 20 recent collection review outcomes and drop reasons; restore_collection = restore the collection backup retained by the last cleanup; revise = existing pending proposal; list/inspect discover pending proposals (not filesystem search); evaluate runs plugin evaluators for the exact draft; apply/reject/quarantine are explicit lifecycle actions; complete = finish an internal review when available.`,
         },
       ),
       proposal_id: Type.Optional(
@@ -76,8 +98,10 @@ export function buildSkillWorkshopToolSchema(collectionOnly: boolean, proposalRe
       ),
       name: Type.Optional(
         Type.String({
-          description:
-            "Skill/proposal name. Required for create; for inspect/revise when proposal_id is unknown, resolves a pending proposal or returns candidates.",
+          description: denyCreate
+            ? // 2026-10-30：denyCreate 的 run 没有 create 动作，这里不能再提 "Required for create"。
+              "Skill/proposal name. For inspect/revise when proposal_id is unknown, resolves a pending proposal or returns candidates."
+            : "Skill/proposal name. Required for create; for inspect/revise when proposal_id is unknown, resolves a pending proposal or returns candidates.",
         }),
       ),
       // 2026-10-27 现场事故：审阅官给 action=create 写技能名时用了驼峰 `skillName`，
@@ -90,8 +114,9 @@ export function buildSkillWorkshopToolSchema(collectionOnly: boolean, proposalRe
       // 上游没有这个属性，是二开加的；别删，删了模型猜驼峰就会重新触发上面整条链。
       skillName: Type.Optional(
         Type.String({
-          description:
-            "Alias for name (camelCase). Only for action=create; prefer name. Accepted so a camelCase guess does not fail validation.",
+          description: denyCreate
+            ? "Alias for name (camelCase). Accepted so a camelCase guess does not fail validation."
+            : "Alias for name (camelCase). Only for action=create; prefer name. Accepted so a camelCase guess does not fail validation.",
         }),
       ),
       query: Type.Optional(Type.String({ description: "Optional query for action=list." })),
@@ -109,8 +134,9 @@ export function buildSkillWorkshopToolSchema(collectionOnly: boolean, proposalRe
       ),
       description: Type.Optional(
         Type.String({
-          description:
-            "Skill description for create/update/revise; max 160 bytes. On update, concise text shortens the proposal listing entry.",
+          description: denyCreate
+            ? "Skill description for update/revise; max 160 bytes. On update, concise text shortens the proposal listing entry."
+            : "Skill description for create/update/revise; max 160 bytes. On update, concise text shortens the proposal listing entry.",
         }),
       ),
       skill_name: Type.Optional(
@@ -142,7 +168,10 @@ export function buildSkillWorkshopToolSchema(collectionOnly: boolean, proposalRe
           // 唯一像「写内容」的入口。⇒ 修订模式给一份**只讲 revise 怎么用**的描述。
           description: proposalRevision
             ? "The revised full skill body for action=revise. Put the COMPLETE new SKILL.md here (including its frontmatter) — never a diff, plan, or change description. At least one of proposal_content / description / goal / evidence must be given or the revise is rejected by the engine. Do not use `collection` for this — it is not part of the revise path. Omit this field only when the requested change touches no body text at all (e.g. only description/goal/evidence)."
-            : "Complete final skill body for action=create or action=update, or when action=revise changes the body. Must be the full skill content ready to become the active SKILL.md — not a plan, diff, change description, or implementation notes. On revise, omit this field to preserve the current body. On update/revise, preserve all existing content except changes the user explicitly requested. Proposal frontmatter is added automatically. Keep under configured skills.workshop.maxSkillBytes; default max is 40000 bytes.",
+            : denyCreate
+              ? // 2026-10-30：denyCreate 的 run 没有 create，正文入口只剩 update / revise。
+                "Complete final skill body for action=update, or when action=revise changes the body. Must be the full skill content ready to become the active SKILL.md — not a plan, diff, change description, or implementation notes. On revise, omit this field to preserve the current body. On update/revise, preserve all existing content except changes the user explicitly requested. Proposal frontmatter is added automatically. Keep under configured skills.workshop.maxSkillBytes; default max is 40000 bytes."
+              : "Complete final skill body for action=create or action=update, or when action=revise changes the body. Must be the full skill content ready to become the active SKILL.md — not a plan, diff, change description, or implementation notes. On revise, omit this field to preserve the current body. On update/revise, preserve all existing content except changes the user explicitly requested. Proposal frontmatter is added automatically. Keep under configured skills.workshop.maxSkillBytes; default max is 40000 bytes.",
         }),
       ),
       support_files: Type.Optional(

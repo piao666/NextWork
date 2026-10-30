@@ -143,6 +143,12 @@ export async function runSkillHistoryScanReview(params: {
       // matched"，create 报 "Skill already exists"，于是三次 mutation 预算全烧在
       // 试错上，一枪空转 136 秒、零提案。必须在提案模式下放开改已装技能。
       skillWorkshopUpdateProposals: true,
+      // 2026-10-30 需求方口径：历史扫描**只做更新，不做新建**。提示词里已删掉
+      // 「没有现成技能就 action=create」那条路，但光靠提示词不够 ——
+      // `resolveProposalOnlyActions` 默认无条件把 create 放进白名单，模型一旦自己去猜
+      // 就会被放行。这个开关只作用于本条 run，经验沉淀/集合校对/前台自调都保持原样；
+      // 库里存量的 `kind="create"` 提案走 apply/reject，与此无关，照旧能采纳/不采纳。
+      skillWorkshopDenyCreate: true,
       skillWorkshopProposalEnv: params.env,
       skillWorkshopProposalMutationBudget: proposalMutationBudget,
       skillWorkshopProposalReviewCompletion: proposalReviewCompletion,
