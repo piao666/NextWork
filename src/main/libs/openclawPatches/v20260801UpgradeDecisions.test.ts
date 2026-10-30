@@ -114,6 +114,10 @@ const RETAINED_PATCHES = [
   'openclaw-workspace-setup-recovery.patch',
   'openclaw-write-noop-no-terminate.patch',
   'zz-openclaw-channel-scheduling-authority.patch',
+  // 2026-10-30：历史扫描改成「窗口内 ≥3 会话调用过的技能 → 反查那些会话」。
+  // 必须是 `zz-` 前缀 —— 它改的正是 openclaw-skill-history-scan-usage-gate 与
+  // openclaw-skill-workshop-create-name-alias 动过的同一批文件，得叠加在它们之后。
+  'zz-openclaw-skill-history-scan-session-window.patch',
   'zz-openclaw-skill-sidecar-metadata.patch',
   'zz-openclaw-task-cwd-system-prompt.patch',
   'zzz-openclaw-chat-send-plugin-filter.patch',

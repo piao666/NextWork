@@ -5,6 +5,7 @@ import { SessionManager } from "../../agents/sessions/index.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { CommandLane } from "../../process/lanes.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
+import { resolveSkillWorkshopConfig } from "./config.js";
 import { readSkillUsageByKey } from "./curator.js";
 import {
   buildSkillHistoryScanPrompt,
@@ -28,14 +29,26 @@ const log = createSubsystemLogger("skills/workshop");
  * **必须带上 `params.env`**：测试与多实例都靠 `OPENCLAW_STATE_DIR` 指向各自的 state 库，
  * 用默认 env 会去读真实的 `%APPDATA%` 库（打破隔离）。
  *
+ * **2026-10-30：必须带上同一个天数窗口。** 准入侧（`readSkillUsageSessionWindow`）只
+ * 放行「窗口内达标技能」碰过的会话，这里若还报**累计**会话数，两边当场打架 ——
+ * 清单写 `read in 12 sessions` 的技能，实际只进来 2 个会话，审阅官据此提的提案全是无据的。
+ * 窗口和准入侧同一个来源（`historyScanIntervalDays`），0 = 不扫，此时也没人调到这里。
+ *
  * 读不到就**退化成不限**（返回 undefined ⇒ prompt 里不出现门槛段）：本地 state 库
  * 偶发读失败不该把整个进化链路打成零产出，留一条 warning 可查即可。
  */
 function readHistoryScanSkillUsage(
   env: NodeJS.ProcessEnv | undefined,
+  config: OpenClawConfig,
 ): ReadonlyMap<string, SkillHistoryScanSkillUsage> | undefined {
+  const intervalDays = resolveSkillWorkshopConfig(config).autonomous.historyScanIntervalDays;
   try {
-    return readSkillUsageByKey(env ? { env } : {});
+    return readSkillUsageByKey(
+      env ? { env } : {},
+      intervalDays >= 1
+        ? { sinceMs: Date.now() - intervalDays * 24 * 60 * 60_000 }
+        : {},
+    );
   } catch (error) {
     log.warn(
       `history scan skill usage unavailable, skipping the call threshold: ${error instanceof Error ? error.message : String(error)}`,
@@ -111,7 +124,7 @@ export async function runSkillHistoryScanReview(params: {
       prompt: buildSkillHistoryScanPrompt({
         sessions: params.sessions,
         requireCompletion: proposalReviewCompletion !== undefined,
-        skillUsage: readHistoryScanSkillUsage(params.env),
+        skillUsage: readHistoryScanSkillUsage(params.env, params.config),
       }),
       provider: modelRef.provider,
       model: modelRef.model,
@@ -123,6 +136,13 @@ export async function runSkillHistoryScanReview(params: {
       toolsAllow: ["skill_workshop"],
       disableTrajectory: true,
       skillWorkshopProposalOnly: true,
+      // 2026-10-30 现场：这里原来**没传**这个开关，`resolveProposalOnlyActions` 于
+      // updateProposals=false 时把 `update` / `patch` / `prepare_patch` 整条剥掉，只剩
+      // create/revise/list/inspect/complete。审阅官遇到「已装技能 + 零 pending 提案」
+      // 这个**最常见**的组合就彻底无路可走：revise 报 "No pending skill proposal
+      // matched"，create 报 "Skill already exists"，于是三次 mutation 预算全烧在
+      // 试错上，一枪空转 136 秒、零提案。必须在提案模式下放开改已装技能。
+      skillWorkshopUpdateProposals: true,
       skillWorkshopProposalEnv: params.env,
       skillWorkshopProposalMutationBudget: proposalMutationBudget,
       skillWorkshopProposalReviewCompletion: proposalReviewCompletion,

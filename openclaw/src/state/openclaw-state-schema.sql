@@ -48,6 +48,27 @@ CREATE TABLE IF NOT EXISTS skill_usage (
 CREATE INDEX IF NOT EXISTS idx_skill_usage_key
   ON skill_usage(skill_key, skill_file);
 
+-- 2026-10-30 需求方口径：历史扫描只分析「这些天里被调用 ≥3 个会话的技能」对应的
+-- 那些会话本身，而不是全量会话。
+--
+-- `skill_usage` 是按 skill_file 聚合的一行，会话明细在 10-27 那次改造后被折叠掉了
+-- （只剩一个 `last_session_id`），反查不出「哪些会话读过它」。这张表就是补回明细：
+-- 每次 `skill.used` 落一行 (skill_file, session_id)，同一会话重复读只更新 last_used_at_ms。
+--
+-- 为什么不是 `use_count` 那样的累计数：时间窗要按会话的最后一次调用时刻筛，
+-- 聚合行只有整条 skill_file 的 last_used_at_ms，筛不出「3 天前用过、昨天没用」的情况。
+CREATE TABLE IF NOT EXISTS skill_usage_sessions (
+  skill_file TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  first_used_at_ms INTEGER NOT NULL,
+  last_used_at_ms INTEGER NOT NULL,
+  agent_id TEXT,
+  PRIMARY KEY (skill_file, session_id)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_skill_usage_sessions_time
+  ON skill_usage_sessions(last_used_at_ms, skill_file);
+
 CREATE TABLE IF NOT EXISTS skill_workshop_proposals (
   proposal_id TEXT NOT NULL PRIMARY KEY,
   record_json TEXT NOT NULL,

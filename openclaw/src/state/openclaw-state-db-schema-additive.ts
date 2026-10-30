@@ -32,6 +32,11 @@ const DEVICE_PAIRING_JOIN_CODE_SCHEMA_START =
 const DEVICE_PAIRING_JOIN_CODE_SCHEMA_END = "\n) STRICT;";
 const CONFIG_REVISION_KEY_SCHEMA_START = "CREATE TABLE IF NOT EXISTS config_revision_keys (";
 const CONFIG_REVISION_KEY_SCHEMA_END = "\n) STRICT;";
+const SKILL_USAGE_SESSIONS_SCHEMA_START =
+  "CREATE TABLE IF NOT EXISTS skill_usage_sessions (";
+// 表与其索引在同一段 DDL 里，切片要以索引的结尾为准。
+const SKILL_USAGE_SESSIONS_SCHEMA_END =
+  "ON skill_usage_sessions(last_used_at_ms, skill_file);";
 
 function secretStoreSchemaSql(): string {
   const start = OPENCLAW_STATE_SCHEMA_SQL.indexOf(SECRET_STORE_SCHEMA_START);
@@ -89,6 +94,31 @@ export function ensureConfigRevisionKeySchema(database: DatabaseSync): void {
   database.exec(
     OPENCLAW_STATE_SCHEMA_SQL.slice(start, endMarkerStart + CONFIG_REVISION_KEY_SCHEMA_END.length),
   ); // sqlite-allow-raw -- Canonical additive DDL only; key rows use Kysely.
+}
+
+/**
+ * 2026-10-30：历史扫描的「技能 → 会话」明细表。
+ *
+ * 与 `skill_usage` 同一份 additive 策略：登记在 `LAZY_ADDITIVE_STATE_TABLES` 里，
+ * 老库打开时不强求存在，由 `curator.recordSkillUsage` 首次写入时懒建。
+ * 读侧（候选枚举）必须先 `tableExists` 再查，缺表要当作「还没有明细」降级，
+ * 不能当成错误 —— 升级后第一枪扫描跑在「表还没建」的库上是常态。
+ */
+export function ensureSkillUsageSessionsSchema(database: DatabaseSync): void {
+  const start = OPENCLAW_STATE_SCHEMA_SQL.indexOf(SKILL_USAGE_SESSIONS_SCHEMA_START);
+  const endMarkerStart = OPENCLAW_STATE_SCHEMA_SQL.indexOf(
+    SKILL_USAGE_SESSIONS_SCHEMA_END,
+    start,
+  );
+  if (start < 0 || endMarkerStart < start) {
+    throw new Error("OpenClaw skill usage session schema marker is missing.");
+  }
+  database.exec(
+    OPENCLAW_STATE_SCHEMA_SQL.slice(
+      start,
+      endMarkerStart + SKILL_USAGE_SESSIONS_SCHEMA_END.length,
+    ),
+  ); // sqlite-allow-raw -- Canonical additive DDL only; usage rows use Kysely.
 }
 
 export function ensureAgentDeletionJournalSchema(database: DatabaseSync): void {

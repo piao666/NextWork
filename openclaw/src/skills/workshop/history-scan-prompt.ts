@@ -128,7 +128,19 @@ export function buildSkillHistoryScanPrompt(params: {
     "",
     SKILL_AUTHORING_STANDARDS_PROMPT,
     "",
-    `Use list/inspect before mutation. An interrupted pass may already have durable proposals, so do not duplicate them. Cluster overlapping evidence into one useful proposal. Prefer revising a relevant pending proposal. Otherwise create a new proposal. Make at most three create/revise calls. Never apply, reject, quarantine, or modify a live skill. Cite only the supporting session number and activity date in proposal evidence. Only answer NOTHING_TO_LEARN when no reviewed session used an eligible skill — if any session used an eligible skill, propose at least one concrete improvement for it.${params.requireCompletion ? " After all proposal work, call skill_workshop with action=complete as your final tool call; this is required even when nothing is learned." : ""}`,
+    `Use list/inspect before mutation. An interrupted pass may already have durable proposals, so do not duplicate them. Cluster overlapping evidence into one useful proposal.
+
+    Choose exactly one action per skill, in this order of preference:
+    1. If a pending proposal already exists for that skill, use action=revise with that proposal's name.
+    2. If the skill is ALREADY INSTALLED but has no pending proposal, use action=update with skill_name=<that skill's key> and proposal_content=<the complete improved SKILL.md>. You MUST call action=read with skill_name first — action=update is rejected with "read the live skill first" otherwise, and rewriting from memory also loses the existing body. This is the normal path and it does NOT modify the live skill — it only records a proposal the user reviews. Do NOT use action=create for an installed skill: it is rejected with "Skill already exists", and do NOT use action=revise without a matching pending proposal: it is rejected with "No pending skill proposal matched".
+    3. Only when no such skill exists at all, use action=create.
+
+    Field rules that are enforced, so a wrong guess wastes one of your three mutation slots:
+    - The existing-skill field is skill_name (snake_case), never skillName.
+    - action=create requires a description of its own; action=update / action=revise do not need one, and any description you give must be at most 160 bytes.
+    - Never use action=prepare_patch or action=patch in this review mode.
+
+    Make at most three create/update/revise calls. Never apply, reject, quarantine, or edit a live skill file directly. Cite only the supporting session number and activity date in proposal evidence. Only answer NOTHING_TO_LEARN when no reviewed session used an eligible skill — if any session used an eligible skill, propose at least one concrete improvement for it.${params.requireCompletion ? " After all proposal work, call skill_workshop with action=complete as your final tool call; this is required even when nothing is learned." : ""}`,
     "",
     `Sessions reviewed: ${params.sessions.length}`,
     "",
