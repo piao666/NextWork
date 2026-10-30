@@ -3,6 +3,11 @@ import fs from 'fs';
 import path from 'path';
 
 import { parseManagedSessionKey, resolveEngineSessionKey } from '../libs/openclawChannelSessionSync';
+import {
+  digestTrajectoryEventRow,
+  digestTranscriptEventRow,
+  summarizeEvidenceFileMeta,
+} from './engineEventDigest';
 import type {
   CoworkSessionDiagnosticsArtifactEntry,
   CoworkSessionDiagnosticsEvidenceCollection,
@@ -123,15 +128,6 @@ function buildJsonl(rows: Array<Record<string, unknown>>): JsonlBuildResult {
     bytes,
     truncated,
   };
-}
-
-function parseEventJson(raw: unknown): unknown {
-  if (typeof raw !== 'string') return raw;
-  try {
-    return JSON.parse(raw) as unknown;
-  } catch {
-    return raw;
-  }
 }
 
 /** Sections are appended in a fixed order so the manifest stays diffable. */
@@ -265,15 +261,12 @@ function collectAgentDbEvidence(
       const events = agentDb
         .prepare(`SELECT session_id, seq, created_at, event_json FROM transcript_events WHERE session_id IN (${quotePlaceholders(resolution.sessionIds.length)}) ORDER BY session_id ASC, seq ASC`)
         .all(...resolution.sessionIds) as Array<Record<string, unknown>>;
+      // Raw transcript content must never ship in an exported evidence
+      // bundle: keep the addressing columns, digest the payload (P0-1 fix).
       builder.addJsonl(
         'engine.transcript-events',
         'engine/transcript-events.jsonl',
-        events.map((row) => ({
-          session_id: row.session_id,
-          seq: row.seq,
-          created_at: row.created_at,
-          event: parseEventJson(row.event_json),
-        })),
+        events.map((row) => digestTranscriptEventRow(row)),
       );
     } catch (error) {
       builder.failed('engine.transcript-events', error instanceof Error ? error.message : 'query failed');
@@ -283,16 +276,11 @@ function collectAgentDbEvidence(
       const trajectory = agentDb
         .prepare(`SELECT session_id, seq, run_id, created_at, event_json FROM trajectory_runtime_events WHERE session_id IN (${quotePlaceholders(resolution.sessionIds.length)}) ORDER BY session_id ASC, seq ASC`)
         .all(...resolution.sessionIds) as Array<Record<string, unknown>>;
+      // Same content-free contract as transcript events (P0-1 fix).
       builder.addJsonl(
         'engine.trajectory-events',
         'engine/trajectory-events.jsonl',
-        trajectory.map((row) => ({
-          session_id: row.session_id,
-          seq: row.seq,
-          run_id: row.run_id,
-          created_at: row.created_at,
-          event: parseEventJson(row.event_json),
-        })),
+        trajectory.map((row) => digestTrajectoryEventRow(row)),
       );
     } catch (error) {
       builder.failed('engine.trajectory-events', error instanceof Error ? error.message : 'query failed');
@@ -357,9 +345,11 @@ function collectStateDbEvidence(
 }
 
 /**
- * Copy the engine's own transcript files for this session. Newer builds keep the
- * live transcript in the agent database and only leave a `.zst` archive here
- * once the session is deleted, so both forms are collected.
+ * Inventory the engine's own transcript files for this session without
+ * copying their content. Newer builds keep the live transcript in the agent
+ * database and only leave a `.zst` archive here once the session is deleted,
+ * so both forms stay discoverable if they exist; the bundle carries only
+ * names, sizes and sha256 digests (P0-1 fix — bytes never leave the machine).
  */
 function collectTranscriptFiles(
   stateDir: string,
@@ -381,27 +371,25 @@ function collectTranscriptFiles(
     return;
   }
 
-  let copied = 0;
+  const files: Array<{ name: string; bytes: number; sha256: string }> = [];
   for (const sessionId of sessionIds) {
     const matches = fileNames.filter(
       (name) => name === `${sessionId}.jsonl` || name.startsWith(`${sessionId}.jsonl.`),
     );
     for (const name of matches) {
-      const filePath = path.join(sessionsDir, name);
-      try {
-        const stat = fs.statSync(filePath);
-        if (!stat.isFile()) continue;
-        builder.addFile('engine.transcript-files', `engine/transcripts/${name}`, filePath, stat.size);
-        copied += 1;
-      } catch {
-        // File vanished between listing and copy — skip it.
-      }
+      const meta = summarizeEvidenceFileMeta(path.join(sessionsDir, name), name);
+      if (meta) files.push(meta);
     }
   }
 
-  if (copied === 0) {
+  if (files.length === 0) {
     builder.empty('engine.transcript-files', 'no transcript file on disk for this session');
+    return;
   }
+  builder.addJson('engine.transcript-files', 'engine/transcript-files.json', {
+    count: files.length,
+    files,
+  });
 }
 
 export function collectEngineEvidence(

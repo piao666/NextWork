@@ -2,14 +2,13 @@ import Database from 'better-sqlite3';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-
 import { afterEach, describe, expect, test } from 'vitest';
 
 import {
   buildEngineSessionKey,
   collectEngineEvidence,
-  isDerivedSessionKey,
   type EngineEvidenceInput,
+  isDerivedSessionKey,
 } from './engineEvidence';
 import type { CoworkSessionDiagnosticsEvidenceSection } from './types';
 
@@ -199,10 +198,18 @@ describe('collectEngineEvidence', () => {
     const transcriptRows = readJsonl(transcriptEntry?.content);
     expect(transcriptRows).toHaveLength(2);
     expect(transcriptRows.map((row) => row.session_id)).not.toContain('session-other');
-    // Ordered by session_id then seq, and the raw event body survives as an
-    // object rather than a re-encoded string.
-    expect(transcriptRows[0].event).toEqual({ kind: 'user-message', text: 'hello' });
-    expect(transcriptRows[1].event).toEqual({ kind: 'assistant-message', text: 'hi' });
+    // P0-1 contract: raw transcript content never ships — the bundle carries
+    // addressing columns plus a content-free structural digest. These
+    // assertions fail on the pre-fix build, which serialized the raw event
+    // body verbatim.
+    expect(transcriptRows[0].event).toMatchObject({
+      eventKind: null,
+      keys: ['kind', 'text'],
+      serialized: true,
+    });
+    expect(transcriptRows[1].event).toMatchObject({ keys: ['kind', 'text'] });
+    expect(JSON.stringify(transcriptRows)).not.toContain('hello');
+    expect(JSON.stringify(transcriptRows)).not.toContain('hi');
     expect(sectionFor(result.sections, 'engine.transcript-events')?.status).toBe('ok');
   });
 
@@ -258,19 +265,33 @@ describe('collectEngineEvidence', () => {
     expect(result.entries.some((entry) => entry.archiveName === 'engine/transcript-events.jsonl')).toBe(true);
   });
 
-  test('copies the engine transcript file when one exists on disk', () => {
+  test('inventories the engine transcript file without copying its content', () => {
     const layout = createLayout();
     const db = createAgentDb(layout.agentDbPath);
     insertWindow(db, 'session-base', BASE_KEY, 1);
     db.close();
-    fs.writeFileSync(path.join(layout.sessionsDir, 'session-base.jsonl'), '{"seq":1}\n');
+    const transcriptContent = '{"seq":1,"text":"PRIVATE-TRANSCRIPT-BODY"}\n';
+    fs.writeFileSync(path.join(layout.sessionsDir, 'session-base.jsonl'), transcriptContent);
 
     const result = collectEngineEvidence(baseInput(layout));
 
-    const transcriptFile = result.entries.find(
-      (entry) => entry.archiveName === 'engine/transcripts/session-base.jsonl',
+    const inventoryEntry = result.entries.find(
+      (entry) => entry.archiveName === 'engine/transcript-files.json',
     );
-    expect(transcriptFile?.filePath).toBe(path.join(layout.sessionsDir, 'session-base.jsonl'));
+    const inventory = JSON.parse(inventoryEntry?.content ?? 'null') as {
+      count: number;
+      files: Array<{ name: string; bytes: number; sha256: string }>;
+    } | null;
+    expect(inventory?.count).toBe(1);
+    expect(inventory?.files[0]?.name).toBe('session-base.jsonl');
+    expect(inventory?.files[0]?.bytes).toBe(Buffer.byteLength(transcriptContent, 'utf8'));
+    expect(inventory?.files[0]?.sha256).toMatch(/^[a-f0-9]{64}$/);
+    // P0-1 contract: the raw file must not ride along in the bundle. Both
+    // assertions below fail on the pre-fix build, which copied the bytes in.
+    expect(
+      result.entries.some((entry) => entry.archiveName === 'engine/transcripts/session-base.jsonl'),
+    ).toBe(false);
+    expect(JSON.stringify(result.entries)).not.toContain('PRIVATE-TRANSCRIPT-BODY');
     expect(sectionFor(result.sections, 'engine.transcript-files')?.status).toBe('ok');
   });
 
