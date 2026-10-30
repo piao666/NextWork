@@ -20,6 +20,7 @@ import { getVisibleIMPlatforms } from '../../utils/regionFilter';
 import GeneratedFileTypeIcon from '../artifacts/GeneratedFileTypeIcon';
 import Toast from '../common/Toast';
 import AgentAvatarIcon from './AgentAvatarIcon';
+import AgentProfileMarkdownEditor from './AgentProfileMarkdownEditor';
 import AgentSkillSelector from './AgentSkillSelector';
 import DigitalTwinModelSelector from './DigitalTwinModelSelector';
 import DistillationProgressDialog from './DistillationProgressDialog';
@@ -465,9 +466,9 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
               ))}
             </div>
             <div className="employee-distill-settings-editor">
-              <textarea value={currentSettingsValue} maxLength={currentSettings.limit} aria-label={currentSettings.label}
-                disabled={starting || Boolean(jobId)} onChange={event => {
-                  const value = event.target.value;
+              <AgentProfileMarkdownEditor key={activeSettingsSection} value={currentSettingsValue}
+                maxLength={currentSettings.limit} label={currentSettings.label}
+                disabled={starting || Boolean(jobId)} onChange={value => {
                   setSettingsValues(current => ({ ...current, [activeSettingsSection]: value }));
                   setInitialProfile(current => ({ ...current, [settingsProfileFiles[activeSettingsSection]]: value }));
                 }} />

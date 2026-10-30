@@ -1,0 +1,41 @@
+import { splitDerivation, withDerivation } from '../v133/derivation';
+
+const storedReferencePattern = /^ev_[a-f0-9]{16}$/;
+const modelReferencePattern = /^(?:ev_[a-zA-Z0-9]+|ref_\d+)$/;
+const referenceSeparator = /[\s,，｜|;；]+/u;
+
+export const modelReferenceInstructions = '本次请求的来源编号已由程序转换为短编号 ref_1、ref_2 等。此协议优先于旧的 ev_ 示例：evidence 只选择当前来源清单中的完整 id，多条可用数组或｜连接。编号是不可修改的选项，不自行生成、缩写或猜测；程序会还原真实引用。其他字段和原文内容不得随编号改写。';
+
+export function createModelReferences(variables: Record<string, unknown>) {
+  const toModel = new Map<string, string>();
+  for (const key of ['sources', '证据来源清单', '文档正文']) {
+    const catalog = variables[key];
+    if (!Array.isArray(catalog)) continue;
+    for (const item of catalog) {
+      if (!item || typeof item !== 'object' || typeof item.id !== 'string' || !storedReferencePattern.test(item.id)
+        || typeof item.text !== 'string' || typeof item.label !== 'string' || typeof item.src !== 'string') continue;
+      if (!toModel.has(item.id)) toModel.set(item.id, `ref_${toModel.size + 1}`);
+    }
+  }
+  if (!toModel.size) return undefined;
+  const fromModel = new Map([...toModel].map(([stored, model]) => [model, stored]));
+  const rewrite = (value: unknown, mapping: Map<string, string>, evidence = false): unknown => {
+    if (typeof value === 'string' && evidence) {
+      const { kind, basis } = splitDerivation(value);
+      const ids = basis.trim().split(referenceSeparator);
+      return ids.every(id => modelReferencePattern.test(id)) ? withDerivation(kind, ids.map(id => mapping.get(id) ?? id).join('｜')) : value;
+    }
+    if (Array.isArray(value)) return value.map(item => rewrite(item, mapping, evidence));
+    if (!value || typeof value !== 'object') return value;
+    const item = value as Record<string, unknown>;
+    const evidencePatch = typeof item.path === 'string' && /\/evidence(?:\/\d+)?$/.test(item.path);
+    return Object.fromEntries(Object.entries(item).map(([key, child]) => [key,
+      key === 'id' && typeof child === 'string' ? mapping.get(child) ?? child
+        : rewrite(child, mapping, key === 'evidence' || (key === 'value' && evidencePatch))]));
+  };
+  return {
+    encode: (value: unknown) => rewrite(value, toModel),
+    decode: (value: unknown) => rewrite(value, fromModel),
+    feedback: (text: string) => text.replace(/\bev_[a-zA-Z0-9]+\b/g, id => toModel.get(id) ?? id),
+  };
+}

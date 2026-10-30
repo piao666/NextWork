@@ -24,6 +24,7 @@ import Modal from '../common/Modal';
 import AgentAvatarPicker from './AgentAvatarPicker';
 import AgentCollaborationSelector from './AgentCollaborationSelector';
 import AgentConfirmDialog from './AgentConfirmDialog';
+import AgentProfileMarkdownEditor from './AgentProfileMarkdownEditor';
 import AgentSkillSelector from './AgentSkillSelector';
 import { AgentConfirmDialogVariant, AgentDetailTab } from './constants';
 import DigitalTwinModelSelector from './DigitalTwinModelSelector';
@@ -454,12 +455,14 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
         ))}
       </div>
       <div className="agent-settings-editor-input">
-        <textarea
+        <AgentProfileMarkdownEditor
+          key={`${agentId}:${settingsSubTab}`}
           value={settingsConfig.value}
-          onChange={(event) => settingsConfig.onChange(event.target.value)}
+          onChange={settingsConfig.onChange}
           maxLength={settingsConfig.limit}
           placeholder={i18nService.t(settingsConfig.placeholder)}
-          aria-label={i18nService.t(settingsConfig.label)}
+          label={i18nService.t(settingsConfig.label)}
+          disabled={saving || !profileRevision}
         />
         <small>{settingsConfig.value.length}/{settingsConfig.limit}</small>
       </div>

@@ -4,6 +4,7 @@ import path from 'node:path';
 
 import { DistillationErrorCode, DistillationLimits, DistillationStage } from '../../../shared/agentDistillation/contracts';
 import { EvidenceConfidence, EvidenceSource, extractionSchemaV13, type ExtractionV13 } from '../../../shared/agentDistillation/v13';
+import { ExtractionContract } from '../../../shared/agentDistillation/v133';
 import { checkCancelled, DistillationError } from '../errors';
 import type { GenerateText } from '../generation';
 import type { DistillationPrompts } from '../prompts';
@@ -11,6 +12,8 @@ import { compactEvidenceReferences, type EvidenceInput, normalizeExtractionEvide
 import { runPrompt, type ValidationFeedback } from '../v13/model';
 import { assertRenderable } from '../v13/rendering';
 import { prepareReferenceFields, sourceCatalog, sourceReferenceInstructions } from '../v13/sourceReferences';
+import { extractionAdapter } from '../v133/compatibility';
+import { restoreDerivationProvenance } from '../v133/provenance';
 import { type BusinessRiskReview, reviewBusinessRisk } from './businessRisk';
 import { isExecutableSkill, partialExperiencePolicy } from './partialSkills';
 import { buildProgramAudit, type ProgramAudit } from './programAudit';
@@ -35,9 +38,9 @@ function restoreFormMission(candidate: ExtractionV13, sources: EvidenceInput[]):
   return candidate;
 }
 
-function normalizeCandidate(value: unknown, original: ExtractionV13, sources: EvidenceInput[]): ExtractionV13 {
+function normalizeCandidate(value: unknown, original: ExtractionV13, sources: EvidenceInput[], allowDerivations: boolean): ExtractionV13 {
   const raw = value && typeof value === 'object' && 'resolved_extraction' in value ? value.resolved_extraction : value;
-  const candidate = extractionSchemaV13.parse(prepareReferenceFields(raw, sources));
+  let candidate = extractionSchemaV13.parse(prepareReferenceFields(raw, sources));
   candidate.identity.name = original.identity.name;
   candidate.user.observed = original.user.observed;
   candidate.agents.mission.responsible ??= original.agents.mission.responsible;
@@ -53,8 +56,9 @@ function normalizeCandidate(value: unknown, original: ExtractionV13, sources: Ev
   }
   for (const route of candidate.agents.routing) if (route.skill_id && !skills.has(route.skill_id)) route.skill_id = null;
   candidate.skills.forEach(skill => skill.steps.forEach((step, index) => { step.no = index + 1; }));
-  normalizeExtractionEvidence(candidate, sources);
-  validateExtractionEvidence(candidate, sources);
+  candidate = normalizeExtractionEvidence(candidate, sources);
+  if (allowDerivations) candidate = restoreDerivationProvenance(candidate, original, sources);
+  validateExtractionEvidence(candidate, sources, '', allowDerivations);
   validateExtractionReferences(candidate, true);
   assertRenderable(candidate, true);
   return compactEvidenceReferences(candidate, sources);
@@ -66,6 +70,7 @@ export async function decideBusiness(options: {
   onStage: (stage: DistillationStage) => void; onValidationError?: (feedback: ValidationFeedback) => void;
   validateCandidate?: (candidate: ExtractionV13) => void;
 }): Promise<BusinessDecisionCheckpoint> {
+  const allowDerivations = options.prompts.v13?.extractionContract === ExtractionContract.V133;
   const original = compactEvidenceReferences(options.original, options.sources);
   const reviewBaseline = restoreFormMission(structuredClone(original), options.sources);
   const fingerprint = crypto.createHash('sha256').update(JSON.stringify([businessDecisionPolicy, original, sourceCatalog(options.sources), options.prompts])).digest('hex');
@@ -76,7 +81,7 @@ export async function decideBusiness(options: {
     delete checkpoint.result;
     delete checkpoint.audit;
     let candidate: ExtractionV13;
-    try { candidate = normalizeCandidate(value, original, options.sources); }
+    try { candidate = normalizeCandidate(value, original, options.sources, allowDerivations); }
     catch (error) {
       if (error instanceof DistillationError && error.code === DistillationErrorCode.MissingFacts) throw new Error(error.message);
       throw error;
@@ -86,7 +91,7 @@ export async function decideBusiness(options: {
     try {
       options.validateCandidate?.(candidate);
       await reviewBusinessRisk({ original: reviewBaseline, candidate, sources: options.sources, generate: options.generate, signal: options.signal,
-        history: checkpoint.reviews, save, onStage: options.onStage, onValidationError: options.onValidationError });
+        history: checkpoint.reviews, save, allowDerivations, onStage: options.onStage, onValidationError: options.onValidationError });
     } catch (error) {
       if (!(error instanceof DistillationError)) { checkpoint.rejected = { candidate, detail: error instanceof Error ? error.message : String(error) }; save(); }
       throw error;
@@ -106,10 +111,10 @@ export async function decideBusiness(options: {
     await runPrompt({ generate: request => {
       options.onStage(DistillationStage.Resolve);
       return options.generate({ ...request, stage: DistillationStage.Resolve, maxOutputTokens: DistillationLimits.ResolvedOutputTokens });
-    }, signal: options.signal, structuredRepair: true, onValidationError: options.onValidationError,
+    }, signal: options.signal, structuredRepair: true, allowDerivations, onValidationError: options.onValidationError,
     initialCandidate: checkpoint.rejected?.candidate, initialFeedback: checkpoint.rejected?.detail,
     prompt: `${options.prompts.v13!.resolve}\n\n# 平台单一结果协议（覆盖旧输出格式）\n你负责根据岗位目标、任务安排与资料决定最终业务口径。识别真实矛盾并自动判断版本、适用范围、条件和优先级；不要求人工裁决。没有依据时保留限制、说明条件或保留待补充任务，不编造事实或权限。普通重复、分类和表述差异无需作为失败或冲突。\n只返回最终 extraction 对象的 identity、soul、user、agents、skills 五个字段；不要返回 decisions、changes、notices、conflicts、路径审计或 Markdown。程序从结果生成审计、编号和文档，你不需要维护两份一致结果。保留已有结构与 Skill id。所有原文业务数字、条件和必要的职责必须能从结果及引用资料中执行；不能只写空泛步骤。cross_task_candidates 可以归入规则或保留，由程序在最终文档中完整呈现。${sourceReferenceInstructions}`,
-    schema: `${options.prompts.v13!.schema.split('## 4. 输入变量')[0]}\n平台输出格式覆盖：只返回包含 identity、soul、user、agents、skills 的最终对象，不返回审计或 Markdown。${sourceReferenceInstructions}\n${partialExperiencePolicy}`,
+    schema: `${options.prompts.v13!.schema.split('## 4. 输入变量')[0]}\n平台输出格式覆盖：只返回包含 identity、soul、user、agents、skills 的最终对象，不返回审计或 Markdown。${sourceReferenceInstructions}\n${partialExperiencePolicy}${`\n${extractionAdapter(options.prompts.v13!)}`}`,
     variables: { 'extraction.json': original, 'conflicts.json': { conflicts: [] }, sources: sourceCatalog(options.sources),
       ...(checkpoint.rejected ? { previousFeedback: checkpoint.rejected.detail } : {}) },
     validate: text => accept(JSON.parse(text)) });

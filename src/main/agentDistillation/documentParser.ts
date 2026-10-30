@@ -14,6 +14,7 @@ import {
 } from '../../shared/agentDistillation/contracts';
 import { DistillationError } from './errors';
 import { assertImageDimensions } from './imageDimensions';
+import { parseLegacyWord } from './legacyWordParser';
 
 const runFile = promisify(execFile);
 const IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png']);
@@ -89,7 +90,7 @@ export async function parseDocument(filePath: string): Promise<ParsedDocument> {
       if (!buffer.subarray(0, 8).equals(Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]))) {
         throw new DistillationError(DistillationErrorCode.ParseFailed);
       }
-      return convertLegacyOffice(filePath, extension);
+      return extension === '.doc' ? parseLegacyWord(buffer) : convertLegacyOffice(filePath, extension);
     }
   }
   const blocks: DocumentBlock[] = [];
