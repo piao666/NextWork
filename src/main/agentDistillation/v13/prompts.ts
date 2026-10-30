@@ -22,8 +22,8 @@ const group = z.object({ identity: prompt, soul: prompt, user: prompt, agents: p
 export const v13PromptsSchema = z.object({
   extract: group, render: group, reconcile: prompt, schema: prompt, resolve: prompt.optional(), verify: prompt.optional(),
   resolutionContract: z.literal(ResolutionContract.V131).optional(), decisions: prompt.optional(),
-  renderingContract: z.literal(RenderingContract.V132).optional(),
-  extractionContract: z.literal(ExtractionContract.V133).optional(),
+  renderingContract: z.nativeEnum(RenderingContract).optional(),
+  extractionContract: z.nativeEnum(ExtractionContract).optional(),
 }).strict().superRefine((value, context) => {
   if (value.resolutionContract && (!value.resolve || !value.decisions)) {
     context.addIssue({ code: z.ZodIssueCode.custom, message: 'v1.3.1 requires resolve and decisions prompts' });

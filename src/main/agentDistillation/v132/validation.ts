@@ -2,8 +2,10 @@ import { FAILSAFE_SCHEMA, load } from 'js-yaml';
 
 import { AGENTS_MANAGED_MARKER, ProfileFile } from '../../../shared/agentDistillation/contracts';
 import type { ExtractionV13 } from '../../../shared/agentDistillation/v13';
+import { semanticSkillName } from '../../../shared/skills/distilledNames';
 import { type GeneratedSkill, markdownText } from '../artifacts';
 import { validDate } from '../v13/rendering';
+import { validateV140User } from '../v140/userProfile';
 import { plainRuleLists } from './fallback';
 
 const headers = {
@@ -31,7 +33,7 @@ function validMarkdown(text: string, limit: number): void {
   }
 }
 
-export function validateV132Profile(file: ProfileFile, input: string, extraction: ExtractionV13): string {
+export function validateV132Profile(file: ProfileFile, input: string, extraction: ExtractionV13, allowCompletion = false): string {
   const text = plainRuleLists(input).replace(/ \| id: U-[A-Z]+-\d+/g, '').trim();
   validMarkdown(text, limits[file]);
   const lines = text.split('\n');
@@ -47,6 +49,10 @@ export function validateV132Profile(file: ProfileFile, input: string, extraction
     if (name !== extraction.identity.name?.value && name !== markdownText(extraction.identity.name?.value ?? '')) throw new Error('Rendered identity name differs from submitted name');
   }
   if (file === ProfileFile.User) {
+    if (allowCompletion) {
+      validateV140User(text, extraction.user);
+      return text;
+    }
     const observed = extraction.user.observed?.value;
     if (!observed || !validDate(observed)) throw new Error('Missing valid observation date');
     const metadata = [...text.matchAll(/<!--\s*observed:\s*(.*?)\s*\|\s*status:\s*(.*?)\s*-->/g)];
@@ -74,7 +80,9 @@ export function validateV132Skill(input: string, target: GeneratedSkill): Genera
   for (const match of body.matchAll(/(?:\{baseDir\}\/)?(?:assets|scripts|references)\/[^`\n)<>]+/g)) {
     if (!allowed.has(match[0])) throw new Error('Skill references an undeclared runtime resource');
   }
-  const content = ['---', `name: ${target.id}`, `nameZh: ${JSON.stringify(target.name)}`, `description: ${JSON.stringify(metadata.description)}`, '---', '', body].join('\n');
+  const nameEn = semanticSkillName(metadata.nameEn, metadata.name, target.nameEn);
+  const content = ['---', `name: ${target.id}`, `nameZh: ${JSON.stringify(target.name)}`,
+    ...(nameEn ? [`nameEn: ${JSON.stringify(nameEn)}`] : []), `description: ${JSON.stringify(metadata.description)}`, '---', '', body].join('\n');
   validMarkdown(content, 16000);
-  return { ...target, content };
+  return { ...target, ...(nameEn ? { nameEn } : {}), content };
 }

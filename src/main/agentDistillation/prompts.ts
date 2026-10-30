@@ -7,7 +7,7 @@ import { DistillationErrorCode } from '../../shared/agentDistillation/contracts'
 import { DistillationError } from './errors';
 import defaults from './prompts.v1.json';
 import { v13PromptsSchema } from './v13/prompts';
-import { v133Prompts, v133PromptVersion } from './v133/prompts';
+import { v140Prompts, v140PromptVersion } from './v140/prompts';
 
 const promptSchema = z.object({
   version: z.string().min(1).max(100),
@@ -25,7 +25,7 @@ export function loadDistillationPrompts(overridePath?: string): DistillationProm
       if (fs.statSync(overridePath).size > 256 * 1024) throw new DistillationError(DistillationErrorCode.TooLarge);
       return promptSchema.parse(JSON.parse(fs.readFileSync(overridePath, 'utf8').replace(/^\uFEFF/, '')));
     }
-    return promptSchema.parse({ ...defaults, version: v133PromptVersion, v13: v133Prompts });
+    return promptSchema.parse({ ...defaults, version: v140PromptVersion, v13: v140Prompts });
   } catch (error) {
     if (error instanceof DistillationError) throw error;
     throw new DistillationError(DistillationErrorCode.InvalidInput, 'Invalid distillation prompt configuration');

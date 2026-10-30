@@ -20,7 +20,7 @@ export function renderV132Fallback(extraction: ExtractionV13, agentId: string, s
   const artifacts = renderDecisionArtifacts(extraction, agentId, sources, files, { includeCoverageGuard: false });
   artifacts.files[ProfileFile.Identity] = artifacts.files[ProfileFile.Identity].replace(/\*\*(Name|Creature|Vibe|Emoji|Avatar):\*\*/g, '$1:');
   artifacts.files[ProfileFile.User] = artifacts.files[ProfileFile.User].replace(/ \| id: U-[A-Z]+-\d+/g, '');
-  const skillIds = extraction.skills.filter(isExecutableSkill).map((skill, index) => ({ extractionId: skill.id, id: artifacts.skills[index].id }));
+  const skillIds = extraction.skills.filter(isExecutableSkill).map((skill, index) => ({ extractionId: skill.id, id: artifacts.skills[index].id, displayName: artifacts.skills[index].name }));
   artifacts.files[ProfileFile.Agents] = presentAgentsProfile(plainRuleLists(artifacts.files[ProfileFile.Agents]), extraction.agents, skillIds);
   const soul = extraction.soul;
   const list = (values: string[]): string => values.map(value => `- ${markdownText(value)}`).join('\n');

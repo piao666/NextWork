@@ -5,9 +5,10 @@ import path from 'node:path';
 import { z } from 'zod';
 
 import {
-  AGENTS_MANAGED_MARKER, DistillationErrorCode, PROFILE_FILES, ProfileFile,
+  AGENTS_MANAGED_MARKER, DistillationErrorCode, DISTILLED_SKILL_PREFIX, PROFILE_FILES, ProfileFile,
   type ProfileSaveInput, profileSaveSchema, type ProfileSnapshot,
 } from '../../shared/agentDistillation/contracts';
+import { readableDistilledSkillReferences } from '../../shared/skills/distilledNames';
 import type { AgentManager } from '../agentManager';
 import type { Agent, UpdateAgentRequest } from '../coworkStore';
 import { DistillationError } from './errors';
@@ -20,6 +21,7 @@ interface ProfileDependencies {
   sync: () => Promise<{ success: boolean }>;
   assertOwner: (agentId: string) => void;
   refreshWorkingDirectory?: (agentId: string) => void;
+  skillNames?: () => Array<{ skillKey: string; nameZh?: string }>;
 }
 
 const JOURNAL_NAME = '.nextwork-profile-pending.json';
@@ -61,6 +63,9 @@ export class AgentProfileService {
     files[ProfileFile.Agents] = editableAgentsContent(files[ProfileFile.Agents]);
     const agent = this.deps.agents.getAgent(agentId);
     if (!agent) throw new DistillationError(DistillationErrorCode.NotFound);
+    if (this.deps.skillNames && files[ProfileFile.Agents].includes(`「${DISTILLED_SKILL_PREFIX}`)) {
+      files[ProfileFile.Agents] = readableDistilledSkillReferences(files[ProfileFile.Agents], this.deps.skillNames());
+    }
     return { agentId, revision: profileRevision(files, profileMetadata(agent)), files };
   }
 

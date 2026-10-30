@@ -5,7 +5,7 @@ ExperienceTarget, type ExperienceUnit, PROFILE_FILES, ProfileFile,
 import { DistillationError } from './errors';
 import{ scopedExperience } from './generation';
 
-export interface GeneratedSkill { id: string; name: string; content: string; assets?: Array<{ name: string; sourceName?: string; fileId: string; hash: string }> }
+export interface GeneratedSkill { id: string; name: string; nameEn?: string; content: string; assets?: Array<{ name: string; sourceName?: string; fileId: string; hash: string }> }
 export interface DistillationArtifacts {
   files: Record<ProfileFile, string>;
   skills: GeneratedSkill[];

@@ -41,7 +41,8 @@ export async function supplementExperience(options: {
   onValidationError?: (feedback: ValidationFeedback) => void;
 }): Promise<ExtractionV13> {
   checkCancelled(options.signal);
-  const allowDerivations = options.prompts.v13?.extractionContract === ExtractionContract.V133;
+  const allowDerivations = Boolean(options.prompts.v13?.extractionContract);
+  const deferProfileCompletion = options.prompts.v13?.extractionContract === ExtractionContract.V140;
   const fingerprint = crypto.createHash('sha256').update(JSON.stringify([
     experienceSupplementPolicy, options.base, sourceCatalog(options.sources), options.prompts,
   ])).digest('hex');
@@ -91,7 +92,7 @@ export async function supplementExperience(options: {
       }
       return JSON.stringify(parsed);
     },
-    signal: options.signal, structuredRepair: true, initialCandidate: options.base, allowDerivations,
+    signal: options.signal, structuredRepair: true, initialCandidate: options.base, allowDerivations, deferProfileCompletion,
     candidateInstructions: `${experiencePatchInstructions}\n${scopePreservationInstructions}`,
     initialFeedback: '请逐项阅读新资料，将基础草稿缺少的业务事实和规则补入对应技能或设定。已有通用流程不等于已有执行所需的具体资料。',
     onValidationError: options.onValidationError,

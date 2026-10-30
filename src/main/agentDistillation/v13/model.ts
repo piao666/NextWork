@@ -4,6 +4,7 @@ import { checkCancelled, DistillationError, TruncatedModelOutputError } from '..
 import type { GenerateText } from '../generation';
 import { derivationReferenceInstructions } from '../v133/derivation';
 import { effectiveV133Instructions } from '../v133/effectiveInstructions';
+import { v140DerivationInstructions } from '../v140/compatibility';
 import { bindPrompt, v13SafetyBoundary } from './binding';
 import { createModelReferences, modelReferenceInstructions } from './modelReferences';
 import { settingsPriorityForRequest, settingsPriorityInstructions } from './settingsPriority';
@@ -26,13 +27,15 @@ export async function runPrompt<Result>(options: {
   outputFormat?: typeof PromptOutputFormat[keyof typeof PromptOutputFormat];
   attempts?: number;
   allowDerivations?: boolean;
+  deferProfileCompletion?: boolean;
 }): Promise<Result> {
   const priority = settingsPriorityForRequest(options.variables);
   const variables = priority ? { ...options.variables, manualSettingsPriority: priority } : options.variables;
   const markdown = options.outputFormat === PromptOutputFormat.Markdown;
   const references = markdown ? undefined : createModelReferences(variables);
-  const rawInstructions = `${v13SafetyBoundary}\n${options.prompt}\n${options.schema ?? ''}${priority ? `\n${settingsPriorityInstructions}` : ''}${references ? `\n${modelReferenceInstructions}` : ''}${options.allowDerivations ? `\n${derivationReferenceInstructions}` : ''}`;
-  const instructions = options.allowDerivations ? effectiveV133Instructions(rawInstructions) : rawInstructions;
+  const derivationInstructions = options.deferProfileCompletion ? v140DerivationInstructions : derivationReferenceInstructions;
+  const rawInstructions = `${v13SafetyBoundary}\n${options.prompt}\n${options.schema ?? ''}${priority ? `\n${settingsPriorityInstructions}` : ''}${references ? `\n${modelReferenceInstructions}` : ''}${options.allowDerivations ? `\n${derivationInstructions}` : ''}`;
+  const instructions = options.allowDerivations && !options.deferProfileCompletion ? effectiveV133Instructions(rawInstructions) : rawInstructions;
   const system = `${bindPrompt(instructions, Object.fromEntries(Object.keys(variables).map(key => [key, `从用户消息的 inputs.${key} 读取数据`])))}\n直接输出要求的结果，不输出推理过程或解释，不重复输入；${markdown ? '只输出 Markdown 文件正文，不包装为 JSON。' : 'JSON使用紧凑格式。'}`;
   let correction: { instruction: string; errors: string; previousOutput?: string } | undefined = options.initialCandidate === undefined ? undefined : {
     instruction: structuredRepairInstructions, errors: options.initialFeedback ?? 'Repair the reported fields only', previousOutput: JSON.stringify(options.initialCandidate),
