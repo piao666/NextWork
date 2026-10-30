@@ -2,6 +2,7 @@ import fs from 'fs';
 import { pipeline } from 'stream/promises';
 import yazl from 'yazl';
 
+import type { LogSourceReport } from './logManifest';
 import type {
   CoworkSessionDiagnosticsArtifactEntry,
   CoworkSessionDiagnosticsData,
@@ -9,7 +10,6 @@ import type {
   CoworkSessionDiagnosticsLogEntry,
   CoworkSessionDiagnosticsMessageRow,
 } from './types';
-import type { LogSourceReport } from './logManifest';
 
 /**
  * Data-only packages are a few hundred KB. Once the machine logs ride along the
@@ -166,6 +166,18 @@ export function buildSessionDiagnosticsStats(
   };
 }
 
+/**
+ * Machine log directories sit under the user's home (e.g.
+ * `%APPDATA%/LobsterAI/logs`); the full path would embed the OS username into
+ * a package that leaves the user's control. Keep only the final folder name —
+ * the `source` field on the report already identifies what the directory is.
+ */
+function redactLogSourceDir(dir: string): string {
+  const normalized = dir.replaceAll('\\', '/').replace(/\/+$/, '');
+  const base = normalized.slice(normalized.lastIndexOf('/') + 1);
+  return base.length > 0 ? base : '(root)';
+}
+
 export function buildSessionDiagnosticsArchiveEntries(
   input: SessionDiagnosticsArchiveInput,
 ): SessionDiagnosticsArchiveEntry[] {
@@ -188,7 +200,13 @@ export function buildSessionDiagnosticsArchiveEntries(
     logs: (input.logEntries ?? []).map((entry) => entry.archiveName),
     // Per-directory outcome, including directories that held nothing — the
     // difference between "no logs were there" and "we never collected them".
-    logSources: input.logSources ?? [],
+    // The on-disk directory embeds the OS username and machine layout, and this
+    // package leaves the user's control, so only the final folder name rides
+    // along; the `source` key already identifies what the directory is.
+    logSources: (input.logSources ?? []).map((source) => ({
+      ...source,
+      dir: redactLogSourceDir(source.dir),
+    })),
     // Per-section outcome for the engine/app evidence, same reasoning.
     evidence: input.evidenceSections ?? [],
     evidenceFiles: (input.evidenceEntries ?? []).map((entry) => entry.archiveName),
