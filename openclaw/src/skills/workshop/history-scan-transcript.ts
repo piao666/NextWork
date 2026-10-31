@@ -19,12 +19,11 @@ export const HISTORY_SCAN_SESSION_OVERHEAD_CHARS = 256;
 /**
  * 一个会话至少要有这么多轮模型迭代，才值得进历史扫描。
  *
- * 2026-10-30 定案：从 6 提到 10，并撤掉「用过技能就无条件放宽」的豁免
- * （上游 v2026.8.1 就是纯阈值、无豁免）。豁免会让任何一个 `read SKILL.md` 的
- * 短会话都进审阅，等于把门槛架空了；而「哪个技能值得改」本来就该由审阅官
- * 看完全部证据后自己判断，不该在这里按调用次数预先筛。
+ * 2026-10-31 调整：从 10 降到 5（同一对话满 5 轮即入扫描）。此前 2026-10-30 曾
+ * 从 6 提到 10 并撤掉「用过技能就无条件放宽」的豁免（上游 v2026.8.1 就是纯阈值、
+ * 无豁免）；纯阈值保留，数字放宽。
  */
-const HISTORY_SCAN_MIN_MODEL_ITERATIONS = 10;
+const HISTORY_SCAN_MIN_MODEL_ITERATIONS = 5;
 
 export async function readHistoryScanSession(params: {
   agentId: string;

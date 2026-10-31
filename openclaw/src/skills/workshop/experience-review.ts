@@ -28,7 +28,8 @@ import {
 import { assertSkillReviewRunSucceeded } from "./review-outcome.js";
 import type { SkillWorkshopProposalMutationBudget } from "./types.js";
 
-const EXPERIENCE_REVIEW_MIN_MODEL_ITERATIONS = 10;
+// 2026-10-31 与 HISTORY_SCAN_MIN_MODEL_ITERATIONS 同步：同一对话满 5 轮即入审阅（原 10）。
+const EXPERIENCE_REVIEW_MIN_MODEL_ITERATIONS = 5;
 const EXPERIENCE_REVIEW_IDLE_MS = 30_000;
 const EXPERIENCE_REVIEW_RETRY_IDLE_MS = 30_000;
 const EXPERIENCE_REVIEW_TIMEOUT_MS = 120_000;
