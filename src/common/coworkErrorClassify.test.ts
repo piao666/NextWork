@@ -449,6 +449,16 @@ test('gateway: client disconnected', () => {
   expect(classifyError('client disconnected')).toBe('coworkErrorGatewayDisconnected');
 });
 
+test('gateway: engine client rejects requests synchronously when the socket is not open', () => {
+  // 引擎 `client-*.js` 在 `!socket?.isOpen()` 时同步返回的那一句原文。
+  // 2026-10-31 诊断包 bcbe9a26：容忍式断连窗口内 sessions.patch 撞上它，
+  // 旧规则（只认 "disconnect"/"disconnected"）匹配不上 "not connected"，
+  // 一路漏到兜底 → 界面说「模型请求失败。可以点「重试」…」却没有错误条。
+  expect(classifyError('gateway not connected')).toBe('coworkErrorGatewayDisconnected');
+  expect(classifyError('OpenClaw gateway client is not connected'))
+    .toBe('coworkErrorGatewayDisconnected');
+});
+
 test('gateway: oversized active transcript has a dedicated recovery message', () => {
   expect(classifyError(
     'OPENCLAW_ACTIVE_TRANSCRIPT_OVERSIZED: active OpenClaw transcript is 70000000 bytes',

@@ -4546,6 +4546,17 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   private pendingChatSendReflush: Map<string, Record<string, unknown>> = new Map();
   /** 已触发过容忍恢复的代际（防同一代重复对账）。 */
   private tolerantRecoveredGeneration: number | null = null;
+  /**
+   * 容忍窗口内重新挂起的那份 readiness 的 resolver（见
+   * `rearmGatewayReadyPromiseForTolerantWindow`）。下一次握手（onHelloOk →
+   * recoverFromTolerantDisconnect）时 resolve，兜底/停止路径上由
+   * `gatewayReadyReject` reject。
+   */
+  private tolerantReadyResolve: (() => void) | null = null;
+  /** 与 {@link tolerantReadyResolve} 配对；兜底/停止时收尾用。 */
+  private tolerantReadyReject: ((error: Error) => void) | null = null;
+  /** 由 {@link rearmGatewayReadyPromiseForTolerantWindow} 挂出的那份 promise 本体（身份判据）。 */
+  private tolerantReadyPromise: Promise<void> | null = null;
 
   /** Throttle state for messageUpdate IPC emissions during streaming */
   private lastMessageUpdateEmitTime: Map<string, number> = new Map();
@@ -9935,6 +9946,9 @@ this.logAssistantModelLabel(
     this.pendingGatewayClient = null;
     this.gatewayClientVersion = null;
     this.gatewayClientEntryPath = null;
+    // 容忍窗口挂起的那份 readiness 不是 createGatewayClient 建的那份，它的
+    // reject 不走下面的 `gatewayReadyReject`。这里一并收掉，免得调用方悬挂。
+    this.settleTolerantReady(false, new Error('OpenClaw gateway client stopped before reconnecting.'));
     if (this.gatewayReadyReject) {
       const stoppedBeforeReadyError = new Error('OpenClaw gateway client stopped before handshake completed.');
       this.gatewayReadyPromise?.catch(() => {
@@ -11198,6 +11212,11 @@ this.logAssistantModelLabel(
       `[TolerantDisconnect] transient close (code=${code}) with gateway process alive — keeping ${this.activeTurns.size} active turn(s) and letting the engine client reconnect; fallback in ${OpenClawRuntimeAdapter.TOLERANT_RECONNECT_WINDOW_MS / 1000}s`,
     );
     this.clearTolerantFallbackTimer();
+    // 关键：把 readiness 重新挂成 pending —— 否则 `ensureGatewayClientReady()`
+    // 会 await 到断连前那份**早已 resolve** 的 promise，误判「已就绪」立即返回，
+    // 紧接着的 sessions.patch 打到没 open 的 socket 上被 0ms 拒绝为
+    // `gateway not connected`（手选模型时整轮 0 产出，2026-10-31 现场）。
+    this.rearmGatewayReadyPromiseForTolerantWindow();
     this.tolerantFallbackTimer = setTimeout(() => {
       this.tolerantFallbackTimer = null;
       if (this.tolerantDisconnectStartedAt == null) return;
@@ -11205,6 +11224,53 @@ this.logAssistantModelLabel(
       // destructive path with the last known close info.
       this.fallbackFromTolerantDisconnect();
     }, OpenClawRuntimeAdapter.TOLERANT_RECONNECT_WINDOW_MS);
+  }
+
+  /**
+   * 容忍模式进入时把 `gatewayReadyPromise` 重新挂成 pending。
+   *
+   * 为什么非挂不可：断连前那份 promise 早已 resolve，而 `gatewayClient` 在容忍
+   * 期间被刻意保留（不 stop、不置空）。两个条件叠在一起，`ensureGatewayClientReady`
+   * 的 `!needsNewClient && this.gatewayReadyPromise` 分支就会 await 到那份**旧的已
+   * resolved** promise，0ms 返回并打出「gateway client ready」—— 可 socket 根本没
+   * open。随后 `sessions.patch` 被引擎客户端的 `!socket?.isOpen()` 同步拒绝成
+   * `gateway not connected`；手选模型（source=SessionOverride）时该错误直接 throw，
+   * 整轮 0 assistant 产出（2026-10-31 诊断包 bcbe9a26 实证）。
+   *
+   * 新 promise 的结局：重新握手（onHelloOk → recoverFromTolerantDisconnect）resolve；
+   * 窗口耗尽（fallback）或被 stopGatewayClient 拆掉时 reject。
+   */
+  private rearmGatewayReadyPromiseForTolerantWindow(): void {
+    // 窗口内再次断开（断一次又断一次）会走到这里。**仍然是同一份**就复用：
+    // 等待者该等的是「最终握手成功」，不能因为中间又断一次就被提前放行或拒绝。
+    // 判据用 promise 身份而不是「resolver 非空」—— createGatewayClient 换过一份
+    // 新 promise 时（老的还在窗口里就重建了客户端），老 resolver 已成孤儿。
+    if (this.tolerantReadyPromise && this.gatewayReadyPromise === this.tolerantReadyPromise) return;
+    this.tolerantReadyResolve = null;
+    this.tolerantReadyReject = null;
+    const promise = new Promise<void>((resolve, reject) => {
+      this.tolerantReadyResolve = resolve;
+      this.tolerantReadyReject = reject;
+    });
+    promise.catch(() => {
+      // 没人正等它时也会因为兜底/停止而 reject，抑制 unhandled rejection。
+    });
+    this.tolerantReadyPromise = promise;
+    this.gatewayReadyPromise = promise;
+  }
+
+  /** 结算容忍窗口挂起的那份 readiness（resolve = 重连成功；否则 reject）。 */
+  private settleTolerantReady(succeeded: boolean, error?: Error): void {
+    const resolveFn = this.tolerantReadyResolve;
+    const rejectFn = this.tolerantReadyReject;
+    this.tolerantReadyResolve = null;
+    this.tolerantReadyReject = null;
+    this.tolerantReadyPromise = null;
+    if (succeeded) {
+      resolveFn?.();
+      return;
+    }
+    rejectFn?.(error ?? new Error('OpenClaw gateway client disconnected before reconnecting.'));
   }
 
   /**
@@ -11218,6 +11284,8 @@ this.logAssistantModelLabel(
     this.clearTolerantFallbackTimer();
     this.tolerantDisconnectStartedAt = null;
     this.tolerantDisconnectCloseCode = null;
+    // 重连握手已到，容忍期间挂起的等待者可以继续了（见 rearm…）。
+    this.settleTolerantReady(true);
     recordGatewayConnectionEvent('tolerant-close-recovered', {
       recoveredAfterMs: Date.now() - startedAt,
       activeTurns: this.activeTurns.size,
@@ -11297,6 +11365,11 @@ this.logAssistantModelLabel(
       this.cleanupSessionTurn(sessionId);
       this.rejectTurn(sessionId, error);
     });
+    // 容忍期间被 rearm 的那份 readiness 在这里一并 reject：它的 resolver 不在
+    // `gatewayReadyReject` 上（那份属于 createGatewayClient），漏了会让正在
+    // await 的调用方一直悬挂到自己的超时。必须在 stopGatewayClient 之前结算——
+    // 后者会顺手把 gatewayReadyPromise 置空、并用自己的错误消息兜一次。
+    this.settleTolerantReady(false, error);
     this.stopGatewayClient();
     this.gatewayReadyPromise = Promise.reject(error);
     this.gatewayReadyPromise.catch(() => {

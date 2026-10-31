@@ -12730,6 +12730,138 @@ test('刀2: re-handshake within the window recovers and clears the fallback time
   }
 });
 
+/**
+ * 刀2 的 readiness 侧：socket 感知的测试客户端。
+ *
+ * 与 `createTolerantTestClient` 的区别只有一条 —— `request()` 会看 socket 是否
+ * open，没 open 就照引擎产物（`client-*.js`：`if (!socket?.isOpen()) return
+ * Promise.reject(new Error("gateway not connected"))`）同步拒绝。容忍窗口里
+ * 「client 对象还在、socket 已经关了」这个状态必须能被测出来，否则
+ * `ensureGatewayClientReady` 的误判不会暴露。
+ */
+const createSocketAwareTestClient = () => {
+  let callbacks: Record<string, unknown> = {};
+  let socketOpen = false;
+  class TestGatewayClient {
+    stopped = false;
+    constructor(options: Record<string, unknown>) {
+      callbacks = options;
+    }
+
+    start() {
+      socketOpen = true;
+      (callbacks.onHelloOk as () => void)();
+    }
+
+    stop() {
+      socketOpen = false;
+      this.stopped = true;
+    }
+
+    async request(method: string) {
+      if (!socketOpen) throw new Error('gateway not connected');
+      return method === 'chat.history' ? { messages: [] } : { subscribed: true };
+    }
+  }
+  const triggerClose = (code: number, reason = '') => {
+    socketOpen = false;
+    (callbacks.onClose as (code: number, reason: string) => void)(code, reason);
+  };
+  const triggerHello = () => {
+    socketOpen = true;
+    (callbacks.onHelloOk as () => void)();
+  };
+  return { TestGatewayClient, triggerClose, triggerHello, isOpen: () => socketOpen };
+};
+
+const createReadyAwareTolerantAdapter = async (
+  gatewayPid: number | null,
+): Promise<{
+  adapter: OpenClawRuntimeAdapter;
+  clientHelpers: ReturnType<typeof createSocketAwareTestClient>;
+}> => {
+  const clientHelpers = createSocketAwareTestClient();
+  const adapter = new OpenClawRuntimeAdapter({
+    updateSession: () => {},
+    getSession: () => null,
+  } as never, {
+    startGateway: async () => ({ phase: 'running', message: '' }),
+    getGatewayConnectionInfo: () => ({
+      url: 'ws://127.0.0.1:18870',
+      token: 'token',
+      version: 'test-version',
+      clientEntryPath: '/tmp/openclaw-gateway-client.js',
+      port: 18870,
+      generation: 4,
+    }),
+    getGatewayProcessPid: () => gatewayPid,
+    noteGatewaySelfRestart: () => {},
+    getLastGatewayFailure: () => null,
+  } as never);
+  adapter.loadGatewayClientCtor = async () => clientHelpers.TestGatewayClient as never;
+  await (adapter as unknown as { ensureGatewayClientReady: () => Promise<void> })
+    .ensureGatewayClientReady();
+  return { adapter, clientHelpers };
+};
+
+test('刀2: ensureGatewayClientReady waits for the next handshake instead of resolving on the stale ready promise', async () => {
+  vi.useFakeTimers();
+  try {
+    const { adapter, clientHelpers } = await createReadyAwareTolerantAdapter(4242);
+    const internals = adapter as unknown as { ensureGatewayClientReady: () => Promise<void> };
+    expect(adapter.gatewayClient).not.toBeNull();
+
+    // 引擎进程活着、WS 掉线 → 进容忍模式：client 保留、ready promise 重新挂起。
+    clientHelpers.triggerClose(1006, '');
+    expect(clientHelpers.isOpen()).toBe(false);
+
+    // 2026-10-31 诊断包 bcbe9a26 的现场动作：用户在窗口内又发了一条消息。
+    // 旧实现 await 到断连前那份**已 resolve** 的 promise，0ms 返回并打出
+    // 「gateway client ready」，紧接着的 sessions.patch 打向关着的 socket。
+    const probe = internals.ensureGatewayClientReady().then(
+      () => 'resolved',
+      (error: Error) => `rejected:${error.message}`,
+    );
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(await Promise.race([probe, Promise.resolve('pending')])).toBe('pending');
+
+    // 引擎客户端自己重连成功（onHelloOk）→ 等待者此刻才被放行。
+    clientHelpers.triggerHello();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await probe).toBe('resolved');
+    expect(clientHelpers.isOpen()).toBe(true);
+
+    // 放行之后拿到的 client 真的可用 —— 这条是「误判 ready」的反面证据。
+    await expect(adapter.gatewayClient!.request('sessions.patch', {})).resolves.toEqual({
+      subscribed: true,
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('刀2: ensureGatewayClientReady rejects with the tolerant-window error instead of a fake ready', async () => {
+  vi.useFakeTimers();
+  try {
+    const { adapter, clientHelpers } = await createReadyAwareTolerantAdapter(4242);
+    const internals = adapter as unknown as { ensureGatewayClientReady: () => Promise<void> };
+
+    clientHelpers.triggerClose(1006, '');
+    const probe = internals.ensureGatewayClientReady().then(
+      () => 'resolved',
+      (error: Error) => `rejected:${error.message}`,
+    );
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(await Promise.race([probe, Promise.resolve('pending')])).toBe('pending');
+
+    // 窗口耗尽 → 兜底拒绝。绝不能再出现「瞬间 resolved 但 socket 关着」。
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect(await probe).toContain('tolerant window expired');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 test('刀2: service restart close (1012) is transient — keeps turns alive and flags the supervisor', async () => {
   vi.useFakeTimers();
   try {

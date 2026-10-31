@@ -925,6 +925,16 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   [/session transcript projection is rebuilding|transcript projection (?:is )?(?:being )?rebuil|projection.*needs? reconcile/i, CoworkErrorI18nKey.TranscriptProjectionRebuilding],
   [new RegExp(`gatewayFailureKind=${OpenClawGatewayFailureKind.HeapOutOfMemory}|JavaScript heap out of memory`, 'i'), CoworkErrorI18nKey.GatewayHeapOutOfMemory],
   [/gateway request timeout for sessions\.patch/i, 'coworkGatewaySessionSyncTimeout'],
+  // 引擎客户端在 socket 未 open 时对任何 request **同步**回的那一句
+  //（`openclaw/dist/client-*.js`: `if (!socket?.isOpen()) return Promise.reject(
+  // new Error("gateway not connected"))`）。下面那条 `gateway.*disconnect` 认的是
+  // "disconnected"，与 "not connected" 差一个词，匹配不上。
+  // 2026-10-31 现场（诊断包 bcbe9a26）：容忍式断连窗口内 sessions.patch 撞上它，
+  // 文案一路漏到兜底，被译成「模型请求失败。可以点「重试」…」—— 而
+  // ModelRequestFailed 属于 UNNAMED_CAUSE_ERROR_KEYS，错误条压根不弹，屏幕上
+  // 既没有按钮也没有「技术详情」，那句话是在指挥用户点不存在的东西。
+  // 归到「引擎连接中断」这一类：同一个失败、同一句可行动的话。
+  [/gateway not connected|gateway client is not connected/i, 'coworkErrorGatewayDisconnected'],
   [/gateway.*disconnect|client disconnected/i, 'coworkErrorGatewayDisconnected'],
   [/service restart/i, 'coworkErrorServiceRestart'],
   [/gateway.*draining|draining.*restart/i, 'coworkErrorGatewayDraining'],
