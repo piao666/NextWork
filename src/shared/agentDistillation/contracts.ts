@@ -54,7 +54,8 @@ export const AGENTS_MANAGED_MARKER = '<!-- LobsterAI managed: do not edit below 
 export const DISTILLED_SKILL_PREFIX = 'distilled-';
 export const DistillationLimits = {
   Name: 20, Goal: 4000, TaskPlan: 12000, Note: 1000, FileCount: 10,
-  FileBytes: 50 * 1024 * 1024, ExpandedBytes: 64 * 1024 * 1024,
+  FileBytes: 20 * 1024 * 1024, ExpandedBytes: 64 * 1024 * 1024,
+  PdfVisionPages: 20, PdfVisionPageBytes: 5 * 1024 * 1024, DistillationVisionPages: 20,
   TextCharacters: 2_000_000, ChunkCharacters: 6000, ModelResponseBytes: 256 * 1024,
   TaskCount: 8, ModelTimeoutMs: 120000, ParserTimeoutMs: 120000,
   StructuredExtractionTimeoutMs: 180000,
@@ -122,7 +123,11 @@ export interface ExperienceUnit extends ExperienceCandidate {
   sources: Array<{ fileId: string; fileName: string; locator: string; quote: string }>;
 }
 export interface DocumentBlock { id: string; locator: string; text: string }
-export interface ParsedDocument { blocks: DocumentBlock[]; image?: boolean }
+export interface ParsedDocument {
+  blocks: DocumentBlock[];
+  image?: boolean;
+  pageImages?: Array<{ locator: string; data: Uint8Array }>;
+}
 export interface DistillationFile {
   extractionComplete?: boolean;
   excluded?: boolean;

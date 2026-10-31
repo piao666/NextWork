@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-import { DistillationErrorCode, DistillationStage, DistillationWarning, ProfileFile } from '../../../shared/agentDistillation/contracts';
+import { DistillationErrorCode, DistillationLimits, DistillationStage, DistillationWarning, ProfileFile } from '../../../shared/agentDistillation/contracts';
 import { ConflictKind, conflictsSchema, EvidenceSource, type ExtractionConflict, type ExtractionDecisions, ExtractionKey, extractionSchemaV13, type ExtractionV13,sliceSchemas, V13Limits } from '../../../shared/agentDistillation/v13';
 import { ResolutionContract } from '../../../shared/agentDistillation/v131';
 import { RenderingContract } from '../../../shared/agentDistillation/v132';
@@ -23,6 +23,7 @@ import { settingsVariables } from '../v132/compatibility';
 import { renderV132Fallback } from '../v132/fallback';
 import { renderV132Artifacts } from '../v132/rendering';
 import { extractionAdapter } from '../v133/compatibility';
+import { recognizeDocumentImages } from '../vision';
 import { type AutomaticResolutionCheckpoint, createAutomaticCheckpoint, resolveAutomatically } from './automaticResolution';
 import { coverageGuard, coveragePolicy, pendingTasks, withCoverageGuard } from './coverage';
 import { locatePath, reviewRevision } from './decisions';
@@ -128,6 +129,7 @@ export async function runV13Pipeline(options: {
       { label: '观察日期', text: observed, src: EvidenceSource.Platform },
       ...Object.entries(stored.accountFacts ?? {}).map(([key, value]) => ({ label: '账号信息', text: `${key}=${value}`, src: EvidenceSource.Account })),
     ];
+    let visionPagesUsed = 0;
     for (const file of stored.job.files) {
       stage(DistillationStage.Parse, stored.job.files.indexOf(file), stored.job.files.length);
       file.errorCode = undefined;
@@ -148,10 +150,14 @@ export async function runV13Pipeline(options: {
           save();
           continue;
         }
-        let parsed = upload.document!;
-        if (parsed.image) {
-          file.ocrUsed = true;
-          parsed = { blocks: [{ id: 'image-1', locator: 'image (OCR)', text: await deps.imageText(filePath, stored.prompts, signal, stored.job.model, stored.input.model || stored.runtimeModel) }] };
+        const vision = await recognizeDocumentImages({ filePath, parsed: upload.document!,
+          prompts: stored.prompts, signal, expectedModel: stored.job.model,
+          selectedModel: stored.input.model || stored.runtimeModel,
+          maxPages: DistillationLimits.DistillationVisionPages - visionPagesUsed, imageText: deps.imageText });
+        let parsed = vision.parsed;
+        visionPagesUsed += vision.recognizedPages;
+        file.ocrUsed = vision.recognizedPages > 0 || undefined;
+        if (vision.recognizedPages) {
           if (!stored.job.warnings.includes(DistillationWarning.OcrReview)) stored.job.warnings.push(DistillationWarning.OcrReview);
         }
         assertActive();

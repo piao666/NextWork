@@ -22,6 +22,7 @@ import { DistillationStore, type StoredJob } from './store';
 import { pickAccountFacts } from './v13/account';
 import { runV13Pipeline } from './v13/pipeline';
 import { runTwoPhasePipeline } from './v13/twoPhase';
+import { recognizeDocumentImages } from './vision';
 
 export interface DistillationDependencies {
   root: string;
@@ -30,7 +31,7 @@ export interface DistillationDependencies {
   prompts: () => DistillationPrompts;
   generate: GenerateText;
   parse: (filePath: string, signal: AbortSignal) => Promise<ParsedDocument>;
-  imageText: (filePath: string, prompts: DistillationPrompts, signal: AbortSignal, expectedModel?: string, selectedModel?: string) => Promise<string>;
+  imageText: (filePath: string, prompts: DistillationPrompts, signal: AbortSignal, expectedModel?: string, selectedModel?: string, imageData?: Uint8Array, locator?: string) => Promise<string>;
   model?: () => string;
   runtimeModel?: () => string;
   publish: (stored: StoredJob, signal: AbortSignal) => Promise<void>;
@@ -213,6 +214,7 @@ export class DistillationService {
           validate: plan => { renderArtifacts(stored.job.agentId, stored.input, plan, []); } });
         this.store.save(stored);
       }
+      let visionPagesUsed = 0;
       for (const file of stored.job.files) {
         assertActive();
         if (stored.candidates[file.id]) continue;
@@ -222,11 +224,14 @@ export class DistillationService {
           const filePath = path.join(directory, file.id);
           const hash = crypto.createHash('sha256').update(await fs.readFile(filePath)).digest('hex');
           if (hash !== file.hash) throw new DistillationError(DistillationErrorCode.SourceMismatch);
-          let parsed = await this.deps.parse(filePath, signal);
-          if (parsed.image) {
-            file.ocrUsed = true;
-            parsed = { blocks: [{ id: 'image-1', locator: 'image (OCR)', text: await this.deps.imageText(filePath, stored.prompts, signal, stored.job.model, stored.input.model || stored.runtimeModel) }] };
-          }
+          const source = await this.deps.parse(filePath, signal);
+          const vision = await recognizeDocumentImages({ filePath, parsed: source,
+            prompts: stored.prompts, signal, expectedModel: stored.job.model,
+            selectedModel: stored.input.model || stored.runtimeModel,
+            maxPages: DistillationLimits.DistillationVisionPages - visionPagesUsed, imageText: this.deps.imageText });
+          let parsed = vision.parsed;
+          visionPagesUsed += vision.recognizedPages;
+          file.ocrUsed = vision.recognizedPages > 0 || undefined;
           assertActive();
           file.blockCount = parsed.blocks.length;
           const chunks = chunkBlocks(parsed.blocks);

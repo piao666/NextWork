@@ -67,7 +67,7 @@ export async function publishDistillation(stored: StoredJob, signal: AbortSignal
   const create = {
     id: stored.job.agentId, name: stored.input.name, description: stored.input.goal,
     systemPrompt: files[ProfileFile.Soul].trim(), identity: files[ProfileFile.Identity].trim(),
-    model: stored.runtimeModel ?? deps.defaultModel(), icon: stored.input.icon,
+    model: stored.input.model, icon: stored.input.icon,
     skillIds: [...new Set([...stored.input.skillIds, ...artifacts.skills.map(skill => skill.id)])],
     subagentAllowAgentIds: stored.input.collaboratorAgentIds,
     dialogMainTitle: stored.input.name, dialogSubTitle: stored.input.goal,

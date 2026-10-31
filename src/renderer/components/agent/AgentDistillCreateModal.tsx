@@ -115,9 +115,8 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
   const { jobs, refresh } = useDistillationJobs();
   const job = jobs.find(item => item.id === jobId);
   const agents = useSelector((state: RootState) => state.agent.agents);
-  const { availableModels, selectedModel: currentModel } = useSelector((state: RootState) => state.model);
-  const [modelOverride, setModelOverride] = useState<Model | null | undefined>(undefined);
-  const selectedModel = modelOverride === undefined ? currentModel : modelOverride;
+  const { availableModels } = useSelector((state: RootState) => state.model);
+  const [selectedModel, setModelOverride] = useState<Model | null>(null);
   const [activeTab, setActiveTab] = useState<DistillTab>(DistillTab.Basic);
   const [activeSettingsSection, setActiveSettingsSection] = useState<SettingsSection>(SettingsSection.Role);
   const [icon, setIcon] = useState(EMPLOYEE_AVATAR_PATHS[2]);
@@ -144,7 +143,7 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
     setActiveSettingsSection(SettingsSection.Role);
     setIcon(EMPLOYEE_AVATAR_PATHS[2]);
     setName('');
-    setModelOverride(undefined);
+    setModelOverride(null);
     setGoal('');
     setTaskPlan('');
     setMaterialNote('');
