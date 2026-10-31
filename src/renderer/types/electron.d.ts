@@ -763,6 +763,8 @@ interface IElectronAPI {
       agentId?: string;
       direction?: 'older' | 'newer';
     }) => Promise<SkillWorkshopIpcResponse<SkillHistoryScanResult>>;
+    /** 引擎 cron 自动扫描完成事件（主→渲染推送）。见 preload 的 onHistoryScanFinished。 */
+    onHistoryScanFinished: (callback: (data: { agentId?: string }) => void) => () => void;
     getSettings: () => Promise<SkillWorkshopIpcResponse<SkillWorkshopSettings>>;
     setSettings: (
       patch: Partial<SkillWorkshopSettings>,

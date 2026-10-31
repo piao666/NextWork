@@ -34,6 +34,19 @@ export type SkillHistoryScanCursor = {
 export type StoredSkillHistoryScanSnapshot = SkillHistoryScanResult & {
   oldestCursor?: SkillHistoryScanCursor;
   newestCursor?: SkillHistoryScanCursor;
+  /**
+   * 本窗口的起点，且**窗口内候选还没扫完**。
+   *
+   * 2026-10-30 口径②：扫描范围是「上次扫描 → 本次扫描」，但单批最多 20 个会话。
+   * 窗口起点若每批都前进，上一批没扫完的候选会掉到区间外，永久漏扫。所以窗口起点
+   * 记在这里、扫完才清空（见 `history-scan.ts` 的 `toStoredState` 里的 `windowExhausted`）。
+   * 清空后下次取 `lastScanAt` 作新起点。
+   *
+   * 因此「有值」本身就等于「本窗口没扫完」，不需要额外的布尔字段：
+   * 扫完的批次根本不会写出这个字段。中断重放时同样要读
+   * `pending.next.windowStartAt`（而不是顶层），见 `history-scan.ts` 的 `windowSource`。
+   */
+  windowStartAt?: string;
 };
 
 export type StoredSkillHistoryScanState = StoredSkillHistoryScanSnapshot & {
@@ -116,6 +129,7 @@ export function toPublicHistoryScanResult(
     oldestCursor: _oldestCursor,
     newestCursor: _newestCursor,
     pending: _pending,
+    windowStartAt: _windowStartAt,
     ...result
   } = state;
   return result;

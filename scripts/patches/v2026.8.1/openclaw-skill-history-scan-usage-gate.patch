@@ -1,8 +1,316 @@
+diff --git a/src/skills/workshop/curator.test.ts b/src/skills/workshop/curator.test.ts
+index 423c56d..927120c 100644
+--- a/src/skills/workshop/curator.test.ts
++++ b/src/skills/workshop/curator.test.ts
+@@ -10,11 +10,17 @@ import {
+   closeOpenClawStateDatabaseForTest,
+   openOpenClawStateDatabase,
+ } from "../../state/openclaw-state-db.js";
++import { ensureSkillUsageSessionsSchema } from "../../state/openclaw-state-db-schema-additive.js";
+ import {
+   createOpenClawTestState,
+   type OpenClawTestState,
+ } from "../../test-utils/openclaw-test-state.js";
+-import { getSkillCuratorStatus, registerSkillUsageTracking } from "./curator.js";
++import {
++  getSkillCuratorStatus,
++  readSkillUsageByKey,
++  readSkillUsageSessionWindow,
++  registerSkillUsageTracking,
++} from "./curator.js";
+ import { applySkillProposal, proposeCreateSkill } from "./service.js";
+ 
+ let testState: OpenClawTestState;
+@@ -118,6 +124,95 @@ describe("skill curator usage tracking", () => {
+     ).toEqual({ use_count: 3 });
+   });
+ 
++  // 2026-10-27 需求方口径：门槛数的是「多少个会话真的读过它」，同一个会话里读十遍
++  // 也只算**一次触发**。老行没有会话维度（session_count 是 NULL），第一次被新事件碰到时
++  // 要拿累计读次数垫底，否则改口径当天会把已经在门槛上的技能全部打回原形。
++  it("counts one trigger per session and seeds legacy rows from their raw read count", async () => {
++    const database = openOpenClawStateDatabase({ env: testState.env });
++    const skillFile = testState.path("skills", "daily-brief", "SKILL.md");
++    database.db
++      .prepare(
++        `INSERT INTO skill_usage (
++          skill_file, skill_key, skill_name, skill_source,
++          first_used_at_ms, last_used_at_ms, use_count, last_agent_id
++        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
++      )
++      .run(skillFile, "daily-brief", "Daily Brief", "workspace", 1_000, 1_000, 7, "main");
++    const unregister = registerSkillUsageTracking({ env: testState.env });
++    const readCounters = () =>
++      database.db
++        .prepare("SELECT use_count, session_count, last_session_id FROM skill_usage WHERE skill_file = ?")
++        .get(skillFile);
++    const emit = (sessionId: string, ts: number) => {
++      vi.spyOn(Date, "now").mockReturnValue(ts);
++      emitTrustedSkillUsedDiagnosticEvent(
++        {
++          type: "skill.used",
++          skillName: "Daily Brief",
++          skillSource: "workspace",
++          activation: "read",
++          agentId: "main",
++          sessionId,
++        },
++        { skillUsage: { skillFile } },
++      );
++    };
++
++    // 老行第一次被新事件碰到：会话数拿 7 垫底（那些会话早就数过），不凭空 +1。
++    emit("session-a", 2_000);
++    await waitForDiagnosticEventsDrained();
++    expect(readCounters()).toEqual({
++      use_count: 8,
++      session_count: 7,
++      last_session_id: "session-a",
++    });
++
++    // 同一会话再读一遍：读次数涨，会话数不动。
++    emit("session-a", 3_000);
++    await waitForDiagnosticEventsDrained();
++    expect(readCounters()).toEqual({
++      use_count: 9,
++      session_count: 7,
++      last_session_id: "session-a",
++    });
++
++    // 换了新会话才算新的一次触发。
++    emit("session-b", 4_000);
++    await waitForDiagnosticEventsDrained();
++    expect(readCounters()).toEqual({
++      use_count: 10,
++      session_count: 8,
++      last_session_id: "session-b",
++    });
++
++    // 门槛读的是会话数，不是读次数。
++    expect(readSkillUsageByKey({ env: testState.env }).get("daily-brief")).toMatchObject({
++      sessionCount: 8,
++    });
++
++    unregister();
++  });
++
++  // 老库补列之前留下的行（session_count 为 NULL）必须仍然按累计读次数参与门槛，
++  // 否则这次改口径等于当场把现有达标技能清零。
++  it("falls back to the raw read count for rows that never recorded a session", async () => {
++    const database = openOpenClawStateDatabase({ env: testState.env });
++    const skillFile = testState.path("skills", "legacy", "SKILL.md");
++    database.db
++      .prepare(
++        `INSERT INTO skill_usage (
++          skill_file, skill_key, skill_name, skill_source,
++          first_used_at_ms, last_used_at_ms, use_count, last_agent_id
++        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
++      )
++      .run(skillFile, "legacy-skill", "Legacy Skill", "workspace", 1_000, 1_000, 4, "main");
++
++    expect(readSkillUsageByKey({ env: testState.env }).get("legacy-skill")).toEqual({
++      skillDirectories: ["legacy"],
++      sessionCount: 4,
++    });
++  });
++
+   it("reports live usage for existing applied workshop skills and excludes missing files", async () => {
+     const proposal = await proposeCreateSkill({
+       workspaceDir: testState.workspaceDir,
+@@ -170,3 +265,167 @@ describe("skill curator usage tracking", () => {
+     });
+   });
+ });
++
++// 2026-10-30 需求方口径：历史扫描只分析「选定的天数窗口内、被 ≥3 个会话调用过的技能」
++// 所对应的那些会话。明细表就是这条反查的唯一来源，所以这里把边界逐个钉住。
++describe("skill usage session window", () => {
++  const DAY = 24 * 60 * 60_000;
++
++  async function seed(skillFile: string, skillKey: string, sessionId: string, ts: number) {
++    const database = openOpenClawStateDatabase({ env: testState.env });
++    database.db
++      .prepare(
++        `INSERT INTO skill_usage (
++          skill_file, skill_key, skill_name, skill_source,
++          first_used_at_ms, last_used_at_ms, use_count, last_agent_id
++        ) VALUES (?, ?, ?, ?, ?, ?, 1, 'main')
++        ON CONFLICT(skill_file) DO NOTHING`,
++      )
++      .run(skillFile, skillKey, skillKey, "workspace", ts, ts);
++    ensureSkillUsageSessionsSchema(database.db);
++    database.db
++      .prepare(
++        `INSERT INTO skill_usage_sessions (
++          skill_file, session_id, first_used_at_ms, last_used_at_ms, agent_id
++        ) VALUES (?, ?, ?, ?, 'main')
++        ON CONFLICT(skill_file, session_id) DO UPDATE SET
++          first_used_at_ms = min(first_used_at_ms, excluded.first_used_at_ms),
++          last_used_at_ms = max(last_used_at_ms, excluded.last_used_at_ms)`,
++      )
++      .run(skillFile, sessionId, ts, ts);
++  }
++
++  // 明细表是 lazy additive，老库上可能压根不存在。缺表必须降级成「没有明细」，
++  // 让调用方退回全量枚举 —— 抛错会让整枪扫描直接失败。
++  it("reports no detail when the table is absent", async () => {
++    expect(readSkillUsageSessionWindow({ minSessionCount: 3 }, { env: testState.env })).toEqual({
++      sessionIds: new Set(),
++      eligibleSkillKeys: new Set(),
++      sessionCountsByKey: new Map(),
++      hasDetail: false,
++    });
++  });
++
++  it("keeps only sessions that touched a skill clearing the session bar", async () => {
++    const now = 10 * DAY;
++    const eligible = testState.path("skills", "pptx", "SKILL.md");
++    const thin = testState.path("skills", "weather", "SKILL.md");
++    // pptx 跨 3 个会话 ⇒ 达标。
++    for (const sessionId of ["s1", "s2", "s3"]) {
++      await seed(eligible, "pptx", sessionId, now);
++    }
++    // weather 只有 1 个会话 ⇒ 不达标；s9 只碰过它，必须被排除。
++    await seed(thin, "weather", "s9", now);
++    // s4 同时碰过达标与不达标技能：因为 pptx 达标，s4 要留下。
++    await seed(thin, "weather", "s4", now);
++    await seed(eligible, "pptx", "s4", now);
++
++    const window = readSkillUsageSessionWindow(
++      { minSessionCount: 3, sinceMs: now - DAY },
++      { env: testState.env },
++    );
++
++    expect(window.hasDetail).toBe(true);
++    expect([...window.eligibleSkillKeys]).toEqual(["pptx"]);
++    expect([...window.sessionIds].toSorted()).toEqual(["s1", "s2", "s3", "s4"]);
++    // 窗口内每个技能的会话数都要报出来（含未达标的），提示词侧按同一窗口报数才不会打架。
++    expect([...window.sessionCountsByKey]).toEqual([
++      ["pptx", 4],
++      ["weather", 2],
++    ]);
++  });
++
++  // 「有没有明细」和「窗口内有没有行」是两回事：表里有数据、但都在窗口之外时，
++  // 新口径下就是零候选，不能降级成全量扫描（否则天数窗口形同虚设）。
++  it("returns an empty window but still reports detail when usage predates the window", async () => {
++    const file = testState.path("skills", "pptx", "SKILL.md");
++    for (const sessionId of ["old1", "old2", "old3"]) {
++      await seed(file, "pptx", sessionId, 1_000);
++    }
++
++    const window = readSkillUsageSessionWindow(
++      { minSessionCount: 3, sinceMs: 10 * DAY },
++      { env: testState.env },
++    );
++
++    expect(window.hasDetail).toBe(true);
++    expect(window.sessionIds.size).toBe(0);
++    expect(window.eligibleSkillKeys.size).toBe(0);
++  });
++
++  // 门槛数的是会话数不是读次数：同一会话读十遍仍然只有 1 票。
++  it("counts distinct sessions rather than repeat reads", async () => {
++    const file = testState.path("skills", "xlsx", "SKILL.md");
++    for (let index = 0; index < 10; index += 1) {
++      await seed(file, "xlsx", "same-session", 5_000 + index);
++    }
++
++    const window = readSkillUsageSessionWindow(
++      { minSessionCount: 3, sinceMs: 0 },
++      { env: testState.env },
++    );
++
++    expect([...window.sessionIds]).toEqual([]);
++    expect([...window.eligibleSkillKeys]).toEqual([]);
++  });
++
++  // 同一个技能会横跨多行 skill_file（开发态/workspace/vendor 副本），
++  // 会话数按规范化后的 skill_key 聚合，不能按 file 各算各的。
++  it("aggregates the same skill across multiple skill files", async () => {
++    await seed(testState.path("skills", "pdf", "SKILL.md"), "pdf", "s1", 5_000);
++    await seed(testState.path("vendor", "pdf", "SKILL.md"), "pdf", "s2", 5_000);
++    await seed(testState.path("workspace", "pdf", "SKILL.md"), "pdf", "s3", 5_000);
++
++    const window = readSkillUsageSessionWindow(
++      { minSessionCount: 3, sinceMs: 0 },
++      { env: testState.env },
++    );
++
++    expect([...window.eligibleSkillKeys]).toEqual(["pdf"]);
++    expect([...window.sessionIds].toSorted()).toEqual(["s1", "s2", "s3"]);
++  });
++
++  // 2026-10-30：提示词侧必须和准入侧用同一个窗口。否则清单会写「被 12 个会话读过」，
++  // 而实际只放进 2 个会话 —— 审阅官据此提的提案全是无据的。
++  it("counts only in-window sessions for the prompt threshold", async () => {
++    const file = testState.path("skills", "pptx", "SKILL.md");
++    // 两个窗口内会话 + 一个窗口外会话：累计 3（够门槛），窗口内只有 2（不够）。
++    await seed(file, "pptx", "recent-1", 10 * DAY);
++    await seed(file, "pptx", "recent-2", 10 * DAY);
++    await seed(file, "pptx", "stale", 1_000);
++    // `seed` 的 skill_usage 是 ON CONFLICT DO NOTHING，累计列要手工补成 3 才像真库。
++    openOpenClawStateDatabase({ env: testState.env }).db
++      .prepare("UPDATE skill_usage SET session_count = 3, use_count = 3 WHERE skill_file = ?")
++      .run(file);
++
++    // 不带窗口 ⇒ 累计口径（老行为）。
++    expect(readSkillUsageByKey({ env: testState.env }).get("pptx")).toMatchObject({
++      sessionCount: 3,
++    });
++    // 带窗口 ⇒ 只数窗口内，2 个会话不到门槛，审阅官那边自然也不会把它列进达标清单。
++    expect(
++      readSkillUsageByKey({ env: testState.env }, { sinceMs: 10 * DAY - 1 }).get("pptx"),
++    ).toMatchObject({ sessionCount: 2 });
++  });
++
++  // 明细表还空（升级后第一行都没攒到）时，窗口口径没有事实来源，
++  // 必须退回累计数 —— 否则升级当天所有技能会瞬间归零、扫描零产出。
++  it("falls back to cumulative counts while the detail table is still empty", async () => {
++    const file = testState.path("skills", "pdf", "SKILL.md");
++    const database = openOpenClawStateDatabase({ env: testState.env });
++    database.db
++      .prepare(
++        `INSERT INTO skill_usage (
++          skill_file, skill_key, skill_name, skill_source,
++          first_used_at_ms, last_used_at_ms, use_count, session_count
++        ) VALUES (?, ?, ?, ?, 1000, 1000, 5, 5)`,
++      )
++      .run(file, "pdf", "pdf", "workspace");
++    // 只建表、不写行 ⇒ hasDetail 为 false。
++    ensureSkillUsageSessionsSchema(database.db);
++
++    expect(
++      readSkillUsageByKey({ env: testState.env }, { sinceMs: 10 * DAY }).get("pdf"),
++    ).toMatchObject({ sessionCount: 5 });
++  });
++});
 diff --git a/src/skills/workshop/curator.ts b/src/skills/workshop/curator.ts
-index 2cdbb6589d..d7033e3d9f 100644
+index 2cdbb65..ec9ffc0 100644
 --- a/src/skills/workshop/curator.ts
 +++ b/src/skills/workshop/curator.ts
-@@ -92,6 +92,53 @@ export function readSkillUsageByFile(
+@@ -9,6 +9,8 @@ import { executeSqliteQuerySync, getNodeSqliteKysely } from "../../infra/kysely-
+ import { createSubsystemLogger } from "../../logging/subsystem.js";
+ import { readConfigMachineState } from "../../state/config-machine-state.js";
+ import type { DB as OpenClawStateDatabase } from "../../state/openclaw-state-db.generated.js";
++import { ensureSkillUsageSessionsSchema } from "../../state/openclaw-state-db-schema-additive.js";
++import { tableExists } from "../../state/openclaw-state-db-schema-helpers.js";
+ import {
+   openOpenClawStateDatabase,
+   runOpenClawStateWriteTransaction,
+@@ -28,7 +30,10 @@ export const SKILL_LIFECYCLE_CURATION_RETIRED_MESSAGE =
+   "Skill lifecycle curation is retired. The weekly collection review manages the skill collection; pin, unpin, and restore no longer exist.";
+ 
+ type SkillLifecycleState = "active" | "archived" | "stale";
+-type CuratorDatabase = Pick<OpenClawStateDatabase, "skill_usage" | "skill_workshop_proposals">;
++type CuratorDatabase = Pick<
++  OpenClawStateDatabase,
++  "skill_usage" | "skill_usage_sessions" | "skill_workshop_proposals"
++>;
+ type SkillOverlapCandidate = { left: string; right: string; score: number };
+ 
+ export type SkillCuratorStatus = {
+@@ -92,6 +97,176 @@ export function readSkillUsageByFile(
    );
  }
  
@@ -21,12 +329,20 @@ index 2cdbb6589d..d7033e3d9f 100644
 + * 老行没有会话维度（`session_count` 是 NULL），用累计读次数 `use_count` 兜底，
 + * 免得改口径当场把已经在门槛上的技能全部打回原形。
 + *
++ * **2026-10-30：`sinceMs` 给了就改数「窗口内会话数」。** 需求方口径是「用户选了几天，
++ * 这些天里被 ≥3 个会话调用过的技能」，而准入侧（`readSkillUsageSessionWindow`）已经
++ * 按窗口筛了 —— 提示词侧若还报累计数，两边会当场打架：清单写着 `read in 12 sessions`
++ * 的技能，实际只进来 2 个会话，审阅官据此提的提案全是无据的。明细表有数据时用它算
++ * 窗口内会话数；明细还空（升级后第一行都没攒到）则退回累计口径，与准入侧的降级一致。
++ *
 + * **故意带上目录名**：历史转写里只出现 `read …/SKILLs/<目录>/SKILL.md`，
 + * 而 frontmatter 里的 key 并不总等于目录名（`remotion-best-practices` 住在 `remotion/`），
-+ * 审阅官要靠这个对齐「这段话用的是哪个技能」。
++ * 审阅官要靠这个对齐「这段话用的是哪个技能」。目录名始终按整表给全，不随窗口收窄 ——
++ * 多给别名只是帮它认人，不会让它误判门槛。
 + */
 +export function readSkillUsageByKey(
 +  options: OpenClawStateDatabaseOptions = {},
++  params: { sinceMs?: number } = {},
 +): Map<string, SkillUsageByKey> {
 +  const { database, kysely } = curatorDb(options);
 +  const rows = executeSqliteQuerySync(
@@ -50,13 +366,128 @@ index 2cdbb6589d..d7033e3d9f 100644
 +    }
 +    usageByKey.set(skillKey, entry);
 +  }
++  const sinceMs = params.sinceMs;
++  if (sinceMs === undefined) {
++    return usageByKey;
++  }
++  let window: SkillUsageSessionWindow;
++  try {
++    window = readSkillUsageSessionWindow({ minSessionCount: 1, sinceMs }, options);
++  } catch (error) {
++    // 读明细失败不该把整条进化链路锁死，退回累计口径（与 `readHistoryScanSkillUsage` 同思路）。
++    log.warn(`skill usage session window unavailable, keeping cumulative counts: ${String(error)}`);
++    return usageByKey;
++  }
++  if (!window.hasDetail) {
++    // 升级后还没明细：累计口径是唯一事实来源，不能当成「窗口内零调用」。
++    return usageByKey;
++  }
++  // 有明细 ⇒ 窗口内会话数才是权威；窗口内没碰过的技能归零（下限 0，不会是负数）。
++  for (const [skillKey, entry] of usageByKey) {
++    entry.sessionCount = window.sessionCountsByKey.get(skillKey) ?? 0;
++  }
 +  return usageByKey;
++}
++
++/** 历史扫描的「技能 → 会话」反查结果。 */
++export type SkillUsageSessionWindow = {
++  /** 窗口内调用过达标技能的会话标识；既可能是会话实例 id，也可能是 sessionKey。 */
++  sessionIds: ReadonlySet<string>;
++  /** 窗口内达标的技能 key（已按 `readSkillUsageByKey` 同口径规范化）。 */
++  eligibleSkillKeys: ReadonlySet<string>;
++  /**
++   * 窗口内**每个**技能各自的会话数，不设门槛（未达标的也在里面）。
++   * 提示词侧要按同一窗口报数，否则会和准入侧对不上。
++   */
++  sessionCountsByKey: ReadonlyMap<string, number>;
++  /**
++   * 明细表里是否存在任何一行。false = 升级后还没回填（10-30 之前的数据没有明细），
++   * 调用方必须退回原来的全量枚举，否则扫描会静默变成「零候选」。
++   * 注意与「窗口内零行」区分：有明细但窗口内没有调用，是正常的新口径零候选。
++   */
++  hasDetail: boolean;
++};
++
++/**
++ * 2026-10-30 需求方口径：历史扫描只分析「选定的天数窗口内、被 ≥`minSessionCount` 个
++ * 会话调用过的技能」所对应的那些会话本身，而不是全量会话 —— 这是把扫描从
++ * 「读几百条转写」压到「读几条」的关键。
++ *
++ * 三个必须留在注释里的坑：
++ *
++ * 1. **技能是 `skill_key` 不是 `skill_file`**。同一个技能会横跨多行（开发态/生产态/
++ *    workspace/vendor 副本），而会话数门槛说的是技能。所以先在 SQL 里按 file 取行，
++ *    再在 JS 里按规范化 key 聚合去重 —— 归一化只在 JS 有，SQL 做不到。
++ * 2. **会话标识可能是 sessionKey**。`recordSkillUsage` 拿不到 `sessionId` 时会退而存
++ *    `sessionKey`，所以反查命中要同时比对候选的 `instanceId` 和 `sessionKey`。
++ * 3. **缺表不是错误**。明细表是 lazy additive，老库上可能还不存在；缺表等价于
++ *    `hasDetail: false`，由调用方降级，别在这里抛。
++ */
++export function readSkillUsageSessionWindow(
++  params: { minSessionCount: number; sinceMs?: number },
++  options: OpenClawStateDatabaseOptions = {},
++): SkillUsageSessionWindow {
++  const { database, kysely } = curatorDb(options);
++  if (!tableExists(database.db, "skill_usage_sessions")) {
++    return {
++      sessionIds: new Set(),
++      eligibleSkillKeys: new Set(),
++      sessionCountsByKey: new Map(),
++      hasDetail: false,
++    };
++  }
++  // 「有没有明细」和「窗口内有没有行」是两回事：升级后表刚建好但窗口内还没调用时，
++  // 前者为真、后者为空 —— 这时必须按新口径返回零候选，不能降级成全量。
++  const hasDetail =
++    executeSqliteQuerySync(
++      database.db,
++      kysely.selectFrom("skill_usage_sessions").select("session_id").limit(1),
++    ).rows.length > 0;
++  let query = kysely
++    .selectFrom("skill_usage_sessions as usage_session")
++    .innerJoin("skill_usage as usage", "usage.skill_file", "usage_session.skill_file")
++    .select(["usage_session.session_id", "usage.skill_key", "usage_session.last_used_at_ms"]);
++  if (params.sinceMs !== undefined) {
++    query = query.where("usage_session.last_used_at_ms", ">=", params.sinceMs);
++  }
++  const rows = executeSqliteQuerySync(database.db, query).rows;
++  const sessionsByKey = new Map<string, Set<string>>();
++  const skillKeysBySession = new Map<string, Set<string>>();
++  for (const row of rows) {
++    // 纯中文等无法规范化的 key 会得到空串，退回原值，别把它们并成一条。
++    const skillKey = normalizeSkillIndexName(row.skill_key) || row.skill_key.trim();
++    const sessionId = row.session_id?.trim();
++    if (!skillKey || !sessionId) {
++      continue;
++    }
++    const sessions = sessionsByKey.get(skillKey) ?? new Set<string>();
++    sessions.add(sessionId);
++    sessionsByKey.set(skillKey, sessions);
++    const skillKeys = skillKeysBySession.get(sessionId) ?? new Set<string>();
++    skillKeys.add(skillKey);
++    skillKeysBySession.set(sessionId, skillKeys);
++  }
++  const eligibleSkillKeys = new Set(
++    [...sessionsByKey]
++      .filter(([, sessions]) => sessions.size >= params.minSessionCount)
++      .map(([skillKey]) => skillKey),
++  );
++  const sessionIds = new Set<string>();
++  for (const [sessionId, skillKeys] of skillKeysBySession) {
++    if ([...skillKeys].some((skillKey) => eligibleSkillKeys.has(skillKey))) {
++      sessionIds.add(sessionId);
++    }
++  }
++  const sessionCountsByKey = new Map(
++    [...sessionsByKey].map(([skillKey, sessions]) => [skillKey, sessions.size] as const),
++  );
++  return { sessionIds, eligibleSkillKeys, sessionCountsByKey, hasDetail };
 +}
 +
  export function getSkillCuratorStatus(
    options: OpenClawStateDatabaseOptions = {},
  ): SkillCuratorStatus {
-@@ -174,7 +221,10 @@ export function getSkillCuratorStatus(
+@@ -174,7 +349,10 @@ export function getSkillCuratorStatus(
  }
  
  function recordSkillUsage(
@@ -68,7 +499,7 @@ index 2cdbb6589d..d7033e3d9f 100644
      skillFile?: string;
    },
    options: OpenClawStateDatabaseOptions = {},
-@@ -187,6 +237,9 @@ function recordSkillUsage(
+@@ -187,7 +365,12 @@ function recordSkillUsage(
    }
    const skillFile = canonicalizePath(path.resolve(rawSkillFile));
    const skillKey = canonicalSkillKey(event.skillName);
@@ -76,9 +507,12 @@ index 2cdbb6589d..d7033e3d9f 100644
 +  // 只有 sessionKey 时退而用它 —— 至少能把同一段对话里的重复读折叠掉。
 +  const sessionId = event.sessionId?.trim() || event.sessionKey?.trim() || undefined;
    runOpenClawStateWriteTransaction(({ db }) => {
++    // 明细表是 lazy additive：老库上第一次写入才建，读侧缺表要能降级。
++    ensureSkillUsageSessionsSchema(db);
      const kysely = getNodeSqliteKysely<CuratorDatabase>(db);
      executeSqliteQuerySync(
-@@ -202,6 +255,8 @@ function recordSkillUsage(
+       db,
+@@ -202,6 +385,8 @@ function recordSkillUsage(
            last_used_at_ms: event.ts,
            use_count: 1,
            last_agent_id: event.agentId ?? null,
@@ -87,7 +521,7 @@ index 2cdbb6589d..d7033e3d9f 100644
          })
          .onConflict((conflict) =>
            conflict.column("skill_file").doUpdateSet((eb) => ({
-@@ -211,6 +266,24 @@ function recordSkillUsage(
+@@ -211,6 +396,24 @@ function recordSkillUsage(
              first_used_at_ms: eb.fn<number>("min", [eb.ref("first_used_at_ms"), eb.val(event.ts)]),
              last_used_at_ms: eb.fn<number>("max", [eb.ref("last_used_at_ms"), eb.val(event.ts)]),
              use_count: eb("use_count", "+", 1),
@@ -112,66 +546,84 @@ index 2cdbb6589d..d7033e3d9f 100644
              last_agent_id: eb
                .case()
                .when("last_used_at_ms", "<=", event.ts)
-diff --git a/src/skills/workshop/history-scan-review.ts b/src/skills/workshop/history-scan-review.ts
-index b31c26c3bf..83df716d02 100644
---- a/src/skills/workshop/history-scan-review.ts
-+++ b/src/skills/workshop/history-scan-review.ts
-@@ -4,9 +4,12 @@ import { resolveDefaultModelForAgent } from "../../agents/model-selection-config
- import { SessionManager } from "../../agents/sessions/index.js";
- import type { OpenClawConfig } from "../../config/types.openclaw.js";
- import { CommandLane } from "../../process/lanes.js";
-+import { createSubsystemLogger } from "../../logging/subsystem.js";
-+import { readSkillUsageByKey } from "./curator.js";
- import {
-   buildSkillHistoryScanPrompt,
-   type SkillHistoryScanPromptSession,
-+  type SkillHistoryScanSkillUsage,
- } from "./history-scan-prompt.js";
- import {
-   HISTORY_SCAN_MAX_PROPOSAL_MUTATIONS,
-@@ -17,6 +20,29 @@ import type { SkillWorkshopProposalReviewProgress } from "./types.js";
+@@ -220,6 +423,42 @@ function recordSkillUsage(
+           })),
+         ),
+     );
++    // 明细：每次 skill.used 记一行 (skill_file, session_id)。
++    // 历史扫描要按「时间窗内调用过的技能 → 会话」反查候选，而 skill_usage 的
++    // session_count 只是个累计数字，反查不出是哪些会话。同一会话重复读只推
++    // last_used_at_ms —— 第一行不会被覆盖，时间窗按「最后一次调用」判新鲜度。
++    if (sessionId) {
++      executeSqliteQuerySync(
++        db,
++        kysely
++          .insertInto("skill_usage_sessions")
++          .values({
++            skill_file: skillFile,
++            session_id: sessionId,
++            first_used_at_ms: event.ts,
++            last_used_at_ms: event.ts,
++            agent_id: event.agentId ?? null,
++          })
++          .onConflict((conflict) =>
++            conflict.columns(["skill_file", "session_id"]).doUpdateSet((eb) => ({
++              first_used_at_ms: eb.fn<number>("min", [
++                eb.ref("first_used_at_ms"),
++                eb.val(event.ts),
++              ]),
++              last_used_at_ms: eb.fn<number>("max", [
++                eb.ref("last_used_at_ms"),
++                eb.val(event.ts),
++              ]),
++              agent_id: eb
++                .case()
++                .when("last_used_at_ms", "<=", event.ts)
++                .then(event.agentId ?? null)
++                .else(eb.ref("agent_id"))
++                .end(),
++            })),
++          ),
++      );
++    }
+   }, options);
+ }
  
- export const HISTORY_SCAN_SESSION_SEGMENT = "skill-workshop-history-scan";
- const HISTORY_SCAN_TIMEOUT_MS = 10 * 60_000;
-+const log = createSubsystemLogger("skills/workshop");
-+
-+/**
-+ * 审阅官的「调用次数 ≥3 才进化」清单。
-+ *
-+ * **必须带上 `params.env`**：测试与多实例都靠 `OPENCLAW_STATE_DIR` 指向各自的 state 库，
-+ * 用默认 env 会去读真实的 `%APPDATA%` 库（打破隔离）。
-+ *
-+ * 读不到就**退化成不限**（返回 undefined ⇒ prompt 里不出现门槛段）：本地 state 库
-+ * 偶发读失败不该把整个进化链路打成零产出，留一条 warning 可查即可。
-+ */
-+function readHistoryScanSkillUsage(
-+  env: NodeJS.ProcessEnv | undefined,
-+): ReadonlyMap<string, SkillHistoryScanSkillUsage> | undefined {
-+  try {
-+    return readSkillUsageByKey(env ? { env } : {});
-+  } catch (error) {
-+    log.warn(
-+      `history scan skill usage unavailable, skipping the call threshold: ${error instanceof Error ? error.message : String(error)}`,
+@@ -244,15 +483,24 @@ export function clearSkillUsageForRemovedSkills(
+   if (skillFiles.length === 0) {
+     return;
+   }
++  const canonicalFiles = skillFiles.map((skillFile) => canonicalizePath(skillFile));
+   runOpenClawStateWriteTransaction(({ db }) => {
+     const kysely = getNodeSqliteKysely<CuratorDatabase>(db);
+     executeSqliteQuerySync(
+       db,
+-      kysely.deleteFrom("skill_usage").where(
+-        "skill_file",
+-        "in",
+-        skillFiles.map((skillFile) => canonicalizePath(skillFile)),
+-      ),
++      kysely.deleteFrom("skill_usage").where("skill_file", "in", canonicalFiles),
 +    );
-+    return undefined;
-+  }
-+}
- 
- export async function runSkillHistoryScanReview(params: {
-   agentId: string;
-@@ -85,6 +111,7 @@ export async function runSkillHistoryScanReview(params: {
-       prompt: buildSkillHistoryScanPrompt({
-         sessions: params.sessions,
-         requireCompletion: proposalReviewCompletion !== undefined,
-+        skillUsage: readHistoryScanSkillUsage(params.env),
-       }),
-       provider: modelRef.provider,
-       model: modelRef.model,
++    // 明细表是 lazy additive，老库上可能还不存在；缺表时无事可清。
++    if (!tableExists(db, "skill_usage_sessions")) {
++      return;
++    }
++    // 不跟着删会留下孤儿明细：`hasDetail` 会被它们一直撑成 true，而反查 join 不到
++    // `skill_usage`，表现为「窗口内永远零达标技能」—— 扫描会静默空转。
++    executeSqliteQuerySync(
++      db,
++      kysely
++        .deleteFrom("skill_usage_sessions")
++        .where("skill_file", "in", canonicalFiles),
+     );
+   }, options);
+ }
 diff --git a/src/state/openclaw-state-db-additive-columns.ts b/src/state/openclaw-state-db-additive-columns.ts
-index 6bd87fd108..9fc85e0659 100644
+index 6bd87fd108e..cb0b4e663d9 100644
 --- a/src/state/openclaw-state-db-additive-columns.ts
 +++ b/src/state/openclaw-state-db-additive-columns.ts
-@@ -46,6 +46,10 @@ export const CLAW_LAZY_ADDITIVE_STATE_COLUMN_DEFINITIONS = [
+@@ -46,6 +46,13 @@ export const CLAW_LAZY_ADDITIVE_STATE_COLUMN_DEFINITIONS = [
      dataType: "INTEGER",
      tableName: "skill_workshop_proposals",
    },
@@ -179,11 +631,83 @@ index 6bd87fd108..9fc85e0659 100644
 +  // 补出来是 NULL ⇒ 读侧 COALESCE 到 use_count 兜底，现有达标技能不掉档。
 +  { columnName: "session_count", dataType: "INTEGER", tableName: "skill_usage" },
 +  { columnName: "last_session_id", dataType: "TEXT", tableName: "skill_usage" },
++  // 2026-10-31：门槛再改一次，「同一会话内调用 ≥10 次」需要按 (技能, 会话) 计次。
++  // 同上：补出来是 NULL ⇒ 读侧 COALESCE(use_count, 1) 兜底（有行即至少调过 1 次）。
++  { columnName: "use_count", dataType: "INTEGER", tableName: "skill_usage_sessions" },
  ] as const satisfies readonly LazyAdditiveStateColumnDefinition[];
  
  function isFirstUseAdditiveStateColumn({
+diff --git a/src/state/openclaw-state-db-contract.ts b/src/state/openclaw-state-db-contract.ts
+index f969999..0b65178 100644
+--- a/src/state/openclaw-state-db-contract.ts
++++ b/src/state/openclaw-state-db-contract.ts
+@@ -61,6 +61,8 @@ export const LAZY_ADDITIVE_STATE_TABLES = [
+   "skill_workshop_collection_reviews",
+   "skill_workshop_proposal_rollbacks",
+   "skill_workshop_proposals",
++  // 2026-10-30：历史扫描按「技能 → 会话」明细反查候选会话，取代全量会话枚举。
++  "skill_usage_sessions",
+   "worker_environment_ssh_fallback_ports",
+   "worker_session_placement_moves",
+ ] as const;
+@@ -69,6 +71,7 @@ export const LAZY_ADDITIVE_STATE_INDEXES = [
+   "idx_cron_run_receipts_active_job",
+   "idx_cron_run_receipts_job_history",
+   "idx_github_publication_requests_pending",
++  "idx_skill_usage_sessions_time",
+   "idx_skill_workshop_collection_reviews_workspace_time",
+   "secret_store_entries_live_idx",
+ ] as const;
+diff --git a/src/state/openclaw-state-db-schema-additive.ts b/src/state/openclaw-state-db-schema-additive.ts
+index 7986800..3348b35 100644
+--- a/src/state/openclaw-state-db-schema-additive.ts
++++ b/src/state/openclaw-state-db-schema-additive.ts
+@@ -32,6 +32,11 @@ const DEVICE_PAIRING_JOIN_CODE_SCHEMA_START =
+ const DEVICE_PAIRING_JOIN_CODE_SCHEMA_END = "\n) STRICT;";
+ const CONFIG_REVISION_KEY_SCHEMA_START = "CREATE TABLE IF NOT EXISTS config_revision_keys (";
+ const CONFIG_REVISION_KEY_SCHEMA_END = "\n) STRICT;";
++const SKILL_USAGE_SESSIONS_SCHEMA_START =
++  "CREATE TABLE IF NOT EXISTS skill_usage_sessions (";
++// 表与其索引在同一段 DDL 里，切片要以索引的结尾为准。
++const SKILL_USAGE_SESSIONS_SCHEMA_END =
++  "ON skill_usage_sessions(last_used_at_ms, skill_file);";
+ 
+ function secretStoreSchemaSql(): string {
+   const start = OPENCLAW_STATE_SCHEMA_SQL.indexOf(SECRET_STORE_SCHEMA_START);
+@@ -91,6 +96,31 @@ export function ensureConfigRevisionKeySchema(database: DatabaseSync): void {
+   ); // sqlite-allow-raw -- Canonical additive DDL only; key rows use Kysely.
+ }
+ 
++/**
++ * 2026-10-30：历史扫描的「技能 → 会话」明细表。
++ *
++ * 与 `skill_usage` 同一份 additive 策略：登记在 `LAZY_ADDITIVE_STATE_TABLES` 里，
++ * 老库打开时不强求存在，由 `curator.recordSkillUsage` 首次写入时懒建。
++ * 读侧（候选枚举）必须先 `tableExists` 再查，缺表要当作「还没有明细」降级，
++ * 不能当成错误 —— 升级后第一枪扫描跑在「表还没建」的库上是常态。
++ */
++export function ensureSkillUsageSessionsSchema(database: DatabaseSync): void {
++  const start = OPENCLAW_STATE_SCHEMA_SQL.indexOf(SKILL_USAGE_SESSIONS_SCHEMA_START);
++  const endMarkerStart = OPENCLAW_STATE_SCHEMA_SQL.indexOf(
++    SKILL_USAGE_SESSIONS_SCHEMA_END,
++    start,
++  );
++  if (start < 0 || endMarkerStart < start) {
++    throw new Error("OpenClaw skill usage session schema marker is missing.");
++  }
++  database.exec(
++    OPENCLAW_STATE_SCHEMA_SQL.slice(
++      start,
++      endMarkerStart + SKILL_USAGE_SESSIONS_SCHEMA_END.length,
++    ),
++  ); // sqlite-allow-raw -- Canonical additive DDL only; usage rows use Kysely.
++}
++
+ export function ensureAgentDeletionJournalSchema(database: DatabaseSync): void {
+   database.exec(`
+     CREATE TABLE IF NOT EXISTS agent_deletion_journal (
 diff --git a/src/state/openclaw-state-db.generated.d.ts b/src/state/openclaw-state-db.generated.d.ts
-index 421156c83e..299ced67e1 100644
+index 421156c..6fd37c9 100644
 --- a/src/state/openclaw-state-db.generated.d.ts
 +++ b/src/state/openclaw-state-db.generated.d.ts
 @@ -1144,7 +1144,9 @@ export interface SkillUploads {
@@ -196,11 +720,34 @@ index 421156c83e..299ced67e1 100644
    skill_file: string;
    skill_key: string;
    skill_name: string;
+@@ -1152,6 +1154,14 @@ export interface SkillUsage {
+   use_count: number;
+ }
+ 
++export interface SkillUsageSessions {
++  agent_id: string | null;
++  first_used_at_ms: number;
++  last_used_at_ms: number;
++  session_id: string;
++  skill_file: string;
++}
++
+ export interface SkillWorkshopCollectionReviews {
+   backup_id: string;
+   create_time: number;
+@@ -1607,6 +1617,7 @@ export interface DB {
+   skill_upload_chunks: SkillUploadChunks;
+   skill_uploads: SkillUploads;
+   skill_usage: SkillUsage;
++  skill_usage_sessions: SkillUsageSessions;
+   skill_workshop_collection_reviews: SkillWorkshopCollectionReviews;
+   skill_workshop_proposal_events: SkillWorkshopProposalEvents;
+   skill_workshop_proposal_rollbacks: SkillWorkshopProposalRollbacks;
 diff --git a/src/state/openclaw-state-schema.sql b/src/state/openclaw-state-schema.sql
-index ab99a7eb09..e07e130a0e 100644
+index ab99a7e..e3b6b88 100644
 --- a/src/state/openclaw-state-schema.sql
 +++ b/src/state/openclaw-state-schema.sql
-@@ -33,7 +33,16 @@ CREATE TABLE IF NOT EXISTS skill_usage (
+@@ -33,12 +33,42 @@ CREATE TABLE IF NOT EXISTS skill_usage (
    first_used_at_ms INTEGER NOT NULL,
    last_used_at_ms INTEGER NOT NULL,
    use_count INTEGER NOT NULL,
@@ -218,3 +765,29 @@ index ab99a7eb09..e07e130a0e 100644
  ) STRICT;
  
  CREATE INDEX IF NOT EXISTS idx_skill_usage_key
+   ON skill_usage(skill_key, skill_file);
+ 
++-- 2026-10-30 需求方口径：历史扫描只分析「这些天里被调用 ≥3 个会话的技能」对应的
++-- 那些会话本身，而不是全量会话。
++--
++-- `skill_usage` 是按 skill_file 聚合的一行，会话明细在 10-27 那次改造后被折叠掉了
++-- （只剩一个 `last_session_id`），反查不出「哪些会话读过它」。这张表就是补回明细：
++-- 每次 `skill.used` 落一行 (skill_file, session_id)，同一会话重复读只更新 last_used_at_ms。
++--
++-- 为什么不是 `use_count` 那样的累计数：时间窗要按会话的最后一次调用时刻筛，
++-- 聚合行只有整条 skill_file 的 last_used_at_ms，筛不出「3 天前用过、昨天没用」的情况。
++CREATE TABLE IF NOT EXISTS skill_usage_sessions (
++  skill_file TEXT NOT NULL,
++  session_id TEXT NOT NULL,
++  first_used_at_ms INTEGER NOT NULL,
++  last_used_at_ms INTEGER NOT NULL,
++  agent_id TEXT,
++  PRIMARY KEY (skill_file, session_id)
++) STRICT;
++
++CREATE INDEX IF NOT EXISTS idx_skill_usage_sessions_time
++  ON skill_usage_sessions(last_used_at_ms, skill_file);
++
+ CREATE TABLE IF NOT EXISTS skill_workshop_proposals (
+   proposal_id TEXT NOT NULL PRIMARY KEY,
+   record_json TEXT NOT NULL,

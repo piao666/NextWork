@@ -259,6 +259,35 @@ test('OpenClaw bundled sync removes an unchanged managed skill that becomes plat
 });
 
 
+// 2026-10-31 现场：runtime 内置技能（healthcheck / meme-maker / node-connect / notion）
+// 物化进 userData 之后，列表里仍带垃圾桶，点下去被 deleteSkill 拒掉并弹出英文原文。
+// 根因：listSkills 判 isBuiltIn 时漏了 openClawBundledSkillIds，与 deleteSkill 的拦截口径不同源。
+test('OpenClaw bundled skills are listed as built-in so the UI hides delete', async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nextclaw-openclaw-builtin-flag-'));
+  electronMocks.appPath = path.join(tempRoot, 'app');
+  electronMocks.userData = path.join(tempRoot, 'user');
+  const bundledRoot = path.join(electronMocks.appPath, 'SKILLs');
+  const runtimeRoot = path.join(tempRoot, 'runtime');
+  const sourceSkill = path.join(runtimeRoot, 'skills', 'healthcheck');
+  const targetSkill = path.join(electronMocks.userData, 'SKILLs', 'healthcheck');
+
+  try {
+    fs.mkdirSync(bundledRoot, { recursive: true });
+    fs.writeFileSync(path.join(bundledRoot, 'skills.config.json'), JSON.stringify({ defaults: {} }));
+    fs.mkdirSync(sourceSkill, { recursive: true });
+    fs.writeFileSync(path.join(sourceSkill, 'SKILL.md'), '---\nname: healthcheck\n---\ncontent\n');
+
+    const manager = new SkillManager(() => createStore() as never);
+    await manager.syncOpenClawBundledSkillsToUserData(runtimeRoot);
+
+    expect(fs.existsSync(targetSkill)).toBe(true);
+    expect(manager.listSkills()).toMatchObject([{ skillKey: 'healthcheck', isBuiltIn: true }]);
+    await expect(manager.deleteSkill('healthcheck')).rejects.toThrow('Built-in skills cannot be deleted');
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
 test('legacy OpenClaw copies are removable only without marketplace provenance', () => {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nextclaw-legacy-bundled-'));
   const sourceDir = path.join(tempRoot, 'source');

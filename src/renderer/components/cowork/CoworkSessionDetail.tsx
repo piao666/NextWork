@@ -5017,6 +5017,20 @@ if (isAgentBrowserPreviewTabOpen) {
   const outputLimitPromptMode = useMemo(() => {
     const live = resolveOutputLimitPromptMode(activeError);
     if (live) return live;
+    // 2026-10-31 用户拍板：「模型这一轮没有生成回复」（思考完了、一个字没吐）+ 上下文
+    // 占用到 danger 档（≥90%，口径与主进程 resolveContextUsageStatus 同源）时，按
+    // 「内容很长、不是报错」处理 —— 复用 contextFull 那张 ask_user 卡片（压缩并继续 /
+    // 新建对话），红条 warning 不弹（用户原话：「本身只是内容很长了，不是报错，也不用
+    // 开发这块多余的卡片，就直接组件复用就行」）。占用没到 danger 照旧走红条 —— 那种
+    // 情形多半是模型偶发没吐字，重试才是正路；contextUsage 没就绪（unknown）时同样
+    // 不吞错，按红条走。
+    if (
+      activeError?.modelNoVisibleReply
+      && contextUsage?.status === 'danger'
+      && contextUsage.sessionId === currentSession?.id
+    ) {
+      return 'contextFull';
+    }
     // 当前这条错误不是超限形状，但这个会话**还在超限里**（主出路续写又失败了）——
     // 按粘住的那份算：卡片留着、错误条被互斥逻辑挡在外面。理由见 stickyOutputLimit。
     // activeError 为空时不粘：那时对话已经回到正常流，该收的都收掉了。
@@ -5035,7 +5049,7 @@ if (isAgentBrowserPreviewTabOpen) {
         && Boolean((message.content ?? '').trim()));
     if (recovered) return null;
     return resolveOutputLimitPromptMode(stickyOutputLimit.error);
-  }, [activeError, currentSession?.id, messages, stickyOutputLimit]);
+  }, [activeError, contextUsage, currentSession?.id, messages, stickyOutputLimit]);
 
   /** 本会话已连续自动重试的次数；记录属于别的会话时按 0 算（换会话那刻已重置，这里是兜底）。 */
   const autoContinueCount = autoContinueState.sessionId === currentSession?.id

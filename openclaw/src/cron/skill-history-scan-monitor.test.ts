@@ -58,6 +58,22 @@ describe("resolveSkillHistoryScanMonitorSpecs", () => {
     expect(spec?.input.schedule).toMatchObject({ everyMs: days * 24 * 60 * 60_000 });
   });
 
+  // 2026-10-31：客户端的 3/5/10 分钟调试档位以小数天下发。这里必须真的排出
+  // 分钟级 job —— 以前 `intervalDays < 1` 的判定会把它们整批丢成「关闭」。
+  it.each([
+    [3, 3 * 60_000],
+    [5, 5 * 60_000],
+    [10, 10 * 60_000],
+  ])("converts a %i-minute interval into everyMs", (minutes, expectedEveryMs) => {
+    const days = minutes / (24 * 60);
+    const [spec] = resolveSkillHistoryScanMonitorSpecs(configFor(days), {
+      schedulerSeed: "test-seed",
+    });
+    expect(spec?.input.schedule).toMatchObject({ everyMs: expectedEveryMs });
+    // 必须是安全整数，`every` 调度的持久化校验会拒掉小数。
+    expect(Number.isSafeInteger((spec?.input.schedule as { everyMs: number }).everyMs)).toBe(true);
+  });
+
   it("converges no jobs while the interval is disabled or unset", () => {
     expect(resolveSkillHistoryScanMonitorSpecs(configFor(0), { schedulerSeed: "test-seed" })).toEqual(
       [],

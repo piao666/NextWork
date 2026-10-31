@@ -36,6 +36,21 @@ function readInteger(value: unknown, fallback: number, min: number, max: number)
     : fallback;
 }
 
+/**
+ * Reads the history-scan interval in **days**, keeping fractions.
+ *
+ * Unlike `readInteger`, this must not truncate: the client exposes 3/5/10-minute
+ * test intervals, which are ~0.002083/0.003472/0.006944 days. Truncating them
+ * would silently turn the interval into 0 ("disabled") and the cron job would
+ * never be scheduled. Only exact 0 disables the feature; anything in (0, 1]
+ * is a legitimately sub-day interval.
+ */
+function readIntervalDays(value: unknown, fallback: number, min: number, max: number): number {
+  return typeof value === "number" && Number.isFinite(value)
+    ? Math.min(Math.max(value, min), max)
+    : fallback;
+}
+
 function readAutonomousMode(
   value: unknown,
   fallback: SkillsWorkshopAutonomousMode,
@@ -53,7 +68,7 @@ export function resolveSkillWorkshopConfig(config?: OpenClawConfig): SkillWorksh
   return {
     autonomous: {
       mode: readAutonomousMode(autonomous.mode, DEFAULT_CONFIG.autonomous.mode),
-      historyScanIntervalDays: readInteger(
+      historyScanIntervalDays: readIntervalDays(
         autonomous.historyScanIntervalDays,
         DEFAULT_CONFIG.autonomous.historyScanIntervalDays,
         0,

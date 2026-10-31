@@ -288,10 +288,20 @@ const initPassRunningRef = useRef(false);
       void prefetchWorkshopList();
     });
     const unsubscribe = skillService.onSkillsChanged(() => { void refreshSkills(); });
+    // 【2026-10-31】引擎 cron 自动扫描完成 → 工坊页没开着也要把缓存追上：主进程把
+    // skill-history-scan 的 finished 事件转发过来了，收到就预热一次列表缓存，用户下次
+    // 进工坊看到的就是扫描后的新数据（真机现场：页面没开期间引擎扫出新提案，缓存停在
+    // 上一次）。prefetch 只写缓存不碰 React 状态，与上面 ready 边沿的预热同一口径；
+    // 失败静默。放在 effect 体内、引擎状态回调**外面**：订阅跟 App 生命周期走，
+    // 不能跟着 ready 边沿走（引擎每重启一次就重复挂一个监听器）。
+    const unsubscribeScanFinished = window.electron.skillWorkshop.onHistoryScanFinished(() => {
+      void prefetchWorkshopList();
+    });
     return () => {
       isActive = false;
       unsubscribe();
       unsubscribeEngineStatus();
+      unsubscribeScanFinished();
     };
   }, [dispatch]);
 

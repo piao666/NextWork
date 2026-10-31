@@ -273,6 +273,7 @@ CREATE INDEX IF NOT EXISTS idx_web_push_approval_deliveries_subscription
       "skill_workshop_proposals.claim_released_time INTEGER",
       "skill_usage.session_count INTEGER",
       "skill_usage.last_session_id TEXT",
+      "skill_usage_sessions.use_count INTEGER",
     ]);
 
     const database = createGlobalDatabase();

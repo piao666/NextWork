@@ -69,6 +69,26 @@ describe('dedupeProposals', () => {
     expect(dedupeProposals(list).map((item) => item.id)).toEqual(['rejected-latest']);
   });
 
+  test('【2026-10-31】applied 之后更新的 pending 要放行（持续进化不断流）', () => {
+    // 真机现场：idiom-generator 早上 applied（05:33）、傍晚新 update pending（09:30），
+    // 旧规则把后者静音，待处理页只剩 pptx 一张卡。
+    const list = [
+      entry({ id: 'applied-old', status: 'applied', skillKey: 'idiom', updatedAt: '2026-10-31T05:33:34.000Z' }),
+      entry({ id: 'pending-new', status: 'pending', skillKey: 'idiom', updatedAt: '2026-10-31T09:30:39.000Z' }),
+      // 比 applied 更旧的 pending 仍是过时旧稿，照旧吞掉。
+      entry({ id: 'pending-stale', status: 'pending', skillKey: 'idiom', updatedAt: '2026-10-31T04:00:00.000Z' }),
+    ];
+    expect(dedupeProposals(list).map((item) => item.id)).toEqual(['applied-old', 'pending-new']);
+  });
+
+  test('【2026-10-31】rejected 仍是永久静音，applied 例外只对 applied 生效', () => {
+    const list = [
+      entry({ id: 'rejected-old', status: 'rejected', skillKey: 'dingtalk', updatedAt: '2026-10-25T06:42:00.000Z' }),
+      entry({ id: 'pending-after-reject', status: 'pending', skillKey: 'dingtalk', updatedAt: '2026-10-31T09:30:39.000Z' }),
+    ];
+    expect(dedupeProposals(list).map((item) => item.id)).toEqual(['rejected-old']);
+  });
+
   test('同技能多条终态只留最新终态', () => {
     const list = [
       entry({ id: 'applied-old', status: 'applied', updatedAt: '2026-09-20T00:00:00.000Z' }),

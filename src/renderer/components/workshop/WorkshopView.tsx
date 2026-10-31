@@ -96,6 +96,9 @@ import { OpenClawEnginePhase } from '../../../shared/openclawEngine/constants';
 import {
   SKILL_PROPOSAL_REVISION_CHANGED_CODE,
   SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS,
+  SKILL_WORKSHOP_SCAN_INTERVAL_MINUTE_OPTIONS,
+  MINUTES_PER_DAY,
+  formatScanIntervalDays,
   type SkillHistoryScanResult,
   type SkillProposalInspectResult,
   type SkillProposalManifestEntry,
@@ -109,6 +112,7 @@ import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 import AdjustProposalDialog from './AdjustProposalDialog';
 import ProposalBoard from './ProposalBoard';
 import ProposalList from './ProposalList';
+import WorkshopDebugPanel from './WorkshopDebugPanel';
 import { BOARD_CARD_COLUMN_CLASS, countEvolvedSkills, countPending, dedupeProposals, displayProposalTitle, proposalDescriptionTranslationEntry } from './proposalView';
 
 interface WorkshopViewProps {
@@ -476,12 +480,40 @@ const STAT_VALUE_CLASS = 'text-[14px] font-medium leading-[20px] text-foreground
  *
  * 现在它**已经落盘且生效**：选中写 `CoworkConfig.skillWorkshopScanIntervalDays`，
  * 由 `openclawConfigSync` 随 mode 一起下发。**别再当视觉件删掉。**
+ *
+ * 【2026-10-31】加 1/5/10 分钟的**调试档位**（需求方：「3，5，10 分钟的测试扫描时间，
+ * 用来测长时间技能开启关闭的功能」，随后追改「把 3 分钟改成 1 分钟，我着急要」）。
+ * 它们与天档共存于同一下拉，落的是**同一个字段**，
+ * 只是值是小数天（1 分钟 = 1/1440 ≈ 0.000694 天）。引擎侧为此把该字段从「整数天」
+ * 放宽成「0-30 的任意数」，并把「不足一天 = 关闭」的判定统一改成「只有 0 = 关闭」。
+ * 分钟档是**一次性调试功能**，将来删的时候把 `SKILL_WORKSHOP_SCAN_INTERVAL_MINUTE_OPTIONS`
+ * 这一段从数组里摘掉即可（引擎侧的放宽**不用回滚**，天档行为一个字没变）。
  */
-const EVOLUTION_PERIODS = [
-  { days: 1, label: '1天' },
-  { days: 3, label: '3天' },
-  { days: 7, label: '7天' },
-] as const;
+const EVOLUTION_PERIODS: ReadonlyArray<{ days: number; label: string; debug: boolean }> = [
+  ...SKILL_WORKSHOP_SCAN_INTERVAL_MINUTE_OPTIONS.map((minutes) => ({
+    days: minutes / MINUTES_PER_DAY,
+    // 分钟档单独标「(调试)」：它是一次性测试档位，将来连调试条一起删。
+    label: `${minutes}分钟(调试)`,
+    debug: true,
+  })),
+  ...SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS.map((days) => ({
+    days,
+    label: `${days}天`,
+    debug: false,
+  })),
+];
+
+/**
+ * 周期值 → 下拉按钮上的文案。
+ *
+ * **不反查 `EVOLUTION_PERIODS`**：引擎侧合法范围是 0-30 的任意数（含小数），
+ * 反查不到就会落成空字符串。换算口径统一收在 `formatScanIntervalDays`
+ * （见 shared/skills/workshop.ts，那里写了两个踩过的坑）。
+ *
+ * ⚠️ **2026-10-31 加分钟档时补的**：原来这一步是裸的 `{evolutionPeriodDays}天`，
+ *    分钟档会显示成 `0.0020833333333333333天`。
+ */
+const formatEvolutionPeriod = formatScanIntervalDays;
 
 /**
  * 进这个页面时补那一枪的**短防抖**（2026-10-26 立，2026-10-27 改）。
@@ -742,6 +774,30 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
     void loadHistory();
     void loadSettings();
   }, [loadList, loadHistory, loadSettings]);
+
+  /**
+   * 【2026-10-31】引擎 cron 自动扫描完成 → 强制校准列表与扫描状态。
+   *
+   * 背景：周期扫描在引擎侧跑（`skill-history-scan:<agentId>` cron job），产出新提案后
+   * 客户端此前毫无感知——本组件只在挂载/写操作后拉列表，页面开着也停在旧快照上
+   * （真机 17:30 引擎扫出成语提案、界面 4 分钟零刷新）。主进程现在会把 cron
+   * finished 事件转发过来（`skillWorkshop:historyScanFinished`），这里收到就刷。
+   *
+   * · `loadList` 自带「缓存先瞬开、后台校准、有 diff 才 setState」——不会闪不会跳，
+   *   引擎热时一次 list ~50ms；测试档 60s 一枪的频率完全扛得住。
+   * · loadList 与 App.tsx 常驻的 prefetch 走同一个 in-flight 去重口，两边同时收到
+   *   事件也只发一次请求。
+   * · 事件不带扫描结果，空转扫描（游标已最新）也会触发一次校准——list 很便宜，可接受；
+   *   刻意不做「只在出提案时才刷」的筛选：事件 payload 里没有 ideas 计数，客户端
+   *   自查就得再拉一遍，不如直接拉列表。
+   */
+  useEffect(
+    () => window.electron.skillWorkshop.onHistoryScanFinished(() => {
+      void loadList();
+      void loadHistory();
+    }),
+    [loadList, loadHistory],
+  );
 
   // 选中项变化就补一次详情（已缓存的直接命中，不重复请求）。
   useEffect(() => {
@@ -1894,9 +1950,10 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                     periodMenuOpen ? 'bg-surface-raised' : ''
                   }`}
                 >
-                  {/* 直接显示配置里的天数，**不反查 EVOLUTION_PERIODS**：配置里若出现 1/3/7 之外的
-                      档位（引擎侧合法范围是 0-30），反查会落成空字符串。 */}
-                  {evolutionPeriodDays}天
+                  {/* 显示格式化后的周期：天档原样、分钟档换成「N分钟」（见 formatEvolutionPeriod）。
+                      **不反查 EVOLUTION_PERIODS**：配置里若出现 1/3/7 之外的档位
+                      （引擎侧合法范围是 0-30 的任意数），反查会落成空字符串。 */}
+                  {formatEvolutionPeriod(evolutionPeriodDays)}
                   {/* 设计稿（2026-10-23）：这颗 chevron「宽度 6.5px」，量的是**字形本身**
                       （矢量节点的边界就是图形，约 6.5 × 3.25，正好 2:1）。
                       我们的图标是 24 网格、chevrondown 的 path 只占 x 4.5→19.5 = **62.5%**，
@@ -1935,7 +1992,10 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                           颜色写精确值，主题的 `border` 是另一档灰。 */}
                       <div className="my-2 border-t border-[#EBEBEB]" aria-hidden="true" />
                       {EVOLUTION_PERIODS.map((period) => {
-                        const selected = period.days === evolutionPeriodDays;
+                        // 用容差比较而不是 `===`：分钟档是 `分钟数 / 1440`，这条值在
+                        // 「设置里读回来的字符串 → Number()」与「这里现算」两条路径上
+                        // 理论上同值，但浮点比较不值得赌（差了就是「勾不见了」）。
+                        const selected = Math.abs(period.days - evolutionPeriodDays) < 1e-9;
                         return (
                           <button
                             key={period.days}
@@ -1978,6 +2038,19 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                 这里原本的 ✕ 是弹窗形态的遗留，已去掉。 */}
           </div>
         </header>
+
+        {/* 【2026-10-31】调试条：直接摊开三类时间的**原始参数值**（扫描周期 / 上次关闭 /
+            上次扫描）。需求方原话：「要能直接看到这块的参数数据」「普通用户要能看到，
+            这反正是调试测试功能，回头咱还会删除的」。⇒ **不加任何门槛、不折叠**。
+            删除方式与全部口径见 WorkshopDebugPanel.tsx 文件头。
+            放在 header 之后、内容区之前：它属于「页面级参数」而不是某个 tab 的内容。 */}
+        <WorkshopDebugPanel
+          scanIntervalDays={evolutionPeriodDays}
+          autonomousEnabled={autonomousOn}
+          lastDisabledAt={settings?.lastDisabledAt ?? ''}
+          lastScanAt={history?.lastScanAt}
+          hasScanned={Boolean(history?.hasScanned)}
+        />
 
         {/* 内容区列容器：`flex-1` 吃掉剩余高度。
             **2026-10-23 去掉了左右内边距（原 `px-6 max-[960px]:px-4`）**：左右那 24px

@@ -231,6 +231,16 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(SkillWorkshopIpcChannel.HistoryStatus, options),
     historyScan: (options?: { agentId?: string; direction?: 'older' | 'newer' }) =>
       ipcRenderer.invoke(SkillWorkshopIpcChannel.HistoryScan, options),
+    /**
+     * 【2026-10-31】引擎 cron 自动扫描完成事件（主→渲染单向推送）。
+     * 渲染层用它把「引擎自己扫出了新提案」接到工坊列表刷新上，见 shared/skills/workshop.ts
+     * 里 HistoryScanFinished 通道的注释。返回退订函数，与其他 on* 一致。
+     */
+    onHistoryScanFinished: (callback: (data: { agentId?: string }) => void) => {
+      const handler = (_event: unknown, data: { agentId?: string }) => callback(data);
+      ipcRenderer.on(SkillWorkshopIpcChannel.HistoryScanFinished, handler);
+      return () => ipcRenderer.removeListener(SkillWorkshopIpcChannel.HistoryScanFinished, handler);
+    },
     getSettings: () => ipcRenderer.invoke(SkillWorkshopIpcChannel.GetSettings),
     setSettings: (patch: Partial<SkillWorkshopSettings>) =>
       ipcRenderer.invoke(SkillWorkshopIpcChannel.SetSettings, patch),

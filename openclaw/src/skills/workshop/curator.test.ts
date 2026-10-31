@@ -266,12 +266,21 @@ describe("skill curator usage tracking", () => {
   });
 });
 
-// 2026-10-30 需求方口径：历史扫描只分析「选定的天数窗口内、被 ≥3 个会话调用过的技能」
-// 所对应的那些会话。明细表就是这条反查的唯一来源，所以这里把边界逐个钉住。
+// ⚠️ 历史扫描**已不再**用这个窗口收窄候选范围（2026-10-31 需求方定案：只删
+// `resolveScopedSessionIds` 那一步）。这里保留的用例钉的是函数本身的行为契约：
+// 明细表（`skill_usage_sessions`，按 (skill_file, session_id) 计次）是这张表唯一的
+// 读取实现，删掉就没有可参照的语义。「同一技能在同一会话内的调用次数」这个参数
+// 仍然是 `minCallsPerSession`，但生产路径上只由 `readSkillUsageByKey` 传 `1`。
 describe("skill usage session window", () => {
   const DAY = 24 * 60 * 60_000;
 
-  async function seed(skillFile: string, skillKey: string, sessionId: string, ts: number) {
+  async function seed(
+    skillFile: string,
+    skillKey: string,
+    sessionId: string,
+    ts: number,
+    calls = 1,
+  ) {
     const database = openOpenClawStateDatabase({ env: testState.env });
     database.db
       .prepare(
@@ -286,19 +295,22 @@ describe("skill usage session window", () => {
     database.db
       .prepare(
         `INSERT INTO skill_usage_sessions (
-          skill_file, session_id, first_used_at_ms, last_used_at_ms, agent_id
-        ) VALUES (?, ?, ?, ?, 'main')
+          skill_file, session_id, first_used_at_ms, last_used_at_ms, agent_id, use_count
+        ) VALUES (?, ?, ?, ?, 'main', ?)
         ON CONFLICT(skill_file, session_id) DO UPDATE SET
           first_used_at_ms = min(first_used_at_ms, excluded.first_used_at_ms),
-          last_used_at_ms = max(last_used_at_ms, excluded.last_used_at_ms)`,
+          last_used_at_ms = max(last_used_at_ms, excluded.last_used_at_ms),
+          use_count = excluded.use_count`,
       )
-      .run(skillFile, sessionId, ts, ts);
+      .run(skillFile, sessionId, ts, ts, calls);
   }
 
   // 明细表是 lazy additive，老库上可能压根不存在。缺表必须降级成「没有明细」，
   // 让调用方退回全量枚举 —— 抛错会让整枪扫描直接失败。
   it("reports no detail when the table is absent", async () => {
-    expect(readSkillUsageSessionWindow({ minSessionCount: 3 }, { env: testState.env })).toEqual({
+    expect(
+      readSkillUsageSessionWindow({ minCallsPerSession: 10 }, { env: testState.env }),
+    ).toEqual({
       sessionIds: new Set(),
       eligibleSkillKeys: new Set(),
       sessionCountsByKey: new Map(),
@@ -306,32 +318,34 @@ describe("skill usage session window", () => {
     });
   });
 
-  it("keeps only sessions that touched a skill clearing the session bar", async () => {
+  // 核心新口径：达标看的是「同一会话内的调用次数」，不是「有几个会话碰过」。
+  it("keeps only sessions that called one skill enough times in that same session", async () => {
     const now = 10 * DAY;
     const eligible = testState.path("skills", "pptx", "SKILL.md");
     const thin = testState.path("skills", "weather", "SKILL.md");
-    // pptx 跨 3 个会话 ⇒ 达标。
-    for (const sessionId of ["s1", "s2", "s3"]) {
-      await seed(eligible, "pptx", sessionId, now);
+    // pptx 在 s1 里调了 10 次 ⇒ 达标；s2 只调了 9 次 ⇒ 不达标。
+    await seed(eligible, "pptx", "s1", now, 10);
+    await seed(eligible, "pptx", "s2", now, 9);
+    // weather 在 s3 调了 3 次、s4 调了 3 次、s5 调了 3 次：跨会话合起来 9 次也不达标。
+    for (const sessionId of ["s3", "s4", "s5"]) {
+      await seed(thin, "weather", sessionId, now, 3);
     }
-    // weather 只有 1 个会话 ⇒ 不达标；s9 只碰过它，必须被排除。
-    await seed(thin, "weather", "s9", now);
-    // s4 同时碰过达标与不达标技能：因为 pptx 达标，s4 要留下。
-    await seed(thin, "weather", "s4", now);
-    await seed(eligible, "pptx", "s4", now);
+    // s6 同时碰过达标与不达标技能：因为 pptx 达标，s6 要留下。
+    await seed(thin, "weather", "s6", now, 1);
+    await seed(eligible, "pptx", "s6", now, 10);
 
     const window = readSkillUsageSessionWindow(
-      { minSessionCount: 3, sinceMs: now - DAY },
+      { minCallsPerSession: 10, sinceMs: now - DAY },
       { env: testState.env },
     );
 
     expect(window.hasDetail).toBe(true);
     expect([...window.eligibleSkillKeys]).toEqual(["pptx"]);
-    expect([...window.sessionIds].toSorted()).toEqual(["s1", "s2", "s3", "s4"]);
-    // 窗口内每个技能的会话数都要报出来（含未达标的），提示词侧按同一窗口报数才不会打架。
+    expect([...window.sessionIds].toSorted()).toEqual(["s1", "s6"]);
+    // 会话数照旧报出来（含未达标的）：提示词侧要按「几段对话支撑」报数，与次数门槛无关。
     expect([...window.sessionCountsByKey]).toEqual([
-      ["pptx", 4],
-      ["weather", 2],
+      ["pptx", 3],
+      ["weather", 4],
     ]);
   });
 
@@ -340,11 +354,11 @@ describe("skill usage session window", () => {
   it("returns an empty window but still reports detail when usage predates the window", async () => {
     const file = testState.path("skills", "pptx", "SKILL.md");
     for (const sessionId of ["old1", "old2", "old3"]) {
-      await seed(file, "pptx", sessionId, 1_000);
+      await seed(file, "pptx", sessionId, 1_000, 20);
     }
 
     const window = readSkillUsageSessionWindow(
-      { minSessionCount: 3, sinceMs: 10 * DAY },
+      { minCallsPerSession: 10, sinceMs: 10 * DAY },
       { env: testState.env },
     );
 
@@ -353,15 +367,30 @@ describe("skill usage session window", () => {
     expect(window.eligibleSkillKeys.size).toBe(0);
   });
 
-  // 门槛数的是会话数不是读次数：同一会话读十遍仍然只有 1 票。
-  it("counts distinct sessions rather than repeat reads", async () => {
+  // 恰好在门槛上达标、差一次不达标 —— 这是「10 次」这个数字唯一的硬边界。
+  it("treats exactly the threshold as eligible", async () => {
     const file = testState.path("skills", "xlsx", "SKILL.md");
-    for (let index = 0; index < 10; index += 1) {
-      await seed(file, "xlsx", "same-session", 5_000 + index);
+    await seed(file, "xlsx", "exact", 5_000, 10);
+    await seed(file, "xlsx", "one-short", 5_000, 9);
+
+    const window = readSkillUsageSessionWindow(
+      { minCallsPerSession: 10, sinceMs: 0 },
+      { env: testState.env },
+    );
+
+    expect([...window.sessionIds]).toEqual(["exact"]);
+    expect([...window.eligibleSkillKeys]).toEqual(["xlsx"]);
+  });
+
+  // 旧口径（≥3 个不同会话）已作废：三个会话各调 1 次，一条都不该进来。
+  it("does not let many separate sessions substitute for repeat calls", async () => {
+    const file = testState.path("skills", "pdf", "SKILL.md");
+    for (const sessionId of ["s1", "s2", "s3", "s4", "s5"]) {
+      await seed(file, "pdf", sessionId, 5_000, 2);
     }
 
     const window = readSkillUsageSessionWindow(
-      { minSessionCount: 3, sinceMs: 0 },
+      { minCallsPerSession: 10, sinceMs: 0 },
       { env: testState.env },
     );
 
@@ -370,26 +399,47 @@ describe("skill usage session window", () => {
   });
 
   // 同一个技能会横跨多行 skill_file（开发态/workspace/vendor 副本），
-  // 会话数按规范化后的 skill_key 聚合，不能按 file 各算各的。
+  // 次数按规范化后的 skill_key 聚合，不能按 file 各算各的。
   it("aggregates the same skill across multiple skill files", async () => {
-    await seed(testState.path("skills", "pdf", "SKILL.md"), "pdf", "s1", 5_000);
-    await seed(testState.path("vendor", "pdf", "SKILL.md"), "pdf", "s2", 5_000);
-    await seed(testState.path("workspace", "pdf", "SKILL.md"), "pdf", "s3", 5_000);
+    // 三行各 4 次、同一个会话 ⇒ 合计 12 次，达标。
+    await seed(testState.path("skills", "pdf", "SKILL.md"), "pdf", "s1", 5_000, 4);
+    await seed(testState.path("vendor", "pdf", "SKILL.md"), "pdf", "s1", 5_000, 4);
+    await seed(testState.path("workspace", "pdf", "SKILL.md"), "pdf", "s1", 5_000, 4);
 
     const window = readSkillUsageSessionWindow(
-      { minSessionCount: 3, sinceMs: 0 },
+      { minCallsPerSession: 10, sinceMs: 0 },
       { env: testState.env },
     );
 
     expect([...window.eligibleSkillKeys]).toEqual(["pdf"]);
-    expect([...window.sessionIds].toSorted()).toEqual(["s1", "s2", "s3"]);
+    expect([...window.sessionIds]).toEqual(["s1"]);
+    // 会话数仍按去重后的会话算，三行同会话只算 1。
+    expect([...window.sessionCountsByKey]).toEqual([["pdf", 1]]);
+  });
+
+  // `use_count` 是 10-31 才加的列，老行补列后是 NULL。有行即说明至少调过 1 次，
+  // 读侧按 1 兜底；不能为了凑门槛凭空放大。
+  it("treats a null use_count row as a single call", async () => {
+    const file = testState.path("skills", "pdf", "SKILL.md");
+    await seed(file, "pdf", "legacy", 5_000, 1);
+    openOpenClawStateDatabase({ env: testState.env }).db
+      .prepare("UPDATE skill_usage_sessions SET use_count = NULL WHERE session_id = 'legacy'")
+      .run();
+
+    expect(
+      [...readSkillUsageSessionWindow({ minCallsPerSession: 2 }, { env: testState.env }).sessionIds],
+    ).toEqual([]);
+    expect(
+      [...readSkillUsageSessionWindow({ minCallsPerSession: 1 }, { env: testState.env }).sessionIds],
+    ).toEqual(["legacy"]);
   });
 
   // 2026-10-30：提示词侧必须和准入侧用同一个窗口。否则清单会写「被 12 个会话读过」，
   // 而实际只放进 2 个会话 —— 审阅官据此提的提案全是无据的。
+  // 注意提示词侧数的**始终是会话数**，不跟准入门槛一起改成次数。
   it("counts only in-window sessions for the prompt threshold", async () => {
     const file = testState.path("skills", "pptx", "SKILL.md");
-    // 两个窗口内会话 + 一个窗口外会话：累计 3（够门槛），窗口内只有 2（不够）。
+    // 两个窗口内会话 + 一个窗口外会话：累计 3（够老门槛），窗口内只有 2。
     await seed(file, "pptx", "recent-1", 10 * DAY);
     await seed(file, "pptx", "recent-2", 10 * DAY);
     await seed(file, "pptx", "stale", 1_000);
@@ -402,7 +452,7 @@ describe("skill usage session window", () => {
     expect(readSkillUsageByKey({ env: testState.env }).get("pptx")).toMatchObject({
       sessionCount: 3,
     });
-    // 带窗口 ⇒ 只数窗口内，2 个会话不到门槛，审阅官那边自然也不会把它列进达标清单。
+    // 带窗口 ⇒ 只数窗口内。
     expect(
       readSkillUsageByKey({ env: testState.env }, { sinceMs: 10 * DAY - 1 }).get("pptx"),
     ).toMatchObject({ sessionCount: 2 });

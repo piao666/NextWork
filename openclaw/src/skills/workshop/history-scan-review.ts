@@ -5,12 +5,9 @@ import { SessionManager } from "../../agents/sessions/index.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { CommandLane } from "../../process/lanes.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
-import { resolveSkillWorkshopConfig } from "./config.js";
-import { readSkillUsageByKey } from "./curator.js";
 import {
   buildSkillHistoryScanPrompt,
   type SkillHistoryScanPromptSession,
-  type SkillHistoryScanSkillUsage,
 } from "./history-scan-prompt.js";
 import {
   HISTORY_SCAN_MAX_PROPOSAL_MUTATIONS,
@@ -22,40 +19,6 @@ import type { SkillWorkshopProposalReviewProgress } from "./types.js";
 export const HISTORY_SCAN_SESSION_SEGMENT = "skill-workshop-history-scan";
 const HISTORY_SCAN_TIMEOUT_MS = 10 * 60_000;
 const log = createSubsystemLogger("skills/workshop");
-
-/**
- * 审阅官的「调用次数 ≥3 才进化」清单。
- *
- * **必须带上 `params.env`**：测试与多实例都靠 `OPENCLAW_STATE_DIR` 指向各自的 state 库，
- * 用默认 env 会去读真实的 `%APPDATA%` 库（打破隔离）。
- *
- * **2026-10-30：必须带上同一个天数窗口。** 准入侧（`readSkillUsageSessionWindow`）只
- * 放行「窗口内达标技能」碰过的会话，这里若还报**累计**会话数，两边当场打架 ——
- * 清单写 `read in 12 sessions` 的技能，实际只进来 2 个会话，审阅官据此提的提案全是无据的。
- * 窗口和准入侧同一个来源（`historyScanIntervalDays`），0 = 不扫，此时也没人调到这里。
- *
- * 读不到就**退化成不限**（返回 undefined ⇒ prompt 里不出现门槛段）：本地 state 库
- * 偶发读失败不该把整个进化链路打成零产出，留一条 warning 可查即可。
- */
-function readHistoryScanSkillUsage(
-  env: NodeJS.ProcessEnv | undefined,
-  config: OpenClawConfig,
-): ReadonlyMap<string, SkillHistoryScanSkillUsage> | undefined {
-  const intervalDays = resolveSkillWorkshopConfig(config).autonomous.historyScanIntervalDays;
-  try {
-    return readSkillUsageByKey(
-      env ? { env } : {},
-      intervalDays >= 1
-        ? { sinceMs: Date.now() - intervalDays * 24 * 60 * 60_000 }
-        : {},
-    );
-  } catch (error) {
-    log.warn(
-      `history scan skill usage unavailable, skipping the call threshold: ${error instanceof Error ? error.message : String(error)}`,
-    );
-    return undefined;
-  }
-}
 
 export async function runSkillHistoryScanReview(params: {
   agentId: string;
@@ -124,7 +87,6 @@ export async function runSkillHistoryScanReview(params: {
       prompt: buildSkillHistoryScanPrompt({
         sessions: params.sessions,
         requireCompletion: proposalReviewCompletion !== undefined,
-        skillUsage: readHistoryScanSkillUsage(params.env, params.config),
       }),
       provider: modelRef.provider,
       model: modelRef.model,

@@ -108,6 +108,22 @@ export interface ActiveCoworkError {
    */
   outputLimitNoSpace: boolean;
   /**
+   * 这条错误是「模型这一轮只出了思考、一个字没吐出来」（归类 `ModelNoVisibleReply`，
+   * 引擎原文 "Agent couldn't generate a response."）—— 2026-10-31 用户现场（截图）。
+   *
+   * **这个字段本身不改变任何呈现**，它只是把判据交给渲染层（CoworkSessionDetail 的
+   * outputLimitPromptMode）：上下文占用同时到 danger 档（≥90%）时，这一轮按
+   * 「内容很长、不是报错」处理 —— 复用 contextFull 那张 ask_user 提问卡片
+   *（压缩并继续 / 新建对话），红条 warning 不弹（用户原话：「本身只是内容很长了，
+   * 不是报错……直接组件复用就行」）。占用没到 danger 时照旧走红条 —— 那可能是
+   * 模型偶发没吐字，与上下文无关，重试才是正路。
+   *
+   * 与 `outputLimitNoSpace` 的分工：那边要求 stopReason=length（写满、连输出额度
+   * 都被夹没的形态）；这边恰恰相反 —— reasoning-only 轮**没有** stopReason，
+   * 判据只剩归类本身。
+   */
+  modelNoVisibleReply: boolean;
+  /**
    * 这一轮是被**上下文溢出**顶掉的 —— 引擎自己报了 `Auto-compaction failed
    * (Context overflow: prompt too large for the model (precheck).)`，它的**自动**
    * 整理没能把窗口腾出来（2026-10-12 诊断包 698a3a45 现场）。
@@ -463,6 +479,30 @@ const isContextOverflowMessage = (message: CoworkMessage): boolean => {
   if (message.metadata?.errorKey === CoworkErrorI18nKey.ContextOverflow) return true;
   return messageRawErrorTexts(message, { includeContent: canScanMessageContent(message) })
     .some(text => classifyErrorKey(text) === CoworkErrorI18nKey.ContextOverflow);
+};
+
+/**
+ * 这条错误是不是「模型这一轮只出思考、没吐任何可见回复」（`ModelNoVisibleReply`）。
+ *
+ * 判据与 isContextOverflowMessage 同一套纪律 —— 文案会漂移、key 不会：
+ *   1. 主进程落库的 `metadata.errorKey`（优先）；
+ *   2. 引擎原文 —— 这条归类认的就是那句兜底模板
+ *      （"Agent couldn't generate a response." 等），它落在 errorDetail 的
+ *      rawError* 位，也可能作为兜底 assistant 消息的 content（canScanMessageContent
+ *      只放引擎兜底消息的正文进来，模型自己的可见回复不许扫）。
+ *
+ * 与 isOutputLimitNoSpaceMessage 判据二读的是同一句原文，但**不要求** stopReason=length：
+ * reasoning-only 轮（思考流断了、连终态 stopReason 都没有）就是靠这个差别区分的 ——
+ * 那边是「写满」，这边是「模型没吐字」，只有结合上下文占用（渲染层判）才知道
+ * 是不是「内容太长挤掉了输出」。
+ */
+const isModelNoVisibleReplyMessage = (message: CoworkMessage): boolean => {
+  if (message.metadata?.errorKey === CoworkErrorI18nKey.ModelNoVisibleReply) return true;
+  if (classifyErrorKey(messageErrorText(message)) === CoworkErrorI18nKey.ModelNoVisibleReply) {
+    return true;
+  }
+  return messageRawErrorTexts(message, { includeContent: canScanMessageContent(message) })
+    .some(text => classifyErrorKey(text) === CoworkErrorI18nKey.ModelNoVisibleReply);
 };
 
 /**
@@ -1245,6 +1285,7 @@ export const resolveActiveCoworkError = (
       action,
       outputLimitStopped: errorGroup.some(isOutputLimitStopMessage),
       outputLimitNoSpace: errorGroup.some(isOutputLimitNoSpaceMessage),
+      modelNoVisibleReply: errorGroup.some(isModelNoVisibleReplyMessage),
       contextOverflow: errorGroup.some(isContextOverflowMessage),
       contentFiltered: errorGroup.some(isContentFilteredMessage),
       retryPrompt: retrySource && hasText(retrySource.content) ? retrySource.content : null,

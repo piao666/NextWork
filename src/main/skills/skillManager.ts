@@ -2960,6 +2960,16 @@ export class SkillManager {
       );
       if (!skill) continue;
 
+      // 第三路必须与 deleteSkill() 的拦截口径同源。`openClawBundledSkillIds`
+      // （由 syncOpenClawBundledSkillsToUserData 物化进来的 runtime 内置技能，
+      // 如 healthcheck / meme-maker / node-connect / notion）曾经只出现在
+      // deleteSkill 那一侧 —— 结果卡片照样渲染垃圾桶，点下去才被拒，还弹出
+      // 英文原文 "Built-in skills cannot be deleted"（2026-10-31 现场）。
+      // 这里用 skillKey 比对，与 deleteSkill 归一化后的键是同一个。
+      if (!skill.isBuiltIn && this.openClawBundledSkillIds.has(skill.skillKey)) {
+        skill.isBuiltIn = true;
+      }
+
       const current = skillsByKey.get(skill.skillKey);
       if (!current) {
         skillsByKey.set(skill.skillKey, skill);

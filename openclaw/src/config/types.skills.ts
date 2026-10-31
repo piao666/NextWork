@@ -63,7 +63,14 @@ export type SkillsWorkshopConfig = {
     /** Capture policy for durable conversation signals and substantial completed work. */
     mode?: SkillsWorkshopAutonomousMode;
     /**
-     * Days between automatic skill-history scans (0 disables; 1-30 accepted).
+     * Days between automatic skill-history scans (0 disables; 0-30 accepted,
+     * fractional values allowed).
+     *
+     * Fractional values exist for the client's 3/5/10-minute test intervals
+     * (e.g. 3 minutes = 0.002083 days). They are not a user-facing notion of
+     * "cycle" — the UI labels them in minutes and the cron job is re-derived
+     * from this value on every converge.
+     *
      * Drives the system-owned `skillHistoryScan` cron job; independent of `mode`.
      */
     historyScanIntervalDays?: number;

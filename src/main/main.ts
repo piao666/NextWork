@@ -11256,6 +11256,9 @@ if (!gotTheLock) {
     getSettings: () => ({
       autonomousEnabled: getCoworkStore().getConfig().skillWorkshopAutonomousEnabled,
       scanIntervalDays: getCoworkStore().getConfig().skillWorkshopScanIntervalDays,
+      // 「上一次关闭自主进化的时刻」（2026-10-31 调试面板用）。只读，不在下面 saveSettings
+      // 的白名单里——它由 coworkStore.setConfig 在开关「开 → 关」那一刻自己写。
+      lastDisabledAt: getCoworkStore().getConfig().skillWorkshopLastDisabledAt,
     }),
     saveSettings: (patch) => {
       if (patch.autonomousEnabled !== undefined) {

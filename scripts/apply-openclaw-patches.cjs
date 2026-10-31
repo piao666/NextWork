@@ -1079,7 +1079,9 @@ const v20260801StrongPatchValidators = {
   'openclaw-skill-history-scan-cron.patch': [
     {
       file: 'src/config/zod-schema.root-shape.ts',
-      snippets: ['historyScanIntervalDays: z.number().int().min(0).max(30).optional()'],
+      // 2026-10-31：`.int()` 已摘掉 —— 客户端的 3/5/10 分钟测试档位就是 0.002~0.007 天，
+      // 整数校验会把它们全部拒掉。这里必须跟着放宽，否则强校验会把「已正确应用」判成失败。
+      snippets: ['historyScanIntervalDays: z.number().min(0).max(30).optional()'],
     },
     {
       file: 'src/cron/types.ts',
@@ -1644,6 +1646,197 @@ v20260801StrongPatchValidators['zzz-openclaw-nextwork-product-identity.patch'] =
       'separates cached identities',
       'without rewriting user content or tool names in provider requests',
     ],
+  },
+];
+
+// 工坊历史扫描这一组（2026-10-30 重写）：六个 patch 的语义互相咬合，改一个漏一个
+// 都会静默退化（工具白名单、提示词口径、窗口起点、判死条件），所以每份都登记 sentinel。
+v20260801StrongPatchValidators['openclaw-skill-history-scan-prompt-encourage-proposals.patch'] = [
+  {
+    file: 'src/skills/workshop/history-scan-prompt.ts',
+    snippets: [
+      // 只更新不新建：提示词里的产品约束，与上游口径无关，必须留着。
+      'This review only improves skills that are already installed.',
+      'never invent a new skill to hold the evidence',
+      'Make at most three update/revise calls.',
+      // 2026-10-30 撤掉的两样东西：恢复上游保守措辞，并把会话数门槛下沉到准入侧。
+      // 一旦它们悄悄回来，审阅官会重新被推向「没有清单就什么都不做」。
+      'When uncertain, do nothing.',
+    ],
+    forbiddenSnippets: [
+      'HISTORY_SCAN_MIN_SKILL_USE_COUNT',
+      'Skill call threshold:',
+      'Do not skip a session merely because it succeeded',
+      'Only answer NOTHING_TO_LEARN when no reviewed session used an eligible skill',
+    ],
+  },
+];
+v20260801StrongPatchValidators['openclaw-skill-history-scan-skill-usage-admission.patch'] = [
+  {
+    file: 'src/skills/workshop/history-scan-transcript.ts',
+    snippets: ['const HISTORY_SCAN_MIN_MODEL_ITERATIONS = 10;'],
+    // 「用过技能就无条件放行」的豁免 2026-10-30 撤掉了；它回来等于把阈值架空了。
+    forbiddenSnippets: ['sessionUsedSkill(', 'SKILL_READ_TOOL_BLOCK_TYPES'],
+  },
+];
+v20260801StrongPatchValidators['openclaw-skill-history-scan-usage-gate.patch'] = [
+  {
+    file: 'src/skills/workshop/curator.ts',
+    snippets: [
+      'export type SkillUsageByKey',
+      // 注意：`readSkillUsageByKey` 目前零生产调用（提示词侧门槛已撤），但它是
+      // 按 skill_key 聚合会话数的唯一实现，保留在这里当读侧契约的锚点。
+      'export function readSkillUsageByKey(',
+      'export function readSkillUsageSessionWindow(',
+      'ensureSkillUsageSessionsSchema(db)',
+      'deleteFrom("skill_usage_sessions")',
+    ],
+    // 孤儿明细会让 `hasDetail` 永远为 true 而反查 join 不到，扫描静默空转 ——
+    // 删技能时必须连明细一起删。
+    // 明细那条被 prettier 折成 `kysely` 换行 `.deleteFrom(...)`，不能写成一行。
+    orderedSnippets: [
+      'kysely.deleteFrom("skill_usage").where("skill_file", "in", canonicalFiles)',
+      '.deleteFrom("skill_usage_sessions")',
+    ],
+  },
+  {
+    file: 'src/state/openclaw-state-db-additive-columns.ts',
+    snippets: [
+      '{ columnName: "session_count", dataType: "INTEGER", tableName: "skill_usage" }',
+      '{ columnName: "last_session_id", dataType: "TEXT", tableName: "skill_usage" }',
+      // 2026-10-31 新增：明细表按「(技能, 会话) 调用次数」判定准入，老库必须补这一列。
+      '{ columnName: "use_count", dataType: "INTEGER", tableName: "skill_usage_sessions" }',
+    ],
+  },
+  {
+    file: 'src/state/openclaw-state-db-contract.ts',
+    snippets: ['"skill_usage_sessions"', '"idx_skill_usage_sessions_time"'],
+  },
+  {
+    file: 'src/state/openclaw-state-db-schema-additive.ts',
+    snippets: ['export function ensureSkillUsageSessionsSchema(database: DatabaseSync): void'],
+  },
+  {
+    file: 'src/state/openclaw-state-db.generated.d.ts',
+    snippets: [
+      'session_count: number | null;',
+      'last_session_id: string | null;',
+      'skill_usage_sessions: SkillUsageSessions;',
+      // 明细表的新列（可空，老库补出来是 NULL，读侧按 1 兜底）。
+      'use_count: number | null;',
+    ],
+  },
+  {
+    file: 'src/state/openclaw-state-schema.sql',
+    snippets: [
+      'CREATE TABLE IF NOT EXISTS skill_usage_sessions (',
+      'CREATE INDEX IF NOT EXISTS idx_skill_usage_sessions_time',
+      // 单会话调用计次列：建表语句里必须在位，新库才不用依赖后补。
+      '  use_count INTEGER,',
+    ],
+  },
+];
+v20260801StrongPatchValidators['openclaw-skill-workshop-create-name-alias.patch'] = [
+  {
+    file: 'src/agents/tools/skill-workshop-tool.ts',
+    snippets: [
+      'function readCreateSkillName(params: Record<string, unknown>): string',
+      'this Skill Workshop session can only update existing skills; creating a new skill is not allowed',
+    ],
+    // 猜错字段名曾被记成 failedMutations 并判死整批；三种拼法必须都收。
+    orderedSnippets: [
+      'name: readCreateSkillName(params),',
+    ],
+  },
+  {
+    file: 'src/skills/workshop/review-outcome.ts',
+    snippets: ['if ((params.failedMutations ?? 0) > 0 && params.successfulMutations === 0) {'],
+    forbiddenSnippets: ['if ((params.failedMutations ?? 0) > 0) {'],
+  },
+  {
+    file: 'src/skills/workshop/history-scan-review.ts',
+    snippets: [
+      // 2026-10-30 需求方口径：历史扫描只做更新、不做新建。
+      'skillWorkshopUpdateProposals: true',
+      'skillWorkshopDenyCreate: true',
+      'failed proposal mutation(s)',
+    ],
+    orderedSnippets: [
+      'skillWorkshopProposalOnly: true',
+      'skillWorkshopUpdateProposals: true',
+      'skillWorkshopDenyCreate: true',
+    ],
+  },
+];
+v20260801StrongPatchValidators['openclaw-skill-workshop-revision-field-guidance.patch'] = [
+  {
+    file: 'src/agents/tools/skill-workshop-tool-schema.ts',
+    snippets: [
+      // 修订模式不再声明 collection —— 那正是 10-28 模型把正文塞进 collection[].content、
+      // 连撞 12 次「requires at least one changed field」的入口。
+      '...(proposalRevision ? {} : { collection: skillCollectionPlanSchema })',
+    ],
+    forbiddenSnippets: ['      collection: skillCollectionPlanSchema,'],
+  },
+  {
+    file: 'src/skills/workshop/service.ts',
+    snippets: ['`collection` is not read by action=revise'],
+  },
+  {
+    file: 'src/gateway/server-methods/skills.ts',
+    snippets: ['Do not use `collection` for this; it is not available in this mode'],
+  },
+];
+v20260801StrongPatchValidators['zz-openclaw-skill-history-scan-session-window.patch'] = [
+  {
+    file: 'src/skills/workshop/history-scan-candidates.ts',
+    snippets: [
+      'export function resolveHistoryScanWindowStartMs(',
+      'const HISTORY_SCAN_WINDOW_OVERLAP_MS = 60 * 60_000;',
+      // 窗口是否走完、起点是否粘住，两条判定都要在位：只保住起点计算而没有这两条，
+      // 单批 20 个会话跑完后窗口照样前进，未读候选掉到区间外。
+      'export function resolveSkillHistoryScanWindowExhausted(',
+      'export function resolveHistoryScanStickyWindowStartAt(',
+    ],
+    // 窗口起点必须是「上次扫描 → 本次扫描」，不是「距今 N 天」；后者会让设了 3 天却
+    // 10 天没扫的那 7 天永久漏扫，而且窗口跟着 now 往前滚、补不回来。
+    // 注意别把 `HISTORY_SCAN_SCOPE_MIN_SESSIONS` 列进 forbiddenSnippets：源码注释里
+    // 留着旧名做沿革说明，按下标包含字符串会误判。
+    //
+    // 2026-10-31 需求方定案（原话「只把按技能反查会话这一步删掉」）：准入侧按技能调用
+    // 次数挑会话的 `resolveScopedSessionIds` 连同 `HISTORY_SCAN_SCOPE_MIN_CALLS` 整段
+    // 撤销，列进 forbiddenSnippets 挡住回退。窗口起点仍保留 —— 它管的是「从哪一刻算起」，
+    // 与「哪些技能达标」是两件事，删掉会让积压的那段永久漏扫。
+    forbiddenSnippets: [
+      'Date.now() - intervalDays * MS_PER_DAY -',
+      'function resolveScopedSessionIds(',
+      'export const HISTORY_SCAN_SCOPE_MIN_CALLS',
+    ],
+  },
+  {
+    file: 'src/skills/workshop/history-scan.ts',
+    snippets: [
+      'const windowSource = resumedPending?.next ?? previous;',
+      // 判定抽成纯函数（在 candidates 模块里，便于单测），调用点也必须留在
+      // `toStoredState` 之前 —— 两者的语义等价：没走完 ⇒ 不推进窗口起点。
+      'const windowExhausted = resolveSkillHistoryScanWindowExhausted({',
+      '...resolveHistoryScanStickyWindowStartAt({',
+    ],
+    // 粘住窗口起点：单批只 20 个会话，起点若每批前进，上一批没读完的候选就掉到区间外。
+    // 内联写法（`params.windowStartMs !== undefined && !params.windowExhausted`）已抽走，
+    // 两层都要盯：内联 + 内联的旧变体。
+    forbiddenSnippets: [
+      '...(params.windowStartMs !== undefined ? { windowStartAt',
+      '...(params.windowStartMs !== undefined && !params.windowExhausted',
+    ],
+  },
+  {
+    file: 'src/skills/workshop/history-scan-state.ts',
+    snippets: ['windowStartAt?: string', 'windowStartAt: _windowStartAt,'],
+  },
+  {
+    file: 'src/skills/workshop/history-scan-review.test.ts',
+    snippets: ['skillWorkshopDenyCreate: true'],
   },
 ];
 

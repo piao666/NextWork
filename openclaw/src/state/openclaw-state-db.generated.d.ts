@@ -1160,6 +1160,7 @@ export interface SkillUsageSessions {
   last_used_at_ms: number;
   session_id: string;
   skill_file: string;
+  use_count: number | null;
 }
 
 export interface SkillWorkshopCollectionReviews {

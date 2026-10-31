@@ -46,6 +46,9 @@ const toTimestamp = (iso: string | undefined | null): number => {
  *    **最新终态**那条——其余 pending 全部隐藏（旧 pending 是被拒/被采纳版本的
  *    过时旧稿，不该再顶上来让人处理一遍；真机场景：拒掉 dingtalk v2 后 9 月的
  *    v1 旧稿又冒回待处理，用户 2026-10-25 实测打回）。
+ *    【2026-10-31 修正】例外：**applied 之后更新的 pending 要放行**——否则技能
+ *    采纳一次就永久退出待处理，「持续进化」断流（idiom-generator 真机现场）。
+ *    rejected 仍是永久静音（用户定过的口径），不设此例外。
  * ② 无终态的技能：按 (技能, 状态) 分组留 updatedAt 最新一条。
  *
  * ⚠️ quarantined / stale 是引擎自动判的作废终态，**不**参与①的压制——技能有一条
@@ -78,11 +81,28 @@ export const dedupeProposals = (
       latestPerStatus.set(key, entry);
     }
   }
-  // 第二遍：逐条裁决——技能有已决终态时，只放行那条终态条目本身。
+  // 第二遍：逐条裁决。
   return entries.filter((entry) => {
     const skill = skillKeyOf(entry);
     const decided = latestDecided.get(skill);
-    if (decided) return entry === decided;
+    if (decided) {
+      // 终态条目本身照常放行（看板/历史 tab 要看）。
+      if (entry === decided) return true;
+      // 【2026-10-31 修】applied 之后又出了**更新的** pending：放行，别吞。
+      // 旧规则是「有终态就只放终态那一条」，把「已采纳技能的后续 update 提案」也静音了
+      // （真机现场：idiom-generator 早上 applied、傍晚新 update pending，待处理页只剩
+      // pptx 一张卡、计数「1 个等待中」，而引擎库里 7 条 pending）。自进化的本义就是
+      // 迭代——技能采纳过一次之后，后续扫描发现的改进必须还能上待处理。
+      // 仅当 pending 比 decided **新**才放行：旧 pending 仍是过时旧稿（规则①的原意）。
+      if (
+        entry.status === 'pending'
+        && decided.status === 'applied'
+        && toTimestamp(entry.updatedAt) > toTimestamp(decided.updatedAt)
+      ) {
+        return true;
+      }
+      return false;
+    }
     const key = `${skill}\u0000${entry.status}`;
     return latestPerStatus.get(key) === entry;
   });

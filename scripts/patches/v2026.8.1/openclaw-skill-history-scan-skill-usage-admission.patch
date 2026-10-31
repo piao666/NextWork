@@ -1,64 +1,25 @@
 diff --git a/src/skills/workshop/history-scan-transcript.ts b/src/skills/workshop/history-scan-transcript.ts
-index e07d5a7b8..8ac8ce555 100644
+index e07d5a7b88b..0b54773a68f 100644
 --- a/src/skills/workshop/history-scan-transcript.ts
 +++ b/src/skills/workshop/history-scan-transcript.ts
-@@ -1,3 +1,4 @@
-+import { isRecord } from "@openclaw/normalization-core/record-coerce";
- import { readTranscriptStatsSync } from "../../config/sessions/session-accessor.js";
- import { readSessionMessagesAsync } from "../../gateway/session-transcript-readers.js";
- import type { SkillHistoryScanCandidate } from "./history-scan-candidates.js";
-@@ -18,6 +19,50 @@ export const HISTORY_SCAN_MAX_SESSION_CHARS = 16_000;
+@@ -16,7 +16,15 @@ const HISTORY_SCAN_MAX_CANDIDATES = 60;
+ const HISTORY_SCAN_MAX_SESSIONS = 20;
+ export const HISTORY_SCAN_MAX_SESSION_CHARS = 16_000;
  export const HISTORY_SCAN_SESSION_OVERHEAD_CHARS = 256;
- const HISTORY_SCAN_MIN_MODEL_ITERATIONS = 6;
- 
-+/** Tool-call block types that carry a skill instruction read across transcript shapes. */
-+const SKILL_READ_TOOL_BLOCK_TYPES = ["toolCall", "tool_use", "function_call"] as const;
-+
+-const HISTORY_SCAN_MIN_MODEL_ITERATIONS = 6;
 +/**
-+ * Whether a session invoked a skill.
++ * 一个会话至少要有这么多轮模型迭代，才值得进历史扫描。
 + *
-+ * Mirrors the runtime judgement in `findSkillUsageMatch`
-+ * (agents/agent-tools.before-tool-call.diagnostics.ts): a `read` tool call whose
-+ * argument is a skill's `SKILL.md`. Historical transcripts carry the same
-+ * structured tool-call blocks, so the scan can rebuild this without a hook ctx.
-+ *
-+ * A session that used a skill must always be reviewed, however short it was:
-+ * "invite the skill, get a proposal" is the whole point of the workshop, and
-+ * `HISTORY_SCAN_MIN_MODEL_ITERATIONS` alone excludes every one-shot request.
++ * 2026-10-30 定案：从 6 提到 10，并撤掉「用过技能就无条件放宽」的豁免
++ * （上游 v2026.8.1 就是纯阈值、无豁免）。豁免会让任何一个 `read SKILL.md` 的
++ * 短会话都进审阅，等于把门槛架空了；而「哪个技能值得改」本来就该由审阅官
++ * 看完全部证据后自己判断，不该在这里按调用次数预先筛。
 + */
-+export function sessionUsedSkill(messages: readonly unknown[]): boolean {
-+  for (const message of messages) {
-+    if (!isRecord(message) || !Array.isArray(message.content)) {
-+      continue;
-+    }
-+    for (const block of message.content) {
-+      if (!isRecord(block)) {
-+        continue;
-+      }
-+      if (!SKILL_READ_TOOL_BLOCK_TYPES.includes(block.type as (typeof SKILL_READ_TOOL_BLOCK_TYPES)[number])) {
-+        continue;
-+      }
-+      if (block.name !== "read") {
-+        continue;
-+      }
-+      const args = block.arguments ?? block.input ?? block.args;
-+      if (!isRecord(args)) {
-+        continue;
-+      }
-+      for (const value of Object.values(args)) {
-+        if (typeof value === "string" && /(?:^|[\\/])SKILL\.md$/i.test(value.trim())) {
-+          return true;
-+        }
-+      }
-+    }
-+  }
-+  return false;
-+}
-+
++const HISTORY_SCAN_MIN_MODEL_ITERATIONS = 10;
+ 
  export async function readHistoryScanSession(params: {
    agentId: string;
-   candidate: SkillHistoryScanCandidate;
-@@ -47,7 +92,17 @@ export async function readHistoryScanSession(params: {
+@@ -47,7 +55,12 @@ export async function readHistoryScanSession(params: {
      reason: "Skill Workshop legacy hook provenance check",
    });
    const review = prepareSkillHistoryScanReviewMessages(allMessages, params.heartbeatPrompt);
@@ -66,14 +27,9 @@ index e07d5a7b8..8ac8ce555 100644
 +  if (!review) {
 +    return undefined;
 +  }
-+  // Either a skill was actually invoked (any length is enough), or the session
-+  // is long enough to be worth a speculative read. Judged over the full
-+  // transcript, not the bounded review window, so an early skill read cannot
-+  // age out of the admission check.
-+  if (
-+    review.modelIterations < HISTORY_SCAN_MIN_MODEL_ITERATIONS &&
-+    !sessionUsedSkill(allMessages)
-+  ) {
++  // 纯阈值判定。此前还有一条「只要会话里读过 SKILL.md 就无条件放行」的豁免，
++  // 2026-10-30 撤掉：短会话进审阅拿不到有效证据，反而挤占每轮 20 个会话的预算。
++  if (review.modelIterations < HISTORY_SCAN_MIN_MODEL_ITERATIONS) {
      return undefined;
    }
    const transcript = formatSkillHistoryScanTranscript(review.messages, params.maxTranscriptChars);

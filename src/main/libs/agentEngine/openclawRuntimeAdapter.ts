@@ -101,6 +101,7 @@ import { OpenClawTranscriptSafetyStatus } from '../../../shared/openclawTranscri
 import type { TurnPluginIndexEntry } from '../../../shared/pluginRouting';
 import { ProviderName } from '../../../shared/providers';
 import { SkillCatalog } from '../../../shared/skills/constants';
+import { SkillWorkshopIpcChannel } from '../../../shared/skills/workshop';
 import type { Agent, CoworkExecutionMode, CoworkMessage, CoworkMessageMetadata, CoworkSession, CoworkSessionStatus, CoworkStore } from '../../coworkStore';
 import { t } from '../../i18n';
 import {
@@ -12193,6 +12194,38 @@ this.logAssistantModelLabel(
       this.markCronSessionFinished(event.payload);
       this.scheduleImConversationSyncAfterCronDelivery(event.payload);
       this.scheduleCronSessionSyncAfterFinish(event.payload);
+      this.notifySkillHistoryScanFinished(event.payload);
+    }
+  }
+
+  /**
+   * 【2026-10-31】引擎 cron 的技能历史扫描跑完 → 广播给渲染层，让工坊列表强制校准。
+   *
+   * 背景（2026-10-31 17:27~17:31 真机现场）：引擎侧周期扫描产出新提案后，客户端**没有
+   * 任何刷新路径**——`skills.proposals.list` 只有「进页挂载 / 写操作后 / 引擎 ready 预热」
+   * 三个时机，工坊页开着也停在旧快照上（用户在页面上等了 4 分钟，成语提案 17:30:39 就
+   * 落库了，界面纹丝不动，网关日志里 17:27 之后零 list 请求）。
+   *
+   * 事件就在手边：本文件上面那个 cron 分支本来就在收引擎推的
+   * `action=finished & declarationKey=skill-history-scan:<agentId>`，这里只是把它转出去。
+   * 渲染层收到后各自决定怎么刷（WorkshopView 挂载时 loadList，App 常驻 prefetch 预热缓存）。
+   *
+   * 注意判据用 `startsWith('skill-history-scan')` 而不是全等：declarationKey 是
+   * `skill-history-scan:<agentId>`，多 agent 配置下每个空间一份，全等会把其他空间的
+   * 扫描漏掉。payload 不带扫描结果（审了几个/出了几条提案），渲染层拿到事件自己拉
+   * 列表即可——引擎热着时 list 只有 ~50ms。
+   */
+  private notifySkillHistoryScanFinished(payload: unknown): void {
+    if (!isRecord(payload) || payload.action !== 'finished') return;
+    const job = isRecord(payload.job) ? payload.job : null;
+    const declarationKey = typeof job?.declarationKey === 'string' ? job.declarationKey : '';
+    if (!declarationKey.startsWith('skill-history-scan')) return;
+    const agentId = typeof job?.agentId === 'string' ? job.agentId.trim() : '';
+    const scanPayload = agentId ? { agentId } : {};
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) {
+        win.webContents.send(SkillWorkshopIpcChannel.HistoryScanFinished, scanPayload);
+      }
     }
   }
 

@@ -204,11 +204,36 @@ function parseEmbeddingVectorWeight(value: string | undefined): number {
 /**
  * 进化周期（天）。夹到引擎 schema 的 [0, 30]；非数字一律回默认 1 天
  * （**不是 0** —— 0 是「不扫」，一个坏值不该把扫描整个关掉）。
+ *
+ * ⚠️ **2026-10-31：必须用 `Number()`，不能用 `Number.parseInt`。** 界面上新增了
+ * 1/5/10 分钟的**调试档位**，它们以小数天下发（1 分钟 = 0.0006944… 天）。
+ * `parseInt('0.0006944')` 返回 **0** —— 读回来就变成「不扫」，用户选了分钟档
+ * 却发现永远扫不到，且这个错位是无声的（写进去的值在库里是 0.000694 看着还对）。
+ *
+ * ⚠️ 并且**空值不能交给 `Number('')`**：它返回 0（有限数），于是「用户从没设过」
+ * 会被当成「设成了 0 = 不扫」，默认的 1 天永远走不到 —— 界面上表现为打开工坊就是
+ * 「0天（不扫）」。所以先判空串/undefined 再回默认，只有真的有值才 `Number()`。
  */
 function parseSkillWorkshopScanIntervalDays(value: string | undefined): number {
-  const parsed = Number.parseInt(value ?? '', 10);
+  if (value === undefined || value.trim() === '') {
+    return DEFAULT_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS;
+  }
+  const parsed = Number(value);
   if (!Number.isFinite(parsed)) return DEFAULT_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS;
   return Math.max(0, Math.min(MAX_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS, parsed));
+}
+
+/**
+ * 「上一次关闭自主进化的时刻」（ISO 字符串，未关闭过 = 空字符串）。
+ *
+ * 2026-10-31 需求方口径：进化工坊要能直接看到这个时刻，用来核对「关掉之后到底有没有
+ * 停下来」。只记录**开 → 关**这一跳（见 `setConfig`），重复写关态不刷新 —— 否则每次
+ * 点一下都会把时间改掉，看得就不是「上次关闭」了。
+ */
+function parseIsoTimestampConfig(value: string | undefined): string {
+  if (!value) return '';
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : '';
 }
 
 function normalizeMemoryText(value: string): string {
@@ -837,6 +862,14 @@ export interface CoworkConfig {
    * 下发层（openclawConfigSync）会显式发 0。
    */
   skillWorkshopScanIntervalDays: number;
+  /**
+   * 「上一次关闭自主进化的时刻」（ISO 字符串，从未关闭过 = 空字符串）。
+   *
+   * 2026-10-31 需求方口径：工坊调试面板要直接展示这个时刻。由 `setConfig` 在
+   * `skillWorkshopAutonomousEnabled` **由开变关**的那一刻写入（见那里的注释），
+   * 重复写关态不刷新。**仅供界面核对，不参与任何下发或判定。**
+   */
+  skillWorkshopLastDisabledAt: string;
 }
 
 export type CoworkConfigUpdate = Partial<Pick<
@@ -864,6 +897,8 @@ CoworkConfig,
   | 'dreamingTimezone'
   | 'skillWorkshopAutonomousEnabled'
   | 'skillWorkshopScanIntervalDays'
+  // 只由 setConfig 内部在「开 → 关」时写；外部传值会被忽略语义覆盖，见那里的注释。
+  | 'skillWorkshopLastDisabledAt'
 >>;
 
 export type PluginSource = 'npm' | 'clawhub' | 'git' | 'local' | 'openclaw';
@@ -3081,6 +3116,7 @@ this.writeSessionProjections([id], () => {
       'dreamingTimezone',
       'skillWorkshopAutonomousEnabled',
       'skillWorkshopScanIntervalDays',
+      'skillWorkshopLastDisabledAt',
     ] as const;
     const configRows = this.getAll<{ key: string; value: string }>(
       `SELECT key, value FROM cowork_config
@@ -3122,6 +3158,7 @@ this.writeSessionProjections([id], () => {
       dreamingTimezone: cfg.get('dreamingTimezone') || DEFAULT_DREAMING_TIMEZONE,
       skillWorkshopAutonomousEnabled: parseBooleanConfig(cfg.get('skillWorkshopAutonomousEnabled'), DEFAULT_SKILL_WORKSHOP_AUTONOMOUS_ENABLED),
       skillWorkshopScanIntervalDays: parseSkillWorkshopScanIntervalDays(cfg.get('skillWorkshopScanIntervalDays')),
+      skillWorkshopLastDisabledAt: parseIsoTimestampConfig(cfg.get('skillWorkshopLastDisabledAt')),
     };
   }
 
@@ -3192,10 +3229,33 @@ this.writeSessionProjections([id], () => {
       this.upsertConfig('dreamingTimezone', String(config.dreamingTimezone), now);
     }
     if (config.skillWorkshopAutonomousEnabled !== undefined) {
+      // 「上次关闭时间」只在**开 → 关**这一跳写入（2026-10-31 需求方口径）。
+      // 判据必须读库里的旧值：`CoworkConfigUpdate` 是部分更新，调用方只传
+      // `{ skillWorkshopAutonomousEnabled: false }` 时这里没有任何「上一个状态」可用。
+      // 重复写关态（旧值本来就是 0）不刷新时间，否则每点一下都会把「上次关闭」改掉。
+      if (!config.skillWorkshopAutonomousEnabled) {
+        // 读侧口径与 `getConfig` 保持一致：**不过滤 owner_account_key**（账号隔离已下线，
+        // 主键里那一列只是历史遗留）。取 updated_at 最新的一条，避免多 owner 残留行时
+        // 读到一个更旧的状态、把「已关」误判成「已开」而反复刷新关闭时间。
+        const previousEnabled = parseBooleanConfig(
+          this.getOne<{ value: string }>(
+            'SELECT value FROM cowork_config WHERE key = ? ORDER BY updated_at DESC LIMIT 1',
+            ['skillWorkshopAutonomousEnabled'],
+          )?.value,
+          DEFAULT_SKILL_WORKSHOP_AUTONOMOUS_ENABLED,
+        );
+        if (previousEnabled) {
+          this.upsertConfig('skillWorkshopLastDisabledAt', new Date(now).toISOString(), now);
+        }
+      }
       this.upsertConfig('skillWorkshopAutonomousEnabled', config.skillWorkshopAutonomousEnabled ? '1' : '0', now);
     }
     if (config.skillWorkshopScanIntervalDays !== undefined) {
       this.upsertConfig('skillWorkshopScanIntervalDays', String(config.skillWorkshopScanIntervalDays), now);
+    }
+    // 允许显式覆盖（调试/还原用）；正常路径由上面那一段写入。
+    if (config.skillWorkshopLastDisabledAt !== undefined) {
+      this.upsertConfig('skillWorkshopLastDisabledAt', String(config.skillWorkshopLastDisabledAt), now);
     }
   }
 

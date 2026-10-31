@@ -8,6 +8,9 @@ import { resolveSessionStorePathCore } from "../../config/sessions/paths.js";
 import { toErrorObject } from "../../infra/errors.js";
 import {
   listHistoryScanCandidates,
+  resolveHistoryScanStickyWindowStartAt,
+  resolveHistoryScanWindowStartMs,
+  resolveSkillHistoryScanWindowExhausted,
   selectSkillHistoryScanCandidates,
   type SkillHistoryScanCandidate,
 } from "./history-scan-candidates.js";
@@ -72,6 +75,15 @@ function toStoredState(params: {
   candidates: readonly SkillHistoryScanCandidate[];
   ideasFound: number;
   now: number;
+  /**
+   * 本次扫描的窗口起点；`undefined` = 未收窄（全量枚举）。
+   */
+  windowStartMs?: number;
+  /**
+   * 本窗口内的候选是否已全部考虑过。`false` ⇒ 把窗口起点原样带到下一批，
+   * 否则下一批会换一个新窗口，上一批没读完的候选掉到区间外永久漏扫。
+   */
+  windowExhausted: boolean;
 }): StoredSkillHistoryScanState {
   const previous = params.previous;
   const reviewedTimes = params.sessions.map((session) => session.updatedAtMs);
@@ -124,6 +136,13 @@ function toStoredState(params: {
       : {}),
     ...(oldestCursor ? { oldestCursor } : {}),
     ...(newestCursor ? { newestCursor } : {}),
+    // 本窗口还没走完 ⇒ 留住起点。每批只有 20 个会话的预算，窗口若跟着前进，
+    // 这一批没读到的候选就掉到区间外了（它们不在下一批的 [新起点, now] 里），
+    // 而且起点单调前移、补不回来。判定本身抽在 candidates 模块里以便单测。
+    ...resolveHistoryScanStickyWindowStartAt({
+      ...(params.windowStartMs === undefined ? {} : { windowStartMs: params.windowStartMs }),
+      windowExhausted: params.windowExhausted,
+    }),
   };
 }
 
@@ -177,7 +196,25 @@ async function runSkillHistoryScanCore(
     };
     store.register(stateKey, { ...previous, pending: resumedPending });
   }
-  const candidates = listHistoryScanCandidates(params);
+  // 2026-10-30 口径②：窗口 = 「上次扫描 → 本次扫描」，不是「距今 N 天」。
+  // 起点来源优先级：本窗口没扫完时留下的 `windowStartAt` > `lastScanAt` > 首次兜底。
+  //
+  // 读的是 `pending.next` 而不是顶层状态：恢复中断批次时，那一批的 `lastScanAt`
+  // 与 `windowStartAt` 只写在 checkpoint 里、还没落盘。若改成读顶层，窗口会跳回
+  // 「上一次已完成的扫描」，候选集随之缩水，`resumedCandidates` 与
+  // `pending.sessionCursors` 对不上，恢复路径被误判成「源已失效」而整批丢弃。
+  const windowSource = resumedPending?.next ?? previous;
+  const stickyWindowStartMs = windowSource.windowStartAt
+    ? Date.parse(windowSource.windowStartAt)
+    : Number.NaN;
+  const windowStartMs = resolveHistoryScanWindowStartMs({
+    config: params.config,
+    ...(windowSource.lastScanAt ? { lastScanAt: windowSource.lastScanAt } : {}),
+    ...(Number.isFinite(stickyWindowStartMs) ? { stickyWindowStartMs } : {}),
+  });
+  const candidates = listHistoryScanCandidates(params, {
+    ...(windowStartMs === undefined ? {} : { sinceMs: windowStartMs }),
+  });
   let eligible = selectSkillHistoryScanCandidates({
     candidates,
     direction,
@@ -268,6 +305,11 @@ async function runSkillHistoryScanCore(
     store.register(stateKey, recovered);
     return recovered;
   }
+  const windowExhausted = resolveSkillHistoryScanWindowExhausted({
+    blockedByActive: batch.blockedByActive,
+    consideredCount: batch.considered.length,
+    eligibleCount: eligible.length,
+  });
   const provisionalNext =
     resumedPending?.next ??
     toStoredState({
@@ -278,6 +320,8 @@ async function runSkillHistoryScanCore(
       candidates,
       ideasFound: 0,
       now: Date.now(),
+      ...(windowStartMs === undefined ? {} : { windowStartMs }),
+      windowExhausted,
     });
   if (batch.sessions.length === 0) {
     if (resumedPending) {

@@ -473,7 +473,11 @@ export const OpenClawSchemaShape = {
           autonomous: z
             .strictObject({
               mode: z.union([z.literal("off"), z.literal("propose"), z.literal("auto")]).optional(),
-              historyScanIntervalDays: z.number().int().min(0).max(30).optional(),
+              // Fractional days are accepted on purpose: the client exposes
+              // 3/5/10-minute test intervals (= 0.002083 days …) alongside the
+              // 1/3/7-day presets. Only 0 means "disabled", so the lower bound
+              // alone gates the switch; `.int()` would reject every sub-day value.
+              historyScanIntervalDays: z.number().min(0).max(30).optional(),
             })
             .optional(),
           approvalPolicy: z.union([z.literal("pending"), z.literal("auto")]).optional(),

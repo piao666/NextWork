@@ -10,7 +10,7 @@ import { createSubsystemLogger } from "../../logging/subsystem.js";
 import { readConfigMachineState } from "../../state/config-machine-state.js";
 import type { DB as OpenClawStateDatabase } from "../../state/openclaw-state-db.generated.js";
 import { ensureSkillUsageSessionsSchema } from "../../state/openclaw-state-db-schema-additive.js";
-import { tableExists } from "../../state/openclaw-state-db-schema-helpers.js";
+import { ensureColumn, tableExists, tableHasColumn } from "../../state/openclaw-state-db-schema-helpers.js";
 import {
   openOpenClawStateDatabase,
   runOpenClawStateWriteTransaction,
@@ -112,11 +112,13 @@ export type SkillUsageByKey = { skillDirectories: string[]; sessionCount: number
  * 老行没有会话维度（`session_count` 是 NULL），用累计读次数 `use_count` 兜底，
  * 免得改口径当场把已经在门槛上的技能全部打回原形。
  *
- * **2026-10-30：`sinceMs` 给了就改数「窗口内会话数」。** 需求方口径是「用户选了几天，
- * 这些天里被 ≥3 个会话调用过的技能」，而准入侧（`readSkillUsageSessionWindow`）已经
- * 按窗口筛了 —— 提示词侧若还报累计数，两边会当场打架：清单写着 `read in 12 sessions`
- * 的技能，实际只进来 2 个会话，审阅官据此提的提案全是无据的。明细表有数据时用它算
- * 窗口内会话数；明细还空（升级后第一行都没攒到）则退回累计口径，与准入侧的降级一致。
+ * **2026-10-30：`sinceMs` 给了就改数「窗口内会话数」。** 语义是「在给定时间窗口里
+ * 被几个会话调用过」。明细表有数据时用它算窗口内会话数；明细还空（升级后第一行都没攒到）
+ * 则退回累计口径。
+ *
+ * **2026-10-31 起本函数没有生产调用方**（提示词侧门槛已撤、准入侧按技能反查会话也已删），
+ * 只剩单测在用。保留原因与 `readSkillUsageSessionWindow` 相同：它把「同一技能横跨多行
+ * 的 `skill_file` 求和成会话数」这件事做对了，删掉就没有可参照的实现。
  *
  * **故意带上目录名**：历史转写里只出现 `read …/SKILLs/<目录>/SKILL.md`，
  * 而 frontmatter 里的 key 并不总等于目录名（`remotion-best-practices` 住在 `remotion/`），
@@ -155,9 +157,9 @@ export function readSkillUsageByKey(
   }
   let window: SkillUsageSessionWindow;
   try {
-    window = readSkillUsageSessionWindow({ minSessionCount: 1, sinceMs }, options);
+    window = readSkillUsageSessionWindow({ minCallsPerSession: 1, sinceMs }, options);
   } catch (error) {
-    // 读明细失败不该把整条进化链路锁死，退回累计口径（与 `readHistoryScanSkillUsage` 同思路）。
+    // 读明细失败不该把整条调用锁死，退回累计口径。
     log.warn(`skill usage session window unavailable, keeping cumulative counts: ${String(error)}`);
     return usageByKey;
   }
@@ -174,13 +176,13 @@ export function readSkillUsageByKey(
 
 /** 历史扫描的「技能 → 会话」反查结果。 */
 export type SkillUsageSessionWindow = {
-  /** 窗口内调用过达标技能的会话标识；既可能是会话实例 id，也可能是 sessionKey。 */
+  /** 窗口内**单会话调用次数达标**的那些会话；既可能是会话实例 id，也可能是 sessionKey。 */
   sessionIds: ReadonlySet<string>;
-  /** 窗口内达标的技能 key（已按 `readSkillUsageByKey` 同口径规范化）。 */
+  /** 窗口内至少有一个会话把调用次数攒到门槛的技能 key（已按 `readSkillUsageByKey` 同口径规范化）。 */
   eligibleSkillKeys: ReadonlySet<string>;
   /**
-   * 窗口内**每个**技能各自的会话数，不设门槛（未达标的也在里面）。
-   * 提示词侧要按同一窗口报数，否则会和准入侧对不上。
+   * 窗口内**每个**技能各自被多少个不同会话调用过（不设门槛，未达标的也在里面）。
+   * 与 `minCallsPerSession` 无关：这是「会话数」不是「单会话调用次数」。
    */
   sessionCountsByKey: ReadonlyMap<string, number>;
   /**
@@ -192,22 +194,34 @@ export type SkillUsageSessionWindow = {
 };
 
 /**
- * 2026-10-30 需求方口径：历史扫描只分析「选定的天数窗口内、被 ≥`minSessionCount` 个
- * 会话调用过的技能」所对应的那些会话本身，而不是全量会话 —— 这是把扫描从
- * 「读几百条转写」压到「读几条」的关键。
+ * 2026-10-30/31 需求方口径的演变，看这段能省掉一次误解：
+ *
+ * - 10-30 第一版：历史扫描只分析「窗口内被 **≥3 个会话**调用过的技能」所对应的那些会话。
+ * - 10-31 上午：原话「不用跨对话，是**一个对话**，调用累计到 10 次的时候就触发扫描」，
+ *   门槛改成「同一个技能在同一个会话里被调用了几次」。
+ * - **10-31 定案（现行）：两层技能门槛全部撤销**。原话「只把按技能反查会话这一步
+ *   （`resolveScopedSessionIds`）删掉」—— 准入侧不再按技能调用次数挑会话，
+ *   候选范围只由会话准入规则决定。本函数因此**没有生产调用方**（只剩
+ *   `readSkillUsageByKey` 的 `sinceMs` 分支与单测在用），刻意保留：
+ *   它是按 `skill_key` 聚合会话窗口的唯一实现，删掉后两张表就彻底没人读，
+ *   「这张表为什么存在」会失传。
  *
  * 三个必须留在注释里的坑：
  *
  * 1. **技能是 `skill_key` 不是 `skill_file`**。同一个技能会横跨多行（开发态/生产态/
- *    workspace/vendor 副本），而会话数门槛说的是技能。所以先在 SQL 里按 file 取行，
- *    再在 JS 里按规范化 key 聚合去重 —— 归一化只在 JS 有，SQL 做不到。
+ *    workspace/vendor 副本），次数门槛说的是技能。所以先在 SQL 里按 file 取行，
+ *    再在 JS 里按规范化 key 聚合 —— 归一化只在 JS 有，SQL 做不到。
+ *    同一 (skill_key, session) 命中多行时**次数相加**。
  * 2. **会话标识可能是 sessionKey**。`recordSkillUsage` 拿不到 `sessionId` 时会退而存
  *    `sessionKey`，所以反查命中要同时比对候选的 `instanceId` 和 `sessionKey`。
  * 3. **缺表不是错误**。明细表是 lazy additive，老库上可能还不存在；缺表等价于
  *    `hasDetail: false`，由调用方降级，别在这里抛。
+ *
+ * `use_count` 是 10-31 才加的列，老行补列后是 NULL。这里用 `?? 1` 兜底（有行即至少
+ * 调过 1 次）——**不往上凑**：单会话次数没法从累计读数里反推，凑出来的数会让门槛失真。
  */
 export function readSkillUsageSessionWindow(
-  params: { minSessionCount: number; sinceMs?: number },
+  params: { minCallsPerSession: number; sinceMs?: number },
   options: OpenClawStateDatabaseOptions = {},
 ): SkillUsageSessionWindow {
   const { database, kysely } = curatorDb(options);
@@ -226,16 +240,54 @@ export function readSkillUsageSessionWindow(
       database.db,
       kysely.selectFrom("skill_usage_sessions").select("session_id").limit(1),
     ).rows.length > 0;
-  let query = kysely
-    .selectFrom("skill_usage_sessions as usage_session")
-    .innerJoin("skill_usage as usage", "usage.skill_file", "usage_session.skill_file")
-    .select(["usage_session.session_id", "usage.skill_key", "usage_session.last_used_at_ms"]);
-  if (params.sinceMs !== undefined) {
-    query = query.where("usage_session.last_used_at_ms", ">=", params.sinceMs);
+  // `use_count` 是 10-31 才加的列，老库上可能还没补上（见 `ensureSkillUsageSessionsSchema`
+  // 里的补列）。缺列时**绝不能**把它写进 select —— 整条 SQL 会抛 `no such column`，
+  // 候选枚举被降级成全量扫描，10 次门槛当场失效。缺列就按 NULL 处理（下游 `?? 1` 兜底）。
+  //
+  // 光降级不够：扫描是**只读**路径，如果它先于下一次 `skill.used` 写入跑（很常见 ——
+  // 刚升级完就进工坊），写侧那轮补列还没发生，这一枪就只能拿到全 NULL 的次数。
+  // 所以这里也补一次。只读库会抛错，吞掉即可，下面的 `hasUseCountColumn` 已兜住降级。
+  let hasUseCountColumn = tableHasColumn(database.db, "skill_usage_sessions", "use_count");
+  if (!hasUseCountColumn) {
+    try {
+      hasUseCountColumn = ensureColumn(database.db, "skill_usage_sessions", "use_count INTEGER");
+    } catch {
+      hasUseCountColumn = false;
+    }
   }
-  const rows = executeSqliteQuerySync(database.db, query).rows;
-  const sessionsByKey = new Map<string, Set<string>>();
-  const skillKeysBySession = new Map<string, Set<string>>();
+  const baseQuery = () => {
+    const query = kysely
+      .selectFrom("skill_usage_sessions as usage_session")
+      .innerJoin("skill_usage as usage", "usage.skill_file", "usage_session.skill_file");
+    return params.sinceMs !== undefined
+      ? query.where("usage_session.last_used_at_ms", ">=", params.sinceMs)
+      : query;
+  };
+  const rows: Array<{
+    session_id: string;
+    skill_key: string;
+    last_used_at_ms: number;
+    use_count: number | null;
+  }> = hasUseCountColumn
+    ? executeSqliteQuerySync(
+        database.db,
+        baseQuery().select([
+          "usage_session.session_id",
+          "usage_session.use_count",
+          "usage.skill_key",
+          "usage_session.last_used_at_ms",
+        ]),
+      ).rows
+    : executeSqliteQuerySync(
+        database.db,
+        baseQuery().select([
+          "usage_session.session_id",
+          "usage.skill_key",
+          "usage_session.last_used_at_ms",
+        ]),
+      ).rows.map((row) => ({ ...row, use_count: null }));
+  // skillKey → sessionId → 调用次数（跨 skill_file 相加）。
+  const callsByKey = new Map<string, Map<string, number>>();
   for (const row of rows) {
     // 纯中文等无法规范化的 key 会得到空串，退回原值，别把它们并成一条。
     const skillKey = normalizeSkillIndexName(row.skill_key) || row.skill_key.trim();
@@ -243,27 +295,23 @@ export function readSkillUsageSessionWindow(
     if (!skillKey || !sessionId) {
       continue;
     }
-    const sessions = sessionsByKey.get(skillKey) ?? new Set<string>();
-    sessions.add(sessionId);
-    sessionsByKey.set(skillKey, sessions);
-    const skillKeys = skillKeysBySession.get(sessionId) ?? new Set<string>();
-    skillKeys.add(skillKey);
-    skillKeysBySession.set(sessionId, skillKeys);
+    const bySession = callsByKey.get(skillKey) ?? new Map<string, number>();
+    bySession.set(sessionId, (bySession.get(sessionId) ?? 0) + (row.use_count ?? 1));
+    callsByKey.set(skillKey, bySession);
   }
-  const eligibleSkillKeys = new Set(
-    [...sessionsByKey]
-      .filter(([, sessions]) => sessions.size >= params.minSessionCount)
-      .map(([skillKey]) => skillKey),
-  );
+  const eligibleSkillKeys = new Set<string>();
   const sessionIds = new Set<string>();
-  for (const [sessionId, skillKeys] of skillKeysBySession) {
-    if ([...skillKeys].some((skillKey) => eligibleSkillKeys.has(skillKey))) {
-      sessionIds.add(sessionId);
+  const sessionCountsByKey = new Map<string, number>();
+  for (const [skillKey, bySession] of callsByKey) {
+    // 会话数照旧报出来（与门槛无关），`readSkillUsageByKey` 的窗口口径要用。
+    sessionCountsByKey.set(skillKey, bySession.size);
+    for (const [sessionId, calls] of bySession) {
+      if (calls >= params.minCallsPerSession) {
+        eligibleSkillKeys.add(skillKey);
+        sessionIds.add(sessionId);
+      }
     }
   }
-  const sessionCountsByKey = new Map(
-    [...sessionsByKey].map(([skillKey, sessions]) => [skillKey, sessions.size] as const),
-  );
   return { sessionIds, eligibleSkillKeys, sessionCountsByKey, hasDetail };
 }
 
@@ -423,10 +471,14 @@ function recordSkillUsage(
           })),
         ),
     );
-    // 明细：每次 skill.used 记一行 (skill_file, session_id)。
+    // 明细：每次 skill.used 记一行 (skill_file, session_id)，同一会话重复读累加 use_count。
     // 历史扫描要按「时间窗内调用过的技能 → 会话」反查候选，而 skill_usage 的
-    // session_count 只是个累计数字，反查不出是哪些会话。同一会话重复读只推
-    // last_used_at_ms —— 第一行不会被覆盖，时间窗按「最后一次调用」判新鲜度。
+    // session_count 只是个累计数字，反查不出是哪些会话。
+    //
+    // use_count（2026-10-31）：需求方新口径是「一个对话里把同一个技能调用累计到 10 次
+    // 才触发扫描」，所以这一行必须自己记次数 —— 只推 last_used_at_ms 数不出次数。
+    // 老行补列后是 NULL（见 LAZY_ADDITIVE_STATE_COLUMN_DEFINITIONS），NULL + 1 在 SQLite
+    // 里还是 NULL，所以 upsert 分支用 CASE 把 NULL 兜成 1 再加。
     if (sessionId) {
       executeSqliteQuerySync(
         db,
@@ -438,6 +490,7 @@ function recordSkillUsage(
             first_used_at_ms: event.ts,
             last_used_at_ms: event.ts,
             agent_id: event.agentId ?? null,
+            use_count: 1,
           })
           .onConflict((conflict) =>
             conflict.columns(["skill_file", "session_id"]).doUpdateSet((eb) => ({
@@ -449,6 +502,12 @@ function recordSkillUsage(
                 eb.ref("last_used_at_ms"),
                 eb.val(event.ts),
               ]),
+              use_count: eb
+                .case()
+                .when("use_count", "is", null)
+                .then(1)
+                .else(eb("use_count", "+", 1))
+                .end(),
               agent_id: eb
                 .case()
                 .when("last_used_at_ms", "<=", event.ts)

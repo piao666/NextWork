@@ -48,21 +48,26 @@ CREATE TABLE IF NOT EXISTS skill_usage (
 CREATE INDEX IF NOT EXISTS idx_skill_usage_key
   ON skill_usage(skill_key, skill_file);
 
--- 2026-10-30 需求方口径：历史扫描只分析「这些天里被调用 ≥3 个会话的技能」对应的
--- 那些会话本身，而不是全量会话。
+-- 2026-10-30 需求方口径：历史扫描只分析「这些天里被调用过的技能」对应的那些会话本身，
+-- 而不是全量会话。
 --
 -- `skill_usage` 是按 skill_file 聚合的一行，会话明细在 10-27 那次改造后被折叠掉了
 -- （只剩一个 `last_session_id`），反查不出「哪些会话读过它」。这张表就是补回明细：
--- 每次 `skill.used` 落一行 (skill_file, session_id)，同一会话重复读只更新 last_used_at_ms。
+-- 每次 `skill.used` 落一行 (skill_file, session_id)。
 --
--- 为什么不是 `use_count` 那样的累计数：时间窗要按会话的最后一次调用时刻筛，
--- 聚合行只有整条 skill_file 的 last_used_at_ms，筛不出「3 天前用过、昨天没用」的情况。
+-- `use_count`（2026-10-31 加）：**同一会话内**对该技能的调用次数。需求方新口径是
+-- 「一个对话里把同一个技能调用累计到 10 次才触发扫描」，光有时间戳数不出来 ——
+-- 时间窗只能按会话的最后一次调用时刻筛，数不了次数。
+-- 因此它**刻意可空、无默认值**，与 `skill_usage.session_count` 同一套 additive 策略：
+-- 老库靠 `CLAW_LAZY_ADDITIVE_STATE_COLUMN_DEFINITIONS` 现补列，补出来是 NULL；
+-- 读侧用 `COALESCE(use_count, 1)` 兜底（行存在即说明至少调用过一次）。
 CREATE TABLE IF NOT EXISTS skill_usage_sessions (
   skill_file TEXT NOT NULL,
   session_id TEXT NOT NULL,
   first_used_at_ms INTEGER NOT NULL,
   last_used_at_ms INTEGER NOT NULL,
   agent_id TEXT,
+  use_count INTEGER,
   PRIMARY KEY (skill_file, session_id)
 ) STRICT;
 

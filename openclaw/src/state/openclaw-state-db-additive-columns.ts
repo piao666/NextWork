@@ -50,6 +50,9 @@ export const CLAW_LAZY_ADDITIVE_STATE_COLUMN_DEFINITIONS = [
   // 补出来是 NULL ⇒ 读侧 COALESCE 到 use_count 兜底，现有达标技能不掉档。
   { columnName: "session_count", dataType: "INTEGER", tableName: "skill_usage" },
   { columnName: "last_session_id", dataType: "TEXT", tableName: "skill_usage" },
+  // 2026-10-31：门槛再改一次，「同一会话内调用 ≥10 次」需要按 (技能, 会话) 计次。
+  // 同上：补出来是 NULL ⇒ 读侧 COALESCE(use_count, 1) 兜底（有行即至少调过 1 次）。
+  { columnName: "use_count", dataType: "INTEGER", tableName: "skill_usage_sessions" },
 ] as const satisfies readonly LazyAdditiveStateColumnDefinition[];
 
 function isFirstUseAdditiveStateColumn({

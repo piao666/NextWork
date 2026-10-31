@@ -497,7 +497,7 @@ export const RUNTIME_FIELD_HELP: Record<string, string> = {
   "skills.workshop.autonomous.mode":
     'Controls background learning: "off" keeps only the suggestion nudge, "propose" creates pending proposals, and "auto" applies captured proposals and runs daily scanner-gated cleanup that can rewrite or drop eligible writable skills. Default: "auto".',
   "skills.workshop.autonomous.historyScanIntervalDays":
-    "Sets how many days pass between automatic skill-history scans that mine past conversations for new skill ideas. Use 0 to disable the scheduled scan, or 1-30 for an interval. Scans only ever produce pending proposals, and changing this value takes effect without an engine restart. Default: 0.",
+    "Sets how many days pass between automatic skill-history scans that mine past conversations for new skill ideas. Use 0 to disable the scheduled scan, or 0-30 for an interval; fractional values below 1 day (for example 0.0021 for a 3-minute diagnostic interval) are accepted. Scans only ever produce pending proposals, and changing this value takes effect without an engine restart. Default: 0.",
   "skills.workshop.allowSymlinkTargetWrites":
     "Allows Skill Workshop apply to write through symlinked workspace skill paths whose real target is already trusted by skills.load.allowSymlinkTargets. Keep disabled unless operators intentionally want generated proposal applies to mutate those shared skill roots.",
   approvals:

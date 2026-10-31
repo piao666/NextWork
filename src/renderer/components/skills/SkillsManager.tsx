@@ -55,6 +55,12 @@ const describeSkillActionError = (raw: string | undefined | null, fallback: stri
   if (raw && isFileAccessErrorMessage(raw)) {
     return i18nService.t('skillFilesLocked');
   }
+  // 主进程 deleteSkill 抛的是英文常量。按钮现在已经按 isBuiltIn 隐藏了，
+  // 但内置判定有多个来源（repository / plugin / OpenClaw runtime），未来任一路
+  // 判漏都还会走到这里 —— 中文界面不许出现英文原文（2026-10-31 现场那个弹窗）。
+  if (raw && /Built-in skills cannot be deleted/i.test(raw)) {
+    return i18nService.t('skillBuiltInCannotDelete');
+  }
   return raw || fallback;
 };
 

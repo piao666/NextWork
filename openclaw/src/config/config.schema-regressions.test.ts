@@ -12,8 +12,10 @@ describe("config schema regressions", () => {
     }
   });
 
-  it.each([0, 1, 3, 7, 30])(
-    "accepts the skill history scan interval %i",
+  // Fractional values are accepted since 2026-10-31: the client exposes 3/5/10-minute
+  // diagnostic intervals, stored as sub-day fractions of a day (3 min = 0.0020833…).
+  it.each([0, 1, 3, 7, 30, 1.5, 0.0020833333333333333])(
+    "accepts the skill history scan interval %p",
     (historyScanIntervalDays) => {
       const result = validateConfigObject({
         skills: { workshop: { autonomous: { historyScanIntervalDays } } },
@@ -28,7 +30,7 @@ describe("config schema regressions", () => {
     },
   );
 
-  it.each([-1, 1.5, 31, "3", null])(
+  it.each([-1, -0.5, 31, "3", null])(
     "rejects the invalid skill history scan interval %s",
     (historyScanIntervalDays) => {
       const result = validateConfigObject({

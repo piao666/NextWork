@@ -30,11 +30,14 @@ export function resolveSkillHistoryScanMonitorSpecs(
   options: { schedulerSeed?: string } = {},
 ): Array<{ agentId: string; input: CronJobCreate }> {
   const intervalDays = resolveSkillWorkshopConfig(cfg).autonomous.historyScanIntervalDays;
-  // 0 means disabled. Emit no jobs at all rather than a disabled job with a
-  // zero interval: "every" schedules reject everyMs < 1, and dropping the spec
-  // lets the reconciler remove any previously converged row (interval turned off
-  // or config key removed) instead of leaving a stale one behind.
-  if (intervalDays < 1) {
+  // Only exactly 0 means disabled. Sub-day intervals are legitimate: the client
+  // exposes 3/5/10-minute test intervals (~0.002-0.007 days), so a `< 1` test here
+  // would drop every one of them and then converge the job away.
+  // Emit no jobs at all rather than a disabled job with a zero interval: "every"
+  // schedules reject everyMs < 1, and dropping the spec lets the reconciler remove
+  // any previously converged row (interval turned off or config key removed)
+  // instead of leaving a stale one behind.
+  if (intervalDays <= 0) {
     return [];
   }
 
@@ -47,7 +50,12 @@ export function resolveSkillHistoryScanMonitorSpecs(
   }
 
   const schedulerSeed = resolveHeartbeatSchedulerSeed(options.schedulerSeed);
-  const everyMs = intervalDays * MS_PER_DAY;
+  // Math.round, not truncation: 3/5/10-minute intervals are stored as fractional
+  // days and land on non-integral ms (3 min = 0.0020833… × 86_400_000 = 179_999.99…).
+  // Floored, that becomes 179_999 ms and the job drifts a millisecond early every
+  // cycle; the schedule validators also require a safe integer. Round keeps minute
+  // presets exact and is a no-op for whole-day intervals.
+  const everyMs = Math.max(1, Math.round(intervalDays * MS_PER_DAY));
   return [...workspaceAgents.values()].flatMap((agentIds) => {
     const agentId = agentIds[0];
     if (!agentId) {

@@ -30,9 +30,12 @@ export async function runSkillHistoryScanForAgent(params: {
   | { status: "error"; summary: string; error: string }
 > {
   params.abortSignal?.throwIfAborted();
-  // The interval is the only switch. A disabled interval should not have
-  // converged a job at all, so treat it as a no-op instead of running a scan.
-  if (resolveSkillWorkshopConfig(params.config).autonomous.historyScanIntervalDays < 1) {
+  // The interval is the only switch: exactly 0 disables the scan. Sub-day values
+  // are legitimate (the client's 3/5/10-minute test intervals), so this must not
+  // use a `< 1` test — that would treat every minute preset as "disabled".
+  // A disabled interval should not have converged a job at all, so treat it as a
+  // no-op instead of running a scan.
+  if (resolveSkillWorkshopConfig(params.config).autonomous.historyScanIntervalDays <= 0) {
     return { status: "skipped", summary: "skill history scan disabled" };
   }
   const workspaceDir = canonicalizePath(

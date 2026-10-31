@@ -119,6 +119,13 @@ export function ensureSkillUsageSessionsSchema(database: DatabaseSync): void {
       endMarkerStart + SKILL_USAGE_SESSIONS_SCHEMA_END.length,
     ),
   ); // sqlite-allow-raw -- Canonical additive DDL only; usage rows use Kysely.
+  // `CREATE TABLE IF NOT EXISTS` 不给**已存在**的表补列。老库上这张表可能是 2026-10-30
+  // 的老 DDL 建的（没有 `use_count`），而 startup 那轮 `ensureAdditiveStateColumns`
+  // 当时表还不存在、`ensureColumn` 见到缺表直接 return false 跳过了 —— 两边都补不上。
+  // 结果是写侧 INSERT 永远报 `no column named use_count`（次数一次都记不进去），
+  // 读侧反查同样抛错、退化成全量扫描。
+  // 这里是全流程里「表一定已经存在」的那个时刻，必须顺手把列补齐。
+  ensureColumn(database, "skill_usage_sessions", "use_count INTEGER");
 }
 
 export function ensureAgentDeletionJournalSchema(database: DatabaseSync): void {

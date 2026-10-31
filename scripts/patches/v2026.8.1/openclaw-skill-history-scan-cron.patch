@@ -74,15 +74,17 @@ index 8b2f7d772..812e434e9 100644
  
  /** Partial cron payload for job updates. */
 diff --git a/src/config/config.schema-regressions.test.ts b/src/config/config.schema-regressions.test.ts
-index e9bf978fb..10f73f5e8 100644
+index e9bf978..32a3aea 100644
 --- a/src/config/config.schema-regressions.test.ts
 +++ b/src/config/config.schema-regressions.test.ts
-@@ -12,6 +12,38 @@ describe("config schema regressions", () => {
+@@ -12,6 +12,40 @@ describe("config schema regressions", () => {
      }
    });
  
-+  it.each([0, 1, 3, 7, 30])(
-+    "accepts the skill history scan interval %i",
++  // Fractional values are accepted since 2026-10-31: the client exposes 3/5/10-minute
++  // diagnostic intervals, stored as sub-day fractions of a day (3 min = 0.0020833…).
++  it.each([0, 1, 3, 7, 30, 1.5, 0.0020833333333333333])(
++    "accepts the skill history scan interval %p",
 +    (historyScanIntervalDays) => {
 +      const result = validateConfigObject({
 +        skills: { workshop: { autonomous: { historyScanIntervalDays } } },
@@ -97,7 +99,7 @@ index e9bf978fb..10f73f5e8 100644
 +    },
 +  );
 +
-+  it.each([-1, 1.5, 31, "3", null])(
++  it.each([-1, -0.5, 31, "3", null])(
 +    "rejects the invalid skill history scan interval %s",
 +    (historyScanIntervalDays) => {
 +      const result = validateConfigObject({
@@ -117,7 +119,7 @@ index e9bf978fb..10f73f5e8 100644
      "accepts the documented global exec approval running notice delay %i",
      (approvalRunningNoticeMs) => {
 diff --git a/src/config/schema.help.runtime.ts b/src/config/schema.help.runtime.ts
-index 04d880829..e9c52cbf4 100644
+index 04d8808..e2d1b9d 100644
 --- a/src/config/schema.help.runtime.ts
 +++ b/src/config/schema.help.runtime.ts
 @@ -496,6 +496,8 @@ export const RUNTIME_FIELD_HELP: Record<string, string> = {
@@ -125,7 +127,7 @@ index 04d880829..e9c52cbf4 100644
    "skills.workshop.autonomous.mode":
      'Controls background learning: "off" keeps only the suggestion nudge, "propose" creates pending proposals, and "auto" applies captured proposals and runs daily scanner-gated cleanup that can rewrite or drop eligible writable skills. Default: "auto".',
 +  "skills.workshop.autonomous.historyScanIntervalDays":
-+    "Sets how many days pass between automatic skill-history scans that mine past conversations for new skill ideas. Use 0 to disable the scheduled scan, or 1-30 for an interval. Scans only ever produce pending proposals, and changing this value takes effect without an engine restart. Default: 0.",
++    "Sets how many days pass between automatic skill-history scans that mine past conversations for new skill ideas. Use 0 to disable the scheduled scan, or 0-30 for an interval; fractional values below 1 day (for example 0.0021 for a 3-minute diagnostic interval) are accepted. Scans only ever produce pending proposals, and changing this value takes effect without an engine restart. Default: 0.",
    "skills.workshop.allowSymlinkTargetWrites":
      "Allows Skill Workshop apply to write through symlinked workspace skill paths whose real target is already trusted by skills.load.allowSymlinkTargets. Keep disabled unless operators intentionally want generated proposal applies to mutate those shared skill roots.",
    approvals:
@@ -142,15 +144,22 @@ index 85f4dc1a7..eb87049c6 100644
    "agents.defaults.skills": "Skills",
    "agents.defaults.subagents.delegationMode": "Sub-agent Delegation Mode",
 diff --git a/src/config/types.skills.ts b/src/config/types.skills.ts
-index 6c23b2d33..90c7d15b8 100644
+index 6c23b2d..8091a88 100644
 --- a/src/config/types.skills.ts
 +++ b/src/config/types.skills.ts
-@@ -62,6 +62,11 @@ export type SkillsWorkshopConfig = {
+@@ -62,6 +62,18 @@ export type SkillsWorkshopConfig = {
    autonomous?: {
      /** Capture policy for durable conversation signals and substantial completed work. */
      mode?: SkillsWorkshopAutonomousMode;
 +    /**
-+     * Days between automatic skill-history scans (0 disables; 1-30 accepted).
++     * Days between automatic skill-history scans (0 disables; 0-30 accepted,
++     * fractional values allowed).
++     *
++     * Fractional values exist for the client's 3/5/10-minute test intervals
++     * (e.g. 3 minutes = 0.002083 days). They are not a user-facing notion of
++     * "cycle" — the UI labels them in minutes and the cron job is re-derived
++     * from this value on every converge.
++     *
 +     * Drives the system-owned `skillHistoryScan` cron job; independent of `mode`.
 +     */
 +    historyScanIntervalDays?: number;
@@ -158,14 +167,18 @@ index 6c23b2d33..90c7d15b8 100644
    /** Allow Skill Workshop apply to write through trusted skill symlink targets. */
    allowSymlinkTargetWrites?: boolean;
 diff --git a/src/config/zod-schema.root-shape.ts b/src/config/zod-schema.root-shape.ts
-index 4133f18a2..24c2d45b9 100644
+index 4133f18..1ad5043 100644
 --- a/src/config/zod-schema.root-shape.ts
 +++ b/src/config/zod-schema.root-shape.ts
-@@ -473,6 +473,7 @@ export const OpenClawSchemaShape = {
+@@ -473,6 +473,11 @@ export const OpenClawSchemaShape = {
            autonomous: z
              .strictObject({
                mode: z.union([z.literal("off"), z.literal("propose"), z.literal("auto")]).optional(),
-+              historyScanIntervalDays: z.number().int().min(0).max(30).optional(),
++              // Fractional days are accepted on purpose: the client exposes
++              // 3/5/10-minute test intervals (= 0.002083 days …) alongside the
++              // 1/3/7-day presets. Only 0 means "disabled", so the lower bound
++              // alone gates the switch; `.int()` would reject every sub-day value.
++              historyScanIntervalDays: z.number().min(0).max(30).optional(),
              })
              .optional(),
            approvalPolicy: z.union([z.literal("pending"), z.literal("auto")]).optional(),
@@ -407,10 +420,10 @@ index e01c03dd7..ee99791dc 100644
      const now = Date.parse("2026-03-23T12:00:00.000Z");
 diff --git a/src/cron/skill-history-scan-monitor.test.ts b/src/cron/skill-history-scan-monitor.test.ts
 new file mode 100644
-index 000000000..b3b22eba3
+index 0000000..f975de3
 --- /dev/null
 +++ b/src/cron/skill-history-scan-monitor.test.ts
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,101 @@
 +import { describe, expect, it } from "vitest";
 +import type { OpenClawConfig } from "../config/types.openclaw.js";
 +import { resolveSkillHistoryScanMonitorSpecs } from "./skill-history-scan-monitor.js";
@@ -471,6 +484,22 @@ index 000000000..b3b22eba3
 +    expect(spec?.input.schedule).toMatchObject({ everyMs: days * 24 * 60 * 60_000 });
 +  });
 +
++  // 2026-10-31：客户端的 3/5/10 分钟调试档位以小数天下发。这里必须真的排出
++  // 分钟级 job —— 以前 `intervalDays < 1` 的判定会把它们整批丢成「关闭」。
++  it.each([
++    [3, 3 * 60_000],
++    [5, 5 * 60_000],
++    [10, 10 * 60_000],
++  ])("converts a %i-minute interval into everyMs", (minutes, expectedEveryMs) => {
++    const days = minutes / (24 * 60);
++    const [spec] = resolveSkillHistoryScanMonitorSpecs(configFor(days), {
++      schedulerSeed: "test-seed",
++    });
++    expect(spec?.input.schedule).toMatchObject({ everyMs: expectedEveryMs });
++    // 必须是安全整数，`every` 调度的持久化校验会拒掉小数。
++    expect(Number.isSafeInteger((spec?.input.schedule as { everyMs: number }).everyMs)).toBe(true);
++  });
++
 +  it("converges no jobs while the interval is disabled or unset", () => {
 +    expect(resolveSkillHistoryScanMonitorSpecs(configFor(0), { schedulerSeed: "test-seed" })).toEqual(
 +      [],
@@ -499,10 +528,10 @@ index 000000000..b3b22eba3
 \ No newline at end of file
 diff --git a/src/cron/skill-history-scan-monitor.ts b/src/cron/skill-history-scan-monitor.ts
 new file mode 100644
-index 000000000..43b66e391
+index 0000000..c623129
 --- /dev/null
 +++ b/src/cron/skill-history-scan-monitor.ts
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,90 @@
 +/**
 + * Canonical projection from the skill workshop history-scan interval to
 + * system-owned cron jobs. Unlike the weekly collection review, this interval is
@@ -535,11 +564,14 @@ index 000000000..43b66e391
 +  options: { schedulerSeed?: string } = {},
 +): Array<{ agentId: string; input: CronJobCreate }> {
 +  const intervalDays = resolveSkillWorkshopConfig(cfg).autonomous.historyScanIntervalDays;
-+  // 0 means disabled. Emit no jobs at all rather than a disabled job with a
-+  // zero interval: "every" schedules reject everyMs < 1, and dropping the spec
-+  // lets the reconciler remove any previously converged row (interval turned off
-+  // or config key removed) instead of leaving a stale one behind.
-+  if (intervalDays < 1) {
++  // Only exactly 0 means disabled. Sub-day intervals are legitimate: the client
++  // exposes 3/5/10-minute test intervals (~0.002-0.007 days), so a `< 1` test here
++  // would drop every one of them and then converge the job away.
++  // Emit no jobs at all rather than a disabled job with a zero interval: "every"
++  // schedules reject everyMs < 1, and dropping the spec lets the reconciler remove
++  // any previously converged row (interval turned off or config key removed)
++  // instead of leaving a stale one behind.
++  if (intervalDays <= 0) {
 +    return [];
 +  }
 +
@@ -552,7 +584,12 @@ index 000000000..43b66e391
 +  }
 +
 +  const schedulerSeed = resolveHeartbeatSchedulerSeed(options.schedulerSeed);
-+  const everyMs = intervalDays * MS_PER_DAY;
++  // Math.round, not truncation: 3/5/10-minute intervals are stored as fractional
++  // days and land on non-integral ms (3 min = 0.0020833… × 86_400_000 = 179_999.99…).
++  // Floored, that becomes 179_999 ms and the job drifts a millisecond early every
++  // cycle; the schedule validators also require a safe integer. Round keeps minute
++  // presets exact and is a no-op for whole-day intervals.
++  const everyMs = Math.max(1, Math.round(intervalDays * MS_PER_DAY));
 +  return [...workspaceAgents.values()].flatMap((agentIds) => {
 +    const agentId = agentIds[0];
 +    if (!agentId) {
@@ -916,10 +953,10 @@ index 5ad6e2289..4b1bc0c22 100644
      heartbeatReconcileTail = heartbeatReconcileTail.then(pass, pass).catch((error: unknown) => {
        if (error instanceof GatewayHeartbeatReconciliationSupersededError) {
 diff --git a/src/skills/workshop/config.test.ts b/src/skills/workshop/config.test.ts
-index 44f010d57..b2b8ab336 100644
+index 44f010d..6833d25 100644
 --- a/src/skills/workshop/config.test.ts
 +++ b/src/skills/workshop/config.test.ts
-@@ -20,4 +20,28 @@ describe("resolveSkillWorkshopConfig", () => {
+@@ -20,4 +20,36 @@ describe("resolveSkillWorkshopConfig", () => {
        } as never).autonomous.mode,
      ).toBe("auto");
    });
@@ -935,8 +972,16 @@ index 44f010d57..b2b8ab336 100644
 +  it("clamps out-of-range history scan intervals", () => {
 +    expect(readInterval(-5)).toBe(0);
 +    expect(readInterval(31)).toBe(30);
-+    expect(readInterval(2.7)).toBe(2);
 +  });
++
++  // 2026-10-31：分钟级调试档位依赖小数天不被截断（3 分钟 = 0.0020833… 天）。
++  // 以前这里断言 `readInterval(2.7) === 2`（Math.trunc），那会把分钟档压成 0 = 关闭。
++  it.each([2.7, 0.0020833333333333333, 0.003472222222222222, 1.5])(
++    "keeps the fractional history scan interval %p days",
++    (days) => {
++      expect(readInterval(days)).toBe(days);
++    },
++  );
 +
 +  it("falls back to disabled when the history scan interval is not a number", () => {
 +    expect(readInterval("3" as never)).toBe(0);
@@ -949,7 +994,7 @@ index 44f010d57..b2b8ab336 100644
 +  } as never).autonomous.historyScanIntervalDays;
 +}
 diff --git a/src/skills/workshop/config.ts b/src/skills/workshop/config.ts
-index 8ec1181ce..9f299574e 100644
+index 8ec1181..8683f9b 100644
 --- a/src/skills/workshop/config.ts
 +++ b/src/skills/workshop/config.ts
 @@ -7,6 +7,7 @@ import type { SkillsWorkshopAutonomousMode } from "../../config/types.skills.js"
@@ -968,11 +1013,33 @@ index 8ec1181ce..9f299574e 100644
    },
    allowSymlinkTargetWrites: false,
    approvalPolicy: "auto",
-@@ -51,6 +53,12 @@ export function resolveSkillWorkshopConfig(config?: OpenClawConfig): SkillWorksh
+@@ -34,6 +36,21 @@ function readInteger(value: unknown, fallback: number, min: number, max: number)
+     : fallback;
+ }
+ 
++/**
++ * Reads the history-scan interval in **days**, keeping fractions.
++ *
++ * Unlike `readInteger`, this must not truncate: the client exposes 3/5/10-minute
++ * test intervals, which are ~0.002083/0.003472/0.006944 days. Truncating them
++ * would silently turn the interval into 0 ("disabled") and the cron job would
++ * never be scheduled. Only exact 0 disables the feature; anything in (0, 1]
++ * is a legitimately sub-day interval.
++ */
++function readIntervalDays(value: unknown, fallback: number, min: number, max: number): number {
++  return typeof value === "number" && Number.isFinite(value)
++    ? Math.min(Math.max(value, min), max)
++    : fallback;
++}
++
+ function readAutonomousMode(
+   value: unknown,
+   fallback: SkillsWorkshopAutonomousMode,
+@@ -51,6 +68,12 @@ export function resolveSkillWorkshopConfig(config?: OpenClawConfig): SkillWorksh
    return {
      autonomous: {
        mode: readAutonomousMode(autonomous.mode, DEFAULT_CONFIG.autonomous.mode),
-+      historyScanIntervalDays: readInteger(
++      historyScanIntervalDays: readIntervalDays(
 +        autonomous.historyScanIntervalDays,
 +        DEFAULT_CONFIG.autonomous.historyScanIntervalDays,
 +        0,
@@ -1106,10 +1173,10 @@ index 000000000..790e9c214
 \ No newline at end of file
 diff --git a/src/skills/workshop/history-scan-cron.ts b/src/skills/workshop/history-scan-cron.ts
 new file mode 100644
-index 000000000..6180e2548
+index 0000000..58d1765
 --- /dev/null
 +++ b/src/skills/workshop/history-scan-cron.ts
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,89 @@
 +/**
 + * Cron entry point for the autonomous skill history scan: resolves the scan
 + * direction from durable state, then delegates to the shared history-scan core.
@@ -1142,9 +1209,12 @@ index 000000000..6180e2548
 +  | { status: "error"; summary: string; error: string }
 +> {
 +  params.abortSignal?.throwIfAborted();
-+  // The interval is the only switch. A disabled interval should not have
-+  // converged a job at all, so treat it as a no-op instead of running a scan.
-+  if (resolveSkillWorkshopConfig(params.config).autonomous.historyScanIntervalDays < 1) {
++  // The interval is the only switch: exactly 0 disables the scan. Sub-day values
++  // are legitimate (the client's 3/5/10-minute test intervals), so this must not
++  // use a `< 1` test — that would treat every minute preset as "disabled".
++  // A disabled interval should not have converged a job at all, so treat it as a
++  // no-op instead of running a scan.
++  if (resolveSkillWorkshopConfig(params.config).autonomous.historyScanIntervalDays <= 0) {
 +    return { status: "skipped", summary: "skill history scan disabled" };
 +  }
 +  const workspaceDir = canonicalizePath(
@@ -1261,3 +1331,4 @@ index e890f9a86..b3fdffcd3 100644
    const promptLabel = ctx.payloadLocked
      ? lockedPayloadLabel
      : props.form.payloadKind === "systemEvent"
+

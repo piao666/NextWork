@@ -517,6 +517,76 @@ test('限流、超时等其它错误不标记可「继续」（仍是重试）',
   expect(timedOut?.outputLimitStopped).toBe(false);
 });
 
+// ── 「模型这一轮没有生成回复」+ 上下文占用偏高 → 复用 contextFull 卡片 ──────────
+//
+// 2026-10-31 用户现场（截图）：长会话压缩后占用仍接近上限，下一轮模型只出思考、
+// 一个字没吐，输入框上方弹的是红条 warning（「模型这一轮没有生成回复…」）。用户拍板：
+// 「本身只是内容很长了，不是报错……直接组件复用就行」—— danger 档（≥90%）时改走
+// ask_user 提问卡片（contextFull 形态），红条不弹。这里的用例钉住判据字段本身；
+// 「要不要出卡片」的结合判定（+ contextUsage）在 CoworkSessionDetail。
+
+test('「没有生成回复」：errorKey 落库时标记 modelNoVisibleReply（渲染层据此换卡片）', () => {
+  // 没有旧判据里的 stopReason —— reasoning-only 轮连终态 stopReason 都没有，
+  // 与「上下文写满」的差别全在这。
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '继续优化下一个' }),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: '模型请求失败，请重试。',
+      metadata: {
+        error: '模型请求失败，请重试。',
+        isError: true,
+        errorKey: 'coworkErrorModelNoVisibleReply',
+      },
+    }),
+  ]);
+
+  expect(result).not.toBeNull();
+  expect(result?.modelNoVisibleReply).toBe(true);
+  // 它不是超限三形态 —— 停在这层只提供判据，不改变提问模式的判定。
+  expect(result?.outputLimitStopped).toBe(false);
+  expect(result?.outputLimitNoSpace).toBe(false);
+  expect(result?.contextOverflow).toBe(false);
+});
+
+test('「没有生成回复」：历史消息没有 errorKey 时靠引擎原文认出来', () => {
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '继续' }),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: '模型请求失败，请重试。',
+      metadata: {
+        error: '模型请求失败，请重试。',
+        isError: true,
+        errorDetail: {
+          model: 'glm-5.1',
+          rawErrorMessage: "⚠️ Agent couldn't generate a response. Please try again.",
+        },
+      },
+    }),
+  ]);
+
+  expect(result).not.toBeNull();
+  expect(result?.modelNoVisibleReply).toBe(true);
+});
+
+test('「没有生成回复」：模型自己的可见回复复述这句话不算（content 不扫）', () => {
+  // 与 isContextOverflowMessage 的教训同源（2026-10-14 现场）：模型正文里出现引擎
+  // 模板句不许触发判定 —— canScanMessageContent 只放引擎兜底 assistant 消息进来。
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '你刚才说什么？' }),
+    message({
+      id: 'a1',
+      type: 'assistant',
+      content: "引擎的报错是 Agent couldn't generate a response，你可以直接回复「继续」。",
+    }),
+  ]);
+
+  expect(result).toBeNull();
+});
+
 // ── 定时任务轮次：跟定时任务详情页说同一句话（2026-10-10 用户拍板） ──────────
 //
 // 用户反馈：定时任务跑挂了，对话里那条报错跟定时任务详情页写的失败原因对不上。
