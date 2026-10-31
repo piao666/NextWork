@@ -159,9 +159,14 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
     //   95.29% = 972 / 1020（设计稿内容区），**在 1020 宽的内容区上仍是 972，跟改前完全一致**，
     //   窗口变宽就按同一比例跟着放大。
     //   · ⚠️ **别再加回 `max-w-[972px]`**，那是他明确要换掉的写法。
-    //   · ⚠️ 也**别把 `w-full` 留在这儿**：`w-full` 与 `w-[95.29%]` 都是 width utilities，
-    //     同时存在时要靠生成顺序决定谁赢，等于埋了个随机数。只用 `w-[95.29%]`。
-    <div className="mx-auto flex min-h-0 min-w-0 w-[95.29%] flex-1 flex-col pt-4 pb-6 px-5">
+    //   · ⚠️ 也**别把 `w-full` 留在这儿**：`w-full` 与 `w-[…]` 都是 width utilities，
+    //     同时存在时要靠生成顺序决定谁赢，等于埋了个随机数。只留一个 width 类。
+    //
+    // ⚠️ **2026-10-31 补「窄窗口固定、宽窗口百分比」的下限**（跟 `BOARD_CARD_COLUMN_CLASS`
+    //   同一次、同一个诉求）：纯 `95.29%` 在窄窗口下跟着一起缩，两侧多出了原来没有的留白。
+    //   现写 `min(100%, max(972px, 95.29%))`：内容盒 <1020 恒 972（= 原 `max-w-[972px]`
+    //   在窄窗口下的实际行为），>1020 按比例放大；极窄时外层 `min(100%,…)` 兜底成满宽。
+    <div className="mx-auto flex min-h-0 min-w-0 w-[min(100%,max(972px,95.29%))] flex-1 flex-col pt-4 pb-6 px-5">
       {/* 头部一行：左 kind 胶囊、右状态（待处理给等待时长、终态给胶囊）。
           两样都在 `ProposalChrome.tsx` 里，与「待处理」那张大卡共用同一份实现。 */}
       <div className="flex shrink-0 items-center justify-between gap-3">

@@ -514,10 +514,14 @@ const ProposalList: React.FC<ProposalListProps> = ({
           </div>
 
           {/* 右：提案详情。空态占位跟 `ProposalDetail` 的根容器用**同一组宽度类**
-            （`mx-auto min-w-0 w-[95.29%] flex-1`），否则有没有选中项，右栏宽度会跳一下。
+            （`mx-auto min-w-0 w-[min(100%,max(972px,95.29%))] flex-1`），否则有没有选中项，
+            右栏宽度会跳一下。
             ⚠️ **2026-10-29 封顶从 `max-w-[972px]` 换成宽度百分比 `w-[95.29%]`**（用户要求把工坊里
             所有 max-width 都改成 width 百分比），理由与待处理那张卡一致。**改一边就得改另一边**，
             这条配对关系仍是本文件里唯一容易漏的地方。
+            ⚠️ **2026-10-31 两处又一起补了 972px 下限**：纯百分比在窄窗口下跟着缩，两侧留白比改前多，
+            所以写成 `min(100%, max(972px, 95.29%))` —— 窄窗口恒 972、宽窗口按比例。
+            **改宽度值必须同时改 `ProposalDetail.tsx` 那一处。**
             ⚠️ 那组注释只能写在这儿 —— 三元的分支位置放不了 JSX 注释（大括号+星号那种），
             写进去会直接是语法错误（TS1005/TS1381）。
             ⚠️ 也别在这段注释正文里写出 JSX 注释的**字面开闭标记**：里面的结束标记会把注释
@@ -543,7 +547,7 @@ const ProposalList: React.FC<ProposalListProps> = ({
               onReject={onReject}
             />
           ) : (
-            <div className="mx-auto flex min-w-0 w-[95.29%] flex-1 items-center justify-center py-4 px-5 text-[13px] text-secondary">
+            <div className="mx-auto flex min-w-0 w-[min(100%,max(972px,95.29%))] flex-1 items-center justify-center py-4 px-5 text-[13px] text-secondary">
               选择左侧提案查看详情
             </div>
           )}
