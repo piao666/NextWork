@@ -5,6 +5,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
+import { createCanvas } from '@napi-rs/canvas';
 import * as cheerio from 'cheerio';
 import JSZip from 'jszip';
 import * as XLSX from 'xlsx';
@@ -22,6 +23,20 @@ const TEXT_EXTENSIONS = new Set(['.txt', '.md']);
 const TABLE_EXTENSIONS = new Set(['.csv', '.xls', '.xlsx']);
 const OOXML_EXTENSIONS = new Set(['.docx', '.pptx', '.xlsx']);
 const LEGACY_OFFICE_EXTENSIONS = new Set(['.doc', '.ppt']);
+const PDF_IMAGE_MAX_EDGE = 2048;
+
+async function renderPdfPage(page: { getViewport: (options: { scale: number }) => { width: number; height: number }; render: (options: never) => { promise: Promise<void> } }): Promise<Uint8Array> {
+  const initial = page.getViewport({ scale: 1 });
+  const scale = Math.min(2, PDF_IMAGE_MAX_EDGE / Math.max(initial.width, initial.height));
+  const viewport = page.getViewport({ scale });
+  const width = Math.max(1, Math.ceil(viewport.width));
+  const height = Math.max(1, Math.ceil(viewport.height));
+  const canvas = createCanvas(width, height);
+  await page.render({ canvasContext: canvas.getContext('2d'), viewport } as never).promise;
+  const image = canvas.toBuffer('image/jpeg', 82);
+  if (image.byteLength > DistillationLimits.PdfVisionPageBytes) throw new DistillationError(DistillationErrorCode.TooLarge);
+  return image;
+}
 
 export function validateZipBudget(buffer: Buffer): void {
   let end = -1;
@@ -155,23 +170,50 @@ export async function parseDocument(filePath: string, onPhase?: (phase: ParserPh
   } else if (extension === '.pdf') {
     if (!buffer.subarray(0, 1024).includes(Buffer.from('%PDF-'))) throw new DistillationError(DistillationErrorCode.ParseFailed);
     const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
-    const loading = pdfjs.getDocument({ data: new Uint8Array(buffer), isEvalSupported: false, useSystemFonts: false });
+    const pdfRoot = path.dirname(require.resolve('pdfjs-dist/package.json'));
+    const loading = pdfjs.getDocument({
+      data: new Uint8Array(buffer), isEvalSupported: false, useSystemFonts: false,
+      cMapUrl: path.join(pdfRoot, 'cmaps') + path.sep, cMapPacked: true,
+      standardFontDataUrl: path.join(pdfRoot, 'standard_fonts') + path.sep,
+      useWorkerFetch: false,
+    });
     try {
       const pdf = await loading.promise;
       if (pdf.numPages > 1000) throw new DistillationError(DistillationErrorCode.TooLarge);
-      let emptyPages = 0;
+      const imageOperators = new Set([
+        pdfjs.OPS.paintImageXObject,
+        pdfjs.OPS.paintImageMaskXObject,
+        pdfjs.OPS.paintImageMaskXObjectGroup,
+        pdfjs.OPS.paintInlineImageXObject,
+        pdfjs.OPS.paintInlineImageXObjectGroup,
+        pdfjs.OPS.paintImageXObjectRepeat,
+        pdfjs.OPS.paintImageMaskXObjectRepeat,
+        pdfjs.OPS.paintSolidColorImageMask,
+      ]);
+      const pageImages: Array<{ locator: string; data: Uint8Array }> = [];
+      let pageImageBytes = 0;
       for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber += 1) {
         const page = await pdf.getPage(pageNumber);
         const text = await page.getTextContent();
         const content = text.items.map(item => 'str' in item ? item.str : '').join(' ');
-        if (!content.trim()) {
-          const operators = await page.getOperatorList();
-          if (operators.fnArray.length > 0) emptyPages += 1;
+        const operators = await page.getOperatorList();
+        const hasPageImage = operators.fnArray.some(operator => imageOperators.has(operator));
+        if (hasPageImage) {
+          if (pageImages.length >= DistillationLimits.PdfVisionPages) throw new DistillationError(DistillationErrorCode.TooLarge);
+          const data = await renderPdfPage(page);
+          pageImageBytes += data.byteLength;
+          if (pageImageBytes > DistillationLimits.DistillationVisionPages * DistillationLimits.PdfVisionPageBytes) {
+            throw new DistillationError(DistillationErrorCode.TooLarge);
+          }
+          pageImages.push({ locator: `page ${pageNumber}`, data });
+        } else if (!content.trim() && operators.fnArray.length > 0) {
+          throw new DistillationError(DistillationErrorCode.OcrRequired);
         }
         add(content, `page ${pageNumber}`);
         page.cleanup();
       }
-      if (emptyPages) throw new DistillationError(DistillationErrorCode.OcrRequired);
+      if (pageImages.length) return { blocks, pageImages };
+      return { blocks };
     } finally { await loading.destroy(); }
   } else {
     throw new DistillationError(DistillationErrorCode.Unsupported);

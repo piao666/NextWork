@@ -55,14 +55,14 @@ export function registerDistillationHandlers(deps: IntegrationDependencies): voi
     root, owner: deps.owner, account: deps.account,
     prompts: () => loadDistillationPrompts(path.join(app.getPath('userData'), 'distillation-prompts.json')),
     generate, model: () => model, runtimeModel: deps.defaultModel, parse: parseInWorker,
-    imageText: async (filePath, prompts, signal, expectedModel, selectedModel) => {
-      const image = nativeImage.createFromPath(filePath);
+    imageText: async (filePath, prompts, signal, expectedModel, selectedModel, imageData, locator) => {
+      const image = imageData ? nativeImage.createFromBuffer(Buffer.from(imageData)) : nativeImage.createFromPath(filePath);
       const size = image.getSize();
       if (image.isEmpty() || size.width * size.height > 40_000_000) throw new DistillationError(DistillationErrorCode.TooLarge);
       const scaled = Math.max(size.width, size.height) > 2048 ? image.resize(size.width >= size.height ? { width: 2048 } : { height: 2048 }) : image;
       const data = scaled.toJPEG(85);
       if (data.byteLength > 5 * 1024 * 1024) throw new DistillationError(DistillationErrorCode.TooLarge);
-      return generate({ system: prompts.vision, input: path.basename(filePath), image: `data:image/jpeg;base64,${data.toString('base64')}`, signal, expectedModel, selectedModel });
+      return generate({ system: prompts.vision, input: `${path.basename(filePath)}${locator ? ` — ${locator}` : ''}`, image: `data:image/jpeg;base64,${data.toString('base64')}`, signal, expectedModel, selectedModel });
     },
     publish: async (stored, signal) => {
       checkCancelled(signal);

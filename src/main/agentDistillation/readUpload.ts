@@ -8,7 +8,7 @@ const skippableParseErrors: ReadonlySet<DistillationErrorCode> = new Set([
 
 export function nonEmptyDocument(document: ParsedDocument): ParsedDocument {
   const blocks = document.blocks.filter(block => block.text.replace(/[\u0000\u200b\ufeff]/g, '').trim());
-  if (!document.image && !blocks.length) throw new DistillationError(DistillationErrorCode.Empty);
+  if (!document.image && !document.pageImages?.length && !blocks.length) throw new DistillationError(DistillationErrorCode.Empty);
   return { ...document, blocks };
 }
 

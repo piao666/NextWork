@@ -7,6 +7,15 @@ const Module = require('node:module');
 const { spawnSync } = require('node:child_process');
 
 const PARSER_DEPENDENCIES = ['cheerio', 'jszip', 'xlsx', 'word-extractor', 'pdfjs-dist'];
+const PDF_RESOURCES = [
+  ...['UniGB-UCS2-H', 'Adobe-GB1-UCS2', 'UniCNS-UCS2-H', 'Adobe-CNS1-UCS2',
+    'UniJIS-UCS2-H', 'Adobe-Japan1-UCS2', 'UniKS-UCS2-H', 'Adobe-Korea1-UCS2']
+    .map(name => `cmaps/${name}.bcmap`),
+  ...['FoxitDingbats', 'FoxitFixed', 'FoxitFixedBold', 'FoxitFixedBoldItalic', 'FoxitFixedItalic',
+    'FoxitSerif', 'FoxitSerifBold', 'FoxitSerifBoldItalic', 'FoxitSerifItalic', 'FoxitSymbol']
+    .map(name => `standard_fonts/${name}.pfb`),
+  ...['Regular', 'Bold', 'Italic', 'BoldItalic'].map(style => `standard_fonts/LiberationSans-${style}.ttf`),
+];
 
 function probeParserRuntime(appRoot) {
   const root = path.resolve(appRoot);
@@ -37,9 +46,16 @@ function probeParserRuntime(appRoot) {
       throw new Error('Missing compiled parserWorker.js');
     }
     appRequire(path.join(parserRoot, 'documentParser.js'));
+    appRequire('@napi-rs/canvas');
     appRequire(path.join(parserRoot, 'legacyWordParser.js'));
     appRequire.resolve('pdfjs-dist/legacy/build/pdf.mjs');
     appRequire.resolve('pdfjs-dist/legacy/build/pdf.worker.mjs');
+    for (const resource of PDF_RESOURCES) {
+      const resourcePath = appRequire.resolve(`pdfjs-dist/${resource}`);
+      if (!fs.readFileSync(resourcePath).length) {
+        throw new Error(`Empty PDF parser resource: ${resource}`);
+      }
+    }
   } finally {
     Module._resolveFilename = originalResolve;
   }
@@ -75,4 +91,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { PARSER_DEPENDENCIES, verifyParserRuntime };
+module.exports = { PARSER_DEPENDENCIES, PDF_RESOURCES, verifyParserRuntime };
