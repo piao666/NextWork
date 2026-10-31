@@ -959,6 +959,11 @@ async function beforePack(context) {
   // dmg 预检放最前：hdiutil 冒烟不过时 .app 还没开始打，几分钟的构建时间直接省下。
   if (isMacTarget(context)) {
     preflightDmgBuild();
+    // 重新生成 macOS 图标：源图是满幅的（不透明面积 97%），直接打包会让 Dock/
+    // Launchpad 里的图标比相邻应用大一圈。这里按 Apple 的 824/1024 栅格重算
+    // build/icons/mac/icon.icns，必须早于 electron-builder 读取 mac.icon。
+    // 六条 dist:mac* 命令里只有 dist:mac 有 predist 钩子，所以只能挂在这里。
+    await require('./generate-mac-icon.js').generateMacIcon();
   }
   ensureBundledOpenClawRuntime(context);
   // Install skill dependencies first (for all platforms)

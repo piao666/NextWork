@@ -167,7 +167,7 @@
     "dsh:runtime:url": "node scripts/set-dsh-runtime-url.cjs",
     "dsh:runtime:verify-urls": "node scripts/verify-dsh-runtime-urls.cjs",
     "dsh:e2e": "node scripts/e2e-dsh-foundation.cjs",
-    "regenerate:icon": "bash scripts/regenerate-mac-icon.sh",
+    "regenerate:icon": "node scripts/generate-mac-icon.js",
     "fix:mac-icon": "bash scripts/fix-mac-icon-display.sh"
   },
   "dependencies": {

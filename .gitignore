@@ -8,6 +8,11 @@ build/*
 !build/entitlements.mac.plist
 !build/icons/
 !build/icons/**
+# 由 scripts/generate-mac-icon.js 生成的中间产物与预览图，只有 icon.icns 需要进仓
+build/icons/mac/preview-*.png
+build/icons/mac/icon.iconset/
+build/icons/mac/icon.icns.new
+build/icons/mac/icon.icns.backup
 release/
 # release/ 里的安装包被浏览器/下载器落到项目根目录时的残留目录与未完成下载文件
 # （如「诊断包」「诊断包(1)」；.crdownload 是浏览器的半成品后缀）。
