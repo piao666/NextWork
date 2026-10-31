@@ -15,6 +15,7 @@ import {
 import { DistillationError } from './errors';
 import { assertImageDimensions } from './imageDimensions';
 import { parseLegacyWord } from './legacyWordParser';
+import { ParserPhase } from './parserDiagnostics';
 
 const runFile = promisify(execFile);
 const IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png']);
@@ -72,13 +73,15 @@ async function convertLegacyOffice(filePath: string, extension: string): Promise
   }
 }
 
-export async function parseDocument(filePath: string): Promise<ParsedDocument> {
+export async function parseDocument(filePath: string, onPhase?: (phase: ParserPhase) => void): Promise<ParsedDocument> {
+  onPhase?.(ParserPhase.Read);
   let extension = path.extname(filePath).toLowerCase();
   const stat = await fs.lstat(filePath);
   if (!stat.isFile() || stat.isSymbolicLink()) throw new DistillationError(DistillationErrorCode.Security);
   if (stat.size > DistillationLimits.FileBytes) throw new DistillationError(DistillationErrorCode.TooLarge);
   if (!stat.size) return { blocks: [] };
   const buffer = await fs.readFile(filePath);
+  onPhase?.(ParserPhase.Parse);
   if (LEGACY_OFFICE_EXTENSIONS.has(extension)) {
     if (buffer.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04]))) {
       validateZipBudget(buffer);
