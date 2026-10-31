@@ -1674,7 +1674,8 @@ v20260801StrongPatchValidators['openclaw-skill-history-scan-prompt-encourage-pro
 v20260801StrongPatchValidators['openclaw-skill-history-scan-skill-usage-admission.patch'] = [
   {
     file: 'src/skills/workshop/history-scan-transcript.ts',
-    snippets: ['const HISTORY_SCAN_MIN_MODEL_ITERATIONS = 10;'],
+    // 2026-10-31 与 6093ae256 同步：门槛从 10 降到 5，sentinel 跟着改。
+    snippets: ['const HISTORY_SCAN_MIN_MODEL_ITERATIONS = 5;'],
     // 「用过技能就无条件放行」的豁免 2026-10-30 撤掉了；它回来等于把阈值架空了。
     forbiddenSnippets: ['sessionUsedSkill(', 'SKILL_READ_TOOL_BLOCK_TYPES'],
   },
