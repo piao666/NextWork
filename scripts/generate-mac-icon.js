@@ -209,7 +209,9 @@ async function writeIconset(sharp, masterBuffer) {
 }
 
 function runIconutil() {
-  const tmpIcns = path.join(MAC_DIR, 'icon.icns.new');
+  // iconutil 强制校验 -o 的扩展名必须是 .icns，写成 icon.icns.new 会直接报
+  // "The file extension must equal icns." 并退出。临时名必须保留 .icns 后缀。
+  const tmpIcns = path.join(MAC_DIR, 'icon.new.icns');
   fs.rmSync(tmpIcns, { force: true });
 
   const result = spawnSync('iconutil', ['-c', 'icns', ICONSET_DIR, '-o', tmpIcns], {
