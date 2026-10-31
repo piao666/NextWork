@@ -8,9 +8,54 @@ export type SkillHistoryScanPromptSession = {
   transcript: string;
 };
 
+/**
+ * 可写技能清单的一条。
+ *
+ * 2026-10-31 现场事故（Bug 2）：审阅官在提示词里**看不到可写技能名**，于是一路猜 ——
+ * 「nextwork-feature-inventory」「macos-window-capture」「webpage-delivery」这类名字
+ * 全是它自己编的，用户机器上根本没有这些技能，提案落库后就是一张永远 apply 不了的卡。
+ * 修法：把 `listWritableWorkspaceSkillSummaries` 的结果直接摊进提示词，让模型从清单里挑。
+ */
+export type SkillHistoryScanWritableSkill = {
+  name: string;
+  description?: string;
+};
+
+const MAX_WRITABLE_SKILL_LINES = 60;
+const MAX_WRITABLE_SKILL_LINE_CHARS = 200;
+
+function renderWritableSkillsSection(
+  skills: readonly SkillHistoryScanWritableSkill[] | undefined,
+): string[] {
+  if (!skills?.length) {
+    // 清单为空 = 这台机器没有任何可写的 workspace 技能 ⇒ 本轮注定只能「什么都不做」。
+    // 明说这句，比留空让模型去猜一个不存在的技能名要安全得多。
+    return [
+      "",
+      "Writable skills on this machine: NONE. No skill can be updated right now — make no mutation and answer NOTHING_TO_LEARN.",
+    ];
+  }
+  const shown = skills.slice(0, MAX_WRITABLE_SKILL_LINES);
+  const omitted = skills.length - shown.length;
+  return [
+    "",
+    "Writable skills on this machine. This is the COMPLETE list — a skill whose key is not here does not exist and must not be proposed:",
+    ...shown.map((skill) => {
+      const line = skill.description ? `- ${skill.name} — ${skill.description}` : `- ${skill.name}`;
+      return line.length > MAX_WRITABLE_SKILL_LINE_CHARS
+        ? `${line.slice(0, MAX_WRITABLE_SKILL_LINE_CHARS)}…`
+        : line;
+    }),
+    ...(omitted > 0 ? [`(+${omitted} more not shown)`] : []),
+    "Copy a skill key from this list verbatim into skill_name. Never invent, translate, or abbreviate a skill key.",
+  ];
+}
+
 export function buildSkillHistoryScanPrompt(params: {
   requireCompletion?: boolean;
   sessions: readonly SkillHistoryScanPromptSession[];
+  /** 本机可写的 workspace 技能（唯一合法的 action=update 目标）。 */
+  writableSkills?: readonly SkillHistoryScanWritableSkill[];
 }): string {
   const evidence = params.sessions
     .map((session, index) =>
@@ -57,7 +102,7 @@ export function buildSkillHistoryScanPrompt(params: {
     Choose exactly one action per skill, in this order of preference:
     1. If a pending proposal already exists for that skill, use action=revise with that proposal's name.
     2. If the skill is ALREADY INSTALLED but has no pending proposal, use action=update with skill_name=<that skill's key> and proposal_content=<the complete improved SKILL.md>. You MUST call action=read with skill_name first — action=update is rejected with "read the live skill first" otherwise, and rewriting from memory also loses the existing body. This is the normal path and it does NOT modify the live skill — it only records a proposal the user reviews. Do NOT use action=revise without a matching pending proposal: it is rejected with "No pending skill proposal matched".
-    This review only improves skills that are already installed. If no installed skill covers the work you reviewed, propose nothing for it — never invent a new skill to hold the evidence.
+    This review only improves skills that are already installed. Creating a new skill is not available in this review at all. If no installed skill covers the work you reviewed, propose nothing for it — never invent a new skill to hold the evidence, and never propose an update for a skill that is not in the writable list below.
 
     Field rules that are enforced, so a wrong guess wastes one of your three mutation slots:
     - The existing-skill field is skill_name (snake_case), never skillName.
@@ -65,6 +110,7 @@ export function buildSkillHistoryScanPrompt(params: {
     - Never use action=prepare_patch or action=patch in this review mode.
 
     Make at most three update/revise calls. Never apply, reject, quarantine, or edit a live skill file directly. Cite only the supporting session number and activity date in proposal evidence. If nothing clears the bar, make no mutation and answer NOTHING_TO_LEARN.${params.requireCompletion ? " After all proposal work, call skill_workshop with action=complete as your final tool call; this is required even when nothing is learned." : ""}`,
+    ...renderWritableSkillsSection(params.writableSkills),
     "",
     `Sessions reviewed: ${params.sessions.length}`,
     "",

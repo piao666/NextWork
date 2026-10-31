@@ -1841,6 +1841,81 @@ v20260801StrongPatchValidators['zz-openclaw-skill-history-scan-session-window.pa
   },
 ];
 
+// 2026-10-31 两个线上 bug 的修复（zzz- 前缀保证排序垫底，基线 = 旧链全部应用完的状态）：
+// ① 1 分钟扫描档同一技能重复出 pending 提案（pptx 攒 5 条）—— sinceMs 窗口过滤被
+//    写成不消费、引擎侧零同技能 pending 去重、update 提案版本号永远 v1。
+// ② 审阅官瞎猜技能名（nextwork-feature-inventory 等机器上不存在的技能）—— 两条提示词
+//    都注入可写技能清单 + denyCreate，update 版本号接续既有历史。
+// 每个文件都钉 sentinel：丢了任何一块，对应 bug 就会原样复发。
+v20260801StrongPatchValidators['zzz-openclaw-skill-workshop-20261031-bugfixes.patch'] = [
+  {
+    // Bug 1 核心：首扫全量（返回 0）+ sinceMs 真实过滤。
+    file: 'src/skills/workshop/history-scan-candidates.ts',
+    snippets: [
+      'all.filter((candidate) => candidate.updatedAtMs >= sinceMs)',
+      'sinceMs === undefined',
+    ],
+    // 回退 = sinceMs 又不消费，1 分钟档每轮扫全量、同批会话反复送审，重复提案复发。
+    forbiddenSnippets: ['const MS_PER_DAY = 24 * 60 * 60_000;'],
+  },
+  {
+    // Bug 2 核心（历史扫描侧）：可写技能清单必须摊进提示词，模型只许从清单里挑。
+    file: 'src/skills/workshop/history-scan-prompt.ts',
+    snippets: [
+      'Writable skills on this machine. This is the COMPLETE list',
+      'Never invent, translate, or abbreviate a skill key.',
+      'Creating a new skill is not available in this review at all.',
+    ],
+  },
+  {
+    file: 'src/skills/workshop/history-scan-review.ts',
+    snippets: [
+      'const writableSkills = listWritableWorkspaceSkillSummaries(',
+      'writableSkills,',
+    ],
+  },
+  {
+    // Bug 1 硬约束：同一目标技能只允许一条 pending，撞车时报出 proposal_id 引导 revise。
+    file: 'src/skills/workshop/store.ts',
+    snippets: [
+      'export function readLatestProposalVersionForTarget(',
+      'A pending proposal already exists for',
+    ],
+  },
+  {
+    // Bug 1 版本号接续：不再固定 v1，接着该技能既有历史往下排。
+    file: 'src/skills/workshop/service-propose.ts',
+    snippets: [
+      'const latestVersion = readLatestProposalVersionForTarget(',
+      'proposedVersion: latestVersion ? nextProposalVersion(latestVersion) : "v1",',
+    ],
+  },
+  {
+    // Bug 2（体验审阅侧）：denyCreate 这条路原来没传，模型能编出新技能。
+    file: 'src/skills/workshop/experience-review.ts',
+    orderedSnippets: [
+      'skillWorkshopProposalOnly: true',
+      'skillWorkshopUpdateProposals: true',
+      'skillWorkshopDenyCreate: true',
+    ],
+  },
+  {
+    file: 'src/skills/workshop/experience-review-prompt.ts',
+    snippets: [
+      'Creating a new skill is not available: only the writable skills listed below',
+      'Copy a skill key from this list verbatim into skill_name.',
+    ],
+  },
+  {
+    file: 'src/skills/workshop/history-scan.test.ts',
+    snippets: ['expect(startMs).toBe(0);'],
+  },
+  {
+    file: 'src/skills/workshop/experience-review.test.ts',
+    snippets: ['expect(prompt).toContain("Creating a new skill is not available")'],
+  },
+];
+
 v20260801StrongPatchValidators['openclaw-identical-args-tool-loop-breaker.patch'] = [
   {
     file: 'src/agents/tool-loop-detection.ts',
@@ -1877,7 +1952,7 @@ function collectMissingStrongPatchSnippets(patchFile) {
     }
 
     const source = fs.readFileSync(targetPath, 'utf8');
-    for (const snippet of validator.snippets) {
+    for (const snippet of validator.snippets ?? []) {
       if (!source.includes(snippet)) {
         missing.push(`${validator.file}: missing ${JSON.stringify(snippet)}`);
       }

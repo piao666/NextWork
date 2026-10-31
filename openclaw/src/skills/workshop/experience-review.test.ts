@@ -544,8 +544,9 @@ describe("skill experience review prompt", () => {
     expect(prompt).toContain("prepare_patch with one non-empty unique old_string, then patch");
     expect(prompt).toContain("Reading and preparing do not spend the mutation");
     expect(prompt).toContain("Only writable workspace skills can be read or updated");
-    expect(prompt).toContain("only when no writable skill covers this class of work");
-    expect(prompt).toContain("Writable skills:");
+    // 2026-10-31：提示词改成「只允许 update 已安装技能」，create 明确不可用。
+    expect(prompt).toContain("Creating a new skill is not available");
+    expect(prompt).toContain("Writable skills on this machine. This is the COMPLETE list");
     expect(prompt).toContain("- release-runbook — Ship releases");
     expect(prompt).toContain("- local-notes — Local workflow (user-authored)");
     expect(prompt).not.toContain("Trajectory:");

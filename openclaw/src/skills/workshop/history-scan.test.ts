@@ -690,25 +690,22 @@ describe("Skill Workshop history scan window", () => {
     expect(startMs).toBe(Date.parse(lastScanAt) - 60 * 60_000);
   });
 
-  it("falls back to now minus the interval on the first ever scan", () => {
-    const before = Date.now();
+  it("scans the full history on the first ever scan (epoch start, no narrowing)", () => {
+    // 2026-10-31 需求方定案：「只有第一次打开的时候是扫全量，其他都是时间窗口」。
+    // 改造前这里是「兜底 now - intervalDays」——那样首扫只看最近一个周期，
+    // 更早的历史会话永远进不来。返回 0 等价于全量，同时让中断批的起点仍可粘住。
     const startMs = resolveHistoryScanWindowStartMs({ config: configFor(3) });
-    const after = Date.now();
 
-    expect(startMs).toBeDefined();
-    // 窗口 = now - 3 天 - 1 小时，允许执行耗时的几毫秒抖动。
-    expect(startMs!).toBeGreaterThanOrEqual(before - 3 * DAY_MS - 60 * 60_000);
-    expect(startMs!).toBeLessThanOrEqual(after - 3 * DAY_MS - 60 * 60_000);
+    expect(startMs).toBe(0);
   });
 
-  it("ignores an unparsable lastScanAt and falls back like a first scan", () => {
-    const before = Date.now();
+  it("ignores an unparsable lastScanAt and treats it as a first scan", () => {
     const startMs = resolveHistoryScanWindowStartMs({
       config: configFor(2),
       lastScanAt: "not-a-timestamp",
     });
 
-    expect(startMs!).toBeGreaterThanOrEqual(before - 2 * DAY_MS - 60 * 60_000);
+    expect(startMs).toBe(0);
   });
 
   it("reuses the sticky start verbatim, without stacking the overlap again", () => {

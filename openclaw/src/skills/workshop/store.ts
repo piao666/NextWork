@@ -232,6 +232,48 @@ export async function readSkillProposalRecord(
   return stored && isStoredProposalVisible(stored.row, scope) ? stored.record : null;
 }
 
+/**
+ * 同一目标技能上已有的**最高**提案版本号（任何状态都算）。
+ *
+ * 2026-10-31 需求方口径：「更新版本号」。此前每条 update 提案都从 `v1` 起算，
+ * 于是同一个技能在库里会出现 v1/v2/v1/v2 这种交错（真机 pptx 的 5 条 pending 就是这样），
+ * 用户在卡片上根本看不出哪条更新。改成接着该技能的既有历史往下排：
+ * 已应用过 v2 的技能，下一条新提案就是 v3，与 revise 的 `nextProposalVersion` 同一条链。
+ *
+ * 找不到任何历史时返回 `undefined`，调用方按 `v1` 起算。
+ */
+export function readLatestProposalVersionForTarget(params: {
+  workspaceDir: string;
+  skillFile: string;
+  store?: SkillWorkshopStoreOptions;
+}): string | undefined {
+  const { database, kysely } = openSkillWorkshopStore(params.store ?? {});
+  const rows = executeSqliteQuerySync(
+    database.db,
+    kysely
+      .selectFrom("skill_workshop_proposals")
+      .select(["proposal_id", "proposed_version", "record_json"])
+      .where("workspace_dir", "=", path.resolve(params.workspaceDir)),
+  ).rows;
+  const targetFile = path.resolve(params.skillFile);
+  let best: { version: string; rank: number } | undefined;
+  for (const row of rows) {
+    const parsed = parseSkillProposalRow(row);
+    if (!parsed || path.resolve(parsed.target.skillFile) !== targetFile) {
+      continue;
+    }
+    const rank = /^v(\d+)$/i.exec(parsed.proposedVersion.trim());
+    const value = rank ? Number.parseInt(rank[1] ?? "0", 10) : 0;
+    if (!Number.isSafeInteger(value)) {
+      continue;
+    }
+    if (!best || value > best.rank) {
+      best = { version: parsed.proposedVersion, rank: value };
+    }
+  }
+  return best?.version;
+}
+
 export async function writeSkillProposal(params: {
   record: SkillProposalRecord;
   content: string;
@@ -271,6 +313,41 @@ export async function writeSkillProposal(params: {
         );
         if ((count?.count ?? 0) >= params.maxPending) {
           throw new Error(`Skill Workshop pending proposal limit reached (${params.maxPending}).`);
+        }
+        // 【2026-10-31 现场事故】同一目标技能只允许一条 pending 提案。
+        //
+        // 现场：1 分钟测试档下，pptx 在 07:41~07:55 攒出 **5 条 pending** update 提案，
+        // 待处理页一屏全是同一个技能，而每条都绑定的是同一份 live body —— 用户无论采纳
+        // 哪一条，其余四条立刻变成过时垃圾。根因是审阅官每轮都新建，从来不会去 revise
+        // 已存在的那条（提示词里写了「有 pending 就 revise」，但模型并不总是照做）。
+        // 提示词不可靠 ⇒ 在这里落硬约束：撞到已有 pending 时把**该提案 id** 告诉它，
+        // 让它走 action=revise，而不是再开一条。
+        //
+        // 只对 update 生效：create 的 target 是尚不存在的技能，同一 slug 撞车本身就该由
+        // 「Skill already exists」挡住；而 revise 走 replaceSkillProposalDraft，不经过这里。
+        if (params.record.kind === "update") {
+          // 用 JS 侧比对 target.skillFile 而不是在 SQL 里 json_extract：
+          // Kysely 的 where 不接受裸表达式，而这个仓库里没有 sql`` 的既有用法，
+          // pending 行本来就有上限（maxPending），全取回来比对代价可以忽略。
+          const pendingRows = executeSqliteQuerySync(
+            db,
+            kysely
+              .selectFrom("skill_workshop_proposals")
+              .select(["proposal_id", "record_json"])
+              .where("workspace_dir", "=", path.resolve(params.workspaceDir))
+              .where("status", "=", "pending"),
+          ).rows;
+          const targetFile = path.resolve(params.record.target.skillFile);
+          const duplicate = pendingRows.find((row) => {
+            const parsed = parseSkillProposalRow(row);
+            return parsed ? path.resolve(parsed.target.skillFile) === targetFile : false;
+          });
+          if (duplicate) {
+            throw new Error(
+              `A pending proposal already exists for ${params.record.target.skillKey}: ${duplicate.proposal_id}. `
+                + "Use action=revise with that proposal_id instead of creating another one.",
+            );
+          }
         }
         insertProposal(db, {
           record: params.record,

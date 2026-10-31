@@ -9,12 +9,13 @@ import {
 import { resolveSkillWorkshopConfig } from "./config.js";
 import { stripProposalFrontmatterForSkill } from "./frontmatter.js";
 import { createSkillProposalEvent, dispatchSkillProposalChanged } from "./plugin-hooks.js";
-import { prepareSkillProposalDraft, resolveUpdateProposalDescription } from "./proposal-draft.js";
+import { prepareSkillProposalDraft, nextProposalVersion, resolveUpdateProposalDescription } from "./proposal-draft.js";
 import { createSkillProposalGenerationDraftFile } from "./proposal-generation.js";
 import { hashSkillProposalRevision } from "./revision-hash.js";
 import {
   createSkillProposalId,
   hashSkillProposalContent,
+  readLatestProposalVersionForTarget,
   resolveSkillProposalTarget,
   writeSkillProposal,
 } from "./store.js";
@@ -280,6 +281,13 @@ export async function proposeUpdateSkill(
     agentId: input.origin?.agentId ?? input.agentId,
   });
   const originRunProvenance = mergeProposalOriginRunProvenance(undefined, origin);
+  // 【2026-10-31】版本号接着该技能的既有历史往下排，不再固定 v1。
+  // 真机现场：pptx 的 5 条 pending 全是 v1/v2 交错，卡片上完全看不出先后。
+  const latestVersion = readLatestProposalVersionForTarget({
+    workspaceDir: input.workspaceDir,
+    skillFile: targetSkill.filePath,
+    ...(input.env ? { store: { env: input.env } } : {}),
+  });
   const record: SkillProposalRecord = {
     schema: SKILL_WORKSHOP_SCHEMA,
     id,
@@ -293,7 +301,7 @@ export async function proposeUpdateSkill(
     ...(input.autonomousCapture ? { autonomousCapture: true as const } : {}),
     ...(origin ? { origin } : {}),
     ...originRunProvenance,
-    proposedVersion: "v1",
+    proposedVersion: latestVersion ? nextProposalVersion(latestVersion) : "v1",
     draftFile: createSkillProposalGenerationDraftFile(),
     draftHash,
     target: {

@@ -484,6 +484,9 @@ async function runSkillExperienceReviewInner(
           disableTrajectory: true,
           skillWorkshopProposalOnly: true,
           skillWorkshopUpdateProposals: true,
+          // 2026-10-31 需求方口径：「我们要删除 create 的逻辑，我们只是对于现有已安装技能的 update」。
+          // 经验审阅这条路原来没传，模型于是能凭对话里的字样编出新技能（Bug 2 的 create 侧）。
+          skillWorkshopDenyCreate: true,
           skillWorkshopAutonomousCapture: true,
           skillWorkshopProposalMutationBudget: proposalMutationBudget,
           skillWorkshopOrigin: {

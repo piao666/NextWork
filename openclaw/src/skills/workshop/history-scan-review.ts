@@ -44,6 +44,17 @@ export async function runSkillHistoryScanReview(params: {
     failedMutations: 0,
     mutatedProposalIds: new Set(params.progress?.proposalIds),
   };
+  // 可写技能清单必须在**同一次 run 内**读一次，塞进提示词（2026-10-31 Bug 2）。
+  // 之前审阅官看不到清单，只能凭对话里的字样猜技能名，猜出来的
+  // 「nextwork-feature-inventory」「macos-window-capture」在用户机器上根本不存在。
+  const { listWritableWorkspaceSkillSummaries } = await import("./workspace-skill-read.js");
+  const writableSkills = listWritableWorkspaceSkillSummaries(params.workspaceDir, {
+    config: params.config,
+    agentId: params.agentId,
+    ...(params.env ? { env: params.env } : {}),
+  }).map((skill) =>
+    skill.description ? { name: skill.name, description: skill.description } : { name: skill.name },
+  );
   const proposalReviewCompletion = params.onComplete
     ? {
         completed: false,
@@ -87,6 +98,7 @@ export async function runSkillHistoryScanReview(params: {
       prompt: buildSkillHistoryScanPrompt({
         sessions: params.sessions,
         requireCompletion: proposalReviewCompletion !== undefined,
+        writableSkills,
       }),
       provider: modelRef.provider,
       model: modelRef.model,

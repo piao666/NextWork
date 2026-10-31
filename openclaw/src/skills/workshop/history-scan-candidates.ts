@@ -15,8 +15,6 @@ import type {
   SkillHistoryScanScope,
 } from "./history-scan-state.js";
 
-const MS_PER_DAY = 24 * 60 * 60_000;
-
 /**
  * 窗口起点回退的重叠余量。
  *
@@ -43,11 +41,13 @@ const HISTORY_SCAN_WINDOW_OVERLAP_MS = 60 * 60_000;
  * - 不是「把全部历史会话过一遍」（没有 `lastScanAt` 时才回退有限窗口）。
  *
  * - `intervalDays <= 0`（功能未开启）⇒ 返回 `undefined`。
- *   注意是 `<= 0` 而不是 `< 1`：客户端的 3/5/10 分钟调试档位就是 0.002~0.007 天，
+ *   注意是 `<= 0` 而不是 `< 1`：客户端的分钟档位就是 0.002~0.007 天，
  *   用 `< 1` 会把分钟档一并当成「未开启」，窗口直接失效。
  * - `lastScanAt` 存在 ⇒ 以它为起点，**不按周期截断**（这是常态，也是补扫的来源）。
- * - 没有 `lastScanAt`（首次扫描 / 状态被清 / 删除重建）⇒ 兜底 `now - intervalDays 天`，
- *   沿用改造前的行为，避免升级后第一枪把全部历史会话过一遍。
+ * - **没有 `lastScanAt`（首次扫描 / 状态被清 / 删除重建）⇒ 返回 `undefined` = 扫全量。**
+ *   2026-10-31 需求方定案原话：「只有第一次打开的时候是扫全量，其他都是时间窗口，
+ *   是上次扫描的开始时间跟本次扫描的开始时间」。改造前这里是「兜底 `now - intervalDays 天`」，
+ *   那会把首扫限制在最近一个周期内、更早的历史会话永远进不来。
  *
  * 注意窗口没扫完时不能真的把起点前移：单批只有 20 个会话的预算，`lastScanAt` 虽然
  * 每批都刷成「现在」，但没扫完的那一刻会把本批起点写进 `windowStartAt` 粘住
@@ -71,10 +71,18 @@ export function resolveHistoryScanWindowStartMs(params: {
     return params.stickyWindowStartMs;
   }
   const parsed = params.lastScanAt ? Date.parse(params.lastScanAt) : Number.NaN;
-  const baseMs = Number.isFinite(parsed)
-    ? parsed
-    : Date.now() - intervalDays * MS_PER_DAY;
-  return baseMs - HISTORY_SCAN_WINDOW_OVERLAP_MS;
+  // 没有 `lastScanAt` ⇒ 首次扫描，**全量**（返回 0 = 纪元起点，等价于不收窄）。
+  // 2026-10-31 需求方定案：「只有第一次打开的时候是扫全量，其他都是时间窗口，
+  // 是上次扫描的开始时间跟本次扫描的开始时间」。
+  //
+  // 为什么返回 0 而不是 `undefined`：`windowStartAt` 的粘住机制靠「起点有值」表达
+  // 「本窗口没扫完」（见 `resolveHistoryScanStickyWindowStartAt`）。首扫若返回
+  // `undefined`，中断后就没有起点可粘，恢复批会退回「再全量」，与「断开要记录时间」
+  // 的口径打架。`0` 的过滤效果与全量完全一致（`updatedAtMs >= 0` 恒真）。
+  if (!Number.isFinite(parsed)) {
+    return 0;
+  }
+  return parsed - HISTORY_SCAN_WINDOW_OVERLAP_MS;
 }
 
 /**
@@ -160,20 +168,25 @@ export function selectSkillHistoryScanCandidates(params: {
  * 只扫白名单内那些）**整段撤销**。现在候选范围只由会话准入规则（`history-scan-candidate-rules.ts`
  * 的 `isSkillHistoryScanSessionEligible`）与调用方的游标决定，与技能调用次数无关。
  *
- * `options.sinceMs` 保留签名但**本模块不再消费**：窗口起点仍由调用方
- * （`history-scan.ts` 的 `resolveHistoryScanWindowStartMs`）算好并作为 `windowStartAt`
- * 粘在状态里，只是不再用来过滤会话。保留形参是为了让窗口口径随时可接回，
- * 也让 `history-scan.resume.test.ts` 的「恢复批沿用同一起点」断言继续成立。
+ * ⚠️ **2026-10-31 现场事故二次修正：`sinceMs` 必须真的用来过滤。**
+ * 上一轮把 `sinceMs` 只保留签名、不消费，于是 1 分钟测试档下每轮都枚举**全部历史会话**，
+ * 同一批会话被反复送进审阅官 —— pptx 在 07:41~07:55 攒出 5 条重复 pending 提案。
+ * 现在恢复「上次扫描起点 → 本次扫描起点」的窗口语义：
+ *   · `sinceMs === undefined` ⇒ **首次扫描，全量**（需求方定案：「只有第一次打开的时候是扫全量」）；
+ *   · `sinceMs` 有值 ⇒ 只留 `updatedAtMs >= sinceMs` 的会话。
+ * 游标（`newestCursor`/`oldestCursor`）继续负责「上次评到哪」，两者叠加缺一不可：
+ * 窗口管「这段时间之后有没有新的」，游标管「这条评过没有」。
  */
 export function listHistoryScanCandidates(
   params: SkillHistoryScanScope,
-  _options: { sinceMs?: number } = {},
+  options: { sinceMs?: number } = {},
 ): SkillHistoryScanCandidate[] {
+  const sinceMs = options.sinceMs;
   const storePath = resolveSessionStorePathCore(params.config.session?.store, {
     agentId: params.agentId,
     ...(params.env ? { env: params.env } : {}),
   });
-  return listSessionTranscriptInstances({
+  const all = listSessionTranscriptInstances({
     agentId: params.agentId,
     storePath,
     readConsistency: "latest",
@@ -186,6 +199,11 @@ export function listHistoryScanCandidates(
       instanceId: sessionId,
       sessionKey,
       updatedAtMs,
-    }))
-    .toSorted(compareSkillHistoryScanCandidates);
+    }));
+  // 窗口过滤：`sinceMs === undefined` 是首次扫描（全量），否则只看窗口内的会话。
+  const scoped =
+    sinceMs === undefined
+      ? all
+      : all.filter((candidate) => candidate.updatedAtMs >= sinceMs);
+  return scoped.toSorted(compareSkillHistoryScanCandidates);
 }
