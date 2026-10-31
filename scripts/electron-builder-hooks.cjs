@@ -15,6 +15,7 @@ const { syncLocalOpenClawExtensions } = require('./sync-local-openclaw-extension
 const { packMultipleSources } = require('./pack-openclaw-tar.cjs');
 const { DIST_DIFFS_EXTENSION_DIR, DIST_EXTENSIONS_DIR, summarizeGatewayAsarEntries } = require('./openclaw-runtime-packaging.cjs');
 const { collectHostPeerLeftovers, measureDirectorySize } = require('./openclaw-plugin-host-peer-leftovers.cjs');
+const { verifyParserRuntime } = require('./verify-distillation-parser-runtime.cjs');
 
 function prepareWindowsExecutableResources(context) {
   return require('./configure-win-resource-editor.cjs').prepareWindowsExecutableResources(context);
@@ -965,6 +966,7 @@ async function beforePack(context) {
     // 六条 dist:mac* 命令里只有 dist:mac 有 predist 钩子，所以只能挂在这里。
     await require('./generate-mac-icon.js').generateMacIcon();
   }
+  verifyParserRuntime(context.packager.info.appDir);
   ensureBundledOpenClawRuntime(context);
   // Install skill dependencies first (for all platforms)
   installSkillDependencies();
@@ -1032,6 +1034,8 @@ async function beforePack(context) {
 }
 
 async function afterPack(context) {
+  const resourcesDir = context.packager.getResourcesDir(context.appOutDir);
+  verifyParserRuntime(path.join(resourcesDir, context.packager.config.asar === false ? 'app' : 'app.asar'));
   if (isWindowsTarget(context)) {
     const packagedPortableGitRoot = path.join(context.appOutDir, 'resources', 'mingit');
     const packagedBash = findPackagedBash(context.appOutDir);
