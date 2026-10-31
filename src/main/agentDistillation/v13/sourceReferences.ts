@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 
 import { EvidenceConfidence } from '../../../shared/agentDistillation/v13';
+import { splitDerivation, withDerivation } from '../v133/derivation';
 import type { EvidenceInput } from './evidence';
 
 export const sourceReferencePolicy = 'source-references-v1';
@@ -36,7 +37,12 @@ export function referenceIds(value: string): string[] | undefined {
 
 export function resolveSourceReferences(evidence: string, sources: EvidenceInput[]): SourceReference[] | undefined {
   const ids = referenceIds(evidence);
-  if (!ids) return;
+  if (!ids) {
+    if (/^(?:ev_|ref_)/.test(evidence.trim()) && !/[：:]/.test(evidence)) {
+      throw new Error(`Invalid evidence ID format: ${evidence.slice(0, 240)}; copy exact IDs from the supplied source catalog. This is an ID selection error, not a quote mismatch. Do not invent IDs or replace them with quoted text.`);
+    }
+    return;
+  }
   const catalog = new Map(sourceReferences(sources).map(reference => [reference.id, reference]));
   return ids.map(id => {
     const reference = catalog.get(id);
@@ -49,12 +55,20 @@ export function prepareReferenceFields(value: unknown, sources?: EvidenceInput[]
   if (Array.isArray(value)) return value.map(item => prepareReferenceFields(item, sources));
   if (!value || typeof value !== 'object') return value;
   const result = Object.fromEntries(Object.entries(value).map(([key, item]) => {
-    if (key === 'evidence' && Array.isArray(item) && item.every(entry => typeof entry === 'string')) return [key, item.join('｜')];
-    if (key === 'evidence' && typeof item === 'string') return [key, referenceIds(item)?.join('｜') ?? item];
+    if (key === 'evidence' && Array.isArray(item) && item.every(entry => typeof entry === 'string')) {
+      const entries = item.map(splitDerivation);
+      const kinds = [...new Set(entries.flatMap(entry => entry.kind ? [entry.kind] : []))];
+      if (kinds.length > 1) throw new Error('One derived field must use one derivation category');
+      return [key, withDerivation(kinds[0], entries.map(entry => entry.basis).join('｜'))];
+    }
+    if (key === 'evidence' && typeof item === 'string') {
+      const { kind, basis } = splitDerivation(item);
+      return [key, withDerivation(kind, referenceIds(basis)?.join('｜') ?? basis)];
+    }
     return [key, prepareReferenceFields(item, sources)];
   }));
   if (typeof result.evidence === 'string' && sources) {
-    const first = referenceIds(result.evidence)?.[0];
+    const first = referenceIds(splitDerivation(result.evidence).basis)?.[0];
     const reference = first ? sourceReferences(sources).find(item => item.id === first) : undefined;
     if (reference && typeof result.value === 'string') result.src = reference.src;
     if ((typeof result.value === 'string' || typeof result.action === 'string') && !Object.values(EvidenceConfidence).some(confidence => confidence === result.confidence)) result.confidence = EvidenceConfidence.Low;

@@ -10,6 +10,7 @@ import { DISTILLED_SKILL_PREFIX } from '../../shared/agentDistillation/contracts
 import { ComputerUseSkillId } from '../../shared/computerUse/constants';
 import type { TurnSkillIndexEntry } from '../../shared/skillRouting';
 import { SkillCatalog } from '../../shared/skills/constants';
+import { distilledSkillDisplayName } from '../../shared/skills/distilledNames';
 import { isComputerUseKitInstalled } from '../computerUse/computerUseKit';
 import { cpRecursiveAsync, cpRecursiveSync } from '../fsCompat';
 import { t } from '../i18n';
@@ -4148,7 +4149,7 @@ export class SkillManager {
       return {
         id,
         skillKey,
-        name,
+        name: distilledSkillDisplayName(name, frontmatter.nameEn, nameZh),
         description,
         enabled,
         isOfficial,

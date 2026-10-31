@@ -44,7 +44,7 @@ export function registerDistillationHandlers(deps: IntegrationDependencies): voi
   const assertAgentExists = (agentId: string): void => {
     if (!deps.agents.getAgent(agentId)) throw new DistillationError(DistillationErrorCode.NotFound);
   };
-  const profiles = new AgentProfileService({ ...deps, assertOwner: assertAgentExists }, store);
+  const profiles = new AgentProfileService({ ...deps, assertOwner: assertAgentExists, skillNames: () => deps.skills.listSkills() }, store);
   for (const agent of deps.agents.listAgents()) {
     try { profiles.recover(agent.id); }
     catch (error) { console.error(`[Distillation] Profile recovery failed for ${agent.id}`, error); }

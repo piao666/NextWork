@@ -3,6 +3,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
 import { AgentId } from '../shared/agent/constants';
+import type { DistillationJob } from '../shared/agentDistillation/contracts';
 import {
   APP_UPDATE_HEARTBEAT_INTERVAL_MS,
   APP_UPDATE_POLL_INTERVAL_MS,
@@ -18,7 +19,9 @@ import {
 } from '../shared/library/constants';
 import type { LibrarySessionRef } from '../shared/library/types';
 import { ProviderAuthType, ProviderName, ProviderRegistry } from '../shared/providers';
+import AgentDistillationJobs from './components/agent/AgentDistillationJobs';
 import AgentsView from './components/agent/AgentsView';
+import DistillationSuccessToast from './components/agent/DistillationSuccessToast';
 import { DEFAULT_SIDEBAR_WIDTH } from './components/agentSidebar/constants';
 import ForceExitDialog from './components/commandDispatcher/ForceExitDialog';
 import { CoworkView } from './components/cowork';
@@ -184,6 +187,9 @@ const App: React.FC = () => {
   const [settingsOptions, setSettingsOptions] = useState<SettingsOpenOptions & { requestId: number }>({ requestId: 0 });
 const [mainView, setMainView] = useState<'cowork' | 'skills' | 'scheduledTasks' | 'kits' | 'mcp' | 'agents' | 'sites' | 'library' | 'workshop'>('cowork');
   const [agentsMarketOpenRequestId, setAgentsMarketOpenRequestId] = useState(0);
+  const [recentDistillationJob, setRecentDistillationJob] = useState<DistillationJob | null>(null);
+  const [distillationSuccessJob, setDistillationSuccessJob] = useState<DistillationJob | null>(null);
+  const dismissDistillationSuccess = useCallback(() => setDistillationSuccessJob(null), []);
   const [libraryNavigationRequest, setLibraryNavigationRequest] = useState<{
     source: LibrarySourceFilter;
     requestId: number;
@@ -1912,6 +1918,10 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
           updateNotice={!isSidebarCollapsed && !isUpdateInteractionBlocked ? updateCard : null}
           hideLogin={enterpriseConfig?.ui?.login === 'hide'}
         />
+        <AgentDistillationJobs visible={!isSidebarCollapsed}
+          recentJob={recentDistillationJob} onSucceeded={setDistillationSuccessJob} />
+        {distillationSuccessJob && <DistillationSuccessToast key={distillationSuccessJob.id}
+          job={distillationSuccessJob} onDismiss={dismissDistillationSuccess} />}
         <div className="flex-1 min-w-0">
           <div
             data-skin-cowork-frame={mainView === 'cowork' ? 'true' : undefined}
@@ -1972,6 +1982,8 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
                     onShowCowork={handleShowCowork}
                     updateBadge={isSidebarCollapsed ? updateBadge : null}
                     forceMarketOpenRequestId={agentsMarketOpenRequestId}
+                    onDistillationStarted={setRecentDistillationJob}
+                    onDistillationSucceeded={setDistillationSuccessJob}
                   />
                 ) : mainView === 'workshop' ? (
                   <WorkshopView

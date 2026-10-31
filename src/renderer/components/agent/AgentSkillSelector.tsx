@@ -10,6 +10,7 @@ import {
 import { RootState } from '../../store';
 import EmployeeIcon from '../icons/EmployeeIcon';
 import { EmployeeIconName } from '../icons/employeeIconData';
+import { isAgentSkillSelected, selectedAgentSkillsFirst, toggleAgentSkill } from './agentSkillSelection';
 import EmployeeTaskErrorIcon from './EmployeeTaskErrorIcon';
 
 interface AgentSkillSelectorProps {
@@ -50,7 +51,7 @@ const AgentSkillSelector: React.FC<AgentSkillSelectorProps> = ({ selectedSkillId
 
   const filteredSkills = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return enabledSkills.filter((skill) => {
+    return selectedAgentSkillsFirst(enabledSkills.filter((skill) => {
       if (!q) return true;
       // 与首页技能弹窗同一套双语可搜索文本（en + zh + id），中英文都能命中
       const searchable = skillService.getInstalledSkillSearchableText(skill);
@@ -58,16 +59,8 @@ const AgentSkillSelector: React.FC<AgentSkillSelectorProps> = ({ selectedSkillId
         ? resolveInstalledSkillDescriptionSync(skillService.getLocalizedSkillDescription(skill.id, skill.name, skill.description, skill.descriptionZh))
         : '';
       return searchable.includes(q) || localizedDescription.toLowerCase().includes(q);
-    });
-  }, [enabledSkills, search, shouldUseFallbackDescription]);
-
-  const toggle = (skillId: string) => {
-    if (selectedSkillIds.includes(skillId)) {
-      onChange(selectedSkillIds.filter((id) => id !== skillId));
-    } else {
-      onChange([...selectedSkillIds, skillId]);
-    }
-  };
+    }), selectedSkillIds);
+  }, [enabledSkills, search, shouldUseFallbackDescription, selectedSkillIds]);
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -101,7 +94,7 @@ const AgentSkillSelector: React.FC<AgentSkillSelectorProps> = ({ selectedSkillId
         ) : (
           <div className="grid grid-cols-1 gap-3">
             {filteredSkills.map((skill) => {
-              const isSelected = selectedSkillIds.includes(skill.skillKey);
+              const isSelected = isAgentSkillSelected(skill, selectedSkillIds);
               const nameParts = skillService.resolveInstalledSkillNameParts(skill);
               const description = shouldUseFallbackDescription
                 ? resolveInstalledSkillDescriptionSync(skillService.getLocalizedSkillDescription(skill.id, skill.name, skill.description, skill.descriptionZh))
@@ -143,7 +136,7 @@ const AgentSkillSelector: React.FC<AgentSkillSelectorProps> = ({ selectedSkillId
                     aria-label={nameParts.zh || nameParts.en}
                     data-employee-skill-toggle="true"
                     aria-pressed={isSelected}
-                    onClick={() => toggle(skill.skillKey)}
+                    onClick={() => onChange(toggleAgentSkill(skill, selectedSkillIds))}
                     className={`absolute right-3.5 top-3.5 flex h-4 w-7 cursor-pointer items-center rounded-full transition-colors focus:outline-none ${
                       isSelected ? 'bg-primary' : 'bg-surface-raised'
                     }`}

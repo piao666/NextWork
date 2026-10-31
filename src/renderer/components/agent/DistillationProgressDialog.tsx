@@ -90,8 +90,8 @@ export default function DistillationProgressDialog({ job, onBackground, inline =
       </p>
       <p className="distillation-state-subtitle">{i18nService.t(`distillation.copy.${copy}.subtitle`)}</p>
     </div>
-    {background && <button className="distillation-state-continue" type="button" onClick={onBackground}>
+    <button className="distillation-state-continue" type="button" onClick={onBackground}>
       {i18nService.t('distillation.continueInBackground')}
-    </button>}
+    </button>
   </DistillationDialogFrame>;
 }

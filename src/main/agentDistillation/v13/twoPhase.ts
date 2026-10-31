@@ -7,8 +7,10 @@ import { writeProfileText } from '../safeFiles';
 import type { StoredJob } from '../store';
 import { experienceSupplementPolicy } from './experienceSupplement';
 import { runV13Pipeline, type V13Checkpoint } from './pipeline';
+import { initialProfileSources, settingsPriorityPolicy } from './settingsPriority';
 
 export interface TwoPhaseCheckpoint {
+  settingsPriorityPolicy?: string;
   base: V13Checkpoint;
   artifacts?: DistillationArtifacts;
   warnings?: string[];
@@ -17,6 +19,15 @@ export interface TwoPhaseCheckpoint {
 
 export async function runTwoPhasePipeline(options: Parameters<typeof runV13Pipeline>[0]): Promise<boolean> {
   const { stored, save, assertActive } = options;
+  assertActive();
+  if (initialProfileSources(stored.input.initialProfile).length && !stored.published && !stored.publicationPending
+    && stored.twoPhase?.settingsPriorityPolicy !== settingsPriorityPolicy) {
+    stored.twoPhase = { base: { slices: {}, profiles: {}, skills: {} }, settingsPriorityPolicy };
+    stored.v13 = stored.v13 ? { documents: stored.v13.documents, slices: {}, profiles: {}, skills: {} } : undefined;
+    stored.artifacts = undefined;
+    stored.job.pendingCapabilities = undefined;
+    save();
+  }
   const checkpoint = stored.twoPhase ??= { base: { slices: {}, profiles: {}, skills: {} } };
   if (!checkpoint.artifacts) {
     stored.job.phase = DistillationPhase.Base;
@@ -29,6 +40,7 @@ export async function runTwoPhasePipeline(options: Parameters<typeof runV13Pipel
     };
     save();
     const ready = await runV13Pipeline({ ...options, stored: draft, directory: path.join(options.directory, 'base'), save: saveBase,
+      deferModelRendering: stored.job.files.length > 0,
       stage: (stage, completed, total) => {
         draft.job.stage = stage;
         options.stage(stage, completed, total);

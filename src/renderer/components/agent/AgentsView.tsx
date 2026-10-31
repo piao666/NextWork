@@ -39,8 +39,8 @@ import Tooltip, { TooltipAppearance, TooltipPosition } from '../ui/Tooltip';
 import WindowTitleBar from '../window/WindowTitleBar';
 import AgentAvatar from './AgentAvatar';
 import AgentCollaborationSelector from './AgentCollaborationSelector';
-import AgentDistillationJobs from './AgentDistillationJobs';
 import AgentDistillCreateModal from './AgentDistillCreateModal';
+import AgentProfileMarkdownEditor from './AgentProfileMarkdownEditor';
 import AgentSettingsPanel from './AgentSettingsPanel';
 import AgentSkillSelector from './AgentSkillSelector';
 import DigitalTwinModelSelector from './DigitalTwinModelSelector';
@@ -57,6 +57,8 @@ interface AgentsViewProps {
   onShowCowork?: (options?: AgentSwitchOptions) => void;
   updateBadge?: React.ReactNode;
   forceMarketOpenRequestId?: number;
+  onDistillationStarted?: (job: DistillationJob) => void;
+  onDistillationSucceeded?: (job: DistillationJob) => void;
 }
 
 interface AgentSwitchOptions {
@@ -171,6 +173,8 @@ const AgentsView: React.FC<AgentsViewProps> = ({
   onShowCowork,
   updateBadge,
   forceMarketOpenRequestId,
+  onDistillationStarted,
+  onDistillationSucceeded,
 }) => {
   const isMac = window.electron?.platform === 'darwin';
   const isWindows = window.electron?.platform === 'win32';
@@ -193,9 +197,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
   const [isCreateOpen, setIsCreateOpen] = useState(false);
   const [settingsAgentId, setSettingsAgentId] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
-  const [createSuccessJob, setCreateSuccessJob] = useState<DistillationJob | null>(null);
   const [directCreatedAgentId, setDirectCreatedAgentId] = useState('');
-  const [recentDistillationJob, setRecentDistillationJob] = useState<DistillationJob | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [updatableEmployeeIds, setUpdatableEmployeeIds] = useState<Set<number>>(new Set()); // 可更新的员工ID集合
   const [batchUpdateConfirm, setBatchUpdateConfirm] = useState<{ show: boolean; count: number }>({ show: false, count: 0 }); // 批量更新确认对话�?
@@ -1284,11 +1286,9 @@ const AgentsView: React.FC<AgentsViewProps> = ({
       </div>
 
       {/* Modals */}
-      <AgentDistillationJobs visible={!settingsAgentId && !isCreateOpen}
-        recentJob={recentDistillationJob} onSucceeded={setCreateSuccessJob} />
       <AgentDistillCreateModal
-        onCreated={(agentId, job) => { if (job) setCreateSuccessJob(job); else setDirectCreatedAgentId(agentId); }}
-        onStarted={setRecentDistillationJob}
+        onCreated={(agentId, job) => { if (job) onDistillationSucceeded?.(job); else setDirectCreatedAgentId(agentId); }}
+        onStarted={onDistillationStarted}
         isOpen={isCreateOpen}
         onClose={() => setIsCreateOpen(false)}
       />
@@ -1456,9 +1456,9 @@ const AgentsView: React.FC<AgentsViewProps> = ({
       {feedback && <EmployeeFeedbackToast feedback={feedback} onDismiss={dismissFeedback} />}
 
       {/* 创建成功提示 */}
-      {(createSuccessJob || directCreatedAgentId) && (
-        <DistillationSuccessToast key={createSuccessJob?.id ?? directCreatedAgentId} job={createSuccessJob ?? undefined}
-          onDismiss={() => { setCreateSuccessJob(null); setDirectCreatedAgentId(''); }} />
+      {directCreatedAgentId && (
+        <DistillationSuccessToast key={directCreatedAgentId}
+          onDismiss={() => setDirectCreatedAgentId('')} />
       )}
     </div>
   );
@@ -2443,11 +2443,14 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
                     : { value: editedUserInfo, onChange: setEditedUserInfo, limit: 4000, placeholder: i18nService.t('employeeDistillUserDefault') };
               return (
                 <>
-                  <textarea
+                  <AgentProfileMarkdownEditor
+                    key={`${agent.id}:${settingsSubTab}`}
                     value={config.value}
                     disabled={saving || profileSnapshot?.agentId !== agent.id}
-                    onChange={(event) => config.onChange(event.target.value)}
-                    data-agent-form-field="true"
+                    onChange={config.onChange}
+                    label={i18nService.t(settingsSubTab === 'role' ? 'employeeDistillRole'
+                      : settingsSubTab === 'identity' ? 'employeeDistillIdentity'
+                        : settingsSubTab === 'soul' ? 'employeeDistillSoul' : 'employeeDistillUser')}
                     placeholder={config.placeholder}
                     maxLength={config.limit}
                   />

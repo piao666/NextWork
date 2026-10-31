@@ -28,7 +28,7 @@
 }
 
 .distillation-state-background { height: 270px; }
-.distillation-state-waiting { height: 226px; }
+.distillation-state-waiting { height: 270px; }
 .distillation-state-flask { display: block; width: 100px; height: 100px; margin: 24px auto 0; }
 .distillation-state-flask img { display: block; width: 100%; height: 100%; border-radius: 24px; object-fit: contain; }
 .distillation-state-copy { margin-top: 16px; padding: 0 16px; text-align: center; }
@@ -43,7 +43,7 @@
 .distillation-state-close:hover { filter: brightness(0.65); }
 .distillation-state-dialog button:focus-visible, .distillation-jobs button:focus-visible, .distillation-jobs-badge:focus-visible { outline: 2px solid #294afb; outline-offset: 3px; }
 .distillation-state-background:has([lang='en']) { height: auto; min-height: 270px; }
-.distillation-state-waiting:has([lang='en']) { height: auto; min-height: 226px; padding-bottom: 40px; }
+.distillation-state-waiting:has([lang='en']) { height: auto; min-height: 270px; }
 
 .distillation-success-toast { position: fixed; z-index: 10001; top: 70px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 12px; min-width: 152px; min-height: 56px; max-width: calc(100vw - 32px); padding: 16px 20px; border-radius: 8px; background: #ffffff; color: #181818; box-shadow: 0 0 10px rgba(0, 0, 0, 0.08); font: 400 16px/24px "PingFang SC", "Microsoft YaHei", sans-serif; pointer-events: none; }
 .distillation-success-toast img { flex: none; width: 20px; height: 20px; }

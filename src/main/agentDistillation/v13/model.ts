@@ -1,13 +1,19 @@
-import { z } from 'zod';
-
 import { DistillationErrorCode, DistillationLimits } from '../../../shared/agentDistillation/contracts';
 import { type ExtractionKey, V13Limits } from '../../../shared/agentDistillation/v13';
 import { checkCancelled, DistillationError, TruncatedModelOutputError } from '../errors';
 import type { GenerateText } from '../generation';
+import { derivationReferenceInstructions } from '../v133/derivation';
+import { effectiveV133Instructions } from '../v133/effectiveInstructions';
+import { v140DerivationInstructions } from '../v140/compatibility';
 import { bindPrompt, v13SafetyBoundary } from './binding';
+import { createModelReferences, modelReferenceInstructions } from './modelReferences';
+import { settingsPriorityForRequest, settingsPriorityInstructions } from './settingsPriority';
 import { applyStructuredRepair, parseModelJson, structuredRepairInstructions } from './structuredRepair';
+import { restoreUnchangedEvidenceLeaves, validationErrorDetail } from './validationFeedback';
 
 export interface ValidationFeedback { attempt: number; detail: string; extractionKey?: ExtractionKey }
+
+export const PromptOutputFormat = { Json: 'json', Markdown: 'markdown' } as const;
 
 export async function runPrompt<Result>(options: {
   generate: GenerateText; signal: AbortSignal; prompt: string; variables: Record<string, unknown>;
@@ -18,15 +24,25 @@ export async function runPrompt<Result>(options: {
   initialFeedback?: string;
   candidateInstructions?: string;
   onValidationError?: (feedback: ValidationFeedback) => void;
+  outputFormat?: typeof PromptOutputFormat[keyof typeof PromptOutputFormat];
+  attempts?: number;
+  allowDerivations?: boolean;
+  deferProfileCompletion?: boolean;
 }): Promise<Result> {
-  const instructions = `${v13SafetyBoundary}\n${options.prompt}\n${options.schema ?? ''}`;
-  const system = `${bindPrompt(instructions, Object.fromEntries(Object.keys(options.variables).map(key => [key, `从用户消息的 inputs.${key} 读取数据`])))}\n直接输出要求的结果，不输出推理过程或解释，不重复输入；JSON使用紧凑格式。`;
+  const priority = settingsPriorityForRequest(options.variables);
+  const variables = priority ? { ...options.variables, manualSettingsPriority: priority } : options.variables;
+  const markdown = options.outputFormat === PromptOutputFormat.Markdown;
+  const references = markdown ? undefined : createModelReferences(variables);
+  const derivationInstructions = options.deferProfileCompletion ? v140DerivationInstructions : derivationReferenceInstructions;
+  const rawInstructions = `${v13SafetyBoundary}\n${options.prompt}\n${options.schema ?? ''}${priority ? `\n${settingsPriorityInstructions}` : ''}${references ? `\n${modelReferenceInstructions}` : ''}${options.allowDerivations ? `\n${derivationInstructions}` : ''}`;
+  const instructions = options.allowDerivations && !options.deferProfileCompletion ? effectiveV133Instructions(rawInstructions) : rawInstructions;
+  const system = `${bindPrompt(instructions, Object.fromEntries(Object.keys(variables).map(key => [key, `从用户消息的 inputs.${key} 读取数据`])))}\n直接输出要求的结果，不输出推理过程或解释，不重复输入；${markdown ? '只输出 Markdown 文件正文，不包装为 JSON。' : 'JSON使用紧凑格式。'}`;
   let correction: { instruction: string; errors: string; previousOutput?: string } | undefined = options.initialCandidate === undefined ? undefined : {
     instruction: structuredRepairInstructions, errors: options.initialFeedback ?? 'Repair the reported fields only', previousOutput: JSON.stringify(options.initialCandidate),
   };
   let detail = '';
   let maxOutputTokens: number | undefined;
-  for (let attempt = 0; attempt < V13Limits.Attempts; attempt += 1) {
+  for (let attempt = 0; attempt < Math.max(1, Math.min(options.attempts ?? V13Limits.Attempts, V13Limits.Attempts)); attempt += 1) {
     checkCancelled(options.signal);
     let output = '';
     let responseReceived = false;
@@ -37,15 +53,19 @@ export async function runPrompt<Result>(options: {
         try { candidate = parseModelJson(correction.previousOutput); } catch { candidate = undefined; }
       }
       if (candidate !== undefined) repairBase = JSON.stringify(candidate);
-      output = await options.generate({ system: candidate === undefined ? system : `${system}\n\n${options.candidateInstructions ?? structuredRepairInstructions}`,
-        input: JSON.stringify(candidate === undefined ? { inputs: options.variables, correction }
-          : { inputs: options.variables, candidate, errors: correction?.errors }), signal: options.signal, attempt: attempt + 1,
+      const candidateInstructions = attempt === 0 && options.candidateInstructions ? options.candidateInstructions : structuredRepairInstructions;
+      const errors = correction?.errors && (references ? references.feedback(correction.errors) : correction.errors);
+      const input = candidate === undefined ? { inputs: variables, correction }
+        : { inputs: variables, candidate, errors };
+      output = await options.generate({ system: candidate === undefined ? system : `${system}\n\n${candidateInstructions}`,
+        input: JSON.stringify(references ? references.encode(input) : input), signal: options.signal, attempt: attempt + 1,
         extractionKey: options.extractionKey, ...(maxOutputTokens ? { maxOutputTokens } : {}) });
       responseReceived = true;
       checkCancelled(options.signal);
       if (Buffer.byteLength(output) > DistillationLimits.ModelResponseBytes) throw new Error('Output exceeds response limit');
+      if (references) output = JSON.stringify(references.decode(parseModelJson(output)));
       if (candidate !== undefined) {
-        output = JSON.stringify(applyStructuredRepair(candidate, parseModelJson(output)));
+        output = JSON.stringify(restoreUnchangedEvidenceLeaves(applyStructuredRepair(candidate, parseModelJson(output)), candidate));
         repairBase = undefined;
       }
       const result = await options.validate(output.trim().replace(/^```(?:json|markdown|md)?\s*\n/i, '').replace(/\n```$/, '').replace(/\r\n/g, '\n'));
@@ -56,8 +76,7 @@ export async function runPrompt<Result>(options: {
       if (!responseReceived && !(error instanceof TruncatedModelOutputError)) throw error;
       if (error instanceof DistillationError && error.code !== DistillationErrorCode.InvalidOutput && error.code !== DistillationErrorCode.UnresolvedConflict) throw error;
       if (!(error instanceof TruncatedModelOutputError) && options.shouldRepair && !options.shouldRepair(error)) throw error;
-      detail = error instanceof z.ZodError ? error.issues.map(issue => `${issue.path.join('.')}: ${issue.message}`).join('; ')
-        : error instanceof Error ? error.message : 'Invalid output';
+      detail = validationErrorDetail(error);
       if (repairBase && correction?.errors) detail = `${correction.errors}\nRepair response error: ${detail}`;
       options.onValidationError?.({ attempt: attempt + 1, detail: detail.slice(0, 1200), extractionKey: options.extractionKey });
       if (error instanceof TruncatedModelOutputError) {

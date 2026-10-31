@@ -13,7 +13,7 @@ const bullets = (items: string[]): string => (items.length ? items : ['(暂无)'
 const rules = (prefix: string, items: string[], start = 1): string => (items.length ? items : ['(暂无)'])
   .map((item, index) => `- [${prefix}-${String(index + start).padStart(2, '0')}] ${markdownText(item)}`).join('\n');
 
-export function renderDecisionArtifacts(extraction: ExtractionV13, agentId: string, sources: EvidenceInput[], files: DistillationFile[]): DistillationArtifacts {
+export function renderDecisionArtifacts(extraction: ExtractionV13, agentId: string, sources: EvidenceInput[], files: DistillationFile[], options: { includeCoverageGuard?: boolean } = {}): DistillationArtifacts {
   const executableSkills = extraction.skills.filter(isExecutableSkill);
   const executableIds = new Set(executableSkills.map(skill => skill.id));
   const identity = extraction.identity;
@@ -81,7 +81,7 @@ export function renderDecisionArtifacts(extraction: ExtractionV13, agentId: stri
     return { id, name: skill.name!.value, content, assets };
   });
   const artifacts = { files: { [ProfileFile.Identity]: identityText, [ProfileFile.Soul]: soulText, [ProfileFile.User]: userText,
-    [ProfileFile.Agents]: withCoverageGuard(agentsText, pendingTasks(extraction, true)) }, skills };
+    [ProfileFile.Agents]: options.includeCoverageGuard === false ? agentsText : withCoverageGuard(agentsText, pendingTasks(extraction, true)) }, skills };
   validateArtifacts(artifacts);
   return artifacts;
 }
