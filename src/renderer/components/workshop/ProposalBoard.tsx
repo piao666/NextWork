@@ -497,7 +497,8 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
             {displayProposalHeading(current)}
           </h2>
           {/* 中文名（设计稿里英文标题**下面**那行，2026-10-23 用户：「标题都改成英文」+ 截图）。
-              数据来源是 `skillName`：英文进了 `title`、中文留在 `skillName`（见 demoData 文件头）。
+              数据来源是 `skillName`：英文进了 `title`、中文留在 `skillName`
+              （口径出处见已删除的 demoData 文件头，2026-11-01 随假数据一起清掉）。
               规格是**从截图量的**（`d:/tmp/wsmeasure/cardtitle.png`，原图 3 倍放大）：
               字号 15px（中文字面高 ≈ 15px）、行高 24px、颜色比标题浅一档、比描述深一档
               ⇒ 取 文字/T3 `#585858`。**不写 `mt-*`**：量下来它紧贴标题行（标题行高 24px 已经把
