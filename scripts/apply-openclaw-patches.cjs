@@ -1896,6 +1896,16 @@ v20260801StrongPatchValidators['zzz-openclaw-skill-workshop-20261031-bugfixes.pa
     snippets: ['summary: Type.Optional(', 'Optional free-text closing note for action=complete'],
   },
   {
+    // 2026-11-01 二次现场（客户机 NextWorkTest 15:44:32）：修完 summary（上一条哨兵）
+    // 模型下一轮换 `note` 这个词自发汇报，又被 additionalProperties:false 拒、批次
+    // 收不了尾、工坊队列整挂。回退 = 同一类事故换个词复发。note 与 summary 同法收下。
+    file: 'src/agents/tools/skill-workshop-tool-schema.ts',
+    snippets: [
+      'note: Type.Optional(',
+      'same as summary under another common name',
+    ],
+  },
+  {
     // Bug 1 版本号接续：不再固定 v1，接着该技能既有历史往下排。
     file: 'src/skills/workshop/service-propose.ts',
     snippets: [

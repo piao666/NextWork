@@ -136,6 +136,21 @@ export function buildSkillWorkshopToolSchema(
             "Optional free-text closing note for action=complete (e.g. why nothing was learned). Accepted so a natural completion report does not fail validation; its content is not stored.",
         }),
       ),
+      // 2026-11-01 二次现场（客户机 NextWorkTest，15:44:32）：审阅官收尾给
+      // action=complete 自带的是 `note`（"Session 1 reviewed: wechat-article skill
+      // surgery + article production…"）而不是 summary —— 同一类「自发汇报字段」，
+      // additionalProperties:false 照样一票否决（must not have additional properties:
+      // "note"），complete 失败 ⇒ 批次收不了尾 ⇒ 工坊队列整挂（「已等待 34 分钟」卡死
+      // 的直接根因）。修 summary 时（a23850bd2）模型下一轮换了个词，说明这两个词在
+      // 模型语料里都是收尾的常用名 ⇒ 干脆都收下。照 skillName/summary 先例：schema
+      // 显式声明，handler 不消费其内容。上游没有这个属性，是二开加的；别删。
+      note: Type.Optional(
+        Type.String({
+          maxLength: 2000,
+          description:
+            "Optional free-text closing note for action=complete, same as summary under another common name. Accepted so a natural completion report does not fail validation; its content is not stored.",
+        }),
+      ),
       status: Type.Optional(
         stringEnum(SKILL_PROPOSAL_STATUSES, {
           description: "Optional proposal status filter for action=list.",

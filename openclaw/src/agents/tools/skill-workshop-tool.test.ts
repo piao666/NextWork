@@ -409,10 +409,13 @@ describe("skill_workshop tool", () => {
     // additionalProperties:false 拒在 handler 之外（"must not have additional
     // properties: \"summary\""）。schema 已显式收下——这里带上真实形态的 summary，
     // 再被拒此测试即红。
+    // 同日二次现场（客户机 NextWorkTest 15:44:32）：下一轮模型换了 `note` 这个词，
+    // 又被拒、批次挂死 ⇒ note 一并收下；complete 同时带两个汇报字段也要过。
     const complete = tool.execute("call-complete", {
       action: "complete",
       summary:
         "Session 1 is a routine weather Q&A: the model answered repeated requests with a single successful lookup. No proposal created.",
+      note: "Session 1 reviewed: wechat-article skill surgery + article production. No mutation.",
     });
     await Promise.resolve();
     expect(completions).toBe(0);

@@ -2,7 +2,7 @@ diff --git a/src/agents/tools/skill-workshop-tool-schema.ts b/src/agents/tools/s
 index beb492e41e..abcb16bc2e 100644
 --- a/src/agents/tools/skill-workshop-tool-schema.ts
 +++ b/src/agents/tools/skill-workshop-tool-schema.ts
-@@ -120,6 +120,22 @@ export function buildSkillWorkshopToolSchema(
+@@ -120,6 +120,37 @@ export function buildSkillWorkshopToolSchema(
          }),
        ),
        query: Type.Optional(Type.String({ description: "Optional query for action=list." })),
@@ -22,6 +22,21 @@ index beb492e41e..abcb16bc2e 100644
 +            "Optional free-text closing note for action=complete (e.g. why nothing was learned). Accepted so a natural completion report does not fail validation; its content is not stored.",
 +        }),
 +      ),
++      // 2026-11-01 二次现场（客户机 NextWorkTest，15:44:32）：审阅官收尾给
++      // action=complete 自带的是 `note`（"Session 1 reviewed: wechat-article skill
++      // surgery + article production…"）而不是 summary —— 同一类「自发汇报字段」，
++      // additionalProperties:false 照样一票否决（must not have additional properties:
++      // "note"），complete 失败 ⇒ 批次收不了尾 ⇒ 工坊队列整挂（「已等待 34 分钟」卡死
++      // 的直接根因）。修 summary 时（a23850bd2）模型下一轮换了个词，说明这两个词在
++      // 模型语料里都是收尾的常用名 ⇒ 干脆都收下。照 skillName/summary 先例：schema
++      // 显式声明，handler 不消费其内容。上游没有这个属性，是二开加的；别删。
++      note: Type.Optional(
++        Type.String({
++          maxLength: 2000,
++          description:
++            "Optional free-text closing note for action=complete, same as summary under another common name. Accepted so a natural completion report does not fail validation; its content is not stored.",
++        }),
++      ),
        status: Type.Optional(
          stringEnum(SKILL_PROPOSAL_STATUSES, {
            description: "Optional proposal status filter for action=list.",
@@ -29,7 +44,7 @@ diff --git a/src/agents/tools/skill-workshop-tool.test.ts b/src/agents/tools/ski
 index 22cbaf63c0..a9b0bb5588 100644
 --- a/src/agents/tools/skill-workshop-tool.test.ts
 +++ b/src/agents/tools/skill-workshop-tool.test.ts
-@@ -405,7 +405,15 @@ describe("skill_workshop tool", () => {
+@@ -405,7 +405,18 @@ describe("skill_workshop tool", () => {
        proposal_content: "# Checkpointed Learning\n\nFollow the workflow.\n",
      });
      await progressStarted;
@@ -38,10 +53,13 @@ index 22cbaf63c0..a9b0bb5588 100644
 +    // additionalProperties:false 拒在 handler 之外（"must not have additional
 +    // properties: \"summary\""）。schema 已显式收下——这里带上真实形态的 summary，
 +    // 再被拒此测试即红。
++    // 同日二次现场（客户机 NextWorkTest 15:44:32）：下一轮模型换了 `note` 这个词，
++    // 又被拒、批次挂死 ⇒ note 一并收下；complete 同时带两个汇报字段也要过。
 +    const complete = tool.execute("call-complete", {
 +      action: "complete",
 +      summary:
 +        "Session 1 is a routine weather Q&A: the model answered repeated requests with a single successful lookup. No proposal created.",
++      note: "Session 1 reviewed: wechat-article skill surgery + article production. No mutation.",
 +    });
      await Promise.resolve();
      expect(completions).toBe(0);
