@@ -93,8 +93,6 @@ import { OpenClawEnginePhase } from '../../../shared/openclawEngine/constants';
 import {
   SKILL_PROPOSAL_REVISION_CHANGED_CODE,
   SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS,
-  SKILL_WORKSHOP_SCAN_INTERVAL_MINUTE_OPTIONS,
-  MINUTES_PER_DAY,
   formatScanIntervalDays,
   type SkillHistoryScanResult,
   type SkillProposalInspectResult,
@@ -109,7 +107,6 @@ import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 import AdjustProposalDialog from './AdjustProposalDialog';
 import ProposalBoard from './ProposalBoard';
 import ProposalList from './ProposalList';
-import WorkshopDebugPanel from './WorkshopDebugPanel';
 import { BOARD_CARD_COLUMN_CLASS, countEvolvedSkills, countPending, dedupeProposals, displayProposalTitle, proposalDescriptionTranslationEntry } from './proposalView';
 
 interface WorkshopViewProps {
@@ -443,25 +440,15 @@ const STAT_VALUE_CLASS = 'text-[14px] font-medium leading-[20px] text-foreground
  * 现在它**已经落盘且生效**：选中写 `CoworkConfig.skillWorkshopScanIntervalDays`，
  * 由 `openclawConfigSync` 随 mode 一起下发。**别再当视觉件删掉。**
  *
- * 【2026-10-31】加 1/5/10 分钟的**调试档位**（需求方：「3，5，10 分钟的测试扫描时间，
- * 用来测长时间技能开启关闭的功能」，随后追改「把 3 分钟改成 1 分钟，我着急要」）。
- * 它们与天档共存于同一下拉，落的是**同一个字段**，
- * 只是值是小数天（1 分钟 = 1/1440 ≈ 0.000694 天）。引擎侧为此把该字段从「整数天」
- * 放宽成「0-30 的任意数」，并把「不足一天 = 关闭」的判定统一改成「只有 0 = 关闭」。
- * 分钟档是**一次性调试功能**，将来删的时候把 `SKILL_WORKSHOP_SCAN_INTERVAL_MINUTE_OPTIONS`
- * 这一段从数组里摘掉即可（引擎侧的放宽**不用回滚**，天档行为一个字没变）。
+ * 【2026-11-01】调试档位已删：1/5/10 分钟档（小数天落同一字段）连调试条一起移除，
+ * 引擎侧「0-30 任意数 + 只有 0 = 关闭」的放宽**保留不回滚**（天档行为不变）。当年
+ * 落盘的分钟级小数值由 coworkStore 读回时归一到 1 天（见 parseSkillWorkshopScanIntervalDays），
+ * 不会再到这里显示成「1分钟」。
  */
-const EVOLUTION_PERIODS: ReadonlyArray<{ days: number; label: string; debug: boolean }> = [
-  ...SKILL_WORKSHOP_SCAN_INTERVAL_MINUTE_OPTIONS.map((minutes) => ({
-    days: minutes / MINUTES_PER_DAY,
-    // 分钟档单独标「(调试)」：它是一次性测试档位，将来连调试条一起删。
-    label: `${minutes}分钟(调试)`,
-    debug: true,
-  })),
+const EVOLUTION_PERIODS: ReadonlyArray<{ days: number; label: string }> = [
   ...SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS.map((days) => ({
     days,
     label: `${days}天`,
-    debug: false,
   })),
 ];
 
@@ -1928,19 +1915,6 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                 这里原本的 ✕ 是弹窗形态的遗留，已去掉。 */}
           </div>
         </header>
-
-        {/* 【2026-10-31】调试条：直接摊开三类时间的**原始参数值**（扫描周期 / 上次关闭 /
-            上次扫描）。需求方原话：「要能直接看到这块的参数数据」「普通用户要能看到，
-            这反正是调试测试功能，回头咱还会删除的」。⇒ **不加任何门槛、不折叠**。
-            删除方式与全部口径见 WorkshopDebugPanel.tsx 文件头。
-            放在 header 之后、内容区之前：它属于「页面级参数」而不是某个 tab 的内容。 */}
-        <WorkshopDebugPanel
-          scanIntervalDays={evolutionPeriodDays}
-          autonomousEnabled={autonomousOn}
-          lastDisabledAt={settings?.lastDisabledAt ?? ''}
-          lastScanAt={history?.lastScanAt}
-          hasScanned={Boolean(history?.hasScanned)}
-        />
 
         {/* 内容区列容器：`flex-1` 吃掉剩余高度。
             **2026-10-23 去掉了左右内边距（原 `px-6 max-[960px]:px-4`）**：左右那 24px
