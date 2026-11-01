@@ -1,5 +1,54 @@
+diff --git a/src/skills/workshop/experience-review-default.ts b/src/skills/workshop/experience-review-default.ts
+index ee9bc9db37..67b2eddb4d 100644
+--- a/src/skills/workshop/experience-review-default.ts
++++ b/src/skills/workshop/experience-review-default.ts
+@@ -1,29 +1,19 @@
+-import {
+-  createSkillExperienceReviewScheduler,
+-  type ExperienceReviewCandidate,
+-  prepareSkillExperienceReviewCandidate,
+-  runSkillExperienceReview,
+-  type SkillExperienceReviewParams,
+-} from "./experience-review.js";
++// 2026-11-01 需求方口径（自开发第一天即要求，此前漏做）：技能自进化**只保留定时
++// 历史扫描**（cron + 进工坊页触发，见 history-scan.ts / skill-history-scan-monitor.ts），
++// 每轮对话结束即触发的「即时经验审阅」整体下线。
++//
++// 本文件是该链路的**唯一生产收口点**：embedded（attempt-finalize）与 CLI
++// （cli-run-transcript）两条 agent_end 路径都汇聚到 scheduleSkillExperienceReview，
++// 这里变 no-op 后，experience-review.ts 的调度器不再被任何生产入口调用
++// （单测直接测 createSkillExperienceReviewScheduler，不经此文件，不受影响；
++// experience-review.ts 及其提示词文件保留为死代码，不再动它的 patch）。
++import { createSubsystemLogger } from "../../logging/subsystem.js";
++import type { SkillExperienceReviewParams } from "./experience-review.js";
+ 
+-const defaultScheduler = createSkillExperienceReviewScheduler({
+-  isSystemActive: async () => {
+-    const [{ getActiveEmbeddedRunCount }, { getActiveReplyRunCount }] = await Promise.all([
+-      import("../../agents/embedded-agent-runner/active-run-projections.js"),
+-      import("../../auto-reply/reply/reply-run-registry.js"),
+-    ]);
+-    // The embedded count already folds in reply-backed runs. Keep the direct
+-    // reply check explicit so this idle gate cannot regress if that contract changes.
+-    return getActiveEmbeddedRunCount() > 0 || getActiveReplyRunCount() > 0;
+-  },
+-  prepareReview: async (candidate: ExperienceReviewCandidate) => {
+-    const { getRuntimeConfig } = await import("../../config/config.js");
+-    return prepareSkillExperienceReviewCandidate(candidate, getRuntimeConfig());
+-  },
+-  runReview: runSkillExperienceReview,
+-});
++const log = createSubsystemLogger("skills/workshop");
+ 
+-/** Queues a conservative, post-run learning review after the agent system becomes idle. */
++/** No-op since 2026-11-01: per-turn experience review is removed; history-scan-only. */
+ export function scheduleSkillExperienceReview(params: SkillExperienceReviewParams): void {
+-  defaultScheduler.schedule(params);
++  void params;
++  log.debug("experience review disabled: reason=route-removed (history-scan-only)");
+ }
 diff --git a/src/skills/workshop/experience-review-prompt.ts b/src/skills/workshop/experience-review-prompt.ts
-index 5ae17a18a..9fb6f6617 100644
+index 5ae17a18a5..9fb6f66173 100644
 --- a/src/skills/workshop/experience-review-prompt.ts
 +++ b/src/skills/workshop/experience-review-prompt.ts
 @@ -40,7 +40,7 @@ function renderExistingSkillsSection(
@@ -29,7 +78,7 @@ index 5ae17a18a..9fb6f6617 100644
        ? `\nInterrupted run (stopped before completion): ${candidate.ctx.runId ?? "unknown"}`
        : "",
 diff --git a/src/skills/workshop/experience-review.test.ts b/src/skills/workshop/experience-review.test.ts
-index 0bdc174bf..46b6e6907 100644
+index 0bdc174bf5..46b6e69078 100644
 --- a/src/skills/workshop/experience-review.test.ts
 +++ b/src/skills/workshop/experience-review.test.ts
 @@ -544,8 +544,9 @@ describe("skill experience review prompt", () => {
@@ -45,7 +94,7 @@ index 0bdc174bf..46b6e6907 100644
      expect(prompt).toContain("- local-notes — Local workflow (user-authored)");
      expect(prompt).not.toContain("Trajectory:");
 diff --git a/src/skills/workshop/experience-review.ts b/src/skills/workshop/experience-review.ts
-index 7be8dc38a..624343bf7 100644
+index 7be8dc38af..624343bf79 100644
 --- a/src/skills/workshop/experience-review.ts
 +++ b/src/skills/workshop/experience-review.ts
 @@ -484,6 +484,9 @@ async function runSkillExperienceReviewInner(
@@ -59,7 +108,7 @@ index 7be8dc38a..624343bf7 100644
            skillWorkshopProposalMutationBudget: proposalMutationBudget,
            skillWorkshopOrigin: {
 diff --git a/src/skills/workshop/history-scan-candidates.ts b/src/skills/workshop/history-scan-candidates.ts
-index 3a609efac..fc8c07a40 100644
+index 3a609efacb..fc8c07a40f 100644
 --- a/src/skills/workshop/history-scan-candidates.ts
 +++ b/src/skills/workshop/history-scan-candidates.ts
 @@ -15,8 +15,6 @@ import type {
@@ -158,7 +207,7 @@ index 3a609efac..fc8c07a40 100644
 +  return scoped.toSorted(compareSkillHistoryScanCandidates);
  }
 diff --git a/src/skills/workshop/history-scan-prompt.ts b/src/skills/workshop/history-scan-prompt.ts
-index 573ce2556..5e83b9bbd 100644
+index 573ce25561..5e83b9bbd3 100644
 --- a/src/skills/workshop/history-scan-prompt.ts
 +++ b/src/skills/workshop/history-scan-prompt.ts
 @@ -8,9 +8,54 @@ export type SkillHistoryScanPromptSession = {
@@ -234,7 +283,7 @@ index 573ce2556..5e83b9bbd 100644
      `Sessions reviewed: ${params.sessions.length}`,
      "",
 diff --git a/src/skills/workshop/history-scan-review.ts b/src/skills/workshop/history-scan-review.ts
-index 721a8dd5d..d723493a6 100644
+index 721a8dd5d7..d723493a61 100644
 --- a/src/skills/workshop/history-scan-review.ts
 +++ b/src/skills/workshop/history-scan-review.ts
 @@ -44,6 +44,17 @@ export async function runSkillHistoryScanReview(params: {
@@ -264,7 +313,7 @@ index 721a8dd5d..d723493a6 100644
        provider: modelRef.provider,
        model: modelRef.model,
 diff --git a/src/skills/workshop/history-scan.test.ts b/src/skills/workshop/history-scan.test.ts
-index f5e9f38f1..0078d9627 100644
+index f5e9f38f12..0078d96274 100644
 --- a/src/skills/workshop/history-scan.test.ts
 +++ b/src/skills/workshop/history-scan.test.ts
 @@ -690,25 +690,22 @@ describe("Skill Workshop history scan window", () => {
@@ -301,7 +350,7 @@ index f5e9f38f1..0078d9627 100644
  
    it("reuses the sticky start verbatim, without stacking the overlap again", () => {
 diff --git a/src/skills/workshop/service-propose.ts b/src/skills/workshop/service-propose.ts
-index 83505a85a..3265c34d1 100644
+index 83505a85a4..3265c34d1a 100644
 --- a/src/skills/workshop/service-propose.ts
 +++ b/src/skills/workshop/service-propose.ts
 @@ -9,12 +9,13 @@ import {
@@ -343,7 +392,7 @@ index 83505a85a..3265c34d1 100644
      draftHash,
      target: {
 diff --git a/src/skills/workshop/store.ts b/src/skills/workshop/store.ts
-index 09d98ed0a..2becac5cf 100644
+index 09d98ed0a4..2becac5cf5 100644
 --- a/src/skills/workshop/store.ts
 +++ b/src/skills/workshop/store.ts
 @@ -232,6 +232,48 @@ export async function readSkillProposalRecord(

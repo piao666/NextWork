@@ -1891,6 +1891,17 @@ v20260801StrongPatchValidators['zzz-openclaw-skill-workshop-20261031-bugfixes.pa
     ],
   },
   {
+    // 2026-11-01 需求方口径：即时经验审阅（每轮对话结束触发）整体下线，只保留定时
+    // 历史扫描。本文件是该链路唯一生产收口点 —— embedded 与 CLI 两条 agent_end 路径
+    // 都汇聚到 scheduleSkillExperienceReview。回退 = 每轮结束又开审阅（烧 token +
+    // 同会话反复送审），正是「测一小时零进化却看不到原因」期间一直在暗中跑的那条路。
+    file: 'src/skills/workshop/experience-review-default.ts',
+    snippets: [
+      'experience review disabled: reason=route-removed (history-scan-only)',
+    ],
+    forbiddenSnippets: ['defaultScheduler.schedule(params)'],
+  },
+  {
     // Bug 2（体验审阅侧）：denyCreate 这条路原来没传，模型能编出新技能。
     file: 'src/skills/workshop/experience-review.ts',
     orderedSnippets: [

@@ -47,14 +47,11 @@
  *   【2026-10-26 已接真】它写 `CoworkConfig.skillWorkshopScanIntervalDays`，一路下发到引擎的
  *   `skills.workshop.autonomous.historyScanIntervalDays` —— **这才是「扫不扫」的唯一开关**
  *   （0 = 不扫，连 cron job 都不排）。此前它只是个不落盘的视觉件（可选值见 EVOLUTION_PERIODS）。
- * - ✅ **开关「开着」= 一直在扫**（2026-10-26 用户定案，当天两次纠正后的最终口径）。
- *   用户原话：「**只要自进化的 switch 开启，里面就调用扫描**」「**我们默认的第一天周期就是当前
- *   状态一直扫描，只要他不关闭**」「**一天给我改成实时的**」「如果引擎启动中发现已经开启，
- *   但是这块扫描默认一天，你告诉我说拿不到数据？**这肯定不合理啊**？」
- *   ⇒ 触发条件**不再绑「拨开关」这个动作**，改绑「开关处于开着」这个状态，一共三条路：
- *     ① 拨开那一刻（`commitAutonomous` 成功返回后补一枪，都走 `'newer'`）。
- *     ② 带着开关启动 / 重新进工坊页（`settings.autonomousEnabled === true` 即补，`'newer'`）。
- *     ③ 周期选「1 天」时的**实时循环**（每 5 分钟一枪，静默）—— 「1天」这一档就是「实时」。
+ * - 【2026-11-01 用户定案（终版）】**扫描触发点只有两个**：拨开自主进化开关那一刻
+ *   （`commitAutonomous` 成功返回后补一枪，固定 `'newer'`）+ 引擎侧 cron 定时
+ *   （`historyScanIntervalDays`）。此前的「带开关启动 / 重新进工坊页补一枪」
+ *   （2026-10-26 口径 ②）与「1 天档实时循环」（口径 ③）均已删除。
+ *   用户原话：「没有进工坊页的条件，触发扫描只有打开自进化开关和定时扫描」。
  *   ⚠️ **方向固定 `'newer'`**：用户要的是「点开启就扫到**我刚才那段对话**里的技能」。
  *   引擎默认的三态在 `hasMore=true` 时给 `'older'`，而 older **只取比 oldestCursor 更旧**的
  *   会话，刚聊的在 `newestCursor` 之后 ⇒ 够不着，这正是「开着也扫不到 docx」的根因。
@@ -515,24 +512,8 @@ const EVOLUTION_PERIODS: ReadonlyArray<{ days: number; label: string; debug: boo
  */
 const formatEvolutionPeriod = formatScanIntervalDays;
 
-/**
- * 进这个页面时补那一枪的**短防抖**（2026-10-26 立，2026-10-27 改）。
- *
- * 2026-10-27 用户定案（二）原话：「**我要点击：进化工坊菜单的时候就要触发**」「**不点不触发**」。
- * ⇒ **这是现在全应用唯一的「一直扫」入口**，自动循环已整段删除（App.tsx 那边的常驻定时器没了）。
- *
- * 两道旧闸的下场：
- * - 引擎侧 `lastScanAt` 新鲜度（5 分钟）⇒ 已删。它让「进页面常常一枪都不发」。
- * - 本会话尝试间隔 ⇒ **保留，但从 10 秒收紧到 3 秒**。它挡的不是「重复点击」而是
- *   `loadHistory()` 每次都换新对象导致 effect 依赖抖动 ⇒ **没有它就会「取历史→触发→取历史」死循环**。
- *   3 秒对「点一下切走再点回来」足够短，又不会让死循环跑起来。
- *
- * 短防抖是安全的：真撞上引擎硬重启时 `runHistoryScanOnce` 会返回 `engineNotReady`，
- * 由 `runInitialScanWhenReady` 的轮询接手，不会丢。
- *
- * **必须声明在组件外**：声明在组件体内会被 `react-hooks/exhaustive-deps` 当成缺失依赖报警。
- */
-const INITIAL_SCAN_DEBOUNCE_MS = 3_000;
+// 【2026-11-01 已删除】「进页面补一枪」连同其 3 秒短防抖（原 INITIAL_SCAN_DEBOUNCE_MS）
+// 一起下线 —— 用户定案：触发点只剩「拨开开关 + 引擎 cron」，见组件内定案注释。
 
 const WorkshopView: React.FC<WorkshopViewProps> = ({
   resolveRevisionSession,
@@ -931,21 +912,16 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
   /**
    * 发一次历史扫描。
    *
-   * 【2026-10-26 更新：调用方现在有三条路，方向口径也变了】
-   * - ① 拨开自主进化那一刻（`commitAutonomous` → `runInitialScanWhenReady`）
-   * - ② 带着开关启动 / 重新进工坊页（下面那个 switch-on effect → `runInitialScanWhenReady`）
-   * - ③ ~~周期选「1 天」时的常驻实时循环~~ —— **2026-10-27 已整段删除，别再复活**。
-   *   用户原话：「**我要点击：进化工坊菜单的时候就要触发**」「**不点不触发**」——
-   *   他要的是**动作触发**，不是周期触发。当时先挪到 `App.tsx` 顶层（本想让它切到对话页也不停），
-   *   随后被用户否决，连 `App.tsx` 那个常驻定时器一起删干净了。
-   * ①② **一律走 `'newer'`**，理由见下方 `directionOverride` 那段注释；
-   * 原来那句「调用方只有拨开开关那一条路」已经作废。
+   * 【2026-11-01 用户定案（终版）】调用方**只有一条路**：拨开自主进化那一刻
+   * （`commitAutonomous` 成功返回后 → `runInitialScanWhenReady`，固定 `'newer'`）。
+   * 其余时间扫描由引擎侧 cron 定时负责（`historyScanIntervalDays`）。
+   * 此前的 ②「带开关启动 / 重新进工坊页补一枪」与 ③「1 天档实时循环」均已删除
+   * （用户原话：「没有进工坊页的条件，触发扫描只有打开自进化开关和定时扫描」）。
    *
-   * ⚠️ **`silent` 参数现在没有任何调用方传 `true`**（唯一的甲方是上面那个已删的实时循环）。
-   * 留着它是因为 API 形状合理、且内部两处 `notify` 都受它管辖；但**别据此以为「后台静默扫描」
-   * 还存在** —— 现在应用里唯一会发起扫描的动作就是「进工坊页面」这一个。
-   * 顶栏那个手动「立即扫描」按钮 2026-10-26 已按用户要求删掉
-   * （原话「只要自进化的 switch 开启，里面就调用扫描」）—— **别再第三次加回来**。
+   * ⚠️ **`silent` 参数现在没有任何调用方传 `true`**（唯一的甲方是已删的实时循环）。
+   * 留着它是因为 API 形状合理、且内部两处 `notify` 都受它管辖；但**别据此以为
+   * 「后台静默扫描」还存在** —— 现在应用里唯一会发起扫描的动作就是拨开开关。
+   * 顶栏那个手动「立即扫描」按钮 2026-10-26 已按用户要求删掉 —— **别再第三次加回来**。
    *
    * 不弹「正在扫描历史会话…」：拨开开关那一刻界面刚弹过「已开启自主进化」，而 notify 是
    * 单条 toast，后一条会把前一条盖掉。
@@ -1123,77 +1099,30 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
   };
 
   /**
-   * 开关「开着」本身就是触发条件（2026-10-26 用户定案）。
+   * 【2026-11-01 用户定案（终版）】**扫描触发点只有两个**：
+   *   ① 拨开自主进化开关那一刻（`commitAutonomous` 成功返回后补一枪，`'newer'`）；
+   *   ② 引擎侧定时 cron（`historyScanIntervalDays`，见 skill-history-scan-monitor.ts）。
    *
-   * 用户原话：「**只要自进化的 switch 开启，里面就调用扫描**」「如果引擎启动中发现已经开启，
-   * 但是这块扫描默认一天，你告诉我说拿不到数据？**这肯定不合理啊**？」——
-   * 上一版只把补枪绑在 `commitAutonomous` 的「关→开」那个边沿上，**重启后开关本来就是开的**
-   * 就永远不补，正是他抱怨的「一直开着却拿不到数据」。
-   *
-   * 现在只剩一道闸：
-   * - **闸①（本会话尝试间隔）**：`loadHistory()` 每次都换新对象 ⇒ effect 的 `history` 依赖
-   *   每次都会变；没有这道闸就是「取历史 → 触发 → 取历史 → 触发」的死循环。
-   *
-   * ~~闸②（引擎侧 lastScanAt 新鲜度）~~ **2026-10-27 已删**：用户原话「或者点击这个菜单：
-   * 进化工坊的时候更新一下啊」。那道闸本意是防「切一次页面扫一次」，实测后果是进页面常常
-   * 一枪都不发。现在每次重新挂载都补一枪，只留 `INITIAL_SCAN_DEBOUNCE_MS` 短防抖挡连发。
-   *
-   * ⚠️ **`document.hidden` 故意不判**：这是「用户离开工坊页之后就不扫了」之外的**第二**重限制，
-   * 叠上去会让「一直扫」名不副实。跨页面/跨重启的持续性现在由 App.tsx 的常驻定时器 +
-   * 引擎侧周期任务共同负责，本组件不再承担。
-   *
-   * 间隔常量 `INITIAL_SCAN_DEBOUNCE_MS` 声明在**组件外**，理由见那边的注释。
+   * 此前这里还有一个「带开关启动 / 重新进工坊页就补一枪」的 effect —— **已整段删除**。
+   * 删除理由（用户原话）：「没有进工坊页的条件，触发扫描只有打开自进化开关和定时扫描」。
+   * 连带行为变化（**刻意接受**）：带着开关重启客户端后，客户端不再补枪，扫描由引擎
+   * cron 接管 —— 分钟档下几秒内就会触发；1 天档下要等哈希锚点相位（最坏接近一个周期）。
+   * 同一天更早的「进工坊页就触发」口径（见 `App.tsx` 顶部的定案注释）同步作废。
    */
-  const lastInitialScanAttemptRef = useRef(0);
-  // effect 里要调 `runInitialScanWhenReady`，但它是每渲染重建的普通函数，直接进 deps 会每次
-  // 渲染都重跑。用 ref 拿最新一份，deps 里只留真状态。
-  const runInitialScanWhenReadyRef = useRef(runInitialScanWhenReady);
-  runInitialScanWhenReadyRef.current = runInitialScanWhenReady;
 
-  // ⚠️ **这两个 ref 从 commitAutonomous 那边挪上来了**（原来在它紧上面）。挪的原因：
-  // 下面两个 effect 都要拿 `autonomousSyncedRef` 当闸，而 effect 的回调虽然晚于整段渲染执行、
-  // 不会真踩 TDZ，但把闸的声明留在 200 行之后没法读。语义一个字没改，`handleToggleAutonomous` /
-  // `commitAutonomous` 用的还是同两个 ref。
-  //
-  // 【为什么闸必须是它、不能直接用 `settings.autonomousEnabled`】`handleToggleAutonomous` 是
-  // **乐观更新**（本地立刻拨、不等 IPC），而引擎那边要过 1 秒防抖 + 一次**约 48 秒的硬重启**
-  // （实测 15:52:20 → 15:53:09 = 48620ms）。effect 若跟着乐观值走，就会在重启前把扫描发出去，
-  // 而「有活跃任务就推迟重启」那条护栏**对扫描无效**（扫描不占 activeTurn，见
-  // runInitialScanWhenReady 的注释）⇒ 这一枪必被紧随的重启掐死。
-  // `autonomousSyncedRef.current` 才是「引擎真正确认过的值」：拨动瞬间两者不等 ⇒ effect 让路，
-  // 由 `commitAutonomous` 在 setSettings 返回后自己补那一枪；启动时 loadSettings 直接把它写成
-  // 引擎值 ⇒ 两者相等 ⇒ effect 放行，这正是用户要的「引擎启动中发现已经开启也要扫」。
+  // `autonomousSyncedRef`：引擎真正确认过的开关值，是 commitAutonomous「拨回原值零请求」
+  // 的判据（loadSettings 启动时写一次、setSettings 成功后写一次）。
+  // 历史包袱说明：它曾经还兼着「乐观窗口让路」闸——switch-on effect 已于 2026-11-01 删除后
+  // 这个用途没了，但「拨来拨去拨回原值 = 零请求零重启」这个用途仍在，ref 保留。
   const autonomousSyncedRef = useRef<boolean | null>(null);
   const toggleDebounceRef = useRef<number | null>(null);
 
-  useEffect(() => {
-    if (!settings?.autonomousEnabled) return;
-    if (settings.autonomousEnabled !== autonomousSyncedRef.current) return; // 乐观窗口内，让路
-    if (!history) return; // 引擎侧状态还没回来，判不了「刚扫过没有」，等下一轮
-    const now = Date.now();
-    // 【2026-10-27 用户定案】原话：「或者点击这个菜单：进化工坊的时候更新一下啊」。
-    // 旧版这里还有第二道闸 —— 引擎侧 `lastScanAt` 5 分钟内就跳过（当时的理由见下方
-    // 「闸②」那段，为的是防「切一次页面扫一次」）。实测后果是用户进工坊**常常毫无反应**，
-    // 正是他抱怨的。现在改成：**每次重新进页面都补一枪**，只留一个很短的防抖，
-    // 挡住快速来回切页面时的连发；不再看引擎侧新鲜度。
-    if (now - lastInitialScanAttemptRef.current < INITIAL_SCAN_DEBOUNCE_MS) return;
-    lastInitialScanAttemptRef.current = now;
-    void runInitialScanWhenReadyRef.current();
-  }, [settings?.autonomousEnabled, history]);
+  // 【2026-11-01 已删】这里曾是「带开关启动 / 重新进工坊页就补一枪」的 effect
+  // （连 `lastInitialScanAttemptRef` / `runInitialScanWhenReadyRef` 一起删了）。
+  // 触发点现只剩两个：拨开开关（commitAutonomous）+ 引擎 cron。见上方定案注释。
 
-  /**
-   * 「1 天档实时循环」**已于 2026-10-27 挪到 `App.tsx` 的常驻定时器**。
-   *
-   * 用户原话：「我现在要求，只要一天的时候，自动开关开在这里就要实时的扫描懂么？」
-   * 旧版这个 `useEffect` 有个硬边界：`App.tsx` 是
-   * `mainView === 'workshop' ? <WorkshopView/> : <CoworkView/>` 的条件渲染，
-   * **切到对话页就卸载** ⇒ 定时器跟着死，「一直扫」名不副实。
-   *
-   * 现在定时器挂在 App 顶层（不随页面切换卸载），每 tick 现读
-   * `skillWorkshop.getSettings()` 判「开 + 1 天」再发 `historyScan({ direction: 'newer' })`。
-   * 代价可忽略：没有新会话时引擎在 `batch.sessions.length === 0` 处 early return，
-   * **不解析模型、不产生 LLM 调用**。理由与完整注释见 `App.tsx` 里那段。
-   */
+  // 【2026-11-01 已删】这里曾是「1 天档实时循环」的注释位（描述也已过时：App.tsx 的
+  // 常驻定时器 2026-10-27 就删了）。扫描触发点只剩：拨开开关 + 引擎 cron。
   // 已装技能表就绪后再算一次：技能名与描述的中文**头一层都从这张表取**（nameZh /
   // descriptionZh，见 proposalView 那两条 display 函数），表没加载完时两处都会退成英文。
   // loadSkills 内部有 promise 去重，这里重复调用不产生多余请求；译名/描述落地另有
@@ -1506,9 +1435,8 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
       // **硬重启**，实测 48.6 秒）已经走完，此刻发扫描才不会被重启掐死 —— 引擎内部的扫描 run
       // 不算「活跃任务」，重启不会为它让路（详见 runInitialScanWhenReady 的注释）。
       // 【2026-10-26 方向定案】固定 `'newer'` —— 用户要的是「点开启就扫到我刚聊的那段对话」，
-      // 理由见 runInitialScanWhenReady 里那段注释。上面那个 switch-on effect 因为
-      // `autonomousSyncedRef` 此刻才被写成 next，赶不上这一次（它的 deps 里没有这个 ref），
-      // 所以这一枪**不能删**，否则拨开这条路上就没人发了。
+      // 理由见 runInitialScanWhenReady 里那段注释。【2026-11-01 起】这是客户端**唯一**的
+      // 扫描发起点（switch-on effect 已删），删掉这枪拨开开关就没人扫了。
       if (next) void runInitialScanWhenReady();
       // 成功不再弹：提示已经在点击那一刻弹过了（见 handleToggleAutonomous）；
       // 这里失败时仍弹错误（乐观提示 + 失败报错并存，好过静默失败）。
