@@ -372,41 +372,6 @@ const BANNER_DARK_IMAGE = `${import.meta.env.BASE_URL}skill/baninerBlack.webp`;
 const ILLUSTRATION_IMAGE = `${import.meta.env.BASE_URL}skill/IdentIficon.webp`;
 
 /**
- * **临时调试开关 —— 当前为 `false`（2026-10-29 第五轮调完，按用户要求已关回）**。
- *
- * 为 `true` 时把引擎返回的提案列表**在界面层当空**（一次 IPC 照发、引擎侧数据一条没动），
- * 让「待处理」落到空态。它已经用过五轮，每轮都由用户点名开关：
- *   · 第一轮调 `WorkshopScanningStage` 那套「文案轮播 + 扫描动画」的样式 ——
- *     「这块样式调试完了，我们把这块的空数据赋值写死的先关闭吧」；
- *   · 第二轮看空态插画那套 ——「好了，关闭这个设置。代码赋值空的改回来」；
- *   · 第三轮（2026-10-29）改扫描舞台（深色换 `scanningBlack` 那支素材、画面遮罩、
- *     文案卡深色底色与白字）——「这个界面，有个数据控制，我现在要调整样式，你把这块赋值为空」，
- *     调完「这块样式调整好了，你把这块的，上面数据空赋值改回吧」；
- *   · 第四轮（2026-10-29，素材转成动画 WebP 之后）——「还是把数据给我设置成空，不然看不到」，
- *     提交时漏关了一次，用户当场指出「空数据的赋值去掉了么？没去改」，随即改回 `false`；
- *   · 第五轮（2026-10-29）——「进化工坊这块显示，数据赋值为空大哥」，重新置 `true`；
- *     改完「扫描没数据改成展示扫描舞台」之后，用户说「数据空的改回来」，随即关回 `false`。
- *
- * ⚠️ 它能落到**两套**完全不同的空态，取决于顶栏「自主进化」开关：
- *   · 开关**关** ⇒ `ProposalBoard` 走「开启自主进化，让经验沉淀为SKILL」那套（插画
- *     `normal.webp` / `normalBlack.webp` + 92×36 的「开启」实心按钮）；
- *   · 开关**开** ⇒ 走 `WorkshopScanningStage`（文案轮播 + 扫描动画），**不出插画**。
- *   （2026-10-29 起「开关开」只剩这一支：原「待处理的提案都看完了」那套空态已按产品要求整个删掉，
- *    详见 `ProposalBoard` 里那个分支的注释。）
- *   想看哪一套，去拨那个开关，别改这里。
- *
- * ⚠️ **发版前它必须是 `false`**，否则列表永远是空的，用户看不到自己真有的提案。
- * 只有再要单独调扫描舞台 / 空态的版式时才临时打开，调完立刻改回来。
- *
- * 为什么不做成 URL 参数：Electron 窗口没有地址栏，生产又是 `file://`，
- * 参数加不进去。就一个常量，改回去改这一行。
- */
-const FORCE_EMPTY_PROPOSALS = false;
-
-/** `FORCE_EMPTY_PROPOSALS` 用，避免每次渲染新建空数组把下游 memo 打穿。 */
-const EMPTY_PROPOSALS: SkillProposalManifestEntry[] = [];
-
-/**
  * 【2026-10-29】修订锁的兜底超时（10 分钟）。
  *
  * 修订锁的正常出口是 `cowork:stream:complete` / `cowork:stream:error`（见下面那个 effect）。
@@ -524,10 +489,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
 }) => {
   const isWindows = window.electron?.platform === 'win32';
   // 引擎拉回来的提案列表。
-  const [loadedProposals, setProposals] = useState<SkillProposalManifestEntry[]>([]);
-  /** 界面真正消费的列表。见顶部 `FORCE_EMPTY_PROPOSALS`：调试时这里恒为空，
-      引擎侧照常拉取、数据一条没动（只是不给界面看）。 */
-  const proposals = FORCE_EMPTY_PROPOSALS ? EMPTY_PROPOSALS : loadedProposals;
+  const [proposals, setProposals] = useState<SkillProposalManifestEntry[]>([]);
   const [listLoading, setListLoading] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
 
