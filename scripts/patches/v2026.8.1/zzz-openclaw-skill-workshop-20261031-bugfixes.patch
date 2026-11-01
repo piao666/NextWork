@@ -1,3 +1,62 @@
+diff --git a/src/agents/tools/skill-workshop-tool-schema.ts b/src/agents/tools/skill-workshop-tool-schema.ts
+index beb492e41e..abcb16bc2e 100644
+--- a/src/agents/tools/skill-workshop-tool-schema.ts
++++ b/src/agents/tools/skill-workshop-tool-schema.ts
+@@ -120,6 +120,22 @@ export function buildSkillWorkshopToolSchema(
+         }),
+       ),
+       query: Type.Optional(Type.String({ description: "Optional query for action=list." })),
++      // 2026-11-01 现场事故：历史扫描审阅官收尾时给 action=complete 自带了一段
++      // `summary`（"Session 1 is a routine weather Q&A… No proposal created"）——
++      // 这是模型在汇报「审完了、无可学」的自然行为，但 additionalProperties:false
++      // 把它一票否决（`must not have additional properties: "summary"`），日常对话
++      // 大多「无可学」⇒ 这个错在真实用户上是高频的，且 tool_call failed 会被记成
++      // 失败、干扰 run 收尾判定。
++      // ⇒ 照 skillName 驼峰先例（2026-10-27）同法收下：schema 显式声明可选 summary，
++      // handler 侧忽略其内容（complete 只走相位流转，汇报文本没有消费点）。
++      // 上游没有这个属性，是二开加的；别删。
++      summary: Type.Optional(
++        Type.String({
++          maxLength: 2000,
++          description:
++            "Optional free-text closing note for action=complete (e.g. why nothing was learned). Accepted so a natural completion report does not fail validation; its content is not stored.",
++        }),
++      ),
+       status: Type.Optional(
+         stringEnum(SKILL_PROPOSAL_STATUSES, {
+           description: "Optional proposal status filter for action=list.",
+diff --git a/src/agents/tools/skill-workshop-tool.test.ts b/src/agents/tools/skill-workshop-tool.test.ts
+index 22cbaf63c0..a9b0bb5588 100644
+--- a/src/agents/tools/skill-workshop-tool.test.ts
++++ b/src/agents/tools/skill-workshop-tool.test.ts
+@@ -405,7 +405,15 @@ describe("skill_workshop tool", () => {
+       proposal_content: "# Checkpointed Learning\n\nFollow the workflow.\n",
+     });
+     await progressStarted;
+-    const complete = tool.execute("call-complete", { action: "complete" });
++    // 2026-11-01 真机事故回归：审阅官收尾给 complete 自带 summary 汇报文本，曾被
++    // additionalProperties:false 拒在 handler 之外（"must not have additional
++    // properties: \"summary\""）。schema 已显式收下——这里带上真实形态的 summary，
++    // 再被拒此测试即红。
++    const complete = tool.execute("call-complete", {
++      action: "complete",
++      summary:
++        "Session 1 is a routine weather Q&A: the model answered repeated requests with a single successful lookup. No proposal created.",
++    });
+     await Promise.resolve();
+     expect(completions).toBe(0);
+     releaseProgress();
+@@ -821,7 +829,9 @@ describe("skill_workshop tool", () => {
+       proposal_content:
+         "# Weather Planner\n\n## Steps\n\nCheck weather before outdoor recommendations.\nCheck alerts, timing, and location.\n\n## Tips\n\nPack layers.\n",
+     });
+-    expect(revisedUpdate.details).toMatchObject({ kind: "update", proposedVersion: "v2" });
++    // 2026-10-31 版本号接续：create v1 已应用 ⇒ update 从 v2 起算 ⇒ revise 递增到 v3
++    // （旧断言 v2 是「update 从 v1 起算」时代的口径）。
++    expect(revisedUpdate.details).toMatchObject({ kind: "update", proposedVersion: "v3" });
+     await tool.execute("call-apply-update", {
+       action: "apply",
+       proposal_id: (revisedUpdate.details as { id: string }).id,
 diff --git a/src/skills/workshop/experience-review-default.ts b/src/skills/workshop/experience-review-default.ts
 index ee9bc9db37..67b2eddb4d 100644
 --- a/src/skills/workshop/experience-review-default.ts
@@ -392,10 +451,10 @@ index 83505a85a4..3265c34d1a 100644
      draftHash,
      target: {
 diff --git a/src/skills/workshop/store.ts b/src/skills/workshop/store.ts
-index 09d98ed0a4..2becac5cf5 100644
+index 09d98ed0a4..9aac7b6e43 100644
 --- a/src/skills/workshop/store.ts
 +++ b/src/skills/workshop/store.ts
-@@ -232,6 +232,48 @@ export async function readSkillProposalRecord(
+@@ -232,6 +232,53 @@ export async function readSkillProposalRecord(
    return stored && isStoredProposalVisible(stored.row, scope) ? stored.record : null;
  }
  
@@ -415,11 +474,16 @@ index 09d98ed0a4..2becac5cf5 100644
 +  store?: SkillWorkshopStoreOptions;
 +}): string | undefined {
 +  const { database, kysely } = openSkillWorkshopStore(params.store ?? {});
++  // 2026-11-01 现场事故（单测暴露）：这里精简 select 写了 `proposed_version`，但那列
++  // 只在 skill_workshop_proposal_events 表上（proposals 表没有），SQL 直接炸
++  // `no such column: "proposed_version"`。且 parseSkillProposalRow 还要校验
++  // kind/status/created_at 等行内列，精简列会让校验全判 null ⇒ 照 listStoredProposals
++  // 用 selectAll()，proposedVersion 本来就从 record_json 里解析。
 +  const rows = executeSqliteQuerySync(
 +    database.db,
 +    kysely
 +      .selectFrom("skill_workshop_proposals")
-+      .select(["proposal_id", "proposed_version", "record_json"])
++      .selectAll()
 +      .where("workspace_dir", "=", path.resolve(params.workspaceDir)),
 +  ).rows;
 +  const targetFile = path.resolve(params.skillFile);
@@ -444,7 +508,7 @@ index 09d98ed0a4..2becac5cf5 100644
  export async function writeSkillProposal(params: {
    record: SkillProposalRecord;
    content: string;
-@@ -272,6 +314,41 @@ export async function writeSkillProposal(params: {
+@@ -272,6 +319,41 @@ export async function writeSkillProposal(params: {
          if ((count?.count ?? 0) >= params.maxPending) {
            throw new Error(`Skill Workshop pending proposal limit reached (${params.maxPending}).`);
          }

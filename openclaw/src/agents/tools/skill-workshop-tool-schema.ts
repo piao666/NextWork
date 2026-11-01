@@ -120,6 +120,22 @@ export function buildSkillWorkshopToolSchema(
         }),
       ),
       query: Type.Optional(Type.String({ description: "Optional query for action=list." })),
+      // 2026-11-01 现场事故：历史扫描审阅官收尾时给 action=complete 自带了一段
+      // `summary`（"Session 1 is a routine weather Q&A… No proposal created"）——
+      // 这是模型在汇报「审完了、无可学」的自然行为，但 additionalProperties:false
+      // 把它一票否决（`must not have additional properties: "summary"`），日常对话
+      // 大多「无可学」⇒ 这个错在真实用户上是高频的，且 tool_call failed 会被记成
+      // 失败、干扰 run 收尾判定。
+      // ⇒ 照 skillName 驼峰先例（2026-10-27）同法收下：schema 显式声明可选 summary，
+      // handler 侧忽略其内容（complete 只走相位流转，汇报文本没有消费点）。
+      // 上游没有这个属性，是二开加的；别删。
+      summary: Type.Optional(
+        Type.String({
+          maxLength: 2000,
+          description:
+            "Optional free-text closing note for action=complete (e.g. why nothing was learned). Accepted so a natural completion report does not fail validation; its content is not stored.",
+        }),
+      ),
       status: Type.Optional(
         stringEnum(SKILL_PROPOSAL_STATUSES, {
           description: "Optional proposal status filter for action=list.",

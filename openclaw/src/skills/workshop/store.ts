@@ -248,11 +248,16 @@ export function readLatestProposalVersionForTarget(params: {
   store?: SkillWorkshopStoreOptions;
 }): string | undefined {
   const { database, kysely } = openSkillWorkshopStore(params.store ?? {});
+  // 2026-11-01 现场事故（单测暴露）：这里精简 select 写了 `proposed_version`，但那列
+  // 只在 skill_workshop_proposal_events 表上（proposals 表没有），SQL 直接炸
+  // `no such column: "proposed_version"`。且 parseSkillProposalRow 还要校验
+  // kind/status/created_at 等行内列，精简列会让校验全判 null ⇒ 照 listStoredProposals
+  // 用 selectAll()，proposedVersion 本来就从 record_json 里解析。
   const rows = executeSqliteQuerySync(
     database.db,
     kysely
       .selectFrom("skill_workshop_proposals")
-      .select(["proposal_id", "proposed_version", "record_json"])
+      .selectAll()
       .where("workspace_dir", "=", path.resolve(params.workspaceDir)),
   ).rows;
   const targetFile = path.resolve(params.skillFile);

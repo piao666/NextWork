@@ -1876,11 +1876,24 @@ v20260801StrongPatchValidators['zzz-openclaw-skill-workshop-20261031-bugfixes.pa
   },
   {
     // Bug 1 硬约束：同一目标技能只允许一条 pending，撞车时报出 proposal_id 引导 revise。
+    // 2026-11-01 追加：select 列曾误写 proposed_version（该列只在 events 表上，
+    // proposals 表没有），SQL 直接炸 no such column；修复 = selectAll()。禁止串钉住
+    // 那条精简 select 不许回来。
     file: 'src/skills/workshop/store.ts',
     snippets: [
       'export function readLatestProposalVersionForTarget(',
       'A pending proposal already exists for',
     ],
+    forbiddenSnippets: ['["proposal_id", "proposed_version", "record_json"]'],
+  },
+  {
+    // 2026-11-01 真机事故（weather 三轮扫描不出提案的根因）：审阅官收尾给
+    // action=complete 自带 summary 汇报文本，被 additionalProperties:false 拒在
+    // handler 之外（must not have additional properties: "summary"）。回退 = 大多数
+    // 「无可学」的日常对话在 complete 收尾时又判失败。schema 显式收下该字段（照
+    // skillName 驼峰先例），handler 不消费其内容。
+    file: 'src/agents/tools/skill-workshop-tool-schema.ts',
+    snippets: ['summary: Type.Optional(', 'Optional free-text closing note for action=complete'],
   },
   {
     // Bug 1 版本号接续：不再固定 v1，接着该技能既有历史往下排。

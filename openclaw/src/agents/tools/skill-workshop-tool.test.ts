@@ -405,7 +405,15 @@ describe("skill_workshop tool", () => {
       proposal_content: "# Checkpointed Learning\n\nFollow the workflow.\n",
     });
     await progressStarted;
-    const complete = tool.execute("call-complete", { action: "complete" });
+    // 2026-11-01 真机事故回归：审阅官收尾给 complete 自带 summary 汇报文本，曾被
+    // additionalProperties:false 拒在 handler 之外（"must not have additional
+    // properties: \"summary\""）。schema 已显式收下——这里带上真实形态的 summary，
+    // 再被拒此测试即红。
+    const complete = tool.execute("call-complete", {
+      action: "complete",
+      summary:
+        "Session 1 is a routine weather Q&A: the model answered repeated requests with a single successful lookup. No proposal created.",
+    });
     await Promise.resolve();
     expect(completions).toBe(0);
     releaseProgress();
@@ -821,7 +829,9 @@ describe("skill_workshop tool", () => {
       proposal_content:
         "# Weather Planner\n\n## Steps\n\nCheck weather before outdoor recommendations.\nCheck alerts, timing, and location.\n\n## Tips\n\nPack layers.\n",
     });
-    expect(revisedUpdate.details).toMatchObject({ kind: "update", proposedVersion: "v2" });
+    // 2026-10-31 版本号接续：create v1 已应用 ⇒ update 从 v2 起算 ⇒ revise 递增到 v3
+    // （旧断言 v2 是「update 从 v1 起算」时代的口径）。
+    expect(revisedUpdate.details).toMatchObject({ kind: "update", proposedVersion: "v3" });
     await tool.execute("call-apply-update", {
       action: "apply",
       proposal_id: (revisedUpdate.details as { id: string }).id,
