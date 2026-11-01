@@ -18435,10 +18435,17 @@ this.logAssistantModelLabel(
         return;
       }
 
-      const session = this.store.getSession(sessionId);
-      if (!session) return;
+      // 对账基准走 getAllConversationMessages（全量 user/assistant 转录）。
+      // 不能退回 getSession(sessionId).messages：那是渲染用的 30 条内存页
+      // （COWORK_MESSAGE_PAGE_SIZE），老消息一旦滚出窗口，下面的匹配器就认不出
+      // 「早已同步过」，会把同一次 run 的消息整对重插——2026-11-01 实锤：用户在
+      // cron 会话里连聊 5 轮天气（每轮 ~6 条）就把早上投递的成语对挤出窗口，
+      // 空档期的 sweep 重新对账时整对补发，界面凭空重发一份「今日成语」。
+      if (!this.store.getSession(sessionId, 0)) return;
 
-      const localEntries = buildCronRunLocalHistoryEntries(session.messages);
+      const localEntries = buildCronRunLocalHistoryEntries(
+        this.store.getAllConversationMessages(sessionId),
+      );
       if (shouldReplaceLocalConversationWithCronHistory(localEntries, authoritativeEntries, runHistoryKey)) {
         this.store.replaceConversationMessages(
           sessionId,

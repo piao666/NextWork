@@ -12239,6 +12239,77 @@ test('syncFullChannelHistory: cron run history appends a later run without repla
   ]);
 });
 
+test('syncCronRunHistory: cron pair pushed out of the 30-message page is not re-inserted', async () => {
+  // 2026-11-01 实锤场景的回归：run 早已同步进会话（index 0/1 落好），用户随后
+  // 在同一会话里连聊多轮（这里用 32 条普通消息模拟 5 轮天气），把那一对挤出
+  // getSession 的 30 条内存页。空档期 sweep 再次对账时，本地基准必须拿全量
+  // 转录（getAllConversationMessages），认出「早已同步过」并按 index 合并，
+  // 而不是走 addMessage 兜底把同一对消息整轮补发。
+  const cronKey = 'agent:main:cron:drink-water:run:run-1';
+  const seededMessages: Array<Record<string, unknown>> = [
+    {
+      id: 'msg-1',
+      type: 'user',
+      content: '提醒我喝水',
+      timestamp: 1,
+      metadata: {
+        pendingScheduledTaskRun: true,
+        openclawCronRunSessionKey: 'cron:drink-water:run:run-1',
+        openclawCronRunEntryIndex: 0,
+      },
+    },
+    {
+      id: 'msg-2',
+      type: 'assistant',
+      content: '喝水时间到',
+      timestamp: 2,
+      metadata: {
+        isStreaming: false,
+        isFinal: true,
+        openclawCronRunSessionKey: 'cron:drink-water:run:run-1',
+        openclawCronRunEntryIndex: 1,
+      },
+    },
+  ];
+  for (let i = 0; i < 32; i += 1) {
+    seededMessages.push({
+      id: `msg-fill-${i}`,
+      type: i % 2 === 0 ? 'user' : 'assistant',
+      content: i % 2 === 0 ? `今天北京啥天气 #${i}` : `北京 9℃，晴 #${i}`,
+      timestamp: 3 + i,
+      metadata: i % 2 === 0 ? {} : { isStreaming: false, isFinal: true },
+    });
+  }
+
+  const { session, store, getReplaceCallCount } = createReconcileStore(seededMessages, {
+    // 复刻真 store 的 30 条页：getSession 只回最后 30 条，把 cron 对挤出窗口。
+    sessionMessageLimit: 30,
+  });
+
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.gatewayClient = {
+    start: () => {},
+    stop: () => {},
+    request: async () => ({
+      messages: [
+        { role: 'user', content: '提醒我喝水' },
+        { role: 'assistant', content: '喝水时间到' },
+      ],
+    }),
+  };
+
+  await adapter.syncSessionHistoryFromGateway(session.id, cronKey);
+
+  expect(getReplaceCallCount()).toBe(0);
+  const conversation = session.messages
+    .filter((message) => message.type === 'user' || message.type === 'assistant')
+    .map((message) => `${message.type}:${message.content}`);
+  expect(conversation.filter((entry) => entry === 'user:提醒我喝水')).toHaveLength(1);
+  expect(conversation.filter((entry) => entry === 'assistant:喝水时间到')).toHaveLength(1);
+  // 32 条后续消息一条不少。
+  expect(conversation).toHaveLength(34);
+});
+
 test('prefetchChannelUserMessages also consumes existing reminder history backlog', async () => {
   const { session, store } = createHistoryStore([
     { id: 'msg-1', type: 'user', content: 'old user', timestamp: 1, metadata: {} },
