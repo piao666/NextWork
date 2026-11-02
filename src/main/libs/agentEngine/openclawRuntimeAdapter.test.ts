@@ -7429,7 +7429,48 @@ test('late lifecycle fallback event does not reopen a completed managed session'
 // 2026-10-13 取舍反转：投递到 IM 的 cron run 不再把结果镜像进那条 IM 会话
 // （scheduleImConversationSyncAfterCronDelivery 已下线），而是和其它 run 一样同步到
 // 自己那本本地 "[定时]" 会话 —— 运行记录归它，投递由引擎自己负责。
+// [附录C#4/#10/#27 回归锁] 2026-10-20 ST-T011：cron started 事件链此前零用例
+// （既有 cron 事件用例全部 action:'finished'）。三 bug 共用此链：
+// #10 执行前 20 秒对话空白（提示词不落会话）、#4 状态晚到、#27 会话滞留 running。
+test('started cron event raises session to running and surfaces the task prompt', () => {
+  const { session, store } = createReconcileStore([]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = 'agent:main:cron:job-77:run:run-9';
+
+  adapter.channelSessionSync = {
+    findExistingCronSessionId: vi.fn(() => session.id),
+    resolveOrCreateCronSession: vi.fn(() => session.id),
+  } as never;
+
+  adapter.handleGatewayEvent({
+    event: 'cron',
+    payload: {
+      action: 'started',
+      jobId: 'job-77',
+      job: {
+        id: 'job-77',
+        name: '每日英语练习',
+        payload: { kind: 'agentTurn', message: '每日英语练习：请和我用英语对话十分钟' },
+      },
+      sessionKey,
+    },
+  });
+
+  // 会话置 running（#4/#27：状态由事件驱动，不再只靠 10s 轮询兜底）。
+  expect(store.getSession(session.id)?.status).toBe('running');
+  // 任务提示词在 run 开始时就写入目标会话（#10：前 20 秒不再空白）。
+  const messages = (store.getSession(session.id) as unknown as { messages: Array<Record<string, unknown>> }).messages;
+  const promptMessage = messages.find(m => m.type === 'user');
+  expect(promptMessage).toBeDefined();
+  expect(String(promptMessage?.content)).toContain('每日英语练习');
+  // findExistingCronSessionId 先行（#27 判据链），resolveOrCreateCronSession 只在 miss 时兜底。
+  const sync = adapter.channelSessionSync as unknown as Record<string, ReturnType<typeof vi.fn>>;
+  expect(sync.findExistingCronSessionId).toHaveBeenCalledWith(sessionKey);
+  expect(sync.resolveOrCreateCronSession).not.toHaveBeenCalled();
+});
+
 test('delivered cron event syncs the run into its IM conversation, not a local cron session', async () => {
+
   vi.useFakeTimers();
   try {
     const { session, store } = createReconcileStore([]);

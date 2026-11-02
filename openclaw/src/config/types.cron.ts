@@ -41,4 +41,11 @@ export type CronConfig = {
    */
   sessionRetention?: string | false;
   failureAlert?: CronFailureAlertConfig;
+  /**
+   * [S4/P-02] Retention window (in days) for cron run history rows in the task
+   * ledger before maintenance prunes them. Default 7 (matches upstream
+   * DEFAULT_TASK_RETENTION_MS). Set higher (e.g. 90) for desktop users who
+   * expect their run history to persist; set 0 to disable pruning entirely.
+   */
+  runRetentionDays?: number;
 };

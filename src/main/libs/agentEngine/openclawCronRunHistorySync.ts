@@ -59,7 +59,8 @@ export const buildCronRunHistoryEntries = (
     if (!text || shouldSuppressHeartbeatText(role, text)) continue;
 
     let metadata: Record<string, unknown> | undefined;
-    if (role === 'assistant' && (entry.usage || entry.model)) {
+    const isFinalAssistant = role === 'assistant' && Boolean(entry.usage || entry.model);
+    if (isFinalAssistant) {
       metadata = {};
       if (entry.usage) {
         metadata.usage = {
@@ -70,6 +71,11 @@ export const buildCronRunHistoryEntries = (
       if (entry.model) {
         metadata.model = entry.model;
       }
+    } else if (role === 'assistant') {
+      // [回归修复] 2026-10-21：引擎转录中的中间旁白（工具调用间隙的 agent
+      // 自言自语）不带 model/usage 元数据。标记为 isThinking 让渲染层折叠——
+      // 否则用户在最终结果后面看到多余的执行过程消息（历史 bug #216 同族）。
+      metadata = { isThinking: true };
     }
 
     entries.push(withCronRunHistoryMetadata({

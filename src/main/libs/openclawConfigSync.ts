@@ -3621,6 +3621,9 @@ export class OpenClawConfigSync {
         allowChannelScheduling: true,
         ...(this.usesOpenClaw831ConfigSchema() ? {} : { skipMissedJobs: coworkConfig.skipMissedJobs === true }),
         sessionRetention: '7d',
+        // [S4/P-02] 运行历史保留期：默认 90 天（引擎默认 7 天太短——
+        // 2026-10-16 事故 P-02/P-22：用户运行历史被 7 天清理静默清掉）
+        runRetentionDays: 90,
       },
       ...((() => {
         // Remove legacy package/directory ids from plugin entries.  OpenClaw

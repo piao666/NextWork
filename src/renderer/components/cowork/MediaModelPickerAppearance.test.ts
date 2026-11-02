@@ -40,7 +40,11 @@ const renderPicker = (props: Partial<React.ComponentProps<typeof MediaModelPicke
 test.each(['zh', 'en'] as const)('split triggers have independent top tooltips in %s', (language) => {
   i18nService.setLanguage(language, { persist: false });
   renderPicker();
-  const tooltips = vi.mocked(Tooltip).mock.calls.map(([props]) => props);
+  // renderToStaticMarkup 会对 mock 组件发一次零参探针调用（props 为
+  // undefined），只统计真实渲染调用，否则凭空多出一个「tooltip」。
+  const tooltips = vi.mocked(Tooltip).mock.calls
+    .map(([props]) => props)
+    .filter((props): props is React.ComponentProps<typeof Tooltip> => Boolean(props));
 
   expect(tooltips).toHaveLength(2);
   expect(tooltips.map(({ content }) => content)).toEqual(language === 'zh'

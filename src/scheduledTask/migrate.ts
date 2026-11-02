@@ -5,11 +5,10 @@
  * Safe to call multiple times - a kv flag prevents re-running.
  */
 
+import type Database from 'better-sqlite3';
 import fs from 'fs';
 import path from 'path';
-import type Database from 'better-sqlite3';
 
-import type { CronJobService } from './cronJobService';
 import {
   DefaultAgentId,
   DeliveryMode,
@@ -20,6 +19,7 @@ import {
   SessionTarget,
   WakeMode,
 } from './constants';
+import type { CronJobService } from './cronJobService';
 import type { Schedule, ScheduledTaskDelivery, ScheduledTaskInput } from './types';
 
 interface LegacySchedule {
@@ -123,7 +123,9 @@ interface MigrationDeps {
   cronJobService: CronJobService;
 }
 
-export async function migrateScheduledTasksToOpenclaw(deps: MigrationDeps): Promise<void> {
+export async function migrateScheduledTasksToOpenclaw(
+  deps: MigrationDeps,
+): Promise<Map<string, string>> {
   const { db, getKv, setKv, cronJobService } = deps;
 
   if (getKv(MigrationKey.TasksToOpenclaw) === 'true') return;
@@ -134,11 +136,11 @@ export async function migrateScheduledTasksToOpenclaw(deps: MigrationDeps): Prom
       .get() as { name: string } | undefined;
     if (!tableExists) {
       setKv(MigrationKey.TasksToOpenclaw, 'true');
-      return;
+      return new Map();
     }
   } catch (err) {
     console.warn('[MigrateScheduledTasks] Could not check legacy table existence, skipping:', err);
-    return;
+    return new Map();
   }
 
   let rows: LegacyTaskRow[] = [];
@@ -150,28 +152,44 @@ export async function migrateScheduledTasksToOpenclaw(deps: MigrationDeps): Prom
       .all() as LegacyTaskRow[];
     if (!rows.length) {
       setKv(MigrationKey.TasksToOpenclaw, 'true');
-      return;
+      return new Map();
     }
   } catch (err) {
     console.warn('[MigrateScheduledTasks] Failed to read legacy tasks, skipping migration:', err);
-    return;
+    return new Map();
   }
 
   console.log(`[MigrateScheduledTasks] Migrating ${rows.length} task(s) to OpenClaw gateway...`);
 
+  // [S3/P-16] 逐任务成功账本：每条 legacy task 用 declarationKey 声明式去重 +
+  // kv 记录 newJobId——重放只重试失败项，全成功才置全量闸门。
   let succeeded = 0;
   let skipped = 0;
   let gatewayErrors = 0;
+  const taskIdMap = new Map<string, string>();
   for (const row of rows) {
+    // 已成功迁移过：跳过（declarationKey 去重已在引擎侧兜底，这里 kv 记账
+    // 让重放路径明确知道哪些可以放心跳过）
+    const existingMapping = getKv(`scheduled_task:migrated:${row.id}`);
+    if (typeof existingMapping === 'string' && existingMapping) {
+      taskIdMap.set(row.id, existingMapping);
+      skipped++;
+      continue;
+    }
+
     const input = rowToInput(row);
     if (!input) {
       skipped++;
       continue;
     }
 
+    // [S3/P-16] declarationKey：legacy id 派生——引擎按 key 匹配不新建
+    const declarationKey = `migrated-legacy-${row.id}`;
     try {
-      await cronJobService.addJob(input);
-      console.log(`[MigrateScheduledTasks] Migrated task: "${row.name}"`);
+      const task = await cronJobService.addJob({ ...input, declarationKey });
+      console.log(`[MigrateScheduledTasks] Migrated task: "${row.name}" -> ${task.id}`);
+      taskIdMap.set(row.id, task.id);
+      setKv(`scheduled_task:migrated:${row.id}`, task.id);
       succeeded++;
     } catch (err) {
       console.error(`[MigrateScheduledTasks] Failed to migrate task "${row.name}":`, err);
@@ -186,6 +204,8 @@ export async function migrateScheduledTasksToOpenclaw(deps: MigrationDeps): Prom
   if (gatewayErrors === 0) {
     setKv(MigrationKey.TasksToOpenclaw, 'true');
   }
+  // 返回 oldId → newJobId 映射，供运行历史迁移使用
+  return taskIdMap;
 }
 
 const RUN_HISTORY_MIGRATION_KEY = MigrationKey.RunsToOpenclaw;
@@ -212,6 +232,8 @@ interface RunHistoryMigrationDeps {
   getKv: (key: string) => unknown;
   setKv: (key: string, value: string) => void;
   openclawStateDir: string;
+  /** [S3/P-03] oldId → newJobId 映射（任务迁移产出）——直写 task_runs 用新 jobId。 */
+  taskIdMap?: Map<string, string>;
 }
 
 export async function migrateScheduledTaskRunsToOpenclaw(

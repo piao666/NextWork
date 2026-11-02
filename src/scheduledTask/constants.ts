@@ -170,3 +170,11 @@ export const MigrationKey = {
   TasksToOpenclaw: 'scheduled_tasks_migrated_to_openclaw_v1',
   RunsToOpenclaw: 'scheduled_task_runs_migrated_to_openclaw_v1',
 } as const;
+
+export const RunDeliveryStatus = {
+  Delivered: 'delivered',
+  NotDelivered: 'not-delivered',
+  Unknown: 'unknown',
+  NotRequested: 'not-requested',
+} as const;
+export type RunDeliveryStatusValue = (typeof RunDeliveryStatus)[keyof typeof RunDeliveryStatus];

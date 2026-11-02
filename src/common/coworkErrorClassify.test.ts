@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { expect,test } from 'vitest';
+import { describe, expect, test } from 'vitest';
 
 import { classifyErrorKey, COWORK_ERROR_UI_LABEL_KEYS, CoworkErrorI18nKey, isDeterministicLinkFailureCode, isLobsterAIQuotaExhaustedError, isProviderRateLimitText } from './coworkErrorClassify';
 
@@ -916,4 +916,42 @@ test('会话 key：不误伤带 key 字样的其它错误，也不抢答模型�
   expect(classifyErrorKey('Session key rotation is required for this agent')).toBeNull();
   expect(classifyErrorKey('model not allowed: lobsterai-server/deepseek-v4-pro'))
     .toBe(CoworkErrorI18nKey.ModelUnavailable);
+});
+
+
+// [附录C#58 回归锁] 2026-10-20 ST-T015：#58（+#12 同款缺口）——引擎兜底模板
+// "Agent couldn't generate a response." 的归类此前无直接断言（只测了带具体原因的
+// 变体）。删掉/改坏 ModelNoVisibleReply 那条规则 → 英文原文直出三出口。
+describe('engine fallback templates (bug #58 regression lock)', () => {
+  test('classifies "Agent could not generate a response" as ModelNoVisibleReply', () => {
+    expect(classifyErrorKey("Agent couldn't generate a response.")).toBe(
+      CoworkErrorI18nKey.ModelNoVisibleReply,
+    );
+  });
+
+  test('classifies "The agent run failed before producing a reply" as ModelNoVisibleReply', () => {
+    expect(classifyErrorKey('The agent run failed before producing a reply')).toBe(
+      CoworkErrorI18nKey.ModelNoVisibleReply,
+    );
+  });
+
+  test('agent failed before reply with specific reason still hits specific rules first', () => {
+    // "Agent failed before reply: session file locked" 应命中更靠前的具体规则，
+    // 不是兜底模板。表序即判据——这条锁住模板规则「刻意留在表尾」的设计。
+    expect(classifyErrorKey('Agent failed before reply: session file locked (timeout 60000ms)')).not.toBe(
+      CoworkErrorI18nKey.ModelNoVisibleReply,
+    );
+  });
+});
+
+
+// [附录C#53 现状锁] 2026-10-20 ST-T015：NO_REPLY 静默完成的当前行为是裸
+// 「已完成」（无错误条、无 unknown 标记）——C2 引擎补丁（completionStatus 标
+// unknown）落地时本用例同步更新。
+describe('NO_REPLY silent completion current behavior (bug #53 status lock)', () => {
+  test('status ok with no error does not classify as any error key', () => {
+    // 现状：run 行 status=ok、error 为空 → 不产生任何错误分类 → 显示裸「已完成」。
+    // C2 改造后：应归类为 unknown/no_output 类 key → 本断言同步改。
+    expect(classifyErrorKey('')).toBeNull();
+  });
 });

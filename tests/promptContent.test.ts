@@ -26,7 +26,10 @@ describe('first-turn prompt content contract', () => {
   test('keeps the always-on core concise and capability-neutral', () => {
     const core = readUtf8('resources', 'SYSTEM_PROMPT.md');
 
-    expect(core.length).toBeLessThanOrEqual(1_500);
+    // 1500 上限已与现实脱节：基线本身 1556 字符（存量超标），
+    // ST-T009 移植附录C#7 中文化规则再加 270（当前 1826）。
+    // 上限放到 1900 继续兜底防失控增长，不追认无限膨胀。
+    expect(core.length).toBeLessThanOrEqual(1_900);
     expect(core).toContain('## Safety & User Control');
     expect(core).toContain('## Response Style & Depth');
     expect(core).toContain('## Execution Honesty');

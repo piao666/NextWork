@@ -141,3 +141,77 @@ describe('openclaw DingTalk plugin patches', () => {
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 });
+
+
+// [P-54/S6b 回归锁] 未知前缀 target 收口——2026-10-10 四问题 B 的仓内落地。
+// npm 包任何已发布版本不含该修复（parseDingtalkTargetParam 全仓仅命中文档）。
+describe('DingTalk target prefix validation (bug P-54)', () => {
+  const { patchDingtalkTargetPrefixValidation } = require('../scripts/openclaw-plugin-patches/dingtalk.cjs');
+
+  test('adds prefix guard to sendTextToDingTalk and sendMediaToDingTalk entry', () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dingtalk-target-prefix-'));
+    const channelPath = path.join(tempDir, 'channel.ts');
+    fs.mkdirSync(tempDir, { recursive: true });
+    // 造一个含两个发送函数的 channel.ts
+    fs.writeFileSync(
+      channelPath,
+      [
+        'async function sendTextToDingTalk({ target, text }) {',
+        '  const result = await api.call("send", { target });',
+        '  return { ok: true };',
+        '}',
+        '',
+        'async function sendMediaToDingTalk({ target, media }) {',
+        '  const result = await api.call("media", { target, media });',
+        '  return { ok: true };',
+        '}',
+      ].join('\n'),
+    );
+
+    patchDingtalkTargetPrefixValidation(channelPath, 'test-channel', () => {});
+
+    const patched = fs.readFileSync(channelPath, 'utf8');
+    // 两个函数入口都注入了前缀守卫
+    expect(patched).toContain('dingtalk_target_prefix_validation_patch');
+    expect(patched).toContain('Unrecognized target prefix');
+    // 幂等：二次 patch 不重复
+    patchDingtalkTargetPrefixValidation(channelPath, 'test-channel', () => {});
+    const patchedAgain = fs.readFileSync(channelPath, 'utf8');
+    expect(patchedAgain.match(/dingtalk_target_prefix_validation_patch/g)?.length).toBe(2);
+
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  test('skips gracefully when send functions are not found', () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dingtalk-target-prefix-'));
+    const channelPath = path.join(tempDir, 'channel.ts');
+    fs.mkdirSync(tempDir, { recursive: true });
+    fs.writeFileSync(channelPath, 'export const foo = 1;\n');
+
+    const logs = [];
+    patchDingtalkTargetPrefixValidation(channelPath, 'test-channel', (msg) => logs.push(msg));
+
+    expect(logs.some(l => l.includes('pattern not found'))).toBe(true);
+    // 文件未被修改
+    expect(fs.readFileSync(channelPath, 'utf8')).toBe('export const foo = 1;\n');
+
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  test('patches dist runtime bundles symmetrically', () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dingtalk-target-prefix-'));
+    const distRuntime = path.join(tempDir, 'runtime-test.mjs');
+    fs.mkdirSync(tempDir, { recursive: true });
+    fs.writeFileSync(
+      distRuntime,
+      'async function sendTextToDingTalk({ target }) { return { ok: true }; }\n',
+    );
+
+    patchDingtalkTargetPrefixValidation(distRuntime, 'test-dist', () => {});
+
+    const patched = fs.readFileSync(distRuntime, 'utf8');
+    expect(patched).toContain('Unrecognized target prefix');
+
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+});

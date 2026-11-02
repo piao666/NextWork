@@ -7,14 +7,9 @@
 import Database from 'better-sqlite3';
 import { EventEmitter } from 'events';
 
-import { classifyErrorKey, CoworkErrorI18nKey, looksLikeLocalizedErrorCopy } from '../../common/coworkErrorClassify';
-import type { CoworkStore } from '../coworkStore';
 import { t } from '../i18n';
-import type { CoworkRuntime } from '../libs/agentEngine/types';
 import { resolveDingTalkRegistrationSource } from './dingtalkRegistration';
 import { fetchJsonWithTimeout } from './http';
-import { IMChatHandler } from './imChatHandler';
-import { IMCoworkHandler } from './imCoworkHandler';
 import {
   buildDingTalkSendParamsFromRoute,
   buildDingTalkSessionKeyCandidates,
@@ -22,11 +17,6 @@ import {
   resolveManagedSessionDeliveryRoute,
   resolveOpenClawDeliveryRouteForSessionKeys,
 } from './imDeliveryRoute';
-import type {
-  IMScheduledTaskCreationResult,
-  ParsedIMScheduledTaskRequest,
-} from './imScheduledTaskHandler';
-import { createIMScheduledTaskRequestDetector } from './imScheduledTaskHandler';
 import { IMStore } from './imStore';
 import { NimGateway } from './nimGateway';
 import {
@@ -35,7 +25,6 @@ import {
   IMConnectivityVerdict,
   IMGatewayConfig,
   IMGatewayStatus,
-  IMMessage,
   Platform,
 } from './types';
 
@@ -120,9 +109,6 @@ function isWeixinAlreadyConnectedMessage(message?: string): boolean {
 }
 
 export interface IMGatewayManagerOptions {
-  coworkRuntime?: CoworkRuntime;
-  coworkStore?: CoworkStore;
-  ensureCoworkReady?: () => Promise<void>;
   syncOpenClawConfig?: (
     reason?: string,
     options?: { restartGatewayIfRunning?: boolean },
@@ -131,21 +117,14 @@ export interface IMGatewayManagerOptions {
   getOpenClawGatewayClient?: () => GatewayClientLike | null;
   ensureOpenClawGatewayReady?: () => Promise<void>;
   getOpenClawSessionKeysForCoworkSession?: (sessionId: string) => string[];
-  createScheduledTask?: (params: {
-    sessionId: string;
-    message: IMMessage;
-    request: ParsedIMScheduledTaskRequest;
-  }) => Promise<IMScheduledTaskCreationResult>;
 }
+
 
 export class IMGatewayManager extends EventEmitter {
   private nimGateway: NimGateway;
   private imStore: IMStore;
-  private chatHandler: IMChatHandler | null = null;
-  private coworkHandler: IMCoworkHandler | null = null;
   private getLLMConfig: (() => Promise<any>) | null = null;
   private getSkillsPrompt: (() => Promise<string | null>) | null = null;
-  private ensureCoworkReady: (() => Promise<void>) | null = null;
   private syncOpenClawConfig:
     | ((reason?: string, options?: { restartGatewayIfRunning?: boolean }) => Promise<void>)
     | null = null;
@@ -153,17 +132,8 @@ export class IMGatewayManager extends EventEmitter {
   private getOpenClawGatewayClient: (() => GatewayClientLike | null) | null = null;
   private ensureOpenClawGatewayReady: (() => Promise<void>) | null = null;
   private getOpenClawSessionKeysForCoworkSession: ((sessionId: string) => string[]) | null = null;
-  private createScheduledTask:
-    | ((params: {
-        sessionId: string;
-        message: IMMessage;
-        request: ParsedIMScheduledTaskRequest;
-      }) => Promise<IMScheduledTaskCreationResult>)
-    | null = null;
 
   // Cowork dependencies
-  private coworkRuntime: CoworkRuntime | null = null;
-  private coworkStore: CoworkStore | null = null;
 
 
   // DingTalk direct HTTP API token cache
@@ -177,17 +147,11 @@ export class IMGatewayManager extends EventEmitter {
     this.nimGateway = new NimGateway();
 
     // Store Cowork dependencies if provided
-    if (options?.coworkRuntime && options?.coworkStore) {
-      this.coworkRuntime = options.coworkRuntime;
-      this.coworkStore = options.coworkStore;
-    }
-    this.ensureCoworkReady = options?.ensureCoworkReady ?? null;
     this.syncOpenClawConfig = options?.syncOpenClawConfig ?? null;
     this.ensureOpenClawGatewayConnected = options?.ensureOpenClawGatewayConnected ?? null;
     this.getOpenClawGatewayClient = options?.getOpenClawGatewayClient ?? null;
     this.ensureOpenClawGatewayReady = options?.ensureOpenClawGatewayReady ?? null;
     this.getOpenClawSessionKeysForCoworkSession = options?.getOpenClawSessionKeysForCoworkSession ?? null;
-    this.createScheduledTask = options?.createScheduledTask ?? null;
 
     // Forward gateway events
     this.setupGatewayEventForwarding();
@@ -244,81 +208,12 @@ export class IMGatewayManager extends EventEmitter {
     this.getLLMConfig = options.getLLMConfig;
     this.getSkillsPrompt = options.getSkillsPrompt ?? null;
 
-    // Set up message handlers for gateways
-    this.setupMessageHandlers();
   }
 
   /**
    * Set up message handlers for both gateways
    */
-  private setupMessageHandlers(): void {
-    const messageHandler = async (
-      message: IMMessage,
-      replyFn: (text: string) => Promise<void>
-    ): Promise<void> => {
-      // Persist notification target whenever we receive a message
-      this.persistNotificationTarget(message.platform);
-
-      try {
-        let response: string;
-
-        // Always use Cowork mode if handler is available
-        if (this.coworkHandler) {
-          if (this.ensureCoworkReady) {
-            await this.ensureCoworkReady();
-          }
-          console.log('[IMGatewayManager] Using Cowork mode for message processing');
-          response = await this.coworkHandler.processMessage(message);
-        } else {
-          // Fallback to regular chat handler
-          if (!this.chatHandler) {
-            this.updateChatHandler();
-          }
-
-          if (!this.chatHandler) {
-            throw new Error('Chat handler not available');
-          }
-
-          response = await this.chatHandler.processMessage(message);
-        }
-
-        await replyFn(response);
-      } catch (error: any) {
-        console.error(`[IMGatewayManager] Error processing message: ${error.message}`);
-        // Don't send "Replaced by a newer IM request" error to user, just log it
-        if (error.message === 'Replaced by a newer IM request') {
-          return;
-        }
-        // Send error message to user
-        try {
-          const errorKey = classifyErrorKey(error.message);
-          // 未命中任何规则时不再把 error.message 原样发出：IM 用户收到的回执
-          // 一律中文（2026-09-24 用户要求「所有报错都要中文」）。读起来已经是
-          // 中文的文案（引擎自己的友好提示、我们自己写的）保持原样，其余英文
-          // 模板换成通用提示 —— 引擎原文仍在 main 日志里可查。
-          //
-          // 余额不足走企业版文案：IM 用户是企业员工，自己没有充值入口 —— 与
-          // 对话页、定时任务运行历史保持同一句（2026-09-26 用户要求统一）。
-          const friendlyMessage = errorKey
-            ? t(errorKey === CoworkErrorI18nKey.InsufficientBalance
-              ? 'coworkErrorEnterpriseInsufficientBalance'
-              : errorKey)
-            : looksLikeLocalizedErrorCopy(error.message)
-              ? error.message
-              : t('coworkErrorUnknown');
-          await replyFn(`${t('imErrorPrefix')}: ${friendlyMessage}`);
-        } catch (replyError) {
-          console.error(`[IMGatewayManager] Failed to send error reply: ${replyError}`);
-        }
-      }
-    };
-
-    this.nimGateway.setMessageCallback(messageHandler);
-  }
-
-  /**
-   * Persist the notification target for a platform after receiving a message.
-   */
+  
   private persistNotificationTarget(platform: Platform): void {
     try {
       let target: any = null;
@@ -356,54 +251,6 @@ export class IMGatewayManager extends EventEmitter {
     }
   }
 
-  /**
-   * Update chat handler with current settings
-   */
-  private updateChatHandler(): void {
-    if (!this.getLLMConfig) {
-      console.warn('[IMGatewayManager] LLM config provider not set');
-      return;
-    }
-
-    const imSettings = this.imStore.getIMSettings();
-
-    this.chatHandler = new IMChatHandler({
-      getLLMConfig: this.getLLMConfig,
-      getSkillsPrompt: this.getSkillsPrompt || undefined,
-      imSettings,
-    });
-
-    // Update or create Cowork handler if dependencies are available
-    this.updateCoworkHandler();
-  }
-
-  /**
-   * Update or create Cowork handler
-   * Always creates handler if dependencies are available (Cowork mode is always enabled for IM)
-   */
-  private updateCoworkHandler(): void {
-    // Always create Cowork handler if we have the required dependencies
-    if (this.coworkRuntime && this.coworkStore && !this.coworkHandler) {
-      const detectScheduledTaskRequest = this.getLLMConfig && this.createScheduledTask
-        ? createIMScheduledTaskRequestDetector({
-            getLLMConfig: this.getLLMConfig,
-          })
-        : undefined;
-      this.coworkHandler = new IMCoworkHandler({
-        coworkRuntime: this.coworkRuntime,
-        coworkStore: this.coworkStore,
-        imStore: this.imStore,
-        getSkillsPrompt: this.getSkillsPrompt || undefined,
-        detectScheduledTaskRequest,
-        createScheduledTask: this.createScheduledTask || undefined,
-        sendAsyncReply: async (platform, conversationId, text) => {
-          return this.sendConversationReply(platform, conversationId, text);
-        },
-      });
-      console.log('[IMGatewayManager] Cowork handler created');
-    }
-  }
-
   // ==================== Configuration ====================
   getConfig(): IMGatewayConfig {
     return this.imStore.getConfig();
@@ -420,10 +267,7 @@ export class IMGatewayManager extends EventEmitter {
     const previousConfig = this.imStore.getConfig();
     this.imStore.setConfig(config);
 
-    // Update chat handler if settings changed
-    if (config.settings) {
-      this.updateChatHandler();
-    }
+    // Settings changes are picked up on the next config sync
 
 
     // NIM now runs via OpenClaw; config sync is handled by IPC handler
@@ -919,9 +763,6 @@ export class IMGatewayManager extends EventEmitter {
 
   // ==================== Gateway Control ====================
   async startGateway(platform: Platform): Promise<void> {
-    // Ensure chat handler is ready
-    this.updateChatHandler();
-
     if (platform === 'dingtalk') {
       // DingTalk runs via OpenClaw gateway (dingtalk-connector plugin)
       const dtInstances = this.getConfig().dingtalk?.instances || [];
@@ -1057,9 +898,6 @@ export class IMGatewayManager extends EventEmitter {
    */
   async startAllEnabled(): Promise<void> {
     const config = this.getConfig();
-
-    // Ensure chat handler is ready (called once instead of per-platform)
-    this.updateChatHandler();
 
     // --- OpenClaw platforms: collect and batch into a single sync ---
 

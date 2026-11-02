@@ -1,0 +1,96 @@
+[
+ {
+  "id": "ST-T120",
+  "package": "P1C-产品决策项",
+  "title": "S9：会话内创建任务的归属绑定（输出回灌原对话）——需产品拍板语义",
+  "milestone": "M1",
+  "dependsOn": [],
+  "sourceFiles": [
+    "src/main/ipcHandlers/scheduledTask/handlers.ts",
+    "src/scheduledTask/sessionTargetPolicy.ts",
+    "src/shared/cowork/openclawCronSessionKey.ts",
+    "src/main/main.ts"
+  ],
+  "newFiles": [],
+  "exports": ["sessionTargetPolicy 会话内创建分支"],
+  "testFiles": ["src/scheduledTask/sessionTargetPolicy.test.ts", "src/main/ipcHandlers/scheduledTask/handlers.test.ts"],
+  "testCommands": [
+    "npx vitest run src/scheduledTask/sessionTargetPolicy.test.ts src/main/ipcHandlers/scheduledTask/handlers.test.ts",
+    "npm run compile:electron"
+  ],
+  "acceptance": [
+    "前置：产品拍板『会话内创建的任务结果回灌原对话』（docx 产品问题 #1；未拍板本卡不启动）",
+    "创建策略：对话内设置提醒 的任务 sessionTarget 用 session:<agent:main:lobsterai:<sessionId>>（引擎已支持该组合——repair patch cronJobService.ts:612 已在用 session:<key>；会话 key 用 openclawCronSessionKey 既有构造器）",
+    "投递保持 none（输出留在会话内即达意）",
+    "接受溢出风险并配套：绑定会话每轮只增不减，溢出时走既有换绑链（main.ts:13648 forkSession+rebind 三层绑定）",
+    "验收：创建→sessionKey 断言；真机运行一轮→输出出现在原会话"
+  ],
+  "refs": ["产品docx#1", "报告P-25-PARTIAL", "设计§S9"],
+  "regressionWatch": ["#27"],
+  "effortDays": 1,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构设计.md",
+  "requires": "product-decision"
+ },
+ {
+  "id": "ST-T121",
+  "package": "P1C-产品决策项",
+  "title": "S8：无人值守产物投递能力（artifact/html 随投递 + 前言放行 + 分段策略）——需产品立项",
+  "milestone": "M1",
+  "dependsOn": ["ST-T001"],
+  "sourceFiles": [
+    "openclaw/src/cron/isolated-agent/run-prepare-runtime.ts",
+    "openclaw/src/cron/isolated-agent/delivery-dispatch.ts",
+    "src/renderer/components/scheduledTasks/taskTemplates.ts"
+  ],
+  "newFiles": ["scripts/patches/v2026.8.1/zz-openclaw-cron-artifact-delivery.patch"],
+  "exports": [],
+  "testFiles": ["openclaw/src/cron/isolated-agent/run.message-tool-policy.test.ts"],
+  "testCommands": [
+    "cd openclaw && npx vitest run src/cron/isolated-agent/run.message-tool-policy.test.ts（命令以 openclaw/package.json 为准）",
+    "node scripts/apply-openclaw-patches.cjs（干跑校验）"
+  ],
+  "acceptance": [
+    "前置：产品立项（docx 产品问题 #3 竞品雷达发文字版；未立项本卡不启动）",
+    "引擎补丁：announce 投递支持附件——复用钉钉 sendMedia 路径（连接器已有，四问题 C 修过其错误传播）；投递管线在 run 产物含文件时随文本下发",
+    "前言放行判定对齐：trustedExtra 的『除非任务正文明确要求』判定与任务模板字段对齐（模板加『预期产出物』声明，创建时写入 payload 正文命中放行）",
+    "分段策略（历史 bug #46 一条分两条）：产品定文案后实装",
+    "验收：竞品雷达类任务真机投出 html 文件到群"
+  ],
+  "refs": ["产品docx#3", "历史bug#22/#40/#46", "设计§S8"],
+  "regressionWatch": ["#40"],
+  "effortDays": 2.5,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构设计.md",
+  "requires": "product-decision"
+ },
+ {
+  "id": "ST-T122",
+  "package": "P1C-产品决策项",
+  "title": "S7：一次性任务（kind:at）UX 定案——需产品拍板展示语义",
+  "milestone": "M1",
+  "dependsOn": [],
+  "sourceFiles": [
+    "src/renderer/components/scheduledTasks/TaskList.tsx",
+    "src/renderer/components/scheduledTasks/TaskDetail.tsx",
+    "src/renderer/components/scheduledTasks/TaskForm.tsx"
+  ],
+  "newFiles": ["openclaw/src/cron/service/service.at-oneshot-semantics.test.ts（引擎语义锁定测试）"],
+  "exports": [],
+  "testFiles": ["openclaw/src/cron/service/service.at-oneshot-semantics.test.ts"],
+  "testCommands": [
+    "cd openclaw && npx vitest run src/cron/service/service.at-oneshot-semantics.test.ts（命令以 openclaw/package.json 为准）"
+  ],
+  "acceptance": [
+    "前置：产品拍板『disable 的一次性任务保留展示还是归档删除』（未拍板本卡不启动）",
+    "引擎语义已定案（timer-outcomes.ts:295：ok/skipped 即 disable 防紧循环、error 退避耗尽后 disable——报告 §3.5 修正口径，不是无限重试）；本卡先写引擎 service 级测试锁定该语义（ok→disable+保留 / error→退避→disable）",
+    "UI：一次性任务 disable 态显示『已完成/失败已停』终态样式（区别循环任务暂停）；TaskForm:570 的强制未来时间校验只对新任务（已触发任务可编辑）"
+  ],
+  "refs": ["报告§3.5-一次性语义修正", "附录C#9-非缺陷", "设计§S7"],
+  "regressionWatch": ["#9"],
+  "effortDays": 0.5,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构设计.md",
+  "requires": "product-decision"
+ }
+]

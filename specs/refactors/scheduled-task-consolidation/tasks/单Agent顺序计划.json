@@ -1,0 +1,80 @@
+{
+ "schemaVersion": 1,
+ "kind": "single_agent_sequential_development",
+ "planRevision": "ST-refactor-1",
+ "taskCount": 40,
+ "progressFile": "development/progress.json",
+ "readerScript": "development/next-task.mjs",
+ "readSpecsFirst": [
+  "2026-10-20-定时任务收敛重构设计.md",
+  "2026-10-20-定时任务收敛重构开发计划.md",
+  "2026-10-20-单Agent启动与交接手册.md"
+ ],
+ "phases": [
+  {
+   "id": "S0",
+   "name": "安全网：前置验证 + 速修 + 回归锁",
+   "goal": "证明引擎侧结论瞄的是实际在跑的代码（vendor 一致性）；采集 P-04 拒绝文案；六件速修落地；51 条已关闭 bug 全部达到在位+有锁或显式豁免——这是后续一切动结构任务的准入门槛。",
+   "gate": "ST-T001 报告落盘且产物无漂移（或已重建）；ST-T002 复现记录落盘；ST-T003~ST-T016 全部 done 且 testCommands 全绿；附录 C 核销表无未处理项。",
+   "testCommands": [
+    "npx vitest run src/scheduledTask/ src/main/ipcHandlers/scheduledTask/ src/main/libs/openclawLegacyHomeAdoption.test.ts"
+   ],
+   "externalRequirements": [],
+   "taskIds": ["ST-T001", "ST-T002", "ST-T003", "ST-T004", "ST-T005", "ST-T006", "ST-T007", "ST-T008", "ST-T009", "ST-T010", "ST-T011", "ST-T012", "ST-T013", "ST-T014", "ST-T015", "ST-T016"]
+  },
+  {
+   "id": "S1",
+   "name": "止血：纯 App 修复轨",
+   "goal": "Stop 接线、模型切换标记改 kv（判定先行）、迁移幂等——三条用户可感知的数据完整性/可控性修复，无引擎补丁依赖。",
+   "gate": "ST-T101→ST-T102 顺序不可倒置（先修换回判定防激活循环）；真机验收：长跑任务可停、兜底换模型后重启原模型恢复且不震荡、含失败任务的 legacy 库迁移重放零重复。",
+   "testCommands": [
+    "npx vitest run src/scheduledTask/ src/main/ipcHandlers/scheduledTask/",
+    "npm run compile:electron"
+   ],
+   "externalRequirements": ["真机（npm run electron:dev）走查三项"],
+   "taskIds": ["ST-T101", "ST-T102", "ST-T103", "ST-T104"]
+  },
+  {
+   "id": "S1B",
+   "name": "止血：引擎补丁轨",
+   "goal": "保留期配置口+autoDisabled 可见、IM 死代码清理、历史遗留收尾、结算真实性三补丁——全部走补丁纪律（patch+强校验+源码同步+引擎测试）。",
+   "gate": "每个新 patch 在 apply-openclaw-patches.cjs 强校验登记；node scripts/apply-openclaw-patches.cjs 干跑通过；ST-T003 与 ST-T015 的联动断言已随对应卡更新。",
+   "testCommands": [
+    "node scripts/apply-openclaw-patches.cjs",
+    "npx vitest run src/scheduledTask/ src/main/im/"
+   ],
+   "externalRequirements": ["ST-T111 依赖产品对 IM 入站死活的确认（默认删除；未确认时该卡 blocked 不阻塞后续）"],
+   "taskIds": ["ST-T110", "ST-T111", "ST-T112", "ST-T113", "ST-T114", "ST-T115"]
+  },
+  {
+   "id": "S2",
+   "name": "收敛：契约 → 投影 → 恢复 → 删除 → 收口",
+   "goal": "C3 契约测试先行护住边界；C1 事件为主轮询对账（扶正已消费的事件流，接 onGap）；C2 恢复决策单点+引擎 errorClassification+限流退役；C4 死代码删除；C5 判据收口。预计净删 400+ 行。",
+   "gate": "S0 的全部回归锁在位（触碰已审计锚点的卡都同步更新过断言）；C1 灰度双读开满 1 周差异率 <0.1% 后才允许 ST-T203 关轮询兜底；ST-T201 故意注入未知字段会红。",
+   "testCommands": [
+    "npx vitest run src/scheduledTask/",
+    "npm run compile:electron",
+    "node scripts/apply-openclaw-patches.cjs"
+   ],
+   "externalRequirements": ["灰度观察期 1 周（投影 vs 轮询双读比对）"],
+   "taskIds": ["ST-T201", "ST-T202", "ST-T203", "ST-T204", "ST-T205", "ST-T206", "ST-T207"]
+  },
+  {
+   "id": "S3",
+   "name": "对齐上游",
+   "goal": "引擎 cron 树对齐 openclaw-main 演进（整体换入不丢本地行为）；移植 runDelivery/weixin 链；补丁治理升级；向上游回馈两个同病修复。",
+   "gate": "引擎测试矩阵全绿；vendor 产物重建后 ST-T001 复核对通过；补丁台账（README）与 RETAINED_PATCHES 集合一致。",
+   "testCommands": [
+    "cd openclaw && 按其 package.json 跑 cron 全量测试",
+    "node scripts/apply-openclaw-patches.cjs",
+    "npm run openclaw:runtime:host"
+   ],
+   "externalRequirements": ["上游 PR 需要用户批准后才能提交（不自行 push/publish）"],
+   "taskIds": ["ST-T301", "ST-T302", "ST-T303", "ST-T304"]
+  }
+ ],
+ "parked": {
+   "reason": "产品决策项：拍板后把 progress.json 中对应任务从 blocked_external 改 not_started 即入队（插队在当前卡之后）。",
+   "taskIds": ["ST-T120", "ST-T121", "ST-T122"]
+ }
+}
