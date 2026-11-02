@@ -154,6 +154,15 @@ async function main() {
   const apiEnv = normalizeApiEnv(readOption(argv, 'api-env') || process.env.NEXTWORK_API_ENV);
   const appProfile = normalizeAppProfile(readOption(argv, 'profile') || process.env.NEXTWORK_APP_PROFILE);
   const startUrl = `http://localhost:${devPort}`;
+  const profileDataDirectory = {
+    dev: 'NextWorkDev',
+    'dev-prod': 'NextWorkDevProd',
+    test: 'NextWorkTest',
+    prod: 'NextWork',
+  }[appProfile] || 'NextWorkDev';
+  const appDataRoot = process.env.NEXTWORK_DEV_APP_DATA_ROOT
+    || process.env.APPDATA
+    || path.join(os.homedir(), 'AppData', 'Roaming');
   const env = {
     ...process.env,
     LOBSTERAI_DEV_PORT: String(devPort),
@@ -168,8 +177,8 @@ async function main() {
       ? {}
       : {
           NEXTWORK_OPENCLAW_BASE_DIR: path.join(
-            process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'),
-            'NextWorkDev',
+            appDataRoot,
+            profileDataDirectory,
             'openclaw-8.1',
           ),
         }),

@@ -501,7 +501,9 @@ export class SkillServiceManager {
    */
   async checkWebSearchHealth(): Promise<boolean> {
     try {
-      const response = await fetch('http://127.0.0.1:8923/api/health', {
+      const serverUrl = process.env.WEB_SEARCH_SERVER
+        || `http://127.0.0.1:${process.env.WEB_SEARCH_PORT || '8923'}`;
+      const response = await fetch(new URL('/api/health', serverUrl).href, {
         method: 'GET',
         signal: AbortSignal.timeout(3000)
       });

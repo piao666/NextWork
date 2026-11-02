@@ -81,6 +81,10 @@ Profile 含义：
 npm run electron:dev
 npm run electron:dev:openclaw
 
+# 以真正的 test profile 启动源码开发版，使用 NextWorkTest 数据目录。
+# 渲染服务端口为 5181；网页搜索服务使用独立的 8955 端口。
+npm run electron:dev:profile:test
+
 # 本地开发连接生产环境，并使用独立的本地数据目录。
 npm run electron:dev:prod
 npm run electron:dev:openclaw:prod
@@ -91,6 +95,10 @@ npm run dist:mac:x64:test
 npm run dist:win:test
 npm run dist:linux:test
 ```
+
+`electron:dev:test` 保留原有行为，仍是 `dev` profile 连接测试接口。
+受限开发环境可通过 `NEXTWORK_DEV_APP_DATA_ROOT` 指定应用数据根目录；该覆盖仅在非安装包模式生效，仍按 profile 创建独立子目录，并保留应用的真实版本信息。
+若受限环境中的搜索浏览器在 CDP 就绪前退出，可仅为该开发进程设置 `WEB_SEARCH_NO_SANDBOX=1`；该兼容开关默认关闭。
 
 本地用户数据目录：
 

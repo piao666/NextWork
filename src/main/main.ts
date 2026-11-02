@@ -2355,6 +2355,12 @@ const savePngWithDialog = async (
 };
 
 function configureUserDataPath(): void {
+  const developmentAppDataRoot = !app.isPackaged && process.env.NEXTWORK_DEV_APP_DATA_ROOT?.trim();
+  if (developmentAppDataRoot) {
+    const resolvedRoot = path.resolve(developmentAppDataRoot);
+    fs.mkdirSync(resolvedRoot, { recursive: true });
+    app.setPath('appData', resolvedRoot);
+  }
   const appDataPath = app.getPath('appData');
   const preferredUserDataPath = path.join(appDataPath, APP_NAME);
 

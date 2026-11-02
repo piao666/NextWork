@@ -9,6 +9,8 @@ import renderer from 'vite-plugin-electron-renderer';
 // PORT lets tooling (e.g. browser preview) assign a free port; electron:dev
 // pins 5180 via the --port CLI flag, which overrides server.port anyway.
 const devPort = Number(process.env.PORT ?? '') || 5180;
+// Electron 43 embeds Chromium 150; avoid Vite's legacy browser targets.
+const electronBuildTarget = 'chrome150';
 const katexVersion = process.env.npm_package_dependencies_katex?.replace(/^[~^]/, '') || '0.16.0';
 const pdfJsAssetRoot = path.resolve(__dirname, 'node_modules/pdfjs-dist');
 const pdfJsPublicPath = '/pdfjs/';
@@ -101,6 +103,7 @@ export default defineConfig(({ command }) => ({
         entry: 'src/main/main.ts',
         vite: {
           build: {
+            target: electronBuildTarget,
             sourcemap: true,
             outDir: 'dist-electron',
             minify: false,
@@ -135,6 +138,7 @@ export default defineConfig(({ command }) => ({
         entry: 'src/main/preload.ts',
         vite: {
           build: {
+            target: electronBuildTarget,
             sourcemap: true,
             outDir: 'dist-electron',
             minify: false,
@@ -150,6 +154,7 @@ export default defineConfig(({ command }) => ({
         entry: 'src/main/browserAnnotationPreload.ts',
         vite: {
           build: {
+            target: electronBuildTarget,
             sourcemap: true,
             outDir: 'dist-electron',
             minify: false,
@@ -162,6 +167,7 @@ export default defineConfig(({ command }) => ({
         entry: 'src/main/dingtalkAuthWindowPreload.ts',
         vite: {
           build: {
+            target: electronBuildTarget,
             sourcemap: true,
             outDir: 'dist-electron',
             minify: false,
@@ -180,6 +186,7 @@ export default defineConfig(({ command }) => ({
     },
   },
   build: {
+    target: electronBuildTarget,
     outDir: 'dist',
     emptyOutDir: true,
     sourcemap: true,

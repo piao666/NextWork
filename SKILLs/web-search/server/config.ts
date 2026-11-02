@@ -44,6 +44,8 @@ export interface Config {
 /**
  * Default configuration
  */
+const configuredServerPort = Number(process.env.WEB_SEARCH_PORT);
+
 export const defaultConfig: Config = {
   browser: {
     cdpPort: 9222,
@@ -51,6 +53,7 @@ export const defaultConfig: Config = {
     // desktop/GPU session failures while remaining configurable by callers.
     headless: true,
     chromeFlags: [
+      ...(process.env.WEB_SEARCH_NO_SANDBOX === '1' ? ['--no-sandbox'] : []),
       '--no-first-run',
       '--no-default-browser-check',
       // Some Windows environments cannot initialize Chrome's GPU process.
@@ -68,7 +71,9 @@ export const defaultConfig: Config = {
     ]
   },
   server: {
-    port: 8923,
+    port: Number.isInteger(configuredServerPort) && configuredServerPort > 0 && configuredServerPort <= 65535
+      ? configuredServerPort
+      : 8923,
     host: '127.0.0.1' // Localhost only for security
   },
   search: {
