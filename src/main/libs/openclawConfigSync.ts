@@ -539,6 +539,27 @@ export const ensureOpenClawWorkspaceSkillLinks = (
     const stagingDir = `${workspaceSkills}.lobsterai-migration`;
 
     if (pathExistsWithoutFollowingLinks(workspaceSkills)) {
+      // Windows 上 Node 的 lstat 会把 junction 识别成普通目录（isSymbolicLink=false、
+      // isDirectory=true，readlink 直接 EINVAL）。若无条件按「实体目录」rename，
+      // 实际移动的是链接本身，staging 便指向了 canonicalRoot；随后遍历 staging
+      // 会把 SKILLs 的真实内容逐项搬进 skill-workspace-backups，导致技能目录被清空
+      // （1.1.0 test 轨 2026-11-02 实测事故）。
+      // 先用 realpath 解析真实目标：已指向 canonicalRoot 的链接（junction/symlink）
+      // 直接跳过，不再进入迁移流程。
+      if (!pathExistsWithoutFollowingLinks(stagingDir)) {
+        let linkedRealPath: string | null = null;
+        try {
+          linkedRealPath = fs.realpathSync.native(workspaceSkills);
+        } catch {
+          // 普通目录或断链：继续原有处理流程。
+        }
+        if (
+          linkedRealPath
+          && normalizeComparablePath(linkedRealPath) === normalizeComparablePath(canonicalRoot)
+        ) {
+          continue;
+        }
+      }
       const stat = fs.lstatSync(workspaceSkills);
       if (stat.isSymbolicLink()) {
         const isCanonicalLink = normalizeComparablePath(resolveDirectoryLinkTarget(workspaceSkills))
