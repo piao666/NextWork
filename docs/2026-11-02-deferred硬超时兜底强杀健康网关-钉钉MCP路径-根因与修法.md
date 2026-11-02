@@ -39,6 +39,6 @@
 
 ## 本轮没有覆盖
 
-- `syncMcpConfig`（src/main/ipcHandlers/mcp/handlers.ts:56）固定传 `expectedImpact: OpenClawConfigImpact.Restart` ——sessionStore 这类字段在引擎 reload 表里是 hot 段（10-28 memory 已记 `agents.defaults.sessionStore` 被热应用为证），此处按 10-28 工坊修法「先问 reload 表是 hot 还是 restart」应收窄为 hot 段豁免。未动：本次兜底收敛探测已独立挡住该路径的强杀，且 MCP 配置含非 hot 段（服务条目变更需重启引擎进程），收窄需逐字段核对 reload 表，留待单独核查。
-- workshop-toggle-triggered-spurious-hard-restart.md 记的「通用宽修仍未做：deferred 定时器**等待期间**若发现该配置已被热应用应 `clearDeferredRestart()`」（轮询期提前取消）——本轮修的是**硬超时执行时**的收敛探测（changed=false 后置确认）；等待期的主动探测（ watcher 事件驱动 clearDeferredRestart）未做，两者互补。
-- kits/handlers.ts computer-use、plugins/handlers.ts plugin-batch-save 等同类 `restartGatewayIfRunning`/`expectedImpact: Restart` 保留项（workshop memory 记的同类清单）未逐一路径核查。
+- ~~`syncMcpConfig`（src/main/ipcHandlers/mcp/handlers.ts:56）固定传 `expectedImpact: OpenClawConfigImpact.Restart`~~ → **已覆盖（commit 6e28c9e6d）**：核对引擎 reload 表后收窄——`mcp` 整段 = hot（dispose-mcp-runtimes）、`agents.defaults.sessionStore` / `agents.defaults` = hot，全表唯一 restart 的 MCP 相关段是 `mcp.apps`（专用 HTTP listener），本文件所有路径都不写它。收窄后 MCP 变更走热下发正面收敛。
+- workshop-toggle-triggered-spurious-hard-restart.md 记的「通用宽修仍未做：deferred 定时器**等待期间**若发现该配置已被热应用应 `clearDeferredRestart()`」（轮询期提前取消）——本轮修的是**硬超时执行时**的收敛探测（changed=false 后置确认）；等待期的主动探测（watcher 事件驱动 clearDeferredRestart）未做，两者互补。
+- kits/handlers.ts computer-use（:395、:479 两处 `restartGatewayIfRunning:true` + `expectedImpact: Restart`）、plugins/handlers.ts plugin-batch-save 等同类保留项未逐一路径核查——computer-use 装的是 `plugins.load`/`plugins.installs` 段（reload 表确实 `kind:"restart"`），大概率合理，但没逐字段确认。
