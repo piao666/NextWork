@@ -418,6 +418,8 @@ class AuthService {
   private unsubWindowState: (() => void) | null = null;
   private handleModelListUpdateBound: (() => void) | null = null;
   private lastRefreshTime = 0;
+  /** ensureServerModelsLoaded 的在途任务，合并并发补火（见该方法注释）。 */
+  private ensureServerModelsTask: Promise<boolean> | null = null;
   private loginAttemptSequence = 0;
   private forceLogoutTask: Promise<void> | null = null;
   private readonly handleAccountDisabled = () => {
@@ -1283,42 +1285,97 @@ class AuthService {
     const sequence = this.enterpriseLoginSequence;
     try {
       const modelsResult = await window.electron.auth.getModels({ force: options.force === true });
-      if (sequence !== this.enterpriseLoginSequence) return false;
+      if (sequence !== this.enterpriseLoginSequence) {
+        // 这里是真的丢数据：主进程那份 getModels 已经 200 返回了非空清单，只因为
+        // await 期间有人 bump 了登录序号（并发登录/登出/refreshAuthState），结果被
+        // 静默丢弃 → store 里模型列表永久为空 → 选择器停在「请先在设置中配置模型」。
+        // 2026-11-02 用户报障就是这个：主进程日志七次 200、零失败，界面上却空着。
+        // 原来这里直接 return false，一个字都不留，现场完全没法归因。
+        writeAuthRendererLog(
+          'warn',
+          `discarding model list response: login sequence changed ${sequence} → ${this.enterpriseLoginSequence}`
+          + ` (success=${modelsResult.success}, models=${Array.isArray(modelsResult.models) ? modelsResult.models.length : 'n/a'})`,
+        );
+        return false;
+      }
       if (!modelsResult.success) {
         if (modelsResult.error === 'MISSING_DEPT_ID') {
           await this.forceLogout('登录信息不完整，请重新登录');
           return false;
         } else if (modelsResult.error === 'OPENCLAW_CONFIG_SYNC_FAILED') {
-          console.warn('[AuthService] NextWork 模型配置同步失败，暂不进入主界面');
+          writeAuthRendererLog('warn', 'NextWork 模型配置同步失败，暂不进入主界面');
           return false;
         }
         // 服务端模型列表接口偶发超时/失败（如 test 环境 modellist 15s 无响应）。
         // 会话本身已通过 WebSocket/登录态校验，模型列表属于非关键元数据，失败时
         // 不应把已恢复的登录态打回登录页：降级保留本地已有模型继续登录。
-        console.warn('[AuthService] 服务端模型列表加载失败，降级使用已有模型继续登录', modelsResult.error ?? 'unknown');
+        writeAuthRendererLog(
+          'warn',
+          `服务端模型列表加载失败，降级使用已有模型继续登录 (reason=${modelsResult.error ?? 'unknown'})`,
+        );
         void this.loadPublicPricingCatalogModels();
         return true;
       }
 
       const models = mapAvailableServerModelsToModels(modelsResult.models ?? []);
-      
+
       if (canEnterAppAfterModelSync(modelsResult)) {
         store.dispatch(setServerModels(models));
-        console.log('[AuthService] Loaded', models.length, 'models from auth:getModels');
+        writeAuthRendererLog('info', `Loaded ${models.length} models from auth:getModels`);
       } else {
-        console.warn('[AuthService] Model loading returned no usable models; login cannot continue');
+        writeAuthRendererLog('warn', 'Model loading returned no usable models; login cannot continue');
         return false;
       }
       return true;
     } catch (error) {
-      console.error('[AuthService] Failed to load server models:', error);
+      writeAuthRendererLog(
+        'warn',
+        `Failed to load server models: ${error instanceof Error ? error.message : String(error)}`,
+      );
       // 如果是 UNAUTHORIZED 错误，说明已经触发了强制登出，不需要额外处理
       if (error instanceof Error && error.message === 'UNAUTHORIZED') {
-        console.log('[AuthService] 401 错误已由 apiClient 处理，用户将被重定向到登录页');
+        writeAuthRendererLog('info', '401 错误已由 apiClient 处理，用户将被重定向到登录页');
         return false;
       }
       return false;
     }
+  }
+
+  /**
+   * 服务端模型清单自愈：已登录、但 store 里一个服务端模型都没有时补一次加载。
+   *
+   * 背景（2026-11-02 用户报障）：模型选择器停在「请先在设置中配置模型」，**退出
+   * 重开就好**，点窗口聚焦、进设置页都不管用。根因是 loadServerModels 只在登录/
+   * 恢复那一趟跑一次，失败、或成功但被登录序号竞态丢弃之后，再没有任何人回头
+   * 重试 —— 列表就永久停在空，直到下一次冷启动重新走一遍。
+   *
+   * 判据只看 store，不看调用方意图：该不该加载由「现在有没有服务端模型」决定，
+   * 而不是由「谁在什么时候发起的」决定。
+   *
+   * 返回值同样是 store 判据（现在有没有服务端模型），**不是** loadServerModels 的
+   * 返回值：那条路在普通失败时会「降级成功」（返回 true 但列表仍可能为空），拿去
+   * 判断要不要继续重试会直接哑火。
+   *
+   * 不带 force：这不是「模型变了」的信号，吃主进程那份 60s TTL 缓存即可。force
+   * 的代价是可能触发配置同步与引擎 reload、打断正在跑的那一轮，见 refreshServerModels。
+   *
+   * 调用方可能不止一个（界面上同时挂多个 ModelSelector）：并发合并成一个任务，
+   * 免得几处同时补火。
+   */
+  async ensureServerModelsLoaded(): Promise<boolean> {
+    const state = store.getState();
+    if (!state.auth.isLoggedIn) return false;
+    if (state.model.availableModels.some(model => model.isServerModel)) return true;
+    writeAuthRendererLog('info', 'server model list is empty while logged in; retrying load');
+    if (!this.ensureServerModelsTask) {
+      this.ensureServerModelsTask = this.loadServerModels()
+        .catch(() => false)
+        .finally(() => {
+          this.ensureServerModelsTask = null;
+        });
+    }
+    await this.ensureServerModelsTask;
+    return store.getState().model.availableModels.some(model => model.isServerModel);
   }
 
   /**
