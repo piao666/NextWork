@@ -2,6 +2,11 @@ import { net } from 'electron';
 
 import type { TurnSkillIndexEntry } from '../../../shared/skillRouting';
 import { resolveClassifyFallbackModels } from './directCoworkClassify';
+import {
+  type SkillRouteAttempt,
+  SkillRouteStage,
+  SkillRouteStatus,
+} from './skillRouteDiagnostics';
 
 export type { TurnSkillIndexEntry } from '../../../shared/skillRouting';
 
@@ -32,6 +37,15 @@ export type RouteTurnSkillOptions = {
   extraBody?: Record<string, unknown>;
   timeoutMs?: number;
   fetchFn?: typeof net.fetch;
+  /**
+   * 只读观测回调（默认不传 = 行为与加此参数前**逐字节相同**）。
+   *
+   * 用于 Native Trace 记录每段的状态/失败原因/耗时。约束：
+   *   - 只读：回调内不得修改任何路由状态；
+   *   - 不抛：回调自身异常会被吞掉（观测失败不能把路由搞挂）；
+   *   - 不改变返回值：传与不传，函数返回值必须完全一致。
+   */
+  onAttempt?: (attempt: SkillRouteAttempt) => void;
 };
 
 export type ShortlistTurnSkillsOptions = Omit<RouteTurnSkillOptions, 'candidates'> & {
@@ -139,6 +153,10 @@ type RouterAttempt = {
   model: string;
   /** 诊断用：失败原因的粗分类，写进下面的 warn 日志。 */
   failure?: string;
+  /** 只读观测：这一腿的传输层状态（成功解析出 JSON 时恒为 `ok`）。 */
+  status: SkillRouteStatus;
+  httpStatus: number | null;
+  errorClass: string | null;
 };
 
 /** 单腿请求。超时预算由调用方传入（剩余预算，不是每腿都全额）。 */
@@ -178,7 +196,15 @@ async function requestRouterJsonOnce(
       // 块注释）。2026-10-28 起这里还有第二个用途：**网关拒绝这个模型**（下线 /
       // 无权 / 限流）是换兜底腿的最强信号，所以要标 retryable。
       console.warn('[SkillRouter] router request returned', response.status, '; treating as no match.', `model=${model}`);
-      return { parsed: null, retryable: true, model, failure: `http-${response.status}` };
+      return {
+        parsed: null,
+        retryable: true,
+        model,
+        failure: `http-${response.status}`,
+        status: SkillRouteStatus.RequestError,
+        httpStatus: response.status,
+        errorClass: `http_${response.status}`,
+      };
     }
     const payload = await response.json() as {
       choices?: Array<{ message?: { content?: unknown; reasoning_content?: unknown } }>;
@@ -191,12 +217,22 @@ async function requestRouterJsonOnce(
     // 200 但捞不出 JSON：模型活着，是这腿答得不成形。换腿有实际收益（另一个
     // 模型往往能吐干净 JSON），所以也标 retryable —— 仍然受剩余预算约束。
     return parsed
-      ? { parsed, retryable: false, model }
+      ? {
+          parsed,
+          retryable: false,
+          model,
+          status: SkillRouteStatus.Ok,
+          httpStatus: response.status,
+          errorClass: null,
+        }
       : {
           parsed: null,
           retryable: true,
           model,
           failure: `no-json content=${JSON.stringify(content).slice(0, 200)}`,
+          status: SkillRouteStatus.InvalidJson,
+          httpStatus: response.status,
+          errorClass: 'no_json',
         };
   } catch (error) {
     // ⚠️ 这里必须留痕。2026-10-21 查「我是谁？我有企业管理权限吗？」答不出来时，
@@ -211,7 +247,17 @@ async function requestRouterJsonOnce(
     // 剩余预算（换腿也只会被立刻 abort），要么是整条上游不通（换哪个模型都一样），
     // 两种情况都只能白烧一条请求。
     console.warn('[SkillRouter] router request failed; treating as no match.', `model=${model}`, error);
-    return { parsed: null, retryable: false, model, failure: 'threw' };
+    const aborted = error instanceof Error
+      && (error.name === 'AbortError' || /abort/i.test(error.message));
+    return {
+      parsed: null,
+      retryable: false,
+      model,
+      failure: 'threw',
+      status: aborted ? SkillRouteStatus.Timeout : SkillRouteStatus.RequestError,
+      httpStatus: null,
+      errorClass: aborted ? 'timeout' : 'network',
+    };
   } finally {
     clearTimeout(timer);
   }
@@ -228,13 +274,34 @@ async function requestRouterJsonOnce(
  *    并发反而会把三条请求同时压到网关（技能路由本来就与分类器抢上游）。
  * 3. **有效判决立即返回**（含空判决），不因「结果为空」继续换腿。
  */
+type RouterOutcome = {
+  parsed: Record<string, unknown> | null;
+  /** 没有拿到有效判决时，最后一次失败属于哪一类（供 trace 区分异常）。 */
+  status: SkillRouteStatus;
+  httpStatus: number | null;
+  errorClass: string | null;
+};
+
+/** 观测回调出口。回调异常永远不能影响路由（吞掉、不计数）。 */
+function emitAttempt(
+  options: { onAttempt?: (attempt: SkillRouteAttempt) => void },
+  attempt: SkillRouteAttempt,
+): void {
+  try {
+    options.onAttempt?.(attempt);
+  } catch {
+    // 只读观测失败不是路由失败。
+  }
+}
+
 async function requestRouterJson(
   options: Omit<RouteTurnSkillOptions, 'candidates'>,
   systemPrompt: string,
   input: Record<string, unknown>,
-): Promise<Record<string, unknown> | null> {
+): Promise<RouterOutcome> {
   const deadline = Date.now() + (options.timeoutMs ?? DEFAULT_ROUTE_TIMEOUT_MS);
   const legs = resolveSkillRouteLegs(options);
+  let last: RouterAttempt | null = null;
   for (const [index, model] of legs.entries()) {
     const remaining = deadline - Date.now();
     // 第一腿无论如何都要发（remaining <= 0 只可能是调用方给了个荒谬的
@@ -244,7 +311,7 @@ async function requestRouterJson(
         '[SkillRouter] classify legs exhausted their shared budget; skipping remaining fallback legs.',
         `tried=${legs.slice(0, index).join(',')} remaining=${remaining}ms`,
       );
-      return null;
+      break;
     }
     const attempt = await requestRouterJsonOnce(
       options,
@@ -253,8 +320,16 @@ async function requestRouterJson(
       systemPrompt,
       input,
     );
-    if (attempt.parsed) return attempt.parsed;
-    if (!attempt.retryable) return null;
+    last = attempt;
+    if (attempt.parsed) {
+      return {
+        parsed: attempt.parsed,
+        status: SkillRouteStatus.Ok,
+        httpStatus: attempt.httpStatus,
+        errorClass: attempt.errorClass,
+      };
+    }
+    if (!attempt.retryable) break;
     if (index < legs.length - 1) {
       console.warn(
         '[SkillRouter] leg failed; trying the next classifier leg.',
@@ -262,13 +337,29 @@ async function requestRouterJson(
       );
     }
   }
-  return null;
+  return {
+    parsed: null,
+    status: last?.status ?? SkillRouteStatus.RequestError,
+    httpStatus: last?.httpStatus ?? null,
+    errorClass: last?.errorClass ?? 'no_leg',
+  };
 }
 
 export async function shortlistTurnSkills(
   options: ShortlistTurnSkillsOptions,
 ): Promise<TurnSkillIndexEntry[]> {
+  const startedAtMs = Date.now();
   if (!options.prompt.trim() || options.index.length === 0 || !options.port || !options.model.trim()) {
+    const emptyPool = options.index.length === 0;
+    emitAttempt(options, {
+      stage: SkillRouteStage.Shortlist,
+      status: emptyPool ? SkillRouteStatus.EmptyPool : SkillRouteStatus.GateSkipped,
+      httpStatus: null,
+      errorClass: emptyPool ? 'pool_empty' : 'gate:input',
+      candidateIds: [],
+      latencyMs: Date.now() - startedAtMs,
+      model: options.model,
+    });
     return [];
   }
   const index = options.index.map(entry => ({
@@ -276,24 +367,33 @@ export async function shortlistTurnSkills(
     name: entry.name.replace(/\s+/g, ' ').trim(),
     description: entry.description.replace(/\s+/g, ' ').trim().slice(0, MAX_DESCRIPTION_CHARS),
   }));
-  const parsed = await requestRouterJson(options, SHORTLIST_PROMPT, {
+  const outcome = await requestRouterJson(options, SHORTLIST_PROMPT, {
     request: options.prompt,
     skills: index,
   });
   // 空列表是「模型判无匹配」的唯一合法形态，必须与上面几种失败区分开：只有走到
-  // 这里、且 parsed 非 null，才说明短名单真的看过索引后回了空。
-  if (!Array.isArray(parsed?.candidateIds)) {
+  // 这里、且解析出了对象，才说明短名单真的看过索引后回了空。
+  if (!Array.isArray(outcome.parsed?.candidateIds)) {
     console.warn(
       '[SkillRouter] shortlist reply carried no candidateIds array; treating as no candidates.',
-      parsed === null ? '(no JSON parsed)' : JSON.stringify(parsed).slice(0, 200),
+      outcome.parsed === null ? '(no JSON parsed)' : JSON.stringify(outcome.parsed).slice(0, 200),
     );
+    emitAttempt(options, {
+      stage: SkillRouteStage.Shortlist,
+      status: outcome.parsed === null ? outcome.status : SkillRouteStatus.InvalidJson,
+      httpStatus: outcome.httpStatus,
+      errorClass: outcome.parsed === null ? outcome.errorClass : 'shape',
+      candidateIds: [],
+      latencyMs: Date.now() - startedAtMs,
+      model: options.model,
+    });
     return [];
   }
 
   const indexById = new Map(index.map(entry => [entry.id, entry]));
   const seen = new Set<string>();
   const candidates: TurnSkillIndexEntry[] = [];
-  for (const value of parsed.candidateIds) {
+  for (const value of outcome.parsed.candidateIds) {
     if (typeof value !== 'string' || seen.has(value)) continue;
     const entry = indexById.get(value);
     if (!entry) continue;
@@ -301,6 +401,19 @@ export async function shortlistTurnSkills(
     candidates.push(entry);
     if (candidates.length === MAX_CANDIDATES) break;
   }
+  emitAttempt(options, {
+    stage: SkillRouteStage.Shortlist,
+    status: candidates.length > 0
+      ? SkillRouteStatus.Ok
+      : (outcome.parsed.candidateIds.length > 0 ? SkillRouteStatus.InvalidChoice : SkillRouteStatus.NoMatch),
+    httpStatus: outcome.httpStatus,
+    errorClass: candidates.length > 0
+      ? null
+      : (outcome.parsed.candidateIds.length > 0 ? 'all_ids_outside_index' : null),
+    candidateIds: candidates.map(candidate => candidate.id),
+    latencyMs: Date.now() - startedAtMs,
+    model: options.model,
+  });
   return candidates;
 }
 
@@ -314,14 +427,48 @@ function validateSelection(
 }
 
 export async function routeTurnSkill(options: RouteTurnSkillOptions): Promise<string | null> {
+  const startedAtMs = Date.now();
   const candidates = options.candidates.slice(0, MAX_CANDIDATES);
   if (!options.prompt.trim() || candidates.length === 0 || !options.port || !options.model.trim()) {
+    const emptyPool = candidates.length === 0;
+    emitAttempt(options, {
+      stage: SkillRouteStage.Final,
+      status: emptyPool ? SkillRouteStatus.EmptyPool : SkillRouteStatus.GateSkipped,
+      httpStatus: null,
+      errorClass: emptyPool ? 'pool_empty' : 'gate:input',
+      selectedId: null,
+      latencyMs: Date.now() - startedAtMs,
+      model: options.model,
+    });
     return null;
   }
 
-  const parsed = await requestRouterJson(options, ROUTER_PROMPT, {
+  const outcome = await requestRouterJson(options, ROUTER_PROMPT, {
     request: options.prompt,
     candidates,
   });
-  return validateSelection(parsed, candidates);
+  const selected = validateSelection(outcome.parsed, candidates);
+  let status: SkillRouteStatus;
+  let errorClass: string | null = null;
+  if (outcome.parsed === null) {
+    status = outcome.status;
+    errorClass = outcome.errorClass;
+  } else if (outcome.parsed.skillId === null) {
+    status = SkillRouteStatus.NoMatch;
+  } else if (selected === null) {
+    status = SkillRouteStatus.InvalidChoice;
+    errorClass = 'id_outside_candidates';
+  } else {
+    status = SkillRouteStatus.Ok;
+  }
+  emitAttempt(options, {
+    stage: SkillRouteStage.Final,
+    status,
+    httpStatus: outcome.httpStatus,
+    errorClass,
+    selectedId: selected,
+    latencyMs: Date.now() - startedAtMs,
+    model: options.model,
+  });
+  return selected;
 }

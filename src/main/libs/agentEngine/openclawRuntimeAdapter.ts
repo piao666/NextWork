@@ -247,11 +247,17 @@ import {
   type IntentDimension,
   resolveDimensionForClassification,
 } from './intentModelRouting';
+import {
+  appendNativeTraceLine,
+  getNativeTraceBatch,
+  isNativeTraceEnabled,
+  setNativeTraceDir,
+} from './layaNativeTrace';
+import { setShadowLedgerDir } from './layaShadow/shadowConfig';
 // Laya M1 Shadow (2026-10-30 M1-04): read-only bypass observation. The
 // single-function import keeps the adapter's touch surface to one symbol;
 // the observer never writes back to any routing variable.
 import { enqueueShadowSnapshot } from './layaShadow/shadowObserver';
-import { setShadowLedgerDir } from './layaShadow/shadowConfig';
 import { buildMediaGenerationTurnInstruction } from './mediaGenerationTurnInstruction';
 import { OpenClawApprovalController } from './openclawApprovalController';
 import {
@@ -284,6 +290,13 @@ import {
   classifyNullReason,
   readLastRoutingVerdictBySession,
 } from './routingLedger';
+import {
+  deriveNativeFilter,
+  hashSkillIndex,
+  sha256Short,
+  type SkillRouteAttempt,
+  SkillRouteStage,
+} from './skillRouteDiagnostics';
 import {
   buildSubagentChildHistorySyncPlan,
 } from './subagent/childHistorySync';
@@ -5738,6 +5751,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // electron-free for testability.
     try {
       setShadowLedgerDir(path.join(app.getPath('userData'), 'laya-shadow-logs'));
+  // Native 只读 Trace（P1/G3，默认 OFF）：目录与 shadow 平级，互不依赖。
+  setNativeTraceDir(path.join(app.getPath('userData'), 'native-trace'));
     } catch { /* dev tests without electron */ }
     this.thinkingController = new OpenClawThinkingController({
       store: this.store,
@@ -8273,6 +8288,21 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         `Excluded ${enabledSkillIndex.length - routableSkillIndex.length} of ${enabledSkillIndex.length}.`,
       );
     }
+    // Native 只读 Trace（P1/G3，默认 OFF）：开启时只额外记录状态与指纹，
+    // **不改任何路由输入/返回值**。所有字段都在下面 dispatch 事件里落盘。
+    const nativeTraceOn = isNativeTraceEnabled();
+    const skillIndexHash = nativeTraceOn ? hashSkillIndex(routableSkillIndex) : null;
+    const skillGateReasons = nativeTraceOn
+      ? {
+        allowAutomatic: options.allowAutomaticSkillRouting === true,
+        prewarm: options.isPrewarmTurn === true,
+        workflowKind: Boolean(options.workflowKind),
+        media: Boolean(mediaGenerationTurnInstruction),
+        planMode: containsPlanModePrompt(systemPromptText),
+        explicitSkills: (turnSkillIds?.length ?? 0) > 0,
+      }
+      : null;
+    const skillRouteAttempts: Partial<Record<SkillRouteStage, SkillRouteAttempt>> = {};
     // SINGLE source of truth for the turn's skill gate (see the note above).
     // `mediaGenerationTurnInstruction` — NOT `options.mediaSelection` — is the
     // media criterion: a default media-auto session carries a selection with no
@@ -8319,6 +8349,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
               extraBody: resolveClassifyExtraBody(),
               // 改造 1a：单段预算 2500 → 1500（理由见常量注释）。
               timeoutMs: SKILL_ROUTE_STAGE_TIMEOUT_MS,
+              // 只读诊断旁路：不传时行为与加此参数前逐字节相同。
+              ...(nativeTraceOn
+                ? { onAttempt: (attempt: SkillRouteAttempt) => { skillRouteAttempts[attempt.stage] = attempt; } }
+                : {}),
             });
           }
           if (candidates.length > 0 && proxyPort) {
@@ -8330,6 +8364,9 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
               extraBody: resolveClassifyExtraBody(),
               // 改造 1a：单段预算 2500 → 1500（理由见常量注释）。
               timeoutMs: SKILL_ROUTE_STAGE_TIMEOUT_MS,
+              ...(nativeTraceOn
+                ? { onAttempt: (attempt: SkillRouteAttempt) => { skillRouteAttempts[attempt.stage] = attempt; } }
+                : {}),
             });
           }
         } catch (error) {
@@ -9398,6 +9435,32 @@ this.logAssistantModelLabel(
       };
       chatSendParams = chatSendParamsValue;
       assertOpenClawChatSendPayloadWithinLimit(sessionId, chatSendParams, attachments);
+      // Native 只读 Trace（P1/G3）：dispatch 冻结点。位置与 shadow 冻结一致
+      // （payload 已终态、chat.send 尚未发出），但两者互相独立：关 shadow 不影响它，
+      // 开它也不改 shadow 的入队。默认 OFF 时整块不执行。
+      if (nativeTraceOn) {
+        appendNativeTraceLine({
+          schema: 'nextwork-laya-skill-trace-v1',
+          event: 'native.turn.dispatch',
+          at: new Date().toISOString(),
+          test_batch_id: getNativeTraceBatch(),
+          session_key_hash: sha256Short(sessionKey),
+          turn_id: turnToken,
+          native_run_id: runId,
+          gateway_run_id: null,
+          git_sha: process.env.NEXTWORK_GIT_SHA?.trim() || null,
+          app_build: app.getVersion(),
+          skill_index_hash: skillIndexHash,
+          prompt_digest: sha256Short(effectivePrompt, 32),
+          prompt_origin: 'user',
+          automatic_skill_gate: { allowed: automaticSkillRoutingAllowed, reasons: skillGateReasons },
+          native_stage1: skillRouteAttempts[SkillRouteStage.Shortlist] ?? { status: 'not_observed' },
+          native_stage2: skillRouteAttempts[SkillRouteStage.Final] ?? { status: 'not_observed' },
+          native_filter: deriveNativeFilter(turnSkillIds),
+          laya: null,
+          trace_completeness: { gateway_ack: 'pending', mode: 'app' },
+        });
+      }
       this.emitActivity(sessionId, CoworkActivityStage.SendingRequest, runId);
       const chatSendStartMs = Date.now();
       firstResponseTiming.chatSendStartedAtMs = chatSendStartMs;
@@ -9446,6 +9509,22 @@ this.logAssistantModelLabel(
       const returnedRunId = typeof sendResult?.runId === 'string' ? sendResult.runId.trim() : '';
       if (returnedRunId) {
         this.bindRunIdToTurn(sessionId, returnedRunId);
+      }
+      // Native 只读 Trace（P1/G3）：Gateway ack 关联。拿不到 runId 就显式记
+      // not_observed，绝不用 app runId 冒充 gateway runId。
+      if (nativeTraceOn) {
+        appendNativeTraceLine({
+          schema: 'nextwork-laya-skill-trace-v1',
+          event: 'native.turn.ack',
+          at: new Date().toISOString(),
+          test_batch_id: getNativeTraceBatch(),
+          session_key_hash: sha256Short(sessionKey),
+          turn_id: turnToken,
+          native_run_id: runId,
+          gateway_run_id: returnedRunId || null,
+          ack_latency_ms: chatSendElapsedMs,
+          trace_completeness: { gateway_ack: returnedRunId ? 'ok' : 'not_observed', mode: 'app' },
+        });
       }
     } catch (error) {
       // 刀2：容忍模式激活中且 turn 还活着 → chat.send 是被 WS flush 的（断连，
