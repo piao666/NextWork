@@ -8,7 +8,7 @@ import { normalizeMcpServerUrlInput } from '../../../shared/mcp/url';
 import { coworkLog } from '../../libs/coworkLogger';
 import { collectDingtalkDiagnostics } from '../../libs/dingtalkDiagnostics';
 import { type DingtalkDwsResetResult, ensureDingtalkDws, ensureDingtalkDwsAuth, getDingtalkDwsAuth, getDwsBinaryPath, getPathDwsVersion, resetDingtalkDwsAuth, runDingtalkCliLogin } from '../../libs/dingtalkDwsInstall';
-import { OpenClawConfigImpact } from '../../libs/openclawConfigImpact';
+import type { OpenClawConfigImpact } from '../../libs/openclawConfigImpact';
 import {
   DINGTALK_AUTH_CANCELLED,
   getDingtalkAuthStatus,
@@ -57,9 +57,18 @@ function syncMcpConfig(
   syncOpenClawConfig: McpHandlerDeps['syncOpenClawConfig'],
   reason: string,
 ): void {
+  // 不传 expectedImpact（= None）：引擎 reload 表（openclaw/src/gateway/config-reload-plan.ts）
+  // 里 mcp 段整体是 hot（dispose-mcp-runtimes），agents.defaults.sessionStore / agents.defaults
+  // 也是 hot——全表唯一 restart 的 MCP 相关段是 mcp.apps（专用 HTTP listener），本文件所有
+  // 路径都不写它。此前固定传 Restart 与 10-28 工坊病灶同款：`expectedImpact: Restart` 的
+  // 真实语义是「换网关进程」，不是「确保引擎拿最新配置」——2026-11-02 dingtalk-mcp-connected
+  // 现场即其爆雷形态：首次同步 changed=true + expectedRestart=true → needsHardRestart →
+  // 长任务 defer → 5 分钟硬超时穿透守卫强杀健康网关（SIGTERM 掐 2 条在跑轮次）。
+  // 判据：sync 实录 restartImpact=none 时，MCP 变更全部是 hot 段，热下发
+  // （config.set / 文件监听 + dispose-mcp-runtimes）就正面收敛，无需整网关换进程。
+  // 验收：MCP 路径 sync 日志零 `RESTART DEFERRED` / `max wait exceeded` / `gateway teardown`。
   syncOpenClawConfig({
     reason,
-    expectedImpact: OpenClawConfigImpact.Restart,
   }).catch(err =>
     console.error('[MCP] config sync error:', err),
   );
@@ -492,7 +501,8 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
 
       // 0. 要点钉钉就先把 B 轨技能的 CLI 运行时 dws 检查/装好（A 轨 mcp-gw 不依赖它，
       //    装失败不阻断登录，只把结果带给渲染端）。装完由下面 syncMcpConfig 触发的
-      //    网关重启（OpenClawConfigImpact.Restart）带新 PATH，B 轨技能即恢复可用。
+      //    配置同步带新 PATH（引擎 dispose-mcp-runtimes 热动作重挂 MCP 运行时），
+      //    B 轨技能即恢复可用——不再依赖整网关换进程（见 syncMcpConfig 注释）。
       const dws = await ensureDingtalkDws();
       coworkLog(
         'INFO',
