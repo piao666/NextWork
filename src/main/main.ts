@@ -3996,6 +3996,54 @@ const _syncOpenClawConfigImpl = async (
     };
   }
 
+  // deferred 硬超时兜底：它的存在意义是「等不到空闲也要换进程，避免配置漂移」。但若
+  // 本次重入同步显示盘上已无真实变更（changed=false）且无 env/bindings/restartImpact/
+  // expectedRestart 类真实重启项——此时兜底的唯一目标「让网关加载盘上配置」可由
+  // config.set 热投递正面达成：网关 ack（Rpc acked / Applied no-op）即「网关内存配置
+  // = 盘上配置」，硬重启无必要；若网关确实漏了写入（watcher miss），热投递也正面解决
+  // 漂移（config.set 推送 → 网关 reload ack）。RPC 失败则落回下方原硬重启路径。
+  // 2026-11-02：钉钉 MCP 同步 sessionStore，变更已被网关热应用（[reload] config hot
+  // reload applied），5 分钟硬超时仍穿透活跃守卫强杀了 2 条在跑的轮次（ab55d160）。
+  // 注意 env 变化不进这里：secretEnvVarsChanged 是真实重启项（无法热应用），触发
+  // needsHardRestart 的来源不是兜底意志；本探测只处理「重启需求全部来自兜底意志」。
+  if (
+    options.forceRestart
+    && !syncResult.changed
+    && !secretEnvVarsChanged
+    && syncResult.bindingsChanged !== true
+    && !syncRestartImpact
+    && !expectedRestartImpact
+  ) {
+    const convergenceManager = getOpenClawEngineManager();
+    const convergenceDelivery = await deliverOpenClawConfigToGateway({
+      reason: options.reason,
+      gatewayPhase: convergenceManager.getStatus().phase,
+      readConfigFile: () => fs.readFileSync(convergenceManager.getConfigPath(), 'utf8'),
+      configPath: convergenceManager.getConfigPath(),
+      ensureRpcClient: async () => (
+        openClawRuntimeAdapter ? openClawRuntimeAdapter.ensureGatewayRpcClient() : null
+      ),
+      scheduleDeferredRestart: scheduleDeferredGatewayRestart,
+    });
+    if (
+      convergenceDelivery.mode === OpenClawConfigDeliveryMode.Rpc
+      || convergenceDelivery.mode === OpenClawConfigDeliveryMode.Applied
+    ) {
+      console.log(
+        `${D()} ──── NO RESTART, deferred hard-cap restart moot: gateway confirmed on-disk config`
+        + ` (delivery mode=${convergenceDelivery.mode}). reason=${options.reason}`,
+      );
+      return {
+        success: true,
+        changed: false,
+        status,
+      };
+    }
+    console.log(
+      `${D()} deferred hard-cap: config delivery mode=${convergenceDelivery.mode} — hard restart proceeds`,
+    );
+  }
+
   // 有活跃任务时推迟重启，避免打断正在跑的 turn。但 forceRestart（deferred 的
   // 5 分钟硬超时兜底）必须能穿透这道守卫：它就是为「等不到空闲也要重启、避免
   // 配置漂移」而存在的，被自己拦下就退化成每 5 分钟空转一轮的死循环
