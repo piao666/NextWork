@@ -241,39 +241,12 @@ export const SKILL_WORKSHOP_AUTONOMOUS_DISABLED_MODE: SkillWorkshopAutonomousMod
  *     直接 `return []`，连 cron job 都不会排（还会把已有的清理掉）。
  * 所以只发 mode 不发这个字段 = 引擎读到默认 0 = **永远不扫** —— 界面永远停在「尚未扫描」、
  * 「已审阅 0 个会话」。这正是测试反馈「开了自主进化也检测不到任何技能」的根因。
- * 引擎 schema 收 0-30，**允许小数**（2026-10-31 放宽，见下）。
- * 界面上给的天档是 1/3/7 天，另有 1/5/10 分钟的**测试档位**。
+ * 引擎 schema 收 0-30，**允许小数**（2026-10-31 放宽：当时为了 1/5/10 分钟调试档位
+ * 把「整数天」放开，调试档位于 2026-11-01 连同调试条删除，但放宽保留）。客户端
+ * 侧对 (0, 1) 的落盘值在读回时归一到 1 天（coworkStore 的
+ * parseSkillWorkshopScanIntervalDays——分钟档调试残留），渲染层不会再见到。
  */
 export const SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS = [1, 3, 7] as const;
-
-/**
- * 【2026-10-31】**1/5/10 分钟的测试档位**（需求方原话：「要写一个 3，5，10 分钟的测试扫描时间，
- * 用来测长时间技能开启关闭的功能」，随后又追加「把 3 分钟改成 1 分钟，我着急要」）。
- *
- * 它是一个一次性调试功能，将来会连同 `WorkshopView` 里那块调试面板一起删掉，
- * 所以**不加任何环境 / testMode 门槛**（需求方明确：「普通用户要能看到」）。
- *
- * 落地方式：仍然用**同一个** `skills.workshop.autonomous.historyScanIntervalDays` 字段，
- * 只是把分钟换算成**小数天**（1 分钟 = 1/1440 ≈ 0.000694 天）。为此引擎侧把
- * `historyScanIntervalDays` 从「整数天」放开成「0-30 之间的任意数」，并把 5 处
- * `< 1` / `Math.trunc` / `.int()` 的「不足一天 = 关闭」判定统一改成「只有 0 = 关闭」。
- *
- * ⚠️ 换算回来时**不能用 `Number.parseInt`**（`parseInt('0.000694')` = 0 = 关闭，
- * 且这个错位是无声的），必须 `Number()`。
- */
-export const SKILL_WORKSHOP_SCAN_INTERVAL_MINUTE_OPTIONS = [1, 5, 10] as const;
-
-/** 一天的分钟数。分钟档 ↔ 天档的唯一换算基数。 */
-export const MINUTES_PER_DAY = 24 * 60;
-
-/** 分钟 → 天数（写进 `historyScanIntervalDays` 的值）。 */
-export const minutesToScanIntervalDays = (minutes: number): number => minutes / MINUTES_PER_DAY;
-
-/**
- * 天数 → 分钟（只对分钟档有意义的取整；天档用不到）。
- * 用于界面判断「当前值是不是某个分钟档」以及调试面板的展示。
- */
-export const scanIntervalDaysToMinutes = (days: number): number => Math.round(days * MINUTES_PER_DAY);
 
 /**
  * 扫描周期（天）→ 界面文案。**天档原样、不足一天换成时/分**。
@@ -281,15 +254,16 @@ export const scanIntervalDaysToMinutes = (days: number): number => Math.round(da
  * ⚠️ 两点都踩过：
  *   · 不能 `days === 档位` 反查预置列表 —— 引擎侧合法范围是 0-30 的**任意数**，
  *     库里出现 0.5 / 2.5 这类值时反查会落成空串；
- *   · 分钟档是 `分钟数 / 1440`，`1 / 1440 * 1440` 在 IEEE754 下是 **0.9999999999999999**，
- *     必须 `Math.round`，否则界面上会冒出「2分钟」。
+ *   · 小数天换算分钟必须 `Math.round`：`1 / 1440 * 1440` 在 IEEE754 下是
+ *     **0.9999999999999999**，不取整界面上会冒出「2分钟」。
  *
- * 「10 分钟档」显示成 `10分钟`；若有人把值设成 0.5 天，显示 `12小时` 而不是 `720分钟`。
+ * 调试分钟档已删（2026-11-01），但小数天依旧合法；若有人把值设成 0.5 天，
+ * 显示 `12小时` 而不是 `720分钟`。days > 0 的分钟/小时换算仍用 24*60。
  */
 export const formatScanIntervalDays = (days: number): string => {
   if (!Number.isFinite(days) || days <= 0) return '0天（不扫）';
   if (days >= 1) return `${days}天`;
-  const minutes = Math.round(days * MINUTES_PER_DAY);
+  const minutes = Math.round(days * (24 * 60));
   if (minutes < 60) return `${minutes}分钟`;
   const hours = Math.floor(minutes / 60);
   const rest = minutes % 60;
