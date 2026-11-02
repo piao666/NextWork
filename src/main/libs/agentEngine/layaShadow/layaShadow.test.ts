@@ -26,6 +26,17 @@ const baseSnapshot: ShadowRoutingSnapshot = {
   tags: { isPrewarmTurn: false, sessionIsScheduledTask: false, failoverLeg: null, promptOrigin: 'user' },
 };
 
+// 本文件的用例断言"原文如何被截断/渲染"，因此显式声明输入为合成数据。
+// 默认策略（real 输入 → digest）由 layaShadow.b1.test.ts 覆盖。
+beforeEach(() => {
+  vi.stubEnv('LAYA_SHADOW_INPUT_CLASS', 'synthetic');
+  vi.stubEnv('LAYA_SHADOW_EGRESS_POLICY', 'synthetic_only');
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
 describe('shadowConfig', () => {
   test('shadow is disabled by default', () => {
     delete process.env.LAYA_SHADOW_ENABLED;

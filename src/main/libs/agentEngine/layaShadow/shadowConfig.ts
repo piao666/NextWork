@@ -3,8 +3,11 @@
  * `LAYA_SHADOW_ENABLED` env var or explicit runtime toggle. No config-file
  * surface (minimizing the App's config footprint per repo policy).
  */
+import type { ShadowEgressPolicy, ShadowInputClass } from './types';
 
 const ENV_FLAG = 'LAYA_SHADOW_ENABLED';
+const ENV_EGRESS_POLICY = 'LAYA_SHADOW_EGRESS_POLICY';
+const ENV_INPUT_CLASS = 'LAYA_SHADOW_INPUT_CLASS';
 
 let runtimeEnabled: boolean | undefined;
 
@@ -24,6 +27,29 @@ export function getShadowEndpoint(): string {
 export function getShadowTimeoutMs(): number {
   const parsed = Number(process.env.LAYA_SHADOW_TIMEOUT_MS);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 5_000;
+}
+
+/**
+ * 外发策略（P2 §3.3-172）。
+ *
+ * 默认 `synthetic_only`：只有调用方显式声明本轮输入为合成数据时才发原文，
+ * 否则降级为摘要。这样即使误开 Shadow，也不会把真实任务原文送出去。
+ */
+export function getShadowEgressPolicy(): ShadowEgressPolicy {
+  const raw = (process.env[ENV_EGRESS_POLICY] || '').trim();
+  if (raw === 'digest_only' || raw === 'sanitized_authorized' || raw === 'synthetic_only') {
+    return raw;
+  }
+  return 'synthetic_only';
+}
+
+/**
+ * 本轮输入类别。默认 `real`（保守）：未显式声明合成/脱敏时，原文不外发。
+ */
+export function getShadowInputClass(): ShadowInputClass {
+  const raw = (process.env[ENV_INPUT_CLASS] || '').trim();
+  if (raw === 'synthetic' || raw === 'sanitized') return raw;
+  return 'real';
 }
 
 // ── Ledger directory resolution ────────────────────────────────────────
