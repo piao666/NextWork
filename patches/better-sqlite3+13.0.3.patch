@@ -1,0 +1,12 @@
+diff --git a/node_modules/better-sqlite3/package.json b/node_modules/better-sqlite3/package.json
+index 3be238a56..d9f20e3a7 100644
+--- a/node_modules/better-sqlite3/package.json
++++ b/node_modules/better-sqlite3/package.json
+@@ -46,6 +46,7 @@
+     "sqlite3": "^5.1.6"
+   },
+   "scripts": {
++    "install": "node -e \"const fs=require('fs');const p=require('./lib/binding.js').getPrebuildPath();if(p){fs.mkdirSync('build/Release',{recursive:true});fs.copyFileSync(p,'build/Release/better_sqlite3.node')}\"",
+     "build-release": "node-gyp clean && node-gyp rebuild --release --force_build=1",
+     "build-debug": "node-gyp clean && node-gyp rebuild --debug --force_build=1",
+     "test": "mocha --exit --slow=75 --timeout=5000",
