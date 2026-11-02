@@ -6,6 +6,7 @@ import { resolveDefaultModelForAgent } from "../../agents/model-selection-config
 import { resolveHeartbeatPromptCore } from "../../auto-reply/heartbeat.js";
 import { resolveSessionStorePathCore } from "../../config/sessions/paths.js";
 import { toErrorObject } from "../../infra/errors.js";
+import { createSubsystemLogger } from "../../logging/subsystem.js";
 import {
   listHistoryScanCandidates,
   resolveHistoryScanStickyWindowStartAt,
@@ -36,6 +37,7 @@ import {
 import {
   collectSkillHistoryScanBatch,
   HISTORY_SCAN_MAX_SESSION_CHARS,
+  HISTORY_SCAN_MIN_MODEL_ITERATIONS,
   HISTORY_SCAN_SESSION_OVERHEAD_CHARS,
   readHistoryScanSession,
   type SkillHistoryScanBatchSession,
@@ -53,6 +55,8 @@ type ActiveSkillHistoryScan = {
 };
 
 const historyScansInFlight = new Map<string, ActiveSkillHistoryScan>();
+
+const log = createSubsystemLogger("skills/workshop");
 
 function finalizeUnreplayableSkillHistoryScan(
   previous: StoredSkillHistoryScanSnapshot,
@@ -122,6 +126,9 @@ function toStoredState(params: {
   return {
     schema: "openclaw.skill-workshop.history-scan.v1",
     hasScanned: true,
+    // 写状态时生效的准入门槛值：启动时对不上（门槛改过 / 老状态没有）⇒ 丢游标
+    // 全量重扫一次。见 runSkillHistoryScanCore 头部与 history-scan-state.ts 注释。
+    admissionGate: HISTORY_SCAN_MIN_MODEL_ITERATIONS,
     reviewedSessions: (previous?.reviewedSessions ?? 0) + params.sessions.length,
     ideasFound: (previous?.ideasFound ?? 0) + params.ideasFound,
     hasMore,
@@ -156,6 +163,30 @@ async function runSkillHistoryScanCore(
   });
   const stateKey = historyScanStateKey(params.agentId, params.workspaceDir, storePath);
   let stored = store.lookup(stateKey);
+  // 2026-11-02（游标越过缺陷 B 的补偿面）：准入门槛变更后，被旧门槛刷掉的历史
+  // 会话已经死区化（`collectSkillHistoryScanBatch` 里被刷掉的候选照样推进游标、
+  // 永不回看），唯一安全的捞回方式是丢游标全量重扫。状态里的 `admissionGate`
+  // 与当前代码不一致 ⇒ 丢弃旧状态按首扫处理。老状态没有该字段（undefined）同样
+  // 触发——存量安装升级后自动补一次全量重扫。不改 `collectSkillHistoryScanBatch`
+  // 本体（挪 `considered.push` 会在「整批零过关」时游标永不推进，换一种死循环）。
+  // `hasScanned` 守卫：还没完成过任何扫描的空状态本来就无游标可丢，别误报。
+  // 用 register 强制覆写：registerIfAbsent 对已存在的旧状态是 no-op，重置不落盘。
+  if (
+    isStoredHistoryScanState(stored) &&
+    stored.hasScanned &&
+    stored.admissionGate !== HISTORY_SCAN_MIN_MODEL_ITERATIONS
+  ) {
+    log.info(
+      "skill history scan admission gate changed "
+        + `(${stored.admissionGate ?? "unset"} -> ${HISTORY_SCAN_MIN_MODEL_ITERATIONS}); `
+        + "resetting scan state for a full rescan",
+    );
+    stored = {
+      ...emptyHistoryScanResult(),
+      admissionGate: HISTORY_SCAN_MIN_MODEL_ITERATIONS,
+    };
+    store.register(stateKey, stored);
+  }
   if (stored === undefined) {
     store.registerIfAbsent(stateKey, emptyHistoryScanResult());
     stored = store.lookup(stateKey);

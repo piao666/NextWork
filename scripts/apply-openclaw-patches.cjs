@@ -1948,6 +1948,28 @@ v20260801StrongPatchValidators['zzz-openclaw-skill-workshop-20261031-bugfixes.pa
     file: 'src/skills/workshop/experience-review.test.ts',
     snippets: ['expect(prompt).toContain("Creating a new skill is not available")'],
   },
+  {
+    // 2026-11-02（游标越过缺陷 B 补偿面）：准入门槛 10→5 变更后，被旧门槛刷掉的
+    // 历史会话死区化（considered.push 早于 continue，游标照样越过）。修法：状态记
+    // admissionGate，启动对不上就丢游标全量重扫。回退 = 门槛再变时旧用户的历史又
+    // 全部死区、扫描视野锁死在贫矿窗口（denglingfeng 1102 现场的直接形态）。
+    file: 'src/skills/workshop/history-scan.ts',
+    snippets: [
+      'stored.admissionGate !== HISTORY_SCAN_MIN_MODEL_ITERATIONS',
+      'admissionGate: HISTORY_SCAN_MIN_MODEL_ITERATIONS,',
+    ],
+  },
+  {
+    // 门槛值本体：改动必须连带评估「老用户会被自动补偿一次全量重扫」的代价。
+    file: 'src/skills/workshop/history-scan-transcript.ts',
+    snippets: ['export const HISTORY_SCAN_MIN_MODEL_ITERATIONS = 5;'],
+  },
+  {
+    // 公开状态不泄漏内部字段（admissionGate 与游标/windowStartAt 同类：只进
+    // stored 态、不进 wire 结果）。
+    file: 'src/skills/workshop/history-scan-state.ts',
+    snippets: ['admissionGate: _admissionGate,'],
+  },
 ];
 
 v20260801StrongPatchValidators['openclaw-identical-args-tool-loop-breaker.patch'] = [

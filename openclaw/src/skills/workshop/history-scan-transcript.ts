@@ -22,8 +22,13 @@ export const HISTORY_SCAN_SESSION_OVERHEAD_CHARS = 256;
  * 2026-10-31 调整：从 10 降到 5（同一对话满 5 轮即入扫描）。此前 2026-10-30 曾
  * 从 6 提到 10 并撤掉「用过技能就无条件放宽」的豁免（上游 v2026.8.1 就是纯阈值、
  * 无豁免）；纯阈值保留，数字放宽。
+ *
+ * ⚠️ 这是「准入门槛」的权威值：`history-scan.ts` 会把它写进扫描状态
+ * （`admissionGate`），启动时发现状态里的值与当前代码不一致就丢游标全量重扫
+ * （见 runSkillHistoryScanCore 头部注释）——所以**每次改这个数字，老用户会被
+ * 自动补偿一次全量重扫**。改它之前想清楚这个代价。
  */
-const HISTORY_SCAN_MIN_MODEL_ITERATIONS = 5;
+export const HISTORY_SCAN_MIN_MODEL_ITERATIONS = 5;
 
 export async function readHistoryScanSession(params: {
   agentId: string;
