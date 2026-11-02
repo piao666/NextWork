@@ -87,7 +87,7 @@ const WindowsAppTitleBar: React.FC<WindowsAppTitleBarProps> = ({
                   <button
                     type="button"
                     onClick={onToggleSidebar}
-                    className="inline-flex h-4 w-4 items-center justify-center text-secondary transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+                    className="sidebar-utility-button -m-1.5 inline-flex h-7 w-7 items-center justify-center rounded-md text-secondary transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
                     aria-label={sidebarToggleLabel}
                     title={sidebarToggleLabel}
                   >
@@ -98,7 +98,7 @@ const WindowsAppTitleBar: React.FC<WindowsAppTitleBarProps> = ({
                   <button
                     type="button"
                     onClick={handleSearchClick}
-                    className="inline-flex h-4 w-4 shrink-0 items-center justify-center text-secondary transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+                    className="sidebar-utility-button -m-1.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-secondary transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
                     aria-label={i18nService.t('search')}
                     title={i18nService.t('search')}
                   >

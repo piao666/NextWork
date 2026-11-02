@@ -23,9 +23,10 @@ import type { MarketplaceKit } from '../../types/kit';
 import type { Skill } from '../../types/skill';
 import { formatMessageDateTime } from '../../utils/tokenFormat';
 import { parseUserMessageForDisplay } from '../../utils/userMessageDisplay';
+import { PROMPT_SKILL_BADGE_CLASS } from '../common/promptContextBadgeStyles';
 import GoalIcon from '../icons/GoalIcon';
 import SidebarKitsIcon from '../icons/SidebarKitsIcon';
-import SkillIcon from '../icons/SkillIcon';
+import SkillSelectionIcon from '../icons/SkillSelectionIcon';
 import ImagePreviewModal, { type ImagePreviewSource } from './ImagePreviewModal';
 import {
   COWORK_DETAIL_CONTENT_CLASS,
@@ -161,22 +162,22 @@ const UserMessageSkillBadge: React.FC<{ skill: Skill; className?: string }> = ({
     skill.descriptionZh,
   ));
   return (
-    <div
-      className={`inline-flex h-7 max-w-[240px] shrink-0 items-center gap-1.5 rounded-md bg-primary-muted px-2.5 text-[13px] font-normal leading-none text-foreground${className ? ` ${className}` : ''}`}
+    <span
+      className={`${PROMPT_SKILL_BADGE_CLASS.replace('align-top', 'align-middle')}${className ? ` ${className}` : ''}`}
       title={description}
     >
-      <SkillIcon className="h-3.5 w-3.5 shrink-0 text-primary" />
+      <SkillSelectionIcon className="h-4 w-4 shrink-0" />
       <span className="min-w-0 truncate">{displayName}</span>
-    </div>
+    </span>
   );
 };
 
 const UserMessageSkillBadges: React.FC<{ skills: Skill[] }> = ({ skills }) => {
   if (skills.length === 0) return null;
   return (
-    <div className="flex flex-wrap items-center gap-1.5">
+    <span className="inline align-middle">
       {skills.map(skill => <UserMessageSkillBadge key={skill.skillKey} skill={skill} />)}
-    </div>
+    </span>
   );
 };
 
@@ -188,7 +189,7 @@ const UserMessageKitBadges: React.FC<{ kitReferences: KitReference[] }> = ({ kit
       {kitReferences.map(kitReference => {
         const displayName = kitReference.name?.trim() || `@${kitReference.id}`;
         return (
-          <div
+          <span
             key={kitReference.uri || kitReference.id}
             className="inline-flex h-7 max-w-[240px] items-center gap-1.5 rounded-md bg-primary-muted px-2.5 text-[13px] font-normal leading-5 text-foreground"
             title={kitReference.uri}
@@ -197,7 +198,7 @@ const UserMessageKitBadges: React.FC<{ kitReferences: KitReference[] }> = ({ kit
             <span className="min-w-0 truncate">
               {displayName}
             </span>
-          </div>
+          </span>
         );
       })}
     </>
@@ -211,10 +212,10 @@ const UserMessageCapabilityBadges: React.FC<{
   if (kitReferences.length === 0 && skills.length === 0) return null;
 
   return (
-    <div className="flex flex-wrap items-center gap-1.5">
+    <span className="inline align-middle">
       <UserMessageKitBadges kitReferences={kitReferences} />
       <UserMessageSkillBadges skills={skills} />
-    </div>
+    </span>
   );
 };
 
@@ -306,7 +307,7 @@ const UserMessageItem: React.FC<{
       <div className={COWORK_DETAIL_CONTENT_CLASS}>
         <div>
           <div className="flex items-start gap-3 flex-row-reverse">
-            <div className="w-full min-w-0 flex flex-col items-end">
+            <div className="relative w-full min-w-0 flex flex-col items-end">
               <div className="peer/user-bubble cowork-user-message-bubble w-fit max-w-full text-foreground dark:bg-surface">
                 {browserAnnotationCount > 0 && (
                   <div className={(selectedTextSnippets.length > 0 || displayContent?.trim() || displayImageAttachments.length > 0 || hasCapabilityBadges) ? 'mb-2' : ''}>
@@ -328,14 +329,6 @@ const UserMessageItem: React.FC<{
                     />
                   </div>
                 )}
-                {hasCapabilityBadges && !hasOrderedSkills && (
-                  <div className={(displayContent?.trim() || displayImageAttachments.length > 0) ? 'mb-2' : ''}>
-                    <UserMessageCapabilityBadges
-                      kitReferences={messageKitReferences}
-                      skills={messageSkills}
-                    />
-                  </div>
-                )}
                 {hasOrderedSkills && messageKitReferences.length > 0 && (
                   <div className="mb-2 flex flex-wrap items-center gap-1.5">
                     <UserMessageKitBadges kitReferences={messageKitReferences} />
@@ -347,7 +340,7 @@ const UserMessageItem: React.FC<{
                   // （看起来像居中），且 items-center 把它垂直居中到正文腰部；
                   // 是否并排还取决于「徽标 + 最长行」能否塞进一行，导致现象时有时无。
                   // 徽标的 mr-1.5/align-middle 由调用点传入，避免影响 flex 分支（无 placement 场景）的间距。
-                  <div className="whitespace-pre-wrap break-words">
+                  <div className="cowork-user-message-text whitespace-pre-wrap break-words">
                     {orderedCapabilitySegments.map((segment, index) => {
                       if (segment.kind === 'text') {
                         return segment.text
@@ -374,11 +367,14 @@ const UserMessageItem: React.FC<{
                     })}
                   </div>
                 )}
-                {!hasOrderedSkills && displayContent?.trim() && (
+                {!hasOrderedSkills && (displayContent?.trim() || hasCapabilityBadges) && (
                   <UserMessageContent
                     content={displayContent}
                     className="max-w-none"
                     onImageClick={handleImagePreviewOpen}
+                    leadingContent={hasCapabilityBadges ? (
+                      <UserMessageCapabilityBadges kitReferences={messageKitReferences} skills={messageSkills} />
+                    ) : undefined}
                   />
                 )}
                 {displayImageAttachments.length > 0 && (
@@ -405,7 +401,7 @@ const UserMessageItem: React.FC<{
                   </div>
                 )}
               </div>
-              <div className="flex w-fit max-w-full items-center justify-end gap-2 pt-0.5 opacity-0 pointer-events-none transition-opacity duration-200 peer-hover/user-bubble:opacity-100 peer-hover/user-bubble:pointer-events-auto hover:opacity-100 hover:pointer-events-auto has-[:focus-visible]:opacity-100 has-[:focus-visible]:pointer-events-auto">
+              <div className="absolute right-0 top-full flex w-fit max-w-full items-center justify-end gap-2 pt-0.5 opacity-0 pointer-events-none transition-opacity duration-200 peer-hover/user-bubble:opacity-100 peer-hover/user-bubble:pointer-events-auto hover:opacity-100 hover:pointer-events-auto has-[:focus-visible]:opacity-100 has-[:focus-visible]:pointer-events-auto">
                 <div className={messageMetaClassName(true, 'right', 'gap-3', 'mt-0')}>
                   <span className="cowork-user-message-time">{formatMessageDateTime(message.timestamp)}</span>
                   {modelLabel && <span>{modelLabel}</span>}

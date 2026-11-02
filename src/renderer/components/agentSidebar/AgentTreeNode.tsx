@@ -15,8 +15,8 @@ import { CoworkUiEvent } from '../cowork/constants';
 import EllipsisHorizontalIcon from '../icons/EllipsisHorizontalIcon';
 import PencilIcon from '../icons/PencilIcon';
 import PushPinIcon from '../icons/PushPinIcon';
+import SidebarEditIcon from '../icons/SidebarEditIcon';
 import SidebarExpandIcon from '../icons/SidebarExpandIcon';
-import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
 import TrashIcon from '../icons/TrashIcon';
 import AgentTaskRow from './AgentTaskRow';
 import { createSessionBatchKey } from './batchSelection';
@@ -146,9 +146,9 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
   const disabledMenuItemClassName =
     'flex w-full cursor-not-allowed items-center gap-2 whitespace-nowrap px-2.5 py-1.5 text-left text-[13px] text-secondary/40';
   const rowActionButtonClassName =
-    'inline-flex h-5 w-5 items-center justify-center rounded text-foreground opacity-[0.3] transition-opacity hover:opacity-[0.46]';
+    'inline-flex h-5 w-5 items-center justify-center rounded text-[#8D8D8D] transition-colors hover:text-[#181818] dark:hover:text-foreground focus-visible:text-[#181818] dark:focus-visible:text-foreground';
   const rowEditActionButtonClassName =
-    'inline-flex h-5 w-5 items-center justify-center rounded text-foreground opacity-[0.3] transition-opacity hover:opacity-[0.46]';
+    'inline-flex h-5 w-5 items-center justify-center rounded text-[#8D8D8D] transition-colors hover:text-[#181818] dark:hover:text-foreground focus-visible:text-[#181818] dark:focus-visible:text-foreground';
   const menuIconClassName = 'h-4 w-4';
 
   const calculateMenuPosition = useCallback(() => {
@@ -311,7 +311,7 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
     <div className="w-full min-w-0">
       <div
         data-skin-sidebar-section="agent"
-        className={`agent-sidebar-row-box group sticky top-[22px] ${isMenuOpen ? 'z-50' : 'z-20'} h-[30px] rounded-md bg-[var(--sidebar-background)]`}
+        className={`agent-sidebar-row-box group sticky top-[30px] ${isMenuOpen ? 'z-50' : 'z-20'} h-[34px] rounded-md bg-[var(--sidebar-background)]`}
       >
         <div
           role="treeitem"
@@ -326,7 +326,7 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
               void handleAgentHeaderClick();
             }
           }}
-          className="sidebar-interactive-row relative flex h-full w-full cursor-pointer items-center gap-1 rounded-md px-2.5 py-0 text-left text-sm text-secondary transition-colors hover:text-foreground"
+          className={`sidebar-interactive-row relative flex h-full w-full cursor-pointer items-center gap-1.5 rounded-md pl-2.5 py-0 text-left text-sm text-secondary transition-colors hover:text-foreground ${isMenuOpen ? 'pr-[50px]' : 'pr-2.5 hover:pr-[50px] focus-within:pr-[50px]'}`}
         >
           <span className="flex h-4 w-4 shrink-0 items-center justify-center leading-none text-foreground">
             <AgentAvatar agent={agent} />
@@ -342,8 +342,8 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
               )}
             </span>
             <div
-              className={`flex shrink-0 items-center gap-0.5 transition-opacity ${
-                isMenuOpen ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+              className={`sidebar-agent-actions absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 transition-opacity ${
+                isMenuOpen ? 'opacity-100' : 'pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100'
               }`}
             >
               <button
@@ -371,10 +371,7 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
                 className={rowEditActionButtonClassName}
                 aria-label={i18nService.t('myAgentSidebarNewTask')}
               >
-                <SidebarMenuIcon
-                  name={SidebarMenuIconName.NewTask}
-                  className="h-4 w-4"
-                />
+                <SidebarEditIcon className="h-4 w-4" />
               </button>
             </div>
             </span>

@@ -1891,7 +1891,7 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
     <SkinProvider>
       <SkinPresentationScope
         enabled
-        className="h-screen overflow-hidden flex flex-col bg-surface-raised"
+        className="app-shell h-screen overflow-hidden flex flex-col bg-surface-raised"
       >
       {toastMessage && (
         <Toast

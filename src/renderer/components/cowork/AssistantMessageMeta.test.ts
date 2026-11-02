@@ -86,10 +86,12 @@ test('keeps the model-list dark-mode inversion fallback for GLM', () => {
   expect(html).toContain('dark:block brightness-0 invert');
 });
 
-test('uses the same brand fallback as the model list when no image is configured', () => {
+test('renders a monochrome brand fallback in messages when no image is configured', () => {
   const model = { ...modelFixture, iconUrl: undefined, iconUrlDark: undefined };
   const html = renderMeta([model], model.id);
-  expect(html).toContain(renderToStaticMarkup(React.createElement(ModelIcon, { model })));
+  expect(html).toContain(renderToStaticMarkup(React.createElement(ModelIcon, { model, monochromeFallback: true })));
+  expect(html).toContain('brightness-0 dark:invert');
+  expect(renderToStaticMarkup(React.createElement(ModelIcon, { model }))).not.toContain('brightness-0');
 });
 
 test('does not borrow another model image when the recorded model is unavailable', () => {

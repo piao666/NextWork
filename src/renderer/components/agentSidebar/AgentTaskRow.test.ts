@@ -240,7 +240,7 @@ test.each([false, true])('keeps pinned markers visible and reserves title space 
   if (pinned) {
     expect(button).toContain('opacity-100');
     expect(button).not.toContain('opacity-0');
-    expect(html).toContain('pr-[50px]');
+    expect(html).toContain('pr-7 hover:pr-[50px] focus-within:pr-[50px]');
     expect(html).toContain('icon-NW_icon_quxiaozhiding');
     const row = html.match(/<div[^>]*role="treeitem"[^>]*>/)?.[0];
     expect(row).toContain('group/task');

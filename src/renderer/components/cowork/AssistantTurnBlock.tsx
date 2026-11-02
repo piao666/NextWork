@@ -1259,7 +1259,7 @@ const AssistantTurnBlock: React.FC<{
     <div className={`py-2 ${COWORK_DETAIL_GUTTER_CLASS}`}>
       <div className={COWORK_DETAIL_CONTENT_CLASS}>
         <div className="flex items-start gap-3">
-          <div className="flex-1 min-w-0 py-3">
+          <div className={`flex-1 min-w-0 ${turn.userMessage ? 'pt-6 pb-3' : 'py-3'}`}>
             {headerAgent ? (
               <AssistantTurnHeader
                 agent={headerAgent}

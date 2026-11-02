@@ -505,7 +505,7 @@ const InlineSkillEditor = forwardRef<InlineSkillEditorHandle, InlineSkillEditorP
         contentEditable={!disabled}
         suppressContentEditableWarning
         data-onboarding-target="home-prompt-textarea"
-        className={`${className} h-full whitespace-pre-wrap break-words overflow-y-auto`}
+        className={`${className} cowork-inline-skill-editor h-full whitespace-pre-wrap break-words overflow-y-auto`}
         style={{ ...style, textIndent: undefined }}
         onInput={emitChange}
         onFocus={onFocus}

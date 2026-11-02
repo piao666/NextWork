@@ -263,7 +263,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
         isActivityRow ? 'min-h-[48px] py-1.5' : 'h-[30px]'
       } ${
         isBatchMode ? 'pl-2.5' : 'pl-[30px]'
-      } ${task.pinned && !isActivityRow && !isBatchMode ? 'pr-[50px]' : 'pr-2.5'} text-sm font-[400] transition-colors ${
+      } ${!isActivityRow && !isBatchMode && !isRenaming && !isSelectionDisabled ? (isMenuOpen ? 'pr-[50px]' : `${task.pinned ? 'pr-7' : 'pr-2.5'} hover:pr-[50px] focus-within:pr-[50px]`) : 'pr-2.5'} text-sm font-[400] transition-colors ${
         isSelectionDisabled
           ? 'cursor-default text-foreground/30'
           : 'sidebar-interactive-row cursor-pointer text-[#181818] dark:text-foreground'
@@ -395,7 +395,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
           </span>
           {task.indicator === AgentSidebarIndicator.PendingPermission && (
             <span
-              className="inline-flex shrink-0 items-center gap-1 rounded-full bg-primary/10 px-1.5 py-0.5 text-[10px] leading-3 text-primary transition-opacity group-hover:opacity-0"
+              className="inline-flex shrink-0 items-center gap-1 rounded-full bg-primary/10 px-1.5 py-0.5 text-[10px] leading-3 text-primary group-hover/task:hidden group-focus-within/task:hidden"
               title={indicatorLabel}
               aria-label={indicatorLabel}
             >
@@ -405,7 +405,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
           )}
           {showRelativeTime && (
             <span
-              className="shrink-0 whitespace-nowrap text-[12px] font-[400] text-foreground/45 transition-opacity group-hover:opacity-0"
+              className="shrink-0 whitespace-nowrap text-[12px] font-[400] text-foreground/45 group-hover/task:hidden group-focus-within/task:hidden"
               title={relativeTime.full}
             >
               {relativeTime.compact}

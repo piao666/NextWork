@@ -1905,8 +1905,8 @@ const CoworkView: React.FC<CoworkViewProps> = ({
           <div className="cowork-home-scroll-container relative z-10 flex-1 overflow-y-auto min-h-0">
             <div className="cowork-home-content cowork-home-main-layout relative flex min-h-full w-full min-w-[320px] flex-col items-center justify-start px-4">
               {/* Welcome Section - staggered entrance animation */}
-              <div data-skin-home-copy="true" className="w-full max-w-3xl text-left">
-                <div className="cowork-home-heading flex min-h-[60px] items-center gap-[18px] animate-fade-in-up">
+              <div data-skin-home-copy="true" className="w-full max-w-[800px] text-left">
+                <div className="cowork-home-heading flex min-h-[60px] items-center gap-3 animate-fade-in-up">
                   {shouldUseHomeEmblem ? (
                     <img
                       src={homeEmblemUrl ?? ''}
@@ -1932,7 +1932,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
               {/* Prompt Input Area - Large version with folder selector */}
               <div
                 ref={homePromptLayoutRef}
-                className="cowork-home-prompt relative z-30 w-full max-w-3xl animate-fade-in-up"
+                className="cowork-home-prompt relative z-30 w-full max-w-[800px] animate-fade-in-up"
                 style={{ animationDelay: '180ms', animationFillMode: 'both' }}
               >
                 <CoworkPromptInput
@@ -1968,7 +1968,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
               {/* Quick Actions */}
               {currentAgentId === 'main' ? (
                 <div
-                  className="cowork-home-actions relative z-0 flex w-full max-w-3xl flex-col items-start animate-fade-in-up"
+                  className="cowork-home-actions relative z-0 flex w-full max-w-[800px] flex-col items-start animate-fade-in-up"
                   style={{ animationDelay: '260ms', animationFillMode: 'both' }}
                 >
                   <QuickActionBar
@@ -1988,7 +1988,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
                 </div>
               ) : currentAgent?.quickCommands && currentAgent.quickCommands.length > 0 ? (
                 <div
-                  className="cowork-home-actions relative z-0 flex w-full max-w-3xl flex-wrap items-center justify-start gap-1.5 animate-fade-in-up"
+                  className="cowork-home-actions relative z-0 flex w-full max-w-[800px] flex-wrap items-center justify-start gap-1.5 animate-fade-in-up"
                   style={{ animationDelay: '260ms', animationFillMode: 'both' }}
                 >
                   {currentAgent.quickCommands.map((command, index) => (

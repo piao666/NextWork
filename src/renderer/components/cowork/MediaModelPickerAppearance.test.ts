@@ -14,7 +14,7 @@ vi.mock('../ui/Tooltip', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../ui/Tooltip')>();
   return {
     ...actual,
-    default: vi.fn((props: React.ComponentProps<typeof Tooltip>) => React.createElement(actual.default, props)),
+    default: vi.fn((props: React.ComponentProps<typeof Tooltip>) => React.createElement(React.Fragment, null, props.children)),
   };
 });
 
@@ -90,4 +90,15 @@ test.each([false, true])('compact and menu entries keep their existing tooltip b
 test('the prompt disables the shared tooltip for split media triggers', () => {
   const source = readFileSync(new URL('./CoworkPromptInput.tsx', import.meta.url), 'utf8');
   expect(source).toContain('disabled={useUnifiedLargeInputControls || mediaModelPickerOpen}');
+});
+
+
+test('narrow split triggers retain accessible icon buttons without labels or arrows taking space', () => {
+  const html = renderPicker({ compactTriggers: true });
+  expect(html.match(/<button\b/g)).toHaveLength(2);
+  expect(html.match(/<span class="hidden">/g)).toHaveLength(2);
+  expect(html).toContain('icon-Nw_icon_tupianshengcheng');
+  expect(html).toContain('icon-Nw_icon_shipinshengcheng');
+  expect(html).not.toContain('icon-icon_xiala');
+  expect(html.match(/aria-label=/g)).toHaveLength(2);
 });

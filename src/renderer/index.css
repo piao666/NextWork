@@ -1289,6 +1289,57 @@ html.platform-win32 .sidebar-task-row[aria-selected="true"]:not([aria-disabled="
 
 .sidebar-navigation-item {
   font-weight: 400;
+  gap: 8px;
+}
+
+.sidebar-section-heading:hover,
+.sidebar-section-heading:focus-within {
+  background-color: var(--sidebar-row-hover);
+}
+
+.sidebar-section-heading:is(:hover, :focus-within) .sidebar-section-toggle {
+  color: var(--lobster-foreground);
+  font-weight: 500;
+}
+
+.sidebar-section-heading:is(:hover, :focus-within) .sidebar-expand-icon {
+  color: inherit;
+}
+
+html:where([data-theme="classic-light"]):not(.dark)
+  :is(.app-shell, [data-skin-app-titlebar]):not(:where([data-skin-active="true"], [data-skin-active="true"] *)) {
+  background-color: #F3F4F6;
+}
+
+html:where([data-theme="classic-light"]):not(.dark)
+  .sidebar-navigation-item .sidebar-menu-icon:not(:where([data-skin-active="true"] *)) {
+  color: #3A3A3A;
+}
+
+html:where([data-theme="classic-light"]):not(.dark)
+  .sidebar-navigation-item-selected .sidebar-menu-icon:not(:where([data-skin-active="true"] *)),
+html:where([data-theme="classic-light"]):not(.dark)
+  .sidebar-section-heading:is(:hover, :focus-within) .sidebar-section-toggle:not(:where([data-skin-active="true"] *)) {
+  color: #181818;
+}
+
+.sidebar-utility-button:hover,
+.sidebar-utility-button:focus-visible {
+  background-color: var(--sidebar-row-selected);
+}
+
+.sidebar-navigation-item-selected .sidebar-menu-icon,
+.sidebar-interactive-row:hover .sidebar-expand-icon,
+.sidebar-interactive-row:focus-visible .sidebar-expand-icon {
+  color: var(--lobster-foreground);
+}
+
+.sidebar-agent-actions {
+  background-color: var(--sidebar-background);
+}
+
+.sidebar-interactive-row:hover .sidebar-agent-actions {
+  background: linear-gradient(var(--sidebar-row-hover), var(--sidebar-row-hover)), var(--sidebar-background);
 }
 
 .sidebar-navigation-item-selected,
@@ -2204,6 +2255,33 @@ body:has(.employee-create-backdrop, .employee-distill-backdrop) .draggable,
   padding: 16px;
   border-radius: 16px 16px 0 16px;
   background: var(--lobster-surface-raised);
+}
+
+html:where([data-theme="classic-light"]):not(.dark) .cowork-user-message-bubble:not(:where([data-skin-active="true"] *)) {
+  background: #F2F2F2;
+  color: #181818;
+}
+
+.markdown-file-chip:hover {
+  background-color: color-mix(in srgb, currentColor 24%, transparent) !important;
+}
+
+[data-onboarding-target="home-prompt"] textarea::placeholder,
+[data-onboarding-target="home-prompt"] .cowork-prompt-placeholder {
+  color: #B5B5B5;
+}
+
+/* Programmatic quick-action focus must not add native editor decoration.
+   Long prompt text wraps; only vertical scrolling belongs in this editor. */
+.cowork-inline-skill-editor,
+.cowork-inline-skill-editor:focus,
+.cowork-inline-skill-editor:focus-visible {
+  appearance: none;
+  outline: none;
+  border: 0;
+  box-shadow: none;
+  overflow-x: hidden;
+  overflow-wrap: anywhere;
 }
 
 /* 用户消息正文（设计稿）：PingFang SC、15px、行高 28px、浅色 #181818 → 主题前景色。

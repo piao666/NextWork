@@ -62,7 +62,7 @@ const MessageModelIcon: React.FC<{ modelRef: string; modelLabel: string }> = ({ 
 
   return (
     <span aria-hidden="true">
-      <ModelIcon model={model ?? { id: modelRef, name: modelLabel }} />
+      <ModelIcon model={model ?? { id: modelRef, name: modelLabel }} monochromeFallback />
     </span>
   );
 };

@@ -978,7 +978,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   };
 
   const renderServerCategoryDivider = (category: ServerModelCategory) => (
-    <div className="flex h-6 items-center px-2 py-0.5 text-[13px] leading-5 text-[#868686] dark:text-claude-darkTextSecondary">
+    <div className="flex h-6 items-center px-2 py-0.5 text-[12px] leading-5 text-[#868686] dark:text-claude-darkTextSecondary">
       {category}
     </div>
   );

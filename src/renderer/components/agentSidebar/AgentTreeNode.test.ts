@@ -62,7 +62,10 @@ test.each([[false, false], [false, true], [true, false], [true, true]])('employe
   expect(overflowButton?.match(/<svg\b[^>]*>/)?.[0]).toContain('h-4 w-4');
   expect(html).toContain('inline-block h-4 w-4');
   expect(icon).not.toContain('text-');
-  expect(html).toContain('opacity-0 group-hover:opacity-100');
+  expect(html).toContain('opacity-0 group-hover:pointer-events-auto group-hover:opacity-100');
+  expect(html).toContain('sidebar-agent-actions absolute right-1');
+  expect(newTaskButton).toContain('hover:text-[#181818]');
+  expect(html).toContain('pr-2.5 hover:pr-[50px] focus-within:pr-[50px]');
   expect(html).toContain('sidebar-interactive-row');
   expect(html).toContain('truncate font-[400] text-[#191A1A]');
   expect(html).not.toContain('font-medium');

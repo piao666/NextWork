@@ -421,11 +421,11 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
     <div className="w-full min-w-0 pb-3" role="tree" aria-label={i18nService.t('myAgentSidebarTitle')}>
       {hasPinnedAgents && (
         <div className="mb-[26px] w-full min-w-0">
-          <div data-skin-sidebar-section="pinned" className="agent-sidebar-row-box agent-sidebar-section-mask sticky top-0 z-30 h-[18px] bg-[var(--sidebar-background)]">
+          <div data-skin-sidebar-section="pinned" className="agent-sidebar-row-box agent-sidebar-section-mask sidebar-section-heading sticky top-0 z-30 h-[30px] rounded-lg bg-[var(--sidebar-background)]">
             <button
               type="button"
               onClick={() => setIsPinnedSectionExpanded((isExpanded) => !isExpanded)}
-              className="sidebar-interactive-row flex h-full w-full items-center gap-1.5 rounded-md py-0 pl-2.5 text-left text-[12px] font-[400] leading-[18px] text-[#797979] transition-colors"
+              className="sidebar-section-toggle flex h-full w-full items-center gap-1 rounded-lg py-0 pl-2.5 text-left text-[12px] font-[400] leading-[18px] text-[#797979] transition-colors"
               aria-expanded={isPinnedSectionExpanded}
             >
               <span className="truncate">{i18nService.t('myAgentSidebarPinned')}</span>

@@ -71,12 +71,12 @@ const SIDEBAR_COLLAPSE_TRANSITION_MS = 200;
 
 const normalizeAgentId = (agentId?: string | null) => agentId?.trim() || AgentId.Main;
 const sidebarNavItemClassName =
-  'agent-sidebar-row-box sidebar-interactive-row sidebar-navigation-item flex h-[30px] items-center gap-1 rounded-md px-2.5 text-left text-[14px] text-foreground transition-colors';
+  'agent-sidebar-row-box sidebar-interactive-row sidebar-navigation-item flex h-[34px] items-center gap-2 rounded-md px-2.5 text-left text-[14px] text-foreground transition-colors';
 const activeSidebarNavItemClassName =
   `${sidebarNavItemClassName} sidebar-navigation-item-selected`;
-const sidebarMenuIconClassName = 'h-4 w-4 shrink-0 text-[#3A3A3A] dark:text-foreground';
+const sidebarMenuIconClassName = 'sidebar-menu-icon h-4 w-4 shrink-0 text-[#3A3A3A] dark:text-foreground';
 const sidebarBottomIconButtonClassName =
-  'sidebar-interactive-row inline-flex h-7 w-5 shrink-0 items-center justify-end rounded-md text-foreground/80 transition-colors';
+  'sidebar-utility-button inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-secondary transition-colors hover:text-foreground';
 
 const Sidebar: React.FC<SidebarProps> = ({
   onShowSettings,
@@ -447,7 +447,7 @@ const Sidebar: React.FC<SidebarProps> = ({
               <button
                 type="button"
                 onClick={onToggleCollapse}
-                className="non-draggable inline-flex h-4 w-4 items-center justify-center text-secondary transition-colors hover:text-foreground"
+                className="sidebar-utility-button non-draggable -m-1.5 inline-flex h-7 w-7 items-center justify-center rounded-md text-secondary transition-colors hover:text-foreground"
                 aria-label={isCollapsed ? i18nService.t('expand') : i18nService.t('collapse')}
               >
                 <SidebarToggleIcon className="h-4 w-4" isCollapsed={isCollapsed} />
@@ -458,7 +458,7 @@ const Sidebar: React.FC<SidebarProps> = ({
                   onShowCowork();
                   setIsSearchOpen(true);
                 }}
-                className="non-draggable inline-flex h-4 w-4 items-center justify-center text-secondary transition-colors hover:text-foreground"
+                className="sidebar-utility-button non-draggable -m-1.5 inline-flex h-7 w-7 items-center justify-center rounded-md text-secondary transition-colors hover:text-foreground"
                 aria-label={i18nService.t('search')}
                 title={i18nService.t('search')}
               >
@@ -523,7 +523,7 @@ const Sidebar: React.FC<SidebarProps> = ({
                 setIsSearchOpen(false);
                 onShowSkills();
               }}
-              className={`${activeView === 'skills' || activeView === 'mcp' || activeView === 'kits' ? activeSidebarNavItemClassName : sidebarNavItemClassName} h-[30px]`}
+              className={activeView === 'skills' || activeView === 'mcp' || activeView === 'kits' ? activeSidebarNavItemClassName : sidebarNavItemClassName}
               aria-current={activeView === 'skills' || activeView === 'mcp' || activeView === 'kits' ? 'page' : undefined}
               aria-haspopup="menu"
               aria-expanded={skillsMenuPosition !== null}
@@ -594,7 +594,7 @@ const Sidebar: React.FC<SidebarProps> = ({
               setIsSearchOpen(false);
               onShowAgents();
             }}
-            className={`${activeView === 'agents' ? activeSidebarNavItemClassName : sidebarNavItemClassName} h-[30px] mt-1`}
+            className={activeView === 'agents' ? activeSidebarNavItemClassName : sidebarNavItemClassName}
             style={{ paddingRight: 0 }}
             aria-current={activeView === 'agents' ? 'page' : undefined}
             data-distillation-anchor="true"
@@ -737,7 +737,7 @@ const Sidebar: React.FC<SidebarProps> = ({
           </div>
         </div>
       ) : (
-        <div className="shrink-0 pb-4 pt-2 transition-[padding-top] duration-200 ease-out">
+        <div className="shrink-0 pb-3 pt-2 transition-[padding-top] duration-200 ease-out">
           <div className="flex items-center px-5 pt-1">
             {!hideLogin && (
               <div className="relative min-w-0 flex-1">
@@ -959,8 +959,8 @@ const Sidebar: React.FC<SidebarProps> = ({
                 aria-label={i18nService.t('settings')}
               >
                 <i
-                  className="iconfont icon-Nw_icon_jinengguanli h-4 w-4 shrink-0"
-                  style={{ color: '#6B6B6B', fontSize: 16, lineHeight: 1 }}
+                  className="iconfont icon-Nw_icon_jinengguanli inline-flex h-5 w-5 shrink-0 items-center justify-center"
+                  style={{ fontSize: 20, lineHeight: 1 }}
                   aria-hidden="true"
                 />
               </button>

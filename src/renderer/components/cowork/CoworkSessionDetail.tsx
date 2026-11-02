@@ -6195,7 +6195,7 @@ if (isAgentBrowserPreviewTabOpen) {
             <div
               data-export-role="user-message"
               data-rail-message-id={turn.userMessage.id}
-              className={isLastTurn ? 'animate-message-in' : undefined}
+              className={isLastTurn && isStreaming ? 'animate-message-in' : undefined}
               {...(turnRailIdx >= 0 ? { 'data-rail-index': turnRailIdx } : undefined)}
             >
               <UserMessageItem
@@ -6212,7 +6212,7 @@ if (isAgentBrowserPreviewTabOpen) {
             <div
               data-export-role="assistant-block"
               {...(assistantRailMessageId ? { 'data-rail-message-id': assistantRailMessageId } : undefined)}
-              className={isLastTurn ? 'animate-message-in' : undefined}
+              className={isLastTurn && isStreaming ? 'animate-message-in' : undefined}
               {...(turnRailIdx >= 0 ? { 'data-rail-index': turnRailIdx } : undefined)}
             >
               <AssistantTurnBlock
@@ -6267,7 +6267,7 @@ if (isAgentBrowserPreviewTabOpen) {
       {/* Header - spans full width */}
       <div
         data-skin-session-titlebar="true"
-        className={`draggable flex h-12 items-center justify-between border-b border-border bg-background shrink-0 ${
+        className={`draggable flex h-12 items-center justify-between bg-background shrink-0 ${
           isArtifactPanelExpanded ? 'pl-0 pr-4' : 'px-4'
         }`}
       >
@@ -6292,7 +6292,7 @@ if (isAgentBrowserPreviewTabOpen) {
               {updateBadge}
             </div>
           )}
-          <h1 className="min-w-0 flex-1 truncate text-sm leading-5 font-medium text-foreground">
+          <h1 className="min-w-0 flex-1 truncate text-[16px] leading-5 font-medium text-foreground">
             {getSessionTitleForDisplay(currentSession.title) || i18nService.t('coworkNewSession')}
           </h1>
         </div>

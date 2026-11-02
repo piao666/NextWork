@@ -68,7 +68,7 @@ test('sticky employee headers do not cover the first task with a gap mask', () =
   const tree = readFileSync(path.resolve('src/renderer/components/agentSidebar/AgentTreeNode.tsx'), 'utf8');
   expect(tree).not.toContain('agent-sidebar-sticky-mask');
   expect(tree).toContain('flex-col gap-0 pt-0');
-  expect(tree).toContain('group sticky top-[22px]');
+  expect(tree).toContain('group sticky top-[30px]');
   expect(declarationsFor('.agent-sidebar-sticky-mask::after')).toEqual({});
   expect(declarationsFor('.agent-sidebar-section-mask::after')).toMatchObject({
     height: '6px',
@@ -104,11 +104,11 @@ test('macOS native controls use the same left edge and centerline as the preview
   expect(22 + 12 / 2).toBe(20 + 16 / 2);
 });
 
-test('sidebar menu and settings glyphs are 16px without resizing the profile avatar', () => {
+test('sidebar menu glyphs are 16px and settings are 20px without resizing the profile avatar', () => {
   const source = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8');
-  expect(source).toContain("const sidebarMenuIconClassName = 'h-4 w-4 shrink-0");
+  expect(source).toContain("const sidebarMenuIconClassName = 'sidebar-menu-icon h-4 w-4 shrink-0");
   expect(source).toContain('className={`${sidebarMenuIconClassName} bg-current`}');
-  expect(source).toContain("style={{ color: '#6B6B6B', fontSize: 16, lineHeight: 1 }}");
+  expect(source).toContain("style={{ fontSize: 20, lineHeight: 1 }}");
   expect(source).toContain('style={{ fontSize: 16, lineHeight: 1 }}');
   expect(source).toContain('width: 32, height: 32');
   expect(declarationsFor('.iconfont.copy-button-icon.sidebar-copy-btn-sm')).toEqual({
@@ -165,13 +165,13 @@ test('my tasks has a 26px gap whether preceded by navigation or pinned employees
   expect(tree).toMatch(/hasPinnedAgents && \(\s*<div className="mb-\[26px\] w-full min-w-0">/);
 });
 
-test('menu icons have a 4px label gap and expand-more text aligns with task titles', () => {
+test('menu icons have an 8px label gap and expand-more text aligns with task titles', () => {
   const sidebar = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8');
   const employee = readFileSync(path.resolve('src/renderer/components/agentSidebar/AgentTreeNode.tsx'), 'utf8');
   const task = readFileSync(path.resolve('src/renderer/components/agentSidebar/AgentTaskRow.tsx'), 'utf8');
   const expand = readFileSync(path.resolve('src/renderer/components/agentSidebar/ExpandAgentTasksRow.tsx'), 'utf8');
-  expect(sidebar).toContain('sidebar-navigation-item flex h-[30px] items-center gap-1 rounded-md');
-  expect(employee).toContain('cursor-pointer items-center gap-1 rounded-md');
+  expect(sidebar).toContain('sidebar-navigation-item flex h-[34px] items-center gap-2 rounded-md');
+  expect(employee).toContain('cursor-pointer items-center gap-1.5 rounded-md');
   expect(task).toContain("isBatchMode ? 'pl-2.5' : 'pl-[30px]'");
   expect(expand).toContain('rounded-md pl-[30px] pr-2.5');
 });

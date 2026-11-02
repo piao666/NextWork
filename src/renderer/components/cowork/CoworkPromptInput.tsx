@@ -497,7 +497,7 @@ const ContextLabelMaxLength = {
 const READ_ONLY_CONTEXT_COMPACT_WIDTH = 168;
 const LARGE_TOOLBAR_COMPACT_WIDTH = 520;
 const LARGE_PROMPT_SURFACE_CLASS = 'relative z-10 flex min-h-[140px] max-h-[320px] flex-col overflow-hidden rounded-2xl border border-[#EBEBEB] bg-surface shadow-[0px_4px_10px_0px_rgba(0,0,0,0.02)] dark:border-border';
-const LARGE_PROMPT_CONTEXT_FOOTER_CLASS = '-mt-2 min-h-10 rounded-b-2xl pl-[22px] pr-4 pb-2 pt-3.5';
+const LARGE_PROMPT_CONTEXT_FOOTER_CLASS = '-mt-4 min-h-10 rounded-b-2xl pl-[22px] pr-4 pb-2 pt-[22px]';
 // Fixed textarea height while it holds quick-action template text (~7 lines
 // at 22px line-height plus padding). Shorter than maxHeight so the shortest
 // templates don't leave a large blank area; longer templates scroll inside.
@@ -1927,7 +1927,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   }, [isLarge, showReadOnlyContext, useHomeContextLayout]);
 
   useEffect(() => {
-    if (!isLarge || useHomeContextLayout) {
+    if (!isLarge) {
       setIsLargeToolbarCompact(false);
       return;
     }
@@ -3240,7 +3240,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     dispatch(clearDraftBrowserAnnotationBatches(draftKey));
     setImageVisionHint(false);
     resetGoalInput(false);
-}, [value, steerInputActive, steerValue, isVoiceRecording, stopVoiceRecordingAndRecognize, goalInputActive, goalInputMode, resetGoalInput, isStreaming, canSteer, remoteManaged, disabled, isPatchingModel, onSubmit, onGoalCommand, activeSkillIds, skills, activeKitIds, marketplaceKits, installedKits, attachments, browserAnnotationBatches, workingDirectory, dispatch, draftKey, selectedTextSnippets, pendingSteers.length, resolveSubmitModelAccessPrompt, isLoggedIn, hasAccessibleUserModel, isPlanMode, planConfirmation, goal, sessionId, preparePromptPayload, hydrateVisionAttachments, modelSupportsImage, queuedMediaSelection, effectiveModelIsAvailable, modelSelectionRefreshPending, effectiveSelectedModel?.id, effectiveSelectedModel?.providerKey, currentAgentId, props.contextAgentId, props.sessionId, props.showFolderSelector, placeCaretAtEndAfterRestore]);
+}, [value, steerInputActive, steerValue, isVoiceRecording, stopVoiceRecordingAndRecognize, goalInputActive, goalInputMode, resetGoalInput, isStreaming, canSteer, remoteManaged, disabled, isPatchingModel, onSubmit, onGoalCommand, activeSkillIds, skills, activeKitIds, marketplaceKits, installedKits, attachments, browserAnnotationBatches, workingDirectory, dispatch, draftKey, selectedTextSnippets, pendingSteers.length, resolveSubmitModelAccessPrompt, isLoggedIn, hasAccessibleUserModel, isPlanMode, planConfirmation, goal, sessionId, preparePromptPayload, hydrateVisionAttachments, modelSupportsImage, queuedMediaSelection, effectiveModelIsAvailable, modelSelectionRefreshPending, effectiveSelectedModel?.id, effectiveSelectedModel?.providerKey, currentAgentId, props.contextAgentId, props.sessionId, props.showFolderSelector, placeCaretAtEndAfterRestore, submitRestrictedPlanModel]);
   handleSubmitRef.current = handleSubmit;
 
   const handleSelectSkill = useCallback((skill: Skill) => {
@@ -3973,7 +3973,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     disabled,
     dispatch,
     draftKey,
-    goal,
     handleCloseSkillsPopover,
     isPlanMode,
     onGoalCommand,
@@ -4201,7 +4200,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   };
   const readOnlyContextAgentName = getAgentDisplayName(readOnlyContextAgentForDisplay);
   const readOnlyContextAgentLabel = truncateDisplayText(readOnlyContextAgentName, ContextLabelMaxLength.Agent);
-  const useLargeToolbarCompactLayout = isLargeToolbarCompact && !useUnifiedLargeInputControls;
+  const useLargeToolbarCompactLayout = isLargeToolbarCompact;
   const largeToolbarGapClass = useLargeToolbarCompactLayout ? 'gap-1.5' : '';
   const largeToolbarControlGapClass = useLargeToolbarCompactLayout ? 'gap-1' : 'gap-2';
   const largeModelTriggerMaxWidth = (modelTriggerIsTight && showFolderSelector) ? tightModelMaxWidth : undefined;
@@ -5225,6 +5224,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
             draftKey={draftKey}
             disabled={disabled || voiceInputLocksEditing}
             splitTriggers={useUnifiedLargeInputControls}
+            compactTriggers={useLargeToolbarCompactLayout}
             onOpenChange={setMediaModelPickerOpen}
           />
         </div>
@@ -6097,7 +6097,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
               </div>
               <div
                 data-skin-prompt-context-footer="true"
-                className={`${LARGE_PROMPT_CONTEXT_FOOTER_CLASS} flex items-center gap-1 bg-black/[0.035] dark:bg-white/[0.05]`}
+                className={`${LARGE_PROMPT_CONTEXT_FOOTER_CLASS} flex flex-wrap items-center gap-1 bg-[#F3F4F6] dark:bg-white/[0.05]`}
               >
                 {showFolderSelector && (
                   <div className="relative min-w-0 shrink">
@@ -6108,7 +6108,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                         setShowFolderMenu(!showFolderMenu);
                       }}
                       aria-expanded={showFolderMenu}
-                      className={`flex h-7 max-w-[260px] items-center gap-1.5 rounded-lg px-2 text-[13px] transition-colors hover:bg-surface-raised ${
+                      className={`flex h-7 max-w-[260px] items-center gap-1.5 rounded-lg px-2 text-[13px] transition-colors hover:bg-surface-raised hover:font-semibold ${
                         showFolderRequiredWarning
                           ? 'ring-1 ring-warning text-warning animate-shake'
                           : `text-secondary hover:text-foreground ${
@@ -6124,7 +6124,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                       <span className="min-w-0 truncate">
                         {truncatePath(workingDirectory, ContextLabelMaxLength.Folder)}
                       </span>
-                      <ChevronDownIcon className={`h-3.5 w-3.5 shrink-0 transition-transform duration-200 ${showFolderMenu ? 'rotate-180' : ''}`} />
+                      <i aria-hidden="true" className={`iconfont icon-icon_xiala inline-flex h-3 w-3 shrink-0 items-center justify-center transition-transform duration-200 ${showFolderMenu ? 'rotate-180' : ''} [&::before]:w-full [&::before]:shrink-0 [&::before]:text-left`} style={{ fontSize: 12, lineHeight: 1 }} />
                     </button>
                     <FolderSelectorPopover
                       isOpen={showFolderMenu}
@@ -6148,7 +6148,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                     onClick={() => {
                       setShowAgentMenu(!showAgentMenu);
                     }}
-                    className={`flex h-7 items-center gap-1.5 rounded-lg px-2 text-[13px] text-secondary transition-colors hover:bg-surface-raised hover:text-foreground ${
+                    className={`flex h-7 items-center gap-1.5 rounded-lg px-2 text-[13px] text-secondary transition-colors hover:bg-surface-raised hover:text-foreground hover:font-semibold ${
                       showAgentMenu ? 'bg-surface-raised text-foreground' : ''
                     }`}
                     aria-expanded={showAgentMenu}
@@ -6167,7 +6167,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                       <AgentContextAvatar agent={currentAgentForDisplay} />
                     )}
                     <span className="min-w-0 truncate">{homeContextAgentName}</span>
-                    <ChevronDownIcon className={`h-3.5 w-3.5 shrink-0 transition-transform duration-200 ${showAgentMenu ? 'rotate-180' : ''}`} />
+                    <i aria-hidden="true" className={`iconfont icon-icon_xiala inline-flex h-3 w-3 shrink-0 items-center justify-center transition-transform duration-200 ${showAgentMenu ? 'rotate-180' : ''} [&::before]:w-full [&::before]:shrink-0 [&::before]:text-left`} style={{ fontSize: 12, lineHeight: 1 }} />
                   </button>
                   {showAgentMenu && (
                     <div
@@ -6197,7 +6197,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                     </div>
                   )}
                 </div>
-                <span className="ml-auto shrink-0 text-[11px] leading-4 text-[#B5B5B5]">
+                <span className="ml-auto shrink-0 text-[13px] leading-[22px] text-[#B5B5B5]">
                   {i18nService.t('aiGeneratedDisclaimer')}
                 </span>
               </div>

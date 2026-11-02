@@ -558,7 +558,7 @@ const createMarkdownComponents = (
   code: CodeBlock,
   table: ({ node: _node, className: _className, children, ...props }: any) => (
     <div className={`${spacing === 'compact' ? 'my-2' : 'my-4'} overflow-x-auto rounded-xl border border-border`}>
-      <table className="border-collapse w-full" {...props}>
+      <table className="border-collapse w-max min-w-full" {...props}>
         {children}
       </table>
     </div>
@@ -720,7 +720,7 @@ const createMarkdownComponents = (
           <a
             href={toFileHref(filePath)}
             onClick={handleClick}
-            className={`cursor-pointer inline-flex min-w-0 max-w-full flex-nowrap items-center gap-1 rounded-[4px] px-1 py-0.5 no-underline break-words [overflow-wrap:anywhere] ${isDirectoryLink ? 'bg-[#294AFB]/[0.12] text-[#294AFB] hover:text-[#294AFB]' : ''}`}
+            className={`markdown-file-chip cursor-pointer inline-flex min-w-0 max-w-full flex-nowrap items-center gap-1 rounded-[4px] px-1 py-0.5 no-underline break-words [overflow-wrap:anywhere] ${isDirectoryLink ? 'bg-[#294AFB]/[0.12] text-[#294AFB] hover:text-[#294AFB]' : ''}`}
             style={isDirectoryLink ? undefined : { color: fileAppearance.color, backgroundColor: fileAppearance.backgroundColor }}
             title={filePath}
             {...props}
