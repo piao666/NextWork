@@ -213,6 +213,13 @@ function parseEmbeddingVectorWeight(value: string | undefined): number {
  * ⚠️ 并且**空值不能交给 `Number('')`**：它返回 0（有限数），于是「用户从没设过」
  * 会被当成「设成了 0 = 不扫」，默认的 1 天永远走不到 —— 界面上表现为打开工坊就是
  * 「0天（不扫）」。所以先判空串/undefined 再回默认，只有真的有值才 `Number()`。
+ *
+ * ⚠️ **2026-11-01：分钟档调试残留归一。** 1/5/10 分钟调试档已删（连同调试条），
+ * 但当年选过它的人库里还躺着 `1/1440` 这类**小于 1 的小数天**——只删选项不动落盘值
+ * 的话，界面上周期按钮会显示「1分钟」，且引擎侧 cron 还在**真按 1 分钟扫**（下发
+ * 的就是这个原值，见 openclawConfigSync）。所以这里把 (0, 1) 开区间的值一律归到
+ * 默认 1 天：能写出这种值的只有已删除的调试 UI，读回来归一后 display 与引擎下发
+ * 同时归位。≥1 的非档位值（如 2.5 天）不动——引擎侧「0-30 任意数」的放宽仍保留。
  */
 function parseSkillWorkshopScanIntervalDays(value: string | undefined): number {
   if (value === undefined || value.trim() === '') {
@@ -220,7 +227,9 @@ function parseSkillWorkshopScanIntervalDays(value: string | undefined): number {
   }
   const parsed = Number(value);
   if (!Number.isFinite(parsed)) return DEFAULT_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS;
-  return Math.max(0, Math.min(MAX_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS, parsed));
+  const clamped = Math.max(0, Math.min(MAX_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS, parsed));
+  if (clamped > 0 && clamped < 1) return DEFAULT_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS;
+  return clamped;
 }
 
 /**
