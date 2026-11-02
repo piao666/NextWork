@@ -96,6 +96,62 @@ const HOVER_CARD_GAP = 8;
 const HOVER_CARD_VIEWPORT_MARGIN = 8;
 const MODEL_ICON_CLASS_NAME = 'h-4 w-4';
 
+/**
+ * 服务端模型清单为空时的自动重试（2026-11-02 用户报障）。
+ *
+ * 现场：主进程七次 auth:getModels 全部 200、数据非空，界面却停在「请先在设置中
+ * 配置模型」，用户照做去设置里翻了一圈——服务端模型根本没有配置入口——退出重开
+ * 才好。根因见 authService.ensureServerModelsLoaded 的注释：清单只在登录/恢复那
+ * 一趟加载一次，失败或被登录序号竞态丢弃后无人回头。
+ *
+ * 这里只补「回头」这一下：界面上真的一台模型都没有时，后台自己重试三次，全程
+ * 不给用户看任何重试入口（用户 2026-11-02 明确要求不展示重试文案）。
+ *
+ * 三次不成也不再打扰——保持原有空态展示，等下一次冷启动重走登录那一趟。
+ */
+const MODEL_LIST_AUTO_RETRY_DELAYS_MS = [3_000, 10_000, 30_000];
+
+/** 整个应用只跑一轮：界面上可能同时挂多个 ModelSelector，别各来三次。 */
+let modelListAutoRetryTask: Promise<void> | null = null;
+/** 一轮用完还没拿到，本次会话不再试（重置时机见下面的 effect）。 */
+let modelListAutoRetryExhausted = false;
+
+const logModelListAutoRetry = (level: 'info' | 'warn', message: string): void => {
+  console[level === 'warn' ? 'warn' : 'info'](`[ModelSelector] ${message}`);
+  try {
+    window.electron?.log?.fromRenderer?.(level, 'ModelSelector', message);
+  } catch {
+    // 诊断留痕是尽力而为。
+  }
+};
+
+const runModelListAutoRetry = (): Promise<void> => {
+  if (modelListAutoRetryTask) return modelListAutoRetryTask;
+  if (modelListAutoRetryExhausted) return Promise.resolve();
+  modelListAutoRetryTask = (async () => {
+    for (let attempt = 0; attempt < MODEL_LIST_AUTO_RETRY_DELAYS_MS.length; attempt += 1) {
+      await new Promise<void>(resolve => setTimeout(resolve, MODEL_LIST_AUTO_RETRY_DELAYS_MS[attempt]));
+      const recovered = await authService.ensureServerModelsLoaded().catch(() => false);
+      if (recovered) {
+        logModelListAutoRetry('info', `server model list recovered after auto retry #${attempt + 1}`);
+        return;
+      }
+      logModelListAutoRetry(
+        'warn',
+        `auto retry #${attempt + 1}/${MODEL_LIST_AUTO_RETRY_DELAYS_MS.length} did not recover the server model list`,
+      );
+    }
+    modelListAutoRetryExhausted = true;
+    logModelListAutoRetry(
+      'warn',
+      `server model list still empty after ${MODEL_LIST_AUTO_RETRY_DELAYS_MS.length} auto retries; giving up until next launch`,
+    );
+  })().finally(() => {
+    modelListAutoRetryTask = null;
+  });
+  return modelListAutoRetryTask;
+};
+
 export const ModelSelectorGroup = {
   Server: 'server',
   User: 'user',
@@ -750,6 +806,25 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     selectedModelUnavailableFallbackLogKey,
     showSelectedModelUnavailableFallback,
   ]);
+  // 服务端模型清单为空时的自动补火（见 runModelListAutoRetry 的注释）。三个条件
+  // 缺一不可：已登录（未登录时列表本来就该空）、不在登录态恢复中（那一趟正在加载）、
+  // 一个模型都没有。重试次数全局共用一轮，多个选择器挂在界面上不会各来三次。
+  React.useEffect(() => {
+    if (availableModels.length > 0) {
+      // 已经拿到了模型 —— 不管是自动重试、窗口聚焦刷新还是 WS 推送救回来的，
+      // 都把「放弃」标记清掉，下一次再空出新的三轮。
+      modelListAutoRetryExhausted = false;
+      return;
+    }
+    if (!isLoggedIn) {
+      // 退出登录 → 换账号重登是新的一轮，别让上一个账号的放弃标记带过去。
+      modelListAutoRetryExhausted = false;
+      return;
+    }
+    if (isAuthLoading) return;
+    void runModelListAutoRetry();
+  }, [availableModels.length, isAuthLoading, isLoggedIn]);
+
   // 如果没有可用模型，显示提示
   if (availableModels.length === 0) {
     if (showSelectedModelUnavailableFallback) {
@@ -771,11 +846,14 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
       );
     }
 
-    // 已登录且仍在恢复登录态/拉服务端清单：此时的"空"是暂时的，别让用户照
-    // 着"请先在设置中配置模型"去设置里找。启动早期的空列表曾持续到分钟级
-    // （平台 modellist 偶发超时），现在主进程有清单缓存兜底，这段只在首次
-    // 启动、平台接口不通且没有任何缓存时命中。
-    if (isLoggedIn && isAuthLoading) {
+    // 已登录、但列表里一个模型都没有：别让用户照着「请先在设置中配置模型」去设置
+    // 里找——服务端模型根本没有配置入口。两种情况都落这里：
+    //   1. 还在恢复登录态/拉服务端清单，此时的"空"是暂时的，启动早期曾持续到分钟级；
+    //   2. 那一趟加载失败了（2026-11-02 报障：主进程七次 getModels 全部 200、零失败，
+    //      界面上却显示"没配置"，用户退出重开才好）。
+    // 两种情况统一显示"加载中"，后台由上面的自动重试补火，不再给任何重试入口。
+    // 未登录时保留原文案——那种情况确实应该去登录/配置本地 provider。
+    if (isLoggedIn) {
       return (
         <div className="px-3 py-1.5 rounded-xl bg-surface text-secondary text-sm">
           {i18nService.t('modelSelectorModelsLoading')}
