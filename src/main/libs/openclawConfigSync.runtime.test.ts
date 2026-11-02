@@ -3557,15 +3557,21 @@ describe('OpenClawConfigSync runtime config output', () => {
   // the model passed self-invented `taskName`s instead of an `agentId`. The
   // delegation prompt never said the id was mandatory. Pin the clause so it
   // cannot be quietly dropped while trimming this section against the 20k budget.
+  //
+  // 【2026-11-02】委派节已停推（根因：它把技能调用送进 subagent 会话，而工坊扫描
+  // 硬排除 subagent 会话——技能被用了却永远扫不出提案，取证见
+  // docs/2026-11-01-subagent与工坊扫描的结构性冲突-根因与方案讨论稿.md）。
+  // 断言随之反转：钉「节不再落盘」，防止有人只看到 10-28 那段事故注释就把这行
+  // push 悄悄加回来。将来与扫描侧一起改完（纳管 subagent / settle 回流）恢复
+  // 委派时，把断言改回 contain 并恢复 openclawConfigSync.ts:5002 的 push。
   test('requires an explicit agentId in the sub-agent delegation policy', async () => {
     const sync = await createSync();
 
     expect(sync.sync('subagent-agentid').ok).toBe(true);
     const agentsMd = fs.readFileSync(path.join(stateDir, 'workspace-main', 'AGENTS.md'), 'utf8');
 
-    expect(agentsMd).toContain('## Sub-Agent Delegation');
-    expect(agentsMd).toContain('Pass `agentId` on every `sessions_spawn` call');
-    expect(agentsMd).toContain('cannot stand in for an id');
+    expect(agentsMd).not.toContain('## Sub-Agent Delegation');
+    expect(agentsMd).not.toContain('Pass `agentId` on every `sessions_spawn` call');
   });
 
   test('preserves customized AGENTS.md content above the managed marker byte-for-byte', async () => {
