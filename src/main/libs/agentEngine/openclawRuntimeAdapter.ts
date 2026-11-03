@@ -8843,6 +8843,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
                 model: resolveClassifyModel(),
                 extraBody: resolveClassifyExtraBody(),
                 timeoutMs: SKILL_ROUTE_STAGE_TIMEOUT_MS,
+                // 与正式路径一致：记录 Stage2 attempt，native trace 才能拿到 status/selected/latency。
+                ...(nativeTraceOn
+                  ? { onAttempt: (attempt: SkillRouteAttempt) => { skillRouteAttempts[attempt.stage] = attempt; } }
+                  : {}),
               }),
             });
             selectedSkillId = dual.selectedSkill;
