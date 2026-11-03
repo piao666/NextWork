@@ -40,6 +40,8 @@ export const B2RejectReason = {
   ModeGated: 'mode_gated',
   UnknownDecision: 'unknown_decision',
   UnknownReasonCode: 'unknown_reason_code',
+  InconsistentSelection: 'inconsistent_selection',
+  ReasonCodeMismatch: 'reason_code_mismatch',
   MalformedResponse: 'malformed_response',
   NoValidCandidate: 'no_valid_candidate',
   Timeout: 'preflight_timeout',
@@ -115,6 +117,23 @@ export type B2ParseResult =
 const DECISIONS: ReadonlySet<string> = new Set(Object.values(B2AdvisoryDecision));
 
 /**
+ * 决策与理由码的语义约束（P5 复核 #3）：
+ * - ACCEPT_LAYA 只能因为「Native 漏掉了合法候选」或「Native 多注入了冗余 Skill」；
+ * - KEEP_NATIVE 只能因为「Native 更相关」；
+ * - ABSTAIN 只能因为「证据不足」。
+ * 语义不一致（例如 KEEP 却报 REDUNDANT_SKILL_INJECTION）一律判 malformed，
+ * 不让 Trace 与 Runtime 对同一条响应产生两种解释。
+ */
+const DECISION_REASON_CODES: Record<B2AdvisoryDecision, ReadonlySet<string>> = {
+  [B2AdvisoryDecision.AcceptLaya]: new Set([
+    B2ReasonCode.NativeMissedValidCandidate,
+    B2ReasonCode.RedundantSkillInjection,
+  ]),
+  [B2AdvisoryDecision.KeepNative]: new Set([B2ReasonCode.NativeMoreRelevant]),
+  [B2AdvisoryDecision.Abstain]: new Set([B2ReasonCode.InsufficientEvidence]),
+};
+
+/**
  * 解析主 Agent 原始输出（对象或 JSON 字符串）。
  *
  * 严格：只允许 decision / selected_skill_id / reason_code 三个字段；多一个字段、
@@ -149,6 +168,13 @@ export const parseB2PreflightResponse = (raw: unknown): B2ParseResult => {
   const selected = record.selected_skill_id;
   if (selected !== null && typeof selected !== 'string') {
     return { ok: false, reason: B2RejectReason.MalformedResponse };
+  }
+  if (decision !== B2AdvisoryDecision.AcceptLaya && selected !== null) {
+    // KEEP_NATIVE / ABSTAIN 不允许携带选择；否则 Runtime 与 Trace 会各按一种解释跑。
+    return { ok: false, reason: B2RejectReason.InconsistentSelection };
+  }
+  if (!DECISION_REASON_CODES[decision as B2AdvisoryDecision].has(reasonCode)) {
+    return { ok: false, reason: B2RejectReason.ReasonCodeMismatch };
   }
   return {
     ok: true,
@@ -219,6 +245,10 @@ export const resolveB2Commit = (
   }
   if (!isLegalLayaChoice(context)) {
     return keepNative(response, context, B2RejectReason.LayaLegalIdViolation);
+  }
+  if (response.reasonCode === B2ReasonCode.RedundantSkillInjection && response.selectedSkillId !== null) {
+    // 「冗余注入」的语义是采纳"无技能"，不能同时选一个 Skill。
+    return keepNative(response, context, B2RejectReason.ReasonCodeMismatch);
   }
   if (response.selectedSkillId !== context.layaSkill) {
     // 主 Agent 不能临时编造第三个 Skill，也不能把 Laya 的 none 改成某个 id。

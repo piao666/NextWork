@@ -70,15 +70,47 @@ describe('shouldInvokeB2Preflight — 规格第 4 节门控表', () => {
 });
 
 describe('parseB2PreflightResponse — 严格结构化', () => {
-  test('三种决策都能解析', () => {
-    for (const decision of Object.values(B2AdvisoryDecision)) {
-      const parsed = parseB2PreflightResponse({
-        decision,
-        selected_skill_id: decision === B2AdvisoryDecision.AcceptLaya ? 'pptx' : null,
-        reason_code: B2ReasonCode.NativeMissedValidCandidate,
-      });
+  test('三种决策都能解析（理由码与决策语义匹配）', () => {
+    const cases = [
+      [B2AdvisoryDecision.AcceptLaya, 'pptx', B2ReasonCode.NativeMissedValidCandidate],
+      [B2AdvisoryDecision.KeepNative, null, B2ReasonCode.NativeMoreRelevant],
+      [B2AdvisoryDecision.Abstain, null, B2ReasonCode.InsufficientEvidence],
+    ] as const;
+    for (const [decision, selected, reason] of cases) {
+      const parsed = parseB2PreflightResponse({ decision, selected_skill_id: selected, reason_code: reason });
       expect(parsed.ok).toBe(true);
     }
+  });
+
+  test('KEEP / ABSTAIN 携带 selected_skill_id → 判 inconsistent_selection', () => {
+    for (const decision of [B2AdvisoryDecision.KeepNative, B2AdvisoryDecision.Abstain]) {
+      const reason = decision === B2AdvisoryDecision.KeepNative
+        ? B2ReasonCode.NativeMoreRelevant
+        : B2ReasonCode.InsufficientEvidence;
+      expect(parseB2PreflightResponse({
+        decision,
+        selected_skill_id: 'pptx',
+        reason_code: reason,
+      })).toMatchObject({ ok: false, reason: B2RejectReason.InconsistentSelection });
+    }
+  });
+
+  test('理由码与决策语义不匹配 → 判 reason_code_mismatch', () => {
+    expect(parseB2PreflightResponse({
+      decision: B2AdvisoryDecision.KeepNative,
+      selected_skill_id: null,
+      reason_code: B2ReasonCode.RedundantSkillInjection,
+    })).toMatchObject({ ok: false, reason: B2RejectReason.ReasonCodeMismatch });
+    expect(parseB2PreflightResponse({
+      decision: B2AdvisoryDecision.AcceptLaya,
+      selected_skill_id: 'pptx',
+      reason_code: B2ReasonCode.NativeMoreRelevant,
+    })).toMatchObject({ ok: false, reason: B2RejectReason.ReasonCodeMismatch });
+    expect(parseB2PreflightResponse({
+      decision: B2AdvisoryDecision.Abstain,
+      selected_skill_id: null,
+      reason_code: B2ReasonCode.NativeMissedValidCandidate,
+    })).toMatchObject({ ok: false, reason: B2RejectReason.ReasonCodeMismatch });
   });
 
   test('接受 JSON 字符串', () => {
@@ -128,6 +160,24 @@ describe('resolveB2Commit — Runtime 最终校验', () => {
 
   test('ACCEPT_LAYA + 采纳「无技能」是合法的（冗余注入场景）', () => {
     const result = resolveB2Commit(base(), accept(null));
+    expect(result).toMatchObject({ finalSkill: null, simulatedFilter: [], accepted: true });
+  });
+
+  test('ACCEPT_LAYA 报「冗余注入」却仍选 Skill → Runtime 拒绝（语义矛盾）', () => {
+    const result = resolveB2Commit(base({ nativeSkill: 'playwright', layaSkill: null, candidates: ['playwright'] }), {
+      decision: B2AdvisoryDecision.AcceptLaya,
+      selectedSkillId: 'playwright',
+      reasonCode: B2ReasonCode.RedundantSkillInjection,
+    });
+    expect(result).toMatchObject({ finalSkill: 'playwright', accepted: false, rejectReason: B2RejectReason.ReasonCodeMismatch });
+  });
+
+  test('ACCEPT_LAYA 报「冗余注入」且 selected=null → 采纳「无技能」', () => {
+    const result = resolveB2Commit(base(), {
+      decision: B2AdvisoryDecision.AcceptLaya,
+      selectedSkillId: null,
+      reasonCode: B2ReasonCode.RedundantSkillInjection,
+    });
     expect(result).toMatchObject({ finalSkill: null, simulatedFilter: [], accepted: true });
   });
 
