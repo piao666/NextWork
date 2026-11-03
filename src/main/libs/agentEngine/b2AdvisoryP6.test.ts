@@ -1,0 +1,174 @@
+import { describe, expect, test, vi } from 'vitest';
+
+import { type B2AdvisoryDeps,runB2Advisory } from './b2AdvisoryRunner';
+import { B2HighValueSkipReason, evaluateB2HighValueGate, looksLikeMultiSkillTask } from './b2HighValueGate';
+import { buildB2PreflightMessages } from './b2PreflightPrompt';
+
+const acceptPptx = '{"decision":"ACCEPT_LAYA","selected_skill_id":"pptx","reason_code":"NATIVE_MISSED_VALID_CANDIDATE"}';
+
+const baseDeps = (overrides: Partial<B2AdvisoryDeps> = {}): B2AdvisoryDeps => ({
+  isEnabled: () => true,
+  callLaya: async () => ({ status: 'ok', skill: 'pptx', latencyMs: 40 }),
+  callPreflight: async () => ({ raw: acceptPptx, latencyMs: 500, inputTokens: 300, outputTokens: 30 }),
+  preflightTimeoutMs: () => 2500,
+  ...overrides,
+});
+
+const baseInput = () => ({
+  task: '把这两轮对话整理成 PPTX',
+  candidates: [{ id: 'pptx', description: '生成 PPTX' }],
+  nativeSkillPromise: Promise.resolve<string | null>(null),
+});
+
+describe('evaluateB2HighValueGate — P6 v1 只开放 Native 空终选补救', () => {
+  test('Native=null + 合法候选 → 放行', () => {
+    expect(evaluateB2HighValueGate({ nativeSkill: null, layaSkill: 'pptx', candidates: ['pptx'] })).toEqual({ adopt: true });
+  });
+
+  test('Native 非空（含 playwright→none）→ 跳过', () => {
+    expect(evaluateB2HighValueGate({ nativeSkill: 'playwright', layaSkill: null, candidates: ['playwright'] }))
+      .toMatchObject({ adopt: false, reason: B2HighValueSkipReason.NativeNotEmpty });
+    expect(evaluateB2HighValueGate({ nativeSkill: 'frontend-design', layaSkill: 'diagram-maker', candidates: ['frontend-design', 'diagram-maker'] }))
+      .toMatchObject({ adopt: false, reason: B2HighValueSkipReason.NativeNotEmpty });
+  });
+
+  test('显式 Skill / Plan / Prewarm / Scheduled → 跳过', () => {
+    const base = { nativeSkill: null, layaSkill: 'pptx', candidates: ['pptx'] };
+    expect(evaluateB2HighValueGate({ ...base, explicitSkillIds: ['docx'] })).toMatchObject({ adopt: false, reason: B2HighValueSkipReason.ExplicitSkill });
+    expect(evaluateB2HighValueGate({ ...base, planMode: true })).toMatchObject({ adopt: false, reason: B2HighValueSkipReason.ModeGated });
+    expect(evaluateB2HighValueGate({ ...base, prewarm: true })).toMatchObject({ adopt: false, reason: B2HighValueSkipReason.ModeGated });
+    expect(evaluateB2HighValueGate({ ...base, scheduled: true })).toMatchObject({ adopt: false, reason: B2HighValueSkipReason.ModeGated });
+  });
+
+  test('多格式任务 → 跳过', () => {
+    expect(evaluateB2HighValueGate({ nativeSkill: null, layaSkill: 'docx', candidates: ['docx', 'pdf'], multiSkillRequired: true }))
+      .toMatchObject({ adopt: false, reason: B2HighValueSkipReason.MultiSkillRequired });
+  });
+
+  test('无候选 / Laya 非法 → 跳过', () => {
+    expect(evaluateB2HighValueGate({ nativeSkill: null, layaSkill: null, candidates: [] }))
+      .toMatchObject({ adopt: false, reason: B2HighValueSkipReason.NoCandidates });
+    expect(evaluateB2HighValueGate({ nativeSkill: null, layaSkill: 'nope', candidates: ['pptx'] }))
+      .toMatchObject({ adopt: false, reason: B2HighValueSkipReason.LayaInvalid });
+  });
+});
+
+describe('looksLikeMultiSkillTask — O08 类多格式任务识别', () => {
+  test('点名两种格式 → true', () => {
+    expect(looksLikeMultiSkillTask('把这两轮对话整理成 docx 和 pdf 两种文件')).toBe(true);
+    expect(looksLikeMultiSkillTask('输出 Word 文档和 PDF 文档')).toBe(true);
+  });
+
+  test('只点名一种格式 / 泛称 → false', () => {
+    expect(looksLikeMultiSkillTask('把报告转成 pptx')).toBe(false);
+    expect(looksLikeMultiSkillTask('整理成文档')).toBe(false);
+    expect(looksLikeMultiSkillTask('把表格里的数据做成 PDF')).toBe(false);
+  });
+});
+
+describe('buildB2PreflightMessages — P6 提示补 Skill 描述与工具可用性', () => {
+  test('包含任务、候选描述、工具可用性，且不含 Gold 字段', () => {
+    const messages = buildB2PreflightMessages({
+      task: '把报告转成 PPTX',
+      candidates: [{ id: 'pptx', description: '生成 .pptx 演示文稿' }],
+      nativeSkill: null,
+      layaSkill: 'pptx',
+      browserToolAvailable: true,
+    });
+    expect(messages.system).toContain('KEEP_NATIVE / ABSTAIN 时 selected_skill_id 必须为 null');
+    expect(messages.system).toContain('Browser Tool');
+    const user = JSON.parse(messages.user);
+    expect(user.task).toContain('PPTX');
+    expect(user.candidates[0]).toEqual({ id: 'pptx', description: '生成 .pptx 演示文稿' });
+    expect(user.tools).toEqual({ browser: true });
+    expect(messages.user).not.toContain('accept_skills');
+    expect(messages.user).not.toContain('gold');
+  });
+});
+
+describe('runB2Advisory — 时序、门控与 fail-open', () => {
+  test('未启用 → 不调用 Laya / 不调模型', async () => {
+    const callLaya = vi.fn();
+    const callPreflight = vi.fn();
+    const result = await runB2Advisory(baseDeps({ isEnabled: () => false, callLaya: callLaya as never, callPreflight: callPreflight as never }), baseInput());
+    expect(result).toMatchObject({ enabled: false, finalSkill: undefined });
+    expect(callLaya).not.toHaveBeenCalled();
+    expect(callPreflight).not.toHaveBeenCalled();
+  });
+
+  test('Laya 与 Stage2 并行：Laya 在 Native 结果返回前就已发起', async () => {
+    let layaStarted = false;
+    let nativeResolved = false;
+    const result = await runB2Advisory(baseDeps({
+      callLaya: async () => {
+        layaStarted = true;
+        return { status: 'ok', skill: 'pptx', latencyMs: 30 };
+      },
+    }), {
+      ...baseInput(),
+      nativeSkillPromise: new Promise<string | null>((resolve) => setTimeout(() => {
+        nativeResolved = true;
+        resolve(null);
+      }, 30)),
+    });
+    expect(layaStarted).toBe(true);
+    expect(nativeResolved).toBe(true);
+    expect(result).toMatchObject({ enabled: true, finalSkill: 'pptx', trace: { outcome: 'adopt_laya' } });
+  });
+
+  test('采纳成功：finalSkill=pptx，trace 记录 latency 与 tokens', async () => {
+    const result = await runB2Advisory(baseDeps(), baseInput());
+    expect(result.finalSkill).toBe('pptx');
+    expect(result.trace).toMatchObject({
+      outcome: 'adopt_laya',
+      advisory: { decision: 'ACCEPT_LAYA', accepted: true, reason_code: 'NATIVE_MISSED_VALID_CANDIDATE' },
+    });
+  });
+
+  test('高价值门控不通过（playwright→none）→ 不调用 Preflight', async () => {
+    const callPreflight = vi.fn();
+    const result = await runB2Advisory(baseDeps({
+      callPreflight: callPreflight as never,
+      callLaya: async () => ({ status: 'ok', skill: null, latencyMs: 30 }),
+    }), {
+      task: '打开网页看看标题',
+      candidates: [{ id: 'playwright', description: '浏览器自动化' }],
+      nativeSkillPromise: Promise.resolve('playwright'),
+    });
+    expect(result.finalSkill).toBeUndefined();
+    expect(result.trace).toMatchObject({ outcome: 'keep_native', skip_reason: B2HighValueSkipReason.NativeNotEmpty });
+    expect(callPreflight).not.toHaveBeenCalled();
+  });
+
+  test('Laya 超时/异常 → 保留 Native', async () => {
+    const result = await runB2Advisory(baseDeps({ callLaya: async () => ({ status: 'timeout', skill: null, latencyMs: 800 }) }), baseInput());
+    expect(result.finalSkill).toBeUndefined();
+    expect(result.trace).toMatchObject({ outcome: 'keep_native', skip_reason: 'laya_not_ok' });
+  });
+
+  test('Preflight 超时 → 保留 Native（fail-open）', async () => {
+    const result = await runB2Advisory(baseDeps({
+      preflightTimeoutMs: () => 20,
+      callPreflight: () => new Promise(() => { /* never resolves */ }),
+    }), baseInput());
+    expect(result.finalSkill).toBeUndefined();
+    expect(result.trace).toMatchObject({ outcome: 'keep_native', preflight_error: 'preflight_timeout' });
+  });
+
+  test('响应畸形 → 保留 Native', async () => {
+    const result = await runB2Advisory(baseDeps({ callPreflight: async () => ({ raw: '{"decision":"ACCEPT_LAYA",', latencyMs: 300 }) }), baseInput());
+    expect(result.finalSkill).toBeUndefined();
+    expect(result.trace).toMatchObject({ outcome: 'keep_native', parse_reject: 'malformed_response' });
+  });
+
+  test('Runtime 拒绝（编造第三个 Skill）→ 保留 Native', async () => {
+    const result = await runB2Advisory(baseDeps({
+      callPreflight: async () => ({
+        raw: '{"decision":"ACCEPT_LAYA","selected_skill_id":"docx","reason_code":"NATIVE_MISSED_VALID_CANDIDATE"}',
+        latencyMs: 300,
+      }),
+    }), baseInput());
+    expect(result.finalSkill).toBeUndefined();
+    expect(result.trace).toMatchObject({ outcome: 'keep_native', runtime_reject: 'selection_not_laya_recommendation' });
+  });
+});

@@ -173,6 +173,8 @@ import {
   findReusableCommittedAssistantMessageId,
   findReusableFinalAssistantMessageId,
 } from './assistantMessageReconciliation';
+import { runB2Advisory } from './b2AdvisoryRunner';
+import { looksLikeMultiSkillTask } from './b2HighValueGate';
 import {
   buildBrowserTabBinding,
   extractBrowserTabTargetId,
@@ -263,7 +265,10 @@ import {
   isNativeTraceEnabled,
   setNativeTraceDir,
 } from './layaNativeTrace';
+import { callSystemOneSilent } from './layaShadow/shadowClient';
 import { setShadowLedgerDir } from './layaShadow/shadowConfig';
+import { getShadowTimeoutMs } from './layaShadow/shadowConfig';
+import { buildShadowStateAndQuestions } from './layaShadow/shadowInputBuilder';
 // Laya M1 Shadow (2026-10-30 M1-04): read-only bypass observation. The
 // single-function import keeps the adapter's touch surface to one symbol;
 // the observer never writes back to any routing variable.
@@ -6616,6 +6621,103 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     );
   }
 
+  /** P6：Advisory 是否启用（显式 opt-in；未配置主模型时自动关闭，避免用错模型）。 */
+  private isB2AdvisoryEnabled(): boolean {
+    return (process.env.NEXTWORK_B2_ADVISORY ?? '').trim() === '1'
+      && (process.env.NEXTWORK_B2_PREFLIGHT_MODEL ?? '').trim().length > 0;
+  }
+
+  /** P6：Laya M1 同步预取（与 Stage2 并行），供高价值分歧门控使用。 */
+  private async collectLayaAdvisoryVerdict(params: {
+    runId: string;
+    sessionKey: string;
+    agentId: string;
+    taskText: string;
+    candidates: readonly TurnSkillIndexEntry[];
+    skillIndex: readonly TurnSkillIndexEntry[];
+  }): Promise<{ status: 'ok' | 'timeout' | 'error'; skill: string | null; latencyMs: number }> {
+    const startedAt = Date.now();
+    try {
+      const inputs = buildShadowStateAndQuestions({
+        runId: params.runId,
+        sessionKey: params.sessionKey,
+        agentId: params.agentId,
+        taskText: params.taskText,
+        classifyPluginIds: undefined,
+        pluginCandidatePool: [],
+        turnSkillIds: undefined,
+        skillRouteShortlistIds: params.candidates.map((candidate) => candidate.id),
+        skillIndex: params.skillIndex,
+        tags: { isPrewarmTurn: false, sessionIsScheduledTask: false, failoverLeg: null, promptOrigin: 'user' },
+      });
+      const result = await callSystemOneSilent({
+        state: inputs.state,
+        questions: inputs.questions,
+        timeoutMs: Math.min(getShadowTimeoutMs(), 900),
+      });
+      if (result.status !== 'ok') {
+        return { status: result.status === 'timeout' ? 'timeout' : 'error', skill: null, latencyMs: result.latencyMs };
+      }
+      const answer = result.answers?.skill_choice;
+      const choice = typeof answer?.choice === 'string' && answer.choice.trim() ? answer.choice.trim() : null;
+      return { status: 'ok', skill: choice && choice !== 'none' ? choice : null, latencyMs: Date.now() - startedAt };
+    } catch (error) {
+      console.warn('[B2Advisory] Laya prefetch failed; keeping Native.', error);
+      return { status: 'error', skill: null, latencyMs: Date.now() - startedAt };
+    }
+  }
+
+  /** P6：tool-free Preflight 调用（主 Agent 模型；短超时，失败返回 null 让上层 fail-open）。 */
+  private async requestB2Preflight(proxyPort: string, messages: { system: string; user: string }): Promise<{
+    raw: string | null;
+    latencyMs: number;
+    inputTokens?: number | null;
+    outputTokens?: number | null;
+    error?: string;
+  }> {
+    const startedAt = Date.now();
+    const model = (process.env.NEXTWORK_B2_PREFLIGHT_MODEL ?? '').trim();
+    const timeoutMs = Number(process.env.NEXTWORK_B2_PREFLIGHT_TIMEOUT_MS ?? '2500');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Number.isFinite(timeoutMs) ? Math.max(500, timeoutMs) : 2500);
+    try {
+      const response = await fetch(`http://127.0.0.1:${proxyPort}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          model,
+          temperature: 0,
+          enable_thinking: false,
+          max_tokens: 256,
+          stream: false,
+          messages: [
+            { role: 'system', content: messages.system },
+            { role: 'user', content: messages.user },
+          ],
+        }),
+      });
+      const latencyMs = Date.now() - startedAt;
+      if (!response.ok) {
+        return { raw: null, latencyMs, error: `http_${response.status}` };
+      }
+      const payload = await response.json() as {
+        choices?: Array<{ message?: { content?: string } }>;
+        usage?: { prompt_tokens?: number; completion_tokens?: number };
+      };
+      return {
+        raw: payload.choices?.[0]?.message?.content ?? null,
+        latencyMs,
+        inputTokens: payload.usage?.prompt_tokens ?? null,
+        outputTokens: payload.usage?.completion_tokens ?? null,
+      };
+    } catch (error) {
+      return { raw: null, latencyMs: Date.now() - startedAt, error: error instanceof Error ? error.message : String(error) };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   /**
    * 为一轮创建专属浏览器 tab，并返回 `chat.send.toolBindings.browser` 绑定对象。
    *
@@ -8501,6 +8603,37 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
             });
           }
           if (candidates.length > 0 && proxyPort) {
+            // P6：Advisory（默认关闭）。Laya 预取与 Stage2 并行；Stage2 完成后收口，
+            // 只有「Native 空终选 + Laya 合法候选」才允许自动采纳（见 b2HighValueGate）。
+            let resolveNativeSkill: (value: string | null) => void = () => {};
+            const nativeSkillPromise = new Promise<string | null>((resolve) => { resolveNativeSkill = resolve; });
+            const advisoryPromise = this.isB2AdvisoryEnabled()
+              ? runB2Advisory({
+                isEnabled: () => this.isB2AdvisoryEnabled(),
+                callLaya: () => this.collectLayaAdvisoryVerdict({
+                  runId,
+                  sessionKey,
+                  agentId,
+                  taskText: effectivePrompt,
+                  candidates,
+                  skillIndex: routableSkillIndex,
+                }),
+                callPreflight: (messages) => this.requestB2Preflight(String(proxyPort), messages),
+                preflightTimeoutMs: () => Number(process.env.NEXTWORK_B2_PREFLIGHT_TIMEOUT_MS ?? '2500'),
+                isMultiSkillRequired: (task: string) => looksLikeMultiSkillTask(task),
+              }, {
+                task: effectivePrompt,
+                candidates: candidates.map((candidate) => ({ id: candidate.id, description: candidate.description })),
+                nativeSkillPromise,
+                explicitSkillIds: [],
+                planMode: containsPlanModePrompt(systemPromptText),
+                prewarm: options.isPrewarmTurn === true,
+                scheduled: false,
+              }).catch((error: unknown): null => {
+                console.warn('[B2Advisory] advisory failed; keeping Native.', error);
+                return null;
+              })
+              : null;
             selectedSkillId = await (this.options.routeTurnSkill ?? routeTurnSkill)({
               prompt: effectivePrompt,
               candidates,
@@ -8513,6 +8646,17 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
                 ? { onAttempt: (attempt: SkillRouteAttempt) => { skillRouteAttempts[attempt.stage] = attempt; } }
                 : {}),
             });
+            resolveNativeSkill(selectedSkillId);
+            if (advisoryPromise) {
+              const advisory = await advisoryPromise;
+              if (advisory && advisory.finalSkill !== undefined) {
+                console.log('[B2Advisory] adopted Laya recommendation.', advisory.finalSkill);
+                selectedSkillId = advisory.finalSkill;
+              }
+              if (advisory?.trace) {
+                console.log('[B2Advisory] trace', JSON.stringify(advisory.trace));
+              }
+            }
           }
         } catch (error) {
           console.warn('[SkillRouter] routing failed; using no skill.', error);
