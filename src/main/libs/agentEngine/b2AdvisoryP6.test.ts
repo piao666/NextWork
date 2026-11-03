@@ -4,6 +4,7 @@ import { type B2AdvisoryDeps,runB2Advisory } from './b2AdvisoryRunner';
 import { B2HighValueSkipReason, evaluateB2HighValueGate, looksLikeMultiSkillTask } from './b2HighValueGate';
 import { buildB2PreflightMessages } from './b2PreflightPrompt';
 import { describeB2TestInjection, readB2TestInjection } from './b2TestInjection';
+import { appendB2AdvisoryTraceLine, resolveB2TraceFile } from './b2TraceSink';
 
 const acceptPptx = '{"decision":"ACCEPT_LAYA","selected_skill_id":"pptx","reason_code":"NATIVE_MISSED_VALID_CANDIDATE"}';
 
@@ -107,6 +108,34 @@ describe('runB2Advisory — 延迟拆分（stage2 wait vs B2 overhead）', () =>
     expect(timing.overhead_ms).toBeGreaterThanOrEqual(0);
     expect(timing.total).toBeGreaterThanOrEqual(timing.stage2_wait_ms);
     expect(result.trace).toMatchObject({ controlled_injection: { controlled_injection: true } });
+  });
+});
+
+
+describe('b2TraceSink — trace 文件落盘（stdout 交错截断的修复）', () => {
+  test('NEXTWORK_B2_TRACE_FILE 覆盖路径，append 一行合法 JSONL', async () => {
+    const { mkdtempSync, readFileSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const dir = mkdtempSync(join(tmpdir(), 'b2trace-'));
+    const file = join(dir, 'nested', 'trace.jsonl');
+    try {
+      const env = { NEXTWORK_B2_TRACE_FILE: file } as NodeJS.ProcessEnv;
+      expect(resolveB2TraceFile(env)).toBe(file);
+      expect(appendB2AdvisoryTraceLine({ run_id: 'r1', outcome: 'keep_native' }, env)).toBe(true);
+      expect(appendB2AdvisoryTraceLine({ run_id: 'r2' }, env)).toBe(true);
+      const lines = readFileSync(file, 'utf8').trim().split('\n');
+      expect(lines).toHaveLength(2);
+      expect(JSON.parse(lines[0])).toMatchObject({ run_id: 'r1', outcome: 'keep_native' });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('无目录配置时返回 null，写入是 no-op', () => {
+    const env = {} as NodeJS.ProcessEnv;
+    expect(resolveB2TraceFile(env)).toBeNull();
+    expect(appendB2AdvisoryTraceLine({ run_id: 'r' }, env)).toBe(false);
   });
 });
 

@@ -176,6 +176,7 @@ import {
 import { runB2Advisory } from './b2AdvisoryRunner';
 import { looksLikeMultiSkillTask } from './b2HighValueGate';
 import { describeB2TestInjection, readB2TestInjection } from './b2TestInjection';
+import { appendB2AdvisoryTraceLine } from './b2TraceSink';
 import {
   buildBrowserTabBinding,
   extractBrowserTabTargetId,
@@ -8617,6 +8618,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // The two-stage promise is CREATED here but AWAITED at its original site
     // (after model sync / goal bootstrap), so it overlaps the classifier race,
     // the model sync and the gateway warm-up instead of adding to them.
+    // P6：advisory trace 先暂存，等 runId 生成后再写文件/控制台（避免 runId 未定义）。
+    let pendingB2AdvisoryTrace: Record<string, unknown> | null = null;
     const skillRoutePromise: Promise<{
       candidateSkillIds: string[];
       selectedSkillId: string | null;
@@ -8714,7 +8717,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
                 selectedSkillId = advisory.finalSkill;
               }
               if (advisory?.trace) {
-                console.log('[B2Advisory] trace', JSON.stringify(advisory.trace));
+                pendingB2AdvisoryTrace = advisory.trace;
               }
             }
           }
@@ -8957,6 +8960,14 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     this.startChannelPolling();
 
     const runId = randomUUID();
+    if (pendingB2AdvisoryTrace) {
+      // 权威记录写文件（stdout 长行会与其它控制台写入字符级交错，P6 A/B/C 已实证截断）；
+      // console 行仅作人读摘要。
+      const traceWithRun = { ...pendingB2AdvisoryTrace, run_id: runId };
+      appendB2AdvisoryTraceLine(traceWithRun);
+      console.log('[B2Advisory] trace', JSON.stringify(traceWithRun));
+      pendingB2AdvisoryTrace = null;
+    }
     const turnToken = this.nextTurnToken(sessionId);
 
     // 陈旧 override 清理（与 main.ts 的 resolveCoworkRunModelRef 同判据，理由见
