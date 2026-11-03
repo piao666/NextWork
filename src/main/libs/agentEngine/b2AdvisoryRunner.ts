@@ -62,6 +62,8 @@ export interface B2AdvisoryInput {
   planMode?: boolean;
   prewarm?: boolean;
   scheduled?: boolean;
+  /** 受控注入标记（仅测试）；原样写入 trace 的 controlled_injection。 */
+  controlledInjection?: Record<string, unknown> | null;
 }
 
 export interface B2AdvisoryResult {
@@ -93,7 +95,10 @@ export const runB2Advisory = async (
   const startedAt = Date.now();
   // Laya 预取与 Stage2 并行：先发起，等 Native 结果时再收口。
   const layaPromise = deps.callLaya().catch((): B2LayaVerdict => ({ status: 'error', skill: null, latencyMs: 0 }));
+  const stage2StartedAt = Date.now();
   const nativeSkill = await input.nativeSkillPromise;
+  // 关键口径：total 含等待 Native Stage2 的时间，B2 真实增量是 overhead_ms。
+  const stage2WaitMs = Date.now() - stage2StartedAt;
   const laya = await layaPromise;
   const context: B2PreflightContext = {
     runId: '',
@@ -123,25 +128,35 @@ export const runB2Advisory = async (
     laya: { ...laya },
     gate: { invoked: gate.invoked, ...(gate.invoked === false ? { reason: gate.reason } : {}) },
     high_value: highValue,
-    timing_ms: { laya: laya.latencyMs, total: 0 },
+    timing_ms: { laya: laya.latencyMs, stage2_wait_ms: 0, overhead_ms: 0, total: 0 },
+  };
+  const settle = (finalSkill: string | undefined): B2AdvisoryResult => {
+    const total = Date.now() - startedAt;
+    trace.timing_ms = {
+      ...(trace.timing_ms as object),
+      stage2_wait_ms: stage2WaitMs,
+      overhead_ms: Math.max(0, total - stage2WaitMs),
+      total,
+    };
+    if (input.controlledInjection) {
+      trace.controlled_injection = input.controlledInjection;
+    }
+    return { enabled: true, finalSkill, trace };
   };
 
   if (laya.status !== 'ok') {
     trace.outcome = 'keep_native';
     trace.skip_reason = 'laya_not_ok';
-    trace.timing_ms = { ...(trace.timing_ms as object), total: Date.now() - startedAt };
-    return { enabled: true, finalSkill: undefined, trace };
+    return settle(undefined);
   }
   if (gate.invoked === false) {
     trace.outcome = 'keep_native';
-    trace.timing_ms = { ...(trace.timing_ms as object), total: Date.now() - startedAt };
-    return { enabled: true, finalSkill: undefined, trace };
+    return settle(undefined);
   }
   if (highValue.adopt === false) {
     trace.outcome = 'keep_native';
     trace.skip_reason = highValue.reason;
-    trace.timing_ms = { ...(trace.timing_ms as object), total: Date.now() - startedAt };
-    return { enabled: true, finalSkill: undefined, trace };
+    return settle(undefined);
   }
 
   const messages = buildB2PreflightMessages({
@@ -201,13 +216,9 @@ export const runB2Advisory = async (
     finish_reason: preflight.finishReason ?? null,
     ...(preflight.finishReason === 'length' ? { truncated: true } : {}),
   };
-  trace.timing_ms = { ...(trace.timing_ms as object), preflight: preflight.latencyMs, total: Date.now() - startedAt };
+  trace.timing_ms = { ...(trace.timing_ms as object), preflight: preflight.latencyMs };
   trace.outcome = commit.accepted ? (commit.finalSkill === null ? 'adopt_none' : 'adopt_laya') : 'keep_native';
-  return {
-    enabled: true,
-    finalSkill: commit.accepted ? commit.finalSkill : undefined,
-    trace,
-  };
+  return settle(commit.accepted ? commit.finalSkill : undefined);
 };
 
 // 保持类型引用，供调用方构造 B2PreflightContext 时复用 reason code 语义。

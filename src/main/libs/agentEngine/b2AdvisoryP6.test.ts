@@ -3,6 +3,7 @@ import { describe, expect, test, vi } from 'vitest';
 import { type B2AdvisoryDeps,runB2Advisory } from './b2AdvisoryRunner';
 import { B2HighValueSkipReason, evaluateB2HighValueGate, looksLikeMultiSkillTask } from './b2HighValueGate';
 import { buildB2PreflightMessages } from './b2PreflightPrompt';
+import { describeB2TestInjection, readB2TestInjection } from './b2TestInjection';
 
 const acceptPptx = '{"decision":"ACCEPT_LAYA","selected_skill_id":"pptx","reason_code":"NATIVE_MISSED_VALID_CANDIDATE"}';
 
@@ -66,6 +67,46 @@ describe('looksLikeMultiSkillTask — O08 类多格式任务识别', () => {
     expect(looksLikeMultiSkillTask('把报告转成 pptx')).toBe(false);
     expect(looksLikeMultiSkillTask('整理成文档')).toBe(false);
     expect(looksLikeMultiSkillTask('把表格里的数据做成 PDF')).toBe(false);
+  });
+});
+
+
+describe('b2TestInjection — 受控注入只认测试开关', () => {
+  test('未开启 NEXTWORK_B2_TEST_INJECTION=1 时始终关闭', () => {
+    expect(readB2TestInjection({ NEXTWORK_B2_TEST_STAGE2: 'none' } as NodeJS.ProcessEnv).enabled).toBe(false);
+    expect(describeB2TestInjection(readB2TestInjection({} as NodeJS.ProcessEnv))).toBeNull();
+  });
+
+  test('解析 stage2/laya/preflight 注入并生成 trace 标记', () => {
+    const injection = readB2TestInjection({
+      NEXTWORK_B2_TEST_INJECTION: '1',
+      NEXTWORK_B2_TEST_STAGE2: 'none',
+      NEXTWORK_B2_TEST_LAYA: 'pptx',
+      NEXTWORK_B2_TEST_PREFLIGHT_MODE: 'timeout',
+    } as NodeJS.ProcessEnv);
+    expect(injection).toMatchObject({ enabled: true, stage2Skill: null, layaSkill: 'pptx', preflightMode: 'timeout' });
+    expect(describeB2TestInjection(injection)).toEqual({
+      controlled_injection: true, stage2: null, laya: 'pptx', preflight_mode: 'timeout',
+    });
+  });
+
+  test('开启但没有任何有效注入 → 视为关闭', () => {
+    expect(readB2TestInjection({ NEXTWORK_B2_TEST_INJECTION: '1' } as NodeJS.ProcessEnv).enabled).toBe(false);
+  });
+});
+
+describe('runB2Advisory — 延迟拆分（stage2 wait vs B2 overhead）', () => {
+  test('timing_ms 拆分 stage2_wait_ms 与 overhead_ms，并标记受控注入', async () => {
+    const result = await runB2Advisory(baseDeps(), {
+      ...baseInput(),
+      nativeSkillPromise: new Promise<string | null>((resolve) => setTimeout(() => resolve(null), 40)),
+      controlledInjection: { controlled_injection: true, stage2: null, laya: 'pptx' },
+    });
+    const timing = result.trace?.timing_ms as Record<string, number>;
+    expect(timing.stage2_wait_ms).toBeGreaterThanOrEqual(35);
+    expect(timing.overhead_ms).toBeGreaterThanOrEqual(0);
+    expect(timing.total).toBeGreaterThanOrEqual(timing.stage2_wait_ms);
+    expect(result.trace).toMatchObject({ controlled_injection: { controlled_injection: true } });
   });
 });
 

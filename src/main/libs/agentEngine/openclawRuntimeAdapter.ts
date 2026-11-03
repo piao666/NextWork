@@ -175,6 +175,7 @@ import {
 } from './assistantMessageReconciliation';
 import { runB2Advisory } from './b2AdvisoryRunner';
 import { looksLikeMultiSkillTask } from './b2HighValueGate';
+import { describeB2TestInjection, readB2TestInjection } from './b2TestInjection';
 import {
   buildBrowserTabBinding,
   extractBrowserTabTargetId,
@@ -6637,6 +6638,12 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     skillIndex: readonly TurnSkillIndexEntry[];
   }): Promise<{ status: 'ok' | 'timeout' | 'error'; skill: string | null; latencyMs: number }> {
     const startedAt = Date.now();
+    const injection = readB2TestInjection();
+    if (injection.layaSkill !== undefined) {
+      // 受控注入（仅测试）：跳过真实 M1，直接给出门控输入。
+      console.warn('[B2Advisory] controlled_injection laya=', injection.layaSkill);
+      return { status: 'ok', skill: injection.layaSkill, latencyMs: 1 };
+    }
     try {
       const inputs = buildShadowStateAndQuestions({
         runId: params.runId,
@@ -6682,6 +6689,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     error?: string;
   }> {
     const startedAt = Date.now();
+    const injection = readB2TestInjection();
+    if (injection.preflightMode === 'timeout') {
+      console.warn('[B2Advisory] controlled_injection preflight=timeout');
+      return { raw: null, latencyMs: 25, error: 'controlled_injection_timeout' };
+    }
+    if (injection.preflightMode === 'malformed') {
+      console.warn('[B2Advisory] controlled_injection preflight=malformed');
+      return { raw: '{"decision":"ACCEPT_LAYA",', latencyMs: 25 };
+    }
     const model = (process.env.NEXTWORK_B2_PREFLIGHT_MODEL ?? '').trim();
     const timeoutMs = Number(process.env.NEXTWORK_B2_PREFLIGHT_TIMEOUT_MS ?? '4000');
     const controller = new AbortController();
@@ -8666,6 +8682,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
                 planMode: containsPlanModePrompt(systemPromptText),
                 prewarm: options.isPrewarmTurn === true,
                 scheduled: false,
+                controlledInjection: describeB2TestInjection(readB2TestInjection()),
               }).catch((error: unknown): null => {
                 console.warn('[B2Advisory] advisory failed; keeping Native.', error);
                 return null;
@@ -8683,6 +8700,12 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
                 ? { onAttempt: (attempt: SkillRouteAttempt) => { skillRouteAttempts[attempt.stage] = attempt; } }
                 : {}),
             });
+            const stage2Injection = readB2TestInjection();
+            if (stage2Injection.stage2Skill !== undefined) {
+              // 受控注入（仅测试）：构造 Native=none（或指定 Skill），其余链路真实执行。
+              console.warn('[B2Advisory] controlled_injection stage2=', stage2Injection.stage2Skill);
+              selectedSkillId = stage2Injection.stage2Skill;
+            }
             resolveNativeSkill(selectedSkillId);
             if (advisoryPromise) {
               const advisory = await advisoryPromise;
