@@ -15452,6 +15452,32 @@ if (sessionAgentId !== 'main') {
     onRateLimitRetriesExhausted: ({ jobId }) => {
       openClawRuntimeAdapter.surfaceCronRateLimitRetriesExhausted(jobId);
     },
+    /**
+     * BUG-004（2026-11-03）：超时失败 → 同模型自动重跑（用户拍板「定时任务超时自动
+     * 重试 3 次，还是不行就停止，并记录报错内容」）。**不换模型、不刷目录**：超时与
+     * 模型配置无关（与 handleCronModelUnavailableFailure 的差别就在这），换掉用户
+     * 钉的模型等于替用户改配置；重跑本身就是处置（超时常见成因是当轮卡死/上游抖动）。
+     * 「停止」的语义与限流那条一致：任务不禁用，下一个调度周期照常。
+     */
+    onRunTimeoutFailure: async ({ jobId, attempt }) => {
+      try {
+        await getCronJobService().runJob(jobId);
+        console.log(
+          `[CronJobService] auto-retried job ${jobId} after a timeout failure (attempt ${attempt}).`,
+        );
+        return true;
+      } catch (error) {
+        console.warn(`[CronJobService] timeout auto retry failed for job ${jobId}:`, error);
+        return false;
+      }
+    },
+    /**
+     * 超时重试额度用尽 → 往该任务的会话里补一条结论（adapter 侧找不到会话时静默
+     * 跳过，同限流那条的取舍）。同步、不许抛（15s 轮询尾段调用）。
+     */
+    onTimeoutRetriesExhausted: ({ jobId }) => {
+      openClawRuntimeAdapter.surfaceCronTimeoutRetriesExhausted(jobId);
+    },
     // 列表的本地快照（2026-09-27）：引擎冷启要 20~30s，这段时间定时任务页只能显示
     // 「服务正在启动...」，而用户对这块的预期是"打开就有"。存一份上次读到的列表，
     // 引擎没就绪时先显示它，gateway client 连上后由轮询刷新覆盖。

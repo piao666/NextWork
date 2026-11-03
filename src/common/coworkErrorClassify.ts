@@ -405,6 +405,21 @@ export const CoworkErrorI18nKey = {
    */
   CronRateLimitExhausted: 'coworkErrorCronRateLimitExhausted',
   /**
+   * 定时任务一轮**超时**，CronJobService 的超时自动重试额度（3 次，同模型重跑）
+   * 已经用尽（BUG-004，2026-11-03 用户拍板：「定时任务这块报错，自动重试3次，
+   * 如果还是不行停止，并且记录报错内容」）。
+   *
+   * 与 CronRateLimitExhausted 同构（都是「客户端自己那条重试链路走完了 → 说清状况
+   * + 给出路」）：超时那条的出路是「稍后手动重跑 / 更换模型」—— 不换模型是客户端
+   * 的纪律（任务里钉的是用户自己选的模型），但**用户**可以自己换（超时也可能是
+   * 模型当轮卡死，换个模型就是合理自救）。
+   *
+   * 「停止」只指本轮：任务不禁用、状态保持 error、报错原文在运行历史的技术详情
+   * 里；下一个调度周期照常。落点 openclawRuntimeAdapter.surfaceCronTimeoutRetriesExhausted，
+   * 由 CronJobService 的额度用尽分支经 deps.onTimeoutRetriesExhausted 唤起。
+   */
+  CronTimeoutRetriesExhausted: 'coworkErrorCronTimeoutRetriesExhausted',
+  /**
    * cron 无人值守 run **正常地什么都没说**（模型回了 NO_REPLY），会话里需要留一句说明。
    *
    * ⚠️ 这**不是错误**，是成功的一种形态 —— 与上面 CronRunNoOutput 那条的分界正在这里：

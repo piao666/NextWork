@@ -293,6 +293,9 @@ const AllRunsHistory: React.FC = () => {
             sessionKey={viewingRun.sessionKey}
             runSummary={viewingRun.summary}
             runError={viewingRun.error}
+            // 跨任务列表拿不到所属任务的 timeoutSeconds —— 省略后判据按引擎
+            // 缺省 3600s 处理（AGENT_TURN_SAFETY_TIMEOUT_MS）。BUG-004。
+            runDurationMs={viewingRun.durationMs}
             onClose={() => setViewingRun(null)}
           />
         )}

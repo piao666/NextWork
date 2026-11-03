@@ -4,6 +4,7 @@ import { classifyErrorKey, CoworkErrorI18nKey, isLobsterAIQuotaExhaustedError, l
 import { stripCronRecentRunHistoryBlock } from '../../../common/cronRecentRunHistory';
 import { stripCronUnattendedPreamble } from '../../../common/cronUnattendedPreamble';
 import { isScheduledTaskModelUnavailableError } from '../../../scheduledTask/modelUnavailable';
+import { isScheduledTaskTimeoutFailure } from '../../../scheduledTask/timeoutFailure';
 import type {
   Schedule,
   ScheduleCron,
@@ -119,7 +120,50 @@ export function resolveScheduledTaskOnlyErrorKey(raw: string): string | null {
   return null;
 }
 
-export function formatScheduledTaskLastError(lastError: string): string {
+/**
+ * BUG-004（2026-11-03）：超时判定证据。引擎跑满墙钟上限的失败有两个出口两种
+ * 形态：job 级 error 保留原文（`LLM request timed out.`，classify 本来就是
+ * ModelResponseTimeout，文案正确）；chat 出口（message processed）被引擎洗成
+ * `⚠️ Agent couldn't generate a response. …`（classify=ModelNoVisibleReply），
+ * 于是运行历史/详情页显示「思考已完成，但没有输出内容」—— 真因是超时，文案
+ * 指错方向。时长贴上限（durationMs）是唯一没被洗掉的硬证据，判据与 main 侧
+ * 自动重试共用（scheduledTask/timeoutFailure.ts）。命中时三个界面（详情页 /
+ * 运行历史 / 运行弹窗）把误导文案改写成超时文案；引擎原文照旧留在「技术详情」
+ * 展开里 —— 用户拍板「超时就说是超时，并且记录报错内容」。
+ */
+export interface ScheduledTaskErrorEvidence {
+  /** 单次 run 的 `run.durationMs`，或任务级 `task.state.lastDurationMs`。 */
+  durationMs?: number | null;
+  /** 任务 payload 的 agentTurn timeoutSeconds。跨任务列表（AllRunsHistory）
+   * 拿不到时省略 —— 判据内部按引擎缺省 3600s 处理。 */
+  timeoutSeconds?: number | null;
+}
+
+/** 只有这些 classify 键的形态才需要改写：ModelResponseTimeout 本来就对，
+ *  ownKey 命中的形态（操作者取消/投递渠道等）在进到这层之前就返回了。 */
+const TIMEOUT_DISPLAY_REWRITE_KEYS: ReadonlySet<string> = new Set([
+  CoworkErrorI18nKey.ModelNoVisibleReply,
+  CoworkErrorI18nKey.ModelRequestFailed,
+]);
+
+function shouldRewriteAsTimeout(
+  errorKey: string | null,
+  lastError: string,
+  evidence: ScheduledTaskErrorEvidence | undefined,
+): boolean {
+  if (!evidence) return false;
+  if (errorKey !== null && !TIMEOUT_DISPLAY_REWRITE_KEYS.has(errorKey)) return false;
+  return isScheduledTaskTimeoutFailure({
+    lastError,
+    durationMs: evidence.durationMs,
+    timeoutSeconds: evidence.timeoutSeconds,
+  });
+}
+
+export function formatScheduledTaskLastError(
+  lastError: string,
+  evidence?: ScheduledTaskErrorEvidence,
+): string {
   const ownKey = resolveScheduledTaskOnlyErrorKey(lastError);
   if (ownKey) {
     return i18nService.t(ownKey);
@@ -132,6 +176,12 @@ export function formatScheduledTaskLastError(lastError: string): string {
   // 后继续使用」，并排看是两句不同的话。IM 回执同步（imGatewayManager）。
   if (errorKey === CoworkErrorI18nKey.InsufficientBalance) {
     return i18nService.t('coworkErrorEnterpriseInsufficientBalance');
+  }
+  // BUG-004：时长贴上限 + 文案被洗成 NoVisibleReply/ModelRequestFailed/兜底
+  // 的形态 → 改写成超时文案（「超时就说是超时」）。判据内部对模型不可用/限流/
+  // context overflow 互斥，那些形态不会走到这里被改错。
+  if (shouldRewriteAsTimeout(errorKey, lastError, evidence)) {
+    return i18nService.t(CoworkErrorI18nKey.ModelResponseTimeout);
   }
   if (errorKey) {
     return i18nService.t(errorKey);
@@ -152,9 +202,16 @@ export function formatScheduledTaskLastError(lastError: string): string {
  * (TaskDetail), so run-history rows and the run-session modal never leak
  * internal provider/brand names (e.g. lobsterai-server) to end users.
  * Returns '' for null/empty input (success runs).
+ * `evidence`（BUG-004）：带上 run.durationMs / timeoutSeconds 时，被引擎洗成
+ * 「没有输出内容」的超时失败会改写成超时文案（见 ScheduledTaskErrorEvidence）。
  */
-export function formatScheduledTaskRunError(runError: string | null | undefined): string {
-  return sanitizeUserVisibleBrandText(formatScheduledTaskLastError(runError ?? ''));
+export function formatScheduledTaskRunError(
+  runError: string | null | undefined,
+  evidence?: ScheduledTaskErrorEvidence,
+): string {
+  return sanitizeUserVisibleBrandText(
+    formatScheduledTaskLastError(runError ?? '', evidence),
+  );
 }
 
 /**
@@ -186,6 +243,8 @@ export function localizeScheduledTaskDeliveryError(raw: string): string | null {
  *
  * @param lastError 任务级 `task.state.lastError`，或单次 run 的 `run.error`。
  *   可能为 `null` / `undefined` / 空串（成功 run 就是这种），原样来自 gateway。
+ * @param evidence BUG-004 超时判定证据（与 friendly 文案同源透传，保证判定
+ *   一致）：改写成超时文案时原文必然 ≠ 文案，「技术详情」照旧展开引擎原文。
  * @returns 界面上「技术详情」该展开的原文：
  *   - 原文非空且被改写过（友好文案或 brand 消毒改变了它）→ 返回 trim 后的原文；
  *   - 原文为空（含只有空白）→ `null`；
@@ -194,10 +253,11 @@ export function localizeScheduledTaskDeliveryError(raw: string): string | null {
  */
 export function resolveScheduledTaskErrorDetail(
   lastError: string | null | undefined,
+  evidence?: ScheduledTaskErrorEvidence,
 ): string | null {
   const raw = (lastError ?? '').trim();
   if (!raw) return null;
-  const friendly = formatScheduledTaskRunError(raw);
+  const friendly = formatScheduledTaskRunError(raw, evidence);
   return friendly && friendly !== raw ? raw : null;
 }
 

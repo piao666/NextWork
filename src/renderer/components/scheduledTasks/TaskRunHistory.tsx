@@ -17,7 +17,7 @@ import { RootState } from '../../store';
 import DateInput from './DateInput';
 import RunSessionModal from './RunSessionModal';
 import ScheduledTaskDataState from './ScheduledTaskDataState';
-import { formatDateTime, formatDuration, formatScheduledTaskRunError } from './utils';
+import { formatDateTime, formatDuration, formatScheduledTaskRunError, type ScheduledTaskErrorEvidence } from './utils';
 
 interface TaskRunHistoryProps {
   task: ScheduledTask;
@@ -99,6 +99,16 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
   );
   const [viewingRun, setViewingRun] = useState<ScheduledTaskRun | null>(null);
   const [filter, setFilter] = useState<RunFilter>(EMPTY_FILTER);
+  // BUG-004 超时判定证据（任务级 timeoutSeconds + 单次 run 的 durationMs）：
+  // 跑满墙钟上限的失败在 chat 出口被引擎洗成「思考已完成，但没有输出内容」，
+  // 带上证据后 run 行改写成超时文案，原文仍留在技术详情里。
+  const runErrorEvidence = useMemo<ScheduledTaskErrorEvidence>(
+    () => ({
+      durationMs: null, // 每条 run 自己的 durationMs 在调用处补
+      timeoutSeconds: task.payload.kind === 'agentTurn' ? task.payload.timeoutSeconds : null,
+    }),
+    [task.payload],
+  );
 
   const hasActiveFilter = Boolean(filter.startDate || filter.endDate || filter.status);
   // 还没拉到本地的条数。总数是引擎侧全量、不含筛选条件，所以只在无筛选时才算，
@@ -302,9 +312,15 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
                 {run.status === 'error' && run.error && (
                   <span
                     className="min-w-0 flex-1 truncate text-xs text-red-500"
-                    title={formatScheduledTaskRunError(run.error)}
+                    title={formatScheduledTaskRunError(run.error, {
+                      ...runErrorEvidence,
+                      durationMs: run.durationMs,
+                    })}
                   >
-                    {formatScheduledTaskRunError(run.error)}
+                    {formatScheduledTaskRunError(run.error, {
+                      ...runErrorEvidence,
+                      durationMs: run.durationMs,
+                    })}
                   </span>
                 )}
                 <span className="ml-auto flex shrink-0 items-center gap-2.5">
@@ -354,6 +370,8 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
           sessionKey={viewingRun.sessionKey}
           runSummary={viewingRun.summary}
           runError={viewingRun.error}
+          runDurationMs={viewingRun.durationMs}
+          runTimeoutSeconds={runErrorEvidence.timeoutSeconds ?? null}
           onClose={() => setViewingRun(null)}
         />
       )}

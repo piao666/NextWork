@@ -381,6 +381,10 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // 永远比不中（2026-10-12 踩过）。也**刻意不带任何插值** —— 主进程的 t() 支持
     // 参数、渲染侧的 t(key) 不支持，带参数会在渲染侧露出占位符。
     coworkErrorCronRateLimitExhausted: '访问流量太密集啦，这个任务自动重试 3 次也没成功。可以给这个任务换个模型，或者晚点再跑一次。',
+    // BUG-004（2026-11-03）：超时重试用尽。与上面限流那条同构（说清状况 + 给出路），
+    // ⚠️ 与 renderer 侧一字不差，也刻意不带插值（同上）。开头先说「这次运行超时」：
+    // 超时被引擎洗成「没有生成回复」的误导（见 timeoutFailure.ts）正靠这条纠正。
+    coworkErrorCronTimeoutRetriesExhausted: '这次运行超时了，自动重试 3 次也没成功，本轮已停止。可以稍后手动重跑，或给这个任务换个模型。',
     // cron 无人值守 run 正常静默（模型回 NO_REPLY），会话里补一句说明。**不是错误**：
     // 这一轮本来就没有要交付的东西，所以文案**刻意不提「重新运行」**（那是 CronRunNoOutput
     // 那条的落点 —— 那条是「该有产出却没有」，重跑有意义；这条重跑还是同一个结果）。
@@ -1004,6 +1008,7 @@ browserCredentialApprovalHeader: 'Saved login',
     // existing coworkErrorRateLimit (the ordinary in-conversation rate-limit notice) so the
     // user recognises it as the same problem, not a new one.
     coworkErrorCronRateLimitExhausted: 'Too many requests — this task retried 3 times on its own and still did not get through. Try giving this task a different model, or run it again later.',
+    coworkErrorCronTimeoutRetriesExhausted: 'This run timed out, and 3 automatic retries did not get through either, so this run was stopped. Run the task again later, or give it a different model.',
     // An unattended cron run ended silently on purpose (the model replied NO_REPLY), so the
     // conversation gets one line explaining the blank. Deliberately does NOT suggest running
     // the task again — there was nothing to deliver, so a rerun lands in the same place. See

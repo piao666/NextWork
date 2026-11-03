@@ -17,6 +17,7 @@ import {
   isSavedTaskModelRefTrusted,
   isScheduledTaskModelUnavailable,
   localizeScheduledTaskDeliveryError,
+  resolveScheduledTaskErrorDetail,
   stripCronMetadataPrefix,
   TaskDisplayStatus,
 } from './utils';
@@ -385,6 +386,67 @@ describe('formatScheduledTaskLastError', () => {
     expect(formatScheduledTaskLastError('')).toBe('');
     expect(formatScheduledTaskLastError('   ')).toBe('   ');
     expect(formatScheduledTaskLastError('任务执行时工作区被占用')).toBe('任务执行时工作区被占用');
+  });
+});
+
+// BUG-004（2026-11-03）：跑满墙钟上限的超时失败，chat 出口被引擎洗成
+// `⚠️ Agent couldn't generate a response. …`（归类 ModelNoVisibleReply），界面
+// 会显示「思考已完成，但没有输出内容」—— 指错方向。带上 durationMs/timeoutSeconds
+// 证据（run.durationMs / task.state.lastDurationMs + payload.timeoutSeconds）后
+// 三个界面改写成超时文案，引擎原文照旧留在「技术详情」里（用户拍板：超时就说是
+// 超时，并且记录报错内容）。判据与 main 侧自动重试共用（scheduledTask/timeoutFailure）。
+describe('BUG-004 timeout evidence rewrite', () => {
+  // 现场：job d115b4f6，2026-10-15，durationMs 1005484 vs timeoutSeconds 1000。
+  const washedTimeoutError =
+    '⚠️ Agent couldn\'t generate a response. Note: some tool actions may have '
+    + 'already been executed — please verify before retrying.';
+  const evidence = { durationMs: 1_005_484, timeoutSeconds: 1000 };
+
+  test('rewrites the washed no-reply error as the timeout copy when evidence is present', () => {
+    expect(formatScheduledTaskLastError(washedTimeoutError, evidence)).toBe(
+      i18nService.t('coworkErrorModelResponseTimeout'),
+    );
+    expect(formatScheduledTaskRunError(washedTimeoutError, evidence)).toBe(
+      i18nService.t('coworkErrorModelResponseTimeout'),
+    );
+  });
+
+  test('without evidence the same error keeps its original (misleading) mapping', () => {
+    // 只有拿到时长证据才改写：不传 evidence 的调用方（历史遗留路径）行为不变。
+    expect(formatScheduledTaskLastError(washedTimeoutError)).toBe(
+      i18nService.t('coworkErrorModelNoVisibleReply'),
+    );
+  });
+
+  test('duration well below the limit is not rewritten', () => {
+    // 真空响应（几秒就失败）不归超时 —— 时长是硬证据。
+    expect(
+      formatScheduledTaskLastError(washedTimeoutError, { durationMs: 4_563, timeoutSeconds: 1000 }),
+    ).toBe(i18nService.t('coworkErrorModelNoVisibleReply'));
+  });
+
+  test('missing timeoutSeconds falls back to the engine default 3600s', () => {
+    // AllRunsHistory 跨任务列表拿不到 payload.timeoutSeconds：跑满缺省安全上限
+    // （AGENT_TURN_SAFETY_TIMEOUT_MS = 60min）同样该判超时。
+    expect(
+      formatScheduledTaskLastError(washedTimeoutError, { durationMs: 3_601_000 }),
+    ).toBe(i18nService.t('coworkErrorModelResponseTimeout'));
+  });
+
+  test('operator-cancel and other own-key errors are never rewritten', () => {
+    // ownKey（操作者取消/投递渠道等）在超时改写之前就返回：被取消的 run 哪怕
+    // 时长贴上限（先跑了很久才被停），说的也必须是「已取消」而不是超时。
+    expect(
+      formatScheduledTaskLastError('Cancelled by operator.', {
+        durationMs: 1_005_484,
+        timeoutSeconds: 1000,
+      }),
+    ).toBe(i18nService.t('scheduledTasksRunCancelled'));
+  });
+
+  test('the technical-details disclosure still carries the raw engine text', () => {
+    // 「记录报错内容」：改写成超时文案后，原文 ≠ 文案 → 技术详情照旧展开。
+    expect(resolveScheduledTaskErrorDetail(washedTimeoutError, evidence)).toBe(washedTimeoutError);
   });
 });
 

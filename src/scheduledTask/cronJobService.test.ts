@@ -1552,6 +1552,278 @@ describe('CronJobService model-unavailable auto retry', () => {
   });
 });
 
+describe('CronJobService BUG-004 timeout auto retry', () => {
+  /**
+   * 现场锚定（2026-10-15 诊断包 d:\tmp\bug004-diag，run 9b9c52b3 / job d115b4f6）：
+   * job 配 timeoutSeconds=1000，run 跑到 1005428ms 被墙钟 abort。引擎两种报法都要认：
+   *   ① job 级 error 直报 `LLM request timed out.`（job cc902030 现场）；
+   *   ② 会话级被洗成 `⚠️ Agent couldn't generate a response…`（归类 ModelNoVisibleReply）。
+   * 用户拍板（2026-11-03 原话）：「定时任务这块报错，自动重试3次，如果还是不行停止，
+   * 并且记录报错内容，超时等报错」。
+   */
+  const TIMEOUT_ERROR_RAW = 'LLM request timed out.';
+  const TIMEOUT_ERROR_SCRUBBED =
+    '⚠️ Agent couldn\'t generate a response. Note: some tool actions may have '
+    + 'already been executed — please verify before retrying.';
+
+  function makeTimeoutPollingService(options: {
+    jobs: () => Array<ReturnType<typeof makeGatewayJob>>;
+    onRunTimeoutFailure?: (info: { jobId: string; attempt: number }) => Promise<boolean>;
+    onTimeoutRetriesExhausted?: (info: { jobId: string; attempts: number }) => void;
+  }) {
+    const request = vi.fn(async <T>(method: string) => {
+      if (method === 'cron.list') {
+        return { jobs: options.jobs() } as T;
+      }
+      return {} as T;
+    });
+    const service = new CronJobService({
+      getGatewayClient: () => ({ request }),
+      ensureGatewayReady: async () => {},
+      onRunTimeoutFailure: options.onRunTimeoutFailure,
+      onTimeoutRetriesExhausted: options.onTimeoutRetriesExhausted,
+    });
+    return { service, request };
+  }
+
+  function makeTimeoutJob(lastError: string) {
+    return makeGatewayJob({
+      id: 'job-t1',
+      payload: {
+        kind: PayloadKind.AgentTurn,
+        message: 'Report',
+        model: 'deepseek-v4-pro-0813',
+        timeoutSeconds: 1000,
+      },
+      state: { lastRunAtMs: 1, lastRunStatus: GatewayStatus.Ok },
+    });
+  }
+
+  /** 超时失败态的 job state（时长贴 1000s 上限，BUG-004 现场原值）。 */
+  const timedOutState = (lastError: string, runAtMs: number) => ({
+    lastRunAtMs: runAtMs,
+    lastRunStatus: GatewayStatus.Error,
+    lastError,
+    lastDurationMs: 1_005_428,
+  });
+
+  test('形态①（原文直报）：状态跳变为超时 → 触发同模型重跑钩子', async () => {
+    let job = makeTimeoutJob(TIMEOUT_ERROR_RAW);
+    const hook = vi.fn(async () => true);
+    const { service } = makeTimeoutPollingService({ jobs: () => [job], onRunTimeoutFailure: hook });
+
+    service.startPolling();
+    await vi.waitFor(() => expect(service['firstPollDone']).toBe(true));
+    job = { ...job, state: timedOutState(TIMEOUT_ERROR_RAW, 2) } as typeof job;
+    service.notifyGatewayReady();
+
+    await vi.waitFor(() =>
+      expect(hook).toHaveBeenCalledWith({ jobId: 'job-t1', attempt: 1 }),
+    );
+    service.stopPolling();
+  });
+
+  test('形态②（引擎洗过的文案）：duration 贴上限同样触发', async () => {
+    let job = makeTimeoutJob(TIMEOUT_ERROR_SCRUBBED);
+    const hook = vi.fn(async () => true);
+    const { service } = makeTimeoutPollingService({ jobs: () => [job], onRunTimeoutFailure: hook });
+
+    service.startPolling();
+    await vi.waitFor(() => expect(service['firstPollDone']).toBe(true));
+    job = { ...job, state: timedOutState(TIMEOUT_ERROR_SCRUBBED, 2) } as typeof job;
+    service.notifyGatewayReady();
+
+    await vi.waitFor(() =>
+      expect(hook).toHaveBeenCalledWith({ jobId: 'job-t1', attempt: 1 }),
+    );
+    service.stopPolling();
+  });
+
+  test('连续超时：第 1/2/3 次各触发一次重跑，第 4 次不再重跑', async () => {
+    let job = makeTimeoutJob(TIMEOUT_ERROR_RAW);
+    const hook = vi.fn(async () => true);
+    const exhausted = vi.fn();
+    const { service } = makeTimeoutPollingService({
+      jobs: () => [job],
+      onRunTimeoutFailure: hook,
+      onTimeoutRetriesExhausted: exhausted,
+    });
+
+    service.startPolling();
+    await vi.waitFor(() => expect(service['firstPollDone']).toBe(true));
+    // 四轮连续超时失败（lastRunAtMs 逐轮递增，state hash 每轮都变）。
+    for (let round = 2; round <= 5; round += 1) {
+      job = { ...job, state: timedOutState(TIMEOUT_ERROR_RAW, round) } as typeof job;
+      service.notifyGatewayReady();
+      // 等这轮跳变被 poll 观察到：前 3 轮各多一次重跑调用，第 4 轮起 hook 不再增长
+      //（改等 exhausted —— 它只在第 4 轮被观察到时才响，正好证明第 4 轮的判定走到了
+      // 「额度用尽」分支而不是又一次重跑）。
+      await vi.waitFor(() =>
+        expect(hook).toHaveBeenCalledTimes(Math.min(round - 1, 3)),
+      );
+    }
+    await vi.waitFor(() => expect(exhausted).toHaveBeenCalledTimes(1));
+
+    expect(hook).toHaveBeenCalledTimes(3);
+    expect(exhausted).toHaveBeenCalledWith({ jobId: 'job-t1', attempts: 3 });
+    service.stopPolling();
+  });
+
+  test('用尽后「已通知」哨兵挡住重复通知：后续超时轮既不重跑也不再报', async () => {
+    let job = makeTimeoutJob(TIMEOUT_ERROR_RAW);
+    const hook = vi.fn(async () => true);
+    const exhausted = vi.fn();
+    const { service } = makeTimeoutPollingService({
+      jobs: () => [job],
+      onRunTimeoutFailure: hook,
+      onTimeoutRetriesExhausted: exhausted,
+    });
+
+    service.startPolling();
+    await vi.waitFor(() => expect(service['firstPollDone']).toBe(true));
+    for (let round = 2; round <= 7; round += 1) {
+      job = { ...job, state: timedOutState(TIMEOUT_ERROR_RAW, round) } as typeof job;
+      service.notifyGatewayReady();
+      await new Promise(resolve => setTimeout(resolve, 15));
+    }
+
+    expect(hook).toHaveBeenCalledTimes(3);
+    expect(exhausted).toHaveBeenCalledTimes(1);
+    service.stopPolling();
+  });
+
+  test('跑成一轮即清零：失败→重跑→成功→再超时，从 attempt 1 重新数', async () => {
+    let job = makeTimeoutJob(TIMEOUT_ERROR_RAW);
+    const hook = vi.fn(async () => true);
+    const { service } = makeTimeoutPollingService({ jobs: () => [job], onRunTimeoutFailure: hook });
+
+    service.startPolling();
+    await vi.waitFor(() => expect(service['firstPollDone']).toBe(true));
+    // 第一轮超时 → attempt 1。
+    job = { ...job, state: timedOutState(TIMEOUT_ERROR_RAW, 2) } as typeof job;
+    service.notifyGatewayReady();
+    await vi.waitFor(() =>
+      expect(hook).toHaveBeenCalledWith({ jobId: 'job-t1', attempt: 1 }),
+    );
+    // 重跑成功（状态跳变 success）→ 账清零。
+    job = {
+      ...job,
+      state: { lastRunAtMs: 3, lastRunStatus: GatewayStatus.Ok, lastDurationMs: 45_000 },
+    } as typeof job;
+    service.notifyGatewayReady();
+    await new Promise(resolve => setTimeout(resolve, 15));
+    // 又一轮超时 → 从 1 重新数（不是 attempt 2）。等第二次调用发生（第一次调用同样
+    // 是 attempt 1，toHaveBeenCalledWith 匹配不到「第二次」，只能按次数等）。
+    job = { ...job, state: timedOutState(TIMEOUT_ERROR_RAW, 4) } as typeof job;
+    service.notifyGatewayReady();
+    await vi.waitFor(() => expect(hook).toHaveBeenCalledTimes(2));
+    expect(hook.mock.calls.map(call => call[0]?.attempt)).toEqual([1, 1]);
+    service.stopPolling();
+  });
+
+  test('duration 远低于上限 → 不触发（真空响应归各自的出口）', async () => {
+    let job = makeTimeoutJob(TIMEOUT_ERROR_SCRUBBED);
+    const hook = vi.fn(async () => true);
+    const { service } = makeTimeoutPollingService({ jobs: () => [job], onRunTimeoutFailure: hook });
+
+    service.startPolling();
+    await vi.waitFor(() => expect(service['firstPollDone']).toBe(true));
+    job = {
+      ...job,
+      state: {
+        lastRunAtMs: 2,
+        lastRunStatus: GatewayStatus.Error,
+        lastError: TIMEOUT_ERROR_SCRUBBED,
+        lastDurationMs: 4_563,
+      },
+    } as typeof job;
+    service.notifyGatewayReady();
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    expect(hook).not.toHaveBeenCalled();
+    service.stopPolling();
+  });
+
+  test('时长触顶但错误带明确成因（上下文溢出）→ 不归超时钩子', async () => {
+    let job = makeTimeoutJob('Context overflow: prompt too large for the model.');
+    const hook = vi.fn(async () => true);
+    const { service } = makeTimeoutPollingService({ jobs: () => [job], onRunTimeoutFailure: hook });
+
+    service.startPolling();
+    await vi.waitFor(() => expect(service['firstPollDone']).toBe(true));
+    job = {
+      ...job,
+      state: timedOutState('Context overflow: prompt too large for the model.', 2),
+    } as typeof job;
+    service.notifyGatewayReady();
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    expect(hook).not.toHaveBeenCalled();
+    service.stopPolling();
+  });
+
+  test('没有 onRunTimeoutFailure 钩子（老装配/测试替身）→ 判定静默跳过不炸', async () => {
+    let job = makeTimeoutJob(TIMEOUT_ERROR_RAW);
+    const { service } = makeTimeoutPollingService({ jobs: () => [job] });
+
+    service.startPolling();
+    await vi.waitFor(() => expect(service['firstPollDone']).toBe(true));
+    job = { ...job, state: timedOutState(TIMEOUT_ERROR_RAW, 2) } as typeof job;
+    service.notifyGatewayReady();
+    await new Promise(resolve => setTimeout(resolve, 15));
+
+    // 能走到这里没抛 = 行为正确（hook 缺席时判定整段跳过）。
+    expect(true).toBe(true);
+    service.stopPolling();
+  });
+
+  test('禁用的任务不重跑', async () => {
+    let job = makeGatewayJob({
+      id: 'job-t1',
+      enabled: false,
+      payload: {
+        kind: PayloadKind.AgentTurn,
+        message: 'Report',
+        model: 'deepseek-v4-pro-0813',
+        timeoutSeconds: 1000,
+      },
+      state: { lastRunAtMs: 1, lastRunStatus: GatewayStatus.Ok },
+    });
+    const hook = vi.fn(async () => true);
+    const { service } = makeTimeoutPollingService({ jobs: () => [job], onRunTimeoutFailure: hook });
+
+    service.startPolling();
+    await vi.waitFor(() => expect(service['firstPollDone']).toBe(true));
+    job = { ...job, state: timedOutState(TIMEOUT_ERROR_RAW, 2) } as typeof job;
+    service.notifyGatewayReady();
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    expect(hook).not.toHaveBeenCalled();
+    service.stopPolling();
+  });
+
+  test('首轮 poll 看到的历史超时失败不重跑（启动前已失败）', async () => {
+    const job = makeGatewayJob({
+      id: 'job-t1',
+      payload: {
+        kind: PayloadKind.AgentTurn,
+        message: 'Report',
+        model: 'deepseek-v4-pro-0813',
+        timeoutSeconds: 1000,
+      },
+      state: timedOutState(TIMEOUT_ERROR_RAW, 2),
+    });
+    const hook = vi.fn(async () => true);
+    const { service } = makeTimeoutPollingService({ jobs: () => [job], onRunTimeoutFailure: hook });
+
+    service.startPolling();
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    expect(hook).not.toHaveBeenCalled();
+    service.stopPolling();
+  });
+});
+
 describe('CronJobService run-preflight model check', () => {
   // 只在下一轮开始前 1 分钟内检查（PREFLIGHT_WINDOW_MS = 60_000），所以
   // nextRunAtMs 要贴着现在。

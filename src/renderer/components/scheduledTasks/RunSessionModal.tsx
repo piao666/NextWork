@@ -27,6 +27,12 @@ interface RunSessionModalProps {
   sessionKey?: string | null;
   runSummary?: string | null;
   runError?: string | null;
+  /** BUG-004 超时判定证据：本条 run 的时长。引擎洗掉原文的超时失败靠它翻回
+   *  超时文案（ScheduledTaskErrorEvidence）。跨任务列表调用方拿不到 timeoutSeconds，
+   *  省略时判据按引擎缺省 3600s 处理。 */
+  runDurationMs?: number | null;
+  /** 任务 payload 的 agentTurn timeoutSeconds；跨任务列表调用方可省略。 */
+  runTimeoutSeconds?: number | null;
   onClose: () => void;
 }
 
@@ -68,6 +74,8 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
   sessionKey,
   runSummary,
   runError,
+  runDurationMs,
+  runTimeoutSeconds,
   onClose,
 }) => {
   const isPostpaid = useSelector(selectIsPostpaidEnterpriseAccount);
@@ -81,8 +89,14 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
   // target (delivery failures of no-target jobs are downgraded to success in
   // the main process) or real run failures — both are worth showing.
   const runFallbackContent = useMemo(
-    () => runSummary?.trim() || formatScheduledTaskRunError(runError) || '',
-    [runError, runSummary],
+    () =>
+      runSummary?.trim()
+        || formatScheduledTaskRunError(runError, {
+          durationMs: runDurationMs,
+          timeoutSeconds: runTimeoutSeconds,
+        })
+        || '',
+    [runError, runDurationMs, runTimeoutSeconds, runSummary],
   );
 
   const loadSession = useCallback(async (isRetry = false): Promise<boolean> => {

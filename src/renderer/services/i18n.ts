@@ -2579,6 +2579,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // ⚠️ 与 main 侧一字不差：渲染侧判「这条错误说没说清原因」是整句比对，分叉就永远
     // 比不中。详见 CoworkErrorI18nKey.CronRateLimitExhausted。
     coworkErrorCronRateLimitExhausted: '访问流量太密集啦，这个任务自动重试 3 次也没成功。可以给这个任务换个模型，或者晚点再跑一次。',
+    // BUG-004（2026-11-03）：超时重试用尽。⚠️ 与 main 侧一字不差（理由同上）。
+    coworkErrorCronTimeoutRetriesExhausted: '这次运行超时了，自动重试 3 次也没成功，本轮已停止。可以稍后手动重跑，或给这个任务换个模型。',
     // 普通对话里那一轮「只承诺、不执行」（模型把规划当成交付，末跳零 tool call），
     // 客户端自动续写预算已烧完。与上面那条同构：是**告知**不是待办，**刻意不提「重试」**
     //（那 3 次客户端已经撞完了）。落点与判据见 CoworkErrorI18nKey.TurnRetriesExhausted。
@@ -7083,6 +7085,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // Cron run hit an upstream rate limit and burned through the automatic retry budget.
     // Keep identical to the main-process copy. See CoworkErrorI18nKey.CronRateLimitExhausted.
     coworkErrorCronRateLimitExhausted: 'Too many requests — this task retried 3 times on its own and still did not get through. Try giving this task a different model, or run it again later.',
+    // BUG-004: timeout retry budget exhausted. Keep identical to the main-process copy.
+    coworkErrorCronTimeoutRetriesExhausted: 'This run timed out, and 3 automatic retries did not get through either, so this run was stopped. Run the task again later, or give it a different model.',
     // Same shape as the entry above: an advisory, not a to-do — and deliberately without the
     // word "retry", since the client already spent its automatic attempts. See
     // CoworkErrorI18nKey.TurnRetriesExhausted. "without actually doing the work" was dropped

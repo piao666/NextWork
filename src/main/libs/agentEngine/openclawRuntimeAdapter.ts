@@ -76,6 +76,7 @@ import {
   PLAN_MODE_EXECUTION_OVERRIDE_MARKER,
 } from '../../../shared/cowork/planMode';
 import { isScheduledTaskSession } from '../../../shared/cowork/scheduledTaskSessionTitle';
+import { isScheduledTaskTimeoutFailure } from '../../../scheduledTask/timeoutFailure';
 import {
   buildSelectedTextPromptSection,
   type CoworkSelectedTextSnippet,
@@ -12790,7 +12791,43 @@ this.logAssistantModelLabel(
     // 与所有其它错误出口同构：归类出友好文案 + 技术详情，错误条据此渲染。
     // 引擎的 cron 终态只给一个 error 字符串（没有 provider/model 前缀），直接
     // 交给归类器即可 —— 新增的「模型运行时世代被取代」规则在 main 侧同样生效。
-    const resolvedError = resolveOpenClawRuntimeError(rawError);
+    let resolvedError = resolveOpenClawRuntimeError(rawError);
+
+    // BUG-004（2026-11-03）：超时被引擎在 chat / cron 出口**洗掉原文** —— run 到点
+    // 被墙钟 abort（transport 报 `LLM request timed out`），客户端拿到的却是
+    // `⚠️ Agent couldn't generate a response`，归类成 NoVisibleReply 后界面说
+    // 「思考已完成，但没有输出内容」，与事实相反（模型一轮一个字都没吐）。
+    // 判据用 finished 事件自带的 durationMs（贴着超时上限）+ job payload 的
+    // timeoutSeconds（见 timeoutFailure.ts 文件头的两种现场形态）。
+    // 命中且归类恰是那两个误导键时，改用超时文案；原始错误原文照旧留在
+    // errorDetail（技术详情）里 —— 判超时靠的是证据不是猜测，文案只把「成因」
+    // 说对，证据链不动。
+    const timeoutSeconds = (() => {
+      const jobPayload = (payload.job as Record<string, unknown> | undefined)?.payload;
+      const agentTurn = jobPayload as { kind?: string; timeoutSeconds?: unknown } | undefined;
+      return agentTurn?.kind === 'agentTurn' && typeof agentTurn.timeoutSeconds === 'number'
+        ? agentTurn.timeoutSeconds
+        : null;
+    })();
+    const timedOut = isScheduledTaskTimeoutFailure({
+      lastError: rawError,
+      durationMs: typeof payload.durationMs === 'number' ? payload.durationMs : null,
+      timeoutSeconds,
+    });
+    if (timedOut) {
+      const key = classifyErrorKey(rawError);
+      if (key === CoworkErrorI18nKey.ModelNoVisibleReply
+        || key === CoworkErrorI18nKey.ModelRequestFailed
+        || key === null) {
+        // errorKey 一起带上（渲染侧形态判定认 key 不认文案，见
+        // buildRuntimeErrorMetadata 的说明）—— 反推虽也能命中，但那是猜的。
+        resolvedError = {
+          ...resolvedError,
+          message: t(CoworkErrorI18nKey.ModelResponseTimeout),
+          errorKey: CoworkErrorI18nKey.ModelResponseTimeout,
+        };
+      }
+    }
 
     // 尾部已经挂着同一条错误就不再补 —— 与其它错误出口共存时的去重。
     // 比的是**落库后的 content**（归类文案），不是引擎原文：拿 rawError 去比永远
@@ -12992,6 +13029,55 @@ this.logAssistantModelLabel(
     if (!sessionId) return;
 
     this.writeRateLimitExhaustedNotice(sessionId, normalizedJobId);
+  }
+
+  /**
+   * BUG-004（2026-11-03）：超时自动重试额度用尽 → 往该任务的会话里补一条说清状况的
+   * 中性提示。与 surfaceCronRateLimitRetriesExhausted **完全同构**（形态、理由、取舍
+   * 全抄那条，见其注释）：CronJobService 的超时账本（timeoutRetryAttempts）是唯一
+   * 知道「额度真的用完了」的地方，它经 deps.onTimeoutRetriesExhausted 唤起本方法；
+   * 会话按 jobId 找，播报 IM 的任务 / 本地会话已回收的任务静默跳过。
+   *
+   * 这条是**补一个结论**，不是报错：重试期间每一轮的失败早由各自的出口落过
+   * （超时文案见 surfaceCronRunFailureMessage 的 BUG-004 分支），任务状态、运行
+   * 历史、失败计数都在那条路上 —— 这里只说「客户端这边能做的都做完了」。
+   * 会话 status 与 IM 都刻意不动，理由与限流那条一字不差。
+   */
+  surfaceCronTimeoutRetriesExhausted(jobId: string): void {
+    const normalizedJobId = jobId.trim();
+    if (!normalizedJobId) return;
+
+    const sessionId = this.channelSessionSync.findCronSessionIdByJobId(normalizedJobId);
+    if (!sessionId) return;
+
+    this.writeTimeoutExhaustedNotice(sessionId, normalizedJobId);
+  }
+
+  /** 超时重试用尽那条的落库（形态抄 writeRateLimitExhaustedNotice，理由同源）。 */
+  private writeTimeoutExhaustedNotice(
+    sessionId: string,
+    cronJobId: string,
+  ): void {
+    const content = t(CoworkErrorI18nKey.CronTimeoutRetriesExhausted);
+    if (this.findAlreadySurfacedError(sessionId, content)) return;
+
+    const errorMsg = this.store.addMessage(sessionId, {
+      type: 'system',
+      content,
+      metadata: {
+        error: content,
+        errorKey: CoworkErrorI18nKey.CronTimeoutRetriesExhausted,
+        cronJobId,
+      },
+    });
+    console.log(
+      '[CronRunStatus] timeout retry budget exhausted, surfacing the final notice.',
+      `Session ${sessionId}.`,
+      `Job ${cronJobId}.`,
+    );
+    this.emit('message', sessionId, errorMsg);
+    this.emit('error', sessionId, content);
+    this.notifySessionsChanged(sessionId);
   }
 
   /**
