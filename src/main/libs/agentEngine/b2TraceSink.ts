@@ -15,6 +15,7 @@ import { dirname, join } from 'node:path';
 import { getNativeTraceDir } from './layaNativeTrace';
 
 const FILE_NAME = 'b2-advisory-trace.jsonl';
+const DUAL_PATH_FILE_NAME = 'dual-path-trace.jsonl';
 
 export const resolveB2TraceFile = (env: NodeJS.ProcessEnv = process.env): string | null => {
   const explicit = (env.NEXTWORK_B2_TRACE_FILE ?? '').trim();
@@ -28,6 +29,28 @@ export const appendB2AdvisoryTraceLine = (
   env: NodeJS.ProcessEnv = process.env,
 ): boolean => {
   const file = resolveB2TraceFile(env);
+  if (!file) return false;
+  try {
+    mkdirSync(dirname(file), { recursive: true });
+    appendFileSync(file, `${JSON.stringify(trace)}\n`, 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+export const resolveDualPathTraceFile = (env: NodeJS.ProcessEnv = process.env): string | null => {
+  const explicit = (env.NEXTWORK_DUAL_PATH_TRACE_FILE ?? '').trim();
+  if (explicit) return explicit;
+  const dir = getNativeTraceDir();
+  return dir ? join(dir, DUAL_PATH_FILE_NAME) : null;
+};
+
+export const appendDualPathTraceLine = (
+  trace: Record<string, unknown>,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean => {
+  const file = resolveDualPathTraceFile(env);
   if (!file) return false;
   try {
     mkdirSync(dirname(file), { recursive: true });

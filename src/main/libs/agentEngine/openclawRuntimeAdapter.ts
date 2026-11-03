@@ -176,7 +176,7 @@ import {
 import { runB2Advisory } from './b2AdvisoryRunner';
 import { looksLikeMultiSkillTask } from './b2HighValueGate';
 import { describeB2TestInjection, readB2TestInjection } from './b2TestInjection';
-import { appendB2AdvisoryTraceLine } from './b2TraceSink';
+import { appendB2AdvisoryTraceLine, appendDualPathTraceLine } from './b2TraceSink';
 import {
   buildBrowserTabBinding,
   extractBrowserTabTargetId,
@@ -254,6 +254,17 @@ import {
   isShortAnaphoraShaped,
   matchClassificationRules,
 } from './directCoworkClassifyRules';
+import {
+  buildBlindedArbitrationPrompt,
+  buildDualPathTrace,
+  decideProposalOrder,
+  type DualPathConfig,
+  type DualPathTrace,
+  parseArbitrationChoice,
+  readDualPathConfig,
+  resolveArbitration,
+  toSkillFilter,
+} from './dualPathAdvisory';
 import { recordGatewayConnectionEvent } from './gatewayConnectionDiagnostics';
 import {
   describeModelDimensionScore,
@@ -6623,6 +6634,162 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     );
   }
 
+  /**
+   * 双路专项实验（P6 后）：一次 Stage1；Stage2 与 Laya 独立并行；记录原始选择与延迟，
+   * 分歧时用盲化 A/B 交主 Agent 仲裁（只记录）。execute_laya / execute_native 用于
+   * 隔离会话里按某一路 filter 真实执行；skipStage2 才是真正的「Stage1 → Laya → chat.send」
+   * 快速路径，非法/超时才回退 Stage2 并单独计数。
+   */
+  private async runDualPathTurn(params: {
+    config: DualPathConfig;
+    prompt: string;
+    candidates: readonly TurnSkillIndexEntry[];
+    skillIndex: readonly TurnSkillIndexEntry[];
+    proxyPort: number | string;
+    runNativeStage2: () => Promise<string | null>;
+  }): Promise<{ selectedSkill: string | null; trace: DualPathTrace }> {
+    const startedAt = Date.now();
+    const candidateIds = params.candidates.map((candidate) => candidate.id);
+    const layaPromise = this.collectLayaAdvisoryVerdict({
+      runId: '',
+      sessionKey: '',
+      agentId: '',
+      taskText: params.prompt,
+      candidates: params.candidates,
+      skillIndex: params.skillIndex,
+    });
+    let stage2LatencyMs: number | null = null;
+    const runStage2 = async (): Promise<string | null> => {
+      const started = Date.now();
+      const value = await params.runNativeStage2();
+      stage2LatencyMs = Date.now() - started;
+      return value;
+    };
+    const isLegalLaya = (laya: { status: string; skill: string | null }): boolean =>
+      laya.status === 'ok' && (laya.skill === null || candidateIds.includes(laya.skill));
+
+    let laya: { status: string; skill: string | null; latencyMs: number } = { status: 'error', skill: null, latencyMs: 0 };
+    let nativeSkill: string | null = null;
+    let fellBackToStage2 = false;
+    if (params.config.skipStage2 && params.config.mode === 'execute_laya') {
+      laya = await layaPromise;
+      if (isLegalLaya(laya)) {
+        nativeSkill = null;
+      } else {
+        fellBackToStage2 = true;
+        nativeSkill = await runStage2();
+      }
+    } else {
+      nativeSkill = await runStage2();
+      laya = await layaPromise;
+    }
+    const layaSkill = isLegalLaya(laya) ? laya.skill : null;
+    const agree = nativeSkill === layaSkill;
+    const selectedSkill = params.config.mode === 'execute_laya' ? layaSkill : nativeSkill;
+
+    let arbitration = {
+      invoked: false,
+      order: null as 'A_native' | 'A_laya' | null,
+      choice: null as string | null,
+      selected: null as 'native' | 'laya' | 'abstain' | null,
+      selected_skill: null as string | null,
+      rejected_reason: null as string | null,
+      latency_ms: null as number | null,
+    };
+    if (!agree && params.config.arbitration) {
+      const order = decideProposalOrder(params.config.seed);
+      const proposalA = order === 'A_native' ? nativeSkill : layaSkill;
+      const proposalB = order === 'A_native' ? layaSkill : nativeSkill;
+      const messages = buildBlindedArbitrationPrompt({
+        task: params.prompt,
+        candidates: params.candidates.map((candidate) => ({ id: candidate.id, description: candidate.description })),
+        proposalA,
+        proposalB,
+      });
+      const started = Date.now();
+      const raw = await this.requestDualPathArbitration(params.proxyPort, params.config, messages);
+      const parsed = parseArbitrationChoice(raw);
+      arbitration = {
+        invoked: true,
+        order,
+        choice: parsed.ok ? parsed.choice : null,
+        selected: null,
+        selected_skill: null,
+        rejected_reason: null,
+        latency_ms: Date.now() - started,
+      };
+      if (parsed.ok === false) {
+        arbitration.rejected_reason = parsed.reason;
+      } else {
+        const outcome = resolveArbitration({ choice: parsed.choice, order, nativeSkill, layaSkill, candidates: candidateIds });
+        arbitration.selected = outcome.selected;
+        arbitration.selected_skill = outcome.selectedSkill;
+        arbitration.rejected_reason = outcome.rejectedReason ?? null;
+      }
+    }
+
+    const trace = buildDualPathTrace({
+      run_id: '',
+      mode: params.config.mode,
+      skip_stage2: params.config.skipStage2,
+      seed: params.config.seed,
+      stage1_candidates: candidateIds,
+      native: {
+        status: fellBackToStage2 ? 'fallback_stage2' : 'ok',
+        choice: nativeSkill,
+        latency_ms: stage2LatencyMs,
+      },
+      laya: { status: laya.status, choice: layaSkill, latency_ms: laya.latencyMs },
+      agree,
+      arbitration,
+      final_filter: toSkillFilter(selectedSkill),
+      timing_ms: {
+        routing_total: Date.now() - startedAt,
+        stage2: stage2LatencyMs,
+        laya: laya.latencyMs,
+        arbitration: arbitration.latency_ms,
+        stage1_to_stage2_end: stage2LatencyMs,
+        stage1_to_laya_end: laya.latencyMs,
+      },
+    });
+    return { selectedSkill, trace };
+  }
+
+  /** 双路实验：盲化 A/B 仲裁调用（tool-free，短输出）。 */
+  private async requestDualPathArbitration(
+    proxyPort: number | string,
+    config: DualPathConfig,
+    messages: { system: string; user: string },
+  ): Promise<string | null> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), config.timeoutMs);
+    try {
+      const response = await fetch(`http://127.0.0.1:${String(proxyPort)}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          model: config.model,
+          temperature: 0,
+          enable_thinking: false,
+          max_tokens: 64,
+          stream: false,
+          messages: [
+            { role: 'system', content: messages.system },
+            { role: 'user', content: messages.user },
+          ],
+        }),
+      });
+      if (!response.ok) return null;
+      const payload = await response.json() as { choices?: Array<{ message?: { content?: string } }> };
+      return payload.choices?.[0]?.message?.content ?? null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   /** P6：Advisory 是否启用（显式 opt-in；未配置主模型时自动关闭，避免用错模型）。 */
   private isB2AdvisoryEnabled(): boolean {
     return (process.env.NEXTWORK_B2_ADVISORY ?? '').trim() === '1'
@@ -8620,6 +8787,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // the model sync and the gateway warm-up instead of adding to them.
     // P6：advisory trace 先暂存，等 runId 生成后再写文件/控制台（避免 runId 未定义）。
     let pendingB2AdvisoryTrace: Record<string, unknown> | null = null;
+    let pendingDualPathTrace: DualPathTrace | null = null;
     const skillRoutePromise: Promise<{
       candidateSkillIds: string[];
       selectedSkillId: string | null;
@@ -8658,7 +8826,28 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
                 : {}),
             });
           }
-          if (candidates.length > 0 && proxyPort) {
+          const dualPathConfig = readDualPathConfig();
+          if (dualPathConfig.enabled && dualPathConfig.model && candidates.length > 0 && proxyPort) {
+            // 双路专项实验：Stage1 一次；Stage2 与 Laya 独立并行；只写 trace（observe），
+            // 或在隔离会话里按 execute_laya / execute_native 真实执行。
+            const dual = await this.runDualPathTurn({
+              config: dualPathConfig,
+              prompt: effectivePrompt,
+              candidates,
+              skillIndex: routableSkillIndex,
+              proxyPort,
+              runNativeStage2: () => (this.options.routeTurnSkill ?? routeTurnSkill)({
+                prompt: effectivePrompt,
+                candidates,
+                port: proxyPort,
+                model: resolveClassifyModel(),
+                extraBody: resolveClassifyExtraBody(),
+                timeoutMs: SKILL_ROUTE_STAGE_TIMEOUT_MS,
+              }),
+            });
+            selectedSkillId = dual.selectedSkill;
+            pendingDualPathTrace = dual.trace;
+          } else if (candidates.length > 0 && proxyPort) {
             // P6：Advisory（默认关闭）。Laya 预取与 Stage2 并行；Stage2 完成后收口，
             // 只有「Native 空终选 + Laya 合法候选」才允许自动采纳（见 b2HighValueGate）。
             let resolveNativeSkill: (value: string | null) => void = () => {};
@@ -8960,6 +9149,12 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     this.startChannelPolling();
 
     const runId = randomUUID();
+    if (pendingDualPathTrace) {
+      const dualTrace = { ...pendingDualPathTrace, run_id: runId };
+      appendDualPathTraceLine(dualTrace as unknown as Record<string, unknown>);
+      console.log('[DualPath] trace', JSON.stringify(dualTrace));
+      pendingDualPathTrace = null;
+    }
     if (pendingB2AdvisoryTrace) {
       // 权威记录写文件（stdout 长行会与其它控制台写入字符级交错，P6 A/B/C 已实证截断）；
       // console 行仅作人读摘要。
