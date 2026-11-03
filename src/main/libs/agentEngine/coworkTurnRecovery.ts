@@ -273,6 +273,26 @@ export type TurnRetryEligibilityInput = {
    * 只能由客户端自己判定。判据见 looksLikeUnbackedFileWriteClaim。
    */
   unbackedFileWriteClaim?: boolean;
+  /**
+   * 输出长度上限截断（2026-11-03 客户机 95223 现场新增，用户口径原话
+   * 「哪怕是继续也是咱自己重试」—— 不让用户看到「点继续」的报错再手动救）：
+   * stopReason=length 且本轮**有实质部分输出**（模型写到一半被 max_tokens 掐断）。
+   *
+   * 引擎侧对 length 只贴一句提示就 complete（terminal-resolution），没有续跑；
+   * 主进程 handleChatFinal 的 stoppedByIncomplete 分支原先也直接落终态。这里接进
+   * 统一自愈预算：重发 buildTurnRecoveryPrompt 的「已完成的部分不要重复，从中断处
+   * 继续」—— 模型看到自己断在哪，接着写或改分块策略（线上会话 e4e6a3d1 用户手动
+   * 发「重新生成」后模型正是改分块写盘交付的；Anthropic 官方对 stop_reason=length
+   * 的 recipe 也是「部分输出回填 + continue」，同一模式）。
+   *
+   * 两个刻意限定：
+   *   - 只有 chat.final 的 stoppedByIncomplete 出口传这一位，且该出口已排除
+   *     「窗口写满、输出额度被夹到 1」的 noSpace 形态（重发同一份顶穿窗口的上下文
+   *     必然再撞一次，2026-10-14 诊断包 7edb406b 现场「继续」点一次弹回一次）；
+   *   - 引擎发起的轮次（cron/IM，无 resendPayload）不经过这里 —— 那半边由
+   *     CronJobService 的失败钩子兜底。
+   */
+  outputLengthTruncated?: boolean;
 };
 
 /**
@@ -351,6 +371,12 @@ export function classifyTurnRetryFailure(
   //（现场用户追问后模型正是这么自愈的：「I didn't actually write the file to disk …
   // let me write it now」）。
   if (input.unbackedFileWriteClaim) return 'retryable';
+  // 输出长度上限截断（2026-11-03）：与承诺句同族 —— 引擎报 isError=false 时
+  // stopReason 拿到的是 length（不是 error），不传这一位会被判「形态未知」而直接
+  // 终态。它与 1022/1029 两条一样「明确属于这一轮没拿到结果」，按 2026-10-14
+  // 的口径（默认重试，只在明确知道重试无意义时才排除）进重试集合。noSpace 形态
+  // （窗口写满）在调用点就被排除，不会走到这里。
+  if (input.outputLengthTruncated) return 'retryable';
   return null;
 }
 

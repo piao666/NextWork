@@ -16327,6 +16327,34 @@ this.logAssistantModelLabel(
       //
       // 判据与「取不到那条消息就不猜」的理由都在 isOutputLimitNoSpaceTurn 上。
       const outputLimitNoSpace = isOutputLimitNoSpaceTurn(truncatedMessage);
+
+      // 2026-11-03（客户机 95223，用户口径原话「哪怕是继续也是咱自己重试懂么」——
+      // 不让用户看到「点继续」的报错再自己救）：有实质部分输出的 length 截断先接进
+      // 统一自愈预算，重发「已完成的部分不要重复，从中断处继续」（部分输出已由上方
+      // syncFinalAssistantWithHistory 落到本地、引擎 transcript 也持有，模型看得到
+      // 自己断在哪）。线上会话 e4e6a3d1 用户手动发「重新生成」后模型正是改分块写盘
+      // 交付 1.06MB 报告的 —— 续写这一跳是有效的，只是原先要用户手动触发。
+      //
+      // 2026-10-19「不做纯『继续』补发」那条拍板针对的是 renderer 端裸补一句
+      // 「继续」的形态；这里走的是主进程统一自愈入口（与 1022 承诺句重驱同一条链
+      // 路、同一套预算），IM 之外的会话形态一致。预算用尽才落下面的诚实终态 ——
+      // 那时用户看到的「点继续」提示是 3 次自动尝试之后的最后手段。
+      //
+      // noSpace 形态刻意排除（上面 outputLimitNoSpace 的现场注释）：窗口写满、输出
+      // 额度被夹到 1 时重发同一份顶穿窗口的上下文必然再撞一次，那种该走诚实终态，
+      // 由 midTurnPrecheck 的压缩链路在源头解决。引擎发起的轮次（cron/IM，无
+      // resendPayload）在 maybeAutoRetryTurn 里自会留痕返回 false，由各自钩子兜底。
+      if (
+        !outputLimitNoSpace
+        && !turn.stopRequested
+        && this.maybeAutoRetryTurn(sessionId, turn, {
+          stopReason: stopReason ?? GatewayStopReason.Length,
+          outputLengthTruncated: true,
+        })
+      ) {
+        return;
+      }
+
       // 文案与 key 同源取出，key 一并落库 —— 渲染侧的形态判定认的是 key（见
       // resolveOpenClawOutputLimitErrorKey 与 buildRuntimeErrorMetadata 的说明）。
       const outputLimitErrorKey = resolveOpenClawOutputLimitErrorKey(
@@ -17569,6 +17597,12 @@ this.logAssistantModelLabel(
        * hasTurnDiskWriteCapableToolCall 配成与）。
        */
       unbackedFileWriteClaim?: boolean;
+      /**
+       * 输出长度上限截断（2026-11-03 客户机 95223 现场，用户口径「哪怕是继续也是
+       * 咱自己重试」）：stopReason=length 且本轮有实质部分输出。判据、限定与
+       * noSpace 排除的理由见 coworkTurnRecovery 的 TurnRetryEligibilityInput 同名字段。
+       */
+      outputLengthTruncated?: boolean;
       /** chat 载荷里的结构化失败字段（failoverReason / 403 / failureKind / stopReason）
        *  —— 归类优先看它。用本文件的 OpenClawSafeRuntimeErrorMetadata：它比
        *  coworkAutoFailover 的结构子集多带 stopReason，调用点直接传归一化结果即可。 */
@@ -17775,6 +17809,7 @@ this.logAssistantModelLabel(
         httpCode: input.errorMetadata?.httpCode,
         stalledWithoutToolCall: input.stalledWithoutToolCall === true,
         unbackedFileWriteClaim: input.unbackedFileWriteClaim === true,
+        outputLengthTruncated: input.outputLengthTruncated === true,
       });
     const plan = resolveTurnRetryPlan({
       errorMessage: input.errorMessage,

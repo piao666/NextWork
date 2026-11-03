@@ -254,6 +254,18 @@ describe('classifyTurnRetryFailure 失败归类', () => {
     expect(classifyTurnRetryFailure({ stopReason: 'aborted' })).toBeNull();
     expect(classifyTurnRetryFailure({})).toBeNull();
   });
+
+  // 输出长度上限截断（2026-11-03 客户机 95223，用户口径「哪怕是继续也是咱自己重试」）：
+  // 光有 stopReason=length 时上面那条仍是 null（既有行为不变，chat.error 出口不传形态位）；
+  // 只有 chat.final 的 stoppedByIncomplete 出口显式传 outputLengthTruncated 才进重试集合。
+  test('输出长度上限截断：带形态位 → retryable，光有 stopReason=length 仍为 null', () => {
+    expect(classifyTurnRetryFailure({
+      stopReason: 'length',
+      outputLengthTruncated: true,
+    })).toBe('retryable');
+    // 没传形态位的旧调用点（chat.error 出口）行为保持不变。
+    expect(classifyTurnRetryFailure({ stopReason: 'length' })).toBeNull();
+  });
 });
 
 describe('resolveTurnRetryPlan 先重试、后换模型', () => {

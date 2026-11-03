@@ -10709,6 +10709,141 @@ test('a zero-tool short answer ending in a service promise still completes witho
   }
 });
 
+// 2026-11-03 用户口径「哪怕是继续也是咱自己重试懂么」：stopReason=length 且本轮有
+// 实质部分输出（现场 e4e6a3d1，8018 字符分析中途被截）→ 接统一自愈预算，客户端自己
+// 重发「从中断处继续」，不让用户看到「点继续」的报错再手动救。正文刻意用**陈述句
+// 收尾**（「已锁定」是完成态，不命中承诺句将来时引导词）——这样本用例钉住的唯一
+// 出口就是 stoppedByIncomplete 里新加的 outputLengthTruncated 分支：若那条被删，
+// 承诺句防线救不了这个文本，runTurn 断言会红。
+test('an output-length truncation with substantive partial output re-drives the turn from where it stopped', async () => {
+  vi.useFakeTimers();
+  try {
+    const partialReport = (
+      '宏观分析：2016—2025 年 GDP 从 74.4 万亿元增至 140.5 万亿元，年均复合增长率约 6.5%。\n'
+      + '就业端：城镇新增就业连续十年保持在 1200 万人以上，调查失业率均值 5.1%。\n'
+      + '结构端：服务业占比从 51.6% 提升至 56.8%，高技术制造业投资年均增长 9.2%。\n\n'
+    ).repeat(10).trimEnd()
+      + '\n\n数据核验完毕：以上指标与国家统计局年度公报口径一致，图表数据源已锁定。';
+    expect(partialReport.length).toBeGreaterThan(1_000);
+
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '帮我梳理中国近十年宏观经济数据并做成图文并茂的分析报告', timestamp: 1, metadata: {} },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    const completeSpy = vi.fn();
+    const errorSpy = vi.fn();
+
+    const retryAdapter = adapter as unknown as {
+      runTurn(sessionId: string, prompt: string, options: Record<string, unknown>): Promise<void>;
+      syncFinalAssistantWithHistory(): Promise<void>;
+    };
+    const runTurnSpy = vi.spyOn(retryAdapter, 'runTurn').mockResolvedValue();
+    vi.spyOn(retryAdapter, 'syncFinalAssistantWithHistory').mockResolvedValue();
+
+    session.status = 'running';
+    adapter.on('complete', completeSpy);
+    adapter.on('error', errorSpy);
+    const turn = createActiveTurn(session.id, sessionKey, 'run-length-truncated');
+    turn.model = 'lobsterai-server/kimi-k2.6';
+    turn.autoFailover = {
+      prompt: '帮我梳理中国近十年宏观经济数据并做成图文并茂的分析报告',
+      options: {},
+      triedModels: [],
+    };
+    adapter.activeTurns.set(session.id, turn);
+    adapter.sessionIdByRunId.set('run-length-truncated', session.id);
+    adapter.rememberSessionKey(session.id, sessionKey);
+
+    adapter.handleChatEvent({
+      state: 'final',
+      runId: 'run-length-truncated',
+      sessionKey,
+      message: { role: 'assistant', content: partialReport, stopReason: 'length' },
+    }, 1);
+    await Promise.resolve();
+    await Promise.resolve();
+    // 零工具 + 长文本 + 无流式历史 ⇒ 先走 emitFallbackAssistantStream（最长 4.5s），
+    // 之后是重试的 1s 退避 —— 一次推进全部覆盖（同 10638 行零工具用例的 31s 款式）。
+    await vi.advanceTimersByTimeAsync(31_000);
+
+    expect(runTurnSpy).toHaveBeenCalledOnce();
+    expect(runTurnSpy).toHaveBeenCalledWith(
+      session.id,
+      expect.stringContaining('从中断处继续'),
+      expect.objectContaining({
+        skipInitialUserMessage: true,
+        turnRetrySameModelAttempts: 1,
+      }),
+    );
+    expect(session.status).toBe('running');
+    expect(completeSpy).not.toHaveBeenCalled();
+    expect(errorSpy).not.toHaveBeenCalled();
+    // 接管期间不落诚实终态的 system 错误消息（预算用尽才轮到它）。
+    expect(session.messages.some((message) => message.type === 'system')).toBe(false);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+// 反面（noSpace 形态，2026-10-14 诊断包 7edb406b 的现场）：窗口写满、输出额度被夹到
+// 1 个 token 时模型只来得及吐「这是一个」就撞 length。重发同一份顶穿窗口的上下文
+// 必然再撞一次（「继续」点一次弹回一次），所以 noSpace 刻意排除在自愈外、仍落诚实
+// 终态。turn 刻意带上 autoFailover——证明不重驱的原因是 noSpace 排除本身，而不是
+// resendPayload 缺失让 maybeAutoRetryTurn 空转返回 false。
+test('an output-length no-space truncation still settles with the honest terminal state', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '继续生成报告', timestamp: 1, metadata: {} },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    // 诚实终态会 emit('error')（incompleteMessage），没有监听器会抛 ERR_UNHANDLED_ERROR。
+    adapter.on('error', vi.fn());
+
+    const retryAdapter = adapter as unknown as {
+      runTurn(sessionId: string, prompt: string, options: Record<string, unknown>): Promise<void>;
+      syncFinalAssistantWithHistory(): Promise<void>;
+    };
+    const runTurnSpy = vi.spyOn(retryAdapter, 'runTurn').mockResolvedValue();
+    vi.spyOn(retryAdapter, 'syncFinalAssistantWithHistory').mockResolvedValue();
+
+    session.status = 'running';
+    const turn = createActiveTurn(session.id, sessionKey, 'run-length-nospace');
+    turn.model = 'lobsterai-server/kimi-k2.6';
+    turn.autoFailover = {
+      prompt: '继续生成报告',
+      options: {},
+      triedModels: [],
+    };
+    adapter.activeTurns.set(session.id, turn);
+    adapter.sessionIdByRunId.set('run-length-nospace', session.id);
+    adapter.rememberSessionKey(session.id, sessionKey);
+
+    adapter.handleChatEvent({
+      state: 'final',
+      runId: 'run-length-nospace',
+      sessionKey,
+      message: { role: 'assistant', content: '这是一个', stopReason: 'length' },
+    }, 1);
+    await Promise.resolve();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(31_000);
+
+    expect(runTurnSpy).not.toHaveBeenCalled();
+    expect(session.status).toBe('error');
+    // 诚实终态照旧：截断标记 + system 提示（noVisibleReply 形态的「装不下」文案）。
+    const truncated = session.messages.find(
+      (message) => message.type === 'assistant' && message.metadata?.isTruncated === true,
+    );
+    expect(truncated?.content).toBe('这是一个');
+    expect(session.messages.some((message) => message.type === 'system')).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 // 预算烧完之后**不能什么都不留下**（2026-10-22 补，用户口径「先自动重试3次，失败再友好提示」）。
 //
 // 这条链路与别的失败出口根本不同：引擎报 isError=false，会话里一条错误都没有 —— 所以
