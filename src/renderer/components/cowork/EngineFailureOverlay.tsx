@@ -116,7 +116,10 @@ const EngineFailureOverlay: React.FC<EngineFailureOverlayProps> = ({
   if (isDeferred) {
     return (
       <div className="pointer-events-none fixed inset-x-0 top-4 z-[90] flex justify-center px-4">
-        <div className="pointer-events-auto flex max-w-[calc(100vw-2rem)] items-center gap-1.5 rounded-full border border-red-200 bg-surface py-1 pl-3 pr-1 shadow-lg animate-fade-in-down dark:border-red-900/60">
+        {/* non-draggable：胶囊悬在标题栏 drag 带（h-12）内。Electron 的 app-region 在
+            原生输入层吞点击（z-index 无解，见 index.css 同名注释），不加这个
+            「一键修复」点了会变成拖窗口 —— 2026-11-03 反馈的根因。 */}
+        <div className="non-draggable pointer-events-auto flex max-w-[calc(100vw-2rem)] items-center gap-1.5 rounded-full border border-red-200 bg-surface py-1 pl-3 pr-1 shadow-lg animate-fade-in-down dark:border-red-900/60">
           <button
             type="button"
             onClick={() => setIsDeferred(false)}

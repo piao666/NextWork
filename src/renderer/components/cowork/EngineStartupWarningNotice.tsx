@@ -63,7 +63,10 @@ const EngineStartupWarningNotice: React.FC<EngineStartupWarningNoticeProps> = ({
 
   return (
     <div className="pointer-events-none fixed inset-x-0 top-4 z-[88] flex justify-center px-4">
-      <div className="pointer-events-auto flex max-w-[calc(100vw-2rem)] items-start gap-2 rounded-xl border border-amber-300 bg-surface py-2 pl-3 pr-1.5 shadow-lg animate-fade-in-down dark:border-amber-800/70">
+      {/* non-draggable：横幅悬在标题栏 drag 带（h-12）内。Electron 的 app-region 在
+          原生输入层吞点击（z-index 无解，见 index.css 同名注释），不加这个
+          关闭按钮点了会变成拖窗口 —— 2026-11-03 反馈的根因。 */}
+      <div className="non-draggable pointer-events-auto flex max-w-[calc(100vw-2rem)] items-start gap-2 rounded-xl border border-amber-300 bg-surface py-2 pl-3 pr-1.5 shadow-lg animate-fade-in-down dark:border-amber-800/70">
         <ExclamationTriangleIcon className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
         <p className="text-xs leading-5 text-foreground">{i18nService.t(messageKey)}</p>
         <button
