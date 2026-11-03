@@ -17,6 +17,7 @@ import {
   dingtalkAuthWebPreferences,
   registerDingtalkAuthCloseChannel,
 } from './dingtalkAuthWindow';
+import { removeDirTreeSafelyAsync } from './removeDirTreeSafely';
 
 // ── dws（钉钉工作台 CLI）按需安装 ────────────────────────────────────────
 //
@@ -615,14 +616,42 @@ function resolveNpmCliJs(): string | null {
  * - 已可用（userData 已装 / PATH 已有）→ 秒回 present:true。
  * - 缺失 → 用 ELECTRON_RUN_AS_NODE=1 跑内置 npm-cli.js install --prefix 进 userData。
  * 失败不抛异常，以 present:false 返回（A 轨不依赖 dws，连接流程应继续）。
+ *
+ * presence 判据必须是「.bin 启动器存在 **且** 包内 js 入口存在」双层校验，
+ * 不能只看 .bin/dws.cmd（2026-11-03 线上事故）：npm EPERM 半途而废会留下
+ * 「.cmd 在、bin/dws.js 缺」的半残包，单查 .cmd 就 skip install，残包永远
+ * 不会被重装，B 轨授权从此每次 MODULE_NOT_FOUND（dws already available 这条
+ * 日志在那种现场是假阳性，不是健康证据）。
  */
 export async function ensureDingtalkDws(
   onMessage?: (message: string) => void,
 ): Promise<DingtalkDwsCheckResult> {
-  // 内置锁定版已装 → 直接可用（无需探测 PATH）。
+  // 内置锁定版已装 → 直接可用（无需探测 PATH）。但 .bin 只是 npm 的启动器 shim，
+  // 真正的运行入口是包内 js——两者都在才算装好；只有 .cmd 的半残包走清场重装。
   if (existsSync(getDwsBinaryPath())) {
-    coworkLog('INFO', 'dingtalk-dws', 'dws already available, skip install');
-    return { present: true, installed: false, message: 'dws 已就绪' };
+    const jsEntry = resolveDwsJsEntry();
+    if (jsEntry) {
+      coworkLog('INFO', 'dingtalk-dws', 'dws already available, skip install');
+      return { present: true, installed: false, message: 'dws 已就绪' };
+    }
+    // 2026-11-03 线上（客户机 12315）：npm EPERM 留下半残包 + 旧判据只查 .cmd
+    // → 永不重装 → B 轨授权死循环。入口缺失绝不能当 present 放行。
+    coworkLog(
+      'WARN',
+      'dingtalk-dws',
+      `dws 安装不完整（${getDwsBinaryPath()} 存在但包内 js 入口缺失），清理后重装 · dir=${getDwsToolsDir()}`,
+    );
+    onMessage?.('检测到钉钉工作台 CLI 安装损坏，正在自动修复…');
+    // 残包要清干净再装：npm install --prefix 对既有残树只做增量修补，修不齐
+    // 缺文件。走 removeDirTreeSafely（lstat 只 unlink 不进入，杜绝 junction 逃逸）。
+    await removeDwsToolsDir();
+    if (existsSync(getDwsToolsDir())) {
+      // 清不干净（文件被占用）就直接重装大概率复发 EPERM，先明说，别让用户
+      // 在「修复中」的无声死循环里等。
+      const msg = 'dws 修复失败：安装目录被占用无法清理，请关闭其他程序后重试（必要时重启应用）';
+      coworkLog('ERROR', 'dingtalk-dws', `残包清理失败（EPERM/占用），放弃本次重装 · dir=${getDwsToolsDir()}`);
+      return { present: false, installed: false, message: msg };
+    }
   }
   // PATH 上有 dws：仅当它是新版（>=1.0.53，keychain/DPAPI 存储）才当「可用」跳过；
   // 旧版（<1.0.53，读 ~/.dws/.data 文件式令牌）不能省——继续装内置锁定版，
@@ -651,6 +680,15 @@ export async function ensureDingtalkDws(
   return dwsInstallInFlight;
 }
 
+/**
+ * 清掉 dws-tools 安装目录（重装前清场）。
+ * 必须走 removeDirTreeSafely：rmSync(recursive) 会跟着 junction 走进目标，
+ * 万一树里出现指回别处的链接就是第二个 2026-09-26「删插件变成删引擎」事故。
+ */
+async function removeDwsToolsDir(): Promise<void> {
+  await removeDirTreeSafelyAsync(getDwsToolsDir());
+}
+
 /** 用内置 Electron Node + npm 把锁定版 dws 装进 userData/dws-tools 的实际安装体。 */
 async function installBundledDws(
   onMessage?: (message: string) => void,
@@ -663,6 +701,15 @@ async function installBundledDws(
   }
 
   const prefixDir = getDwsToolsDir();
+  // 安装前置清场：把上一轮（可能半残的）安装树先删掉，保证 npm 面对的是干净
+  // prefix——增量修补修不齐缺文件。清不干净（EPERM/占用）别硬跑 npm：多半复发
+  // 同样的半残，先给用户可读的失败提示，排查线索在日志。
+  await removeDwsToolsDir();
+  if (existsSync(prefixDir)) {
+    const msg = 'dws 安装失败：安装目录被占用，请关闭其他程序后重试（必要时重启应用）';
+    coworkLog('ERROR', 'dingtalk-dws', `安装前清场失败（EPERM/占用），放弃 npm install · dir=${prefixDir}`);
+    return { present: false, installed: false, message: msg };
+  }
   coworkLog('INFO', 'dingtalk-dws', `Installing ${DWS_PACKAGE}@${DWS_PACKAGE_VERSION} -> ${prefixDir}`);
   onMessage?.(`未检测到钉钉工作台 CLI，正在自动下载（首次约几十秒）…`);
 
@@ -730,13 +777,26 @@ async function installBundledDws(
     return { present: false, installed: false, message: '工作台 CLI 下载失败' };
   }
 
+  // 安装成功的校验也必须双层：.bin 启动器 + 包内 js 入口，缺一不可。npm 的
+  // cleanup 阶段可能在 install 报错前就 unlink 掉部分文件（2026-11-03 现场：
+  // .cmd 留着、bin/dws.js 没了），只查 .cmd 会把残包当成功交付。
   if (!existsSync(getDwsBinaryPath())) {
     const msg = 'dws 下载完成但未生成可执行文件';
     coworkLog('ERROR', 'dingtalk-dws', msg);
     return { present: false, installed: false, message: msg };
   }
+  const jsEntry = resolveDwsJsEntry();
+  if (!jsEntry) {
+    const msg = 'dws 下载完成但包体不完整（入口文件缺失），请重试连接';
+    coworkLog(
+      'ERROR',
+      'dingtalk-dws',
+      `安装后校验失败：.bin 存在但 js 入口缺失 · dir=${getDwsToolsDir()} · tail=${(result.output || '').trim().slice(-300)}`,
+    );
+    return { present: false, installed: false, message: msg };
+  }
 
-  coworkLog('INFO', 'dingtalk-dws', `dws installed to ${getDwsBinaryPath()}`);
+  coworkLog('INFO', 'dingtalk-dws', `dws installed to ${getDwsBinaryPath()} (entry=${jsEntry})`);
   onMessage?.('钉钉工作台 CLI 就绪');
   return { present: true, installed: true, message: `dws ${DWS_PACKAGE_VERSION} 已就绪（B 轨技能可用）` };
 }
