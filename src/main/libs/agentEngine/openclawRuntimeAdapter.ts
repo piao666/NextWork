@@ -176,7 +176,7 @@ import {
 import { runB2Advisory } from './b2AdvisoryRunner';
 import { looksLikeMultiSkillTask } from './b2HighValueGate';
 import { describeB2TestInjection, readB2TestInjection } from './b2TestInjection';
-import { appendB2AdvisoryTraceLine, appendDualPathTraceLine } from './b2TraceSink';
+import { appendB2AdvisoryTraceLine, appendDualPathTraceLine, appendRouteUsageLine } from './b2TraceSink';
 import {
   buildBrowserTabBinding,
   extractBrowserTabTargetId,
@@ -313,6 +313,7 @@ import {
   inspectOpenClawTranscriptSafety,
 } from './openclawTranscriptSafety';
 import { OpenClawTurnHistorySync } from './openclawTurnHistorySync';
+import { createRouteUsage, finalizeRouteUsage, recordToolUsage, type RouteUsage } from './routeUsageTracker';
 import {
   appendRoutingLedgerEntry,
   classifyNullReason,
@@ -4350,6 +4351,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     { resolve: () => void; reject: (error: Error) => void }
   >();
   private readonly confirmationModeBySession = new Map<string, 'modal' | 'text'>();
+  /** 每轮工具/技能使用观测：runId → 累计器，run 结束时落盘 route-usage.jsonl。 */
+  private readonly routeUsageByRunId = new Map<string, RouteUsage>();
   private readonly bridgedSessions = new Set<string>();
   private readonly continuityFullBridgeCompactedAtBySession = new Map<string, number>();
   private readonly workspaceRehydrationBridgeCompactedAtBySession = new Map<string, number>();
@@ -9169,6 +9172,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     this.startChannelPolling();
 
     const runId = randomUUID();
+    this.routeUsageByRunId.set(runId, createRouteUsage());
     const turnToken = this.nextTurnToken(sessionId);
 
     // 陈旧 override 清理（与 main.ts 的 resolveCoworkRunModelRef 同判据，理由见
@@ -9707,6 +9711,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       turnSkillIds = skillRouteOutcome.selectedSkillId ? [skillRouteOutcome.selectedSkillId] : [];
       // 双路 / P6 trace 必须等 routing await 之后 flush：IIFE 在 runId 生成之后才完成，
       // 提前 flush 时 pending 还是 null（P6 A/B/C 与本次实验 A 都踩过这个坑）。
+      const usageForTurn = this.routeUsageByRunId.get(runId);
+      if (usageForTurn) usageForTurn.skillFilter = turnSkillIds ?? null;
       if (pendingDualPathTrace) {
         const dualTrace = { ...pendingDualPathTrace, run_id: runId };
         appendDualPathTraceLine(dualTrace as unknown as Record<string, unknown>);
@@ -15239,6 +15245,19 @@ this.logAssistantModelLabel(
     const rawPhase = typeof data.phase === 'string' ? data.phase.trim() : '';
     const phase = rawPhase === 'end' ? 'result' : rawPhase;
     const toolCallId = typeof data.toolCallId === 'string' ? data.toolCallId.trim() : '';
+    try {
+      const usage = this.routeUsageByRunId.get(turn.runId);
+      const rawName = typeof data.tool === 'string' ? data.tool : (typeof data.name === 'string' ? data.name : '');
+      if (usage && rawName) {
+        recordToolUsage(usage, {
+          toolName: rawName,
+          args: data.args ?? data.input,
+          phase: phase === 'result' ? 'result' : 'start',
+        });
+      }
+    } catch {
+      // 观测失败不影响对话
+    }
 
     if (isContextMaintenanceToolEvent(data)) {
       turn.hasContextMaintenanceTool = true;
@@ -20094,6 +20113,19 @@ this.logAssistantModelLabel(
   }
 
   private cleanupSessionTurn(sessionId: string): void {
+    try {
+      const active = this.activeTurns.get(sessionId);
+      if (active) {
+        const usage = this.routeUsageByRunId.get(active.runId);
+        if (usage) {
+          const report = finalizeRouteUsage(usage);
+          appendRouteUsageLine({ run_id: active.runId, ...report });
+          this.routeUsageByRunId.delete(active.runId);
+        }
+      }
+    } catch {
+      // 观测失败不影响会话清理
+    }
     const turn = this.activeTurns.get(sessionId);
     if (turn) {
       // Clear client-side timeout watchdog

@@ -60,3 +60,20 @@ export const appendDualPathTraceLine = (
     return false;
   }
 };
+
+export const appendRouteUsageLine = (
+  report: Record<string, unknown>,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean => {
+  const explicit = (env.NEXTWORK_ROUTE_USAGE_FILE ?? '').trim();
+  const dir = getNativeTraceDir();
+  const file = explicit || (dir ? join(dir, 'route-usage.jsonl') : '');
+  if (!file) return false;
+  try {
+    mkdirSync(dirname(file), { recursive: true });
+    appendFileSync(file, `${JSON.stringify(report)}\n`, 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+};
