@@ -875,18 +875,23 @@ describe('registerScheduledTaskHandlers', () => {
 /**
  * 删掉 IM 机器人之后，引用它的定时任务不该跟着陪葬（2026-10-19 用户拍板）。
  *
- * 判据只认「该平台一个实例都不剩」——与现场 nwdiag-8d79c069 一致：钉钉机器人被
- * 删后引擎侧渠道配置整个消失，投递报 `Invalid DingtalkConfig: clientId is
- * required`，而任务照旧带着 announce 靶标，到点只能失败。
+ * 判据是「openclawConfigSync 按什么条件写引擎侧的渠道配置，这里就按什么条件判它
+ * 在不在」——与现场 nwdiag-8d79c069 一致：钉钉机器人被删后引擎侧渠道配置整个
+ * 消失，投递报 `Invalid DingtalkConfig: clientId is required`，而任务照旧带着
+ * announce 靶标，到点只能失败。
  *
- * 刻意留白的两种情形也在这里钉住：同一平台还有别的机器人时不动（accountId 算法
- * 逐平台不同，猜错会改掉活靶标），weixin / netease-bee 不受实例管理时不动
- * （countInstancesForPlatform 返回 null）。
+ * 刻意留白的情形也在这里钉住：同一平台还有别的机器人时不动（accountId 算法
+ * 逐平台不同，猜错会改掉活靶标）；查询能力缺失时一律不动（降级是持久化的，
+ * 误伤代价远大于漏过）。
  */
 describe('downgradeJobsWithMissingDeliveryChannels', () => {
   const makeDowngradeDeps = (
     jobs: unknown[],
     instances: number | null | undefined,
+    channelConfig?: {
+      weixin?: { enabled?: boolean } | undefined;
+      neteaseBee?: { enabled?: boolean; clientId?: string; secret?: string } | undefined;
+    },
   ) => {
     const cronJobService = {
       listJobs: vi.fn(async () => jobs),
@@ -901,6 +906,8 @@ describe('downgradeJobsWithMissingDeliveryChannels', () => {
               getSessionMapping: () => undefined,
               listSessionMappings: () => [],
               countInstancesForPlatform: () => instances,
+              getWeixinConfig: () => channelConfig?.weixin,
+              getNeteaseBeeChanConfig: () => channelConfig?.neteaseBee,
             }),
             primeConversationReplyRoute: vi.fn(async () => {}),
           }),
@@ -960,12 +967,63 @@ describe('downgradeJobsWithMissingDeliveryChannels', () => {
     expect(cronJobService.updateJob).not.toHaveBeenCalled();
   });
 
-  test('leaves instance-less platforms (weixin) alone', async () => {
-    // countInstancesForPlatform 对 openclaw-weixin 返回 null —— 它压根不按实例
-    // 管理，读成「0 实例」会把一个完全正常的微信靶标降级掉。
+  test('downgrades a weixin job once the weixin switch is off', async () => {
+    // 线上现场：微信关掉后 openclaw-weixin 在引擎侧过不了 enabled 这一关，
+    // cron.update 直接抛 `delivery.channel is not configured`。
     const { cronJobService, deps } = makeDowngradeDeps([
       makeJob({ mode: DeliveryMode.Announce, channel: 'openclaw-weixin', to: 'wxid_a@im.wechat' }),
-    ], null);
+    ], null, { weixin: { enabled: false } });
+
+    const result = await downgradeJobsWithMissingDeliveryChannels(deps);
+
+    expect(result).toEqual({ checked: 1, downgraded: 1 });
+    expect(cronJobService.updateJob).toHaveBeenCalledWith('ding-job', {
+      delivery: { mode: DeliveryMode.None, channel: 'openclaw-weixin', to: 'wxid_a@im.wechat' },
+    });
+  });
+
+  test('leaves a weixin job alone while the weixin switch is on', async () => {
+    // 「开着但没登录」不在这里判：复刻引擎读 token 的规则一漂移就会误伤活靶标，
+    // 那种情形交给渲染层的错误本地化兜底。
+    const { cronJobService, deps } = makeDowngradeDeps([
+      makeJob({ mode: DeliveryMode.Announce, channel: 'openclaw-weixin', to: 'wxid_a@im.wechat' }),
+    ], null, { weixin: { enabled: true } });
+
+    const result = await downgradeJobsWithMissingDeliveryChannels(deps);
+
+    expect(result).toEqual({ checked: 1, downgraded: 0 });
+    expect(cronJobService.updateJob).not.toHaveBeenCalled();
+  });
+
+  test('leaves a weixin job alone when the client cannot read its config', async () => {
+    // 查询能力缺失 = 判不了 = 不动。
+    const { cronJobService, deps } = makeDowngradeDeps([
+      makeJob({ mode: DeliveryMode.Announce, channel: 'openclaw-weixin', to: 'wxid_a@im.wechat' }),
+    ], null, {});
+
+    const result = await downgradeJobsWithMissingDeliveryChannels(deps);
+
+    expect(result).toEqual({ checked: 1, downgraded: 0 });
+    expect(cronJobService.updateJob).not.toHaveBeenCalled();
+  });
+
+  test('downgrades a netease-bee job when its credentials are incomplete', async () => {
+    const { cronJobService, deps } = makeDowngradeDeps([
+      makeJob({ mode: DeliveryMode.Announce, channel: 'netease-bee', to: 'bee-user-1' }),
+    ], null, { neteaseBee: { enabled: true, clientId: 'cid', secret: '' } });
+
+    const result = await downgradeJobsWithMissingDeliveryChannels(deps);
+
+    expect(result).toEqual({ checked: 1, downgraded: 1 });
+    expect(cronJobService.updateJob).toHaveBeenCalledWith('ding-job', {
+      delivery: { mode: DeliveryMode.None, channel: 'netease-bee', to: 'bee-user-1' },
+    });
+  });
+
+  test('leaves a netease-bee job alone when it is fully configured', async () => {
+    const { cronJobService, deps } = makeDowngradeDeps([
+      makeJob({ mode: DeliveryMode.Announce, channel: 'netease-bee', to: 'bee-user-1' }),
+    ], null, { neteaseBee: { enabled: true, clientId: 'cid', secret: 'sec' } });
 
     const result = await downgradeJobsWithMissingDeliveryChannels(deps);
 

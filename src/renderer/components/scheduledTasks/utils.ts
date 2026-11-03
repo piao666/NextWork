@@ -33,6 +33,20 @@ const LOCAL_PROVIDER_PRECHECK_SKIPPED_RE = /local provider endpoint is not reach
 // 归类成一句可行动的中文提示。
 const CRON_DELIVERY_CHANNEL_REQUIRED_RE = /Channel is required|no configured channels detected/i;
 
+// 引擎在 `cron.add` / `cron.update` 上校验 announce 靶标时抛的三条原文
+// （openclaw/src/cron/delivery-channel-validation.ts 的 assertConfiguredAnnounceChannel）：
+//   - `delivery.channel is not a known channel: <id>`  —— 渠道 id 根本没注册
+//   - `delivery.channel is not configured: <id>`       —— 渠道注册了但客户端没配
+//   - `delivery.channel must be one of: <a>, <b>`      —— 靶标指向的渠道当前不可投递
+// 同一段校验还管 `delivery.failureDestination.channel` 与 `failureAlert.channel`，
+// 三条判词一字不差，一并收。2026-11-03 线上（每日 09:50 必败）：微信开关关掉后任务
+// 靶标仍指 `openclaw-weixin`，每次手动运行都弹 `运行任务失败: invalid cron.update
+// params: delivery.channel is not configured: NextWork-weixin` —— 带内部渠道 id 的
+// 英文原文，用户既看不懂也做不了。三条落到同一句：去把投递平台重新连上/打开。
+// 渠道 id 一律不往外露。
+const CRON_DELIVERY_CHANNEL_UNAVAILABLE_RE =
+  /(?:delivery(?:\.failureDestination)?|failureAlert)\.channel\s+(?:is not configured|is not a known channel|must be one of)\s*:/i;
+
 // 引擎的 fail-closed 检查：工作区里出现旧版本遗留的迁移状态文件时，每个 agent
 // turn 都会被拒（openclaw/src/agents/workspace-legacy-state.ts）。原文是一整句
 // 带 CLI 指引的英文（... requires migration for <path>; run openclaw doctor
@@ -67,6 +81,9 @@ const CRON_TIME_CONTEXT_LINES_RE = /^(Current time:|Reference UTC:).*$/gm;
 export function resolveScheduledTaskOnlyErrorKey(raw: string): string | null {
   if (CRON_DELIVERY_CHANNEL_REQUIRED_RE.test(raw)) {
     return 'scheduledTasksDeliveryChannelRequired';
+  }
+  if (CRON_DELIVERY_CHANNEL_UNAVAILABLE_RE.test(raw)) {
+    return 'scheduledTasksDeliveryChannelUnavailable';
   }
   if (LEGACY_WORKSPACE_STATE_RE.test(raw)) {
     return 'scheduledTasksLegacyWorkspaceData';
@@ -138,6 +155,22 @@ export function formatScheduledTaskLastError(lastError: string): string {
  */
 export function formatScheduledTaskRunError(runError: string | null | undefined): string {
   return sanitizeUserVisibleBrandText(formatScheduledTaskLastError(runError ?? ''));
+}
+
+/**
+ * toast「运行任务失败: xxx」用的**窄**本地化：只翻引擎在 announce 靶标校验上
+ * 抛的那三条（渠道不可用），其余原文一个字都不动。
+ *
+ * 为什么不一并走 `formatScheduledTaskLastError`：那个函数的兜底是「英文原文一律
+ * 换成通用失败提示」，放进 toast 会把网关/模型那些带诊断价值的原文整句吞掉。
+ * 这里要的只是「别让用户看到 `delivery.channel is not configured: NextWork-weixin`
+ * 这种带内部渠道 id 的英文」。
+ *
+ * @returns 命中时返回中文文案；没命中返回 null，调用方按原样显示。
+ */
+export function localizeScheduledTaskDeliveryError(raw: string): string | null {
+  if (!CRON_DELIVERY_CHANNEL_UNAVAILABLE_RE.test(raw)) return null;
+  return i18nService.t('scheduledTasksDeliveryChannelUnavailable');
 }
 
 /**

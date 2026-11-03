@@ -38,6 +38,7 @@ import {
 } from '../store/slices/scheduledTaskSlice';
 import { authService } from './auth';
 import { i18nService } from './i18n';
+import { localizeScheduledTaskDeliveryError } from '../components/scheduledTasks/utils';
 
 function showToast(message: string): void {
   window.dispatchEvent(new CustomEvent('app:showToast', { detail: message }));
@@ -502,7 +503,11 @@ export class ScheduledTaskService {
       this.refreshAfterRun(id);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
-      showToast(`${i18nService.t('scheduledTasksRunFailed')}: ${message}`);
+      // 只把「投递渠道不可用」那三条引擎原文翻成中文（2026-11-03 线上：微信关掉
+      // 后每次都弹 `delivery.channel is not configured: NextWork-weixin`）。其余
+      // 报错原样保留 —— 网关/模型的英文原文有诊断价值，不该被通用兜底吞掉。
+      const localized = localizeScheduledTaskDeliveryError(message);
+      showToast(`${i18nService.t('scheduledTasksRunFailed')}: ${localized ?? message}`);
       store.dispatch(setError(message));
       // 硬失败：这一跑根本没派出去（网关/模型拒绝），锁要立刻放掉让按钮回到可点。
       // 成功那条路不解锁 —— 派发成功不等于跑完，等 settlePendingRun 拿到结局。

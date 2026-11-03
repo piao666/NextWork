@@ -15483,6 +15483,14 @@ if (sessionAgentId !== 'main') {
               ...mapping,
               lastActiveAt: String(mapping.lastActiveAt),
             })),
+        // 渠道消失降级的三条探测（见 handlers 的 isPlatformStillDeliverable）。
+        // 不透传 = 降级永远判不了 = 删掉机器人后任务照旧带 announce 靶标，
+        // 到点被引擎拒绝（delivery.channel is not configured）。2026-11-03 补。
+        countInstancesForPlatform: (platform: Platform) =>
+          getIMGatewayManager().getIMStore().countInstancesForPlatform(platform),
+        getWeixinConfig: () => getIMGatewayManager().getIMStore().getWeixinConfig(),
+        getNeteaseBeeChanConfig: () =>
+          getIMGatewayManager().getIMStore().getNeteaseBeeChanConfig(),
       }),
       primeConversationReplyRoute: (
         platform: string,

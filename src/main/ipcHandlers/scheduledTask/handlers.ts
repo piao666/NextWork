@@ -209,17 +209,28 @@ type AnnounceNormalizationContext = {
  * `Invalid DingtalkConfig: clientId is required for token caching`，
  * 而运行历史依旧是一条绿勾，用户完全看不出发生了什么。
  *
- * 判据只取铁证：`delivery.channel` 解析出的平台**一个实例都不剩**。
- * openclawConfigSync 是按实例列表生成引擎侧渠道配置的，0 个实例 = 引擎那边这个
- * 渠道根本不存在，靶标无论指向谁都投不出去。
+ * 判据只取铁证，逐平台不同 —— 共同点是「openclawConfigSync 按什么条件写引擎侧的
+ * 渠道配置，这里就按什么条件判它在不在」：
+ * - **多实例平台**（dingtalk/feishu/qq/wecom/telegram/discord/popo/nim/email）：
+ *   一个实例都不剩。openclawConfigSync 是按实例列表生成渠道配置的，0 个实例 =
+ *   引擎那边这个渠道根本不存在，靶标无论指向谁都投不出去。
+ * - **netease-bee**：`enabled && clientId && secret` 不成立。这正是
+ *   openclawConfigSync.ts 写 `channels['netease-bee']` 的**同一个条件**
+ *   （openclawConfigSync.ts:4341），不成立时引擎侧压根没有这个渠道。
+ * - **weixin**：客户端开关 `enabled === false`。openclawConfigSync 对它是无条件写
+ *   `channels['openclaw-weixin']`（只要插件预装），而引擎的 configured 判据要先过
+ *   `enabled`（vendor/.../channel.ts 的 `isConfigured` 只在账号 enabled 时才被问），
+ *   所以关掉的微信在引擎侧一定不在 configuredChannels 里。
  *
  * 刻意**不做**的判定（宁可漏过、也不误伤）：
  * - **按 accountId 精确匹配**：平台还剩别的机器人时，靶标指向的那一个可能已删。
  *   但 accountId 的算法逐平台不同（dingtalk/feishu 用 `instanceId.slice(0, 8)`，
  *   NIM 用 deriveNimAccountId，Email 用完整 instanceId —— openclawConfigSync.ts:5194），
  *   猜错就会把一个活靶标改掉。
- * - **weixin / netease-bee**：它们压根不按实例管理
- *   （countInstancesForPlatform 返回 null），一律会被误判成「0 实例」。
+ * - **微信「开着但没登录」**（token 在 state/openclaw-weixin/accounts/ 下，丢了就是
+ *   引擎侧未配置）：客户端要复刻 `resolveWeixinAccount` 的读盘规则才能判准，规则
+ *   一漂移就会把正常靶标降级掉。这种情形交给渲染层的错误本地化兜底
+ *   （scheduledTasksDeliveryChannelUnavailable），不动任务本身。
  *
  * 降级只改 `mode`，保留 channel/to/accountId：引擎在 `mode !== 'announce'` 时不看
  * 它们（客户端同语义见 cronJobService.hasExplicitDeliveryTarget），留着是为了
@@ -227,21 +238,52 @@ type AnnounceNormalizationContext = {
  */
 function resolveUnavailableAnnounceDelivery(
   delivery: ScheduledTaskDelivery | undefined,
-  imStore:
-    | { countInstancesForPlatform?: (platform: Platform) => number | null }
-    | undefined,
+  imStore: AnnounceDeliveryAvailabilityProbe | undefined,
 ): ScheduledTaskDelivery | null {
   if (!delivery || delivery.mode !== STDeliveryMode.Announce) return null;
   const channel = typeof delivery.channel === 'string' ? delivery.channel.trim() : '';
   if (!channel) return null;
   const platform = PlatformRegistry.platformOfChannel(channel);
   if (!platform) return null;
-  const remaining = imStore?.countInstancesForPlatform?.(platform);
-  // null = 该平台不按实例管理（weixin / netease-bee），不适用；
-  // undefined = 调用方没提供实现（测试替身），同样不动。
-  if (typeof remaining !== 'number' || remaining > 0) return null;
+  if (isPlatformStillDeliverable(platform, imStore)) return null;
   return { ...delivery, mode: STDeliveryMode.None };
 }
+
+/**
+ * 这个平台在客户端还有没有可投递的配置。
+ *
+ * 返回 `true`（别动降级）是**默认答案**：任何查询能力缺失（测试替身没实现）
+ * 或判不准的情形都落在这里 —— 降级是持久化的，误伤的代价远大于漏过。
+ */
+function isPlatformStillDeliverable(
+  platform: Platform,
+  imStore: AnnounceDeliveryAvailabilityProbe | undefined,
+): boolean {
+  if (platform === 'weixin') {
+    const config = imStore?.getWeixinConfig?.();
+    if (!config) return true;
+    return config.enabled === true;
+  }
+  if (platform === 'netease-bee') {
+    const config = imStore?.getNeteaseBeeChanConfig?.();
+    if (!config) return true;
+    // 与 openclawConfigSync.ts:4341 写渠道条目的条件逐字一致（不 trim：
+    // 写侧也是真值判断，这边多剪一次就会出现「客户端说还在、引擎那边没写」）。
+    return Boolean(config.enabled && config.clientId && config.secret);
+  }
+  const remaining = imStore?.countInstancesForPlatform?.(platform);
+  // null = 该平台不按实例管理；undefined = 调用方没提供实现。
+  return typeof remaining !== 'number' || remaining > 0;
+}
+
+/** 降级判定所需的 IM 查询能力；字段缺失即「判不了」，一律不动。 */
+type AnnounceDeliveryAvailabilityProbe = {
+  countInstancesForPlatform?: (platform: Platform) => number | null;
+  getWeixinConfig?: () => { enabled?: boolean } | undefined;
+  getNeteaseBeeChanConfig?: () =>
+    | { enabled?: boolean; clientId?: string; secret?: string }
+    | undefined;
+};
 
 function normalizeImAnnounceDeliveryTo(
   rawTo: string,
@@ -306,6 +348,12 @@ export interface ScheduledTaskHandlerDeps {
            * missing implementation just disables the delivery downgrade.
            */
           countInstancesForPlatform?: (platform: Platform) => number | null;
+          /** 微信单渠道配置（`enabled` 即客户端开关）。缺实现 = 不判。 */
+          getWeixinConfig?: () => { enabled?: boolean } | undefined;
+          /** 网易小蜜蜂单渠道配置（`enabled && clientId && secret`）。缺实现 = 不判。 */
+          getNeteaseBeeChanConfig?: () =>
+            | { enabled?: boolean; clientId?: string; secret?: string }
+            | undefined;
         }
       | undefined;
     primeConversationReplyRoute: (

@@ -16,6 +16,7 @@ import {
   isEngineInternalSessionKey,
   isSavedTaskModelRefTrusted,
   isScheduledTaskModelUnavailable,
+  localizeScheduledTaskDeliveryError,
   stripCronMetadataPrefix,
   TaskDisplayStatus,
 } from './utils';
@@ -317,6 +318,32 @@ describe('formatScheduledTaskLastError', () => {
     expect(formatScheduledTaskLastError(rawError)).toBe(
       i18nService.t('scheduledTasksDeliveryChannelRequired'),
     );
+  });
+
+  test('replaces the three announce-target validation errors with friendly copy', () => {
+    // openclaw/src/cron/delivery-channel-validation.ts 的三条原文，逐条钉住。
+    // 2026-11-03 线上：微信开关关掉后手动运行每次都弹
+    // `运行任务失败: invalid cron.update params: delivery.channel is not configured: NextWork-weixin`。
+    const raws = [
+      'invalid cron.update params: delivery.channel is not configured: NextWork-weixin',
+      'invalid cron.update params: delivery.channel is not a known channel: dingtalk',
+      'invalid cron.update params: delivery.channel must be one of: dingtalk-connector, feishu',
+      'invalid cron.update params: delivery.failureDestination.channel is not configured: openclaw-weixin',
+    ];
+
+    for (const rawError of raws) {
+      const copy = i18nService.t('scheduledTasksDeliveryChannelUnavailable');
+      expect(formatScheduledTaskLastError(rawError)).toBe(copy);
+      expect(formatScheduledTaskRunError(rawError)).toBe(copy);
+      // toast 走这条窄入口：命中就给中文，没命中返回 null（原文照旧）。
+      expect(localizeScheduledTaskDeliveryError(rawError)).toBe(copy);
+    }
+  });
+
+  test('the delivery-error localizer leaves other engine errors alone', () => {
+    // toast 不吞网关/模型的英文原文 —— 那些有诊断价值。
+    expect(localizeScheduledTaskDeliveryError('ECONNREFUSED 127.0.0.1:18789')).toBeNull();
+    expect(localizeScheduledTaskDeliveryError('')).toBeNull();
   });
 
   test('replaces the missing engine provider credentials error with friendly copy', () => {
