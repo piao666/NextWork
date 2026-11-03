@@ -172,8 +172,9 @@ describe('resolveB2Commit — Runtime 最终校验', () => {
 describe('buildB2PreflightTrace — P4 trace 字段', () => {
   test('包含 native/laya/preflight/commit/simulated_filter 且 applied=false', () => {
     const context = base({ nativeSkill: null, layaSkill: 'pptx', candidates: ['pptx'] });
+    const gate = shouldInvokeB2Preflight(context);
     const commit = resolveB2Commit(context, accept('pptx'));
-    const trace = buildB2PreflightTrace(context, commit, { latencyMs: 137 });
+    const trace = buildB2PreflightTrace(context, gate, commit, { latencyMs: 137 });
     expect(trace).toMatchObject({
       run_id: 'run-1',
       native_skill: null,
@@ -183,6 +184,39 @@ describe('buildB2PreflightTrace — P4 trace 字段', () => {
       simulated_filter: ['pptx'],
       native_filter: [],
     });
+  });
+
+  test('preflight.invoked 直接来自 Gate：no_valid_candidate 必须是 false', () => {
+    const context = base({ nativeSkill: null, layaSkill: null, candidates: [] });
+    const gate = shouldInvokeB2Preflight(context);
+    expect(gate).toMatchObject({ invoked: false, reason: B2RejectReason.NoValidCandidate });
+    const commit = resolveB2Commit(context, {
+      decision: B2AdvisoryDecision.KeepNative,
+      selectedSkillId: null,
+      reasonCode: B2ReasonCode.NativeMoreRelevant,
+    });
+    const trace = buildB2PreflightTrace(context, gate, commit);
+    expect(trace.preflight).toMatchObject({
+      invoked: false,
+      decision: null,
+      reason_code: null,
+      latency_ms: null,
+      reject_reason: B2RejectReason.NoValidCandidate,
+    });
+  });
+
+  test('preflight.invoked 直接来自 Gate：explicit / plan 门控也必须是 false', () => {
+    const explicit = base({ explicitSkillIds: ['docx'], nativeSkill: 'docx', layaSkill: null, candidates: ['docx'] });
+    const explicitGate = shouldInvokeB2Preflight(explicit);
+    expect(explicitGate).toMatchObject({ invoked: false, reason: B2RejectReason.ExplicitSkillGate });
+    const explicitCommit = resolveB2Commit(explicit, { decision: B2AdvisoryDecision.KeepNative, selectedSkillId: null, reasonCode: B2ReasonCode.NativeMoreRelevant });
+    expect(buildB2PreflightTrace(explicit, explicitGate, explicitCommit).preflight.invoked).toBe(false);
+
+    const plan = base({ planMode: true });
+    const planGate = shouldInvokeB2Preflight(plan);
+    expect(planGate).toMatchObject({ invoked: false, reason: B2RejectReason.ModeGated });
+    const planCommit = resolveB2Commit(plan, { decision: B2AdvisoryDecision.KeepNative, selectedSkillId: null, reasonCode: B2ReasonCode.NativeMoreRelevant });
+    expect(buildB2PreflightTrace(plan, planGate, planCommit).preflight.invoked).toBe(false);
   });
 });
 

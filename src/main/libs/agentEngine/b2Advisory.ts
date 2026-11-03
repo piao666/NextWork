@@ -163,6 +163,8 @@ export const parseB2PreflightResponse = (raw: unknown): B2ParseResult => {
 /** Mock commit 结果：P4 永远 applied=false。 */
 export interface B2CommitResult {
   decision: B2AdvisoryDecision;
+  /** 主 Agent 给出的 reason_code（被 Runtime 拒绝时仍保留，便于 trace 归因）。 */
+  advisoryReasonCode?: B2ReasonCode;
   /** Runtime 校验后真正采用的技能（null = 无技能 → filter []）。 */
   finalSkill: string | null;
   /** 模拟的 tri-state filter：null=省略下发、[]=明确无技能、[id]=限定一个技能。 */
@@ -200,6 +202,7 @@ export const resolveB2Commit = (
   if (response.decision !== B2AdvisoryDecision.AcceptLaya) {
     return {
       decision: response.decision,
+      advisoryReasonCode: response.reasonCode,
       finalSkill: context.nativeSkill,
       simulatedFilter: toFilter(context.nativeSkill),
       accepted: false,
@@ -226,6 +229,7 @@ export const resolveB2Commit = (
   }
   return {
     decision: response.decision,
+    advisoryReasonCode: response.reasonCode,
     finalSkill: response.selectedSkillId,
     simulatedFilter: toFilter(response.selectedSkillId),
     accepted: response.selectedSkillId !== context.nativeSkill,
@@ -240,6 +244,7 @@ const keepNative = (
   rejectReason: B2RejectReason,
 ): B2CommitResult => ({
   decision: response.decision,
+  advisoryReasonCode: response.reasonCode,
   finalSkill: context.nativeSkill,
   simulatedFilter: toFilter(context.nativeSkill),
   accepted: false,
@@ -269,7 +274,7 @@ export interface B2PreflightTrace {
   laya_skill: string | null;
   preflight: {
     invoked: boolean;
-    model: string;
+    model: string | null;
     decision: B2AdvisoryDecision | null;
     reason_code: string | null;
     latency_ms: number | null;
@@ -288,6 +293,7 @@ export interface B2PreflightTrace {
 
 export const buildB2PreflightTrace = (
   context: B2PreflightContext,
+  gate: B2PreflightGate,
   commit: B2CommitResult,
   options: {
     model?: string;
@@ -295,24 +301,31 @@ export const buildB2PreflightTrace = (
     inputTokens?: number | null;
     outputTokens?: number | null;
   } = {},
-): B2PreflightTrace => ({
-  run_id: context.runId,
-  native_skill: context.nativeSkill,
-  laya_skill: context.layaSkill,
-  preflight: {
-    invoked: commit.rejectReason !== B2RejectReason.PreflightNotInvoked,
-    model: options.model ?? 'mock-main-agent',
-    decision: commit.decision,
-    reason_code: commit.accepted ? 'ACCEPTED' : commit.rejectReason ?? null,
-    latency_ms: options.latencyMs ?? 0,
-    input_tokens: options.inputTokens ?? null,
-    output_tokens: options.outputTokens ?? null,
-    ...commit.rejectReason ? { reject_reason: commit.rejectReason } : {},
-  },
-  commit: { mode: 'mock', final_skill: commit.finalSkill, applied: false },
-  simulated_filter: commit.simulatedFilter,
-  native_filter: toFilter(context.nativeSkill),
-});
+): B2PreflightTrace => {
+  // invoked 必须直接来自 Gate 结果 —— 不能用 commit.rejectReason 反推：
+  // 非 Preflight 轮次的原因码（no_valid_candidate / explicit_skill_gate / mode_gated）
+  // 也都不是 `preflight_not_invoked`，反推会把它们误记成"调用过 Preflight"，
+  // 直接污染 P5 的调用次数、Token 与延迟统计。
+  const invoked = gate.invoked === true;
+  return {
+    run_id: context.runId,
+    native_skill: context.nativeSkill,
+    laya_skill: context.layaSkill,
+    preflight: {
+      invoked,
+      model: invoked ? options.model ?? 'mock-main-agent' : null,
+      decision: invoked ? commit.decision : null,
+      reason_code: invoked ? commit.advisoryReasonCode ?? null : null,
+      latency_ms: invoked ? options.latencyMs ?? 0 : null,
+      input_tokens: invoked ? options.inputTokens ?? null : null,
+      output_tokens: invoked ? options.outputTokens ?? null : null,
+      ...commit.rejectReason ? { reject_reason: commit.rejectReason } : {},
+    },
+    commit: { mode: 'mock', final_skill: commit.finalSkill, applied: false },
+    simulated_filter: commit.simulatedFilter,
+    native_filter: toFilter(context.nativeSkill),
+  };
+};
 
 /** Net Improvement 的单轮输入。 */
 export interface B2ComparableRow {
