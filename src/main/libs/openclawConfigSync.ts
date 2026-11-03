@@ -4578,13 +4578,19 @@ export class OpenClawConfigSync {
 
     // Preserve the same account slots as sync(), including incomplete credentials.
     // Skipping an empty secret would assign the next account's secret to this one.
+    //
+    // 空 secret 一律落 'unconfigured' 哨兵（2026-11-03 BUG-012，与下方 POPO token 的
+    // 兜底同款）：sync() 按「主凭证已填」准入账号并写 ${VAR} 占位符，secret 没填的账号
+    // 照样带占位符——若这里注入空串（或缺键），引擎 resolveEnvRefs 的 isNonEmptyString
+    // 把空串与缺失同罪，都抛 SECRET_REF_NOT_FOUND → 整个网关 secrets 装配降级。哨兵
+    // 值的取舍是该账号渠道登录必失败（假 secret），但网关照常 ready、其余渠道不受连坐。
     const feishuInstances = this.getFeishuInstances();
     const enabledFeishu = getSyncedFeishuInstances(feishuInstances);
     for (let idx = 0; idx < enabledFeishu.length; idx++) {
       if (idx === 0) {
-        env.LOBSTER_FEISHU_APP_SECRET = enabledFeishu[idx].appSecret;
+        env.LOBSTER_FEISHU_APP_SECRET = enabledFeishu[idx].appSecret || 'unconfigured';
       } else {
-        env[`LOBSTER_FEISHU_APP_SECRET_${idx}`] = enabledFeishu[idx].appSecret;
+        env[`LOBSTER_FEISHU_APP_SECRET_${idx}`] = enabledFeishu[idx].appSecret || 'unconfigured';
       }
     }
 
@@ -4596,9 +4602,9 @@ export class OpenClawConfigSync {
     const enabledDingTalk = getSyncedDingTalkInstances(dingTalkInstances);
     for (let idx = 0; idx < enabledDingTalk.length; idx++) {
       if (idx === 0) {
-        env.LOBSTER_DINGTALK_CLIENT_SECRET = enabledDingTalk[idx].clientSecret;
+        env.LOBSTER_DINGTALK_CLIENT_SECRET = enabledDingTalk[idx].clientSecret || 'unconfigured';
       } else {
-        env[`LOBSTER_DINGTALK_CLIENT_SECRET_${idx}`] = enabledDingTalk[idx].clientSecret;
+        env[`LOBSTER_DINGTALK_CLIENT_SECRET_${idx}`] = enabledDingTalk[idx].clientSecret || 'unconfigured';
       }
     }
     // Gateway token is shared (not per-instance)
@@ -4613,9 +4619,9 @@ export class OpenClawConfigSync {
     const enabledQQ = getSyncedQQInstances(qqInstances);
     for (let idx = 0; idx < enabledQQ.length; idx++) {
       if (idx === 0) {
-        env.LOBSTER_QQ_CLIENT_SECRET = enabledQQ[idx].appSecret;
+        env.LOBSTER_QQ_CLIENT_SECRET = enabledQQ[idx].appSecret || 'unconfigured';
       } else {
-        env[`LOBSTER_QQ_CLIENT_SECRET_${idx}`] = enabledQQ[idx].appSecret;
+        env[`LOBSTER_QQ_CLIENT_SECRET_${idx}`] = enabledQQ[idx].appSecret || 'unconfigured';
       }
     }
 
@@ -4625,9 +4631,9 @@ export class OpenClawConfigSync {
     const enabledWecom = getSyncedWecomInstances(wecomInstances);
     for (let idx = 0; idx < enabledWecom.length; idx++) {
       if (idx === 0) {
-        env.LOBSTER_WECOM_SECRET = enabledWecom[idx].secret;
+        env.LOBSTER_WECOM_SECRET = enabledWecom[idx].secret || 'unconfigured';
       } else {
-        env[`LOBSTER_WECOM_SECRET_${idx}`] = enabledWecom[idx].secret;
+        env[`LOBSTER_WECOM_SECRET_${idx}`] = enabledWecom[idx].secret || 'unconfigured';
       }
     }
 
@@ -4636,7 +4642,7 @@ export class OpenClawConfigSync {
     const enabledPopo = getSyncedPopoInstances(this.getPopoInstances());
     for (let idx = 0; idx < enabledPopo.length; idx++) {
       if (idx === 0) {
-        env.LOBSTER_POPO_APP_SECRET = enabledPopo[idx].appSecret;
+        env.LOBSTER_POPO_APP_SECRET = enabledPopo[idx].appSecret || 'unconfigured';
         if (enabledPopo[idx].token) {
           env.LOBSTER_POPO_TOKEN = enabledPopo[idx].token;
         } else {
@@ -4646,7 +4652,7 @@ export class OpenClawConfigSync {
           env.LOBSTER_POPO_TOKEN = 'unconfigured';
         }
       } else {
-        env[`LOBSTER_POPO_APP_SECRET_${idx}`] = enabledPopo[idx].appSecret;
+        env[`LOBSTER_POPO_APP_SECRET_${idx}`] = enabledPopo[idx].appSecret || 'unconfigured';
         if (enabledPopo[idx].token) {
           env[`LOBSTER_POPO_TOKEN_${idx}`] = enabledPopo[idx].token;
         } else {
@@ -4655,7 +4661,12 @@ export class OpenClawConfigSync {
       }
     }
 
-    // Email credentials
+    // Email credentials. sync() writes the ${LOBSTER_EMAIL_*} placeholder for
+    // every enabled+email instance of the matching transport regardless of
+    // whether the credential is filled in — so the env side must set the key
+    // unconditionally too (with the same 'unconfigured' sentinel as the channel
+    // secrets above when the password/apiKey is missing), or the engine's
+    // resolveEnvRefs throws SECRET_REF_NOT_FOUND for the missing key.
     const emailConfig = this.getEmailOpenClawConfig?.();
     if (emailConfig?.instances) {
       for (const inst of emailConfig.instances) {
@@ -4663,12 +4674,12 @@ export class OpenClawConfigSync {
 
         const envSuffix = inst.instanceId.replace(/^email-/, '').replace(/-/g, '_').toUpperCase();
 
-        if (inst.transport === 'imap' && inst.password) {
-          env[`LOBSTER_EMAIL_${envSuffix}_PASSWORD`] = inst.password;
+        if (inst.transport === 'imap') {
+          env[`LOBSTER_EMAIL_${envSuffix}_PASSWORD`] = inst.password || 'unconfigured';
         }
 
-        if (inst.transport === 'ws' && inst.apiKey) {
-          env[`LOBSTER_EMAIL_${envSuffix}_APIKEY`] = inst.apiKey;
+        if (inst.transport === 'ws') {
+          env[`LOBSTER_EMAIL_${envSuffix}_APIKEY`] = inst.apiKey || 'unconfigured';
         }
       }
     }

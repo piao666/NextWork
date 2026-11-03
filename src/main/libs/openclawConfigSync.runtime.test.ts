@@ -3388,6 +3388,86 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(env.LOBSTER_NIM_TOKEN_1).toBe('work-token');
   });
 
+  // BUG-012（2026-11-03 定案）：sync() 按「主凭证已填」准入账号并写 ${VAR} 占位符，
+  // secret 没填的账号照样带占位符。collectSecretEnvVars 若注入空串/缺键，引擎
+  // resolveEnvRefs 的 isNonEmptyString 把空串与缺失同罪，都抛 SECRET_REF_NOT_FOUND
+  // → 整个网关 secrets 装配降级（线上 10-27 起每天 09:50 失败的根因）。空 secret
+  // 一律落 'unconfigured' 哨兵（POPO token 兜底的同款），slot 对齐保持不变。
+  test('injects the unconfigured sentinel for empty channel secrets instead of empty strings', async () => {
+    const sync = await createSync({
+      getDingTalkInstances: () => [
+        {
+          enabled: true,
+          clientId: 'ding-a',
+          clientSecret: '',
+          instanceId: 'aaaaaaaa-0000-0000-0000-000000000001',
+          instanceName: 'Ding A',
+        },
+        {
+          enabled: true,
+          clientId: 'ding-b',
+          clientSecret: 'ding-secret-b',
+          instanceId: 'bbbbbbbb-0000-0000-0000-000000000002',
+          instanceName: 'Ding B',
+        },
+      ],
+      getFeishuInstances: () => [{
+        enabled: true,
+        appId: 'feishu-a',
+        appSecret: '',
+        instanceId: 'cccccccc-0000-0000-0000-000000000003',
+        instanceName: 'Feishu A',
+      }],
+      getQQInstances: () => [{
+        enabled: true,
+        appId: 'qq-a',
+        appSecret: '',
+        instanceId: 'dddddddd-0000-0000-0000-000000000004',
+        instanceName: 'QQ A',
+      }],
+      getWecomInstances: () => [{
+        enabled: true,
+        botId: 'wecom-a',
+        secret: '',
+        instanceId: 'eeeeeeee-0000-0000-0000-000000000005',
+        instanceName: 'Wecom A',
+      }],
+      getPopoInstances: () => [{
+        enabled: true,
+        appKey: 'popo-a',
+        appSecret: '',
+        token: '',
+        instanceId: 'ffffffff-0000-0000-0000-000000000006',
+        instanceName: 'Popo A',
+      }],
+      getEmailOpenClawConfig: () => ({
+        instances: [{
+          instanceId: 'email-work',
+          instanceName: 'Work Email',
+          enabled: true,
+          transport: 'imap',
+          email: 'user@example.com',
+          password: '',
+          agentId: 'main',
+        }],
+      }),
+    });
+
+    const env = sync.collectSecretEnvVars();
+
+    // 空 secret 落哨兵，不再是空串（空串=引擎判 SECRET_REF_NOT_FOUND）。
+    expect(env.LOBSTER_DINGTALK_CLIENT_SECRET).toBe('unconfigured');
+    expect(env.LOBSTER_FEISHU_APP_SECRET).toBe('unconfigured');
+    expect(env.LOBSTER_QQ_CLIENT_SECRET).toBe('unconfigured');
+    expect(env.LOBSTER_WECOM_SECRET).toBe('unconfigured');
+    expect(env.LOBSTER_POPO_APP_SECRET).toBe('unconfigured');
+    expect(env.LOBSTER_POPO_TOKEN).toBe('unconfigured');
+    // Email：sync 对 enabled+email 的 imap 实例无条件写占位符，env 侧必须同构注键。
+    expect(env.LOBSTER_EMAIL_WORK_PASSWORD).toBe('unconfigured');
+    // slot 对齐不动：第二个账号的 secret 仍然落在 _1，不被空 secret 顶掉。
+    expect(env.LOBSTER_DINGTALK_CLIENT_SECRET_1).toBe('ding-secret-b');
+  });
+
   // 云平台 Agent-CLI(nextclaw):4 个变量只被引擎内的 CLI 现读,引擎自身不消费,
   // 因此刻意不写进 openclaw.json 的 ${VAR} 占位符 —— token 轮换不会触发引擎重启。
   test('injects the managed nextclaw Agent-CLI credentials into the engine env', async () => {
