@@ -6754,6 +6754,31 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     }
   }
 
+  /**
+   * chat.send 的浏览器绑定兜底（P6 现场事故修复）：
+   * v2026.8.1 的网关在 `toolBindings.browser` 存在但会话没有「paired browser copilot」时，
+   * 直接以 INVALID_REQUEST 拒绝整轮（用户看到“模型请求失败”）。绑定只是隔离优化，
+   * 不能因为它把整轮打死 —— 命中该错误就**去掉 toolBindings 重发一次**，并停用本会话绑定。
+   */
+  private async sendChatWithBindingFallback(
+    client: { request: (method: string, params: unknown, options?: { timeoutMs?: number }) => Promise<unknown> },
+    sessionId: string,
+    chatSendParams: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    try {
+      return await client.request(OpenClawGatewayMethod.ChatSend, chatSendParams, { timeoutMs: 90_000 }) as Record<string, unknown>;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!chatSendParams.toolBindings || !message.includes('paired browser copilot')) {
+        throw error;
+      }
+      console.warn('[OpenClawRuntime] gateway rejected run tool bindings (no paired browser copilot); retrying without them.', sessionId);
+      this.browserRunTabTargetBySession.delete(sessionId);
+      const { toolBindings: _dropped, ...withoutBindings } = chatSendParams;
+      return await client.request(OpenClawGatewayMethod.ChatSend, withoutBindings, { timeoutMs: 90_000 }) as Record<string, unknown>;
+    }
+  }
+
   /** 轮结束时尽力关掉本轮专属 tab（失败只记日志，不改会话状态）。 */
   private releaseBrowserRunTab(sessionId: string): void {
     const targetId = this.browserRunTabTargetBySession.get(sessionId);
@@ -9791,11 +9816,7 @@ this.logAssistantModelLabel(
           promptOrigin: 'user',  // recovery prompts are tagged by their synthetic text; first phase does not distinguish.
         },
       });
-      const sendResult = await client.request<Record<string, unknown>>(
-        OpenClawGatewayMethod.ChatSend,
-        chatSendParams,
-        { timeoutMs: 90_000 },
-      );
+      const sendResult = await this.sendChatWithBindingFallback(client, sessionId, chatSendParams);
       const chatSendElapsedMs = Date.now() - chatSendStartMs;
       firstResponseTiming.chatSendAckAtMs = Date.now();
       this.emitActivity(sessionId, CoworkActivityStage.WaitingForModel, runId);
