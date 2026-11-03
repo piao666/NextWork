@@ -9149,20 +9149,6 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     this.startChannelPolling();
 
     const runId = randomUUID();
-    if (pendingDualPathTrace) {
-      const dualTrace = { ...pendingDualPathTrace, run_id: runId };
-      appendDualPathTraceLine(dualTrace as unknown as Record<string, unknown>);
-      console.log('[DualPath] trace', JSON.stringify(dualTrace));
-      pendingDualPathTrace = null;
-    }
-    if (pendingB2AdvisoryTrace) {
-      // 权威记录写文件（stdout 长行会与其它控制台写入字符级交错，P6 A/B/C 已实证截断）；
-      // console 行仅作人读摘要。
-      const traceWithRun = { ...pendingB2AdvisoryTrace, run_id: runId };
-      appendB2AdvisoryTraceLine(traceWithRun);
-      console.log('[B2Advisory] trace', JSON.stringify(traceWithRun));
-      pendingB2AdvisoryTrace = null;
-    }
     const turnToken = this.nextTurnToken(sessionId);
 
     // 陈旧 override 清理（与 main.ts 的 resolveCoworkRunModelRef 同判据，理由见
@@ -9699,6 +9685,20 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     if (skillRoutePromise) {
       const skillRouteOutcome = await skillRoutePromise;
       turnSkillIds = skillRouteOutcome.selectedSkillId ? [skillRouteOutcome.selectedSkillId] : [];
+      // 双路 / P6 trace 必须等 routing await 之后 flush：IIFE 在 runId 生成之后才完成，
+      // 提前 flush 时 pending 还是 null（P6 A/B/C 与本次实验 A 都踩过这个坑）。
+      if (pendingDualPathTrace) {
+        const dualTrace = { ...pendingDualPathTrace, run_id: runId };
+        appendDualPathTraceLine(dualTrace as unknown as Record<string, unknown>);
+        console.log('[DualPath] trace', JSON.stringify(dualTrace));
+        pendingDualPathTrace = null;
+      }
+      if (pendingB2AdvisoryTrace) {
+        const traceWithRun = { ...pendingB2AdvisoryTrace, run_id: runId };
+        appendB2AdvisoryTraceLine(traceWithRun);
+        console.log('[B2Advisory] trace', JSON.stringify(traceWithRun));
+        pendingB2AdvisoryTrace = null;
+      }
       // M1-04 Shadow carry-out: capture the shortlist for the §5.1 freeze point.
       skillRouteShortlistIds = skillRouteOutcome.candidateSkillIds;
       // Phase 2 只读期一致率观测（2026-10-02）：分类器直选 vs two-stage 的结果
