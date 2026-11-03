@@ -135,6 +135,13 @@ export const getNextclawAdminBaseUrl = (): string => (
     : 'https://zs-admin.maas.com.cn'
 );
 
+/** Refresh accepts the credential as a query parameter, not only in JSON. */
+export const getNextclawAuthRefreshUrl = (refreshToken: string): string => {
+  const url = new URL('/admin-api/system/auth/refresh-token', getNextclawAdminBaseUrl());
+  url.searchParams.set('refreshToken', refreshToken);
+  return url.toString();
+};
+
 /**
  * 分享服务(自研 nextclaw-server)——必须独立函数,禁止复用 getServerApiBaseUrl()
  * (那个会被 newapi_config.apiUrl 覆盖,指向错误的域名),也不受 LLM 代理配置影响。

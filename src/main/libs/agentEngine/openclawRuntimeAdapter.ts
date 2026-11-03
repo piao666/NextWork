@@ -263,6 +263,7 @@ import {
   parseArbitrationChoice,
   readDualPathConfig,
   resolveArbitration,
+  resolveProposalOrder,
   toSkillFilter,
 } from './dualPathAdvisory';
 import { recordGatewayConnectionEvent } from './gatewayConnectionDiagnostics';
@@ -6695,9 +6696,12 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       selected_skill: null as string | null,
       rejected_reason: null as string | null,
       latency_ms: null as number | null,
+      input_tokens: null as number | null,
+      output_tokens: null as number | null,
+      finish_reason: null as string | null,
     };
     if (!agree && params.config.arbitration) {
-      const order = decideProposalOrder(params.config.seed);
+      const order = resolveProposalOrder(params.config);
       const proposalA = order === 'A_native' ? nativeSkill : layaSkill;
       const proposalB = order === 'A_native' ? layaSkill : nativeSkill;
       const messages = buildBlindedArbitrationPrompt({
@@ -6707,8 +6711,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         proposalB,
       });
       const started = Date.now();
-      const raw = await this.requestDualPathArbitration(params.proxyPort, params.config, messages);
-      const parsed = parseArbitrationChoice(raw);
+      const call = await this.requestDualPathArbitration(params.proxyPort, params.config, messages);
+      const parsed = parseArbitrationChoice(call.raw);
       arbitration = {
         invoked: true,
         order,
@@ -6716,7 +6720,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         selected: null,
         selected_skill: null,
         rejected_reason: null,
-        latency_ms: Date.now() - started,
+        latency_ms: call.latencyMs,
+        input_tokens: call.inputTokens,
+        output_tokens: call.outputTokens,
+        finish_reason: call.finishReason,
       };
       if (parsed.ok === false) {
         arbitration.rejected_reason = parsed.reason;
@@ -6760,7 +6767,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     proxyPort: number | string,
     config: DualPathConfig,
     messages: { system: string; user: string },
-  ): Promise<string | null> {
+  ): Promise<{ raw: string | null; latencyMs: number; inputTokens: number | null; outputTokens: number | null; finishReason: string | null }> {
+    const started = Date.now();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), config.timeoutMs);
     try {
@@ -6780,11 +6788,21 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           ],
         }),
       });
-      if (!response.ok) return null;
-      const payload = await response.json() as { choices?: Array<{ message?: { content?: string } }> };
-      return payload.choices?.[0]?.message?.content ?? null;
+      const latencyMs = Date.now() - started;
+      if (!response.ok) return { raw: null, latencyMs, inputTokens: null, outputTokens: null, finishReason: null };
+      const payload = await response.json() as {
+        choices?: Array<{ message?: { content?: string }; finish_reason?: string }>;
+        usage?: { prompt_tokens?: number; completion_tokens?: number };
+      };
+      return {
+        raw: payload.choices?.[0]?.message?.content ?? null,
+        latencyMs,
+        inputTokens: payload.usage?.prompt_tokens ?? null,
+        outputTokens: payload.usage?.completion_tokens ?? null,
+        finishReason: payload.choices?.[0]?.finish_reason ?? null,
+      };
     } catch {
-      return null;
+      return { raw: null, latencyMs: Date.now() - started, inputTokens: null, outputTokens: null, finishReason: null };
     } finally {
       clearTimeout(timer);
     }

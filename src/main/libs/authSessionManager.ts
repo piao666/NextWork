@@ -36,7 +36,7 @@ type AuthSessionManagerOptions = {
   getTokens: () => AuthTokens | null;
   saveTokens: (tokens: AuthTokens) => void;
   fetch: AuthFetch;
-  getRefreshUrl: () => string;
+  getRefreshUrl: (refreshToken: string) => string;
   buildRefreshRequestBody: (refreshToken: string) => string;
   onTerminalFailure: (result: AuthRefreshResultWithoutTiming) => void;
   onRefreshSuccess?: (result: AuthRefreshResultWithoutTiming) => void;
@@ -277,7 +277,7 @@ export class AuthSessionManager {
     }, this.options.timeoutMs);
 
     try {
-      const refreshUrl = this.options.getRefreshUrl();
+      const refreshUrl = this.options.getRefreshUrl(tokens.refreshToken);
       this.options.log?.info(`[Auth] requesting token refresh (reason: ${reason})`);
       const response = await this.options.fetch(refreshUrl, {
         method: 'POST',
@@ -332,11 +332,16 @@ export class AuthSessionManager {
 
       // 401 与已知业务码立即判定终态；403 语义上同为「凭证被拒」，但可能来自网关层
       // 的偶发抖动，故累计到阈值才升级（阈值理由见常量声明处）。
-      const rejectedByServer = response.status === 401
+      // The refresh-token endpoint uses business code 400 for an invalid token.
+      // Other 400 responses (for example a missing parameter) are not evidence
+      // that the user's session expired.
+      const invalidRefreshToken = errorCode === 400
+        && (body?.msg === '无效的刷新令牌' || body?.message === '无效的刷新令牌');
+      const rejectedByServer = invalidRefreshToken || response.status === 401
         || response.status === 403
         || (errorCode !== undefined && TERMINAL_REFRESH_ERROR_CODES.has(errorCode));
       if (rejectedByServer) this.consecutiveRefreshRejections += 1;
-      const isTerminalFailure = response.status === 401
+      const isTerminalFailure = invalidRefreshToken || response.status === 401
         || (errorCode !== undefined && TERMINAL_REFRESH_ERROR_CODES.has(errorCode))
         || (rejectedByServer && this.consecutiveRefreshRejections >= REFRESH_REJECTION_TERMINAL_THRESHOLD);
       const result: AuthRefreshResultWithoutTiming = {
@@ -365,7 +370,6 @@ export class AuthSessionManager {
         : AuthRefreshFailureKind.Network;
       this.options.log?.warn(
         `[Auth] token refresh failed (reason: ${reason}, kind: ${failureKind})`,
-        error,
       );
       return {
         outcome: AuthRefreshOutcome.TransientFailure,

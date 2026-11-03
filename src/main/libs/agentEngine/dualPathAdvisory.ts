@@ -38,6 +38,8 @@ export interface DualPathConfig {
   seed: number;
   model: string;
   timeoutMs: number;
+  /** auto = 按 seed 随机；A_native / A_laya = 强制位置（正反顺序复测用）。 */
+  orderMode: 'auto' | 'A_native' | 'A_laya';
 }
 
 export const readDualPathConfig = (env: NodeJS.ProcessEnv = process.env): DualPathConfig => {
@@ -47,6 +49,8 @@ export const readDualPathConfig = (env: NodeJS.ProcessEnv = process.env): DualPa
     ? modeRaw
     : DualPathMode.Observe;
   const seed = Number.parseInt((env.NEXTWORK_DUAL_PATH_SEED ?? '20261103').trim(), 10);
+  const orderRaw = (env.NEXTWORK_DUAL_PATH_ORDER ?? '').trim();
+  const orderMode = orderRaw === 'A_native' || orderRaw === 'A_laya' ? orderRaw : 'auto';
   const timeoutMs = Number.parseInt((env.NEXTWORK_DUAL_PATH_TIMEOUT_MS ?? '4000').trim(), 10);
   return {
     enabled,
@@ -56,7 +60,13 @@ export const readDualPathConfig = (env: NodeJS.ProcessEnv = process.env): DualPa
     seed: Number.isFinite(seed) ? seed : 20261103,
     model: (env.NEXTWORK_DUAL_PATH_MODEL ?? env.NEXTWORK_B2_PREFLIGHT_MODEL ?? '').trim(),
     timeoutMs: Number.isFinite(timeoutMs) && timeoutMs >= 500 ? timeoutMs : 4000,
+    orderMode,
   };
+};
+
+/** 位置顺序解析：显式 orderMode 优先，否则按 seed 伪随机（auto）。 */
+export const resolveProposalOrder = (config: DualPathConfig): 'A_native' | 'A_laya' => {
+  return config.orderMode === 'auto' ? decideProposalOrder(config.seed) : config.orderMode;
 };
 
 export interface DualPathCandidate {
@@ -192,6 +202,9 @@ export interface DualPathTrace {
     selected_skill: DualPathSkill;
     rejected_reason: string | null;
     latency_ms: number | null;
+    input_tokens: number | null;
+    output_tokens: number | null;
+    finish_reason: string | null;
   };
   final_filter: readonly string[] | null;
   timing_ms: {
