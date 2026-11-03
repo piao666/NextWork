@@ -736,19 +736,16 @@ const MANAGED_MULTISTEP_PLAN_DISCIPLINE_PROMPT = [
 // - `sessions_spawn` is NOT in MANAGED_CONTROL_PLANE_DENY_TOOLS (see the comment
 //   above that list) — sub-agents are a product capability, so the app never
 //   blocks a spawn; only this prompt governs when one is worth it.
-//   【2026-11-02 更新】常量本体（含 push）仍在，但下方的 push 已按开会结论注释停推
-//   （回退形态，非关死）——工具仍对模型可见，模型自发 spawn 不被禁止。
 // - Engine default maxChildrenPerAgent = 5 and maxSpawnDepth = 1
 //   (openclaw/src/config/agent-limits.ts): one batch is capped at 5 children and
 //   a child cannot spawn grandchildren. The "at or below 5" and "leaves" clauses
 //   restate those defaults rather than configuring them; the cap is product-owned
 //   and must not be raised here (fan-out aggregation can overflow the context
 //   window — needs its own testing first).
-// - 【2026-11-02 更新】`delegationMode` 不再下发（回退 openclaw 原生默认）：
-//   引擎 resolveMainSessionDelegationMode 对主会话默认 'prefer'，自带注入
-//   `## Delegation` 节——何时委派由 openclaw 原生逻辑决定；本文件的委派节
-//   （push）保持停推，撤的只是 10-19 的产品定制强推。恢复定制时同步放开
-//   本文件下方的 push。
+// - `delegationMode` is unconfigured in this repo, so the engine's own
+//   `## Delegation` section (delegation-guidance.ts) may also be injected; that
+//   section says *when delegation is generally worth it*, this one says *which
+//   plan steps to fan out and how*. They are complementary, not duplicates.
 // - The "no spawn for quick lookup/single read" clause mirrors the engine's own
 //   `sessions_spawn` tool description (tool-description-presets.ts) so the two
 //   never contradict each other in the same context window.
@@ -5001,16 +4998,11 @@ export class OpenClawConfigSync {
       // Skills are loaded through each managed workspace's `skills` link, so
       // discovery and workshop writes share the canonical userData/SKILLs root.
       sections.push(MANAGED_MULTISTEP_PLAN_DISCIPLINE_PROMPT);
-      // 【2026-11-02】委派节停推——本节是 10-19 算法团队「强制使用 sub-agent」的
-      // 产品定制，非 openclaw 原生。开会结论：回退到 openclaw 原本的派发逻辑
-      // （不是关死 subagent），所以只撤这节定制强推；引擎自己的 Delegation 指导节
-      // （delegationMode 未配置 → 主会话默认 prefer，delegation-guidance.ts）照常注入，
-      // sessions_spawn 工具照常可用——模型该委派时仍会委派，何时委派由 openclaw
-      // 原生逻辑决定。别删常量本体。
-      // 背景取证：docs/2026-11-01-subagent与工坊扫描的结构性冲突-根因与方案讨论稿.md
-      // （本节+引擎 prefer 叠加曾把技能调用大量送进 subagent 会话，工坊扫描扫不出
-      // 提案；后续方向是与扫描侧一起改，届时恢复本行即回到强推形态）。
-      // sections.push(MANAGED_SUBAGENT_DELEGATION_PROMPT);
+      // Immediately after the plan discipline: that section says how to write a
+      // plan, this one says which of those planned steps may be fanned out to
+      // concurrent sub-agents. Order matters — the delegation rule reads as a
+      // continuation of "after writing the plan".
+      sections.push(MANAGED_SUBAGENT_DELEGATION_PROMPT);
       sections.push(MANAGED_TEXT_FILE_WRITE_PROMPT);
       sections.push(MANAGED_ASK_BEFORE_ASSUME_PROMPT);
       if (includeDingTalkPolicies) {
