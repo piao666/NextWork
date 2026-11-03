@@ -67,18 +67,27 @@ export const evaluateB2HighValueGate = (context: B2HighValueContext): B2HighValu
 };
 
 /**
- * 多格式任务启发式：同一任务点名 ≥2 种导出格式时，单 Skill Commit 无法满足完整任务，
- * P6 v1 直接跳过 Preflight（对应 O08/T1：docx + pdf）。
+ * 多格式任务启发式：同一任务要求**同时交付 ≥2 种格式**时，单 Skill Commit 无法满足
+ * 完整任务，P6 v1 直接跳过 Preflight（对应 O08/T1：docx + pdf）。
  *
- * 只认无歧义的格式词，宁可漏判（退回人工标注）也不误判——误判会把普通单格式任务
- * 挡在自动采纳之外。
+ * 必须同时满足两个条件，避免把「输入格式 + 输出格式」误判成多格式（P6 人工测试里
+ * H02/T2「…新建演示文稿 P6-H02-budget.pptx；不要重做 Excel」、H05/T2「读取 PDF…制作
+ * PPTX」都被旧版误判为 multi_skill_required）：
+ * 1) 题面出现 ≥2 个**不同**格式族（pptx 的 "PPTX" 与 "演示文稿" 只算一个）；
+ * 2) 题面带有"同时/分别/两个文件/两种/均需…"这类**多交付**措辞。
+ * 宁可漏判（交给人工标注），也不误判——误判会让单格式任务失去自动采纳能力。
  */
-const MULTI_FORMAT_PATTERNS: ReadonlyArray<RegExp> = [
-  /\bdocx\b/i, /\bpdf\b/i, /\bpptx\b/i, /\bxlsx\b/i,
-  /word\s*文档/i, /pdf\s*文档/i, /演示文稿|幻灯片/i, /表格文件|工作簿/i,
+const FORMAT_GROUP_PATTERNS: ReadonlyArray<RegExp> = [
+  /\bdocx\b|word\s*文档/i,
+  /\bpdf\b|pdf\s*文档/i,
+  /\bpptx\b|演示文稿|幻灯片/i,
+  /\bxlsx\b|工作簿|电子表格/i,
 ];
 
+const MULTI_DELIVERABLE_CUE = /(同时|分别|一起|同轮|同时交付|同时生成|同时制作|同时产出|两个文件|三个文件|两种|三种|两份|三份|两个格式|三个格式|均需|都需要)/i;
+
 export const looksLikeMultiSkillTask = (task: string): boolean => {
-  const matched = MULTI_FORMAT_PATTERNS.filter((pattern) => pattern.test(task)).length;
-  return matched >= 2;
+  const groups = FORMAT_GROUP_PATTERNS.filter((pattern) => pattern.test(task)).length;
+  if (groups < 2) return false;
+  return MULTI_DELIVERABLE_CUE.test(task);
 };

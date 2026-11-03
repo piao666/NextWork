@@ -54,12 +54,15 @@ describe('evaluateB2HighValueGate — P6 v1 只开放 Native 空终选补救', (
 });
 
 describe('looksLikeMultiSkillTask — O08 类多格式任务识别', () => {
-  test('点名两种格式 → true', () => {
+  test('要求同时交付两种格式 → true', () => {
+    expect(looksLikeMultiSkillTask('把这三条须知同时制作成两个文件：note.docx 和 note.pdf')).toBe(true);
     expect(looksLikeMultiSkillTask('把这两轮对话整理成 docx 和 pdf 两种文件')).toBe(true);
-    expect(looksLikeMultiSkillTask('输出 Word 文档和 PDF 文档')).toBe(true);
+    expect(looksLikeMultiSkillTask('同时交付 costs.xlsx 和 costs.pptx')).toBe(true);
   });
 
-  test('只点名一种格式 / 泛称 → false', () => {
+  test('输入格式 + 输出格式 / 单格式 / 泛称 → false（P6 实测误判回归）', () => {
+    expect(looksLikeMultiSkillTask('新建 3 页可编辑演示文稿 P6-H02-budget.pptx：概览、预算占比图、建议；不要重做 Excel。')).toBe(false);
+    expect(looksLikeMultiSkillTask('请真正读取上一轮的 PDF，基于它制作可编辑 3 页 PPTX P6-H05-review.pptx')).toBe(false);
     expect(looksLikeMultiSkillTask('把报告转成 pptx')).toBe(false);
     expect(looksLikeMultiSkillTask('整理成文档')).toBe(false);
     expect(looksLikeMultiSkillTask('把表格里的数据做成 PDF')).toBe(false);
