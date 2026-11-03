@@ -156,6 +156,20 @@ const OPENCLAW_GATEWAY_NON_RETRYABLE_STARTUP_FAILURE_PATTERNS = [
 // 此豁免必须先于上表判定：竞态文案里同样含有 "refusing to report the gateway ready"。
 const OPENCLAW_GATEWAY_MIGRATION_INPUTS_RACE_PATTERN =
   /plugin migration inputs changed during startup convergence/i;
+// 2026-11-03 线上事故（TWT 机）：状态库 skill_usage_sessions 表列漂移（双代运行时
+// 共写一库，见 memory state-db-drift-misreported-as-plugin-failure-1103）时，引擎
+// 报「startup migrations did not complete cleanly; refusing to report the gateway
+// ready」并附带「Failed migrating shared state database schema at …」。这句撞上上面的
+// 插件判死 pattern，被误报成「插件校验未通过，请重装运行时」——用户照指引重装/一键
+// 修复均无效（一键修复只重建 openclaw.json，不碰 sqlite）。迁移失败同样是持久性、
+// 重启不自愈，但指引完全不同：升级到 schema 一致的引擎代次才可能痊愈。单独判定。
+// 注意与竞态豁免不相交：「plugin migration inputs changed during startup convergence」
+// 和「startup migrations were skipped … Retry startup」（引擎明示可重试的那支）都不含
+// 这两个串，不会被误吞进判死分支。
+const OPENCLAW_GATEWAY_STATE_MIGRATION_FAILURE_PATTERNS = [
+  /startup migrations did not complete cleanly/i,
+  /Failed migrating shared state database schema/i,
+];
 const OPENCLAW_GATEWAY_HEAP_OOM_PATTERNS = [
   /JavaScript heap out of memory/i,
   /Ineffective mark-compacts near heap limit/i,
@@ -211,7 +225,25 @@ export const isOpenClawGatewayNonRetryableStartupFailure = (text: string | null 
   // Must run before the pattern table: the race message is wrapped around the
   // same "refusing to report the gateway ready" sentence the table matches on.
   if (OPENCLAW_GATEWAY_MIGRATION_INPUTS_RACE_PATTERN.test(text)) return false;
+  // Same carving-out for state-database migration refusals (1103 事故): the
+  // sentence is the same, the cause and the guidance are not — those belong to
+  // isOpenClawGatewayStateMigrationStartupFailure, never to this plugin branch.
+  if (isOpenClawGatewayStateMigrationStartupFailure(text)) return false;
   return OPENCLAW_GATEWAY_NON_RETRYABLE_STARTUP_FAILURE_PATTERNS.some((pattern) => pattern.test(text));
+};
+
+/**
+ * State-database migration refusal (2026-11-03 线上): the shared sqlite state
+ * schema drifted from what this engine build expects, so startup migrations
+ * refuse to report ready. Persistent like the plugin verdict above — restart
+ * and Quick Repair both no-ops (Quick Repair rebuilds openclaw.json, not the
+ * sqlite state) — but the guidance differs: aligning the engine generation
+ * (updating the app) is the only self-serve path. Classified separately so the
+ * plugin-failure copy never claims this class again.
+ */
+export const isOpenClawGatewayStateMigrationStartupFailure = (text: string | null | undefined): boolean => {
+  if (!text) return false;
+  return OPENCLAW_GATEWAY_STATE_MIGRATION_FAILURE_PATTERNS.some((pattern) => pattern.test(text));
 };
 
 /**
@@ -2909,6 +2941,26 @@ export class OpenClawEngineManager extends EventEmitter {
           phase: 'error',
           version: this.status.version,
           message: '引擎配置无效，网关启动已停止。请修复配置或使用一键修复后重试。',
+          canRetry: true,
+        });
+        return;
+      }
+
+      // 2026-11-03 线上（TWT 机）：状态库 schema 漂移（双代运行时共写一库）导致引擎
+      // 迁移失败拒报 ready。与 config 失败、插件判死同样是持久性失败（抑制自动重启、
+      // 进 error 态），但出口不同：一键修复只重建 openclaw.json 不碰 sqlite，无效；
+      // 引擎侧「run openclaw doctor --fix」的自救指引在 repair 本身失败时是循环的
+      // （openclaw-state-db.ts 的 catch 分支自己注明）。文案必须指向真正的出路：
+      // 升级到引擎代次一致的应用版本。必须排在插件判死分支之前——迁移失败文案里
+      // 同样含 "refusing to report the gateway ready"，晚了会被吞进插件误报。
+      if (isOpenClawGatewayStateMigrationStartupFailure(tail)) {
+        console.error(`${gwDiagTs()} gateway exited during startup because state-database migrations failed; auto-restart suppressed`);
+        this.gatewayRestartAttempt = 0;
+        this.clearScheduledGatewayRestart();
+        this.setStatus({
+          phase: 'error',
+          version: this.status.version,
+          message: '引擎状态数据库与当前版本不兼容，网关启动已停止。请将应用升级到最新版本后重试；若问题仍在，请导出诊断日志并联系支持。',
           canRetry: true,
         });
         return;
