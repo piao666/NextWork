@@ -245,8 +245,41 @@ function resolveUnavailableAnnounceDelivery(
   if (!channel) return null;
   const platform = PlatformRegistry.platformOfChannel(channel);
   if (!platform) return null;
-  if (isPlatformStillDeliverable(platform, imStore)) return null;
+  if (isAnnounceTargetStillDeliverable(platform, delivery, imStore)) return null;
   return { ...delivery, mode: STDeliveryMode.None };
+}
+
+/**
+ * BUG-008（2026-11-03）：判定分两级，先账号级后平台级。
+ *
+ * 账号级（新增）：job 的 delivery 绑了 accountId 时，反查该 key 是否还有
+ * 对应实例。现场 nwdiag-8d79c069：钉钉机器人 A 被删后，dingtalk 平台还剩
+ * 其他实例，平台级判定说「可投递」，但 job 指向的 31ce257c 已失效——
+ * `Invalid DingtalkConfig: clientId is required` + delivery-recovery 拒绝
+ * 盲重放 = 投递永久卡死。用户拍板：绑定的机器人被删 → 默认走普通定时
+ * 任务（降级 mode，保留 channel/to/accountId 供重选）。
+ *
+ * 查询能力缺失（probe 没实现 / 返回 null「判不了」）→ 落回平台级判定，
+ * 一律不因缺失而降级（与 isPlatformStillDeliverable 同一取舍：降级是
+ * 持久化的，误伤代价远大于漏过）。
+ */
+function isAnnounceTargetStillDeliverable(
+  platform: Platform,
+  delivery: ScheduledTaskDelivery,
+  imStore: AnnounceDeliveryAvailabilityProbe | undefined,
+): boolean {
+  const accountKey = typeof delivery.accountId === 'string' ? delivery.accountId.trim() : '';
+  if (accountKey && imStore?.hasInstanceForAccountKey) {
+    const exists = imStore.hasInstanceForAccountKey(platform, accountKey);
+    if (typeof exists === 'boolean') {
+      if (exists) return true;
+      // 账号确实没了：降级（返回 false），不必再看平台级——平台级判
+      // 「还有别的实例」救不回这个 job 指向的账号。
+      return false;
+    }
+    // null = 判不了 → 继续平台级兜底。
+  }
+  return isPlatformStillDeliverable(platform, imStore);
 }
 
 /**
@@ -283,6 +316,9 @@ type AnnounceDeliveryAvailabilityProbe = {
   getNeteaseBeeChanConfig?: () =>
     | { enabled?: boolean; clientId?: string; secret?: string }
     | undefined;
+  /** BUG-008：账号级反查——派生 key 等于 accountKey 的实例还在不在。
+   *  null = 平台不按实例管理或判不了。实现在 IMStore.hasInstanceForAccountKey。 */
+  hasInstanceForAccountKey?: (platform: Platform, accountKey: string) => boolean | null;
 };
 
 function normalizeImAnnounceDeliveryTo(
@@ -354,6 +390,9 @@ export interface ScheduledTaskHandlerDeps {
           getNeteaseBeeChanConfig?: () =>
             | { enabled?: boolean; clientId?: string; secret?: string }
             | undefined;
+          /** BUG-008：账号级反查（派生 key 是否还有实例）。缺实现 = 不判。
+           *  实现在 IMStore.hasInstanceForAccountKey。 */
+          hasInstanceForAccountKey?: (platform: Platform, accountKey: string) => boolean | null;
         }
       | undefined;
     primeConversationReplyRoute: (

@@ -892,6 +892,7 @@ describe('downgradeJobsWithMissingDeliveryChannels', () => {
       weixin?: { enabled?: boolean } | undefined;
       neteaseBee?: { enabled?: boolean; clientId?: string; secret?: string } | undefined;
     },
+    accountProbe?: (platform: string, accountKey: string) => boolean | null | undefined,
   ) => {
     const cronJobService = {
       listJobs: vi.fn(async () => jobs),
@@ -899,7 +900,7 @@ describe('downgradeJobsWithMissingDeliveryChannels', () => {
     };
     const deps: Pick<ScheduledTaskHandlerDeps, 'getCronJobService' | 'getIMGatewayManager'> = {
       getCronJobService: () => cronJobService as unknown as CronJobService,
-      getIMGatewayManager: () => (instances === undefined
+      getIMGatewayManager: () => (instances === undefined && !accountProbe
         ? null
         : {
             getIMStore: () => ({
@@ -908,6 +909,7 @@ describe('downgradeJobsWithMissingDeliveryChannels', () => {
               countInstancesForPlatform: () => instances,
               getWeixinConfig: () => channelConfig?.weixin,
               getNeteaseBeeChanConfig: () => channelConfig?.neteaseBee,
+              ...(accountProbe ? { hasInstanceForAccountKey: accountProbe } : {}),
             }),
             primeConversationReplyRoute: vi.fn(async () => {}),
           }),
@@ -960,6 +962,75 @@ describe('downgradeJobsWithMissingDeliveryChannels', () => {
     const { cronJobService, deps } = makeDowngradeDeps([
       makeJob({ mode: DeliveryMode.Announce, channel: 'dingtalk-connector', to: 'abc:direct:x' }),
     ], 1);
+
+    const result = await downgradeJobsWithMissingDeliveryChannels(deps);
+
+    expect(result).toEqual({ checked: 1, downgraded: 0 });
+    expect(cronJobService.updateJob).not.toHaveBeenCalled();
+  });
+
+  // BUG-008：现场 nwdiag-8d79c069——钉钉机器人 A 被删后平台还剩其他实例，
+  // 平台级判「可投递」，job 指向的 accountId 已失效，投递永久卡死。
+  // 用户拍板：绑定的机器人被删 → 默认走普通定时任务。
+  test('downgrades when the bound account key no longer exists even with other instances left', async () => {
+    const { cronJobService, deps } = makeDowngradeDeps([
+      makeJob({
+        mode: DeliveryMode.Announce,
+        channel: 'dingtalk-connector',
+        to: '31ce257c:direct:060600286821508330',
+        accountId: '31ce257c',
+      }),
+    ], 2, undefined, () => false);
+
+    const result = await downgradeJobsWithMissingDeliveryChannels(deps);
+
+    expect(result).toEqual({ checked: 1, downgraded: 1 });
+    expect(cronJobService.updateJob).toHaveBeenCalledWith('ding-job', {
+      delivery: {
+        mode: DeliveryMode.None,
+        channel: 'dingtalk-connector',
+        to: '31ce257c:direct:060600286821508330',
+        accountId: '31ce257c',
+      },
+    });
+  });
+
+  test('keeps the job while the bound account key still resolves', async () => {
+    const { cronJobService, deps } = makeDowngradeDeps([
+      makeJob({
+        mode: DeliveryMode.Announce,
+        channel: 'dingtalk-connector',
+        to: '31ce257c:direct:060600286821508330',
+        accountId: '31ce257c',
+      }),
+    ], 1, undefined, (_platform, key) => key === '31ce257c');
+
+    const result = await downgradeJobsWithMissingDeliveryChannels(deps);
+
+    expect(result).toEqual({ checked: 1, downgraded: 0 });
+    expect(cronJobService.updateJob).not.toHaveBeenCalled();
+  });
+
+  test('account probe returning null falls back to the platform-level check', async () => {
+    // 查询能力判不了（null）→ 落回平台级：平台 0 实例照样降级，
+    // 平台还有实例就不动——账号级缺失不改变既有平台级行为。
+    const { cronJobService: svc1, deps: deps1 } = makeDowngradeDeps([
+      makeJob({ mode: DeliveryMode.Announce, channel: 'dingtalk-connector', to: 'x:direct:y', accountId: 'x' }),
+    ], 0, undefined, () => null);
+    expect((await downgradeJobsWithMissingDeliveryChannels(deps1)).downgraded).toBe(1);
+
+    const { cronJobService: svc2, deps: deps2 } = makeDowngradeDeps([
+      makeJob({ mode: DeliveryMode.Announce, channel: 'dingtalk-connector', to: 'x:direct:y', accountId: 'x' }),
+    ], 1, undefined, () => null);
+    expect((await downgradeJobsWithMissingDeliveryChannels(deps2)).downgraded).toBe(0);
+    expect(svc2.updateJob).not.toHaveBeenCalled();
+  });
+
+  test('job without an accountId keeps the platform-level behavior only', async () => {
+    // 旧 job 没绑 accountId：账号级不参与，平台还有实例就不动。
+    const { cronJobService, deps } = makeDowngradeDeps([
+      makeJob({ mode: DeliveryMode.Announce, channel: 'dingtalk-connector', to: 'abc:direct:x' }),
+    ], 1, undefined, () => false);
 
     const result = await downgradeJobsWithMissingDeliveryChannels(deps);
 

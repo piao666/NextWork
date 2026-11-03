@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 
 import { PlatformRegistry } from '../../shared/platform';
+import { deriveInstanceAccountKey } from './accountKey';
 import {
   DEFAULT_DINGTALK_MULTI_INSTANCE_CONFIG,
   DEFAULT_DINGTALK_OPENCLAW_CONFIG,
@@ -1078,6 +1079,45 @@ export class IMStore {
       case 'email': return this.getEmailConfig().instances.length;
       default: return null;
     }
+  }
+
+  /**
+   * BUG-008（2026-11-03）：该平台是否还存在派生 key 等于 accountKey 的实例。
+   *
+   * 场景：cron job 的 delivery 绑定了某个机器人（accountId），该机器人被用户
+   * 删除后 job 仍指向它——投递报 `Invalid DingtalkConfig: clientId is required`
+   * 且 delivery-recovery 拒绝盲重放，投递永久卡死（现场 nwdiag-8d79c069）。
+   * 降级判定需要账号级反查，而不是只看「平台还有没有实例」。
+   *
+   * 派生规则与写侧（openclawConfigSync）共一套（im/accountKey.ts），
+   * 单独复刻必然漂移。查不到（非实例管理平台 / 规则派不出 key）返回
+   * `false` 的反面——`null`，语义同 countInstancesForPlatform：调用方
+   * 一律按「判不了，别动」处理。
+   */
+  hasInstanceForAccountKey(platform: Platform, accountKey: string): boolean | null {
+    const trimmed = accountKey?.trim();
+    if (!trimmed) return null;
+    let instances: Array<{ instanceId?: string; nimToken?: string; appKey?: string; account?: string }>;
+    switch (platform) {
+      case 'dingtalk': instances = this.getDingTalkInstances(); break;
+      case 'feishu': instances = this.getFeishuInstances(); break;
+      case 'qq': instances = this.getQQInstances(); break;
+      case 'wecom': instances = this.getWecomInstances(); break;
+      case 'telegram': instances = this.getTelegramInstances(); break;
+      case 'discord': instances = this.getDiscordInstances(); break;
+      case 'popo': instances = this.getPopoInstances(); break;
+      case 'nim': instances = this.getNimInstances(); break;
+      case 'email': instances = this.getEmailConfig().instances; break;
+      default: return null;
+    }
+    // 大小写不敏感比对：accountId 是十六进制/uuid 派生，历史数据有整串
+    // lowercase 的形态（引擎 binding 匹配同样不区分）。宁可宽一档——
+    // 误判「还在」维持现状（已坏），误判「不在」会降级掉活靶标（更坏）。
+    const wanted = trimmed.toLowerCase();
+    return instances.some((inst) => {
+      const key = deriveInstanceAccountKey(platform, inst);
+      return key != null && key.toLowerCase() === wanted;
+    });
   }
 
   /**

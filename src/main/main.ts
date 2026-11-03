@@ -15495,6 +15495,10 @@ if (sessionAgentId !== 'main') {
         getWeixinConfig: () => getIMGatewayManager().getIMStore().getWeixinConfig(),
         getNeteaseBeeChanConfig: () =>
           getIMGatewayManager().getIMStore().getNeteaseBeeChanConfig(),
+        // BUG-008：账号级反查——job 绑的机器人被删后（平台还剩其他实例时
+        // 平台级判「可投递」救不了它）降级为普通定时任务。2026-11-03 补。
+        hasInstanceForAccountKey: (platform: Platform, accountKey: string) =>
+          getIMGatewayManager().getIMStore().hasInstanceForAccountKey(platform, accountKey),
       }),
       primeConversationReplyRoute: (
         platform: string,
