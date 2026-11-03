@@ -4230,6 +4230,32 @@ test('continueSession blocks an oversized active transcript before gateway reque
   }
 });
 
+test('continueSession survives a hung transcript safety inspection (timeout degrades to inconclusive)', async () => {
+  const stateDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'lobster-runtime-transcript-hang-'));
+  // 复刻 2026-11-02 客户机 8db0b292：stat 本该微秒级 ENOENT，却挂死数十秒。
+  // spy 掉 stat 让它永不 resolve，超时（1.5s 常量）后 turn 必须照常起跑。
+  const statSpy = vi.spyOn(fs.promises, 'stat').mockImplementation(
+    () => new Promise<fs.Stats>(() => {}),
+  );
+  const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    const { adapter, requests } = createRunTurnAdapter({ stateDir });
+
+    await adapter.continueSession('session-1', 'continue this task');
+
+    expect(requests.some((request) => request.method === 'chat.send')).toBe(true);
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('transcript safety inspection timed out after 1500ms'),
+      expect.any(String),
+      expect.any(String),
+    );
+  } finally {
+    statSpy.mockRestore();
+    warnSpy.mockRestore();
+    await fs.promises.rm(stateDir, { recursive: true, force: true });
+  }
+});
+
 test('continueSession patches a session override before chat.send even when the model cache matches', async () => {
   const model = 'lobsterai-server/qwen3.6-plus-YoudaoInner';
   const { adapter, requests } = createRunTurnAdapter({

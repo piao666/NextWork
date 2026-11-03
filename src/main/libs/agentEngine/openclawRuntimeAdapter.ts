@@ -274,6 +274,8 @@ import { OpenClawImWorkloadTracker } from './openclawImWorkloadTracker';
 import {
   buildOpenClawTranscriptOversizedError,
   inspectOpenClawTranscriptSafety,
+  type InspectOpenClawTranscriptSafetyInput,
+  type OpenClawTranscriptSafetyInspection,
 } from './openclawTranscriptSafety';
 import { OpenClawTurnHistorySync } from './openclawTurnHistorySync';
 import {
@@ -4224,6 +4226,25 @@ const waitWithTimeout = async (promise: Promise<void>, timeoutMs: number): Promi
   }
 };
 
+// 超时即按 Unknown 降级（advisory 检查不阻断起跑）。stat/readFile 只读，慢的那
+// 一次落在后台自行完成即可。见 assertTranscriptSafeForRun 注释。
+const inspectOpenClawTranscriptSafetyWithTimeout = async (
+  input: InspectOpenClawTranscriptSafetyInput,
+  timeoutMs: number,
+): Promise<OpenClawTranscriptSafetyInspection> => {
+  let timeoutId: NodeJS.Timeout | null = null;
+  const timeoutPromise = new Promise<OpenClawTranscriptSafetyInspection>((_resolve, reject) => {
+    timeoutId = setTimeout(() => {
+      reject(new Error(`transcript safety inspection timed out after ${timeoutMs}ms.`));
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([inspectOpenClawTranscriptSafety(input), timeoutPromise]);
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
+  }
+};
+
 const formatTimingDuration = (startedAtMs?: number, endedAtMs?: number): string => {
   if (!startedAtMs || !endedAtMs) {
     return 'n/a';
@@ -4328,6 +4349,9 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   private static readonly GATEWAY_SESSION_DELETE_TIMEOUT_MS = 5_000;
   private static readonly PLAN_MODE_SAFETY_RECOVERY_AFTER_ABORT_FALLBACK_MS = 10_000;
   private static readonly PLAN_MODE_SAFETY_RECOVERY_AFTER_LIFECYCLE_END_MS = 1_500;
+  // 正常机器上 inspection 是 1–27ms；超时给到秒级只防文件系统过滤驱动级别的
+  // 数十秒挂死（2026-11-02 客户机 8db0b292 的 60–85 秒静默）。
+  private static readonly TRANSCRIPT_SAFETY_INSPECTION_TIMEOUT_MS = 1_500;
 
   private gatewayClient: GatewayClientLike | null = null;
   private gatewayClientVersion: string | null = null;
@@ -7897,11 +7921,39 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       return;
     }
 
-    const inspection = await inspectOpenClawTranscriptSafety({
-      stateDir: this.engineManager.getStateDir(),
-      agentId: options.agentId,
-      sessionKey: options.sessionKey,
-    });
+    // 安全检查是 advisory 的（Unknown 分支照常起跑），绝不允许它把整轮拖死。
+    // 2026-11-02 客户机 8db0b292：legacy sessions.json 恒不存在（8.1 布局下已迁
+    // 入 openclaw-agent.sqlite），本该微秒级 ENOENT 的 stat 被文件系统过滤驱动
+    // （杀软/索引）拖到 60–85 秒 —— 首条指令静默无响应，点重发才走到 chat.send。
+    // 超时按 Unknown 降级继续起跑，与下方 inconclusive 分支同语义。
+    let inspection: OpenClawTranscriptSafetyInspection;
+    const inspectionStartedAtMs = Date.now();
+    try {
+      inspection = await inspectOpenClawTranscriptSafetyWithTimeout(
+        {
+          stateDir: this.engineManager.getStateDir(),
+          agentId: options.agentId,
+          sessionKey: options.sessionKey,
+        },
+        OpenClawRuntimeAdapter.TRANSCRIPT_SAFETY_INSPECTION_TIMEOUT_MS,
+      );
+    } catch {
+      console.warn(
+        '[OpenClawRuntime] transcript safety inspection timed out after '
+        + `${OpenClawRuntimeAdapter.TRANSCRIPT_SAFETY_INSPECTION_TIMEOUT_MS}ms; `
+        + 'proceeding as inconclusive.',
+        `Session ${options.sessionId}.`,
+        `OpenClaw key ${options.sessionKey}.`,
+      );
+      return;
+    }
+    if (Date.now() - inspectionStartedAtMs > 1_000) {
+      console.warn(
+        '[OpenClawRuntime] transcript safety inspection was slow.',
+        `Session ${options.sessionId}.`,
+        `Elapsed ${Date.now() - inspectionStartedAtMs}ms.`,
+      );
+    }
 
     if (inspection.status === OpenClawTranscriptSafetyStatus.Unknown) {
       console.debug(
