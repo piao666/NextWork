@@ -37,6 +37,8 @@ export interface B2PreflightCallResult {
   error?: string;
   inputTokens?: number | null;
   outputTokens?: number | null;
+  /** OpenAI 兼容 finish_reason；`length` 表示输出被截断（需与原错误区分）。 */
+  finishReason?: string | null;
 }
 
 export interface B2AdvisoryDeps {
@@ -196,6 +198,8 @@ export const runB2Advisory = async (
     preflight_latency_ms: preflight.latencyMs,
     input_tokens: preflight.inputTokens ?? null,
     output_tokens: preflight.outputTokens ?? null,
+    finish_reason: preflight.finishReason ?? null,
+    ...(preflight.finishReason === 'length' ? { truncated: true } : {}),
   };
   trace.timing_ms = { ...(trace.timing_ms as object), preflight: preflight.latencyMs, total: Date.now() - startedAt };
   trace.outcome = commit.accepted ? (commit.finalSkill === null ? 'adopt_none' : 'adopt_laya') : 'keep_native';

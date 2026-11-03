@@ -158,6 +158,20 @@ describe('runB2Advisory — 时序、门控与 fail-open', () => {
     expect(result.trace).toMatchObject({ outcome: 'keep_native', preflight_error: 'preflight_timeout' });
   });
 
+  test('finish_reason 透传到 trace；length 截断标记 truncated 但仍 fail-open', async () => {
+    const ok = await runB2Advisory(baseDeps({
+      callPreflight: async () => ({ raw: acceptPptx, latencyMs: 900, finishReason: 'stop' }),
+    }), baseInput());
+    expect(ok.finalSkill).toBe('pptx');
+    expect(ok.trace).toMatchObject({ advisory: { finish_reason: 'stop' } });
+
+    const truncated = await runB2Advisory(baseDeps({
+      callPreflight: async () => ({ raw: '{"decision":"ACCEPT_LAYA","selected_skill_id":"ppt', latencyMs: 900, finishReason: 'length' }),
+    }), baseInput());
+    expect(truncated.finalSkill).toBeUndefined();
+    expect(truncated.trace).toMatchObject({ outcome: 'keep_native', parse_reject: 'malformed_response' });
+  });
+
   test('响应畸形 → 保留 Native', async () => {
     const result = await runB2Advisory(baseDeps({ callPreflight: async () => ({ raw: '{"decision":"ACCEPT_LAYA",', latencyMs: 300 }) }), baseInput());
     expect(result.finalSkill).toBeUndefined();

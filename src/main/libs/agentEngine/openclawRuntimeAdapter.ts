@@ -6667,19 +6667,25 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     }
   }
 
-  /** P6：tool-free Preflight 调用（主 Agent 模型；短超时，失败返回 null 让上层 fail-open）。 */
+  /**
+   * P6：tool-free Preflight 调用（主 Agent 模型；失败返回 null 让上层 fail-open）。
+   *
+   * 默认预算 4000ms：P6 人工测试的受控复放实测单次 2847ms，旧的 2500ms 会把
+   * 正常决策误判成超时（KEEP_NATIVE），污染"该采纳却没采纳"的统计。
+   */
   private async requestB2Preflight(proxyPort: string, messages: { system: string; user: string }): Promise<{
     raw: string | null;
     latencyMs: number;
     inputTokens?: number | null;
     outputTokens?: number | null;
+    finishReason?: string | null;
     error?: string;
   }> {
     const startedAt = Date.now();
     const model = (process.env.NEXTWORK_B2_PREFLIGHT_MODEL ?? '').trim();
-    const timeoutMs = Number(process.env.NEXTWORK_B2_PREFLIGHT_TIMEOUT_MS ?? '2500');
+    const timeoutMs = Number(process.env.NEXTWORK_B2_PREFLIGHT_TIMEOUT_MS ?? '4000');
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), Number.isFinite(timeoutMs) ? Math.max(500, timeoutMs) : 2500);
+    const timer = setTimeout(() => controller.abort(), Number.isFinite(timeoutMs) ? Math.max(500, timeoutMs) : 4000);
     try {
       const response = await fetch(`http://127.0.0.1:${proxyPort}/v1/chat/completions`, {
         method: 'POST',
@@ -6702,14 +6708,20 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         return { raw: null, latencyMs, error: `http_${response.status}` };
       }
       const payload = await response.json() as {
-        choices?: Array<{ message?: { content?: string } }>;
+        choices?: Array<{ message?: { content?: string }; finish_reason?: string }>;
         usage?: { prompt_tokens?: number; completion_tokens?: number };
       };
+      const finishReason = payload.choices?.[0]?.finish_reason ?? null;
+      if (finishReason === 'length') {
+        // 截断不是路由质量错误：记录原始 finish_reason，便于判断是否要调大预算。
+        console.warn('[B2Advisory] preflight output truncated (finish_reason=length); will keep Native unless JSON parses cleanly.');
+      }
       return {
         raw: payload.choices?.[0]?.message?.content ?? null,
         latencyMs,
         inputTokens: payload.usage?.prompt_tokens ?? null,
         outputTokens: payload.usage?.completion_tokens ?? null,
+        finishReason,
       };
     } catch (error) {
       return { raw: null, latencyMs: Date.now() - startedAt, error: error instanceof Error ? error.message : String(error) };
@@ -8644,7 +8656,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
                   skillIndex: routableSkillIndex,
                 }),
                 callPreflight: (messages) => this.requestB2Preflight(String(proxyPort), messages),
-                preflightTimeoutMs: () => Number(process.env.NEXTWORK_B2_PREFLIGHT_TIMEOUT_MS ?? '2500'),
+                preflightTimeoutMs: () => Number(process.env.NEXTWORK_B2_PREFLIGHT_TIMEOUT_MS ?? '4000'),
                 isMultiSkillRequired: (task: string) => looksLikeMultiSkillTask(task),
               }, {
                 task: effectivePrompt,
