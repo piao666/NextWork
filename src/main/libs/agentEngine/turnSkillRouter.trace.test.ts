@@ -164,8 +164,12 @@ describe('终选阶段的诊断状态', () => {
     expect(hit.result).toBe('docx');
     expect(hit.attempts[0].status).toBe(SkillRouteStatus.Ok);
     expect(hit.attempts[0].selectedId).toBe('docx');
-    expect(none.result).toBeNull();
+    // 2026-11-03 起「合法空判决」由 Stage2 空终选兜底接管：返回 shortlist 第一项，
+    // status 仍是 no_match（模型确实判了空），errorClass 标注来源。
+    expect(none.result).toBe('docx');
     expect(none.attempts[0].status).toBe(SkillRouteStatus.NoMatch);
+    expect(none.attempts[0].selectedId).toBe('docx');
+    expect(none.attempts[0].errorClass).toBe('stage2_empty_fallback');
   });
 
   test('越界 id 被拦截 → invalid_choice，返回值仍是 null（Native 回退不变）', async () => {

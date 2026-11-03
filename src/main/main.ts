@@ -6429,6 +6429,26 @@ const scheduleReload = (reason: string, webContents?: WebContents) => {
 // 确保应用程序只有一个实例
 const gotTheLock = app.requestSingleInstanceLock();
 
+const detectSandboxLaunchMarkers = (): string[] =>
+  [
+    'CODEX_SANDBOX_NETWORK_DISABLED',
+    'CODEX_TASK_WORKSPACE_VERIFYING_IDENTITY',
+    'CODEX_SANDBOX',
+    'DSH_SANDBOX_MODE',
+    'DSH_SESSION_ID',
+  ].filter((key) => Boolean(process.env[key]?.trim()));
+
+if (gotTheLock) {
+  const sandboxMarkers = detectSandboxLaunchMarkers();
+  if (sandboxMarkers.length > 0) {
+    console.warn(
+      `[Main] process was launched from a sandboxed shell (${sandboxMarkers.join(', ')}); ` +
+        'agent writes outside the allowed workspace roots will fail and the managed browser ' +
+        '(Chrome CDP) may fail to start. Launch manual test runs from a normal desktop shell.',
+    );
+  }
+}
+
 if (!gotTheLock) {
   app.quit();
 } else {

@@ -634,6 +634,23 @@ const MANAGED_OWNER_ALLOW_FROM = [
 
 const MANAGED_WEB_SEARCH_TOOL = 'web_search';
 /**
+ * `browser.noSandbox` 逃生开关（managed Chrome）。
+ *
+ * Chrome 自带沙箱初始化失败时会直接以 breakpoint 退出——minidump 里是
+ * `ExceptionCode=0x80000003`、只有 25 个模块、chrome.dll 都还没加载。在
+ * Windows 沙箱包（Codex/AppContainer）或受限服务账号里启动受管 Chrome 时
+ * 就是这个现象：浏览器进程起一下就崩，CDP 端口永远不通，最终报
+ * `Failed to start Chrome CDP on port 18881`。
+ *
+ * OpenClaw runtime 把配置 `browser.noSandbox: true` 翻译成 Chrome 的
+ * `--no-sandbox`（`buildOpenClawChromeLaunchArgs`），这也是 Playwright 启动
+ * Chrome 时默认带的参数。**只在显式设置环境变量时开启**：这是有意的安全
+ * 降级，不能跟着普通桌面启动一起生效。
+ */
+export const isManagedBrowserNoSandboxEnabled = (env: NodeJS.ProcessEnv = process.env): boolean =>
+  (env.NEXTWORK_BROWSER_NO_SANDBOX ?? '').trim() === '1';
+
+/**
  * Tools that administer the runtime or expose credentials/devices are not
  * part of a normal desktop work session. Keep this list at the config policy
  * boundary so Tool Search cannot make these tools reachable by discovery.
@@ -2965,6 +2982,7 @@ export class OpenClawConfigSync {
       ...commonConfig,
       defaultProfile: BrowserRuntimeProfile.Managed,
       headless: false,
+      ...(isManagedBrowserNoSandboxEnabled() ? { noSandbox: true } : {}),
       ...(extraArgs.length > 0 ? { extraArgs } : {}),
     };
   }

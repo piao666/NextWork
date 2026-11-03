@@ -57,6 +57,30 @@ const MAX_CANDIDATES = 3;
 const MAX_DESCRIPTION_CHARS = 320;
 
 /**
+ * Stage2「空终选」的兜底来源标记（判别式，按仓库约定用 `as const` 常量）。
+ *
+ * Stage2 是终审：模型看过 ≤3 个候选后回 `{"skillId":null}` —— 这是**合法判决**，
+ * 与「请求失败 / 超时 / 返不出 JSON」不是一回事（见 `requestRouterJsonOnce` 的
+ * 注释）。但 2026-11-02 的 P3 全量跑（34 组 / 74 轮）里，「Stage1 召回到候选、
+ * Stage2 却判空」的形态出现了两次：O08/T1（`["docx","pdf"]` → `[]`，Stage2
+ * status=no_match）与 E04/T2（`["pptx"]` → `[]`，Stage2 实际是**超时**，属于
+ * 「上游坏了」，不在本兜底的覆盖范围内）。终选为空时 adapter 会下发
+ * `skillFilter: []`，Gateway 把它读成「本轮不要技能」，模型反而看到全量技能目录
+ * —— 正是两段式路由想避免的形态。
+ *
+ * 触发条件只有一条：**Stage1 召回非空 + Stage2 合法回空**。请求失败 / 超时 /
+ * JSON 不成形一律不兜底 —— 那是上游坏了，兜底会把「静默错误」变成「错误路由」，
+ * 更难发现。
+ */
+export const TurnSkillRouteFallback = {
+  Stage2Empty: 'stage2_empty',
+} as const;
+export type TurnSkillRouteFallback = typeof TurnSkillRouteFallback[keyof typeof TurnSkillRouteFallback];
+
+/** 兜底接管时写进 trace 的 errorClass（status 仍是 `no_match`，两者合起来读）。 */
+const STAGE2_EMPTY_FALLBACK_ERROR_CLASS = 'stage2_empty_fallback';
+
+/**
  * 兜底腿的最小剩余预算。低于它就不再开下一腿。
  *
  * 为什么是「剩余预算」而不是「每腿各给 timeoutMs」：单段预算
@@ -426,7 +450,112 @@ function validateSelection(
   return candidates.some(candidate => candidate.id === parsed.skillId) ? parsed.skillId : null;
 }
 
-export async function routeTurnSkill(options: RouteTurnSkillOptions): Promise<string | null> {
+/** Stage2 空终选兜底时参与「主格式」判定的 Office 格式技能键。 */
+const FALLBACK_FORMAT_SKILL_IDS = ['docx', 'pdf', 'pptx', 'xlsx'] as const;
+type FallbackFormatSkillId = typeof FALLBACK_FORMAT_SKILL_IDS[number];
+const FALLBACK_FORMAT_SKILL_ID_SET: ReadonlySet<string> = new Set(FALLBACK_FORMAT_SKILL_IDS);
+
+/**
+ * 题目里点名各格式的常见说法。
+ *
+ * 只用来给**已经在 shortlist 里**的候选排序：既不参与召回，也不会把没进候选的
+ * 格式塞进来。刻意**不**收 `文档` / `表格` 这类泛称 —— 「把表格里的数据做成 PDF」
+ * 里的「表格」说的是输入介质，收进来会把兜底引向 xlsx，比不兜底更糟。只认无歧义
+ * 的写法：扩展名、英文格式名、以及中文里格式专属的词（演示文稿 / 幻灯片 /
+ * 工作簿 / 电子表格）。
+ */
+const FALLBACK_FORMAT_PROMPT_PATTERNS: Record<FallbackFormatSkillId, RegExp> = {
+  docx: /(?:\.docx\b|docx\b|\bword\b)/i,
+  pdf: /(?:\.pdf\b|pdf\b)/i,
+  pptx: /(?:\.pptx?\b|pptx?\b|\bpowerpoint\b|演示文稿|幻灯片)/i,
+  xlsx: /(?:\.xlsx?\b|xlsx?\b|\bexcel\b|工作簿|电子表格)/i,
+};
+
+function toFallbackFormat(skillId: string): FallbackFormatSkillId | null {
+  const normalized = skillId.trim().toLowerCase();
+  return FALLBACK_FORMAT_SKILL_ID_SET.has(normalized)
+    ? normalized as FallbackFormatSkillId
+    : null;
+}
+
+/**
+ * 题目里点名到的格式，按**首次出现位置**排序（只返回真的点名了的格式）。
+ *
+ * 位置相同（都命中同一 index）时按固定表顺序稳定排序，保证同一输入永远得到同一
+ * 个答案（兜底必须可复现，否则 trace 对不上）。
+ */
+function formatsMentionedInPrompt(prompt: string): FallbackFormatSkillId[] {
+  return FALLBACK_FORMAT_SKILL_IDS
+    .map((format, position) => ({
+      format,
+      position,
+      at: prompt.search(FALLBACK_FORMAT_PROMPT_PATTERNS[format]),
+    }))
+    .filter(entry => entry.at >= 0)
+    .sort((left, right) => (
+      left.at === right.at ? left.position - right.position : (left.at < right.at ? -1 : 1)
+    ))
+    .map(entry => entry.format);
+}
+
+/**
+ * Stage2 空终选时的兜底候选。纯函数、不抛。
+ *
+ * 规则（与 task-3 对齐）：
+ * 1. 默认取 shortlist **第一项** —— Stage1 的输出已按相关性排序；
+ * 2. shortlist 里含两种以上 Office 格式（docx / pdf / pptx / xlsx）时，改按
+ *    「题目主格式顺序」取第一个：prompt 里先点到的格式优先（例如
+ *    「同时产出 Word 和 PDF 两个文件」→ docx）；
+ * 3. prompt 一个格式都没点名、或点到的格式不在候选里 → 退回规则 1。
+ *
+ * 形状异常的条目（id 非字符串 / 空白）直接跳过：兜底本身绝不能把这一轮打挂
+ * （fail-open 优先于兜底成功）。
+ */
+export function selectStage2EmptyFallbackCandidate(
+  candidates: readonly TurnSkillIndexEntry[],
+  prompt: string,
+): TurnSkillIndexEntry | null {
+  const usable = candidates.filter(candidate => (
+    typeof candidate?.id === 'string' && candidate.id.trim() !== ''
+  ));
+  if (usable.length === 0) return null;
+  const first = usable[0];
+  const officeCandidates = usable.filter(candidate => toFallbackFormat(candidate.id) !== null);
+  const formats = new Set(officeCandidates.map(candidate => toFallbackFormat(candidate.id)));
+  // 单格式（或没有 Office 格式）时不存在「主格式」之争，按 Stage1 相关性取第一项。
+  if (formats.size < 2) return first;
+  // 多格式且题面点名了格式：按题面顺序取第一个命中的候选；一个都没点名 / 点到的
+  // 不在候选里 → 退回 Stage1 的相关性第一项。
+  for (const format of formatsMentionedInPrompt(prompt)) {
+    const hit = officeCandidates.find(candidate => toFallbackFormat(candidate.id) === format);
+    if (hit) return hit;
+  }
+  return first;
+}
+
+/**
+ * Stage2 终选结果（`routeTurnSkill` 的诊断版）。
+ *
+ * 为什么另开一个导出、而不是把 `routeTurnSkill` 的返回类型改成对象：调用方
+ * （`openclawRuntimeAdapter` 的 `selectedSkillId = await routeTurnSkill(...)`）与
+ * 既有的 trace / 不变性测试都按 `string | null` 消费。只为了多一个兜底标记就把
+ * 「加兜底」升级成跨模块签名改造，代价和风险都不值得。所以两者并存：
+ *   - `routeTurnSkill` → `string | null`，**语义与改造前完全一致**（兜底结果也走
+ *     这条返回值，所以调用方不改也能拿到兜底后的 skillId）；
+ *   - `routeTurnSkillDecision` → 本对象，额外带兜底来源，供 trace / 日志 / 测试用。
+ * 兜底只影响「选中哪个 id」，不改变任何既有字段的含义。
+ */
+export type TurnSkillRouteDecision = {
+  skillId: string | null;
+  /** 空终选兜底的来源标记；只有 Stage2 合法回空且被兜底接管时出现。 */
+  fallback?: TurnSkillRouteFallback;
+  /** 同上，布尔形态：本次结果是否由 Stage2 空终选兜底产生。 */
+  stage2Empty?: boolean;
+};
+
+export async function routeTurnSkillDecision(
+  options: RouteTurnSkillOptions,
+): Promise<TurnSkillRouteDecision> {
   const startedAtMs = Date.now();
   const candidates = options.candidates.slice(0, MAX_CANDIDATES);
   if (!options.prompt.trim() || candidates.length === 0 || !options.port || !options.model.trim()) {
@@ -440,7 +569,7 @@ export async function routeTurnSkill(options: RouteTurnSkillOptions): Promise<st
       latencyMs: Date.now() - startedAtMs,
       model: options.model,
     });
-    return null;
+    return { skillId: null };
   }
 
   const outcome = await requestRouterJson(options, ROUTER_PROMPT, {
@@ -461,14 +590,52 @@ export async function routeTurnSkill(options: RouteTurnSkillOptions): Promise<st
   } else {
     status = SkillRouteStatus.Ok;
   }
+  let decision: TurnSkillRouteDecision = { skillId: selected };
+  // ── Stage2 空终选兜底 ──────────────────────────────────────────────────
+  // 触发条件**只有一种**：Stage2 拿到了合法判决，判决是空，而 Stage1 已经召回了
+  // 非空候选。请求失败 / 超时 / JSON 不成形（`outcome.parsed === null`）一律不
+  // 兜底：那是上游坏了，这里兜底等于把「静默错误」变成「错误路由」。
+  // 越界 id（invalid_choice）同样不兜底：模型给了明确但非法的目标，说明它没糊涂
+  // 到「判空」，兜底反而会覆盖一个可诊断的错误。
+  if (outcome.parsed !== null && outcome.parsed.skillId === null) {
+    const fallbackCandidate = selectStage2EmptyFallbackCandidate(candidates, options.prompt);
+    if (fallbackCandidate) {
+      decision = {
+        skillId: fallbackCandidate.id,
+        fallback: TurnSkillRouteFallback.Stage2Empty,
+        stage2Empty: true,
+      };
+      // trace 侧的来源标注：status 保持 `no_match`（模型确实判了空），errorClass
+      // 说明这个 filter 是兜底来的 —— 别把这一轮读成「模型选中了它」。
+      errorClass = STAGE2_EMPTY_FALLBACK_ERROR_CLASS;
+      console.warn(
+        '[SkillRouter] stage2 returned no selection; falling back to a shortlisted candidate.',
+        `fallback=${TurnSkillRouteFallback.Stage2Empty}`,
+        `selected=${fallbackCandidate.id}`,
+        `candidates=${candidates.map(candidate => candidate.id).join(',')}`,
+      );
+    }
+  }
   emitAttempt(options, {
     stage: SkillRouteStage.Final,
     status,
     httpStatus: outcome.httpStatus,
     errorClass,
-    selectedId: selected,
+    selectedId: decision.skillId,
     latencyMs: Date.now() - startedAtMs,
     model: options.model,
   });
-  return selected;
+  return decision;
+}
+
+/**
+ * 兼容入口：终选结果只取 id。
+ *
+ * 返回值语义与加兜底前逐字节一致（`string | null`），只是「Stage1 有候选 +
+ * Stage2 合法回空」这一格现在会给出兜底 id 而不是 null。需要看兜底来源的调用方
+ * 用 `routeTurnSkillDecision`。
+ */
+export async function routeTurnSkill(options: RouteTurnSkillOptions): Promise<string | null> {
+  const decision = await routeTurnSkillDecision(options);
+  return decision.skillId;
 }

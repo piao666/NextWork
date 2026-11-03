@@ -4097,3 +4097,10 @@ describe('resolveModelSourceForOpenClawProvider', () => {
     expect(resolveModelSourceForOpenClawProvider('')).toBeUndefined();
   });
 });
+
+test('managed browser no-sandbox escape hatch is opt-in via env only', async () => {
+  const { isManagedBrowserNoSandboxEnabled } = await import('./openclawConfigSync');
+  expect(isManagedBrowserNoSandboxEnabled({} as NodeJS.ProcessEnv)).toBe(false);
+  expect(isManagedBrowserNoSandboxEnabled({ NEXTWORK_BROWSER_NO_SANDBOX: '0' } as NodeJS.ProcessEnv)).toBe(false);
+  expect(isManagedBrowserNoSandboxEnabled({ NEXTWORK_BROWSER_NO_SANDBOX: '1' } as NodeJS.ProcessEnv)).toBe(true);
+});

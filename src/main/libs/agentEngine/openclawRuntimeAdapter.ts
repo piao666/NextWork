@@ -26,6 +26,7 @@ import {
   type AgentBrowserToolEvent,
   AgentBrowserToolPhase,
   type BrowserControlGatewayRequest,
+  BrowserControlRequestMethod,
   OpenClawBrowserGatewayMethod,
 } from '../../../shared/browserWebAccess/constants';
 import {
@@ -172,6 +173,15 @@ import {
   findReusableCommittedAssistantMessageId,
   findReusableFinalAssistantMessageId,
 } from './assistantMessageReconciliation';
+import {
+  buildBrowserTabBinding,
+  extractBrowserTabTargetId,
+  isBrowserRunTabBindingEnabled,
+} from './browserRunTabBinding';
+import {
+  persistBrowserScreenshot,
+  resolveBrowserScreenshotTarget,
+} from './browserScreenshotPersist';
 import {
   resolveChannelSessionNextStatus,
   resolveChannelSessionTerminalStatus,
@@ -388,6 +398,8 @@ const GATEWAY_READY_TIMEOUT_MS = 90_000;
 // 这里给浏览器服务自己的操作截止时间留足余量；15s 会让首次 /profiles、/ 请求
 // 在冷启动时提前返回 "request deadline exceeded"。RPC 层再加 5s slack。
 const BROWSER_GATEWAY_REQUEST_TIMEOUT_MS = 30_000;
+/** 每轮开/关浏览器 tab 的短超时：这是对话关键路径上的额外一跳，失败就退回共享 tab。 */
+const BROWSER_RUN_TAB_OPEN_TIMEOUT_MS = 5_000;
 const BROWSER_GATEWAY_REQUEST_TIMEOUT_SLACK_MS = 5_000;
 const FINAL_HISTORY_SYNC_LIMIT = 50;
 const CHANNEL_SESSION_DISCOVERY_LIMIT = 200;
@@ -1346,6 +1358,16 @@ type ActiveTurn = {
   toolUseMessageIdByToolCallId: Map<string, string>;
   toolResultMessageIdByToolCallId: Map<string, string>;
   toolResultTextByToolCallId: Map<string, string>;
+  /**
+   * Arguments as seen on the tool `start` event, keyed by tool call id.
+   *
+   * The gateway's `result` events do not always carry `args` (the exec/CLI
+   * path omits them), yet the repeat guards below compare *arguments*. Without
+   * this cache every consecutive `exec` result looked byte-identical and a
+   * legitimate run of 20+ shell commands got stopped as a "verbatim replay"
+   * (P3 run, 2026-11-02: O01/T1 and O02/T1 both died at the 20th exec).
+   */
+  toolInputByToolCallId: Map<string, unknown>;
   /** Tool call ids that already produced a final (phase=result) outcome. */
   toolResultFinalizedToolCallIds: Set<string>;
   /**
@@ -2332,6 +2354,30 @@ const normalizeToolFailureText = (text: string): string => {
  */
 export const buildToolArgsSignature = (toolName: string, args: unknown): string =>
   `${toolName.toLowerCase()}|${sha256Hex(stableStringify(args))}`;
+
+/**
+ * Arguments to use when judging whether a call was replayed verbatim.
+ *
+ * The gateway's `result` event does not always carry `args` — the exec/CLI
+ * execution path emits `{ toolCallId, phase, name, result }` only. Falling back
+ * to `undefined` made `buildToolArgsSignature` return one constant for every
+ * such call, so 8 consecutive `exec` results looked like a verbatim replay and
+ * 20 of them hard-stopped the turn (2026-11-02 P3 run: O01/T1, O02/T1). The
+ * `start` event always carries the arguments, so the turn caches them and the
+ * result-phase guards read them from there.
+ *
+ * Returns `null` when neither side has arguments: identity is then unknowable
+ * and the caller must NOT count the call as a repeat.
+ */
+export const resolveToolIdentityArgs = (
+  eventArgs: unknown,
+  startedArgs: unknown,
+): Record<string, unknown> | null => {
+  if (isRecord(eventArgs)) {
+    return eventArgs;
+  }
+  return isRecord(startedArgs) ? startedArgs : null;
+};
 
 /**
  * WIDE track — identity of the failure: which tool, whether it was a transport
@@ -4442,6 +4488,12 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    * USER_TURN_START_GRACE_MS 保鲜期，不做显式清理，过期即等同于不存在。
    */
   private readonly userTurnStartedAtMs = new Map<string, number>();
+
+  /**
+   * 每轮浏览器 tab 绑定（P3 并发隔离）：sessionId → `/tabs/open` 拿到的 targetId。
+   * 仅用于轮结束时关闭该 tab；没绑定成功的轮不出现在这里。
+   */
+  private readonly browserRunTabTargetBySession = new Map<string, string>();
   /**
    * 被挂起的「自愈中」定时任务失败，key = 本地会话 id（见
    * holdSelfHealingCronFailure）。持有窗口由 `timer` 兜底；窗口内同会话下一轮
@@ -6562,6 +6614,99 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       },
       { timeoutMs: browserTimeoutMs + BROWSER_GATEWAY_REQUEST_TIMEOUT_SLACK_MS },
     );
+  }
+
+  /**
+   * 为一轮创建专属浏览器 tab，并返回 `chat.send.toolBindings.browser` 绑定对象。
+   *
+   * 为什么需要：managed browser 是「一个 profile 一个 Chrome」，工具不带
+   * `targetId` 时 runtime 用 profile 级全局 `lastTargetId` 兜底；并发会话会互相
+   * 覆盖页面（P3 实测 B01 读到 B03 的页面）。runtime 支持按轮钉 tab，但需要客户端
+   * 在 `chat.send` 里显式下发 `toolBindings.browser`。
+   *
+   * 失败一律 fail-open：拿不到 tab 就返回 null，本轮退回旧行为（共享标签页），
+   * 绝不因为隔离失败而阻断对话。
+   */
+  private async ensureBrowserRunTabBinding(sessionId: string): Promise<Record<string, unknown> | null> {
+    if (!isBrowserRunTabBindingEnabled()) {
+      return null;
+    }
+    try {
+      const opened = await this.requestBrowserControl({
+        method: BrowserControlRequestMethod.Post,
+        path: '/tabs/open',
+        body: { url: 'about:blank' },
+        timeoutMs: BROWSER_RUN_TAB_OPEN_TIMEOUT_MS,
+      });
+      const targetId = extractBrowserTabTargetId(opened);
+      if (!targetId) {
+        console.warn(`[OpenClawRuntime] browser tab binding skipped for ${sessionId}: /tabs/open returned no targetId.`);
+        return null;
+      }
+      this.browserRunTabTargetBySession.set(sessionId, targetId);
+      console.debug(`[OpenClawRuntime] browser tab binding for ${sessionId}: targetId=${targetId}`);
+      return buildBrowserTabBinding(targetId);
+    } catch (error) {
+      console.warn('[OpenClawRuntime] browser tab binding failed; falling back to the shared tab.', error);
+      return null;
+    }
+  }
+
+  /** 轮结束时尽力关掉本轮专属 tab（失败只记日志，不改会话状态）。 */
+  private releaseBrowserRunTab(sessionId: string): void {
+    const targetId = this.browserRunTabTargetBySession.get(sessionId);
+    if (!targetId) {
+      return;
+    }
+    this.browserRunTabTargetBySession.delete(sessionId);
+    void this.requestBrowserControl({
+      method: BrowserControlRequestMethod.Post,
+      path: '/tabs/close',
+      body: { targetId },
+      timeoutMs: BROWSER_RUN_TAB_OPEN_TIMEOUT_MS,
+    }).catch((error: unknown) => {
+      console.debug('[OpenClawRuntime] browser run tab close skipped.', error);
+    });
+  }
+
+  /**
+   * 把 browser `action=screenshot` 的结果按模型请求的 `path` 落盘（P3 修复）。
+   *
+   * 上游 runtime 的 screenshot 只把图存进 `state/media/outbound` 并返回媒体路径，
+   * 不落实模型传的 `path`；P3 测试里后续 exec 校验因此报 `NOT FOUND`，模型只能
+   * 自己从 outbound 目录搬。这里在适配器侧补一次复制：不改 vendor，保持升级安全。
+   *
+   * 幂等性与时序：结果事件可能重复投递，用 `persistAttemptedToolCallIds` 去重；
+   * 复制是异步的（不阻塞事件处理），失败只记 warn，不影响本轮。
+   */
+  private persistBrowserScreenshotIfRequested(
+    turn: ActiveTurn,
+    toolCallId: string,
+    toolNameRaw: string,
+    data: unknown,
+  ): void {
+    try {
+      const record = isRecord(data) ? data : {};
+      if (!isRecord(record.result)) {
+        return;
+      }
+      const args = record.args ?? turn.toolInputByToolCallId.get(toolCallId);
+      const target = resolveBrowserScreenshotTarget(toolNameRaw, args, record.result);
+      if (!target.shouldPersist) {
+        return;
+      }
+      void persistBrowserScreenshot(target).then((result) => {
+        if (result.copied) {
+          console.debug(`[OpenClawRuntime] browser screenshot persisted: ${result.path} (${result.bytes ?? '?'} bytes)`);
+        } else if (result.error) {
+          console.warn(`[OpenClawRuntime] browser screenshot persist failed: ${result.path}`, result.error);
+        }
+      }).catch((error: unknown) => {
+        console.warn('[OpenClawRuntime] browser screenshot persist threw.', error);
+      });
+    } catch (error) {
+      console.warn('[OpenClawRuntime] browser screenshot resolve failed.', error);
+    }
   }
 
   /**
@@ -9336,6 +9481,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       toolUseMessageIdByToolCallId: new Map(),
       toolResultMessageIdByToolCallId: new Map(),
       toolResultTextByToolCallId: new Map(),
+      toolInputByToolCallId: new Map(),
       toolResultFinalizedToolCallIds: new Set(),
       consecutiveToolErrorCount: 0,
       lastToolFailureCount: 0,
@@ -9383,7 +9529,15 @@ this.logAssistantModelLabel(
     // 需要原始 params 挂到 pendingChatSendReflush 供恢复后重发。
     let chatSendParams: Record<string, unknown>;
     try {
-      console.log('[OpenClawRuntime] chat.send params:', { sessionKey, messageLength: outboundMessage.length, runId });
+      console.log('[OpenClawRuntime] chat.send params:', {
+        sessionKey,
+        messageLength: outboundMessage.length,
+        runId,
+        // 每轮一行：技能过滤下发值（undefined = 不传、[] = 明确无技能）。
+        // 与 gateway 侧 [skill-filter-turn] 行按 runId 对齐，用于计算 Skill Injection Rate。
+        skillFilter: turnSkillIds ?? null,
+        skillFilterSent: turnSkillIds !== undefined,
+      });
       console.log('[OpenClawRuntime] chat.send imageAttachments diagnosis:', {
         ...getCoworkImageAttachmentDiagnostics(options.imageAttachments),
         imageAttachmentsDetail: options.imageAttachments?.map(img => ({
@@ -9434,6 +9588,12 @@ this.logAssistantModelLabel(
         ...(attachments ? { attachments } : {}),
       };
       chatSendParams = chatSendParamsValue;
+      // P3 并发隔离：给本轮开一个专属 tab 并把工具钉在上面（runtime 的
+      // applyBrowserTabToolBinding 会拒绝模型覆盖 targetId）。失败则 fail-open。
+      const browserRunTabBinding = await this.ensureBrowserRunTabBinding(sessionId);
+      if (browserRunTabBinding) {
+        chatSendParams.toolBindings = { browser: browserRunTabBinding };
+      }
       assertOpenClawChatSendPayloadWithinLimit(sessionId, chatSendParams, attachments);
       // Native 只读 Trace（P1/G3）：dispatch 冻结点。位置与 shadow 冻结一致
       // （payload 已终态、chat.send 尚未发出），但两者互相独立：关 shadow 不影响它，
@@ -14804,6 +14964,10 @@ this.logAssistantModelLabel(
         },
       });
       turn.toolUseMessageIdByToolCallId.set(toolCallId, toolUseMessage.id);
+      // Keep the call's arguments: result events from the exec/CLI path omit
+      // `args`, and the repeat guards below would otherwise treat every
+      // consecutive call of that tool as byte-identical.
+      turn.toolInputByToolCallId.set(toolCallId, data.args);
       this.emit('message', sessionId, toolUseMessage);
       this.turnHistorySync.scheduleThinking(sessionId, toolCallId);
 
@@ -14880,6 +15044,10 @@ this.logAssistantModelLabel(
       const previous = turn.toolResultTextByToolCallId.get(toolCallId) ?? '';
       const isError = resolveToolEventIsError(data);
       const finalContent = incoming.trim() ? incoming : previous;
+      // P3 修复：内置 browser 的 screenshot 忽略模型给的 path，图实际落在
+      // state/media/outbound；这里按模型请求的 path 再复制一份，避免后续
+      // exec 校验 NOT FOUND。result 事件可能不带 args，用 start 事件缓存兜底。
+      this.persistBrowserScreenshotIfRequested(turn, toolCallId, toolNameRaw, data);
       if (isOpenClawToolLoopBlockedResultText(finalContent)) {
         turn.toolLoopBlockReason = finalContent.trim().slice(0, 400);
       }
@@ -15063,10 +15231,13 @@ this.logAssistantModelLabel(
       turn.lastToolFailureSignature === signature ? turn.lastToolFailureCount + 1 : 1;
     turn.lastToolFailureSignature = signature;
 
-    const argsSignature = buildToolArgsSignature(toolNameRaw, args);
-    turn.lastToolArgsFailureCount =
-      turn.lastToolArgsSignature === argsSignature ? turn.lastToolArgsFailureCount + 1 : 1;
-    turn.lastToolArgsSignature = argsSignature;
+    const failureIdentityArgs = resolveToolIdentityArgs(args, turn.toolInputByToolCallId.get(toolCallId));
+    if (failureIdentityArgs) {
+      const argsSignature = buildToolArgsSignature(toolNameRaw, failureIdentityArgs);
+      turn.lastToolArgsFailureCount =
+        turn.lastToolArgsSignature === argsSignature ? turn.lastToolArgsFailureCount + 1 : 1;
+      turn.lastToolArgsSignature = argsSignature;
+    }
 
     if (turn.lastToolFailureCount < resolveMaxIdenticalToolFailures()) {
       return;
@@ -15134,7 +15305,13 @@ this.logAssistantModelLabel(
     args: unknown,
     resultText: string,
   ): boolean {
-    const argsSignature = buildToolArgsSignature(toolNameRaw, args);
+    const identityArgs = resolveToolIdentityArgs(args, turn.toolInputByToolCallId.get(toolCallId));
+    if (!identityArgs) {
+      // No arguments on either the result or the start event: identity is
+      // unknowable, so this must not be counted as a repeat.
+      return false;
+    }
+    const argsSignature = buildToolArgsSignature(toolNameRaw, identityArgs);
     turn.lastToolArgsRepeatCount =
       turn.lastToolArgsRepeatSignature === argsSignature ? turn.lastToolArgsRepeatCount + 1 : 1;
     turn.lastToolArgsRepeatSignature = argsSignature;
@@ -19564,6 +19741,7 @@ this.logAssistantModelLabel(
     if (completedNormally) {
       this.refreshContinuityCapsule(sessionId, ContinuityCapsuleSource.PostRun);
     }
+    this.releaseBrowserRunTab(sessionId);
     this.activeTurns.delete(sessionId);
     setCoworkProxySessionId(null);
     if (completedNormally) {
@@ -19825,6 +20003,7 @@ this.logAssistantModelLabel(
       toolUseMessageIdByToolCallId: new Map(),
       toolResultMessageIdByToolCallId: new Map(),
       toolResultTextByToolCallId: new Map(),
+      toolInputByToolCallId: new Map(),
       toolResultFinalizedToolCallIds: new Set(),
       consecutiveToolErrorCount: 0,
       lastToolFailureCount: 0,
