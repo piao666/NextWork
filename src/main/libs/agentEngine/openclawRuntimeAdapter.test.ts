@@ -10575,6 +10575,140 @@ test('a long visible final that reports completion still completes without a re-
   }
 });
 
+// 2026-11-03 客户机 95223 现场（会话 3b8380f3，kimi-k2.6）：整轮**零 tool call**，
+// 8018 字符分析式文本在半句「让我重新看用户的原话：」处戛然而止——stopReason=stop
+// （上游 completions 流干净收流丢了 finish_reason，openai-stop-reason 把 null 映射成
+// stop）、无错误文本、无 system 提示，整轮以「正常完成」静默收工，用户看到
+// 「对话自动断开」。上面 1022 那道承诺句防线要求 hasTurnToolWork，零工具轮直接放行
+// —— 修复：零工具时改看可见文本长度（≥ ZERO_TOOL_DEFERRED_PROMISE_MIN_CHARS）。
+test('a zero-tool turn ending mid-analysis on a long promise re-drives the turn', async () => {
+  vi.useFakeTimers();
+  try {
+    // 现场是 8018 字符；判据只看长度门槛与尾部窗口，这里重复铺满到 >1000 并保证
+    // 戛然而止的承诺句就落在尾部。
+    const promiseTail = (
+      '用户反馈两个问题：\n'
+      + '1. 图1（具身大脑训练平台）的 shot-grid 也是 4 张图，当前是 4 列，需要改成 2×2。\n'
+      + '2. 图2（具身大脑部署平台）内容缺失——看截图，部署平台的 shot-grid 似乎只有 3 张图。\n\n'
+    ).repeat(18).trimEnd()
+      + '\n\n让我重新看用户的原话：「图1这个地方也是一样，改成2*2，图2内容缺失」。';
+    expect(promiseTail.length).toBeGreaterThan(1_000);
+
+    // 整轮零工具：history 只有 user 消息，turn 的三个 tool map 一个都不填。
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '图1这个地方也是一样，改成2*2，图2内容缺失', timestamp: 1, metadata: {} },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    const completeSpy = vi.fn();
+    const errorSpy = vi.fn();
+
+    const retryAdapter = adapter as unknown as {
+      runTurn(sessionId: string, prompt: string, options: Record<string, unknown>): Promise<void>;
+      syncFinalAssistantWithHistory(): Promise<void>;
+    };
+    const runTurnSpy = vi.spyOn(retryAdapter, 'runTurn').mockResolvedValue();
+    vi.spyOn(retryAdapter, 'syncFinalAssistantWithHistory').mockResolvedValue();
+
+    session.status = 'running';
+    adapter.on('complete', completeSpy);
+    adapter.on('error', errorSpy);
+    const turn = createActiveTurn(session.id, sessionKey, 'run-zero-tool-promise');
+    turn.model = 'lobsterai-server/deepseek-v4.1-flash';
+    turn.autoFailover = {
+      prompt: '图1这个地方也是一样，改成2*2，图2内容缺失',
+      options: {},
+      triedModels: [],
+    };
+    adapter.activeTurns.set(session.id, turn);
+    adapter.sessionIdByRunId.set('run-zero-tool-promise', session.id);
+    adapter.rememberSessionKey(session.id, sessionKey);
+
+    adapter.handleChatEvent({
+      state: 'final',
+      runId: 'run-zero-tool-promise',
+      sessionKey,
+      message: { role: 'assistant', content: promiseTail },
+    }, 1);
+    await Promise.resolve();
+    await Promise.resolve();
+    // 零工具 + 长文本 + 无流式历史 ⇒ handleChatFinal 先走
+    // emitFallbackAssistantStream（24ms 分片、最长 4.5s 的模拟流式），之后才是
+    // 重试的 1s 指数退避 —— 一次推进全部覆盖（同 3996 行既有用例的 31s 款式）。
+    await vi.advanceTimersByTimeAsync(31_000);
+
+    expect(runTurnSpy).toHaveBeenCalledOnce();
+    expect(runTurnSpy).toHaveBeenCalledWith(
+      session.id,
+      expect.stringContaining('从中断处继续'),
+      expect.objectContaining({
+        skipInitialUserMessage: true,
+        turnRetrySameModelAttempts: 1,
+      }),
+    );
+    expect(session.status).toBe('running');
+    expect(completeSpy).not.toHaveBeenCalled();
+    expect(errorSpy).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+// 反面（防误伤，门槛的存在理由）：零工具轮的**短答案**以「接下来…」这类服务句收尾
+// （将来时引导词会误命中），但文本不足千字——那是正常的完整答复，不该白追一轮。
+// 门槛的具体取值分析见 ZERO_TOOL_DEFERRED_PROMISE_MIN_CHARS 常量注释。
+test('a zero-tool short answer ending in a service promise still completes without a re-drive', async () => {
+  vi.useFakeTimers();
+  try {
+    const shortAnswer = '已把图1的 shot-grid 改成 2×2。桌面端两列、平板和手机单列。'
+      + '刷新页面即可生效。接下来如需调整其他区块，直接截图发我。';
+    expect(shortAnswer.length).toBeLessThan(1_000);
+
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '改成2*2', timestamp: 1, metadata: {} },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    const completeSpy = vi.fn();
+
+    const retryAdapter = adapter as unknown as {
+      runTurn(sessionId: string, prompt: string, options: Record<string, unknown>): Promise<void>;
+      syncFinalAssistantWithHistory(): Promise<void>;
+    };
+    const runTurnSpy = vi.spyOn(retryAdapter, 'runTurn').mockResolvedValue();
+    vi.spyOn(retryAdapter, 'syncFinalAssistantWithHistory').mockResolvedValue();
+
+    session.status = 'running';
+    adapter.on('complete', completeSpy);
+    const turn = createActiveTurn(session.id, sessionKey, 'run-zero-tool-short');
+    turn.model = 'lobsterai-server/deepseek-v4.1-flash';
+    turn.autoFailover = {
+      prompt: '改成2*2',
+      options: {},
+      triedModels: [],
+    };
+    adapter.activeTurns.set(session.id, turn);
+    adapter.sessionIdByRunId.set('run-zero-tool-short', session.id);
+    adapter.rememberSessionKey(session.id, sessionKey);
+
+    adapter.handleChatEvent({
+      state: 'final',
+      runId: 'run-zero-tool-short',
+      sessionKey,
+      message: { role: 'assistant', content: shortAnswer },
+    }, 1);
+    await Promise.resolve();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(2_000);
+
+    expect(runTurnSpy).not.toHaveBeenCalled();
+    expect(completeSpy).toHaveBeenCalledWith(session.id, 'run-zero-tool-short');
+    expect(session.status).toBe('completed');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 // 预算烧完之后**不能什么都不留下**（2026-10-22 补，用户口径「先自动重试3次，失败再友好提示」）。
 //
 // 这条链路与别的失败出口根本不同：引擎报 isError=false，会话里一条错误都没有 —— 所以

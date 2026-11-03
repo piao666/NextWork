@@ -4346,6 +4346,22 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   private static readonly VISIBLE_FINAL_LARGE_TOOL_CONFIRMATION_GRACE_MS = 8_000;
   private static readonly VISIBLE_FINAL_TOOL_RESULT_CHAR_THRESHOLD = 20_000;
   private static readonly VISIBLE_FINAL_SHORT_TEXT_CHAR_THRESHOLD = 600;
+  /**
+   * 承诺句自愈防线的「零工具轮」分支门槛（2026-11-03 客户机 95223 现场新增）：
+   * 整轮一个 tool call 都没有时，可见文本至少要这么长才按「中途死」追一轮。
+   *
+   * 现场是 kimi-k2.6 的零工具轮：8018 字符分析式文本在半句「让我重新看用户的原话：」
+   * 处戛然而止，stopReason / errorMessage / system 提示一概没有，整轮以「正常完成」
+   * 静默收工——用户看到的就是「对话自动断开」。上游（completions 流）干净收流却
+   * 不带 finish_reason 时，transport 会把 null 映射成 stop（openai-stop-reason.ts），
+   * 客户端在 stopReason 层面拿不到任何信号，兜底只能落在这一层。
+   *
+   * 门槛取 1000：短问答的完整答案偶尔以「接下来如需调整告诉我」这类服务句结尾
+   * （会误命中将来时引导词），但极少超过千字；而「长分析写到一半死掉」的形态
+   * （现场 8018 字符）必然远超。宁可漏判少追一轮，不可给完整答案白追一轮——
+   * 与 looksLikeDeferredExecutionPromise 既有「取窄更安全」的取舍一致。
+   */
+  private static readonly ZERO_TOOL_DEFERRED_PROMISE_MIN_CHARS = 1_000;
   private static readonly GATEWAY_SESSION_DELETE_TIMEOUT_MS = 5_000;
   private static readonly PLAN_MODE_SAFETY_RECOVERY_AFTER_ABORT_FALLBACK_MS = 10_000;
   private static readonly PLAN_MODE_SAFETY_RECOVERY_AFTER_LIFECYCLE_END_MS = 1_500;
@@ -12979,6 +12995,45 @@ this.logAssistantModelLabel(
   }
 
   /**
+   * BUG-007（2026-11-03）：按时间窗查某次 cron run 实际用的模型（本地会话消息侧）。
+   *
+   * 背景：引擎 run entry 的 `model` 只在正路 finalize 写入，重试轮 / 恢复轮可以缺；
+   * 而本地会话消息的模型标签是全的（`chat.final-persist` / `usage-event` /
+   * `cron-history-reconcile` 三个写入方都收敛到「实际产出模型优先」——见
+   * syncUsageMetadata 里「The reported model wins on purpose」的注释）。运行历史
+   * 的「模型列」为空时由 CronJobService 用本方法回填，窗口两侧的容差在那里定
+   * （RUN_MODEL_WINDOW_LEAD/LAG_MS）。
+   *
+   * 取窗口内**最后一条**带模型标签的 assistant 消息（从后往前找）——一轮 run 的
+   * final 消息在最尾；中间被工具轮换过模型的话，最后一次写入的就是实际生效的。
+   * 窗口内一条都找不到 / 会话不存在 → null（调用方宁缺勿错）。
+   */
+  getCronRunModelFromSessionWindow(
+    sessionId: string,
+    startedAtMs: number,
+    finishedAtMs: number,
+  ): string | null {
+    if (!sessionId || !Number.isFinite(startedAtMs) || !Number.isFinite(finishedAtMs)) return null;
+    let messages;
+    try {
+      // 全量读，走与 cron-history 对账同一条链（getAllConversationMessages），
+      // 不受 30 条内存页窗口的影响。
+      messages = this.store.getAllConversationMessages(sessionId);
+    } catch {
+      return null;
+    }
+    if (!Array.isArray(messages)) return null;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const message = messages[i];
+      if (!message || message.type !== 'assistant') continue;
+      if (message.timestamp < startedAtMs || message.timestamp > finishedAtMs) continue;
+      const model = (message.metadata as Record<string, unknown> | undefined)?.model;
+      if (typeof model === 'string' && model.trim()) return model;
+    }
+    return null;
+  }
+
+  /**
    * 往指定会话写「额度用尽」那条。
    *
    * 2026-10-19 返回值收成 void：唯一读它的是开发构建那个调试面板，面板已随那一轮调试
@@ -16604,9 +16659,20 @@ this.logAssistantModelLabel(
     // 一个字都不做，整轮静默收工；现场用户两次都是自己猜着发「继续」才推动的，
     // 而「继续」恰恰是有效的。这里把它接进既有预算 —— 重发的是
     // buildTurnRecoveryPrompt 包出来的「从中断处继续」，不是重放（依据同 10-20 那条注释）。
+    //
+    // 2026-11-03（客户机 95223，会话 3b8380f3）：整轮**零工具**也会以同一形态死掉 ——
+    // 新 turn 第一跳即死，8018 字符分析中途戛然而止，stopReason=stop（上游收流丢了
+    // finish_reason，openai-stop-reason 把 null 映射成 stop）、无错误文本、无 system 提示，
+    // 用户看到「对话自动断开」。上面 hasTurnToolWork 那道与条件会把这种轮直接放过去
+    // （1022/1029 两道防线都只认「本轮有工具工作」）。放行方式：零工具时改看**文本长度**
+    // （≥ ZERO_TOOL_DEFERRED_PROMISE_MIN_CHARS，含误伤分析见常量注释），有工具时维持
+    // 原判据。无论死因是上游掐流还是思考泄漏后自终止，「最终可见文本是进行时分析、
+    // 无 tool call、无结论」形态下重发「从中断处继续」都有效（1022 现场实测同理）。
     if (
       !turn.stopRequested
-      && this.hasTurnToolWork(sessionId, turn)
+      && (this.hasTurnToolWork(sessionId, turn)
+        || visibleFinalTextForDecision.trim().length
+          >= OpenClawRuntimeAdapter.ZERO_TOOL_DEFERRED_PROMISE_MIN_CHARS)
       && looksLikeDeferredExecutionPromise(visibleFinalTextForDecision)
     ) {
       if (this.maybeAutoRetryTurn(sessionId, turn, { stalledWithoutToolCall: true })) {
