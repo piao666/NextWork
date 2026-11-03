@@ -325,6 +325,80 @@ function patchDingtalkTargetPrefixValidation(channelPath, label, log) {
   log(`Patched ${label}: outbound sends now reject unrecognized target prefixes`);
 }
 
+/**
+ * BUG-002（2026-11-03）：钉钉超长消息拆条后截断/丢块。
+ *
+ * 症状：任务产出超长 markdown（存在远超 2000 字符的单行，如长段落、表格行）时，
+ * 消息被拆成两条，第二条内容被截断或整条丢失。
+ *
+ * 根因：outbound.chunker 的贪心累积分只在行间接缝处切——testChunk 超限时把
+ * currentChunk 推出去、`currentChunk = line` 原样接收。**单行自身超过 limit 时
+ * 没有任何切分**，这一块 chunk 以超限长度原样发出，被钉钉 API 拒收或截断。
+ *
+ * 修复：行超限时先 flush 累积块，再按 limit 硬切成多个 slice，保证任何 chunk
+ * 都不超限；多行块的接缝贪心逻辑不动。打在 src/channel.ts 与 dist/runtime-*.mjs
+ * 双份（两处 chunker 同源）。
+ */
+function patchDingtalkChunker(channelPath, label, log) {
+  if (!fs.existsSync(channelPath)) {
+    return;
+  }
+
+  let src = fs.readFileSync(channelPath, 'utf8');
+  const patchMarker = 'dingtalk_chunker_hard_split_patch';
+  if (src.includes(patchMarker)) {
+    log(`${label} chunker hard-split patch already applied, skipping`);
+    return;
+  }
+
+  // 锚点：chunker 函数体整体（chunker: 到 chunkerMode 行）。src（4 空格缩进）
+  // 与 dist（tab 缩进）形态不同，缩进用捕获组自适应；函数体内没有 chunkerMode
+  // 字样，非贪婪到第一个 chunkerMode 即为函数终点（尾随逗号在替换串里还原）。
+  const pattern = /([ \t]*)chunker: \(text, limit\) => \{[\s\S]*?\n([ \t]*)chunkerMode: "markdown",/;
+  const match = src.match(pattern);
+  if (!match) {
+    log(`${label}: chunker pattern not found, skipping hard-split patch`);
+    return;
+  }
+
+  const eol = src.includes('\r\n') ? '\r\n' : '\n';
+  const indent = match[1];
+  const inner = indent + '  ';
+  const replacement = [
+    `${indent}chunker: (text, limit) => {`,
+    `${inner}/* ${patchMarker} — BUG-002: lines longer than the limit used to pass`,
+    `${inner} * through un-split (currentChunk = line), yielding an over-limit chunk`,
+    `${inner} * the DingTalk API rejects or truncates. Hard-slice such lines instead. */`,
+    `${inner}const chunks = [];`,
+    `${inner}const lines = text.split("\\n");`,
+    `${inner}let currentChunk = "";`,
+    `${inner}for (const line of lines) {`,
+    `${inner}  if (line.length > limit) {`,
+    `${inner}    if (currentChunk) chunks.push(currentChunk);`,
+    `${inner}    currentChunk = "";`,
+    `${inner}    for (let i = 0; i < line.length; i += limit) {`,
+    `${inner}      chunks.push(line.slice(i, i + limit));`,
+    `${inner}    }`,
+    `${inner}    continue;`,
+    `${inner}  }`,
+    `${inner}  const testChunk = currentChunk + (currentChunk ? "\\n" : "") + line;`,
+    `${inner}  if (testChunk.length <= limit) {`,
+    `${inner}    currentChunk = testChunk;`,
+    `${inner}  } else {`,
+    `${inner}    if (currentChunk) chunks.push(currentChunk);`,
+    `${inner}    currentChunk = line;`,
+    `${inner}  }`,
+    `${inner}}`,
+    `${inner}if (currentChunk) chunks.push(currentChunk);`,
+    `${inner}return chunks;`,
+    `${indent}},`,
+  ].join(eol);
+
+  src = src.replace(pattern, `${replacement}${eol}${match[2]}chunkerMode: "markdown",`);
+  fs.writeFileSync(channelPath, src);
+  log(`Patched ${label}: chunker hard-splits lines longer than the limit (BUG-002)`);
+}
+
 function patchDingtalkAgentWorkspaceResolver(resolverPath, label, log) {
   if (!fs.existsSync(resolverPath)) {
     return;
@@ -514,6 +588,20 @@ function patchDingtalk({ runtimeExtensionsDir, log }) {
   );
   for (const runtimeBundlePath of findDingtalkDistRuntimeBundles(pluginDir)) {
     patchDingtalkTargetPrefixValidation(
+      runtimeBundlePath,
+      `dingtalk-connector/dist/${path.basename(runtimeBundlePath)}`,
+      log
+    );
+  }
+
+  // BUG-002：单行超限的 chunker 硬切分
+  patchDingtalkChunker(
+    path.join(pluginDir, 'src', 'channel.ts'),
+    'dingtalk-connector/src/channel.ts',
+    log
+  );
+  for (const runtimeBundlePath of findDingtalkDistRuntimeBundles(pluginDir)) {
+    patchDingtalkChunker(
       runtimeBundlePath,
       `dingtalk-connector/dist/${path.basename(runtimeBundlePath)}`,
       log

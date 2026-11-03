@@ -353,9 +353,16 @@ const PEER_KIND_LABELS: Record<string, string> = {
  * conversation/user id, so a "direct:" peer used to reach the sidebar as a bare
  * number ("300249264926180255"). Platforms whose direct peer id IS readable — a
  * username, an email local part — stay out of this map on purpose.
+ *
+ * Weixin joins for BUG-005 (2026-11-03): its direct peer id is a 28-char
+ * opaque openid ("o9cq80xtkffxzppsulxyjjvxvu48") that the 20-char truncate
+ * silently amputates ("o9cq80xtkffxzppsulx") with no ellipsis hint — the user
+ * reads it as a display bug, not a truncation. Same treatment as DingTalk:
+ * the platform label ("[微信] 私聊") beats an unrecognizable id.
  */
 const DIRECT_PEER_FALLBACK_LABELS: Partial<Record<Platform, string>> = {
   dingtalk: '私聊',
+  weixin: '私聊',
 };
 
 /**

@@ -109,6 +109,86 @@ describe('openclaw DingTalk plugin patches', () => {
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
+  // BUG-002：单行超过 limit 时旧 chunker 原样放行（currentChunk = line），
+  // 产出超限块被钉钉拒收/截断。patch 后必须硬切成 ≤ limit 的块且拼接无损。
+  test('chunker hard-splits over-limit lines in source and dist runtimes', () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dingtalk-plugin-patch-'));
+    const pluginDir = path.join(tempDir, 'dingtalk-connector');
+    const sourceChannel = path.join(pluginDir, 'src', 'channel.ts');
+    const distRuntime = path.join(pluginDir, 'dist', 'runtime-test.mjs');
+    fs.mkdirSync(path.dirname(sourceChannel), { recursive: true });
+    fs.mkdirSync(path.dirname(distRuntime), { recursive: true });
+    const chunkerSource = [
+      'outbound: {',
+      '  deliveryMode: "direct",',
+      '  chunker: (text, limit) => {',
+      '    const chunks: string[] = [];',
+      '    const lines = text.split("\\n");',
+      '    let currentChunk = "";',
+      '    for (const line of lines) {',
+      '      const testChunk = currentChunk + (currentChunk ? "\\n" : "") + line;',
+      '      if (testChunk.length <= limit) {',
+      '        currentChunk = testChunk;',
+      '      } else {',
+      '        if (currentChunk) chunks.push(currentChunk);',
+      '        currentChunk = line;',
+      '      }',
+      '    }',
+      '    if (currentChunk) chunks.push(currentChunk);',
+      '    return chunks;',
+      '  },',
+      '  chunkerMode: "markdown",',
+      '  textChunkLimit: 2000,',
+      '}',
+    ].join('\n');
+    fs.writeFileSync(sourceChannel, chunkerSource);
+    // dist bundle 是 tab 缩进的同源形态
+    fs.writeFileSync(distRuntime, chunkerSource.replace(/^  /gm, '\t'));
+
+    patchDingtalk({ runtimeExtensionsDir: tempDir, log: () => {} });
+    patchDingtalk({ runtimeExtensionsDir: tempDir, log: () => {} }); // 幂等
+
+    for (const patchedPath of [sourceChannel, distRuntime]) {
+      const patched = fs.readFileSync(patchedPath, 'utf-8');
+      expect(patched).toContain('dingtalk_chunker_hard_split_patch');
+      expect(patched.match(/dingtalk_chunker_hard_split_patch/g)).toHaveLength(1);
+      // 注释必须闭合为合法块注释——首版 patch 的「*/ 在首行闭合、续行裸文本」
+      // 是语法错误，会炸掉整个插件加载。
+      expect(patched).not.toMatch(/\/\* dingtalk_chunker_hard_split_patch \*\/ BUG-002/);
+      expect(patched).toContain('chunkerMode: "markdown",');
+
+      // 行为验证：从 patch 后文本提取 chunker 函数体（括号配平），跑三组用例。
+      const start = patched.indexOf('chunker: (text, limit) => {');
+      const bodyStart = patched.indexOf('{', start) + 1;
+      let depth = 1;
+      let i = bodyStart;
+      while (depth > 0 && i < patched.length) {
+        const c = patched[i];
+        if (c === '{') depth++;
+        else if (c === '}') depth--;
+        i++;
+      }
+      // eslint-disable-next-line no-new-func
+      const chunker = new Function('text', 'limit', patched.slice(bodyStart, i - 1) + ' return chunks;');
+
+      // ① 单行 5000 → 3 块，块块 ≤ limit，拼接无损
+      const longLine = 'x'.repeat(5000);
+      const hard = chunker(longLine, 2000);
+      expect(hard).toHaveLength(3);
+      expect(hard.every((chunk: string) => chunk.length <= 2000)).toBe(true);
+      expect(hard.join('')).toBe(longLine);
+      // ② 混合：先有累积块，遇超长行先 flush 再切
+      const mixed = chunker('line1\n' + 'y'.repeat(4500) + '\nline2', 2000);
+      expect(mixed[0]).toBe('line1');
+      expect(mixed[mixed.length - 1]).toBe('line2');
+      expect(mixed.every((chunk: string) => chunk.length <= 2000)).toBe(true);
+      // ③ 短行贪心合并不回归
+      expect(chunker('a\nb\nc', 2000)).toEqual(['a\nb\nc']);
+    }
+
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
   test('patches bundled dist workspace resolver', () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dingtalk-plugin-patch-'));
     const pluginDir = path.join(tempDir, 'dingtalk-connector');
