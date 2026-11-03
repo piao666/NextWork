@@ -42,6 +42,13 @@ export interface CronJobServiceDeps {
    * 「定时任务服务正在启动...」。见 ScheduledTaskSnapshotStore。
    */
   taskSnapshot?: ScheduledTaskSnapshotStore;
+  /** BUG-007：run entry 缺 model 时按窗口查本地会话消息的回填 probe（纯显示层）。
+   *  实现在 OpenClawRuntimeAdapter.getCronRunModelFromSessionWindow；缺省 = 不回填。 */
+  getSessionModelForRun?: (info: {
+    sessionId: string;
+    startedAtMs: number;
+    finishedAtMs: number;
+  }) => string | null;
 }
 
 let cronJobService: CronJobService | null = null;
@@ -68,6 +75,7 @@ export function getCronJobService(): CronJobService {
       onRunPreflightModelCheck: deps.onRunPreflightModelCheck,
       onRateLimitRetriesExhausted: deps.onRateLimitRetriesExhausted,
       taskSnapshot: deps.taskSnapshot,
+      getSessionModelForRun: deps.getSessionModelForRun,
     });
   }
   return cronJobService;

@@ -15460,6 +15460,10 @@ if (sessionAgentId !== 'main') {
       load: () => getStore().get<ScheduledTask[]>('scheduled_tasks_snapshot:local') ?? null,
       save: tasks => getStore().set('scheduled_tasks_snapshot:local', tasks),
     },
+    // BUG-007：运行历史「模型列」为空时（引擎 entry 缺 model 的重试/恢复轮）从本地
+    // 会话消息按时间窗回填，纯显示层补齐。窗口容差在 CronJobService 侧定。
+    getSessionModelForRun: ({ sessionId, startedAtMs, finishedAtMs }) =>
+      openClawRuntimeAdapter.getCronRunModelFromSessionWindow(sessionId, startedAtMs, finishedAtMs),
   });
   initScheduledTaskHelpers({
     getIMGatewayManager: () => ({

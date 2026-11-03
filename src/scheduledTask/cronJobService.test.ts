@@ -444,6 +444,171 @@ describe('CronJobService run history filtering', () => {
       }),
     ).toBe(true);
   });
+
+  // BUG-007（2026-11-03）：引擎 cron.runs 的 entry.model 只在正路 finalize 写入，
+  // 重试/恢复轮可以缺；本地会话消息的 metadata.model 由三方写入方保证齐全。
+  // 此处回归锁「listRuns/listAllRuns 按时间窗回填」的显示层补齐，probe 缺席
+  // （deps 不注入）时行为与从前完全一致。
+  describe('BUG-007 model backfill from session', () => {
+    const startedAtMs = Date.parse('2026-11-03T09:50:00.000Z');
+    const finishedAtMs = Date.parse('2026-11-03T09:51:00.000Z');
+
+    function makeModelService(
+      entries: Array<Record<string, unknown>>,
+      probe?: (info: { sessionId: string; startedAtMs: number; finishedAtMs: number }) => string | null,
+    ) {
+      const service = new CronJobService({
+        getGatewayClient: () => ({
+          request: async <T>(method: string) => {
+            if (method === 'cron.list') {
+              return { jobs: [makeGatewayJob({ id: 'job-1', name: 'User task' })] } as T;
+            }
+            if (method === 'cron.runs') {
+              return { entries } as T;
+            }
+            return {} as T;
+          },
+        }),
+        ensureGatewayReady: async () => {},
+        getSessionModelForRun: probe,
+      });
+      return service;
+    }
+
+    test('backfills model via probe with the padded time window', async () => {
+      const probe = vi.fn(() => 'glm-4.7-flash');
+      const service = makeModelService(
+        [{
+          ts: finishedAtMs,
+          runAtMs: startedAtMs,
+          jobId: 'job-1',
+          status: GatewayStatus.Ok,
+          sessionId: 'sess-1',
+        }],
+        probe,
+      );
+
+      const runs = await service.listRuns('job-1', 10, 0);
+
+      expect(runs).toHaveLength(1);
+      expect(runs[0].model).toBe('glm-4.7-flash');
+      expect(probe).toHaveBeenCalledTimes(1);
+      expect(probe).toHaveBeenCalledWith({
+        sessionId: 'sess-1',
+        startedAtMs: startedAtMs - 1_000,
+        finishedAtMs: finishedAtMs + 5_000,
+      });
+    });
+
+    test('keeps entry model untouched when the engine already wrote one', async () => {
+      const probe = vi.fn(() => 'should-not-be-used');
+      const service = makeModelService(
+        [{
+          ts: finishedAtMs,
+          runAtMs: startedAtMs,
+          jobId: 'job-1',
+          status: GatewayStatus.Ok,
+          sessionId: 'sess-1',
+          model: 'kimi-k3',
+        }],
+        probe,
+      );
+
+      const runs = await service.listRuns('job-1', 10, 0);
+
+      expect(runs[0].model).toBe('kimi-k3');
+      expect(probe).not.toHaveBeenCalled();
+    });
+
+    test('stays null when the probe finds nothing in the window', async () => {
+      const service = makeModelService(
+        [{
+          ts: finishedAtMs,
+          runAtMs: startedAtMs,
+          jobId: 'job-1',
+          status: GatewayStatus.Ok,
+          sessionId: 'sess-1',
+        }],
+        () => null,
+      );
+
+      const runs = await service.listRuns('job-1', 10, 0);
+
+      expect(runs[0].model).toBeNull();
+    });
+
+    test('never backfills a running run (no finishedAt yet)', async () => {
+      const probe = vi.fn(() => 'glm-4.7-flash');
+      const service = makeModelService(
+        [{
+          ts: finishedAtMs,
+          runAtMs: startedAtMs,
+          jobId: 'job-1',
+          status: GatewayStatus.Ok,
+          sessionId: 'sess-1',
+          action: 'delivering',
+        }],
+        probe,
+      );
+
+      const runs = await service.listRuns('job-1', 10, 0);
+
+      expect(runs[0].status).toBe(TaskStatus.Running);
+      expect(runs[0].model).toBeNull();
+      expect(probe).not.toHaveBeenCalled();
+    });
+
+    test('probe throwing must not break the run list', async () => {
+      const service = makeModelService(
+        [{
+          ts: finishedAtMs,
+          runAtMs: startedAtMs,
+          jobId: 'job-1',
+          status: GatewayStatus.Ok,
+          sessionId: 'sess-1',
+        }],
+        () => {
+          throw new Error('probe exploded');
+        },
+      );
+
+      const runs = await service.listRuns('job-1', 10, 0);
+
+      expect(runs).toHaveLength(1);
+      expect(runs[0].model).toBeNull();
+    });
+
+    test('listAllRuns backfills too, and runs without sessionId stay untouched', async () => {
+      const probe = vi.fn(({ sessionId }: { sessionId: string }) =>
+        sessionId === 'sess-1' ? 'glm-4.7-flash' : 'unexpected-call');
+      const service = makeModelService(
+        [
+          {
+            ts: finishedAtMs,
+            runAtMs: startedAtMs,
+            jobId: 'job-1',
+            status: GatewayStatus.Ok,
+            sessionId: 'sess-1',
+          },
+          {
+            ts: finishedAtMs + 60_000,
+            runAtMs: startedAtMs + 60_000,
+            jobId: 'job-1',
+            status: GatewayStatus.Error,
+            error: 'agent failed',
+          },
+        ],
+        probe,
+      );
+
+      const runs = await service.listAllRuns(10, 0);
+
+      expect(runs).toHaveLength(2);
+      expect(runs.find(run => run.sessionId === 'sess-1')?.model).toBe('glm-4.7-flash');
+      expect(runs.find(run => run.sessionId === null)?.model).toBeNull();
+      expect(probe).toHaveBeenCalledTimes(1);
+    });
+  });
 });
 
 describe('CronJobService delivery cache', () => {

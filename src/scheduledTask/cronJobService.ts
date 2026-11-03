@@ -298,6 +298,24 @@ interface CronJobServiceDeps {
    * 限流重试的等待时长，缺省 = RATE_LIMIT_RETRY_DELAY_MS（用户 2026-10-10 拍板的
    * 5 分钟）。留这个口子只为测试不必真等 5 分钟 —— 生产调用点一个都不传。
    */
+  /**
+   * BUG-007（2026-11-03）：按时间窗从本地会话消息查该次 run 实际用的模型。
+   *
+   * 引擎 run entry 的 `model` 只在正路 finalize 写入（`finalRunResult.meta.agentMeta.model
+   * ?? fallbackModel ?? liveSelection.model`）；重试轮 / 中断恢复轮的 entry 可以缺这一格，
+   * 而本地会话消息上模型标签是全的（`chat.final-persist`、`usage-event`、
+   * `cron-history-reconcile` 三个写入方都收敛到「实际产出模型优先」）。列表展示时对
+   * model 为空的 run 用本查询回填，窗口 = [startedAt, finishedAt]（两侧留容差吸收
+   * 客户端落盘的时间差）。
+   *
+   * 纯显示层补齐：probe 缺席 / 窗口内找不到 / 查询抛错一律不填（宁缺勿错 ——
+   * 猜错模型比留空更糟）。可选，与其它 hook 一样留给测试替身省事的余地。
+   */
+  getSessionModelForRun?: (info: {
+    sessionId: string;
+    startedAtMs: number;
+    finishedAtMs: number;
+  }) => string | null;
 }
 
 /** Delivery routing summary cached per job for synchronous lookups. */
@@ -943,6 +961,13 @@ function sortRunsByStartedAtDesc<T extends ScheduledTaskRun>(runs: T[]): T[] {
   });
 }
 
+/** BUG-007：mapGatewayRun 输出 model 为空时按窗口回填的容差。
+ * finished 侧 +5s：引擎的 entry.ts 是 run 收尾时刻，本地消息 timestamp 是客户端
+ * 落盘时刻，两者天然有秒级漂移；started 侧 -1s 只吸收同向小抖动。容差刻意小 ——
+ * 同一 job 相邻两轮至少间隔数秒，太宽会把下一轮的模型标到上一轮头上。 */
+const RUN_MODEL_WINDOW_LEAD_MS = 1_000;
+const RUN_MODEL_WINDOW_LAG_MS = 5_000;
+
 /** Extract a short title from a run's summary (first line, trimmed to 30 chars). */
 function extractRunTitle(summary?: string): string | undefined {
   if (!summary) return undefined;
@@ -986,6 +1011,12 @@ export class CronJobService {
     jobId: string;
     attempts: number;
   }) => void;
+  /** 见 CronJobServiceDeps.getSessionModelForRun（BUG-007 显示层回填）。 */
+  private readonly getSessionModelForRun?: (info: {
+    sessionId: string;
+    startedAtMs: number;
+    finishedAtMs: number;
+  }) => string | null;
   private pollingTimer: ReturnType<typeof setTimeout> | null = null;
   private lastKnownStates: Map<string, string> = new Map();
   private lastKnownRunAtMs: Map<string, number> = new Map();
@@ -1043,6 +1074,7 @@ export class CronJobService {
     this.onModelUnavailableFailure = deps.onModelUnavailableFailure;
     this.onRunPreflightModelCheck = deps.onRunPreflightModelCheck;
     this.onRateLimitRetriesExhausted = deps.onRateLimitRetriesExhausted;
+    this.getSessionModelForRun = deps.getSessionModelForRun;
     this.taskSnapshot = deps.taskSnapshot;
   }
 
@@ -1495,6 +1527,35 @@ export class CronJobService {
     this.refreshRenderers();
   }
 
+  /**
+   * BUG-007（2026-11-03）：run entry 的 model 空时从本地会话消息回填。
+   *
+   * 只补「显示列缺模型」——不改引擎侧数据、不猜：probe 缺席、run 还在跑、没有
+   * sessionId、窗口不合法、查询抛错，一律原样返回。窗口取 [startedAt-1s,
+   * finishedAt+5s]，见 RUN_MODEL_WINDOW_LAG_MS 的注释。
+   */
+  private backfillRunModelFromSession<T extends ScheduledTaskRun>(run: T): T {
+    if (run.model) return run;
+    if (!this.getSessionModelForRun) return run;
+    if (run.status === TaskStatus.Running || !run.sessionId || !run.finishedAt) return run;
+    const startedAtMs = Date.parse(run.startedAt);
+    const finishedAtMs = Date.parse(run.finishedAt);
+    if (!Number.isFinite(startedAtMs) || !Number.isFinite(finishedAtMs)) return run;
+    if (finishedAtMs < startedAtMs) return run;
+    try {
+      const model = this.getSessionModelForRun({
+        sessionId: run.sessionId,
+        startedAtMs: startedAtMs - RUN_MODEL_WINDOW_LEAD_MS,
+        finishedAtMs: finishedAtMs + RUN_MODEL_WINDOW_LAG_MS,
+      });
+      if (typeof model === 'string' && model.trim()) return { ...run, model };
+      return run;
+    } catch {
+      // 显示层补齐不配有失败路径：probe 抛错就当没这个口子。
+      return run;
+    }
+  }
+
   async listRuns(
     jobId: string,
     limit = 20,
@@ -1533,7 +1594,7 @@ export class CronJobService {
       if (entries.length === 0) break;
 
       for (const entry of entries) {
-        const run = mapGatewayRun(entry, job?.delivery);
+        const run = this.backfillRunModelFromSession(mapGatewayRun(entry, job?.delivery));
         if (!matchesRunFilter(run, filter)) continue;
         visibleRuns.push(run);
         if (visibleRuns.length >= targetCount) break;
@@ -1616,7 +1677,7 @@ export class CronJobService {
 
       for (const entry of entries) {
         if (internalJobIds.has(entry.jobId)) continue;
-        const run = mapGatewayRun(entry, deliveryMap.get(entry.jobId));
+        const run = this.backfillRunModelFromSession(mapGatewayRun(entry, deliveryMap.get(entry.jobId)));
         if (!matchesRunFilter(run, filter)) continue;
         visibleRuns.push({
           ...run,
