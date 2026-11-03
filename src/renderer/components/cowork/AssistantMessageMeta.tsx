@@ -47,7 +47,7 @@ const ForkButton: React.FC<{
       event.stopPropagation();
       onFork();
     }}
-    className="rounded-md hover:bg-surface-raised transition-all duration-200 opacity-100"
+    className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md hover:bg-surface-raised transition-all duration-200 opacity-100"
     tabIndex={0}
     title={i18nService.t('coworkForkFromMessage')}
     aria-label={i18nService.t('coworkForkFromMessage')}
@@ -121,7 +121,7 @@ const AssistantMessageMeta: React.FC<{
         </span>
       )}
       {/* 拷贝 / 分叉两枚图标提到最前，彼此间距 6px；模型名与时间跟在其后。 */}
-      <span className="inline-flex items-center gap-1.5">
+      <span className="-ml-1 inline-flex items-center gap-2">
         <MessageCopyButton
           flush
           content={copyContent}

@@ -139,7 +139,7 @@ const OpenDropdown: React.FC<OpenDropdownProps> = ({
       systemAppActionCount +
       revealActionCount +
       (browserOpenAction ? 1 : 0);
-    const naturalHeight = loading ? 88 : Math.max(88, actionCount * 36 + 16);
+    const naturalHeight = loading ? 88 : Math.max(88, actionCount * 38 + 16 + (revealActionCount ? 16 : 0));
     const estimatedHeight = Math.min(MAX_MENU_HEIGHT, naturalHeight);
     const spaceBelow = window.innerHeight - rect.bottom - 8;
     const spaceAbove = rect.top - 8;
@@ -154,7 +154,7 @@ const OpenDropdown: React.FC<OpenDropdownProps> = ({
         ? Math.max(8, window.innerHeight - estimatedHeight - 8)
         : 8;
     }
-    const left = Math.min(rect.right, window.innerWidth - 200);
+    const left = Math.max(248, Math.min(rect.right, window.innerWidth - 8));
     setPosition({ top, left });
   }, [anchorRef, apps, browserOpenAction, browserUrl, filePath, loading, revealFolderPath]);
 
@@ -242,7 +242,7 @@ const OpenDropdown: React.FC<OpenDropdownProps> = ({
   return createPortal(
     <div
       ref={menuRef}
-      className="fixed z-[10000] min-w-[180px] max-h-[320px] overflow-y-auto rounded-lg border border-border bg-surface-raised shadow-lg py-1 animate-in fade-in zoom-in-95 duration-100"
+      className="artifact-open-with-menu fixed z-[10000] w-[240px] max-w-[calc(100vw-16px)] max-h-[320px] overflow-y-auto rounded-2xl border-[0.5px] border-black/[0.08] bg-white p-2 shadow-[0_4px_12px_rgba(0,0,0,0.08)] dark:border-border dark:bg-surface animate-in fade-in zoom-in-95 duration-100"
       style={{ top: position.top, left: position.left, transform: 'translateX(-100%)' }}
     >
       {browserOpenAction && (
@@ -289,7 +289,7 @@ const OpenDropdown: React.FC<OpenDropdownProps> = ({
       ) : null}
       {(revealFolderPath || filePath) && (
         <>
-          <div className="mx-2 my-1 border-t border-border" />
+          <div className="mx-1 my-2 border-t border-black/[0.08] dark:border-border" />
           <button
             type="button"
             onClick={handleRevealInFolder}

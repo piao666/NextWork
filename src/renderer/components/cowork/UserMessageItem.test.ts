@@ -2,9 +2,44 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, test } from 'vitest';
 
+import { KitReferenceKind } from '../../../shared/kit/constants';
 import { i18nService } from '../../services/i18n';
 import type { CoworkMessage } from '../../types/cowork';
+import type { Skill } from '../../types/skill';
+import { PROMPT_KIT_BADGE_CLASS, PROMPT_SKILL_BADGE_CLASS } from '../common/promptContextBadgeStyles';
 import UserMessageItem from './UserMessageItem';
+
+const inlineSkill: Skill = {
+  id: 'review-skill', skillKey: 'review-skill', name: 'Review skill', description: '',
+  enabled: true, isOfficial: false, isBuiltIn: false, updatedAt: 0, prompt: '', skillPath: '',
+};
+
+test.each([undefined, 0, 7])('keeps kits, skills and prose in one inline flow with placement %s', (offset) => {
+  const html = renderToStaticMarkup(React.createElement(UserMessageItem, {
+    message: {
+      id: 'inline-capabilities', type: 'user', content: 'Before After', timestamp: 1,
+      metadata: {
+        skillIds: [inlineSkill.skillKey],
+        skillPlacements: offset === undefined ? undefined : [{ skillId: inlineSkill.skillKey, offset }],
+        kitReferences: [{ kind: KitReferenceKind.Kit, id: 'review-kit', name: 'Review kit', uri: 'kit://review-kit' }],
+      },
+    },
+    skills: [inlineSkill],
+  }));
+  const body = html.match(/<div class="cowork-user-message-text[^"]*">([\s\S]*?)<\/div>/)?.[1] ?? '';
+  expect(body).toContain('Review kit');
+  expect(body).toContain('Review skill');
+  expect(body).toContain('Before');
+  expect(body).toContain('After');
+  expect(body).not.toContain('<div');
+  expect(body).toContain(PROMPT_KIT_BADGE_CLASS.replace('align-top', 'align-middle'));
+  expect(body).toContain(PROMPT_SKILL_BADGE_CLASS.replace('align-top', 'align-middle'));
+  expect(body).toContain('icon-NW_icon_zhuanjiataojian');
+  if (offset === 7) {
+    expect(body.indexOf('Before')).toBeLessThan(body.indexOf('Review skill'));
+    expect(body.indexOf('Review skill')).toBeLessThan(body.indexOf('After'));
+  }
+});
 
 // 必须显式标注：抽成变量后 `type: 'user'` 会被拓宽成 `string`，
 // 失去内联字面量拿到的上下文窄化（同名坑见 main-process-typecheck-gotcha）。

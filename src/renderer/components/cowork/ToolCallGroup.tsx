@@ -316,7 +316,7 @@ const ToolCallGroup: React.FC<{
         );
       })()}
       {isExpanded && (
-        <div className="ml-4 mt-2">
+        <div className="mt-2 min-w-0">
           {isBashTool ? (
             <div className="rounded-lg overflow-hidden border border-border">
               <div className="flex items-center gap-1.5 px-3 py-1.5 bg-surfaceInset">

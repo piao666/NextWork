@@ -1195,7 +1195,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
       </span>
       <span
         aria-hidden="true"
-        className={`inline-flex h-[16px] w-[26px] shrink-0 items-center rounded-[999px] p-[2px] transition-colors ${autoSwitch.on ? 'bg-[#294AFB]' : 'bg-[#D9D9D9] dark:bg-neutral-600'}`}
+        className={`inline-flex h-[16px] w-[26px] shrink-0 items-center rounded-[999px] p-[2px] transition-colors ${autoSwitch.on ? 'bg-black' : 'bg-[#D9D9D9] dark:bg-neutral-600'}`}
       >
         <span className={`h-3 w-3 shrink-0 rounded-full bg-white shadow-sm transition-transform ${autoSwitch.on ? 'translate-x-[10px]' : 'translate-x-0'}`} />
       </span>

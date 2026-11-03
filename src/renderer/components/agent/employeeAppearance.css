@@ -5,6 +5,22 @@
   --employee-card-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
 }
 
+.employee-page * {
+  scrollbar-color: transparent transparent;
+}
+
+.employee-page [data-scroll-active='true'] {
+  scrollbar-color: var(--lobster-scroll-thumb) transparent;
+}
+
+.employee-page ::-webkit-scrollbar-thumb {
+  background: transparent;
+}
+
+.employee-page [data-scroll-active='true']::-webkit-scrollbar-thumb {
+  background: var(--lobster-scroll-thumb);
+}
+
 .employee-page [data-employee-search] {
   transition: border-color 150ms, box-shadow 150ms;
 }
@@ -1272,7 +1288,7 @@
   gap: 8px;
   overflow-x: hidden;
   overflow-y: auto;
-  scrollbar-color: #d3d2d2 transparent;
+  scrollbar-color: var(--lobster-scroll-thumb) transparent;
   scrollbar-width: thin;
 }
 
@@ -1683,7 +1699,7 @@
   height: 72px;
   flex-shrink: 0;
   object-fit: cover;
-  border-radius: 24px;
+  border-radius: 20px;
 }
 
 .employee-market-detail-identity {

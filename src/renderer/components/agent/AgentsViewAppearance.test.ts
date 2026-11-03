@@ -311,7 +311,7 @@ describe('employee market toolbar appearance', () => {
     expect(toolbar).toContain('h-8 w-[72px]');
     expect(toolbar).toContain('rounded-lg bg-[#181818] px-3');
     expect(toolbar).toContain('border border-[#EBEBEB]');
-    expect(toolbar).toContain('bg-[#E1E3E8]');
+    expect(toolbar).toContain('bg-black/[0.08]');
     expect(toolbar).toContain('text-[#585858]');
     expect(toolbar).toContain("setActiveTab('myAgents')");
     expect(toolbar).toContain('enabledAgents.length');
@@ -326,8 +326,10 @@ describe('employee market toolbar appearance', () => {
     expect(translations).toContain("createDigitalEmployee: '创建数字员工'");
     expect(translations).toContain("myAgents: '\u6570\u5b57\u5206\u8eab'");
     expect(translations).toContain("myAgents: 'Digital Twin'");
-    expect(translations).toContain("employeeCardInstall: '\u53ec\u5524'");
-    expect(translations).toContain("employeeCardInstall: 'Summon'");
+    expect(translations).toContain("employeeCardInstall: '添加'");
+    expect(translations).toContain("employeeCardInstall: 'Add'");
+    expect(translations).toContain("employeeCardUse: '召唤'");
+    expect(translations).toContain("employeeCardUse: 'Summon'");
     expect(toolbar).toContain("i18nService.t('employeeAddedEntry')");
     expect(toolbar).toContain("i18nService.t('searchDigitalEmployee')");
     expect(toolbar).toContain("i18nService.t('create')");
@@ -371,6 +373,7 @@ describe('employee market cards', () => {
     expect(market).toContain('h-32 w-full min-w-0 grow');
     expect(market).toContain('gap-3 rounded-xl border-[0.5px] border-[#DEDEDE] bg-white p-5');
     expect(market).toContain('data-employee-card-avatar="true" className="h-9 w-9 shrink-0 overflow-hidden rounded-xl');
+    expect(market).toContain('image.style.transform = `scale(${getEmployeeCardAvatarScale(image.currentSrc || image.src, assetBaseUrl)})`');
     expect(market).toContain('flex h-9 shrink-0 items-start gap-3');
     expect(market).toContain('min-w-0 flex-1 self-center truncate text-[14px]');
     expect(source).toContain('h-6 w-6 shrink-0 items-center justify-center gap-0.5 rounded-md bg-black/[0.05] p-2');

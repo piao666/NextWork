@@ -5055,7 +5055,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                     <span
                       aria-hidden="true"
                       className={`relative inline-flex h-[18px] w-8 shrink-0 rounded-full transition-colors ${
-                        goalInputActive ? 'bg-[#315EF8]' : 'bg-[#E1E3E8]'
+                        goalInputActive ? 'bg-black' : 'bg-[#E1E3E8]'
                       }`}
                     >
                       <span
@@ -5077,7 +5077,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                     <span
                       aria-hidden="true"
                       className={`relative inline-flex h-[18px] w-8 shrink-0 rounded-full transition-colors ${
-                        isPlanMode ? 'bg-[#315EF8]' : 'bg-[#E1E3E8]'
+                        isPlanMode ? 'bg-black' : 'bg-[#E1E3E8]'
                       }`}
                     >
                       <span
@@ -5781,7 +5781,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   };
 
   const readOnlyContextRow = isLarge && showReadOnlyContext && !useHomeContextLayout ? (
-    <div className={`${LARGE_PROMPT_CONTEXT_FOOTER_CLASS} grid grid-cols-[minmax(0,1fr)_auto] items-center bg-transparent`}>
+    <div className="-mt-4 min-h-10 rounded-b-2xl pl-[26px] pr-4 pb-0 pt-[22px] grid grid-cols-[minmax(0,1fr)_auto] items-center bg-transparent">
       <div ref={readOnlyContextGroupRef} className="flex min-w-0 items-center gap-1">
         <button
           type="button"

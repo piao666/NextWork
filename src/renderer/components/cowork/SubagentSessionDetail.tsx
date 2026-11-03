@@ -114,7 +114,7 @@ const SubagentSessionDetail: React.FC<SubagentSessionDetailProps> = ({ subagent,
   return (
     <div className="flex h-full flex-col">
       {/* Header */}
-      <div className="draggable flex h-12 items-center gap-3 border-b border-border px-4 bg-background shrink-0">
+      <div className="draggable flex h-16 items-center gap-3 border-b border-border px-4 bg-background shrink-0">
         <div className="non-draggable flex items-center gap-2">
           {isSidebarCollapsed && !isWindows && (
             <div className="flex items-center gap-1 mr-1 pl-[68px]">

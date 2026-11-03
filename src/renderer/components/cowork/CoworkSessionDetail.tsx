@@ -4027,7 +4027,7 @@ if (isAgentBrowserPreviewTabOpen) {
       });
       if (result.success && !result.canceled) {
         window.dispatchEvent(new CustomEvent('app:showToast', {
-          detail: i18nService.t('coworkExportTextSuccess'),
+          detail: { message: i18nService.t('coworkExportTextSuccess'), success: true },
         }));
       } else if (!result.canceled) {
         throw new Error(result.error || 'Export failed');
@@ -4069,6 +4069,7 @@ if (isAgentBrowserPreviewTabOpen) {
   const handleShareClick = (e: React.MouseEvent) => {
     e.stopPropagation();
     if (!currentSession || isExportingImage) return;
+    const initialScrollTop = scrollContainerRef.current?.scrollTop ?? 0;
     setIsExportingImage(true);
 
     window.requestAnimationFrame(() => {
@@ -4078,7 +4079,6 @@ if (isAgentBrowserPreviewTabOpen) {
           if (!scrollContainer) {
             throw new Error('Capture target not found');
           }
-          const initialScrollTop = scrollContainer.scrollTop;
           try {
             const scrollRect = domRectToCaptureRect(scrollContainer.getBoundingClientRect());
             if (scrollRect.width <= 0 || scrollRect.height <= 0) {
@@ -4206,7 +4206,7 @@ if (isAgentBrowserPreviewTabOpen) {
             });
             if (saveResult.success && !saveResult.canceled) {
               window.dispatchEvent(new CustomEvent('app:showToast', {
-                detail: i18nService.t('coworkExportImageSuccess'),
+                detail: { message: i18nService.t('coworkExportImageSuccess'), success: true },
               }));
               return;
             }
@@ -4223,6 +4223,11 @@ if (isAgentBrowserPreviewTabOpen) {
           }));
         } finally {
           setIsExportingImage(false);
+          window.requestAnimationFrame(() => {
+            if (scrollContainerRef.current) {
+              scrollContainerRef.current.scrollTop = initialScrollTop;
+            }
+          });
         }
       })();
     });
@@ -4252,7 +4257,7 @@ if (isAgentBrowserPreviewTabOpen) {
 
   const handleMessagesScroll = useCallback(() => {
     const container = scrollContainerRef.current;
-    if (!container) return;
+    if (!container || isExportingImage) return;
     syncRailThumb(container);
     syncConversationScrollFade();
     const distanceToBottom = container.scrollHeight - container.scrollTop - container.clientHeight;
@@ -4389,6 +4394,7 @@ if (isAgentBrowserPreviewTabOpen) {
     currentSession?.messages.length,
     currentSession?.messagesOffset,
     currentSession?.totalMessages,
+    isExportingImage,
     syncRailThumb,
     syncConversationScrollFade,
     updateShouldAutoScroll,
@@ -6174,7 +6180,7 @@ if (isAgentBrowserPreviewTabOpen) {
         : turn.assistantItems;
       const showAssistantBlock = visibleAssistantItems.length > 0 || showTypingIndicator;
       // Always render last 3 turns (needed for streaming, auto-scroll, and smooth UX)
-      const alwaysRender = index >= turns.length - 3
+      const alwaysRender = isExportingImage || index >= turns.length - 3
         || index === forcedRailTurnIndex;
 
       // Compute one rail index per conversation turn (must match grouped rail item logic).
@@ -6267,7 +6273,7 @@ if (isAgentBrowserPreviewTabOpen) {
       {/* Header - spans full width */}
       <div
         data-skin-session-titlebar="true"
-        className={`draggable flex h-12 items-center justify-between bg-background shrink-0 ${
+        className={`draggable flex h-16 items-center justify-between bg-background shrink-0 ${
           isArtifactPanelExpanded ? 'pl-0 pr-4' : 'px-4'
         }`}
       >
@@ -6727,6 +6733,7 @@ if (isAgentBrowserPreviewTabOpen) {
       <div ref={contentRowRef} className="relative flex-1 flex overflow-hidden">
       <div
         ref={detailRootRef}
+        data-exporting={isExportingImage}
         className="relative flex-1 flex flex-col h-full min-w-0"
         style={{ minWidth: isArtifactPanelExpanded ? 0 : COWORK_DETAIL_MIN_WIDTH }}
       >
@@ -6739,7 +6746,7 @@ if (isAgentBrowserPreviewTabOpen) {
           className="cowork-scrollbar relative h-full min-h-0 overflow-y-auto pt-3"
           style={{ scrollbarGutter: 'stable both-edges' }}
         >
-          {selectedTextAction && (
+          {!isExportingImage && selectedTextAction && (
             <SelectedTextActionToolbar
               left={selectedTextAction.left}
               top={selectedTextAction.top}
@@ -6775,7 +6782,7 @@ if (isAgentBrowserPreviewTabOpen) {
         </div>
 
         {/* Turn Navigation Rail 鈥?to the left of scrollbar */}
-        {shouldShowTurnNavigationRail && (
+        {!isExportingImage && shouldShowTurnNavigationRail && (
           <div
             className="absolute right-[18px] top-1/2 -translate-y-1/2 w-5 flex flex-col items-end z-10"
             style={{ maxHeight: 'calc(100% - 40px)' }}
@@ -6910,7 +6917,7 @@ if (isAgentBrowserPreviewTabOpen) {
           </div>
         )}
 
-        {railTooltip && railTooltipItem && createPortal(
+        {!isExportingImage && railTooltip && railTooltipItem && createPortal(
           <div
             className={`fixed z-[100] flex flex-col gap-1 p-4 pointer-events-none overflow-hidden
               rounded-2xl bg-surface
@@ -6952,14 +6959,14 @@ if (isAgentBrowserPreviewTabOpen) {
           </div>,
           document.body
         )}
-        {!isArtifactPanelExpanded && showConversationScrollFade && (
+        {!isExportingImage && !isArtifactPanelExpanded && showConversationScrollFade && (
           <div
             aria-hidden="true"
             data-skin-conversation-scroll-fade="true"
             className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-16"
           />
         )}
-        {shouldShowScrollToBottom && (
+        {!isExportingImage && shouldShowScrollToBottom && (
           <button
             type="button"
             onClick={handleScrollToBottom}
@@ -6977,7 +6984,7 @@ if (isAgentBrowserPreviewTabOpen) {
       <div
         ref={promptInputAreaRef}
         className={`relative shrink-0 ${COWORK_DETAIL_GUTTER_CLASS} ${
-          isArtifactPanelExpanded ? 'z-50 bg-background pb-2 pt-1' : 'pb-4 pt-0'
+          isArtifactPanelExpanded ? 'z-50 bg-background pb-0 pt-1' : 'pb-0 pt-0'
         } ${isArtifactPanelExpanded && isExpandedPromptInputHidden ? 'hidden' : ''}`}
       >
         {isArtifactPanelExpanded && !isExpandedPromptInputHidden && (

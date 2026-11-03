@@ -125,7 +125,7 @@ test('task rows render running, completed, and error status markers in the fixed
   expect(runningHtml).toContain('src="/icon_loading.png"');
   expect(runningHtml).toContain('animate-spin');
   expect(runningHtml).toContain('[animation-direction:reverse]');
-  expect(runningHtml).toContain('h-4 w-4 animate-spin');
+  expect(runningHtml).toContain('h-3 w-3 animate-spin');
 
   const completedHtml = renderTask(false, {
     status: CoworkSessionStatusValue.Completed,

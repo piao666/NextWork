@@ -1786,6 +1786,15 @@ body:has(.employee-create-backdrop, .employee-distill-backdrop) .draggable,
   line-height: 1;
 }
 
+.sidebar-action-btn-icon::before {
+  display: block;
+  line-height: 1;
+}
+
+.cowork-error-retry:hover {
+  background: #703839 !important;
+}
+
 .sidebar-action-btn:disabled {
   cursor: not-allowed;
   opacity: 0.6;
@@ -2255,6 +2264,7 @@ body:has(.employee-create-backdrop, .employee-distill-backdrop) .draggable,
   padding: 16px;
   border-radius: 16px 16px 0 16px;
   background: var(--lobster-surface-raised);
+  max-width: min(100%, 768px);
 }
 
 html:where([data-theme="classic-light"]):not(.dark) .cowork-user-message-bubble:not(:where([data-skin-active="true"] *)) {
@@ -2262,8 +2272,46 @@ html:where([data-theme="classic-light"]):not(.dark) .cowork-user-message-bubble:
   color: #181818;
 }
 
+html:where([data-theme="classic-light"]):not(.dark) {
+  --lobster-scroll-thumb: rgba(0, 0, 0, 0.1);
+  --lobster-scroll-thumb-hover: rgba(0, 0, 0, 0.1);
+}
+
+html:where([data-theme="classic-light"]):not(.dark) .cowork-user-message-time {
+  color: #6b6b6b;
+}
+
+[data-exporting='true'] .cowork-user-message-text {
+  max-height: none;
+}
+
+[data-exporting='true'] .cowork-scrollbar {
+  scrollbar-color: transparent transparent;
+  scroll-behavior: auto;
+}
+
+[data-exporting='true'] .cowork-scrollbar::-webkit-scrollbar-thumb {
+  background: transparent;
+}
+
 .markdown-file-chip:hover {
   background-color: color-mix(in srgb, currentColor 24%, transparent) !important;
+}
+
+.artifact-open-with-menu > button {
+  height: 38px;
+  padding: 0 8px;
+  gap: 6px;
+  border-radius: 8px;
+  line-height: 22px;
+}
+
+.artifact-open-with-menu > button:hover {
+  background: #f3f4f6;
+}
+
+.dark .artifact-open-with-menu > button:hover {
+  background: var(--lobster-surface-raised);
 }
 
 [data-onboarding-target="home-prompt"] textarea::placeholder,
@@ -2297,8 +2345,8 @@ html:where([data-theme="classic-light"]):not(.dark) .cowork-user-message-bubble:
   font-weight: normal;
   line-height: 28px;
   letter-spacing: normal;
-  color: var(--lobster-foreground);
-  max-height: 310px;
+  color: inherit;
+  max-height: 278px;
   overflow-y: auto;
   /* 滚动条贴气泡右边缘：负外边距抵消气泡的 16px 右内边距，滚动条落在右侧
      padding 让位区里、文字位置不动。不用 scrollbar-gutter：both-edges 会在
@@ -2338,7 +2386,7 @@ html:where([data-theme="classic-light"]):not(.dark) .cowork-user-message-bubble:
     'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
   font-size: 15px;
   font-weight: normal;
-  line-height: 20px;
+  line-height: 28px;
   letter-spacing: normal;
   overflow-wrap: anywhere;
 }
@@ -2346,7 +2394,7 @@ html:where([data-theme="classic-light"]):not(.dark) .cowork-user-message-bubble:
 /* 信息行规格（设计稿）：行高 22px。只认「段落里有硬换行」这一条件，
    普通正文段落不受影响。 */
 .markdown-paragraph:has(> br) {
-  line-height: 22px;
+  line-height: 28px;
 }
 
 /* 段落内的 <br>：块级断行 + 承担信息行的 8px 行间距。
@@ -2355,7 +2403,7 @@ html:where([data-theme="classic-light"]):not(.dark) .cowork-user-message-bubble:
 .markdown-paragraph > br {
   display: block;
   content: '';
-  margin-top: 8px;
+  margin-top: 0;
 }
 
 .markdown-paragraph > * {

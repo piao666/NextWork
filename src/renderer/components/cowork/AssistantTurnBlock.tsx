@@ -535,7 +535,7 @@ const AssistantTurnHeader: React.FC<{
         </span>
       </div>
       {(isStreaming || hasDuration || canToggleProcess || Boolean(action)) && (
-        <div className="mt-4 flex items-center gap-2 text-[15px] leading-[24px] text-secondary">
+        <div className="mt-[10px] flex items-center gap-2 text-[15px] leading-[24px] text-secondary">
           <button
             type="button"
             onClick={canToggleProcess ? onToggleProcess : undefined}
@@ -1271,7 +1271,7 @@ const AssistantTurnBlock: React.FC<{
                 action={translateAction}
               />
             ) : null}
-            <div className={`flex flex-col gap-4${headerAgent ? ' mt-4' : ''}`}>
+            <div className={`flex flex-col gap-[10px]${headerAgent ? ' mt-[10px]' : ''}`}>
             {!headerAgent && translateAction && (
               <div className="flex items-center justify-end">{translateAction}</div>
             )}

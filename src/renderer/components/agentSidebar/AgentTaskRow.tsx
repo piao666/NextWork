@@ -291,7 +291,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
             <img
               src={`${import.meta.env.BASE_URL}icon_loading.png`}
               alt=""
-              className="h-4 w-4 animate-spin [animation-direction:reverse]"
+              className="h-3 w-3 animate-spin [animation-direction:reverse]"
               aria-hidden="true"
               draggable={false}
             />

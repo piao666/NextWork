@@ -1751,7 +1751,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   const isEnginePreparing = isEngineStarting || enginePreparingHold;
 
   const homeHeader = (
-    <div className="draggable relative z-10 flex h-12 items-center justify-between px-4 shrink-0">
+    <div className="draggable relative z-10 flex h-16 items-center justify-between px-4 shrink-0">
       <div className="non-draggable h-8 flex items-center">
         {isSidebarCollapsed && !isWindows && (
           <div className="flex items-center gap-1 mr-2 pl-[68px]">

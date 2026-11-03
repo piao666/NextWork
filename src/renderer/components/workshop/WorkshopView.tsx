@@ -91,9 +91,9 @@ import { useSelector } from 'react-redux';
 
 import { OpenClawEnginePhase } from '../../../shared/openclawEngine/constants';
 import {
+  formatScanIntervalDays,
   SKILL_PROPOSAL_REVISION_CHANGED_CODE,
   SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS,
-  formatScanIntervalDays,
   type SkillHistoryScanResult,
   type SkillProposalInspectResult,
   type SkillProposalManifestEntry,
@@ -1635,7 +1635,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
           //   ⚠️ **2026-10-28 起上面整段变成历史注记**：工坊固定经典浅色后，背后不再有花海，
           //     「透出花盘发浅」的现场没了；结论不变 —— 顶栏依旧**不加底、不挂 `blur` 那套**。
           //     别因为"现在背景是干净的"就顺手补个 `bg-*`：设计稿里顶栏与内容区同底，补了反而多一道色差。
-          className={`flex shrink-0 items-center gap-3 pb-3 pt-4 ${activeTab === 'board' ? 'px-6' : ''}`}
+          className={`flex h-16 shrink-0 items-center gap-3 ${activeTab === 'board' ? 'px-6' : ''}`}
         >
           <div className="flex min-w-0 flex-1 items-center">
             {/* 侧边栏收起态的「展开 + 新建任务」按钮组（2026-10-29 补）。
@@ -1648,7 +1648,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                 「左 flex-1 / tab / 右 flex-1」的三段式，多一个定宽兄弟会把中间的 tab
                 顶偏、不再居中。 */}
             {isSidebarCollapsed && !isWindows && (
-              <div className="flex shrink-0 items-center gap-1 pl-[68px]">
+              <div className="non-draggable flex shrink-0 items-center gap-1 pl-[68px]">
                 <button
                   type="button"
                   onClick={onToggleSidebar}

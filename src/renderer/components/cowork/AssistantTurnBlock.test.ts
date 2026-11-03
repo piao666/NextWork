@@ -249,7 +249,7 @@ test.each(['最终答案。', '- 第一条结果\n- 最后一条结果。'])(
       (match) => match[1].split(' '),
     );
 
-    expect(html).toContain('class="flex flex-col gap-4"');
+    expect(html).toContain('class="flex flex-col gap-[10px]"');
     expect(metaClasses).toHaveLength(1);
     expect(metaClasses[0]).not.toContain('mt-4');
   },

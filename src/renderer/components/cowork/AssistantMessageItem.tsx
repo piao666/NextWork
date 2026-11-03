@@ -90,7 +90,7 @@ const AssistantMessageItem: React.FC<{
           <div>
             <MarkdownContent
               content={displayContent}
-              className="prose dark:prose-invert max-w-none"
+              className="prose dark:prose-invert max-w-none [&>p]:my-[10px] [&>p:first-child]:mt-0 [&>p:last-child]:mb-0"
               resolveLocalFilePath={resolveLocalFilePath}
               forceExpanded={forceSearchExpanded}
               onImageClick={handleImageClick}

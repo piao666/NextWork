@@ -23,9 +23,8 @@ import type { MarketplaceKit } from '../../types/kit';
 import type { Skill } from '../../types/skill';
 import { formatMessageDateTime } from '../../utils/tokenFormat';
 import { parseUserMessageForDisplay } from '../../utils/userMessageDisplay';
-import { PROMPT_SKILL_BADGE_CLASS } from '../common/promptContextBadgeStyles';
+import { PROMPT_KIT_BADGE_CLASS, PROMPT_SKILL_BADGE_CLASS } from '../common/promptContextBadgeStyles';
 import GoalIcon from '../icons/GoalIcon';
-import SidebarKitsIcon from '../icons/SidebarKitsIcon';
 import SkillSelectionIcon from '../icons/SkillSelectionIcon';
 import ImagePreviewModal, { type ImagePreviewSource } from './ImagePreviewModal';
 import {
@@ -66,7 +65,7 @@ const CopyButton: React.FC<{
     <button
       type="button"
       onClick={handleCopy}
-      className="p-1.5 rounded-md hover:bg-surface-raised transition-all duration-200"
+      className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md hover:bg-surface-raised transition-all duration-200"
       title={i18nService.t('copyToClipboard')}
       aria-label={i18nService.t('copyToClipboard')}
     >
@@ -107,7 +106,7 @@ const ReEditButton: React.FC<{
         e.stopPropagation();
         onClick();
       }}
-      className="p-1.5 rounded-md hover:bg-surface-raised transition-all duration-200"
+      className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md hover:bg-surface-raised transition-all duration-200"
       title={i18nService.t('coworkReEdit')}
     >
       <i
@@ -142,7 +141,7 @@ const ResendButton: React.FC<{
         e.stopPropagation();
         onClick();
       }}
-      className="p-1.5 rounded-md hover:bg-surface-raised transition-all duration-200"
+      className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md hover:bg-surface-raised transition-all duration-200"
       title={i18nService.t('coworkResend')}
       aria-label={i18nService.t('coworkResend')}
     >
@@ -153,7 +152,7 @@ const ResendButton: React.FC<{
 
 // ── UserMessageSkillBadges ───────────────────────────────────────────────────
 
-const UserMessageSkillBadge: React.FC<{ skill: Skill; className?: string }> = ({ skill, className }) => {
+const UserMessageSkillBadge: React.FC<{ skill: Skill }> = ({ skill }) => {
   const displayName = resolveInstalledSkillNameSync(skill);
   const description = resolveInstalledSkillDescriptionSync(skillService.getLocalizedSkillDescription(
     skill.id,
@@ -163,7 +162,7 @@ const UserMessageSkillBadge: React.FC<{ skill: Skill; className?: string }> = ({
   ));
   return (
     <span
-      className={`${PROMPT_SKILL_BADGE_CLASS.replace('align-top', 'align-middle')}${className ? ` ${className}` : ''}`}
+      className={PROMPT_SKILL_BADGE_CLASS.replace('align-top', 'align-middle')}
       title={description}
     >
       <SkillSelectionIcon className="h-4 w-4 shrink-0" />
@@ -175,9 +174,9 @@ const UserMessageSkillBadge: React.FC<{ skill: Skill; className?: string }> = ({
 const UserMessageSkillBadges: React.FC<{ skills: Skill[] }> = ({ skills }) => {
   if (skills.length === 0) return null;
   return (
-    <span className="inline align-middle">
+    <>
       {skills.map(skill => <UserMessageSkillBadge key={skill.skillKey} skill={skill} />)}
-    </span>
+    </>
   );
 };
 
@@ -191,10 +190,10 @@ const UserMessageKitBadges: React.FC<{ kitReferences: KitReference[] }> = ({ kit
         return (
           <span
             key={kitReference.uri || kitReference.id}
-            className="inline-flex h-7 max-w-[240px] items-center gap-1.5 rounded-md bg-primary-muted px-2.5 text-[13px] font-normal leading-5 text-foreground"
+            className={PROMPT_KIT_BADGE_CLASS.replace('align-top', 'align-middle')}
             title={kitReference.uri}
           >
-            <SidebarKitsIcon className="h-3.5 w-3.5 shrink-0 text-primary" />
+            <i className="iconfont icon-NW_icon_zhuanjiataojian inline-flex h-4 w-4 shrink-0 items-center justify-center text-[16px] leading-none" aria-hidden="true" />
             <span className="min-w-0 truncate">
               {displayName}
             </span>
@@ -212,10 +211,10 @@ const UserMessageCapabilityBadges: React.FC<{
   if (kitReferences.length === 0 && skills.length === 0) return null;
 
   return (
-    <span className="inline align-middle">
+    <>
       <UserMessageKitBadges kitReferences={kitReferences} />
       <UserMessageSkillBadges skills={skills} />
-    </span>
+    </>
   );
 };
 
@@ -329,18 +328,13 @@ const UserMessageItem: React.FC<{
                     />
                   </div>
                 )}
-                {hasOrderedSkills && messageKitReferences.length > 0 && (
-                  <div className="mb-2 flex flex-wrap items-center gap-1.5">
-                    <UserMessageKitBadges kitReferences={messageKitReferences} />
-                  </div>
-                )}
                 {hasOrderedSkills && (
                   // 必须保持行内流：徽标是 inline-flex，文本片段是裸 span。
                   // 曾用 flex flex-wrap items-center，徽标会变成独立一列把整段正文推右
                   // （看起来像居中），且 items-center 把它垂直居中到正文腰部；
                   // 是否并排还取决于「徽标 + 最长行」能否塞进一行，导致现象时有时无。
-                  // 徽标的 mr-1.5/align-middle 由调用点传入，避免影响 flex 分支（无 placement 场景）的间距。
-                  <div className="cowork-user-message-text whitespace-pre-wrap break-words">
+                  <div className="cowork-user-message-text cowork-scrollbar whitespace-pre-wrap break-words">
+                    <UserMessageKitBadges kitReferences={messageKitReferences} />
                     {orderedCapabilitySegments.map((segment, index) => {
                       if (segment.kind === 'text') {
                         return segment.text
@@ -360,7 +354,6 @@ const UserMessageItem: React.FC<{
                           <UserMessageSkillBadge
                             key={`skill-${segment.skillId}-${index}`}
                             skill={skill}
-                            className="mr-1.5 align-middle"
                           />
                         )
                         : null;
@@ -402,7 +395,7 @@ const UserMessageItem: React.FC<{
                 )}
               </div>
               <div className="absolute right-0 top-full flex w-fit max-w-full items-center justify-end gap-2 pt-0.5 opacity-0 pointer-events-none transition-opacity duration-200 peer-hover/user-bubble:opacity-100 peer-hover/user-bubble:pointer-events-auto hover:opacity-100 hover:pointer-events-auto has-[:focus-visible]:opacity-100 has-[:focus-visible]:pointer-events-auto">
-                <div className={messageMetaClassName(true, 'right', 'gap-3', 'mt-0')}>
+                <div className={`${messageMetaClassName(true, 'right', 'gap-2', 'mt-0')} -mr-1 [&>.cowork-user-message-time]:mr-1`}>
                   <span className="cowork-user-message-time">{formatMessageDateTime(message.timestamp)}</span>
                   {modelLabel && <span>{modelLabel}</span>}
                   {onResend && (

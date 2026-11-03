@@ -30,7 +30,7 @@ test('aligns the home add button with the folder icon and shifts the media contr
   const toolbar = homePrompt.match(/<div ref=\{largeToolbarRef\}[^>]*>/)?.[0];
   expect(toolbar).toContain('pl-3 pr-4 pb-2 pt-1');
   expect(homePrompt).toContain('{voiceRecordingUiState.showLargeInputControls && largeInputToolActions}');
-  expect(source).toContain('rounded-b-2xl pl-[22px] pr-4');
+  expect(source).toContain('rounded-b-2xl pl-[22px] pr-4 pb-2');
 
   const css = postcss.parse(readFileSync(path.resolve('src/renderer/index.css'), 'utf8'));
   let addButtonWidth = 0;

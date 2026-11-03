@@ -20,8 +20,8 @@ test('sidebar rows fill their container without doubling its 10px horizontal ins
   expect(source).toContain('space-y-0.5 px-[10px]');
   expect(source).toContain('overflow-y-auto px-2.5');
   expect(source).toContain('flex items-center px-5 pt-1');
-  expect(source).toContain('sidebar-header-drag h-[92px] px-5 pt-5');
-  expect(source).toContain('flex h-4 items-center justify-end gap-4');
+  expect(source).toContain('sidebar-header-drag h-[102px] px-5');
+  expect(source).toContain('flex h-16 items-center justify-end gap-4');
 });
 
 test('sidebar default light palette does not override dark or custom skins', () => {
@@ -100,8 +100,8 @@ test('selected task rows share the navigation background without changing employ
 
 test('macOS native controls use the same left edge and centerline as the preview', () => {
   const source = readFileSync(path.resolve('src/main/main.ts'), 'utf8');
-  expect(source).toContain('trafficLightPosition: { x: 20, y: 22 }');
-  expect(22 + 12 / 2).toBe(20 + 16 / 2);
+  expect(source).toContain('trafficLightPosition: { x: 20, y: 26 }');
+  expect(26 + 12 / 2).toBe(64 / 2);
 });
 
 test('sidebar menu glyphs are 16px and settings are 20px without resizing the profile avatar', () => {
@@ -161,7 +161,7 @@ test('sidebar file and skill icons use the supplied SVG assets at their original
 test('my tasks has a 26px gap whether preceded by navigation or pinned employees', () => {
   const sidebar = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8');
   const tree = readFileSync(path.resolve('src/renderer/components/agentSidebar/MyAgentSidebarTree.tsx'), 'utf8');
-  expect(sidebar).toContain("showHeaderRow ? 'shrink-0 pb-[26px]' : 'shrink-0 pb-[26px] pt-[60px]'");
+  expect(sidebar).toContain("showHeaderRow ? 'shrink-0 pb-[26px]' : 'shrink-0 pb-[26px] pt-[54px]'");
   expect(tree).toMatch(/hasPinnedAgents && \(\s*<div className="mb-\[26px\] w-full min-w-0">/);
 });
 

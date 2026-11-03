@@ -18225,7 +18225,7 @@ if (sessionAgentId !== 'main') {
             // 'hidden'（非 hiddenInset）才能用 setWindowButtonVisibility
             // 运行时按侧栏折叠状态隐藏/恢复红绿灯
             titleBarStyle: 'hidden' as const,
-            trafficLightPosition: { x: 20, y: 22 },
+            trafficLightPosition: { x: 20, y: 26 },
           }
         : isWindows
           ? {

@@ -440,10 +440,10 @@ const Sidebar: React.FC<SidebarProps> = ({
           transitionDuration: `${SIDEBAR_COLLAPSE_TRANSITION_MS}ms`,
         }}
       >
-      <div className={showHeaderRow ? 'shrink-0 pb-[26px]' : 'shrink-0 pb-[26px] pt-[60px]'}>
+      <div className={showHeaderRow ? 'shrink-0 pb-[26px]' : 'shrink-0 pb-[26px] pt-[54px]'}>
         {showHeaderRow && (
-          <div data-skin-sidebar-header="true" className="draggable sidebar-header-drag h-[92px] px-5 pt-5">
-            <div className={`flex h-4 items-center justify-end gap-4 ${isMac ? 'pl-[68px]' : ''}`}>
+          <div data-skin-sidebar-header="true" className="draggable sidebar-header-drag h-[102px] px-5">
+            <div className={`flex h-16 items-center justify-end gap-4 ${isMac ? 'pl-[68px]' : ''}`}>
               <button
                 type="button"
                 onClick={onToggleCollapse}
@@ -465,7 +465,7 @@ const Sidebar: React.FC<SidebarProps> = ({
                 <AliSearchIcon className="h-4 w-4" />
               </button>
             </div>
-            <div className="mt-[18px] flex h-[38px] min-w-0 flex-col gap-1">
+            <div className="flex h-[38px] min-w-0 flex-col gap-1">
               <div
                 className="truncate text-[18px] font-bold leading-[22px] text-[#181818] dark:text-foreground"
                 title={systemName ?? undefined}
