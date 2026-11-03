@@ -257,7 +257,6 @@ import {
 import {
   buildBlindedArbitrationPrompt,
   buildDualPathTrace,
-  decideProposalOrder,
   type DualPathConfig,
   type DualPathTrace,
   parseArbitrationChoice,
@@ -6710,7 +6709,6 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         proposalA,
         proposalB,
       });
-      const started = Date.now();
       const call = await this.requestDualPathArbitration(params.proxyPort, params.config, messages);
       const parsed = parseArbitrationChoice(call.raw);
       arbitration = {
