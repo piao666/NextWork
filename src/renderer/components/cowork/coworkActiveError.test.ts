@@ -691,6 +691,27 @@ test('普通对话的限流仍是通用文案，没被定时任务那套揽走',
   expect(result?.title).toBe(i18nService.t(CoworkErrorI18nKey.RateLimit));
 });
 
+// 2026-11-04（学习总结 71b61898）：引擎 tool-loop recovery 终止的 run，cron 落库链
+// 按转录判词改写文案后落的是这条形态 —— content/errorKey 都是 coworkErrorToolLoopBlocked。
+// 错误条必须照弹（errorKey 不在 UNNAMED_CAUSE 名单）、title 说「模型重复调用了同一
+// 工具」而不是误导的「模型请求失败」（真实判词在被洗掉的 error 字段里）。
+test('tool-loop 终止的定时任务轮次错误条照弹且说真话', () => {
+  const copy = i18nService.t('coworkErrorToolLoopBlocked');
+  const result = resolveActiveCoworkError([
+    cronTurnUser('u1', '请读取我obsidian知识库中本周的学习笔记，整理成一份学习总结'),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: copy,
+      metadata: { error: copy, isError: true, errorKey: CoworkErrorI18nKey.ToolLoopBlocked },
+    }),
+  ]);
+
+  expect(result).not.toBeNull();
+  expect(result?.title).toBe(copy);
+  expect(result?.title).not.toBe(i18nService.t(CoworkErrorI18nKey.ModelRequestFailed));
+});
+
 test('历史轮次的报错卡片与当时的 warning 条同源（定时任务专属文案）', () => {
   // 真实调用形态：AssistantTurnBlock 传进来的是**筛过的错误消息**（不含 user 消息），
   // 轮次起点只能由 context.turnStart 显式给出 —— 早期那版靠数组内倒找 user 消息，
@@ -784,9 +805,9 @@ test('cron 出口写下的 cronJobId 会被带出来', () => {
     message({
       id: 'e1',
       type: 'system',
-      content: '模型凭证未同步成功，请重启应用或重新登录后再试。',
+      content: '定时任务触发时应用未启动，补跑时未就绪。现在已就绪，点「重试」即可。',
       metadata: {
-        error: '模型凭证未同步成功，请重启应用或重新登录后再试。',
+        error: '定时任务触发时应用未启动，补跑时未就绪。现在已就绪，点「重试」即可。',
         isError: true,
         cronJobId: jobId,
       },

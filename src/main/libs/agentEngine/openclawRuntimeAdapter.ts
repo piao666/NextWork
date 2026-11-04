@@ -1119,6 +1119,27 @@ const OPENCLAW_TOOL_LOOP_BLOCKED_RESULT_PATTERNS = [
 ] as const;
 const OPENCLAW_INCOMPLETE_TURN_TEXT = "Agent couldn't generate a response";
 
+// 引擎 tool-loop recovery 的终止判词（agent-loop.ts 的
+// TOOL_LOOP_RECOVERY_TERMINATED_MESSAGE 特征子串；整句见 coworkErrorClassify
+// ERROR_RULES 那条规则的注释）。同款纪律：Re-verify when bumping the runtime
+// version —— 措辞来自引擎 agent-core，非本仓控制面。
+const OPENCLAW_TOOL_LOOP_RECOVERY_TERMINATED_HINT = 'tool-loop recovery encountered another critical loop';
+
+export function isOpenClawToolLoopRecoveryTerminatedText(text: string): boolean {
+  return text.includes(OPENCLAW_TOOL_LOOP_RECOVERY_TERMINATED_HINT);
+}
+
+/**
+ * 从 cron finished 事件载荷的 sessionKey（`agent:main:cron:<jobId>:run:<runId>`）
+ * 提取本次 run 的 runId。拿不到（载荷没带 sessionKey，例如 held self-healing
+ * 那个手工构造的 `{ jobId }`）返回 null —— 调用方据此跳过判词回捞。
+ */
+export function extractCronRunIdFromSessionKey(sessionKey: unknown): string | null {
+  if (typeof sessionKey !== 'string') return null;
+  const match = sessionKey.match(/:run:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i);
+  return match ? match[1] : null;
+}
+
 export function isOpenClawToolLoopBlockedResultText(text: string): boolean {
   const normalized = text.trim();
   return OPENCLAW_TOOL_LOOP_BLOCKED_RESULT_PATTERNS.some(pattern => pattern.test(normalized));
@@ -12794,6 +12815,41 @@ this.logAssistantModelLabel(
     // 交给归类器即可 —— 新增的「模型运行时世代被取代」规则在 main 侧同样生效。
     let resolvedError = resolveOpenClawRuntimeError(rawError);
 
+    // 2026-11-04：先过**定时任务专属报错表**再落通用表。此前这里只有通用
+    // ERROR_RULES，同一句引擎原文在对话流错误卡（本出口，落「访问流量太密集啦…」
+    // /「模型请求失败…」）与渲染侧错误条、任务详情页、运行历史（它们都先过
+    // resolveScheduledTaskOnlyErrorKey，落「当前任务模型暂不可用…」）说成两句
+    // 话 —— 2026-10-15 客户机实证（娱乐新闻 e533d1f0，job 833bc376 撞限流：
+    // `⚠️ API rate limit reached. Please try again later.`，对话卡「访问流量
+    // 太密集啦」、任务侧「当前任务模型暂不可用」并排出现）。统一方向沿用
+    // 2026-10-10 用户拍板的「以详情页为准」。判据与渲染侧**同源同参**（不带
+    // quota evidence —— 渲染侧也没有，单方面带证据会判出不同的面别、又造出
+    // 两句话），文案与 renderer/i18n 一字不差（isNamedCauseCopy 整句比对）。
+    const ownKey = resolveScheduledTaskOnlyErrorKey(rawError);
+    if (ownKey) {
+      resolvedError = { ...resolvedError, message: t(ownKey), errorKey: ownKey };
+    }
+
+    // 2026-11-04（学习总结 71b61898，job 2306c101，run 906f1142）：引擎的
+    // critical-loop 刹车把 run 终止后，cron finished 事件的 error 字段已被引擎
+    // 洗成 GENERIC `LLM request failed.`（真实判词 `The engine stopped this run
+    // because tool-loop recovery encountered another critical loop…` 只作为
+    // assistant 消息进了转录，带 openclawCronRunSessionKey）。上面 ownKey=null、
+    // 归类落到兜底 ModelRequestFailed「模型请求失败。可以点「重试」…」—— 与事实
+    // 相反：模型没失败，是它连调同一工具 20+ 次同结果被引擎终止（那个任务当天
+    // exec 218 次，此前 10-17/10-29/11-02 已三次同款死循环）。这里回捞转录尾部
+    // 的判词 assistant（按本次 runId 锚定，不会捞到别轮的），命中就改用
+    // ToolLoopBlocked 的文案与 errorKey —— 判据是转录证据不是猜测，与 BUG-004
+    // 超时改写同一纪律：说对成因，不动证据链（rawError 原文照旧留在 errorDetail）。
+    const toolLoopRunId = extractCronRunIdFromSessionKey(payload.sessionKey);
+    if (toolLoopRunId && this.sessionSawToolLoopRecoveryTermination(sessionId, toolLoopRunId)) {
+      resolvedError = {
+        ...resolvedError,
+        message: t(CoworkErrorI18nKey.ToolLoopBlocked),
+        errorKey: CoworkErrorI18nKey.ToolLoopBlocked,
+      };
+    }
+
     // BUG-004（2026-11-03）：超时被引擎在 chat / cron 出口**洗掉原文** —— run 到点
     // 被墙钟 abort（transport 报 `LLM request timed out`），客户端拿到的却是
     // `⚠️ Agent couldn't generate a response`，归类成 NoVisibleReply 后界面说
@@ -13320,6 +13376,39 @@ this.logAssistantModelLabel(
       return null;
     }
     return null;
+  }
+
+  /**
+   * 本次 cron run 的转录里有没有引擎 tool-loop recovery 的终止判词。
+   *
+   * 判据（2026-11-04 现场，学习总结 71b61898）：引擎终止这类 run 时把判词作为
+   * assistant 消息发进 chat 流（`isStreaming:true`、永不 finalize），metadata 带
+   * `openclawCronRunSessionKey`（`cron:<jobId>:run:<runId>`）—— 而同一失败的
+   * cron finished 事件 error 字段已被洗成 GENERIC `LLM request failed.`。回捞只认
+   * **本次 runId** 锚定的判词条目（同一任务历史上多次死循环、判词在转录里多次
+   * 出现，不锚 runId 会把上一轮的判词误配到这一轮）。
+   *
+   * 窗口取 12 条：判词 assistant 紧贴错误卡落库点之前（现场 seq 60/61 相邻），
+   * 但与去重 5 条窗不同——这里要容得下「判词 + 表面条 + 若干中间消息」，放宽到
+   * 12 仍有 runId 锚定兜底，不会误配。
+   */
+  private sessionSawToolLoopRecoveryTermination(sessionId: string, runId: string): boolean {
+    try {
+      const recent = this.store.getRecentSessionMessages(sessionId, 12);
+      for (const message of recent) {
+        if (message.type !== 'assistant') continue;
+        if (typeof message.content !== 'string') continue;
+        if (!isOpenClawToolLoopRecoveryTerminatedText(message.content)) continue;
+        const metadata = message.metadata;
+        if (!metadata || typeof metadata !== 'object') continue;
+        const runSessionKey = (metadata as Record<string, unknown>).openclawCronRunSessionKey;
+        if (typeof runSessionKey !== 'string') continue;
+        if (runSessionKey.toLowerCase().endsWith(`:run:${runId.toLowerCase()}`)) return true;
+      }
+    } catch {
+      return false;
+    }
+    return false;
   }
 
   /**

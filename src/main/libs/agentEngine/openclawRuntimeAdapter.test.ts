@@ -71,9 +71,11 @@ import {
   buildRuntimeErrorMetadata,
   ensurePlanModeProposedPlanBlock,
   estimateOpenClawChatSendFrameBytes,
+  extractCronRunIdFromSessionKey,
   isGeneratedSkillCatalogRead,
   isIncompleteStopReason,
   isOpenClawToolLoopBlockedResultText,
+  isOpenClawToolLoopRecoveryTerminatedText,
   isOutputLimitNoSpaceTurn,
   isOutputLimitNoSpaceVisibleText,
   isPlanModeResponseComplete,
@@ -1348,6 +1350,40 @@ test('resolveOpenClawToolLoopErrorOverride leaves unrelated errors untouched', (
   expect(resolveOpenClawToolLoopErrorOverride(undefined, OPENCLAW_INCOMPLETE_TURN_ERROR_TEXT)).toBeNull();
   // Loop veto seen, but the run failed for a different reason.
   expect(resolveOpenClawToolLoopErrorOverride(TOOL_LOOP_POLL_BLOCK_TEXT, 'LLM request failed.')).toBeNull();
+});
+
+// 2026-11-04（学习总结 71b61898，job 2306c101，run 906f1142）：cron 落库链的
+// tool-loop 终止判词回捞。引擎终止这类 run 后，cron finished 事件的 error 字段
+// 已被洗成 GENERIC `LLM request failed.`（归类=ModelRequestFailed「模型请求失败」，
+// 与事实相反），真实判词只作为带 openclawCronRunSessionKey 的 assistant 消息进了
+// 转录。下面这组锁三层：判词特征、runId 提取、classify 规则。
+const TOOL_LOOP_RECOVERY_TERMINATED_TEXT =
+  'The engine stopped this run because tool-loop recovery encountered another critical loop. '
+  + 'No blocked tool action was executed.';
+
+test('isOpenClawToolLoopRecoveryTerminatedText matches the engine termination verdict only', () => {
+  expect(isOpenClawToolLoopRecoveryTerminatedText(TOOL_LOOP_RECOVERY_TERMINATED_TEXT)).toBe(true);
+  // 刹车拦截文案（tool result 里的 CRITICAL 家族）是另一个特征，不该互相误配。
+  expect(isOpenClawToolLoopRecoveryTerminatedText(TOOL_LOOP_POLL_BLOCK_TEXT)).toBe(false);
+  expect(isOpenClawToolLoopRecoveryTerminatedText('LLM request failed.')).toBe(false);
+});
+
+test('extractCronRunIdFromSessionKey pulls the runId off cron session keys', () => {
+  expect(extractCronRunIdFromSessionKey(
+    'agent:main:cron:2306c101-e9bc-4ae7-b82a-17da9e765624:run:906f1142-35e6-4296-985e-54f3884e649a',
+  )).toBe('906f1142-35e6-4296-985e-54f3884e649a');
+  // held self-healing 那条路手工构造的 payload 没带 sessionKey —— null，调用方跳过。
+  expect(extractCronRunIdFromSessionKey(undefined)).toBeNull();
+  expect(extractCronRunIdFromSessionKey({})).toBeNull();
+  expect(extractCronRunIdFromSessionKey('agent:main:cron:2306c101')).toBeNull();
+});
+
+test('tool-loop recovery termination verdict classifies as ToolLoopBlocked, not ModelRequestFailed', () => {
+  // 手里拿到判词原文的任何链路（chat 流、历史回放）都不能再说「模型请求失败」。
+  expect(classifyErrorKey(TOOL_LOOP_RECOVERY_TERMINATED_TEXT))
+    .toBe(CoworkErrorI18nKey.ToolLoopBlocked);
+  expect(resolveOpenClawRuntimeErrorMessage(TOOL_LOOP_RECOVERY_TERMINATED_TEXT))
+    .toBe(t('coworkErrorToolLoopBlocked'));
 });
 
 test('resolveOpenClawOutputLimitErrorMessage only explains output-limit stops', () => {
