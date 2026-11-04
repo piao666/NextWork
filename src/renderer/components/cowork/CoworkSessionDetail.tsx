@@ -4783,8 +4783,13 @@ if (isAgentBrowserPreviewTabOpen) {
       }
 
       // Set text content
-      if (message.content?.trim()) {
-        ref.setValue(message.content);
+      // 2026-11-04 用户报:对话里点「重新编辑」编辑定时任务题目,输入框回填的是
+      // 引擎回灌条的原始 content —— `[cron:<id> <name>]` 编号、时间块、近史注入
+      // 块和历轮回复全文一大串。回填用气泡同款清洗(parseUserMessageForDisplay
+      // 剥掉全部机器包装),编辑所见 = 气泡所见;普通消息该函数原样返回。
+      const editContent = parseUserMessageForDisplay(message.content || '');
+      if (editContent.trim()) {
+        ref.setValue(editContent);
       }
       // Restore image attachments (always call to clear previous attachments)
       ref.setImageAttachments(imageAttachments);
@@ -5317,6 +5322,10 @@ if (isAgentBrowserPreviewTabOpen) {
     const resendSkillPrompt = buildSkillRoutingFromSelection(skillIds, kitIds);
     const resendSessionId = currentSession?.id;
     const resendRunId = currentActivity?.runId;
+    // 重发内容同「重新编辑」的清洗口径(2026-11-04):定时任务会话里的引擎回灌条
+    // content 是整段合成 prompt —— 原样 onContinue 等于把前言、近史块当用户输入
+    // 再发一遍给引擎。剥掉机器包装后重发的是用户真实说过的那句。普通消息不受影响。
+    const resendContent = parseUserMessageForDisplay(message.content || '');
     // 同上：重跑这一轮 = 连续自动重试的账从头数。这条路在**没有错误**时也能点
     //（会话正常结束时的「重新发送」），那时计数本来就该是 0，顺手归零没有副作用。
     setAutoContinueState(previous => ({ sessionId: previous.sessionId, count: 0 }));
@@ -5342,7 +5351,7 @@ if (isAgentBrowserPreviewTabOpen) {
     void (async () => {
       try {
         const started = await onContinue(
-          message.content,
+          resendContent,
           resendSkillPrompt,
           metadata?.imageAttachments,
           // mediaReferences 不在消息 metadata 里，无法还原

@@ -44,9 +44,21 @@ const ZH_ANCHOR = '以下是本任务最近几次运行实际发出的内容';
 /** FOOTER 末句:块尾的精确锚(引擎 buildRecentRunHistoryBlock 的 RECENT_RUN_FOOTER)。 */
 const ZH_FOOTER_TAIL = '一条新的都拿不出来时，如实说明即可。';
 
+/**
+ * 2026-11-04 起 FOOTER 末尾追加了第 5 条(频率级防重复,改因见
+ * run-recent-history.runtime.ts 的注释),旧末句退居倒数第二 —— 尾锚必须连同
+ * 可能跟在后面的第 5 条一起吞掉,否则非贪婪匹配在旧末句处提前收口,第 5 条整句
+ * 漏在界面上。两代并存:历史落库的旧 FOOTER 没有这一条,可选组失配即回到旧尾句
+ * 收口。头尾两个短语锚 + `[^\n]*?` 跨中间,引擎微调第 5 条中段措辞时仍能匹配。
+ */
+const ZH_FOOTER_FREQ_TAIL =
+  '\\n如果任务正文限定了发送频率[^\\n]*?不要再另挑一批新内容充数。';
+
 const ZH_BLOCK_RE = new RegExp(
-  // 行首(或文首)+ 块头 → 非贪婪跨越 → 块尾或文末
-  '(?:^|\\n+)[ \\t]*' + ZH_ANCHOR + '[\\s\\S]*?(?:' + ZH_FOOTER_TAIL + '|(?![\\s\\S]))',
+  // 行首(或文首)+ 块头 → 非贪婪跨越 → (旧末句 + 可选第 5 条)或文末
+  '(?:^|\\n+)[ \\t]*' + ZH_ANCHOR + '[\\s\\S]*?(?:'
+  + ZH_FOOTER_TAIL + '(?:' + ZH_FOOTER_FREQ_TAIL + ')?'
+  + '|(?![\\s\\S]))',
   'g',
 );
 
