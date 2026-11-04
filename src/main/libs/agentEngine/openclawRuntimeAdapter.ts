@@ -101,7 +101,7 @@ import { OpenClawTranscriptSafetyStatus } from '../../../shared/openclawTranscri
 import type { TurnPluginIndexEntry } from '../../../shared/pluginRouting';
 import { ProviderName } from '../../../shared/providers';
 import { SkillCatalog } from '../../../shared/skills/constants';
-import { SkillWorkshopIpcChannel } from '../../../shared/skills/workshop';
+import { SkillHistoryScanAction, SkillWorkshopIpcChannel } from '../../../shared/skills/workshop';
 import type { Agent, CoworkExecutionMode, CoworkMessage, CoworkMessageMetadata, CoworkSession, CoworkSessionStatus, CoworkStore } from '../../coworkStore';
 import { t } from '../../i18n';
 import {
@@ -12194,7 +12194,7 @@ this.logAssistantModelLabel(
       this.markCronSessionFinished(event.payload);
       this.scheduleImConversationSyncAfterCronDelivery(event.payload);
       this.scheduleCronSessionSyncAfterFinish(event.payload);
-      this.notifySkillHistoryScanFinished(event.payload);
+      this.notifySkillHistoryScanEvent(event.payload);
     }
   }
 
@@ -12215,8 +12215,14 @@ this.logAssistantModelLabel(
    * 扫描漏掉。payload 不带扫描结果（审了几个/出了几条提案），渲染层拿到事件自己拉
    * 列表即可——引擎热着时 list 只有 ~50ms。
    */
-  private notifySkillHistoryScanFinished(payload: unknown): void {
-    if (!isRecord(payload) || payload.action !== 'finished') return;
+  private notifySkillHistoryScanEvent(payload: unknown): void {
+    if (!isRecord(payload)) return;
+    const channel = payload.action === SkillHistoryScanAction.Started
+      ? SkillWorkshopIpcChannel.HistoryScanStarted
+      : payload.action === SkillHistoryScanAction.Finished
+        ? SkillWorkshopIpcChannel.HistoryScanFinished
+        : null;
+    if (!channel) return;
     const job = isRecord(payload.job) ? payload.job : null;
     const declarationKey = typeof job?.declarationKey === 'string' ? job.declarationKey : '';
     if (!declarationKey.startsWith('skill-history-scan')) return;
@@ -12224,7 +12230,7 @@ this.logAssistantModelLabel(
     const scanPayload = agentId ? { agentId } : {};
     for (const win of BrowserWindow.getAllWindows()) {
       if (!win.isDestroyed()) {
-        win.webContents.send(SkillWorkshopIpcChannel.HistoryScanFinished, scanPayload);
+        win.webContents.send(channel, scanPayload);
       }
     }
   }

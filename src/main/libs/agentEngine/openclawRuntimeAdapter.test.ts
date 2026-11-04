@@ -5,7 +5,7 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 // 断网闸门用例要改 `net.isOnline()` 的返回值（vi.spyOn）—— 直接 import 拿到的是
 // 上面 vi.mock 工厂造的那个对象，spy 改的就是被测代码看到的那一个。
-import { net } from 'electron';
+import { BrowserWindow, net } from 'electron';
 import { expect, test, vi } from 'vitest';
 
 vi.mock('electron', () => ({
@@ -52,6 +52,7 @@ import { CoworkErrorModelSource } from '../../../shared/cowork/errorDetail';
 import { CoworkSelectedTextSource } from '../../../shared/cowork/selectedText';
 import { CoworkSteerRejectReason, CoworkSteerStatus } from '../../../shared/cowork/steer';
 import { OpenClawTranscriptSafetyLimit } from '../../../shared/openclawTranscript/constants';
+import { SkillHistoryScanAction, SkillWorkshopIpcChannel } from '../../../shared/skills/workshop';
 import { setLanguage, t } from '../../i18n';
 import { writeSkillCatalog } from '../../skills/skillCatalog';
 import { OpenClawChannelSessionSync } from '../openclawChannelSessionSync';
@@ -93,6 +94,32 @@ import {
   resolveOpenClawToolLoopErrorOverride,
   resolveToolEventIsError,
 } from './openclawRuntimeAdapter';
+
+test.each([
+  [SkillHistoryScanAction.Started, SkillWorkshopIpcChannel.HistoryScanStarted],
+  [SkillHistoryScanAction.Finished, SkillWorkshopIpcChannel.HistoryScanFinished],
+])('workshop scan %s events reach live renderer windows', (action, channel) => {
+  const adapter = new OpenClawRuntimeAdapter({} as never, {} as never);
+  const send = vi.fn();
+  const destroyedSend = vi.fn();
+  const windows = vi.spyOn(BrowserWindow, 'getAllWindows').mockReturnValue([
+    { isDestroyed: () => false, webContents: { send } },
+    { isDestroyed: () => true, webContents: { send: destroyedSend } },
+  ] as unknown as BrowserWindow[]);
+  try {
+    const notify = (adapter as unknown as { notifySkillHistoryScanEvent: (payload: unknown) => void })
+      .notifySkillHistoryScanEvent.bind(adapter);
+    notify(null);
+    notify({ action, job: { declarationKey: 'unrelated-job' } });
+    notify({ action: 'added', job: { declarationKey: 'skill-history-scan:main' } });
+    expect(send).not.toHaveBeenCalled();
+    notify({ action, job: { declarationKey: 'skill-history-scan:main', agentId: 'main' } });
+    expect(send).toHaveBeenCalledExactlyOnceWith(channel, { agentId: 'main' });
+    expect(destroyedSend).not.toHaveBeenCalled();
+  } finally {
+    windows.mockRestore();
+  }
+});
 
 test('browser control requests use the embedded gateway RPC', async () => {
   const adapter = new OpenClawRuntimeAdapter({} as never, {} as never);

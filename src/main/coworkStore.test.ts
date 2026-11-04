@@ -228,6 +228,18 @@ beforeEach(() => {
   setupDb();
 });
 
+test('workshop autonomous evolution is opt-in for a new account', () => {
+  expect(store.getConfig().skillWorkshopAutonomousEnabled).toBe(false);
+  expect(store.getConfig().skillWorkshopScanIntervalDays).toBe(1);
+});
+
+test('workshop preserves an explicitly enabled setting', () => {
+  store.setConfig({ skillWorkshopAutonomousEnabled: true });
+  expect(store.getConfig().skillWorkshopAutonomousEnabled).toBe(true);
+  store.setConfig({ skillWorkshopAutonomousEnabled: false });
+  expect(store.getConfig().skillWorkshopAutonomousEnabled).toBe(false);
+});
+
 test('getSession returns all messages when one has corrupt metadata', () => {
   const sid = 'sess-1';
   insertSession(sid);

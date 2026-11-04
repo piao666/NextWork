@@ -142,8 +142,7 @@ const DEFAULT_DREAMING_FREQUENCY = '0 3 * * *';
 const DEFAULT_DREAMING_MODEL = '';
 const DEFAULT_DREAMING_TIMEZONE = '';
 
-// 技能自进化「自主进化」默认开，理由见 CoworkConfig.skillWorkshopAutonomousEnabled 的注释。
-const DEFAULT_SKILL_WORKSHOP_AUTONOMOUS_ENABLED = true;
+const DEFAULT_SKILL_WORKSHOP_AUTONOMOUS_ENABLED = false;
 // 技能自进化「进化周期」默认 1 天（界面顶栏那个「1天 ⌄」）。**默认必须 ≥1**：
 // 引擎侧 historyScanIntervalDays 的 0 是「不扫」，默认落 0 等于整个自主进化空转
 // （2026-10-26 测试反馈「开了也检测不到技能」的根因之一）。
@@ -856,9 +855,6 @@ export interface CoworkConfig {
    * SKILL_WORKSHOP_AUTONOMOUS_*：开 → 引擎侧 skills.workshop.autonomous.mode = propose，
    * 关 → off。
    *
-   * 默认 true 的两个理由：① 原型上这个开关是开着的；② 引擎不管这个字段时默认是 auto
-   * （提案过扫描后**自动应用**），对带审核队列的客户端来说比 propose 更激进——显式写
-   * propose 反而更安全。
    */
   skillWorkshopAutonomousEnabled: boolean;
   /**

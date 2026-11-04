@@ -25,6 +25,7 @@ export const SkillWorkshopIpcChannel = {
   RequestRevision: 'skillWorkshop:requestRevision',
   HistoryStatus: 'skillWorkshop:historyStatus',
   HistoryScan: 'skillWorkshop:historyScan',
+  HistoryScanStarted: 'skillWorkshop:historyScanStarted',
   /**
    * 【2026-10-31】引擎 cron 自动扫描完成 → 主进程广播给渲染层的事件通道（主→渲染单向推送，
    * 不是 invoke）。背景：引擎侧 60s/1d/3d/7d 的周期扫描产出新提案后，客户端此前**毫无感知**——
@@ -35,6 +36,11 @@ export const SkillWorkshopIpcChannel = {
   HistoryScanFinished: 'skillWorkshop:historyScanFinished',
   GetSettings: 'skillWorkshop:getSettings',
   SetSettings: 'skillWorkshop:setSettings',
+} as const;
+
+export const SkillHistoryScanAction = {
+  Started: 'started',
+  Finished: 'finished',
 } as const;
 
 /**

@@ -236,6 +236,11 @@ contextBridge.exposeInMainWorld('electron', {
      * 渲染层用它把「引擎自己扫出了新提案」接到工坊列表刷新上，见 shared/skills/workshop.ts
      * 里 HistoryScanFinished 通道的注释。返回退订函数，与其他 on* 一致。
      */
+    onHistoryScanStarted: (callback: (data: { agentId?: string }) => void) => {
+      const handler = (_event: unknown, data: { agentId?: string }) => callback(data);
+      ipcRenderer.on(SkillWorkshopIpcChannel.HistoryScanStarted, handler);
+      return () => ipcRenderer.removeListener(SkillWorkshopIpcChannel.HistoryScanStarted, handler);
+    },
     onHistoryScanFinished: (callback: (data: { agentId?: string }) => void) => {
       const handler = (_event: unknown, data: { agentId?: string }) => callback(data);
       ipcRenderer.on(SkillWorkshopIpcChannel.HistoryScanFinished, handler);
