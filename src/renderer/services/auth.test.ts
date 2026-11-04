@@ -56,7 +56,7 @@ describe('enterprise payment configuration restoration', () => {
     vi.spyOn(websocketService, 'disconnect').mockImplementation(() => {});
     vi.spyOn(authService as unknown as { loadServerModels: () => Promise<boolean> }, 'loadServerModels')
       .mockResolvedValue(true);
-    vi.spyOn(authService, 'fetchProfileSummary').mockResolvedValue(undefined);
+    // 2026-11-04：fetchProfileSummary 已随 GetProfileSummary 整链删除，无需再 stub。
     vi.spyOn(authService, 'refreshQuota').mockResolvedValue(undefined);
     vi.spyOn(authService, 'refreshAuthState').mockResolvedValue({ isLoggedIn: true, user: null, quota: null });
     const fetch = vi.fn().mockResolvedValue({

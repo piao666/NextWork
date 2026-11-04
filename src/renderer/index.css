@@ -1820,11 +1820,6 @@ body:has(.employee-create-backdrop, .employee-distill-backdrop) .draggable,
   background: var(--lobster-primary-muted);
 }
 
-.startup-credit-entry-gift {
-  animation: startup-credit-entry-gift-wiggle 1.42s cubic-bezier(0.22, 0.9, 0.3, 1) 0.28s 2 both;
-  transform-origin: 50% 70%;
-}
-
 .sidebar-login-rainbow {
   position: relative;
   isolation: isolate;
@@ -1972,27 +1967,6 @@ body:has(.employee-create-backdrop, .employee-distill-backdrop) .draggable,
   100% { background-position: -75% 0; }
 }
 
-@keyframes startup-credit-entry-gift-wiggle {
-  0%, 100% {
-    transform: translateY(0) rotate(0deg) scale(1);
-  }
-  16% {
-    transform: translateY(-1px) rotate(-4deg) scale(1.045);
-  }
-  30% {
-    transform: translateY(-1px) rotate(3.5deg) scale(1.055);
-  }
-  44% {
-    transform: translateY(0) rotate(-2deg) scale(1.025);
-  }
-  58% {
-    transform: translateY(0) rotate(1deg) scale(1.01);
-  }
-  72% {
-    transform: translateY(0) rotate(0deg) scale(1);
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
   .shimmer-text {
     animation: none;
@@ -2004,9 +1978,6 @@ body:has(.employee-create-backdrop, .employee-distill-backdrop) .draggable,
   .activity-indicator-dot {
     animation: none;
     opacity: 0.7;
-  }
-  .startup-credit-entry-gift {
-    animation: none;
   }
   .sidebar-login-rainbow,
   .sidebar-login-rainbow::before {

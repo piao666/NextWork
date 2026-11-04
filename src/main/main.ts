@@ -235,7 +235,6 @@ import type {
   TelegramInstanceConfig,
   WecomInstanceConfig,
 } from './im/types';
-import { registerActivityIpcHandlers } from './ipcHandlers/activity';
 import { registerAgentHandlers } from './ipcHandlers/agents';
 import { registerAsrIpcHandlers, registerVolcAsrIpcHandlers, registerVolcOneShotAsrIpcHandler } from './ipcHandlers/asr';
 import { registerBrowserCredentialHandlers } from './ipcHandlers/browserCredentials/handlers';
@@ -9756,7 +9755,10 @@ if (!gotTheLock) {
   };
 
   ipcMain.handle(AuthIpcChannel.Login, async (_event, { loginUrl }: { loginUrl?: string } = {}) => {
-    const baseUrl = loginUrl || `${getServerApiBaseUrl()}/login`;
+    // 2026-11-04：删除 `loginUrl || getServerApiBaseUrl()/login` 门户兜底——后端无此页面，
+    // 且 renderer 的 fetchLoginUrl 只信 overmind 下发地址、取不到时明确抛错，
+    // loginUrl 恒非空，兜底分支本就不可达。缺 loginUrl 时同样走 fallback 深链。
+    const baseUrl = loginUrl;
     const fallbackUrl = appendLoginParams(baseUrl, { source: 'electron' });
     let localCallback: Awaited<ReturnType<typeof startAuthLocalCallback>> | null = null;
 
@@ -9796,19 +9798,9 @@ if (!gotTheLock) {
     }
   });
 
-  registerActivityIpcHandlers({
-    ipcMain,
-    isDev,
-    isPackaged: app.isPackaged,
-    getMainWindow: () => mainWindow,
-    getServerBaseUrl: getServerApiBaseUrl,
-    getClientVersion: () => app.getVersion(),
-    platform: process.platform,
-    hasAuthTokens: () => getAuthTokens() !== null,
-    fetchPublic: (url, options) => net.fetch(url, options),
-    fetchWithAuth,
-    developmentServerBaseUrl: process.env.LOBSTER_ACTIVITY_SERVER_BASE_URL,
-  });
+  // 2026-11-04：registerActivityIpcHandlers（签到 / StartupCredit 活动体系）已删除——
+  // 活动后端不存在，IPC 链（src/main/ipcHandlers/activity）连同 renderer 侧整套 UI
+  //（DailyCheckInActivity / StartupCreditCampaign 等）一并摘除。
 
   const getInstallationUuidForCommand = (): string | undefined => {
     try {
@@ -10037,24 +10029,10 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle(AuthIpcChannel.GetProfileSummary, async () => {
-    try {
-      const tokens = getAuthTokens();
-      if (!tokens) return { success: false };
-      const serverBaseUrl = getServerApiBaseUrl();
-      if (isBusinessApiOnCooldown('user/profile-summary')) return { success: false };
-      const profileSummaryUrl = appendKeyfromQuery(`${serverBaseUrl}/api/user/profile-summary`);
-      console.log(`[Auth] requesting profile summary at ${profileSummaryUrl}`);
-      const resp = await fetchWithAuth(profileSummaryUrl);
-      if (resp.status === 404) noteBusinessApiMeltdown('user/profile-summary');
-      if (!resp.ok) return { success: false };
-      const body = (await resp.json()) as { code: number; data: Record<string, unknown> };
-      if (body.code !== 0 || !body.data) return { success: false };
-      return { success: true, data: body.data };
-    } catch {
-      return { success: false };
-    }
-  });
+  // GetProfileSummary 已于 2026-11-04 删除：/api/user/profile-summary 后端无此路由，
+  // 旧实现误用 getServerApiBaseUrl()（登录后被 newapi_config 劫持成 New-API 域名）
+  // ——每次启动/开账户菜单必刷 401（即报障日志里的 profile-summary 401 源头）。
+  // 账户菜单的积分区数据本就取不到，连带 UI 一并清理（见 renderer 改动）。
 
   // ClaimCreditsFinalReward 已于 2026-11-04 删除：积分活动（credits-reset-campaign）
   // 后端无此路由，旧实现还误用 getServerApiBaseUrl()（登录后被 newapi_config

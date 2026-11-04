@@ -1,6 +1,4 @@
-import { ArrowPathIcon, ChevronRightIcon } from '@heroicons/react/24/outline';
 import React, {
-  useCallback,
   useEffect,
   useRef,
   useState,
@@ -14,33 +12,12 @@ import { i18nService } from '../services/i18n';
 // 2026-10-26：账号菜单原先有 5 个入口跳网易门户（积分明细 / 用量概览 / 套餐升级 / 邀请 /
 // 积分活动，全是 c.youdao.com 的 lobsterai 站点）。用户拍板：我们没有积分明细、没有邀请、
 // 也没有网易的那些页面，一律删掉；「买 / 升级 / 充值」只留自有充值页这一个出口。
+// 2026-11-04：积分区 UI（CreditItemRow / 积分展开 / AccountPlanAction 套餐展示）与
+// 签到 / StartupCredit 活动入口一并删除——数据源 GetProfileSummary 与活动接口后端
+// 均不存在，菜单只剩账户信息 + 充值 + 退出。
 import { openOwnRechargePage } from '../services/recharge';
 import { RootState } from '../store';
-import type {
-  CreditItem,
-} from '../store/slices/authSlice';
-import {
-  type AccountPlanAnalyticsContext,
-  getAccountPlanAnalyticsContext,
-  getAccountPlanPresentation,
-} from './accountMenuState';
-import { ACCOUNT_MENU_COMPACT_CTA_CLASS_NAME } from './accountMenuStyles';
-import {
-  DailyCheckInAccountMenuEntry,
-  DailyCheckInProfileCard,
-} from './DailyCheckInActivity';
-import { getDailyCheckInAuthScopeKey } from './dailyCheckInActivityState';
 import UserAvatarIcon from './icons/UserAvatarIcon';
-import {
-  type StartupCreditCampaignEntry,
-  useStartupCreditCampaignEntry,
-} from './startupCreditCampaignBridge';
-import {
-  DailyCheckInLoadResultStatus,
-  type DailyCheckInSnapshot,
-  loadDailyCheckInSnapshot,
-  useDailyCheckInActivity,
-} from './useDailyCheckInActivity';
 
 const writeAccountMenuRendererLog = (
   level: 'debug' | 'warn',
@@ -52,111 +29,6 @@ const writeAccountMenuRendererLog = (
     const errorMessage = error instanceof Error ? error.message : String(error);
     console.debug(`[LoginButton] renderer log unavailable: ${errorMessage}`);
   }
-};
-
-const getPlanUpgradeLogMessage = (
-  analytics: AccountPlanAnalyticsContext,
-  hasCredits: boolean,
-  suffix?: string,
-): string => {
-  const baseMessage = [
-    'opening plan pricing portal',
-    `accountMode=${analytics.accountMode}`,
-    `subscriptionStatus=${analytics.subscriptionStatus}`,
-    `planTier=${analytics.planTier}`,
-    `hasSubscriptionPlan=${analytics.hasSubscriptionPlan}`,
-    `canUpgrade=${analytics.canUpgrade}`,
-    `hasCredits=${hasCredits}`,
-  ].join(', ');
-  return suffix ? `${baseMessage}, ${suffix}` : baseMessage;
-};
-
-const getSubscriptionBadge = (label: string) => {
-  const isStandard = /标准|Standard/i.test(label);
-  const isAdvanced = /进阶|Advanced/i.test(label);
-  const isPro = /专业|Pro/i.test(label);
-
-  if (isPro) {
-    return {
-      bg: 'bg-gradient-to-r from-amber-500 to-yellow-400',
-      text: 'text-white',
-      icon: (
-        <svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 24 24" fill="currentColor" className="shrink-0">
-          <path d="M2 4l3 12h14l3-12-5 4-5-6-5 6z" />
-          <path d="M5 16l-1.5 4h17L19 16" />
-        </svg>
-      ),
-    };
-  }
-  if (isAdvanced) {
-    return {
-      bg: 'bg-gradient-to-r from-purple-500 to-violet-400',
-      text: 'text-white',
-      icon: (
-        <svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" className="shrink-0">
-          <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
-        </svg>
-      ),
-    };
-  }
-  if (isStandard) {
-    return {
-      bg: 'bg-gradient-to-r from-blue-500 to-cyan-400',
-      text: 'text-white',
-      icon: (
-        <svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 24 24" fill="currentColor" className="shrink-0">
-          <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
-        </svg>
-      ),
-    };
-  }
-
-  return null;
-};
-
-const formatDate = (dateStr: string | null): string => {
-  if (!dateStr) return '';
-  const dateMatch = dateStr.match(/^(\d{4})-(\d{2})-(\d{2})/);
-  if (!dateMatch) return dateStr;
-  return `${dateMatch[1]}.${dateMatch[2]}.${dateMatch[3]}`;
-};
-
-const formatCredits = (n: number): string => {
-  if (Number.isInteger(n)) return n.toString();
-  return n.toFixed(2);
-};
-
-// getFinalRewards / getFinalRewardText 已随积分重置活动弹窗删除（2026-11-04）。
-
-const CreditItemRow: React.FC<{ item: CreditItem; isEn: boolean }> = ({ item, isEn }) => {
-  const label = isEn ? item.labelEn : item.label;
-  const badge = item.type === 'subscription' ? getSubscriptionBadge(label) : null;
-  const expiresText = item.expiresAt
-    ? `${i18nService.t('authExpiresAt')}${formatDate(item.expiresAt)}`
-    : '';
-
-  return (
-    <div className="flex flex-col gap-0.5 py-1.5 first:pt-0 last:pb-0">
-      <div className="flex items-center gap-1.5">
-        {badge ? (
-          <span className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium ${badge.bg} ${badge.text}`}>
-            {badge.icon}
-            {label}
-          </span>
-        ) : (
-          <span className="text-xs text-secondary">{label}</span>
-        )}
-        <span className="text-xs font-medium text-foreground">
-          {formatCredits(item.creditsRemaining)}{i18nService.t('authCreditsUnit')}
-        </span>
-      </div>
-      {expiresText && (
-        <span className="pl-0.5 text-[10px] text-secondary">
-          {expiresText}
-        </span>
-      )}
-    </div>
-  );
 };
 
 interface AccountMenuActionProps {
@@ -190,82 +62,6 @@ const AccountMenuAction: React.FC<AccountMenuActionProps> = ({
   </button>
 );
 
-const DiamondSparkleIcon: React.FC = () => (
-  <svg
-    xmlns="http://www.w3.org/2000/svg"
-    viewBox="3 3 18 18"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="1.4"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-    className="h-4 w-4 shrink-0 text-foreground dark:text-white"
-    aria-hidden="true"
-  >
-    <path d="M12 4.75 14.15 9.85 19.25 12 14.15 14.15 12 19.25 9.85 14.15 4.75 12 9.85 9.85 12 4.75Z" />
-  </svg>
-);
-
-interface AccountPlanActionProps {
-  label: string;
-  expiresAt: string | null;
-  canUpgrade: boolean;
-  onUpgrade: () => void | Promise<void>;
-}
-
-const AccountPlanAction: React.FC<AccountPlanActionProps> = ({
-  label,
-  expiresAt,
-  canUpgrade,
-  onUpgrade,
-}) => {
-  const isEnglish = i18nService.getLanguage() === 'en';
-  const expiryText = expiresAt
-    ? i18nService.t('authPlanExpiresAt').replace('{date}', formatDate(expiresAt))
-    : null;
-
-  return (
-    <div className="flex w-full items-center gap-2 px-4 py-2 text-left text-[13px] text-foreground">
-      <DiamondSparkleIcon />
-      {isEnglish ? (
-        <span className="min-w-0 flex-1">
-          <span className="block truncate font-medium" title={label}>
-            {label}
-          </span>
-          {expiryText && (
-            <span className="mt-0.5 block truncate text-[9px] leading-3 text-secondary">
-              {expiryText}
-            </span>
-          )}
-        </span>
-      ) : (
-        <span className="flex min-w-0 flex-1 items-center gap-1.5">
-          <span
-            className={expiryText ? 'max-w-[64px] shrink-0 truncate font-medium' : 'min-w-0 flex-1 truncate font-medium'}
-            title={label}
-          >
-            {label}
-          </span>
-          {expiryText && (
-            <span className="shrink-0 whitespace-nowrap text-[9px] leading-4 text-secondary">
-              {expiryText}
-            </span>
-          )}
-        </span>
-      )}
-      {canUpgrade && (
-        <button
-          type="button"
-          onClick={() => void onUpgrade()}
-          className={`${ACCOUNT_MENU_COMPACT_CTA_CLASS_NAME} bg-[#111111] text-white transition-colors hover:bg-[#2a2a2a] dark:bg-white dark:text-black dark:hover:bg-white/85`}
-        >
-          {i18nService.t('authUpgradePlan')}
-        </button>
-      )}
-    </div>
-  );
-};
-
 const PortalMenuIcon: React.FC<{ src: string; darkInvert?: boolean }> = ({
   src,
   darkInvert = false,
@@ -278,69 +74,19 @@ const PortalMenuIcon: React.FC<{ src: string; darkInvert?: boolean }> = ({
   />
 );
 
-const PointsStackIcon: React.FC = () => (
-  <svg
-    xmlns="http://www.w3.org/2000/svg"
-    viewBox="3 3 18 18"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="1.4"
-    className="h-4 w-4 shrink-0 text-foreground dark:text-white"
-    aria-hidden="true"
-  >
-    <ellipse cx="12" cy="7.75" rx="5.75" ry="2.5" />
-    <path d="M6.25 7.75V12.25C6.25 13.63 8.82 14.75 12 14.75C15.18 14.75 17.75 13.63 17.75 12.25V7.75" />
-    <path d="M6.25 12.25V16.25C6.25 17.63 8.82 18.75 12 18.75C15.18 18.75 17.75 17.63 17.75 16.25V12.25" />
-  </svg>
-);
-
 interface UserMenuProps {
-  dailyCheckInSnapshot: DailyCheckInSnapshot | null;
   onClose: () => void;
-  startupCreditEntry: StartupCreditCampaignEntry;
 }
 
 const UserMenu: React.FC<UserMenuProps> = ({
-  dailyCheckInSnapshot,
   onClose,
-  startupCreditEntry,
 }) => {
   const user = useSelector((state: RootState) => state.auth.user);
-  const quota = useSelector((state: RootState) => state.auth.quota);
-  const profileSummary = useSelector((state: RootState) => state.auth.profileSummary);
-  const [creditsExpanded, setCreditsExpanded] = useState(false);
-  const {
-    snapshot: dailyCheckIn,
-    claiming: dailyCheckInClaiming,
-    claim: claimDailyCheckIn,
-  } = useDailyCheckInActivity();
-  const isEn = i18nService.getLanguage() === 'en';
-  // The menu fetches on mount, so start in the loading state to avoid a
-  // one-frame "--" flash before the mount effect runs.
-  const [summaryLoading, setSummaryLoading] = useState(true);
-
-  const refreshProfileSummary = useCallback(async () => {
-    setSummaryLoading(true);
-    try {
-      await authService.fetchProfileSummary();
-    } finally {
-      setSummaryLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void refreshProfileSummary();
-  }, [refreshProfileSummary]);
 
   const handleLogout = async () => {
     await authService.logout();
     onClose();
   };
-
-  // 2026-10-26：以下 handleCreditsDetail / handleUsageOverview / handleInvite /
-  // handleCreditsResetActivity 原样跳网易门户（c.youdao.com 的积分明细页、个人中心、
-  // 邀请页、积分活动页）。这些页面 NextWork 这边不存在，点过去就是网易域名下的旧站，
-  // 按用户口径整条删除，不再保留入口。
 
   const handleRecharge = async () => {
     // 购买出口收口到 services/recharge.ts（左下角那套自有充值页）。
@@ -351,88 +97,7 @@ const UserMenu: React.FC<UserMenuProps> = ({
     onClose();
   };
 
-  const handleUpgradePlan = async () => {
-    const accountPlanAnalytics = getAccountPlanAnalyticsContext({
-      accountMode: user?.accountMode ?? quota?.accountMode,
-      creditItems,
-      planName: quota?.planName,
-      subscriptionStatus: quota?.subscriptionStatus,
-    });
-    try {
-      const logMessage = getPlanUpgradeLogMessage(accountPlanAnalytics, hasCredits);
-      console.debug(`[LoginButton] ${logMessage}`);
-      writeAccountMenuRendererLog('debug', logMessage);
-      // 原本跳网易门户定价页；现在与「去充值」同一个出口（我们没有第二个购买入口）。
-      await openOwnRechargePage('account_plan_upgrade');
-      onClose();
-    } catch (error) {
-      const errorName = error instanceof Error ? error.name : 'UnknownError';
-      const logMessage = getPlanUpgradeLogMessage(
-        accountPlanAnalytics,
-        hasCredits,
-        `result=failed error=${errorName}`,
-      );
-      console.warn(`[LoginButton] ${logMessage}`, error);
-      writeAccountMenuRendererLog('warn', logMessage);
-      throw error;
-    }
-  };
-
-  // handleFinalReward 已随积分重置活动弹窗一并删除（2026-11-04）。
-
   const phoneSuffix = user?.phone ? user.phone.slice(-4) : '';
-  const totalCredits = profileSummary?.totalCreditsRemaining ?? 0;
-  const creditsUnavailable = !profileSummary && !summaryLoading;
-  let creditsTrailingContent: React.ReactNode;
-  if (profileSummary) {
-    creditsTrailingContent = (
-      <>
-        {formatCredits(totalCredits)}
-        <ChevronRightIcon className="h-3.5 w-3.5 text-secondary" />
-      </>
-    );
-  } else if (summaryLoading) {
-    creditsTrailingContent = (
-      <ArrowPathIcon className="h-3.5 w-3.5 animate-spin text-secondary" />
-    );
-  } else {
-    creditsTrailingContent = (
-      <>
-        <span className="text-secondary">--</span>
-        <ArrowPathIcon className="h-3.5 w-3.5 text-secondary" />
-      </>
-    );
-  }
-  const creditItems = profileSummary?.creditItems ?? [];
-  const hasCredits = creditItems.length > 0;
-  const accountPlan = getAccountPlanPresentation(creditItems, isEn);
-  const visibleAccountPlan = user?.accountMode === 'enterprise' ? null : accountPlan;
-  const shouldShowPlanLearnAction = (
-    user?.accountMode !== 'enterprise'
-    && profileSummary !== null
-    && visibleAccountPlan === null
-  );
-  // 2026-10-26：availableResetCount / availablePromoSubscriptionCount / campaignActionLabel
-  // 原本驱动「积分重置活动」菜单项，那一项跳的是网易活动页，已随门户链接一并删除。
-  // 2026-11-04：finalReward / finalRewardText（积分重置奖励入口）也一并删除。
-
-  const handleDailyCheckIn = async () => {
-    try {
-      const response = await claimDailyCheckIn();
-      window.dispatchEvent(new CustomEvent('app:showToast', {
-        detail: i18nService.t('dailyCheckInClaimSuccess').replace(
-          '{credits}',
-          formatCredits(response.result.creditsGranted),
-        ),
-      }));
-    } catch (error) {
-      window.dispatchEvent(new CustomEvent('app:showToast', {
-        detail: error instanceof Error
-          ? error.message
-          : i18nService.t('dailyCheckInClaimFailed'),
-      }));
-    }
-  };
 
   return (
     <div className="absolute bottom-full left-[-0.5rem] z-50 mb-1 max-h-[calc(100vh-4rem)] w-[14.5rem] overflow-x-hidden overflow-y-auto rounded-xl border border-border bg-surface shadow-popover popover-enter">
@@ -448,107 +113,10 @@ const UserMenu: React.FC<UserMenuProps> = ({
         )}
       </div>
 
-      <div className="border-b border-border">
-        <button
-          type="button"
-          onClick={() => setCreditsExpanded(!creditsExpanded)}
-          className="flex w-full cursor-pointer items-center justify-between px-4 py-2.5 transition-colors hover:bg-surface-raised"
-        >
-          <span className="text-xs text-secondary">
-            {i18nService.t('authCreditsRemaining')}
-          </span>
-          <div className="flex items-center gap-1.5">
-            <span className="text-xs font-medium text-foreground">
-              {formatCredits(totalCredits)}{i18nService.t('authCreditsUnit')}
-            </span>
-            <svg
-              xmlns="http://www.w3.org/2000/svg"
-              width="12"
-              height="12"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              className={`text-secondary transition-transform duration-200 ${creditsExpanded ? 'rotate-180' : ''}`}
-            >
-              <polyline points="6 9 12 15 18 9" />
-            </svg>
-          </div>
-        </button>
-
-        {creditsExpanded && (
-          <div className="px-4 pb-3">
-            {hasCredits ? (
-              <div className="divide-y divide-border">
-                {creditItems.map((item, idx) => (
-                  <CreditItemRow key={idx} item={item} isEn={isEn} />
-                ))}
-              </div>
-            ) : (
-              <div className="py-1 text-xs text-secondary">
-                {i18nService.t('authZeroCredits')}
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-
-      {dailyCheckIn && (
-        <DailyCheckInProfileCard
-          snapshot={dailyCheckIn}
-          claiming={dailyCheckInClaiming}
-          onClaim={handleDailyCheckIn}
-        />
-      )}
-
-      {/* Account destinations */}
-      <div className="border-b border-border py-1">
-        {visibleAccountPlan && (
-          <AccountPlanAction
-            label={visibleAccountPlan.label}
-            expiresAt={visibleAccountPlan.expiresAt}
-            canUpgrade={visibleAccountPlan.canUpgrade}
-            onUpgrade={handleUpgradePlan}
-          />
-        )}
-        {shouldShowPlanLearnAction && (
-          <AccountPlanAction
-            label={i18nService.t('planFree')}
-            expiresAt={null}
-            canUpgrade
-            onUpgrade={handleUpgradePlan}
-          />
-        )}
-        <DailyCheckInAccountMenuEntry
-          enabled={startupCreditEntry.resolved
-            && !startupCreditEntry.available}
-          initialSnapshot={dailyCheckInSnapshot}
-          loadOnMount={false}
-          suppressed={!startupCreditEntry.resolved
-            || startupCreditEntry.available}
-        />
-        <AccountMenuAction
-          icon={<PointsStackIcon />}
-          label={i18nService.t('authCreditsRemaining')}
-          title={creditsUnavailable ? i18nService.t('authCreditsUnavailableRetry') : undefined}
-          trailing={(
-            <span className="ml-auto flex shrink-0 items-center gap-1 text-xs font-medium text-foreground">
-              {creditsTrailingContent}
-            </span>
-          )}
-          onClick={() => {
-            // 2026-10-26：原先点这里跳网易的积分明细页。我们那边没有明细页，
-            // 改为就地展开/收起积分构成（本地数据，不再外链任何页面）。
-            setCreditsExpanded((prev) => !prev);
-          }}
-        />
-      </div>
-
       {/* Actions */}
       <div className="py-1">
-        {/* 2026-11-04：积分重置活动奖励入口已删（credits-reset-campaign 后端无路由， profile-summary 数据源同样已摘）。 */}
+        {/* 2026-11-04：积分重置活动奖励入口已删（credits-reset-campaign 后端无路由，
+            profile-summary 数据源同样已摘）。 */}
         <AccountMenuAction
           icon={<PortalMenuIcon src={rechargeIconUrl} darkInvert />}
           label={i18nService.t('authGoRecharge')}
@@ -565,8 +133,6 @@ const UserMenu: React.FC<UserMenuProps> = ({
   );
 };
 
-// formatRewardExpiry 已随积分重置活动弹窗删除（2026-11-04）。
-
 interface LoginButtonProps {
   onLoginClick?: () => void;
   loggedOutVariant?: 'default' | 'sidebarPromo';
@@ -577,10 +143,8 @@ const LoginButton: React.FC<LoginButtonProps> = ({
   loggedOutVariant = 'default',
 }) => {
   const {
-    accountGeneration,
     isLoggedIn: isPortalLoggedIn,
     isLoading: isPortalLoading,
-    ownerAccountKey,
     user,
   } = useSelector((state: RootState) => state.auth);
   const {
@@ -590,34 +154,14 @@ const LoginButton: React.FC<LoginButtonProps> = ({
   } = useSelector((state: RootState) => state.login);
   const isLoggedIn = isPortalLoggedIn || isCustomLoggedIn;
   const isLoading = isPortalLoading || isCustomLoading;
-  const startupCreditEntry = useStartupCreditCampaignEntry();
   const [showMenu, setShowMenu] = useState(false);
-  const [menuOpening, setMenuOpening] = useState(false);
-  const [menuStartupCreditEntry, setMenuStartupCreditEntry] = useState<StartupCreditCampaignEntry>(
-    startupCreditEntry,
-  );
-  const [menuDailyCheckInSnapshot, setMenuDailyCheckInSnapshot] = useState<DailyCheckInSnapshot | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
-  const menuOpenRequestRef = useRef(0);
-  const mountedRef = useRef(true);
-  const authAccountScope = getDailyCheckInAuthScopeKey(ownerAccountKey, accountGeneration);
-  const authAccountScopeRef = useRef(authAccountScope);
   const useSidebarPromoLogin = !isLoggedIn && loggedOutVariant === 'sidebarPromo';
   const displayAvatar = userInfo?.avatar || user?.avatarUrl;
   const displayName = userInfo?.nickname
     || userInfo?.userName
     || user?.nickname
     || (userInfo?.phone ? `****${userInfo.phone.slice(-4)}` : '');
-
-  authAccountScopeRef.current = authAccountScope;
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      menuOpenRequestRef.current += 1;
-    };
-  }, []);
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
@@ -633,73 +177,21 @@ const LoginButton: React.FC<LoginButtonProps> = ({
     };
   }, [showMenu]);
 
-  useEffect(() => {
-    if (!isLoggedIn) return;
-    menuOpenRequestRef.current += 1;
-    setMenuOpening(false);
-    setShowMenu(false);
-    setMenuDailyCheckInSnapshot(null);
-  }, [authAccountScope, isLoggedIn]);
-
+  // 2026-11-04：原登录/登出切换时还负责清「签到快照 + StartupCredit 入口」的预载
+  // 竞态（menuOpenRequestRef / mountedRef / authAccountScopeRef 那套），活动体系删除
+  // 后菜单打开不再有异步预载，直接收起即可。
   useEffect(() => {
     if (isLoggedIn) return;
-    menuOpenRequestRef.current += 1;
-    setMenuOpening(false);
     setShowMenu(false);
-    setMenuDailyCheckInSnapshot(null);
   }, [isLoggedIn]);
 
   if (isLoading) {
     return null;
   }
 
-  const handleClick = async () => {
+  const handleClick = () => {
     if (isLoggedIn) {
-      if (showMenu) {
-        menuOpenRequestRef.current += 1;
-        setMenuOpening(false);
-        setShowMenu(false);
-        return;
-      }
-      if (menuOpening) return;
-
-      const requestId = ++menuOpenRequestRef.current;
-      const requestAccountScope = authAccountScope;
-      const selectedStartupCreditEntry = startupCreditEntry;
-      const shouldLoadDailyCheckIn = selectedStartupCreditEntry.resolved
-        && !selectedStartupCreditEntry.available;
-      setMenuOpening(true);
-      setMenuStartupCreditEntry(selectedStartupCreditEntry);
-      setMenuDailyCheckInSnapshot(null);
-      let dailyCheckInSnapshot: DailyCheckInSnapshot | null = null;
-      try {
-        if (shouldLoadDailyCheckIn) {
-          const result = await loadDailyCheckInSnapshot();
-          if (result.status === DailyCheckInLoadResultStatus.Ready) {
-            dailyCheckInSnapshot = result.snapshot;
-          } else if (result.status === DailyCheckInLoadResultStatus.Failed) {
-            const message = `daily check-in preload failed before opening account menu code=${result.code ?? 'unknown'}`;
-            console.warn(`[LoginButton] ${message}`);
-            writeAccountMenuRendererLog('warn', message);
-          }
-        }
-      } catch (error) {
-        console.warn('[LoginButton] failed to preload daily check-in before opening account menu:', error);
-        writeAccountMenuRendererLog(
-          'warn',
-          'failed to preload daily check-in before opening account menu',
-        );
-      } finally {
-        if (
-          mountedRef.current
-          && menuOpenRequestRef.current === requestId
-          && authAccountScopeRef.current === requestAccountScope
-        ) {
-          setMenuDailyCheckInSnapshot(dailyCheckInSnapshot);
-          setShowMenu(true);
-          setMenuOpening(false);
-        }
-      }
+      setShowMenu((prev) => !prev);
       return;
     }
     if (onLoginClick) {
@@ -708,12 +200,10 @@ const LoginButton: React.FC<LoginButtonProps> = ({
     }
     const loginVariant = useSidebarPromoLogin ? 'sidebar_promo' : 'default';
     writeAccountMenuRendererLog('debug', `login requested variant=${loginVariant}`);
-    try {
-      await authService.login();
-    } catch (error) {
+    void authService.login().catch((error) => {
       writeAccountMenuRendererLog('warn', `login request failed variant=${loginVariant}`);
       throw error;
-    }
+    });
   };
 
   // claimFinalReward / closeFinalReward / CreditsFinalRewardModal 已于 2026-11-04 删除：
@@ -754,11 +244,7 @@ const LoginButton: React.FC<LoginButtonProps> = ({
         )}
       </button>
       {showMenu && isLoggedIn && (
-        <UserMenu
-          dailyCheckInSnapshot={menuDailyCheckInSnapshot}
-          onClose={() => setShowMenu(false)}
-          startupCreditEntry={menuStartupCreditEntry}
-        />
+        <UserMenu onClose={() => setShowMenu(false)} />
       )}
     </div>
   );

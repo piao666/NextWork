@@ -4,7 +4,6 @@ export const AuthIpcChannel = {
   GetAccessToken: 'auth:getAccessToken',
   GetModels: 'auth:getModels',
   GetPricingCatalog: 'auth:getPricingCatalog',
-  GetProfileSummary: 'auth:getProfileSummary',
   GetPendingCallback: 'auth:getPendingCallback',
   GetQuota: 'auth:getQuota',
   GetUser: 'auth:getUser',

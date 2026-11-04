@@ -26,7 +26,6 @@ import {
   setAuthTemporarilyUnavailable,
   setLoggedIn,
   setLoggedOut,
-  setProfileSummary,
   updateQuota,
   type UserProfile,
   type UserQuota,
@@ -467,7 +466,6 @@ class AuthService {
     });
     this.unsubQuotaChanged = window.electron.auth.onQuotaChanged(() => {
       this.refreshQuota();
-      void this.fetchProfileSummary();
       // 不 force：配额变化只说明「额度变了」，不是「模型列表变了」的信号。
       // 给它 force 会每次真打平台接口 + 可能触发一次引擎 reload，重载直接作废正在
       // 跑的定时任务（2026-09-28 踩过）。判据与代价见 refreshServerModels 的注释。
@@ -479,7 +477,6 @@ class AuthService {
         if (now - this.lastRefreshTime > 30_000) {
           this.lastRefreshTime = now;
           this.refreshQuota();
-          void this.fetchProfileSummary();
           // 不 force：用户来回切窗口就真打一次平台接口 + 可能触发一次引擎 reload，
       // 代价远大于收益（30s 节流也挡不住切得勤的时候）。同上，见 refreshServerModels。
       this.loadServerModels();
@@ -598,7 +595,6 @@ class AuthService {
         }
         store.dispatch(loginSuccess(userConfig.userInfo));
         store.dispatch(setAuthLoading(false));
-        void this.fetchProfileSummary();
         this.refreshQuota();
         // 旧版企业账号登录只写 user_config，portal auth slice 从未初始化，
         // 导致文件云端/站点把这些已登录账号当未登录。这里预热一次 portal auth，
@@ -699,7 +695,6 @@ class AuthService {
         }
         store.dispatch(setLoggedIn({ user: result.user, quota: result.quota }));
         store.dispatch(setLogoutNotice(null));
-        void this.fetchProfileSummary();
         this.refreshQuota();
         // 登录是账号切换的入口：把 Redux 里可能残留的上一个账号的会话清掉再重拉。
         // （门户通道的登录态由主进程落 auth_user，这里只需要重拉，不需要再写 user_config）
@@ -731,7 +726,6 @@ class AuthService {
       if (result.success && result.user) {
         store.dispatch(setLoggedIn({ user: result.user, quota: result.quota }));
         await this.loadServerModels();
-        void this.fetchProfileSummary();
         return { isLoggedIn: true, user: result.user, quota: result.quota ?? null };
       }
 
@@ -1102,7 +1096,6 @@ class AuthService {
     try {
       await this.refreshQuota();
       void this.loadServerModels();
-      await this.fetchProfileSummary();
       const enterpriseContext = store.getState().enterpriseAccount?.context;
       const enterpriseQuotaAvailable = (
         !enterpriseContext
@@ -1114,21 +1107,8 @@ class AuthService {
     }
   }
 
-  /**
-   * Fetch profile summary (credits breakdown).
-   */
-  async fetchProfileSummary() {
-    const sequence = this.enterpriseLoginSequence;
-    try {
-      const result = await window.electron.auth.getProfileSummary();
-      if (sequence !== this.enterpriseLoginSequence) return;
-      if (result.success && result.data) {
-        store.dispatch(setProfileSummary(result.data));
-      }
-    } catch {
-      // ignore
-    }
-  }
+  // fetchProfileSummary 已于 2026-11-04 删除：GetProfileSummary 后端不存在（我们没这
+  // 功能，无积分明细数据源），authSlice.profileSummary / setProfileSummary 一并摘除。
 
   // claimCreditsFinalReward 已于 2026-11-04 删除：后端无 credits-reset-campaign
   // 路由（见 main.ts AuthIpcChannel.ClaimCreditsFinalReward 删除注释）。

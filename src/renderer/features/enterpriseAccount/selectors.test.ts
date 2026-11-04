@@ -54,7 +54,6 @@ const createState = ({
       creditsRemaining: 100,
       accountMode: quotaAccountMode,
     },
-    profileSummary: null,
     ownerAccountKey,
     accountGeneration: 1,
   },

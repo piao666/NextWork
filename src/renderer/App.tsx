@@ -43,7 +43,6 @@ import Sidebar from './components/Sidebar';
 import { SkillsAndConnectorsView, SkillsConnectorsSection } from './components/skillsAndConnectors';
 import SkinBackdrop, { SkinBackdropVariant } from './components/skin/SkinBackdrop';
 import SkinPresentationScope from './components/skin/SkinPresentationScope';
-import StartupCreditCampaign from './components/StartupCreditCampaign';
 import Toast from './components/Toast';
 import AppUpdateBadge from './components/update/AppUpdateBadge';
 import AppUpdateBlockingPanel from './components/update/AppUpdateBlockingPanel';
@@ -135,7 +134,6 @@ const SETTINGS_TAB_SHORTCUT_ACTIONS: Array<{
 type NewUserOnboardingCompletionSource = 'skip' | 'next' | 'start_experience';
 
 const ENABLE_OFFICIAL_FIRST_RUN_WELCOME = false;
-const ENABLE_OFFICIAL_STARTUP_CREDIT_CAMPAIGN = false;
 
 interface CoworkOpenOptions {
   prefillPrompt?: string;
@@ -662,11 +660,8 @@ const initPassRunningRef = useRef(false);
     };
   }, [electronApi?.githubCopilot]);
 
-  useEffect(() => {
-    if (authUser) {
-      void authService.fetchProfileSummary();
-    }
-  }, [authUser]);
+  // 2026-11-04：fetchProfileSummary（GetProfileSummary）整链已删——后端不存在该接口，
+  // 我们没有积分明细功能，authUser 变化时无需再拉积分概要。
 
   // Listen for Copilot token auto-refresh events from the main process
   useEffect(() => {
@@ -1900,9 +1895,6 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
           onClose={() => setToastMessage(null)}
         />
       )}
-      <StartupCreditCampaign
-        enabled={ENABLE_OFFICIAL_STARTUP_CREDIT_CAMPAIGN && privacyAgreed === true}
-      />
       {standaloneTitleBar}
       <div
         className="relative flex flex-1 min-h-0 overflow-hidden"

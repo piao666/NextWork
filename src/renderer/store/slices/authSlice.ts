@@ -56,68 +56,10 @@ export interface UserQuota {
   enterpriseId?: number;
 }
 
-export interface CreditItem {
-  type: 'subscription' | 'boost' | 'free' | 'bonus' | 'invitation' | 'campaign';
-  label: string;
-  labelEn: string;
-  creditsRemaining: number;
-  expiresAt: string | null;
-}
-
-export interface CreditsResetCampaignStatus {
-  enabled: boolean;
-  active: boolean;
-  registeredEligible: boolean;
-  participated: boolean;
-  participationType: string | null;
-  identity: 'subscription' | 'free';
-  availableResetCount: number;
-  availablePromoSubscriptionCount: number;
-  promoPlanId: number;
-  promoAmount: number;
-  campaignCode: string;
-  startAt: string;
-  endAt: string;
-  registeredBefore: string;
-  reason: string;
-  resetEntitlements: CreditsResetEntitlement[];
-  availableFreeCreditsRewardCount: number;
-  freeCreditsReward: FreeCreditsReward | null;
-  freeCreditsRewards?: FreeCreditsReward[];
-}
-
-export interface CreditsResetEntitlement {
-  campaignCode: string;
-  expiresAt: string;
-}
-
-export interface FreeCreditsReward {
-  campaignCode: string;
-  credits: number;
-  claimDeadline: string;
-  validityDays: number;
-  presentation?: CampaignPresentation | null;
-}
-
-export interface CampaignPresentation {
-  titleZh?: string | null;
-  titleEn?: string | null;
-  actionTextZh?: string | null;
-  actionTextEn?: string | null;
-  posterUrl?: string | null;
-  iconUrl?: string | null;
-}
-
-export interface ProfileSummary {
-  id: number;
-  nickname: string;
-  avatarUrl: string | null;
-  totalCreditsRemaining: number;
-  creditItems: CreditItem[];
-  creditsResetCampaign?: CreditsResetCampaignStatus;
-  availableResetCount?: number;
-  availablePromoSubscriptionCount?: number;
-}
+// 2026-11-04：CreditItem / CreditsResetCampaignStatus / CreditsResetEntitlement /
+// FreeCreditsReward / CampaignPresentation / ProfileSummary 及 state.profileSummary、
+// setProfileSummary 已整体删除——数据源 GetProfileSummary 后端不存在（我们没这功能），
+// 全链（IPC / preload / renderer service / store / UI）一并摘除。
 
 interface AuthState {
   isLoggedIn: boolean;
@@ -125,7 +67,6 @@ interface AuthState {
   sessionStatus: AuthSessionStatusValue;
   user: UserProfile | null;
   quota: UserQuota | null;
-  profileSummary: ProfileSummary | null;
   ownerAccountKey: string | null;
   accountGeneration: number;
 }
@@ -136,7 +77,6 @@ const initialState: AuthState = {
   sessionStatus: AuthSessionStatus.Unauthenticated,
   user: null,
   quota: null,
-  profileSummary: null,
   ownerAccountKey: null,
   accountGeneration: 0,
 };
@@ -152,7 +92,6 @@ const authSlice = createSlice({
       const nextOwnerAccountKey = resolveAccountOwnerKey(action.payload.user);
       if (state.ownerAccountKey !== nextOwnerAccountKey) {
         state.accountGeneration += 1;
-        state.profileSummary = null;
       }
       state.isLoggedIn = true;
       state.isLoading = false;
@@ -170,7 +109,6 @@ const authSlice = createSlice({
       state.sessionStatus = AuthSessionStatus.Unauthenticated;
       state.user = null;
       state.quota = null;
-      state.profileSummary = null;
       state.ownerAccountKey = null;
     },
     setAuthExpired(state) {
@@ -182,7 +120,6 @@ const authSlice = createSlice({
       state.sessionStatus = AuthSessionStatus.Expired;
       state.user = null;
       state.quota = null;
-      state.profileSummary = null;
       state.ownerAccountKey = null;
     },
     setAuthTemporarilyUnavailable(
@@ -202,16 +139,12 @@ const authSlice = createSlice({
         const nextOwnerAccountKey = resolveAccountOwnerKey(action.payload.cachedUser);
         if (state.ownerAccountKey !== nextOwnerAccountKey) {
           state.accountGeneration += 1;
-          state.profileSummary = null;
         }
         state.ownerAccountKey = nextOwnerAccountKey;
       }
     },
     updateQuota(state, action: PayloadAction<UserQuota>) {
       state.quota = action.payload;
-    },
-    setProfileSummary(state, action: PayloadAction<ProfileSummary>) {
-      state.profileSummary = action.payload;
     },
   },
 });
@@ -222,7 +155,6 @@ export const {
   setAuthTemporarilyUnavailable,
   setLoggedIn,
   setLoggedOut,
-  setProfileSummary,
   updateQuota,
 } = authSlice.actions;
 export default authSlice.reducer;
