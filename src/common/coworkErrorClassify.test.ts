@@ -459,6 +459,22 @@ test('gateway: engine client rejects requests synchronously when the socket is n
     .toBe('coworkErrorGatewayDisconnected');
 });
 
+test('gateway: WS client rejects in-flight requests when it is stopped mid-restart', () => {
+  // 引擎 WS 客户端在 stop() 时对在飞 request 回的裸文案。2026-10-30 诊断包
+  // 66cc660f（NextWorkTest 3.0.0）：deferred 硬重启的 SIGTERM 拆客户端时，用户
+  // 那轮的 sessions.patch 撞上这句；旧规则（"not connected"/"disconnected"）
+  // 都匹配不上 "stopped"，漏到兜底 ModelRequestFailed —— 错误条不弹
+  // （renderer 日志 `错误条未弹（引擎未给出可识别原因） filtered=1`），用户只看到
+  // 「任务执行失败」。适配器侧 settleTolerantReady/gatewayReadyReject 的长变体
+  // （"OpenClaw gateway client stopped before handshake completed."）是同一出口
+  // 的前后缀，一并覆盖。
+  expect(classifyError('gateway client stopped')).toBe('coworkErrorGatewayDisconnected');
+  expect(classifyError('OpenClaw gateway client stopped before handshake completed.'))
+    .toBe('coworkErrorGatewayDisconnected');
+  expect(classifyError('OpenClaw gateway client stopped before reconnecting.'))
+    .toBe('coworkErrorGatewayDisconnected');
+});
+
 test('gateway: oversized active transcript has a dedicated recovery message', () => {
   expect(classifyError(
     'OPENCLAW_ACTIVE_TRANSCRIPT_OVERSIZED: active OpenClaw transcript is 70000000 bytes',

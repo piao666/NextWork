@@ -4490,6 +4490,25 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    */
   private readonly userTurnStartedAtMs = new Map<string, number>();
   /**
+   * 用户轮「已进入 runTurn、activeTurns 尚未登记」的启动窗口登记，key = 本地会话
+   * id，value = runTurn 进入时刻。专供 getConfigRestartWorkloadSnapshot：让配置
+   * 硬重启的工作量守卫在这段窗口里也看到 Busy。
+   *
+   * 为什么 userTurnStartedAtMs 不够用：它只服务渠道轮询的 cron 分支，保鲜期
+   * USER_TURN_START_GRACE_MS = 15s，盖不住被饿住的网关握手。2026-10-30 现场
+   * （诊断包 66cc660f，NextWorkTest 3.0.0）：数字分身蒸馏把 CPU 打满，用户发消息后
+   * ensureGatewayClientReady 的握手花了 27.5s；这段时间 gatewayClient 为 null、
+   * activeTurns 未登记、IM 工作量也为零，快照 state=Unknown——「Unknown 不拦重启」
+   * 的守卫语义放行了 deferred 硬重启，SIGTERM 恰好落在 sessions.patch 上，用户
+   * 那轮报「gateway client stopped」。把启动窗口算成 Busy 后，重启会推迟到这轮
+   * 跑完（5 分钟硬超时兜底仍在，不受影响）。
+   *
+   * 生命周期：runTurn 进入时 set；activeTurns.set（runTurn 的登记点）时 delete；
+   * 启动中途失败（reject 在登记之前）没有出口，靠 RESTART_GATE_TURN_STARTUP_
+   * GRACE_MS 保鲜期兜底——过期后回到旧行为，最坏推迟重启到保鲜期结束。
+   */
+  private readonly pendingTurnStartupAtMs = new Map<string, number>();
+  /**
    * 被挂起的「自愈中」定时任务失败，key = 本地会话 id（见
    * holdSelfHealingCronFailure）。持有窗口由 `timer` 兜底；窗口内同会话下一轮
    * started 到达即整项丢弃（引擎确实补跑了，那条错误永不展示）。
@@ -4528,6 +4547,14 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    * 赶在判定之前生效。过期只是让判定回到旧行为，不会漏判 —— 下一轮轮询还会再判。
    */
   private static readonly USER_TURN_START_GRACE_MS = 15_000;
+  /**
+   * pendingTurnStartupAtMs（见字段声明）的保鲜期，专供配置重启工作量守卫。
+   * 取 60s：正常启动窗口 3.3s；2026-10-30 现场（66cc660f）被饿住的网关握手实测
+   * 27.5s，60s ≈ 2×，慢机再留一档余量。它只是兜底（正常路径在 activeTurns.set
+   * 时就 delete 了），所以取宽只影响「启动失败后重启最多推迟到何时」，不影响
+   * 精确性；5 分钟硬超时兜底仍然穿透一切保鲜期。
+   */
+  private static readonly RESTART_GATE_TURN_STARTUP_GRACE_MS = 60_000;
   private static readonly EMPTY_POLLED_MAIN_SESSION_CACHE_LIMIT = 64;
   private static readonly GATEWAY_SESSION_SUBSCRIBE_TIMEOUT_MS = 5_000;
   /** Delay before pulling a cron delivery mirror into the mapped conversation,
@@ -7820,21 +7847,48 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    * are added on top of the existing ActiveTurn signal because a native IM run
    * does not register one (it is announced by `sessions.changed` only), which
    * previously let a restart interrupt a live WeChat/DingTalk turn.
+   *
+   * 用户轮的启动窗口（runTurn 已进入、activeTurns 未登记、含被饿住的网关握手）
+   * 同样计入 Busy：2026-10-30 现场（66cc660f），握手 27.5s 期间快照只有
+   * Unknown，「Unknown 不拦重启」的守卫语义放行了 deferred 硬重启，把还没起跑
+   * 的一轮连客户端一起掐掉。与 IM 信号同一哲学：只把「positively observed 的
+   * 用户动作」变保守，不变激进。
    */
   getConfigRestartWorkloadSnapshot() {
     const im = this.configRestartImWorkloads.snapshot(this.getChannelLifecycleRunTtlMs());
     const activeTurns = this.activeTurns.size;
     const connected = this.gatewayClient !== null;
-    const state = activeTurns > 0 || im.activeSessions > 0 ? ConfigWorkloadState.Busy
+    const pendingTurnStartups = this.countFreshPendingTurnStartups();
+    const state = activeTurns > 0 || im.activeSessions > 0 || pendingTurnStartups > 0
+      ? ConfigWorkloadState.Busy
       : !connected ? ConfigWorkloadState.Unknown : im.state;
     return {
       state,
       activeTurns,
       im,
       connected,
+      pendingTurnStartups,
       connectionGeneration: this.gatewayClientGeneration,
       tickAgeMs: this.lastTickTimestamp > 0 ? Math.max(0, Date.now() - this.lastTickTimestamp) : null,
     };
+  }
+
+  /**
+   * 保鲜期内的启动窗口登记数（见 pendingTurnStartupAtMs 字段声明）。过期条目
+   * 视同不存在，且顺手清掉，防止 Map 无界累积。
+   */
+  private countFreshPendingTurnStartups(): number {
+    if (this.pendingTurnStartupAtMs.size === 0) return 0;
+    const now = Date.now();
+    let fresh = 0;
+    for (const [sessionId, startedAtMs] of this.pendingTurnStartupAtMs) {
+      if (now - startedAtMs > OpenClawRuntimeAdapter.RESTART_GATE_TURN_STARTUP_GRACE_MS) {
+        this.pendingTurnStartupAtMs.delete(sessionId);
+        continue;
+      }
+      fresh += 1;
+    }
+    return fresh;
   }
 
   getSessionConfirmationMode(sessionId: string): 'modal' | 'text' | null {
@@ -8062,6 +8116,13 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // 构建与 gateway 预热之后才登记。渠道轮询的 cron 分支靠这个时间戳，才不会
     // 把启动中的用户轮判成「cron run 丢了终态」。见 syncChannelSessionRunStatus。
     this.userTurnStartedAtMs.set(sessionId, firstResponseTiming.turnStartedAtMs);
+    // 配置重启工作量守卫的启动窗口登记（见 pendingTurnStartupAtMs 字段声明）：
+    // 从 runTurn 进入到 activeTurns.set 之间——含 ensureGatewayClientReady 的握手——
+    // 网关可能被饿住长达数十秒，这段时间快照必须报告 Busy，否则 deferred 硬重启
+    // 会把还没起跑的这一轮连客户端一起掐掉（2026-10-30 66cc660f 现场）。
+    // 登记 AFTER 上面 hasInFlightConfigSync 的等待：等待中的 turn 不算活跃，
+    // 否则等 turn 空闲的投递侧逻辑会跟它互相等死（与 8075 行注释同一条纪律）。
+    this.pendingTurnStartupAtMs.set(sessionId, firstResponseTiming.turnStartedAtMs);
     console.log(
       '[OpenClawRuntimeTiming] turn started.',
       `Session ${sessionId}.`,
@@ -9328,6 +9389,9 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     const completionPromise = new Promise<void>((resolve, reject) => {
       this.pendingTurns.set(sessionId, { resolve, reject });
     });
+    // 启动窗口结束：turn 已登记进 activeTurns，工作量守卫从这一刻起由
+    // activeTurns.size 负责，启动登记同步撤掉（见 pendingTurnStartupAtMs 字段声明）。
+    this.pendingTurnStartupAtMs.delete(sessionId);
     this.activeTurns.set(sessionId, {
       sessionId,
       sessionKey,

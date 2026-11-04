@@ -973,6 +973,16 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   // 既没有按钮也没有「技术详情」，那句话是在指挥用户点不存在的东西。
   // 归到「引擎连接中断」这一类：同一个失败、同一句可行动的话。
   [/gateway not connected|gateway client is not connected/i, 'coworkErrorGatewayDisconnected'],
+  // 2026-10-30 现场（诊断包 66cc660f，NextWorkTest 3.0.0）：数字分身蒸馏把 CPU 打满、
+  // 网关事件循环饿 25s，config.set 超时走 fallback 硬重启，SIGTERM 落地时用户那轮的
+  // sessions.patch 撞上客户端拆除，WS 客户端对在飞 request 回的就是裸的
+  // "gateway client stopped"（openclaw client request 拒绝出口；带前后缀的变体如
+  // "OpenClaw gateway client stopped before handshake completed." 同源）。上一行
+  // `gateway.*disconnect` 认 "disconnected"，与 "stopped" 差一个词，匹配不上——
+  // 于是文案漏到兜底 ModelRequestFailed，错误条不弹（renderer 日志
+  // `错误条未弹（引擎未给出可识别原因） filtered=1`），用户只看到「任务执行失败」
+  // 加一句指挥他去点不存在按钮的兜底话。归进同一类。
+  [/gateway client stopped/i, 'coworkErrorGatewayDisconnected'],
   [/gateway.*disconnect|client disconnected/i, 'coworkErrorGatewayDisconnected'],
   [/service restart/i, 'coworkErrorServiceRestart'],
   [/gateway.*draining|draining.*restart/i, 'coworkErrorGatewayDraining'],
