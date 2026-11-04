@@ -259,10 +259,14 @@ import {
   buildDualPathTrace,
   type DualPathConfig,
   type DualPathTrace,
+  isLegalLayaResult,
+  normalizeLayaChoice,
   parseArbitrationChoice,
   readDualPathConfig,
   resolveArbitration,
   resolveProposalOrder,
+  selectDualPathSkill,
+  shouldRunDualPathArbitration,
   toSkillFilter,
 } from './dualPathAdvisory';
 import { recordGatewayConnectionEvent } from './gatewayConnectionDiagnostics';
@@ -6663,13 +6667,19 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     });
     let stage2LatencyMs: number | null = null;
     const runStage2 = async (): Promise<string | null> => {
+      // 受控注入（仅测试，2026-11-04 补丁）：让 Fast 回退矩阵可以确定性验收
+      //（NEXTWORK_B2_TEST_STAGE2=docx 时回退轮不依赖真实 Stage2 模型输出）。
+      const injection = readB2TestInjection();
+      if (injection.enabled && injection.stage2Skill !== undefined) {
+        return injection.stage2Skill;
+      }
       const started = Date.now();
       const value = await params.runNativeStage2();
       stage2LatencyMs = Date.now() - started;
       return value;
     };
     const isLegalLaya = (laya: { status: string; skill: string | null }): boolean =>
-      laya.status === 'ok' && (laya.skill === null || candidateIds.includes(laya.skill));
+      isLegalLayaResult(laya, candidateIds);
 
     let laya: { status: string; skill: string | null; latencyMs: number } = { status: 'error', skill: null, latencyMs: 0 };
     let nativeSkill: string | null = null;
@@ -6688,7 +6698,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     }
     const layaSkill = isLegalLaya(laya) ? laya.skill : null;
     const agree = nativeSkill === layaSkill;
-    const selectedSkill = params.config.mode === 'execute_laya' ? layaSkill : nativeSkill;
+    // 2026-11-04 P0-1 修复：Fast Path 回退轮采用 Stage2 终选，不再丢弃回退结果；
+    // 实验 B（skipStage2=false）的「强制 Laya filter」语义保持零回归。
+    const selectedSkill = selectDualPathSkill({
+      mode: params.config.mode,
+      skipStage2: params.config.skipStage2,
+      fellBackToStage2,
+      layaSkill,
+      nativeSkill,
+    });
 
     let arbitration = {
       invoked: false,
@@ -6702,7 +6720,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       output_tokens: null as number | null,
       finish_reason: null as string | null,
     };
-    if (!agree && params.config.arbitration) {
+    if (shouldRunDualPathArbitration(fellBackToStage2, agree) && params.config.arbitration) {
       const order = resolveProposalOrder(params.config);
       const proposalA = order === 'A_native' ? nativeSkill : layaSkill;
       const proposalB = order === 'A_native' ? layaSkill : nativeSkill;
@@ -6751,6 +6769,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       agree,
       arbitration,
       final_filter: toSkillFilter(selectedSkill),
+      // 2026-11-04 C3 修复：显式记录轮次分类与回退应用，供实验 C 分析单独归类
+      //（fallback 轮的 final_filter 即 Stage2 终选；不再从 filter 空与否猜测来源）。
+      classification: fellBackToStage2 ? 'fallback_stage2' : 'normal',
+      fallback_filter_applied: fellBackToStage2,
       timing_ms: {
         routing_total: Date.now() - startedAt,
         stage2: stage2LatencyMs,
@@ -6826,6 +6848,12 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   }): Promise<{ status: 'ok' | 'timeout' | 'error'; skill: string | null; latencyMs: number }> {
     const startedAt = Date.now();
     const injection = readB2TestInjection();
+    if (injection.layaBadChoiceShape) {
+      // 受控注入（仅测试，P0-2 原语）：模拟 HTTP 200 但 skill_choice 应答
+      // 缺失/空白/类型错误——严格校验层应将其归为 error（上层触发 Stage2 回退）。
+      console.warn('[B2Advisory] controlled_injection layaBadChoiceShape=', injection.layaBadChoiceShape);
+      return { status: 'error', skill: null, latencyMs: 1 };
+    }
     if (injection.layaSkill !== undefined) {
       // 受控注入（仅测试）：跳过真实 M1，直接给出门控输入。
       console.warn('[B2Advisory] controlled_injection laya=', injection.layaSkill);
@@ -6852,9 +6880,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       if (result.status !== 'ok') {
         return { status: result.status === 'timeout' ? 'timeout' : 'error', skill: null, latencyMs: result.latencyMs };
       }
-      const answer = result.answers?.skill_choice;
-      const choice = typeof answer?.choice === 'string' && answer.choice.trim() ? answer.choice.trim() : null;
-      return { status: 'ok', skill: choice && choice !== 'none' ? choice : null, latencyMs: Date.now() - startedAt };
+      // 2026-11-04 P0-2 修复：严格校验 skill_choice 应答形态。缺失/空白/类型错误
+      // 一律视为 error（上层按回退处理），不允许伪装成合法 none；只有显式 'none'
+      // 字符串才映射为合法 none（B 批 5 个 tool_only 轮实证该形态为 M1 真实行为）。
+      const normalized = normalizeLayaChoice(result.answers?.skill_choice);
+      if (!normalized.ok) {
+        console.warn('[B2Advisory] Laya skill_choice invalid; treating as error:', normalized.reason);
+        return { status: 'error', skill: null, latencyMs: Date.now() - startedAt };
+      }
+      return { status: 'ok', skill: normalized.skill, latencyMs: Date.now() - startedAt };
     } catch (error) {
       console.warn('[B2Advisory] Laya prefetch failed; keeping Native.', error);
       return { status: 'error', skill: null, latencyMs: Date.now() - startedAt };
@@ -8846,6 +8880,39 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
             });
           }
           const dualPathConfig = readDualPathConfig();
+          if (dualPathConfig.enabled && candidates.length === 0) {
+            // 2026-11-04 修复（P1 单独分类）：实验开启但 Stage1 超时/无候选时，
+            // 写一行最小 dual-path trace，避免该类轮次在实验 C 分析中被静默漏记
+            // 或误归入 Laya 主动 none（B 批 C02/T2 的教训，见 B_reconciliation_addendum）。
+            const stage1Attempt = skillRouteAttempts[SkillRouteStage.Shortlist];
+            const stage1Class = stage1Attempt?.status === 'timeout' ? 'stage1_timeout' : 'stage1_no_candidates';
+            pendingDualPathTrace = buildDualPathTrace({
+              run_id: '',
+              mode: dualPathConfig.mode,
+              skip_stage2: dualPathConfig.skipStage2,
+              seed: dualPathConfig.seed,
+              stage1_candidates: [],
+              native: {
+                status: stage1Class,
+                choice: null,
+                latency_ms: stage1Attempt?.latencyMs ?? null,
+              },
+              laya: { status: 'not_invoked', choice: null, latency_ms: null },
+              agree: false,
+              arbitration: {
+                invoked: false, order: null, choice: null, selected: null, selected_skill: null,
+                rejected_reason: null, latency_ms: null, input_tokens: null, output_tokens: null,
+                finish_reason: null,
+              },
+              final_filter: [],
+              classification: stage1Class,
+              fallback_filter_applied: false,
+              timing_ms: {
+                routing_total: null, stage2: null, laya: null, arbitration: null,
+                stage1_to_stage2_end: null, stage1_to_laya_end: null,
+              },
+            });
+          }
           if (dualPathConfig.enabled && dualPathConfig.model && candidates.length > 0 && proxyPort) {
             // 双路专项实验：Stage1 一次；Stage2 与 Laya 独立并行；只写 trace（observe），
             // 或在隔离会话里按 execute_laya / execute_native 真实执行。

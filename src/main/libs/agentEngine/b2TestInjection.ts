@@ -25,6 +25,8 @@ export interface B2TestInjection {
   stage2Skill?: string | null;
   /** undefined = 不注入；null = 注入「Laya 判 none」。 */
   layaSkill?: string | null;
+  /** P0-2 修复注入原语（2026-11-04）：模拟 Laya 应答缺失/空白/类型错误，不与 layaSkill 同设。 */
+  layaBadChoiceShape?: 'missing' | 'blank' | 'wrong_type';
   preflightMode?: B2TestPreflightMode;
 }
 
@@ -38,16 +40,21 @@ export const readB2TestInjection = (env: NodeJS.ProcessEnv = process.env): B2Tes
     return value === 'none' ? null : value;
   };
   const mode = (env.NEXTWORK_B2_TEST_PREFLIGHT_MODE ?? '').trim();
+  const badChoice = (env.NEXTWORK_B2_TEST_LAYA_BAD_CHOICE ?? '').trim();
   const injection: B2TestInjection = {
     enabled: true,
     stage2Skill: parseSkill(env.NEXTWORK_B2_TEST_STAGE2),
     layaSkill: parseSkill(env.NEXTWORK_B2_TEST_LAYA),
+    ...(badChoice === 'missing' || badChoice === 'blank' || badChoice === 'wrong_type'
+      ? { layaBadChoiceShape: badChoice }
+      : {}),
     ...(mode === B2TestPreflightMode.Timeout || mode === B2TestPreflightMode.Malformed
       ? { preflightMode: mode }
       : {}),
   };
   const hasEffect = injection.stage2Skill !== undefined
     || injection.layaSkill !== undefined
+    || injection.layaBadChoiceShape !== undefined
     || injection.preflightMode !== undefined;
   return hasEffect ? injection : { enabled: false };
 };
@@ -59,6 +66,7 @@ export const describeB2TestInjection = (injection: B2TestInjection): Record<stri
     controlled_injection: true,
     stage2: injection.stage2Skill === undefined ? null : injection.stage2Skill,
     laya: injection.layaSkill === undefined ? null : injection.layaSkill,
+    laya_bad_choice: injection.layaBadChoiceShape ?? null,
     preflight_mode: injection.preflightMode ?? null,
   };
 };

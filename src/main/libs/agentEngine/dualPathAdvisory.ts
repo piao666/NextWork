@@ -207,6 +207,10 @@ export interface DualPathTrace {
     finish_reason: string | null;
   };
   final_filter: readonly string[] | null;
+  /** 2026-11-04 修复新增：轮次分类。normal=双路正常决策；fallback_stage2=Fast 回退轮（final_filter 即 Stage2 终选）；stage1_timeout / stage1_no_candidates=未进入双路决策的最小留痕行。 */
+  classification?: 'normal' | 'fallback_stage2' | 'stage1_timeout' | 'stage1_no_candidates';
+  /** 2026-11-04 修复新增：true=本轮发生 Fast 回退且 final_filter 应用了 Stage2 终选。 */
+  fallback_filter_applied?: boolean;
   timing_ms: {
     routing_total: number | null;
     stage2: number | null;
@@ -226,3 +230,78 @@ export const buildDualPathTrace = (input: Omit<DualPathTrace, 'schema'>): DualPa
 
 /** 把最终选择转成 chat.send 的 tri-state：null=省略、[]=无技能、[id]=单技能。 */
 export const toSkillFilter = (skill: DualPathSkill): string[] | null => (skill === null ? [] : [skill]);
+
+// ─── 2026-11-04 Fast Path 回退修复（P0-1 / P0-2 / C2 / C3）的纯函数层 ───
+// 由 openclawRuntimeAdapter.runDualPathTurn / collectLayaAdvisoryVerdict 调用；
+// 行为设计记录见 skills-test-sandbox/run/dualpath-bc/FastPath_fallback_defect_audit.md。
+
+/** Laya 结果合法性：status ok 且（合法 none 或 shortlist 内 id）。 */
+export const isLegalLayaResult = (
+  laya: { status: string; skill: string | null },
+  candidateIds: readonly string[],
+): boolean =>
+  laya.status === 'ok' && (laya.skill === null || candidateIds.includes(laya.skill));
+
+export interface NormalizedLayaChoice {
+  /** true=显式应答（'none' 或技能 id）；false=缺失/空白/类型错误，禁止当作合法 none。 */
+  ok: boolean;
+  /** ok=true 且应答为 'none' 时为 null；ok=true 且为技能 id 时保留原文；ok=false 时为 null。 */
+  skill: string | null;
+  /** ok=false 时的失败原因；ok=true 时为 null。 */
+  reason: 'missing' | 'blank' | 'wrong_type' | null;
+}
+
+/**
+ * 严格解析 M1 的 skill_choice 应答（P0-2）：只有「显式字符串」才可信——
+ * 'none' 映射为合法 none；其他字符串作为 Skill id 交给候选合法性校验；
+ * 缺失/空白/类型错误一律 invalid（上层按 error 处理并触发 Stage2 回退），
+ * 不允许伪装成合法 none。B 批 5 个 tool_only 轮实证 M1 的真实 none 形态是
+ * 显式 'none' 字符串，因此收紧不影响该主路径。
+ */
+export const normalizeLayaChoice = (answer: unknown): NormalizedLayaChoice => {
+  if (!answer || typeof answer !== 'object' || Array.isArray(answer)) {
+    return { ok: false, skill: null, reason: 'missing' };
+  }
+  const raw = (answer as { choice?: unknown }).choice;
+  if (typeof raw !== 'string') {
+    return { ok: false, skill: null, reason: 'wrong_type' };
+  }
+  const value = raw.trim();
+  if (!value) {
+    return { ok: false, skill: null, reason: 'blank' };
+  }
+  return { ok: true, skill: value === 'none' ? null : value, reason: null };
+};
+
+/**
+ * 双路/实验分支的最终选择规则（P0-1）：
+ * - execute_native / observe：取 Native Stage2 终选；
+ * - execute_laya + skipStage2（Fast Path）：Laya 合法取 Laya；回退轮（Laya
+ *   非法/超时、已真实调用 Stage2）按 Stage2 终选——Stage2 也为 null 时 []
+ *   即其真实结果；
+ * - execute_laya + 非 skipStage2（实验 B）：维持原设计「强制 Laya filter」
+ *   （含合法 none），保证 B 分支零回归。
+ */
+export const selectDualPathSkill = (input: {
+  mode: DualPathMode;
+  skipStage2: boolean;
+  fellBackToStage2: boolean;
+  layaSkill: string | null;
+  nativeSkill: string | null;
+}): string | null => {
+  if (input.mode !== 'execute_laya') {
+    return input.nativeSkill;
+  }
+  if (input.skipStage2 && input.fellBackToStage2) {
+    return input.nativeSkill;
+  }
+  return input.layaSkill;
+};
+
+/**
+ * 仲裁门（C2）：Fast Path 回退轮不发起 Laya/Native 盲化仲裁——回退轮的 Laya
+ * 提案无效（超时/非法/畸形），无对照意义，且仲裁结果按设计不改变 selectedSkill。
+ * 实验 B（skipStage2=false 时 fellBackToStage2 恒 false）的仲裁行为保持不变。
+ */
+export const shouldRunDualPathArbitration = (fellBackToStage2: boolean, agree: boolean): boolean =>
+  !fellBackToStage2 && !agree;

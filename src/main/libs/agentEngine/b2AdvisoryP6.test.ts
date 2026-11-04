@@ -87,7 +87,18 @@ describe('b2TestInjection — 受控注入只认测试开关', () => {
     } as NodeJS.ProcessEnv);
     expect(injection).toMatchObject({ enabled: true, stage2Skill: null, layaSkill: 'pptx', preflightMode: 'timeout' });
     expect(describeB2TestInjection(injection)).toEqual({
-      controlled_injection: true, stage2: null, laya: 'pptx', preflight_mode: 'timeout',
+      controlled_injection: true, stage2: null, laya: 'pptx', laya_bad_choice: null, preflight_mode: 'timeout',
+    });
+  });
+
+  test('解析 laya_bad_choice 注入原语并透出 trace 标记（2026-11-04 P0-2）', () => {
+    const injection = readB2TestInjection({
+      NEXTWORK_B2_TEST_INJECTION: '1',
+      NEXTWORK_B2_TEST_LAYA_BAD_CHOICE: 'missing',
+    } as NodeJS.ProcessEnv);
+    expect(injection).toMatchObject({ enabled: true, layaBadChoiceShape: 'missing' });
+    expect(describeB2TestInjection(injection)).toEqual({
+      controlled_injection: true, stage2: null, laya: null, laya_bad_choice: 'missing', preflight_mode: null,
     });
   });
 
