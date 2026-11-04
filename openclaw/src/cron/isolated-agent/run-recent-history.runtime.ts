@@ -50,7 +50,33 @@ const RECENT_RUN_FOOTER = [
   "本次产出必须避开上面已经发过的内容。",
   "像成语、条目、要点这种逐条列举的产出：只要有一条在上面出现过，就不要再发它，也不要用同一条的另一种写法充数。",
   "如果可选的已经所剩无几，就只发真正没发过的，少发几个也不要重复；一条新的都拿不出来时，如实说明即可。",
+  // 2026-10-16 客户机实证：上面四条只管条目级重复——「每日」任务被高频调度
+  //（cron 表达式配成 */5）时，模型每轮都严格挑出全新的 3 条成语，条目零重复，
+  // 但一天里第 N 次「发一批」本身就是用户眼中的重复。频率语义正文里写了
+  //（「每日」），历史块里也看得到今天已产出，缺的只是把两者连起来的这条判据：
+  // 当天已有产出且任务限定每日一次 → 本轮整体不交付，NO_REPLY。判据保守——
+  // 只在历史里明确有**今天**的产出时触发，识别不出日期就当没有，宁可漏判
+  //（继续条目级查重）也不误杀当天首跑。
+  "如果任务正文限定了发送频率（如「每日」「每天」「每周」），以任务正文为准：当上面历史里已经有今天的产出、而任务要求的是每天一次时，本轮没有需要交付的内容，直接只回复 NO_REPLY——不要再另挑一批新内容充数。",
 ].join("\n");
+
+/**
+ * 历史行的日期前缀（本地时区，`YYYY-MM-DD HH:mm`）。
+ *
+ * 为什么必须有：FOOTER 第 5 条要判断「历史里是否已有**今天**的产出」，可摘要文本
+ * 是裸的——只有产出恰好自带「发送时间」字样时模型才能推断日期，截断或没写就判
+ * 不了。日期由引擎侧落盘的 entry.ts 提供（比摘要文本可信），格式手工拼、不走
+ * Intl（locale 差异会让「今天」的比对在非中文环境漂移）。ts 非法时回退成空串，
+ * 前缀整体省略——该行退化回无日期形态，第 5 条对它不生效（宁漏勿误）。
+ */
+function formatRunTimestamp(tsMs: number): string {
+  if (!Number.isFinite(tsMs)) {
+    return "";
+  }
+  const d = new Date(tsMs);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
 
 /**
  * 该任务最近几轮的成功输出，读到就返回一段可直接追加进 prompt 的文本；没有历史
@@ -73,11 +99,12 @@ export function buildRecentRunHistoryBlock(jobId: string): string | undefined {
         continue;
       }
       seen.add(text);
-      lines.push(
+      const body =
         text.length > RECENT_RUN_SUMMARY_MAX_CHARS
           ? `${truncateUtf16Safe(text, RECENT_RUN_SUMMARY_MAX_CHARS).trimEnd()}…`
-          : text,
-      );
+          : text;
+      const dateLabel = formatRunTimestamp(entry.ts);
+      lines.push(dateLabel ? `[${dateLabel}] ${body}` : body);
     }
     if (lines.length === 0) {
       return undefined;

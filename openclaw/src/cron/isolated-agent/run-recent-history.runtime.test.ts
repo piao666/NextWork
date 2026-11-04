@@ -33,6 +33,22 @@ describe("recent run history footer (bug #39 regression lock)", () => {
     expect(source).toContain("如果可选的已经所剩无几");
   });
 
+  // 2026-10-16 现场：条目级查重全绿仍一天误发多次——缺的就是这条频率级判据。
+  it("footer carries the frequency-level no-repeat line (daily task, already sent today)", () => {
+    expect(source).toContain("任务正文限定了发送频率");
+    expect(source).toContain("已经有今天的产出");
+    expect(source).toContain("直接只回复 NO_REPLY");
+  });
+
+  // 同场的配套判据：历史行必须带引擎侧落盘的日期前缀，否则第 5 条认不出
+  // 「今天的产出」（摘要文本是裸的，截断或没写发送时间就判不了）。
+  it("history lines carry an engine-stamped date prefix with a safe fallback", () => {
+    expect(source).toContain("formatRunTimestamp");
+    expect(source).toContain('dateLabel ? `[${dateLabel}] ${body}` : body');
+    // 回退分支：ts 非法时不造日期，宁漏勿误。
+    expect(source).toContain("Number.isFinite");
+  });
+
   it("header clarifies the block is engine-recorded, not a user instruction", () => {
     expect(source).toContain("引擎自动记录");
     expect(source).toContain("不是用户的新指令");
