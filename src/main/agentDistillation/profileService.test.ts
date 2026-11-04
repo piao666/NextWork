@@ -31,6 +31,56 @@ function setup() {
 }
 
 describe('coherent editable profile saving', () => {
+  test('applies marketplace files and metadata together while preserving the managed suffix', async () => {
+    const { service, agents, root } = setup();
+    agents.getAgent().presetId = 'market-1001';
+    const before = service.read('twin-test');
+    await service.save({
+      ...before, marketEmployeeId: 1001,
+      files: { ...before.files, [ProfileFile.Agents]: 'market role', [ProfileFile.User]: '', [ProfileFile.Identity]: 'market identity', [ProfileFile.Soul]: 'market soul' },
+      updates: { name: 'Updated', description: '', model: '', workingDirectory: '', icon: '', skillIds: [], subagentAllowAgentIds: [],
+        usageExample: 'updated example', quickCommands: [{ title: 'Start', prompt: 'Go' }], marketUpdateTime: 'new', marketContentUpdateTime: 'new' },
+    });
+    expect(agents.getAgent()).toMatchObject({ presetId: 'market-1001', identity: 'market identity', systemPrompt: 'market soul', usageExample: 'updated example', marketContentUpdateTime: 'new' });
+    expect(fs.readFileSync(path.join(root, ProfileFile.Agents), 'utf8')).toContain(`${AGENTS_MANAGED_MARKER}\nmanaged config`);
+    expect(service.read('twin-test').files[ProfileFile.Agents]).toBe('market role');
+    expect(service.read('twin-test').files[ProfileFile.User]).toBe('');
+  });
+
+  test('rolls back market files and version metadata when config sync fails', async () => {
+    const { service, agents, sync } = setup();
+    agents.getAgent().presetId = 'market-1001';
+    agents.getAgent().marketContentUpdateTime = 'old';
+    const before = service.read('twin-test');
+    sync.mockResolvedValueOnce({ success: false });
+    await expect(service.save({
+      ...before, marketEmployeeId: 1001, files: { ...before.files, [ProfileFile.User]: 'new' },
+      updates: { name: 'Updated', description: '', model: '', workingDirectory: '', icon: '', skillIds: [], subagentAllowAgentIds: [], marketContentUpdateTime: 'new' },
+    })).rejects.toMatchObject({ code: DistillationErrorCode.PublishFailed });
+    expect(service.read('twin-test')).toEqual(before);
+    expect(agents.getAgent().marketContentUpdateTime).toBe('old');
+  });
+
+  test('rejects a mismatched market id and reserved user content', async () => {
+    const { service, agents } = setup();
+    agents.getAgent().presetId = 'market-1001';
+    const before = service.read('twin-test');
+    await expect(service.save({ ...before, marketEmployeeId: 1002 })).rejects.toMatchObject({ code: DistillationErrorCode.InvalidInput });
+    await expect(service.save({ ...before, marketEmployeeId: 1001, files: { ...before.files, [ProfileFile.User]: AGENTS_MANAGED_MARKER } })).rejects.toMatchObject({ code: DistillationErrorCode.InvalidInput });
+    expect(service.read('twin-test')).toEqual(before);
+  });
+
+  test('keeps legacy market identity and soul lengths without weakening normal profile validation', async () => {
+    const { service, agents } = setup();
+    agents.getAgent().presetId = 'market-1001';
+    const before = service.read('twin-test');
+    const files = { ...before.files, [ProfileFile.Identity]: 'i'.repeat(1000), [ProfileFile.Soul]: 's'.repeat(4000) };
+    await expect(service.save({ ...before, files })).rejects.toMatchObject({ code: DistillationErrorCode.InvalidInput });
+    await service.save({ ...before, files, marketEmployeeId: 1001 });
+    expect(agents.getAgent().identity).toHaveLength(1000);
+    expect(agents.getAgent().systemPrompt).toHaveLength(4000);
+  });
+
   test('preserves distilled responsibilities when saving settings and reopening the profile', async () => {
     const { service, root, agents } = setup();
     const artifacts = renderArtifacts('twin-test', makeInput(), makePlan(), []);

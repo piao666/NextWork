@@ -2,6 +2,7 @@ import { AuthNotificationType, AuthWebSocketEvent } from '@shared/auth/constants
 import { SessionProbeStatus, WebSocketRecoveryPolicy } from '@shared/auth/sessionRecovery';
 import { Client } from '@stomp/stompjs';
 
+import { EmployeeNotificationType, employeeUpdateDedupKey } from './employeeUpdateNotification';
 import { getWebSocketUrl } from './endpoints';
 
 // WebSocket 消息类型
@@ -90,17 +91,18 @@ class WebSocketService {
       const data = JSON.parse(msg.body);
       
       // 生成消息唯一 ID：优先使用 STOMP message-id，否则用 type + 业务 ID
-      const messageId = msg.headers['message-id'] || 
-        `${data.type}_${data.data?.departmentId || data.data?.employeeId || data.data?.id || Date.now()}`;
+      const messageId = msg.headers['message-id'] || (data.type === EmployeeNotificationType.Update
+        ? employeeUpdateDedupKey(data)
+        : `${data.type}_${data.data?.departmentId || data.data?.employeeId || data.data?.id || Date.now()}`);
       
       // P1: 幂等性检查，防止重复消息
-      if (this.recentMessages.has(messageId)) {
+      if (messageId && this.recentMessages.has(messageId)) {
         console.debug(`[WebSocket] 重复消息已跳过 (${messageSource}):`, messageId);
         return null;
       }
       
       // 添加到去重缓存
-      this.recentMessages.add(messageId);
+      if (messageId) this.recentMessages.add(messageId);
       
       // FIFO 清理，防止 Set 无限增长
       if (this.recentMessages.size > this.MAX_DEDUP_CACHE) {
@@ -118,6 +120,11 @@ class WebSocketService {
   }
 
   private rememberEmployeeUpdate(data: any) {
+    console.log('[EmployeeUpdate] Notification received', {
+      employeeId: data?.employeeId ?? data?.id,
+      employeeIds: data?.employeeIds,
+      updateTime: data?.updateTime,
+    });
     if (data && typeof data.employeeId === 'number') {
       this.pendingEmployeeUpdateIds.add(data.employeeId);
       return;
@@ -188,7 +195,7 @@ class WebSocketService {
           this.notifyListeners('broadcast', data);
           
           // 如果是员工内容更新通知，触发特定监听器
-          if (data.type === 'EMPLOYEE_UPDATE') {
+          if (data.type === EmployeeNotificationType.Update) {
             console.log('[WebSocket] 广播中检测到员工内容更新，触发 employee-update 事件');
             console.log('[WebSocket] data.data 详细内容:', JSON.stringify(data.data, null, 2));
             this.rememberEmployeeUpdate(data.data);
@@ -256,7 +263,7 @@ class WebSocketService {
           }
           
           // 如果是员工更新通知，触发特定监听器
-          if (data.type === 'EMPLOYEE_UPDATE') {
+          if (data.type === EmployeeNotificationType.Update) {
             console.log('[WebSocket] 个人通知中检测到员工更新');
             this.rememberEmployeeUpdate(data.data);
             this.notifyListeners('employee-update', data.data);

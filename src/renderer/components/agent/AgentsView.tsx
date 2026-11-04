@@ -13,6 +13,7 @@ import { agentService } from '../../services/agent';
 import { waitForAgentCollaborationSave } from '../../services/agentCollaboration';
 import { unwrapDistillation } from '../../services/agentDistillation';
 import { coworkService } from '../../services/cowork';
+import { getEmployeeInitialProfile, updateEmployeeProfile } from '../../services/employeeProfile';
 import { findMissingInstalledSkillIds } from '../../services/employeeProtocol';
 import { type Employee, type EmployeeCascadePrimaryNode, type EmployeeCategory, type EmployeePrimaryCategory, employeesService } from '../../services/employees';
 import { i18nService } from '../../services/i18n';
@@ -864,7 +865,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
       const latestQuickCommands = latestEmployee.quickCommands ?? [];
       const simplifiedQuickCommands = simplifyQuickCommands(latestQuickCommands);
 
-      const updatedAgent = await agentService.updateAgent(localAgent.id, {
+      const updatedAgent = await updateEmployeeProfile(localAgent.id, latestEmployee, {
         name: latestEmployee.name,
         description: latestEmployee.description,
         usageExample: latestEmployee.usageExample, // 使用示例
@@ -959,7 +960,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
           const simplifiedQuickCommands = simplifyQuickCommands(latestQuickCommands);
 
           // 更新 Agent
-          const updatedAgent = await agentService.updateAgent(localAgent.id, {
+          const updatedAgent = await updateEmployeeProfile(localAgent.id, latestEmployee, {
             name: latestEmployee.name,
             description: latestEmployee.description,
             usageExample: latestEmployee.usageExample, // 使用示例
@@ -2944,6 +2945,7 @@ const MarketTab: React.FC<MarketTabProps> = ({
         description: employee.description,
         usageExample: employee.usageExample, // 使用示例
         systemPrompt: employee.systemPrompt || '',
+        initialProfile: getEmployeeInitialProfile(employee),
         identity: employee.employeeIdentity || '',
         icon: employee.avatar || `${import.meta.env.BASE_URL}default.webp`,  // 员工头像 URL，使用 default.webp 作为默认头像
         skillIds: employee.skillIds || [], // 直接使用后端返回的技能ID

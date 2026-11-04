@@ -6,7 +6,7 @@ import { z } from 'zod';
 
 import {
   AGENTS_MANAGED_MARKER, DistillationErrorCode, DISTILLED_SKILL_PREFIX, PROFILE_FILES, ProfileFile,
-  type ProfileSaveInput, profileSaveSchema, type ProfileSnapshot,
+  type ProfileSaveInput, profileSaveRequestSchema, profileSaveSchema, type ProfileSnapshot,
 } from '../../shared/agentDistillation/contracts';
 import { readableDistilledSkillReferences } from '../../shared/skills/distilledNames';
 import type { AgentManager } from '../agentManager';
@@ -34,6 +34,8 @@ function profileMetadata(agent: Agent): UpdateAgentRequest {
     name: agent.name, description: agent.description, systemPrompt: agent.systemPrompt, identity: agent.identity,
     model: agent.model, workingDirectory: agent.workingDirectory ?? '', icon: agent.icon, skillIds: agent.skillIds ?? [],
     subagentAllowAgentIds: agent.subagentAllowAgentIds ?? [], dialogMainTitle: agent.dialogMainTitle, dialogSubTitle: agent.dialogSubTitle,
+    usageExample: agent.usageExample ?? '', quickCommands: agent.quickCommands ?? [],
+    marketUpdateTime: agent.marketUpdateTime ?? '', marketContentUpdateTime: agent.marketContentUpdateTime ?? '',
   };
 }
 
@@ -70,7 +72,7 @@ export class AgentProfileService {
   }
 
   async save(raw: ProfileSaveInput): Promise<ProfileSnapshot> {
-    const parsed = profileSaveSchema.safeParse(raw);
+    const parsed = profileSaveRequestSchema.safeParse(raw);
     if (!parsed.success) throw new DistillationError(DistillationErrorCode.InvalidInput);
     const input = parsed.data;
     this.deps.assertOwner(input.agentId);
@@ -79,6 +81,9 @@ export class AgentProfileService {
     if (input.files[ProfileFile.Agents].includes(AGENTS_MANAGED_MARKER)) throw new DistillationError(DistillationErrorCode.Security);
     const agent = this.deps.agents.getAgent(input.agentId);
     if (!agent) throw new DistillationError(DistillationErrorCode.NotFound);
+    if ('marketEmployeeId' in input && agent.presetId !== `market-${input.marketEmployeeId}`) {
+      throw new DistillationError(DistillationErrorCode.InvalidInput);
+    }
     const before = this.readRaw(input.agentId);
     const directory = this.deps.workspace(input.agentId);
     const journalPath = path.join(directory, JOURNAL_NAME);
