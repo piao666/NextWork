@@ -16,6 +16,7 @@
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+
 import type { DirectClassification } from './directCoworkClassify';
 import type { IntentDimension } from './intentModelRouting';
 
@@ -70,10 +71,13 @@ export type RoutingLedgerEntry = {
   dimension?: IntentDimension;
   /** Phase 2 只读期（2026-10-02）：分类器直选的技能 id（已在写入侧校验命中
    *  本轮下发的索引；越界/非字符串一律记 null）。
-   *  **只读阶段它不生效** —— 这一轮真正启用的技能仍来自 two-stage，两者是否
-   *  一致要靠 `[SkillRoute][readonly]` 那条日志配对统计（台账写入点在技能 await
-   *  之前，这里拿不到 two-stage 结果，故不为此改动 append-only 时序）。
-   *  缺省 = 本轮没下发索引（非 auto / 技能路由门未开 / direct 通道）。
+   *  **2026-11-04 修复③起引擎通道停写**（分类器摘除技能索引与 skillId 解析，
+   *  依据《意图路由修复说明.md》§3.1 —— 一致率 81.6% < 90% 未转正，Phase 2
+   *  观测终止）：新行不再出现此键，历史行照常反序列化，**字段类型只为历史
+   *  数据保留，别照新功能去消费它**。
+   *  原只读期语义（历史行）：**它不曾生效** —— 该轮真正启用的技能仍来自
+   *  two-stage（`[SkillRoute][readonly]` 日志已同步删除）；缺省 = 该轮没下发
+   *  索引（非 auto / 技能路由门未开 / direct 通道）。
    *  **引擎通道独有**：direct 通道没有技能路由、也不下发索引，故 main.ts 刻意
    *  不写此字段 —— 不是「两处写入点漂移」，别照 dimension 的同步要求去补。
    *  **可选**：读取侧无运行时校验（直接 `as RoutingLedgerEntry`），历史行不含
@@ -92,6 +96,21 @@ export type RoutingLedgerEntry = {
    *  此字段必须照常反序列化。 */
   pluginIds?: string[];
   nullReason: RoutingLedgerNullReason | null;
+  /** 2026-11-04 费用最小记账：本轮竞速实际发出的腿数（全灭补跑腿 +1 计入）。
+   *  背景：竞速腿都计费、败腿 token 照付（客户端 abort 不退已生成部分），
+   *  金额原本只能查服务商账单 —— 台账补这对字段后「每轮付几条腿的钱」可以
+   *  直接按行求和观测（分析文档 §2.4 成本盲区）。
+   *  缺省 = 本轮没走模型竞速（Step 4 规则层 0ms 命中 / 旧版本行）。
+   *  **引擎通道先行**：direct 通道的 race 结果同样携带此数据，但写入侧
+   *  本次未同步接线 —— 不是口径漂移，是刻意最小改动面（11-03 的 125 轮
+   *  观测数据全部来自引擎通道）。
+   *  **可选**：读取侧无运行时校验（直接 `as RoutingLedgerEntry`），历史行不含
+   *  此字段必须照常反序列化。 */
+  raceLegs?: number;
+  /** 同上：单腿请求 body 的字节数（腿间只差 model 名，量一条即代表）。
+   *  撤技能索引后无索引轮的典型值 ~3.6KB，带插件索引时相应增大。
+   *  **可选**，语义与缺省条件同 raceLegs。 */
+  raceBodyBytes?: number;
   /** Classifier model actually used. */
   model: string;
   tookMs: number;

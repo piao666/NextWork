@@ -22,6 +22,8 @@ import {
   type OpenClawSessionPatch,
   OpenClawSessionReasoningLevel,
 } from '../../../common/openclawSession';
+import { resolveScheduledTaskOnlyErrorKey } from '../../../scheduledTask/scheduledTaskOnlyErrorKeys';
+import { isScheduledTaskTimeoutFailure } from '../../../scheduledTask/timeoutFailure';
 import {
   type AgentBrowserToolEvent,
   AgentBrowserToolPhase,
@@ -76,8 +78,6 @@ import {
   PLAN_MODE_EXECUTION_OVERRIDE_MARKER,
 } from '../../../shared/cowork/planMode';
 import { isScheduledTaskSession } from '../../../shared/cowork/scheduledTaskSessionTitle';
-import { resolveScheduledTaskOnlyErrorKey } from '../../../scheduledTask/scheduledTaskOnlyErrorKeys';
-import { isScheduledTaskTimeoutFailure } from '../../../scheduledTask/timeoutFailure';
 import {
   buildSelectedTextPromptSection,
   type CoworkSelectedTextSnippet,
@@ -223,9 +223,9 @@ import { buildCoworkWorkspaceRehydrationBridge } from './coworkWorkspaceRehydrat
 import {
   extractCronDeliveredTarget,
   extractCronFinishedSessionKey,
+  extractCronJobName,
   extractCronRunSessionKey,
   isSystemOwnedCronJob,
-  extractCronJobName,
 } from "./cronDeliveryTarget";
 import {
   buildSkillContextHint,
@@ -8307,22 +8307,16 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     //   方向闸 `isStrongTierUpgradeAllowed` 与台账 `dimension` 字段（两处写入点）
     //   同批落地，无开关、默认即生效。
     //   direct 通道（main.ts，默认关）同批做了同构接线，口径一致。
-    //   **Phase 2 技能只读**（2026-10-02）+ **Phase 4 插件只读**（2026-10-03）：
-    //   分类器一次调用同时回答「哪个档 / 哪个技能 / 哪些插件」——分类器块下发
-    //   skillIndex 与 pluginIndex，输出 skillId 与 pluginIds（两者都必须精确命中
-    //   本轮下发的 id 集合，越界一律剔除）。技能侧仍**只写日志与台账**，two-stage
-    //   照跑（观测面 = `[SkillRoute][readonly]` 日志 + 台账 skillId 字段，一致率
-    //   达标才进 Phase 3a）；插件侧已于 **2026-10-04 进写入**（见下面的 Phase 4）。
+    //   **Phase 2 技能只读**（2026-10-02 起）已于 **2026-11-04 修复③摘除**（一致率
+    //   81.6% < 90% 未转正，索引/skillId 解析/对照日志/台账写入全部删除，见上面分
+    //   类器块的摘除注释）；**Phase 4 插件只读**（2026-10-03）保留且已于
+    //   **2026-10-04 进写入**（分类器一次调用同时回答「哪个档 / 哪些插件」——
+    //   下发 pluginIndex、输出 pluginIds，必须精确命中本轮下发的 id 集合，越界一律
+    //   剔除）。two-stage 照跑且是唯一技能选择链路。
     //   改造 1a（技能两段错开 300ms + 各段窗口 2000ms）同批。
     // 没做的（按依赖顺序，想接着做从这里开始）：
-    //   Phase 3a · 技能直选写入：turnSkillIds = skillId ? [skillId] : []。这条写入
-    //       必须留在 automaticSkillRoutingAllowed 内，否则会打破下面的双向契约
-    //       （无技能信息 → **省略** skillFilter；显式 [] → skillFilter: []）。
-    //       还要 COWORK_SKILL_ROUTER_MODE 开关（classify 默认 / two-stage 回退，
-    //       **同一个变量同时决定「是否下发索引」与「是否走直选」**，不许两处各自判断）。
-    //       注：台账 skillId 字段已在只读期落地，且**只写引擎这一处** —— direct 通道
-    //       没有技能路由、也不下发索引，刻意不写（不是「两处写入点漂移」，别照
-    //       dimension 的同步要求去补）。
+    //   Phase 3a · 技能直选写入：**已随修复③作废**（2026-11-04，一致率不及格，
+    //   两发版期间无重启计划）。将来若重启，需重设计索引下发与校验链路。
     //   Phase 4 · 插件直选写入：**2026-10-04 已落地**（把 pluginIds 变成真实的工具
     //       面收窄）。原先的三个卡点全部解决，解法记下来免得下次重新踩：
     //         ① `toolsAllow` 是**整个工具面**的白名单，按插件切会连核心工具一起切掉
@@ -8602,19 +8596,23 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           userContents.pop();
         }
         tierClassifyHistoryUserMessages = userContents.slice(-2);
-        // ── Phase 2 只读期（2026-10-02）：把技能索引一并发给分类器 ──────────
-        // 分类器一次调用同时回答「哪个档」与「哪个技能」，取代 two-stage 的两段
-        // 串行请求 —— 那是 P0 争抢的根源（见 SKILL_ROUTE_START_DELAY_MS 注释）。
-        // **本期只读**：`classification.skillId` 只进日志与台账，下面 two-stage
-        // 照跑，两边结果可逐轮对照；切换写入是 Phase 3a。
+        // ── 2026-11-04 修复③：技能索引下发已删除（Phase 2 只读期收官）────────
+        // 「转正考试」结果不及格：2026-11-03 全天 114 轮有效成绩，分类器直选与
+        // two-stage 一致率 81.6% < 90% 及格线（分歧 21 轮 = 漏下发 10 / 误下发 7 /
+        // 选错 4，对照 P3 基线 two-stage 准确率 97.3%），Phase 3a 写入切换按设计
+        // 判据**不发生**。索引因此是纯成本：每条竞速腿各背一份 ~8.4KB 的 160 字版
+        // 目录，算出的 skillId 只进日志与台账，生产上没人消费（依据《意图路由分析
+        // _skill.md》§四/§六结论 3）。
         //
-        // 下发条件 = 技能路由这一轮真的开着。门没开时本轮根本没有技能路由，索引
-        // 发过去只会白撑 prompt 体积，而且分类器选出来的 id 没人消费。
-        // 池子必须复用 `routableSkillIndex`（已排除媒体技能）—— 另起一个
-        // getEnabledSkillIndex() 会让媒体技能从这条新通道溜回来。
-        const classifySkillIndex = automaticSkillRoutingAllowed && routableSkillIndex.length > 0
-          ? routableSkillIndex
-          : undefined;
+        // 删除式摘除（依据《意图路由修复说明.md》§3.2 A，默认生效，海总已裁定）：
+        // - 本组装段、`skillIndex` 传参、`classifySkillId` 声明/赋值、台账 skillId
+        //   写入、`[SkillRoute][readonly]` 对照日志全部删除 —— 恢复需 revert，
+        //   不再提供 env 回滚（原 `COWORK_CLASSIFY_SKILL_INDEX` 开关随删）；
+        // - 窗口回落：3500ms 只在插件索引还在时继续生效
+        //   （`classifyPluginIndex` 条件保持原样）；
+        // - two-stage 照跑且是**唯一**技能选择链路，skillFilter 双向契约一字不动；
+        // - 台账 skillId 字段类型保留（历史行反序列化兼容，见 routingLedger
+        //   停写注释），但引擎通道自此停写。
         // ── Phase 4：把插件索引一并发给分类器 ─────────────────────────────────
         // 与技能索引并列下发，让同一次调用顺带多回答一个问题「本轮该用哪些插件」。
         // **2026-10-04 起写入已接**：只读期（10-03 → 10-04）只进日志与台账；现在
@@ -8646,14 +8644,14 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         classifyPluginEntries = classifyPluginIndex ?? [];
         tierClassifyModel = classifyModel.trim();
         // 带索引时窗口放宽到 CLASSIFY_WITH_SKILLS_TIMEOUT_MS：索引把 user message
-        // 从一两行撑成几十条技能目录，2500ms 不够。Phase 4 起插件索引也算数
-        // （条件里的 `|| classifyPluginIndex`）—— 插件目录通常远小于技能目录，但
-        // 两条链互不依赖，「只带插件索引」是能到达的状态。env 覆盖优先级不变。
+        // 从一两行撑成目录，2500ms 可能不够。2026-11-04 修复③后技能索引不再下发，
+        // 触发条件只剩插件索引 —— 测试环境 0 插件时窗口回落 2500ms（修复说明
+        // §3.2#14）。env 覆盖优先级不变。
         // ⚠️ 实际窗口必须写回 tierClassifyTimeoutMs —— 台账的 classifyNullReason
         // 拿它区分 'timeout' 与 'thinking-tail'，这里写错会让超时被误记成解析失败。
         tierClassifyTimeoutMs = process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS
           ? Number(process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS)
-          : classifySkillIndex || classifyPluginIndex
+          : classifyPluginIndex
             ? CLASSIFY_WITH_SKILLS_TIMEOUT_MS
             : DEFAULT_CLASSIFY_TIMEOUT_MS;
         // Step 4 rule layer (0913 decision ⑤): deterministic classes skip
@@ -8694,12 +8692,11 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
             model: tierClassifyModel,
             extraBody: resolveClassifyExtraBody(),
             timeoutMs: tierClassifyTimeoutMs,
-            // Phase 2 只读期：索引随分类器一起下发（见上面 classifySkillIndex 的
-            // 注释）。undefined 时这条链路完全不存在，输出与改动前逐字相同。
-            skillIndex: classifySkillIndex,
-            // Phase 4：插件索引与技能索引同批下发（两条链互不依赖，任一条可以
-            // 单独缺席）。窗口沿用同一个 CLASSIFY_WITH_SKILLS_TIMEOUT_MS —— 上面
-            // 的放宽条件已经把「只带插件索引」也算进去了。
+            // （2026-11-04 修复③：`skillIndex` 传参已删除 —— 技能索引不再下发，
+            // 见上面分类器块的摘除注释。）
+            // Phase 4：插件索引照常下发（插件链路是修复说明 §3.1 红线，逐字保留）。
+            // 窗口沿用同一个 CLASSIFY_WITH_SKILLS_TIMEOUT_MS —— 上面的放宽条件
+            // 已经把「只带插件索引」也算进去了。
             pluginIndex: classifyPluginIndex,
             // Catalog snapshot (2026-09-17): classifier legs retired
             // server-side are chain-replaced instead of erroring every
@@ -8823,17 +8820,9 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // model-label trace (the tier consts are block-scoped and the log fires
     // further down). Diagnostics only — nothing routes off this string.
     let turnRouteSummary = 'tier=unclassified';
-    // Phase 2 只读期（2026-10-02）：分类器直选的技能 id，carried out of the
-    // classify block for the read-only comparison log after the two-stage await
-    // (both the block's `classification` const and the skill await are
-    // block-scoped, and they sit in different blocks — the classify block ends
-    // above the skill routing section).
-    //   `undefined` = 本轮没下发索引（非 auto / 技能门未开），字段不落台账；
-    //   `null`      = 下发了但分类器没选出（或越界被校验判空）；
-    //   字符串      = 已校验命中索引的 id。
-    // **只读阶段它不生效** —— 真正启用哪个技能仍由下面的 two-stage 决定。
-    let classifySkillId: string | null | undefined;
-    // Phase 4：分类器直选的插件 id 列表，同样 carried out of the classify block ——
+    // Phase 2 只读期的 classifySkillId 声明已随 2026-11-04 修复③一起删除（技能
+    // 索引不再下发，无值可 carry —— 摘除清单见上面分类器块的注释）。
+    // Phase 4：分类器直选的插件 id 列表，carried out of the classify block ——
     // 台账写入点（appendRoutingLedgerEntry）、对比日志与 chatSendParamsValue 的
     // pluginFilter 都在块外，块内看不见。
     //   `undefined` = 本轮没下发插件索引（分类器门未开：非 auto / 手选模型 / 索引为空）；
@@ -8855,6 +8844,9 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // Ledger records the model that actually produced the verdict (the
       // WINNING leg of the race); an all-null race keeps the primary leg's
       // id — that is the leg whose timeout the row's tookMs measures.
+      // 2026-11-04 裁主腿后补充：全 null 行的 model 仍记主腿名，但主腿已不
+      // 参与竞速 —— 该行实际跑的是两把映射键（见 race.legCount），model 字段
+      // 此时只表示「配置的主分类器」，别再拿它对账哪条腿超时。
       if (race.model) tierClassifyModel = race.model;
       const classifyTookMs = tierClassifyRuleHit
         ? 0
@@ -8875,6 +8867,12 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       const nullInheritedTier = !classification && !tierClassifyRuleHit
         ? readLastRoutingVerdictBySession(sessionId).tier
         : null;
+      // ── 2026-11-04 霍佳彤裁决（先记录，不动码）──────────────────────────
+      // 这条「词表与分类判决取并集」的方向已定案为**收回**：判据将来要改为提示词
+      // 并入意图识别（分类器 prompt），不再由本地规则推翻模型判决 —— 保底命中
+      // 41% 已是并行第二判官，不是保底。改法由高静、梦飞出方案，落地前本段
+      // 一字不动（判定本体的决议注释见 directCoworkClassifyRules.ts）。
+      // ──────────────────────────────────────────────────────────────────
       // 【硬规则 · 2026-09-28】长任务形态独立于分类器判决：命中即升档。
       //
       // 旧实现只在分类器**失败**（null）时拿它兜底，于是它被一个可能判错的 LLM
@@ -8924,10 +8922,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // mapped dimension (chitchat, and short-anaphora-tier's
       // 'inherited:strong') — chain order is kept on purpose.
       classifyDimension = resolveDimensionForClassification(classification);
-      // Phase 2 只读期：分类器直选的技能 id（只在下发了索引时存在此键；越界
-      // 已在 directCoworkClassify.toClassification 里判成 null）。carried out
-      // for the ledger row and the comparison log — see the declaration's note.
-      classifySkillId = classification?.skillId;
+      // （2026-11-04 修复③：classifySkillId 赋值已删除 —— classification 里不再
+      // 有 skillId 键，模型即使吐出也不被解析，见 directCoworkClassify。）
       // Phase 4 只读期：分类器直选的插件 id（只在下发了索引时存在此键；越界 / 非
       // 字符串 / 重复已在 directCoworkClassify.toClassification 里剔除干净）。
       // 与技能不同，这里**没有对照组** —— 插件侧不存在 two-stage 那样的既有路由，
@@ -9004,18 +9000,20 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         // 了但 category 无对应维度）。两个写入点（本处与 main.ts direct 通道）必须
         // 同步，否则两通道口径漂移。
         dimension: classifyDimension ?? undefined,
-        // Phase 2 只读期：分类器直选的技能 id。**只读阶段它不生效**，本轮真正
-        // 启用的技能仍来自 two-stage（对比日志在技能 await 之后单独打）。
-        // 缺省 = 本轮没下发索引（非 auto / 技能路由门未开）。**direct 通道刻意
-        // 不写这个字段**：direct 侧没有技能路由、也不下发索引，缺省即「未参与」
-        // —— 这不是两处写入点漂移，别照着「两处必须同步」去补。
-        skillId: classifySkillId,
+        // （2026-11-04 修复③：Phase 2 的 skillId 写入已删除 —— 引擎通道自此
+        // 停写，字段类型保留在 routingLedger只为历史行反序列化。）
         // Phase 4 只读期：分类器直选的插件 id。**只读阶段它不生效** —— 插件工具面
         // 本轮完全没有动。缺省 = 本轮没下发插件索引（分类器门未开 / 索引为空）。
         // **direct 通道刻意不写这个字段**：direct 侧不下发插件索引，缺省即「未参与」
         // —— 与 skillId 同口径，别照着「两处必须同步」去补。
         pluginIds: classifyPluginIds,
         nullReason: classifyNullReason(classification, classifyTookMs, tierClassifyTimeoutMs),
+        // 2026-11-04 费用最小记账：本轮竞速实际发出的腿数（含全灭补跑腿）与单腿
+        // 请求 body 字节数。三腿都计费、败腿 token 照付，但金额原本只能查服务商
+        // 账单 —— 这两个字段把「每轮付几条腿的钱」变成台账可观测（分析文档 §2.4
+        // 成本盲区）。缺省 = 规则层 0ms 路径（没发请求）。
+        raceLegs: race.legCount,
+        raceBodyBytes: race.bodyBytes,
         model: tierClassifyModel,
         tookMs: classifyTookMs,
         tier: wantsStrongTierForTurn ? 'strong' : 'default',
@@ -9254,19 +9252,9 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     if (skillRoutePromise) {
       const skillRouteOutcome = await skillRoutePromise;
       turnSkillIds = skillRouteOutcome.selectedSkillId ? [skillRouteOutcome.selectedSkillId] : [];
-      // Phase 2 只读期一致率观测（2026-10-02）：分类器直选 vs two-stage 的结果
-      // 在这里配对打印，grep 这一条统计匹配率 —— 连续观测 3~5 天、一致率 ≥90%
-      // 才进 Phase 3a 写入切换。放在此处是因为分类台账的写入点在技能 await
-      // **之前**，台账里拿不到 two-stage 的结果，不为此改动台账的 append-only 时序。
-      // ⚠️ 只在**真的下发了技能索引**（classifySkillId !== undefined）的轮次打：
-      // 未下发的轮次两边都是空，计进去会把一致率虚高，让 90% 判据失真。
-      if (classifySkillId !== undefined) {
-        const twoStageSkillId = skillRouteOutcome.selectedSkillId ?? null;
-        console.log(
-          `[SkillRoute][readonly] classify=${classifySkillId ?? 'none'} `
-          + `twoStage=${twoStageSkillId ?? 'none'} match=${classifySkillId === twoStageSkillId}`,
-        );
-      }
+      // （2026-11-04 修复③：Phase 2 的 `[SkillRoute][readonly]` 一致率对照日志已
+      // 删除 —— 一致率 81.6% < 90%，结论已出、Phase 2 观测终止，two-stage 是
+      // 唯一技能选择链路。摘除清单见上面分类器块的注释。）
     }
     let skillCatalogEntryCount: number | null = null;
     let skillCatalogSkillKeys: string[] = [];

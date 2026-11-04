@@ -10,10 +10,13 @@ export type RouteTurnSkillOptions = {
   candidates: TurnSkillIndexEntry[];
   port: number;
   /**
-   * 主腿模型。生产恒为 `resolveClassifyModel()`（deepseek-v4-flash-0731）。
+   * 主腿模型。生产恒为 `resolveClassifyModel()` —— 2026-11-04 起其兜底是
+   * NewAPI 映射键 `ic-model`（算法侧决策：分类器全线不写死具体模型，写死的
+   * deepseek-v4-flash-0731 下线会让这条链路整条炸）。
    *
    * ⚠️ 这只是**第一条腿**，不是「唯一的腿」—— 主腿被网关拒绝时还会按
-   * `fallbackModels` 顺序继续试（见 resolveSkillRouteLegs）。
+   * `fallbackModels` 顺序继续试（见 resolveSkillRouteLegs）。主腿与第一兜底腿
+   * 同键时由 resolveSkillRouteLegs 的去重吸收，不会双发。
    */
   model: string;
   /**

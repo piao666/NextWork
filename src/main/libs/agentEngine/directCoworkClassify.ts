@@ -21,11 +21,9 @@
  */
 import { net } from 'electron';
 
-import type { TurnSkillIndexEntry } from '../../../shared/skillRouting';
 import type { TurnPluginIndexEntry } from '../../../shared/pluginRouting';
 import {
   isAutoFailoverEnabled,
-  normalizeModelIdForFailover,
   resolveNextAutoFailoverModel,
 } from './coworkAutoFailover';
 
@@ -34,33 +32,23 @@ export type DirectComplexity = 'simple' | 'medium' | 'complex' | 'reasoning';
 export type DirectClassification = {
   category: string;
   complexity: DirectComplexity;
-  /**
-   * Phase 2 只读期（2026-10-02）：分类器直选的技能 id。
-   *
-   * ⚠️ **只在传了 `skillIndex` 的调用里出现** —— 没下发索引时整个键不出现。这不是
-   * 洁癖：`directCoworkClassify.test.ts` 有 12 处 `toEqual` 是**整对象**断言，
-   * `toEqual` 会忽略值为 `undefined` 的键，但**不会**忽略显式的 `null` —— 无索引时
-   * 塞一个 `skillId: null` 会让那 12 条全挂。这条「无索引即无键」是它们继续全绿的
-   * 前提，改这里先去看那 12 条。
-   *
-   * 有索引时：必须是索引里**逐字存在**的 id，越界一律记 `null`（详见
-   * `toClassification` 的校验）—— 分类器幻觉出一个不存在的 id 会直接污染
-   * skillFilter，这条硬约束是唯一防线。
-   *
-   * **只读阶段它不生效**：消费点目前只有日志与台账，本轮真正启用的技能仍来自
-   * openclawRuntimeAdapter 的 two-stage。切换写入是 Phase 3a。
-   */
-  skillId?: string | null;
+  /* 2026-11-04 修复③（修复说明 §3.1）：分类器不再下发技能索引、也不再解析
+   *  `skillId` —— 此前的 Phase 2 直选链路整体摘除（依据：Phase 2 一致率
+   *  81.6% < 90% 未转正，详见《意图路由修复说明.md》§3）。two-stage 技能路由
+   *  主轨不受影响。即使模型仍在输出里吐出 skillId 键，解析层也不再读取它
+   *  （防守用例见 directCoworkClassify.test.ts）。历史兼容口径见
+   *  routingLedger.skillId 的停写注释 —— 台账字段保留类型只为历史行反序列化。 */
   /**
    * Phase 4（2026-10-03 只读期 / 2026-10-04 进写入）：分类器直选的插件 id 列表。
+   *  插件侧没有 Two-stage 对照组，`pluginFilter` 是唯一插件路由 —— 所以 2026-11-04
+   *  摘技能索引时这条链路**逐字保留**（修复说明 §3.1 红线）。
    *
-   * 与 `skillId` 走完全相同的纪律，只有两点不同：
+   * 纪律：
    *   - **是数组**：一轮任务可能跨插件域（「查一下天气再发钉钉」要两个），所以
-   *     这里允许多选，去重后截到 `CLASSIFY_PLUGIN_MAX_IDS` 个；没选到 = `[]`，
-   *     而不是 `skillId` 那样的 `null`（单值才需要 null 表达「没选」）。
-   *   - 同样**只在传了 `pluginIndex` 的调用里出现** —— `directCoworkClassify.test.ts`
-   *     那 12 处整对象 `toEqual` 会忽略值为 `undefined` 的键、但**不会**忽略显式
-   *     空数组，所以「无索引即无键」同样是它们继续全绿的前提。
+   *     这里允许多选，去重后截到 `CLASSIFY_PLUGIN_MAX_IDS` 个；没选到 = `[]`。
+   *   - **只在传了 `pluginIndex` 的调用里出现** —— `directCoworkClassify.test.ts`
+   *     的整对象 `toEqual` 会忽略值为 `undefined` 的键、但**不会**忽略显式
+   *     空数组，所以「无索引即无键」是它们继续全绿的前提。
    *
    * **消费**：adapter 把它下发给引擎的 `pluginFilter`，收窄本轮插件工具面 —— 但
    * **只有非空（点名）时才下发**；`[]`（分类器没选到）与 `undefined`（索引未下发）
@@ -92,17 +80,12 @@ export type ClassifyDirectComplexityOptions = {
    * (§十#2) a short/medium prompt resolves well inside 2.5s, and a long
    * deliverable prompt that nulls is caught by the long-task fallback
    * instead of the window).
-   * ⚠️ 带 `skillIndex` 时调用方要显式传 `CLASSIFY_WITH_SKILLS_TIMEOUT_MS` ——
-   * 索引把 prompt 撑大，2500ms 不够。 */
+   * ⚠️ 带 `pluginIndex` 时调用方要显式传 `CLASSIFY_WITH_SKILLS_TIMEOUT_MS` ——
+   * 索引把 prompt 撑大，2500ms 不够。（2026-11-04 修复③后技能索引不再下发，
+   * 这条触发条件只剩插件索引 —— 修复说明 §3.2#14。） */
   timeoutMs?: number;
-  /**
-   * Phase 2（2026-10-02）：本轮可路由的技能索引，与 two-stage 用**同一个池子**
-   * （调用方已滤掉媒体技能，见 openclawRuntimeAdapter 的 routableSkillIndex）。
-   *
-   * 传了才把索引写进 user message、才解析 `skillId`；不传 = 这条链路完全不存在，
-   * 输出与 Phase 2 之前逐字相同。direct 通道与 cron 出口不传。
-   */
-  skillIndex?: readonly TurnSkillIndexEntry[];
+  /* 2026-11-04 修复③：Phase 2 的 `skillIndex` 字段已删除 —— 分类器不再下发
+   *  技能索引、不解析 skillId。此处保留一条注释占位防止误加回来；插件索引见下。 */
   /**
    * Phase 4（2026-10-03 只读期 / 2026-10-04 进写入）：本轮可用的插件索引（只含
    * enabled 的插件，由 pluginManager.listPluginIndexSync 供给；形状见
@@ -116,9 +99,20 @@ export type ClassifyDirectComplexityOptions = {
    * 条件只能是「分类器本轮真的跑了 && 索引非空」。见 openclawRuntimeAdapter 插件段。
    */
   pluginIndex?: readonly TurnPluginIndexEntry[];
+  /**
+   * 2026-11-04 费用最小记账：请求 body 构建完成后把字节长度写进 `value`。
+   * 由 race 层创建一个容器传给每条腿（腿间共享；竞速并发下各腿的 body 只差
+   * model 名，取最大值即代表）。外部调用者不用传 —— 不传则不计量，行为与
+   * 此前完全相同。
+   */
+  requestBytesOut?: { value: number };
+  /** 2026-11-04 修复②（修复说明 §2.2）：跨腿取消信号。胜者 settle 时由 race
+   * 对其余腿触发。外部调用者一般不用传 —— 传入后该腿会同时受此信号与自身
+   * 窗口控制，先到者生效。 */
+  abortSignal?: AbortSignal;
 };
 
-const CLASSIFY_PROMPT = `你是模型路由系统的意图与复杂度分类器。只对「当前请求」输出 JSON，格式 {"category":"...","complexity":"...","skillId":"..."或null,"pluginIds":["..."]或[]}。
+const CLASSIFY_PROMPT = `你是模型路由系统的意图与复杂度分类器。只对「当前请求」输出 JSON，格式 {"category":"...","complexity":"...","pluginIds":["..."]或[]}。
 
 输入分两部分：「历史提问」仅供理解上下文，不是判定对象；「当前请求」才是判定对象。若当前请求是短指代（继续/那这个呢/改成这个呢/再X一次），按它指代的历史提问的真实任务定档；当前请求字面已足够时按它本身判。输入还可能带「会话环境」——说明本会话挂载了技能或数字员工。这只意味着任务可能涉及多步工具编排，是先验不是结论：复杂度仍以当前请求本身为准（挂了技能的会话里发“你好”依然是 simple；布置一个需要多步技能编排的任务则是 complex）。
 
@@ -129,19 +123,9 @@ complexity 枚举：simple（一句话可答）| medium（需组织知识但不�
 
 判断「生成/制作/产出」类任务（做 PPT、写文档、做表格、生成报告、画图、做网页等）时，按「产出物的复杂度」定档，而不是按动作本身的轻重：一份完整的 PPT（多页、结构化、需排版）或一份正式文档/报告，默认 complex；只有产出物极其简单（一句话、一张图、一个极短片段）才可能降为 simple/medium。
 
-skillId 是技能直选：输入带「可用技能」时，从中选出最能执行当前请求的一个 id（短指代「继续/再来一次」按它指代的那件事选）。只要候选名称或简介能够执行用户要求的任务就必须选它；不要因为执行模型当前还没有工具而拒绝（选中技能后才会加载工具与完整说明）。用户没说技能名称、语气随意、要求检查或分析附件，都不是拒绝理由。遵守简介里的排除条件（如「不要用于…」）。只有这些情况输出 null：普通对话与闲聊、不需要任何技能的知识问答、在询问技能本身、或所有候选都与请求无关。**输入没带「可用技能」时一律 null。skillId 必须逐字等于候选 id，绝不编造**；拿不准也用 null。
-
-pluginIds 是插件直选：输入带「可用插件」时，列出**执行当前请求真正需要**的插件 id（最多 3 个，按需要程度排序）。判据与 skillId 一致 —— 只要候选描述说明它能干这件事就算需要，不要因为模型当前还没加载它而拒绝；遵守描述里的排除条件。只有这些情况输出 []（空数组）：输入没带「可用插件」、普通对话与闲聊、不需要任何插件能力的知识问答、或所有候选都与请求无关。**id 必须逐字等于候选，绝不编造**；拿不准就少选或不选，宁缺勿滥。
+pluginIds 是插件直选：输入带「可用插件」时，列出**执行当前请求真正需要**的插件 id（最多 3 个，按需要程度排序）。只要候选描述说明它能干这件事就算需要，不要因为模型当前还没加载它而拒绝；遵守描述里的排除条件。只有这些情况输出 []（空数组）：输入没带「可用插件」、普通对话与闲聊、不需要任何插件能力的知识问答、或所有候选都与请求无关。**id 必须逐字等于候选，绝不编造**；拿不准就少选或不选，宁缺勿滥。
 
 禁止输出分析过程，直接输出 JSON。`;
-
-/**
- * Phase 2 直选纪律的来历（2026-10-02）：上面那段 skillId 规则是从
- * turnSkillRouter.ts 的 ROUTER_PROMPT 搬过来的 —— 那边是 two-stage 的第二段，
- * 实测「弱模型每轮先搜再选」导致时有时无，所以措辞里「必须选它」「不是拒绝理由」
- * 这些强推句是踩过坑的原文，别在压缩 prompt 时删掉。只读期（本轮）它只写日志与
- * 台账，two-stage 照跑，两边结果可逐轮对照。
- */
 
 /**
  * 2026-09-28 算法侧补丁：新增「交付物重量」判据段（「判断『生成/制作/产出』类任务…」
@@ -167,25 +151,20 @@ export const DEFAULT_CLASSIFY_TIMEOUT_MS = 2500;
 const MAX_HISTORY = 2;
 
 /**
- * Phase 2 的独立窗口：带 `skillIndex` 时用它，2500ms 不够。
+ * 带索引时的独立窗口：带 `pluginIndex` 时用它，2500ms 不够。
  *
- * 索引把 user message 从「一两行」撑成「30~80 条技能目录」（见下面的
- * compaction 上限），模型要多读多判再吐三个字段。这条窗口只影响**带索引**的调用
- * —— 不带索引的调用（direct 通道 / 技能门未开 / 非 auto）仍走 DEFAULT。
+ * 索引把 user message 从「一两行」撑成插件目录，模型要多读多判。这条窗口只影响
+ * **带插件索引**的调用 —— 不带索引的调用（direct 通道 / 插件未启用 / 非 auto）
+ * 仍走 DEFAULT。
+ *
+ * 2026-11-04 修复③：技能索引已摘除，此前的触发条件「带 skillIndex 或
+ * pluginIndex」只剩插件索引（修复说明 §3.2#14）。今天测试环境 0 插件 →
+ * 全部分类轮窗口回落 2500ms。
  *
  * ⚠️ 调用点必须把**实际用的窗口**再写回台账的 `tierClassifyTimeoutMs`：
  * `classifyNullReason` 拿它区分「timeout」与「thinking-tail」，写错就误判。
  */
 export const CLASSIFY_WITH_SKILLS_TIMEOUT_MS = 3500;
-
-/** 分类器索引里单条 description 的截断长度。
- *  与 turnSkillRouter 的 320 是**两套**：那边是 shortlist 的输入、测试锁死 320，
- *  改这里不动那边。这里截得更短是因为分类器还要同时干档位与类别两件事，索引只是
- *  附带信息，不占预算。 */
-const CLASSIFY_SKILL_DESC_CHARS = 160;
-/** 索引总量上限（字符）。超出的技能本轮不参与直选 —— 宁可少给，也不把分类器
- *  的 prompt 撑到影响它回答主问题。真实索引 30~80 条 × ≤160 字，正常都在限内。 */
-const CLASSIFY_SKILL_INDEX_CHARS = 12000;
 
 /** Phase 4：插件索引的单条 description 截断长度与总量上限。
  *  与技能那两条是**独立**的（别想着复用）：插件数量少得多（用户装的一般个位数），
@@ -214,10 +193,18 @@ const CLASSIFY_PLUGIN_MAX_IDS = 3;
  * classifier drift with agent model swaps (2026-09-13 ledger line 22: agent
  * moved to qwen3.6-flash → classify also on qwen3.6 → guaranteed timeout —
  * the Step 0 rejected pick, long English thinking vs the 2.5s window).
- * deepseek-v4-flash-0731 is the measured primary (§三 Step 0). Override for
- * experiments: COWORK_DIRECT_CLASSIFY_MODEL.
+ *
+ * 2026-11-04 算法侧决策（用户转述）：分类器**全线不再写死具体模型**，统一绑
+ * NewAPI 映射键 —— 此前的 `deepseek-v4-flash-0731` 是写死的具体模型名，它一旦
+ * 被后端下线，two-stage 技能路由（turnSkillRouter，也走 resolveClassifyModel）
+ * 整条炸掉且客户端无能为力；绑映射键后后端换目标零发版（与两把竞速备腿同一
+ * 思路）。值取第一把键 `ic-model`（与 DIRECT_CLASSIFY_FALLBACK_MODEL 同键：
+ * 同一个键在竞速里既是「主腿名」也是「第一备腿」，重合由 resolveRaceLegs 的
+ * 去重吸收，不会双发）。
+ *
+ * Override for experiments: COWORK_DIRECT_CLASSIFY_MODEL.
  */
-export const DIRECT_CLASSIFY_MODEL = 'deepseek-v4-flash-0731';
+export const DIRECT_CLASSIFY_MODEL = 'ic-model';
 
 /** Classifier model with the env override applied (empty env → default). */
 export function resolveClassifyModel(): string {
@@ -269,6 +256,27 @@ export function resolveClassifyFallbackModels(): string[] {
 }
 
 /**
+ * 2026-11-04 修复①（依据《意图路由分析_skill.md》§六结论 4）+ 算法侧追补：
+ * 竞速**恒为两腿**（ic-model / ic-model-bk），不做 env 可配置——
+ * - 旧固定主腿 `deepseek-v4-flash-0731` 在 11-03 全天 125 轮只赢 5 轮（4%），
+ *   纯陪跑烧钱，已退役；
+ * - 同日算法侧决策：`resolveClassifyModel()` 的兜底也换成映射键 `ic-model`
+ *   （分类器全线不写死具体模型）—— 主腿名与第一备腿同键，重合由
+ *   resolveRaceLegs 的去重吸收，竞速自然两腿；
+ * - 要临时加腿做实验用 `COWORK_DIRECT_CLASSIFY_MODEL` / FALLBACK 两个 env
+ *   注入（它们是测试注入通道，不是形态开关）。
+ *
+ * 影响面说清楚：
+ * - 全灭后的链上补跑（resolveNextAutoFailoverModel）不受影响 —— 走 default
+ *   链，补跑候选与改动前完全相同；usedModels 仍含主腿名，tried 排除语义不变；
+ * - 主腿目录预检（不在目录 → 换链候选）随写死主腿一起退役：两把映射键本就
+ *   豁免预检（不在平台目录是常态，见 race docblock），主腿=键后预检只会
+ *   把活腿错换成链候选。
+ * - two-stage 技能路由不受影响（它走 resolveSkillRouteLegs，主腿与兜底腿
+ *   同样去重）。
+ */
+
+/**
  * Env-injected extra request-body fields for the classifier (§十#3
  * experiment hook: which thinking-disable parameter the MaaS gateway
  * honors has to be measured, e.g.
@@ -296,6 +304,15 @@ export type ClassifyDirectRaceResult = {
   classification: DirectClassification | null;
   /** Winning leg's model ('' when every leg failed). */
   model: string;
+  /** 2026-11-04 费用最小记账（分析文档 §2.4 成本盲区）：本轮竞速实际发出的
+   *  腿数。三腿都计费、败腿 token 照付，但系统内原本零记账 —— 这个字段让
+   *  「每轮付几条腿的钱」从服务商账单问题变成台账可观测问题。缺省 = 调用方
+   *  没走 race（规则层 hit 等 0ms 路径）。 */
+  legCount?: number;
+  /** 同上：单腿请求 body 的字节数（腿与腿之间只差 model 名，量一条即代表
+   *  全部）。`requestBytesOut` 容器由 race 层创建并注入每条腿 —— 胜腿先到时
+   *  败腿可能还没构建完 body，这里记的是**已构建过**的最大值，仍够对账用。 */
+  bodyBytes?: number;
 };
 
 /** Race options: the single-leg options plus the live model-catalog
@@ -310,16 +327,13 @@ export type ClassifyDirectRaceOptions = ClassifyDirectComplexityOptions & {
 
 /**
  * Classifier race (0914 领导评审#2/#3): the primary and every fallback leg
- * fire CONCURRENTLY with the same window; the first VALID verdict wins.
- * Losing legs are left to their own timeout abort — the race window bounds
- * them, no cross-leg cancellation needed. Never rejects.
+ * fire CONCURRENTLY with the same window; the first VALID verdict wins, and
+ * the moment it settles the losing legs are aborted (2026-11-04 修复② —
+ * before that they were left to their own timeout abort; see runRaceLegs).
+ * Never rejects.
  *
  * 2026-09-17 failover chaining (leader follow-up to "auto 模式不能写死，
  * 需要有保底" — the classifier's legs are no longer hard-wired):
- * - Catalog pre-check: the PRIMARY leg missing from the snapshot (retired
- *   server-side, the "后端把模型关了" case) is replaced by the next live
- *   candidate from the auto-failover default chain BEFORE the race fires —
- *   a dead leg would otherwise burn its HTTP-error path every single turn.
  * - Both legs null (429/overload double-hit or no snapshot) → exactly ONE
  *   more single-leg attempt on the next untried chain candidate. One, not
  *   the whole chain: each extra leg costs a full classify window (2.5s) of
@@ -329,15 +343,19 @@ export type ClassifyDirectRaceOptions = ClassifyDirectComplexityOptions & {
  *   COWORK_AUTO_FAILOVER=0 disables the chaining (incident rollback, the
  *   same switch as the main-conversation failover).
  *
- * 2026-10-27 — two changes, both from the doubao retirement:
- * - THREE legs: primary + two backend mapping keys (see the constants above).
- * - Fallback legs are EXEMPT from the catalog pre-check. They are keys the
- *   backend maintains; being absent from the platform model list is their
- *   NORMAL state, not evidence of retirement. Measured that day: the gateway
- *   answered `ic-model` with HTTP 200 (mapping to qwen3.5-flash) while the
- *   list carried no such id — the pre-check was silently swapping a live leg
- *   for a default-chain candidate, so the key never got used at all. Only the
- *   PRIMARY leg is still pre-checked.
+ * 2026-10-27 — from the doubao retirement: fallback legs became backend
+ * MAPPING KEYS (ic-model / ic-model-bk). Being absent from the platform
+ * model list is their NORMAL state, not evidence of retirement — measured
+ * that day the gateway answered `ic-model` with HTTP 200 while the list
+ * carried no such id.
+ *
+ * 2026-11-04 修复① — the catalog pre-check is RETIRED along with the
+ * hard-wired primary (deepseek-v4-flash-0731): every leg is now a mapping
+ * key (the primary name is resolveClassifyModel()'s default = the first
+ * key), all exempt from the pre-check. `availableModelIds` survives only
+ * as the chain-retry candidate filter. Two legs, no env shape switch
+ * (user decision 2026-11-04); experimental legs go through
+ * COWORK_DIRECT_CLASSIFY_MODEL / FALLBACK.
  */
 export async function classifyDirectComplexityRace(
   options: ClassifyDirectRaceOptions,
@@ -346,16 +364,24 @@ export async function classifyDirectComplexityRace(
   const availableModelIds = options.availableModelIds && options.availableModelIds.size > 0
     ? options.availableModelIds
     : null;
-  const { legs, usedModels } = resolveRaceLegs(options.model, fallbackModels, availableModelIds);
+  // 2026-11-04 修复①：竞速恒两腿 —— 主腿名（resolveClassifyModel 的兜底）
+  // 与第一映射键同键，重合由 resolveRaceLegs 去重吸收（依据与取舍见其 docblock）。
+  const { legs, usedModels } = resolveRaceLegs(options.model, fallbackModels);
   // Both legs retired with no live replacement on the chain: nothing to
   // fire. Return the honest all-null shape (callers fall to the default
   // tier) instead of hanging on an empty race.
   if (!legs.length) {
     return { classification: null, model: '' };
   }
-  const result = await runRaceLegs(legs, options);
+  // 费用记账容器：腿内构建 body 后回写长度，race 出口带进结果。
+  const requestBytesOut: { value: number } = { value: 0 };
+  const result = await runRaceLegs(legs, { ...options, requestBytesOut });
+  const raceTelemetry: Pick<ClassifyDirectRaceResult, 'legCount' | 'bodyBytes'> = {
+    legCount: legs.length,
+    bodyBytes: requestBytesOut.value,
+  };
   if (result.classification || !isAutoFailoverEnabled()) {
-    return result;
+    return { ...result, ...raceTelemetry };
   }
   const chainedModel = resolveNextAutoFailoverModel({
     tier: 'default',
@@ -363,76 +389,80 @@ export async function classifyDirectComplexityRace(
     availableModelIds,
   });
   if (!chainedModel) {
-    return result;
+    return { ...result, ...raceTelemetry };
   }
-  const chained = await classifyDirectComplexity({ ...options, model: chainedModel });
-  return chained ? { classification: chained, model: chainedModel } : result;
+  const chained = await classifyDirectComplexity({ ...options, model: chainedModel, requestBytesOut });
+  // 补跑腿也是计费请求：legCount +1，bodyBytes 取容器现值（补跑与竞速同 body 尺寸）。
+  const chainedTelemetry: Pick<ClassifyDirectRaceResult, 'legCount' | 'bodyBytes'> = {
+    legCount: legs.length + 1,
+    bodyBytes: requestBytesOut.value,
+  };
+  return chained
+    ? { classification: chained, model: chainedModel, ...chainedTelemetry }
+    : { ...result, ...chainedTelemetry };
 }
 
 /**
- * Resolve the legs the race actually fires. Without a snapshot the legs run
- * as configured (a dead leg fails fast on its HTTP error and the others
- * cover; the post-race chain retry still applies). With a snapshot, the
- * PRIMARY leg absent from the catalog is replaced by the next live
- * default-chain candidate — the replacement, not the dead name, is what gets
- * called. Fallback legs are never pre-checked: they are backend mapping keys,
- * absent from the platform list by design (see the race docblock above).
+ * Resolve the legs the race actually fires.
+ *
+ * 2026-11-04 修复①后的形态：主腿名默认是 `resolveClassifyModel()` 的兜底
+ * （映射键 `ic-model`），与第一备腿同键 —— 去重后竞速恒为两腿。**没有 env
+ * 形态开关**（两腿/三腿不可配置，用户裁决 2026-11-04）；实验加腿走
+ * COWORK_DIRECT_CLASSIFY_MODEL / FALLBACK 注入。
+ *
+ * 目录预检已随写死主腿一起退役：主腿=映射键后不在平台目录是常态（见 race
+ * docblock 的豁免由来），预检只会把活腿错换成 default 链候选。`availableModelIds`
+ * 仍然喂给全灭后的链补（resolveNextAutoFailoverModel）做候选过滤 —— 那是它的
+ * 剩余职责。
+ *
+ * `usedModels` 喂链补的 tried 排除：每条真发过（或将要发）的腿必须被排除。
+ * 主腿名即使与备腿重合也留在列表里 —— 重合无害（Set 去重），语义上「主腿
+ * 参与 tried」与三腿时代一致。
  */
 function resolveRaceLegs(
   primaryModel: string,
   fallbackModels: readonly string[],
-  availableModelIds: ReadonlySet<string> | null,
 ): { legs: string[]; usedModels: string[] } {
   const dedupe = (models: string[]): string[] => [...new Set(models.filter(Boolean))];
   // Drop blanks and any fallback that merely repeats the primary.
   const fallbacks = dedupe(fallbackModels.filter(model => model !== primaryModel));
-  if (!availableModelIds) {
-    const legs = dedupe([primaryModel, ...fallbacks]);
-    return { legs, usedModels: legs };
-  }
-  const inCatalog = (model: string): boolean =>
-    availableModelIds.has(normalizeModelIdForFailover(model));
-  const livePrimary = inCatalog(primaryModel)
-    ? primaryModel
-    : resolveNextAutoFailoverModel({
-        tier: 'default',
-        triedModels: [primaryModel, ...fallbackModels],
-        availableModelIds,
-      }) ?? '';
-  // usedModels feeds the post-race chain retry: every leg that actually
-  // ran (or was about to) must be excluded, so the retry never re-selects
-  // a known-dead model. The dead names stay in the list too — harmless
-  // when a catalog filter exists, load-bearing when it does not.
-  return {
-    legs: dedupe([livePrimary, ...fallbacks]),
-    usedModels: dedupe([primaryModel, ...fallbackModels, livePrimary]),
-  };
+  const legs = dedupe([primaryModel, ...fallbacks]);
+  return { legs, usedModels: legs };
 }
 
-/** The concurrent two-leg race itself (0914 评审#2 mechanics, unchanged). */
+/** The concurrent race itself (0914 评审#2 mechanics). Leg count is decided
+ * by the caller (2026-11-04 修复①起恒两腿 —— 主腿=映射键与第一备腿重合，
+ * 见 resolveRaceLegs 的 docblock；实验加腿走 env 注入，无形态开关)。
+ *
+ * 2026-11-04 修复②（修复说明 §2.2）：胜者出、败腿即停 —— 每腿一个
+ * AbortController，第一条合法判决 settle 时立即 abort 其余腿（此前败腿只能
+ * 等自己的窗口或自身 JSON 完成）。 */
 async function runRaceLegs(
   models: string[],
   options: ClassifyDirectComplexityOptions,
 ): Promise<ClassifyDirectRaceResult> {
-  const legs = models.map(model =>
-    classifyDirectComplexity({ ...options, model })
+  const controllers = models.map(() => new AbortController());
+  const legs = models.map((model, i) =>
+    classifyDirectComplexity({ ...options, model, abortSignal: controllers[i].signal })
       .then(classification => ({ classification, model })),
   );
   return new Promise<ClassifyDirectRaceResult>((resolve) => {
     let pending = legs.length;
     let settled = false;
-    for (const leg of legs) {
+    legs.forEach((leg, i) => {
       void leg.then(({ classification, model }) => {
         if (settled) return;
         if (classification) {
           settled = true;
+          // ★ 修复②：胜者 settle，其余腿立即取消（胜者自己的 controller 不需要再动）。
+          controllers.forEach((c, j) => { if (j !== i) c.abort(); });
           resolve({ classification, model });
         } else if (--pending === 0) {
           settled = true;
           resolve({ classification: null, model: '' });
         }
       });
-    }
+    });
   });
 }
 
@@ -473,43 +503,15 @@ export function buildSkillContextHint(input: {
 }
 
 /**
- * Phase 2：把技能索引压成一段给分类器的文本，同时返回**实际下发出去**的 id 集合。
- *
- * 两个返回值缺一不可：`text` 进 user message，`ids` 是 `skillId` 的校验白名单。
- * 校验必须用「模型真看到的那批」而不是完整索引 —— 被总量上限截掉的技能模型没
- * 见过，它若吐出那个 id 只能是瞎猜，该判 null。
- */
-function buildSkillCatalog(index: readonly TurnSkillIndexEntry[]): {
-  text: string;
-  ids: Set<string>;
-} {
-  const lines: string[] = [];
-  const ids = new Set<string>();
-  let used = 0;
-  for (const entry of index) {
-    const id = typeof entry?.id === 'string' ? entry.id.trim() : '';
-    if (!id || ids.has(id)) continue;
-    const name = typeof entry?.name === 'string' ? entry.name.replace(/\s+/g, ' ').trim() : '';
-    const description = typeof entry?.description === 'string'
-      ? entry.description.replace(/\s+/g, ' ').trim().slice(0, CLASSIFY_SKILL_DESC_CHARS)
-      : '';
-    // id：名称 — 简介。名称/简介缺失时任一段自动省略，不留下空壳符号。
-    const line = `- ${id}${name ? `：${name}` : ''}${description ? ` — ${description}` : ''}`;
-    if (used + line.length + 1 > CLASSIFY_SKILL_INDEX_CHARS) break;
-    used += line.length + 1;
-    lines.push(line);
-    ids.add(id);
-  }
-  return { text: lines.length ? `【可用技能】\n${lines.join('\n')}` : '', ids };
-}
-
-/**
  * Phase 4：把插件索引压成一段给分类器的文本，同时返回**实际下发出去**的 id 集合。
  *
- * 与 buildSkillCatalog 同构，两处差别：插件条目只有 {id, description}（没有 name，
- * 理由见 TurnPluginIndexEntry 的注释），所以行格式是 `- id — 描述`；总量上限更小。
+ * （2026-11-04 修复③：同构的 buildSkillCatalog 已随技能索引一起删除——
+ * 修复说明 §3.2#10；此函数保留，插件链路是 §3.1 红线。）
  *
- * 与技能同理，`ids` 必须是「模型真看到的那批」—— 被总量上限截掉的插件模型没见过，
+ * 插件条目只有 {id, description}（没有 name，理由见 TurnPluginIndexEntry 的
+ * 注释），所以行格式是 `- id — 描述`；总量上限独立。
+ *
+ * `ids` 必须是「模型真看到的那批」—— 被总量上限截掉的插件模型没见过，
  * 它若吐出那个 id 只能是瞎猜，该丢掉。
  */
 function buildPluginCatalog(index: readonly TurnPluginIndexEntry[]): {
@@ -537,17 +539,16 @@ function buildPluginCatalog(index: readonly TurnPluginIndexEntry[]): {
 
 function buildClassifyUserMessage(
   options: ClassifyDirectComplexityOptions,
-  skillCatalogText: string,
   pluginCatalogText: string,
 ): string {
   const history = (options.historyUserMessages ?? [])
     .filter((h) => typeof h === 'string' && h.trim())
     .slice(-MAX_HISTORY);
   const hint = options.skillContextHint?.trim();
-  // No hint and no history and no skill catalog → the bare prompt (historical
-  // contract: plain sessions see exactly the current request text). Phase 2
-  // 的索引块同样走「没有就别拼」的路子，不带索引的调用与改动前逐字相同。
-  if (!hint && !history.length && !skillCatalogText && !pluginCatalogText) return options.prompt;
+  // No hint and no history and no plugin catalog → the bare prompt (historical
+  // contract: plain sessions see exactly the current request text).
+  // （2026-11-04 修复③：此前的 skillCatalogText 分支已随技能索引摘除。）
+  if (!hint && !history.length && !pluginCatalogText) return options.prompt;
   const blocks: string[] = [];
   if (hint) {
     blocks.push(`【会话环境】${hint}`);
@@ -558,11 +559,6 @@ function buildClassifyUserMessage(
   }
   blocks.push(`当前请求：${options.prompt}`);
   // 索引放最后：它是「可选的资源清单」，夹在判定对象和历史之间会干扰阅读。
-  if (skillCatalogText) {
-    blocks.push(skillCatalogText);
-  }
-  // 插件索引紧随技能索引 —— 两块都是「可选资源清单」，放一起才不会打断对判定
-  // 对象的阅读（这条顺序纪律见上一段的注释）。
   if (pluginCatalogText) {
     blocks.push(pluginCatalogText);
   }
@@ -576,7 +572,7 @@ function buildClassifyUserMessage(
  */
 function extractFirstJsonObject(
   text: string,
-): { category?: unknown; complexity?: unknown; skillId?: unknown; pluginIds?: unknown } | null {
+): { category?: unknown; complexity?: unknown; pluginIds?: unknown } | null {
   const start = text.indexOf('{');
   if (start < 0) return null;
   let depth = 0;
@@ -615,16 +611,18 @@ export async function classifyDirectComplexity(
   options: ClassifyDirectComplexityOptions,
 ): Promise<DirectClassification | null> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_CLASSIFY_TIMEOUT_MS;
-  // Phase 2：索引只在本轮传了 `skillIndex` 时存在。`text` 空 = 没索引，后面既不
-  // 拼进 user message、也不解析 skillId，输出与改动前逐字相同。
-  const skillCatalog = buildSkillCatalog(options.skillIndex ?? []);
-  const skillIds = skillCatalog.text ? skillCatalog.ids : null;
-  // Phase 4：同一套纪律 —— 没传 pluginIndex 就没有 catalog text，后面既不拼进
-  // user message、也不解析 pluginIds，输出与改动前逐字相同。两条链互不依赖：
-  // 只下发技能索引是合法状态（插件侧还没有门，见 pluginIndex 的注释）。
+  // Phase 4：没传 pluginIndex 就没有 catalog text，后面既不拼进 user message、
+  // 也不解析 pluginIds，输出与改动前逐字相同。
+  // （2026-11-04 修复③：Phase 2 的 skillCatalog/skillIds 已随技能索引摘除。）
   const pluginCatalog = buildPluginCatalog(options.pluginIndex ?? []);
   const pluginIds = pluginCatalog.text ? pluginCatalog.ids : null;
   const controller = new AbortController();
+  // 2026-11-04 修复②：外部跨腿取消信号联到本腿 controller（先于任何 I/O）。
+  // abort 后 reader.read()/fetch 抛错 → 既有 catch → return null，无需新错误路径。
+  if (options.abortSignal) {
+    if (options.abortSignal.aborted) controller.abort();
+    else options.abortSignal.addEventListener('abort', () => controller.abort(), { once: true });
+  }
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   // Diag switch: turn on with CR_CLASSIFY_DIAG=1 to see where time goes
   // (headers / first chunk / chunk count / abort reason).
@@ -659,9 +657,14 @@ export async function classifyDirectComplexity(
       ...(options.extraBody ?? {}),
       messages: [
         { role: 'system', content: CLASSIFY_PROMPT },
-        { role: 'user', content: buildClassifyUserMessage(options, skillCatalog.text, pluginCatalog.text) },
+        { role: 'user', content: buildClassifyUserMessage(options, pluginCatalog.text) },
       ],
     });
+    // 2026-11-04 费用记账：并发竞速下各腿共用容器，取 max（胜腿先到时败腿可能
+    // 尚未构建完 body，覆盖写会把值写小）。腿间 body 只差 model 名，量一条即代表。
+    if (options.requestBytesOut) {
+      options.requestBytesOut.value = Math.max(options.requestBytesOut.value, body.length);
+    }
     const response = await net.fetch(`http://127.0.0.1:${options.port}/v1/chat/completions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
@@ -696,13 +699,13 @@ export async function classifyDirectComplexity(
         if (parsed) {
           diagLog(`balanced JSON found chunks=${chunkCount} chars=${text.length} → abort`);
           controller.abort();
-          return toClassification(parsed, skillIds, pluginIds);
+          return toClassification(parsed, pluginIds);
         }
       }
     }
     const parsed = extractFirstJsonObject(text);
     diagLog(`stream end chunks=${chunkCount} chars=${text.length} parsed=${Boolean(parsed)}`);
-    return parsed ? toClassification(parsed, skillIds, pluginIds) : null;
+    return parsed ? toClassification(parsed, pluginIds) : null;
   } catch (err) {
     diagLog(`abort/err chunks=${chunkCount} chars=${text.length} name=${(err as { name?: string })?.name ?? 'unknown'}`);
     return null; // timeout / network / stream error → silent fallback
@@ -728,27 +731,23 @@ export async function classifyDirectComplexity(
 }
 
 /**
- * 解析结果 → 分类结论。`skillIds` / `pluginIds` 是两条**独立**的校验白名单，
- * 各自可以为 `null`（= 本轮没下发那一类索引）：
- * - `null` = **整个键不出现**（既有 12 处整对象 `toEqual` 继续全绿的前提，
- *   见 DirectClassification 里 skillId / pluginIds 各自的注释）；
+ * 解析结果 → 分类结论。`pluginIds` 是插件直选的校验白名单：
+ * - `null` = **整个键不出现**（本轮没下发插件索引 —— 整对象 `toEqual` 断言
+ *   继续全绿的前提，见 DirectClassification 里 pluginIds 的注释）；
  * - 传了集合 = 本轮下发了索引 → 值必须是集合里**逐字存在**的 id，越界（幻觉 /
- *   拼错 / 大小写偏差）一律剔除。这是防幻觉 id 污染 skillFilter / 插件工具面的
- *   唯一防线，放宽它等于把校验交给模型。
+ *   拼错 / 大小写偏差）一律剔除。这是防幻觉 id 污染 pluginFilter 的唯一防线，
+ *   放宽它等于把校验交给模型。
  *
- * ⚠️ 两条链**不得互相短路**：只下发技能索引是合法状态（插件侧还没有门，见
- * pluginIndex 的注释），所以不能照早先 `if (!skillIds) return classification;`
- * 那种写法照抄一份 —— 那会让「有技能索引、没插件索引」的轮次里 pluginIds 永远不
- * 被处理。改成两个独立 if。
+ * 2026-11-04 修复③：`skillIds` 参数与 skillId 分支已删除 —— 模型即使仍在输出里
+ * 吐出 `skillId` 键也不解析、不透传（防守用例见 test）。插件链路逐字保留
+ * （修复说明 §3.1 红线：插件侧没有 Two-stage 对照组）。
  */
 function toClassification(
   parsed: {
     category?: unknown;
     complexity?: unknown;
-    skillId?: unknown;
     pluginIds?: unknown;
   },
-  skillIds: ReadonlySet<string> | null,
   pluginIds: ReadonlySet<string> | null,
 ): DirectClassification | null {
   const complexity = parsed.complexity;
@@ -759,12 +758,8 @@ function toClassification(
     complexity: complexity as DirectComplexity,
     category: category.trim(),
   };
-  if (skillIds) {
-    const rawSkillId = typeof parsed.skillId === 'string' ? parsed.skillId.trim() : '';
-    classification.skillId = rawSkillId && skillIds.has(rawSkillId) ? rawSkillId : null;
-  }
   if (pluginIds) {
-    // 非数组（模型吐了 null / 字符串 / 缺键）一律当「没选到」—— 与 skillId 越界
+    // 非数组（模型吐了 null / 字符串 / 缺键）一律当「没选到」—— 与越界
     // 同一种处理：宁可空，不给一个没校验过的值。
     const raw = Array.isArray(parsed.pluginIds) ? parsed.pluginIds : [];
     const picked: string[] = [];

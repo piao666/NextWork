@@ -2482,6 +2482,8 @@ const prewarmTokenProxyUpstream = (port: number): void => {
       // no longer the agent modelRef (2026-09-13 drift fix: an agent model
       // swap dragged the classifier onto qwen3.6, which always timed out).
       // Fixed model also means no waiting for the agent config to land.
+      // (2026-11-04: resolveClassifyModel's default is now the NewAPI mapping
+      // key `ic-model` — no hard-wired concrete model anywhere in classify.)
       // Per-model routing warmth, not just the TLS/TCP layer. Gives up
       // silently (offline / not logged in — the user's first real request
       // surfaces it).
