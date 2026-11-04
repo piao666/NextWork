@@ -45,17 +45,45 @@ const MEDIA_GENERATION_ACTION_PATTERN = /生成|制作|创建|创作|画(?:一|�
 const EXPLICIT_MEDIA_GENERATION_PATTERN = /生图|文生图|图生图|图片生成|图像生成|视频生成|文生视频|图生视频|画画|画个/i;
 
 /**
+ * 句边界（2026-11-03 收紧用）。刻意**不含**逗号顿号：中文一句可以拉得很长，
+ * 「帮我生成一张粉色沙滩大海的图片」这类真请求中间没有句读，整句是一个段。
+ */
+const SENTENCE_BOUNDARY_PATTERN = /[。！？!?；;\n]+/;
+
+/**
  * 本轮用户措辞是不是在要求生图/生视频。2026-10-10 起对外导出：main.ts 的媒体轮
  * 判定（src/main/mediaTurnModelRouting.ts）复用它来决定「本轮由哪个模型驱动」。
  *
  * ⚠️ 作用域纪律（同 mediaGenerationPolicy.ts 里那段「别再往那张词表加词」）：
  * 这里的判据**只**回答「这一轮要不要走媒体生成」，**不得**用来决定媒体技能对模型
  * 是否可见（那条判据是 prefersPlatformMediaTools，刻意不看措辞）。词表也不要加词。
+ *
+ * ## 2026-11-03：共现收紧为**同句**
+ *
+ * 旧版是两条正则**全文各测一次**（OUTPUT 命中 ∧ ACTION 命中即媒体轮）。真机报障
+ * （研学任务会话 c6413b03，2026-11-02）：用户手选 kimi-k3，发了一条 3681 字的
+ * 「根据检查结果修正知行研学平台」长文 —— 检查清单里有「**图片**与热点使用同一
+ * 坐标基准」、成果要求里有「至少**制作**一份示例作品」、还有「本地规则**生成**」，
+ * 三处词分属不同句子，全文共现判成了媒体轮 → 按 2026-10-10 媒体轮纪律忽略手选、
+ * 由 agent 默认模型（deepseek-v4.1-flash-1017）驱动 → 上游 500 整轮失败，用户看到
+ * 的报错模型与自己选的 kimi-k3 对不上。长业务文本几乎必然同时命中两组词，这个
+ * 误伤是结构性的。
+ *
+ * 修法：OUTPUT 与 ACTION 必须**落在同一句**（按 SENTENCE_BOUNDARY_PATTERN 切段），
+ * 显式短语（生图/文生图/画个…）仍全文匹配。真请求「生成一张粉色沙滩大海的图片」
+ * 「画个卡通头像」天然同句；检查清单式的长文里两个词隔着句号，不再误判。词表一个
+ * 没加，只是收紧了共现结构。
  */
-export const hasMediaGenerationIntent = (userPrompt?: string): boolean =>
-  typeof userPrompt === 'string'
-  && (EXPLICIT_MEDIA_GENERATION_PATTERN.test(userPrompt)
-    || (MEDIA_OUTPUT_PATTERN.test(userPrompt) && MEDIA_GENERATION_ACTION_PATTERN.test(userPrompt)));
+export const hasMediaGenerationIntent = (userPrompt?: string): boolean => {
+  if (typeof userPrompt !== 'string') return false;
+  if (EXPLICIT_MEDIA_GENERATION_PATTERN.test(userPrompt)) return true;
+  for (const sentence of userPrompt.split(SENTENCE_BOUNDARY_PATTERN)) {
+    if (MEDIA_OUTPUT_PATTERN.test(sentence) && MEDIA_GENERATION_ACTION_PATTERN.test(sentence)) {
+      return true;
+    }
+  }
+  return false;
+};
 
 export const buildMediaGenerationTurnInstruction = (
   selection?: CoworkMediaSelection,
