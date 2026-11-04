@@ -617,6 +617,47 @@ export function looksLikeDeferredExecutionPromise(text: string): boolean {
 }
 
 /**
+ * 「半句截断」判据（2026-11-04 客户机 pleec 现场，会话 3d5a3f6a，kimi-k3）。
+ *
+ * 现场两轮连断：13:10 那轮可见文本 91 字符，停在
+ *   「参照 LAP 的框架逻辑与视觉体系，设计渠道合作伙伴拓展手册（CPP）。框架按渠道
+ *    业务重构：伙伴开发漏斗、两类渠道权益对照、……——这些是 LAP 没有」
+ * 13:14 那轮（用户手动发「继续？」后）只剩 27 字符，停在
+ *   「上一轮回复被截断，文件还没落地——现在立即产出。写渠道」
+ * 两轮都是**零 tool call**、stopReason=stop、isError=false、无错误文本 —— 上游
+ * completions 流中途断流却干净收流（token proxy 记 late_completion_after_
+ * downstream_close，13:10 那次上游推了 174 秒、4045 个事件），整轮以「正常完成」
+ * 静默收工，用户看到「聊着聊着不说话了 / 任务结束了」。
+ *
+ * 1103 那道 ZERO_TOOL_DEFERRED_PROMISE_MIN_CHARS 防线覆盖不到这个形态：门槛要可见
+ * 文本 ≥1000 字符且尾部命中将来时承诺词 —— 现场只有 91/27 字符，且断句残片里没有
+ * 「让我 / 先…」。所以这里补第二条文本判据：**末字符不是任何合法收尾**。
+ *
+ * 完整答案极少停在半句：句读（。！？…）、封口（括号/引号/书名号）、markdown 结构
+ * （围栏 / 表格竖线 / 强调星号）都是「合法收尾」；反之，停在裸汉字 / 裸字母 / 数字 /
+ * 破折号上，几乎只有「流被掐断」一种解释。配套两道误伤闸：
+ *   1. 尾窗出现完成态标记（同承诺句排除表的口径）→ 是收工总结丢了句号，不算截断；
+ *   2. 可见文本长度下限由调用点（ZERO_TOOL_MID_SENTENCE_MIN_CHARS）把守 ——
+ *      「可以」「好的」这类无句读短答复不该白追一轮。
+ * 「，」「、」「：」**刻意不算**合法收尾：它们本身承诺还有下文，停在那里就是断。
+ */
+const MID_SENTENCE_TRUNCATION_TAIL_WINDOW = 160;
+/** 合法收尾字符 —— 句读、封口、markdown 结构。停在别的字符上一律按半句截断处理。 */
+const MID_SENTENCE_TRUNCATION_ACCEPTABLE_ENDINGS =
+  /[。．！？!?…；;.)）」』"'’”】\]}>|*_`~#]/;
+/** 完成态标记 —— 收工总结丢了句号的形态，与 DEFERRED_PROMISE_COMPLETION_MARKERS 同口径。 */
+const MID_SENTENCE_TRUNCATION_COMPLETION_MARKERS =
+  /(?:已完成|已全部|已经完成|完成了|搞定了|做好了|已交付|已保存|已生成|已更新|已输出|全部完成|完毕|以上就是|如上所述)/;
+
+export function looksLikeMidSentenceTruncation(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  const tail = trimmed.slice(-MID_SENTENCE_TRUNCATION_TAIL_WINDOW);
+  if (MID_SENTENCE_TRUNCATION_COMPLETION_MARKERS.test(tail)) return false;
+  return !MID_SENTENCE_TRUNCATION_ACCEPTABLE_ENDINGS.test(trimmed.slice(-1));
+}
+
+/**
  * 「谎称已经落盘」判据（2026-10-29 客户机 23265 现场）。
  *
  * 现场（会话 ed3e0f60，「数据跨境流动规定」调研）：第一轮 15:57:49 起跑，全程只用了

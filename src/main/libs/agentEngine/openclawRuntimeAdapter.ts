@@ -215,6 +215,7 @@ import {
   isOfflineNetworkFailure,
   isTurnRecoveryEnabled,
   looksLikeDeferredExecutionPromise,
+  looksLikeMidSentenceTruncation,
   looksLikeUnbackedFileWriteClaim,
   resolveTurnRecoveryMaxSteps,
   resolveTurnRetryPlan,
@@ -4385,6 +4386,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    * 与 looksLikeDeferredExecutionPromise 既有「取窄更安全」的取舍一致。
    */
   private static readonly ZERO_TOOL_DEFERRED_PROMISE_MIN_CHARS = 1_000;
+  /**
+   * 「半句截断」防线的零工具轮最小可见文本长度（2026-11-04 客户机 pleec 现场新增）：
+   * 见 coworkTurnRecovery 的 looksLikeMidSentenceTruncation。现场两轮是 91 / 27 字符；
+   * 下限取 20 —— 「可以」「好的，收到」这类无句读的短答复都不到 20 字，不该白追一轮，
+   * 而真被掐断的半句再短也几乎不会低于这个数（13:14 现场那句只剩 27 字符仍过线）。
+   * 与 ZERO_TOOL_DEFERRED_PROMISE_MIN_CHARS 一样，宁可漏判少追一轮，不可给完整
+   * 短答复白追一轮。
+   */
+  private static readonly ZERO_TOOL_MID_SENTENCE_MIN_CHARS = 20;
   private static readonly GATEWAY_SESSION_DELETE_TIMEOUT_MS = 5_000;
   private static readonly PLAN_MODE_SAFETY_RECOVERY_AFTER_ABORT_FALLBACK_MS = 10_000;
   private static readonly PLAN_MODE_SAFETY_RECOVERY_AFTER_LIFECYCLE_END_MS = 1_500;
@@ -16936,6 +16946,35 @@ this.logAssistantModelLabel(
       }
       console.warn(
         '[OpenClawRuntime] a turn ended on a deferred-execution promise but no auto-retry took over; '
+        + 'completing it as-is.',
+        `sessionId=${sessionId}`,
+        `runId=${payload.runId ?? turn.runId}`,
+        `visibleTextLen=${visibleFinalTextForDecision.trim().length}`,
+      );
+    }
+
+    // 2026-11-04（客户机 pleec，会话 3d5a3f6a，kimi-k3）：上面那条 1103 防线拦不到的
+    // 形态 —— 零工具轮的可见文本停在**半句**（现场 91 / 27 字符，分别断在
+    // 「…这些是 LAP 没有」「…现在立即产出。写渠道」），stopReason=stop、isError=false、
+    // 无错误文本，上游流中途断流却干净收流（token proxy 记
+    // late_completion_after_downstream_close），整轮以「正常完成」静默收工。用户看到
+    // 「聊着聊着不说话了 / 任务结束了」。判据、误伤闸与取舍见
+    // coworkTurnRecovery 的 looksLikeMidSentenceTruncation —— 只配零工具轮（有工具
+    // 的轮已有 1022/1029 两道防线管，别把判据叠上去自找误伤），重发走的还是
+    // buildTurnRecoveryPrompt 的「从中断处继续」。
+    if (
+      !turn.stopRequested
+      && !turn.planMode
+      && !this.hasTurnToolWork(sessionId, turn)
+      && visibleFinalTextForDecision.trim().length
+        >= OpenClawRuntimeAdapter.ZERO_TOOL_MID_SENTENCE_MIN_CHARS
+      && looksLikeMidSentenceTruncation(visibleFinalTextForDecision)
+    ) {
+      if (this.maybeAutoRetryTurn(sessionId, turn, { stalledWithoutToolCall: true })) {
+        return;
+      }
+      console.warn(
+        '[OpenClawRuntime] a zero-tool turn ended mid-sentence but no auto-retry took over; '
         + 'completing it as-is.',
         `sessionId=${sessionId}`,
         `runId=${payload.runId ?? turn.runId}`,
