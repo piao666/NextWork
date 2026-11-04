@@ -94,3 +94,69 @@ test('weekday table depends only on the local calendar day', () => {
   expect(extractWeekdayTable(earlyMorning)).toEqual(extractWeekdayTable(lateNight));
   expect(extractWeekdayTable(earlyMorning)[0].date).toBe('2026-10-13');
 });
+
+// ==================== 「周X → 日期」反向索引 ====================
+// 背景：2026-11-04 线上客户机（agent 商业化助手 + deepseek-v4.1-flash），正表里
+// 第 5 行就是「2026-11-06 星期五」，模型仍在思维链里写「周五是 11月7日」，据此
+// 把 5 条钉钉催办的截止日全写错，用户当场要求撤回重发。23 条 assistant 消息零条
+// 引用过正表——方向不匹配：正表答「哪天是周五」，这一轮要的是「周五是哪天」。
+
+/** 抽出反向索引行（`  本周五 2026-11-06`）。 */
+function extractWeekdayToDate(text: string): Array<{ label: string; date: string }> {
+  const rows = text.matchAll(/^\s{2}(本周|下周)([一二三四五六日]) (\d{4}-\d{2}-\d{2})(（今天）)?$/gm);
+  return [...rows].map((match) => ({ label: `${match[1]}${match[2]}`, date: match[3] }));
+}
+
+test('weekday-to-date index pins 本周五 as 2026-11-06 — the day the client got wrong', () => {
+  const index = extractWeekdayToDate(
+    buildOpenClawLocalTimeContextPrompt(new Date(2026, 10, 4, 16, 22, 0)),
+  );
+  const byLabel = new Map(index.map((row) => [row.label, row.date]));
+  expect(byLabel.get('本周五')).toBe('2026-11-06');
+  expect(byLabel.get('本周四')).toBe('2026-11-05');
+  expect(byLabel.get('本周三')).toBe('2026-11-04');
+  // 模型同一条消息里把周四也写成 11/6，一并钉住
+  expect(byLabel.get('本周六')).toBe('2026-11-07');
+});
+
+test('weekday-to-date index covers this week and next week, Monday first', () => {
+  const index = extractWeekdayToDate(
+    buildOpenClawLocalTimeContextPrompt(new Date(2026, 10, 4, 16, 22, 0)),
+  );
+  expect(index).toHaveLength(14);
+  expect(index[0]).toEqual({ label: '本周一', date: '2026-11-02' });
+  expect(index[6]).toEqual({ label: '本周日', date: '2026-11-08' });
+  expect(index[7]).toEqual({ label: '下周一', date: '2026-11-09' });
+  expect(index[13]).toEqual({ label: '下周日', date: '2026-11-15' });
+  expect(buildOpenClawLocalTimeContextPrompt(new Date(2026, 10, 4, 16, 22, 0)))
+    .toContain('本周三 2026-11-04（今天）');
+});
+
+test('weekday-to-date index starts the week on Monday even when today is Sunday', () => {
+  // 周日最易翻车：本周一要退到 6 天前，退错就整体偏一周。
+  const index = extractWeekdayToDate(
+    buildOpenClawLocalTimeContextPrompt(new Date(2026, 10, 8, 9, 0, 0)), // 2026-11-08 周日
+  );
+  expect(index[0]).toEqual({ label: '本周一', date: '2026-11-02' });
+  expect(index[6]).toEqual({ label: '本周日', date: '2026-11-08' });
+  expect(index[7]).toEqual({ label: '下周一', date: '2026-11-09' });
+});
+
+test('every weekday-to-date row agrees with the forward weekday table', () => {
+  const prompts = [
+    buildOpenClawLocalTimeContextPrompt(new Date(2026, 10, 4, 16, 22, 0)),
+    buildOpenClawLocalTimeContextPrompt(new Date(2026, 11, 28, 9, 0, 0)), // 跨年
+    buildOpenClawLocalTimeContextPrompt(new Date(2026, 1, 20, 9, 0, 0)), // 28 天平月
+    buildOpenClawLocalTimeContextPrompt(new Date(2027, 6, 4, 9, 0, 0)), // 非闰年 7 月
+  ];
+  for (const prompt of prompts) {
+    const forward = new Map(extractWeekdayTable(prompt).map((row) => [row.date, row.weekday]));
+    for (const { label, date } of extractWeekdayToDate(prompt)) {
+      // 两张表必须自洽：反向索引的 周X 就是那天的星期。
+      // 正表只覆盖「今天起 14 天」，反查表还会带出本周已过的日子，所以正表里
+      // 没有的日期只能退回独立真值校验——两者口径相同，结论必须一致。
+      const expected = forward.get(date) ?? expectedWeekday(date);
+      expect(expected, `${label} ${date}`).toBe(`星期${label.slice(-1)}`);
+    }
+  }
+});

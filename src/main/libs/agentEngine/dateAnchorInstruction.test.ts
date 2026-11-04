@@ -103,3 +103,76 @@ describe('未来两周日期→星期对照表', () => {
     );
   });
 });
+
+// ==================== 「周X → 日期」反向索引 ====================
+// 背景：2026-11-04 线上实测（商业化助手 + deepseek-v4.1-flash），正表在手，模型
+// 仍把「周五」算成 11/7（实为 11/6），5 条钉钉催办全部发错日期。正表答的是「哪天
+// 是周五」，模型这一轮要的是「周五是哪天」——反查必须单独给。
+
+describe('本周/下周「周X → 日期」反查表', () => {
+  const WEEKDAY_CN = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六'];
+
+  /** 独立真值：只按日期分量算，不碰本地时区。 */
+  const expectedWeekday = (date: string): string => {
+    const [year, month, day] = date.split('-').map(Number);
+    return WEEKDAY_CN[new Date(Date.UTC(year, month - 1, day)).getUTCDay()];
+  };
+
+  /** 抽出反查行（`  本周五 2026-11-06`）。 */
+  const extractWeekdayToDate = (text: string): Array<{ label: string; date: string }> => {
+    const rows = text.matchAll(/^\s{2}(本周|下周)([一二三四五六日]) (\d{4}-\d{2}-\d{2})(（今天）)?$/gm);
+    return [...rows].map((match) => ({ label: `${match[1]}${match[2]}`, date: match[3] }));
+  };
+
+  it('pins 本周五 as 2026-11-06 and 本周四 as 2026-11-05 — the day the client got wrong', () => {
+    const byLabel = new Map(
+      extractWeekdayToDate(
+        buildDateAnchorInstruction(new Date(2026, 10, 4, 16, 22, 0)),
+      ).map((row) => [row.label, row.date]),
+    );
+    expect(byLabel.get('本周五')).toBe('2026-11-06');
+    expect(byLabel.get('本周四')).toBe('2026-11-05');
+    expect(byLabel.get('本周六')).toBe('2026-11-07');
+  });
+
+  it('covers this week and next week, Monday first, today tagged', () => {
+    const anchor = buildDateAnchorInstruction(new Date(2026, 10, 4, 16, 22, 0));
+    const index = extractWeekdayToDate(anchor);
+    expect(index).toHaveLength(14);
+    expect(index[0]).toEqual({ label: '本周一', date: '2026-11-02' });
+    expect(index[6]).toEqual({ label: '本周日', date: '2026-11-08' });
+    expect(index[7]).toEqual({ label: '下周一', date: '2026-11-09' });
+    expect(index[13]).toEqual({ label: '下周日', date: '2026-11-15' });
+    expect(anchor).toContain('本周三 2026-11-04（今天）');
+  });
+
+  it('starts the week on Monday even when today is Sunday', () => {
+    const index = extractWeekdayToDate(
+      buildDateAnchorInstruction(new Date(2026, 10, 8, 9, 0, 0)), // 2026-11-08 周日
+    );
+    expect(index[0]).toEqual({ label: '本周一', date: '2026-11-02' });
+    expect(index[6]).toEqual({ label: '本周日', date: '2026-11-08' });
+  });
+
+  it('agrees with the forward weekday table on every row (含跨年与平月)', () => {
+    const anchors = [
+      buildDateAnchorInstruction(new Date(2026, 10, 4, 10, 32, 0)),
+      buildDateAnchorInstruction(new Date(2026, 11, 28, 10, 32, 0)),
+      buildDateAnchorInstruction(new Date(2026, 1, 20, 10, 32, 0)),
+    ];
+    for (const anchor of anchors) {
+      // 正表的行是 `  2026-11-06 星期五`，与反查行互不重叠，可直接抽。
+      const forward = new Map(
+        [...anchor.matchAll(/^\s{2}(\d{4}-\d{2}-\d{2}) (星期[一二三四五六日])(?:（今天）)?$/gm)]
+          .map((match) => [match[1], match[2]] as const),
+      );
+      expect(forward.size).toBeGreaterThanOrEqual(14);
+      for (const { label, date } of extractWeekdayToDate(anchor)) {
+        // 正表只覆盖「今天起 14 天」，反查表还会带出本周已过的日子，正表里没有
+        // 的日期退回独立真值校验——两条链路口径相同，结论必须一致。
+        const expected = forward.get(date) ?? expectedWeekday(date);
+        expect(expected, `${label} ${date}`).toBe(`星期${label.slice(-1)}`);
+      }
+    }
+  });
+});
