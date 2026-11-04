@@ -7232,10 +7232,19 @@ if (!gotTheLock) {
     // 401 又触发这里，被误判终态后把刚写入的新 token 一并清掉（详见下方
     // TERMINAL_REFRESH_ERROR_CODES 与 authSessionManager 的 superseded 检查）。
     //
-    // 端点实测（2026-10-26）：POST https://zs-admin.maas.com.cn/admin-api/system/auth/refresh
-    // → HTTP 200 信封体，假 token 返回 {"code":401,"msg":"账号未登录"}，路径确认存在。
-    getRefreshUrl: () => `${getNextclawAdminBaseUrl()}/admin-api/system/auth/refresh`,
-    buildRefreshRequestBody: refreshToken => JSON.stringify(withKeyfromBody({ refreshToken })),
+    // 端点实测（2026-11-04 后端复核更正）：POST /admin-api/system/auth/refresh
+    // 在 zs-admin **不存在**，返回的 HTTP 200 + {"code":401,"msg":"账号未登录"} 是
+    // 安全链对未知路径的兜底响应 —— 2026-10-26 用假 token 测到 401 后误判为
+    //「端点对了、只是 token 无效」，实际上 refresh 从未成功过一次（11-04 两台测试机
+    // 重登后 6.5~7.5 分钟即被踢即此因）。真实契约（AuthController，@PermitAll +
+    // @RequestParam）：
+    //   POST {zs-admin}/admin-api/system/auth/refresh-token?refreshToken=<刷新令牌>
+    // 成功: {"code":0,"data":{"accessToken":...,"refreshToken":...,"expiresTime":...}}
+    // 失败: {"code":400,"msg":"无效的刷新令牌"}
+    // refreshToken 必须走 query —— JSON body 不生效（服务端不读 body）。
+    getRefreshUrl: refreshToken => `${getNextclawAdminBaseUrl()}/admin-api/system/auth/refresh-token?refreshToken=${encodeURIComponent(refreshToken)}`,
+    // body 已无参数可传（token 在 query 上）；保留空 JSON 以维持 POST 语义。
+    buildRefreshRequestBody: () => JSON.stringify(withKeyfromBody({})),
     // 凭证确认作废时唯一的自救出口：清认证态 + 通知渲染层回登录页（弹
     // coworkErrorNextWorkLoginExpired 提示）。只动认证相关的 kv 与模型元数据，
     // 不碰对话数据，所以清完重新登录即可恢复。

@@ -36,7 +36,9 @@ type AuthSessionManagerOptions = {
   getTokens: () => AuthTokens | null;
   saveTokens: (tokens: AuthTokens) => void;
   fetch: AuthFetch;
-  getRefreshUrl: () => string;
+  // refreshToken 拼进 URL query：zs-admin 的 refresh-token 端点用 @RequestParam
+  // 接收（POST .../auth/refresh-token?refreshToken=<token>），JSON body 不生效。
+  getRefreshUrl: (refreshToken: string) => string;
   buildRefreshRequestBody: (refreshToken: string) => string;
   onTerminalFailure: (result: AuthRefreshResultWithoutTiming) => void;
   onRefreshSuccess?: (result: AuthRefreshResultWithoutTiming) => void;
@@ -63,8 +65,12 @@ const DEFAULT_REFRESH_TIMEOUT_MS = 15_000;
 // `response.status === 401` 那道 HTTP 判断根本命不中。漏掉它的话，refreshToken
 // 真作废时会被判成瞬态失败，用户卡在「暂时不可用」的循环里，永远等不到去重新登录
 //（这正是 main.ts 接线处注释警告的那个坑）。
+// 400（2026-11-04 加入）：refresh-token 端点对无效/过期刷新令牌返回
+// `{"code":400,"msg":"无效的刷新令牌"}`，同样是终态语义 —— 端点固定、token 必非空，
+// 400 不可能是参数拼写问题，继续重试没有意义。
 const TERMINAL_REFRESH_ERROR_CODES = new Set([
   401,
+  400,
   40100,
   40101,
   EnterpriseApiErrorCode.NotMember,
@@ -277,7 +283,7 @@ export class AuthSessionManager {
     }, this.options.timeoutMs);
 
     try {
-      const refreshUrl = this.options.getRefreshUrl();
+      const refreshUrl = this.options.getRefreshUrl(tokens.refreshToken);
       this.options.log?.info(`[Auth] requesting token refresh (reason: ${reason})`);
       const response = await this.options.fetch(refreshUrl, {
         method: 'POST',
