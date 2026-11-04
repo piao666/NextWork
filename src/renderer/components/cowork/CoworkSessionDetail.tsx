@@ -6058,7 +6058,29 @@ if (isAgentBrowserPreviewTabOpen) {
     syncConversationScrollFade();
     const container = scrollContainerRef.current;
     if (!container || typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(syncConversationScrollFade);
+    // 内容高度也会在 React 状态之外变化：图片等媒体以 data URL 挂上去后由浏览器
+    // 异步解码，DOM 从 0 高变成实际高度（`max-h-48` 那种一加载就是 192px）。
+    // 这一跳改不动上面那条贴底 effect 的任何依赖项（messagesLength /
+    // lastMessageContent / isStreaming / turns.length 全不变），视口就停在原地；
+    // 等下一次滚动事件到达时 distanceToBottom 早已超过阈值，自动滚动被判成
+    // 脱离并显示「回到底部」按钮 —— 用户看到的就是「有图片时回复不跟着往上走」
+    // （2026-11-04 报告，带图提问后助手那条消息的图片卡片出现时必现）。
+    // 因此在尺寸观察里再补一次贴底：仍处于自动滚动、且没有程序性导航时才动手，
+    // 用户主动上滚（shouldAutoScroll=false）不会被打断。
+    const syncAfterResize = () => {
+      syncConversationScrollFade();
+      const el = scrollContainerRef.current;
+      if (!el) return;
+      // 媒体撑高后容器才真正出现滚动条，轨道 / 回到底部按钮的显示判据都是它，
+      // 一起跟上，否则图片加载完仍按「不可滚动」渲染。
+      setIsScrollable(previous => {
+        const next = el.scrollHeight > el.clientHeight;
+        return previous === next ? previous : next;
+      });
+      if (!shouldAutoScrollRef.current || isNavigatingRef.current) return;
+      el.scrollTop = el.scrollHeight;
+    };
+    const observer = new ResizeObserver(syncAfterResize);
     observer.observe(container);
     Array.from(container.children).forEach(child => observer.observe(child));
     return () => observer.disconnect();
