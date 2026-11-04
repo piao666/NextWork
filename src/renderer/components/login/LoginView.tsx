@@ -47,6 +47,7 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
   const smsTabRef = useRef<HTMLButtonElement>(null);
   const passwordTabRef = useRef<HTMLButtonElement>(null);
   const mountedRef = useRef(false);
+  const loginCompletedRef = useRef(false);
   const busyRef = useRef(false);
   const selectingEnterprise = enterprises.length > 0;
 
@@ -56,7 +57,7 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
     dispatch(setLoading(false));
     return () => {
       mountedRef.current = false;
-      authService.cancelEnterpriseLogin();
+      if (!loginCompletedRef.current) authService.cancelEnterpriseLogin();
       authService.clearCountdown();
       dispatch(setCountdown(0));
       dispatch(setLoading(false));
@@ -83,6 +84,7 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
       setError(response.message || i18nService.t('enterpriseAuthLoginFailed'));
       return;
     }
+    loginCompletedRef.current = true;
     void authService.completeAccountSwitch();
     dispatch(loginSuccess(response.user));
     onLoginSuccess?.();

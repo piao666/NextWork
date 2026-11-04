@@ -368,8 +368,8 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   const controlled = onChange !== undefined;
   const globalSelectedModel = useSelector((state: RootState) => state.model.defaultSelectedModel);
   const currentAgentId = useSelector((state: RootState) => state.agent.currentAgentId);
-  const isLoggedIn = useSelector((state: RootState) => state.auth.isLoggedIn);
-  const isAuthLoading = useSelector((state: RootState) => state.auth.isLoading);
+  const isLoggedIn = useSelector((state: RootState) => state.auth.isLoggedIn || state.login.isLoggedIn);
+  const isAuthLoading = useSelector((state: RootState) => state.auth.isLoading && !state.login.isLoggedIn);
   const rawSelectedModel = controlled ? value ?? null : globalSelectedModel;
   // 2026-10-13：空 id 的选中模型 = 「服务端没有下发任何可用模型」的占位（见 modelSlice 的
   // unavailableFallbackModel）。这里一律归一成 null，让 auto 图标、占位文案、auto 项

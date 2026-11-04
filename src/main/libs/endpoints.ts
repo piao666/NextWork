@@ -1,5 +1,6 @@
 import { app } from 'electron';
 
+import { EnterpriseAuthEndpoint } from '../../shared/auth/enterpriseAuth';
 import { HtmlSharePublicRoute } from '../../shared/htmlShare/constants';
 import { normalizeNextworkApiEnv } from '../../shared/runtimeEnvironment';
 import { APP_PROFILE } from '../appConstants';
@@ -134,6 +135,12 @@ export const getNextclawAdminBaseUrl = (): string => (
     ? 'https://zs-admin-test.maas.com.cn'
     : 'https://zs-admin.maas.com.cn'
 );
+
+export const getEnterpriseRefreshTokenUrl = (refreshToken: string): string => {
+  const url = new URL(EnterpriseAuthEndpoint.RefreshToken, getNextclawAdminBaseUrl());
+  url.searchParams.set('refreshToken', refreshToken);
+  return url.toString();
+};
 
 /**
  * 分享服务(自研 nextclaw-server)——必须独立函数,禁止复用 getServerApiBaseUrl()

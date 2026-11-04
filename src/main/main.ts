@@ -411,6 +411,7 @@ import { resetDingtalkDwsAuth } from './libs/dingtalkDwsInstall';
 import { getDshEngineManager } from './libs/dshEngineManager';
 import {
   getAppBackendBaseUrl,
+  getEnterpriseRefreshTokenUrl,
   getHtmlSharePublicBaseUrl,
   getKitStoreUrl,
   getModelChannelsUrl,
@@ -7243,7 +7244,9 @@ if (!gotTheLock) {
     // 成功: {"code":0,"data":{"accessToken":...,"refreshToken":...,"expiresTime":...}}
     // 失败: {"code":400,"msg":"无效的刷新令牌"}
     // refreshToken 必须走 query —— JSON body 不生效（服务端不读 body）。
-    getRefreshUrl: refreshToken => `${getNextclawAdminBaseUrl()}/admin-api/system/auth/refresh-token?refreshToken=${encodeURIComponent(refreshToken)}`,
+    //（11-30 分支 442763602 做了同款修复，走 endpoints.ts 的共享 helper
+    //  getEnterpriseRefreshTokenUrl，两端已合流。）
+    getRefreshUrl: getEnterpriseRefreshTokenUrl,
     // body 已无参数可传（token 在 query 上）；保留空 JSON 以维持 POST 语义。
     buildRefreshRequestBody: () => JSON.stringify(withKeyfromBody({})),
     // 凭证确认作废时唯一的自救出口：清认证态 + 通知渲染层回登录页（弹
@@ -10035,10 +10038,14 @@ if (!gotTheLock) {
   // 旧实现误用 getServerApiBaseUrl()（登录后被 newapi_config 劫持成 New-API 域名）
   // ——每次启动/开账户菜单必刷 401（即报障日志里的 profile-summary 401 源头）。
   // 账户菜单的积分区数据本就取不到，连带 UI 一并清理（见 renderer 改动）。
+  //（11-30 分支 442763602 曾把 baseUrl 换成 getAppBackendBaseUrl()，但后端定案
+  //  该接口不存在——维持删除，不采纳那版改法。）
 
   // ClaimCreditsFinalReward 已于 2026-11-04 删除：积分活动（credits-reset-campaign）
   // 后端无此路由，旧实现还误用 getServerApiBaseUrl()（登录后被 newapi_config
   // 劫持成 New-API 域名）——调用必然 401。渲染层入口与 preload 暴露一并移除。
+  //（11-30 分支 442763602 曾把 baseUrl 换成 getAppBackendBaseUrl()，但后端定案
+  //  该接口不存在——维持删除，不采纳那版改法。）
 
   // 侧边栏广告位（client banner）已于 2026-09-29 整体下线：
   // 原 GetActiveClientBanner / GetActiveClientBanners / GetClientBannerSnapshot

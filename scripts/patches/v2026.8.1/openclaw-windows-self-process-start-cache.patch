@@ -1,0 +1,37 @@
+LobsterAI: cache successful Windows self-process file-lock identities.
+
+Windows startup repeatedly asks PowerShell for this process's creation time
+while maintaining session stores and acquiring filesystem locks. Each synchronous
+query blocks gateway health and config RPCs for seconds. A live process's own
+creation time cannot change, so retain its first successful result.
+
+Foreign PIDs are never cached: PID reuse must still invalidate stale locks.
+Failed probes remain retryable. Linux and Darwin behavior is unchanged.
+Rebuild the runtime after applying; do not disable process identity checks.
+Retire when upstream caches successful self-process identities.
+
+diff --git a/src/shared/pid-alive.ts b/src/shared/pid-alive.ts
+--- a/src/shared/pid-alive.ts
++++ b/src/shared/pid-alive.ts
+@@ -109,9 +109,21 @@
++let windowsSelfProcessStartTime: number | undefined;
++
+ /** Read a cross-platform process identity for filesystem lock ownership. */
+ export function getFileLockProcessStartTime(pid: number): number | null {
+   if (!isValidPid(pid)) {
+     return null;
+   }
++  if (process.platform === "win32" && pid === process.pid) {
++    if (windowsSelfProcessStartTime !== undefined) {
++      return windowsSelfProcessStartTime;
++    }
++    const startedAt = getPlatformProcessStartTime(pid);
++    if (startedAt !== null) {
++      windowsSelfProcessStartTime = startedAt;
++    }
++    return startedAt;
++  }
+   return process.platform === "darwin" || process.platform === "win32"
+     ? getPlatformProcessStartTime(pid)
+     : getProcessStartTime(pid);
+ }

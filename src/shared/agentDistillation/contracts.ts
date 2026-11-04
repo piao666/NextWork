@@ -159,13 +159,25 @@ export const profileSaveSchema = z.object({
     model: z.string().max(300), workingDirectory: z.string().max(4096), icon: z.string().max(2_000_000),
     skillIds: z.array(z.string()).max(100), subagentAllowAgentIds: z.array(z.string()).max(100),
     dialogMainTitle: z.string().max(300).optional(), dialogSubTitle: z.string().max(12000).optional(),
+    usageExample: z.string().max(30000).optional(),
+    quickCommands: z.array(z.object({ title: z.string(), prompt: z.string(), isDefault: z.boolean().optional() }).strict()).max(100).optional(),
+    marketUpdateTime: z.string().max(100).optional(), marketContentUpdateTime: z.string().max(100).optional(),
   }).strict().optional(),
   files: z.object({
     'AGENTS.md': z.string().max(8000), 'IDENTITY.md': z.string().max(600),
     'SOUL.md': z.string().max(3000), 'USER.md': z.string().max(4000),
   }).strict(),
 }).strict();
-export type ProfileSaveInput = z.infer<typeof profileSaveSchema>;
+export const marketProfileSaveSchema = profileSaveSchema.extend({
+  marketEmployeeId: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+  files: profileSaveSchema.shape.files.extend({
+    [ProfileFile.Identity]: z.string().max(30000),
+    [ProfileFile.Soul]: z.string().max(30000),
+  }).refine(files => [files[ProfileFile.Agents], files[ProfileFile.User]]
+    .every(content => !content.includes(AGENTS_MANAGED_MARKER) && !content.includes('\0'))),
+}).strict();
+export const profileSaveRequestSchema = z.union([profileSaveSchema, marketProfileSaveSchema]);
+export type ProfileSaveInput = z.infer<typeof profileSaveRequestSchema>;
 export type DistillationResult<Result> = { success: true; value: Result } | { success: false; errorCode: DistillationErrorCode; detail?: string };
 export interface DistillationApi {
   start: (input: DistillationInput) => Promise<DistillationResult<DistillationJob>>;

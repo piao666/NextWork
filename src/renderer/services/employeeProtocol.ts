@@ -3,6 +3,7 @@ import type { Agent } from '../types/agent';
 import { isDefaultQuickCommand, resolveDefaultQuickCommandPrompt } from '../utils/agentQuickCommands';
 import { agentService } from './agent';
 import { coworkService } from './cowork';
+import { getEmployeeInitialProfile } from './employeeProfile';
 import { type Employee, employeesService } from './employees';
 import { skillService } from './skill';
 
@@ -93,6 +94,7 @@ const createAgentFromEmployee = async (employee: Employee): Promise<Agent> => {
     description: employee.description,
     usageExample: employee.usageExample,
     systemPrompt: employee.systemPrompt || '',
+    initialProfile: getEmployeeInitialProfile(employee),
     identity: employee.employeeIdentity || '',
     icon: employee.avatar?.trim() || EMPLOYEE_PROTOCOL_FALLBACK_AVATAR,
     skillIds: employee.skillIds || [],
