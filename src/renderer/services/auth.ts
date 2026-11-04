@@ -1339,6 +1339,10 @@ class AuthService {
    */
   async ensureServerModelsLoaded(): Promise<boolean> {
     const state = store.getState();
+    // 2026-11-04：这里必须和 ModelSelector / App 的登录判据一致（state.auth ||
+    // state.login）。免登录恢复路径 loginSuccess 只写 state.login，state.auth 要等
+    // refreshAuthState() 预热才亮 —— 只看 state.auth 会让自动重试在这段窗口里
+    // 「已登录但不敢确认」，直接 return false 不补火。
     if (!state.auth.isLoggedIn && !state.login.isLoggedIn) return false;
     if (state.model.availableModels.some(model => model.isServerModel)) return true;
     writeAuthRendererLog('info', 'server model list is empty while logged in; retrying load');
