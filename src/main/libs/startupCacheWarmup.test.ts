@@ -27,6 +27,9 @@ describe('startup server model warmup', () => {
   });
 
   test('passes the complete server model metadata into the main cache', async () => {
+    // 2026-11-04：quota 预热腿已删除（/api/user/quota 后端无路由，旧 baseUrl 会被
+    // newapi_config 劫持成 New-API 域名 401 刷屏）。本测试改为验证 warmup 不再
+    // 发任何 fetchWithAuth 请求（模型抓取走注入的 fetchServerModels）。
     const serverModels = [{
       modelId: 'kimi-k3-YoudaoInner',
       modelName: 'Kimi K3',
@@ -41,36 +44,13 @@ describe('startup server model warmup', () => {
       contextWindow: 1_048_576,
       maxTokens: 8_192,
     }];
-    const fetchWithAuth = vi.fn(async (url: string) => {
-      if (url.includes('/api/user/quota')) {
-        return new Response(JSON.stringify({
-          code: 0,
-          data: {
-            subscriptionStatus: 'free',
-          },
-        }), { status: 200 });
-      }
-      return new Response(JSON.stringify({ code: 0, data: serverModels }), {
-        status: 200,
-      });
-    });
+    const fetchWithAuth = vi.fn();
 
     await runStartupCacheWarmup({
-      serverBaseUrl: 'https://lobster.test',
-      fetchWithAuth,
-      appendKeyfromQuery: url => url,
-      cachedSubscriptionStatus: 'free',
-      clientVersion: '2026.7.23',
-      t: key => key,
       fetchServerModels: async () => serverModels,
     });
 
     expect(updateServerModelMetadata).toHaveBeenCalledWith(serverModels);
-    expect(fetchWithAuth).toHaveBeenCalledWith(
-      'https://lobster.test/api/user/quota',
-      expect.objectContaining({
-        signal: expect.any(AbortSignal),
-      }),
-    );
+    expect(fetchWithAuth).not.toHaveBeenCalled();
   });
 });

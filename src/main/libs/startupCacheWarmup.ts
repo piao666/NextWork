@@ -3,32 +3,14 @@ import {
   LOBSTERAI_CLIENT_CAPABILITIES_HEADER,
   LOBSTERAI_CLIENT_VERSION_HEADER,
 } from '../../shared/providers/modelRuntimeProfiles';
-import { authQuotaGateStateFromQuota, normalizeAuthQuota } from '../authQuota';
 import {
   type ServerModelMetadataInput,
   updateServerModelMetadata,
 } from './claudeSettings';
-import {
-  isBusinessApiOnCooldown,
-  noteBusinessApiMeltdown,
-} from './businessApiMeltdown';
 
 export type ServerModelEntry = ServerModelMetadataInput;
 
 export type StartupCacheWarmupDeps = {
-  serverBaseUrl: string;
-  fetchWithAuth: (url: string, options?: RequestInit) => Promise<Response>;
-  appendKeyfromQuery: (url: string) => string;
-  cachedSubscriptionStatus: string;
-  clientVersion: string;
-  t: (key: string) => string;
-  // 模型列表抓取器：走与 renderer getModels IPC 同款、实测可用的 platform/modellist
-  // 端点（net.fetch + 原始 accessToken + departmentId）。注意：绝不能用
-  // getServerApiBaseUrl()/api/models/available —— 该 baseUrl 会被 newapi_config
-  // 覆盖成 model-api-test.maas.com.cn，其 /api/models/available 返回非 {code,data}
-  // 信封（code=undefined）→ updateServerModelMetadata 永不命中 → 启动同步只写
-  // 1 个 primaryModel 进 openclaw.json → 网关按 1 模型加载 → run-preflight 闸门
-  // 误判"缺模型"硬重启 ~47s。这里把抓取器注入进来，绕开那条坏路径。
   fetchServerModels: () => Promise<ServerModelEntry[]>;
 };
 
@@ -48,53 +30,19 @@ export const buildServerModelCapabilityHeaders = (
 });
 
 /**
- * Pre-warm quota and model caches so provider resolution and config sync
+ * Pre-warm model caches so provider resolution and config sync
  * see real server data instead of empty defaults.
  *
- * Without this, cachedSubscriptionStatus starts as 'free' and serverModelMetadataCache
- * is empty. resolveMatchedProvider then falls back to tryLobsteraiServerFallback
- * for every call, and the renderer's subsequent auth responses trigger redundant
- * syncOpenClawConfig calls during the gateway startup window.
+ * 2026-11-04：quota 预热腿已删除——/api/user/quota 在后端不存在，且旧实现走
+ * getServerApiBaseUrl()（登录后被 newapi_config 劫持成 New-API 域名）必然 401
+ * 刷屏。subscriptionStatus / mediaGenerationEntitled 两个状态门改由登录后的
+ * auth:getQuota IPC（getAppBackendBaseUrl，路由存在与否由它自证）供数；
+ * 启动窗口内沿用 cachedSubscriptionStatus 的既有默认值。
  */
 export async function runStartupCacheWarmup(deps: StartupCacheWarmupDeps): Promise<StartupCacheWarmupResult> {
-  const {
-    serverBaseUrl,
-    fetchWithAuth,
-    cachedSubscriptionStatus,
-    t,
-    fetchServerModels,
-  } = deps;
-
-  let subscriptionStatus = cachedSubscriptionStatus;
-  let mediaGenerationEntitled = false;
+  const { fetchServerModels } = deps;
 
   await Promise.allSettled([
-    (async () => {
-      try {
-        if (isBusinessApiOnCooldown('user/quota')) return;
-        const resp = await fetchWithAuth(`${serverBaseUrl}/api/user/quota`, {
-          signal: AbortSignal.timeout(WARMUP_TIMEOUT),
-        });
-        if (resp.status === 404) noteBusinessApiMeltdown('user/quota');
-        if (!resp.ok) {
-          console.warn(`[Main] startup cache warmup: quota fetch non-OK (HTTP ${resp.status})`);
-          return;
-        }
-        const body = (await resp.json()) as { code: number; data: Record<string, unknown> };
-        if (body.code !== 0 || !body.data) return;
-        const quota = normalizeAuthQuota(body.data, {
-          freePlanName: t('authPlanFree'),
-          standardPlanName: t('authPlanStandard'),
-          fallbackSubscriptionStatus: cachedSubscriptionStatus,
-        });
-        const gateState = authQuotaGateStateFromQuota(quota);
-        subscriptionStatus = gateState.subscriptionStatus;
-        mediaGenerationEntitled = gateState.mediaGenerationEntitled;
-        console.log(`[Main] startup cache warmup: subscription=${gateState.subscriptionStatus}, mediaEntitled=${gateState.mediaGenerationEntitled}`);
-      } catch (err) {
-        console.debug('[Main] startup cache warmup: quota fetch failed (non-fatal):', err);
-      }
-    })(),
     (async () => {
       // 模型列表预热：走与 renderer auth:getModels 同款的 platform/modellist 端点
       // （net.fetch + 原始 accessToken + departmentId），而不是 getServerApiBaseUrl() +
@@ -117,5 +65,5 @@ export async function runStartupCacheWarmup(deps: StartupCacheWarmupDeps): Promi
     })(),
   ]);
 
-  return { subscriptionStatus, mediaGenerationEntitled };
+  return { subscriptionStatus: '', mediaGenerationEntitled: false };
 }

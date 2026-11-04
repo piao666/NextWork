@@ -2,7 +2,6 @@ import { ArrowPathIcon, ChevronRightIcon } from '@heroicons/react/24/outline';
 import React, {
   useCallback,
   useEffect,
-  useMemo,
   useRef,
   useState,
 } from 'react';
@@ -10,7 +9,6 @@ import { useSelector } from 'react-redux';
 
 import logoutIconUrl from '../assets/icons/logout.svg';
 import rechargeIconUrl from '../assets/icons/recharge.svg';
-import soccerBallIconUrl from '../assets/icons/soccer-ball.svg';
 import { authService } from '../services/auth';
 import { i18nService } from '../services/i18n';
 // 2026-10-26：账号菜单原先有 5 个入口跳网易门户（积分明细 / 用量概览 / 套餐升级 / 邀请 /
@@ -20,8 +18,6 @@ import { openOwnRechargePage } from '../services/recharge';
 import { RootState } from '../store';
 import type {
   CreditItem,
-  CreditsResetCampaignStatus,
-  FreeCreditsReward,
 } from '../store/slices/authSlice';
 import {
   type AccountPlanAnalyticsContext,
@@ -29,7 +25,6 @@ import {
   getAccountPlanPresentation,
 } from './accountMenuState';
 import { ACCOUNT_MENU_COMPACT_CTA_CLASS_NAME } from './accountMenuStyles';
-import CreditsFinalRewardModal from './CreditsFinalRewardModal';
 import {
   DailyCheckInAccountMenuEntry,
   DailyCheckInProfileCard,
@@ -131,27 +126,7 @@ const formatCredits = (n: number): string => {
   return n.toFixed(2);
 };
 
-const getFinalRewards = (status?: CreditsResetCampaignStatus): FreeCreditsReward[] => {
-  const rewards = status?.freeCreditsRewards?.length
-    ? status.freeCreditsRewards
-    : status?.freeCreditsReward
-      ? [status.freeCreditsReward]
-      : [];
-  return [...rewards].sort((a, b) => a.claimDeadline.localeCompare(b.claimDeadline));
-};
-
-const getFinalRewardText = (reward: FreeCreditsReward | undefined) => {
-  const creditsText = reward ? formatCredits(reward.credits) : '0';
-  const isEn = i18nService.getLanguage() === 'en';
-  const presentation = reward?.presentation;
-  return {
-    creditsText,
-    title: (isEn ? presentation?.titleEn : presentation?.titleZh)
-      || i18nService.t('authFinalRewardAlt').replace('{credits}', creditsText),
-    actionText: (isEn ? presentation?.actionTextEn : presentation?.actionTextZh)
-      || i18nService.t('authFinalRewardAction').replace('{credits}', creditsText),
-  };
-};
+// getFinalRewards / getFinalRewardText 已随积分重置活动弹窗删除（2026-11-04）。
 
 const CreditItemRow: React.FC<{ item: CreditItem; isEn: boolean }> = ({ item, isEn }) => {
   const label = isEn ? item.labelEn : item.label;
@@ -322,14 +297,12 @@ const PointsStackIcon: React.FC = () => (
 interface UserMenuProps {
   dailyCheckInSnapshot: DailyCheckInSnapshot | null;
   onClose: () => void;
-  onOpenFinalReward: (campaignCode: string) => void;
   startupCreditEntry: StartupCreditCampaignEntry;
 }
 
 const UserMenu: React.FC<UserMenuProps> = ({
   dailyCheckInSnapshot,
   onClose,
-  onOpenFinalReward,
   startupCreditEntry,
 }) => {
   const user = useSelector((state: RootState) => state.auth.user);
@@ -405,10 +378,7 @@ const UserMenu: React.FC<UserMenuProps> = ({
     }
   };
 
-  const handleFinalReward = (reward: FreeCreditsReward) => {
-    onClose();
-    onOpenFinalReward(reward.campaignCode);
-  };
+  // handleFinalReward 已随积分重置活动弹窗一并删除（2026-11-04）。
 
   const phoneSuffix = user?.phone ? user.phone.slice(-4) : '';
   const totalCredits = profileSummary?.totalCreditsRemaining ?? 0;
@@ -444,8 +414,7 @@ const UserMenu: React.FC<UserMenuProps> = ({
   );
   // 2026-10-26：availableResetCount / availablePromoSubscriptionCount / campaignActionLabel
   // 原本驱动「积分重置活动」菜单项，那一项跳的是网易活动页，已随门户链接一并删除。
-  const finalReward = getFinalRewards(profileSummary?.creditsResetCampaign)[0];
-  const finalRewardText = getFinalRewardText(finalReward);
+  // 2026-11-04：finalReward / finalRewardText（积分重置奖励入口）也一并删除。
 
   const handleDailyCheckIn = async () => {
     try {
@@ -579,13 +548,7 @@ const UserMenu: React.FC<UserMenuProps> = ({
 
       {/* Actions */}
       <div className="py-1">
-        {finalReward ? (
-          <AccountMenuAction
-            icon={<PortalMenuIcon src={finalReward.presentation?.iconUrl || soccerBallIconUrl} darkInvert />}
-            label={finalRewardText.actionText}
-            onClick={() => handleFinalReward(finalReward)}
-          />
-        ) : null}
+        {/* 2026-11-04：积分重置活动奖励入口已删（credits-reset-campaign 后端无路由， profile-summary 数据源同样已摘）。 */}
         <AccountMenuAction
           icon={<PortalMenuIcon src={rechargeIconUrl} darkInvert />}
           label={i18nService.t('authGoRecharge')}
@@ -602,20 +565,15 @@ const UserMenu: React.FC<UserMenuProps> = ({
   );
 };
 
-const formatRewardExpiry = (expiresAt: string): string => {
-  const value = expiresAt.replace('T', ' ').slice(0, 19);
-  return i18nService.getLanguage() === 'en' ? value : value.replace(/-/g, '/');
-};
+// formatRewardExpiry 已随积分重置活动弹窗删除（2026-11-04）。
 
 interface LoginButtonProps {
   onLoginClick?: () => void;
-  contentLeftOffset?: number;
   loggedOutVariant?: 'default' | 'sidebarPromo';
 }
 
 const LoginButton: React.FC<LoginButtonProps> = ({
   onLoginClick,
-  contentLeftOffset = 0,
   loggedOutVariant = 'default',
 }) => {
   const {
@@ -623,7 +581,6 @@ const LoginButton: React.FC<LoginButtonProps> = ({
     isLoggedIn: isPortalLoggedIn,
     isLoading: isPortalLoading,
     ownerAccountKey,
-    profileSummary,
     user,
   } = useSelector((state: RootState) => state.auth);
   const {
@@ -640,23 +597,11 @@ const LoginButton: React.FC<LoginButtonProps> = ({
     startupCreditEntry,
   );
   const [menuDailyCheckInSnapshot, setMenuDailyCheckInSnapshot] = useState<DailyCheckInSnapshot | null>(null);
-  const [selectedFinalRewardCode, setSelectedFinalRewardCode] = useState<string | null>(null);
-  const [finalRewardOpen, setFinalRewardOpen] = useState(false);
-  const [finalRewardLoading, setFinalRewardLoading] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const menuOpenRequestRef = useRef(0);
   const mountedRef = useRef(true);
   const authAccountScope = getDailyCheckInAuthScopeKey(ownerAccountKey, accountGeneration);
   const authAccountScopeRef = useRef(authAccountScope);
-  const finalRewards = useMemo(
-    () => getFinalRewards(profileSummary?.creditsResetCampaign),
-    [profileSummary?.creditsResetCampaign],
-  );
-  const finalReward = finalRewards.find(
-    reward => reward.campaignCode === selectedFinalRewardCode,
-  );
-  const finalRewardText = getFinalRewardText(finalReward);
-  const finalRewardAvailable = finalReward !== undefined;
   const useSidebarPromoLogin = !isLoggedIn && loggedOutVariant === 'sidebarPromo';
   const displayAvatar = userInfo?.avatar || user?.avatarUrl;
   const displayName = userInfo?.nickname
@@ -687,12 +632,6 @@ const LoginButton: React.FC<LoginButtonProps> = ({
       document.removeEventListener('mousedown', handleClickOutside);
     };
   }, [showMenu]);
-
-  useEffect(() => {
-    if (!isLoggedIn || !finalRewardAvailable) {
-      setFinalRewardOpen(false);
-    }
-  }, [finalRewardAvailable, isLoggedIn]);
 
   useEffect(() => {
     if (!isLoggedIn) return;
@@ -777,33 +716,9 @@ const LoginButton: React.FC<LoginButtonProps> = ({
     }
   };
 
-  const closeFinalReward = () => {
-    if (finalRewardLoading) return;
-    setSelectedFinalRewardCode(null);
-    setFinalRewardOpen(false);
-  };
-
-  const claimFinalReward = async () => {
-    if (!finalReward || finalRewardLoading) return;
-    setFinalRewardLoading(true);
-    try {
-      const claimed = await authService.claimCreditsFinalReward(finalReward.campaignCode);
-      setSelectedFinalRewardCode(null);
-      setFinalRewardOpen(false);
-      window.dispatchEvent(new CustomEvent('app:showToast', {
-        detail: i18nService.t('authFinalRewardClaimSuccess')
-          .replace('{credits}', formatCredits(claimed.creditsGranted))
-          .replace('{date}', formatRewardExpiry(claimed.expiresAt)),
-      }));
-    } catch (error) {
-      await authService.fetchProfileSummary();
-      window.dispatchEvent(new CustomEvent('app:showToast', {
-        detail: error instanceof Error ? error.message : i18nService.t('authFinalRewardClaimFailed'),
-      }));
-    } finally {
-      setFinalRewardLoading(false);
-    }
-  };
+  // claimFinalReward / closeFinalReward / CreditsFinalRewardModal 已于 2026-11-04 删除：
+  // credits-reset-campaign 后端无路由，原调用必然失败。弹窗数据来自 profileSummary
+  //（同为已删接口），正常登录态下不再出现。
 
   return (
     <div ref={containerRef} className="relative">
@@ -842,25 +757,9 @@ const LoginButton: React.FC<LoginButtonProps> = ({
         <UserMenu
           dailyCheckInSnapshot={menuDailyCheckInSnapshot}
           onClose={() => setShowMenu(false)}
-          onOpenFinalReward={(campaignCode) => {
-            setSelectedFinalRewardCode(campaignCode);
-            setFinalRewardOpen(true);
-          }}
           startupCreditEntry={menuStartupCreditEntry}
         />
       )}
-      <CreditsFinalRewardModal
-        open={finalRewardOpen}
-        loading={finalRewardLoading}
-        contentLeftOffset={contentLeftOffset}
-        campaignCode={finalReward?.campaignCode}
-        creditsText={finalRewardText.creditsText}
-        title={finalRewardText.title}
-        actionText={finalRewardText.actionText}
-        posterUrl={finalReward?.presentation?.posterUrl}
-        onClose={closeFinalReward}
-        onClaim={() => void claimFinalReward()}
-      />
     </div>
   );
 };

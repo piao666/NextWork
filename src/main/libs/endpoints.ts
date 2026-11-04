@@ -146,7 +146,11 @@ export const getShareApiBaseUrl = (): string => (
 );
 
 export const getHtmlSharePublicBaseUrl = (): string => {
-  return `${getServerApiBaseUrl()}${HtmlSharePublicRoute.Root}`;
+  // 2026-11-04 修正：这里拼的是用户浏览器打开的分享公开链接（/s/{shareId}），
+  // 必须用分享服务自己的域名（getShareApiBaseUrl，见上方注释）。旧实现误用
+  // getServerApiBaseUrl() —— 登录后 baseUrl 被 newapi_config.apiUrl 覆盖成
+  // model-api-test.maas.com.cn，分享链接会指到 New-API 域名，点开 404。
+  return `${getShareApiBaseUrl()}${HtmlSharePublicRoute.Root}`;
 };
 
 /**

@@ -10056,33 +10056,9 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle(AuthIpcChannel.ClaimCreditsFinalReward, async (_event, payload: { campaignCode?: string }) => {
-    try {
-      const campaignCode = payload?.campaignCode?.trim();
-      if (!campaignCode) return { success: false, error: 'Missing campaign code' };
-      const serverBaseUrl = getServerApiBaseUrl();
-      const url = appendKeyfromQuery(`${serverBaseUrl}/api/credits-reset-campaign/free-credits/claim`);
-      const resp = await fetchWithAuth(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ campaignCode }),
-      });
-      const body = (await resp.json()) as {
-        code: number;
-        message?: string;
-        data?: Record<string, unknown>;
-      };
-      if (!resp.ok || body.code !== 0 || !body.data) {
-        return { success: false, error: body.message || `Claim failed (${resp.status})` };
-      }
-      return { success: true, data: body.data };
-    } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Claim failed',
-      };
-    }
-  });
+  // ClaimCreditsFinalReward 已于 2026-11-04 删除：积分活动（credits-reset-campaign）
+  // 后端无此路由，旧实现还误用 getServerApiBaseUrl()（登录后被 newapi_config
+  // 劫持成 New-API 域名）——调用必然 401。渲染层入口与 preload 暴露一并移除。
 
   // 侧边栏广告位（client banner）已于 2026-09-29 整体下线：
   // 原 GetActiveClientBanner / GetActiveClientBanners / GetClientBannerSnapshot
@@ -10589,7 +10565,7 @@ if (!gotTheLock) {
       const { scopedFetch } = capturePublishingRequest();
       const options = sanitizeCreateFromGeneratedVideoInput(input);
       return await createGeneratedVideoShare(
-        getServerApiBaseUrl(),
+        getShareApiBaseUrl(),
         getHtmlSharePublicBaseUrl(),
         scopedFetch,
         options,
@@ -10605,7 +10581,7 @@ if (!gotTheLock) {
       const { scopedFetch } = capturePublishingRequest();
       const options = sanitizeGetGeneratedVideoSourceInput(input);
       return await getGeneratedVideoShareSource(
-        getServerApiBaseUrl(),
+        getShareApiBaseUrl(),
         getHtmlSharePublicBaseUrl(),
         scopedFetch,
         options.taskId,
@@ -10626,7 +10602,7 @@ if (!gotTheLock) {
         .update(options.resultUrl, 'utf8')
         .digest('hex');
       return await resolveLegacyGeneratedVideoSource(
-        getServerApiBaseUrl(),
+        getShareApiBaseUrl(),
         scopedFetch,
         resultUrlSha256,
       );
@@ -10640,7 +10616,7 @@ if (!gotTheLock) {
     try {
       const options = sanitizeGetHtmlShareBySourceInput(input);
       const result = await getHtmlShareBySource(
-        getServerApiBaseUrl(),
+        getShareApiBaseUrl(),
         getHtmlSharePublicBaseUrl(),
         fetchWithAuth,
         options.sourceType,
@@ -19576,17 +19552,15 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     profiler.measure('createWindow');
     console.log('[Main] initApp: window created');
 
-    // ── Pre-warm quota & model caches so provider resolution and config sync
+    // ── Pre-warm model caches so provider resolution and config sync
     // see real server data instead of empty defaults ──
+    // 2026-11-04：quota 预热腿已删（/api/user/quota 后端无此路由，旧 baseUrl 还会被
+    // newapi_config 劫持成 New-API 域名 401 刷屏）。subscriptionStatus /
+    // mediaGenerationEntitled 状态门改由登录后 auth:getQuota（getAppBackendBaseUrl）
+    // 供数，启动窗口沿用 cachedSubscriptionStatus 既有默认值。
     if (getAuthTokens()) {
       profiler.mark('startupCacheWarmup');
-      const warmupResult = await runStartupCacheWarmup({
-        serverBaseUrl: getServerApiBaseUrl(),
-        fetchWithAuth,
-        appendKeyfromQuery,
-        cachedSubscriptionStatus,
-        clientVersion: app.getVersion(),
-        t,
+      await runStartupCacheWarmup({
         // 走与 renderer auth:getModels 同一个共享入口（loadServerModelCatalog）：
         // TTL 内 + in-flight 复用让启动时对同一端点只抓一遍；抓不到时回上次成功的
         // 清单，而不是像以前那样把"成功的那一半"写进 serverModelMetadataCache
@@ -19606,8 +19580,6 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
           ];
         },
       });
-      cachedSubscriptionStatus = warmupResult.subscriptionStatus;
-      cachedMediaGenerationEntitled = warmupResult.mediaGenerationEntitled;
       profiler.measure('startupCacheWarmup');
     }
 
