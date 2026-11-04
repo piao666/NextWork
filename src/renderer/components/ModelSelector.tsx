@@ -368,7 +368,19 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   const controlled = onChange !== undefined;
   const globalSelectedModel = useSelector((state: RootState) => state.model.defaultSelectedModel);
   const currentAgentId = useSelector((state: RootState) => state.agent.currentAgentId);
-  const isLoggedIn = useSelector((state: RootState) => state.auth.isLoggedIn);
+  // 2026-11-04：登录判据必须与 App.tsx 的主界面闸门对齐（state.auth || state.login，
+  // 见 App.tsx 的 isLoggedIn 定义）。免登录恢复路径（init 从 localStore 恢复 SMS 登录
+  // 态）里 loginSuccess 只写 state.login；state.auth 要等 init 末尾那句 void
+  // refreshAuthState() 网络预热完成才亮。只看 state.auth 的话，这段窗口里（慢网或
+  // 预热失败时无限长）用户已经进了主界面，空列表却显示「请先在设置中配置模型」，
+  // 而且下面的自动重试被 !isLoggedIn 拦死、一次都不补火 —— 2026-11-04 用户报障
+  // 「打开时免登录直接进来，模型列表没渲染出来」就是这条。login slice 用 null-safe
+  // 读法：测试的 mock store 常只挂 auth 一个 slice。
+  const isAuthLoggedIn = useSelector((state: RootState) => state.auth.isLoggedIn);
+  const isCustomLoggedIn = useSelector(
+    (state: RootState) => (state as Partial<RootState>).login?.isLoggedIn === true,
+  );
+  const isLoggedIn = isAuthLoggedIn || isCustomLoggedIn;
   const isAuthLoading = useSelector((state: RootState) => state.auth.isLoading);
   const rawSelectedModel = controlled ? value ?? null : globalSelectedModel;
   // 2026-10-13：空 id 的选中模型 = 「服务端没有下发任何可用模型」的占位（见 modelSlice 的
@@ -852,8 +864,13 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     //   2. 那一趟加载失败了（2026-11-02 报障：主进程七次 getModels 全部 200、零失败，
     //      界面上却显示"没配置"，用户退出重开才好）。
     // 两种情况统一显示"加载中"，后台由上面的自动重试补火，不再给任何重试入口。
-    // 未登录时保留原文案——那种情况确实应该去登录/配置本地 provider。
-    if (isLoggedIn) {
+    // 判据是 isLoggedIn || isAuthLoading：isLoggedIn 现在是与 App 一致的合并判据
+    // （state.auth || state.login）；isAuthLoading 覆盖 loginSuccess 派发之前的那段
+    // 恢复趟（ui.login=hide 的部署里主界面在恢复趟就渲染）。isAuthLoading 的所有
+    // 出口（成功/登出/过期/暂不可用/异常）都会置回 false，未登录用户不会被永久
+    // 卡在"加载中"。
+    // 未登录且不在恢复趟时保留原文案——那种情况确实应该去登录/配置本地 provider。
+    if (isLoggedIn || isAuthLoading) {
       return (
         <div className="px-3 py-1.5 rounded-xl bg-surface text-secondary text-sm">
           {i18nService.t('modelSelectorModelsLoading')}
