@@ -4,6 +4,7 @@
  * Validates spawn requests, prepares child sessions, stages attachments, binds delivery context, and registers runs.
  */
 import { promises as fs } from "node:fs";
+import { logInfo } from "../../../logger.js";
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import { isAcpRuntimeSpawnAvailable } from "../../../acp/runtime/availability.js";
 import { isExecutionIdentityCollectionEnabled } from "../../../audit/audit-config.js";
@@ -97,6 +98,7 @@ export async function spawnSubagentDirect(
 ): Promise<SpawnSubagentResult> {
   const promptedAt = Date.now();
   const task = params.task;
+  logInfo(`[SUBAGENT-SPAWN] Entry | label="${params.label || ""}" | collect=${params.collect === true} | outputSchema=${params.outputSchema != null} | swarmGroupId=${params.groupId ?? "none"} | depth=${ctx.agentSessionKey ? "child" : "root"} | runtime=${params.runtime ?? "subagent"}`);
   const label = params.label?.trim() || "";
   const requestThreadBinding = params.thread === true;
   const sandboxMode = params.sandbox === "require" ? "require" : "inherit";
@@ -688,6 +690,7 @@ export async function spawnSubagentDirect(
       spawnMode,
       agentSessionKey: ctx.agentSessionKey,
     });
+    logInfo(`[SUBAGENT-SPAWN] Success | childSessionKey=${childSessionKey} | runId=${childRunId} | mode=${spawnMode} | label="${label || ""}" | taskName=${taskName} | collect=${params.collect === true} | elapsed=${Date.now() - promptedAt}ms`);
     return {
       status: "accepted",
       childSessionKey,

@@ -887,6 +887,10 @@ class AuthService {
         isLoggedIn: true,
         userInfo: user,
       });
+      // Keep the main-process account identity aligned with legacy SMS login
+      // flows so account-scoped integrations (including Tianwen) cannot reuse
+      // credentials from a previous portal-authenticated user.
+      await window.electron.store.set('auth_user', user);
     } catch (error) {
       console.error('Failed to save user to config:', error);
     }

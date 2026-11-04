@@ -12,6 +12,7 @@ import type { ToolLoopDetectionConfig } from "../config/types.tools.js";
 import { sha256Hex } from "../infra/crypto-digest.js";
 import type { SessionState, ToolCallRecord } from "../logging/diagnostic-session-state.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
+import { logInfo as rootLogInfo } from "../logger.js";
 import { isPlainObject } from "../utils.js";
 import { isMessagingToolSendAction } from "./embedded-agent-messaging.js";
 import {
@@ -510,6 +511,8 @@ export function detectToolCallLoop(
   const pingPong = getPingPongStreak(history, currentHash);
   const argumentChurnLivenessSignal =
     argumentChurn.count >= TOOL_LOOP_WARNING_THRESHOLD ? ("argument_churn" as const) : undefined;
+
+  rootLogInfo(`[TOOL-LOOP] Check | tool="${toolName}" | historySize=${history.length} | sameArgRepeat=${history.filter((h) => h.toolName === toolName && h.argsHash === currentHash).length} | noProgressStreak=${noProgressStreak} | unknownStreak=${unknownToolStreak.count} | pingPong=${pingPong.count} | abortedStreak=${abortedLoop.signatureStreak}/${abortedLoop.total}`);
 
   if (unknownToolStreak.count >= UNKNOWN_TOOL_THRESHOLD) {
     return {

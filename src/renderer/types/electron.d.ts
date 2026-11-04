@@ -167,14 +167,6 @@ import type {
   SiteUpdateTitleInput,
 } from '../../shared/site/constants';
 import type {
-  SkinApplyResponse,
-  SkinBindThemeResponse,
-  SkinDeactivateResponse,
-  SkinDeleteResponse,
-  SkinGetActiveResponse,
-  SkinListResponse,
-} from '../../shared/skin/types';
-import type {
   SkillHistoryScanResult,
   SkillProposalApplyResult,
   SkillProposalEvaluateResult,
@@ -185,6 +177,14 @@ import type {
   SkillWorkshopIpcResponse,
   SkillWorkshopSettings,
 } from '../../shared/skills/workshop';
+import type {
+  SkinApplyResponse,
+  SkinBindThemeResponse,
+  SkinDeactivateResponse,
+  SkinDeleteResponse,
+  SkinGetActiveResponse,
+  SkinListResponse,
+} from '../../shared/skin/types';
 import type { CoworkTempDirPreview } from './cowork';
 interface ApiResponse {
   ok: boolean;
@@ -557,9 +557,8 @@ interface McpMarketplaceData {
 import type { AgentLegacyIdentityCleanupResult } from '@shared/agent';
 import type { Platform } from '@shared/platform';
 
-import type { IMPairingListResult } from '../../shared/im/pairing';
-
 import type { CoworkGoal } from '../../shared/cowork/goal';
+import type { IMPairingListResult } from '../../shared/im/pairing';
 import type { Agent, PresetAgent } from './agent';
 
 interface CreditItem {
@@ -848,6 +847,144 @@ interface IElectronAPI {
       error?: string;
     }>;
     onChanged: (callback: () => void) => () => void;
+  };
+  // 天问知识库
+  tianwen: {
+    getConfig: () => Promise<any>;
+    connect: (baseUrl?: string) => Promise<{
+      config: any;
+      createdUser: boolean;
+      createdTenant: boolean;
+    }>;
+    configure: (config: any) => Promise<{ success: boolean }>;
+    completeBinding: (config: any) => Promise<any>;
+    clearConfig: () => Promise<{ success: boolean }>;
+    checkAuthConfig: (baseUrl?: string) => Promise<{ privateDeploy: boolean }>;
+    sendSmsCode: (phone: string) => Promise<{ success: boolean; message: string }>;
+    phoneLogin: (phone: string, code: string) => Promise<any>;
+    phoneLoginConfirm: (preLoginToken: string, deptId: number, phone: string) => Promise<any>;
+    getTenants: (jwt: string) => Promise<any[]>;
+    switchTenant: (jwt: string, tenantId: number | string) => Promise<{ jwt: string; refreshToken: string }>;
+    resetApiKey: (jwt: string, tenantId: string | number) => Promise<string>;
+    getBindStatus: () => Promise<{
+      configured: boolean;
+      hasKbId: boolean;
+      privateDeploy: boolean;
+      tenantName?: string;
+      boundAt?: string;
+    }>;
+    listKnowledgeBases: () => Promise<{ id: string; name: string; type?: string }[]>;
+    createKnowledgeBase: (name: string) => Promise<{ id: string; name: string }>;
+    uploadFile: (filePath: string) => Promise<{
+      success: boolean;
+      message?: string;
+      documentId?: string;
+      duplicate?: boolean;
+    }>;
+    selectKbUploadFiles: () => Promise<string[]>;
+    selectKbUploadFolder: () => Promise<string[]>;
+    search: (request: { query: string; top_k?: number }) => Promise<any>;
+    buildDocumentLink: (documentId: string) => Promise<string>;
+    // —— 知识库浏览（能力四）——
+    getKbDetail: (kbId: string) => Promise<{
+      id: string;
+      name: string;
+      description?: string;
+      indexing_strategy?: { wiki_enabled?: boolean };
+      document_count?: number;
+    } | null>;
+    listKbDocuments: (request: {
+      knowledgeBaseId: string;
+      page?: number;
+      pageSize?: number;
+      keyword?: string;
+      fileType?: string;
+      parseStatus?: string;
+      source?: string;
+      tagId?: string;
+      startDate?: string;
+      endDate?: string;
+    }) => Promise<{
+      success: boolean;
+      message?: string;
+      data?: Array<{
+        id: string;
+        title: string;
+        description?: string;
+        type?: string;
+        file_name?: string;
+        file_type?: string;
+        file_size?: number;
+        parse_status?: string;
+        summary_status?: string;
+        channel?: string;
+        tag_id?: string;
+        error_message?: string;
+        created_at?: string;
+        updated_at?: string;
+      }>;
+      total?: number;
+      page?: number;
+      page_size?: number;
+    }>;
+    getKbDocument: (documentId: string) => Promise<any>;
+    listKbDocumentChunks: (
+      documentId: string,
+      page?: number,
+      pageSize?: number,
+    ) => Promise<{
+      success: boolean;
+      message?: string;
+      data?: Array<{
+        id: string;
+        content: string;
+        chunk_index?: number;
+        start_at?: number;
+        end_at?: number;
+        metadata?: Record<string, unknown>;
+        created_at?: string;
+      }>;
+      total?: number;
+      page?: number;
+      page_size?: number;
+    }>;
+    listKbTags: (kbId: string) => Promise<Array<{ id: string; name: string; description?: string }>>;
+    downloadKbDocument: (documentId: string, fileName?: string) => Promise<{
+      success: boolean;
+      message?: string;
+      filePath?: string;
+    }>;
+    previewKbDocument: (documentId: string) => Promise<{
+      success: boolean;
+      message?: string;
+      fileName?: string;
+      mimeType?: string;
+      text?: string;
+      filePath?: string;
+    }>;
+    getKbWikiIndex: (kbId: string, options?: { types?: string[]; limit?: number; cursor?: string }) => Promise<any>;
+    listKbWikiPages: (request: {
+      knowledgeBaseId: string;
+      pageType?: string;
+      page?: number;
+      pageSize?: number;
+      query?: string;
+    }) => Promise<any>;
+    getKbWikiPage: (kbId: string, slug: string) => Promise<any>;
+    searchKbWiki: (kbId: string, query: string) => Promise<any[]>;
+    getKbWikiStats: (kbId: string) => Promise<any>;
+    getKbWikiLog: (request: { knowledgeBaseId: string; cursor?: string; limit?: number }) => Promise<any>;
+    getKbWikiGraph: (request: {
+      knowledgeBaseId: string;
+      mode?: 'overview' | 'ego';
+      center?: string;
+      depth?: number;
+      limit?: number;
+    }) => Promise<{
+      nodes: Array<{ slug: string; title: string; page_type?: string; link_count?: number }>;
+      edges: Array<{ source: string; target: string }>;
+      meta?: { mode?: string; total?: number; returned?: number; truncated?: boolean; center?: string };
+    }>;
   };
   kits: {
     fetchStore: () => Promise<{ success: boolean; data?: string; error?: string }>;

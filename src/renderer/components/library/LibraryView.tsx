@@ -116,6 +116,7 @@ import {
   LibraryLoadPhase,
 } from './libraryLocalQueryState';
 import LibraryPreviewModal from './LibraryPreviewModal';
+import LibraryKnowledgeView from './knowledge/LibraryKnowledgeView';
 import {
   type LibraryRefreshBatch,
   LibraryRefreshCoordinator,
@@ -205,6 +206,7 @@ const CATEGORY_FILTERS = [
 const SOURCE_FILTERS = [
   LibrarySourceFilter.Local,
   LibrarySourceFilter.Cloud,
+  LibrarySourceFilter.Knowledge,
 ] as const;
 
 const getLocalLibraryError = (code?: LibraryErrorCode, fallback?: string): string => {
@@ -461,6 +463,7 @@ const LibraryViewContent: React.FC<LibraryViewProps> = ({
   const wantsLocalGrid = wantsLocal && viewMode === LibraryViewMode.Grid;
   const wantsLocalList = wantsLocal && !wantsLocalGrid;
   const wantsCloud = source === LibrarySourceFilter.Cloud;
+  const wantsKnowledge = source === LibrarySourceFilter.Knowledge;
   const hasActiveLocalFilter = category !== LibraryCategory.All
     || keyword.length > 0
     || favoritesOnly;
@@ -1545,7 +1548,9 @@ const LibraryViewContent: React.FC<LibraryViewProps> = ({
         aria-busy={loadingFeedback.ariaBusy}
         className="min-h-0 flex-1 overflow-auto [scrollbar-gutter:stable]"
       >
-          {wantsCloud ? (
+          {wantsKnowledge ? (
+            <LibraryKnowledgeView />
+          ) : wantsCloud ? (
             <LibraryCloudView
               data={visibleCloudData}
               loadingFeedback={loadingFeedback}

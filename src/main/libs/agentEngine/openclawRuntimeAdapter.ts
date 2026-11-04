@@ -286,6 +286,7 @@ import {
 } from './subagent/historyBackfill';
 import {
   isSubagentSessionKey,
+  parseAgentIdFromSubagentSessionKey,
 } from './subagent/sessionKeys';
 import {
   SubagentSessionMaterializer,
@@ -13345,6 +13346,18 @@ this.logAssistantModelLabel(
     }
 
     if (!sessionId) {
+      // Sub-agent sessions only exist in gateway memory. Route their lifecycle
+      // and tool progress events to the parent session so the UI shows progress.
+      // Chat events are NOT routed here — the announce system handles final delivery.
+      if (sessionKey && isSubagentSessionKey(sessionKey)) {
+        const subagentParentSessionId = this.resolveSubagentSessionToParent(sessionKey);
+        if (subagentParentSessionId) {
+          sessionId = subagentParentSessionId;
+        }
+      }
+    }
+
+    if (!sessionId) {
       if (stream === 'lifecycle'
         && (lifecyclePhase === AgentLifecyclePhase.End || lifecyclePhase === AgentLifecyclePhase.Error)) {
         console.warn(
@@ -13618,6 +13631,18 @@ this.logAssistantModelLabel(
       this.latestCronSessionKeyByCacheKey.set(cronKey.cacheKey, normalizedSessionKey);
     }
     this.sessionIdBySessionKey.set(normalizedSessionKey, sessionId);
+  }
+
+  /**
+   * 解析子 agent 的 session key，反向查找其父会话的 cowork session ID。
+   * 子 agent key 格式：agent:<parentAgentId>:<namespace>:<id>
+   * 父会话 key 格式：agent:<parentAgentId>:main
+   */
+  private resolveSubagentSessionToParent(sessionKey: string): string | null {
+    const parentAgentId = parseAgentIdFromSubagentSessionKey(sessionKey);
+    if (!parentAgentId) return null;
+    const parentSessionKey = `agent:${parentAgentId}:main`;
+    return this.sessionIdBySessionKey.get(parentSessionKey) ?? null;
   }
 
   /**
