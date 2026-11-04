@@ -556,6 +556,11 @@ const createMarkdownComponents = (
     <>{children}</>
   ),
   code: CodeBlock,
+  // 表格宽度：容器够宽时仍走 w-full 铺满（宽屏视觉不变）；容器不够宽时靠
+  // 每个单元格的 min-w 撑开，由外层 overflow-x-auto 横向滚动。
+  // 用 w-full + min-w（而不是 w-max）：w-max 取 max-content，长文本列（证据位置那种
+  // 60+ 字）会把单列撑到 800px 以上，窄面板里要横滚好几屏；
+  // min-w 只保证「每列至少 6rem」的可读下限，多余空间仍按内容分配。
   table: ({ node: _node, className: _className, children, ...props }: any) => (
     <div className={`${spacing === 'compact' ? 'my-2' : 'my-4'} overflow-x-auto rounded-xl border border-border`}>
       <table className="border-collapse w-full" {...props}>
@@ -578,13 +583,16 @@ const createMarkdownComponents = (
       {children}
     </tr>
   ),
+  // min-w-[6rem] 是列宽的「可读下限」：没有它时，中文每字都是合法断行点，
+  // 窄容器下浏览器按 min-content 分宽，会把某一列压成「一个字一行」（右侧文件预览踩过）。
+  // 6rem≈96px，一列能放 5-6 个汉字，配合外层 overflow-x-auto 整体横滚，不会挤压变形。
   th: ({ node: _node, className: _className, children, ...props }: any) => (
-    <th className="markdown-table-head-cell px-4 py-[9px] text-left dark:text-foreground" {...props}>
+    <th className="markdown-table-head-cell min-w-[6rem] px-4 py-[9px] text-left dark:text-foreground" {...props}>
       {children}
     </th>
   ),
   td: ({ node: _node, className: _className, children, ...props }: any) => (
-    <td className="markdown-table-cell px-4 dark:text-foreground/90" {...props}>
+    <td className="markdown-table-cell min-w-[6rem] px-4 dark:text-foreground/90" {...props}>
       {children}
     </td>
   ),

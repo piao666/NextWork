@@ -117,11 +117,20 @@ blockquote {
   color: var(--lobster-text-secondary);
 }
 
-/* 任务列表项（checkbox 由原始 HTML 带进来）：复选框与文字垂直居中，行高按设计稿 32px */
+/* 任务列表项（checkbox 由原始 HTML 带进来）：复选框与文字垂直居中，行高按设计稿 32px。
+   display 必须是 block，不要改回 flex：flex 容器会把 li 的每个行内子元素拆成独立 flex
+   item —— 中文被逐字断成竖列、每个 <code> 脱离文字流单独成块压在正文上（`- [ ]` 项里带
+   inline code 时必现，见 2026-11-04 的 4fee85de 诊断包）。块级流由文本自然折行，
+   checkbox 用 vertical-align 跟首行对齐即可；li 的 display 不是 list-item 时 marker
+   本就不生成，所以文字起点与 flex 时代一致。 */
 .markdown-content li:has(> input[type='checkbox']) {
-  display: flex;
-  align-items: center;
+  display: block;
   line-height: 32px;
+}
+
+.markdown-content li:has(> input[type='checkbox']) > input[type='checkbox'] {
+  vertical-align: middle;
+  margin: 0 6px 2px 0;
 }
 
 .chat-message {
