@@ -4,6 +4,10 @@ import { classifyErrorKey, CoworkErrorI18nKey, isLobsterAIQuotaExhaustedError, l
 import { stripCronRecentRunHistoryBlock } from '../../../common/cronRecentRunHistory';
 import { stripCronUnattendedPreamble } from '../../../common/cronUnattendedPreamble';
 import { isScheduledTaskModelUnavailableError } from '../../../scheduledTask/modelUnavailable';
+import {
+  CRON_DELIVERY_CHANNEL_UNAVAILABLE_RE,
+  resolveScheduledTaskOnlyErrorKey,
+} from '../../../scheduledTask/scheduledTaskOnlyErrorKeys';
 import { isScheduledTaskTimeoutFailure } from '../../../scheduledTask/timeoutFailure';
 import type {
   Schedule,
@@ -26,42 +30,13 @@ import type { Model } from '../../store/slices/modelSlice';
 import { sanitizeUserVisibleBrandText } from '../../utils/brandSanitizer';
 import { resolveOpenClawModelRef } from '../../utils/openclawModelRef';
 
-const LOCAL_PROVIDER_PRECHECK_SKIPPED_RE = /local provider endpoint is not reachable/i;
-// 模型不可用类失败的判定（含 cron allowlist 拒绝）与 main 侧自动重试共用，
-// 见 src/scheduledTask/modelUnavailable.ts。
-// OpenClaw cron 投递前置校验：引擎侧一个可用渠道都没有（常见于任务投递
-// 平台的连接已断开/失效）。原文是一大段带 CLI 指引的英文，用户看不懂，
-// 归类成一句可行动的中文提示。
-const CRON_DELIVERY_CHANNEL_REQUIRED_RE = /Channel is required|no configured channels detected/i;
-
-// 引擎在 `cron.add` / `cron.update` 上校验 announce 靶标时抛的三条原文
-// （openclaw/src/cron/delivery-channel-validation.ts 的 assertConfiguredAnnounceChannel）：
-//   - `delivery.channel is not a known channel: <id>`  —— 渠道 id 根本没注册
-//   - `delivery.channel is not configured: <id>`       —— 渠道注册了但客户端没配
-//   - `delivery.channel must be one of: <a>, <b>`      —— 靶标指向的渠道当前不可投递
-// 同一段校验还管 `delivery.failureDestination.channel` 与 `failureAlert.channel`，
-// 三条判词一字不差，一并收。2026-11-03 线上（每日 09:50 必败）：微信开关关掉后任务
-// 靶标仍指 `openclaw-weixin`，每次手动运行都弹 `运行任务失败: invalid cron.update
-// params: delivery.channel is not configured: NextWork-weixin` —— 带内部渠道 id 的
-// 英文原文，用户既看不懂也做不了。三条落到同一句：去把投递平台重新连上/打开。
-// 渠道 id 一律不往外露。
-const CRON_DELIVERY_CHANNEL_UNAVAILABLE_RE =
-  /(?:delivery(?:\.failureDestination)?|failureAlert)\.channel\s+(?:is not configured|is not a known channel|must be one of)\s*:/i;
-
-// 引擎的 fail-closed 检查：工作区里出现旧版本遗留的迁移状态文件时，每个 agent
-// turn 都会被拒（openclaw/src/agents/workspace-legacy-state.ts）。原文是一整句
-// 带 CLI 指引的英文（... requires migration for <path>; run openclaw doctor
-// --fix.），用户既看不懂，也不该被要求去跑命令行。用「重启应用」收口——清理
-// 发生在启动时。
-const LEGACY_WORKSPACE_STATE_RE = /Legacy workspace setup state requires migration/i;
-
-// 操作者取消类：暂停/删除任务时，引擎会取消正在跑的那一次运行，并把英文
-// 原因写进 run.error（openclaw/src/cron/service/ops-mutations.ts、
-// active-jobs.ts、"Cancelled by operator." 兜底）。这不是故障而是用户自己的
-// 操作，原文透出只会让人以为任务坏了。历史记录里已落库的英文原文也靠这几条
-// 规则翻回来，所以规则写在展示侧而不是改引擎文案。
-const CRON_JOB_DISABLED_BY_OPERATOR_RE = /cron job disabled by operator/i;
-const CRON_JOB_REMOVED_BY_OPERATOR_RE = /cron job removed by operator|Cancelled by operator/i;
+// [2026-11-04] 定时任务专属报错表（resolveScheduledTaskOnlyErrorKey）已抽到
+// src/scheduledTask/scheduledTaskOnlyErrorKeys.ts —— main 侧落库链
+// （openclawRuntimeAdapter.surfaceCronRunFailureMessage）当天接入共用，为的是
+// 同一句引擎原文在对话流错误卡 / 错误条 / 任务详情页 / 运行历史说同一句话
+// （2026-10-15 现场「访问流量太密集啦」vs「当前任务模型暂不可用」就是这两张
+// 表的分叉）。这里 re-export 维持旧 import 路径不变。
+export { resolveScheduledTaskOnlyErrorKey };
 
 // OpenClaw appends a "Current time: ... (tz)\nReference UTC: ..." block to cron
 // prompts as agent-facing context. Match either line anywhere so display paths
@@ -77,48 +52,11 @@ const CRON_TIME_CONTEXT_LINES_RE = /^(Current time:|Reference UTC:).*$/gm;
  * 于是同一句引擎原文在两边落成两种说法（「暂无可用渠道，请检查连接」vs「任务执行出错，
  * 请重试」这类）。方向由用户拍板：**以详情页为准**。
  *
+ * 2026-11-04 起本体搬到 src/scheduledTask/scheduledTaskOnlyErrorKeys.ts（main 侧
+ * 落库链也接进来了，同一失败全界面一句话）；此处保留说明与 re-export。
+ *
  * 返回 i18n key；返回 null 表示这条报错不是定时任务特有的，调用方继续走通用链。
  */
-export function resolveScheduledTaskOnlyErrorKey(raw: string): string | null {
-  if (CRON_DELIVERY_CHANNEL_REQUIRED_RE.test(raw)) {
-    return 'scheduledTasksDeliveryChannelRequired';
-  }
-  if (CRON_DELIVERY_CHANNEL_UNAVAILABLE_RE.test(raw)) {
-    return 'scheduledTasksDeliveryChannelUnavailable';
-  }
-  if (LEGACY_WORKSPACE_STATE_RE.test(raw)) {
-    return 'scheduledTasksLegacyWorkspaceData';
-  }
-  if (CRON_JOB_DISABLED_BY_OPERATOR_RE.test(raw)) {
-    return 'scheduledTasksRunCancelledJobPaused';
-  }
-  if (CRON_JOB_REMOVED_BY_OPERATOR_RE.test(raw)) {
-    return 'scheduledTasksRunCancelled';
-  }
-  if (LOCAL_PROVIDER_PRECHECK_SKIPPED_RE.test(raw)) {
-    return 'scheduledTasksLocalProviderRetrying';
-  }
-  // ⚠️ 「余额够别的、只是不够这一轮」（上游预扣费 403）**不走这条**：模型本身是好的，
-  // 只是这一轮按它的单价预算出来的预扣额超过了余额。说成「当前任务模型已不可用，请重新
-  // 选择」会把用户支去找模型，而对话页走 classifyErrorKey 说的是「本轮预计消耗超出当前
-  // 余额，可改用消耗更低的模型继续」—— 同一个事件在界面上不能有两种说法（2026-10-12
-  // 测试报的正是「模型被关掉后提示余额不足」，两边都指错方向）。
-  // 注意 isScheduledTaskModelUnavailableError 本身对这个 key 返回 true（main 侧自动换
-  // 模型要用它），这里只是**文案归类**这一处收窄，不改那个判据。
-  if (
-    isScheduledTaskModelUnavailableError(raw)
-    && classifyErrorKey(raw) !== CoworkErrorI18nKey.InsufficientBalanceForModelCost
-  ) {
-    return 'scheduledTasksFormValidationModelUnavailable';
-  }
-  // 限流在定时任务里有自己的说法（`scheduledTasksModelTemporarilyUnavailable`），
-  // 与 cowork 通用限流文案不同 —— 定时任务没有「稍后手动重试」这个动作，文案要
-  // 落在「任务会在下个周期自己再跑」上。
-  if (classifyErrorKey(raw) === CoworkErrorI18nKey.RateLimit) {
-    return 'scheduledTasksModelTemporarilyUnavailable';
-  }
-  return null;
-}
 
 /**
  * BUG-004（2026-11-03）：超时判定证据。引擎跑满墙钟上限的失败有两个出口两种

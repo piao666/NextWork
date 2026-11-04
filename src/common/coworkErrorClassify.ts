@@ -713,6 +713,29 @@ const ERROR_RULES: Array<[RegExp, string]> = [
     /local\s+provider\s+preflight|provider\s+preflight\s+failed/i,
     CoworkErrorI18nKey.CronModelPreflightSkipped,
   ],
+  // 引擎 tool-loop recovery 终止判词（agent-loop.ts 的
+  // TOOL_LOOP_RECOVERY_TERMINATED_MESSAGE 逐字）：
+  //   `The engine stopped this run because tool-loop recovery encountered
+  //    another critical loop. No blocked tool action was executed.`
+  //
+  // **必须排在宽规则之前**：这句话里没有任何失败语义词（timeout / rate limit /
+  // unavailable 全没有），整条落到兜底 ModelRequestFailed —— 界面于是说「模型请求
+  // 失败。可以点「重试」…」，与事实完全相反：模型没失败，是它**把同一个工具连调
+  // 20+ 次同结果**、被引擎的 critical loop 刹车终止（2026-11-04 客户机，学习总结
+  // 71b61898，job 2306c101：kimi-k2.6 连续 exec 218 次，`identical outcomes 20
+  // times` 拦截后 tool-loop recovery 再撞一次终止 run）。
+  //
+  // 判据取特征词组 `tool-loop recovery encountered another critical loop`
+  // 而非整句：这是引擎的固定措辞（与客户端 OPENCLAW_TOOL_LOOP_RECOVERY_TERMINATED
+  // 提示同源），普通对话文本不会出现。注意 cron 落库链拿到的 error 字段已被引擎
+  // 洗成 GENERIC `LLM request failed.`（判词只在转录 assistant 消息里）——那条路
+  // 的归类兜底在 openclawRuntimeAdapter 的 surfaceCronRunFailureMessage（读转录
+  // 尾部判词 assistant），本条规则负责**任何手里拿到判词原文的链路**（chat 流、
+  // 历史回放、未来的引擎版本若不再洗 error）。
+  [
+    /tool-loop\s+recovery\s+encountered\s+another\s+critical\s+loop/i,
+    CoworkErrorI18nKey.ToolLoopBlocked,
+  ],
   // 引擎的「凭证被熔断」提示。**必须排在 billing 宽规则之前**（2026-10-10 加；
   // 2026-10-13 在表首插入了上面那条 preflight 规则，它不再是第一位，但本条要避开
   // 的对手没变 —— 下面 billing 规则里的裸词 `billing`）。

@@ -76,6 +76,7 @@ import {
   PLAN_MODE_EXECUTION_OVERRIDE_MARKER,
 } from '../../../shared/cowork/planMode';
 import { isScheduledTaskSession } from '../../../shared/cowork/scheduledTaskSessionTitle';
+import { resolveScheduledTaskOnlyErrorKey } from '../../../scheduledTask/scheduledTaskOnlyErrorKeys';
 import { isScheduledTaskTimeoutFailure } from '../../../scheduledTask/timeoutFailure';
 import {
   buildSelectedTextPromptSection,
