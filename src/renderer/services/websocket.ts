@@ -158,16 +158,36 @@ class WebSocketService {
     console.log('[WebSocket] URL:', wsUrl);
     
     // P0: 对 token 进行 URL 编码，防止特殊字符导致后端解析失败
-    const encodedToken = encodeURIComponent(token);
-    console.log('[WebSocket] Token 已编码');
-    
-    const fullWsUrl = `${wsUrl}?token=${encodedToken}`;
+    const buildUrl = (value: string) => `${wsUrl}?token=${encodeURIComponent(value)}`;
+
+    const fullWsUrl = buildUrl(token);
     console.log('[WebSocket] 完整连接 URL (不含token):', wsUrl + '?token=***');
     
     this.allowReconnect = true;
     const isCurrentConnection = () => this.allowReconnect && this.client === client;
     const client = new Client({
       brokerURL: fullWsUrl,
+      // 主进程的 passive refresh 只把新 token 写进 sqlite，不推给渲染层；
+      // 渲染层手里的 userConfig.userInfo.token 可能已经过期。于是首跳必 1006，
+      // STOMP 内部重连又是同一个 brokerURL，只能靠第 5 次失败后的
+      // recoverConnection 会话探测换 token —— 表现为「败 5 次、等 6 秒才连上」。
+      // stompjs 7.3 每次 _connect 都会先 await beforeConnect 再读 brokerURL
+      // （client.js:422 / 525），所以在这里取一次主进程的最新 token 即可。
+      beforeConnect: async (target) => {
+        if (!isCurrentConnection()) return;
+        try {
+          const latest = await window.electron?.auth?.getAccessToken?.();
+          if (!latest || !isCurrentConnection()) return;
+          const next = buildUrl(latest);
+          if (next === target.brokerURL) return;
+          target.brokerURL = next;
+          // 只记事实、不记 token：看到这行就说明主进程那份和渲染层手里那份
+          // 确实不一样，按新的重连；看不到就说明首跳时还来得及，或主进程也没换。
+          this.logLifecycle('beforeConnect: swapped in the latest access token');
+        } catch (error) {
+          console.warn('[WebSocket] 取最新 token 失败，沿用当前 token:', error);
+        }
+      },
       // P2: 重连 jitter，避免滚动重启时所有客户端同时重连造成惊群效应
       reconnectDelay: this.retryDelayMs + Math.random() * 1000,
       connectionTimeout: WebSocketRecoveryPolicy.ConnectionTimeoutMs,
