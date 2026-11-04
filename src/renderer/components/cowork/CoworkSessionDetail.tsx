@@ -45,6 +45,10 @@ import type { CoworkSkillPlacement } from '../../../shared/cowork/skillPlacement
 import { ShareDeploymentCandidateSource } from '../../../shared/shareDeployment/constants';
 import { resolveArtifactAutoPreviewEnabled } from '../../config';
 import { selectIsPostpaidEnterpriseAccount } from '../../features/enterpriseAccount/selectors';
+import {
+  LocalFileRescueProvider,
+  useLocalFileRescueResolver,
+} from '../../providers/LocalFileRescueProvider';
 import { agentService } from '../../services/agent';
 import {
   collectSessionArtifacts,
@@ -58,6 +62,10 @@ import {
   normalizeProjectDirectoryForDedup,
   parseMediaTokensFromText,
 } from '../../services/artifactParser';
+import {
+  collectRescueSourcePaths,
+  parseWrittenPathReceipts,
+} from '../../services/artifactPathRescue';
 import { copyTextToClipboard } from '../../services/clipboard';
 import { configService, ConfigServiceEvent } from '../../services/config';
 import { coworkService } from '../../services/cowork';
@@ -4719,6 +4727,24 @@ if (isAgentBrowserPreviewTabOpen) {
     return formatAssistantDisplayText(value);
   }, []);
 
+  /**
+   * 同名文件兜底的源路径（2026-11-04 会话 0969db78 现场）：模型在最终回复里手写
+   * Markdown 链接时把中文目录「龙虾」percent-encode 成了「螃蟹」，文件明明写好了，
+   * 客户点开却只得到「文件不存在」。兜底索引只认**模型没参与拼写**的两路证据：
+   * 1) 工具写盘回执（`Successfully wrote … to <path>` / `written: <path> … bytes`）；
+   * 2) 渲染端从工具入参解析出的产物路径（sessionArtifacts）。
+   * 正文里的 markdown 链接**不进**索引 —— 它正是被弄坏的那一路。
+   */
+  const localFileRescuePaths = useMemo(() => {
+    const receiptPaths: string[] = [];
+    for (const message of currentSession?.messages ?? []) {
+      if (message.type !== 'tool_result' || !message.content) continue;
+      receiptPaths.push(...parseWrittenPathReceipts(message.content));
+    }
+    return collectRescueSourcePaths(sessionArtifacts, receiptPaths);
+  }, [currentSession?.messages, sessionArtifacts]);
+  const localFileRescueResolver = useLocalFileRescueResolver(localFileRescuePaths);
+
   const handleReEdit = useCallback((message: CoworkMessage) => {
     const ref = promptInputRef.current;
     if (!ref) return;
@@ -6294,6 +6320,9 @@ if (isAgentBrowserPreviewTabOpen) {
   return (
     // 分享已切自研 nextclaw-server：整段会话(聊天区+面板)统一挂载 Provider 放开分享入口（对齐上游）
     <ArtifactFileShareProvider sessionId={currentSession.id}>
+    {/* 同名文件兜底（见 services/artifactPathRescue.ts 顶部注释）：链接里的目录被模型
+        手写编码弄坏时，点开失败后按 basename 拉回真实落盘路径再试一次。 */}
+    <LocalFileRescueProvider resolver={localFileRescueResolver}>
     <div className="flex-1 flex flex-col h-full overflow-hidden">
       {/* Header - spans full width */}
       <div
@@ -7402,6 +7431,7 @@ if (isAgentBrowserPreviewTabOpen) {
     )}
       </div>
     </div>
+    </LocalFileRescueProvider>
     </ArtifactFileShareProvider>
   );
 };

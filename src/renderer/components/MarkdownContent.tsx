@@ -11,6 +11,8 @@ import rehypeRaw from 'rehype-raw';
 // @ts-ignore
 import remarkMath from 'remark-math';
 
+import { useLocalFileRescue } from '../providers/LocalFileRescueProvider';
+import type { LocalFileRescueResolver } from '../services/artifactPathRescue';
 import { i18nService } from '../services/i18n';
 import { type ShellActionResult, showShellFailureToast, showToast } from '../utils/localFileActions';
 import { getLocalServiceLinkIcon } from './artifacts/artifactIconPolicy';
@@ -490,6 +492,7 @@ const createMarkdownComponents = (
   showRevealInFolderAction = false,
   onImageClick?: (image: { src: string; alt?: string | null }) => void,
   spacing: MarkdownSpacing = 'normal',
+  rescueLocalFilePath?: LocalFileRescueResolver | null,
 ) => ({
   details: ({ node: _node, className: _className, children, ...props }: any) => (
     <div className="my-2" {...props}>{children}</div>
@@ -646,6 +649,13 @@ const createMarkdownComponents = (
       const isDirectoryLink = looksLikeDirectory(filePath);
       const fileAppearance = getMarkdownFileLinkAppearance(filePath);
       const shouldShowRevealInFolderAction = showRevealInFolderAction && !isDirectoryLink;
+      // 「同名文件兜底」：模型手写的链接里目录可能被编错（现场见
+      // services/artifactPathRescue.ts 顶部注释），打开失败后再按 basename 拉回真实
+      // 路径重试一次。rescuePath 为 null 表示这条路不在兜底范围内（未挂 Provider、
+      // 名字对不上或同名多份），此时行为与改动前完全一致。
+      const rescuePath = (targetPath: string): string | null => (
+        rescueLocalFilePath ? rescueLocalFilePath(targetPath) : null
+      );
 
       const handleClick = async (e: React.MouseEvent<HTMLAnchorElement>) => {
         e.preventDefault();
@@ -656,6 +666,9 @@ const createMarkdownComponents = (
             return;
           }
 
+          // 先试同一条消息里上文给出的目录（`findFallbackPathFromContext`），再试同名
+          // 文件兜底。顺序刻意如此：同轮上下文里的目录是模型当轮给出的，比按名字
+          // 匹配更可能是它真正想指的那份。
           const fallbackPath = findFallbackPathFromContext(
             anchor,
             linkText,
@@ -664,6 +677,11 @@ const createMarkdownComponents = (
           if (fallbackPath) {
             const fallbackResult = await window.electron.shell.openPath(fallbackPath);
             if (!fallbackResult?.success) {
+              const rescued = rescuePath(fallbackPath);
+              if (rescued) {
+                const rescuedResult = await window.electron.shell.openPath(rescued);
+                if (rescuedResult?.success) return;
+              }
               console.error('Failed to open file (fallback):', fallbackPath, fallbackResult?.error);
               // 带上实际试过的路径（2026-10-29）：客户点正文里的文件链接打不开时，提示原先
               // 只说「文件不存在」，他无法确认说的是哪条路径、也没法念回来核对。这里传的是
@@ -671,6 +689,11 @@ const createMarkdownComponents = (
               showShellFailureToast(fallbackResult, 'openFileFailed', fallbackPath);
             }
           } else {
+            const rescued = rescuePath(filePath);
+            if (rescued) {
+              const rescuedResult = await window.electron.shell.openPath(rescued);
+              if (rescuedResult?.success) return;
+            }
             console.error('Failed to open file:', filePath, result?.error);
             showShellFailureToast(result, 'openFileFailed', filePath);
           }
@@ -713,6 +736,15 @@ const createMarkdownComponents = (
             resolveLocalFilePath
           );
           if (fallbackPath && fallbackPath !== filePath && await tryReveal(fallbackPath)) {
+            return;
+          }
+
+          // 同名文件兜底：链接里的目录被模型编错时（见 artifactPathRescue.ts），
+          // 「在文件夹中显示」也一并救回来 —— 否则点了只弹一句「文件不存在」。
+          const rescueTarget = rescueLocalFilePath
+            ? rescueLocalFilePath(fallbackPath ?? filePath)
+            : null;
+          if (rescueTarget && rescueTarget !== lastAttemptedPath && await tryReveal(rescueTarget)) {
             return;
           }
 
@@ -837,11 +869,20 @@ const MarkdownContent: React.FC<MarkdownContentProps> = ({
   onImageClick,
 }) => {
   const [isExpanded, setIsExpanded] = useState(false);
+  // 同名文件兜底（见 services/artifactPathRescue.ts）。直接从 context 取，不走 prop：
+  // 会渲染本地文件链接的入口有七八个，逐层加参数必漏。
+  const rescueLocalFilePath = useLocalFileRescue();
   const canUseLargePreview = enableLargePreview && shouldUseLargeMarkdownPreview(content);
   const useLargePreview = forceExpanded ? false : canUseLargePreview && !isExpanded;
   const components = useMemo(
-    () => createMarkdownComponents(resolveLocalFilePath, showRevealInFolderAction, onImageClick, spacing),
-    [resolveLocalFilePath, showRevealInFolderAction, onImageClick, spacing]
+    () => createMarkdownComponents(
+      resolveLocalFilePath,
+      showRevealInFolderAction,
+      onImageClick,
+      spacing,
+      rescueLocalFilePath,
+    ),
+    [resolveLocalFilePath, showRevealInFolderAction, onImageClick, spacing, rescueLocalFilePath]
   );
   // 正文行高按设计稿定为 32px（15px 字号）；紧凑态维持原有的收紧比例。
   const leadingClassName = spacing === 'compact' ? 'leading-[1.55]' : 'leading-[32px]';

@@ -4,7 +4,15 @@ import { createPortal } from 'react-dom';
 import { useSelector } from 'react-redux';
 
 import { selectIsPostpaidEnterpriseAccount } from '../../features/enterpriseAccount/selectors';
+import {
+  LocalFileRescueProvider,
+  useLocalFileRescueResolver,
+} from '../../providers/LocalFileRescueProvider';
 import { collectSessionArtifacts, loadDetectedFileArtifact } from '../../services/artifactDetection';
+import {
+  collectRescueSourcePaths,
+  parseWrittenPathReceipts,
+} from '../../services/artifactPathRescue';
 import { i18nService } from '../../services/i18n';
 import { type Artifact, PREVIEWABLE_ARTIFACT_TYPES } from '../../types/artifact';
 import type { CoworkMessage, CoworkSession } from '../../types/cowork';
@@ -281,7 +289,20 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
     return Number.isFinite(date.getTime()) ? formatDateTime(date) : null;
   }, [runStartedAt]);
 
+  // 同名文件兜底（与主会话视图同一份判据，见 services/artifactPathRescue.ts）：
+  // 定时任务轮次的回复同样是模型手写链接，同样会把中文目录编码编错。
+  const localFileRescuePaths = useMemo(() => {
+    const receiptPaths: string[] = [];
+    for (const message of cleanedMessages) {
+      if (message.type !== 'tool_result' || !message.content) continue;
+      receiptPaths.push(...parseWrittenPathReceipts(message.content));
+    }
+    return collectRescueSourcePaths(runArtifacts, receiptPaths);
+  }, [cleanedMessages, runArtifacts]);
+  const localFileRescueResolver = useLocalFileRescueResolver(localFileRescuePaths);
+
   const modal = (
+    <LocalFileRescueProvider resolver={localFileRescueResolver}>
     <div
       className="fixed inset-0 z-[9999] flex items-center justify-center"
       onClick={onClose}
@@ -394,6 +415,7 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
         </div>
       </div>
     </div>
+    </LocalFileRescueProvider>
   );
 
   if (typeof document === 'undefined') {
