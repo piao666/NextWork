@@ -412,6 +412,7 @@ import { resetDingtalkDwsAuth } from './libs/dingtalkDwsInstall';
 import { getDshEngineManager } from './libs/dshEngineManager';
 import {
   getAppBackendBaseUrl,
+  getEnterpriseRefreshTokenUrl,
   getHtmlSharePublicBaseUrl,
   getKitStoreUrl,
   getModelChannelsUrl,
@@ -7288,22 +7289,8 @@ if (!gotTheLock) {
       headers.set('tenant-id', '1');
       return net.fetch(url, { ...options, headers });
     },
-    // refreshToken 是 zs-admin 签发的，刷新就必须回 zs-admin —— 绝不能复用
-    // getServerApiBaseUrl()。那个函数有两个取值，**都到不了 zs-admin**：
-    //   ① newapi_config.apiUrl（模型网关）：实测 POST /api/auth/refresh → 404
-    //   ② 回退 https://lobsterai-server.youdao.com（门户网关）：不认 zs-admin 的
-    //      token，实测 → 401 {"code":40100,"message":"登录已过期，请重新登录"}
-    //
-    // 2026-10-26 客户现场（诊断包 c60883ef）两条分支先后都撞上了，刷新**从未成功
-    // 过一次**：11:39:06 走 ① 拿 404；16:45:31 走 ② 拿 40100。后果是 token 一过期
-    // 就只能靠用户手动重登，且重登成功后 787ms，一个登出前遗留的 in-flight 请求拿到
-    // 401 又触发这里，被误判终态后把刚写入的新 token 一并清掉（详见下方
-    // TERMINAL_REFRESH_ERROR_CODES 与 authSessionManager 的 superseded 检查）。
-    //
-    // 端点实测（2026-10-26）：POST https://zs-admin.maas.com.cn/admin-api/system/auth/refresh
-    // → HTTP 200 信封体，假 token 返回 {"code":401,"msg":"账号未登录"}，路径确认存在。
-    getRefreshUrl: () => `${getNextclawAdminBaseUrl()}/admin-api/system/auth/refresh`,
-    buildRefreshRequestBody: refreshToken => JSON.stringify(withKeyfromBody({ refreshToken })),
+    getRefreshUrl: getEnterpriseRefreshTokenUrl,
+    buildRefreshRequestBody: () => JSON.stringify(withKeyfromBody({})),
     // 凭证确认作废时唯一的自救出口：清认证态 + 通知渲染层回登录页（弹
     // coworkErrorNextWorkLoginExpired 提示）。只动认证相关的 kv 与模型元数据，
     // 不碰对话数据，所以清完重新登录即可恢复。
@@ -10100,7 +10087,7 @@ if (!gotTheLock) {
     try {
       const tokens = getAuthTokens();
       if (!tokens) return { success: false };
-      const serverBaseUrl = getServerApiBaseUrl();
+      const serverBaseUrl = getAppBackendBaseUrl();
       if (isBusinessApiOnCooldown('user/profile-summary')) return { success: false };
       const profileSummaryUrl = appendKeyfromQuery(`${serverBaseUrl}/api/user/profile-summary`);
       console.log(`[Auth] requesting profile summary at ${profileSummaryUrl}`);
@@ -10119,7 +10106,7 @@ if (!gotTheLock) {
     try {
       const campaignCode = payload?.campaignCode?.trim();
       if (!campaignCode) return { success: false, error: 'Missing campaign code' };
-      const serverBaseUrl = getServerApiBaseUrl();
+      const serverBaseUrl = getAppBackendBaseUrl();
       const url = appendKeyfromQuery(`${serverBaseUrl}/api/credits-reset-campaign/free-credits/claim`);
       const resp = await fetchWithAuth(url, {
         method: 'POST',

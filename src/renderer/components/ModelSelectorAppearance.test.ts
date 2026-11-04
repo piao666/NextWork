@@ -6,6 +6,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { Provider } from 'react-redux';
 import { afterEach, expect, test, vi } from 'vitest';
 
+import { i18nService } from '../services/i18n';
 import type { Model } from '../store/slices/modelSlice';
 import ModelSelector from './ModelSelector';
 
@@ -26,6 +27,7 @@ const renderSelector = (
       model: { availableModels: [model], defaultSelectedModel: model },
       agent: { currentAgentId: AgentId.Main },
       auth: { isLoggedIn: true, isLoading: false },
+      login: { isLoggedIn: false },
     }),
   });
   return renderToStaticMarkup(React.createElement(Provider, {
@@ -39,6 +41,24 @@ const modelFixture: Model = {
   name: 'Test chat model',
   providerKey: ProviderName.DeepSeek,
 };
+
+test.each([false, true])('empty enterprise-only selector shows loading while portal loading is %s', (portalLoading) => {
+  const store = configureStore({
+    reducer: () => ({
+      model: { availableModels: [], defaultSelectedModel: { id: '', name: '' } },
+      agent: { currentAgentId: AgentId.Main },
+      auth: { isLoggedIn: false, isLoading: portalLoading },
+      login: { isLoggedIn: true },
+    }),
+  });
+  const html = renderToStaticMarkup(React.createElement(Provider, {
+    store,
+    children: React.createElement(ModelSelector),
+  }));
+
+  expect(html).toContain(i18nService.t('modelSelectorModelsLoading'));
+  expect(html).not.toContain(i18nService.t('modelSelectorNoModels'));
+});
 
 test.each([false, true])('chat trigger keeps rounded corners and 8px horizontal padding when compact=%s', (compact) => {
   const html = renderSelector(modelFixture, { compact });

@@ -474,7 +474,8 @@ class AuthService {
       this.loadServerModels();
     });
     this.unsubWindowState = window.electron.window.onStateChanged((state: any) => {
-      if (state.isFocused && store.getState().auth.isLoggedIn) {
+      const authState = store.getState();
+      if (state.isFocused && (authState.auth.isLoggedIn || authState.login.isLoggedIn)) {
         const now = Date.now();
         if (now - this.lastRefreshTime > 30_000) {
           this.lastRefreshTime = now;
@@ -1364,7 +1365,7 @@ class AuthService {
    */
   async ensureServerModelsLoaded(): Promise<boolean> {
     const state = store.getState();
-    if (!state.auth.isLoggedIn) return false;
+    if (!state.auth.isLoggedIn && !state.login.isLoggedIn) return false;
     if (state.model.availableModels.some(model => model.isServerModel)) return true;
     writeAuthRendererLog('info', 'server model list is empty while logged in; retrying load');
     if (!this.ensureServerModelsTask) {
