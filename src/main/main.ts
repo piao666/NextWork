@@ -305,12 +305,12 @@ import {
   resolveClassifyModel,
 } from './libs/agentEngine/directCoworkClassify';
 import {
-  type ClassificationRuleHit,
-  isLightInteractionShaped,
+  type L1Decision,
+  isExplicitContinuationShaped,
   isLongTaskShaped,
-  isShortAnaphoraShaped,
   matchClassificationRules,
 } from './libs/agentEngine/directCoworkClassifyRules';
+import { decideTurnTier } from './libs/agentEngine/turnTierDecision';
 import {
   runDirectTurn,
   setDirectChunkBroadcast,
@@ -7418,9 +7418,10 @@ if (!gotTheLock) {
 
   /**
    * 定时任务兜底换模型时，按任务内容判档 —— 复用对话 auto 的同一条分类器
-   * （双模型 race + 规则层）与长任务形态兜底，口径与直连/引擎侧一致：
-   * 分类器优先，判不出来（超时/null）才看长任务形态，仍判不出来交给调用方按
-   * default 档处理。
+   * （双模型 race）与 B4 合并表 decideTurnTier，口径与直连/引擎侧一致。
+   * Cron 轮没有会话台账，L1 层不参与（l1TierFloor 恒 null）。undecided
+   * （分类器失败 × 非长任务形态）映射回 null —— 「没判出来」交调用方按
+   * 原策略（planCronModelFallback 的同档优先链）处理，不是 default 的判决。
    */
   const resolveCronPromptTier = async (prompt: string): Promise<'strong' | 'default' | null> => {
     const trimmed = prompt.trim();
@@ -7436,17 +7437,18 @@ if (!gotTheLock) {
           : undefined,
         availableModelIds: getAutoFailoverAvailableModelIds(),
       });
-      const complexity = race.classification?.complexity;
-      if (complexity === 'complex' || complexity === 'reasoning') {
-        return 'strong';
-      }
-      // 【硬规则 · 2026-09-28】与对话侧同构（见 openclawRuntimeAdapter 的
-      // longTaskShapeHit 段）：长任务形态覆盖 simple/medium 判决 —— 任务内容是
-      // 「做个ppt」时，按句子长短判出来的 simple 不该把定时任务钉在 default 档。
-      if (isLongTaskShaped(trimmed)) {
-        return 'strong';
-      }
-      return complexity ? 'default' : null;
+      // 【硬规则 · 2026-09-28】长任务形态独立于分类器判决（L3 过渡口径，见
+      // openclawRuntimeAdapter 的 longTaskShapeHit 段）—— 2026-11-05 B4 起并入
+      // 合一表：行 3（L2 simple + L3 命中 → strong）/ 行 5（L2 null + L3 命中
+      // → strong，0913 §九）/ 行 6（null + 未命中 → undecided → 这里映射回
+      // null），与直连/引擎侧同一张表，行为与旧手写版逐字一致。
+      const decision = decideTurnTier({
+        classification: race.classification,
+        l1TierFloor: null,
+        l3Hit: isLongTaskShaped(trimmed),
+        status: race.classification ? 'valid' : 'failed',
+      });
+      return decision.tier === 'undecided' ? null : decision.tier;
     } catch {
       return null;
     }
@@ -13160,30 +13162,37 @@ if (sessionAgentId !== 'main') {
       /** Winning race leg's model (dual-model classify, 0914 领导评审#2) —
        * the ledger's model field records the classifier actually used. */
       let classifyRaceModel = '';
-      let classifyRuleHit: ClassificationRuleHit | null = null;
+      let classifyRuleHit: L1Decision | null = null;
+      /** B1：L1 层带入的档位下限（明确承接轮从台账最新行的有效档位继承）。 */
+      let classifyL1Floor: 'strong' | null = null;
       if (classifyEnabled && !manualModelSelection) {
         // Step 4 rule layer (0913 decision ⑤): deterministic classes skip
-        // the model call. Anaphora inheritance restores the session's ledger
-        // verdict — the non-null classification when one exists, otherwise
-        // the latest row's effective tier (2026-09-16, engine-side parity);
-        // the ledger read only runs for anaphora-shaped prompts.
-        const anaphoraLedgerVerdict = isShortAnaphoraShaped(prompt)
+        // the model call. B1（2026-11-05，与引擎侧同构）：旧短指代族 + 宽承接族
+        // （「照刚才的方法再来一份」—— 0923 事故句式）继承台账最新**合法分类**
+        // （维度上下文）与**有效档位下限**（0916：nullFallback→strong 的长任务
+        // 「继续」保持 strong）。台账读只对接承形态的 prompt 收费。
+        // tier-only 继承轮 classification 留 null（不再伪造 'inherited:strong'），
+        // 档位语义由 classifyL1Floor 承载。
+        const continuationLedgerVerdict = isExplicitContinuationShaped(prompt)
           ? readLastRoutingVerdictBySession(sessionId)
           : null;
         classifyRuleHit = matchClassificationRules({
           prompt,
-          inheritedClassification: anaphoraLedgerVerdict?.classification ?? null,
-          inheritedTier: anaphoraLedgerVerdict?.tier ?? null,
+          inheritedClassification: continuationLedgerVerdict?.classification ?? null,
+          inheritedTier: continuationLedgerVerdict?.tier ?? null,
         });
         if (classifyRuleHit) {
-          classification = {
-            category: classifyRuleHit.category,
-            complexity: classifyRuleHit.complexity,
-          };
+          classifyL1Floor = classifyRuleHit.tierFloor;
+          classification = classifyRuleHit.classification
+            ? {
+                category: classifyRuleHit.classification.category,
+                complexity: classifyRuleHit.classification.complexity,
+              }
+            : null;
           console.log(
             `[CoworkDirect] classify #${requestId} session=${sessionId} ` +
-            `result=${classification.category}/${classification.complexity} ` +
-            `rule=${classifyRuleHit.ruleId} took=0ms`,
+            `result=${classification ? `${classification.category}/${classification.complexity}` : 'null'} ` +
+            `rule=${classifyRuleHit.ruleId} tierFloor=${classifyRuleHit.tierFloor ?? 'none'} took=0ms`,
           );
         } else {
           const classifyStartedAt = Date.now();
@@ -13260,40 +13269,32 @@ if (sessionAgentId !== 'main') {
         || resolveDefaultAgentModelRef();
       const userPickedModel = Boolean(requestModelOverride) && requestModelOverride !== agentDefaultModelRef;
       let directRouteUpgraded = false;
-      let directRouteVia: 'direct-route' | 'null-fallback' | 'long-task-shape' = 'direct-route';
+      let directRouteVia: 'direct-route' | 'null-fallback' | 'long-task-shape' | 'l1-inherited' = 'direct-route';
       if (routeTierEnabled && !userPickedModel) {
-        const wantsStrongTier = classification !== null
-          && (classification.complexity === 'complex' || classification.complexity === 'reasoning');
-        // Null fallback (0913 §九, same contract as the engine side): a null
-        // verdict is an absence, not a verdict — a long-task-shaped prompt
-        // that timed out takes the conservative strong tier for THIS turn.
-        // Direct is per-turn routing (no pin map), and one-shot long tasks
-        // never reach a retry turn: the conservative upgrade is the only
-        // safety net for the null + long deliverable combination.
-        // 2026-09-23 并集扩展（与 engine 侧同构）：上一轮实际跑的档位同样是
-        // 独立信号 —— 上一轮 strong 的会话在分类器失败时保守继承，不再要求
-        // 本轮 prompt 命中 isShortAnaphoraShaped 的指代句式白名单（那条白名单
-        // 漏掉了「按刚才的方式再来一张」这类自然延续说法，导致同一话题相邻
-        // 两轮档位跳变）。
-        const nullInheritedTier = !classification && !classifyRuleHit
-          ? readLastRoutingVerdictBySession(sessionId).tier
-          : null;
-        // 【硬规则 · 2026-09-28】长任务形态与分类结论取并集，命中即升档 ——
+        // 【硬规则 · 2026-09-28】长任务形态独立于分类器判决：命中即升档 ——
         // 与引擎侧同构（详见 openclawRuntimeAdapter 的 longTaskShapeHit 段：
         // 分类器正常返回 writing:draft/simple 掐死 PPT 升档的 09-26 台账实证）。
         const longTaskShapeHit = isLongTaskShaped(prompt);
-        // 2026-11-05 v3 B4-Direct 补漏（与 Engine 侧 2026-10-03 同构，见
-        // openclawRuntimeAdapter 的同位注释）：继承那一臂加轻交互否决位。
-        // 用户报障形态：「同一会话跑完复杂任务 → 顺手问『今天礼拜几』→ 分类器
-        // 超时 → nullInheritedTier='strong' → 强档模型答一句话」。Engine 侧
-        // 早就堵了「话题切换 × 分类器失败」这个交叉，Direct 一直漏着——同一份
-        // 报障在 Direct 会话上原样复现。只否决继承臂，不碰 longTaskShapeHit
-        // （两臂独立且实际互斥：重活形态命中要求 prompt 含交付物名词，而
-        // isLightInteractionShaped 的第三道判据（无交付物名词）会先返回 false）。
-        const nullTierFallback = !classification && !classifyRuleHit
-          && (longTaskShapeHit
-              || (nullInheritedTier === 'strong' && !isLightInteractionShaped(prompt)));
-        const wantsStrongTierForTurn = wantsStrongTier || nullTierFallback || longTaskShapeHit;
+        // ── B4 合并层（2026-11-05，v3 §7.2，与引擎侧同构）────────────────────
+        // 本轮最终档位收敛到 decideTurnTier 一张表（L2 判决 / L1 明确承接下限 /
+        // L3 形态兜底），取代下面的手写并集（原 2026-09-23 继承臂 +
+        // isLightInteractionShaped 否决位已整体拆除 —— 非明确承接的句子即使
+        // 前轮 strong、分类器也失败了，也只得到 undecided 按基线跑；轻问跨话题
+        // 报障（「今天礼拜几」）结构性解决，事故锚见 turnTierDecision.test.ts）。
+        const tierDecision = decideTurnTier({
+          classification,
+          l1TierFloor: classifyL1Floor,
+          l3Hit: longTaskShapeHit,
+          status: classification ? 'valid' : 'failed',
+          emptyInput: !prompt?.trim(),
+        });
+        const wantsStrongTierForTurn = tierDecision.tier === 'strong';
+        if (wantsStrongTierForTurn) {
+          directRouteVia = tierDecision.source === 'l2_decision' ? 'direct-route'
+            : tierDecision.source === 'l1_inherited_tier' ? 'l1-inherited'
+            : tierDecision.source === 'l3_null_protection' ? 'null-fallback'
+            : 'long-task-shape';
+        }
         if (
           wantsStrongTierForTurn
           && !!strongTierModel
@@ -13307,16 +13308,15 @@ if (sessionAgentId !== 'main') {
         ) {
           turnModelId = strongTierModel;
           directRouteUpgraded = true;
-          if (nullTierFallback) directRouteVia = 'null-fallback';
-          else if (!wantsStrongTier) directRouteVia = 'long-task-shape';
           const directDimensionTrace = directDimension && directDimension !== 'general'
             ? ` dim=${directDimension}/${DIMENSION_LABEL[directDimension]}`
               + ` target=${describeModelDimensionScore(strongTierModel, directDimension)}`
             : (directDimension === 'general' ? ' dim=general(链序)' : ' dim=none');
           console.log(
             `[CoworkDirect] route #${requestId} session=${sessionId} ` +
-            `${wantsStrongTier ? classification?.complexity : 'null'}${nullTierFallback ? ' nullFallback→strong' : ''}` +
-            (longTaskShapeHit && !wantsStrongTier ? ` hardRule=${directRouteVia}` : '') +
+            `tier=${tierDecision.tier} src=${tierDecision.source}` +
+            (longTaskShapeHit ? ' longTaskShape=hit' : '') +
+            (tierDecision.tier === 'undecided' ? ' undecided' : '') +
             ` → strong tier ${strongTierModel}` +
             directDimensionTrace,
           );
@@ -13348,7 +13348,11 @@ if (sessionAgentId !== 'main') {
           // Phase 3：与引擎侧台账同字段同语义（缺省 = 维度未参与；'general' =
           // 参与了但 category 无对应维度）。两处写入点必须同步。
           dimension: directDimension ?? undefined,
-          nullReason: classifyNullReason(classification, classifyTookMs, classifyTimeoutMs),
+          // B1：规则命中轮 tier-only 继承时 result 为 null，但没发模型请求、
+          // 没有 nullReason 可归因（stats 靠 ruleId 识别规则行），照旧记 null。
+          nullReason: classifyRuleHit
+            ? null
+            : classifyNullReason(classification, classifyTookMs, classifyTimeoutMs),
           // Ledger records the classifier that actually produced the verdict
           // (the winning race leg); an all-null race keeps the primary —
           // that is the leg whose timeout the row's tookMs measures.

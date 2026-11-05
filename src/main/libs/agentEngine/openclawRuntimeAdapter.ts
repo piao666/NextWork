@@ -240,12 +240,12 @@ import {
   resolveClassifyModel,
 } from './directCoworkClassify';
 import {
-  type ClassificationRuleHit,
-  isLightInteractionShaped,
+  type L1Decision,
+  isExplicitContinuationShaped,
   isLongTaskShaped,
-  isShortAnaphoraShaped,
   matchClassificationRules,
 } from './directCoworkClassifyRules';
+import { decideTurnTier } from './turnTierDecision';
 import { recordGatewayConnectionEvent } from './gatewayConnectionDiagnostics';
 import {
   describeModelDimensionScore,
@@ -8584,7 +8584,11 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // 使用点之前、块外，否则块内赋值撞 TDZ。
     let classifyPluginEntries: readonly TurnPluginIndexEntry[] = [];
     let tierClassifyHistoryUserMessages: string[] = [];
-    let tierClassifyRuleHit: ClassificationRuleHit | null = null;
+    let tierClassifyRuleHit: L1Decision | null = null;
+    // 2026-11-05 B1：L1 明确承接带入的档位下限。规则层命中才有值（tierFloor
+    // ='strong'），否则 null —— 分类失败侧不再无条件读台账继承（旧 nullInheritedTier
+    // 臂已拆，见下方消费块的 decideTurnTier 注释）。
+    let tierClassifyL1Floor: 'strong' | null = null;
     // 【媒体生成轮 · 2026-10-10】本轮由 main.ts 判定为生图/生视频（判据见
     // src/main/mediaTurnModelRouting.ts）。这类轮次把手选的对话模型中立化：
     // 驱动模型改用 agent 默认，且**全程不写库**——手选态一个字都不动（不
@@ -8703,27 +8707,33 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
             ? CLASSIFY_WITH_SKILLS_TIMEOUT_MS
             : DEFAULT_CLASSIFY_TIMEOUT_MS;
         // Step 4 rule layer (0913 decision ⑤): deterministic classes skip
-        // the model call. Anaphora inherits the ledger's latest verdict —
-        // the non-null classification when one exists, otherwise the latest
-        // row's effective tier (2026-09-16: a「继续」on a nullFallback→strong
-        // long task stays strong instead of falling back to flash). The
-        // ledger read only runs for anaphora-shaped prompts.
-        const anaphoraLedgerVerdict = isShortAnaphoraShaped(prompt)
+        // the model call. Greeting → chitchat/simple; explicit continuation
+        // (B1, 2026-11-05: 旧短指代族 + 宽承接族「照刚才的方法再来一份」) inherits
+        // the ledger's latest valid classification as dimension context plus a
+        // **tierFloor** off the latest effective tier (2026-09-16: a「继续」on a
+        // nullFallback→strong long task stays strong instead of falling back
+        // to flash). The ledger read only runs for continuation-shaped prompts.
+        const continuationLedgerVerdict = isExplicitContinuationShaped(prompt)
           ? readLastRoutingVerdictBySession(sessionId)
           : null;
         tierClassifyRuleHit = matchClassificationRules({
           prompt,
-          inheritedClassification: anaphoraLedgerVerdict?.classification ?? null,
-          inheritedTier: anaphoraLedgerVerdict?.tier ?? null,
+          inheritedClassification: continuationLedgerVerdict?.classification ?? null,
+          inheritedTier: continuationLedgerVerdict?.tier ?? null,
         });
         if (tierClassifyRuleHit) {
           // Rule hit never called a model — empty model keeps the ledger's
-          // model field on the primary leg (the id set above).
+          // model field on the primary leg (the id set above). B1 起 tier-only
+          // 继承的 classification 为 null（不再伪造 'inherited:strong'），档位
+          // 语义由 tierClassifyL1Floor 承载。
+          tierClassifyL1Floor = tierClassifyRuleHit.tierFloor;
           tierClassifyPromise = Promise.resolve({
-            classification: {
-              category: tierClassifyRuleHit.category,
-              complexity: tierClassifyRuleHit.complexity,
-            },
+            classification: tierClassifyRuleHit.classification
+              ? {
+                  category: tierClassifyRuleHit.classification.category,
+                  complexity: tierClassifyRuleHit.classification.complexity,
+                }
+              : null,
             model: '',
           });
         } else {
@@ -8899,27 +8909,12 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       const classifyTookMs = tierClassifyRuleHit
         ? 0
         : (tierClassifyStartedAtMs ? Date.now() - tierClassifyStartedAtMs : 0);
-      const wantsStrongTier = classification
-        && (classification.complexity === 'complex' || classification.complexity === 'reasoning');
-      // null 兜底是并集（2026-09-23 用户报障，台账 0923）：分类器超时（null）
-      // 时，「长任务形态」与会话上一轮实际跑的档位是两个独立信号，任一命中
-      // 即升强档。上一轮档位的继承过去被 isShortAnaphoraShaped 的指代句式
-      // 白名单挡在读台账之前——「按刚才的方式再来一张」三条正则全不命中，
-      // 上一行台账白纸黑字写着 tier=strong 却从没被读过，同一 session 的生图
-      // 第一轮 strong、第二轮 flash，相邻两轮档位跳变。
-      //
-      // 去掉句式白名单，改为「只在分类器失败时读一次台账」：分类器正常时它
-      // 自己就按 prompt 里的「短指代按历史提问的真实任务定档」判定，本地规则
-      // 不该越权枚举用户会怎么说；分类器挂了才轮到保守继承，方向与 0913 §九
-      // 一致（null + flash 是最差组合）。话题真切换时分类器成功即覆盖。
-      const nullInheritedTier = !classification && !tierClassifyRuleHit
-        ? readLastRoutingVerdictBySession(sessionId).tier
-        : null;
-      // ── 2026-11-04 霍佳彤裁决（先记录，不动码）──────────────────────────
-      // 这条「词表与分类判决取并集」的方向已定案为**收回**：判据将来要改为提示词
-      // 并入意图识别（分类器 prompt），不再由本地规则推翻模型判决 —— 保底命中
-      // 41% 已是并行第二判官，不是保底。改法由高静、梦飞出方案，落地前本段
-      // 一字不动（判定本体的决议注释见 directCoworkClassifyRules.ts）。
+      // ── 2026-11-04 霍佳彤裁决记录（B4 落地后的现状说明，判定本体未动）──────
+      // 「词表与分类判决取并集」的方向定案为**收回**：判据将来改为提示词并入
+      // 意图识别（分类器 prompt），不再由本地规则推翻模型判决 —— 保底命中 41%
+      // 已是并行第二判官。改法由高静、梦飞出方案。2026-11-05 B4 合并层落地
+      // **不等于该裁决已执行**：isLongTaskShaped 仍作为 decideTurnTier 的 L3
+      // 输入（过渡口径，B3 方向待拍板，见 turnTierDecision.ts 文件头）。
       // ──────────────────────────────────────────────────────────────────
       // 【硬规则 · 2026-09-28】长任务形态独立于分类器判决：命中即升档。
       //
@@ -8937,23 +8932,34 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // 「分析这份数据」这类不在词表里的重活仍不升档，那是 Phase 3
       // （category → 榜单维度接线，见文件下方 6632 段）的活，不在本次范围。
       const longTaskShapeHit = isLongTaskShaped(prompt);
-      // 2026-10-03：继承那一臂加轻交互否决位（isLightInteractionShaped）。用户报障
-      // 形态：「同一会话跑完复杂任务 → 顺手问『今天礼拜几』→ 分类器超时 →
-      // nullInheritedTier='strong' → 强档模型答一句话」。上面那段注释只堵了
-      // 「话题真切换时分类器成功即覆盖」，漏的正是「话题切换 × 分类器失败」这个交叉。
+      // ── B4 合并层（2026-11-05，v3 §7.2）──────────────────────────────────
+      // 本轮最终档位收敛到 decideTurnTier 一张表：L2 判决 / L1 明确承接下限 /
+      // L3 形态兜底，按固定优先级合并。取代旧的手写并集表达式
+      // （wantsStrongTier ∪ nullTierFallback ∪ longTaskShapeHit）。
       //
-      // 只否决继承臂，**不碰 longTaskShapeHit**（两臂独立，改动面最小）。
-      // 两臂实际互斥：重活形态命中要求 prompt 含任务动词或交付物名词，而
-      // isLightInteractionShaped 第三道判据（无交付物名词）会先返回 false。
-      const nullTierFallback = !classification && !tierClassifyRuleHit
-        && (longTaskShapeHit
-            || (nullInheritedTier === 'strong' && !isLightInteractionShaped(prompt)));
-      /** 本轮最终要求的档位：分类判决、null 兜底、长任务硬规则三者取并集。 */
-      const wantsStrongTierForTurn = wantsStrongTier || nullTierFallback || longTaskShapeHit;
+      // 与旧表达式的一处**刻意行为差**（B1 拆臂）：旧 nullTierFallback 的
+      // 继承臂「分类器失败 × 无条件读最新 strong（轻交互否决除外）」不再存在 ——
+      // 非明确承接的句子即使前轮 strong、分类器也失败了，也只得到 undecided
+      // （按基线跑）。它的两个事故锚已由 turnTierDecision.test.ts 锁定：
+      //   0916「继续」（nullFallback→strong 后）→ 宽承接白名单命中 → tierFloor；
+      //   0923「按刚才的方式再来一张」→ 同上（旧句式白名单漏掉的那句）；
+      //   1003 反向锚「今天礼拜几」→ 非承接 → 不继承（旧 isLightInteractionShaped
+      //   否决位结构性失效，函数保留在 rules.ts 备 B3 裁决）。
+      const tierDecision = decideTurnTier({
+        classification,
+        l1TierFloor: tierClassifyL1Floor,
+        l3Hit: longTaskShapeHit,
+        status: classification ? 'valid' : 'failed',
+        emptyInput: !prompt?.trim(),
+      });
+      /** 本轮最终请求的档位（undecided 按基线跑，见 decideTurnTier 注释）。 */
+      const wantsStrongTierForTurn = tierDecision.tier === 'strong';
       /** 升档来源，进台账（vision 路由优先级更高，见下面 upgradeTrail）。 */
-      const strongTierVia: 'engine-route' | 'null-fallback' | 'long-task-shape' = wantsStrongTier
-        ? 'engine-route'
-        : (!classification && !tierClassifyRuleHit ? 'null-fallback' : 'long-task-shape');
+      const strongTierVia: 'engine-route' | 'null-fallback' | 'long-task-shape' | 'l1-inherited'
+        = tierDecision.source === 'l2_decision' ? 'engine-route'
+        : tierDecision.source === 'l1_inherited_tier' ? 'l1-inherited'
+        : tierDecision.source === 'l3_null_protection' ? 'null-fallback'
+        : 'long-task-shape';
       // Upgrade target comes from the STRONG CHAIN HEAD (2026-09-21), no
       // longer the frozen DIRECT_STRONG_TIER_MODEL constant — a product
       // reorder of the chain now decides which model complex turns actually
@@ -9055,7 +9061,12 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         // **direct 通道刻意不写这个字段**：direct 侧不下发插件索引，缺省即「未参与」
         // —— 与 skillId 同口径，别照着「两处必须同步」去补。
         pluginIds: classifyPluginIds,
-        nullReason: classifyNullReason(classification, classifyTookMs, tierClassifyTimeoutMs),
+        // B1 起规则命中轮 classification 可为 null（tier-only 继承），但那不是
+        // 分类器失败 —— 没发模型请求，没有 nullReason 可归因。规则行照旧
+        // nullReason=null（stats 靠 ruleId 识别规则行，同层不重复记原因）。
+        nullReason: tierClassifyRuleHit
+          ? null
+          : classifyNullReason(classification, classifyTookMs, tierClassifyTimeoutMs),
         // 2026-11-04 费用最小记账：本轮竞速实际发出的腿数（含全灭补跑腿）与单腿
         // 请求 body 字节数。三腿都计费、败腿 token 照付，但金额原本只能查服务商
         // 账单 —— 这两个字段把「每轮付几条腿的钱」变成台账可观测（分析文档 §2.4
@@ -9092,10 +9103,14 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       console.log(
         `[CoworkEngineRoute] classify session=${sessionId} ` +
         `result=${classification ? `${classification.category}/${classification.complexity}` : 'null'} ` +
-        `took=${classifyTookMs}ms tier=${wantsStrongTierForTurn ? 'strong' : 'default'}` +
-        (nullTierFallback ? ' nullFallback→strong' : '') +
-        (longTaskShapeHit && !wantsStrongTier ? ` hardRule=${strongTierVia}` : '') +
-        (tierClassifyRuleHit ? ` rule=${tierClassifyRuleHit.ruleId}` : '') +
+        `took=${classifyTookMs}ms tier=${wantsStrongTierForTurn ? 'strong' : 'default'}`
+        // B4 起 undecided 是独立档位语义：与 default 执行相同（不升档），但台账
+        // 统计要能分开「判了 simple」与「没判出来」。日志同样带 source 方便
+        // 对账（l2_decision/l1_inherited_tier/l3_*/classifier_failed/empty_input）。
+        + (tierDecision.tier === 'undecided' ? ' undecided' : '')
+        + (wantsStrongTierForTurn ? ` via=${strongTierVia}` : '')
+        + (longTaskShapeHit ? ' longTaskShape=hit' : '')
+        + (tierClassifyRuleHit ? ` rule=${tierClassifyRuleHit.ruleId}` : '') +
         dimensionTrace,
       );
     }
