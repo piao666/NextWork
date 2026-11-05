@@ -1634,6 +1634,34 @@ v20260801StrongPatchValidators['openclaw-cron-none-no-outbound-messaging.patch']
     snippets: ['OUTBOUND_MESSAGING_TOOL_NAMES', '不投递'],
   },
 ];
+// [ST-20261105] 引擎侧的 cron 报错中文文案（IM/钉钉直发，不经客户端 i18n 链）。
+// 2026-11-05 补上内容级哨兵：此前只有文件存在性锁，文案段被覆盖不会有任何动静。
+// 三处必须同时在：标签表特判本体（timeout 的 503「无可用渠道」第二张脸）、
+// 十连停用通知与投递失败通知的 rawError 透传——少任何一处，特判在那条路上失效，
+// 界面说「服务端出现错误」而钉钉说「请求超时」的原样分叉就会回来。
+v20260801StrongPatchValidators['openclaw-cron-failure-copy-zh.patch'] = [
+  {
+    file: 'src/cron/failure-notification-text.ts',
+    snippets: [
+      'UPSTREAM_NO_AVAILABLE_CHANNEL_RE',
+      '服务端出现错误，请稍后重试。',
+      // 特判必须真的接进 formatFailoverReasonText，只声明常量不算。
+      'if (reason === "timeout" && rawError && UPSTREAM_NO_AVAILABLE_CHANNEL_RE.test(rawError))',
+    ],
+  },
+  {
+    file: 'src/cron/service/auto-disable.ts',
+    snippets: ['cronFailureDetailLines(errorReason, undefined, job.state.lastError)'],
+  },
+  {
+    file: 'src/cron/service/failure-alerts.ts',
+    snippets: ['cronFailureDetailLines(job.state.lastErrorReason, undefined, job.state.lastError)'],
+  },
+  {
+    file: 'src/cron/failure-notification-text.test.ts',
+    snippets: ['upstream 503 no-available-channel mirrors the app copy'],
+  },
+];
 
 
 // IM-channel sessions could not schedule at all: `commands.ownerAllowFrom`
