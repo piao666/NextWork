@@ -169,6 +169,12 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
 
   const hasBusy = jobs.some((job) => busyStatuses.has(job.status));
 
+  // 面板级单入口：跨批次的勾选汇总。
+  const checkedUploadableJobs = jobs.filter(
+    (job) => job.selected && !job.uploaded && job.status === KnowledgeAuditStatus.ReadyForSelection,
+  );
+  const checkedDeletableJobs = jobs.filter((job) => job.selected && !job.uploaded);
+
   if (!audit) return null;
   if (jobs.length === 0 && historyDocs.length === 0) return null;
 
@@ -247,6 +253,38 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
     }
   };
 
+  /** 面板级上传：跨批次按各自 batchId 分组调用。 */
+  const handleUploadAllSelected = async () => {
+    if (!audit) return;
+    const byBatch = new Map<string, string[]>();
+    for (const job of checkedUploadableJobs) {
+      const ids = byBatch.get(job.batchId) ?? [];
+      ids.push(job.jobId);
+      byBatch.set(job.batchId, ids);
+    }
+    if (byBatch.size === 0) return;
+    setUploading(true);
+    try {
+      let okCount = 0;
+      let failCount = 0;
+      for (const [batchId, fileIds] of byBatch) {
+        const result = await audit.uploadSelected({ batchId, fileIds });
+        okCount += result.results.filter((item) => item.ok).length;
+        failCount += result.results.filter((item) => !item.ok).length;
+      }
+      if (okCount > 0) {
+        showToast(t('knowledgeAuditUploadDone').replace('{count}', String(okCount)));
+        onUploaded();
+      }
+      if (failCount > 0) {
+        showToast(t('knowledgeAuditUploadPartialFail').replace('{count}', String(failCount)));
+      }
+    } finally {
+      setUploading(false);
+      void refresh();
+    }
+  };
+
   const handleUploadSelected = async (batchId: string, fileIdsOverride?: string[]) => {
     if (!audit) return;
     const fileIds = fileIdsOverride ?? jobs
@@ -311,14 +349,40 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
           {t('knowledgeAuditPanelTitle')}
           {hasBusy && <span className="ml-2 text-secondary">{t('knowledgeAuditDetecting')}</span>}
         </h3>
-        <button
-          type="button"
-          onClick={() => setHistoryOpen(v => !v)}
-          className="text-xs text-secondary hover:text-foreground"
-        >
-          {t('knowledgeAuditHistorySectionTitle')}
-          {historyDocs.length > 0 && ` (${historyDocs.length})`}
-        </button>
+        <div className="flex items-center gap-1.5">
+          {checkedUploadableJobs.length > 0 && (
+            <button
+              type="button"
+              onClick={() => void handleUploadAllSelected()}
+              disabled={uploading || hasBusy || unresolvedRelations.length > 0}
+              className="inline-flex h-7 items-center rounded-lg bg-primary px-2.5 text-xs text-white transition-colors hover:bg-primary-hover disabled:opacity-60"
+              title={t('knowledgeAuditUploadSelectedTooltip')}
+            >
+              {uploading
+                ? t('knowledgeAuditUploading')
+                : `${t('knowledgeAuditUploadSelected')} (${checkedUploadableJobs.length})`}
+            </button>
+          )}
+          {checkedDeletableJobs.length > 0 && (
+            <button
+              type="button"
+              onClick={() => void handleDeleteJob(...checkedDeletableJobs.map((job) => job.jobId))}
+              disabled={deletingJobId !== null}
+              className="inline-flex h-7 items-center rounded-lg border border-border px-2.5 text-xs text-secondary transition-colors hover:bg-surface hover:text-foreground disabled:opacity-60"
+              title={t('knowledgeAuditDeleteSelectedTooltip')}
+            >
+              {`${t('knowledgeAuditDeleteSelected')} (${checkedDeletableJobs.length})`}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setHistoryOpen(v => !v)}
+            className="text-xs text-secondary hover:text-foreground"
+          >
+            {t('knowledgeAuditHistorySectionTitle')}
+            {historyDocs.length > 0 && ` (${historyDocs.length})`}
+          </button>
+        </div>
       </div>
 
       {/* 冲突确认卡片（§17.2 简化版：两侧 + 值 + 一句话证据 + 操作） */}
@@ -419,9 +483,8 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
         </div>
       )}
 
-      {/* 上传清单：按批次分组（§17.3），当前批次置顶 */}
+      {/* 上传清单：按批次分组（§17.3），当前批次置顶；上传/删除为面板级单入口 */}
       {batches.map(({ batchId, batchJobs }) => {
-        const hasCheckableJobs = batchJobs.some((job) => !job.uploaded);
         const isCurrent = batchId === currentBatchId;
         return (
           <div key={batchId} className="mb-2 last:mb-0">
@@ -434,32 +497,6 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
                       new Date(batchJobs[0]?.createdAt ?? Date.now()).toLocaleString(),
                     )}
               </span>
-              {hasCheckableJobs && (
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => void handleUploadSelected(batchId)}
-                    disabled={uploading || hasBusy || unresolvedRelations.length > 0}
-                    className="inline-flex h-7 items-center rounded-lg bg-primary px-2.5 text-xs text-white transition-colors hover:bg-primary-hover disabled:opacity-60"
-                  >
-                    {uploading
-                      ? t('knowledgeAuditUploading')
-                      : t('knowledgeAuditUploadSelected')}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleDeleteJob(
-                      ...batchJobs
-                        .filter((job) => job.selected && !job.uploaded)
-                        .map((job) => job.jobId),
-                    )}
-                    disabled={deletingJobId !== null || batchJobs.every((job) => !job.selected || job.uploaded)}
-                    className="inline-flex h-7 items-center rounded-lg border border-border px-2.5 text-xs text-secondary transition-colors hover:bg-surface hover:text-foreground disabled:opacity-60"
-                  >
-                    {t('knowledgeAuditDeleteSelected')}
-                  </button>
-                </div>
-              )}
             </div>
             <div className="space-y-1">
               {batchJobs.map((job) => {
