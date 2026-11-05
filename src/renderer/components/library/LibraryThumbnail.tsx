@@ -134,9 +134,12 @@ const LibraryThumbnail: React.FC<{ item: LibraryItem }> = ({ item }) => {
       return undefined;
     }
 
+    // nearObserver 的 rootMargin 曾是 320px 预取：数据量大时视口外一圈卡片
+    // 也会排队转换，与主进程渲染叠加成「进页面/滚动即批量转换→卡死」。
+    // 2026-11-05 起收紧为 0px：只有真正进入视口的卡片才发起转换。
     const nearObserver = new IntersectionObserver(entries => {
       setIsNearViewport(entries.some(entry => entry.isIntersecting));
-    }, { rootMargin: '320px 0px' });
+    }, { rootMargin: '0px' });
     const visibleObserver = new IntersectionObserver(entries => {
       setIsVisible(entries.some(entry => entry.isIntersecting));
     });

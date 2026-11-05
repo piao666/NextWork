@@ -17276,7 +17276,10 @@ if (sessionAgentId !== 'main') {
     },
     getCacheDirectory: () => path.join(app.getPath('userData'), 'library', 'thumbnails'),
     isBlankBuffer: isBlankPngBuffer,
-    maxConcurrency: 3,
+    // 2026-11-05 由 3 收到 1：每张缩略图要把整个源文件读进主进程、base64 后塞进
+    // 隐藏窗口渲染（上限 64MB），3 路并发在大数据量机器上足以把主进程占死
+    // （「我的文件」整窗卡死）。串行化后单张转换不变慢，只是排队。
+    maxConcurrency: 1,
   });
 
   ipcMain.handle(

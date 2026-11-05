@@ -378,7 +378,10 @@ const LibraryViewContent: React.FC<LibraryViewProps> = ({
   const [cloudAvailability, setCloudAvailability] = useState<LibraryCloudAvailabilityFilter>(
     LibraryCloudAvailabilityFilter.All,
   );
-  const [viewMode, setViewMode] = useState<LibraryViewMode>(LibraryViewMode.Grid);
+  // 默认列表视图：网格卡片会触发缩略图批量转换（隐藏窗口读文件→渲染→截图），
+  // 用户数据量大时曾把主进程占死（整窗卡死）。列表只有文件类型图标，零转换。
+  // 用户仍可点右上角切回网格视图。
+  const [viewMode, setViewMode] = useState<LibraryViewMode>(LibraryViewMode.List);
   const [localData, setLocalData] = useState<LibraryLocalListData>(EMPTY_LOCAL);
   const [cloudData, setCloudData] = useState<LibraryCloudListData>(EMPTY_CLOUD);
   const [loadActivity, setLoadActivity] = useState<{
