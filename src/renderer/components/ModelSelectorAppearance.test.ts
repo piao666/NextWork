@@ -1,5 +1,6 @@
 import { configureStore } from '@reduxjs/toolkit';
 import { AgentId } from '@shared/agent';
+import { AuthSessionStatus } from '@shared/auth/constants';
 import { ProviderName } from '@shared/providers';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -58,6 +59,52 @@ test.each([false, true])('empty enterprise-only selector shows loading while por
 
   expect(html).toContain(i18nService.t('modelSelectorModelsLoading'));
   expect(html).not.toContain(i18nService.t('modelSelectorNoModels'));
+});
+
+// 2026-11-05：登录过期时 forceLogout 会把两个登录 slice 和模型清单一起清空，
+// 旧判据落进「请先在设置中配置模型」——服务端模型没有配置入口，用户照着找永远
+// 找不到。过期要报「登录已过期」，且不能停在「加载中」永远转圈。
+test.each([
+  ['both slices cleared', { isLoggedIn: false, isLoading: false }, { isLoggedIn: false }],
+  ['enterprise slice stale', { isLoggedIn: false, isLoading: false }, { isLoggedIn: true }],
+  ['portal slice still lit', { isLoggedIn: true, isLoading: false }, { isLoggedIn: false }],
+])('expired session shows sign-in copy instead of configure-models (%s)', (_label, auth, login) => {
+  const store = configureStore({
+    reducer: () => ({
+      model: { availableModels: [], defaultSelectedModel: { id: '', name: '' } },
+      agent: { currentAgentId: AgentId.Main },
+      auth: { ...auth, sessionStatus: AuthSessionStatus.Expired },
+      login,
+    }),
+  });
+  const html = renderToStaticMarkup(React.createElement(Provider, {
+    store,
+    children: React.createElement(ModelSelector),
+  }));
+
+  expect(html).toContain(i18nService.t('modelSelectorAuthExpired'));
+  expect(html).not.toContain(i18nService.t('modelSelectorNoModels'));
+  expect(html).not.toContain(i18nService.t('modelSelectorModelsLoading'));
+});
+
+// 对照组：从未登录过（sessionStatus 不是 Expired）仍保留原文案，别把
+// 「去配本地 provider」的人也一起赶去重新登录。
+test('never-signed-in selector still asks for model configuration', () => {
+  const store = configureStore({
+    reducer: () => ({
+      model: { availableModels: [], defaultSelectedModel: { id: '', name: '' } },
+      agent: { currentAgentId: AgentId.Main },
+      auth: { isLoggedIn: false, isLoading: false, sessionStatus: AuthSessionStatus.Unauthenticated },
+      login: { isLoggedIn: false },
+    }),
+  });
+  const html = renderToStaticMarkup(React.createElement(Provider, {
+    store,
+    children: React.createElement(ModelSelector),
+  }));
+
+  expect(html).toContain(i18nService.t('modelSelectorNoModels'));
+  expect(html).not.toContain(i18nService.t('modelSelectorAuthExpired'));
 });
 
 test.each([false, true])('chat trigger keeps rounded corners and 8px horizontal padding when compact=%s', (compact) => {
