@@ -247,8 +247,15 @@ export class KnowledgeAuditCoordinator {
         await this.runParsingPhases(job, parsed, knowledgeByJob);
       }
 
+      // 阶段 2 前置：收集解析阶段回写的文件哈希（整文件级同内容判定用）。
+      const fileHashByJobId = new Map<string, string>();
+      for (const job of jobs) {
+        const current = this.deps.store.getJob(job.jobId);
+        if (current?.fileHash) fileHashByJobId.set(job.jobId, current.fileHash);
+      }
+
       // 阶段 2：批次全部解析完成后再比较（§6.1）。
-      await this.runComparisonPhases(batchId, jobs, knowledgeByJob);
+      await this.runComparisonPhases(batchId, jobs, knowledgeByJob, fileHashByJobId);
     } finally {
       this.runningBatches.delete(batchId);
     }
@@ -337,6 +344,7 @@ export class KnowledgeAuditCoordinator {
     batchId: string,
     jobs: Array<NonNullable<ReturnType<KnowledgeAuditStore['getJob']>>>,
     knowledgeByJob: Map<string, ReturnType<typeof extractDocumentKnowledge>>,
+    fileHashByJobId: Map<string, string>,
   ): Promise<void> {
     const store = this.deps.store;
     const ownerScope = this.deps.getOwnerScope();
@@ -359,6 +367,7 @@ export class KnowledgeAuditCoordinator {
           knowledge: knowledgeByJob.get(other.jobId)!,
           isHistory: false,
           jobId: other.jobId,
+          fileHash: fileHashByJobId.get(other.jobId),
         }));
 
       const historyDocs = store
@@ -377,6 +386,7 @@ export class KnowledgeAuditCoordinator {
           knowledge: doc.knowledge,
           isHistory: true,
           mtimeMs: doc.fileMtimeMs,
+          fileHash: doc.fileHash,
         }));
 
       const matchResult = matchCandidateClaimPairs(
@@ -388,6 +398,7 @@ export class KnowledgeAuditCoordinator {
           knowledge,
           isHistory: false,
           jobId: job.jobId,
+          fileHash: fileHashByJobId.get(job.jobId),
         },
         [...batchOthers, ...historyDocs],
       );
@@ -399,8 +410,18 @@ export class KnowledgeAuditCoordinator {
       let modelJudged = 0;
       for (const pair of candidates) {
         const ruleVerdict = judgeClaimPair(
-          { claim: pair.left.claim, fileName: pair.left.fileName, mtimeMs: pair.left.mtimeMs },
-          { claim: pair.right.claim, fileName: pair.right.fileName, mtimeMs: pair.right.mtimeMs },
+          {
+            claim: pair.left.claim,
+            fileName: pair.left.fileName,
+            mtimeMs: pair.left.mtimeMs,
+            fileHash: pair.left.fileHash,
+          },
+          {
+            claim: pair.right.claim,
+            fileName: pair.right.fileName,
+            mtimeMs: pair.right.mtimeMs,
+            fileHash: pair.right.fileHash,
+          },
         );
 
         let verdict = ruleVerdict;

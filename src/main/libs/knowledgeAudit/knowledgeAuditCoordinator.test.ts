@@ -377,6 +377,22 @@ describe('knowledgeAuditCoordinator — 模型裁决与恢复集成', () => {
     expect(job?.status).toBe(KnowledgeAuditStatus.ReadyForSelection);
   });
 
+  test('identical files in one batch judge same_fact at full confidence', async () => {
+    const a = path.join(tempDir, 'dup1.md');
+    const b = path.join(tempDir, 'dup2.md');
+    const content = '# 规范\n\n生产环境接口超时时间为60秒。';
+    fs.writeFileSync(a, content);
+    fs.writeFileSync(b, content);
+    const coordinator = makeCoordinator();
+    const { batchId } = await submitAndRun(coordinator, [a, b]);
+
+    const relations = store.listRelations({ ownerScope: 'user-a', batchId });
+    expect(relations).toHaveLength(1);
+    expect(relations[0].relationType).toBe(KnowledgeRelationType.SameFact);
+    expect(relations[0].confidence).toBe(1);
+    expect(relations[0].reason).toContain('SHA-256');
+  });
+
   test('low parse coverage marks detection truncated (§7.1 不输出无冲突结论)', async () => {
     const filePath = path.join(tempDir, 'scanned.pdf');
     // 有效 PDF 但无文本层（空 content stream）→ parseCoverage 0。

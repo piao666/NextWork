@@ -31,6 +31,8 @@ export interface KnowledgeDocRef {
   isHistory: boolean;
   /** 文件 mtime（新旧判断用）。 */
   mtimeMs?: number;
+  /** 文件 SHA-256（整文件级同内容判定）。 */
+  fileHash?: string;
   /** 本批次任务 ID（isHistory=false 时存在）。 */
   jobId?: string;
 }
@@ -246,6 +248,7 @@ export function matchCandidateClaimPairs(
             claim: leftClaim,
             fileName: newDoc.fileName,
             mtimeMs: newDoc.mtimeMs,
+            fileHash: newDoc.fileHash,
             fileId: newDoc.fileId,
             jobId: newDoc.jobId,
           },
@@ -253,6 +256,7 @@ export function matchCandidateClaimPairs(
             claim: rightClaim,
             fileName: doc.fileName,
             mtimeMs: doc.mtimeMs,
+            fileHash: doc.fileHash,
             fileId: doc.fileId,
             jobId: doc.jobId,
             isHistory: doc.isHistory,

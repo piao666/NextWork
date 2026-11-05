@@ -202,4 +202,32 @@ export function registerKnowledgeAuditHandlers(deps: KnowledgeAuditHandlerDeps):
     store.updateJob(jobId, { status: KnowledgeAuditStatus.Cancelled });
     return { success: true };
   });
+
+  // —— 本地历史缓存管理（开发方案 §6.2：用户可清理本地旧知识）——
+
+  ipcMain.handle(KnowledgeAuditIpc.ListHistory, () => {
+    const store = getAuditStore();
+    if (!store) return [];
+    return store.listHistorySummaries(getOwnerScope());
+  });
+
+  ipcMain.handle(KnowledgeAuditIpc.DeleteHistoryDocument, (_event, fileId: string) => {
+    const store = getAuditStore();
+    if (!store) return { success: false };
+    const removed = store.deleteHistoryDocument(fileId, getOwnerScope());
+    if (removed) {
+      console.log('[KnowledgeAudit] Local history cache removed:', fileId);
+    }
+    return { success: removed };
+  });
+
+  ipcMain.handle(KnowledgeAuditIpc.DeleteJob, (_event, jobId: string) => {
+    const store = getAuditStore();
+    if (!store) return { success: false };
+    const removed = store.deleteJobCascade(jobId, getOwnerScope());
+    if (removed) {
+      console.log('[KnowledgeAudit] Audit job removed from local ingestion:', jobId);
+    }
+    return { success: removed };
+  });
 }

@@ -76,6 +76,8 @@ export interface JudgeClaimSide {
   fileName: string;
   /** 文件 mtime（判断新旧版本用）。 */
   mtimeMs?: number;
+  /** 文件 SHA-256（整文件级同内容判定，完全相同 → same_fact 满分）。 */
+  fileHash?: string;
 }
 
 export interface JudgeResult {
@@ -214,15 +216,22 @@ export function judgeClaimPair(left: JudgeClaimSide, right: JudgeClaimSide): Jud
     (leftClaim.polarity === 'positive' && rightClaim.polarity === 'negative')
     || (leftClaim.polarity === 'negative' && rightClaim.polarity === 'positive');
 
-  // 相同值 → same_fact。
+  // 相同值 → same_fact。置信度分层：
+  // 1.0 = 文件 SHA-256 相同（内容完全一致）；
+  // 0.9 = 归一化值 + 范围 + 极性全部一致；
+  // 0.85 = 值兼容但范围/极性有差异。
   if (valuesCompatible === true && !polarityConflict) {
+    const identicalFiles = Boolean(left.fileHash && right.fileHash && left.fileHash === right.fileHash);
+    const fullyMatchingClaim = scopeOverlap && leftClaim.polarity === rightClaim.polarity;
     return {
       ...base,
       relationType: Relation.SameFact,
-      confidence: 0.85,
+      confidence: identicalFiles ? 1 : fullyMatchingClaim ? 0.9 : 0.85,
       scopeOverlap,
       timeOverlap,
-      reason: '归一化后值相同，表达相同或近似事实',
+      reason: identicalFiles
+        ? '文件 SHA-256 相同，内容完全一致'
+        : '归一化后值相同，表达相同或近似事实',
       recommendation: 'none',
     };
   }

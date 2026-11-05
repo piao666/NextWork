@@ -529,6 +529,67 @@ export class KnowledgeAuditStore {
     return row ? this.toHistoryRow(row) : undefined;
   }
 
+  /** 历史缓存管理视图（轻量查询，不加载事实正文）。 */
+  listHistorySummaries(ownerScope: string, limit = 200): Array<{
+    fileId: string;
+    fileName: string;
+    filePath: string;
+    uploaded: boolean;
+    tianwenDocumentId?: string;
+    claimsCount: number;
+    updatedAt: number;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT file_id, file_name, file_path, uploaded, tianwen_document_id, updated_at,
+                json_array_length(claims_json) AS claims_count
+         FROM knowledge_local_documents WHERE owner_scope = ?
+         ORDER BY updated_at DESC LIMIT ?`,
+      )
+      .all(ownerScope, limit) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      fileId: String(row.file_id),
+      fileName: String(row.file_name),
+      filePath: String(row.file_path),
+      uploaded: Boolean(row.uploaded),
+      tianwenDocumentId: row.tianwen_document_id === null
+        ? undefined
+        : (row.tianwen_document_id as string | undefined),
+      claimsCount: Number(row.claims_count ?? 0),
+      updatedAt: Number(row.updated_at),
+    }));
+  }
+
+  /** 删除一条本地历史缓存（只删本地事实，不影响天问文档）。 */
+  deleteHistoryDocument(fileId: string, ownerScope: string): boolean {
+    const info = this.db
+      .prepare('DELETE FROM knowledge_local_documents WHERE file_id = ? AND owner_scope = ?')
+      .run(fileId, ownerScope);
+    return info.changes > 0;
+  }
+
+  /**
+   * 删除一个任务的全部本地痕迹（§11.2 从本次上传集合排除）：
+   * 任务行 + 本地事实缓存 + 该任务作为左侧或右侧参与的关系。
+   * 不影响天问已上传文档；jobId 的哈希与缓存行是同 file_id。
+   */
+  deleteJobCascade(jobId: string, ownerScope: string): boolean {
+    const job = this.getJob(jobId);
+    if (!job || job.ownerScope !== ownerScope) return false;
+    this.db.transaction(() => {
+      this.db
+        .prepare(
+          'DELETE FROM knowledge_audit_relations WHERE job_id = ? OR left_file_id = ? OR right_file_id = ?',
+        )
+        .run(jobId, jobId, jobId);
+      this.db
+        .prepare('DELETE FROM knowledge_local_documents WHERE file_id = ? AND owner_scope = ?')
+        .run(jobId, ownerScope);
+      this.db.prepare('DELETE FROM knowledge_audit_jobs WHERE id = ?').run(jobId);
+    })();
+    return true;
+  }
+
   /** 上传成功后仅更新文档缓存的上传状态，不覆盖已提取事实。 */
   markDocumentUploaded(fileId: string, tianwenDocumentId?: string): void {
     this.db

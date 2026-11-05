@@ -633,9 +633,9 @@ const DocumentsPanel: React.FC<{
         </div>
       )}
 
-      {/* 入云前本地审计区：待检测 → 需要确认 → 待上传（开发方案 §17.1） */}
+      {/* 入云前本地审计区：全批次展示 + 冲突确认 + 待上传（开发方案 §17.1） */}
       <KnowledgeAuditPanel
-        batchId={auditBatchId}
+        currentBatchId={auditBatchId}
         onUploaded={() => void fetchPage(1, false)}
       />
 

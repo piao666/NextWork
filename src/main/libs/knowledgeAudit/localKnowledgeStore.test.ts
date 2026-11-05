@@ -157,6 +157,98 @@ describe('KnowledgeAuditStore', () => {
     });
   });
 
+  describe('history management', () => {
+    beforeEach(() => {
+      store.saveLocalDocument({
+        fileId: 'f-1',
+        ownerScope: 'user-a',
+        filePath: '/docs/spec.md',
+        fileName: 'spec.md',
+        fileHash: 'hash-1',
+        knowledge: knowledge('f-1'),
+        uploaded: true,
+        tianwenDocumentId: 'doc-1',
+      });
+    });
+
+    test('listHistorySummaries returns claims counts and upload state', () => {
+      const summaries = store.listHistorySummaries('user-a');
+      expect(summaries).toHaveLength(1);
+      expect(summaries[0].fileId).toBe('f-1');
+      expect(summaries[0].fileName).toBe('spec.md');
+      expect(summaries[0].claimsCount).toBe(1);
+      expect(summaries[0].uploaded).toBe(true);
+      expect(summaries[0].tianwenDocumentId).toBe('doc-1');
+      expect(summaries[0].updatedAt).toBeGreaterThan(0);
+    });
+
+    test('deleteHistoryDocument removes only within owner scope', () => {
+      expect(store.deleteHistoryDocument('f-1', 'user-b')).toBe(false);
+      expect(store.listHistorySummaries('user-a')).toHaveLength(1);
+
+      expect(store.deleteHistoryDocument('f-1', 'user-a')).toBe(true);
+      expect(store.listHistorySummaries('user-a')).toHaveLength(0);
+      expect(store.deleteHistoryDocument('f-1', 'user-a')).toBe(false);
+    });
+  });
+
+  describe('deleteJobCascade', () => {
+    test('removes job row, history cache and relations both sides', () => {
+      const job = store.createJob({
+        batchId: 'b1',
+        ownerScope: 'user-a',
+        filePath: '/a.md',
+        fileName: 'a.md',
+        fileHash: 'h',
+        sourceType: 'manual',
+      });
+      const other = store.createJob({
+        batchId: 'b1',
+        ownerScope: 'user-a',
+        filePath: '/b.md',
+        fileName: 'b.md',
+        fileHash: 'h2',
+        sourceType: 'manual',
+      });
+      store.saveLocalDocument({
+        fileId: job.jobId,
+        ownerScope: 'user-a',
+        filePath: '/a.md',
+        fileName: 'a.md',
+        fileHash: 'h',
+        knowledge: knowledge(job.jobId),
+      });
+      store.saveRelation({
+        relationId: 'rel-1',
+        ownerScope: 'user-a',
+        batchId: 'b1',
+        jobId: job.jobId,
+        leftFileId: job.jobId,
+        rightFileId: other.jobId,
+        rightIsHistory: false,
+        relationType: KnowledgeRelationType.Contradicts,
+        confidence: 0.9,
+        subject: '接口',
+        predicate: '超时时间',
+        leftValue: '30秒',
+        rightValue: '60秒',
+        leftEvidence: [],
+        rightEvidence: [],
+        recommendation: 'request_confirmation',
+      });
+
+      expect(store.deleteJobCascade(job.jobId, 'user-a')).toBe(true);
+      expect(store.getJob(job.jobId)).toBeUndefined();
+      expect(store.listHistorySummaries('user-a')).toHaveLength(0);
+      expect(store.listRelations({ ownerScope: 'user-a', batchId: 'b1' })).toHaveLength(0);
+      // 对侧任务不受影响。
+      expect(store.getJob(other.jobId)?.fileName).toBe('b.md');
+      // owner 隔离 + 不存在任务。
+      expect(store.deleteJobCascade(other.jobId, 'user-b')).toBe(false);
+      expect(store.deleteJobCascade('nope', 'user-a')).toBe(false);
+    });
+  });
+
   describe('local documents cache', () => {
     test('upserts history document by file id and queries by scope', () => {
       store.saveLocalDocument({

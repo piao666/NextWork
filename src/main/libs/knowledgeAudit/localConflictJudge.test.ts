@@ -96,6 +96,35 @@ describe('judgeClaimPair — 验收标准核心场景', () => {
     expect(result.relationType).toBe(KnowledgeRelationType.SameFact);
   });
 
+  test('identical file hash → same_fact at full confidence (问题5修复)', () => {
+    const left = claim({ value: 60 });
+    const right = claim({ value: 60 });
+
+    const result = judgeClaimPair(
+      { claim: left, fileName: 'a.md', fileHash: 'h1' },
+      { claim: right, fileName: 'b.md', fileHash: 'h1' },
+    );
+
+    expect(result.relationType).toBe(KnowledgeRelationType.SameFact);
+    expect(result.confidence).toBe(1);
+    expect(result.reason).toContain('SHA-256');
+  });
+
+  test('same value + same scope + same polarity → 0.9; scope mismatch keeps 0.85', () => {
+    const left = claim({ value: 60, scope: ['生产环境'], polarity: 'positive' });
+    const right = claim({ value: 60, scope: ['生产环境'], polarity: 'positive' });
+
+    const result = judgeClaimPair(side(left), side(right));
+    expect(result.relationType).toBe(KnowledgeRelationType.SameFact);
+    expect(result.confidence).toBeGreaterThanOrEqual(0.9);
+
+    const scopedLeft = claim({ value: 60, scope: ['生产环境'] });
+    const scopedRight = claim({ value: 60, scope: ['开发环境'] });
+    const scopedResult = judgeClaimPair(side(scopedLeft), side(scopedRight));
+    expect(scopedResult.relationType).toBe(KnowledgeRelationType.SameFact);
+    expect(scopedResult.confidence).toBeLessThan(0.9);
+  });
+
   test('opposite polarity on same subject/predicate → contradicts', () => {
     const left = claim({ predicate: '自动重试', value: '禁止', polarity: 'negative' });
     const right = claim({ predicate: '自动重试', value: '启用', polarity: 'positive' });
