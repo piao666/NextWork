@@ -262,7 +262,7 @@ import {
   findTailAlignment,
   getLocalMediaAttachmentsKey,
   isCronPromptCoveredBy,
-  isSameReconciledEntry,
+  isSameReconciledEntryWithCronWrapper,
   mergePendingScheduledTaskRunEntries,
   PENDING_SCHEDULED_TASK_RUN_FLAG,
   type ReconciledConversationEntry,
@@ -2650,7 +2650,7 @@ const getReconciliationTailState = (
     localTail,
     isInSync: localTail.length === authoritativeTail.length
       && localTail.every((entry, index) =>
-        isSameReconciledEntry(entry, authoritativeTail[index]),
+        isSameReconciledEntryWithCronWrapper(entry, authoritativeTail[index]),
       ),
   };
 };
@@ -4514,6 +4514,19 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    * 只在 runTurn 里登记，所以**只代表用户发起的轮**；引擎自己注入的 cron 轮走
    * agent event 路径、不经过这里 —— 这正是守卫需要的语义。读的时候一律带
    * USER_TURN_START_GRACE_MS 保鲜期，不做显式清理，过期即等同于不存在。
+   *
+   * 2026-11-05 补第二个登记点（渠道侧）：IM 入站触发的用户轮**同样不经过
+   * runTurn**（runTurn 只服务桌面 UI 发起的轮），只靠 runTurn 这一个写入点，
+   * 渠道轮的启动窗口整段裸奔。实证（诊断包 969d0d7b，main-2026-11-05.log）：
+   *   18:19:22.208 钉钉入站；22.774 引擎 turn created（trigger=user）
+   *   18:19:23.585 同一轮 poll 把会话 completed -> running（hasActiveRun=true）
+   *   18:19:23.595 同一轮 poll 的 cron 归属分支四道守卫全穿 → 假判
+   *                「stale running left by a previous process」→ 注入假报错条
+   *                （库里 seq 129，正好卡在「中午好」与正常回复之间）
+   *   18:19:24.388 ensureActiveTurn 才登记 activeTurns —— 晚了 0.8 秒
+   * 窗口只有「入站 → activeTurns 登记」这一两秒，登记点补在轮询把会话翻成
+   * running 的那一刻与 lifecycle Start 事件这两处（见 syncChannelSessionRunStatus
+   * 与 markChannelSessionLifecycle），语义不变：翻成 running 的就是用户轮。
    */
   private readonly userTurnStartedAtMs = new Map<string, number>();
   /**
@@ -6287,6 +6300,14 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       return false;
     }
 
+    // 渠道轮的启动窗口登记（完整案例见 userTurnStartedAtMs 字段注释）：轮询把
+    // IM 会话翻成 running 的这一刻，就是「用户轮已起跑、activeTurns 还没登记」
+    // 窗口的最早可观测点。同一轮 poll 里 cron 归属分支随后会读它，假「stale
+    // cron」判定即被 USER_TURN_START_GRACE_MS 挡住。能走到这里的都是非 cron
+    // 键 —— cron 自己的 run 在独立 run 键下，不会从这条路把会话翻成 running。
+    if (nextStatus === 'running') {
+      this.userTurnStartedAtMs.set(coworkSessionId, Date.now());
+    }
     this.store.updateSession(coworkSessionId, { status: nextStatus });
     console.log(
       '[ChannelSync] synced channel session run status.',
@@ -12535,6 +12556,12 @@ this.logAssistantModelLabel(
           currentStatus: session.status,
         }) ?? 'completed';
 
+    // lifecycle Start = IM 入站的用户轮起跑（完整案例见 userTurnStartedAtMs
+    // 字段注释）。这里也登记一份启动时间，轮询的 cron 归属分支就能在这一轮
+    // activeTurns 尚未登记时认出「这是用户轮，不是丢了终态的 cron run」。
+    if (nextStatus === 'running') {
+      this.userTurnStartedAtMs.set(sessionId, Date.now());
+    }
     if (session.status !== nextStatus) {
       const previousStatus = session.status;
       this.store.updateSession(sessionId, { status: nextStatus });
@@ -19218,12 +19245,15 @@ this.logAssistantModelLabel(
       let localMessages = this.store.getRecentConversationMessages(sessionId, limit);
       let localEntries = buildLocalReconciledEntries(localMessages, platformFlags);
 
-      // Fast path: if already in sync, skip
+      // Fast path: if already in sync, skip. 「已同步」的判据必须认 cron 包装
+      // 等价（本地裸提示词 pending 条 ≡ 引擎 `[cron:…]` 回灌条），否则带定时
+      // 任务消息的 channel 会话永远判不同步，每轮都重写整段历史并触发一次
+      // renderer 重载 —— 见 isSameReconciledEntryWithCronWrapper 的注释。
+      // 这里刻意不再额外比一次 role/text：等价判据本身就包含「role+text 相等」，
+      // 再要求字面相等等于把 cron 包装等价整个抵消掉。
       const isInSync = localEntries.length === authoritativeEntries.length
         && localEntries.every((entry, idx) =>
-          entry.role === authoritativeEntries[idx].role
-          && entry.text === authoritativeEntries[idx].text
-          && isSameReconciledEntry(entry, authoritativeEntries[idx]),
+          isSameReconciledEntryWithCronWrapper(entry, authoritativeEntries[idx]),
         );
 
       if (isInSync) {

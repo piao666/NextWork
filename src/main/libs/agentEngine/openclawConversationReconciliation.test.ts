@@ -5,6 +5,7 @@ import {
   findTailAlignment,
   isCronPromptCoveredBy,
   isCronRunPromptEntryFor,
+  isSameReconciledEntryWithCronWrapper,
   mergePendingScheduledTaskRunEntries,
   PENDING_SCHEDULED_TASK_RUN_FLAG,
   type ReconciledConversationEntry,
@@ -154,5 +155,74 @@ describe('tail collection', () => {
       [userEntry('问题'), assistantEntry('答案')],
     );
     expect(alignment).toEqual({ localIdx: 1, authIdx: 0 });
+  });
+});
+
+/**
+ * 对齐判据必须认「本地裸提示词 pending 条 ≡ 引擎 [cron:…] 回灌条」。
+ * 2026-11-05 实机（诊断包 969d0d7b）：会话 975 次 reconcile 里 633 次 full
+ * replace + 593 次 tail replace，11:12:20 一秒内 3 次替换、3 次 renderer 重载
+ * —— 用户看到的就是钉钉私聊界面频繁抖动闪烁。根因正是对齐拿 role+text 严格
+ * === 比对，pending 条永远对不上回灌条，对齐点退到 -1，每轮 poll 都重写整段
+ * 历史再触发 reloadActive。
+ */
+describe('findTailAlignment 认 cron 包装等价', () => {
+  test('本地 pending 裸提示词对上引擎回灌条，对齐点不再退到 -1', () => {
+    const alignment = findTailAlignment(
+      [userEntry('上一问'), assistantEntry('上一答'), pendingEntry('每日英语学习'), assistantEntry('今天的学习内容…')],
+      [userEntry(cronWrapped('每日英语学习')), assistantEntry('今天的学习内容…')],
+    );
+    expect(alignment).toEqual({ localIdx: 2, authIdx: 0 });
+  });
+
+  test('等价只认带 pending 标记的本地条：普通 user 消息不与回灌条互通', () => {
+    const alignment = findTailAlignment(
+      [userEntry('你好'), assistantEntry('答')],
+      [userEntry(cronWrapped('你好')), assistantEntry('答')],
+    );
+    // 没有 pending 标记就没有宽松比对的依据 —— 两边正文确实不是同一条。
+    expect(alignment).toBeNull();
+  });
+
+  test('存量混合态（pending 正文已是引擎包装全文）也能对上', () => {
+    // 2026-11-05 之前 findCronRunHistoryLocalIndexMatch 曾把 pending 条正文覆盖
+    // 成 4945 字包装全文；存量数据修不回来，等价判据得两向都认。
+    const alignment = findTailAlignment(
+      [pendingEntry(cronWrapped('你好')), assistantEntry('答')],
+      [userEntry(cronWrapped('你好')), assistantEntry('答')],
+    );
+    expect(alignment).toEqual({ localIdx: 0, authIdx: 0 });
+  });
+
+  test('isSameReconciledEntryWithCronWrapper 对 pending ≡ 回灌条返回 true', () => {
+    expect(isSameReconciledEntryWithCronWrapper(
+      pendingEntry('你好'),
+      userEntry(cronWrapped('你好')),
+    )).toBe(true);
+    // 正文不同又不构成回灌覆盖 → 不等价。
+    expect(isSameReconciledEntryWithCronWrapper(
+      pendingEntry('你好'),
+      userEntry('别的消息'),
+    )).toBe(false);
+  });
+
+  test('对上之后是稳态：同一输入再对齐仍是 tail in sync 的前缀', () => {
+    // mergePendingScheduledTaskRunEntries 把权威条原地换成裸提示词之后，
+    // 下一轮 poll 的快路径与尾部比对都必须判「已同步」，抖动链就此收敛。
+    const local = [
+      userEntry('上一问'),
+      assistantEntry('上一答'),
+      pendingEntry('每日英语学习'),
+      assistantEntry('今天的学习内容…'),
+    ];
+    const authoritative = [
+      userEntry('上一问'),
+      assistantEntry('上一答'),
+      userEntry(cronWrapped('每日英语学习')),
+      assistantEntry('今天的学习内容…'),
+    ];
+    expect(local.every((entry, idx) =>
+      isSameReconciledEntryWithCronWrapper(entry, authoritative[idx]),
+    )).toBe(true);
   });
 });
