@@ -13,8 +13,15 @@ import { addArtifact, setSessionArtifacts } from './slices/artifactSlice';
 export const libraryArtifactListener = createListenerMiddleware();
 
 const tianwenAutoUploadExtensions = new Set<string>(TIANWEN_AUTO_UPLOAD_EXTENSIONS);
+/** 审计提交去重：按归一化文件路径（与 artifact.id 无关）。 */
+const auditSubmittedPaths = new Set<string>();
 const auditSubmitsInFlight = new Set<string>();
-const auditSubmitsCompleted = new Set<string>();
+
+const normalizeAuditPath = (filePath: string): string => {
+  const clean = filePath.split(/[?#]/, 1)[0].replace(/\\/g, '/').trim().toLowerCase();
+  // file:// 前缀与重复斜杠归一。
+  return clean.replace(/^file:\/\/+/, '').replace(/\/{2,}/g, '/');
+};
 
 export const isTianwenAutoUploadArtifact = (artifact: Artifact): boolean => {
   if (!artifact.filePath) return false;
@@ -30,6 +37,11 @@ export const isTianwenAutoUploadArtifact = (artifact: Artifact): boolean => {
  *
  * 不再直接调用天问上传：先本地检测，检测完成并经用户在
  * “知识库”页面确认选择后才上传。
+ *
+ * 去重按归一化文件路径而非 artifact.id：同一文件会经历多个
+ * artifact 身份（mid-turn MEDIA 检测、turn 结束后的消息内容检测、
+ * 会话回放的 setSessionArtifacts），它们都指向同一磁盘文件，
+ * 只应产生一条审计任务。
  */
 const submitArtifactsToKnowledgeAudit = async (
   sessionId: string,
@@ -37,27 +49,28 @@ const submitArtifactsToKnowledgeAudit = async (
 ): Promise<void> => {
   const audit = window.electron?.knowledgeAudit;
   if (!audit?.submitBatch) return;
+  void sessionId;
 
   for (const artifact of artifacts) {
     if (!isTianwenAutoUploadArtifact(artifact) || !artifact.filePath) continue;
-    const submitKey = `${sessionId}:${artifact.id}:${artifact.filePath}`;
-    if (auditSubmitsInFlight.has(submitKey) || auditSubmitsCompleted.has(submitKey)) continue;
+    const normalizedPath = normalizeAuditPath(artifact.filePath);
+    if (auditSubmittedPaths.has(normalizedPath) || auditSubmitsInFlight.has(normalizedPath)) continue;
 
-    auditSubmitsInFlight.add(submitKey);
+    auditSubmitsInFlight.add(normalizedPath);
     try {
       const result = await audit.submitBatch({
         filePaths: [artifact.filePath],
         sourceType: 'agent_generated',
       });
       if (result.batchId) {
-        auditSubmitsCompleted.add(submitKey);
+        auditSubmittedPaths.add(normalizedPath);
       } else {
         console.debug('[KnowledgeAudit] Generated document was not accepted for local audit.');
       }
     } catch (error) {
       console.debug('[KnowledgeAudit] Generated document audit submit failed:', error);
     } finally {
-      auditSubmitsInFlight.delete(submitKey);
+      auditSubmitsInFlight.delete(normalizedPath);
     }
   }
 };
