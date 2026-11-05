@@ -35,6 +35,18 @@ describe("recent run history footer (bug #39 regression lock)", () => {
     expect(source).toContain("比对时记住要点即可");
   });
 
+  // 2026-11-05 同场：14:20 的纯 NO_REPLY 轮（status=ok、summary 非空）被回灌进
+  // 14:30 的块——它什么都没发出（投递侧对 token-only 回复不投），却占一条 1500
+  // 字预算的位、把真正出稿的轮挤出 slice(0,5) 窗口。判定必须复用投递侧的
+  // isSilentReplyText（token-only）：带解释的「NO_REPLY：因为…」轮投递侧会剥
+  // token 投正文，是真产出，不许误滤（#19537 教训写在该函数注释里）。
+  it("filters pure silent-reply runs out of the recent history window", () => {
+    expect(source).toContain("isSilentReplyText");
+    expect(source).toContain("isDeliveredRunSummary");
+    // 旧口径（只查非空）必须被换掉，否则 NO_REPLY 轮照进回灌块。
+    expect(source).not.toContain("Boolean(entry.summary?.trim())");
+  });
+
   it("footer carries the remaining three constraint lines", () => {
     expect(source).toContain("本次产出必须避开上面已经发过的内容。");
     expect(source).toContain("只要有一条在上面出现过，就不要再发它");

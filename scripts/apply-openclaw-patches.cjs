@@ -1612,6 +1612,22 @@ v20260801StrongPatchValidators['openclaw-cron-recent-run-no-thinking-restate.pat
     snippets: ['restating the list in thinking'],
   },
 ];
+// [ST-20261105] 纯 NO_REPLY 轮不进回灌块（同场 7e16bbaf：14:20 NO_REPLY 轮被
+// 回灌，占 1500 字预算位还把真出稿轮挤出 5 位窗口）。判据必须复用投递侧的
+// isSilentReplyText（token-only）：带解释的 NO_REPLY 轮投递侧剥 token 后照常投
+// 正文，是真产出，不许误滤。forbidden 钉死旧口径（只查非空）——它回来等于
+// NO_REPLY 轮照进回灌块。
+v20260801StrongPatchValidators['openclaw-cron-recent-run-skip-silent-entries.patch'] = [
+  {
+    file: 'src/cron/isolated-agent/run-recent-history.runtime.ts',
+    snippets: ['isDeliveredRunSummary'],
+    forbiddenSnippets: ['Boolean(entry.summary?.trim())'],
+  },
+  {
+    file: 'src/cron/isolated-agent/run-recent-history.runtime.test.ts',
+    snippets: ['filters pure silent-reply runs'],
+  },
+];
 v20260801StrongPatchValidators['openclaw-cron-none-no-outbound-messaging.patch'] = [
   {
     file: 'src/agents/agent-tools.policy.ts',

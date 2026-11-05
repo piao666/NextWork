@@ -17,6 +17,7 @@
  *（src/common/cronRecentRunHistory.ts）管的是用户气泡里那段引擎拼进去的原文，
  * 管不到模型自己写进回复正文的那份清单 —— 所以只能在这里堵。
  */
+import { isSilentReplyText } from "../../auto-reply/tokens.js";
 import { listTaskRegistryRecordsByRuntimeSourceIdFromSqlite } from "../../tasks/task-registry.store.sqlite.js";
 import { truncateUtf16Safe } from "../../utils.js";
 import { cronTaskRecordToRunLogEntry } from "../task-run-detail.js";
@@ -134,12 +135,37 @@ export function buildRecentRunHistoryBlock(jobId: string): string | undefined {
  *
  * 只认 `status === "ok"`：正在跑的这轮此刻还没落终态，天然被排除在外，不需要
  * 再去比对 runId（run-prepare 阶段拿不到它）。
+ *
+ * 2026-11-05 补：纯 NO_REPLY 轮也被滤掉。它 status 是 ok、summary 非空（= 模型
+ * 最终回复「NO_REPLY」），此前照样进回灌块——可这轮**什么都没发出**：投递侧对
+ * token-only 回复本来就不投（诊断包 7e16bbaf 现场实证，14:20 NO_REPLY 轮回灌进
+ * 14:30 的块）。它进块是双重损害：占一条 1500 字预算的噪音行，还把 slice(0,5)
+ * 窗口里真正有产出的轮挤出去——查重素材反而变少。
+ *
+ * 判据刻意与投递侧同一把尺子（isSilentReplyText，token-only 判定）：带解释文字
+ * 的「NO_REPLY：因为…」轮，投递侧会剥掉 token 照常投出正文，那它确实有产出，
+ * 理应留在块里；正文恰好以 NO_REPLY 结尾的实质回复也不会被误滤（#19537 的教训
+ * 就写在该函数注释里）。两个出口共用一个语义：「回灌块里的轮 = 真正发出过内容
+ * 的轮」。
+ *
+ * 附带的两个正确性推论（都不用再写代码）：
+ * ① 若某任务近几轮全是 NO_REPLY（如「每日」任务当天出稿后连跑），滤掉后 5 个
+ *   位置落到更早的出稿轮——日期前缀来自真出稿轮，FOOTER 第 5 条「今天已有产出
+ *   → NO_REPLY」的判据反而更鲁棒（不再被 NO_REPLY 行挤掉窗口）。
+ * ② 若该任务从未出过稿（连首轮都 NO_REPLY），listRecentRuns 为空 → 块整体退回
+ *   undefined 不注入，等同首轮形态。
  */
 function listRecentRuns(jobId: string): CronRunLogEntry[] {
   return listTaskRegistryRecordsByRuntimeSourceIdFromSqlite({ runtime: "cron", sourceId: jobId })
     .map((task) => cronTaskRecordToRunLogEntry(task))
     .filter((entry): entry is CronRunLogEntry => entry !== null)
-    .filter((entry) => entry.status === "ok" && Boolean(entry.summary?.trim()))
+    .filter((entry) => entry.status === "ok" && isDeliveredRunSummary(entry.summary))
     .toSorted((left, right) => right.ts - left.ts)
     .slice(0, RECENT_RUN_LIMIT);
+}
+
+/** 该轮 summary 是否代表真实发出过的内容：非空、且不是纯 NO_REPLY 静默轮。 */
+function isDeliveredRunSummary(summary: string | undefined): boolean {
+  const text = summary?.trim();
+  return Boolean(text) && !isSilentReplyText(text);
 }
