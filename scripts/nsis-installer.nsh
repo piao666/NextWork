@@ -1659,13 +1659,18 @@ FunctionEnd
 ${If} ${Silent}
         Banner::destroy
       ${EndIf}
+      ; Dialogs are Chinese (${U+xxxx} escapes keep this file pure ASCII).
+      ; Wording follows the failure copy table in
+      ; specs/bugfixes/windows-install-update-reliability: the main line says
+      ; what happened and whether the old version was replaced; the recovery
+      ; instructions come next; raw paths and exit codes stay in the log.
       StrCmp $lobsterGhostProbeStatus "failed" 0 +3
-        MessageBox MB_OK|MB_ICONEXCLAMATION "The NextWork update stopped because a stuck NextWork process kept the installation directory locked. Please restart Windows and retry the update. Details: $nextworkAppDataDir\install-timing.log" /SD IDOK
+        MessageBox MB_OK|MB_ICONEXCLAMATION "${U+66F4}${U+65B0}${U+5DF2}${U+505C}${U+6B62}${U+FF1A}${U+6709}${U+65E0}${U+6CD5}${U+7ED3}${U+675F}${U+7684} NextWork ${U+8FDB}${U+7A0B}${U+4ECD}${U+5360}${U+7528}${U+5B89}${U+88C5}${U+76EE}${U+5F55}${U+FF0C}${U+65E7}${U+7248}${U+672C}${U+672A}${U+88AB}${U+66FF}${U+6362}${U+3002}$\r$\n${U+8BF7}${U+5148}${U+91CD}${U+542F} Windows${U+FF0C}${U+518D}${U+8FD0}${U+884C}${U+5B89}${U+88C5}${U+7A0B}${U+5E8F}${U+3002}$\r$\n${U+5982}${U+88C5}${U+6709} 360 ${U+7B49}${U+5B89}${U+5168}${U+8F6F}${U+4EF6}${U+FF0C}${U+8BF7}${U+5728}${U+91CD}${U+542F}${U+540E}${U+5148}${U+9000}${U+51FA}${U+5176}${U+8FDB}${U+7A0B}${U+9632}${U+62A4}${U+3002}$\r$\n$\r$\n${U+8BE6}${U+60C5}${U+65E5}${U+5FD7}${U+FF1A}$nextworkAppDataDir\install-timing.log" /SD IDOK
         Goto TargetProcessesStopQuit
       StrCmp $lobsterGhostProbeStatus "stranded" 0 +3
-        MessageBox MB_OK|MB_ICONEXCLAMATION "The NextWork update stopped because a stuck NextWork process kept the installation directory locked and the installation directory could not be restored automatically. Please restart Windows and retry the update. Recovery folder: $lobsterGhostProbePath. Details: $nextworkAppDataDir\install-timing.log" /SD IDOK
+        MessageBox MB_OK|MB_ICONEXCLAMATION "${U+66F4}${U+65B0}${U+5DF2}${U+505C}${U+6B62}${U+FF1A}${U+6709}${U+65E0}${U+6CD5}${U+7ED3}${U+675F}${U+7684} NextWork ${U+8FDB}${U+7A0B}${U+4ECD}${U+5360}${U+7528}${U+5B89}${U+88C5}${U+76EE}${U+5F55}${U+FF0C}${U+4E14}${U+5B89}${U+88C5}${U+76EE}${U+5F55}${U+672A}${U+80FD}${U+81EA}${U+52A8}${U+8FD8}${U+539F}${U+FF0C}${U+65E7}${U+7248}${U+672C}${U+672A}${U+88AB}${U+66FF}${U+6362}${U+3002}$\r$\n${U+8BF7}${U+5148}${U+91CD}${U+542F} Windows${U+FF0C}${U+518D}${U+8FD0}${U+884C}${U+5B89}${U+88C5}${U+7A0B}${U+5E8F}${U+3002}$\r$\n${U+6062}${U+590D}${U+76EE}${U+5F55}${U+FF1A}$lobsterGhostProbePath$\r$\n${U+5982}${U+88C5}${U+6709} 360 ${U+7B49}${U+5B89}${U+5168}${U+8F6F}${U+4EF6}${U+FF0C}${U+8BF7}${U+5728}${U+91CD}${U+542F}${U+540E}${U+5148}${U+9000}${U+51FA}${U+5176}${U+8FDB}${U+7A0B}${U+9632}${U+62A4}${U+3002}$\r$\n$\r$\n${U+8BE6}${U+60C5}${U+65E5}${U+5FD7}${U+FF1A}$nextworkAppDataDir\install-timing.log" /SD IDOK
         Goto TargetProcessesStopQuit
-      MessageBox MB_OK|MB_ICONEXCLAMATION "The NextWork update stopped before replacing the previous version because the old application processes could not be confirmed stopped. Please close NextWork and retry. Details: $nextworkAppDataDir\install-timing.log" /SD IDOK
+      MessageBox MB_OK|MB_ICONEXCLAMATION "${U+66F4}${U+65B0}${U+5DF2}${U+505C}${U+6B62}${U+FF1A}NextWork ${U+4ECD}${U+5728}${U+8FD0}${U+884C}${U+FF0C}${U+65E7}${U+7248}${U+672C}${U+672A}${U+88AB}${U+66FF}${U+6362}${U+3002}$\r$\n${U+8BF7}${U+5148}${U+624B}${U+52A8}${U+9000}${U+51FA} NextWork${U+FF08}${U+542B}${U+6258}${U+76D8}${U+56FE}${U+6807}${U+FF09}${U+FF0C}${U+518D}${U+8FD0}${U+884C}${U+5B89}${U+88C5}${U+7A0B}${U+5E8F}${U+3002}$\r$\n${U+5982}${U+88C5}${U+6709} 360 ${U+7B49}${U+5B89}${U+5168}${U+8F6F}${U+4EF6}${U+FF0C}${U+8BF7}${U+5148}${U+9000}${U+51FA}${U+5176}${U+8FDB}${U+7A0B}${U+9632}${U+62A4}${U+518D}${U+91CD}${U+8BD5}${U+3002}$\r$\n$\r$\n${U+8BE6}${U+60C5}${U+65E5}${U+5FD7}${U+FF1A}$nextworkAppDataDir\install-timing.log" /SD IDOK
     TargetProcessesStopQuit:
       SetErrorLevel 2
       Quit
@@ -1898,7 +1903,7 @@ ${If} ${Silent}
 ${If} ${Silent}
         Banner::destroy
       ${EndIf}
-      MessageBox MB_OK|MB_ICONEXCLAMATION "The NextWork update stopped because legacy user skills could not be safely inspected or backed up (status=$lobsterLegacySkillsStatus). The previous installation was not replaced. Please retry the update. Details: $nextworkAppDataDir\install-timing.log" /SD IDOK
+      MessageBox MB_OK|MB_ICONEXCLAMATION "${U+66F4}${U+65B0}${U+5DF2}${U+505C}${U+6B62}${U+FF1A}${U+65E7}${U+7248}${U+672C}${U+7684}${U+7528}${U+6237}${U+6280}${U+80FD}${U+672A}${U+80FD}${U+5B89}${U+5168}${U+5907}${U+4EFD}${U+FF08}${U+72B6}${U+6001}${U+FF1A}$lobsterLegacySkillsStatus${U+FF09}${U+FF0C}${U+65E7}${U+7248}${U+672C}${U+672A}${U+88AB}${U+66FF}${U+6362}${U+3002}$\r$\n${U+8BF7}${U+91CD}${U+65B0}${U+8FD0}${U+884C}${U+5B89}${U+88C5}${U+7A0B}${U+5E8F}${U+91CD}${U+8BD5}${U+FF1B}${U+82E5}${U+53CD}${U+590D}${U+5931}${U+8D25}${U+FF0C}${U+8BF7}${U+628A}${U+8BE6}${U+60C5}${U+65E5}${U+5FD7}${U+53D1}${U+7ED9}${U+6280}${U+672F}${U+652F}${U+6301}${U+3002}$\r$\n$\r$\n${U+8BE6}${U+60C5}${U+65E5}${U+5FD7}${U+FF1A}$nextworkAppDataDir\install-timing.log" /SD IDOK
       SetErrorLevel 2
       Quit
     SkillBackupValidated:
@@ -2056,7 +2061,7 @@ ${If} ${Silent}
       !insertmacro GetTimestamp $8
       FileWrite $9 "$8 phase=old-install-rename-verification-abort attempt_id=$lobsterInstallerAttemptId outcome=recovery-required rollback_status=$lobsterOldInstallRollbackStatus rollback_error=$lobsterOldInstallRollbackError source=$lobsterOldInstallOriginalPath backup=$lobsterOldInstallBackupPath$\r$\n"
       FileClose $9
-MessageBox MB_OK|MB_ICONEXCLAMATION "The NextWork update stopped because the previous installation move could not be verified and automatic recovery did not complete. No recovery copy was deleted. Restart Windows before retrying. Details: $nextworkAppDataDir\install-timing.log" /SD IDOK
+MessageBox MB_OK|MB_ICONEXCLAMATION "${U+66F4}${U+65B0}${U+5DF2}${U+505C}${U+6B62}${U+FF1A}${U+65E7}${U+7248}${U+672C}${U+76EE}${U+5F55}${U+66FF}${U+6362}${U+672A}${U+80FD}${U+901A}${U+8FC7}${U+6821}${U+9A8C}${U+FF0C}${U+4E14}${U+81EA}${U+52A8}${U+6062}${U+590D}${U+672A}${U+5B8C}${U+6210}${U+FF0C}${U+672A}${U+5220}${U+9664}${U+4EFB}${U+4F55}${U+6062}${U+590D}${U+526F}${U+672C}${U+3002}$\r$\n${U+8BF7}${U+5148}${U+91CD}${U+542F} Windows${U+FF0C}${U+518D}${U+8FD0}${U+884C}${U+5B89}${U+88C5}${U+7A0B}${U+5E8F}${U+3002}$\r$\n$\r$\n${U+8BE6}${U+60C5}${U+65E5}${U+5FD7}${U+FF1A}$nextworkAppDataDir\install-timing.log" /SD IDOK
       ${If} ${Silent}
         Banner::destroy
       ${EndIf}
@@ -2072,7 +2077,7 @@ MessageBox MB_OK|MB_ICONEXCLAMATION "The NextWork update stopped because the pre
       !insertmacro GetTimestamp $8
       FileWrite $9 "$8 phase=old-install-rename-verification-abort attempt_id=$lobsterInstallerAttemptId outcome=restored rollback_status=$lobsterOldInstallRollbackStatus relaunch_status=$lobsterOldAppRelaunchStatus source=$lobsterOldInstallOriginalPath$\r$\n"
       FileClose $9
-MessageBox MB_OK|MB_ICONEXCLAMATION "The NextWork update stopped because the previous installation move could not be verified. The previous version was restored. Please retry the update. Details: $nextworkAppDataDir\install-timing.log" /SD IDOK
+MessageBox MB_OK|MB_ICONEXCLAMATION "${U+66F4}${U+65B0}${U+5DF2}${U+505C}${U+6B62}${U+FF1A}${U+65E7}${U+7248}${U+672C}${U+76EE}${U+5F55}${U+66FF}${U+6362}${U+672A}${U+80FD}${U+901A}${U+8FC7}${U+6821}${U+9A8C}${U+FF0C}${U+65E7}${U+7248}${U+672C}${U+5DF2}${U+81EA}${U+52A8}${U+6062}${U+590D}${U+3002}$\r$\n${U+8BF7}${U+91CD}${U+65B0}${U+8FD0}${U+884C}${U+5B89}${U+88C5}${U+7A0B}${U+5E8F}${U+91CD}${U+8BD5}${U+3002}$\r$\n$\r$\n${U+8BE6}${U+60C5}${U+65E5}${U+5FD7}${U+FF1A}$nextworkAppDataDir\install-timing.log" /SD IDOK
       ${If} ${Silent}
         Banner::destroy
       ${EndIf}
