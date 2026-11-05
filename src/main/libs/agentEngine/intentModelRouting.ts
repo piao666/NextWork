@@ -282,9 +282,11 @@ export function resolveDimensionForCategory(category: string): IntentDimension {
  *
  * 与 `resolveDimensionForCategory` 的关键差别是**分类为 null 时返回 null 而不是
  * 'general'**：两者语义不同，台账要能分开 ——
- *   - `null`      = 维度这一层根本没参与（分类器超时 / 开关关闭）
- *   - `'general'` = 参与了，但这个 category 没有对应维度（chitchat / 未知 category /
- *                   short-anaphora-tier 的 'inherited:strong'），保持链序
+ *   - `null`      = 维度这一层根本没参与（分类器超时 / 开关关闭；2026-11-05
+ *                   B1 起 tier-only 继承轮也在此列——不再伪造 'inherited:strong'）
+ *   - `'general'` = 参与了，但这个 category 没有对应维度（chitchat / 未知
+ *                   category），保持链序（历史行里 short-anaphora-tier 的
+ *                   'inherited:strong' 落在这里，该假 category 已停产生）
  * 混成一个值会让「维度有没有生效」这件事在台账里查不出来。
  */
 export function resolveDimensionForClassification(

@@ -42,8 +42,12 @@ export type RoutingLedgerUpgrade = {
    * (isLongTaskShaped) overrode a NON-null verdict that said simple/medium
    * (2026-09-28). Kept separate from 'null-fallback' on purpose: that one
    * means "the classifier failed", this one means "the classifier answered
-   * and was overruled" — two different defects to fix. */
-  via: 'engine-route' | 'direct-route' | 'null-fallback' | 'vision' | 'long-task-shape';
+   * and was overruled" — two different defects to fix.
+   * 'l1-inherited' = 2026-11-05 B1 起：本轮没升档判定，strong 来自 L1 明确
+   * 承接带入的 tierFloor（台账上一行的有效档位）—— 读台账时它与
+   * 'engine-route' 的差别是「这轮模型自己没判」，与 'null-fallback' 的差别
+   * 是「用户明说要继续上一个任务」。 */
+  via: 'engine-route' | 'direct-route' | 'null-fallback' | 'vision' | 'long-task-shape' | 'l1-inherited';
 };
 
 export type RoutingLedgerEntry = {
@@ -63,7 +67,9 @@ export type RoutingLedgerEntry = {
   /** Phase 3 (2026-10-01): 本轮升档按哪个榜单维度排序选出目标模型。
    *  - 具体维度 = 分类成功且 category 命中映射表（这一轮「按任务类型选模型」生效）；
    *  - `'general'` = 分类成功但 category 没有对应维度（chitchat / 未知 category /
-   *    short-anaphora-tier 的 'inherited:strong'）—— 参与了，但保持链序；
+   *    short-anaphora-tier 的 'inherited:strong' —— 该假 category 2026-11-05
+   *    B1 起不再产生，新行 tier-only 继承时 dimension 为缺省，此口径只描述
+   *    历史行）—— 参与了，但保持链序；
    *  - 缺省 = 维度未参与（分类器 null / 超时）。
    *  后两者必须能分开，否则「维度到底有没有在生效」在台账里查不出来。
    *  **可选**：读取侧无运行时校验（直接 `as RoutingLedgerEntry`），历史行不含
@@ -123,11 +129,14 @@ export type RoutingLedgerEntry = {
    * ran); stats exclude rule rows from latency quantiles.
    * 'short-anaphora-tier' = anaphora turn inheriting the latest row's
    * effective TIER (no non-null classification existed — 2026-09-16);
+   * 'explicit-continuation' / 'explicit-continuation-tier' = 2026-11-05 B1
+   * 起的宽承接白名单族（「照刚才的方法再来一份」这类 0923 事故句式）；-tier
+   * 后缀 = tier-only 继承：行内 result 为 null，strong 语义在 tier 字段里。
    * 'skill-forced' = retired 2026-09-17 (leader decision: skills/digital
    * employees are judged by the classifier via the session-environment
    * hint, no longer hard-forced to strong) — kept in the union so
    * historical rows keep deserializing. */
-  ruleId?: 'greeting' | 'short-anaphora' | 'short-anaphora-tier' | 'skill-forced';
+  ruleId?: 'greeting' | 'short-anaphora' | 'short-anaphora-tier' | 'explicit-continuation' | 'explicit-continuation-tier' | 'skill-forced';
   /** Engine-channel rows from the 2026-09-13 null-retry era: the retry turn
    * granted after a first classify null. Kept for historical data only —
    * per-turn routing (0914 领导评审#4, no session pin) retired the

@@ -11,6 +11,7 @@ import { describe, expect, test } from 'vitest';
  *   (fall through to the model).
  */
 import {
+  isExplicitContinuationShaped,
   isLightInteractionShaped,
   isLongTaskShaped,
   isShortAnaphoraShaped,
@@ -19,13 +20,13 @@ import {
 
 describe('matchClassificationRules · greeting', () => {
   test.each(['你好', '您好！', 'hi', 'Hello.', '在吗', '谢谢啦', '好的，', 'ok', '嗯嗯嗯'])(
-    '寒暄「%s」→ chitchat/simple（无继承）',
+    '寒暄「%s」→ chitchat/simple（无继承、无下限）',
     (prompt) => {
       const hit = matchClassificationRules({ prompt, inheritedClassification: null });
       expect(hit).toEqual({
         ruleId: 'greeting',
-        category: 'chitchat',
-        complexity: 'simple',
+        classification: { category: 'chitchat', complexity: 'simple' },
+        tierFloor: null,
         inherited: false,
       });
     },
@@ -35,19 +36,25 @@ describe('matchClassificationRules · greeting', () => {
     expect(matchClassificationRules({ prompt: '你好。', inheritedClassification: null })?.ruleId)
       .toBe('greeting');
   });
+
+  test('greeting 绝不带下限：前轮 strong 也不升（v3 §4.2）', () => {
+    expect(
+      matchClassificationRules({ prompt: '好的', inheritedClassification: null, inheritedTier: 'strong' })?.tierFloor,
+    ).toBeNull();
+  });
 });
 
 describe('matchClassificationRules · short-anaphora 继承', () => {
   const prior = { category: 'code:debugging', complexity: 'complex' };
 
   test.each(['继续', '那这个呢', '那它怎么样？', '接着说', '再来一次', '改成这个吧', 'go on'])(
-    '短指代「%s」→ 继承上轮判定',
+    '短指代「%s」→ 继承上轮判定（无下限）',
     (prompt) => {
       const hit = matchClassificationRules({ prompt, inheritedClassification: prior });
       expect(hit).toEqual({
         ruleId: 'short-anaphora',
-        category: 'code:debugging',
-        complexity: 'complex',
+        classification: { category: 'code:debugging', complexity: 'complex' },
+        tierFloor: null,
         inherited: true,
       });
     },
@@ -57,14 +64,15 @@ describe('matchClassificationRules · short-anaphora 继承', () => {
     expect(matchClassificationRules({ prompt: '继续', inheritedClassification: null })).toBeNull();
   });
 
-  test('0916 档位继承：无可继承分类但最新行 strong → 继承强档', () => {
-    // 0916 实测形态：上轮 null 超时被兜底闸升 strong，「继续」不得落回 flash
+  test('0916 档位继承：无可继承分类但最新行 strong → tier-only 继承（分类留 null）', () => {
+    // 0916 实测形态：上轮 null 超时被兜底闸升 strong，「继续」不得落回 flash。
+    // B1 起不再伪造 'inherited:strong'/complex —— 档位由 tierFloor 表达。
     expect(
       matchClassificationRules({ prompt: '继续', inheritedClassification: null, inheritedTier: 'strong' }),
     ).toEqual({
       ruleId: 'short-anaphora-tier',
-      category: 'inherited:strong',
-      complexity: 'complex',
+      classification: null,
+      tierFloor: 'strong',
       inherited: true,
     });
   });
@@ -78,8 +86,24 @@ describe('matchClassificationRules · short-anaphora 继承', () => {
       }),
     ).toEqual({
       ruleId: 'short-anaphora-tier',
-      category: 'inherited:strong',
-      complexity: 'complex',
+      classification: null,
+      tierFloor: 'strong',
+      inherited: true,
+    });
+  });
+
+  test('B1 §4.1：继承到 simple 分类但最新行实际 strong → 分类照继承、tierFloor 跟上', () => {
+    // 前轮被长任务硬规则升档的痕迹：台账 result=simple / tier=strong。
+    // 旧实现只回 simple，「继续」掉回 flash；B1 拆分类与下限。
+    const hit = matchClassificationRules({
+      prompt: '继续',
+      inheritedClassification: { category: 'writing:draft', complexity: 'simple' },
+      inheritedTier: 'strong',
+    });
+    expect(hit).toEqual({
+      ruleId: 'short-anaphora',
+      classification: { category: 'writing:draft', complexity: 'simple' },
+      tierFloor: 'strong',
       inherited: true,
     });
   });
@@ -111,6 +135,88 @@ describe('matchClassificationRules · short-anaphora 继承', () => {
         inheritedClassification: { category: '', complexity: 'simple' },
       }),
     ).toBeNull();
+  });
+});
+
+describe('matchClassificationRules · 宽承接族（B1，2026-11-05）', () => {
+  const prior = { category: 'code:generation', complexity: 'complex' };
+
+  test.each([
+    '按刚才的方式再来一张', // 0923 事故原句
+    '照刚才的方法再来一份', // v3 §4.2 示例
+    '接着上面的任务', // v3 §4.2 示例
+    '继续完成上一份报告', // v3 §4.2 示例
+    '把上一份再补齐引用', // v3 §4.2 示例
+    '再来一张',
+    '继续完成',
+  ])('宽承接「%s」→ 命中（继承分类或 tier-only 下限）', (prompt) => {
+    const hit = matchClassificationRules({ prompt, inheritedClassification: prior, inheritedTier: 'strong' });
+    expect(hit?.inherited).toBe(true);
+    expect(hit?.classification).toEqual(prior);
+    expect(hit?.tierFloor).toBe('strong');
+  });
+
+  test('宽承接 tier-only：无可继承分类但最新行 strong → explicit-continuation-tier', () => {
+    expect(
+      matchClassificationRules({ prompt: '接着上面的任务', inheritedClassification: null, inheritedTier: 'strong' }),
+    ).toEqual({
+      ruleId: 'explicit-continuation-tier',
+      classification: null,
+      tierFloor: 'strong',
+      inherited: true,
+    });
+  });
+
+  test('带实质新要求的复句不命中（交 L2/L3 独立判断）', () => {
+    expect(
+      matchClassificationRules({
+        prompt: '请继续按照刚才的架构推导，并给出反例',
+        inheritedClassification: prior,
+        inheritedTier: 'strong',
+      }),
+    ).toBeNull();
+    expect(
+      matchClassificationRules({
+        prompt: '帮我继续重构这段代码',
+        inheritedClassification: prior,
+        inheritedTier: 'strong',
+      }),
+    ).toBeNull();
+  });
+});
+
+describe('isExplicitContinuationShaped（宽承接白名单本体）', () => {
+  test.each([
+    '继续',
+    '按刚才的方式再来一张',
+    '照刚才的方法再来一份',
+    '接着上面的任务',
+    '继续完成上一份报告',
+    '把上一份再补齐引用',
+    '再来一份',
+    'go on',
+  ])('「%s」→ true', (prompt) => {
+    expect(isExplicitContinuationShaped(prompt)).toBe(true);
+  });
+
+  test.each([
+    '今天礼拜几', // 1003 反向锚：非承接
+    '继续之前先说明你的思路', // 继续后接的不是任务动词
+    '帮我继续重构这段代码', // 请求框架开头，内容自带实质
+    '请继续按照刚才的架构推导，并给出反例', // 锚定+复句不闭合
+    '你好，请帮我写一个 Python 脚本',
+    '那这个方案还有哪些风险需要评估呢，请详细说明',
+  ])('「%s」→ false', (prompt) => {
+    expect(isExplicitContinuationShaped(prompt)).toBe(false);
+  });
+
+  test('空与空白不命中', () => {
+    expect(isExplicitContinuationShaped('')).toBe(false);
+    expect(isExplicitContinuationShaped('   ')).toBe(false);
+  });
+
+  test('长度门：超 20 字的承接长句不命中', () => {
+    expect(isExplicitContinuationShaped('继续完成上一份关于季度经营分析的报告并补齐所有引用')).toBe(false);
   });
 });
 
@@ -194,14 +300,18 @@ describe('isShortAnaphoraShaped（ledger 读取的廉价门闸）', () => {
 });
 
 /**
- * 轻交互形态（2026-10-03）：否决「分类器失败时继承上一轮 strong」那一臂。
+ * 轻交互形态（2026-10-03）：原「分类器失败时继承上一轮 strong」那一臂的否决位。
  *
  * 由来：用户报障「同一会话跑完复杂任务，顺手插一句『今天礼拜几』，结果强档
- * 模型思考了半天」。那**不是**升档残留（升档每轮从基线重算），而是
- * openclawRuntimeAdapter 的 nullTierFallback 会读上一轮台账的 tier 继承。
- * 契约与 isLongTaskShaped 对称：那个管「长得像重活 → 保守升」，这个管
- * 「长得像轻问 → 保守不继承」。误判代价轻（分类器正常时照常覆盖），
- * 所以判据宁窄勿宽。
+ * 模型思考了半天」。那**不是**升档残留（升档每轮从基线重算），而是继承臂
+ * 把 strong 带给了一句寒暄。
+ *
+ * **2026-11-05 B1 起该臂已整体拆除**（分类器失败 × 非明确承接 → 不继承，
+ * decideTurnTier 落 undecided），isLightInteractionShaped 在 Engine/Direct
+ * 的调用点随之消失。函数与这些测试**刻意保留**：v3 §6.4#6 明令「独立保留
+ * 轻交互保护，不可误删其依赖」，B3 裁决若恢复任何继承/L3 设计，它仍是
+ * 交叉防护的现成判据。契约与 isLongTaskShaped 对称：那个管「长得像重活 →
+ * 保守升」，这个管「长得像轻问 → 保守不继承」。
  */
 describe('isLightInteractionShaped · 继承否决位（2026-10-03）', () => {
   test.each([
