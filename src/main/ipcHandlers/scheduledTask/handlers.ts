@@ -57,6 +57,20 @@ const CASE_SENSITIVE_GROUP_TARGET_PLATFORMS = new Set<Platform>([
   DINGTALK_PLATFORM,
   WECOM_PLATFORM,
 ]);
+const WEIXIN_PLATFORM: Platform = 'weixin';
+/**
+ * 私聊通道里按**原始大小写**寻址的平台。微信的 contextToken 是按用户原始 id
+ * 存键的（`<accountId>.context-tokens.json`），目标被小写化以后发出去时查不到
+ * token，插件直接拒发：
+ * `Weixin delivery requires an active conversation context for to=…`
+ * （2026-11-05 本机现场，任务 d0eb3a45；引擎侧日志同一条）。
+ *
+ * 移植自上游 690ad0f00 —— 本分支重写 handlers.ts 时把这处丢了，
+ * 导致「已链接微信但定时任务发不出去」在本地仍然复现。
+ */
+const CASE_SENSITIVE_DIRECT_TARGET_PLATFORMS = new Set<Platform>([
+  WEIXIN_PLATFORM,
+]);
 
 /**
  * 把「上游内容安全审核拒了这次请求」这条证据补到 cron run 的 error 上。
@@ -384,12 +398,16 @@ function normalizeImAnnounceDeliveryTo(
     return rawTo;
   }
 
+  // 会话映射来自被小写化的 OpenClaw session key，命中只能说明「是同一个 peer」，
+  // 不能拿它的写法当通道原生 id。大小写敏感的通道（微信）必须以调用方给的原始
+  // 写法为准 —— 微信的 contextToken 按原始 id 存键，改用小写就查不到、直接拒发。
+  // 上游 690ad0f00 的同一个改动，本分支重写时丢了。
   const peer = parsed.peerId.trim().toLowerCase();
   if (peer) {
     for (const mapping of mappings) {
       const mappingParsed = parseImConversationId(mapping.imConversationId);
       if (mappingParsed.peerId.trim().toLowerCase() !== peer) continue;
-      return mappingParsed.peerId;
+      return parsed.peerId.trim();
     }
   }
 
@@ -650,6 +668,33 @@ async function restoreAnnounceDeliveryHintsFromGateway(
           }
         }
 
+        if (
+          options?.casingOnly &&
+          CASE_SENSITIVE_DIRECT_TARGET_PLATFORMS.has(context.platform)
+        ) {
+          // 私聊靶标的历史修复：只找回同一个小写化 peer 的原始大小写，
+          // 绝不据此改账号路由（accountId 仍以任务里存的为准）。
+          const hints = resolveImDeliveryHintsFromSessions({
+            sessions,
+            channel: delivery.channel,
+            peerId: delivery.to,
+            preferredAccountId: selectedAccountId ?? context.parsedConversation.accountId,
+          });
+          if (
+            hints &&
+            hints.to !== delivery.to &&
+            hints.to.toLowerCase() === delivery.to.toLowerCase()
+          ) {
+            console.log(
+              `[ScheduledTask] restored ${context.platform} direct delivery.to casing from gateway session:`,
+              delivery.to,
+              '->',
+              hints.to,
+            );
+            delivery.to = hints.to;
+          }
+        }
+
         if (CASE_SENSITIVE_GROUP_TARGET_PLATFORMS.has(context.platform)) {
           const nativeGroupTarget = resolveGroupDeliveryTargetFromSessions({
             sessions,
@@ -797,11 +842,12 @@ async function buildAnnounceNormalizationPatch(
     ? normalizedInput.delivery.to.trim()
     : '';
   if (
-    CASE_SENSITIVE_GROUP_TARGET_PLATFORMS.has(context.platform) &&
+    (CASE_SENSITIVE_GROUP_TARGET_PLATFORMS.has(context.platform) ||
+      CASE_SENSITIVE_DIRECT_TARGET_PLATFORMS.has(context.platform)) &&
     normalizedTo &&
     normalizedTo === normalizedTo.toLowerCase()
   ) {
-    // Historical repair must only restore the case-sensitive native group id;
+    // Historical repair must only restore the case-sensitive native target id;
     // it must not infer or change account routing from gateway metadata.
     await restoreAnnounceDeliveryHintsFromGateway(normalizedInput, context, deps, {
       casingOnly: true,

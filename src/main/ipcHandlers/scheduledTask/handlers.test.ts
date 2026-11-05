@@ -805,6 +805,122 @@ describe('registerScheduledTaskHandlers', () => {
   });
 
   /**
+   * 微信投递靶标的大小写回归锁（移植自上游 690ad0f00）。
+   *
+   * 微信插件的 contextToken 是按用户**原始 id** 存键的
+   * （`<accountId>.context-tokens.json`），而 OpenClaw 的会话键会把 peerId
+   * 小写化。目标一旦被打成小写，插件就查不到 token，直接拒发：
+   * `Weixin delivery requires an active conversation context for to=…`
+   * （2026-11-05 本机现场，任务 d0eb3a45；引擎侧 gateway 日志同一条）。
+   */
+  const weixinTaskState = {
+    nextRunAtMs: null,
+    lastRunAtMs: null,
+    lastStatus: null,
+    lastError: null,
+    lastDurationMs: null,
+    runningAtMs: null,
+    consecutiveErrors: 0,
+  };
+
+  function makeWeixinTask(to: string, agentId: string | null = 'main') {
+    return {
+      id: 'weixin-job',
+      name: 'weixin report',
+      description: '',
+      enabled: true,
+      schedule: { kind: 'cron', expr: '0 9 * * *' },
+      sessionTarget: SessionTarget.Isolated,
+      wakeMode: WakeMode.Now,
+      payload: { kind: PayloadKind.AgentTurn, message: 'hi' },
+      delivery: {
+        mode: DeliveryMode.Announce,
+        channel: 'openclaw-weixin',
+        to,
+        accountId: 'weixin-bot-1',
+      },
+      agentId,
+      sessionKey: null,
+      state: weixinTaskState,
+      createdAt: '2026-09-20T00:00:00.000Z',
+      updatedAt: '2026-09-20T00:00:00.000Z',
+    };
+  }
+
+  test('keeps the restored Weixin direct target casing when migrating before a manual run', async () => {
+    const request = vi.fn(async () => ({ sessions: [] }));
+    const { cronJobService, deps } = makeDeps(OpenClawEnginePhase.Running, {
+      gatewayClient: { request },
+    });
+    cronJobService.getJob.mockResolvedValue(makeWeixinTask('WxId_ZhangSan@im.wechat'));
+    const boundDeps: ScheduledTaskHandlerDeps = {
+      ...deps,
+      getIMGatewayManager: () => ({
+        getIMStore: () => ({
+          getSessionMapping: () => undefined,
+          getIMSettings: () => ({ platformAgentBindings: {} }),
+          listSessionMappings: () => [
+            {
+              imConversationId: 'weixin-bot-1:direct:wxid_zhangsan@im.wechat',
+              platform: 'weixin',
+              coworkSessionId: 'cw-weixin-direct',
+              agentId: 'main',
+              lastActiveAt: '1',
+            },
+          ],
+        }),
+        primeConversationReplyRoute: vi.fn(async () => {}),
+      }),
+    };
+    registerScheduledTaskHandlers(boundDeps);
+
+    const handler = registeredHandlers.get(ScheduledTaskIpc.RunManually);
+    const result = await handler?.(undefined, 'weixin-job');
+
+    // 会话映射里是小写、任务里是原生大小写：映射不得把手上的原生写法覆盖掉，
+    // 于是归一化后无改动 → 不写库、也不值得为它查一次 gateway 会话。
+    expect(result).toEqual({ success: true, switchedTo: null });
+    expect(cronJobService.updateJob).not.toHaveBeenCalled();
+    expect(cronJobService.runJob).toHaveBeenCalledWith('weixin-job');
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  test('repairs only the casing of an existing Weixin direct target', async () => {
+    const request = vi.fn(async () => ({
+      sessions: [
+        {
+          updatedAt: 2_000,
+          lastChannel: 'openclaw-weixin',
+          lastTo: 'WxId_ZhangSan@im.wechat',
+          lastAccountId: 'weixin-bot-2',
+        },
+      ],
+    }));
+    const { cronJobService, deps } = makeDeps(OpenClawEnginePhase.Running, {
+      gatewayClient: { request },
+    });
+    cronJobService.listJobs.mockResolvedValue([makeWeixinTask('wxid_zhangsan@im.wechat')]);
+
+    const result = await migrateScheduledTaskAnnounceJobs(deps);
+
+    expect(result).toEqual({ checked: 1, updated: 1 });
+    expect(request).toHaveBeenCalledWith(
+      'sessions.list',
+      expect.objectContaining({ includeGlobal: true }),
+      expect.objectContaining({ timeoutMs: expect.any(Number) }),
+    );
+    // 只找回大小写：accountId 仍以任务里存的为准，不从会话里推断/改写。
+    expect(cronJobService.updateJob).toHaveBeenCalledWith('weixin-job', {
+      delivery: {
+        mode: DeliveryMode.Announce,
+        channel: 'openclaw-weixin',
+        to: 'WxId_ZhangSan@im.wechat',
+        accountId: 'weixin-bot-1',
+      },
+    });
+  });
+
+  /**
    * 任务改名要跟着走到它名下那条会话的标题上（2026-10-21 用户实证：详情页把
    * 「测试1」改成「测试2」，左侧列表还挂着「测试1」——列表渲染的是
    * `cowork_sessions.title`，而那个标题只在首跑建壳时从 job name 抄过一次）。
