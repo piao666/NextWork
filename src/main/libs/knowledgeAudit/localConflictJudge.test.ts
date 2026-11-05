@@ -1,0 +1,171 @@
+import { describe, expect, test } from 'vitest';
+
+import {
+  KnowledgeRelationType,
+  type LocalKnowledgeClaim,
+  type LocalKnowledgeEvidence,
+} from '../../../shared/knowledgeAudit/constants';
+import { judgeClaimPair, normalizeClaimValue } from './localConflictJudge';
+
+const evidence = (text: string): LocalKnowledgeEvidence[] => [
+  {
+    evidenceId: 'ev-1',
+    fileId: 'file-x',
+    text,
+    evidenceType: 'body',
+  },
+];
+
+const claim = (overrides: Partial<LocalKnowledgeClaim>): LocalKnowledgeClaim => ({
+  claimId: 'claim-x',
+  subject: '接口',
+  predicate: '超时时间',
+  value: 60,
+  unit: '秒',
+  polarity: 'positive',
+  evidence: evidence('原文证据'),
+  confidence: 0.6,
+  ...overrides,
+});
+
+const side = (c: LocalKnowledgeClaim, fileName = 'doc.md', mtimeMs = 1_000) => ({
+  claim: c,
+  fileName,
+  mtimeMs,
+});
+
+describe('normalizeClaimValue', () => {
+  test('normalizes time units to milliseconds', () => {
+    expect(normalizeClaimValue(60, '秒')).toEqual({ normalized: 60000, unit: 'ms' });
+    expect(normalizeClaimValue(60000, '毫秒')).toEqual({ normalized: 60000, unit: 'ms' });
+    expect(normalizeClaimValue(1, '分钟')).toEqual({ normalized: 60000, unit: 'ms' });
+  });
+
+  test('normalizes storage units to bytes', () => {
+    expect(normalizeClaimValue(2, 'GB')).toEqual({ normalized: 2 * 1024 ** 3, unit: 'bytes' });
+  });
+
+  test('normalizes count units', () => {
+    expect(normalizeClaimValue(3, '次')).toEqual({ normalized: 3, unit: 'count' });
+    expect(normalizeClaimValue(5, '个')).toEqual({ normalized: 5, unit: 'count' });
+  });
+
+  test('keeps unknown units as-is', () => {
+    expect(normalizeClaimValue(3, '批')).toEqual({ normalized: 3, unit: '批' });
+  });
+});
+
+describe('judgeClaimPair — 验收标准核心场景', () => {
+  test('same subject/predicate/scope with different values → contradicts with high confidence', () => {
+    const left = claim({ scope: ['生产环境'], value: 30, evidence: evidence('生产环境接口超时时间为30秒') });
+    const right = claim({ scope: ['生产环境'], value: 60, evidence: evidence('生产环境接口超时时间为60秒') });
+
+    const result = judgeClaimPair(side(left, 'a.md', 1000), side(right, 'b.md', 2000));
+
+    expect(result.relationType).toBe(KnowledgeRelationType.Contradicts);
+    expect(result.confidence).toBeGreaterThanOrEqual(0.85);
+    expect(result.scopeOverlap).toBe(true);
+    expect(result.recommendation).toBe('request_confirmation');
+  });
+
+  test('different scopes (dev vs prod) → complements, not contradicts', () => {
+    const left = claim({ scope: ['开发环境'], value: 30 });
+    const right = claim({ scope: ['生产环境'], value: 60 });
+
+    const result = judgeClaimPair(side(left), side(right));
+
+    expect(result.relationType).toBe(KnowledgeRelationType.Complements);
+    expect(result.confidence).toBeLessThan(0.85);
+  });
+
+  test('equivalent normalized values → same_fact', () => {
+    const left = claim({ value: 60, unit: '秒' });
+    const right = claim({ value: 60000, unit: '毫秒' });
+
+    const result = judgeClaimPair(side(left), side(right));
+
+    expect(result.relationType).toBe(KnowledgeRelationType.SameFact);
+  });
+
+  test('identical values → same_fact', () => {
+    const left = claim({ value: 60 });
+    const right = claim({ value: 60 });
+
+    const result = judgeClaimPair(side(left), side(right));
+
+    expect(result.relationType).toBe(KnowledgeRelationType.SameFact);
+  });
+
+  test('opposite polarity on same subject/predicate → contradicts', () => {
+    const left = claim({ predicate: '自动重试', value: '禁止', polarity: 'negative' });
+    const right = claim({ predicate: '自动重试', value: '启用', polarity: 'positive' });
+
+    const result = judgeClaimPair(side(left), side(right));
+
+    expect(result.relationType).toBe(KnowledgeRelationType.Contradicts);
+  });
+
+  test('non-overlapping effective periods → supersedes (newer wins)', () => {
+    const left = claim({
+      value: 30,
+      effectiveFrom: '2026-01-01',
+      effectiveTo: '2026-06-30',
+    });
+    const right = claim({
+      value: 60,
+      effectiveFrom: '2026-07-01',
+    });
+
+    const result = judgeClaimPair(side(left, 'old.md', 1000), side(right, 'new.md', 2000));
+
+    expect(result.relationType).toBe(KnowledgeRelationType.Supersedes);
+    expect(result.timeOverlap).toBe('no');
+  });
+
+  test('supersedes without bilateral evidence degrades to uncertain (§8.3)', () => {
+    const left = claim({ value: 30, effectiveFrom: '2026-01-01', effectiveTo: '2026-06-30', evidence: [] });
+    const right = claim({ value: 60, effectiveFrom: '2026-07-01' });
+
+    const result = judgeClaimPair(side(left, 'old.md', 1000), side(right, 'new.md', 2000));
+
+    expect(result.relationType).toBe(KnowledgeRelationType.Uncertain);
+    expect(result.recommendation).toBe('request_confirmation');
+  });
+
+  test('version signal wording prioritizes supersedes over contradicts', () => {
+    const left = claim({ value: 30, status: undefined });
+    const right = claim({ value: 60, status: 'version_signal', evidence: evidence('本版本替代旧版，超时时间调整为60秒') });
+
+    const result = judgeClaimPair(side(left, 'v1.md', 1000), side(right, 'v2.md', 2000));
+
+    expect(result.relationType).toBe(KnowledgeRelationType.Supersedes);
+  });
+
+  test('missing evidence on either side → uncertain regardless of rule confidence', () => {
+    const left = claim({ scope: ['生产环境'], value: 30, evidence: [] });
+    const right = claim({ scope: ['生产环境'], value: 60 });
+
+    const result = judgeClaimPair(side(left), side(right));
+
+    expect(result.relationType).toBe(KnowledgeRelationType.Uncertain);
+  });
+
+  test('different subjects but same predicate → related', () => {
+    const left = claim({ subject: '接口', value: 30 });
+    const right = claim({ subject: '网关', value: 60 });
+
+    const result = judgeClaimPair(side(left), side(right));
+
+    expect(result.relationType).toBe(KnowledgeRelationType.Related);
+  });
+
+  test('missing scope on both sides counts as overlapping scope', () => {
+    const left = claim({ value: 30, scope: undefined });
+    const right = claim({ value: 60, scope: undefined });
+
+    const result = judgeClaimPair(side(left), side(right));
+
+    expect(result.relationType).toBe(KnowledgeRelationType.Contradicts);
+    expect(result.scopeOverlap).toBe(true);
+  });
+});
