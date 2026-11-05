@@ -198,6 +198,9 @@ export class KnowledgeAuditCoordinator {
     const batchId = newId('batch');
     const jobIds: string[] = [];
     for (const filePath of filePaths) {
+      // 同路径旧任务失效（§11.4：文件重新提交审计 → 旧检测结果作废）：
+      // agent 修改文件后重新提交时，面板只留本条最新任务。
+      this.deps.store.supersedeJobsByPath(filePath, this.deps.getOwnerScope());
       const job = this.deps.store.createJob({
         batchId,
         ownerScope: this.deps.getOwnerScope(),
@@ -261,6 +264,14 @@ export class KnowledgeAuditCoordinator {
     }
   }
 
+  /** 运行中任务是否已被外部失效/取消（同路径重提交 supersede、用户删除）。 */
+  private isJobInvalidated(jobId: string): boolean {
+    const current = this.deps.store.getJob(jobId);
+    return current === undefined
+      || current.status === Status.Failed
+      || current.status === Status.Cancelled;
+  }
+
   private async runParsingPhases(
     job: KnowledgeAuditJobRow,
     parsed: Map<string, Awaited<ReturnType<typeof parseLocalDocument>>>,
@@ -268,6 +279,7 @@ export class KnowledgeAuditCoordinator {
   ): Promise<void> {
     const store = this.deps.store;
     try {
+      if (this.isJobInvalidated(job.jobId)) return;
       store.updateJob(job.jobId, { status: Status.Hashing });
       this.emit(job.jobId, job.batchId, Status.Hashing);
 
@@ -287,6 +299,9 @@ export class KnowledgeAuditCoordinator {
         return;
       }
 
+      // 各阶段推进前检查：运行中该路径被重新提交（supersede）则放弃，
+      // 不再用旧批次覆盖新任务的状态。
+      if (this.isJobInvalidated(job.jobId)) return;
       store.updateJob(job.jobId, { status: Status.Parsing });
       this.emit(job.jobId, job.batchId, Status.Parsing);
 
@@ -306,6 +321,7 @@ export class KnowledgeAuditCoordinator {
       }
       parsed.set(job.jobId, result);
 
+      if (this.isJobInvalidated(job.jobId)) return;
       store.updateJob(job.jobId, {
         status: Status.Extracting,
         parseCoverage: result.document.parseCoverage,
@@ -352,6 +368,7 @@ export class KnowledgeAuditCoordinator {
     for (const job of jobs) {
       const knowledge = knowledgeByJob.get(job.jobId);
       if (!knowledge) continue; // 解析失败的 job 不参与比较。
+      if (this.isJobInvalidated(job.jobId)) continue; // 已被同路径重提交失效。
 
       store.updateJob(job.jobId, { status: Status.Comparing });
       this.emit(job.jobId, batchId, Status.Comparing);
@@ -500,8 +517,10 @@ export class KnowledgeAuditCoordinator {
     // 冲突组双侧文档都被阻断（镜像关系归属一侧，双侧判断）。
     for (const job of jobs) {
       if (!knowledgeByJob.has(job.jobId)) continue;
-      // 重读 job：parseCoverage/detectionTruncated 在解析阶段已回写。
+      // 重读 job：parseCoverage/detectionTruncated 在解析阶段已回写；
+      // 已被外部失效/取消的任务不覆盖终态。
       const current = store.getJob(job.jobId) ?? job;
+      if (current.status === Status.Failed || current.status === Status.Cancelled) continue;
       const unresolved = store.listUnresolvedRelations({ ownerScope, batchId });
       const hasBlocking = unresolved.some(
         (rel) =>

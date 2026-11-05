@@ -190,6 +190,37 @@ describe('KnowledgeAuditStore', () => {
       expect(store.listHistorySummaries('user-a')).toHaveLength(0);
       expect(store.deleteHistoryDocument('f-1', 'user-a')).toBe(false);
     });
+    test('supersedeJobsByPath fails older active jobs for the same path', () => {
+      const old1 = store.createJob({
+        batchId: 'b1', ownerScope: 'user-a',
+        filePath: '/docs/spec.md', fileName: 'spec.md', fileHash: 'h1', sourceType: 'agent_generated',
+      });
+      const old2 = store.createJob({
+        batchId: 'b2', ownerScope: 'user-a',
+        filePath: '/docs/spec.md', fileName: 'spec.md', fileHash: 'h1', sourceType: 'agent_generated',
+      });
+      const other = store.createJob({
+        batchId: 'b3', ownerScope: 'user-a',
+        filePath: '/docs/other.md', fileName: 'other.md', fileHash: 'h1', sourceType: 'agent_generated',
+      });
+      store.updateJob(old1.jobId, { status: KnowledgeAuditStatus.ReadyForSelection });
+      store.updateJob(old2.jobId, { status: KnowledgeAuditStatus.AwaitingReview });
+      const uploaded = store.createJob({
+        batchId: 'b4', ownerScope: 'user-a',
+        filePath: '/docs/spec.md', fileName: 'spec.md', fileHash: 'h1', sourceType: 'manual',
+      });
+      store.markUploaded(uploaded.jobId, 'doc-1');
+
+      const superseded = store.supersedeJobsByPath('/docs/spec.md', 'user-a');
+
+      expect(superseded).toBe(2);
+      expect(store.getJob(old1.jobId)?.status).toBe(KnowledgeAuditStatus.Failed);
+      expect(store.getJob(old1.jobId)?.errorCode).toBe('hash_changed');
+      expect(store.getJob(old2.jobId)?.status).toBe(KnowledgeAuditStatus.Failed);
+      // 其他路径与已上传任务不受影响。
+      expect(store.getJob(other.jobId)?.status).toBe(KnowledgeAuditStatus.Pending);
+      expect(store.getJob(uploaded.jobId)?.uploaded).toBe(true);
+    });
   });
 
   describe('deleteJob (§11.2 从上传集合排除，保守对齐方案)', () => {

@@ -415,4 +415,59 @@ describe('knowledgeAuditCoordinator — 模型裁决与恢复集成', () => {
     expect(job?.parseCoverage).toBe(0);
     expect(job?.detectionTruncated).toBe(true);
   });
+
+  test('resubmitting a modified path supersedes the older active task (最新内容为准)', async () => {
+    const filePath = path.join(tempDir, 'rewritten.md');
+
+    // v1：审计到 ready。
+    fs.writeFileSync(filePath, '# 规范\n\n生产环境接口超时时间为30秒。\n');
+    const first = await submitAndRun(makeCoordinator(), [filePath]);
+    expect(store.getJob(first.jobIds[0])?.status).toBe(KnowledgeAuditStatus.ReadyForSelection);
+
+    // v2：agent 修改文件后再次提交 → 旧任务 failed(hash_changed)，新任务审 v2。
+    fs.writeFileSync(filePath, '# 规范\n\n生产环境接口超时时间为60秒。\n');
+    const second = await submitAndRun(makeCoordinator(), [filePath]);
+
+    const oldJob = store.getJob(first.jobIds[0]);
+    const newJob = store.getJob(second.jobIds[0]);
+    expect(oldJob?.status).toBe(KnowledgeAuditStatus.Failed);
+    expect(oldJob?.errorCode).toBe('hash_changed');
+    expect(newJob?.status).toBe(KnowledgeAuditStatus.ReadyForSelection);
+    // 新旧任务哈希不同（v1 内容 vs v2 内容）。
+    expect(newJob?.fileHash).not.toBe(oldJob?.fileHash);
+    // 同路径旧哈希缓存只留 v2。
+    const history = store.listHistoryDocuments({ ownerScope: 'user-a' });
+    const samePath = history.filter((doc) => doc.filePath === filePath);
+    expect(samePath).toHaveLength(1);
+    expect(samePath[0].fileHash).toBe(newJob?.fileHash);
+  });
+
+  test('mid-run superseded jobs are not resurrected by the running batch', async () => {
+    const filePath = path.join(tempDir, 'midrun.md');
+    fs.writeFileSync(filePath, '# 规范\n\n生产环境接口超时时间为30秒。\n');
+
+    const firstCoordinator = makeCoordinator();
+    const first = await firstCoordinator.submitBatch({
+      filePaths: [filePath],
+      sourceType: KnowledgeAuditSourceType.AgentGenerated,
+    });
+    fs.writeFileSync(filePath, '# 规范\n\n生产环境接口超时时间为90秒。\n');
+    const secondCoordinator = makeCoordinator();
+    const second = await secondCoordinator.submitBatch({
+      filePaths: [filePath],
+      sourceType: KnowledgeAuditSourceType.AgentGenerated,
+    });
+
+    // 两个批次并发跑：重提交在先，新批次应胜出，旧任务不被复活到 ready。
+    await Promise.all([
+      firstCoordinator.runBatch(first.batchId),
+      secondCoordinator.runBatch(second.batchId),
+    ]);
+
+    const oldJob = store.getJob(first.jobIds[0]);
+    const newJob = store.getJob(second.jobIds[0]);
+    expect(oldJob?.status).not.toBe(KnowledgeAuditStatus.ReadyForSelection);
+    expect(oldJob?.status).not.toBe(KnowledgeAuditStatus.AwaitingReview);
+    expect(newJob?.status).toBe(KnowledgeAuditStatus.ReadyForSelection);
+  });
 });

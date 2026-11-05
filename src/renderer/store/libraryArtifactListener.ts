@@ -13,8 +13,13 @@ import { addArtifact, setSessionArtifacts } from './slices/artifactSlice';
 export const libraryArtifactListener = createListenerMiddleware();
 
 const tianwenAutoUploadExtensions = new Set<string>(TIANWEN_AUTO_UPLOAD_EXTENSIONS);
-/** 审计提交去重：按归一化文件路径（与 artifact.id 无关）。 */
-const auditSubmittedPaths = new Set<string>();
+/**
+ * 审计提交去重：按归一化文件路径 → 内容指纹（mtime+size）。
+ * 指纹未变 = 重复发现（mid-turn/turn-end/回放的多个 artifact 身份）→ 跳过；
+ * 指纹已变 = agent 修改了文件 → 重新提交，最新内容进入审计，
+ * 主进程 supersedeJobsByPath 让旧任务失效。
+ */
+const auditSubmittedFingerprints = new Map<string, string>();
 const auditSubmitsInFlight = new Set<string>();
 
 const normalizeAuditPath = (filePath: string): string => {
@@ -38,10 +43,10 @@ export const isTianwenAutoUploadArtifact = (artifact: Artifact): boolean => {
  * 不再直接调用天问上传：先本地检测，检测完成并经用户在
  * “知识库”页面确认选择后才上传。
  *
- * 去重按归一化文件路径而非 artifact.id：同一文件会经历多个
- * artifact 身份（mid-turn MEDIA 检测、turn 结束后的消息内容检测、
- * 会话回放的 setSessionArtifacts），它们都指向同一磁盘文件，
- * 只应产生一条审计任务。
+ * 去重按「归一化路径 + 内容指纹（mtime+size）」而非 artifact.id：
+ * 同一文件会经历多个 artifact 身份（mid-turn MEDIA 检测、turn 结束
+ * 后的消息内容检测、会话回放），指纹相同只提交一次；agent 修改
+ * 文件后指纹变化 → 重新提交最新内容（旧任务由主进程按路径失效）。
  */
 const submitArtifactsToKnowledgeAudit = async (
   sessionId: string,
@@ -54,7 +59,15 @@ const submitArtifactsToKnowledgeAudit = async (
   for (const artifact of artifacts) {
     if (!isTianwenAutoUploadArtifact(artifact) || !artifact.filePath) continue;
     const normalizedPath = normalizeAuditPath(artifact.filePath);
-    if (auditSubmittedPaths.has(normalizedPath) || auditSubmitsInFlight.has(normalizedPath)) continue;
+    if (auditSubmitsInFlight.has(normalizedPath)) continue;
+
+    // 读取最新内容指纹（size+mtime）；stat 失败时用时间戳兜底（视为变化）。
+    const stat = await window.electron?.dialog?.statFile?.(artifact.filePath);
+    const fingerprint = stat?.success ? `${stat.size}:${stat.mtimeMs}` : `unknown:${Date.now()}`;
+
+    // 指纹未变 = 重复发现（多 artifact 身份 / 回放）→ 跳过；
+    // 指纹已变 = agent 修改了文件 → 放行重新提交最新内容。
+    if (auditSubmittedFingerprints.get(normalizedPath) === fingerprint) continue;
 
     auditSubmitsInFlight.add(normalizedPath);
     try {
@@ -63,7 +76,7 @@ const submitArtifactsToKnowledgeAudit = async (
         sourceType: 'agent_generated',
       });
       if (result.batchId) {
-        auditSubmittedPaths.add(normalizedPath);
+        auditSubmittedFingerprints.set(normalizedPath, fingerprint);
       } else {
         console.debug('[KnowledgeAudit] Generated document was not accepted for local audit.');
       }

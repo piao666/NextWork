@@ -579,6 +579,35 @@ export class KnowledgeAuditStore {
   }
 
   /**
+   * 同路径旧任务失效（§11.4 文件检测后被修改 → 原检测结果失效）：
+   * 重新提交该路径审计时，旧哈希的活跃任务全部标记 failed + hash_changed，
+   * 面板只留最新任务（其哈希为当前内容）。已上传/失败/取消的任务不动。
+   * 返回失效条数。
+   */
+  supersedeJobsByPath(filePath: string, ownerScope: string): number {
+    const info = this.db
+      .prepare(
+        `UPDATE knowledge_audit_jobs
+         SET status = ?, error_code = ?, error_message = ?, updated_at = ?
+         WHERE owner_scope = ? AND file_path = ?
+           AND status NOT IN (?, ?, ?, ?)`,
+      )
+      .run(
+        Status.Failed,
+        'hash_changed',
+        '文件已有更新的检测任务，请使用最新一条',
+        now(),
+        ownerScope,
+        filePath,
+        Status.Uploaded,
+        Status.PartiallyUploaded,
+        Status.Failed,
+        Status.Cancelled,
+      );
+    return info.changes;
+  }
+
+  /**
    * 删除一个本地任务（§11.2 从本次上传集合排除，保守对齐方案）：
    * 任务行 + 该任务作为左右两侧参与的关系。
    *
