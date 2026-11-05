@@ -696,6 +696,154 @@ describe('Windows installer hardening contracts', () => {
   });
 
 
+  test('probes the install directory instead of trusting a stuck retry dialog', () => {
+    // Field report (2026-11-05): an update stalled on "NextWork 无法关闭。
+    // 请手动关闭它，然后单击重试以继续。" while nothing actually held the tree.
+    // Both remaining sources of that dialog -- the legacy uninstaller budget in
+    // installUtil.nsh and the payload copy budget in extractAppPackage.nsh --
+    // now ask the directory itself before asking the user.
+    expect(installerInclude).toContain('Function lobsterProbeDirectoryLock');
+    expect(installerInclude).toContain('!macro LobsterProbeDirectoryLock DIR');
+
+    const probeStart = installerInclude.indexOf('Function lobsterProbeDirectoryLock');
+    const probeEnd = installerInclude.indexOf('FunctionEnd', probeStart);
+    const probe = installerInclude.slice(probeStart, probeEnd);
+
+    // MoveFileW is the operation the install needs, so its return value is the
+    // verdict: nonzero = success, zero = still held. ?e is only trustworthy on
+    // failure, so the status must never be derived from the error code.
+    expect(probe).toContain("kernel32::MoveFileW(w \"$R1\", w \"$lobsterProbeLockPath\") i .R4 ?e");
+    expect(probe).toContain('IntCmp $R4 0 LobsterProbeHeld LobsterProbeRestore LobsterProbeRestore');
+    expect(probe).toContain('StrCpy $lobsterProbeLockStatus "holder"');
+    expect(probe).toContain('StrCpy $lobsterProbeLockStatus "no-holder"');
+    expect(probe).toContain('StrCpy $lobsterProbeLockStatus "stranded"');
+    expect(probe).toContain('StrCpy $lobsterProbeLockStatus "absent"');
+    expect(probe).toContain('StrCpy $lobsterProbeLockStatus "not-run"');
+    // A failed restore keeps counting to a bounded budget, then names the
+    // folder it parked the tree in.
+    expect(probe).toContain(
+      'IntCmp $lobsterProbeLockRestoreAttempts 20 LobsterProbeStranded LobsterProbeRestoreSleep LobsterProbeStranded',
+    );
+    // Registry InstallLocation values can carry a trailing backslash, which
+    // GetFullPathName keeps; "$dir\\.lockprobe..." would be an invalid path and
+    // the probe would report a phantom holder. Trim it, but never a bare root.
+    expect(probe).toContain('IntCmp $R3 3 LobsterProbeTrimmed LobsterProbeTrimmed LobsterProbeTrimCut');
+    // "dir\\*.*" answers for an empty directory too, unlike a bare path.
+    expect(probe).toContain('IfFileExists "$R1\\*.*" 0 LobsterProbeAbsent');
+    // A current directory inside the tree would block the rename on our own
+    // account; park it and put it back on every exit path.
+    expect(probe).toContain('GetFullPathName $lobsterProbeLockOriginalCwd "."');
+    expect(probe).toContain('kernel32::SetCurrentDirectoryW(w "$TEMP")i');
+    expect(probe).toContain('kernel32::SetCurrentDirectoryW(w "$lobsterProbeLockOriginalCwd")i');
+
+    // The probe must not use SetOutPath: it redirects the File extractions.
+    expect(probe.match(/^[ \t]*SetOutPath\b/m)).toBeNull();
+  });
+
+  test('a free install directory lets the update continue past a dead legacy uninstaller', () => {
+    // Six automatic attempts failed, but the old tree is gone or free: the
+    // uninstaller failed on its own account. Retrying forever and telling the
+    // user to close an app that is already closed is the reported bug.
+    expect(installerInclude).toContain('!macro customOldUninstallerBlocked');
+    expect(appBuilderPatch).toContain('!ifmacrodef customOldUninstallerBlocked');
+    expect(appBuilderPatch).toContain('!insertmacro customOldUninstallerBlocked');
+
+    // The hook runs before the stock dialog, and only a positive verdict
+    // overrides the failure -- an unset verdict must fall back to stock.
+    const hook = appBuilderPatch.indexOf('!insertmacro customOldUninstallerBlocked');
+    const stockDialog = appBuilderPatch.indexOf(
+      'MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(appCannotBeClosed)" /SD IDCANCEL IDRETRY OneMoreAttempt',
+    );
+    expect(hook).toBeGreaterThan(-1);
+    expect(stockDialog).toBeGreaterThan(hook);
+    expect(appBuilderPatch).toContain('${if} $lobsterOldUninstallerBlockProbe != ""');
+    expect(appBuilderPatch).toContain('${if} $lobsterOldUninstallerBlockProbe == "proceed"');
+    // A proceed verdict is carried by $R0 alone, and the log write above must
+    // not leave NSIS' error flag looking like a failed launch.
+    expect(appBuilderPatch).toContain('StrCpy $R0 0');
+    expect(appBuilderPatch).toContain('ClearErrors');
+
+    const macroStart = installerInclude.indexOf('!macro customOldUninstallerBlocked');
+    const macroEnd = installerInclude.indexOf('!macroend', macroStart);
+    const macro = installerInclude.slice(macroStart, macroEnd);
+    expect(macro).toContain('!insertmacro LobsterProbeDirectoryLock "$installationDir"');
+    expect(macro).toContain('StrCpy $lobsterOldUninstallerBlockProbe "proceed"');
+    expect(macro).toContain('StrCpy $lobsterOldUninstallerBlockProbe "blocked"');
+    expect(macro).toContain(
+      'phase=old-uninstaller-blocked attempt_id=$lobsterInstallerAttemptId install_dir=$installationDir probe=$lobsterProbeLockStatus',
+    );
+    // Only the two "nothing holds it" verdicts let the install continue.
+    expect(macro).toContain('StrCmp $lobsterProbeLockStatus "absent" LobsterOldUninstallerBlockProceed');
+    expect(macro).toContain('StrCmp $lobsterProbeLockStatus "no-holder" LobsterOldUninstallerBlockProceed');
+    expect(macro).toContain('StrCmp $lobsterProbeLockStatus "holder" LobsterOldUninstallerBlockHolder');
+
+    const dialogs = decodeNsisUnicode(macro);
+    expect(dialogs).toContain('更新已停止：NextWork 仍在占用安装目录，旧版本未能完成卸载。');
+    expect(dialogs).toContain('恢复目录：$lobsterProbeLockPath');
+    expect(dialogs).toContain('详情日志：$nextworkAppDataDir\\install-timing.log');
+  });
+
+  test('a stuck payload copy asks before destroying the install tree', () => {
+    // Stock: after five failed CopyFiles attempts the dialog defaults to
+    // RETRY (/SD IDRETRY), and every answer -- the silent default included --
+    // falls into Nsis7z::Extract, which overwrites files non-atomically and
+    // ignores errors. A silent channel install therefore never stops; it just
+    // ruins the tree quietly.
+    expect(installerInclude).toContain('!macro customPayloadCopyBlocked');
+    expect(appBuilderPatch).toContain('!ifmacrodef customPayloadCopyBlocked');
+    expect(appBuilderPatch).toContain('!insertmacro customPayloadCopyBlocked');
+
+    const hook = appBuilderPatch.indexOf('!insertmacro customPayloadCopyBlocked');
+    const stockDialog = appBuilderPatch.indexOf(
+      'MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(appCannotBeClosed)" /SD IDRETRY IDCANCEL AbortExtract7za',
+    );
+    expect(hook).toBeGreaterThan(-1);
+    expect(stockDialog).toBeGreaterThan(hook);
+    // Retry hands the copy loop a fresh automatic budget; cancel leaves through
+    // the normal abort path, which rolls the old install back.
+    expect(appBuilderPatch).toContain('StrCmp $lobsterPayloadCopyChoice "retry" RetryExtract7za');
+    expect(appBuilderPatch).toContain('StrCmp $lobsterPayloadCopyChoice "cancel" AbortExtract7za');
+    // The stock non-atomic fallback must stay unreachable from the hook path.
+    const macroStart = installerInclude.indexOf('!macro customPayloadCopyBlocked');
+    const macroEnd = installerInclude.indexOf('!macroend', macroStart);
+    const macro = installerInclude.slice(macroStart, macroEnd);
+    expect(macro).toContain('!insertmacro LobsterProbeDirectoryLock "$OUTDIR"');
+    expect(macro).toContain('StrCpy $lobsterPayloadCopyChoice "cancel"');
+    expect(macro).toContain('StrCpy $lobsterPayloadCopyChoice "retry"');
+    expect(macro).toContain('StrCpy $R1 0');
+    expect(macro).toContain(
+      'phase=payload-copy-blocked attempt_id=$lobsterInstallerAttemptId target=$OUTDIR probe=$lobsterProbeLockStatus',
+    );
+    expect(macro).toContain('phase=payload-copy-decision attempt_id=$lobsterInstallerAttemptId choice=$lobsterPayloadCopyChoice');
+    // The silent default is CANCEL here: silence must never pick the
+    // destructive branch.
+    expect(macro).toContain('/SD IDCANCEL IDRETRY LobsterPayloadCopyRetry');
+
+    const dialogs = decodeNsisUnicode(macro);
+    expect(dialogs).toContain('更新文件写入失败：安装目录仍被其他程序占用，旧版本尚未被替换。');
+    expect(dialogs).toContain('更新文件写入失败：安装目录没有被其他程序占用，可能是磁盘空间不足或被安全软件拦截。');
+  });
+
+  test('a blocked old uninstaller reports failure without repeating itself in English', () => {
+    // handleUninstallResult returns as soon as customUnInstallCheck is defined,
+    // so the custom implementation owns the whole tail: the exit code must
+    // still be 2 or the updater believes the update succeeded.
+    expect(installerInclude).toContain('!macro customUnInstallCheck');
+    expect(installerInclude).toContain('!macro customUnInstallCheckCurrentUser');
+
+    const fnStart = installerInclude.indexOf('Function lobsterOldUninstallerFailureExit');
+    const fnEnd = installerInclude.indexOf('FunctionEnd', fnStart);
+    expect(fnStart).toBeGreaterThan(-1);
+    const fn = installerInclude.slice(fnStart, fnEnd);
+    expect(fn).toContain('StrCmp $lobsterOldUninstallerBlockProbe "blocked" LobsterUninstallFailureBlocked');
+    expect(fn).toContain('MessageBox MB_OK|MB_ICONEXCLAMATION "$(uninstallFailed): $R0" /SD IDOK');
+    expect(fn).toContain('SetErrorLevel 2');
+    expect(fn).toContain('Quit');
+    // "Could not launch the uninstaller at all" keeps the stock dialog-free path.
+    expect(fn).toContain('IfErrors 0 LobsterUninstallFailureCheck');
+  });
+
+
   test('treats only an enumerably empty target as fresh', () => {
     expect(
       classifyFreshTarget({ hasRegistrationEvidence: false, entries: [] }),
