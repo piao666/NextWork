@@ -90,8 +90,8 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
   const [deletingFileId, setDeletingFileId] = useState<string | null>(null);
   const [deletingJobId, setDeletingJobId] = useState<string | null>(null);
 
-  const refresh = useCallback(async () => {
-    if (!audit?.list) return;
+  const refresh = useCallback(async (): Promise<KnowledgeAuditJobDetail[]> => {
+    if (!audit?.list) return [];
     try {
       const list = await audit.list({});
       // 活跃任务：未上传且未取消（已上传/已取消的不再占 UI）。
@@ -99,13 +99,16 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
         (job) => !job.uploaded && job.status !== KnowledgeAuditStatus.Cancelled,
       );
       const details = await Promise.all(active.map((job) => audit.get(job.jobId)));
-      setJobs(details.filter((detail): detail is KnowledgeAuditJobDetail => detail !== null));
+      const next = details.filter((detail): detail is KnowledgeAuditJobDetail => detail !== null);
+      setJobs(next);
       if (audit.listHistory) {
         const history = await audit.listHistory();
         setHistoryDocs(history ?? []);
       }
+      return next;
     } catch {
       // 列表失败静默；onChanged 会再次触发刷新。
+      return [];
     }
   }, [audit]);
 
@@ -173,34 +176,59 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
     window.dispatchEvent(new CustomEvent('app:showToast', { detail: message }));
   };
 
-  const handleResolve = async (relationId: string, action: string) => {
+  /**
+   * 明确选择上传某侧（§11.2）：勾选目标侧、取消对侧（若对侧仍是活跃任务），
+   * resolve 让任务推进到可上传状态，然后上传该侧。历史已删侧不可选。
+   */
+  const handlePickSide = async (relation: KnowledgeRelationView, side: 'left' | 'right') => {
+    if (!audit || uploading) return;
+    const pickJobId = side === 'left' ? relation.jobId : relation.rightJobId;
+    if (!pickJobId) return;
+    const otherJobId = side === 'left' ? relation.rightJobId : relation.jobId;
+    const batchId = jobs.find((job) => job.jobId === relation.jobId)?.batchId ?? '';
+
+    setUploading(true);
+    try {
+      const selections: Array<{ jobId: string; selected: boolean }> = [{ jobId: pickJobId, selected: true }];
+      if (otherJobId && !relation.rightIsHistory) {
+        selections.push({ jobId: otherJobId, selected: false });
+      }
+      await audit.selectUploads({ batchId, selections });
+      await audit.resolve({ relationId: relation.relationId, action: KnowledgeDecisionAction.SupersedesOld });
+      // resolve 后该 job 的全部阻断关系解除才推进到 ready_for_selection；
+      // 多关系场景刷新确认状态后再上传。
+      const latestJobs = await refresh();
+      const picked = latestJobs.find((job) => job.jobId === pickJobId);
+      if (!picked || picked.status !== KnowledgeAuditStatus.ReadyForSelection) {
+        showToast(t('knowledgeAuditPickSidePending'));
+        return;
+      }
+      const result = await audit.uploadSelected({ batchId, fileIds: [pickJobId] });
+      const item = result.results[0];
+      if (item?.ok) {
+        showToast(t('knowledgeAuditUploadDone').replace('{count}', '1'));
+        onUploaded();
+      } else {
+        showToast(item?.errorMessage || t('knowledgeAuditUploadPartialFail').replace('{count}', '1'));
+      }
+    } finally {
+      setUploading(false);
+      void refresh();
+    }
+  };
+
+  /** 跳过此条冲突：按原样放行两侧（不做勾选变更）。 */
+  const handleSkipRelation = async (relation: KnowledgeRelationView) => {
     if (!audit) return;
-    await audit.resolve({ relationId, action });
+    await audit.resolve({ relationId: relation.relationId, action: KnowledgeDecisionAction.KeepBoth });
     void refresh();
   };
 
-  /**
-   * 版本演进决策（§11.2）：用户点选哪个文件作为新版。
-   * 选定新版 → 勾选新版、取消勾选对侧（旧版从上传集合排除），
-   * 再 resolve supersedes_old 完成决策记录。
-   */
-  const handleSupersedes = async (relation: KnowledgeRelationView, newJobId: string) => {
-    if (!audit) return;
-    const batchId = jobs.find((job) => job.jobId === relation.jobId)?.batchId ?? '';
-    const oldJobId = relation.jobId === newJobId
-      ? relation.rightJobId
-      : newJobId === relation.rightJobId
-        ? relation.jobId
-        : undefined;
-    const selections: Array<{ jobId: string; selected: boolean }> = [
-      { jobId: newJobId, selected: true },
-    ];
-    if (oldJobId && !relation.rightIsHistory) {
-      selections.push({ jobId: oldJobId, selected: false });
-    }
-    await audit.selectUploads({ batchId, selections });
-    await audit.resolve({ relationId: relation.relationId, action: KnowledgeDecisionAction.SupersedesOld });
-    void refresh();
+  /** 关系某侧当前是否可选上传（任务存在且未上传；状态在 pick 流程中推进）。 */
+  const sideUploadable = (jobId?: string): boolean => {
+    if (!jobId) return false;
+    const job = jobs.find((item) => item.jobId === jobId);
+    return Boolean(job && !job.uploaded);
   };
 
   const handleToggle = async (batchId: string, jobId: string, selected: boolean) => {
@@ -317,83 +345,82 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
                 </span>
                 <span className="text-[10px] text-secondary">{group.members.length}</span>
               </div>
-              {group.members.map((relation) => (
-                <div key={relation.relationId} className="mb-2 text-xs last:mb-0">
-                  <div className="mb-1 flex items-center gap-2 font-medium text-amber-700 dark:text-amber-300">
-                    <span>{t(RELATION_LABEL_KEYS[relation.relationType] ?? 'knowledgeAuditRelationUncertain')}</span>
-                    {relation.reason && (
-                      <span className="font-normal text-secondary opacity-80">{relation.reason}</span>
-                    )}
-                  </div>
-                  <div className="grid grid-cols-2 gap-2 text-secondary">
-                    <div>
-                      <div className="font-medium text-foreground">{relation.leftFileName}</div>
-                      <div>{relation.leftValue}</div>
+              {group.members.map((relation) => {
+                const leftUploadable = sideUploadable(relation.jobId);
+                const rightUploadable = !relation.rightIsHistory && sideUploadable(relation.rightJobId);
+                const rightUploaded = !relation.rightIsHistory
+                  && Boolean(jobs.find((job) => job.jobId === relation.rightJobId)?.uploaded);
+                return (
+                  <div key={relation.relationId} className="mb-2 text-xs last:mb-0">
+                    <div className="mb-1 flex items-center gap-2 font-medium text-amber-700 dark:text-amber-300">
+                      <span>{t(RELATION_LABEL_KEYS[relation.relationType] ?? 'knowledgeAuditRelationUncertain')}</span>
+                      {relation.reason && (
+                        <span className="font-normal text-secondary opacity-80">{relation.reason}</span>
+                      )}
                     </div>
-                    <div>
-                      <div className="font-medium text-foreground">
-                        {relation.rightFileName}
-                        {relation.rightIsHistory && (
-                          <span className="ml-1 text-secondary">({t('knowledgeAuditHistoryDoc')})</span>
-                        )}
+                    <div className="grid grid-cols-2 gap-2 text-secondary">
+                      <div>
+                        <div className="font-medium text-foreground">
+                          {relation.leftFileName}
+                          {leftUploadable && (
+                            <span className="ml-1 text-[10px] text-primary">{t('knowledgeAuditSideCurrent')}</span>
+                          )}
+                        </div>
+                        <div>{relation.leftValue}</div>
                       </div>
-                      <div>{relation.rightValue}</div>
+                      <div>
+                        <div className="font-medium text-foreground">
+                          {relation.rightFileName}
+                          {relation.rightIsHistory && (
+                            <span className="ml-1 text-[10px] text-secondary">
+                              ({t('knowledgeAuditHistoryDocDeleted')})
+                            </span>
+                          )}
+                          {rightUploaded && (
+                            <span className="ml-1 text-[10px] text-emerald-600 dark:text-emerald-400">
+                              {t('knowledgeAuditStatusUploaded')}
+                            </span>
+                          )}
+                        </div>
+                        <div>{relation.rightValue}</div>
+                      </div>
                     </div>
-                  </div>
+                  {/* 明确选择：上传可上传的一侧；两侧都不可传时只剩跳过 */}
                   <div className="mt-2 flex flex-wrap gap-1.5">
-                    {!relation.rightIsHistory && relation.rightJobId && (
+                    {leftUploadable && (
                       <button
                         type="button"
-                        onClick={() => void handleSupersedes(relation, relation.jobId)}
-                        className="rounded-md border border-border px-2 py-0.5 hover:bg-surface"
-                        title={t('knowledgeAuditActionSupersedesOld')}
+                        disabled={uploading}
+                        onClick={() => void handlePickSide(relation, 'left')}
+                        className="rounded-md border border-primary/40 px-2 py-0.5 text-primary hover:bg-primary/10 disabled:opacity-60"
+                        title={t('knowledgeAuditPickSideTooltip')}
                       >
-                        {t('knowledgeAuditKeepNewer').replace('{name}', relation.leftFileName)}
+                        {t('knowledgeAuditPickSideUpload').replace('{name}', relation.leftFileName)}
                       </button>
                     )}
-                    {!relation.rightIsHistory && relation.rightJobId && (
+                    {rightUploadable && relation.rightJobId && (
                       <button
                         type="button"
-                        onClick={() => void handleSupersedes(relation, relation.rightJobId!)}
-                        className="rounded-md border border-border px-2 py-0.5 hover:bg-surface"
-                        title={t('knowledgeAuditActionSupersedesOld')}
+                        disabled={uploading}
+                        onClick={() => void handlePickSide(relation, 'right')}
+                        className="rounded-md border border-primary/40 px-2 py-0.5 text-primary hover:bg-primary/10 disabled:opacity-60"
+                        title={t('knowledgeAuditPickSideTooltip')}
                       >
-                        {t('knowledgeAuditKeepNewer').replace('{name}', relation.rightFileName)}
-                      </button>
-                    )}
-                    {relation.rightIsHistory && (
-                      <button
-                        type="button"
-                        onClick={() => void handleResolve(relation.relationId, KnowledgeDecisionAction.SupersedesOld)}
-                        className="rounded-md border border-border px-2 py-0.5 hover:bg-surface"
-                      >
-                        {t('knowledgeAuditActionSupersedesOld')}
+                        {t('knowledgeAuditPickSideUpload').replace('{name}', relation.rightFileName)}
                       </button>
                     )}
                     <button
                       type="button"
-                      onClick={() => void handleResolve(relation.relationId, KnowledgeDecisionAction.KeepBoth)}
+                      onClick={() => void handleSkipRelation(relation)}
                       className="rounded-md border border-border px-2 py-0.5 hover:bg-surface"
+                      title={t('knowledgeAuditSkipRelationTooltip')}
                     >
-                      {t('knowledgeAuditActionKeepBoth')}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleResolve(relation.relationId, KnowledgeDecisionAction.DifferentScope)}
-                      className="rounded-md border border-border px-2 py-0.5 hover:bg-surface"
-                    >
-                      {t('knowledgeAuditActionDifferentScope')}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleResolve(relation.relationId, KnowledgeDecisionAction.OverrideWarning)}
-                      className="rounded-md border border-border px-2 py-0.5 text-amber-700 hover:bg-surface dark:text-amber-300"
-                    >
-                      {t('knowledgeAuditActionOverrideWarning')}
+                      {t('knowledgeAuditSkipRelation')}
                     </button>
                   </div>
-                </div>
-              ))}
+                  </div>
+                );
+              })}
             </div>
           ))}
         </div>
