@@ -879,12 +879,20 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
   const selectionRef = useRef(selection);
   selectionRef.current = selection;
 
+  // 2026-11-05：fetchModels 只需要「列表是否已有缓存」这一个即时值，改走 ref。
+  // 原来依赖 mediaModels.image.length/video.length，setMediaModels 填充（0→N）会
+  // 重建 fetchModels → [isOpen, isLoggedIn, fetchModels] effect 重跑 → 打开一次
+  // 弹层打两轮 modellist 网络（现场日志 19:01:26.8 / 19:01:27.5 两对 sent）；
+  // 第二轮 resolveStoredMediaSelection 与用户点击存在覆盖竞态窗口。
+  const mediaModelsRef = useRef(mediaModels);
+  mediaModelsRef.current = mediaModels;
+
   useEffect(() => {
     onOpenChange?.(isOpen);
   }, [isOpen, onOpenChange]);
 
   const fetchModels = useCallback(async () => {
-    const hasCachedModels = mediaModels.image.length > 0 || mediaModels.video.length > 0;
+    const hasCachedModels = mediaModelsRef.current.image.length > 0 || mediaModelsRef.current.video.length > 0;
     if (!hasCachedModels) {
       setIsLoading(true);
     }
@@ -915,7 +923,7 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
     } finally {
       setIsLoading(false);
     }
-  }, [dispatch, draftKey, mediaModels.image.length, mediaModels.video.length]);
+  }, [dispatch, draftKey]);
 
   useEffect(() => {
     if (isOpen && isLoggedIn) {
@@ -1046,15 +1054,15 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
 
   const handleSelect = async (mode: MediaGenerationMode, model?: MediaModel) => {
     const saved = normalizeSavedMediaSelection(await localStore.getItem<SavedMediaSelection>(MEDIA_SELECTION_KV_KEY));
-    const currentModelId = mode === 'image'
-      ? canonicalizeMediaModelId(selection?.imageModelId ?? (selection?.mode === 'image' ? selection?.modelId : undefined))
-      : canonicalizeMediaModelId(selection?.videoModelId ?? (selection?.mode === 'video' ? selection?.modelId : undefined));
-    const isDeselect = model && currentModelId === model.modelId;
 
-    if (isDeselect) {
-      // 默认选中项不可取消选中
-      return;
-    } else if (model) {
+    if (model) {
+      // 2026-11-05：不再对「点击已选中项」isDeselect 静默早退。原早退不写 kv、
+      // 不 dispatch、也不关弹层——用户体感「点了没反应」，且 kv 手选记忆与
+      // Redux selection 分叉后永远无法靠再点一次对齐（现场：会话 f2c404fa，
+      // kv 停在 qwen-image-2.0-pro，后续轮次继续注入 qwen，界面却显示 wan2.7）。
+      // 点击已选中项同样走写入路径（幂等写回 + 关弹层），恰好是分叉的纠偏点；
+      // 「默认选中项不可取消选中」的语义天然保留——点任何项都是选中，本就
+      // 没有取消入口（全文件唯一调用点 handleSelect(activeTab, model) 必带 model）。
       saved[mode as 'image' | 'video'] = { modelId: model.modelId, modelName: model.displayName };
     }
     localStore.setItem(MEDIA_SELECTION_KV_KEY, saved);
