@@ -30,7 +30,7 @@ import type {
 } from '../../types/cowork';
 import { getAgentDisplayName } from '../../utils/agentDisplay';
 import { revealLocalPathWithToast } from '../../utils/localFileActions';
-import { isMostlyChinese } from '../../utils/textLanguage';
+import { needsChineseTranslation } from '../../utils/textLanguage';
 import { ArtifactPreviewCard } from '../artifacts';
 import AbnormalIcon from '../icons/AbnormalIcon';
 import ExecutionIcon from '../icons/ExecutionIcon';
@@ -755,7 +755,10 @@ const AssistantTurnBlock: React.FC<{
     }),
     [consolidatedItems, mapDisplayText],
   );
-  const canTranslate = translatableMessages.some((entry) => !isMostlyChinese(entry.text));
+  // 判据用消息级 needsChineseTranslation：中英混排（整段中文为主、某行英文为主）
+  // 也要翻 —— 旧口径 isMostlyChinese 会整条跳过，混排 thinking 里的英文句点了
+  // 「译成中文」纹丝不动（2026-11-05 实证）。
+  const canTranslate = translatableMessages.some((entry) => needsChineseTranslation(entry.text));
 
   const handleTranslate = async () => {
     if (isTranslating || !canTranslate) return;
@@ -766,9 +769,10 @@ const AssistantTurnBlock: React.FC<{
     }
     setIsTranslating(true);
     try {
-      // 只送还没翻过、且不是中文的段；一次批量交给翻译服务（内部限并发，不堆积）。
+      // 只送还没翻过、且有可翻英文的段（混排消息也送，服务层按行只翻英文行）；
+      // 一次批量交给翻译服务（内部限并发，不堆积）。
       const pending = translatableMessages.filter(
-        (entry) => !isMostlyChinese(entry.text) && !translations[entry.id],
+        (entry) => needsChineseTranslation(entry.text) && !translations[entry.id],
       );
       if (pending.length === 0) {
         setShowTranslation(true);

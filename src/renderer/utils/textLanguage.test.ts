@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest';
 
-import { isMostlyChinese } from './textLanguage';
+import { isMostlyChinese, needsChineseTranslation } from './textLanguage';
 
 describe('isMostlyChinese', () => {
   test('中文夹算式的思考内容不算「需要翻译」（2026-10-19 回归）', () => {
@@ -33,5 +33,47 @@ describe('isMostlyChinese', () => {
 
   test('空文本不算中文', () => {
     expect(isMostlyChinese('')).toBe(false);
+  });
+});
+
+describe('needsChineseTranslation', () => {
+  test('中英混排的消息要翻：整段汉字过 30%，但英文行独立成立（2026-11-05 回归）', () => {
+    // 用户实证：娱乐新闻推荐轮的 thinking —— 英文思考句 + 誊抄的中文已发清单。
+    // 整段口径 isMostlyChinese 判 true（清单汉字占优），旧逻辑整条跳过，
+    // 点「译成中文」后英文句纹丝不动。
+    const thinking = `Let me search for more fresh entertainment news that hasn't been covered in the previous recommendations.
+The previous ones covered:
+1. 赵家班交响乐
+2. 黄泽林与陈康堤分手
+3. 陈柏霖与陈庭萱登记结婚
+4. 罗正自曝参加黄子韬徐艺洋婚礼随礼
+5. 易烊千玺方辟谣恋情传闻
+6. 厉娜凭综艺《后会友期》翻红
+7. 刘念被爆"涉嫌职务侵占"
+8. 周柯宇深夜与高挑美女同回酒店
+9. 黄子弘凡工作室辟谣结婚传闻`;
+
+    expect(isMostlyChinese(thinking)).toBe(true);
+    expect(needsChineseTranslation(thinking)).toBe(true);
+  });
+
+  test('纯中文（含夹算式）不需要翻', () => {
+    expect(needsChineseTranslation('这是一段中文内容，不需要翻译')).toBe(false);
+    expect(needsChineseTranslation('1. 年收入：5000万\n2. 毛利率：45%')).toBe(false);
+  });
+
+  test('纯英文与英文为主照旧要翻', () => {
+    expect(needsChineseTranslation('Hello world, this is a long English paragraph.')).toBe(true);
+    expect(needsChineseTranslation('')).toBe(false);
+  });
+
+  test('空行与纯数字行不把混排误判成要翻', () => {
+    expect(needsChineseTranslation('第一行中文\n\n123\n=== --- >>>')).toBe(false);
+  });
+
+  test('同一行内中英夹杂且中文占优：整段口径已覆盖，不另设行内拆分', () => {
+    // 行内混排（英文词零散嵌在中文行里）不算：拆行解决的是「整行英文」的形态，
+    // 行内零散英文词多半是标识符/品牌名，为它们跑一趟模型不值。
+    expect(needsChineseTranslation('用 qwen3.6-plus 模型跑了一轮，输入涨到三十八万八千')).toBe(false);
   });
 });

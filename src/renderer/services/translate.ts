@@ -20,13 +20,16 @@
  * 于是思考能切中文、正文纹丝不动（2026-10-10 实证）。原文侧仍用「是否以中文为主」
  * 判断要不要翻，两者判据不同、用途也不同，别合并。
  *
- * 原文侧那个「要不要翻」的判据（`isMostlyChinese`）住在 utils/textLanguage：
- * 它同时被 UI 侧那颗「译成中文」按钮的显隐使用，两边必须同一份口径 —— 各写一份
- * 一旦分叉，就会出现「按钮出现、服务层却直接跳过」的必败组合。
+ * 原文侧那个「要不要翻」的判据（`needsChineseTranslation`，住在 utils/textLanguage：
+ * 整段英文为主，或整段以中文为主但**某行**英文为主——后者即中英混排的消息，
+ * 2026-11-05 前用整段口径 `isMostlyChinese` 会整条跳过，混排 thinking 里的英文
+ * 句子点「译成中文」后纹丝不动）同时被 UI 侧那颗「译成中文」按钮的显隐使用，
+ * 两边必须同一份口径 —— 各写一份一旦分叉，就会出现「按钮出现、服务层却直接
+ * 跳过」的必败组合。
  */
 
 import { store } from '../store';
-import { isMostlyChinese } from '../utils/textLanguage';
+import { isMostlyChinese, needsChineseTranslation } from '../utils/textLanguage';
 import { authService } from './auth';
 import { modelCallCounter } from './modelCallCounter';
 
@@ -207,7 +210,7 @@ class TranslateService {
     if (!text || typeof text !== 'string') {
       return text;
     }
-    if (this.isBrandName(text) || isMostlyChinese(text) || this.isFileFormat(text)) {
+    if (this.isBrandName(text) || !needsChineseTranslation(text) || this.isFileFormat(text)) {
       return text;
     }
 
@@ -242,7 +245,8 @@ class TranslateService {
 
     for (let i = 0; i < texts.length; i += 1) {
       const text = texts[i];
-      if (!text || isMostlyChinese(text) || this.isBrandName(text) || this.isFileFormat(text)) {
+      // 混合消息（整段以中文为主、但含英文为主的行）也翻：按行拆开只送英文行。
+      if (!text || !needsChineseTranslation(text) || this.isBrandName(text) || this.isFileFormat(text)) {
         results[i] = text;
         continue;
       }
@@ -278,7 +282,7 @@ class TranslateService {
     if (!text || typeof text !== 'string') {
       return text;
     }
-    if (this.isBrandName(text) || isMostlyChinese(text) || this.isFileFormat(text)) {
+    if (this.isBrandName(text) || !needsChineseTranslation(text) || this.isFileFormat(text)) {
       return text;
     }
     this.cache.delete(text);
@@ -308,9 +312,37 @@ class TranslateService {
    */
   private async translatePendingTexts(texts: string[]): Promise<string[]> {
     const results = await Promise.all(
-      texts.map((text) => this.requestChatTranslation(text)),
+      texts.map((text) => (
+        // 整段以中文为主的必然是混合消息（needsChineseTranslation 已放行）：
+        // 按行拆开只送英文行，中文行不经模型、原样保留 —— 整段送过去会让模型
+        // 重排/复述中文清单，行级拆分对中文部分是零风险。
+        isMostlyChinese(text)
+          ? this.translateMixedByLine(text)
+          : this.requestChatTranslation(text)
+      )),
     );
     return texts.map((text, index) => results[index] ?? text);
+  }
+
+  /**
+   * 中英混排文本按行翻：英文为主的行送模型，其余行原样回。
+   *
+   * 到这里的文本都是「整段以中文为主、但至少有一行英文为主」（2026-11-05 实证：
+   * 娱乐新闻推荐轮的 thinking，英文思考句 + 中文已发清单混排，旧口径整条跳过，
+   * 点「译成中文」后英文句子纹丝不动）。空行/纯数字行 isMostlyChinese 判 true，
+   * 自然留在「其余行」里不动。所有英文行都翻失败时重组结果等于原文，调用方
+   * （AssistantTurnBlock）按「译文 === 原文」判成没翻出来，不会拿半截当成功。
+   */
+  private async translateMixedByLine(text: string): Promise<string> {
+    const lines = text.split('\n');
+    const lineResults = await Promise.all(
+      lines.map((line) => (
+        line.trim() !== '' && !isMostlyChinese(line)
+          ? this.requestChatTranslation(line)
+          : line
+      )),
+    );
+    return lines.map((line, index) => lineResults[index] ?? line).join('\n');
   }
 
   /**
