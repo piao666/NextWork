@@ -298,8 +298,13 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
                     2026-11-05 口径：not-requested（任务没配投递）不渲染——
                     「不投递」是这类任务的常态，挂出来用户当成报错
                     （用户原话：定时任务本来正常的，别让人以为是报错）。
-                    delivered / not-delivered / unknown 三种仍照常展示。 */}
-                {run.deliveryStatus && run.deliveryStatus !== 'not-requested' && (
+                    2026-11-05 二次口径：unknown（投递结果未知）也不渲染——
+                    它出现的场景几乎都是 run 被重启/中断打断、没跑到投递环节，
+                    错误行已有红字终态，黄标挂着只会被读成第二份报错
+                    （用户原话：不渲染这个状态）。delivered / not-delivered 照旧。 */}
+                {run.deliveryStatus &&
+                  (run.deliveryStatus === 'delivered' ||
+                    run.deliveryStatus === 'not-delivered') && (
                   <span
                     className={`shrink-0 text-xs ${
                       deliveryBadgeClass[run.deliveryStatus] ?? 'text-secondary/60'
