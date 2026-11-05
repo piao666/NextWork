@@ -306,6 +306,7 @@ import {
 } from './libs/agentEngine/directCoworkClassify';
 import {
   type ClassificationRuleHit,
+  isLightInteractionShaped,
   isLongTaskShaped,
   isShortAnaphoraShaped,
   matchClassificationRules,
@@ -13281,8 +13282,17 @@ if (sessionAgentId !== 'main') {
         // 与引擎侧同构（详见 openclawRuntimeAdapter 的 longTaskShapeHit 段：
         // 分类器正常返回 writing:draft/simple 掐死 PPT 升档的 09-26 台账实证）。
         const longTaskShapeHit = isLongTaskShaped(prompt);
+        // 2026-11-05 v3 B4-Direct 补漏（与 Engine 侧 2026-10-03 同构，见
+        // openclawRuntimeAdapter 的同位注释）：继承那一臂加轻交互否决位。
+        // 用户报障形态：「同一会话跑完复杂任务 → 顺手问『今天礼拜几』→ 分类器
+        // 超时 → nullInheritedTier='strong' → 强档模型答一句话」。Engine 侧
+        // 早就堵了「话题切换 × 分类器失败」这个交叉，Direct 一直漏着——同一份
+        // 报障在 Direct 会话上原样复现。只否决继承臂，不碰 longTaskShapeHit
+        // （两臂独立且实际互斥：重活形态命中要求 prompt 含交付物名词，而
+        // isLightInteractionShaped 的第三道判据（无交付物名词）会先返回 false）。
         const nullTierFallback = !classification && !classifyRuleHit
-          && (longTaskShapeHit || nullInheritedTier === 'strong');
+          && (longTaskShapeHit
+              || (nullInheritedTier === 'strong' && !isLightInteractionShaped(prompt)));
         const wantsStrongTierForTurn = wantsStrongTier || nullTierFallback || longTaskShapeHit;
         if (
           wantsStrongTierForTurn

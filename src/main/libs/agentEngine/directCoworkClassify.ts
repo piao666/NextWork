@@ -106,6 +106,16 @@ export type ClassifyDirectComplexityOptions = {
    * 此前完全相同。
    */
   requestBytesOut?: { value: number };
+  /**
+   * 2026-11-05 v3 F2：本腿 plugin 部分的完好性（内部通道，race 层专用）。
+   *
+   * 为什么必须由腿内回传而不能由 race 层从结论反推：toClassification 已把
+   * 「缺键 / 非数组 / 全幻觉 id」统一归一成 `[]`，归一后的 `[]` 与「模型真看过
+   * 目录明确返回 []」在对象形状上完全一样 —— 拿归一后的结论去校验永远为真。
+   * 唯一知道原始形状的是腿内（它手里有 parsed + 白名单）。
+   * 不传则不写，外部调用者行为与此前完全相同。
+   */
+  pluginValidityOut?: { valid: boolean };
   /** 2026-11-04 修复②（修复说明 §2.2）：跨腿取消信号。胜者 settle 时由 race
    * 对其余腿触发。外部调用者一般不用传 —— 传入后该腿会同时受此信号与自身
    * 窗口控制，先到者生效。 */
@@ -139,6 +149,28 @@ pluginIds 是插件直选：输入带「可用插件」时，列出**执行当�
  * 这里 —— 词表未扩，「出个周报」这类词表外的重活仍然不升档。
  * 交接文档：docs/复杂度路由/0928-意图分类器提示词问题交接.md
  */
+
+/**
+ * 2026-11-05 v3 落地（算法《意图路由修复说明_v3》B2 校验部分）：category 白名单。
+ * 十类枚举与 CLASSIFY_PROMPT 的 category 行、intentModelRouting.CATEGORY_DIMENSION
+ * 的键集是**同一套**（v3 文档说这是新枚举是半对——枚举早已在 prompt 与映射表里，
+ * 缺的只是这里的校验）。此前只查非空字符串：模型吐 "chat" / "knowledge_qa" 这类
+ * 键外值能一路带着走，落到 CATEGORY_DIMENSION 里变 'general'（不排序），台账里
+ * 看起来像合法判决。收紧后键外 category → null（走既有 null 兜底链），行为与
+ * complexity 校验对齐。
+ */
+const VALID_CATEGORIES: readonly string[] = [
+  'qa:knowledge',
+  'code:generation',
+  'code:debugging',
+  'agent:multi_step_planning',
+  'writing:draft',
+  'summary:short',
+  'translation',
+  'reasoning:math',
+  'reasoning:analysis',
+  'chitchat',
+];
 
 const VALID_COMPLEXITIES: readonly string[] = ['simple', 'medium', 'complex', 'reasoning'];
 /** Default classification window (ms) — callers re-export the resolved value
@@ -380,7 +412,9 @@ export async function classifyDirectComplexityRace(
     legCount: legs.length,
     bodyBytes: requestBytesOut.value,
   };
-  if (result.classification || !isAutoFailoverEnabled()) {
+  // 2026-11-05 v3 F3：父级信号已取消 → 禁止链补（用户停了整轮，补跑是烧钱噪声）。
+  // 全 null 的 race 在父取消下也会走「败腿各自 abort → null」路径，恰好汇到这里。
+  if (result.classification || !isAutoFailoverEnabled() || options.abortSignal?.aborted) {
     return { ...result, ...raceTelemetry };
   }
   const chainedModel = resolveNextAutoFailoverModel({
@@ -391,7 +425,14 @@ export async function classifyDirectComplexityRace(
   if (!chainedModel) {
     return { ...result, ...raceTelemetry };
   }
-  const chained = await classifyDirectComplexity({ ...options, model: chainedModel, requestBytesOut });
+  const chained = await classifyDirectComplexity({
+    ...options,
+    model: chainedModel,
+    requestBytesOut,
+    // 2026-11-05 v3 F3：链补腿受父级信号约束 —— 父级已取消时不再发无意义的补跑
+    // （父信号被 race 腿内接线转发；runRaceLegs 出口后父信号本身没被动过）。
+    ...(options.abortSignal?.aborted ? { abortSignal: options.abortSignal } : {}),
+  });
   // 补跑腿也是计费请求：legCount +1，bodyBytes 取容器现值（补跑与竞速同 body 尺寸）。
   const chainedTelemetry: Pick<ClassifyDirectRaceResult, 'legCount' | 'bodyBytes'> = {
     legCount: legs.length + 1,
@@ -442,10 +483,39 @@ async function runRaceLegs(
   options: ClassifyDirectComplexityOptions,
 ): Promise<ClassifyDirectRaceResult> {
   const controllers = models.map(() => new AbortController());
-  const legs = models.map((model, i) =>
-    classifyDirectComplexity({ ...options, model, abortSignal: controllers[i].signal })
-      .then(classification => ({ classification, model })),
-  );
+  // 2026-11-05 v3 F3 修正：此前 `{...options, abortSignal: controllers[i].signal}`
+  // 把外部传入的 abortSignal **覆盖**掉了 —— 父级取消（上层整轮被用户中止等）
+  // 无法传播到任何腿。现在把父级信号与腿内信号组合：父级 abort → 全部腿一起
+  // 取消（classifyDirectComplexity 腿内已有「外部信号联本腿 controller」的接线，
+  // 见其 options.abortSignal 注释——组合信号对它就是普通外部信号）。
+  // 胜者取消败腿的路径不变（只动 controllers[i]，父级信号不受影响）。
+  const parentSignal = options.abortSignal;
+  if (parentSignal) {
+    const relay = (): void => { controllers.forEach(c => c.abort()); };
+    if (parentSignal.aborted) relay();
+    else parentSignal.addEventListener('abort', relay, { once: true });
+  }
+  // 2026-11-05 v3 F2 的败腿档案：plugin 半坏的腿不当胜者，但也**不是失败**——
+  // 它只有等待其余腿的资格。全部腿都半坏（或全 null）时维持旧行为：第一条非
+  // null 判决胜（归一 []，消费端不下发 pluginFilter，安全方向不变）。
+  //
+  // 完好性由**腿内**经 `pluginValidityOut` 回传（见该字段的注释）：race 层拿
+  // 归一后的结论反推永远为真 —— 归一已把「半坏」抹平成合法空 `[]`。
+  // 半坏腿的下标档案。腿内回传完好性，settle 时据此决定「能不能当胜者」；
+  // 声明放在 legs 之前（此前 v3 F2 只加了使用点、漏了这行声明，编译不过）。
+  const pluginInvalidSet = new Set<number>();
+  const legs = models.map((model, i) => {
+    const pluginValidityOut = { valid: true };
+    return classifyDirectComplexity({
+      ...options,
+      model,
+      abortSignal: controllers[i].signal,
+      pluginValidityOut,
+    }).then(classification => {
+      if (classification && !pluginValidityOut.valid) pluginInvalidSet.add(i);
+      return { classification, model };
+    });
+  });
   return new Promise<ClassifyDirectRaceResult>((resolve) => {
     let pending = legs.length;
     let settled = false;
@@ -453,6 +523,17 @@ async function runRaceLegs(
       void leg.then(({ classification, model }) => {
         if (settled) return;
         if (classification) {
+          // 2026-11-05 v3 F2：plugin 部分损坏的腿不当胜者（判据见
+          // isClassificationPluginValid 的导出注释）—— 等其余腿；它也不是失败
+          // （分类结论本身可用），从 pending 里拿掉但不出结果。其余腿全 null 时
+          // 这里是最后机会：第一条半坏腿按旧行为胜（归一 []）。
+          if (pluginInvalidSet.has(i)) {
+            if (--pending === 0) {
+              settled = true;
+              resolve({ classification, model });
+            }
+            return;
+          }
           settled = true;
           // ★ 修复②：胜者 settle，其余腿立即取消（胜者自己的 controller 不需要再动）。
           controllers.forEach((c, j) => { if (j !== i) c.abort(); });
@@ -639,6 +720,22 @@ export async function classifyDirectComplexity(
     if (delta) text += delta;
     if (reasoning) text += reasoning;
   };
+  /**
+   * 2026-11-05 v3 F2：解析结果 → 结论，同时（若调用方要）回传 plugin 部分的
+   * 完好性。**必须在归一之前判**——toClassification 会把半坏 plugin 归一成
+   * `[]`，而 `[]` 本身是合法空，拿归一后的结论反推永远为真（首版实现就踩了
+   * 这个坑，测试「半坏腿先到」直接红）。
+   */
+  const finalize = (
+    parsed: { category?: unknown; complexity?: unknown; pluginIds?: unknown } | null,
+  ): DirectClassification | null => {
+    if (!parsed) return null;
+    const classification = toClassification(parsed, pluginIds);
+    if (classification && options.pluginValidityOut) {
+      options.pluginValidityOut.valid = isClassificationPluginValid(parsed, pluginIds);
+    }
+    return classification;
+  };
   try {
     const body = JSON.stringify({
       model: options.model,
@@ -662,8 +759,15 @@ export async function classifyDirectComplexity(
     });
     // 2026-11-04 费用记账：并发竞速下各腿共用容器，取 max（胜腿先到时败腿可能
     // 尚未构建完 body，覆盖写会把值写小）。腿间 body 只差 model 名，量一条即代表。
+    // 2026-11-05 v3 W0 修正：`body.length` 是 UTF-16 码元数不是网络字节数 ——
+    // 中文 prompt（CLASSIFY_PROMPT 本身就是中文）会被系统性低估近半。改用
+    // Buffer.byteLength 计真实 UTF-8 字节数。台账 raceBodyBytes 语义随改为
+    // 「单腿请求 body 的 UTF-8 字节数」（routingLedger 注释已同步）。
     if (options.requestBytesOut) {
-      options.requestBytesOut.value = Math.max(options.requestBytesOut.value, body.length);
+      options.requestBytesOut.value = Math.max(
+        options.requestBytesOut.value,
+        Buffer.byteLength(body, 'utf8'),
+      );
     }
     const response = await net.fetch(`http://127.0.0.1:${options.port}/v1/chat/completions`, {
       method: 'POST',
@@ -685,9 +789,17 @@ export async function classifyDirectComplexity(
       chunkCount++;
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
+      // 2026-11-05 v3 F4：SSE 分帧同时认 `\n\n` 与 `\r\n\r\n`。此前只 indexOf('\n\n')：
+      // CRLF 流里 `\r\n\r\n` 含 ` \n\r\n`，`\n\n` 永不出现 → 全部帧积在 buffer 里
+      // 直到流结束才一次性吐出（等同丢弃了「见 JSON 即停」的早停）。本地网关实测
+      // 发 `\n\n`（125 轮全跑通），故这是鲁棒性加固而非活故障修复。先剥已收部分的
+      // 行尾 `\r` 再找边界：\r\n\r\n 剥一次后剩 \n\n，自然命中；单独的行中 \r 也被
+      // 一并清掉（SSE data 行内容是 JSON，不含合法裸 \r）。
+      if (buffer.includes('\r')) buffer = buffer.replace(/\r/g, '');
       let boundary = buffer.indexOf('\n\n');
       while (boundary >= 0) {
-        const frame = buffer.slice(0, boundary).replace(/^\s+/, '').replace(/\r$/, '');
+        // \r 已在上面统一剥掉，这里不再需要 replace(/\r$/)。
+        const frame = buffer.slice(0, boundary).replace(/^\s+/, '');
         buffer = buffer.slice(boundary + 2);
         consumeFrame(frame);
         boundary = buffer.indexOf('\n\n');
@@ -699,13 +811,13 @@ export async function classifyDirectComplexity(
         if (parsed) {
           diagLog(`balanced JSON found chunks=${chunkCount} chars=${text.length} → abort`);
           controller.abort();
-          return toClassification(parsed, pluginIds);
+          return finalize(parsed);
         }
       }
     }
     const parsed = extractFirstJsonObject(text);
     diagLog(`stream end chunks=${chunkCount} chars=${text.length} parsed=${Boolean(parsed)}`);
-    return parsed ? toClassification(parsed, pluginIds) : null;
+    return finalize(parsed);
   } catch (err) {
     diagLog(`abort/err chunks=${chunkCount} chars=${text.length} name=${(err as { name?: string })?.name ?? 'unknown'}`);
     return null; // timeout / network / stream error → silent fallback
@@ -753,7 +865,10 @@ function toClassification(
   const complexity = parsed.complexity;
   const category = parsed.category;
   if (typeof complexity !== 'string' || !VALID_COMPLEXITIES.includes(complexity)) return null;
-  if (typeof category !== 'string' || !category.trim()) return null;
+  // 2026-11-05 v3 B2：category 从「非空字符串」收紧为十类白名单（枚举与 prompt /
+  // CATEGORY_DIMENSION 同源，见 VALID_CATEGORIES 的注释）。trim 后再对表，
+  // 键外值与 complexity 非法值同路 → null。
+  if (typeof category !== 'string' || !VALID_CATEGORIES.includes(category.trim())) return null;
   const classification: DirectClassification = {
     complexity: complexity as DirectComplexity,
     category: category.trim(),
@@ -761,6 +876,11 @@ function toClassification(
   if (pluginIds) {
     // 非数组（模型吐了 null / 字符串 / 缺键）一律当「没选到」—— 与越界
     // 同一种处理：宁可空，不给一个没校验过的值。
+    // 2026-11-05 v3 F2 补充说明：这条「宁可空」的**最终值**语义保持不变（[],
+    // 消费端不下发 pluginFilter，安全方向）；v3 批评的是**竞速胜者判定**——一条
+    // plugin 部分损坏的腿可以抢先赢过另一条完整腿。那个问题在 runRaceLegs 的
+    // 胜者判定里解决（见 isClassificationPluginValid 的导出注释），这里的归一
+    // 只是「这腿的最终建议」，不是「这腿赢了」。
     const raw = Array.isArray(parsed.pluginIds) ? parsed.pluginIds : [];
     const picked: string[] = [];
     for (const entry of raw) {
@@ -772,4 +892,37 @@ function toClassification(
     classification.pluginIds = picked;
   }
   return classification;
+}
+
+/**
+ * 2026-11-05 v3 F2：竞速胜者判定用的「plugin 部分是否完好」检查。
+ *
+ * 下发了 pluginIndex 的轮次里，一条腿的判决分两半：档位/类别（category/complexity）
+ * 与插件建议（pluginIds）。插件建议可能损坏——缺键、非数组、全幻觉 id——
+ * toClassification 会把它归一成 `[]`，但归一后的判决与「模型真看过目录后明确
+ * 返回 []」在对象形状上无法区分。若不设这道检查，一条 plugin 半坏的腿可以抢在
+ * 另一条完整腿之前 settle 赢得竞速，把 plugin 决策锁死成空。
+ *
+ * 判据（与 toClassification 的归一口径一致，见其注释）：
+ * - 没下发索引（pluginIds 白名单为 null）→ 恒 true（本轮没有 plugin 决策）；
+ * - `pluginIds` 缺键 / 非数组 / 含非法元素 → false（这腿的 plugin 部分不可信）；
+ * - 数组且全部元素合法（空数组也算——模型明确返回「一个都不选」是合法空，
+ *   v3 §5.3「合法空与异常空严格区分」）→ true。
+ *
+ * **消费**：runRaceLegs 胜者判定加此条件——plugin 部分无效的腿不当胜者（等
+ * 其余腿）；所有腿都无效时维持旧行为（第一条非 null 判决胜，归一 `[]` 落台账，
+ * 消费端不下发 pluginFilter）。不 throw、不改 DirectClassification 形状。
+ */
+export function isClassificationPluginValid(
+  parsed: { pluginIds?: unknown } | null | undefined,
+  pluginIndexIds: ReadonlySet<string> | null,
+): boolean {
+  if (!pluginIndexIds) return true;
+  const raw = parsed?.pluginIds;
+  if (!Array.isArray(raw)) return false;
+  for (const entry of raw) {
+    const id = typeof entry === 'string' ? entry.trim() : '';
+    if (!id || !pluginIndexIds.has(id)) return false;
+  }
+  return true;
 }

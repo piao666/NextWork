@@ -134,6 +134,12 @@ function extractFirstJsonObject(text: string): Record<string, unknown> | null {
  * `parsed` 非 null 就代表「这一腿给出了有效判决」——**哪怕判定是空**
  * （`{"candidateIds":[]}` / `{"skillId":null}`）。空判决必须与「这腿哑了」区分开：
  * 前者是模型看过索引后的正常回答，换腿重问只会得到同一个答案；后者才值得换腿。
+ *
+ * 2026-11-05 v3 F1：新增第三种情况——**JSON 合法但阶段 Schema 无效**（例：回复
+ * `{ "foo": 1 }`，能 parse 出对象但既不是 Stage1 的 candidateIds 形状也不是
+ * Stage2 的 skillId 形状）。旧实现把这种情况当「有效判决」（retryable:false），
+ * 直接阻断备腿且被下游解释成空候选。现在由调用方传入的 stageValidator 判定：
+ * 不合法 → retryable:true（在剩余预算内换腿）；合法（含合法空）→ retryable:false。
  */
 type RouterAttempt = {
   parsed: Record<string, unknown> | null;
@@ -144,13 +150,17 @@ type RouterAttempt = {
   failure?: string;
 };
 
-/** 单腿请求。超时预算由调用方传入（剩余预算，不是每腿都全额）。 */
+/** 单腿请求。超时预算由调用方传入（剩余预算，不是每腿都全额）。
+ * stageValidator（2026-11-05 v3 F1）：解析出 JSON 对象后、返回前的阶段形状
+ * 校验。返回 true = 这个对象符合本阶段协议（含合法空判决，如 candidateIds:[]）；
+ * false = 形状不对（缺键/类型错/未知形态），这腿应换备腿重试。 */
 async function requestRouterJsonOnce(
   options: Omit<RouteTurnSkillOptions, 'candidates'>,
   model: string,
   budgetMs: number,
   systemPrompt: string,
   input: Record<string, unknown>,
+  stageValidator: (parsed: Record<string, unknown>) => boolean,
 ): Promise<RouterAttempt> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), budgetMs);
@@ -193,14 +203,25 @@ async function requestRouterJsonOnce(
     const parsed = extractFirstJsonObject(content);
     // 200 但捞不出 JSON：模型活着，是这腿答得不成形。换腿有实际收益（另一个
     // 模型往往能吐干净 JSON），所以也标 retryable —— 仍然受剩余预算约束。
-    return parsed
-      ? { parsed, retryable: false, model }
-      : {
-          parsed: null,
-          retryable: true,
-          model,
-          failure: `no-json content=${JSON.stringify(content).slice(0, 200)}`,
-        };
+    if (parsed) {
+      // 2026-11-05 v3 F1：JSON 对象存在 ≠ 阶段协议合法。{ "foo": 1 } 这类
+      // 「能 parse 但形状不对」的回复此前直接当有效判决（阻断备腿、被下游
+      // 解释成空候选）—— 现在交 stageValidator 判形状，不合法走换腿。
+      if (!stageValidator(parsed)) {
+        console.warn(
+          '[SkillRouter] router reply parsed as JSON but failed the stage schema; trying next leg.',
+          `model=${model} keys=${Object.keys(parsed).join(',')}`,
+        );
+        return { parsed: null, retryable: true, model, failure: 'invalid-stage-schema' };
+      }
+      return { parsed, retryable: false, model };
+    }
+    return {
+      parsed: null,
+      retryable: true,
+      model,
+      failure: `no-json content=${JSON.stringify(content).slice(0, 200)}`,
+    };
   } catch (error) {
     // ⚠️ 这里必须留痕。2026-10-21 查「我是谁？我有企业管理权限吗？」答不出来时，
     // 主日志只有 `[SkillRouter] routing completed. Candidates none. Selected none.`
@@ -230,11 +251,16 @@ async function requestRouterJsonOnce(
  *    所以那边并发抢时间；技能判定的兜底只是「这轮不选技能」，让路语义，串行足够，
  *    并发反而会把三条请求同时压到网关（技能路由本来就与分类器抢上游）。
  * 3. **有效判决立即返回**（含空判决），不因「结果为空」继续换腿。
+ *
+ * 2026-11-05 v3 F1：stageValidator 由调用方按阶段传入（Stage1 = candidateIds
+ * 数组形状，Stage2 = skillId 明确 null 或单字符串），在 requestRouterJsonOnce
+ * 里对每条解析成功的腿做形状校验。
  */
 async function requestRouterJson(
   options: Omit<RouteTurnSkillOptions, 'candidates'>,
   systemPrompt: string,
   input: Record<string, unknown>,
+  stageValidator: (parsed: Record<string, unknown>) => boolean,
 ): Promise<Record<string, unknown> | null> {
   const deadline = Date.now() + (options.timeoutMs ?? DEFAULT_ROUTE_TIMEOUT_MS);
   const legs = resolveSkillRouteLegs(options);
@@ -255,6 +281,7 @@ async function requestRouterJson(
       index === 0 ? Math.max(remaining, 0) : remaining,
       systemPrompt,
       input,
+      stageValidator,
     );
     if (attempt.parsed) return attempt.parsed;
     if (!attempt.retryable) return null;
@@ -279,10 +306,17 @@ export async function shortlistTurnSkills(
     name: entry.name.replace(/\s+/g, ' ').trim(),
     description: entry.description.replace(/\s+/g, ' ').trim().slice(0, MAX_DESCRIPTION_CHARS),
   }));
+  // 2026-11-05 v3 F1（Stage1 形状）：candidateIds 必须是数组。空数组是合法
+  // 「无匹配」判决（不换腿）；缺键 / 非数组 / 元素非字符串 = 协议不合法 → 换腿。
+  // 下游对元素本身的白名单校验（未知 id 剔除）保持原位不动——这里只管「形状」，
+  // 不管「内容对不对」，两层职责分开。
+  const stage1Validator = (parsed: Record<string, unknown>): boolean =>
+    Array.isArray(parsed.candidateIds)
+    && (parsed.candidateIds as unknown[]).every(v => typeof v === 'string');
   const parsed = await requestRouterJson(options, SHORTLIST_PROMPT, {
     request: options.prompt,
     skills: index,
-  });
+  }, stage1Validator);
   // 空列表是「模型判无匹配」的唯一合法形态，必须与上面几种失败区分开：只有走到
   // 这里、且 parsed 非 null，才说明短名单真的看过索引后回了空。
   if (!Array.isArray(parsed?.candidateIds)) {
@@ -322,9 +356,14 @@ export async function routeTurnSkill(options: RouteTurnSkillOptions): Promise<st
     return null;
   }
 
+  // 2026-11-05 v3 F1（Stage2 形状）：skillId 必须是明确的 null（合法空）或单个
+  // 字符串。缺键 / 对象 / 数组 = 协议不合法 → 换腿。字符串是否真在 shortlist 里
+  // 由 validateSelection 照旧负责（两层职责分开，见 stage1Validator 注释）。
+  const stage2Validator = (parsed: Record<string, unknown>): boolean =>
+    parsed.skillId === null || typeof parsed.skillId === 'string';
   const parsed = await requestRouterJson(options, ROUTER_PROMPT, {
     request: options.prompt,
     candidates,
-  });
+  }, stage2Validator);
   return validateSelection(parsed, candidates);
 }

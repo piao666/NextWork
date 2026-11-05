@@ -107,7 +107,10 @@ export type RoutingLedgerEntry = {
    *  **可选**：读取侧无运行时校验（直接 `as RoutingLedgerEntry`），历史行不含
    *  此字段必须照常反序列化。 */
   raceLegs?: number;
-  /** 同上：单腿请求 body 的字节数（腿间只差 model 名，量一条即代表）。
+  /** 同上：单腿请求 body 的 **UTF-8** 字节数（腿间只差 model 名，量一条即代表）。
+   *  2026-11-05 v3 W0 修正口径：写入侧原来是 `body.length`（UTF-16 码元数），
+   *  中文 prompt 系统性低估近半 —— 已改为 `Buffer.byteLength(body, 'utf8')`。
+   *  历史行（11-04 至 11-05 早期）读数是旧口径，跨口径比较须换算。
    *  撤技能索引后无索引轮的典型值 ~3.6KB，带插件索引时相应增大。
    *  **可选**，语义与缺省条件同 raceLegs。 */
   raceBodyBytes?: number;
