@@ -13,8 +13,8 @@ import { addArtifact, setSessionArtifacts } from './slices/artifactSlice';
 export const libraryArtifactListener = createListenerMiddleware();
 
 const tianwenAutoUploadExtensions = new Set<string>(TIANWEN_AUTO_UPLOAD_EXTENSIONS);
-const tianwenUploadsInFlight = new Set<string>();
-const tianwenUploadsCompleted = new Set<string>();
+const auditSubmitsInFlight = new Set<string>();
+const auditSubmitsCompleted = new Set<string>();
 
 export const isTianwenAutoUploadArtifact = (artifact: Artifact): boolean => {
   if (!artifact.filePath) return false;
@@ -25,29 +25,39 @@ export const isTianwenAutoUploadArtifact = (artifact: Artifact): boolean => {
     : false;
 };
 
-const uploadArtifactsToTianwen = async (
+/**
+ * Agent 生成/修改的文档进入入云前本地审计（开发方案 §16.2）。
+ *
+ * 不再直接调用天问上传：先本地检测，检测完成并经用户在
+ * “知识库”页面确认选择后才上传。
+ */
+const submitArtifactsToKnowledgeAudit = async (
   sessionId: string,
   artifacts: Artifact[],
 ): Promise<void> => {
-  if (!window.electron?.tianwen?.uploadFile) return;
+  const audit = window.electron?.knowledgeAudit;
+  if (!audit?.submitBatch) return;
 
   for (const artifact of artifacts) {
     if (!isTianwenAutoUploadArtifact(artifact) || !artifact.filePath) continue;
-    const uploadKey = `${sessionId}:${artifact.id}:${artifact.filePath}`;
-    if (tianwenUploadsInFlight.has(uploadKey) || tianwenUploadsCompleted.has(uploadKey)) continue;
+    const submitKey = `${sessionId}:${artifact.id}:${artifact.filePath}`;
+    if (auditSubmitsInFlight.has(submitKey) || auditSubmitsCompleted.has(submitKey)) continue;
 
-    tianwenUploadsInFlight.add(uploadKey);
+    auditSubmitsInFlight.add(submitKey);
     try {
-      const result = await window.electron.tianwen.uploadFile(artifact.filePath);
-      if (result.success) {
-        tianwenUploadsCompleted.add(uploadKey);
+      const result = await audit.submitBatch({
+        filePaths: [artifact.filePath],
+        sourceType: 'agent_generated',
+      });
+      if (result.batchId) {
+        auditSubmitsCompleted.add(submitKey);
       } else {
-        console.debug('[Tianwen] Generated document was not uploaded:', result.message);
+        console.debug('[KnowledgeAudit] Generated document was not accepted for local audit.');
       }
     } catch (error) {
-      console.debug('[Tianwen] Generated document upload failed:', error);
+      console.debug('[KnowledgeAudit] Generated document audit submit failed:', error);
     } finally {
-      tianwenUploadsInFlight.delete(uploadKey);
+      auditSubmitsInFlight.delete(submitKey);
     }
   }
 };
@@ -97,7 +107,7 @@ libraryArtifactListener.startListening({
     const { sessionId, artifact } = action.payload;
     await Promise.all([
       recordCandidates([toCandidate(sessionId, artifact)]),
-      uploadArtifactsToTianwen(sessionId, [artifact]),
+      submitArtifactsToKnowledgeAudit(sessionId, [artifact]),
     ]);
   },
 });
@@ -108,7 +118,7 @@ libraryArtifactListener.startListening({
     const { sessionId, artifacts } = action.payload;
     await Promise.all([
       recordCandidates(artifacts.map(artifact => toCandidate(sessionId, artifact))),
-      uploadArtifactsToTianwen(sessionId, artifacts),
+      submitArtifactsToKnowledgeAudit(sessionId, artifacts),
     ]);
   },
 });
