@@ -939,6 +939,49 @@ test('投递失败（渠道未启用）不上升为错误条', () => {
   expect(result).toBeNull();
 });
 
+// ── 「这一轮从头到尾没回报过终态」也不再占住错误条（2026-11-05 用户报障）──────
+//
+// 现场取自钉钉私聊与 job fa5805df「每日英语学习」共用的一条会话：会话中部躺着
+// 11:01 与 11:09 两条 coworkErrorCronRunNoResult（几十小时前某一轮丢了终态，
+// 由 surfaceDroppedCronRunNotice 补判落下的），尾部是同一天 18:13 的
+// coworkErrorCronSilentCompletion「已正常完成」。用户看着同一屏上的两条判词，
+// 原话是「电脑端先报错并提前输出结束」，据此判定同一轮既完成又失败。
+//
+// 这两条讲的是**已经过去的那一轮**，不是「现在点重试」的待办；顶上的「重试」重跑
+// 的是整个任务，跟丢终态的原因（应用退出/重启）毫无关系。与 silent completion
+// 同口径：只留在对话流里。
+test('「定时任务没跑完也没结果」的历史记录不上升为错误条', () => {
+  const NO_RESULT_COPY = i18nService.t('coworkErrorCronRunNoResult');
+  const SILENT_COPY = i18nService.t('coworkErrorCronSilentCompletion');
+  const turn = () => [
+    cronTurnUser('u1', '每天发一条英语口语对话'),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: NO_RESULT_COPY,
+      metadata: {
+        error: NO_RESULT_COPY,
+        errorKey: CoworkErrorI18nKey.CronRunNoResult,
+        cronJobId: 'fa5805df-3c8b-4c7e-9a1a-000000000000',
+      },
+    }),
+    message({
+      id: 's1',
+      type: 'system',
+      content: SILENT_COPY,
+      metadata: { errorKey: CoworkErrorI18nKey.CronSilentCompletion },
+    }),
+  ];
+
+  // 尾部是 silent completion：它本来就不是错误消息，倒扫到它就收工。
+  expect(resolveActiveCoworkError(turn())).toBeNull();
+
+  // 反过来把丢终态那条放在尾部 —— 它必须自己从 CONVERSATION_ONLY 出口退回去，
+  // 而不是靠后面那条「不是错误」的消息把它挡掉。
+  const [user, noResult, silent] = turn();
+  expect(resolveActiveCoworkError([user, silent, noResult])).toBeNull();
+});
+
 test('收窄这一个 key 之后，其它 cron 失败仍照弹错误条', () => {
   // 对照：同一条会话形状换成「一个投递渠道都没配」的引擎原文（CHANNEL_REQUIRED_RAW）
   // 照样弹 —— 它说的是「这个任务没法跑」，是待办，不是告知。

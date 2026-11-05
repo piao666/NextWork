@@ -135,12 +135,41 @@ export const isCronPromptCoveredBy = (authoritativeText: string, prompt: string)
   return next === '' || next === '\n';
 };
 
+/** 本段文本是否带引擎的 cron 路由前缀（即确实是回灌条，而不是普通 user 消息）。 */
+export const hasCronPromptPrefix = (text: string): boolean => CRON_PROMPT_PREFIX_RE.test(text);
+
 /**
- * 把本地独有的「定时任务已发起」条目并回权威结果里，插在最后一条 assistant
- * 之前 —— 任务消息在时间上先于它触发的结果。
+ * 权威条目是不是「引擎回灌的**同一轮**定时任务消息」。
  *
- * 幂等：role+text 已在权威条目里的不会重复插入，调用多次结果一致。引擎包过
- * 包装的那条也算「已在」：run 跑完后必须把提前表面的合成条丢掉、只留权威条。
+ * 比 isCronPromptCoveredBy 多一条硬条件：权威条必须真的带 `[cron:…]` 前缀。
+ * 只按「文本以提示词开头」认，会把会话里任何一条同文的普通 user 消息当成回灌条
+ * —— 2026-11-05 实机就是如此：任务提示词「你好」与两小时前用户手打的「你好」
+ * 一字不差，pending 条因此被判「已在权威里」，紧随其后的 full replace 把任务
+ * 消息整条抹掉，钉钉私聊里只剩 assistant 的问候。
+ */
+export const isCronRunPromptEntryFor = (authoritativeText: string, prompt: string): boolean => {
+  return hasCronPromptPrefix(authoritativeText)
+    && isCronPromptCoveredBy(authoritativeText, prompt);
+};
+
+/**
+ * 把本地独有的「定时任务已发起」条目并回权威结果里。
+ *
+ * 两个分支，判据都只看 pending 标记自身，不拿正文去和历史消息比：
+ *
+ *   1. 权威里有**引擎回灌的同一条**（带 `[cron:…]` 前缀且覆盖这段提示词）：
+ *      原地把它换成 pending 条 —— 保留 app 提前表面的裸提示词正文，同时把权威
+ *      条目的 metadata（model/usage/entryIndex…）并过来，后续 index 匹配继续生效。
+ *   2. 权威里没有回灌条（投递到 IM 的 run，历史里本来就没有任务消息）：把 pending
+ *      条插在最后一条 assistant 之前 —— 任务消息在时间上先于它触发的结果。
+ *
+ * 幂等：同一条 pending 只会消费一条回灌条，调用多次结果一致。
+ *
+ * 2026-11-05 修正：早先的判据是「role+text 已在权威里」或「权威里有以这段文本
+ * 开头的消息」，两者都不带前缀硬条件。任务提示词「你好」与两小时前用户手打的
+ * 「你好」一字不差，pending 条因此被判「已在」，紧随其后的 `[Reconcile]
+ * full replace` 把任务消息整条抹掉，钉钉私聊里只剩 assistant 的问候。用户看到
+ * 的现象就是「定时任务投递成功，但任务指令没出现在会话里」。
  */
 export const mergePendingScheduledTaskRunEntries = (
   authoritative: ReadonlyArray<ReconciledConversationEntry>,
@@ -149,21 +178,36 @@ export const mergePendingScheduledTaskRunEntries = (
   const pending = local.filter(isPendingScheduledTaskRunEntry);
   if (pending.length === 0) return [...authoritative];
 
-  const present = new Set(authoritative.map((entry) => `${entry.role}\x1f${entry.text}`));
-  const missing = pending.filter((entry) => {
-    if (present.has(`${entry.role}\x1f${entry.text}`)) return false;
-    return !authoritative.some(
-      (auth) => auth.role === entry.role && isCronPromptCoveredBy(auth.text, entry.text),
-    );
+  const consumed = new Set<ReconciledConversationEntry>();
+  const merged = authoritative.map((auth) => {
+    const cover = pending.find((entry) => !consumed.has(entry)
+      && entry.role === auth.role
+      && (
+        isCronRunPromptEntryFor(auth.text, entry.text)
+        // 权威里这条本身就是上一趟合并留下的 pending 条（标记还在、正文已是裸提示词）：
+        // 认它，函数才幂等 —— 否则同一份输入再跑一次会把这条当成「缺的」再插一遍。
+        || (isPendingScheduledTaskRunEntry(auth) && auth.text.trim() === entry.text.trim())
+      ));
+    if (!cover) return auth;
+    consumed.add(cover);
+    const timestamp = cover.timestamp ?? auth.timestamp;
+    return {
+      ...auth,
+      text: cover.text,
+      metadata: { ...(auth.metadata ?? {}), ...(cover.metadata ?? {}) },
+      ...(timestamp != null ? { timestamp } : {}),
+    };
   });
-  if (missing.length === 0) return [...authoritative];
 
-  const lastAssistantIdx = authoritative.findLastIndex((entry) => entry.role === 'assistant');
-  if (lastAssistantIdx < 0) return [...authoritative, ...missing];
+  const missing = pending.filter((entry) => !consumed.has(entry));
+  if (missing.length === 0) return merged;
+
+  const lastAssistantIdx = merged.findLastIndex((entry) => entry.role === 'assistant');
+  if (lastAssistantIdx < 0) return [...merged, ...missing];
   return [
-    ...authoritative.slice(0, lastAssistantIdx),
+    ...merged.slice(0, lastAssistantIdx),
     ...missing,
-    ...authoritative.slice(lastAssistantIdx),
+    ...merged.slice(lastAssistantIdx),
   ];
 };
 

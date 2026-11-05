@@ -272,6 +272,25 @@ const CONVERSATION_ONLY_ERROR_KEYS: ReadonlySet<string> = new Set<string>([
    * 等多个结算出口，风险大于收益。用户能感知到的变化是「不再被红条拦在输入框上方」。
    */
   CoworkErrorI18nKey.CronDeliveryTargetUnavailable,
+  /**
+   * 「这一轮定时任务从头到尾没回报过任何终态」——客户端等满追踪窗口后补判的那条
+   * （落点见 openclawRuntimeAdapter 的 surfaceDroppedCronRunNotice）。
+   *
+   * 与上面三条同构的**告知**，也是一条已经过时的判词：它是几十小时前某一轮丢了
+   * 终态的历史记录，留在对话流里能让人翻回去看清当时发生了什么；一旦被抬到输入框
+   * 上方，就成了「现在这一轮挂了、点重试」的待办 —— 而那颗「重试」重跑的是**整个
+   * 任务**（模型再跑一遍、再花一次钱），且重跑与当初丢终态的原因（应用退出/重启）
+   * 毫无关系。
+   *
+   * 2026-11-05 实机现场（钉钉私聊，job fa5805df「每日英语学习」）：会话中部躺着
+   * 11:01 与 11:09 两条这条错误（`coworkErrorCronRunNoResult`），尾部是同一天
+   * 18:13 的 `coworkErrorCronSilentCompletion`「已正常完成」—— 历史卡片被读成
+   * 「电脑端先报错并提前输出结束」，与手机端收到的那条正文对不上，用户据此判定
+   * 「同一轮既完成又失败」。silent completion 那条本来就只带 errorKey、不进错误条
+   * （见 coworkErrorClassify 里 CronSilentCompletion 的注释），这条也照同一口径，
+   * 两条判词才不会在同一屏上互相打架。
+   */
+  CoworkErrorI18nKey.CronRunNoResult,
 ]);
 
 /**
