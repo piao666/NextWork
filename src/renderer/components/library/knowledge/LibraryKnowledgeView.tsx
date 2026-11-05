@@ -47,6 +47,7 @@ import {
 } from '../../../../shared/tianwen/constants';
 import { i18nService } from '../../../services/i18n';
 import MarkdownContent from '../../MarkdownContent';
+import { KnowledgeAuditPanel } from './KnowledgeAuditPanel';
 
 // ---------------------------------------------------------------------------
 // 常量与小工具
@@ -435,9 +436,11 @@ const DocumentsPanel: React.FC<{
   // 新增文档（上传文件/文件夹，对齐天问 upload 菜单）
   const [uploadMenuOpen, setUploadMenuOpen] = useState(false);
   const [uploading, setUploading] = useState(false);
-  const [uploadProgress, setUploadProgress] = useState({ done: 0, total: 0 });
+  // 入云前本地审计：当前批次（开发方案 §16.3）
+  const [auditBatchId, setAuditBatchId] = useState<string | undefined>(undefined);
 
   const tw = window.electron?.tianwen;
+  const ka = window.electron?.knowledgeAudit;
   const hasMore = docs.length < total;
 
   // 关键词 debounce
@@ -483,7 +486,7 @@ const DocumentsPanel: React.FC<{
     window.dispatchEvent(new CustomEvent('app:showToast', { detail: message }));
   };
 
-  // 逐个上传（复用单文件 IPC），完成后刷新列表
+  // 入云前本地审计：提交批次后展示检测进度/冲突组，用户选择后才上传（开发方案 §16.3）
   const handleUpload = useCallback(async (filePaths: string[]) => {
     setUploadMenuOpen(false);
     if (!filePaths.length) {
@@ -491,23 +494,20 @@ const DocumentsPanel: React.FC<{
       return;
     }
     setUploading(true);
-    setUploadProgress({ done: 0, total: filePaths.length });
-    let okCount = 0;
-    let failCount = 0;
-    for (const filePath of filePaths) {
-      try {
-        const result = await tw?.uploadFile?.(filePath);
-        if (result?.success) okCount += 1; else failCount += 1;
-      } catch {
-        failCount += 1;
+    try {
+      const result = await ka?.submitBatch?.({ filePaths, sourceType: 'manual' });
+      if (result?.batchId) {
+        setAuditBatchId(result.batchId);
+        showUploadToast(t('knowledgeAuditSubmitted').replace('{count}', String(filePaths.length)));
+      } else {
+        showUploadToast(t('knowledgeAuditSubmitFailed'));
       }
-      setUploadProgress(prev => ({ ...prev, done: prev.done + 1 }));
+    } catch {
+      showUploadToast(t('knowledgeAuditSubmitFailed'));
+    } finally {
+      setUploading(false);
     }
-    setUploading(false);
-    if (okCount > 0) showUploadToast(t('tianwenKbUploadDone').replace('{count}', String(okCount)));
-    if (failCount > 0) showUploadToast(t('tianwenKbUploadPartialFail').replace('{count}', String(failCount)));
-    void fetchPage(1, false);
-  }, [fetchPage, tw]);
+  }, [ka]);
 
   const handlePickFiles = async () => {
     const files = await tw?.selectKbUploadFiles?.();
@@ -582,9 +582,7 @@ const DocumentsPanel: React.FC<{
           >
             <PlusIcon className="h-4 w-4" aria-hidden="true" />
             {uploading
-              ? t('tianwenKbUploadingProgress')
-                  .replace('{done}', String(uploadProgress.done))
-                  .replace('{total}', String(uploadProgress.total))
+              ? t('knowledgeAuditSubmitting')
               : t('tianwenKbAddDocument')}
           </button>
           {uploadMenuOpen && (
@@ -634,6 +632,12 @@ const DocumentsPanel: React.FC<{
           </button>
         </div>
       )}
+
+      {/* 入云前本地审计区：待检测 → 需要确认 → 待上传（开发方案 §17.1） */}
+      <KnowledgeAuditPanel
+        batchId={auditBatchId}
+        onUploaded={() => void fetchPage(1, false)}
+      />
 
       {/* 文档内容区：卡片网格 / 列表表格 */}
       <div className="min-h-0 flex-1 overflow-y-auto pb-4">
