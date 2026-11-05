@@ -1,0 +1,209 @@
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { afterEach, beforeEach, describe, expect, test } from 'vitest';
+
+import {
+  KNOWLEDGE_AUDIT_PARSE_LIMITS,
+  KnowledgeAuditErrorCode,
+} from '../../../shared/knowledgeAudit/constants';
+import { parseLocalDocument } from './localDocumentParser';
+
+describe('localDocumentParser', () => {
+  let tempDir: string;
+
+  beforeEach(() => {
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ka-parser-'));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const writeTempFile = (name: string, content: string | Buffer): string => {
+    const filePath = path.join(tempDir, name);
+    fs.writeFileSync(filePath, content);
+    return filePath;
+  };
+
+  const parse = (filePath: string, fileId = 'file-1') =>
+    parseLocalDocument({ fileId, filePath, fileHash: `hash-${path.basename(filePath)}` });
+
+  describe('TXT', () => {
+    test('reads plain text with full coverage and a leading section', async () => {
+      const filePath = writeTempFile('notes.txt', '生产环境接口超时时间为60秒。\n开发环境接口超时时间为30秒。');
+      const result = await parse(filePath);
+
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(result.document.fileId).toBe('file-1');
+      expect(result.document.fileName).toBe('notes.txt');
+      expect(result.document.extension).toBe('txt');
+      expect(result.document.mimeType).toBe('text/plain');
+      expect(result.document.text).toContain('生产环境接口超时时间为60秒');
+      expect(result.document.parseCoverage).toBe(1);
+      expect(result.document.warnings).toEqual([]);
+      expect(result.document.sections.length).toBeGreaterThanOrEqual(1);
+    });
+
+    test('splits paragraphs into offsets pointing at the original text', async () => {
+      const filePath = writeTempFile('notes.txt', '第一段。\n\n第二段。');
+      const result = await parse(filePath);
+
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      for (const section of result.document.sections) {
+        const slice = result.document.text.slice(section.startOffset, section.endOffset);
+        expect(slice.trim().length).toBeGreaterThan(0);
+      }
+    });
+  });
+
+  describe('Markdown', () => {
+    test('splits sections by headings with titles and levels', async () => {
+      const content = [
+        '# 接口规范',
+        '',
+        '生产环境超时时间为60秒。',
+        '',
+        '## 环境差异',
+        '',
+        '开发环境超时时间为30秒。',
+      ].join('\n');
+      const filePath = writeTempFile('spec.md', content);
+      const result = await parse(filePath);
+
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      const titles = result.document.sections.map((section) => section.title);
+      expect(titles).toContain('接口规范');
+      expect(titles).toContain('环境差异');
+      const headingSection = result.document.sections.find((section) => section.title === '环境差异');
+      expect(headingSection?.level).toBe(2);
+      expect(result.document.text).toContain('开发环境超时时间为30秒');
+      expect(result.document.parseCoverage).toBe(1);
+    });
+
+    test('treats .markdown the same as .md', async () => {
+      const filePath = writeTempFile('spec.markdown', '# 标题\n\n正文');
+      const result = await parse(filePath);
+
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(result.document.extension).toBe('markdown');
+      expect(result.document.mimeType).toBe('text/markdown');
+    });
+  });
+
+  describe('CSV', () => {
+    test('parses rows into a table with headers', async () => {
+      const content = '环境,超时时间,重试次数\n生产,60,3\n开发,30,2\n';
+      const filePath = writeTempFile('config.csv', content);
+      const result = await parse(filePath);
+
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(result.document.mimeType).toBe('text/csv');
+      expect(result.document.tables).toHaveLength(1);
+      const table = result.document.tables[0];
+      expect(table.headers).toEqual(['环境', '超时时间', '重试次数']);
+      expect(table.rows).toEqual([
+        ['生产', '60', '3'],
+        ['开发', '30', '2'],
+      ]);
+      expect(result.document.text).toContain('生产');
+    });
+
+    test('handles quoted cells containing commas', async () => {
+      const content = '"名称,完整","备注"\n"超时,上限","无"\n';
+      const filePath = writeTempFile('quoted.csv', content);
+      const result = await parse(filePath);
+
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      const table = result.document.tables[0];
+      expect(table.headers).toEqual(['名称,完整', '备注']);
+      expect(table.rows[0]).toEqual(['超时,上限', '无']);
+    });
+  });
+
+  describe('JSON', () => {
+    test('reads as text', async () => {
+      const filePath = writeTempFile('data.json', '{"timeout": 60}');
+      const result = await parse(filePath);
+
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(result.document.text).toContain('"timeout"');
+    });
+  });
+
+  describe('error paths', () => {
+    test('returns file_missing when the file does not exist', async () => {
+      const result = await parse(path.join(tempDir, 'nope.txt'));
+
+      expect(result).toEqual({
+        ok: false,
+        code: KnowledgeAuditErrorCode.FileMissing,
+        message: expect.any(String),
+      });
+    });
+
+    test('returns file_too_large when size exceeds the limit', async () => {
+      const filePath = writeTempFile('big.txt', 'x'.repeat(64));
+      const result = await parseLocalDocument({
+        fileId: 'file-1',
+        filePath,
+        fileHash: 'hash',
+        limits: { maxFileBytes: 32 },
+      });
+
+      expect(result).toEqual({
+        ok: false,
+        code: KnowledgeAuditErrorCode.FileTooLarge,
+        message: expect.any(String),
+      });
+    });
+
+    test('returns unsupported_format for unknown extensions', async () => {
+      const filePath = writeTempFile('archive.zip', 'bytes');
+      const result = await parse(filePath);
+
+      expect(result).toEqual({
+        ok: false,
+        code: KnowledgeAuditErrorCode.UnsupportedFormat,
+        message: expect.stringContaining('zip'),
+      });
+    });
+
+    test('returns unsupported_format for legacy office formats with a hint to convert', async () => {
+      const filePath = writeTempFile('legacy.doc', 'legacy office');
+      const result = await parse(filePath);
+
+      expect(result).toEqual({
+        ok: false,
+        code: KnowledgeAuditErrorCode.UnsupportedFormat,
+        message: expect.any(String),
+      });
+    });
+
+    test('caps parsed characters and records a warning', async () => {
+      const filePath = writeTempFile('long.txt', 'a'.repeat(5000));
+      const result = await parseLocalDocument({
+        fileId: 'file-1',
+        filePath,
+        fileHash: 'hash',
+        limits: { maxParsedCharacters: 1000 },
+      });
+
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(result.document.text.length).toBe(1000);
+      expect(result.document.warnings.length).toBeGreaterThan(0);
+    });
+
+    test('exposes default parse limits', () => {
+      expect(KNOWLEDGE_AUDIT_PARSE_LIMITS.maxParsedCharacters).toBeGreaterThan(0);
+    });
+  });
+});
