@@ -1627,6 +1627,15 @@ body.employee-search-expanded .draggable {
   app-region: no-drag;
 }
 
+/* 全屏浮层（图片预览等）打开期间同样禁掉底层拖拽带：浮层右上角的关闭按钮
+   落在标题栏 drag 带（h-12）内，Electron 的 app-region 会把它吞成拖窗口。
+   浮层自己是 fixed inset-0，但只靠它的 no-drag 在部分 Electron/macOS 组合下
+   扣不干净底层 header，所以把底层 .draggable 一并置为 no-drag。 */
+body:has(.image-preview-backdrop) .draggable {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+
 body:has(.employee-create-backdrop, .employee-distill-backdrop) .draggable,
 .employee-create-backdrop,
 .employee-create-backdrop *,
