@@ -294,9 +294,12 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
                   </span>
                 )}
                 {/* [P-48] 投递结果徽标：引擎 run 行已交付 deliveryStatus，此前被
-                    mapGatewayRun 丢弃——「显示成功但群里没收到」无法区分。四种取值
-                    都渲染；not-requested（任务没配投递）用最弱样式，避免每行噪音。 */}
-                {run.deliveryStatus && (
+                    mapGatewayRun 丢弃——「显示成功但群里没收到」无法区分。
+                    2026-11-05 口径：not-requested（任务没配投递）不渲染——
+                    「不投递」是这类任务的常态，挂出来用户当成报错
+                    （用户原话：定时任务本来正常的，别让人以为是报错）。
+                    delivered / not-delivered / unknown 三种仍照常展示。 */}
+                {run.deliveryStatus && run.deliveryStatus !== 'not-requested' && (
                   <span
                     className={`shrink-0 text-xs ${
                       deliveryBadgeClass[run.deliveryStatus] ?? 'text-secondary/60'
