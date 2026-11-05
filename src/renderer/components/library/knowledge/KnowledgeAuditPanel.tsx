@@ -179,6 +179,30 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
     void refresh();
   };
 
+  /**
+   * 版本演进决策（§11.2）：用户点选哪个文件作为新版。
+   * 选定新版 → 勾选新版、取消勾选对侧（旧版从上传集合排除），
+   * 再 resolve supersedes_old 完成决策记录。
+   */
+  const handleSupersedes = async (relation: KnowledgeRelationView, newJobId: string) => {
+    if (!audit) return;
+    const batchId = jobs.find((job) => job.jobId === relation.jobId)?.batchId ?? '';
+    const oldJobId = relation.jobId === newJobId
+      ? relation.rightJobId
+      : newJobId === relation.rightJobId
+        ? relation.jobId
+        : undefined;
+    const selections: Array<{ jobId: string; selected: boolean }> = [
+      { jobId: newJobId, selected: true },
+    ];
+    if (oldJobId && !relation.rightIsHistory) {
+      selections.push({ jobId: oldJobId, selected: false });
+    }
+    await audit.selectUploads({ batchId, selections });
+    await audit.resolve({ relationId: relation.relationId, action: KnowledgeDecisionAction.SupersedesOld });
+    void refresh();
+  };
+
   const handleToggle = async (batchId: string, jobId: string, selected: boolean) => {
     if (!audit) return;
     await audit.selectUploads({ batchId, selections: [{ jobId, selected }] });
@@ -237,12 +261,20 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
   };
 
   /** 删除任务（含本地事实缓存与关系）—— 本地入库列表的“删除”。 */
-  const handleDeleteJob = async (jobId: string) => {
-    if (!audit?.deleteJob || deletingJobId) return;
-    setDeletingJobId(jobId);
+  const handleDeleteJob = async (...jobIds: string[]) => {
+    if (!audit?.deleteJob || jobIds.length === 0) return;
+    setDeletingJobId(jobIds[0]);
     try {
-      const result = await audit.deleteJob(jobId);
-      showToast(result?.success ? t('knowledgeAuditJobDeleted') : t('knowledgeAuditHistoryDeleteFailed'));
+      let okCount = 0;
+      for (const jobId of jobIds) {
+        const result = await audit.deleteJob(jobId);
+        if (result?.success) okCount += 1;
+      }
+      showToast(
+        okCount > 0
+          ? t('knowledgeAuditJobDeletedCount').replace('{count}', String(okCount))
+          : t('knowledgeAuditHistoryDeleteFailed'),
+      );
       void refresh();
     } finally {
       setDeletingJobId(null);
@@ -266,7 +298,7 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
         </button>
       </div>
 
-      {/* 冲突确认卡片（§17.2，按主题分组 §11.1） */}
+      {/* 冲突确认卡片（§17.2 简化版：两侧 + 值 + 一句话证据 + 操作） */}
       {conflictGroups.length > 0 && (
         <div className="mb-2 space-y-2">
           {conflictGroups.length >= 2 && (
@@ -289,19 +321,14 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
                 <div key={relation.relationId} className="mb-2 text-xs last:mb-0">
                   <div className="mb-1 flex items-center gap-2 font-medium text-amber-700 dark:text-amber-300">
                     <span>{t(RELATION_LABEL_KEYS[relation.relationType] ?? 'knowledgeAuditRelationUncertain')}</span>
-                    <span className="text-secondary">
-                      {t('knowledgeAuditConfidence').replace('{value}', relation.confidence.toFixed(2))}
-                    </span>
+                    {relation.reason && (
+                      <span className="font-normal text-secondary opacity-80">{relation.reason}</span>
+                    )}
                   </div>
                   <div className="grid grid-cols-2 gap-2 text-secondary">
                     <div>
                       <div className="font-medium text-foreground">{relation.leftFileName}</div>
                       <div>{relation.leftValue}</div>
-                      {relation.leftEvidence.slice(0, 1).map((evidence) => (
-                        <div key={evidence.text} className="mt-0.5 line-clamp-2 opacity-80">
-                          {t('knowledgeAuditEvidence')}{evidence.text}
-                        </div>
-                      ))}
                     </div>
                     <div>
                       <div className="font-medium text-foreground">
@@ -311,39 +338,38 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
                         )}
                       </div>
                       <div>{relation.rightValue}</div>
-                      {relation.rightEvidence.slice(0, 1).map((evidence) => (
-                        <div key={evidence.text} className="mt-0.5 line-clamp-2 opacity-80">
-                          {t('knowledgeAuditEvidence')}{evidence.text}
-                        </div>
-                      ))}
                     </div>
                   </div>
-                  {(relation.timeOverlap || relation.reason) && (
-                    <div className="mt-1 text-secondary opacity-80">
-                      {relation.timeOverlap && (
-                        <span className="mr-2">{t(`knowledgeAuditTimeOverlap${relation.timeOverlap === 'yes' ? 'Yes' : relation.timeOverlap === 'no' ? 'No' : 'Uncertain'}`)}</span>
-                      )}
-                      {relation.reason}
-                    </div>
-                  )}
-                  {relation.recommendation === 'request_confirmation' && (
-                    <div className="mt-1 text-amber-700 dark:text-amber-300">
-                      {t('knowledgeAuditRecommendReview')}
-                    </div>
-                  )}
-                  {relation.recommendation === 'suggest_supersedes' && (
-                    <div className="mt-1 text-amber-700 dark:text-amber-300">
-                      {t('knowledgeAuditRecommendSupersedes')}
-                    </div>
-                  )}
                   <div className="mt-2 flex flex-wrap gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => void handleResolve(relation.relationId, KnowledgeDecisionAction.SupersedesOld)}
-                      className="rounded-md border border-border px-2 py-0.5 hover:bg-surface"
-                    >
-                      {t('knowledgeAuditActionSupersedesOld')}
-                    </button>
+                    {!relation.rightIsHistory && relation.rightJobId && (
+                      <button
+                        type="button"
+                        onClick={() => void handleSupersedes(relation, relation.jobId)}
+                        className="rounded-md border border-border px-2 py-0.5 hover:bg-surface"
+                        title={t('knowledgeAuditActionSupersedesOld')}
+                      >
+                        {t('knowledgeAuditKeepNewer').replace('{name}', relation.leftFileName)}
+                      </button>
+                    )}
+                    {!relation.rightIsHistory && relation.rightJobId && (
+                      <button
+                        type="button"
+                        onClick={() => void handleSupersedes(relation, relation.rightJobId!)}
+                        className="rounded-md border border-border px-2 py-0.5 hover:bg-surface"
+                        title={t('knowledgeAuditActionSupersedesOld')}
+                      >
+                        {t('knowledgeAuditKeepNewer').replace('{name}', relation.rightFileName)}
+                      </button>
+                    )}
+                    {relation.rightIsHistory && (
+                      <button
+                        type="button"
+                        onClick={() => void handleResolve(relation.relationId, KnowledgeDecisionAction.SupersedesOld)}
+                        className="rounded-md border border-border px-2 py-0.5 hover:bg-surface"
+                      >
+                        {t('knowledgeAuditActionSupersedesOld')}
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => void handleResolve(relation.relationId, KnowledgeDecisionAction.KeepBoth)}
@@ -375,9 +401,7 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
 
       {/* 上传清单：按批次分组（§17.3），当前批次置顶 */}
       {batches.map(({ batchId, batchJobs }) => {
-        const selectableJobs = batchJobs.filter(
-          (job) => job.status === KnowledgeAuditStatus.ReadyForSelection,
-        );
+        const hasCheckableJobs = batchJobs.some((job) => !job.uploaded);
         const isCurrent = batchId === currentBatchId;
         return (
           <div key={batchId} className="mb-2 last:mb-0">
@@ -390,17 +414,31 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
                       new Date(batchJobs[0]?.createdAt ?? Date.now()).toLocaleString(),
                     )}
               </span>
-              {selectableJobs.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => void handleUploadSelected(batchId)}
-                  disabled={uploading || hasBusy || unresolvedRelations.length > 0}
-                  className="inline-flex h-7 items-center rounded-lg bg-primary px-2.5 text-xs text-white transition-colors hover:bg-primary-hover disabled:opacity-60"
-                >
-                  {uploading
-                    ? t('knowledgeAuditUploading')
-                    : t('knowledgeAuditUploadSelected')}
-                </button>
+              {hasCheckableJobs && (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleUploadSelected(batchId)}
+                    disabled={uploading || hasBusy || unresolvedRelations.length > 0}
+                    className="inline-flex h-7 items-center rounded-lg bg-primary px-2.5 text-xs text-white transition-colors hover:bg-primary-hover disabled:opacity-60"
+                  >
+                    {uploading
+                      ? t('knowledgeAuditUploading')
+                      : t('knowledgeAuditUploadSelected')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteJob(
+                      ...batchJobs
+                        .filter((job) => job.selected && !job.uploaded)
+                        .map((job) => job.jobId),
+                    )}
+                    disabled={deletingJobId !== null || batchJobs.every((job) => !job.selected || job.uploaded)}
+                    className="inline-flex h-7 items-center rounded-lg border border-border px-2.5 text-xs text-secondary transition-colors hover:bg-surface hover:text-foreground disabled:opacity-60"
+                  >
+                    {t('knowledgeAuditDeleteSelected')}
+                  </button>
+                </div>
               )}
             </div>
             <div className="space-y-1">
