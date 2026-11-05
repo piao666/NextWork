@@ -1125,6 +1125,33 @@ function planTypeImpliedIntervalMs(planType: PlanType, cronExpr: string): number
   }
 }
 
+// ── Cron 时区名校验 ────────────────────────────────────────────────────────────
+
+/**
+ * 2026-11-05 现场：用户在「Cron 时区」填了 `bejing`（既拼错、也不是 IANA 名），
+ * 表单原样透传给引擎，`cron.add` 才在第三方 cron 库（croner 的 CronDate/toTZ）
+ * 里炸掉，一整段英文原文糊到「保存失败：」后面。
+ *
+ * 判据与引擎**同源**：引擎那条链最终就是 `new Intl.DateTimeFormat(..., {
+ * timeZone: tz })`（croner dist 的 toTZ），所以这里用同一个 API 试一遍即可 ——
+ * 既不会误拦引擎认得的别名（US/Eastern、PRC、Japan 之类），也不会放过引擎认
+ * 不出的写法（Asia/Beijing、GMT+8、bejing）。空串合法（留空 = 用系统时区）。
+ *
+ * 注意 IANA 名录里**没有**裸城市名/中文拼音（beijing、shanghai 都非法），这是
+ * 用户最容易踩的一脚 —— 校验文案因此要给出正确写法的例子。
+ */
+export function isValidCronTimeZone(tz: string): boolean {
+  const value = tz.trim();
+  if (!value) return true;
+  try {
+    // 只要构造成功就说明这个 zone id 认得；结果本身不用。
+    const probe = new Intl.DateTimeFormat('en-US', { timeZone: value });
+    return probe.resolvedOptions().timeZone.length > 0;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * 任务正文里的频率词与当前调度是否错配。非阻断提示用——不要接进 validate() 的
  * errors（那会挡住保存：有意高频运行的任务是合法形态）。

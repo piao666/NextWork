@@ -17,6 +17,7 @@ import {
   isPromptScheduleFrequencyMismatch,
   isSavedTaskModelRefTrusted,
   isScheduledTaskModelUnavailable,
+  isValidCronTimeZone,
   localizeScheduledTaskDeliveryError,
   resolveScheduledTaskErrorDetail,
   stripCronMetadataPrefix,
@@ -765,5 +766,41 @@ describe('isPromptScheduleFrequencyMismatch', () => {
   test('无频率词的正文一律不报', () => {
     expect(isPromptScheduleFrequencyMismatch('推荐2个娱乐新闻', 'cron', '*/10 * * * *')).toBe(false);
     expect(isPromptScheduleFrequencyMismatch('', 'daily', '')).toBe(false);
+  });
+});
+
+// 2026-11-05 现场：时区填成 `bejing`（既拼错又非 IANA 名），表单原样透传给引擎，
+// cron.add 在 croner 的 CronDate/toTZ 里炸出一大段英文原文。判据必须与引擎同源
+// （都是 Intl.DateTimeFormat 试一遍），既不误拦引擎认得的别名，也不放过漏网的写法。
+describe('isValidCronTimeZone', () => {
+  test('现场形态：bejing / beijing / Asia/Beijing 一律判非法', () => {
+    expect(isValidCronTimeZone('bejing')).toBe(false);
+    expect(isValidCronTimeZone('beijing')).toBe(false);
+    expect(isValidCronTimeZone('Asia/Beijing')).toBe(false);
+    expect(isValidCronTimeZone('Shanghai')).toBe(false);
+  });
+
+  test('标准 IANA 名合法，大小写不敏感', () => {
+    expect(isValidCronTimeZone('Asia/Shanghai')).toBe(true);
+    expect(isValidCronTimeZone('asia/shanghai')).toBe(true);
+    expect(isValidCronTimeZone('  Asia/Shanghai  ')).toBe(true);
+    expect(isValidCronTimeZone('UTC')).toBe(true);
+  });
+
+  test('引擎认得的别名不误拦（US/Eastern、PRC、Japan、Etc/GMT-8）', () => {
+    expect(isValidCronTimeZone('US/Eastern')).toBe(true);
+    expect(isValidCronTimeZone('PRC')).toBe(true);
+    expect(isValidCronTimeZone('Japan')).toBe(true);
+    expect(isValidCronTimeZone('Etc/GMT-8')).toBe(true);
+  });
+
+  test('GMT+8 / UTC+8 这类偏移写法引擎不认，判非法', () => {
+    expect(isValidCronTimeZone('GMT+8')).toBe(false);
+    expect(isValidCronTimeZone('UTC+8')).toBe(false);
+  });
+
+  test('留空合法（表示用系统时区），纯空白同视', () => {
+    expect(isValidCronTimeZone('')).toBe(true);
+    expect(isValidCronTimeZone('   ')).toBe(true);
   });
 });

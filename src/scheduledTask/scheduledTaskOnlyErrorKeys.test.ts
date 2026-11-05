@@ -28,6 +28,27 @@ test('预扣费 403 不被「模型不可用」文案吃掉', () => {
   )).toBeNull();
 });
 
+// 2026-11-05 现场：用户在「Cron 时区」填 `bejing`，表单原样透传给引擎，
+// cron.add 在第三方 cron 库（croner 的 CronDate/toTZ）里炸掉，整段英文原文
+// 糊在「保存失败：」后面。原文最外层被网关包成 `invalid cron.add params: ...`，
+// 内层四条判词必须都认得出（注意 `timezone` 与 `time zone` 差一个空格）。
+test('非法 Cron 时区的引擎原文归类到一句中文', () => {
+  const site = "保存失败: invalid cron.add params: CronDate: Failed to convert date to timezone 'bejing'. This may happen with invalid timezone names or dates. Original error: toTZ: Invalid timezone 'beijing' or date. Please provide a valid IANA timezone (e.g., 'America/New_York', 'Europe/Stockholm'). Original error: Invalid time zone specified: beijing";
+  expect(resolveScheduledTaskOnlyErrorKey(site)).toBe('scheduledTasksInvalidCronTimezone');
+  expect(resolveScheduledTaskOnlyErrorKey(
+    "Failed to convert date to timezone 'bejing'.",
+  )).toBe('scheduledTasksInvalidCronTimezone');
+  expect(resolveScheduledTaskOnlyErrorKey(
+    "toTZ: Invalid timezone 'beijing' or date.",
+  )).toBe('scheduledTasksInvalidCronTimezone');
+  expect(resolveScheduledTaskOnlyErrorKey(
+    'Please provide a valid IANA timezone (e.g., America/New_York).',
+  )).toBe('scheduledTasksInvalidCronTimezone');
+  expect(resolveScheduledTaskOnlyErrorKey(
+    'Invalid time zone specified: beijing',
+  )).toBe('scheduledTasksInvalidCronTimezone');
+});
+
 // coworkActiveError 的 isNamedCauseCopy 靠两侧文案整句前缀匹配决定错误条
 // 弹不弹 —— main/i18n 与 renderer/services/i18n 对这 8 个 key 的文案只要
 // 漂移一个字，错误条就静默失弹。这条用例把两侧锁死。
@@ -40,6 +61,7 @@ const OWN_KEYS = [
   'scheduledTasksRunCancelled',
   'scheduledTasksModelTemporarilyUnavailable',
   'scheduledTasksFormValidationModelUnavailable',
+  'scheduledTasksInvalidCronTimezone',
 ] as const;
 
 test('main 与 renderer 两张 i18n 表的任务专属文案一字不差', () => {

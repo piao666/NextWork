@@ -33,8 +33,10 @@ import {
   formatScheduleLabel,
   isPromptScheduleFrequencyMismatch,
   isSavedTaskModelRefTrusted,
+  isValidCronTimeZone,
   pickDefaultConversation,
   type PlanType,
+  resolveScheduledTaskOnlyErrorKey,
   scheduleToPlanInfo,
 } from './utils';
 
@@ -499,6 +501,13 @@ const TaskForm: React.FC<TaskFormProps> = ({
           nextErrors.schedule = i18nService.t('scheduledTasksFormCronInputHint');
         }
       }
+      // 2026-11-05 现场（用户填 `bejing`）：时区名此前零校验，原样透传到引擎，
+      // 由第三方 cron 库抛出一大段英文原文糊在「保存失败：」后面。判据与本机
+      // 引擎同源（Intl.DateTimeFormat 试一遍，见 utils.isValidCronTimeZone），
+      // 拦在提交前给出可行动的中文提示。
+      if (!isValidCronTimeZone(form.cronTz)) {
+        nextErrors.cronTz = i18nService.t('scheduledTasksFormValidationCronTimezoneInvalid');
+      }
     }
 
     if (
@@ -584,7 +593,12 @@ const TaskForm: React.FC<TaskFormProps> = ({
       onDirtyChange?.(false);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
-      setSubmitError(msg);
+      // 2026-11-05 现场：非法 Cron 时区会让引擎把一大段英文原文（croner 的
+      // CronDate/toTZ 包装）原样回传，此前这里直接 setSubmitError(msg) 糊到界面。
+      // 先过一次定时任务专属报错表（与运行失败链、main 落库链同一张表），命中
+      // 就换成中文；未命中的仍按原文显示（网关/网络类原文有诊断价值，不吞）。
+      const ownKey = resolveScheduledTaskOnlyErrorKey(msg);
+      setSubmitError(ownKey ? i18nService.t(ownKey) : msg);
     } finally {
       setSubmitting(false);
     }
@@ -898,6 +912,9 @@ const TaskForm: React.FC<TaskFormProps> = ({
             className={inputClass}
             spellCheck={false}
           />
+          {/* 2026-11-05：非法时区名（如 bejing）拦在提交前，不再让引擎的英文原文
+              透到「保存失败：」后面。判据见 utils.isValidCronTimeZone。 */}
+          {errors.cronTz && <p className="text-xs text-red-500 mt-1">{errors.cronTz}</p>}
         </div>
       </div>
     );
