@@ -521,6 +521,7 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
                           e.stopPropagation();
                           void handleDeleteJob(job.jobId);
                         }}
+                        title={t('knowledgeAuditDeleteJobLocalTooltip')}
                         className="shrink-0 rounded border border-border px-1.5 py-0.5 text-[10px] text-secondary hover:bg-surface disabled:opacity-60"
                       >
                         {t('knowledgeAuditHistoryDelete')}
@@ -582,6 +583,14 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
                   >
                     {t(doc.uploaded ? 'knowledgeAuditHistoryUploaded' : 'knowledgeAuditHistoryNotUploaded')}
                   </span>
+                  {doc.fileMissing && (
+                    <span
+                      className="shrink-0 text-[10px] text-amber-700 dark:text-amber-300"
+                      title={t('knowledgeAuditHistoryFileMissingTooltip')}
+                    >
+                      {t('knowledgeAuditHistoryFileMissing')}
+                    </span>
+                  )}
                   <button
                     type="button"
                     disabled={deletingFileId === doc.fileId}

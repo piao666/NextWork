@@ -192,8 +192,8 @@ describe('KnowledgeAuditStore', () => {
     });
   });
 
-  describe('deleteJobCascade', () => {
-    test('removes job row, history cache and relations both sides', () => {
+  describe('deleteJob (§11.2 从上传集合排除，保守对齐方案)', () => {
+    test('removes job row and relations but KEEPS history facts (§18 保留历史事实)', () => {
       const job = store.createJob({
         batchId: 'b1',
         ownerScope: 'user-a',
@@ -237,15 +237,44 @@ describe('KnowledgeAuditStore', () => {
         recommendation: 'request_confirmation',
       });
 
-      expect(store.deleteJobCascade(job.jobId, 'user-a')).toBe(true);
+      expect(store.deleteJob(job.jobId, 'user-a')).toBe(true);
       expect(store.getJob(job.jobId)).toBeUndefined();
-      expect(store.listHistorySummaries('user-a')).toHaveLength(0);
       expect(store.listRelations({ ownerScope: 'user-a', batchId: 'b1' })).toHaveLength(0);
+      // §18：本地文件已删除 → 保留历史事实（继续参与比较），标注 fileMissing。
+      const history = store.listHistoryDocuments({ ownerScope: 'user-a' });
+      expect(history).toHaveLength(1);
+      expect(history[0].fileId).toBe(job.jobId);
+      expect(history[0].fileMissing).toBe(true);
       // 对侧任务不受影响。
       expect(store.getJob(other.jobId)?.fileName).toBe('b.md');
       // owner 隔离 + 不存在任务。
-      expect(store.deleteJobCascade(other.jobId, 'user-b')).toBe(false);
-      expect(store.deleteJobCascade('nope', 'user-a')).toBe(false);
+      expect(store.deleteJob(other.jobId, 'user-b')).toBe(false);
+      expect(store.deleteJob('nope', 'user-a')).toBe(false);
+    });
+
+    test('deleteHistoryDocument remains the only path that removes facts', () => {
+      const job = store.createJob({
+        batchId: 'b1',
+        ownerScope: 'user-a',
+        filePath: '/a.md',
+        fileName: 'a.md',
+        fileHash: 'h',
+        sourceType: 'manual',
+      });
+      store.saveLocalDocument({
+        fileId: job.jobId,
+        ownerScope: 'user-a',
+        filePath: '/a.md',
+        fileName: 'a.md',
+        fileHash: 'h',
+        knowledge: knowledge(job.jobId),
+      });
+
+      store.deleteJob(job.jobId, 'user-a');
+      expect(store.listHistoryDocuments({ ownerScope: 'user-a' })).toHaveLength(1);
+
+      store.deleteHistoryDocument(job.jobId, 'user-a');
+      expect(store.listHistoryDocuments({ ownerScope: 'user-a' })).toHaveLength(0);
     });
   });
 

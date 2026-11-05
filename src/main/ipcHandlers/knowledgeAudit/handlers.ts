@@ -224,7 +224,7 @@ export function registerKnowledgeAuditHandlers(deps: KnowledgeAuditHandlerDeps):
   ipcMain.handle(KnowledgeAuditIpc.DeleteJob, (_event, jobId: string) => {
     const store = getAuditStore();
     if (!store) return { success: false };
-    const removed = store.deleteJobCascade(jobId, getOwnerScope());
+    const removed = store.deleteJob(jobId, getOwnerScope());
     if (removed) {
       console.log('[KnowledgeAudit] Audit job removed from local ingestion:', jobId);
     }

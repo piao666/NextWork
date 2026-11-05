@@ -524,6 +524,8 @@ export interface KnowledgeHistoryDocumentView {
   tianwenDocumentId?: string;
   /** 缓存的事实条数。 */
   claimsCount: number;
+  /** §18：本地文件已删除（事实保留但证据降级）。 */
+  fileMissing?: boolean;
   updatedAt: number;
 }
 

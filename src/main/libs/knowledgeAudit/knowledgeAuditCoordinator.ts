@@ -387,6 +387,9 @@ export class KnowledgeAuditCoordinator {
           isHistory: true,
           mtimeMs: doc.fileMtimeMs,
           fileHash: doc.fileHash,
+          // §18：本地文件已删除 → 保留历史事实但降低证据可靠性，
+          // 清空其证据文本，使双边证据检查不通过、冲突降级 uncertain。
+          evidenceDegraded: doc.fileMissing,
         }));
 
       const matchResult = matchCandidateClaimPairs(
@@ -421,6 +424,7 @@ export class KnowledgeAuditCoordinator {
             fileName: pair.right.fileName,
             mtimeMs: pair.right.mtimeMs,
             fileHash: pair.right.fileHash,
+            evidenceDegraded: pair.right.evidenceDegraded,
           },
         );
 

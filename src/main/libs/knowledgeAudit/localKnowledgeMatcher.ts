@@ -33,6 +33,8 @@ export interface KnowledgeDocRef {
   mtimeMs?: number;
   /** 文件 SHA-256（整文件级同内容判定）。 */
   fileHash?: string;
+  /** §18：本地文件已删除 → 证据降级（判 conflicts/supersedes 时视为无证据）。 */
+  evidenceDegraded?: boolean;
   /** 本批次任务 ID（isHistory=false 时存在）。 */
   jobId?: string;
 }
@@ -260,6 +262,8 @@ export function matchCandidateClaimPairs(
             fileId: doc.fileId,
             jobId: doc.jobId,
             isHistory: doc.isHistory,
+            // §18 证据降级：文件已删除的历史文档不再提供有效证据。
+            evidenceDegraded: doc.evidenceDegraded,
           },
           docRelationScore: relation.score,
           docSignals: relation.signals,
