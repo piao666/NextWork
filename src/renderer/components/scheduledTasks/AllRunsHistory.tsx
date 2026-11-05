@@ -291,6 +291,7 @@ const AllRunsHistory: React.FC = () => {
             runStartedAt={viewingRun.startedAt}
             sessionId={viewingRun.sessionId}
             sessionKey={viewingRun.sessionKey}
+            runId={viewingRun.runId}
             runSummary={viewingRun.summary}
             runError={viewingRun.error}
             // 跨任务列表拿不到所属任务的 timeoutSeconds —— 省略后判据按引擎

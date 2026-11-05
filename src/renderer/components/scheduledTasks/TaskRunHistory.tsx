@@ -376,6 +376,7 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
           runStartedAt={viewingRun.startedAt}
           sessionId={viewingRun.sessionId}
           sessionKey={viewingRun.sessionKey}
+          runId={viewingRun.runId}
           runSummary={viewingRun.summary}
           runError={viewingRun.error}
           runDurationMs={viewingRun.durationMs}

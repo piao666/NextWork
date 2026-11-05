@@ -803,6 +803,17 @@ describe('mapGatewayRun', () => {
     expect(run.deliveryChannel).toBe('dingtalk-connector');
   });
 
+  // [2026-11-05 回归锁] runId 必须透传到 run 行：运行历史弹窗靠它把整会话切片成
+  // 「本轮 run」的消息（见 messageDisplayUtils.sliceMessagesForCronRun）。此前整块
+  // 丢弃，弹窗只能整会话渲染多轮叠加的内容。缺席（老记录）时为 null。
+  test('maps the engine runId through for run-session slicing', () => {
+    const withRunId = mapGatewayRun({ ...baseEntry, runId: 'e6e75a19-d300-4110' });
+    expect(withRunId.runId).toBe('e6e75a19-d300-4110');
+
+    const withoutRunId = mapGatewayRun(baseEntry);
+    expect(withoutRunId.runId).toBeNull();
+  });
+
   test('falls back to the intended trace channel and nulls absent delivery fields', () => {
     const run = mapGatewayRun({
       ...baseEntry,

@@ -167,6 +167,12 @@ interface GatewayRunLogEntry {
   error?: string;
   sessionId?: string;
   sessionKey?: string;
+  /**
+   * 引擎 CronRunLogEntry.runId：会话消息 metadata 里 openclawCronRunSessionKey
+   * （cron:<jobId>:run:<runId>）的 run 段。运行历史弹窗用它把整个会话切片成
+   * 本轮 run 的消息（2026-11-05）。缺失时弹窗退回时间戳就近锚定。
+   */
+  runId?: string;
   runAtMs?: number;
   durationMs?: number;
   jobName?: string;
@@ -939,6 +945,9 @@ export function mapGatewayRun(
     taskId: entry.jobId,
     sessionId: entry.sessionId ?? null,
     sessionKey: entry.sessionKey ?? null,
+    // 引擎交付的 runId 一路透传到渲染层，运行历史弹窗按它切片会话消息（见
+    // ScheduledTaskRun.runId 的注释）。此前被这里丢弃，弹窗只能整会话渲染。
+    runId: entry.runId ?? null,
     status,
     startedAt: new Date(tsMs).toISOString(),
     finishedAt:
