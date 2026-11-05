@@ -103,6 +103,12 @@ import type {
   ResolvedKitCapabilities,
 } from '../../shared/kit/constants';
 import type {
+  KnowledgeAuditChangedEvent,
+  KnowledgeAuditJobDetail,
+  KnowledgeAuditJobView,
+  KnowledgeUploadBatchResult,
+} from '../../shared/knowledgeAudit/constants';
+import type {
   LibraryAddLocalFilesData,
   LibraryArtifactCandidate,
   LibraryBackfillState,
@@ -990,6 +996,18 @@ interface IElectronAPI {
       edges: Array<{ source: string; target: string }>;
       meta?: { mode?: string; total?: number; returned?: number; truncated?: boolean; center?: string };
     }>;
+  };
+  knowledgeAudit: {
+    submit: (filePath: string) => Promise<{ batchId: string; jobIds: string[] }>;
+    submitBatch: (request: { filePaths: string[]; sourceType: string }) => Promise<{ batchId: string; jobIds: string[] }>;
+    list: (filter: { batchId?: string }) => Promise<KnowledgeAuditJobView[]>;
+    get: (jobId: string) => Promise<KnowledgeAuditJobDetail | null>;
+    resolve: (request: { relationId: string; action: string; comment?: string }) => Promise<{ success: boolean; message?: string }>;
+    selectUploads: (request: { batchId: string; selections: Array<{ jobId: string; selected: boolean }> }) => Promise<{ success: boolean }>;
+    uploadSelected: (request: { batchId: string; fileIds: string[] }) => Promise<KnowledgeUploadBatchResult>;
+    retry: (jobId: string) => Promise<{ success: boolean; message?: string }>;
+    cancel: (jobId: string) => Promise<{ success: boolean; message?: string }>;
+    onChanged: (callback: (payload: KnowledgeAuditChangedEvent) => void) => () => void;
   };
   kits: {
     fetchStore: () => Promise<{ success: boolean; data?: string; error?: string }>;

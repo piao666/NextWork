@@ -149,6 +149,7 @@ import type {
   ResolvedKitCapabilities,
 } from '../shared/kit/constants';
 import { KitStoreKey } from '../shared/kit/constants';
+import { KnowledgeAuditChangedEvent, KnowledgeAuditIpc } from '../shared/knowledgeAudit/constants';
 import { LibraryIpc } from '../shared/library/constants';
 import {
   getLibraryThumbnailFailureDetails,
@@ -243,6 +244,7 @@ import { registerCommandDispatcherIpcHandlers } from './ipcHandlers/commandDispa
 import { registerCoworkSubagentHandlers } from './ipcHandlers/coworkSubagent';
 import { ensureDshEngineReady, registerDshHandlers } from './ipcHandlers/dsh/handlers';
 import { registerKitHandlers } from './ipcHandlers/kits';
+import { registerKnowledgeAuditHandlers } from './ipcHandlers/knowledgeAudit';
 import { registerMcpHandlers } from './ipcHandlers/mcp';
 import { registerNimQrLoginHandlers } from './ipcHandlers/nimQrLogin';
 import { registerPermissionIpcHandlers } from './ipcHandlers/permissions/handlers';
@@ -463,6 +465,9 @@ import {
   buildHtmlShareClientSourceKey,
 } from './libs/htmlShare/htmlShareSourceKey';
 import { getKeyfromAttribution, initializeKeyfromAttribution } from './libs/keyfromAttribution';
+import { KnowledgeAuditCoordinator } from './libs/knowledgeAudit/knowledgeAuditCoordinator';
+import { KnowledgeAuditModelClient } from './libs/knowledgeAudit/knowledgeAuditModelClient';
+import { KnowledgeAuditStore } from './libs/knowledgeAudit/localKnowledgeStore';
 import { migrateLegacyWorkingDirectories } from './libs/legacyWorkingDirectoriesMigration';
 import { LibraryThumbnailRenderer } from './libs/libraryThumbnailRenderer';
 import { LibraryThumbnailService } from './libs/libraryThumbnailService';
@@ -594,6 +599,7 @@ import {
 } from './libs/systemProxy';
 import { isBlankPngBuffer } from './libs/thumbnailBlankDetect';
 import { createTianwenAutoConnector } from './libs/tianwen/tianwenAutoConnect';
+import { uploadFileToKb } from './libs/tianwen/tianwenClient';
 import { getTianwenConfig } from './libs/tianwen/tianwenConfigStore';
 import { migrateLegacyUserDataToCurrentApp } from './libs/userDataMigration';
 import { getLogFilePath, getRecentMainLogEntries, initLogger } from './logger';
@@ -12020,6 +12026,22 @@ if (!gotTheLock) {
   });
   tianwenAutoConnector.schedule('startup-session-restore');
 
+  // 入云前本地知识审计：接管上传入口（开发方案 §14.6/§16）
+  // 协调器依赖 SQLite，实际创建推迟到 initApp 的 initStore() 之后
+  // （模块顶层只有惰性 getter，对齐 registerTianwenHandlers 的 getStore 模式）。
+  const emitKnowledgeAuditChanged = (payload: KnowledgeAuditChangedEvent): void => {
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (!window.isDestroyed()) window.webContents.send(KnowledgeAuditIpc.Changed, payload);
+    }
+  };
+  let knowledgeAuditCoordinator: KnowledgeAuditCoordinator | null = null;
+  let knowledgeAuditStore: KnowledgeAuditStore | null = null;
+  registerKnowledgeAuditHandlers({
+    getCoordinator: () => knowledgeAuditCoordinator,
+    getAuditStore: () => knowledgeAuditStore,
+    getOwnerScope: getCurrentOwnerAccountKey,
+  });
+
   registerDshHandlers({
     getStore: () => getStore(),
     getProviders: () => {
@@ -19302,6 +19324,76 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     const libraryLocalStore = new LibraryLocalStore(
       store.getDatabase(),
     );
+    // 入云审计模型裁决的模型解析（开发方案 §3 client_orchestrated：复用
+    // NextWork 已配置模型，内容只发给模型服务，不发给天问）：
+    // 1) 计费套餐本地 token 代理 + 固定裁决模型 deepseek-v4.1-flash（主线
+    //    flash 级，出干净 JSON；对齐 classify 的“路由基础设施不跟 agent
+    //    模型漂移”纪律，env KNOWLEDGE_AUDIT_JUDGE_MODEL 可覆盖）；
+    // 2) 退回用户/企业自配 provider（enabled + apiKey）；
+    // 3) 都没有 → null（协调器降级纯规则）。
+    const getKnowledgeAuditModelConfig = ():
+      | { baseUrl: string; apiKey: string; model: string }
+      | null => {
+      const preferredModel = (process.env.KNOWLEDGE_AUDIT_JUDGE_MODEL || '').trim()
+        || 'deepseek-v4.1-flash';
+      const proxyPort = getOpenClawTokenProxyPort();
+      if (proxyPort) {
+        const inCatalog = getAllServerModelMetadata().some(
+          (model) => model.modelId === preferredModel,
+        );
+        if (inCatalog) {
+          // token 代理自动注入鉴权，无需 apiKey。
+          return { baseUrl: `http://127.0.0.1:${proxyPort}/v1`, apiKey: '', model: preferredModel };
+        }
+      }
+      try {
+        type ProviderConfigLike = { enabled?: boolean; apiKey?: string; baseUrl?: string; models?: Array<{ id: string }> };
+        const appConfig = getStore().get<{ providers?: Record<string, ProviderConfigLike>; api?: { key?: string; baseUrl?: string }; model?: { defaultModel?: string } }>('app_config');
+        for (const provider of Object.values(appConfig?.providers ?? {})) {
+          if (provider?.enabled && provider.apiKey && provider.baseUrl) {
+            const model = preferredModel
+              || provider.models?.[0]?.id
+              || appConfig?.model?.defaultModel
+              || '';
+            if (model) return { baseUrl: provider.baseUrl, apiKey: provider.apiKey, model };
+          }
+        }
+        if (appConfig?.api?.key && appConfig.api.baseUrl) {
+          const model = preferredModel || appConfig.model?.defaultModel || '';
+          if (model) return { baseUrl: appConfig.api.baseUrl, apiKey: appConfig.api.key, model };
+        }
+      } catch (error) {
+        console.warn('[KnowledgeAudit] Model config resolution failed', error);
+      }
+      return null;
+    };
+    // 入云前本地知识审计：store 就绪后创建协调器并恢复重启前的任务
+    // （开发方案 §12.2：pending～comparing 从安全步骤重跑）。
+    knowledgeAuditStore = new KnowledgeAuditStore(store.getDatabase());
+    knowledgeAuditCoordinator = new KnowledgeAuditCoordinator({
+      store: knowledgeAuditStore,
+      getOwnerScope: getCurrentOwnerAccountKey,
+      getTianwenConfig: () => getTianwenConfig(getStore(), getCurrentOwnerAccountKey()),
+      uploadFileToKb,
+      notifyChanged: emitKnowledgeAuditChanged,
+      // 模型结构化裁决（§10.4）：复用 NextWork 已配置模型；配置不可用时
+      // client 返回 null，协调器自动降级纯规则（§18）。
+      modelClient: new KnowledgeAuditModelClient({
+        getModelConfig: getKnowledgeAuditModelConfig,
+        fetchFn: ((input: string | URL | Request, init?: RequestInit) =>
+          net.fetch(input.toString(), init as RequestInit & { signal?: AbortSignal })) as unknown as typeof fetch,
+      }),
+    });
+    void knowledgeAuditCoordinator
+      .resumePendingJobs()
+      .then((batchCount) => {
+        if (batchCount > 0) {
+          console.log(`[KnowledgeAudit] Resumed ${batchCount} pending audit batch(es) after restart`);
+        }
+      })
+      .catch((error: unknown) => {
+        console.error('[KnowledgeAudit] Failed to resume pending audit jobs', error);
+      });
     const emitLibraryChanged = (payload: LibraryChangedPayload): void => {
       for (const window of BrowserWindow.getAllWindows()) {
         if (!window.isDestroyed()) window.webContents.send(LibraryIpc.Changed, payload);
