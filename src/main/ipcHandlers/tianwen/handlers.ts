@@ -40,7 +40,6 @@ import {
   previewKbDocument,
   searchKbWiki,
   searchKnowledge,
-  uploadFileToKb,
 } from '../../libs/tianwen/tianwenClient';
 import {
   deleteTianwenConfig,
@@ -225,20 +224,10 @@ export function registerTianwenHandlers(deps: TianwenHandlerDeps): void {
     },
   );
 
-  ipcMain.handle(TianwenIpc.UploadFile, async (_event, filePath: string) => {
-    const config = getConfig(getStore());
-    if (!config?.apiKey || !config.kbId) {
-      return { success: false, message: '知识库仍在初始化，请稍后重试' };
-    }
-    try {
-      return await uploadFileToKb(config, filePath);
-    } catch (error) {
-      return {
-        success: false,
-        message: error instanceof Error ? error.message : '文档入库失败',
-      };
-    }
-  });
+  // TianwenIpc.UploadFile 已不再注册（入云前本地审计改造，开发方案 §16.1）：
+  // uploadFileToKb 现在是主进程内部能力，只允许 knowledgeAuditCoordinator
+  // 在用户完成本地检测与选择后调用；Renderer 走 knowledgeAudit.submitBatch /
+  // knowledgeAudit.uploadSelected。
 
   // —— 新增文档（上传文件 / 文件夹，对齐天问 upload 菜单）——
 

@@ -886,12 +886,8 @@ interface IElectronAPI {
     }>;
     listKnowledgeBases: () => Promise<{ id: string; name: string; type?: string }[]>;
     createKnowledgeBase: (name: string) => Promise<{ id: string; name: string }>;
-    uploadFile: (filePath: string) => Promise<{
-      success: boolean;
-      message?: string;
-      documentId?: string;
-      duplicate?: boolean;
-    }>;
+    // uploadFile 已移除：天问上传改由 knowledgeAudit.uploadSelected 统一接管
+    // （入云前本地审计，开发方案 §16.1）。
     selectKbUploadFiles: () => Promise<string[]>;
     selectKbUploadFolder: () => Promise<string[]>;
     search: (request: { query: string; top_k?: number }) => Promise<any>;

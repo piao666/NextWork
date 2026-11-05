@@ -293,7 +293,8 @@ contextBridge.exposeInMainWorld('electron', {
     getBindStatus: () => ipcRenderer.invoke(TianwenIpc.GetBindStatus),
     listKnowledgeBases: () => ipcRenderer.invoke(TianwenIpc.ListKnowledgeBases),
     createKnowledgeBase: (name: string) => ipcRenderer.invoke(TianwenIpc.CreateKnowledgeBase, name),
-    uploadFile: (filePath: string) => ipcRenderer.invoke(TianwenIpc.UploadFile, filePath),
+    // uploadFile 已移除：天问上传改由 knowledgeAudit.uploadSelected 统一接管
+    // （入云前本地审计，开发方案 §16.1）。
     selectKbUploadFiles: () => ipcRenderer.invoke(TianwenIpc.SelectKbUploadFiles),
     selectKbUploadFolder: () => ipcRenderer.invoke(TianwenIpc.SelectKbUploadFolder),
     search: (request: any) => ipcRenderer.invoke(TianwenIpc.Search, request),
