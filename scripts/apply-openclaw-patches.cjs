@@ -1598,6 +1598,20 @@ v20260801StrongPatchValidators['openclaw-cron-recent-run-no-restate.patch'] = [
     snippets: ['不要在回复里复述、归纳或罗列它', 'RECENT_RUN_FOOTER'],
   },
 ];
+// [ST-20261105] no-restate 首句扩到思考过程（诊断包 7e16bbaf：thinking 里已发清单
+// 逐条誊抄重列，同轮 2~6 遍，inputTokens 6.3k→38.8k）。两条 snippet 缺一不可：
+// 前者是禁令本体，后者是替代动作——比对是跨轮去重的必需动作，只禁誊抄不禁比对，
+// 没有替代动作的半还原会让模型连比对都不做、跨轮重复发送原样复发。
+v20260801StrongPatchValidators['openclaw-cron-recent-run-no-thinking-restate.patch'] = [
+  {
+    file: 'src/cron/isolated-agent/run-recent-history.runtime.ts',
+    snippets: ['也不要在思考过程里逐条誊抄、重排或复述这份清单', '比对时记住要点即可'],
+  },
+  {
+    file: 'src/cron/isolated-agent/run-recent-history.runtime.test.ts',
+    snippets: ['restating the list in thinking'],
+  },
+];
 v20260801StrongPatchValidators['openclaw-cron-none-no-outbound-messaging.patch'] = [
   {
     file: 'src/agents/agent-tools.policy.ts',

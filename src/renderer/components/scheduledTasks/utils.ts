@@ -1037,3 +1037,106 @@ export function isSavedTaskModelRefTrusted(
   if (modelId.trim() !== savedRef) return false;
   return task.state.lastStatus === 'success';
 }
+
+// ── 任务正文频率词与调度的错配提示 ──────────────────────────────────────────────
+
+/**
+ * 2026-11-05 现场（诊断包 7e16bbaf，娱乐新闻推荐）：任务正文写「每天」，调度却是
+ * 每 10 分钟一次的 cron 表达式 —— 用户中途把「每天」手滑改成「每次」后，引擎近
+ * 史回灌块的频率级防重复判据（当天已有产出 → NO_REPLY，见 openclaw run-recent-history.runtime.ts 的
+ * FOOTER 第 5 条）失去前提，每 10 分钟一轮全量查重出稿。这是**用户输入层的错配**，
+ * 引擎侧拦不住（「每次」是合法语义、改文案是用户自己的动作），只能在表单上提示。
+ *
+ * 判定方向是「不一致」而非「更密」：正文写「每天」配每周调度同样是错配（说要
+ * 每天收、实际每周才发）。非阻断——有意高频跑、依赖引擎 NO_REPLY 兜底的用户
+ * 可以无视它。
+ *
+ * 词表刻意保守（每周/每天/每小时的原词）：「每次」「不要重复」这类措辞不构成
+ * 频率约束；认不出的 cron 形态（dow 列表之外还有 dom/month 组合的复杂表达式）
+ * 直接不判——宁可漏报，不能对着看不懂的表达式乱报警。
+ */
+const PROMPT_FREQUENCY_PATTERNS: Array<{ re: RegExp; intervalMs: number }> = [
+  { re: /每周|每星期/, intervalMs: 7 * 24 * 3600_000 },
+  { re: /每天|每日/, intervalMs: 24 * 3600_000 },
+  { re: /每小时/, intervalMs: 3600_000 },
+];
+
+function promptImpliedMinIntervalMs(promptText: string): number | null {
+  let widest: number | null = null;
+  for (const { re, intervalMs } of PROMPT_FREQUENCY_PATTERNS) {
+    if (re.test(promptText) && (widest === null || intervalMs > widest)) {
+      widest = intervalMs;
+    }
+  }
+  return widest;
+}
+
+function cronExprImpliedIntervalMs(expr: string): number | null {
+  const parts = expr.trim().split(/\s+/);
+  if (parts.length !== 5) return null;
+  const [minRaw, hourRaw, domRaw, , dowRaw] = parts;
+  const min = parseField(minRaw);
+  const hour = parseField(hourRaw);
+  const dom = parseField(domRaw);
+  const dow = parseField(dowRaw);
+  if (!min || !hour || !dom || !dow) return null;
+
+  // `*/N * * * *`：每 N 分钟。
+  if (min.type === 'step' && hour.type === 'any' && dom.type === 'any' && dow.type === 'any') {
+    return Math.max(1, min.step) * 60_000;
+  }
+  // `M * * * *`（minute 定点或列表、hour=*）：每小时级。列表形态（如 `0,30`）实际
+  // 更密，但估 1h 只会漏报不会误报（保守方向取偏大）。
+  if (hour.type === 'any' && dom.type === 'any' && dow.type === 'any') {
+    return 3600_000;
+  }
+  // `M */N * * *`：每 N 小时。
+  if (
+    min.type === 'value' &&
+    hour.type === 'step' &&
+    dom.type === 'any' &&
+    dow.type === 'any'
+  ) {
+    return Math.max(1, hour.step) * 3600_000;
+  }
+  // dom 约束（每月某天）：月级。
+  if (dom.type !== 'any') return 30 * 24 * 3600_000;
+  // dow 约束（每周某天/某些天）：周级（列表形态实际更密，保守偏大）。
+  if (dow.type !== 'any') return 7 * 24 * 3600_000;
+  // 定点 `M H * * *`：日级。
+  return 24 * 3600_000;
+}
+
+function planTypeImpliedIntervalMs(planType: PlanType, cronExpr: string): number | null {
+  switch (planType) {
+    case 'hourly':
+      return 3600_000;
+    case 'daily':
+      return 24 * 3600_000;
+    case 'weekly':
+      return 7 * 24 * 3600_000;
+    case 'monthly':
+      return 30 * 24 * 3600_000;
+    case 'cron':
+      return cronExprImpliedIntervalMs(cronExpr);
+    default:
+      // once（单次无频率语义）、advanced（既有任务、表单不暴露调度细节）不判。
+      return null;
+  }
+}
+
+/**
+ * 任务正文里的频率词与当前调度是否错配。非阻断提示用——不要接进 validate() 的
+ * errors（那会挡住保存：有意高频运行的任务是合法形态）。
+ */
+export function isPromptScheduleFrequencyMismatch(
+  promptText: string,
+  planType: PlanType,
+  cronExpr: string,
+): boolean {
+  const expected = promptImpliedMinIntervalMs(promptText);
+  if (expected === null) return false;
+  const actual = planTypeImpliedIntervalMs(planType, cronExpr);
+  if (actual === null) return false;
+  return actual !== expected;
+}

@@ -1,0 +1,40 @@
+diff --git a/src/cron/isolated-agent/run-recent-history.runtime.test.ts b/src/cron/isolated-agent/run-recent-history.runtime.test.ts
+index 298718a8d..2f855ce8d 100644
+--- a/src/cron/isolated-agent/run-recent-history.runtime.test.ts
++++ b/src/cron/isolated-agent/run-recent-history.runtime.test.ts
+@@ -27,6 +27,14 @@ describe("recent run history footer (bug #39 regression lock)", () => {
+     expect(source).toContain("已发送的新闻");
+   });
+ 
++  // 2026-11-05 现场（诊断包 7e16bbaf）：首句只禁回复正文，thinking 里照样把已发
++  // 清单逐条誊抄重列（同轮重写 2~6 遍）。禁令扩到思考过程，且必须带替代动作
++  //（「记住要点即可」）——比对本身是跨轮去重的必需动作，只禁誊抄不禁比对。
++  it("footer's first line also forbids restating the list in thinking, with a replacement action", () => {
++    expect(source).toContain("也不要在思考过程里逐条誊抄、重排或复述这份清单");
++    expect(source).toContain("比对时记住要点即可");
++  });
++
+   it("footer carries the remaining three constraint lines", () => {
+     expect(source).toContain("本次产出必须避开上面已经发过的内容。");
+     expect(source).toContain("只要有一条在上面出现过，就不要再发它");
+diff --git a/src/cron/isolated-agent/run-recent-history.runtime.ts b/src/cron/isolated-agent/run-recent-history.runtime.ts
+index dbc5bf7c2..1ae851e76 100644
+--- a/src/cron/isolated-agent/run-recent-history.runtime.ts
++++ b/src/cron/isolated-agent/run-recent-history.runtime.ts
+@@ -46,7 +46,15 @@ const RECENT_RUN_FOOTER = [
+   // 更麻烦的是它会自我放大：复述进了正文 → 该轮 summary（= 正文全文）就带着清单
+   // → 下一轮再注入 → 清单越滚越长（客户机实测已累积 50 条以上）。所以禁令补在
+   // FOOTER 首句：这段只供模型自己比对，成品正文里不许出现。
+-  "上面这段只给你自己比对用：不要在回复里复述、归纳或罗列它，也不要出现「已发过的内容」「已发送的新闻」「新素材」「避免重复」这类标题或清单；挑选、比对的过程同样不要写出来，回复正文只写本轮要交付给对方的内容本身。",
++  //
++  // 2026-11-05 客户机实证（诊断包 7e16bbaf，娱乐新闻推荐）：首句只堵住了回复正文
++  // ——正文确实干净了，但模型把比对过程整段誊抄进了 thinking（「已发清单 1…10」
++  // 逐条重列，同一轮内重写 2~6 遍，inputTokens 从 6.3k 滚到 38.8k）。isolated 每
++  // 轮全新会话，thinking 不回放（qwen 不在 reasoning 回放白名单），下一轮只能从零
++  // 重新比对——这个比对本身是必需的（不比对就会重复发送），拦不掉；能拦的只是
++  // 「把清单原样誊抄一遍」这个纯誊写动作。所以首句扩到思考过程，并给出替代动作
++  // （记住要点即可），不是禁止比对。
++  "上面这段只给你自己比对用：不要在回复里复述、归纳或罗列它，也不要在思考过程里逐条誊抄、重排或复述这份清单——比对时记住要点即可；不要出现「已发过的内容」「已发送的新闻」「新素材」「避免重复」这类标题或清单；挑选、比对的过程同样不要写出来，回复正文只写本轮要交付给对方的内容本身。",
+   "本次产出必须避开上面已经发过的内容。",
+   "像成语、条目、要点这种逐条列举的产出：只要有一条在上面出现过，就不要再发它，也不要用同一条的另一种写法充数。",
+   "如果可选的已经所剩无几，就只发真正没发过的，少发几个也不要重复；一条新的都拿不出来时，如实说明即可。",

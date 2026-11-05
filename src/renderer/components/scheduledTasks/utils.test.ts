@@ -14,6 +14,7 @@ import {
   formatScheduledTaskRunError,
   getTaskDisplayStatus,
   isEngineInternalSessionKey,
+  isPromptScheduleFrequencyMismatch,
   isSavedTaskModelRefTrusted,
   isScheduledTaskModelUnavailable,
   localizeScheduledTaskDeliveryError,
@@ -712,5 +713,57 @@ describe('isEngineInternalSessionKey', () => {
     expect(isEngineInternalSessionKey(null)).toBe(false);
     expect(isEngineInternalSessionKey(undefined)).toBe(false);
     expect(isEngineInternalSessionKey('   ')).toBe(false);
+  });
+});
+
+// 2026-11-05 现场（诊断包 7e16bbaf）：任务正文「每天」配 cron */10，用户改成
+// 「每次」后频率级防重复判据失效、每轮全量出稿。判定必须双向（更密 / 更稀都
+// 报）、保守（认不出的表达式不判）且绝不接进表单阻断校验。
+describe('isPromptScheduleFrequencyMismatch', () => {
+  test('现场形态：正文「每天」+ cron */10 报错配', () => {
+    expect(
+      isPromptScheduleFrequencyMismatch('每天推荐2个热度最高的娱乐新闻给我，不要重复', 'cron', '*/10 * * * *'),
+    ).toBe(true);
+  });
+
+  test('正文「每次」不构成频率约束，同调度不报', () => {
+    expect(
+      isPromptScheduleFrequencyMismatch('每次推荐2个热度最高的娱乐新闻给我，不要重复', 'cron', '*/10 * * * *'),
+    ).toBe(false);
+  });
+
+  test('频率词与调度档位一致时不报', () => {
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'daily', '')).toBe(false);
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'cron', '0 9 * * *')).toBe(false);
+    expect(isPromptScheduleFrequencyMismatch('每周汇总', 'weekly', '')).toBe(false);
+    expect(isPromptScheduleFrequencyMismatch('每小时提醒', 'cron', '0 * * * *')).toBe(false);
+    expect(isPromptScheduleFrequencyMismatch('每小时提醒', 'hourly', '')).toBe(false);
+  });
+
+  test('反向错配也报：正文「每天」配每周调度', () => {
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'weekly', '')).toBe(true);
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'cron', '0 9 * * 1')).toBe(true);
+  });
+
+  test('cron 每 15 分钟配「每天」也报；dom 约束走月级档', () => {
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'cron', '*/15 * * * *')).toBe(true);
+    expect(isPromptScheduleFrequencyMismatch('每周发一条', 'cron', '0 9 1 * *')).toBe(true);
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'cron', '0 9 1 * *')).toBe(true);
+  });
+
+  test('「每月」不在词表：正文只写每月时不判', () => {
+    expect(isPromptScheduleFrequencyMismatch('每月发一条', 'daily', '')).toBe(false);
+  });
+
+  test('解析不了的 cron 字段与 once/advanced 不判（宁漏勿误）', () => {
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'cron', 'L W * * MON')).toBe(false);
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'cron', '')).toBe(false);
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'once', '')).toBe(false);
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'advanced', '')).toBe(false);
+  });
+
+  test('无频率词的正文一律不报', () => {
+    expect(isPromptScheduleFrequencyMismatch('推荐2个娱乐新闻', 'cron', '*/10 * * * *')).toBe(false);
+    expect(isPromptScheduleFrequencyMismatch('', 'daily', '')).toBe(false);
   });
 });

@@ -27,6 +27,14 @@ describe("recent run history footer (bug #39 regression lock)", () => {
     expect(source).toContain("已发送的新闻");
   });
 
+  // 2026-11-05 现场（诊断包 7e16bbaf）：首句只禁回复正文，thinking 里照样把已发
+  // 清单逐条誊抄重列（同轮重写 2~6 遍）。禁令扩到思考过程，且必须带替代动作
+  //（「记住要点即可」）——比对本身是跨轮去重的必需动作，只禁誊抄不禁比对。
+  it("footer's first line also forbids restating the list in thinking, with a replacement action", () => {
+    expect(source).toContain("也不要在思考过程里逐条誊抄、重排或复述这份清单");
+    expect(source).toContain("比对时记住要点即可");
+  });
+
   it("footer carries the remaining three constraint lines", () => {
     expect(source).toContain("本次产出必须避开上面已经发过的内容。");
     expect(source).toContain("只要有一条在上面出现过，就不要再发它");

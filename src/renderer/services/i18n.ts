@@ -4278,6 +4278,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     scheduledTasksFormCronQuickWeekday: '工作日 9:00',
     scheduledTasksFormCronQuickEveryHour: '每小时',
     scheduledTasksFormCronQuickEvery15min: '每 15 分钟',
+    scheduledTasksFormPromptFrequencyMismatch:
+      '任务指令里写了「每天 / 每周 / 每小时」这类发送频率，但与当前调度不一致：引擎只会按调度时间运行，指令里的频率词约束不了发送次数。如非有意，请调整调度或修改指令用词。',
     scheduledTasksFormPayloadTextAgentHint: '到点后，AI 会按这段指令自动执行任务',
     scheduledTasksFormCharCount: '{count} 字符',
     scheduledTasksFormSubtitle: '设定时间与任务指令，AI 会准时执行并推送结果',
@@ -8843,6 +8845,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     scheduledTasksFormCronQuickWeekday: 'Weekdays at 9:00',
     scheduledTasksFormCronQuickEveryHour: 'Every hour',
     scheduledTasksFormCronQuickEvery15min: 'Every 15 minutes',
+    scheduledTasksFormPromptFrequencyMismatch:
+      'The instructions mention a send frequency (daily / weekly / hourly) that does not match the schedule: the engine only runs on the schedule, and wording in the instructions cannot cap how often results are sent. If this is unintended, adjust the schedule or reword the instructions.',
     scheduledTasksFormPayloadTextAgentHint:
       'At the scheduled time, the AI carries out these instructions automatically',
     scheduledTasksFormCharCount: '{count} characters',

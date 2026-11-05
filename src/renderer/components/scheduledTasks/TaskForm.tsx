@@ -31,6 +31,7 @@ import {
   formatConversationOptionLabel,
   formatDeliveryTarget,
   formatScheduleLabel,
+  isPromptScheduleFrequencyMismatch,
   isSavedTaskModelRefTrusted,
   pickDefaultConversation,
   type PlanType,
@@ -338,6 +339,15 @@ const TaskForm: React.FC<TaskFormProps> = ({
   const isCron = form.planType === 'cron';
   const showConversationSelector = isIMChannel(form.notifyChannel);
   const isSystemEventTask = task?.payload.kind === PayloadKind.SystemEvent;
+  // 2026-11-05（诊断包 7e16bbaf）：任务指令里的频率词与调度错配的非阻断提示——
+  // 现场是正文「每天」配 cron */10，用户把「每天」改成「每次」后引擎的频率级防
+  // 重复判据随之失效、每轮全量出稿。刻意不接进 validate()：有意高频运行是合法
+  // 形态，警示只提示不拦截。
+  const promptFrequencyMismatch = isPromptScheduleFrequencyMismatch(
+    form.payloadText,
+    form.planType,
+    form.cronMode === 'builder' ? cronBuilderToExpr(form.cronBuilder) : form.cronExpr,
+  );
 
   useEffect(() => {
     const cleanForm = createScheduledTaskFormState(task, fallbackModelRef);
@@ -1427,6 +1437,15 @@ const TaskForm: React.FC<TaskFormProps> = ({
           <div>
             {renderScheduleRow()}
             {errors.schedule && <p className={errorClass}>{errors.schedule}</p>}
+            {!errors.schedule && promptFrequencyMismatch && (
+              <p className="mt-1 text-xs text-amber-600 dark:text-amber-400 bg-amber-500/10 px-1.5 py-0.5 rounded">
+                {i18nService.t(
+                  'scheduledTasksFormPromptFrequencyMismatch' as Parameters<
+                    typeof i18nService.t
+                  >[0],
+                )}
+              </p>
+            )}
           </div>
 
           {/* Prompt / payload */}
