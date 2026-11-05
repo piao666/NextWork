@@ -550,6 +550,7 @@ import { collectReferencedEnvVarNames, pickReferencedSecretEnvVars } from './lib
 import {
   getOpenClawTokenProxyPort,
   isOpenClawTokenProxyRunning,
+  peekFreshOpenClawTokenProxyEndpointClosedError,
   peekRecentOpenClawTokenProxyQuotaError,
   restartOpenClawTokenProxy,
   startOpenClawTokenProxy,
@@ -7515,6 +7516,12 @@ if (!gotTheLock) {
       currentModelRejectedUpstream: isUpstreamModelRejectionError(task?.state?.lastError, {
         preDeductionShortOfBalance:
           peekRecentOpenClawTokenProxyQuotaError()?.preDeductionShortOfBalance === true,
+        // 上游把这个模型的 endpoint 关了（2026-11-05 诊断包 058d3126）：模型条目
+        // 照样在目录里（列表接口与推理网关两条链路），被关的只是这一档的入口。
+        // 不传这条，本决议会判成 retry-current —— 刷新目录再拿同一个模型重跑，
+        // 必然再撞同一个 400（客户机 15:00/15:15/15:30 三轮实证）。判据见
+        // isUpstreamModelRejectionError 的 endpointClosed 分支。
+        endpointClosed: !!peekFreshOpenClawTokenProxyEndpointClosedError(),
       }),
       // 上下文溢出与上面那条同一种「目录说它还在，但重跑救不了」：见
       // planCronModelFallback 里这个参数的注释。

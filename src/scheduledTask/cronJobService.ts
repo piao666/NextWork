@@ -8,7 +8,10 @@ import {
   isManagedSessionKey,
   parseChannelSessionKey,
 } from '../main/libs/openclawChannelSessionSync';
-import { peekRecentOpenClawTokenProxyQuotaError } from '../main/libs/openclawTokenProxy';
+import {
+  peekFreshOpenClawTokenProxyEndpointClosedError,
+  peekRecentOpenClawTokenProxyQuotaError,
+} from '../main/libs/openclawTokenProxy';
 import { replaceUserVisibleEngineBrandText } from '../shared/branding/openClawBrandText';
 import { OPENCLAW_ENGINE_HOME_DIRNAME } from '../shared/openclawEngineHome';
 import { PlatformRegistry } from '../shared/platform';
@@ -2144,6 +2147,7 @@ export class CronJobService {
     const quotaEvidence = {
       preDeductionShortOfBalance:
         peekRecentOpenClawTokenProxyQuotaError()?.preDeductionShortOfBalance === true,
+      endpointClosed: !!peekFreshOpenClawTokenProxyEndpointClosedError(),
     };
     const modelUnavailable = !!lastError
       && isScheduledTaskModelUnavailableError(lastError, quotaEvidence);
@@ -2159,6 +2163,9 @@ export class CronJobService {
       lastError,
       durationMs: task.state.lastDurationMs,
       timeoutSeconds,
+      // 同一份证据必须传给超时判据：它在内部靠它把 modelUnavailable 的领地让出来，
+      // 否则日志会出现「timedOut=true」而钩子按 modelUnavailable 动手的两套说法。
+      evidence: quotaEvidence,
     });
     const errorKey = classifyErrorKey(lastError);
     const handled = modelUnavailable || rateLimit || contextOverflow || timedOut;
@@ -2211,6 +2218,9 @@ export class CronJobService {
     const modelUnavailable = !!lastError && isScheduledTaskModelUnavailableError(lastError, {
       preDeductionShortOfBalance:
         peekRecentOpenClawTokenProxyQuotaError()?.preDeductionShortOfBalance === true,
+      // 上游把模型 endpoint 关了（2026-11-05 诊断包 058d3126）：`lastError` 里只有
+      // 引擎洗过的 schema 模板，判不出面别，全靠这份证据让换模型闸认领。
+      endpointClosed: !!peekFreshOpenClawTokenProxyEndpointClosedError(),
     });
     // 两种形态互斥（上下文溢出的原文既不是 ModelNotFound 也不是限流），所以谁先谁后
     // 无所谓；写成两段只为让「它为什么接手」在日志里一眼可辨（reason 会一起打出去）。
@@ -2313,6 +2323,14 @@ export class CronJobService {
       lastError: task.state.lastError,
       durationMs: task.state.lastDurationMs,
       timeoutSeconds,
+      // 与 logAutoRetryDecision 传同一份证据（判据同源）：超时判据内部靠它把
+      // modelUnavailable 的领地让出来。不传的话，端点关闭/预扣费那一族会被这里
+      // 抢走，拿同一个跑不通的模型再跑一轮。
+      evidence: {
+        preDeductionShortOfBalance:
+          peekRecentOpenClawTokenProxyQuotaError()?.preDeductionShortOfBalance === true,
+        endpointClosed: !!peekFreshOpenClawTokenProxyEndpointClosedError(),
+      },
     });
     if (!timedOut) return;
 

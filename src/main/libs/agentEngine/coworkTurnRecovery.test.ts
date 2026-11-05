@@ -266,6 +266,25 @@ describe('classifyTurnRetryFailure 失败归类', () => {
     // 没传形态位的旧调用点（chat.error 出口）行为保持不变。
     expect(classifyTurnRetryFailure({ stopReason: 'length' })).toBeNull();
   });
+
+  // 上游把这个模型的 endpoint 关了（2026-11-05 客户机诊断包 058d3126，定时任务「菜品学习」）。
+  // 现场：上游直回 `400 InvalidEndpoint.ClosedEndpoint`，引擎 failover 层把 400 一律洗成
+  // `provider rejected the request schema or tool payload.` —— 光看文本判不出来，判据由
+  // 调用方从 proxy 证据给出。不带形态位时它必须退回原本的判定（仍按文本走），
+  // 这样没有 proxy 的调用点（以及 renderer 那几处纯文本调用）行为一字不差。
+  test('上游 endpoint 关闭：带形态位 → switch-now，零重试直接换模型', () => {
+    const scrubbed = 'LLM request failed: provider rejected the request schema or tool payload.';
+    expect(classifyTurnRetryFailure({ errorMessage: scrubbed, endpointClosed: true }))
+      .toBe('switch-now');
+  });
+
+  test('上游 endpoint 关闭：不传形态位时按原文本判（引擎合成模板 → retryable）', () => {
+    const scrubbed = 'LLM request failed: provider rejected the request schema or tool payload.';
+    expect(classifyTurnRetryFailure({ errorMessage: scrubbed })).toBe('retryable');
+    // 显式 false 同理。
+    expect(classifyTurnRetryFailure({ errorMessage: scrubbed, endpointClosed: false }))
+      .toBe('retryable');
+  });
 });
 
 describe('resolveTurnRetryPlan 先重试、后换模型', () => {

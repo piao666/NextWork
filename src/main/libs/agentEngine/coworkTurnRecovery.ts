@@ -16,7 +16,7 @@
  *    │        `billing`，会被账号表抢答（2026-10-27 客户机 37457abc 现场，
  *    │        理由见 classifyTurnRetryFailure 开头那段）
  *    ├─ 账号类（billing / auth / 登录 / 配额 / 余额）→ 停，如实报错
- *    ├─ 模型类（model not allowed / 已下架）→ 直接换模型（重试必然同败）
+ *    ├─ 模型类（model not allowed / 已下架 / 上游 endpoint 关了）→ 直接换模型（重试必然同败）
  *    └─ 其余任何报错（含空响应 / 5xx / stopReason=error / 未知形态）
  *          ├─ 本模型重试次数 < 3 → 退避等待 → 同模型重发
  *          └─ 次数用尽 → 换下一个候选（计数归零，新模型是新的 3 次）
@@ -293,6 +293,27 @@ export type TurnRetryEligibilityInput = {
    *     CronJobService 的失败钩子兜底。
    */
   outputLengthTruncated?: boolean;
+  /**
+   * 上游把这个模型的 endpoint 关掉了（2026-11-05 客户机诊断包 058d3126）。
+   *
+   * 与 `stalledWithoutToolCall` 那一族**相反**：这个形态的错误文本是引擎合成的
+   * 通用模板，光看文本判不出来。上游直回
+   * `400 {"error":{"code":"InvalidEndpoint.ClosedEndpoint","message":"The request
+   * targeted an endpoint that is currently closed or temporarily unavailable."}}`，
+   * 引擎的 failover 层把 400 一律洗成 `failoverReason=format` +
+   * `LLM request failed: provider rejected the request schema or tool payload.`，
+   * 于是分类层说「请求内容异常」（与事实相反：请求内容没错，是那个模型的入口关了）。
+   *
+   * 不传这一位的后果（定时任务「菜品学习」15:00/15:15/15:30 三轮实证）：同模型
+   * 重试满 3 次、换一个同族模型再撞一次，白烧预算 —— 这条路对**这个模型**是关死的，
+   * 只有换模型能救。所以它归 `switch-now`（直接换，零重试）。
+   *
+   * 判据由**调用方**给出（proxy 在 main 进程里，本模块要保持纯函数可测）：
+   * 见 adapter 的 resolveEndpointClosedEvidence —— 它先要求 error 归成
+   * RequestParameterInvalid（引擎只在 400/schema 类失败上给这个 key），再读 proxy
+   * 保鲜窗口内的证据，三重收窄，不认裸文本。
+   */
+  endpointClosed?: boolean;
 };
 
 /**
@@ -354,6 +375,10 @@ export function classifyTurnRetryFailure(
     isSwitchImmediatelyStructural(input)
     || MODEL_REPLACEMENT_MARKERS.some((marker) => lowered.includes(marker))
     || isRetiredServerModelText(message)
+    // 上游把这个模型的 endpoint 关了（2026-11-05）：文本是引擎合成的 schema 模板，
+    // 判据只能由调用方从 proxy 证据给出 —— 见本类型 endpointClosed 的注释。
+    // 与上面三条同档：重试必然同败，换模型是唯一的解。
+    || input.endpointClosed === true
   ) {
     return 'switch-now';
   }

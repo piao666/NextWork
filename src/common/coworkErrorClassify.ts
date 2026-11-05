@@ -1233,6 +1233,33 @@ export function isUpstreamContentInspectionError(error: string): boolean {
 }
 
 /**
+ * 「上游把这个模型的 endpoint 关了」的**窄判定** —— 和内容审核那条同一个套路：
+ * 只喂 token proxy 收集到的证据，归类时由 openclawRuntimeAdapter 的
+ * resolveOpenClawRuntimeError 读它翻案。**不要**直接拿它匹配引擎抛来的文本：
+ * 引擎那侧上游原文已经被吞掉（见下），这个正则在那里永假。
+ *
+ * 2026-11-05 现场（定时任务「菜品学习」，诊断包 058d3126）：上游直回
+ *   `400 {"error":{"code":"InvalidEndpoint.ClosedEndpoint","message":
+ *          "The request targeted an endpoint that is currently closed or temporarily unavailable."}}`
+ * 引擎的 failover 层照例把 HTTP 400 判成 `failoverReason:"format"` +
+ * `providerRuntimeFailureKind:"schema"`、`next=none`（不换模型），发给 app 的只有
+ * 它合成的 `LLM request failed: provider rejected the request schema or tool payload.`
+ * —— 于是一路被归类成 RequestParameterInvalid，界面说「请求内容异常，请重新发送或
+ * 新建对话后重试。」，用户重发三轮（15:00/15:15/15:30）全是同一个 400。
+ * 而真正的事实是**那个模型这条路已经不通**（同账号其它模型正常），该做的是换模型。
+ *
+ * ⚠️ 窄是刻意的，别扩成「含 unavailable / closed 就认」：上游各种临时限流、容量
+ * 提示里都有这类词，宽判据会把「等一会儿就好」误报成「模型不可用」并把用户支去
+ * 换模型。这两条判词是 NewAPI 的 endpoint 关闭专用码/文案，一字不差地收。
+ */
+const ENDPOINT_CLOSED_PATTERN =
+  /InvalidEndpoint\.ClosedEndpoint|targeted an endpoint that is currently closed/i;
+
+export function isUpstreamEndpointClosedError(error: string): boolean {
+  return ENDPOINT_CLOSED_PATTERN.test(error);
+}
+
+/**
  * CJK text (Han characters plus CJK/full-width punctuation). Used to tell
  * "copy written for the user" apart from "raw English template from upstream".
  */
