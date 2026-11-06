@@ -38,7 +38,6 @@ import React, {
 
 import {
   type DocClassifyResult,
-  type LocalKbAddResult,
   type LocalKbDocument,
   type LocalKbJob,
   LocalKbJobKind,
@@ -47,7 +46,6 @@ import {
 } from '../../../../shared/docClassify/constants';
 import { KnowledgeAuditSourceType, KnowledgeAuditStatus } from '../../../../shared/knowledgeAudit/constants';
 import type { TianwenKbDocument } from '../../../../shared/tianwen/constants';
-import { i18nService } from '../../../services/i18n';
 import { MANAGEMENT_TITLE_TEXT } from '../../common/managementTypography';
 import { KnowledgeAuditPanel } from '../knowledge/KnowledgeAuditPanel';
 import LibraryShareConfirmDialog from '../LibraryShareConfirmDialog';
@@ -110,6 +108,7 @@ import {
   t,
   tf,
 } from './localKbUi';
+import { planParseUploads } from './parseUploadPlan';
 import { useKnowledgeCloud } from './useKnowledgeCloud';
 
 const NOTICE_AUTO_HIDE_MS = 6000;
@@ -123,15 +122,6 @@ interface NoticeState {
   tone: NoticeTone;
   text: string;
 }
-
-const describeAddResult = (result: LocalKbAddResult): string => {
-  let text = tf('localKbAddResult', { added: result.added, skipped: result.skipped });
-  if (result.failed.length > 0) {
-    const separator = i18nService.getLanguage() === 'zh' ? '、' : ', ';
-    text += ` ${tf('localKbFailedFiles', { names: result.failed.join(separator) })}`;
-  }
-  return text;
-};
 
 const FILTER_BY_NODE_KEY = new Map<string, KnowledgeDocFilter>(
   Object.values(KnowledgeDocFilter).map((filter) => [getFilterNodeKey(filter), filter]),
@@ -263,13 +253,14 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
     };
   }, [api]);
 
-  // There is no settings entry any more: auto-collect and auto-place stay on. Turn back on what an
-  // earlier version switched off, once per mount.
+  // There is no settings entry any more. Agent documents now reach the knowledge base through the
+  // conflict check, which adds what it lets in, so auto-collect stays off; auto-place stays on.
+  // Fix what an earlier version saved, once per mount.
   useEffect(() => {
     if (!api || state === EMPTY_LOCAL_KB_STATE || settingsFixedRef.current) return;
-    if (state.settings.autoSync && state.settings.autoPlace) return;
+    if (!state.settings.autoSync && state.settings.autoPlace) return;
     settingsFixedRef.current = true;
-    void callDocClassify(() => api.setSettings({ autoSync: true, autoPlace: true })).then(report);
+    void callDocClassify(() => api.setSettings({ autoSync: false, autoPlace: true })).then(report);
   }, [api, report, state]);
 
   // ------------------------------------------------------------ job transitions
@@ -310,16 +301,28 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
   const busy = isJobRunning(state.job);
   const organized = state.organizedAt !== null;
 
-  const handleAddResult = useCallback((res: DocClassifyResult<LocalKbAddResult>) => {
-    if (!report(res)) return;
-    // A cancelled file picker succeeds without data.
-    if (res.data) showNotice(NoticeTone.Info, describeAddResult(res.data));
-  }, [report, showNotice]);
-
+  // Added files go through the conflict check first; the check adds the ones it lets in to the knowledge base.
   const handleAdd = useCallback(() => {
-    if (!api) return;
-    void callDocClassify(() => api.addFiles()).then(handleAddResult);
-  }, [api, handleAddResult]);
+    const pickFiles = window.electron?.dialog?.selectFiles;
+    const audit = window.electron?.knowledgeAudit;
+    if (!pickFiles || !audit?.submitBatch) return;
+    void (async () => {
+      const picked = await pickFiles({ title: t('localKbAddFiles') });
+      if (!picked?.success || picked.paths.length === 0) return;
+      try {
+        const result = await audit.submitBatch({ filePaths: picked.paths, sourceType: KnowledgeAuditSourceType.Manual });
+        if (!result?.batchId) {
+          showNotice(NoticeTone.Error, t('localKbAddSubmitFailed'));
+          return;
+        }
+        setAuditBatchId(result.batchId);
+        showNotice(NoticeTone.Info, tf('localKbAddSubmitted', { count: picked.paths.length }));
+      } catch (error) {
+        console.error('[LocalKb] add submit failed:', error);
+        showNotice(NoticeTone.Error, t('localKbAddSubmitFailed'));
+      }
+    })();
+  }, [showNotice]);
 
   /** The first organize only; afterwards new documents are placed automatically. */
   const startOrganize = useCallback(() => {
@@ -464,31 +467,53 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
     }
   }, [api, report]);
 
+  // Parsing uploads the copy the conflict check let in. Documents that never went through the check
+  // (in the knowledge base before it was wired in) are sent to it first, as before.
   const submitParse = useCallback((docs: LocalKbDocument[]) => {
     const audit = window.electron?.knowledgeAudit;
-    if (docs.length === 0 || !audit?.submitBatch || submittingRef.current) return;
+    if (docs.length === 0 || !audit?.list || submittingRef.current) return;
     submittingRef.current = true;
     setSubmitting(true);
-    void audit.submitBatch({ filePaths: docs.map((doc) => doc.filePath), sourceType: KnowledgeAuditSourceType.Manual })
-      .then((result) => {
-        if (result?.batchId) {
-          setAuditBatchId(result.batchId);
-          setCheckedKeys(new Set());
-          showNotice(NoticeTone.Info, docs.length === 1
-            ? tf('knowledgeDocDeepProcessSubmitted', { name: docs[0].name })
-            : tf('knowledgeDocParseSubmittedMany', { count: docs.length }));
-        } else {
-          showNotice(NoticeTone.Error, t('knowledgeDocParseSubmitFailed'));
+    void (async () => {
+      try {
+        const plan = planParseUploads(docs, await audit.list({}));
+        const messages: string[] = [];
+        let uploaded = 0;
+        let failed = 0;
+        for (const [batchId, jobIds] of plan.uploads) {
+          await audit.selectUploads({ batchId, selections: jobIds.map((jobId) => ({ jobId, selected: true })) });
+          const result = await audit.uploadSelected({ batchId, fileIds: jobIds });
+          uploaded += result.results.filter((item) => item.ok).length;
+          failed += result.results.filter((item) => !item.ok).length;
         }
-      })
-      .catch((error: unknown) => {
+        if (uploaded > 0) messages.push(tf('knowledgeDocParseStarted', { count: uploaded }));
+        if (failed > 0) messages.push(tf('knowledgeAuditUploadPartialFail', { count: failed }));
+        if (plan.toAudit.length > 0) {
+          const result = await audit.submitBatch({
+            filePaths: plan.toAudit.map((doc) => doc.filePath),
+            sourceType: KnowledgeAuditSourceType.Manual,
+          });
+          if (result?.batchId) {
+            setAuditBatchId(result.batchId);
+            messages.push(plan.toAudit.length === 1
+              ? tf('knowledgeDocDeepProcessSubmitted', { name: plan.toAudit[0].name })
+              : tf('knowledgeDocParseSubmittedMany', { count: plan.toAudit.length }));
+          } else {
+            failed += plan.toAudit.length;
+            messages.push(t('knowledgeDocParseSubmitFailed'));
+          }
+        }
+        if (plan.waiting.length > 0) messages.push(tf('knowledgeDocParseWaiting', { count: plan.waiting.length }));
+        setCheckedKeys(new Set());
+        if (messages.length > 0) showNotice(failed > 0 ? NoticeTone.Error : NoticeTone.Info, messages.join(' '));
+      } catch (error) {
         console.error('[LocalKb] parse submit failed:', error);
         showNotice(NoticeTone.Error, t('knowledgeDocParseSubmitFailed'));
-      })
-      .finally(() => {
+      } finally {
         submittingRef.current = false;
         setSubmitting(false);
-      });
+      }
+    })();
   }, [showNotice]);
 
   const rowActions = useMemo<LocalKbRowActions>(() => ({

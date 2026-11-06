@@ -1,0 +1,80 @@
+import { describe, expect, test } from 'vitest';
+
+import type { LocalKbDocument } from '../../../../shared/docClassify/constants';
+import {
+  type KnowledgeAuditJobView,
+  KnowledgeAuditSourceType,
+  KnowledgeAuditStatus,
+} from '../../../../shared/knowledgeAudit/constants';
+import { planParseUploads } from './parseUploadPlan';
+
+const doc = (name: string): LocalKbDocument => ({ id: name, name, filePath: `/kb/${name}` }) as unknown as LocalKbDocument;
+
+const job = (
+  jobId: string,
+  fileName: string,
+  status: KnowledgeAuditStatus,
+  extra: Partial<KnowledgeAuditJobView> = {},
+): KnowledgeAuditJobView => ({
+  jobId,
+  batchId: 'b1',
+  fileName,
+  sourceType: KnowledgeAuditSourceType.AgentGenerated,
+  status,
+  hasUnresolvedBlocking: false,
+  selected: false,
+  uploaded: false,
+  createdAt: 1,
+  updatedAt: 1,
+  ...extra,
+});
+
+describe('planParseUploads', () => {
+  test('uploads documents whose conflict check passed, grouped by batch', () => {
+    const plan = planParseUploads(
+      [doc('a.docx'), doc('b.md'), doc('c.xlsx')],
+      [
+        job('j1', 'a.docx', KnowledgeAuditStatus.ReadyForSelection),
+        job('j2', 'b.md', KnowledgeAuditStatus.ReadyForSelection, { batchId: 'b2' }),
+        job('j3', 'c.xlsx', KnowledgeAuditStatus.ReadyForSelection),
+      ],
+    );
+    expect(plan.uploadCount).toBe(3);
+    expect(Object.fromEntries(plan.uploads)).toEqual({ b1: ['j1', 'j3'], b2: ['j2'] });
+    expect(plan.toAudit).toEqual([]);
+    expect(plan.waiting).toEqual([]);
+  });
+
+  test('sends documents with no check yet to the conflict check, leaves ones still being checked', () => {
+    const plan = planParseUploads(
+      [doc('old.md'), doc('busy.md'), doc('blocked.md')],
+      [
+        job('j1', 'busy.md', KnowledgeAuditStatus.Comparing),
+        job('j2', 'blocked.md', KnowledgeAuditStatus.AwaitingReview, { hasUnresolvedBlocking: true }),
+      ],
+    );
+    expect(plan.uploadCount).toBe(0);
+    expect(plan.toAudit.map((d) => d.name)).toEqual(['old.md']);
+    expect(plan.waiting.map((d) => d.name)).toEqual(['busy.md', 'blocked.md']);
+  });
+
+  test('looks only at the latest check of a file and matches names like the list does', () => {
+    const plan = planParseUploads(
+      [doc('Report.DOCX')],
+      [
+        job('old', 'report.docx', KnowledgeAuditStatus.ReadyForSelection, { updatedAt: 1 }),
+        job('new', 'report.docx', KnowledgeAuditStatus.Comparing, { updatedAt: 2 }),
+      ],
+    );
+    expect(plan.uploadCount).toBe(0);
+    expect(plan.waiting.map((d) => d.name)).toEqual(['Report.DOCX']);
+  });
+
+  test('skips documents that are already uploaded', () => {
+    const plan = planParseUploads(
+      [doc('done.md')],
+      [job('j1', 'done.md', KnowledgeAuditStatus.Uploaded, { uploaded: true })],
+    );
+    expect(plan).toMatchObject({ uploadCount: 0, toAudit: [], waiting: [] });
+  });
+});
