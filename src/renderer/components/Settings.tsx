@@ -109,7 +109,10 @@ const SettingsTab = {
 
 type TabType = 'general' | 'appearance' | 'coworkAgentEngine' | 'model' | 'browserWebAccess' | 'coworkMemory' | 'coworkDreaming' | 'shortcuts' | 'im' | 'email' | 'plugins' | 'about' | typeof SettingsTab.AccountSecurity;
 
-const CUSTOM_MODEL_SETTINGS_ENABLED = false;
+// 设置页「自定义模型」tab 的总开关。为 false 时整个 tab 从侧边栏摘掉，
+// 用户连「+ 添加自定义」入口都看不到。1.0.4 特殊版本（feat/custom-model-1.0.4，
+// 只给测试用、不合回主干）放开为 true，配合 modelSlice 放开用户自配模型的过滤。
+const CUSTOM_MODEL_SETTINGS_ENABLED = true;
 
 const resolveVisibleSettingsTab = (tab?: TabType): TabType => {
   if (!tab || (!CUSTOM_MODEL_SETTINGS_ENABLED && tab === 'model')) {
