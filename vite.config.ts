@@ -113,7 +113,12 @@ export default defineConfig(({ command }) => ({
                 // headers），保持 external 走 node_modules 运行时加载。
                 const staticExternals = ['better-sqlite3', 'discord.js', 'zlib-sync', '@discordjs/opus', 'bufferutil', 'utf-8-validate', 'node-nim', 'nim-web-sdk-ng', 'ws'];
                 if (staticExternals.includes(id)) return true;
-                if (id.startsWith('@larksuite/openclaw-lark-tools') || id.startsWith('@larksuite/openclaw-lark')) return true;
+                if (id === 'sharp' || id.startsWith('@img/')) {
+                  // sharp 是原生模块（@img/sharp-win32-x64 等），不能被内联进
+                  // bundle；与 better-sqlite3 同口径运行时从 node_modules 加载
+                  // （asarUnpack 已含 node_modules/@img/**）。
+                  return true;
+                }
                 return false;
               },
               output: {
