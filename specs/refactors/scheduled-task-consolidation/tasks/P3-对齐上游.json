@@ -1,0 +1,118 @@
+[
+ {
+  "id": "ST-T301",
+  "package": "P3-对齐上游",
+  "title": "引擎 cron 树对齐 openclaw-main post-8.1 演进（~24 文件整体换入）",
+  "milestone": "M3",
+  "dependsOn": ["ST-T207"],
+  "sourceFiles": [
+    "openclaw/src/cron/",
+    "D:/Workspace/vscode/openclaw-main/src/cron/",
+    "scripts/patches/v2026.8.1/README.md"
+  ],
+  "newFiles": [],
+  "exports": [],
+  "testFiles": ["openclaw/src/cron/（引擎矩阵全量）"],
+  "testCommands": [
+    "cd openclaw && 按其 package.json 测试命令跑 cron 相关全量",
+    "node scripts/apply-openclaw-patches.cjs（三态判定+强校验兜底）",
+    "npm run openclaw:runtime:host（产物重建）"
+  ],
+  "acceptance": [
+    "验证前提（P-19 修正口径）：这些文件系上游整体演进而非本地双实现，整体换入不丢本地行为；换入前逐文件 diff 确认无本地 patch 触碰（本地补丁涉及文件清单对照 scripts/patches/v2026.8.1/README.md 台账）",
+    "顺序：先换无补丁触碰文件→再逐个 rebase 本地补丁→引擎测试矩阵全绿→产物重建（T0.1 复跑核对）",
+    "cron.list 200 条上限顺势游标化（P-26）：listGatewayJobs/pollOnce 按引擎已返回的 total/hasMore/nextOffset 分页拉全量"
+  ],
+  "refs": ["报告§5.1-上游演进差", "报告P-26-PARTIAL", "设计§3.3"],
+  "regressionWatch": [],
+  "effortDays": 3,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构设计.md"
+ },
+ {
+  "id": "ST-T302",
+  "package": "P3-对齐上游",
+  "title": "上游功能移植：runDelivery + weixin 投递失败恢复链 + 8c60ee3ea 尾巴",
+  "milestone": "M3",
+  "dependsOn": ["ST-T301"],
+  "sourceFiles": [
+    "D:/Workspace/vscode/LobsterAI-main/src/scheduledTask/runDelivery.ts",
+    "D:/Workspace/vscode/LobsterAI-main/src/shared/im/weixin.ts",
+    "D:/Workspace/vscode/LobsterAI-main/src/main/ipcHandlers/scheduledTask/weixinReportDelivery.ts",
+    "src/main/ipcHandlers/scheduledTask/handlers.ts",
+    "src/main/preload.ts",
+    "src/renderer/services/cowork.ts"
+  ],
+  "newFiles": [
+    "src/scheduledTask/runDelivery.ts",
+    "src/shared/im/weixin.ts",
+    "src/main/ipcHandlers/scheduledTask/weixinReportDelivery.ts",
+    "src/renderer/components/scheduledTasks/RunDeliveryNotice.tsx"
+  ],
+  "exports": ["hasRunDeliveryFailure", "isWeixinReportDelivery", "hasResendableReport", "WeixinReportDelivery"],
+  "testFiles": ["src/scheduledTask/runDelivery.test.ts", "src/shared/im/weixin.test.ts", "src/main/ipcHandlers/scheduledTask/weixinReportDelivery.test.ts"],
+  "testCommands": [
+    "npx vitest run src/scheduledTask/runDelivery.test.ts src/shared/im/weixin.test.ts src/main/ipcHandlers/scheduledTask/weixinReportDelivery.test.ts",
+    "npm run compile:electron"
+  ],
+  "acceptance": [
+    "按《定时任务-上游未移植项-2026-09-24.md》§1 的移植步骤行级移植（本地 LobsterAI-main 已有源码）：runDelivery 判定、weixin 错误分类、weixinReportDelivery 重发编排（只补发已保存报告不重跑 cron）、ResendWeixinReport IPC+preload+类型、RunDeliveryNotice UI",
+    "resend 通道走 gateway send RPC（上游语义），不经 imDeliveryRoute 空壳",
+    "插件补丁二选一裁决落地：本地 2.4.9 已内建 ret 校验（P-105），仅取上游 deliveryLog 指纹对账部分或不取——在 PR 记录裁决",
+    "顺带：cowork.ts listSessionsForAgentPreview 加 try/catch+logDiagnostic 三行（#107 尾巴）"
+  ],
+  "refs": ["报告P-113-PARTIAL", "未移植项文档§1", "设计§3.3"],
+  "regressionWatch": ["#50"],
+  "effortDays": 1.5,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构设计.md"
+ },
+ {
+  "id": "ST-T303",
+  "package": "P3-对齐上游",
+  "title": "补丁治理升级：4 个私有 cron 补丁补内容级断言 + 19 个上游新补丁裁决",
+  "milestone": "M3",
+  "dependsOn": ["ST-T301"],
+  "sourceFiles": [
+    "scripts/openclaw-plugin-patches/dingtalk.cjs",
+    "src/main/libs/openclawPatches/v20260801UpgradeDecisions.test.ts",
+    "scripts/patches/v2026.8.1/"
+  ],
+  "newFiles": [],
+  "exports": [],
+  "testFiles": ["src/main/libs/openclawPatches/v20260801UpgradeDecisions.test.ts"],
+  "testCommands": [
+    "npx vitest run src/main/libs/openclawPatches/"
+  ],
+  "acceptance": [
+    "4 个无内容级断言的私有 cron 补丁（announce-delivery-notice / on-demand-skill-filter / recent-run-no-restate / none-no-outbound-messaging）补 expectPatchContains + 引擎侧行为测试（#39 footer 断言已在 ST-T013 完成，此处补齐其余三个）",
+    "19 个上游新补丁按域裁决：windows-process-identity、live-edit-diff-partial-args 与本地补丁同域需人工逐个判；其余按 README 台账登记采纳/不采纳及理由"
+  ],
+  "refs": ["报告P-19-PARTIAL", "设计§3.3"],
+  "regressionWatch": [],
+  "effortDays": 1,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构设计.md"
+ },
+ {
+  "id": "ST-T304",
+  "package": "P3-对齐上游",
+  "title": "上游 PR：expectedConfigRevision 同病 + Stop 空壳（上游也是 No-op）",
+  "milestone": "M3",
+  "dependsOn": ["ST-T205", "ST-T103"],
+  "sourceFiles": [],
+  "newFiles": [],
+  "exports": [],
+  "testFiles": [],
+  "testCommands": [],
+  "acceptance": [
+    "向上游 netease-youdao/LobsterAI 提两个 PR：①expectedConfigRevision 乐观锁全仓不用的修复经验（本仓 ST-T205 落地后的移植版）；②Stop 空壳的 tasks.cancel 接线方案（上游 design.md 同标 No-op）",
+    "PR 描述引用本仓实现锚点；不合并上游任何与本仓私有行为冲突的改动"
+  ],
+  "refs": ["报告§5.1", "设计§3.3"],
+  "regressionWatch": [],
+  "effortDays": 0.5,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构设计.md"
+ }
+]

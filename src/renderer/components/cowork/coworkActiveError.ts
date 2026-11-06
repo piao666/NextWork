@@ -242,6 +242,13 @@ export const isCoworkErrorBearingMessage = (message: CoworkMessage): boolean => 
 const CONVERSATION_ONLY_ERROR_KEYS: ReadonlySet<string> = new Set<string>([
   CoworkErrorI18nKey.CronRateLimitExhausted,
   /**
+   * BUG-004（2026-11-03）：超时自动重试额度用尽 —— 与上面限流那条同构的**告知**：
+   * 客户端已经把能做的（3 次同模型重跑）做完了，本轮失败与报错原文早由各自的出口
+   * 落过；顶上再挂一颗「重试」只会把同一堵墙撞第四次。留在对话流里（形态与理由
+   * 同 CronRateLimitExhausted，详见其注释与 surfaceCronTimeoutRetriesExhausted）。
+   */
+  CoworkErrorI18nKey.CronTimeoutRetriesExhausted,
+  /**
    * 定时任务跑完了、正文也产出了，**只有投递没成功**：目标渠道未启用/未配置，
    * 引擎原文 `Unsupported channel: <channelId>`（2026-10-20 补）。
    *

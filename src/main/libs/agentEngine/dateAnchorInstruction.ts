@@ -37,6 +37,32 @@ const formatUpcomingWeekdays = (now: Date): string[] => {
   return lines;
 };
 
+// 「周X → 日期」反向索引，与引擎路径（openclawLocalTimeContextPrompt 的
+// formatWeekdayToDateIndex）同一套口径，两张表必须同时存在。
+// 2026-11-04 线上实测：正表在手模型仍把「周五」算成 11/7（实为 11/6），因为正表
+// 回答的是「哪天是周五」，而这一轮要的是「周五是哪天」——反查不给就得它自己算。
+const WEEKDAY_SHORT = ['日', '一', '二', '三', '四', '五', '六'];
+
+const formatWeekdayToDateIndex = (now: Date): string[] => {
+  const lines: string[] = [];
+  const baseYear = now.getFullYear();
+  const baseMonth = now.getMonth() + 1;
+  const baseDate = now.getDate();
+  const todayDow = new Date(Date.UTC(baseYear, baseMonth - 1, baseDate)).getUTCDay();
+  const mondayOffset = todayDow === 0 ? -6 : 1 - todayDow;
+  for (let weekIndex = 0; weekIndex < 2; weekIndex += 1) {
+    for (let dayIndex = 0; dayIndex < 7; dayIndex += 1) {
+      const offset = mondayOffset + weekIndex * 7 + dayIndex;
+      const cursor = new Date(Date.UTC(baseYear, baseMonth - 1, baseDate + offset));
+      const date = `${cursor.getUTCFullYear()}-${pad2(cursor.getUTCMonth() + 1)}-${pad2(cursor.getUTCDate())}`;
+      const prefix = weekIndex === 0 ? '本周' : '下周';
+      const tag = offset === 0 ? '（今天）' : '';
+      lines.push(`  ${prefix}${WEEKDAY_SHORT[cursor.getUTCDay()]} ${date}${tag}`);
+    }
+  }
+  return lines;
+};
+
 export const buildDateAnchorInstruction = (now: Date = new Date()): string => {
   const date = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
   const weekday = WEEKDAY_NAMES[now.getDay()];
@@ -44,5 +70,7 @@ export const buildDateAnchorInstruction = (now: Date = new Date()): string => {
     `[Date anchor] 今天是 ${date} ${weekday}。涉及日期/星期的换算一律以本行为准，不要凭记忆推。`,
     '[Date anchor] 未来两周日期与星期的对照表——照抄，不要自己推算：',
     ...formatUpcomingWeekdays(now),
+    '[Date anchor] 本周与下周「周X → 日期」反查表——用户说「周五」「下周二」时照抄这里的日期，不要自己推算：',
+    ...formatWeekdayToDateIndex(now),
   ].join('\n');
 };

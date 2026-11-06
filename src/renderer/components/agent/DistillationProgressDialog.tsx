@@ -89,6 +89,10 @@ export default function DistillationProgressDialog({ job, onBackground, inline =
             <strong>{i18nService.t(`distillation.copy.${copy}.subject`)}</strong>{i18nService.t('distillation.copy.suffix')}</>}
       </p>
       <p className="distillation-state-subtitle">{i18nService.t(`distillation.copy.${copy}.subtitle`)}</p>
+      {job?.longMaterial && <p className="distillation-state-subtitle">{i18nService.t('distillation.longMaterial')
+        .replace('{characters}', String(job.longMaterial.sourceCharacters))
+        .replace('{batches}', String(job.longMaterial.batches))
+        .replace('{ignored}', String(job.longMaterial.ignored))}</p>}
     </div>
     <button className="distillation-state-continue" type="button" onClick={onBackground}>
       {i18nService.t('distillation.continueInBackground')}

@@ -1,4 +1,5 @@
 import { parseAssistantInlineThinking } from './assistantVisibleText';
+import { stripModelStopMarkerTail } from '../../shared/branding/modelStopMarkers';
 
 const isRecord = (value: unknown): value is Record<string, unknown> => (
   Boolean(value && typeof value === 'object' && !Array.isArray(value))
@@ -177,20 +178,26 @@ const findAssistantCodeRegions = (text: string): Array<[number, number]> => {
 };
 
 export function stripToolCallXmlFromAssistantText(text: string): string {
-  if (!text || !TOOL_CALL_XML_QUICK_RE.test(text)) return text;
-  const codeRegions = findAssistantCodeRegions(text);
+  // 先剥模型泄出的 RL 停止标记（<PUNISH_STOP>，见 modelStopMarkers.ts 文件头）。
+  // 必须放在下面的 quick-re 短路之前：停止标记文本不含工具调用字样，短路会
+  // 把它原样放过。放在这里意味着正文五条来路、thinking、子代理、cron 回灌
+  // 全部被盖住 —— 这些来路全都汇到本函数。
+  // 短路分支保持「干净文本原样返回」的既有行为，不加 trim。
+  const source = stripModelStopMarkerTail(text);
+  if (!source || !TOOL_CALL_XML_QUICK_RE.test(source)) return source;
+  const codeRegions = findAssistantCodeRegions(source);
   const isInsideCode = (index: number): boolean =>
     codeRegions.some(([start, end]) => index >= start && index < end);
 
   let result = '';
   let cursor = 0;
-  for (const match of text.matchAll(TOOL_CALL_XML_RE)) {
+  for (const match of source.matchAll(TOOL_CALL_XML_RE)) {
     const start = match.index ?? 0;
     if (isInsideCode(start)) continue;
-    result += text.slice(cursor, start);
+    result += source.slice(cursor, start);
     cursor = start + match[0].length;
   }
-  result += text.slice(cursor);
+  result += source.slice(cursor);
   return result.trim();
 }
 

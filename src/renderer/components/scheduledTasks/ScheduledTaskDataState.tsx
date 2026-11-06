@@ -43,7 +43,11 @@ const ScheduledTaskDataState: React.FC<ScheduledTaskDataStateProps> = ({
   const label =
     status === ScheduledTaskDataStatus.Starting
       ? i18nService.t('scheduledTasksServiceStarting')
-      : i18nService.t('scheduledTasksLoading');
+      : status === ScheduledTaskDataStatus.Retrying
+        // 失败过一次、后台正在自己补火：与普通 Loading 分开一句话，否则用户看到的
+        // 只是同一句「正在加载」空转几分钟，会以为卡死或没人管。
+        ? i18nService.t('scheduledTasksAutoRetrying')
+        : i18nService.t('scheduledTasksLoading');
 
   return (
     <div className="flex flex-col items-center justify-center py-16 text-center">

@@ -4,7 +4,15 @@ import { createPortal } from 'react-dom';
 import { useSelector } from 'react-redux';
 
 import { selectIsPostpaidEnterpriseAccount } from '../../features/enterpriseAccount/selectors';
+import {
+  LocalFileRescueProvider,
+  useLocalFileRescueResolver,
+} from '../../providers/LocalFileRescueProvider';
 import { collectSessionArtifacts, loadDetectedFileArtifact } from '../../services/artifactDetection';
+import {
+  collectRescueSourcePaths,
+  parseWrittenPathReceipts,
+} from '../../services/artifactPathRescue';
 import { i18nService } from '../../services/i18n';
 import { type Artifact, PREVIEWABLE_ARTIFACT_TYPES } from '../../types/artifact';
 import type { CoworkMessage, CoworkSession } from '../../types/cowork';
@@ -14,6 +22,7 @@ import {
   buildConversationTurns,
   buildDisplayItems,
   getTurnMessageIds,
+  sliceMessagesForCronRun,
 } from '../cowork/messageDisplayUtils';
 import UserMessageItem from '../cowork/UserMessageItem';
 import { formatDateTime, formatScheduledTaskRunError, stripCronMetadataPrefix } from './utils';
@@ -25,8 +34,21 @@ interface RunSessionModalProps {
   runStartedAt?: string | null;
   sessionId?: string | null;
   sessionKey?: string | null;
+  /**
+   * 引擎 CronRunLogEntry.runId（经 ScheduledTaskRun.runId 透传）。
+   * cron 任务复用同一个 session，整份会话消息叠着所有轮次；弹窗靠它把消息
+   * 切片成「本轮 run」的那一段（见 messageDisplayUtils.sliceMessagesForCronRun）。
+   * 老记录缺席时切片退回时间戳就近锚定，再不行维持整会话旧行为。
+   */
+  runId?: string | null;
   runSummary?: string | null;
   runError?: string | null;
+  /** BUG-004 超时判定证据：本条 run 的时长。引擎洗掉原文的超时失败靠它翻回
+   *  超时文案（ScheduledTaskErrorEvidence）。跨任务列表调用方拿不到 timeoutSeconds，
+   *  省略时判据按引擎缺省 3600s 处理。 */
+  runDurationMs?: number | null;
+  /** 任务 payload 的 agentTurn timeoutSeconds；跨任务列表调用方可省略。 */
+  runTimeoutSeconds?: number | null;
   onClose: () => void;
 }
 
@@ -66,8 +88,11 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
   runStartedAt,
   sessionId,
   sessionKey,
+  runId,
   runSummary,
   runError,
+  runDurationMs,
+  runTimeoutSeconds,
   onClose,
 }) => {
   const isPostpaid = useSelector(selectIsPostpaidEnterpriseAccount);
@@ -81,8 +106,14 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
   // target (delivery failures of no-target jobs are downgraded to success in
   // the main process) or real run failures — both are worth showing.
   const runFallbackContent = useMemo(
-    () => runSummary?.trim() || formatScheduledTaskRunError(runError) || '',
-    [runError, runSummary],
+    () =>
+      runSummary?.trim()
+        || formatScheduledTaskRunError(runError, {
+          durationMs: runDurationMs,
+          timeoutSeconds: runTimeoutSeconds,
+        })
+        || '',
+    [runError, runDurationMs, runTimeoutSeconds, runSummary],
   );
 
   const loadSession = useCallback(async (isRetry = false): Promise<boolean> => {
@@ -204,9 +235,20 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
     }
   };
 
+  // 先按 run 切片再清洗：cron 任务复用同一个 session，整份 messages 叠着所有轮次
+  // （2026-11-05 报障「点一条历史出来一大堆重复」）。切片锚点见
+  // sliceMessagesForCronRun 的注释；锚不中时返回原数组，退回旧行为。
+  const runStartedAtMs = useMemo(
+    () => (runStartedAt ? Date.parse(runStartedAt) : null),
+    [runStartedAt],
+  );
+  const slicedMessages = useMemo(
+    () => sliceMessagesForCronRun(session?.messages ?? [], runId, runStartedAtMs),
+    [session?.messages, runId, runStartedAtMs],
+  );
   const cleanedMessages = useMemo(
-    () => cleanRunMessages(session?.messages ?? []),
-    [session?.messages],
+    () => cleanRunMessages(slicedMessages),
+    [slicedMessages],
   );
   const displayItems = useMemo(() => buildDisplayItems(cleanedMessages), [cleanedMessages]);
   const turns = useMemo(() => buildConversationTurns(displayItems), [displayItems]);
@@ -267,7 +309,20 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
     return Number.isFinite(date.getTime()) ? formatDateTime(date) : null;
   }, [runStartedAt]);
 
+  // 同名文件兜底（与主会话视图同一份判据，见 services/artifactPathRescue.ts）：
+  // 定时任务轮次的回复同样是模型手写链接，同样会把中文目录编码编错。
+  const localFileRescuePaths = useMemo(() => {
+    const receiptPaths: string[] = [];
+    for (const message of cleanedMessages) {
+      if (message.type !== 'tool_result' || !message.content) continue;
+      receiptPaths.push(...parseWrittenPathReceipts(message.content));
+    }
+    return collectRescueSourcePaths(runArtifacts, receiptPaths);
+  }, [cleanedMessages, runArtifacts]);
+  const localFileRescueResolver = useLocalFileRescueResolver(localFileRescuePaths);
+
   const modal = (
+    <LocalFileRescueProvider resolver={localFileRescueResolver}>
     <div
       className="fixed inset-0 z-[9999] flex items-center justify-center"
       onClick={onClose}
@@ -380,6 +435,7 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
         </div>
       </div>
     </div>
+    </LocalFileRescueProvider>
   );
 
   if (typeof document === 'undefined') {

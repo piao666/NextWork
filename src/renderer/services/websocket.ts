@@ -2,6 +2,7 @@ import { AuthNotificationType, AuthWebSocketEvent } from '@shared/auth/constants
 import { SessionProbeStatus, WebSocketRecoveryPolicy } from '@shared/auth/sessionRecovery';
 import { Client } from '@stomp/stompjs';
 
+import { EmployeeNotificationType, employeeUpdateDedupKey } from './employeeUpdateNotification';
 import { getWebSocketUrl } from './endpoints';
 
 // WebSocket 消息类型
@@ -90,17 +91,18 @@ class WebSocketService {
       const data = JSON.parse(msg.body);
       
       // 生成消息唯一 ID：优先使用 STOMP message-id，否则用 type + 业务 ID
-      const messageId = msg.headers['message-id'] || 
-        `${data.type}_${data.data?.departmentId || data.data?.employeeId || data.data?.id || Date.now()}`;
+      const messageId = msg.headers['message-id'] || (data.type === EmployeeNotificationType.Update
+        ? employeeUpdateDedupKey(data)
+        : `${data.type}_${data.data?.departmentId || data.data?.employeeId || data.data?.id || Date.now()}`);
       
       // P1: 幂等性检查，防止重复消息
-      if (this.recentMessages.has(messageId)) {
+      if (messageId && this.recentMessages.has(messageId)) {
         console.debug(`[WebSocket] 重复消息已跳过 (${messageSource}):`, messageId);
         return null;
       }
       
       // 添加到去重缓存
-      this.recentMessages.add(messageId);
+      if (messageId) this.recentMessages.add(messageId);
       
       // FIFO 清理，防止 Set 无限增长
       if (this.recentMessages.size > this.MAX_DEDUP_CACHE) {
@@ -118,6 +120,11 @@ class WebSocketService {
   }
 
   private rememberEmployeeUpdate(data: any) {
+    console.log('[EmployeeUpdate] Notification received', {
+      employeeId: data?.employeeId ?? data?.id,
+      employeeIds: data?.employeeIds,
+      updateTime: data?.updateTime,
+    });
     if (data && typeof data.employeeId === 'number') {
       this.pendingEmployeeUpdateIds.add(data.employeeId);
       return;
@@ -151,16 +158,36 @@ class WebSocketService {
     console.log('[WebSocket] URL:', wsUrl);
     
     // P0: 对 token 进行 URL 编码，防止特殊字符导致后端解析失败
-    const encodedToken = encodeURIComponent(token);
-    console.log('[WebSocket] Token 已编码');
-    
-    const fullWsUrl = `${wsUrl}?token=${encodedToken}`;
+    const buildUrl = (value: string) => `${wsUrl}?token=${encodeURIComponent(value)}`;
+
+    const fullWsUrl = buildUrl(token);
     console.log('[WebSocket] 完整连接 URL (不含token):', wsUrl + '?token=***');
     
     this.allowReconnect = true;
     const isCurrentConnection = () => this.allowReconnect && this.client === client;
     const client = new Client({
       brokerURL: fullWsUrl,
+      // 主进程的 passive refresh 只把新 token 写进 sqlite，不推给渲染层；
+      // 渲染层手里的 userConfig.userInfo.token 可能已经过期。于是首跳必 1006，
+      // STOMP 内部重连又是同一个 brokerURL，只能靠第 5 次失败后的
+      // recoverConnection 会话探测换 token —— 表现为「败 5 次、等 6 秒才连上」。
+      // stompjs 7.3 每次 _connect 都会先 await beforeConnect 再读 brokerURL
+      // （client.js:422 / 525），所以在这里取一次主进程的最新 token 即可。
+      beforeConnect: async (target) => {
+        if (!isCurrentConnection()) return;
+        try {
+          const latest = await window.electron?.auth?.getAccessToken?.();
+          if (!latest || !isCurrentConnection()) return;
+          const next = buildUrl(latest);
+          if (next === target.brokerURL) return;
+          target.brokerURL = next;
+          // 只记事实、不记 token：看到这行就说明主进程那份和渲染层手里那份
+          // 确实不一样，按新的重连；看不到就说明首跳时还来得及，或主进程也没换。
+          this.logLifecycle('beforeConnect: swapped in the latest access token');
+        } catch (error) {
+          console.warn('[WebSocket] 取最新 token 失败，沿用当前 token:', error);
+        }
+      },
       // P2: 重连 jitter，避免滚动重启时所有客户端同时重连造成惊群效应
       reconnectDelay: this.retryDelayMs + Math.random() * 1000,
       connectionTimeout: WebSocketRecoveryPolicy.ConnectionTimeoutMs,
@@ -188,7 +215,7 @@ class WebSocketService {
           this.notifyListeners('broadcast', data);
           
           // 如果是员工内容更新通知，触发特定监听器
-          if (data.type === 'EMPLOYEE_UPDATE') {
+          if (data.type === EmployeeNotificationType.Update) {
             console.log('[WebSocket] 广播中检测到员工内容更新，触发 employee-update 事件');
             console.log('[WebSocket] data.data 详细内容:', JSON.stringify(data.data, null, 2));
             this.rememberEmployeeUpdate(data.data);
@@ -256,7 +283,7 @@ class WebSocketService {
           }
           
           // 如果是员工更新通知，触发特定监听器
-          if (data.type === 'EMPLOYEE_UPDATE') {
+          if (data.type === EmployeeNotificationType.Update) {
             console.log('[WebSocket] 个人通知中检测到员工更新');
             this.rememberEmployeeUpdate(data.data);
             this.notifyListeners('employee-update', data.data);

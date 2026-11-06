@@ -1,7 +1,7 @@
 import { spawn, spawnSync } from 'child_process';
 import { randomUUID } from 'crypto';
 import { app, BrowserWindow } from 'electron';
-import { existsSync, readFileSync, rmSync } from 'fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { join } from 'path';
 
@@ -17,6 +17,7 @@ import {
   dingtalkAuthWebPreferences,
   registerDingtalkAuthCloseChannel,
 } from './dingtalkAuthWindow';
+import { removeDirTreeSafelyAsync } from './removeDirTreeSafely';
 
 // ── dws（钉钉工作台 CLI）按需安装 ────────────────────────────────────────
 //
@@ -39,7 +40,7 @@ const DWS_KEYCHAIN_MIN_VERSION = '1.0.53';
 const NPM_REGISTRY = 'https://registry.npmmirror.com';
 const INSTALL_TIMEOUT_MS = 5 * 60 * 1000;
 
-export { DWS_PACKAGE_VERSION, DWS_KEYCHAIN_MIN_VERSION, NPM_REGISTRY };
+export { DWS_KEYCHAIN_MIN_VERSION, DWS_PACKAGE_VERSION, NPM_REGISTRY };
 
 export interface DingtalkDwsCheckResult {
   /** dws 是否可用（已装好或已在 PATH 上） */
@@ -581,20 +582,26 @@ export async function runDingtalkCliLogin(): Promise<DingtalkCliLoginResult> {
       env: invocation.env,
     });
     child.unref?.();
+    coworkLog('INFO', 'dingtalk-dws', 'dws auth login launched, polling auth status');
+    // 浏览器授权这条路 dws 同样可能弹原生授权确认窗（同样被前台锁压底），照抬。
+    const raiser = startDwsAuthWindowRaiser(DINGTALK_CLI_LOGIN_TIMEOUT_MS);
+    try {
+      const deadline = Date.now() + DINGTALK_CLI_LOGIN_TIMEOUT_MS;
+      while (Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 2000));
+        clearDingtalkDwsAuthCache();
+        if (getDingtalkDwsAuth().authenticated) {
+          coworkLog('INFO', 'dingtalk-dws', 'dws auth login completed');
+          return { success: true, authenticated: true };
+        }
+      }
+      return { success: false, code: 'timeout', message: 'CLI 授权超时，请关闭浏览器窗口后重试' };
+    } finally {
+      raiser?.stop();
+    }
   } catch (error) {
     return { success: false, code: 'error', message: error instanceof Error ? error.message : '启动 dws 授权失败' };
   }
-  coworkLog('INFO', 'dingtalk-dws', 'dws auth login launched, polling auth status');
-  const deadline = Date.now() + DINGTALK_CLI_LOGIN_TIMEOUT_MS;
-  while (Date.now() < deadline) {
-    await new Promise(resolve => setTimeout(resolve, 2000));
-    clearDingtalkDwsAuthCache();
-    if (getDingtalkDwsAuth().authenticated) {
-      coworkLog('INFO', 'dingtalk-dws', 'dws auth login completed');
-      return { success: true, authenticated: true };
-    }
-  }
-  return { success: false, code: 'timeout', message: 'CLI 授权超时，请关闭浏览器窗口后重试' };
 }
 
 /** 定位内置 npm-cli.js：包内 app.asar.unpacked/node_modules/npm 或开发态项目 node_modules。 */
@@ -615,14 +622,42 @@ function resolveNpmCliJs(): string | null {
  * - 已可用（userData 已装 / PATH 已有）→ 秒回 present:true。
  * - 缺失 → 用 ELECTRON_RUN_AS_NODE=1 跑内置 npm-cli.js install --prefix 进 userData。
  * 失败不抛异常，以 present:false 返回（A 轨不依赖 dws，连接流程应继续）。
+ *
+ * presence 判据必须是「.bin 启动器存在 **且** 包内 js 入口存在」双层校验，
+ * 不能只看 .bin/dws.cmd（2026-11-03 线上事故）：npm EPERM 半途而废会留下
+ * 「.cmd 在、bin/dws.js 缺」的半残包，单查 .cmd 就 skip install，残包永远
+ * 不会被重装，B 轨授权从此每次 MODULE_NOT_FOUND（dws already available 这条
+ * 日志在那种现场是假阳性，不是健康证据）。
  */
 export async function ensureDingtalkDws(
   onMessage?: (message: string) => void,
 ): Promise<DingtalkDwsCheckResult> {
-  // 内置锁定版已装 → 直接可用（无需探测 PATH）。
+  // 内置锁定版已装 → 直接可用（无需探测 PATH）。但 .bin 只是 npm 的启动器 shim，
+  // 真正的运行入口是包内 js——两者都在才算装好；只有 .cmd 的半残包走清场重装。
   if (existsSync(getDwsBinaryPath())) {
-    coworkLog('INFO', 'dingtalk-dws', 'dws already available, skip install');
-    return { present: true, installed: false, message: 'dws 已就绪' };
+    const jsEntry = resolveDwsJsEntry();
+    if (jsEntry) {
+      coworkLog('INFO', 'dingtalk-dws', 'dws already available, skip install');
+      return { present: true, installed: false, message: 'dws 已就绪' };
+    }
+    // 2026-11-03 线上（客户机 12315）：npm EPERM 留下半残包 + 旧判据只查 .cmd
+    // → 永不重装 → B 轨授权死循环。入口缺失绝不能当 present 放行。
+    coworkLog(
+      'WARN',
+      'dingtalk-dws',
+      `dws 安装不完整（${getDwsBinaryPath()} 存在但包内 js 入口缺失），清理后重装 · dir=${getDwsToolsDir()}`,
+    );
+    onMessage?.('检测到钉钉工作台 CLI 安装损坏，正在自动修复…');
+    // 残包要清干净再装：npm install --prefix 对既有残树只做增量修补，修不齐
+    // 缺文件。走 removeDirTreeSafely（lstat 只 unlink 不进入，杜绝 junction 逃逸）。
+    await removeDwsToolsDir();
+    if (existsSync(getDwsToolsDir())) {
+      // 清不干净（文件被占用）就直接重装大概率复发 EPERM，先明说，别让用户
+      // 在「修复中」的无声死循环里等。
+      const msg = 'dws 修复失败：安装目录被占用无法清理，请关闭其他程序后重试（必要时重启应用）';
+      coworkLog('ERROR', 'dingtalk-dws', `残包清理失败（EPERM/占用），放弃本次重装 · dir=${getDwsToolsDir()}`);
+      return { present: false, installed: false, message: msg };
+    }
   }
   // PATH 上有 dws：仅当它是新版（>=1.0.53，keychain/DPAPI 存储）才当「可用」跳过；
   // 旧版（<1.0.53，读 ~/.dws/.data 文件式令牌）不能省——继续装内置锁定版，
@@ -651,6 +686,15 @@ export async function ensureDingtalkDws(
   return dwsInstallInFlight;
 }
 
+/**
+ * 清掉 dws-tools 安装目录（重装前清场）。
+ * 必须走 removeDirTreeSafely：rmSync(recursive) 会跟着 junction 走进目标，
+ * 万一树里出现指回别处的链接就是第二个 2026-09-26「删插件变成删引擎」事故。
+ */
+async function removeDwsToolsDir(): Promise<void> {
+  await removeDirTreeSafelyAsync(getDwsToolsDir());
+}
+
 /** 用内置 Electron Node + npm 把锁定版 dws 装进 userData/dws-tools 的实际安装体。 */
 async function installBundledDws(
   onMessage?: (message: string) => void,
@@ -663,6 +707,15 @@ async function installBundledDws(
   }
 
   const prefixDir = getDwsToolsDir();
+  // 安装前置清场：把上一轮（可能半残的）安装树先删掉，保证 npm 面对的是干净
+  // prefix——增量修补修不齐缺文件。清不干净（EPERM/占用）别硬跑 npm：多半复发
+  // 同样的半残，先给用户可读的失败提示，排查线索在日志。
+  await removeDwsToolsDir();
+  if (existsSync(prefixDir)) {
+    const msg = 'dws 安装失败：安装目录被占用，请关闭其他程序后重试（必要时重启应用）';
+    coworkLog('ERROR', 'dingtalk-dws', `安装前清场失败（EPERM/占用），放弃 npm install · dir=${prefixDir}`);
+    return { present: false, installed: false, message: msg };
+  }
   coworkLog('INFO', 'dingtalk-dws', `Installing ${DWS_PACKAGE}@${DWS_PACKAGE_VERSION} -> ${prefixDir}`);
   onMessage?.(`未检测到钉钉工作台 CLI，正在自动下载（首次约几十秒）…`);
 
@@ -730,15 +783,185 @@ async function installBundledDws(
     return { present: false, installed: false, message: '工作台 CLI 下载失败' };
   }
 
+  // 安装成功的校验也必须双层：.bin 启动器 + 包内 js 入口，缺一不可。npm 的
+  // cleanup 阶段可能在 install 报错前就 unlink 掉部分文件（2026-11-03 现场：
+  // .cmd 留着、bin/dws.js 没了），只查 .cmd 会把残包当成功交付。
   if (!existsSync(getDwsBinaryPath())) {
     const msg = 'dws 下载完成但未生成可执行文件';
     coworkLog('ERROR', 'dingtalk-dws', msg);
     return { present: false, installed: false, message: msg };
   }
+  const jsEntry = resolveDwsJsEntry();
+  if (!jsEntry) {
+    const msg = 'dws 下载完成但包体不完整（入口文件缺失），请重试连接';
+    coworkLog(
+      'ERROR',
+      'dingtalk-dws',
+      `安装后校验失败：.bin 存在但 js 入口缺失 · dir=${getDwsToolsDir()} · tail=${(result.output || '').trim().slice(-300)}`,
+    );
+    return { present: false, installed: false, message: msg };
+  }
 
-  coworkLog('INFO', 'dingtalk-dws', `dws installed to ${getDwsBinaryPath()}`);
+  coworkLog('INFO', 'dingtalk-dws', `dws installed to ${getDwsBinaryPath()} (entry=${jsEntry})`);
   onMessage?.('钉钉工作台 CLI 就绪');
   return { present: true, installed: true, message: `dws ${DWS_PACKAGE_VERSION} 已就绪（B 轨技能可用）` };
+}
+
+// ── dws 原生授权确认窗层级抬升（win32）───────────────────────────────
+//
+// 现象（ARM 客户机 2026-11-03 实测）：dws auth login 运行期间，dws.exe（Go +
+// lxn/walk 原生 Win32 GUI）会自己弹一个「DingTalk-Workspace」授权确认小窗（含
+// 「取消登录」按钮）。dws 是我们用 windowsHide 拉起的后台进程，拿不到 Windows
+// 前台激活权（前台锁），这个窗一建出来就落在 Z 序最底部——压在 NextWork 主窗
+// 等一切应用之下，客户看到的就是「点授权/点头像没反应」。二进制里没有能抑制
+// 该原生窗的旗标（只有 no-browser / recommend），只能反着来：login 运行期间用
+// PowerShell 轮询枚举顶层窗口，凡标题含 DingTalk-Workspace 的一律抬到前台。
+//
+// 细节约束：
+// - 每个窗口句柄只抬一次，不跟用户抢焦点：用户主动把它切到后面后不再掀回来；
+//   弹窗重新出现（新句柄）会再抬。
+// - 直接 SetForegroundWindow 可能被前台锁拒（调用方是后台拉起的进程树），失败时
+//   先合成一次 Alt 键事件再试（Windows 前台锁的标准绕法）。
+// - 抬升事件追加到脚本同目录的 raise_dws_auth_window.log，联调时对时间线用。
+// - 只匹配 DingTalk-Workspace（客户机实测的窗体标题）。我们自己的授权窗标题是
+//   「钉钉工作台授权」，不会误抬。
+const DWS_WINDOW_RAISE_TITLE = 'DingTalk-Workspace';
+
+// PowerShell 脚本体。刻意纯 ASCII：避免任何编码坑（无 BOM / UTF-16 往返）。
+// C# 侧用 C#2 匿名委托（不用 lambda）：Add-Type 走 .NET Framework 的 csc，按旧
+// 语言版本编译最稳。
+const DWS_WINDOW_RAISE_PS1 = String.raw`param([int]$TimeoutSec = 300)
+$ErrorActionPreference = 'SilentlyContinue'
+if (-not ('WinRaise' -as [type])) {
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Collections.Generic;
+public class WinRaise {
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr lp);
+  public delegate bool EnumProc(IntPtr h, IntPtr lp);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder sb, int max);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+  public static List<IntPtr> Collect(string part) {
+    List<IntPtr> found = new List<IntPtr>();
+    EnumWindows(delegate(IntPtr h, IntPtr lp) {
+      if (!IsWindowVisible(h)) return true;
+      StringBuilder sb = new StringBuilder(256);
+      GetWindowText(h, sb, 256);
+      if (sb.ToString().IndexOf(part, StringComparison.OrdinalIgnoreCase) >= 0) found.Add(h);
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
+  public static bool TryForeground(IntPtr h) {
+    if (SetForegroundWindow(h)) return true;
+    keybd_event(0x12, 0, 0, UIntPtr.Zero);
+    bool ok = SetForegroundWindow(h);
+    keybd_event(0x12, 0, 2, UIntPtr.Zero);
+    return ok;
+  }
+}
+'@
+}
+$deadline = (Get-Date).AddSeconds($TimeoutSec)
+$raised = New-Object 'System.Collections.Generic.HashSet[long]'
+$logPath = Join-Path $PSScriptRoot 'raise_dws_auth_window.log'
+while ((Get-Date) -lt $deadline) {
+  foreach ($h in [WinRaise]::Collect('DingTalk-Workspace')) {
+    $key = [long]$h
+    if ($raised.Contains($key)) { continue }
+    if ([WinRaise]::IsIconic($h)) { [void][WinRaise]::ShowWindow($h, 9) }
+    [void][WinRaise]::TryForeground($h)
+    [void]$raised.Add($key)
+    try { Add-Content -Path $logPath -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' raised hwnd=' + $h) -Encoding UTF8 } catch {}
+  }
+  Start-Sleep -Milliseconds 700
+}
+`;
+
+let dwsWindowRaiserScriptPath: string | null | undefined;
+
+/** 把抬升脚本落进 userData/bin（跟 skill_windows_hide.cjs 同目录），落盘一次后缓存。 */
+function ensureDwsWindowRaiserScript(): string | null {
+  if (process.platform !== 'win32') return null;
+  if (dwsWindowRaiserScriptPath !== undefined) return dwsWindowRaiserScriptPath;
+  try {
+    const dir = join(app.getPath('userData'), 'bin');
+    mkdirSync(dir, { recursive: true });
+    const scriptPath = join(dir, 'raise_dws_auth_window.ps1');
+    writeFileSync(scriptPath, DWS_WINDOW_RAISE_PS1, 'utf8');
+    dwsWindowRaiserScriptPath = scriptPath;
+    return scriptPath;
+  } catch (error) {
+    coworkLog(
+      'WARN',
+      'dingtalk-dws',
+      `授权弹窗抬升脚本写入失败：${error instanceof Error ? error.message : String(error)}`,
+    );
+    dwsWindowRaiserScriptPath = null;
+    return null;
+  }
+}
+
+/** 一个运行中的抬升器；stop() 杀掉轮询进程（幂等）。 */
+interface DwsAuthWindowRaiser {
+  stop(): void;
+}
+
+/**
+ * 启动窗口抬升轮询（win32 专属；其他平台直接返回 null）。
+ * durationMs 内每 700ms 扫一遍顶层窗口；返回的 raiser 由调用方在授权结束时 stop。
+ * 抬升失败不影响授权流程本身——最坏情况退回原状（窗仍压在下面）。
+ */
+function startDwsAuthWindowRaiser(durationMs: number): DwsAuthWindowRaiser | null {
+  const script = ensureDwsWindowRaiserScript();
+  if (!script) return null;
+  const timeoutSec = Math.ceil(durationMs / 1000);
+  // System32 下必有 Windows PowerShell（ARM64 Windows 也是原生件）；PATH 兜底。
+  const systemRoot = process.env.SystemRoot || 'C:\\Windows';
+  const psCandidates = [
+    join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    'powershell.exe',
+  ];
+  const psExe = psCandidates.find(c => c === 'powershell.exe' || existsSync(c));
+  try {
+    const child = spawn(
+      psExe ?? 'powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-TimeoutSec', String(timeoutSec)],
+      { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] },
+    );
+    // 脚本早死（Add-Type 失败等）必须留痕：否则「弹窗还是没抬起来」时无从排查。
+    let stderrText = '';
+    child.stderr?.on('data', (buf: Buffer) => { stderrText += buf.toString(); });
+    child.on('close', (code) => {
+      if (stderrText.trim()) {
+        coworkLog('WARN', 'dingtalk-dws', `授权弹窗抬升脚本退出 exit=${code ?? '?'} · stderr=${stderrText.trim().slice(0, 300)}`);
+      }
+    });
+    coworkLog(
+      'INFO',
+      'dingtalk-dws',
+      `授权弹窗抬升已启动（${timeoutSec}s 内轮询把「${DWS_WINDOW_RAISE_TITLE}」原生授权窗抬到前台）· script=${script}`,
+    );
+    return {
+      stop(): void {
+        try { child.kill(); } catch { /* already gone */ }
+      },
+    };
+  } catch (error) {
+    coworkLog(
+      'WARN',
+      'dingtalk-dws',
+      `授权弹窗抬升启动失败：${error instanceof Error ? error.message : String(error)}`,
+    );
+    return null;
+  }
 }
 
 // ── dws CLI 应用内授权 ─────────────────────────────────────────────
@@ -812,6 +1035,8 @@ export async function ensureDingtalkDwsAuth(
     let settled = false;
     let child: ReturnType<typeof spawn> | null = null;
     let authWindow: BrowserWindow | null = null;
+    // dws 原生授权确认窗的抬升轮询：与 child 同生命周期（settle 时一起收）。
+    let raiser: DwsAuthWindowRaiser | null = null;
     let output = '';
 
     const settle = (result: DingtalkDwsAuthResult): void => {
@@ -829,6 +1054,7 @@ export async function ensureDingtalkDwsAuth(
       if (child) {
         try { child.kill(); } catch { /* already gone */ }
       }
+      raiser?.stop();
       resolve(result);
     };
 
@@ -934,6 +1160,9 @@ export async function ensureDingtalkDwsAuth(
       settle({ authenticated: false, performed: true, message: `dws 授权启动失败：${error instanceof Error ? error.message : String(error)}` });
       return;
     }
+    // dws 进程已起：立刻开始轮询抬升它可能弹出的「DingTalk-Workspace」原生授权
+    // 确认窗（win32 前台锁把它压在所有应用下面，客户机表现为「点授权没反应」）。
+    raiser = startDwsAuthWindowRaiser(DWS_AUTH_LOGIN_TIMEOUT_MS);
 
     let urlOpened = false;
     const onData = (chunk: Buffer | string): void => {

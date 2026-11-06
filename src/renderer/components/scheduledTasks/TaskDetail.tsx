@@ -32,6 +32,7 @@ import {
   isEngineInternalSessionKey,
   isScheduledTaskModelUnavailable,
   resolveScheduledTaskErrorDetail,
+  type ScheduledTaskErrorEvidence,
 } from './utils';
 
 const lastRunStatusLabelKeys: Record<TaskStatus, string> = {
@@ -174,6 +175,13 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
 
   const lastStatus = task.state.lastStatus;
   const nextRunRelative = formatNextRunRelative(task.state.nextRunAtMs);
+  // BUG-004 超时判定证据：任务级 lastDurationMs + payload 配的 timeoutSeconds。
+  // 带上它，被引擎 chat 出口洗成「思考已完成，但没有输出内容」的超时失败会
+  // 改写成超时文案（真实成因 2026-11-03 定案：LLM request timed out 跑满墙钟）。
+  const taskErrorEvidence: ScheduledTaskErrorEvidence = {
+    durationMs: task.state.lastDurationMs,
+    timeoutSeconds: task.payload.kind === 'agentTurn' ? task.payload.timeoutSeconds : null,
+  };
   // Delivery failures of jobs WITHOUT an explicit channel target are already
   // downgraded (state.lastError null) in the main process; whatever lastError
   // survives belongs to jobs that picked a channel/conversation or real
@@ -182,7 +190,7 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
   // 友好文案之下的引擎原文（只有被替换过才有）。没有它时，一句「任务执行出错，
   // 请重试」就等于把失败原因彻底丢掉 —— 2026-09-27 用户就是找不到报错在哪。
   const errorDetail = showErrorBanner
-    ? resolveScheduledTaskErrorDetail(task.state.lastError)
+    ? resolveScheduledTaskErrorDetail(task.state.lastError, taskErrorEvidence)
     : null;
   const showConsecutiveWarning = task.state.consecutiveErrors >= 2;
   // Saved model no longer resolves against the current catalog: the next
@@ -379,7 +387,9 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
         </div>
         {showErrorBanner && (
           <div className="mt-3 break-words rounded-lg border border-red-500/20 bg-red-500/[0.06] px-3 py-2 text-xs leading-5 text-red-600 dark:text-red-400">
-            {sanitizeUserVisibleBrandText(formatScheduledTaskLastError(task.state.lastError ?? ''))}
+            {sanitizeUserVisibleBrandText(
+              formatScheduledTaskLastError(task.state.lastError ?? '', taskErrorEvidence),
+            )}
             {errorDetail && (
               <details className="mt-1.5">
                 <summary className="cursor-pointer text-muted transition-colors hover:text-secondary">

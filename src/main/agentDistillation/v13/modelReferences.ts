@@ -4,7 +4,7 @@ const storedReferencePattern = /^ev_[a-f0-9]{16}$/;
 const modelReferencePattern = /^(?:ev_[a-zA-Z0-9]+|ref_\d+)$/;
 const referenceSeparator = /[\s,，｜|;；]+/u;
 
-export const modelReferenceInstructions = '本次请求的来源编号已由程序转换为短编号 ref_1、ref_2 等。此协议优先于旧的 ev_ 示例：evidence 只选择当前来源清单中的完整 id，多条可用数组或｜连接。编号是不可修改的选项，不自行生成、缩写或猜测；程序会还原真实引用。其他字段和原文内容不得随编号改写。';
+export const modelReferenceInstructions = '本次请求的来源编号已由程序转换为短编号 ref_1、ref_2 等。此协议优先于旧的 ev_ 示例：evidence 只选择当前来源清单中的完整 id，多条可用数组或｜连接。若当前schema要求{id,quote}引用对象，则只在id字段使用短编号，quote仍为连续原文，不能将引用对象改成编号字符串。编号是不可修改的选项，不自行生成、缩写或猜测；程序会还原真实引用。其他字段和原文内容不得随编号改写。';
 
 export function createModelReferences(variables: Record<string, unknown>) {
   const toModel = new Map<string, string>();
@@ -31,6 +31,9 @@ export function createModelReferences(variables: Record<string, unknown>) {
     const evidencePatch = typeof item.path === 'string' && /\/evidence(?:\/\d+)?$/.test(item.path);
     return Object.fromEntries(Object.entries(item).map(([key, child]) => [key,
       key === 'id' && typeof child === 'string' ? mapping.get(child) ?? child
+        : key === 'label' && typeof child === 'string' && child === item.id ? mapping.get(child) ?? child
+        : key === 'reason' && typeof child === 'string' && mapping === fromModel
+          ? child.replace(/\bref_\d+\b/g, id => mapping.get(id) ?? id)
         : rewrite(child, mapping, key === 'evidence' || (key === 'value' && evidencePatch))]));
   };
   return {

@@ -16,7 +16,7 @@
  *    │        `billing`，会被账号表抢答（2026-10-27 客户机 37457abc 现场，
  *    │        理由见 classifyTurnRetryFailure 开头那段）
  *    ├─ 账号类（billing / auth / 登录 / 配额 / 余额）→ 停，如实报错
- *    ├─ 模型类（model not allowed / 已下架）→ 直接换模型（重试必然同败）
+ *    ├─ 模型类（model not allowed / 已下架 / 上游 endpoint 关了）→ 直接换模型（重试必然同败）
  *    └─ 其余任何报错（含空响应 / 5xx / stopReason=error / 未知形态）
  *          ├─ 本模型重试次数 < 3 → 退避等待 → 同模型重发
  *          └─ 次数用尽 → 换下一个候选（计数归零，新模型是新的 3 次）
@@ -273,6 +273,47 @@ export type TurnRetryEligibilityInput = {
    * 只能由客户端自己判定。判据见 looksLikeUnbackedFileWriteClaim。
    */
   unbackedFileWriteClaim?: boolean;
+  /**
+   * 输出长度上限截断（2026-11-03 客户机 95223 现场新增，用户口径原话
+   * 「哪怕是继续也是咱自己重试」—— 不让用户看到「点继续」的报错再手动救）：
+   * stopReason=length 且本轮**有实质部分输出**（模型写到一半被 max_tokens 掐断）。
+   *
+   * 引擎侧对 length 只贴一句提示就 complete（terminal-resolution），没有续跑；
+   * 主进程 handleChatFinal 的 stoppedByIncomplete 分支原先也直接落终态。这里接进
+   * 统一自愈预算：重发 buildTurnRecoveryPrompt 的「已完成的部分不要重复，从中断处
+   * 继续」—— 模型看到自己断在哪，接着写或改分块策略（线上会话 e4e6a3d1 用户手动
+   * 发「重新生成」后模型正是改分块写盘交付的；Anthropic 官方对 stop_reason=length
+   * 的 recipe 也是「部分输出回填 + continue」，同一模式）。
+   *
+   * 两个刻意限定：
+   *   - 只有 chat.final 的 stoppedByIncomplete 出口传这一位，且该出口已排除
+   *     「窗口写满、输出额度被夹到 1」的 noSpace 形态（重发同一份顶穿窗口的上下文
+   *     必然再撞一次，2026-10-14 诊断包 7edb406b 现场「继续」点一次弹回一次）；
+   *   - 引擎发起的轮次（cron/IM，无 resendPayload）不经过这里 —— 那半边由
+   *     CronJobService 的失败钩子兜底。
+   */
+  outputLengthTruncated?: boolean;
+  /**
+   * 上游把这个模型的 endpoint 关掉了（2026-11-05 客户机诊断包 058d3126）。
+   *
+   * 与 `stalledWithoutToolCall` 那一族**相反**：这个形态的错误文本是引擎合成的
+   * 通用模板，光看文本判不出来。上游直回
+   * `400 {"error":{"code":"InvalidEndpoint.ClosedEndpoint","message":"The request
+   * targeted an endpoint that is currently closed or temporarily unavailable."}}`，
+   * 引擎的 failover 层把 400 一律洗成 `failoverReason=format` +
+   * `LLM request failed: provider rejected the request schema or tool payload.`，
+   * 于是分类层说「请求内容异常」（与事实相反：请求内容没错，是那个模型的入口关了）。
+   *
+   * 不传这一位的后果（定时任务「菜品学习」15:00/15:15/15:30 三轮实证）：同模型
+   * 重试满 3 次、换一个同族模型再撞一次，白烧预算 —— 这条路对**这个模型**是关死的，
+   * 只有换模型能救。所以它归 `switch-now`（直接换，零重试）。
+   *
+   * 判据由**调用方**给出（proxy 在 main 进程里，本模块要保持纯函数可测）：
+   * 见 adapter 的 resolveEndpointClosedEvidence —— 它先要求 error 归成
+   * RequestParameterInvalid（引擎只在 400/schema 类失败上给这个 key），再读 proxy
+   * 保鲜窗口内的证据，三重收窄，不认裸文本。
+   */
+  endpointClosed?: boolean;
 };
 
 /**
@@ -334,6 +375,10 @@ export function classifyTurnRetryFailure(
     isSwitchImmediatelyStructural(input)
     || MODEL_REPLACEMENT_MARKERS.some((marker) => lowered.includes(marker))
     || isRetiredServerModelText(message)
+    // 上游把这个模型的 endpoint 关了（2026-11-05）：文本是引擎合成的 schema 模板，
+    // 判据只能由调用方从 proxy 证据给出 —— 见本类型 endpointClosed 的注释。
+    // 与上面三条同档：重试必然同败，换模型是唯一的解。
+    || input.endpointClosed === true
   ) {
     return 'switch-now';
   }
@@ -351,6 +396,12 @@ export function classifyTurnRetryFailure(
   //（现场用户追问后模型正是这么自愈的：「I didn't actually write the file to disk …
   // let me write it now」）。
   if (input.unbackedFileWriteClaim) return 'retryable';
+  // 输出长度上限截断（2026-11-03）：与承诺句同族 —— 引擎报 isError=false 时
+  // stopReason 拿到的是 length（不是 error），不传这一位会被判「形态未知」而直接
+  // 终态。它与 1022/1029 两条一样「明确属于这一轮没拿到结果」，按 2026-10-14
+  // 的口径（默认重试，只在明确知道重试无意义时才排除）进重试集合。noSpace 形态
+  // （窗口写满）在调用点就被排除，不会走到这里。
+  if (input.outputLengthTruncated) return 'retryable';
   return null;
 }
 
@@ -588,6 +639,47 @@ export function looksLikeDeferredExecutionPromise(text: string): boolean {
   if (!tail) return false;
   if (DEFERRED_PROMISE_COMPLETION_MARKERS.test(tail)) return false;
   return DEFERRED_PROMISE_MARKERS.test(tail);
+}
+
+/**
+ * 「半句截断」判据（2026-11-04 客户机 pleec 现场，会话 3d5a3f6a，kimi-k3）。
+ *
+ * 现场两轮连断：13:10 那轮可见文本 91 字符，停在
+ *   「参照 LAP 的框架逻辑与视觉体系，设计渠道合作伙伴拓展手册（CPP）。框架按渠道
+ *    业务重构：伙伴开发漏斗、两类渠道权益对照、……——这些是 LAP 没有」
+ * 13:14 那轮（用户手动发「继续？」后）只剩 27 字符，停在
+ *   「上一轮回复被截断，文件还没落地——现在立即产出。写渠道」
+ * 两轮都是**零 tool call**、stopReason=stop、isError=false、无错误文本 —— 上游
+ * completions 流中途断流却干净收流（token proxy 记 late_completion_after_
+ * downstream_close，13:10 那次上游推了 174 秒、4045 个事件），整轮以「正常完成」
+ * 静默收工，用户看到「聊着聊着不说话了 / 任务结束了」。
+ *
+ * 1103 那道 ZERO_TOOL_DEFERRED_PROMISE_MIN_CHARS 防线覆盖不到这个形态：门槛要可见
+ * 文本 ≥1000 字符且尾部命中将来时承诺词 —— 现场只有 91/27 字符，且断句残片里没有
+ * 「让我 / 先…」。所以这里补第二条文本判据：**末字符不是任何合法收尾**。
+ *
+ * 完整答案极少停在半句：句读（。！？…）、封口（括号/引号/书名号）、markdown 结构
+ * （围栏 / 表格竖线 / 强调星号）都是「合法收尾」；反之，停在裸汉字 / 裸字母 / 数字 /
+ * 破折号上，几乎只有「流被掐断」一种解释。配套两道误伤闸：
+ *   1. 尾窗出现完成态标记（同承诺句排除表的口径）→ 是收工总结丢了句号，不算截断；
+ *   2. 可见文本长度下限由调用点（ZERO_TOOL_MID_SENTENCE_MIN_CHARS）把守 ——
+ *      「可以」「好的」这类无句读短答复不该白追一轮。
+ * 「，」「、」「：」**刻意不算**合法收尾：它们本身承诺还有下文，停在那里就是断。
+ */
+const MID_SENTENCE_TRUNCATION_TAIL_WINDOW = 160;
+/** 合法收尾字符 —— 句读、封口、markdown 结构。停在别的字符上一律按半句截断处理。 */
+const MID_SENTENCE_TRUNCATION_ACCEPTABLE_ENDINGS =
+  /[。．！？!?…；;.)）」』"'’”】\]}>|*_`~#]/;
+/** 完成态标记 —— 收工总结丢了句号的形态，与 DEFERRED_PROMISE_COMPLETION_MARKERS 同口径。 */
+const MID_SENTENCE_TRUNCATION_COMPLETION_MARKERS =
+  /(?:已完成|已全部|已经完成|完成了|搞定了|做好了|已交付|已保存|已生成|已更新|已输出|全部完成|完毕|以上就是|如上所述)/;
+
+export function looksLikeMidSentenceTruncation(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  const tail = trimmed.slice(-MID_SENTENCE_TRUNCATION_TAIL_WINDOW);
+  if (MID_SENTENCE_TRUNCATION_COMPLETION_MARKERS.test(tail)) return false;
+  return !MID_SENTENCE_TRUNCATION_ACCEPTABLE_ENDINGS.test(trimmed.slice(-1));
 }
 
 /**

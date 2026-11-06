@@ -1,9 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { expect,test } from 'vitest';
+import { describe, expect, test } from 'vitest';
 
-import { classifyErrorKey, COWORK_ERROR_UI_LABEL_KEYS, CoworkErrorI18nKey, isDeterministicLinkFailureCode, isLobsterAIQuotaExhaustedError, isProviderRateLimitText } from './coworkErrorClassify';
+import { classifyErrorKey, COWORK_ERROR_UI_LABEL_KEYS, CoworkErrorI18nKey, isDeterministicLinkFailureCode, isLobsterAIQuotaExhaustedError, isProviderRateLimitText, isUpstreamEndpointClosedError } from './coworkErrorClassify';
 
 const classifyError = (error: string) => classifyErrorKey(error) ?? error;
 
@@ -456,6 +456,22 @@ test('gateway: engine client rejects requests synchronously when the socket is n
   // 一路漏到兜底 → 界面说「模型请求失败。可以点「重试」…」却没有错误条。
   expect(classifyError('gateway not connected')).toBe('coworkErrorGatewayDisconnected');
   expect(classifyError('OpenClaw gateway client is not connected'))
+    .toBe('coworkErrorGatewayDisconnected');
+});
+
+test('gateway: WS client rejects in-flight requests when it is stopped mid-restart', () => {
+  // 引擎 WS 客户端在 stop() 时对在飞 request 回的裸文案。2026-10-30 诊断包
+  // 66cc660f（NextWorkTest 3.0.0）：deferred 硬重启的 SIGTERM 拆客户端时，用户
+  // 那轮的 sessions.patch 撞上这句；旧规则（"not connected"/"disconnected"）
+  // 都匹配不上 "stopped"，漏到兜底 ModelRequestFailed —— 错误条不弹
+  // （renderer 日志 `错误条未弹（引擎未给出可识别原因） filtered=1`），用户只看到
+  // 「任务执行失败」。适配器侧 settleTolerantReady/gatewayReadyReject 的长变体
+  // （"OpenClaw gateway client stopped before handshake completed."）是同一出口
+  // 的前后缀，一并覆盖。
+  expect(classifyError('gateway client stopped')).toBe('coworkErrorGatewayDisconnected');
+  expect(classifyError('OpenClaw gateway client stopped before handshake completed.'))
+    .toBe('coworkErrorGatewayDisconnected');
+  expect(classifyError('OpenClaw gateway client stopped before reconnecting.'))
     .toBe('coworkErrorGatewayDisconnected');
 });
 
@@ -916,4 +932,83 @@ test('会话 key：不误伤带 key 字样的其它错误，也不抢答模型�
   expect(classifyErrorKey('Session key rotation is required for this agent')).toBeNull();
   expect(classifyErrorKey('model not allowed: lobsterai-server/deepseek-v4-pro'))
     .toBe(CoworkErrorI18nKey.ModelUnavailable);
+});
+
+
+// [附录C#58 回归锁] 2026-10-20 ST-T015：#58（+#12 同款缺口）——引擎兜底模板
+// "Agent couldn't generate a response." 的归类此前无直接断言（只测了带具体原因的
+// 变体）。删掉/改坏 ModelNoVisibleReply 那条规则 → 英文原文直出三出口。
+describe('engine fallback templates (bug #58 regression lock)', () => {
+  test('classifies "Agent could not generate a response" as ModelNoVisibleReply', () => {
+    expect(classifyErrorKey("Agent couldn't generate a response.")).toBe(
+      CoworkErrorI18nKey.ModelNoVisibleReply,
+    );
+  });
+
+  test('classifies "The agent run failed before producing a reply" as ModelNoVisibleReply', () => {
+    expect(classifyErrorKey('The agent run failed before producing a reply')).toBe(
+      CoworkErrorI18nKey.ModelNoVisibleReply,
+    );
+  });
+
+  test('agent failed before reply with specific reason still hits specific rules first', () => {
+    // "Agent failed before reply: session file locked" 应命中更靠前的具体规则，
+    // 不是兜底模板。表序即判据——这条锁住模板规则「刻意留在表尾」的设计。
+    expect(classifyErrorKey('Agent failed before reply: session file locked (timeout 60000ms)')).not.toBe(
+      CoworkErrorI18nKey.ModelNoVisibleReply,
+    );
+  });
+});
+
+
+// [附录C#53 现状锁] 2026-10-20 ST-T015：NO_REPLY 静默完成的当前行为是裸
+// 「已完成」（无错误条、无 unknown 标记）——C2 引擎补丁（completionStatus 标
+// unknown）落地时本用例同步更新。
+describe('NO_REPLY silent completion current behavior (bug #53 status lock)', () => {
+  test('status ok with no error does not classify as any error key', () => {
+    // 现状：run 行 status=ok、error 为空 → 不产生任何错误分类 → 显示裸「已完成」。
+    // C2 改造后：应归类为 unknown/no_output 类 key → 本断言同步改。
+    expect(classifyErrorKey('')).toBeNull();
+  });
+});
+
+// [端点关闭取证判据] 2026-11-05 客户机诊断包 058d3126，定时任务「菜品学习」。
+// 上游直回 400 InvalidEndpoint.ClosedEndpoint，引擎把 400 一律洗成 schema 模板，
+// 于是「这个模型这条路关了」与「请求体写错了」在 lastError 里完全同形 —— 唯一
+// 见过上游原文的是 token proxy，这条判据只喂 proxy 收集到的那段 body。
+describe('isUpstreamEndpointClosedError（proxy 取证用的窄判据）', () => {
+  const LIVE_BODY = '{"error":{"message":"The request targeted an endpoint that is currently '
+    + 'closed or temporarily unavailable. Request id: 0217938620…","type":"Bad Request",'
+    + '"param":"","code":"InvalidEndpoint.ClosedEndpoint"}}';
+
+  test('认现场那两段（错误码 / 上游原话），任一段单独出现都成立', () => {
+    expect(isUpstreamEndpointClosedError(LIVE_BODY)).toBe(true);
+    expect(isUpstreamEndpointClosedError('InvalidEndpoint.ClosedEndpoint')).toBe(true);
+    expect(
+      isUpstreamEndpointClosedError(
+        'The request targeted an endpoint that is currently closed or temporarily unavailable.',
+      ),
+    ).toBe(true);
+  });
+
+  test('不认无关的 400 —— 判宽了会把真正的请求体错误翻成「换模型」', () => {
+    expect(
+      isUpstreamEndpointClosedError(
+        'The request targeted an endpoint that is currently busy, please retry.',
+      ),
+    ).toBe(false);
+    expect(isUpstreamEndpointClosedError('InvalidParameter')).toBe(false);
+    // 引擎自己合成的 schema 模板在 proxy 侧不该出现（proxy 看的是上游原文），
+    // 这里锁住「别把它当证据」。
+    expect(
+      isUpstreamEndpointClosedError(
+        'LLM request failed: provider rejected the request schema or tool payload.',
+      ),
+    ).toBe(false);
+    expect(isUpstreamEndpointClosedError('')).toBe(false);
+  });
+
+  test('大小写不敏感', () => {
+    expect(isUpstreamEndpointClosedError('invalidendpoint.closedendpoint')).toBe(true);
+  });
 });

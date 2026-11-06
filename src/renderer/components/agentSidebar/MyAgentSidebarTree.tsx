@@ -317,6 +317,7 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
     overId: string,
     groupAgents: AgentSidebarAgentNode[],
   ) => {
+    if (!groupAgents[0]?.pinned || isDefaultAgentId(activeId) || isDefaultAgentId(overId)) return;
     const oldIndex = groupAgents.findIndex((agent) => agent.id === activeId);
     const newIndex = groupAgents.findIndex((agent) => agent.id === overId);
     if (oldIndex < 0 || newIndex < 0 || oldIndex === newIndex) return;
@@ -338,7 +339,7 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
     <SortableAgentNode
       key={agent.id}
       agent={agent}
-      disabled={agent.isExpanded || isBatchMode}
+      disabled={isDefaultAgentId(agent.id) || !agent.pinned || agent.isExpanded || isBatchMode}
     >
       <AgentTreeNode
         agent={agent}

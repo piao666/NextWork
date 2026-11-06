@@ -173,3 +173,20 @@ describe('extractAskUserCallFromAssistantText', () => {
     expect(extractAskUserCallFromAssistantText(doc)).toBeNull();
   });
 });
+
+describe('stripToolCallXmlFromAssistantText · 模型停止标记泄漏（2026-11-04 c8ab49c5 现场）', () => {
+  // glm-5.3 在正文收尾后多吐一行 RL 停止标记，引擎原样透传。入口收口在本函数：
+  // 标记不含工具调用字样，必须越过 quick-re 短路剥掉 —— 见 modelStopMarkers.ts。
+  test('strips a leaked stop-marker tail even without tool-call syntax', () => {
+    const leaked = '对照三天验收标准逐条打勾。\n\n<PUNISH_STOP>';
+    expect(stripToolCallXmlFromAssistantText(leaked)).toBe('对照三天验收标准逐条打勾。');
+  });
+
+  test('strips the marker tail when tool-call XML is also present', () => {
+    const both = '先说结论。\n<invoke>\n{"tool_name": "ask_user"}\n</invoke>\n收尾。\n\n<PUNISH_STOP>';
+    const out = stripToolCallXmlFromAssistantText(both);
+    expect(out).not.toContain('ask_user');
+    expect(out).not.toContain('PUNISH_STOP');
+    expect(out).toContain('收尾。');
+  });
+});

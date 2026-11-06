@@ -1,13 +1,6 @@
 import type { OpenClawSessionPatch } from '../../common/openclawSession';
-import type {
-  ActivityActionResponse,
-  ActivityContextResponse,
-  ActivityHostExecuteActionInput,
-  ActivityHostGetContextInput,
-  ActivityHostGetSlotInput,
-  ActivityResult,
-  ActivitySlotResponse,
-} from '../../shared/activity/constants';
+// 2026-11-04：shared/activity 的类型 import 已随签到 / StartupCredit 活动体系整体删除
+//（activity 命名空间从 preload 摘除）。
 import type { DistillationApi, InitialProfile } from '../../shared/agentDistillation/contracts';
 import type { AppUpdateActiveWorkloads, AppUpdateCheckResult, AppUpdateRuntimeState } from '../../shared/appUpdate/constants';
 import type {
@@ -563,76 +556,10 @@ import type { CoworkGoal } from '../../shared/cowork/goal';
 import type { IMPairingListResult } from '../../shared/im/pairing';
 import type { Agent, PresetAgent } from './agent';
 
-interface CreditItem {
-  type: 'subscription' | 'boost' | 'free' | 'bonus' | 'invitation' | 'campaign';
-  label: string;
-  labelEn: string;
-  creditsRemaining: number;
-  expiresAt: string | null;
-}
-
-interface CreditsResetCampaignStatusData {
-  enabled: boolean;
-  active: boolean;
-  registeredEligible: boolean;
-  participated: boolean;
-  participationType: string | null;
-  identity: 'subscription' | 'free';
-  availableResetCount: number;
-  availablePromoSubscriptionCount: number;
-  promoPlanId: number;
-  promoAmount: number;
-  campaignCode: string;
-  startAt: string;
-  endAt: string;
-  registeredBefore: string;
-  reason: string;
-  resetEntitlements: CreditsResetEntitlementData[];
-  availableFreeCreditsRewardCount: number;
-  freeCreditsReward: FreeCreditsRewardData | null;
-  freeCreditsRewards?: FreeCreditsRewardData[];
-}
-
-interface CreditsResetEntitlementData {
-  campaignCode: string;
-  expiresAt: string;
-}
-
-interface FreeCreditsRewardData {
-  campaignCode: string;
-  credits: number;
-  claimDeadline: string;
-  validityDays: number;
-  presentation?: CampaignPresentationData | null;
-}
-
-interface CampaignPresentationData {
-  titleZh?: string | null;
-  titleEn?: string | null;
-  actionTextZh?: string | null;
-  actionTextEn?: string | null;
-  posterUrl?: string | null;
-  iconUrl?: string | null;
-}
-
-interface CreditsFinalRewardClaimData {
-  campaignCode: string;
-  creditsGranted: number;
-  claimedAt: string;
-  expiresAt: string;
-}
-
-interface ProfileSummaryData {
-  id: number;
-  nickname: string;
-  avatarUrl: string | null;
-  totalCreditsRemaining: number;
-  creditItems: CreditItem[];
-  creditsResetCampaign?: CreditsResetCampaignStatusData;
-  availableResetCount?: number;
-  availablePromoSubscriptionCount?: number;
-}
-
+// 2026-11-04：积分重置活动（CreditsResetCampaignStatusData / FreeCreditsRewardData /
+// CampaignPresentationData / CreditsFinalRewardClaimData / CreditsResetEntitlementData）、
+// ProfileSummaryData 与 CreditItem 已随 GetProfileSummary IPC 删除——后端无对应路由，
+// 积分明细数据源不存在。
 interface HtmlShareResult {
   success: boolean;
   shareId?: string;
@@ -2242,17 +2169,6 @@ interface IElectronAPI {
       error?: string;
     }>;
   };
-  activity: {
-    getSlot: (
-      input: ActivityHostGetSlotInput,
-    ) => Promise<ActivityResult<ActivitySlotResponse>>;
-    getContext: (
-      input: ActivityHostGetContextInput,
-    ) => Promise<ActivityResult<ActivityContextResponse>>;
-    executeAction: (
-      input: ActivityHostExecuteActionInput,
-    ) => Promise<ActivityResult<ActivityActionResponse>>;
-  };
   auth: {
     login: (loginUrl?: string) => Promise<AuthLoginResult>;
     exchange: (
@@ -2356,8 +2272,6 @@ interface IElectronAPI {
       }>;
       error?: string;
     }>;
-    getProfileSummary: () => Promise<{ success: boolean; data?: ProfileSummaryData }>;
-    claimCreditsFinalReward: (campaignCode: string) => Promise<{ success: boolean; data?: CreditsFinalRewardClaimData; error?: string }>;
     getPendingCallback: () => Promise<string | null>;
     onCallback: (callback: (data: { code: string }) => void) => () => void;
     onQuotaChanged: (callback: () => void) => () => void;

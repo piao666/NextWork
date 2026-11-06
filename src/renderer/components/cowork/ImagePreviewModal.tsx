@@ -50,12 +50,17 @@ const ImagePreviewModal: React.FC<ImagePreviewModalProps> = ({ image, onClose })
     }
   };
 
+  // non-draggable + image-preview-backdrop：本层是 fixed inset-0，盖住了标题栏的
+  // drag 带（h-12），右上角 ❎ 正落在带内。Electron 的 app-region 在原生输入层把
+  // 点击吞成拖窗口，z-index 无解（详见 index.css `.model-dropdown-open` 一节）。
+  // image-preview-backdrop 同时被 index.css 的 body:has 规则引用，用于在预览期间
+  // 把底层 .draggable（CoworkSessionDetail / CoworkView 顶部 header）一并置为 no-drag。
   const modal = (
     <div
       role="dialog"
       aria-modal="true"
       aria-label={label}
-      className="fixed inset-0 z-[10000] flex flex-col bg-neutral-950/70 backdrop-blur-sm"
+      className="image-preview-backdrop non-draggable fixed inset-0 z-[10000] flex flex-col bg-neutral-950/70 backdrop-blur-sm"
       onMouseDown={handleBackdropMouseDown}
       onClick={handleBackdropClick}
     >

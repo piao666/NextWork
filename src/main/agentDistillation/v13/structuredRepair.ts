@@ -33,7 +33,9 @@ export function applyStructuredRepair(candidate: unknown, response: unknown): un
     const patch = patches[index];
     if (Array.isArray(parent)) {
       const position = Number(key);
-      if (!/^\d+$/.test(key) || position > parent.length || (patch.op === StructuredPatchOp.Remove && position === parent.length)) throw new Error('Invalid repair array index');
+      if (!/^\d+$/.test(key) || position > parent.length || (patch.op === StructuredPatchOp.Remove && position === parent.length)) {
+        throw new Error(`Invalid repair array index at ${patch.path}; current length=${parent.length}. Append with set at index ${parent.length}; do not skip indices or use a path from another candidate.`);
+      }
       if (patch.op === StructuredPatchOp.Remove) parent.splice(position, 1);
       else parent[position] = patch.value;
     } else if (patch.op === StructuredPatchOp.Remove) delete (parent as Record<string, unknown>)[key];

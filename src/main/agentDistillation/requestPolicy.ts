@@ -3,7 +3,7 @@ import { ExtractionKey } from '../../shared/agentDistillation/v13';
 import { ApiFormat, ProviderName } from '../../shared/providers';
 
 export function modelRequestThinking(providerName: string | undefined, modelId: string, apiType: string | undefined): Record<string, unknown> {
-  if (providerName !== ProviderName.LobsteraiServer || apiType !== ApiFormat.OpenAI || !/^deepseek-v4(?:-|$)/i.test(modelId)) return {};
+  if (providerName !== ProviderName.LobsteraiServer || apiType !== ApiFormat.OpenAI || !/^deepseek-v4(?:\.\d+)*(?:-|$)/i.test(modelId)) return {};
   return { thinking: { type: 'disabled' } };
 }
 

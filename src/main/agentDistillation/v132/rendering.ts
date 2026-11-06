@@ -6,13 +6,15 @@ import { RenderingContract } from '../../../shared/agentDistillation/v132';
 import { validateArtifacts } from '../artifacts';
 import { checkCancelled, DistillationError } from '../errors';
 import type { GenerateText } from '../generation';
+import { isTransientModelError } from '../modelRetry';
 import type { StoredJob } from '../store';
+import { agentsFactRepairPolicy } from '../v13/agentsFactRepair';
 import type { EvidenceInput } from '../v13/evidence';
 import { PromptOutputFormat, runInPairs, runPrompt, type ValidationFeedback } from '../v13/model';
 import type { V13Checkpoint } from '../v13/pipeline';
 import { isExecutableSkill } from '../v131/partialSkills';
 import { resolvedRoleContext, v140RenderingCompatibility } from '../v140/compatibility';
-import { agentsPresentationInstructions, agentsPresentationPolicy, presentAgentsProfile } from './agentsPresentation';
+import { agentsFactRenderingInstructions, agentsPresentationInstructions, agentsPresentationPolicy, presentAgentsProfile } from './agentsPresentation';
 import { renderingCompatibility } from './compatibility';
 import { renderV132Fallback } from './fallback';
 import { retainsResolvedSkillContent, skillContentInstructions, skillContentPolicy } from './skillContent';
@@ -40,13 +42,13 @@ export async function renderV132Artifacts(options: {
   const fallback = renderV132Fallback(extraction, stored.job.agentId, sources, stored.job.files);
   const skills = extraction.skills.filter(isExecutableSkill);
   const mapping = skills.map((skill, index) => ({ extractionId: skill.id, id: fallback.skills[index].id,
-    name: fallback.skills[index].id, displayName: fallback.skills[index].name }));
+    name: fallback.skills[index].id, displayName: fallback.skills[index].name, excludes: skill.scope.excludes?.value }));
   const ids = new Map(mapping.map(skill => [skill.extractionId, skill.id]));
   const agents = structuredClone(extraction.agents);
   for (const task of agents.mission.tasks) task.skill_id = task.skill_id ? ids.get(task.skill_id) ?? null : null;
   for (const route of agents.routing) route.skill_id = route.skill_id ? ids.get(route.skill_id) ?? null : null;
   const fingerprint = `${renderingPolicy}:${crypto.createHash('sha256').update(JSON.stringify({
-    prompts: prompts.render, compatibility, roleContext, skillContentPolicy, skillNamingPolicy, agentsPresentationPolicy, extraction, mapping,
+    prompts: prompts.render, compatibility, roleContext, skillContentPolicy, skillNamingPolicy, agentsPresentationPolicy, agentsFactRepairPolicy, extraction, mapping,
     files: stored.job.files.map(file => ({ id: file.id, name: file.name, hash: file.hash, excluded: file.excluded, errorCode: file.errorCode })),
     context: [stored.input.name, stored.input.goal, stored.input.taskPlan],
   })).digest('hex')}`;
@@ -54,6 +56,7 @@ export async function renderV132Artifacts(options: {
     state.profiles = {};
     state.skills = {};
     state.renderFallbacks = [];
+    state.profileFactRepairs = [];
     state.renderingRequestPolicy = fingerprint;
     save();
   }
@@ -62,17 +65,18 @@ export async function renderV132Artifacts(options: {
   const render = async <Result>(key: ExtractionKey, variables: Record<string, unknown>, validate: (text: string) => Result, safeFallback: Result, target: string): Promise<Result> => {
     try {
       return await runPrompt({ generate: request => options.generate({ ...request, stage: DistillationStage.Render }), signal,
-        prompt: `${prompts.render[key]}\n\n${compatibility}${key === ExtractionKey.Skills ? `\n${skillContentInstructions}` : ''}${key === ExtractionKey.Agents ? `\n${agentsPresentationInstructions}` : ''}${key === ExtractionKey.Skills || key === ExtractionKey.Agents ? `\n${skillNamingInstructions}` : ''}`, outputFormat: PromptOutputFormat.Markdown,
-        attempts: 1, onValidationError: options.onValidationError,
+        prompt: `${prompts.render[key]}\n\n${compatibility}${key === ExtractionKey.Skills ? `\n${skillContentInstructions}` : ''}${key === ExtractionKey.Agents ? `\n${agentsPresentationInstructions}\n${agentsFactRenderingInstructions}` : ''}${key === ExtractionKey.Skills || key === ExtractionKey.Agents ? `\n${skillNamingInstructions}` : ''}`, outputFormat: PromptOutputFormat.Markdown,
+        attempts: allowCompletion && key === ExtractionKey.Agents ? 2 : 1, onValidationError: options.onValidationError,
         variables: { 数字分身名称: stored.input.name, 希望帮你做什么: stored.input.goal, 任务安排: stored.input.taskPlan,
           Nextwork用户信息: {}, 上传经验资料: [], 文件数据: [], 已启用Skill清单: mapping, 技能标识表: mapping,
           renderTarget: target, ...(roleContext ? { 岗位与协作语境: roleContext } : {}), ...variables }, validate });
     } catch (error) {
       checkCancelled(signal);
       assertActive();
-      if (!(error instanceof DistillationError) || error.code !== DistillationErrorCode.InvalidOutput) throw error;
+      const transientSkillFailure = key === ExtractionKey.Skills && isTransientModelError(error);
+      if (!transientSkillFailure && (!(error instanceof DistillationError) || error.code !== DistillationErrorCode.InvalidOutput)) throw error;
       state.renderFallbacks = [...new Set([...(state.renderFallbacks ?? []), target])];
-      console.warn(`[Distillation] Renderer format fallback job=${stored.job.id} target=${target}; using validated resolved content`, error);
+      console.warn(`[Distillation] Renderer ${transientSkillFailure ? 'transport' : 'format'} fallback job=${stored.job.id} target=${target}; using validated resolved content`, error);
       return safeFallback;
     }
   };

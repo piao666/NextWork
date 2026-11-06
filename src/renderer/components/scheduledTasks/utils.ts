@@ -4,6 +4,11 @@ import { classifyErrorKey, CoworkErrorI18nKey, isLobsterAIQuotaExhaustedError, l
 import { stripCronRecentRunHistoryBlock } from '../../../common/cronRecentRunHistory';
 import { stripCronUnattendedPreamble } from '../../../common/cronUnattendedPreamble';
 import { isScheduledTaskModelUnavailableError } from '../../../scheduledTask/modelUnavailable';
+import {
+  CRON_DELIVERY_CHANNEL_UNAVAILABLE_RE,
+  resolveScheduledTaskOnlyErrorKey,
+} from '../../../scheduledTask/scheduledTaskOnlyErrorKeys';
+import { isScheduledTaskTimeoutFailure } from '../../../scheduledTask/timeoutFailure';
 import type {
   Schedule,
   ScheduleCron,
@@ -25,28 +30,13 @@ import type { Model } from '../../store/slices/modelSlice';
 import { sanitizeUserVisibleBrandText } from '../../utils/brandSanitizer';
 import { resolveOpenClawModelRef } from '../../utils/openclawModelRef';
 
-const LOCAL_PROVIDER_PRECHECK_SKIPPED_RE = /local provider endpoint is not reachable/i;
-// 模型不可用类失败的判定（含 cron allowlist 拒绝）与 main 侧自动重试共用，
-// 见 src/scheduledTask/modelUnavailable.ts。
-// OpenClaw cron 投递前置校验：引擎侧一个可用渠道都没有（常见于任务投递
-// 平台的连接已断开/失效）。原文是一大段带 CLI 指引的英文，用户看不懂，
-// 归类成一句可行动的中文提示。
-const CRON_DELIVERY_CHANNEL_REQUIRED_RE = /Channel is required|no configured channels detected/i;
-
-// 引擎的 fail-closed 检查：工作区里出现旧版本遗留的迁移状态文件时，每个 agent
-// turn 都会被拒（openclaw/src/agents/workspace-legacy-state.ts）。原文是一整句
-// 带 CLI 指引的英文（... requires migration for <path>; run openclaw doctor
-// --fix.），用户既看不懂，也不该被要求去跑命令行。用「重启应用」收口——清理
-// 发生在启动时。
-const LEGACY_WORKSPACE_STATE_RE = /Legacy workspace setup state requires migration/i;
-
-// 操作者取消类：暂停/删除任务时，引擎会取消正在跑的那一次运行，并把英文
-// 原因写进 run.error（openclaw/src/cron/service/ops-mutations.ts、
-// active-jobs.ts、"Cancelled by operator." 兜底）。这不是故障而是用户自己的
-// 操作，原文透出只会让人以为任务坏了。历史记录里已落库的英文原文也靠这几条
-// 规则翻回来，所以规则写在展示侧而不是改引擎文案。
-const CRON_JOB_DISABLED_BY_OPERATOR_RE = /cron job disabled by operator/i;
-const CRON_JOB_REMOVED_BY_OPERATOR_RE = /cron job removed by operator|Cancelled by operator/i;
+// [2026-11-04] 定时任务专属报错表（resolveScheduledTaskOnlyErrorKey）已抽到
+// src/scheduledTask/scheduledTaskOnlyErrorKeys.ts —— main 侧落库链
+// （openclawRuntimeAdapter.surfaceCronRunFailureMessage）当天接入共用，为的是
+// 同一句引擎原文在对话流错误卡 / 错误条 / 任务详情页 / 运行历史说同一句话
+// （2026-10-15 现场「访问流量太密集啦」vs「当前任务模型暂不可用」就是这两张
+// 表的分叉）。这里 re-export 维持旧 import 路径不变。
+export { resolveScheduledTaskOnlyErrorKey };
 
 // OpenClaw appends a "Current time: ... (tz)\nReference UTC: ..." block to cron
 // prompts as agent-facing context. Match either line anywhere so display paths
@@ -62,47 +52,56 @@ const CRON_TIME_CONTEXT_LINES_RE = /^(Current time:|Reference UTC:).*$/gm;
  * 于是同一句引擎原文在两边落成两种说法（「暂无可用渠道，请检查连接」vs「任务执行出错，
  * 请重试」这类）。方向由用户拍板：**以详情页为准**。
  *
+ * 2026-11-04 起本体搬到 src/scheduledTask/scheduledTaskOnlyErrorKeys.ts（main 侧
+ * 落库链也接进来了，同一失败全界面一句话）；此处保留说明与 re-export。
+ *
  * 返回 i18n key；返回 null 表示这条报错不是定时任务特有的，调用方继续走通用链。
  */
-export function resolveScheduledTaskOnlyErrorKey(raw: string): string | null {
-  if (CRON_DELIVERY_CHANNEL_REQUIRED_RE.test(raw)) {
-    return 'scheduledTasksDeliveryChannelRequired';
-  }
-  if (LEGACY_WORKSPACE_STATE_RE.test(raw)) {
-    return 'scheduledTasksLegacyWorkspaceData';
-  }
-  if (CRON_JOB_DISABLED_BY_OPERATOR_RE.test(raw)) {
-    return 'scheduledTasksRunCancelledJobPaused';
-  }
-  if (CRON_JOB_REMOVED_BY_OPERATOR_RE.test(raw)) {
-    return 'scheduledTasksRunCancelled';
-  }
-  if (LOCAL_PROVIDER_PRECHECK_SKIPPED_RE.test(raw)) {
-    return 'scheduledTasksLocalProviderRetrying';
-  }
-  // ⚠️ 「余额够别的、只是不够这一轮」（上游预扣费 403）**不走这条**：模型本身是好的，
-  // 只是这一轮按它的单价预算出来的预扣额超过了余额。说成「当前任务模型已不可用，请重新
-  // 选择」会把用户支去找模型，而对话页走 classifyErrorKey 说的是「本轮预计消耗超出当前
-  // 余额，可改用消耗更低的模型继续」—— 同一个事件在界面上不能有两种说法（2026-10-12
-  // 测试报的正是「模型被关掉后提示余额不足」，两边都指错方向）。
-  // 注意 isScheduledTaskModelUnavailableError 本身对这个 key 返回 true（main 侧自动换
-  // 模型要用它），这里只是**文案归类**这一处收窄，不改那个判据。
-  if (
-    isScheduledTaskModelUnavailableError(raw)
-    && classifyErrorKey(raw) !== CoworkErrorI18nKey.InsufficientBalanceForModelCost
-  ) {
-    return 'scheduledTasksFormValidationModelUnavailable';
-  }
-  // 限流在定时任务里有自己的说法（`scheduledTasksModelTemporarilyUnavailable`），
-  // 与 cowork 通用限流文案不同 —— 定时任务没有「稍后手动重试」这个动作，文案要
-  // 落在「任务会在下个周期自己再跑」上。
-  if (classifyErrorKey(raw) === CoworkErrorI18nKey.RateLimit) {
-    return 'scheduledTasksModelTemporarilyUnavailable';
-  }
-  return null;
+
+/**
+ * BUG-004（2026-11-03）：超时判定证据。引擎跑满墙钟上限的失败有两个出口两种
+ * 形态：job 级 error 保留原文（`LLM request timed out.`，classify 本来就是
+ * ModelResponseTimeout，文案正确）；chat 出口（message processed）被引擎洗成
+ * `⚠️ Agent couldn't generate a response. …`（classify=ModelNoVisibleReply），
+ * 于是运行历史/详情页显示「思考已完成，但没有输出内容」—— 真因是超时，文案
+ * 指错方向。时长贴上限（durationMs）是唯一没被洗掉的硬证据，判据与 main 侧
+ * 自动重试共用（scheduledTask/timeoutFailure.ts）。命中时三个界面（详情页 /
+ * 运行历史 / 运行弹窗）把误导文案改写成超时文案；引擎原文照旧留在「技术详情」
+ * 展开里 —— 用户拍板「超时就说是超时，并且记录报错内容」。
+ */
+export interface ScheduledTaskErrorEvidence {
+  /** 单次 run 的 `run.durationMs`，或任务级 `task.state.lastDurationMs`。 */
+  durationMs?: number | null;
+  /** 任务 payload 的 agentTurn timeoutSeconds。跨任务列表（AllRunsHistory）
+   * 拿不到时省略 —— 判据内部按引擎缺省 3600s 处理。 */
+  timeoutSeconds?: number | null;
 }
 
-export function formatScheduledTaskLastError(lastError: string): string {
+/** 只有这些 classify 键的形态才需要改写：ModelResponseTimeout 本来就对，
+ *  ownKey 命中的形态（操作者取消/投递渠道等）在进到这层之前就返回了。 */
+const TIMEOUT_DISPLAY_REWRITE_KEYS: ReadonlySet<string> = new Set([
+  CoworkErrorI18nKey.ModelNoVisibleReply,
+  CoworkErrorI18nKey.ModelRequestFailed,
+]);
+
+function shouldRewriteAsTimeout(
+  errorKey: string | null,
+  lastError: string,
+  evidence: ScheduledTaskErrorEvidence | undefined,
+): boolean {
+  if (!evidence) return false;
+  if (errorKey !== null && !TIMEOUT_DISPLAY_REWRITE_KEYS.has(errorKey)) return false;
+  return isScheduledTaskTimeoutFailure({
+    lastError,
+    durationMs: evidence.durationMs,
+    timeoutSeconds: evidence.timeoutSeconds,
+  });
+}
+
+export function formatScheduledTaskLastError(
+  lastError: string,
+  evidence?: ScheduledTaskErrorEvidence,
+): string {
   const ownKey = resolveScheduledTaskOnlyErrorKey(lastError);
   if (ownKey) {
     return i18nService.t(ownKey);
@@ -115,6 +114,12 @@ export function formatScheduledTaskLastError(lastError: string): string {
   // 后继续使用」，并排看是两句不同的话。IM 回执同步（imGatewayManager）。
   if (errorKey === CoworkErrorI18nKey.InsufficientBalance) {
     return i18nService.t('coworkErrorEnterpriseInsufficientBalance');
+  }
+  // BUG-004：时长贴上限 + 文案被洗成 NoVisibleReply/ModelRequestFailed/兜底
+  // 的形态 → 改写成超时文案（「超时就说是超时」）。判据内部对模型不可用/限流/
+  // context overflow 互斥，那些形态不会走到这里被改错。
+  if (shouldRewriteAsTimeout(errorKey, lastError, evidence)) {
+    return i18nService.t(CoworkErrorI18nKey.ModelResponseTimeout);
   }
   if (errorKey) {
     return i18nService.t(errorKey);
@@ -135,9 +140,32 @@ export function formatScheduledTaskLastError(lastError: string): string {
  * (TaskDetail), so run-history rows and the run-session modal never leak
  * internal provider/brand names (e.g. lobsterai-server) to end users.
  * Returns '' for null/empty input (success runs).
+ * `evidence`（BUG-004）：带上 run.durationMs / timeoutSeconds 时，被引擎洗成
+ * 「没有输出内容」的超时失败会改写成超时文案（见 ScheduledTaskErrorEvidence）。
  */
-export function formatScheduledTaskRunError(runError: string | null | undefined): string {
-  return sanitizeUserVisibleBrandText(formatScheduledTaskLastError(runError ?? ''));
+export function formatScheduledTaskRunError(
+  runError: string | null | undefined,
+  evidence?: ScheduledTaskErrorEvidence,
+): string {
+  return sanitizeUserVisibleBrandText(
+    formatScheduledTaskLastError(runError ?? '', evidence),
+  );
+}
+
+/**
+ * toast「运行任务失败: xxx」用的**窄**本地化：只翻引擎在 announce 靶标校验上
+ * 抛的那三条（渠道不可用），其余原文一个字都不动。
+ *
+ * 为什么不一并走 `formatScheduledTaskLastError`：那个函数的兜底是「英文原文一律
+ * 换成通用失败提示」，放进 toast 会把网关/模型那些带诊断价值的原文整句吞掉。
+ * 这里要的只是「别让用户看到 `delivery.channel is not configured: NextWork-weixin`
+ * 这种带内部渠道 id 的英文」。
+ *
+ * @returns 命中时返回中文文案；没命中返回 null，调用方按原样显示。
+ */
+export function localizeScheduledTaskDeliveryError(raw: string): string | null {
+  if (!CRON_DELIVERY_CHANNEL_UNAVAILABLE_RE.test(raw)) return null;
+  return i18nService.t('scheduledTasksDeliveryChannelUnavailable');
 }
 
 /**
@@ -153,6 +181,8 @@ export function formatScheduledTaskRunError(runError: string | null | undefined)
  *
  * @param lastError 任务级 `task.state.lastError`，或单次 run 的 `run.error`。
  *   可能为 `null` / `undefined` / 空串（成功 run 就是这种），原样来自 gateway。
+ * @param evidence BUG-004 超时判定证据（与 friendly 文案同源透传，保证判定
+ *   一致）：改写成超时文案时原文必然 ≠ 文案，「技术详情」照旧展开引擎原文。
  * @returns 界面上「技术详情」该展开的原文：
  *   - 原文非空且被改写过（友好文案或 brand 消毒改变了它）→ 返回 trim 后的原文；
  *   - 原文为空（含只有空白）→ `null`；
@@ -161,10 +191,11 @@ export function formatScheduledTaskRunError(runError: string | null | undefined)
  */
 export function resolveScheduledTaskErrorDetail(
   lastError: string | null | undefined,
+  evidence?: ScheduledTaskErrorEvidence,
 ): string | null {
   const raw = (lastError ?? '').trim();
   if (!raw) return null;
-  const friendly = formatScheduledTaskRunError(raw);
+  const friendly = formatScheduledTaskRunError(raw, evidence);
   return friendly && friendly !== raw ? raw : null;
 }
 
@@ -1005,4 +1036,134 @@ export function isSavedTaskModelRefTrusted(
   if (!savedRef || !modelId?.trim()) return false;
   if (modelId.trim() !== savedRef) return false;
   return task.state.lastStatus === 'success';
+}
+
+// ── 任务正文频率词与调度的错配提示 ──────────────────────────────────────────────
+
+/**
+ * 2026-11-05 现场（诊断包 7e16bbaf，娱乐新闻推荐）：任务正文写「每天」，调度却是
+ * 每 10 分钟一次的 cron 表达式 —— 用户中途把「每天」手滑改成「每次」后，引擎近
+ * 史回灌块的频率级防重复判据（当天已有产出 → NO_REPLY，见 openclaw run-recent-history.runtime.ts 的
+ * FOOTER 第 5 条）失去前提，每 10 分钟一轮全量查重出稿。这是**用户输入层的错配**，
+ * 引擎侧拦不住（「每次」是合法语义、改文案是用户自己的动作），只能在表单上提示。
+ *
+ * 判定方向是「不一致」而非「更密」：正文写「每天」配每周调度同样是错配（说要
+ * 每天收、实际每周才发）。非阻断——有意高频跑、依赖引擎 NO_REPLY 兜底的用户
+ * 可以无视它。
+ *
+ * 词表刻意保守（每周/每天/每小时的原词）：「每次」「不要重复」这类措辞不构成
+ * 频率约束；认不出的 cron 形态（dow 列表之外还有 dom/month 组合的复杂表达式）
+ * 直接不判——宁可漏报，不能对着看不懂的表达式乱报警。
+ */
+const PROMPT_FREQUENCY_PATTERNS: Array<{ re: RegExp; intervalMs: number }> = [
+  { re: /每周|每星期/, intervalMs: 7 * 24 * 3600_000 },
+  { re: /每天|每日/, intervalMs: 24 * 3600_000 },
+  { re: /每小时/, intervalMs: 3600_000 },
+];
+
+function promptImpliedMinIntervalMs(promptText: string): number | null {
+  let widest: number | null = null;
+  for (const { re, intervalMs } of PROMPT_FREQUENCY_PATTERNS) {
+    if (re.test(promptText) && (widest === null || intervalMs > widest)) {
+      widest = intervalMs;
+    }
+  }
+  return widest;
+}
+
+function cronExprImpliedIntervalMs(expr: string): number | null {
+  const parts = expr.trim().split(/\s+/);
+  if (parts.length !== 5) return null;
+  const [minRaw, hourRaw, domRaw, , dowRaw] = parts;
+  const min = parseField(minRaw);
+  const hour = parseField(hourRaw);
+  const dom = parseField(domRaw);
+  const dow = parseField(dowRaw);
+  if (!min || !hour || !dom || !dow) return null;
+
+  // `*/N * * * *`：每 N 分钟。
+  if (min.type === 'step' && hour.type === 'any' && dom.type === 'any' && dow.type === 'any') {
+    return Math.max(1, min.step) * 60_000;
+  }
+  // `M * * * *`（minute 定点或列表、hour=*）：每小时级。列表形态（如 `0,30`）实际
+  // 更密，但估 1h 只会漏报不会误报（保守方向取偏大）。
+  if (hour.type === 'any' && dom.type === 'any' && dow.type === 'any') {
+    return 3600_000;
+  }
+  // `M */N * * *`：每 N 小时。
+  if (
+    min.type === 'value' &&
+    hour.type === 'step' &&
+    dom.type === 'any' &&
+    dow.type === 'any'
+  ) {
+    return Math.max(1, hour.step) * 3600_000;
+  }
+  // dom 约束（每月某天）：月级。
+  if (dom.type !== 'any') return 30 * 24 * 3600_000;
+  // dow 约束（每周某天/某些天）：周级（列表形态实际更密，保守偏大）。
+  if (dow.type !== 'any') return 7 * 24 * 3600_000;
+  // 定点 `M H * * *`：日级。
+  return 24 * 3600_000;
+}
+
+function planTypeImpliedIntervalMs(planType: PlanType, cronExpr: string): number | null {
+  switch (planType) {
+    case 'hourly':
+      return 3600_000;
+    case 'daily':
+      return 24 * 3600_000;
+    case 'weekly':
+      return 7 * 24 * 3600_000;
+    case 'monthly':
+      return 30 * 24 * 3600_000;
+    case 'cron':
+      return cronExprImpliedIntervalMs(cronExpr);
+    default:
+      // once（单次无频率语义）、advanced（既有任务、表单不暴露调度细节）不判。
+      return null;
+  }
+}
+
+// ── Cron 时区名校验 ────────────────────────────────────────────────────────────
+
+/**
+ * 2026-11-05 现场：用户在「Cron 时区」填了 `bejing`（既拼错、也不是 IANA 名），
+ * 表单原样透传给引擎，`cron.add` 才在第三方 cron 库（croner 的 CronDate/toTZ）
+ * 里炸掉，一整段英文原文糊到「保存失败：」后面。
+ *
+ * 判据与引擎**同源**：引擎那条链最终就是 `new Intl.DateTimeFormat(..., {
+ * timeZone: tz })`（croner dist 的 toTZ），所以这里用同一个 API 试一遍即可 ——
+ * 既不会误拦引擎认得的别名（US/Eastern、PRC、Japan 之类），也不会放过引擎认
+ * 不出的写法（Asia/Beijing、GMT+8、bejing）。空串合法（留空 = 用系统时区）。
+ *
+ * 注意 IANA 名录里**没有**裸城市名/中文拼音（beijing、shanghai 都非法），这是
+ * 用户最容易踩的一脚 —— 校验文案因此要给出正确写法的例子。
+ */
+export function isValidCronTimeZone(tz: string): boolean {
+  const value = tz.trim();
+  if (!value) return true;
+  try {
+    // 只要构造成功就说明这个 zone id 认得；结果本身不用。
+    const probe = new Intl.DateTimeFormat('en-US', { timeZone: value });
+    return probe.resolvedOptions().timeZone.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 任务正文里的频率词与当前调度是否错配。非阻断提示用——不要接进 validate() 的
+ * errors（那会挡住保存：有意高频运行的任务是合法形态）。
+ */
+export function isPromptScheduleFrequencyMismatch(
+  promptText: string,
+  planType: PlanType,
+  cronExpr: string,
+): boolean {
+  const expected = promptImpliedMinIntervalMs(promptText);
+  if (expected === null) return false;
+  const actual = planTypeImpliedIntervalMs(planType, cronExpr);
+  if (actual === null) return false;
+  return actual !== expected;
 }

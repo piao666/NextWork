@@ -353,9 +353,16 @@ const PEER_KIND_LABELS: Record<string, string> = {
  * conversation/user id, so a "direct:" peer used to reach the sidebar as a bare
  * number ("300249264926180255"). Platforms whose direct peer id IS readable — a
  * username, an email local part — stay out of this map on purpose.
+ *
+ * Weixin joins for BUG-005 (2026-11-03): its direct peer id is a 28-char
+ * opaque openid ("o9cq80xtkffxzppsulxyjjvxvu48") that the 20-char truncate
+ * silently amputates ("o9cq80xtkffxzppsulx") with no ellipsis hint — the user
+ * reads it as a display bug, not a truncation. Same treatment as DingTalk:
+ * the platform label ("[微信] 私聊") beats an unrecognizable id.
  */
 const DIRECT_PEER_FALLBACK_LABELS: Partial<Record<Platform, string>> = {
   dingtalk: '私聊',
+  weixin: '私聊',
 };
 
 /**
@@ -1179,6 +1186,40 @@ export class OpenClawChannelSessionSync {
    * IM 会话；那里会顺手把历史上已经建出来的旧 "[定时]" 会话回收掉。
    * （原先写的是「留在侧边栏不动」—— 那条取舍已推翻，见 reclaimLocalCronSessions。）
    */
+  /**
+   * [#59/#47] 2026-10-21：标题纠正——任务名晚于会话创建时（冷缓存首建顶着
+   * jobId 前 8 位），复用路径发现标题与任务名不匹配时自动纠正。
+   * 此前标题一次写死（代码注释自认「没有第二遍会去改名」），用户改任务名后
+   * 左侧列表永远显示旧名/id 前缀。
+   */
+  updateCronSessionTitleIfNeeded(
+    sessionId: string,
+    jobId: string,
+    jobName: string | null,
+  ): void {
+    if (!jobName?.trim()) return;
+    const session = this.coworkStore.getSession(sessionId);
+    if (!session) return;
+    const currentTitle = session.title?.trim() ?? '';
+    const cronLabel = t('cronSessionPrefix');
+    const expectedTitle = `[${cronLabel}] ${jobName.trim()}`;
+    // 已经正确：不动
+    if (currentTitle === expectedTitle) return;
+    // 不是 [定时] 前缀的会话：不动（可能是用户改过名）
+    if (!currentTitle.startsWith(`[${cronLabel}]`)) return;
+    // 当前是 jobId 前缀或旧任务名：纠正为新名
+    const oldPrefix = currentTitle.slice(cronLabel.length + 3, 11); // "[定时] " 后取 8 位
+    const isJobIdPrefix = currentTitle === `[${cronLabel}] ${jobId.slice(0, 8)}`;
+    const isOldJobName = currentTitle !== expectedTitle && currentTitle.startsWith(`[${cronLabel}] `);
+    if (isJobIdPrefix || isOldJobName) {
+      this.coworkStore.updateSession(sessionId, { title: expectedTitle });
+      console.log(
+        '[ChannelSessionSync] corrected cron session title:',
+        { sessionId, jobId, from: currentTitle, to: expectedTitle },
+      );
+    }
+  }
+
   findExistingCronSessionId(sessionKey: string): string | null {
     const cronKey = parseOpenClawCronSessionKey(sessionKey);
     if (!cronKey) return null;

@@ -73,6 +73,13 @@ export interface TaskState {
   lastDurationMs: number | null;
   runningAtMs: number | null;
   consecutiveErrors: number;
+  /**
+   * [S4/P-30] 引擎 10 连败自动停用标记（schema/cron.ts:507 已透出，
+   * public-job.ts:14 不删）。App 侧此前零映射——任务被引擎停用后
+   * UI 只显示一个被关掉的开关，无原因无恢复指引。映射后 UI 区分
+   * 「引擎自动停用」与「用户手动暂停」。
+   */
+  autoDisabled?: boolean;
 }
 
 export interface ScheduledTask {
@@ -97,6 +104,16 @@ export interface ScheduledTaskRun {
   taskId: string;
   sessionId: string | null;
   sessionKey: string | null;
+  /**
+   * 引擎 CronRunLogEntry.runId —— 会话消息 metadata 里 `openclawCronRunSessionKey`
+   * （`cron:<jobId>:run:<runId>`）的 run 段。运行历史弹窗靠它把「整个会话」切成
+   * 「本轮 run」的消息（2026-11-05：一个任务复用同一 session，轮次全叠在一起，
+   * 点开一条历史会看到所有轮的思考行和输出）。
+   *
+   * 注意与上面的 id 区分：id 是 `jobId-ts` 拼出来的稳定展示键，不是引擎的 runId。
+   * 老记录/引擎未回填时为 null，弹窗切片退回时间戳就近锚定。
+   */
+  runId?: string | null;
   status: TaskStatus;
   startedAt: string;
   finishedAt: string | null;
@@ -110,6 +127,16 @@ export interface ScheduledTaskRun {
    * 带自动兜底换模型的场景，这一项就是「实际跑的」而不是任务上配的。
    */
   model?: string | null;
+  /**
+   * [P-48] 本轮投递结果（引擎 CronRunLogEntry 已交付，2026-10-20 起映射）：
+   * delivered | not-delivered | unknown | not-requested。老记录缺席为 null。
+   * 「任务显示成功但群里没收到」靠它区分——deliveryError 只有失败时才有值。
+   */
+  deliveryStatus?: string | null;
+  /** 引擎 delivered 布尔（与 deliveryStatus 语义同源，缺失为 null）。 */
+  delivered?: boolean | null;
+  /** 投递 trace 解析出的目标渠道（resolved 优先、intended 兜底），缺失为 null。 */
+  deliveryChannel?: string | null;
 }
 
 export interface ScheduledTaskRunWithName extends ScheduledTaskRun {
@@ -136,6 +163,12 @@ export interface ScheduledTaskInput {
   delivery?: ScheduledTaskDelivery;
   agentId?: string | null;
   sessionKey?: string | null;
+  /**
+   * [S3] 声明式收敛身份（引擎 cron.add 已支持 declarationKey 匹配去重）。
+   * 迁移场景下用 legacy id 派生（如 migrated-legacy-<oldId>），重放时
+   * 引擎不新建同名 job——修 P-16 迁移非幂等。
+   */
+  declarationKey?: string;
 }
 
 export interface ScheduledTaskStatusEvent {

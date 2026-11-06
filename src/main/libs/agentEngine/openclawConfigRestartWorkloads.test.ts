@@ -121,6 +121,40 @@ test('desktop activity remains protective independently of IM terminal events', 
   });
 });
 
+test('a user turn inside its startup window blocks config restart even before the client connects', () => {
+  // 2026-10-30 诊断包 66cc660f：数字分身蒸馏打满 CPU，网关事件循环饿 25s，
+  // 用户消息发出后 ensureGatewayClientReady 握手 27.5s —— 这段窗口里
+  // gatewayClient 为 null、activeTurns 未登记、IM 工作量为零，快照 state=Unknown，
+  // 「Unknown 不拦重启」放行了 deferred 硬重启，SIGTERM 恰好落在那轮的
+  // sessions.patch 上。启动窗口登记（pendingTurnStartupAtMs，runTurn 进入时
+  // set）必须让快照在这段时间报 Busy。
+  vi.useFakeTimers();
+  const { adapter } = setup();
+  adapter.pendingTurnStartupAtMs.set('synthetic-session', Date.now());
+  expect(adapter.getConfigRestartWorkloadSnapshot()).toMatchObject({
+    state: ConfigWorkloadState.Busy, activeTurns: 0, pendingTurnStartups: 1,
+  });
+  // activeTurns 登记（启动窗口结束）即撤掉登记：之后由 activeTurns 接管。
+  adapter.activeTurns.set('synthetic-session', {});
+  adapter.pendingTurnStartupAtMs.delete('synthetic-session');
+  expect(adapter.getConfigRestartWorkloadSnapshot()).toMatchObject({
+    state: ConfigWorkloadState.Busy, activeTurns: 1, pendingTurnStartups: 0,
+  });
+});
+
+test('a stale pending turn startup expires back to the old gate semantics', () => {
+  vi.useFakeTimers();
+  const { adapter } = setup();
+  adapter.pendingTurnStartupAtMs.set('synthetic-session', Date.now());
+  // 超过 RESTART_GATE_TURN_STARTUP_GRACE_MS（60s）的启动登记视同不存在，
+  // 且被顺手清掉 —— 启动中途失败的轮没有显式清理出口，靠保鲜期兜底。
+  vi.advanceTimersByTime(60_001);
+  expect(adapter.getConfigRestartWorkloadSnapshot()).toMatchObject({
+    state: ConfigWorkloadState.Unknown, pendingTurnStartups: 0,
+  });
+  expect(adapter.pendingTurnStartupAtMs.size).toBe(0);
+});
+
 test('events delivered by a retired connection cannot revive IM evidence', async () => {
   const { adapter } = setup();
   let callbacks: any;

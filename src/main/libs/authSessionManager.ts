@@ -36,7 +36,10 @@ type AuthSessionManagerOptions = {
   getTokens: () => AuthTokens | null;
   saveTokens: (tokens: AuthTokens) => void;
   fetch: AuthFetch;
-  getRefreshUrl: () => string;
+  // refreshToken 拼进 URL query：zs-admin 的 refresh-token 端点用 @RequestParam
+  // 接收（POST .../auth/refresh-token?refreshToken=<token>），JSON body 不生效。
+  //（11-30 分支 442763602 同款修复，两端已合流。）
+  getRefreshUrl: (refreshToken: string) => string;
   buildRefreshRequestBody: (refreshToken: string) => string;
   onTerminalFailure: (result: AuthRefreshResultWithoutTiming) => void;
   onRefreshSuccess?: (result: AuthRefreshResultWithoutTiming) => void;
@@ -63,6 +66,12 @@ const DEFAULT_REFRESH_TIMEOUT_MS = 15_000;
 // `response.status === 401` 那道 HTTP 判断根本命不中。漏掉它的话，refreshToken
 // 真作废时会被判成瞬态失败，用户卡在「暂时不可用」的循环里，永远等不到去重新登录
 //（这正是 main.ts 接线处注释警告的那个坑）。
+// 400（2026-11-04）：refresh-token 端点对无效/过期刷新令牌返回
+// `{"code":400,"msg":"无效的刷新令牌"}`，是终态语义。但**裸 400 不进这个集合**
+//（11-30 分支 442763602 的口径，比本仓 41b621966 更稳）：其余 400（如
+//「请求参数缺失」）按瞬态处理，避免上游/客户端侧问题误踢登录态。终态判据走
+// 下方 invalidRefreshToken 的精确匹配（code 400 + msg 字面量，见
+// authSessionManager.enterprise.test.ts 的用例锁）。
 const TERMINAL_REFRESH_ERROR_CODES = new Set([
   401,
   40100,
@@ -277,7 +286,7 @@ export class AuthSessionManager {
     }, this.options.timeoutMs);
 
     try {
-      const refreshUrl = this.options.getRefreshUrl();
+      const refreshUrl = this.options.getRefreshUrl(tokens.refreshToken);
       this.options.log?.info(`[Auth] requesting token refresh (reason: ${reason})`);
       const response = await this.options.fetch(refreshUrl, {
         method: 'POST',
@@ -332,11 +341,12 @@ export class AuthSessionManager {
 
       // 401 与已知业务码立即判定终态；403 语义上同为「凭证被拒」，但可能来自网关层
       // 的偶发抖动，故累计到阈值才升级（阈值理由见常量声明处）。
-      const rejectedByServer = response.status === 401
+      const invalidRefreshToken = errorCode === 400 && body?.msg === '无效的刷新令牌';
+      const rejectedByServer = invalidRefreshToken || response.status === 401
         || response.status === 403
         || (errorCode !== undefined && TERMINAL_REFRESH_ERROR_CODES.has(errorCode));
       if (rejectedByServer) this.consecutiveRefreshRejections += 1;
-      const isTerminalFailure = response.status === 401
+      const isTerminalFailure = invalidRefreshToken || response.status === 401
         || (errorCode !== undefined && TERMINAL_REFRESH_ERROR_CODES.has(errorCode))
         || (rejectedByServer && this.consecutiveRefreshRejections >= REFRESH_REJECTION_TERMINAL_THRESHOLD);
       const result: AuthRefreshResultWithoutTiming = {

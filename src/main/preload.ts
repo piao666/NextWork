@@ -1,12 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 
 import { IpcChannel as ScheduledTaskIpc } from '../scheduledTask/constants';
-import {
-  type ActivityHostExecuteActionInput,
-  type ActivityHostGetContextInput,
-  type ActivityHostGetSlotInput,
-  ActivityIpc,
-} from '../shared/activity/constants';
 import { AgentIpcChannel, AgentLegacyIdentityCleanupStatus } from '../shared/agent/constants';
 import { type DistillationInput, DistillationIpc, type InitialProfile, type ProfileSaveInput } from '../shared/agentDistillation/contracts';
 import { ApiIpcChannel } from '../shared/api/constants';
@@ -1360,14 +1354,8 @@ contextBridge.exposeInMainWorld('electron', {
     openSystemNotificationSettings: () =>
       ipcRenderer.invoke(AppIpcChannel.OpenSystemNotificationSettings),
   },
-  activity: {
-    getSlot: (input: ActivityHostGetSlotInput) =>
-      ipcRenderer.invoke(ActivityIpc.HostGetSlot, input),
-    getContext: (input: ActivityHostGetContextInput) =>
-      ipcRenderer.invoke(ActivityIpc.HostGetContext, input),
-    executeAction: (input: ActivityHostExecuteActionInput) =>
-      ipcRenderer.invoke(ActivityIpc.HostExecuteAction, input),
-  },
+  // 2026-11-04：activity 命名空间（签到 / StartupCredit 活动体系）已删除——
+  // 活动后端不存在，整链（IPC / shared/activity / renderer UI）一并摘除。
   appUpdate: {
     getState: () => ipcRenderer.invoke(AppUpdateIpc.GetState),
     checkNow: (options?: { manual?: boolean; userId?: string | null }) =>
@@ -1627,9 +1615,6 @@ contextBridge.exposeInMainWorld('electron', {
     getModels: (options?: { force?: boolean }) =>
       ipcRenderer.invoke(AuthIpcChannel.GetModels, options),
     getPricingCatalog: () => ipcRenderer.invoke(AuthIpcChannel.GetPricingCatalog),
-    getProfileSummary: () => ipcRenderer.invoke(AuthIpcChannel.GetProfileSummary),
-    claimCreditsFinalReward: (campaignCode: string) =>
-      ipcRenderer.invoke(AuthIpcChannel.ClaimCreditsFinalReward, { campaignCode }),
     getPendingCallback: () => ipcRenderer.invoke(AuthIpcChannel.GetPendingCallback),
     onCallback: (callback: (data: { code: string }) => void) => {
       const handler = (_event: any, data: { code: string }) => callback(data);

@@ -47,6 +47,20 @@ describe('stripCronRecentRunHistoryBlock', () => {
     expect(stripCronRecentRunHistoryBlock(once)).toBe(once);
   });
 
+  // 2026-11-04 引擎在 FOOTER 末尾追加了第 5 条（频率级防重复）：旧末句退居倒数
+  // 第二，尾锚若不同步收口到新末句，非贪婪会在旧末句处提前停，第 5 条整句漏在
+  // 界面上。这条守新形态（历史行顺带带引擎日期前缀）；旧形态由上面的用例守。
+  test('FOOTER 带 2026-11-04 追加的第 5 条时也整块剥掉', () => {
+    const FOOTER_V2 = FOOTER + '\n'
+      + '如果任务正文限定了发送频率（如「每日」「每天」「每周」），以任务正文为准：当上面历史里已经有今天的产出、而任务要求的是每天一次时，本轮没有需要交付的内容，直接只回复 NO_REPLY——不要再另挑一批新内容充数。';
+    const block = [HEADER, '', '1. [2026-11-04 09:31] 上轮产出', '', FOOTER_V2].join('\n');
+    const prompt = `每日成语\n\n${block}\n\n这是一次无人值守的定时任务运行。`;
+    // 前言由隔壁 stripCronUnattendedPreamble 负责，这里只保证回灌块整块走掉。
+    expect(stripCronRecentRunHistoryBlock(prompt)).toBe(
+      '每日成语\n\n这是一次无人值守的定时任务运行。',
+    );
+  });
+
   test('不含回灌块的消息一字不动', () => {
     // 「避免重复」这类措辞用户自己也会写，不能拿来当判据。
     const userText = '以后每次都说点不一样的，避免重复。以下是本任务最近几次运行实际发出的内容——这是我要求你照抄的格式。';

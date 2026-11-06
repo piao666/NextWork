@@ -15,6 +15,7 @@ export const EnterpriseAuthEndpoint = {
   SmsLogin: '/admin-api/system/auth/sms-login',
   SmsLoginConfirm: '/admin-api/system/auth/sms-login-confirm',
   PasswordLogin: '/admin-api/system/auth/password-login',
+  RefreshToken: '/admin-api/system/auth/refresh-token',
   UpdateOwnPassword: '/admin-api/system/user/profile/update-password',
   User: '/admin-api/system/user/get',
 } as const;

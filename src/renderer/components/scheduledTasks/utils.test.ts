@@ -14,8 +14,12 @@ import {
   formatScheduledTaskRunError,
   getTaskDisplayStatus,
   isEngineInternalSessionKey,
+  isPromptScheduleFrequencyMismatch,
   isSavedTaskModelRefTrusted,
   isScheduledTaskModelUnavailable,
+  isValidCronTimeZone,
+  localizeScheduledTaskDeliveryError,
+  resolveScheduledTaskErrorDetail,
   stripCronMetadataPrefix,
   TaskDisplayStatus,
 } from './utils';
@@ -319,6 +323,32 @@ describe('formatScheduledTaskLastError', () => {
     );
   });
 
+  test('replaces the three announce-target validation errors with friendly copy', () => {
+    // openclaw/src/cron/delivery-channel-validation.ts 的三条原文，逐条钉住。
+    // 2026-11-03 线上：微信开关关掉后手动运行每次都弹
+    // `运行任务失败: invalid cron.update params: delivery.channel is not configured: NextWork-weixin`。
+    const raws = [
+      'invalid cron.update params: delivery.channel is not configured: NextWork-weixin',
+      'invalid cron.update params: delivery.channel is not a known channel: dingtalk',
+      'invalid cron.update params: delivery.channel must be one of: dingtalk-connector, feishu',
+      'invalid cron.update params: delivery.failureDestination.channel is not configured: openclaw-weixin',
+    ];
+
+    for (const rawError of raws) {
+      const copy = i18nService.t('scheduledTasksDeliveryChannelUnavailable');
+      expect(formatScheduledTaskLastError(rawError)).toBe(copy);
+      expect(formatScheduledTaskRunError(rawError)).toBe(copy);
+      // toast 走这条窄入口：命中就给中文，没命中返回 null（原文照旧）。
+      expect(localizeScheduledTaskDeliveryError(rawError)).toBe(copy);
+    }
+  });
+
+  test('the delivery-error localizer leaves other engine errors alone', () => {
+    // toast 不吞网关/模型的英文原文 —— 那些有诊断价值。
+    expect(localizeScheduledTaskDeliveryError('ECONNREFUSED 127.0.0.1:18789')).toBeNull();
+    expect(localizeScheduledTaskDeliveryError('')).toBeNull();
+  });
+
   test('replaces the missing engine provider credentials error with friendly copy', () => {
     const rawError = 'FailoverError: No API key found for provider "企业AI工作台". Auth store: C:\\Users\\cy599\\AppData\\Roaming\\NextWorkDev\\openclaw\\state\\agents\\main\\agent\\auth-profiles.json (agentDir: C:\\Users\\cy599\\AppData\\Roaming\\NextWorkDev\\openclaw\\state\\agents\\main\\agent). Configure auth for this agent (openclaw agents add <id>) or copy only portable static auth profiles from the main agentDir.';
 
@@ -358,6 +388,67 @@ describe('formatScheduledTaskLastError', () => {
     expect(formatScheduledTaskLastError('')).toBe('');
     expect(formatScheduledTaskLastError('   ')).toBe('   ');
     expect(formatScheduledTaskLastError('任务执行时工作区被占用')).toBe('任务执行时工作区被占用');
+  });
+});
+
+// BUG-004（2026-11-03）：跑满墙钟上限的超时失败，chat 出口被引擎洗成
+// `⚠️ Agent couldn't generate a response. …`（归类 ModelNoVisibleReply），界面
+// 会显示「思考已完成，但没有输出内容」—— 指错方向。带上 durationMs/timeoutSeconds
+// 证据（run.durationMs / task.state.lastDurationMs + payload.timeoutSeconds）后
+// 三个界面改写成超时文案，引擎原文照旧留在「技术详情」里（用户拍板：超时就说是
+// 超时，并且记录报错内容）。判据与 main 侧自动重试共用（scheduledTask/timeoutFailure）。
+describe('BUG-004 timeout evidence rewrite', () => {
+  // 现场：job d115b4f6，2026-10-15，durationMs 1005484 vs timeoutSeconds 1000。
+  const washedTimeoutError =
+    '⚠️ Agent couldn\'t generate a response. Note: some tool actions may have '
+    + 'already been executed — please verify before retrying.';
+  const evidence = { durationMs: 1_005_484, timeoutSeconds: 1000 };
+
+  test('rewrites the washed no-reply error as the timeout copy when evidence is present', () => {
+    expect(formatScheduledTaskLastError(washedTimeoutError, evidence)).toBe(
+      i18nService.t('coworkErrorModelResponseTimeout'),
+    );
+    expect(formatScheduledTaskRunError(washedTimeoutError, evidence)).toBe(
+      i18nService.t('coworkErrorModelResponseTimeout'),
+    );
+  });
+
+  test('without evidence the same error keeps its original (misleading) mapping', () => {
+    // 只有拿到时长证据才改写：不传 evidence 的调用方（历史遗留路径）行为不变。
+    expect(formatScheduledTaskLastError(washedTimeoutError)).toBe(
+      i18nService.t('coworkErrorModelNoVisibleReply'),
+    );
+  });
+
+  test('duration well below the limit is not rewritten', () => {
+    // 真空响应（几秒就失败）不归超时 —— 时长是硬证据。
+    expect(
+      formatScheduledTaskLastError(washedTimeoutError, { durationMs: 4_563, timeoutSeconds: 1000 }),
+    ).toBe(i18nService.t('coworkErrorModelNoVisibleReply'));
+  });
+
+  test('missing timeoutSeconds falls back to the engine default 3600s', () => {
+    // AllRunsHistory 跨任务列表拿不到 payload.timeoutSeconds：跑满缺省安全上限
+    // （AGENT_TURN_SAFETY_TIMEOUT_MS = 60min）同样该判超时。
+    expect(
+      formatScheduledTaskLastError(washedTimeoutError, { durationMs: 3_601_000 }),
+    ).toBe(i18nService.t('coworkErrorModelResponseTimeout'));
+  });
+
+  test('operator-cancel and other own-key errors are never rewritten', () => {
+    // ownKey（操作者取消/投递渠道等）在超时改写之前就返回：被取消的 run 哪怕
+    // 时长贴上限（先跑了很久才被停），说的也必须是「已取消」而不是超时。
+    expect(
+      formatScheduledTaskLastError('Cancelled by operator.', {
+        durationMs: 1_005_484,
+        timeoutSeconds: 1000,
+      }),
+    ).toBe(i18nService.t('scheduledTasksRunCancelled'));
+  });
+
+  test('the technical-details disclosure still carries the raw engine text', () => {
+    // 「记录报错内容」：改写成超时文案后，原文 ≠ 文案 → 技术详情照旧展开。
+    expect(resolveScheduledTaskErrorDetail(washedTimeoutError, evidence)).toBe(washedTimeoutError);
   });
 });
 
@@ -623,5 +714,93 @@ describe('isEngineInternalSessionKey', () => {
     expect(isEngineInternalSessionKey(null)).toBe(false);
     expect(isEngineInternalSessionKey(undefined)).toBe(false);
     expect(isEngineInternalSessionKey('   ')).toBe(false);
+  });
+});
+
+// 2026-11-05 现场（诊断包 7e16bbaf）：任务正文「每天」配 cron */10，用户改成
+// 「每次」后频率级防重复判据失效、每轮全量出稿。判定必须双向（更密 / 更稀都
+// 报）、保守（认不出的表达式不判）且绝不接进表单阻断校验。
+describe('isPromptScheduleFrequencyMismatch', () => {
+  test('现场形态：正文「每天」+ cron */10 报错配', () => {
+    expect(
+      isPromptScheduleFrequencyMismatch('每天推荐2个热度最高的娱乐新闻给我，不要重复', 'cron', '*/10 * * * *'),
+    ).toBe(true);
+  });
+
+  test('正文「每次」不构成频率约束，同调度不报', () => {
+    expect(
+      isPromptScheduleFrequencyMismatch('每次推荐2个热度最高的娱乐新闻给我，不要重复', 'cron', '*/10 * * * *'),
+    ).toBe(false);
+  });
+
+  test('频率词与调度档位一致时不报', () => {
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'daily', '')).toBe(false);
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'cron', '0 9 * * *')).toBe(false);
+    expect(isPromptScheduleFrequencyMismatch('每周汇总', 'weekly', '')).toBe(false);
+    expect(isPromptScheduleFrequencyMismatch('每小时提醒', 'cron', '0 * * * *')).toBe(false);
+    expect(isPromptScheduleFrequencyMismatch('每小时提醒', 'hourly', '')).toBe(false);
+  });
+
+  test('反向错配也报：正文「每天」配每周调度', () => {
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'weekly', '')).toBe(true);
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'cron', '0 9 * * 1')).toBe(true);
+  });
+
+  test('cron 每 15 分钟配「每天」也报；dom 约束走月级档', () => {
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'cron', '*/15 * * * *')).toBe(true);
+    expect(isPromptScheduleFrequencyMismatch('每周发一条', 'cron', '0 9 1 * *')).toBe(true);
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'cron', '0 9 1 * *')).toBe(true);
+  });
+
+  test('「每月」不在词表：正文只写每月时不判', () => {
+    expect(isPromptScheduleFrequencyMismatch('每月发一条', 'daily', '')).toBe(false);
+  });
+
+  test('解析不了的 cron 字段与 once/advanced 不判（宁漏勿误）', () => {
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'cron', 'L W * * MON')).toBe(false);
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'cron', '')).toBe(false);
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'once', '')).toBe(false);
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'advanced', '')).toBe(false);
+  });
+
+  test('无频率词的正文一律不报', () => {
+    expect(isPromptScheduleFrequencyMismatch('推荐2个娱乐新闻', 'cron', '*/10 * * * *')).toBe(false);
+    expect(isPromptScheduleFrequencyMismatch('', 'daily', '')).toBe(false);
+  });
+});
+
+// 2026-11-05 现场：时区填成 `bejing`（既拼错又非 IANA 名），表单原样透传给引擎，
+// cron.add 在 croner 的 CronDate/toTZ 里炸出一大段英文原文。判据必须与引擎同源
+// （都是 Intl.DateTimeFormat 试一遍），既不误拦引擎认得的别名，也不放过漏网的写法。
+describe('isValidCronTimeZone', () => {
+  test('现场形态：bejing / beijing / Asia/Beijing 一律判非法', () => {
+    expect(isValidCronTimeZone('bejing')).toBe(false);
+    expect(isValidCronTimeZone('beijing')).toBe(false);
+    expect(isValidCronTimeZone('Asia/Beijing')).toBe(false);
+    expect(isValidCronTimeZone('Shanghai')).toBe(false);
+  });
+
+  test('标准 IANA 名合法，大小写不敏感', () => {
+    expect(isValidCronTimeZone('Asia/Shanghai')).toBe(true);
+    expect(isValidCronTimeZone('asia/shanghai')).toBe(true);
+    expect(isValidCronTimeZone('  Asia/Shanghai  ')).toBe(true);
+    expect(isValidCronTimeZone('UTC')).toBe(true);
+  });
+
+  test('引擎认得的别名不误拦（US/Eastern、PRC、Japan、Etc/GMT-8）', () => {
+    expect(isValidCronTimeZone('US/Eastern')).toBe(true);
+    expect(isValidCronTimeZone('PRC')).toBe(true);
+    expect(isValidCronTimeZone('Japan')).toBe(true);
+    expect(isValidCronTimeZone('Etc/GMT-8')).toBe(true);
+  });
+
+  test('GMT+8 / UTC+8 这类偏移写法引擎不认，判非法', () => {
+    expect(isValidCronTimeZone('GMT+8')).toBe(false);
+    expect(isValidCronTimeZone('UTC+8')).toBe(false);
+  });
+
+  test('留空合法（表示用系统时区），纯空白同视', () => {
+    expect(isValidCronTimeZone('')).toBe(true);
+    expect(isValidCronTimeZone('   ')).toBe(true);
   });
 });

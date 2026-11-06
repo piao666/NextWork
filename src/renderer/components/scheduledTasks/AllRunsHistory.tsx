@@ -3,9 +3,10 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useSelector } from 'react-redux';
 
 import { ScheduledTaskDataStatus, TaskStatus } from '../../../scheduledTask/constants';
+import { createRunFilter } from '../../../scheduledTask/runFilter';
 import type { RunFilter, ScheduledTaskRunWithName } from '../../../scheduledTask/types';
 import { i18nService } from '../../services/i18n';
-import { scheduledTaskService, RUN_PAGE_SIZE } from '../../services/scheduledTask';
+import { RUN_PAGE_SIZE,scheduledTaskService } from '../../services/scheduledTask';
 import { RootState } from '../../store';
 import DateInput from './DateInput';
 import RunSessionModal from './RunSessionModal';
@@ -46,18 +47,6 @@ const statusConfig: Record<TaskStatus, { label: string; color: string; activeCol
   },
 };
 
-function applyClientFilter(
-  runs: ScheduledTaskRunWithName[],
-  filter: RunFilter,
-): ScheduledTaskRunWithName[] {
-  return runs.filter(run => {
-    if (filter.status && run.status !== filter.status) return false;
-    if (filter.startDate && run.startedAt < filter.startDate + 'T00:00:00') return false;
-    if (filter.endDate && run.startedAt > filter.endDate + 'T23:59:59') return false;
-    return true;
-  });
-}
-
 const EMPTY_FILTER: RunFilter = {};
 
 const AllRunsHistory: React.FC = () => {
@@ -71,7 +60,7 @@ const AllRunsHistory: React.FC = () => {
   const hasActiveFilter = Boolean(filter.startDate || filter.endDate || filter.status);
 
   const displayedRuns = useMemo(
-    () => (hasActiveFilter ? applyClientFilter(allRuns, filter) : allRuns),
+    () => (hasActiveFilter ? allRuns.filter(createRunFilter(filter)) : allRuns),
     [allRuns, filter, hasActiveFilter],
   );
 
@@ -302,8 +291,12 @@ const AllRunsHistory: React.FC = () => {
             runStartedAt={viewingRun.startedAt}
             sessionId={viewingRun.sessionId}
             sessionKey={viewingRun.sessionKey}
+            runId={viewingRun.runId}
             runSummary={viewingRun.summary}
             runError={viewingRun.error}
+            // 跨任务列表拿不到所属任务的 timeoutSeconds —— 省略后判据按引擎
+            // 缺省 3600s 处理（AGENT_TURN_SAFETY_TIMEOUT_MS）。BUG-004。
+            runDurationMs={viewingRun.durationMs}
             onClose={() => setViewingRun(null)}
           />
         )}

@@ -4,7 +4,7 @@ import { DistillationErrorCode, DistillationLimits } from '../../shared/agentDis
 import { ApiFormat, ProviderName } from '../../shared/providers';
 import { buildAnthropicMessagesUrl, buildGeminiGenerateContentUrl, extractTextFromAnthropicResponse, extractTextFromGeminiResponse } from '../libs/coworkModelApi';
 import { getOpenClawTokenProxyPort } from '../libs/openclawTokenProxy';
-import { checkCancelled, DistillationError } from './errors';
+import { checkCancelled, DistillationError, ModelHttpError } from './errors';
 import type { GenerateText } from './generation';
 import { assertModelResponseComplete } from './modelResponse';
 import { resolveDistillationModel } from './modelSelection';
@@ -64,7 +64,11 @@ export function createDistillationModelClient(onModel: (model: string) => void):
       const response = await net.fetch(endpoint, {
         method: 'POST', headers, body: JSON.stringify(body), signal: AbortSignal.any([signal, timeout]),
       });
-      if (!response.ok || !response.body) throw new DistillationError(DistillationErrorCode.ModelFailed, `HTTP ${response.status}`);
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        throw new ModelHttpError(response.status);
+      }
+      if (!response.body) throw new DistillationError(DistillationErrorCode.ModelFailed, 'Model response has no body');
       const reader = response.body.getReader();
       const chunks: Uint8Array[] = [];
       let bytes = 0;

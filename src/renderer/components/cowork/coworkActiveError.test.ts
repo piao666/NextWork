@@ -1,4 +1,4 @@
-import { expect, test } from 'vitest';
+import { describe, expect, test } from 'vitest';
 
 import { CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
 import { i18nService } from '../../services/i18n';
@@ -691,6 +691,27 @@ test('普通对话的限流仍是通用文案，没被定时任务那套揽走',
   expect(result?.title).toBe(i18nService.t(CoworkErrorI18nKey.RateLimit));
 });
 
+// 2026-11-04（学习总结 71b61898）：引擎 tool-loop recovery 终止的 run，cron 落库链
+// 按转录判词改写文案后落的是这条形态 —— content/errorKey 都是 coworkErrorToolLoopBlocked。
+// 错误条必须照弹（errorKey 不在 UNNAMED_CAUSE 名单）、title 说「模型重复调用了同一
+// 工具」而不是误导的「模型请求失败」（真实判词在被洗掉的 error 字段里）。
+test('tool-loop 终止的定时任务轮次错误条照弹且说真话', () => {
+  const copy = i18nService.t('coworkErrorToolLoopBlocked');
+  const result = resolveActiveCoworkError([
+    cronTurnUser('u1', '请读取我obsidian知识库中本周的学习笔记，整理成一份学习总结'),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: copy,
+      metadata: { error: copy, isError: true, errorKey: CoworkErrorI18nKey.ToolLoopBlocked },
+    }),
+  ]);
+
+  expect(result).not.toBeNull();
+  expect(result?.title).toBe(copy);
+  expect(result?.title).not.toBe(i18nService.t(CoworkErrorI18nKey.ModelRequestFailed));
+});
+
 test('历史轮次的报错卡片与当时的 warning 条同源（定时任务专属文案）', () => {
   // 真实调用形态：AssistantTurnBlock 传进来的是**筛过的错误消息**（不含 user 消息），
   // 轮次起点只能由 context.turnStart 显式给出 —— 早期那版靠数组内倒找 user 消息，
@@ -784,9 +805,9 @@ test('cron 出口写下的 cronJobId 会被带出来', () => {
     message({
       id: 'e1',
       type: 'system',
-      content: '模型凭证未同步成功，请重启应用或重新登录后再试。',
+      content: '定时任务触发时应用未启动，补跑时未就绪。现在已就绪，点「重试」即可。',
       metadata: {
-        error: '模型凭证未同步成功，请重启应用或重新登录后再试。',
+        error: '定时任务触发时应用未启动，补跑时未就绪。现在已就绪，点「重试」即可。',
         isError: true,
         cronJobId: jobId,
       },
@@ -928,4 +949,21 @@ test('收窄这一个 key 之后，其它 cron 失败仍照弹错误条', () => 
 
   expect(result).not.toBeNull();
   expect(result?.title).toBe(i18nService.t('scheduledTasksDeliveryChannelRequired'));
+});
+
+// [附录C#29 回归锁] 2026-10-20 ST-T015：余额用完不该挂「任务执行失败」字样。
+// 4b02b9c4 修复后，错误条的判定应区分「余额证据」与「通用失败」。
+describe('balance error does not carry task failure label (bug #29 regression lock)', () => {
+  test('coworkActivityFailed key is distinct from quota exhaustion key', async () => {
+    const { CoworkErrorI18nKey, isLobsterAIQuotaExhaustedError } = await import(
+      '../../../common/coworkErrorClassify'
+    );
+    // 两个 key 不同——余额不足错误不应命中 coworkActivityFailed 文案。
+    // coworkActivityFailed 是 i18n 原生键（messageDisplayUtils/AgentTaskRow
+    // 直用字符串，不在 CoworkErrorI18nKey 枚举里），故用字面量对照。
+    expect(CoworkErrorI18nKey.InsufficientBalance).not.toBe('coworkActivityFailed');
+    // isLobsterAIQuotaExhaustedError 只认 403 证据文案，不认通用失败文案。
+    expect(isLobsterAIQuotaExhaustedError('当前余额不足，请充值后重试')).toBe(true);
+    expect(isLobsterAIQuotaExhaustedError('任务执行失败')).toBe(false);
+  });
 });

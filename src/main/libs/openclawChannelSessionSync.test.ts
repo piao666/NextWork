@@ -1312,3 +1312,15 @@ test('buildChannelDisplayName truncates long fallback ids to 20 chars', () => {
   // fallback uses slice(-20)
   expect(result).toBe('qrstuvwxyz1234567890');
 });
+
+// BUG-005：微信 direct 的 openid 是 28 位不可读 id，20 位截断无省略号提示，
+// 用户读成「显示没显示全」。与钉钉同口径落「私聊」。
+test('buildChannelDisplayName maps weixin direct openid to the 私聊 fallback', () => {
+  expect(buildChannelDisplayName('direct:o9cq80xtkffxzppsulxyjjvxvu48', 'weixin')).toBe('私聊');
+});
+
+test('buildChannelDisplayName keeps platforms outside the fallback map unaffected', () => {
+  // fallback 表按平台整体生效（微信的 direct peer 全是 openid，没有可读形态）；
+  // 表外平台（如 feishu）的 direct peer 仍按原逻辑剥前缀显示。
+  expect(buildChannelDisplayName('direct:alice@corp.example.com', 'feishu')).toBe('alice');
+});

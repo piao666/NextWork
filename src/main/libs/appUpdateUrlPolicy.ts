@@ -92,14 +92,14 @@ export function isSecureWindowsInstallerOrigin(rawOrigin: string): boolean {
 }
 
 /**
- * 测试渠道的发布路径段 / 文件名标识。服务端 check-update 在测试环境下发的是
- *   https://nextclaw.oss-cn-hangzhou.aliyuncs.com/nextwork-test/NextWork-Test-Setup-1.0.3-x64-....exe
- * 生产渠道则是 `NextWorkClient/<version>/NextWork-Setup-....exe`。
+ * 测试渠道的文件名标识：测试包命名是 `NextWork-Test-Setup-...`，生产包是
+ * `NextWork-Setup-....exe`（见 appUpdateUrlPolicy.test.ts 留档的真实地址）。
  *
- * 与 CDN / 发布流程的目录约定耦合：改发布目录必须同步改这里。失效方向是"判不出来
- * 就不拦"（放行），所以它只会漏报，不会误拦生产包。
+ * 只认文件名，不认目录。2026-11-02 教训：服务端发版流程会把生产构建放进测试目录
+ * （`nextwork-test/2.0.0-prd-test/NextWork-Setup-2.0.0-...exe`，验证完再转正），
+ * 目录在 OSS 上是随便摆的，不是包的身份；文件名前缀才是发版流程打在包上的标识。
+ * 旧的 `/nextwork-test/` 目录规则正是误拦这批包的元凶，已删。
  */
-const TEST_CHANNEL_PATH_SEGMENT = '/nextwork-test/';
 const TEST_CHANNEL_FILENAME_PATTERN = /nextwork-test[-\s]/i;
 
 /**
@@ -137,10 +137,6 @@ export function isForeignChannelWindowsInstallerUrl(
   }
 
   const pathname = url.pathname.toLowerCase();
-  if (pathname.includes(TEST_CHANNEL_PATH_SEGMENT)) {
-    return true;
-  }
-  // 目录层没了也要认得出（发布流程改了 CDN 布局时的冗余保险）。
   return TEST_CHANNEL_FILENAME_PATTERN.test(path.posix.basename(pathname));
 }
 

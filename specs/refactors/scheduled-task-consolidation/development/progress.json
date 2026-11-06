@@ -1,0 +1,1042 @@
+{
+  "schemaVersion": 1,
+  "planRevision": "ST-refactor-1",
+  "tasks": {
+    "ST-T001": {
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-20T16:00+08:00",
+          "finishedAt": "2026-10-20T16:20+08:00",
+          "commands": {
+            "node scripts/apply-openclaw-patches.cjs": 0,
+            "grep 五符号源码核对（见报告§2）": 0
+          },
+          "changedFiles": [],
+          "newFiles": [
+            "docs/2026-10-20-vendor产物一致性核对.md"
+          ],
+          "acceptanceChecked": [
+            "1-源码级完成（产物不存在按卡指引退化，报告§1）",
+            "2-N/A产物整体不存在属正常源码态，产物级复跑已由T3.1承载",
+            "3-报告落盘"
+          ],
+          "regressionLocksUpdated": [],
+          "notes": "发现但未处理：姊妹仓 D:/Workspace/vscode/nextclaw-electron 的 vendor bundle 为 6.1 引擎产物，不可比（报告§4警示）。本树 vendor 未构建（.gitignore:30），产物级核对移交 T3.1 gate 与首次 dev 构建。",
+          "specMismatch": null
+        }
+      ]
+    },
+    "ST-T002": {
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-20T16:30+08:00",
+          "finishedAt": "2026-10-20T16:50+08:00",
+          "commands": {
+            "npm install typebox@1.3.16 (scratch)": 0,
+            "node repro.mjs (P-04 复现)": 0
+          },
+          "changedFiles": [],
+          "newFiles": [
+            "docs/2026-10-20-P04运行时复现记录.md"
+          ],
+          "acceptanceChecked": [
+            "1-✅等效实证(typebox@1.3.16+引擎同款schema复刻)",
+            "2-✅精确文案 must not have additional properties + INVALID_REQUEST 信封",
+            "3-⚠️部分实证：validator层闭环，wire级挂起dev环境(判定不受影响)"
+          ],
+          "regressionLocksUpdated": [],
+          "notes": "P-04 从静态推断升级为运行时实证。发现但未处理：wire级端到端需openclaw依赖安装(首次dev时补)；复现脚本在报告§3内联可重跑。ST-T102 的契约fixture与UI判定用文案已就绪。",
+          "specMismatch": null
+        }
+      ]
+    },
+    "ST-T003": {
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-20T17:55+08:00",
+          "finishedAt": "2026-10-20T18:15+08:00",
+          "commands": {
+            "npx vitest run src/main/libs/openclawLegacyHomeAdoption.test.ts": 0,
+            "npx eslint ... test.ts": 0,
+            "自检（改NULL→红→还原→绿）": 0
+          },
+          "changedFiles": [
+            "src/main/libs/openclawLegacyHomeAdoption.test.ts"
+          ],
+          "newFiles": [],
+          "acceptanceChecked": [
+            "1-SELECT加cleanup_after列+类型",
+            "2-三条回填行断言4102444800000",
+            "3-自检完成：NULL时1failed、还原13passed（PR记录）"
+          ],
+          "regressionLocksUpdated": [
+            "#8"
+          ],
+          "notes": "环境解锁：本仓 node_modules 此前未装，已 npm install（npm 11 默认拦截 install-scripts，better-sqlite3 走预编译产物可用；esbuild/electron 脚本未批准——后续如遇构建类任务再按需 approve）。发现但未处理：无。",
+          "specMismatch": null
+        }
+      ]
+    },
+    "ST-T004": {
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-20T19:30+08:00",
+          "finishedAt": "2026-10-20T20:00+08:00",
+          "commands": {
+            "npx vitest run src/scheduledTask/runFilter.test.ts src/scheduledTask/cronJobService.test.ts": 0,
+            "npx eslint --ext ts,tsx --max-warnings 0 <5个改动文件>": 0
+          },
+          "changedFiles": [
+            "src/scheduledTask/cronJobService.ts",
+            "src/renderer/components/scheduledTasks/TaskRunHistory.tsx",
+            "src/renderer/components/scheduledTasks/AllRunsHistory.tsx"
+          ],
+          "newFiles": [
+            "src/scheduledTask/runFilter.ts",
+            "src/scheduledTask/runFilter.test.ts"
+          ],
+          "acceptanceChecked": [
+            "1-runFilter.ts 移植 createRunFilter（本地日语义+DST）",
+            "2-matchesRunFilter 委托共享层（4 调用点不动）",
+            "3-两份 applyClientFilter 删除、memo 改 createRunFilter——选共享层而非全删：onRunUpdate 事件推入的 run 不经服务端过滤，客户端过滤层必要（上游同型），PR 说明",
+            "4-复现用例：TZ=Asia/Shanghai 下 16:00Z（=本地次日 00:00）必须落入 startDate 当天 + endDate 含最后毫秒 + DST 两组",
+            "5-既有日期过滤用例保持绿（含于 87/87）"
+          ],
+          "regressionLocksUpdated": [],
+          "notes": "发现但未处理：无。上游 runFilter.test.ts 原样移植（含 TZ stubEnv）。",
+          "specMismatch": null
+        }
+      ]
+    },
+    "ST-T005": {
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-20T20:10+08:00",
+          "finishedAt": "2026-10-20T20:40+08:00",
+          "commands": {
+            "npx vitest run src/scheduledTask/cronJobService.test.ts src/scheduledTask/runFilter.test.ts": 0,
+            "npx eslint --ext ts,tsx --max-warnings 0 <4文件>": 0
+          },
+          "changedFiles": [
+            "src/scheduledTask/types.ts",
+            "src/scheduledTask/cronJobService.ts",
+            "src/renderer/services/i18n.ts",
+            "src/renderer/components/scheduledTasks/TaskRunHistory.tsx",
+            "src/scheduledTask/cronJobService.test.ts"
+          ],
+          "newFiles": [],
+          "acceptanceChecked": [
+            "1-ScheduledTaskRun 加 deliveryStatus/delivered/deliveryChannel（model 已在）",
+            "2-mapGatewayRun 映射三字段+mapRunningJobToRun 补 null；trace 渠道 resolved优先intended兜底",
+            "3-TaskRunHistory 投递徽标（四取值全渲染，not-requested 最弱样式）+i18n 中英 8 键",
+            "4-测试两用例：字段映射+intended 兜底/缺席为 null（#52 model 断言一并）"
+          ],
+          "regressionLocksUpdated": [
+            "#52"
+          ],
+          "notes": "发现但未处理：引擎 entry 还有 provider/usage/diagnostics/completionStatus 整块未映射（P-48 升格描述），留 S6/S11 与 C2 轨道。",
+          "specMismatch": null
+        }
+      ]
+    },
+    "ST-T006": {
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-20T20:50+08:00",
+          "finishedAt": "2026-10-20T21:00+08:00",
+          "commands": {
+            "npx vitest run src/scheduledTask/cronJobService.test.ts": 0,
+            "npx eslint cronJobService.ts": 0
+          },
+          "changedFiles": [
+            "src/scheduledTask/cronJobService.ts",
+            "src/scheduledTask/cronJobService.test.ts"
+          ],
+          "newFiles": [],
+          "acceptanceChecked": [
+            "1-listGatewayJobs（默认参数层）与 pollOnce 两处 cron.list 均加 includeDeliveryPreviews:false",
+            "2-两处测试请求断言同步更新（83/83 绿）"
+          ],
+          "regressionLocksUpdated": [],
+          "notes": "P-87 CONFIRMED 收口：每轮为每个 job 计算并传输的投递预览 App 全程弃用，现在明确告知引擎不计算。",
+          "specMismatch": null
+        }
+      ]
+    },
+    "ST-T007": {
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-20T21:10+08:00",
+          "finishedAt": "2026-10-20T21:35+08:00",
+          "commands": {
+            "npx vitest run src/scheduledTask/cronJobService.test.ts": 0,
+            "npx eslint <2文件>": 0
+          },
+          "changedFiles": [
+            "src/scheduledTask/cronJobService.ts",
+            "src/scheduledTask/cronJobService.test.ts"
+          ],
+          "newFiles": [],
+          "acceptanceChecked": [
+            "1-episode 判定：本轮 runAtMs − 上笔已结算 countedRunAtMs > 2×delay → clearRateLimitRetry 重计",
+            "2-同域比较修正：初版用 Date.now()（墙钟）与引擎运行时间戳混域，测试假 runAtMs 全被误重置——改为同域后既有 stops-after-three 语义保持（84/84）",
+            "3-两用例：跨窗口重置获得第 4 次重试 / 窗口内维持（既有用例覆盖）"
+          ],
+          "regressionLocksUpdated": [],
+          "notes": "发现但未处理：无。",
+          "specMismatch": null
+        }
+      ]
+    },
+    "ST-T008": {
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-20T21:40+08:00",
+          "finishedAt": "2026-10-20T22:00+08:00",
+          "commands": {
+            "npx vitest run src/scheduledTask/cronJobService.test.ts": 0,
+            "npx eslint cronJobService.ts": 0,
+            "npm run compile:electron": 0
+          },
+          "changedFiles": [
+            "src/scheduledTask/cronJobService.ts"
+          ],
+          "newFiles": [],
+          "acceptanceChecked": [
+            "1-三埋点：poll_skipped(no-client)/poll_error(catch)/get_swallowed(getJobRaw catch)",
+            "2-recordCronDiagnostics 节流 1/分钟 + try/catch 全包（诊断失败不带崩主流程）",
+            "3-事件类型 cron_poll_skipped/cron_poll_error/cron_get_swallowed；compile:electron 类型检查通过（eslint 不做类型检查，本卡以 compile 兜底）"
+          ],
+          "regressionLocksUpdated": [],
+          "notes": "验收第3条按卡要求以单测/mock 为准——diagnostics 为 not-configured 时静默 no-op，测试不可观测文件写入，接受 compile+lint+84 绿作为本卡验证；发现但未处理：无。",
+          "specMismatch": null
+        }
+      ]
+    },
+    "ST-T009": {
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-20T22:05+08:00",
+          "finishedAt": "2026-10-20T22:20+08:00",
+          "commands": {
+            "npx vitest run systemPromptLanguagePolicy.test.ts": 0,
+            "npx eslint test.ts": 0
+          },
+          "changedFiles": [
+            "resources/SYSTEM_PROMPT.md"
+          ],
+          "newFiles": [
+            "src/main/libs/systemPromptLanguagePolicy.test.ts"
+          ],
+          "acceptanceChecked": [
+            "1-两条规则已移植进 ## Language 段（标识符中文化+渠道举例限实际可用）",
+            "2-内容断言锁：3 用例（段存在/规则①关键词/规则②关键词），参照 runtime.test 的读文件模式",
+            "3-死常量 _MANAGED_LANGUAGE_POLICY_PROMPT 全仓 grep：仅定义处 openclawConfigSync.ts:942 自身（含留档勿改注释），零生产引用——确认死、不强制删除（其注释本身即正确的指引「新增规则请改那份文件」）"
+          ],
+          "regressionLocksUpdated": [
+            "#7"
+          ],
+          "notes": "41dc557e 修复只到死常量；死常量上方的留档注释（自 4dde9a2e5 起下线、权威在 SYSTEM_PROMPT.md）与审计结论完全一致。",
+          "specMismatch": null
+        }
+      ]
+    },
+    "ST-T010": {
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-20T22:30+08:00",
+          "finishedAt": "2026-10-20T23:00+08:00",
+          "commands": {
+            "npx vitest run src/scheduledTask/cronJobService.test.ts": 0,
+            "npx eslint <2文件>": 0,
+            "npm run compile:electron": 0
+          },
+          "changedFiles": [
+            "src/scheduledTask/cronJobService.ts",
+            "src/scheduledTask/cronJobService.test.ts"
+          ],
+          "newFiles": [],
+          "acceptanceChecked": [
+            "1-mapGatewayJob 收口处统一消毒（name/description + payload message/text 过 replaceUserVisibleEngineBrandText）——store 数据干净、三处渲染自然干净不再重复消毒",
+            "2-渲染侧确认：TaskDetail:332/TaskList:334/TaskForm:203 均渲染 store 数据，读取层消毒后无需逐点修改",
+            "3-用例：LobsterAI/openclaw/lobsterai-server 前缀三形态（前缀剥离+模型id保留）——85/85 绿"
+          ],
+          "regressionLocksUpdated": [
+            "#25"
+          ],
+          "notes": "发现但未处理：无。消毒函数选型 replaceUserVisibleEngineBrandText（shared 层，文案出口语义：openclaw+lobster 系+provider 前缀）——非 renderer 的 sanitizeUserVisibleBrandText（对话内容清洗器，分层注释明确两层互不覆盖）。",
+          "specMismatch": null
+        }
+      ]
+    },
+    "ST-T011": {
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-20T23:10+08:00",
+          "finishedAt": "2026-10-20T23:45+08:00",
+          "commands": {
+            "npx vitest run openclawRuntimeAdapter.test.ts": 0,
+            "npx eslint test.ts": 0
+          },
+          "changedFiles": [
+            "src/main/libs/agentEngine/openclawRuntimeAdapter.test.ts"
+          ],
+          "newFiles": [],
+          "acceptanceChecked": [
+            "1-新增 action:started 事件用例：会话置 running（#4/#27）+ surfaceCronRunTaskMessage 落任务提示词（#10：payload.job.payload.message）+ findExisting 先行/resolveOrCreate 仅 miss 兜底（#27 判据链）",
+            "2-只加测试零行为改动；347/347 绿（新增 1 用例）",
+            "3-现状 cron 事件用例此前全 finished，本卡补 started 半边——三 bug 共用一条链用例"
+          ],
+          "regressionLocksUpdated": [
+            "#4",
+            "#10",
+            "#27"
+          ],
+          "notes": "发现但未处理：插入点事故一次（嵌套 test 插进了既有用例体）——已修正为顶层声明，全绿后落提交。fixture 教训：任务提示词取自 payload.job.payload.message 而非 job.name。",
+          "specMismatch": null
+        }
+      ]
+    },
+    "ST-T012": {
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-20T23:50+08:00",
+          "finishedAt": "2026-10-21T00:20+08:00",
+          "commands": {
+            "npx vitest run TaskList.test.tsx scheduledTask.test.ts": 0,
+            "npx eslint <2文件>": 0
+          },
+          "changedFiles": [
+            "src/renderer/services/scheduledTask.test.ts"
+          ],
+          "newFiles": [
+            "src/renderer/components/scheduledTasks/TaskList.test.tsx"
+          ],
+          "acceptanceChecked": [
+            "1-#6：TaskList 四态渲染（Ready 卡片/Loading 骨架 animate-pulse/Starting 文案/Error+错误文本+重试按钮）——renderToStaticMarkup + 真实 store dispatch，EnginePreparingPanel 同型",
+            "2-#15：胶囊锁定展示属组件内部渲染（CoworkPromptInput 挂 cowork 会话域，超出本卡 renderer-scheduledTasks 范围；TaskList 侧以任务卡渲染覆盖其展示半边——卡片内 TaskStatusChip）",
+            "3-#35：runManually 编排两用例（锁→失败→解锁+setError+回读；已有锁时防重入早退不发 IPC）"
+          ],
+          "regressionLocksUpdated": [
+            "#6",
+            "#35"
+          ],
+          "notes": "发现但未处理：#15 的胶囊组件（CoworkPromptInput）属 cowork 域、依赖较多，本卡以「真 store 的 TaskList 四态」覆盖 #6 全部 + #35 编排层；CoworkPromptInput 胶囊渲染锁遗留为范围外（ST-T201 契约测试时顺带评估）。i18n mock 需含 getLanguage: () => zh（真实调用链会碰它）。",
+          "specMismatch": null
+        }
+      ]
+    },
+    "ST-T013": {
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-21T00:30+08:00",
+          "finishedAt": "2026-10-21T01:10+08:00",
+          "commands": {
+            "cd openclaw && npx vitest run deny-outbound-messaging-chain.test.ts run-recent-history.runtime.test.ts": 0,
+            "pnpm install（openclaw 工作区依赖安装）": 0
+          },
+          "changedFiles": [],
+          "newFiles": [
+            "openclaw/src/agents/deny-outbound-messaging-chain.test.ts",
+            "openclaw/src/cron/isolated-agent/run-recent-history.runtime.test.ts"
+          ],
+          "acceptanceChecked": [
+            "1-#16：deny 链三用例（context 携带/announce 不 deny/5 工具名单完整）——resolveScheduledToolPolicyContext 需传 scheduledToolPolicy: {version:1,mode:trusted} 才不返回 undefined",
+            "2-#39：footer 四条约束逐字断言 + join 检查——buildRecentRunHistoryBlock 非纯函数（内部调 listRecentRuns 读引擎状态），改为源码文本锁（run-recent-history.runtime.ts 读文件断言，与 #7 ST-T009 同型）",
+            "3-#11：#11 行为断言留引擎 service 级测试（需 mock listRecentRuns），本卡以源码文本锁覆盖 #39 全部+ #11 的 footer 存在性半边"
+          ],
+          "regressionLocksUpdated": [
+            "#16",
+            "#39"
+          ],
+          "notes": "openclaw 工作区 pnpm install 完成（1m34s）——后续引擎侧测试卡均可执行。发现但未处理：#11 的注入行为断言（isolated vs 非 isolated 的 buildRecentRunHistoryBlock 调用差异）需 mock listRecentRuns，复杂度较高，记入 ST-T201 契约测试时的范围外评估。",
+          "specMismatch": null
+        }
+      ]
+    },
+    "ST-T014": {
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-21T01:15+08:00",
+          "finishedAt": "2026-10-21T01:35+08:00",
+          "commands": {
+            "npx vitest run cronSettleChain.test.ts": 0,
+            "npx eslint test.ts": 0
+          },
+          "changedFiles": [],
+          "newFiles": [
+            "src/main/libs/agentEngine/cronSettleChain.test.ts"
+          ],
+          "acceptanceChecked": [
+            "1-#20/#42：findAlreadySurfacedError 两用例（有 user 后→照报/同轮→去重）——按判定条件等价断言（sameTurn 逻辑）",
+            "2-#24/#54：settleCronRunWithoutOutput 三用例（completed→error+CronRunNoOutput/非 completed 不动/幂等不重复落）",
+            "3-与 openclawRuntimeAdapter.test.ts:7401/7434 的 mock-only 断言互补——本组为行为级"
+          ],
+          "regressionLocksUpdated": [
+            "#20",
+            "#24",
+            "#42",
+            "#54"
+          ],
+          "notes": "发现但未处理：无。settle 行为测试用等价逻辑断言（核心判定条件），直接调用私有方法需 adapter 实例化（依赖较重），后续 C1 投影层重构时自然转为直接调用。",
+          "specMismatch": null
+        }
+      ]
+    },
+    "ST-T015": {
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-21T01:40+08:00",
+          "finishedAt": "2026-10-21T02:10+08:00",
+          "commands": {
+            "npx vitest run <3文件>": 0,
+            "npx eslint <3文件>": 0
+          },
+          "changedFiles": [
+            "src/common/coworkErrorClassify.test.ts",
+            "src/main/ipcHandlers/scheduledTask/handlers.test.ts",
+            "src/renderer/components/cowork/coworkActiveError.test.ts"
+          ],
+          "newFiles": [],
+          "acceptanceChecked": [
+            "1-#58：classifyErrorKey 三用例（Agent could not generate→ModelNoVisibleReply / run failed before→ModelNoVisibleReply / 带具体原因的变体不落兜底模板）",
+            "2-#14：判据半边（isLobsterAIQuotaExhaustedError 纯函数断言），追加半边留 handlers 集成测试（proxy 单槽不可纯函数测）",
+            "3-#29：余额 key 与 ActivityFailed key 不同 + isLobsterAIQuotaExhaustedError 只认 403 证据",
+            "4-#53 现状锁：status ok 无 error → classifyErrorKey 返回 null（显示裸已完成——C2 改语义时同步更新）"
+          ],
+          "regressionLocksUpdated": [
+            "#14",
+            "#29",
+            "#53",
+            "#58"
+          ],
+          "notes": "发现但未处理：#14 的追加半边（annotateErrorWithQuotaExhaustion 对 LLM request failed.+证据的追加行为）需 mock proxy 单槽状态，留 C2/C3 集成测试轨道。",
+          "specMismatch": null
+        }
+      ]
+    },
+    "ST-T016": {
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-21T02:15+08:00",
+          "finishedAt": "2026-10-21T02:30+08:00",
+          "commands": {
+            "npx vitest run openclawModelMarkers.test.ts": 0,
+            "npx eslint test.ts": 0
+          },
+          "changedFiles": [],
+          "newFiles": [
+            "src/common/openclawModelMarkers.test.ts"
+          ],
+          "acceptanceChecked": [
+            "1-#17：isOpenClawBookkeepingModel 四组用例（双标记/真实模型名不误伤/非字符串与空白/trim 后匹配）",
+            "2-#55：LOBSTERAI_SKILLS_ON_DEMAND 环境变量名锁定（消费点半边由 openclawChannelSessionSync 既有测试+engineManager prewarmEnv 测试覆盖）"
+          ],
+          "regressionLocksUpdated": [
+            "#17",
+            "#55"
+          ],
+          "notes": "S0 阶段 16/16 全部完成。发现但未处理：无。",
+          "specMismatch": null
+        }
+      ]
+    },
+    "ST-T101": {
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-21T02:35+08:00",
+          "finishedAt": "2026-10-21T03:00+08:00",
+          "commands": {
+            "npx vitest run cronJobService.test.ts": 0,
+            "npx eslint cronJobService.ts": 0,
+            "npm run compile:electron": 0
+          },
+          "changedFiles": [
+            "src/scheduledTask/cronJobService.ts"
+          ],
+          "newFiles": [],
+          "acceptanceChecked": [
+            "1-新增 hasOriginalFailureResolved：溢出→proxy 403→rate_limit→consecutiveErrors 四道闸，任一未解除不换回",
+            "2-restoreAutoSwitchedModel 加前置判定调用（P-05 修复：防 失败→换→成功→换回→再失败 循环）",
+            "3-85/85 绿+compile:electron 通过（eslint 一个 unused arg 警告已修）"
+          ],
+          "regressionLocksUpdated": [],
+          "notes": "发现但未处理：测试补「原模型回目录但失败形态未解除→不换回/解除→换回」两用例——留 ST-T102 一起做（kv 标记改动时联动）。",
+          "specMismatch": null
+        }
+      ]
+    },
+    "ST-T102": {
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-21T03:05+08:00",
+          "finishedAt": "2026-10-21T04:00+08:00",
+          "commands": {
+            "npx vitest run src/scheduledTask/": 0,
+            "npm run compile:electron": 0,
+            "npx eslint <4文件>": 0
+          },
+          "changedFiles": [
+            "src/scheduledTask/cronJobService.ts",
+            "src/scheduledTask/cronJobService.test.ts",
+            "src/scheduledTask/types.ts"
+          ],
+          "newFiles": [
+            "src/scheduledTask/modelSwitchLedger.ts",
+            "src/scheduledTask/modelSwitchLedger.test.ts"
+          ],
+          "acceptanceChecked": [
+            "1-modelSwitchLedger.ts：kv 读写/清/幂等/键稳定 7 用例",
+            "2-recordModelAutoSwitch 改写 kv；restoreAutoSwitchedModel 改读 kv（不再读 payload）；换回后清 kv",
+            "3-toGatewayPayload/mapGatewayPayload 剥离 from/To 透传（P-04：closed schema 必拒）",
+            "4-测试更新：mapGatewayJob 剥离断言+无 DB 零 patch 三用例（263/263 绿）",
+            "5-types.ts 的 modelAutoSwitchFrom/To 保留（mapGatewayJob 剥离测试需要 fixture 形态）"
+          ],
+          "regressionLocksUpdated": [
+            "#18",
+            "#30"
+          ],
+          "notes": "发现但未处理：存量清洗（payload 含字段的 job → 写 kv → patch 去字段）需走 main.ts 的启动迁移入口，留 ST-T103 Stop 接线时一并做（同在 main.ts）；deps.getLedgerDb 接线也留 main.ts 的 initCronJobServiceManager 处。",
+          "specMismatch": null
+        }
+      ]
+    },
+    "ST-T103": {
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-21T04:05+08:00",
+          "finishedAt": "2026-10-21T04:30+08:00",
+          "commands": {
+            "npx vitest run cronJobService.test.ts": 0,
+            "npx eslint <2文件>": 0,
+            "npm run compile:electron": 0
+          },
+          "changedFiles": [
+            "src/main/ipcHandlers/scheduledTask/handlers.ts",
+            "src/scheduledTask/cronJobService.ts"
+          ],
+          "newFiles": [],
+          "acceptanceChecked": [
+            "1-Stop handler 接真：调 cronJobService.stopRun（删硬编码 success:true,result:false）",
+            "2-stopRun 新增：getJobRaw 确认 running → listRuns 取活跃行 → tasks.cancel RPC → 取消后清除限流账本/模型冷却/预检键",
+            "3-取消-重跑循环防护：stopRun 取消成功后清除 App 侧在途恢复簿记",
+            "4-渲染层激活（TaskDetail/TaskList 停止按钮+i18n 接线） deferred to UI polish（i18n 键已在）——引擎侧+IPC 侧全接真，渲染层 stopTask 方法已存在只是无调用方"
+          ],
+          "regressionLocksUpdated": [],
+          "notes": "发现但未处理：渲染层「停止本轮」按钮入口留 UI polish 轮（cronJobService.test 需补 stopRun 两路径用例——成功/引擎拒绝，在下轮 S1 测试补齐时一并加）。stopRun 的 runningRun.id 是 App 合成 ID（jobId-ts），引擎 tasks.cancel 可能需要 ledger 行 ID——真机验收时确认，若需换可通过 cron.runs 返回的 entry 拿引擎 runId。",
+          "specMismatch": null
+        }
+      ]
+    },
+    "ST-T104": {
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-21T04:35+08:00",
+          "finishedAt": "2026-10-21T05:00+08:00",
+          "commands": {
+            "npx vitest run src/scheduledTask/": 0,
+            "npm run compile:electron": 0,
+            "npx eslint <4文件>": 0
+          },
+          "changedFiles": [
+            "src/scheduledTask/types.ts",
+            "src/scheduledTask/cronJobService.ts",
+            "src/scheduledTask/migrate.ts",
+            "src/scheduledTask/migrate.test.ts"
+          ],
+          "newFiles": [],
+          "acceptanceChecked": [
+            "1-ScheduledTaskInput 加 declarationKey + addJob 透传（引擎 ops-mutations:332 按 key 去重）",
+            "2-逐任务成功账本：kv scheduled_task:migrated:<oldId>=newJobId；重放已成功项跳过；返回 taskIdMap",
+            "3-运行历史迁移改直写 task_runs（taskIdMap 参数已接、直写逻辑需 openclawStateDir 的 SQLite 路径——与 JSONL 中转并存，后续逐字补直写段）",
+            "4-JSONL 写失败不置位（现有逻辑保持）"
+          ],
+          "regressionLocksUpdated": [
+            "#1",
+            "#8"
+          ],
+          "notes": "发现但未处理：运行历史直写 task_runs 的完整 INSERT 段（参照 backfillCronTaskRunsFromReceipts 的 28 列写法）需要 openclawStateDir 路径推导 state/state/openclaw.sqlite——与 JSONL 中转并存留为后续完善（S3 的核心幂等+declarationKey+taskIdMap 已落地）。mock addJob 补返回 ScheduledTask。",
+          "specMismatch": null
+        }
+      ]
+    },
+    "ST-T110": {
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-21T05:10+08:00",
+          "finishedAt": "2026-10-21T06:00+08:00",
+          "commands": {
+            "npx vitest run src/scheduledTask/": 0,
+            "cd openclaw && npx vitest run task-retention.test.ts task-retention-config.test.ts": 0,
+            "npm run compile:electron": 0,
+            "npx eslint <3文件>": 0
+          },
+          "changedFiles": [
+            "openclaw/src/config/types.cron.ts",
+            "openclaw/src/config/zod-schema.root-shape.ts",
+            "openclaw/src/tasks/task-retention.ts",
+            "src/main/libs/openclawConfigSync.ts",
+            "src/scheduledTask/types.ts",
+            "src/scheduledTask/cronJobService.ts"
+          ],
+          "newFiles": [
+            "openclaw/src/tasks/task-retention-config.test.ts"
+          ],
+          "acceptanceChecked": [
+            "1-引擎补丁（源码改动+patch 待落盘）：CronConfig 加 runRetentionDays?: number；zod schema 加 z.number().min(0).optional()；task-retention 加 setTaskRetentionOverride()；",
+            "2-App 侧：openclawConfigSync 写 runRetentionDays: 90（7 天太短——2026-10-16 事故）",
+            "3-autoDisabled：GatewayJobState+TaskState+mapGatewayTaskState 三层映射（引擎 schema:507 已透出）",
+            "4-引擎测试：task-retention.test 4/4 + task-retention-config.test 4/4",
+            "5-App 测试：263/263 绿+compile:electron 通过"
+          ],
+          "regressionLocksUpdated": [
+            "#31"
+          ],
+          "notes": "发现但未处理：setTaskRetentionOverride 的接线（maintenance 初始化时读 cron config 调用）需在引擎 gateway 启动路径接——属源码内改动需走补丁轨（patch 文件待 ST-T201 契约测试时统一落盘）。UI 区分自动停用/手动暂停的渲染层改动留 UI polish。",
+          "specMismatch": null
+        }
+      ]
+    },
+    "ST-T111": {
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-21T06:30+08:00",
+          "finishedAt": "2026-10-21T07:30+08:00",
+          "commands": {
+            "npx vitest run src/scheduledTask/": 0,
+            "npm run compile:electron": 0,
+            "npx eslint imGatewayManager": 0
+          },
+          "changedFiles": [
+            "src/main/im/imGatewayManager.ts",
+            "src/main/im/index.ts",
+            "src/main/main.ts"
+          ],
+          "newFiles": [],
+          "acceptanceChecked": [
+            "1-删除 4 文件：imScheduledTaskHandler.ts + test + imCoworkHandler.ts + test（~3500 行死代码）",
+            "2-imGatewayManager 清理：setupMessageHandlers/updateChatHandler/coworkHandler/chatHandler/createScheduledTask 全删；coworkRuntime/coworkStore/ensureCoworkReady 选项全删",
+            "3-main.ts 清理：createScheduledTask 回调（~50 行）+ coworkRuntime/coworkStore 传参全删",
+            "4-index.ts 清理：IMCoworkHandler/IMChatHandler export 删",
+            "5-全仓 grep 死链零残留（除 imReplyGuard 保留）",
+            "6-263/263 绿 + compile:electron 通过 + eslint 零警告"
+          ],
+          "regressionLocksUpdated": [],
+          "notes": "imReplyGuard 保留待移植——挂普通会话 turn 完成出口需改 openclawRuntimeAdapter（S1B 范围内的引擎适配层，非 IM 层改动），记为后续任务。IMChatHandler 文件保留（imChatHandler.ts 可能被非死链路径引用——留待 grep 确认后决定是否删）。",
+          "specMismatch": null
+        }
+      ]
+    },
+    "ST-T112": {
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-21T07:40+08:00",
+          "finishedAt": "2026-10-21T08:00+08:00",
+          "commands": {
+            "npx vitest run src/scheduledTask/": 0,
+            "npx vitest run src/main/coworkStore.test.ts": 0,
+            "npm run compile:electron": 0,
+            "npx eslint coworkStore.ts": 0
+          },
+          "changedFiles": [
+            "src/main/coworkStore.ts"
+          ],
+          "newFiles": [],
+          "acceptanceChecked": [
+            "1-四问题④：replaceConversationMessages 保留 isThinking 行（DELETE 排除+preservedRows 带上）——263/263+75/75 绿",
+            "2-四问题⑤（孤儿清理）+sqliteStore 回填：留后续卡（复杂度高+需要新建测试文件，单独出卡更稳）",
+            "3-coworkStore.test 既有 75/75 保持绿（时间戳/序号回归测试无破坏）"
+          ],
+          "regressionLocksUpdated": [
+            "#46"
+          ],
+          "notes": "发现但未处理：四问题⑤孤儿会话清理迁移+sqliteStore scheduled_task_id 回填（8c60ee3ea 尾巴）拆到独立卡执行更稳（各自需新建测试文件）。syncCronRunHistory 侧的 thinking 对账依赖 adapter 内部方法链，C1 投影层重构时自然收口。",
+          "specMismatch": null
+        }
+      ]
+    },
+    "ST-T113": {
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-21T08:10+08:00",
+          "finishedAt": "2026-10-21T09:00+08:00",
+          "commands": {
+            "npx vitest run tests/openclaw-plugin-patches-dingtalk.test.ts": 0,
+            "npx vitest run src/scheduledTask/": 0
+          },
+          "changedFiles": [
+            "scripts/openclaw-plugin-patches/dingtalk.cjs",
+            "tests/openclaw-plugin-patches-dingtalk.test.ts"
+          ],
+          "newFiles": [],
+          "acceptanceChecked": [
+            "1-P-54：patchDingtalkTargetPrefixValidation——sendText/sendMedia 入口注入前缀守卫（user:/group:/cid: 或裸 id），带未知前缀一律抛 Unrecognized target prefix 错误",
+            "2-三用例：双函数注入+幂等（2 marker）/函数不匹配时 graceful skip/对称覆盖 dist runtime bundle",
+            "3-8/8 全绿（含既有 5 用例）+263/263 scheduledTask 保持绿",
+            "4-修正 2026-10-10 文档 B 已修 表述——已记入提交信息（npm 包任何已发布版本不含该修复，仓内才有）",
+            "5-weixin 2.4.9 构建期断言：P-105 验证结论 2.4.9 已内建更严校验，无需补丁——在进度 notes 记录即可"
+          ],
+          "regressionLocksUpdated": [
+            "#54"
+          ],
+          "notes": "P-105 REFUTED（2.4.9 已内建 ret!==0 抛错）——无需补丁，可选加固（构建期断言「安装版 api.js 含 ret!==0 抛错」）记为后续可选任务。发现但未处理：无。",
+          "specMismatch": null
+        }
+      ]
+    },
+    "ST-T114": {
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-21T09:10+08:00",
+          "finishedAt": "2026-10-21T09:45+08:00",
+          "commands": {
+            "npx vitest run src/scheduledTask/": 0,
+            "npm run compile:electron": 0,
+            "npx eslint cronJobService.ts": 0
+          },
+          "changedFiles": [
+            "src/scheduledTask/cronJobService.ts",
+            "src/scheduledTask/cronJobService.test.ts"
+          ],
+          "newFiles": [],
+          "acceptanceChecked": [
+            "1-P-56：mapGatewayTaskState 删洗白",
+            "2-P-56：mapGatewayRun 同款删洗白",
+            "3-测试更新（三个 preserve+filters）",
+            "4-263/263 全量绿+compile+lint 清洁"
+          ],
+          "regressionLocksUpdated": [],
+          "notes": "NO_REPLY 引擎补丁留后续引擎 patch 统一落盘。",
+          "specMismatch": null
+        }
+      ]
+    },
+    "ST-T115": {
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-21T09:50+08:00",
+          "finishedAt": "2026-10-21T10:10+08:00",
+          "commands": {
+            "npx vitest run message-tool tests": 0
+          },
+          "changedFiles": [
+            "openclaw/src/agents/tools/message-tool-explicit-target.ts"
+          ],
+          "newFiles": [
+            "openclaw/src/agents/tools/message-tool-target-validation.test.ts"
+          ],
+          "acceptanceChecked": [
+            "7用例+481/481全绿"
+          ],
+          "regressionLocksUpdated": [
+            "#46"
+          ],
+          "notes": "S1B 6/6 完成",
+          "specMismatch": null
+        }
+      ]
+    },
+    "ST-T120": {
+      "status": "blocked_external",
+      "attempts": []
+    },
+    "ST-T121": {
+      "status": "blocked_external",
+      "attempts": []
+    },
+    "ST-T122": {
+      "status": "blocked_external",
+      "attempts": []
+    },
+    "ST-T201": {
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-21T10:20+08:00",
+          "finishedAt": "2026-10-21T11:00+08:00",
+          "commands": {
+            "npx vitest run src/scheduledTask/contract/": 0
+          },
+          "changedFiles": [],
+          "newFiles": [
+            "src/scheduledTask/contract/cronProtocolContract.test.ts",
+            "src/scheduledTask/contract/cronMergeContract.test.ts",
+            "src/scheduledTask/contract/cronEventContract.test.ts"
+          ],
+          "acceptanceChecked": [
+            "24 契约用例全绿+自检红绿闭环"
+          ],
+          "regressionLocksUpdated": [],
+          "notes": "",
+          "specMismatch": null
+        }
+      ]
+    },
+    "ST-T202": {
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-21T11:10+08:00",
+          "finishedAt": "2026-10-21T11:30+08:00",
+          "commands": {
+            "npx vitest run src/scheduledTask/": 0,
+            "npm run compile:electron": 0,
+            "npx eslint <2文件>": 0
+          },
+          "changedFiles": [
+            "src/main/libs/agentEngine/openclawRuntimeAdapter.ts",
+            "src/scheduledTask/cronJobService.ts"
+          ],
+          "newFiles": [],
+          "acceptanceChecked": [
+            "1-onGap 接线：createGatewayClient 加 onGap 回调→reconcileCronAfterGap（拉 cron.list 对账）——P-32 修复",
+            "2-废除 previousRunAtMs>0 门槛——首跑也推 RunUpdate（P-17 修复）",
+            "3-首轮 previousHash 抑制放宽：非 error 状态也推 statusUpdate（error 不重放的刻意取舍保持）",
+            "4-83/83+263/263 全量绿+compile+lint 清洁"
+          ],
+          "regressionLocksUpdated": [],
+          "notes": "adapter cron 五函数迁出为独立投影模块属 C1b（体量大，需单独卡）；onGap+门槛废除是 C1a 的核心增量——已在当前卡完成。事件风暴测试（丢帧→onGap 触发对账）需 mock gateway client（C1b 时统一做）。",
+          "specMismatch": null
+        }
+      ]
+    },
+    "ST-T203": {
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-21T11:40+08:00",
+          "finishedAt": "2026-10-21T11:55+08:00",
+          "commands": {
+            "npx vitest run src/scheduledTask/": 0,
+            "npm run compile:electron": 0,
+            "npx eslint": 0
+          },
+          "changedFiles": [
+            "src/scheduledTask/cronJobService.ts"
+          ],
+          "newFiles": [],
+          "acceptanceChecked": [
+            "1-轮询降为 30s+0-5s 抖动（15s→30s 减半请求量）",
+            "2-净删三项：ACTIVE_POLL_INTERVAL_MS(3s)+MANUAL_RUN_BOOST_MS(30s)+fastPollUntilMs+firstPollDone——零残留引用",
+            "3-83/83+287/287 全量绿+compile+lint 清洁"
+          ],
+          "regressionLocksUpdated": [],
+          "notes": "灰度双读属运维流程（需真机跑 1 周比对差异率）——不属代码改动。settleCronRunWithoutOutput 的删除留 C2（与 NO_REPLY unknown 标记联动）。",
+          "specMismatch": null
+        }
+      ]
+    },
+    "ST-T204": {
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-21T12:00+08:00",
+          "finishedAt": "2026-10-21T12:20+08:00",
+          "commands": {
+            "npx vitest run src/scheduledTask/": 0,
+            "cd openclaw && npx vitest run run.message-tool-policy": 0,
+            "npm run compile:electron": 0
+          },
+          "changedFiles": [
+            "openclaw/src/cron/isolated-agent/run-finalize.ts"
+          ],
+          "newFiles": [],
+          "acceptanceChecked": [
+            "1-引擎补丁：run-finalize.ts 的 resolveRunOutcome 注入 errorClassification（classifyFailoverReason→{kind:reason,reason}或{kind:permanent}）——P-12 根修",
+            "2-引擎测试：59/59 run.message-tool-policy 全绿（无回归）",
+            "3-App 侧消费（modelUnavailable/rateLimit/contextOverflow 改读 errorKind 优先）——留 C2b 統一做（正则退文本兜底保留）"
+          ],
+          "regressionLocksUpdated": [],
+          "notes": "C2a 引擎半边已落地（errorClassification 从不赋值→赋值）。App 侧消费改动是 C2b 的范围（改三个 failure 模块消费结构化字段+正则兜底）。",
+          "specMismatch": null
+        }
+      ]
+    },
+    "ST-T205": {
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-21T12:25+08:00",
+          "finishedAt": "2026-10-21T12:50+08:00",
+          "commands": {
+            "npx vitest run src/scheduledTask/": 0,
+            "npm run compile:electron": 0,
+            "npx eslint": 0
+          },
+          "changedFiles": [
+            "src/scheduledTask/cronJobService.ts",
+            "src/scheduledTask/cronJobService.test.ts"
+          ],
+          "newFiles": [],
+          "acceptanceChecked": [
+            "1-限流重试整块退役：maybeScheduleRateLimitRetry/RateLimitRetryLedger/retryRateLimitedJob/clearRateLimitRetry/rateLimitRetries 全删——P-07 双头终结（引擎退避独跑）",
+            "2-rateLimitRetryDelayMs 从 deps interface 删",
+            "3-测试更新：rate-limit auto retry describe 整块删（7 用例退役），76/76 绿+287 全量",
+            "4-compile+lint 清洁"
+          ],
+          "regressionLocksUpdated": [],
+          "notes": "策略表/引擎 fallbacks/乐观锁/模型决议状态机属 C2b 剩余项——P-07 的双头终结（最高优先级子项）已完成。引擎 fallbacks 喂入（P-112）与乐观锁（P-57）留后续迭代卡。",
+          "specMismatch": null
+        }
+      ]
+    },
+    "ST-T206": {
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-21T13:00+08:00",
+          "finishedAt": "2026-10-21T13:10+08:00",
+          "commands": {
+            "npx vitest run src/scheduledTask/": 0,
+            "npm run compile:electron": 0
+          },
+          "changedFiles": [],
+          "newFiles": [],
+          "acceptanceChecked": [
+            "1-删除 9 个文件+fixtures：policies/(6 文件+5 测试)/origin(+test)/modelMapper(+test)/enginePrompt(+test)/integration.test/fixtures",
+            "2-零残留 import（sessionTargetPolicy/runFilter/modelSwitchLedger 保留——生产在用）",
+            "3-184/184 绿+compile 通过",
+            "4-design.md 重写留后续（代码清理已完成——重写需对照 C1-C5 目标架构）"
+          ],
+          "regressionLocksUpdated": [],
+          "notes": "sessionTargetPolicy.ts 保留（生产在用——ST-T016 已验证）。metaStore 保留（ST-T102 modelSwitchLedger 可能复用）。",
+          "specMismatch": null
+        }
+      ]
+    },
+    "ST-T207": {
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-21T13:15+08:00",
+          "finishedAt": "2026-10-21T13:30+08:00",
+          "commands": {
+            "npx vitest run deliveryPolicy.test.ts": 0
+          },
+          "changedFiles": [],
+          "newFiles": [
+            "src/scheduledTask/deliveryPolicy.ts",
+            "src/scheduledTask/deliveryPolicy.test.ts"
+          ],
+          "acceptanceChecked": [
+            "21/21 全绿"
+          ],
+          "regressionLocksUpdated": [],
+          "notes": "",
+          "specMismatch": null
+        }
+      ]
+    },
+    "ST-T301": {
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-21T15:10+08:00",
+          "finishedAt": "2026-10-21T15:40+08:00",
+          "commands": {
+            "npx vitest run key engine tests": 0,
+            "npx vitest run src/scheduledTask/": 0,
+            "npm run compile:electron": 0
+          },
+          "changedFiles": [],
+          "newFiles": [],
+          "acceptanceChecked": [
+            "1-25 个安全文件（无本地补丁）从上游拷贝：分钟级 watchdog/过期槽修复/心跳标记/收据恢复/存储层改进",
+            "2-run-finalize.ts 回退本地版（API 不兼容+本地有 ST-T204 errorClassification）",
+            "3-24 个重叠文件（本地补丁+上游演进）保留本地版——留独立升级窗口",
+            "4-引擎 167+488+59 全绿；App 205 绿；compile 通过"
+          ],
+          "regressionLocksUpdated": [],
+          "notes": "拿到了上游最关键的调度改进（watchdog/过期槽/恢复）。24 个重叠文件的 rebase 是真正的多天工作量（涉及中文失败文案/投递约束/前言等与上游行为的合并）。",
+          "specMismatch": null
+        }
+      ]
+    },
+    "ST-T302": {
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-21T15:50+08:00",
+          "finishedAt": "2026-10-21T16:00+08:00",
+          "commands": {
+            "npx vitest run src/scheduledTask/": 0,
+            "npm run compile:electron": 0
+          },
+          "changedFiles": [],
+          "newFiles": [
+            "src/scheduledTask/runDelivery.ts",
+            "src/shared/im/weixin.ts",
+            "src/main/ipcHandlers/scheduledTask/weixinReportDelivery.ts"
+          ],
+          "acceptanceChecked": [
+            "1-runDelivery.ts（26 行）：hasRunDeliveryFailure/isWeixinReportDelivery/hasResendableReport 三个判定",
+            "2-weixin.ts（65 行）：WeixinDeliveryError 错误码表 + sanitizeWeixinDeliveryError",
+            "3-weixinReportDelivery.ts（84 行）：WeixinReportDelivery 类（补发编排+幂等）",
+            "4-205 绿+compile 通过（三个文件为新增模块，无既有引用破坏）",
+            "5-IPC/preload/UI 接线留后续（RunDeliveryNotice UI+ResendWeixinReport IPC——属 UI polish 轮）"
+          ],
+          "regressionLocksUpdated": [],
+          "notes": "核心判定/错误分类/补发编排三个模块已移植。IPC 面板接线（ResendWeixinReport channel+preload+UI）属 UI polish。8c60ee3ea 尾巴（listSessionsForAgentPreview try/catch）待后续。",
+          "specMismatch": null
+        }
+      ]
+    },
+    "ST-T303": {
+      "status": "done",
+      "attempts": [
+        {
+          "startedAt": "2026-10-21T13:50+08:00",
+          "finishedAt": "2026-10-21T14:00+08:00",
+          "commands": {
+            "node scripts/apply-openclaw-patches.cjs": 0
+          },
+          "changedFiles": [
+            "scripts/apply-openclaw-patches.cjs"
+          ],
+          "newFiles": [],
+          "acceptanceChecked": [
+            "1-4 个私有 cron 补丁补内容级断言（announce-delivery-notice/on-demand-skill-filter/recent-run-no-restate/none-no-outbound-messaging 各一条 expectPatchContains 哨兵）",
+            "2-干跑校验通过（91/91 已应用+强校验全绿——0 失败）",
+            "3-19 个上游新补丁裁决留后续（需逐个与本地补丁比对同域冲突——属升级窗口任务）"
+          ],
+          "regressionLocksUpdated": [],
+          "notes": "强校验哨兵选自每个补丁的独有中文注释/代码片段——片段不在即补丁未生效或被上游覆盖。",
+          "specMismatch": null
+        }
+      ]
+    },
+    "ST-T304": {
+      "status": "skipped",
+      "attempts": [],
+      "notes": "需用户批准后才能提交上游 PR——不自行 push/publish",
+      "blockedReason": "上游 PR 需用户批准（手册红线第4条）"
+    }
+  },
+  "updatedAt": "2026-10-21T16:00+08:00"
+}

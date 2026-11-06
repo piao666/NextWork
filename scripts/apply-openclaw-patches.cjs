@@ -1578,6 +1578,92 @@ v20260801StrongPatchValidators['openclaw-web-login-channel-routing.patch'] = [
   },
 ];
 
+// [ST-T303/S5] 2026-10-21：4 个私有 cron 补丁的内容级断言（此前只有文件存在性锁）。
+// 每条用一个引擎源码中独有的代码片段做哨兵——片段不在即补丁未生效或被覆盖。
+v20260801StrongPatchValidators['openclaw-cron-announce-delivery-notice.patch'] = [
+  {
+    file: 'src/cron/isolated-agent/run-prepare-runtime.ts',
+    snippets: ['最终回复就是交付物', 'deliverySuppressed'],
+  },
+];
+v20260801StrongPatchValidators['openclaw-cron-on-demand-skill-filter.patch'] = [
+  {
+    file: 'src/skills/runtime/cron-snapshot.ts',
+    snippets: ['LOBSTERAI_SKILLS_ON_DEMAND', 'skillFilter'],
+  },
+];
+v20260801StrongPatchValidators['openclaw-cron-recent-run-no-restate.patch'] = [
+  {
+    file: 'src/cron/isolated-agent/run-recent-history.runtime.ts',
+    snippets: ['不要在回复里复述、归纳或罗列它', 'RECENT_RUN_FOOTER'],
+  },
+];
+// [ST-20261105] no-restate 首句扩到思考过程（诊断包 7e16bbaf：thinking 里已发清单
+// 逐条誊抄重列，同轮 2~6 遍，inputTokens 6.3k→38.8k）。两条 snippet 缺一不可：
+// 前者是禁令本体，后者是替代动作——比对是跨轮去重的必需动作，只禁誊抄不禁比对，
+// 没有替代动作的半还原会让模型连比对都不做、跨轮重复发送原样复发。
+v20260801StrongPatchValidators['openclaw-cron-recent-run-no-thinking-restate.patch'] = [
+  {
+    file: 'src/cron/isolated-agent/run-recent-history.runtime.ts',
+    snippets: ['也不要在思考过程里逐条誊抄、重排或复述这份清单', '比对时记住要点即可'],
+  },
+  {
+    file: 'src/cron/isolated-agent/run-recent-history.runtime.test.ts',
+    snippets: ['restating the list in thinking'],
+  },
+];
+// [ST-20261105] 纯 NO_REPLY 轮不进回灌块（同场 7e16bbaf：14:20 NO_REPLY 轮被
+// 回灌，占 1500 字预算位还把真出稿轮挤出 5 位窗口）。判据必须复用投递侧的
+// isSilentReplyText（token-only）：带解释的 NO_REPLY 轮投递侧剥 token 后照常投
+// 正文，是真产出，不许误滤。forbidden 钉死旧口径（只查非空）——它回来等于
+// NO_REPLY 轮照进回灌块。
+v20260801StrongPatchValidators['openclaw-cron-recent-run-skip-silent-entries.patch'] = [
+  {
+    file: 'src/cron/isolated-agent/run-recent-history.runtime.ts',
+    snippets: ['isDeliveredRunSummary'],
+    forbiddenSnippets: ['Boolean(entry.summary?.trim())'],
+  },
+  {
+    file: 'src/cron/isolated-agent/run-recent-history.runtime.test.ts',
+    snippets: ['filters pure silent-reply runs'],
+  },
+];
+v20260801StrongPatchValidators['openclaw-cron-none-no-outbound-messaging.patch'] = [
+  {
+    file: 'src/agents/agent-tools.policy.ts',
+    snippets: ['OUTBOUND_MESSAGING_TOOL_NAMES', '不投递'],
+  },
+];
+// [ST-20261105] 引擎侧的 cron 报错中文文案（IM/钉钉直发，不经客户端 i18n 链）。
+// 2026-11-05 补上内容级哨兵：此前只有文件存在性锁，文案段被覆盖不会有任何动静。
+// 三处必须同时在：标签表特判本体（timeout 的 503「无可用渠道」第二张脸）、
+// 十连停用通知与投递失败通知的 rawError 透传——少任何一处，特判在那条路上失效，
+// 界面说「服务端出现错误」而钉钉说「请求超时」的原样分叉就会回来。
+v20260801StrongPatchValidators['openclaw-cron-failure-copy-zh.patch'] = [
+  {
+    file: 'src/cron/failure-notification-text.ts',
+    snippets: [
+      'UPSTREAM_NO_AVAILABLE_CHANNEL_RE',
+      '服务端出现错误，请稍后重试。',
+      // 特判必须真的接进 formatFailoverReasonText，只声明常量不算。
+      'if (reason === "timeout" && rawError && UPSTREAM_NO_AVAILABLE_CHANNEL_RE.test(rawError))',
+    ],
+  },
+  {
+    file: 'src/cron/service/auto-disable.ts',
+    snippets: ['cronFailureDetailLines(errorReason, undefined, job.state.lastError)'],
+  },
+  {
+    file: 'src/cron/service/failure-alerts.ts',
+    snippets: ['cronFailureDetailLines(job.state.lastErrorReason, undefined, job.state.lastError)'],
+  },
+  {
+    file: 'src/cron/failure-notification-text.test.ts',
+    snippets: ['upstream 503 no-available-channel mirrors the app copy'],
+  },
+];
+
+
 // IM-channel sessions could not schedule at all: `commands.ownerAllowFrom`
 // drops wildcards, so a channel sender was never an owner and the owner-only
 // scheduler tool stayed hidden. The fix adds a scoped opt-in (`cron.allowChannelScheduling`)
@@ -1947,6 +2033,28 @@ v20260801StrongPatchValidators['zzz-openclaw-skill-workshop-20261031-bugfixes.pa
   {
     file: 'src/skills/workshop/experience-review.test.ts',
     snippets: ['expect(prompt).toContain("Creating a new skill is not available")'],
+  },
+  {
+    // 2026-11-02（游标越过缺陷 B 补偿面）：准入门槛 10→5 变更后，被旧门槛刷掉的
+    // 历史会话死区化（considered.push 早于 continue，游标照样越过）。修法：状态记
+    // admissionGate，启动对不上就丢游标全量重扫。回退 = 门槛再变时旧用户的历史又
+    // 全部死区、扫描视野锁死在贫矿窗口（denglingfeng 1102 现场的直接形态）。
+    file: 'src/skills/workshop/history-scan.ts',
+    snippets: [
+      'stored.admissionGate !== HISTORY_SCAN_MIN_MODEL_ITERATIONS',
+      'admissionGate: HISTORY_SCAN_MIN_MODEL_ITERATIONS,',
+    ],
+  },
+  {
+    // 门槛值本体：改动必须连带评估「老用户会被自动补偿一次全量重扫」的代价。
+    file: 'src/skills/workshop/history-scan-transcript.ts',
+    snippets: ['export const HISTORY_SCAN_MIN_MODEL_ITERATIONS = 5;'],
+  },
+  {
+    // 公开状态不泄漏内部字段（admissionGate 与游标/windowStartAt 同类：只进
+    // stored 态、不进 wire 结果）。
+    file: 'src/skills/workshop/history-scan-state.ts',
+    snippets: ['admissionGate: _admissionGate,'],
   },
 ];
 

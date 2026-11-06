@@ -405,6 +405,21 @@ export const CoworkErrorI18nKey = {
    */
   CronRateLimitExhausted: 'coworkErrorCronRateLimitExhausted',
   /**
+   * 定时任务一轮**超时**，CronJobService 的超时自动重试额度（3 次，同模型重跑）
+   * 已经用尽（BUG-004，2026-11-03 用户拍板：「定时任务这块报错，自动重试3次，
+   * 如果还是不行停止，并且记录报错内容」）。
+   *
+   * 与 CronRateLimitExhausted 同构（都是「客户端自己那条重试链路走完了 → 说清状况
+   * + 给出路」）：超时那条的出路是「稍后手动重跑 / 更换模型」—— 不换模型是客户端
+   * 的纪律（任务里钉的是用户自己选的模型），但**用户**可以自己换（超时也可能是
+   * 模型当轮卡死，换个模型就是合理自救）。
+   *
+   * 「停止」只指本轮：任务不禁用、状态保持 error、报错原文在运行历史的技术详情
+   * 里；下一个调度周期照常。落点 openclawRuntimeAdapter.surfaceCronTimeoutRetriesExhausted，
+   * 由 CronJobService 的额度用尽分支经 deps.onTimeoutRetriesExhausted 唤起。
+   */
+  CronTimeoutRetriesExhausted: 'coworkErrorCronTimeoutRetriesExhausted',
+  /**
    * cron 无人值守 run **正常地什么都没说**（模型回了 NO_REPLY），会话里需要留一句说明。
    *
    * ⚠️ 这**不是错误**，是成功的一种形态 —— 与上面 CronRunNoOutput 那条的分界正在这里：
@@ -698,6 +713,29 @@ const ERROR_RULES: Array<[RegExp, string]> = [
     /local\s+provider\s+preflight|provider\s+preflight\s+failed/i,
     CoworkErrorI18nKey.CronModelPreflightSkipped,
   ],
+  // 引擎 tool-loop recovery 终止判词（agent-loop.ts 的
+  // TOOL_LOOP_RECOVERY_TERMINATED_MESSAGE 逐字）：
+  //   `The engine stopped this run because tool-loop recovery encountered
+  //    another critical loop. No blocked tool action was executed.`
+  //
+  // **必须排在宽规则之前**：这句话里没有任何失败语义词（timeout / rate limit /
+  // unavailable 全没有），整条落到兜底 ModelRequestFailed —— 界面于是说「模型请求
+  // 失败。可以点「重试」…」，与事实完全相反：模型没失败，是它**把同一个工具连调
+  // 20+ 次同结果**、被引擎的 critical loop 刹车终止（2026-11-04 客户机，学习总结
+  // 71b61898，job 2306c101：kimi-k2.6 连续 exec 218 次，`identical outcomes 20
+  // times` 拦截后 tool-loop recovery 再撞一次终止 run）。
+  //
+  // 判据取特征词组 `tool-loop recovery encountered another critical loop`
+  // 而非整句：这是引擎的固定措辞（与客户端 OPENCLAW_TOOL_LOOP_RECOVERY_TERMINATED
+  // 提示同源），普通对话文本不会出现。注意 cron 落库链拿到的 error 字段已被引擎
+  // 洗成 GENERIC `LLM request failed.`（判词只在转录 assistant 消息里）——那条路
+  // 的归类兜底在 openclawRuntimeAdapter 的 surfaceCronRunFailureMessage（读转录
+  // 尾部判词 assistant），本条规则负责**任何手里拿到判词原文的链路**（chat 流、
+  // 历史回放、未来的引擎版本若不再洗 error）。
+  [
+    /tool-loop\s+recovery\s+encountered\s+another\s+critical\s+loop/i,
+    CoworkErrorI18nKey.ToolLoopBlocked,
+  ],
   // 引擎的「凭证被熔断」提示。**必须排在 billing 宽规则之前**（2026-10-10 加；
   // 2026-10-13 在表首插入了上面那条 preflight 规则，它不再是第一位，但本条要避开
   // 的对手没变 —— 下面 billing 规则里的裸词 `billing`）。
@@ -935,6 +973,16 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   // 既没有按钮也没有「技术详情」，那句话是在指挥用户点不存在的东西。
   // 归到「引擎连接中断」这一类：同一个失败、同一句可行动的话。
   [/gateway not connected|gateway client is not connected/i, 'coworkErrorGatewayDisconnected'],
+  // 2026-10-30 现场（诊断包 66cc660f，NextWorkTest 3.0.0）：数字分身蒸馏把 CPU 打满、
+  // 网关事件循环饿 25s，config.set 超时走 fallback 硬重启，SIGTERM 落地时用户那轮的
+  // sessions.patch 撞上客户端拆除，WS 客户端对在飞 request 回的就是裸的
+  // "gateway client stopped"（openclaw client request 拒绝出口；带前后缀的变体如
+  // "OpenClaw gateway client stopped before handshake completed." 同源）。上一行
+  // `gateway.*disconnect` 认 "disconnected"，与 "stopped" 差一个词，匹配不上——
+  // 于是文案漏到兜底 ModelRequestFailed，错误条不弹（renderer 日志
+  // `错误条未弹（引擎未给出可识别原因） filtered=1`），用户只看到「任务执行失败」
+  // 加一句指挥他去点不存在按钮的兜底话。归进同一类。
+  [/gateway client stopped/i, 'coworkErrorGatewayDisconnected'],
   [/gateway.*disconnect|client disconnected/i, 'coworkErrorGatewayDisconnected'],
   [/service restart/i, 'coworkErrorServiceRestart'],
   [/gateway.*draining|draining.*restart/i, 'coworkErrorGatewayDraining'],
@@ -1182,6 +1230,33 @@ const CONTENT_INSPECTION_REJECTED_PATTERN =
 
 export function isUpstreamContentInspectionError(error: string): boolean {
   return CONTENT_INSPECTION_REJECTED_PATTERN.test(error);
+}
+
+/**
+ * 「上游把这个模型的 endpoint 关了」的**窄判定** —— 和内容审核那条同一个套路：
+ * 只喂 token proxy 收集到的证据，归类时由 openclawRuntimeAdapter 的
+ * resolveOpenClawRuntimeError 读它翻案。**不要**直接拿它匹配引擎抛来的文本：
+ * 引擎那侧上游原文已经被吞掉（见下），这个正则在那里永假。
+ *
+ * 2026-11-05 现场（定时任务「菜品学习」，诊断包 058d3126）：上游直回
+ *   `400 {"error":{"code":"InvalidEndpoint.ClosedEndpoint","message":
+ *          "The request targeted an endpoint that is currently closed or temporarily unavailable."}}`
+ * 引擎的 failover 层照例把 HTTP 400 判成 `failoverReason:"format"` +
+ * `providerRuntimeFailureKind:"schema"`、`next=none`（不换模型），发给 app 的只有
+ * 它合成的 `LLM request failed: provider rejected the request schema or tool payload.`
+ * —— 于是一路被归类成 RequestParameterInvalid，界面说「请求内容异常，请重新发送或
+ * 新建对话后重试。」，用户重发三轮（15:00/15:15/15:30）全是同一个 400。
+ * 而真正的事实是**那个模型这条路已经不通**（同账号其它模型正常），该做的是换模型。
+ *
+ * ⚠️ 窄是刻意的，别扩成「含 unavailable / closed 就认」：上游各种临时限流、容量
+ * 提示里都有这类词，宽判据会把「等一会儿就好」误报成「模型不可用」并把用户支去
+ * 换模型。这两条判词是 NewAPI 的 endpoint 关闭专用码/文案，一字不差地收。
+ */
+const ENDPOINT_CLOSED_PATTERN =
+  /InvalidEndpoint\.ClosedEndpoint|targeted an endpoint that is currently closed/i;
+
+export function isUpstreamEndpointClosedError(error: string): boolean {
+  return ENDPOINT_CLOSED_PATTERN.test(error);
 }
 
 /**

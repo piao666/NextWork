@@ -69,11 +69,17 @@ describe('Windows installer channel ownership', () => {
   // 发布目录层将来被改掉时的冗余保险：只剩文件名也认得出来。
   const TEST_INSTALLER_URL_FLAT =
     'https://nextclaw.oss-cn-hangzhou.aliyuncs.com/NextWork-Test-Setup-1.0.3-x64.exe';
+  // 2026-11-02 真实地址：生产构建（NextWork-Setup-）躺在测试目录 /nextwork-test/2.0.0-prd-test/
+  // 里等转正。包身份看文件名不看目录，这批必须放行——目录规则当年误拦的就是它。
+  const PRD_BUILD_IN_TEST_DIR_URL =
+    'https://nextclaw.oss-cn-hangzhou.aliyuncs.com/nextwork-test/2.0.0-prd-test/NextWork-Setup-2.0.0-x64.exe';
 
   test('flags the test channel for a production build', () => {
     expect(isForeignChannelWindowsInstallerUrl(TEST_INSTALLER_URL, 'prod')).toBe(true);
     expect(isForeignChannelWindowsInstallerUrl(TEST_INSTALLER_URL_FLAT, 'prod')).toBe(true);
     expect(isForeignChannelWindowsInstallerUrl(PROD_INSTALLER_URL, 'prod')).toBe(false);
+    // 测试目录不是包身份：躺在里面的生产构建照常放行。
+    expect(isForeignChannelWindowsInstallerUrl(PRD_BUILD_IN_TEST_DIR_URL, 'prod')).toBe(false);
   });
 
   test('leaves non-production builds unrestricted (testing reuses production packages)', () => {

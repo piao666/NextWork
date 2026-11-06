@@ -43,6 +43,14 @@ const electronBuilderConfig = JSON.parse(repoFile('electron-builder.json')) as {
   nsis?: { deleteAppDataOnUninstall?: boolean };
 };
 
+// NSIS `${U+XXXX}` escapes keep scripts/nsis-installer.nsh pure ASCII while
+// still shipping Chinese copy. Decode them so the dialog wording asserted here
+// stays readable in this test instead of as escape soup.
+const decodeNsisUnicode = (text: string): string =>
+  text.replace(/\$\{U\+([0-9A-Fa-f]{4,6})\}/g, (_match, hex: string) =>
+    String.fromCodePoint(parseInt(hex, 16)),
+  );
+
 const classifyFreshTarget = ({
   hasRegistrationEvidence,
   entries,
@@ -600,7 +608,91 @@ describe('Windows installer hardening contracts', () => {
     );
     expect(stopMacro).toContain('name=$$($$p.ProcessName) pid=$$($$p.Id) path=$$fp');
     expect(stopMacro).toContain('phase=process-stop-survivors-logged');
-    expect(stopMacro).toContain('exit $$procs.Count');
+
+    // Ghost encoding: the dump classifies each survivor by whether its
+    // executable path is still readable, and encodes both counts into the
+    // exit code (10 * pathless + readable). A readable survivor is a live
+    // process and must never be bypassed by the rename probe.
+    expect(stopMacro).toContain('if ($$fp -eq \\"unknown\\") { $$pathless++ } else { $$readable++ }');
+    expect(stopMacro).toContain('exit (10 * $$pathless + $$readable)');
+    const decodeKnown = stopMacro.indexOf('IntOp $2 $1 % 10');
+    const decodePathless = stopMacro.indexOf('IntOp $3 $1 / 10');
+    const knownGate = stopMacro.indexOf('IntCmp $2 0 0 +2');
+    const ghostEligible = stopMacro.indexOf('StrCpy $lobsterTargetProcessesStopGhostEligible "1"');
+    expect(decodeKnown).toBeGreaterThan(-1);
+    expect(decodePathless).toBeGreaterThan(decodeKnown);
+    expect(knownGate).toBeGreaterThan(decodePathless);
+    expect(ghostEligible).toBeGreaterThan(knownGate);
+    expect(stopMacro).toContain('StrCpy $lobsterTargetProcessesStopGhostEligible "0"');
+    expect(stopMacro).toContain('helper_exit=$1 readable=$2 pathless=$3');
+  });
+
+  test('ghost-only survivors get a rename probe instead of a dead end', () => {
+    const insert = installerInclude.indexOf('!insertmacro stopNextWorkProcesses');
+    const stopped = installerInclude.indexOf('TargetProcessesStopped:', insert);
+    const gate = installerInclude.slice(insert, stopped);
+
+    // The gate still requires "success"; only a ghost-only verdict (every
+    // survivor pathless) is allowed to earn success through the probe.
+    const statusCheck = gate.indexOf(
+      'StrCmp $lobsterTargetProcessesStopStatus "success" TargetProcessesStopped',
+    );
+    const eligibleCheck = gate.indexOf(
+      'StrCmp $lobsterTargetProcessesStopGhostEligible "1" 0 TargetProcessesStopFailed',
+    );
+    expect(statusCheck).toBeGreaterThan(-1);
+    expect(eligibleCheck).toBeGreaterThan(statusCheck);
+
+    // Probe ordering: capture the original CWD, park outside the tree, then
+    // rename the install directory out. Parking uses SetCurrentDirectoryW --
+    // never SetOutPath, which would redirect the File extraction below.
+    const cwdCapture = gate.indexOf('GetFullPathName $lobsterGhostProbeOriginalCwd "."');
+    const park = gate.indexOf('kernel32::SetCurrentDirectoryW(w "$TEMP")i');
+    const probeRename = gate.indexOf(
+      'kernel32::MoveFileW(w "$INSTDIR", w "$lobsterGhostProbePath") i .r4 ?e',
+    );
+    expect(cwdCapture).toBeGreaterThan(-1);
+    expect(park).toBeGreaterThan(cwdCapture);
+    expect(probeRename).toBeGreaterThan(park);
+    // No SetOutPath *instruction* in the probe window (the explanatory
+    // comment may name it): SetOutPath would redirect the File extraction.
+    expect(gate.match(/^[ \t]*SetOutPath\b/m)).toBeNull();
+
+    // A blocked probe rename fails closed. A successful one must restore the
+    // directory within the 20 x 500ms budget before reporting success, and a
+    // restore that never lands is its own "stranded" status with a named
+    // recovery path in the log.
+    expect(gate).toContain('IntCmp $lobsterGhostProbeRestoreAttempts 20 LobsterGhostProbeRestoreStranded');
+    expect(gate).toContain('LobsterGhostProbeRestoreSucceeded:');
+    expect(gate).toContain('phase=process-stop-ghost-probe attempt_id=$lobsterInstallerAttemptId status=$lobsterGhostProbeStatus');
+    expect(gate).toContain(
+      'StrCmp $lobsterTargetProcessesStopStatus "success" TargetProcessesStopped',
+    );
+    expect(gate).toContain('LobsterGhostProbeDirAbsent:');
+
+    // Dialog triage: a locked directory tells the user to restart Windows
+    // (retrying cannot clear a kernel-terminating process); a stranded tree
+    // also names the recovery folder; the live-survivor path keeps the
+    // original close-and-retry wording. Copy is Chinese now -- the raw file
+    // carries it as ${U+XXXX} escapes, so decode before asserting.
+    const gateDialogs = decodeNsisUnicode(gate);
+    expect(gateDialogs).toContain('请先重启 Windows，再运行安装程序。');
+    expect(gateDialogs).toContain('恢复目录：$lobsterGhostProbePath');
+    expect(gateDialogs).toContain('NextWork 仍在运行，旧版本未被替换。');
+    expect(gateDialogs).toContain('请先手动退出 NextWork（含托盘图标），再运行安装程序。');
+    expect(gateDialogs).toContain('有无法结束的 NextWork 进程仍占用安装目录，旧版本未被替换。');
+    expect(gateDialogs).toContain('详情日志：$nextworkAppDataDir\\install-timing.log');
+    expect(gate).toContain('StrCmp $lobsterGhostProbeStatus "failed" 0 +3');
+    expect(gate).toContain('StrCmp $lobsterGhostProbeStatus "stranded" 0 +3');
+
+    // Failure logging stays honest about what was touched: untouched unless
+    // the probe stranded the tree at the recovery path.
+    expect(gate).toContain('action=old-install-untouched ghost_probe=$lobsterGhostProbeStatus');
+    expect(gate).toContain(
+      'action=old-install-relocated ghost_probe=$lobsterGhostProbeStatus probe_path=$lobsterGhostProbePath',
+    );
+    expect(gate).toContain('SetErrorLevel 2');
+    expect(gate).toContain('Quit');
   });
 
 

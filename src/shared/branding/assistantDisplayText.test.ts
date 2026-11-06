@@ -37,4 +37,16 @@ describe('formatAssistantDisplayText', () => {
   test.each([undefined, null, ''])('accepts empty text: %s', (content) => {
     expect(formatAssistantDisplayText(content)).toBe('');
   });
+
+  // 展示层兜底：修复上线前已落库的旧脏值在渲染时自愈
+  // （2026-11-04 客户机 c8ab49c5，glm-5.3 泄出 RL 停止标记）。
+  test('strips a leaked stop-marker tail from persisted text', () => {
+    expect(formatAssistantDisplayText('三天计划已列出。\n\n<PUNISH_STOP>'))
+      .toBe('三天计划已列出。');
+  });
+
+  test('keeps an inline-code stop marker that the text is discussing', () => {
+    const content = '触发词是 `<PUNISH_STOP>`，别当成正文';
+    expect(formatAssistantDisplayText(content)).toBe(content);
+  });
 });

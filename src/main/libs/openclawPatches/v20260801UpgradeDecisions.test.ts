@@ -123,6 +123,10 @@ const RETAINED_PATCHES = [
   'zzz-openclaw-chat-send-plugin-filter.patch',
   'zzz-openclaw-nextwork-product-identity.patch',
   'zzz-openclaw-plugin-degraded-startup.patch',
+  // 2026-11-01 起 zzz 叠加工坊多轮修复（summary/note 收尾、可写清单、11-02 门槛
+  // 版本戳 admissionGate）。11-01 那次提交漏登记本条，「ships exactly the reviewed
+  // patch set」当轮即红——这里补回，加 patch 必须同步登记的规矩不变。
+  'zzz-openclaw-skill-workshop-20261031-bugfixes.patch',
 ] as const;
 
 const RETIRED_PATCHES = [

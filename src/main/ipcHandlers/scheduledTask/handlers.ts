@@ -5,22 +5,17 @@ import {
   CoworkErrorI18nKey,
   isLobsterAIQuotaExhaustedError,
   isUpstreamContentInspectionError,
+  isUpstreamEndpointClosedError,
   looksLikeLocalizedErrorCopy,
 } from '../../../common/coworkErrorClassify';
-import {
-  peekRecentOpenClawTokenProxyContentInspectionError,
-  peekRecentOpenClawTokenProxyQuotaError,
-} from '../../libs/openclawTokenProxy';
-import { peekQuotaExhaustionEvidence } from '../../libs/quotaExhaustionEvidence';
-import { t } from '../../i18n';
 import {
   DeliveryMode as STDeliveryMode,
   IpcChannel as ScheduledTaskIpc,
   PayloadKind as STPayloadKind,
   SessionTarget as STSessionTarget,
 } from '../../../scheduledTask/constants';
-import { resolveCronSessionTargetFix } from '../../../scheduledTask/sessionTargetPolicy';
 import type { CronJobService } from '../../../scheduledTask/cronJobService';
+import { resolveCronSessionTargetFix } from '../../../scheduledTask/sessionTargetPolicy';
 import type {
   ScheduledTask,
   ScheduledTaskDelivery,
@@ -38,6 +33,13 @@ import {
   type Platform,
   PlatformRegistry,
 } from '../../../shared/platform';
+import { t } from '../../i18n';
+import {
+  peekFreshOpenClawTokenProxyEndpointClosedError,
+  peekRecentOpenClawTokenProxyContentInspectionError,
+  peekRecentOpenClawTokenProxyQuotaError,
+} from '../../libs/openclawTokenProxy';
+import { peekQuotaExhaustionEvidence } from '../../libs/quotaExhaustionEvidence';
 import {
   dedupeConversationMappings,
   filterConversationMappingsForSelectedAccount,
@@ -91,6 +93,47 @@ const annotateRunsWithContentInspection = <T extends { error?: string | null }>(
     const rejected = peekRecentOpenClawTokenProxyContentInspectionError();
     if (!rejected) return run;
     return { ...run, error: `${raw} (${rejected.message})` };
+  });
+};
+
+/**
+ * 把「上游把这个模型的 endpoint 关了」这条证据补到 cron run 的 error 上
+ *（2026-11-05 诊断包 058d3126，定时任务「菜品学习」）。
+ *
+ * 和上面那条 content inspection 是同一个套路、同一个理由，只是换了证据：
+ * 引擎记在 cron run 上的 error 是它自己 failover 层的结论 —— 上游回的是
+ *   `400 {"error":{"code":"InvalidEndpoint.ClosedEndpoint","message":"The request
+ *   targeted an endpoint that is currently closed or temporarily unavailable."}}`
+ * 引擎把 400 一律判成 failoverReason=format，上游原文一个字都没留下来，只剩
+ * `LLM request failed: provider rejected the request schema or tool payload.`
+ * 渲染层拿这句只能归类成「请求内容异常」——与事实相反（请求内容没错，是那个模型的
+ * 入口关了），用户照着提示重发了三轮（15:00/15:15/15:30）全部同败。
+ *
+ * 唯一见过上游原文的是同进程的 token proxy，所以只有这一层能复述真正的原因。
+ *
+ * ⚠️ 只**追加**判词，绝不把 error 换成友好文案：渲染层的「技术详情」靠
+ * `原文 !== 友好文案` 决定要不要展开原文（resolveScheduledTaskErrorDetail），
+ * 换成文案等于把原文吞了。追加后技术详情里能看到上游原话。
+ *
+ * 判据三重收窄（与 content inspection 那条逐条对应）：
+ *   1. 这条 run 自己的 error 得先被归成 RequestParameterInvalid（引擎只在
+ *      400/schema 类失败上给这个结论，等价于「这次失败确实来自上游 400」）；
+ *   2. proxy 在保鲜窗口内确实收到过 `InvalidEndpoint.ClosedEndpoint`；
+ *   3. error 里还没有那段判词（有就说明已经追加过，不重复追加）。
+ *
+ * 注意：这里**不做翻案**（不改 errorKey）。归类翻案在 resolveOpenClawRuntimeError
+ * 那一层做，展示侧据此把这条 run 说成「当前模型已不可用」；本函数只负责让技术详情
+ * 里能看到真正的原因，以及让已经落库的历史 run 重新拿到证据。
+ */
+const annotateRunsWithEndpointClosed = <T extends { error?: string | null }>(runs: T[]): T[] => {
+  return runs.map((run) => {
+    const raw = typeof run.error === 'string' ? run.error.trim() : '';
+    if (!raw) return run;
+    if (isUpstreamEndpointClosedError(raw)) return run;
+    if (classifyErrorKey(raw) !== CoworkErrorI18nKey.RequestParameterInvalid) return run;
+    const closed = peekFreshOpenClawTokenProxyEndpointClosedError();
+    if (!closed) return run;
+    return { ...run, error: `${raw} (${closed.message})` };
   });
 };
 
@@ -209,17 +252,28 @@ type AnnounceNormalizationContext = {
  * `Invalid DingtalkConfig: clientId is required for token caching`，
  * 而运行历史依旧是一条绿勾，用户完全看不出发生了什么。
  *
- * 判据只取铁证：`delivery.channel` 解析出的平台**一个实例都不剩**。
- * openclawConfigSync 是按实例列表生成引擎侧渠道配置的，0 个实例 = 引擎那边这个
- * 渠道根本不存在，靶标无论指向谁都投不出去。
+ * 判据只取铁证，逐平台不同 —— 共同点是「openclawConfigSync 按什么条件写引擎侧的
+ * 渠道配置，这里就按什么条件判它在不在」：
+ * - **多实例平台**（dingtalk/feishu/qq/wecom/telegram/discord/popo/nim/email）：
+ *   一个实例都不剩。openclawConfigSync 是按实例列表生成渠道配置的，0 个实例 =
+ *   引擎那边这个渠道根本不存在，靶标无论指向谁都投不出去。
+ * - **netease-bee**：`enabled && clientId && secret` 不成立。这正是
+ *   openclawConfigSync.ts 写 `channels['netease-bee']` 的**同一个条件**
+ *   （openclawConfigSync.ts:4341），不成立时引擎侧压根没有这个渠道。
+ * - **weixin**：客户端开关 `enabled === false`。openclawConfigSync 对它是无条件写
+ *   `channels['openclaw-weixin']`（只要插件预装），而引擎的 configured 判据要先过
+ *   `enabled`（vendor/.../channel.ts 的 `isConfigured` 只在账号 enabled 时才被问），
+ *   所以关掉的微信在引擎侧一定不在 configuredChannels 里。
  *
  * 刻意**不做**的判定（宁可漏过、也不误伤）：
  * - **按 accountId 精确匹配**：平台还剩别的机器人时，靶标指向的那一个可能已删。
  *   但 accountId 的算法逐平台不同（dingtalk/feishu 用 `instanceId.slice(0, 8)`，
  *   NIM 用 deriveNimAccountId，Email 用完整 instanceId —— openclawConfigSync.ts:5194），
  *   猜错就会把一个活靶标改掉。
- * - **weixin / netease-bee**：它们压根不按实例管理
- *   （countInstancesForPlatform 返回 null），一律会被误判成「0 实例」。
+ * - **微信「开着但没登录」**（token 在 state/openclaw-weixin/accounts/ 下，丢了就是
+ *   引擎侧未配置）：客户端要复刻 `resolveWeixinAccount` 的读盘规则才能判准，规则
+ *   一漂移就会把正常靶标降级掉。这种情形交给渲染层的错误本地化兜底
+ *   （scheduledTasksDeliveryChannelUnavailable），不动任务本身。
  *
  * 降级只改 `mode`，保留 channel/to/accountId：引擎在 `mode !== 'announce'` 时不看
  * 它们（客户端同语义见 cronJobService.hasExplicitDeliveryTarget），留着是为了
@@ -227,21 +281,88 @@ type AnnounceNormalizationContext = {
  */
 function resolveUnavailableAnnounceDelivery(
   delivery: ScheduledTaskDelivery | undefined,
-  imStore:
-    | { countInstancesForPlatform?: (platform: Platform) => number | null }
-    | undefined,
+  imStore: AnnounceDeliveryAvailabilityProbe | undefined,
 ): ScheduledTaskDelivery | null {
   if (!delivery || delivery.mode !== STDeliveryMode.Announce) return null;
   const channel = typeof delivery.channel === 'string' ? delivery.channel.trim() : '';
   if (!channel) return null;
   const platform = PlatformRegistry.platformOfChannel(channel);
   if (!platform) return null;
-  const remaining = imStore?.countInstancesForPlatform?.(platform);
-  // null = 该平台不按实例管理（weixin / netease-bee），不适用；
-  // undefined = 调用方没提供实现（测试替身），同样不动。
-  if (typeof remaining !== 'number' || remaining > 0) return null;
+  if (isAnnounceTargetStillDeliverable(platform, delivery, imStore)) return null;
   return { ...delivery, mode: STDeliveryMode.None };
 }
+
+/**
+ * BUG-008（2026-11-03）：判定分两级，先账号级后平台级。
+ *
+ * 账号级（新增）：job 的 delivery 绑了 accountId 时，反查该 key 是否还有
+ * 对应实例。现场 nwdiag-8d79c069：钉钉机器人 A 被删后，dingtalk 平台还剩
+ * 其他实例，平台级判定说「可投递」，但 job 指向的 31ce257c 已失效——
+ * `Invalid DingtalkConfig: clientId is required` + delivery-recovery 拒绝
+ * 盲重放 = 投递永久卡死。用户拍板：绑定的机器人被删 → 默认走普通定时
+ * 任务（降级 mode，保留 channel/to/accountId 供重选）。
+ *
+ * 查询能力缺失（probe 没实现 / 返回 null「判不了」）→ 落回平台级判定，
+ * 一律不因缺失而降级（与 isPlatformStillDeliverable 同一取舍：降级是
+ * 持久化的，误伤代价远大于漏过）。
+ */
+function isAnnounceTargetStillDeliverable(
+  platform: Platform,
+  delivery: ScheduledTaskDelivery,
+  imStore: AnnounceDeliveryAvailabilityProbe | undefined,
+): boolean {
+  const accountKey = typeof delivery.accountId === 'string' ? delivery.accountId.trim() : '';
+  if (accountKey && imStore?.hasInstanceForAccountKey) {
+    const exists = imStore.hasInstanceForAccountKey(platform, accountKey);
+    if (typeof exists === 'boolean') {
+      if (exists) return true;
+      // 账号确实没了：降级（返回 false），不必再看平台级——平台级判
+      // 「还有别的实例」救不回这个 job 指向的账号。
+      return false;
+    }
+    // null = 判不了 → 继续平台级兜底。
+  }
+  return isPlatformStillDeliverable(platform, imStore);
+}
+
+/**
+ * 这个平台在客户端还有没有可投递的配置。
+ *
+ * 返回 `true`（别动降级）是**默认答案**：任何查询能力缺失（测试替身没实现）
+ * 或判不准的情形都落在这里 —— 降级是持久化的，误伤的代价远大于漏过。
+ */
+function isPlatformStillDeliverable(
+  platform: Platform,
+  imStore: AnnounceDeliveryAvailabilityProbe | undefined,
+): boolean {
+  if (platform === 'weixin') {
+    const config = imStore?.getWeixinConfig?.();
+    if (!config) return true;
+    return config.enabled === true;
+  }
+  if (platform === 'netease-bee') {
+    const config = imStore?.getNeteaseBeeChanConfig?.();
+    if (!config) return true;
+    // 与 openclawConfigSync.ts:4341 写渠道条目的条件逐字一致（不 trim：
+    // 写侧也是真值判断，这边多剪一次就会出现「客户端说还在、引擎那边没写」）。
+    return Boolean(config.enabled && config.clientId && config.secret);
+  }
+  const remaining = imStore?.countInstancesForPlatform?.(platform);
+  // null = 该平台不按实例管理；undefined = 调用方没提供实现。
+  return typeof remaining !== 'number' || remaining > 0;
+}
+
+/** 降级判定所需的 IM 查询能力；字段缺失即「判不了」，一律不动。 */
+type AnnounceDeliveryAvailabilityProbe = {
+  countInstancesForPlatform?: (platform: Platform) => number | null;
+  getWeixinConfig?: () => { enabled?: boolean } | undefined;
+  getNeteaseBeeChanConfig?: () =>
+    | { enabled?: boolean; clientId?: string; secret?: string }
+    | undefined;
+  /** BUG-008：账号级反查——派生 key 等于 accountKey 的实例还在不在。
+   *  null = 平台不按实例管理或判不了。实现在 IMStore.hasInstanceForAccountKey。 */
+  hasInstanceForAccountKey?: (platform: Platform, accountKey: string) => boolean | null;
+};
 
 function normalizeImAnnounceDeliveryTo(
   rawTo: string,
@@ -306,6 +427,15 @@ export interface ScheduledTaskHandlerDeps {
            * missing implementation just disables the delivery downgrade.
            */
           countInstancesForPlatform?: (platform: Platform) => number | null;
+          /** 微信单渠道配置（`enabled` 即客户端开关）。缺实现 = 不判。 */
+          getWeixinConfig?: () => { enabled?: boolean } | undefined;
+          /** 网易小蜜蜂单渠道配置（`enabled && clientId && secret`）。缺实现 = 不判。 */
+          getNeteaseBeeChanConfig?: () =>
+            | { enabled?: boolean; clientId?: string; secret?: string }
+            | undefined;
+          /** BUG-008：账号级反查（派生 key 是否还有实例）。缺实现 = 不判。
+           *  实现在 IMStore.hasInstanceForAccountKey。 */
+          hasInstanceForAccountKey?: (platform: Platform, accountKey: string) => boolean | null;
         }
       | undefined;
     primeConversationReplyRoute: (
@@ -1022,10 +1152,25 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
     }
   });
 
-  ipcMain.handle(ScheduledTaskIpc.Stop, async (_event, _id: string) => {
-    // OpenClaw doesn't expose a direct stop API for running cron jobs
-    // The job will complete or timeout on its own
-    return { success: true, result: false };
+  ipcMain.handle(ScheduledTaskIpc.Stop, async (_event, id: string) => {
+    // [S1/P-01] 2026-10-21：Stop 接真——此前硬编码 {success:true, result:false}
+    // 是欺骗性空壳（渲染层 stopTask/按钮三层死代码掩盖了能力缺失）。
+    // 引擎已有 tasks.cancel 原语（task-registry-cancel.ts:101 对 runtime=cron
+    // 走 cancelActiveCronTaskRun），App 侧接上即可。
+    try {
+      const result = await getCronJobService().stopRun(id);
+      return {
+        success: true,
+        found: result.found,
+        cancelled: result.cancelled,
+        reason: result.reason ?? null,
+      };
+    } catch (error) {
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Failed to stop task',
+      };
+    }
   });
 
   ipcMain.handle(
@@ -1053,7 +1198,9 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
         }
         const runs = annotateRunsWithQuotaExhaustion(
           annotateRunsWithContentInspection(
-            await getCronJobService().listRuns(taskId, limit, offset, filter),
+            annotateRunsWithEndpointClosed(
+              await getCronJobService().listRuns(taskId, limit, offset, filter),
+            ),
           ),
         );
         console.debug('[ScheduledTask] list job run history result:', JSON.stringify({
@@ -1111,7 +1258,9 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
         }
         const runs = annotateRunsWithQuotaExhaustion(
           annotateRunsWithContentInspection(
-            await getCronJobService().listAllRuns(limit, offset, filter),
+            annotateRunsWithEndpointClosed(
+              await getCronJobService().listAllRuns(limit, offset, filter),
+            ),
           ),
         );
         console.debug('[ScheduledTask] list all run history result:', JSON.stringify({

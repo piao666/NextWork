@@ -1,5 +1,5 @@
 diff --git a/src/agents/tools/skill-workshop-tool-schema.ts b/src/agents/tools/skill-workshop-tool-schema.ts
-index beb492e41e..abcb16bc2e 100644
+index beb492e41e..489466648a 100644
 --- a/src/agents/tools/skill-workshop-tool-schema.ts
 +++ b/src/agents/tools/skill-workshop-tool-schema.ts
 @@ -120,6 +120,37 @@ export function buildSkillWorkshopToolSchema(
@@ -41,7 +41,7 @@ index beb492e41e..abcb16bc2e 100644
          stringEnum(SKILL_PROPOSAL_STATUSES, {
            description: "Optional proposal status filter for action=list.",
 diff --git a/src/agents/tools/skill-workshop-tool.test.ts b/src/agents/tools/skill-workshop-tool.test.ts
-index 22cbaf63c0..a9b0bb5588 100644
+index 22cbaf63c0..9305deb614 100644
 --- a/src/agents/tools/skill-workshop-tool.test.ts
 +++ b/src/agents/tools/skill-workshop-tool.test.ts
 @@ -405,7 +405,18 @@ describe("skill_workshop tool", () => {
@@ -64,7 +64,7 @@ index 22cbaf63c0..a9b0bb5588 100644
      await Promise.resolve();
      expect(completions).toBe(0);
      releaseProgress();
-@@ -821,7 +829,9 @@ describe("skill_workshop tool", () => {
+@@ -821,7 +832,9 @@ describe("skill_workshop tool", () => {
        proposal_content:
          "# Weather Planner\n\n## Steps\n\nCheck weather before outdoor recommendations.\nCheck alerts, timing, and location.\n\n## Tips\n\nPack layers.\n",
      });
@@ -390,10 +390,89 @@ index 721a8dd5d7..d723493a61 100644
        provider: modelRef.provider,
        model: modelRef.model,
 diff --git a/src/skills/workshop/history-scan.test.ts b/src/skills/workshop/history-scan.test.ts
-index f5e9f38f12..0078d96274 100644
+index f5e9f38f12..37e2a8fdf6 100644
 --- a/src/skills/workshop/history-scan.test.ts
 +++ b/src/skills/workshop/history-scan.test.ts
-@@ -690,25 +690,22 @@ describe("Skill Workshop history scan window", () => {
+@@ -22,7 +22,14 @@ import {
+   resolveSkillHistoryScanHasMore,
+ } from "./history-scan-progress.js";
+ import { buildSkillHistoryScanPrompt } from "./history-scan-prompt.js";
+-import { getSkillHistoryScanStatus, type SkillHistoryScanResult } from "./history-scan-state.js";
++import {
++  getSkillHistoryScanStatus,
++  historyScanStateKey,
++  historyScanStore,
++  type SkillHistoryScanResult,
++  type StoredSkillHistoryScanState,
++} from "./history-scan-state.js";
++import { resolveSessionStorePathCore } from "../../config/sessions/paths.js";
+ import {
+   formatSkillHistoryScanTranscript,
+   isSkillHistoryScanLocalTranscriptSizeEligible,
+@@ -573,6 +580,62 @@ describe("Skill Workshop history scan", () => {
+     }
+   });
+ 
++  // 2026-11-02（游标越过缺陷 B 补偿面）：门槛刷掉的会话照样推进游标、永不回看。
++  // 2026-10-31 门槛 10→5 后，被旧门槛刷掉的历史全部死区化，扫描视野锁死在
++  // 「上次扫描前 1 小时」的贫矿里（denglingfeng 1102 现场）。修法：状态记
++  // `admissionGate`，对不上就丢游标全量重扫一次。
++  it("resets a completed scan state whose admission gate no longer matches", async () => {
++    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-history-scan-gate-"));
++    try {
++      const workspaceDir = path.join(tempDir, "workspace");
++      await fs.mkdir(workspaceDir, { recursive: true });
++      const env = { ...process.env, OPENCLAW_STATE_DIR: path.join(tempDir, "state") };
++      const config = { session: { store: path.join(tempDir, "sessions.json") } };
++      const storePath = resolveSessionStorePathCore(config.session.store, { agentId: "main" });
++      const stateKey = historyScanStateKey("main", workspaceDir, storePath);
++
++      // 一份「旧门槛（10）时代」的已完成状态：游标已推进、计数已积累。
++      // 现实原型就是 denglingfeng 清游标前那份：reviewedSessions 4、ideasFound 0、
++      // 游标越过全部可学历史。
++      historyScanStore(env).register(stateKey, {
++        schema: "openclaw.skill-workshop.history-scan.v1",
++        hasScanned: true,
++        reviewedSessions: 66,
++        ideasFound: 9,
++        hasMore: false,
++        lastScanReviewed: 4,
++        lastScanIdeas: 1,
++        lastScanAt: new Date().toISOString(),
++        admissionGate: 10,
++        oldestCursor: { instanceId: "stale-oldest", updatedAtMs: 1 },
++        newestCursor: { instanceId: "stale-newest", updatedAtMs: 999 },
++      } satisfies StoredSkillHistoryScanState);
++
++      await runSkillHistoryScan({ agentId: "main", config, env, workspaceDir });
++
++      // 旧计数没有沿用（66 归零、游标消失）= 状态被丢弃、按首扫全量重扫；
++      // 新状态带上当前门槛值，之后同门槛的扫描不再重置。
++      const reset = historyScanStore(env).lookup(stateKey) as StoredSkillHistoryScanState;
++      expect(reset.admissionGate).toBe(5);
++      expect(reset.reviewedSessions).toBe(0);
++      expect(reset.oldestCursor).toBeUndefined();
++      expect(reset.newestCursor).toBeUndefined();
++      // 公开状态不泄漏内部字段。
++      expect(getSkillHistoryScanStatus({ agentId: "main", config, env, workspaceDir })).not.toHaveProperty(
++        "admissionGate",
++      );
++
++      await runSkillHistoryScan({ agentId: "main", config, env, workspaceDir });
++      const kept = historyScanStore(env).lookup(stateKey) as StoredSkillHistoryScanState;
++      expect(kept.admissionGate).toBe(5);
++      expect(kept.hasScanned).toBe(true);
++    } finally {
++      // 同上：先放 sqlite 句柄再删临时目录，Windows 上防 EBUSY。
++      closeOpenClawStateDatabaseForTest();
++      await fs.rm(tempDir, { recursive: true, force: true });
++    }
++  });
++
+   it("keeps scan cursors separate when the transcript store changes", async () => {
+     const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-history-store-scope-"));
+     try {
+@@ -690,25 +753,22 @@ describe("Skill Workshop history scan window", () => {
      expect(startMs).toBe(Date.parse(lastScanAt) - 60 * 60_000);
    });
  
@@ -568,3 +647,157 @@ index 09d98ed0a4..9aac7b6e43 100644
          insertProposal(db, {
            record: params.record,
            ownerAgentId: params.ownerAgentId ?? params.record.origin?.agentId ?? null,
+diff --git a/src/skills/workshop/history-scan.ts b/src/skills/workshop/history-scan.ts
+index f4f3f5b654..b93a7290e6 100644
+--- a/src/skills/workshop/history-scan.ts
++++ b/src/skills/workshop/history-scan.ts
+@@ -6,6 +6,7 @@ import { resolveDefaultModelForAgent } from "../../agents/model-selection-config
+ import { resolveHeartbeatPromptCore } from "../../auto-reply/heartbeat.js";
+ import { resolveSessionStorePathCore } from "../../config/sessions/paths.js";
+ import { toErrorObject } from "../../infra/errors.js";
++import { createSubsystemLogger } from "../../logging/subsystem.js";
+ import {
+   listHistoryScanCandidates,
+   resolveHistoryScanStickyWindowStartAt,
+@@ -36,6 +37,7 @@ import {
+ import {
+   collectSkillHistoryScanBatch,
+   HISTORY_SCAN_MAX_SESSION_CHARS,
++  HISTORY_SCAN_MIN_MODEL_ITERATIONS,
+   HISTORY_SCAN_SESSION_OVERHEAD_CHARS,
+   readHistoryScanSession,
+   type SkillHistoryScanBatchSession,
+@@ -54,6 +56,8 @@ type ActiveSkillHistoryScan = {
+ 
+ const historyScansInFlight = new Map<string, ActiveSkillHistoryScan>();
+ 
++const log = createSubsystemLogger("skills/workshop");
++
+ function finalizeUnreplayableSkillHistoryScan(
+   previous: StoredSkillHistoryScanSnapshot,
+   pending: NonNullable<StoredSkillHistoryScanState["pending"]>,
+@@ -122,6 +126,9 @@ function toStoredState(params: {
+   return {
+     schema: "openclaw.skill-workshop.history-scan.v1",
+     hasScanned: true,
++    // 写状态时生效的准入门槛值：启动时对不上（门槛改过 / 老状态没有）⇒ 丢游标
++    // 全量重扫一次。见 runSkillHistoryScanCore 头部与 history-scan-state.ts 注释。
++    admissionGate: HISTORY_SCAN_MIN_MODEL_ITERATIONS,
+     reviewedSessions: (previous?.reviewedSessions ?? 0) + params.sessions.length,
+     ideasFound: (previous?.ideasFound ?? 0) + params.ideasFound,
+     hasMore,
+@@ -156,6 +163,30 @@ async function runSkillHistoryScanCore(
+   });
+   const stateKey = historyScanStateKey(params.agentId, params.workspaceDir, storePath);
+   let stored = store.lookup(stateKey);
++  // 2026-11-02（游标越过缺陷 B 的补偿面）：准入门槛变更后，被旧门槛刷掉的历史
++  // 会话已经死区化（`collectSkillHistoryScanBatch` 里被刷掉的候选照样推进游标、
++  // 永不回看），唯一安全的捞回方式是丢游标全量重扫。状态里的 `admissionGate`
++  // 与当前代码不一致 ⇒ 丢弃旧状态按首扫处理。老状态没有该字段（undefined）同样
++  // 触发——存量安装升级后自动补一次全量重扫。不改 `collectSkillHistoryScanBatch`
++  // 本体（挪 `considered.push` 会在「整批零过关」时游标永不推进，换一种死循环）。
++  // `hasScanned` 守卫：还没完成过任何扫描的空状态本来就无游标可丢，别误报。
++  // 用 register 强制覆写：registerIfAbsent 对已存在的旧状态是 no-op，重置不落盘。
++  if (
++    isStoredHistoryScanState(stored) &&
++    stored.hasScanned &&
++    stored.admissionGate !== HISTORY_SCAN_MIN_MODEL_ITERATIONS
++  ) {
++    log.info(
++      "skill history scan admission gate changed "
++        + `(${stored.admissionGate ?? "unset"} -> ${HISTORY_SCAN_MIN_MODEL_ITERATIONS}); `
++        + "resetting scan state for a full rescan",
++    );
++    stored = {
++      ...emptyHistoryScanResult(),
++      admissionGate: HISTORY_SCAN_MIN_MODEL_ITERATIONS,
++    };
++    store.register(stateKey, stored);
++  }
+   if (stored === undefined) {
+     store.registerIfAbsent(stateKey, emptyHistoryScanResult());
+     stored = store.lookup(stateKey);
+diff --git a/src/skills/workshop/history-scan-state.ts b/src/skills/workshop/history-scan-state.ts
+index f12b140c5a..954ba7e474 100644
+--- a/src/skills/workshop/history-scan-state.ts
++++ b/src/skills/workshop/history-scan-state.ts
+@@ -34,6 +34,31 @@ export type SkillHistoryScanCursor = {
+ export type StoredSkillHistoryScanSnapshot = SkillHistoryScanResult & {
+   oldestCursor?: SkillHistoryScanCursor;
+   newestCursor?: SkillHistoryScanCursor;
++  /**
++   * 写这份状态时生效的**准入门槛值**（`HISTORY_SCAN_MIN_MODEL_ITERATIONS`）。
++   *
++   * 2026-11-02 修复（游标越过缺陷 B 的补偿面）：门槛刷掉的会话照样推进游标、
++   * 永不再回看。2026-10-31 门槛 10→5 时，被旧门槛刷掉的历史就全部死区化——
++   * 扫描视野被锁死在「上次扫描前 1 小时」的贫矿里，永远 NOTHING_TO_LEARN
++   * （denglingfeng 1102 现场：清游标手动重扫后才从 66 个会话里学出 9 条）。
++   * 修法：状态记下门槛值，启动时对不上就丢弃游标按首扫全量重扫一次——
++   * 门槛变更对老用户自动补偿。老状态没有这个字段 ⇒ undefined ≠ 当前值 ⇒
++   * 同样触发一次补偿重扫，正好覆盖存量安装。
++   */
++  admissionGate?: number;
++  /**
++   * 本窗口的起点，且**窗口内候选还没扫完**。
++   *
++   * 2026-10-30 口径②：扫描范围是「上次扫描 → 本次扫描」，但单批最多 20 个会话。
++   * 窗口起点若每批都前进，上一批没扫完的候选会掉到区间外，永久漏扫。所以窗口起点
++   * 记在这里、扫完才清空（见 `history-scan.ts` 的 `toStoredState` 里的 `windowExhausted`）。
++   * 清空后下次取 `lastScanAt` 作新起点。
++   *
++   * 因此「有值」本身就等于「本窗口没扫完」，不需要额外的布尔字段：
++   * 扫完的批次根本不会写出这个字段。中断重放时同样要读
++   * `pending.next.windowStartAt`（而不是顶层），见 `history-scan.ts` 的 `windowSource`。
++   */
++  windowStartAt?: string;
+ };
+ 
+ export type StoredSkillHistoryScanState = StoredSkillHistoryScanSnapshot & {
+@@ -116,6 +141,8 @@ export function toPublicHistoryScanResult(
+     oldestCursor: _oldestCursor,
+     newestCursor: _newestCursor,
+     pending: _pending,
++    windowStartAt: _windowStartAt,
++    admissionGate: _admissionGate,
+     ...result
+   } = state;
+   return result;
+diff --git a/src/skills/workshop/history-scan-transcript.ts b/src/skills/workshop/history-scan-transcript.ts
+index e07d5a7b88..fa6efd1d08 100644
+--- a/src/skills/workshop/history-scan-transcript.ts
++++ b/src/skills/workshop/history-scan-transcript.ts
+@@ -16,7 +16,19 @@ const HISTORY_SCAN_MAX_CANDIDATES = 60;
+ const HISTORY_SCAN_MAX_SESSIONS = 20;
+ export const HISTORY_SCAN_MAX_SESSION_CHARS = 16_000;
+ export const HISTORY_SCAN_SESSION_OVERHEAD_CHARS = 256;
+-const HISTORY_SCAN_MIN_MODEL_ITERATIONS = 6;
++/**
++ * 一个会话至少要有这么多轮模型迭代，才值得进历史扫描。
++ *
++ * 2026-10-31 调整：从 10 降到 5（同一对话满 5 轮即入扫描）。此前 2026-10-30 曾
++ * 从 6 提到 10 并撤掉「用过技能就无条件放宽」的豁免（上游 v2026.8.1 就是纯阈值、
++ * 无豁免）；纯阈值保留，数字放宽。
++ *
++ * ⚠️ 这是「准入门槛」的权威值：`history-scan.ts` 会把它写进扫描状态
++ * （`admissionGate`），启动时发现状态里的值与当前代码不一致就丢游标全量重扫
++ * （见 runSkillHistoryScanCore 头部注释）——所以**每次改这个数字，老用户会被
++ * 自动补偿一次全量重扫**。改它之前想清楚这个代价。
++ */
++export const HISTORY_SCAN_MIN_MODEL_ITERATIONS = 5;
+ 
+ export async function readHistoryScanSession(params: {
+   agentId: string;
+@@ -47,7 +59,12 @@ export async function readHistoryScanSession(params: {
+     reason: "Skill Workshop legacy hook provenance check",
+   });
+   const review = prepareSkillHistoryScanReviewMessages(allMessages, params.heartbeatPrompt);
+-  if (!review || review.modelIterations < HISTORY_SCAN_MIN_MODEL_ITERATIONS) {
++  if (!review) {
++    return undefined;
++  }
++  // 纯阈值判定。此前还有一条「只要会话里读过 SKILL.md 就无条件放行」的豁免，
++  // 2026-10-30 撤掉：短会话进审阅拿不到有效证据，反而挤占每轮 20 个会话的预算。
++  if (review.modelIterations < HISTORY_SCAN_MIN_MODEL_ITERATIONS) {
+     return undefined;
+   }
+   const transcript = formatSkillHistoryScanTranscript(review.messages, params.maxTranscriptChars);

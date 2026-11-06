@@ -8,6 +8,7 @@ import {
 import { i18nService } from '../../services/i18n';
 import type { RootState } from '../../store';
 import type { CoworkMessage, CoworkMessageMetadata } from '../../types/cowork';
+import { stripTrailingDecorativeRules } from '../../utils/decorativeDivider';
 import { resolveOpenClawModelRef } from '../../utils/openclawModelRef';
 import { formatMessageDateTime } from '../../utils/tokenFormat';
 import GoalIcon from '../icons/GoalIcon';
@@ -31,7 +32,10 @@ export const getAssistantMessageCopyContent = (
   const rawContent = displayOverride
     ?? (mapDisplayText ? mapDisplayText(message.content) : message.content);
   const proposedPlan = parseProposedPlanBlock(rawContent);
-  const displayContent = proposedPlan.visibleText.replace(MEDIA_TOKEN_DISPLAY_RE, '').trimEnd();
+  // 与 AssistantMessageItem 同一条剥离:界面上没那条装饰横线,复制出来也不该有。
+  const displayContent = stripTrailingDecorativeRules(
+    proposedPlan.visibleText.replace(MEDIA_TOKEN_DISPLAY_RE, ''),
+  ).trimEnd();
   return [
     displayContent,
     proposedPlan.planText,

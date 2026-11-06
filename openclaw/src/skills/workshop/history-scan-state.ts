@@ -35,6 +35,18 @@ export type StoredSkillHistoryScanSnapshot = SkillHistoryScanResult & {
   oldestCursor?: SkillHistoryScanCursor;
   newestCursor?: SkillHistoryScanCursor;
   /**
+   * 写这份状态时生效的**准入门槛值**（`HISTORY_SCAN_MIN_MODEL_ITERATIONS`）。
+   *
+   * 2026-11-02 修复（游标越过缺陷 B 的补偿面）：门槛刷掉的会话照样推进游标、
+   * 永不再回看。2026-10-31 门槛 10→5 时，被旧门槛刷掉的历史就全部死区化——
+   * 扫描视野被锁死在「上次扫描前 1 小时」的贫矿里，永远 NOTHING_TO_LEARN
+   * （denglingfeng 1102 现场：清游标手动重扫后才从 66 个会话里学出 9 条）。
+   * 修法：状态记下门槛值，启动时对不上就丢弃游标按首扫全量重扫一次——
+   * 门槛变更对老用户自动补偿。老状态没有这个字段 ⇒ undefined ≠ 当前值 ⇒
+   * 同样触发一次补偿重扫，正好覆盖存量安装。
+   */
+  admissionGate?: number;
+  /**
    * 本窗口的起点，且**窗口内候选还没扫完**。
    *
    * 2026-10-30 口径②：扫描范围是「上次扫描 → 本次扫描」，但单批最多 20 个会话。
@@ -130,6 +142,7 @@ export function toPublicHistoryScanResult(
     newestCursor: _newestCursor,
     pending: _pending,
     windowStartAt: _windowStartAt,
+    admissionGate: _admissionGate,
     ...result
   } = state;
   return result;

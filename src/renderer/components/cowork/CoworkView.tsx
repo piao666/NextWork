@@ -13,7 +13,6 @@ import {
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
 import type { CoworkSkillPlacement } from '../../../shared/cowork/skillPlacement';
 import { SkinAssetSlot } from '../../../shared/skin/constants';
-import startupCreditEntryGiftUrl from '../../assets/startup-credit-entry-gift.svg';
 import { useSkinAsset } from '../../providers/SkinProvider';
 import { agentService } from '../../services/agent';
 import { coworkService } from '../../services/cowork';
@@ -69,10 +68,8 @@ import { PromptPanel, QuickActionBar } from '../quick-actions';
 import type { SettingsOpenOptions } from '../Settings';
 import SkinAmbientEffects from '../skin/SkinAmbientEffects';
 import SkinBackdrop, { SkinBackdropVariant } from '../skin/SkinBackdrop';
-import {
-  openStartupCreditCampaign,
-  useStartupCreditCampaignEntry,
-} from '../startupCreditCampaignBridge';
+// 2026-11-04：StartupCredit 活动入口（startupCreditCampaignBridge）已随活动体系
+// 整体删除，顶栏「用户回馈活动」按钮不再渲染。
 import {
   buildHomeModelContext,
   isModelRefResolvable,
@@ -245,7 +242,6 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     // 不会把上一个 agent 的临时选择带过来。
     setHomePickedFolder(null);
   }, [currentAgentId]);
-  const startupCreditEntry = useStartupCreditCampaignEntry();
   const agents = useSelector((state: RootState) => state.agent.agents);
   const availableModels = useSelector((state: RootState) => state.model.availableModels);
   // 交给 getSessionAgentId 做归属校验：列表里的 agent 才算存在。
@@ -1773,25 +1769,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
           </div>
         )}
       </div>
-      <div className="non-draggable flex items-center">
-        {startupCreditEntry.available && (
-          <button
-            type="button"
-            onClick={() => openStartupCreditCampaign()}
-            className="mr-2 inline-flex h-8 max-w-[240px] items-center gap-2 rounded-full border border-[#F0B58E] bg-[#FFF7F0] px-3 text-xs font-medium text-[#7C351C] shadow-[0_3px_12px_rgba(235,94,40,0.16)] transition-colors hover:border-[#E89C6C] hover:bg-[#FFEBDD] dark:border-[#704530] dark:bg-[#352A25] dark:text-[#F5C4A5] dark:shadow-[0_3px_14px_rgba(0,0,0,0.32)] dark:hover:bg-[#403029]"
-          >
-            <img
-              src={startupCreditEntryGiftUrl}
-              alt=""
-              aria-hidden="true"
-              className="startup-credit-entry-gift h-5 w-5 shrink-0"
-            />
-            <span className="truncate">
-              {startupCreditEntry.label || i18nService.t('startupCreditMenuEntry')}
-            </span>
-          </button>
-        )}
-      </div>
+      <div className="non-draggable flex items-center" />
     </div>
   );
 

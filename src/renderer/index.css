@@ -117,11 +117,20 @@ blockquote {
   color: var(--lobster-text-secondary);
 }
 
-/* 任务列表项（checkbox 由原始 HTML 带进来）：复选框与文字垂直居中，行高按设计稿 32px */
+/* 任务列表项（checkbox 由原始 HTML 带进来）：复选框与文字垂直居中，行高按设计稿 32px。
+   display 必须是 block，不要改回 flex：flex 容器会把 li 的每个行内子元素拆成独立 flex
+   item —— 中文被逐字断成竖列、每个 <code> 脱离文字流单独成块压在正文上（`- [ ]` 项里带
+   inline code 时必现，见 2026-11-04 的 4fee85de 诊断包）。块级流由文本自然折行，
+   checkbox 用 vertical-align 跟首行对齐即可；li 的 display 不是 list-item 时 marker
+   本就不生成，所以文字起点与 flex 时代一致。 */
 .markdown-content li:has(> input[type='checkbox']) {
-  display: flex;
-  align-items: center;
+  display: block;
   line-height: 32px;
+}
+
+.markdown-content li:has(> input[type='checkbox']) > input[type='checkbox'] {
+  vertical-align: middle;
+  margin: 0 6px 2px 0;
 }
 
 .chat-message {
@@ -1684,6 +1693,15 @@ body.employee-search-expanded .draggable {
   app-region: no-drag;
 }
 
+/* 全屏浮层（图片预览等）打开期间同样禁掉底层拖拽带：浮层右上角的关闭按钮
+   落在标题栏 drag 带（h-12）内，Electron 的 app-region 会把它吞成拖窗口。
+   浮层自己是 fixed inset-0，但只靠它的 no-drag 在部分 Electron/macOS 组合下
+   扣不干净底层 header，所以把底层 .draggable 一并置为 no-drag。 */
+body:has(.image-preview-backdrop) .draggable {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+
 body:has(.employee-create-backdrop, .employee-distill-backdrop) .draggable,
 .employee-create-backdrop,
 .employee-create-backdrop *,
@@ -1895,11 +1913,6 @@ body:has(.employee-create-backdrop, .employee-distill-backdrop) .draggable,
   background: var(--lobster-primary-muted);
 }
 
-.startup-credit-entry-gift {
-  animation: startup-credit-entry-gift-wiggle 1.42s cubic-bezier(0.22, 0.9, 0.3, 1) 0.28s 2 both;
-  transform-origin: 50% 70%;
-}
-
 .sidebar-login-rainbow {
   position: relative;
   isolation: isolate;
@@ -2047,27 +2060,6 @@ body:has(.employee-create-backdrop, .employee-distill-backdrop) .draggable,
   100% { background-position: -75% 0; }
 }
 
-@keyframes startup-credit-entry-gift-wiggle {
-  0%, 100% {
-    transform: translateY(0) rotate(0deg) scale(1);
-  }
-  16% {
-    transform: translateY(-1px) rotate(-4deg) scale(1.045);
-  }
-  30% {
-    transform: translateY(-1px) rotate(3.5deg) scale(1.055);
-  }
-  44% {
-    transform: translateY(0) rotate(-2deg) scale(1.025);
-  }
-  58% {
-    transform: translateY(0) rotate(1deg) scale(1.01);
-  }
-  72% {
-    transform: translateY(0) rotate(0deg) scale(1);
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
   .shimmer-text {
     animation: none;
@@ -2079,9 +2071,6 @@ body:has(.employee-create-backdrop, .employee-distill-backdrop) .draggable,
   .activity-indicator-dot {
     animation: none;
     opacity: 0.7;
-  }
-  .startup-credit-entry-gift {
-    animation: none;
   }
   .sidebar-login-rainbow,
   .sidebar-login-rainbow::before {

@@ -1,5 +1,6 @@
 import { app } from 'electron';
 
+import { EnterpriseAuthEndpoint } from '../../shared/auth/enterpriseAuth';
 import { HtmlSharePublicRoute } from '../../shared/htmlShare/constants';
 import { normalizeNextworkApiEnv } from '../../shared/runtimeEnvironment';
 import { APP_PROFILE } from '../appConstants';
@@ -135,6 +136,12 @@ export const getNextclawAdminBaseUrl = (): string => (
     : 'https://zs-admin.maas.com.cn'
 );
 
+export const getEnterpriseRefreshTokenUrl = (refreshToken: string): string => {
+  const url = new URL(EnterpriseAuthEndpoint.RefreshToken, getNextclawAdminBaseUrl());
+  url.searchParams.set('refreshToken', refreshToken);
+  return url.toString();
+};
+
 /**
  * 分享服务(自研 nextclaw-server)——必须独立函数,禁止复用 getServerApiBaseUrl()
  * (那个会被 newapi_config.apiUrl 覆盖,指向错误的域名),也不受 LLM 代理配置影响。
@@ -146,7 +153,11 @@ export const getShareApiBaseUrl = (): string => (
 );
 
 export const getHtmlSharePublicBaseUrl = (): string => {
-  return `${getServerApiBaseUrl()}${HtmlSharePublicRoute.Root}`;
+  // 2026-11-04 修正：这里拼的是用户浏览器打开的分享公开链接（/s/{shareId}），
+  // 必须用分享服务自己的域名（getShareApiBaseUrl，见上方注释）。旧实现误用
+  // getServerApiBaseUrl() —— 登录后 baseUrl 被 newapi_config.apiUrl 覆盖成
+  // model-api-test.maas.com.cn，分享链接会指到 New-API 域名，点开 404。
+  return `${getShareApiBaseUrl()}${HtmlSharePublicRoute.Root}`;
 };
 
 /**

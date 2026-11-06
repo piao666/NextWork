@@ -1,7 +1,12 @@
 import { net } from 'electron';
 import http from 'http';
 
-import { isLobsterAIQuotaExhaustedError, isPreDeductionShortOfBalanceError, isUpstreamContentInspectionError } from '../../common/coworkErrorClassify';
+import {
+  isLobsterAIQuotaExhaustedError,
+  isPreDeductionShortOfBalanceError,
+  isUpstreamContentInspectionError,
+  isUpstreamEndpointClosedError,
+} from '../../common/coworkErrorClassify';
 import {
   AuthRefreshOutcome,
   AuthRefreshReason,
@@ -42,6 +47,17 @@ const RECENT_QUOTA_ERROR_TTL_MS = 300_000;
  * 误报成审核拒绝。60s 的依据是自愈链的重试间隔（1s/2s/4s）加单次请求耗时。
  */
 export const CONTENT_INSPECTION_FRESHNESS_MS = 60_000;
+
+/**
+ * 「上游 endpoint 已关闭」证据的保鲜窗口。
+ *
+ * 与审核证据取同一个宽窗口（5 分钟）的理由也一样：这条证据只配 `RequestParameterInvalid`
+ * 那条**窄判据** —— 引擎只在 400/schema 类失败上给这个 key，误命中的机会本来就低。
+ *
+ * 不取更长的窗口（比如「一直到下次成功」）：端点重新开放后，用户紧接着撞上的一次真
+ * 400（请求体确实有问题）会被旧证据翻案成「模型不可用」，把用户支去换模型。
+ */
+export const ENDPOINT_CLOSED_FRESHNESS_MS = RECENT_QUOTA_ERROR_TTL_MS;
 const GEMINI_FALLBACK_THOUGHT_SIGNATURE = 'skip_thought_signature_validator';
 /**
  * 「本机侧」的传输失败 —— 重试一次有意义，也据此给下游 `retryable` 与 503。
@@ -77,6 +93,7 @@ let proxyServer: http.Server | null = null;
 let proxyPort: number | null = null;
 let recentQuotaError: OpenClawTokenProxyQuotaError | null = null;
 let recentContentInspectionError: OpenClawTokenProxyContentInspectionError | null = null;
+let recentEndpointClosedError: OpenClawTokenProxyEndpointClosedError | null = null;
 let proxyConfig: OpenClawTokenProxyConfig | null = null;
 let proxyStopping = false;
 
@@ -230,6 +247,28 @@ type OpenClawTokenProxyContentInspectionError = {
   capturedAt: number;
 };
 
+/**
+ * 上游把这个模型的 endpoint 关掉的现场证据（2026-11-05）。
+ *
+ * 与上面两条同一个套路、同一个理由：上游原文只在 proxy 这里完整出现过一次，
+ * 引擎的 failover 层把 400 洗成 `provider rejected the request schema or tool payload`，
+ * 下游连「是端点关了」这个事实都拿不到。判据的完整推导见 coworkErrorClassify 的
+ * isUpstreamEndpointClosedError 注释。
+ *
+ * 读取方只读不消费（peek）：同一份失败会被好几个出口各归类一次（会话错误条 /
+ * 定时任务终态 / 运行历史追加判词），谁先跑到谁清就会让其余出口说成别的判词。
+ * 过期交给 TTL。
+ *
+ * 与内容审核证据的区别：这条证据要翻的是一片**常见形态**（400），所以它只在
+ * RequestParameterInvalid 那条窄判据上翻案，且窗口不能太长 —— 见
+ * ENDPOINT_CLOSED_FRESHNESS_MS。
+ */
+type OpenClawTokenProxyEndpointClosedError = {
+  /** 上游给的判词原文（含 ClosedEndpoint），仅用于日志与判据。 */
+  message: string;
+  capturedAt: number;
+};
+
 export function startOpenClawTokenProxy(config: OpenClawTokenProxyConfig): Promise<{ port: number }> {
   proxyStopping = false;
   proxyConfig = config;
@@ -299,6 +338,7 @@ export function stopOpenClawTokenProxy(): void {
     proxyServer.close();
     recentQuotaError = null;
     recentContentInspectionError = null;
+    recentEndpointClosedError = null;
     newapiConfigGetter = null;
     clientVersionGetter = null;
     serverModelsGetter = null;
@@ -395,6 +435,29 @@ export function peekFreshOpenClawTokenProxyContentInspectionError(
   now = Date.now(),
 ): OpenClawTokenProxyContentInspectionError | null {
   return peekRecentOpenClawTokenProxyContentInspectionError(now, CONTENT_INSPECTION_FRESHNESS_MS);
+}
+
+/**
+ * 读最近一次「上游把模型 endpoint 关了」的证据 —— **只读不消费**（理由见
+ * OpenClawTokenProxyEndpointClosedError 的注释）。窗口用 ENDPOINT_CLOSED_FRESHNESS_MS。
+ *
+ * 消费方有两处，都必须读同一条证据，否则会出现「会话说模型不可用、定时任务说
+ * 请求内容异常」的两句话（这正是 quota 证据 2026-09-28 栽过的坑）：
+ *   - openclawRuntimeAdapter 的 resolveOpenClawRuntimeError：把 RequestParameterInvalid
+ *     翻案成 ModelUnavailable
+ *   - scheduledTask/modelUnavailable：让定时任务的换模型闸认领这次失败
+ */
+export function peekFreshOpenClawTokenProxyEndpointClosedError(
+  now = Date.now(),
+): OpenClawTokenProxyEndpointClosedError | null {
+  const error = recentEndpointClosedError;
+  if (!error) {
+    return null;
+  }
+  if (now - error.capturedAt > ENDPOINT_CLOSED_FRESHNESS_MS) {
+    return null;
+  }
+  return error;
 }
 
 function collectRequestBody(req: http.IncomingMessage): Promise<Buffer> {
@@ -1288,6 +1351,30 @@ function scanProxyBodyForContentInspection(body: Buffer, now = Date.now()): void
   );
 }
 
+/**
+ * 上游错误 body 里的「模型 endpoint 已关闭」判词 —— 与上面两条并列，同一个 body
+ * 上扫三件事，互不影响。
+ *
+ * ⚠️ 与内容审核同理，只在**非 2xx 透传**那条路上调用。这里多一层理由：200 的
+ * 正常响应体里可能就有用户自己贴的报错原文（「帮我看看这个 ClosedEndpoint 是什么
+ * 意思」这种），扫成功响应会把用户的提问当成上游判词。
+ */
+function scanProxyBodyForEndpointClosed(body: Buffer, now = Date.now()): void {
+  const text = body.toString('utf8');
+  if (!isUpstreamEndpointClosedError(text)) {
+    return;
+  }
+  const normalized = text.replace(/\s+/g, ' ').trim().slice(0, UPSTREAM_ERROR_BODY_LOG_LIMIT);
+  recentEndpointClosedError = {
+    message: normalized,
+    capturedAt: now,
+  };
+  console.error(
+    '[OpenClawTokenProxy] upstream closed the model endpoint; '
+    + `recording the evidence for error classification. body=${normalized}`,
+  );
+}
+
 async function forwardRequest(
   url: string,
   method: string,
@@ -1422,6 +1509,7 @@ function pipeUpstreamErrorResponse(result: UpstreamResult, res: http.ServerRespo
   if (Buffer.isBuffer(result.body)) {
     scanProxyBodyForQuotaError(result.body);
     scanProxyBodyForContentInspection(result.body);
+    scanProxyBodyForEndpointClosed(result.body);
     logUpstreamErrorBody(result.status, result.body);
     res.end(result.body);
     return;
@@ -1435,6 +1523,7 @@ function pipeUpstreamErrorResponse(result: UpstreamResult, res: http.ServerRespo
     const body = Buffer.concat(chunks);
     scanProxyBodyForQuotaError(body);
     scanProxyBodyForContentInspection(body);
+    scanProxyBodyForEndpointClosed(body);
     logUpstreamErrorBody(result.status, body);
     if (!res.destroyed && !res.writableEnded) {
       res.end();
@@ -1698,8 +1787,19 @@ export const __openClawTokenProxyTestUtils = {
   scanProxySSEBufferForQuotaError,
   flushProxySSEBufferForQuotaError,
   rememberQuotaError,
+  // 「endpoint 已被上游关闭」的取证入口 —— 生产调用点只有 pipeUpstreamErrorResponse
+  // 的两个分支（非 2xx 才扫）。导出来是为了单测能直接喂 body、直接看槽位，
+  // 不必搭一个真的 http.ServerResponse。
+  scanProxyBodyForEndpointClosed,
+  peekFreshOpenClawTokenProxyEndpointClosedError,
+  // 同上，纯测试用的清场出口：这个槽位只读不消费，没有别的办法在两个用例之间
+  // 把上一条证据抹掉（stopOpenClawTokenProxy 要先把 proxy 起起来才有意义）。
+  clearRecentEndpointClosedErrorForTest: () => {
+    recentEndpointClosedError = null;
+  },
   // 过期窗口导出给测试对齐，免得断言里写死一个跟着常量漂移的数字。
   RECENT_QUOTA_ERROR_TTL_MS,
+  ENDPOINT_CLOSED_FRESHNESS_MS,
   ProxySSETerminalKind,
   classifyTerminalProxySSEPacket,
   createProxySSEStreamScanState,

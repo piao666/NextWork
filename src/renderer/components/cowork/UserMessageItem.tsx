@@ -407,7 +407,13 @@ const UserMessageItem: React.FC<{
                     />
                   )}
                   <CopyButton
-                    content={message.content}
+                    // 2026-11-04 用户报:对话里复制定时任务题目,剪贴板里带出
+                    // `[cron:<id> <name>]` 编号、时间块、近史注入块和历轮回复全文
+                    // —— 复制走了原始 content,而气泡显示的是清洗后的
+                    // displayContent(引擎回灌的合成 prompt 不是用户打的字)。
+                    // 复制跟界面所见一致,与 AssistantMessageMeta 的复制同一条
+                    // 原则。普通消息两值相同,不受影响。
+                    content={displayContent}
                   />
                 </div>
                 {isGoalSettingMessage && (

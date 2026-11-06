@@ -69,7 +69,7 @@ function ensureBundleSupportFiles() {
 }
 
 // Skip if bundle is already up-to-date (newer than the entry point).
-if (fs.existsSync(bundleOutPath)) {
+if (process.env.OPENCLAW_FORCE_BUILD !== '1' && fs.existsSync(bundleOutPath)) {
   const bundleStat = fs.statSync(bundleOutPath);
   const entryStat = fs.statSync(entryPath);
   if (bundleStat.mtimeMs > entryStat.mtimeMs) {

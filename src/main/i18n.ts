@@ -163,7 +163,11 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // 本条更冤：它是 isSelfHealingCronRunError 收的「自愈型」失败，平时被挂起不落库，
     // 所以一直没暴露出缺词条 —— 可 5 分钟持有窗口走完仍无补跑时，flush 会走
     // surfaceCronRunFailureMessage 落库，那一刻就暴露了。
-    coworkErrorAuthMissing: '模型凭证未同步成功，请重启应用或重新登录后再试。',
+    // 2026-10-13 现场（钉钉 171434c3）用户看不懂旧文案：catchup 轮跑在凭证同步前，
+    // 报「模型凭证未同步成功，请重启应用或重新登录」把纯时序问题说成凭证坏了，
+    // 支去干没必要的事。改口说清因果：任务触发时应用没开、补跑时还没就绪，
+    // 现在就绪了，点重试即可。
+    coworkErrorAuthMissing: '定时任务触发时应用未启动，补跑时未就绪。现在已就绪，点「重试」即可。',
     // 必须与 renderer 侧同 key 条目一字不差。⚠️ 品牌名这里是**故意**写 NextWork 的：
     // 本进程的 t() 不做品牌替换，而 renderer 的 t() 会把 `LobsterAI` 换掉
     // （shared/branding/openClawBrandText 的 replaceUserVisibleEngineBrandText）——
@@ -380,7 +384,35 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // ⚠️ 与 renderer 侧一字不差：渲染侧判「这条错误说没说清原因」是整句比对，分叉就
     // 永远比不中（2026-10-12 踩过）。也**刻意不带任何插值** —— 主进程的 t() 支持
     // 参数、渲染侧的 t(key) 不支持，带参数会在渲染侧露出占位符。
+    // ── 定时任务专属报错表（scheduledTasks*）2026-11-04 新增进 main 表 ──
+    // 背景与判据见 src/scheduledTask/scheduledTaskOnlyErrorKeys.ts：同一句引擎
+    // 原文此前在对话流错误卡（main 落库走通用表）与错误条/详情页/运行历史
+    // （渲染侧走任务专属表）落成两句话（2026-10-15 现场实证：限流原文一处说
+    // 「访问流量太密集啦」、另一处说「当前任务模型暂不可用」）。统一方向沿用
+    // 2026-10-10 用户拍板的「以详情页为准」：main 落库链
+    // （openclawRuntimeAdapter.surfaceCronRunFailureMessage）先过任务表。
+    // ⚠️ 中文文案与 renderer/i18n 一字不差：渲染侧判「这条错误说没说清原因」
+    // （isNamedCauseCopy）是整句前缀比对，两侧漂移错误条会静默失弹。
+    // ⚠️ 刻意不带插值 —— 渲染侧 t(key) 不支持参数。
+    scheduledTasksLocalProviderRetrying: '本地服务暂未就绪，本次任务已跳过，将在下次计划时间自动重试。',
+    scheduledTasksDeliveryChannelRequired: '任务结果无法投递：未检测到可用的消息渠道，任务的投递平台（如钉钉、企业微信）可能已断开连接，请重新连接后再试。',
+    scheduledTasksDeliveryChannelUnavailable: '任务结果无法投递：任务指定的投递平台当前不可用，请到 IM 设置里确认该平台已打开并完成连接，或修改任务的投递设置后重试。',
+    scheduledTasksLegacyWorkspaceData: '任务未执行：检测到旧版本遗留的工作区数据，请重启应用完成更新后重试。',
+    // 2026-11-05：Cron 时区名非法（现场填了 `bejing`）。引擎原文是 croner 层层
+    // 包装的英文（`invalid cron.add params: CronDate: Failed to convert date to
+    // timezone ...`），一句可行动的中文收口。表单侧已先拦（isValidCronTimeZone），
+    // 这条兜住改前存下的任务与历史记录。
+    // ⚠️ 与 renderer/i18n 一字不差（isNamedCauseCopy 整句比对），不带插值。
+    scheduledTasksInvalidCronTimezone: 'Cron 时区名无效。请填写标准 IANA 时区名；中国时区请填 Asia/Shanghai（beijing、shanghai 这类城市名引擎不认）。',
+    scheduledTasksRunCancelledJobPaused: '任务已暂停，正在执行的本次运行已取消。',
+    scheduledTasksRunCancelled: '本次运行已取消。',
+    scheduledTasksModelTemporarilyUnavailable: '当前任务模型暂不可用，请稍后重试或更换模型。',
+    scheduledTasksFormValidationModelUnavailable: '当前任务模型已不可用，请重新选择',
     coworkErrorCronRateLimitExhausted: '访问流量太密集啦，这个任务自动重试 3 次也没成功。可以给这个任务换个模型，或者晚点再跑一次。',
+    // BUG-004（2026-11-03）：超时重试用尽。与上面限流那条同构（说清状况 + 给出路），
+    // ⚠️ 与 renderer 侧一字不差，也刻意不带插值（同上）。开头先说「这次运行超时」：
+    // 超时被引擎洗成「没有生成回复」的误导（见 timeoutFailure.ts）正靠这条纠正。
+    coworkErrorCronTimeoutRetriesExhausted: '这次运行超时了，自动重试 3 次也没成功，本轮已停止。可以稍后手动重跑，或给这个任务换个模型。',
     // cron 无人值守 run 正常静默（模型回 NO_REPLY），会话里补一句说明。**不是错误**：
     // 这一轮本来就没有要交付的东西，所以文案**刻意不提「重新运行」**（那是 CronRunNoOutput
     // 那条的落点 —— 那条是「该有产出却没有」，重跑有意义；这条重跑还是同一个结果）。
@@ -857,7 +889,7 @@ browserCredentialApprovalHeader: 'Saved login',
     // the literal key name, and the renderer's isNamedCauseCopy can't match it, so
     // the error banner never appears).
     coworkErrorAuthMissing:
-      'Model credentials did not sync. Restart the app or sign in again, then retry.',
+      'The app was not running when this scheduled task fired, and things were not ready yet when it caught up. They are ready now — just hit "Retry".',
     // Keep the brand as NextWork — see the note on the Chinese entry above.
     coworkErrorLobsterAILoginExpired:
       'Your login session has expired. Sign in again to continue using NextWork platform models.',
@@ -1003,7 +1035,25 @@ browserCredentialApprovalHeader: 'Saved login',
     // switching", "run it manually"). Plain-language pass: opens with the same phrase as the
     // existing coworkErrorRateLimit (the ordinary in-conversation rate-limit notice) so the
     // user recognises it as the same problem, not a new one.
+    scheduledTasksLocalProviderRetrying:
+      'Local service is not ready. This task was skipped and will retry automatically at the next scheduled time.',
+    scheduledTasksDeliveryChannelRequired:
+      'The task result could not be delivered: no message channels are configured. The delivery platform (e.g. DingTalk, WeCom) may be disconnected. Reconnect it and retry.',
+    scheduledTasksDeliveryChannelUnavailable:
+      'The task result could not be delivered: the delivery platform this task targets is not available right now. Make sure it is turned on and connected in IM settings, or change the task delivery setting and retry.',
+    scheduledTasksLegacyWorkspaceData:
+      'The task did not run: workspace data left over from an older version was detected. Restart the app to finish updating, then try again.',
+    scheduledTasksInvalidCronTimezone:
+      'That cron timezone name is not valid. Use a standard IANA timezone name; for China use Asia/Shanghai (the engine does not accept bare city names like beijing or shanghai).',
+    scheduledTasksRunCancelledJobPaused:
+      'The task was paused, so this run was cancelled.',
+    scheduledTasksRunCancelled: 'This run was cancelled.',
+    scheduledTasksModelTemporarilyUnavailable:
+      'The task model is temporarily unavailable. Please try again later or select another model.',
+    scheduledTasksFormValidationModelUnavailable:
+      'The task model is unavailable. Please select another',
     coworkErrorCronRateLimitExhausted: 'Too many requests — this task retried 3 times on its own and still did not get through. Try giving this task a different model, or run it again later.',
+    coworkErrorCronTimeoutRetriesExhausted: 'This run timed out, and 3 automatic retries did not get through either, so this run was stopped. Run the task again later, or give it a different model.',
     // An unattended cron run ended silently on purpose (the model replied NO_REPLY), so the
     // conversation gets one line explaining the blank. Deliberately does NOT suggest running
     // the task again — there was nothing to deliver, so a rerun lands in the same place. See

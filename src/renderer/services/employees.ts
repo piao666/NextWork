@@ -49,6 +49,8 @@ export interface Employee {
   status: number; // 1=启用, 0=停用
   systemPrompt: string;
   employeeIdentity: string;
+  employeeRole?: string | null;
+  employeeUserInfo?: string | null;
   avatar: string;
   dialogMainTitle: string;
   dialogSubTitle: string;

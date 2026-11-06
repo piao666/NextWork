@@ -37,11 +37,30 @@ export interface CronJobServiceDeps {
     jobId: string;
     attempts: number;
   }) => void;
+  /** BUG-004（2026-11-03）：超时失败 → 同模型自动重跑钩子（最多 3 次）。与
+   *  CronJobServiceDeps 同名字段同语义；本层是纯透传，新钩子必须两边接口都加
+   *  并在下面的构造里穿过去（见 onRateLimitRetriesExhausted 的注释）。 */
+  onRunTimeoutFailure?: (info: {
+    jobId: string;
+    attempt: number;
+  }) => Promise<boolean>;
+  /** BUG-004：超时重试额度用尽 → 往该任务会话里补一条结论（同上纯透传）。 */
+  onTimeoutRetriesExhausted?: (info: {
+    jobId: string;
+    attempts: number;
+  }) => void;
   /**
    * 列表的本地快照。引擎没就绪时 list 先把上一份显示出来，避免每次冷启动都退成
    * 「定时任务服务正在启动...」。见 ScheduledTaskSnapshotStore。
    */
   taskSnapshot?: ScheduledTaskSnapshotStore;
+  /** BUG-007：run entry 缺 model 时按窗口查本地会话消息的回填 probe（纯显示层）。
+   *  实现在 OpenClawRuntimeAdapter.getCronRunModelFromSessionWindow；缺省 = 不回填。 */
+  getSessionModelForRun?: (info: {
+    sessionId: string;
+    startedAtMs: number;
+    finishedAtMs: number;
+  }) => string | null;
 }
 
 let cronJobService: CronJobService | null = null;
@@ -67,7 +86,10 @@ export function getCronJobService(): CronJobService {
       onModelUnavailableFailure: deps.onModelUnavailableFailure,
       onRunPreflightModelCheck: deps.onRunPreflightModelCheck,
       onRateLimitRetriesExhausted: deps.onRateLimitRetriesExhausted,
+      onRunTimeoutFailure: deps.onRunTimeoutFailure,
+      onTimeoutRetriesExhausted: deps.onTimeoutRetriesExhausted,
       taskSnapshot: deps.taskSnapshot,
+      getSessionModelForRun: deps.getSessionModelForRun,
     });
   }
   return cronJobService;

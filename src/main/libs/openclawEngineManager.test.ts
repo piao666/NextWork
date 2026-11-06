@@ -18,6 +18,7 @@ import {
   isOpenClawConfigStartupFailure,
   isOpenClawGatewayHeapOutOfMemory,
   isOpenClawGatewayNonRetryableStartupFailure,
+  isOpenClawGatewayStateMigrationStartupFailure,
   isStrippedProviderEnvKey,
   probeOpenClawGatewayStartup,
 } from './openclawEngineManager';
@@ -193,6 +194,55 @@ describe('isOpenClawGatewayNonRetryableStartupFailure', () => {
   test('does not classify ordinary gateway disconnects as non-retryable', () => {
     expect(isOpenClawGatewayNonRetryableStartupFailure(
       '[stderr] gateway websocket closed with code=1006'
+    )).toBe(false);
+  });
+
+  // 2026-11-03 线上事故回归（TWT 机，双代运行时共写一库）：迁移失败文案同样含
+  // "refusing to report the gateway ready"，但它不是插件问题——被插件判死吞掉后
+  // 文案指「重装运行时」，用户照做无效。它由独立的 state-migration 判定接管。
+  test('does not claim state-database migration refusals as plugin failures', () => {
+    expect(isOpenClawGatewayNonRetryableStartupFailure(
+      '[stderr] OpenClaw startup migrations did not complete cleanly; refusing to report the gateway ready.'
+    )).toBe(false);
+  });
+});
+
+describe('isOpenClawGatewayStateMigrationStartupFailure', () => {
+  test('matches the startup-migrations refusal from the 1103 incident log', () => {
+    expect(isOpenClawGatewayStateMigrationStartupFailure(
+      '[stderr] OpenClaw startup migrations did not complete cleanly; refusing to report the gateway ready.'
+    )).toBe(true);
+  });
+
+  test('matches the doctor warning about shared state schema migration', () => {
+    expect(isOpenClawGatewayStateMigrationStartupFailure(
+      'Doctor warnings - Failed migrating shared state database schema at '
+      + 'C:\\openclaw-8.1\\state\\state\\openclaw.sqlite: Error: SQLite schema is '
+      + 'incomplete or noncanonical'
+    )).toBe(true);
+  });
+
+  // 边界：竞态豁免（引擎明示「Restart OpenClaw」，重启即好）与「migrations were
+  // skipped … Retry startup」（同样引擎明示可重试）都不得进此判死分支。
+  test('does not match the startup-convergence race that restart heals', () => {
+    expect(isOpenClawGatewayStateMigrationStartupFailure(
+      '[stderr] OpenClaw plugin migration inputs changed during startup convergence; '
+      + 'refusing to report the gateway ready. Restart OpenClaw so state migrations run '
+      + 'against the final config and plugin inventory.'
+    )).toBe(false);
+  });
+
+  test('does not match the retryable skipped-migrations guard', () => {
+    expect(isOpenClawGatewayStateMigrationStartupFailure(
+      'OpenClaw startup migrations were skipped because the selected config changed '
+      + 'during startup; refusing to report the gateway ready. Retry startup so the new '
+      + 'config can be validated.'
+    )).toBe(false);
+  });
+
+  test('does not match plugin verification refusals', () => {
+    expect(isOpenClawGatewayStateMigrationStartupFailure(
+      '[gateway] plugin verification failed, refusing to report the gateway ready'
     )).toBe(false);
   });
 });

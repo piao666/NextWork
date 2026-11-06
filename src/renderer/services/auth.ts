@@ -26,7 +26,6 @@ import {
   setAuthTemporarilyUnavailable,
   setLoggedIn,
   setLoggedOut,
-  setProfileSummary,
   updateQuota,
   type UserProfile,
   type UserQuota,
@@ -418,6 +417,8 @@ class AuthService {
   private unsubWindowState: (() => void) | null = null;
   private handleModelListUpdateBound: (() => void) | null = null;
   private lastRefreshTime = 0;
+  /** ensureServerModelsLoaded 的在途任务，合并并发补火（见该方法注释）。 */
+  private ensureServerModelsTask: Promise<boolean> | null = null;
   private loginAttemptSequence = 0;
   private forceLogoutTask: Promise<void> | null = null;
   private readonly handleAccountDisabled = () => {
@@ -465,19 +466,18 @@ class AuthService {
     });
     this.unsubQuotaChanged = window.electron.auth.onQuotaChanged(() => {
       this.refreshQuota();
-      void this.fetchProfileSummary();
       // 不 force：配额变化只说明「额度变了」，不是「模型列表变了」的信号。
       // 给它 force 会每次真打平台接口 + 可能触发一次引擎 reload，重载直接作废正在
       // 跑的定时任务（2026-09-28 踩过）。判据与代价见 refreshServerModels 的注释。
       this.loadServerModels();
     });
     this.unsubWindowState = window.electron.window.onStateChanged((state: any) => {
-      if (state.isFocused && store.getState().auth.isLoggedIn) {
+      const authState = store.getState();
+      if (state.isFocused && (authState.auth.isLoggedIn || authState.login.isLoggedIn)) {
         const now = Date.now();
         if (now - this.lastRefreshTime > 30_000) {
           this.lastRefreshTime = now;
           this.refreshQuota();
-          void this.fetchProfileSummary();
           // 不 force：用户来回切窗口就真打一次平台接口 + 可能触发一次引擎 reload，
       // 代价远大于收益（30s 节流也挡不住切得勤的时候）。同上，见 refreshServerModels。
       this.loadServerModels();
@@ -596,7 +596,6 @@ class AuthService {
         }
         store.dispatch(loginSuccess(userConfig.userInfo));
         store.dispatch(setAuthLoading(false));
-        void this.fetchProfileSummary();
         this.refreshQuota();
         // 旧版企业账号登录只写 user_config，portal auth slice 从未初始化，
         // 导致文件云端/站点把这些已登录账号当未登录。这里预热一次 portal auth，
@@ -697,7 +696,6 @@ class AuthService {
         }
         store.dispatch(setLoggedIn({ user: result.user, quota: result.quota }));
         store.dispatch(setLogoutNotice(null));
-        void this.fetchProfileSummary();
         this.refreshQuota();
         // 登录是账号切换的入口：把 Redux 里可能残留的上一个账号的会话清掉再重拉。
         // （门户通道的登录态由主进程落 auth_user，这里只需要重拉，不需要再写 user_config）
@@ -729,7 +727,6 @@ class AuthService {
       if (result.success && result.user) {
         store.dispatch(setLoggedIn({ user: result.user, quota: result.quota }));
         await this.loadServerModels();
-        void this.fetchProfileSummary();
         return { isLoggedIn: true, user: result.user, quota: result.quota ?? null };
       }
 
@@ -1100,7 +1097,6 @@ class AuthService {
     try {
       await this.refreshQuota();
       void this.loadServerModels();
-      await this.fetchProfileSummary();
       const enterpriseContext = store.getState().enterpriseAccount?.context;
       const enterpriseQuotaAvailable = (
         !enterpriseContext
@@ -1112,30 +1108,11 @@ class AuthService {
     }
   }
 
-  /**
-   * Fetch profile summary (credits breakdown).
-   */
-  async fetchProfileSummary() {
-    const sequence = this.enterpriseLoginSequence;
-    try {
-      const result = await window.electron.auth.getProfileSummary();
-      if (sequence !== this.enterpriseLoginSequence) return;
-      if (result.success && result.data) {
-        store.dispatch(setProfileSummary(result.data));
-      }
-    } catch {
-      // ignore
-    }
-  }
+  // fetchProfileSummary 已于 2026-11-04 删除：GetProfileSummary 后端不存在（我们没这
+  // 功能，无积分明细数据源），authSlice.profileSummary / setProfileSummary 一并摘除。
 
-  async claimCreditsFinalReward(campaignCode: string) {
-    const result = await window.electron.auth.claimCreditsFinalReward(campaignCode);
-    if (!result.success || !result.data) {
-      throw new Error(result.error || 'Claim failed');
-    }
-    await Promise.all([this.refreshQuota(), this.fetchProfileSummary()]);
-    return result.data;
-  }
+  // claimCreditsFinalReward 已于 2026-11-04 删除：后端无 credits-reset-campaign
+  // 路由（见 main.ts AuthIpcChannel.ClaimCreditsFinalReward 删除注释）。
 
   /**
    * Get current access token (for proxy API calls).
@@ -1283,42 +1260,101 @@ class AuthService {
     const sequence = this.enterpriseLoginSequence;
     try {
       const modelsResult = await window.electron.auth.getModels({ force: options.force === true });
-      if (sequence !== this.enterpriseLoginSequence) return false;
+      if (sequence !== this.enterpriseLoginSequence) {
+        // 这里是真的丢数据：主进程那份 getModels 已经 200 返回了非空清单，只因为
+        // await 期间有人 bump 了登录序号（并发登录/登出/refreshAuthState），结果被
+        // 静默丢弃 → store 里模型列表永久为空 → 选择器停在「请先在设置中配置模型」。
+        // 2026-11-02 用户报障就是这个：主进程日志七次 200、零失败，界面上却空着。
+        // 原来这里直接 return false，一个字都不留，现场完全没法归因。
+        writeAuthRendererLog(
+          'warn',
+          `discarding model list response: login sequence changed ${sequence} → ${this.enterpriseLoginSequence}`
+          + ` (success=${modelsResult.success}, models=${Array.isArray(modelsResult.models) ? modelsResult.models.length : 'n/a'})`,
+        );
+        return false;
+      }
       if (!modelsResult.success) {
         if (modelsResult.error === 'MISSING_DEPT_ID') {
           await this.forceLogout('登录信息不完整，请重新登录');
           return false;
         } else if (modelsResult.error === 'OPENCLAW_CONFIG_SYNC_FAILED') {
-          console.warn('[AuthService] NextWork 模型配置同步失败，暂不进入主界面');
+          writeAuthRendererLog('warn', 'NextWork 模型配置同步失败，暂不进入主界面');
           return false;
         }
         // 服务端模型列表接口偶发超时/失败（如 test 环境 modellist 15s 无响应）。
         // 会话本身已通过 WebSocket/登录态校验，模型列表属于非关键元数据，失败时
         // 不应把已恢复的登录态打回登录页：降级保留本地已有模型继续登录。
-        console.warn('[AuthService] 服务端模型列表加载失败，降级使用已有模型继续登录', modelsResult.error ?? 'unknown');
+        writeAuthRendererLog(
+          'warn',
+          `服务端模型列表加载失败，降级使用已有模型继续登录 (reason=${modelsResult.error ?? 'unknown'})`,
+        );
         void this.loadPublicPricingCatalogModels();
         return true;
       }
 
       const models = mapAvailableServerModelsToModels(modelsResult.models ?? []);
-      
+
       if (canEnterAppAfterModelSync(modelsResult)) {
         store.dispatch(setServerModels(models));
-        console.log('[AuthService] Loaded', models.length, 'models from auth:getModels');
+        writeAuthRendererLog('info', `Loaded ${models.length} models from auth:getModels`);
       } else {
-        console.warn('[AuthService] Model loading returned no usable models; login cannot continue');
+        writeAuthRendererLog('warn', 'Model loading returned no usable models; login cannot continue');
         return false;
       }
       return true;
     } catch (error) {
-      console.error('[AuthService] Failed to load server models:', error);
+      writeAuthRendererLog(
+        'warn',
+        `Failed to load server models: ${error instanceof Error ? error.message : String(error)}`,
+      );
       // 如果是 UNAUTHORIZED 错误，说明已经触发了强制登出，不需要额外处理
       if (error instanceof Error && error.message === 'UNAUTHORIZED') {
-        console.log('[AuthService] 401 错误已由 apiClient 处理，用户将被重定向到登录页');
+        writeAuthRendererLog('info', '401 错误已由 apiClient 处理，用户将被重定向到登录页');
         return false;
       }
       return false;
     }
+  }
+
+  /**
+   * 服务端模型清单自愈：已登录、但 store 里一个服务端模型都没有时补一次加载。
+   *
+   * 背景（2026-11-02 用户报障）：模型选择器停在「请先在设置中配置模型」，**退出
+   * 重开就好**，点窗口聚焦、进设置页都不管用。根因是 loadServerModels 只在登录/
+   * 恢复那一趟跑一次，失败、或成功但被登录序号竞态丢弃之后，再没有任何人回头
+   * 重试 —— 列表就永久停在空，直到下一次冷启动重新走一遍。
+   *
+   * 判据只看 store，不看调用方意图：该不该加载由「现在有没有服务端模型」决定，
+   * 而不是由「谁在什么时候发起的」决定。
+   *
+   * 返回值同样是 store 判据（现在有没有服务端模型），**不是** loadServerModels 的
+   * 返回值：那条路在普通失败时会「降级成功」（返回 true 但列表仍可能为空），拿去
+   * 判断要不要继续重试会直接哑火。
+   *
+   * 不带 force：这不是「模型变了」的信号，吃主进程那份 60s TTL 缓存即可。force
+   * 的代价是可能触发配置同步与引擎 reload、打断正在跑的那一轮，见 refreshServerModels。
+   *
+   * 调用方可能不止一个（界面上同时挂多个 ModelSelector）：并发合并成一个任务，
+   * 免得几处同时补火。
+   */
+  async ensureServerModelsLoaded(): Promise<boolean> {
+    const state = store.getState();
+    // 2026-11-04：这里必须和 ModelSelector / App 的登录判据一致（state.auth ||
+    // state.login）。免登录恢复路径 loginSuccess 只写 state.login，state.auth 要等
+    // refreshAuthState() 预热才亮 —— 只看 state.auth 会让自动重试在这段窗口里
+    // 「已登录但不敢确认」，直接 return false 不补火。
+    if (!state.auth.isLoggedIn && !state.login.isLoggedIn) return false;
+    if (state.model.availableModels.some(model => model.isServerModel)) return true;
+    writeAuthRendererLog('info', 'server model list is empty while logged in; retrying load');
+    if (!this.ensureServerModelsTask) {
+      this.ensureServerModelsTask = this.loadServerModels()
+        .catch(() => false)
+        .finally(() => {
+          this.ensureServerModelsTask = null;
+        });
+    }
+    await this.ensureServerModelsTask;
+    return store.getState().model.availableModels.some(model => model.isServerModel);
   }
 
   /**

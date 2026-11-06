@@ -5,7 +5,6 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
-import { createCanvas } from '@napi-rs/canvas';
 import * as cheerio from 'cheerio';
 import JSZip from 'jszip';
 import * as XLSX from 'xlsx';
@@ -26,6 +25,7 @@ const LEGACY_OFFICE_EXTENSIONS = new Set(['.doc', '.ppt']);
 const PDF_IMAGE_MAX_EDGE = 2048;
 
 async function renderPdfPage(page: { getViewport: (options: { scale: number }) => { width: number; height: number }; render: (options: never) => { promise: Promise<void> } }): Promise<Uint8Array> {
+  const { createCanvas } = await import('@napi-rs/canvas');
   const initial = page.getViewport({ scale: 1 });
   const scale = Math.min(2, PDF_IMAGE_MAX_EDGE / Math.max(initial.width, initial.height));
   const viewport = page.getViewport({ scale });
