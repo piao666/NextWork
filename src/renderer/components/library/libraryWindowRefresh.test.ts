@@ -112,6 +112,24 @@ describe('local library page contracts', () => {
     }
   });
 
+  // 1106 远程定案：手动/磁盘导入产物 relatedSessionCount 恒为 0，可见性由哨兵会话
+  // （library-local-files）保证。网格校验器 729445efb 已对 manual 豁免；列表校验器
+  // 漏了同判据，导致首页含哨兵产物时整页误报 InvalidLocalData。
+  test('accepts manual artifacts with zero relations, but still rejects conversation ones', () => {
+    const sentinel: LocalArtifactItem['latestSession'] = {
+      sessionId: 'library-local-files', title: '', agentId: 'main',
+      createdAt: 0, updatedAt: 0, lastRelatedAt: 0,
+    };
+    const owned = makeItem(0);
+    const manual = makeItem(1, {
+      origin: LibraryOrigin.Manual, relatedSessionCount: 0, latestSession: sentinel,
+    });
+    const page = makePage([owned, manual], 0, 24);
+    expect(validateLibraryLocalPage(page).status).toBe(LibraryWindowRefreshStatus.Success);
+    expect(validateLibraryLocalPage({ ...page, list: [makeItem(0, { relatedSessionCount: 0 }), manual] }))
+      .toMatchObject({ status: LibraryWindowRefreshStatus.Failure, code: LibraryErrorCode.InvalidLocalData });
+  });
+
   test('rejects page duplicates and descending-key violations', () => {
     const all = [makeItem(0), makeItem(1)];
     for (const list of [[all[0], all[0]], [...all].reverse()]) {
