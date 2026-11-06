@@ -254,3 +254,92 @@ test.each(['最终答案。', '- 第一条结果\n- 最后一条结果。'])(
     expect(metaClasses[0]).not.toContain('mt-4');
   },
 );
+
+// 2026-11-06：定时任务「静默完成」（模型回 NO_REPLY，run 正常结束）是一条**成功**告知，
+// 用户报障它顶着警示形状的提示图标（icon-NC_icon_tishiL）「执行正常为啥展示 warning 的
+// 状态」。这条只带 errorKey 的 system 消息必须落绿勾（icon-NC_icon_tianjiawancheng +
+// #06BC64，同 Toast 那颗用户钦定绿）；其余非错误 system 消息保持提示图标不动。
+test('silent cron completion renders as a success notice instead of a warning-shaped hint', () => {
+  const silentMessage: CoworkMessage = {
+    id: 'silent-completion',
+    type: 'system',
+    content: i18nService.t('coworkErrorCronSilentCompletion'),
+    timestamp: 1,
+    metadata: { errorKey: CoworkErrorI18nKey.CronSilentCompletion },
+  };
+  const turn: ConversationTurn = {
+    id: 'turn-silent-completion',
+    userMessage: null,
+    assistantItems: [{ type: 'system', message: silentMessage }],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
+
+  expect(html).toContain('icon-NC_icon_tianjiawancheng');
+  expect(html).toContain('text-[#06BC64]');
+  expect(html).not.toContain('icon-NC_icon_tishiL');
+  expect(html).toContain(i18nService.t('coworkErrorCronSilentCompletion'));
+});
+
+test('ordinary non-error system notices keep the hint icon', () => {
+  const turn: ConversationTurn = {
+    id: 'turn-plain-notice',
+    userMessage: null,
+    assistantItems: [{
+      type: 'system',
+      message: { id: 'plain-notice', type: 'system', content: '会话已重命名。', timestamp: 1 },
+    }],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
+
+  expect(html).toContain('icon-NC_icon_tishiL');
+  expect(html).not.toContain('icon-NC_icon_tianjiawancheng');
+});
+
+// 2026-11-06（状态样式审计）：错误卡的红图标/红字此前跟着 isError（=「content 碰巧
+// 为空」）走，而主进程多数错误出口（cron 失败、限流/超时预算用尽、投递未送达、丢终态）
+// 落库带友好文案 → 真实失败渲染成灰提示卡，与中性通知无差别。判据改与错误条同源：
+// isCoworkErrorBearingMessage（metadata.isError 或 metadata.error）。
+test('error-bearing system messages render the error style even when they carry content', () => {
+  const copy = i18nService.t('coworkErrorModelRequestFailed');
+  const mk = (id: string, content: string): CoworkMessage => ({
+    id,
+    type: 'system',
+    content,
+    timestamp: 1,
+    metadata: { error: copy, errorKey: 'coworkErrorModelRequestFailed', cronJobId: 'job-1' },
+  });
+  const render = (msg: CoworkMessage) => renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+    turn: { id: `turn-${msg.id}`, userMessage: null, assistantItems: [{ type: 'system', message: msg }] },
+  }));
+
+  for (const msg of [mk('err-with-copy', copy), mk('err-empty', '')]) {
+    const html = render(msg);
+    expect(html).toContain('icon-ico_error');
+    expect(html).toContain('text-red-500');
+    expect(html).not.toContain('icon-NC_icon_tishiL');
+    expect(html).not.toContain('icon-NC_icon_tianjiawancheng');
+  }
+});
+
+// 限流重试预算用尽那条（CONVERSATION_ONLY_ERROR_KEYS）：被挡在错误条之外，但在
+// 对话流里照错误样式渲染 —— 留在对话流≠不是失败。
+test('rate-limit exhausted notice renders the error style in the conversation flow', () => {
+  const copy = i18nService.t('coworkErrorCronRateLimitExhausted');
+  const notice: CoworkMessage = {
+    id: 'rate-limit-notice',
+    type: 'system',
+    content: copy,
+    timestamp: 1,
+    metadata: { error: copy, errorKey: 'coworkErrorCronRateLimitExhausted', cronJobId: 'job-1' },
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+    turn: { id: 'turn-rate-limit', userMessage: null, assistantItems: [{ type: 'system', message: notice }] },
+  }));
+
+  expect(html).toContain('icon-ico_error');
+  expect(html).toContain('text-red-500');
+  expect(html).not.toContain('icon-NC_icon_tishiL');
+});

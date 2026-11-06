@@ -963,6 +963,14 @@ const AssistantTurnBlock: React.FC<{
     // 非错误 system 消息保持提示图标不动。
     const isSilentCompletionNotice = !isError
       && errorKey === CoworkErrorI18nKey.CronSilentCompletion;
+    // 错误卡的红图标/红字不再跟着 isError（=「content 碰巧为空」）走：主进程多数错误
+    // 出口落库时带友好文案（content 与 metadata.error 同句），isError 判成 false，真实
+    // 失败（cron 失败、限流/超时预算用尽、投递未送达、丢终态——后四条被
+    // CONVERSATION_ONLY_ERROR_KEYS 挡在错误条之外，但仍是失败判词）全部渲染成灰色
+    // 提示卡，与中性通知无差别；2026-11-06 静默完成换绿勾后更是「失败比成功还不显眼」。
+    // 判据改与错误条/错误组同源：isCoworkErrorBearingMessage（metadata.isError 或
+    // metadata.error），只认「这条消息承载错误」，不认落库时 content 填没填。
+    const styledAsError = isCoworkErrorBearingMessage(message);
     // 429/限流是 errorDetail 里的硬证据：文案或 key 说是余额不足也不认，
     // 交给下面的系统消息渲染走限流那条路（2026-08-10 起由测试钉住）。
     if (isCreditQuotaExhaustedKey(errorKey) && !classifyRateLimitDetail(message.metadata?.errorDetail)) {
@@ -992,7 +1000,7 @@ const AssistantTurnBlock: React.FC<{
     return (
       <div className="rounded-lg border border-border bg-background px-3 py-2">
         <div className="flex items-center gap-2">
-          {isError
+          {styledAsError
             ? <i
               className="iconfont icon-ico_error flex-shrink-0 text-[16px] text-red-500"
               style={{ lineHeight: 1 }}
@@ -1012,12 +1020,13 @@ const AssistantTurnBlock: React.FC<{
           }
           {/* 报错文案走红字，与模型选择器下面的 agentModelInvalidHint 一致
               （2026-09-22 用户要求两处错误提示表现统一）。非错误的 system 消息
-              保持原来的次要文字色。 */}
-          <div className={`min-w-0 text-xs ${isError ? 'text-red-500' : 'text-secondary'}`}>
+              保持原来的次要文字色；CONVERSATION_ONLY 那几条失败判词照错误样式
+              （见上方 styledAsError 的注释）。 */}
+          <div className={`min-w-0 text-xs ${styledAsError ? 'text-red-500' : 'text-secondary'}`}>
             <MarkdownContent
               content={content}
               className={`!text-xs !leading-5 [&_a]:!text-primary [&_p]:!my-0 [&_p]:!leading-5 ${
-                isError ? '[&_p]:!text-red-500' : '[&_p]:!text-secondary'
+                styledAsError ? '[&_p]:!text-red-500' : '[&_p]:!text-secondary'
               }`}
               resolveLocalFilePath={resolveLocalFilePath}
               showRevealInFolderAction
