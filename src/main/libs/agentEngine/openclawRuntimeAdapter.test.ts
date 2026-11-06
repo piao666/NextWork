@@ -13945,3 +13945,136 @@ test('取不到那条 assistant 消息时不判为「几乎没有可见输出」
   // 消息在、正文是空串：这才是真的「一个字都没吐」。
   expect(isOutputLimitNoSpaceTurn({ content: '' })).toBe(true);
 });
+
+// ---------------------------------------------------------------------------
+// fetchSessionByKey 的定时任务分支（2026-11-06 客户实机：列表「余额不足」、详情
+// 「模型这一轮没有生成回复」）
+//
+// 弹窗手里只有引擎给的 run sessionKey（`agent:<agent>:cron:<job>:run:<runId>`），
+// 而 channelSessionSync.resolveSession 对 run-scoped 的 cron key 是刻意返回 null 的
+// （见 openclawChannelSessionSync.resolveSession 的注释），于是整条链会掉到
+// chat.history，造出一份只有 user/assistant 的 transient 会话 —— 客户端落库的那条
+// system 报错不在里面，弹窗只剩引擎兜底英文模板，和列表行读的 run.error 对不上。
+// ---------------------------------------------------------------------------
+
+function createCronFetchStore(options: {
+  byScheduledTaskId?: string | null;
+  byAttributedTaskId?: string | null;
+  messages?: Array<Record<string, unknown>>;
+}) {
+  const persisted = {
+    id: 'im-session-1',
+    title: '[钉钉] 私聊',
+    claudeSessionId: null,
+    status: 'completed',
+    pinned: false,
+    cwd: '',
+    systemPrompt: '',
+    modelOverride: '',
+    executionMode: 'local',
+    activeSkillIds: [],
+    messages: options.messages ?? [
+      {
+        id: 'msg-system',
+        type: 'system',
+        content: '当前余额不足，请企业管理员充值后继续使用',
+        timestamp: 1,
+        metadata: { errorKey: 'coworkErrorInsufficientBalance' },
+      },
+      {
+        id: 'msg-assistant',
+        type: 'assistant',
+        content: 'The agent run failed before producing a reply.',
+        timestamp: 2,
+        metadata: {},
+      },
+    ],
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  const getSession = vi.fn((sessionId: string) => (sessionId === persisted.id ? persisted : null));
+  return {
+    persisted,
+    getSession,
+    store: {
+      getSession,
+      getSessionIdByScheduledTaskId: vi.fn(() => options.byScheduledTaskId ?? null),
+      getSessionIdByAttributedTaskId: vi.fn(() => options.byAttributedTaskId ?? null),
+    },
+  };
+}
+
+test('fetchSessionByKey 对定时任务 run key 回到落库会话，不造 transient', async () => {
+  const { persisted, store, getSession } = createCronFetchStore({
+    byAttributedTaskId: 'im-session-1',
+  });
+  const adapter = new OpenClawRuntimeAdapter(store as never, {});
+  const request = vi.fn(async () => ({ messages: [{ role: 'user', content: 'hi' }] }));
+  adapter.gatewayClient = { start: () => {}, stop: () => {}, request };
+
+  const session = await adapter.fetchSessionByKey(
+    'agent:main:cron:job-english:run:run-1600',
+  );
+
+  // 拿到的必须是落库那一条：里面才有 system 报错，弹窗据此才能和列表行写成同一句话。
+  expect(session?.id).toBe(persisted.id);
+  expect(session?.messages.some((message) => message.type === 'system')).toBe(true);
+  // 归属反查按 job 走的是 attributed 那条（IM 播报型任务不写 scheduled_task_id）。
+  expect(store.getSessionIdByAttributedTaskId).toHaveBeenCalledWith('job-english');
+  // 窗口取 50：弹窗要按 runId 切出本轮，锚点得在窗口里。
+  expect(getSession).toHaveBeenCalledWith('im-session-1', 50);
+  // 命中本地会话就不该再去问引擎 —— 一旦问了，chat.history 那份会盖掉真会话。
+  expect(request).not.toHaveBeenCalled();
+});
+
+test('fetchSessionByKey 优先按 scheduled_task_id 归属，落空才用 attributed', async () => {
+  const { store } = createCronFetchStore({
+    byScheduledTaskId: 'cron-session-9',
+    byAttributedTaskId: 'im-session-1',
+  });
+  // 本地那条 [定时] 会话有消息时直接返回它。
+  const cronSession = { id: 'cron-session-9', messages: [{ id: 'm1', type: 'user', content: 'x' }] };
+  store.getSession = vi.fn(((sessionId: string) =>
+    sessionId === cronSession.id ? cronSession : null) as never);
+  const adapter = new OpenClawRuntimeAdapter(store as never, {});
+
+  const session = await adapter.fetchSessionByKey('agent:main:cron:job-a:run:run-1');
+
+  expect(session?.id).toBe('cron-session-9');
+  expect(store.getSessionIdByScheduledTaskId).toHaveBeenCalledWith('job-a', 'main');
+  expect(store.getSessionIdByAttributedTaskId).not.toHaveBeenCalled();
+});
+
+test('fetchSessionByKey 本地查不到归属时仍回落引擎历史', async () => {
+  const { store } = createCronFetchStore({});
+  const adapter = new OpenClawRuntimeAdapter(store as never, {});
+  const request = vi.fn(async () => ({
+    messages: [{ role: 'assistant', content: 'engine history' }],
+  }));
+  adapter.gatewayClient = { start: () => {}, stop: () => {}, request };
+
+  const session = await adapter.fetchSessionByKey('agent:main:cron:job-a:run:run-1');
+
+  expect(request).toHaveBeenCalledWith(
+    'chat.history',
+    expect.objectContaining({ sessionKey: 'agent:main:cron:job-a:run:run-1', limit: 50 }),
+    expect.anything(),
+  );
+  expect(session?.id).toBe('transient-agent:main:cron:job-a:run:run-1');
+});
+
+test('fetchSessionByKey 命中的本地会话没有消息时继续回落引擎历史', async () => {
+  const { store } = createCronFetchStore({ byAttributedTaskId: 'im-session-1' });
+  store.getSession = vi.fn(((sessionId: string) =>
+    sessionId === 'im-session-1' ? { id: 'im-session-1', messages: [] } : null) as never);
+  const adapter = new OpenClawRuntimeAdapter(store as never, {});
+  const request = vi.fn(async () => ({
+    messages: [{ role: 'assistant', content: 'engine history' }],
+  }));
+  adapter.gatewayClient = { start: () => {}, stop: () => {}, request };
+
+  const session = await adapter.fetchSessionByKey('agent:main:cron:job-a:run:run-1');
+
+  expect(request).toHaveBeenCalled();
+  expect(session?.id).toContain('transient-');
+});

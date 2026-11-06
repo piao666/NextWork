@@ -1719,3 +1719,35 @@ test('re-attributing the same task does not write the row again', () => {
   expect(afterFirst).toBeGreaterThan(before);
   expect(writeCount()).toBe(afterFirst);
 });
+
+// 2026-11-06 客户实机：定时任务列表行写「当前余额不足」，点进去的运行历史弹窗却写
+// 「模型这一轮没有生成回复」。弹窗手里只有引擎给的 run sessionKey，靠这条反查回到
+// 真正落库的 IM 会话（里面才有客户端写的 system 报错）；查不到就只能让引擎现造一份
+// 只有 user/assistant 的 transient 会话，两句话就对不上了。
+test('attributes are readable back to a session id', () => {
+  const session = store.createSession('[钉钉] 私聊', '/tmp', '', 'local', [], 'main');
+  store.setSessionAttributedTaskId(session.id, 'job-keji');
+
+  expect(store.getSessionIdByAttributedTaskId('job-keji')).toBe(session.id);
+  expect(store.getSessionIdByAttributedTaskId('  job-keji  ')).toBe(session.id);
+  expect(store.getSessionIdByAttributedTaskId('job-never-ran')).toBeNull();
+  expect(store.getSessionIdByAttributedTaskId('   ')).toBeNull();
+});
+
+test('attribution lookup ignores forked sessions and prefers the freshest carrier', () => {
+  const source = store.createSession('[钉钉] 私聊', '/tmp', '', 'local', [], 'main');
+  const other = store.createSession('[钉钉] 另一个私聊', '/tmp', '', 'local', [], 'main');
+  store.setSessionAttributedTaskId(source.id, 'job-keji');
+
+  // fork 出来的会话继承归属列但不该被选中：与 getSessionIdByScheduledTaskId 同口径
+  // （parent_session_id IS NULL），否则弹窗会指到一条用户随手复制出来的分支上。
+  insertSession('forked-carrier', 'main', 'Forked chat', Date.now() + 20_000);
+  db.prepare('UPDATE cowork_sessions SET attributed_task_id = ?, parent_session_id = ? WHERE id = ?')
+    .run('job-keji', source.id, 'forked-carrier');
+  // 一个 IM 会话只记最近一次归属；同一任务被另一条会话接管时，取最近更新的那条。
+  db.prepare('UPDATE cowork_sessions SET updated_at = ? WHERE id = ?')
+    .run(Date.now() + 10_000, other.id);
+  store.setSessionAttributedTaskId(other.id, 'job-keji');
+
+  expect(store.getSessionIdByAttributedTaskId('job-keji')).toBe(other.id);
+});
