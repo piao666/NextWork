@@ -348,6 +348,10 @@ import {
   startAuthLocalCallback,
 } from './libs/authLocalCallbackServer';
 import {
+  AuthSessionLiveness,
+  probeAuthSessionLiveness,
+} from './libs/authSessionLiveness';
+import {
   AuthSessionManager,
   resolveAuthSessionStatusFromError,
 } from './libs/authSessionManager';
@@ -7336,6 +7340,47 @@ if (!gotTheLock) {
     }
   };
 
+  /**
+   * 终态清除前的探活闸（workaround，2026-11-06 排障报告 §6.2-1，服务端 §6.1
+   * 修复后可整体回退）：refresh 被判终态 ≠ 凭证作废。model-api 的 profile-summary
+   * 从未接受过 zs-admin 签发的 token（两环境累计 248 次采样 0 成功），auth/refresh
+   * 又对活会话一律回 code:401「账号未登录」——终态直接清除会把这两个业务接口的
+   * 故障放大成全场登出（每轮聊天弹「登录已过期」+ 知识库绑定失联）。
+   * 清除前先用全天实测可用的 zs-admin enterprise/balance（同 token 42/42 code:0）
+   * 做最后裁决：
+   *   - Alive / Unknown → 保留登录态，只降级 profile/quota 显示（探活失败≠凭证作废）；
+   *   - Dead（zs-admin 明确拒认）→ 才允许清除并通知渲染层。
+   * 缺探活材料（无 accessToken/部门 ID）或探活内部异常 → 保持原行为直接清除，
+   * 不去猜。
+   */
+  const clearAuthSessionIfConfirmedDead = async (source: string): Promise<void> => {
+    try {
+      const accessToken = getAuthTokens()?.accessToken.trim();
+      const departmentId = getAuthUserDepartmentId();
+      if (accessToken && departmentId) {
+        const liveness = await probeAuthSessionLiveness({
+          fetchFn: (url, init) => net.fetch(url, init),
+          baseUrl: getNextclawAdminBaseUrl(),
+          departmentId,
+          accessToken,
+        });
+        if (liveness !== AuthSessionLiveness.Dead) {
+          console.warn(
+            `[Auth] ${source}: balance probe reports session ${liveness === AuthSessionLiveness.Alive ? 'alive' : 'unverifiable'}; keeping local auth session (profile/quota display stays degraded)`,
+          );
+          return;
+        }
+        console.warn(`[Auth] ${source}: balance probe rejected the access token; clearing local auth session`);
+      }
+    } catch (error) {
+      console.warn(`[Auth] ${source}: liveness probe failed unexpectedly; clearing local auth session`, error);
+    }
+    clearLocalAuthSession({
+      reason: AuthSessionChangeReason.RefreshRejected,
+      notifyRenderer: true,
+    });
+  };
+
   const authSessionManager = new AuthSessionManager({
     getTokens: getAuthTokens,
     saveTokens: tokens => saveAuthTokens(tokens.accessToken, tokens.refreshToken),
@@ -7361,18 +7406,20 @@ if (!gotTheLock) {
     // → HTTP 200 信封体，假 token 返回 {"code":401,"msg":"账号未登录"}，路径确认存在。
     getRefreshUrl: () => `${getNextclawAdminBaseUrl()}/admin-api/system/auth/refresh`,
     buildRefreshRequestBody: refreshToken => JSON.stringify(withKeyfromBody({ refreshToken })),
-    // 凭证确认作废时唯一的自救出口：清认证态 + 通知渲染层回登录页（弹
+    // 凭证**确认作废**时唯一的自救出口：清认证态 + 通知渲染层回登录页（弹
     // coworkErrorNextWorkLoginExpired 提示）。只动认证相关的 kv 与模型元数据，
     // 不碰对话数据，所以清完重新登录即可恢复。
     //
     // 坑：这个回调只在刷新被判为 TerminalFailure 时才触发。若把更多状态码留作
     // 「瞬态」，用户就会卡在「提示稍后重试」的死循环里、永远等不到去重新登录——
     // 触发条件见 authSessionManager.ts 的 REFRESH_REJECTION_TERMINAL_THRESHOLD。
-    onTerminalFailure: () => {
-      clearLocalAuthSession({
-        reason: AuthSessionChangeReason.RefreshRejected,
-        notifyRenderer: true,
-      });
+    //
+    // ⚠️ TerminalFailure ≠ 凭证作废：见上方 clearAuthSessionIfConfirmedDead 的
+    // 探活闸说明（2026-11-06 排障报告 §6.2-1）。
+    onTerminalFailure: result => {
+      void clearAuthSessionIfConfirmedDead(
+        `terminal refresh failure (status: ${result.httpStatus ?? 'unknown'}, code: ${result.errorCode ?? 'unknown'})`,
+      );
     },
     onRefreshSuccess: result => {
       syncOpenClawConfig({
@@ -18067,7 +18114,11 @@ if (sessionAgentId !== 'main') {
           getRendererToken: () => getStore().get<{ userInfo?: { token?: string } }>('user_config')?.userInfo?.token,
           trustedOrigins: [getNextclawAdminBaseUrl(), getAppBackendBaseUrl()].map(url => new URL(url).origin),
           refresh: reason => authSessionManager.refresh(reason),
-          expire: () => clearLocalAuthSession({ reason: AuthSessionChangeReason.RefreshRejected, notifyRenderer: true }),
+          // 与 authSessionManager.onTerminalFailure 共用同一探活闸：
+          // api:fetch 恢复链里的终态同样先经 enterprise/balance 确认再清除。
+          expire: () => {
+            void clearAuthSessionIfConfirmedDead('api recovery session expiry');
+          },
         });
         console.log(
           `[api:fetch] ${options.method} ${sanitizedUrl} -> ${result.status} ${result.statusText}`,
