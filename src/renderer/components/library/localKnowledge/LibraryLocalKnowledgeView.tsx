@@ -783,7 +783,7 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
           </button>
         </>
       )}
-      {inUnparsed && (
+      {(inUnparsed || checkedParsable.length > 0) && (
         <button
           type="button"
           onClick={() => {
