@@ -12,6 +12,7 @@ import { type DistillationJob, ProfileFile, type ProfileSnapshot } from '../../.
 import { agentService } from '../../services/agent';
 import { waitForAgentCollaborationSave } from '../../services/agentCollaboration';
 import { unwrapDistillation } from '../../services/agentDistillation';
+import { getProfileValidationError } from '../../services/agentProfileValidation';
 import { coworkService } from '../../services/cowork';
 import { getEmployeeInitialProfile, updateEmployeeProfile } from '../../services/employeeProfile';
 import { findMissingInstalledSkillIds } from '../../services/employeeProtocol';
@@ -26,6 +27,7 @@ import type { Agent } from '../../types/agent';
 import type { IMGatewayConfig } from '../../types/im';
 import { FALLBACK_AGENT_AVATAR_FILENAME, handleAvatarImgError, toWebpPresetAvatar } from '../../utils/agentAvatar';
 import { isDefaultQuickCommand, resolveDefaultQuickCommandPrompt } from '../../utils/agentQuickCommands';
+import { compareAgentUsage } from '../../utils/agentUsageOrder';
 import { resolveOpenClawModelRef, toOpenClawModelRef } from '../../utils/openclawModelRef';
 import { getVisibleIMPlatforms } from '../../utils/regionFilter';
 import Toast from '../common/Toast';
@@ -1521,23 +1523,7 @@ const MyAgentsTab: React.FC<MyAgentsTabProps> = ({
     return toWebpPresetAvatar(`${import.meta.env.BASE_URL}${icon}`);
   };
 
-  // 按最近使用时间排序：新员工（lastUsedAt = null）在最前，然后�?lastUsedAt 倒序
-  const sortedAgents = [...agents].sort((a, b) => {
-    // main agent 始终在最�?
-    if (a.id === 'main') return -1;
-    if (b.id === 'main') return 1;
-
-    // 新员工（lastUsedAt = null）排在前�?
-    if (a.lastUsedAt === null && b.lastUsedAt !== null) return -1;
-    if (a.lastUsedAt !== null && b.lastUsedAt === null) return 1;
-    if (a.lastUsedAt === null && b.lastUsedAt === null) {
-      // 都是新员工，按创建时间倒序
-      return (b.createdAt || 0) - (a.createdAt || 0);
-    }
-
-    // 都使用过，按最近使用时间倒序
-    return (b.lastUsedAt || 0) - (a.lastUsedAt || 0);
-  });
+  const sortedAgents = [...agents].sort(compareAgentUsage);
 
   const selectedAgent = sortedAgents.find(a => a.id === selectedAgentId);
 
@@ -1822,17 +1808,26 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
       return;
     }
 
+    const files = {
+      [ProfileFile.Agents]: editedRole,
+      [ProfileFile.Identity]: editedIdentity,
+      [ProfileFile.Soul]: editedSystemPrompt,
+      [ProfileFile.User]: editedUserInfo,
+    };
+    const validationError = getProfileValidationError(files);
+    if (validationError) {
+      setActiveTab('settings');
+      setSettingsSubTab(validationError.section);
+      setErrorToast(validationError.message);
+      return;
+    }
+
     setSaving(true);
     try {
       const saved = await unwrapDistillation(window.electron.agents.distillation.saveProfile({
         agentId: agent.id,
         revision: profileSnapshot.revision,
-        files: {
-          [ProfileFile.Agents]: editedRole,
-          [ProfileFile.Identity]: editedIdentity,
-          [ProfileFile.Soul]: editedSystemPrompt,
-          [ProfileFile.User]: editedUserInfo,
-        },
+        files,
         updates: {
           name: trimmedName,
           description: trimmedDescription,

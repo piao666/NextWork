@@ -11,6 +11,7 @@ export interface AgentSidebarAgentSummary {
   pinned: boolean;
   pinOrder?: number | null;
   lastUsedAt?: number | null;
+  createdAt?: number;
   sidebarReadAt?: number | null;
   agentsViewReadAt?: number | null;
   sortOrder?: number | null;

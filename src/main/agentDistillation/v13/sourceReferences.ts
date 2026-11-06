@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 
-import { EvidenceConfidence } from '../../../shared/agentDistillation/v13';
+import { EvidenceConfidence, EvidenceSource } from '../../../shared/agentDistillation/v13';
 import { splitDerivation, withDerivation } from '../v133/derivation';
 import type { EvidenceInput } from './evidence';
 
@@ -28,6 +28,10 @@ export function sourceReferences(sources: EvidenceInput[]): SourceReference[] {
 
 export function sourceCatalog(sources: EvidenceInput[]): Array<Pick<SourceReference, 'id' | 'label' | 'src' | 'text'>> {
   return sourceReferences(sources).map(({ id, label, src, text }) => ({ id, label, src, text }));
+}
+
+export function compactSourceCatalog(sources: EvidenceInput[]): ReturnType<typeof sourceCatalog> {
+  return sourceCatalog(sources).map(reference => ({ ...reference, label: reference.src === EvidenceSource.Doc ? reference.id : reference.label }));
 }
 
 export function referenceIds(value: string): string[] | undefined {

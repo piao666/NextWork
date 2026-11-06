@@ -36,7 +36,9 @@ export const DistillationWarning = {
 
 export const DistillationErrorCode = {
   InvalidInput: 'invalid_input', InvalidOutput: 'invalid_output', Unsupported: 'unsupported',
-  TooLarge: 'too_large', Empty: 'empty', ParseFailed: 'parse_failed', OcrRequired: 'ocr_required',
+  ProfileEmpty: 'profile_empty',
+  TooLarge: 'too_large', MaterialTooLarge: 'material_too_large', MaterialTooDense: 'material_too_dense',
+  Empty: 'empty', ParseFailed: 'parse_failed', OcrRequired: 'ocr_required',
   ConversionUnavailable: 'conversion_unavailable', ModelUnavailable: 'model_unavailable',
   ModelFailed: 'model_failed', Timeout: 'timeout', Cancelled: 'cancelled',
   SourceMismatch: 'source_mismatch', Conflict: 'conflict', Security: 'security',
@@ -135,6 +137,8 @@ export interface DistillationFile {
   errorCode?: DistillationErrorCode; blockCount?: number; unitCount?: number; acceptedCount?: number; ocrUsed?: boolean;
 }
 export interface DistillationJob {
+  longMaterial?: { sourceCharacters: number; batches: number; ignored: number; completedBatches?: number; totalBatches?: number };
+  progressPercent?: number;
   phase?: DistillationPhase;
   icon?: string;
   activeModelRequests?: Array<{ id: number; extractionKey?: ExtractionKey; stage?: DistillationStage; startedAt: number; timeoutMs: number }>;
