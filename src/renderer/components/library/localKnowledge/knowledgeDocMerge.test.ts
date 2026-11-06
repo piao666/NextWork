@@ -1,0 +1,247 @@
+import { describe, expect, test } from 'vitest';
+
+import { LocalKbDocStatus, type LocalKbDocument } from '../../../../shared/docClassify/constants';
+import {
+  type KnowledgeAuditJobView,
+  KnowledgeAuditSourceType,
+  KnowledgeAuditStatus,
+} from '../../../../shared/knowledgeAudit/constants';
+import type { TianwenKbDocument } from '../../../../shared/tianwen/constants';
+import {
+  buildCloudRows,
+  buildLocalRows,
+  canDeepProcess,
+  countAuditJobsToHandle,
+  getLatestAuditJobs,
+  getParseState,
+  getRowTime,
+  hasParsingCloudDocs,
+  KnowledgeDocFilter,
+  KnowledgeDocParseState,
+  KnowledgeDocStatus,
+  matchesDocFilter,
+  matchKnowledgeDocs,
+  searchCloudDocs,
+  sortRowsByAddedDesc,
+  TianwenParseStatus,
+} from './knowledgeDocMerge';
+
+const local = (id: string, name: string, sizeBytes = 100): LocalKbDocument => ({
+  id,
+  name,
+  ext: name.split('.').pop() ?? '',
+  filePath: `/kb/${name}`,
+  sourcePath: `/src/${name}`,
+  mtimeMs: 1000,
+  dateMs: 2000,
+  sizeBytes,
+  addedAt: 1,
+  status: LocalKbDocStatus.Placed,
+  eventId: null,
+  type: '',
+  reason: '',
+  suggestion: null,
+});
+
+const cloud = (id: string, fileName: string, patch: Partial<TianwenKbDocument> = {}): TianwenKbDocument => ({
+  id,
+  title: fileName,
+  file_name: fileName,
+  file_size: 100,
+  parse_status: TianwenParseStatus.Completed,
+  ...patch,
+});
+
+const job = (fileName: string, patch: Partial<KnowledgeAuditJobView> = {}): KnowledgeAuditJobView => ({
+  jobId: `job-${fileName}`,
+  batchId: 'batch',
+  fileName,
+  sourceType: KnowledgeAuditSourceType.Manual,
+  status: KnowledgeAuditStatus.Comparing,
+  hasUnresolvedBlocking: false,
+  selected: false,
+  uploaded: false,
+  createdAt: 1,
+  updatedAt: 1,
+  ...patch,
+});
+
+describe('matchKnowledgeDocs', () => {
+  test('pairs by file name and size, leaves the rest cloud-only', () => {
+    const match = matchKnowledgeDocs(
+      [local('a', '报价单.docx'), local('b', '合同.pdf', 300)],
+      [cloud('t1', '报价单.docx'), cloud('t2', '合同.pdf', { file_size: 999 }), cloud('t3', '网页.md')],
+      [],
+    );
+    expect(match.byLocalId.get('a')?.cloud?.id).toBe('t1');
+    expect(match.byLocalId.get('b')?.cloud).toBeNull();
+    expect(match.cloudOnly.map((d) => d.id)).toEqual(['t2', 't3']);
+  });
+
+  test('ignores case and Unicode form, accepts a missing size', () => {
+    const match = matchKnowledgeDocs(
+      [local('a', 'POC测试报告.DOCX')],
+      [cloud('t1', 'poc测试报告.docx', { file_size: undefined })],
+      [],
+    );
+    expect(match.byLocalId.get('a')?.cloud?.id).toBe('t1');
+  });
+
+  test('prefers the Tianwen id recorded by an uploaded audit job', () => {
+    const match = matchKnowledgeDocs(
+      [local('a', '方案.docx')],
+      [cloud('old', '方案.docx'), cloud('new', '方案.docx', { file_size: 5 })],
+      [job('方案.docx', { uploaded: true, status: KnowledgeAuditStatus.Uploaded, tianwenDocumentId: 'new' })],
+    );
+    expect(match.byLocalId.get('a')?.cloud?.id).toBe('new');
+    expect(match.cloudOnly.map((d) => d.id)).toEqual(['old']);
+  });
+
+  test('one Tianwen document pairs with one local document', () => {
+    const match = matchKnowledgeDocs(
+      [local('a', '纪要.txt'), local('b', '纪要.txt')],
+      [cloud('t1', '纪要.txt')],
+      [],
+    );
+    expect(match.byLocalId.get('a')?.cloud?.id).toBe('t1');
+    expect(match.byLocalId.get('b')?.cloud).toBeNull();
+  });
+});
+
+describe('status', () => {
+  test('cloud parse status wins over the audit job', () => {
+    const match = matchKnowledgeDocs(
+      [local('a', 'a.docx'), local('b', 'b.docx'), local('c', 'c.docx')],
+      [
+        cloud('t1', 'a.docx', { parse_status: TianwenParseStatus.Processing }),
+        cloud('t2', 'b.docx', { parse_status: TianwenParseStatus.Failed }),
+        cloud('t3', 'c.docx'),
+      ],
+      [job('a.docx', { status: KnowledgeAuditStatus.AwaitingReview })],
+    );
+    const rows = buildLocalRows([local('a', 'a.docx'), local('b', 'b.docx'), local('c', 'c.docx')], match);
+    expect(rows.map((r) => r.status)).toEqual([
+      KnowledgeDocStatus.Parsing,
+      KnowledgeDocStatus.ParseFailed,
+      KnowledgeDocStatus.Completed,
+    ]);
+  });
+
+  test('audit progress shows while the document is not in Tianwen', () => {
+    const docs = ['a', 'b', 'c', 'd', 'e', 'f'].map((id) => local(id, `${id}.docx`));
+    const jobs = [
+      job('a.docx', { status: KnowledgeAuditStatus.Extracting }),
+      job('b.docx', { status: KnowledgeAuditStatus.AwaitingReview }),
+      job('c.docx', { status: KnowledgeAuditStatus.ReadyForSelection }),
+      job('d.docx', { status: KnowledgeAuditStatus.Uploading }),
+      job('e.docx', { status: KnowledgeAuditStatus.Failed }),
+    ];
+    const rows = buildLocalRows(docs, matchKnowledgeDocs(docs, [], jobs));
+    expect(rows.map((r) => r.status)).toEqual([
+      KnowledgeDocStatus.Auditing,
+      KnowledgeDocStatus.Review,
+      KnowledgeDocStatus.Ready,
+      KnowledgeDocStatus.Uploading,
+      KnowledgeDocStatus.AuditFailed,
+      KnowledgeDocStatus.Local,
+    ]);
+    expect(rows.map(canDeepProcess)).toEqual([false, false, false, false, true, true]);
+  });
+
+  test('latest job per file wins and cancelled jobs are skipped', () => {
+    const latest = getLatestAuditJobs([
+      job('a.docx', { jobId: 'old', updatedAt: 1, status: KnowledgeAuditStatus.Failed }),
+      job('a.docx', { jobId: 'new', updatedAt: 5 }),
+      job('a.docx', { jobId: 'cancelled', updatedAt: 9, status: KnowledgeAuditStatus.Cancelled }),
+    ]);
+    expect(latest.get('a.docx')?.jobId).toBe('new');
+  });
+
+  test('a resubmitted file shows its new job even before the new job starts', () => {
+    const latest = getLatestAuditJobs([
+      job('a.docx', { jobId: 'superseded', createdAt: 1, updatedAt: 7, status: KnowledgeAuditStatus.Failed, errorCode: 'hash_changed' }),
+      job('a.docx', { jobId: 'queued', createdAt: 7, updatedAt: 7, status: KnowledgeAuditStatus.Pending }),
+    ]);
+    expect(latest.get('a.docx')?.jobId).toBe('queued');
+  });
+});
+
+describe('cloud rows', () => {
+  test('cloud-only rows cannot be parsed and carry the time they entered Tianwen', () => {
+    const [row] = buildCloudRows([cloud('t1', '网页.md', {
+      created_at: '2026-11-01T09:00:00+08:00',
+      updated_at: '2026-11-05T10:00:00+08:00',
+    })]);
+    expect(row.local).toBeNull();
+    expect(canDeepProcess(row)).toBe(false);
+    expect(getRowTime(row)).toBe(new Date('2026-11-01T09:00:00+08:00').getTime());
+    const [noCreated] = buildCloudRows([cloud('t2', 'b.md', { updated_at: '2026-11-05T10:00:00+08:00' })]);
+    expect(getRowTime(noCreated)).toBe(new Date('2026-11-05T10:00:00+08:00').getTime());
+  });
+
+  test('search matches name, title and summary', () => {
+    const docs = [cloud('t1', '报价单.docx', { description: '二季度价格' }), cloud('t2', '合同.pdf')];
+    expect(searchCloudDocs(docs, '价格').map((d) => d.id)).toEqual(['t1']);
+    expect(searchCloudDocs(docs, '合同').map((d) => d.id)).toEqual(['t2']);
+    expect(searchCloudDocs(docs, ' ').length).toBe(2);
+  });
+
+  test('parsing detection', () => {
+    expect(hasParsingCloudDocs([cloud('t1', 'a', { parse_status: TianwenParseStatus.Pending })])).toBe(true);
+    expect(hasParsingCloudDocs([cloud('t1', 'a')])).toBe(false);
+  });
+});
+
+describe('what the user sees', () => {
+  test('four words: unparsed, parsing, parsed, failed', () => {
+    expect(getParseState(KnowledgeDocStatus.Local)).toBe(KnowledgeDocParseState.Unparsed);
+    for (const status of [
+      KnowledgeDocStatus.Auditing,
+      KnowledgeDocStatus.Review,
+      KnowledgeDocStatus.Ready,
+      KnowledgeDocStatus.Uploading,
+      KnowledgeDocStatus.Parsing,
+    ]) {
+      expect(getParseState(status)).toBe(KnowledgeDocParseState.Parsing);
+    }
+    expect(getParseState(KnowledgeDocStatus.Completed)).toBe(KnowledgeDocParseState.Parsed);
+    expect(getParseState(KnowledgeDocStatus.AuditFailed)).toBe(KnowledgeDocParseState.Failed);
+    expect(getParseState(KnowledgeDocStatus.ParseFailed)).toBe(KnowledgeDocParseState.Failed);
+  });
+
+  test('已解析 holds parsed ones (cloud-only included); 未解析 holds unparsed and failed ones', () => {
+    const docs = [local('a', 'a.docx'), local('b', 'b.docx'), local('c', 'c.docx'), local('d', 'd.docx')];
+    const match = matchKnowledgeDocs(
+      docs,
+      [cloud('t1', 'a.docx'), cloud('t2', 'web.md'), cloud('t3', 'c.docx', { parse_status: TianwenParseStatus.Failed })],
+      [job('b.docx', { status: KnowledgeAuditStatus.Extracting })],
+    );
+    const rows = [...buildLocalRows(docs, match), ...buildCloudRows(match.cloudOnly)];
+    const names = (filter: KnowledgeDocFilter): string[] => rows
+      .filter((row) => matchesDocFilter(row, filter))
+      .map((row) => row.local?.name ?? row.cloud?.file_name ?? '');
+    expect(names(KnowledgeDocFilter.Parsed)).toEqual(['a.docx', 'web.md']);
+    expect(names(KnowledgeDocFilter.Unparsed)).toEqual(['c.docx', 'd.docx']);
+    expect(names(KnowledgeDocFilter.All)).toHaveLength(5);
+    expect(names(KnowledgeDocFilter.Conflicts)).toEqual([]);
+  });
+
+  test('local rows show and sort on the time they entered the knowledge base', () => {
+    const older = { ...local('a', 'a.docx'), addedAt: 100, dateMs: 9000 };
+    const newer = { ...local('b', 'b.docx'), addedAt: 500, dateMs: 10 };
+    const rows = buildLocalRows([older, newer], matchKnowledgeDocs([older, newer], [], []));
+    expect(getRowTime(rows[0])).toBe(100);
+    expect(sortRowsByAddedDesc(rows).map((row) => row.local?.id)).toEqual(['b', 'a']);
+  });
+
+  test('冲突检查 counts conflicts to confirm and checked documents waiting to be uploaded', () => {
+    expect(countAuditJobsToHandle([
+      job('a', { status: KnowledgeAuditStatus.AwaitingReview }),
+      job('b', { status: KnowledgeAuditStatus.ReadyForSelection }),
+      job('c', { status: KnowledgeAuditStatus.PartiallyUploaded }),
+      job('d', { status: KnowledgeAuditStatus.Extracting }),
+      job('e', { status: KnowledgeAuditStatus.Uploaded, uploaded: true }),
+      job('f', { status: KnowledgeAuditStatus.ReadyForSelection, uploaded: true }),
+    ])).toBe(3);
+  });
+});
