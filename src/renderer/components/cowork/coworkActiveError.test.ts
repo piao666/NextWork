@@ -805,9 +805,9 @@ test('cron 出口写下的 cronJobId 会被带出来', () => {
     message({
       id: 'e1',
       type: 'system',
-      content: '定时任务触发时应用未启动，补跑时未就绪。现在已就绪，点「重试」即可。',
+      content: '定时任务触发时应用未启动。现在已就绪，点「重试」即可。',
       metadata: {
-        error: '定时任务触发时应用未启动，补跑时未就绪。现在已就绪，点「重试」即可。',
+        error: '定时任务触发时应用未启动。现在已就绪，点「重试」即可。',
         isError: true,
         cronJobId: jobId,
       },

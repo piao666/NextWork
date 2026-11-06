@@ -2326,7 +2326,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
 
     // Cowork 错误消息
     coworkErrorAuthInvalid: 'API 密钥无效或已过期，请在设置中检查并更新您的 API 密钥。',
-    coworkErrorAuthMissing: '定时任务触发时应用未启动，补跑时未就绪。现在已就绪，点「重试」即可。',
+    // ⚠️ 与 main/i18n 一字不差（isNamedCauseCopy 整句比对）。
+    coworkErrorAuthMissing: '定时任务触发时应用未启动。现在已就绪，点「重试」即可。',
     // 与下面的 coworkErrorNextWorkLoginExpired 刻意同句：枚举里的 key 是
     // CoworkErrorI18nKey.LobsterAILoginExpired（归类链产出的是它），而历史上 renderer
     // 只登记了品牌定制版那条 —— t() 对缺失 key 会原样返回 key 字面量，于是界面上直接
@@ -6839,7 +6840,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkErrorAuthInvalid:
       'Invalid or expired API key. Please check and update your API key in settings.',
     coworkErrorAuthMissing:
-      'The app was not running when this scheduled task fired, and things were not ready yet when it caught up. They are ready now — just hit "Retry".',
+      'The app was not running when this scheduled task fired. It is ready now — just hit "Retry".',
     // Same sentence as the key below on purpose — see the note on the Chinese entry.
     coworkErrorLobsterAILoginExpired:
       'Your login session has expired. Sign in again to continue using NextWork platform models.',

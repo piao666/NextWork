@@ -165,9 +165,9 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // surfaceCronRunFailureMessage 落库，那一刻就暴露了。
     // 2026-10-13 现场（钉钉 171434c3）用户看不懂旧文案：catchup 轮跑在凭证同步前，
     // 报「模型凭证未同步成功，请重启应用或重新登录」把纯时序问题说成凭证坏了，
-    // 支去干没必要的事。改口说清因果：任务触发时应用没开、补跑时还没就绪，
-    // 现在就绪了，点重试即可。
-    coworkErrorAuthMissing: '定时任务触发时应用未启动，补跑时未就绪。现在已就绪，点「重试」即可。',
+    // 支去干没必要的事。改口说清因果：任务触发时应用没开，现在就绪了，点重试即可。
+    // 2026-11-06 用户要求删掉「补跑时未就绪」—— 新用户根本不知道「补跑」是啥。
+    coworkErrorAuthMissing: '定时任务触发时应用未启动。现在已就绪，点「重试」即可。',
     // 必须与 renderer 侧同 key 条目一字不差。⚠️ 品牌名这里是**故意**写 NextWork 的：
     // 本进程的 t() 不做品牌替换，而 renderer 的 t() 会把 `LobsterAI` 换掉
     // （shared/branding/openClawBrandText 的 replaceUserVisibleEngineBrandText）——
@@ -889,7 +889,7 @@ browserCredentialApprovalHeader: 'Saved login',
     // the literal key name, and the renderer's isNamedCauseCopy can't match it, so
     // the error banner never appears).
     coworkErrorAuthMissing:
-      'The app was not running when this scheduled task fired, and things were not ready yet when it caught up. They are ready now — just hit "Retry".',
+      'The app was not running when this scheduled task fired. It is ready now — just hit "Retry".',
     // Keep the brand as NextWork — see the note on the Chinese entry above.
     coworkErrorLobsterAILoginExpired:
       'Your login session has expired. Sign in again to continue using NextWork platform models.',

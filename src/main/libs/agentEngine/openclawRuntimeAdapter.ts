@@ -13108,6 +13108,29 @@ this.logAssistantModelLabel(
       }
     }
 
+    // 2026-11-06 兜底分叉统一：同一句 classify 认不出的引擎原文，main 侧最后
+    // 兜底（resolveOpenClawRuntimeError 收尾的 ModelRequestFailed）把对话流错误
+    // 卡写成「模型请求失败。可以点「重试」…」，而详情页/运行历史
+    // （formatScheduledTaskLastError 收尾的兜底）写「任务执行出错。可以点「重
+    // 试」…」—— 同一次失败两句话（用户现场：每日英语对话 3.5s 失败，对话卡
+    // 「模型请求失败」、详情页/运行历史「任务执行出错」并排出现）。统一方向
+    // 沿用「以详情页为准」：这条 cron 出口把兜底形态改写成 Unknown 文案。
+    // ⚠️ 窄判据 `classifyErrorKey(rawError) === null`：规则**命中**的
+    // ModelRequestFailed（如 `LLM request failed.`）不改 —— 详情页那边命中同
+    // 一条规则显示「模型请求失败」，两边本来就统一，改了反而反向分叉。
+    // handleChatError 的 cron 会话轮有同款改写（同一 run 的第二条出口，
+    // findAlreadySurfacedError 按落库文案去重，两处必须同句才能挡住重复）。
+    if (
+      resolvedError.errorKey === CoworkErrorI18nKey.ModelRequestFailed
+      && classifyErrorKey(rawError) === null
+    ) {
+      resolvedError = {
+        ...resolvedError,
+        message: t(CoworkErrorI18nKey.Unknown),
+        errorKey: CoworkErrorI18nKey.Unknown,
+      };
+    }
+
     // 尾部已经挂着同一条错误就不再补 —— 与其它错误出口共存时的去重。
     // 比的是**落库后的 content**（归类文案），不是引擎原文：拿 rawError 去比永远
     // 不相等，去重形同虚设。2026-09-27 实测同一个失败落了两条一模一样的
@@ -18644,7 +18667,25 @@ this.logAssistantModelLabel(
     const rawErrorMessage = payload.errorMessage?.trim() || 'OpenClaw run failed';
     const errorMetadata = normalizeOpenClawSafeRuntimeErrorMetadata(payload);
     const resolved = this.resolveTurnErrorMessageWithToolLoopContext(turn, rawErrorMessage, errorMetadata);
-    const resolvedError = resolved.resolvedError;
+    let resolvedError = resolved.resolvedError;
+    // 2026-11-06 兜底分叉统一（与 surfaceCronRunFailureMessage 同款改写）：
+    // cron 会话轮上，classify 认不出的原文落到 ModelRequestFailed 兜底时，对话
+    // 流错误卡说「模型请求失败」、详情页/运行历史说「任务执行出错」—— 同一次
+    // 失败两句话。以详情页为准，这里也改写成 Unknown 文案；两条出口文案一致，
+    // findAlreadySurfacedError 才能按落库文案挡住同一 run 的重复错误条。窄判据
+    // `classifyErrorKey === null`：规则命中的 ModelRequestFailed 两边本来就统一，
+    // 不改。手动对话轮不动 —— 那边没有详情页兜底，「模型请求失败」语义仍准。
+    if (
+      isCronSessionKey(turn.sessionKey)
+      && resolvedError.errorKey === CoworkErrorI18nKey.ModelRequestFailed
+      && classifyErrorKey(rawErrorMessage) === null
+    ) {
+      resolvedError = {
+        ...resolvedError,
+        message: t(CoworkErrorI18nKey.Unknown),
+        errorKey: CoworkErrorI18nKey.Unknown,
+      };
+    }
     let errorMessage = resolvedError.message;
 
     // Detect model API errors that are likely caused by unsupported image content

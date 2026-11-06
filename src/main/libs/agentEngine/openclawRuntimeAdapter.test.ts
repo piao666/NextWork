@@ -7741,10 +7741,50 @@ test('cron finished: a preflight-skipped run surfaces its reason instead of sett
 
   const systemMessages = session.messages.filter((message) => message.type === 'system');
   expect(systemMessages).toHaveLength(1);
+  // 2026-11-06（cde88e42e 收现役判词）：现役判词 `preflight failed` 命中
+  // LOCAL_PROVIDER_PRECHECK_SKIPPED_RE 后，ownKey 走 scheduledTasksLocalProviderRetrying，
+  // 落库文案与详情页/运行历史同一句 —— 期望从旧的 CronModelPreflightSkipped 句同步过来。
   expect(systemMessages[0].content).toBe(
-    '本轮定时任务未执行：模型服务暂时无响应，将在下一次调度时自动重试。',
+    '本地服务暂未就绪，本次任务已跳过，将在下次计划时间自动重试。',
   );
   expect(session.status).toBe('error');
+});
+
+// 2026-11-06 兜底分叉统一：classify 一条规则都认不出的引擎原文，main 侧收尾
+// 兜底落 ModelRequestFailed（对话流错误卡「模型请求失败」），而详情页/运行历史
+// （formatScheduledTaskLastError 收尾）落 coworkErrorUnknown（「任务执行出错」）
+// —— 同一次失败两句话（用户现场：每日英语对话 3.5s 失败两处并排）。统一方向
+// 「以详情页为准」：cron 出口改写兜底形态为 Unknown 文案。规则**命中**的
+// ModelRequestFailed（`LLM request failed.`）不改 —— 详情页那边命中同一规则，
+// 两边本来就统一。
+test('cron finished: an unclassifiable raw error surfaces the unknown-cause copy, not model-request-failed', () => {
+  const { session, store } = createReconcileStore([], { sessionId: 'cron-session-unknown' });
+  session.status = 'running';
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.on('error', vi.fn());
+  adapter.channelSessionSync = {
+    findExistingCronSessionId: vi.fn(() => null),
+    resolveOrCreateCronSession: vi.fn(() => session.id),
+  } as never;
+
+  adapter.handleGatewayEvent({
+    event: 'cron',
+    payload: {
+      action: 'finished',
+      status: 'error',
+      error: '[cron:job-7] widget assembler jammed at stage 4 (grommet misaligned)',
+      jobId: 'job-7',
+      job: { id: 'job-7', sessionTarget: 'isolated', agentId: 'main' },
+    },
+  });
+
+  const systemMessages = session.messages.filter((message) => message.type === 'system');
+  expect(systemMessages).toHaveLength(1);
+  expect(systemMessages[0].content).toBe(
+    '任务执行出错。可以点「重试」把这条消息再发一次；如果反复失败，展开「技术详情」看看具体原因。',
+  );
+  // errorKey 一起带上 —— 渲染侧形态判定认 key 不认文案。
+  expect(systemMessages[0].metadata?.errorKey).toBe('coworkErrorUnknown');
 });
 
 // 反证：`skipped` 的正常来路不能被这条改动连坐。引擎在并发闸门让路、批次定时器
