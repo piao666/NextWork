@@ -1,20 +1,22 @@
 /**
- * 端到端集成测试：固化 .test-docs/ 手测语料（开发方案 §20.2）。
+ * 端到端集成测试：固化知识审计手测语料（开发方案 §20.2）。
  *
- * - 语料：repo 根 `.test-docs/`（与手测同一份，避免两套漂移）；
+ * - 语料：`tests/fixtures/knowledgeAudit/`（git 跟踪），与 nextwork 仓库根
+ *   `.test-docs/` 手测语料同源固化；更新手测语料时应同步更新该目录。
  * - 断言链路：提交 → 解析 → 提取 → 批内/历史比较 → 裁决 → 决策 → 上传闸门；
  * - LLM：模型裁决客户端注入 mock 断言触发条件与降级；真实 LLM 调用
  *   需要运行中的 token 代理（CI 无凭据），用 describe.skip 探测后跳过。
  *
- * 注意：这份测试读取磁盘上的真实语料文件；语料属未跟踪的本地目录，
- * 若文件缺失则以 t
- * he fixtures 兜底（见 corpus() 帮助函数），保证 CI 可重复。
+ * 注意：语料文件是断言的一部分，corpus() 在文件缺失时直接失败。不使用
+ * 内嵌兜底内容 —— 手测语料为未跟踪本地目录时，副本会与真实语料漂移，
+ * 曾导致 G6 等价替换后提取不出关系。
  */
 
 import Database from 'better-sqlite3';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { fileURLToPath } from 'url';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import {
@@ -34,40 +36,18 @@ import { initializeKnowledgeAuditTables, KnowledgeAuditStore } from './localKnow
 // 语料
 // ---------------------------------------------------------------------------
 
-const CORPUS_DIR = path.resolve(process.cwd(), '.test-docs');
+const CORPUS_DIR = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '../../../../tests/fixtures/knowledgeAudit',
+);
 
-/** 语料兜底：磁盘缺文件时在内存目录重建等价内容，保证测试可重复。 */
-const FALLBACK_CORPUS: Record<string, string> = {
-  '04-prod-timeout-v1.md': '# 接口超时规范\n\n本规范适用于公司核心业务系统的对外接口调用。\n\n生产环境接口超时时间为30秒。\n',
-  '05-prod-timeout-v2.md': '# 接口超时规范（修订）\n\n本规范适用于公司核心业务系统的对外接口调用。\n\n生产环境接口超时时间为60秒。\n',
-  '06-env-timeout-differences.md': '# 环境差异说明\n\n开发环境接口超时时间为30秒，生产环境接口超时时间为60秒。\n',
-  '07-project-plan-v1.md': '# 项目实施计划\n\n项目上线时间为2026年12月1日。\n',
-  '08-project-plan-v2.md': '# 项目实施计划（v2）\n\n本版本替代v1版本，以本版本为准，旧版计划同时废止。\n\n项目上线时间调整为2026年12月15日。\n',
-  '09-identical-a.md': '# 部署手册\n\n服务端并发数上限为500。\n\n移动端缓存开启。\n',
-  '10-identical-b.md': '# 部署手册\n\n服务端并发数上限为500。\n\n移动端缓存开启。\n',
-  '11-retry-enabled.md': '# 自动重试策略\n\n生产环境必须启用自动重试。\n',
-  '12-retry-disabled.md': '# 自动重试策略（禁用）\n\n生产环境禁止启用自动重试。\n',
-  '13-timeout-seconds.md': '# 超时配置\n\n接口超时时间为60秒。\n',
-  '14-timeout-ms.md': '# 超时配置（毫秒）\n\n接口超时时间为60000毫秒。\n',
-  '15-launch-dec1.md': '# 新产品A发布计划\n\n新产品A上线时间为2026年12月1日。\n',
-  '16-launch-dec15.md': '# 新产品A发布计划（调整）\n\n新产品A上线时间为2026年12月15日。\n',
-  '21-ambiguous-capacity.md': '# 容量规划（A口径）\n\n自2026年1月1日起执行本口径。\n\n服务容量上限为500。\n',
-  '22-ambiguous-capacity-current.md': '# 容量规划（B口径）\n\n自2026年6月1日起执行本口径。\n\n服务容量上限为300。\n',
-};
-
-/** 取一份语料：优先磁盘（手测同一份），缺失则落兜底文件。 */
+/** 取一份语料：fixture 缺失即失败，不提供替代内容（语料本身是断言的一部分）。 */
 const corpus = (name: string): string => {
-  const diskPath = path.join(CORPUS_DIR, name);
-  if (fs.existsSync(diskPath)) return diskPath;
-  const fallbackDir = path.join(os.tmpdir(), `ka-e2e-corpus-${process.pid}`);
-  fs.mkdirSync(fallbackDir, { recursive: true });
-  const fallbackPath = path.join(fallbackDir, name);
-  const content = FALLBACK_CORPUS[name];
-  if (content === undefined) {
-    throw new Error(`corpus fixture missing: ${name}`);
+  const fixturePath = path.join(CORPUS_DIR, name);
+  if (!fs.existsSync(fixturePath)) {
+    throw new Error(`corpus fixture missing: ${fixturePath}`);
   }
-  fs.writeFileSync(fallbackPath, content);
-  return fallbackPath;
+  return fixturePath;
 };
 
 /** LLM 触发语料：历史缓存降级（文件已删除）→ 规则 uncertain → 咨询模型。 */
@@ -160,10 +140,10 @@ afterAll(() => {
 });
 
 // ---------------------------------------------------------------------------
-// 场景固化（.test-docs 九组）
+// 场景固化（手测语料九组）
 // ---------------------------------------------------------------------------
 
-describe('knowledgeAuditE2E — .test-docs 语料固化', () => {
+describe('knowledgeAuditE2E — 手测语料固化', () => {
   let harness: Harness;
 
   beforeEach(() => {
