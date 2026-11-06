@@ -3240,7 +3240,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     dispatch(clearDraftBrowserAnnotationBatches(draftKey));
     setImageVisionHint(false);
     resetGoalInput(false);
-}, [value, steerInputActive, steerValue, isVoiceRecording, stopVoiceRecordingAndRecognize, goalInputActive, goalInputMode, resetGoalInput, isStreaming, canSteer, remoteManaged, disabled, isPatchingModel, onSubmit, onGoalCommand, activeSkillIds, skills, activeKitIds, marketplaceKits, installedKits, attachments, browserAnnotationBatches, workingDirectory, dispatch, draftKey, selectedTextSnippets, pendingSteers.length, resolveSubmitModelAccessPrompt, isLoggedIn, hasAccessibleUserModel, isPlanMode, planConfirmation, goal, sessionId, preparePromptPayload, hydrateVisionAttachments, modelSupportsImage, queuedMediaSelection, effectiveModelIsAvailable, modelSelectionRefreshPending, effectiveSelectedModel?.id, effectiveSelectedModel?.providerKey, currentAgentId, props.contextAgentId, props.sessionId, props.showFolderSelector, placeCaretAtEndAfterRestore]);
+}, [value, steerInputActive, steerValue, isVoiceRecording, stopVoiceRecordingAndRecognize, goalInputActive, goalInputMode, resetGoalInput, isStreaming, canSteer, remoteManaged, disabled, isPatchingModel, onSubmit, onGoalCommand, activeSkillIds, skills, activeKitIds, marketplaceKits, installedKits, attachments, browserAnnotationBatches, workingDirectory, dispatch, draftKey, selectedTextSnippets, pendingSteers.length, resolveSubmitModelAccessPrompt, isLoggedIn, hasAccessibleUserModel, isPlanMode, planConfirmation, goal, sessionId, preparePromptPayload, hydrateVisionAttachments, modelSupportsImage, queuedMediaSelection, effectiveModelIsAvailable, modelSelectionRefreshPending, effectiveSelectedModel?.id, effectiveSelectedModel?.providerKey, currentAgentId, props.contextAgentId, props.sessionId, props.showFolderSelector, placeCaretAtEndAfterRestore, submitRestrictedPlanModel]);
   handleSubmitRef.current = handleSubmit;
 
   const handleSelectSkill = useCallback((skill: Skill) => {
@@ -3981,7 +3981,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     disabled,
     dispatch,
     draftKey,
-    goal,
     handleCloseSkillsPopover,
     isPlanMode,
     onGoalCommand,

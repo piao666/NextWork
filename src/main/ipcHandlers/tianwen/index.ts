@@ -1,2 +1,2 @@
-export { registerTianwenHandlers } from './handlers';
 export type { TianwenHandlerDeps } from './handlers';
+export { registerTianwenHandlers } from './handlers';

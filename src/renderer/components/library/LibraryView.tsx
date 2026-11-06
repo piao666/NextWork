@@ -73,6 +73,7 @@ import FileTypeIcon from '../icons/fileTypes/FileTypeIcon';
 import ShareUploadIcon from '../icons/ShareUploadIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 import Tooltip, { TooltipAlign, TooltipPosition } from '../ui/Tooltip';
+import LibraryKnowledgeView from './knowledge/LibraryKnowledgeView';
 import { LIBRARY_ACTION_MENU_WIDTH_PX } from './libraryActionMenuPresentation';
 import {
   canShareLibraryArtifact,
@@ -116,7 +117,6 @@ import {
   LibraryLoadPhase,
 } from './libraryLocalQueryState';
 import LibraryPreviewModal from './LibraryPreviewModal';
-import LibraryKnowledgeView from './knowledge/LibraryKnowledgeView';
 import {
   type LibraryRefreshBatch,
   LibraryRefreshCoordinator,
