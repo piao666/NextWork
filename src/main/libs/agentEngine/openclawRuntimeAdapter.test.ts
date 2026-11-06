@@ -3231,6 +3231,57 @@ test('sessions.changed drives IM loading status without creating a local active 
   ]);
 });
 
+// 2026-11-06 用户现场（钉钉私聊 b5cf3031，截图「私聊左侧不显示报错图标」）：
+// IM 入站轮失败 → 本地已由 chat.error / cron 失败结算置成 error、错误条亮起，
+// 随后一个 `phase=end, status=done` 的 lifecycle 事件到达。此前会算出 completed
+// 并写库，侧边栏那一行（AgentTaskRow 的状态标记优先于平台图标）随即从红色告警
+// 退回钉钉/微信图标 —— 与轮询那条路径同一个病：End 只说明「某个 run 结束了」，
+// payload.status 分不清它指的是哪一轮。
+test('sessions.changed lifecycle end does not clear a settled error status', () => {
+  const sessionKey = 'agent:main:dingtalk-connector:bfefa552:direct:060600286821508330';
+  const { session, store, getUpdateSessionCalls } = createReconcileStore([], {
+    sessionId: 'session-1',
+  });
+  session.status = 'error';
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const statusEvents: Array<{ sessionId: string; status: string }> = [];
+  adapter.on('sessionStatus', (sessionId: string, status: string) => {
+    statusEvents.push({ sessionId, status });
+  });
+  adapter.channelSessionSync = {
+    isCurrentBindingKey: () => true,
+    resolveOrCreateSession: () => session.id,
+  };
+
+  adapter.handleGatewayEvent({
+    event: 'sessions.changed',
+    payload: {
+      sessionKey,
+      runId: 'im-run-1',
+      phase: 'end',
+      status: 'done',
+    },
+  });
+
+  expect(session.status).toBe('error');
+  expect(getUpdateSessionCalls().some((call) => 'status' in call.patch)).toBe(false);
+  expect(statusEvents).toEqual([]);
+
+  // 新 run 起跑照旧能把它翻成 running —— 闸只挡「error → completed」这一格。
+  adapter.handleGatewayEvent({
+    event: 'sessions.changed',
+    payload: {
+      sessionKey,
+      runId: 'im-run-2',
+      phase: 'start',
+      status: 'running',
+    },
+  });
+
+  expect(session.status).toBe('running');
+  expect(statusEvents).toEqual([{ sessionId: session.id, status: 'running' }]);
+});
+
 test('sessions.changed IM status handling excludes desktop, cron, main, subagent, and stale bindings', () => {
   const validSessionKey = 'agent:main:feishu:dm:ou_123';
   const { session, store, getUpdateSessionCalls } = createReconcileStore([], {

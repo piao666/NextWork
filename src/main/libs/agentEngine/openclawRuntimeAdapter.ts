@@ -12627,7 +12627,29 @@ this.logAssistantModelLabel(
     if (nextStatus === 'running') {
       this.userTurnStartedAtMs.set(sessionId, Date.now());
     }
-    if (session.status !== nextStatus) {
+    // 终态事件没资格把已结算的 error 翻成 completed（与 syncChannelSessionRunStatus
+    // 的轮询闸同一条纪律，2026-11-06 钉钉私聊现场 b5cf3031 定案）。
+    //
+    // 那一处的翻转来自 10s 轮询拿的会话行；这一处的翻转来自 `sessions.changed` 的
+    // End 事件里的 `payload.status` —— 两者都可能带「上一轮」的终态：End 只说明
+    // **某个** run 结束了，payload.status 是引擎给这个 key 落的状态，而本地刚由
+    // chat.error / cron 失败结算写下的 error 是事件路径的权威结算。
+    //
+    // 现场形状：IM 入站轮失败 → 本地置 error、错误条亮起 → 随后一个 `phase=end,
+    // status=done` 到达 → 这里算出 completed → 侧边栏那一行从红色告警退回钉钉/微信
+    // 平台图标，用户看不出这一轮报过错（这正是用户报的「私聊左侧不显示报错图标」）。
+    //
+    // 不去动 nextStatus 的计算：`phase=error` 照旧结算 error，真正成功的 run 走
+    // Start(running) → End(completed)，那时 currentStatus 是 running 而不是 error，
+    // 不受这条闸影响；error 状态只允许由新的 Start、或下一次明确的失败/成功事件翻案。
+    if (session.status === 'error' && nextStatus === 'completed') {
+      console.debug(
+        '[ChannelSync] kept the settled error status — the lifecycle end does not clear it.',
+        `Session ${sessionId}.`,
+        `Phase ${phase}.`,
+        `Raw status ${rawStatus || 'none'}.`,
+      );
+    } else if (session.status !== nextStatus) {
       const previousStatus = session.status;
       this.store.updateSession(sessionId, { status: nextStatus });
       this.emitSessionStatus(sessionId, nextStatus);
