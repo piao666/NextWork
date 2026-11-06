@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 
+import { LibraryCategory } from '../../../shared/library/constants';
 import { initializeLibraryTables } from '../../library/libraryMigrations';
 import type { SqliteStore } from '../../sqliteStore';
 import { listAvailableLocalArtifacts } from './libraryArtifacts';
@@ -9,13 +10,20 @@ describe('listAvailableLocalArtifacts', () => {
   let db: Database.Database;
   const store = () => ({ getDatabase: () => db }) as unknown as SqliteStore;
 
-  const addArtifact = (id: string, filePath: string, origin: string, sortTime: number, availability = 'available') => {
+  const addArtifact = (
+    id: string,
+    filePath: string,
+    origin: string,
+    sortTime: number,
+    availability = 'available',
+    category: LibraryCategory = LibraryCategory.Document,
+  ) => {
     db.prepare(`
       INSERT INTO library_local_artifacts (
         id, path_key, file_path, file_name, artifact_type, category, sort_time_ms,
         availability, origin, first_seen_at, last_seen_at, last_verified_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, 'document', 'document', ?, ?, ?, 0, 0, 0, 0, 0)
-    `).run(id, filePath, filePath, filePath.split('/').pop(), sortTime, availability, origin);
+      ) VALUES (?, ?, ?, ?, 'document', ?, ?, ?, ?, 0, 0, 0, 0, 0)
+    `).run(id, filePath, filePath, filePath.split('/').pop(), category, sortTime, availability, origin);
   };
 
   const linkSession = (artifactId: string, sessionId: string) => {
@@ -64,5 +72,21 @@ describe('listAvailableLocalArtifacts', () => {
   test('skips artifacts that are not available', () => {
     addArtifact('a1', '/w/gone.md', 'conversation', 1, 'missing');
     expect(listAvailableLocalArtifacts(store())).toEqual([]);
+  });
+
+  test('collects documents, spreadsheets and slides but not files an agent leaves behind', () => {
+    addArtifact('a1', '/w/leads.xlsx', 'manual', 7, 'available', LibraryCategory.Spreadsheet);
+    addArtifact('a2', '/w/package.json', 'manual', 6, 'available', LibraryCategory.Other);
+    addArtifact('a3', '/w/deck.pptx', 'conversation', 5, 'available', LibraryCategory.Slides);
+    addArtifact('a4', '/w/chart.png', 'conversation', 4, 'available', LibraryCategory.Image);
+    addArtifact('a5', '/w/page.html', 'conversation', 3, 'available', LibraryCategory.Web);
+    addArtifact('a6', '/w/report.docx', 'conversation', 2, 'available', LibraryCategory.Document);
+    addArtifact('a7', '/w/demo.mp4', 'conversation', 1, 'available', LibraryCategory.Media);
+
+    expect(listAvailableLocalArtifacts(store()).map((a) => a.filePath)).toEqual([
+      '/w/leads.xlsx',
+      '/w/deck.pptx',
+      '/w/report.docx',
+    ]);
   });
 });
