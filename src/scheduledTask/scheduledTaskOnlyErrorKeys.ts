@@ -20,7 +20,26 @@ import { isScheduledTaskModelUnavailableError } from './modelUnavailable';
  * 通用链（classifyErrorKey）。
  */
 
-const LOCAL_PROVIDER_PRECHECK_SKIPPED_RE = /local provider endpoint is not reachable/i;
+// 引擎两代判词都收（同一出口：isolated-agent/model-preflight.runtime.ts 的
+// formatUnavailableReason 写进 run.error / job.state.lastError）：
+//   现役：`This automation uses <provider>/<model> but the local provider preflight
+//          failed at <baseUrl>. The candidate is unavailable for this run; ...`
+//   退役（旧版文案，引擎源码已无，但历史 run 记录里可能还有）：
+//          `... but the local provider endpoint is not reachable at ...`
+// 2026-11-06 现场（诊断包 定时 科技动态 ca349836）：正则只认退役判词，现役的
+// 「预检超时被跳过」从未命中这条归类，界面只剩孤零零的「跳过」状态词，用户
+// 看不懂。判词核心是 local provider 探活失败（超时/不可达同义），两段一起收。
+const LOCAL_PROVIDER_PRECHECK_SKIPPED_RE =
+  /local provider (?:endpoint is not reachable|preflight failed)/i;
+export { LOCAL_PROVIDER_PRECHECK_SKIPPED_RE };
+
+/** True 当错误原文是本地 provider 探活失败（预检超时/不可达）——即「跳过」
+ * 状态下唯一值得向用户解释的原因：不是任务坏了，是本地服务短暂没响应，
+ * 下个计划时间自动重试。渲染层用它收窄 skipped 提示横幅的判面，其余跳过
+ * 原因（disabled / not-due 等）没有对应的引擎错误文案，不显示。 */
+export function isLocalProviderSkippedError(raw: string): boolean {
+  return LOCAL_PROVIDER_PRECHECK_SKIPPED_RE.test(raw);
+}
 // OpenClaw cron 投递前置校验：引擎侧一个可用渠道都没有（常见于任务投递
 // 平台的连接已断开/失效）。原文是一大段带 CLI 指引的英文，用户看不懂，
 // 归类成一句可行动的中文提示。

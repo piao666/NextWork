@@ -6,6 +6,7 @@ import { stripCronUnattendedPreamble } from '../../../common/cronUnattendedPream
 import { isScheduledTaskModelUnavailableError } from '../../../scheduledTask/modelUnavailable';
 import {
   CRON_DELIVERY_CHANNEL_UNAVAILABLE_RE,
+  isLocalProviderSkippedError,
   resolveScheduledTaskOnlyErrorKey,
 } from '../../../scheduledTask/scheduledTaskOnlyErrorKeys';
 import { isScheduledTaskTimeoutFailure } from '../../../scheduledTask/timeoutFailure';
@@ -37,6 +38,7 @@ import { resolveOpenClawModelRef } from '../../utils/openclawModelRef';
 // （2026-10-15 现场「访问流量太密集啦」vs「当前任务模型暂不可用」就是这两张
 // 表的分叉）。这里 re-export 维持旧 import 路径不变。
 export { resolveScheduledTaskOnlyErrorKey };
+export { isLocalProviderSkippedError };
 
 // OpenClaw appends a "Current time: ... (tz)\nReference UTC: ..." block to cron
 // prompts as agent-facing context. Match either line anywhere so display paths

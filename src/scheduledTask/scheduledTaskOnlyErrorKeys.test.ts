@@ -2,7 +2,7 @@ import { expect, test } from 'vitest';
 
 import { t as mainT } from '../main/i18n';
 import { i18nService } from '../renderer/services/i18n';
-import { resolveScheduledTaskOnlyErrorKey } from './scheduledTaskOnlyErrorKeys';
+import { isLocalProviderSkippedError, resolveScheduledTaskOnlyErrorKey } from './scheduledTaskOnlyErrorKeys';
 
 // 2026-10-15 客户机实录（娱乐新闻 e533d1f0，job 833bc376，FailoverError）。
 // 同一句原文此前在 main 落库链被通用表说成「访问流量太密集啦…」、任务侧
@@ -26,6 +26,25 @@ test('预扣费 403 不被「模型不可用」文案吃掉', () => {
   expect(resolveScheduledTaskOnlyErrorKey(
     'HTTP 403: 预扣费额度失败, 用户剩余额度: ¥5.558049, 需要预扣费额度: ¥7.216267',
   )).toBeNull();
+});
+
+// 2026-11-06 现场（诊断包 定时 科技动态 ca349836）：本地 provider 预检
+// 2500ms 超时，引擎把 run 记成 skipped + run.error 带「跳过」全句。正则此前
+// 只认退役判词 `endpoint is not reachable`，现役的 `preflight failed` 从未
+// 命中，界面只剩「跳过」状态词。两条判词（现役 + 退役）都要进本地服务文案。
+test('本地 provider 预检失败（现役判词）归类到「本地服务暂未就绪」', () => {
+  const current = 'This automation uses lobsterai-server/qwen3.6-plus but the local provider preflight failed at http://127.0.0.1:50585/v1. The candidate is unavailable for this run; OpenClaw will retry its provider preflight on a later scheduled run. Last error: Local provider preflight exceeded its configured 2500ms deadline | request timed out';
+  expect(resolveScheduledTaskOnlyErrorKey(current))
+    .toBe('scheduledTasksLocalProviderRetrying');
+  expect(isLocalProviderSkippedError(current)).toBe(true);
+  // 退役判词（旧版引擎落的历史 run 记录）同判。
+  const legacy = 'Agent cron job uses lobsterai-server/qwen3.6-flash but the local provider endpoint is not reachable at http://127.0.0.1:50106/v1. Skipping this cron run; OpenClaw will retry the provider preflight on a later scheduled run. Last error: TimeoutError: request timed out';
+  expect(resolveScheduledTaskOnlyErrorKey(legacy))
+    .toBe('scheduledTasksLocalProviderRetrying');
+  expect(isLocalProviderSkippedError(legacy)).toBe(true);
+  // 无关错误不误收（渲染层用它决定 skipped 提示横幅显不显示）。
+  expect(isLocalProviderSkippedError('Model qwen3.6-plus was not found')).toBe(false);
+  expect(isLocalProviderSkippedError('')).toBe(false);
 });
 
 // 2026-11-05 现场：用户在「Cron 时区」填 `bejing`，表单原样透传给引擎，

@@ -14,6 +14,7 @@ import {
   formatScheduledTaskRunError,
   getTaskDisplayStatus,
   isEngineInternalSessionKey,
+  isLocalProviderSkippedError,
   isPromptScheduleFrequencyMismatch,
   isSavedTaskModelRefTrusted,
   isScheduledTaskModelUnavailable,
@@ -279,6 +280,19 @@ describe('formatScheduledTaskLastError', () => {
     expect(formatScheduledTaskLastError(rawError)).toBe(
       i18nService.t('scheduledTasksLocalProviderRetrying'),
     );
+  });
+
+  test('replaces the current-shape preflight deadline skip with friendly copy', () => {
+    // 2026-11-06 现场（诊断包 定时 科技动态 ca349836）：预检 2500ms 超时被
+    // 记成 skipped，引擎现役判词是 `the local provider preflight failed at ...`
+    // （model-preflight.runtime.ts 的 formatUnavailableReason），旧正则只认
+    // 退役的 `endpoint is not reachable`，从未命中 —— 界面只剩「跳过」两个字。
+    const rawError = 'This automation uses lobsterai-server/qwen3.6-plus but the local provider preflight failed at http://127.0.0.1:50585/v1. The candidate is unavailable for this run; OpenClaw will retry its provider preflight on a later scheduled run. Last error: Local provider preflight exceeded its configured 2500ms deadline | request timed out';
+
+    expect(formatScheduledTaskLastError(rawError)).toBe(
+      i18nService.t('scheduledTasksLocalProviderRetrying'),
+    );
+    expect(isLocalProviderSkippedError(rawError)).toBe(true);
   });
 
   test('uses neutral task-model copy for an ambiguous rate-limit error', () => {

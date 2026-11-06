@@ -17,7 +17,7 @@ import { RootState } from '../../store';
 import DateInput from './DateInput';
 import RunSessionModal from './RunSessionModal';
 import ScheduledTaskDataState from './ScheduledTaskDataState';
-import { formatDateTime, formatDuration, formatScheduledTaskRunError, type ScheduledTaskErrorEvidence } from './utils';
+import { formatDateTime, formatDuration, formatScheduledTaskRunError, isLocalProviderSkippedError, type ScheduledTaskErrorEvidence } from './utils';
 
 interface TaskRunHistoryProps {
   task: ScheduledTask;
@@ -320,6 +320,24 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
                 {run.status === 'error' && run.error && (
                   <span
                     className="min-w-0 flex-1 truncate text-xs text-red-500"
+                    title={formatScheduledTaskRunError(run.error, {
+                      ...runErrorEvidence,
+                      durationMs: run.durationMs,
+                    })}
+                  >
+                    {formatScheduledTaskRunError(run.error, {
+                      ...runErrorEvidence,
+                      durationMs: run.durationMs,
+                    })}
+                  </span>
+                )}
+                {/* 跳过的 run 行也带原因（2026-11-06 用户现场）：本地 provider
+                    探活失败被引擎记成 skipped + run.error，行里只剩黄色「跳过」
+                    徽标看不懂。同判据（isLocalProviderSkippedError）收窄，黄色
+                    文本与徽标同色系，不会被读成报错。 */}
+                {run.status === 'skipped' && run.error && isLocalProviderSkippedError(run.error) && (
+                  <span
+                    className="min-w-0 flex-1 truncate text-xs text-yellow-600 dark:text-yellow-400"
                     title={formatScheduledTaskRunError(run.error, {
                       ...runErrorEvidence,
                       durationMs: run.durationMs,

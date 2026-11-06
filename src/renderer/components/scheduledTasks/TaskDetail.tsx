@@ -30,6 +30,7 @@ import {
   formatScheduleLabel,
   getTaskDisplayStatus,
   isEngineInternalSessionKey,
+  isLocalProviderSkippedError,
   isScheduledTaskModelUnavailable,
   resolveScheduledTaskErrorDetail,
   type ScheduledTaskErrorEvidence,
@@ -192,6 +193,19 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
   const errorDetail = showErrorBanner
     ? resolveScheduledTaskErrorDetail(task.state.lastError, taskErrorEvidence)
     : null;
+  // 「跳过」的自助解释（2026-11-06 用户现场）：任务状态只剩「跳过」两个字，
+  // 用户不知道是什么意思。引擎在本地 provider 探活失败（预检超时）时会写
+  // lastError 并把 run 记成 skipped —— 那是「本地服务没响应上，下个计划时间
+  // 自动重试」，不是任务坏了。命中这条判据才显示提示（黄色，不是错误红），
+  // 其余跳过原因（disabled / not-due 等）引擎不落 lastError，保持原样。
+  const skippedNotice =
+    lastStatus === TaskStatus.Skipped
+      && task.state.lastError
+      && isLocalProviderSkippedError(task.state.lastError)
+      ? sanitizeUserVisibleBrandText(
+        formatScheduledTaskLastError(task.state.lastError, taskErrorEvidence),
+      )
+      : null;
   const showConsecutiveWarning = task.state.consecutiveErrors >= 2;
   // Saved model no longer resolves against the current catalog: the next
   // trigger fails at the engine allowlist, so surface it here (not only in
@@ -400,6 +414,11 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
                 </pre>
               </details>
             )}
+          </div>
+        )}
+        {skippedNotice && (
+          <div className="mt-3 break-words rounded-lg border border-yellow-500/20 bg-yellow-500/[0.06] px-3 py-2 text-xs leading-5 text-yellow-700 dark:text-yellow-400">
+            {skippedNotice}
           </div>
         )}
         {showConsecutiveWarning && (
