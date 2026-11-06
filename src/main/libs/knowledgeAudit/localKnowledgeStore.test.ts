@@ -171,23 +171,12 @@ describe('KnowledgeAuditStore', () => {
       });
     });
 
-    test('listHistorySummaries returns claims counts and upload state', () => {
-      const summaries = store.listHistorySummaries('user-a');
-      expect(summaries).toHaveLength(1);
-      expect(summaries[0].fileId).toBe('f-1');
-      expect(summaries[0].fileName).toBe('spec.md');
-      expect(summaries[0].claimsCount).toBe(1);
-      expect(summaries[0].uploaded).toBe(true);
-      expect(summaries[0].tianwenDocumentId).toBe('doc-1');
-      expect(summaries[0].updatedAt).toBeGreaterThan(0);
-    });
-
     test('deleteHistoryDocument removes only within owner scope', () => {
       expect(store.deleteHistoryDocument('f-1', 'user-b')).toBe(false);
-      expect(store.listHistorySummaries('user-a')).toHaveLength(1);
+      expect(store.listHistoryDocuments({ ownerScope: 'user-a' })).toHaveLength(1);
 
       expect(store.deleteHistoryDocument('f-1', 'user-a')).toBe(true);
-      expect(store.listHistorySummaries('user-a')).toHaveLength(0);
+      expect(store.listHistoryDocuments({ ownerScope: 'user-a' })).toHaveLength(0);
       expect(store.deleteHistoryDocument('f-1', 'user-a')).toBe(false);
     });
     test('supersedeJobsByPath fails older active jobs for the same path', () => {

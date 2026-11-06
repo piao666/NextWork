@@ -364,9 +364,6 @@ contextBridge.exposeInMainWorld('electron', {
     retry: (jobId: string) => ipcRenderer.invoke(KnowledgeAuditIpc.Retry, jobId),
     cancel: (jobId: string) => ipcRenderer.invoke(KnowledgeAuditIpc.Cancel, jobId),
     deleteJob: (jobId: string) => ipcRenderer.invoke(KnowledgeAuditIpc.DeleteJob, jobId),
-    listHistory: () => ipcRenderer.invoke(KnowledgeAuditIpc.ListHistory),
-    deleteHistoryDocument: (fileId: string) =>
-      ipcRenderer.invoke(KnowledgeAuditIpc.DeleteHistoryDocument, fileId),
     onChanged: (callback: (payload: KnowledgeAuditChangedEvent) => void) => {
       const handler = (_event: Electron.IpcRendererEvent, payload: KnowledgeAuditChangedEvent) => {
         callback(payload);

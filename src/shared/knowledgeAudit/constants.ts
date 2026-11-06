@@ -41,10 +41,6 @@ export const KnowledgeAuditIpc = {
   Cancel: 'knowledgeAudit:cancel',
   /** 删除任务及其全部本地痕迹（本地入库列表的“删除”）。 */
   DeleteJob: 'knowledgeAudit:deleteJob',
-  /** 列出本地历史事实缓存文档（管理用）。 */
-  ListHistory: 'knowledgeAudit:listHistory',
-  /** 删除一条本地历史事实缓存（只删本地，不影响天问）。 */
-  DeleteHistoryDocument: 'knowledgeAudit:deleteHistoryDocument',
   /** 主进程 → 渲染进程的状态变更推送。 */
   Changed: 'knowledgeAudit:changed',
 } as const;
@@ -517,18 +513,6 @@ export interface KnowledgeUploadResultItem {
 export interface KnowledgeUploadBatchResult {
   batchId: string;
   results: KnowledgeUploadResultItem[];
-}
-
-/** 本地历史事实缓存的列表项（管理视图，不含事实正文）。 */
-export interface KnowledgeHistoryDocumentView {
-  fileId: string;
-  fileName: string;
-  filePath: string;
-  uploaded: boolean;
-  tianwenDocumentId?: string;
-  /** 缓存的事实条数。 */
-  claimsCount: number;
-  updatedAt: number;
 }
 
 /** 主进程 → 渲染进程变更推送载荷。 */

@@ -7,8 +7,8 @@
  *   两侧事实与冲突判定集中一处展示，蓝白色调；
  *   用户四选一：保留 A、保留 B、保留全部、都不保留；
  * - 上传清单：每批次独立勾选与上传（唯一触发天问上传的入口）；
- * - 本地知识缓存管理：列出/删除本地历史事实缓存
- *   （只删本地，不影响天问已上传文档；已删除文件不再保留缓存）。
+ * - 删除即清理：清单里的「删除」连着任务、关系与本地事实缓存
+ *   一起移除（不再单独展示本地知识缓存；天问已上传文档不受影响）。
  */
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
@@ -18,7 +18,6 @@ import {
   KnowledgeAuditStatus,
   KnowledgeDecisionAction,
   type KnowledgeEvidenceView,
-  type KnowledgeHistoryDocumentView,
   KnowledgeRelationType,
   type KnowledgeRelationView,
 } from '../../../../shared/knowledgeAudit/constants';
@@ -166,11 +165,8 @@ function ConflictFactSide({ label, fact, evidence }: ConflictFactSideProps) {
 export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAuditPanelProps) {
   const audit = window.electron?.knowledgeAudit;
   const [jobs, setJobs] = useState<KnowledgeAuditJobDetail[]>([]);
-  const [historyDocs, setHistoryDocs] = useState<KnowledgeHistoryDocumentView[]>([]);
-  const [historyOpen, setHistoryOpen] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [retryingJobIds, setRetryingJobIds] = useState<Set<string>>(new Set());
-  const [deletingFileId, setDeletingFileId] = useState<string | null>(null);
   const [deletingJobId, setDeletingJobId] = useState<string | null>(null);
 
   const refresh = useCallback(async (): Promise<KnowledgeAuditJobDetail[]> => {
@@ -184,10 +180,6 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
       const details = await Promise.all(active.map((job) => audit.get(job.jobId)));
       const next = details.filter((detail): detail is KnowledgeAuditJobDetail => detail !== null);
       setJobs(next);
-      if (audit.listHistory) {
-        const history = await audit.listHistory();
-        setHistoryDocs(history ?? []);
-      }
       return next;
     } catch {
       // 列表失败静默；onChanged 会再次触发刷新。
@@ -259,7 +251,7 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
   const checkedDeletableJobs = jobs.filter((job) => job.selected && !job.uploaded);
 
   if (!audit) return null;
-  if (jobs.length === 0 && historyDocs.length === 0) return null;
+  if (jobs.length === 0) return null;
 
   const showToast = (message: string) => {
     window.dispatchEvent(new CustomEvent('app:showToast', { detail: message }));
@@ -386,18 +378,6 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
     }
   };
 
-  const handleDeleteHistory = async (fileId: string) => {
-    if (!audit?.deleteHistoryDocument || deletingFileId) return;
-    setDeletingFileId(fileId);
-    try {
-      const result = await audit.deleteHistoryDocument(fileId);
-      showToast(result?.success ? t('knowledgeAuditHistoryDeleted') : t('knowledgeAuditHistoryDeleteFailed'));
-      void refresh();
-    } finally {
-      setDeletingFileId(null);
-    }
-  };
-
   /** 删除任务（含本地事实缓存与关系）—— 本地入库列表的“删除”。 */
   const handleDeleteJob = async (...jobIds: string[]) => {
     if (!audit?.deleteJob || jobIds.length === 0) return;
@@ -451,14 +431,6 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
               {`${t('knowledgeAuditDeleteSelected')} (${checkedDeletableJobs.length})`}
             </button>
           )}
-          <button
-            type="button"
-            onClick={() => setHistoryOpen(v => !v)}
-            className="text-xs text-secondary hover:text-foreground"
-          >
-            {t('knowledgeAuditHistorySectionTitle')}
-            {historyDocs.length > 0 && ` (${historyDocs.length})`}
-          </button>
         </div>
       </div>
 
@@ -731,46 +703,6 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
           </div>
         );
       })}
-
-      {/* 本地知识缓存管理（§6.2：用户可清理本地旧知识，不影响天问） */}
-      {historyOpen && (
-        <div className="mt-2 border-t border-border pt-2">
-          <div className="mb-1 text-[10px] text-secondary">{t('knowledgeAuditHistoryHint')}</div>
-          {historyDocs.length === 0 ? (
-            <div className="text-xs text-secondary">{t('knowledgeAuditHistoryEmpty')}</div>
-          ) : (
-            <div className="max-h-40 space-y-0.5 overflow-y-auto">
-              {historyDocs.map((doc) => (
-                <div
-                  key={doc.fileId}
-                  className="flex items-center gap-2 rounded-lg px-2 py-1 hover:bg-surface"
-                  title={doc.filePath}
-                >
-                  <span className="flex-1 truncate text-xs text-foreground">{doc.fileName}</span>
-                  <span className="shrink-0 text-[10px] text-secondary">
-                    {t('knowledgeAuditHistoryClaimsCount').replace('{count}', String(doc.claimsCount))}
-                  </span>
-                  <span
-                    className={`shrink-0 text-[10px] ${
-                      doc.uploaded ? 'text-emerald-600 dark:text-emerald-400' : 'text-secondary'
-                    }`}
-                  >
-                    {t(doc.uploaded ? 'knowledgeAuditHistoryUploaded' : 'knowledgeAuditHistoryNotUploaded')}
-                  </span>
-                  <button
-                    type="button"
-                    disabled={deletingFileId === doc.fileId}
-                    onClick={() => void handleDeleteHistory(doc.fileId)}
-                    className="shrink-0 rounded border border-border px-1.5 py-0.5 text-[10px] text-secondary hover:bg-surface disabled:opacity-60"
-                  >
-                    {t('knowledgeAuditHistoryDelete')}
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
     </div>
   );
 }

@@ -113,7 +113,6 @@ import type {
   KnowledgeAuditChangedEvent,
   KnowledgeAuditJobDetail,
   KnowledgeAuditJobView,
-  KnowledgeHistoryDocumentView,
   KnowledgeUploadBatchResult,
 } from '../../shared/knowledgeAudit/constants';
 import type {
@@ -1030,8 +1029,6 @@ interface IElectronAPI {
     retry: (jobId: string) => Promise<{ success: boolean; message?: string }>;
     cancel: (jobId: string) => Promise<{ success: boolean; message?: string }>;
     deleteJob: (jobId: string) => Promise<{ success: boolean }>;
-    listHistory: () => Promise<KnowledgeHistoryDocumentView[]>;
-    deleteHistoryDocument: (fileId: string) => Promise<{ success: boolean }>;
     onChanged: (callback: (payload: KnowledgeAuditChangedEvent) => void) => () => void;
   };
   kits: {

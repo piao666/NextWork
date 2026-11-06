@@ -9,7 +9,6 @@
  */
 
 import { ipcMain } from 'electron';
-import fs from 'fs';
 
 import {
   isBlockingRelation,
@@ -202,32 +201,6 @@ export function registerKnowledgeAuditHandlers(deps: KnowledgeAuditHandlerDeps):
     }
     store.updateJob(jobId, { status: KnowledgeAuditStatus.Cancelled });
     return { success: true };
-  });
-
-  // —— 本地历史缓存管理（开发方案 §6.2：用户可清理本地旧知识）——
-
-  ipcMain.handle(KnowledgeAuditIpc.ListHistory, () => {
-    const store = getAuditStore();
-    if (!store) return [];
-    // 已删除文件的缓存不再保留：列出前先清掉本地文件已不存在的缓存行。
-    const ownerScope = getOwnerScope();
-    for (const doc of store.listHistorySummaries(ownerScope)) {
-      if (!fs.existsSync(doc.filePath)) {
-        store.deleteHistoryDocument(doc.fileId, ownerScope);
-        console.log('[KnowledgeAudit] Pruned history cache of deleted file:', doc.fileId);
-      }
-    }
-    return store.listHistorySummaries(ownerScope);
-  });
-
-  ipcMain.handle(KnowledgeAuditIpc.DeleteHistoryDocument, (_event, fileId: string) => {
-    const store = getAuditStore();
-    if (!store) return { success: false };
-    const removed = store.deleteHistoryDocument(fileId, getOwnerScope());
-    if (removed) {
-      console.log('[KnowledgeAudit] Local history cache removed:', fileId);
-    }
-    return { success: removed };
   });
 
   ipcMain.handle(KnowledgeAuditIpc.DeleteJob, (_event, jobId: string) => {
