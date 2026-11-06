@@ -24,6 +24,7 @@ import {
   type KnowledgeEvidenceView,
   type KnowledgeUploadBatchResult,
   type KnowledgeUploadResultItem,
+  type LocalDocumentKnowledge,
   type LocalKnowledgeClaim,
 } from '../../../shared/knowledgeAudit/constants';
 import {
@@ -33,9 +34,12 @@ import {
 } from '../../../shared/knowledgeAudit/constants';
 import { type TianwenConfig, type TianwenUploadResult } from '../../../shared/tianwen/constants';
 import type { KnowledgeAuditModelClient, ModelJudgeInput } from './knowledgeAuditModelClient';
+import {
+  type KnowledgeExtractor,
+  RuleKnowledgeExtractor,
+} from './knowledgeExtractor';
 import { judgeClaimPair } from './localConflictJudge';
 import { parseLocalDocument } from './localDocumentParser';
-import { extractDocumentKnowledge } from './localKnowledgeExtractor';
 import { type KnowledgeDocRef, matchCandidateClaimPairs } from './localKnowledgeMatcher';
 import type { KnowledgeAuditJobRow, KnowledgeAuditStore } from './localKnowledgeStore';
 
@@ -56,6 +60,11 @@ export interface KnowledgeAuditCoordinatorDeps {
    * 模型不可用/超时/非 JSON 时自动降级保留规则结果（§18）。
    */
   modelClient?: KnowledgeAuditModelClient | null;
+  /**
+   * 知识提取能力（§5.2/§8）。缺省 = 纯规则提取器；
+   * 外部可注入自定义实现（如模型/混合提取），协调器只依赖接口。
+   */
+  extractor?: KnowledgeExtractor | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -171,8 +180,12 @@ export class KnowledgeAuditCoordinator {
   private readonly runningBatches = new Set<string>();
   /** 全局执行队列（并发 1，开发方案 §7.4：MVP 限制解析并发 1～2）。 */
   private runChain: Promise<void> = Promise.resolve();
+  /** 知识提取能力（依赖注入，缺省规则提取器）。 */
+  private readonly extractor: KnowledgeExtractor;
 
-  constructor(private readonly deps: KnowledgeAuditCoordinatorDeps) {}
+  constructor(private readonly deps: KnowledgeAuditCoordinatorDeps) {
+    this.extractor = deps.extractor ?? new RuleKnowledgeExtractor();
+  }
 
   // —— 提交 ——
 
@@ -243,7 +256,7 @@ export class KnowledgeAuditCoordinator {
         .listJobs({ ownerScope: this.deps.getOwnerScope(), batchId })
         .filter((job) => !terminalStatuses.has(job.status));
       const parsed = new Map<string, Awaited<ReturnType<typeof parseLocalDocument>>>();
-      const knowledgeByJob = new Map<string, ReturnType<typeof extractDocumentKnowledge>>();
+      const knowledgeByJob = new Map<string, LocalDocumentKnowledge>();
 
       // 阶段 1：hashing + parsing + extracting（并发 1，MVP）。
       for (const job of jobs) {
@@ -275,7 +288,7 @@ export class KnowledgeAuditCoordinator {
   private async runParsingPhases(
     job: KnowledgeAuditJobRow,
     parsed: Map<string, Awaited<ReturnType<typeof parseLocalDocument>>>,
-    knowledgeByJob: Map<string, ReturnType<typeof extractDocumentKnowledge>>,
+    knowledgeByJob: Map<string, LocalDocumentKnowledge>,
   ): Promise<void> {
     const store = this.deps.store;
     try {
@@ -329,7 +342,9 @@ export class KnowledgeAuditCoordinator {
       });
       this.emit(job.jobId, job.batchId, Status.Extracting);
 
-      const knowledge = extractDocumentKnowledge(result.document);
+      // 提取走能力接口（knowledgeExtractor.ts）：mode 参数供外部选择
+      // rules/model/hybrid；当前缺省实现为纯规则提取。
+      const knowledge = await this.extractor.extract({ document: result.document });
       knowledgeByJob.set(job.jobId, knowledge);
 
       // 本地历史事实缓存（§6.2）。
@@ -359,7 +374,7 @@ export class KnowledgeAuditCoordinator {
   private async runComparisonPhases(
     batchId: string,
     jobs: Array<NonNullable<ReturnType<KnowledgeAuditStore['getJob']>>>,
-    knowledgeByJob: Map<string, ReturnType<typeof extractDocumentKnowledge>>,
+    knowledgeByJob: Map<string, LocalDocumentKnowledge>,
     fileHashByJobId: Map<string, string>,
   ): Promise<void> {
     const store = this.deps.store;

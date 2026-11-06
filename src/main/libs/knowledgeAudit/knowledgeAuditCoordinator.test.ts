@@ -13,6 +13,7 @@ import {
 } from '../../../shared/knowledgeAudit/constants';
 import { type TianwenConfig, type TianwenUploadResult } from '../../../shared/tianwen/constants';
 import { KnowledgeAuditCoordinator } from './knowledgeAuditCoordinator';
+import { extractDocumentKnowledge } from './localKnowledgeExtractor';
 import { initializeKnowledgeAuditTables,KnowledgeAuditStore } from './localKnowledgeStore';
 
 describe('knowledgeAuditCoordinator', () => {
@@ -212,6 +213,45 @@ describe('knowledgeAuditCoordinator', () => {
     expect(statuses).toContain(KnowledgeAuditStatus.Parsing);
     expect(statuses).toContain(KnowledgeAuditStatus.Extracting);
     expect(statuses).toContain(KnowledgeAuditStatus.ReadyForSelection);
+  });
+
+  test('extractor dependency replaces the default rule extraction', async () => {
+    const seenDocuments: string[] = [];
+    const coordinatorWithExtractor = new KnowledgeAuditCoordinator({
+      store,
+      getTianwenConfig: () => tianwenConfig,
+      getOwnerScope: () => 'user-a',
+      uploadFileToKb: async (): Promise<TianwenUploadResult> => ({
+        success: true,
+        documentId: 'doc-1',
+      }),
+      notifyChanged: () => undefined,
+      // 注入自定义提取实现（KnowledgeExtractor 接口）：
+      // 协调器不再直接调用 localKnowledgeExtractor 的规则函数。
+      extractor: {
+        extract: async (request) => {
+          seenDocuments.push(request.document.fileName);
+          const knowledge = extractDocumentKnowledge(request.document);
+          // 注入痕迹：证明落库/比较消费的是注入实现的结果。
+          knowledge.summary = `custom:${knowledge.summary}`;
+          return knowledge;
+        },
+      },
+    });
+
+    const filePath = writeFile('injected.md', '# 规范\n\n接口超时时间为60秒。');
+    const result = await coordinatorWithExtractor.submitBatch({
+      filePaths: [filePath],
+      sourceType: KnowledgeAuditSourceType.Manual,
+    });
+    await coordinatorWithExtractor.runBatch(result.batchId);
+
+    expect(seenDocuments).toEqual(['injected.md']);
+    const history = store
+      .listHistoryDocuments({ ownerScope: 'user-a' })
+      .find((row) => row.fileId === result.jobIds[0]);
+    expect(history?.knowledge.summary).toMatch(/^custom:/);
+    expect(store.getJob(result.jobIds[0])?.status).toBe(KnowledgeAuditStatus.ReadyForSelection);
   });
 
   test('submitBatch enforces the batch size cap', async () => {
