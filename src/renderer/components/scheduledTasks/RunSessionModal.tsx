@@ -414,7 +414,7 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
                 return (
                   <React.Fragment key={turn.id}>
                     {turn.userMessage && (
-                      <UserMessageItem message={turn.userMessage} skills={[]} />
+                      <UserMessageItem message={turn.userMessage} skills={[]} showTimestamp={false} />
                     )}
                     {showAssistantBlock && (
                       <AssistantTurnBlock
@@ -425,6 +425,7 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
                         onOpenArtifactPreview={handleOpenArtifactPreview}
                         showTypingIndicator={false}
                         showCopyButtons={true}
+                        showTimestamp={false}
                       />
                     )}
                   </React.Fragment>

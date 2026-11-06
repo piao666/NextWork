@@ -228,7 +228,21 @@ const UserMessageItem: React.FC<{
   /** 以当前时间重发这一条（重跑这一轮）。不传则不显示按钮。 */
   onResend?: (message: CoworkMessage) => void;
   onLocateSelectedText?: (sourceMessageId: string) => void;
-}> = React.memo(({ message, skills, marketplaceKits = [], onReEdit, onResend, onLocateSelectedText }) => {
+  /**
+   * 是否渲染悬停行里的消息时间戳。默认渲染；定时任务运行记录弹窗
+   * （RunSessionModal）传 false —— transient 会话的消息 timestamp 是拉取时刻
+   * 的 Date.now()，显示出来是「打开弹窗的当前时间」（2026-11-06 用户报障）。
+   */
+  showTimestamp?: boolean;
+}> = React.memo(({
+  message,
+  skills,
+  marketplaceKits = [],
+  onReEdit,
+  onResend,
+  onLocateSelectedText,
+  showTimestamp = true,
+}) => {
   const [expandedImage, setExpandedImage] = useState<ImagePreviewSource | null>(null);
   const [, setDescriptionTranslationTick] = useState(0);
   // 市场描述缓存落地后强制重渲染，让技能徽标 tooltip 里出现中文字幕
@@ -407,7 +421,9 @@ const UserMessageItem: React.FC<{
               </div>
               <div className="flex w-fit max-w-full items-center justify-end gap-2 pt-0.5 opacity-0 pointer-events-none transition-opacity duration-200 peer-hover/user-bubble:opacity-100 peer-hover/user-bubble:pointer-events-auto hover:opacity-100 hover:pointer-events-auto has-[:focus-visible]:opacity-100 has-[:focus-visible]:pointer-events-auto">
                 <div className={messageMetaClassName(true, 'right', 'gap-3', 'mt-0')}>
-                  <span className="cowork-user-message-time">{formatMessageDateTime(message.timestamp)}</span>
+                  {showTimestamp && (
+                    <span className="cowork-user-message-time">{formatMessageDateTime(message.timestamp)}</span>
+                  )}
                   {modelLabel && <span>{modelLabel}</span>}
                   {onResend && (
                     <ResendButton onClick={handleResendClick} />

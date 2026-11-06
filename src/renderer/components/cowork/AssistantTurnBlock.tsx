@@ -608,6 +608,8 @@ const AssistantTurnBlock: React.FC<{
    * 的 retrying。
    */
   retryingActivity?: boolean;
+  /** 透传给 AssistantMessageMeta：false 时不渲染消息时间戳（见其注释）。 */
+  showTimestamp?: boolean;
 }> = ({
   turn,
   isPostpaid = false,
@@ -633,6 +635,7 @@ const AssistantTurnBlock: React.FC<{
   suppressedMessageIds = null,
   suppressFailureActivity = false,
   retryingActivity = false,
+  showTimestamp = true,
 }) => {
   const [artifactCardsExpanded, setArtifactCardsExpanded] = useState(false);
   // 过程区（思考过程 + 工具调用）收起状态：流式中恒展开，跑完自动收起一次。
@@ -1344,6 +1347,7 @@ const AssistantTurnBlock: React.FC<{
                 displayOverride={resolveMessageTranslation(deferredMetaTarget.message.id)}
                 onFork={onForkMessage}
                 withTopMargin={false}
+                showTimestamp={showTimestamp}
               />
             )}
             {activityTimeline.length > 0 ? (

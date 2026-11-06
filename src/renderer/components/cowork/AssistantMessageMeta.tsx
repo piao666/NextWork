@@ -92,6 +92,13 @@ const AssistantMessageMeta: React.FC<{
   displayOverride?: string | null;
   onFork?: (messageId: string) => void;
   withTopMargin?: boolean;
+  /**
+   * 是否渲染末尾的消息时间戳。默认渲染；定时任务运行记录弹窗（RunSessionModal）
+   * 传 false —— 那里的会话是 fetchSessionByKey 现拉的 transient 会话，所有消息的
+   * timestamp 都是拉取时刻的 Date.now()，显示出来必然是「打开弹窗的当前时间」
+   * （2026-11-06 用户报障），假数据不如不显示，真实运行时间看弹窗头部的「运行于」。
+   */
+  showTimestamp?: boolean;
 }> = ({
   message,
   turnMetadata,
@@ -101,6 +108,7 @@ const AssistantMessageMeta: React.FC<{
   displayOverride,
   onFork,
   withTopMargin = true,
+  showTimestamp = true,
 }) => {
   const overrideLabel = typeof modelOverride === 'string' ? modelOverride.trim() : '';
   const modelLabel = overrideLabel || getMessageModelLabel(turnMetadata);
@@ -142,7 +150,7 @@ const AssistantMessageMeta: React.FC<{
           <span>{modelLabel}</span>
         </span>
       )}
-      <span>{formatMessageDateTime(message.timestamp)}</span>
+      {showTimestamp && <span>{formatMessageDateTime(message.timestamp)}</span>}
     </div>
   );
 };
