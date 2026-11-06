@@ -956,6 +956,13 @@ const AssistantTurnBlock: React.FC<{
     }
     const normalizedContent = getScheduledReminderDisplayText(rawContent) ?? rawContent;
     const errorKey = getSystemMessageErrorKey(message, normalizedContent);
+    // 定时任务「静默完成」是一条**成功**告知（模型回了 NO_REPLY，run 正常结束），落库
+    // 形态却是 system 消息 → 走了非错误分支的提示图标（icon-NC_icon_tishiL 视觉上是
+    // 警示形状），2026-11-06 用户报障「执行正常为啥展示 warning 的状态」。换成用户
+    // 钦定的绿勾（icon-NC_icon_tianjiawancheng + #06BC64，同 Toast.tsx 那颗）。其余
+    // 非错误 system 消息保持提示图标不动。
+    const isSilentCompletionNotice = !isError
+      && errorKey === CoworkErrorI18nKey.CronSilentCompletion;
     // 429/限流是 errorDetail 里的硬证据：文案或 key 说是余额不足也不认，
     // 交给下面的系统消息渲染走限流那条路（2026-08-10 起由测试钉住）。
     if (isCreditQuotaExhaustedKey(errorKey) && !classifyRateLimitDetail(message.metadata?.errorDetail)) {
@@ -991,11 +998,17 @@ const AssistantTurnBlock: React.FC<{
               style={{ lineHeight: 1 }}
               aria-hidden="true"
             />
-            : <i
-              className="iconfont icon-NC_icon_tishiL flex-shrink-0 text-[16px] text-secondary"
-              style={{ lineHeight: 1 }}
-              aria-hidden="true"
-            />
+            : isSilentCompletionNotice
+              ? <i
+                className="iconfont icon-NC_icon_tianjiawancheng flex-shrink-0 text-[16px] text-[#06BC64]"
+                style={{ lineHeight: 1 }}
+                aria-hidden="true"
+              />
+              : <i
+                className="iconfont icon-NC_icon_tishiL flex-shrink-0 text-[16px] text-secondary"
+                style={{ lineHeight: 1 }}
+                aria-hidden="true"
+              />
           }
           {/* 报错文案走红字，与模型选择器下面的 agentModelInvalidHint 一致
               （2026-09-22 用户要求两处错误提示表现统一）。非错误的 system 消息
