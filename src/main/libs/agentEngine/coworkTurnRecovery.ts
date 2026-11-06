@@ -673,12 +673,35 @@ const MID_SENTENCE_TRUNCATION_ACCEPTABLE_ENDINGS =
 /** 完成态标记 —— 收工总结丢了句号的形态，与 DEFERRED_PROMISE_COMPLETION_MARKERS 同口径。 */
 const MID_SENTENCE_TRUNCATION_COMPLETION_MARKERS =
   /(?:已完成|已全部|已经完成|完成了|搞定了|做好了|已交付|已保存|已生成|已更新|已输出|全部完成|完毕|以上就是|如上所述)/;
+/**
+ * 倒计时提醒句 —— 第三道误伤闸（2026-11-06 客户机 3232「比赛助手」现场，会话
+ * 3feff769，kimi-k3）。
+ *
+ * 现场用户问「半场胜负平哪」，模型一轮就给出完整正确回答，自然收尾停在
+ *   「⏰ 约 15 分钟开赛」「⏰ 13 分钟开赛」
+ * ——末字「赛」是裸汉字，不在 ACCEPTABLE_ENDINGS 里；尾窗又没有完成态标记
+ * ⇒ 误判半句截断 ⇒ 自动重驱。重驱后模型重答一遍，**还是收在「⏰ N 分钟开赛」**
+ * ⇒ 判据每轮都命中 ⇒ 同模型 3 次烧尽（手选态不许换模型）⇒ 弹
+ * 「这一轮自动续写几次仍未推进」的中性提示，且答案被刷了 4 遍（转录 seq
+ * 2966/2968/2970/2972 四轮复跑本判据全为 true；seq 2972 的 thinking 原话
+ * 「系统反复提示中断，但我已经完整回答过这个问题三次了」）。赛事/日程提醒句
+ * 是「停在裸汉字」的**合法收尾**反例，11-04 注释里「完整答案极少停在裸汉字」
+ * 的假设被它打穿。
+ *
+ * 判据取窄：只认「钟表/沙漏符号 + 数量词 + 分钟/小时 + 可选 后/约 + 事件动词」
+ * 的提醒句形态（⏰ 约 15 分钟开赛 / ⏰ 5 小时后截止 / ⏰ 20 分钟后开始）。纯
+ * 「15 分钟」不带事件动词的残片仍按半句截断处理 —— 那更可能是正文写一半
+ * 被掐。与既有两道闸同一取舍：宁可漏判少追一轮，不可给完整答案白追一轮。
+ */
+const MID_SENTENCE_TRUNCATION_COUNTDOWN_MARKERS =
+  /[⏰⏳⏱]\s*(?:约|大概|大约)?\s*\d+\s*(?:分钟|小时|天|seconds?|mins?|hours?|days?)\s*(?:后)?\s*(?:开赛|截止|开始|结束|直播|发车|出发|上课|开会|发售|停止|休市)?/;
 
 export function looksLikeMidSentenceTruncation(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed) return false;
   const tail = trimmed.slice(-MID_SENTENCE_TRUNCATION_TAIL_WINDOW);
   if (MID_SENTENCE_TRUNCATION_COMPLETION_MARKERS.test(tail)) return false;
+  if (MID_SENTENCE_TRUNCATION_COUNTDOWN_MARKERS.test(tail)) return false;
   return !MID_SENTENCE_TRUNCATION_ACCEPTABLE_ENDINGS.test(trimmed.slice(-1));
 }
 

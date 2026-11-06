@@ -6,6 +6,7 @@ import {
   isOfflineNetworkFailure,
   isTurnRecoveryEnabled,
   looksLikeDeferredExecutionPromise,
+  looksLikeMidSentenceTruncation,
   looksLikeUnbackedFileWriteClaim,
   resolveTurnRecoveryDelayMs,
   resolveTurnRecoveryMaxSteps,
@@ -657,5 +658,61 @@ describe('looksLikeUnbackedFileWriteClaim 谎称已落盘', () => {
       + '以上就是全部内容，你可以继续追问细节。';
     expect(long.length).toBeGreaterThan(240);
     expect(looksLikeUnbackedFileWriteClaim(long)).toBe(false);
+  });
+});
+/**
+ * 「半句截断」判据（2026-11-04 客户机 pleec 现场新增，2026-11-06 3232 现场补闸）。
+ *
+ * 1104 现场：零工具轮可见文本 91 字符停在「——这些是 LAP 没有」，stopReason=stop、
+ * 无错误文本，上游断流却干净收流 —— 靠「末字符不是合法收尾」接住。
+ * 1106 现场（会话 3feff769，kimi-k3）：完整答案以「⏰ 约 15 分钟开赛」收尾，
+ * 末字「赛」是裸汉字，同一判据每轮自命中 → 重驱循环烧尽预算 → 弹中性提示、
+ * 答案刷 4 遍。倒计时提醒句因此补成第三道误伤闸。
+ *
+ * 改动 COUNTDOWN_MARKERS 或 ACCEPTABLE_ENDINGS 之前先看这里：正例必须保持
+ * 命中（上游断流形态没有其他信号），反例必须保持放过（完整答案白追一轮
+ * 比漏判更伤）。
+ */
+describe('looksLikeMidSentenceTruncation 半句截断', () => {
+  test('1104 现场两段半句残片都判为截断', () => {
+    expect(looksLikeMidSentenceTruncation(
+      '参照 LAP 的框架逻辑与视觉体系，设计渠道合作伙伴拓展手册（CPP）。'
+      + '框架按渠道业务重构：伙伴开发漏斗、两类渠道权益对照、……——这些是 LAP 没有',
+    )).toBe(true);
+    expect(looksLikeMidSentenceTruncation(
+      '上一轮回复被截断，文件还没落地——现在立即产出。写渠道',
+    )).toBe(true);
+  });
+
+  /** 1106 现场原文：四轮完整答案的收尾，改前全部误命中（转录 seq 2966/2968/2970/2972）。 */
+  test('1106 现场倒计时收尾不再判为截断', () => {
+    expect(looksLikeMidSentenceTruncation(
+      '**一句话：主推「平胜 3.80」，小注防「平平 7.20」，别碰「胜胜 1.98」。**\n\n⏰ 约 15 分钟开赛',
+    )).toBe(false);
+    expect(looksLikeMidSentenceTruncation(
+      '其他两个：平平 7.20 可小注搏冷，胜胜 1.98 是低赔陷阱别碰。\n\n⏰ 13 分钟开赛',
+    )).toBe(false);
+    expect(looksLikeMidSentenceTruncation(
+      '- **别碰：胜胜 1.98** — 市场最低赔是陷阱，悉尼没有这个半场就领先的进攻效率\n\n⏰ 约 15 分钟开赛',
+    )).toBe(false);
+  });
+
+  test('常见倒计时提醒形态都算合法收尾', () => {
+    expect(looksLikeMidSentenceTruncation('竞猜截止提醒 ⏰ 5 小时后截止')).toBe(false);
+    expect(looksLikeMidSentenceTruncation('⏱ 20 minutes after start')).toBe(false);
+    expect(looksLikeMidSentenceTruncation('直播预告：⏰ 3 天后开始直播')).toBe(false);
+  });
+
+  /** 反例闸不能过宽：裸数量词残片不带事件动词，仍按半句截断处理。 */
+  test('裸数量词残片仍判为截断', () => {
+    expect(looksLikeMidSentenceTruncation('比赛将在 15 分钟')).toBe(true);
+    expect(looksLikeMidSentenceTruncation('剩下大约 20 分钟的时间')).toBe(true);
+  });
+
+  test('完成态标记与正常句读收尾不算截断', () => {
+    expect(looksLikeMidSentenceTruncation('分析如下……以上就是全部结论')).toBe(false);
+    expect(looksLikeMidSentenceTruncation('答案是不行。')).toBe(false);
+    expect(looksLikeMidSentenceTruncation('')).toBe(false);
+    expect(looksLikeMidSentenceTruncation('   ')).toBe(false);
   });
 });
