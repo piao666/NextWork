@@ -9,7 +9,7 @@
  * 分类算法在 ./core（由预研原型改写，输入输出见 core/organize.ts、core/place.ts）。
  *
  * 后台行为：
- *   - 自动收录：settings.autoSync 开着时，启动时和之后每 30 秒查一次资料库「本地产物」，
+ *   - 自动收录（默认关）：settings.autoSync 开着时，启动时和之后每 30 秒查一次资料库「本地产物」，
  *     把还没收录过、能读正文的文件复制进来（按来源路径判重）。用户移除过的不再收，除非内容和移除时不同
  *     （AI 又改过）；手动「添加文档」加同一个文件时去掉移除记录。收进来的按本地产物表的 origin 记谁产生的。
  *   - 自动归位：settings.autoPlace 开着、整理过、模型配置可用、没有任务在跑时，加了新文档 3 秒后自动归位；
@@ -66,7 +66,8 @@ const MAX_FILES_PER_ADD = 2000;
 /** 读正文时每读几篇推一次进度（每篇都推会把整份状态发几百次）。 */
 const READ_PROGRESS_EMIT_EVERY = 10;
 
-export const DEFAULT_LOCAL_KB_SETTINGS: LocalKbSettings = { autoSync: true, autoPlace: true };
+/** 自动收录默认关：文档先过冲突检查，放行的由冲突检查侧调 addFiles 加入，不直接从本地产物收。 */
+export const DEFAULT_LOCAL_KB_SETTINGS: LocalKbSettings = { autoSync: false, autoPlace: true };
 
 export interface LocalKbTiming {
   /** 加了新文档后等多久自动归位。 */
