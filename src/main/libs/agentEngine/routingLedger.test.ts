@@ -1,7 +1,8 @@
-import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+
+import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 
 /**
  * routingLedger contract (docs/复杂度路由/分类台账设计.md):
@@ -175,6 +176,8 @@ describe('readLastRoutingVerdictBySession', () => {
     expect(readLastRoutingVerdictBySession('s-inherit')).toEqual({
       classification: { category: 'chitchat', complexity: 'simple' },
       tier: 'default',
+      latestTs: '2026-09-13T15:30:00+08:00',
+      latestPrompt: '当前请求',
     });
   });
 
@@ -190,6 +193,8 @@ describe('readLastRoutingVerdictBySession', () => {
     expect(readLastRoutingVerdictBySession('s-tier-strong')).toEqual({
       classification: null,
       tier: 'strong',
+      latestTs: '2026-09-13T15:30:00+08:00',
+      latestPrompt: '当前请求',
     });
   });
 
@@ -198,6 +203,8 @@ describe('readLastRoutingVerdictBySession', () => {
     expect(readLastRoutingVerdictBySession('s-allnull')).toEqual({
       classification: null,
       tier: 'default',
+      latestTs: '2026-09-13T15:30:00+08:00',
+      latestPrompt: '当前请求',
     });
   });
 
@@ -205,6 +212,32 @@ describe('readLastRoutingVerdictBySession', () => {
     expect(readLastRoutingVerdictBySession('no-such')).toEqual({
       classification: null,
       tier: null,
+      latestTs: null,
+      latestPrompt: null,
+    });
+  });
+
+  test('B1：latestTs / latestPrompt 与 tier 取自同一最新行（错位时由调用方据此判断）', () => {
+    appendRoutingLedgerEntry(makeEntry({
+      sessionId: 's-aligned',
+      ts: '2026-09-13T10:00:00+08:00',
+      input: { recentUserMessages: ['更早的提问', '帮我做一份季度报告'] },
+      result: { category: 'writing:draft', complexity: 'simple' },
+      tier: 'strong',
+    }));
+    appendRoutingLedgerEntry(makeEntry({
+      sessionId: 's-aligned',
+      ts: '2026-09-13T11:00:00+08:00',
+      input: { recentUserMessages: ['帮我做一份季度报告', '今天星期几'] },
+      result: null,
+      nullReason: 'timeout',
+      tier: 'default',
+    }));
+    expect(readLastRoutingVerdictBySession('s-aligned')).toEqual({
+      classification: { category: 'writing:draft', complexity: 'simple' },
+      tier: 'default',
+      latestTs: '2026-09-13T11:00:00+08:00',
+      latestPrompt: '今天星期几',
     });
   });
 });

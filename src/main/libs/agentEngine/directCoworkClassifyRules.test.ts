@@ -24,8 +24,8 @@ describe('matchClassificationRules · greeting', () => {
       const hit = matchClassificationRules({ prompt, inheritedClassification: null });
       expect(hit).toEqual({
         ruleId: 'greeting',
-        category: 'chitchat',
-        complexity: 'simple',
+        classification: { category: 'chitchat', complexity: 'simple' },
+        tierFloor: null,
         inherited: false,
       });
     },
@@ -46,8 +46,8 @@ describe('matchClassificationRules · short-anaphora 继承', () => {
       const hit = matchClassificationRules({ prompt, inheritedClassification: prior });
       expect(hit).toEqual({
         ruleId: 'short-anaphora',
-        category: 'code:debugging',
-        complexity: 'complex',
+        classification: { category: 'code:debugging', complexity: 'complex' },
+        tierFloor: null,
         inherited: true,
       });
     },
@@ -63,8 +63,8 @@ describe('matchClassificationRules · short-anaphora 继承', () => {
       matchClassificationRules({ prompt: '继续', inheritedClassification: null, inheritedTier: 'strong' }),
     ).toEqual({
       ruleId: 'short-anaphora-tier',
-      category: 'inherited:strong',
-      complexity: 'complex',
+      classification: null,
+      tierFloor: 'strong',
       inherited: true,
     });
   });
@@ -78,8 +78,8 @@ describe('matchClassificationRules · short-anaphora 继承', () => {
       }),
     ).toEqual({
       ruleId: 'short-anaphora-tier',
-      category: 'inherited:strong',
-      complexity: 'complex',
+      classification: null,
+      tierFloor: 'strong',
       inherited: true,
     });
   });
@@ -111,6 +111,125 @@ describe('matchClassificationRules · short-anaphora 继承', () => {
         inheritedClassification: { category: '', complexity: 'simple' },
       }),
     ).toBeNull();
+  });
+
+  test('B1：前轮 L2 判 simple 但 tier=strong（被 L3 强升）→ 保留真实分类 + 携带 strong 下限，不改写成 complex', () => {
+    expect(
+      matchClassificationRules({
+        prompt: '继续',
+        inheritedClassification: { category: 'writing:draft', complexity: 'simple' },
+        inheritedTier: 'strong',
+      }),
+    ).toEqual({
+      ruleId: 'short-anaphora',
+      classification: { category: 'writing:draft', complexity: 'simple' },
+      tierFloor: 'strong',
+      inherited: true,
+    });
+  });
+
+  test('B1：前轮 tier=default → 分类照常继承，不带下限', () => {
+    expect(
+      matchClassificationRules({
+        prompt: '继续',
+        inheritedClassification: { category: 'qa:knowledge', complexity: 'medium' },
+        inheritedTier: 'default',
+      })?.tierFloor,
+    ).toBeNull();
+  });
+
+  test('B1：规则命中的 category 永远是合法类别，不再出现 inherited:strong', () => {
+    const hits = [
+      matchClassificationRules({ prompt: '继续', inheritedClassification: null, inheritedTier: 'strong' }),
+      matchClassificationRules({ prompt: '你好', inheritedClassification: null, inheritedTier: 'strong' }),
+    ];
+    for (const hit of hits) {
+      expect(hit?.classification?.category ?? null).not.toBe('inherited:strong');
+    }
+  });
+
+  test('B1：问候不受前轮 strong 影响（绝不因之前 strong 升档）', () => {
+    const hit = matchClassificationRules({
+      prompt: '你好',
+      inheritedClassification: { category: 'code:debugging', complexity: 'complex' },
+      inheritedTier: 'strong',
+    });
+    expect(hit?.ruleId).toBe('greeting');
+    expect(hit?.tierFloor).toBeNull();
+  });
+
+  describe('B1：继承 strong 下限的新鲜度两道门', () => {
+    const inherited = { category: 'writing:draft', complexity: 'simple' };
+    const NOW = Date.parse('2026-11-06T12:00:00+08:00');
+
+    test('门①：间隔未超 60 分钟 → 保留 strong 下限', () => {
+      const hit = matchClassificationRules({
+        prompt: '继续',
+        inheritedClassification: inherited,
+        inheritedTier: 'strong',
+        latestTs: '2026-11-06T11:30:00+08:00',
+        nowMs: NOW,
+      });
+      expect(hit?.tierFloor).toBe('strong');
+      expect(hit?.classification).toEqual(inherited);
+    });
+
+    test('门①：间隔超过 60 分钟 → 丢下限，分类照常继承', () => {
+      const hit = matchClassificationRules({
+        prompt: '继续',
+        inheritedClassification: inherited,
+        inheritedTier: 'strong',
+        latestTs: '2026-11-06T10:30:00+08:00',
+        nowMs: NOW,
+      });
+      expect(hit?.tierFloor).toBeNull();
+      expect(hit?.classification).toEqual(inherited);
+    });
+
+    test('门①：过时且无可继承分类 → 整条规则不命中（落模型）', () => {
+      expect(
+        matchClassificationRules({
+          prompt: '继续',
+          inheritedClassification: null,
+          inheritedTier: 'strong',
+          latestTs: '2026-11-05T12:00:00+08:00',
+          nowMs: NOW,
+        }),
+      ).toBeNull();
+    });
+
+    test('门②：前一轮提问是轻交互（今天星期几）→ 丢下限', () => {
+      const hit = matchClassificationRules({
+        prompt: '继续',
+        inheritedClassification: inherited,
+        inheritedTier: 'strong',
+        latestTs: '2026-11-06T11:58:00+08:00',
+        latestPrompt: '今天星期几？',
+        nowMs: NOW,
+      });
+      expect(hit?.tierFloor).toBeNull();
+    });
+
+    test('门②：前一轮提问是真任务 → 保留下限', () => {
+      const hit = matchClassificationRules({
+        prompt: '继续',
+        inheritedClassification: inherited,
+        inheritedTier: 'strong',
+        latestTs: '2026-11-06T11:58:00+08:00',
+        latestPrompt: '帮我做一份季度总结报告',
+        nowMs: NOW,
+      });
+      expect(hit?.tierFloor).toBe('strong');
+    });
+
+    test('缺时间戳 / nowMs / 前轮原文 → 两道门都不生效（旧行为）', () => {
+      const hit = matchClassificationRules({
+        prompt: '继续',
+        inheritedClassification: inherited,
+        inheritedTier: 'strong',
+      });
+      expect(hit?.tierFloor).toBe('strong');
+    });
   });
 });
 

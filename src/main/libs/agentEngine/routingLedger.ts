@@ -42,8 +42,11 @@ export type RoutingLedgerUpgrade = {
    * (isLongTaskShaped) overrode a NON-null verdict that said simple/medium
    * (2026-09-28). Kept separate from 'null-fallback' on purpose: that one
    * means "the classifier failed", this one means "the classifier answered
-   * and was overruled" — two different defects to fix. */
-  via: 'engine-route' | 'direct-route' | 'null-fallback' | 'vision' | 'long-task-shape';
+   * and was overruled" — two different defects to fix.
+   * 'l1-tier-floor' = an explicit-continuation turn inherited the previous
+   * task's strong tier as a FLOOR (B1, 2026-11-06); the L2 complexity, when
+   * present, is kept untouched. */
+  via: 'engine-route' | 'direct-route' | 'null-fallback' | 'vision' | 'long-task-shape' | 'l1-tier-floor';
 };
 
 export type RoutingLedgerEntry = {
@@ -344,6 +347,10 @@ export function readLastRoutingVerdictBySession(
 ): {
   classification: { category: string; complexity: string } | null;
   tier: 'strong' | 'default' | null;
+  /** B1：最新一行的时间戳（ISO），与 `tier` 同一行，供调用方判断承接是否过旧。 */
+  latestTs: string | null;
+  /** B1：最新一行的「当前请求」原文，供调用方判断前一轮是否轻交互。 */
+  latestPrompt: string | null;
 } {
   const entries = readRecentRoutingLedgerBySession(sessionId, 5);
   let classification: { category: string; complexity: string } | null = null;
@@ -353,5 +360,12 @@ export function readLastRoutingVerdictBySession(
       break;
     }
   }
-  return { classification, tier: entries[0]?.tier ?? null };
+  const latest = entries[0];
+  const prompts = latest?.input?.recentUserMessages;
+  return {
+    classification,
+    tier: latest?.tier ?? null,
+    latestTs: latest?.ts ?? null,
+    latestPrompt: Array.isArray(prompts) && prompts.length ? prompts[prompts.length - 1] : null,
+  };
 }

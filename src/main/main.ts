@@ -13192,16 +13192,23 @@ if (sessionAgentId !== 'main') {
           prompt,
           inheritedClassification: anaphoraLedgerVerdict?.classification ?? null,
           inheritedTier: anaphoraLedgerVerdict?.tier ?? null,
+          latestTs: anaphoraLedgerVerdict?.latestTs ?? null,
+          latestPrompt: anaphoraLedgerVerdict?.latestPrompt ?? null,
+          nowMs: Date.now(),
         });
         if (classifyRuleHit) {
-          classification = {
-            category: classifyRuleHit.category,
-            complexity: classifyRuleHit.complexity,
-          };
+          classification = classifyRuleHit.classification
+            ? {
+                category: classifyRuleHit.classification.category,
+                complexity: classifyRuleHit.classification.complexity,
+              }
+            : null;
           console.log(
             `[CoworkDirect] classify #${requestId} session=${sessionId} ` +
-            `result=${classification.category}/${classification.complexity} ` +
-            `rule=${classifyRuleHit.ruleId} took=0ms`,
+            `result=${classification ? `${classification.category}/${classification.complexity}` : 'null'} ` +
+            `rule=${classifyRuleHit.ruleId}` +
+            (classifyRuleHit.tierFloor ? ` tierFloor=${classifyRuleHit.tierFloor}` : '') +
+            ' took=0ms',
           );
         } else {
           const classifyStartedAt = Date.now();
@@ -13278,7 +13285,7 @@ if (sessionAgentId !== 'main') {
         || resolveDefaultAgentModelRef();
       const userPickedModel = Boolean(requestModelOverride) && requestModelOverride !== agentDefaultModelRef;
       let directRouteUpgraded = false;
-      let directRouteVia: 'direct-route' | 'null-fallback' | 'long-task-shape' = 'direct-route';
+      let directRouteVia: 'direct-route' | 'null-fallback' | 'long-task-shape' | 'l1-tier-floor' = 'direct-route';
       if (routeTierEnabled && !userPickedModel) {
         const wantsStrongTier = classification !== null
           && (classification.complexity === 'complex' || classification.complexity === 'reasoning');
@@ -13302,7 +13309,8 @@ if (sessionAgentId !== 'main') {
         const longTaskShapeHit = isLongTaskShaped(prompt);
         const nullTierFallback = !classification && !classifyRuleHit
           && (longTaskShapeHit || nullInheritedTier === 'strong');
-        const wantsStrongTierForTurn = wantsStrongTier || nullTierFallback || longTaskShapeHit;
+        const wantsStrongTierForTurn = wantsStrongTier || nullTierFallback || longTaskShapeHit
+          || classifyRuleHit?.tierFloor === 'strong';
         if (
           wantsStrongTierForTurn
           && !!strongTierModel
@@ -13317,6 +13325,7 @@ if (sessionAgentId !== 'main') {
           turnModelId = strongTierModel;
           directRouteUpgraded = true;
           if (nullTierFallback) directRouteVia = 'null-fallback';
+          else if (!wantsStrongTier && classifyRuleHit?.tierFloor === 'strong') directRouteVia = 'l1-tier-floor';
           else if (!wantsStrongTier) directRouteVia = 'long-task-shape';
           const directDimensionTrace = directDimension && directDimension !== 'general'
             ? ` dim=${directDimension}/${DIMENSION_LABEL[directDimension]}`
@@ -13357,7 +13366,7 @@ if (sessionAgentId !== 'main') {
           // Phase 3：与引擎侧台账同字段同语义（缺省 = 维度未参与；'general' =
           // 参与了但 category 无对应维度）。两处写入点必须同步。
           dimension: directDimension ?? undefined,
-          nullReason: classifyNullReason(classification, classifyTookMs, classifyTimeoutMs),
+          nullReason: classifyRuleHit ? null : classifyNullReason(classification, classifyTookMs, classifyTimeoutMs),
           // Ledger records the classifier that actually produced the verdict
           // (the winning race leg); an all-null race keeps the primary —
           // that is the leg whose timeout the row's tookMs measures.

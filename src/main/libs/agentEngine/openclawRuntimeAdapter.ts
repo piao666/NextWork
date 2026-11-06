@@ -9356,15 +9356,20 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           prompt,
           inheritedClassification: anaphoraLedgerVerdict?.classification ?? null,
           inheritedTier: anaphoraLedgerVerdict?.tier ?? null,
+          latestTs: anaphoraLedgerVerdict?.latestTs ?? null,
+          latestPrompt: anaphoraLedgerVerdict?.latestPrompt ?? null,
+          nowMs: Date.now(),
         });
         if (tierClassifyRuleHit) {
           // Rule hit never called a model — empty model keeps the ledger's
           // model field on the primary leg (the id set above).
           tierClassifyPromise = Promise.resolve({
-            classification: {
-              category: tierClassifyRuleHit.category,
-              complexity: tierClassifyRuleHit.complexity,
-            },
+            classification: tierClassifyRuleHit.classification
+              ? {
+                  category: tierClassifyRuleHit.classification.category,
+                  complexity: tierClassifyRuleHit.classification.complexity,
+                }
+              : null,
             model: '',
           });
         } else {
@@ -9597,11 +9602,14 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         && (longTaskShapeHit
             || (nullInheritedTier === 'strong' && !isLightInteractionShaped(prompt)));
       /** 本轮最终要求的档位：分类判决、null 兜底、长任务硬规则三者取并集。 */
-      const wantsStrongTierForTurn = wantsStrongTier || nullTierFallback || longTaskShapeHit;
+      const wantsStrongTierForTurn = wantsStrongTier || nullTierFallback || longTaskShapeHit
+        || tierClassifyRuleHit?.tierFloor === 'strong';
       /** 升档来源，进台账（vision 路由优先级更高，见下面 upgradeTrail）。 */
-      const strongTierVia: 'engine-route' | 'null-fallback' | 'long-task-shape' = wantsStrongTier
+      const strongTierVia: 'engine-route' | 'null-fallback' | 'long-task-shape' | 'l1-tier-floor' = wantsStrongTier
         ? 'engine-route'
-        : (!classification && !tierClassifyRuleHit ? 'null-fallback' : 'long-task-shape');
+        : tierClassifyRuleHit?.tierFloor === 'strong'
+          ? 'l1-tier-floor'
+          : (!classification && !tierClassifyRuleHit ? 'null-fallback' : 'long-task-shape');
       // Upgrade target comes from the STRONG CHAIN HEAD (2026-09-21), no
       // longer the frozen DIRECT_STRONG_TIER_MODEL constant — a product
       // reorder of the chain now decides which model complex turns actually
@@ -9710,7 +9718,9 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         // **direct 通道刻意不写这个字段**：direct 侧不下发插件索引，缺省即「未参与」
         // —— 与 skillId 同口径，别照着「两处必须同步」去补。
         pluginIds: classifyPluginIds,
-        nullReason: classifyNullReason(classification, classifyTookMs, tierClassifyTimeoutMs),
+        nullReason: tierClassifyRuleHit
+          ? null
+          : classifyNullReason(classification, classifyTookMs, tierClassifyTimeoutMs),
         // 2026-11-04 费用最小记账：本轮竞速实际发出的腿数（含全灭补跑腿）与单腿
         // 请求 body 字节数。三腿都计费、败腿 token 照付，但金额原本只能查服务商
         // 账单 —— 这两个字段把「每轮付几条腿的钱」变成台账可观测（分析文档 §2.4
