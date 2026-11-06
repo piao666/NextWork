@@ -3,8 +3,9 @@
  *
  * - 多批次全量展示：所有未完成/未上传的检测任务按批次分组，
  *   新提交批次不会“顶掉”旧批次（任务仍参与比较，UI 始终可见）；
- * - 冲突确认卡片：文档 A / 文档 B 双栏对照（事实 + 证据），
- *   蓝白色调；用户四选一：保留 A、保留 B、保留全部、都不保留；
+ * - 冲突确认卡片：先见文档 A / 文档 B（名称），再见「冲突详情」，
+ *   两侧事实与冲突判定集中一处展示，蓝白色调；
+ *   用户四选一：保留 A、保留 B、保留全部、都不保留；
  * - 上传清单：每批次独立勾选与上传（唯一触发天问上传的入口）；
  * - 本地知识缓存管理：列出/删除本地历史事实缓存
  *   （只删本地，不影响天问已上传文档；已删除文件不再保留缓存）。
@@ -99,39 +100,53 @@ interface ConflictGroup {
   members: KnowledgeRelationView[];
 }
 
-/** 冲突卡片中单个文档侧（文档 A / 文档 B）的内容展示。 */
+/** 冲突卡片中单个文档侧（文档 A / 文档 B）的身份展示：先见文档，名称与状态小标签。 */
 interface ConflictDocSideProps {
   /** 侧标签（文档 A / 文档 B）。 */
   label: string;
   fileName: string;
   /** 文件名旁的状态小标签。 */
   badges?: Array<{ text: string; className: string; title?: string }>;
+}
+
+function ConflictDocSide({ label, fileName, badges = [] }: ConflictDocSideProps) {
+  return (
+    <div className="flex min-w-0 items-center gap-1.5 rounded-lg border border-primary/25 bg-primary/5 px-2 py-1.5">
+      <span className="shrink-0 rounded bg-primary px-1.5 py-0.5 text-[10px] font-medium text-white">
+        {label}
+      </span>
+      <span className="min-w-0 truncate text-xs font-medium text-foreground" title={fileName}>
+        {fileName}
+      </span>
+      {badges.map((badge) => (
+        <span key={badge.text} className={`shrink-0 text-[10px] ${badge.className}`} title={badge.title}>
+          {badge.text}
+        </span>
+      ))}
+    </div>
+  );
+}
+
+/** 冲突详情中的单侧事实（文档 A / 文档 B）：事实值 + 原文证据，列与其上方所属文档对齐。 */
+interface ConflictFactSideProps {
+  /** 侧标签（文档 A / 文档 B）。 */
+  label: string;
   /** 该侧的事实值（关键结论）。 */
   fact?: string;
   /** 该侧的原文证据片段。 */
   evidence: KnowledgeEvidenceView[];
 }
 
-function ConflictDocSide({ label, fileName, badges = [], fact, evidence }: ConflictDocSideProps) {
+function ConflictFactSide({ label, fact, evidence }: ConflictFactSideProps) {
   return (
-    <div className="rounded-lg border border-primary/25 bg-primary/5 p-2">
-      <div className="flex items-center gap-1.5">
-        <span className="shrink-0 rounded bg-primary px-1.5 py-0.5 text-[10px] font-medium text-white">
+    <div className="min-w-0">
+      <div className="flex items-center gap-1">
+        <span className="shrink-0 rounded bg-primary/10 px-1 py-0.5 text-[10px] font-medium text-primary">
           {label}
         </span>
-        <span className="min-w-0 truncate text-xs font-medium text-foreground" title={fileName}>
-          {fileName}
-        </span>
-        {badges.map((badge) => (
-          <span key={badge.text} className={`shrink-0 text-[10px] ${badge.className}`} title={badge.title}>
-            {badge.text}
-          </span>
-        ))}
+        <span className="shrink-0 text-[11px] text-secondary">{t('knowledgeAuditFactValueLabel')}</span>
       </div>
-      <div className="mt-1.5 text-xs text-foreground">
-        <span className="text-secondary">{t('knowledgeAuditFactValueLabel')}</span>
-        <span className="ml-1 font-medium">{fact ?? '—'}</span>
-      </div>
+      <div className="mt-1 break-words text-xs font-medium text-foreground">{fact ?? '—'}</div>
       {evidence.length > 0 && (
         <div className="mt-1">
           <div className="text-[11px] text-secondary">{t('knowledgeAuditEvidence')}</div>
@@ -447,7 +462,7 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
         </div>
       </div>
 
-      {/* 冲突确认卡片：文档 A / 文档 B 双栏对照 + 冲突详情 + 蓝白色四选一操作 */}
+      {/* 冲突确认卡片：先见文档 A / 文档 B，再见冲突详情（蓝白色四选一操作） */}
       {conflictGroups.length > 0 && (
         <div className="mb-2 space-y-2">
           {conflictGroups.length >= 2 && (
@@ -460,13 +475,14 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
               key={group.topic}
               className="rounded-lg border border-primary/25 bg-primary/5 p-2.5"
             >
-              <div className="mb-1.5 flex items-center gap-2 border-b border-primary/15 pb-1.5">
-                <span className="text-xs text-secondary">{t('knowledgeAuditConflictTopic')}</span>
-                <span className="max-w-[16rem] truncate text-xs font-medium text-primary">
-                  {group.topic}
-                </span>
-                <span className="text-[10px] text-secondary">{group.members.length}</span>
-              </div>
+              {group.members.length > 1 && (
+                <div className="mb-2 text-[10px] text-secondary">
+                  {t('knowledgeAuditConflictGroupMemberCount').replace(
+                    '{count}',
+                    String(group.members.length),
+                  )}
+                </div>
+              )}
               {group.members.map((relation) => {
                 const leftUploadable = sideUploadable(relation.jobId);
                 const rightUploaded = !relation.rightIsHistory
@@ -477,17 +493,7 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
                 );
                 return (
                   <div key={relation.relationId} className="mb-3 last:mb-0">
-                    {/* 冲突详情：关系类型 + 置信度 + 判定理由 */}
-                    <div className="mb-1.5 flex flex-wrap items-center gap-2 text-xs">
-                      <span className="rounded bg-primary/10 px-1.5 py-0.5 font-medium text-primary">
-                        {t(RELATION_LABEL_KEYS[relation.relationType] ?? 'knowledgeAuditRelationUncertain')}
-                      </span>
-                      <span className="text-secondary">{confidenceLabel}</span>
-                      {relation.reason && (
-                        <span className="flex-1 text-secondary opacity-80">{relation.reason}</span>
-                      )}
-                    </div>
-                    {/* 文档 A / 文档 B：双侧事实与证据对照 */}
+                    {/* 先见文档：文档 A / 文档 B 身份（名称 + 状态小标签） */}
                     <div className="grid grid-cols-2 gap-2">
                       <ConflictDocSide
                         label={t('knowledgeAuditDocA')}
@@ -497,8 +503,6 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
                             ? [{ text: t('knowledgeAuditSideCurrent'), className: 'text-primary' }]
                             : []
                         }
-                        fact={relation.leftValue}
-                        evidence={relation.leftEvidence}
                       />
                       <ConflictDocSide
                         label={t('knowledgeAuditDocB')}
@@ -511,9 +515,47 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
                             ? [{ text: t('knowledgeAuditStatusUploaded'), className: 'text-emerald-600 dark:text-emerald-400' }]
                             : []),
                         ]}
-                        fact={relation.rightValue}
-                        evidence={relation.rightEvidence}
                       />
+                    </div>
+                    {/* 再见冲突详情：主题 + 两侧事实 + 冲突判定，全部集中在此展示 */}
+                    <div className="mt-1.5 rounded-lg border border-primary/20 bg-surface px-2 py-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="shrink-0 rounded bg-primary px-1.5 py-0.5 text-[10px] font-medium text-white">
+                          {t('knowledgeAuditConflictDetails')}
+                        </span>
+                        <span className="shrink-0 text-[11px] text-secondary">
+                          {t('knowledgeAuditConflictTopic')}
+                        </span>
+                        <span
+                          className="min-w-0 flex-1 truncate text-[11px] font-medium text-primary"
+                          title={group.topic}
+                        >
+                          {group.topic}
+                        </span>
+                      </div>
+                      {/* 两侧事实与证据，列与上方所属文档对齐 */}
+                      <div className="mt-1.5 grid grid-cols-2 gap-2">
+                        <ConflictFactSide
+                          label={t('knowledgeAuditDocA')}
+                          fact={relation.leftValue}
+                          evidence={relation.leftEvidence}
+                        />
+                        <ConflictFactSide
+                          label={t('knowledgeAuditDocB')}
+                          fact={relation.rightValue}
+                          evidence={relation.rightEvidence}
+                        />
+                      </div>
+                      {/* 冲突判定：关系类型 + 置信度 + 判定理由 */}
+                      <div className="mt-1.5 flex flex-wrap items-center gap-2 border-t border-primary/15 pt-1.5 text-xs">
+                        <span className="shrink-0 rounded bg-primary/10 px-1.5 py-0.5 font-medium text-primary">
+                          {t(RELATION_LABEL_KEYS[relation.relationType] ?? 'knowledgeAuditRelationUncertain')}
+                        </span>
+                        <span className="shrink-0 text-secondary">{confidenceLabel}</span>
+                        {relation.reason && (
+                          <span className="min-w-0 flex-1 text-secondary opacity-80">{relation.reason}</span>
+                        )}
+                      </div>
                     </div>
                     {/* 四选一：保留 A / 保留 B / 保留全部 / 都不保留（蓝白色调） */}
                     <div className="mt-2 flex flex-wrap gap-1.5">
