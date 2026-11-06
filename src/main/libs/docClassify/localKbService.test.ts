@@ -765,6 +765,36 @@ describe('removal marks', () => {
     expect(readSaved(h.rootDir)).toMatchObject({ removedSourcePaths: [], removedSourceHashes: {} });
   });
 
+  test('agent output added through addFiles stays out after removal until its content changes', () => {
+    const src = tmpDir('localkb-src-');
+    const [a] = writeSources(src, { 'a.md': '第一版' });
+    const h = makeService();
+    const byAgent = () => LocalKbDocOrigin.Agent;
+    expect(h.service.addFiles([a], byAgent).added).toBe(1);
+    h.service.removeDocument(docByName(h, 'a.md').id);
+
+    expect(h.service.addFiles([a], byAgent)).toEqual({ added: 0, skipped: 1, failed: [] });
+    expect(h.service.getState().documents).toHaveLength(0);
+    expect(readSaved(h.rootDir).removedSourcePaths).toEqual([a]);
+
+    fs.writeFileSync(a, 'AI 改过的第二版');
+    expect(h.service.addFiles([a], byAgent).added).toBe(1);
+    expect(docByName(h, 'a.md').origin).toBe(LocalKbDocOrigin.Agent);
+    expect(readSaved(h.rootDir)).toMatchObject({ removedSourcePaths: [], removedSourceHashes: {} });
+  });
+
+  test('a removed agent file the user adds by hand comes back', () => {
+    const src = tmpDir('localkb-src-');
+    const [a] = writeSources(src, { 'a.md': '一' });
+    const h = makeService();
+    h.service.addFiles([a], () => LocalKbDocOrigin.Agent);
+    h.service.removeDocument(docByName(h, 'a.md').id);
+
+    expect(h.service.addFiles([a], () => LocalKbDocOrigin.User).added).toBe(1);
+    expect(docByName(h, 'a.md').origin).toBe(LocalKbDocOrigin.User);
+    expect(readSaved(h.rootDir)).toMatchObject({ removedSourcePaths: [], removedSourceHashes: {} });
+  });
+
   test('a source deleted before removal is marked with the copy\'s content', () => {
     const src = tmpDir('localkb-src-');
     const [a] = writeSources(src, { 'a.md': '一' });

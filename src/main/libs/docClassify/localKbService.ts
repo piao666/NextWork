@@ -215,6 +215,7 @@ export class LocalKbService {
   /**
    * 复制文件进本地知识库；传文件夹时递归收集里面支持的文档。加进来了才存盘、推送，并排自动归位。
    * originOf 给出谁产生的，默认是用户自己加的。
+   * 用户加的照常加入，并清掉移除标记；agent 产生的按删除规则处理：用户移除过、内容没变的跳过，内容变了才重新收。
    */
   addFiles(paths: string[], originOf?: (sourcePath: string) => LocalKbDocOrigin): LocalKbAddResult {
     return this.addFilesWithFailures(paths, originOf).result;
@@ -234,6 +235,12 @@ export class LocalKbService {
     for (const src of files) {
       try {
         const st = fs.statSync(src);
+        const origin = originOf(src);
+        // Agent output the user removed stays out until its content changes; only a manual add brings it back.
+        if (origin === LocalKbDocOrigin.Agent && removed.has(src) && !this.removedSourceChanged(src, st)) {
+          result.skipped += 1;
+          continue;
+        }
         const baseName = path.basename(src);
         // Same content already here (any name, any source folder): skip.
         const contentHash = hashFile(src);
@@ -256,7 +263,7 @@ export class LocalKbService {
           sizeBytes: st.size,
           contentHash,
           addedAt: Date.now(),
-          origin: originOf(src),
+          origin,
           status: LocalKbDocStatus.New,
           eventId: null,
           type: '',
