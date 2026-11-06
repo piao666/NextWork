@@ -49,6 +49,16 @@ export type RouteTurnSkillOptions = {
    *   - 不改变返回值：传与不传，函数返回值必须完全一致。
    */
   onAttempt?: (attempt: SkillRouteAttempt) => void;
+  /**
+   * Stage2「空终选兜底」开关（2026-11-06 裁决：**默认关**）。
+   *
+   * 未传时读环境变量 `NEXTWORK_STAGE2_EMPTY_FALLBACK`（只有 `1` 为开）；显式传值
+   * 优先于环境变量。默认关的理由：兜底会把 Stage2 的合法 none 改写成「shortlist
+   * 第一名」，改变 native 臂的语义 —— 灰度对照（Laya 替 Stage2 终选、native 作
+   * 超时/报错兜底）要求 native 臂恒为「原生 Stage2」，不能被它悄悄抬高技能触发率。
+   * 需要复现 2026-11-03 P3 跑批行为的测试，显式传 `true` 即可。
+   */
+  stage2EmptyFallback?: boolean;
 };
 
 export type ShortlistTurnSkillsOptions = Omit<RouteTurnSkillOptions, 'candidates'> & {
@@ -82,6 +92,18 @@ export type TurnSkillRouteFallback = typeof TurnSkillRouteFallback[keyof typeof 
 
 /** 兜底接管时写进 trace 的 errorClass（status 仍是 `no_match`，两者合起来读）。 */
 const STAGE2_EMPTY_FALLBACK_ERROR_CLASS = 'stage2_empty_fallback';
+
+/** 兜底开关的环境变量名；只有精确值 `1` 才开。 */
+export const STAGE2_EMPTY_FALLBACK_ENV = 'NEXTWORK_STAGE2_EMPTY_FALLBACK';
+
+/** 解析兜底开关：显式选项优先，其次环境变量；都没给 = 关（默认关）。 */
+export function isStage2EmptyFallbackEnabled(
+  explicit?: boolean,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (typeof explicit === 'boolean') return explicit;
+  return (env[STAGE2_EMPTY_FALLBACK_ENV] ?? '').trim() === '1';
+}
 
 /**
  * 兜底腿的最小剩余预算。低于它就不再开下一腿。
@@ -186,6 +208,109 @@ type RouterAttempt = {
   errorClass: string | null;
 };
 
+/**
+ * 阶段 Schema 校验结果（F1）。
+ *
+ * 「能解析出 JSON 对象」≠「是本阶段约定的应答」：`{"foo":1}`、`{"skillId":{}}` 都能
+ * 解析，但不是合法判决。把校验放进**换腿循环内部**，这类应答才有机会换备腿重问；
+ * 放在循环外（旧形态）只能让这一轮空手而归，备腿永远轮不到。
+ *
+ * 纪律：
+ *   - **有效 none 必须判 ok**（`candidateIds:[]` / `skillId:null`），不得重试 ——
+ *     换腿重问只会得到同一个答案；
+ *   - `status` / `errorClass` 在所有腿都失败后原样成为最终 trace 口径，所以取值要
+ *     与旧形态在「单腿」下的 trace 一致（见各校验器注释）。
+ */
+type StageVerdict =
+  | { ok: true }
+  | { ok: false; status: SkillRouteStatus; errorClass: string; detail: string };
+type StageValidator = (parsed: Record<string, unknown>) => StageVerdict;
+
+const STAGE_OK: StageVerdict = { ok: true };
+
+/**
+ * Stage1（短名单）应答校验。
+ *
+ * 判为不合法（可换腿）：
+ *   - `candidateIds` 不是数组（缺键 / 字符串 / 对象）→ invalid_json / `shape`；
+ *   - 非空数组但一个字符串元素都没有（`[1,2]`）→ invalid_json / `shape`；
+ *   - 非空数组、有字符串、但**全部**不在索引内（整批幻觉）→ invalid_choice /
+ *     `all_ids_outside_index`（与旧形态单腿 trace 同口径）。
+ * 判为合法：空数组（有效 none）；至少一个 id 命中索引 —— 混入的未知 id 与超出 3
+ * 个的部分由调用方照旧过滤/截断（既有行为，不因 F1 收紧）。
+ */
+function validateShortlistReply(indexIds: ReadonlySet<string>): StageValidator {
+  return (parsed) => {
+    const ids = parsed.candidateIds;
+    if (!Array.isArray(ids)) {
+      return {
+        ok: false,
+        status: SkillRouteStatus.InvalidJson,
+        errorClass: 'shape',
+        detail: `candidateIds is ${ids === undefined ? 'missing' : typeof ids}`,
+      };
+    }
+    if (ids.length === 0) return STAGE_OK;
+    const strings = ids.filter((value): value is string => typeof value === 'string');
+    if (strings.length === 0) {
+      return {
+        ok: false,
+        status: SkillRouteStatus.InvalidJson,
+        errorClass: 'shape',
+        detail: 'candidateIds holds no string entries',
+      };
+    }
+    if (!strings.some(value => indexIds.has(value))) {
+      return {
+        ok: false,
+        status: SkillRouteStatus.InvalidChoice,
+        errorClass: 'all_ids_outside_index',
+        detail: 'every candidate id is outside the index',
+      };
+    }
+    return STAGE_OK;
+  };
+}
+
+/**
+ * Stage2（终选）应答校验。
+ *
+ * 合法：`skillId` 键**存在**，且值是显式 `null`（有效 none）或本轮候选内的字符串。
+ * 不合法（可换腿）：缺键 / 对象 / 数字 / 空串 → invalid_json / `shape`；字符串但
+ * 不在候选内 → invalid_choice / `id_outside_candidates`（与旧形态 trace 同口径）。
+ */
+function validateRouteReply(candidateIds: ReadonlySet<string>): StageValidator {
+  return (parsed) => {
+    if (!Object.prototype.hasOwnProperty.call(parsed, 'skillId')) {
+      return {
+        ok: false,
+        status: SkillRouteStatus.InvalidJson,
+        errorClass: 'shape',
+        detail: 'skillId key is missing',
+      };
+    }
+    const value = parsed.skillId;
+    if (value === null) return STAGE_OK;
+    if (typeof value !== 'string' || !value.trim()) {
+      return {
+        ok: false,
+        status: SkillRouteStatus.InvalidJson,
+        errorClass: 'shape',
+        detail: `skillId is ${typeof value === 'string' ? 'blank' : typeof value}`,
+      };
+    }
+    if (!candidateIds.has(value)) {
+      return {
+        ok: false,
+        status: SkillRouteStatus.InvalidChoice,
+        errorClass: 'id_outside_candidates',
+        detail: 'skillId is outside the candidates',
+      };
+    }
+    return STAGE_OK;
+  };
+}
+
 /** 单腿请求。超时预算由调用方传入（剩余预算，不是每腿都全额）。 */
 async function requestRouterJsonOnce(
   options: Omit<RouteTurnSkillOptions, 'candidates'>,
@@ -193,6 +318,7 @@ async function requestRouterJsonOnce(
   budgetMs: number,
   systemPrompt: string,
   input: Record<string, unknown>,
+  validate?: StageValidator,
 ): Promise<RouterAttempt> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), budgetMs);
@@ -243,24 +369,48 @@ async function requestRouterJsonOnce(
     const parsed = extractFirstJsonObject(content);
     // 200 但捞不出 JSON：模型活着，是这腿答得不成形。换腿有实际收益（另一个
     // 模型往往能吐干净 JSON），所以也标 retryable —— 仍然受剩余预算约束。
-    return parsed
-      ? {
-          parsed,
-          retryable: false,
-          model,
-          status: SkillRouteStatus.Ok,
-          httpStatus: response.status,
-          errorClass: null,
-        }
-      : {
-          parsed: null,
-          retryable: true,
-          model,
-          failure: `no-json content=${JSON.stringify(content).slice(0, 200)}`,
-          status: SkillRouteStatus.InvalidJson,
-          httpStatus: response.status,
-          errorClass: 'no_json',
-        };
+    if (!parsed) {
+      return {
+        parsed: null,
+        retryable: true,
+        model,
+        failure: `no-json content=${JSON.stringify(content).slice(0, 200)}`,
+        status: SkillRouteStatus.InvalidJson,
+        httpStatus: response.status,
+        errorClass: 'no_json',
+      };
+    }
+    // F1：能解析出 JSON 对象 ≠ 是本阶段约定的应答。校验器放在这里（换腿循环内部），
+    // Schema 不合法才有机会换备腿；有效 none 判 ok、不重试。不合法时 `parsed` 置
+    // null —— 最终 trace 的 status/errorClass 由校验器给出，与旧形态单腿口径一致。
+    const verdict = validate?.(parsed) ?? STAGE_OK;
+    if (verdict.ok) {
+      return {
+        parsed,
+        retryable: false,
+        model,
+        status: SkillRouteStatus.Ok,
+        httpStatus: response.status,
+        errorClass: null,
+      };
+    }
+    // 本项目 tsconfig 未开 strict：判别联合在 `??` 产物上不做流窄化 —— 用 Extract
+    // 锁定 false 成员，取值行为与窄化等价。
+    const rejected = verdict as Extract<StageVerdict, { ok: false }>;
+    console.warn(
+      '[SkillRouter] router reply failed stage schema validation.',
+      `model=${model} reason=${rejected.detail}`,
+      `reply=${JSON.stringify(parsed).slice(0, 200)}`,
+    );
+    return {
+      parsed: null,
+      retryable: true,
+      model,
+      failure: `schema ${rejected.detail}`,
+      status: rejected.status,
+      httpStatus: response.status,
+      errorClass: rejected.errorClass,
+    };
   } catch (error) {
     // ⚠️ 这里必须留痕。2026-10-21 查「我是谁？我有企业管理权限吗？」答不出来时，
     // 主日志只有 `[SkillRouter] routing completed. Candidates none. Selected none.`
@@ -325,6 +475,7 @@ async function requestRouterJson(
   options: Omit<RouteTurnSkillOptions, 'candidates'>,
   systemPrompt: string,
   input: Record<string, unknown>,
+  validate?: StageValidator,
 ): Promise<RouterOutcome> {
   const deadline = Date.now() + (options.timeoutMs ?? DEFAULT_ROUTE_TIMEOUT_MS);
   const legs = resolveSkillRouteLegs(options);
@@ -346,6 +497,7 @@ async function requestRouterJson(
       index === 0 ? Math.max(remaining, 0) : remaining,
       systemPrompt,
       input,
+      validate,
     );
     last = attempt;
     if (attempt.parsed) {
@@ -397,13 +549,18 @@ export async function shortlistTurnSkills(
   const outcome = await requestRouterJson(options, SHORTLIST_PROMPT, {
     request: options.prompt,
     skills: index,
-  });
+  }, validateShortlistReply(new Set(index.map(entry => entry.id))));
   // 空列表是「模型判无匹配」的唯一合法形态，必须与上面几种失败区分开：只有走到
   // 这里、且解析出了对象，才说明短名单真的看过索引后回了空。
   if (!Array.isArray(outcome.parsed?.candidateIds)) {
     console.warn(
       '[SkillRouter] shortlist reply carried no candidateIds array; treating as no candidates.',
-      outcome.parsed === null ? '(no JSON parsed)' : JSON.stringify(outcome.parsed).slice(0, 200),
+      // F1 后 parsed=null 有两种来源：没解析出 JSON（no_json）vs 解析出但被校验器
+      // 拒（shape / all_ids_outside_index）——errorClass 才是真实死因，别再笼统说
+      // "no JSON parsed"（会把 schema 误差读成传输失败）。
+      outcome.parsed === null
+        ? `(reply rejected: ${outcome.errorClass ?? outcome.status})`
+        : JSON.stringify(outcome.parsed).slice(0, 200),
     );
     emitAttempt(options, {
       stage: SkillRouteStage.Shortlist,
@@ -578,7 +735,7 @@ export async function routeTurnSkillDecision(
   const outcome = await requestRouterJson(options, ROUTER_PROMPT, {
     request: options.prompt,
     candidates,
-  });
+  }, validateRouteReply(new Set(candidates.map(candidate => candidate.id))));
   const selected = validateSelection(outcome.parsed, candidates);
   let status: SkillRouteStatus;
   let errorClass: string | null = null;
@@ -600,7 +757,11 @@ export async function routeTurnSkillDecision(
   // 兜底：那是上游坏了，这里兜底等于把「静默错误」变成「错误路由」。
   // 越界 id（invalid_choice）同样不兜底：模型给了明确但非法的目标，说明它没糊涂
   // 到「判空」，兜底反而会覆盖一个可诊断的错误。
-  if (outcome.parsed !== null && outcome.parsed.skillId === null) {
+  if (
+    isStage2EmptyFallbackEnabled(options.stage2EmptyFallback)
+    && outcome.parsed !== null
+    && outcome.parsed.skillId === null
+  ) {
     const fallbackCandidate = selectStage2EmptyFallbackCandidate(candidates, options.prompt);
     if (fallbackCandidate) {
       decision = {
