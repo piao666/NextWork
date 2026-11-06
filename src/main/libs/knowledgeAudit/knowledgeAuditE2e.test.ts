@@ -50,8 +50,12 @@ const corpus = (name: string): string => {
   return fixturePath;
 };
 
-/** LLM 触发语料：历史缓存降级（文件已删除）→ 规则 uncertain → 咨询模型。 */
-const LLM_TRIGGER_DOC = '# 容量规划\n\n服务容量上限为500。\n';
+/**
+ * LLM 触发语料：同主体/谓词 + 值不兼容但适用范围互斥 →
+ * 规则判 complements 0.8（落在模型咨询区间 0.65～0.85）→ 咨询模型。
+ */
+const LLM_TRIGGER_HISTORY_DOC = '# 容量规划\n\n该服务容量为500，仅适用于生产环境。\n';
+const LLM_TRIGGER_NEW_DOC = '# 容量规划\n\n该服务容量为300，仅适用于开发环境。\n';
 
 // ---------------------------------------------------------------------------
 // 夹具
@@ -329,11 +333,11 @@ describe('knowledgeAuditE2E — LLM 裁决路径', () => {
   });
 
   /**
-   * 触发构造：文档 A 先审计并上传成为历史缓存 → deleteJob 降级其证据
-   * （fileMissing → 规则 uncertain，§18）→ 文档 B 与降级历史比较 →
+   * 触发构造：文档 A 先审计并上传成为历史缓存（文件保留，缓存不清除）→
+   * 文档 B 与历史比较：范围互斥的值差异判 complements 0.8（§10.5 咨询区间）→
    * 模型被咨询。
    */
-  test('降级历史触发模型咨询：模型纠正为 complements', async () => {
+  test('历史比较触发模型咨询：模型结论被采纳（complements 0.72）', async () => {
     const modelVerdict: ModelJudgeVerdict = {
       relationType: KnowledgeRelationType.Complements,
       confidence: 0.72,
@@ -352,22 +356,19 @@ describe('knowledgeAuditE2E — LLM 裁决路径', () => {
       },
     });
     try {
-      const a = writeTemp(harness2, 'hist-capacity.md', LLM_TRIGGER_DOC);
+      const a = writeTemp(harness2, 'hist-capacity.md', LLM_TRIGGER_HISTORY_DOC);
       const first = await submit(harness2, [a]);
       harness2.store.setSelection(first.jobIds[0], true);
       await harness2.coordinator.uploadSelected({ batchId: first.batchId, fileIds: first.jobIds });
 
-      // 删除任务：事实保留但证据降级（§18）。
-      harness2.store.deleteJob(first.jobIds[0], 'user-e2e');
-
-      const b = writeTemp(harness2, 'new-capacity.md', '# 容量规划\n\n服务容量上限为300。\n');
+      const b = writeTemp(harness2, 'new-capacity.md', LLM_TRIGGER_NEW_DOC);
       await submit(harness2, [b]);
 
       expect(modelCalls.length).toBeGreaterThanOrEqual(1);
       const relations = harness2.store.listRelations({ ownerScope: 'user-e2e' });
       const againstHistory = relations.find((rel) => rel.rightIsHistory);
       expect(againstHistory).toBeDefined();
-      // 模型结论被采纳（uncertain → complements）。
+      // 模型结论被采纳（规则 complements 0.8 → complements 0.72）。
       expect(againstHistory?.relationType).toBe(KnowledgeRelationType.Complements);
       expect(againstHistory?.confidence).toBe(0.72);
     } finally {
@@ -376,23 +377,25 @@ describe('knowledgeAuditE2E — LLM 裁决路径', () => {
     void harness;
   });
 
-  test('模型 null（不可用/超时/非JSON）→ 保留规则 uncertain（§18 降级）', async () => {
+  test('模型 null（不可用/超时/非JSON）→ 保留规则结论（complements 非阻断）', async () => {
     const harness2 = buildHarness({
       modelClient: { judgeRelation: vi.fn(async () => null) },
     });
     try {
-      const a = writeTemp(harness2, 'hist2.md', LLM_TRIGGER_DOC);
+      const a = writeTemp(harness2, 'hist2.md', LLM_TRIGGER_HISTORY_DOC);
       const first = await submit(harness2, [a]);
       harness2.store.setSelection(first.jobIds[0], true);
       await harness2.coordinator.uploadSelected({ batchId: first.batchId, fileIds: first.jobIds });
-      harness2.store.deleteJob(first.jobIds[0], 'user-e2e');
 
-      const b = writeTemp(harness2, 'new2.md', '# 容量规划\n\n服务容量上限为300。\n');
-      await submit(harness2, [b]);
+      const b = writeTemp(harness2, 'new2.md', LLM_TRIGGER_NEW_DOC);
+      const second = await submit(harness2, [b]);
 
       const relations = harness2.store.listRelations({ ownerScope: 'user-e2e' });
       const againstHistory = relations.find((rel) => rel.rightIsHistory);
-      expect(againstHistory?.relationType).toBe(KnowledgeRelationType.Uncertain);
+      expect(againstHistory?.relationType).toBe(KnowledgeRelationType.Complements);
+      expect(againstHistory?.confidence).toBe(0.8);
+      // complements 非阻断：新文档仍可进入待选择。
+      expect(harness2.store.getJob(second.jobIds[0])?.status).toBe(KnowledgeAuditStatus.ReadyForSelection);
     } finally {
       fs.rmSync(harness2.tempDir, { recursive: true, force: true });
     }

@@ -78,8 +78,6 @@ export interface JudgeClaimSide {
   mtimeMs?: number;
   /** 文件 SHA-256（整文件级同内容判定，完全相同 → same_fact 满分）。 */
   fileHash?: string;
-  /** §18：本地文件已删除 → 证据降级，视为无双边证据（只能 uncertain）。 */
-  evidenceDegraded?: boolean;
 }
 
 export interface JudgeResult {
@@ -156,9 +154,7 @@ function timeOverlapOf(
 export function judgeClaimPair(left: JudgeClaimSide, right: JudgeClaimSide): JudgeResult {
   const leftClaim = left.claim;
   const rightClaim = right.claim;
-  const evidenceBothSides =
-    leftClaim.evidence.length > 0 && rightClaim.evidence.length > 0
-    && !left.evidenceDegraded && !right.evidenceDegraded;
+  const evidenceBothSides = leftClaim.evidence.length > 0 && rightClaim.evidence.length > 0;
 
   const base = {
     subject: leftClaim.subject,

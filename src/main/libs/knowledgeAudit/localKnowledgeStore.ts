@@ -77,7 +77,6 @@ export const initializeKnowledgeAuditTables = (db: Database.Database): void => {
         claims_json TEXT NOT NULL,
         uploaded INTEGER NOT NULL DEFAULT 0,
         tianwen_document_id TEXT,
-        file_missing INTEGER NOT NULL DEFAULT 0,
         extracted_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
@@ -149,10 +148,6 @@ export const initializeKnowledgeAuditTables = (db: Database.Database): void => {
     if (!jobColumns.some((column) => column.name === 'detection_truncated')) {
       db.exec('ALTER TABLE knowledge_audit_jobs ADD COLUMN detection_truncated INTEGER NOT NULL DEFAULT 0');
     }
-    const docColumns = db.pragma('table_info(knowledge_local_documents)') as Array<{ name: string }>;
-    if (!docColumns.some((column) => column.name === 'file_missing')) {
-      db.exec('ALTER TABLE knowledge_local_documents ADD COLUMN file_missing INTEGER NOT NULL DEFAULT 0');
-    }
   })();
 };
 
@@ -221,8 +216,6 @@ export interface HistoryDocumentRow {
   knowledge: LocalDocumentKnowledge;
   uploaded: boolean;
   tianwenDocumentId?: string;
-  /** §18：本地文件已删除/任务已移除 → 保留历史事实但降低证据可靠性。 */
-  fileMissing: boolean;
 }
 
 export interface SaveLocalDocumentInput {
@@ -456,8 +449,8 @@ export class KnowledgeAuditStore {
           file_id, owner_scope, tenant_id, knowledge_base_id,
           file_path, file_name, file_hash, file_mtime_ms, title,
           summary, keywords_json, entities_json, claims_json,
-          uploaded, tianwen_document_id, file_missing, extracted_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          uploaded, tianwen_document_id, extracted_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(file_id) DO UPDATE SET
           owner_scope = excluded.owner_scope,
           tenant_id = excluded.tenant_id,
@@ -473,7 +466,6 @@ export class KnowledgeAuditStore {
           claims_json = excluded.claims_json,
           uploaded = excluded.uploaded,
           tianwen_document_id = excluded.tianwen_document_id,
-          file_missing = 0,
           updated_at = excluded.updated_at`,
       )
       .run(
@@ -492,7 +484,6 @@ export class KnowledgeAuditStore {
         JSON.stringify(input.knowledge.claims),
         input.uploaded ? 1 : 0,
         input.tianwenDocumentId ?? null,
-        0,
         input.knowledge.extractedAt,
         timestamp,
       );
@@ -550,7 +541,7 @@ export class KnowledgeAuditStore {
   }> {
     const rows = this.db
       .prepare(
-        `SELECT file_id, file_name, file_path, uploaded, tianwen_document_id, file_missing, updated_at,
+        `SELECT file_id, file_name, file_path, uploaded, tianwen_document_id, updated_at,
                 json_array_length(claims_json) AS claims_count
          FROM knowledge_local_documents WHERE owner_scope = ?
          ORDER BY updated_at DESC LIMIT ?`,
@@ -565,7 +556,6 @@ export class KnowledgeAuditStore {
         ? undefined
         : (row.tianwen_document_id as string | undefined),
       claimsCount: Number(row.claims_count ?? 0),
-      fileMissing: Boolean(row.file_missing),
       updatedAt: Number(row.updated_at),
     }));
   }
@@ -609,11 +599,8 @@ export class KnowledgeAuditStore {
 
   /**
    * 删除一个本地任务（§11.2 从本次上传集合排除，保守对齐方案）：
-   * 任务行 + 该任务作为左右两侧参与的关系。
-   *
-   * 事实缓存按 §18「本地旧文件已删除：保留历史事实但降低证据可靠性」
-   * 保留并标注 fileMissing —— 旧知识继续参与后续比较；
-   * 彻底清除事实的唯一入口是 deleteHistoryDocument（本地知识缓存管理）。
+   * 任务行 + 该任务作为左右两侧参与的关系 + 其本地事实缓存
+   * （文件已从本地入库移除 → 缓存同步清除，不再保留已删除文件的缓存）。
    */
   deleteJob(jobId: string, ownerScope: string): boolean {
     const job = this.getJob(jobId);
@@ -626,10 +613,8 @@ export class KnowledgeAuditStore {
         .run(jobId, jobId, jobId);
       this.db.prepare('DELETE FROM knowledge_audit_jobs WHERE id = ?').run(jobId);
       this.db
-        .prepare(
-          'UPDATE knowledge_local_documents SET file_missing = 1, updated_at = ? WHERE file_id = ? AND owner_scope = ?',
-        )
-        .run(now(), jobId, ownerScope);
+        .prepare('DELETE FROM knowledge_local_documents WHERE file_id = ? AND owner_scope = ?')
+        .run(jobId, ownerScope);
     })();
     return true;
   }
@@ -833,7 +818,6 @@ export class KnowledgeAuditStore {
       knowledge,
       uploaded: Boolean(row.uploaded),
       tianwenDocumentId: row.tianwen_document_id === null ? undefined : (row.tianwen_document_id as string | undefined),
-      fileMissing: Boolean(row.file_missing),
     };
   }
 

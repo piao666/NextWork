@@ -3,10 +3,11 @@
  *
  * - 多批次全量展示：所有未完成/未上传的检测任务按批次分组，
  *   新提交批次不会“顶掉”旧批次（任务仍参与比较，UI 始终可见）；
- * - 冲突确认卡片：按主题分组的双侧证据 + 用户操作；
+ * - 冲突确认卡片：文档 A / 文档 B 双栏对照（事实 + 证据），
+ *   蓝白色调；用户四选一：保留 A、保留 B、保留全部、都不保留；
  * - 上传清单：每批次独立勾选与上传（唯一触发天问上传的入口）；
  * - 本地知识缓存管理：列出/删除本地历史事实缓存
- *   （只删本地，不影响天问已上传文档）。
+ *   （只删本地，不影响天问已上传文档；已删除文件不再保留缓存）。
  */
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
@@ -15,6 +16,7 @@ import {
   type KnowledgeAuditJobDetail,
   KnowledgeAuditStatus,
   KnowledgeDecisionAction,
+  type KnowledgeEvidenceView,
   type KnowledgeHistoryDocumentView,
   KnowledgeRelationType,
   type KnowledgeRelationView,
@@ -68,6 +70,23 @@ const busyStatuses = new Set<string>([
   KnowledgeAuditStatus.Comparing,
 ]);
 
+/** 冲突卡片的用户四选一动作（保留 A / 保留 B / 保留全部 / 都不保留）。 */
+const ConflictKeepChoice = {
+  A: 'a',
+  B: 'b',
+  Both: 'both',
+  None: 'none',
+} as const;
+type ConflictKeepChoice = (typeof ConflictKeepChoice)[keyof typeof ConflictKeepChoice];
+
+/** 四选一 → 决策动作：保留一侧记“新版替代”，双侧保留记 keep_both，都不保留记 excluded。 */
+const CONFLICT_CHOICE_ACTIONS: Record<ConflictKeepChoice, KnowledgeDecisionAction> = {
+  [ConflictKeepChoice.A]: KnowledgeDecisionAction.SupersedesOld,
+  [ConflictKeepChoice.B]: KnowledgeDecisionAction.SupersedesOld,
+  [ConflictKeepChoice.Both]: KnowledgeDecisionAction.KeepBoth,
+  [ConflictKeepChoice.None]: KnowledgeDecisionAction.Excluded,
+};
+
 interface KnowledgeAuditPanelProps {
   /** 最近一次提交的批次（排序置顶高亮用；面板展示全部批次）。 */
   currentBatchId?: string;
@@ -78,6 +97,55 @@ interface KnowledgeAuditPanelProps {
 interface ConflictGroup {
   topic: string;
   members: KnowledgeRelationView[];
+}
+
+/** 冲突卡片中单个文档侧（文档 A / 文档 B）的内容展示。 */
+interface ConflictDocSideProps {
+  /** 侧标签（文档 A / 文档 B）。 */
+  label: string;
+  fileName: string;
+  /** 文件名旁的状态小标签。 */
+  badges?: Array<{ text: string; className: string; title?: string }>;
+  /** 该侧的事实值（关键结论）。 */
+  fact?: string;
+  /** 该侧的原文证据片段。 */
+  evidence: KnowledgeEvidenceView[];
+}
+
+function ConflictDocSide({ label, fileName, badges = [], fact, evidence }: ConflictDocSideProps) {
+  return (
+    <div className="rounded-lg border border-primary/25 bg-primary/5 p-2">
+      <div className="flex items-center gap-1.5">
+        <span className="shrink-0 rounded bg-primary px-1.5 py-0.5 text-[10px] font-medium text-white">
+          {label}
+        </span>
+        <span className="min-w-0 truncate text-xs font-medium text-foreground" title={fileName}>
+          {fileName}
+        </span>
+        {badges.map((badge) => (
+          <span key={badge.text} className={`shrink-0 text-[10px] ${badge.className}`} title={badge.title}>
+            {badge.text}
+          </span>
+        ))}
+      </div>
+      <div className="mt-1.5 text-xs text-foreground">
+        <span className="text-secondary">{t('knowledgeAuditFactValueLabel')}</span>
+        <span className="ml-1 font-medium">{fact ?? '—'}</span>
+      </div>
+      {evidence.length > 0 && (
+        <div className="mt-1">
+          <div className="text-[11px] text-secondary">{t('knowledgeAuditEvidence')}</div>
+          <ul className="mt-0.5 space-y-0.5">
+            {evidence.slice(0, 2).map((item, index) => (
+              <li key={index} className="truncate text-[11px] leading-4 text-secondary" title={item.text}>
+                {item.text}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAuditPanelProps) {
@@ -183,45 +251,39 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
   };
 
   /**
-   * 冲突决策：选择保留某侧（§11.2）。
+   * 冲突决策四选一（保留 A / 保留 B / 保留全部 / 都不保留）。
    * 只做决策和勾选，不上传——上传统一回清单（行级/批次级按钮）。
    * 勾选是文档级单一状态：后决策覆盖先决策（最后说了算），
    * 多冲突场景不会互相冲突。
    */
-  const handlePickSide = async (relation: KnowledgeRelationView, side: 'left' | 'right') => {
+  const handleConflictChoice = async (relation: KnowledgeRelationView, choice: ConflictKeepChoice) => {
     if (!audit) return;
-    const pickJobId = side === 'left' ? relation.jobId : relation.rightJobId;
-    if (!pickJobId) return;
-    const otherJobId = side === 'left' ? relation.rightJobId : relation.jobId;
+    const leftJobId = relation.jobId;
+    const rightJobId = relation.rightIsHistory ? undefined : relation.rightJobId;
     const batchId = jobs.find((job) => job.jobId === relation.jobId)?.batchId ?? '';
 
-    const selections: Array<{ jobId: string; selected: boolean }> = [{ jobId: pickJobId, selected: true }];
-    if (otherJobId && !relation.rightIsHistory) {
-      selections.push({ jobId: otherJobId, selected: false });
-    }
-    await audit.selectUploads({ batchId, selections });
-    await audit.resolve({ relationId: relation.relationId, action: KnowledgeDecisionAction.SupersedesOld });
-    void refresh();
-  };
-
-  /**
-   * 忽略此条冲突（§11.2 暂不上传）：解除阻断但确保两侧都不勾选，
-   * 留在本地入库里以后再决定；勾选可随时在清单中手动改。
-   */
-  const handleSkipRelation = async (relation: KnowledgeRelationView) => {
-    if (!audit) return;
-    const batchId = jobs.find((job) => job.jobId === relation.jobId)?.batchId ?? '';
     const selections: Array<{ jobId: string; selected: boolean }> = [];
-    if (sideUploadable(relation.jobId)) {
-      selections.push({ jobId: relation.jobId, selected: false });
-    }
-    if (relation.rightJobId && !relation.rightIsHistory && sideUploadable(relation.rightJobId)) {
-      selections.push({ jobId: relation.rightJobId, selected: false });
+    if (choice === ConflictKeepChoice.A) {
+      if (leftJobId) selections.push({ jobId: leftJobId, selected: true });
+      if (rightJobId) selections.push({ jobId: rightJobId, selected: false });
+    } else if (choice === ConflictKeepChoice.B) {
+      if (rightJobId) selections.push({ jobId: rightJobId, selected: true });
+      if (leftJobId) selections.push({ jobId: leftJobId, selected: false });
+    } else if (choice === ConflictKeepChoice.Both) {
+      if (leftJobId) selections.push({ jobId: leftJobId, selected: true });
+      if (rightJobId) selections.push({ jobId: rightJobId, selected: true });
+    } else {
+      // 都不保留：解除阻断并取消两侧勾选，文件留在本地入库以后再决定。
+      if (leftJobId && sideUploadable(leftJobId)) selections.push({ jobId: leftJobId, selected: false });
+      if (rightJobId && sideUploadable(rightJobId)) selections.push({ jobId: rightJobId, selected: false });
     }
     if (selections.length > 0) {
       await audit.selectUploads({ batchId, selections });
     }
-    await audit.resolve({ relationId: relation.relationId, action: KnowledgeDecisionAction.KeepBoth });
+    await audit.resolve({
+      relationId: relation.relationId,
+      action: CONFLICT_CHOICE_ACTIONS[choice],
+    });
     void refresh();
   };
 
@@ -385,96 +447,109 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
         </div>
       </div>
 
-      {/* 冲突确认卡片（§17.2 简化版：两侧 + 值 + 一句话证据 + 操作） */}
+      {/* 冲突确认卡片：文档 A / 文档 B 双栏对照 + 冲突详情 + 蓝白色四选一操作 */}
       {conflictGroups.length > 0 && (
         <div className="mb-2 space-y-2">
           {conflictGroups.length >= 2 && (
-            <div className="text-xs font-medium text-amber-700 dark:text-amber-300">
+            <div className="text-xs font-medium text-primary">
               {t('knowledgeAuditConflictGroupSummary').replace('{count}', String(conflictGroups.length))}
             </div>
           )}
           {conflictGroups.map((group) => (
             <div
               key={group.topic}
-              className="rounded-lg border border-amber-500/30 bg-amber-500/5 p-2.5"
+              className="rounded-lg border border-primary/25 bg-primary/5 p-2.5"
             >
-              <div className="mb-1.5 flex items-center gap-2 border-b border-amber-500/20 pb-1.5">
-                <span className="max-w-[16rem] truncate text-xs font-medium text-amber-700 dark:text-amber-300">
+              <div className="mb-1.5 flex items-center gap-2 border-b border-primary/15 pb-1.5">
+                <span className="text-xs text-secondary">{t('knowledgeAuditConflictTopic')}</span>
+                <span className="max-w-[16rem] truncate text-xs font-medium text-primary">
                   {group.topic}
                 </span>
                 <span className="text-[10px] text-secondary">{group.members.length}</span>
               </div>
               {group.members.map((relation) => {
                 const leftUploadable = sideUploadable(relation.jobId);
-                const rightUploadable = !relation.rightIsHistory && sideUploadable(relation.rightJobId);
                 const rightUploaded = !relation.rightIsHistory
                   && Boolean(jobs.find((job) => job.jobId === relation.rightJobId)?.uploaded);
+                const confidenceLabel = t('knowledgeAuditConfidence').replace(
+                  '{value}',
+                  `${Math.round(relation.confidence * 100)}%`,
+                );
                 return (
-                  <div key={relation.relationId} className="mb-2 text-xs last:mb-0">
-                    <div className="mb-1 flex items-center gap-2 font-medium text-amber-700 dark:text-amber-300">
-                      <span>{t(RELATION_LABEL_KEYS[relation.relationType] ?? 'knowledgeAuditRelationUncertain')}</span>
+                  <div key={relation.relationId} className="mb-3 last:mb-0">
+                    {/* 冲突详情：关系类型 + 置信度 + 判定理由 */}
+                    <div className="mb-1.5 flex flex-wrap items-center gap-2 text-xs">
+                      <span className="rounded bg-primary/10 px-1.5 py-0.5 font-medium text-primary">
+                        {t(RELATION_LABEL_KEYS[relation.relationType] ?? 'knowledgeAuditRelationUncertain')}
+                      </span>
+                      <span className="text-secondary">{confidenceLabel}</span>
                       {relation.reason && (
-                        <span className="font-normal text-secondary opacity-80">{relation.reason}</span>
+                        <span className="flex-1 text-secondary opacity-80">{relation.reason}</span>
                       )}
                     </div>
-                    <div className="grid grid-cols-2 gap-2 text-secondary">
-                      <div>
-                        <div className="font-medium text-foreground">
-                          {relation.leftFileName}
-                          {leftUploadable && (
-                            <span className="ml-1 text-[10px] text-primary">{t('knowledgeAuditSideCurrent')}</span>
-                          )}
-                        </div>
-                        <div>{relation.leftValue}</div>
-                      </div>
-                      <div>
-                        <div className="font-medium text-foreground">
-                          {relation.rightFileName}
-                          {relation.rightIsHistory && (
-                            <span className="ml-1 text-[10px] text-secondary">
-                              ({t('knowledgeAuditHistoryDocDeleted')})
-                            </span>
-                          )}
-                          {rightUploaded && (
-                            <span className="ml-1 text-[10px] text-emerald-600 dark:text-emerald-400">
-                              {t('knowledgeAuditStatusUploaded')}
-                            </span>
-                          )}
-                        </div>
-                        <div>{relation.rightValue}</div>
-                      </div>
+                    {/* 文档 A / 文档 B：双侧事实与证据对照 */}
+                    <div className="grid grid-cols-2 gap-2">
+                      <ConflictDocSide
+                        label={t('knowledgeAuditDocA')}
+                        fileName={relation.leftFileName}
+                        badges={
+                          leftUploadable
+                            ? [{ text: t('knowledgeAuditSideCurrent'), className: 'text-primary' }]
+                            : []
+                        }
+                        fact={relation.leftValue}
+                        evidence={relation.leftEvidence}
+                      />
+                      <ConflictDocSide
+                        label={t('knowledgeAuditDocB')}
+                        fileName={relation.rightFileName}
+                        badges={[
+                          ...(relation.rightIsHistory
+                            ? [{ text: t('knowledgeAuditHistoryDoc'), className: 'text-secondary' }]
+                            : []),
+                          ...(rightUploaded
+                            ? [{ text: t('knowledgeAuditStatusUploaded'), className: 'text-emerald-600 dark:text-emerald-400' }]
+                            : []),
+                        ]}
+                        fact={relation.rightValue}
+                        evidence={relation.rightEvidence}
+                      />
                     </div>
-                  {/* 明确选择：上传可上传的一侧；两侧都不可传时只剩跳过 */}
-                  <div className="mt-2 flex flex-wrap gap-1.5">
-                    {leftUploadable && (
+                    {/* 四选一：保留 A / 保留 B / 保留全部 / 都不保留（蓝白色调） */}
+                    <div className="mt-2 flex flex-wrap gap-1.5">
                       <button
                         type="button"
-                        onClick={() => void handlePickSide(relation, 'left')}
-                        className="rounded-md border border-primary/40 px-2 py-0.5 text-primary hover:bg-primary/10"
-                        title={t('knowledgeAuditPickSideTooltip')}
+                        onClick={() => void handleConflictChoice(relation, ConflictKeepChoice.A)}
+                        className="rounded-md bg-primary px-2 py-0.5 text-xs text-white transition-colors hover:bg-primary-hover"
+                        title={t('knowledgeAuditKeepDocATooltip')}
                       >
-                        {t('knowledgeAuditKeepSide').replace('{name}', relation.leftFileName)}
+                        {t('knowledgeAuditKeepDocA')}
                       </button>
-                    )}
-                    {rightUploadable && relation.rightJobId && (
                       <button
                         type="button"
-                        onClick={() => void handlePickSide(relation, 'right')}
-                        className="rounded-md border border-primary/40 px-2 py-0.5 text-primary hover:bg-primary/10"
-                        title={t('knowledgeAuditPickSideTooltip')}
+                        onClick={() => void handleConflictChoice(relation, ConflictKeepChoice.B)}
+                        className="rounded-md bg-primary px-2 py-0.5 text-xs text-white transition-colors hover:bg-primary-hover"
+                        title={t('knowledgeAuditKeepDocBTooltip')}
                       >
-                        {t('knowledgeAuditKeepSide').replace('{name}', relation.rightFileName)}
+                        {t('knowledgeAuditKeepDocB')}
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => void handleSkipRelation(relation)}
-                      className="rounded-md border border-border px-2 py-0.5 hover:bg-surface"
-                      title={t('knowledgeAuditSkipRelationTooltip')}
-                    >
-                      {t('knowledgeAuditSkipRelation')}
-                    </button>
-                  </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleConflictChoice(relation, ConflictKeepChoice.Both)}
+                        className="rounded-md border border-primary/40 bg-white px-2 py-0.5 text-xs text-primary transition-colors hover:bg-primary/10 dark:bg-transparent"
+                        title={t('knowledgeAuditKeepAllTooltip')}
+                      >
+                        {t('knowledgeAuditKeepAllDocs')}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleConflictChoice(relation, ConflictKeepChoice.None)}
+                        className="rounded-md border border-border px-2 py-0.5 text-xs text-secondary transition-colors hover:bg-surface hover:text-foreground"
+                        title={t('knowledgeAuditKeepNoneTooltip')}
+                      >
+                        {t('knowledgeAuditKeepNeitherDoc')}
+                      </button>
+                    </div>
                   </div>
                 );
               })}
@@ -640,14 +715,6 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
                   >
                     {t(doc.uploaded ? 'knowledgeAuditHistoryUploaded' : 'knowledgeAuditHistoryNotUploaded')}
                   </span>
-                  {doc.fileMissing && (
-                    <span
-                      className="shrink-0 text-[10px] text-amber-700 dark:text-amber-300"
-                      title={t('knowledgeAuditHistoryFileMissingTooltip')}
-                    >
-                      {t('knowledgeAuditHistoryFileMissing')}
-                    </span>
-                  )}
                   <button
                     type="button"
                     disabled={deletingFileId === doc.fileId}

@@ -9,6 +9,7 @@
  */
 
 import { ipcMain } from 'electron';
+import fs from 'fs';
 
 import {
   isBlockingRelation,
@@ -208,7 +209,15 @@ export function registerKnowledgeAuditHandlers(deps: KnowledgeAuditHandlerDeps):
   ipcMain.handle(KnowledgeAuditIpc.ListHistory, () => {
     const store = getAuditStore();
     if (!store) return [];
-    return store.listHistorySummaries(getOwnerScope());
+    // 已删除文件的缓存不再保留：列出前先清掉本地文件已不存在的缓存行。
+    const ownerScope = getOwnerScope();
+    for (const doc of store.listHistorySummaries(ownerScope)) {
+      if (!fs.existsSync(doc.filePath)) {
+        store.deleteHistoryDocument(doc.fileId, ownerScope);
+        console.log('[KnowledgeAudit] Pruned history cache of deleted file:', doc.fileId);
+      }
+    }
+    return store.listHistorySummaries(ownerScope);
   });
 
   ipcMain.handle(KnowledgeAuditIpc.DeleteHistoryDocument, (_event, fileId: string) => {

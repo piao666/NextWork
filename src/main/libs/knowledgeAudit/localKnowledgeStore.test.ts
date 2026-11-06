@@ -224,7 +224,7 @@ describe('KnowledgeAuditStore', () => {
   });
 
   describe('deleteJob (§11.2 从上传集合排除，保守对齐方案)', () => {
-    test('removes job row and relations but KEEPS history facts (§18 保留历史事实)', () => {
+    test('removes job row, relations and its local fact cache', () => {
       const job = store.createJob({
         batchId: 'b1',
         ownerScope: 'user-a',
@@ -271,11 +271,8 @@ describe('KnowledgeAuditStore', () => {
       expect(store.deleteJob(job.jobId, 'user-a')).toBe(true);
       expect(store.getJob(job.jobId)).toBeUndefined();
       expect(store.listRelations({ ownerScope: 'user-a', batchId: 'b1' })).toHaveLength(0);
-      // §18：本地文件已删除 → 保留历史事实（继续参与比较），标注 fileMissing。
-      const history = store.listHistoryDocuments({ ownerScope: 'user-a' });
-      expect(history).toHaveLength(1);
-      expect(history[0].fileId).toBe(job.jobId);
-      expect(history[0].fileMissing).toBe(true);
+      // 已删除文件的缓存不再保留：事实缓存随任务一并删除。
+      expect(store.listHistoryDocuments({ ownerScope: 'user-a' })).toHaveLength(0);
       // 对侧任务不受影响。
       expect(store.getJob(other.jobId)?.fileName).toBe('b.md');
       // owner 隔离 + 不存在任务。
@@ -283,7 +280,7 @@ describe('KnowledgeAuditStore', () => {
       expect(store.deleteJob('nope', 'user-a')).toBe(false);
     });
 
-    test('deleteHistoryDocument remains the only path that removes facts', () => {
+    test('deleteHistoryDocument still removes a standalone cache row', () => {
       const job = store.createJob({
         batchId: 'b1',
         ownerScope: 'user-a',
@@ -301,7 +298,6 @@ describe('KnowledgeAuditStore', () => {
         knowledge: knowledge(job.jobId),
       });
 
-      store.deleteJob(job.jobId, 'user-a');
       expect(store.listHistoryDocuments({ ownerScope: 'user-a' })).toHaveLength(1);
 
       store.deleteHistoryDocument(job.jobId, 'user-a');

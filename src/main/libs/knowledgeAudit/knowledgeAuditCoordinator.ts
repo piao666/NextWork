@@ -410,19 +410,24 @@ export class KnowledgeAuditCoordinator {
         })
         // 排除自己 + 本批次文档（批次内文档已通过 batchOthers 比较，§6.1）。
         .filter((doc) => doc.fileId !== job.jobId && !jobs.some((j) => j.jobId === doc.fileId))
-        .map((doc) => ({
-          fileId: doc.fileId,
-          fileName: doc.fileName,
-          filePath: doc.filePath,
-          keywords: doc.knowledge.keywords,
-          knowledge: doc.knowledge,
-          isHistory: true,
-          mtimeMs: doc.fileMtimeMs,
-          fileHash: doc.fileHash,
-          // §18：本地文件已删除 → 保留历史事实但降低证据可靠性，
-          // 清空其证据文本，使双边证据检查不通过、冲突降级 uncertain。
-          evidenceDegraded: doc.fileMissing,
-        }));
+        .flatMap((doc) => {
+          // 已删除文件的缓存不再保留：本地文件已不存在的历史缓存直接清除，
+          // 且不参与本次比较（避免用失效旧知识干扰新文档结论）。
+          if (!fs.existsSync(doc.filePath)) {
+            store.deleteHistoryDocument(doc.fileId, ownerScope);
+            return [];
+          }
+          return [{
+            fileId: doc.fileId,
+            fileName: doc.fileName,
+            filePath: doc.filePath,
+            keywords: doc.knowledge.keywords,
+            knowledge: doc.knowledge,
+            isHistory: true,
+            mtimeMs: doc.fileMtimeMs,
+            fileHash: doc.fileHash,
+          }];
+        });
 
       const matchResult = matchCandidateClaimPairs(
         {
@@ -456,7 +461,6 @@ export class KnowledgeAuditCoordinator {
             fileName: pair.right.fileName,
             mtimeMs: pair.right.mtimeMs,
             fileHash: pair.right.fileHash,
-            evidenceDegraded: pair.right.evidenceDegraded,
           },
         );
 
@@ -560,7 +564,7 @@ export class KnowledgeAuditCoordinator {
 
   resolveRelation(
     relationId: string,
-    action: 'supersedes_old' | 'keep_both' | 'different_scope' | 'override_warning',
+    action: 'supersedes_old' | 'keep_both' | 'different_scope' | 'override_warning' | 'excluded',
     comment?: string,
   ): { success: true } {
     const relation = this.deps.store.getRelation(relationId);
