@@ -12989,6 +12989,12 @@ this.logAssistantModelLabel(
     );
     this.emitSessionStatus(sessionId, 'completed');
     this.notifySessionsChanged(sessionId);
+    // Retrying 收口（2026-11-06，配套 holdSelfHealingCronFailure 的 Retrying 广播）：
+    // 自愈补跑这轮成功跑完，把时间线终态落成 Completed —— 组件对「Completed 且无
+    // 后台子代理」直接不渲染，状态行（含那条「正在重试…」）就此消失。cron 会话
+    // 平时不发 activity，这条只在需要盖掉 Retrying 时才有意义，发了也无害（对没
+    // 有时间线的会话是 no-op）。
+    this.emitActivity(sessionId, CoworkActivityStage.Completed);
   }
 
   /**
@@ -13793,6 +13799,14 @@ this.logAssistantModelLabel(
     this.pendingSelfHealingCronFailures.set(sessionId, { rawError, jobId, timer });
     this.cronRunsInFlight.set(sessionId, Date.now());
 
+    // 公共重试状态（2026-11-06）：挂起的这 5 分钟就是「还在自动重试」，广播 Retrying
+    // 让状态行显示「正在重试…」——cron 会话的活动时间线平时没有条目（轮次不走
+    // cowork 活动事件通道），这条就是它唯一的「重试中」信号；setActivity 的终态守卫
+    // 对空时间线不拦。新一轮 run 补跑时 markCronSessionRunning 置 running、后续阶段
+    // 自然接手；窗口走完（flushPendingSelfHealingCronFailure 落 error）时状态行随
+    // sessionStatus=error 收掉，无需手动清除。
+    this.emitActivity(sessionId, CoworkActivityStage.Retrying);
+
     console.log(
       '[CronRunStatus] cron run failed inside a runtime reload window; holding the error until the automatic retry window closes.',
       `Session ${sessionId}.`,
@@ -13852,6 +13866,11 @@ this.logAssistantModelLabel(
     this.cronRunsInFlight.delete(sessionId);
     this.store.updateSession(sessionId, { status: 'error' });
     this.emitSessionStatus(sessionId, 'error');
+    // Retrying 收口（2026-11-06，配套 holdSelfHealingCronFailure 的 Retrying 广播）：
+    // 补跑最终没来，把时间线终态落成 Failed —— 状态行从「正在重试…」切回诚实的
+    // 「任务执行失败」，与会话 error 状态一致（对话侧的 Failed 由 showStreamFailure
+    // 落，cron 挂起这条没有 stream:error，只能在这里补）。
+    this.emitActivity(sessionId, CoworkActivityStage.Failed);
     this.surfaceCronRunFailureMessage(sessionId, pending.rawError, { jobId: pending.jobId });
     this.notifySessionsChanged(sessionId);
     console.log(
@@ -14874,11 +14893,38 @@ this.logAssistantModelLabel(
       // 「已完成」——2026-09-27 实测定时任务失败后 15s 图标才变红。
       // 这里只提前状态位：错误消息、chat.abort、turn 清理仍留在兜底窗口里，语义不变。
       if (errorTurn && !this.isPrewarmTurnActive(errorTurn)) {
-        const failingSession = this.store.getSession(sessionId);
-        if (failingSession && failingSession.status !== 'error') {
-          this.store.updateSession(sessionId, { status: 'error' });
-          this.emitSessionStatus(sessionId, 'error');
-          this.notifySessionsChanged(sessionId);
+        // 2026-11-06「会话闪烁」根治点（诊断包 307a8485）：提前翻转**必须先过自愈
+        // 判定**。CoworkTurnRecovery 的三条硬约束之一就是「重试/换模型期间不落
+        // error、界面维持正在思考」——但这条提前翻转是 2026-09-27 加的，早于
+        // 2026-10-14 的统一自愈入口，没有任何重试闸：phase=error 先把会话刷成
+        // error，1~4s 退避后 performTurnRecoveryReDrive 又翻回 running，同一次失败
+        // 循环 8 轮 = 界面上 error/running 各闪 14 次（输入框解锁再上锁、扫光停了
+        // 再走）。自愈接管（返回 true）就不翻 error、让会话停在 running —— 用户
+        // 看到的是稳定的「正在重试…」（Retrying stage 已由 reDrive/switch 排定时
+        // 广播）。
+        //
+        // 幂等性由 maybeAutoRetryTurn 自己保证：turnRecoveryInFlight 直通返回 true
+        // 不再扣预算；从这里排定后，chat.error（handleChatError）与 20s 兜底窗口
+        // 的两处同款调用都会被它原样接管。cron/IM 轮没有重发载荷，在这里返回
+        // false → 提前翻转照走，2026-09-27 修复的「15s 变红」行为不翻案。
+        //
+        // ⚠️ 接管时**不 return**：下面的 20s 兜底窗口（引擎原地重跑同一 runId 的
+        // 丢弃、迟到终态的 chat.abort）必须照排 —— 兜底回调里的同款调用会因
+        // turnRecoveryInFlight 直通而变 no-op，重驱起跑后新 turn 的 knownRunIds
+        // 检查也会让它早退。跳过兜底等于把「引擎自己重启了这个 run」的场景暴露
+        // 给并发重发。
+        const recoveryScheduled = this.maybeAutoRetryTurn(
+          sessionId,
+          errorTurn,
+          { errorMessage: rawErrorMessage, errorMetadata },
+        );
+        if (!recoveryScheduled) {
+          const failingSession = this.store.getSession(sessionId);
+          if (failingSession && failingSession.status !== 'error') {
+            this.store.updateSession(sessionId, { status: 'error' });
+            this.emitSessionStatus(sessionId, 'error');
+            this.notifySessionsChanged(sessionId);
+          }
         }
       }
       setTimeout(() => {
@@ -18499,6 +18545,9 @@ this.logAssistantModelLabel(
     // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
     // 这里本来就被上面的 !turn.isPrewarmTurn 条件挡住，守卫是防御性的。
     if (!this.isPrewarmTurnActive(turn)) {
+      // 公共重试状态（2026-11-06）：换模型重发同款广播（见 reDriveFailedTurnOnSameModel
+      // 处的同名注释）。runTurn 起跑后 PreparingSession 会以新 runId 重置时间线。
+      this.emitActivity(sessionId, CoworkActivityStage.Retrying, turn.runId);
       this.store.updateSession(sessionId, { status: 'running' });
       this.emitSessionStatus(sessionId, 'running');
     }
@@ -18543,6 +18592,12 @@ this.logAssistantModelLabel(
     const usedSteps = this.turnRecoveryStepCounters.get(sessionId) ?? 0;
     const maxSteps = resolveTurnRecoveryMaxSteps();
     turn.turnRecoveryInFlight = true;
+    // 公共重试状态（2026-11-06）：自愈排定的这一刻广播 Retrying —— 含退避等待期
+    //（1s/2s/4s 普通退避，限流轮 60s+ 分钟窗口）与立即重驱。renderer 时间线末条
+    // 变为 Retrying → 转圈 +「正在重试…」，替代原先这段时间里「最后阶段状态原地
+    // 不动」或（提前翻转未拦下时）error↔running 闪烁。runTurn 真正起跑后
+    // PreparingSession（新 runId）会把时间线重置回常规阶段，无需手动清除。
+    this.emitActivity(sessionId, CoworkActivityStage.Retrying, turn.runId);
     const recoveryPrompt = buildTurnRecoveryPrompt(resendPayload.prompt);
     console.warn(
       `[CoworkTurnRecovery] session=${sessionId} turn failed `

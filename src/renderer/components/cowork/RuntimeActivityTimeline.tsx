@@ -125,6 +125,13 @@ const RuntimeActivityTimeline: React.FC<{
   const isRetrying = retrying
     && latestEntry.stage === CoworkActivityStage.Failed
     && runningSubagents.length === 0;
+  // 公共重试状态（2026-11-06）：主进程在自愈排定的那一刻广播了 Retrying stage
+  //（同模型重试退避 / 限流分钟级等待 / 换模型重发 / 定时任务自愈挂起窗口）。这
+  // 条**不是**「失败后又被跑起来」的推断 —— 是主进程权威宣布的「正在重试中」，
+  // 会话还在 running、失败终态还没落。终态（Completed/Failed）一到本条自然被
+  // 覆盖，不需要清除。
+  const isStageRetrying = latestEntry.stage === CoworkActivityStage.Retrying;
+  const showRetrying = (isRetrying || isStageRetrying) && runningSubagents.length === 0;
   const statusText = runningSubagents.length > 0
     ? i18nService.t(
         runningSubagents.length === 1
@@ -133,18 +140,18 @@ const RuntimeActivityTimeline: React.FC<{
       ).replace('{count}', String(runningSubagents.length))
     : failedSubagents.length > 0 && !isFinished
       ? i18nService.t('coworkActivitySubagentFailedContinuing')
-      : isRetrying
+      : showRetrying
         ? i18nService.t('coworkActivityRetrying')
         : isFinished
           ? getActivityStageStatusText(latestEntry.stage) ?? ''
           : getStreamingActivityStatusText(messages, false, showLongWaitHint, latestEntry.stage);
-  const isFailed = !isRetrying
+  const isFailed = !showRetrying
     && latestEntry.stage === CoworkActivityStage.Failed
     && runningSubagents.length === 0;
   const isCompleted = latestEntry.stage === CoworkActivityStage.Completed;
   // 重试也是「进行中」：这一行照进行中的规矩来 —— 对读屏播报。
   // （原先还要「贴着视口底部」，2026-10-13 用户要求去掉，见下面 className 的注释。）
-  const isActive = !isFinished || runningSubagents.length > 0 || isRetrying;
+  const isActive = !isFinished || runningSubagents.length > 0 || showRetrying;
 
   return (
     // 不再贴视口底部（2026-10-13）：原先进行中时挂 `sticky bottom-0 z-10` 加一层
@@ -163,9 +170,10 @@ const RuntimeActivityTimeline: React.FC<{
           style={{ lineHeight: 1 }}
           aria-hidden="true"
         />
-      ) : isRetrying ? (
-        // 失败之后又在跑的这段窗口：换成转圈，别让「加载中」和红叉同时挂在
-        // 屏幕上（用户 2026-10-13 的原话：「不然加载中显示报错，以为出错了」）。
+      ) : showRetrying ? (
+        // 失败之后又在跑的这段窗口（含主进程广播的 Retrying stage）：换成转圈，
+        // 别让「加载中」和红叉同时挂在屏幕上（用户 2026-10-13 的原话：「不然加载
+        // 中显示报错，以为出错了」）。
         <LoadingIcon className="h-4 w-4 shrink-0 animate-spin text-secondary" aria-hidden="true" />
       ) : isActive ? (
         // 进行中必须有动效。这个蓝点 2026-09-22（342a0fa8f）被隐藏过：那时只有执行

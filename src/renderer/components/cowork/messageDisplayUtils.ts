@@ -361,6 +361,9 @@ export const getActivityStageStatusText = (
 ): string | null => {
   if (stage === CoworkActivityStage.Completed) return i18nService.t('coworkActivityCompleted');
   if (stage === CoworkActivityStage.Failed) return i18nService.t('coworkActivityFailed');
+  // 公共重试状态（2026-11-06）：主进程自愈排定时广播的 stage，文案与
+  // RuntimeActivityTimeline 的 retrying 转圈行同款（coworkActivityRetrying）。
+  if (stage === CoworkActivityStage.Retrying) return i18nService.t('coworkActivityRetrying');
   const suffix = completed ? 'Completed' : '';
   switch (stage) {
     case CoworkActivityStage.PreparingRequest:
