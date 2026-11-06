@@ -582,13 +582,41 @@ describe('classifyDirectComplexity 插件索引（Phase 4 只读期 2026-10-03�
     expect(result?.pluginIds).toEqual(['user-mail', 'calendar', 'no-desc-plugin']);
   });
 
-  test('没选到（[] / 非数组）→ 空数组，不含幻觉 id', async () => {
+  test('模型明确返回 [] → 合法空，带 pluginIds:[] 且无 pluginIssue', async () => {
     mockFetch([
-      chunkEvent('{"category": "chitchat", "complexity": "simple", "pluginIds": "user-mail"}'),
+      chunkEvent('{"category": "chitchat", "complexity": "simple", "pluginIds": []}'),
       DONE,
     ]);
     const result = await classifyDirectComplexity({ ...OPTIONS, pluginIndex: PLUGINS });
     expect(result).toEqual({ category: 'chitchat', complexity: 'simple', pluginIds: [] });
+  });
+
+  test.each([
+    ['缺键', '{"category": "chitchat", "complexity": "simple"}', 'missing'],
+    ['字符串', '{"category": "chitchat", "complexity": "simple", "pluginIds": "user-mail"}', 'invalid-type'],
+    ['null', '{"category": "chitchat", "complexity": "simple", "pluginIds": null}', 'invalid-type'],
+    ['含非字符串元素', '{"category": "chitchat", "complexity": "simple", "pluginIds": ["user-mail", 3]}', 'invalid-type'],
+    ['全是索引外 id', '{"category": "chitchat", "complexity": "simple", "pluginIds": ["ghost", "Calendar"]}', 'invalid-id'],
+  ])('F2 插件字段异常（%s）→ 不带 pluginIds，标 %s，category/complexity 保留', async (_name, json, issue) => {
+    mockFetch([chunkEvent(json), DONE]);
+    const result = await classifyDirectComplexity({ ...OPTIONS, pluginIndex: PLUGINS });
+    expect(result).toEqual({ category: 'chitchat', complexity: 'simple', pluginIssue: issue });
+    expect(result).not.toHaveProperty('pluginIds');
+  });
+
+  test('F2 部分命中（ghost + user-mail）→ 剔除越界保留命中，不算异常', async () => {
+    mockFetch([
+      chunkEvent('{"category": "chitchat", "complexity": "simple", "pluginIds": ["ghost", "user-mail"]}'),
+      DONE,
+    ]);
+    const result = await classifyDirectComplexity({ ...OPTIONS, pluginIndex: PLUGINS });
+    expect(result).toEqual({ category: 'chitchat', complexity: 'simple', pluginIds: ['user-mail'] });
+  });
+
+  test('没传索引 → 缺 pluginIds 不算异常（无 pluginIssue）', async () => {
+    mockFetch([chunkEvent('{"category": "chitchat", "complexity": "simple"}'), DONE]);
+    const result = await classifyDirectComplexity({ ...OPTIONS });
+    expect(result).not.toHaveProperty('pluginIssue');
   });
 
   test('没传索引 → 返回值不含 pluginIds 键（既有整对象断言的成立条件）', async () => {
@@ -596,6 +624,51 @@ describe('classifyDirectComplexity 插件索引（Phase 4 只读期 2026-10-03�
     const result = await classifyDirectComplexity({ ...OPTIONS });
     expect(result).toEqual({ category: 'chitchat', complexity: 'simple' });
     expect(result).not.toHaveProperty('pluginIds');
+  });
+});
+
+describe('classifyDirectComplexityRace F2 严格胜者（插件字段异常的腿让位）', () => {
+  const A = 'ic-model';
+  const B = 'ic-model-bk';
+  const RACE = { ...OPTIONS, model: A, pluginIndex: [{ id: 'user-mail', description: '收发邮件' }] };
+  const bad = '{"category": "chitchat", "complexity": "simple", "pluginIds": "user-mail"}';
+  const good = '{"category": "chitchat", "complexity": "simple", "pluginIds": ["user-mail"]}';
+
+  beforeEach(() => {
+    delete process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL;
+    delete process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL_BK;
+  });
+
+  function mockByModel(byModel: Record<string, string>): void {
+    fetchMock.mockImplementation(async (_url: string, init?: RequestInit) => {
+      const model = (JSON.parse(String(init?.body ?? '{}')) as { model?: string }).model ?? '';
+      return sseResponse([chunkEvent(byModel[model] ?? ''), DONE]);
+    });
+  }
+
+  test('一腿插件字段损坏、另一腿完整 → 完整的腿赢', async () => {
+    mockByModel({ [A]: bad, [B]: good });
+    const race = await classifyDirectComplexityRace(RACE);
+    expect(race.model).toBe(B);
+    expect(race.classification).toEqual({ category: 'chitchat', complexity: 'simple', pluginIds: ['user-mail'] });
+  });
+
+  test('两腿都损坏 → 降级胜出：保留 category/complexity，带 pluginIssue 不带 pluginIds', async () => {
+    mockByModel({ [A]: bad, [B]: bad });
+    const race = await classifyDirectComplexityRace(RACE);
+    expect(race.classification).toEqual({
+      category: 'chitchat',
+      complexity: 'simple',
+      pluginIssue: 'invalid-type',
+    });
+    expect(race.classification).not.toHaveProperty('pluginIds');
+  });
+
+  test('一腿损坏、另一腿 null → 取损坏腿的降级结论（不丢 L2 档位）', async () => {
+    mockByModel({ [A]: bad, [B]: '截断' });
+    const race = await classifyDirectComplexityRace(RACE);
+    expect(race.classification?.pluginIssue).toBe('invalid-type');
+    expect(race.classification?.complexity).toBe('simple');
   });
 });
 

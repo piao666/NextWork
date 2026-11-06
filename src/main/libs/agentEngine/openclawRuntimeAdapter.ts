@@ -9626,6 +9626,13 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // 所以没有 `[SkillRoute][readonly] ... match=` 那种一致率可算，只能看分布
       // （分类器拿到插件目录后到底会选谁、会不会滥选）。这条日志就是那个观测面。
       classifyPluginIds = classification?.pluginIds;
+      if (classification?.pluginIssue) {
+        console.warn(
+          `[PluginRoute][degraded] session=${sessionId.slice(0, 8)}`
+          + ` enabled=${classifyPluginIndexCount}`
+          + ` issue=${classification.pluginIssue} (pluginFilter not applied)`,
+        );
+      }
       if (classifyPluginIds !== undefined) {
         console.log(
           `[PluginRoute][readonly] session=${sessionId.slice(0, 8)}`

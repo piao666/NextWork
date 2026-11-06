@@ -29,6 +29,10 @@ import {
 
 export type DirectComplexity = 'simple' | 'medium' | 'complex' | 'reasoning';
 
+/** F2：带插件索引时 `pluginIds` 字段的三种异常。合法空数组 `[]` 不在其中。 */
+export const CLASSIFY_PLUGIN_ISSUES = ['missing', 'invalid-type', 'invalid-id'] as const;
+export type ClassifyPluginIssue = typeof CLASSIFY_PLUGIN_ISSUES[number];
+
 export type DirectClassification = {
   category: string;
   complexity: DirectComplexity;
@@ -57,6 +61,13 @@ export type DirectClassification = {
    * `undefined` 在消费端**等价**，但在解析端刻意不同（区别见上面第二条）。
    */
   pluginIds?: string[];
+  /**
+   * F2：带插件索引时，模型的 `pluginIds` 缺键 / 类型错误 / 全是索引外 id —— 此时
+   * **不带 `pluginIds`**（消费端不下发 pluginFilter，权限不扩大），category/complexity
+   * 仍可用。它与「模型明确返回 `[]`」是两件事，竞速层据此让完整的腿优先胜出。
+   * 只在异常时出现；正常结论里没有这个键。
+   */
+  pluginIssue?: ClassifyPluginIssue;
 };
 
 export type ClassifyDirectComplexityOptions = {
@@ -449,17 +460,24 @@ async function runRaceLegs(
   return new Promise<ClassifyDirectRaceResult>((resolve) => {
     let pending = legs.length;
     let settled = false;
+    // F2 严格胜者：插件字段异常的腿只是「降级候选」，不立即胜出；有完整的腿就让
+    // 完整的赢，全员都降级才取最先到的那条（保留合法 category/complexity，
+    // 不带 pluginIds）。等待上限仍是各腿自己的共享窗口，不新增超时。
+    let degraded: { classification: DirectClassification; model: string } | null = null;
     legs.forEach((leg, i) => {
       void leg.then(({ classification, model }) => {
         if (settled) return;
-        if (classification) {
+        if (classification && !classification.pluginIssue) {
           settled = true;
           // ★ 修复②：胜者 settle，其余腿立即取消（胜者自己的 controller 不需要再动）。
           controllers.forEach((c, j) => { if (j !== i) c.abort(); });
           resolve({ classification, model });
-        } else if (--pending === 0) {
+          return;
+        }
+        if (classification && !degraded) degraded = { classification, model };
+        if (--pending === 0) {
           settled = true;
-          resolve({ classification: null, model: '' });
+          resolve(degraded ?? { classification: null, model: '' });
         }
       });
     });
@@ -759,17 +777,39 @@ function toClassification(
     category: category.trim(),
   };
   if (pluginIds) {
-    // 非数组（模型吐了 null / 字符串 / 缺键）一律当「没选到」—— 与越界
-    // 同一种处理：宁可空，不给一个没校验过的值。
-    const raw = Array.isArray(parsed.pluginIds) ? parsed.pluginIds : [];
-    const picked: string[] = [];
-    for (const entry of raw) {
-      const id = typeof entry === 'string' ? entry.trim() : '';
-      if (!id || !pluginIds.has(id) || picked.includes(id)) continue;
-      picked.push(id);
-      if (picked.length >= CLASSIFY_PLUGIN_MAX_IDS) break;
-    }
-    classification.pluginIds = picked;
+    const verdict = readPluginIds(parsed.pluginIds, pluginIds);
+    if (verdict.issue) classification.pluginIssue = verdict.issue;
+    else classification.pluginIds = verdict.picked;
   }
   return classification;
+}
+
+/**
+ * F2 插件字段双层校验：
+ * - 结构层：缺键 → `missing`；非数组 / 含非字符串元素（含 null）→ `invalid-type`。
+ *   这三种都不是「模型明确不需要插件」，不能当 `[]`。
+ * - 内容层：id 须逐字命中本轮索引，去重、最多 3 个；非空数组但**一个都没命中**
+ *   → `invalid-id`（整体幻觉）。部分命中时与 Stage1 口径一致：剔除越界、保留命中。
+ * - 模型明确返回 `[]` 是合法空，原样 `picked: []`。
+ */
+function readPluginIds(
+  raw: unknown,
+  index: ReadonlySet<string>,
+): { picked: string[]; issue: ClassifyPluginIssue | null } {
+  if (raw === undefined) return { picked: [], issue: 'missing' };
+  if (!Array.isArray(raw) || raw.some(entry => typeof entry !== 'string')) {
+    return { picked: [], issue: 'invalid-type' };
+  }
+  const picked: string[] = [];
+  let sawCandidate = false;
+  for (const entry of raw as string[]) {
+    const id = entry.trim();
+    if (!id) continue;
+    sawCandidate = true;
+    if (!index.has(id) || picked.includes(id)) continue;
+    picked.push(id);
+    if (picked.length >= CLASSIFY_PLUGIN_MAX_IDS) break;
+  }
+  if (sawCandidate && picked.length === 0) return { picked: [], issue: 'invalid-id' };
+  return { picked, issue: null };
 }
