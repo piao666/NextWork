@@ -868,12 +868,15 @@ const MarkdownContent: React.FC<MarkdownContentProps> = ({
   forceExpanded = false,
   onImageClick,
 }) => {
-  const [isExpanded, setIsExpanded] = useState(false);
+  // 折叠是**纯手动**状态：默认一律完整渲染，只有用户点了「收起」才进轻量预览。
+  // 以前是反过来的（>8KB 自动落进预览态，点了「展开」才出正文），用户看到的就是
+  // 「内容大 → 底部还没展示完就自动收起了」（2026-11-06 钉钉私聊诊断包现场）。
+  const [isCollapsed, setIsCollapsed] = useState(false);
   // 同名文件兜底（见 services/artifactPathRescue.ts）。直接从 context 取，不走 prop：
   // 会渲染本地文件链接的入口有七八个，逐层加参数必漏。
   const rescueLocalFilePath = useLocalFileRescue();
   const canUseLargePreview = enableLargePreview && shouldUseLargeMarkdownPreview(content);
-  const useLargePreview = forceExpanded ? false : canUseLargePreview && !isExpanded;
+  const useLargePreview = canUseLargePreview && isCollapsed && !forceExpanded;
   const components = useMemo(
     () => createMarkdownComponents(
       resolveLocalFilePath,
@@ -904,12 +907,14 @@ const MarkdownContent: React.FC<MarkdownContentProps> = ({
             <button
               type="button"
               className="text-primary hover:text-primary-hover"
-              onClick={() => setIsExpanded(true)}
+              onClick={() => setIsCollapsed(false)}
             >
               {i18nService.t('expand')}
             </button>
           </div>
-          <pre className="max-h-[420px] overflow-auto whitespace-pre-wrap break-words p-3 text-[13px] leading-5 text-foreground">
+          {/* 纵向不设限高：以前 max-h-[420px] 把预览卡成一条窄窗、底部内容被截，用户
+              明确要求「y 轴全部放开」。横向溢出时才出滚动条。 */}
+          <pre className="overflow-x-auto whitespace-pre-wrap break-words p-3 text-[13px] leading-5 text-foreground">
             {getLargeMarkdownPreview(content)}
           </pre>
         </div>
@@ -919,12 +924,12 @@ const MarkdownContent: React.FC<MarkdownContentProps> = ({
 
   return (
     <div className={`markdown-content min-w-0 max-w-full text-[15px] ${leadingClassName} ${className}`} style={style}>
-      {canUseLargePreview && (
+      {canUseLargePreview && !forceExpanded && (
         <div className="mb-2 flex justify-end">
           <button
             type="button"
             className="text-xs text-primary hover:text-primary-hover"
-            onClick={() => setIsExpanded(false)}
+            onClick={() => setIsCollapsed(true)}
           >
             {i18nService.t('collapse')}
           </button>

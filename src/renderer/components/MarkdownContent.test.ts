@@ -156,17 +156,23 @@ test('large markdown preview keeps the head and latest tail', () => {
   expect(preview.length).toBeLessThan(content.length);
 });
 
-test('large markdown preview can be disabled for full document renderers', () => {
+test('large markdown renders in full by default and only collapses on demand', () => {
+  // 2026-11-06：折叠改成纯手动。超大内容默认必须整篇渲染（正文出现、不出现轻量预览条），
+  // 只保留一个「收起」入口；以前默认落进预览态就是「底部还没展示完就自动收起」。
   const content = `# Full file\n\n${'x'.repeat(8 * 1024 + 1)}`;
   const defaultHtml = renderToStaticMarkup(React.createElement(MarkdownContent, { content }));
-  const fullHtml = renderToStaticMarkup(React.createElement(MarkdownContent, {
+  const disabledHtml = renderToStaticMarkup(React.createElement(MarkdownContent, {
     content,
     enableLargePreview: false,
   }));
 
-  expect(defaultHtml).toMatch(/内容较大|Large content/);
-  expect(fullHtml).not.toMatch(/内容较大|Large content/);
-  expect(fullHtml).toContain('Full file');
+  expect(defaultHtml).toContain('Full file');
+  expect(defaultHtml).not.toMatch(/内容较大|Large content/);
+  expect(defaultHtml).toMatch(/收起|Collapse/);
+
+  expect(disabledHtml).toContain('Full file');
+  expect(disabledHtml).not.toMatch(/内容较大|Large content/);
+  expect(disabledHtml).not.toMatch(/收起|Collapse/);
 });
 
 test('compact spacing reduces list margins for user message rendering', () => {
