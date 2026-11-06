@@ -200,6 +200,53 @@ describe('translateService', () => {
     expect(peak).toBeGreaterThan(0);
     expect(peak).toBeLessThanOrEqual(3);
   });
+
+  test('中英混排按行只翻英文行，中文行不经模型原样保留（2026-11-05 回归）', async () => {
+    // 现场形态：娱乐新闻推荐轮的 thinking —— 英文思考句 + 誊抄的中文已发清单。
+    // 旧口径整条被判「不需要翻译」，点「译成中文」后英文句纹丝不动。
+    const sentBodies: string[] = [];
+    globalFetchImpl = async (_input, init) => {
+      const body = JSON.parse((init as { body?: string })?.body ?? '{}');
+      sentBodies.push(body.messages?.[1]?.content ?? '');
+      return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: '让我搜些没推过的新鲜娱乐新闻。' } }] }) };
+    };
+    const service = await loadTranslateService();
+
+    const mixed = `Let me search for more fresh entertainment news.
+The previous ones covered:
+1. 赵家班交响乐
+2. 黄泽林与陈康堤分手
+3. 陈柏霖与陈庭萱登记结婚
+4. 罗正自曝参加黄子韬徐艺洋婚礼随礼`;
+    const result = await service.translate(mixed);
+
+    // 英文两行都换成了译文，中文行与行结构原样。
+    expect(result).toBe(`让我搜些没推过的新鲜娱乐新闻。
+让我搜些没推过的新鲜娱乐新闻。
+1. 赵家班交响乐
+2. 黄泽林与陈康堤分手
+3. 陈柏霖与陈庭萱登记结婚
+4. 罗正自曝参加黄子韬徐艺洋婚礼随礼`);
+    // 只有英文行发了请求：2 行各一次。
+    expect(sentBodies).toHaveLength(2);
+    expect(sentBodies[0]).toContain('Let me search for more fresh entertainment news.');
+    expect(sentBodies[1]).toContain('The previous ones covered:');
+    // 中文清单绝不能进请求体。
+    expect(sentBodies.some((body) => body.includes('赵家班交响乐'))).toBe(false);
+  });
+
+  test('混排消息所有英文行都翻失败时整条回落原文，不缓存', async () => {
+    globalFetchImpl = async () => ({ ok: false, status: 503, json: async () => ({}) });
+    const service = await loadTranslateService();
+
+    // 汉字占比要真的过 30% 才走混合路径（整段判「中文为主」）。
+    const mixed = `Let me try something.
+中文行不该被动，第二行也保持原样不动`;
+    const result = await service.translate(mixed);
+
+    expect(result).toBe(mixed);
+    expect(service.getCached(mixed)).toBeUndefined();
+  });
 });
 
 describe('containsChinese', () => {

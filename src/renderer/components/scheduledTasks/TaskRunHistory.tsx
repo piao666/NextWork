@@ -294,9 +294,17 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
                   </span>
                 )}
                 {/* [P-48] 投递结果徽标：引擎 run 行已交付 deliveryStatus，此前被
-                    mapGatewayRun 丢弃——「显示成功但群里没收到」无法区分。四种取值
-                    都渲染；not-requested（任务没配投递）用最弱样式，避免每行噪音。 */}
-                {run.deliveryStatus && (
+                    mapGatewayRun 丢弃——「显示成功但群里没收到」无法区分。
+                    2026-11-05 口径：not-requested（任务没配投递）不渲染——
+                    「不投递」是这类任务的常态，挂出来用户当成报错
+                    （用户原话：定时任务本来正常的，别让人以为是报错）。
+                    2026-11-05 二次口径：unknown（投递结果未知）也不渲染——
+                    它出现的场景几乎都是 run 被重启/中断打断、没跑到投递环节，
+                    错误行已有红字终态，黄标挂着只会被读成第二份报错
+                    （用户原话：不渲染这个状态）。delivered / not-delivered 照旧。 */}
+                {run.deliveryStatus &&
+                  (run.deliveryStatus === 'delivered' ||
+                    run.deliveryStatus === 'not-delivered') && (
                   <span
                     className={`shrink-0 text-xs ${
                       deliveryBadgeClass[run.deliveryStatus] ?? 'text-secondary/60'
@@ -368,6 +376,7 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
           runStartedAt={viewingRun.startedAt}
           sessionId={viewingRun.sessionId}
           sessionKey={viewingRun.sessionKey}
+          runId={viewingRun.runId}
           runSummary={viewingRun.summary}
           runError={viewingRun.error}
           runDurationMs={viewingRun.durationMs}

@@ -247,6 +247,33 @@ describe('AppUpdateCoordinator', () => {
     expect(mocks.downloadUpdate).not.toHaveBeenCalled();
   });
 
+  test('accepts a Windows download landing page instead of failing the check', async () => {
+    // 2026-11-04：测试服把 3.0.0 的 windowsX64 指到 /download-list 落地页，
+    // 安装包传输层校验判 invalid-extension 抛错，整次检查失败，用户看不到新版本。
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    const landingPageUrl = 'https://nextwork-test.maas.com.cn/download-list';
+    mocks.fetch.mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        code: 0,
+        data: {
+          value: {
+            version: READY_VERSION,
+            windowsX64: { url: landingPageUrl },
+          },
+        },
+      }),
+    });
+    const coordinator = new AppUpdateCoordinator(createStoreStub());
+
+    const result = await coordinator.checkNow({ manual: true });
+
+    expect(result.success).toBe(true);
+    expect(result.state.status).toBe(AppUpdateStatus.Available);
+    expect(result.state.info?.url).toBe(landingPageUrl);
+    expect(mocks.downloadUpdate).not.toHaveBeenCalled();
+  });
+
   test('does not restore a persisted Windows installer from an untrusted source', async () => {
     Object.defineProperty(process, 'platform', { value: 'win32' });
     const store = createStoreStub();

@@ -416,7 +416,7 @@ export function finalizeCronFailureNotifications(
               200,
             )}`,
           ]
-        : cronFailureDetailLines(job.state.lastErrorReason);
+        : cronFailureDetailLines(job.state.lastErrorReason, undefined, job.state.lastError);
     const payload: ReplyPayload = {
       text: [`定时任务「${job.name || job.id}」投递失败`, ...detailLines].join("\n"),
     };

@@ -34,6 +34,23 @@ const CRON_MODEL_OVERRIDE_REJECTION_RE =
 export type ScheduledTaskQuotaEvidence = {
   /** 见 openclawTokenProxy 的 OpenClawTokenProxyQuotaError.preDeductionShortOfBalance。 */
   preDeductionShortOfBalance?: boolean;
+  /**
+   * 上游把这个模型的 endpoint 关掉了（2026-11-05）。
+   *
+   * 与上面那条同一个理由：`lastError` 里读不出来。上游直回
+   * `400 InvalidEndpoint.ClosedEndpoint`，引擎的 failover 层把 400 一律洗成
+   * `LLM request failed: provider rejected the request schema or tool payload.`
+   * 再落到 RequestParameterInvalid —— 与「请求体写错了」同形，光看文本无解。
+   * 只有 token proxy 见过上游原文，见
+   * peekFreshOpenClawTokenProxyEndpointClosedError。
+   *
+   * 语义上与「模型被拿走」完全等价：这个模型的这条路已经不通（同账号其它模型
+   * 正常），重跑同一个必然同败，能救的只有换模型。所以它同时放行
+   * isScheduledTaskModelUnavailableError（换模型闸）与 isUpstreamModelRejectionError
+   * （跳过 retry-current）—— 只放行前一个的话，兜底会判成「刷新目录再拿同一个模型
+   * 重跑」，白跑一轮再撞同一个 400。
+   */
+  endpointClosed?: boolean;
 };
 
 /**
@@ -60,6 +77,10 @@ export function isScheduledTaskModelUnavailableError(
   // 文本判不出来的那一种：引擎已经把原文洗掉，面别只剩下 proxy 手里这一份。
   // 真欠费（余额为 0）在 proxy 那边不会被标成这一面，所以与上面那条不冲突。
   if (evidence?.preDeductionShortOfBalance) return true;
+  // 上游把这个模型的 endpoint 关了（2026-11-05 诊断包 058d3126）：与「模型被拿走」
+  // 完全等价 —— 重跑同一个模型必然同败。同样只有 proxy 手里有这份证据，见
+  // ScheduledTaskQuotaEvidence.endpointClosed。
+  if (evidence?.endpointClosed) return true;
   const errorKey = classifyErrorKey(lastError);
   // 预扣费「余额够别的、只是不够这一轮」要**放行换模型**，理由见该 key 的注释
   // （2026-10-12 客户机实证：g-5.5 报这条 403，切到消耗更低的模型当场跑通，全程
@@ -140,5 +161,9 @@ export function isUpstreamModelRejectionError(
   // 见过上游原文 —— 不认这份证据，兜底就会判成 retry-current，拿同一个贵模型重跑，
   // 必然再回同一句 403。
   if (evidence?.preDeductionShortOfBalance) return true;
+  // 上游把 endpoint 关了：同样「目录说它还在，但重跑救不了」—— 服务端的模型清单与
+  // 推理网关是两条链路，模型条目照样列着，只是那一档的入口关掉了。判成 retry-current
+  // 就会拿同一个模型再跑一轮，必然再撞同一个 400（2026-11-05 客户机三轮实证）。
+  if (evidence?.endpointClosed) return true;
   return classifyErrorKey(lastError) === CoworkErrorI18nKey.InsufficientBalanceForModelCost;
 }

@@ -189,6 +189,78 @@ describe('openclaw DingTalk plugin patches', () => {
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
+  // ask_user 选项提示：引擎按 kind="tool" + channelData.askUser 投递，插件原先把它静默丢弃，
+  // 钉钉端（尤其手机）完全看不到选项。patch 后必须按普通消息发出，且 src / dist 缩进各自一致。
+  test('delivers ask_user option prompts as plain messages in source and dist dispatchers', () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dingtalk-plugin-patch-'));
+    const pluginDir = path.join(tempDir, 'dingtalk-connector');
+    const sourceDispatcher = path.join(pluginDir, 'src', 'reply-dispatcher.ts');
+    const distDispatcher = path.join(pluginDir, 'dist', 'message-handler-test.mjs');
+    fs.mkdirSync(path.dirname(sourceDispatcher), { recursive: true });
+    fs.mkdirSync(path.dirname(distDispatcher), { recursive: true });
+    fs.mkdirSync(path.join(pluginDir, 'src', 'utils'), { recursive: true });
+    fs.writeFileSync(path.join(pluginDir, 'src', 'utils', 'agent.ts'), 'export {};\n');
+
+    // deliver 体的典型形态：锚点前面有裸文件路径处理，后面跟 final 分支。
+    const dispatcherSource = [
+      '      deliver: async (payload, info) => {',
+      '        let text = payload.text ?? "";',
+      '        if (info?.kind === "final" && text.trim()) {',
+      '          text = await processRawMediaPaths(text);',
+      '        }',
+      '        const hasText = Boolean(text.trim());',
+      '        if (info?.kind === "final") {',
+      '          await sendTextMessage(account.config as DingtalkConfig, sessionWebhook, text, { cfg });',
+      '        }',
+      '      },',
+    ].join('\n');
+    fs.writeFileSync(sourceDispatcher, dispatcherSource);
+    // dist 是 tsdown 产物：同源形态、tab 缩进、无类型断言。
+    fs.writeFileSync(
+      distDispatcher,
+      dispatcherSource
+        .replace(/^        /gm, '\t\t\t')
+        .replace(/ as DingtalkConfig/g, ''),
+    );
+
+    patchDingtalk({ runtimeExtensionsDir: tempDir, log: () => {} });
+    patchDingtalk({ runtimeExtensionsDir: tempDir, log: () => {} }); // 幂等
+
+    for (const patchedPath of [sourceDispatcher, distDispatcher]) {
+      const patched = fs.readFileSync(patchedPath, 'utf-8');
+      expect(patched).toContain('dingtalk_ask_user_prompt_patch');
+      expect(patched.match(/dingtalk_ask_user_prompt_patch/g)).toHaveLength(1);
+      // 分支必须在锚点之前，否则 hasText 之后的分支会先 return。
+      expect(patched.indexOf('askUserBinding')).toBeLessThan(patched.indexOf('const hasText'));
+      expect(patched).toContain('payload');
+      expect(patched).toContain('channelData');
+      // 不写进 final 去重集合，也不走 asyncMode 累积。
+      expect(patched).not.toMatch(/askUser[\s\S]{0,800}deliveredFinalTexts\.add/);
+    }
+
+    // 缩进必须与所在文件一致：src 全空格，dist 全 tab，不能混出 tab+空格。
+    const sourcePatched = fs.readFileSync(sourceDispatcher, 'utf-8');
+    const distPatched = fs.readFileSync(distDispatcher, 'utf-8');
+    const sourceInjected = sourcePatched.slice(
+      sourcePatched.indexOf('// ===== ask_user'),
+      sourcePatched.indexOf('const hasText'),
+    );
+    const distInjected = distPatched.slice(
+      distPatched.indexOf('// ===== ask_user'),
+      distPatched.indexOf('const hasText'),
+    );
+    expect(sourceInjected).not.toMatch(/^\t/m);
+    expect(distInjected.split('\n').filter((l) => l.trim())).not.toEqual(
+      expect.arrayContaining([expect.stringMatching(/^\t+ /)]),
+    );
+
+    // dist 里不得出现 TS 类型断言（裸 JS 会直接语法错误）。
+    expect(distPatched).not.toContain(' as DingtalkConfig');
+    expect(distPatched).not.toContain('as any');
+
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
   test('patches bundled dist workspace resolver', () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dingtalk-plugin-patch-'));
     const pluginDir = path.join(tempDir, 'dingtalk-connector');

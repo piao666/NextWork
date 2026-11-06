@@ -14,8 +14,10 @@ import {
   formatScheduledTaskRunError,
   getTaskDisplayStatus,
   isEngineInternalSessionKey,
+  isPromptScheduleFrequencyMismatch,
   isSavedTaskModelRefTrusted,
   isScheduledTaskModelUnavailable,
+  isValidCronTimeZone,
   localizeScheduledTaskDeliveryError,
   resolveScheduledTaskErrorDetail,
   stripCronMetadataPrefix,
@@ -712,5 +714,93 @@ describe('isEngineInternalSessionKey', () => {
     expect(isEngineInternalSessionKey(null)).toBe(false);
     expect(isEngineInternalSessionKey(undefined)).toBe(false);
     expect(isEngineInternalSessionKey('   ')).toBe(false);
+  });
+});
+
+// 2026-11-05 现场（诊断包 7e16bbaf）：任务正文「每天」配 cron */10，用户改成
+// 「每次」后频率级防重复判据失效、每轮全量出稿。判定必须双向（更密 / 更稀都
+// 报）、保守（认不出的表达式不判）且绝不接进表单阻断校验。
+describe('isPromptScheduleFrequencyMismatch', () => {
+  test('现场形态：正文「每天」+ cron */10 报错配', () => {
+    expect(
+      isPromptScheduleFrequencyMismatch('每天推荐2个热度最高的娱乐新闻给我，不要重复', 'cron', '*/10 * * * *'),
+    ).toBe(true);
+  });
+
+  test('正文「每次」不构成频率约束，同调度不报', () => {
+    expect(
+      isPromptScheduleFrequencyMismatch('每次推荐2个热度最高的娱乐新闻给我，不要重复', 'cron', '*/10 * * * *'),
+    ).toBe(false);
+  });
+
+  test('频率词与调度档位一致时不报', () => {
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'daily', '')).toBe(false);
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'cron', '0 9 * * *')).toBe(false);
+    expect(isPromptScheduleFrequencyMismatch('每周汇总', 'weekly', '')).toBe(false);
+    expect(isPromptScheduleFrequencyMismatch('每小时提醒', 'cron', '0 * * * *')).toBe(false);
+    expect(isPromptScheduleFrequencyMismatch('每小时提醒', 'hourly', '')).toBe(false);
+  });
+
+  test('反向错配也报：正文「每天」配每周调度', () => {
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'weekly', '')).toBe(true);
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'cron', '0 9 * * 1')).toBe(true);
+  });
+
+  test('cron 每 15 分钟配「每天」也报；dom 约束走月级档', () => {
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'cron', '*/15 * * * *')).toBe(true);
+    expect(isPromptScheduleFrequencyMismatch('每周发一条', 'cron', '0 9 1 * *')).toBe(true);
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'cron', '0 9 1 * *')).toBe(true);
+  });
+
+  test('「每月」不在词表：正文只写每月时不判', () => {
+    expect(isPromptScheduleFrequencyMismatch('每月发一条', 'daily', '')).toBe(false);
+  });
+
+  test('解析不了的 cron 字段与 once/advanced 不判（宁漏勿误）', () => {
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'cron', 'L W * * MON')).toBe(false);
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'cron', '')).toBe(false);
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'once', '')).toBe(false);
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'advanced', '')).toBe(false);
+  });
+
+  test('无频率词的正文一律不报', () => {
+    expect(isPromptScheduleFrequencyMismatch('推荐2个娱乐新闻', 'cron', '*/10 * * * *')).toBe(false);
+    expect(isPromptScheduleFrequencyMismatch('', 'daily', '')).toBe(false);
+  });
+});
+
+// 2026-11-05 现场：时区填成 `bejing`（既拼错又非 IANA 名），表单原样透传给引擎，
+// cron.add 在 croner 的 CronDate/toTZ 里炸出一大段英文原文。判据必须与引擎同源
+// （都是 Intl.DateTimeFormat 试一遍），既不误拦引擎认得的别名，也不放过漏网的写法。
+describe('isValidCronTimeZone', () => {
+  test('现场形态：bejing / beijing / Asia/Beijing 一律判非法', () => {
+    expect(isValidCronTimeZone('bejing')).toBe(false);
+    expect(isValidCronTimeZone('beijing')).toBe(false);
+    expect(isValidCronTimeZone('Asia/Beijing')).toBe(false);
+    expect(isValidCronTimeZone('Shanghai')).toBe(false);
+  });
+
+  test('标准 IANA 名合法，大小写不敏感', () => {
+    expect(isValidCronTimeZone('Asia/Shanghai')).toBe(true);
+    expect(isValidCronTimeZone('asia/shanghai')).toBe(true);
+    expect(isValidCronTimeZone('  Asia/Shanghai  ')).toBe(true);
+    expect(isValidCronTimeZone('UTC')).toBe(true);
+  });
+
+  test('引擎认得的别名不误拦（US/Eastern、PRC、Japan、Etc/GMT-8）', () => {
+    expect(isValidCronTimeZone('US/Eastern')).toBe(true);
+    expect(isValidCronTimeZone('PRC')).toBe(true);
+    expect(isValidCronTimeZone('Japan')).toBe(true);
+    expect(isValidCronTimeZone('Etc/GMT-8')).toBe(true);
+  });
+
+  test('GMT+8 / UTC+8 这类偏移写法引擎不认，判非法', () => {
+    expect(isValidCronTimeZone('GMT+8')).toBe(false);
+    expect(isValidCronTimeZone('UTC+8')).toBe(false);
+  });
+
+  test('留空合法（表示用系统时区），纯空白同视', () => {
+    expect(isValidCronTimeZone('')).toBe(true);
+    expect(isValidCronTimeZone('   ')).toBe(true);
   });
 });

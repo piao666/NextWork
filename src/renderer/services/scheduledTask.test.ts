@@ -3,6 +3,7 @@ import { afterEach, describe, expect, test, vi } from 'vitest';
 import { ScheduledTaskDataStatus } from '../../scheduledTask/constants';
 import {
   setAllRunsStatus,
+  setTaskListError,
   setTaskListStatus,
   setTasks,
 } from '../store/slices/scheduledTaskSlice';
@@ -51,6 +52,7 @@ function stubScheduledTaskApi(overrides: Record<string, unknown>): void {
 afterEach(() => {
   dispatch.mockReset();
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 describe('ScheduledTaskService startup state', () => {
@@ -92,6 +94,113 @@ describe('ScheduledTaskService startup state', () => {
       setAllRunsStatus(ScheduledTaskDataStatus.Loading),
       setAllRunsStatus(ScheduledTaskDataStatus.Starting),
     ]);
+  });
+});
+
+/**
+ * [2026-11-05 用户要求] 「这块重试能改成自动重试么？」——现场是
+ * `gateway request timeout for cron.list`：首屏只剩一张「加载失败 / 重试」的卡片，
+ * 得用户自己点。这条路径上没有任何自动恢复通道（主进程首轮轮询失败不发 refresh），
+ * 所以补火只能落在渲染层，这组用例把「失败不再直接落 Error」锁住。
+ */
+describe('ScheduledTaskService task list auto retry', () => {
+  const statuses = (): unknown[] =>
+    dispatch.mock.calls
+      .map(call => call[0] as { type: string; payload?: unknown })
+      .filter(action => action.type === 'scheduledTask/setTaskListStatus')
+      .map(action => action.payload);
+
+  test('a first-screen timeout enters Retrying instead of showing the manual retry page', async () => {
+    vi.useFakeTimers();
+    stubScheduledTaskApi({
+      list: vi.fn(async () => ({
+        success: false,
+        ready: true,
+        error: 'gateway request timeout for cron.list',
+      })),
+    });
+    const service = new ScheduledTaskService();
+
+    await service.loadTasks();
+
+    // 用户看到的第一件事是「正在自动重试」，不是失败页 —— 失败页要等三次都补不回来。
+    expect(statuses()).toEqual([
+      ScheduledTaskDataStatus.Loading,
+      ScheduledTaskDataStatus.Retrying,
+    ]);
+    const types = dispatch.mock.calls.map(call => (call[0] as { type: string }).type);
+    expect(types).not.toContain('scheduledTask/setTaskListError');
+    service.destroy();
+  });
+
+  test('recovers from the first auto retry and lands on the list', async () => {
+    vi.useFakeTimers();
+    let calls = 0;
+    stubScheduledTaskApi({
+      list: vi.fn(async () => {
+        calls += 1;
+        if (calls === 1) {
+          return { success: false, ready: true, error: 'gateway request timeout for cron.list' };
+        }
+        return { success: true, ready: true, tasks: [] };
+      }),
+    });
+    const service = new ScheduledTaskService();
+
+    await service.loadTasks();
+    expect(calls).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(3_000);
+
+    expect(calls).toBe(2);
+    expect(dispatch.mock.calls.map(call => call[0])).toContainEqual(setTasks([]));
+    expect(dispatch.mock.calls.map(call => (call[0] as { type: string }).type)).not.toContain(
+      'scheduledTask/setTaskListError',
+    );
+    service.destroy();
+  });
+
+  test('falls back to the manual retry page only after every auto retry fails', async () => {
+    vi.useFakeTimers();
+    stubScheduledTaskApi({
+      list: vi.fn(async () => ({
+        success: false,
+        ready: true,
+        error: 'gateway request timeout for cron.list',
+      })),
+    });
+    const service = new ScheduledTaskService();
+
+    await service.loadTasks();
+    // 首屏那一次 + 3 次自动补火。
+    await vi.advanceTimersByTimeAsync(3_000);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.advanceTimersByTimeAsync(30_000);
+
+    expect(dispatch.mock.calls.map(call => call[0])).toContainEqual(
+      setTaskListError('gateway request timeout for cron.list'),
+    );
+    service.destroy();
+  });
+
+  test('destroy stops a retry chain that has not fired yet', async () => {
+    vi.useFakeTimers();
+    const list = vi.fn(async () => ({
+      success: false,
+      ready: true,
+      error: 'gateway request timeout for cron.list',
+    }));
+    stubScheduledTaskApi({ list });
+    const service = new ScheduledTaskService();
+
+    await service.loadTasks();
+    expect(list).toHaveBeenCalledTimes(1);
+
+    service.destroy();
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    // 页面切走之后不该继续打网关。
+    expect(list).toHaveBeenCalledTimes(1);
   });
 });
 

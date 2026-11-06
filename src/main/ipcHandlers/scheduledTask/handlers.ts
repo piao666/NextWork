@@ -5,9 +5,9 @@ import {
   CoworkErrorI18nKey,
   isLobsterAIQuotaExhaustedError,
   isUpstreamContentInspectionError,
+  isUpstreamEndpointClosedError,
   looksLikeLocalizedErrorCopy,
 } from '../../../common/coworkErrorClassify';
-import { t } from '../../i18n';
 import {
   DeliveryMode as STDeliveryMode,
   IpcChannel as ScheduledTaskIpc,
@@ -33,7 +33,9 @@ import {
   type Platform,
   PlatformRegistry,
 } from '../../../shared/platform';
+import { t } from '../../i18n';
 import {
+  peekFreshOpenClawTokenProxyEndpointClosedError,
   peekRecentOpenClawTokenProxyContentInspectionError,
   peekRecentOpenClawTokenProxyQuotaError,
 } from '../../libs/openclawTokenProxy';
@@ -91,6 +93,47 @@ const annotateRunsWithContentInspection = <T extends { error?: string | null }>(
     const rejected = peekRecentOpenClawTokenProxyContentInspectionError();
     if (!rejected) return run;
     return { ...run, error: `${raw} (${rejected.message})` };
+  });
+};
+
+/**
+ * 把「上游把这个模型的 endpoint 关了」这条证据补到 cron run 的 error 上
+ *（2026-11-05 诊断包 058d3126，定时任务「菜品学习」）。
+ *
+ * 和上面那条 content inspection 是同一个套路、同一个理由，只是换了证据：
+ * 引擎记在 cron run 上的 error 是它自己 failover 层的结论 —— 上游回的是
+ *   `400 {"error":{"code":"InvalidEndpoint.ClosedEndpoint","message":"The request
+ *   targeted an endpoint that is currently closed or temporarily unavailable."}}`
+ * 引擎把 400 一律判成 failoverReason=format，上游原文一个字都没留下来，只剩
+ * `LLM request failed: provider rejected the request schema or tool payload.`
+ * 渲染层拿这句只能归类成「请求内容异常」——与事实相反（请求内容没错，是那个模型的
+ * 入口关了），用户照着提示重发了三轮（15:00/15:15/15:30）全部同败。
+ *
+ * 唯一见过上游原文的是同进程的 token proxy，所以只有这一层能复述真正的原因。
+ *
+ * ⚠️ 只**追加**判词，绝不把 error 换成友好文案：渲染层的「技术详情」靠
+ * `原文 !== 友好文案` 决定要不要展开原文（resolveScheduledTaskErrorDetail），
+ * 换成文案等于把原文吞了。追加后技术详情里能看到上游原话。
+ *
+ * 判据三重收窄（与 content inspection 那条逐条对应）：
+ *   1. 这条 run 自己的 error 得先被归成 RequestParameterInvalid（引擎只在
+ *      400/schema 类失败上给这个结论，等价于「这次失败确实来自上游 400」）；
+ *   2. proxy 在保鲜窗口内确实收到过 `InvalidEndpoint.ClosedEndpoint`；
+ *   3. error 里还没有那段判词（有就说明已经追加过，不重复追加）。
+ *
+ * 注意：这里**不做翻案**（不改 errorKey）。归类翻案在 resolveOpenClawRuntimeError
+ * 那一层做，展示侧据此把这条 run 说成「当前模型已不可用」；本函数只负责让技术详情
+ * 里能看到真正的原因，以及让已经落库的历史 run 重新拿到证据。
+ */
+const annotateRunsWithEndpointClosed = <T extends { error?: string | null }>(runs: T[]): T[] => {
+  return runs.map((run) => {
+    const raw = typeof run.error === 'string' ? run.error.trim() : '';
+    if (!raw) return run;
+    if (isUpstreamEndpointClosedError(raw)) return run;
+    if (classifyErrorKey(raw) !== CoworkErrorI18nKey.RequestParameterInvalid) return run;
+    const closed = peekFreshOpenClawTokenProxyEndpointClosedError();
+    if (!closed) return run;
+    return { ...run, error: `${raw} (${closed.message})` };
   });
 };
 
@@ -1155,7 +1198,9 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
         }
         const runs = annotateRunsWithQuotaExhaustion(
           annotateRunsWithContentInspection(
-            await getCronJobService().listRuns(taskId, limit, offset, filter),
+            annotateRunsWithEndpointClosed(
+              await getCronJobService().listRuns(taskId, limit, offset, filter),
+            ),
           ),
         );
         console.debug('[ScheduledTask] list job run history result:', JSON.stringify({
@@ -1213,7 +1258,9 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
         }
         const runs = annotateRunsWithQuotaExhaustion(
           annotateRunsWithContentInspection(
-            await getCronJobService().listAllRuns(limit, offset, filter),
+            annotateRunsWithEndpointClosed(
+              await getCronJobService().listAllRuns(limit, offset, filter),
+            ),
           ),
         );
         console.debug('[ScheduledTask] list all run history result:', JSON.stringify({

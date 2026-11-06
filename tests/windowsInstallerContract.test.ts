@@ -43,6 +43,14 @@ const electronBuilderConfig = JSON.parse(repoFile('electron-builder.json')) as {
   nsis?: { deleteAppDataOnUninstall?: boolean };
 };
 
+// NSIS `${U+XXXX}` escapes keep scripts/nsis-installer.nsh pure ASCII while
+// still shipping Chinese copy. Decode them so the dialog wording asserted here
+// stays readable in this test instead of as escape soup.
+const decodeNsisUnicode = (text: string): string =>
+  text.replace(/\$\{U\+([0-9A-Fa-f]{4,6})\}/g, (_match, hex: string) =>
+    String.fromCodePoint(parseInt(hex, 16)),
+  );
+
 const classifyFreshTarget = ({
   hasRegistrationEvidence,
   entries,
@@ -665,12 +673,15 @@ describe('Windows installer hardening contracts', () => {
     // Dialog triage: a locked directory tells the user to restart Windows
     // (retrying cannot clear a kernel-terminating process); a stranded tree
     // also names the recovery folder; the live-survivor path keeps the
-    // original close-and-retry wording.
-    expect(gate).toContain('Please restart Windows and retry the update');
-    expect(gate).toContain('Recovery folder: $lobsterGhostProbePath');
-    expect(gate).toContain(
-      'The NextWork update stopped before replacing the previous version because the old application processes could not be confirmed stopped. Please close NextWork and retry.',
-    );
+    // original close-and-retry wording. Copy is Chinese now -- the raw file
+    // carries it as ${U+XXXX} escapes, so decode before asserting.
+    const gateDialogs = decodeNsisUnicode(gate);
+    expect(gateDialogs).toContain('请先重启 Windows，再运行安装程序。');
+    expect(gateDialogs).toContain('恢复目录：$lobsterGhostProbePath');
+    expect(gateDialogs).toContain('NextWork 仍在运行，旧版本未被替换。');
+    expect(gateDialogs).toContain('请先手动退出 NextWork（含托盘图标），再运行安装程序。');
+    expect(gateDialogs).toContain('有无法结束的 NextWork 进程仍占用安装目录，旧版本未被替换。');
+    expect(gateDialogs).toContain('详情日志：$nextworkAppDataDir\\install-timing.log');
     expect(gate).toContain('StrCmp $lobsterGhostProbeStatus "failed" 0 +3');
     expect(gate).toContain('StrCmp $lobsterGhostProbeStatus "stranded" 0 +3');
 

@@ -3,7 +3,7 @@ import path from 'node:path';
 
 import { describe, expect, test } from 'vitest';
 
-import { classifyErrorKey, COWORK_ERROR_UI_LABEL_KEYS, CoworkErrorI18nKey, isDeterministicLinkFailureCode, isLobsterAIQuotaExhaustedError, isProviderRateLimitText } from './coworkErrorClassify';
+import { classifyErrorKey, COWORK_ERROR_UI_LABEL_KEYS, CoworkErrorI18nKey, isDeterministicLinkFailureCode, isLobsterAIQuotaExhaustedError, isProviderRateLimitText, isUpstreamEndpointClosedError } from './coworkErrorClassify';
 
 const classifyError = (error: string) => classifyErrorKey(error) ?? error;
 
@@ -969,5 +969,46 @@ describe('NO_REPLY silent completion current behavior (bug #53 status lock)', ()
     // 现状：run 行 status=ok、error 为空 → 不产生任何错误分类 → 显示裸「已完成」。
     // C2 改造后：应归类为 unknown/no_output 类 key → 本断言同步改。
     expect(classifyErrorKey('')).toBeNull();
+  });
+});
+
+// [端点关闭取证判据] 2026-11-05 客户机诊断包 058d3126，定时任务「菜品学习」。
+// 上游直回 400 InvalidEndpoint.ClosedEndpoint，引擎把 400 一律洗成 schema 模板，
+// 于是「这个模型这条路关了」与「请求体写错了」在 lastError 里完全同形 —— 唯一
+// 见过上游原文的是 token proxy，这条判据只喂 proxy 收集到的那段 body。
+describe('isUpstreamEndpointClosedError（proxy 取证用的窄判据）', () => {
+  const LIVE_BODY = '{"error":{"message":"The request targeted an endpoint that is currently '
+    + 'closed or temporarily unavailable. Request id: 0217938620…","type":"Bad Request",'
+    + '"param":"","code":"InvalidEndpoint.ClosedEndpoint"}}';
+
+  test('认现场那两段（错误码 / 上游原话），任一段单独出现都成立', () => {
+    expect(isUpstreamEndpointClosedError(LIVE_BODY)).toBe(true);
+    expect(isUpstreamEndpointClosedError('InvalidEndpoint.ClosedEndpoint')).toBe(true);
+    expect(
+      isUpstreamEndpointClosedError(
+        'The request targeted an endpoint that is currently closed or temporarily unavailable.',
+      ),
+    ).toBe(true);
+  });
+
+  test('不认无关的 400 —— 判宽了会把真正的请求体错误翻成「换模型」', () => {
+    expect(
+      isUpstreamEndpointClosedError(
+        'The request targeted an endpoint that is currently busy, please retry.',
+      ),
+    ).toBe(false);
+    expect(isUpstreamEndpointClosedError('InvalidParameter')).toBe(false);
+    // 引擎自己合成的 schema 模板在 proxy 侧不该出现（proxy 看的是上游原文），
+    // 这里锁住「别把它当证据」。
+    expect(
+      isUpstreamEndpointClosedError(
+        'LLM request failed: provider rejected the request schema or tool payload.',
+      ),
+    ).toBe(false);
+    expect(isUpstreamEndpointClosedError('')).toBe(false);
+  });
+
+  test('大小写不敏感', () => {
+    expect(isUpstreamEndpointClosedError('invalidendpoint.closedendpoint')).toBe(true);
   });
 });

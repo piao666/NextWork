@@ -45,6 +45,10 @@ import type { CoworkSkillPlacement } from '../../../shared/cowork/skillPlacement
 import { ShareDeploymentCandidateSource } from '../../../shared/shareDeployment/constants';
 import { resolveArtifactAutoPreviewEnabled } from '../../config';
 import { selectIsPostpaidEnterpriseAccount } from '../../features/enterpriseAccount/selectors';
+import {
+  LocalFileRescueProvider,
+  useLocalFileRescueResolver,
+} from '../../providers/LocalFileRescueProvider';
 import { agentService } from '../../services/agent';
 import {
   collectSessionArtifacts,
@@ -58,6 +62,10 @@ import {
   normalizeProjectDirectoryForDedup,
   parseMediaTokensFromText,
 } from '../../services/artifactParser';
+import {
+  collectRescueSourcePaths,
+  parseWrittenPathReceipts,
+} from '../../services/artifactPathRescue';
 import { copyTextToClipboard } from '../../services/clipboard';
 import { configService, ConfigServiceEvent } from '../../services/config';
 import { coworkService } from '../../services/cowork';
@@ -4719,6 +4727,24 @@ if (isAgentBrowserPreviewTabOpen) {
     return formatAssistantDisplayText(value);
   }, []);
 
+  /**
+   * 同名文件兜底的源路径（2026-11-04 会话 0969db78 现场）：模型在最终回复里手写
+   * Markdown 链接时把中文目录「龙虾」percent-encode 成了「螃蟹」，文件明明写好了，
+   * 客户点开却只得到「文件不存在」。兜底索引只认**模型没参与拼写**的两路证据：
+   * 1) 工具写盘回执（`Successfully wrote … to <path>` / `written: <path> … bytes`）；
+   * 2) 渲染端从工具入参解析出的产物路径（sessionArtifacts）。
+   * 正文里的 markdown 链接**不进**索引 —— 它正是被弄坏的那一路。
+   */
+  const localFileRescuePaths = useMemo(() => {
+    const receiptPaths: string[] = [];
+    for (const message of currentSession?.messages ?? []) {
+      if (message.type !== 'tool_result' || !message.content) continue;
+      receiptPaths.push(...parseWrittenPathReceipts(message.content));
+    }
+    return collectRescueSourcePaths(sessionArtifacts, receiptPaths);
+  }, [currentSession?.messages, sessionArtifacts]);
+  const localFileRescueResolver = useLocalFileRescueResolver(localFileRescuePaths);
+
   const handleReEdit = useCallback((message: CoworkMessage) => {
     const ref = promptInputRef.current;
     if (!ref) return;
@@ -6058,7 +6084,29 @@ if (isAgentBrowserPreviewTabOpen) {
     syncConversationScrollFade();
     const container = scrollContainerRef.current;
     if (!container || typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(syncConversationScrollFade);
+    // 内容高度也会在 React 状态之外变化：图片等媒体以 data URL 挂上去后由浏览器
+    // 异步解码，DOM 从 0 高变成实际高度（`max-h-48` 那种一加载就是 192px）。
+    // 这一跳改不动上面那条贴底 effect 的任何依赖项（messagesLength /
+    // lastMessageContent / isStreaming / turns.length 全不变），视口就停在原地；
+    // 等下一次滚动事件到达时 distanceToBottom 早已超过阈值，自动滚动被判成
+    // 脱离并显示「回到底部」按钮 —— 用户看到的就是「有图片时回复不跟着往上走」
+    // （2026-11-04 报告，带图提问后助手那条消息的图片卡片出现时必现）。
+    // 因此在尺寸观察里再补一次贴底：仍处于自动滚动、且没有程序性导航时才动手，
+    // 用户主动上滚（shouldAutoScroll=false）不会被打断。
+    const syncAfterResize = () => {
+      syncConversationScrollFade();
+      const el = scrollContainerRef.current;
+      if (!el) return;
+      // 媒体撑高后容器才真正出现滚动条，轨道 / 回到底部按钮的显示判据都是它，
+      // 一起跟上，否则图片加载完仍按「不可滚动」渲染。
+      setIsScrollable(previous => {
+        const next = el.scrollHeight > el.clientHeight;
+        return previous === next ? previous : next;
+      });
+      if (!shouldAutoScrollRef.current || isNavigatingRef.current) return;
+      el.scrollTop = el.scrollHeight;
+    };
+    const observer = new ResizeObserver(syncAfterResize);
     observer.observe(container);
     Array.from(container.children).forEach(child => observer.observe(child));
     return () => observer.disconnect();
@@ -6272,6 +6320,9 @@ if (isAgentBrowserPreviewTabOpen) {
   return (
     // 分享已切自研 nextclaw-server：整段会话(聊天区+面板)统一挂载 Provider 放开分享入口（对齐上游）
     <ArtifactFileShareProvider sessionId={currentSession.id}>
+    {/* 同名文件兜底（见 services/artifactPathRescue.ts 顶部注释）：链接里的目录被模型
+        手写编码弄坏时，点开失败后按 basename 拉回真实落盘路径再试一次。 */}
+    <LocalFileRescueProvider resolver={localFileRescueResolver}>
     <div className="flex-1 flex flex-col h-full overflow-hidden">
       {/* Header - spans full width */}
       <div
@@ -7380,6 +7431,7 @@ if (isAgentBrowserPreviewTabOpen) {
     )}
       </div>
     </div>
+    </LocalFileRescueProvider>
     </ArtifactFileShareProvider>
   );
 };

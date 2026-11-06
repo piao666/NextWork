@@ -38,3 +38,26 @@ export const isMostlyChinese = (value: string): boolean => {
   if (han === 0) return false;
   return han / (han + latin) > 0.3;
 };
+
+/**
+ * 这段文字里有没有「值得翻成中文」的内容 —— 消息级「要不要翻」的判据。
+ *
+ * 为什么不直接用 `!isMostlyChinese`：isMostlyChinese 是**整段**口径。中英混排的
+ * 消息（2026-11-05 实证：娱乐新闻推荐轮的 thinking，英文句子 "Let me search for
+ * more fresh entertainment news…" 后面跟着誊抄的中文已发清单，清单还誊了多遍）
+ * 汉字占比轻松过 30%，整条被判「不需要翻译」—— UI 侧不出判定、服务层直接跳过，
+ * 点「译成中文」后英文句子纹丝不动。
+ *
+ * 所以整段以中文为主时**按行**再判一次：只要有一行是拉丁为主，整条消息就算
+ * 需要翻；翻译服务对混合消息按行拆开、只把英文行送模型，中文行原样保留
+ * （见 translate.ts 的 translateMixedByLine）。空行、纯数字行照旧不算
+ * （isMostlyChinese 对无自然语言的行返回 true）。
+ *
+ * 与 isMostlyChinese 一样两头共用（AssistantTurnBlock 的按钮显隐 / 翻译服务的
+ * 跳过判据），别在任何一头另写一份。
+ */
+export const needsChineseTranslation = (value: string): boolean => {
+  if (!value) return false;
+  if (!isMostlyChinese(value)) return true;
+  return value.split('\n').some((line) => line.trim() !== '' && !isMostlyChinese(line));
+};

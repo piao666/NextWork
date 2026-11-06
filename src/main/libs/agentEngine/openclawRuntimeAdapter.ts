@@ -166,6 +166,7 @@ import {
   consumeRecentOpenClawTokenProxyQuotaError,
   getOpenClawTokenProxyPort,
   peekFreshOpenClawTokenProxyContentInspectionError,
+  peekFreshOpenClawTokenProxyEndpointClosedError,
   peekRecentOpenClawTokenProxyContentInspectionError,
   peekRecentOpenClawTokenProxyQuotaError,
 } from '../openclawTokenProxy';
@@ -215,6 +216,7 @@ import {
   isOfflineNetworkFailure,
   isTurnRecoveryEnabled,
   looksLikeDeferredExecutionPromise,
+  looksLikeMidSentenceTruncation,
   looksLikeUnbackedFileWriteClaim,
   resolveTurnRecoveryMaxSteps,
   resolveTurnRetryPlan,
@@ -3269,6 +3271,22 @@ export function resolveOpenClawRuntimeError(
   //     （见 CONTENT_INSPECTION_FRESHNESS_MS 的注释），否则紧随其后的一次无关失败
   //     会被误报成审核拒绝。
   if (formatFailureKey === CoworkErrorI18nKey.RequestParameterInvalid) {
+    // 「上游把模型 endpoint 关了」（2026-11-05，定时任务「菜品学习」诊断包 058d3126）。
+    // 上游直回 400 `InvalidEndpoint.ClosedEndpoint`，引擎同样洗成 schema 模板 →
+    // 落到 RequestParameterInvalid → 界面说「请求内容异常，请重新发送」，用户重发
+    // 三轮全是同一个 400。事实是**这个模型这条路不通**（同账号其它模型正常），
+    // 该说「模型不可用」并由换模型闸接管。判据与「为什么必须由 proxy 取证」见
+    // coworkErrorClassify.isUpstreamEndpointClosedError 的注释。
+    //
+    // 放在审核翻案**之前**：两条证据同时新鲜时，端点关闭是更可行动的结论
+    //（换模型 vs 改内容），而且审核证据一旦误翻案会让用户去删内容，方向全错。
+    if (peekFreshOpenClawTokenProxyEndpointClosedError()) {
+      console.log(
+        '[OpenClawRuntime] upstream closed this model endpoint; '
+        + 'classifying it as ModelUnavailable instead of RequestParameterInvalid.',
+      );
+      return buildResolvedRuntimeErrorFromKey(CoworkErrorI18nKey.ModelUnavailable);
+    }
     const rejected = peekRecentOpenClawTokenProxyContentInspectionError();
     if (rejected) {
       console.log(
@@ -4385,6 +4403,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    * 与 looksLikeDeferredExecutionPromise 既有「取窄更安全」的取舍一致。
    */
   private static readonly ZERO_TOOL_DEFERRED_PROMISE_MIN_CHARS = 1_000;
+  /**
+   * 「半句截断」防线的零工具轮最小可见文本长度（2026-11-04 客户机 pleec 现场新增）：
+   * 见 coworkTurnRecovery 的 looksLikeMidSentenceTruncation。现场两轮是 91 / 27 字符；
+   * 下限取 20 —— 「可以」「好的，收到」这类无句读的短答复都不到 20 字，不该白追一轮，
+   * 而真被掐断的半句再短也几乎不会低于这个数（13:14 现场那句只剩 27 字符仍过线）。
+   * 与 ZERO_TOOL_DEFERRED_PROMISE_MIN_CHARS 一样，宁可漏判少追一轮，不可给完整
+   * 短答复白追一轮。
+   */
+  private static readonly ZERO_TOOL_MID_SENTENCE_MIN_CHARS = 20;
   private static readonly GATEWAY_SESSION_DELETE_TIMEOUT_MS = 5_000;
   private static readonly PLAN_MODE_SAFETY_RECOVERY_AFTER_ABORT_FALLBACK_MS = 10_000;
   private static readonly PLAN_MODE_SAFETY_RECOVERY_AFTER_LIFECYCLE_END_MS = 1_500;
@@ -16943,6 +16970,35 @@ this.logAssistantModelLabel(
       );
     }
 
+    // 2026-11-04（客户机 pleec，会话 3d5a3f6a，kimi-k3）：上面那条 1103 防线拦不到的
+    // 形态 —— 零工具轮的可见文本停在**半句**（现场 91 / 27 字符，分别断在
+    // 「…这些是 LAP 没有」「…现在立即产出。写渠道」），stopReason=stop、isError=false、
+    // 无错误文本，上游流中途断流却干净收流（token proxy 记
+    // late_completion_after_downstream_close），整轮以「正常完成」静默收工。用户看到
+    // 「聊着聊着不说话了 / 任务结束了」。判据、误伤闸与取舍见
+    // coworkTurnRecovery 的 looksLikeMidSentenceTruncation —— 只配零工具轮（有工具
+    // 的轮已有 1022/1029 两道防线管，别把判据叠上去自找误伤），重发走的还是
+    // buildTurnRecoveryPrompt 的「从中断处继续」。
+    if (
+      !turn.stopRequested
+      && !turn.planMode
+      && !this.hasTurnToolWork(sessionId, turn)
+      && visibleFinalTextForDecision.trim().length
+        >= OpenClawRuntimeAdapter.ZERO_TOOL_MID_SENTENCE_MIN_CHARS
+      && looksLikeMidSentenceTruncation(visibleFinalTextForDecision)
+    ) {
+      if (this.maybeAutoRetryTurn(sessionId, turn, { stalledWithoutToolCall: true })) {
+        return;
+      }
+      console.warn(
+        '[OpenClawRuntime] a zero-tool turn ended mid-sentence but no auto-retry took over; '
+        + 'completing it as-is.',
+        `sessionId=${sessionId}`,
+        `runId=${payload.runId ?? turn.runId}`,
+        `visibleTextLen=${visibleFinalTextForDecision.trim().length}`,
+      );
+    }
+
     // 2026-10-29（客户机 23265 现场）：模型在收尾里宣告「文件已保存至 X:\…\某文件.md」，
     // 而这一轮**一个写盘工具都没跑**（只 web_search / web_fetch）—— 引擎照旧报
     // isError=false，整轮当成正常收工，产物根本不存在。用户不追问就永远拿不到交付物：
@@ -17918,6 +17974,14 @@ this.logAssistantModelLabel(
       );
     }
 
+    // 上游把这个模型的 endpoint 关掉了（2026-11-05 客户机诊断包 058d3126，
+    // 定时任务「菜品学习」15:00/15:15/15:30 三轮）。判据、窗口与三重收窄见
+    // resolveEndpointClosedEvidence 的注释；结论只有一个 —— 这个模型的这条路
+    // 对**这一轮**是关死的，同模型重试与「再试一次」全都白烧，换模型才是解。
+    // 所以它归 classifyTurnRetryFailure 的 switch-now（直接换、零重试），
+    // 与 model not allowed / 已下架同档。
+    const endpointClosedEvidence = this.resolveEndpointClosedEvidence(input);
+
     /**
      * 手选态（非 auto）：**只关掉「换模型」那一半，同模型重试照走**
      * （2026-10-20 用户改判，推翻 2026-10-14 的「一个字都不动」）。
@@ -18038,6 +18102,8 @@ this.logAssistantModelLabel(
         stalledWithoutToolCall: input.stalledWithoutToolCall === true,
         unbackedFileWriteClaim: input.unbackedFileWriteClaim === true,
         outputLengthTruncated: input.outputLengthTruncated === true,
+        // 端点关闭是「换模型必解」的一档（switch-now），判据来自 proxy 证据。
+        endpointClosed: endpointClosedEvidence !== null,
       });
     const plan = resolveTurnRetryPlan({
       errorMessage: input.errorMessage,
@@ -18163,6 +18229,41 @@ this.logAssistantModelLabel(
       return peekFreshOpenClawTokenProxyContentInspectionError()?.message ?? null;
     }
     return null;
+  }
+
+  /**
+   * 这次失败是不是「上游把这个模型的 endpoint 关了」—— 供自愈链判断「重试还有没有
+   * 意义」。命中返回 proxy 侧的上游判词，否则 null。
+   *
+   * 现场（2026-11-05 客户机诊断包 058d3126，定时任务「菜品学习」）：请求模型
+   * `lobsterai-server/doubao-seed-2-0-lite-260215` 的上游直回
+   *   400 {"error":{"code":"InvalidEndpoint.ClosedEndpoint","message":"The request
+   *   targeted an endpoint that is currently closed or temporarily unavailable.",
+   *   "type":"Bad Request"}}
+   * 引擎的 failover 层把 400 一律判成 `failoverReason=format`、`next=none`，
+   * 客户端拿到的只有 `LLM request failed: provider rejected the request schema or
+   * tool payload.` —— 上游原文一个字都没留下来。同账号其它模型同一分钟全正常
+   *（proxy 15:00:00 三路并发只有这一路 400），所以既不是账号也不是网络。
+   *
+   * ── 判据三重收窄（与 resolveContentInspectionEvidence 逐条对应，别放宽）────
+   *   1. error 先要归成 RequestParameterInvalid —— 引擎只在 400/schema 类失败上
+   *      给这个 key，等价于「这次失败确实来自上游 400」；
+   *   2. proxy 在保鲜窗口内确实收到过 `InvalidEndpoint.ClosedEndpoint`
+   *     （见 peekFreshOpenClawTokenProxyEndpointClosedError 的窗口论证）；
+   *   3. 不看裸文本 —— 引擎那句合成模板在别的 400 上也长这样。
+   *
+   * 判宽了的代价：一次真正的「请求体有问题」（几百轮都难得一见）会被判成
+   * 「换模型必解」，用户被支去换模型、原有的上下文白丢一轮。判窄了的代价：
+   * 又回到同模型重试满 3 次 + 换同族模型再撞一次的顺序白烧。
+   * 现在的取法是「判窄」，因为 400/schema 这个 key 本身已经把范围收得很紧。
+   */
+  private resolveEndpointClosedEvidence(input: {
+    errorMessage?: string | null;
+  }): string | null {
+    const text = input.errorMessage?.trim();
+    if (!text) return null;
+    if (classifyErrorKey(text) !== CoworkErrorI18nKey.RequestParameterInvalid) return null;
+    return peekFreshOpenClawTokenProxyEndpointClosedError()?.message ?? null;
   }
 
   private isEngineWatchdogOwnedTimeout(errorMessage: string | null | undefined): boolean {

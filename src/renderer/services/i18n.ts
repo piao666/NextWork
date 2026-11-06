@@ -4011,12 +4011,19 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     scheduledTasksDeliveryChannelRequired: '任务结果无法投递：未检测到可用的消息渠道，任务的投递平台（如钉钉、企业微信）可能已断开连接，请重新连接后再试。',
     scheduledTasksDeliveryChannelUnavailable: '任务结果无法投递：任务指定的投递平台当前不可用，请到 IM 设置里确认该平台已打开并完成连接，或修改任务的投递设置后重试。',
     scheduledTasksLegacyWorkspaceData: '任务未执行：检测到旧版本遗留的工作区数据，请重启应用完成更新后重试。',
+    // 2026-11-05：Cron 时区名非法（现场填了 `bejing`）。引擎原文是 croner 层层
+    // 包装的英文（`invalid cron.add params: CronDate: Failed to convert date to
+    // timezone ...`），一句可行动的中文收口。表单侧已先拦（见 utils.ts 的
+    // isValidCronTimeZone），这条兜住改前存下的任务与历史记录。
+    // ⚠️ 与 main/i18n 一字不差（isNamedCauseCopy 整句比对），不带插值。
+    scheduledTasksInvalidCronTimezone: 'Cron 时区名无效。请填写标准 IANA 时区名；中国时区请填 Asia/Shanghai（beijing、shanghai 这类城市名引擎不认）。',
     scheduledTasksRunCancelledJobPaused: '任务已暂停，正在执行的本次运行已取消。',
     scheduledTasksRunCancelled: '本次运行已取消。',
     scheduledTasksModelTemporarilyUnavailable: '当前任务模型暂不可用，请稍后重试或更换模型。',
     scheduledTasksModelUnavailableBanner: '当前任务使用的模型已不在可用模型列表中，建议更换模型。',
     scheduledTasksModelUnavailableChip: '模型不可用',
     scheduledTasksLoading: '正在加载定时任务...',
+    scheduledTasksAutoRetrying: '定时任务加载失败，正在自动重试...',
     scheduledTasksLoadFailed: '定时任务数据加载失败',
     scheduledTasksRetry: '重试',
     scheduledTasksListColTitle: '标题',
@@ -4118,6 +4125,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     scheduledTasksFormValidationDatetimeFuture: '执行时间必须在未来',
     scheduledTasksFormValidationIntervalPositive: '间隔时间必须大于 0',
     scheduledTasksFormValidationCronRequired: '请输入 Cron 表达式',
+    // 2026-11-05 现场：用户把时区填成 `bejing`，保存时整段英文引擎原文糊到界面。
+    // 表单侧现在提交前拦住，给出正确写法（城市名/拼音引擎不认，要 IANA 名）。
+    scheduledTasksFormValidationCronTimezoneInvalid:
+      '时区名无效，请填标准 IANA 时区名，例如 Asia/Shanghai',
     scheduledTasksFormValidationPayloadMismatch:
       '主会话只能使用系统事件，隔离会话只能使用 Agent 对话',
     scheduledTasksFormValidationWebhookRequired: '请输入 Webhook URL',
@@ -4282,6 +4293,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     scheduledTasksFormCronQuickWeekday: '工作日 9:00',
     scheduledTasksFormCronQuickEveryHour: '每小时',
     scheduledTasksFormCronQuickEvery15min: '每 15 分钟',
+    scheduledTasksFormPromptFrequencyMismatch:
+      '任务指令里写了「每天 / 每周 / 每小时」这类发送频率，但与当前调度不一致：引擎只会按调度时间运行，指令里的频率词约束不了发送次数。如非有意，请调整调度或修改指令用词。',
     scheduledTasksFormPayloadTextAgentHint: '到点后，AI 会按这段指令自动执行任务',
     scheduledTasksFormCharCount: '{count} 字符',
     scheduledTasksFormSubtitle: '设定时间与任务指令，AI 会准时执行并推送结果',
@@ -8569,6 +8582,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
       'The task result could not be delivered: the delivery platform this task targets is not available right now. Make sure it is turned on and connected in IM settings, or change the task delivery setting and retry.',
     scheduledTasksLegacyWorkspaceData:
       'The task did not run: workspace data left over from an older version was detected. Restart the app to finish updating, then try again.',
+    scheduledTasksInvalidCronTimezone:
+      'That cron timezone name is not valid. Use a standard IANA timezone name; for China use Asia/Shanghai (the engine does not accept bare city names like beijing or shanghai).',
     scheduledTasksRunCancelledJobPaused:
       'The task was paused, so this run was cancelled.',
     scheduledTasksRunCancelled: 'This run was cancelled.',
@@ -8578,6 +8593,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
       'The model used by this task is no longer in the available model list. Consider switching to another model.',
     scheduledTasksModelUnavailableChip: 'Model unavailable',
     scheduledTasksLoading: 'Loading scheduled tasks...',
+    scheduledTasksAutoRetrying: 'Failed to load scheduled tasks. Retrying automatically...',
     scheduledTasksLoadFailed: 'Failed to load scheduled task data',
     scheduledTasksRetry: 'Retry',
     scheduledTasksListColTitle: 'Title',
@@ -8680,6 +8696,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     scheduledTasksFormValidationDatetimeFuture: 'Execution time must be in the future',
     scheduledTasksFormValidationIntervalPositive: 'Interval must be greater than 0',
     scheduledTasksFormValidationCronRequired: 'Cron expression is required',
+    scheduledTasksFormValidationCronTimezoneInvalid:
+      'Invalid timezone name. Use a standard IANA timezone name, for example Asia/Shanghai',
     scheduledTasksFormValidationPayloadMismatch:
       'Main sessions require system events, isolated sessions require agent turns',
     scheduledTasksFormValidationWebhookRequired: 'Webhook URL is required',
@@ -8851,6 +8869,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     scheduledTasksFormCronQuickWeekday: 'Weekdays at 9:00',
     scheduledTasksFormCronQuickEveryHour: 'Every hour',
     scheduledTasksFormCronQuickEvery15min: 'Every 15 minutes',
+    scheduledTasksFormPromptFrequencyMismatch:
+      'The instructions mention a send frequency (daily / weekly / hourly) that does not match the schedule: the engine only runs on the schedule, and wording in the instructions cannot cap how often results are sent. If this is unintended, adjust the schedule or reword the instructions.',
     scheduledTasksFormPayloadTextAgentHint:
       'At the scheduled time, the AI carries out these instructions automatically',
     scheduledTasksFormCharCount: '{count} characters',

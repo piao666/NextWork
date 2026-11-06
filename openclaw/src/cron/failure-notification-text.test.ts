@@ -58,6 +58,30 @@ describe("cronFailureDetailLines", () => {
     });
   });
 
+  // LobsterAI patch: the failover classifier reads only the leading HTTP code, so
+  // an upstream 503 "no available channel" arrives here as `timeout`. The app
+  // reads the body and says "服务端出现错误" — the channel notice must not answer
+  // "请求超时" for the same run (2026-11-05 user report, bundle be6f1afd).
+  describe("upstream 503 no-available-channel mirrors the app copy", () => {
+    const NO_CHANNEL =
+      "HTTP 503: 分组 nextclaw 下模型 kimi-k3.1-pro 无可用渠道（distributor） (request id: 20261105080612345678901234567890)";
+
+    it("says the server errored instead of claiming a request timeout", () => {
+      expect(cronFailureDetailLines("timeout", undefined, NO_CHANNEL)).toEqual([
+        "原因：服务端出现错误，请稍后重试。",
+      ]);
+    });
+
+    it("keeps the plain timeout label for every other timeout", () => {
+      // No body to read (persisted-reason-only callers) or a different timeout
+      // face must not borrow the server-error sentence.
+      expect(cronFailureDetailLines("timeout")).toEqual(["原因：请求超时"]);
+      expect(cronFailureDetailLines("timeout", undefined, "LLM request timed out.")).toEqual([
+        "原因：请求超时",
+      ]);
+    });
+  });
+
   it.each([
     [{ kind: "command-exit", exitCode: 7 } as const, "原因：命令以退出码 7 结束"],
     [{ kind: "command-timeout", mode: "wall-clock" } as const, "原因：命令执行超时"],

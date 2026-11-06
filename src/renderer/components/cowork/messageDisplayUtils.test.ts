@@ -22,6 +22,7 @@ import {
   getToolResultCollapsedDisplay,
   getToolResultDisplay,
   isActivityConsolidatedItem,
+  sliceMessagesForCronRun,
   STRUCTURED_TEXT_FORMAT_MAX_CHARS,
   TOOL_RESULT_COLLAPSED_FULL_DISPLAY_MAX_CHARS,
 } from './messageDisplayUtils';
@@ -589,4 +590,112 @@ test('leaves running and failed steps out of the fold', () => {
   // 夹在中间的这两条各自成行，也顺手把两侧的同目标读取断成两段（不跨过它们合并）。
   expect(units.map((unit) => [unit.entry.index, unit.repeated.length]))
     .toEqual([[0, 0], [1, 0], [2, 0], [3, 0], [4, 0]]);
+});
+
+// ── sliceMessagesForCronRun：运行历史弹窗按 run 切会话消息 ─────────────────────
+// 现场形状照抄 2026-11-05 诊断包（定时娱乐新闻推荐 7e16bbaf）：一个 session 叠着
+// 多轮 run，每轮 = 唤醒 user（带 cron:<jobId>:run:<runId>）+ 若干无 key 的思考行
+// + 一条带 key 的最终回复。弹窗此前整会话渲染，点一条历史出来所有轮的重复内容。
+
+const cronRunMessageFactory = () => {
+  let seq = 0;
+  const wake = (runId: string, at: number): CoworkMessage => ({
+    id: `wake-${++seq}`,
+    type: 'user',
+    content: `[cron:job-1 任务] 提示词`,
+    timestamp: at,
+    metadata: {
+      pendingScheduledTaskRun: true,
+      openclawCronRunSessionKey: `cron:job-1:run:${runId}`,
+    },
+  });
+  const thinking = (at: number, text = '思考行'): CoworkMessage => ({
+    id: `think-${++seq}`,
+    type: 'assistant',
+    content: text,
+    timestamp: at + 1_000,
+    metadata: { isThinking: true, isStreaming: false, isFinal: true },
+  });
+  const answer = (runId: string, at: number, text = '最终回复'): CoworkMessage => ({
+    id: `answer-${++seq}`,
+    type: 'assistant',
+    content: text,
+    timestamp: at + 30_000,
+    metadata: {
+      isStreaming: false,
+      isFinal: true,
+      openclawCronRunSessionKey: `cron:job-1:run:${runId}`,
+      openclawCronRunEntryIndex: 1,
+    },
+  });
+  return { wake, thinking, answer };
+};
+
+test('slices only the clicked run out of a multi-run cron session (runId anchor)', () => {
+  const { wake, thinking, answer } = cronRunMessageFactory();
+  const messages = [
+    wake('run-1', 1_000),
+    thinking(1_000),
+    answer('run-1', 1_000),
+    wake('run-2', 600_000),
+    thinking(600_000),
+    answer('run-2', 600_000),
+    wake('run-3', 1_200_000),
+    thinking(1_200_000),
+    answer('run-3', 1_200_000),
+  ];
+
+  const sliced = sliceMessagesForCronRun(messages, 'run-2', null);
+  expect(sliced.map(m => m.id)).toEqual([messages[3].id, messages[4].id, messages[5].id]);
+});
+
+test('falls back to the wake message closest in time when runId is missing', () => {
+  const { wake, answer } = cronRunMessageFactory();
+  const messages = [
+    wake('run-1', 1_000),
+    answer('run-1', 1_000),
+    wake('run-2', 600_000),
+    answer('run-2', 600_000),
+  ];
+
+  // run 行只有 startedAt（老记录没映射 runId）。
+  const sliced = sliceMessagesForCronRun(messages, null, 600_000);
+  expect(sliced).toHaveLength(2);
+  expect(sliced[0]).toBe(messages[2]);
+  expect(sliced[1]).toBe(messages[3]);
+});
+
+test('returns the full session when no cron wake exists or no anchor matches', () => {
+  const plain: CoworkMessage[] = [
+    { id: 'u1', type: 'user', content: '普通会话', timestamp: 1 },
+    { id: 'a1', type: 'assistant', content: '回复', timestamp: 2 },
+  ];
+  expect(sliceMessagesForCronRun(plain, 'run-1', 1)).toBe(plain);
+
+  const { wake, thinking, answer } = cronRunMessageFactory();
+  const messages = [wake('run-1', 1_000), thinking(1_000), answer('run-1', 1_000)];
+  // runId 与时间戳都锚不中 → 维持旧行为，宁可多显示也不能一条不显示。
+  expect(sliceMessagesForCronRun(messages, 'run-404', null)).toBe(messages);
+});
+
+test('treats a keyless surfaced cron prompt as the next run boundary', () => {
+  const { wake, thinking, answer } = cronRunMessageFactory();
+  const messages = [
+    wake('run-1', 1_000),
+    thinking(1_000),
+    answer('run-1', 1_000),
+    // 下一轮的表面条只带 pendingScheduledTaskRun、没有引擎回灌的 key。
+    {
+      id: 'surfaced-2',
+      type: 'user' as const,
+      content: '提示词',
+      timestamp: 600_000,
+      metadata: { pendingScheduledTaskRun: true },
+    },
+    thinking(600_000),
+    answer('run-2', 600_000),
+  ];
+
+  const sliced = sliceMessagesForCronRun(messages, 'run-1', null);
+  expect(sliced.map(m => m.id)).toEqual([messages[0].id, messages[1].id, messages[2].id]);
 });

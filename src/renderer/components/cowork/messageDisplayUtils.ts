@@ -1177,6 +1177,91 @@ export const dropDuplicateCronRunPrompts = (messages: CoworkMessage[]): CoworkMe
   return kept;
 };
 
+/**
+ * 「定时任务那一轮」的唤醒 user 消息：app 在 run 开始时表面的（pendingScheduledTaskRun）
+ * 或引擎回灌的（带 openclawCronRunSessionKey），都算。返回它的 run key
+ * （`cron:<jobId>:run:<runId>`），没有 key 的表面条返回 null。
+ */
+const cronWakeRunKey = (message: CoworkMessage): { isWake: boolean; key: string | null } => {
+  if (message.type !== 'user') return { isWake: false, key: null };
+  const pending = message.metadata?.pendingScheduledTaskRun === true;
+  const key = message.metadata?.openclawCronRunSessionKey;
+  if (!pending && typeof key !== 'string') return { isWake: false, key: null };
+  return { isWake: true, key: typeof key === 'string' ? key : null };
+};
+
+/**
+ * 把**整个会话**的消息切片成「指定那一轮 run」的消息（仅展示层，不改落库数据）。
+ *
+ * 为什么非有它不可（2026-11-05 定时娱乐新闻推荐 7e16bbaf 实测定案）：一个定时任务
+ * 复用同一个 session，每轮 run 的消息（唤醒词、中间思考行、最终回复）全部顺序追加
+ * 在同一份 chat.history 里。运行历史弹窗此前只拿 sessionId 加载整个会话——用户点开
+ * 16:50 那一条，看到的是 17 轮 ×（重复的唤醒词 + 一串「深度思考」+ 输出）全叠在一起，
+ * 表现为「点当前历史却出来一大堆重复内容」。
+ *
+ * 锚点怎么找：每轮 run 的**唤醒 user 消息**和**最终回复**在 metadata 里带
+ * `openclawCronRunSessionKey`（`cron:<jobId>:run:<runId>`）——run 行从引擎拿到
+ * runId 后按 `:run:<runId>` 后缀精确匹配唤醒消息。中间的思考行/工具行不带 key，
+ * 所以切片是「从本轮唤醒消息到下一轮唤醒消息之前」的整段，过程消息原样保留
+ * （与主聊天视图同口径，收起成「深度思考」折叠块）。
+ *
+ * 兜底（runId 缺席的老记录）：退回时间戳就近——取与 run.startedAt 最接近的唤醒消息
+ * 当锚点。两个锚点都找不到（消息还没同步回来/会话里压根没有 cron 轮次）时返回原数组，
+ * 维持切片之前的旧行为，宁可多显示也不能一条不显示。
+ */
+export const sliceMessagesForCronRun = (
+  messages: CoworkMessage[],
+  runId: string | null | undefined,
+  runStartedAtMs: number | null | undefined,
+): CoworkMessage[] => {
+  if (messages.length === 0) return messages;
+
+  const wakes: Array<{ index: number; key: string | null }> = [];
+  for (let index = 0; index < messages.length; index += 1) {
+    const { isWake, key } = cronWakeRunKey(messages[index]);
+    if (isWake) wakes.push({ index, key });
+  }
+  if (wakes.length === 0) return messages;
+
+  // 一级：runId 后缀精确匹配（runId 是 UUID，jobId 差异不影响后缀匹配）。
+  let anchor = -1;
+  if (runId) {
+    const suffix = `:run:${runId}`;
+    const wakePos = wakes.findIndex(wake => wake.key?.endsWith(suffix) === true);
+    // findIndex 给的是 wakes 数组内位置，别当成消息索引用（测试第一轮就抓到了）。
+    anchor = wakePos >= 0 ? wakes[wakePos].index : -1;
+  }
+
+  // 二级：时间戳就近（老记录没有 runId，或 runId 没匹配上——比如消息还没回灌）。
+  if (anchor < 0 && typeof runStartedAtMs === 'number' && Number.isFinite(runStartedAtMs)) {
+    let bestDiff = Infinity;
+    for (const wake of wakes) {
+      const timestamp = messages[wake.index].timestamp;
+      if (typeof timestamp !== 'number' || !(timestamp > 0)) continue;
+      const diff = Math.abs(timestamp - runStartedAtMs);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        anchor = wake.index;
+      }
+    }
+  }
+
+  if (anchor < 0) return messages;
+
+  const anchorKey = wakes.find(wake => wake.index === anchor)?.key ?? null;
+  // 切到「下一条属于别的 run 的唤醒消息」为止。唤醒消息没有 key 的（早期只写
+  // pendingScheduledTaskRun 的表面条）也算边界——否则下一轮的唤醒词会被切进本轮。
+  let end = messages.length;
+  for (let index = anchor + 1; index < messages.length; index += 1) {
+    const { isWake, key } = cronWakeRunKey(messages[index]);
+    if (isWake && key !== anchorKey) {
+      end = index;
+      break;
+    }
+  }
+  return messages.slice(anchor, end);
+};
+
 export const buildDisplayItems = (messages: CoworkMessage[]): DisplayItem[] => {
   const items: DisplayItem[] = [];
   const groupsByToolUseId = new Map<string, ToolGroupItem>();

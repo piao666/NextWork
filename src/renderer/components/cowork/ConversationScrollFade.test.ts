@@ -29,9 +29,24 @@ test('anchors a noninteractive fade below the scroll-to-bottom button and above 
   expect(fadeIndex).toBeLessThan(source.indexOf('{shouldShowScrollToBottom && ('));
   expect(fadeIndex).toBeLessThan(source.indexOf('ref={promptInputAreaRef}'));
   expect(source).toContain('absolute bottom-4 left-1/2 z-20');
-  expect(source).toContain('new ResizeObserver(syncConversationScrollFade)');
+  expect(source).toContain('new ResizeObserver(syncAfterResize)');
   expect(source).toContain('observer.observe(container)');
   expect(source).toContain('Array.from(container.children).forEach(child => observer.observe(child))');
+});
+
+test('media that grows after mount (images decoding from data URLs) still follows the bottom', () => {
+  // 图片由浏览器异步解码，DOM 高度在 React 状态之外跳变；那条贴底 effect 的依赖
+  // 全都不变，所以必须由尺寸观察补一次贴底，否则视口停在原处、被判成用户脱离。
+  const source = readFileSync(path.resolve('src/renderer/components/cowork/CoworkSessionDetail.tsx'), 'utf8');
+  const observerBlock = source.slice(
+    source.indexOf('const syncAfterResize = () => {'),
+    source.indexOf('const observer = new ResizeObserver(syncAfterResize);'),
+  );
+  expect(observerBlock).toContain('syncConversationScrollFade();');
+  expect(observerBlock).toContain('el.scrollTop = el.scrollHeight;');
+  expect(observerBlock).toContain('!shouldAutoScrollRef.current');
+  expect(observerBlock).toContain('isNavigatingRef.current');
+  expect(observerBlock).toContain('setIsScrollable');
 });
 
 test('fades from the conversation background to transparent without imposing white on themes', () => {

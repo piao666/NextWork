@@ -48,7 +48,11 @@ export function autoDisableCronJob(params: {
     params.reason === "consecutive-failures" ? job.state.lastErrorReason : undefined;
   const text = [
     `⚠️ 定时任务「${name}」已连续 ${params.consecutiveErrors} 次${autoDisableReasonLabel(params.reason)}，已自动停用。`,
-    ...cronFailureDetailLines(errorReason),
+    // LobsterAI patch: pass the producer's own error text so reason labels that
+    // have a second face (a 503 "no available channel" classified as `timeout`,
+    // the two `billing` faces) read the same sentence here as in the failure
+    // alert. See formatFailoverReasonText.
+    ...cronFailureDetailLines(errorReason, undefined, job.state.lastError),
     `修复后运行 \`openclaw automations enable ${job.id}\` 可重新启用。`,
   ].join("\n");
   const notify = () => enqueueCronNotification(state, job, text, "auto-disabled");

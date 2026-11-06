@@ -47,6 +47,30 @@ const BALANCE_TOO_LOW_FOR_THIS_RUN =
   "本轮预计消耗超出当前余额，可改用消耗更低的模型继续，或请企业管理员充值。";
 const BALANCE_TOO_LOW = "当前余额不足，请企业管理员充值后继续使用";
 
+/**
+ * LobsterAI patch: the upstream "no available channel" 503.
+ *
+ * Why this needs its own branch: the engine's failover classifier reads only the
+ * leading status code (`503` sits in TRANSIENT_HTTP_ERROR_CODES), so this failure
+ * becomes `timeout` and the channel notice reads "原因：请求超时". The app reads
+ * the message body instead — classifyErrorKey's `\b50[023]\b` rule lands on
+ * ServerError — so the very same run reads "服务端出现错误，请稍后重试。" in the
+ * scheduled-task detail page and the run history. Two different sentences for one
+ * failure (2026-11-05 user report, diagnostic bundle be6f1afd:
+ * `HTTP 503: 分组 nextclaw 下模型 kimi-k3.1-pro 无可用渠道（distributor）`).
+ *
+ * ⚠️ Wording only — the failover *classification* stays `timeout` on purpose.
+ * A 503 "no available channel" is upstream channel flapping that recovers on
+ * retry (the 1009 incident self-healed exactly this way); reclassifying it was
+ * tried in 97a9e7fd1 and reverted by 07f8a9308. Do not touch the classifier.
+ *
+ * ⚠️ SERVER_ERROR_APP_COPY duplicates the client's copy verbatim. Keep in sync
+ *   with src/renderer/services/i18n.ts / src/main/i18n.ts  (coworkErrorServerError)
+ * — same contract as the balance sentences above.
+ */
+const UPSTREAM_NO_AVAILABLE_CHANNEL_RE = /无可用渠道/;
+const SERVER_ERROR_APP_COPY = "服务端出现错误，请稍后重试。";
+
 /** See BALANCE_TOO_LOW_FOR_THIS_RUN. Mirrors the client's PREDUCTION_AMOUNTS_RE. */
 const PREDUCTION_AMOUNTS_RE =
   /预扣费额度失败[\s\S]{0,200}?剩余额度[:：]?\s*[¥￥]?\s*([\d.]+)[\s\S]{0,200}?需要预扣费额度[:：]?\s*[¥￥]?\s*([\d.]+)/;
@@ -79,12 +103,20 @@ export function isPreDeductionShortOfBalanceError(error: string): boolean {
  * say what the conversation says. `rawError` disambiguates the two billing faces
  * (see isPreDeductionShortOfBalanceError); without it the conservative
  * "top up" sentence is used, matching the client's own fallback.
+ *
+ * `timeout` carries a second face for the same reason: the classifier collapses
+ * every transient HTTP code into `timeout`, and the app reads the *body* of a
+ * 503 ("no available channel") as a server error. See
+ * UPSTREAM_NO_AVAILABLE_CHANNEL_RE.
  */
 export function formatFailoverReasonText(reason: string, rawError?: string): string {
   if (reason === "billing") {
     return rawError && isPreDeductionShortOfBalanceError(rawError)
       ? BALANCE_TOO_LOW_FOR_THIS_RUN
       : BALANCE_TOO_LOW;
+  }
+  if (reason === "timeout" && rawError && UPSTREAM_NO_AVAILABLE_CHANNEL_RE.test(rawError)) {
+    return SERVER_ERROR_APP_COPY;
   }
   return FAILOVER_REASON_LABELS_ZH[reason] ?? reason;
 }

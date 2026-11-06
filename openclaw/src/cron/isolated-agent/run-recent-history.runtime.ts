@@ -17,6 +17,7 @@
  *（src/common/cronRecentRunHistory.ts）管的是用户气泡里那段引擎拼进去的原文，
  * 管不到模型自己写进回复正文的那份清单 —— 所以只能在这里堵。
  */
+import { isSilentReplyText } from "../../auto-reply/tokens.js";
 import { listTaskRegistryRecordsByRuntimeSourceIdFromSqlite } from "../../tasks/task-registry.store.sqlite.js";
 import { truncateUtf16Safe } from "../../utils.js";
 import { cronTaskRecordToRunLogEntry } from "../task-run-detail.js";
@@ -46,7 +47,15 @@ const RECENT_RUN_FOOTER = [
   // 更麻烦的是它会自我放大：复述进了正文 → 该轮 summary（= 正文全文）就带着清单
   // → 下一轮再注入 → 清单越滚越长（客户机实测已累积 50 条以上）。所以禁令补在
   // FOOTER 首句：这段只供模型自己比对，成品正文里不许出现。
-  "上面这段只给你自己比对用：不要在回复里复述、归纳或罗列它，也不要出现「已发过的内容」「已发送的新闻」「新素材」「避免重复」这类标题或清单；挑选、比对的过程同样不要写出来，回复正文只写本轮要交付给对方的内容本身。",
+  //
+  // 2026-11-05 客户机实证（诊断包 7e16bbaf，娱乐新闻推荐）：首句只堵住了回复正文
+  // ——正文确实干净了，但模型把比对过程整段誊抄进了 thinking（「已发清单 1…10」
+  // 逐条重列，同一轮内重写 2~6 遍，inputTokens 从 6.3k 滚到 38.8k）。isolated 每
+  // 轮全新会话，thinking 不回放（qwen 不在 reasoning 回放白名单），下一轮只能从零
+  // 重新比对——这个比对本身是必需的（不比对就会重复发送），拦不掉；能拦的只是
+  // 「把清单原样誊抄一遍」这个纯誊写动作。所以首句扩到思考过程，并给出替代动作
+  // （记住要点即可），不是禁止比对。
+  "上面这段只给你自己比对用：不要在回复里复述、归纳或罗列它，也不要在思考过程里逐条誊抄、重排或复述这份清单——比对时记住要点即可；不要出现「已发过的内容」「已发送的新闻」「新素材」「避免重复」这类标题或清单；挑选、比对的过程同样不要写出来，回复正文只写本轮要交付给对方的内容本身。",
   "本次产出必须避开上面已经发过的内容。",
   "像成语、条目、要点这种逐条列举的产出：只要有一条在上面出现过，就不要再发它，也不要用同一条的另一种写法充数。",
   "如果可选的已经所剩无几，就只发真正没发过的，少发几个也不要重复；一条新的都拿不出来时，如实说明即可。",
@@ -126,12 +135,37 @@ export function buildRecentRunHistoryBlock(jobId: string): string | undefined {
  *
  * 只认 `status === "ok"`：正在跑的这轮此刻还没落终态，天然被排除在外，不需要
  * 再去比对 runId（run-prepare 阶段拿不到它）。
+ *
+ * 2026-11-05 补：纯 NO_REPLY 轮也被滤掉。它 status 是 ok、summary 非空（= 模型
+ * 最终回复「NO_REPLY」），此前照样进回灌块——可这轮**什么都没发出**：投递侧对
+ * token-only 回复本来就不投（诊断包 7e16bbaf 现场实证，14:20 NO_REPLY 轮回灌进
+ * 14:30 的块）。它进块是双重损害：占一条 1500 字预算的噪音行，还把 slice(0,5)
+ * 窗口里真正有产出的轮挤出去——查重素材反而变少。
+ *
+ * 判据刻意与投递侧同一把尺子（isSilentReplyText，token-only 判定）：带解释文字
+ * 的「NO_REPLY：因为…」轮，投递侧会剥掉 token 照常投出正文，那它确实有产出，
+ * 理应留在块里；正文恰好以 NO_REPLY 结尾的实质回复也不会被误滤（#19537 的教训
+ * 就写在该函数注释里）。两个出口共用一个语义：「回灌块里的轮 = 真正发出过内容
+ * 的轮」。
+ *
+ * 附带的两个正确性推论（都不用再写代码）：
+ * ① 若某任务近几轮全是 NO_REPLY（如「每日」任务当天出稿后连跑），滤掉后 5 个
+ *   位置落到更早的出稿轮——日期前缀来自真出稿轮，FOOTER 第 5 条「今天已有产出
+ *   → NO_REPLY」的判据反而更鲁棒（不再被 NO_REPLY 行挤掉窗口）。
+ * ② 若该任务从未出过稿（连首轮都 NO_REPLY），listRecentRuns 为空 → 块整体退回
+ *   undefined 不注入，等同首轮形态。
  */
 function listRecentRuns(jobId: string): CronRunLogEntry[] {
   return listTaskRegistryRecordsByRuntimeSourceIdFromSqlite({ runtime: "cron", sourceId: jobId })
     .map((task) => cronTaskRecordToRunLogEntry(task))
     .filter((entry): entry is CronRunLogEntry => entry !== null)
-    .filter((entry) => entry.status === "ok" && Boolean(entry.summary?.trim()))
+    .filter((entry) => entry.status === "ok" && isDeliveredRunSummary(entry.summary))
     .toSorted((left, right) => right.ts - left.ts)
     .slice(0, RECENT_RUN_LIMIT);
+}
+
+/** 该轮 summary 是否代表真实发出过的内容：非空、且不是纯 NO_REPLY 静默轮。 */
+function isDeliveredRunSummary(summary: string | undefined): boolean {
+  const text = summary?.trim();
+  return Boolean(text) && !isSilentReplyText(text);
 }

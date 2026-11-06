@@ -36,6 +36,20 @@ const CRON_DELIVERY_CHANNEL_UNAVAILABLE_RE =
   /(?:delivery(?:\.failureDestination)?|failureAlert)\.channel\s+(?:is not configured|is not a known channel|must be one of)\s*:/i;
 export { CRON_DELIVERY_CHANNEL_UNAVAILABLE_RE };
 
+// 引擎在 `cron.add` / `cron.update` 上解析 `schedule.tz` 时，第三方 cron 库
+// （croner 的 CronDate/toTZ）层层包装出来的英语原文，最外层再被网关包成
+// `invalid cron.add params: ...`：
+//   - `CronDate: Failed to convert date to timezone '<tz>'. ...`
+//   - `toTZ: Invalid timezone '<tz>' or date.`
+//   - `Please provide a valid IANA timezone (e.g. 'America/New_York', ...)`
+//   - `Invalid time zone specified: <tz>`（注意与上一行不是同一个词：`timezone`
+//     与 `time zone` 差一个空格，两条都得收）
+// 2026-11-05 现场：用户把时区填成 `bejing`，表单底部整段糊出来（「保存失败:
+// invalid cron.add params: CronDate: ...」）。表单侧现在会在提交前拦下来
+// （utils.ts 的 isValidCronTimeZone），这条兜住漏网的入口与历史链路。
+const CRON_INVALID_TIMEZONE_RE =
+  /Failed to convert date to timezone|toTZ:\s*Invalid timezone|Please provide a valid IANA timezone|Invalid time zone specified:/i;
+
 // 引擎的 fail-closed 检查：工作区里出现旧版本遗留的迁移状态文件时，每个 agent
 // turn 都会被拒（openclaw/src/agents/workspace-legacy-state.ts）。原文是一整句
 // 带 CLI 指引的英文（... requires migration for <path>; run openclaw doctor
@@ -65,6 +79,9 @@ export function resolveScheduledTaskOnlyErrorKey(raw: string): string | null {
   }
   if (CRON_DELIVERY_CHANNEL_UNAVAILABLE_RE.test(raw)) {
     return 'scheduledTasksDeliveryChannelUnavailable';
+  }
+  if (CRON_INVALID_TIMEZONE_RE.test(raw)) {
+    return 'scheduledTasksInvalidCronTimezone';
   }
   if (LEGACY_WORKSPACE_STATE_RE.test(raw)) {
     return 'scheduledTasksLegacyWorkspaceData';

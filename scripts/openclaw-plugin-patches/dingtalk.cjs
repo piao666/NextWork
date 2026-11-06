@@ -181,6 +181,136 @@ function patchDingtalkLeakyErrorMessage(messageHandlerPath, label, log) {
   log(`Patched ${label}: the fallback reply no longer leaks the raw engine error (and its absolute paths)`);
 }
 
+/**
+ * ask_user 选项提示的钉钉端投递（2026-11-05）。
+ *
+ * 症状：手机上让机器人「问用户选哪个」时，钉钉里什么都看不到——只有「思考中」，
+ * 输入框被禁用，等 15 分钟超时。PC 端却能看到选项卡片。
+ *
+ * 根因：PC 端的卡片来自桌面客户端订阅 gateway `question.requested` 事件自行渲染，
+ * 与 IM 通道无关。IM 通道这一侧，引擎把 ask_user 的问题按 `kind: "tool"` +
+ * `channelData.askUser` 投递（问题正文、编号选项、回复指引都已由引擎拼进 text，#3
+ * 且享有最高投递优先级，绕过全部进度抑制闸门），但本插件的 `deliver` 只有
+ * `"final"` 与 `"block"` 两条分支，`"tool"` 走到底直接 return——一行日志都不打。
+ * 表情问答（capabilities.reactions = false）与按钮回调也都没有实现。
+ *
+ * 修复：在 `deliver` 里补一条 ask_user 分支，把引擎拼好的纯文本按普通消息发出。
+ * 用户看得见编号选项，直接打字回「1」或选项原文即可；文字答案由引擎
+ * `claimPendingAgentQuestionAnswer` 认领（IM 入站消息被硬编码了
+ * `isInboundUserMessage: true`，认领链路本来通着）。
+ *
+ * 实现细节：
+ * - 不写进 `deliveredFinalTexts`（那是 final 去重集合），也不进 `asyncMode` 累积——
+ *   问句是阻塞等待，必须先让用户看见，不能攒到最后一起发。
+ * - 甩开 AI Card：卡片是给「一次完整回复」的流式容器，问句只需要静态一段文字。
+ * - src 是 TS（`account.config as DingtalkConfig`），dist 是编译后的 JS（无类型断言），
+ *   两份 replacement 分开；缩进由捕获组自适应（src 8 空格 / dist tab）。
+ */
+function patchDingtalkAskUserPrompt(messageHandlerPath, label, log) {
+  if (!fs.existsSync(messageHandlerPath)) {
+    log(`${label} not found, skipping ask_user prompt patch`);
+    return;
+  }
+
+  let src = fs.readFileSync(messageHandlerPath, 'utf8');
+  const patchMarker = 'dingtalk_ask_user_prompt_patch';
+  if (src.includes(patchMarker)) {
+    log(`${label} ask_user prompt patch already applied, skipping`);
+    return;
+  }
+
+  // 锚点是 `deliver` 体里紧跟文件路径处理之后的第一个语句；src / dist 形态一致。
+  const pattern = /^([ \t]*)const hasText = Boolean\(text\.trim\(\)\);$/m;
+  const match = src.match(pattern);
+  if (!match) {
+    log(`${label}: deliver anchor not found, skipping ask_user prompt patch`);
+    return;
+  }
+
+  const eol = src.includes('\r\n') ? '\r\n' : '\n';
+  const indent = match[1];
+  const isTs = messageHandlerPath.endsWith('.ts');
+  // src 是 2 空格逐层递进；dist 是 tsdown 产物，1 个 tab 逐层递进。
+  // 锚点缩进从捕获组自适应，内层单位必须跟着文件类型走，否则 dist 出来是 tab+空格混排。
+  const unit = isTs ? '  ' : '\t';
+  const L = (depth) => indent + unit.repeat(depth);
+  const configArg = isTs ? 'account.config as DingtalkConfig' : 'account.config';
+  // ReplyPayload 类型里没有 channelData；dist 是裸 JS，类型断言只放 src。
+  const payloadAccess = isTs ? '(payload as any)?.channelData?.askUser' : 'payload.channelData?.askUser';
+  const questionIdExpr = isTs ? '(askUserBinding as any).questionId' : 'askUserBinding.questionId';
+  const catchHead = isTs ? '} catch (error: any) {' : '} catch (error) {';
+  const sendOptions = '{ cfg, detectBareAliases: true }';
+  const mdSendOptions = '{ cfg, detectBareAliases: true }';
+
+  const injection = [
+    `${L(0)}// ===== ask_user 选项提示（钉钉端可见）=====`,
+    `${L(0)}// /* ${patchMarker} */ 引擎把 ask_user 的问题以 kind="tool" + channelData.askUser 投递`,
+    `${L(0)}// （问题正文、编号选项、回复指引已由引擎拼进 text）。原先只有 final / block 两条分支，`,
+    `${L(0)}// tool 一律静默丢弃 —— 钉钉端（尤其手机）完全看不到选项，只能干等超时。`,
+    `${L(0)}// 这里按普通消息发出，用户直接打字回编号或选项原文即可，认领走引擎的文字答案链路。`,
+    `${L(0)}// 不进去重集合、不进 asyncMode 累积：问句是阻塞等待，必须先让用户看见。`,
+    `${L(0)}const askUserBinding = ${payloadAccess};`,
+    `${L(0)}if (`,
+    `${L(1)}info?.kind !== "final" &&`,
+    `${L(1)}askUserBinding &&`,
+    `${L(1)}typeof askUserBinding === "object" &&`,
+    `${L(1)}text.trim()`,
+    `${L(0)}) {`,
+    `${L(1)}log.info(`,
+    `${L(2)}\`[DingTalk][deliver] ask_user 选项提示：kind=\${info?.kind}, questionId=\${${questionIdExpr} ?? "?"}, 文本长度=\${text.length}\``,
+    `${L(1)});`,
+    `${L(1)}try {`,
+    `${L(2)}for (const chunk of core.channel.text.chunkTextWithMode(`,
+    `${L(3)}text,`,
+    `${L(3)}textChunkLimit,`,
+    `${L(3)}chunkMode`,
+    `${L(2)})) {`,
+    `${L(3)}if (isTextMode) {`,
+    `${L(4)}if (groupReplyMode === 'markdown') {`,
+    `${L(5)}await sendMarkdownMessage(`,
+    `${L(6)}${configArg},`,
+    `${L(6)}sessionWebhook,`,
+    `${L(6)}chunk.split('\\n')[0]?.replace(/^[#*\\s\\->]+/, '').slice(0, 20) || 'Message',`,
+    `${L(6)}chunk,`,
+    `${L(6)}${mdSendOptions},`,
+    `${L(5)});`,
+    `${L(4)}} else {`,
+    `${L(5)}await sendTextMessage(`,
+    `${L(6)}${configArg},`,
+    `${L(6)}sessionWebhook,`,
+    `${L(6)}chunk,`,
+    `${L(6)}${sendOptions},`,
+    `${L(5)});`,
+    `${L(4)}}`,
+    `${L(3)}} else {`,
+    `${L(4)}await sendMessage(`,
+    `${L(5)}${configArg},`,
+    `${L(5)}sessionWebhook,`,
+    `${L(5)}chunk,`,
+    `${L(5)}{`,
+    `${L(6)}useMarkdown: true,`,
+    `${L(6)}log: params.runtime.log,`,
+    `${L(6)}cfg,`,
+    `${L(6)}detectBareAliases: true,`,
+    `${L(5)}}`,
+    `${L(4)});`,
+    `${L(3)}}`,
+    `${L(2)}}`,
+    `${L(2)}outboundUserVisibleThisTurn = true;`,
+    `${L(2)}log.info(\`[DingTalk][deliver] ✅ ask_user 选项提示发送成功\`);`,
+    `${L(1)}${catchHead}`,
+    `${L(2)}log.error(\`[DingTalk][deliver] ❌ ask_user 选项提示发送失败：\${error.message}\`);`,
+    `${L(1)}}`,
+    `${L(1)}return;`,
+    `${L(0)}}`,
+    '',
+  ].join(eol);
+
+  src = src.replace(pattern, `${injection}${match[0]}`);
+  fs.writeFileSync(messageHandlerPath, src);
+  log(`Patched ${label}: ask_user option prompts are now delivered as plain DingTalk messages`);
+}
+
 function findDingtalkDistMessageHandlers(pluginDir) {
   const distDir = path.join(pluginDir, 'dist');
   if (!fs.existsSync(distDir)) {
@@ -534,6 +664,18 @@ function patchDingtalk({ runtimeExtensionsDir, log }) {
     patchDingtalkSenderLabel(messageHandlerPath, label, log);
     patchDingtalkSessionIdHint(messageHandlerPath, label, log);
     patchDingtalkLeakyErrorMessage(messageHandlerPath, label, log);
+  }
+
+  // ask_user 选项提示：deliver 在 src/reply-dispatcher.ts 与 dist/message-handler-*.mjs
+  // 两份里各有一份实现（不经过 src/core/message-handler.ts），故单独遍历。
+  for (const dispatcherPath of [
+    path.join(pluginDir, 'src', 'reply-dispatcher.ts'),
+    ...findDingtalkDistMessageHandlers(pluginDir),
+  ]) {
+    const label = dispatcherPath.startsWith(pluginDir + path.sep + 'dist')
+      ? `dingtalk-connector/dist/${path.basename(dispatcherPath)}`
+      : 'dingtalk-connector/src/reply-dispatcher.ts';
+    patchDingtalkAskUserPrompt(dispatcherPath, label, log);
   }
 
   patchDingtalkAgentWorkspaceResolver(

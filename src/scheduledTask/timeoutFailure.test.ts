@@ -174,4 +174,54 @@ describe('isScheduledTaskTimeoutFailure', () => {
     expect(CoworkErrorI18nKey.ModelNoVisibleReply).toBe('coworkErrorModelNoVisibleReply');
     expect(CoworkErrorI18nKey.ModelRequestFailed).toBe('coworkErrorModelRequestFailed');
   });
+
+  // proxy 证据（2026-11-05，端点关闭那一族）：本函数与三条同类钩子在
+  // CronJobService.logAutoRetryDecision 里**并列**调用，靠这条排除把自己的领地
+  // 让出来。判据不同源就会出现「日志 timedOut=true、钩子却按 modelUnavailable 动手」
+  // —— 拿同一个跑不通的模型再跑一轮。
+  test('proxy 给出「endpoint 关闭」/「预扣费不足」证据时让位给换模型闸', () => {
+    const scrubbed = 'LLM request failed: provider rejected the request schema or tool payload.';
+    // 不传证据：schema 模板归 RequestParameterInvalid，不在超时白名单里 → 本就不是超时。
+    expect(
+      isScheduledTaskTimeoutFailure({
+        lastError: scrubbed,
+        durationMs: 1_000_000,
+        timeoutSeconds: 1000,
+      }),
+    ).toBe(false);
+    // 传了证据也一样 —— 这里断言的是「不抢判」，不是「证据能翻成超时」。
+    expect(
+      isScheduledTaskTimeoutFailure({
+        lastError: scrubbed,
+        durationMs: 1_000_000,
+        timeoutSeconds: 1000,
+        evidence: { endpointClosed: true },
+      }),
+    ).toBe(false);
+    // 真正会抢判的是引擎那句零区分度的兜底模板：不传证据时按「说不出原因+触顶」
+    // 判超时；传了证据就必须让位。
+    expect(
+      isScheduledTaskTimeoutFailure({
+        lastError: 'LLM request failed.',
+        durationMs: 1_000_000,
+        timeoutSeconds: 1000,
+      }),
+    ).toBe(true);
+    expect(
+      isScheduledTaskTimeoutFailure({
+        lastError: 'LLM request failed.',
+        durationMs: 1_000_000,
+        timeoutSeconds: 1000,
+        evidence: { endpointClosed: true },
+      }),
+    ).toBe(false);
+    expect(
+      isScheduledTaskTimeoutFailure({
+        lastError: 'LLM request failed.',
+        durationMs: 1_000_000,
+        timeoutSeconds: 1000,
+        evidence: { preDeductionShortOfBalance: true },
+      }),
+    ).toBe(false);
+  });
 });

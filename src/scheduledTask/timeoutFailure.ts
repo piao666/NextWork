@@ -1,5 +1,4 @@
 import { classifyErrorKey, CoworkErrorI18nKey } from '../common/coworkErrorClassify';
-
 import { isScheduledTaskContextOverflowError } from './contextOverflowFailure';
 import { isScheduledTaskModelUnavailableError } from './modelUnavailable';
 import { isScheduledTaskRateLimitError } from './rateLimitFailure';
@@ -56,8 +55,20 @@ export function isScheduledTaskTimeoutFailure(options: {
   lastError: string | null | undefined;
   durationMs: number | null | undefined;
   timeoutSeconds: number | null | undefined;
+  /**
+   * proxy 侧的证据（只有 main 进程拿得到）。本函数被渲染层共用
+   *（renderer/components/scheduledTasks/utils.ts），所以证据必须由调用方传进来 ——
+   * 本文件不能 import openclawTokenProxy。
+   *
+   * 为什么必须传（2026-11-05 加 endpointClosed）：本函数在
+   * CronJobService.logAutoRetryDecision 里与另外三条钩子**并列**调用，判据不同源就会
+   * 出现「日志说 timedOut=true、钩子却按 modelUnavailable 动手」的两套说法。端点关闭
+   * 那一族（上游 400 `InvalidEndpoint.ClosedEndpoint`）尤其危险：原文被引擎洗成
+   * schema 模板，不传证据就会被超时钩子抢走，拿同一个坏模型的 endpoint 再跑一轮。
+   */
+  evidence?: { preDeductionShortOfBalance?: boolean; endpointClosed?: boolean };
 }): boolean {
-  const { lastError, durationMs, timeoutSeconds } = options;
+  const { lastError, durationMs, timeoutSeconds, evidence } = options;
   // 没有时长证据就只剩文本 —— 文本被引擎洗过（形态②），单靠它会漏判，宁可不判
   // （超时重试是锦上添花，误把正常失败当超时去重跑三轮才是事故）。
   if (typeof durationMs !== 'number' || !Number.isFinite(durationMs) || durationMs <= 0) {
@@ -73,9 +84,8 @@ export function isScheduledTaskTimeoutFailure(options: {
   if (durationMs < timeoutMs - TIMEOUT_DURATION_TOLERANCE_MS) return false;
 
   // 先让另外三条钩子认领（它们有换模型 / 等窗口的专门处置，超时重跑帮不上忙），
-  // 剩下的才是超时的领地。
-  const quotaEvidence: { preDeductionShortOfBalance?: boolean } = {};
-  if (isScheduledTaskModelUnavailableError(lastError, quotaEvidence)) return false;
+  // 剩下的才是超时的领地。证据由调用方传进来（理由见 options.evidence）。
+  if (isScheduledTaskModelUnavailableError(lastError, evidence)) return false;
   if (isScheduledTaskRateLimitError(lastError, null)) return false;
   if (isScheduledTaskContextOverflowError(lastError)) return false;
 

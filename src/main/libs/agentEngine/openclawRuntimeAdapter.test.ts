@@ -10745,6 +10745,184 @@ test('a zero-tool short answer ending in a service promise still completes witho
   }
 });
 
+// 2026-11-04 客户机 pleec 现场（会话 3d5a3f6a，kimi-k3）：零工具轮可见文本停在**半句**，
+// 两次分别是 91 字符（断在「…这些是 LAP 没有」）与 27 字符（断在「…现在立即产出。
+// 写渠道」），stopReason=stop、isError=false、无错误文本 —— 上游流中途断流却干净收流
+// （token proxy 记 late_completion_after_downstream_close）。1103 那道千字门槛拦不到
+// 这个形态（文本远短于 1000、又不含将来时承诺词），整轮静默收工。修复：零工具时
+// 改看**末字符是否合法收尾**（looksLikeMidSentenceTruncation）。这里用 91 字符现场原句。
+test('a zero-tool turn ending mid-sentence re-drives the turn', async () => {
+  vi.useFakeTimers();
+  try {
+    const truncatedText = '参照 LAP 的框架逻辑与视觉体系，设计渠道合作伙伴拓展手册（CPP）。'
+      + '框架按渠道业务重构：伙伴开发漏斗、两类渠道权益对照、报备保护、激励设计、升降级退出机制——这些是 LAP 没有';
+    expect(truncatedText.length).toBeGreaterThanOrEqual(20);
+    expect(truncatedText.length).toBeLessThan(1_000);
+
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '参照 LAP 框架，做一份渠道合作伙伴拓展手册', timestamp: 1, metadata: {} },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    const completeSpy = vi.fn();
+    const errorSpy = vi.fn();
+
+    const retryAdapter = adapter as unknown as {
+      runTurn(sessionId: string, prompt: string, options: Record<string, unknown>): Promise<void>;
+      syncFinalAssistantWithHistory(): Promise<void>;
+    };
+    const runTurnSpy = vi.spyOn(retryAdapter, 'runTurn').mockResolvedValue();
+    vi.spyOn(retryAdapter, 'syncFinalAssistantWithHistory').mockResolvedValue();
+
+    session.status = 'running';
+    adapter.on('complete', completeSpy);
+    adapter.on('error', errorSpy);
+    const turn = createActiveTurn(session.id, sessionKey, 'run-zero-tool-midsentence');
+    turn.model = 'lobsterai-server/kimi-k3';
+    turn.autoFailover = {
+      prompt: '参照 LAP 框架，做一份渠道合作伙伴拓展手册',
+      options: {},
+      triedModels: [],
+    };
+    adapter.activeTurns.set(session.id, turn);
+    adapter.sessionIdByRunId.set('run-zero-tool-midsentence', session.id);
+    adapter.rememberSessionKey(session.id, sessionKey);
+
+    adapter.handleChatEvent({
+      state: 'final',
+      runId: 'run-zero-tool-midsentence',
+      sessionKey,
+      message: { role: 'assistant', content: truncatedText },
+    }, 1);
+    await Promise.resolve();
+    await Promise.resolve();
+    // 同 1103 正面用例：fallback 模拟流式（24ms 分片、最长 4.5s）+ 1s 重试退避，一次推进覆盖。
+    await vi.advanceTimersByTimeAsync(31_000);
+
+    expect(runTurnSpy).toHaveBeenCalledOnce();
+    expect(runTurnSpy).toHaveBeenCalledWith(
+      session.id,
+      expect.stringContaining('从中断处继续'),
+      expect.objectContaining({
+        skipInitialUserMessage: true,
+        turnRetrySameModelAttempts: 1,
+      }),
+    );
+    expect(session.status).toBe('running');
+    expect(completeSpy).not.toHaveBeenCalled();
+    expect(errorSpy).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+// 反面一（防误伤）：收工总结**丢了句号**——末字符是裸汉字，但尾窗里有完成态标记
+// （「全部完成 / 已交付」这类），那是完整答复不是截断，不该白追一轮。
+test('a zero-tool completion summary that lost its final period still completes without a re-drive', async () => {
+  vi.useFakeTimers();
+  try {
+    const summaryWithoutPeriod = '已按反馈调整 P2 布局与时间线，紧凑化处理完成、'
+      + '交付文件与校验记录全部完成';
+    expect(summaryWithoutPeriod.length).toBeGreaterThanOrEqual(20);
+
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '调整好了吗', timestamp: 1, metadata: {} },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    const completeSpy = vi.fn();
+
+    const retryAdapter = adapter as unknown as {
+      runTurn(sessionId: string, prompt: string, options: Record<string, unknown>): Promise<void>;
+      syncFinalAssistantWithHistory(): Promise<void>;
+    };
+    const runTurnSpy = vi.spyOn(retryAdapter, 'runTurn').mockResolvedValue();
+    vi.spyOn(retryAdapter, 'syncFinalAssistantWithHistory').mockResolvedValue();
+
+    session.status = 'running';
+    adapter.on('complete', completeSpy);
+    const turn = createActiveTurn(session.id, sessionKey, 'run-zero-tool-summary');
+    turn.model = 'lobsterai-server/kimi-k3';
+    turn.autoFailover = {
+      prompt: '调整好了吗',
+      options: {},
+      triedModels: [],
+    };
+    adapter.activeTurns.set(session.id, turn);
+    adapter.sessionIdByRunId.set('run-zero-tool-summary', session.id);
+    adapter.rememberSessionKey(session.id, sessionKey);
+
+    adapter.handleChatEvent({
+      state: 'final',
+      runId: 'run-zero-tool-summary',
+      sessionKey,
+      message: { role: 'assistant', content: summaryWithoutPeriod },
+    }, 1);
+    await Promise.resolve();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(2_000);
+
+    expect(runTurnSpy).not.toHaveBeenCalled();
+    expect(completeSpy).toHaveBeenCalledWith(session.id, 'run-zero-tool-summary');
+    expect(session.status).toBe('completed');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+// 反面二（防误伤）：正常句号收尾的完整答复——末字符是句读，本来就合法。
+test('a zero-tool answer with normal punctuation completes without a re-drive', async () => {
+  vi.useFakeTimers();
+  try {
+    const normalAnswer = '渠道合作伙伴拓展手册建议拆成五个模块分别交付：伙伴开发漏斗、'
+      + '权益对照、报备保护、激励设计、升降级退出机制。';
+    expect(normalAnswer.length).toBeGreaterThanOrEqual(20);
+
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '手册怎么组织比较好', timestamp: 1, metadata: {} },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    const completeSpy = vi.fn();
+
+    const retryAdapter = adapter as unknown as {
+      runTurn(sessionId: string, prompt: string, options: Record<string, unknown>): Promise<void>;
+      syncFinalAssistantWithHistory(): Promise<void>;
+    };
+    const runTurnSpy = vi.spyOn(retryAdapter, 'runTurn').mockResolvedValue();
+    vi.spyOn(retryAdapter, 'syncFinalAssistantWithHistory').mockResolvedValue();
+
+    session.status = 'running';
+    adapter.on('complete', completeSpy);
+    const turn = createActiveTurn(session.id, sessionKey, 'run-zero-tool-normal');
+    turn.model = 'lobsterai-server/kimi-k3';
+    turn.autoFailover = {
+      prompt: '手册怎么组织比较好',
+      options: {},
+      triedModels: [],
+    };
+    adapter.activeTurns.set(session.id, turn);
+    adapter.sessionIdByRunId.set('run-zero-tool-normal', session.id);
+    adapter.rememberSessionKey(session.id, sessionKey);
+
+    adapter.handleChatEvent({
+      state: 'final',
+      runId: 'run-zero-tool-normal',
+      sessionKey,
+      message: { role: 'assistant', content: normalAnswer },
+    }, 1);
+    await Promise.resolve();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(2_000);
+
+    expect(runTurnSpy).not.toHaveBeenCalled();
+    expect(completeSpy).toHaveBeenCalledWith(session.id, 'run-zero-tool-normal');
+    expect(session.status).toBe('completed');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 // 2026-11-03 用户口径「哪怕是继续也是咱自己重试懂么」：stopReason=length 且本轮有
 // 实质部分输出（现场 e4e6a3d1，8018 字符分析中途被截）→ 接统一自愈预算，客户端自己
 // 重发「从中断处继续」，不让用户看到「点继续」的报错再手动救。正文刻意用**陈述句
