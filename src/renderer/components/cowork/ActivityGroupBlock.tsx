@@ -8,6 +8,7 @@ import {
   type ActivityChunkEntry,
   buildActivityRenderUnits,
   type ConsolidatedItem,
+  getActivityGroupExpandedHeaderLabel,
   getActivityGroupHeaderLabel,
   getActivityGroupStatusIcon,
   normalizeToolName,
@@ -82,7 +83,12 @@ const ActivityGroupBlock: React.FC<{
   const units = useMemo(() => buildActivityRenderUnits(entries), [entries]);
 
   const showLiveAction = isStreamingTail;
-  const headerLabel = getActivityGroupHeaderLabel(items);
+  // 组头文案分两态：折叠/流式镜像态用语义文案（此时它是摘要）；展开态换步骤
+  // 计数摘要——语义文案抄的是组内最高分条目的行文案，展开后组头与组内第一行
+  // 一字不差，就成了用户看到的「同一句上下两层」（2026-11-06 定案）。
+  const headerLabel = isExpanded && !showLiveAction
+    ? getActivityGroupExpandedHeaderLabel(items)
+    : getActivityGroupHeaderLabel(items);
   // 组里只有思考项时 header 就是「深度思考」，给这行补一个语义图标。
   const isThoughtGroup = headerLabel === i18nService.t('coworkActivityThoughtProcess');
 

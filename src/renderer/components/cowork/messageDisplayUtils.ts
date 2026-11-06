@@ -185,6 +185,9 @@ const getSafeCommandTargets = (command: string): string[] => {
     .split(/\s+/)
     .filter(token => token && !token.startsWith('-'));
   const candidates = [...quoted, ...tokens]
+    // 含通配符（find/mdfind 的 glob）与含重定向符（2>/dev/null）的 token 不是路径目标，
+    // 当 target 会摘出「查看 *」这类占位符（2026-11-06 测试公司内部模型会话实锤）。
+    .filter(token => !/[*?]/.test(token) && !token.includes('>') && !token.includes('<'))
     .filter(token => !token.includes('=') && !token.startsWith('$') && !/^https?:\/\//i.test(token))
     .filter(token => /[\\/]|\.[a-z0-9]{1,12}$/i.test(token))
     .map(token => truncatePreview(getFileBasename(token.replace(/[;,)]$/, '')), 64));
@@ -284,6 +287,16 @@ export const getToolActivityText = (
 
   if (normalized === 'read' || normalized === 'readfile' || normalized === 'notebookread') {
     return getSemanticStepText('view', target, state);
+  }
+  // view_image 是看图，走 view 语义别裸吐英文工具名（2026-11-06 会话里两行
+  // 「已完成 view_image」直排）。target 取 path/paths 首项的文件名。
+  if (normalized === 'viewimage') {
+    const paths = toolInput?.paths;
+    const imageTarget = (toolInput ? getToolInputString(toolInput, ['path', 'imagePath', 'file']) : null)
+      ?? (Array.isArray(paths) && typeof paths[0] === 'string'
+        ? paths[0] as string
+        : null);
+    return getSemanticStepText('view', imageTarget ? getFileBasename(imageTarget) : null, state);
   } else if (normalized === 'write' || normalized === 'writefile') {
     return getSemanticStepText('create', target, state);
   } else if (normalized === 'edit' || normalized === 'editfile' || normalized === 'multiedit') {
@@ -2346,23 +2359,17 @@ const getToolActivitySemanticScore = (
  * "运行了 3 个命令、读取了 2 个文件" / "Ran 3 commands, read 2 files".
  * A single-step group shows the concrete action ("Read App.tsx") instead.
  */
-export const getActivityGroupHeaderLabel = (items: ConsolidatedItem[]): string => {
-  let semanticCandidate: { label: string; score: number } | null = null;
-  for (const item of items) {
-    if (item.type !== 'tool_group') continue;
-    const rawToolName = typeof item.group.toolUse.metadata?.toolName === 'string'
-      ? item.group.toolUse.metadata.toolName
-      : undefined;
-    const input = item.group.toolUse.metadata?.toolInput;
-    const label = getToolActivityText(rawToolName, input, 'completed');
-    const score = getToolActivitySemanticScore(rawToolName, input);
-    if (!semanticCandidate || score >= semanticCandidate.score) {
-      semanticCandidate = { label, score };
-    }
-  }
-  if (semanticCandidate) {
-    return semanticCandidate.label;
-  }
+/**
+ * 展开态组头：步骤计数摘要（「执行了 N 个命令、读取了 N 个文件」）。
+ *
+ * 组头语义文案（getActivityGroupHeaderLabel 的 semanticCandidate）是从组内
+ * 语义分最高的条目抄来的行文案——单条目（或同语义）组一旦展开，组头与组内
+ * 第一行一字不差，用户看到同一句「搜索 xxx」上下两层（2026-11-06 测试公司
+ * 内部模型会话定案：组头「搜索 Users…ript」+ 组内行「搜索 Users…ript」+
+ * 行内「执行命令」三层堆叠）。展开态组头改用计数摘要消除重复；折叠态与
+ * 流式镜像态仍走语义文案——在那种状态下它是摘要而不是重复。
+ */
+export const getActivityGroupExpandedHeaderLabel = (items: ConsolidatedItem[]): string => {
   const counts = countActivityCategories(items);
   const segment = (count: number, oneKey: string, manyKey: string): string =>
     i18nService.t(count === 1 ? oneKey : manyKey).replace('{count}', String(count));
@@ -2385,6 +2392,26 @@ export const getActivityGroupHeaderLabel = (items: ConsolidatedItem[]): string =
   }
   const joined = segments.join(i18nService.t('coworkActivitySegmentSeparator'));
   return joined.charAt(0).toUpperCase() + joined.slice(1);
+};
+
+export const getActivityGroupHeaderLabel = (items: ConsolidatedItem[]): string => {
+  let semanticCandidate: { label: string; score: number } | null = null;
+  for (const item of items) {
+    if (item.type !== 'tool_group') continue;
+    const rawToolName = typeof item.group.toolUse.metadata?.toolName === 'string'
+      ? item.group.toolUse.metadata.toolName
+      : undefined;
+    const input = item.group.toolUse.metadata?.toolInput;
+    const label = getToolActivityText(rawToolName, input, 'completed');
+    const score = getToolActivitySemanticScore(rawToolName, input);
+    if (!semanticCandidate || score >= semanticCandidate.score) {
+      semanticCandidate = { label, score };
+    }
+  }
+  if (semanticCandidate) {
+    return semanticCandidate.label;
+  }
+  return getActivityGroupExpandedHeaderLabel(items);
 };
 
 /**

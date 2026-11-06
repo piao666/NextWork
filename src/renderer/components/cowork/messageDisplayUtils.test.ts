@@ -12,6 +12,7 @@ import {
   COWORK_DETAIL_CONTENT_CLASS,
   formatStructuredText,
   getActivityCurrentActionText,
+  getActivityGroupExpandedHeaderLabel,
   getActivityGroupHeaderLabel,
   getActivityRepeatKey,
   getStreamingActivityStatusText,
@@ -698,4 +699,95 @@ test('treats a keyless surfaced cron prompt as the next run boundary', () => {
 
   const sliced = sliceMessagesForCronRun(messages, 'run-1', null);
   expect(sliced.map(m => m.id)).toEqual([messages[0].id, messages[1].id, messages[2].id]);
+});
+
+// ── 2026-11-06 渲染层修复回归（测试公司内部模型会话 10c9cb10 定案）──────────────
+
+const execToolGroup = (id: string, command: string) => ({
+  type: 'tool_group' as const,
+  group: {
+    type: 'tool_group' as const,
+    toolUse: {
+      id,
+      type: 'tool_use' as const,
+      content: '',
+      timestamp: 1,
+      metadata: { toolName: 'exec', toolUseId: id, toolInput: { command } },
+    },
+    toolResult: {
+      id: `${id}-result`,
+      type: 'tool_result' as const,
+      content: 'ok',
+      timestamp: 2,
+      metadata: { toolUseId: id },
+    },
+  },
+});
+
+// 组头语义文案抄的是组内最高分条目的行文案——单条目组展开后组头与组内第一行
+// 一字不差，用户看到同一句「搜索 Users…ript」上下两层。展开态组头必须换成
+// 步骤计数摘要；折叠态语义文案照旧（那里它是摘要而不是重复）。
+test('expanded activity group header swaps to a step-count summary, collapsed keeps the semantic label', () => {
+  const items = [execToolGroup('exec-1', 'ls -la "/Users…ript" && find "/Users…ript" -maxdepth 2 -iname "*.pdf"')];
+
+  expect(getActivityGroupHeaderLabel(items)).toBe('搜索 Users…ript');
+  expect(getActivityGroupExpandedHeaderLabel(items)).toBe('执行了 1 个命令');
+});
+
+test('expanded activity group header summarizes mixed categories', () => {
+  const items = [
+    execToolGroup('exec-1', 'ls -la ~/work'),
+    {
+      type: 'tool_group' as const,
+      group: {
+        type: 'tool_group' as const,
+        toolUse: {
+          id: 'read-1',
+          type: 'tool_use' as const,
+          content: '',
+          timestamp: 1,
+          metadata: { toolName: 'read', toolUseId: 'read-1', toolInput: { file_path: '/tmp/a.md' } },
+        },
+        toolResult: {
+          id: 'read-1-result',
+          type: 'tool_result' as const,
+          content: 'ok',
+          timestamp: 2,
+          metadata: { toolUseId: 'read-1' },
+        },
+      },
+    },
+  ];
+
+  expect(getActivityGroupExpandedHeaderLabel(items)).toBe('执行了 1 个命令、读取了 1 个文件');
+});
+
+test('expanded activity group header keeps 深度思考 for thought-only groups', () => {
+  expect(getActivityGroupExpandedHeaderLabel([{
+    type: 'assistant',
+    message: createThinkingMessage(),
+  }])).toBe('深度思考');
+});
+
+// find/mdfind 的 glob（"*/Library/Caches/*"）与重定向（2>/dev/null）不是路径
+// 目标，当 target 会摘出「查看 *」这类占位符。过滤后应落到真实路径。
+test('command target extraction skips glob patterns and redirection tokens', () => {
+  const command = 'mdfind -name "doocs-jvm" 2>/dev/null | head -20; '
+    + 'find /Users/zunqiaozhang -maxdepth 6 -iname "*doocs*jvm*" -not -path "*/Library/Caches/*" 2>/dev/null | head -20';
+
+  expect(getToolActivityText('exec', { command }, 'completed')).toBe('查看 zunqiaozhang');
+});
+
+// view_image 是看图，走 view 语义，别裸吐英文工具名「已完成 view_image」。
+test('view_image activity rows use the view semantic text with the image basename', () => {
+  expect(getToolActivityText(
+    'view_image',
+    { path: '/Users/zunqiaozhang/Library/Application Support/NextWork/openclaw-8.1/state/media/inbound/a9875fb5.png' },
+    'completed',
+  )).toBe('查看 a9875fb5.png');
+  expect(getToolActivityText(
+    'view_image',
+    { paths: ['/tmp/one.png', '/tmp/two.png'] },
+    'completed',
+  )).toBe('查看 one.png');
 });
