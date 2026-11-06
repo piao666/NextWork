@@ -26,8 +26,13 @@ import {
   isAutoFailoverEnabled,
   resolveNextAutoFailoverModel,
 } from './coworkAutoFailover';
+import {
+  isValidCategory,
+  isValidComplexity,
+  type ValidComplexity,
+} from './directCoworkClassifyContract';
 
-export type DirectComplexity = 'simple' | 'medium' | 'complex' | 'reasoning';
+export type DirectComplexity = ValidComplexity;
 
 /** F2：带插件索引时 `pluginIds` 字段的三种异常。合法空数组 `[]` 不在其中。 */
 export const CLASSIFY_PLUGIN_ISSUES = ['missing', 'invalid-type', 'invalid-id'] as const;
@@ -151,7 +156,6 @@ pluginIds 是插件直选：输入带「可用插件」时，列出**执行当�
  * 交接文档：docs/复杂度路由/0928-意图分类器提示词问题交接.md
  */
 
-const VALID_COMPLEXITIES: readonly string[] = ['simple', 'medium', 'complex', 'reasoning'];
 /** Default classification window (ms) — callers re-export the resolved value
  * into the routing ledger so nullReason (timeout vs thinking-tail) is
  * derivable from the record alone. 2500ms since 2026-09-14 (§十#3): with the
@@ -770,11 +774,11 @@ function toClassification(
 ): DirectClassification | null {
   const complexity = parsed.complexity;
   const category = parsed.category;
-  if (typeof complexity !== 'string' || !VALID_COMPLEXITIES.includes(complexity)) return null;
-  if (typeof category !== 'string' || !category.trim()) return null;
+  if (!isValidComplexity(complexity)) return null;
+  if (!isValidCategory(category)) return null;
   const classification: DirectClassification = {
-    complexity: complexity as DirectComplexity,
-    category: category.trim(),
+    complexity,
+    category,
   };
   if (pluginIds) {
     const verdict = readPluginIds(parsed.pluginIds, pluginIds);

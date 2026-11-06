@@ -35,6 +35,7 @@
  * anaphora-shaped prompts, never on the generic hot path.
  */
 import type { DirectComplexity } from './directCoworkClassify';
+import { VALID_COMPLEXITIES } from './directCoworkClassifyContract';
 
 export type ClassificationRuleId = 'greeting' | 'short-anaphora' | 'short-anaphora-tier' | 'skill-forced';
 
@@ -50,7 +51,7 @@ export type ClassificationRuleHit = {
   inherited: boolean;
 };
 
-const COMPLEXITIES: readonly DirectComplexity[] = ['simple', 'medium', 'complex', 'reasoning'];
+const COMPLEXITIES: readonly DirectComplexity[] = VALID_COMPLEXITIES;
 
 const MAX_ANAPHORA_CHARS = 16;
 const MAX_GREETING_CHARS = 12;

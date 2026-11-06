@@ -627,6 +627,32 @@ describe('classifyDirectComplexity 插件索引（Phase 4 只读期 2026-10-03�
   });
 });
 
+describe('classifyDirectComplexity B2 类别白名单', () => {
+  test.each([
+    ['十类以外', '{"category": "writing:report", "complexity": "medium"}'],
+    ['B1 已废的伪类别', '{"category": "inherited:strong", "complexity": "complex"}'],
+    ['大小写不符', '{"category": "Chitchat", "complexity": "simple"}'],
+    ['前后空白', '{"category": " chitchat ", "complexity": "simple"}'],
+    ['非字符串', '{"category": 3, "complexity": "simple"}'],
+  ])('%s → 整条结果作废（null），复杂度也不采信', async (_name, json) => {
+    mockFetch([chunkEvent(json), DONE]);
+    expect(await classifyDirectComplexity(OPTIONS)).toBeNull();
+  });
+
+  test('竞速：一腿类别非法、另一腿合法 → 合法腿赢', async () => {
+    fetchMock.mockImplementation(async (_url: string, init?: RequestInit) => {
+      const model = (JSON.parse(String(init?.body ?? '{}')) as { model?: string }).model ?? '';
+      const json = model === 'ic-model'
+        ? '{"category": "writing:report", "complexity": "complex"}'
+        : '{"category": "writing:draft", "complexity": "medium"}';
+      return sseResponse([chunkEvent(json), DONE]);
+    });
+    const race = await classifyDirectComplexityRace({ ...OPTIONS, model: 'ic-model' });
+    expect(race.model).toBe('ic-model-bk');
+    expect(race.classification).toEqual({ category: 'writing:draft', complexity: 'medium' });
+  });
+});
+
 describe('classifyDirectComplexityRace F2 严格胜者（插件字段异常的腿让位）', () => {
   const A = 'ic-model';
   const B = 'ic-model-bk';
