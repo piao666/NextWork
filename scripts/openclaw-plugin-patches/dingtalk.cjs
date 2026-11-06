@@ -311,6 +311,84 @@ function patchDingtalkAskUserPrompt(messageHandlerPath, label, log) {
   log(`Patched ${label}: ask_user option prompts are now delivered as plain DingTalk messages`);
 }
 
+/**
+ * closeStreaming 的兜底灰条只在「用户最终没拿到内容」时才发。
+ *
+ * 原实现是 catch 一进来就 `sendFallbackErrorMessage('mediaProcess', ...)`，然后才尝试
+ * 用普通消息降级发送累积文本。于是只要 AI Card 收尾时任意一步抛错（token、媒体上传、
+ * 终帧 PUT…），用户会同时收到「完整正文 + ⚠️ 媒体文件处理失败，已发送文字回复」。
+ * 正文既然已经送达，这条提示就是纯噪音，而且把「卡片收尾失败」误报成「媒体处理失败」。
+ *
+ * 改法（最小）：把灰条挪到降级发送之后 —— 降级发送成功就不发；没内容可发、或降级
+ * 发送也失败时才发。
+ *
+ * 三处替换（锚点各文件唯一）：
+ * 1. catch 体里那行 `await sendFallbackErrorMessage('mediaProcess', ...)` → 换成
+ *    `let closeFallbackDelivered = false;`
+ * 2. `log.info(...降级发送成功...)` 前插 `closeFallbackDelivered = true;`
+ * 3. `} finally {` 前插 `if (!closeFallbackDelivered) { await sendFallbackErrorMessage(...) }`
+ *
+ * src 是 TS（单引号、`catch (sendErr: any)`），dist 是编译后 JS（双引号），缩进由捕获组
+ * 自适应（src 空格 / dist tab）。
+ */
+function patchDingtalkCloseStreamingFallback(dispatcherPath, label, log) {
+  if (!fs.existsSync(dispatcherPath)) {
+    log(`${label} not found, skipping closeStreaming fallback patch`);
+    return;
+  }
+
+  let src = fs.readFileSync(dispatcherPath, 'utf8');
+  const patchMarker = 'dingtalk_close_streaming_fallback_patch';
+  if (src.includes(patchMarker)) {
+    log(`${label} closeStreaming fallback patch already applied, skipping`);
+    return;
+  }
+
+  // 1. catch 体里那条「先发灰条」的语句
+  const earlyFallbackPattern = /^([ \t]*)await sendFallbackErrorMessage\((['"])mediaProcess\2, error\?\.message \|\| String\(error\)\);\r?$/m;
+  const earlyMatch = src.match(earlyFallbackPattern);
+  const successPattern = /^([ \t]*)log\.info\(`\[DingTalk\]\[closeStreaming\] ✅ 降级发送成功`\);\r?$/m;
+  const successMatch = src.match(successPattern);
+  const finallyPattern = /^([ \t]*)\} finally \{\r?\n(?:[ \t]*\/\/[^\n]*\r?\n)?[ \t]*accumulatedText = "";/m;
+  const finallyMatch = src.match(finallyPattern);
+  if (!earlyMatch || !successMatch || !finallyMatch) {
+    log(`${label}: closeStreaming anchors not found, skipping fallback patch`);
+    return;
+  }
+
+  const eol = src.includes('\r\n') ? '\r\n' : '\n';
+  const isTs = dispatcherPath.endsWith('.ts');
+  const unit = isTs ? '  ' : '\t';
+  const fallbackIndent = earlyMatch[1];
+  const L = (depth) => fallbackIndent + unit.repeat(depth);
+  const quote = earlyMatch[2];
+  const errorArg = 'error?.message || String(error)';
+
+  const declInjection = [
+    `${L(0)}// /* ${patchMarker} */ 灰条只在「用户最终没拿到内容」时才补发：`,
+    `${L(0)}// 下面先尝试降级发送正文，成功就说明用户已经拿到内容，不再补「媒体文件处理失败」的提示。`,
+    `${L(0)}let closeFallbackDelivered = false;`,
+  ].join(eol);
+
+  const flaggedInjection = `${successMatch[1]}closeFallbackDelivered = true;${eol}${successMatch[0]}`;
+
+  // 插到 `} finally {` 之前，但它是 catch 体内的语句，缩进跟 catch 体（earlyMatch）走，
+  // 不能沿用 `} finally {` 少一层的缩进。
+  const lateFallbackIndent = fallbackIndent;
+  const lateFallbackInjection = [
+    `${lateFallbackIndent}if (!closeFallbackDelivered) {`,
+    `${lateFallbackIndent}${unit}await sendFallbackErrorMessage(${quote}mediaProcess${quote}, ${errorArg});`,
+    `${lateFallbackIndent}}`,
+  ].join(eol) + eol;
+
+  src = src.replace(earlyFallbackPattern, declInjection);
+  src = src.replace(successPattern, flaggedInjection);
+  src = src.replace(finallyPattern, `${lateFallbackInjection}${finallyMatch[0]}`);
+
+  fs.writeFileSync(dispatcherPath, src);
+  log(`Patched ${label}: closeStreaming only sends the media-failure notice when the fallback reply itself failed`);
+}
+
 function findDingtalkDistMessageHandlers(pluginDir) {
   const distDir = path.join(pluginDir, 'dist');
   if (!fs.existsSync(distDir)) {
@@ -666,8 +744,8 @@ function patchDingtalk({ runtimeExtensionsDir, log }) {
     patchDingtalkLeakyErrorMessage(messageHandlerPath, label, log);
   }
 
-  // ask_user 选项提示：deliver 在 src/reply-dispatcher.ts 与 dist/message-handler-*.mjs
-  // 两份里各有一份实现（不经过 src/core/message-handler.ts），故单独遍历。
+  // ask_user 选项提示 + closeStreaming 灰条收口，都在 src/reply-dispatcher.ts 与
+  // dist/message-handler-*.mjs 两份里各有一份实现（不经过 src/core/message-handler.ts），故单独遍历。
   for (const dispatcherPath of [
     path.join(pluginDir, 'src', 'reply-dispatcher.ts'),
     ...findDingtalkDistMessageHandlers(pluginDir),
@@ -676,6 +754,7 @@ function patchDingtalk({ runtimeExtensionsDir, log }) {
       ? `dingtalk-connector/dist/${path.basename(dispatcherPath)}`
       : 'dingtalk-connector/src/reply-dispatcher.ts';
     patchDingtalkAskUserPrompt(dispatcherPath, label, log);
+    patchDingtalkCloseStreamingFallback(dispatcherPath, label, log);
   }
 
   patchDingtalkAgentWorkspaceResolver(

@@ -261,6 +261,91 @@ describe('openclaw DingTalk plugin patches', () => {
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
+  // closeStreaming 的兜底灰条：原实现先发「⚠️ 媒体文件处理失败，已发送文字回复」再降级
+  // 发送正文，导致用户拿到完整正文的同时多一条误导性灰条。patch 后必须挪到降级发送之后，
+  // 只有「没内容可发」或「降级发送也失败」时才补发。
+  test('sends the closeStreaming media-failure notice only when the fallback reply failed', () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dingtalk-plugin-patch-'));
+    const pluginDir = path.join(tempDir, 'dingtalk-connector');
+    const sourceDispatcher = path.join(pluginDir, 'src', 'reply-dispatcher.ts');
+    const distDispatcher = path.join(pluginDir, 'dist', 'message-handler-test.mjs');
+    fs.mkdirSync(path.dirname(sourceDispatcher), { recursive: true });
+    fs.mkdirSync(path.dirname(distDispatcher), { recursive: true });
+    fs.mkdirSync(path.join(pluginDir, 'src', 'utils'), { recursive: true });
+    fs.writeFileSync(path.join(pluginDir, 'src', 'utils', 'agent.ts'), 'export {};\n');
+
+    const closeStreamingSource = [
+      '  const closeStreaming = async () => {',
+      '    try {',
+      '      await finishAICard(cardSnapshot as any, finalText, account.config as DingtalkConfig, log);',
+      '    } catch (error: any) {',
+      '      log.error(`[DingTalk][closeStreaming] ❌ AI Card 关闭失败：${error?.message || String(error)}`);',
+      "      await sendFallbackErrorMessage('mediaProcess', error?.message || String(error));",
+      '      if (accumulatedText.trim()) {',
+      '        try {',
+      '          log.info(`[DingTalk][closeStreaming] 降级发送普通消息`);',
+      '          await sendMessage(account.config as DingtalkConfig, sessionWebhook, accumulatedText, { useMarkdown: true });',
+      '          outboundUserVisibleThisTurn = true;',
+      '          log.info(`[DingTalk][closeStreaming] ✅ 降级发送成功`);',
+      '        } catch (sendErr: any) {',
+      '          log.error(`[DingTalk][closeStreaming] ❌ 降级发送失败：${sendErr.message}`);',
+      '        }',
+      '      }',
+      '    } finally {',
+      '      // currentCardTarget 已在函数开头清空，此处只需重置累积文本',
+      '      accumulatedText = "";',
+      '    }',
+      '  };',
+    ].join('\n');
+    fs.writeFileSync(sourceDispatcher, closeStreamingSource);
+    // dist 是 tsdown 产物：tab 缩进（每 2 空格 = 1 tab）、双引号、无类型断言。
+    // （真实 dist 还会把 `if (...) { try { } }` 压成 `if (...) try { }`，但本 patch 的
+    //   三个锚点都不涉及那层括号，形态差异不影响命中。）
+    fs.writeFileSync(
+      distDispatcher,
+      closeStreamingSource
+        .replace(/^ +/gm, (spaces) => '\t'.repeat(spaces.length / 2))
+        .replace(/ as DingtalkConfig/g, '')
+        .replace(/\(error: any\)/g, '(error)')
+        .replace(/\(sendErr: any\)/g, '(sendErr)')
+        .replace("'mediaProcess'", '"mediaProcess"'),
+    );
+
+    patchDingtalk({ runtimeExtensionsDir: tempDir, log: () => {} });
+    patchDingtalk({ runtimeExtensionsDir: tempDir, log: () => {} }); // 幂等
+
+    for (const patchedPath of [sourceDispatcher, distDispatcher]) {
+      const patched = fs.readFileSync(patchedPath, 'utf-8');
+      expect(patched).toContain('dingtalk_close_streaming_fallback_patch');
+      expect(patched.match(/dingtalk_close_streaming_fallback_patch/g)).toHaveLength(1);
+
+      // 灰条调用必须在「降级发送成功」之后，且被 !closeFallbackDelivered 守住。
+      const guardIdx = patched.indexOf('if (!closeFallbackDelivered)');
+      expect(guardIdx).toBeGreaterThan(patched.indexOf('降级发送成功'));
+      expect(guardIdx).toBeGreaterThan(patched.indexOf('降级发送失败'));
+      expect(guardIdx).toBeLessThan(patched.indexOf('} finally {'));
+      // 成功分支里必须置位，否则守卫生效后每次都不发。
+      expect(patched.indexOf('closeFallbackDelivered = true;')).toBeLessThan(
+        patched.indexOf('降级发送成功'),
+      );
+      // 原「先发灰条再降级」的顺序不得残留：灰条出现次数从 1 变成 1（只是位置变了）。
+      expect(patched.match(/sendFallbackErrorMessage\(\s*["']mediaProcess["']/g)).toHaveLength(1);
+    }
+
+    // 缩进必须与所在文件一致，且守卫语句属于 catch 体，缩进要跟 catch 体走。
+    const sourcePatched = fs.readFileSync(sourceDispatcher, 'utf-8');
+    const distPatched = fs.readFileSync(distDispatcher, 'utf-8');
+    expect(sourcePatched).toContain('      if (!closeFallbackDelivered) {');
+    expect(sourcePatched).toMatch(/^        await sendFallbackErrorMessage\('mediaProcess'/m);
+    expect(distPatched).toContain('\t\t\tif (!closeFallbackDelivered) {');
+    expect(distPatched).toMatch(/^\t\t\t\tawait sendFallbackErrorMessage\("mediaProcess"/m);
+    // dist 里不得出现 TS 类型断言（裸 JS 会直接语法错误）。
+    expect(distPatched).not.toContain(' as DingtalkConfig');
+    expect(distPatched).not.toContain('catch (error: any)');
+
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
   test('patches bundled dist workspace resolver', () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dingtalk-plugin-patch-'));
     const pluginDir = path.join(tempDir, 'dingtalk-connector');
