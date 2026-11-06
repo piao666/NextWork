@@ -1397,6 +1397,58 @@ describe('OpenClawConfigSync runtime config output', () => {
     }));
   });
 
+  // 1106 思维链泄漏修复：kimi-k2.5 / kimi-k2.6（lobsterai 本地 proxy 路）无服务端
+  // thinkingConfig / runtime profile 时必须带 reasoning_effort 兜底总闸，否则引擎
+  // supportsReasoningEffort 因 usesExplicitProxyLikeEndpoint 默认 false，thinking 档位
+  // 意图被静默丢弃，kimi 推理模型偶发把英文思维链写进 content（线上会话 2b613a48）。
+  test('writes reasoning_effort compat fallback for lobsterai kimi reasoning models', async () => {
+    mockRuntimeState.proxyPort = 56646;
+    mockRuntimeState.serverModels = [
+      { modelId: 'kimi-k2.6', supportsImage: false },
+      { modelId: 'kimi-k2.6-inhouse-ZhiYun', supportsImage: true },
+      { modelId: 'glm-5.3', supportsImage: false },
+    ];
+    mockRuntimeState.rawApiConfig = {
+      config: {
+        baseURL: 'https://lobsterai-server.youdao.com/api/proxy/v1',
+        apiKey: 'access-token',
+        model: 'kimi-k2.5',
+        apiType: 'openai',
+      },
+      providerMetadata: {
+        providerName: 'lobsterai-server',
+        codingPlanEnabled: false,
+        supportsImage: false,
+        modelName: 'Kimi K2.5',
+      },
+    };
+
+    const sync = await createSync();
+
+    const result = sync.sync('kimi-reasoning-effort-compat');
+    expect(result.ok).toBe(true);
+
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    const models = config.models.providers['lobsterai-server'].models as Array<{
+      id: string;
+      compat?: Record<string, unknown>;
+    }>;
+    // 实测值域（newapi 直连 1106：kimi-k2.5/k2.6/k3 × 四档全部 200 且分离正确）。
+    expect(models.find((model) => model.id === 'kimi-k2.5')?.compat).toEqual({
+      supportsReasoningEffort: true,
+      supportedReasoningEfforts: ['minimal', 'low', 'medium', 'high'],
+    });
+    // 同族 kimi-k2.6 同样兜底；未实测的 inhouse 变体与 kimi-k3（走 runtime profile）
+    // 不扩面。
+    expect(models.find((model) => model.id === 'kimi-k2.6')?.compat).toEqual({
+      supportsReasoningEffort: true,
+      supportedReasoningEfforts: ['minimal', 'low', 'medium', 'high'],
+    });
+    expect(models.find((model) => model.id === 'kimi-k2.6-inhouse-ZhiYun')?.compat).toBeUndefined();
+    // 非 kimi 模型不扩面（effort 值域未知）。
+    expect(models.find((model) => model.id === 'glm-5.3')?.compat).toBeUndefined();
+  });
+
   test('writes Claude OpenAI-compatible explicit cache params when server metadata is not loaded', async () => {
     mockRuntimeState.proxyPort = 56646;
     mockRuntimeState.serverModels = [];

@@ -1587,6 +1587,32 @@ const resolveDeepSeekDsmlThinkingFormat = (
     : undefined;
 };
 
+/**
+ * Kimi 系（kimi-k2.5 / kimi-k2.6）无服务端 thinkingConfig / runtime profile 时的
+ * reasoning_effort 兜底。与 0918 deepseek 兜底是**同一根因**：LobsterAI baseUrl 被
+ * 改写为本地 token proxy 端点后，引擎 openai-completions-compat 的
+ * supportsReasoningEffort 因 usesExplicitProxyLikeEndpoint（endpointClass=local）默认
+ * false，thinking 档位意图被静默丢弃，请求体不带任何 thinking 参数。
+ * 后果（2026-11-06 线上反馈，会话 2b613a48 / kimi-k2.5）比 deepseek 那次更隐蔽：
+ * kimi 推理模型在无显式参数时不做推理分离，复杂多轮场景下偶发把英文思维链直接
+ * 写进 content —— 正文以 "The user is clarifying..." 开头（1209 字符泄漏文本）
+ * 撑过零工具承诺句重驱的 1000 字符门槛（openclawRuntimeAdapter），尾部「我来
+ * 结构化输出」命中 DEFERRED_PROMISE_MARKERS，误判 stall 同模型重驱，又生成一条
+ * —— 用户同时看到「思维链泄露 + 重复回复」两个症状。
+ *
+ * 网关真机实测（newapi reasoning_effort 直连，2026-11-06）：kimi-k2.5 / kimi-k2.6 /
+ * kimi-k3 × minimal/low/medium/high 全部 200，且推理正确分离进 reasoning_content
+ * （minimal 档不推理属正常语义）。kimi-k3 本身走 runtime profile（thinkingLevelMap
+ * 在场）不受此影响；moonshot 官方 provider 有自家扩展包装器，因此这里**限定
+ * lobsterai-server**（本地 proxy 改写专属路径），不扩面。
+ */
+const KIMI_REASONING_MODEL_PATTERN = /^kimi-k2\.[56]$/;
+const isLobsteraiKimiReasoningModel = (providerName: string, modelId: string): boolean => {
+  if (providerName !== ProviderName.LobsteraiServer) return false;
+  const normalized = modelId.trim().toLowerCase();
+  return KIMI_REASONING_MODEL_PATTERN.test(normalized);
+};
+
 const isPositiveModelLimit = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value > 0;
 
@@ -1998,6 +2024,20 @@ export const buildProviderSelection = (options: {
         ...OPENCLAW_DEEPSEEK_FALLBACK_REASONING_EFFORTS,
       ];
     }
+  }
+  // Kimi 系兜底（1106，同一根因的 kimi 扩面，现场与值域实测见
+  // isLobsteraiKimiReasoningModel 注释）：kimi 无 DSML 文本过滤需求（网关原生
+  // reasoning_content 分离），只补 effort 总闸；服务端 thinkingConfig / runtime
+  // profile 在场时不动（它们自带 compat，优先级更高）。
+  if (
+    isLobsteraiKimiReasoningModel(providerName, sessionModelId)
+    && !thinkingRuntimeConfig
+    && !runtimeProfileDefinition
+  ) {
+    modelCompatFields.supportsReasoningEffort = true;
+    modelCompatFields.supportedReasoningEfforts = [
+      ...OPENCLAW_DEEPSEEK_FALLBACK_REASONING_EFFORTS,
+    ];
   }
   const hasModelCompat = Object.keys(modelCompatFields).length > 0;
   // 模型窗口的声明值（服务端清单 / registry / runtime profile）。
