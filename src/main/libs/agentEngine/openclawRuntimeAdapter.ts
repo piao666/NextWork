@@ -69,6 +69,7 @@ import {
 } from '../../../shared/cowork/imageAttachments';
 import {
   buildOpenClawCronCacheKey,
+  OpenClawCronRunMetadataKey,
   parseOpenClawCronSessionKey,
   resolveOpenClawCronRunHistoryKey,
 } from '../../../shared/cowork/openclawCronSessionKey';
@@ -262,6 +263,7 @@ import {
   findTailAlignment,
   getLocalMediaAttachmentsKey,
   isCronPromptCoveredBy,
+  isPendingScheduledTaskRunEntry,
   isSameReconciledEntryWithCronWrapper,
   mergePendingScheduledTaskRunEntries,
   PENDING_SCHEDULED_TASK_RUN_FLAG,
@@ -4501,6 +4503,32 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    * after the agent-timeout grace window.
    */
   private readonly cronRunsInFlight = new Map<string, number>();
+  /**
+   * Cron runs in flight, by run 级 key（`cron:<jobId>:run:<runId>`，与
+   * resolveOpenClawCronRunHistoryKey 同一形态）。与 cronRunsInFlight 是两套
+   * 语义：那个按本地会话 id 驱动侧栏「执行中」；这个按 run 本身驱动
+   * pendingScheduledTaskRun 条的生死 —— reconcile 的 missing 插回分支只认
+   * 这里登记着的 run（见 mergePendingScheduledTaskRunEntries 的 options）。
+   *
+   * 为什么必须按 runKey 而不是按会话：IM 投递 job 的「[定时] 会话」就是
+   * IM 会话本身（resolveOrCreateCronSession 的归属），同一个会话 id 上
+   * 平时还在跑用户聊天轮，按会话判「有没有 run 在飞」会把普通轮也卷进来。
+   *
+   * 2026-11-06 定案（诊断包 969d0d7b，钉钉 PC 端整日抖动）：pending 条没有
+   * 生命周期 —— surfaceCronRunTaskMessage 写入后 flag 永不摘除，run 早已
+   * finished 的 pending 每轮 poll 被 mergePending 无条件插回，本地恒比权威
+   * 多 N 条、对齐点恒 -1，每 10 秒一次 full replace + renderer reloadActive。
+   * 追踪 run 生死 + finished 收口摘除，风暴从两端一起治。
+   *
+   * started 登记于 markCronSessionRunning，finished 收口于 markCronSessionFinished。
+   * finished 事件丢失（重启、断连）时靠 ACTIVE_CRON_RUN_STALE_MS 兜底摘除。
+   */
+  private readonly activeCronRunsByRunKey = new Map<string, number>();
+  /**
+   * 活跃 run 的最长寿命：超过即视为 finished 事件已丢、按收口处理。
+   * 上限取 cron 轮墙钟超时（引擎默认 600s）+ 排队重试的宽裕，30 分钟。
+   */
+  private static readonly ACTIVE_CRON_RUN_STALE_MS = 30 * 60_000;
   /**
    * 用户手动发起的一轮「已起跑、但 activeTurns 还没登记」的窗口，key = 本地
    * 会话 id，value = turn started 的时刻（见 syncChannelSessionRunStatus 的
@@ -12636,6 +12664,55 @@ this.logAssistantModelLabel(
     return Boolean(cronKey && this.systemOwnedCronJobIds.has(cronKey.scheduledTaskId));
   }
 
+  /**
+   * 登记一个刚起飞的 cron run（activeCronRunsByRunKey，见字段注释）。
+   * runKey 解析不出（事件没带 run 级标识）时不登记 —— 这种 run 的 pending
+   * 写入（surfaceCronRunTaskMessage）也拿不到 runKey，两边一致地走旧语义。
+   */
+  private rememberActiveCronRun(sessionKey: string, payload: unknown): void {
+    const runKey = resolveOpenClawCronRunHistoryKey(
+      sessionKey,
+      isRecord(payload) && typeof payload.runId === 'string' ? payload.runId : undefined,
+    );
+    if (!runKey) return;
+    this.activeCronRunsByRunKey.set(runKey, Date.now());
+  }
+
+  /**
+   * 收口一个已 finished 的 cron run。run 级 key 解析不出时按 jobId 前缀兜底
+   * 清（`cron:<jobId>:run:*`）—— finished 事件的 sessionKey 常是 legacy
+   * `cron:<jobId>` 写法，不带 runId；同一个 job 的 lane 是串行的，前缀清
+   * 不会误伤别的 run。两招都落空才靠 ACTIVE_CRON_RUN_STALE_MS 过期。
+   */
+  private forgetActiveCronRun(sessionKey: string, payload: unknown): void {
+    const explicitRunKey = resolveOpenClawCronRunHistoryKey(
+      sessionKey,
+      isRecord(payload) && typeof payload.runId === 'string' ? payload.runId : undefined,
+    );
+    if (explicitRunKey) {
+      this.activeCronRunsByRunKey.delete(explicitRunKey);
+      return;
+    }
+    const cronKey = parseOpenClawCronSessionKey(sessionKey);
+    if (!cronKey) return;
+    const prefix = `${cronKey.cacheKey}:run:`;
+    for (const key of this.activeCronRunsByRunKey.keys()) {
+      if (key.startsWith(prefix)) this.activeCronRunsByRunKey.delete(key);
+    }
+  }
+
+  /** mergePending 插回判据：这条 pending 的 run 还在飞吗（含 stale 兜底）。 */
+  private isCronRunActive(runKey: string | null): boolean {
+    if (!runKey) return false;
+    const startedAt = this.activeCronRunsByRunKey.get(runKey);
+    if (startedAt == null) return false;
+    if (Date.now() - startedAt > OpenClawRuntimeAdapter.ACTIVE_CRON_RUN_STALE_MS) {
+      this.activeCronRunsByRunKey.delete(runKey);
+      return false;
+    }
+    return true;
+  }
+
   private markCronSessionRunning(payload: unknown): void {
     if (!this.channelSessionSync) return;
 
@@ -12654,6 +12731,10 @@ this.logAssistantModelLabel(
 
     const sessionKey = extractCronRunSessionKey(payload);
     if (!sessionKey || !isCronSessionKey(sessionKey)) return;
+
+    // run 起飞：登记 pending 条的生死锚（见 activeCronRunsByRunKey 的注释）。
+    // 放在所有早退之后 —— 系统任务不 surface pending，不该占活跃位。
+    this.rememberActiveCronRun(sessionKey, payload);
 
     // A local session that already exists in the sidebar keeps reporting its run
     // status. Delivery routing no longer enters into it: every scheduled task
@@ -12678,7 +12759,10 @@ this.logAssistantModelLabel(
     this.dropPendingSelfHealingCronFailure(sessionId, sessionKey);
     this.cronRunsInFlight.set(sessionId, Date.now());
     // 让任务在界面上立刻可见：run 一开始就把任务提示词写进目标会话。
-    this.surfaceCronRunTaskMessage(sessionId, payload);
+    this.surfaceCronRunTaskMessage(sessionId, payload, resolveOpenClawCronRunHistoryKey(
+      sessionKey,
+      isRecord(payload) && typeof payload.runId === 'string' ? payload.runId : undefined,
+    ));
 
     const session = this.store.getSession(sessionId);
     if (!session || session.status === 'running') return;
@@ -12716,7 +12800,11 @@ this.logAssistantModelLabel(
    * so reconciliation would otherwise drop it on the first replace after the
    * run settles.
    */
-  private surfaceCronRunTaskMessage(sessionId: string, payload: unknown): void {
+  private surfaceCronRunTaskMessage(
+    sessionId: string,
+    payload: unknown,
+    runKey: string | null,
+  ): void {
     if (!isRecord(payload)) return;
     const job = isRecord(payload.job) ? payload.job : null;
     const jobPayload = job && isRecord(job.payload) ? job.payload : null;
@@ -12748,7 +12836,14 @@ this.logAssistantModelLabel(
     this.store.addMessage(sessionId, {
       type: 'user',
       content: message,
-      metadata: { [PENDING_SCHEDULED_TASK_RUN_FLAG]: true },
+      metadata: {
+        [PENDING_SCHEDULED_TASK_RUN_FLAG]: true,
+        // run 级 key 一起写进去：收口（finished）与 mergePending 的插回判据
+        // 都按它定位这条 pending。此前这里只写 flag，runKey 靠收尾的
+        // syncCronRunHistory match=local 补写 —— 事件链没走到那条时 pending
+        // 就成了无主条，收口删不掉、判活跃判不了（2026-11-06 僵尸风暴成因之一）。
+        ...(runKey ? { [OpenClawCronRunMetadataKey.SessionKey]: runKey } : {}),
+      },
     });
     console.log(
       '[CronRunStatus] surfaced cron task message up front.',
@@ -12792,6 +12887,12 @@ this.logAssistantModelLabel(
 
     const sessionKey = extractCronRunSessionKey(payload);
     if (!sessionKey || !isCronSessionKey(sessionKey)) return;
+
+    // run 收口：摘掉这个 run 的 pending 生死锚。放在所有早退之后不太行 ——
+    // IM 投递 job 有可能在 resolveOrCreateCronSession 上早退（缓存冷时建不出
+    // 会话），但 pending 早已 surface 进了 IM 会话，收口不能跟着丢。所以这里
+    // 只要求 sessionKey 是 cron key 就收口，与会话解析解耦。
+    this.forgetActiveCronRun(sessionKey, payload);
 
     // Resolve the same way the run's start did, so 执行中 settles on the very
     // session that raised it (the polling fallback deliberately stands down
@@ -19076,6 +19177,15 @@ this.logAssistantModelLabel(
             ...(matchingLocal.metadata ?? {}),
             ...(authoritative.metadata ?? {}),
           };
+          // pending 条被权威回灌条消费，flag 就地摘除：findCronRunHistoryLocalMatch
+          // 匹配上 pending 意味着这一轮 run 的转录已经拿到，正文保留裸提示词、
+          // runKey/entryIndex 从权威并进来 —— flag 再留着就是永生僵尸
+          // （2026-11-06 钉钉 PC 端整日抖动的根因，见 activeCronRunsByRunKey
+          // 的注释）。下次同步这条会走 match=indexed（runKey+entryIndex 已在），
+          // 不再依赖 pending 支路。
+          if (isPendingScheduledTaskRunEntry(matchingLocal)) {
+            delete nextMetadata[PENDING_SCHEDULED_TASK_RUN_FLAG];
+          }
           if (JSON.stringify(matchingLocal.metadata ?? {}) !== JSON.stringify(nextMetadata)) {
             this.logAssistantModelLabel(
               'cron-history-reconcile',
@@ -19349,7 +19459,15 @@ this.logAssistantModelLabel(
       // result), so tail alignment never matches it and both branches drop it.
       // Merge it back so the task message the user just watched appear does not
       // vanish the moment the run settles.
-      entriesToStore = mergePendingScheduledTaskRunEntries(entriesToStore, localEntries);
+      //
+      // isRunActive：只插回「run 还在飞」的 pending（见 activeCronRunsByRunKey
+      // 的注释）。2026-11-06 之前这里无条件插回，早已 finished 的僵尸 pending
+      // （本地恒比权威多 13 条）让对齐点恒 -1，每 10 秒一次 full replace +
+      // renderer reloadActive，钉钉 PC 端整日抖动 —— 手机端不走本地渲染链，
+      // 所以只有 PC 抖。
+      entriesToStore = mergePendingScheduledTaskRunEntries(entriesToStore, localEntries, {
+        isRunActive: (runKey) => this.isCronRunActive(runKey),
+      });
 
       this.store.replaceConversationMessages(sessionId, applyLocalTimestampsToEntries(entriesToStore, localEntries));
       this.channelSyncCursor.set(sessionId, authoritativeEntries.length);

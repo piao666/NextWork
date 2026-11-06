@@ -1,5 +1,7 @@
 import * as path from 'path';
 
+import { OpenClawCronRunMetadataKey } from '../../../shared/cowork/openclawCronSessionKey';
+
 export type ReconciledConversationEntry = {
   role: 'user' | 'assistant';
   text: string;
@@ -111,6 +113,26 @@ export const isPendingScheduledTaskRunEntry = (
 ): boolean => {
   return entry.role === 'user'
     && Boolean(entry.metadata && entry.metadata[PENDING_SCHEDULED_TASK_RUN_FLAG]);
+};
+
+/**
+ * 读 pending/合并条 metadata 里的 run 级 key（`openclawCronRunSessionKey`，
+ * 形态 `cron:<jobId>:run:<runId>`，与 resolveOpenClawCronRunHistoryKey 同源）。
+ * pending 的生命周期判定全靠它 —— run 还在飞、还是早已收口。
+ */
+const readCronRunMetadataKey = (metadata: Record<string, unknown> | undefined): string | null => {
+  const value = metadata?.[OpenClawCronRunMetadataKey.SessionKey];
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+};
+
+export type MergePendingScheduledTaskRunOptions = {
+  /**
+   * 判一条 pending 的 run 是否仍在飞行中（started 之后、finished 收口之前）。
+   * 回调收到 metadata 里的 run 级 key；runKey 为 null（无法判定归属 run）时
+   * 调用方应返回 false —— 判不出活跃就当不活跃，宁可少插一条也不养僵尸。
+   * 不传整个 options 时维持旧行为（全部插回），供历史调用方与回归测试使用。
+   */
+  isRunActive?: (runKey: string | null) => boolean;
 };
 
 /**
@@ -228,12 +250,14 @@ export const isSameReconciledEntryWithCronWrapper = (
 export const mergePendingScheduledTaskRunEntries = (
   authoritative: ReadonlyArray<ReconciledConversationEntry>,
   local: ReadonlyArray<ReconciledConversationEntry>,
+  options?: MergePendingScheduledTaskRunOptions,
 ): ReconciledConversationEntry[] => {
   const pending = local.filter(isPendingScheduledTaskRunEntry);
   if (pending.length === 0) return [...authoritative];
 
   const consumed = new Set<ReconciledConversationEntry>();
   const merged = authoritative.map((auth) => {
+    const authRunKey = readCronRunMetadataKey(auth.metadata);
     const cover = pending.find((entry) => !consumed.has(entry)
       && entry.role === auth.role
       && (
@@ -241,19 +265,45 @@ export const mergePendingScheduledTaskRunEntries = (
         // 权威里这条本身就是上一趟合并留下的 pending 条（标记还在、正文已是裸提示词）：
         // 认它，函数才幂等 —— 否则同一份输入再跑一次会把这条当成「缺的」再插一遍。
         || (isPendingScheduledTaskRunEntry(auth) && auth.text.trim() === entry.text.trim())
+        // 上一趟合并已消费（flag 已摘、runKey 已并进来）的条：按 runKey 认，
+        // 同一轮 run 的 key 全局唯一，不会再认到别的条上。
+        || (authRunKey != null && authRunKey === readCronRunMetadataKey(entry.metadata))
       ));
     if (!cover) return auth;
     consumed.add(cover);
     const timestamp = cover.timestamp ?? auth.timestamp;
+    // pending 被权威回灌条消费后，flag 必须摘掉 —— 这是 2026-11-06 定案的
+    // 「flag 永生」风暴根因之一：合并方向是 auth.metadata + cover.metadata，
+    // cover 的 pendingScheduledTaskRun 会传染给权威条；等这条滚出 gateway 窗口，
+    // 它就成了本地独有的「僵尸 pending」，missing 分支每轮 poll 都把它整条插回
+    // （诊断包 969d0d7b：local 50 = auth 37 + 13 条僵尸，alignIdx 恒 -1，
+    // 每秒一次 full replace → renderer reloadActive，即钉钉 PC 端界面频繁抖动）。
+    // 只有带 runKey 的 pending 才摘：无 runKey 的旧条摘了 flag 后失去幂等锚
+    //（runKey 认不出去），下一趟会被当成「缺的」再插一遍 —— 保留旧语义。
+    const coverRunKey = readCronRunMetadataKey(cover.metadata);
+    const mergedMetadata: Record<string, unknown> = { ...(auth.metadata ?? {}), ...(cover.metadata ?? {}) };
+    if (coverRunKey != null) delete mergedMetadata[PENDING_SCHEDULED_TASK_RUN_FLAG];
     return {
       ...auth,
       text: cover.text,
-      metadata: { ...(auth.metadata ?? {}), ...(cover.metadata ?? {}) },
+      metadata: mergedMetadata,
       ...(timestamp != null ? { timestamp } : {}),
     };
   });
 
-  const missing = pending.filter((entry) => !consumed.has(entry));
+  const missing = pending.filter((entry) => {
+    if (consumed.has(entry)) return false;
+    // 只插回「run 还在飞行中」的 pending：started 之后、finished 收口之前，
+    // 引擎的 delivery mirror 可能还没 flush 进权威转录，本地这条是用户此刻
+    // 唯一能看到任务已发起的凭证。run 已收口的（含历史遗留的僵尸条）不再
+    // 插回 —— 下一次 full replace 自然把它收敛掉，对齐点从 -1 回到真实值。
+    // 2026-11-06 实机（诊断包 969d0d7b）：13 条早已 finished 的僵尸 pending
+    // 每轮无条件插回，钉钉 PC 端抖了一整天。
+    if (options?.isRunActive && !options.isRunActive(readCronRunMetadataKey(entry.metadata))) {
+      return false;
+    }
+    return true;
+  });
   if (missing.length === 0) return merged;
 
   const lastAssistantIdx = merged.findLastIndex((entry) => entry.role === 'assistant');

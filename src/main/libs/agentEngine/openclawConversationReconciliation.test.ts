@@ -138,6 +138,93 @@ describe('mergePendingScheduledTaskRunEntries', () => {
     expect(merged.filter((entry) => entry.metadata?.[PENDING_SCHEDULED_TASK_RUN_FLAG])).toHaveLength(1);
     expect(merged.filter((entry) => entry.role === 'user' && !entry.metadata?.[PENDING_SCHEDULED_TASK_RUN_FLAG])).toHaveLength(1);
   });
+
+  /**
+   * 2026-11-06 定案（诊断包 969d0d7b，钉钉 PC 端整日抖动）：pending 条没有
+   * 生命周期，flag 永不摘除；早已 finished 的 pending 每轮 poll 被 missing
+   * 分支无条件插回，本地恒比权威多 N 条、对齐点恒 -1。三道新防线：
+   *   1. 带 runKey 的 pending 被权威回灌条消费后 flag 摘除（不再传染）；
+   *   2. runKey 幂等锚 —— 消费过的条不再被当成「缺的」插回；
+   *   3. isRunActive 只放行还在飞的 run，僵尸（含 runKey 对不上已收口 run 的）
+   *      一律不插回，下一次 full replace 自然收敛。
+   */
+  describe('run 生命周期（2026-11-06 钉钉 PC 端抖动定案）', () => {
+    const pendingWithRunKey = (text: string, runKey: string): ReconciledConversationEntry => ({
+      role: 'user',
+      text,
+      metadata: { [PENDING_SCHEDULED_TASK_RUN_FLAG]: true, openclawCronRunSessionKey: runKey },
+    });
+
+    test('带 runKey 的 pending 被回灌条消费后 flag 摘除（不传染给权威条）', () => {
+      const authoritative = [
+        {
+          role: 'user' as const,
+          text: cronWrapped('你好'),
+        },
+        assistantEntry('回复'),
+      ];
+      const local = [pendingWithRunKey('你好', 'cron:180f5cd6:run:r1'), assistantEntry('回复')];
+
+      const merged = mergePendingScheduledTaskRunEntries(authoritative, local);
+
+      expect(merged).toHaveLength(2);
+      expect(merged[0].text).toBe('你好');
+      expect(merged[0].metadata?.[PENDING_SCHEDULED_TASK_RUN_FLAG]).toBeUndefined();
+      expect(merged[0].metadata?.openclawCronRunSessionKey).toBe('cron:180f5cd6:run:r1');
+    });
+
+    test('消费后的条按 runKey 幂等：再跑一遍不会插出重复条', () => {
+      const local = [pendingWithRunKey('你好', 'cron:180f5cd6:run:r1'), assistantEntry('回复')];
+      const first = mergePendingScheduledTaskRunEntries(
+        [userEntry(cronWrapped('你好')), assistantEntry('回复')],
+        local,
+      );
+      const second = mergePendingScheduledTaskRunEntries(first, local);
+      expect(second).toEqual(first);
+    });
+
+    test('isRunActive=false 时 missing 分支不插回（僵尸 pending 收敛）', () => {
+      const authoritative = [userEntry('历史'), assistantEntry('回复')];
+      const local = [
+        userEntry('历史'),
+        assistantEntry('回复'),
+        pendingWithRunKey('早已结束的任务', 'cron:fa5805df:run:old'),
+      ];
+
+      const merged = mergePendingScheduledTaskRunEntries(authoritative, local, {
+        isRunActive: () => false,
+      });
+
+      expect(merged).toHaveLength(2);
+      expect(merged.some((entry) => entry.metadata?.[PENDING_SCHEDULED_TASK_RUN_FLAG])).toBe(false);
+    });
+
+    test('isRunActive 只放行还在飞的 run', () => {
+      const authoritative = [userEntry('历史'), assistantEntry('回复')];
+      const local = [
+        userEntry('历史'),
+        assistantEntry('回复'),
+        pendingWithRunKey('在飞的', 'cron:a:run:live'),
+        pendingWithRunKey('已收口的', 'cron:b:run:dead'),
+      ];
+
+      const merged = mergePendingScheduledTaskRunEntries(authoritative, local, {
+        isRunActive: (runKey) => runKey === 'cron:a:run:live',
+      });
+
+      expect(merged.map((entry) => entry.text)).toEqual(['历史', '在飞的', '回复']);
+    });
+
+    test('isRunActive 对无 runKey 的 pending（判不出归属）不放行', () => {
+      const merged = mergePendingScheduledTaskRunEntries(
+        [userEntry('历史'), assistantEntry('回复')],
+        [userEntry('历史'), assistantEntry('回复'), pendingEntry('无主条')],
+        { isRunActive: (runKey) => runKey != null },
+      );
+
+      expect(merged).toHaveLength(2);
+    });
+  });
 });
 
 describe('tail collection', () => {
