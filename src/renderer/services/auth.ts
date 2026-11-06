@@ -63,6 +63,8 @@ import { getAuthResponseFailure, requestOwnPasswordUpdate, requestPasswordLogin 
 import { localStore } from './store';
 import { websocketService } from './websocket';
 
+export const AUTH_USER_STORE_KEY = 'auth_user';
+
 const USER_CONFIG_KEY = EnterpriseAuthStorageKey.UserConfig;
 const NEWAPI_CONFIG_KEY = EnterpriseAuthStorageKey.NewapiConfig;
 
@@ -953,10 +955,8 @@ class AuthService {
         isLoggedIn: true,
         userInfo: user,
       });
-      // Keep the main-process account identity aligned with legacy SMS login
-      // flows so account-scoped integrations (including Tianwen) cannot reuse
-      // credentials from a previous portal-authenticated user.
-      await window.electron.store.set('auth_user', user);
+      // Routine profile/balance updates must preserve the authoritative auth_user
+      // profile (including yid/userId). Only login transitions replace that identity.
     } catch (error) {
       console.error('Failed to save user to config:', error);
     }
@@ -1274,6 +1274,7 @@ class AuthService {
   async completeAccountSwitch(user?: UserInfo | null): Promise<void> {
     if (user) {
       await this.saveUserToConfig(user);
+      await window.electron.store.set(AUTH_USER_STORE_KEY, user);
     }
     await this.resetCoworkViewForAccountChange();
   }
@@ -1478,9 +1479,15 @@ class AuthService {
       },
       getPaymentConfig: fetchEnterprisePaymentConfig,
       getTokens: () => window.electron.store.get(EnterpriseAuthStorageKey.Tokens),
-      set: (key, value) => {
+      set: async (key, value) => {
         if (stage === EnterpriseAuthStage.Balance) enterStage(EnterpriseAuthStage.Persistence);
-        return window.electron.store.set(key, value);
+        await window.electron.store.set(key, value);
+        if (key === EnterpriseAuthStorageKey.UserConfig) {
+          // This callback is login-only (including rollback), unlike saveUserToConfig.
+          // Replace rather than merge so the previous account's profile cannot survive.
+          const config = value as { isLoggedIn: boolean; userInfo: UserInfo | null };
+          await window.electron.store.set(AUTH_USER_STORE_KEY, config.isLoggedIn ? config.userInfo : null);
+        }
       },
       loadModels: () => {
         enterStage(EnterpriseAuthStage.Models);
@@ -1755,8 +1762,9 @@ class AuthService {
             // deptId 将从 getUserNewapiConfig 获取并设置
           };
           
-          // 保存用户信息到本地配置
-          this.saveUserToConfig(user);
+          // 保存用户信息到本地配置，并在真正登录时替换主进程账号身份。
+          await this.saveUserToConfig(user);
+          await window.electron.store.set(AUTH_USER_STORE_KEY, user);
           
           // 保存 token 到 sqliteStore，供主进程使用
           console.log('[AuthService] Saving auth tokens to sqliteStore...');
