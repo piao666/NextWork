@@ -47,6 +47,7 @@ import {
 } from '../../../../shared/tianwen/constants';
 import { i18nService } from '../../../services/i18n';
 import MarkdownContent from '../../MarkdownContent';
+import LibraryLocalKnowledgeView from '../localKnowledge/LibraryLocalKnowledgeView';
 import { KnowledgeAuditPanel } from './KnowledgeAuditPanel';
 
 // ---------------------------------------------------------------------------
@@ -233,6 +234,8 @@ const LibraryKnowledgeView: React.FC = () => {
   const [activeDoc, setActiveDoc] = useState<TianwenKbDocument | null>(null);
 
   const tw = window.electron?.tianwen;
+  // 本地知识库可用时，「文档」里本地文档和天问文档合成一份列表（LibraryLocalKnowledgeView 嵌入模式）
+  const localKbAvailable = !!window.electron?.docClassify;
 
   // 初始化：读绑定状态 + 配置 + KB 列表
   useEffect(() => {
@@ -368,7 +371,13 @@ const LibraryKnowledgeView: React.FC = () => {
       </div>
 
       <div className="min-h-0 flex-1">
-        {subTab === 'documents' && (
+        {subTab === 'documents' && localKbAvailable && (
+          <>
+            <LibraryLocalKnowledgeView knowledgeBaseId={kbId} onOpenCloudDoc={setActiveDoc} />
+            {activeDoc && <DocDetailDrawer doc={activeDoc} onClose={() => setActiveDoc(null)} />}
+          </>
+        )}
+        {subTab === 'documents' && !localKbAvailable && (
           <DocumentsPanel
             kbId={kbId}
             activeDoc={activeDoc}
