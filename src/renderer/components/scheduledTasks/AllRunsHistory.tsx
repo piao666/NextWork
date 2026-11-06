@@ -1,5 +1,5 @@
 import { ClockIcon, XMarkIcon } from '@heroicons/react/24/outline';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
 import { ScheduledTaskDataStatus, TaskStatus } from '../../../scheduledTask/constants';
@@ -90,9 +90,33 @@ const AllRunsHistory: React.FC = () => {
     handleFilterChange(nextFilter);
   };
 
-  const handleLoadMore = () => {
-    scheduledTaskService.loadAllRuns(RUN_PAGE_SIZE, allRuns.length, filter);
-  };
+  // 滚到底自动续页（与 TaskRunHistory 同一套）：连续滚动时 IntersectionObserver
+  // 会连着回调好几次，不拦就会同时发几个相同 offset 的请求。
+  const loadingMoreRef = useRef(false);
+  const handleLoadMoreGuarded = useCallback(async () => {
+    if (loadingMoreRef.current) return;
+    loadingMoreRef.current = true;
+    try {
+      await scheduledTaskService.loadAllRuns(RUN_PAGE_SIZE, allRuns.length, filter);
+    } finally {
+      loadingMoreRef.current = false;
+    }
+  }, [allRuns.length, filter]);
+
+  const loadMoreRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!allRunsHasMore) return;
+    const el = loadMoreRef.current;
+    if (!el) return;
+    const observer = new IntersectionObserver(
+      entries => {
+        if (entries.some(entry => entry.isIntersecting)) void handleLoadMoreGuarded();
+      },
+      { rootMargin: '160px' },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [allRunsHasMore, handleLoadMoreGuarded]);
 
   const handleViewSession = (run: ScheduledTaskRunWithName) => {
     if (run.sessionId || run.sessionKey || run.summary || run.error) {
@@ -272,15 +296,17 @@ const AllRunsHistory: React.FC = () => {
               })}
             </div>
 
-            {/* Load more */}
+            {/* Load more（滚到底自动触发，按钮保留为兜底） */}
             {allRunsHasMore && (
-              <button
-                type="button"
-                onClick={handleLoadMore}
-                className="w-full py-3 text-sm text-primary hover:text-primary-hover transition-colors"
-              >
-                {i18nService.t('scheduledTasksLoadMore')}
-              </button>
+              <div ref={loadMoreRef}>
+                <button
+                  type="button"
+                  onClick={handleLoadMoreGuarded}
+                  className="w-full py-3 text-sm text-primary hover:text-primary-hover transition-colors"
+                >
+                  {i18nService.t('scheduledTasksLoadMore')}
+                </button>
+              </div>
             )}
           </div>
         )}
