@@ -84,6 +84,18 @@ const LEGACY_WORKSPACE_STATE_RE = /Legacy workspace setup state requires migrati
 const CRON_JOB_DISABLED_BY_OPERATOR_RE = /cron job disabled by operator/i;
 const CRON_JOB_REMOVED_BY_OPERATOR_RE = /cron job removed by operator|Cancelled by operator/i;
 
+// 本机登录凭证缺失的判词（2026-11-06 现场，诊断包 定时 每日分享一首古诗 2e712cff）：
+// 测试者退出登录后定时任务照常触发，引擎向本机 token proxy 要凭证，proxy 守卫
+// （openclawTokenProxy.ts：tokenGetter 无 accessToken 时）直接回
+// 503 "No auth tokens available" —— 请求根本没出本机，与远端服务端无关。
+// 引擎把它包成 `HTTP 503: "No auth tokens available"` 落进 run.error，此前无专属
+// 判据，被通用表的 `\b50[023]\b` 规则说成「服务端出现错误，请稍后重试」——用户
+// （测试原话）要求别叫「服务报错」：事实是账号未登录，重新登录即可。判词锚定
+// proxy 的字面量（本机专属，上游服务不会回这句话），三种包裹形态（裸句 /
+// `503 "..."` / `HTTP 503: "..."`）一并覆盖。普通对话有登录闸门拦着，撞到这句
+// 的只有定时任务/后台任务，所以收在任务专属表。
+const AUTH_TOKENS_UNAVAILABLE_RE = /No auth tokens available/i;
+
 /**
  * 2026-11-04 起由 main 侧（surfaceCronRunFailureMessage）共用后新增的责任：
  * 那条链上调用方手里**没有** quota evidence（token proxy 的预扣费证据只有
@@ -113,6 +125,9 @@ export function resolveScheduledTaskOnlyErrorKey(raw: string): string | null {
   }
   if (LOCAL_PROVIDER_PRECHECK_SKIPPED_RE.test(raw)) {
     return 'scheduledTasksLocalProviderRetrying';
+  }
+  if (AUTH_TOKENS_UNAVAILABLE_RE.test(raw)) {
+    return 'scheduledTasksAuthTokensUnavailable';
   }
   // ⚠️ 「余额够别的、只是不够这一轮」（上游预扣费 403）**不走这条**：模型本身是好的，
   // 只是这一轮按它的单价预算出来的预扣额超过了余额。说成「当前任务模型已不可用，请重新

@@ -47,6 +47,23 @@ test('本地 provider 预检失败（现役判词）归类到「本地服务暂�
   expect(isLocalProviderSkippedError('')).toBe(false);
 });
 
+// 2026-11-06 现场（诊断包 定时 每日分享一首古诗 2e712cff）：退出登录窗口里
+// 定时任务三次触发，本机 token proxy 守卫回 503 "No auth tokens available"，
+// 引擎包成 `HTTP 503: "No auth tokens available"`，此前被通用 `\b50[023]\b`
+// 规则说成「服务端出现错误，请稍后重试」—— 不是服务端故障，是账号未登录。
+test('signed-out token guard 503 归类到「账号未登录」文案', () => {
+  for (const raw of [
+    'No auth tokens available',
+    '503 "No auth tokens available"',
+    'HTTP 503: "No auth tokens available"',
+  ]) {
+    expect(resolveScheduledTaskOnlyErrorKey(raw)).toBe('scheduledTasksAuthTokensUnavailable');
+  }
+  // 不误收：真正的服务端 502/503（有上游原文）仍走通用链。
+  expect(resolveScheduledTaskOnlyErrorKey('FailoverError: HTTP 502: "Token proxy upstream error"')).toBeNull();
+  expect(resolveScheduledTaskOnlyErrorKey('HTTP 503: Service Unavailable')).toBeNull();
+});
+
 // 2026-11-05 现场：用户在「Cron 时区」填 `bejing`，表单原样透传给引擎，
 // cron.add 在第三方 cron 库（croner 的 CronDate/toTZ）里炸掉，整段英文原文
 // 糊在「保存失败：」后面。原文最外层被网关包成 `invalid cron.add params: ...`，
@@ -73,6 +90,7 @@ test('非法 Cron 时区的引擎原文归类到一句中文', () => {
 // 漂移一个字，错误条就静默失弹。这条用例把两侧锁死。
 const OWN_KEYS = [
   'scheduledTasksLocalProviderRetrying',
+  'scheduledTasksAuthTokensUnavailable',
   'scheduledTasksDeliveryChannelRequired',
   'scheduledTasksDeliveryChannelUnavailable',
   'scheduledTasksLegacyWorkspaceData',

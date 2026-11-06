@@ -4010,6 +4010,11 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     scheduledTasksEmptyHint: '创建定时任务，让 AI 按计划自动执行',
     scheduledTasksServiceStarting: '定时任务服务正在启动...',
     scheduledTasksLocalProviderRetrying: '本地服务暂未就绪，本次任务已跳过，将在下次计划时间自动重试。',
+    // 2026-11-06：退出登录后定时任务照常触发，引擎拿不到本机登录凭证
+    //（503 "No auth tokens available"，判据见 scheduledTaskOnlyErrorKeys.ts）。
+    // 此前被通用 503 规则说成「服务端出现错误」——用户要求别叫「服务报错」。
+    // ⚠️ 与 main/i18n 一字不差（isNamedCauseCopy 整句比对），不带插值。
+    scheduledTasksAuthTokensUnavailable: '定时任务触发时账号未登录，本轮未能执行。重新登录后点「重试」即可；若已登录，下个计划时间会自动再跑。',
     scheduledTasksDeliveryChannelRequired: '任务结果无法投递：未检测到可用的消息渠道，任务的投递平台（如钉钉、企业微信）可能已断开连接，请重新连接后再试。',
     scheduledTasksDeliveryChannelUnavailable: '任务结果无法投递：任务指定的投递平台当前不可用，请到 IM 设置里确认该平台已打开并完成连接，或修改任务的投递设置后重试。',
     scheduledTasksLegacyWorkspaceData: '任务未执行：检测到旧版本遗留的工作区数据，请重启应用完成更新后重试。',
@@ -8579,6 +8584,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     scheduledTasksServiceStarting: 'Starting scheduled task service...',
     scheduledTasksLocalProviderRetrying:
       'Local service is not ready. This task was skipped and will retry automatically at the next scheduled time.',
+    scheduledTasksAuthTokensUnavailable:
+      'The account was signed out when this scheduled task fired, so this run could not execute. Sign in and click "Retry"; if you are already signed in, the task will run again at the next scheduled time.',
     scheduledTasksDeliveryChannelRequired:
       'The task result could not be delivered: no message channels are configured. The delivery platform (e.g. DingTalk, WeCom) may be disconnected. Reconnect it and retry.',
     scheduledTasksDeliveryChannelUnavailable:

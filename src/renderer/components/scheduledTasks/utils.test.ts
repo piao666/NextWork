@@ -295,6 +295,27 @@ describe('formatScheduledTaskLastError', () => {
     expect(isLocalProviderSkippedError(rawError)).toBe(true);
   });
 
+  test('replaces the signed-out 503 guard error with the signed-out copy', () => {
+    // 2026-11-06 现场（诊断包 定时 每日分享一首古诗 2e712cff）：测试者退出登录
+    // 后定时任务照常触发，本机 token proxy 守卫回 503 "No auth tokens available"
+    // （请求没出本机），引擎包成 `HTTP 503: "No auth tokens available"`。
+    // 用户要求不要说成「服务端出现错误」。
+    const raws = [
+      'No auth tokens available',
+      '503 "No auth tokens available"',
+      'HTTP 503: "No auth tokens available"',
+    ];
+    for (const rawError of raws) {
+      expect(formatScheduledTaskLastError(rawError)).toBe(
+        i18nService.t('scheduledTasksAuthTokensUnavailable'),
+      );
+      expect(formatScheduledTaskRunError(rawError)).toBe(
+        i18nService.t('scheduledTasksAuthTokensUnavailable'),
+      );
+      expect(resolveScheduledTaskErrorDetail(rawError)).toBe(rawError);
+    }
+  });
+
   test('uses neutral task-model copy for an ambiguous rate-limit error', () => {
     expect(formatScheduledTaskLastError(
       'FailoverError: API rate limit reached. Please try again later.',
