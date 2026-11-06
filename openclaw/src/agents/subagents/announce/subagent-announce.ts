@@ -12,7 +12,7 @@ import {
   stripLeadingSilentToken,
   stripSilentToken,
 } from "../../../auto-reply/tokens.js";
-import { logInfo, logWarn } from "../../../logger.js";
+import { logWarn } from "../../../logger.js";
 import { defaultRuntime } from "../../../runtime.js";
 import { isCronSessionKey } from "../../../sessions/session-key-utils.js";
 import { createLazyImportLoader } from "../../../shared/lazy-promise.js";
@@ -195,7 +195,6 @@ export async function runSubagentAnnounceFlow(params: {
   onBeforeDeleteChildSession?: () => boolean;
   resolveGatewayContext?: import("../../../gateway/server-methods/types.js").GatewayContextResolver;
 }): Promise<SubagentAnnounceFlowOutcome> {
-  logInfo(`[ANNOUNCE] Start | childSessionKey=${params.childSessionKey} | childRunId=${params.childRunId} | requester=${params.requesterSessionKey} | label="${params.label ?? ""}" | cleanup=${params.cleanup} | waitForCompletion=${params.waitForCompletion !== false} | spawnMode=${params.spawnMode ?? "run"}`);
   let announceOutcome: SubagentAnnounceFlowOutcome = "retryable";
   const expectsCompletionMessage = params.expectsCompletionMessage === true;
   const announceType = params.announceType ?? "subagent task";
@@ -624,7 +623,6 @@ export async function runSubagentAnnounceFlow(params: {
       });
     }
   }
-  logInfo(`[ANNOUNCE] Done | childSessionKey=${params.childSessionKey} | outcome="${announceOutcome}" | cleanup=${shouldDeleteChildSession ? "delete" : "keep"} | label="${params.label ?? ""}"`);
   return announceOutcome;
 }
 

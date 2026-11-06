@@ -1,5 +1,4 @@
 import { resolveGlobalMap } from "../shared/global-singleton.js";
-import { logInfo, logWarn } from "../logger.js";
 
 export type ChildAdmissionCap =
   | "subagents.maxSpawnDepth"
@@ -77,24 +76,20 @@ const rejectChildAdmission = (
 
 export function resolveChildAdmission(params: ChildAdmissionParams): ChildAdmissionResult {
   if (params.callerDepth >= params.maxSpawnDepth) {
-    logWarn(`[CHILD-ADMISSION] REJECTED (depth) | callerDepth=${params.callerDepth} | maxSpawnDepth=${params.maxSpawnDepth}`);
     return rejectChildAdmission(
       "subagents.maxSpawnDepth",
       `sessions_spawn is not allowed at this depth (current depth: ${params.callerDepth}, max: ${params.maxSpawnDepth}; agents.defaults.subagents.maxSpawnDepth).`,
     );
   }
   if (params.collect && params.totalChildren >= params.maxTotalChildren) {
-    logWarn(`[CHILD-ADMISSION] REJECTED (totalChildren) | total=${params.totalChildren} | max=${params.maxTotalChildren}`);
     return rejectChildAdmission(
       "tools.swarm.maxTotalPerGroup",
       `sessions_spawn reached tools.swarm.maxTotalPerGroup (${params.totalChildren}/${params.maxTotalChildren}).`,
     );
   }
   if (params.activeChildren < params.maxActiveChildren) {
-    logInfo(`[CHILD-ADMISSION] PASSED | active=${params.activeChildren} | max=${params.maxActiveChildren} | callerDepth=${params.callerDepth} | collect=${"collect" in params ? params.collect : false}`);
     return { ok: true };
   }
-  logWarn(`[CHILD-ADMISSION] REJECTED (activeChildren) | active=${params.activeChildren} | max=${params.maxActiveChildren} | collect=${params.collect}`);
   return params.collect
     ? rejectChildAdmission(
         "tools.swarm.maxChildrenPerGroup",
