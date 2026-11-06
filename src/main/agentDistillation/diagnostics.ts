@@ -53,6 +53,7 @@ export function logDistillationResult(stored: StoredJob, runId: string, startedA
     cumulativeModelCalls: job.modelCalls ?? 0, cumulativeModelDurationMs: job.modelDurationMs ?? 0,
     failedRequest: job.failedModelRequest, warnings: job.warnings, pendingCapabilityCount: job.pendingCapabilities?.length ?? 0,
     fileCount: job.files.length, skippedFileCount: job.files.filter(file => file.errorCode).length,
+    longMaterial: job.longMaterial,
     detailChunks: detailChunks(job.diagnostic),
   });
   for (const file of job.files) {

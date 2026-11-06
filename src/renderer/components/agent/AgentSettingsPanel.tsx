@@ -11,6 +11,7 @@ import { ProfileFile } from '../../../shared/agentDistillation/contracts';
 import { agentService } from '../../services/agent';
 import { waitForAgentCollaborationSave } from '../../services/agentCollaboration';
 import { unwrapDistillation } from '../../services/agentDistillation';
+import { getProfileValidationError } from '../../services/agentProfileValidation';
 import { i18nService } from '../../services/i18n';
 import { imService } from '../../services/im';
 import { RootState } from '../../store';
@@ -264,12 +265,20 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
     if (saving || !profileRevision) return;
     // 与「我的员工」编辑页 / 新建数字员工弹窗同一套规则：名称、描述均为必填
     if (!name.trim() || !description.trim()) return;
+    const files = { [ProfileFile.Agents]: role, [ProfileFile.Identity]: identity, [ProfileFile.Soul]: systemPrompt, [ProfileFile.User]: userInfo };
+    const validationError = getProfileValidationError(files);
+    if (validationError) {
+      setActiveTab(AgentDetailTab.Settings);
+      setSettingsSubTab(validationError.section);
+      window.dispatchEvent(new CustomEvent('app:showToast', { detail: validationError.message }));
+      return;
+    }
     const changedFields = getChangedFields();
     setSaving(true);
     try {
       const saved = await unwrapDistillation(window.electron.agents.distillation.saveProfile({
         agentId, revision: profileRevision,
-        files: { [ProfileFile.Agents]: role, [ProfileFile.Identity]: identity, [ProfileFile.Soul]: systemPrompt, [ProfileFile.User]: userInfo },
+        files,
         updates: {
           name: name.trim(), description: description.trim(), model: model ? toOpenClawModelRef(model) : '',
           workingDirectory: workingDirectory.trim(), icon: icon.trim(), skillIds, subagentAllowAgentIds,

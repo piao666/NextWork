@@ -8,6 +8,7 @@ import {
   AGENTS_MANAGED_MARKER, DistillationErrorCode, DISTILLED_SKILL_PREFIX, PROFILE_FILES, ProfileFile,
   type ProfileSaveInput, profileSaveRequestSchema, profileSaveSchema, type ProfileSnapshot,
 } from '../../shared/agentDistillation/contracts';
+import { getEmptyProfileFile } from '../../shared/agentDistillation/profileValidation';
 import { readableDistilledSkillReferences } from '../../shared/skills/distilledNames';
 import type { AgentManager } from '../agentManager';
 import type { Agent, UpdateAgentRequest } from '../coworkStore';
@@ -76,6 +77,9 @@ export class AgentProfileService {
     if (!parsed.success) throw new DistillationError(DistillationErrorCode.InvalidInput);
     const input = parsed.data;
     this.deps.assertOwner(input.agentId);
+    if (!('marketEmployeeId' in input) && getEmptyProfileFile(input.files)) {
+      throw new DistillationError(DistillationErrorCode.ProfileEmpty);
+    }
     if (this.locks.has(input.agentId)) throw new DistillationError(DistillationErrorCode.Conflict);
     if (this.read(input.agentId).revision !== input.revision) throw new DistillationError(DistillationErrorCode.Conflict);
     if (input.files[ProfileFile.Agents].includes(AGENTS_MANAGED_MARKER)) throw new DistillationError(DistillationErrorCode.Security);

@@ -9,7 +9,7 @@ import { RenderingContract } from '../../../shared/agentDistillation/v132';
 import { ExtractionContract } from '../../../shared/agentDistillation/v133';
 import { type GeneratedSkill, validateArtifacts } from '../artifacts';
 import { logDistillationValidation } from '../diagnostics';
-import { DistillationError } from '../errors';
+import { DistillationError, TruncatedModelOutputError } from '../errors';
 import type { GenerateText } from '../generation';
 import { nonEmptyDocument, readUpload } from '../readUpload';
 import type { DistillationDependencies } from '../service';
@@ -30,18 +30,30 @@ import { locatePath, reviewRevision } from './decisions';
 import { type EvidenceInput, evidenceSources, normalizeExtractionEvidence, validateExtractionEvidence, validateExtractionReferences } from './evidence';
 import { type ExperienceCheckpoint, supplementExperience, validateSupplementIdentity } from './experienceSupplement';
 import { compactEvidenceCatalog, extractionEvidenceInstructions, extractionRequestPolicy, extractionSchemaForRequest, reconciliationRequestPolicy, reconciliationSchemaForRequest } from './extractionRequest';
+import { assertFactArtifacts, preserveFactArtifacts } from './factArtifacts';
+import { type IncrementalExperienceCheckpoint, incrementLongExperience } from './incrementalExperience';
+import { type LongExperienceCheckpoint, planLongExperience, sourceCharacters } from './longExperience';
+import { type LongCoverageCheckpoint } from './longExperienceReview';
 import { runInPairs, runPrompt, type ValidationFeedback } from './model';
+import { skillCapacity } from './noteOrganization';
 import { assertRenderable, renderSkillResult, validateProfile, validDate } from './rendering';
 import { fixedRenderingPolicy, renderFixedProfile } from './renderingFastPath';
 import { initialProfileSources } from './settingsPriority';
+import { completeSkillRouting } from './skillRouting';
 import { prepareReferenceFields, sourceCatalog, sourceReferenceInstructions, sourceReferencePolicy } from './sourceReferences';
 import { parseModelJson } from './structuredRepair';
 
 export interface V13Checkpoint {
+  incrementalExperience?: IncrementalExperienceCheckpoint;
+  incrementalRequired?: boolean;
+  longExperience?: LongExperienceCheckpoint;
+  longCoverage?: LongCoverageCheckpoint;
+  longCoverageFeedback?: string;
   experience?: ExperienceCheckpoint;
   businessDecision?: BusinessDecisionCheckpoint;
   renderingRequestPolicy?: string;
   renderFallbacks?: string[];
+  profileFactRepairs?: string[];
   resolutionV131?: ResolutionCheckpoint;
   reconciliationRequestPolicy?: string;
   fixedRenderingPolicy?: string;
@@ -100,8 +112,10 @@ export async function runV13Pipeline(options: {
   stage: (stage: DistillationStage, completed?: number, total?: number) => void;
   experienceBase?: ExtractionV13;
   deferModelRendering?: boolean;
+  preflightOnly?: boolean;
 }): Promise<boolean> {
-  const { stored, deps, directory, generate, signal, save, assertActive, stage, experienceBase } = options;
+  const { stored, deps, directory, generate: modelGenerate, signal, save, assertActive, stage, experienceBase } = options;
+  const generate = modelGenerate;
   const prompts = stored.prompts.v13!;
   const usesV131 = prompts.resolutionContract === ResolutionContract.V131;
   const allowDerivations = Boolean(prompts.extractionContract);
@@ -184,11 +198,65 @@ export async function runV13Pipeline(options: {
       }
     }
     stage(DistillationStage.Parse, stored.job.files.length, stored.job.files.length);
-    if (sources.reduce((size, source) => size + source.text.length + source.label.length, 0) > V13Limits.SourceCharacters) throw new DistillationError(DistillationErrorCode.TooLarge, `v1.3 source limit: ${V13Limits.SourceCharacters} characters; split or shorten the supplied documents`);
+    if (sourceCharacters(sources) > V13Limits.SourceCharacters) {
+      if (!experienceBase && !options.preflightOnly) throw new DistillationError(DistillationErrorCode.TooLarge, `v1.3 source limit: ${V13Limits.SourceCharacters} characters; split or shorten the supplied documents`);
+      planLongExperience(sources);
+    }
     state.sources = sources;
     save();
   }
-  const sources = state.sources;
+  if (options.preflightOnly) {
+    if (sourceCharacters(state.sources) > V13Limits.SourceCharacters) planLongExperience(state.sources);
+    return true;
+  }
+  let sources = state.sources;
+  const runIncremental = async () => {
+    if (!experienceBase) throw new DistillationError(DistillationErrorCode.InvalidOutput, 'Incremental experience requires a validated base');
+    const originalCharacters = sourceCharacters(sources);
+    state.incrementalRequired = true;
+    if (!state.incrementalExperience?.complete) {
+      state.extraction = undefined;
+      state.resolved = undefined;
+      state.experience = undefined;
+      state.businessDecision = undefined;
+      state.profiles = {};
+      state.skills = {};
+      stored.artifacts = undefined;
+    }
+    stored.job.longMaterial ??= { sourceCharacters: originalCharacters, batches: 0, ignored: 0 };
+    const prepared = await incrementLongExperience({ base: experienceBase, sources, prompts: stored.prompts, generate, signal, onValidationError,
+      useFactLedger: true,
+      validateCoverage: (candidate, ledger, evidence) => assertFactArtifacts(ledger, candidate,
+        renderV132Fallback(candidate, stored.job.agentId, evidence, stored.job.files)),
+      availableFiles: stored.job.files.filter(file => !file.errorCode && !file.excluded).map(file => ({ id: file.id, name: file.name })),
+      validateCandidate: (candidate, evidence) => {
+        try { renderV132Fallback(candidate, stored.job.agentId, evidence, stored.job.files); }
+        catch (error) {
+          if (!(error instanceof DistillationError) || error.code !== DistillationErrorCode.InvalidOutput) throw error;
+          throw new Error(`Incremental artifact check: ${error.message}. Current Skill capacity and missing fields: ${JSON.stringify(skillCapacity(candidate))}. Missing steps means a pending Skill: all its notes, evidence and scope are rendered into AGENTS.md, NOT a separate Skill file. Do not keep appending notes to that pending Skill. First evaluate whether the existing evidence supports a reusable knowledge-answering or rule-judgment task and supply its necessary steps at /@skill/skill-XX/steps using the rule-derivation contract (medium confidence and actual source IDs); answering known facts is not performing real-world operations. If no task is supported, retain the original pending meaning; never invent business actions, permissions or prerequisites. Preserve learned facts and constraints. Limits: IDENTITY 600, SOUL 3000, USER 4000, AGENTS 8000, each Skill 16000 characters. Only declare necessary uploaded runtime assets with their exact availableFiles names.`);
+        }
+      },
+      identity: [stored.input, stored.runtimeModel, stored.prompts, experienceBase],
+      checkpoint: state.incrementalExperience, save: checkpoint => { state.incrementalExperience = checkpoint; save(); },
+      extractionCheckpoint: state.longExperience, saveExtraction: checkpoint => { state.longExperience = checkpoint; save(); },
+      progress: (currentStage, completed, total) => {
+        const previous = stored.job.longMaterial;
+        stored.job.longMaterial = { sourceCharacters: originalCharacters,
+          completedBatches: currentStage === DistillationStage.Extract ? Math.max(previous?.completedBatches ?? 0, completed) : previous?.completedBatches,
+          totalBatches: currentStage === DistillationStage.Extract ? total : previous?.totalBatches,
+          batches: Object.keys(state.longExperience?.batches ?? {}).length,
+          ignored: Object.values(state.longExperience?.batches ?? {}).reduce((count, batch) => count + batch.ignored.length, 0) };
+        stage(currentStage, completed, total);
+      } });
+    sources = prepared.sources;
+    state.extraction = prepared.result;
+    state.resolved = prepared.result;
+    state.slices = prepared.result;
+    stored.job.longMaterial = { ...stored.job.longMaterial, sourceCharacters: originalCharacters, batches: prepared.batches, ignored: prepared.ignored };
+    console.log(`[Distillation] Long material prepared job=${stored.job.id} characters=${originalCharacters} batches=${prepared.batches} ignored=${prepared.ignored} retainedCharacters=${sourceCharacters(sources)}`);
+    save();
+  };
+  if (experienceBase && (state.incrementalRequired || state.incrementalExperience || sourceCharacters(sources) > V13Limits.SourceCharacters)) await runIncremental();
   const materialPolicy = sources.some(source => source.src === EvidenceSource.Doc)
     ? '仅使用已提供的有效文档正文。解析失败或空白文件已跳过，不补造其内容，也不因缺少这些附件拒绝整理其余有效资料。'
     : '本次没有可用文档正文（未上传、空白或解析失败），按仅表单创建处理。依据名称、岗位目标、任务安排和已确认账号信息生成基础设定；不要把空白或缺失资料当成事实。表单明确给出的流程可保留；不能推导的字段使用 schema 允许的 null/空数组。没有足够执行依据时 skills 可以为空，岗位任务保留并设 skill_id=null、引用岗位目标，标记待补充能力；不要为了补齐 Skill 编造规则，也不要仅因没有附件而阻止创建。';
@@ -202,8 +270,14 @@ export async function runV13Pipeline(options: {
   };
   if (experienceBase && !state.extraction) {
     stage(DistillationStage.Reconcile, 0, 1);
-    state.extraction = await supplementExperience({ base: experienceBase, sources, prompts: stored.prompts, generate, signal,
-      checkpoint: state.experience, save: checkpoint => { state.experience = checkpoint; save(); }, onValidationError });
+    try { state.extraction = await supplementExperience({ base: experienceBase, sources, prompts: stored.prompts, generate, signal,
+      checkpoint: state.experience, save: checkpoint => { state.experience = checkpoint; save(); }, onValidationError,
+      reviewFeedback: state.longCoverageFeedback }); }
+    catch (error) {
+      if (!(error instanceof TruncatedModelOutputError) && !(error instanceof DistillationError
+        && (error.code === DistillationErrorCode.TooLarge || error.code === DistillationErrorCode.InvalidOutput))) throw error;
+      await runIncremental();
+    }
     assertActive();
     state.slices = state.extraction;
     save();
@@ -258,17 +332,25 @@ export async function runV13Pipeline(options: {
     save();
   }
   state.conflicts ??= [];
-  if (usesV131) {
+  if (usesV131 && !state.incrementalExperience?.complete) {
     const previousRound = state.resolutionV131?.rounds.at(-1);
     let previous: unknown = state.resolved ?? previousRound?.result ?? previousRound?.pendingResult;
     if (!previous && previousRound?.rejected && !previousRound.rejected.truncated) {
       try { previous = parseModelJson(previousRound.rejected.output); } catch { previous = undefined; }
     }
-    const decision = await decideBusiness({ checkpoint: state.businessDecision, original: experienceBase ?? state.extraction,
+    let decision: BusinessDecisionCheckpoint;
+    try { decision = await decideBusiness({ checkpoint: state.businessDecision, original: experienceBase ?? state.extraction,
       previous: previous ?? (experienceBase ? state.extraction : undefined),
       validateCandidate: experienceBase ? candidate => validateSupplementIdentity(experienceBase, candidate) : undefined,
       prompts: stored.prompts, sources, generate, signal, directory, save: checkpoint => { state.businessDecision = checkpoint; save(); }, onValidationError,
-      onStage: current => stage(current, 0, 1) });
+      onStage: current => stage(current, 0, 1) }); }
+    catch (error) {
+      if (!experienceBase || state.incrementalRequired || (!(error instanceof TruncatedModelOutputError)
+        && !(error instanceof DistillationError && error.code === DistillationErrorCode.TooLarge))) throw error;
+      state.incrementalRequired = true;
+      save();
+      return runV13Pipeline(options);
+    }
     state.resolved = decision.result!;
     assertActive();
     stored.job.reviewCount = 0;
@@ -286,9 +368,10 @@ export async function runV13Pipeline(options: {
     stored.job.reviewCount = 0;
     stage(DistillationStage.Verify, 1, 1);
   }
-  const extraction = state.resolved ?? state.extraction;
+  const extraction = state.incrementalExperience?.facts
+    ? completeSkillRouting(state.resolved ?? state.extraction) : state.resolved ?? state.extraction;
   validateResolved(extraction, sources, usesV131, usesV131, allowDerivations);
-  if (!state.resolved) { state.resolved = extraction; save(); }
+  if (!state.resolved || state.incrementalExperience?.facts) { state.resolved = extraction; save(); }
   const pending = pendingTasks(extraction, usesV131);
   const publishedSkills = usesV131 ? extraction.skills.filter(isExecutableSkill) : extraction.skills;
   stored.job.pendingCapabilities = pending;
@@ -343,6 +426,18 @@ export async function runV13Pipeline(options: {
   stage(DistillationStage.Validate);
   if (!usesV131) state.profiles[ProfileFile.Agents] = validateProfile(ProfileFile.Agents, withCoverageGuard(state.profiles[ProfileFile.Agents]!, pending), extraction);
   stored.artifacts = { files: state.profiles as Record<ProfileFile, string>, skills: publishedSkills.map(skill => state.skills[skill.id]) };
+  if (state.incrementalExperience?.facts) {
+    const restored = preserveFactArtifacts(state.incrementalExperience.facts, extraction, stored.artifacts,
+      renderV132Fallback(extraction, stored.job.agentId, sources, stored.job.files));
+    state.skills = Object.fromEntries(publishedSkills.map((skill, index) => [skill.id, stored.artifacts!.skills[index]]));
+    state.profiles = stored.artifacts.files;
+    state.renderFallbacks = [...new Set([...(state.renderFallbacks ?? []), ...restored.filter(target => target !== ProfileFile.Agents)])];
+    if (restored.includes(ProfileFile.Agents)) {
+      state.profileFactRepairs = [...new Set([...(state.profileFactRepairs ?? []), ProfileFile.Agents])];
+      console.log(`[Distillation] Restored AGENTS factual sections without replacing role guidance job=${stored.job.id}`);
+    }
+    save();
+  }
   validateArtifacts(stored.artifacts);
   const references: string[] = [];
   const collect = (value: unknown): void => {
