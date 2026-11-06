@@ -5415,10 +5415,26 @@ if (isAgentBrowserPreviewTabOpen) {
    * 这里不再补一层提示；`.catch` 只为吞掉未处理的 rejection。
    */
   const handleRerunScheduledTask = useCallback((jobId: string) => {
+    // 乐观收起错误条与对话流里的报错卡片 —— 与普通重试（beginErrorBarResend）的
+    // 收起同一套记账。原先这条路径只派发 runManually，不动错误条：左侧列表立刻
+    // 转「运行中」，右侧错误条却要等新一轮 cron run started 把任务提示词写进
+    // 会话尾部才自然失效，中间几秒到几十秒的空窗里两边状态对不上（2026-11-06
+    // 现场：左边转圈、右边报错还杵着）。失败时原样放回：任务没跑起来，这条
+    // 错误仍是尾部最新事实，不能只留一闪而过的 toast。
+    if (activeError) {
+      setDismissedErrorMessageId(activeError.messageId);
+      setDismissedErrorGroupIds(previous => (
+        previous.length === 0
+          ? activeError.suppressedMessageIds
+          : [...new Set([...previous, ...activeError.suppressedMessageIds])]
+      ));
+    }
     void scheduledTaskService.runManually(jobId).catch(() => {
-      // 失败原因已由 runManually 提示（toast），这里不重复。
+      // 失败原因已由 runManually 提示（toast），这里只把刚收起的错误条放回来。
+      setDismissedErrorMessageId(null);
+      setDismissedErrorGroupIds([]);
     });
-  }, []);
+  }, [activeError]);
 
   /**
    * 「这次回复还没写完」的自动重试 —— 2026-10-19 用户拍板取消那张「继续 / 新建对话」
