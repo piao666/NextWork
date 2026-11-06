@@ -3090,6 +3090,49 @@ test('pollChannelSessions completes a running channel session when the active ru
   expect(statusEvents).toEqual([{ sessionId: session.id, status: 'completed' }]);
 });
 
+// 2026-11-06 诊断包 b5cf3031（「定时任务执行中被暂停.zip」，即 2026-10-13 悬案①的
+// 完整复现）：cron 失败结算刚把 IM 交付会话置成 error、落了「任务已暂停，正在执行的
+// 本次运行已取消。」，150ms 后 10s 轮询拿着会话行上**滞留自上一轮**的终态
+//（status done / hasActiveRun false —— cron run 在独立 run 键下执行，会话行整个 run
+// 期间带的都是前一轮的状态）把它翻回 completed；随后 CronHistorySync 按空历史 +
+// completed 判「跑完了没结果」，追加 coworkErrorCronRunNoOutput，把「任务已暂停」
+// 从错误条顶掉 —— 对话弹窗与定时任务详情页就此对不上。轮询不许翻这个案。
+test('pollChannelSessions keeps a settled error status when the row terminal state lingers from a previous run', async () => {
+  const sessionKey = 'agent:main:dingtalk-connector:bfefa552:direct:060600286821508330';
+  const { session, store, getUpdateSessionCalls } = createReconcileStore([], {
+    sessionId: 'session-1',
+  });
+  session.status = 'error';
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const statusEvents: Array<{ sessionId: string; status: string }> = [];
+  adapter.on('sessionStatus', (sessionId: string, status: string) => {
+    statusEvents.push({ sessionId, status });
+  });
+  adapter.gatewayClient = {
+    start: () => {},
+    stop: () => {},
+    request: async () => ({
+      sessions: [{
+        key: sessionKey,
+        hasActiveRun: false,
+        status: 'done',
+      }],
+    }),
+  };
+  adapter.channelSessionSync = {
+    isChannelSessionKey: (key: string) => key === sessionKey,
+    isCurrentBindingKey: () => true,
+    resolveOrCreateSession: () => session.id,
+  };
+  adapter.knownChannelSessionIds.add(session.id);
+
+  await adapter.pollChannelSessions();
+
+  expect(session.status).toBe('error');
+  expect(getUpdateSessionCalls().filter((call) => 'status' in call.patch)).toEqual([]);
+  expect(statusEvents).toEqual([]);
+});
+
 test('pollChannelSessions does not complete a channel session while a local active turn exists', async () => {
   const sessionKey = 'agent:main:feishu:dm:ou_123';
   const { session, store, getUpdateSessionCalls } = createReconcileStore([], {

@@ -6302,7 +6302,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
 
     // ⚠️ 2026-10-13 客户机（NextWorkTest 1.0.1）17:15 那次 cron 失败的遗留。这次只修了
     // 「失败已经落库、界面却一个字都不出」（见 buildRuntimeErrorMetadata 与
-    // AssistantTurnBlock.tsx 的 getSystemMessageErrorKey），下面三条**没查完**，下次接着看。
+    // AssistantTurnBlock.tsx 的 getSystemMessageErrorKey）。①已于 2026-11-06 定案并修复，
+    // ②③仍未查完，下次接着看。
     // 取证包 nwt-cron-20261013-172443.zip → logs/main-2026-10-13.log + data/nextclaw.sqlite。
     //
     //   ① 下面那条日志把**钉钉私聊会话**的状态从 error 抹成了 completed：
@@ -6311,9 +6312,11 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     //      `Status error -> completed. Active run false.`，main-2026-10-13.log:154105，17:15:31.747 ——
     //      紧跟在 `[CronRunStatus] cron run failed`（同秒 .597，job e063ea24）之后 150ms。
     //      两者不是同一个会话（cron 那个是 `agent:main:cron:e063ea24-…`），但失败态就是在这条
-    //      路上没的。待查：这里 `hasActiveRun` 为什么是 false —— 上面那道守卫只在
-    //      activeTurns 里挂了这个会话时才挡住非 running 的目标态；以及 cron 会话自己的失败态
-    //      是不是也走同一条路被覆盖。
+    //      路上没的。**2026-11-06 定案**（诊断包「定时任务执行中被暂停.zip」，同一个会话
+    //      b5cf3031 完整复现：16:50:27.171 失败结算 → .467 error→completed 翻转 → 16:50:29
+    //      空历史结算追加误导文案）：交付会话行的 hasActiveRun 只统计**会话自己**的轮，
+    //      cron run 在独立 run 键下执行，所以这里永远是 false；行上的终态也是滞留自
+    //      上一轮的。修复见下方 error→completed 守卫。
     //
     //   ② 同一轮准备期有 30 秒卡在工具搜索（`tool-search:30058ms`）。**这不是那次故障的原因**：
     //      引擎每一轮都这样，08:30 / 08:31 / 10:10 的 `prep stages` 里同样是 `tool-search:300xx ms`。
@@ -6324,6 +6327,25 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     //      17:16:43 两次 list job run history。用户说的是「点了重试没反应」，日志里却看不到
     //      这次点击。待查：是点击压根没进 main，还是进了但没打日志。
     if (!nextStatus || session.status === nextStatus) return false;
+    // 轮询没资格把已结算的 error 翻成 completed（2026-11-06 诊断包 b5cf3031
+    // 「定时任务执行中被暂停.zip」定案，即上面 2026-10-13 悬案①）：
+    //   16:50:27.171 cron 失败结算把会话置 error、落「任务已暂停，正在执行的本次运行已取消。」；
+    //   16:50:27.467 本分支拿着交付会话行上**滞留自上一轮**的终态把它翻回 completed；
+    //   16:50:29.220 CronHistorySync 按空历史 + completed 判「跑完了没结果」，追加
+    //     coworkErrorCronRunNoOutput，把「任务已暂停」从错误条顶掉 —— 对话弹窗与
+    //     定时任务详情页就此对不上。
+    // 行数据分不清自己的终态指的是哪一轮（cron run 在独立 run 键下执行，交付会话行整个
+    // run 期间带的都是前一轮的状态），而本地 error 是事件路径刚落的权威结算，只能由
+    // 事件翻案。真有新 run 成功跑完，走 handleChannelLifecycleEvent 的 End 分支 —— 那条
+    // 路带新鲜事件，不经过这里；收 running 的摊子也不受影响（running→completed 照旧）。
+    if (session.status === 'error' && nextStatus === 'completed') {
+      console.log(
+        '[ChannelSync] kept the settled error status — the polled row terminal state lingers from a previous run.',
+        `Session ${coworkSessionId}.`,
+        `OpenClaw key ${openClawSessionKey}.`,
+      );
+      return false;
+    }
     if (nextStatus !== 'running' && this.activeTurns.has(coworkSessionId)) {
       return false;
     }
