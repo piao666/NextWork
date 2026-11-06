@@ -242,6 +242,7 @@ import { registerAsrIpcHandlers, registerVolcAsrIpcHandlers, registerVolcOneShot
 import { registerBrowserCredentialHandlers } from './ipcHandlers/browserCredentials/handlers';
 import { registerCommandDispatcherIpcHandlers } from './ipcHandlers/commandDispatcher';
 import { registerCoworkSubagentHandlers } from './ipcHandlers/coworkSubagent';
+import { registerDocClassifyHandlers } from './ipcHandlers/docClassify';
 import { ensureDshEngineReady, registerDshHandlers } from './ipcHandlers/dsh/handlers';
 import { registerKitHandlers } from './ipcHandlers/kits';
 import { registerKnowledgeAuditHandlers } from './ipcHandlers/knowledgeAudit';
@@ -12026,6 +12027,12 @@ if (!gotTheLock) {
   });
   tianwenAutoConnector.schedule('startup-session-restore');
 
+  // 本地知识库文档分类：IPC handler 注册（含自动收录本地产物的定时器，退出时 dispose）
+  const docClassifyService = registerDocClassifyHandlers({
+    getStore: () => getStore(),
+    rootDir: path.join(app.getPath('userData'), 'local-knowledge'),
+  });
+
   // 入云前本地知识审计：接管上传入口（开发方案 §14.6/§16）
   // 协调器依赖 SQLite，实际创建推迟到 initApp 的 initStore() 之后
   // （模块顶层只有惰性 getter，对齐 registerTianwenHandlers 的 getStore 模式）。
@@ -18992,6 +18999,7 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     getOpenClawEngineManager().removeListener('status', notifyServerModelSyncReady);
     unsubscribeModelSyncRestart();
     currentAppCleanupStep = 'sync-teardown';
+    docClassifyService.dispose();
     skillManager?.stopWatching();
     stopMediaPollTimer();
     pendingMediaTasks.clear();

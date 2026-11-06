@@ -75,6 +75,7 @@ import type { CoworkSkillPlacement } from '../shared/cowork/skillPlacement';
 import { DataMigrationIpc } from '../shared/dataMigration/constants';
 import { DingtalkDiagnosticsIpcChannel } from '../shared/diagnostics/constants';
 import { DialogIpc } from '../shared/dialog/constants';
+import { DocClassifyIpc, type LocalKbSettings, type LocalKbState } from '../shared/docClassify/constants';
 import { DshIpcChannel } from '../shared/dshEngine/constants';
 import {
   EnterpriseAccountIpcChannel,
@@ -320,6 +321,32 @@ contextBridge.exposeInMainWorld('electron', {
     getKbWikiStats: (kbId: string) => ipcRenderer.invoke(TianwenIpc.GetKbWikiStats, kbId),
     getKbWikiLog: (request: any) => ipcRenderer.invoke(TianwenIpc.GetKbWikiLog, request),
     getKbWikiGraph: (request: any) => ipcRenderer.invoke(TianwenIpc.GetKbWikiGraph, request),
+  },
+  // 本地知识库文档分类
+  docClassify: {
+    getState: () => ipcRenderer.invoke(DocClassifyIpc.GetState),
+    getModelConfigStatus: () => ipcRenderer.invoke(DocClassifyIpc.GetModelConfigStatus),
+    addFiles: () => ipcRenderer.invoke(DocClassifyIpc.AddFiles),
+    importFromLibrary: () => ipcRenderer.invoke(DocClassifyIpc.ImportFromLibrary),
+    organizeAll: () => ipcRenderer.invoke(DocClassifyIpc.OrganizeAll),
+    placePending: () => ipcRenderer.invoke(DocClassifyIpc.PlacePending),
+    moveDocument: (docId: string, eventId: string | null, newEventName?: string) =>
+      ipcRenderer.invoke(DocClassifyIpc.MoveDocument, docId, eventId, newEventName),
+    removeDocument: (docId: string) => ipcRenderer.invoke(DocClassifyIpc.RemoveDocument, docId),
+    openDocument: (docId: string) => ipcRenderer.invoke(DocClassifyIpc.OpenDocument, docId),
+    revealDocument: (docId: string) => ipcRenderer.invoke(DocClassifyIpc.RevealDocument, docId),
+    renameEvent: (eventId: string, name: string) => ipcRenderer.invoke(DocClassifyIpc.RenameEvent, eventId, name),
+    renameCategory: (categoryId: string, name: string) =>
+      ipcRenderer.invoke(DocClassifyIpc.RenameCategory, categoryId, name),
+    cancelJob: () => ipcRenderer.invoke(DocClassifyIpc.CancelJob),
+    setSettings: (patch: Partial<LocalKbSettings>) => ipcRenderer.invoke(DocClassifyIpc.SetSettings, patch),
+    onChanged: (callback: (state: LocalKbState) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, state: LocalKbState) => {
+        callback(state);
+      };
+      ipcRenderer.on(DocClassifyIpc.Changed, handler);
+      return () => ipcRenderer.removeListener(DocClassifyIpc.Changed, handler);
+    },
   },
   // —— 入云前本地知识审计 ——
   knowledgeAudit: {

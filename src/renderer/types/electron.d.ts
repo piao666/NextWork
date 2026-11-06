@@ -78,6 +78,13 @@ import type {
   DataMigrationRestoreScheduleResult,
 } from '../../shared/dataMigration/constants';
 import type { DingtalkDiagnosticsResult } from '../../shared/diagnostics/constants';
+import type {
+  DocClassifyResult,
+  LocalKbAddResult,
+  LocalKbModelConfigStatus,
+  LocalKbSettings,
+  LocalKbState,
+} from '../../shared/docClassify/constants';
 import type { EnterpriseQuotaRequestType } from '../../shared/enterpriseAccount/constants';
 import type {
   EnterpriseAccountContextResult,
@@ -859,6 +866,24 @@ interface IElectronAPI {
       error?: string;
     }>;
     onChanged: (callback: () => void) => () => void;
+  };
+  // 本地知识库文档分类
+  docClassify: {
+    getState: () => Promise<DocClassifyResult<LocalKbState>>;
+    getModelConfigStatus: () => Promise<DocClassifyResult<LocalKbModelConfigStatus>>;
+    addFiles: () => Promise<DocClassifyResult<LocalKbAddResult>>;
+    importFromLibrary: () => Promise<DocClassifyResult<LocalKbAddResult>>;
+    organizeAll: () => Promise<DocClassifyResult>;
+    placePending: () => Promise<DocClassifyResult>;
+    moveDocument: (docId: string, eventId: string | null, newEventName?: string) => Promise<DocClassifyResult>;
+    removeDocument: (docId: string) => Promise<DocClassifyResult>;
+    openDocument: (docId: string) => Promise<DocClassifyResult>;
+    revealDocument: (docId: string) => Promise<DocClassifyResult>;
+    renameEvent: (eventId: string, name: string) => Promise<DocClassifyResult>;
+    renameCategory: (categoryId: string, name: string) => Promise<DocClassifyResult>;
+    cancelJob: () => Promise<DocClassifyResult>;
+    setSettings: (patch: Partial<LocalKbSettings>) => Promise<DocClassifyResult<LocalKbSettings>>;
+    onChanged: (callback: (state: LocalKbState) => void) => () => void;
   };
   // 天问知识库
   tianwen: {
