@@ -9564,11 +9564,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       const nullInheritedTier = !classification && !tierClassifyRuleHit
         ? readLastRoutingVerdictBySession(sessionId).tier
         : null;
-      // ── 2026-11-04 霍佳彤裁决（先记录，不动码）──────────────────────────
-      // 这条「词表与分类判决取并集」的方向已定案为**收回**：判据将来要改为提示词
-      // 并入意图识别（分类器 prompt），不再由本地规则推翻模型判决 —— 保底命中
-      // 41% 已是并行第二判官，不是保底。改法由高静、梦飞出方案，落地前本段
-      // 一字不动（判定本体的决议注释见 directCoworkClassifyRules.ts）。
+      // ── 2026-11-04 霍佳彤裁决（已被终裁⑤=B 取代）──────────────────────
+      // 旧方向「收回并集、判据并入分类器 prompt」已被用户终裁取代：L3 定为 B ——
+      // L2 主判 + 四条严格高置信保护规则，不再由模型 prompt 单独承担。原注释
+      // 「落地前一字不动」作废；本段下方的并集逻辑在 B3 落地前保持现状。
       // ──────────────────────────────────────────────────────────────────
       // 【硬规则 · 2026-09-28】长任务形态独立于分类器判决：命中即升档。
       //
