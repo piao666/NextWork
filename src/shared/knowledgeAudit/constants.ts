@@ -84,19 +84,27 @@ export type KnowledgeAuditStatus = (typeof KnowledgeAuditStatus)[keyof typeof Kn
 // ---------------------------------------------------------------------------
 
 /**
- * 新旧知识关系。
+ * 新旧知识关系（开发方案 §10.1）。
  *
+ * 阻断策略：
  * - same_fact / supports / complements / related：不阻断；
  * - contradicts / supersedes：阻断并请求确认；
- * - uncertain：缺少时间、范围或证据，阻断或由用户明确继续。
+ * - uncertain：缺少时间、范围或证据，置信度 >= 0.65 时阻断。
  */
 export const KnowledgeRelationType = {
+  /** 同一事实：主体、属性相同且归一化后取值一致（文件哈希相同时置信 1.0），不阻断。 */
   SameFact: 'same_fact',
+  /** 相互佐证：方向一致、互为印证（规则裁决器不产出，保留给模型结构化裁决输出），不阻断。 */
   Supports: 'supports',
+  /** 互补：主体相同属性不同，或取值不兼容但适用范围不重叠，视为不同侧面描述，不阻断。 */
   Complements: 'complements',
+  /** 仅主题相关：主体不同，只在实体/关键词层面有关联，取值不可比较，不阻断。 */
   Related: 'related',
+  /** 冲突：主体、属性、适用范围一致，取值不兼容或状态极性相反；需双边原文证据，缺少证据降级 uncertain → 阻断。 */
   Contradicts: 'contradicts',
+  /** 版本演进：出现替代/修订信号或有效期不重叠，新版本取代旧版本；需双边原文证据，缺少证据降级 uncertain → 阻断。 */
   Supersedes: 'supersedes',
+  /** 存疑：范围、时间或证据不足无法判定；置信度 >= 0.65 时阻断并请求确认，低于则只保留检测记录。 */
   Uncertain: 'uncertain',
 } as const;
 export type KnowledgeRelationType = (typeof KnowledgeRelationType)[keyof typeof KnowledgeRelationType];
