@@ -1428,6 +1428,36 @@ this.writeSessionProjections([id], () => {
   }
 
   /**
+   * 反查「承载了某个定时任务播报的 IM 会话」—— setSessionAttributedTaskId 的读侧。
+   *
+   * 为什么必须有这条反查：IM 播报型任务的会话归属**只**写在这一列上
+   * （scheduled_task_id 刻意留空，理由见 setSessionAttributedTaskId），而运行历史
+   * 弹窗手里只有引擎给的 run sessionKey、没有会话 id。缺了这条反查，弹窗就只能让
+   * 引擎现造一份 transient 会话 —— 那份只有 user/assistant，客户端落库的 system
+   * 报错（余额不足、限流、超时）根本不在里面，于是同一个失败在列表行和详情里写成
+   * 两句话（2026-11-06 客户实机：列表「当前余额不足」，详情「模型这一轮没有生成
+   * 回复」）。
+   *
+   * 一个 IM 会话可能承载多个任务的播报，写入侧只记最近一次 —— 这里同口径取最近更新
+   * 的那条。任务后来被别的任务覆盖归属时查不到，调用方回落引擎历史，不会指错会话。
+   */
+  getSessionIdByAttributedTaskId(taskId: string): string | null {
+    const normalizedTaskId = taskId.trim();
+    if (!normalizedTaskId) return null;
+
+    const row = this.getOne<{ id: string }>(
+      `SELECT id
+       FROM cowork_sessions
+       WHERE attributed_task_id = ?
+         AND parent_session_id IS NULL
+       ORDER BY updated_at DESC, id DESC
+       LIMIT 1`,
+      [normalizedTaskId],
+    );
+    return row?.id ?? null;
+  }
+
+  /**
    * 把某个定时任务的「归属会话」换成另一条会话（超限卡片「新建对话」那条路）。
    *
    * 为什么需要换绑：任务结果落到哪条本地会话由两条绑定决定 —— 内存里

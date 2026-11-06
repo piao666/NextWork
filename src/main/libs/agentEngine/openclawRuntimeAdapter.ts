@@ -6483,6 +6483,40 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       }
     }
 
+    // 1.5 定时任务：先按 job 归属回到**本地落库的那条会话**，别急着让引擎现造。
+    //
+    // 为什么这一步不能省（2026-11-06 客户实机报障「列表说余额不足、详情说没生成回复」）：
+    // 运行历史弹窗手里只有引擎给的 run sessionKey（`agent:<agent>:cron:<jobId>:run:<runId>`），
+    // 没有会话 id；而上面第 1 步对 run-scoped 的 cron key 是**故意**返回 null 的
+    // （openclawChannelSessionSync.resolveSession 里 `if (cronKey) return null`，理由
+    // 见那段注释）。于是整条链直接掉到第 2 步的 chat.history，造出一份只有
+    // user/assistant 的 transient 会话 —— 客户端落库的那条 system 报错
+    // （余额不足、限流、超时…）根本不在里面，弹窗只剩引擎兜底的英文模板
+    // `The agent run failed before producing a reply.`，归一成「模型这一轮没有生成
+    // 回复」；而列表行读的是 run.error，写着「当前余额不足」。同一个失败两句话。
+    //
+    // 归属分两类，两种列都要查：IM 播报型任务只写 attributed_task_id（scheduled_task_id
+    // 刻意留空），本地 "[定时]" 型任务才写 scheduled_task_id。
+    const cronKey = parseOpenClawCronSessionKey(sessionKey);
+    if (cronKey) {
+      const localSessionId = this.resolveLocalSessionIdForCronJob(
+        cronKey.scheduledTaskId,
+        cronKey.agentId,
+      );
+      if (localSessionId) {
+        // 取 50 条而不是默认的 30：弹窗要按 runId 切出「本轮」那一段，切片的锚点
+        // （这一轮的唤醒 user 消息）得在窗口里；截在锚点之后会让 sliceMessagesForCronRun
+        // 锚不中、退回整段窗口。上限与 chat.history 那侧保持同一个常量。
+        const session = this.store.getSession(
+          localSessionId,
+          OpenClawRuntimeAdapter.FULL_HISTORY_SYNC_LIMIT,
+        );
+        if (session && session.messages.length > 0) {
+          return session;
+        }
+      }
+    }
+
     // 2. Fetch history from OpenClaw server and build a transient session object
     const client = this.gatewayClient;
     if (!client) {
@@ -6548,6 +6582,40 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       console.error('[OpenClawRuntime] fetchSessionByKey: failed to fetch history:', error);
       return null;
     }
+  }
+
+  /**
+   * 定时任务 job → 本地落库会话 id（就是「该 job 的结果写在哪条会话里」）。
+   *
+   * 两种归属都吃，顺序有讲究：
+   *   1. `scheduled_task_id` —— 本地 "[定时]" 型任务，有明确 agentId 归属，最准；
+   *   2. `attributed_task_id` —— IM 播报型任务，只在写侧记「最近一次播报进了哪条 IM
+   *      会话」，所以只在第 1 步落空时才用，且取 updated_at 最近的那条。
+   *
+   * 两个方法都做了存在性检查：轻量测试替身只实现 store 的一部分，缺方法就跳过
+   * 这一级（与 reclaimLocalCronSessions 同一套防御写法）。
+   */
+  private resolveLocalSessionIdForCronJob(
+    scheduledTaskId: string,
+    agentId: string | null,
+  ): string | null {
+    const store = this.store as Partial<CoworkStore> | undefined;
+    if (!store) return null;
+
+    if (typeof store.getSessionIdByScheduledTaskId === 'function') {
+      // 空串交给 store 内部归一成 AgentId.Main，与它自己的 normalize 口径一致。
+      const byTask = store.getSessionIdByScheduledTaskId(
+        scheduledTaskId,
+        agentId?.trim() || '',
+      );
+      if (byTask) return byTask;
+    }
+
+    if (typeof store.getSessionIdByAttributedTaskId === 'function') {
+      return store.getSessionIdByAttributedTaskId(scheduledTaskId);
+    }
+
+    return null;
   }
 
   /**
