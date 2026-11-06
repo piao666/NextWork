@@ -1,0 +1,866 @@
+/**
+ * 本地知识审计存储（开发方案 §13）。
+ *
+ * 独立 SQLite 表（不再塞 kv 大 JSON）：
+ * - knowledge_audit_jobs：检测任务与状态机；
+ * - knowledge_local_documents：本地历史事实缓存；
+ * - knowledge_audit_relations：关系、置信度、双边证据与审核状态；
+ * - knowledge_audit_actions：用户选择与决策日志。
+ *
+ * 隔离键：owner_scope + tenant_id + knowledge_base_id（§13.5）。
+ */
+
+import type Database from 'better-sqlite3';
+import crypto from 'crypto';
+
+import {
+  type KnowledgeAuditSourceType,
+  type KnowledgeAuditStatus,
+  KnowledgeAuditStatus as Status,
+  type KnowledgeDecisionAction,
+  type KnowledgeEvidenceView,
+  type KnowledgeJudgeRecommendation,
+  type KnowledgeRelationType,
+  type LocalDocumentKnowledge,
+} from '../../../shared/knowledgeAudit/constants';
+
+// ---------------------------------------------------------------------------
+// 表结构（开发方案 §13.1-§13.4）
+// ---------------------------------------------------------------------------
+
+export const initializeKnowledgeAuditTables = (db: Database.Database): void => {
+  db.transaction(() => {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS knowledge_audit_jobs (
+        id TEXT PRIMARY KEY,
+        batch_id TEXT NOT NULL,
+        owner_scope TEXT NOT NULL,
+        tenant_id TEXT,
+        knowledge_base_id TEXT,
+        file_path TEXT NOT NULL,
+        file_name TEXT NOT NULL,
+        file_hash TEXT NOT NULL,
+        file_mtime_ms INTEGER,
+        source_type TEXT NOT NULL,
+        status TEXT NOT NULL,
+        selected INTEGER NOT NULL DEFAULT 0,
+        uploaded INTEGER NOT NULL DEFAULT 0,
+        tianwen_document_id TEXT,
+        parse_coverage REAL,
+        detection_truncated INTEGER NOT NULL DEFAULT 0,
+        parser_version TEXT,
+        error_code TEXT,
+        error_message TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_ka_jobs_scope_status
+        ON knowledge_audit_jobs(owner_scope, status, updated_at DESC);
+
+      CREATE INDEX IF NOT EXISTS idx_ka_jobs_batch
+        ON knowledge_audit_jobs(batch_id, created_at);
+
+      CREATE TABLE IF NOT EXISTS knowledge_local_documents (
+        file_id TEXT PRIMARY KEY,
+        owner_scope TEXT NOT NULL,
+        tenant_id TEXT,
+        knowledge_base_id TEXT,
+        file_path TEXT NOT NULL,
+        file_name TEXT NOT NULL,
+        file_hash TEXT NOT NULL,
+        file_mtime_ms INTEGER,
+        title TEXT,
+        summary TEXT NOT NULL,
+        keywords_json TEXT NOT NULL,
+        entities_json TEXT NOT NULL,
+        claims_json TEXT NOT NULL,
+        uploaded INTEGER NOT NULL DEFAULT 0,
+        tianwen_document_id TEXT,
+        file_missing INTEGER NOT NULL DEFAULT 0,
+        extracted_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_ka_docs_scope
+        ON knowledge_local_documents(owner_scope, updated_at DESC);
+
+      CREATE INDEX IF NOT EXISTS idx_ka_docs_path
+        ON knowledge_local_documents(owner_scope, file_path);
+
+      CREATE TABLE IF NOT EXISTS knowledge_audit_relations (
+        relation_id TEXT PRIMARY KEY,
+        owner_scope TEXT NOT NULL,
+        tenant_id TEXT,
+        knowledge_base_id TEXT,
+        batch_id TEXT NOT NULL,
+        job_id TEXT NOT NULL,
+        left_file_id TEXT NOT NULL,
+        right_file_id TEXT,
+        right_is_history INTEGER NOT NULL DEFAULT 0,
+        right_file_name TEXT,
+        relation_type TEXT NOT NULL,
+        confidence REAL NOT NULL,
+        subject TEXT NOT NULL,
+        predicate TEXT NOT NULL,
+        left_value TEXT,
+        right_value TEXT,
+        scope_overlap INTEGER,
+        time_overlap TEXT,
+        reason TEXT,
+        recommendation TEXT NOT NULL DEFAULT 'none',
+        left_evidence_json TEXT NOT NULL DEFAULT '[]',
+        right_evidence_json TEXT NOT NULL DEFAULT '[]',
+        resolved INTEGER NOT NULL DEFAULT 0,
+        resolved_action TEXT,
+        resolved_comment TEXT,
+        resolved_at INTEGER,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_ka_rel_batch
+        ON knowledge_audit_relations(owner_scope, batch_id, resolved);
+
+      CREATE INDEX IF NOT EXISTS idx_ka_rel_job
+        ON knowledge_audit_relations(job_id, resolved);
+
+      CREATE TABLE IF NOT EXISTS knowledge_audit_actions (
+        decision_id TEXT PRIMARY KEY,
+        owner_scope TEXT NOT NULL,
+        batch_id TEXT NOT NULL,
+        job_id TEXT NOT NULL,
+        file_id TEXT NOT NULL,
+        selected INTEGER NOT NULL,
+        action TEXT NOT NULL,
+        related_file_ids_json TEXT NOT NULL DEFAULT '[]',
+        comment TEXT,
+        decided_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_ka_actions_job
+        ON knowledge_audit_actions(job_id, decided_at DESC);
+    `);
+
+    // 旧库迁移：早期版本的建表 SQL 没有 detection_truncated 列，CREATE TABLE IF
+    // NOT EXISTS 不会补列，这里用 PRAGMA table_info 检查后显式 ALTER（同 sqliteStore）。
+    const jobColumns = db.pragma('table_info(knowledge_audit_jobs)') as Array<{ name: string }>;
+    if (!jobColumns.some((column) => column.name === 'detection_truncated')) {
+      db.exec('ALTER TABLE knowledge_audit_jobs ADD COLUMN detection_truncated INTEGER NOT NULL DEFAULT 0');
+    }
+    const docColumns = db.pragma('table_info(knowledge_local_documents)') as Array<{ name: string }>;
+    if (!docColumns.some((column) => column.name === 'file_missing')) {
+      db.exec('ALTER TABLE knowledge_local_documents ADD COLUMN file_missing INTEGER NOT NULL DEFAULT 0');
+    }
+  })();
+};
+
+// ---------------------------------------------------------------------------
+// 行类型
+// ---------------------------------------------------------------------------
+
+export interface KnowledgeAuditJobRow {
+  jobId: string;
+  batchId: string;
+  ownerScope: string;
+  tenantId?: string;
+  knowledgeBaseId?: string;
+  filePath: string;
+  fileName: string;
+  fileHash: string;
+  fileMtimeMs?: number;
+  sourceType: KnowledgeAuditSourceType;
+  status: KnowledgeAuditStatus;
+  selected: boolean;
+  uploaded: boolean;
+  tianwenDocumentId?: string;
+  /** 检测范围被截断（预算/覆盖率），结果可能不完整。 */
+  detectionTruncated: boolean;
+  parseCoverage?: number;
+  parserVersion?: string;
+  errorCode?: string;
+  errorMessage?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CreateJobInput {
+  batchId: string;
+  ownerScope: string;
+  tenantId?: string;
+  knowledgeBaseId?: string;
+  filePath: string;
+  fileName: string;
+  fileHash: string;
+  fileMtimeMs?: number;
+  sourceType: KnowledgeAuditSourceType;
+}
+
+export interface UpdateJobInput {
+  status?: KnowledgeAuditStatus;
+  fileHash?: string;
+  fileMtimeMs?: number;
+  parseCoverage?: number;
+  parserVersion?: string;
+  detectionTruncated?: boolean;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+export interface HistoryDocumentRow {
+  fileId: string;
+  ownerScope: string;
+  tenantId?: string;
+  knowledgeBaseId?: string;
+  filePath: string;
+  fileName: string;
+  fileHash: string;
+  fileMtimeMs?: number;
+  title?: string;
+  knowledge: LocalDocumentKnowledge;
+  uploaded: boolean;
+  tianwenDocumentId?: string;
+  /** §18：本地文件已删除/任务已移除 → 保留历史事实但降低证据可靠性。 */
+  fileMissing: boolean;
+}
+
+export interface SaveLocalDocumentInput {
+  fileId: string;
+  ownerScope: string;
+  tenantId?: string;
+  knowledgeBaseId?: string;
+  filePath: string;
+  fileName: string;
+  fileHash: string;
+  fileMtimeMs?: number;
+  /** 文档标题（来自解析结果，独立于 knowledge 对象）。 */
+  title?: string;
+  knowledge: LocalDocumentKnowledge;
+  uploaded?: boolean;
+  tianwenDocumentId?: string;
+}
+
+export interface HistoryScope {
+  ownerScope: string;
+  tenantId?: string;
+  knowledgeBaseId?: string;
+}
+
+export interface SaveRelationInput {
+  relationId: string;
+  ownerScope: string;
+  tenantId?: string;
+  knowledgeBaseId?: string;
+  batchId: string;
+  jobId: string;
+  leftFileId: string;
+  rightFileId?: string;
+  rightIsHistory: boolean;
+  rightFileName?: string;
+  relationType: KnowledgeRelationType;
+  confidence: number;
+  subject: string;
+  predicate: string;
+  leftValue?: string;
+  rightValue?: string;
+  scopeOverlap?: boolean;
+  timeOverlap?: 'yes' | 'no' | 'uncertain';
+  reason?: string;
+  recommendation: KnowledgeJudgeRecommendation;
+  leftEvidence: KnowledgeEvidenceView[];
+  rightEvidence: KnowledgeEvidenceView[];
+}
+
+export interface RelationRow {
+  relationId: string;
+  batchId: string;
+  jobId: string;
+  leftFileId: string;
+  rightFileId?: string;
+  rightIsHistory: boolean;
+  rightFileName?: string;
+  relationType: KnowledgeRelationType;
+  confidence: number;
+  subject: string;
+  predicate: string;
+  leftValue?: string;
+  rightValue?: string;
+  scopeOverlap?: boolean;
+  timeOverlap?: 'yes' | 'no' | 'uncertain';
+  reason?: string;
+  recommendation: KnowledgeJudgeRecommendation;
+  leftEvidence: KnowledgeEvidenceView[];
+  rightEvidence: KnowledgeEvidenceView[];
+  resolved: boolean;
+  resolvedAction?: KnowledgeDecisionAction;
+  resolvedComment?: string;
+}
+
+const newId = (prefix: string): string =>
+  `${prefix}-${Date.now().toString(36)}-${crypto.randomBytes(6).toString('hex')}`;
+
+const parseJson = <T,>(raw: string, fallback: T): T => {
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+};
+
+const now = (): number => Date.now();
+
+// ---------------------------------------------------------------------------
+// Store
+// ---------------------------------------------------------------------------
+
+export class KnowledgeAuditStore {
+  constructor(private readonly db: Database.Database) {}
+
+  // —— jobs ——
+
+  createJob(input: CreateJobInput): KnowledgeAuditJobRow {
+    const jobId = newId('job');
+    const timestamp = now();
+    this.db
+      .prepare(
+        `INSERT INTO knowledge_audit_jobs (
+          id, batch_id, owner_scope, tenant_id, knowledge_base_id,
+          file_path, file_name, file_hash, file_mtime_ms, source_type,
+          status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        jobId,
+        input.batchId,
+        input.ownerScope,
+        input.tenantId ?? null,
+        input.knowledgeBaseId ?? null,
+        input.filePath,
+        input.fileName,
+        input.fileHash,
+        input.fileMtimeMs ?? null,
+        input.sourceType,
+        'pending',
+        timestamp,
+        timestamp,
+      );
+    return this.getJobOrThrow(jobId);
+  }
+
+  updateJob(jobId: string, input: UpdateJobInput): void {
+    const sets: string[] = [];
+    const values: unknown[] = [];
+    if (input.status !== undefined) {
+      sets.push('status = ?');
+      values.push(input.status);
+    }
+    if (input.fileHash !== undefined) {
+      sets.push('file_hash = ?');
+      values.push(input.fileHash);
+    }
+    if (input.fileMtimeMs !== undefined) {
+      sets.push('file_mtime_ms = ?');
+      values.push(input.fileMtimeMs);
+    }
+    if (input.detectionTruncated !== undefined) {
+      sets.push('detection_truncated = ?');
+      values.push(input.detectionTruncated ? 1 : 0);
+    }
+    if (input.parseCoverage !== undefined) {
+      sets.push('parse_coverage = ?');
+      values.push(input.parseCoverage);
+    }
+    if (input.parserVersion !== undefined) {
+      sets.push('parser_version = ?');
+      values.push(input.parserVersion);
+    }
+    if (input.errorCode !== undefined) {
+      sets.push('error_code = ?');
+      values.push(input.errorCode);
+    }
+    if (input.errorMessage !== undefined) {
+      sets.push('error_message = ?');
+      values.push(input.errorMessage);
+    }
+    if (sets.length === 0) return;
+    sets.push('updated_at = ?');
+    values.push(now(), jobId);
+    this.db
+      .prepare(`UPDATE knowledge_audit_jobs SET ${sets.join(', ')} WHERE id = ?`)
+      .run(...values);
+  }
+
+  getJob(jobId: string): KnowledgeAuditJobRow | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM knowledge_audit_jobs WHERE id = ?')
+      .get(jobId) as Record<string, unknown> | undefined;
+    return row ? this.toJobRow(row) : undefined;
+  }
+
+  listJobs(filter: { ownerScope: string; batchId?: string; statuses?: KnowledgeAuditStatus[] }): KnowledgeAuditJobRow[] {
+    const clauses = ['owner_scope = ?'];
+    const values: unknown[] = [filter.ownerScope];
+    if (filter.batchId) {
+      clauses.push('batch_id = ?');
+      values.push(filter.batchId);
+    }
+    if (filter.statuses?.length) {
+      clauses.push(`status IN (${filter.statuses.map(() => '?').join(',')})`);
+      values.push(...filter.statuses);
+    }
+    const rows = this.db
+      .prepare(`SELECT * FROM knowledge_audit_jobs WHERE ${clauses.join(' AND ')} ORDER BY created_at ASC`)
+      .all(...values) as Record<string, unknown>[];
+    return rows.map((row) => this.toJobRow(row));
+  }
+
+  markUploaded(jobId: string, tianwenDocumentId?: string): void {
+    this.db
+      .prepare(
+        `UPDATE knowledge_audit_jobs
+         SET uploaded = 1, tianwen_document_id = ?, status = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(tianwenDocumentId ?? null, Status.Uploaded, now(), jobId);
+  }
+
+  setSelection(jobId: string, selected: boolean): void {
+    this.db
+      .prepare('UPDATE knowledge_audit_jobs SET selected = ?, updated_at = ? WHERE id = ?')
+      .run(selected ? 1 : 0, now(), jobId);
+  }
+
+  /** 应用重启恢复：pending～comparing 的任务可从安全步骤重跑，卡在 uploading 的任务重试上传（§12.2）。 */
+  listResumableJobs(ownerScope: string): KnowledgeAuditJobRow[] {
+    return this.listJobs({
+      ownerScope,
+      statuses: [
+        Status.Pending,
+        Status.Hashing,
+        Status.Parsing,
+        Status.Extracting,
+        Status.Comparing,
+        Status.Uploading,
+      ],
+    });
+  }
+
+  // —— local documents（历史事实缓存）——
+
+  saveLocalDocument(input: SaveLocalDocumentInput): void {
+    const timestamp = now();
+    this.db
+      .prepare(
+        `INSERT INTO knowledge_local_documents (
+          file_id, owner_scope, tenant_id, knowledge_base_id,
+          file_path, file_name, file_hash, file_mtime_ms, title,
+          summary, keywords_json, entities_json, claims_json,
+          uploaded, tianwen_document_id, file_missing, extracted_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(file_id) DO UPDATE SET
+          owner_scope = excluded.owner_scope,
+          tenant_id = excluded.tenant_id,
+          knowledge_base_id = excluded.knowledge_base_id,
+          file_path = excluded.file_path,
+          file_name = excluded.file_name,
+          file_hash = excluded.file_hash,
+          file_mtime_ms = excluded.file_mtime_ms,
+          title = excluded.title,
+          summary = excluded.summary,
+          keywords_json = excluded.keywords_json,
+          entities_json = excluded.entities_json,
+          claims_json = excluded.claims_json,
+          uploaded = excluded.uploaded,
+          tianwen_document_id = excluded.tianwen_document_id,
+          file_missing = 0,
+          updated_at = excluded.updated_at`,
+      )
+      .run(
+        input.fileId,
+        input.ownerScope,
+        input.tenantId ?? null,
+        input.knowledgeBaseId ?? null,
+        input.filePath,
+        input.fileName,
+        input.fileHash,
+        input.fileMtimeMs ?? null,
+        input.title ?? null,
+        input.knowledge.summary,
+        JSON.stringify(input.knowledge.keywords),
+        JSON.stringify(input.knowledge.entities),
+        JSON.stringify(input.knowledge.claims),
+        input.uploaded ? 1 : 0,
+        input.tianwenDocumentId ?? null,
+        0,
+        input.knowledge.extractedAt,
+        timestamp,
+      );
+
+    // 同一路径旧哈希失效（§14.5 缓存失效）。
+    this.db
+      .prepare(
+        `DELETE FROM knowledge_local_documents
+         WHERE owner_scope = ? AND file_path = ? AND file_id != ? AND file_hash != ?`,
+      )
+      .run(input.ownerScope, input.filePath, input.fileId, input.fileHash);
+  }
+
+  listHistoryDocuments(scope: HistoryScope, limit = 200): HistoryDocumentRow[] {
+    const clauses = ['owner_scope = ?'];
+    const values: unknown[] = [scope.ownerScope];
+    if (scope.tenantId) {
+      clauses.push('(tenant_id = ? OR tenant_id IS NULL)');
+      values.push(scope.tenantId);
+    }
+    if (scope.knowledgeBaseId) {
+      clauses.push('(knowledge_base_id = ? OR knowledge_base_id IS NULL)');
+      values.push(scope.knowledgeBaseId);
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM knowledge_local_documents WHERE ${clauses.join(' AND ')}
+         ORDER BY updated_at DESC LIMIT ?`,
+      )
+      .all(...values, limit) as Record<string, unknown>[];
+    return rows.map((row) => this.toHistoryRow(row));
+  }
+
+  /** 本地去重（§4）：按 owner + 哈希查最近一条历史文档，命中则复用，避免重复解析。 */
+  findHistoryDocumentByHash(ownerScope: string, fileHash: string): HistoryDocumentRow | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM knowledge_local_documents
+         WHERE owner_scope = ? AND file_hash = ?
+         ORDER BY updated_at DESC LIMIT 1`,
+      )
+      .get(ownerScope, fileHash) as Record<string, unknown> | undefined;
+    return row ? this.toHistoryRow(row) : undefined;
+  }
+
+  /** 历史缓存管理视图（轻量查询，不加载事实正文）。 */
+  listHistorySummaries(ownerScope: string, limit = 200): Array<{
+    fileId: string;
+    fileName: string;
+    filePath: string;
+    uploaded: boolean;
+    tianwenDocumentId?: string;
+    claimsCount: number;
+    updatedAt: number;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT file_id, file_name, file_path, uploaded, tianwen_document_id, file_missing, updated_at,
+                json_array_length(claims_json) AS claims_count
+         FROM knowledge_local_documents WHERE owner_scope = ?
+         ORDER BY updated_at DESC LIMIT ?`,
+      )
+      .all(ownerScope, limit) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      fileId: String(row.file_id),
+      fileName: String(row.file_name),
+      filePath: String(row.file_path),
+      uploaded: Boolean(row.uploaded),
+      tianwenDocumentId: row.tianwen_document_id === null
+        ? undefined
+        : (row.tianwen_document_id as string | undefined),
+      claimsCount: Number(row.claims_count ?? 0),
+      fileMissing: Boolean(row.file_missing),
+      updatedAt: Number(row.updated_at),
+    }));
+  }
+
+  /** 删除一条本地历史缓存（只删本地事实，不影响天问文档）。 */
+  deleteHistoryDocument(fileId: string, ownerScope: string): boolean {
+    const info = this.db
+      .prepare('DELETE FROM knowledge_local_documents WHERE file_id = ? AND owner_scope = ?')
+      .run(fileId, ownerScope);
+    return info.changes > 0;
+  }
+
+  /**
+   * 同路径旧任务失效（§11.4 文件检测后被修改 → 原检测结果失效）：
+   * 重新提交该路径审计时，旧哈希的活跃任务全部标记 failed + hash_changed，
+   * 面板只留最新任务（其哈希为当前内容）。已上传/失败/取消的任务不动。
+   * 返回失效条数。
+   */
+  supersedeJobsByPath(filePath: string, ownerScope: string): number {
+    const info = this.db
+      .prepare(
+        `UPDATE knowledge_audit_jobs
+         SET status = ?, error_code = ?, error_message = ?, updated_at = ?
+         WHERE owner_scope = ? AND file_path = ?
+           AND status NOT IN (?, ?, ?, ?)`,
+      )
+      .run(
+        Status.Failed,
+        'hash_changed',
+        '文件已有更新的检测任务，请使用最新一条',
+        now(),
+        ownerScope,
+        filePath,
+        Status.Uploaded,
+        Status.PartiallyUploaded,
+        Status.Failed,
+        Status.Cancelled,
+      );
+    return info.changes;
+  }
+
+  /**
+   * 删除一个本地任务（§11.2 从本次上传集合排除，保守对齐方案）：
+   * 任务行 + 该任务作为左右两侧参与的关系。
+   *
+   * 事实缓存按 §18「本地旧文件已删除：保留历史事实但降低证据可靠性」
+   * 保留并标注 fileMissing —— 旧知识继续参与后续比较；
+   * 彻底清除事实的唯一入口是 deleteHistoryDocument（本地知识缓存管理）。
+   */
+  deleteJob(jobId: string, ownerScope: string): boolean {
+    const job = this.getJob(jobId);
+    if (!job || job.ownerScope !== ownerScope) return false;
+    this.db.transaction(() => {
+      this.db
+        .prepare(
+          'DELETE FROM knowledge_audit_relations WHERE job_id = ? OR left_file_id = ? OR right_file_id = ?',
+        )
+        .run(jobId, jobId, jobId);
+      this.db.prepare('DELETE FROM knowledge_audit_jobs WHERE id = ?').run(jobId);
+      this.db
+        .prepare(
+          'UPDATE knowledge_local_documents SET file_missing = 1, updated_at = ? WHERE file_id = ? AND owner_scope = ?',
+        )
+        .run(now(), jobId, ownerScope);
+    })();
+    return true;
+  }
+
+  /** 上传成功后仅更新文档缓存的上传状态，不覆盖已提取事实。 */
+  markDocumentUploaded(fileId: string, tianwenDocumentId?: string): void {
+    this.db
+      .prepare(
+        'UPDATE knowledge_local_documents SET uploaded = 1, tianwen_document_id = ?, updated_at = ? WHERE file_id = ?',
+      )
+      .run(tianwenDocumentId ?? null, now(), fileId);
+  }
+
+  // —— relations ——
+
+  saveRelation(input: SaveRelationInput): void {
+    const timestamp = now();
+    this.db
+      .prepare(
+        `INSERT INTO knowledge_audit_relations (
+          relation_id, owner_scope, tenant_id, knowledge_base_id,
+          batch_id, job_id, left_file_id, right_file_id, right_is_history, right_file_name,
+          relation_type, confidence, subject, predicate, left_value, right_value,
+          scope_overlap, time_overlap, reason, recommendation,
+          left_evidence_json, right_evidence_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(relation_id) DO UPDATE SET
+          relation_type = excluded.relation_type,
+          confidence = excluded.confidence,
+          subject = excluded.subject,
+          predicate = excluded.predicate,
+          left_value = excluded.left_value,
+          right_value = excluded.right_value,
+          scope_overlap = excluded.scope_overlap,
+          time_overlap = excluded.time_overlap,
+          reason = excluded.reason,
+          recommendation = excluded.recommendation,
+          left_evidence_json = excluded.left_evidence_json,
+          right_evidence_json = excluded.right_evidence_json,
+          right_file_name = excluded.right_file_name,
+          updated_at = excluded.updated_at`,
+      )
+      .run(
+        input.relationId,
+        input.ownerScope,
+        input.tenantId ?? null,
+        input.knowledgeBaseId ?? null,
+        input.batchId,
+        input.jobId,
+        input.leftFileId,
+        input.rightFileId ?? null,
+        input.rightIsHistory ? 1 : 0,
+        input.rightFileName ?? null,
+        input.relationType,
+        input.confidence,
+        input.subject,
+        input.predicate,
+        input.leftValue ?? null,
+        input.rightValue ?? null,
+        input.scopeOverlap === undefined ? null : input.scopeOverlap ? 1 : 0,
+        input.timeOverlap ?? null,
+        input.reason ?? null,
+        input.recommendation,
+        JSON.stringify(input.leftEvidence),
+        JSON.stringify(input.rightEvidence),
+        timestamp,
+        timestamp,
+      );
+  }
+
+  listRelations(filter: { ownerScope: string; batchId?: string; jobId?: string; unresolvedOnly?: boolean }): RelationRow[] {
+    const clauses = ['owner_scope = ?'];
+    const values: unknown[] = [filter.ownerScope];
+    if (filter.batchId) {
+      clauses.push('batch_id = ?');
+      values.push(filter.batchId);
+    }
+    if (filter.jobId) {
+      clauses.push('job_id = ?');
+      values.push(filter.jobId);
+    }
+    if (filter.unresolvedOnly) {
+      clauses.push('resolved = 0');
+    }
+    const rows = this.db
+      .prepare(`SELECT * FROM knowledge_audit_relations WHERE ${clauses.join(' AND ')} ORDER BY created_at ASC`)
+      .all(...values) as Record<string, unknown>[];
+    return rows.map((row) => this.toRelationRow(row));
+  }
+
+  listUnresolvedRelations(filter: { ownerScope: string; batchId?: string }): RelationRow[] {
+    return this.listRelations({ ...filter, unresolvedOnly: true });
+  }
+
+  getRelation(relationId: string): RelationRow | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM knowledge_audit_relations WHERE relation_id = ?')
+      .get(relationId) as Record<string, unknown> | undefined;
+    return row ? this.toRelationRow(row) : undefined;
+  }
+
+  resolveRelation(relationId: string, action: KnowledgeDecisionAction, comment?: string): void {
+    this.db
+      .prepare(
+        `UPDATE knowledge_audit_relations
+         SET resolved = 1, resolved_action = ?, resolved_comment = ?, resolved_at = ?, updated_at = ?
+         WHERE relation_id = ?`,
+      )
+      .run(action, comment ?? null, now(), now(), relationId);
+  }
+
+  // —— 决策日志 ——
+
+  recordDecision(input: {
+    ownerScope: string;
+    batchId: string;
+    jobId: string;
+    fileId: string;
+    selected: boolean;
+    action: KnowledgeDecisionAction;
+    relatedFileIds?: string[];
+    comment?: string;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO knowledge_audit_actions (
+          decision_id, owner_scope, batch_id, job_id, file_id,
+          selected, action, related_file_ids_json, comment, decided_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        newId('dec'),
+        input.ownerScope,
+        input.batchId,
+        input.jobId,
+        input.fileId,
+        input.selected ? 1 : 0,
+        input.action,
+        JSON.stringify(input.relatedFileIds ?? []),
+        input.comment ?? null,
+        now(),
+        now(),
+      );
+  }
+
+  // —— 私有 ——
+
+  private getJobOrThrow(jobId: string): KnowledgeAuditJobRow {
+    const job = this.getJob(jobId);
+    if (!job) throw new Error(`knowledge audit job not found: ${jobId}`);
+    return job;
+  }
+
+  private toJobRow(row: Record<string, unknown>): KnowledgeAuditJobRow {
+    return {
+      jobId: String(row.id),
+      batchId: String(row.batch_id),
+      ownerScope: String(row.owner_scope),
+      tenantId: row.tenant_id === null ? undefined : (row.tenant_id as string | undefined),
+      knowledgeBaseId: row.knowledge_base_id === null ? undefined : (row.knowledge_base_id as string | undefined),
+      filePath: String(row.file_path),
+      fileName: String(row.file_name),
+      fileHash: String(row.file_hash),
+      fileMtimeMs: row.file_mtime_ms === null ? undefined : (row.file_mtime_ms as number | undefined),
+      sourceType: row.source_type as KnowledgeAuditSourceType,
+      status: row.status as KnowledgeAuditStatus,
+      selected: Boolean(row.selected),
+      uploaded: Boolean(row.uploaded),
+      tianwenDocumentId: row.tianwen_document_id === null ? undefined : (row.tianwen_document_id as string | undefined),
+      detectionTruncated: Boolean(row.detection_truncated),
+      parseCoverage: row.parse_coverage === null ? undefined : (row.parse_coverage as number | undefined),
+      parserVersion: row.parser_version === null ? undefined : (row.parser_version as string | undefined),
+      errorCode: row.error_code === null ? undefined : (row.error_code as string | undefined),
+      errorMessage: row.error_message === null ? undefined : (row.error_message as string | undefined),
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  private toHistoryRow(row: Record<string, unknown>): HistoryDocumentRow {
+    const knowledge: LocalDocumentKnowledge = {
+      fileId: String(row.file_id),
+      summary: String(row.summary),
+      keywords: parseJson<string[]>(String(row.keywords_json), []),
+      entities: parseJson<LocalDocumentKnowledge['entities']>(String(row.entities_json), []),
+      claims: parseJson<LocalDocumentKnowledge['claims']>(String(row.claims_json), []),
+      extractionMode: 'rules',
+      extractionConfidence: 0.6,
+      extractedAt: Number(row.extracted_at),
+    };
+    return {
+      fileId: String(row.file_id),
+      ownerScope: String(row.owner_scope),
+      tenantId: row.tenant_id === null ? undefined : (row.tenant_id as string | undefined),
+      knowledgeBaseId: row.knowledge_base_id === null ? undefined : (row.knowledge_base_id as string | undefined),
+      filePath: String(row.file_path),
+      fileName: String(row.file_name),
+      fileHash: String(row.file_hash),
+      fileMtimeMs: row.file_mtime_ms === null ? undefined : (row.file_mtime_ms as number | undefined),
+      title: row.title === null ? undefined : (row.title as string | undefined),
+      knowledge,
+      uploaded: Boolean(row.uploaded),
+      tianwenDocumentId: row.tianwen_document_id === null ? undefined : (row.tianwen_document_id as string | undefined),
+      fileMissing: Boolean(row.file_missing),
+    };
+  }
+
+  private toRelationRow(row: Record<string, unknown>): RelationRow {
+    return {
+      relationId: String(row.relation_id),
+      batchId: String(row.batch_id),
+      jobId: String(row.job_id),
+      leftFileId: String(row.left_file_id),
+      rightFileId: row.right_file_id === null ? undefined : (row.right_file_id as string | undefined),
+      rightIsHistory: Boolean(row.right_is_history),
+      rightFileName: row.right_file_name === null ? undefined : (row.right_file_name as string | undefined),
+      relationType: row.relation_type as KnowledgeRelationType,
+      confidence: Number(row.confidence),
+      subject: String(row.subject),
+      predicate: String(row.predicate),
+      leftValue: row.left_value === null ? undefined : (row.left_value as string | undefined),
+      rightValue: row.right_value === null ? undefined : (row.right_value as string | undefined),
+      scopeOverlap: row.scope_overlap === null ? undefined : Boolean(row.scope_overlap),
+      timeOverlap: (row.time_overlap === null ? undefined : (row.time_overlap as 'yes' | 'no' | 'uncertain')),
+      reason: row.reason === null ? undefined : (row.reason as string | undefined),
+      recommendation: row.recommendation as KnowledgeJudgeRecommendation,
+      leftEvidence: parseJson<KnowledgeEvidenceView[]>(String(row.left_evidence_json), []),
+      rightEvidence: parseJson<KnowledgeEvidenceView[]>(String(row.right_evidence_json), []),
+      resolved: Boolean(row.resolved),
+      resolvedAction: row.resolved_action === null ? undefined : (row.resolved_action as KnowledgeDecisionAction),
+      resolvedComment: row.resolved_comment === null ? undefined : (row.resolved_comment as string | undefined),
+    };
+  }
+}

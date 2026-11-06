@@ -94,6 +94,7 @@ import type {
   KitSkillMetadata,
   ResolvedKitCapabilities,
 } from '../shared/kit/constants';
+import { type KnowledgeAuditChangedEvent,KnowledgeAuditIpc } from '../shared/knowledgeAudit/constants';
 import { LibraryIpc } from '../shared/library/constants';
 import type {
   LibraryArtifactCandidate,
@@ -292,7 +293,8 @@ contextBridge.exposeInMainWorld('electron', {
     getBindStatus: () => ipcRenderer.invoke(TianwenIpc.GetBindStatus),
     listKnowledgeBases: () => ipcRenderer.invoke(TianwenIpc.ListKnowledgeBases),
     createKnowledgeBase: (name: string) => ipcRenderer.invoke(TianwenIpc.CreateKnowledgeBase, name),
-    uploadFile: (filePath: string) => ipcRenderer.invoke(TianwenIpc.UploadFile, filePath),
+    // uploadFile 已移除：天问上传改由 knowledgeAudit.uploadSelected 统一接管
+    // （入云前本地审计，开发方案 §16.1）。
     selectKbUploadFiles: () => ipcRenderer.invoke(TianwenIpc.SelectKbUploadFiles),
     selectKbUploadFolder: () => ipcRenderer.invoke(TianwenIpc.SelectKbUploadFolder),
     search: (request: any) => ipcRenderer.invoke(TianwenIpc.Search, request),
@@ -318,6 +320,33 @@ contextBridge.exposeInMainWorld('electron', {
     getKbWikiStats: (kbId: string) => ipcRenderer.invoke(TianwenIpc.GetKbWikiStats, kbId),
     getKbWikiLog: (request: any) => ipcRenderer.invoke(TianwenIpc.GetKbWikiLog, request),
     getKbWikiGraph: (request: any) => ipcRenderer.invoke(TianwenIpc.GetKbWikiGraph, request),
+  },
+  // —— 入云前本地知识审计 ——
+  knowledgeAudit: {
+    submit: (filePath: string) => ipcRenderer.invoke(KnowledgeAuditIpc.Submit, filePath),
+    submitBatch: (request: { filePaths: string[]; sourceType: string }) =>
+      ipcRenderer.invoke(KnowledgeAuditIpc.SubmitBatch, request),
+    list: (filter: { batchId?: string }) => ipcRenderer.invoke(KnowledgeAuditIpc.List, filter),
+    get: (jobId: string) => ipcRenderer.invoke(KnowledgeAuditIpc.Get, jobId),
+    resolve: (request: { relationId: string; action: string; comment?: string }) =>
+      ipcRenderer.invoke(KnowledgeAuditIpc.Resolve, request),
+    selectUploads: (request: { batchId: string; selections: Array<{ jobId: string; selected: boolean }> }) =>
+      ipcRenderer.invoke(KnowledgeAuditIpc.SelectUploads, request),
+    uploadSelected: (request: { batchId: string; fileIds: string[] }) =>
+      ipcRenderer.invoke(KnowledgeAuditIpc.UploadSelected, request),
+    retry: (jobId: string) => ipcRenderer.invoke(KnowledgeAuditIpc.Retry, jobId),
+    cancel: (jobId: string) => ipcRenderer.invoke(KnowledgeAuditIpc.Cancel, jobId),
+    deleteJob: (jobId: string) => ipcRenderer.invoke(KnowledgeAuditIpc.DeleteJob, jobId),
+    listHistory: () => ipcRenderer.invoke(KnowledgeAuditIpc.ListHistory),
+    deleteHistoryDocument: (fileId: string) =>
+      ipcRenderer.invoke(KnowledgeAuditIpc.DeleteHistoryDocument, fileId),
+    onChanged: (callback: (payload: KnowledgeAuditChangedEvent) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, payload: KnowledgeAuditChangedEvent) => {
+        callback(payload);
+      };
+      ipcRenderer.on(KnowledgeAuditIpc.Changed, handler);
+      return () => ipcRenderer.removeListener(KnowledgeAuditIpc.Changed, handler);
+    },
   },
   kits: {
     fetchStore: () => ipcRenderer.invoke('kits:fetchStore'),
