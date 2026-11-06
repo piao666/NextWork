@@ -3501,6 +3501,14 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         dataUrls: options?.dataUrls,
       },
     }));
+    // 天问知识库自动入库 hook（能力二）：文件添加时异步上传，不阻塞 UI。
+    // 失败静默（TianwenUploadPrompt 组件会在对话流中显示状态）。
+    if (!options?.isImage && !options?.isDirectory) {
+      const electronAPI = window.electron;
+      electronAPI?.tianwen?.uploadFile?.(filePath).catch(() => {
+        // 静默失败：用户未绑定或网络错误不影响正常使用
+        });
+    }
   }, [dispatch, draftKey]);
 
   const addImageAttachmentFromDataUrl = useCallback((name: string, dataUrl: string) => {

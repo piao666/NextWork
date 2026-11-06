@@ -145,6 +145,7 @@ import type {
   SkinGetActiveResponse,
   SkinListResponse,
 } from '../shared/skin/types';
+import { TianwenIpc } from '../shared/tianwen/constants';
 import { NimQrLoginIpc } from './ipcHandlers/nimQrLogin';
 import { OpenClawSessionIpc } from './openclawSession/constants';
 import { OpenClawSessionPolicyIpc } from './openclawSessionPolicy/constants';
@@ -270,6 +271,53 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.on(McpIpcChannel.Changed, handler);
       return () => ipcRenderer.removeListener(McpIpcChannel.Changed, handler);
     },
+  },
+  // —— 天问知识库 ——
+  tianwen: {
+    getConfig: () => ipcRenderer.invoke(TianwenIpc.GetConfig),
+    connect: (baseUrl?: string) => ipcRenderer.invoke(TianwenIpc.Connect, baseUrl),
+    configure: (config: any) => ipcRenderer.invoke(TianwenIpc.Configure, config),
+    completeBinding: (config: any) => ipcRenderer.invoke(TianwenIpc.CompleteBinding, config),
+    clearConfig: () => ipcRenderer.invoke(TianwenIpc.ClearConfig),
+    checkAuthConfig: (baseUrl?: string) => ipcRenderer.invoke(TianwenIpc.CheckAuthConfig, baseUrl),
+    sendSmsCode: (phone: string) => ipcRenderer.invoke(TianwenIpc.SendSmsCode, phone),
+    phoneLogin: (phone: string, code: string) => ipcRenderer.invoke(TianwenIpc.PhoneLogin, phone, code),
+    phoneLoginConfirm: (preLoginToken: string, deptId: number, phone: string) =>
+      ipcRenderer.invoke(TianwenIpc.PhoneLoginConfirm, preLoginToken, deptId, phone),
+    getTenants: (jwt: string) => ipcRenderer.invoke(TianwenIpc.GetTenants, jwt),
+    switchTenant: (jwt: string, tenantId: number | string) =>
+      ipcRenderer.invoke(TianwenIpc.SwitchTenant, jwt, tenantId),
+    resetApiKey: (jwt: string, tenantId: string | number) =>
+      ipcRenderer.invoke(TianwenIpc.ResetApiKey, jwt, tenantId),
+    getBindStatus: () => ipcRenderer.invoke(TianwenIpc.GetBindStatus),
+    listKnowledgeBases: () => ipcRenderer.invoke(TianwenIpc.ListKnowledgeBases),
+    createKnowledgeBase: (name: string) => ipcRenderer.invoke(TianwenIpc.CreateKnowledgeBase, name),
+    uploadFile: (filePath: string) => ipcRenderer.invoke(TianwenIpc.UploadFile, filePath),
+    selectKbUploadFiles: () => ipcRenderer.invoke(TianwenIpc.SelectKbUploadFiles),
+    selectKbUploadFolder: () => ipcRenderer.invoke(TianwenIpc.SelectKbUploadFolder),
+    search: (request: any) => ipcRenderer.invoke(TianwenIpc.Search, request),
+    buildDocumentLink: (documentId: string) => ipcRenderer.invoke(TianwenIpc.BuildDocumentLink, documentId),
+    // —— 知识库浏览（能力四）——
+    getKbDetail: (kbId: string) => ipcRenderer.invoke(TianwenIpc.GetKbDetail, kbId),
+    listKbDocuments: (request: any) => ipcRenderer.invoke(TianwenIpc.ListKbDocuments, request),
+    getKbDocument: (documentId: string) => ipcRenderer.invoke(TianwenIpc.GetKbDocument, documentId),
+    listKbDocumentChunks: (documentId: string, page?: number, pageSize?: number) =>
+      ipcRenderer.invoke(TianwenIpc.ListKbDocumentChunks, documentId, page, pageSize),
+    listKbTags: (kbId: string) => ipcRenderer.invoke(TianwenIpc.ListKbTags, kbId),
+    downloadKbDocument: (documentId: string, fileName?: string) =>
+      ipcRenderer.invoke(TianwenIpc.DownloadKbDocument, documentId, fileName),
+    previewKbDocument: (documentId: string) =>
+      ipcRenderer.invoke(TianwenIpc.PreviewKbDocument, documentId),
+    getKbWikiIndex: (kbId: string, options?: { types?: string[]; limit?: number; cursor?: string }) =>
+      ipcRenderer.invoke(TianwenIpc.GetKbWikiIndex, kbId, options),
+    listKbWikiPages: (request: any) => ipcRenderer.invoke(TianwenIpc.GetKbWikiPageList, request),
+    getKbWikiPage: (kbId: string, slug: string) =>
+      ipcRenderer.invoke(TianwenIpc.GetKbWikiPage, kbId, slug),
+    searchKbWiki: (kbId: string, query: string) =>
+      ipcRenderer.invoke(TianwenIpc.SearchKbWiki, kbId, query),
+    getKbWikiStats: (kbId: string) => ipcRenderer.invoke(TianwenIpc.GetKbWikiStats, kbId),
+    getKbWikiLog: (request: any) => ipcRenderer.invoke(TianwenIpc.GetKbWikiLog, request),
+    getKbWikiGraph: (request: any) => ipcRenderer.invoke(TianwenIpc.GetKbWikiGraph, request),
   },
   kits: {
     fetchStore: () => ipcRenderer.invoke('kits:fetchStore'),

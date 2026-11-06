@@ -16,6 +16,27 @@
 @tailwind components;
 @tailwind utilities;
 
+/*
+ * 鼠标点击不显示浏览器默认焦点框（黑框/白框）：
+ * - 第一条：非键盘焦点（鼠标点击）一律去 outline——Electron 中焦点会残留
+ *   （例如点击侧栏分组后打开右侧弹层/抽屉），默认 outline 会把无关元素框住。
+ * - 第二条：tabindex 容器（侧栏 agent/task 树节点是 div[role=treeitem]）在
+ *   Chromium 中鼠标点击也可能命中 :focus-visible（默认焦点环渲染为白色内环，
+ *   即用户看到的「白框」）。对 div/span 等容器元素彻底禁用；button/input/a
+ *   的 :focus-visible 保留（键盘导航的可达性指示，鼠标点击本就不会命中）。
+ * 输入框的自定义 focus 边框（Tailwind focus:border-primary 等）不受影响。
+ */
+*:focus:not(:focus-visible) {
+  outline: none;
+}
+
+div:focus,
+div:focus-visible,
+span:focus,
+span:focus-visible {
+  outline: none !important;
+}
+
 /* 数字员工 · 我的员工 → 技能 tab：技能卡片背景钉成 #0F1117，搜索输入框钉成 #1B1D27 / #242731 边框（仅深色，浅色不动）。
    用外层 wrapper 作用域，避免影响 AgentSkillSelector 在创建弹窗/编辑面板的同款卡片。 */
 .dark .my-employee-skill-picker .group {

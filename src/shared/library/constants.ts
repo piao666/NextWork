@@ -10,6 +10,8 @@ export type LibraryItemKind = typeof LibraryItemKind[keyof typeof LibraryItemKin
 export const LibrarySourceFilter = {
   Local: 'local',
   Cloud: 'cloud',
+  /** 天问知识库（能力四）。 */
+  Knowledge: 'knowledge',
 } as const;
 export type LibrarySourceFilter = typeof LibrarySourceFilter[keyof typeof LibrarySourceFilter];
 

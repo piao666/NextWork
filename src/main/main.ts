@@ -259,6 +259,7 @@ import {
 import { registerSessionDiagnosticsHandlers } from './ipcHandlers/sessionDiagnostics';
 import { registerSiteIpcHandlers } from './ipcHandlers/site';
 import { registerSkillHandlers, registerSkillWorkshopHandlers } from './ipcHandlers/skills';
+import { registerTianwenHandlers } from './ipcHandlers/tianwen';
 import { LibraryIndexService } from './library/libraryIndexService';
 import { registerLibraryIpcHandlers } from './library/libraryIpc';
 import { LibraryLocalStore } from './library/libraryLocalStore';
@@ -592,6 +593,8 @@ import {
   setSystemProxyEnabled,
 } from './libs/systemProxy';
 import { isBlankPngBuffer } from './libs/thumbnailBlankDetect';
+import { createTianwenAutoConnector } from './libs/tianwen/tianwenAutoConnect';
+import { getTianwenConfig } from './libs/tianwen/tianwenConfigStore';
 import { migrateLegacyUserDataToCurrentApp } from './libs/userDataMigration';
 import { getLogFilePath, getRecentMainLogEntries, initLogger } from './logger';
 import { clearDingtalkToken } from './mcp/dingtalkTokenStore';
@@ -3104,6 +3107,8 @@ const ensureOpenClawTokenProxyConfigApplied = (): Promise<boolean> => {
 const getCurrentOwnerUser = (): Record<string, unknown> | null => {
   try {
     const store = getStore();
+    const tokens = store.get<{ accessToken?: string }>('auth_tokens');
+    if (!tokens?.accessToken?.trim()) return null;
     const authUser = store.get<Record<string, unknown>>(AUTH_USER_STORE_KEY) ?? null;
     if (authUser) return authUser;
     // 旧登录通道（多企业短信登录）只往 kv 的 user_config.userInfo 写登录态、不写
@@ -4978,6 +4983,7 @@ const getMcpRuntime = (): McpRuntime => {
   if (!mcpRuntime) {
     mcpRuntime = new McpRuntime({
       getStore,
+      getAccountOwnerKey: getCurrentOwnerAccountKey,
       syncOpenClawConfig,
       // Persisted bridge secret: it reaches the engine as
       // LOBSTER_MCP_BRIDGE_SECRET and is substituted into the resolved
@@ -6686,11 +6692,45 @@ if (!gotTheLock) {
   });
 
   // IPC 处理程序
+  const tianwenAutoConnector = createTianwenAutoConnector({
+    getStore: () => getStore(),
+    getAccountOwnerKey: getCurrentOwnerAccountKey,
+    syncOpenClawConfig,
+  });
+
+  const syncTianwenAfterAccountChange = (previousOwnerKey: string): void => {
+    const nextOwnerKey = getCurrentOwnerAccountKey();
+    if (previousOwnerKey === nextOwnerKey) return;
+
+    try {
+      const previousConfig = getTianwenConfig(getStore(), previousOwnerKey);
+      const nextConfig = getTianwenConfig(getStore(), nextOwnerKey);
+      const tianwenWasOrIsConnected = Boolean(
+        (previousConfig?.apiKey && previousConfig.kbId)
+        || (nextConfig?.apiKey && nextConfig.kbId),
+      );
+      if (!tianwenWasOrIsConnected) return;
+
+      void syncOpenClawConfig({
+        reason: 'tianwen:account-changed',
+        restartGatewayIfRunning: true,
+        expectedImpact: OpenClawConfigImpact.Restart,
+      }).catch((error: unknown) => {
+        console.warn('[Tianwen] failed to sync OpenClaw config after account change:', error);
+      });
+    } catch (error) {
+      console.warn('[Tianwen] failed to reconcile config after account change:', error);
+    }
+  };
+
   ipcMain.handle('store:get', (_event, key) => {
     return getStore().get(key);
   });
 
   ipcMain.handle('store:set', async (_event, key, value) => {
+    const previousOwnerKey = key === AUTH_USER_STORE_KEY
+      ? getCurrentOwnerAccountKey()
+      : null;
     const previousAppConfig = key === 'app_config'
       ? getStore().get<AppConfigSettings>('app_config')
       : undefined;
@@ -6703,6 +6743,12 @@ if (!gotTheLock) {
       ? getStore().get<{ apiKey?: string; apiUrl?: string }>('newapi_config')
       : undefined;
     getStore().set(key, value);
+    if (previousOwnerKey) {
+      syncTianwenAfterAccountChange(previousOwnerKey);
+    }
+    if (key === AUTH_USER_STORE_KEY || key === 'auth_tokens') {
+      tianwenAutoConnector.schedule(`store:${key}`);
+    }
     if (key === 'app_config') {
       const nextAppConfig = value as AppConfigSettings | undefined;
       const previousNotificationSettings = normalizeNotificationSettings(
@@ -7116,6 +7162,7 @@ if (!gotTheLock) {
    */
   const saveAuthTokens = (accessToken: string, refreshToken: string) => {
     getStore().set('auth_tokens', { accessToken, refreshToken });
+    tianwenAutoConnector.schedule('auth:tokens-saved');
   };
 
   const clearAuthTokens = () => {
@@ -7133,7 +7180,10 @@ if (!gotTheLock) {
 
   const saveAuthUser = (user: Record<string, unknown>) => {
     try {
+      const previousOwnerKey = getCurrentOwnerAccountKey();
       getStore().set(AUTH_USER_STORE_KEY, user);
+      syncTianwenAfterAccountChange(previousOwnerKey);
+      tianwenAutoConnector.schedule('auth:user-saved');
     } catch (error) {
       console.warn('[Auth] failed to save auth user for attribution:', error);
     }
@@ -11960,6 +12010,15 @@ if (!gotTheLock) {
   });
 
   registerMcpHandlers({ getMcpRuntime, syncOpenClawConfig });
+
+  // 天问知识库集成：IPC handler 注册（能力一/二/三）
+  registerTianwenHandlers({
+    getStore: () => getStore(),
+    getAccountOwnerKey: getCurrentOwnerAccountKey,
+    connectCurrentUser: tianwenAutoConnector.connectCurrentUser,
+    syncOpenClawConfig,
+  });
+  tianwenAutoConnector.schedule('startup-session-restore');
 
   registerDshHandlers({
     getStore: () => getStore(),
