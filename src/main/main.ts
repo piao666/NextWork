@@ -306,6 +306,7 @@ import {
 } from './libs/agentEngine/directCoworkClassify';
 import {
   type ClassificationRuleHit,
+  isLightInteractionShaped,
   isLongTaskShaped,
   isShortAnaphoraShaped,
   matchClassificationRules,
@@ -13307,8 +13308,12 @@ if (sessionAgentId !== 'main') {
         // 与引擎侧同构（详见 openclawRuntimeAdapter 的 longTaskShapeHit 段：
         // 分类器正常返回 writing:draft/simple 掐死 PPT 升档的 09-26 台账实证）。
         const longTaskShapeHit = isLongTaskShaped(prompt);
+        // 继承臂的轻交互否决与引擎侧逐字同构（2026-10-03 报障：跑完重活后问
+        // 「今天星期几」+ 分类器超时 → 继承 strong → 强档答一句话）。B1 审计补齐：
+        // 设计 §4.1 要求两侧同改，此前 Direct 侧漏了这一位。
         const nullTierFallback = !classification && !classifyRuleHit
-          && (longTaskShapeHit || nullInheritedTier === 'strong');
+          && (longTaskShapeHit
+              || (nullInheritedTier === 'strong' && !isLightInteractionShaped(prompt)));
         const wantsStrongTierForTurn = wantsStrongTier || nullTierFallback || longTaskShapeHit
           || classifyRuleHit?.tierFloor === 'strong';
         if (
