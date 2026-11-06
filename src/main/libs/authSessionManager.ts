@@ -341,7 +341,11 @@ export class AuthSessionManager {
 
       // 401 与已知业务码立即判定终态；403 语义上同为「凭证被拒」，但可能来自网关层
       // 的偶发抖动，故累计到阈值才升级（阈值理由见常量声明处）。
-      const invalidRefreshToken = errorCode === 400 && body?.msg === '无效的刷新令牌';
+      // The refresh-token endpoint uses business code 400 for an invalid token.
+      // Other 400 responses (for example a missing parameter) are not evidence
+      // that the user's session expired.
+      const invalidRefreshToken = errorCode === 400
+        && (body?.msg === '无效的刷新令牌' || body?.message === '无效的刷新令牌');
       const rejectedByServer = invalidRefreshToken || response.status === 401
         || response.status === 403
         || (errorCode !== undefined && TERMINAL_REFRESH_ERROR_CODES.has(errorCode));
@@ -375,7 +379,6 @@ export class AuthSessionManager {
         : AuthRefreshFailureKind.Network;
       this.options.log?.warn(
         `[Auth] token refresh failed (reason: ${reason}, kind: ${failureKind})`,
-        error,
       );
       return {
         outcome: AuthRefreshOutcome.TransientFailure,

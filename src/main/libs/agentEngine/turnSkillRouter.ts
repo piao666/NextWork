@@ -2,6 +2,11 @@ import { net } from 'electron';
 
 import type { TurnSkillIndexEntry } from '../../../shared/skillRouting';
 import { resolveClassifyFallbackModels } from './directCoworkClassify';
+import {
+  type SkillRouteAttempt,
+  SkillRouteStage,
+  SkillRouteStatus,
+} from './skillRouteDiagnostics';
 
 export type { TurnSkillIndexEntry } from '../../../shared/skillRouting';
 
@@ -35,6 +40,15 @@ export type RouteTurnSkillOptions = {
   extraBody?: Record<string, unknown>;
   timeoutMs?: number;
   fetchFn?: typeof net.fetch;
+  /**
+   * 只读观测回调（默认不传 = 行为与加此参数前**逐字节相同**）。
+   *
+   * 用于 Native Trace 记录每段的状态/失败原因/耗时。约束：
+   *   - 只读：回调内不得修改任何路由状态；
+   *   - 不抛：回调自身异常会被吞掉（观测失败不能把路由搞挂）；
+   *   - 不改变返回值：传与不传，函数返回值必须完全一致。
+   */
+  onAttempt?: (attempt: SkillRouteAttempt) => void;
 };
 
 export type ShortlistTurnSkillsOptions = Omit<RouteTurnSkillOptions, 'candidates'> & {
@@ -44,6 +58,30 @@ export type ShortlistTurnSkillsOptions = Omit<RouteTurnSkillOptions, 'candidates
 const DEFAULT_ROUTE_TIMEOUT_MS = 2_500;
 const MAX_CANDIDATES = 3;
 const MAX_DESCRIPTION_CHARS = 320;
+
+/**
+ * Stage2「空终选」的兜底来源标记（判别式，按仓库约定用 `as const` 常量）。
+ *
+ * Stage2 是终审：模型看过 ≤3 个候选后回 `{"skillId":null}` —— 这是**合法判决**，
+ * 与「请求失败 / 超时 / 返不出 JSON」不是一回事（见 `requestRouterJsonOnce` 的
+ * 注释）。但 2026-11-02 的 P3 全量跑（34 组 / 74 轮）里，「Stage1 召回到候选、
+ * Stage2 却判空」的形态出现了两次：O08/T1（`["docx","pdf"]` → `[]`，Stage2
+ * status=no_match）与 E04/T2（`["pptx"]` → `[]`，Stage2 实际是**超时**，属于
+ * 「上游坏了」，不在本兜底的覆盖范围内）。终选为空时 adapter 会下发
+ * `skillFilter: []`，Gateway 把它读成「本轮不要技能」，模型反而看到全量技能目录
+ * —— 正是两段式路由想避免的形态。
+ *
+ * 触发条件只有一条：**Stage1 召回非空 + Stage2 合法回空**。请求失败 / 超时 /
+ * JSON 不成形一律不兜底 —— 那是上游坏了，兜底会把「静默错误」变成「错误路由」，
+ * 更难发现。
+ */
+export const TurnSkillRouteFallback = {
+  Stage2Empty: 'stage2_empty',
+} as const;
+export type TurnSkillRouteFallback = typeof TurnSkillRouteFallback[keyof typeof TurnSkillRouteFallback];
+
+/** 兜底接管时写进 trace 的 errorClass（status 仍是 `no_match`，两者合起来读）。 */
+const STAGE2_EMPTY_FALLBACK_ERROR_CLASS = 'stage2_empty_fallback';
 
 /**
  * 兜底腿的最小剩余预算。低于它就不再开下一腿。
@@ -142,6 +180,10 @@ type RouterAttempt = {
   model: string;
   /** 诊断用：失败原因的粗分类，写进下面的 warn 日志。 */
   failure?: string;
+  /** 只读观测：这一腿的传输层状态（成功解析出 JSON 时恒为 `ok`）。 */
+  status: SkillRouteStatus;
+  httpStatus: number | null;
+  errorClass: string | null;
 };
 
 /** 单腿请求。超时预算由调用方传入（剩余预算，不是每腿都全额）。 */
@@ -181,7 +223,15 @@ async function requestRouterJsonOnce(
       // 块注释）。2026-10-28 起这里还有第二个用途：**网关拒绝这个模型**（下线 /
       // 无权 / 限流）是换兜底腿的最强信号，所以要标 retryable。
       console.warn('[SkillRouter] router request returned', response.status, '; treating as no match.', `model=${model}`);
-      return { parsed: null, retryable: true, model, failure: `http-${response.status}` };
+      return {
+        parsed: null,
+        retryable: true,
+        model,
+        failure: `http-${response.status}`,
+        status: SkillRouteStatus.RequestError,
+        httpStatus: response.status,
+        errorClass: `http_${response.status}`,
+      };
     }
     const payload = await response.json() as {
       choices?: Array<{ message?: { content?: unknown; reasoning_content?: unknown } }>;
@@ -194,12 +244,22 @@ async function requestRouterJsonOnce(
     // 200 但捞不出 JSON：模型活着，是这腿答得不成形。换腿有实际收益（另一个
     // 模型往往能吐干净 JSON），所以也标 retryable —— 仍然受剩余预算约束。
     return parsed
-      ? { parsed, retryable: false, model }
+      ? {
+          parsed,
+          retryable: false,
+          model,
+          status: SkillRouteStatus.Ok,
+          httpStatus: response.status,
+          errorClass: null,
+        }
       : {
           parsed: null,
           retryable: true,
           model,
           failure: `no-json content=${JSON.stringify(content).slice(0, 200)}`,
+          status: SkillRouteStatus.InvalidJson,
+          httpStatus: response.status,
+          errorClass: 'no_json',
         };
   } catch (error) {
     // ⚠️ 这里必须留痕。2026-10-21 查「我是谁？我有企业管理权限吗？」答不出来时，
@@ -214,7 +274,17 @@ async function requestRouterJsonOnce(
     // 剩余预算（换腿也只会被立刻 abort），要么是整条上游不通（换哪个模型都一样），
     // 两种情况都只能白烧一条请求。
     console.warn('[SkillRouter] router request failed; treating as no match.', `model=${model}`, error);
-    return { parsed: null, retryable: false, model, failure: 'threw' };
+    const aborted = error instanceof Error
+      && (error.name === 'AbortError' || /abort/i.test(error.message));
+    return {
+      parsed: null,
+      retryable: false,
+      model,
+      failure: 'threw',
+      status: aborted ? SkillRouteStatus.Timeout : SkillRouteStatus.RequestError,
+      httpStatus: null,
+      errorClass: aborted ? 'timeout' : 'network',
+    };
   } finally {
     clearTimeout(timer);
   }
@@ -231,13 +301,34 @@ async function requestRouterJsonOnce(
  *    并发反而会把三条请求同时压到网关（技能路由本来就与分类器抢上游）。
  * 3. **有效判决立即返回**（含空判决），不因「结果为空」继续换腿。
  */
+type RouterOutcome = {
+  parsed: Record<string, unknown> | null;
+  /** 没有拿到有效判决时，最后一次失败属于哪一类（供 trace 区分异常）。 */
+  status: SkillRouteStatus;
+  httpStatus: number | null;
+  errorClass: string | null;
+};
+
+/** 观测回调出口。回调异常永远不能影响路由（吞掉、不计数）。 */
+function emitAttempt(
+  options: { onAttempt?: (attempt: SkillRouteAttempt) => void },
+  attempt: SkillRouteAttempt,
+): void {
+  try {
+    options.onAttempt?.(attempt);
+  } catch {
+    // 只读观测失败不是路由失败。
+  }
+}
+
 async function requestRouterJson(
   options: Omit<RouteTurnSkillOptions, 'candidates'>,
   systemPrompt: string,
   input: Record<string, unknown>,
-): Promise<Record<string, unknown> | null> {
+): Promise<RouterOutcome> {
   const deadline = Date.now() + (options.timeoutMs ?? DEFAULT_ROUTE_TIMEOUT_MS);
   const legs = resolveSkillRouteLegs(options);
+  let last: RouterAttempt | null = null;
   for (const [index, model] of legs.entries()) {
     const remaining = deadline - Date.now();
     // 第一腿无论如何都要发（remaining <= 0 只可能是调用方给了个荒谬的
@@ -247,7 +338,7 @@ async function requestRouterJson(
         '[SkillRouter] classify legs exhausted their shared budget; skipping remaining fallback legs.',
         `tried=${legs.slice(0, index).join(',')} remaining=${remaining}ms`,
       );
-      return null;
+      break;
     }
     const attempt = await requestRouterJsonOnce(
       options,
@@ -256,8 +347,16 @@ async function requestRouterJson(
       systemPrompt,
       input,
     );
-    if (attempt.parsed) return attempt.parsed;
-    if (!attempt.retryable) return null;
+    last = attempt;
+    if (attempt.parsed) {
+      return {
+        parsed: attempt.parsed,
+        status: SkillRouteStatus.Ok,
+        httpStatus: attempt.httpStatus,
+        errorClass: attempt.errorClass,
+      };
+    }
+    if (!attempt.retryable) break;
     if (index < legs.length - 1) {
       console.warn(
         '[SkillRouter] leg failed; trying the next classifier leg.',
@@ -265,13 +364,29 @@ async function requestRouterJson(
       );
     }
   }
-  return null;
+  return {
+    parsed: null,
+    status: last?.status ?? SkillRouteStatus.RequestError,
+    httpStatus: last?.httpStatus ?? null,
+    errorClass: last?.errorClass ?? 'no_leg',
+  };
 }
 
 export async function shortlistTurnSkills(
   options: ShortlistTurnSkillsOptions,
 ): Promise<TurnSkillIndexEntry[]> {
+  const startedAtMs = Date.now();
   if (!options.prompt.trim() || options.index.length === 0 || !options.port || !options.model.trim()) {
+    const emptyPool = options.index.length === 0;
+    emitAttempt(options, {
+      stage: SkillRouteStage.Shortlist,
+      status: emptyPool ? SkillRouteStatus.EmptyPool : SkillRouteStatus.GateSkipped,
+      httpStatus: null,
+      errorClass: emptyPool ? 'pool_empty' : 'gate:input',
+      candidateIds: [],
+      latencyMs: Date.now() - startedAtMs,
+      model: options.model,
+    });
     return [];
   }
   const index = options.index.map(entry => ({
@@ -279,24 +394,33 @@ export async function shortlistTurnSkills(
     name: entry.name.replace(/\s+/g, ' ').trim(),
     description: entry.description.replace(/\s+/g, ' ').trim().slice(0, MAX_DESCRIPTION_CHARS),
   }));
-  const parsed = await requestRouterJson(options, SHORTLIST_PROMPT, {
+  const outcome = await requestRouterJson(options, SHORTLIST_PROMPT, {
     request: options.prompt,
     skills: index,
   });
   // 空列表是「模型判无匹配」的唯一合法形态，必须与上面几种失败区分开：只有走到
-  // 这里、且 parsed 非 null，才说明短名单真的看过索引后回了空。
-  if (!Array.isArray(parsed?.candidateIds)) {
+  // 这里、且解析出了对象，才说明短名单真的看过索引后回了空。
+  if (!Array.isArray(outcome.parsed?.candidateIds)) {
     console.warn(
       '[SkillRouter] shortlist reply carried no candidateIds array; treating as no candidates.',
-      parsed === null ? '(no JSON parsed)' : JSON.stringify(parsed).slice(0, 200),
+      outcome.parsed === null ? '(no JSON parsed)' : JSON.stringify(outcome.parsed).slice(0, 200),
     );
+    emitAttempt(options, {
+      stage: SkillRouteStage.Shortlist,
+      status: outcome.parsed === null ? outcome.status : SkillRouteStatus.InvalidJson,
+      httpStatus: outcome.httpStatus,
+      errorClass: outcome.parsed === null ? outcome.errorClass : 'shape',
+      candidateIds: [],
+      latencyMs: Date.now() - startedAtMs,
+      model: options.model,
+    });
     return [];
   }
 
   const indexById = new Map(index.map(entry => [entry.id, entry]));
   const seen = new Set<string>();
   const candidates: TurnSkillIndexEntry[] = [];
-  for (const value of parsed.candidateIds) {
+  for (const value of outcome.parsed.candidateIds) {
     if (typeof value !== 'string' || seen.has(value)) continue;
     const entry = indexById.get(value);
     if (!entry) continue;
@@ -304,6 +428,19 @@ export async function shortlistTurnSkills(
     candidates.push(entry);
     if (candidates.length === MAX_CANDIDATES) break;
   }
+  emitAttempt(options, {
+    stage: SkillRouteStage.Shortlist,
+    status: candidates.length > 0
+      ? SkillRouteStatus.Ok
+      : (outcome.parsed.candidateIds.length > 0 ? SkillRouteStatus.InvalidChoice : SkillRouteStatus.NoMatch),
+    httpStatus: outcome.httpStatus,
+    errorClass: candidates.length > 0
+      ? null
+      : (outcome.parsed.candidateIds.length > 0 ? 'all_ids_outside_index' : null),
+    candidateIds: candidates.map(candidate => candidate.id),
+    latencyMs: Date.now() - startedAtMs,
+    model: options.model,
+  });
   return candidates;
 }
 
@@ -316,15 +453,192 @@ function validateSelection(
   return candidates.some(candidate => candidate.id === parsed.skillId) ? parsed.skillId : null;
 }
 
-export async function routeTurnSkill(options: RouteTurnSkillOptions): Promise<string | null> {
+/** Stage2 空终选兜底时参与「主格式」判定的 Office 格式技能键。 */
+const FALLBACK_FORMAT_SKILL_IDS = ['docx', 'pdf', 'pptx', 'xlsx'] as const;
+type FallbackFormatSkillId = typeof FALLBACK_FORMAT_SKILL_IDS[number];
+const FALLBACK_FORMAT_SKILL_ID_SET: ReadonlySet<string> = new Set(FALLBACK_FORMAT_SKILL_IDS);
+
+/**
+ * 题目里点名各格式的常见说法。
+ *
+ * 只用来给**已经在 shortlist 里**的候选排序：既不参与召回，也不会把没进候选的
+ * 格式塞进来。刻意**不**收 `文档` / `表格` 这类泛称 —— 「把表格里的数据做成 PDF」
+ * 里的「表格」说的是输入介质，收进来会把兜底引向 xlsx，比不兜底更糟。只认无歧义
+ * 的写法：扩展名、英文格式名、以及中文里格式专属的词（演示文稿 / 幻灯片 /
+ * 工作簿 / 电子表格）。
+ */
+const FALLBACK_FORMAT_PROMPT_PATTERNS: Record<FallbackFormatSkillId, RegExp> = {
+  docx: /(?:\.docx\b|docx\b|\bword\b)/i,
+  pdf: /(?:\.pdf\b|pdf\b)/i,
+  pptx: /(?:\.pptx?\b|pptx?\b|\bpowerpoint\b|演示文稿|幻灯片)/i,
+  xlsx: /(?:\.xlsx?\b|xlsx?\b|\bexcel\b|工作簿|电子表格)/i,
+};
+
+function toFallbackFormat(skillId: string): FallbackFormatSkillId | null {
+  const normalized = skillId.trim().toLowerCase();
+  return FALLBACK_FORMAT_SKILL_ID_SET.has(normalized)
+    ? normalized as FallbackFormatSkillId
+    : null;
+}
+
+/**
+ * 题目里点名到的格式，按**首次出现位置**排序（只返回真的点名了的格式）。
+ *
+ * 位置相同（都命中同一 index）时按固定表顺序稳定排序，保证同一输入永远得到同一
+ * 个答案（兜底必须可复现，否则 trace 对不上）。
+ */
+function formatsMentionedInPrompt(prompt: string): FallbackFormatSkillId[] {
+  return FALLBACK_FORMAT_SKILL_IDS
+    .map((format, position) => ({
+      format,
+      position,
+      at: prompt.search(FALLBACK_FORMAT_PROMPT_PATTERNS[format]),
+    }))
+    .filter(entry => entry.at >= 0)
+    .sort((left, right) => (
+      left.at === right.at ? left.position - right.position : (left.at < right.at ? -1 : 1)
+    ))
+    .map(entry => entry.format);
+}
+
+/**
+ * Stage2 空终选时的兜底候选。纯函数、不抛。
+ *
+ * 规则（与 task-3 对齐）：
+ * 1. 默认取 shortlist **第一项** —— Stage1 的输出已按相关性排序；
+ * 2. shortlist 里含两种以上 Office 格式（docx / pdf / pptx / xlsx）时，改按
+ *    「题目主格式顺序」取第一个：prompt 里先点到的格式优先（例如
+ *    「同时产出 Word 和 PDF 两个文件」→ docx）；
+ * 3. prompt 一个格式都没点名、或点到的格式不在候选里 → 退回规则 1。
+ *
+ * 形状异常的条目（id 非字符串 / 空白）直接跳过：兜底本身绝不能把这一轮打挂
+ * （fail-open 优先于兜底成功）。
+ */
+export function selectStage2EmptyFallbackCandidate(
+  candidates: readonly TurnSkillIndexEntry[],
+  prompt: string,
+): TurnSkillIndexEntry | null {
+  const usable = candidates.filter(candidate => (
+    typeof candidate?.id === 'string' && candidate.id.trim() !== ''
+  ));
+  if (usable.length === 0) return null;
+  const first = usable[0];
+  const officeCandidates = usable.filter(candidate => toFallbackFormat(candidate.id) !== null);
+  const formats = new Set(officeCandidates.map(candidate => toFallbackFormat(candidate.id)));
+  // 单格式（或没有 Office 格式）时不存在「主格式」之争，按 Stage1 相关性取第一项。
+  if (formats.size < 2) return first;
+  // 多格式且题面点名了格式：按题面顺序取第一个命中的候选；一个都没点名 / 点到的
+  // 不在候选里 → 退回 Stage1 的相关性第一项。
+  for (const format of formatsMentionedInPrompt(prompt)) {
+    const hit = officeCandidates.find(candidate => toFallbackFormat(candidate.id) === format);
+    if (hit) return hit;
+  }
+  return first;
+}
+
+/**
+ * Stage2 终选结果（`routeTurnSkill` 的诊断版）。
+ *
+ * 为什么另开一个导出、而不是把 `routeTurnSkill` 的返回类型改成对象：调用方
+ * （`openclawRuntimeAdapter` 的 `selectedSkillId = await routeTurnSkill(...)`）与
+ * 既有的 trace / 不变性测试都按 `string | null` 消费。只为了多一个兜底标记就把
+ * 「加兜底」升级成跨模块签名改造，代价和风险都不值得。所以两者并存：
+ *   - `routeTurnSkill` → `string | null`，**语义与改造前完全一致**（兜底结果也走
+ *     这条返回值，所以调用方不改也能拿到兜底后的 skillId）；
+ *   - `routeTurnSkillDecision` → 本对象，额外带兜底来源，供 trace / 日志 / 测试用。
+ * 兜底只影响「选中哪个 id」，不改变任何既有字段的含义。
+ */
+export type TurnSkillRouteDecision = {
+  skillId: string | null;
+  /** 空终选兜底的来源标记；只有 Stage2 合法回空且被兜底接管时出现。 */
+  fallback?: TurnSkillRouteFallback;
+  /** 同上，布尔形态：本次结果是否由 Stage2 空终选兜底产生。 */
+  stage2Empty?: boolean;
+};
+
+export async function routeTurnSkillDecision(
+  options: RouteTurnSkillOptions,
+): Promise<TurnSkillRouteDecision> {
+  const startedAtMs = Date.now();
   const candidates = options.candidates.slice(0, MAX_CANDIDATES);
   if (!options.prompt.trim() || candidates.length === 0 || !options.port || !options.model.trim()) {
-    return null;
+    const emptyPool = candidates.length === 0;
+    emitAttempt(options, {
+      stage: SkillRouteStage.Final,
+      status: emptyPool ? SkillRouteStatus.EmptyPool : SkillRouteStatus.GateSkipped,
+      httpStatus: null,
+      errorClass: emptyPool ? 'pool_empty' : 'gate:input',
+      selectedId: null,
+      latencyMs: Date.now() - startedAtMs,
+      model: options.model,
+    });
+    return { skillId: null };
   }
 
-  const parsed = await requestRouterJson(options, ROUTER_PROMPT, {
+  const outcome = await requestRouterJson(options, ROUTER_PROMPT, {
     request: options.prompt,
     candidates,
   });
-  return validateSelection(parsed, candidates);
+  const selected = validateSelection(outcome.parsed, candidates);
+  let status: SkillRouteStatus;
+  let errorClass: string | null = null;
+  if (outcome.parsed === null) {
+    status = outcome.status;
+    errorClass = outcome.errorClass;
+  } else if (outcome.parsed.skillId === null) {
+    status = SkillRouteStatus.NoMatch;
+  } else if (selected === null) {
+    status = SkillRouteStatus.InvalidChoice;
+    errorClass = 'id_outside_candidates';
+  } else {
+    status = SkillRouteStatus.Ok;
+  }
+  let decision: TurnSkillRouteDecision = { skillId: selected };
+  // ── Stage2 空终选兜底 ──────────────────────────────────────────────────
+  // 触发条件**只有一种**：Stage2 拿到了合法判决，判决是空，而 Stage1 已经召回了
+  // 非空候选。请求失败 / 超时 / JSON 不成形（`outcome.parsed === null`）一律不
+  // 兜底：那是上游坏了，这里兜底等于把「静默错误」变成「错误路由」。
+  // 越界 id（invalid_choice）同样不兜底：模型给了明确但非法的目标，说明它没糊涂
+  // 到「判空」，兜底反而会覆盖一个可诊断的错误。
+  if (outcome.parsed !== null && outcome.parsed.skillId === null) {
+    const fallbackCandidate = selectStage2EmptyFallbackCandidate(candidates, options.prompt);
+    if (fallbackCandidate) {
+      decision = {
+        skillId: fallbackCandidate.id,
+        fallback: TurnSkillRouteFallback.Stage2Empty,
+        stage2Empty: true,
+      };
+      // trace 侧的来源标注：status 保持 `no_match`（模型确实判了空），errorClass
+      // 说明这个 filter 是兜底来的 —— 别把这一轮读成「模型选中了它」。
+      errorClass = STAGE2_EMPTY_FALLBACK_ERROR_CLASS;
+      console.warn(
+        '[SkillRouter] stage2 returned no selection; falling back to a shortlisted candidate.',
+        `fallback=${TurnSkillRouteFallback.Stage2Empty}`,
+        `selected=${fallbackCandidate.id}`,
+        `candidates=${candidates.map(candidate => candidate.id).join(',')}`,
+      );
+    }
+  }
+  emitAttempt(options, {
+    stage: SkillRouteStage.Final,
+    status,
+    httpStatus: outcome.httpStatus,
+    errorClass,
+    selectedId: decision.skillId,
+    latencyMs: Date.now() - startedAtMs,
+    model: options.model,
+  });
+  return decision;
+}
+
+/**
+ * 兼容入口：终选结果只取 id。
+ *
+ * 返回值语义与加兜底前逐字节一致（`string | null`），只是「Stage1 有候选 +
+ * Stage2 合法回空」这一格现在会给出兜底 id 而不是 null。需要看兜底来源的调用方
+ * 用 `routeTurnSkillDecision`。
+ */
+export async function routeTurnSkill(options: RouteTurnSkillOptions): Promise<string | null> {
+  const decision = await routeTurnSkillDecision(options);
+  return decision.skillId;
 }

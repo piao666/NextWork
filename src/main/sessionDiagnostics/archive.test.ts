@@ -2,7 +2,6 @@ import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-
 import { describe, expect, test } from 'vitest';
 
 import {
@@ -217,11 +216,20 @@ describe('sessionDiagnosticsArchive', () => {
     ]);
     expect(manifest.evidenceFiles).toEqual(['engine/transcript-events.jsonl']);
     // Sources that held nothing are reported too: "there was no log directory"
-    // has to be distinguishable from "we never looked".
+    // has to be distinguishable from "we never looked". The on-disk path is
+    // reduced to its final folder name before it reaches the manifest — the
+    // package leaves the user's machine and the full path would embed the OS
+    // username and home layout (P0-1 metadata redaction). `source` carries
+    // what the directory means, so nothing diagnostic is lost.
     expect(manifest.logSources).toEqual([
-      { source: 'app', dir: '/nowhere', status: 'ok', files: ['main-2026-09-30.log'] },
-      { source: 'engine-runtime-sys-tmp', dir: '/nowhere/tmp', status: 'missing', files: [] },
+      { source: 'app', dir: 'nowhere', status: 'ok', files: ['main-2026-09-30.log'] },
+      { source: 'engine-runtime-sys-tmp', dir: 'tmp', status: 'missing', files: [] },
     ]);
+    for (const source of manifest.logSources as Array<{ dir: string }>) {
+      expect(source.dir).not.toContain('/');
+      expect(source.dir).not.toContain('\\');
+      expect(source.dir).not.toContain(':');
+    }
     expect(manifest.evidence).toEqual([
       { name: 'engine.transcript-events', status: 'ok', rows: 1, bytes: 3 },
     ]);
@@ -251,5 +259,35 @@ describe('sessionDiagnosticsArchive', () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test('manifest log dirs never embed the OS username or machine layout', () => {
+    const entries = buildSessionDiagnosticsArchiveEntries({
+      data: createDiagnosticsData(),
+      appVersion: '1.2.3',
+      exportedAt: '2026-07-03T00:00:00.000Z',
+      logEntries: [],
+      logSources: [
+        {
+          source: 'app',
+          dir: 'C:\\Users\\alice\\AppData\\Roaming\\LobsterAI\\logs',
+          status: 'ok',
+          files: ['main-2026-09-30.log'],
+        },
+        { source: 'engine', dir: '/var/folders/x8/lobster-runtime', status: 'ok', files: [] },
+      ],
+      evidenceEntries: [],
+      evidenceSections: [],
+    });
+
+    const manifest = JSON.parse(
+      entries.find((entry) => entry.archiveName === 'manifest.json')?.content ?? '{}',
+    );
+    const dirs = (manifest.logSources as Array<{ dir: string }>).map((s) => s.dir);
+    // P0-1 metadata contract: fails on the pre-redaction build, which carried
+    // the absolute path (and with it the OS username) into the package.
+    expect(dirs).toEqual(['logs', 'lobster-runtime']);
+    expect(JSON.stringify(manifest)).not.toContain('alice');
+    expect(JSON.stringify(manifest)).not.toContain('/var/folders');
   });
 });

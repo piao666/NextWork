@@ -14,6 +14,8 @@ import {
 
 type TestManagerOptions = {
   fetch: (url: string, init?: RequestInit) => Promise<Response>;
+  getRefreshUrl?: (refreshToken: string) => string;
+  log?: { info: (message: string) => void; warn: (message: string, error?: unknown) => void };
   tokens?: AuthTokens | null;
   timeoutMs?: number;
   getSessionKey?: () => string | null;
@@ -35,11 +37,12 @@ function createTestManager(options: TestManagerOptions) {
     getSessionKey: options.getSessionKey,
     saveTokens,
     fetch: options.fetch,
-    getRefreshUrl: () => 'https://server.example/api/auth/refresh',
+    getRefreshUrl: options.getRefreshUrl ?? (() => 'https://server.example/api/auth/refresh'),
     buildRefreshRequestBody: refreshToken => JSON.stringify({ refreshToken }),
     onTerminalFailure,
     onLifecycleEvent,
     timeoutMs: options.timeoutMs,
+    log: options.log,
   });
 
   return {
@@ -58,6 +61,74 @@ afterEach(() => {
 });
 
 describe('AuthSessionManager refresh', () => {
+  test('does not expose refresh credentials through transport error logs', async () => {
+    const refreshToken = 'synthetic-private-refresh';
+    const warn = vi.fn();
+    const testManager = createTestManager({
+      getRefreshUrl: () => `https://server.example/refresh-token?refreshToken=${refreshToken}`,
+      fetch: vi.fn(async (url: string) => { throw new Error(`Request failed: ${url}`); }),
+      log: { info: vi.fn(), warn },
+    });
+
+    await expect(testManager.manager.refresh('passive')).resolves.toMatchObject({
+      outcome: AuthRefreshOutcome.TransientFailure,
+      failureKind: AuthRefreshFailureKind.Network,
+    });
+    const logged = warn.mock.calls.flatMap(call => call.map(value => value instanceof Error ? value.message : String(value))).join(' ');
+    expect(logged).not.toContain(refreshToken);
+  });
+
+  test('supplies the captured refresh credential to the refresh URL builder', async () => {
+    const getRefreshUrl = vi.fn((refreshToken: string) => {
+      const url = new URL('https://server.example/admin-api/system/auth/refresh-token');
+      url.searchParams.set('refreshToken', refreshToken);
+      return url.toString();
+    });
+    const fetch = vi.fn(async (url: string) => {
+      const accepted = new URL(url).searchParams.get('refreshToken') === 'refresh-old';
+      return new Response(JSON.stringify(accepted
+        ? { code: 0, data: { accessToken: 'access-new', refreshToken: 'refresh-new' } }
+        : { code: 400, msg: '请求参数缺失:refreshToken' }), { status: 200 });
+    });
+    const testManager = createTestManager({ fetch, getRefreshUrl });
+
+    await expect(testManager.manager.refresh('passive')).resolves.toMatchObject({
+      outcome: AuthRefreshOutcome.Success,
+      accessToken: 'access-new',
+    });
+    expect(getRefreshUrl).toHaveBeenCalledWith('refresh-old');
+    expect(testManager.saveTokens).toHaveBeenCalledOnce();
+  });
+
+  test('treats an explicit invalid-refresh-token response as terminal', async () => {
+    const testManager = createTestManager({
+      fetch: vi.fn(async () => new Response(JSON.stringify({
+        code: 400,
+        msg: '无效的刷新令牌',
+      }), { status: 200 })),
+    });
+
+    await expect(testManager.manager.refresh('passive')).resolves.toMatchObject({
+      outcome: AuthRefreshOutcome.TerminalFailure,
+      failureKind: AuthRefreshFailureKind.Rejected,
+    });
+    expect(testManager.onTerminalFailure).toHaveBeenCalledOnce();
+  });
+
+  test('does not expire the session for a missing refresh-request parameter', async () => {
+    const testManager = createTestManager({
+      fetch: vi.fn(async () => new Response(JSON.stringify({
+        code: 400,
+        msg: '请求参数缺失:refreshToken',
+      }), { status: 200 })),
+    });
+
+    await expect(testManager.manager.refresh('passive')).resolves.toMatchObject({
+      outcome: AuthRefreshOutcome.TransientFailure,
+    });
+    expect(testManager.onTerminalFailure).not.toHaveBeenCalled();
+  });
+
   test('deduplicates concurrent refreshes and rotates both tokens once', async () => {
     let resolveFetch: ((response: Response) => void) | null = null;
     const fetch = vi.fn(() => new Promise<Response>(resolve => {

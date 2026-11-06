@@ -94,6 +94,7 @@ import {
   resolveOpenClawRuntimeErrorMessage,
   resolveOpenClawToolLoopErrorOverride,
   resolveToolEventIsError,
+  resolveToolIdentityArgs,
 } from './openclawRuntimeAdapter';
 
 test('browser control requests use the embedded gateway RPC', async () => {
@@ -5009,6 +5010,7 @@ function createActiveTurn(sessionId: string, sessionKey: string, runId: string) 
     toolUseMessageIdByToolCallId: new Map(),
     toolResultMessageIdByToolCallId: new Map(),
     toolResultTextByToolCallId: new Map(),
+    toolInputByToolCallId: new Map(),
     toolResultFinalizedToolCallIds: new Set(),
     consecutiveToolErrorCount: 0,
     mediaStatusPollCountByToolCallId: new Map(),
@@ -6051,6 +6053,7 @@ test('lifecycle fallback repairs managed session assistant text from history', a
     toolUseMessageIdByToolCallId: new Map(),
     toolResultMessageIdByToolCallId: new Map(),
     toolResultTextByToolCallId: new Map(),
+    toolInputByToolCallId: new Map(),
     toolResultFinalizedToolCallIds: new Set(),
     consecutiveToolErrorCount: 0,
     mediaStatusPollCountByToolCallId: new Map(),
@@ -13795,4 +13798,86 @@ test('取不到那条 assistant 消息时不判为「几乎没有可见输出」
   expect(isOutputLimitNoSpaceTurn(null)).toBe(false);
   // 消息在、正文是空串：这才是真的「一个字都没吐」。
   expect(isOutputLimitNoSpaceTurn({ content: '' })).toBe(true);
+});
+
+
+test('tool repeat guard ignores result events that omit args (exec/CLI path)', () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: 'run a long series of shell probes', timestamp: 1, metadata: {} },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const turn = createActiveTurn(session.id, sessionKey, 'run-exec-result-without-args');
+  adapter.activeTurns.set(session.id, turn);
+
+  for (let index = 1; index <= 25; index += 1) {
+    adapter.handleAgentEvent({
+      runId: turn.runId,
+      sessionKey,
+      stream: 'tool',
+      data: {
+        toolCallId: `call-${index}`,
+        phase: 'start',
+        name: 'exec',
+        args: { command: `echo step-${index}` },
+      },
+    }, index * 2);
+    // The exec/CLI path emits the result WITHOUT args.
+    adapter.handleAgentEvent({
+      runId: turn.runId,
+      sessionKey,
+      stream: 'tool',
+      data: {
+        toolCallId: `call-${index}`,
+        phase: 'result',
+        name: 'exec',
+        result: `step-${index}`,
+      },
+    }, index * 2 + 1);
+  }
+
+  expect(session.messages.filter(message => message.content?.includes('已自动停止'))).toHaveLength(0);
+});
+
+test('tool repeat guard still stops a verbatim replay at the cap when args are present', () => {
+  vi.stubEnv('COWORK_MAX_IDENTICAL_TOOL_REPEATS', '20');
+  try {
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: 'always the same command', timestamp: 1, metadata: {} },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    const turn = createActiveTurn(session.id, sessionKey, 'run-exec-verbatim-replay');
+    adapter.activeTurns.set(session.id, turn);
+    const args = { command: 'Get-ChildItem E:\\N-log' };
+
+    for (let index = 1; index <= 20; index += 1) {
+      adapter.handleAgentEvent({
+        runId: turn.runId,
+        sessionKey,
+        stream: 'tool',
+        data: { toolCallId: `call-${index}`, phase: 'start', name: 'exec', args },
+      }, index * 2);
+      adapter.handleAgentEvent({
+        runId: turn.runId,
+        sessionKey,
+        stream: 'tool',
+        data: { toolCallId: `call-${index}`, phase: 'result', name: 'exec', args, result: 'same output' },
+      }, index * 2 + 1);
+    }
+
+    const stopped = session.messages.filter(message => message.content?.includes('已自动停止'));
+    expect(stopped).toHaveLength(1);
+    expect(stopped[0]?.content).toContain('20 次');
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+test('resolveToolIdentityArgs prefers event args and falls back to start args', () => {
+  expect(resolveToolIdentityArgs({ command: 'a' }, { command: 'b' })).toEqual({ command: 'a' });
+  expect(resolveToolIdentityArgs(undefined, { command: 'b' })).toEqual({ command: 'b' });
+  expect(resolveToolIdentityArgs(null, { command: 'b' })).toEqual({ command: 'b' });
+  expect(resolveToolIdentityArgs(undefined, undefined)).toBeNull();
+  expect(resolveToolIdentityArgs('not-an-object', 42)).toBeNull();
 });

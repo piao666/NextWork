@@ -28,6 +28,7 @@ import {
   type AgentBrowserToolEvent,
   AgentBrowserToolPhase,
   type BrowserControlGatewayRequest,
+  BrowserControlRequestMethod,
   OpenClawBrowserGatewayMethod,
 } from '../../../shared/browserWebAccess/constants';
 import {
@@ -175,6 +176,19 @@ import {
   findReusableCommittedAssistantMessageId,
   findReusableFinalAssistantMessageId,
 } from './assistantMessageReconciliation';
+import { runB2Advisory } from './b2AdvisoryRunner';
+import { looksLikeMultiSkillTask } from './b2HighValueGate';
+import { describeB2TestInjection, readB2TestInjection } from './b2TestInjection';
+import { appendB2AdvisoryTraceLine, appendDualPathTraceLine, appendRouteUsageLine } from './b2TraceSink';
+import {
+  buildBrowserTabBinding,
+  extractBrowserTabTargetId,
+  isBrowserRunTabBindingEnabled,
+} from './browserRunTabBinding';
+import {
+  persistBrowserScreenshot,
+  resolveBrowserScreenshotTarget,
+} from './browserScreenshotPersist';
 import {
   resolveChannelSessionNextStatus,
   resolveChannelSessionTerminalStatus,
@@ -245,6 +259,21 @@ import {
   isShortAnaphoraShaped,
   matchClassificationRules,
 } from './directCoworkClassifyRules';
+import {
+  buildBlindedArbitrationPrompt,
+  buildDualPathTrace,
+  type DualPathConfig,
+  type DualPathTrace,
+  isLegalLayaResult,
+  normalizeLayaChoice,
+  parseArbitrationChoice,
+  readDualPathConfig,
+  resolveArbitration,
+  resolveProposalOrder,
+  selectDualPathSkill,
+  shouldRunDualPathArbitration,
+  toSkillFilter,
+} from './dualPathAdvisory';
 import { recordGatewayConnectionEvent } from './gatewayConnectionDiagnostics';
 import {
   describeModelDimensionScore,
@@ -252,6 +281,20 @@ import {
   type IntentDimension,
   resolveDimensionForClassification,
 } from './intentModelRouting';
+import {
+  appendNativeTraceLine,
+  getNativeTraceBatch,
+  isNativeTraceEnabled,
+  setNativeTraceDir,
+} from './layaNativeTrace';
+import { callSystemOneSilent } from './layaShadow/shadowClient';
+import { setShadowLedgerDir } from './layaShadow/shadowConfig';
+import { getShadowTimeoutMs } from './layaShadow/shadowConfig';
+import { buildShadowStateAndQuestions } from './layaShadow/shadowInputBuilder';
+// Laya M1 Shadow (2026-10-30 M1-04): read-only bypass observation. The
+// single-function import keeps the adapter's touch surface to one symbol;
+// the observer never writes back to any routing variable.
+import { enqueueShadowSnapshot } from './layaShadow/shadowObserver';
 import { buildMediaGenerationTurnInstruction } from './mediaGenerationTurnInstruction';
 import { OpenClawApprovalController } from './openclawApprovalController';
 import {
@@ -281,11 +324,19 @@ import {
   type OpenClawTranscriptSafetyInspection,
 } from './openclawTranscriptSafety';
 import { OpenClawTurnHistorySync } from './openclawTurnHistorySync';
+import { createRouteUsage, finalizeRouteUsage, recordToolUsage, type RouteUsage } from './routeUsageTracker';
 import {
   appendRoutingLedgerEntry,
   classifyNullReason,
   readLastRoutingVerdictBySession,
 } from './routingLedger';
+import {
+  deriveNativeFilter,
+  hashSkillIndex,
+  sha256Short,
+  type SkillRouteAttempt,
+  SkillRouteStage,
+} from './skillRouteDiagnostics';
 import {
   buildSubagentChildHistorySyncPlan,
 } from './subagent/childHistorySync';
@@ -377,6 +428,8 @@ const GATEWAY_READY_TIMEOUT_MS = 90_000;
 // 这里给浏览器服务自己的操作截止时间留足余量；15s 会让首次 /profiles、/ 请求
 // 在冷启动时提前返回 "request deadline exceeded"。RPC 层再加 5s slack。
 const BROWSER_GATEWAY_REQUEST_TIMEOUT_MS = 30_000;
+/** 每轮开/关浏览器 tab 的短超时：这是对话关键路径上的额外一跳，失败就退回共享 tab。 */
+const BROWSER_RUN_TAB_OPEN_TIMEOUT_MS = 5_000;
 const BROWSER_GATEWAY_REQUEST_TIMEOUT_SLACK_MS = 5_000;
 const FINAL_HISTORY_SYNC_LIMIT = 50;
 const CHANNEL_SESSION_DISCOVERY_LIMIT = 200;
@@ -1356,6 +1409,16 @@ type ActiveTurn = {
   toolUseMessageIdByToolCallId: Map<string, string>;
   toolResultMessageIdByToolCallId: Map<string, string>;
   toolResultTextByToolCallId: Map<string, string>;
+  /**
+   * Arguments as seen on the tool `start` event, keyed by tool call id.
+   *
+   * The gateway's `result` events do not always carry `args` (the exec/CLI
+   * path omits them), yet the repeat guards below compare *arguments*. Without
+   * this cache every consecutive `exec` result looked byte-identical and a
+   * legitimate run of 20+ shell commands got stopped as a "verbatim replay"
+   * (P3 run, 2026-11-02: O01/T1 and O02/T1 both died at the 20th exec).
+   */
+  toolInputByToolCallId: Map<string, unknown>;
   /** Tool call ids that already produced a final (phase=result) outcome. */
   toolResultFinalizedToolCallIds: Set<string>;
   /**
@@ -2342,6 +2405,30 @@ const normalizeToolFailureText = (text: string): string => {
  */
 export const buildToolArgsSignature = (toolName: string, args: unknown): string =>
   `${toolName.toLowerCase()}|${sha256Hex(stableStringify(args))}`;
+
+/**
+ * Arguments to use when judging whether a call was replayed verbatim.
+ *
+ * The gateway's `result` event does not always carry `args` — the exec/CLI
+ * execution path emits `{ toolCallId, phase, name, result }` only. Falling back
+ * to `undefined` made `buildToolArgsSignature` return one constant for every
+ * such call, so 8 consecutive `exec` results looked like a verbatim replay and
+ * 20 of them hard-stopped the turn (2026-11-02 P3 run: O01/T1, O02/T1). The
+ * `start` event always carries the arguments, so the turn caches them and the
+ * result-phase guards read them from there.
+ *
+ * Returns `null` when neither side has arguments: identity is then unknowable
+ * and the caller must NOT count the call as a repeat.
+ */
+export const resolveToolIdentityArgs = (
+  eventArgs: unknown,
+  startedArgs: unknown,
+): Record<string, unknown> | null => {
+  if (isRecord(eventArgs)) {
+    return eventArgs;
+  }
+  return isRecord(startedArgs) ? startedArgs : null;
+};
 
 /**
  * WIDE track — identity of the failure: which tool, whether it was a transport
@@ -4315,6 +4402,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     { resolve: () => void; reject: (error: Error) => void }
   >();
   private readonly confirmationModeBySession = new Map<string, 'modal' | 'text'>();
+  /** 每轮工具/技能使用观测：runId → 累计器，run 结束时落盘 route-usage.jsonl。 */
+  private readonly routeUsageByRunId = new Map<string, RouteUsage>();
   private readonly bridgedSessions = new Set<string>();
   private readonly continuityFullBridgeCompactedAtBySession = new Map<string, number>();
   private readonly workspaceRehydrationBridgeCompactedAtBySession = new Map<string, number>();
@@ -4499,6 +4588,12 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    * USER_TURN_START_GRACE_MS 保鲜期，不做显式清理，过期即等同于不存在。
    */
   private readonly userTurnStartedAtMs = new Map<string, number>();
+
+  /**
+   * 每轮浏览器 tab 绑定（P3 并发隔离）：sessionId → `/tabs/open` 拿到的 targetId。
+   * 仅用于轮结束时关闭该 tab；没绑定成功的轮不出现在这里。
+   */
+  private readonly browserRunTabTargetBySession = new Map<string, string>();
   /**
    * 用户轮「已进入 runTurn、activeTurns 尚未登记」的启动窗口登记，key = 本地会话
    * id，value = runTurn 进入时刻。专供 getConfigRestartWorkloadSnapshot：让配置
@@ -5841,6 +5936,14 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     this.store = store;
     this.engineManager = engineManager;
     this.options = options;
+    // M1-04 Shadow ledger must write into the App's userData directory — this
+    // is the only place with electron `app` access; the module itself stays
+    // electron-free for testability.
+    try {
+      setShadowLedgerDir(path.join(app.getPath('userData'), 'laya-shadow-logs'));
+  // Native 只读 Trace（P1/G3，默认 OFF）：目录与 shadow 平级，互不依赖。
+  setNativeTraceDir(path.join(app.getPath('userData'), 'native-trace'));
+    } catch { /* dev tests without electron */ }
     this.thinkingController = new OpenClawThinkingController({
       store: this.store,
       emitMessage: (sessionId, message, beforeMessageId) => {
@@ -6649,6 +6752,450 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       },
       { timeoutMs: browserTimeoutMs + BROWSER_GATEWAY_REQUEST_TIMEOUT_SLACK_MS },
     );
+  }
+
+  /**
+   * 双路专项实验（P6 后）：一次 Stage1；Stage2 与 Laya 独立并行；记录原始选择与延迟，
+   * 分歧时用盲化 A/B 交主 Agent 仲裁（只记录）。execute_laya / execute_native 用于
+   * 隔离会话里按某一路 filter 真实执行；skipStage2 才是真正的「Stage1 → Laya → chat.send」
+   * 快速路径，非法/超时才回退 Stage2 并单独计数。
+   */
+  private async runDualPathTurn(params: {
+    config: DualPathConfig;
+    prompt: string;
+    candidates: readonly TurnSkillIndexEntry[];
+    skillIndex: readonly TurnSkillIndexEntry[];
+    proxyPort: number | string;
+    runNativeStage2: () => Promise<string | null>;
+  }): Promise<{ selectedSkill: string | null; trace: DualPathTrace }> {
+    const startedAt = Date.now();
+    const candidateIds = params.candidates.map((candidate) => candidate.id);
+    const layaPromise = this.collectLayaAdvisoryVerdict({
+      runId: '',
+      sessionKey: '',
+      agentId: '',
+      taskText: params.prompt,
+      candidates: params.candidates,
+      skillIndex: params.skillIndex,
+    });
+    let stage2LatencyMs: number | null = null;
+    const runStage2 = async (): Promise<string | null> => {
+      // 受控注入（仅测试，2026-11-04 补丁）：让 Fast 回退矩阵可以确定性验收
+      //（NEXTWORK_B2_TEST_STAGE2=docx 时回退轮不依赖真实 Stage2 模型输出）。
+      const injection = readB2TestInjection();
+      if (injection.enabled && injection.stage2Skill !== undefined) {
+        return injection.stage2Skill;
+      }
+      const started = Date.now();
+      const value = await params.runNativeStage2();
+      stage2LatencyMs = Date.now() - started;
+      return value;
+    };
+    const isLegalLaya = (laya: { status: string; skill: string | null }): boolean =>
+      isLegalLayaResult(laya, candidateIds);
+
+    let laya: { status: string; skill: string | null; latencyMs: number } = { status: 'error', skill: null, latencyMs: 0 };
+    let nativeSkill: string | null = null;
+    let fellBackToStage2 = false;
+    if (params.config.skipStage2 && params.config.mode === 'execute_laya') {
+      laya = await layaPromise;
+      if (isLegalLaya(laya)) {
+        nativeSkill = null;
+      } else {
+        fellBackToStage2 = true;
+        nativeSkill = await runStage2();
+      }
+    } else {
+      nativeSkill = await runStage2();
+      laya = await layaPromise;
+    }
+    const layaSkill = isLegalLaya(laya) ? laya.skill : null;
+    const agree = nativeSkill === layaSkill;
+    // 2026-11-04 P0-1 修复：Fast Path 回退轮采用 Stage2 终选，不再丢弃回退结果；
+    // 实验 B（skipStage2=false）的「强制 Laya filter」语义保持零回归。
+    const selectedSkill = selectDualPathSkill({
+      mode: params.config.mode,
+      skipStage2: params.config.skipStage2,
+      fellBackToStage2,
+      layaSkill,
+      nativeSkill,
+    });
+
+    let arbitration = {
+      invoked: false,
+      order: null as 'A_native' | 'A_laya' | null,
+      choice: null as string | null,
+      selected: null as 'native' | 'laya' | 'abstain' | null,
+      selected_skill: null as string | null,
+      rejected_reason: null as string | null,
+      latency_ms: null as number | null,
+      input_tokens: null as number | null,
+      output_tokens: null as number | null,
+      finish_reason: null as string | null,
+    };
+    if (shouldRunDualPathArbitration(fellBackToStage2, agree) && params.config.arbitration) {
+      const order = resolveProposalOrder(params.config);
+      const proposalA = order === 'A_native' ? nativeSkill : layaSkill;
+      const proposalB = order === 'A_native' ? layaSkill : nativeSkill;
+      const messages = buildBlindedArbitrationPrompt({
+        task: params.prompt,
+        candidates: params.candidates.map((candidate) => ({ id: candidate.id, description: candidate.description })),
+        proposalA,
+        proposalB,
+      });
+      const call = await this.requestDualPathArbitration(params.proxyPort, params.config, messages);
+      const parsed = parseArbitrationChoice(call.raw);
+      arbitration = {
+        invoked: true,
+        order,
+        choice: parsed.ok ? parsed.choice : null,
+        selected: null,
+        selected_skill: null,
+        rejected_reason: null,
+        latency_ms: call.latencyMs,
+        input_tokens: call.inputTokens,
+        output_tokens: call.outputTokens,
+        finish_reason: call.finishReason,
+      };
+      if (parsed.ok === false) {
+        arbitration.rejected_reason = parsed.reason;
+      } else {
+        const outcome = resolveArbitration({ choice: parsed.choice, order, nativeSkill, layaSkill, candidates: candidateIds });
+        arbitration.selected = outcome.selected;
+        arbitration.selected_skill = outcome.selectedSkill;
+        arbitration.rejected_reason = outcome.rejectedReason ?? null;
+      }
+    }
+
+    const trace = buildDualPathTrace({
+      run_id: '',
+      mode: params.config.mode,
+      skip_stage2: params.config.skipStage2,
+      seed: params.config.seed,
+      stage1_candidates: candidateIds,
+      native: {
+        status: fellBackToStage2 ? 'fallback_stage2' : 'ok',
+        choice: nativeSkill,
+        latency_ms: stage2LatencyMs,
+      },
+      laya: { status: laya.status, choice: layaSkill, latency_ms: laya.latencyMs },
+      agree,
+      arbitration,
+      final_filter: toSkillFilter(selectedSkill),
+      // 2026-11-04 C3 修复：显式记录轮次分类与回退应用，供实验 C 分析单独归类
+      //（fallback 轮的 final_filter 即 Stage2 终选；不再从 filter 空与否猜测来源）。
+      classification: fellBackToStage2 ? 'fallback_stage2' : 'normal',
+      fallback_filter_applied: fellBackToStage2,
+      timing_ms: {
+        routing_total: Date.now() - startedAt,
+        stage2: stage2LatencyMs,
+        laya: laya.latencyMs,
+        arbitration: arbitration.latency_ms,
+        stage1_to_stage2_end: stage2LatencyMs,
+        stage1_to_laya_end: laya.latencyMs,
+      },
+    });
+    return { selectedSkill, trace };
+  }
+
+  /** 双路实验：盲化 A/B 仲裁调用（tool-free，短输出）。 */
+  private async requestDualPathArbitration(
+    proxyPort: number | string,
+    config: DualPathConfig,
+    messages: { system: string; user: string },
+  ): Promise<{ raw: string | null; latencyMs: number; inputTokens: number | null; outputTokens: number | null; finishReason: string | null }> {
+    const started = Date.now();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), config.timeoutMs);
+    try {
+      const response = await fetch(`http://127.0.0.1:${String(proxyPort)}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          model: config.model,
+          temperature: 0,
+          enable_thinking: false,
+          max_tokens: 64,
+          stream: false,
+          messages: [
+            { role: 'system', content: messages.system },
+            { role: 'user', content: messages.user },
+          ],
+        }),
+      });
+      const latencyMs = Date.now() - started;
+      if (!response.ok) return { raw: null, latencyMs, inputTokens: null, outputTokens: null, finishReason: null };
+      const payload = await response.json() as {
+        choices?: Array<{ message?: { content?: string }; finish_reason?: string }>;
+        usage?: { prompt_tokens?: number; completion_tokens?: number };
+      };
+      return {
+        raw: payload.choices?.[0]?.message?.content ?? null,
+        latencyMs,
+        inputTokens: payload.usage?.prompt_tokens ?? null,
+        outputTokens: payload.usage?.completion_tokens ?? null,
+        finishReason: payload.choices?.[0]?.finish_reason ?? null,
+      };
+    } catch {
+      return { raw: null, latencyMs: Date.now() - started, inputTokens: null, outputTokens: null, finishReason: null };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** P6：Advisory 是否启用（显式 opt-in；未配置主模型时自动关闭，避免用错模型）。 */
+  private isB2AdvisoryEnabled(): boolean {
+    return (process.env.NEXTWORK_B2_ADVISORY ?? '').trim() === '1'
+      && (process.env.NEXTWORK_B2_PREFLIGHT_MODEL ?? '').trim().length > 0;
+  }
+
+  /** P6：Laya M1 同步预取（与 Stage2 并行），供高价值分歧门控使用。 */
+  private async collectLayaAdvisoryVerdict(params: {
+    runId: string;
+    sessionKey: string;
+    agentId: string;
+    taskText: string;
+    candidates: readonly TurnSkillIndexEntry[];
+    skillIndex: readonly TurnSkillIndexEntry[];
+  }): Promise<{ status: 'ok' | 'timeout' | 'error'; skill: string | null; latencyMs: number }> {
+    const startedAt = Date.now();
+    const injection = readB2TestInjection();
+    if (injection.layaBadChoiceShape) {
+      // 受控注入（仅测试，P0-2 原语）：模拟 HTTP 200 但 skill_choice 应答
+      // 缺失/空白/类型错误——严格校验层应将其归为 error（上层触发 Stage2 回退）。
+      console.warn('[B2Advisory] controlled_injection layaBadChoiceShape=', injection.layaBadChoiceShape);
+      return { status: 'error', skill: null, latencyMs: 1 };
+    }
+    if (injection.layaSkill !== undefined) {
+      // 受控注入（仅测试）：跳过真实 M1，直接给出门控输入。
+      console.warn('[B2Advisory] controlled_injection laya=', injection.layaSkill);
+      return { status: 'ok', skill: injection.layaSkill, latencyMs: 1 };
+    }
+    try {
+      const inputs = buildShadowStateAndQuestions({
+        runId: params.runId,
+        sessionKey: params.sessionKey,
+        agentId: params.agentId,
+        taskText: params.taskText,
+        classifyPluginIds: undefined,
+        pluginCandidatePool: [],
+        turnSkillIds: undefined,
+        skillRouteShortlistIds: params.candidates.map((candidate) => candidate.id),
+        skillIndex: params.skillIndex,
+        tags: { isPrewarmTurn: false, sessionIsScheduledTask: false, failoverLeg: null, promptOrigin: 'user' },
+      });
+      const result = await callSystemOneSilent({
+        state: inputs.state,
+        questions: inputs.questions,
+        timeoutMs: Math.min(getShadowTimeoutMs(), 900),
+      });
+      if (result.status !== 'ok') {
+        return { status: result.status === 'timeout' ? 'timeout' : 'error', skill: null, latencyMs: result.latencyMs };
+      }
+      // 2026-11-04 P0-2 修复：严格校验 skill_choice 应答形态。缺失/空白/类型错误
+      // 一律视为 error（上层按回退处理），不允许伪装成合法 none；只有显式 'none'
+      // 字符串才映射为合法 none（B 批 5 个 tool_only 轮实证该形态为 M1 真实行为）。
+      const normalized = normalizeLayaChoice(result.answers?.skill_choice);
+      if (!normalized.ok) {
+        console.warn('[B2Advisory] Laya skill_choice invalid; treating as error:', normalized.reason);
+        return { status: 'error', skill: null, latencyMs: Date.now() - startedAt };
+      }
+      return { status: 'ok', skill: normalized.skill, latencyMs: Date.now() - startedAt };
+    } catch (error) {
+      console.warn('[B2Advisory] Laya prefetch failed; keeping Native.', error);
+      return { status: 'error', skill: null, latencyMs: Date.now() - startedAt };
+    }
+  }
+
+  /**
+   * P6：tool-free Preflight 调用（主 Agent 模型；失败返回 null 让上层 fail-open）。
+   *
+   * 默认预算 4000ms：P6 人工测试的受控复放实测单次 2847ms，旧的 2500ms 会把
+   * 正常决策误判成超时（KEEP_NATIVE），污染"该采纳却没采纳"的统计。
+   */
+  private async requestB2Preflight(proxyPort: string, messages: { system: string; user: string }): Promise<{
+    raw: string | null;
+    latencyMs: number;
+    inputTokens?: number | null;
+    outputTokens?: number | null;
+    finishReason?: string | null;
+    error?: string;
+  }> {
+    const startedAt = Date.now();
+    const injection = readB2TestInjection();
+    if (injection.preflightMode === 'timeout') {
+      console.warn('[B2Advisory] controlled_injection preflight=timeout');
+      return { raw: null, latencyMs: 25, error: 'controlled_injection_timeout' };
+    }
+    if (injection.preflightMode === 'malformed') {
+      console.warn('[B2Advisory] controlled_injection preflight=malformed');
+      return { raw: '{"decision":"ACCEPT_LAYA",', latencyMs: 25 };
+    }
+    const model = (process.env.NEXTWORK_B2_PREFLIGHT_MODEL ?? '').trim();
+    const timeoutMs = Number(process.env.NEXTWORK_B2_PREFLIGHT_TIMEOUT_MS ?? '4000');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Number.isFinite(timeoutMs) ? Math.max(500, timeoutMs) : 4000);
+    try {
+      const response = await fetch(`http://127.0.0.1:${proxyPort}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          model,
+          temperature: 0,
+          enable_thinking: false,
+          max_tokens: 256,
+          stream: false,
+          messages: [
+            { role: 'system', content: messages.system },
+            { role: 'user', content: messages.user },
+          ],
+        }),
+      });
+      const latencyMs = Date.now() - startedAt;
+      if (!response.ok) {
+        return { raw: null, latencyMs, error: `http_${response.status}` };
+      }
+      const payload = await response.json() as {
+        choices?: Array<{ message?: { content?: string }; finish_reason?: string }>;
+        usage?: { prompt_tokens?: number; completion_tokens?: number };
+      };
+      const finishReason = payload.choices?.[0]?.finish_reason ?? null;
+      if (finishReason === 'length') {
+        // 截断不是路由质量错误：记录原始 finish_reason，便于判断是否要调大预算。
+        console.warn('[B2Advisory] preflight output truncated (finish_reason=length); will keep Native unless JSON parses cleanly.');
+      }
+      return {
+        raw: payload.choices?.[0]?.message?.content ?? null,
+        latencyMs,
+        inputTokens: payload.usage?.prompt_tokens ?? null,
+        outputTokens: payload.usage?.completion_tokens ?? null,
+        finishReason,
+      };
+    } catch (error) {
+      return { raw: null, latencyMs: Date.now() - startedAt, error: error instanceof Error ? error.message : String(error) };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * 为一轮创建专属浏览器 tab，并返回 `chat.send.toolBindings.browser` 绑定对象。
+   *
+   * 为什么需要：managed browser 是「一个 profile 一个 Chrome」，工具不带
+   * `targetId` 时 runtime 用 profile 级全局 `lastTargetId` 兜底；并发会话会互相
+   * 覆盖页面（P3 实测 B01 读到 B03 的页面）。runtime 支持按轮钉 tab，但需要客户端
+   * 在 `chat.send` 里显式下发 `toolBindings.browser`。
+   *
+   * 失败一律 fail-open：拿不到 tab 就返回 null，本轮退回旧行为（共享标签页），
+   * 绝不因为隔离失败而阻断对话。
+   */
+  private async ensureBrowserRunTabBinding(sessionId: string): Promise<Record<string, unknown> | null> {
+    if (!isBrowserRunTabBindingEnabled()) {
+      return null;
+    }
+    try {
+      const opened = await this.requestBrowserControl({
+        method: BrowserControlRequestMethod.Post,
+        path: '/tabs/open',
+        body: { url: 'about:blank' },
+        timeoutMs: BROWSER_RUN_TAB_OPEN_TIMEOUT_MS,
+      });
+      const targetId = extractBrowserTabTargetId(opened);
+      if (!targetId) {
+        console.warn(`[OpenClawRuntime] browser tab binding skipped for ${sessionId}: /tabs/open returned no targetId.`);
+        return null;
+      }
+      this.browserRunTabTargetBySession.set(sessionId, targetId);
+      console.debug(`[OpenClawRuntime] browser tab binding for ${sessionId}: targetId=${targetId}`);
+      return buildBrowserTabBinding(targetId);
+    } catch (error) {
+      console.warn('[OpenClawRuntime] browser tab binding failed; falling back to the shared tab.', error);
+      return null;
+    }
+  }
+
+  /**
+   * chat.send 的浏览器绑定兜底（P6 现场事故修复）：
+   * v2026.8.1 的网关在 `toolBindings.browser` 存在但会话没有「paired browser copilot」时，
+   * 直接以 INVALID_REQUEST 拒绝整轮（用户看到“模型请求失败”）。绑定只是隔离优化，
+   * 不能因为它把整轮打死 —— 命中该错误就**去掉 toolBindings 重发一次**，并停用本会话绑定。
+   */
+  private async sendChatWithBindingFallback(
+    client: { request: (method: string, params: unknown, options?: { timeoutMs?: number }) => Promise<unknown> },
+    sessionId: string,
+    chatSendParams: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    try {
+      return await client.request(OpenClawGatewayMethod.ChatSend, chatSendParams, { timeoutMs: 90_000 }) as Record<string, unknown>;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!chatSendParams.toolBindings || !message.includes('paired browser copilot')) {
+        throw error;
+      }
+      console.warn('[OpenClawRuntime] gateway rejected run tool bindings (no paired browser copilot); retrying without them.', sessionId);
+      this.browserRunTabTargetBySession.delete(sessionId);
+      const { toolBindings: _dropped, ...withoutBindings } = chatSendParams;
+      return await client.request(OpenClawGatewayMethod.ChatSend, withoutBindings, { timeoutMs: 90_000 }) as Record<string, unknown>;
+    }
+  }
+
+  /** 轮结束时尽力关掉本轮专属 tab（失败只记日志，不改会话状态）。 */
+  private releaseBrowserRunTab(sessionId: string): void {
+    const targetId = this.browserRunTabTargetBySession.get(sessionId);
+    if (!targetId) {
+      return;
+    }
+    this.browserRunTabTargetBySession.delete(sessionId);
+    void this.requestBrowserControl({
+      method: BrowserControlRequestMethod.Post,
+      path: '/tabs/close',
+      body: { targetId },
+      timeoutMs: BROWSER_RUN_TAB_OPEN_TIMEOUT_MS,
+    }).catch((error: unknown) => {
+      console.debug('[OpenClawRuntime] browser run tab close skipped.', error);
+    });
+  }
+
+  /**
+   * 把 browser `action=screenshot` 的结果按模型请求的 `path` 落盘（P3 修复）。
+   *
+   * 上游 runtime 的 screenshot 只把图存进 `state/media/outbound` 并返回媒体路径，
+   * 不落实模型传的 `path`；P3 测试里后续 exec 校验因此报 `NOT FOUND`，模型只能
+   * 自己从 outbound 目录搬。这里在适配器侧补一次复制：不改 vendor，保持升级安全。
+   *
+   * 幂等性与时序：结果事件可能重复投递，用 `persistAttemptedToolCallIds` 去重；
+   * 复制是异步的（不阻塞事件处理），失败只记 warn，不影响本轮。
+   */
+  private persistBrowserScreenshotIfRequested(
+    turn: ActiveTurn,
+    toolCallId: string,
+    toolNameRaw: string,
+    data: unknown,
+  ): void {
+    try {
+      const record = isRecord(data) ? data : {};
+      if (!isRecord(record.result)) {
+        return;
+      }
+      const args = record.args ?? turn.toolInputByToolCallId.get(toolCallId);
+      const target = resolveBrowserScreenshotTarget(toolNameRaw, args, record.result);
+      if (!target.shouldPersist) {
+        return;
+      }
+      void persistBrowserScreenshot(target).then((result) => {
+        if (result.copied) {
+          console.debug(`[OpenClawRuntime] browser screenshot persisted: ${result.path} (${result.bytes ?? '?'} bytes)`);
+        } else if (result.error) {
+          console.warn(`[OpenClawRuntime] browser screenshot persist failed: ${result.path}`, result.error);
+        }
+      }).catch((error: unknown) => {
+        console.warn('[OpenClawRuntime] browser screenshot persist threw.', error);
+      });
+    } catch (error) {
+      console.warn('[OpenClawRuntime] browser screenshot resolve failed.', error);
+    }
   }
 
   /**
@@ -8431,6 +8978,21 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         `Excluded ${enabledSkillIndex.length - routableSkillIndex.length} of ${enabledSkillIndex.length}.`,
       );
     }
+    // Native 只读 Trace（P1/G3，默认 OFF）：开启时只额外记录状态与指纹，
+    // **不改任何路由输入/返回值**。所有字段都在下面 dispatch 事件里落盘。
+    const nativeTraceOn = isNativeTraceEnabled();
+    const skillIndexHash = nativeTraceOn ? hashSkillIndex(routableSkillIndex) : null;
+    const skillGateReasons = nativeTraceOn
+      ? {
+        allowAutomatic: options.allowAutomaticSkillRouting === true,
+        prewarm: options.isPrewarmTurn === true,
+        workflowKind: Boolean(options.workflowKind),
+        media: Boolean(mediaGenerationTurnInstruction),
+        planMode: containsPlanModePrompt(systemPromptText),
+        explicitSkills: (turnSkillIds?.length ?? 0) > 0,
+      }
+      : null;
+    const skillRouteAttempts: Partial<Record<SkillRouteStage, SkillRouteAttempt>> = {};
     // SINGLE source of truth for the turn's skill gate (see the note above).
     // `mediaGenerationTurnInstruction` — NOT `options.mediaSelection` — is the
     // media criterion: a default media-auto session carries a selection with no
@@ -8445,6 +9007,9 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // The two-stage promise is CREATED here but AWAITED at its original site
     // (after model sync / goal bootstrap), so it overlaps the classifier race,
     // the model sync and the gateway warm-up instead of adding to them.
+    // P6：advisory trace 先暂存，等 runId 生成后再写文件/控制台（避免 runId 未定义）。
+    let pendingB2AdvisoryTrace: Record<string, unknown> | null = null;
+    let pendingDualPathTrace: DualPathTrace | null = null;
     const skillRoutePromise: Promise<{
       candidateSkillIds: string[];
       selectedSkillId: string | null;
@@ -8477,9 +9042,103 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
               extraBody: resolveClassifyExtraBody(),
               // 改造 1a：单段预算 2500 → 1500（理由见常量注释）。
               timeoutMs: SKILL_ROUTE_STAGE_TIMEOUT_MS,
+              // 只读诊断旁路：不传时行为与加此参数前逐字节相同。
+              ...(nativeTraceOn
+                ? { onAttempt: (attempt: SkillRouteAttempt) => { skillRouteAttempts[attempt.stage] = attempt; } }
+                : {}),
             });
           }
-          if (candidates.length > 0 && proxyPort) {
+          const dualPathConfig = readDualPathConfig();
+          if (dualPathConfig.enabled && candidates.length === 0) {
+            // 2026-11-04 修复（P1 单独分类）：实验开启但 Stage1 超时/无候选时，
+            // 写一行最小 dual-path trace，避免该类轮次在实验 C 分析中被静默漏记
+            // 或误归入 Laya 主动 none（B 批 C02/T2 的教训，见 B_reconciliation_addendum）。
+            const stage1Attempt = skillRouteAttempts[SkillRouteStage.Shortlist];
+            const stage1Class = stage1Attempt?.status === 'timeout' ? 'stage1_timeout' : 'stage1_no_candidates';
+            pendingDualPathTrace = buildDualPathTrace({
+              run_id: '',
+              mode: dualPathConfig.mode,
+              skip_stage2: dualPathConfig.skipStage2,
+              seed: dualPathConfig.seed,
+              stage1_candidates: [],
+              native: {
+                status: stage1Class,
+                choice: null,
+                latency_ms: stage1Attempt?.latencyMs ?? null,
+              },
+              laya: { status: 'not_invoked', choice: null, latency_ms: null },
+              agree: false,
+              arbitration: {
+                invoked: false, order: null, choice: null, selected: null, selected_skill: null,
+                rejected_reason: null, latency_ms: null, input_tokens: null, output_tokens: null,
+                finish_reason: null,
+              },
+              final_filter: [],
+              classification: stage1Class,
+              fallback_filter_applied: false,
+              timing_ms: {
+                routing_total: null, stage2: null, laya: null, arbitration: null,
+                stage1_to_stage2_end: null, stage1_to_laya_end: null,
+              },
+            });
+          }
+          if (dualPathConfig.enabled && dualPathConfig.model && candidates.length > 0 && proxyPort) {
+            // 双路专项实验：Stage1 一次；Stage2 与 Laya 独立并行；只写 trace（observe），
+            // 或在隔离会话里按 execute_laya / execute_native 真实执行。
+            const dual = await this.runDualPathTurn({
+              config: dualPathConfig,
+              prompt: effectivePrompt,
+              candidates,
+              skillIndex: routableSkillIndex,
+              proxyPort,
+              runNativeStage2: () => (this.options.routeTurnSkill ?? routeTurnSkill)({
+                prompt: effectivePrompt,
+                candidates,
+                port: proxyPort,
+                model: resolveClassifyModel(),
+                extraBody: resolveClassifyExtraBody(),
+                timeoutMs: SKILL_ROUTE_STAGE_TIMEOUT_MS,
+                // 与正式路径一致：记录 Stage2 attempt，native trace 才能拿到 status/selected/latency。
+                ...(nativeTraceOn
+                  ? { onAttempt: (attempt: SkillRouteAttempt) => { skillRouteAttempts[attempt.stage] = attempt; } }
+                  : {}),
+              }),
+            });
+            selectedSkillId = dual.selectedSkill;
+            pendingDualPathTrace = dual.trace;
+          } else if (candidates.length > 0 && proxyPort) {
+            // P6：Advisory（默认关闭）。Laya 预取与 Stage2 并行；Stage2 完成后收口，
+            // 只有「Native 空终选 + Laya 合法候选」才允许自动采纳（见 b2HighValueGate）。
+            let resolveNativeSkill: (value: string | null) => void = () => {};
+            const nativeSkillPromise = new Promise<string | null>((resolve) => { resolveNativeSkill = resolve; });
+            const advisoryPromise = this.isB2AdvisoryEnabled()
+              ? runB2Advisory({
+                isEnabled: () => this.isB2AdvisoryEnabled(),
+                callLaya: () => this.collectLayaAdvisoryVerdict({
+                  runId,
+                  sessionKey,
+                  agentId,
+                  taskText: effectivePrompt,
+                  candidates,
+                  skillIndex: routableSkillIndex,
+                }),
+                callPreflight: (messages) => this.requestB2Preflight(String(proxyPort), messages),
+                preflightTimeoutMs: () => Number(process.env.NEXTWORK_B2_PREFLIGHT_TIMEOUT_MS ?? '4000'),
+                isMultiSkillRequired: (task: string) => looksLikeMultiSkillTask(task),
+              }, {
+                task: effectivePrompt,
+                candidates: candidates.map((candidate) => ({ id: candidate.id, description: candidate.description })),
+                nativeSkillPromise,
+                explicitSkillIds: [],
+                planMode: containsPlanModePrompt(systemPromptText),
+                prewarm: options.isPrewarmTurn === true,
+                scheduled: false,
+                controlledInjection: describeB2TestInjection(readB2TestInjection()),
+              }).catch((error: unknown): null => {
+                console.warn('[B2Advisory] advisory failed; keeping Native.', error);
+                return null;
+              })
+              : null;
             selectedSkillId = await (this.options.routeTurnSkill ?? routeTurnSkill)({
               prompt: effectivePrompt,
               candidates,
@@ -8488,7 +9147,27 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
               extraBody: resolveClassifyExtraBody(),
               // 改造 1a：单段预算 2500 → 1500（理由见常量注释）。
               timeoutMs: SKILL_ROUTE_STAGE_TIMEOUT_MS,
+              ...(nativeTraceOn
+                ? { onAttempt: (attempt: SkillRouteAttempt) => { skillRouteAttempts[attempt.stage] = attempt; } }
+                : {}),
             });
+            const stage2Injection = readB2TestInjection();
+            if (stage2Injection.stage2Skill !== undefined) {
+              // 受控注入（仅测试）：构造 Native=none（或指定 Skill），其余链路真实执行。
+              console.warn('[B2Advisory] controlled_injection stage2=', stage2Injection.stage2Skill);
+              selectedSkillId = stage2Injection.stage2Skill;
+            }
+            resolveNativeSkill(selectedSkillId);
+            if (advisoryPromise) {
+              const advisory = await advisoryPromise;
+              if (advisory && advisory.finalSkill !== undefined) {
+                console.log('[B2Advisory] adopted Laya recommendation.', advisory.finalSkill);
+                selectedSkillId = advisory.finalSkill;
+              }
+              if (advisory?.trace) {
+                pendingB2AdvisoryTrace = advisory.trace;
+              }
+            }
           }
         } catch (error) {
           console.warn('[SkillRouter] routing failed; using no skill.', error);
@@ -8732,6 +9411,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     this.startChannelPolling();
 
     const runId = randomUUID();
+    this.routeUsageByRunId.set(runId, createRouteUsage());
     const turnToken = this.nextTurnToken(sessionId);
 
     // 陈旧 override 清理（与 main.ts 的 resolveCoworkRunModelRef 同判据，理由见
@@ -8832,6 +9512,13 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     let turnRouteSummary = 'tier=unclassified';
     // Phase 2 只读期的 classifySkillId 声明已随 2026-11-04 修复③一起删除（技能
     // 索引不再下发，无值可 carry —— 摘除清单见上面分类器块的注释）。
+    // M1-04 Shadow carry-out (Shadow Design §5.4): Native two-stage skill
+    // shortlist. `candidateSkillIds` is block-scoped inside the skill await
+    // below; the Shadow enqueue happens at the payload freeze point (§5.1),
+    // far outside that block.
+    //   `undefined` = no skill routing this turn (non-auto / gate closed);
+    //   数组（≤3）= Native two-stage shortlist.
+    let skillRouteShortlistIds: string[] | undefined;
     // Phase 4：分类器直选的插件 id 列表，carried out of the classify block ——
     // 台账写入点（appendRoutingLedgerEntry）、对比日志与 chatSendParamsValue 的
     // pluginFilter 都在块外，块内看不见。
@@ -9265,6 +9952,24 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // （2026-11-04 修复③：Phase 2 的 `[SkillRoute][readonly]` 一致率对照日志已
       // 删除 —— 一致率 81.6% < 90%，结论已出、Phase 2 观测终止，two-stage 是
       // 唯一技能选择链路。摘除清单见上面分类器块的注释。）
+      // 双路 / P6 trace 必须等 routing await 之后 flush：IIFE 在 runId 生成之后才完成，
+      // 提前 flush 时 pending 还是 null（P6 A/B/C 与本次实验 A 都踩过这个坑）。
+      const usageForTurn = this.routeUsageByRunId.get(runId);
+      if (usageForTurn) usageForTurn.skillFilter = turnSkillIds ?? null;
+      if (pendingDualPathTrace) {
+        const dualTrace = { ...pendingDualPathTrace, run_id: runId };
+        appendDualPathTraceLine(dualTrace as unknown as Record<string, unknown>);
+        console.log('[DualPath] trace', JSON.stringify(dualTrace));
+        pendingDualPathTrace = null;
+      }
+      if (pendingB2AdvisoryTrace) {
+        const traceWithRun = { ...pendingB2AdvisoryTrace, run_id: runId };
+        appendB2AdvisoryTraceLine(traceWithRun);
+        console.log('[B2Advisory] trace', JSON.stringify(traceWithRun));
+        pendingB2AdvisoryTrace = null;
+      }
+      // M1-04 Shadow carry-out: capture the shortlist for the §5.1 freeze point.
+      skillRouteShortlistIds = skillRouteOutcome.candidateSkillIds;
     }
     let skillCatalogEntryCount: number | null = null;
     let skillCatalogSkillKeys: string[] = [];
@@ -9445,6 +10150,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       toolUseMessageIdByToolCallId: new Map(),
       toolResultMessageIdByToolCallId: new Map(),
       toolResultTextByToolCallId: new Map(),
+      toolInputByToolCallId: new Map(),
       toolResultFinalizedToolCallIds: new Set(),
       consecutiveToolErrorCount: 0,
       lastToolFailureCount: 0,
@@ -9492,7 +10198,15 @@ this.logAssistantModelLabel(
     // 需要原始 params 挂到 pendingChatSendReflush 供恢复后重发。
     let chatSendParams: Record<string, unknown>;
     try {
-      console.log('[OpenClawRuntime] chat.send params:', { sessionKey, messageLength: outboundMessage.length, runId });
+      console.log('[OpenClawRuntime] chat.send params:', {
+        sessionKey,
+        messageLength: outboundMessage.length,
+        runId,
+        // 每轮一行：技能过滤下发值（undefined = 不传、[] = 明确无技能）。
+        // 与 gateway 侧 [skill-filter-turn] 行按 runId 对齐，用于计算 Skill Injection Rate。
+        skillFilter: turnSkillIds ?? null,
+        skillFilterSent: turnSkillIds !== undefined,
+      });
       console.log('[OpenClawRuntime] chat.send imageAttachments diagnosis:', {
         ...getCoworkImageAttachmentDiagnostics(options.imageAttachments),
         imageAttachmentsDetail: options.imageAttachments?.map(img => ({
@@ -9543,15 +10257,66 @@ this.logAssistantModelLabel(
         ...(attachments ? { attachments } : {}),
       };
       chatSendParams = chatSendParamsValue;
+      // P3 并发隔离：给本轮开一个专属 tab 并把工具钉在上面（runtime 的
+      // applyBrowserTabToolBinding 会拒绝模型覆盖 targetId）。失败则 fail-open。
+      const browserRunTabBinding = await this.ensureBrowserRunTabBinding(sessionId);
+      if (browserRunTabBinding) {
+        chatSendParams.toolBindings = { browser: browserRunTabBinding };
+      }
       assertOpenClawChatSendPayloadWithinLimit(sessionId, chatSendParams, attachments);
+      // Native 只读 Trace（P1/G3）：dispatch 冻结点。位置与 shadow 冻结一致
+      // （payload 已终态、chat.send 尚未发出），但两者互相独立：关 shadow 不影响它，
+      // 开它也不改 shadow 的入队。默认 OFF 时整块不执行。
+      if (nativeTraceOn) {
+        appendNativeTraceLine({
+          schema: 'nextwork-laya-skill-trace-v1',
+          event: 'native.turn.dispatch',
+          at: new Date().toISOString(),
+          test_batch_id: getNativeTraceBatch(),
+          session_key_hash: sha256Short(sessionKey),
+          turn_id: turnToken,
+          native_run_id: runId,
+          gateway_run_id: null,
+          git_sha: process.env.NEXTWORK_GIT_SHA?.trim() || null,
+          app_build: app.getVersion(),
+          skill_index_hash: skillIndexHash,
+          prompt_digest: sha256Short(effectivePrompt, 32),
+          prompt_origin: 'user',
+          automatic_skill_gate: { allowed: automaticSkillRoutingAllowed, reasons: skillGateReasons },
+          native_stage1: skillRouteAttempts[SkillRouteStage.Shortlist] ?? { status: 'not_observed' },
+          native_stage2: skillRouteAttempts[SkillRouteStage.Final] ?? { status: 'not_observed' },
+          native_filter: deriveNativeFilter(turnSkillIds),
+          laya: null,
+          trace_completeness: { gateway_ack: 'pending', mode: 'app' },
+        });
+      }
       this.emitActivity(sessionId, CoworkActivityStage.SendingRequest, runId);
       const chatSendStartMs = Date.now();
       firstResponseTiming.chatSendStartedAtMs = chatSendStartMs;
-      const sendResult = await client.request<Record<string, unknown>>(
-        OpenClawGatewayMethod.ChatSend,
-        chatSendParams,
-        { timeoutMs: 90_000 },
-      );
+      // M1-04 Shadow (Shadow Design §5.1 freeze point): fire-and-forget
+      // enqueue of the frozen routing decision. Non-await, non-throwing,
+      // bounded queue — chat.send is not delayed in any scenario. The payload
+      // is frozen; all four routing decisions above are final; early-exit
+      // branches above are all bypassed. Enqueue sits AFTER the timing
+      // baseline so it is not measured into the chat.send latency stat.
+      enqueueShadowSnapshot({
+        runId,
+        sessionKey,
+        agentId,
+        taskText: effectivePrompt,
+        classifyPluginIds: classifyPluginIds ? [...classifyPluginIds] : undefined,
+        pluginCandidatePool: classifyPluginEntries,
+        turnSkillIds: turnSkillIds ? [...turnSkillIds] : undefined,
+        skillRouteShortlistIds: skillRouteShortlistIds ? [...skillRouteShortlistIds] : undefined,
+        skillIndex: enabledSkillIndex,
+        tags: {
+          isPrewarmTurn: options.isPrewarmTurn === true,
+          sessionIsScheduledTask,
+          failoverLeg: options.autoFailoverTriedModels?.length ? 'failover' : null,
+          promptOrigin: 'user',  // recovery prompts are tagged by their synthetic text; first phase does not distinguish.
+        },
+      });
+      const sendResult = await this.sendChatWithBindingFallback(client, sessionId, chatSendParams);
       const chatSendElapsedMs = Date.now() - chatSendStartMs;
       firstResponseTiming.chatSendAckAtMs = Date.now();
       this.emitActivity(sessionId, CoworkActivityStage.WaitingForModel, runId);
@@ -9569,6 +10334,22 @@ this.logAssistantModelLabel(
       const returnedRunId = typeof sendResult?.runId === 'string' ? sendResult.runId.trim() : '';
       if (returnedRunId) {
         this.bindRunIdToTurn(sessionId, returnedRunId);
+      }
+      // Native 只读 Trace（P1/G3）：Gateway ack 关联。拿不到 runId 就显式记
+      // not_observed，绝不用 app runId 冒充 gateway runId。
+      if (nativeTraceOn) {
+        appendNativeTraceLine({
+          schema: 'nextwork-laya-skill-trace-v1',
+          event: 'native.turn.ack',
+          at: new Date().toISOString(),
+          test_batch_id: getNativeTraceBatch(),
+          session_key_hash: sha256Short(sessionKey),
+          turn_id: turnToken,
+          native_run_id: runId,
+          gateway_run_id: returnedRunId || null,
+          ack_latency_ms: chatSendElapsedMs,
+          trace_completeness: { gateway_ack: returnedRunId ? 'ok' : 'not_observed', mode: 'app' },
+        });
       }
     } catch (error) {
       // 刀2：容忍模式激活中且 turn 还活着 → chat.send 是被 WS flush 的（断连，
@@ -15028,6 +15809,19 @@ this.logAssistantModelLabel(
     const rawPhase = typeof data.phase === 'string' ? data.phase.trim() : '';
     const phase = rawPhase === 'end' ? 'result' : rawPhase;
     const toolCallId = typeof data.toolCallId === 'string' ? data.toolCallId.trim() : '';
+    try {
+      const usage = this.routeUsageByRunId.get(turn.runId);
+      const rawName = typeof data.tool === 'string' ? data.tool : (typeof data.name === 'string' ? data.name : '');
+      if (usage && rawName) {
+        recordToolUsage(usage, {
+          toolName: rawName,
+          args: data.args ?? data.input,
+          phase: phase === 'result' ? 'result' : 'start',
+        });
+      }
+    } catch {
+      // 观测失败不影响对话
+    }
 
     if (isContextMaintenanceToolEvent(data)) {
       turn.hasContextMaintenanceTool = true;
@@ -15179,6 +15973,10 @@ this.logAssistantModelLabel(
         },
       });
       turn.toolUseMessageIdByToolCallId.set(toolCallId, toolUseMessage.id);
+      // Keep the call's arguments: result events from the exec/CLI path omit
+      // `args`, and the repeat guards below would otherwise treat every
+      // consecutive call of that tool as byte-identical.
+      turn.toolInputByToolCallId.set(toolCallId, data.args);
       this.emit('message', sessionId, toolUseMessage);
       this.turnHistorySync.scheduleThinking(sessionId, toolCallId);
 
@@ -15255,6 +16053,10 @@ this.logAssistantModelLabel(
       const previous = turn.toolResultTextByToolCallId.get(toolCallId) ?? '';
       const isError = resolveToolEventIsError(data);
       const finalContent = incoming.trim() ? incoming : previous;
+      // P3 修复：内置 browser 的 screenshot 忽略模型给的 path，图实际落在
+      // state/media/outbound；这里按模型请求的 path 再复制一份，避免后续
+      // exec 校验 NOT FOUND。result 事件可能不带 args，用 start 事件缓存兜底。
+      this.persistBrowserScreenshotIfRequested(turn, toolCallId, toolNameRaw, data);
       if (isOpenClawToolLoopBlockedResultText(finalContent)) {
         turn.toolLoopBlockReason = finalContent.trim().slice(0, 400);
       }
@@ -15438,10 +16240,13 @@ this.logAssistantModelLabel(
       turn.lastToolFailureSignature === signature ? turn.lastToolFailureCount + 1 : 1;
     turn.lastToolFailureSignature = signature;
 
-    const argsSignature = buildToolArgsSignature(toolNameRaw, args);
-    turn.lastToolArgsFailureCount =
-      turn.lastToolArgsSignature === argsSignature ? turn.lastToolArgsFailureCount + 1 : 1;
-    turn.lastToolArgsSignature = argsSignature;
+    const failureIdentityArgs = resolveToolIdentityArgs(args, turn.toolInputByToolCallId.get(toolCallId));
+    if (failureIdentityArgs) {
+      const argsSignature = buildToolArgsSignature(toolNameRaw, failureIdentityArgs);
+      turn.lastToolArgsFailureCount =
+        turn.lastToolArgsSignature === argsSignature ? turn.lastToolArgsFailureCount + 1 : 1;
+      turn.lastToolArgsSignature = argsSignature;
+    }
 
     if (turn.lastToolFailureCount < resolveMaxIdenticalToolFailures()) {
       return;
@@ -15509,7 +16314,13 @@ this.logAssistantModelLabel(
     args: unknown,
     resultText: string,
   ): boolean {
-    const argsSignature = buildToolArgsSignature(toolNameRaw, args);
+    const identityArgs = resolveToolIdentityArgs(args, turn.toolInputByToolCallId.get(toolCallId));
+    if (!identityArgs) {
+      // No arguments on either the result or the start event: identity is
+      // unknowable, so this must not be counted as a repeat.
+      return false;
+    }
+    const argsSignature = buildToolArgsSignature(toolNameRaw, identityArgs);
     turn.lastToolArgsRepeatCount =
       turn.lastToolArgsRepeatSignature === argsSignature ? turn.lastToolArgsRepeatCount + 1 : 1;
     turn.lastToolArgsRepeatSignature = argsSignature;
@@ -19948,6 +20759,19 @@ this.logAssistantModelLabel(
   }
 
   private cleanupSessionTurn(sessionId: string): void {
+    try {
+      const active = this.activeTurns.get(sessionId);
+      if (active) {
+        const usage = this.routeUsageByRunId.get(active.runId);
+        if (usage) {
+          const report = finalizeRouteUsage(usage);
+          appendRouteUsageLine({ run_id: active.runId, ...report });
+          this.routeUsageByRunId.delete(active.runId);
+        }
+      }
+    } catch {
+      // 观测失败不影响会话清理
+    }
     const turn = this.activeTurns.get(sessionId);
     if (turn) {
       // Clear client-side timeout watchdog
@@ -20021,6 +20845,7 @@ this.logAssistantModelLabel(
     if (completedNormally) {
       this.refreshContinuityCapsule(sessionId, ContinuityCapsuleSource.PostRun);
     }
+    this.releaseBrowserRunTab(sessionId);
     this.activeTurns.delete(sessionId);
     setCoworkProxySessionId(null);
     if (completedNormally) {
@@ -20282,6 +21107,7 @@ this.logAssistantModelLabel(
       toolUseMessageIdByToolCallId: new Map(),
       toolResultMessageIdByToolCallId: new Map(),
       toolResultTextByToolCallId: new Map(),
+      toolInputByToolCallId: new Map(),
       toolResultFinalizedToolCallIds: new Set(),
       consecutiveToolErrorCount: 0,
       lastToolFailureCount: 0,
