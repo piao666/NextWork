@@ -210,6 +210,12 @@ interface GatewayRunLogEntry {
 const CRON_RUNS_MIN_PAGE_SIZE = 50;
 const CRON_RUNS_MAX_PAGE_SIZE = 200;
 
+/**
+ * listAllRuns 单次加载最多向引擎翻的页数（每页 ≤200 行，即最多看 2000 行原始
+ * run log）。用途见 listAllRuns 里的翻页保险丝注释。
+ */
+const MAX_RUN_HISTORY_PAGES = 10;
+
 /** 请求条数归一化：非有限值当 0，负数归零，小数向下取整。 */
 function normalizeRunPageNumber(value: number): number {
   if (!Number.isFinite(value)) return 0;
@@ -470,6 +476,39 @@ export function isInternalScheduledTaskJob(job: InternalScheduledTaskCandidate):
     typeof payloadText === 'string' &&
     payloadText.trim().startsWith(InternalTaskMarker.MemoryCorePayloadPrefix)
   );
+}
+
+/**
+ * 已被引擎收敛删除的 OpenClaw 系统任务（skill history scan）留在 run log 里的
+ * 孤儿行判别。
+ *
+ * `internalJobIds` 按「当前活着的 job」反查 payload.kind，盖不住 job 已删的行：
+ * 扫描周期置 0 / agent 或 workspace 消失时，引擎会把 skill-history-scan-* 的
+ * 系统 job 整个收敛删除（skill-history-scan-monitor.ts 的 stale monitor
+ * cleanup），但 task_runs 里它名下的历史行按「job 删除后历史保留」的通用规则
+ * 留存 —— jobId 匹配不到任何活 job，过滤漏掉，就以 summary 文本当标题、
+ * 打上「任务已删除」混进用户运行历史（2026-11-06 现场就是这批
+ * "skill history scan completed / Skill history scan failed for ..."）。
+ *
+ * 孤儿行上没有 job 可查 payload.kind，只能认引擎 run summary 常量
+ * （openclaw/src/skills/workshop/history-scan-cron.ts 全部三条出口）：
+ * 'skill history scan completed' / 'skill history scan disabled' /
+ * `Skill history scan failed for <workspace>: ...`。这些是引擎写库的机器
+ * 常量而非用户文案，与错误判据靠 code 的原则不冲突。
+ *
+ * 心跳/收藏审阅不在此列：那两个 monitor job 由引擎常驻收敛，没有「关掉开关
+ * 即删 job」的出口，孤儿形态没有现场；发现再补，别先放大判面。
+ */
+const SKILL_HISTORY_SCAN_RUN_SUMMARIES: ReadonlySet<string> = new Set([
+  'skill history scan completed',
+  'skill history scan disabled',
+]);
+
+function isOrphanedInternalRunEntry(entry: GatewayRunLogEntry): boolean {
+  const summary = typeof entry.summary === 'string' ? entry.summary.trim() : '';
+  if (!summary) return false;
+  if (SKILL_HISTORY_SCAN_RUN_SUMMARIES.has(summary)) return true;
+  return summary.startsWith('Skill history scan failed for ');
 }
 
 /**
@@ -1728,7 +1767,18 @@ export class CronJobService {
     const pageSize = getGatewayRunPageSize(targetCount);
     logGatewayRunPageClamp('all', targetCount, visibleOffset, pageSize);
 
+    // 翻页保险丝：被过滤掉的行（内部 job / 孤儿系统行 / 状态日期不匹配）不计入
+    // 可见条数，循环会一直向后翻直到填满或翻完。引擎侧 cron.runs 每页都是一次
+    // task_runs 全表读 + 排序（task-run-history.ts 没有 SQL 级分页），行数大的
+    // 库（高频系统扫描 + 每轮失败都记行）会把首屏拖成几十次串行全表读。这里把
+    // 单次加载封顶在 MAX_RUN_HISTORY_PAGES 页——可见条数不足就少给几条，别把
+    // 整本翻完。正解（SQL 分页 + 行数保留上限）在引擎侧，见
+    // docs/engine-diagnostics/ 的对应文档。
+    let fetchedPages = 0;
+
     while (visibleRuns.length < targetCount) {
+      if (fetchedPages >= MAX_RUN_HISTORY_PAGES) break;
+      fetchedPages++;
       const requestLimit = getGatewayRunRequestLimit(pageSize, targetCount - visibleRuns.length);
       const result = await client.request<{ entries?: GatewayRunLogEntry[] }>('cron.runs', {
         scope: 'all',
@@ -1741,6 +1791,10 @@ export class CronJobService {
 
       for (const entry of entries) {
         if (internalJobIds.has(entry.jobId)) continue;
+        // job 还活着的内部行由上面那道盖住；job 已被引擎收敛删除的孤儿行
+        // （skill history scan 等）在这里按 summary 常量补判，见
+        // isOrphanedInternalRunEntry 的注释。
+        if (isOrphanedInternalRunEntry(entry)) continue;
         const run = this.backfillRunModelFromSession(mapGatewayRun(entry, deliveryMap.get(entry.jobId)));
         if (!matchesRunFilter(run, filter)) continue;
         visibleRuns.push({

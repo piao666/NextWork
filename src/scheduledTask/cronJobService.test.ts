@@ -233,6 +233,119 @@ describe('CronJobService internal task filtering', () => {
 
     expect(runs.map(run => run.taskId)).toEqual(['user-job-2']);
   });
+
+  // 2026-11-06 现场：扫描周期置 0 / agent 消失后，引擎把 skill-history-scan-*
+  // 的系统 job 收敛删除，task_runs 里它名下的历史行残留。jobId 匹配不到活 job，
+  // internalJobIds 盖不住，孤儿行以 summary 当标题、顶着「任务已删除」混进
+  // 全局运行历史（"skill history scan completed" / "Skill history scan
+  // failed for ...: FailoverError: ..."）。
+  test('hides orphaned skill-history-scan runs whose job was converged away', async () => {
+    const userJob = makeGatewayJob({ id: 'user-job-1', name: 'User task 1' });
+    const entries = [
+      {
+        ts: 3,
+        jobId: 'skill-history-scan-gone',
+        status: GatewayStatus.Error,
+        runAtMs: 3,
+        summary:
+          'Skill history scan failed for C:\\state\\workspace-twin-x: FailoverError: Unknown model: lobsterai-server/deepseek-v4.1-flash-1017',
+      },
+      { ts: 2, jobId: 'skill-history-scan-gone', status: GatewayStatus.Ok, runAtMs: 2, summary: 'skill history scan completed' },
+      { ts: 1, jobId: 'skill-history-scan-gone', status: GatewayStatus.Skipped, runAtMs: 1, summary: 'skill history scan disabled' },
+      { ts: 0, jobId: 'user-job-1', status: GatewayStatus.Ok, runAtMs: 0 },
+    ];
+    const service = new CronJobService({
+      getGatewayClient: () => ({
+        request: async <T>(method: string, params?: unknown) => {
+          if (method === 'cron.list') {
+            return { jobs: [userJob] } as T;
+          }
+          if (method === 'cron.runs') {
+            const runParams = params as { offset?: number; limit?: number } | undefined;
+            const start = runParams?.offset ?? 0;
+            const end = start + (runParams?.limit ?? entries.length);
+            return { entries: entries.slice(start, end) } as T;
+          }
+          return {} as T;
+        },
+      }),
+      ensureGatewayReady: async () => {},
+    });
+
+    const runs = await service.listAllRuns(10, 0);
+
+    expect(runs.map(run => run.taskId)).toEqual(['user-job-1']);
+  });
+
+  // 用户自己的任务删了之后，历史行照旧显示（打「任务已删除」标）——孤儿过滤
+  // 只吃 skill history scan 的三条引擎常量，不能把普通用户历史也吞了。
+  test('keeps orphaned user-task runs visible', async () => {
+    const userJob = makeGatewayJob({ id: 'user-job-1', name: 'User task 1' });
+    const entries = [
+      { ts: 2, jobId: 'deleted-user-job', status: GatewayStatus.Ok, runAtMs: 2, summary: '每日文案 done' },
+      { ts: 1, jobId: 'user-job-1', status: GatewayStatus.Ok, runAtMs: 1 },
+    ];
+    const service = new CronJobService({
+      getGatewayClient: () => ({
+        request: async <T>(method: string, params?: unknown) => {
+          if (method === 'cron.list') {
+            return { jobs: [userJob] } as T;
+          }
+          if (method === 'cron.runs') {
+            const runParams = params as { offset?: number; limit?: number } | undefined;
+            const start = runParams?.offset ?? 0;
+            const end = start + (runParams?.limit ?? entries.length);
+            return { entries: entries.slice(start, end) } as T;
+          }
+          return {} as T;
+        },
+      }),
+      ensureGatewayReady: async () => {},
+    });
+
+    const runs = await service.listAllRuns(10, 0);
+
+    expect(runs.map(run => run.taskId)).toEqual(['deleted-user-job', 'user-job-1']);
+    expect(runs[0].taskDeleted).toBe(true);
+  });
+
+  // 翻页保险丝：行数被过滤掉太多时单次加载最多翻 MAX_RUN_HISTORY_PAGES 页，
+  // 不把整本 run log 翻完（引擎侧每页都是一次全表读）。
+  test('stops paging after the fuse limit even when visible runs are not filled', async () => {
+    const userJob = makeGatewayJob({ id: 'user-job-1', name: 'User task 1' });
+    let runsRequests = 0;
+    const service = new CronJobService({
+      getGatewayClient: () => ({
+        request: async <T>(method: string, params?: unknown) => {
+          if (method === 'cron.list') {
+            return { jobs: [userJob] } as T;
+          }
+          if (method === 'cron.runs') {
+            runsRequests++;
+            const runParams = params as { offset?: number; limit?: number } | undefined;
+            const limit = runParams?.limit ?? 50;
+            // 全是孤儿 scan 行的库：翻不完，但保险丝必须在 10 页内停。
+            const offset = runParams?.offset ?? 0;
+            const entries = Array.from({ length: limit }, (_, i) => ({
+              ts: offset + i,
+              jobId: 'skill-history-scan-gone',
+              status: GatewayStatus.Ok,
+              runAtMs: offset + i,
+              summary: 'skill history scan completed',
+            }));
+            return { entries } as T;
+          }
+          return {} as T;
+        },
+      }),
+      ensureGatewayReady: async () => {},
+    });
+
+    const runs = await service.listAllRuns(200, 0);
+
+    expect(runs).toEqual([]);
+    expect(runsRequests).toBeLessThanOrEqual(10);
+  });
 });
 
 describe('CronJobService gateway readiness', () => {
