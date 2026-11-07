@@ -157,8 +157,52 @@ export function convertTabularLinesToTables(markdown: string): string {
   return result.join('\n');
 }
 
+/**
+ * A text line directly followed by a bare `---` is not a horizontal rule in
+ * CommonMark — it is a *setext* heading underline, so the entire preceding
+ * paragraph is swallowed as an `<h2>` and the rule disappears. LLM-authored
+ * digests use `---` as a section separator between items, which produced this
+ * exact shape (定时任务「科技早报」2026-10-20 的运行记录): `**事件**：…`、
+ * `**影响**：…`、`**可跟进行动**：…` 三段被整段吞进同一个 `<h2>`，而 h2 在
+ * .markdown-heading-h2 里是 `display:flex; align-items:center`，于是三段被
+ * 压成并排的窄列、彼此串行。Insert a blank line before a bare thematic break
+ * so it parses as `<hr>` again.
+ *
+ * Only `-` runs are converted: `===` is likewise a setext underline, but a model
+ * writing `标题\n===` means a heading, whereas `---` after prose means a rule.
+ * Fenced code and indented code are left untouched, and the preceding line must
+ * be non-empty — after a blank line the break already parses as `<hr>`.
+ */
+export function ensureBlankLineBeforeThematicBreak(markdown: string): string {
+  const lines = markdown.split('\n');
+  // 文档开头的 `---` 是 front matter 的开界，配对的闭界同样是 `---`；往里面塞空行会把
+  // 整块 front matter 拆坏，所以整段原样跳过。
+  const hasFrontMatter = lines[0]?.trim() === '---';
+  let frontMatterEnd = hasFrontMatter
+    ? lines.findIndex((line, index) => index > 0 && line.trim() === '---')
+    : -1;
+  const result: string[] = [];
+  let inFence = false;
+  for (const [index, line] of lines.entries()) {
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+      result.push(line);
+      continue;
+    }
+    // 0-3 个前导空格才是顶层；4 空格起是缩进代码块里的内容，不能拆。
+    if (!inFence && index > frontMatterEnd && /^ {0,3}-{3,}[ \t]*$/.test(line)) {
+      const previous = result[result.length - 1];
+      if (previous !== undefined && previous.trim()) {
+        result.push('');
+      }
+    }
+    result.push(line);
+  }
+  return result.join('\n');
+}
+
 /** Apply all markdown pre-processing before rendering. */
 export function preprocessMarkdown(markdown: string): string {
   const { markdown: withoutStyles } = extractSnapshotStyles(ensureBlankLineAfterHtmlClose(markdown));
-  return convertTabularLinesToTables(withoutStyles);
+  return convertTabularLinesToTables(ensureBlankLineBeforeThematicBreak(withoutStyles));
 }
