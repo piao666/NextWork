@@ -206,6 +206,11 @@ import {
 import { isPdfFilePath, renderPdfPagesForVision } from './pdfVisionRender';
 import PlanConfirmationCard from './PlanConfirmationCard';
 import { parseProposedPlanBlock } from './proposedPlanParser';
+import {
+  probeScrollJitter,
+  probeScrollJitterThrottled,
+  resetScrollJitterThrottle,
+} from './scrollJitterProbe';
 import { buildSelectedKitContextPrompt } from './selectedKitContextPrompt';
 import { buildSelectedSkillRoutingPrompt } from './selectedSkillRoutingPrompt';
 import SelectedTextActionToolbar from './SelectedTextActionToolbar';
@@ -1832,8 +1837,10 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const [showExportOptions, setShowExportOptions] = useState(false);
 
   useEffect(() => {
+    resetScrollJitterThrottle();
     userDetachedFromBottomRef.current = false;
     updateShouldAutoScroll(true);
+    probeScrollJitter(`session-switch session=${currentSession?.id ?? 'unknown'}`);
   }, [currentSession?.id, updateShouldAutoScroll]);
 
   const handleCompactContext = useCallback(() => {
@@ -4261,6 +4268,10 @@ if (isAgentBrowserPreviewTabOpen) {
   const handleMessagesScroll = useCallback(() => {
     const container = scrollContainerRef.current;
     if (!container) return;
+    probeScrollJitterThrottled(
+      'conversation-scroll',
+      () => `scroll session=${currentSession?.id ?? 'unknown'} top=${Math.round(container.scrollTop)} height=${container.scrollHeight} client=${container.clientHeight} distance=${Math.round(container.scrollHeight - container.scrollTop - container.clientHeight)} autoScroll=${shouldAutoScrollRef.current} userDetached=${userDetachedFromBottomRef.current} domChildren=${container.children.length}`,
+    );
     syncRailThumb(container);
     syncConversationScrollFade();
     const distanceToBottom = container.scrollHeight - container.scrollTop - container.clientHeight;
@@ -4293,6 +4304,9 @@ if (isAgentBrowserPreviewTabOpen) {
         isLoadingMoreMessagesRef.current = true;
         setIsLoadingMoreMessages(true);
         prevScrollHeightRef.current = container.scrollHeight;
+        probeScrollJitter(
+          `load-older[trigger] session=${sessionId} offset=${offset} beforeHeight=${container.scrollHeight} client=${container.clientHeight} top=${Math.round(container.scrollTop)}`,
+        );
         logDetailDiagnostic(`loading older messages after scrolling near the top for session ${sessionId}; current offset is ${offset}.`);
         coworkService.loadMoreMessages(sessionId).catch(() => {
           prevScrollHeightRef.current = null;
@@ -4522,7 +4536,11 @@ if (isAgentBrowserPreviewTabOpen) {
     const container = scrollContainerRef.current;
     if (!container || prevScrollHeightRef.current === null) return;
     const newScrollHeight = container.scrollHeight;
+    const beforeTop = container.scrollTop;
     container.scrollTop += newScrollHeight - prevScrollHeightRef.current;
+    probeScrollJitter(
+      `prepend-compensate prevHeight=${prevScrollHeightRef.current} newHeight=${newScrollHeight} delta=${newScrollHeight - prevScrollHeightRef.current} beforeTop=${Math.round(beforeTop)} afterTop=${Math.round(container.scrollTop)} children=${container.children.length}`,
+    );
     prevScrollHeightRef.current = null;
     isLoadingMoreMessagesRef.current = false;
     setIsLoadingMoreMessages(false);
@@ -6082,7 +6100,13 @@ if (isAgentBrowserPreviewTabOpen) {
     }
     const container = scrollContainerRef.current;
     if (container) {
+      const beforeTop = container.scrollTop;
+      const beforeHeight = container.scrollHeight;
       container.scrollTop = container.scrollHeight;
+      // 探针只读 DOM 与 ref，不引入新的 deps（否则每个增量都会重建 effect）。
+      probeScrollJitter(
+        `force-bottom[effect] beforeTop=${Math.round(beforeTop)} beforeHeight=${beforeHeight} afterTop=${Math.round(container.scrollTop)} afterHeight=${container.scrollHeight} client=${container.clientHeight} delta=${Math.round(container.scrollHeight - beforeHeight)} msgLen=${messagesLength} isStreaming=${isStreaming} compacting=${isContextCompacting} turns=${turns.length}`,
+      );
       setIsScrollable(container.scrollHeight > container.clientHeight);
     }
     // Sync rail index to last when auto-scrolled to bottom
@@ -6119,8 +6143,22 @@ if (isAgentBrowserPreviewTabOpen) {
         const next = el.scrollHeight > el.clientHeight;
         return previous === next ? previous : next;
       });
-      if (!shouldAutoScrollRef.current || isNavigatingRef.current) return;
+      if (!shouldAutoScrollRef.current || isNavigatingRef.current) {
+        probeScrollJitterThrottled(
+          'resize-observer',
+          () => `resize[skip] session=${currentSession?.id ?? 'unknown'} contentHeight=${el.scrollHeight} client=${el.clientHeight} top=${Math.round(el.scrollTop)}`,
+          500,
+        );
+        return;
+      }
+      const beforeTop = el.scrollTop;
+      const beforeHeight = el.scrollHeight;
       el.scrollTop = el.scrollHeight;
+      probeScrollJitterThrottled(
+        'resize-observer',
+        () => `force-bottom[resize] session=${currentSession?.id ?? 'unknown'} beforeTop=${Math.round(beforeTop)} beforeHeight=${beforeHeight} afterTop=${Math.round(el.scrollTop)} afterHeight=${el.scrollHeight} client=${el.clientHeight} delta=${Math.round(el.scrollHeight - beforeHeight)}`,
+        500,
+      );
     };
     const observer = new ResizeObserver(syncAfterResize);
     observer.observe(container);
@@ -6807,13 +6845,20 @@ if (isAgentBrowserPreviewTabOpen) {
         style={{ minWidth: isArtifactPanelExpanded ? 0 : COWORK_DETAIL_MIN_WIDTH }}
       >
       <div className="relative z-10 flex-1 min-h-0">
+        {/*
+          overflow-anchor: none —— 关掉浏览器原生滚动锚定。
+          顶部加载历史时我们用 prevScrollHeightRef 手动补偿 scrollTop，
+          浏览器锚定会同时再补偿一次，两边叠加后位置翻倍
+          （实测插入 delta=833 时实际位移 1300+）。
+          首页 .cowork-home-scroll-container 出于同样理由早就设了 none。
+        */}
         <div
           ref={scrollContainerRef}
           onScroll={handleMessagesScroll}
           onWheel={handleMessagesWheel}
           onMouseUp={handleAssistantTextSelection}
           className="cowork-scrollbar relative h-full min-h-0 overflow-y-auto pt-3"
-          style={{ scrollbarGutter: 'stable both-edges' }}
+          style={{ scrollbarGutter: 'stable both-edges', overflowAnchor: 'none' }}
         >
           {selectedTextAction && (
             <SelectedTextActionToolbar
