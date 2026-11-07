@@ -22,8 +22,8 @@ import {
   type OpenClawSessionPatch,
   OpenClawSessionReasoningLevel,
 } from '../../../common/openclawSession';
-import { resolveScheduledTaskOnlyErrorKey } from '../../../scheduledTask/scheduledTaskOnlyErrorKeys';
 import { writeDroppedRun } from '../../../scheduledTask/droppedRunLedger';
+import { resolveScheduledTaskOnlyErrorKey } from '../../../scheduledTask/scheduledTaskOnlyErrorKeys';
 import { isScheduledTaskTimeoutFailure } from '../../../scheduledTask/timeoutFailure';
 import {
   type AgentBrowserToolEvent,
@@ -151,6 +151,7 @@ import {
 import {
   extractGatewayHistoryEntries,
   extractGatewayMessageText,
+  isGatewayMessageDegraded,
   isHeartbeatAckText,
   isPreCompactionMemoryFlushPromptText,
   isSilentReplyPrefixText,
@@ -242,12 +243,11 @@ import {
   resolveClassifyModel,
 } from './directCoworkClassify';
 import {
-  type L1Decision,
   isExplicitContinuationShaped,
   isLongTaskShaped,
+  type L1Decision,
   matchClassificationRules,
 } from './directCoworkClassifyRules';
-import { decideTurnTier } from './turnTierDecision';
 import { recordGatewayConnectionEvent } from './gatewayConnectionDiagnostics';
 import {
   describeModelDimensionScore,
@@ -327,6 +327,7 @@ import {
   type ShortlistTurnSkillsOptions,
   type TurnSkillIndexEntry,
 } from './turnSkillRouter';
+import { decideTurnTier } from './turnTierDecision';
 import {
   buildTurnToolSurfaceDiagnostic,
   isChatSendToolsAllowForwardingEnabled,
@@ -3797,6 +3798,57 @@ const extractSentFilePathsFromHistory = (messages: unknown[]): string[] => {
 };
 
 /**
+ * 这一窗 history 里有没有 assistant 消息被引擎降级成了占位符。
+ *
+ * 对「逐条/整段对账」的链路（syncCronRunHistory、reconcileWithHistory）来说，
+ * 降级不是「少一条正文」这么简单：权威条目少一条会让本地与权威的对齐整体错位，
+ * 进而触发 full replace，把本地**已正确落库**的正文连同相邻条目一起抹掉。
+ * 命中时整趟对账就该放弃 —— history 不可信，宁可不写也不能写坏。
+ */
+const historyHasDegradedAssistant = (messages: unknown[]): boolean => {
+  for (const msg of messages) {
+    if (!isRecord(msg)) continue;
+    const role = typeof msg.role === 'string' ? msg.role.trim().toLowerCase() : '';
+    if (role !== 'assistant') continue;
+    if (isGatewayMessageDegraded(msg)) {
+      return true;
+    }
+  }
+  return false;
+};
+
+/**
+ * 本轮（最后一条 user 之后）里有没有 assistant 消息被引擎降级成了占位符。
+ *
+ * 引擎 chat.history 对单条 UTF-8 > 128KB 的消息整条换成
+ * `[chat.history omitted: message too large]`（见 openclawHistory 的
+ * CHAT_HISTORY_DEGRADED_SENTINELS）。命中意味着**这一轮的历史正文不完整**：
+ * 无论把它读成空串还是退回到别的段，拿去覆盖已落库的正文都是往坏的方向走。
+ */
+const currentTurnHasDegradedAssistant = (messages: unknown[]): boolean => {
+  let lastUserIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (isRecord(msg) && (msg as Record<string, unknown>).role === 'user') {
+      lastUserIdx = i;
+      break;
+    }
+  }
+
+  const startIdx = lastUserIdx >= 0 ? lastUserIdx + 1 : 0;
+  for (let i = startIdx; i < messages.length; i++) {
+    const msg = messages[i];
+    if (!isRecord(msg)) continue;
+    const role = typeof msg.role === 'string' ? msg.role.trim().toLowerCase() : '';
+    if (role !== 'assistant') continue;
+    if (isGatewayMessageDegraded(msg)) {
+      return true;
+    }
+  }
+  return false;
+};
+
+/**
  * Extract and concatenate all assistant text from the current turn in chat.history.
  * The current turn starts after the last user message.
  */
@@ -3844,6 +3896,24 @@ const extractLastAssistantSegmentInTurn = (messages: unknown[]): string => {
   }
 
   const startIdx = lastUserIdx >= 0 ? lastUserIdx + 1 : 0;
+  // 最后一条 assistant 被引擎降级成占位符时，extractMessageText 会把它读成空串，
+  // 于是下面的循环会顺着退回更早的段，拿中间某个工具轮的话冒充本轮正文 —— 那一样
+  // 会把已经正确落库的完整正文覆盖掉。这里挡一道，作为本函数自身语义的兜底
+  // （syncFinalAssistantWithHistory 那边另有一道闸：canonicalText 见降级即置空，
+  // 会在调用本函数之前就 return）。
+  let lastAssistantIdx = -1;
+  for (let i = startIdx; i < messages.length; i++) {
+    const msg = messages[i];
+    if (!isRecord(msg)) continue;
+    const role = typeof msg.role === 'string' ? msg.role.trim().toLowerCase() : '';
+    if (role === 'assistant') {
+      lastAssistantIdx = i;
+    }
+  }
+  if (lastAssistantIdx >= 0 && isGatewayMessageDegraded(messages[lastAssistantIdx])) {
+    return '';
+  }
+
   let lastAssistantText = '';
   for (let i = startIdx; i < messages.length; i++) {
     const msg = messages[i];
@@ -19615,6 +19685,17 @@ this.logAssistantModelLabel(
       const previousCursor = this.cronHistoryCursorBySession.get(sessionId);
       const previousHistoryCountKnown = previousCursor?.runHistoryKey === runHistoryKey;
       const previousHistoryCount = previousHistoryCountKnown && previousCursor ? previousCursor.count : 0;
+      // 引擎降级过正文（单条 UTF-8 > 128KB，见 historyHasDegradedAssistant）时
+      // 这一窗 history 是残缺的：权威条目会缺一条，对齐整体错位，往下走要么
+      // full replace 抹掉本地已正确落库的正文，要么把占位符原样写进去。
+      // 直接放弃这一趟 —— 本地已有的内容是上一趟同步写好的，不动它就是对的。
+      if (historyHasDegradedAssistant(history.messages)) {
+        console.warn(
+          '[CronHistorySync] gateway history contains a degraded (oversized) message; skipping this sync to preserve local content.',
+          `sessionId=${sessionId}`,
+        );
+        return;
+      }
       this.cronHistoryCursorBySession.set(sessionId, { runHistoryKey, count: history.messages.length });
       this.syncSystemMessagesFromHistory(sessionId, history.messages, {
         previousCountKnown: previousHistoryCountKnown,
@@ -19799,6 +19880,17 @@ this.logAssistantModelLabel(
 
       // Update gateway history cursor for system message tracking
       this.gatewayHistoryCountBySession.set(sessionId, history.messages.length);
+
+      // 同 syncCronRunHistory：这一窗 history 里有被引擎降级成占位符的消息时，
+      // 权威条目缺失会让 tail alignment 错位，进而走 full replace 抹掉本地已正确
+      // 落库的正文。整趟跳过，本地内容原样保留。
+      if (historyHasDegradedAssistant(history.messages)) {
+        console.warn(
+          '[Reconcile] gateway history contains a degraded (oversized) message; skipping this sync to preserve local content.',
+          `sessionId=${sessionId}`,
+        );
+        return;
+      }
 
       // Sync system messages (reminders etc.)
       const previousHistoryCountKnown = this.gatewayHistoryCountBySession.has(sessionId);
@@ -20135,11 +20227,23 @@ this.logAssistantModelLabel(
         // The previous non-channel backward scan could return stale assistant text
         // from a prior turn when the gateway rejected the current run (empty final).
         const rawCanonicalText = extractCurrentTurnAssistantText(history.messages);
+        // 引擎把本轮某条 assistant 降级成占位符（单条 UTF-8 > 128KB，
+        // 见 openclawHistory 的 CHAT_HISTORY_DEGRADED_SENTINELS）时，这一轮的
+        // history 正文是**残缺**的：拼出来的最多只是后半截。拿它覆盖已落库的
+        // 完整正文等于把用户的内容截短，所以整轮放弃 —— 走下面
+        // `if (!canonicalText) return` 保住落库原文。2026-11-07 比赛助手实测：
+        // kimi-k3 一轮 182632 字符，history 里只剩 41 字符占位符，
+        // `updating last segment: 182632 -> 41` 把正文永久改写。
+        const turnHistoryDegraded = currentTurnHasDegradedAssistant(history.messages);
         // chat.history 是原始 transcript，模型写成正文的工具调用 XML 还在里面
         // （引擎的显示投影剥掉了它，所以 chat.final 才是空的）。不在这剥一层，
         // `</minimax:tool_call>` 这类残渣会跟着正文落库、一路漏到界面上。
-        canonicalText = stripToolCallXmlFromAssistantText(rawCanonicalText);
-        if (rawCanonicalText.trim()) {
+        canonicalText = turnHistoryDegraded
+          ? ''
+          : stripToolCallXmlFromAssistantText(rawCanonicalText);
+        // 降级也算「历史里本轮确有 assistant 原文」：只是正文被引擎顶掉了，
+        // 不能当成静默完成（那条路会把已落库的回复删掉）。
+        if (rawCanonicalText.trim() || turnHistoryDegraded) {
           turn.finalHistorySawAssistantText = true;
         }
 
