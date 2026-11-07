@@ -1592,6 +1592,12 @@ v20260801StrongPatchValidators['openclaw-cron-on-demand-skill-filter.patch'] = [
     snippets: ['LOBSTERAI_SKILLS_ON_DEMAND', 'skillFilter'],
   },
 ];
+v20260801StrongPatchValidators['openclaw-cron-preflight-starved-deadline-retry.patch'] = [
+  {
+    file: 'src/cron/isolated-agent/model-preflight.runtime.ts',
+    snippets: ['PREFLIGHT_TIMEOUT_RETRY_MS', 'PREFLIGHT_TIMEOUT_CACHE_TTL_MS'],
+  },
+];
 v20260801StrongPatchValidators['openclaw-cron-recent-run-no-restate.patch'] = [
   {
     file: 'src/cron/isolated-agent/run-recent-history.runtime.ts',

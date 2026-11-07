@@ -38,6 +38,7 @@ const RETAINED_PATCHES = [
   'openclaw-cron-none-no-outbound-messaging.patch',
   'openclaw-cron-notification-best-effort.patch',
   'openclaw-cron-on-demand-skill-filter.patch',
+  'openclaw-cron-preflight-starved-deadline-retry.patch',
   'openclaw-cron-preparation-failure-state.patch',
   // 下面 4 条是本分支已提交的 cron 修复（1724a09c4 / b70b46879 / 24c645479）落下时
   // 漏登记的，「ships exactly the reviewed patch set」因此常年红着——这里补回；

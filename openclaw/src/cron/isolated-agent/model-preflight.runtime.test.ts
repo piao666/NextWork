@@ -299,8 +299,9 @@ describe("preflightCronModelProvider", () => {
   it("reports a nested guarded-fetch deadline separately from endpoint failures", async () => {
     const timeoutError = new Error("request timed out");
     timeoutError.name = "TimeoutError";
-    fetchWithSsrFGuardMock.mockRejectedValueOnce(
-      new TypeError("fetch failed", { cause: timeoutError }),
+    const guardedDeadline = new TypeError("fetch failed", { cause: timeoutError });
+    fetchWithSsrFGuardMock.mockRejectedValueOnce(guardedDeadline).mockRejectedValueOnce(
+      guardedDeadline,
     );
 
     const result = await preflightCronModelProvider({
@@ -324,10 +325,102 @@ describe("preflightCronModelProvider", () => {
       throw new Error(`expected preflight unavailable, got ${result.status}`);
     }
     expect(result.reason).toContain(
-      "Last error: Local provider preflight exceeded its configured 2500ms deadline | " +
+      "Last error: Local provider preflight exceeded its configured 6000ms deadline | " +
         "fetch failed | request timed out",
     );
     expect(result.reason).not.toContain("ECONNREFUSED");
+    // The deadline retried once under the wider budget before giving up.
+    expect(fetchWithSsrFGuardMock).toHaveBeenCalledTimes(2);
+    expect(fetchWithSsrFGuardMock.mock.calls[0]?.[0]).toMatchObject({ timeoutMs: 2_500 });
+    expect(fetchWithSsrFGuardMock.mock.calls[1]?.[0]).toMatchObject({ timeoutMs: 6_000 });
+  });
+
+  it("recovers when a starved deadline succeeds on the extended retry", async () => {
+    const timeoutError = new Error("request timed out");
+    timeoutError.name = "TimeoutError";
+    fetchWithSsrFGuardMock
+      .mockRejectedValueOnce(new TypeError("fetch failed", { cause: timeoutError }))
+      .mockResolvedValueOnce({
+        response: { status: 200 },
+        release: vi.fn(async () => {}),
+      });
+
+    const result = await preflightCronModelProvider({
+      cfg: {
+        models: {
+          providers: {
+            vllm: {
+              api: "openai-completions",
+              baseUrl: "http://127.0.0.1:47912/v1",
+              models: [],
+            },
+          },
+        },
+      },
+      provider: "vllm",
+      model: "qwen3.7-max",
+    });
+
+    expect(result).toEqual({ status: "available" });
+    expect(fetchWithSsrFGuardMock).toHaveBeenCalledTimes(2);
+    expect(fetchWithSsrFGuardMock.mock.calls[1]?.[0]).toMatchObject({ timeoutMs: 6_000 });
+  });
+
+  it("caches a deadline failure briefly so later runs re-probe instead of fast-failing", async () => {
+    const timeoutError = () => Object.assign(new Error("request timed out"), {
+      name: "TimeoutError",
+    });
+    fetchWithSsrFGuardMock
+      .mockRejectedValueOnce(new TypeError("fetch failed", { cause: timeoutError() }))
+      .mockRejectedValueOnce(new TypeError("fetch failed", { cause: timeoutError() }));
+
+    const cfg = {
+      models: {
+        providers: {
+          vllm: {
+            api: "openai-completions" as const,
+            baseUrl: "http://127.0.0.1:47912/v1",
+            models: [],
+          },
+        },
+      },
+    };
+    const first = await preflightCronModelProvider({
+      cfg,
+      provider: "vllm",
+      model: "qwen3.7-max",
+      nowMs: 1_000,
+    });
+    // Within the short deadline ttl: served from cache, no new probe.
+    const cached = await preflightCronModelProvider({
+      cfg,
+      provider: "vllm",
+      model: "qwen3.7-max",
+      nowMs: 1_000 + 1_000,
+    });
+    expect(first.status).toBe("unavailable");
+    expect(cached.status).toBe("unavailable");
+    if (first.status !== "unavailable" || cached.status !== "unavailable") {
+      throw new Error("expected both preflights unavailable");
+    }
+    expect(first.retryAfterMs).toBe(5_000);
+    expect(cached.retryAfterMs).toBe(5_000);
+    expect(fetchWithSsrFGuardMock).toHaveBeenCalledTimes(2);
+
+    // Past the short ttl the endpoint is probed again rather than reusing the
+    // failure for the full five-minute window.
+    fetchWithSsrFGuardMock.mockResolvedValueOnce({
+      response: { status: 200 },
+      release: vi.fn(async () => {}),
+    });
+    const recovered = await preflightCronModelProvider({
+      cfg,
+      provider: "vllm",
+      model: "qwen3.7-max",
+      nowMs: 1_000 + 5_001,
+    });
+    expect(recovered).toEqual({ status: "available" });
+    expect(fetchWithSsrFGuardMock).toHaveBeenCalledTimes(3);
   });
 
   it("preserves nested abort details without classifying a generic abort as timeout", async () => {
