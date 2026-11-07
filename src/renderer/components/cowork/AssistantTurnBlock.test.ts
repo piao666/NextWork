@@ -343,3 +343,36 @@ test('rate-limit exhausted notice renders the error style in the conversation fl
   expect(html).toContain('text-red-500');
   expect(html).not.toContain('icon-NC_icon_tishiL');
 });
+
+// 2026-11-06 报障回归锁（运行历史弹窗「已完成无法展开看思考过程」）：
+// 过程区的折叠开关 canToggleProcess = Boolean(headerAgent) && !isStreamingTurn
+// && hasProcessContent —— headerAgent 是必要条件。RunSessionModal 此前渲染
+// AssistantTurnBlock 时漏传它（全库其余传参点都传了），弹窗里任何轮次都既没有
+// 「已完成 · Xs」头部行、也没有展开过程区的入口。这里锁的是判据机制本身：
+// 传了 → 开关在；不传 → 开关不在（漏传时的症状）。
+test('process toggle requires headerAgent — the entry vanishes without it', () => {
+  const turn: ConversationTurn = {
+    id: 'turn-toggle-regression',
+    userMessage: { id: 'user-1', type: 'user', content: '跑一轮', timestamp: 1000 },
+    assistantItems: [{
+      type: 'assistant',
+      message: {
+        id: 'think-1',
+        type: 'assistant',
+        content: '内部思考内容',
+        timestamp: 2000,
+        metadata: { isThinking: true },
+      },
+    }],
+  };
+  const toggleLabel = `aria-label="${i18nService.t('coworkTurnToggleProcess')}"`;
+
+  const withHeader = renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+    turn,
+    headerAgent: { id: 'main', name: '', icon: '', enabled: true },
+  }));
+  expect(withHeader).toContain(toggleLabel);
+
+  const withoutHeader = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
+  expect(withoutHeader).not.toContain(toggleLabel);
+});

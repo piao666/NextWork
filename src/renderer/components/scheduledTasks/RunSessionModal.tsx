@@ -3,6 +3,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom';
 import { useSelector } from 'react-redux';
 
+import { AgentId } from '@shared/agent';
 import { selectIsPostpaidEnterpriseAccount } from '../../features/enterpriseAccount/selectors';
 import {
   LocalFileRescueProvider,
@@ -17,6 +18,8 @@ import { i18nService } from '../../services/i18n';
 import { type Artifact, PREVIEWABLE_ARTIFACT_TYPES } from '../../types/artifact';
 import type { CoworkMessage, CoworkSession } from '../../types/cowork';
 import { showShellFailureToast } from '../../utils/localFileActions';
+import { RootState } from '../../store';
+import type { AgentSelectorOption } from '../cowork/AgentContextAvatar';
 import AssistantTurnBlock from '../cowork/AssistantTurnBlock';
 import {
   buildConversationTurns,
@@ -253,6 +256,18 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
   const displayItems = useMemo(() => buildDisplayItems(cleanedMessages), [cleanedMessages]);
   const turns = useMemo(() => buildConversationTurns(displayItems), [displayItems]);
 
+  // 回复区头部行（与主会话视图 CoworkSessionDetail 的 assistantHeaderAgent 同一构造）：
+  // 数字员工会话显示员工名+头像，主 agent 显示「主 Agent」+主头像。
+  // 必须传给 AssistantTurnBlock —— 折叠开关判据 canToggleProcess = Boolean(headerAgent)
+  // && …（AssistantTurnBlock.tsx），不传则 AssistantTurnHeader 整块不渲染、过程区
+  // （思考过程+工具调用）永远展不开。2026-11-06 报障「运行历史弹窗点『已完成』
+  // 无法展开看思考过程」正是此处漏传（全库其余传参点都传了）。
+  // agents 未加载完成时短暂落到默认名，加载完成后随 redux 更新自动纠正（同主视图）。
+  const agents = useSelector((state: RootState) => state.agent.agents);
+  const sessionAgent = session?.agentId ? agents.find(a => a.id === session.agentId) : undefined;
+  const headerAgent: AgentSelectorOption = sessionAgent
+    ?? { id: AgentId.Main, name: '', icon: '', enabled: true };
+
   // Detect deliverable file artifacts from the run transcript so the modal
   // shows the same end-of-turn file cards as the main session view.
   const [runArtifacts, setRunArtifacts] = useState<Artifact[]>([]);
@@ -421,6 +436,7 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
                         isPostpaid={isPostpaid}
                         turn={turn}
                         artifacts={turnArtifacts}
+                        headerAgent={headerAgent}
                         localServiceDirectory={sessionCwd}
                         onOpenArtifactPreview={handleOpenArtifactPreview}
                         showTypingIndicator={false}

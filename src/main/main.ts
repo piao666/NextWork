@@ -15431,6 +15431,19 @@ if (sessionAgentId !== 'main') {
 
   initCronJobServiceManager({
     getOpenClawRuntimeAdapter: () => openClawRuntimeAdapter,
+    // [S2b/P-04] 换模型台账（modelSwitchLedger 的 kv 存储，sqliteStore 的 kv 表）。
+    // 2026-11-06 报障现场实测：此前装配漏了这一项，CronJobService 构造函数把它兜成
+    // 恒 null —— run-preflight 两次自动换模型全部 "switch record lost"，任务详情无
+    // 持久痕迹，原模型恢复后也永远换不回（restoreAutoSwitchedModel 无据可依）。
+    // 惰性求值：换模型发生在运行期，store 那时早已初始化；万一早于 initStore 的
+    // 极端竞态，兜成 null 走既有「台账不可用」告警，不让异常炸穿轮询链。
+    getLedgerDb: () => {
+      try {
+        return getStore().getDatabase();
+      } catch {
+        return null;
+      }
+    },
     onModelUnavailableFailure: handleCronModelUnavailableFailure,
     onRunPreflightModelCheck: handleCronRunPreflightModelCheck,
     /**
