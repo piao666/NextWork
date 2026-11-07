@@ -45,6 +45,16 @@ export interface CoworkErrorDetail {
   rawErrorPreview?: string;
   failoverReason?: string;
   providerRuntimeFailureKind?: string;
+  /**
+   * Engine-side admission that a failed attempt produced no classifiable raw
+   * error at all ("missing"). Only that value exists: when raw text existed but
+   * parsed into nothing, the engine already reports
+   * `providerRuntimeFailureKind: "unclassified"` instead. Content-free by
+   * design — the lifecycle event must never carry raw provider text
+   * (SECRET_CANARY suppression), so this marker carries the *shape* of the
+   * blind spot, not its content.
+   */
+  unclassifiedRawError?: string;
   /** Model stop reason reported with the failure, e.g. `length` at the output limit. */
   stopReason?: string;
 }
@@ -58,6 +68,7 @@ const COWORK_ERROR_DETAIL_METADATA_KEYS = [
   'rawErrorPreview',
   'failoverReason',
   'providerRuntimeFailureKind',
+  'unclassifiedRawError',
   'stopReason',
 ] as const;
 
@@ -117,6 +128,7 @@ const COWORK_ERROR_DETAIL_DISPLAY_ORDER: Array<keyof CoworkErrorDetail> = [
   'providerErrorType',
   'failoverReason',
   'providerRuntimeFailureKind',
+  'unclassifiedRawError',
   'stopReason',
   'providerErrorMessagePreview',
   'rawErrorMessage',
@@ -182,6 +194,13 @@ const COWORK_ERROR_DETAIL_VALUE_ZH: Record<string, string> = {
   'auth-error': '鉴权失败',
   'network-error': '网络错误',
   'invalid-request': '请求不合法',
+  // providerRuntimeFailureKind 的「有原文但认不出」那一档：引擎原样报
+  // "unclassified"。译成一句能读懂的说明，别让英文枚举裸奔在技术详情里。
+  unclassified: '未能归类（原文已按安全策略抑制，见引擎日志）',
+  // unclassifiedRawError（引擎 2026-11-07 新增标记）：失败根本没留下原始错误
+  // 文本（诊断包 d55f55f6 的形态——errorDetail 只有 provider/model 两行）。
+  // 这不是原因，是引擎明说「这单我认不出来」——照实说，别猜。
+  missing: '无原始错误文本（引擎未能归类）',
   // 「模型不可用」在详情里不是个合格的说法 —— 用户要的是动作。统一到模型选择器
   // 下面那句 agentModelInvalidHint（同一个模型问题，界面上只有一种说法，
   // 2026-09-24 用户要求）。
@@ -256,6 +275,7 @@ const COWORK_ERROR_DETAIL_LABELS: Record<keyof CoworkErrorDetail, string> = {
   providerErrorType: '错误类型',
   failoverReason: '失败原因',
   providerRuntimeFailureKind: '运行时失败类型',
+  unclassifiedRawError: '失败原因识别',
   providerErrorMessagePreview: '服务端返回',
   rawErrorMessage: '原始错误',
   rawErrorPreview: '原始错误预览',

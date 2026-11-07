@@ -770,6 +770,23 @@ const hasNamedCause = (message: CoworkMessage, scheduledTaskTurn = false): boole
   if (scheduledTaskTurn && resolveScheduledTaskOwnErrorKey(message)) return true;
   const detail = parseCoworkErrorDetail(message.metadata?.errorDetail);
   if (hasStructuredCoworkErrorCause(detail)) return true;
+  // 引擎 2026-11-07 起的显式判词（诊断包 d55f55f6）：那轮失败**没有留下任何原始
+  // 错误文本**——四个分类字段全空，errorDetail 里此前只剩 provider/model 两行，
+  // 用户看到会话红、界面一声不吭。引擎现在对这个形态落
+  // `unclassifiedRawError: "missing"`（值不含原文，canary 抑制语义不动）。
+  //
+  // 为什么它算「有原因」而 2026-09-29 拍板的「说不出原因就不弹」不再拦它：那次
+  // 拍板针对的是**零判词**的旧形态（引擎什么证据都没给，弹出来只能是猜的兜底
+  // 文案）。missing 是引擎**明说**的机器判词 —— 同上面 stopReason=length 那条
+  // 第 0 条先例的口径（「机器判词算引擎证据，拿它当原因比猜原文可靠」）。点亮后
+  // 错误条说 ModelRequestFailed 那句（重试是合理出路，不像超时类原样重发必再撞），
+  // 技术详情多一行「失败原因识别: 无原始错误文本（引擎未能归类）」。旧版引擎落
+  // 的消息没有这个标记，行为不变（仍不弹）。
+  //
+  // 只认 "missing" 这一个值：引擎对「有原文但认不出」报的是
+  // providerRuntimeFailureKind: "unclassified"（下面 engineTexts 那条老路自己认），
+  // 两档别混。
+  if (detail?.unclassifiedRawError === 'missing') return true;
   const engineTexts = [
     detail?.providerErrorType,
     detail?.providerErrorMessagePreview,

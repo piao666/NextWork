@@ -1192,6 +1192,27 @@ test('resolveOpenClawRuntimeErrorMessage localizes the generic error when safe m
   })).toContain('模型请求失败');
 });
 
+// 2026-11-07（诊断包 d55f55f6）：那轮失败四个分类字段全空 —— 连
+// providerRuntimeFailureKind: "unclassified" 都没有（那是「有原文但认不出」的档），
+// 观察到的 errorDetail 只剩 provider/model 两行。引擎 lifecycle 现在对这个形态显式落
+// unclassifiedRawError: "missing"，本侧只需原样透传进 errorDetail。
+test('buildOpenClawRuntimeErrorDetail carries the missing marker into the detail', () => {
+  const metadata = {
+    provider: 'lobsterai-server',
+    model: 'glm-5.3',
+    unclassifiedRawError: 'missing',
+  };
+  const displayMessage = resolveOpenClawRuntimeErrorMessage('LLM request failed.', metadata);
+  const detail = buildOpenClawRuntimeErrorDetail('LLM request failed.', displayMessage, metadata);
+
+  expect(detail).toEqual({
+    rawErrorMessage: 'LLM request failed.',
+    provider: 'lobsterai-server',
+    model: 'glm-5.3',
+    unclassifiedRawError: 'missing',
+  });
+});
+
 test('buildOpenClawRuntimeErrorDetail preserves safe metadata behind the normalized copy', () => {
   const metadata = {
     provider: 'anthropic',

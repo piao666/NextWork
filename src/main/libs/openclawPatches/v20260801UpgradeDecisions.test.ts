@@ -39,8 +39,15 @@ const RETAINED_PATCHES = [
   'openclaw-cron-notification-best-effort.patch',
   'openclaw-cron-on-demand-skill-filter.patch',
   'openclaw-cron-preparation-failure-state.patch',
+  // 下面 4 条是本分支已提交的 cron 修复（1724a09c4 / b70b46879 / 24c645479）落下时
+  // 漏登记的，「ships exactly the reviewed patch set」因此常年红着——这里补回；
+  // 加 patch 必须同步登记的规矩不变。
+  'openclaw-cron-recent-run-frequency-guard.patch',
+  'openclaw-cron-recent-run-no-thinking-restate.patch',
   'openclaw-cron-recent-run-no-restate.patch',
+  'openclaw-cron-recent-run-skip-silent-entries.patch',
   'openclaw-cron-skip-missed-jobs.patch',
+  'openclaw-cron-unattended-no-aux-files.patch',
   'openclaw-cron-unattended-preamble-zh.patch',
   'openclaw-device-identity-preservation.patch',
   'openclaw-dingtalk-send-via-dws-hard-gate.patch',
@@ -109,6 +116,9 @@ const RETAINED_PATCHES = [
   'openclaw-windows-file-path-redaction.patch',
   'openclaw-windows-private-directory-native.patch',
   'openclaw-windows-process-start-identity-timeout.patch',
+  // fc1435c64（本分支）落下时漏登记——「ships exactly the reviewed patch set」
+  // 因此常年红着，这里补回；加 patch 必须同步登记的规矩不变。
+  'openclaw-windows-self-process-start-cache.patch',
   'openclaw-windows-shell-redirect-utf8.patch',
   'openclaw-windows-spawn-denied-hint.patch',
   'openclaw-workspace-setup-recovery.patch',
@@ -121,6 +131,10 @@ const RETAINED_PATCHES = [
   'zz-openclaw-skill-sidecar-metadata.patch',
   'zz-openclaw-task-cwd-system-prompt.patch',
   'zzz-openclaw-chat-send-plugin-filter.patch',
+  // 2026-11-07（诊断包 d55f55f6）：lifecycle 层补 unclassifiedRawError="missing"
+  // 标记 + gateway 白名单放行——「失败没留下原始错误文本」这个形态此前零信号，
+  // app 技术详情只剩 provider/model 两行。不含原文内容，canary 抑制语义不变。
+  'zzz-openclaw-lifecycle-unclassified-error-marker.patch',
   'zzz-openclaw-nextwork-product-identity.patch',
   'zzz-openclaw-plugin-degraded-startup.patch',
   // 2026-11-01 起 zzz 叠加工坊多轮修复（summary/note 收尾、可写清单、11-02 门槛

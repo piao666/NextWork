@@ -292,6 +292,76 @@ describe("handleAgentEnd", () => {
     });
   });
 
+  // 2026-11-07（NextWork 诊断包 d55f55f6）：GENERIC "LLM request failed." 回落分两个
+  // 形态。「有原文但认不出」那条 classifyProviderRuntimeFailureKind 本就给
+  // "unclassified"（见第一条用例，canary 实测）；「原文根本没留下」这条（assistant
+  // errorMessage 为空，d55f55f6 的真实形态——那轮的 errorDetail 里连
+  // providerRuntimeFailureKind/rawErrorHash 都没有）此前零信号，lifecycle 事件现在
+  // 显式带 unclassifiedRawError="missing"。标记值不含任何原文片段，上面两条 canary
+  // 抑制语义不变。
+  it("marks assistant errors that never produced raw error text as missing", async () => {
+    const onAgentEvent = vi.fn();
+    const ctx = createContext(
+      { role: "assistant", stopReason: "error", content: [] },
+      { onAgentEvent },
+    );
+
+    await handleAgentEnd(ctx);
+
+    expect(onAgentEvent).toHaveBeenCalledWith({
+      stream: "lifecycle",
+      data: expect.objectContaining({
+        phase: "error",
+        unclassifiedRawError: "missing",
+      }),
+    });
+  });
+
+  it("reports unparseable raw errors via the existing unclassified kind, not the marker", async () => {
+    const onAgentEvent = vi.fn();
+    const ctx = createContext(
+      {
+        role: "assistant",
+        stopReason: "error",
+        errorMessage: "SECRET_CANARY_69737",
+        content: [],
+      },
+      { onAgentEvent },
+    );
+
+    await handleAgentEnd(ctx);
+
+    expect(onAgentEvent).toHaveBeenCalledWith({
+      stream: "lifecycle",
+      data: expect.objectContaining({
+        phase: "error",
+        error: "LLM request failed.",
+        providerRuntimeFailureKind: "unclassified",
+      }),
+    });
+    const firstCall = onAgentEvent.mock.calls[0] as Array<{ data?: Record<string, unknown> }>;
+    expect(firstCall?.[0]?.data?.unclassifiedRawError).toBeUndefined();
+    expect(JSON.stringify(onAgentEvent.mock.calls)).not.toContain("SECRET_CANARY_69737");
+  });
+
+  it("omits the unclassified marker when any classification field is present", async () => {
+    const onAgentEvent = vi.fn();
+    const ctx = createContext(
+      {
+        role: "assistant",
+        stopReason: "error",
+        errorMessage: "connection refused",
+        content: [{ type: "text", text: "" }],
+      },
+      { onAgentEvent },
+    );
+
+    await handleAgentEnd(ctx);
+
+    const firstCall = onAgentEvent.mock.calls[0] as Array<{ data?: Record<string, unknown> }>;
+    expect(firstCall?.[0]?.data?.unclassifiedRawError).toBeUndefined();
+  });
+
   it("logs the resolved error message when run ends with assistant error", async () => {
     const onAgentEvent = vi.fn();
     const ctx = createContext(

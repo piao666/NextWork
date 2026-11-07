@@ -1078,6 +1078,7 @@ type ChatEventPayload = {
   providerErrorMessagePreview?: string;
   rawErrorPreview?: string;
   rawErrorHash?: string;
+  unclassifiedRawError?: string;
 };
 
 type AgentEventPayload = {
@@ -2839,6 +2840,12 @@ export type OpenClawSafeRuntimeErrorMetadata = {
   providerErrorMessagePreview?: string;
   rawErrorPreview?: string;
   rawErrorHash?: string;
+  // 引擎 2026-11-07 新增（诊断包 d55f55f6）：失败没有留下任何可归类原文时，
+  // lifecycle 事件显式带 "missing"——有原文但认不出的形态走的是
+  // providerRuntimeFailureKind: "unclassified"（本来就发）。这个字段只认
+  // 归类形状，不含原文内容（canary 抑制语义不动），进 errorDetail 后由
+  // 技术详情说「引擎未能归类」。
+  unclassifiedRawError?: string;
   stopReason?: string;
 };
 
@@ -2956,6 +2963,7 @@ function normalizeOpenClawSafeRuntimeErrorMetadata(
     'providerErrorMessagePreview',
     'rawErrorPreview',
     'rawErrorHash',
+    'unclassifiedRawError',
     'stopReason',
   ] as const) {
     const value = pickStringField(metadata, key);

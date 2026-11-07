@@ -206,6 +206,38 @@ test('整组错误都没给出具体原因时不弹错误条', () => {
   ])).toBeNull();
 });
 
+test('引擎明说「没留下原始错误文本」时错误条要弹（d55f55f6 形态）', () => {
+  // 2026-11-07 诊断包 d55f55f6：那轮失败四个分类字段全空（没有 failoverReason /
+  // providerRuntimeFailureKind / providerErrorType / httpCode，连 rawErrorHash 都
+  // 没有），落库的 errorDetail 只剩 provider/model 两行 —— 上一条测试的判据链全
+  // 落空，错误条一次都不弹，用户只看到会话红。引擎现在对这个形态显式落
+  // unclassifiedRawError: "missing"（机器判词，同 stopReason=length 的口径），
+  // hasNamedCause 认它。errorKey 刻意带上 ModelRequestFailed —— 落库链本来就会
+  // 归到这个 UNNAMED key，证明救活错误条的是 missing 标记、不是 key。
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '整理下这周的数据' }),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: '模型请求失败。可以点「重试」把这条消息再发一次；如果反复失败，展开「技术详情」看看具体原因。',
+      metadata: {
+        error: '模型请求失败。可以点「重试」把这条消息再发一次；如果反复失败，展开「技术详情」看看具体原因。',
+        errorKey: CoworkErrorI18nKey.ModelRequestFailed,
+        isError: true,
+        errorDetail: {
+          provider: 'lobsterai-server',
+          model: 'glm-5.3',
+          unclassifiedRawError: 'missing',
+        },
+      },
+    }),
+  ]);
+
+  expect(result).not.toBeNull();
+  // LLM 请求失败原样重试是合理出路（不像超时类原样重发必再撞）→ 归「重试」。
+  expect(result?.action).toBe('retry');
+});
+
 test('限流：结构化字段全空、只剩原文，也要点亮错误条并说明是限流', () => {
   // 2026-10-09 反馈包 01a9b4bb 的现场形态：引擎把上游限流以 user-copy 文本透传，
   // errorDetail 里只剩 { model, rawErrorMessage } —— failoverReason / httpCode /

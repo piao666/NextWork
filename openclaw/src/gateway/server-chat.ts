@@ -97,6 +97,9 @@ const SAFE_CHAT_ERROR_METADATA_KEYS = [
   "providerRuntimeFailureKind",
   "providerErrorType",
   "httpCode",
+  // 2026-11-07：lifecycle 层的显式「未能归类」标记（值只有 unparsed/missing，
+  // 无原文内容）——放行它，app 的技术详情才能把「引擎没认出来」说出口。
+  "unclassifiedRawError",
   "rawErrorHash",
   "rawErrorFingerprint",
   "requestIdHash",
