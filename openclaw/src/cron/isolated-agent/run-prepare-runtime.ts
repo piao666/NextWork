@@ -54,6 +54,9 @@ const cronAuthProfileRuntimeLoader = createLazyImportLoader(
 const cronRecentHistoryRuntimeLoader = createLazyImportLoader(
   () => import("./run-recent-history.runtime.js"),
 );
+const cronWorkspaceMemoryRuntimeLoader = createLazyImportLoader(
+  () => import("./run-workspace-memory.runtime.js"),
+);
 export async function loadSessionAccessorRuntime() {
   return await sessionAccessorRuntimeLoader.load();
 }
@@ -64,6 +67,10 @@ export async function loadCronExternalContentRuntime() {
 
 export async function loadCronRecentHistoryRuntime() {
   return await cronRecentHistoryRuntimeLoader.load();
+}
+
+export async function loadCronWorkspaceMemoryRuntime() {
+  return await cronWorkspaceMemoryRuntimeLoader.load();
 }
 
 async function loadCronAuthProfileRuntime() {

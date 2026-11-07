@@ -54,6 +54,7 @@ import {
   resolveCronAuthSelection,
   loadCronExternalContentRuntime,
   loadCronRecentHistoryRuntime,
+  loadCronWorkspaceMemoryRuntime,
   loadSessionAccessorRuntime,
   resolveCronAgentTurnMessage,
   retireRolledCronSessionMcpRuntime,
@@ -568,6 +569,30 @@ export async function prepareCronRunContext(params: {
       const recentRuns = buildRecentRunHistoryBlock(input.job.id);
       if (recentRuns) {
         commandBody = `${commandBody}\n\n${recentRuns}`;
+      }
+      // 上一段回灌的是「本任务前几轮发出过什么」，数据源是 run history 的 summary ——
+      // 它只会继承前几轮的**结论**，继承不到任何原始素材。周报这类任务因此陷进死循环：
+      // 前几轮都说「系统里没有新增日志」，本轮照抄这个结论，于是永远没有数据。
+      //
+      // 更根本的原因：isolated 轮走的是本文件自己拼的 prompt，引擎的 startup memory
+      // 回灌（auto-reply/reply/startup-context.ts）只挂在「主会话 bare reset」那条链
+      // 上，两条链互不相交 —— 所以 cron 轮从来读不到 agent workspace 里的每日记录，
+      // 模型只能自己去 exec 翻目录，而它拼出来的绝对路径来自历史会话惯性（老 home），
+      // 或者新 home 里那份早已冻结的副本，都不是当前实际在写的那一份。
+      //
+      // 2026-11-06 诊断包现场（run c2351ebb）：17:40 主会话刚产出完整周报，18:00 的
+      // cron 轮 messages=0 / historyTextChars=0，promptChars 只有 1717。
+      //
+      // 这里直接把 workspaceDir/memory 下的当周记录喂进去（窗口与预算见
+      // run-workspace-memory.runtime.ts）。读不到就跳过，不影响任务本身的运行。
+      const { buildWorkspaceMemoryBlock } = await loadCronWorkspaceMemoryRuntime();
+      const workspaceMemory = await buildWorkspaceMemoryBlock({
+        workspaceDir,
+        cfg: cfgWithAgentDefaults,
+        nowMs: now,
+      });
+      if (workspaceMemory) {
+        commandBody = `${commandBody}\n\n${workspaceMemory}`;
       }
     }
     commandBody = appendCronUnattendedRunPreamble(commandBody, {

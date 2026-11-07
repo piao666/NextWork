@@ -408,6 +408,50 @@ describe('adoptLegacyOpenClawHome', () => {
     expect(fs.existsSync(path.join(newWorkspaceState, 'workspace-state.json'))).toBe(false);
   });
 
+  // Regression for 2026-11-06 (diagnostic bundle c2351ebb). Adoption copies
+  // `state/workspace-*` once, and the marker then short-circuits every later
+  // boot — so daily notes the agent kept writing to the OLD home never arrived.
+  // The new home's memory froze on 2026-10-09 and every weekly report job read
+  // that frozen copy and reported "no logs", while the interactive session two
+  // hours earlier produced a full report from the old home's files.
+  it('carries over daily memory written to the legacy home after adoption ran', async () => {
+    const userData = path.join(tempRoot, 'memory-after-adoption');
+    const legacy = legacyHome(userData);
+    const legacyMemory = path.join(legacy, 'state', 'workspace-main', 'memory');
+    fs.mkdirSync(legacyMemory, { recursive: true });
+    fs.writeFileSync(path.join(legacyMemory, '2026-10-08.md'), '十月八日', 'utf8');
+
+    const first = await adoptLegacyOpenClawHome({
+      userDataPath: userData,
+      newHomeDir: newHome(userData),
+      runtimeRoot: tempRoot,
+      electronNodeRuntimePath: process.execPath,
+      env: {},
+    });
+    expect(first.status).toBe(LegacyHomeAdoptionStatus.Adopted);
+
+    // Post-adoption writes: a new day, plus a same-day note whose new-home copy
+    // is already non-empty and must NOT be replaced.
+    fs.writeFileSync(path.join(legacyMemory, '2026-11-06.md'), '十一月六日', 'utf8');
+    fs.writeFileSync(path.join(legacyMemory, '2026-10-08.md'), '老 home 后来改过', 'utf8');
+
+    const second = await adoptLegacyOpenClawHome({
+      userDataPath: userData,
+      newHomeDir: newHome(userData),
+      runtimeRoot: tempRoot,
+      electronNodeRuntimePath: process.execPath,
+      env: {},
+    });
+    // Already adopted, so the marker still short-circuits the main flow — the
+    // memory sync has to have run ahead of that check to have any effect.
+    expect(second.status).toBe(LegacyHomeAdoptionStatus.NotNeeded);
+
+    const newMemory = path.join(newHome(userData), 'state', 'workspace-main', 'memory');
+    expect(fs.readFileSync(path.join(newMemory, '2026-11-06.md'), 'utf8')).toBe('十一月六日');
+    // Additive only: the existing destination wins.
+    expect(fs.readFileSync(path.join(newMemory, '2026-10-08.md'), 'utf8')).toBe('十月八日');
+  });
+
   // Regression for 2026-10-16. On a machine that upgraded across the ledger
   // handover, the runs made before `task_runs` was being written survived only
   // in `cron_run_receipts`, and `cron.runs` reads `task_runs` — so the run
