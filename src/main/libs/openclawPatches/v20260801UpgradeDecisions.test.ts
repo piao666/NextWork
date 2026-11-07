@@ -50,6 +50,7 @@ const RETAINED_PATCHES = [
   'openclaw-cron-skip-missed-jobs.patch',
   'openclaw-cron-unattended-no-aux-files.patch',
   'openclaw-cron-unattended-preamble-zh.patch',
+  'openclaw-cron-workspace-memory-inject.patch',
   'openclaw-device-identity-preservation.patch',
   'openclaw-dingtalk-send-via-dws-hard-gate.patch',
   'openclaw-doctor-setup-native-sdk-resolver.patch',

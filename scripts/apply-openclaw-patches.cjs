@@ -1634,6 +1634,42 @@ v20260801StrongPatchValidators['openclaw-cron-recent-run-skip-silent-entries.pat
     snippets: ['filters pure silent-reply runs'],
   },
 ];
+// [ST-20261107] isolated 定时任务轮读不到 agent workspace 的每日记录（诊断包
+// c2351ebb：周报任务 5 周都在说「系统内没有新增日志」，每次都报成功并投递）。
+// 根因是引擎的 startup memory 回灌只挂在「主会话 bare reset」链上，cron 走
+// run-prepare.ts 自己拼的 prompt，两条链互不相交；模型只能自己 exec 翻目录，
+// 翻的是历史会话惯性带过来的老 home / 已冻结副本。
+// 三处必须同时在：startup-context 那三个 helper 的导出（新 runtime 依赖它们做
+// 边界读与块格式，缺一个新文件就 import 不到）、run-prepare 的注入调用、以及新
+// runtime 本体。块头/末句两条 snippet 是展示侧剥离（src/common/cronWorkspaceMemory.ts）
+// 的锚，改了它们用户气泡里就会裸露出日记原文。
+v20260801StrongPatchValidators['openclaw-cron-workspace-memory-inject.patch'] = [
+  {
+    file: 'src/auto-reply/reply/startup-context.ts',
+    snippets: [
+      'export function fitStartupMemoryBlock',
+      'export async function readStartupMemoryFile',
+      'export async function listStartupMemoryPathsByDate',
+    ],
+  },
+  {
+    file: 'src/cron/isolated-agent/run-prepare.ts',
+    snippets: ['loadCronWorkspaceMemoryRuntime', 'buildWorkspaceMemoryBlock'],
+  },
+  {
+    file: 'src/cron/isolated-agent/run-workspace-memory.runtime.ts',
+    snippets: [
+      '以下内容由运行时从本工作区的每日记录（memory 目录）读取',
+      '如果这里缺少你需要的时间段，如实说明缺少哪几天即可，不要编造。',
+    ],
+  },
+  {
+    // 行为锁 + 文案锁：块头/末句那两条 snippet 就是展示侧剥离的锚，测试文件
+    // 拿它们做逐字断言。测试被覆盖时这里立刻红，不必等用户气泡裸露出日记。
+    file: 'src/cron/isolated-agent/run-workspace-memory.runtime.test.ts',
+    snippets: ['buildWorkspaceMemoryBlock', '如实说明缺少哪几天即可，不要编造'],
+  },
+];
 v20260801StrongPatchValidators['openclaw-cron-none-no-outbound-messaging.patch'] = [
   {
     file: 'src/agents/agent-tools.policy.ts',

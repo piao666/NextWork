@@ -9,6 +9,7 @@
  */
 
 import { stripCronRecentRunHistoryBlock } from '../../common/cronRecentRunHistory';
+import { stripCronWorkspaceMemoryBlock } from '../../common/cronWorkspaceMemory';
 import { stripCronUnattendedPreamble } from '../../common/cronUnattendedPreamble';
 import { stripGoalCommandPrefixForDisplay } from '../../common/sessionTitle';
 
@@ -153,9 +154,15 @@ export function parseUserMessageForDisplay(
   // The recent-run history block an isolated job gets (so the model avoids
   // repeating earlier runs) is agent-facing input as well — 2026-10-13 it showed
   // up verbatim in a *failed* run's transcript and read like model output.
+  // The workspace daily-memory block sits right after it and is user diary text:
+  // it must never reach a bubble (see cronWorkspaceMemory.ts). Strip it before the
+  // history block — that one falls back to "rest of the text" as its tail anchor,
+  // so it only matches once everything after it is already gone.
   result = stripCronRecentRunHistoryBlock(
-    stripCronUnattendedPreamble(
-      result.replace(CRON_PROMPT_PREFIX_RE, '').replace(CRON_TIME_CONTEXT_LINES_RE, ''),
+    stripCronWorkspaceMemoryBlock(
+      stripCronUnattendedPreamble(
+        result.replace(CRON_PROMPT_PREFIX_RE, '').replace(CRON_TIME_CONTEXT_LINES_RE, ''),
+      ),
     ),
   );
 

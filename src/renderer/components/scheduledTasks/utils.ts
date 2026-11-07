@@ -3,6 +3,7 @@ import cronstrue from 'cronstrue/i18n';
 import { classifyErrorKey, CoworkErrorI18nKey, isLobsterAIQuotaExhaustedError, looksLikeLocalizedErrorCopy } from '../../../common/coworkErrorClassify';
 import { stripCronCurrentConversationBlock } from '../../../common/cronCurrentConversation';
 import { stripCronRecentRunHistoryBlock } from '../../../common/cronRecentRunHistory';
+import { stripCronWorkspaceMemoryBlock } from '../../../common/cronWorkspaceMemory';
 import { stripCronUnattendedPreamble } from '../../../common/cronUnattendedPreamble';
 import { isScheduledTaskModelUnavailableError } from '../../../scheduledTask/modelUnavailable';
 import {
@@ -570,13 +571,19 @@ export function isEngineInternalSessionKey(sessionKey: string | null | undefined
  * `- User:` / `- Assistant:` 行都是硬编码英文。它拼在路由前缀之后、任务正文
  * 之前，所以必须在剥掉 `[cron:…]` 前缀之后立刻处理 —— 剥离函数以「块头落在
  * 文首」为锚，晚一步就失配（2026-11-07：气泡顶部裸露英文块头）。
+ *
+ * 工作区每日记录块（isolated 任务才注入，见 src/common/cronWorkspaceMemory.ts）
+ * 排在历轮回灌块之后，里面是用户的日记原文 —— 必须剥，且必须**先**剥：历轮回灌
+ * 块的兜底锚是「文末」，它会先把后面的内容整段吞掉，之后就找不到记录块的头了。
  */
 export function stripCronMetadataPrefix(text: string): string {
   return stripCronRecentRunHistoryBlock(
-    stripCronUnattendedPreamble(
-      stripCronCurrentConversationBlock(
-        text.replace(/^\s*\[cron:[^\]\n]*\]\s*/, ''),
-      ).replace(CRON_TIME_CONTEXT_LINES_RE, ''),
+    stripCronWorkspaceMemoryBlock(
+      stripCronUnattendedPreamble(
+        stripCronCurrentConversationBlock(
+          text.replace(/^\s*\[cron:[^\]\n]*\]\s*/, ''),
+        ).replace(CRON_TIME_CONTEXT_LINES_RE, ''),
+      ),
     ),
   )
     .replace(/\n{3,}/g, '\n\n')
