@@ -35,24 +35,14 @@ const INTERNAL_URL_PROTOCOLS = new Set(['kit']);
 const SAFE_DATA_IMAGE_RE = /^data:image\/[a-z0-9.+-]+[;,]/i;
 const LINK_CLASS_NAME = 'text-primary hover:text-primary-hover underline decoration-primary/50 hover:decoration-primary transition-colors break-words [overflow-wrap:anywhere]';
 const LARGE_MARKDOWN_RENDER_THRESHOLD = 8 * 1024;
-const LARGE_MARKDOWN_PREVIEW_HEAD_LENGTH = 4 * 1024;
-const LARGE_MARKDOWN_PREVIEW_TAIL_LENGTH = 8 * 1024;
+// 收起态的高度上限。旧值是 420px，配的是纯文本截断预览，用户看到的就是「一条窄窗、
+// 底部还没看完就没了」。现在收起态渲染的是完整 markdown，上限放宽到 560px，
+// 块内自己滚到底就能看完，既不截内容也不把整段会话撑长。
+const LARGE_MARKDOWN_COLLAPSED_MAX_HEIGHT_CLASS = 'max-h-[560px]';
 type MarkdownSpacing = 'normal' | 'compact';
 
 export const shouldUseLargeMarkdownPreview = (content: string): boolean =>
   content.length > LARGE_MARKDOWN_RENDER_THRESHOLD;
-
-export const getLargeMarkdownPreview = (content: string): string => (
-  content.length <= LARGE_MARKDOWN_PREVIEW_HEAD_LENGTH + LARGE_MARKDOWN_PREVIEW_TAIL_LENGTH
-    ? content
-    : [
-        content.slice(0, LARGE_MARKDOWN_PREVIEW_HEAD_LENGTH).trimEnd(),
-        '',
-        '...',
-        '',
-        content.slice(-LARGE_MARKDOWN_PREVIEW_TAIL_LENGTH).trimStart(),
-      ].join('\n')
-);
 
 const formatContentSize = (bytes: number): string => {
   if (bytes >= 1024 * 1024) {
@@ -868,15 +858,22 @@ const MarkdownContent: React.FC<MarkdownContentProps> = ({
   forceExpanded = false,
   onImageClick,
 }) => {
-  // 折叠是**纯手动**状态：默认一律完整渲染，只有用户点了「收起」才进轻量预览。
-  // 以前是反过来的（>8KB 自动落进预览态，点了「展开」才出正文），用户看到的就是
-  // 「内容大 → 底部还没展示完就自动收起了」（2026-11-06 钉钉私聊诊断包现场）。
-  const [isCollapsed, setIsCollapsed] = useState(false);
+  // 收起/展开只影响外层的纵向高度，正文一律**完整渲染**。
+  // 旧实现是「收起 = 正文换成首 4KB + ... + 尾 8KB 的纯文本 <pre>」，表格会退化成
+  // 一堆竖线、中间内容整段丢失，用户既看不到真内容也算不上收起（<pre> 不限高，
+  // 会话还是被撑长）。现在收起态 = 完整 markdown + 高度上限 + 块内滚动。
+  // 默认收起只发生在**挂载时就已超阈值**的历史消息上；流式正文是边生成边变长的，
+  // 半路越过阈值不能自动收起——那正是用户抱怨的「底部还没展示完就收起来了」。
+  const canUseLargePreview = enableLargePreview && shouldUseLargeMarkdownPreview(content);
+  // 初值只取**挂载那一刻**的判定：一开始就超阈值（历史消息、产物落地）才默认收起。
+  // 流式正文挂载时是短的，之后边生成边长过阈值也不会自动收起——那正是用户抱怨的
+  // 「底部还没展示完就收起来了」；这种只多出一个「收起」入口，交给用户自己点。
+  const [isCollapsed, setIsCollapsed] = useState(canUseLargePreview);
   // 同名文件兜底（见 services/artifactPathRescue.ts）。直接从 context 取，不走 prop：
   // 会渲染本地文件链接的入口有七八个，逐层加参数必漏。
   const rescueLocalFilePath = useLocalFileRescue();
-  const canUseLargePreview = enableLargePreview && shouldUseLargeMarkdownPreview(content);
-  const useLargePreview = canUseLargePreview && isCollapsed && !forceExpanded;
+  const collapseAvailable = canUseLargePreview && !forceExpanded;
+  const collapsed = collapseAvailable && isCollapsed;
   const components = useMemo(
     () => createMarkdownComponents(
       resolveLocalFilePath,
@@ -889,60 +886,48 @@ const MarkdownContent: React.FC<MarkdownContentProps> = ({
   );
   // 正文行高按设计稿定为 32px（15px 字号）；紧凑态维持原有的收紧比例。
   const leadingClassName = spacing === 'compact' ? 'leading-[1.55]' : 'leading-[32px]';
-  const normalizedContent = useMemo(() => {
-    if (useLargePreview) {
-      return '';
-    }
-    return preprocessMarkdown(normalizeDisplayMath(encodeFileUrlsInMarkdown(content)));
-  }, [content, useLargePreview]);
-
-  if (useLargePreview) {
-    return (
-      <div className={`markdown-content min-w-0 max-w-full text-[15px] ${leadingClassName} ${className}`} style={style}>
-        <div className="rounded-lg border border-border bg-surface-raised/60">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-2 text-xs text-muted">
-            <span>
-              {i18nService.t('markdownLargePreviewNotice')} ({formatContentSize(content.length)})
-            </span>
-            <button
-              type="button"
-              className="text-primary hover:text-primary-hover"
-              onClick={() => setIsCollapsed(false)}
-            >
-              {i18nService.t('expand')}
-            </button>
-          </div>
-          {/* 纵向不设限高：以前 max-h-[420px] 把预览卡成一条窄窗、底部内容被截，用户
-              明确要求「y 轴全部放开」。横向溢出时才出滚动条。 */}
-          <pre className="overflow-x-auto whitespace-pre-wrap break-words p-3 text-[13px] leading-5 text-foreground">
-            {getLargeMarkdownPreview(content)}
-          </pre>
-        </div>
-      </div>
-    );
-  }
+  const normalizedContent = useMemo(
+    () => preprocessMarkdown(normalizeDisplayMath(encodeFileUrlsInMarkdown(content))),
+    [content]
+  );
 
   return (
     <div className={`markdown-content min-w-0 max-w-full text-[15px] ${leadingClassName} ${className}`} style={style}>
-      {canUseLargePreview && !forceExpanded && (
-        <div className="mb-2 flex justify-end">
+      {collapseAvailable && (
+        <div className="mb-2 flex flex-wrap items-center justify-end gap-2 text-xs text-muted">
+          {collapsed && (
+            <span>
+              {i18nService.t('markdownLargePreviewNotice')} ({formatContentSize(content.length)})
+            </span>
+          )}
           <button
             type="button"
             className="text-xs text-primary hover:text-primary-hover"
-            onClick={() => setIsCollapsed(true)}
+            onClick={() => setIsCollapsed(prev => !prev)}
           >
-            {i18nService.t('collapse')}
+            {i18nService.t(collapsed ? 'expand' : 'collapse')}
           </button>
         </div>
       )}
-      <ReactMarkdown
-        remarkPlugins={[REMARK_GFM_NO_SINGLE_TILDE, remarkMath]}
-        rehypePlugins={[rehypeKatex, rehypeRaw, rehypePruneDangerous, rehypeCollapseLineBreaks]}
-        urlTransform={safeUrlTransform}
-        components={components}
+      {/* 收起态才加高度上限：展开时 y 轴完全放开，交给外层会话容器滚动。
+          收起态限高但不截断——块内自带纵向滚动条，能一直滑到最底看完。
+
+          ⚠️ 这个 div 会把上下滚动区域包住，滚动到底部时外层（会话）会先到底，
+          以前的「底部内容被遮挡」就是这么来的，别把限高加回外层 wrapper。 */}
+      <div
+        className={collapsed
+          ? `${LARGE_MARKDOWN_COLLAPSED_MAX_HEIGHT_CLASS} overflow-y-auto cowork-scrollbar`
+          : undefined}
       >
-        {normalizedContent}
-      </ReactMarkdown>
+        <ReactMarkdown
+          remarkPlugins={[REMARK_GFM_NO_SINGLE_TILDE, remarkMath]}
+          rehypePlugins={[rehypeKatex, rehypeRaw, rehypePruneDangerous, rehypeCollapseLineBreaks]}
+          urlTransform={safeUrlTransform}
+          components={components}
+        >
+          {normalizedContent}
+        </ReactMarkdown>
+      </div>
     </div>
   );
 };
