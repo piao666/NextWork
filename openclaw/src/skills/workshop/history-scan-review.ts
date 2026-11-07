@@ -14,7 +14,10 @@ import {
   resolveSkillHistoryScanReviewOutcome,
   assertSkillReviewRunSucceeded,
 } from "./review-outcome.js";
-import type { SkillWorkshopProposalReviewProgress } from "./types.js";
+import type {
+  SkillWorkshopProposalMutationBudget,
+  SkillWorkshopProposalReviewProgress,
+} from "./types.js";
 
 export const HISTORY_SCAN_SESSION_SEGMENT = "skill-workshop-history-scan";
 const HISTORY_SCAN_TIMEOUT_MS = 10 * 60_000;
@@ -37,13 +40,17 @@ export async function runSkillHistoryScanReview(params: {
   }
   const modelRef =
     params.modelRef ?? resolveDefaultModelForAgent({ cfg: params.config, agentId: params.agentId });
+  // 这里刻意不标 `SkillWorkshopProposalMutationBudget`：该类型里计数字段是可选，
+  // 标注后下游 `failedMutations + 1` 之类会变成 `number | undefined`。保持结构推断，
+  // 让本 run 的两个计数从一开始就是确定的 number。
   const proposalMutationBudget = {
     remaining: params.progress?.remaining ?? HISTORY_SCAN_MAX_PROPOSAL_MUTATIONS,
     completed: params.progress?.proposalIds.length ?? 0,
     successfulMutations: params.progress?.successfulMutations ?? 0,
     failedMutations: 0,
+    rejectedMutations: 0,
     mutatedProposalIds: new Set(params.progress?.proposalIds),
-  };
+  } satisfies SkillWorkshopProposalMutationBudget;
   // 可写技能清单必须在**同一次 run 内**读一次，塞进提示词（2026-10-31 Bug 2）。
   // 之前审阅官看不到清单，只能凭对话里的字样猜技能名，猜出来的
   // 「nextwork-feature-inventory」「macos-window-capture」在用户机器上根本不存在。
@@ -145,6 +152,14 @@ export async function runSkillHistoryScanReview(params: {
   if (proposalMutationBudget.failedMutations > 0) {
     log.warn(
       `history scan finished with ${proposalMutationBudget.failedMutations} failed proposal mutation(s), `
+        + `${proposalMutationBudget.successfulMutations} succeeded`,
+    );
+  }
+  // 2026-11-07：模型可自愈的校验拒绝单列一档（见 review-rejection.ts）。它不判死，
+  // 但同样要在日志里留痕 —— 否则「扫描白跑」这类现场问题排查时看不见有过试错。
+  if ((proposalMutationBudget.rejectedMutations ?? 0) > 0) {
+    log.info(
+      `history scan recovered from ${proposalMutationBudget.rejectedMutations} rejected proposal mutation(s), `
         + `${proposalMutationBudget.successfulMutations} succeeded`,
     );
   }

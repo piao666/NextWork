@@ -78,6 +78,19 @@ export type SkillWorkshopProposalMutationBudget = {
   successfulMutations?: number;
   /** Failed or incompletely checkpointed reservations in the current model run. */
   failedMutations?: number;
+  /**
+   * 2026-11-07：本 run 里被**模型自己就能改对**的校验拒掉的 mutation 次数。
+   *
+   * 历史扫描改成「只更新不新建」后，能进到写提案这一步的路径只剩 `update`（要先 read、
+   * 不超读预算、且不能撞已有 pending）和 `revise`（要求有同名 pending），两条都带硬门槛。
+   * 这些门槛拒绝（同名 pending 已存在 / revise 找不到待修订提案 / 修订没给字段 / patch
+   * 引文对不上）都不需要人处理，模型换个动作、补个字段、重新 read 就能过。
+   *
+   * 把它们和「提案真的没能保存」（磁盘/数据库/配额）混在一档，就会出现
+   * 「扫描未完成：有提案没能保存」这种整批白跑的假故障 —— 现场反馈的正是这条。
+   * ⇒ 单独计数，不参与 `resolveSkillHistoryScanReviewOutcome` 的判死（只看 failedMutations）。
+   */
+  rejectedMutations?: number;
   /** Run-local identity set used to keep idea counts distinct. */
   mutatedProposalIds?: Set<string>;
   /** Content hash per live skill read this run; autonomous updates require a matching receipt. */

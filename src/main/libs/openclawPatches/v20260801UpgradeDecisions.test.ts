@@ -143,6 +143,13 @@ const RETAINED_PATCHES = [
   // 版本戳 admissionGate）。11-01 那次提交漏登记本条，「ships exactly the reviewed
   // patch set」当轮即红——这里补回，加 patch 必须同步登记的规矩不变。
   'zzz-openclaw-skill-workshop-20261031-bugfixes.patch',
+  // 2026-11-07（测试反馈：进化工坊扫描后弹「扫描未完成：有提案没能保存，稍后重试即可」）：
+  // 历史扫描只做 update 之后，只剩 update/revise 两条带硬门槛的路，模型试错全被记进
+  // failedMutations，把上游几乎不会触发的兜底判死改成了高概率触发。本条把「模型改一改
+  // 就能过」的校验拒绝单列 rejectedMutations，不参与判死。
+  // 必须是 `zzzz-` 前缀 —— 它改的正是 zzz-openclaw-skill-workshop-20261031-bugfixes
+  // 动过的同一批文件（tool / history-scan-review / store / types），得叠在它之后。
+  'zzzz-openclaw-skill-workshop-review-rejection-20261107.patch',
 ] as const;
 
 const RETIRED_PATCHES = [

@@ -677,6 +677,10 @@ describe("skill_workshop review mode", () => {
       }),
     ).rejects.toThrow("reached its proposal mutation limit");
     expect(proposalMutationBudget.completed).toBeUndefined();
-    expect(proposalMutationBudget.failedMutations).toBe(1);
+    // 2026-11-07：「待修订提案不存在」属于模型自己换个 proposal_id 就能过的校验拒绝，
+    // 记 rejectedMutations，不再记 failedMutations —— 否则历史扫描会整批判死成
+    // 「扫描未完成：有提案没能保存」（见 review-rejection.ts）。
+    expect(proposalMutationBudget.rejectedMutations).toBe(1);
+    expect(proposalMutationBudget.failedMutations).toBeUndefined();
   });
 });
