@@ -23,6 +23,7 @@ import {
   OpenClawSessionReasoningLevel,
 } from '../../../common/openclawSession';
 import { resolveScheduledTaskOnlyErrorKey } from '../../../scheduledTask/scheduledTaskOnlyErrorKeys';
+import { writeDroppedRun } from '../../../scheduledTask/droppedRunLedger';
 import { isScheduledTaskTimeoutFailure } from '../../../scheduledTask/timeoutFailure';
 import {
   type AgentBrowserToolEvent,
@@ -13505,16 +13506,75 @@ this.logAssistantModelLabel(
     const content = t(CoworkErrorI18nKey.CronRunNoResult);
     if (this.findAlreadySurfacedError(sessionId, content)) return;
 
+    // [2026-11-07「照杀但补记录」] 先反查这一轮属于哪个 job/run：run 起飞时
+    // surfaceCronRunTaskMessage 已把带 openclawCronRunSessionKey 的唤醒 user
+    // 消息写进会话（startedAtMs 前后几秒内），从这里能解析出 jobId + runId。
+    // 拿到后做两件事：
+    //   ① metadata 补 cronJobId —— 渲染侧错误归属（resolveCronJobId 第一优先级
+    //      读它）、1106 报障时这条消息连「属于哪个任务」都标不出来；
+    //   ② 写 kv 台账（droppedRunLedger）—— CronJobService.listRuns 据此合成
+    //      error run 行并进运行历史。被网关重启硬杀的 run 在引擎侧 cron.runs
+    //      永远缺行（1106 现场：17:15 那轮 8ae855e6 从未出现），用户翻运行历史
+    //      只见 17:01 → 17:30 凭空缺一格。进程重启丢追踪标记（startedAtMs
+    //      undefined）那条路没有窗口可查，维持旧行为（无归属、无台账）。
+    let cronJobId: string | null = null;
+    let cronRunId: string | null = null;
+    if (typeof startedAtMs === 'number' && Number.isFinite(startedAtMs)) {
+      try {
+        const runKey = this.store.getCronRunKeyFromSessionWindow(
+          sessionId,
+          startedAtMs - 5_000,
+          startedAtMs + 60_000,
+        );
+        const cronKey = runKey ? parseOpenClawCronSessionKey(runKey) : null;
+        if (cronKey) {
+          cronJobId = cronKey.scheduledTaskId;
+          cronRunId = runKey?.match(/:run:([^:]+)$/)?.[1] ?? null;
+        }
+      } catch {
+        // 反查失败不拦兜底消息本身：告知用户「这轮没结果」比归属标签更重要。
+      }
+    }
+
     const errorMsg = this.store.addMessage(sessionId, {
       type: 'system',
       content,
-      metadata: { error: content, errorKey: CoworkErrorI18nKey.CronRunNoResult },
+      metadata: {
+        error: content,
+        errorKey: CoworkErrorI18nKey.CronRunNoResult,
+        ...(cronJobId ? { cronJobId } : {}),
+      },
     });
     console.log(
       '[CronRunStatus] cron run never reported back; surfacing a dropped-run notice.',
       `Session ${sessionId}.`,
+      `Job ${cronJobId ?? '(unknown)'}.`,
+      `Run ${cronRunId ?? '(unknown)'}.`,
       `Started ${startedAtMs === undefined ? 'unknown' : new Date(startedAtMs).toISOString()}.`,
     );
+    if (cronJobId) {
+      try {
+        writeDroppedRun(this.store.getDatabase(), {
+          jobId: cronJobId,
+          runId: cronRunId,
+          sessionId,
+          startedAtMs,
+          errorKey: CoworkErrorI18nKey.CronRunNoResult,
+          errorText: content,
+        });
+        console.log(
+          '[CronRunStatus] dropped run recorded into the local run-history ledger.',
+          `Job ${cronJobId}.`,
+          `Run ${cronRunId ?? '(unknown)'}.`,
+        );
+      } catch (error) {
+        console.warn(
+          '[CronRunStatus] failed to record the dropped run into the ledger:',
+          cronJobId,
+          error,
+        );
+      }
+    }
     this.emit('message', sessionId, errorMsg);
     this.emit('error', sessionId, content);
   }

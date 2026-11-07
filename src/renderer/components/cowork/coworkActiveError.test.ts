@@ -3,7 +3,7 @@ import { describe, expect, test } from 'vitest';
 import { CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
 import { i18nService } from '../../services/i18n';
 import type { CoworkMessage } from '../../types/cowork';
-import { resolveActiveCoworkError, resolveCoworkErrorGroupDisplay } from './coworkActiveError';
+import { resolveActiveCoworkError, resolveCoworkErrorGroupDisplay, resolveStaleConversationOnlyErrorIds } from './coworkActiveError';
 
 const message = (
   overrides: Pick<CoworkMessage, 'id' | 'type'> & Partial<CoworkMessage>,
@@ -1043,5 +1043,84 @@ describe('balance error does not carry task failure label (bug #29 regression lo
     // isLobsterAIQuotaExhaustedError 只认 403 证据文案，不认通用失败文案。
     expect(isLobsterAIQuotaExhaustedError('当前余额不足，请充值后重试')).toBe(true);
     expect(isLobsterAIQuotaExhaustedError('任务执行失败')).toBe(false);
+  });
+});
+
+// 2026-11-07 拍板「展示最新的报错」的回归锁（1106 报障「17:30 报了 2 次提示」）：
+// run 丢终态的 conversation-only 告知被背靠背的后续错误取代时不再渲染。
+// 现场（会话 0c3b20f5）：17:20 CronRunNoResult「运行失败没有结果」之后紧跟着
+// 17:30 CronModelPreflightSkipped「模型服务暂时无响应」—— 两条都在对话流里成卡，
+// 用户读到「报了两遍」；拍板收掉旧的、只留最新的。
+describe('resolveStaleConversationOnlyErrorIds', () => {
+  const noResult = (id: string, ts = 1): CoworkMessage => message({
+    id,
+    type: 'system',
+    content: '本次定时任务运行失败：这一轮没有跑完',
+    timestamp: ts,
+    metadata: {
+      error: '本次定时任务运行失败：这一轮没有跑完',
+      errorKey: 'coworkErrorCronRunNoResult',
+    },
+  });
+  const preflightSkipped = (id: string, ts = 2): CoworkMessage => message({
+    id,
+    type: 'system',
+    content: '本轮定时任务未执行：模型服务暂时无响应',
+    timestamp: ts,
+    metadata: {
+      error: '本轮定时任务未执行：模型服务暂时无响应',
+      errorKey: 'coworkErrorCronModelPreflightSkipped',
+      cronJobId: 'job-1',
+    },
+  });
+
+  test('RunNoResult followed back-to-back by a later error is superseded (the 1106 shape)', () => {
+    const stale = resolveStaleConversationOnlyErrorIds([noResult('old'), preflightSkipped('new')]);
+    expect([...stale]).toEqual(['old']);
+  });
+
+  test('two conversation-only notices back-to-back keep only the newest', () => {
+    const stale = resolveStaleConversationOnlyErrorIds([
+      noResult('old-1', 1),
+      noResult('old-2', 2),
+    ]);
+    expect([...stale]).toEqual(['old-1']);
+  });
+
+  test('429 error first + rate-limit-exhausted notice second: BOTH stay (2026-10-19 decision)', () => {
+    const rateLimited = message({
+      id: 'rl',
+      type: 'system',
+      content: 'LLM rate limited',
+      timestamp: 1,
+      metadata: { error: 'LLM rate limited', isError: true },
+    });
+    const exhausted = message({
+      id: 'exhausted',
+      type: 'system',
+      content: '限流重试额度用尽',
+      timestamp: 2,
+      metadata: { error: '限流重试额度用尽', errorKey: 'coworkErrorCronRateLimitExhausted' },
+    });
+    const stale = resolveStaleConversationOnlyErrorIds([rateLimited, exhausted]);
+    expect([...stale]).toEqual([]);
+  });
+
+  test('a normal message in between breaks the supersession — history stays visible', () => {
+    const reply = message({ id: 'reply', type: 'assistant', content: '已送达', timestamp: 2 });
+    const stale = resolveStaleConversationOnlyErrorIds([noResult('old'), reply, preflightSkipped('new')]);
+    expect([...stale]).toEqual([]);
+  });
+
+  test('a user message (next turn) in between breaks the supersession', () => {
+    const wake = message({ id: 'wake', type: 'user', content: '下一轮唤醒', timestamp: 2 });
+    const stale = resolveStaleConversationOnlyErrorIds([noResult('old'), wake, preflightSkipped('new')]);
+    expect([...stale]).toEqual([]);
+  });
+
+  test('empty list and no errors yield an empty set', () => {
+    expect([...resolveStaleConversationOnlyErrorIds([])]).toEqual([]);
+    const normal = message({ id: 'n', type: 'assistant', content: 'ok' });
+    expect([...resolveStaleConversationOnlyErrorIds([normal])]).toEqual([]);
   });
 });

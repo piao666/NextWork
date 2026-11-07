@@ -1138,6 +1138,48 @@ export const resolveSupersededCoworkErrorIds = (
   return EMPTY_ERROR_ID_SET;
 };
 
+/**
+ * 「只留在对话流」的错误提示被**背靠背的后续错误**取代时，旧提示不再渲染。
+ *
+ * 2026-11-07 用户拍板（1106 报障「17:30 报了 2 次提示」定案后续）：一次 run 丢终态
+ * 落下的 conversation-only 告知（如 CronRunNoResult「运行失败没有结果」）与**下一个
+ * 调度周期**的失败播报（如 CronModelPreflightSkipped「模型服务暂时无响应」）常在
+ * 同一 turn 尾部背靠背连挂——两次都是真实失败、无法按语义去重，但用户读到的就是
+ * 「报了两遍」。拍板口径：**展示最新的报错**——旧的那条讲的是更早一轮的结局，
+ * 新失败出现的那一刻它就过时了。
+ *
+ * 判据（刻意收窄，只动 conversation-only 那一族）：
+ *   - 消息 X 是 conversation-only 错误（CronRunNoResult / 限流、超时预算用尽 / 投递
+ *     渠道未启用 / 暂停告知——全是「告知」，不是待办）；
+ *   - X 之后**下一条非噪声消息**也是错误（isCoworkErrorBearingMessage，不限 key）；
+ *     「背靠背」是硬条件——中间隔过任何有内容的正常消息（成功回复、用户消息）都
+ *     不算取代，历史提示照常保留（用户翻回去还能看清当时发生了什么）。
+ *
+ * 不收的情形（有测试钉着）：
+ *   - 「引擎 429 错误在前 + 限流预算用尽告知在后」——conversation-only 在**后**，
+ *     判据方向不命中；这正是 2026-10-19 保住的两条都要显示的形状。
+ *   - 跨轮的新失败：旧提示与本轮错误之间隔着下一条 user 唤醒消息（新 turn），
+ *     不背靠背，不收。
+ */
+export const resolveStaleConversationOnlyErrorIds = (
+  messages: readonly CoworkMessage[],
+): ReadonlySet<string> => {
+  const staleIds = new Set<string>();
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index];
+    if (!isConversationOnlyError(message)) continue;
+    for (let next = index + 1; next < messages.length; next += 1) {
+      const nextMessage = messages[next];
+      if (isStreamNoise(nextMessage)) continue;
+      if (isCoworkErrorBearingMessage(nextMessage)) {
+        staleIds.add(message.id);
+      }
+      break;
+    }
+  }
+  return staleIds;
+};
+
 const buildErrorDetailLine = (message: CoworkMessage): string | null => {
   const detail = parseCoworkErrorDetail(message.metadata?.errorDetail);
   if (!detail) return null;

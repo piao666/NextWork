@@ -45,6 +45,7 @@ import {
   isCoworkErrorBearingMessage,
   isLegacyCronPausedErrorMessage,
   resolveCoworkErrorGroupDisplay,
+  resolveStaleConversationOnlyErrorIds,
   resolveSupersededCoworkErrorIds,
 } from './coworkActiveError';
 import EnginePreparingPanel from './EnginePreparingPanel';
@@ -700,6 +701,16 @@ const AssistantTurnBlock: React.FC<{
     ),
     [turn.assistantItems],
   );
+  // conversation-only 告知被背靠背的后续错误取代（2026-11-07 拍板「展示最新的报错」）：
+  // run 丢终态的「没有结果」提示 + 下一轮的失败播报在同一 turn 尾部连挂，用户读到
+  // 「报了两遍」。旧的那条讲的是更早一轮的结局，新错误出现即过时，不再渲染。
+  // 判据与不收的情形见 resolveStaleConversationOnlyErrorIds 的注释。
+  const staleConversationOnlyErrorIds = useMemo(
+    () => resolveStaleConversationOnlyErrorIds(
+      turn.assistantItems.flatMap(item => ('message' in item ? [item.message] : [])),
+    ),
+    [turn.assistantItems],
+  );
   /**
    * 本轮是不是「余额用完」那种失败。
    *
@@ -939,6 +950,9 @@ const AssistantTurnBlock: React.FC<{
     // 既不出错误卡片（含技术详情），也不退化成普通系统气泡。这轮的用户可见结果
     // 就是那条最终回复。
     if (supersededErrorIds.has(message.id)) return null;
+    // conversation-only 告知被背靠背的后续错误取代（`staleConversationOnlyErrorIds`）：
+    // 旧的不再渲染，最新的那条错误负责讲清现状（2026-11-07 拍板「展示最新的报错」）。
+    if (staleConversationOnlyErrorIds.has(message.id)) return null;
     // 「上下文压缩未完成」这条内部分隔线整条不展示（判据与理由见
     // shouldHideContextCompactionMessage）：压缩成没成是引擎的事，用户手里没有动作可做，
     // 2026-10-15 用户口径「这块其他的报错不要展示」。

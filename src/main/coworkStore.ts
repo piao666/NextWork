@@ -2491,6 +2491,47 @@ this.writeSessionProjections([id], () => {
     return this.mapConversationMessageRows(sessionId, rows);
   }
 
+  /**
+   * 底层 SQLite 句柄的只读风格暴露（消费方拿到的是同一个连接，但约定只许写
+   * 自家域的 kv 行）。2026-11-07「照杀但补记录」：丢终态 cron run 的运行历史
+   * 台账（src/scheduledTask/droppedRunLedger.ts）由 adapter 在落兜底消息的
+   * 同一现场写 kv —— adapter 手里只有 CoworkStore，没有 SqliteStore。先例：
+   * SqliteStore.getDatabase（同一约定）。别把它当通用后门：业务数据一律走
+   * 本类自己的方法。
+   */
+  getDatabase(): Database.Database {
+    return this.db;
+  }
+
+  /**
+   * [2026-11-07] 在 [fromMs, toMs] 窗口内找该会话最早一条带 cron run sessionKey
+   * 的消息，返回那个 key（`cron:<jobId>:run:<runId>` 形态）。
+   *
+   * 用途：run 丢终态（surfaceDroppedCronRunNotice）时反查这一轮属于哪个
+   * job/run —— run 起飞那一刻 surfaceCronRunTaskMessage 会把带该 key 的唤醒
+   * user 消息写进会话，所以窗口从 startedAtMs 稍向前、向后各放宽一点即可取到。
+   * 全量读走与 BUG-007 probe 同一条链（getAllConversationMessages），代价
+   * 相同：只在丢终态兜底现场调用（每个会话至多一次），不在轮询里跑。
+   */
+  getCronRunKeyFromSessionWindow(sessionId: string, fromMs: number, toMs: number): string | null {
+    if (!sessionId || !Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs < fromMs) {
+      return null;
+    }
+    let messages;
+    try {
+      messages = this.getAllConversationMessages(sessionId);
+    } catch {
+      return null;
+    }
+    if (!Array.isArray(messages)) return null;
+    for (const message of messages) {
+      if (message.timestamp < fromMs || message.timestamp > toMs) continue;
+      const key = (message.metadata as Record<string, unknown> | undefined)?.openclawCronRunSessionKey;
+      if (typeof key === 'string' && key.trim()) return key.trim();
+    }
+    return null;
+  }
+
   getSessionMessageRailIndex(sessionId: string): CoworkMessageRailIndexItem[] {
     const rows = this.getAll<{
       id: string;

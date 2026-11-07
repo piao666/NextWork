@@ -37,6 +37,7 @@ import {
 import { isScheduledTaskContextOverflowError } from './contextOverflowFailure';
 import { resolveTaskDisplayName } from './displayName';
 import { clearModelSwitch, readModelSwitch, writeModelSwitch } from './modelSwitchLedger';
+import { listDroppedRuns, listAllDroppedRuns, clearDroppedRun, type DroppedRunLedgerEntry } from './droppedRunLedger';
 import { isScheduledTaskModelUnavailableError } from './modelUnavailable';
 import { isScheduledTaskRateLimitError } from './rateLimitFailure';
 import { createRunFilter } from './runFilter';
@@ -1048,6 +1049,38 @@ function mapRunningJobToRun(job: GatewayJob): ScheduledTaskRun | null {
   };
 }
 
+/**
+ * [2026-11-07「照杀但补记录」] 本地台账里的丢终态 run → 运行历史合成行。
+ *
+ * 被网关重启硬杀的 run 在引擎侧 cron.runs 永远缺行（1106 报障：17:15 那轮
+ * 8ae855e6 从未出现，运行历史 17:01 → 17:30 凭空缺一格）。写侧在
+ * openclawRuntimeAdapter.surfaceDroppedCronRunNotice 落 kv（droppedRunLedger），
+ * 这里把它合成 error 行并进 listRuns 结果 —— 用户翻运行历史看得到这轮存在过、
+ * 为什么没了。runId 透传：点开这条历史，弹窗还能按 run 切片看到那轮的消息。
+ * 引擎后来补写了同 runId 的 gateway 行（事件迟到但进程没死）时由调用方判重跳过。
+ */
+function mapDroppedRunToRun(entry: DroppedRunLedgerEntry): ScheduledTaskRun {
+  return {
+    id: `${entry.jobId}-dropped-${entry.runId ?? entry.startedAtMs}`,
+    taskId: entry.jobId,
+    sessionId: entry.sessionId,
+    sessionKey: null,
+    runId: entry.runId,
+    status: TaskStatus.Error,
+    startedAt: new Date(entry.startedAtMs).toISOString(),
+    // run 已死（丢终态兜底触发的前提），finished 如实给值，别挂 null 冒充「还在跑」。
+    finishedAt: new Date(entry.startedAtMs).toISOString(),
+    durationMs: null,
+    error: entry.errorText || null,
+    summary: null,
+    deliveryError: null,
+    model: null,
+    deliveryStatus: null,
+    delivered: null,
+    deliveryChannel: null,
+  };
+}
+
 function sortRunsByStartedAtDesc<T extends ScheduledTaskRun>(runs: T[]): T[] {
   return [...runs].sort((a, b) => {
     const bStartedAt = Date.parse(b.startedAt);
@@ -1697,6 +1730,11 @@ export class CronJobService {
     const pageSize = getGatewayRunPageSize(targetCount);
     logGatewayRunPageClamp('job', targetCount, visibleOffset, pageSize);
 
+    // 引擎侧已回填的 runId（判重用）：本地台账的合成行只在引擎**没有**对应行时
+    // 并入 —— 事件迟到但进程没死的那种丢终态，引擎后来补写了 cron.runs，此时
+    // 顺手清掉台账行，双记一条也不留。
+    const gatewayRunIds = new Set<string>();
+
     while (visibleRuns.length < targetCount) {
       const requestLimit = getGatewayRunRequestLimit(pageSize, targetCount - visibleRuns.length);
       const result = await client.request<{ entries?: GatewayRunLogEntry[] }>('cron.runs', {
@@ -1710,6 +1748,9 @@ export class CronJobService {
       if (entries.length === 0) break;
 
       for (const entry of entries) {
+        if (typeof entry.runId === 'string' && entry.runId.trim()) {
+          gatewayRunIds.add(entry.runId.trim());
+        }
         const run = this.backfillRunModelFromSession(mapGatewayRun(entry, job?.delivery));
         if (!matchesRunFilter(run, filter)) continue;
         visibleRuns.push(run);
@@ -1718,6 +1759,27 @@ export class CronJobService {
 
       rawOffset += entries.length;
       if (entries.length < requestLimit) break;
+    }
+
+    // 「照杀但补记录」：本地台账的丢终态 run 合成行并进结果（见 mapDroppedRunToRun
+    // 的注释）。数量级极小（每个被硬杀的 run 至多一条），放在 targetCount 截断之后
+    // 再整体排序切片，不挤占 gateway 行的配额。
+    try {
+      const db = this.getLedgerDb();
+      if (db) {
+        for (const entry of listDroppedRuns(db, jobId)) {
+          if (entry.runId && gatewayRunIds.has(entry.runId)) {
+            clearDroppedRun(db, jobId, entry.runId);
+            continue;
+          }
+          const run = mapDroppedRunToRun(entry);
+          if (!matchesRunFilter(run, filter)) continue;
+          visibleRuns.push(run);
+        }
+      }
+    } catch (error) {
+      // 台账是显示层补丁，读失败只丢补丁不丢主列表。
+      console.warn('[CronJobService] failed to merge dropped-run ledger entries:', jobId, error);
     }
 
     return sortRunsByStartedAtDesc(visibleRuns).slice(visibleOffset, visibleOffset + visibleLimit);
@@ -1737,7 +1799,18 @@ export class CronJobService {
       id: jobId,
       limit: 1,
     });
-    return typeof result.total === 'number' ? result.total : 0;
+    const gatewayTotal = typeof result.total === 'number' ? result.total : 0;
+    // 「照杀但补记录」：本地台账的丢终态行也计入总数（listRuns 会把它们并进
+    // 列表），翻页计数才对得上。极端情况下引擎后来补写、listRuns 顺手清了台账，
+    // total 短暂偏大一条 —— 下一轮轮询自愈，可接受。
+    let droppedTotal = 0;
+    try {
+      const db = this.getLedgerDb();
+      if (db) droppedTotal = listDroppedRuns(db, jobId).length;
+    } catch {
+      // 计数是显示层补丁，失败按 0 算。
+    }
+    return gatewayTotal + droppedTotal;
   }
 
   async listAllRuns(
@@ -1790,6 +1863,8 @@ export class CronJobService {
     // 整本翻完。正解（SQL 分页 + 行数保留上限）在引擎侧，见
     // docs/engine-diagnostics/ 的对应文档。
     let fetchedPages = 0;
+    // 引擎侧已回填的 runId（判重用，语义同 listRuns 的同名集合）。
+    const gatewayRunIds = new Set<string>();
 
     while (visibleRuns.length < targetCount) {
       if (fetchedPages >= MAX_RUN_HISTORY_PAGES) break;
@@ -1806,6 +1881,9 @@ export class CronJobService {
 
       for (const entry of entries) {
         if (internalJobIds.has(entry.jobId)) continue;
+        if (typeof entry.runId === 'string' && entry.runId.trim()) {
+          gatewayRunIds.add(entry.runId.trim());
+        }
         // job 还活着的内部行由上面那道盖住；job 已被引擎收敛删除的孤儿行
         // （skill history scan 等）在这里按 summary 常量补判，见
         // isOrphanedInternalRunEntry 的注释。
@@ -1828,6 +1906,30 @@ export class CronJobService {
 
       rawOffset += entries.length;
       if (entries.length < requestLimit) break;
+    }
+
+    // 「照杀但补记录」：本地台账的丢终态 run 并进跨任务列表（语义同 listRuns
+    // 的合并块；内部 job 的判重靠 nameMap 缺席 + taskDeleted 打标）。
+    try {
+      const db = this.getLedgerDb();
+      if (db) {
+        for (const entry of listAllDroppedRuns(db)) {
+          if (internalJobIds.has(entry.jobId)) continue;
+          if (entry.runId && gatewayRunIds.has(entry.runId)) {
+            clearDroppedRun(db, entry.jobId, entry.runId);
+            continue;
+          }
+          const run = mapDroppedRunToRun(entry);
+          if (!matchesRunFilter(run, filter)) continue;
+          visibleRuns.push({
+            ...run,
+            taskName: nameMap.get(entry.jobId) || entry.jobId,
+            taskDeleted: !nameMap.has(entry.jobId),
+          });
+        }
+      }
+    } catch (error) {
+      console.warn('[CronJobService] failed to merge dropped-run ledger entries (all):', error);
     }
 
     return sortRunsByStartedAtDesc(visibleRuns).slice(visibleOffset, visibleOffset + visibleLimit);

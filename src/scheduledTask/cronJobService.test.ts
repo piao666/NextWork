@@ -1,4 +1,7 @@
+import BetterSqlite3 from 'better-sqlite3';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
+
+import { listDroppedRuns, writeDroppedRun } from './droppedRunLedger';
 
 vi.mock('electron', () => ({
   BrowserWindow: { getAllWindows: () => [] },
@@ -2276,5 +2279,125 @@ describe('CronJobService model auto-switch record', () => {
 
     service.stopPolling();
     warn.mockRestore();
+  });
+});
+
+// ──「照杀但补记录」（2026-11-07，1106 报障 17:15 那轮 8ae855e6）──────────────
+// 被网关重启硬杀的 run 在引擎 cron.runs 永远缺行，本地 kv 台账（droppedRunLedger）
+// 是运行历史的唯一痕迹来源：listRuns / listAllRuns 合成 error 行并入，引擎后来
+// 补写了同 runId 的 gateway 行则清台账防双记。
+describe('dropped-run ledger merge (2026-11-07)', () => {
+  const DROPPED_AT_MS = 1_700_000_100_000;
+
+  function makeLedgerDb() {
+    const db = new BetterSqlite3(':memory:');
+    db.exec('CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT, updated_at INTEGER)');
+    writeDroppedRun(db, {
+      jobId: 'job-1',
+      runId: 'run-dropped',
+      sessionId: 'session-1',
+      startedAtMs: DROPPED_AT_MS,
+      errorKey: 'coworkErrorCronRunNoResult',
+      errorText: '本次定时任务运行失败：这一轮没有跑完',
+    });
+    return db;
+  }
+
+  function makeLedgerService(
+    entries: Array<Record<string, unknown>>,
+    jobs: Array<ReturnType<typeof makeGatewayJob>> = [makeGatewayJob({ id: 'job-1' })],
+  ) {
+    const db = makeLedgerDb();
+    const service = new CronJobService({
+      getGatewayClient: () => ({
+        request: async <T>(method: string) => {
+          if (method === 'cron.list') {
+            return { jobs } as T;
+          }
+          if (method === 'cron.runs') {
+            return { entries } as T;
+          }
+          return {} as T;
+        },
+      }),
+      ensureGatewayReady: async () => {},
+      getLedgerDb: () => db,
+    });
+    return { service, db };
+  }
+
+  test('listRuns merges the ledger entry as an error run with runId for modal slicing', async () => {
+    const { service } = makeLedgerService([
+      { ts: 1, jobId: 'job-1', status: GatewayStatus.Ok, runAtMs: 1 },
+    ]);
+
+    const runs = await service.listRuns('job-1', 10, 0);
+
+    // 台账行（DROPPED_AT_MS）排在 gateway 行（ts=1）之前，且 runId 透传 ——
+    // 运行历史弹窗靠它把会话切片到「本轮 run」的消息。
+    expect(runs.map(run => run.id)).toEqual(['job-1-dropped-run-dropped', 'job-1-1']);
+    expect(runs[0]).toMatchObject({
+      taskId: 'job-1',
+      sessionId: 'session-1',
+      runId: 'run-dropped',
+      status: TaskStatus.Error,
+      error: '本次定时任务运行失败：这一轮没有跑完',
+    });
+  });
+
+  test('listRuns skips and clears the ledger row when the gateway already has that runId', async () => {
+    const { service, db } = makeLedgerService([
+      {
+        ts: 2,
+        jobId: 'job-1',
+        status: GatewayStatus.Error,
+        runAtMs: DROPPED_AT_MS,
+        runId: 'run-dropped',
+        error: 'late terminal event',
+      },
+    ]);
+
+    const runs = await service.listRuns('job-1', 10, 0);
+
+    // 只剩 gateway 那条（同 runId 不双记），台账行被顺手清掉。
+    expect(runs.map(run => run.id)).toEqual(['job-1-2']);
+    expect(listDroppedRuns(db, 'job-1')).toEqual([]);
+  });
+
+  test('countRuns adds the ledger count on top of the gateway total', async () => {
+    const db = makeLedgerDb();
+    const service = new CronJobService({
+      getGatewayClient: () => ({
+        request: async <T>(method: string) => {
+          if (method === 'cron.list') {
+            return { jobs: [makeGatewayJob({ id: 'job-1' })] } as T;
+          }
+          if (method === 'cron.runs') {
+            return { total: 5, entries: [] } as T;
+          }
+          return {} as T;
+        },
+      }),
+      ensureGatewayReady: async () => {},
+      getLedgerDb: () => db,
+    });
+
+    expect(await service.countRuns('job-1')).toBe(6);
+  });
+
+  test('listAllRuns merges ledger entries with taskName/taskDeleted shaping', async () => {
+    const { service } = makeLedgerService(
+      [{ ts: 1, jobId: 'job-1', status: GatewayStatus.Ok, runAtMs: 1 }],
+      [makeGatewayJob({ id: 'job-1', name: 'Running task' })],
+    );
+
+    const runs = await service.listAllRuns(10, 0);
+
+    expect(runs.map(run => run.id)).toEqual(['job-1-dropped-run-dropped', 'job-1-1']);
+    expect(runs[0]).toMatchObject({
+      taskName: 'Running task',
+      taskDeleted: false,
+      status: TaskStatus.Error,
+    });
   });
 });

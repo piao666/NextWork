@@ -27,6 +27,7 @@ vi.mock('electron', () => ({
   },
 }));
 
+import { listDroppedRuns } from '../../../scheduledTask/droppedRunLedger';
 import { classifyErrorKey, CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
 import {
   ContextCompactionStatus,
@@ -14306,4 +14307,127 @@ test('fetchSessionByKey 命中的本地会话没有消息时继续回落引擎�
 
   expect(request).toHaveBeenCalled();
   expect(session?.id).toContain('transient-');
+});
+
+// ---------------------------------------------------------------------------
+// 2026-11-07「照杀但补记录」：surfaceDroppedCronRunNotice 的台账增强。
+//
+// 1106 现场（会话 0c3b20f5 / job 17176f23）：登出触发网关重启硬杀在跑的
+// cron run → 引擎连终态都没报 → run 8ae855e6 从未进 cron.runs，运行历史缺行。
+// 增强后该方法在落兜底消息的同一现场：①反查会话窗口拿 cronJobId/runId（补进
+// metadata.cronJobId，渲染侧错误归属第一优先级读它）；②把这条「丢终态」记录
+// 写进 kv 台账（listRuns 据此合成 error run 行）。
+// surfaceDroppedCronRunNotice 是 private，这里按方括号语义直调（先例：本文件
+// 对 adapter 私有状态的直访都这么走，如 activeTurns.set）。
+// ---------------------------------------------------------------------------
+type DroppedNoticeAdapter = {
+  surfaceDroppedCronRunNotice: (sessionId: string, startedAtMs?: number) => void;
+};
+
+test('surfaceDroppedCronRunNotice 反查到 cronJobId/runId 后写进运行历史台账', () => {
+  const startedAt = 1_700_000_000_000;
+  const { session, store } = createReconcileStore([]);
+  const kvDb = new Database(':memory:');
+  kvDb.exec('CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT, updated_at INTEGER)');
+  const windowCalls: Array<{ sessionId: string; fromMs: number; toMs: number }> = [];
+  (store as Record<string, unknown>).getCronRunKeyFromSessionWindow = (
+    sessionId: string, fromMs: number, toMs: number,
+  ) => {
+    windowCalls.push({ sessionId, fromMs, toMs });
+    return 'agent:main:cron:job-1:run:run-a';
+  };
+  (store as Record<string, unknown>).getDatabase = () => kvDb;
+  const adapter = new OpenClawRuntimeAdapter(store as never, {});
+  // emit('error') 无监听者会抛 ERR_UNHANDLED_ERROR —— 这里只关心落库与台账。
+  adapter.on('error', () => {});
+
+  (adapter as unknown as DroppedNoticeAdapter).surfaceDroppedCronRunNotice('session-1', startedAt);
+
+  // 反查窗口：startedAtMs 前 5 秒、后 60 秒（唤醒消息落在起飞前后几秒内）。
+  expect(windowCalls).toEqual([{ sessionId: 'session-1', fromMs: startedAt - 5_000, toMs: startedAt + 60_000 }]);
+
+  const notice = session.messages[session.messages.length - 1];
+  expect(notice.type).toBe('system');
+  expect((notice.metadata as Record<string, unknown>).cronJobId).toBe('job-1');
+  expect((notice.metadata as Record<string, unknown>).errorKey)
+    .toBe(CoworkErrorI18nKey.CronRunNoResult);
+
+  const ledger = listDroppedRuns(kvDb, 'job-1');
+  expect(ledger).toHaveLength(1);
+  expect(ledger[0]).toMatchObject({
+    jobId: 'job-1',
+    runId: 'run-a',
+    sessionId: 'session-1',
+    startedAtMs: startedAt,
+    errorKey: CoworkErrorI18nKey.CronRunNoResult,
+  });
+});
+
+test('surfaceDroppedCronRunNotice 反查不到 key 时只落消息、不写台账', () => {
+  // legacy sessionKey（cron:<jobId>，无 run 段）能解析出 jobId 但 runId 为
+  // null —— 台账行落 ts-<startedAtMs> 兜底键；一个 key 都没有时连归属都
+  // 不补，kv 表完全不动。
+  const startedAt = 1_700_000_000_000;
+  const { session, store } = createReconcileStore([]);
+  const kvDb = new Database(':memory:');
+  kvDb.exec('CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT, updated_at INTEGER)');
+  (store as Record<string, unknown>).getCronRunKeyFromSessionWindow = () => null;
+  (store as Record<string, unknown>).getDatabase = () => kvDb;
+  const adapter = new OpenClawRuntimeAdapter(store as never, {});
+  // emit('error') 无监听者会抛 ERR_UNHANDLED_ERROR —— 这里只关心落库与台账。
+  adapter.on('error', () => {});
+
+  (adapter as unknown as DroppedNoticeAdapter).surfaceDroppedCronRunNotice('session-1', startedAt);
+
+  const notice = session.messages[session.messages.length - 1];
+  expect(notice.type).toBe('system');
+  expect((notice.metadata as Record<string, unknown>).cronJobId).toBeUndefined();
+  expect(listDroppedRuns(kvDb, 'job-1')).toEqual([]);
+});
+
+test('surfaceDroppedCronRunNotice startedAtMs 缺失时维持旧行为（无反查、无台账）', () => {
+  // 进程重启丢追踪标记的那条路拿不到起跑时刻：不反查（连 spy 都不该被碰）、
+  // metadata 不补归属、kv 表连建都不建（getDatabase 若被调用说明想写台账）。
+  const { session, store } = createReconcileStore([]);
+  const kvDb = new Database(':memory:');
+  const windowSpy = vi.fn();
+  (store as Record<string, unknown>).getCronRunKeyFromSessionWindow = windowSpy;
+  (store as Record<string, unknown>).getDatabase = () => kvDb;
+  const adapter = new OpenClawRuntimeAdapter(store as never, {});
+  // emit('error') 无监听者会抛 ERR_UNHANDLED_ERROR —— 这里只关心落库与台账。
+  adapter.on('error', () => {});
+
+  (adapter as unknown as DroppedNoticeAdapter).surfaceDroppedCronRunNotice('session-1');
+
+  const notice = session.messages[session.messages.length - 1];
+  expect(notice.type).toBe('system');
+  expect((notice.metadata as Record<string, unknown>).cronJobId).toBeUndefined();
+  expect(windowSpy).not.toHaveBeenCalled();
+  expect(
+    kvDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'kv'").get(),
+  ).toBeUndefined();
+});
+
+test('surfaceDroppedCronRunNotice 反查抛异常时兜底消息照落不炸', () => {
+  // 反查只是增强：读窗口失败不该把「这轮没结果」的告知一起吞掉。
+  const startedAt = 1_700_000_000_000;
+  const { session, store } = createReconcileStore([]);
+  const kvDb = new Database(':memory:');
+  kvDb.exec('CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT, updated_at INTEGER)');
+  (store as Record<string, unknown>).getCronRunKeyFromSessionWindow = () => {
+    throw new Error('window read failed');
+  };
+  (store as Record<string, unknown>).getDatabase = () => kvDb;
+  const adapter = new OpenClawRuntimeAdapter(store as never, {});
+  // emit('error') 无监听者会抛 ERR_UNHANDLED_ERROR —— 这里只关心落库与台账。
+  adapter.on('error', () => {});
+
+  expect(() => {
+    (adapter as unknown as DroppedNoticeAdapter).surfaceDroppedCronRunNotice('session-1', startedAt);
+  }).not.toThrow();
+
+  const notice = session.messages[session.messages.length - 1];
+  expect(notice.type).toBe('system');
+  expect((notice.metadata as Record<string, unknown>).cronJobId).toBeUndefined();
+  expect(listDroppedRuns(kvDb, 'job-1')).toEqual([]);
 });
