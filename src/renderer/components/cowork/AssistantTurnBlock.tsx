@@ -741,6 +741,30 @@ const AssistantTurnBlock: React.FC<{
       return key !== null && balanceKeys.has(key);
     });
   }, [turn.assistantItems]);
+  /**
+   * 本轮已经落了一条「只在对话流里讲」的定时任务告知 → 底部那行「任务执行失败」
+   * 不再重复占位。
+   *
+   * 2026-11-07 现场（诊断包 定时 小妙招分享 0c3b20f5 等三个任务）：任务跑着时用户
+   * 退出并重启应用，本轮落的是 `CronRunNoResult`「这一轮没有跑完，也没有任何
+   * 结果」。这条 key 在 CONVERSATION_ONLY_ERROR_KEYS 里 —— 它**不进错误条**
+   * （错误条那颗「重试」会重跑整个任务，与「应用被关掉」毫无关系），于是
+   * `suppressFailureActivity`（= Boolean(activeError)）为假；这一轮又没吐正文，
+   * `hasAssistantOutput` 也为假 —— 两条收掉来路都不成立，界面上就是「系统消息卡
+   * 说没跑完」+ 紧跟一行红叉「任务执行失败」，用户读成「报错里多了一句失败」。
+   *
+   * 判据只认**本轮真的渲染出来**的那条告知：被后续错误取代（stale）或整组被
+   * 成功回复覆盖（superseded）的都不算 —— 那种情况另有更新的消息负责讲清现状，
+   * 不能因为一条看不见的消息就把失败痕迹一并抹掉。
+   */
+  const turnHasCronFailureNotice = useMemo(() => (
+    turn.assistantItems.some((item) => {
+      if (!('message' in item)) return false;
+      const message = item.message;
+      if (!isConversationOnlyError(message)) return false;
+      return !supersededErrorIds.has(message.id) && !staleConversationOnlyErrorIds.has(message.id);
+    })
+  ), [staleConversationOnlyErrorIds, supersededErrorIds, turn.assistantItems]);
   const consolidatedItems = useMemo(
     () => consolidateMediaPolling(visibleAssistantItems),
     [visibleAssistantItems],
@@ -1397,7 +1421,7 @@ const AssistantTurnBlock: React.FC<{
                 entries={activityTimeline}
                 messages={activityMessages}
                 subagents={subagents}
-                suppressFailure={suppressFailureActivity || turnHasQuotaExhaustion}
+                suppressFailure={suppressFailureActivity || turnHasQuotaExhaustion || turnHasCronFailureNotice}
                 retrying={retryingActivity}
               />
             ) : enginePreparing ? (

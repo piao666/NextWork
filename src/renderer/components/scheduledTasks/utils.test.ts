@@ -385,11 +385,33 @@ describe('formatScheduledTaskLastError', () => {
   });
 
   test('replaces the missing engine provider credentials error with friendly copy', () => {
+    // 2026-11-07 用户拍板：定时任务展示口径里，「应用退出/重启窗口内的失败」一律
+    // 说会话流那句（1106 现场三个任务正在跑时退出应用，重启后引擎凭证还没同步
+    // 完，古诗/英语两个任务按「没配 provider」报出来；会话窗口里落的却是
+    // CronRunNoResult）。AuthMissing 在普通对话里仍是「定时任务触发时应用未启动」，
+    // 收窄只发生在定时任务这条展示链（见 utils.ts 的 RESTART_WINDOW_ERROR_KEYS）。
     const rawError = 'FailoverError: No API key found for provider "企业AI工作台". Auth store: C:\\Users\\cy599\\AppData\\Roaming\\NextWorkDev\\openclaw\\state\\agents\\main\\agent\\auth-profiles.json (agentDir: C:\\Users\\cy599\\AppData\\Roaming\\NextWorkDev\\openclaw\\state\\agents\\main\\agent). Configure auth for this agent (openclaw agents add <id>) or copy only portable static auth profiles from the main agentDir.';
 
-    expect(formatScheduledTaskLastError(rawError)).toBe(
-      i18nService.t('coworkErrorAuthMissing'),
-    );
+    const copy = i18nService.t('coworkErrorCronRunNoResult');
+    expect(formatScheduledTaskLastError(rawError)).toBe(copy);
+    // 运行历史行与运行弹窗走同一个 sibling，自动同步。
+    expect(formatScheduledTaskRunError(rawError)).toBe(copy);
+  });
+
+  test('replaces the gateway-restart interruption with the same restart-window copy', () => {
+    // 同一现场的第三种形态（小妙招 0c3b20f5）：引擎报
+    // `cron: job interrupted by gateway restart`。三个任务必须一字不差地落在
+    // 同一句上 —— 这就是问题二/三的收敛点。
+    const copy = i18nService.t('coworkErrorCronRunNoResult');
+    for (const rawError of [
+      'cron: job interrupted by gateway restart',
+      'cron: job interrupted by gateway restart (run 8ae855e6)',
+    ]) {
+      expect(formatScheduledTaskLastError(rawError)).toBe(copy);
+      expect(formatScheduledTaskRunError(rawError)).toBe(copy);
+      // 技术详情仍给引擎原文（诊断用），只有展示文案被改写。
+      expect(resolveScheduledTaskErrorDetail(rawError)).toBe(rawError);
+    }
   });
 
   test('replaces the engine legacy workspace-state block with friendly copy', () => {

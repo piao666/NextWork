@@ -1829,3 +1829,64 @@ describe('getCronRunKeyFromSessionWindow (2026-11-07)', () => {
     expect(row).toEqual({ value: '{}' });
   });
 });
+
+// 2026-11-07：进程重启丢追踪标记（cronRunsInFlight 是内存 Map，被清空 →
+// startedAtMs undefined）时，surfaceDroppedCronRunNotice 没有窗口可查，改为从
+// 会话尾部反查最后一条带 openclawCronRunSessionKey 的唤醒消息 —— 1106 现场
+// 三个任务全走这条路，之前纠正因「没有窗口」直接放弃归属与台账。
+describe('getLatestCronRunFromSessionTail (2026-11-07)', () => {
+  test('returns the newest cron run key together with its timestamp', () => {
+    const sid = 'sess-cron-tail';
+    insertSession(sid);
+    const t = 1_700_000_000_000;
+    insertMessage('wakeup-old', sid, 'user', '上一轮',
+      JSON.stringify({ openclawCronRunSessionKey: 'cron:job-1:run:run-old' }), 1, t);
+    insertMessage('answer', sid, 'assistant', '结果', null, 2, t + 30_000);
+    // 最后一条带 key 的就是这一轮的唤醒消息（重启前刚起飞的那轮）。
+    insertMessage('wakeup-new', sid, 'user', '这一轮',
+      JSON.stringify({ openclawCronRunSessionKey: 'agent:main:cron:job-1:run:run-new' }), 3, t + 900_000);
+    insertMessage('answer-2', sid, 'assistant', '还在跑', null, 4, t + 910_000);
+
+    expect(store.getLatestCronRunFromSessionTail(sid)).toEqual({
+      runKey: 'agent:main:cron:job-1:run:run-new',
+      timestamp: t + 900_000,
+    });
+    // 对照：窗口反查取的是**最早**一条，两者语义不同、不能互相替代
+    // （coworkStore.test.ts 上面那条用例钉住窗口语义）。
+    expect(store.getCronRunKeyFromSessionWindow(sid, t - 5_000, t + 10 * 60_000))
+      .toBe('cron:job-1:run:run-old');
+  });
+
+  test('returns null when the session has no cron run key at all', () => {
+    const sid = 'sess-cron-tail-empty';
+    insertSession(sid);
+    const t = 1_700_000_000_000;
+    insertMessage('plain-user', sid, 'user', '普通提问', null, 1, t);
+    insertMessage('plain-answer', sid, 'assistant', '普通回复', JSON.stringify({ foo: 'bar' }), 2, t + 1_000);
+
+    expect(store.getLatestCronRunFromSessionTail(sid)).toBeNull();
+    expect(store.getLatestCronRunFromSessionTail('sess-never-created')).toBeNull();
+    expect(store.getLatestCronRunFromSessionTail('')).toBeNull();
+  });
+
+  test('skips junk keys and non-conversation rows', () => {
+    const sid = 'sess-cron-tail-junk';
+    insertSession(sid);
+    const t = 1_700_000_000_000;
+    insertMessage('wakeup-good', sid, 'user', '这一轮',
+      JSON.stringify({ openclawCronRunSessionKey: 'cron:job-1:run:run-good' }), 1, t);
+    // 更晚的行要么不是 user/assistant（查询本身只认这两类），要么 key 不合法。
+    insertMessage('system-row', sid, 'system', '系统消息',
+      JSON.stringify({ openclawCronRunSessionKey: 'cron:job-1:run:run-system' }), 2, t + 1_000);
+    insertMessage('blank-key', sid, 'user', '空白',
+      JSON.stringify({ openclawCronRunSessionKey: '   ' }), 3, t + 2_000);
+    insertMessage('num-key', sid, 'user', '数字',
+      JSON.stringify({ openclawCronRunSessionKey: 42 }), 4, t + 3_000);
+    insertMessage('corrupt', sid, 'user', '损坏', '{not json', 5, t + 4_000);
+
+    expect(store.getLatestCronRunFromSessionTail(sid)).toEqual({
+      runKey: 'cron:job-1:run:run-good',
+      timestamp: t,
+    });
+  });
+});
