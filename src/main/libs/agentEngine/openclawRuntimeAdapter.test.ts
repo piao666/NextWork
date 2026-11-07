@@ -7752,23 +7752,27 @@ test('finished isolated cron event syncs the stable scheduled-task conversation'
 });
 
 // 2026-10-10 客户诊断包 b5cf3031：操作者在界面上把定时任务停用了，引擎中止在跑的
-// 那一轮并给出 `Cron job disabled by operator.`。旧行为把它归成「模型请求失败。可以
-// 点『重试』把这条消息再发一次」落进会话。当天改成静默结算（不落错误消息、不置
-// error）；2026-10-12 用户又把它**收回来** —— 静默之后对话记录里一点痕迹都没有，
-// 而定时任务详情页 / 运行历史写着「任务已暂停，正在执行的本次运行已取消。」，
-// 同一个事件两边对不上。现在与其它 cron 失败完全同路：置 error + 落错误消息，
-// 只是文案由 ERROR_RULES 给出（与详情页同句）。
+// 那一轮并给出 `Cron job disabled by operator.`。这条的形态翻过三轮：
+//   - 最初归成「模型请求失败。可以点『重试』…」落进会话；
+//   - 2026-10-10 改静默结算（不落消息、不置 error）；
+//   - 2026-10-12 收回静默 —— 与其它 cron 失败同路（置 error + 错误条消息），因为
+//     会话里要留痕迹、要与详情页对上；
+//   - 2026-11-07（诊断包 d97cd0b7「任务暂停报错」实证定案）：第三态 —— 痕迹保留
+//     但不按故障表达。置 completed + 落一条**不带 metadata.error** 的中性通知：
+//     错误条不亮（isCoworkErrorBearingMessage 对它判 false）、卡片走灰提示样式，
+//     文案与详情页仍然一字不差。用户主动暂停是正常收尾，不是「报错」。
 //
 // payload 刻意用真实形态：isolated 任务的 finish 事件里没有 job.sessionKey，引擎只给
 // jobId —— extractCronRunSessionKey 据此**重建**出 `agent:main:cron:<jobId>`（不带
 // run），而同一 job 在 agent 事件流里的写法是带 run 的
 // `agent:main:cron:<jobId>:run:<runId>`（客户端 turn 的 sessionKey 就是这一种）。
 // 两种写法都必须能对上，判据靠 cacheKey。
-test('cron finished: a job the operator disabled is reported like any other failure', () => {
+test('cron finished: a job the operator disabled settles as a neutral notice, not a failure', () => {
   const { session, store } = createReconcileStore([], { sessionId: 'cron-session-1' });
   session.status = 'running';
   const adapter = new OpenClawRuntimeAdapter(store, {});
-  adapter.on('error', vi.fn());
+  const errorHandler = vi.fn();
+  adapter.on('error', errorHandler);
   adapter.channelSessionSync = {
     findExistingCronSessionId: vi.fn(() => null),
     resolveOrCreateCronSession: vi.fn(() => session.id),
@@ -7793,12 +7797,141 @@ test('cron finished: a job the operator disabled is reported like any other fail
 
   const systemMessages = session.messages.filter((message) => message.type === 'system');
   expect(systemMessages).toHaveLength(1);
-  // 与定时任务详情页 / 运行历史同一句话 —— 这是这次改动的全部要点。
+  // 与定时任务详情页 / 运行历史同一句话 —— 痕迹保留（2026-10-12 的诉求）。
   expect(systemMessages[0].content).toBe('任务已暂停，正在执行的本次运行已取消。');
-  expect(systemMessages[0].metadata?.error).toBe('任务已暂停，正在执行的本次运行已取消。');
-  expect(session.status).toBe('error');
+  // 不带 error / isError —— 错误条、红卡、错误组全部不认它（本次改动的全部要点）。
+  expect(systemMessages[0].metadata?.error).toBeUndefined();
+  expect(systemMessages[0].metadata?.isError).toBeUndefined();
+  expect(systemMessages[0].metadata?.errorKey).toBe('coworkErrorCronRunDisabledByOperator');
+  expect(systemMessages[0].metadata?.cronJobId).toBe('job-1');
+  // 正常收尾，不是报错。
+  expect(session.status).toBe('completed');
+  // 不发 'error' 事件：main.ts 的 runtime.on('error') 会再置 error + 补落错误消息。
+  expect(errorHandler).not.toHaveBeenCalled();
   // 两种写法对上了，这一轮的 turn 也就收掉了。
   expect(adapter.activeTurns.has(session.id)).toBe(false);
+});
+
+// 暂停表达第三态（2026-11-07）的第二条出口：chat.error 先到 / cron 终态不来的形态。
+// 不拦的话 handleChatError 会置 error，并把（已落或将落的）中性通知合并成带
+// metadata.error 的错误条形态 —— 挡这个的分叉见 handleChatError 的暂停分支。
+test('chat error on a cron turn cancelled by the operator settles as a neutral notice too', () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: '帮我整理周报', timestamp: 1, metadata: {} },
+  ], { sessionId: 'cron-session-chat-err' });
+  session.status = 'running';
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const errorHandler = vi.fn();
+  adapter.on('error', errorHandler);
+  const turn = createActiveTurn(
+    session.id,
+    'agent:main:cron:job-2:run:run-2',
+    'run-2',
+  );
+  adapter.activeTurns.set(session.id, turn);
+  // cron 私有 key 不嵌 sessionId，chat 事件的路由靠这张映射表（真实链路在
+  // ensureActiveTurn 建 turn 时登记）。
+  (adapter as unknown as { rememberSessionKey: (a: string, b: string) => void })
+    .rememberSessionKey(session.id, 'agent:main:cron:job-2:run:run-2');
+
+  adapter.handleChatEvent({
+    state: 'error',
+    runId: 'run-2',
+    sessionKey: 'agent:main:cron:job-2:run:run-2',
+    errorMessage: 'Cron job disabled by operator.',
+  }, 1);
+
+  expect(session.status).toBe('completed');
+  expect(errorHandler).not.toHaveBeenCalled();
+  const systemMessages = session.messages.filter((message) => message.type === 'system');
+  expect(systemMessages).toHaveLength(1);
+  expect(systemMessages[0].content).toBe('任务已暂停，正在执行的本次运行已取消。');
+  expect(systemMessages[0].metadata?.error).toBeUndefined();
+  expect(systemMessages[0].metadata?.errorKey).toBe('coworkErrorCronRunDisabledByOperator');
+  // jobId 从 turn.sessionKey 提取（chat.error 载荷里没有 jobId）。
+  expect(systemMessages[0].metadata?.cronJobId).toBe('job-2');
+  expect(adapter.activeTurns.has(session.id)).toBe(false);
+});
+
+// 同一 run 的两条出口各来一次（chat.error 先到、cron 终态后到）：只落**一条**通知，
+// 不重不漏 —— 去重靠 findAlreadySurfacedError 的同句文案 + 同轮窗口（通知与错误条
+// 形态共用一句文案，窗口判据同源）。
+test('both cron-finished and chat-error report the same paused run as one notice', () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: '帮我整理周报', timestamp: 1, metadata: {} },
+  ], { sessionId: 'cron-session-twice' });
+  session.status = 'running';
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.channelSessionSync = {
+    findExistingCronSessionId: vi.fn(() => null),
+    resolveOrCreateCronSession: vi.fn(() => session.id),
+  } as never;
+  adapter.activeTurns.set(session.id, createActiveTurn(
+    session.id,
+    'agent:main:cron:job-3:run:run-3',
+    'run-3',
+  ));
+  (adapter as unknown as { rememberSessionKey: (a: string, b: string) => void })
+    .rememberSessionKey(session.id, 'agent:main:cron:job-3:run:run-3');
+
+  // chat.error 先到。
+  adapter.handleChatEvent({
+    state: 'error',
+    runId: 'run-3',
+    sessionKey: 'agent:main:cron:job-3:run:run-3',
+    errorMessage: 'Cron job disabled by operator.',
+  }, 1);
+  // cron 终态后到（finish 载荷重建的是不带 run 的 key —— 两种写法都要能对上）。
+  adapter.handleGatewayEvent({
+    event: 'cron',
+    payload: {
+      action: 'finished',
+      status: 'error',
+      error: 'Cron job disabled by operator.',
+      jobId: 'job-3',
+      job: { id: 'job-3', sessionTarget: 'isolated', agentId: 'main' },
+    },
+  });
+
+  const systemMessages = session.messages.filter((message) => message.type === 'system');
+  expect(systemMessages).toHaveLength(1);
+  expect(session.status).toBe('completed');
+  expect(adapter.activeTurns.has(session.id)).toBe(false);
+});
+
+// 暂停轮的空历史收尾（settleCronRunWithoutOutput）不按「跑完了没产出」翻状态：
+// 取消的 run 在引擎转录里拉不回条目是**取消的副作用**，不是故障。completed 是
+// settleCronRunDisabledByOperator 写下的正常收尾，这里再翻 error + 错误条等于把
+// 刚摘掉的故障表达装回去。排除判据 = 尾部有暂停的中性通知（结构化 errorKey）。
+test('an empty-history settle after a paused run keeps the neutral completion', () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: '帮我整理周报', timestamp: 1, metadata: {} },
+  ], { sessionId: 'cron-session-empty-hist' });
+  session.status = 'completed';
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  // 直接落那条暂停通知（正常路径由 settleCronRunDisabledByOperator 写下，这里
+  // 手工摆出它的落库形态）。
+  adapter.store.addMessage(session.id, {
+    type: 'system',
+    content: '任务已暂停，正在执行的本次运行已取消。',
+    metadata: {
+      errorKey: CoworkErrorI18nKey.CronRunDisabledByOperator,
+      cronJobId: 'job-4',
+    },
+  });
+
+  // settleCronRunWithoutOutput 是 syncCronRunHistory 空历史分支的直调目标；
+  // 两个 source 都试 —— 两个触发点（empty-history / no-run-entries）共用同一排除。
+  (adapter as unknown as { settleCronRunWithoutOutput: (a: string, b: string, c: 'empty-history') => void })
+    .settleCronRunWithoutOutput(session.id, 'agent:main:cron:job-4', 'empty-history');
+  (adapter as unknown as { settleCronRunWithoutOutput: (a: string, b: string, c: 'no-run-entries') => void })
+    .settleCronRunWithoutOutput(session.id, 'agent:main:cron:job-4', 'no-run-entries');
+
+  expect(session.status).toBe('completed');
+  const systemMessages = session.messages.filter((message) => message.type === 'system');
+  // 只有那条暂停通知，没有「本轮没有产出」的错误条。
+  expect(systemMessages).toHaveLength(1);
+  expect(systemMessages[0].content).toBe('任务已暂停，正在执行的本次运行已取消。');
 });
 
 // 引擎对「这一轮压根没跑」报的是 `status:"skipped"` **加上**一段完整原因（唯一实证

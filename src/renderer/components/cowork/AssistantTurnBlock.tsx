@@ -43,6 +43,7 @@ import AssistantMessageMeta from './AssistantMessageMeta';
 import {
   isConversationOnlyError,
   isCoworkErrorBearingMessage,
+  isLegacyCronPausedErrorMessage,
   resolveCoworkErrorGroupDisplay,
   resolveSupersededCoworkErrorIds,
 } from './coworkActiveError';
@@ -970,7 +971,12 @@ const AssistantTurnBlock: React.FC<{
     // 提示卡，与中性通知无差别；2026-11-06 静默完成换绿勾后更是「失败比成功还不显眼」。
     // 判据改与错误条/错误组同源：isCoworkErrorBearingMessage（metadata.isError 或
     // metadata.error），只认「这条消息承载错误」，不认落库时 content 填没填。
-    const styledAsError = isCoworkErrorBearingMessage(message);
+    //
+    // 例外（2026-11-07）：「操作者停用任务」的**存量旧形态**（带 error + 暂停
+    // errorKey）退回灰色提示卡 —— 用户主动暂停是正常收尾不是故障，主进程新落库的
+    // 中性通知本来就是灰卡，两个形态必须说同一句话（见 isLegacyCronPausedErrorMessage）。
+    const styledAsError = isCoworkErrorBearingMessage(message)
+      && !isLegacyCronPausedErrorMessage(message);
     // 429/限流是 errorDetail 里的硬证据：文案或 key 说是余额不足也不认，
     // 交给下面的系统消息渲染走限流那条路（2026-08-10 起由测试钉住）。
     if (isCreditQuotaExhaustedKey(errorKey) && !classifyRateLimitDetail(message.metadata?.errorDetail)) {

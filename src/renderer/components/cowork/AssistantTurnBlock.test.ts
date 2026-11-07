@@ -344,7 +344,30 @@ test('rate-limit exhausted notice renders the error style in the conversation fl
   expect(html).not.toContain('icon-NC_icon_tishiL');
 });
 
-// 2026-11-06 报障回归锁（运行历史弹窗「已完成无法展开看思考过程」）：
+// 2026-11-07（诊断包 d97cd0b7 定案）：「操作者停用任务」的**旧版错误条形态**（带
+// error + 暂停 errorKey 的存量消息）从红卡退回灰提示卡 —— 用户主动暂停是正常收尾
+// 不是故障，与新落库的中性通知（不带 error，天然灰卡）必须说同一句话。
+// 对照上面那条限流用例：conversation-only 的**失败判词**仍走错误样式，暂停是唯一
+// 的样式例外（isLegacyCronPausedErrorMessage）。
+test('legacy paused-run errors render the neutral hint style, not the error style', () => {
+  const copy = i18nService.t('coworkErrorCronRunDisabledByOperator');
+  const pausedLegacy: CoworkMessage = {
+    id: 'paused-legacy',
+    type: 'system',
+    content: copy,
+    timestamp: 1,
+    metadata: { error: copy, errorKey: CoworkErrorI18nKey.CronRunDisabledByOperator, cronJobId: 'job-1' },
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+    turn: { id: 'turn-paused-legacy', userMessage: null, assistantItems: [{ type: 'system', message: pausedLegacy }] },
+  }));
+
+  expect(html).toContain('icon-NC_icon_tishiL');
+  expect(html).not.toContain('icon-ico_error');
+  expect(html).not.toContain('icon-NC_icon_tianjiawancheng');
+  expect(html).toContain(copy);
+});
 // 过程区的折叠开关 canToggleProcess = Boolean(headerAgent) && !isStreamingTurn
 // && hasProcessContent —— headerAgent 是必要条件。RunSessionModal 此前渲染
 // AssistantTurnBlock 时漏传它（全库其余传参点都传了），弹窗里任何轮次都既没有

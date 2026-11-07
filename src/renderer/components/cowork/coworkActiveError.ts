@@ -291,6 +291,21 @@ const CONVERSATION_ONLY_ERROR_KEYS: ReadonlySet<string> = new Set<string>([
    * 两条判词才不会在同一屏上互相打架。
    */
   CoworkErrorI18nKey.CronRunNoResult,
+  /**
+   * 「操作者亲手停用任务」中止的那一轮（2026-11-07，诊断包 d97cd0b7「任务暂停
+   * 报错」定案）—— 用户主动暂停是正常收尾，不是待办更不是故障。
+   *
+   * ⚠️ 这一条只管**存量数据**：2026-11-07 起主进程的暂停出口
+   * （settleCronRunDisabledByOperator）落的是不带 `metadata.error` 的中性通知，
+   * 本来就不进这条判定链；但升级前落库的旧会话里躺着带 error + errorKey 的
+   * 旧形态（诊断包里 seq 365 那条），不加的话用户翻旧会话照样弹错误条 +
+   * 红卡，同一个动作新旧两个说法。
+   *
+   * 与上面四条同构地「留在对话流」；样式侧由 AssistantTurnBlock 对这个 key
+   * 退灰（见 renderSystemMessage 的 styledAsError）—— 旧消息因此从红卡回到
+   * 灰提示卡，与新落库形态一致。
+   */
+  CoworkErrorI18nKey.CronRunDisabledByOperator,
 ]);
 
 /**
@@ -301,6 +316,24 @@ const CONVERSATION_ONLY_ERROR_KEYS: ReadonlySet<string> = new Set<string>([
 export const isConversationOnlyError = (message: CoworkMessage): boolean => (
   typeof message.metadata?.errorKey === 'string'
   && CONVERSATION_ONLY_ERROR_KEYS.has(message.metadata.errorKey.trim())
+);
+
+/**
+ * 这条消息是不是「操作者停用任务」的**旧版错误条形态**（带 error + 暂停 errorKey）。
+ *
+ * 2026-11-07 起主进程对暂停落的是中性通知（不带 metadata.error，见
+ * settleCronRunDisabledByOperator）—— 那种形态 `isCoworkErrorBearingMessage`
+ * 本来就判 false，不走错误样式。这个 helper 认的是**升级前的存量消息**：
+ * 带着旧版的 error / isError 字段、errorKey 却是暂停 key。渲染成红卡会把它
+ * 说成故障，退灰（提示图标）才与新形态、与「暂停是用户自己的动作」一致。
+ *
+ * 唯一调用点：AssistantTurnBlock 的 styledAsError —— 把这类存量消息从错误
+ * 样式里摘出去。新形态不经过这里（非 error-bearing），不重复。
+ */
+export const isLegacyCronPausedErrorMessage = (message: CoworkMessage): boolean => (
+  isCoworkErrorBearingMessage(message)
+  && typeof message.metadata?.errorKey === 'string'
+  && message.metadata.errorKey.trim() === CoworkErrorI18nKey.CronRunDisabledByOperator
 );
 
 /**

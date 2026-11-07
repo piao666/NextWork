@@ -331,11 +331,13 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // 兜底那句「模型请求失败」正是用户被支错方向的原因。
     coworkErrorCronDeliveryTargetUnavailable: '本次任务已执行完成，结果未能发送到目标渠道（该渠道未启用或未配置）。模型和网络均正常，请在渠道设置中启用该渠道。',
     // 操作者把任务停用/暂停，正在跑的那一轮被引擎中止（引擎原文
-    // `Cron job disabled by operator.`）。2026-10-12 起这条**会**落进会话并点亮
-    // 错误条（此前是静默结算，用户拍板收回；见 openclawRuntimeAdapter 的
-    // markCronSessionFinished）。文案与定时任务详情页 / 运行历史一字不差 —— 同一
-    // 个事件在界面上只有一种说法（renderer 侧同 key 的兄弟条目
-    // scheduledTasksRunCancelledJobPaused 与它同句）。
+    // `Cron job disabled by operator.`）。这条的形态翻过三轮（详见
+    // openclawRuntimeAdapter 的 markCronSessionFinished 失败分支注释）：静默 →
+    // 错误条（2026-10-12 拍板）→ 2026-11-07 第三态 —— 落进会话但**不**点亮
+    // 错误条：一条不带 error metadata 的中性通知（灰提示卡）+ 会话按正常收尾
+    // 置 completed。用户主动暂停是正常收尾，不是故障。文案与定时任务详情页 /
+    // 运行历史一字不差 —— 同一个事件在界面上只有一种说法（renderer 侧同 key
+    // 的兄弟条目 scheduledTasksRunCancelledJobPaused 与它同句）。
     coworkErrorCronRunDisabledByOperator: '任务已暂停，正在执行的本次运行已取消。',
     // 操作者把任务删了 / 直接取消了某次运行，正在跑的那一轮被引擎中止（引擎原文
     // `Cron job removed by operator.` 或 `Cancelled by operator.`，见

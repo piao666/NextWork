@@ -740,20 +740,21 @@ test('历史卡片：拿不到轮次起点时不误判成定时任务轮次', ()
   expect(display?.title ?? '').not.toBe(i18nService.t('scheduledTasksDeliveryChannelRequired'));
 });
 
-// ── 用户亲手暂停任务中止的那一轮：对话侧照常报错，文案与详情页同句（2026-10-12） ──
+// ── 用户亲手暂停任务中止的那一轮：不弹错误条（2026-11-07 第三次定案）──
 //
-// 2026-10-10 这条走的是**静默结算**（不落错误消息），用户当天对着暂停后的会话截图
-// 反馈「对话记录里一点提示都没有，定时任务那边写着『任务已暂停，正在执行的本次运行
-// 已取消。』」—— 同一个事件两处说法不一致。现在与其它 cron 失败同路，这里钉住两点：
-//   ① 这条能点亮错误条；
-//   ② 标题与定时任务详情页 / 运行历史一字不差。
+// 决策史完整翻过三轮（同 main 侧 markCronSessionFinished 失败分支的注释）：
+//   - 2026-10-10 静默结算（不落错误消息）；
+//   - 2026-10-12 收回静默 —— 与其它 cron 失败同路：置 error + 落错误消息、错误条
+//     照弹，文案与详情页同句（当时钉的就是这个断言）；
+//   - 2026-11-07（诊断包 d97cd0b7「任务暂停报错」实证定案）：用户主动暂停是正常
+//     收尾，不是故障 —— 主进程落**不带 metadata.error** 的中性通知（错误条天然
+//     不亮），会话置 completed。
 //
-// 落库形态刻意用真实的那一种：**只有一行中文 displayMessage，没有 errorDetail**。
-// cron 终态只给一个 error 字符串（走不到 buildOpenClawErrorDetail），所以专属表
-//（认引擎英文原文的那张）一条都命不中，原因只能靠「像不像我们自己给出的判词」
-// 那一路（isNamedCauseCopy）认出来 —— 认不出的后果正是「引擎说不出原因」→ 整组
-// 被吞、错误条根本不弹。这条用例就是挡这个的。
-test('暂停任务中止的一轮：错误条照弹，且与定时任务详情页同一句话', () => {
+// 这个用例钉的是**存量数据**的兜底：升级前的旧会话里躺着旧版错误条形态（带
+// error、带暂停 errorKey —— 落库形态刻意用真实的旧形态），它已被
+// CONVERSATION_ONLY_ERROR_KEYS 收进去，旧会话翻回去也不弹错误条。新形态（无
+// error）本来就不进 isCoworkErrorBearingMessage，无需这条挡。
+test('暂停任务中止的一轮：旧版错误条形态也不再点亮错误条', () => {
   const PAUSED_COPY = i18nService.t('coworkErrorCronRunDisabledByOperator');
   const result = resolveActiveCoworkError([
     cronTurnUser('u1', '每天发一条英语口语对话'),
@@ -761,19 +762,21 @@ test('暂停任务中止的一轮：错误条照弹，且与定时任务详情�
       id: 'e1',
       type: 'system',
       content: PAUSED_COPY,
-      metadata: { error: PAUSED_COPY },
+      metadata: { error: PAUSED_COPY, errorKey: CoworkErrorI18nKey.CronRunDisabledByOperator },
     }),
   ]);
 
-  expect(result).not.toBeNull();
-  expect(result?.title).toBe(PAUSED_COPY);
-  expect(result?.title).toBe(i18nService.t('scheduledTasksRunCancelledJobPaused'));
+  // 不弹：暂停是用户自己的动作，不是「这一轮挂了、点重试」的待办 —— 任务都停了，
+  // 那颗重试按钮没有可重试的东西。
+  expect(result).toBeNull();
 });
 
 // 同一支的另一半：用户**删除任务 / 取消某次运行**时，引擎中止在跑的那一轮
 // （`Cron job removed by operator.` / `Cancelled by operator.`）。它与暂停是两句不同的话
 //（详情页亦然：scheduledTasksRunCancelled vs ...JobPaused），所以这里连「不能显示成
-// 暂停那句」一起钉住。
+// 暂停那句」一起钉住。⚠️ 删除/取消**维持错误条行为不动**（2026-11-07 只翻暂停这一
+// 条：取消某次运行后，错误条上那颗重试按钮还有「重跑那个任务」的实际出路，与暂停
+// 不同 —— 任务都停用过的暂停场景里它才是死按钮）。
 test('删除任务/取消运行中止的一轮：文案与详情页的「本次运行已取消。」同句', () => {
   const CANCELLED_COPY = i18nService.t('coworkErrorCronRunCancelledByOperator');
   const result = resolveActiveCoworkError([
