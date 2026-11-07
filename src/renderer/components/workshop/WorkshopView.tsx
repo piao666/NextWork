@@ -330,6 +330,28 @@ const fetchProposalsShared = () => {
 };
 
 /**
+ * 空结果能不能覆盖已有快照（2026-11-07 修「切个 tab 回来待处理数据就没了」）。
+ *
+ * 现场：关掉自主进化 switch → 切到别的 tab → 再进工坊，**本来待审核的提案整片消失**，
+ * 已审阅统计也归零。三样一起空，说明不是业务状态变了，而是**读到的数据本身是空的**。
+ * 引擎侧确实存在这种空读（同一个 agent 按 workspaceDir+storePath 分片，解析到另一套
+ * home / 骨架库时 list 就是空数组；`historyStatus` 同理，见 history-scan-state.ts 的
+ * `historyScanStateKey`）。
+ *
+ * 此时如果照旧把 `[]` 写进 localStorage，**这次空读就被固化成本地快照**——之后每次
+ * 进页面都先瞬开一个空列表，等引擎回来才可能恢复（而用户看到的是「数据没了」）。
+ *
+ * 所以口径改成：**空结果不改写持久化快照**（内存里照旧生效、界面如实显示空，
+ * 只是不让它在下次启动时继续占位）。真有提案被处理完的情况也不受影响：下一次
+ * 非空结果会把它写回去；确实长期为空的库，旧的几条占位最坏也只是瞬开一下就被
+ * 后台校准抹掉，比「整片数据假性消失」轻。
+ */
+const canReplaceListCache = (
+  prev: SkillProposalManifestEntry[] | null,
+  next: SkillProposalManifestEntry[],
+): boolean => next.length > 0 || !prev || prev.length === 0;
+
+/**
  * 后台预热提案列表（App 启动 / 引擎 running 时调，见 App.tsx 的 engine status 回调）：
  * 只拉数据进缓存，**不碰任何 React 状态**——等用户真打开工坊时 loadList 从缓存瞬开。
  * 引擎没就绪（engineNotReady / 异常）返回 false，调用方可择机重试。fire-and-forget，别 await 它。
@@ -338,10 +360,13 @@ export const prefetchWorkshopList = async (): Promise<boolean> => {
   try {
     const response = await fetchProposalsShared();
     if (!response?.success || !response.data) return false;
+    // 结构不对（没有 proposals 数组）**按失败处理**，不要兜成空列表 —— 见 loadList 里的长注释。
+    if (!Array.isArray(response.data.proposals)) return false;
     // 去重见 proposalView.dedupeProposals：引擎会攒同技能重复提案，缓存与界面
     // 都只存去重后的（每技能每状态一条最新）。
-    const next = dedupeProposals(response.data.proposals ?? []);
+    const next = dedupeProposals(response.data.proposals);
     const prev = workshopListCache.get();
+    if (!canReplaceListCache(prev, next)) return true;
     if (!prev || workshopListCache.differs(prev, next)) workshopListCache.set(next);
     return true;
   } catch {
@@ -484,6 +509,14 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
   const [detailError, setDetailError] = useState<string | null>(null);
 
   const [history, setHistory] = useState<SkillHistoryScanResult | null>(null);
+  /**
+   * 【2026-11-07】`history` 的同步副本，只给 `loadHistory` 读。
+   *
+   * `loadHistory` 是 `useCallback(..., [])`（挂载 effect / 扫描完成订阅都拿它当稳定引用），
+   * 闭包里拿到的 `history` 永远是首次渲染那份 `null` —— 直接读会永远判成「之前没有数据」，
+   * 「空分片不覆盖非空统计」那层保护就等于没写。改用 ref 绕开闭包快照。
+   */
+  const historyRef = useRef<SkillHistoryScanResult | null>(null);
   const [settings, setSettings] = useState<SkillWorkshopSettings | null>(null);
 
   const [activeTab, setActiveTab] = useState<WorkshopTabKey>('pending');
@@ -588,7 +621,18 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
     setToastDuration(duration ?? 2000);
   };
 
-  const loadList = useCallback(async (): Promise<SkillProposalManifestEntry[]> => {
+  const loadList = useCallback(async (
+    /**
+     * 【2026-11-07】是否允许**空结果抹掉已有列表**（默认不允许，见 canReplaceListCache）。
+     * 只在用户点列表上的「刷新」时为 true —— 那是人的明确意图，空就该空。
+     * 挂载 / 后台校准 / 扫描完成广播这些自动路径一律 false：那条空读更可能是
+     * 引擎解析到了另一套 workspace/storePath（`history-scan-state.ts` 按
+     * `agentId + workspaceDir + storePath` 分片，同一个 agent 会有多份统计），
+     * 而不是提案真的被删干净了（提案表没有删除路径，只有状态跃迁）。
+     */
+    options?: { allowEmpty?: boolean },
+  ): Promise<SkillProposalManifestEntry[]> => {
+    const allowEmpty = options?.allowEmpty === true;
     setListLoading(true);
     setListError(null);
     // 缓存命中：先瞬开（零等待），再后台校准——数据回来了有 diff 才 setState，
@@ -618,9 +662,24 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
         }
         return cached ?? [];
       }
+      // 【2026-11-07】结构不对时**按失败处理**：原写法 `response.data?.proposals ?? []`
+      // 会把「引擎给了个没有 proposals 字段的壳」当成「一条提案都没有」，直接洗掉列表
+      // 与缓存。现在只有真的是数组才继续。
+      if (!Array.isArray(response.data?.proposals)) {
+        console.warn('[WorkshopView] list response has no proposals array (keeping current state):', response.data);
+        if (!cached) setListError('加载提案失败');
+        return cached ?? [];
+      }
       // 去重口径与 prefetch 一致：界面与缓存都不见引擎攒出来的同技能重复条目。
-      const next = dedupeProposals(response.data?.proposals ?? []);
-      workshopListCache.set(next);
+      const next = dedupeProposals(response.data.proposals);
+      // 【2026-11-07】空结果不回写快照，也不抹掉屏幕上已有的列表（详见 canReplaceListCache）。
+      if (!allowEmpty && !canReplaceListCache(cached, next)) {
+        console.warn('[WorkshopView] list came back empty while a non-empty snapshot exists (ignored):', cached?.length);
+        return cached ?? [];
+      }
+      // `allowEmpty`（用户点重试、明确要重拉）时空结果也一并写快照，否则会出现
+      // 「屏幕已经空了、localStorage 里还留着旧列表」——下次进页面又从旧快照瞬开。
+      if (allowEmpty || canReplaceListCache(cached, next)) workshopListCache.set(next);
       if (!cached || workshopListCache.differs(cached, next)) setProposals(next);
       return next;
     } catch (error) {
@@ -663,12 +722,50 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
     [],
   );
 
+  /**
+   * 【2026-11-07】两个「辅助信息」加载器不再**静默失败**。
+   *
+   * 原来的 `catch {}` 让「引擎没就绪 / 网关超时」与「真的扫描过 0 个会话」在界面上
+   * 长得一模一样：`history` 停在 null，hero 的统计胶囊 `history?.reviewedSessions ?? 0`
+   * 就显示 **0**；`settings` 停在 null，`autonomousOn` 落到 false，于是开关画成「关」、
+   * 周期下拉整块不渲染（`{autonomousOn && ...}`）。用户切个 tab 回来看到的就是
+   * 「开关自己关了 + 周期没了 + 已审阅归零」，而库里其实一行都没变。
+   *
+   * 现在：失败**保留上一次的值**（不清空），只留一条 warn。首次就失败时仍是 null，
+   * 界面按「未加载」处理——统计胶囊显示 `--` 而不是 `0`（见下面的 statValue）。
+   */
   const loadHistory = useCallback(async () => {
     try {
       const response = await window.electron.skillWorkshop.historyStatus();
-      if (response?.success && response.data) setHistory(response.data);
-    } catch {
-      // 历史扫描状态是辅助信息，拿不到就不显示统计，不阻断主流程。
+      if (!response?.success || !response.data) {
+        console.warn('[WorkshopView] historyStatus failed (keeping previous):', response?.error);
+        return;
+      }
+      // 【2026-11-07】「疑似另一套分片的空统计」不覆盖已有数据。
+      //
+      // 引擎侧扫描状态的 key 是 `${agentId}:sha256(agentId + workspaceDir + storePath)`
+      // （openclaw/src/skills/workshop/history-scan-state.ts），**同一个 agent 换一套
+      // workspace / store 就是另一份独立统计**（真机库里同一个 agent 有 13 个分片，
+      // 只有一条有非零数据）。引擎解析到别的分片时，这里拿到的是
+      // `hasScanned:false + reviewedSessions:0` 的全新空态。
+      //
+      // 空态覆盖非空态 = 用户看到的「已审阅数据没了」。反过来保留旧值最坏只是多显示
+      // 一次陈旧数字（下一次真扫描完成会广播事件、重新拉一遍），代价小得多。
+      const prev = historyRef.current;
+      const incomingLooksEmpty = !response.data.hasScanned && response.data.reviewedSessions === 0;
+      if (incomingLooksEmpty && prev && (prev.hasScanned || prev.reviewedSessions > 0)) {
+        console.warn(
+          '[WorkshopView] historyStatus returned an empty shard while previous stats exist (ignored):',
+          { previous: prev.reviewedSessions },
+        );
+        return;
+      }
+      // ref 与 state 同步写：`loadHistory` 是空依赖的 useCallback，下一次调用读不到
+      // 上一轮 setState 后的闭包值，只能靠 ref（见 historyRef 声明处）。
+      historyRef.current = response.data;
+      setHistory(response.data);
+    } catch (error) {
+      console.warn('[WorkshopView] historyStatus threw (keeping previous):', error);
     }
   }, []);
 
@@ -679,11 +776,14 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
         setSettings(response.data);
         // 引擎侧当前已同步的开关值——防抖提交靠它判断「拨回原值就不用发」。
         autonomousSyncedRef.current = response.data.autonomousEnabled;
+        return;
       }
-    } catch {
-      // 同上，开关读不到就保持未加载态。
+      // 读不到就保持上一次的值（首次为 null ⇒ 开关禁用 + 周期下拉不渲染，如实反映
+      // 「配置没读到」，而不是谎报「已关闭」）。
+      console.warn('[WorkshopView] getSettings failed (keeping previous):', response?.error);
+    } catch (error) {
+      console.warn('[WorkshopView] getSettings threw (keeping previous):', error);
     }
-     
   }, []);
 
   // 作为主视图挂载时拉一次数据。切到别的视图时本组件会卸载，回来重新拉，
@@ -1401,7 +1501,11 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
    * 失败不回滚 UI：本地配置是权威值，下次任意一次同步都会把它再带过去（与开关同一理由）。
    */
   const handleSelectPeriod = async (days: number) => {
-    if (!settings || settings.scanIntervalDays === days) return;
+    // 【2026-11-07】判据改成容差比较，与下拉里那处选中判据同一口径（原来这里是 `===`）。
+    // 浮点值来自「库里字符串 → Number()」这条路径，`1 / 1440 * 1440` 这类换算在
+    // IEEE754 下不是整数；用 `===` 会出现「勾显示在 1 天、点的也是 1 天、却仍然发了一次
+    // 多余的 setSettings（跟着一次配置同步）」。
+    if (!settings || Math.abs(settings.scanIntervalDays - days) < 1e-9) return;
     setSettings({ ...settings, scanIntervalDays: days });
     try {
       const response = await window.electron.skillWorkshop.setSettings({ scanIntervalDays: days });
@@ -2136,7 +2240,12 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                         手写空格会变成第四段匿名 flex item，把它撑歪。 */}
                     <span className={STAT_PILL_CLASS}>
                       已审阅
-                      <b className={STAT_VALUE_CLASS}>{history?.reviewedSessions ?? 0}</b>
+                      {/* 【2026-11-07】`history === null`（状态没读到）显示 `--`，不显示 `0` ——
+                          原来兜底成 0，于是「引擎没就绪」和「真的审阅了 0 个」在界面上
+                          完全一样，用户切个 tab 回来就以为统计被清零了。 */}
+                      <b className={STAT_VALUE_CLASS}>
+                        {history ? history.reviewedSessions : '--'}
+                      </b>
                       个会话
                     </span>
                     <span className={STAT_PILL_CLASS}>
@@ -2209,7 +2318,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                 <div className="text-[13px] text-destructive">{listError}</div>
                 <button
                   type="button"
-                  onClick={() => void loadList()}
+                  onClick={() => void loadList({ allowEmpty: true })}
                   className="rounded-xl border border-border px-4 py-2 text-sm font-medium text-foreground transition-colors hover:bg-surface-raised"
                 >
                   重试
