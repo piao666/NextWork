@@ -1,24 +1,26 @@
 /**
- * 入云前本地知识审计面板（开发方案 §17）。
+ * 本地知识入库前的冲突检查面板。
  *
  * - 多批次全量展示：所有未完成/未上传的检测任务按批次分组，
  *   新提交批次不会“顶掉”旧批次（任务仍参与比较，UI 始终可见）；
  * - 冲突确认卡片：先见文档 A / 文档 B（名称），再见「冲突详情」，
  *   两侧事实与冲突判定集中一处展示，蓝白色调；
  *   用户四选一：保留 A、保留 B、保留全部、都不保留；
- * - 上传清单：每批次独立勾选与上传（唯一触发天问上传的入口）；
+ * - 入库清单：勾选保留的文档后加入本地知识库；天问上传只由文档列表的「解析」触发；
  * - 删除即清理：清单里的「删除」连着任务、关系与本地事实缓存
  *   一起移除（不再单独展示本地知识缓存；天问已上传文档不受影响）。
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import {
+  isBlockingRelation,
+  isKnowledgeAuditInboxJob,
+  KnowledgeAuditErrorCode,
   type KnowledgeAuditJobDetail,
   KnowledgeAuditStatus,
   KnowledgeDecisionAction,
   type KnowledgeEvidenceView,
-  KnowledgeRelationType,
   type KnowledgeRelationView,
 } from '../../../../shared/knowledgeAudit/constants';
 import { i18nService } from '../../../services/i18n';
@@ -40,16 +42,6 @@ const STATUS_LABEL_KEYS: Record<string, string> = {
   [KnowledgeAuditStatus.Cancelled]: 'knowledgeAuditStatusCancelled',
 };
 
-const RELATION_LABEL_KEYS: Record<string, string> = {
-  [KnowledgeRelationType.SameFact]: 'knowledgeAuditRelationSameFact',
-  [KnowledgeRelationType.Supports]: 'knowledgeAuditRelationSupports',
-  [KnowledgeRelationType.Complements]: 'knowledgeAuditRelationComplements',
-  [KnowledgeRelationType.Related]: 'knowledgeAuditRelationRelated',
-  [KnowledgeRelationType.Contradicts]: 'knowledgeAuditRelationContradicts',
-  [KnowledgeRelationType.Supersedes]: 'knowledgeAuditRelationSupersedes',
-  [KnowledgeRelationType.Uncertain]: 'knowledgeAuditRelationUncertain',
-};
-
 /** 主进程错误码 → 渲染端 i18n 文案（主进程消息仅作诊断）。 */
 const ERROR_MESSAGE_KEYS: Record<string, string> = {
   hash_changed: 'knowledgeAuditErrorHashChanged',
@@ -60,6 +52,7 @@ const ERROR_MESSAGE_KEYS: Record<string, string> = {
   tianwen_upload_failed: 'knowledgeAuditErrorTianwenUploadFailed',
   parse_failed: 'knowledgeAuditStatusFailed',
   unsupported_format: 'knowledgeAuditErrorUnsupportedFormat',
+  [KnowledgeAuditErrorCode.LocalAdmissionFailed]: 'knowledgeAuditAddToLocalFailed',
 };
 
 const busyStatuses = new Set<string>([
@@ -90,7 +83,7 @@ const CONFLICT_CHOICE_ACTIONS: Record<ConflictKeepChoice, KnowledgeDecisionActio
 interface KnowledgeAuditPanelProps {
   /** 最近一次提交的批次（排序置顶高亮用；面板展示全部批次）。 */
   currentBatchId?: string;
-  /** 上传完成后回调（父组件刷新天问文档列表）。 */
+  /** 本地入库完成后刷新父组件；保留旧 prop 名称以兼容已有调用方。 */
   onUploaded: () => void;
 }
 
@@ -126,38 +119,22 @@ function ConflictDocSide({ label, fileName, badges = [] }: ConflictDocSideProps)
   );
 }
 
-/** 冲突详情中的单侧事实（文档 A / 文档 B）：事实值 + 原文证据，列与其上方所属文档对齐。 */
+/** 每侧只展示冲突原文，不混入提取后的事实值或模型判断。 */
 interface ConflictFactSideProps {
-  /** 侧标签（文档 A / 文档 B）。 */
   label: string;
-  /** 该侧的事实值（关键结论）。 */
-  fact?: string;
-  /** 该侧的原文证据片段。 */
   evidence: KnowledgeEvidenceView[];
 }
 
-function ConflictFactSide({ label, fact, evidence }: ConflictFactSideProps) {
+function ConflictFactSide({ label, evidence }: ConflictFactSideProps) {
+  const texts = [...new Set(evidence.map((item) => item.text).filter((text) => text.trim()))];
   return (
-    <div className="min-w-0">
-      <div className="flex items-center gap-1">
-        <span className="shrink-0 rounded bg-primary/10 px-1 py-0.5 text-[10px] font-medium text-primary">
-          {label}
-        </span>
-        <span className="shrink-0 text-[11px] text-secondary">{t('knowledgeAuditFactValueLabel')}</span>
+    <div className="flex min-w-0 items-start gap-2 text-xs leading-5">
+      <span className="shrink-0 font-medium text-foreground">{label}:</span>
+      <div className="min-w-0 flex-1 space-y-1 whitespace-pre-wrap break-words text-foreground">
+        {texts.length > 0
+          ? texts.map((text, index) => <p key={index}>{text}</p>)
+          : <p className="text-secondary">{t('knowledgeAuditOriginalMissing')}</p>}
       </div>
-      <div className="mt-1 break-words text-xs font-medium text-foreground">{fact ?? '—'}</div>
-      {evidence.length > 0 && (
-        <div className="mt-1">
-          <div className="text-[11px] text-secondary">{t('knowledgeAuditEvidence')}</div>
-          <ul className="mt-0.5 space-y-0.5">
-            {evidence.slice(0, 2).map((item, index) => (
-              <li key={index} className="truncate text-[11px] leading-4 text-secondary" title={item.text}>
-                {item.text}
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
     </div>
   );
 }
@@ -165,20 +142,23 @@ function ConflictFactSide({ label, fact, evidence }: ConflictFactSideProps) {
 export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAuditPanelProps) {
   const audit = window.electron?.knowledgeAudit;
   const [jobs, setJobs] = useState<KnowledgeAuditJobDetail[]>([]);
-  const [uploading, setUploading] = useState(false);
+  const [admitting, setAdmitting] = useState(false);
   const [retryingJobIds, setRetryingJobIds] = useState<Set<string>>(new Set());
   const [deletingJobId, setDeletingJobId] = useState<string | null>(null);
 
+  const refreshRequestRef = useRef(0);
   const refresh = useCallback(async (): Promise<KnowledgeAuditJobDetail[]> => {
+    const requestId = ++refreshRequestRef.current;
     if (!audit?.list) return [];
     try {
       const list = await audit.list({});
-      // 活跃任务：未上传且未取消（已上传/已取消的不再占 UI）。
-      const active = (list ?? []).filter(
-        (job) => !job.uploaded && job.status !== KnowledgeAuditStatus.Cancelled,
-      );
+      if (requestId !== refreshRequestRef.current) return [];
+      const active = (list ?? []).filter(isKnowledgeAuditInboxJob);
       const details = await Promise.all(active.map((job) => audit.get(job.jobId)));
-      const next = details.filter((detail): detail is KnowledgeAuditJobDetail => detail !== null);
+      if (requestId !== refreshRequestRef.current) return [];
+      const next = details.filter((detail): detail is KnowledgeAuditJobDetail => (
+        detail !== null && isKnowledgeAuditInboxJob(detail)
+      ));
       setJobs(next);
       return next;
     } catch {
@@ -189,6 +169,7 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
 
   useEffect(() => {
     void refresh();
+    return () => { refreshRequestRef.current += 1; };
   }, [refresh]);
 
   // 主进程推送 → 刷新（任一批次变化都刷新，保证多批次视图同步）。
@@ -208,7 +189,9 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
   }, [jobs]);
 
   const unresolvedRelations = useMemo(
-    () => relations.filter((relation) => !relation.resolved),
+    () => relations.filter((relation) => (
+      !relation.resolved && isBlockingRelation(relation.relationType, relation.confidence)
+    )),
     [relations],
   );
 
@@ -245,8 +228,9 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
   const hasBusy = jobs.some((job) => busyStatuses.has(job.status));
 
   // 面板级单入口：跨批次的勾选汇总。
-  const checkedUploadableJobs = jobs.filter(
-    (job) => job.selected && !job.uploaded && job.status === KnowledgeAuditStatus.ReadyForSelection,
+  const checkedAdmittableJobs = jobs.filter(
+    (job) => job.selected && !job.uploaded && !job.hasUnresolvedBlocking
+      && job.status === KnowledgeAuditStatus.ReadyForSelection,
   );
   const checkedDeletableJobs = jobs.filter((job) => job.selected && !job.uploaded);
 
@@ -259,7 +243,7 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
 
   /**
    * 冲突决策四选一（保留 A / 保留 B / 保留全部 / 都不保留）。
-   * 只做决策和勾选，不上传——上传统一回清单（行级/批次级按钮）。
+   * 只做决策和勾选，不入库——加入本地知识库统一回清单确认。
    * 勾选是文档级单一状态：后决策覆盖先决策（最后说了算），
    * 多冲突场景不会互相冲突。
    */
@@ -280,9 +264,9 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
       if (leftJobId) selections.push({ jobId: leftJobId, selected: true });
       if (rightJobId) selections.push({ jobId: rightJobId, selected: true });
     } else {
-      // 都不保留：解除阻断并取消两侧勾选，文件留在本地入库以后再决定。
-      if (leftJobId && sideUploadable(leftJobId)) selections.push({ jobId: leftJobId, selected: false });
-      if (rightJobId && sideUploadable(rightJobId)) selections.push({ jobId: rightJobId, selected: false });
+      // 都不保留：审核中的未上传任务也必须取消勾选，留在收件箱供删除。
+      if (leftJobId && sideSelectable(leftJobId)) selections.push({ jobId: leftJobId, selected: false });
+      if (rightJobId && sideSelectable(rightJobId)) selections.push({ jobId: rightJobId, selected: false });
     }
     if (selections.length > 0) {
       await audit.selectUploads({ batchId, selections });
@@ -294,8 +278,8 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
     void refresh();
   };
 
-  /** 关系某侧当前是否可选上传（任务存在且未上传；状态在 pick 流程中推进）。 */
-  const sideUploadable = (jobId?: string): boolean => {
+  /** 审核中的两侧也允许更新保留选择；仅排除不存在或已上传的任务。 */
+  const sideSelectable = (jobId?: string): boolean => {
     if (!jobId) return false;
     const job = jobs.find((item) => item.jobId === jobId);
     return Boolean(job && !job.uploaded);
@@ -322,58 +306,67 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
     }
   };
 
-  /** 面板级上传：跨批次按各自 batchId 分组调用。 */
-  const handleUploadAllSelected = async () => {
+  /** 面板级本地入库：跨批次按各自 batchId 分组调用。 */
+  const handleAddAllSelected = async () => {
     if (!audit) return;
     const byBatch = new Map<string, string[]>();
-    for (const job of checkedUploadableJobs) {
+    for (const job of checkedAdmittableJobs) {
       const ids = byBatch.get(job.batchId) ?? [];
       ids.push(job.jobId);
       byBatch.set(job.batchId, ids);
     }
     if (byBatch.size === 0) return;
-    setUploading(true);
+    setAdmitting(true);
     try {
       let okCount = 0;
       let failCount = 0;
       for (const [batchId, fileIds] of byBatch) {
-        const result = await audit.uploadSelected({ batchId, fileIds });
+        const result = await audit.addToLocal({ batchId, fileIds });
         okCount += result.results.filter((item) => item.ok).length;
         failCount += result.results.filter((item) => !item.ok).length;
       }
       if (okCount > 0) {
-        showToast(t('knowledgeAuditUploadDone').replace('{count}', String(okCount)));
+        showToast(t('knowledgeAuditAddToLocalDone').replace('{count}', String(okCount)));
         onUploaded();
       }
       if (failCount > 0) {
-        showToast(t('knowledgeAuditUploadPartialFail').replace('{count}', String(failCount)));
+        showToast(t('knowledgeAuditAddToLocalPartialFail').replace('{count}', String(failCount)));
       }
+    } catch (error) {
+      console.error('[KnowledgeAudit] failed to add selected documents to local knowledge:', error);
+      showToast(t('knowledgeAuditAddToLocalFailed'));
     } finally {
-      setUploading(false);
+      setAdmitting(false);
       void refresh();
     }
   };
 
-  const handleUploadSelected = async (batchId: string, fileIdsOverride?: string[]) => {
+  const handleAddSelected = async (batchId: string, fileIdsOverride?: string[]) => {
     if (!audit) return;
-    const fileIds = fileIdsOverride ?? jobs
-      .filter((job) => job.batchId === batchId && job.selected && !job.uploaded)
+    const fileIds = jobs
+      .filter((job) => job.batchId === batchId && !job.uploaded && !job.hasUnresolvedBlocking
+        && job.status === KnowledgeAuditStatus.ReadyForSelection
+        && (fileIdsOverride ? fileIdsOverride.includes(job.jobId) : job.selected))
       .map((job) => job.jobId);
     if (fileIds.length === 0) return;
-    setUploading(true);
+    setAdmitting(true);
     try {
-      const result = await audit.uploadSelected({ batchId, fileIds });
+      await audit.selectUploads({ batchId, selections: fileIds.map((jobId) => ({ jobId, selected: true })) });
+      const result = await audit.addToLocal({ batchId, fileIds });
       const okCount = result.results.filter((item) => item.ok).length;
       const failCount = result.results.length - okCount;
       if (okCount > 0) {
-        showToast(t('knowledgeAuditUploadDone').replace('{count}', String(okCount)));
+        showToast(t('knowledgeAuditAddToLocalDone').replace('{count}', String(okCount)));
         onUploaded();
       }
       if (failCount > 0) {
-        showToast(t('knowledgeAuditUploadPartialFail').replace('{count}', String(failCount)));
+        showToast(t('knowledgeAuditAddToLocalPartialFail').replace('{count}', String(failCount)));
       }
+    } catch (error) {
+      console.error('[KnowledgeAudit] failed to add selected documents to local knowledge:', error);
+      showToast(t('knowledgeAuditAddToLocalFailed'));
     } finally {
-      setUploading(false);
+      setAdmitting(false);
       void refresh();
     }
   };
@@ -407,17 +400,17 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
           {hasBusy && <span className="ml-2 text-secondary">{t('knowledgeAuditDetecting')}</span>}
         </h3>
         <div className="flex items-center gap-1.5">
-          {checkedUploadableJobs.length > 0 && (
+          {checkedAdmittableJobs.length > 0 && (
             <button
               type="button"
-              onClick={() => void handleUploadAllSelected()}
-              disabled={uploading || hasBusy || unresolvedRelations.length > 0}
+              onClick={() => void handleAddAllSelected()}
+              disabled={admitting}
               className="inline-flex h-7 items-center rounded-lg bg-primary px-2.5 text-xs text-white transition-colors hover:bg-primary-hover disabled:opacity-60"
-              title={t('knowledgeAuditUploadSelectedTooltip')}
+              title={t('knowledgeAuditAddToLocalSelectedTooltip')}
             >
-              {uploading
-                ? t('knowledgeAuditUploading')
-                : `${t('knowledgeAuditUploadSelected')} (${checkedUploadableJobs.length})`}
+              {admitting
+                ? t('knowledgeAuditAddingToLocal')
+                : `${t('knowledgeAuditAddToLocalSelected')} (${checkedAdmittableJobs.length})`}
             </button>
           )}
           {checkedDeletableJobs.length > 0 && (
@@ -456,13 +449,9 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
                 </div>
               )}
               {group.members.map((relation) => {
-                const leftUploadable = sideUploadable(relation.jobId);
+                const leftUploadable = sideSelectable(relation.jobId);
                 const rightUploaded = !relation.rightIsHistory
                   && Boolean(jobs.find((job) => job.jobId === relation.rightJobId)?.uploaded);
-                const confidenceLabel = t('knowledgeAuditConfidence').replace(
-                  '{value}',
-                  `${Math.round(relation.confidence * 100)}%`,
-                );
                 return (
                   <div key={relation.relationId} className="mb-3 last:mb-0">
                     {/* 先见文档：文档 A / 文档 B 身份（名称 + 状态小标签） */}
@@ -489,44 +478,14 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
                         ]}
                       />
                     </div>
-                    {/* 再见冲突详情：主题 + 两侧事实 + 冲突判定，全部集中在此展示 */}
-                    <div className="mt-1.5 rounded-lg border border-primary/20 bg-surface px-2 py-1.5">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="shrink-0 rounded bg-primary px-1.5 py-0.5 text-[10px] font-medium text-white">
-                          {t('knowledgeAuditConflictDetails')}
-                        </span>
-                        <span className="shrink-0 text-[11px] text-secondary">
-                          {t('knowledgeAuditConflictTopic')}
-                        </span>
-                        <span
-                          className="min-w-0 flex-1 truncate text-[11px] font-medium text-primary"
-                          title={group.topic}
-                        >
-                          {group.topic}
-                        </span>
+                    {/* 详情只保留两侧原文，完整换行展示。 */}
+                    <div className="mt-1.5 rounded-lg border border-primary/20 bg-surface px-3 py-2">
+                      <div className="mb-1.5 text-xs font-medium text-secondary">
+                        {t('knowledgeAuditConflictDetails')}
                       </div>
-                      {/* 两侧事实与证据，列与上方所属文档对齐 */}
-                      <div className="mt-1.5 grid grid-cols-2 gap-2">
-                        <ConflictFactSide
-                          label={t('knowledgeAuditDocA')}
-                          fact={relation.leftValue}
-                          evidence={relation.leftEvidence}
-                        />
-                        <ConflictFactSide
-                          label={t('knowledgeAuditDocB')}
-                          fact={relation.rightValue}
-                          evidence={relation.rightEvidence}
-                        />
-                      </div>
-                      {/* 冲突判定：关系类型 + 置信度 + 判定理由 */}
-                      <div className="mt-1.5 flex flex-wrap items-center gap-2 border-t border-primary/15 pt-1.5 text-xs">
-                        <span className="shrink-0 rounded bg-primary/10 px-1.5 py-0.5 font-medium text-primary">
-                          {t(RELATION_LABEL_KEYS[relation.relationType] ?? 'knowledgeAuditRelationUncertain')}
-                        </span>
-                        <span className="shrink-0 text-secondary">{confidenceLabel}</span>
-                        {relation.reason && (
-                          <span className="min-w-0 flex-1 text-secondary opacity-80">{relation.reason}</span>
-                        )}
+                      <div className="space-y-2">
+                        <ConflictFactSide label={t('knowledgeAuditDocA')} evidence={relation.leftEvidence} />
+                        <ConflictFactSide label={t('knowledgeAuditDocB')} evidence={relation.rightEvidence} />
                       </div>
                     </div>
                     {/* 四选一：保留 A / 保留 B / 保留全部 / 都不保留（蓝白色调） */}
@@ -572,7 +531,7 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
         </div>
       )}
 
-      {/* 上传清单：按批次分组（§17.3），当前批次置顶；上传/删除为面板级单入口 */}
+      {/* 入库清单：按批次分组，当前批次置顶；保留的文档确认后加入本地知识库 */}
       {batches.map(({ batchId, batchJobs }) => {
         const isCurrent = batchId === currentBatchId;
         return (
@@ -642,20 +601,20 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
                     {!job.uploaded && (
                       <button
                         type="button"
-                        disabled={uploading || job.status !== KnowledgeAuditStatus.ReadyForSelection}
+                        disabled={admitting || job.hasUnresolvedBlocking || job.status !== KnowledgeAuditStatus.ReadyForSelection}
                         title={
                           job.status === KnowledgeAuditStatus.ReadyForSelection
-                            ? t('knowledgeAuditUploadOne')
+                            ? t('knowledgeAuditAddToLocalOne')
                             : t(STATUS_LABEL_KEYS[job.status] ?? 'knowledgeAuditStatusPending')
                         }
                         onClick={(e) => {
                           e.preventDefault();
                           e.stopPropagation();
-                          void handleUploadSelected(job.batchId, [job.jobId]);
+                          void handleAddSelected(job.batchId, [job.jobId]);
                         }}
                         className="shrink-0 rounded border border-primary/40 px-1.5 py-0.5 text-[10px] text-primary hover:bg-primary/10 disabled:opacity-40"
                       >
-                        {t('knowledgeAuditUpload')}
+                        {t('knowledgeAuditAddToLocal')}
                       </button>
                     )}
                     {!job.uploaded && (

@@ -90,6 +90,20 @@ describe('knowledgeAuditCoordinator', () => {
     expect(jobs.every((job) => job.status === KnowledgeAuditStatus.AwaitingReview)).toBe(true);
   });
 
+  test('mirrored comparisons keep document identities aligned with their evidence', async () => {
+    const v1 = writeFile('07-project-plan-v1.md', '# 项目实施计划（v1）\n\n项目上线时间为2026年12月1日。');
+    const v2 = writeFile('08-project-plan-v2.md', '# 项目实施计划（v2）\n\n因资源排期调整，项目上线时间调整为2026年12月15日。');
+    const { batchId } = await submitAndRun([v1, v2]);
+    const relations = store.listRelations({ ownerScope: 'user-a', batchId });
+    expect(relations).toHaveLength(1);
+    const relation = relations[0];
+    expect(store.getJob(relation.rightFileId!)?.fileName).toBe(relation.rightFileName);
+    const leftPath = store.getJob(relation.leftFileId)!.filePath;
+    const rightPath = store.getJob(relation.rightFileId!)!.filePath;
+    expect(fs.readFileSync(leftPath, 'utf8')).toContain(relation.leftEvidence[0].text);
+    expect(fs.readFileSync(rightPath, 'utf8')).toContain(relation.rightEvidence[0].text);
+  });
+
   test('no upload happens before user selection', async () => {
     const a = writeFile('a.md', '# 规范\n\n生产环境接口超时时间为30秒。');
     const b = writeFile('b.md', '# 规范\n\n生产环境接口超时时间为60秒。');

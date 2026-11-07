@@ -19431,6 +19431,7 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     knowledgeAuditStore = new KnowledgeAuditStore(store.getDatabase());
     knowledgeAuditCoordinator = new KnowledgeAuditCoordinator({
       store: knowledgeAuditStore,
+      localKnowledge: docClassifyService,
       getOwnerScope: getCurrentOwnerAccountKey,
       getTianwenConfig: () => getTianwenConfig(getStore(), getCurrentOwnerAccountKey()),
       uploadFileToKb,

@@ -35,6 +35,8 @@ export const KnowledgeAuditIpc = {
   SelectUploads: 'knowledgeAudit:selectUploads',
   /** 上传用户选中的文件到天问（主进程放行校验后执行）。 */
   UploadSelected: 'knowledgeAudit:uploadSelected',
+  /** 将检查通过且选中的文件加入本地知识库，不上传天问。 */
+  AddToLocal: 'knowledgeAudit:addToLocal',
   /** 重试失败的任务。 */
   Retry: 'knowledgeAudit:retry',
   /** 取消任务或批次。 */
@@ -204,6 +206,7 @@ export type KnowledgeJudgeRecommendation =
 
 /** 审计任务错误码（落库 error_code，UI 按 code 展示 i18n 文案）。 */
 export const KnowledgeAuditErrorCode = {
+  LocalAdmissionFailed: 'local_admission_failed',
   FileMissing: 'file_missing',
   FileTooLarge: 'file_too_large',
   UnsupportedFormat: 'unsupported_format',
@@ -471,8 +474,19 @@ export interface KnowledgeRelationView {
   resolvedAction?: KnowledgeDecisionAction;
 }
 
+/** The conflict inbox excludes checked files already admitted to the local directory. */
+export function isKnowledgeAuditInboxJob(
+  job: Pick<KnowledgeAuditJobView, 'status' | 'uploaded' | 'localDocumentId'>,
+): boolean {
+  return !job.uploaded
+    && job.status !== KnowledgeAuditStatus.Cancelled
+    && !job.localDocumentId;
+}
+
 /** 审计任务的列表项。 */
 export interface KnowledgeAuditJobView {
+  /** Stable link to the admitted local copy, independent of file renaming. */
+  localDocumentId?: string;
   jobId: string;
   batchId: string;
   fileName: string;

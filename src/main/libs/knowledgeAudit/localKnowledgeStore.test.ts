@@ -3,11 +3,13 @@ import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 
 import {
   KnowledgeAuditStatus,
+  KnowledgeDecisionAction,
+  KnowledgeJudgeRecommendation,
   KnowledgeRelationType,
   type LocalDocumentKnowledge,
   type LocalKnowledgeClaim,
 } from '../../../shared/knowledgeAudit/constants';
-import { initializeKnowledgeAuditTables, KnowledgeAuditStore } from './localKnowledgeStore';
+import { initializeKnowledgeAuditTables, KnowledgeAuditStore, type SaveRelationInput } from './localKnowledgeStore';
 
 const claim = (overrides: Partial<LocalKnowledgeClaim> = {}): LocalKnowledgeClaim => ({
   claimId: 'claim-1',
@@ -489,6 +491,52 @@ describe('KnowledgeAuditStore', () => {
       expect(all[0].confidence).toBe(0.5);
     });
 
+    test('mirrored upserts keep identities, values and evidence in the same direction', () => {
+      const [left, right] = ['v1.md', 'v2.md'].map((fileName) => store.createJob({
+        batchId: 'b1', ownerScope: 'user-a', filePath: `/docs/${fileName}`,
+        fileName, fileHash: fileName, sourceType: 'manual',
+      }));
+      const forward: SaveRelationInput = {
+        relationId: 'mirrored', ownerScope: 'user-a', batchId: 'b1',
+        jobId: left.jobId, leftFileId: left.jobId, rightFileId: right.jobId,
+        rightIsHistory: false, rightFileName: right.fileName,
+        relationType: KnowledgeRelationType.Contradicts, confidence: 0.9,
+        subject: '接口', predicate: '超时时间', leftValue: '30秒', rightValue: '60秒',
+        leftEvidence: [{ text: 'v1: 30秒' }], rightEvidence: [{ text: 'v2: 60秒' }],
+        recommendation: KnowledgeJudgeRecommendation.RequestConfirmation,
+      };
+      const reverse: SaveRelationInput = {
+        ...forward, jobId: right.jobId, leftFileId: right.jobId, rightFileId: left.jobId,
+        rightFileName: left.fileName, leftValue: forward.rightValue, rightValue: forward.leftValue,
+        leftEvidence: forward.rightEvidence, rightEvidence: forward.leftEvidence,
+      };
+
+      store.saveRelation(forward);
+      store.saveRelation(reverse);
+
+      expect(store.listRelations({ ownerScope: 'user-a', batchId: 'b1' })).toHaveLength(1);
+      expect(store.getRelation(forward.relationId)).toMatchObject({
+        jobId: right.jobId, leftFileId: right.jobId, rightFileId: left.jobId,
+        rightIsHistory: false, rightFileName: 'v1.md', leftValue: '60秒', rightValue: '30秒',
+        leftEvidence: [{ text: 'v2: 60秒' }], rightEvidence: [{ text: 'v1: 30秒' }],
+      });
+      expect(store.listRelations({ ownerScope: 'user-a', jobId: left.jobId })).toHaveLength(0);
+      expect(store.listRelations({ ownerScope: 'user-a', jobId: right.jobId })).toHaveLength(1);
+
+      store.resolveRelation(forward.relationId, KnowledgeDecisionAction.KeepBoth, 'Reviewed');
+      const resolution = db.prepare(`SELECT resolved, resolved_action, resolved_comment, resolved_at
+        FROM knowledge_audit_relations WHERE relation_id = ?`).get(forward.relationId);
+      store.saveRelation({ ...forward, rightIsHistory: true });
+      expect(store.getRelation(forward.relationId)).toMatchObject({
+        jobId: left.jobId, leftFileId: left.jobId, rightFileId: right.jobId,
+        rightIsHistory: true, rightFileName: right.fileName,
+        leftValue: forward.leftValue, rightValue: forward.rightValue,
+        leftEvidence: forward.leftEvidence, rightEvidence: forward.rightEvidence,
+      });
+      expect(db.prepare(`SELECT resolved, resolved_action, resolved_comment, resolved_at
+        FROM knowledge_audit_relations WHERE relation_id = ?`).get(forward.relationId)).toEqual(resolution);
+    });
+
     test('saveRelation preserves user resolution on re-save (restart-safe)', () => {
       const job = store.createJob({
         batchId: 'b1',
@@ -545,6 +593,66 @@ describe('KnowledgeAuditStore', () => {
 });
 
 describe('initializeKnowledgeAuditTables', () => {
+  test.each([
+    { label: 'reversed unresolved relation', repair: true },
+    { label: 'valid relation', rightFileName: 'v2.md' },
+    { label: 'same-name documents', rightJobName: 'v1.md' },
+    { label: 'resolved relation', resolved: 1 },
+    { label: 'history relation', rightIsHistory: 1 },
+    { label: 'different owner', rightOwner: 'user-b' },
+    { label: 'different batch', rightBatch: 'b2' },
+    { label: 'different tenant', rightTenant: 'tenant-2' },
+    { label: 'different knowledge base', rightKnowledgeBase: 'kb-2' },
+    { label: 'unrelated owning job', jobId: 'unrelated-job' },
+    { label: 'missing right job', rightFileId: 'missing-job' },
+    { label: 'unknown filename', rightFileName: 'unknown.md' },
+    { label: 'missing filename', rightFileName: null },
+  ])('repairs only the unambiguous reverse signature: $label', (scenario) => {
+    const legacy = new Database(':memory:');
+    try {
+      initializeKnowledgeAuditTables(legacy);
+      const insertJob = legacy.prepare(`INSERT INTO knowledge_audit_jobs (
+        id, batch_id, owner_scope, tenant_id, knowledge_base_id, file_path,
+        file_name, file_hash, source_type, status, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 2)`);
+      insertJob.run('left-job', 'b1', 'user-a', null, null, '/v1.md', 'v1.md', 'h1',
+        'manual', KnowledgeAuditStatus.AwaitingReview);
+      insertJob.run('right-job', scenario.rightBatch ?? 'b1', scenario.rightOwner ?? 'user-a',
+        scenario.rightTenant ?? null, scenario.rightKnowledgeBase ?? null,
+        '/v2.md', scenario.rightJobName ?? 'v2.md', 'h2', 'manual', KnowledgeAuditStatus.AwaitingReview);
+      // Seed the legacy bug directly: IDs still point forward, but payload points backward.
+      legacy.prepare(`INSERT INTO knowledge_audit_relations (
+        relation_id, owner_scope, batch_id, job_id, left_file_id, right_file_id,
+        right_is_history, right_file_name, relation_type, confidence, subject, predicate,
+        left_value, right_value, recommendation, left_evidence_json, right_evidence_json,
+        resolved, resolved_action, resolved_comment, resolved_at, created_at, updated_at
+      ) VALUES ('legacy', 'user-a', 'b1', ?, 'left-job', ?, ?, ?, ?, 0.9, '接口', '超时时间',
+        '60秒', '30秒', ?, ?, ?, ?, ?, ?, ?, 1, 2)`).run(
+        scenario.jobId ?? 'left-job', scenario.rightFileId ?? 'right-job', scenario.rightIsHistory ?? 0,
+        scenario.rightFileName === undefined ? 'v1.md' : scenario.rightFileName,
+        KnowledgeRelationType.Contradicts, KnowledgeJudgeRecommendation.RequestConfirmation,
+        JSON.stringify([{ text: 'v2: 60秒' }]), JSON.stringify([{ text: 'v1: 30秒' }]),
+        scenario.resolved ?? 0, scenario.resolved ? KnowledgeDecisionAction.KeepBoth : null,
+        scenario.resolved ? 'Reviewed' : null, scenario.resolved ? 2 : null,
+      );
+      const before = legacy.prepare('SELECT * FROM knowledge_audit_relations').get() as Record<string, unknown>;
+      const jobsBefore = legacy.prepare('SELECT * FROM knowledge_audit_jobs ORDER BY id').all();
+
+      initializeKnowledgeAuditTables(legacy);
+
+      const after = legacy.prepare('SELECT * FROM knowledge_audit_relations').get();
+      expect(after).toEqual(scenario.repair ? {
+        ...before, job_id: 'right-job', left_file_id: 'right-job', right_file_id: 'left-job',
+      } : before);
+      expect(legacy.prepare('SELECT * FROM knowledge_audit_jobs ORDER BY id').all()).toEqual(jobsBefore);
+
+      initializeKnowledgeAuditTables(legacy);
+      expect(legacy.prepare('SELECT * FROM knowledge_audit_relations').get()).toEqual(after);
+    } finally {
+      legacy.close();
+    }
+  });
+
   test('adds detection_truncated to a legacy knowledge_audit_jobs table', () => {
     const legacy = new Database(':memory:');
     try {

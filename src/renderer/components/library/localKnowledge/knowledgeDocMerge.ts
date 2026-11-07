@@ -1,13 +1,14 @@
 /**
  * 「知识库 → 文档」里本地文档和天问文档合成一份列表的纯逻辑。
  *
- * 本地知识库的文档按文件名（和大小）对上天问知识库里的文档，以及入云审核（knowledgeAudit）的任务。
+ * 本地文档按文件名（和大小）对上天问文档；审核任务优先按本地文档 ID 匹配，仅旧任务按文件名回退。
  * 用户看到的是一份文档，只分有没有解析：对上天问且解析完的是「已解析」，审核或解析进行中的是「解析中」，
  * 失败的是「解析失败」，其余是「未解析」。天问里有、本地没有的文档（cloudOnly）也列进来，不单独分组。
  */
 
 import type { LocalKbDocument } from '../../../../shared/docClassify/constants';
 import {
+  isKnowledgeAuditInboxJob,
   type KnowledgeAuditJobView,
   KnowledgeAuditStatus,
 } from '../../../../shared/knowledgeAudit/constants';
@@ -101,6 +102,28 @@ export function getLatestAuditJobs(jobs: ReadonlyArray<KnowledgeAuditJobView>): 
   return latest;
 }
 
+/** Stable local identity wins; only legacy, unlinked jobs may fall back to a filename. */
+export function getAuditForLocalDocument(
+  doc: Pick<LocalKbDocument, 'id' | 'name'>,
+  jobs: ReadonlyArray<KnowledgeAuditJobView>,
+): KnowledgeAuditJobView | null {
+  let linked: KnowledgeAuditJobView | null = null;
+  let legacy: KnowledgeAuditJobView | null = null;
+  const name = normalizeDocName(doc.name);
+  for (const job of jobs) {
+    if (job.status === KnowledgeAuditStatus.Cancelled) continue;
+    const isLinked = job.localDocumentId === doc.id;
+    if (!isLinked && (job.localDocumentId || normalizeDocName(job.fileName) !== name)) continue;
+    const current = isLinked ? linked : legacy;
+    if (!current || job.createdAt > current.createdAt
+      || (job.createdAt === current.createdAt && job.updatedAt > current.updatedAt)) {
+      if (isLinked) linked = job;
+      else legacy = job;
+    }
+  }
+  return linked ?? legacy;
+}
+
 /**
  * Pair each local document with its Tianwen document and audit job.
  * An uploaded audit job's tianwenDocumentId wins; otherwise the same file name and, when Tianwen
@@ -119,13 +142,12 @@ export function matchKnowledgeDocs(
     if (list) list.push(doc);
     else cloudByName.set(key, [doc]);
   }
-  const audits = getLatestAuditJobs(auditJobs);
   const used = new Set<string>();
   const byLocalId: KnowledgeDocMatch['byLocalId'] = new Map();
 
   for (const local of localDocs) {
     const nameKey = normalizeDocName(local.name);
-    const audit = audits.get(nameKey) ?? null;
+    const audit = getAuditForLocalDocument(local, auditJobs);
     let cloud: TianwenKbDocument | null = null;
     if (audit?.tianwenDocumentId) {
       const byId = cloudById.get(audit.tianwenDocumentId);
@@ -166,6 +188,7 @@ export function getKnowledgeDocStatus(
     case KnowledgeAuditStatus.AwaitingReview:
       return KnowledgeDocStatus.Review;
     case KnowledgeAuditStatus.ReadyForSelection:
+      return audit.localDocumentId ? KnowledgeDocStatus.Local : KnowledgeDocStatus.Ready;
     case KnowledgeAuditStatus.PartiallyUploaded:
       return KnowledgeDocStatus.Ready;
     case KnowledgeAuditStatus.Uploading:
@@ -266,13 +289,9 @@ export const sortRowsByAddedDesc = (rows: ReadonlyArray<KnowledgeDocRow>): Knowl
   [...rows].sort((a, b) => getRowTime(b) - getRowTime(a) || getRowName(a).localeCompare(getRowName(b)))
 );
 
-/** Audit jobs waiting for the user in 冲突检查: conflicts to confirm, or checked and waiting to be uploaded. */
+/** Count the same inbox shown in 冲突检查, including in-progress and failed checks. */
 export function countAuditJobsToHandle(jobs: ReadonlyArray<KnowledgeAuditJobView>): number {
-  return jobs.filter((job) => !job.uploaded && (
-    job.status === KnowledgeAuditStatus.AwaitingReview
-    || job.status === KnowledgeAuditStatus.ReadyForSelection
-    || job.status === KnowledgeAuditStatus.PartiallyUploaded
-  )).length;
+  return jobs.filter(isKnowledgeAuditInboxJob).length;
 }
 
 export const getRowSize = (row: KnowledgeDocRow): number | null => {

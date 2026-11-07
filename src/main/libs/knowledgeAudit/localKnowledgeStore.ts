@@ -14,13 +14,14 @@ import type Database from 'better-sqlite3';
 import crypto from 'crypto';
 
 import {
+  KNOWLEDGE_AUDIT_CONFIDENCE,
   type KnowledgeAuditSourceType,
   type KnowledgeAuditStatus,
   KnowledgeAuditStatus as Status,
   type KnowledgeDecisionAction,
   type KnowledgeEvidenceView,
   type KnowledgeJudgeRecommendation,
-  type KnowledgeRelationType,
+  KnowledgeRelationType,
   type LocalDocumentKnowledge,
 } from '../../../shared/knowledgeAudit/constants';
 
@@ -148,6 +149,40 @@ export const initializeKnowledgeAuditTables = (db: Database.Database): void => {
     if (!jobColumns.some((column) => column.name === 'detection_truncated')) {
       db.exec('ALTER TABLE knowledge_audit_jobs ADD COLUMN detection_truncated INTEGER NOT NULL DEFAULT 0');
     }
+    for (const column of ['local_document_id', 'local_file_path']) {
+      if (!jobColumns.some((existing) => existing.name === column)) {
+        db.exec(`ALTER TABLE knowledge_audit_jobs ADD COLUMN ${column} TEXT`);
+      }
+    }
+    // Legacy mirrored upserts replaced the payload but kept the original directional IDs.
+    // Only repair unresolved batch peers with distinct names proving the reverse direction.
+    // After swapping, right_file_name matches the right job, so subsequent runs are no-ops.
+    db.exec(`UPDATE knowledge_audit_relations AS r
+      SET job_id = right_file_id, left_file_id = right_file_id, right_file_id = left_file_id
+      WHERE resolved = 0 AND right_is_history = 0 AND job_id = left_file_id
+        AND EXISTS (
+          SELECT 1 FROM knowledge_audit_jobs AS l
+          JOIN knowledge_audit_jobs AS peer ON peer.id = r.right_file_id
+          WHERE l.id = r.left_file_id
+            AND l.owner_scope = r.owner_scope AND peer.owner_scope = r.owner_scope
+            AND l.batch_id = r.batch_id AND peer.batch_id = r.batch_id
+            AND l.tenant_id IS r.tenant_id AND peer.tenant_id IS r.tenant_id
+            AND l.knowledge_base_id IS r.knowledge_base_id AND peer.knowledge_base_id IS r.knowledge_base_id
+            AND r.right_file_name = l.file_name AND r.right_file_name != peer.file_name
+        )`);
+
+    if (!jobColumns.some((column) => column.name === 'local_confirmation_required')) {
+      db.exec('ALTER TABLE knowledge_audit_jobs ADD COLUMN local_confirmation_required INTEGER NOT NULL DEFAULT 0');
+      // Preserve old review decisions even if a conflicting peer is subsequently deleted.
+      db.prepare(`UPDATE knowledge_audit_jobs SET local_confirmation_required = 1
+        WHERE status = ? OR EXISTS (
+          SELECT 1 FROM knowledge_audit_relations r
+          WHERE (r.job_id = knowledge_audit_jobs.id OR r.left_file_id = knowledge_audit_jobs.id
+            OR r.right_file_id = knowledge_audit_jobs.id)
+            AND (r.relation_type IN (?, ?) OR (r.relation_type = ? AND r.confidence >= ?))
+        )`).run(Status.AwaitingReview, KnowledgeRelationType.Contradicts, KnowledgeRelationType.Supersedes,
+        KnowledgeRelationType.Uncertain, KNOWLEDGE_AUDIT_CONFIDENCE.possibleThreshold);
+    }
   })();
 };
 
@@ -156,6 +191,9 @@ export const initializeKnowledgeAuditTables = (db: Database.Database): void => {
 // ---------------------------------------------------------------------------
 
 export interface KnowledgeAuditJobRow {
+  localDocumentId?: string;
+  localFilePath?: string;
+  localConfirmationRequired: boolean;
   jobId: string;
   batchId: string;
   ownerScope: string;
@@ -347,6 +385,7 @@ export class KnowledgeAuditStore {
     if (input.status !== undefined) {
       sets.push('status = ?');
       values.push(input.status);
+      if (input.status === Status.AwaitingReview) sets.push('local_confirmation_required = 1');
     }
     if (input.fileHash !== undefined) {
       sets.push('file_hash = ?');
@@ -406,6 +445,17 @@ export class KnowledgeAuditStore {
       .prepare(`SELECT * FROM knowledge_audit_jobs WHERE ${clauses.join(' AND ')} ORDER BY created_at ASC`)
       .all(...values) as Record<string, unknown>[];
     return rows.map((row) => this.toJobRow(row));
+  }
+
+  /** Keep the source path for re-submission, but bind uploads/history to the durable local copy. */
+  markAdmitted(jobId: string, localDocumentId: string, localFilePath: string): void {
+    this.db.transaction(() => {
+      this.db.prepare(`UPDATE knowledge_audit_jobs
+        SET local_document_id = ?, local_file_path = ?, error_code = NULL, error_message = NULL, updated_at = ?
+        WHERE id = ?`).run(localDocumentId, localFilePath, now(), jobId);
+      this.db.prepare('UPDATE knowledge_local_documents SET file_path = ?, updated_at = ? WHERE file_id = ?')
+        .run(localFilePath, now(), jobId);
+    })();
   }
 
   markUploaded(jobId: string, tianwenDocumentId?: string): void {
@@ -548,7 +598,7 @@ export class KnowledgeAuditStore {
       .prepare(
         `UPDATE knowledge_audit_jobs
          SET status = ?, error_code = ?, error_message = ?, updated_at = ?
-         WHERE owner_scope = ? AND file_path = ?
+         WHERE owner_scope = ? AND file_path = ? AND local_document_id IS NULL
            AND status NOT IN (?, ?, ?, ?)`,
       )
       .run(
@@ -611,6 +661,10 @@ export class KnowledgeAuditStore {
           left_evidence_json, right_evidence_json, created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(relation_id) DO UPDATE SET
+          job_id = excluded.job_id,
+          left_file_id = excluded.left_file_id,
+          right_file_id = excluded.right_file_id,
+          right_is_history = excluded.right_is_history,
           relation_type = excluded.relation_type,
           confidence = excluded.confidence,
           subject = excluded.subject,
@@ -739,6 +793,9 @@ export class KnowledgeAuditStore {
 
   private toJobRow(row: Record<string, unknown>): KnowledgeAuditJobRow {
     return {
+      localDocumentId: typeof row.local_document_id === 'string' ? row.local_document_id : undefined,
+      localFilePath: typeof row.local_file_path === 'string' ? row.local_file_path : undefined,
+      localConfirmationRequired: Boolean(row.local_confirmation_required),
       jobId: String(row.id),
       batchId: String(row.batch_id),
       ownerScope: String(row.owner_scope),

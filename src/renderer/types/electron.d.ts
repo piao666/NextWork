@@ -1026,6 +1026,7 @@ interface IElectronAPI {
     resolve: (request: { relationId: string; action: string; comment?: string }) => Promise<{ success: boolean; message?: string }>;
     selectUploads: (request: { batchId: string; selections: Array<{ jobId: string; selected: boolean }> }) => Promise<{ success: boolean }>;
     uploadSelected: (request: { batchId: string; fileIds: string[] }) => Promise<KnowledgeUploadBatchResult>;
+    addToLocal: (request: { batchId: string; fileIds: string[] }) => Promise<KnowledgeUploadBatchResult>;
     retry: (jobId: string) => Promise<{ success: boolean; message?: string }>;
     cancel: (jobId: string) => Promise<{ success: boolean; message?: string }>;
     deleteJob: (jobId: string) => Promise<{ success: boolean }>;

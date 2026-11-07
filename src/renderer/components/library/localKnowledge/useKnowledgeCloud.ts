@@ -75,10 +75,13 @@ export function useKnowledgeCloud(knowledgeBaseId: string | undefined): Knowledg
   useEffect(() => {
     if (!knowledgeBaseId || !audit?.list) return undefined;
     let alive = true;
+    let requestId = 0;
     const load = (): void => {
+      const currentRequest = ++requestId;
       void audit.list({}).then((jobs) => {
-        if (alive) setAuditJobs(jobs ?? []);
+        if (alive && currentRequest === requestId) setAuditJobs(jobs ?? []);
       }).catch((error: unknown) => {
+        if (!alive || currentRequest !== requestId) return;
         console.warn('[KnowledgeDocs] failed to list audit jobs:', error);
       });
     };

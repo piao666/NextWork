@@ -67,6 +67,22 @@ const job = (fileName: string, patch: Partial<KnowledgeAuditJobView> = {}): Know
 });
 
 describe('matchKnowledgeDocs', () => {
+  test('matches renamed and duplicate documents by local id before legacy filename matches', () => {
+    const docs = [local('a', 'renamed.md'), local('b', 'same.md'), local('c', 'same.md')];
+    const match = matchKnowledgeDocs(docs, [], [
+      job('same.md', { jobId: 'linked-a', localDocumentId: 'a' }),
+      job('same.md', { jobId: 'linked-b', localDocumentId: 'b' }),
+      job('same.md', { jobId: 'legacy', createdAt: 9 }),
+    ]);
+    expect(docs.map((doc) => match.byLocalId.get(doc.id)?.audit?.jobId)).toEqual([
+      'linked-a', 'linked-b', 'legacy',
+    ]);
+    const linkedOnly = matchKnowledgeDocs([docs[2]], [], [
+      job('same.md', { localDocumentId: 'b' }),
+    ]);
+    expect(linkedOnly.byLocalId.get('c')?.audit).toBeNull();
+  });
+
   test('pairs by file name and size, leaves the rest cloud-only', () => {
     const match = matchKnowledgeDocs(
       [local('a', '报价单.docx'), local('b', '合同.pdf', 300)],
@@ -109,6 +125,16 @@ describe('matchKnowledgeDocs', () => {
 });
 
 describe('status', () => {
+  test('an admitted document is unparsed and offers Parse without returning to conflict checks', () => {
+    const docs = [local('a', 'renamed.md')];
+    const rows = buildLocalRows(docs, matchKnowledgeDocs(docs, [], [
+      job('original.md', { localDocumentId: 'a', status: KnowledgeAuditStatus.ReadyForSelection }),
+    ]));
+    expect(rows[0].status).toBe(KnowledgeDocStatus.Local);
+    expect(getParseState(rows[0].status)).toBe(KnowledgeDocParseState.Unparsed);
+    expect(canDeepProcess(rows[0])).toBe(true);
+  });
+
   test('cloud parse status wins over the audit job', () => {
     const match = matchKnowledgeDocs(
       [local('a', 'a.docx'), local('b', 'b.docx'), local('c', 'c.docx')],
@@ -234,7 +260,7 @@ describe('what the user sees', () => {
     expect(sortRowsByAddedDesc(rows).map((row) => row.local?.id)).toEqual(['b', 'a']);
   });
 
-  test('冲突检查 counts conflicts to confirm and checked documents waiting to be uploaded', () => {
+  test('冲突检查 counts the entire inbox, excluding admitted, uploaded and cancelled jobs', () => {
     expect(countAuditJobsToHandle([
       job('a', { status: KnowledgeAuditStatus.AwaitingReview }),
       job('b', { status: KnowledgeAuditStatus.ReadyForSelection }),
@@ -242,6 +268,11 @@ describe('what the user sees', () => {
       job('d', { status: KnowledgeAuditStatus.Extracting }),
       job('e', { status: KnowledgeAuditStatus.Uploaded, uploaded: true }),
       job('f', { status: KnowledgeAuditStatus.ReadyForSelection, uploaded: true }),
-    ])).toBe(3);
+      job('g', { status: KnowledgeAuditStatus.ReadyForSelection, localDocumentId: 'local-g' }),
+      job('h', { status: KnowledgeAuditStatus.Cancelled }),
+      job('i', { status: KnowledgeAuditStatus.Failed, localDocumentId: 'local-i' }),
+      job('j', { status: KnowledgeAuditStatus.Uploading, localDocumentId: 'local-j' }),
+      job('k', { status: KnowledgeAuditStatus.Failed }),
+    ])).toBe(5);
   });
 });

@@ -40,6 +40,7 @@ import {
 } from './knowledgeExtractor';
 import { judgeClaimPair } from './localConflictJudge';
 import { parseLocalDocument } from './localDocumentParser';
+import { LocalKnowledgeAdmission, type LocalKnowledgeAdmissionDeps } from './localKnowledgeAdmission';
 import { type KnowledgeDocRef, matchCandidateClaimPairs } from './localKnowledgeMatcher';
 import type { KnowledgeAuditJobRow, KnowledgeAuditStore } from './localKnowledgeStore';
 
@@ -48,6 +49,8 @@ import type { KnowledgeAuditJobRow, KnowledgeAuditStore } from './localKnowledge
 // ---------------------------------------------------------------------------
 
 export interface KnowledgeAuditCoordinatorDeps {
+  /** Optional only for standalone audit clients; the desktop app always supplies its local library. */
+  localKnowledge?: LocalKnowledgeAdmissionDeps['localKnowledge'];
   store: KnowledgeAuditStore;
   getOwnerScope: () => string;
   getTianwenConfig: () => TianwenConfig | undefined;
@@ -183,8 +186,19 @@ export class KnowledgeAuditCoordinator {
   /** 知识提取能力（依赖注入，缺省规则提取器）。 */
   private readonly extractor: KnowledgeExtractor;
 
+  private readonly admission: LocalKnowledgeAdmission;
+
   constructor(private readonly deps: KnowledgeAuditCoordinatorDeps) {
     this.extractor = deps.extractor ?? new RuleKnowledgeExtractor();
+    this.admission = new LocalKnowledgeAdmission(deps);
+  }
+
+  async addToLocal(request: { batchId: string; fileIds: string[] }): Promise<KnowledgeUploadBatchResult> {
+    return this.admission.addSelected(request);
+  }
+
+  reconcileAfterDeletion(): void {
+    this.admission.reconcileAfterDeletion();
   }
 
   // —— 提交 ——
@@ -272,6 +286,7 @@ export class KnowledgeAuditCoordinator {
 
       // 阶段 2：批次全部解析完成后再比较（§6.1）。
       await this.runComparisonPhases(batchId, jobs, knowledgeByJob, fileHashByJobId);
+      this.admission.admitCleanJobs(batchId);
     } finally {
       this.runningBatches.delete(batchId);
     }
@@ -647,13 +662,15 @@ export class KnowledgeAuditCoordinator {
         continue;
       }
 
+      // Once admitted, parsing always uses the durable local copy, not the original source.
+      const uploadPath = job.localFilePath ?? job.filePath;
       // 放行校验（主进程重新读取状态和文件哈希，§15）。
       let fileExists = false;
       let currentFileHash: string | undefined;
       try {
-        fileExists = fs.existsSync(job.filePath);
+        fileExists = fs.existsSync(uploadPath);
         if (fileExists) {
-          currentFileHash = await sha256OfFile(job.filePath);
+          currentFileHash = await sha256OfFile(uploadPath);
         }
       } catch {
         fileExists = false;
@@ -685,7 +702,7 @@ export class KnowledgeAuditCoordinator {
       this.emit(job.jobId, request.batchId, Status.Uploading);
 
       try {
-        const uploadResult = await this.deps.uploadFileToKb(config, job.filePath);
+        const uploadResult = await this.deps.uploadFileToKb(config, uploadPath);
         if (uploadResult.success) {
           store.markUploaded(job.jobId, uploadResult.documentId);
           // 历史缓存同步上传状态（保留已提取事实）。
@@ -748,6 +765,7 @@ export class KnowledgeAuditCoordinator {
     for (const batchId of batches) {
       await this.runBatch(batchId);
     }
+    this.admission.admitCleanJobs();
     return batches.size;
   }
 

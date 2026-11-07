@@ -44,7 +44,7 @@ import {
   LocalKbJobStatus,
   type LocalKbState,
 } from '../../../../shared/docClassify/constants';
-import { KnowledgeAuditSourceType, KnowledgeAuditStatus } from '../../../../shared/knowledgeAudit/constants';
+import { isKnowledgeAuditInboxJob, KnowledgeAuditSourceType } from '../../../../shared/knowledgeAudit/constants';
 import type { TianwenKbDocument } from '../../../../shared/tianwen/constants';
 import { MANAGEMENT_TITLE_TEXT } from '../../common/managementTypography';
 import { KnowledgeAuditPanel } from '../knowledge/KnowledgeAuditPanel';
@@ -625,7 +625,7 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
   const allRows = useMemo(() => (embedded ? buildAllRows(model, match) : []), [embedded, match, model]);
   const filterCounts = useMemo(() => countDocFilters(allRows), [allRows]);
   const auditToHandle = useMemo(() => countAuditJobsToHandle(cloud.auditJobs), [cloud.auditJobs]);
-  const activeAuditJobs = cloud.auditJobs.filter((item) => !item.uploaded && item.status !== KnowledgeAuditStatus.Cancelled).length;
+  const activeAuditJobs = cloud.auditJobs.filter(isKnowledgeAuditInboxJob).length;
   const unsortedCount = model.counts.pending + model.counts.newDocs;
 
   const docView = useMemo(() => buildKnowledgeDocView({
@@ -925,7 +925,7 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
                 <p className={`mt-1 leading-5 ${HINT_TEXT}`}>{t('knowledgeDocConflictsHint')}</p>
               </header>
               <div className="min-h-0 flex-1 overflow-y-auto pb-6 pt-3">
-                <KnowledgeAuditPanel currentBatchId={auditBatchId} onUploaded={() => void cloud.refreshCloud()} />
+                <KnowledgeAuditPanel currentBatchId={auditBatchId} onUploaded={() => void refreshState()} />
                 {activeAuditJobs === 0 && (
                   <p className={`py-12 text-center ${HINT_TEXT}`}>{t('knowledgeDocConflictsEmpty')}</p>
                 )}

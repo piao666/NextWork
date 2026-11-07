@@ -8,10 +8,11 @@
  * 不信任 Renderer 传入的“已通过”标记（开发方案 §15）。
  */
 
-import { ipcMain } from 'electron';
+import { BrowserWindow, ipcMain } from 'electron';
 
 import {
   isBlockingRelation,
+  type KnowledgeAuditChangedEvent,
   KnowledgeAuditErrorCode,
   KnowledgeAuditIpc,
   type KnowledgeAuditResolveRequest,
@@ -29,6 +30,12 @@ export interface KnowledgeAuditHandlerDeps {
   /** 惰性获取审计存储。 */
   getAuditStore: () => KnowledgeAuditStore | null;
   getOwnerScope: () => string;
+}
+
+function notifyChanged(payload: KnowledgeAuditChangedEvent): void {
+  for (const window of BrowserWindow.getAllWindows()) {
+    if (!window.isDestroyed()) window.webContents.send(KnowledgeAuditIpc.Changed, payload);
+  }
 }
 
 export function registerKnowledgeAuditHandlers(deps: KnowledgeAuditHandlerDeps): void {
@@ -56,7 +63,10 @@ export function registerKnowledgeAuditHandlers(deps: KnowledgeAuditHandlerDeps):
   ipcMain.handle(KnowledgeAuditIpc.List, (_event, filter: { batchId?: string }) => {
     const store = getAuditStore();
     if (!store) return [];
-    const jobs = store.listJobs({ ownerScope: getOwnerScope(), batchId: filter?.batchId });
+    const ownerScope = getOwnerScope();
+    const jobs = store.listJobs({ ownerScope, batchId: filter?.batchId });
+    const blockingRelations = store.listUnresolvedRelations({ ownerScope, batchId: filter?.batchId })
+      .filter((rel) => isBlockingRelation(rel.relationType, rel.confidence));
     return jobs.map((job) => ({
       jobId: job.jobId,
       batchId: job.batchId,
@@ -64,6 +74,9 @@ export function registerKnowledgeAuditHandlers(deps: KnowledgeAuditHandlerDeps):
       sourceType: job.sourceType,
       status: job.status,
       parseCoverage: job.parseCoverage,
+      hasUnresolvedBlocking: blockingRelations.some((rel) => rel.batchId === job.batchId
+        && (rel.jobId === job.jobId || rel.leftFileId === job.jobId || rel.rightFileId === job.jobId)),
+      localDocumentId: job.localDocumentId,
       selected: job.selected,
       uploaded: job.uploaded,
       tianwenDocumentId: job.tianwenDocumentId,
@@ -80,13 +93,17 @@ export function registerKnowledgeAuditHandlers(deps: KnowledgeAuditHandlerDeps):
     if (!store) return null;
     const job = store.getJob(jobId);
     if (!job || job.ownerScope !== getOwnerScope()) return null;
+    const getLeftFileName = (leftFileId: string, owningJobId: string): string => {
+      const leftJob = store.getJob(leftFileId) ?? store.getJob(owningJobId);
+      return leftJob?.ownerScope === job.ownerScope ? leftJob.fileName : '';
+    };
     const relations = store
       .listRelations({ ownerScope: getOwnerScope(), batchId: job.batchId })
       .filter((rel) => rel.jobId === job.jobId || rel.leftFileId === job.jobId || rel.rightFileId === job.jobId)
       .map((rel): KnowledgeRelationView => ({
         relationId: rel.relationId,
         jobId: rel.jobId,
-        leftFileName: job.fileName,
+        leftFileName: getLeftFileName(rel.leftFileId, rel.jobId),
         rightJobId: rel.rightIsHistory ? undefined : rel.rightFileId,
         rightFileName: rel.rightFileName ?? '',
         rightIsHistory: rel.rightIsHistory,
@@ -115,6 +132,7 @@ export function registerKnowledgeAuditHandlers(deps: KnowledgeAuditHandlerDeps):
       hasUnresolvedBlocking: relations.some(
         (rel) => !rel.resolved && isBlockingRelation(rel.relationType, rel.confidence),
       ),
+      localDocumentId: job.localDocumentId,
       selected: job.selected,
       uploaded: job.uploaded,
       tianwenDocumentId: job.tianwenDocumentId,
@@ -171,6 +189,25 @@ export function registerKnowledgeAuditHandlers(deps: KnowledgeAuditHandlerDeps):
     },
   );
 
+  ipcMain.handle(
+    KnowledgeAuditIpc.AddToLocal,
+    async (_event, request: { batchId: string; fileIds: string[] }) => {
+      const coordinator = getCoordinator();
+      if (!coordinator) {
+        return {
+          batchId: request.batchId,
+          results: request.fileIds.map((fileId) => ({
+            fileId,
+            ok: false,
+            errorCode: KnowledgeAuditErrorCode.NotReadyForUpload,
+            errorMessage: 'Coordinator not ready',
+          })),
+        };
+      }
+      return coordinator.addToLocal(request);
+    },
+  );
+
   ipcMain.handle(KnowledgeAuditIpc.Retry, async (_event, jobId: string) => {
     const store = getAuditStore();
     const coordinator = getCoordinator();
@@ -200,14 +237,20 @@ export function registerKnowledgeAuditHandlers(deps: KnowledgeAuditHandlerDeps):
       return { success: false, message: 'Job not found' };
     }
     store.updateJob(jobId, { status: KnowledgeAuditStatus.Cancelled });
+    notifyChanged({ jobId, batchId: job.batchId, status: KnowledgeAuditStatus.Cancelled });
     return { success: true };
   });
 
   ipcMain.handle(KnowledgeAuditIpc.DeleteJob, (_event, jobId: string) => {
     const store = getAuditStore();
     if (!store) return { success: false };
-    const removed = store.deleteJob(jobId, getOwnerScope());
+    const ownerScope = getOwnerScope();
+    const job = store.getJob(jobId);
+    if (!job || job.ownerScope !== ownerScope) return { success: false };
+    const removed = store.deleteJob(jobId, ownerScope);
     if (removed) {
+      getCoordinator()?.reconcileAfterDeletion();
+      notifyChanged({ jobId, batchId: job.batchId, status: KnowledgeAuditStatus.Cancelled });
       console.log('[KnowledgeAudit] Audit job removed from local ingestion:', jobId);
     }
     return { success: removed };

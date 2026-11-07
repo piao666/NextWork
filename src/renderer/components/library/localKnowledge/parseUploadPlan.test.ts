@@ -30,6 +30,21 @@ const job = (
 });
 
 describe('planParseUploads', () => {
+  test('uses stable local ids and latest submission time, ignoring cancelled checks', () => {
+    const plan = planParseUploads(
+      [doc('renamed.md'), doc('same.md'), doc('legacy.md')],
+      [
+        job('linked', 'same.md', KnowledgeAuditStatus.ReadyForSelection, { localDocumentId: 'renamed.md' }),
+        job('cancelled', 'same.md', KnowledgeAuditStatus.Cancelled, { localDocumentId: 'renamed.md', createdAt: 10 }),
+        job('superseded', 'legacy.md', KnowledgeAuditStatus.Failed, { createdAt: 1, updatedAt: 20 }),
+        job('latest', 'legacy.md', KnowledgeAuditStatus.ReadyForSelection, { createdAt: 2, updatedAt: 2 }),
+      ],
+    );
+    expect(Object.fromEntries(plan.uploads)).toEqual({ b1: ['linked', 'latest'] });
+    expect(plan.toAudit.map((item) => item.name)).toEqual(['same.md']);
+    expect(plan.waiting).toEqual([]);
+  });
+
   test('uploads documents whose conflict check passed, grouped by batch', () => {
     const plan = planParseUploads(
       [doc('a.docx'), doc('b.md'), doc('c.xlsx')],
