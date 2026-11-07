@@ -1231,8 +1231,10 @@ const ArtifactTabPlusIcon: React.FC<React.SVGProps<SVGSVGElement>> = (props) => 
   </svg>
 );
 
+// relative z-[15]：溢出时标签栏两端的滚动渐隐遮罩是 z-10，关闭按钮必须浮在它上面，
+// 又不能高过固定「+」的 z-20，所以取中间值。
 const artifactTabCloseButtonClassName =
-  'mr-1 flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full text-transparent transition-colors group-hover:bg-muted group-hover:text-background hover:!bg-foreground hover:!text-background';
+  'relative z-[15] mr-1 flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full text-transparent transition-colors group-hover:bg-muted group-hover:text-background hover:!bg-foreground hover:!text-background';
 
 const ArtifactBrowserTabIcon: React.FC<React.SVGProps<SVGSVGElement>> = (props) => (
   <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" {...props}>
@@ -6667,11 +6669,18 @@ if (isAgentBrowserPreviewTabOpen) {
                 )}
                 {(artifactTabsCanScrollLeft || artifactTabsCanScrollRight) && (
                   <>
+                    {/*
+                      2026-11-07：多标签溢出时贴边的标签（含 × 关闭按钮）整块被这两块遮罩糊住，
+                      表现成「多文件时关闭按钮没有了」。
+                      - × 已抬到 z-[15]（见 artifactTabCloseButtonClassName），保证浮在 z-10 遮罩之上；
+                      - 这里再去掉 backdrop-blur-sm（它模糊的是遮罩下方的标签本体，只会让边缘更脏），
+                        并把实心段收短，滚动提示仍然保留。
+                    */}
                     {artifactTabsCanScrollLeft && (
-                      <div className="pointer-events-none absolute inset-y-0 left-0 z-10 w-12 bg-gradient-to-r from-background from-[34%] via-background/80 via-[66%] to-transparent backdrop-blur-sm [mask-image:linear-gradient(to_right,black_0%,black_40%,rgba(0,0,0,0.75)_72%,transparent_100%)] [-webkit-mask-image:linear-gradient(to_right,black_0%,black_40%,rgba(0,0,0,0.75)_72%,transparent_100%)]" />
+                      <div className="pointer-events-none absolute inset-y-0 left-0 z-10 w-10 bg-gradient-to-r from-background from-[25%] to-transparent [mask-image:linear-gradient(to_right,black_0%,black_40%,rgba(0,0,0,0.75)_72%,transparent_100%)] [-webkit-mask-image:linear-gradient(to_right,black_0%,black_40%,rgba(0,0,0,0.75)_72%,transparent_100%)]" />
                     )}
                     {artifactTabsCanScrollRight && (
-                      <div className="pointer-events-none absolute inset-y-0 right-[36px] z-10 w-12 bg-gradient-to-l from-background from-[18%] via-background/80 via-[58%] to-transparent backdrop-blur-sm [mask-image:linear-gradient(to_left,black_0%,black_30%,rgba(0,0,0,0.75)_68%,transparent_100%)] [-webkit-mask-image:linear-gradient(to_left,black_0%,black_30%,rgba(0,0,0,0.75)_68%,transparent_100%)]" />
+                      <div className="pointer-events-none absolute inset-y-0 right-[36px] z-10 w-10 bg-gradient-to-l from-background from-[25%] to-transparent [mask-image:linear-gradient(to_left,black_0%,black_30%,rgba(0,0,0,0.75)_68%,transparent_100%)] [-webkit-mask-image:linear-gradient(to_left,black_0%,black_30%,rgba(0,0,0,0.75)_68%,transparent_100%)]" />
                     )}
                   </>
                 )}
