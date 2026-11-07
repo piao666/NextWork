@@ -115,4 +115,16 @@ describe('TaskList rendering states (bug #6/#15 regression lock)', () => {
     // 补火期间不用骨架卡：骨架暗示「马上就好」，而这条路可能还要转几分钟。
     expect(html).not.toContain('animate-pulse');
   });
+
+  // 2026-11-07 用户截图：列表里一个任务显示成英文 `daily-idiom-share`。
+  // 引擎的 name 是路由/去重身份（对话里由模型建的任务常是英文 slug），
+  // displayName 才是给人看的标签 —— 卡片标题必须走后者。
+  test('卡片标题用 displayName，不用引擎里的英文 slug', () => {
+    const html = renderListWithStore({
+      status: ScheduledTaskDataStatus.Ready,
+      tasks: [makeTask({ name: 'daily-idiom-share', displayName: '每日成语分享' })],
+    });
+    expect(html).toContain('每日成语分享');
+    expect(html).not.toContain('daily-idiom-share');
+  });
 });

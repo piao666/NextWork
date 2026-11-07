@@ -1141,8 +1141,25 @@ describe('mapGatewayJob', () => {
       expect(task.payload.message).toBe('请帮我练习 qwen3.6-flash 的英语口语');
     }
   });
-  test('keeps native cron fields without legacy wrappers', () => {
-    const job = mapGatewayJob({
+  // 2026-11-07 用户截图：列表里出现英文任务名 `daily-idiom-share`。引擎的 job 有两套
+  // 名字 —— name 是路由/去重身份（对话里由模型建的任务常是英文 slug），displayName
+  // 才是「Human-readable label」。不映射它，UI 就只有 slug 可显示。
+  test('carries the engine displayName through, sanitized, for human-readable labels', () => {
+    const task = mapGatewayJob(
+      makeGatewayJob({ name: 'daily-idiom-share', displayName: '  LobsterAI 每日成语分享 ' }),
+    );
+    // displayName 只做展示，不参与路由/去重身份；仍要过品牌消毒。
+    expect(task.name).toBe('daily-idiom-share');
+    expect(task.displayName).toBe('NextWork 每日成语分享');
+  });
+
+  test('omits a blank displayName so the UI falls back to name cleanly', () => {
+    expect(mapGatewayJob(makeGatewayJob({ displayName: '   ' })).displayName).toBeUndefined();
+    // 老 job 没有这个字段
+    expect(mapGatewayJob(makeGatewayJob()).displayName).toBeUndefined();
+  });
+
+  test('keeps native cron fields without legacy wrappers', () => {    const job = mapGatewayJob({
       id: 'job-1',
       name: 'Morning brief',
       description: 'Send a summary',

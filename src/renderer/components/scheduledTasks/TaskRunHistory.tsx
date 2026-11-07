@@ -9,6 +9,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useSelector } from 'react-redux';
 
 import { ScheduledTaskDataStatus, TaskStatus } from '../../../scheduledTask/constants';
+import { resolveTaskDisplayName } from '../../../scheduledTask/displayName';
 import { createRunFilter } from '../../../scheduledTask/runFilter';
 import type { RunFilter, ScheduledTask, ScheduledTaskRun } from '../../../scheduledTask/types';
 import { i18nService } from '../../services/i18n';
@@ -390,7 +391,9 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
 
       {viewingRun && (
         <RunSessionModal
-          taskName={task.name}
+          // 弹窗标题给人看：displayName 优先，`name` 常是英文 slug
+          // （见 src/scheduledTask/displayName.ts）。
+          taskName={resolveTaskDisplayName(task)}
           runStartedAt={viewingRun.startedAt}
           sessionId={viewingRun.sessionId}
           sessionKey={viewingRun.sessionKey}

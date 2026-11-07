@@ -35,6 +35,7 @@ import {
   TaskStatus,
 } from './constants';
 import { isScheduledTaskContextOverflowError } from './contextOverflowFailure';
+import { resolveTaskDisplayName } from './displayName';
 import { clearModelSwitch, readModelSwitch, writeModelSwitch } from './modelSwitchLedger';
 import { isScheduledTaskModelUnavailableError } from './modelUnavailable';
 import { isScheduledTaskRateLimitError } from './rateLimitFailure';
@@ -148,6 +149,13 @@ interface GatewayJobState {
 interface GatewayJob {
   id: string;
   name: string;
+  /**
+   * 引擎可选的人类可读标签（cron-tool-schema.ts：「Human-readable label」）。
+   * `name` 是路由/去重身份，对话里由模型创建的任务常是英文 slug；真正该给用户
+   * 看的中文名往往只落在这里。不映射它，UI 就只能显示 slug（2026-11-07 实报
+   * 「每日成语分享」显示成 daily-idiom-share）。
+   */
+  displayName?: string;
   description?: string;
   enabled: boolean;
   schedule: GatewaySchedule;
@@ -954,6 +962,11 @@ export function mapGatewayJob(job: GatewayJob): ScheduledTask {
   return {
     id: job.id,
     name: brandSafe(job.name),
+    // displayName 只做展示，不参与路由/去重身份，所以原样消毒后单独带出；
+    // 空串不落，让 resolveTaskDisplayName 干净地回退到 name。
+    ...(job.displayName?.trim()
+      ? { displayName: brandSafe(job.displayName.trim()) }
+      : {}),
     description: brandSafe(job.description ?? ''),
     enabled: job.enabled,
     schedule: mapGatewaySchedule(job.schedule),
@@ -1385,7 +1398,7 @@ export class CronJobService {
         : {}),
     });
     const mapped = mapGatewayJob(job);
-    this.jobNameCache.set(mapped.id, mapped.name);
+    this.jobNameCache.set(mapped.id, resolveTaskDisplayName(mapped));
     this.cacheJobDelivery(mapped.id, mapped.delivery);
     return mapped;
   }
@@ -1411,7 +1424,7 @@ export class CronJobService {
     await this.normalizeJobSessionTarget(id, input, patch);
     const job = await client.request<GatewayJob>('cron.update', { id, patch });
     const mapped = mapGatewayJob(job);
-    this.jobNameCache.set(mapped.id, mapped.name);
+    this.jobNameCache.set(mapped.id, resolveTaskDisplayName(mapped));
     this.cacheJobDelivery(mapped.id, mapped.delivery);
     return mapped;
   }
@@ -1747,7 +1760,9 @@ export class CronJobService {
     const internalJobIds = new Set(
       jobs.filter(job => isInternalScheduledTaskJob(job)).map(job => job.id),
     );
-    const nameMap = new Map(jobs.map(job => [job.id, job.name]));
+    // 运行历史里的任务名是给人看的，displayName 优先 —— `name` 是路由/去重身份，
+    // 对话里由模型创建的任务常常是英文 slug（2026-11-07：daily-idiom-share）。
+    const nameMap = new Map(jobs.map(job => [job.id, resolveTaskDisplayName(job) || job.id]));
     // Run-history suppression needs each job's full delivery config (jobs
     // without an explicit delivery target must not show delivery failures).
     const deliveryMap = new Map(jobs.map(job => [job.id, job.delivery]));
@@ -1759,7 +1774,7 @@ export class CronJobService {
       if (!run || !matchesRunFilter(run, filter)) continue;
       visibleRuns.push({
         ...run,
-        taskName: job.name || job.id,
+        taskName: resolveTaskDisplayName(job) || job.id,
       });
     }
 
@@ -1894,7 +1909,7 @@ export class CronJobService {
       this.jobDeliveryCache.clear();
       this.runningJobIds.clear();
       for (const job of jobs) {
-        this.jobNameCache.set(job.id, job.name);
+        this.jobNameCache.set(job.id, resolveTaskDisplayName(job));
         this.cacheJobDelivery(job.id, job.delivery);
         if (job.state.runningAtMs) {
           this.runningJobIds.add(job.id);
@@ -1946,7 +1961,7 @@ export class CronJobService {
             const runs = await this.listRuns(job.id, 1, 0);
             if (runs[0]) {
               const task = mapGatewayJob(job);
-              this.emitRunUpdate({ ...runs[0], taskName: task.name });
+              this.emitRunUpdate({ ...runs[0], taskName: resolveTaskDisplayName(task) });
             }
           } catch {
             // Ignore run fetch failures during polling.

@@ -12,6 +12,7 @@ import { createPortal } from 'react-dom';
 import { useDispatch, useSelector } from 'react-redux';
 
 import { ScheduledTaskDataStatus } from '../../../scheduledTask/constants';
+import { resolveTaskDisplayName } from '../../../scheduledTask/displayName';
 import type { ScheduledTask } from '../../../scheduledTask/types';
 import { i18nService } from '../../services/i18n';
 import { scheduledTaskService } from '../../services/scheduledTask';
@@ -134,6 +135,9 @@ const TaskCard: React.FC<TaskCardProps> = ({ task, onRequestDelete }) => {
   }, [showMenu]);
 
   const displayStatus = getTaskDisplayStatus(task);
+  // 卡片标题给人看：displayName 优先（name 常是引擎里的英文 slug，
+  // 见 src/scheduledTask/displayName.ts）。删除确认也用它，才和卡片一致。
+  const taskTitle = resolveTaskDisplayName(task);
   // 手动运行派发后到引擎真正跑起来之间，引擎状态里还没有 runningAtMs；
   // 只看引擎状态的话这段空窗里「立即运行」又是可点的（见 pendingRunAtMs）。
   const pendingRunAtMs = useSelector(
@@ -193,7 +197,7 @@ const TaskCard: React.FC<TaskCardProps> = ({ task, onRequestDelete }) => {
             task.enabled ? 'text-foreground' : 'text-secondary'
           }`}
         >
-          {task.name}
+          {taskTitle}
         </h3>
         <div className="flex shrink-0 items-center gap-1">
           <TaskToggle
@@ -261,7 +265,7 @@ const TaskCard: React.FC<TaskCardProps> = ({ task, onRequestDelete }) => {
                     onClick={event => {
                       event.stopPropagation();
                       setShowMenu(false);
-                      onRequestDelete(task.id, task.name);
+                      onRequestDelete(task.id, taskTitle);
                     }}
                     className={destructiveMenuItemClassName}
                   >
@@ -422,7 +426,7 @@ const TaskList: React.FC<TaskListProps> = ({
       const nextA = a.state.nextRunAtMs ?? Number.MAX_SAFE_INTEGER;
       const nextB = b.state.nextRunAtMs ?? Number.MAX_SAFE_INTEGER;
       if (nextA !== nextB) return nextA - nextB;
-      return a.name.localeCompare(b.name);
+      return resolveTaskDisplayName(a).localeCompare(resolveTaskDisplayName(b));
     });
   }, [tasks]);
 
@@ -430,7 +434,7 @@ const TaskList: React.FC<TaskListProps> = ({
   const visibleTasks = React.useMemo(() => {
     if (!normalizedSearch) return sortedTasks;
     return sortedTasks.filter(task =>
-      [task.name, task.description, getTaskPromptText(task)]
+      [resolveTaskDisplayName(task), task.name, task.description, getTaskPromptText(task)]
         .join('\n')
         .toLowerCase()
         .includes(normalizedSearch),

@@ -15,6 +15,7 @@ import {
   SessionTarget as STSessionTarget,
 } from '../../../scheduledTask/constants';
 import type { CronJobService } from '../../../scheduledTask/cronJobService';
+import { resolveTaskDisplayName } from '../../../scheduledTask/displayName';
 import { resolveCronSessionTargetFix } from '../../../scheduledTask/sessionTargetPolicy';
 import type {
   ScheduledTask,
@@ -1049,7 +1050,10 @@ const syncScheduledTaskSessionTitles = (
   task: ScheduledTask,
   deps: Pick<ScheduledTaskHandlerDeps, 'listScheduledTaskSessions' | 'updateCoworkSessionTitle'>,
 ): void => {
-  const taskName = task.name?.trim();
+  // 取 displayName 优先，与建壳时的口径（cronDeliveryTarget.extractCronJobName）一致。
+  // 只用 name 会反向降级：`daily-idiom-share` 任务的壳标题本来是「每日成语分享」，
+  // 用户改一次调度就走到这里，标题会被改写成英文 slug（2026-11-07）。
+  const taskName = resolveTaskDisplayName(task).trim();
   const { listScheduledTaskSessions, updateCoworkSessionTitle } = deps;
   if (!taskName || !listScheduledTaskSessions || !updateCoworkSessionTitle) return;
 

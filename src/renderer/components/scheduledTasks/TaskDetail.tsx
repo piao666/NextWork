@@ -3,6 +3,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
 import { DeliveryMode, TaskStatus } from '../../../scheduledTask/constants';
+import { resolveTaskDisplayName } from '../../../scheduledTask/displayName';
 import type {
   ScheduledTask,
   ScheduledTaskChannelOption,
@@ -66,6 +67,9 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
     (state: RootState) => state.scheduledTask.pendingRunAtMs[task.id],
   );
   const displayStatus = getTaskDisplayStatus(task);
+  // 标题与删除确认都给人看：displayName 优先（`name` 常是引擎里的英文 slug，
+  // 见 src/scheduledTask/displayName.ts）。与列表卡片保持同一套取值。
+  const taskTitle = resolveTaskDisplayName(task);
   const isRunning = displayStatus === 'running' || pendingRunAtMs !== undefined;
   // 计时从派发时刻起算：引擎的 runningAtMs 要等下一轮状态回来才写进来。
   const runningAtMs = task.state.runningAtMs ?? pendingRunAtMs;
@@ -224,7 +228,7 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
       <div className="flex items-start justify-between gap-4">
         <div className="min-w-0">
           <div className="flex items-center gap-2.5">
-            <h2 className="truncate text-xl font-semibold text-foreground">{task.name}</h2>
+            <h2 className="truncate text-xl font-semibold text-foreground">{taskTitle}</h2>
             {!showRunningBanner && <TaskStatusChip status={displayStatus} />}
           </div>
           {task.description && (
@@ -264,7 +268,7 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
           </button>
           <button
             type="button"
-            onClick={() => onRequestDelete(task.id, task.name)}
+            onClick={() => onRequestDelete(task.id, taskTitle)}
             className="rounded-lg p-2 text-secondary transition-colors hover:bg-red-50 hover:text-red-500 dark:hover:bg-red-900/20"
             title={i18nService.t('scheduledTasksDelete')}
           >

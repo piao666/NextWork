@@ -1,4 +1,5 @@
 import { ScheduledTaskDataStatus } from '../../scheduledTask/constants';
+import { resolveTaskDisplayName } from '../../scheduledTask/displayName';
 import { isScheduledTaskModelUnavailableError } from '../../scheduledTask/modelUnavailable';
 import type {
   RunFilter,
@@ -555,9 +556,11 @@ export class ScheduledTaskService {
       const result = await api.create(input);
       if (result.success && result.task) {
         if (hasTaskDataAnomaly(result.task)) {
+          // 提示是给人看的：displayName 优先，`name` 常是英文 slug
+          // （见 src/scheduledTask/displayName.ts）。
           const msg = i18nService
             .t('scheduledTasksDataAnomalyWarning')
-            .replace('{name}', result.task.name);
+            .replace('{name}', resolveTaskDisplayName(result.task));
           showToast(msg);
         }
         store.dispatch(addTask(result.task));

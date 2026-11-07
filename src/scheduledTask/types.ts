@@ -85,6 +85,12 @@ export interface TaskState {
 export interface ScheduledTask {
   id: string;
   name: string;
+  /**
+   * 引擎的人类可读标签（可选）。`name` 是路由/去重身份，对话里由模型创建的
+   * 任务常常是英文 slug，中文名只落在 displayName。所有面向用户的名称渲染应走
+   * `resolveTaskDisplayName(task)`（src/scheduledTask/displayName.ts）。
+   */
+  displayName?: string;
   description: string;
   enabled: boolean;
   schedule: Schedule;
