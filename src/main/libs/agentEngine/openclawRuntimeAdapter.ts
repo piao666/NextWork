@@ -1144,6 +1144,18 @@ export function extractCronRunIdFromSessionKey(sessionKey: unknown): string | nu
   return match ? match[1] : null;
 }
 
+/**
+ * 从 cron sessionKey（`agent:<agentId>:cron:<jobId>:run:<runId>`）提取 jobId。
+ * 拿不到（key 不是带 agent 段的 cron 形态，例如裸 `cron:<jobId>`）返回 null。
+ * handleChatError 在 cron 轮自己落错误条时用它带出 cronJobId —— chat.error 先到、
+ * cron 终态后到的形态里，先落的错误条也要能驱动「重跑那个任务」的按钮动作。
+ */
+export function extractCronJobIdFromSessionKey(sessionKey: unknown): string | null {
+  if (typeof sessionKey !== 'string') return null;
+  const match = sessionKey.match(/^agent:[^:]+:cron:([^:]+)/i);
+  return match ? match[1] : null;
+}
+
 export function isOpenClawToolLoopBlockedResultText(text: string): boolean {
   const normalized = text.trim();
   return OPENCLAW_TOOL_LOOP_BLOCKED_RESULT_PATTERNS.some(pattern => pattern.test(normalized));
@@ -4524,6 +4536,28 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    * finished 事件丢失（重启、断连）时靠 ACTIVE_CRON_RUN_STALE_MS 兜底摘除。
    */
   private readonly activeCronRunsByRunKey = new Map<string, number>();
+  /**
+   * 同一 cron run 失败播报的互斥闸（runId → 已落的那条错误消息 + 时刻）。
+   *
+   * 2026-11-07 定案（用户拍板「治本：不要按文案去重，先执行完一个」）：引擎对
+   * 同一次 run 的失败有两条播报出口 —— cron 终态（surfaceCronRunFailureMessage，
+   * 先到）与 chat.error 终态（handleChatError，晚十几秒）。先到的出口落条并在此
+   * 登记，后到的**不再新增 system 错误条**，只把自己独有的增量合并进已落的那条
+   *（cron 终态补 cronJobId；chat.error 补 errorDetail 里的 provider / model）。
+   *
+   * 为什么闸键必须是 run 的身份（sessionKey 的 `:run:<runId>` 后缀）而不是文案：
+   * 按文案去重（findAlreadySurfacedError）在定时会话里会被每轮的唤醒 user 消息
+   * 顶穿，又依赖两条出口文案逐字相同（两边的改写链路不同 —— cron 终态过
+   * resolveScheduledTaskOnlyErrorKey / tool-loop 回捞 / 超时改写，chat.error 不过
+   * 前两者），天然对不齐；最糟的是它会把「新一轮撞同一堵墙」的正常报文误吞 ——
+   * 两轮各报各的失败本来就是正确行为（2026-11-06 用户原话：「上一个任务执行完了，
+   * 再执行新的」）。
+   *
+   * 生命周期：落条时登记；两条出口都在同一进程内、间隔十几秒，不存在跨重启复用
+   * （重启后 activeTurns 清空，chat.error 根本不再进门），所以按
+   * ACTIVE_CRON_RUN_STALE_MS 惰性过期就够，不需要显式收口。
+   */
+  private readonly surfacedCronFailureRuns = new Map<string, { sessionId: string; message: CoworkMessage; at: number }>();
   /**
    * 活跃 run 的最长寿命：超过即视为 finished 事件已丢、按收口处理。
    * 上限取 cron 轮墙钟超时（引擎默认 600s）+ 排队重试的宽裕，30 分钟。
@@ -13249,28 +13283,40 @@ this.logAssistantModelLabel(
       };
     }
 
-    // 尾部已经挂着同一条错误就不再补 —— 与其它错误出口共存时的去重。
-    // 比的是**落库后的 content**（归类文案），不是引擎原文：拿 rawError 去比永远
-    // 不相等，去重形同虚设。2026-09-27 实测同一个失败落了两条一模一样的
-    // `coworkErrorRuntimeReloaded` 错误消息，就是这里比错了对象。
+    // 2026-11-07 治本收敛（用户拍板「不要按文案去重，先执行完一个」）：同一 run
+    // 的失败有两条播报出口（本函数 = cron 终态，先到；handleChatError = chat.error
+    // 终态，晚十几秒）。此前两边互相靠 findAlreadySurfacedError 按「最近 5 条同
+    // 文案 + 其后无 user 消息」挡 —— 那是 2026-09-28 实机把同一句读了两遍之后打
+    // 的补丁：两出口的文案改写链路不同（本函数过 resolveScheduledTaskOnlyErrorKey /
+    // tool-loop 回捞 / 超时改写，handleChatError 不过前两者），按文案比天然对不
+    // 齐；定时会话里每轮都落唤醒 user 消息，「其后无 user」很快被顶穿；最糟的是
+    // 它会把「新一轮撞同一堵墙」的正常报文误吞。现在换成 run 身份互斥闸
+    // （surfacedCronFailureRuns）：先到的出口落条并登记，后到的只把独有增量合并
+    // 进那条，不再新增一条。跨轮报文不受闸影响 —— 那是新的失败，照实报。
     //
-    // 读的必须是**含 system 行**的尾部：原先用 getRecentConversationMessages，
-    // 它的 SQL 写死 `type IN ('user','assistant')`（那是给 ChannelSync 比对网关
-    // user/assistant 窗口用的，不能改），于是 `last.type === 'system'` 永远为假，
-    // 这个去重从写下的那天起就没生效过。
-    //
-    // ⚠️ 2026-09-28 从「只看最后一条」放宽成「最近 5 条里找」。只看尾条挡不住
-    // 真正的对手：同一次失败的另一个出口是 handleChatError（chat.error 终态，
-    // 比 cron 终态晚十几秒），而两条之间**还会插进别的消息**。实机 15:59 那次
-    // 排列是 seq 145(system 错误) / 146(assistant「The agent run failed before
-    // producing a reply.」) / 147(同一条错误，来自 handleChatError)，尾条永远是
-    // 146，`last.type === 'system'` 为假 —— 这条去重整个没起作用，用户读到两遍。
-    // 两边都放宽之后，谁先落到都挡得住（另一个出口那条已同步加了同样的判据）。
-    //
-    // 2026-10-12 起判据收进 findAlreadySurfacedError：除了「5 条内同文案」，
-    // 还要**其后没有新的用户消息** —— 否则「用户重试 → 又撞同一堵墙」会被当成
-    // 同一次失败的第二条出口吞掉（欠费文案统一之后必然命中，见那个方法的注释）。
-    if (this.findAlreadySurfacedError(sessionId, resolvedError.message)) return;
+    // 拿不到 runId 的 cron 失败（held self-healing 的手工 `{ jobId }` 载荷、
+    // finished 事件没带 sessionKey 的老形态）闸不生效，单独靠下面对
+    // findAlreadySurfacedError 的回落 —— 宁可偶尔重报也不能吞。
+    const ownRunKey = extractCronRunIdFromSessionKey(payload.sessionKey);
+    if (ownRunKey) {
+      const prior = this.surfacedCronFailureRuns.get(ownRunKey);
+      // 同一会话才合并；不同会话（IM 投递归属切换等）宁可重报也不吞。
+      if (prior && prior.sessionId === sessionId) {
+        // chat.error 先落了条（2026-10-14 形态：引擎还在同一 runId 里跑自己的
+        // 恢复，chat.error 先到、cron 终态后到）。补本出口独有的增量：cronJobId ——
+        // 渲染侧错误条据此把按钮动作换成「重跑那个任务」。合并而非覆盖
+        //（updateMessage 是整体替换 metadata）。
+        const jobId = typeof payload.jobId === 'string' && payload.jobId ? payload.jobId : null;
+        const priorMetadata = isRecord(prior.message.metadata) ? prior.message.metadata : {};
+        if (jobId && !priorMetadata.cronJobId) {
+          const mergedMetadata: CoworkMessageMetadata = { ...priorMetadata, cronJobId: jobId };
+          this.store.updateMessage(sessionId, prior.message.id, { metadata: mergedMetadata });
+          this.emit('messageUpdate', sessionId, prior.message.id, prior.message.content, mergedMetadata);
+        }
+        return;
+      }
+    }
+    if (!ownRunKey && this.findAlreadySurfacedError(sessionId, resolvedError.message)) return;
 
     const errorMsg = this.store.addMessage(sessionId, {
       type: 'system',
@@ -13292,6 +13338,9 @@ this.logAssistantModelLabel(
       `Job ${typeof payload.jobId === 'string' ? payload.jobId : '(unknown)'}.`,
       `Error ${rawError.slice(0, 200)}`,
     );
+    // 落条即登记闸：同一 run 的第二条出口（chat.error，通常晚十几秒）据此只补
+    // errorDetail，不再新增一条。
+    if (ownRunKey) this.rememberSurfacedCronFailureRun(ownRunKey, sessionId, errorMsg);
     this.emit('message', sessionId, errorMsg);
     this.emit('error', sessionId, resolvedError.message);
   }
@@ -13739,6 +13788,21 @@ this.logAssistantModelLabel(
       return null;
     }
     return null;
+  }
+
+  /**
+   * 登记互斥闸：本次 cron run 的失败已由某条出口落条（见 surfacedCronFailureRuns
+   * 的注释）。顺手做惰性过期 —— 两条出口都在进程内、间隔十几秒，30 分钟的兜底
+   * 足够，也防长驻进程里 Map 无界增长。
+   */
+  private rememberSurfacedCronFailureRun(runId: string, sessionId: string, message: CoworkMessage): void {
+    const now = Date.now();
+    for (const [key, entry] of this.surfacedCronFailureRuns) {
+      if (now - entry.at > OpenClawRuntimeAdapter.ACTIVE_CRON_RUN_STALE_MS) {
+        this.surfacedCronFailureRuns.delete(key);
+      }
+    }
+    this.surfacedCronFailureRuns.set(runId, { sessionId, message, at: now });
   }
 
   /**
@@ -18978,7 +19042,21 @@ this.logAssistantModelLabel(
       isCronSessionKey(turn.sessionKey),
     );
 
-    const alreadySurfaced = this.findAlreadySurfacedError(sessionId, errorMessage);
+    // 2026-11-07 run 身份互斥闸（见 surfacedCronFailureRuns 的注释）：cron 轮的
+    // 同一次失败通常已由 cron 终态（surfaceCronRunFailureMessage，先到十几秒）
+    // 落过条 —— 那条只有 `{error}`，provider / model 等 errorDetail 全在本函数
+    // 手里。命中闸就不再新增 system 错误条，只走下面的合并分支补 errorDetail。
+    // 闸键从 turn.sessionKey 提取（`agent:<id>:cron:<jobId>:run:<runId>`，见
+    // 上面 2026-10-14 注释）—— 文案判据只留给非 cron 轮（手动对话的 chat.error
+    // 与 lifecycle 兜底互见）和拿不到 runId 的 cron 形态；跨轮的新失败永远照实
+    // 报，不会被这条闸吞掉。
+    const cronRunKey = isCronSessionKey(turn.sessionKey)
+      ? extractCronRunIdFromSessionKey(turn.sessionKey)
+      : null;
+    const gatedPrior = cronRunKey ? this.surfacedCronFailureRuns.get(cronRunKey) ?? null : null;
+    const alreadySurfaced = gatedPrior && gatedPrior.sessionId === sessionId
+      ? gatedPrior.message
+      : this.findAlreadySurfacedError(sessionId, errorMessage);
 
     if (alreadySurfaced) {
       // 已经有同文案的错误条：**不再新增一条**，只把这次才拿到的技术详情补上去
@@ -19026,14 +19104,23 @@ this.logAssistantModelLabel(
       this.emit('error', sessionId, noticeContent);
     } else {
       // Persist error message to SQLite so it survives session switches
+      // 2026-11-07：chat.error 先到的形态（引擎还在同一 runId 里跑恢复，cron 终态
+      // 迟到甚至不来）里，本函数是唯一落条出口 —— 落完即登记闸，并从
+      // turn.sessionKey 提取 jobId 带上：错误条按钮的「重跑那个任务」动作不能等
+      // 第二条出口来补（它可能永远不来）。
+      const cronJobId = cronRunKey ? extractCronJobIdFromSessionKey(turn.sessionKey) : null;
       const errorMsg = this.store.addMessage(sessionId, {
         type: 'system',
         content: errorMessage,
-        metadata: buildRuntimeErrorMetadata({
-          ...resolvedError,
-          message: errorMessage, ...(errorDetail ? { errorDetail } : {}),
-        }),
+        metadata: {
+          ...buildRuntimeErrorMetadata({
+            ...resolvedError,
+            message: errorMessage, ...(errorDetail ? { errorDetail } : {}),
+          }),
+          ...(cronJobId ? { cronJobId } : {}),
+        },
       });
+      if (cronRunKey) this.rememberSurfacedCronFailureRun(cronRunKey, sessionId, errorMsg);
       this.emit('message', sessionId, errorMsg);
       this.emit('error', sessionId, errorMessage);
     }
