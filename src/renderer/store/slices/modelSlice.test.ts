@@ -72,15 +72,15 @@ describe('clearAgentSelectedModel', () => {
 });
 
 describe('setAvailableModels', () => {
-  test('re-matches per-agent custom models when available models change', () => {
-    // Set up: agent has a custom model selected.
-    let state = modelReducer(undefined, setSelectedModel({ agentId: 'agent-1', model: modelA }));
+  test('re-matches per-agent server models when available models change', () => {
+    // Set up: agent has a server model selected.
+    let state = modelReducer(undefined, setSelectedModel({ agentId: 'agent-1', model: serverModel }));
 
-    // Update available models; the custom model is still present with an updated name.
-    const updatedModelA: Model = { ...modelA, name: 'GPT-4o (Updated)' };
-    state = modelReducer(state, setAvailableModels([updatedModelA, modelB]));
+    // Update available models; the server model is still present with an updated name.
+    const updatedServerModel: Model = { ...serverModel, name: 'Server Model (Updated)' };
+    state = modelReducer(state, setAvailableModels([updatedServerModel, modelB]));
 
-    expect(state.selectedModelByAgent['agent-1'].name).toBe('GPT-4o (Updated)');
+    expect(state.selectedModelByAgent['agent-1'].name).toBe('Server Model (Updated)');
   });
 
   test('removes per-agent model when it is no longer available', () => {
@@ -92,47 +92,26 @@ describe('setAvailableModels', () => {
     expect(state.selectedModelByAgent['agent-1']).toBeUndefined();
   });
 
-  test('re-matches defaultSelectedModel for custom models', () => {
-    let state = modelReducer(undefined, setDefaultSelectedModel(modelA));
-    const updatedModelA: Model = { ...modelA, supportsImage: true };
-    state = modelReducer(state, setAvailableModels([updatedModelA, modelB]));
+  test('re-matches defaultSelectedModel for server models', () => {
+    let state = modelReducer(undefined, setDefaultSelectedModel(serverModel));
+    const updatedServerModel: Model = { ...serverModel, supportsImage: true };
+    state = modelReducer(state, setAvailableModels([updatedServerModel, modelB]));
 
     expect(state.defaultSelectedModel.supportsImage).toBe(true);
   });
 });
 
-// 1.0.4 专用版（SERVER_MODELS_SELECTABLE=false）：平台模型（isServerModel /
-// lobsterai-server）一律不进 store，选择面只保留用户自配模型。下面这组用例
-// 锁死这个口径：入口断供、旧 server 选择被清、自定义选择不被平台模型顶掉。
-describe('1.0.4 专用版：平台模型不进 store', () => {
-  test('setServerModels drops the entire server payload', () => {
-    let state = modelReducer(undefined, setAvailableModels([modelA]));
-
-    state = modelReducer(state, setServerModels([serverModel, serverKimiModel]));
-
-    expect(state.availableModels).toEqual([modelA]);
-  });
-
-  test('setAvailableModels filters server models out of the payload', () => {
-    const state = modelReducer(undefined, setAvailableModels([serverModel, modelB]));
-
-    expect(state.availableModels).toEqual([modelB]);
-  });
-});
-
 describe('setServerModels / clearServerModels', () => {
-  test('setServerModels keeps a usable custom model selected when public server models are locked', () => {
+  test('setServerModels does not keep a historical custom model selected when public server models are locked', () => {
     let state = modelReducer(undefined, setAvailableModels([modelA]));
     state = modelReducer(state, setDefaultSelectedModel(modelA));
     state = modelReducer(state, setServerModels([lockedServerModel]));
 
-    // 用户自配模型可用时不被平台模型抢走选中；1.0.4 专用版下 locked server
-    // 模型压根不进列表
-    expect(state.defaultSelectedModel).toEqual(modelA);
-    expect(state.availableModels).toEqual([modelA]);
+    expect(state.defaultSelectedModel).toEqual(lockedServerModel);
+    expect(state.availableModels[0]).toEqual(lockedServerModel);
   });
 
-  test('setServerModels keeps the existing custom selection when no custom models exist', () => {
+  test('setServerModels displays a locked server model when no custom models exist', () => {
     let state = makeState({
       availableModels: [],
       defaultSelectedModel: modelA,
@@ -141,12 +120,11 @@ describe('setServerModels / clearServerModels', () => {
 
     state = modelReducer(state, setServerModels([lockedServerModel]));
 
-    // 1.0.4 专用版：locked server 模型不进 store，清单维持为空、选中不动
-    expect(state.availableModels).toEqual([]);
-    expect(state.defaultSelectedModel).toEqual(modelA);
+    expect(state.availableModels).toEqual([lockedServerModel]);
+    expect(state.defaultSelectedModel).toEqual(lockedServerModel);
   });
 
-  test('setAvailableModels clears custom models without resurrecting server models', () => {
+  test('setAvailableModels clears fallback custom models while preserving locked server models', () => {
     let state = makeState({
       availableModels: [lockedServerModel, modelA],
       defaultSelectedModel: modelA,
@@ -155,12 +133,11 @@ describe('setServerModels / clearServerModels', () => {
 
     state = modelReducer(state, setAvailableModels([]));
 
-    // 1.0.4 专用版：server 模型不再被「保留」——清单直接清空
-    expect(state.availableModels).toEqual([]);
-    expect(state.defaultSelectedModel).toEqual(modelA);
+    expect(state.availableModels).toEqual([lockedServerModel]);
+    expect(state.defaultSelectedModel).toEqual(lockedServerModel);
   });
 
-  test('setServerModels keeps a usable custom model default when per-agent selection resolves to a locked server model', () => {
+  test('setServerModels clears per-agent selections that resolve to locked server models', () => {
     let state = makeState({
       availableModels: [lockedServerModel, modelA],
       defaultSelectedModel: modelA,
@@ -170,23 +147,18 @@ describe('setServerModels / clearServerModels', () => {
     state = modelReducer(state, setServerModels([lockedServerModel]));
 
     expect(state.selectedModelByAgent['agent-1']).toBeUndefined();
-    expect(state.defaultSelectedModel).toEqual(modelA);
+    expect(state.defaultSelectedModel).toEqual(lockedServerModel);
   });
 
-  test('setServerModels keeps per-agent custom selections intact', () => {
-    let state = makeState({
-      availableModels: [modelA],
-      defaultSelectedModel: modelA,
-      selectedModelByAgent: { 'agent-1': modelA },
-    });
+  test('setServerModels syncs per-agent models', () => {
+    let state = modelReducer(undefined, setSelectedModel({ agentId: 'agent-1', model: serverModel }));
+    const updatedServerModel: Model = { ...serverModel, supportsImage: true };
+    state = modelReducer(state, setServerModels([updatedServerModel]));
 
-    state = modelReducer(state, setServerModels([serverModel]));
-
-    // 1.0.4 专用版：server 清单刷新（payload 被丢）不打掉 per-agent 的自定义选择
-    expect(state.selectedModelByAgent['agent-1']).toEqual(modelA);
+    expect(state.selectedModelByAgent['agent-1'].supportsImage).toBe(true);
   });
 
-  test('setServerModels keeps a same-id custom model selection without the server twin', () => {
+  test('setServerModels replaces a same-id historical custom model selection', () => {
     let state = makeState({
       availableModels: [customKimiModel],
       defaultSelectedModel: customKimiModel,
@@ -195,20 +167,11 @@ describe('setServerModels / clearServerModels', () => {
 
     state = modelReducer(state, setServerModels([serverKimiModel]));
 
-    // 1.0.4 专用版：同名服务端模型不进列表，用户自配模型独占选择面
-    expect(state.availableModels).toEqual([customKimiModel]);
-    expect(state.defaultSelectedModel).toEqual(customKimiModel);
-    expect(state.selectedModelByAgent['agent-1']).toEqual(customKimiModel);
+    expect(state.defaultSelectedModel).toEqual(serverKimiModel);
+    expect(state.selectedModelByAgent['agent-1']).toBeUndefined();
   });
 
-  test('setAvailableModels keeps user-configured models in the selector', () => {
-    // 1.0.4 特殊版本：设置里自配的模型必须能出现在模型下拉里
-    const state = modelReducer(undefined, setAvailableModels([serverModel, customKimiModel]));
-
-    expect(state.availableModels).toContainEqual(customKimiModel);
-  });
-
-  test('setAvailableModels re-points a same-id server selection to the custom twin', () => {
+  test('setAvailableModels does not replace a same-id server model selection', () => {
     let state = makeState({
       availableModels: [serverKimiModel],
       defaultSelectedModel: serverKimiModel,
@@ -217,10 +180,8 @@ describe('setServerModels / clearServerModels', () => {
 
     state = modelReducer(state, setAvailableModels([customKimiModel]));
 
-    // 1.0.4 专用版：server 身份的选中不再被保留——defaultSelectedModel 落到
-    // 同名自定义模型上，per-agent 的 server 选择被清（身份不同即视为不可用）
-    expect(state.defaultSelectedModel).toEqual(customKimiModel);
-    expect(state.selectedModelByAgent['agent-1']).toBeUndefined();
+    expect(state.defaultSelectedModel).toEqual(serverKimiModel);
+    expect(state.selectedModelByAgent['agent-1']).toEqual(serverKimiModel);
   });
 
   test('clearServerModels removes server model entries from per-agent map', () => {

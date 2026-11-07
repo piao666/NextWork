@@ -579,17 +579,9 @@ export function resolveTierForModel(model: string): AutoFailoverTier {
 /**
  * Auto failover is on by default in production (leader decision 2026-09-17).
  * Opt out for an incident with COWORK_AUTO_FAILOVER=0.
- *
- * 1.0.4 专用版（2026-11-05 用户拍板「删了」）：默认关闭，仅显式
- * COWORK_AUTO_FAILOVER=1（opt-in）可开回（诊断 / 测试用）。这条链的候选全部
- * 是 lobsterai-server 的平台模型（deepseek-v4 系列 / glm-5.3 等），在只保留自
- * 定义模型的版本里它就是「感染」本体——auto 轮一旦失败（限流/超时/上游抖
- * 动），重试会把模型换成平台默认的 deepseek-v4，用户配的 custom_N 被静默绕
- * 开。关掉后失败一律诚实报错（同模型重试仍由 COWORK_TURN_RECOVERY 管，不换
- * 模型）。通用版本翻回 `process.env.COWORK_AUTO_FAILOVER !== '0'` 即恢复。
  */
 export function isAutoFailoverEnabled(): boolean {
-  return process.env.COWORK_AUTO_FAILOVER === '1';
+  return process.env.COWORK_AUTO_FAILOVER !== '0';
 }
 
 /**

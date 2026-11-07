@@ -717,14 +717,9 @@ export function resolveManualModelMode(options: {
   }
   const agentDefault = options.agentDefaultModel?.trim() ?? '';
   if (!agentDefault) {
-    // agent 默认模型还没加载出来。走到这里 override 已经非空 —— 那是用户在这个
-    // 对话里手选过的硬证据，不能因为 agent 默认暂时缺席就判成 auto：判 auto 会让
-    // CoworkPromptInput 的自愈 effect 在这一帧开跑，把 override 不可逆清掉
-    // （2026-11-03 报障：自定义模型连聊两轮，第二问被切回平台默认模型）。按 manual
-    // 挡住自愈，等 agent 默认加载完重算出真值；届时 override 恰好等于 agent 默认的
-    // 老预填态会由下面的同形分支按记录归回 auto。原先这里直接按 auto，就是那个
-    // 瞬态窗口把非 auto 会话的手选吞掉的入口之一。
-    return true;
+    // agent 默认模型还没加载出来：此时"override ≠ agent 默认"恒成立，拿它判手选
+    // 会把 auto 会话误钉成手选。直接按 auto，等数据到位后 effect 会重算。
+    return false;
   }
   const sameAsAgentDefault = options.isSameModelRef
     ? options.isSameModelRef(override, agentDefault)

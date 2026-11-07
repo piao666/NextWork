@@ -119,14 +119,14 @@ import {
 } from '../../store/slices/coworkSlice';
 import { setActiveKitIds, toggleActiveKit } from '../../store/slices/kitSlice';
 import type { Model } from '../../store/slices/modelSlice';
-import { isSameModelIdentity, SERVER_MODELS_SELECTABLE, setDefaultSelectedModel, setSelectedModel } from '../../store/slices/modelSlice';
+import { isSameModelIdentity, setDefaultSelectedModel, setSelectedModel } from '../../store/slices/modelSlice';
 import { setActiveSkillIds, toggleActiveSkill } from '../../store/slices/skillSlice';
 import { CoworkCollaborationMode, CoworkImageAttachment } from '../../types/cowork';
 import type { MediaAttachmentRef } from '../../types/mediaGeneration';
 import { Skill } from '../../types/skill';
 import { getAgentDisplayName } from '../../utils/agentDisplay';
 import { applyOptimisticGoalCommand } from '../../utils/goalCommand';
-import { isCustomProviderModelRef, resolveOpenClawModelRef, toOpenClawModelRef } from '../../utils/openclawModelRef';
+import { resolveOpenClawModelRef, toOpenClawModelRef } from '../../utils/openclawModelRef';
 import { getCompactFolderName } from '../../utils/path';
 import { isScheduledTaskSession } from '../agentSidebar/scheduledTaskSession';
 import type { BrowserAnnotationPayload } from '../artifacts';
@@ -4423,18 +4423,8 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   );
   useEffect(() => {
     if (availableModels.length === 0) return;
-    if (SERVER_MODELS_SELECTABLE) {
-      // 通用版本守卫：只剩内置本地模型（登出途中 / 账号态未就绪）：算不出服务端
-      // 基线，一律不动。
-      if (!availableModels.some(model => model.isServerModel === true)) return;
-    }
-    // 1.0.4 专用版（SERVER_MODELS_SELECTABLE=false）：平台模型永不进 store，
-    // 上面那条「没有服务端模型=账号态未就绪」的判据恒真，会把自愈整个掐死——
-    // agent 默认模型就会永远停在平台模型（lobsterai-server/…）上，新会话的
-    // auto 轮照走平台模型，正是 2026-11-05 用户报的「选了自定义、有时候还是
-    // 调模型列表里的」。这里放行自愈：resolveAutoBaselineModel 的降级链在
-    // 没有 serverTextModels 时落到 textModels[0]，即第一个自定义文本模型，
-    // restoreAutoModelMode 会把 agent 默认模型对齐过去，从此全链只剩自定义模型。
+    // 只剩内置本地模型（登出途中 / 账号态未就绪）：算不出服务端基线，一律不动。
+    if (!availableModels.some(model => model.isServerModel === true)) return;
     if (isPatchingModel || isPersistingAgentModel) return;
     if (autoHealInFlightRef.current) return;
 
@@ -4475,17 +4465,9 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       return;
     }
 
-    // 自定义 provider（custom_N/*）的 ref 不参与失效判定：它靠用户配置、不在服务端
-    // 清单里，isModelRefResolvable 对它只剩「裸 id 恰好唯一撞上」这条碰运气的解析
-    // 路径 —— 窗口聚焦/WS 推送触发 setServerModels 重建清单的那几帧里撞不上，就被
-    // 判成 invalid，自愈把用户手选的 override 不可逆清掉，下一轮回落到平台默认。
-    // 2026-11-03 报障：自定义模型连聊两轮、第二问被切回自带模型。主进程侧
-    // isRetiredServerModelRef 早有同款豁免（只认 lobsterai-server/ 前缀），这里补齐。
     const agentDefaultInvalid = !!agentDefaultModelRef
-      && !isCustomProviderModelRef(agentDefaultModelRef)
       && !isModelRefResolvable(agentDefaultModelRef, availableModels);
     const overrideInvalid = !!sessionModelOverride
-      && !isCustomProviderModelRef(sessionModelOverride)
       && !isModelRefResolvable(sessionModelOverride, availableModels);
     // 2026-10-09 之二：agent 默认模型**可用、但已偏离服务端 auto 基线**，也要自愈。
     //

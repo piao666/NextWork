@@ -8875,9 +8875,6 @@ test('chat final completes after the retry grace window', async () => {
 
 test('pure empty chat final re-sends the turn on the next candidate', async () => {
   vi.useFakeTimers();
-  // 1.0.4 专用版：换模型重试的开关默认关，此用例锁「开回时」的行为（=1）。
-  process.env.COWORK_AUTO_FAILOVER = '1';
-  process.env.COWORK_ENGINE_ROUTE_TIER = '1';
   try {
     const { session, store } = createReconcileStore([
       { id: 'msg-1', type: 'user', content: 'summarize the dashboard method', timestamp: 1, metadata: {} },
@@ -8935,8 +8932,6 @@ test('pure empty chat final re-sends the turn on the next candidate', async () =
     expect(errorSpy).not.toHaveBeenCalled();
     expect(session.messages.some(message => message.metadata?.reason === 'empty_model_response')).toBe(false);
   } finally {
-    delete process.env.COWORK_AUTO_FAILOVER;
-    delete process.env.COWORK_ENGINE_ROUTE_TIER;
     vi.useRealTimers();
   }
 });
@@ -9207,9 +9202,6 @@ test('chat final error re-drives the same model first and writes the count back 
 
 test('chat final error switches the candidate once the same-model attempts are spent', async () => {
   vi.useFakeTimers();
-  // 1.0.4 专用版：换模型重试的开关默认关，此用例锁「开回时」的行为（=1）。
-  process.env.COWORK_AUTO_FAILOVER = '1';
-  process.env.COWORK_ENGINE_ROUTE_TIER = '1';
   try {
     const h = createTurnRecoveryHarness('run-error-switch-model');
     h.turn.turnRetrySameModelAttempts = 3;
@@ -9237,8 +9229,6 @@ test('chat final error switches the candidate once the same-model attempts are s
     expect(h.errorSpy).not.toHaveBeenCalled();
     expect(h.session.status).toBe('running');
   } finally {
-    delete process.env.COWORK_AUTO_FAILOVER;
-    delete process.env.COWORK_ENGINE_ROUTE_TIER;
     vi.useRealTimers();
   }
 });
@@ -9430,9 +9420,6 @@ test('the same failed run reported twice spends only one recovery step', async (
 // 往往没有可读的错误文本，只看文本会掉进「形态未知、不盲重试」—— 比改动前更窄。
 test('structured empty-response metadata switches the model without a same-model retry', async () => {
   vi.useFakeTimers();
-  // 1.0.4 专用版：换模型重试的开关默认关，此用例锁「开回时」的行为（=1）。
-  process.env.COWORK_AUTO_FAILOVER = '1';
-  process.env.COWORK_ENGINE_ROUTE_TIER = '1';
   try {
     const h = createTurnRecoveryHarness('run-error-structured-switch');
 
@@ -9457,8 +9444,6 @@ test('structured empty-response metadata switches the model without a same-model
     });
     expect(h.errorSpy).not.toHaveBeenCalled();
   } finally {
-    delete process.env.COWORK_AUTO_FAILOVER;
-    delete process.env.COWORK_ENGINE_ROUTE_TIER;
     vi.useRealTimers();
   }
 });
