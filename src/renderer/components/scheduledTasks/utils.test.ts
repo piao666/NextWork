@@ -716,6 +716,21 @@ describe('stripCronMetadataPrefix', () => {
 
     expect(stripCronMetadataPrefix(input)).toBe('每日发送2段简短的英语对话给我');
   });
+
+  // 2026-11-07 用户截图：「每日成语分享」的气泡顶部露出 `Recent conversation:` 英文块头
+  // 与中文条目。这是 sessionTarget=current 的任务才有的近期对话摘录，拼在路由前缀之后、
+  // 任务正文之前 —— 必须在剥掉 [cron:…] 之后再剥它，否则块头不落在文首、整条失配。
+  test('strips the engine recent-conversation block from current-target prompts', () => {
+    const input = [
+      '[cron:5661ec4f 每日成语分享] Recent conversation:',
+      '- Assistant: 📤 发送时间: 2026年10月22日 11:00 **一、刻舟求剑** - 拼音: kè zhōu qiú jiàn',
+      '- User: 继续',
+      '',
+      '请分享今天的成语',
+    ].join('\n');
+
+    expect(stripCronMetadataPrefix(input)).toBe('请分享今天的成语');
+  });
 });
 
 describe('isEngineInternalSessionKey', () => {
