@@ -220,3 +220,40 @@ export function evaluateL3Evidence(input: {
   if (matchedRuleIds.length === 0) return none;
   return { strong: true, ruleId: matchedRuleIds[0], matchedRuleIds, evidenceCodes };
 }
+
+/**
+ * L3 策略灰度开关（不是恢复 S1 三腿开关）：
+ *  - strict（默认）：四规则生效，旧宽词表退出 strong 判定；
+ *  - shadow：旧词表仍然生效，四规则只记 l3RuleId 供对照，不改变档位；
+ *  - off：纯 L2，L3 不申请 strong。
+ */
+export const L3_MODES = ['strict', 'shadow', 'off'] as const;
+export type L3Mode = (typeof L3_MODES)[number];
+export const L3_MODE_ENV = 'COWORK_L3_MODE' as const;
+
+export function resolveL3Mode(env: NodeJS.ProcessEnv = process.env): L3Mode {
+  const raw = env[L3_MODE_ENV]?.trim().toLowerCase();
+  return L3_MODES.find(mode => mode === raw) ?? 'strict';
+}
+
+export type L3Decision = {
+  /** 本轮 L3 是否申请 strong（三通道的 longTaskShapeHit 就取这个）。 */
+  strong: boolean;
+  /** 台账用：四规则的主因；shadow 下即使 strong 来自旧词表也照记新规则的命中。 */
+  ruleId: L3RuleId | null;
+  mode: L3Mode;
+};
+
+/** 三通道（Engine / Direct / Cron）共用的 L3 入口，B4 的 decideTurnTier 将直接消费它。 */
+export function decideL3(
+  prompt: string,
+  options: { mode?: L3Mode; legacy: (prompt: string) => boolean },
+): L3Decision {
+  const mode = options.mode ?? resolveL3Mode();
+  if (mode === 'off') return { strong: false, ruleId: null, mode };
+  const evidence = evaluateL3Evidence({ prompt });
+  if (mode === 'shadow') {
+    return { strong: options.legacy(prompt), ruleId: evidence.ruleId, mode };
+  }
+  return { strong: evidence.strong, ruleId: evidence.ruleId, mode };
+}

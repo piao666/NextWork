@@ -128,6 +128,12 @@ export type RoutingLedgerEntry = {
    * hint, no longer hard-forced to strong) — kept in the union so
    * historical rows keep deserializing. */
   ruleId?: 'greeting' | 'short-anaphora' | 'short-anaphora-tier' | 'skill-forced';
+  /** B3：L3 严格四规则的主因（l3-strict-four-v1）。可选，只追加不重定义旧字段；
+   *  shadow 模式下即使档位由旧词表决定也会记新规则的命中，便于对照。 */
+  l3RuleId?: 'heavy_ppt_deliverable' | 'multi_source_report' | 'multi_module_implementation' | 'critical_multi_step_operation';
+  /** B3：本行使用的 L3 策略版本与模式；缺省 = B3 之前的旧行（宽词表语义）。 */
+  l3PolicyVersion?: string;
+  l3Mode?: 'strict' | 'shadow' | 'off';
   /** Engine-channel rows from the 2026-09-13 null-retry era: the retry turn
    * granted after a first classify null. Kept for historical data only —
    * per-turn routing (0914 领导评审#4, no session pin) retired the

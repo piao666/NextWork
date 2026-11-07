@@ -259,6 +259,7 @@ import {
   isShortAnaphoraShaped,
   matchClassificationRules,
 } from './directCoworkClassifyRules';
+import { decideL3, L3_POLICY_VERSION } from './directCoworkL3Rules';
 import {
   buildBlindedArbitrationPrompt,
   buildDualPathTrace,
@@ -9589,7 +9590,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // （生图技能）各踩一次的坑，只会把误判从一种句式搬到另一种。代价照实说：
       // 「分析这份数据」这类不在词表里的重活仍不升档，那是 Phase 3
       // （category → 榜单维度接线，见文件下方 6632 段）的活，不在本次范围。
-      const longTaskShapeHit = isLongTaskShaped(prompt);
+      const l3Decision = decideL3(prompt, { legacy: isLongTaskShaped });
+      const longTaskShapeHit = l3Decision.strong;
       // 2026-10-03：继承那一臂加轻交互否决位（isLightInteractionShaped）。用户报障
       // 形态：「同一会话跑完复杂任务 → 顺手问『今天礼拜几』→ 分类器超时 →
       // nullInheritedTier='strong' → 强档模型答一句话」。上面那段注释只堵了
@@ -9732,6 +9734,9 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         tier: wantsStrongTierForTurn ? 'strong' : 'default',
         pinned: false,
         ruleId: tierClassifyRuleHit?.ruleId,
+        l3RuleId: l3Decision.ruleId ?? undefined,
+        l3PolicyVersion: L3_POLICY_VERSION,
+        l3Mode: l3Decision.mode,
         upgradeTrail: upgradedToStrongTier
           ? [{
               ts: new Date().toISOString(),

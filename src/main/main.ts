@@ -311,6 +311,7 @@ import {
   isShortAnaphoraShaped,
   matchClassificationRules,
 } from './libs/agentEngine/directCoworkClassifyRules';
+import { decideL3, L3_POLICY_VERSION } from './libs/agentEngine/directCoworkL3Rules';
 import {
   runDirectTurn,
   setDirectChunkBroadcast,
@@ -7468,7 +7469,7 @@ if (!gotTheLock) {
       // 【硬规则 · 2026-09-28】与对话侧同构（见 openclawRuntimeAdapter 的
       // longTaskShapeHit 段）：长任务形态覆盖 simple/medium 判决 —— 任务内容是
       // 「做个ppt」时，按句子长短判出来的 simple 不该把定时任务钉在 default 档。
-      if (isLongTaskShaped(trimmed)) {
+      if (decideL3(trimmed, { legacy: isLongTaskShaped }).strong) {
         return 'strong';
       }
       return complexity ? 'default' : null;
@@ -13287,6 +13288,9 @@ if (sessionAgentId !== 'main') {
       const userPickedModel = Boolean(requestModelOverride) && requestModelOverride !== agentDefaultModelRef;
       let directRouteUpgraded = false;
       let directRouteVia: 'direct-route' | 'null-fallback' | 'long-task-shape' | 'l1-tier-floor' = 'direct-route';
+      // B3：L3 判决要写进台账，而台账写入在升档块之外，所以声明提到块外；
+      // 升档块没跑（手选模型 / 路由关闭）时保持 null，不写 L3 字段。
+      let directL3Decision: ReturnType<typeof decideL3> | null = null;
       if (routeTierEnabled && !userPickedModel) {
         const wantsStrongTier = classification !== null
           && (classification.complexity === 'complex' || classification.complexity === 'reasoning');
@@ -13307,7 +13311,9 @@ if (sessionAgentId !== 'main') {
         // 【硬规则 · 2026-09-28】长任务形态与分类结论取并集，命中即升档 ——
         // 与引擎侧同构（详见 openclawRuntimeAdapter 的 longTaskShapeHit 段：
         // 分类器正常返回 writing:draft/simple 掐死 PPT 升档的 09-26 台账实证）。
-        const longTaskShapeHit = isLongTaskShaped(prompt);
+        const l3Decision = decideL3(prompt, { legacy: isLongTaskShaped });
+        directL3Decision = l3Decision;
+        const longTaskShapeHit = l3Decision.strong;
         // 继承臂的轻交互否决与引擎侧逐字同构（2026-10-03 报障：跑完重活后问
         // 「今天星期几」+ 分类器超时 → 继承 strong → 强档答一句话）。B1 审计补齐：
         // 设计 §4.1 要求两侧同改，此前 Direct 侧漏了这一位。
@@ -13380,6 +13386,9 @@ if (sessionAgentId !== 'main') {
           tier: directRouteUpgraded ? 'strong' : 'default',
           pinned: false,
           ruleId: classifyRuleHit?.ruleId,
+          l3RuleId: directL3Decision?.ruleId ?? undefined,
+          l3PolicyVersion: directL3Decision ? L3_POLICY_VERSION : undefined,
+          l3Mode: directL3Decision?.mode,
           upgradeTrail: ledgerUpgrade,
         });
       }

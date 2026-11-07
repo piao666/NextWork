@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest';
 
-import { evaluateL3Evidence, L3_POLICY_VERSION, L3_RULE_IDS } from './directCoworkL3Rules';
+import { decideL3, evaluateL3Evidence, L3_POLICY_VERSION, L3_RULE_IDS, resolveL3Mode } from './directCoworkL3Rules';
 
 const ruleOf = (prompt: string) => evaluateL3Evidence({ prompt }).ruleId;
 
@@ -158,5 +158,37 @@ describe('多规则命中与旧词表误升回归', () => {
     '输出我的Travily的api key',
   ])('旧词表误升「%s」→ 新 L3 不命中', (prompt) => {
     expect(evaluateL3Evidence({ prompt }).strong).toBe(false);
+  });
+});
+
+describe('decideL3 · 灰度开关', () => {
+  const legacy = (p: string) => p.includes('旧词表');
+  const heavy = '帮我做一个ppt，关于新能源';
+
+  test('strict：只看四规则，旧词表不参与', () => {
+    expect(decideL3(heavy, { mode: 'strict', legacy })).toEqual({
+      strong: true, ruleId: 'heavy_ppt_deliverable', mode: 'strict',
+    });
+    expect(decideL3('旧词表命中', { mode: 'strict', legacy }).strong).toBe(false);
+  });
+
+  test('shadow：档位跟旧词表走，新规则命中只记 ruleId', () => {
+    expect(decideL3('旧词表命中', { mode: 'shadow', legacy })).toEqual({
+      strong: true, ruleId: null, mode: 'shadow',
+    });
+    expect(decideL3(heavy, { mode: 'shadow', legacy })).toEqual({
+      strong: false, ruleId: 'heavy_ppt_deliverable', mode: 'shadow',
+    });
+  });
+
+  test('off：纯 L2，不申请 strong', () => {
+    expect(decideL3(heavy, { mode: 'off', legacy })).toEqual({ strong: false, ruleId: null, mode: 'off' });
+  });
+
+  test('resolveL3Mode：默认 strict，大小写/空白容忍，非法值回落 strict', () => {
+    expect(resolveL3Mode({})).toBe('strict');
+    expect(resolveL3Mode({ COWORK_L3_MODE: ' Shadow ' })).toBe('shadow');
+    expect(resolveL3Mode({ COWORK_L3_MODE: 'off' })).toBe('off');
+    expect(resolveL3Mode({ COWORK_L3_MODE: 'bogus' })).toBe('strict');
   });
 });
