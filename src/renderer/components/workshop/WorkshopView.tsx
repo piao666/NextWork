@@ -1635,7 +1635,19 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
           //   ⚠️ **2026-10-28 起上面整段变成历史注记**：工坊固定经典浅色后，背后不再有花海，
           //     「透出花盘发浅」的现场没了；结论不变 —— 顶栏依旧**不加底、不挂 `blur` 那套**。
           //     别因为"现在背景是干净的"就顺手补个 `bg-*`：设计稿里顶栏与内容区同底，补了反而多一道色差。
-          className={`flex shrink-0 items-center gap-3 pb-3 pt-4 ${activeTab === 'board' ? 'px-6' : ''}`}
+          // ⚠️ **`draggable` 必须挂（2026-11-07 用户真机反馈「此区域无法拖动客户端」）**：
+          //   主窗口在 Mac 上是 `titleBarStyle: 'hidden'`（main.ts:18258）—— 没有系统标题栏，
+          //   窗口拖动区**全靠各主视图自己的 header 提供**（`CoworkView.homeHeader` /
+          //   `ScheduledTasksView` / `LibraryView` / `AgentsView` / `SkillsView` 都是 `draggable`）。
+          //   工坊这一屏此前**一个拖拽区都没有**：侧边栏收起后 `Sidebar` 的
+          //   `.sidebar-header-drag` 也跟着宽度归 0 ⇒ 整窗无处可拖（Windows 还有常驻的
+          //   `WindowsAppTitleBar` 兜底，Mac 没有，所以只有 Mac/收起态暴露）。
+          //   ⇒ 顶栏本层挂 `draggable`，**但可交互的控件必须各自 `non-draggable`**
+          //   （tab 胶囊、开关、周期下拉、左侧按钮组）：`.draggable` 的 app-region 在原生
+          //   输入层把点击吞成拖窗口，z-index 无解（同类事故见 memory
+          //   `top-banner-needs-non-draggable`）。左右两个 `flex-1` 的空白区**刻意留在拖拽带内**
+          //   —— 那是这屏主要能拖着窗口走的地方，别给它们加 `non-draggable`。
+          className={`draggable flex shrink-0 items-center gap-3 pb-3 pt-4 ${activeTab === 'board' ? 'px-6' : ''}`}
         >
           <div className="flex min-w-0 flex-1 items-center">
             {/* 侧边栏收起态的「展开 + 新建任务」按钮组（2026-10-29 补）。
@@ -1648,7 +1660,10 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                 「左 flex-1 / tab / 右 flex-1」的三段式，多一个定宽兄弟会把中间的 tab
                 顶偏、不再居中。 */}
             {isSidebarCollapsed && !isWindows && (
-              <div className="flex shrink-0 items-center gap-1 pl-[68px]">
+              // `non-draggable`：外层顶栏现在是 drag 带（见上），这两颗按钮必须退出，
+              // 否则点击被 app-region 吞成拖窗口 —— 而这组按钮正是「收起后唯一能展开侧边栏」
+              // 的入口，被吞掉就等于彻底展不回去。
+              <div className="non-draggable flex shrink-0 items-center gap-1 pl-[68px]">
                 <button
                   type="button"
                   onClick={onToggleSidebar}
@@ -1675,7 +1690,9 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
               按钮 h32 / 圆角 99 / padding 0 18 0 16 / gap 4。宽度**不写死**，由左右 padding 撑开。
               底色：#F3F4F6 落不到任何 token 的精确值上，取最近的 surface-raised(#F0F1F4)；
               选中白正好是 surface(#FFFFFF)，精确命中。 */}
-          <div className="flex h-10 shrink-0 items-center gap-1 rounded-full bg-surface-raised p-1">
+          // `non-draggable`：外层顶栏是 drag 带，这颗胶囊里的 tab 按钮必须退出，
+          // 否则点「看板 / 待处理」会被吞成拖窗口（同 memory `top-banner-needs-non-draggable`）。
+          <div className="non-draggable flex h-10 shrink-0 items-center gap-1 rounded-full bg-surface-raised p-1">
             {WORKSHOP_TABS.map(({ key, label, iconClass }) => (
               <button
                 key={key}
@@ -1752,7 +1769,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                 2026-10-27：【需求方】门槛小字挂在开关正下方（见下），所以这里多包一层 `flex-col`，
                 **`ml-2` 从 label 挪到本层** —— 好让「自主进化」和下面那行灰字左对齐；
                 label 自己仍是 `flex + items-center + gap-2`，文字与开关的横向间距口径没变。 */}
-            <div className="ml-2 flex shrink-0 flex-col items-start">
+            <div className="non-draggable ml-2 flex shrink-0 flex-col items-start">
               <label className="flex shrink-0 cursor-pointer items-center gap-2">
               <span className="text-[13px] text-foreground max-[960px]:hidden">自主进化</span>
               <button
@@ -1801,7 +1818,8 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
             {/* 进化周期下拉：设计稿（29）里**只有开关开着时才出现**，关态不显示。
                 展开态是「进化周期设置」1天/3天/7天，当前项带勾。 */}
             {autonomousOn && (
-              <div className="relative shrink-0">
+              // `non-draggable`：这个下拉与它展开后的选项都要能点（外层顶栏是 drag 带）。
+              <div className="non-draggable relative shrink-0">
                 <button
                   type="button"
                   onClick={() => setPeriodMenuOpen((open) => !open)}
