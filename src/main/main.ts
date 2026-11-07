@@ -11215,13 +11215,19 @@ if (!gotTheLock) {
   // 技能自进化（进化工坊）：转发引擎的 skills.proposals.*，见 ipcHandlers/skills/workshop.ts
   registerSkillWorkshopHandlers({
     getOpenClawRuntimeAdapter: () => openClawRuntimeAdapter,
-    getSettings: () => ({
-      autonomousEnabled: getCoworkStore().getConfig().skillWorkshopAutonomousEnabled,
-      scanIntervalDays: getCoworkStore().getConfig().skillWorkshopScanIntervalDays,
-      // 「上一次关闭自主进化的时刻」（2026-10-31 调试面板用）。只读，不在下面 saveSettings
-      // 的白名单里——它由 coworkStore.setConfig 在开关「开 → 关」那一刻自己写。
-      lastDisabledAt: getCoworkStore().getConfig().skillWorkshopLastDisabledAt,
-    }),
+    // 【2026-11-07】只调一次 `getConfig()`：原写法三个字段各调一次，三次独立查询之间
+    // 配置可能被别的路径改写，一次响应里三个字段就有来自不同快照的可能（真机上表现为
+    // 「开关是开的、周期却是关态下的旧值」这类自相矛盾的组合）。
+    getSettings: () => {
+      const cfg = getCoworkStore().getConfig();
+      return {
+        autonomousEnabled: cfg.skillWorkshopAutonomousEnabled,
+        scanIntervalDays: cfg.skillWorkshopScanIntervalDays,
+        // 「上一次关闭自主进化的时刻」（2026-10-31 调试面板用）。只读，不在下面 saveSettings
+        // 的白名单里——它由 coworkStore.setConfig 在开关「开 → 关」那一刻自己写。
+        lastDisabledAt: cfg.skillWorkshopLastDisabledAt,
+      };
+    },
     saveSettings: (patch) => {
       if (patch.autonomousEnabled !== undefined) {
         getCoworkStore().setConfig({ skillWorkshopAutonomousEnabled: patch.autonomousEnabled });

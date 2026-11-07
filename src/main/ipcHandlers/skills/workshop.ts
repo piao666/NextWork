@@ -330,10 +330,7 @@ export function registerSkillWorkshopHandlers(deps: SkillWorkshopHandlerDeps): v
       patch: Partial<SkillWorkshopSettings>,
     ): Promise<SkillWorkshopIpcResponse<SkillWorkshopSettings>> => {
       try {
-        // 调试探针（2026-10-25）：与渲染层 [workshop:toggle] 配对。排查完删。
-        console.log('[skillWorkshop:setSettings] patch received:', JSON.stringify(patch));
         deps.saveSettings(patch);
-        console.log('[skillWorkshop:setSettings] local save done');
       } catch (error) {
         return { success: false, error: errorMessage(error) };
       }
@@ -351,11 +348,9 @@ export function registerSkillWorkshopHandlers(deps: SkillWorkshopHandlerDeps): v
       // 现在的路径：`changed=true` + `needsHardRestart=false` → 走 `deliverOpenClawConfigToGateway`
       // 的 `config.set` 热下发，同样是「引擎拿到最新配置」，且不碰进程。
       try {
-        const syncT0 = Date.now();
         await deps.syncOpenClawConfig({
           reason: 'skill-workshop-settings',
         });
-        console.log(`[skillWorkshop:setSettings] engine sync done in ${Date.now() - syncT0}ms`);
       } catch (error) {
         console.warn('[skill-workshop] config sync after settings change failed:', error);
       }

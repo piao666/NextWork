@@ -3242,12 +3242,28 @@ this.writeSessionProjections([id], () => {
       'skillWorkshopScanIntervalDays',
       'skillWorkshopLastDisabledAt',
     ] as const;
+    // ⚠️ **2026-11-07：必须 ORDER BY，且同一 key 只留第一条。**
+    //   `cowork_config` 的主键是 `(owner_account_key, key)` 复合键，账号隔离 2026-10-08 下线后
+    //   读侧不再按 owner 过滤 ⇒ 同一个 key 在库里**可以有多行**（换过登录账号 / owner key
+    //   变过就多一行，旧行没有任何清理逻辑）。
+    //   原写法是裸 `SELECT key, value` + `new Map(rows.map(...))`：Map 是「后写覆盖先写」，
+    //   等于「哪一行生效」完全交给 SQLite 的返回顺序，**没有任何保证**。
+    //   真机实证（2026-11-07，NextWorkDev 库）：`skillWorkshopAutonomousEnabled` 有两行、
+    //   值相反（`1` / `0`），于是出现「关掉开关切个 tab 回来又变成开」这类跳变；周期同理
+    //   （用户报的「选了 1 天回来变 7 天」）。
+    //   现口径**对齐 setConfig 里读上一状态那处**（`ORDER BY updated_at DESC LIMIT 1`）：
+    //   一律取**最近写入**的那一行。
     const configRows = this.getAll<{ key: string; value: string }>(
       `SELECT key, value FROM cowork_config
-       WHERE key IN (${configKeys.map(() => '?').join(', ')})`,
+       WHERE key IN (${configKeys.map(() => '?').join(', ')})
+       ORDER BY updated_at DESC`,
       [...configKeys],
     );
-    const cfg = new Map(configRows.map(r => [r.key, r.value]));
+    // 先到的（updated_at 最新）留下；同一 key 后续的旧行直接丢弃。
+    const cfg = new Map<string, string>();
+    for (const row of configRows) {
+      if (!cfg.has(row.key)) cfg.set(row.key, row.value);
+    }
 
     return {
       workingDirectory: cfg.get('workingDirectory') || getDefaultWorkingDirectory(),
