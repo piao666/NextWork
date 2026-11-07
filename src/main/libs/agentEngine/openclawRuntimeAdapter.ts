@@ -12978,7 +12978,14 @@ this.logAssistantModelLabel(
     // 另外这条 user 消息可能已经由别的路径写进去了，落库前再看一眼尾部，避免同一条任务
     // 消息出现两次 —— 引擎回灌的那条带 `[cron:<id> <name>]` 包装和时间块，也要按提示词
     // 本体认出来。
-    const last = this.store.getRecentConversationMessages(sessionId, 1)[0];
+    //
+    // 必须读**含 system** 的尾部（getRecentSessionMessages），不能用
+    // getRecentConversationMessages：后者按设计只取 user/assistant。上一轮若以静默完成
+    // 收尾（只落一条 system），过滤型读法看到的尾部仍是上一轮那条同文案的 user 提示词，
+    // 于是这一轮的唤醒条被当成重复而跳过 —— 该轮在落库和 UI 里彻底没有 runId 锚点，
+    // 运行历史只能按时间戳就近兜底，串到上一轮的内容上。2026-11-06 15:15/15:25/15:35/
+    // 15:45/15:55 五轮全是这个形状（main 日志无 surfaced 行，messages 里无对应 run key）。
+    const last = this.store.getRecentSessionMessages(sessionId, 1)[0];
     if (
       last
       && last.type === 'user'

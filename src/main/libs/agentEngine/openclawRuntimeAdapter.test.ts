@@ -7646,6 +7646,96 @@ test('started cron event raises session to running and surfaces the task prompt'
   expect(sync.resolveOrCreateCronSession).not.toHaveBeenCalled();
 });
 
+// 2026-11-06 客户机（钉钉 私聊-b5cf3031）实测：15:15/15:25/15:35/15:45/15:55 五轮
+// 全部没有 surface 到唤醒条 —— 上一轮以「静默完成」收尾时只落一条 system，而
+// surfaceCronRunTaskMessage 的尾部判据走 getRecentConversationMessages（按设计只取
+// user/assistant），看到的尾部仍是上一轮那条同文案的裸提示词 user 消息，于是把这一轮
+// 当作重复跳过。该轮从此没有任何 runId 锚点，运行历史弹窗只能按时间戳就近兜底，
+// 切到上一轮的内容上（用户报障的正是这个「弹窗里没有本轮的具体原因」）。
+test('started cron event surfaces the prompt again after a silent-completion tail', () => {
+  const prompt = '每日发送2段简短的英语对话给我，旅行，日常口语相关的';
+  const { session, store } = createReconcileStore([
+    // 上一轮的裸提示词（conversation 读法眼里的尾部）
+    { id: 'msg-1', type: 'user', content: prompt, timestamp: 1, metadata: { pendingScheduledTaskRun: true } },
+    // 上一轮以静默完成收尾：只有 system 行，没有 assistant 回复
+    {
+      id: 'msg-2',
+      type: 'system',
+      content: '这个任务这一轮没有需要发送的内容，模型判断无需回复，已正常完成。',
+      timestamp: 2,
+      metadata: { errorKey: 'coworkErrorCronSilentCompletion' },
+    },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = 'agent:main:cron:job-77:run:run-10';
+
+  adapter.channelSessionSync = {
+    findExistingCronSessionId: vi.fn(() => session.id),
+    resolveOrCreateCronSession: vi.fn(() => session.id),
+  } as never;
+
+  adapter.handleGatewayEvent({
+    event: 'cron',
+    payload: {
+      action: 'started',
+      runId: 'run-10',
+      jobId: 'job-77',
+      job: {
+        id: 'job-77',
+        name: '每日英语练习',
+        payload: { kind: 'agentTurn', message: prompt },
+      },
+      sessionKey,
+    },
+  });
+
+  const messages = (store.getSession(session.id) as unknown as { messages: Array<Record<string, unknown>> }).messages;
+  const surfaced = messages.filter(m => m.type === 'user' && m.content === prompt);
+  // 必须再落一条：这一轮的锚点。少这一条，运行历史就切不到本轮。
+  expect(surfaced).toHaveLength(2);
+  expect(surfaced[1].metadata).toMatchObject({
+    pendingScheduledTaskRun: true,
+    openclawCronRunSessionKey: expect.stringContaining(':run:run-10'),
+  });
+  // 静默完成那条不能被动过。
+  expect(messages.find(m => m.id === 'msg-2')?.content).toBe(
+    '这个任务这一轮没有需要发送的内容，模型判断无需回复，已正常完成。',
+  );
+});
+
+test('started cron event still skips a repeat broadcast whose tail is the very prompt', () => {
+  const prompt = '每日发送2段简短的英语对话给我，旅行，日常口语相关的';
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: prompt, timestamp: 1, metadata: { pendingScheduledTaskRun: true } },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = 'agent:main:cron:job-77:run:run-11';
+
+  adapter.channelSessionSync = {
+    findExistingCronSessionId: vi.fn(() => session.id),
+    resolveOrCreateCronSession: vi.fn(() => session.id),
+  } as never;
+
+  adapter.handleGatewayEvent({
+    event: 'cron',
+    payload: {
+      action: 'started',
+      runId: 'run-11',
+      jobId: 'job-77',
+      job: {
+        id: 'job-77',
+        name: '每日英语练习',
+        payload: { kind: 'agentTurn', message: prompt },
+      },
+      sessionKey,
+    },
+  });
+
+  const messages = (store.getSession(session.id) as unknown as { messages: Array<Record<string, unknown>> }).messages;
+  // 尾部本来就是这条提示词 —— 同一轮重复广播，不能落第二条。
+  expect(messages.filter(m => m.type === 'user' && m.content === prompt)).toHaveLength(1);
+});
+
 test('delivered cron event syncs the run into its IM conversation, not a local cron session', async () => {
 
   vi.useFakeTimers();
