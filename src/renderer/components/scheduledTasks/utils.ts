@@ -80,6 +80,32 @@ export interface ScheduledTaskErrorEvidence {
   timeoutSeconds?: number | null;
 }
 
+/**
+ * [2026-11-07] 「应用退出/重启窗口内的失败」在定时任务三处界面（详情页 / 运行
+ * 历史 / 运行弹窗）一律说会话流里那句 `coworkErrorCronRunNoResult`。
+ *
+ * 1106 现场（诊断包 定时 小妙招分享 0c3b20f5 / 定时 每日分享一首古诗 2e712cff /
+ * 定时 英语口语对话）：任务正在跑时用户退出并重启应用，三个任务的**会话窗口**
+ * 里落的都是同一句「本次定时任务运行失败：这一轮没有跑完，也没有任何结果。」
+ * （surfaceDroppedCronRunNotice），可详情页读的**任务级** `job.state.lastError`
+ * 却各自停在不同轮次的形态上，三处各不相同：
+ *   - 小妙招 `cron: job interrupted by gateway restart` → CronRunInterruptedByRestart
+ *   - 古诗 / 英语 `No API key found for provider "lobsterai-server" ...` → AuthMissing
+ *     （重启后引擎凭证尚未同步完成的窗口里，定时任务照常触发，引擎按「没配
+ *     provider」报出来）
+ * 两种原文说的都是「跑的时候应用不在」，与原文案语义一致，只是角度不同；用户
+ * 拍板统一成会话窗口那句（2026-11-07 AskUserQuestion：「统一成会话窗口那句」）。
+ *
+ * ⚠️ 只收这两个 key：`CronRunNoOutput`（跑完了没产出）、`CronModelPreflightSkipped`
+ * （模型服务无响应、下个周期自动重试）是另外两种原因，不该被说成「应用退出」。
+ * AuthMissing 在普通对话里仍是「定时任务触发时应用未启动」—— 这个函数就是
+ * **定时任务展示口径**本身，收窄只发生在这里。
+ */
+const RESTART_WINDOW_ERROR_KEYS: ReadonlySet<string> = new Set([
+  CoworkErrorI18nKey.CronRunInterruptedByRestart,
+  CoworkErrorI18nKey.AuthMissing,
+]);
+
 /** 只有这些 classify 键的形态才需要改写：ModelResponseTimeout 本来就对，
  *  ownKey 命中的形态（操作者取消/投递渠道等）在进到这层之前就返回了。 */
 const TIMEOUT_DISPLAY_REWRITE_KEYS: ReadonlySet<string> = new Set([
@@ -110,6 +136,13 @@ export function formatScheduledTaskLastError(
     return i18nService.t(ownKey);
   }
   const errorKey = classifyErrorKey(lastError);
+  // 「应用退出/重启窗口内的失败」统一成会话流那句（2026-11-07 用户拍板，
+  // 理由与两面收窄的范围见 RESTART_WINDOW_ERROR_KEYS 的注释）。判据放在最前面
+  // 是刻意的：这两个 key 一旦被下面的超时改写、余额改写或兜底碰过，三个任务就
+  // 又会各说各的。
+  if (errorKey !== null && RESTART_WINDOW_ERROR_KEYS.has(errorKey)) {
+    return i18nService.t(CoworkErrorI18nKey.CronRunNoResult);
+  }
   // 余额不足统一走企业版文案，与任务对话页（coworkErrorDisplay 的
   // translateCoworkErrorKey）说同一句。企业员工自己没有充值入口，「请充值后重试」
   // 对他不可执行 —— 2026-09-26 用户反馈：同一个余额不足，运行历史说「API 余额

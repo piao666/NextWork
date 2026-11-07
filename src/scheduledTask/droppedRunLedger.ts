@@ -33,8 +33,9 @@ export interface DroppedRunLedgerEntry {
   runId: string | null;
   /** 本地会话 id —— 运行历史点开时靠它切到会话。 */
   sessionId: string;
-  /** run 起飞时刻（epoch 毫秒）。进程重启丢追踪标记的那条路写不进台账（无从
-   *  知道起跑时刻），所以这里恒有值。 */
+  /** run 起飞时刻（epoch 毫秒）。进程重启丢追踪标记的那条路原本拿不到起跑
+   *  时刻、写不进台账；2026-11-07 起改为从会话尾部反查唤醒消息回填，所以这里
+   *  恒有值。 */
   startedAtMs: number;
   errorKey: string;
   errorText: string;

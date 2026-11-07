@@ -2517,6 +2517,44 @@ this.writeSessionProjections([id], () => {
     if (!sessionId || !Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs < fromMs) {
       return null;
     }
+    const hit = this.scanCronRunKey(
+      sessionId,
+      message => message.timestamp >= fromMs && message.timestamp <= toMs,
+      'earliest',
+    );
+    return hit?.runKey ?? null;
+  }
+
+  /**
+   * [2026-11-07] 不给时间窗口时，从会话**尾部**倒着找最后一条带 cron run
+   * sessionKey 的消息，连它的时间戳一起返回（`cron:<jobId>:run:<runId>` 与
+   * 落库时刻）。
+   *
+   * 补的是 surfaceDroppedCronRunNotice 里 `startedAtMs === undefined` 那条路：
+   * 进程重启把 cronRunsInFlight（内存 Map）清空了，追踪标记连同起跑时刻一起丢，
+   * 没有窗口可查 —— 可会话尾部的唤醒消息还在（run 起飞那刻写进去的），它的时间
+   * 戳就是这一轮的起跑时刻。1106 现场（会话 0c3b20f5 / job 17176f23）走的就是
+   * 这条路：因为查不到窗口，兜底消息不带 cronJobId、kv 台账也没写，运行历史里
+   * 那轮凭空缺一格。
+   *
+   * 为什么取**最后一条**而不是最早一条：重启场景下这一轮是会话里最新的那轮，
+   * 它后面不会再有别轮的唤醒消息（有的话说明又有新轮起飞，那条更新、更该归它）。
+   * 全量读的代价与上一条相同（丢终态兜底现场，每会话至多一次）。
+   */
+  getLatestCronRunFromSessionTail(
+    sessionId: string,
+  ): { runKey: string; timestamp: number } | null {
+    if (!sessionId) return null;
+    return this.scanCronRunKey(sessionId, () => true, 'latest');
+  }
+
+  /** user/assistant 转录里按 `accept` 过滤、按 `order` 取第一条命中 cron run
+   *  sessionKey 的消息。两条反查共用这一段（读库、容错、metadata 形态判断）。 */
+  private scanCronRunKey(
+    sessionId: string,
+    accept: (message: CoworkMessage) => boolean,
+    order: 'earliest' | 'latest',
+  ): { runKey: string; timestamp: number } | null {
     let messages;
     try {
       messages = this.getAllConversationMessages(sessionId);
@@ -2524,10 +2562,16 @@ this.writeSessionProjections([id], () => {
       return null;
     }
     if (!Array.isArray(messages)) return null;
-    for (const message of messages) {
-      if (message.timestamp < fromMs || message.timestamp > toMs) continue;
+    const indices = order === 'earliest'
+      ? messages.map((_, index) => index)
+      : messages.map((_, index) => index).reverse();
+    for (const index of indices) {
+      const message = messages[index];
+      if (!message || !accept(message)) continue;
       const key = (message.metadata as Record<string, unknown> | undefined)?.openclawCronRunSessionKey;
-      if (typeof key === 'string' && key.trim()) return key.trim();
+      if (typeof key === 'string' && key.trim()) {
+        return { runKey: key.trim(), timestamp: message.timestamp };
+      }
     }
     return null;
   }

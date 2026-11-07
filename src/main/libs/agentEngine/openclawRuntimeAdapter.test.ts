@@ -14317,6 +14317,9 @@ test('fetchSessionByKey 命中的本地会话没有消息时继续回落引擎�
 // 增强后该方法在落兜底消息的同一现场：①反查会话窗口拿 cronJobId/runId（补进
 // metadata.cronJobId，渲染侧错误归属第一优先级读它）；②把这条「丢终态」记录
 // 写进 kv 台账（listRuns 据此合成 error run 行）。
+// 2026-11-07 补：进程重启丢追踪标记（startedAtMs undefined）那条路原本「无反查、
+// 无台账」，而它恰是 1106 报障的主路径 —— 现在改成从会话尾部反查最后一条带
+// openclawCronRunSessionKey 的唤醒消息，用它的时间戳回填起跑时刻。
 // surfaceDroppedCronRunNotice 是 private，这里按方括号语义直调（先例：本文件
 // 对 adapter 私有状态的直访都这么走，如 activeTurns.set）。
 // ---------------------------------------------------------------------------
@@ -14385,13 +14388,53 @@ test('surfaceDroppedCronRunNotice 反查不到 key 时只落消息、不写台�
   expect(listDroppedRuns(kvDb, 'job-1')).toEqual([]);
 });
 
-test('surfaceDroppedCronRunNotice startedAtMs 缺失时维持旧行为（无反查、无台账）', () => {
-  // 进程重启丢追踪标记的那条路拿不到起跑时刻：不反查（连 spy 都不该被碰）、
-  // metadata 不补归属、kv 表连建都不建（getDatabase 若被调用说明想写台账）。
+test('surfaceDroppedCronRunNotice startedAtMs 缺失时改从会话尾部反查（补归属 + 写台账）', () => {
+  // 1106 现场的主路径：进程重启把 cronRunsInFlight 清空，startedAtMs 拿不到。
+  // 2026-11-07 起不再「无反查、无台账」——改从会话尾部反查最后一条带
+  // openclawCronRunSessionKey 的唤醒消息，它的时间戳就是这一轮的起跑时刻。
+  const tailAt = 1_700_000_123_000;
   const { session, store } = createReconcileStore([]);
   const kvDb = new Database(':memory:');
+  kvDb.exec('CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT, updated_at INTEGER)');
   const windowSpy = vi.fn();
+  const tailCalls: string[] = [];
   (store as Record<string, unknown>).getCronRunKeyFromSessionWindow = windowSpy;
+  (store as Record<string, unknown>).getLatestCronRunFromSessionTail = (sessionId: string) => {
+    tailCalls.push(sessionId);
+    return { runKey: 'agent:main:cron:job-tail:run:run-tail', timestamp: tailAt };
+  };
+  (store as Record<string, unknown>).getDatabase = () => kvDb;
+  const adapter = new OpenClawRuntimeAdapter(store as never, {});
+  // emit('error') 无监听者会抛 ERR_UNHANDLED_ERROR —— 这里只关心落库与台账。
+  adapter.on('error', () => {});
+
+  (adapter as unknown as DroppedNoticeAdapter).surfaceDroppedCronRunNotice('session-1');
+
+  expect(windowSpy).not.toHaveBeenCalled();
+  expect(tailCalls).toEqual(['session-1']);
+
+  const notice = session.messages[session.messages.length - 1];
+  expect(notice.type).toBe('system');
+  expect((notice.metadata as Record<string, unknown>).cronJobId).toBe('job-tail');
+
+  const ledger = listDroppedRuns(kvDb, 'job-tail');
+  expect(ledger).toHaveLength(1);
+  expect(ledger[0]).toMatchObject({
+    jobId: 'job-tail',
+    runId: 'run-tail',
+    sessionId: 'session-1',
+    startedAtMs: tailAt,
+    errorKey: CoworkErrorI18nKey.CronRunNoResult,
+  });
+});
+
+test('surfaceDroppedCronRunNotice startedAtMs 缺失且尾部也查不到时只落消息、不写台账', () => {
+  // 会话里连唤醒消息都没有（例如被清空或 legacy 会话）：没有归属、没有起跑
+  // 时刻，台账写不进去，但兜底告知照落。
+  const { session, store } = createReconcileStore([]);
+  const kvDb = new Database(':memory:');
+  kvDb.exec('CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT, updated_at INTEGER)');
+  (store as Record<string, unknown>).getLatestCronRunFromSessionTail = () => null;
   (store as Record<string, unknown>).getDatabase = () => kvDb;
   const adapter = new OpenClawRuntimeAdapter(store as never, {});
   // emit('error') 无监听者会抛 ERR_UNHANDLED_ERROR —— 这里只关心落库与台账。
@@ -14402,10 +14445,10 @@ test('surfaceDroppedCronRunNotice startedAtMs 缺失时维持旧行为（无反�
   const notice = session.messages[session.messages.length - 1];
   expect(notice.type).toBe('system');
   expect((notice.metadata as Record<string, unknown>).cronJobId).toBeUndefined();
-  expect(windowSpy).not.toHaveBeenCalled();
+  expect(listDroppedRuns(kvDb, 'job-tail')).toEqual([]);
   expect(
-    kvDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'kv'").get(),
-  ).toBeUndefined();
+    kvDb.prepare('SELECT COUNT(*) AS c FROM kv').get() as { c: number },
+  ).toEqual({ c: 0 });
 });
 
 test('surfaceDroppedCronRunNotice 反查抛异常时兜底消息照落不炸', () => {

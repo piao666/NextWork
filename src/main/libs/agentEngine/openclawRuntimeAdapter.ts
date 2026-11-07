@@ -13496,8 +13496,9 @@ this.logAssistantModelLabel(
    * 路径每个会话至多走到一次；万一别的出口先报过同一句，也不会重复落。
    *
    * @param sessionId 本地会话 id（调用方已确认存在）。
-   * @param startedAtMs 这一轮 cron run 开始的时间戳，仅用于日志。进程重启丢标记的
-   *   那种（cronRunsInFlight 是内存 Map）拿不到，传 undefined，日志记 unknown。
+   * @param startedAtMs 这一轮 cron run 开始的时间戳。进程重启丢标记的那种
+   *   （cronRunsInFlight 是内存 Map）拿不到，传 undefined —— 此时改为从会话尾部
+   *   反查最后一条带 `openclawCronRunSessionKey` 的消息，用它的时间戳当起跑时刻。
    */
   private surfaceDroppedCronRunNotice(
     sessionId: string,
@@ -13515,25 +13516,39 @@ this.logAssistantModelLabel(
     //   ② 写 kv 台账（droppedRunLedger）—— CronJobService.listRuns 据此合成
     //      error run 行并进运行历史。被网关重启硬杀的 run 在引擎侧 cron.runs
     //      永远缺行（1106 现场：17:15 那轮 8ae855e6 从未出现），用户翻运行历史
-    //      只见 17:01 → 17:30 凭空缺一格。进程重启丢追踪标记（startedAtMs
-    //      undefined）那条路没有窗口可查，维持旧行为（无归属、无台账）。
+    //      只见 17:01 → 17:30 凭空缺一格。
+    //
+    // [2026-11-07 补] 「进程重启丢追踪标记」那条路原先维持旧行为（无归属、无台账），
+    // 可它恰恰是用户报障的**主要**场景（cronRunsInFlight 是内存 Map，退出应用即清空，
+    // syncChannelSessionRunStatus 拿到的 startedAtMs 是 undefined）。1106 现场三个任务
+    // 全部走这条路，于是兜底消息不带 cronJobId、台账一行都没写 —— 运行历史里继续缺格。
+    // 现在换成从会话**尾部**反查：run 起飞那刻写进会话的唤醒消息还在，取最后一条带
+    // openclawCronRunSessionKey 的即可，它的时间戳就是这一轮的起跑时刻，顺带回填给
+    // 台账（droppedRunLedger 的 startedAtMs 恒有值）。
     let cronJobId: string | null = null;
     let cronRunId: string | null = null;
-    if (typeof startedAtMs === 'number' && Number.isFinite(startedAtMs)) {
-      try {
+    let resolvedStartedAtMs =
+      typeof startedAtMs === 'number' && Number.isFinite(startedAtMs) ? startedAtMs : undefined;
+    try {
+      let hit: { runKey: string; timestamp: number } | null = null;
+      if (resolvedStartedAtMs !== undefined) {
         const runKey = this.store.getCronRunKeyFromSessionWindow(
           sessionId,
-          startedAtMs - 5_000,
-          startedAtMs + 60_000,
+          resolvedStartedAtMs - 5_000,
+          resolvedStartedAtMs + 60_000,
         );
-        const cronKey = runKey ? parseOpenClawCronSessionKey(runKey) : null;
-        if (cronKey) {
-          cronJobId = cronKey.scheduledTaskId;
-          cronRunId = runKey?.match(/:run:([^:]+)$/)?.[1] ?? null;
-        }
-      } catch {
-        // 反查失败不拦兜底消息本身：告知用户「这轮没结果」比归属标签更重要。
+        if (runKey) hit = { runKey, timestamp: resolvedStartedAtMs };
+      } else {
+        hit = this.store.getLatestCronRunFromSessionTail(sessionId);
       }
+      const cronKey = hit ? parseOpenClawCronSessionKey(hit.runKey) : null;
+      if (hit && cronKey) {
+        cronJobId = cronKey.scheduledTaskId;
+        cronRunId = hit.runKey.match(/:run:([^:]+)$/)?.[1] ?? null;
+        resolvedStartedAtMs = hit.timestamp;
+      }
+    } catch {
+      // 反查失败不拦兜底消息本身：告知用户「这轮没结果」比归属标签更重要。
     }
 
     const errorMsg = this.store.addMessage(sessionId, {
@@ -13550,15 +13565,15 @@ this.logAssistantModelLabel(
       `Session ${sessionId}.`,
       `Job ${cronJobId ?? '(unknown)'}.`,
       `Run ${cronRunId ?? '(unknown)'}.`,
-      `Started ${startedAtMs === undefined ? 'unknown' : new Date(startedAtMs).toISOString()}.`,
+      `Started ${resolvedStartedAtMs === undefined ? 'unknown' : new Date(resolvedStartedAtMs).toISOString()}.`,
     );
-    if (cronJobId) {
+    if (cronJobId && resolvedStartedAtMs !== undefined) {
       try {
         writeDroppedRun(this.store.getDatabase(), {
           jobId: cronJobId,
           runId: cronRunId,
           sessionId,
-          startedAtMs,
+          startedAtMs: resolvedStartedAtMs,
           errorKey: CoworkErrorI18nKey.CronRunNoResult,
           errorText: content,
         });
