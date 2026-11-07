@@ -1642,12 +1642,18 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
           //   工坊这一屏此前**一个拖拽区都没有**：侧边栏收起后 `Sidebar` 的
           //   `.sidebar-header-drag` 也跟着宽度归 0 ⇒ 整窗无处可拖（Windows 还有常驻的
           //   `WindowsAppTitleBar` 兜底，Mac 没有，所以只有 Mac/收起态暴露）。
-          //   ⇒ 顶栏本层挂 `draggable`，**但可交互的控件必须各自 `non-draggable`**
-          //   （tab 胶囊、开关、周期下拉、左侧按钮组）：`.draggable` 的 app-region 在原生
-          //   输入层把点击吞成拖窗口，z-index 无解（同类事故见 memory
-          //   `top-banner-needs-non-draggable`）。左右两个 `flex-1` 的空白区**刻意留在拖拽带内**
-          //   —— 那是这屏主要能拖着窗口走的地方，别给它们加 `non-draggable`。
-          className={`draggable flex shrink-0 items-center gap-3 pb-3 pt-4 ${activeTab === 'board' ? 'px-6' : ''}`}
+          //   ⚠️ **2026-11-07 当晚改口径：顶栏本层不再挂 `draggable`**。
+          //   第一版是「整条 header 挂 `draggable`，内部控件各自挖 `non-draggable` 洞」
+          //   （与 `CoworkView.homeHeader` 同一写法）。Mac 真机反馈**洞里没兜住**：
+          //   收起态那两颗「展开侧边栏 / 新建任务」点击依然被吞成拖窗口，而 Windows 正常
+          //   （Windows 的那两颗在 `WindowsAppTitleBar` 里，压根不在这条 drag 带内）。
+          //   ⇒ 改成**不依赖挖洞**：header 自己静默，只在左右两段空白里各放一条
+          //   **独立**的 `draggable` 块（见下面两处 `aria-hidden` 的 div），
+          //   控件从头到尾不在任何 drag 区域内 ⇒ 不需要 `non-draggable` 也能点。
+          //   拖拽能力不丢：左右那两块仍占满剩余宽度，整条顶栏照旧能拖着窗口走。
+          //   ⚠️ 别顺手把 `draggable` 挂回本层 —— 那是这次坏掉的形态本身
+          //   （同类事故见 memory `top-banner-needs-non-draggable`）。
+          className={`flex shrink-0 items-center gap-3 pb-3 pt-4 ${activeTab === 'board' ? 'px-6' : ''}`}
         >
           <div className="flex min-w-0 flex-1 items-center">
             {/* 侧边栏收起态的「展开 + 新建任务」按钮组（2026-10-29 补）。
@@ -1660,9 +1666,9 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                 「左 flex-1 / tab / 右 flex-1」的三段式，多一个定宽兄弟会把中间的 tab
                 顶偏、不再居中。 */}
             {isSidebarCollapsed && !isWindows && (
-              // `non-draggable`：外层顶栏现在是 drag 带（见上），这两颗按钮必须退出，
-              // 否则点击被 app-region 吞成拖窗口 —— 而这组按钮正是「收起后唯一能展开侧边栏」
-              // 的入口，被吞掉就等于彻底展不回去。
+              // `non-draggable` 现在**只是双保险**：顶栏本层已不再挂 `draggable`（见上），
+              // 这组按钮本来就不在任何 drag 区域内。留着是因为它正是「收起后唯一能展开
+              // 侧边栏」的入口 —— 万一将来有人往祖先上补 drag，这一层能兜住。
               <div className="non-draggable flex shrink-0 items-center gap-1 pl-[68px]">
                 <button
                   type="button"
@@ -1684,14 +1690,19 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
               </div>
             )}
             <h1 className="min-w-0 truncate text-[16px] font-medium leading-[22px] text-foreground">进化工坊</h1>
+            {/* 左侧拖拽块（2026-11-07 第二版）：整条顶栏不再挂 `draggable` 之后，
+                窗口拖动能力改由**这一条和右侧那条独立的 div** 提供 —— 它们只铺空白，
+                绝不覆盖任何控件，所以不存在「drag 带吞点击」这回事。
+                `self-stretch` 让它吃满顶栏高度（顶栏是 `items-center`，默认只吃到内容高）。 */}
+            <div className="draggable min-w-0 flex-1 self-stretch" aria-hidden="true" />
           </div>
 
           {/* 分段控件按设计给的规格：外层 h40 / 圆角 99 / padding 4 / gap 4，
               按钮 h32 / 圆角 99 / padding 0 18 0 16 / gap 4。宽度**不写死**，由左右 padding 撑开。
               底色：#F3F4F6 落不到任何 token 的精确值上，取最近的 surface-raised(#F0F1F4)；
               选中白正好是 surface(#FFFFFF)，精确命中。 */}
-          // `non-draggable`：外层顶栏是 drag 带，这颗胶囊里的 tab 按钮必须退出，
-          // 否则点「看板 / 待处理」会被吞成拖窗口（同 memory `top-banner-needs-non-draggable`）。
+          {/* `non-draggable` 同样降级为双保险（顶栏本层已不挂 `draggable`，见上）。
+              留着是为了将来有人在祖先补 drag 时，tab 还能点。 */}
           <div className="non-draggable flex h-10 shrink-0 items-center gap-1 rounded-full bg-surface-raised p-1">
             {WORKSHOP_TABS.map(({ key, label, iconClass }) => (
               <button
@@ -1713,6 +1724,9 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
           </div>
 
           <div className="flex min-w-0 flex-1 items-center justify-end gap-3">
+            {/* 右侧拖拽块（2026-11-07 第二版）：与左侧那条同理，只是这一段是 `justify-end`，
+                空白在控件左边 ⇒ 本块排在最前、`flex-1` 把剩下的宽度全吃掉。 */}
+            <div className="draggable min-w-0 flex-1 self-stretch" aria-hidden="true" />
             {/* 扫描状态角标：只有两种状态要说话 —— 尚未扫描、扫描中。
                 都扫完了（开态下）就整个不渲染。
                 ⚠️ **开关关着时这块也要在，只是退回灰态「尚未扫描」**（2026-10-28 用户口径：
@@ -1768,7 +1782,9 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                 这 8px 挂在 label 上跟着「自主进化」走，间距口径不变。
                 2026-10-27：【需求方】门槛小字挂在开关正下方（见下），所以这里多包一层 `flex-col`，
                 **`ml-2` 从 label 挪到本层** —— 好让「自主进化」和下面那行灰字左对齐；
-                label 自己仍是 `flex + items-center + gap-2`，文字与开关的横向间距口径没变。 */}
+                label 自己仍是 `flex + items-center + gap-2`，文字与开关的横向间距口径没变。
+                2026-11-07：`non-draggable` 降级为**双保险** —— 顶栏本层已不再挂 `draggable`
+                （见 header 上方那段注释），这块本来就不在任何 drag 区域内。 */}
             <div className="non-draggable ml-2 flex shrink-0 flex-col items-start">
               <label className="flex shrink-0 cursor-pointer items-center gap-2">
               <span className="text-[13px] text-foreground max-[960px]:hidden">自主进化</span>
@@ -1818,7 +1834,8 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
             {/* 进化周期下拉：设计稿（29）里**只有开关开着时才出现**，关态不显示。
                 展开态是「进化周期设置」1天/3天/7天，当前项带勾。 */}
             {autonomousOn && (
-              // `non-draggable`：这个下拉与它展开后的选项都要能点（外层顶栏是 drag 带）。
+              // `non-draggable`：2026-11-07 起同样降级为**双保险**（顶栏本层已不挂 `draggable`，
+              // 见 header 上方注释）。留着防将来有人在祖先补 drag 时，下拉与它的选项还能点。
               <div className="non-draggable relative shrink-0">
                 <button
                   type="button"
