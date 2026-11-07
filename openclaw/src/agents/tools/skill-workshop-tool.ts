@@ -14,6 +14,7 @@ import {
 import { resolveSkillWorkshopConfig } from "../../skills/workshop/config.js";
 import { stripProposalFrontmatterForSkill } from "../../skills/workshop/frontmatter.js";
 import { resolveSkillWorkshopProjectionBudgets } from "../../skills/workshop/model-context-budget.js";
+import { isRecoverableReviewRejection } from "../../skills/workshop/review-rejection.js";
 import {
   applySkillProposal,
   composeSkillBodyPatch,
@@ -774,8 +775,18 @@ export function createSkillWorkshopTool(options: SkillWorkshopToolOptions): AnyA
           if (error instanceof SkillProposalStaleTargetError) {
             options.proposalMutationBudget.remaining += 1;
           }
-          options.proposalMutationBudget.failedMutations =
-            (options.proposalMutationBudget.failedMutations ?? 0) + 1;
+          // 2026-11-07：把「模型自己改一改就能过」的校验拒绝单独计数，不参与判死。
+          // 历史扫描只做 update/revise 之后，这两条路都带硬门槛（先 read / 不撞已有
+          // pending / 有同名待修订提案），模型试错是常态而非故障；混进 failedMutations
+          // 就会让收尾的 complete 被判死，界面弹「有提案没能保存」而磁盘上什么都没坏。
+          // 仍然扣一次 mutation 预算（remaining 不退，模型自愈预算有限），只是不判死整批。
+          if (isRecoverableReviewRejection(error) || error instanceof SkillProposalStaleTargetError) {
+            options.proposalMutationBudget.rejectedMutations =
+              (options.proposalMutationBudget.rejectedMutations ?? 0) + 1;
+          } else {
+            options.proposalMutationBudget.failedMutations =
+              (options.proposalMutationBudget.failedMutations ?? 0) + 1;
+          }
         }
         throw error;
       } finally {

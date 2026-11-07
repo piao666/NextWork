@@ -2117,6 +2117,66 @@ v20260801StrongPatchValidators['openclaw-identical-args-tool-loop-breaker.patch'
   },
 ];
 
+// 2026-11-07（测试反馈：进化工坊扫描后弹「扫描未完成：有提案没能保存，稍后重试即可」）：
+// 历史扫描「只更新不新建」之后，create 被摘出白名单，只剩 update / revise 两条带硬门槛
+// 的路（先 read、不超读预算、不撞已有 pending、得有同名待修订提案）。模型试错是常态，
+// 原先一律记 failedMutations，就把上游几乎不触发的收尾判死
+// （failedMutations > 0 && successfulMutations === 0）变成了高概率触发，界面报
+// 「有提案没能保存」而磁盘上什么都没坏。
+// 修法：把「模型改一改就能过」的校验拒绝单独记 rejectedMutations（不判死），
+// 只有落库层真实异常才继续进 failedMutations。
+// 每个文件都钉 sentinel：丢了任何一块，判死口径就会退回去。
+v20260801StrongPatchValidators['zzzz-openclaw-skill-workshop-review-rejection-20261107.patch'] = [
+  {
+    // 分类表本体：既认新类型，也认下层既有文案（不改下层抛错类型，避免影响 CLI/gateway）。
+    file: 'src/skills/workshop/review-rejection.ts',
+    snippets: [
+      'export function isRecoverableReviewRejection(',
+      'const RECOVERABLE_REJECTION_PREFIXES = [',
+      '"A pending proposal already exists for "',
+      '"Skill proposal not found:"',
+    ],
+    // 配额满确需人处理，属真失败 —— 一旦被收进这张表，扫描会因为「提案数到上限」
+    // 而被静默放过，pending 永不减少却永远不报错。
+    forbiddenSnippets: ['"Skill Workshop pending proposal limit reached"'],
+  },
+  {
+    // 计数字段：留在 budget 上而不是本地变量，才能跨 retry 累计（预算对象是共享的）。
+    file: 'src/skills/workshop/types.ts',
+    snippets: ['rejectedMutations?: number;'],
+  },
+  {
+    // 分流点：可自愈拒绝 → rejectedMutations；其余 → failedMutations。回退 = 跳步、
+    // 撞 pending、超读预算一律重新判死整批，本 bug 原样复发。
+    file: 'src/agents/tools/skill-workshop-tool.ts',
+    snippets: [
+      'import { isRecoverableReviewRejection } from "../../skills/workshop/review-rejection.js";',
+      'if (isRecoverableReviewRejection(error) || error instanceof SkillProposalStaleTargetError) {',
+      'options.proposalMutationBudget.rejectedMutations =',
+    ],
+  },
+  {
+    // 预算对象从 0 起算 + 收尾时留 info 留痕（不判死但要看得到试错过）。
+    file: 'src/skills/workshop/history-scan-review.ts',
+    snippets: [
+      'rejectedMutations: 0,',
+      'history scan recovered from',
+    ],
+    // 刻意不标类型：标了之后计数字段变 number | undefined，下游算术全部报类型错。
+    forbiddenSnippets: ['const proposalMutationBudget: SkillWorkshopProposalMutationBudget = {'],
+  },
+  {
+    // 顺手修掉的既有类型错：同技能 pending 去重只取两列，parseSkillProposalRow 要整行。
+    // 回退 = 这条 update 分支从 10-31 起就是 TS2740，且顺带丢掉 record_json 交叉校验。
+    file: 'src/skills/workshop/store.ts',
+    snippets: [
+      '.selectFrom("skill_workshop_proposals")\n              .selectAll()',
+      'A pending proposal already exists for ${params.record.target.skillKey}',
+    ],
+    forbiddenSnippets: ['["proposal_id", "record_json"]'],
+  },
+];
+
 const strongPatchValidators = openclawVersion === 'v2026.8.1'
   ? v20260801StrongPatchValidators
   : legacyStrongPatchValidators;
