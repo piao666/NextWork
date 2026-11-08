@@ -289,7 +289,12 @@ export class KnowledgeAuditCoordinator {
   runBatch(batchId: string): Promise<void> {
     if (!batchId) return Promise.resolve();
     // 串行化：同一时刻只跑一个批次，避免多批次并发解析阻塞主进程。
-    this.runChain = this.runChain.then(() => this.doRunBatch(batchId));
+    // 单个批次的异常不得毒化共享队列：一起排队的后续批次（例如分析途中又提交的
+    // 新文件）仍必须能执行，否则它们会永远停在「分析中」。
+    const next = this.runChain.then(() => this.doRunBatch(batchId));
+    this.runChain = next.catch((error: unknown) => {
+      console.error(`[KnowledgeAudit] batch run failed: ${batchId}`, error);
+    });
     return this.runChain;
   }
 

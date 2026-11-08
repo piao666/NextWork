@@ -353,8 +353,35 @@ describe('knowledgeAuditCoordinator', () => {
     expect(history?.knowledge.claims).toHaveLength(1);
   });
 
-  test('submitBatch enforces the batch size cap', async () => {
-    const files = Array.from({ length: 3 }, (_, i) => writeFile(`f${i}.md`, '内容'));
+  test('a failing batch does not wedge the shared run queue for later batches', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const first = await coordinator.submitBatch({
+        filePaths: [writeFile('first.md', '# 规范\n\n接口超时时间为60秒。')],
+        sourceType: KnowledgeAuditSourceType.Manual,
+      });
+
+      // 让第一批在比较阶段深处抛错（排在队列里、尚未轮到后面的批次）。
+      const boom = vi.spyOn(store, 'listUnresolvedRelations').mockImplementationOnce(() => {
+        throw new Error('comparison exploded');
+      });
+      await expect(coordinator.runBatch(first.batchId)).resolves.toBeUndefined();
+      boom.mockRestore();
+
+      // 队列未被毒化：随后的新文件批次仍能正常跑完。
+      const second = await coordinator.submitBatch({
+        filePaths: [writeFile('second.md', '# 说明\n\n这里没有可提取的事实。')],
+        sourceType: KnowledgeAuditSourceType.Manual,
+      });
+      await coordinator.runBatch(second.batchId);
+      expect(store.getJob(second.jobIds[0])?.status).toBe(KnowledgeAuditStatus.ReadyForSelection);
+      expect(error).toHaveBeenCalled();
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  test('submitBatch enforces the batch size cap', async () => {    const files = Array.from({ length: 3 }, (_, i) => writeFile(`f${i}.md`, '内容'));
     await expect(
       coordinator.submitBatch({
         filePaths: files,
