@@ -518,6 +518,8 @@ export interface KnowledgeUploadResultItem {
   documentId?: string;
   /** 天判定为重复文件时视为成功复用。 */
   reused?: boolean;
+  /** 本地入库尊重用户删除而正常跳过；ok 为 true，但不计为成功添加。 */
+  skipped?: boolean;
   errorCode?: string;
   errorMessage?: string;
 }

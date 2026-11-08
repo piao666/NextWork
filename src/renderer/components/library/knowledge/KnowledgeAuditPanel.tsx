@@ -320,10 +320,12 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
     try {
       let okCount = 0;
       let failCount = 0;
+      let missingCount = 0;
       for (const [batchId, fileIds] of byBatch) {
         const result = await audit.addToLocal({ batchId, fileIds });
-        okCount += result.results.filter((item) => item.ok).length;
-        failCount += result.results.filter((item) => !item.ok).length;
+        okCount += result.results.filter((item) => item.ok && !item.skipped).length;
+        missingCount += result.results.filter((item) => !item.ok && item.errorCode === KnowledgeAuditErrorCode.FileMissing).length;
+        failCount += result.results.filter((item) => !item.ok && item.errorCode !== KnowledgeAuditErrorCode.FileMissing).length;
       }
       if (okCount > 0) {
         showToast(t('knowledgeAuditAddToLocalDone').replace('{count}', String(okCount)));
@@ -331,6 +333,9 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
       }
       if (failCount > 0) {
         showToast(t('knowledgeAuditAddToLocalPartialFail').replace('{count}', String(failCount)));
+      }
+      if (missingCount > 0) {
+        showToast(t('knowledgeAuditAddToLocalFilesMissing').replace('{count}', String(missingCount)));
       }
     } catch (error) {
       console.error('[KnowledgeAudit] failed to add selected documents to local knowledge:', error);
@@ -353,14 +358,18 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
     try {
       await audit.selectUploads({ batchId, selections: fileIds.map((jobId) => ({ jobId, selected: true })) });
       const result = await audit.addToLocal({ batchId, fileIds });
-      const okCount = result.results.filter((item) => item.ok).length;
-      const failCount = result.results.length - okCount;
+      const okCount = result.results.filter((item) => item.ok && !item.skipped).length;
+      const missingCount = result.results.filter((item) => !item.ok && item.errorCode === KnowledgeAuditErrorCode.FileMissing).length;
+      const failCount = result.results.filter((item) => !item.ok && item.errorCode !== KnowledgeAuditErrorCode.FileMissing).length;
       if (okCount > 0) {
         showToast(t('knowledgeAuditAddToLocalDone').replace('{count}', String(okCount)));
         onUploaded();
       }
       if (failCount > 0) {
         showToast(t('knowledgeAuditAddToLocalPartialFail').replace('{count}', String(failCount)));
+      }
+      if (missingCount > 0) {
+        showToast(t('knowledgeAuditAddToLocalFilesMissing').replace('{count}', String(missingCount)));
       }
     } catch (error) {
       console.error('[KnowledgeAudit] failed to add selected documents to local knowledge:', error);

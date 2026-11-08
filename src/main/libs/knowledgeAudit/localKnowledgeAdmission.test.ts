@@ -25,8 +25,8 @@ describe('audit to local knowledge admission', () => {
     fs.writeFileSync(filePath, content);
     return filePath;
   };
-  const run = async (filePaths: string[]) => {
-    const batch = await coordinator.submitBatch({ filePaths, sourceType: KnowledgeAuditSourceType.Manual });
+  const run = async (filePaths: string[], sourceType: KnowledgeAuditSourceType = KnowledgeAuditSourceType.Manual) => {
+    const batch = await coordinator.submitBatch({ filePaths, sourceType });
     await coordinator.runBatch(batch.batchId);
     return batch;
   };
@@ -46,6 +46,7 @@ describe('audit to local knowledge admission', () => {
     vi.clearAllMocks();
   });
   afterEach(() => {
+    vi.restoreAllMocks();
     localKnowledge.dispose();
     db.close();
     fs.rmSync(root, { recursive: true, force: true });
@@ -83,6 +84,112 @@ describe('audit to local knowledge admission', () => {
     expect(upload).not.toHaveBeenCalled();
   });
 
+  test.each([KnowledgeAuditSourceType.AgentGenerated, KnowledgeAuditSourceType.AgentModified])(
+    'removed unchanged %s output is skipped without errors or recovery retries', async (sourceType) => {
+      const source = write('agent.md', '# 水果\n\n苹果很好吃。');
+      await run([source], sourceType);
+      localKnowledge.removeDocument(localKnowledge.getState().documents[0].id);
+      const addFiles = vi.spyOn(localKnowledge, 'addFiles');
+      const errorLog = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+      const { jobIds } = await run([source], sourceType);
+      const job = store.getJob(jobIds[0])!;
+      expect(job.errorCode).toBeUndefined();
+      expect(job.errorMessage).toBeUndefined();
+      expect(job.status).toBe(KnowledgeAuditStatus.Cancelled);
+      expect(job.localDocumentId).toBeUndefined();
+      expect(isKnowledgeAuditInboxJob(job)).toBe(false);
+      expect(changed).toHaveBeenCalledWith({
+        jobId: job.jobId, batchId: job.batchId, status: KnowledgeAuditStatus.Cancelled,
+      });
+      expect(localKnowledge.getState().documents).toHaveLength(0);
+      expect(addFiles).toHaveBeenCalledTimes(1);
+      expect(errorLog).not.toHaveBeenCalled();
+
+      await coordinator.resumePendingJobs();
+      coordinator.reconcileAfterDeletion();
+      expect(addFiles).toHaveBeenCalledTimes(1);
+      expect(localKnowledge.getState().documents).toHaveLength(0);
+      expect(upload).not.toHaveBeenCalled();
+      errorLog.mockRestore();
+    },
+  );
+
+  test.each([KnowledgeAuditSourceType.Manual, KnowledgeAuditSourceType.AgentModified])(
+    'a skipped file can be submitted again as %s after manual re-add or content change', async (sourceType) => {
+      const source = write('agent.md', '# 水果\n\n苹果很好吃。');
+      await run([source], KnowledgeAuditSourceType.AgentGenerated);
+      localKnowledge.removeDocument(localKnowledge.getState().documents[0].id);
+      const skipped = await run([source], KnowledgeAuditSourceType.AgentGenerated);
+      expect(store.getJob(skipped.jobIds[0])?.status).toBe(KnowledgeAuditStatus.Cancelled);
+
+      if (sourceType === KnowledgeAuditSourceType.AgentModified) {
+        fs.writeFileSync(source, '# 旅行\n\n这里记录出游的见闻。');
+      }
+      const { jobIds } = await run([source], sourceType);
+      const documents = localKnowledge.getState().documents;
+      expect(documents).toHaveLength(1);
+      expect(store.getJob(jobIds[0])?.localDocumentId).toBe(documents[0].id);
+      expect(fs.readFileSync(documents[0].filePath, 'utf8')).toBe(fs.readFileSync(source, 'utf8'));
+      expect(store.getJob(skipped.jobIds[0])?.status).toBe(KnowledgeAuditStatus.Cancelled);
+      expect(upload).not.toHaveBeenCalled();
+    },
+  );
+
+  test('recovery clears legacy admission errors when an unchanged removed file is suppressed', async () => {
+    const source = write('agent.md', '# 水果\n\n苹果很好吃。');
+    const first = await run([source], KnowledgeAuditSourceType.AgentGenerated);
+    localKnowledge.removeDocument(localKnowledge.getState().documents[0].id);
+    const job = store.createJob({
+      batchId: 'legacy-removed', ownerScope: 'owner', filePath: source, fileName: 'agent.md',
+      fileHash: store.getJob(first.jobIds[0])!.fileHash, sourceType: KnowledgeAuditSourceType.AgentGenerated,
+    });
+    store.updateJob(job.jobId, {
+      status: KnowledgeAuditStatus.ReadyForSelection,
+      errorCode: KnowledgeAuditErrorCode.LocalAdmissionFailed, errorMessage: 'Previous admission failed.',
+    });
+    await coordinator.resumePendingJobs();
+    expect(store.getJob(job.jobId)).toMatchObject({
+      status: KnowledgeAuditStatus.Cancelled, errorCode: undefined, errorMessage: undefined,
+    });
+    expect(localKnowledge.getState().documents).toHaveLength(0);
+  });
+
+  test('explicit admission respects removal even when another source has an identical copy', async () => {
+    const content = '# 水果\n\n苹果很好吃。';
+    const source = write('agent.md', content);
+    await run([source], KnowledgeAuditSourceType.AgentGenerated);
+    localKnowledge.removeDocument(localKnowledge.getState().documents[0].id);
+    const other = await run([write('other.md', content)]);
+    const existingId = store.getJob(other.jobIds[0])!.localDocumentId;
+    const job = store.createJob({
+      batchId: 'selected-removed', ownerScope: 'owner', filePath: source, fileName: 'agent.md',
+      fileHash: createHash('sha256').update(content).digest('hex'), sourceType: KnowledgeAuditSourceType.AgentGenerated,
+    });
+    store.updateJob(job.jobId, { status: KnowledgeAuditStatus.ReadyForSelection });
+    coordinator.setSelection(job.jobId, true);
+
+    const result = await coordinator.addToLocal({ batchId: job.batchId, fileIds: [job.jobId] });
+    expect(result.results).toEqual([{ fileId: job.jobId, ok: true, skipped: true }]);
+    expect(store.getJob(job.jobId)).toMatchObject({
+      status: KnowledgeAuditStatus.Cancelled, selected: false, localDocumentId: undefined, errorCode: undefined,
+    });
+    expect(localKnowledge.getState().documents.map((doc) => doc.id)).toEqual([existingId]);
+    expect(upload).not.toHaveBeenCalled();
+  });
+
+  test('ordinary Agent content deduplication still binds the existing copy instead of cancelling', async () => {
+    const content = '# 水果\n\n苹果很好吃。';
+    const first = await run([write('first.md', content)], KnowledgeAuditSourceType.AgentGenerated);
+    const duplicate = await run([write('duplicate.md', content)], KnowledgeAuditSourceType.AgentGenerated);
+    expect(localKnowledge.getState().documents).toHaveLength(1);
+    expect(store.getJob(duplicate.jobIds[0])).toMatchObject({
+      status: KnowledgeAuditStatus.ReadyForSelection,
+      localDocumentId: store.getJob(first.jobIds[0])!.localDocumentId,
+      errorCode: undefined,
+    });
+  });
+
   test('conflicting files stay outside the tree until selected and admitted, without cloud upload', async () => {
     const a = write('a.md', '# 规范\n\n生产环境接口超时时间为30秒。');
     const b = write('b.md', '# 规范\n\n生产环境接口超时时间为60秒。');
@@ -99,6 +206,23 @@ describe('audit to local knowledge admission', () => {
     expect(localKnowledge.getState().documents.map((doc) => doc.name)).toEqual(['a.md']);
     expect(isKnowledgeAuditInboxJob(store.getJob(jobIds[0])!)).toBe(false);
     expect(isKnowledgeAuditInboxJob(store.getJob(jobIds[1])!)).toBe(true);
+    expect(upload).not.toHaveBeenCalled();
+  });
+
+  test('a source deleted after selection returns FileMissing without blocking the other selected document', async () => {
+    const missing = write('missing.md', '# 规范\n\n生产环境接口超时时间为30秒。');
+    const available = write('available.md', '# 规范\n\n生产环境接口超时时间为60秒。');
+    const { batchId, jobIds } = await run([missing, available]);
+    const relation = store.listRelations({ ownerScope: 'owner', batchId })[0];
+    coordinator.resolveRelation(relation.relationId, KnowledgeDecisionAction.KeepBoth);
+    for (const jobId of jobIds) coordinator.setSelection(jobId, true);
+    fs.unlinkSync(missing);
+
+    const result = await coordinator.addToLocal({ batchId, fileIds: jobIds });
+    expect(result.results[0]).toMatchObject({ fileId: jobIds[0], ok: false, errorCode: KnowledgeAuditErrorCode.FileMissing });
+    expect(result.results[1]).toEqual({ fileId: jobIds[1], ok: true });
+    expect(localKnowledge.getState().documents.map((doc) => doc.name)).toEqual(['available.md']);
+    expect(store.getJob(jobIds[0])?.localDocumentId).toBeUndefined();
     expect(upload).not.toHaveBeenCalled();
   });
 

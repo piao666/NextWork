@@ -237,8 +237,8 @@ export interface UpdateJobInput {
   parseCoverage?: number;
   parserVersion?: string;
   detectionTruncated?: boolean;
-  errorCode?: string;
-  errorMessage?: string;
+  errorCode?: string | null;
+  errorMessage?: string | null;
 }
 
 export interface HistoryDocumentRow {

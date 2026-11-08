@@ -216,8 +216,10 @@ export interface LocalKbModelConfigStatus {
 
 export interface LocalKbAddResult {
   added: number;
-  /** 已在本地知识库里（同名同大小）而跳过的文件数。 */
+  /** 因内容重复或尊重用户删除而跳过的文件数。 */
   skipped: number;
+  /** 被用户删除且内容未变的 Agent 来源路径；属于 skipped，不是复制失败。无此类跳过时省略。 */
+  skippedRemovedPaths?: string[];
   /** 不支持的格式或读不了的文件名。 */
   failed: string[];
 }

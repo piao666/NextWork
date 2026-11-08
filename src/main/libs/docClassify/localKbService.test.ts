@@ -117,13 +117,25 @@ interface Harness {
   waitJobEnd: () => Promise<LocalKbJob>;
 }
 
+/** Auto-collect is off by default; turn it on in state.json before the service loads it. */
+function enableAutoSync(rootDir: string): void {
+  const file = path.join(rootDir, 'state.json');
+  const saved = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
+  saved.settings = { ...DEFAULT_LOCAL_KB_SETTINGS, ...saved.settings, autoSync: true };
+  fs.mkdirSync(rootDir, { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(saved));
+}
+
 function makeService(opts: {
   rootDir?: string;
   modelConfig?: () => DocClassifyModelConfig | null;
   listLocalArtifacts?: () => LocalArtifactSource[];
   timing?: Partial<LocalKbTiming>;
+  /** Defaults to on when local artifacts are fed in: those tests are about auto-collect. */
+  autoSync?: boolean;
 } = {}): Harness {
   const rootDir = opts.rootDir ?? tmpDir('localkb-root-');
+  if (opts.autoSync ?? Boolean(opts.listLocalArtifacts)) enableAutoSync(rootDir);
   const chat = new FakeChat();
   const embed = new FakeEmbed();
   const jobs: Array<LocalKbJob | null> = [];
@@ -604,6 +616,18 @@ describe('auto placement', () => {
 });
 
 describe('auto-sync of local artifacts', () => {
+  test('is off by default: artifacts reach the knowledge base only through addFiles', () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    const src = tmpDir('localkb-src-');
+    const [a] = writeSources(src, { 'a.md': '一' });
+    const h = makeService({ listLocalArtifacts: () => asArtifacts([a]), autoSync: false });
+    expect(h.service.getState().settings.autoSync).toBe(false);
+    h.service.start();
+    vi.advanceTimersByTime(90_000);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(h.service.getState().documents).toHaveLength(0);
+  });
+
   test('adds new readable artifacts at start and every 30 seconds, deduplicated by source path', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
     const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
@@ -761,6 +785,36 @@ describe('removal marks', () => {
     h.service.removeDocument(docByName(h, 'a.md').id);
 
     expect(h.service.addFiles([a])).toEqual({ added: 1, skipped: 0, failed: [] });
+    expect(docByName(h, 'a.md').origin).toBe(LocalKbDocOrigin.User);
+    expect(readSaved(h.rootDir)).toMatchObject({ removedSourcePaths: [], removedSourceHashes: {} });
+  });
+
+  test('agent output added through addFiles stays out after removal until its content changes', () => {
+    const src = tmpDir('localkb-src-');
+    const [a] = writeSources(src, { 'a.md': '第一版' });
+    const h = makeService();
+    const byAgent = () => LocalKbDocOrigin.Agent;
+    expect(h.service.addFiles([a], byAgent).added).toBe(1);
+    h.service.removeDocument(docByName(h, 'a.md').id);
+
+    expect(h.service.addFiles([a], byAgent)).toEqual({ added: 0, skipped: 1, skippedRemovedPaths: [a], failed: [] });
+    expect(h.service.getState().documents).toHaveLength(0);
+    expect(readSaved(h.rootDir).removedSourcePaths).toEqual([a]);
+
+    fs.writeFileSync(a, 'AI 改过的第二版');
+    expect(h.service.addFiles([a], byAgent).added).toBe(1);
+    expect(docByName(h, 'a.md').origin).toBe(LocalKbDocOrigin.Agent);
+    expect(readSaved(h.rootDir)).toMatchObject({ removedSourcePaths: [], removedSourceHashes: {} });
+  });
+
+  test('a removed agent file the user adds by hand comes back', () => {
+    const src = tmpDir('localkb-src-');
+    const [a] = writeSources(src, { 'a.md': '一' });
+    const h = makeService();
+    h.service.addFiles([a], () => LocalKbDocOrigin.Agent);
+    h.service.removeDocument(docByName(h, 'a.md').id);
+
+    expect(h.service.addFiles([a], () => LocalKbDocOrigin.User).added).toBe(1);
     expect(docByName(h, 'a.md').origin).toBe(LocalKbDocOrigin.User);
     expect(readSaved(h.rootDir)).toMatchObject({ removedSourcePaths: [], removedSourceHashes: {} });
   });

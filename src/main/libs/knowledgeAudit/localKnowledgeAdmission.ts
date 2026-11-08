@@ -98,6 +98,13 @@ export class LocalKnowledgeAdmission {
       const origin = job.sourceType === KnowledgeAuditSourceType.Manual ? LocalKbDocOrigin.User : LocalKbDocOrigin.Agent;
       const result = localKnowledge.addFiles([source], () => origin);
       if (result.failed.length > 0) throw new Error('Failed to copy the checked document into the local knowledge base.');
+      if (result.skippedRemovedPaths?.includes(source)) {
+        // Respect deletion as a terminal skip, not a failed copy or content deduplication.
+        store.updateJob(job.jobId, { status: KnowledgeAuditStatus.Cancelled, errorCode: null, errorMessage: null });
+        store.setSelection(job.jobId, false);
+        this.notify({ ...job, status: KnowledgeAuditStatus.Cancelled });
+        return { fileId: job.jobId, ok: true, skipped: true };
+      }
       const copy = localKnowledge.getState().documents.find((doc) => doc.contentHash === contentHash);
       if (!copy || createHash('sha256').update(fs.readFileSync(copy.filePath)).digest('hex') !== job.fileHash) {
         throw new Error('The local knowledge copy does not match the checked document.');

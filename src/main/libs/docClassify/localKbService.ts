@@ -9,7 +9,7 @@
  * 分类算法在 ./core（由预研原型改写，输入输出见 core/organize.ts、core/place.ts）。
  *
  * 后台行为：
- *   - 自动收录：settings.autoSync 开着时，启动时和之后每 30 秒查一次资料库「本地产物」，
+ *   - 自动收录（默认关）：settings.autoSync 开着时，启动时和之后每 30 秒查一次资料库「本地产物」，
  *     把还没收录过、能读正文的文件复制进来（按来源路径判重）。用户移除过的不再收，除非内容和移除时不同
  *     （AI 又改过）；手动「添加文档」加同一个文件时去掉移除记录。收进来的按本地产物表的 origin 记谁产生的。
  *   - 自动归位：settings.autoPlace 开着、整理过、模型配置可用、没有任务在跑时，加了新文档 3 秒后自动归位；
@@ -66,7 +66,8 @@ const MAX_FILES_PER_ADD = 2000;
 /** 读正文时每读几篇推一次进度（每篇都推会把整份状态发几百次）。 */
 const READ_PROGRESS_EMIT_EVERY = 10;
 
-export const DEFAULT_LOCAL_KB_SETTINGS: LocalKbSettings = { autoSync: true, autoPlace: true };
+/** 自动收录默认关：文档先过冲突检查，放行的由冲突检查侧调 addFiles 加入，不直接从本地产物收。 */
+export const DEFAULT_LOCAL_KB_SETTINGS: LocalKbSettings = { autoSync: false, autoPlace: true };
 
 export interface LocalKbTiming {
   /** 加了新文档后等多久自动归位。 */
@@ -215,6 +216,7 @@ export class LocalKbService {
   /**
    * 复制文件进本地知识库；传文件夹时递归收集里面支持的文档。加进来了才存盘、推送，并排自动归位。
    * originOf 给出谁产生的，默认是用户自己加的。
+   * 用户加的照常加入，并清掉移除标记；agent 产生的按删除规则处理：用户移除过、内容没变的跳过，内容变了才重新收。
    */
   addFiles(paths: string[], originOf?: (sourcePath: string) => LocalKbDocOrigin): LocalKbAddResult {
     return this.addFilesWithFailures(paths, originOf).result;
@@ -234,6 +236,13 @@ export class LocalKbService {
     for (const src of files) {
       try {
         const st = fs.statSync(src);
+        const origin = originOf(src);
+        // Agent output the user removed stays out until its content changes; only a manual add brings it back.
+        if (origin === LocalKbDocOrigin.Agent && removed.has(src) && !this.removedSourceChanged(src, st)) {
+          result.skipped += 1;
+          (result.skippedRemovedPaths ??= []).push(src);
+          continue;
+        }
         const baseName = path.basename(src);
         // Same content already here (any name, any source folder): skip.
         const contentHash = hashFile(src);
@@ -256,7 +265,7 @@ export class LocalKbService {
           sizeBytes: st.size,
           contentHash,
           addedAt: Date.now(),
-          origin: originOf(src),
+          origin,
           status: LocalKbDocStatus.New,
           eventId: null,
           type: '',
