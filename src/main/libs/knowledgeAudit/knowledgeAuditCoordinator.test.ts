@@ -13,6 +13,7 @@ import {
 } from '../../../shared/knowledgeAudit/constants';
 import { type TianwenConfig, type TianwenUploadResult } from '../../../shared/tianwen/constants';
 import { KnowledgeAuditCoordinator } from './knowledgeAuditCoordinator';
+import type { KnowledgeExtractionModelClient } from './knowledgeExtractionModelClient';
 import { extractDocumentKnowledge } from './localKnowledgeExtractor';
 import { initializeKnowledgeAuditTables,KnowledgeAuditStore } from './localKnowledgeStore';
 
@@ -298,6 +299,58 @@ describe('knowledgeAuditCoordinator', () => {
       .find((row) => row.fileId === result.jobIds[0]);
     expect(history?.knowledge.summary).toMatch(/^custom:/);
     expect(store.getJob(result.jobIds[0])?.status).toBe(KnowledgeAuditStatus.ReadyForSelection);
+  });
+
+  test('default extractor uses the injected model client and marks extractionMode=model', async () => {
+    const coordinatorWithModelExtraction = new KnowledgeAuditCoordinator({
+      store,
+      getTianwenConfig: () => tianwenConfig,
+      getOwnerScope: () => 'user-a',
+      uploadFileToKb: async (): Promise<TianwenUploadResult> => ({ success: true, documentId: 'doc-1' }),
+      notifyChanged: () => undefined,
+      // 不注入 extractor：走默认的 ModelKnowledgeExtractor + 注入的模型客户端。
+      extractionModelClient: {
+        extract: async () => ({
+          summary: '模型摘要',
+          keywords: ['模型关键词'],
+          entities: [],
+          claims: [
+            {
+              claimId: 'claim-llm-0',
+              subject: '接口',
+              predicate: '超时时间',
+              value: 60,
+              unit: '秒',
+              polarity: 'positive',
+              evidence: [
+                {
+                  evidenceId: 'ev-llm-0-0',
+                  fileId: 'file-1',
+                  text: '接口超时时间为60秒',
+                  evidenceType: 'body',
+                },
+              ],
+              confidence: 0.9,
+            },
+          ],
+          extractionConfidence: 0.9,
+        }),
+      } as unknown as KnowledgeExtractionModelClient,
+    });
+
+    const filePath = writeFile('model.md', '# 规范\n\n接口超时时间为60秒。');
+    const result = await coordinatorWithModelExtraction.submitBatch({
+      filePaths: [filePath],
+      sourceType: KnowledgeAuditSourceType.Manual,
+    });
+    await coordinatorWithModelExtraction.runBatch(result.batchId);
+
+    const history = store
+      .listHistoryDocuments({ ownerScope: 'user-a' })
+      .find((row) => row.fileId === result.jobIds[0]);
+    expect(history?.knowledge.extractionMode).toBe('model');
+    expect(history?.knowledge.summary).toBe('模型摘要');
+    expect(history?.knowledge.claims).toHaveLength(1);
   });
 
   test('submitBatch enforces the batch size cap', async () => {

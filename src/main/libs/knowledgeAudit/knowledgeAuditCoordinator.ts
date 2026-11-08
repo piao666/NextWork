@@ -38,9 +38,10 @@ import { type TianwenConfig, type TianwenUploadResult } from '../../../shared/ti
 import type { KnowledgeAuditModelClient, ModelJudgeInput } from './knowledgeAuditModelClient';
 import { excludeUnchangedAdmittedFiles } from './knowledgeAuditSubmission';
 import { KnowledgeConflictDecision } from './knowledgeConflictDecision';
+import type { KnowledgeExtractionModelClient } from './knowledgeExtractionModelClient';
 import {
   type KnowledgeExtractor,
-  RuleKnowledgeExtractor,
+  ModelKnowledgeExtractor,
 } from './knowledgeExtractor';
 import { judgeClaimPair } from './localConflictJudge';
 import { isSupportedKnowledgeAuditFile, parseLocalDocument } from './localDocumentParser';
@@ -68,10 +69,15 @@ export interface KnowledgeAuditCoordinatorDeps {
    */
   modelClient?: KnowledgeAuditModelClient | null;
   /**
-   * 知识提取能力（§5.2/§8）。缺省 = 纯规则提取器；
-   * 外部可注入自定义实现（如模型/混合提取），协调器只依赖接口。
+   * 知识提取能力（§5.2/§8）。缺省 = 模型提取器；
+   * 外部可注入自定义实现（如纯规则或测试替身），协调器只依赖接口。
    */
   extractor?: KnowledgeExtractor | null;
+  /**
+   * 模型结构化提取客户端（§5.2/§14.2）。缺省 = 无模型配置，
+   * 模型提取器自动降级规则；模型不可用/超时/非 JSON 时同样降级（§18）。
+   */
+  extractionModelClient?: KnowledgeExtractionModelClient | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -194,7 +200,10 @@ export class KnowledgeAuditCoordinator {
   private readonly conflictDecision: KnowledgeConflictDecision;
 
   constructor(private readonly deps: KnowledgeAuditCoordinatorDeps) {
-    this.extractor = deps.extractor ?? new RuleKnowledgeExtractor();
+    // 默认提取器：模型为主（model 模式），模型不可用/超时/非 JSON 时
+    // 由 ModelKnowledgeExtractor 自动降级规则（§18），extractionMode 如实标注。
+    this.extractor = deps.extractor
+      ?? new ModelKnowledgeExtractor({ modelClient: deps.extractionModelClient ?? null });
     this.admission = new LocalKnowledgeAdmission(deps);
     this.conflictDecision = new KnowledgeConflictDecision({
       store: deps.store,

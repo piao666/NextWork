@@ -370,6 +370,7 @@ import {
   isKnownPackageKimiK3ModelId,
   resolveAllEnabledProviderConfigs,
   resolveCurrentApiConfig,
+  resolveKnowledgeAuditModelId,
   resolveRawApiConfig,
   type ServerModelMetadata,
   type ServerModelMetadataInput,
@@ -472,6 +473,7 @@ import {
 import { getKeyfromAttribution, initializeKeyfromAttribution } from './libs/keyfromAttribution';
 import { KnowledgeAuditCoordinator } from './libs/knowledgeAudit/knowledgeAuditCoordinator';
 import { KnowledgeAuditModelClient } from './libs/knowledgeAudit/knowledgeAuditModelClient';
+import { KnowledgeExtractionModelClient } from './libs/knowledgeAudit/knowledgeExtractionModelClient';
 import { KnowledgeAuditStore } from './libs/knowledgeAudit/localKnowledgeStore';
 import { migrateLegacyWorkingDirectories } from './libs/legacyWorkingDirectoriesMigration';
 import { LibraryThumbnailRenderer } from './libs/libraryThumbnailRenderer';
@@ -19383,26 +19385,44 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     const libraryLocalStore = new LibraryLocalStore(
       store.getDatabase(),
     );
-    // 入云审计模型裁决的模型解析（开发方案 §3 client_orchestrated：复用
+    // 入云审计模型裁决/提取的模型解析（开发方案 §3 client_orchestrated：复用
     // NextWork 已配置模型，内容只发给模型服务，不发给天问）：
-    // 1) 计费套餐本地 token 代理 + 固定裁决模型 deepseek-v4.1-flash（主线
-    //    flash 级，出干净 JSON；对齐 classify 的“路由基础设施不跟 agent
-    //    模型漂移”纪律，env KNOWLEDGE_AUDIT_JUDGE_MODEL 可覆盖）；
-    // 2) 退回用户/企业自配 provider（enabled + apiKey）；
+    // 1) 计费套餐本地 token 代理 + 服务端清单里的文本模型（对齐 classify 的
+    //    "路由基础设施不跟 agent 模型漂移"纪律；env KNOWLEDGE_AUDIT_JUDGE_MODEL /
+    //    KNOWLEDGE_AUDIT_EXTRACT_MODEL 可覆盖，覆盖值直接交给代理，不校验清单）；
+    //    默认首选 `deepseek-v4.1-flash` 的同族模型，清单里没有时按聊天 auto 模式的
+    //    实时候选链（fast/default 档在前，其次 strong）自动选一个还在清单里的模型，
+    //    避免模型列表变更后整条链路静默降级；
+    // 2) 退回用户/企业自配 provider（enabled + apiKey），用其真实配置的模型；
     // 3) 都没有 → null（协调器降级纯规则）。
+    const resolveKnowledgeAuditAutoCandidates = (): string[] => {
+      const available = getAutoFailoverAvailableModelIds();
+      if (!available || available.size === 0) return [];
+      // 复用聊天 auto 的候选链：与 resolveCoworkRunModelRef/failover 同一份实时清单过滤，
+      // 跳过能力证伪的模型（resolveNextAutoFailoverModel 内部已处理）。
+      const candidates = [
+        resolveNextAutoFailoverModel({ tier: 'default', triedModels: [], availableModelIds: available }),
+        resolveNextAutoFailoverModel({ tier: 'strong', triedModels: [], availableModelIds: available }),
+      ];
+      return candidates.filter((id): id is string => Boolean(id));
+    };
     const getKnowledgeAuditModelConfig = ():
       | { baseUrl: string; apiKey: string; model: string }
       | null => {
-      const preferredModel = (process.env.KNOWLEDGE_AUDIT_JUDGE_MODEL || '').trim()
-        || 'deepseek-v4.1-flash';
+      const overrideModel = (
+        process.env.KNOWLEDGE_AUDIT_JUDGE_MODEL
+        || process.env.KNOWLEDGE_AUDIT_EXTRACT_MODEL
+        || ''
+      ).trim();
       const proxyPort = getOpenClawTokenProxyPort();
       if (proxyPort) {
-        const inCatalog = getAllServerModelMetadata().some(
-          (model) => model.modelId === preferredModel,
-        );
-        if (inCatalog) {
+        // 服务端清单里挑一个文本模型；硬编码首选不在清单时按聊天 auto 候选链兜底，
+        // 避免整条模型链路静默降级为纯规则。
+        const model = overrideModel
+          || resolveKnowledgeAuditModelId('deepseek-v4.1-flash', resolveKnowledgeAuditAutoCandidates());
+        if (model) {
           // token 代理自动注入鉴权，无需 apiKey。
-          return { baseUrl: `http://127.0.0.1:${proxyPort}/v1`, apiKey: '', model: preferredModel };
+          return { baseUrl: `http://127.0.0.1:${proxyPort}/v1`, apiKey: '', model };
         }
       }
       try {
@@ -19410,7 +19430,7 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
         const appConfig = getStore().get<{ providers?: Record<string, ProviderConfigLike>; api?: { key?: string; baseUrl?: string }; model?: { defaultModel?: string } }>('app_config');
         for (const provider of Object.values(appConfig?.providers ?? {})) {
           if (provider?.enabled && provider.apiKey && provider.baseUrl) {
-            const model = preferredModel
+            const model = overrideModel
               || provider.models?.[0]?.id
               || appConfig?.model?.defaultModel
               || '';
@@ -19418,7 +19438,7 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
           }
         }
         if (appConfig?.api?.key && appConfig.api.baseUrl) {
-          const model = preferredModel || appConfig.model?.defaultModel || '';
+          const model = overrideModel || appConfig.model?.defaultModel || '';
           if (model) return { baseUrl: appConfig.api.baseUrl, apiKey: appConfig.api.key, model };
         }
       } catch (error) {
@@ -19439,6 +19459,13 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       // 模型结构化裁决（§10.4）：复用 NextWork 已配置模型；配置不可用时
       // client 返回 null，协调器自动降级纯规则（§18）。
       modelClient: new KnowledgeAuditModelClient({
+        getModelConfig: getKnowledgeAuditModelConfig,
+        fetchFn: ((input: string | URL | Request, init?: RequestInit) =>
+          net.fetch(input.toString(), init as RequestInit & { signal?: AbortSignal })) as unknown as typeof fetch,
+      }),
+      // 模型结构化提取（§5.2/§14.2，默认提取器）：同一模型配置；不可用时
+      // 提取器自动降级规则，extractionMode 如实标注。
+      extractionModelClient: new KnowledgeExtractionModelClient({
         getModelConfig: getKnowledgeAuditModelConfig,
         fetchFn: ((input: string | URL | Request, init?: RequestInit) =>
           net.fetch(input.toString(), init as RequestInit & { signal?: AbortSignal })) as unknown as typeof fetch,

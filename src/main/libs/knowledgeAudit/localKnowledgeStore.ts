@@ -21,10 +21,18 @@ import {
   type KnowledgeConflictKeepChoice,
   type KnowledgeDecisionAction,
   type KnowledgeEvidenceView,
+  KnowledgeExtractionMode,
   type KnowledgeJudgeRecommendation,
   KnowledgeRelationType,
   type LocalDocumentKnowledge,
 } from '../../../shared/knowledgeAudit/constants';
+
+/** 历史事实缓存回读时的提取方式校验：未知/缺失按规则口径回退。 */
+const EXTRACTION_MODES = new Set<string>(Object.values(KnowledgeExtractionMode));
+const readExtractionMode = (value: unknown): KnowledgeExtractionMode =>
+  typeof value === 'string' && EXTRACTION_MODES.has(value)
+    ? (value as KnowledgeExtractionMode)
+    : KnowledgeExtractionMode.Rules;
 
 // ---------------------------------------------------------------------------
 // 表结构（开发方案 §13.1-§13.4）
@@ -77,6 +85,8 @@ export const initializeKnowledgeAuditTables = (db: Database.Database): void => {
         keywords_json TEXT NOT NULL,
         entities_json TEXT NOT NULL,
         claims_json TEXT NOT NULL,
+        extraction_mode TEXT NOT NULL DEFAULT 'rules',
+        extraction_confidence REAL NOT NULL DEFAULT 0.6,
         uploaded INTEGER NOT NULL DEFAULT 0,
         tianwen_document_id TEXT,
         extracted_at INTEGER NOT NULL,
@@ -158,6 +168,14 @@ export const initializeKnowledgeAuditTables = (db: Database.Database): void => {
     const relationColumns = db.pragma('table_info(knowledge_audit_relations)') as Array<{ name: string }>;
     if (!relationColumns.some((column) => column.name === 'keep_choice')) {
       db.exec('ALTER TABLE knowledge_audit_relations ADD COLUMN keep_choice TEXT');
+    }
+    // 旧库的历史事实缓存没有提取方式/置信度列，补列后旧行按规则口径回退。
+    const documentColumns = db.pragma('table_info(knowledge_local_documents)') as Array<{ name: string }>;
+    if (!documentColumns.some((column) => column.name === 'extraction_mode')) {
+      db.exec("ALTER TABLE knowledge_local_documents ADD COLUMN extraction_mode TEXT NOT NULL DEFAULT 'rules'");
+    }
+    if (!documentColumns.some((column) => column.name === 'extraction_confidence')) {
+      db.exec('ALTER TABLE knowledge_local_documents ADD COLUMN extraction_confidence REAL NOT NULL DEFAULT 0.6');
     }
     // Legacy mirrored upserts replaced the payload but kept the original directional IDs.
     // Only repair unresolved batch peers with distinct names proving the reverse direction.
@@ -517,8 +535,9 @@ export class KnowledgeAuditStore {
           file_id, owner_scope, tenant_id, knowledge_base_id,
           file_path, file_name, file_hash, file_mtime_ms, title,
           summary, keywords_json, entities_json, claims_json,
+          extraction_mode, extraction_confidence,
           uploaded, tianwen_document_id, extracted_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(file_id) DO UPDATE SET
           owner_scope = excluded.owner_scope,
           tenant_id = excluded.tenant_id,
@@ -532,6 +551,8 @@ export class KnowledgeAuditStore {
           keywords_json = excluded.keywords_json,
           entities_json = excluded.entities_json,
           claims_json = excluded.claims_json,
+          extraction_mode = excluded.extraction_mode,
+          extraction_confidence = excluded.extraction_confidence,
           uploaded = excluded.uploaded,
           tianwen_document_id = excluded.tianwen_document_id,
           updated_at = excluded.updated_at`,
@@ -550,6 +571,8 @@ export class KnowledgeAuditStore {
         JSON.stringify(input.knowledge.keywords),
         JSON.stringify(input.knowledge.entities),
         JSON.stringify(input.knowledge.claims),
+        input.knowledge.extractionMode,
+        input.knowledge.extractionConfidence,
         input.uploaded ? 1 : 0,
         input.tianwenDocumentId ?? null,
         input.knowledge.extractedAt,
@@ -855,8 +878,8 @@ export class KnowledgeAuditStore {
       keywords: parseJson<string[]>(String(row.keywords_json), []),
       entities: parseJson<LocalDocumentKnowledge['entities']>(String(row.entities_json), []),
       claims: parseJson<LocalDocumentKnowledge['claims']>(String(row.claims_json), []),
-      extractionMode: 'rules',
-      extractionConfidence: 0.6,
+      extractionMode: readExtractionMode(row.extraction_mode),
+      extractionConfidence: typeof row.extraction_confidence === 'number' ? row.extraction_confidence : 0.6,
       extractedAt: Number(row.extracted_at),
     };
     return {
