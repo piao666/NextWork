@@ -241,6 +241,8 @@ export type L3Decision = {
   strong: boolean;
   /** 台账用：四规则的主因；shadow 下即使 strong 来自旧词表也照记新规则的命中。 */
   ruleId: L3RuleId | null;
+  /** 台账用：四规则命中的稳定证据码（不含用户原文）；off 模式或未命中为空数组。 */
+  evidenceCodes: string[];
   mode: L3Mode;
 };
 
@@ -250,10 +252,10 @@ export function decideL3(
   options: { mode?: L3Mode; legacy: (prompt: string) => boolean },
 ): L3Decision {
   const mode = options.mode ?? resolveL3Mode();
-  if (mode === 'off') return { strong: false, ruleId: null, mode };
+  if (mode === 'off') return { strong: false, ruleId: null, evidenceCodes: [], mode };
   const evidence = evaluateL3Evidence({ prompt });
   if (mode === 'shadow') {
-    return { strong: options.legacy(prompt), ruleId: evidence.ruleId, mode };
+    return { strong: options.legacy(prompt), ruleId: evidence.ruleId, evidenceCodes: evidence.evidenceCodes, mode };
   }
-  return { strong: evidence.strong, ruleId: evidence.ruleId, mode };
+  return { strong: evidence.strong, ruleId: evidence.ruleId, evidenceCodes: evidence.evidenceCodes, mode };
 }

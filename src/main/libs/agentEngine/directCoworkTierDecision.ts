@@ -105,3 +105,56 @@ export function tierSourceToLedgerVia(
       return 'engine-route';
   }
 }
+
+import type { L3Decision, L3Evidence } from './directCoworkL3Rules';
+import { L3_POLICY_VERSION } from './directCoworkL3Rules';
+import type { RoutingLedgerEntry } from './routingLedger';
+import { ROUTING_POLICY_VERSION } from './routingLedger';
+
+/**
+ * B5：把 B1–B4 的结论折成台账的分层字段。Engine 与 Direct 两个写入点共用这一个
+ * 函数，口径不会漂移。全部字段都是可选追加，不碰旧字段。
+ */
+export function buildTierLedgerFields(input: {
+  decision: TierDecision;
+  l1RuleHit: boolean;
+  l1TierFloor: 'strong' | null;
+  hasClassification: boolean;
+  l3: L3Decision;
+  l3Evidence?: Pick<L3Evidence, 'evidenceCodes'> | null;
+  /** 本轮是否真的换了模型。 */
+  upgradeApplied: boolean;
+  /** 方向闸是否拦下了本次升档申请。 */
+  directionGateBlocked: boolean;
+  /** 是否拿到了可升档的目标模型。 */
+  hasUpgradeTarget: boolean;
+}): Pick<
+  RoutingLedgerEntry,
+  | 'routingPolicyVersion'
+  | 'tierRequested'
+  | 'tierDecisionSource'
+  | 'l1TierFloor'
+  | 'l2Status'
+  | 'l3EvidenceCodes'
+  | 'l3PolicyVersion'
+  | 'upgradeApplied'
+  | 'upgradeBlockedReason'
+> {
+  const requestedStrong = input.decision.tier === 'strong';
+  let blocked: RoutingLedgerEntry['upgradeBlockedReason'] = null;
+  if (requestedStrong && !input.upgradeApplied) {
+    if (input.directionGateBlocked) blocked = 'direction-gate';
+    else if (!input.hasUpgradeTarget) blocked = 'no-target';
+  }
+  return {
+    routingPolicyVersion: ROUTING_POLICY_VERSION,
+    tierRequested: input.decision.tier,
+    tierDecisionSource: input.decision.source,
+    l1TierFloor: input.l1TierFloor,
+    l2Status: input.l1RuleHit ? 'rule-hit' : input.hasClassification ? 'valid' : 'null-result',
+    l3EvidenceCodes: input.l3Evidence?.evidenceCodes?.length ? input.l3Evidence.evidenceCodes : undefined,
+    l3PolicyVersion: input.l3.mode === 'off' ? undefined : L3_POLICY_VERSION,
+    upgradeApplied: input.upgradeApplied,
+    upgradeBlockedReason: blocked,
+  };
+}

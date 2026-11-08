@@ -315,7 +315,7 @@ import {
   runDirectTurn,
   setDirectChunkBroadcast,
 } from './libs/agentEngine/directCoworkStream';
-import { decideTurnTier, tierSourceToLedgerVia } from './libs/agentEngine/directCoworkTierDecision';
+import { buildTierLedgerFields, decideTurnTier, tierSourceToLedgerVia } from './libs/agentEngine/directCoworkTierDecision';
 import { recordGatewayConnectionEvent } from './libs/agentEngine/gatewayConnectionDiagnostics';
 import {
   describeModelDimensionScore,
@@ -13294,6 +13294,9 @@ if (sessionAgentId !== 'main') {
       // B3：L3 判决要写进台账，而台账写入在升档块之外，所以声明提到块外；
       // 升档块没跑（手选模型 / 路由关闭）时保持 null，不写 L3 字段。
       let directL3Decision: ReturnType<typeof decideL3> | null = null;
+      // B5：合并层结论与方向闸结果同样要进块外的台账写入。
+      let directTierDecision: ReturnType<typeof decideTurnTier> | null = null;
+      let directGateBlocked = false;
       if (routeTierEnabled && !userPickedModel) {
         const wantsStrongTier = classification !== null
           && (classification.complexity === 'complex' || classification.complexity === 'reasoning');
@@ -13333,6 +13336,11 @@ if (sessionAgentId !== 'main') {
         const nullTierFallback = tierDecision.source === 'l3_null_protection'
           || tierDecision.source === 'null_inherited_tier';
         const wantsStrongTierForTurn = tierDecision.tier === 'strong';
+        directTierDecision = tierDecision;
+        directGateBlocked = wantsStrongTierForTurn
+          && !!strongTierModel
+          && modelId !== strongTierModel
+          && !isStrongTierUpgradeAllowed(modelId, strongTierModel, directDimension, directAvailableModelIds);
         if (
           wantsStrongTierForTurn
           && !!strongTierModel
@@ -13400,6 +13408,19 @@ if (sessionAgentId !== 'main') {
           l3RuleId: directL3Decision?.ruleId ?? undefined,
           l3PolicyVersion: directL3Decision ? L3_POLICY_VERSION : undefined,
           l3Mode: directL3Decision?.mode,
+          ...(directTierDecision && directL3Decision
+            ? buildTierLedgerFields({
+                decision: directTierDecision,
+                l1RuleHit: !!classifyRuleHit,
+                l1TierFloor: classifyRuleHit?.tierFloor ?? null,
+                hasClassification: !!classification,
+                l3: directL3Decision,
+                l3Evidence: directL3Decision,
+                upgradeApplied: directRouteUpgraded,
+                directionGateBlocked: directGateBlocked,
+                hasUpgradeTarget: !!strongTierModel,
+              })
+            : {}),
           upgradeTrail: ledgerUpgrade,
         });
       }

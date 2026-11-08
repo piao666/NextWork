@@ -27,6 +27,9 @@ export type RoutingLedgerNullReason =
   | 'thinking-tail'
   | 'prewarm-miss';
 
+/** B5：本版台账语义。B1 拆分档位下限、B3 严格 L3、B4 合并层之后写入的行带此值。 */
+export const ROUTING_POLICY_VERSION = 'l1-l3-v3' as const;
+
 export type RoutingLedgerUpgrade = {
   ts: string;
   from: string;
@@ -134,6 +137,27 @@ export type RoutingLedgerEntry = {
   /** B3：本行使用的 L3 策略版本与模式；缺省 = B3 之前的旧行（宽词表语义）。 */
   l3PolicyVersion?: string;
   l3Mode?: 'strict' | 'shadow' | 'off';
+  /** B5：台账观测分层。以下字段全部可选、只追加；缺省 = B5 之前的旧行（旧行的
+   *  `via=engine-route` 含误标的继承轮，统计脚本需双字段过渡）。 */
+  /** 路由策略版本：用于区分旧语义行与 B1–B4 之后的新语义行。 */
+  routingPolicyVersion?: string;
+  /** B4 合并层给出的请求档位：strong / default / undecided（分类失败且无继承）。
+   *  与 `tier`（实际执行档位，方向闸 / 可用性之后）不同，二者的差即「申请了但没升成」。 */
+  tierRequested?: 'strong' | 'default' | 'undecided';
+  /** 请求档位的来源（decideTurnTier.source）：l2_decision / l1_inherited_tier /
+   *  l3_high_confidence / l3_null_protection / null_inherited_tier / classifier_failed。 */
+  tierDecisionSource?: string;
+  /** L1 继承的档位下限（B1）；null/缺省 = 没有。 */
+  l1TierFloor?: 'strong' | null;
+  /** L2 状态：valid = 拿到合法判决；null-result = 分类器失败（原因见 nullReason）；
+   *  rule-hit = L1 规则层直接给出结论，没有调用模型。 */
+  l2Status?: 'valid' | 'null-result' | 'rule-hit';
+  /** L3 证据码（只含枚举，不含用户原文），与 l3RuleId 配套。 */
+  l3EvidenceCodes?: string[];
+  /** 本轮是否真的换了模型（请求 strong ≠ 一定升成：方向闸 / 模型可用性可能拦下）。 */
+  upgradeApplied?: boolean;
+  /** 申请了 strong 但没升成的原因（目前只有方向闸一种可观测来源）。 */
+  upgradeBlockedReason?: 'direction-gate' | 'no-target' | null;
   /** Engine-channel rows from the 2026-09-13 null-retry era: the retry turn
    * granted after a first classify null. Kept for historical data only —
    * per-turn routing (0914 领导评审#4, no session pin) retired the

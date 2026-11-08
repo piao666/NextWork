@@ -259,7 +259,7 @@ import {
   matchClassificationRules,
 } from './directCoworkClassifyRules';
 import { decideL3, L3_POLICY_VERSION } from './directCoworkL3Rules';
-import { decideTurnTier, tierSourceToLedgerVia } from './directCoworkTierDecision';
+import { buildTierLedgerFields, decideTurnTier, tierSourceToLedgerVia } from './directCoworkTierDecision';
 import {
   buildBlindedArbitrationPrompt,
   buildDualPathTrace,
@@ -9742,6 +9742,17 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         l3RuleId: l3Decision.ruleId ?? undefined,
         l3PolicyVersion: L3_POLICY_VERSION,
         l3Mode: l3Decision.mode,
+        ...buildTierLedgerFields({
+          decision: tierDecision,
+          l1RuleHit: !!tierClassifyRuleHit,
+          l1TierFloor: tierClassifyRuleHit?.tierFloor ?? null,
+          hasClassification: !!classification,
+          l3: l3Decision,
+          l3Evidence: l3Decision,
+          upgradeApplied: upgradedToStrongTier,
+          directionGateBlocked,
+          hasUpgradeTarget: !!upgradeTarget,
+        }),
         upgradeTrail: upgradedToStrongTier
           ? [{
               ts: new Date().toISOString(),

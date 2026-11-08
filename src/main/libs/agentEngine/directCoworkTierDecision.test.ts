@@ -2,6 +2,7 @@ import { describe, expect, test } from 'vitest';
 
 import { INHERITED_TIER_MAX_AGE_MS } from './directCoworkClassifyRules';
 import {
+  buildTierLedgerFields,
   decideTurnTier,
   TIER_DECISION_SOURCES,
   type TierDecisionInput,
@@ -126,5 +127,94 @@ describe('tierSourceToLedgerVia · 历史 via 口径', () => {
     for (const source of TIER_DECISION_SOURCES) {
       expect(tierSourceToLedgerVia(source)).toBeTruthy();
     }
+  });
+});
+
+describe('buildTierLedgerFields · B5 台账分层', () => {
+  const l3Strict = { strong: false, ruleId: null, mode: 'strict' as const };
+  const common = {
+    l1RuleHit: false,
+    l1TierFloor: null,
+    hasClassification: true,
+    l3: l3Strict,
+    upgradeApplied: false,
+    directionGateBlocked: false,
+    hasUpgradeTarget: true,
+  };
+
+  test('L2 判 complex 且升档成功：来源 l2_decision，无阻断原因', () => {
+    const fields = buildTierLedgerFields({
+      ...common,
+      decision: { tier: 'strong', source: 'l2_decision' },
+      upgradeApplied: true,
+    });
+    expect(fields).toMatchObject({
+      routingPolicyVersion: 'l1-l3-v3',
+      tierRequested: 'strong',
+      tierDecisionSource: 'l2_decision',
+      l2Status: 'valid',
+      upgradeApplied: true,
+      upgradeBlockedReason: null,
+      l3PolicyVersion: 'l3-strict-four-v1',
+    });
+  });
+
+  test('申请 strong 但被方向闸拦下 → upgradeBlockedReason=direction-gate', () => {
+    const fields = buildTierLedgerFields({
+      ...common,
+      decision: { tier: 'strong', source: 'l3_high_confidence' },
+      directionGateBlocked: true,
+    });
+    expect(fields.upgradeApplied).toBe(false);
+    expect(fields.upgradeBlockedReason).toBe('direction-gate');
+  });
+
+  test('申请 strong 但没有可用目标模型 → no-target', () => {
+    const fields = buildTierLedgerFields({
+      ...common,
+      decision: { tier: 'strong', source: 'l2_decision' },
+      hasUpgradeTarget: false,
+    });
+    expect(fields.upgradeBlockedReason).toBe('no-target');
+  });
+
+  test('没申请 strong 就不会有阻断原因', () => {
+    const fields = buildTierLedgerFields({
+      ...common,
+      decision: { tier: 'default', source: 'l2_decision' },
+      directionGateBlocked: true,
+    });
+    expect(fields.upgradeBlockedReason).toBeNull();
+  });
+
+  test('L1 规则命中 → l2Status=rule-hit；分类失败 → null-result；undecided 如实记录', () => {
+    expect(buildTierLedgerFields({
+      ...common,
+      l1RuleHit: true,
+      decision: { tier: 'default', source: 'l2_decision' },
+    }).l2Status).toBe('rule-hit');
+    const failed = buildTierLedgerFields({
+      ...common,
+      hasClassification: false,
+      decision: { tier: 'undecided', source: 'classifier_failed' },
+    });
+    expect(failed.l2Status).toBe('null-result');
+    expect(failed.tierRequested).toBe('undecided');
+    expect(failed.tierDecisionSource).toBe('classifier_failed');
+  });
+
+  test('L3 证据码只透传枚举；off 模式不写策略版本', () => {
+    const withCodes = buildTierLedgerFields({
+      ...common,
+      decision: { tier: 'strong', source: 'l3_high_confidence' },
+      l3Evidence: { evidenceCodes: ['ppt:produce-deck'] },
+    });
+    expect(withCodes.l3EvidenceCodes).toEqual(['ppt:produce-deck']);
+    const off = buildTierLedgerFields({
+      ...common,
+      decision: { tier: 'default', source: 'l2_decision' },
+      l3: { strong: false, ruleId: null, mode: 'off' },
+    });
+    expect(off.l3PolicyVersion).toBeUndefined();
   });
 });

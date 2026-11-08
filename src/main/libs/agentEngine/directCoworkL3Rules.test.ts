@@ -167,22 +167,24 @@ describe('decideL3 · 灰度开关', () => {
 
   test('strict：只看四规则，旧词表不参与', () => {
     expect(decideL3(heavy, { mode: 'strict', legacy })).toEqual({
-      strong: true, ruleId: 'heavy_ppt_deliverable', mode: 'strict',
+      strong: true, ruleId: 'heavy_ppt_deliverable', evidenceCodes: ['ppt:produce-deck'], mode: 'strict',
     });
     expect(decideL3('旧词表命中', { mode: 'strict', legacy }).strong).toBe(false);
   });
 
   test('shadow：档位跟旧词表走，新规则命中只记 ruleId', () => {
     expect(decideL3('旧词表命中', { mode: 'shadow', legacy })).toEqual({
-      strong: true, ruleId: null, mode: 'shadow',
+      strong: true, ruleId: null, evidenceCodes: [], mode: 'shadow',
     });
     expect(decideL3(heavy, { mode: 'shadow', legacy })).toEqual({
-      strong: false, ruleId: 'heavy_ppt_deliverable', mode: 'shadow',
+      strong: false, ruleId: 'heavy_ppt_deliverable', evidenceCodes: ['ppt:produce-deck'], mode: 'shadow',
     });
   });
 
   test('off：纯 L2，不申请 strong', () => {
-    expect(decideL3(heavy, { mode: 'off', legacy })).toEqual({ strong: false, ruleId: null, mode: 'off' });
+    expect(decideL3(heavy, { mode: 'off', legacy })).toEqual({
+      strong: false, ruleId: null, evidenceCodes: [], mode: 'off',
+    });
   });
 
   test('resolveL3Mode：默认 strict，大小写/空白容忍，非法值回落 strict', () => {
