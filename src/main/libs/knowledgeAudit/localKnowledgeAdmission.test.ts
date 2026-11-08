@@ -209,7 +209,7 @@ describe('audit to local knowledge admission', () => {
     expect(upload).not.toHaveBeenCalled();
   });
 
-  test('a source deleted after selection returns FileMissing without blocking the other selected document', async () => {
+  test('a source deleted after selection is removed with its audit facts and relations without blocking the other document', async () => {
     const missing = write('missing.md', '# 规范\n\n生产环境接口超时时间为30秒。');
     const available = write('available.md', '# 规范\n\n生产环境接口超时时间为60秒。');
     const { batchId, jobIds } = await run([missing, available]);
@@ -222,8 +222,149 @@ describe('audit to local knowledge admission', () => {
     expect(result.results[0]).toMatchObject({ fileId: jobIds[0], ok: false, errorCode: KnowledgeAuditErrorCode.FileMissing });
     expect(result.results[1]).toEqual({ fileId: jobIds[1], ok: true });
     expect(localKnowledge.getState().documents.map((doc) => doc.name)).toEqual(['available.md']);
-    expect(store.getJob(jobIds[0])?.localDocumentId).toBeUndefined();
+    expect(store.getJob(jobIds[0])).toBeUndefined();
+    expect(store.listHistoryDocuments({ ownerScope: 'owner' }).map((doc) => doc.fileId)).not.toContain(jobIds[0]);
+    expect(store.listRelations({ ownerScope: 'owner', batchId })).toHaveLength(0);
+    expect(db.prepare('SELECT * FROM knowledge_audit_actions WHERE job_id = ? OR file_id = ?').all(jobIds[0], jobIds[0])).toHaveLength(0);
+    expect(changed).toHaveBeenCalledWith({});
+    await coordinator.resumePendingJobs();
+    expect(store.getJob(jobIds[0])).toBeUndefined();
     expect(upload).not.toHaveBeenCalled();
+  });
+
+  test('missing peers are pruned before admitting the first selected survivor', async () => {
+    const available = write('available.md', '# 规范\n\n生产环境接口超时时间为30秒。');
+    const missing = write('missing.md', '# 规范\n\n生产环境接口超时时间为60秒。');
+    const { batchId, jobIds } = await run([available, missing]);
+    for (const jobId of jobIds) coordinator.setSelection(jobId, true);
+    fs.unlinkSync(missing);
+
+    const result = await coordinator.addToLocal({ batchId, fileIds: jobIds });
+    expect(result.results[0]).toEqual({ fileId: jobIds[0], ok: true });
+    expect(result.results[1]).toMatchObject({ fileId: jobIds[1], errorCode: KnowledgeAuditErrorCode.FileMissing });
+    expect(store.getJob(jobIds[1])).toBeUndefined();
+    expect(localKnowledge.getState().documents.map((doc) => doc.name)).toEqual(['available.md']);
+  });
+
+  test('recovery prunes missing review jobs without automatically admitting their unselected peers', async () => {
+    const missing = write('missing.md', '# 规范\n\n生产环境接口超时时间为30秒。');
+    const available = write('available.md', '# 规范\n\n生产环境接口超时时间为60秒。');
+    const { jobIds } = await run([missing, available]);
+    fs.unlinkSync(missing);
+
+    await coordinator.resumePendingJobs();
+    expect(store.getJob(jobIds[0])).toBeUndefined();
+    expect(store.getJob(jobIds[1])).toMatchObject({
+      status: KnowledgeAuditStatus.ReadyForSelection, localConfirmationRequired: true, localDocumentId: undefined,
+    });
+    expect(localKnowledge.getState().documents).toHaveLength(0);
+    expect(coordinator.pruneMissingJobs()).toEqual(new Set());
+  });
+
+  test('bulk pruning and releasing survivors emit a single inbox invalidation', async () => {
+    const missing = write('missing.md', '# 规范\n\n生产环境接口超时时间为30秒。');
+    const available = write('available.md', '# 规范\n\n生产环境接口超时时间为60秒。');
+    const { jobIds } = await run([missing, available]);
+    fs.unlinkSync(missing);
+    for (let index = 0; index < 20; index += 1) {
+      store.createJob({
+        batchId: 'gone-folder', ownerScope: 'owner', filePath: path.join(root, `gone-${index}.md`),
+        fileName: `gone-${index}.md`, fileHash: '', sourceType: KnowledgeAuditSourceType.Manual,
+      });
+    }
+    changed.mockClear();
+
+    expect(coordinator.pruneMissingJobs().size).toBe(21);
+    expect(store.getJob(jobIds[1])?.status).toBe(KnowledgeAuditStatus.ReadyForSelection);
+    expect(changed).toHaveBeenCalledExactlyOnceWith({});
+    expect(coordinator.pruneMissingJobs().size).toBe(0);
+    expect(changed).toHaveBeenCalledTimes(1);
+  });
+
+  test('pruning is scoped to the owner and requested batch, even without a local knowledge service', () => {
+    const create = (ownerScope: string, batchId: string) => store.createJob({
+      ownerScope, batchId, filePath: path.join(root, 'gone.md'), fileName: 'gone.md', fileHash: '',
+      sourceType: KnowledgeAuditSourceType.Manual,
+    });
+    const own = create('owner', 'batch');
+    const foreign = create('other-owner', 'batch');
+    const otherBatch = create('owner', 'other-batch');
+    const legacy = new KnowledgeAuditCoordinator({
+      store, getOwnerScope: () => 'owner', getTianwenConfig: () => undefined,
+      uploadFileToKb: upload, notifyChanged: changed,
+    });
+
+    expect(legacy.pruneMissingJobs('batch')).toEqual(new Set([own.jobId]));
+    expect(store.getJob(foreign.jobId)).toEqual(foreign);
+    expect(store.getJob(otherBatch.jobId)).toEqual(otherBatch);
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect(legacy.pruneMissingJobs('batch')).toEqual(new Set());
+    expect(changed).toHaveBeenCalledTimes(1);
+  });
+
+  test.each(['EACCES', 'EPERM', 'EIO'])('a %s error is not treated as a deleted source', (code) => {
+    const job = store.createJob({
+      batchId: 'batch', ownerScope: 'owner', filePath: path.join(root, 'unavailable.md'),
+      fileName: 'unavailable.md', fileHash: '', sourceType: KnowledgeAuditSourceType.Manual,
+    });
+    vi.spyOn(fs, 'statSync').mockImplementation(() => { throw Object.assign(new Error('Unavailable'), { code }); });
+    expect(coordinator.pruneMissingJobs()).toEqual(new Set());
+    expect(store.getJob(job.jobId)).toEqual(job);
+    expect(changed).not.toHaveBeenCalled();
+  });
+
+  test('a source disappearing during the admission read is pruned rather than left as a failed job', async () => {
+    const content = '# 文档\n\n内容。';
+    const source = write('race.md', content);
+    const job = store.createJob({
+      batchId: 'race', ownerScope: 'owner', filePath: source, fileName: 'race.md',
+      fileHash: createHash('sha256').update(content).digest('hex'), sourceType: KnowledgeAuditSourceType.Manual,
+    });
+    store.updateJob(job.jobId, { status: KnowledgeAuditStatus.ReadyForSelection });
+    coordinator.setSelection(job.jobId, true);
+    const readFile = fs.readFileSync;
+    vi.spyOn(fs, 'readFileSync').mockImplementation((...args) => {
+      if (args[0] === source) fs.unlinkSync(source);
+      return Reflect.apply(readFile, fs, args);
+    });
+
+    const result = await coordinator.addToLocal({ batchId: job.batchId, fileIds: [job.jobId] });
+    expect(result.results[0]).toMatchObject({ ok: false, errorCode: KnowledgeAuditErrorCode.FileMissing });
+    expect(store.getJob(job.jobId)).toBeUndefined();
+    expect(localKnowledge.getState().documents).toHaveLength(0);
+  });
+
+  test('a source whose parent directory was replaced by a file is pruned', () => {
+    const source = write('folder/note.md', '# 文档');
+    const job = store.createJob({
+      batchId: 'batch', ownerScope: 'owner', filePath: source, fileName: 'note.md', fileHash: '',
+      sourceType: KnowledgeAuditSourceType.Manual,
+    });
+    fs.rmSync(path.dirname(source), { recursive: true });
+    fs.writeFileSync(path.dirname(source), 'no longer a directory');
+    expect(coordinator.pruneMissingJobs()).toEqual(new Set([job.jobId]));
+    expect(store.getJob(job.jobId)).toBeUndefined();
+  });
+
+  test('admitted, uploaded and actively uploading jobs are preserved even when sources disappear', async () => {
+    const admittedSource = write('admitted.md', '# 水果\n\n苹果很好吃。');
+    const admitted = await run([admittedSource]);
+    const admittedJob = store.getJob(admitted.jobIds[0])!;
+    const create = () => store.createJob({
+      batchId: 'cloud', ownerScope: 'owner', filePath: path.join(root, 'gone.md'), fileName: 'gone.md', fileHash: '',
+      sourceType: KnowledgeAuditSourceType.Manual,
+    });
+    const uploaded = create();
+    store.markUploaded(uploaded.jobId, 'cloud');
+    const uploading = create();
+    store.updateJob(uploading.jobId, { status: KnowledgeAuditStatus.Uploading });
+    fs.unlinkSync(admittedSource);
+
+    expect(coordinator.pruneMissingJobs()).toEqual(new Set());
+    expect(store.getJob(admittedJob.jobId)).toEqual(admittedJob);
+    expect(store.hasHistoryDocument(admittedJob.jobId, 'owner')).toBe(true);
+    expect(store.getJob(uploaded.jobId)?.uploaded).toBe(true);
+    expect(store.getJob(uploading.jobId)?.status).toBe(KnowledgeAuditStatus.Uploading);
   });
 
   test('deleting the other side releases the surviving document instead of stranding it in review', async () => {

@@ -215,7 +215,7 @@ describe('KnowledgeAuditStore', () => {
   });
 
   describe('deleteJob (§11.2 从上传集合排除，保守对齐方案)', () => {
-    test('removes job row, relations and its local fact cache', () => {
+    test('removes job row, relations, local fact cache and owner-scoped decisions', () => {
       const job = store.createJob({
         batchId: 'b1',
         ownerScope: 'user-a',
@@ -259,7 +259,21 @@ describe('KnowledgeAuditStore', () => {
         recommendation: 'request_confirmation',
       });
 
+      for (const [ownerScope, jobId, fileId] of [
+        ['user-a', job.jobId, job.jobId],
+        ['user-a', other.jobId, job.jobId],
+        ['user-a', other.jobId, other.jobId],
+        ['user-b', job.jobId, job.jobId],
+      ]) {
+        store.recordDecision({ ownerScope, batchId: 'b1', jobId, fileId, selected: true, action: KnowledgeDecisionAction.KeepBoth });
+      }
+
       expect(store.deleteJob(job.jobId, 'user-a')).toBe(true);
+      expect(db.prepare('SELECT owner_scope, job_id, file_id FROM knowledge_audit_actions ORDER BY owner_scope').all()).toEqual([
+        { owner_scope: 'user-a', job_id: other.jobId, file_id: other.jobId },
+        { owner_scope: 'user-b', job_id: job.jobId, file_id: job.jobId },
+      ]);
+      expect(store.hasHistoryDocument(job.jobId, 'user-a')).toBe(false);
       expect(store.getJob(job.jobId)).toBeUndefined();
       expect(store.listRelations({ ownerScope: 'user-a', batchId: 'b1' })).toHaveLength(0);
       // 已删除文件的缓存不再保留：事实缓存随任务一并删除。

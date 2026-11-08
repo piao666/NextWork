@@ -63,6 +63,7 @@ export function registerKnowledgeAuditHandlers(deps: KnowledgeAuditHandlerDeps):
   ipcMain.handle(KnowledgeAuditIpc.List, (_event, filter: { batchId?: string }) => {
     const store = getAuditStore();
     if (!store) return [];
+    getCoordinator()?.pruneMissingJobs(filter?.batchId);
     const ownerScope = getOwnerScope();
     const jobs = store.listJobs({ ownerScope, batchId: filter?.batchId });
     const blockingRelations = store.listUnresolvedRelations({ ownerScope, batchId: filter?.batchId })

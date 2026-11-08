@@ -5,6 +5,7 @@ import fs from 'fs';
 import { LocalKbDocOrigin } from '../../../shared/docClassify/constants';
 import {
   isBlockingRelation,
+  isKnowledgeAuditInboxJob,
   type KnowledgeAuditChangedEvent,
   KnowledgeAuditErrorCode,
   KnowledgeAuditSourceType,
@@ -23,11 +24,48 @@ export interface LocalKnowledgeAdmissionDeps {
   notifyChanged: (event: KnowledgeAuditChangedEvent) => void;
 }
 
+const MissingSourceErrorCode = {
+  NotFound: 'ENOENT',
+  NotDirectory: 'ENOTDIR',
+} as const;
+
+/** Permission and transient I/O errors are not evidence that the user deleted a file. */
+function isMissingSource(filePath: string): boolean {
+  try {
+    fs.statSync(filePath);
+    return false;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === MissingSourceErrorCode.NotFound || code === MissingSourceErrorCode.NotDirectory;
+  }
+}
+
 export class LocalKnowledgeAdmission {
   constructor(private readonly deps: LocalKnowledgeAdmissionDeps) {}
 
+  /** Remove unavailable inbox sources in one pass before releasing their surviving peers. */
+  pruneMissingJobs(batchId?: string): Set<string> {
+    const { store } = this.deps;
+    const ownerScope = this.deps.getOwnerScope();
+    const removed: KnowledgeAuditJobRow[] = [];
+    for (const job of store.listJobs({ ownerScope, batchId })) {
+      if (!isKnowledgeAuditInboxJob(job) || job.status === KnowledgeAuditStatus.Uploading
+        || job.status === KnowledgeAuditStatus.Uploaded || job.status === KnowledgeAuditStatus.PartiallyUploaded) continue;
+      if (isMissingSource(job.localFilePath ?? job.filePath) && store.deleteJob(job.jobId, ownerScope)) {
+        removed.push(job);
+      }
+    }
+    if (removed.length > 0) {
+      this.releaseUnblockedJobs(false);
+      // One invalidation for the whole sweep: subscribers reload the complete inbox.
+      this.notify();
+    }
+    return new Set(removed.map((job) => job.jobId));
+  }
+
   /** Only genuinely clean checks bypass the inbox; reviewed or truncated results need confirmation. */
   admitCleanJobs(batchId?: string): void {
+    this.pruneMissingJobs(batchId);
     if (!this.deps.localKnowledge) return;
     const ownerScope = this.deps.getOwnerScope();
     const jobs = this.deps.store.listJobs({ ownerScope, batchId });
@@ -44,6 +82,11 @@ export class LocalKnowledgeAdmission {
 
   /** Deleting a conflicting peer also deletes its relations; do not strand surviving jobs in review. */
   reconcileAfterDeletion(): void {
+    this.releaseUnblockedJobs();
+    this.admitCleanJobs();
+  }
+
+  private releaseUnblockedJobs(notify = true): void {
     const { store } = this.deps;
     const ownerScope = this.deps.getOwnerScope();
     for (const job of store.listJobs({ ownerScope, statuses: [KnowledgeAuditStatus.AwaitingReview] })) {
@@ -53,14 +96,15 @@ export class LocalKnowledgeAdmission {
       ));
       if (!blocked) {
         store.updateJob(job.jobId, { status: KnowledgeAuditStatus.ReadyForSelection });
-        this.notify({ ...job, status: KnowledgeAuditStatus.ReadyForSelection });
+        if (notify) this.notify({ ...job, status: KnowledgeAuditStatus.ReadyForSelection });
       }
     }
-    this.admitCleanJobs();
   }
 
   addSelected(request: { batchId: string; fileIds: string[] }): KnowledgeUploadBatchResult {
+    const removed = this.pruneMissingJobs(request.batchId);
     const results = [...new Set(request.fileIds)].map((fileId): KnowledgeUploadResultItem => {
+      if (removed.has(fileId)) return { fileId, ok: false, errorCode: KnowledgeAuditErrorCode.FileMissing };
       const job = this.deps.store.getJob(fileId);
       if (!job || job.ownerScope !== this.deps.getOwnerScope() || job.batchId !== request.batchId) {
         return { fileId, ok: false, errorCode: KnowledgeAuditErrorCode.JobNotFound };
@@ -86,7 +130,10 @@ export class LocalKnowledgeAdmission {
     if (!localKnowledge) return fail(KnowledgeAuditErrorCode.LocalAdmissionFailed);
     const source = job.localFilePath ?? job.filePath;
     if (!isSupportedKnowledgeAuditFile(source)) return fail(KnowledgeAuditErrorCode.UnsupportedFormat);
-    if (!fs.existsSync(source)) return fail(KnowledgeAuditErrorCode.FileMissing);
+    if (isMissingSource(source)) {
+      this.pruneMissingJobs(job.batchId);
+      return fail(KnowledgeAuditErrorCode.FileMissing);
+    }
     try {
       // Copying, validation and binding are synchronous: no user action can invalidate this job mid-admission.
       const contents = fs.readFileSync(source);
@@ -113,6 +160,11 @@ export class LocalKnowledgeAdmission {
       this.notify(job);
       return { fileId: job.jobId, ok: true };
     } catch (error) {
+      // Recheck the source, not the destination copy, if it vanished during the read/copy.
+      if (isMissingSource(source)) {
+        this.pruneMissingJobs(job.batchId);
+        return fail(KnowledgeAuditErrorCode.FileMissing);
+      }
       console.error('[KnowledgeAudit] Local admission failed:', error);
       const errorMessage = error instanceof Error ? error.message : String(error);
       store.updateJob(job.jobId, { errorCode: KnowledgeAuditErrorCode.LocalAdmissionFailed, errorMessage });
@@ -121,9 +173,9 @@ export class LocalKnowledgeAdmission {
     }
   }
 
-  private notify(job: KnowledgeAuditJobRow): void {
+  private notify(job?: KnowledgeAuditJobRow): void {
     try {
-      this.deps.notifyChanged({ jobId: job.jobId, batchId: job.batchId, status: job.status });
+      this.deps.notifyChanged(job ? { jobId: job.jobId, batchId: job.batchId, status: job.status } : {});
     } catch (error) {
       console.warn('[KnowledgeAudit] Local admission notification failed:', error);
     }

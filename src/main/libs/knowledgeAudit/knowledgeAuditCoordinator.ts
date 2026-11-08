@@ -201,6 +201,10 @@ export class KnowledgeAuditCoordinator {
     this.admission.reconcileAfterDeletion();
   }
 
+  pruneMissingJobs(batchId?: string): Set<string> {
+    return this.admission.pruneMissingJobs(batchId);
+  }
+
   // —— 提交 ——
 
   async submitBatch(request: {
@@ -255,6 +259,7 @@ export class KnowledgeAuditCoordinator {
     if (this.runningBatches.has(batchId)) return;
     this.runningBatches.add(batchId);
     try {
+      this.pruneMissingJobs();
       // 重启恢复（§12.2）：awaiting_review / ready_for_selection / 上传中
       // 的任务保留用户既有决策，只重跑未完成阶段。
       const terminalStatuses = new Set<string>([
@@ -312,6 +317,7 @@ export class KnowledgeAuditCoordinator {
       this.emit(job.jobId, job.batchId, Status.Hashing);
 
       const fileHash = await sha256OfFile(job.filePath);
+      if (this.isJobInvalidated(job.jobId)) return;
       store.updateJob(job.jobId, {
         fileHash,
         fileMtimeMs: fs.existsSync(job.filePath) ? Math.round(fs.statSync(job.filePath).mtimeMs) : undefined,
@@ -338,6 +344,7 @@ export class KnowledgeAuditCoordinator {
         filePath: job.filePath,
         fileHash,
       });
+      if (this.isJobInvalidated(job.jobId)) return;
       if (result.ok === false) {
         store.updateJob(job.jobId, {
           status: Status.Failed,
@@ -360,6 +367,7 @@ export class KnowledgeAuditCoordinator {
       // 提取走能力接口（knowledgeExtractor.ts）：mode 参数供外部选择
       // rules/model/hybrid；当前缺省实现为纯规则提取。
       const knowledge = await this.extractor.extract({ document: result.document });
+      if (this.isJobInvalidated(job.jobId)) return;
       knowledgeByJob.set(job.jobId, knowledge);
 
       // 本地历史事实缓存（§6.2）。
@@ -376,6 +384,7 @@ export class KnowledgeAuditCoordinator {
         knowledge,
       });
     } catch (error) {
+      if (this.isJobInvalidated(job.jobId)) return;
       const message = error instanceof Error ? error.message : String(error);
       store.updateJob(job.jobId, {
         status: Status.Failed,
@@ -405,7 +414,7 @@ export class KnowledgeAuditCoordinator {
 
       // 本批次其他文档 + 本地历史事实缓存（§6.1/§6.2）。
       const batchOthers: KnowledgeDocRef[] = jobs
-        .filter((other) => other.jobId !== job.jobId && knowledgeByJob.has(other.jobId))
+        .filter((other) => other.jobId !== job.jobId && knowledgeByJob.has(other.jobId) && !this.isJobInvalidated(other.jobId))
         .map((other) => ({
           fileId: other.jobId,
           fileName: other.fileName,
@@ -426,12 +435,9 @@ export class KnowledgeAuditCoordinator {
         // 排除自己 + 本批次文档（批次内文档已通过 batchOthers 比较，§6.1）。
         .filter((doc) => doc.fileId !== job.jobId && !jobs.some((j) => j.jobId === doc.fileId))
         .flatMap((doc) => {
-          // 已删除文件的缓存不再保留：本地文件已不存在的历史缓存直接清除，
-          // 且不参与本次比较（避免用失效旧知识干扰新文档结论）。
-          if (!fs.existsSync(doc.filePath)) {
-            store.deleteHistoryDocument(doc.fileId, ownerScope);
-            return [];
-          }
+          // Missing inbox sources are removed by pruneMissingJobs. An unavailable archived
+          // copy must not erase uploaded/admitted facts or mistake a permission error for deletion.
+          if (!fs.existsSync(doc.filePath)) return [];
           return [{
             fileId: doc.fileId,
             fileName: doc.fileName,
@@ -464,6 +470,10 @@ export class KnowledgeAuditCoordinator {
 
       let modelJudged = 0;
       for (const pair of candidates) {
+        const isPairInvalidated = () => this.isJobInvalidated(job.jobId) || (pair.right.isHistory
+          ? !store.hasHistoryDocument(pair.right.fileId, ownerScope)
+          : this.isJobInvalidated(pair.right.fileId));
+        if (isPairInvalidated()) continue;
         const ruleVerdict = judgeClaimPair(
           {
             claim: pair.left.claim,
@@ -518,6 +528,8 @@ export class KnowledgeAuditCoordinator {
           // 模型 null（不可用/超时/非 JSON）→ 保留规则结果（§18 降级）。
         }
 
+        // A list refresh may have deleted either endpoint while the model was judging.
+        if (isPairInvalidated()) continue;
         // 确定性 relationId：a-vs-b 与 b-vs-a 合并为同一条关系（upsert 幂等）。
         const relationKey = [pair.left.fileId, pair.right.fileId].sort().join('::');
         store.saveRelation({
@@ -553,8 +565,8 @@ export class KnowledgeAuditCoordinator {
       if (!knowledgeByJob.has(job.jobId)) continue;
       // 重读 job：parseCoverage/detectionTruncated 在解析阶段已回写；
       // 已被外部失效/取消的任务不覆盖终态。
-      const current = store.getJob(job.jobId) ?? job;
-      if (current.status === Status.Failed || current.status === Status.Cancelled) continue;
+      const current = store.getJob(job.jobId);
+      if (!current || current.status === Status.Failed || current.status === Status.Cancelled) continue;
       const unresolved = store.listUnresolvedRelations({ ownerScope, batchId });
       const hasBlocking = unresolved.some(
         (rel) =>
@@ -754,6 +766,7 @@ export class KnowledgeAuditCoordinator {
   // —— 重启恢复（§12.2）——
 
   async resumePendingJobs(): Promise<number> {
+    this.pruneMissingJobs();
     const jobs = this.deps.store.listResumableJobs(this.deps.getOwnerScope());
 
     // §12.2 uploading：应用退出时卡在上传中的任务 —— 决策与选中状态已落库，

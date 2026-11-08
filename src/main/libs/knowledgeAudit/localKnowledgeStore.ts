@@ -567,6 +567,11 @@ export class KnowledgeAuditStore {
     return rows.map((row) => this.toHistoryRow(row));
   }
 
+  hasHistoryDocument(fileId: string, ownerScope: string): boolean {
+    return Boolean(this.db.prepare('SELECT 1 FROM knowledge_local_documents WHERE file_id = ? AND owner_scope = ?')
+      .get(fileId, ownerScope));
+  }
+
   /** 本地去重（§4）：按 owner + 哈希查最近一条历史文档，命中则复用，避免重复解析。 */
   findHistoryDocumentByHash(ownerScope: string, fileHash: string): HistoryDocumentRow | undefined {
     const row = this.db
@@ -618,7 +623,7 @@ export class KnowledgeAuditStore {
 
   /**
    * 删除一个本地任务（§11.2 从本次上传集合排除，保守对齐方案）：
-   * 任务行 + 该任务作为左右两侧参与的关系 + 其本地事实缓存
+   * 任务行 + 该任务作为左右两侧参与的关系 + 其本地事实缓存与决策记录
    * （文件已从本地入库移除 → 缓存同步清除，不再保留已删除文件的缓存）。
    */
   deleteJob(jobId: string, ownerScope: string): boolean {
@@ -627,9 +632,11 @@ export class KnowledgeAuditStore {
     this.db.transaction(() => {
       this.db
         .prepare(
-          'DELETE FROM knowledge_audit_relations WHERE job_id = ? OR left_file_id = ? OR right_file_id = ?',
+          'DELETE FROM knowledge_audit_relations WHERE owner_scope = ? AND (job_id = ? OR left_file_id = ? OR right_file_id = ?)',
         )
-        .run(jobId, jobId, jobId);
+        .run(ownerScope, jobId, jobId, jobId);
+      this.db.prepare('DELETE FROM knowledge_audit_actions WHERE owner_scope = ? AND (job_id = ? OR file_id = ?)')
+        .run(ownerScope, jobId, jobId);
       this.db.prepare('DELETE FROM knowledge_audit_jobs WHERE id = ?').run(jobId);
       this.db
         .prepare('DELETE FROM knowledge_local_documents WHERE file_id = ? AND owner_scope = ?')

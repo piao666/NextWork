@@ -74,6 +74,27 @@ describe('knowledge audit handlers', () => {
     vi.clearAllMocks();
   });
 
+  test('listing prunes missing sources before reading jobs and their blocking relations', () => {
+    const missing = createJob({ fileName: 'missing.md' });
+    const available = createJob({ fileName: 'available.md' });
+    saveRelation(missing.jobId, available.jobId);
+    const pruneMissingJobs = vi.fn((batchId?: string) => {
+      expect(batchId).toBe('batch');
+      store.deleteJob(missing.jobId, 'owner');
+      return new Set([missing.jobId]);
+    });
+    handle.mockClear();
+    registerKnowledgeAuditHandlers({
+      getCoordinator: () => ({ pruneMissingJobs } as unknown as KnowledgeAuditCoordinator),
+      getAuditStore: () => store, getOwnerScope: () => 'owner',
+    });
+
+    const jobs = getHandler(KnowledgeAuditIpc.List)({}, { batchId: 'batch' });
+    expect(pruneMissingJobs).toHaveBeenCalledExactlyOnceWith('batch');
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]).toMatchObject({ jobId: available.jobId, hasUnresolvedBlocking: false });
+  });
+
   test('deleting a job notifies the directory badge subscribers immediately', () => {
     const job = createJob();
     expect(getHandler(KnowledgeAuditIpc.DeleteJob)({}, job.jobId)).toEqual({ success: true });
