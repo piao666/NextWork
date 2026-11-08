@@ -306,7 +306,6 @@ import {
 } from './libs/agentEngine/directCoworkClassify';
 import {
   type ClassificationRuleHit,
-  isLightInteractionShaped,
   isLongTaskShaped,
   isShortAnaphoraShaped,
   matchClassificationRules,
@@ -316,6 +315,7 @@ import {
   runDirectTurn,
   setDirectChunkBroadcast,
 } from './libs/agentEngine/directCoworkStream';
+import { decideTurnTier, tierSourceToLedgerVia } from './libs/agentEngine/directCoworkTierDecision';
 import { recordGatewayConnectionEvent } from './libs/agentEngine/gatewayConnectionDiagnostics';
 import {
   describeModelDimensionScore,
@@ -7463,16 +7463,19 @@ if (!gotTheLock) {
         availableModelIds: getAutoFailoverAvailableModelIds(),
       });
       const complexity = race.classification?.complexity;
-      if (complexity === 'complex' || complexity === 'reasoning') {
-        return 'strong';
-      }
-      // 【硬规则 · 2026-09-28】与对话侧同构（见 openclawRuntimeAdapter 的
-      // longTaskShapeHit 段）：长任务形态覆盖 simple/medium 判决 —— 任务内容是
-      // 「做个ppt」时，按句子长短判出来的 simple 不该把定时任务钉在 default 档。
-      if (decideL3(trimmed, { legacy: isLongTaskShaped }).strong) {
-        return 'strong';
-      }
-      return complexity ? 'default' : null;
+      // B4：Cron 只消费 L2 ∥ L3 两臂（没有普通会话的 L1 继承），共用同一个合并层；
+      // undecided 映射回原来的 null，由 planCronModelFallback 沿用既有调度策略。
+      const l3 = decideL3(trimmed, { legacy: isLongTaskShaped });
+      const decision = decideTurnTier({
+        prompt: trimmed,
+        l2Complexity: complexity ?? null,
+        l1RuleHit: false,
+        l1TierFloor: null,
+        l3Strong: l3.strong,
+        inherited: null,
+      });
+      if (decision.tier === 'strong') return 'strong';
+      return decision.tier === 'default' ? 'default' : null;
     } catch {
       return null;
     }
@@ -13305,8 +13308,8 @@ if (sessionAgentId !== 'main') {
         // 本轮 prompt 命中 isShortAnaphoraShaped 的指代句式白名单（那条白名单
         // 漏掉了「按刚才的方式再来一张」这类自然延续说法，导致同一话题相邻
         // 两轮档位跳变）。
-        const nullInheritedTier = !classification && !classifyRuleHit
-          ? readLastRoutingVerdictBySession(sessionId).tier
+        const nullInheritedVerdict = !classification && !classifyRuleHit
+          ? readLastRoutingVerdictBySession(sessionId)
           : null;
         // 【硬规则 · 2026-09-28】长任务形态与分类结论取并集，命中即升档 ——
         // 与引擎侧同构（详见 openclawRuntimeAdapter 的 longTaskShapeHit 段：
@@ -13317,11 +13320,19 @@ if (sessionAgentId !== 'main') {
         // 继承臂的轻交互否决与引擎侧逐字同构（2026-10-03 报障：跑完重活后问
         // 「今天星期几」+ 分类器超时 → 继承 strong → 强档答一句话）。B1 审计补齐：
         // 设计 §4.1 要求两侧同改，此前 Direct 侧漏了这一位。
-        const nullTierFallback = !classification && !classifyRuleHit
-          && (longTaskShapeHit
-              || (nullInheritedTier === 'strong' && !isLightInteractionShaped(prompt)));
-        const wantsStrongTierForTurn = wantsStrongTier || nullTierFallback || longTaskShapeHit
-          || classifyRuleHit?.tierFloor === 'strong';
+        // B4：与引擎侧共用同一个合并层（含继承臂的轻交互否决 + 新鲜度门）。
+        const tierDecision = decideTurnTier({
+          prompt,
+          l2Complexity: classification?.complexity ?? null,
+          l1RuleHit: !!classifyRuleHit,
+          l1TierFloor: classifyRuleHit?.tierFloor ?? null,
+          l3Strong: longTaskShapeHit,
+          inherited: nullInheritedVerdict,
+          nowMs: Date.now(),
+        });
+        const nullTierFallback = tierDecision.source === 'l3_null_protection'
+          || tierDecision.source === 'null_inherited_tier';
+        const wantsStrongTierForTurn = tierDecision.tier === 'strong';
         if (
           wantsStrongTierForTurn
           && !!strongTierModel
@@ -13335,9 +13346,9 @@ if (sessionAgentId !== 'main') {
         ) {
           turnModelId = strongTierModel;
           directRouteUpgraded = true;
-          if (nullTierFallback) directRouteVia = 'null-fallback';
-          else if (!wantsStrongTier && classifyRuleHit?.tierFloor === 'strong') directRouteVia = 'l1-tier-floor';
-          else if (!wantsStrongTier) directRouteVia = 'long-task-shape';
+          directRouteVia = tierSourceToLedgerVia(tierDecision.source) === 'engine-route'
+            ? 'direct-route'
+            : tierSourceToLedgerVia(tierDecision.source) as typeof directRouteVia;
           const directDimensionTrace = directDimension && directDimension !== 'general'
             ? ` dim=${directDimension}/${DIMENSION_LABEL[directDimension]}`
               + ` target=${describeModelDimensionScore(strongTierModel, directDimension)}`

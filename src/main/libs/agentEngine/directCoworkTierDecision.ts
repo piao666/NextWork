@@ -1,0 +1,107 @@
+/**
+ * B4：档位合并层。Engine / Direct / Cron 三通道共用的纯函数，取代各通道里各自拼的
+ * `wantsStrongTier || nullTierFallback || longTaskShapeHit || tierFloor`。
+ *
+ * 只回答一个问题：本轮是否**申请** strong 档。不指定真实模型 —— 维度链、方向闸、
+ * 可用性、视觉与手选优先级仍由各通道照旧处理（本函数不碰）。
+ *
+ * 合并表（按优先级）：
+ *  1. L2 判 complex/reasoning              → strong  l2_decision
+ *  2. L1 明确承接，带 strong 下限          → strong  l1_inherited_tier
+ *  3. L3 四规则命中                        → strong  l3_high_confidence（有 L2）
+ *                                                    l3_null_protection（无 L2）
+ *  4. 有 L2 判决（simple/medium）或 L1 规则命中 → default l2_decision
+ *  5. 分类器失败（无 L2、无 L1 规则）：
+ *       继承上一轮 strong，且过两道门（新鲜度 / 轻交互否决）→ strong null_inherited_tier
+ *       否则 → undecided classifier_failed（各通道按原有基线处理）
+ *
+ * 第 5 条的新鲜度门是 B1 审计遗留：此前 Engine/Direct 的失败继承臂只有轻交互否决，
+ * 没有「上一行是否过时」「上一轮本身是不是轻交互」两道门，与 L1 的 tierFloor 口径不一致。
+ */
+import {
+  isLightInteractionShaped,
+  resolveInheritedTierFloor,
+} from './directCoworkClassifyRules';
+
+export const TIER_DECISION_SOURCES = [
+  'l2_decision',
+  'l1_inherited_tier',
+  'l3_high_confidence',
+  'l3_null_protection',
+  'null_inherited_tier',
+  'classifier_failed',
+] as const;
+
+export type TierDecisionSource = (typeof TIER_DECISION_SOURCES)[number];
+export type TurnTier = 'strong' | 'default' | 'undecided';
+
+export type TierDecision = {
+  tier: TurnTier;
+  source: TierDecisionSource;
+};
+
+export type TierDecisionInput = {
+  prompt: string;
+  /** L2 判决的复杂度；分类器失败 / 未跑 = null。 */
+  l2Complexity: string | null;
+  /** L1 规则层是否命中（含只带档位下限的命中）。 */
+  l1RuleHit: boolean;
+  l1TierFloor: 'strong' | null;
+  /** L3 是否申请 strong（decideL3(...).strong）。 */
+  l3Strong: boolean;
+  /** 上一轮台账（只在分类器失败时才会被用到）；Cron 不传。 */
+  inherited?: {
+    tier: 'strong' | 'default' | null;
+    latestTs?: string | null;
+    latestPrompt?: string | null;
+  } | null;
+  nowMs?: number;
+};
+
+export function decideTurnTier(input: TierDecisionInput): TierDecision {
+  const { l2Complexity } = input;
+  const hasL2 = l2Complexity !== null;
+
+  if (l2Complexity === 'complex' || l2Complexity === 'reasoning') {
+    return { tier: 'strong', source: 'l2_decision' };
+  }
+  if (input.l1TierFloor === 'strong') {
+    return { tier: 'strong', source: 'l1_inherited_tier' };
+  }
+  if (input.l3Strong) {
+    return { tier: 'strong', source: hasL2 ? 'l3_high_confidence' : 'l3_null_protection' };
+  }
+  if (hasL2 || input.l1RuleHit) {
+    return { tier: 'default', source: 'l2_decision' };
+  }
+
+  const floor = input.inherited
+    ? resolveInheritedTierFloor({
+      inheritedTier: input.inherited.tier,
+      latestTs: input.inherited.latestTs,
+      latestPrompt: input.inherited.latestPrompt,
+      nowMs: input.nowMs,
+    })
+    : null;
+  if (floor === 'strong' && !isLightInteractionShaped(input.prompt)) {
+    return { tier: 'strong', source: 'null_inherited_tier' };
+  }
+  return { tier: 'undecided', source: 'classifier_failed' };
+}
+
+/** 台账 upgradeTrail.via 的历史口径：把合并来源映射回既有枚举，统计脚本不断档。 */
+export function tierSourceToLedgerVia(
+  source: TierDecisionSource,
+): 'engine-route' | 'direct-route' | 'null-fallback' | 'long-task-shape' | 'l1-tier-floor' {
+  switch (source) {
+    case 'l1_inherited_tier':
+      return 'l1-tier-floor';
+    case 'l3_high_confidence':
+      return 'long-task-shape';
+    case 'l3_null_protection':
+    case 'null_inherited_tier':
+      return 'null-fallback';
+    default:
+      return 'engine-route';
+  }
+}

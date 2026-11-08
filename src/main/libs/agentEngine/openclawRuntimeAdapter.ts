@@ -254,12 +254,12 @@ import {
 } from './directCoworkClassify';
 import {
   type ClassificationRuleHit,
-  isLightInteractionShaped,
   isLongTaskShaped,
   isShortAnaphoraShaped,
   matchClassificationRules,
 } from './directCoworkClassifyRules';
 import { decideL3, L3_POLICY_VERSION } from './directCoworkL3Rules';
+import { decideTurnTier, tierSourceToLedgerVia } from './directCoworkTierDecision';
 import {
   buildBlindedArbitrationPrompt,
   buildDualPathTrace,
@@ -9567,8 +9567,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // 自己就按 prompt 里的「短指代按历史提问的真实任务定档」判定，本地规则
       // 不该越权枚举用户会怎么说；分类器挂了才轮到保守继承，方向与 0913 §九
       // 一致（null + flash 是最差组合）。话题真切换时分类器成功即覆盖。
-      const nullInheritedTier = !classification && !tierClassifyRuleHit
-        ? readLastRoutingVerdictBySession(sessionId).tier
+      const nullInheritedVerdict = !classification && !tierClassifyRuleHit
+        ? readLastRoutingVerdictBySession(sessionId)
         : null;
       // ── 2026-11-04 霍佳彤裁决（已被终裁⑤=B 取代）──────────────────────
       // 旧方向「收回并集、判据并入分类器 prompt」已被用户终裁取代：L3 定为 B ——
@@ -9600,18 +9600,23 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // 只否决继承臂，**不碰 longTaskShapeHit**（两臂独立，改动面最小）。
       // 两臂实际互斥：重活形态命中要求 prompt 含任务动词或交付物名词，而
       // isLightInteractionShaped 第三道判据（无交付物名词）会先返回 false。
-      const nullTierFallback = !classification && !tierClassifyRuleHit
-        && (longTaskShapeHit
-            || (nullInheritedTier === 'strong' && !isLightInteractionShaped(prompt)));
+      // B4：上述否决位与继承臂的新鲜度门一起，已迁入 decideTurnTier（三通道共用）。
+      const tierDecision = decideTurnTier({
+        prompt,
+        l2Complexity: classification?.complexity ?? null,
+        l1RuleHit: !!tierClassifyRuleHit,
+        l1TierFloor: tierClassifyRuleHit?.tierFloor ?? null,
+        l3Strong: longTaskShapeHit,
+        inherited: nullInheritedVerdict,
+        nowMs: Date.now(),
+      });
+      const nullTierFallback = tierDecision.source === 'l3_null_protection'
+        || tierDecision.source === 'null_inherited_tier';
       /** 本轮最终要求的档位：分类判决、null 兜底、长任务硬规则三者取并集。 */
-      const wantsStrongTierForTurn = wantsStrongTier || nullTierFallback || longTaskShapeHit
-        || tierClassifyRuleHit?.tierFloor === 'strong';
+      const wantsStrongTierForTurn = tierDecision.tier === 'strong';
       /** 升档来源，进台账（vision 路由优先级更高，见下面 upgradeTrail）。 */
-      const strongTierVia: 'engine-route' | 'null-fallback' | 'long-task-shape' | 'l1-tier-floor' = wantsStrongTier
-        ? 'engine-route'
-        : tierClassifyRuleHit?.tierFloor === 'strong'
-          ? 'l1-tier-floor'
-          : (!classification && !tierClassifyRuleHit ? 'null-fallback' : 'long-task-shape');
+      const strongTierVia = tierSourceToLedgerVia(tierDecision.source) as
+        'engine-route' | 'null-fallback' | 'long-task-shape' | 'l1-tier-floor';
       // Upgrade target comes from the STRONG CHAIN HEAD (2026-09-21), no
       // longer the frozen DIRECT_STRONG_TIER_MODEL constant — a product
       // reorder of the chain now decides which model complex turns actually

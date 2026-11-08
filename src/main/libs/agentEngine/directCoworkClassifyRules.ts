@@ -218,7 +218,7 @@ export const INHERITED_TIER_MAX_AGE_MS = 60 * 60 * 1000;
  *     继承的不会是那条重活。
  * 缺少时间戳 / 前轮原文 / nowMs 时对应的门不生效，保持旧行为。
  */
-function resolveInheritedTierFloor(input: {
+export function resolveInheritedTierFloor(input: {
   inheritedTier?: 'strong' | 'default' | null;
   latestTs?: string | null;
   latestPrompt?: string | null;
