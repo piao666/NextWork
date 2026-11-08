@@ -92,16 +92,14 @@ interface ConflictGroup {
   members: KnowledgeRelationView[];
 }
 
-/** 冲突卡片中单个文档侧（文档 A / 文档 B）的身份展示：先见文档，名称与状态小标签。 */
+/** 冲突卡片只展示文档 A/B 与文件名，不推断入库或历史状态。 */
 interface ConflictDocSideProps {
   /** 侧标签（文档 A / 文档 B）。 */
   label: string;
   fileName: string;
-  /** 文件名旁的状态小标签。 */
-  badges?: Array<{ text: string; className: string; title?: string }>;
 }
 
-function ConflictDocSide({ label, fileName, badges = [] }: ConflictDocSideProps) {
+function ConflictDocSide({ label, fileName }: ConflictDocSideProps) {
   return (
     <div className="flex min-w-0 items-center gap-1.5 rounded-lg border border-primary/25 bg-primary/5 px-2 py-1.5">
       <span className="shrink-0 rounded bg-primary px-1.5 py-0.5 text-[10px] font-medium text-white">
@@ -110,11 +108,6 @@ function ConflictDocSide({ label, fileName, badges = [] }: ConflictDocSideProps)
       <span className="min-w-0 truncate text-xs font-medium text-foreground" title={fileName}>
         {fileName}
       </span>
-      {badges.map((badge) => (
-        <span key={badge.text} className={`shrink-0 text-[10px] ${badge.className}`} title={badge.title}>
-          {badge.text}
-        </span>
-      ))}
     </div>
   );
 }
@@ -458,33 +451,17 @@ export function KnowledgeAuditPanel({ currentBatchId, onUploaded }: KnowledgeAud
                 </div>
               )}
               {group.members.map((relation) => {
-                const leftUploadable = sideSelectable(relation.jobId);
-                const rightUploaded = !relation.rightIsHistory
-                  && Boolean(jobs.find((job) => job.jobId === relation.rightJobId)?.uploaded);
                 return (
                   <div key={relation.relationId} className="mb-3 last:mb-0">
-                    {/* 先见文档：文档 A / 文档 B 身份（名称 + 状态小标签） */}
+                    {/* 文档 A / 文档 B 与文件名，不显示状态标记。 */}
                     <div className="grid grid-cols-2 gap-2">
                       <ConflictDocSide
                         label={t('knowledgeAuditDocA')}
                         fileName={relation.leftFileName}
-                        badges={
-                          leftUploadable
-                            ? [{ text: t('knowledgeAuditSideCurrent'), className: 'text-primary' }]
-                            : []
-                        }
                       />
                       <ConflictDocSide
                         label={t('knowledgeAuditDocB')}
                         fileName={relation.rightFileName}
-                        badges={[
-                          ...(relation.rightIsHistory
-                            ? [{ text: t('knowledgeAuditHistoryDoc'), className: 'text-secondary' }]
-                            : []),
-                          ...(rightUploaded
-                            ? [{ text: t('knowledgeAuditStatusUploaded'), className: 'text-emerald-600 dark:text-emerald-400' }]
-                            : []),
-                        ]}
                       />
                     </div>
                     {/* 详情只保留两侧原文，完整换行展示。 */}

@@ -113,6 +113,7 @@ import type {
   KnowledgeAuditChangedEvent,
   KnowledgeAuditJobDetail,
   KnowledgeAuditJobView,
+  KnowledgeAuditSubmitBatchResponse,
   KnowledgeUploadBatchResult,
 } from '../../shared/knowledgeAudit/constants';
 import type {
@@ -1019,8 +1020,8 @@ interface IElectronAPI {
     }>;
   };
   knowledgeAudit: {
-    submit: (filePath: string) => Promise<{ batchId: string; jobIds: string[] }>;
-    submitBatch: (request: { filePaths: string[]; sourceType: string }) => Promise<{ batchId: string; jobIds: string[] }>;
+    submit: (filePath: string) => Promise<KnowledgeAuditSubmitBatchResponse>;
+    submitBatch: (request: { filePaths: string[]; sourceType: string }) => Promise<KnowledgeAuditSubmitBatchResponse>;
     list: (filter: { batchId?: string }) => Promise<KnowledgeAuditJobView[]>;
     get: (jobId: string) => Promise<KnowledgeAuditJobDetail | null>;
     resolve: (request: { relationId: string; action: string; comment?: string }) => Promise<{ success: boolean; message?: string }>;

@@ -1,7 +1,10 @@
-import { describe, expect, test } from 'vitest';
+import { configureStore } from '@reduxjs/toolkit';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 
+import { KnowledgeAuditSourceType, type KnowledgeAuditSubmitBatchResponse } from '../../shared/knowledgeAudit/constants';
 import type { Artifact } from '../types/artifact';
-import { isTianwenAutoUploadArtifact } from './libraryArtifactListener';
+import { isTianwenAutoUploadArtifact, libraryArtifactListener } from './libraryArtifactListener';
+import { addArtifact, setSessionArtifacts } from './slices/artifactSlice';
 
 const artifact = (filePath?: string): Artifact => ({
   id: 'artifact-1',
@@ -12,6 +15,65 @@ const artifact = (filePath?: string): Artifact => ({
   content: '',
   filePath,
   createdAt: 1,
+});
+
+afterEach(() => vi.unstubAllGlobals());
+
+const flushEffects = (): Promise<void> => new Promise(resolve => setImmediate(resolve));
+
+function setupAudit(result: KnowledgeAuditSubmitBatchResponse) {
+  const submitBatch = vi.fn().mockResolvedValue(result);
+  const statFile = vi.fn().mockResolvedValue({ success: true, size: 100, mtimeMs: 1 });
+  vi.stubGlobal('window', { electron: { knowledgeAudit: { submitBatch }, dialog: { statFile } } });
+  const store = configureStore({
+    reducer: (state = null) => state,
+    middleware: getDefaultMiddleware => getDefaultMiddleware().prepend(libraryArtifactListener.middleware),
+  });
+  return { store, submitBatch, statFile };
+}
+
+describe('artifact audit submission fingerprints', () => {
+  test('remembers skipped unchanged files across new artifact identities and session replay', async () => {
+    const { store, submitBatch, statFile } = setupAudit({ batchId: '', jobIds: [], skippedCount: 1 });
+    const doc = artifact('/workspace/already-admitted.md');
+    store.dispatch(addArtifact({ sessionId: doc.sessionId, artifact: doc }));
+    await flushEffects();
+    expect(submitBatch).toHaveBeenCalledWith({
+      filePaths: [doc.filePath],
+      sourceType: KnowledgeAuditSourceType.AgentGenerated,
+    });
+
+    store.dispatch(addArtifact({ sessionId: doc.sessionId, artifact: { ...doc, id: 'new-identity' } }));
+    await flushEffects();
+    store.dispatch(setSessionArtifacts({ sessionId: doc.sessionId, artifacts: [{ ...doc, id: 'replayed' }] }));
+    await flushEffects();
+    expect(submitBatch).toHaveBeenCalledTimes(1);
+
+    statFile.mockResolvedValue({ success: true, size: 100, mtimeMs: 2 });
+    store.dispatch(addArtifact({ sessionId: doc.sessionId, artifact: { ...doc, id: 'modified' } }));
+    await flushEffects();
+    expect(submitBatch).toHaveBeenCalledTimes(2);
+  });
+
+  test('remembers accepted legacy submissions without skippedCount', async () => {
+    const { store, submitBatch } = setupAudit({ batchId: 'batch-1', jobIds: ['job-1'] });
+    const doc = artifact('/workspace/newly-submitted.md');
+    store.dispatch(addArtifact({ sessionId: doc.sessionId, artifact: doc }));
+    await flushEffects();
+    store.dispatch(addArtifact({ sessionId: doc.sessionId, artifact: { ...doc, id: 'rediscovered' } }));
+    await flushEffects();
+    expect(submitBatch).toHaveBeenCalledTimes(1);
+  });
+
+  test('does not remember an unsuccessful empty response', async () => {
+    const { store, submitBatch } = setupAudit({ batchId: '', jobIds: [], skippedCount: 0 });
+    const doc = artifact('/workspace/not-accepted.md');
+    store.dispatch(addArtifact({ sessionId: doc.sessionId, artifact: doc }));
+    await flushEffects();
+    store.dispatch(addArtifact({ sessionId: doc.sessionId, artifact: { ...doc, id: 'retry' } }));
+    await flushEffects();
+    expect(submitBatch).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe('isTianwenAutoUploadArtifact', () => {

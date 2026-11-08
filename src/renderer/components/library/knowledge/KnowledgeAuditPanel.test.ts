@@ -94,6 +94,29 @@ const render = (overrides: Partial<KnowledgeRelationView> = {}): string => {
 };
 
 describe('conflict details presentation', () => {
+  test('new files and audit history do not display admission or history badges', () => {
+    for (const rightIsHistory of [false, true]) {
+      const html = render({ rightIsHistory });
+      expect(html).not.toContain('knowledgeAuditSideCurrent');
+      expect(html).not.toContain('knowledgeAuditHistoryDoc');
+      expect(html).not.toContain('knowledgeAuditInLocalKnowledge');
+    }
+  });
+
+  test.each([[true, false], [false, true], [true, true], [false, false]] as const)(
+    'ignores former membership hints for A=%s B=%s',
+    (leftInLocalKnowledge, rightInLocalKnowledge) => {
+      const formerHints = { leftInLocalKnowledge, rightInLocalKnowledge };
+      const html = render({ ...formerHints, rightIsHistory: true });
+      expect(html).not.toContain('knowledgeAuditInLocalKnowledge');
+      expect(html).not.toContain('knowledgeAuditSideCurrent');
+      expect(html).not.toContain('knowledgeAuditHistoryDoc');
+      expect(html).not.toContain('knowledgeAuditStatusUploaded');
+      expect(html).toContain('08-project-plan-v2.md');
+      expect(html).toContain('07-project-plan-v1.md');
+    },
+  );
+
   test('shows the two originals without relation type, confidence, rationale or extracted values', () => {
     const html = render();
     expect(html).toContain(originalA);

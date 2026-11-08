@@ -436,6 +436,99 @@ describe('audit to local knowledge admission', () => {
     expect(upload).toHaveBeenCalledWith(expect.anything(), copy.filePath);
   });
 
+  test('unchanged admitted sources are skipped before creating tasks and preserve their history', async () => {
+    const source = write('04-prod-timeout-v1.md', '# 规范\n\n生产环境接口超时时间为30秒。');
+    const first = await run([source]);
+    const originalJob = store.getJob(first.jobIds[0]);
+    const history = store.listHistoryDocuments({ ownerScope: 'owner', knowledgeBaseId: 'kb' });
+    const result = await coordinator.submitBatch({ filePaths: [source], sourceType: KnowledgeAuditSourceType.Manual });
+    expect(result).toEqual({ batchId: '', jobIds: [], skippedCount: 1 });
+    expect(store.listJobs({ ownerScope: 'owner' })).toHaveLength(1);
+    expect(store.getJob(first.jobIds[0])).toEqual(originalJob);
+    expect(store.listHistoryDocuments({ ownerScope: 'owner', knowledgeBaseId: 'kb' })).toEqual(history);
+    expect(localKnowledge.getState().documents).toHaveLength(1);
+    expect(upload).not.toHaveBeenCalled();
+  });
+
+  test('new batch files still compare against each other and against the skipped file as history', async () => {
+    const source = write('04-prod-timeout-v1.md', '# 规范\n\n生产环境接口超时时间为30秒。');
+    const original = await run([source]);
+    const v2 = write('05-prod-timeout-v2.md', '# 规范\n\n生产环境接口超时时间为60秒。');
+    const v3 = write('06-prod-timeout-v3.md', '# 规范\n\n生产环境接口超时时间为90秒。');
+    const next = await run([source, v2, v3]);
+    expect(next.skippedCount).toBe(1);
+    expect(next.jobIds).toHaveLength(2);
+    expect(store.listJobs({ ownerScope: 'owner', batchId: next.batchId }).map((job) => job.fileName))
+      .toEqual(['05-prod-timeout-v2.md', '06-prod-timeout-v3.md']);
+    const relations = store.listRelations({ ownerScope: 'owner', batchId: next.batchId });
+    expect(relations.some((rel) => !rel.rightIsHistory)).toBe(true);
+    expect(relations.filter((rel) => rel.rightIsHistory).map((rel) => rel.rightFileId))
+      .toEqual([original.jobIds[0], original.jobIds[0]]);
+    expect(store.listJobs({ ownerScope: 'owner' })).toHaveLength(3);
+  });
+
+  test('an all-skipped submission never runs another pending batch', async () => {
+    const source = write('admitted.md', '# 内容\n\n已有文档。');
+    await run([source]);
+    const pending = await coordinator.submitBatch({
+      filePaths: [write('pending.md', '# 另外内容\n\n待检测文档。')], sourceType: KnowledgeAuditSourceType.Manual,
+    });
+    const skipped = await run([source]);
+    expect(skipped.batchId).toBe('');
+    expect(store.getJob(pending.jobIds[0])?.status).toBe(KnowledgeAuditStatus.Pending);
+  });
+
+  test('same-path pending files are not considered successfully admitted', async () => {
+    const source = write('pending.md', '# 内容\n\n待检测文档。');
+    await coordinator.submitBatch({ filePaths: [source], sourceType: KnowledgeAuditSourceType.Manual });
+    const next = await run([source]);
+    expect(next.jobIds).toHaveLength(1);
+    expect(next.skippedCount).toBe(0);
+  });
+
+  test.each([false, true])('a missing or changed local copy does not cause the source to be skipped (missing=%s)', async (missing) => {
+    const source = write('source.md', '# 内容\n\n已有文档。');
+    await run([source]);
+    const copyPath = localKnowledge.getState().documents[0].filePath;
+    if (missing) fs.unlinkSync(copyPath);
+    else fs.writeFileSync(copyPath, '# 已修改的本地副本');
+    const next = await coordinator.submitBatch({ filePaths: [source], sourceType: KnowledgeAuditSourceType.Manual });
+    expect(next.jobIds).toHaveLength(1);
+    expect(next.skippedCount).toBe(0);
+  });
+
+  test('changing only modification time does not prevent the unchanged source from being skipped', async () => {
+    const source = write('time.md', '# 内容\n\n没有变化。');
+    await run([source]);
+    fs.utimesSync(source, new Date(), new Date(Date.now() + 60_000));
+    expect((await run([source])).jobIds).toEqual([]);
+  });
+
+  test('a removed local copy can still be manually re-added', async () => {
+    const source = write('removed.md', '# 内容\n\n没有变化。');
+    await run([source]);
+    localKnowledge.removeDocument(localKnowledge.getState().documents[0].id);
+    const next = await run([source]);
+    expect(next.jobIds).toHaveLength(1);
+    expect(next.skippedCount).toBe(0);
+    expect(localKnowledge.getState().documents).toHaveLength(1);
+  });
+
+  test('same path and hash are not skipped across owners or knowledge base scopes', async () => {
+    const source = write('scope.md', '# 内容\n\n没有变化。');
+    await run([source]);
+    for (const [owner, kbId, tenantId] of [['other-owner', 'kb', undefined], ['owner', 'other-kb', undefined], ['owner', 'kb', 2]] as const) {
+      const other = new KnowledgeAuditCoordinator({
+        store, localKnowledge, getOwnerScope: () => owner,
+        getTianwenConfig: () => ({ apiKey: 'test', kbId, tianwenTenantId: tenantId }),
+        uploadFileToKb: upload, notifyChanged: changed,
+      });
+      const next = await other.submitBatch({ filePaths: [source], sourceType: KnowledgeAuditSourceType.Manual });
+      expect(next.jobIds).toHaveLength(1);
+      expect(next.skippedCount).toBe(0);
+    }
+  });
+
   test('renamed same-name files retain distinct local links and repeated content is deduplicated', async () => {
     const a = write('one/note.md', '# 水果\n\n苹果很好吃。');
     const b = write('two/note.md', '# 旅行\n\n这里记录出游的见闻。');
@@ -445,7 +538,9 @@ describe('audit to local knowledge admission', () => {
     expect(new Set(jobIds.map((id) => store.getJob(id)?.localDocumentId)).size).toBe(2);
     const again = await run([a]);
     expect(localKnowledge.getState().documents).toHaveLength(2);
-    expect(store.getJob(again.jobIds[0])?.localDocumentId).toBe(store.getJob(jobIds[0])?.localDocumentId);
+    expect(again.jobIds).toEqual([]);
+    expect(again.skippedCount).toBe(1);
+    expect(store.getJob(jobIds[0])?.localDocumentId).toBeDefined();
   });
 
   test('changed admitted copy is blocked from parsing by the existing hash gate', async () => {

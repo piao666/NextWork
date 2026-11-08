@@ -417,8 +417,11 @@ export interface KnowledgeAuditSubmitBatchRequest {
 
 /** 提交审计的返回。 */
 export interface KnowledgeAuditSubmitBatchResponse {
+  /** Empty when every input was skipped and no batch was created. */
   batchId: string;
   jobIds: string[];
+  /** Same-path sources whose content is unchanged and still present in local knowledge. */
+  skippedCount?: number;
 }
 
 /** 关系决策入参（Resolve）。 */

@@ -48,6 +48,7 @@ import { isKnowledgeAuditInboxJob, KnowledgeAuditSourceType } from '../../../../
 import type { TianwenKbDocument } from '../../../../shared/tianwen/constants';
 import { MANAGEMENT_TITLE_TEXT } from '../../common/managementTypography';
 import { KnowledgeAuditPanel } from '../knowledge/KnowledgeAuditPanel';
+import { knowledgeAuditSubmitMessage } from '../knowledge/knowledgeAuditSubmitMessage';
 import LibraryShareConfirmDialog from '../LibraryShareConfirmDialog';
 import {
   canDeepProcess,
@@ -311,12 +312,13 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
       if (!picked?.success || picked.paths.length === 0) return;
       try {
         const result = await audit.submitBatch({ filePaths: picked.paths, sourceType: KnowledgeAuditSourceType.Manual });
-        if (!result?.batchId) {
+        const message = knowledgeAuditSubmitMessage(result, t, 'localKbAddSubmitted');
+        if (!message) {
           showNotice(NoticeTone.Error, t('localKbAddSubmitFailed'));
           return;
         }
-        setAuditBatchId(result.batchId);
-        showNotice(NoticeTone.Info, tf('localKbAddSubmitted', { count: picked.paths.length }));
+        if (result.batchId) setAuditBatchId(result.batchId);
+        showNotice(NoticeTone.Info, message);
       } catch (error) {
         console.error('[LocalKb] add submit failed:', error);
         showNotice(NoticeTone.Error, t('localKbAddSubmitFailed'));
@@ -493,11 +495,10 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
             filePaths: plan.toAudit.map((doc) => doc.filePath),
             sourceType: KnowledgeAuditSourceType.Manual,
           });
-          if (result?.batchId) {
-            setAuditBatchId(result.batchId);
-            messages.push(plan.toAudit.length === 1
-              ? tf('knowledgeDocDeepProcessSubmitted', { name: plan.toAudit[0].name })
-              : tf('knowledgeDocParseSubmittedMany', { count: plan.toAudit.length }));
+          const message = knowledgeAuditSubmitMessage(result, t, 'knowledgeDocParseSubmittedMany');
+          if (message) {
+            if (result.batchId) setAuditBatchId(result.batchId);
+            messages.push(message);
           } else {
             failed += plan.toAudit.length;
             messages.push(t('knowledgeDocParseSubmitFailed'));

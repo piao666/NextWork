@@ -37,6 +37,7 @@ import React, {
 } from 'react';
 import { createPortal } from 'react-dom';
 
+import { KnowledgeAuditSourceType } from '../../../../shared/knowledgeAudit/constants';
 import {
   type TianwenKbChunk,
   type TianwenKbDetail,
@@ -49,6 +50,7 @@ import { i18nService } from '../../../services/i18n';
 import MarkdownContent from '../../MarkdownContent';
 import LibraryLocalKnowledgeView from '../localKnowledge/LibraryLocalKnowledgeView';
 import { KnowledgeAuditPanel } from './KnowledgeAuditPanel';
+import { knowledgeAuditSubmitMessage } from './knowledgeAuditSubmitMessage';
 
 // ---------------------------------------------------------------------------
 // 常量与小工具
@@ -504,13 +506,9 @@ const DocumentsPanel: React.FC<{
     }
     setUploading(true);
     try {
-      const result = await ka?.submitBatch?.({ filePaths, sourceType: 'manual' });
-      if (result?.batchId) {
-        setAuditBatchId(result.batchId);
-        showUploadToast(t('knowledgeAuditSubmitted').replace('{count}', String(filePaths.length)));
-      } else {
-        showUploadToast(t('knowledgeAuditSubmitFailed'));
-      }
+      const result = await ka?.submitBatch?.({ filePaths, sourceType: KnowledgeAuditSourceType.Manual });
+      if (result?.batchId) setAuditBatchId(result.batchId);
+      showUploadToast(knowledgeAuditSubmitMessage(result, t) ?? t('knowledgeAuditSubmitFailed'));
     } catch {
       showUploadToast(t('knowledgeAuditSubmitFailed'));
     } finally {

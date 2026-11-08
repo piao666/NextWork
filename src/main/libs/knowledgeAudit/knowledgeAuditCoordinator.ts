@@ -21,6 +21,7 @@ import {
   type KnowledgeAuditSourceType,
   type KnowledgeAuditStatus,
   KnowledgeAuditStatus as Status,
+  type KnowledgeAuditSubmitBatchResponse,
   type KnowledgeEvidenceView,
   type KnowledgeUploadBatchResult,
   type KnowledgeUploadResultItem,
@@ -34,6 +35,7 @@ import {
 } from '../../../shared/knowledgeAudit/constants';
 import { type TianwenConfig, type TianwenUploadResult } from '../../../shared/tianwen/constants';
 import type { KnowledgeAuditModelClient, ModelJudgeInput } from './knowledgeAuditModelClient';
+import { excludeUnchangedAdmittedFiles } from './knowledgeAuditSubmission';
 import {
   type KnowledgeExtractor,
   RuleKnowledgeExtractor,
@@ -210,7 +212,7 @@ export class KnowledgeAuditCoordinator {
   async submitBatch(request: {
     filePaths: string[];
     sourceType: KnowledgeAuditSourceType;
-  }): Promise<{ batchId: string; jobIds: string[] }> {
+  }): Promise<KnowledgeAuditSubmitBatchResponse> {
     const filePaths = Array.from(new Set(request.filePaths));
     if (filePaths.length === 0) {
       throw new Error('提交的文件列表为空');
@@ -226,15 +228,24 @@ export class KnowledgeAuditCoordinator {
       : undefined;
     const knowledgeBaseId = config?.kbId;
 
-    const batchId = newId('batch');
+    const ownerScope = this.deps.getOwnerScope();
+    const pendingPaths = await excludeUnchangedAdmittedFiles({
+      filePaths,
+      scope: { ownerScope, tenantId, knowledgeBaseId },
+      jobs: this.deps.store.listJobs({ ownerScope }),
+      documents: this.deps.localKnowledge?.getState().documents ?? [],
+      hashFile: sha256OfFile,
+    });
+    const skippedCount = filePaths.length - pendingPaths.length;
+    const batchId = pendingPaths.length > 0 ? newId('batch') : '';
     const jobIds: string[] = [];
-    for (const filePath of filePaths) {
+    for (const filePath of pendingPaths) {
       // 同路径旧任务失效（§11.4：文件重新提交审计 → 旧检测结果作废）：
       // agent 修改文件后重新提交时，面板只留本条最新任务。
-      this.deps.store.supersedeJobsByPath(filePath, this.deps.getOwnerScope());
+      this.deps.store.supersedeJobsByPath(filePath, ownerScope);
       const job = this.deps.store.createJob({
         batchId,
-        ownerScope: this.deps.getOwnerScope(),
+        ownerScope,
         tenantId,
         knowledgeBaseId,
         filePath,
@@ -244,12 +255,13 @@ export class KnowledgeAuditCoordinator {
       });
       jobIds.push(job.jobId);
     }
-    return { batchId, jobIds };
+    return { batchId, jobIds, skippedCount };
   }
 
   // —— 批次执行（状态机 §12.1）——
 
   runBatch(batchId: string): Promise<void> {
+    if (!batchId) return Promise.resolve();
     // 串行化：同一时刻只跑一个批次，避免多批次并发解析阻塞主进程。
     this.runChain = this.runChain.then(() => this.doRunBatch(batchId));
     return this.runChain;

@@ -1,5 +1,6 @@
 import { createListenerMiddleware } from '@reduxjs/toolkit';
 
+import { KnowledgeAuditSourceType } from '../../shared/knowledgeAudit/constants';
 import {
   isLibraryArtifactType,
   LibraryOrigin,
@@ -73,9 +74,9 @@ const submitArtifactsToKnowledgeAudit = async (
     try {
       const result = await audit.submitBatch({
         filePaths: [artifact.filePath],
-        sourceType: 'agent_generated',
+        sourceType: KnowledgeAuditSourceType.AgentGenerated,
       });
-      if (result.batchId) {
+      if (result.batchId || (result.skippedCount ?? 0) > 0) {
         auditSubmittedFingerprints.set(normalizedPath, fingerprint);
       } else {
         console.debug('[KnowledgeAudit] Generated document was not accepted for local audit.');
