@@ -11,6 +11,7 @@
 
 import crypto from 'crypto';
 import fs from 'fs';
+import path from 'path';
 
 import {
   isBlockingRelation,
@@ -366,11 +367,15 @@ export class KnowledgeAuditCoordinator {
         fileMtimeMs: fs.existsSync(job.filePath) ? Math.round(fs.statSync(job.filePath).mtimeMs) : undefined,
       });
 
-      // §4 本地去重：同哈希且此前已上传天问的文件走快速通道——
-      // 无需重复解析/比较（内容一致事实一致），直接进入待选择；
-      // 上传时天问自身按 MD5 去重（409 = 成功复用）。
+      // §4 本地去重（快速通道）：仅限同一路径 —— 同路径同内容重检测无事可做，
+      // 内容一致事实一致，直接进入待选择（上传时天问自身按 MD5 去重，409 = 成功复用）。
+      // 不同路径的同内容不进快速通道：必须走完比较，由「文档重复」关系请用户定夺保留哪份。
       const existing = store.findHistoryDocumentByHash(job.ownerScope, fileHash);
-      if (existing?.uploaded && isSupportedKnowledgeAuditFile(job.filePath)) {
+      if (
+        existing?.uploaded
+        && isSupportedKnowledgeAuditFile(job.filePath)
+        && path.resolve(existing.filePath) === path.resolve(job.filePath)
+      ) {
         store.updateJob(job.jobId, { status: Status.ReadyForSelection });
         this.emit(job.jobId, job.batchId, Status.ReadyForSelection);
         return;
@@ -493,6 +498,69 @@ export class KnowledgeAuditCoordinator {
           }];
         });
 
+      const leftFileHash = fileHashByJobId.get(job.jobId);
+      // —— 文档级合并（同一逻辑文档只算一份）——
+      // 同路径 = 同一逻辑文档的旧版本：新内容已在解析阶段替换其缓存，以最新为准，
+      // 不与自己的旧版本比较，也不要求用户对“新旧版本”四选一。
+      // 同路径/同内容的重复历史行只留一个代表，否则同一文档会被当成 N 份历史文档，
+      // 同一主题按副本数膨胀出 N 条相同冲突（同一文档多次加入的教训）。
+      const others = [...batchOthers, ...historyDocs];
+      const foreignOthers = others.filter(
+        (other) => path.resolve(other.filePath) !== path.resolve(job.filePath),
+      );
+      const seenPaths = new Set<string>();
+      const seenHashes = new Set<string>();
+      const representatives: KnowledgeDocRef[] = [];
+      let duplicatePartner: KnowledgeDocRef | undefined;
+      for (const other of foreignOthers) {
+        const otherHash = other.fileHash ?? '';
+        if (leftFileHash && otherHash === leftFileHash) {
+          // 与新文档整文件完全相同（不同路径）：文档重复。一对内容只记第一个
+          // 伙伴（优先本批次待处理任务），不再做事实级比较。
+          duplicatePartner ??= other;
+          continue;
+        }
+        const otherPath = path.resolve(other.filePath);
+        if (seenPaths.has(otherPath) || (otherHash && seenHashes.has(otherHash))) continue;
+        seenPaths.add(otherPath);
+        if (otherHash) seenHashes.add(otherHash);
+        representatives.push(other);
+      }
+
+      // 「文档重复」关系：一双文档一条，阻断并请用户选择保留哪份。
+      if (
+        duplicatePartner
+        && !this.isJobInvalidated(job.jobId)
+        && (duplicatePartner.isHistory
+          ? store.hasHistoryDocument(duplicatePartner.fileId, ownerScope)
+          : !this.isJobInvalidated(duplicatePartner.fileId))
+      ) {
+        store.saveRelation({
+          relationId: `rel-dup-${[job.jobId, duplicatePartner.fileId].sort().join('::')}`,
+          ownerScope,
+          tenantId: job.tenantId,
+          knowledgeBaseId: job.knowledgeBaseId,
+          batchId,
+          jobId: job.jobId,
+          leftFileId: job.jobId,
+          rightFileId: duplicatePartner.fileId,
+          rightIsHistory: duplicatePartner.isHistory,
+          rightFileName: duplicatePartner.fileName,
+          relationType: KnowledgeRelationType.Duplicate,
+          confidence: 1,
+          subject: job.fileName,
+          predicate: KnowledgeRelationType.Duplicate,
+          scopeOverlap: true,
+          timeOverlap: 'yes',
+          reason: '不同路径下整文件 SHA-256 相同，内容完全一致（文档重复）',
+          recommendation: 'request_confirmation',
+          leftEvidence: knowledge.claims.length > 0 ? toEvidenceViews(knowledge.claims[0]) : [],
+          rightEvidence: duplicatePartner.knowledge.claims.length > 0
+            ? toEvidenceViews(duplicatePartner.knowledge.claims[0])
+            : [],
+        });
+      }
+
       const matchResult = matchCandidateClaimPairs(
         {
           fileId: job.jobId,
@@ -502,9 +570,9 @@ export class KnowledgeAuditCoordinator {
           knowledge,
           isHistory: false,
           jobId: job.jobId,
-          fileHash: fileHashByJobId.get(job.jobId),
+          fileHash: leftFileHash,
         },
-        [...batchOthers, ...historyDocs],
+        representatives,
       );
       const candidates = matchResult.pairs;
       if (matchResult.truncated) {

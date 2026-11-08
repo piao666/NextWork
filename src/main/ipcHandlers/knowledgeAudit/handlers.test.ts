@@ -269,6 +269,7 @@ describe('knowledge audit handlers', () => {
   test.each([
     [KnowledgeRelationType.Contradicts, 0.9, true],
     [KnowledgeRelationType.Supersedes, 0.9, true],
+    [KnowledgeRelationType.Duplicate, 1, true],
     [KnowledgeRelationType.Uncertain, 0.65, true],
     [KnowledgeRelationType.Uncertain, 0.64, false],
     [KnowledgeRelationType.Supports, 0.9, false],

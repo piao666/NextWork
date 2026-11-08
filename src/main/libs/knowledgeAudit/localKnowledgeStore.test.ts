@@ -391,6 +391,68 @@ describe('KnowledgeAuditStore', () => {
       expect(docs.find((d) => d.filePath === '/docs/spec.md')?.fileHash).toBe('hash-new');
     });
 
+    test('same-path duplicate submissions leave only the newest cache row', () => {
+      // 同一路径不同任务、同内容重复提交：即便行键（任务 id）不同，
+      // 同一路径也只保留最新一条，不再按份数参与比较。
+      store.saveLocalDocument({
+        fileId: 'f-1',
+        ownerScope: 'user-a',
+        filePath: '/docs/spec.md',
+        fileName: 'spec.md',
+        fileHash: 'hash-1',
+        fileMtimeMs: 1000,
+        knowledge: knowledge('f-1'),
+        uploaded: false,
+      });
+      store.saveLocalDocument({
+        fileId: 'f-2',
+        ownerScope: 'user-a',
+        filePath: '/docs/spec.md',
+        fileName: 'spec.md',
+        fileHash: 'hash-1',
+        fileMtimeMs: 2000,
+        knowledge: knowledge('f-2'),
+        uploaded: false,
+      });
+
+      const docs = store.listHistoryDocuments({ ownerScope: 'user-a' });
+      expect(docs).toHaveLength(1);
+      expect(docs[0].fileId).toBe('f-2');
+    });
+
+    test('markAdmitted retires duplicate cache rows of the same document', () => {
+      const doc = store.createJob({
+        batchId: 'b1', ownerScope: 'user-a', filePath: '/docs/spec.md',
+        fileName: 'spec.md', fileHash: 'hash-1', sourceType: 'manual',
+      });
+      store.saveLocalDocument({
+        fileId: doc.jobId,
+        ownerScope: 'user-a',
+        filePath: '/docs/spec.md',
+        fileName: 'spec.md',
+        fileHash: 'hash-1',
+        knowledge: knowledge(doc.jobId),
+      });
+      // 旧版本遗留：同内容、不同路径的一行（换路径复投的重复副本）。
+      store.saveLocalDocument({
+        fileId: 'copy-row',
+        ownerScope: 'user-a',
+        filePath: '/docs/spec-copy.md',
+        fileName: 'spec-copy.md',
+        fileHash: 'hash-1',
+        knowledge: knowledge('copy-row'),
+      });
+      expect(store.listHistoryDocuments({ ownerScope: 'user-a' })).toHaveLength(2);
+
+      store.markAdmitted(doc.jobId, 'lib-1', '/library/spec.md');
+
+      // 入库后该文档的事实缓存是唯一权威来源：同内容/同路径旧行全部失效。
+      const remaining = store.listHistoryDocuments({ ownerScope: 'user-a' });
+      expect(remaining).toHaveLength(1);
+      expect(remaining[0].fileId).toBe(doc.jobId);
+      expect(remaining[0].filePath).toBe('/library/spec.md');
+    });
+
     test('finds history document by owner scope and file hash', () => {
       store.saveLocalDocument({
         fileId: 'f-1',

@@ -194,21 +194,22 @@ describe('knowledgeAuditE2E — 手测语料固化', () => {
     expect(relations[0].recommendation).toBe('suggest_supersedes');
   });
 
-  test('G5 完全相同：09 vs 10 → same_fact 1.0（SHA-256）', async () => {
+  test('G5 文档重复：09 vs 10（不同路径同内容）→ 1 条 duplicate 阻断', async () => {
     const a = corpus('09-identical-a.md');
     const b = corpus('10-identical-b.md');
     const { batchId } = await submit(harness, [a, b]);
 
     const relations = harness.store.listRelations({ ownerScope: 'user-e2e', batchId });
-    // 两个事实（并发数上限 + 缓存开启）→ 两条关系，均 same_fact 1.0。
-    expect(relations).toHaveLength(2);
-    for (const relation of relations) {
-      expect(relation.relationType).toBe(KnowledgeRelationType.SameFact);
-      expect(relation.confidence).toBe(1);
-    }
-    // 相同内容不阻断上传。
+    // 一对重复文档只生成一条文档级「文档重复」关系，不再按事实膨胀出成堆的 same_fact。
+    expect(relations).toHaveLength(1);
+    expect(relations[0].relationType).toBe(KnowledgeRelationType.Duplicate);
+    expect(relations[0].confidence).toBe(1);
+    expect(relations[0].leftFileId).not.toBe(relations[0].rightFileId);
+    // 文档重复阻断：等用户选择保留哪一份。
     const jobs = harness.store.listJobs({ ownerScope: 'user-e2e', batchId });
-    expect(jobs.every((job) => job.status === KnowledgeAuditStatus.ReadyForSelection)).toBe(true);
+    expect(jobs.every((job) => job.status === KnowledgeAuditStatus.AwaitingReview)).toBe(true);
+    // 未决策不上传。
+    expect(harness.uploadCalls).toHaveLength(0);
   });
 
   test('G6 状态冲突：11 vs 12 → contradicts（极性相反）', async () => {

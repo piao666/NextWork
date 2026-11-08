@@ -86,7 +86,7 @@ export type KnowledgeAuditStatus = (typeof KnowledgeAuditStatus)[keyof typeof Kn
  *
  * 阻断策略：
  * - same_fact / supports / complements / related：不阻断；
- * - contradicts / supersedes：阻断并请求确认；
+ * - contradicts / supersedes / duplicate：阻断并请求确认；
  * - uncertain：缺少时间、范围或证据，置信度 >= 0.65 时阻断。
  */
 export const KnowledgeRelationType = {
@@ -100,6 +100,11 @@ export const KnowledgeRelationType = {
   Related: 'related',
   /** 冲突：主体、属性、适用范围一致，取值不兼容或状态极性相反；需双边原文证据，缺少证据降级 uncertain → 阻断。 */
   Contradicts: 'contradicts',
+  /**
+   * 文档重复：不同路径下整文件内容完全相同（SHA-256 一致）。
+   * 不是事实级冲突，而是文档级重复；一对文档只生成一条，阻断并请用户选择保留哪份。
+   */
+  Duplicate: 'duplicate',
   /** 版本演进：出现替代/修订信号或有效期不重叠，新版本取代旧版本；需双边原文证据，缺少证据降级 uncertain → 阻断。 */
   Supersedes: 'supersedes',
   /** 存疑：范围、时间或证据不足无法判定；置信度 >= 0.65 时阻断并请求确认，低于则只保留检测记录。 */
@@ -111,6 +116,7 @@ export type KnowledgeRelationType = (typeof KnowledgeRelationType)[keyof typeof 
 export const BLOCKING_RELATION_TYPES: readonly KnowledgeRelationType[] = [
   KnowledgeRelationType.Contradicts,
   KnowledgeRelationType.Supersedes,
+  KnowledgeRelationType.Duplicate,
 ];
 
 /** 事实状态信号（提取器写入、裁决器消费）。 */
@@ -124,7 +130,7 @@ export type KnowledgeClaimStatusSignal =
 /**
  * 判断某条关系当前是否阻断上传（开发方案 §10.1/§10.5）。
  *
- * - contradicts / supersedes：始终阻断；
+ * - contradicts / supersedes / duplicate：始终阻断；
  * - uncertain：置信度 >= 0.65 时阻断并请求确认，低于则只保留检测记录。
  */
 export function isBlockingRelation(
@@ -134,6 +140,7 @@ export function isBlockingRelation(
   if (
     relationType === KnowledgeRelationType.Contradicts
     || relationType === KnowledgeRelationType.Supersedes
+    || relationType === KnowledgeRelationType.Duplicate
   ) {
     return true;
   }

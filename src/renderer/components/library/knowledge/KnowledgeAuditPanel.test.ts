@@ -221,6 +221,22 @@ describe('conflict details presentation', () => {
     expect(render({ relationType: KnowledgeRelationType.Supports })).toBe('');
     expect(render({ relationType: KnowledgeRelationType.Uncertain, confidence: 0.1 })).toBe('');
   });
+
+  test('duplicate relations show the duplicate detail instead of per-fact originals', () => {
+    const html = render({
+      relationType: KnowledgeRelationType.Duplicate,
+      leftEvidence: [{ text: originalA }],
+      rightEvidence: [{ text: originalB }],
+    });
+    expect(html).toContain('knowledgeAuditDuplicateDetail');
+    // 文档重复是文档级冲突：不落入两侧事实原文的对比视图。
+    expect(html).not.toContain(originalA);
+    expect(html).not.toContain(originalB);
+    expect(html).not.toContain('knowledgeAuditOriginalMissing');
+    expect(html).toContain('08-project-plan-v2.md');
+    expect(html).toContain('07-project-plan-v1.md');
+    expect(state.buttons).toHaveLength(4);
+  });
 });
 
 describe('atomic conflict choices', () => {

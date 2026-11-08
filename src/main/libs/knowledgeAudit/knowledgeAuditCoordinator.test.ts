@@ -107,6 +107,53 @@ describe('knowledgeAuditCoordinator', () => {
     expect(store.listRelations({ ownerScope: 'user-a', batchId })).toHaveLength(1);
   });
 
+  test('resubmitting an unchanged path is silently skipped without a new job', async () => {
+    const filePath = writeFile('stable.md', '# 规范\n\n接口超时时间为60秒。');
+    const first = await submitAndRun([filePath]);
+    expect(store.getJob(first.jobIds[0])?.status).toBe(KnowledgeAuditStatus.ReadyForSelection);
+
+    // 同路径 + 内容未变：理论上无需更新 → 静默跳过，不建新任务。
+    const second = await coordinator.submitBatch({
+      filePaths: [filePath],
+      sourceType: KnowledgeAuditSourceType.Manual,
+    });
+    expect(second.batchId).toBe('');
+    expect(second.jobIds).toHaveLength(0);
+    expect(second.skippedCount).toBe(1);
+    expect(store.listJobs({ ownerScope: 'user-a' })).toHaveLength(1);
+  });
+
+  test('duplicate history rows collapse into one conflict per topic', async () => {
+    const a = writeFile('hist-dup.md', '# 规范\n\n生产环境接口超时时间为30秒。');
+    const first = await submitAndRun([a]);
+    expect(store.getJob(first.jobIds[0])?.status).toBe(KnowledgeAuditStatus.ReadyForSelection);
+
+    // 直接复制一行历史缓存（同路径、同内容）：模拟同一文档被多次提交后
+    // 在事实缓存里留下的重复行（曾导致同一主题膨胀出 N 处冲突）。
+    const insertLegacyDuplicate = db.prepare(
+      `INSERT INTO knowledge_local_documents (
+         file_id, owner_scope, tenant_id, knowledge_base_id, file_path, file_name,
+         file_hash, file_mtime_ms, title, summary, keywords_json, entities_json, claims_json,
+         extraction_mode, extraction_confidence, uploaded, tianwen_document_id, extracted_at, updated_at
+       )
+       SELECT 'legacy-dup-row', owner_scope, tenant_id, knowledge_base_id, file_path, file_name,
+         file_hash, file_mtime_ms, title, summary, keywords_json, entities_json, claims_json,
+         extraction_mode, extraction_confidence, uploaded, tianwen_document_id, extracted_at, updated_at
+       FROM knowledge_local_documents WHERE file_id = ?`,
+    );
+    expect(insertLegacyDuplicate.run(first.jobIds[0]).changes).toBe(1);
+
+    const b = writeFile('conflict-new.md', '# 规范\n\n生产环境接口超时时间为60秒。');
+    const second = await submitAndRun([b]);
+
+    const relations = store
+      .listRelations({ ownerScope: 'user-a', batchId: second.batchId })
+      .filter((relation) => relation.jobId === second.jobIds[0]);
+    // 两行重复缓存合并为一份历史文档：同一主题只产生 1 条冲突。
+    expect(relations).toHaveLength(1);
+    expect(relations[0].relationType).toBe(KnowledgeRelationType.Contradicts);
+  });
+
   test('batch-internal conflict produces blocking relation and awaiting_review', async () => {
     const a = writeFile('a.md', '# 规范\n\n生产环境接口超时时间为30秒。');
     const b = writeFile('b.md', '# 规范\n\n生产环境接口超时时间为60秒。');
@@ -469,14 +516,14 @@ describe('knowledgeAuditCoordinator — 模型裁决与恢复集成', () => {
 
     const a = path.join(tempDir, 'a.md');
     const b = path.join(tempDir, 'b.md');
-    // 无证据文本的事实无法构造——直接验证低置信路径：规则 same_fact 高置信不调模型。
+    // 单位归一化等价（60秒=60000毫秒）→ same_fact 高置信 → 不咨询模型。
     fs.writeFileSync(a, '# 规范\n\n生产环境接口超时时间为60秒。');
-    fs.writeFileSync(b, '# 规范\n\n生产环境接口超时时间为60秒。');
+    fs.writeFileSync(b, '# 规范\n\n生产环境接口超时时间为60000毫秒。');
     await submitAndRun(coordinator, [a, b]);
 
     const relations = store.listRelations({ ownerScope: 'user-a' });
     expect(relations[0].relationType).toBe(KnowledgeRelationType.SameFact);
-    // same_fact 非阻断且置信 0.85 → 在 0.65-0.85 窗口外 → 不咨询模型。
+    // same_fact 非阻断且置信 >= 0.9 → 在 0.65-0.85 咨询窗口外 → 不咨询模型。
     expect(judgeRelation).not.toHaveBeenCalled();
   });
 
@@ -507,27 +554,54 @@ describe('knowledgeAuditCoordinator — 模型裁决与恢复集成', () => {
     }
   });
 
-  test('same-hash already-uploaded file fast-paths to ready_for_selection', async () => {
+  test('same-hash renamed copy surfaces a blocking duplicate relation instead of a silent fast path', async () => {
     const filePath = path.join(tempDir, 'same.md');
     fs.writeFileSync(filePath, '# 规范\n\n接口超时时间为60秒。');
 
-    // 第一轮：上传完成 → 历史缓存标 uploaded。
+    // 第一轮：原路径上传完成 → 历史缓存标 uploaded。
     const first = makeCoordinator();
     const r1 = await submitAndRun(first, [filePath]);
     store.setSelection(r1.jobIds[0], true);
     await first.uploadSelected({ batchId: r1.batchId, fileIds: r1.jobIds });
     expect(uploadCalls).toHaveLength(1);
 
-    // 第二轮同内容不同文件名：应快速通道，不产生新关系。
+    // 第二轮同内容、不同路径：不再静默走快速通道 —— 不同路径的同内容是一份
+    // 重复文档，需生成「文档重复」关系让用户选择保留哪份。
     const copyPath = path.join(tempDir, 'same-copy.md');
     fs.copyFileSync(filePath, copyPath);
     const second = makeCoordinator();
     const r2 = await submitAndRun(second, [copyPath]);
 
     const job = store.getJob(r2.jobIds[0]);
-    expect(job?.status).toBe(KnowledgeAuditStatus.ReadyForSelection);
+    expect(job?.status).toBe(KnowledgeAuditStatus.AwaitingReview);
     const relations = store.listRelations({ ownerScope: 'user-a', batchId: r2.batchId });
-    expect(relations).toHaveLength(0);
+    expect(relations).toHaveLength(1);
+    expect(relations[0].relationType).toBe(KnowledgeRelationType.Duplicate);
+    expect(relations[0].rightIsHistory).toBe(true);
+    expect(relations[0].confidence).toBe(1);
+  });
+
+  test('same-path resubmission after upload is silently skipped without a new job', async () => {
+    const filePath = path.join(tempDir, 'same-path.md');
+    fs.writeFileSync(filePath, '# 规范\n\n接口超时时间为60秒。');
+
+    // 第一轮：原路径上传完成（该内容已终态处理）。
+    const first = makeCoordinator();
+    const r1 = await submitAndRun(first, [filePath]);
+    store.setSelection(r1.jobIds[0], true);
+    await first.uploadSelected({ batchId: r1.batchId, fileIds: r1.jobIds });
+    expect(uploadCalls).toHaveLength(1);
+
+    // 第二轮同路径同内容：无需更新 → 静默跳过，不建新任务、不产生新关系。
+    const second = makeCoordinator();
+    const r2 = await second.submitBatch({
+      filePaths: [filePath],
+      sourceType: KnowledgeAuditSourceType.Manual,
+    });
+    expect(r2.jobIds).toHaveLength(0);
+    expect(r2.skippedCount).toBe(1);
+    expect(store.listJobs({ ownerScope: 'user-a' })).toHaveLength(1);
+    expect(store.listRelations({ ownerScope: 'user-a' })).toHaveLength(0);
   });
 
   test('resumePendingJobs resets stuck uploading jobs to ready_for_selection', async () => {
@@ -543,7 +617,7 @@ describe('knowledgeAuditCoordinator — 模型裁决与恢复集成', () => {
     expect(job?.status).toBe(KnowledgeAuditStatus.ReadyForSelection);
   });
 
-  test('identical files in one batch judge same_fact at full confidence', async () => {
+  test('identical files in one batch produce a single blocking duplicate relation', async () => {
     const a = path.join(tempDir, 'dup1.md');
     const b = path.join(tempDir, 'dup2.md');
     const content = '# 规范\n\n生产环境接口超时时间为60秒。';
@@ -553,10 +627,12 @@ describe('knowledgeAuditCoordinator — 模型裁决与恢复集成', () => {
     const { batchId } = await submitAndRun(coordinator, [a, b]);
 
     const relations = store.listRelations({ ownerScope: 'user-a', batchId });
+    // 不同路径、整文件相同 → 一条「文档重复」阻断关系，不再有事实级比较。
     expect(relations).toHaveLength(1);
-    expect(relations[0].relationType).toBe(KnowledgeRelationType.SameFact);
+    expect(relations[0].relationType).toBe(KnowledgeRelationType.Duplicate);
     expect(relations[0].confidence).toBe(1);
-    expect(relations[0].reason).toContain('SHA-256');
+    const jobs = store.listJobs({ ownerScope: 'user-a', batchId });
+    expect(jobs.every((job) => job.status === KnowledgeAuditStatus.AwaitingReview)).toBe(true);
   });
 
   test('low parse coverage marks detection truncated (§7.1 不输出无冲突结论)', async () => {
@@ -606,6 +682,8 @@ describe('knowledgeAuditCoordinator — 模型裁决与恢复集成', () => {
     const samePath = history.filter((doc) => doc.filePath === filePath);
     expect(samePath).toHaveLength(1);
     expect(samePath[0].fileHash).toBe(newJob?.fileHash);
+    // 同一路径的新版本不再与自己的旧版本比较：无冲突，无需用户确认。
+    expect(store.listRelations({ ownerScope: 'user-a' })).toHaveLength(0);
   });
 
   test('mid-run superseded jobs are not resurrected by the running batch', async () => {

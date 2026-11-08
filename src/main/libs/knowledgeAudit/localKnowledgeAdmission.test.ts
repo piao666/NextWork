@@ -5,7 +5,7 @@ import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
-import { isKnowledgeAuditInboxJob, KnowledgeAuditErrorCode, KnowledgeAuditSourceType, KnowledgeAuditStatus, KnowledgeConflictKeepChoice, KnowledgeDecisionAction } from '../../../shared/knowledgeAudit/constants';
+import { isKnowledgeAuditInboxJob, KnowledgeAuditErrorCode, KnowledgeAuditSourceType, KnowledgeAuditStatus, KnowledgeConflictKeepChoice, KnowledgeDecisionAction, KnowledgeRelationType } from '../../../shared/knowledgeAudit/constants';
 import { LocalKbService } from '../docClassify/localKbService';
 import { KnowledgeAuditCoordinator } from './knowledgeAuditCoordinator';
 import { initializeKnowledgeAuditTables, KnowledgeAuditStore } from './localKnowledgeStore';
@@ -182,6 +182,17 @@ describe('audit to local knowledge admission', () => {
     const content = '# 水果\n\n苹果很好吃。';
     const first = await run([write('first.md', content)], KnowledgeAuditSourceType.AgentGenerated);
     const duplicate = await run([write('duplicate.md', content)], KnowledgeAuditSourceType.AgentGenerated);
+
+    // 不同路径、同内容 → 一条「文档重复」阻断关系，等用户选择保留哪一份。
+    const relation = store
+      .listRelations({ ownerScope: 'owner' })
+      .find((rel) => rel.relationType === KnowledgeRelationType.Duplicate);
+    expect(relation).toBeDefined();
+    expect(store.getJob(duplicate.jobIds[0])?.status).toBe(KnowledgeAuditStatus.AwaitingReview);
+    expect(localKnowledge.getState().documents).toHaveLength(1);
+
+    // 用户保留新文档：新任务入库时内容去重绑定到现有副本而非取消任务。
+    coordinator.resolveConflictChoice(relation!.relationId, KnowledgeConflictKeepChoice.A);
     expect(localKnowledge.getState().documents).toHaveLength(1);
     expect(store.getJob(duplicate.jobIds[0])).toMatchObject({
       status: KnowledgeAuditStatus.ReadyForSelection,

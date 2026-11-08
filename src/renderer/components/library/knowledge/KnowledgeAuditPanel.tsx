@@ -16,6 +16,7 @@ import {
   KnowledgeConflictKeepChoice,
   KnowledgeDecisionAction,
   type KnowledgeEvidenceView,
+  KnowledgeRelationType,
   type KnowledgeRelationView,
 } from '../../../../shared/knowledgeAudit/constants';
 import { i18nService } from '../../../services/i18n';
@@ -360,10 +361,16 @@ export function KnowledgeAuditPanel({ onUploaded, showTitle = true }: KnowledgeA
                     <div className="mb-1.5 text-xs font-medium text-secondary">
                       {t('knowledgeAuditConflictDetails')}
                     </div>
-                    <div className="space-y-2">
-                      <ConflictFactSide label={t('knowledgeAuditDocA')} evidence={relation.leftEvidence} />
-                      <ConflictFactSide label={t('knowledgeAuditDocB')} evidence={relation.rightEvidence} />
-                    </div>
+                    {relation.relationType === KnowledgeRelationType.Duplicate ? (
+                      <p className="text-xs leading-5 text-foreground">
+                        {t('knowledgeAuditDuplicateDetail')}
+                      </p>
+                    ) : (
+                      <div className="space-y-2">
+                        <ConflictFactSide label={t('knowledgeAuditDocA')} evidence={relation.leftEvidence} />
+                        <ConflictFactSide label={t('knowledgeAuditDocB')} evidence={relation.rightEvidence} />
+                      </div>
+                    )}
                   </div>
                   <div className="mt-2 flex flex-wrap gap-1.5">
                     <button

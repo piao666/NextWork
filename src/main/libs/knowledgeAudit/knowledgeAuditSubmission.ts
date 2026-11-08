@@ -1,7 +1,17 @@
-/** Skip unchanged, already-admitted sources before creating audit jobs. History remains untouched. */
+/**
+ * Skip unchanged sources before creating audit jobs.
+ *
+ * A file is unchanged — and therefore needs no re-audit — when a previous audit
+ * job for the same path already recorded this exact content hash. An admitted
+ * job additionally requires a matching local-library copy, so a deleted or
+ * edited library copy falls through to a fresh audit. Skips are silent: the
+ * user's requirement is that an identical path + identical content is
+ * theoretically a no-op.
+ */
 import path from 'path';
 
 import type { LocalKbDocument } from '../../../shared/docClassify/constants';
+import { KnowledgeAuditStatus } from '../../../shared/knowledgeAudit/constants';
 import { isSupportedKnowledgeAuditFile } from './localDocumentParser';
 import type { HistoryScope, KnowledgeAuditJobRow } from './localKnowledgeStore';
 
@@ -13,13 +23,23 @@ interface SubmissionFilterInput {
   hashFile: (filePath: string) => Promise<string>;
 }
 
+/** Terminal-failure jobs never prove the current content was already audited. */
+function isUsablePriorJob(job: KnowledgeAuditJobRow): boolean {
+  return job.status !== KnowledgeAuditStatus.Failed
+    && job.status !== KnowledgeAuditStatus.Cancelled;
+}
+
 export async function excludeUnchangedAdmittedFiles(input: SubmissionFilterInput): Promise<string[]> {
   const documents = new Map(input.documents.map((doc) => [doc.id, doc]));
   const byPath = new Map<string, KnowledgeAuditJobRow[]>();
   for (const job of input.jobs) {
-    if (job.ownerScope !== input.scope.ownerScope || job.tenantId !== input.scope.tenantId
-      || job.knowledgeBaseId !== input.scope.knowledgeBaseId || !job.fileHash
-      || !job.localDocumentId || !documents.has(job.localDocumentId)) continue;
+    if (
+      !job.fileHash
+      || job.ownerScope !== input.scope.ownerScope
+      || job.tenantId !== input.scope.tenantId
+      || job.knowledgeBaseId !== input.scope.knowledgeBaseId
+      || !isUsablePriorJob(job)
+    ) continue;
     const key = path.resolve(job.filePath);
     const candidates = byPath.get(key) ?? [];
     candidates.push(job);
@@ -35,8 +55,17 @@ export async function excludeUnchangedAdmittedFiles(input: SubmissionFilterInput
         const hash = await input.hashFile(filePath);
         for (const job of candidates) {
           if (job.fileHash !== hash) continue;
-          const document = documents.get(job.localDocumentId!);
-          if (!document) continue;
+          if (!job.localDocumentId) {
+            // Pending or awaiting review with this exact content already audited:
+            // re-auditing identical content would only duplicate the outcome.
+            unchanged = true;
+            break;
+          }
+          const document = documents.get(job.localDocumentId);
+          if (!document) {
+            // Stale admission link (library copy removed): re-audit from scratch.
+            continue;
+          }
           try {
             // A stale admission link or an edited/missing local copy is not a reason to drop an input.
             if (await input.hashFile(document.filePath) === hash) {

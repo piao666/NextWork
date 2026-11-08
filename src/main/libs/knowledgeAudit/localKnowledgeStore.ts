@@ -491,6 +491,18 @@ export class KnowledgeAuditStore {
         WHERE id = ?`).run(localDocumentId, localFilePath, now(), jobId);
       this.db.prepare('UPDATE knowledge_local_documents SET file_path = ?, updated_at = ? WHERE file_id = ?')
         .run(localFilePath, now(), jobId);
+      // 入库后这份文档的事实缓存是唯一权威来源：与其同路径（历史多行）
+      // 或同内容（不同路径重复入库）的其他缓存行一并失效，
+      // 否则同一文档会被当成 N 份历史文档参与比较，生成 N 条相同冲突。
+      const row = this.db
+        .prepare('SELECT owner_scope, file_hash FROM knowledge_local_documents WHERE file_id = ?')
+        .get(jobId) as { owner_scope: string; file_hash: string } | undefined;
+      if (row?.file_hash) {
+        this.db.prepare(
+          `DELETE FROM knowledge_local_documents
+           WHERE owner_scope = ? AND file_id != ? AND (file_path = ? OR file_hash = ?)`,
+        ).run(row.owner_scope, jobId, localFilePath, row.file_hash);
+      }
     })();
   }
 
@@ -579,13 +591,15 @@ export class KnowledgeAuditStore {
         timestamp,
       );
 
-    // 同一路径旧哈希失效（§14.5 缓存失效）。
+    // 同一路径只留这一份最新缓存（§14.5 缓存失效）：旧哈希的旧版本行、
+    // 以及重复提交留下的同哈希旧行一并失效 —— 同一文档以最新内容为准，
+    // 旧事实不再参与后续比较，避免同一文档的重复缓存按份数膨胀出重复冲突。
     this.db
       .prepare(
         `DELETE FROM knowledge_local_documents
-         WHERE owner_scope = ? AND file_path = ? AND file_id != ? AND file_hash != ?`,
+         WHERE owner_scope = ? AND file_path = ? AND file_id != ?`,
       )
-      .run(input.ownerScope, input.filePath, input.fileId, input.fileHash);
+      .run(input.ownerScope, input.filePath, input.fileId);
   }
 
   listHistoryDocuments(scope: HistoryScope, limit = 200): HistoryDocumentRow[] {
