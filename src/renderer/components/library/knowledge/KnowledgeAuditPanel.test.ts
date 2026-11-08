@@ -7,17 +7,18 @@ import {
   type KnowledgeAuditJobDetail,
   KnowledgeAuditSourceType,
   KnowledgeAuditStatus,
-  type KnowledgeAuditUploadSelectionRequest,
+  KnowledgeConflictKeepChoice,
+  KnowledgeDecisionAction,
   KnowledgeJudgeRecommendation,
   KnowledgeRelationType,
   type KnowledgeRelationView,
-  type KnowledgeUploadBatchResult,
 } from '../../../../shared/knowledgeAudit/constants';
 import { KnowledgeAuditPanel } from './KnowledgeAuditPanel';
 
-// Seed loaded jobs without mounting Electron; retain real React hooks and button handlers.
+// Seed loaded jobs without mounting Electron; retain real React refs and button handlers.
 const state = vi.hoisted(() => ({
   jobs: [] as KnowledgeAuditJobDetail[],
+  mutating: false,
   buttons: [] as React.ButtonHTMLAttributes<HTMLButtonElement>[],
 }));
 vi.mock('react/jsx-runtime', async (importOriginal) => {
@@ -51,22 +52,20 @@ vi.mock('react', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react')>();
   return {
     ...actual,
-    useState: (initial: unknown) => actual.useState(Array.isArray(initial) ? state.jobs : initial),
+    useState: (initial: unknown) => actual.useState(
+      Array.isArray(initial) ? state.jobs : typeof initial === 'boolean' ? state.mutating : initial,
+    ),
   };
 });
 vi.mock('../../../services/i18n', () => ({
-  i18nService: {
-    t: (key: string) => [
-      'knowledgeAuditAddToLocalDone',
-      'knowledgeAuditAddToLocalPartialFail',
-      'knowledgeAuditAddToLocalFilesMissing',
-    ].includes(key) ? `${key}:{count}` : key,
-  },
+  i18nService: { t: (key: string) => key },
 }));
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   state.buttons = [];
+  state.mutating = false;
 });
 
 const originalA = '因资源排期调整，项目上线时间调整为2026年12月15日';
@@ -81,16 +80,71 @@ const relation: KnowledgeRelationView = {
   recommendation: KnowledgeJudgeRecommendation.SuggestSupersedes, resolved: false,
 };
 
-const render = (overrides: Partial<KnowledgeRelationView> = {}): string => {
-  const current = { ...relation, ...overrides };
-  state.jobs = [{
-    jobId: 'v2', batchId: 'batch', fileName: current.leftFileName,
-    sourceType: KnowledgeAuditSourceType.Manual, status: KnowledgeAuditStatus.AwaitingReview,
-    hasUnresolvedBlocking: true, selected: false, uploaded: false, createdAt: 1, updatedAt: 1,
-    relations: [current],
-  }];
-  vi.stubGlobal('window', { electron: { knowledgeAudit: {} } });
-  return renderToStaticMarkup(React.createElement(KnowledgeAuditPanel, { onUploaded: () => undefined }));
+const makeJob = (overrides: Partial<KnowledgeAuditJobDetail> = {}): KnowledgeAuditJobDetail => ({
+  jobId: 'v2', batchId: 'batch', fileName: relation.leftFileName,
+  sourceType: KnowledgeAuditSourceType.Manual, status: KnowledgeAuditStatus.AwaitingReview,
+  hasUnresolvedBlocking: true, selected: false, uploaded: false, createdAt: 1, updatedAt: 1,
+  relations: [relation],
+  ...overrides,
+});
+
+const renderPanel = (jobs = [makeJob()], showTitle = true) => {
+  state.jobs = jobs;
+  state.buttons = [];
+  const audit = {
+    resolve: vi.fn().mockResolvedValue({ success: true }),
+    selectUploads: vi.fn(),
+    addToLocal: vi.fn(),
+    uploadSelected: vi.fn(),
+    retry: vi.fn().mockResolvedValue({ success: true }),
+    deleteJob: vi.fn().mockResolvedValue({ success: true }),
+    list: vi.fn().mockResolvedValue([]),
+    get: vi.fn().mockResolvedValue(null),
+  };
+  const toasts: string[] = [];
+  const onUploaded = vi.fn();
+  vi.stubGlobal('window', {
+    electron: { knowledgeAudit: audit },
+    dispatchEvent: (event: CustomEvent<string>) => {
+      toasts.push(event.detail);
+      return true;
+    },
+  });
+  const html = renderToStaticMarkup(React.createElement(KnowledgeAuditPanel, { onUploaded, showTitle }));
+  return { audit, toasts, onUploaded, html };
+};
+
+const render = (overrides: Partial<KnowledgeRelationView> = {}): string => (
+  renderPanel([makeJob({ relations: [{ ...relation, ...overrides }] })]).html
+);
+
+const click = (button: React.ButtonHTMLAttributes<HTMLButtonElement>) => {
+  expect(button.disabled).toBe(false);
+  expect(button.onClick).toBeTypeOf('function');
+  button.onClick?.({} as React.MouseEvent<HTMLButtonElement>);
+};
+
+const buttonWithTitle = (title: string, index = 0) => {
+  const button = state.buttons.filter((item) => item.title === title)[index];
+  expect(button).toBeDefined();
+  return button;
+};
+
+const expectNoAdmissionCalls = (audit: ReturnType<typeof renderPanel>['audit']) => {
+  expect(audit.selectUploads).not.toHaveBeenCalled();
+  expect(audit.addToLocal).not.toHaveBeenCalled();
+  expect(audit.uploadSelected).not.toHaveBeenCalled();
+};
+
+const expectNoChecklist = (html: string) => {
+  expect(html).not.toContain('type="checkbox"');
+  expect(html).not.toContain('knowledgeAuditCurrentBatch');
+  expect(html).not.toContain('knowledgeAuditBatchHistory');
+  expect(html).not.toContain('knowledgeAuditAddToLocalSelected');
+  expect(html).not.toContain('knowledgeAuditAddToLocalOne');
+  expect(html).not.toContain('knowledgeAuditDeleteSelected');
+  expect(html).not.toContain('knowledgeAuditUploadSelected');
+  expect(state.buttons.some((button) => button.children === 'knowledgeAuditAddToLocal')).toBe(false);
 };
 
 describe('conflict details presentation', () => {
@@ -146,127 +200,224 @@ describe('conflict details presentation', () => {
     expect(html).not.toContain('2026-12-01');
     expect(html).toContain('knowledgeAuditOriginalMissing');
   });
+
+  test('keeps legacy resolved blocking relations visible for explicit keep confirmation', () => {
+    const html = render({ resolved: true, resolvedAction: KnowledgeDecisionAction.KeepBoth });
+    expect(html).toContain(originalA);
+    expect(state.buttons).toHaveLength(4);
+  });
+
+  test.each(Object.values(KnowledgeConflictKeepChoice))('hides a resolved relation with keep choice %s', (keepChoice) => {
+    const html = render({ resolved: true, keepChoice });
+    expect(html).toBe('');
+    expect(state.buttons).toHaveLength(0);
+  });
+
+  test('does not hide an unresolved relation just because a keep choice is present', () => {
+    expect(render({ resolved: false, keepChoice: KnowledgeConflictKeepChoice.Both })).toContain(originalA);
+  });
+
+  test('never presents nonblocking relations as conflicts', () => {
+    expect(render({ relationType: KnowledgeRelationType.Supports })).toBe('');
+    expect(render({ relationType: KnowledgeRelationType.Uncertain, confidence: 0.1 })).toBe('');
+  });
 });
 
-const renderAdmission = (responses: KnowledgeUploadBatchResult[], selected = true) => {
-  // All files passed auditing; the original disappears only when admission runs.
-  state.jobs = responses.flatMap(({ batchId, results }) => results.map(({ fileId }) => ({
-    jobId: fileId,
-    batchId,
-    fileName: `${fileId}.md`,
-    sourceType: KnowledgeAuditSourceType.Manual,
-    status: KnowledgeAuditStatus.ReadyForSelection,
-    hasUnresolvedBlocking: false,
-    selected,
-    uploaded: false,
-    createdAt: 1,
-    updatedAt: 1,
-    relations: [],
-  })));
-  state.buttons = [];
-  const audit = {
-    addToLocal: vi.fn(async ({ batchId }: KnowledgeAuditUploadSelectionRequest) => {
-      const response = responses.find((item) => item.batchId === batchId);
-      if (!response) throw new Error(`Unexpected batch: ${batchId}`);
-      return response;
-    }),
-    selectUploads: vi.fn().mockResolvedValue(undefined),
-    list: vi.fn().mockResolvedValue([]),
-  };
-  const toasts: string[] = [];
-  const onUploaded = vi.fn();
-  vi.stubGlobal('window', {
-    electron: { knowledgeAudit: audit },
-    dispatchEvent: (event: CustomEvent<string>) => {
-      toasts.push(event.detail);
-      return true;
-    },
+describe('atomic conflict choices', () => {
+  test.each([
+    [KnowledgeConflictKeepChoice.A, 'knowledgeAuditKeepDocATooltip', KnowledgeDecisionAction.SupersedesOld],
+    [KnowledgeConflictKeepChoice.B, 'knowledgeAuditKeepDocBTooltip', KnowledgeDecisionAction.SupersedesOld],
+    [KnowledgeConflictKeepChoice.Both, 'knowledgeAuditKeepAllTooltip', KnowledgeDecisionAction.KeepBoth],
+    [KnowledgeConflictKeepChoice.None, 'knowledgeAuditKeepNoneTooltip', KnowledgeDecisionAction.Excluded],
+  ] as const)('%s sends one atomic decision and refreshes local state only', async (choice, title, action) => {
+    const { audit, onUploaded, html, toasts } = renderPanel();
+    click(buttonWithTitle(title));
+    await vi.waitFor(() => expect(onUploaded).toHaveBeenCalledOnce());
+    expect(audit.resolve).toHaveBeenCalledExactlyOnceWith({ relationId: relation.relationId, choice, action });
+    expect(audit.list).toHaveBeenCalledExactlyOnceWith({});
+    expectNoAdmissionCalls(audit);
+    expectNoChecklist(html);
+    expect(toasts).toEqual([]);
   });
-  renderToStaticMarkup(React.createElement(KnowledgeAuditPanel, { onUploaded }));
-  return { audit, toasts, onUploaded };
-};
 
-const clickAdmissionButton = (title: string) => {
-  const buttons = state.buttons.filter((button) => button.title === title);
-  expect(buttons).toHaveLength(1);
-  const button = buttons[0];
-  expect(button.disabled).toBe(false);
-  expect(button.onClick).toBeTypeOf('function');
-  const event = { preventDefault: vi.fn(), stopPropagation: vi.fn() };
-  button.onClick?.(event as unknown as React.MouseEvent<HTMLButtonElement>);
-  return event;
-};
-
-describe('local admission feedback', () => {
-  test('selected documents reports a missing original instead of a generic admission failure', async () => {
-    const { audit, toasts, onUploaded } = renderAdmission([{
-      batchId: 'batch',
-      results: [{ fileId: 'missing', ok: false, errorCode: KnowledgeAuditErrorCode.FileMissing }],
-    }]);
-
-    clickAdmissionButton('knowledgeAuditAddToLocalSelectedTooltip');
-    // The refresh in finally signals that the asynchronous click handler has finished.
-    await vi.waitFor(() => expect(audit.list).toHaveBeenCalledOnce());
-
-    expect(audit.addToLocal).toHaveBeenCalledExactlyOnceWith({ batchId: 'batch', fileIds: ['missing'] });
-    expect(toasts).toEqual(['knowledgeAuditAddToLocalFilesMissing:1']);
+  test('blocks rapid duplicate and adjacent-card decisions and rejects stale callbacks after exclusion', async () => {
+    const adjacent = { ...relation, relationId: 'adjacent', rightJobId: 'v3', rightFileName: 'third.md' };
+    const { audit, onUploaded } = renderPanel([makeJob({ relations: [relation, adjacent] })]);
+    let finish: (result: { success: boolean }) => void = () => undefined;
+    audit.resolve.mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    const exclude = buttonWithTitle('knowledgeAuditKeepNoneTooltip');
+    const keepAdjacent = buttonWithTitle('knowledgeAuditKeepAllTooltip', 1);
+    click(exclude);
+    click(exclude);
+    click(keepAdjacent);
+    expect(audit.resolve).toHaveBeenCalledOnce();
     expect(onUploaded).not.toHaveBeenCalled();
+    finish({ success: true });
+    await vi.waitFor(() => expect(onUploaded).toHaveBeenCalledOnce());
+    // Even an old handler retained after refresh cannot resurrect a discarded document.
+    click(keepAdjacent);
+    click(exclude);
+    expect(audit.resolve).toHaveBeenCalledOnce();
+    expectNoAdmissionCalls(audit);
   });
 
-  test('selected documents counts successes, missing files and other failures separately across batches, excluding skipped files', async () => {
-    const { audit, toasts, onUploaded } = renderAdmission([
-      {
-        batchId: 'first-batch',
-        results: [
-          { fileId: 'added', ok: true, documentId: 'local-document' },
-          { fileId: 'missing-first', ok: false, errorCode: KnowledgeAuditErrorCode.FileMissing },
-          { fileId: 'skipped', ok: true, skipped: true },
-        ],
-      },
-      {
-        batchId: 'second-batch',
-        results: [
-          { fileId: 'missing-second', ok: false, errorCode: KnowledgeAuditErrorCode.FileMissing },
-          { fileId: 'failed', ok: false, errorCode: KnowledgeAuditErrorCode.LocalAdmissionFailed },
-        ],
-      },
+  test('keeps choices locked until the post-decision refresh completes', async () => {
+    const { audit, onUploaded } = renderPanel();
+    let finishRefresh: (jobs: KnowledgeAuditJobDetail[]) => void = () => undefined;
+    audit.list.mockReturnValue(new Promise((resolve) => { finishRefresh = resolve; }));
+    const keep = buttonWithTitle('knowledgeAuditKeepAllTooltip');
+    click(keep);
+    await vi.waitFor(() => expect(audit.list).toHaveBeenCalledOnce());
+    click(buttonWithTitle('knowledgeAuditKeepNoneTooltip'));
+    expect(audit.resolve).toHaveBeenCalledOnce();
+    expect(onUploaded).not.toHaveBeenCalled();
+    finishRefresh([]);
+    await vi.waitFor(() => expect(onUploaded).toHaveBeenCalledOnce());
+  });
+
+  test.each([
+    KnowledgeAuditStatus.Pending,
+    KnowledgeAuditStatus.Hashing,
+    KnowledgeAuditStatus.Parsing,
+    KnowledgeAuditStatus.Extracting,
+    KnowledgeAuditStatus.Comparing,
+  ])('disables choices when either involved job is %s, including direct handler invocation', (status) => {
+    for (const jobId of [relation.jobId, relation.rightJobId]) {
+      const involved = makeJob({ jobId, status, relations: [] });
+      const { audit } = renderPanel([
+        makeJob({ status: jobId === relation.jobId ? status : KnowledgeAuditStatus.AwaitingReview }),
+        ...(jobId === relation.rightJobId ? [involved] : []),
+      ]);
+      expect(state.buttons).toHaveLength(4);
+      expect(state.buttons.every((button) => button.disabled)).toBe(true);
+      for (const button of state.buttons) {
+        button.onClick?.({} as React.MouseEvent<HTMLButtonElement>);
+      }
+      expect(audit.resolve).not.toHaveBeenCalled();
+      expectNoAdmissionCalls(audit);
+    }
+  });
+
+  test('unrelated batch progress does not disable a ready conflict', async () => {
+    const { audit, onUploaded } = renderPanel([
+      makeJob(),
+      makeJob({ jobId: 'unrelated', batchId: 'other-batch', status: KnowledgeAuditStatus.Comparing, relations: [] }),
     ]);
-
-    clickAdmissionButton('knowledgeAuditAddToLocalSelectedTooltip');
-    await vi.waitFor(() => expect(audit.list).toHaveBeenCalledOnce());
-
-    expect(audit.addToLocal).toHaveBeenCalledTimes(2);
-    expect(audit.addToLocal).toHaveBeenCalledWith({
-      batchId: 'first-batch', fileIds: ['added', 'missing-first', 'skipped'],
-    });
-    expect(audit.addToLocal).toHaveBeenCalledWith({
-      batchId: 'second-batch', fileIds: ['missing-second', 'failed'],
-    });
-    expect(toasts).toHaveLength(3);
-    expect(toasts).toEqual(expect.arrayContaining([
-      'knowledgeAuditAddToLocalDone:1',
-      'knowledgeAuditAddToLocalFilesMissing:2',
-      'knowledgeAuditAddToLocalPartialFail:1',
-    ]));
-    expect(onUploaded).toHaveBeenCalledOnce();
+    expect(state.buttons).toHaveLength(4);
+    expect(state.buttons.every((button) => !button.disabled)).toBe(true);
+    click(buttonWithTitle('knowledgeAuditKeepAllTooltip'));
+    await vi.waitFor(() => expect(onUploaded).toHaveBeenCalledOnce());
+    expect(audit.resolve).toHaveBeenCalledOnce();
   });
 
-  test('per-file admission reports a missing original without generic failure or success feedback', async () => {
-    const { audit, toasts, onUploaded } = renderAdmission([{
-      batchId: 'batch',
-      results: [{ fileId: 'missing', ok: false, errorCode: KnowledgeAuditErrorCode.FileMissing }],
-    }], false);
+  test('only the conflict involving a busy job is disabled when several cards are visible', () => {
+    renderPanel([
+      makeJob(),
+      makeJob({
+        jobId: 'busy', batchId: 'other-batch', status: KnowledgeAuditStatus.Extracting,
+        relations: [{ ...relation, relationId: 'busy-relation', jobId: 'busy', rightJobId: 'other' }],
+      }),
+    ]);
+    expect(state.buttons).toHaveLength(8);
+    expect(state.buttons.slice(0, 4).every((button) => !button.disabled)).toBe(true);
+    expect(state.buttons.slice(4).every((button) => button.disabled)).toBe(true);
+  });
 
-    const event = clickAdmissionButton('knowledgeAuditAddToLocalOne');
-    await vi.waitFor(() => expect(audit.list).toHaveBeenCalledOnce());
+  test('disables every choice button during a mutation', () => {
+    state.mutating = true;
+    renderPanel([makeJob({ relations: [relation, { ...relation, relationId: 'adjacent' }] })]);
+    expect(state.buttons).toHaveLength(8);
+    expect(state.buttons.every((button) => button.disabled)).toBe(true);
+  });
 
-    expect(event.preventDefault).toHaveBeenCalledOnce();
-    expect(event.stopPropagation).toHaveBeenCalledOnce();
-    expect(audit.selectUploads).toHaveBeenCalledExactlyOnceWith({
-      batchId: 'batch', selections: [{ jobId: 'missing', selected: true }],
-    });
-    expect(audit.addToLocal).toHaveBeenCalledExactlyOnceWith({ batchId: 'batch', fileIds: ['missing'] });
-    expect(toasts).toEqual(['knowledgeAuditAddToLocalFilesMissing:1']);
+  test('unsuccessful responses show localized feedback, do not admit, and release the guard for retry', async () => {
+    const { audit, onUploaded, toasts } = renderPanel();
+    audit.resolve.mockResolvedValueOnce({ success: false, message: 'internal diagnostic only' });
+    const keep = buttonWithTitle('knowledgeAuditKeepDocATooltip');
+    click(keep);
+    await vi.waitFor(() => expect(toasts).toEqual(['knowledgeAuditRequestFailed']));
     expect(onUploaded).not.toHaveBeenCalled();
+    expect(audit.list).not.toHaveBeenCalled();
+    click(keep);
+    await vi.waitFor(() => expect(onUploaded).toHaveBeenCalledOnce());
+    expect(audit.resolve).toHaveBeenCalledTimes(2);
+    expectNoAdmissionCalls(audit);
+  });
+
+  test('rejected requests show localized feedback without claiming success', async () => {
+    const { audit, onUploaded, toasts } = renderPanel();
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    audit.resolve.mockRejectedValue(new Error('transport failed'));
+    click(buttonWithTitle('knowledgeAuditKeepDocBTooltip'));
+    await vi.waitFor(() => expect(toasts).toEqual(['knowledgeAuditRequestFailed']));
+    expect(onUploaded).not.toHaveBeenCalled();
+    expectNoAdmissionCalls(audit);
+  });
+});
+
+describe('exceptional diagnostics without a normal file list', () => {
+  test('normal ready documents have no checklist or manual admission controls', () => {
+    const { html } = renderPanel([makeJob({
+      status: KnowledgeAuditStatus.ReadyForSelection, relations: [], hasUnresolvedBlocking: false, selected: true,
+    })]);
+    expect(html).toBe('');
+    expectNoChecklist(html);
+    expect(state.buttons).toHaveLength(0);
+  });
+
+  test('busy jobs show only a summary, never the normal filenames or checkboxes', () => {
+    const { html } = renderPanel([makeJob({ status: KnowledgeAuditStatus.Comparing, relations: [] })]);
+    expect(html).toContain('knowledgeAuditDetecting');
+    expect(html).not.toContain(relation.leftFileName);
+    expectNoChecklist(html);
+    expect(state.buttons).toHaveLength(0);
+  });
+
+  test('showTitle=false hides the panel title but keeps the busy status', () => {
+    const { html } = renderPanel([makeJob({ status: KnowledgeAuditStatus.Comparing, relations: [] })], false);
+    expect(html).not.toContain('knowledgeAuditPanelTitle');
+    expect(html).toContain('knowledgeAuditDetecting');
+  });
+
+  test.each([
+    [KnowledgeAuditStatus.Failed, KnowledgeAuditErrorCode.ParseFailed, 'knowledgeAuditStatusFailed'],
+    [KnowledgeAuditStatus.ReadyForSelection, KnowledgeAuditErrorCode.LocalAdmissionFailed, 'knowledgeAuditAddToLocalFailed'],
+  ] as const)('%s with %s exposes retry and remove only', async (status, errorCode, errorKey) => {
+    const { audit, onUploaded, html } = renderPanel([makeJob({ status, errorCode, relations: [] })]);
+    expect(html).toContain(relation.leftFileName);
+    expect(html).toContain(errorKey);
+    expect(state.buttons.map((button) => button.children)).toEqual(['retry', 'knowledgeAuditRemovePending']);
+    expectNoChecklist(html);
+    click(state.buttons[0]);
+    await vi.waitFor(() => expect(onUploaded).toHaveBeenCalledOnce());
+    expect(audit.retry).toHaveBeenCalledExactlyOnceWith('v2');
+    expectNoAdmissionCalls(audit);
+  });
+
+  test('truncated detection retains a warning and recheck/remove diagnostics without admission', async () => {
+    const { audit, html } = renderPanel([makeJob({
+      status: KnowledgeAuditStatus.ReadyForSelection, detectionTruncated: true,
+      relations: [], hasUnresolvedBlocking: false,
+    })]);
+    expect(html).toContain('knowledgeAuditTruncated');
+    expect(html).toContain('knowledgeAuditTruncatedTooltip');
+    expect(state.buttons.map((button) => button.children)).toEqual(['knowledgeAuditRecheck', 'knowledgeAuditRemovePending']);
+    expectNoChecklist(html);
+    click(state.buttons[1]);
+    await vi.waitFor(() => expect(audit.list).toHaveBeenCalledOnce());
+    expect(audit.deleteJob).toHaveBeenCalledExactlyOnceWith('v2');
+    expectNoAdmissionCalls(audit);
+  });
+
+  test('retry failures are localized without success feedback', async () => {
+    const { audit, toasts, onUploaded } = renderPanel([makeJob({
+      status: KnowledgeAuditStatus.ReadyForSelection, errorCode: KnowledgeAuditErrorCode.LocalAdmissionFailed,
+      relations: [],
+    })]);
+    audit.retry.mockResolvedValue({ success: false });
+    click(state.buttons[0]);
+    await vi.waitFor(() => expect(toasts).toEqual(['knowledgeAuditRequestFailed']));
+    expect(onUploaded).not.toHaveBeenCalled();
+    expectNoAdmissionCalls(audit);
   });
 });

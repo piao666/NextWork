@@ -313,12 +313,12 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
       try {
         const result = await audit.submitBatch({ filePaths: picked.paths, sourceType: KnowledgeAuditSourceType.Manual });
         const message = knowledgeAuditSubmitMessage(result, t, 'localKbAddSubmitted');
-        if (!message) {
+        if (message === null) {
           showNotice(NoticeTone.Error, t('localKbAddSubmitFailed'));
           return;
         }
         if (result.batchId) setAuditBatchId(result.batchId);
-        showNotice(NoticeTone.Info, message);
+        if (message) showNotice(NoticeTone.Info, message);
       } catch (error) {
         console.error('[LocalKb] add submit failed:', error);
         showNotice(NoticeTone.Error, t('localKbAddSubmitFailed'));
@@ -496,9 +496,9 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
             sourceType: KnowledgeAuditSourceType.Manual,
           });
           const message = knowledgeAuditSubmitMessage(result, t, 'knowledgeDocParseSubmittedMany');
-          if (message) {
+          if (message !== null) {
             if (result.batchId) setAuditBatchId(result.batchId);
-            messages.push(message);
+            if (message) messages.push(message);
           } else {
             failed += plan.toAudit.length;
             messages.push(t('knowledgeDocParseSubmitFailed'));
@@ -926,7 +926,7 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
                 <p className={`mt-1 leading-5 ${HINT_TEXT}`}>{t('knowledgeDocConflictsHint')}</p>
               </header>
               <div className="min-h-0 flex-1 overflow-y-auto pb-6 pt-3">
-                <KnowledgeAuditPanel currentBatchId={auditBatchId} onUploaded={() => void refreshState()} />
+                <KnowledgeAuditPanel currentBatchId={auditBatchId} onUploaded={() => void refreshState()} showTitle={false} />
                 {activeAuditJobs === 0 && (
                   <p className={`py-12 text-center ${HINT_TEXT}`}>{t('knowledgeDocConflictsEmpty')}</p>
                 )}

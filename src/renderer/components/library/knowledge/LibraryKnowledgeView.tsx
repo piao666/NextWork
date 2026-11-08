@@ -508,7 +508,8 @@ const DocumentsPanel: React.FC<{
     try {
       const result = await ka?.submitBatch?.({ filePaths, sourceType: KnowledgeAuditSourceType.Manual });
       if (result?.batchId) setAuditBatchId(result.batchId);
-      showUploadToast(knowledgeAuditSubmitMessage(result, t) ?? t('knowledgeAuditSubmitFailed'));
+      const message = knowledgeAuditSubmitMessage(result, t) ?? t('knowledgeAuditSubmitFailed');
+      if (message) showUploadToast(message);
     } catch {
       showUploadToast(t('knowledgeAuditSubmitFailed'));
     } finally {

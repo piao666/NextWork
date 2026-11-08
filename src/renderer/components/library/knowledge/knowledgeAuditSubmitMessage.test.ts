@@ -37,6 +37,17 @@ describe('knowledgeAuditSubmitMessage', () => {
     },
   );
 
+  test('unsupported-only submissions are successful but silent', () => {
+    expect(knowledgeAuditSubmitMessage({ batchId: '', jobIds: [], ignoredCount: 3 }, t)).toBe('');
+  });
+
+  test('mixed submissions report only submitted and unchanged files, not unsupported formats', () => {
+    expect(knowledgeAuditSubmitMessage({ batchId: 'batch', jobIds: ['job'], ignoredCount: 2 }, t))
+      .toBe(t('knowledgeAuditSubmitted').replace('{count}', '1'));
+    expect(knowledgeAuditSubmitMessage({ batchId: '', jobIds: [], skippedCount: 1, ignoredCount: 2 }, t))
+      .toBe(t('knowledgeAuditSkippedUnchanged').replace('{count}', '1'));
+  });
+
   test('supports legacy responses without skippedCount', () => {
     expect(knowledgeAuditSubmitMessage({ batchId: 'batch-1', jobIds: ['job-1'] }, t))
       .toBe(t('knowledgeAuditSubmitted').replace('{count}', '1'));

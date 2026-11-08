@@ -1,6 +1,6 @@
 import type { KnowledgeAuditSubmitBatchResponse } from '../../../../shared/knowledgeAudit/constants';
 
-/** A skipped unchanged file is a successful no-op, not a failed submission. */
+/** null means failure; an empty string means success that needs no notification. */
 export function knowledgeAuditSubmitMessage(
   result: KnowledgeAuditSubmitBatchResponse | undefined,
   t: (key: string) => string,
@@ -14,5 +14,6 @@ export function knowledgeAuditSubmitMessage(
   if ((result.skippedCount ?? 0) > 0) {
     messages.push(t('knowledgeAuditSkippedUnchanged').replace('{count}', String(result.skippedCount)));
   }
-  return messages.length > 0 ? messages.join(' ') : null;
+  if (messages.length > 0) return messages.join(' ');
+  return (result.ignoredCount ?? 0) > 0 ? '' : null;
 }

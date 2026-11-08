@@ -55,6 +55,16 @@ describe('artifact audit submission fingerprints', () => {
     expect(submitBatch).toHaveBeenCalledTimes(2);
   });
 
+  test('remembers silently ignored unsupported documents without retrying on rediscovery', async () => {
+    const { store, submitBatch } = setupAudit({ batchId: '', jobIds: [], ignoredCount: 1 });
+    const doc = artifact('/workspace/unsupported.doc');
+    store.dispatch(addArtifact({ sessionId: doc.sessionId, artifact: doc }));
+    await flushEffects();
+    store.dispatch(addArtifact({ sessionId: doc.sessionId, artifact: { ...doc, id: 'rediscovered-unsupported' } }));
+    await flushEffects();
+    expect(submitBatch).toHaveBeenCalledTimes(1);
+  });
+
   test('remembers accepted legacy submissions without skippedCount', async () => {
     const { store, submitBatch } = setupAudit({ batchId: 'batch-1', jobIds: ['job-1'] });
     const doc = artifact('/workspace/newly-submitted.md');

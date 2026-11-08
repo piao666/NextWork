@@ -2,6 +2,7 @@ import { describe, expect, test } from 'vitest';
 
 import { LocalKbDocStatus, type LocalKbDocument } from '../../../../shared/docClassify/constants';
 import {
+  KnowledgeAuditErrorCode,
   type KnowledgeAuditJobView,
   KnowledgeAuditSourceType,
   KnowledgeAuditStatus,
@@ -273,6 +274,7 @@ describe('what the user sees', () => {
       job('i', { status: KnowledgeAuditStatus.Failed, localDocumentId: 'local-i' }),
       job('j', { status: KnowledgeAuditStatus.Uploading, localDocumentId: 'local-j' }),
       job('k', { status: KnowledgeAuditStatus.Failed }),
+      job('unsupported', { status: KnowledgeAuditStatus.Failed, errorCode: KnowledgeAuditErrorCode.UnsupportedFormat }),
     ])).toBe(5);
   });
 });
