@@ -367,7 +367,9 @@ describe('exceptional diagnostics without a normal file list', () => {
 
   test('busy jobs show only a summary, never the normal filenames or checkboxes', () => {
     const { html } = renderPanel([makeJob({ status: KnowledgeAuditStatus.Comparing, relations: [] })]);
-    expect(html).toContain('knowledgeAuditDetecting');
+    expect(html).toContain('knowledgeAuditAnalyzing');
+    expect(html).toContain('knowledgeAuditStatusComparing');
+    expect(html).toContain('role="progressbar"');
     expect(html).not.toContain(relation.leftFileName);
     expectNoChecklist(html);
     expect(state.buttons).toHaveLength(0);
@@ -376,7 +378,7 @@ describe('exceptional diagnostics without a normal file list', () => {
   test('showTitle=false hides the panel title but keeps the busy status', () => {
     const { html } = renderPanel([makeJob({ status: KnowledgeAuditStatus.Comparing, relations: [] })], false);
     expect(html).not.toContain('knowledgeAuditPanelTitle');
-    expect(html).toContain('knowledgeAuditDetecting');
+    expect(html).toContain('knowledgeAuditAnalyzing');
   });
 
   test.each([

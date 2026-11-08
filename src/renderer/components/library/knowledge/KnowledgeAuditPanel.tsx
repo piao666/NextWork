@@ -3,6 +3,7 @@
  * 只展示冲突原文、检测中摘要和异常诊断；不提供文件清单或云端上传入口。
  */
 
+import { ArrowPathIcon } from '@heroicons/react/24/outline';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import {
@@ -41,6 +42,28 @@ const busyStatuses = new Set<string>([
   KnowledgeAuditStatus.Extracting,
   KnowledgeAuditStatus.Comparing,
 ]);
+
+/**
+ * 检测阶段的进度顺序。审计是串行流水线（哈希 → 解析 → 提取事实 → 比较），
+ * 没有逐条计数（不像文档归类的 done/total），因此用「最靠后的忙碌任务处于哪一
+ * 阶段」估算进度，与 {@link busyStatuses} 保持同一集合。
+ */
+const BUSY_STAGE_ORDER: readonly string[] = [
+  KnowledgeAuditStatus.Pending,
+  KnowledgeAuditStatus.Hashing,
+  KnowledgeAuditStatus.Parsing,
+  KnowledgeAuditStatus.Extracting,
+  KnowledgeAuditStatus.Comparing,
+];
+
+/** 忙碌状态 → 阶段文案（复用既有状态 key，避免新增重复文案）。 */
+const BUSY_STAGE_KEYS: Record<string, string> = {
+  [KnowledgeAuditStatus.Pending]: 'knowledgeAuditStatusPending',
+  [KnowledgeAuditStatus.Hashing]: 'knowledgeAuditStatusHashing',
+  [KnowledgeAuditStatus.Parsing]: 'knowledgeAuditStatusParsing',
+  [KnowledgeAuditStatus.Extracting]: 'knowledgeAuditStatusExtracting',
+  [KnowledgeAuditStatus.Comparing]: 'knowledgeAuditStatusComparing',
+};
 
 /** action 保留兼容性；具体保留/排除语义由主进程按 choice 原子处理。 */
 const CONFLICT_CHOICE_ACTIONS: Record<KnowledgeConflictKeepChoice, KnowledgeAuditResolveRequest['action']> = {
@@ -170,7 +193,20 @@ export function KnowledgeAuditPanel({ onUploaded, showTitle = true }: KnowledgeA
     return Array.from(groups.values());
   }, [unresolvedRelations]);
 
-  const hasBusy = jobs.some((job) => busyStatuses.has(job.status));
+  const busyJobs = useMemo(
+    () => jobs.filter((job) => busyStatuses.has(job.status)),
+    [jobs],
+  );
+  const hasBusy = busyJobs.length > 0;
+  // 最靠后的忙碌阶段代表整体进度；条宽在阶段 0→4 间从 0% 走到 80%，
+  // 完成后 hasBusy 变 false，进度条自然消失，不需要单独表达 100%。
+  const analyzeStageIndex = busyJobs.reduce(
+    (max, job) => Math.max(max, BUSY_STAGE_ORDER.indexOf(job.status)),
+    0,
+  );
+  const analyzeStatusKey = BUSY_STAGE_KEYS[BUSY_STAGE_ORDER[analyzeStageIndex]]
+    ?? 'knowledgeAuditStatusPending';
+  const analyzePercent = Math.round((analyzeStageIndex / BUSY_STAGE_ORDER.length) * 100);
   const isConflictBusy = (relation: KnowledgeRelationView) => jobs.some((job) => (
     (job.jobId === relation.jobId || job.jobId === relation.rightJobId)
     && busyStatuses.has(job.status)
@@ -257,15 +293,47 @@ export function KnowledgeAuditPanel({ onUploaded, showTitle = true }: KnowledgeA
 
   return (
     <div className="mb-3 rounded-xl border border-border bg-surface-raised p-3">
-      {(showTitle || hasBusy) && (
+      {showTitle && (
         <h3 className="mb-2 text-xs font-medium text-foreground">
-          {showTitle && t('knowledgeAuditPanelTitle')}
-          {hasBusy && (
-            <span className={showTitle ? 'ml-2 text-secondary' : 'text-secondary'}>
-              {t('knowledgeAuditDetecting')}
-            </span>
-          )}
+          {t('knowledgeAuditPanelTitle')}
         </h3>
+      )}
+
+      {/* 分析中：参考文档归类的进度卡（转圈 + 阶段 + 进度条），审计为串行阶段，
+          没有逐条计数，用阶段估算宽度。 */}
+      {hasBusy && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="mb-2 rounded-lg border border-border bg-surface px-3 py-2"
+        >
+          <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs">
+            <ArrowPathIcon
+              className="h-3.5 w-3.5 shrink-0 self-center text-primary motion-safe:animate-spin"
+              aria-hidden="true"
+            />
+            <span className="font-medium text-foreground">{t('knowledgeAuditAnalyzing')}</span>
+            <span className="text-secondary">{t(analyzeStatusKey)}</span>
+            {busyJobs.length > 1 && (
+              <span className="text-secondary">
+                · {t('knowledgeAuditAnalyzingCount').replace('{count}', String(busyJobs.length))}
+              </span>
+            )}
+          </div>
+          <div
+            role="progressbar"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={analyzePercent}
+            aria-label={t(analyzeStatusKey)}
+            className="mt-2 h-1.5 overflow-hidden rounded-full bg-surface-raised"
+          >
+            <div
+              className="h-full rounded-full bg-primary transition-[width] duration-500"
+              style={{ width: `${analyzePercent}%` }}
+            />
+          </div>
+        </div>
       )}
 
       {conflictGroups.length > 0 && (
