@@ -128,13 +128,13 @@ describe('localDocumentParser', () => {
   });
 
   describe('JSON', () => {
-    test('reads as text', async () => {
-      const filePath = writeTempFile('data.json', '{"timeout": 60}');
-      const result = await parse(filePath);
-
-      expect(result.ok).toBe(true);
-      if (!result.ok) return;
-      expect(result.document.text).toContain('"timeout"');
+    test.each(['data.json', 'data.JSON'])('rejects %s instead of treating it as plain text', async (name) => {
+      const filePath = writeTempFile(name, '{"timeout": 60}');
+      expect(await parse(filePath)).toEqual({
+        ok: false,
+        code: KnowledgeAuditErrorCode.UnsupportedFormat,
+        message: expect.stringContaining('不支持的文件格式 .json'),
+      });
     });
   });
 

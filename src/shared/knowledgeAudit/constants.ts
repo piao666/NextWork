@@ -274,7 +274,6 @@ export const KNOWLEDGE_AUDIT_SUPPORTED_EXTENSIONS = [
   'md',
   'markdown',
   'csv',
-  'json',
   'xlsx',
   'docx',
   'pdf',

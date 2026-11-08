@@ -3,7 +3,7 @@
  *
  * 职责：
  * - 校验扩展名和文件大小；
- * - 解析 TXT、MD、CSV、JSON、XLSX、DOCX、文本 PDF、HTML、PPTX；
+ * - 解析 TXT、MD、CSV、XLSX、DOCX、文本 PDF、HTML、PPTX；
  * - 输出统一正文、章节、表格和覆盖率；
  * - 不调用天问，不负责冲突判断。
  *
@@ -54,7 +54,6 @@ type Format =
   | 'text'
   | 'markdown'
   | 'csv'
-  | 'json'
   | 'xlsx'
   | 'docx'
   | 'pdf'
@@ -66,7 +65,6 @@ const EXTENSION_TO_FORMAT: Record<string, Format> = {
   md: 'markdown',
   markdown: 'markdown',
   csv: 'csv',
-  json: 'json',
   xlsx: 'xlsx',
   docx: 'docx',
   pdf: 'pdf',
@@ -80,7 +78,6 @@ const EXTENSION_TO_MIME: Record<string, string> = {
   md: 'text/markdown',
   markdown: 'text/markdown',
   csv: 'text/csv',
-  json: 'application/json',
   xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   pdf: 'application/pdf',
@@ -202,6 +199,11 @@ function buildDocument(args: BuildDocumentArgs): ParseLocalDocumentResult {
 
 const extensionOf = (filePath: string): string => path.extname(filePath).replace('.', '').toLowerCase();
 
+/** Apply the current format policy even when a cached audit would otherwise skip parsing. */
+export const isSupportedKnowledgeAuditFile = (filePath: string): boolean => (
+  (KNOWLEDGE_AUDIT_SUPPORTED_EXTENSIONS as readonly string[]).includes(extensionOf(filePath))
+);
+
 // ---------------------------------------------------------------------------
 // 入口
 // ---------------------------------------------------------------------------
@@ -219,7 +221,7 @@ export async function parseLocalDocument(input: ParseLocalDocumentInput): Promis
   }
 
   const format = EXTENSION_TO_FORMAT[extension];
-  if (!format) {
+  if (!format || !isSupportedKnowledgeAuditFile(filePath)) {
     const supported = (KNOWLEDGE_AUDIT_SUPPORTED_EXTENSIONS as readonly string[]).join('/');
     return fail(
       KnowledgeAuditErrorCode.UnsupportedFormat,
@@ -246,9 +248,9 @@ export async function parseLocalDocument(input: ParseLocalDocumentInput): Promis
   }
 
   try {
-    if (format === 'text' || format === 'json') {
+    if (format === 'text') {
       const content = fs.readFileSync(filePath, 'utf-8');
-      const title = format === 'json' ? undefined : firstLineTitle(content);
+      const title = firstLineTitle(content);
       return buildDocument({
         input,
         limits,

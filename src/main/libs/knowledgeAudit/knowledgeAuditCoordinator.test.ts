@@ -74,6 +74,21 @@ describe('knowledgeAuditCoordinator', () => {
     expect(job?.parseCoverage).toBe(1);
   });
 
+  test('JSON cannot bypass the format policy through an uploaded same-content history document', async () => {
+    const content = '{"timeout":60}';
+    const text = writeFile('settings.txt', content);
+    const first = await submitAndRun([text]);
+    coordinator.setSelection(first.jobIds[0], true);
+    await coordinator.uploadSelected({ batchId: first.batchId, fileIds: first.jobIds });
+    const json = writeFile('settings.json', content);
+    const second = await submitAndRun([json]);
+    expect(store.getJob(second.jobIds[0])).toMatchObject({
+      status: KnowledgeAuditStatus.Failed,
+      errorCode: KnowledgeAuditErrorCode.UnsupportedFormat,
+    });
+    expect(uploadCalls).toEqual([text]);
+  });
+
   test('batch-internal conflict produces blocking relation and awaiting_review', async () => {
     const a = writeFile('a.md', '# 规范\n\n生产环境接口超时时间为30秒。');
     const b = writeFile('b.md', '# 规范\n\n生产环境接口超时时间为60秒。');

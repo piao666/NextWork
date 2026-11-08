@@ -39,7 +39,7 @@ import {
   RuleKnowledgeExtractor,
 } from './knowledgeExtractor';
 import { judgeClaimPair } from './localConflictJudge';
-import { parseLocalDocument } from './localDocumentParser';
+import { isSupportedKnowledgeAuditFile, parseLocalDocument } from './localDocumentParser';
 import { LocalKnowledgeAdmission, type LocalKnowledgeAdmissionDeps } from './localKnowledgeAdmission';
 import { type KnowledgeDocRef, matchCandidateClaimPairs } from './localKnowledgeMatcher';
 import type { KnowledgeAuditJobRow, KnowledgeAuditStore } from './localKnowledgeStore';
@@ -321,7 +321,7 @@ export class KnowledgeAuditCoordinator {
       // 无需重复解析/比较（内容一致事实一致），直接进入待选择；
       // 上传时天问自身按 MD5 去重（409 = 成功复用）。
       const existing = store.findHistoryDocumentByHash(job.ownerScope, fileHash);
-      if (existing?.uploaded) {
+      if (existing?.uploaded && isSupportedKnowledgeAuditFile(job.filePath)) {
         store.updateJob(job.jobId, { status: Status.ReadyForSelection });
         this.emit(job.jobId, job.batchId, Status.ReadyForSelection);
         return;
@@ -664,6 +664,10 @@ export class KnowledgeAuditCoordinator {
 
       // Once admitted, parsing always uses the durable local copy, not the original source.
       const uploadPath = job.localFilePath ?? job.filePath;
+      if (!isSupportedKnowledgeAuditFile(uploadPath)) {
+        results.push({ fileId, ok: false, errorCode: KnowledgeAuditErrorCode.UnsupportedFormat });
+        continue;
+      }
       // 放行校验（主进程重新读取状态和文件哈希，§15）。
       let fileExists = false;
       let currentFileHash: string | undefined;

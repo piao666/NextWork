@@ -1,4 +1,5 @@
 import Database from 'better-sqlite3';
+import { createHash } from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -48,6 +49,24 @@ describe('audit to local knowledge admission', () => {
     localKnowledge.dispose();
     db.close();
     fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  test('legacy approved JSON jobs cannot enter local knowledge or upload after the format policy changes', async () => {
+    const content = '{"timeout":60}';
+    const source = write('legacy.json', content);
+    const job = store.createJob({
+      batchId: 'legacy', ownerScope: 'owner', filePath: source, fileName: 'legacy.json',
+      fileHash: createHash('sha256').update(content).digest('hex'), sourceType: KnowledgeAuditSourceType.Manual,
+    });
+    store.updateJob(job.jobId, { status: KnowledgeAuditStatus.ReadyForSelection });
+    coordinator.setSelection(job.jobId, true);
+    await coordinator.resumePendingJobs();
+    const request = { batchId: job.batchId, fileIds: [job.jobId] };
+    for (const result of [await coordinator.addToLocal(request), await coordinator.uploadSelected(request)]) {
+      expect(result.results[0]).toMatchObject({ ok: false, errorCode: KnowledgeAuditErrorCode.UnsupportedFormat });
+    }
+    expect(localKnowledge.getState().documents).toHaveLength(0);
+    expect(upload).not.toHaveBeenCalled();
   });
 
   test('a clean file enters the local tree, leaves the conflict inbox and does not upload', async () => {

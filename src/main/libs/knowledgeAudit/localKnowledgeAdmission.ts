@@ -13,6 +13,7 @@ import {
   type KnowledgeUploadResultItem,
 } from '../../../shared/knowledgeAudit/constants';
 import type { LocalKbService } from '../docClassify/localKbService';
+import { isSupportedKnowledgeAuditFile } from './localDocumentParser';
 import type { KnowledgeAuditJobRow, KnowledgeAuditStore } from './localKnowledgeStore';
 
 export interface LocalKnowledgeAdmissionDeps {
@@ -84,6 +85,7 @@ export class LocalKnowledgeAdmission {
     if (blocked) return fail(KnowledgeAuditErrorCode.UnresolvedConflict);
     if (!localKnowledge) return fail(KnowledgeAuditErrorCode.LocalAdmissionFailed);
     const source = job.localFilePath ?? job.filePath;
+    if (!isSupportedKnowledgeAuditFile(source)) return fail(KnowledgeAuditErrorCode.UnsupportedFormat);
     if (!fs.existsSync(source)) return fail(KnowledgeAuditErrorCode.FileMissing);
     try {
       // Copying, validation and binding are synchronous: no user action can invalidate this job mid-admission.
