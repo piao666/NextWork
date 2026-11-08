@@ -5,7 +5,7 @@ import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
-import { isKnowledgeAuditInboxJob, KnowledgeAuditErrorCode, KnowledgeAuditSourceType, KnowledgeAuditStatus, KnowledgeDecisionAction } from '../../../shared/knowledgeAudit/constants';
+import { isKnowledgeAuditInboxJob, KnowledgeAuditErrorCode, KnowledgeAuditSourceType, KnowledgeAuditStatus, KnowledgeConflictKeepChoice, KnowledgeDecisionAction } from '../../../shared/knowledgeAudit/constants';
 import { LocalKbService } from '../docClassify/localKbService';
 import { KnowledgeAuditCoordinator } from './knowledgeAuditCoordinator';
 import { initializeKnowledgeAuditTables, KnowledgeAuditStore } from './localKnowledgeStore';
@@ -246,7 +246,7 @@ describe('audit to local knowledge admission', () => {
     expect(localKnowledge.getState().documents.map((doc) => doc.name)).toEqual(['available.md']);
   });
 
-  test('recovery prunes missing review jobs without automatically admitting their unselected peers', async () => {
+  test('recovery prunes missing review jobs and automatically admits their now-unblocked peers', async () => {
     const missing = write('missing.md', '# 规范\n\n生产环境接口超时时间为30秒。');
     const available = write('available.md', '# 规范\n\n生产环境接口超时时间为60秒。');
     const { jobIds } = await run([missing, available]);
@@ -255,9 +255,9 @@ describe('audit to local knowledge admission', () => {
     await coordinator.resumePendingJobs();
     expect(store.getJob(jobIds[0])).toBeUndefined();
     expect(store.getJob(jobIds[1])).toMatchObject({
-      status: KnowledgeAuditStatus.ReadyForSelection, localConfirmationRequired: true, localDocumentId: undefined,
+      status: KnowledgeAuditStatus.ReadyForSelection, localConfirmationRequired: false, localDocumentId: expect.any(String),
     });
-    expect(localKnowledge.getState().documents).toHaveLength(0);
+    expect(localKnowledge.getState().documents.map((doc) => doc.name)).toEqual(['available.md']);
     expect(coordinator.pruneMissingJobs()).toEqual(new Set());
   });
 
@@ -276,9 +276,11 @@ describe('audit to local knowledge admission', () => {
 
     expect(coordinator.pruneMissingJobs().size).toBe(21);
     expect(store.getJob(jobIds[1])?.status).toBe(KnowledgeAuditStatus.ReadyForSelection);
-    expect(changed).toHaveBeenCalledExactlyOnceWith({});
+    // One notification for the entire removal sweep, plus the actual survivor admission.
+    expect(changed.mock.calls.filter(([event]) => !event.jobId)).toEqual([[{}]]);
+    expect(changed).toHaveBeenCalledTimes(2);
     expect(coordinator.pruneMissingJobs().size).toBe(0);
-    expect(changed).toHaveBeenCalledTimes(1);
+    expect(changed).toHaveBeenCalledTimes(2);
   });
 
   test('pruning is scoped to the owner and requested batch, even without a local knowledge service', () => {
@@ -374,41 +376,38 @@ describe('audit to local knowledge admission', () => {
     store.deleteJob(jobIds[0], 'owner');
     coordinator.reconcileAfterDeletion();
     expect(store.getJob(jobIds[1])?.status).toBe(KnowledgeAuditStatus.ReadyForSelection);
-    expect(localKnowledge.getState().documents).toHaveLength(0);
-    coordinator.setSelection(jobIds[1], true);
-    await coordinator.addToLocal({ batchId: store.getJob(jobIds[1])!.batchId, fileIds: [jobIds[1]] });
+    expect(store.getJob(jobIds[1])?.localConfirmationRequired).toBe(false);
     expect(localKnowledge.getState().documents.map((doc) => doc.name)).toEqual(['b.md']);
     expect(isKnowledgeAuditInboxJob(store.getJob(jobIds[1])!)).toBe(false);
     expect(upload).not.toHaveBeenCalled();
   });
 
-  test('sequential bulk deletion never admits a peer between deletes', async () => {
-    const { jobIds } = await run([
+  test('atomic exclusion replaces sequential bulk deletion and never admits a peer between deletes', async () => {
+    const { batchId, jobIds } = await run([
       write('a.md', '# 规范\n\n生产环境接口超时时间为30秒。'),
       write('b.md', '# 规范\n\n生产环境接口超时时间为60秒。'),
     ]);
-    for (const jobId of jobIds) {
-      coordinator.setSelection(jobId, true);
-      store.deleteJob(jobId, 'owner');
-      coordinator.reconcileAfterDeletion();
-      expect(localKnowledge.getState().documents).toHaveLength(0);
-    }
+    for (const jobId of jobIds) coordinator.setSelection(jobId, true);
+    const relation = store.listRelations({ ownerScope: 'owner', batchId })[0];
+    coordinator.resolveConflictChoice(relation.relationId, KnowledgeConflictKeepChoice.None);
+    expect(jobIds.every((jobId) => !store.getJob(jobId))).toBe(true);
     await coordinator.resumePendingJobs();
     expect(localKnowledge.getState().documents).toHaveLength(0);
   });
 
-  test('keep neither remains excluded after peer deletion and application recovery', async () => {
+  test('legacy keep-neither decisions need explicit reconfirmation, then remain excluded after recovery', async () => {
     const { batchId, jobIds } = await run([
       write('a.md', '# 规范\n\n生产环境接口超时时间为30秒。'),
       write('b.md', '# 规范\n\n生产环境接口超时时间为60秒。'),
     ]);
     const relation = store.listRelations({ ownerScope: 'owner', batchId })[0];
     coordinator.resolveRelation(relation.relationId, KnowledgeDecisionAction.Excluded);
-    store.deleteJob(jobIds[0], 'owner');
-    coordinator.reconcileAfterDeletion();
     await coordinator.resumePendingJobs();
     expect(localKnowledge.getState().documents).toHaveLength(0);
-    expect(isKnowledgeAuditInboxJob(store.getJob(jobIds[1])!)).toBe(true);
+    coordinator.resolveConflictChoice(relation.relationId, KnowledgeConflictKeepChoice.None);
+    await coordinator.resumePendingJobs();
+    expect(localKnowledge.getState().documents).toHaveLength(0);
+    expect(jobIds.every((jobId) => !store.getJob(jobId))).toBe(true);
   });
 
   test('resubmitting a changed original preserves approval of its existing local copy', async () => {

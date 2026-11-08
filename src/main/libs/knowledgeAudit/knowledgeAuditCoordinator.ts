@@ -22,6 +22,7 @@ import {
   type KnowledgeAuditStatus,
   KnowledgeAuditStatus as Status,
   type KnowledgeAuditSubmitBatchResponse,
+  type KnowledgeConflictKeepChoice,
   type KnowledgeEvidenceView,
   type KnowledgeUploadBatchResult,
   type KnowledgeUploadResultItem,
@@ -36,6 +37,7 @@ import {
 import { type TianwenConfig, type TianwenUploadResult } from '../../../shared/tianwen/constants';
 import type { KnowledgeAuditModelClient, ModelJudgeInput } from './knowledgeAuditModelClient';
 import { excludeUnchangedAdmittedFiles } from './knowledgeAuditSubmission';
+import { KnowledgeConflictDecision } from './knowledgeConflictDecision';
 import {
   type KnowledgeExtractor,
   RuleKnowledgeExtractor,
@@ -189,10 +191,21 @@ export class KnowledgeAuditCoordinator {
   private readonly extractor: KnowledgeExtractor;
 
   private readonly admission: LocalKnowledgeAdmission;
+  private readonly conflictDecision: KnowledgeConflictDecision;
 
   constructor(private readonly deps: KnowledgeAuditCoordinatorDeps) {
     this.extractor = deps.extractor ?? new RuleKnowledgeExtractor();
     this.admission = new LocalKnowledgeAdmission(deps);
+    this.conflictDecision = new KnowledgeConflictDecision({
+      store: deps.store,
+      getOwnerScope: deps.getOwnerScope,
+      notifyChanged: deps.notifyChanged,
+      admitReady: () => this.admission.admitCleanJobs(),
+    });
+  }
+
+  resolveConflictChoice(relationId: string, choice: KnowledgeConflictKeepChoice, comment?: string): { success: true } {
+    return this.conflictDecision.resolve(relationId, choice, comment);
   }
 
   async addToLocal(request: { batchId: string; fileIds: string[] }): Promise<KnowledgeUploadBatchResult> {
@@ -204,7 +217,9 @@ export class KnowledgeAuditCoordinator {
   }
 
   pruneMissingJobs(batchId?: string): Set<string> {
-    return this.admission.pruneMissingJobs(batchId);
+    const removed = this.admission.pruneMissingJobs(batchId);
+    if (removed.size > 0) this.admission.admitCleanJobs(batchId);
+    return removed;
   }
 
   // —— 提交 ——
@@ -217,7 +232,9 @@ export class KnowledgeAuditCoordinator {
     if (filePaths.length === 0) {
       throw new Error('提交的文件列表为空');
     }
-    if (filePaths.length > KNOWLEDGE_AUDIT_PARSE_LIMITS.maxBatchFiles) {
+    const supportedPaths = filePaths.filter(isSupportedKnowledgeAuditFile);
+    const ignoredCount = filePaths.length - supportedPaths.length;
+    if (supportedPaths.length > KNOWLEDGE_AUDIT_PARSE_LIMITS.maxBatchFiles) {
       throw new Error(`单批次文件数超过限制 ${KNOWLEDGE_AUDIT_PARSE_LIMITS.maxBatchFiles}`);
     }
 
@@ -230,13 +247,13 @@ export class KnowledgeAuditCoordinator {
 
     const ownerScope = this.deps.getOwnerScope();
     const pendingPaths = await excludeUnchangedAdmittedFiles({
-      filePaths,
+      filePaths: supportedPaths,
       scope: { ownerScope, tenantId, knowledgeBaseId },
       jobs: this.deps.store.listJobs({ ownerScope }),
       documents: this.deps.localKnowledge?.getState().documents ?? [],
       hashFile: sha256OfFile,
     });
-    const skippedCount = filePaths.length - pendingPaths.length;
+    const skippedCount = supportedPaths.length - pendingPaths.length;
     const batchId = pendingPaths.length > 0 ? newId('batch') : '';
     const jobIds: string[] = [];
     for (const filePath of pendingPaths) {
@@ -255,7 +272,7 @@ export class KnowledgeAuditCoordinator {
       });
       jobIds.push(job.jobId);
     }
-    return { batchId, jobIds, skippedCount };
+    return { batchId, jobIds, skippedCount, ...(ignoredCount > 0 ? { ignoredCount } : {}) };
   }
 
   // —— 批次执行（状态机 §12.1）——

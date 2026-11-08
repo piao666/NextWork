@@ -18,6 +18,7 @@ import {
   type KnowledgeAuditSourceType,
   type KnowledgeAuditStatus,
   KnowledgeAuditStatus as Status,
+  type KnowledgeConflictKeepChoice,
   type KnowledgeDecisionAction,
   type KnowledgeEvidenceView,
   type KnowledgeJudgeRecommendation,
@@ -154,6 +155,10 @@ export const initializeKnowledgeAuditTables = (db: Database.Database): void => {
         db.exec(`ALTER TABLE knowledge_audit_jobs ADD COLUMN ${column} TEXT`);
       }
     }
+    const relationColumns = db.pragma('table_info(knowledge_audit_relations)') as Array<{ name: string }>;
+    if (!relationColumns.some((column) => column.name === 'keep_choice')) {
+      db.exec('ALTER TABLE knowledge_audit_relations ADD COLUMN keep_choice TEXT');
+    }
     // Legacy mirrored upserts replaced the payload but kept the original directional IDs.
     // Only repair unresolved batch peers with distinct names proving the reverse direction.
     // After swapping, right_file_name matches the right job, so subsequent runs are no-ops.
@@ -232,6 +237,7 @@ export interface CreateJobInput {
 
 export interface UpdateJobInput {
   status?: KnowledgeAuditStatus;
+  localConfirmationRequired?: boolean;
   fileHash?: string;
   fileMtimeMs?: number;
   parseCoverage?: number;
@@ -324,6 +330,7 @@ export interface RelationRow {
   leftEvidence: KnowledgeEvidenceView[];
   rightEvidence: KnowledgeEvidenceView[];
   resolved: boolean;
+  keepChoice?: KnowledgeConflictKeepChoice;
   resolvedAction?: KnowledgeDecisionAction;
   resolvedComment?: string;
 }
@@ -347,6 +354,11 @@ const now = (): number => Date.now();
 
 export class KnowledgeAuditStore {
   constructor(private readonly db: Database.Database) {}
+
+  /** Synchronous only: publish events and perform admission after this returns. */
+  transaction<T>(operation: () => T): T {
+    return this.db.transaction(operation)();
+  }
 
   // —— jobs ——
 
@@ -385,7 +397,13 @@ export class KnowledgeAuditStore {
     if (input.status !== undefined) {
       sets.push('status = ?');
       values.push(input.status);
-      if (input.status === Status.AwaitingReview) sets.push('local_confirmation_required = 1');
+      if (input.status === Status.AwaitingReview && input.localConfirmationRequired === undefined) {
+        sets.push('local_confirmation_required = 1');
+      }
+    }
+    if (input.localConfirmationRequired !== undefined) {
+      sets.push('local_confirmation_required = ?');
+      values.push(input.localConfirmationRequired ? 1 : 0);
     }
     if (input.fileHash !== undefined) {
       sets.push('file_hash = ?');
@@ -656,6 +674,7 @@ export class KnowledgeAuditStore {
 
   // —— relations ——
 
+  /** Typed decisions freeze the reviewed payload so a mirrored rerun cannot invert A/B intent. */
   saveRelation(input: SaveRelationInput): void {
     const timestamp = now();
     this.db
@@ -685,7 +704,8 @@ export class KnowledgeAuditStore {
           left_evidence_json = excluded.left_evidence_json,
           right_evidence_json = excluded.right_evidence_json,
           right_file_name = excluded.right_file_name,
-          updated_at = excluded.updated_at`,
+          updated_at = excluded.updated_at
+        WHERE knowledge_audit_relations.keep_choice IS NULL`,
       )
       .run(
         input.relationId,
@@ -739,21 +759,22 @@ export class KnowledgeAuditStore {
     return this.listRelations({ ...filter, unresolvedOnly: true });
   }
 
-  getRelation(relationId: string): RelationRow | undefined {
+  getRelation(relationId: string, ownerScope?: string): RelationRow | undefined {
     const row = this.db
-      .prepare('SELECT * FROM knowledge_audit_relations WHERE relation_id = ?')
-      .get(relationId) as Record<string, unknown> | undefined;
+      .prepare(`SELECT * FROM knowledge_audit_relations WHERE relation_id = ?${ownerScope === undefined ? '' : ' AND owner_scope = ?'}`)
+      .get(...(ownerScope === undefined ? [relationId] : [relationId, ownerScope])) as Record<string, unknown> | undefined;
     return row ? this.toRelationRow(row) : undefined;
   }
 
-  resolveRelation(relationId: string, action: KnowledgeDecisionAction, comment?: string): void {
+  resolveRelation(relationId: string, action: KnowledgeDecisionAction, comment?: string, keepChoice?: KnowledgeConflictKeepChoice): void {
     this.db
       .prepare(
         `UPDATE knowledge_audit_relations
-         SET resolved = 1, resolved_action = ?, resolved_comment = ?, resolved_at = ?, updated_at = ?
+         SET resolved = 1, resolved_action = ?, resolved_comment = ?, resolved_at = ?, updated_at = ?,
+           keep_choice = COALESCE(?, keep_choice)
          WHERE relation_id = ?`,
       )
-      .run(action, comment ?? null, now(), now(), relationId);
+      .run(action, comment ?? null, now(), now(), keepChoice ?? null, relationId);
   }
 
   // —— 决策日志 ——
@@ -876,6 +897,7 @@ export class KnowledgeAuditStore {
       leftEvidence: parseJson<KnowledgeEvidenceView[]>(String(row.left_evidence_json), []),
       rightEvidence: parseJson<KnowledgeEvidenceView[]>(String(row.right_evidence_json), []),
       resolved: Boolean(row.resolved),
+      keepChoice: row.keep_choice == null ? undefined : (row.keep_choice as KnowledgeConflictKeepChoice),
       resolvedAction: row.resolved_action === null ? undefined : (row.resolved_action as KnowledgeDecisionAction),
       resolvedComment: row.resolved_comment === null ? undefined : (row.resolved_comment as string | undefined),
     };

@@ -82,11 +82,28 @@ describe('knowledgeAuditCoordinator', () => {
     await coordinator.uploadSelected({ batchId: first.batchId, fileIds: first.jobIds });
     const json = writeFile('settings.json', content);
     const second = await submitAndRun([json]);
-    expect(store.getJob(second.jobIds[0])).toMatchObject({
-      status: KnowledgeAuditStatus.Failed,
-      errorCode: KnowledgeAuditErrorCode.UnsupportedFormat,
-    });
+    expect(second).toMatchObject({ batchId: '', jobIds: [], ignoredCount: 1 });
+    expect(store.listJobs({ ownerScope: 'user-a' })).toHaveLength(1);
     expect(uploadCalls).toEqual([text]);
+  });
+
+  test('unsupported files are silently omitted before hashing, task creation and the batch size cap', async () => {
+    const unsupported = Array.from({ length: 201 }, (_, i) => `/missing-${i}.JSON`);
+    const result = await coordinator.submitBatch({ filePaths: unsupported, sourceType: KnowledgeAuditSourceType.Manual });
+    expect(result).toEqual({ batchId: '', jobIds: [], skippedCount: 0, ignoredCount: 201 });
+    await coordinator.runBatch(result.batchId);
+    expect(store.listJobs({ ownerScope: 'user-a' })).toEqual([]);
+    expect(changedEvents).toEqual([]);
+  });
+
+  test('mixed batches create jobs and compare only supported files', async () => {
+    const a = writeFile('a.md', '# 规范\n\n生产环境接口超时时间为30秒。');
+    const b = writeFile('b.md', '# 规范\n\n生产环境接口超时时间为60秒。');
+    const { batchId, jobIds, ignoredCount } = await submitAndRun([a, '/unused.doc', b, '/unused.png']);
+    expect(ignoredCount).toBe(2);
+    expect(jobIds).toHaveLength(2);
+    expect(store.listJobs({ ownerScope: 'user-a', batchId }).map((job) => job.fileName)).toEqual(['a.md', 'b.md']);
+    expect(store.listRelations({ ownerScope: 'user-a', batchId })).toHaveLength(1);
   });
 
   test('batch-internal conflict produces blocking relation and awaiting_review', async () => {

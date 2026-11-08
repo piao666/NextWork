@@ -63,7 +63,7 @@ export class LocalKnowledgeAdmission {
     return new Set(removed.map((job) => job.jobId));
   }
 
-  /** Only genuinely clean checks bypass the inbox; reviewed or truncated results need confirmation. */
+  /** Admit complete checks once every conflict has an explicit keep/exclude decision. */
   admitCleanJobs(batchId?: string): void {
     this.pruneMissingJobs(batchId);
     if (!this.deps.localKnowledge) return;
@@ -72,11 +72,18 @@ export class LocalKnowledgeAdmission {
     for (const job of jobs) {
       if (job.localDocumentId || job.uploaded || job.detectionTruncated || job.localConfirmationRequired
         || job.status !== KnowledgeAuditStatus.ReadyForSelection) continue;
-      const hasReview = this.deps.store.listRelations({ ownerScope, batchId: job.batchId }).some((rel) => (
+      const hasReview = this.deps.store.listRelations({ ownerScope }).some((rel) => (
         (rel.jobId === job.jobId || rel.leftFileId === job.jobId || rel.rightFileId === job.jobId)
         && isBlockingRelation(rel.relationType, rel.confidence)
+        && (!rel.resolved || !rel.keepChoice)
       ));
-      if (!hasReview) this.admit(job, false);
+      if (!hasReview) {
+        const result = this.admit(job, false);
+        if (!result.ok && this.deps.store.getJob(job.jobId)) {
+          this.deps.store.updateJob(job.jobId, { errorCode: result.errorCode, errorMessage: result.errorMessage });
+          this.notify(job);
+        }
+      }
     }
   }
 
@@ -89,14 +96,18 @@ export class LocalKnowledgeAdmission {
   private releaseUnblockedJobs(notify = true): void {
     const { store } = this.deps;
     const ownerScope = this.deps.getOwnerScope();
-    for (const job of store.listJobs({ ownerScope, statuses: [KnowledgeAuditStatus.AwaitingReview] })) {
-      const blocked = store.listUnresolvedRelations({ ownerScope, batchId: job.batchId }).some((rel) => (
+    const relations = store.listRelations({ ownerScope });
+    for (const job of store.listJobs({ ownerScope, statuses: [KnowledgeAuditStatus.AwaitingReview, KnowledgeAuditStatus.ReadyForSelection] })) {
+      if (job.localDocumentId || job.uploaded) continue;
+      const blocked = relations.some((rel) => (
         (rel.jobId === job.jobId || rel.leftFileId === job.jobId || rel.rightFileId === job.jobId)
         && isBlockingRelation(rel.relationType, rel.confidence)
+        && (!rel.resolved || !rel.keepChoice)
       ));
-      if (!blocked) {
-        store.updateJob(job.jobId, { status: KnowledgeAuditStatus.ReadyForSelection });
-        if (notify) this.notify({ ...job, status: KnowledgeAuditStatus.ReadyForSelection });
+      const status = blocked ? KnowledgeAuditStatus.AwaitingReview : KnowledgeAuditStatus.ReadyForSelection;
+      if (job.status !== status || job.localConfirmationRequired !== blocked) {
+        store.updateJob(job.jobId, { status, localConfirmationRequired: blocked });
+        if (notify) this.notify({ ...job, status });
       }
     }
   }
@@ -122,7 +133,7 @@ export class LocalKnowledgeAdmission {
       return fail(KnowledgeAuditErrorCode.NotReadyForUpload);
     }
     const { store, localKnowledge } = this.deps;
-    const blocked = store.listUnresolvedRelations({ ownerScope: job.ownerScope, batchId: job.batchId }).some((rel) => (
+    const blocked = store.listUnresolvedRelations({ ownerScope: job.ownerScope }).some((rel) => (
       (rel.jobId === job.jobId || rel.leftFileId === job.jobId || rel.rightFileId === job.jobId)
       && isBlockingRelation(rel.relationType, rel.confidence)
     ));

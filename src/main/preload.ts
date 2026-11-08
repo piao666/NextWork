@@ -95,7 +95,7 @@ import type {
   KitSkillMetadata,
   ResolvedKitCapabilities,
 } from '../shared/kit/constants';
-import { type KnowledgeAuditChangedEvent,KnowledgeAuditIpc } from '../shared/knowledgeAudit/constants';
+import { type KnowledgeAuditChangedEvent, KnowledgeAuditIpc, type KnowledgeAuditResolveRequest } from '../shared/knowledgeAudit/constants';
 import { LibraryIpc } from '../shared/library/constants';
 import type {
   LibraryArtifactCandidate,
@@ -355,7 +355,7 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(KnowledgeAuditIpc.SubmitBatch, request),
     list: (filter: { batchId?: string }) => ipcRenderer.invoke(KnowledgeAuditIpc.List, filter),
     get: (jobId: string) => ipcRenderer.invoke(KnowledgeAuditIpc.Get, jobId),
-    resolve: (request: { relationId: string; action: string; comment?: string }) =>
+    resolve: (request: KnowledgeAuditResolveRequest) =>
       ipcRenderer.invoke(KnowledgeAuditIpc.Resolve, request),
     selectUploads: (request: { batchId: string; selections: Array<{ jobId: string; selected: boolean }> }) =>
       ipcRenderer.invoke(KnowledgeAuditIpc.SelectUploads, request),

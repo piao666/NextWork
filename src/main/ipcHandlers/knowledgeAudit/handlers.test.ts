@@ -6,6 +6,7 @@ import {
   KnowledgeAuditIpc,
   KnowledgeAuditSourceType,
   KnowledgeAuditStatus,
+  KnowledgeConflictKeepChoice,
   KnowledgeDecisionAction,
   KnowledgeJudgeRecommendation,
   KnowledgeRelationType,
@@ -168,6 +169,49 @@ describe('knowledge audit handlers', () => {
     expect(reconcileAfterDeletion).toHaveBeenCalledExactlyOnceWith();
     expect(deleteJob({}, left.jobId)).toEqual({ success: false });
     expect(reconcileAfterDeletion).toHaveBeenCalledTimes(1);
+  });
+
+  test('a conflict choice uses the atomic resolver rather than the legacy selection flow', async () => {
+    const resolveConflictChoice = vi.fn(() => ({ success: true }));
+    const resolveRelation = vi.fn();
+    const coordinator = { resolveConflictChoice, resolveRelation } as unknown as KnowledgeAuditCoordinator;
+    handle.mockClear();
+    registerKnowledgeAuditHandlers({
+      getCoordinator: () => coordinator, getAuditStore: () => store, getOwnerScope: () => 'owner',
+    });
+    const result = await getHandler(KnowledgeAuditIpc.Resolve)({}, {
+      relationId: 'relation', action: KnowledgeDecisionAction.KeepBoth, choice: KnowledgeConflictKeepChoice.Both,
+    });
+    expect(result).toEqual({ success: true });
+    expect(resolveConflictChoice).toHaveBeenCalledExactlyOnceWith('relation', KnowledgeConflictKeepChoice.Both, undefined);
+    expect(resolveRelation).not.toHaveBeenCalled();
+  });
+
+  test('retry creates a fresh audit identity instead of reusing resolved keep choices', async () => {
+    const left = createJob({ filePath: '/left.md', fileName: 'left.md' });
+    const right = createJob({ filePath: '/right.md', fileName: 'right.md' });
+    saveRelation(left.jobId, right.jobId);
+    store.resolveRelation('relation', KnowledgeDecisionAction.KeepBoth, undefined, KnowledgeConflictKeepChoice.Both);
+    store.updateJob(left.jobId, { status: KnowledgeAuditStatus.ReadyForSelection, errorCode: KnowledgeAuditErrorCode.HashChanged });
+    const replacement = createJob({ batchId: 'fresh', filePath: left.filePath });
+    const submitBatch = vi.fn().mockResolvedValue({ batchId: replacement.batchId, jobIds: [replacement.jobId] });
+    const runBatch = vi.fn(async () => {
+      expect(store.getRelation('relation')).toBeDefined();
+    });
+    const reconcileAfterDeletion = vi.fn(() => expect(store.getRelation('relation')).toBeUndefined());
+    const coordinator = { submitBatch, runBatch, reconcileAfterDeletion } as unknown as KnowledgeAuditCoordinator;
+    handle.mockClear();
+    registerKnowledgeAuditHandlers({
+      getCoordinator: () => coordinator, getAuditStore: () => store, getOwnerScope: () => 'owner',
+    });
+    expect(await getHandler(KnowledgeAuditIpc.Retry)({}, left.jobId)).toEqual({ success: true });
+    expect(submitBatch).toHaveBeenCalledWith({ filePaths: [left.filePath], sourceType: left.sourceType });
+    expect(store.getJob(left.jobId)).toBeUndefined();
+    expect(store.getRelation('relation')).toBeUndefined();
+    expect(store.getJob(replacement.jobId)?.status).toBe(KnowledgeAuditStatus.Pending);
+    expect(runBatch).toHaveBeenCalledWith(replacement.batchId);
+    expect(reconcileAfterDeletion).toHaveBeenCalledOnce();
+    expect(store.getJob(right.jobId)).toBeDefined();
   });
 
   test('getting the right-side job preserves the actual left-side file name', () => {

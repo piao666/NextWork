@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 
 import {
   KnowledgeAuditStatus,
+  KnowledgeConflictKeepChoice,
   KnowledgeDecisionAction,
   KnowledgeJudgeRecommendation,
   KnowledgeRelationType,
@@ -68,6 +69,16 @@ describe('KnowledgeAuditStore', () => {
       const fetched = store.getJob(job.jobId);
       expect(fetched?.fileName).toBe('spec.md');
       expect(fetched?.ownerScope).toBe('user-a');
+    });
+
+    test('clears local confirmation explicitly when releasing a reviewed job', () => {
+      const job = store.createJob({
+        batchId: 'batch', ownerScope: 'user-a', filePath: '/a.md', fileName: 'a.md', fileHash: 'hash', sourceType: 'manual',
+      });
+      store.updateJob(job.jobId, { status: KnowledgeAuditStatus.AwaitingReview });
+      expect(store.getJob(job.jobId)?.localConfirmationRequired).toBe(true);
+      store.updateJob(job.jobId, { status: KnowledgeAuditStatus.ReadyForSelection, localConfirmationRequired: false });
+      expect(store.getJob(job.jobId)?.localConfirmationRequired).toBe(false);
     });
 
     test('updates job status and error info', () => {
@@ -427,6 +438,24 @@ describe('KnowledgeAuditStore', () => {
   });
 
   describe('relations and decisions', () => {
+    test('persists typed choices and freezes their reviewed direction on mirrored re-save', () => {
+      const base: SaveRelationInput = {
+        relationId: 'typed', ownerScope: 'user-a', batchId: 'b1', jobId: 'left',
+        leftFileId: 'left', rightFileId: 'right', rightIsHistory: true,
+        relationType: KnowledgeRelationType.Contradicts, confidence: 0.9,
+        subject: 'subject', predicate: 'predicate', leftValue: 'A', rightValue: 'B',
+        leftEvidence: [], rightEvidence: [], recommendation: KnowledgeJudgeRecommendation.RequestConfirmation,
+      };
+      store.saveRelation(base);
+      store.resolveRelation(base.relationId, KnowledgeDecisionAction.Approved, 'Keep A', KnowledgeConflictKeepChoice.A);
+      const before = store.getRelation(base.relationId, 'user-a');
+      expect(before?.keepChoice).toBe(KnowledgeConflictKeepChoice.A);
+      expect(store.getRelation(base.relationId, 'user-b')).toBeUndefined();
+      expect(new KnowledgeAuditStore(db).listRelations({ ownerScope: 'user-a' })[0].keepChoice).toBe(KnowledgeConflictKeepChoice.A);
+      store.saveRelation({ ...base, leftFileId: 'right', rightFileId: 'left', leftValue: 'B', rightValue: 'A' });
+      expect(store.getRelation(base.relationId)).toEqual(before);
+    });
+
     test('saves relations and resolves them', () => {
       const job = store.createJob({
         batchId: 'b1',
@@ -607,6 +636,28 @@ describe('KnowledgeAuditStore', () => {
 });
 
 describe('initializeKnowledgeAuditTables', () => {
+  test('adds nullable keep_choice without inferring legacy intent and preserves it across initialization', () => {
+    const db = new Database(':memory:');
+    try {
+      initializeKnowledgeAuditTables(db);
+      db.exec('ALTER TABLE knowledge_audit_relations DROP COLUMN keep_choice');
+      db.prepare(`INSERT INTO knowledge_audit_relations (
+        relation_id, owner_scope, batch_id, job_id, left_file_id, relation_type,
+        confidence, subject, predicate, resolved, resolved_action, created_at, updated_at
+      ) VALUES ('legacy', 'owner', 'batch', 'job', 'job', ?, 0.9, 'subject', 'predicate', 1, ?, 1, 1)`)
+        .run(KnowledgeRelationType.Contradicts, KnowledgeDecisionAction.KeepBoth);
+      initializeKnowledgeAuditTables(db);
+      const store = new KnowledgeAuditStore(db);
+      expect(store.getRelation('legacy')).toMatchObject({ resolved: true, keepChoice: undefined });
+      expect(db.prepare('SELECT keep_choice FROM knowledge_audit_relations').get()).toEqual({ keep_choice: null });
+      store.resolveRelation('legacy', KnowledgeDecisionAction.KeepBoth, undefined, KnowledgeConflictKeepChoice.Both);
+      initializeKnowledgeAuditTables(db);
+      expect(store.getRelation('legacy')?.keepChoice).toBe(KnowledgeConflictKeepChoice.Both);
+    } finally {
+      db.close();
+    }
+  });
+
   test.each([
     { label: 'reversed unresolved relation', repair: true },
     { label: 'valid relation', rightFileName: 'v2.md' },

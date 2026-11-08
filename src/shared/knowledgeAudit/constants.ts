@@ -422,12 +422,25 @@ export interface KnowledgeAuditSubmitBatchResponse {
   jobIds: string[];
   /** Same-path sources whose content is unchanged and still present in local knowledge. */
   skippedCount?: number;
+  /** Unsupported inputs ignored silently before task creation. */
+  ignoredCount?: number;
 }
+
+/** Which documents to retain in a conflict; exclusion applies only to pending admission records. */
+export const KnowledgeConflictKeepChoice = {
+  A: 'a',
+  B: 'b',
+  Both: 'both',
+  None: 'none',
+} as const;
+export type KnowledgeConflictKeepChoice = typeof KnowledgeConflictKeepChoice[keyof typeof KnowledgeConflictKeepChoice];
 
 /** 关系决策入参（Resolve）。 */
 export interface KnowledgeAuditResolveRequest {
   relationId: string;
   action: Exclude<KnowledgeDecisionAction, typeof KnowledgeDecisionAction.Approved>;
+  /** Atomic keep/exclude decision; supersedes the legacy mutable upload selection. */
+  choice?: KnowledgeConflictKeepChoice;
   comment?: string;
 }
 
@@ -474,14 +487,17 @@ export interface KnowledgeRelationView {
   /** 用户是否已处理。 */
   resolved: boolean;
   resolvedAction?: KnowledgeDecisionAction;
+  /** Present when the relation was resolved through the atomic keep/exclude flow. */
+  keepChoice?: KnowledgeConflictKeepChoice;
 }
 
 /** The conflict inbox excludes checked files already admitted to the local directory. */
 export function isKnowledgeAuditInboxJob(
-  job: Pick<KnowledgeAuditJobView, 'status' | 'uploaded' | 'localDocumentId'>,
+  job: Pick<KnowledgeAuditJobView, 'status' | 'uploaded' | 'localDocumentId' | 'errorCode'>,
 ): boolean {
   return !job.uploaded
     && job.status !== KnowledgeAuditStatus.Cancelled
+    && job.errorCode !== KnowledgeAuditErrorCode.UnsupportedFormat
     && !job.localDocumentId;
 }
 

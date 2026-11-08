@@ -122,6 +122,7 @@ export function registerKnowledgeAuditHandlers(deps: KnowledgeAuditHandlerDeps):
         rightEvidence: rel.rightEvidence,
         resolved: rel.resolved,
         resolvedAction: rel.resolvedAction,
+        keepChoice: rel.keepChoice,
       }));
     return {
       jobId: job.jobId,
@@ -152,6 +153,9 @@ export function registerKnowledgeAuditHandlers(deps: KnowledgeAuditHandlerDeps):
       const coordinator = getCoordinator();
       if (!coordinator) return { success: false, message: 'Coordinator not ready' };
       try {
+        if (request.choice !== undefined) {
+          return coordinator.resolveConflictChoice(request.relationId, request.choice, request.comment);
+        }
         return coordinator.resolveRelation(request.relationId, request.action, request.comment);
       } catch (error) {
         return { success: false, message: error instanceof Error ? error.message : String(error) };
@@ -219,12 +223,18 @@ export function registerKnowledgeAuditHandlers(deps: KnowledgeAuditHandlerDeps):
     if (!job || job.ownerScope !== getOwnerScope()) {
       return { success: false, message: 'Job not found' };
     }
-    store.updateJob(jobId, {
-      status: KnowledgeAuditStatus.Pending,
-      errorCode: undefined,
-      errorMessage: undefined,
-    });
-    void coordinator.runBatch(job.batchId);
+    if (job.localDocumentId || job.uploaded || job.status === KnowledgeAuditStatus.Uploading) {
+      return { success: false, message: 'Only pending local admission jobs can be retried' };
+    }
+    // A retry rechecks the current bytes with a new identity: old keep choices must not
+    // authorize edited content, and rejected peers must not be recreated by a batch rerun.
+    const result = await coordinator.submitBatch({ filePaths: [job.filePath], sourceType: job.sourceType });
+    // Keep old blocking relations until replacement comparison completes, so a peer
+    // cannot be admitted in the gap before its new conflicts are known.
+    if (result.batchId) await coordinator.runBatch(result.batchId);
+    store.deleteJob(jobId, getOwnerScope());
+    coordinator.reconcileAfterDeletion();
+    notifyChanged({ jobId, batchId: job.batchId, status: KnowledgeAuditStatus.Cancelled });
     return { success: true };
   });
 
