@@ -1139,18 +1139,27 @@ export class KnowledgeAuditCoordinator {
         });
       }
 
+      // 批量裁决：把需要咨询模型的对交给客户端分组并发，结果按下标放回。
       const modelClient = this.deps.modelClient;
-      const modelVerdicts = await mapLimit(
-        planned,
-        KNOWLEDGE_AUDIT_MODEL_CONCURRENCY,
-        (item): Promise<ModelJudgeVerdict | null> => (
-          item.modelInput && modelClient ? modelClient.judgeRelation(item.modelInput) : Promise.resolve(null)
-        ),
-      );
+      const modelPlannedIndices: number[] = [];
+      const modelInputs: ModelJudgeInput[] = [];
+      planned.forEach((item, index) => {
+        if (item.modelInput) {
+          modelPlannedIndices.push(index);
+          modelInputs.push(item.modelInput);
+        }
+      });
+      const modelVerdicts = modelClient && modelInputs.length > 0
+        ? await modelClient.judgeRelations(modelInputs)
+        : [];
+      const modelVerdictByPlannedIndex = new Map<number, ModelJudgeVerdict | null>();
+      modelPlannedIndices.forEach((plannedIndex, i) => {
+        modelVerdictByPlannedIndex.set(plannedIndex, modelVerdicts[i] ?? null);
+      });
 
       for (let index = 0; index < planned.length; index += 1) {
         const { pair, ruleVerdict, modelInput } = planned[index];
-        const modelVerdict = modelVerdicts[index];
+        const modelVerdict = modelVerdictByPlannedIndex.get(index) ?? null;
 
         let verdict = ruleVerdict;
         if (modelInput && modelVerdict) {

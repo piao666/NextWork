@@ -13,6 +13,7 @@ import {
 } from '../../../shared/knowledgeAudit/constants';
 import { type TianwenConfig, type TianwenUploadResult } from '../../../shared/tianwen/constants';
 import { KnowledgeAuditCoordinator } from './knowledgeAuditCoordinator';
+import type { ModelJudgeInput } from './knowledgeAuditModelClient';
 import type { KnowledgeExtractionModelClient } from './knowledgeExtractionModelClient';
 import { extractDocumentKnowledge } from './localKnowledgeExtractor';
 import { initializeKnowledgeAuditTables,KnowledgeAuditStore } from './localKnowledgeStore';
@@ -493,7 +494,7 @@ describe('knowledgeAuditCoordinator — 模型裁决与恢复集成', () => {
   let uploadCalls: string[];
 
   const makeCoordinator = (overrides: {
-    modelClient?: { judgeRelation: (input: unknown) => Promise<unknown> } | null;
+    modelClient?: { judgeRelations: (inputs: ModelJudgeInput[]) => Promise<unknown> } | null;
   } = {}) =>
     new KnowledgeAuditCoordinator({
       store,
@@ -530,15 +531,15 @@ describe('knowledgeAuditCoordinator — 模型裁决与恢复集成', () => {
   });
 
   test('model upgrades an uncertain rule verdict to contradicts with bilateral evidence', async () => {
-    const judgeRelation = vi.fn(async () => ({
+    const judgeRelations = vi.fn(async (inputs: ModelJudgeInput[]) => inputs.map(() => ({
       relationType: KnowledgeRelationType.Contradicts,
       confidence: 0.91,
       scopeOverlap: true,
       timeOverlap: 'yes',
       reason: '模型确认冲突',
       recommendation: 'request_confirmation',
-    }));
-    const coordinator = makeCoordinator({ modelClient: { judgeRelation } as never });
+    })));
+    const coordinator = makeCoordinator({ modelClient: { judgeRelations } as never });
 
     const a = path.join(tempDir, 'a.md');
     const b = path.join(tempDir, 'b.md');
@@ -548,14 +549,14 @@ describe('knowledgeAuditCoordinator — 模型裁决与恢复集成', () => {
 
     const relations = store.listRelations({ ownerScope: 'user-a' });
     // 规则已判 contradicts（高置信）——模型不应被调用（无需升级）。
-    expect(judgeRelation).not.toHaveBeenCalled();
+    expect(judgeRelations).not.toHaveBeenCalled();
     expect(relations[0].relationType).toBe(KnowledgeRelationType.Contradicts);
   });
 
   test('model consulted for low-confidence conflicts; model null keeps rule verdict', async () => {
     // 双边证据缺失 → 规则判 uncertain → 咨询模型 → 模型 null → 保留 uncertain。
-    const judgeRelation = vi.fn(async () => null);
-    const coordinator = makeCoordinator({ modelClient: { judgeRelation } as never });
+    const judgeRelations = vi.fn(async (inputs: ModelJudgeInput[]) => inputs.map(() => null));
+    const coordinator = makeCoordinator({ modelClient: { judgeRelations } as never });
 
     const a = path.join(tempDir, 'a.md');
     const b = path.join(tempDir, 'b.md');
@@ -567,19 +568,19 @@ describe('knowledgeAuditCoordinator — 模型裁决与恢复集成', () => {
     const relations = store.listRelations({ ownerScope: 'user-a' });
     expect(relations[0].relationType).toBe(KnowledgeRelationType.SameFact);
     // same_fact 非阻断且置信 >= 0.9 → 在 0.65-0.85 咨询窗口外 → 不咨询模型。
-    expect(judgeRelation).not.toHaveBeenCalled();
+    expect(judgeRelations).not.toHaveBeenCalled();
   });
 
   test('model verdict for uncertain candidates replaces rule verdict', async () => {
-    const judgeRelation = vi.fn(async () => ({
+    const judgeRelations = vi.fn(async (inputs: ModelJudgeInput[]) => inputs.map(() => ({
       relationType: KnowledgeRelationType.Complements,
       confidence: 0.72,
       scopeOverlap: false,
       timeOverlap: 'uncertain',
       reason: '模型判定范围不同',
       recommendation: 'none',
-    }));
-    const coordinator = makeCoordinator({ modelClient: { judgeRelation } as never });
+    })));
+    const coordinator = makeCoordinator({ modelClient: { judgeRelations } as never });
 
     const a = path.join(tempDir, 'a.md');
     const b = path.join(tempDir, 'b.md');
@@ -591,34 +592,24 @@ describe('knowledgeAuditCoordinator — 模型裁决与恢复集成', () => {
     // 该构造实际产生有证据的 contradicts；模型只在拿不准时被咨询。
     const relations = store.listRelations({ ownerScope: 'user-a' });
     expect(relations.length).toBeGreaterThanOrEqual(1);
-    if (judgeRelation.mock.calls.length > 0) {
+    if (judgeRelations.mock.calls.length > 0) {
       // 模型参与时以模型结论为准（complements 非阻断）。
       expect(relations[0].relationType).toBe(KnowledgeRelationType.Complements);
     }
   });
 
-  test('model judgments run with bounded concurrency and every relation is persisted', async () => {
-    let inFlight = 0;
-    let maxInFlight = 0;
-    const judgeRelation = vi.fn(async () => {
-      inFlight += 1;
-      maxInFlight = Math.max(maxInFlight, inFlight);
-      try {
-        await new Promise((resolve) => setTimeout(resolve, 5));
-        return {
-          relationType: KnowledgeRelationType.Contradicts,
-          confidence: 0.9,
-          scopeOverlap: true,
-          timeOverlap: 'yes' as const,
-          reason: '模型确认冲突',
-          recommendation: 'request_confirmation' as const,
-        };
-      } finally {
-        inFlight -= 1;
-      }
-    });
+  test('model judgments are batched per job and every relation is persisted', async () => {
+    const judgeRelations = vi.fn(async (inputs: ModelJudgeInput[]) =>
+      inputs.map(() => ({
+        relationType: KnowledgeRelationType.Contradicts,
+        confidence: 0.9,
+        scopeOverlap: true,
+        timeOverlap: 'yes' as const,
+        reason: '模型确认冲突',
+        recommendation: 'request_confirmation' as const,
+      })));
 
-    // 无证据的事实 → 规则判 uncertain（§8.3）→ 每对都咨询模型，从而暴露真实并发度。
+    // 无证据的事实 → 规则判 uncertain（§8.3）→ 每对都咨询模型。
     const coordinator = new KnowledgeAuditCoordinator({
       store,
       getTianwenConfig: () => ({ apiKey: 'sk-test', kbId: 'kb-1' }),
@@ -648,7 +639,7 @@ describe('knowledgeAuditCoordinator — 模型裁决与恢复集成', () => {
           extractedAt: Date.now(),
         }),
       },
-      modelClient: { judgeRelation } as never,
+      modelClient: { judgeRelations } as never,
     });
 
     const files = Array.from({ length: 6 }, (_, index) => {
@@ -658,10 +649,9 @@ describe('knowledgeAuditCoordinator — 模型裁决与恢复集成', () => {
     });
     const result = await submitAndRun(coordinator, files);
 
-    // 6 篇 × 对方 5 篇，每对都咨询模型；并发被 mapLimit 封顶在 4。
-    expect(judgeRelation.mock.calls.length).toBeGreaterThan(4);
-    expect(maxInFlight).toBeGreaterThan(1);
-    expect(maxInFlight).toBeLessThanOrEqual(4);
+    // 每篇对自己以外的 5 篇各产生一次咨询，按篇批量提交：6 次调用、每次 5 对。
+    expect(judgeRelations.mock.calls).toHaveLength(6);
+    expect(judgeRelations.mock.calls.every(([inputs]) => inputs.length === 5)).toBe(true);
     // 确定性 relationId 让 a-vs-b 与 b-vs-a 合并：6 篇两两配对共 15 条。
     expect(store.listRelations({ ownerScope: 'user-a', batchId: result.batchId })).toHaveLength(15);
   });

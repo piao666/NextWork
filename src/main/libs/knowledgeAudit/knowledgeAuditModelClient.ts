@@ -19,11 +19,13 @@
 import { z } from 'zod';
 
 import {
+  KNOWLEDGE_AUDIT_MODEL_CONCURRENCY,
   type KnowledgeJudgeRecommendation,
   KnowledgeJudgeRecommendation as Recommendation,
   type KnowledgeRelationType,
   KnowledgeRelationType as Relation,
 } from '../../../shared/knowledgeAudit/constants';
+import { mapLimit } from './concurrency';
 
 // ---------------------------------------------------------------------------
 // 公开类型（契约签名，勿改）
@@ -110,22 +112,46 @@ const MAX_EVIDENCE_TEXTS = 3;
 /** 单条证据字符上限。 */
 const MAX_EVIDENCE_TEXT_CHARS = 300;
 
+/** 单组（一对事实）判决请求的输出上限。 */
+const SINGLE_JUDGE_MAX_TOKENS = 512;
+/** 批量判决请求的输出上限（一次最多 MAX_JUDGE_BATCH_PAIRS 组）。 */
+const BATCH_JUDGE_MAX_TOKENS = 2_048;
+/** 批量请求一次最多包含的事实对数量。 */
+const MAX_JUDGE_BATCH_PAIRS = 5;
+/** 批量请求用户消息的累计字符上限（超出即切到下一批）。 */
+const MAX_JUDGE_BATCH_INPUT_CHARS = 12_000;
+
 const LOG_TAG = '[KnowledgeAuditModel]';
 
 // ---------------------------------------------------------------------------
 // 系统提示词（中文、精简，要求只输出一个 JSON 对象）
 // ---------------------------------------------------------------------------
 
+/** 关系判定要点（单组与批量共用）。 */
+const JUDGE_CRITERIA = '判定要点：取值或极性冲突且范围与时间重叠判 contradicts；新文档是旧知识的版本演进判 supersedes；同一事实判 same_fact；佐证或补充判 supports/complements；仅主题相关判 related；范围、时间或证据不足判 uncertain。';
+
 const MODEL_JUDGE_SYSTEM_PROMPT = [
   '你是企业知识库上传前的知识关系判定器。输入是两条来自不同文档的结构化事实，各含文件名、主语、谓词、取值、适用范围、生效时间与证据摘录。',
   '只输出一个 JSON 对象，除该对象外不得输出任何文字、解释或 Markdown 代码块。',
   `键必须精确为：relation_type（${MODEL_RELATION_TYPES.join('/')} 之一）、confidence（0 到 1 的小数）、scope_overlap（布尔值，适用范围是否重叠）、time_overlap（${MODEL_TIME_OVERLAPS.join('/')}，生效时间是否重叠或无法判断）、reason（一句话中文说明）、recommended_action（${MODEL_RECOMMENDED_ACTIONS.join('/')} 之一）。`,
-  '判定要点：取值或极性冲突且范围与时间重叠判 contradicts；新文档是旧知识的版本演进判 supersedes；同一事实判 same_fact；佐证或补充判 supports/complements；仅主题相关判 related；范围、时间或证据不足判 uncertain。',
+  JUDGE_CRITERIA,
   '禁止编造证据中没有的信息；证据不足时下调 confidence。',
 ].join('\n');
 
 /** 用户消息收尾指令。 */
 const JUDGE_USER_TAIL = '请判断两条知识的关系，只输出 JSON 对象。';
+
+/** 批量判决系统提示词：一次判断多组事实，按组序号回收结果。 */
+const MODEL_JUDGE_BATCH_SYSTEM_PROMPT = [
+  '你是企业知识库上传前的知识关系判定器。输入是若干组事实（每组两条，来自不同文档，各含文件名、主语、谓词、取值、适用范围、生效时间与证据摘录），每组前带组序号。',
+  '只输出一个 JSON 对象，除该对象外不得输出任何文字、解释或 Markdown 代码块。',
+  `键必须精确为 results：数组，每组恰好一个元素，元素含 index（该组序号，整数）、relation_type（${MODEL_RELATION_TYPES.join('/')} 之一）、confidence（0 到 1 的小数）、scope_overlap（布尔值）、time_overlap（${MODEL_TIME_OVERLAPS.join('/')}）、reason（一句话中文说明）、recommended_action（${MODEL_RECOMMENDED_ACTIONS.join('/')} 之一）。`,
+  JUDGE_CRITERIA,
+  '禁止编造证据中没有的信息；证据不足时下调 confidence。',
+].join('\n');
+
+/** 批量判决用户消息收尾指令。 */
+const JUDGE_BATCH_USER_TAIL = '请逐组判断每组两条知识的关系，只输出包含 results 的 JSON 对象。';
 
 // ---------------------------------------------------------------------------
 // 响应解析（纯函数）
@@ -139,6 +165,23 @@ const MODEL_JUDGE_RESPONSE_SCHEMA = z.object({
   reason: z.string(),
   // 缺省时按“需要用户确认”处理（宁停勿错）。
   recommended_action: z.enum(MODEL_RECOMMENDED_ACTIONS).default(Recommendation.RequestConfirmation),
+});
+
+/** 批量判决响应：results 里的 index 标识对应哪一组。 */
+const MODEL_JUDGE_BATCH_RESPONSE_SCHEMA = z.object({
+  results: z
+    .array(
+      z.object({
+        index: z.number(),
+        relation_type: z.enum(MODEL_RELATION_TYPES),
+        confidence: z.number().min(0).max(1),
+        scope_overlap: z.boolean(),
+        time_overlap: z.enum(MODEL_TIME_OVERLAPS),
+        reason: z.string(),
+        recommended_action: z.enum(MODEL_RECOMMENDED_ACTIONS).default(Recommendation.RequestConfirmation),
+      }),
+    )
+    .default([]),
 });
 
 /**
@@ -162,6 +205,34 @@ export function parseModelJudgeResponse(rawText: string): ModelJudgeVerdict | nu
     reason: data.reason,
     recommendation: data.recommended_action,
   };
+}
+
+/**
+ * 容错解析批量判决响应为按下标对齐的结果数组：合法的 index 写回，缺失、越界或
+ * 重复的 index 一律保留 null（由调用方降级到规则结果）。纯函数，便于测试。
+ */
+export function parseModelJudgeBatchResponse(
+  rawText: string,
+  expected: number,
+): Array<ModelJudgeVerdict | null> {
+  const verdicts: Array<ModelJudgeVerdict | null> = new Array(expected).fill(null);
+  const extracted = extractFirstJsonObject(rawText);
+  if (extracted === null) return verdicts;
+  const parsed = MODEL_JUDGE_BATCH_RESPONSE_SCHEMA.safeParse(extracted);
+  if (!parsed.success) return verdicts;
+  for (const item of parsed.data.results) {
+    if (!Number.isInteger(item.index) || item.index < 0 || item.index >= expected) continue;
+    if (verdicts[item.index] !== null) continue; // 重复 index 只取第一条。
+    verdicts[item.index] = {
+      relationType: item.relation_type,
+      confidence: item.confidence,
+      scopeOverlap: item.scope_overlap,
+      timeOverlap: item.time_overlap,
+      reason: item.reason,
+      recommendation: item.recommended_action,
+    };
+  }
+  return verdicts;
 }
 
 /**
@@ -202,9 +273,9 @@ function extractFirstJsonObject(text: string): unknown | null {
 // 客户端
 // ---------------------------------------------------------------------------
 
-/** 单次请求结果：成功 / 不可重试失败 / 可重试失败（超时、网络错误）。 */
+/** 单次请求结果：拿到模型输出正文 / 不可重试失败 / 可重试失败（超时、网络错误）。 */
 type AttemptResult =
-  | { kind: 'verdict'; verdict: ModelJudgeVerdict }
+  | { kind: 'content'; text: string }
   | { kind: 'fatal' }
   | { kind: 'retryable' };
 
@@ -236,6 +307,67 @@ export class KnowledgeAuditModelClient {
    * 响应不可解析或校验失败 → null；永不 reject。
    */
   async judgeRelation(input: ModelJudgeInput): Promise<ModelJudgeVerdict | null> {
+    const text = await this.requestCompletion(
+      MODEL_JUDGE_SYSTEM_PROMPT,
+      buildUserMessage(input),
+      SINGLE_JUDGE_MAX_TOKENS,
+    );
+    if (text === null) return null;
+    const verdict = parseModelJudgeResponse(text);
+    if (!verdict) {
+      console.warn(`${LOG_TAG} unparsable model response`);
+    }
+    return verdict;
+  }
+
+  /**
+   * 批量判定多对知识的关系：按事实对数量与字符预算分组，组间按受限并发发出，
+   * 结果与输入同序同长。任何一组拿不到可解析结论时该项为 null，由调用方保留
+   * 规则结果（§18 诚实降级）。单对输入直接走 judgeRelation，避免额外开销。
+   */
+  async judgeRelations(inputs: ModelJudgeInput[]): Promise<Array<ModelJudgeVerdict | null>> {
+    if (inputs.length === 0) return [];
+    if (inputs.length === 1) return [await this.judgeRelation(inputs[0])];
+
+    const groups = groupJudgeInputs(inputs);
+    const verdicts: Array<ModelJudgeVerdict | null> = new Array(inputs.length).fill(null);
+    let startIndex = 0;
+    const jobs = groups.map((group) => {
+      const start = startIndex;
+      startIndex += group.length;
+      return { startIndex: start, inputs: group };
+    });
+    await mapLimit(jobs, KNOWLEDGE_AUDIT_MODEL_CONCURRENCY, async (job) => {
+      const batchVerdicts = await this.judgeGroup(job.inputs);
+      batchVerdicts.forEach((verdict, index) => {
+        verdicts[job.startIndex + index] = verdict;
+      });
+    });
+    return verdicts;
+  }
+
+  /** 判定一组事实（一次请求）；拿不到可解析结论时返回与 inputs 等长的 null 数组。 */
+  private async judgeGroup(inputs: ModelJudgeInput[]): Promise<Array<ModelJudgeVerdict | null>> {
+    const text = await this.requestCompletion(
+      MODEL_JUDGE_BATCH_SYSTEM_PROMPT,
+      buildBatchUserMessage(inputs),
+      BATCH_JUDGE_MAX_TOKENS,
+    );
+    if (text === null) return new Array<ModelJudgeVerdict | null>(inputs.length).fill(null);
+    const verdicts = parseModelJudgeBatchResponse(text, inputs.length);
+    const resolved = verdicts.filter((verdict) => verdict !== null).length;
+    if (resolved < inputs.length) {
+      console.warn(`${LOG_TAG} batch judge resolved ${resolved}/${inputs.length} pairs`);
+    }
+    return verdicts;
+  }
+
+  /** 发一次 chat/completions 请求并返回模型输出正文；失败（含重试耗尽）返回 null。 */
+  private async requestCompletion(
+    system: string,
+    user: string,
+    maxTokens: number,
+  ): Promise<string | null> {
     let config: KnowledgeAuditModelConfig | null;
     try {
       config = await this.getModelConfig();
@@ -250,13 +382,13 @@ export class KnowledgeAuditModelClient {
       model: config.model,
       stream: false,
       temperature: 0,
-      max_tokens: 512,
-      // 关思考：只要一个 ~100 token 的 JSON（同 directCoworkClassify 纪律，
+      max_tokens: maxTokens,
+      // 关思考：只要一个精简的 JSON（同 directCoworkClassify 纪律，
       // 认不出该字段的网关会静默忽略）。
       enable_thinking: false,
       messages: [
-        { role: 'system', content: MODEL_JUDGE_SYSTEM_PROMPT },
-        { role: 'user', content: buildUserMessage(input) },
+        { role: 'system', content: system },
+        { role: 'user', content: user },
       ],
     });
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -268,10 +400,10 @@ export class KnowledgeAuditModelClient {
     const maxAttempts = 1 + this.maxRetries;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       const result = await this.attemptRequest(url, headers, body, attempt);
-      if (result.kind === 'verdict') return result.verdict;
+      if (result.kind === 'content') return result.text;
       if (result.kind === 'fatal') return null;
     }
-    console.warn(`${LOG_TAG} judge failed after ${maxAttempts} attempts (timeout or network error)`);
+    console.warn(`${LOG_TAG} request failed after ${maxAttempts} attempts (timeout or network error)`);
     return null;
   }
 
@@ -296,12 +428,7 @@ export class KnowledgeAuditModelClient {
         return { kind: 'fatal' };
       }
       const rawText = await response.text();
-      const verdict = parseModelJudgeResponse(extractModelContentText(rawText));
-      if (!verdict) {
-        console.warn(`${LOG_TAG} unparsable model response on attempt ${attempt}`);
-        return { kind: 'fatal' };
-      }
-      return { kind: 'verdict', verdict };
+      return { kind: 'content', text: extractModelContentText(rawText) };
     } catch (err) {
       // 超时 / 网络错误 → 可重试；只记录错误名，不记录请求体。
       const name = (err as { name?: string })?.name ?? 'unknown';
@@ -400,4 +527,49 @@ function formatJudgeSide(label: string, side: ModelJudgeSide): string {
     lines.push(`证据摘录：\n${evidence.join('\n')}`);
   }
   return lines.join('\n');
+}
+
+/** 一组（一对事实）的正文块：新知识与已有知识两条（不带组序号）。 */
+function formatJudgePair(input: ModelJudgeInput): string {
+  return [
+    formatJudgeSide('新知识', input.left),
+    formatJudgeSide('已有知识', input.right),
+  ].join('\n\n');
+}
+
+/**
+ * 构造批量判决用户消息：每组带 `【组 i】` 序号（i 从 0 起，与响应的 index 对应），
+ * 组间空行分隔。总长受分组预算约束（见 groupJudgeInputs）。
+ */
+function buildBatchUserMessage(inputs: ModelJudgeInput[]): string {
+  const parts = inputs.map((input, index) => `【组 ${index}】\n${formatJudgePair(input)}`);
+  parts.push(JUDGE_BATCH_USER_TAIL);
+  return parts.join('\n\n');
+}
+
+/**
+ * 把事实对按数量与字符预算分组：单组至多 MAX_JUDGE_BATCH_PAIRS 对，累计字符
+ * 超过 MAX_JUDGE_BATCH_INPUT_CHARS 即切下一组。单对超长时它独占一组（由消息
+ * 构造侧的证据截断兜底），不会把别的对挤出去。
+ */
+function groupJudgeInputs(inputs: ModelJudgeInput[]): ModelJudgeInput[][] {
+  const groups: ModelJudgeInput[][] = [];
+  let current: ModelJudgeInput[] = [];
+  let currentChars = 0;
+  for (const input of inputs) {
+    const chars = formatJudgePair(input).length;
+    if (
+      current.length > 0
+      && (current.length >= MAX_JUDGE_BATCH_PAIRS
+        || currentChars + chars > MAX_JUDGE_BATCH_INPUT_CHARS)
+    ) {
+      groups.push(current);
+      current = [];
+      currentChars = 0;
+    }
+    current.push(input);
+    currentChars += chars;
+  }
+  if (current.length > 0) groups.push(current);
+  return groups;
 }

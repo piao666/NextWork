@@ -329,3 +329,110 @@ describe('KnowledgeAuditModelClient', () => {
     expect(verdict?.recommendation).toBe(Recommendation.RequestConfirmation);
   });
 });
+
+// ---------------------------------------------------------------------------
+// judgeRelations（批量）
+// ---------------------------------------------------------------------------
+
+describe('KnowledgeAuditModelClient.judgeRelations', () => {
+  /** 批量响应的合法正文：每组一个元素，index 与组序号对应。 */
+  const batchContent = (indices: number[]): string =>
+    JSON.stringify({ results: indices.map((index) => ({ index, ...VALID_VERDICT_JSON })) });
+
+  /** 从请求体用户消息里数出组数（`【组 n】` 标记）。 */
+  const groupCountOf = (init?: RequestInit): number => {
+    const body = JSON.parse(init?.body as string) as {
+      messages: Array<{ content: string }>;
+    };
+    return (body.messages[1].content.match(/【组 /g) ?? []).length;
+  };
+
+  test('returns an empty array without calling fetch when there are no inputs', async () => {
+    const fetchFn = okFetch();
+    const client = new KnowledgeAuditModelClient({ getModelConfig: () => MODEL_CONFIG, fetchFn });
+    await expect(client.judgeRelations([])).resolves.toEqual([]);
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  test('delegates a single input to the single-pair request', async () => {
+    const fetchFn = okFetch();
+    const client = new KnowledgeAuditModelClient({ getModelConfig: () => MODEL_CONFIG, fetchFn });
+    const verdicts = await client.judgeRelations([judgeInput()]);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    // 单对仍走单对请求（max_tokens 512、扁平结果）。
+    expect(requestBodyOf(fetchFn).max_tokens).toBe(512);
+    expect(verdicts).toHaveLength(1);
+    expect(verdicts[0]?.relationType).toBe(Relation.Contradicts);
+  });
+
+  test('batches multiple pairs into one request and aligns results by index', async () => {
+    const fetchFn = vi.fn(
+      async (_url: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+        const groups = groupCountOf(init);
+        return chatCompletionsResponse(batchContent(Array.from({ length: groups }, (_, i) => i)));
+      },
+    );
+    const client = new KnowledgeAuditModelClient({ getModelConfig: () => MODEL_CONFIG, fetchFn });
+    const verdicts = await client.judgeRelations([judgeInput(), judgeInput(), judgeInput()]);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(verdicts).toHaveLength(3);
+    expect(verdicts.every((verdict) => verdict?.relationType === Relation.Contradicts)).toBe(true);
+  });
+
+  test('keeps missing, out-of-range and duplicate indices as null', async () => {
+    const fetchFn = vi.fn(
+      async (_url: RequestInfo | URL, _init?: RequestInit): Promise<Response> =>
+        chatCompletionsResponse(JSON.stringify({
+          results: [
+            { index: 1, ...VALID_VERDICT_JSON },
+            { index: 1, ...VALID_VERDICT_JSON }, // 重复 → 忽略
+            { index: 9, ...VALID_VERDICT_JSON }, // 越界 → 忽略
+          ],
+        })),
+    );
+    const client = new KnowledgeAuditModelClient({ getModelConfig: () => MODEL_CONFIG, fetchFn });
+    const verdicts = await client.judgeRelations([judgeInput(), judgeInput(), judgeInput()]);
+    expect(verdicts[0]).toBeNull();
+    expect(verdicts[1]?.relationType).toBe(Relation.Contradicts);
+    expect(verdicts[2]).toBeNull();
+  });
+
+  test('returns all nulls when the batch response is unparsable', async () => {
+    const fetchFn = vi.fn(
+      async (_url: RequestInfo | URL, _init?: RequestInit): Promise<Response> =>
+        chatCompletionsResponse('这不是 JSON'),
+    );
+    const client = new KnowledgeAuditModelClient({ getModelConfig: () => MODEL_CONFIG, fetchFn });
+    await expect(client.judgeRelations([judgeInput(), judgeInput()])).resolves.toEqual([null, null]);
+  });
+
+  test('splits pairs into batches of at most 5 and runs them with bounded concurrency', async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const groupCounts: number[] = [];
+    const fetchFn = vi.fn(
+      async (_url: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+        const groups = groupCountOf(init);
+        groupCounts.push(groups);
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        try {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          return chatCompletionsResponse(batchContent(Array.from({ length: groups }, (_, i) => i)));
+        } finally {
+          inFlight -= 1;
+        }
+      },
+    );
+    const client = new KnowledgeAuditModelClient({ getModelConfig: () => MODEL_CONFIG, fetchFn });
+    const inputs = Array.from({ length: 20 }, () => judgeInput());
+    const verdicts = await client.judgeRelations(inputs);
+
+    expect(verdicts).toHaveLength(20);
+    expect(verdicts.every((verdict) => verdict?.relationType === Relation.Contradicts)).toBe(true);
+    expect(fetchFn).toHaveBeenCalledTimes(4);
+    expect(groupCounts).toEqual([5, 5, 5, 5]);
+    expect(maxInFlight).toBeGreaterThan(1);
+    expect(maxInFlight).toBeLessThanOrEqual(4);
+  });
+});

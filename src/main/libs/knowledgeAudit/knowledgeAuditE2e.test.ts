@@ -70,7 +70,7 @@ interface Harness {
 }
 
 const buildHarness = (options: {
-  modelClient?: { judgeRelation: (input: ModelJudgeInput) => Promise<ModelJudgeVerdict | null> } | null;
+  modelClient?: { judgeRelations: (inputs: ModelJudgeInput[]) => Promise<Array<ModelJudgeVerdict | null>> } | null;
   uploadResult?: TianwenUploadResult;
 } = {}): Harness => {
   const db = new Database(':memory:');
@@ -350,9 +350,9 @@ describe('knowledgeAuditE2E — LLM 裁决路径', () => {
     const modelCalls: ModelJudgeInput[] = [];
     const harness2 = buildHarness({
       modelClient: {
-        judgeRelation: vi.fn(async (input: ModelJudgeInput): Promise<ModelJudgeVerdict | null> => {
-          modelCalls.push(input);
-          return modelVerdict;
+        judgeRelations: vi.fn(async (inputs: ModelJudgeInput[]): Promise<Array<ModelJudgeVerdict | null>> => {
+          modelCalls.push(...inputs);
+          return inputs.map(() => modelVerdict);
         }),
       },
     });
@@ -380,7 +380,7 @@ describe('knowledgeAuditE2E — LLM 裁决路径', () => {
 
   test('模型 null（不可用/超时/非JSON）→ 保留规则结论（complements 非阻断）', async () => {
     const harness2 = buildHarness({
-      modelClient: { judgeRelation: vi.fn(async () => null) },
+      modelClient: { judgeRelations: vi.fn(async (inputs: ModelJudgeInput[]) => inputs.map(() => null)) },
     });
     try {
       const a = writeTemp(harness2, 'hist2.md', LLM_TRIGGER_HISTORY_DOC);
