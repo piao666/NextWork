@@ -9,10 +9,11 @@
  * - 模型配置由外部注入（getModelConfig），本文件不解析任何配置；
  * - apiKey 为空 = 走本地 token 代理，不发送 Authorization 头；
  * - 请求体带 enable_thinking: false、temperature: 0、stream: false；
- * - 超时/网络错误按 maxRetries 重试；HTTP >= 400 不重试；
+ * - 超时/网络错误/响应不可解析按 maxRetries 重试；HTTP >= 400 不重试；
  * - 任何失败（配置缺失、超时、HTTP 错误、非 JSON、校验不过）返回 null，
  *   永不 reject，由调用方降级到规则提取（§18 诚实降级）；
- * - 日志只输出短原因与状态码，绝不记录 apiKey 或文档正文。
+ * - 日志只输出短原因、状态码与响应结构诊断（长度/finish_reason/token 数），
+ *   绝不记录 apiKey 或文档正文；KNOWLEDGE_AUDIT_DEBUG_RAW=1 时例外（开发诊断用）。
  */
 
 import { z } from 'zod';
@@ -46,6 +47,7 @@ export type ModelExtractionResult = Omit<
 // ---------------------------------------------------------------------------
 
 const DEFAULT_TIMEOUT_MS = 20_000;
+/** 重试预算：超时/网络错误/响应不可解析共用（HTTP 4xx 不重试）。 */
 const DEFAULT_MAX_RETRIES = 1;
 
 /** 单次提取最多提交的段落窗口数（成本与延迟上限）。 */
@@ -123,8 +125,32 @@ const MODEL_EXTRACTION_RESPONSE_SCHEMA = z.object({
 type RawExtractionClaim = z.infer<typeof MODEL_EXTRACTION_RESPONSE_SCHEMA>['claims'][number];
 
 /**
+ * 递归剥掉对象里值为 null 的字段（不删数组元素本身，只清数组内对象的 null 字段）。
+ * 模型把可选字段写成显式 null 与省略同义；schema 的 .optional() 只接受 undefined，
+ * 所以在 safeParse 前统一归一化。claim.value 允许 null，剥掉后走 .default(null)，
+ * 语义不变。
+ */
+function stripNullValues(input: unknown): unknown {
+  if (Array.isArray(input)) return input.map((item) => stripNullValues(item));
+  if (input !== null && typeof input === 'object') {
+    const output: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(input)) {
+      if (value === null) continue;
+      output[key] = stripNullValues(value);
+    }
+    return output;
+  }
+  return input;
+}
+
+/**
  * 容错解析：提取首个 JSON 对象并校验，再绑定原文证据；任何失败返回 null
  * （纯函数，便于测试）。容忍 ```json 围栏与前置思考文本。
+ *
+ * 模型常把"没有该字段"写成显式 null（2026-11-09 实测 deepseek-v4.1-flash：
+ * 同一请求有时省略字段、有时输出 "effective_from":null，后者使 .optional() 校验
+ * 直接失败、整份合法输出被误判 unparsable）。这里在 schema 前先递归剥掉
+ * null 值字段，等价于"字段存在但为 null = 未提供"。
  */
 export function parseModelExtractionResponse(
   rawText: string,
@@ -132,7 +158,7 @@ export function parseModelExtractionResponse(
 ): ModelExtractionResult | null {
   const extracted = extractFirstJsonObject(stripThinking(rawText));
   if (extracted === null) return null;
-  const parsed = MODEL_EXTRACTION_RESPONSE_SCHEMA.safeParse(extracted);
+  const parsed = MODEL_EXTRACTION_RESPONSE_SCHEMA.safeParse(stripNullValues(extracted));
   if (!parsed.success) return null;
   const data = parsed.data;
 
@@ -287,7 +313,7 @@ export class KnowledgeExtractionModelClient {
     fetchFn?: typeof fetch;
     /** default 20_000 */
     timeoutMs?: number;
-    /** default 1（仅超时/网络错误重试，HTTP 4xx 不重试） */
+    /** default 1（超时/网络错误/不可解析响应重试，HTTP 4xx 不重试） */
     maxRetries?: number;
   }) {
     this.getModelConfig = deps.getModelConfig;
@@ -344,7 +370,9 @@ export class KnowledgeExtractionModelClient {
       }
       if (result.kind === 'fatal') return null;
     }
-    console.warn(`${LOG_TAG} extraction failed after ${maxAttempts} attempts (timeout or network error)`);
+    console.warn(
+      `${LOG_TAG} extraction failed after ${maxAttempts} attempts (timeout, network error, or unparsable response)`,
+    );
     return null;
   }
 
@@ -370,10 +398,26 @@ export class KnowledgeExtractionModelClient {
         return { kind: 'fatal' };
       }
       const rawText = await response.text();
-      const result = parseModelExtractionResponse(extractModelContentText(rawText), document);
+      const content = extractModelContentText(rawText);
+      const result = parseModelExtractionResponse(content.text, document);
       if (!result) {
-        console.warn(`${LOG_TAG} unparsable model response on attempt ${attempt}`);
-        return { kind: 'fatal' };
+        // HTTP 200 但拿不到可解析内容：上游慢路径偶发返回非模型正文（实测 2026-11-09：
+        // 同输入外部复现 15/15 成功、应用内 4 次 4~13 秒慢响应全部不可解析）。
+        // 结构化诊断不落正文；只有显式设置 KNOWLEDGE_AUDIT_DEBUG_RAW=1 时转储原文前缀。
+        console.warn(
+          `${LOG_TAG} unparsable model response on attempt ${attempt}:`
+            + ` bodyChars=${rawText.length}`
+            + ` envelope=${content.envelopeParsed ? 'yes' : 'no'}`
+            + ` contentChars=${content.text.length}`
+            + ` errorField=${content.hasErrorField ? 'yes' : 'no'}`
+            + ` finishReason=${content.finishReason ?? 'unknown'}`
+            + ` completionTokens=${content.completionTokens ?? 'unknown'}`,
+        );
+        if (process.env.KNOWLEDGE_AUDIT_DEBUG_RAW === '1') {
+          console.error(`${LOG_TAG} raw response prefix: ${rawText.slice(0, 400)}`);
+        }
+        // 不可解析按可重试处理：间歇性故障重发一次通常即可恢复，不行再降级规则。
+        return { kind: 'retryable' };
       }
       return { kind: 'result', result };
     } catch (err) {
@@ -425,32 +469,80 @@ function buildChatCompletionsUrl(baseUrl: string): string {
   return `${normalized}/v1/chat/completions`;
 }
 
-/** 从 chat/completions 响应正文中取出模型输出文本（信封 / 原文兜底）。 */
-function extractModelContentText(rawResponseText: string): string {
+/** 从 chat/completions 响应正文中取出的模型输出与结构诊断。 */
+interface ResponseContent {
+  /** 模型输出文本（信封缺失时退回响应原文）。 */
+  text: string;
+  /** 响应是否为合法 chat/completions 信封。 */
+  envelopeParsed: boolean;
+  finishReason?: string;
+  completionTokens?: number;
+  /** 上游以 error 字段返回的错误（HTTP 仍是 200 的场景）。 */
+  hasErrorField?: boolean;
+}
+
+/**
+ * 从 chat/completions 响应正文中取出模型输出文本（信封 / 原文兜底）与结构诊断。
+ *
+ * 注意：信封存在但 content 为空、或信封带 error 字段时不再退回原文 ——
+ * 那会把错误信封/空信封误当成"可解析的模型结果"（schema 全默认值校验会通过，
+ * 产出 0 条事实却虚标 model）。这类响应按不可解析处理，走重试与规则降级。
+ */
+function extractModelContentText(rawResponseText: string): ResponseContent {
   try {
     const envelope = JSON.parse(rawResponseText) as {
       choices?: Array<{
+        finish_reason?: unknown;
         message?: {
           content?: unknown;
           reasoning_content?: unknown;
         };
       }>;
+      usage?: { completion_tokens?: unknown };
+      error?: unknown;
     };
-    const message = envelope?.choices?.[0]?.message;
+    const choice = envelope?.choices?.[0];
+    const isChatEnvelope = envelope !== null
+      && typeof envelope === 'object'
+      && Array.isArray(envelope.choices);
+    if (envelope !== null && typeof envelope === 'object' && envelope.error !== undefined && envelope.error !== null) {
+      // 上游把错误装在 200 信封的 error 字段里：没有可解析的模型输出。
+      return {
+        text: '',
+        envelopeParsed: true,
+        hasErrorField: true,
+        finishReason: typeof choice?.finish_reason === 'string' ? choice.finish_reason : undefined,
+        completionTokens: typeof envelope?.usage?.completion_tokens === 'number'
+          ? envelope.usage.completion_tokens
+          : undefined,
+      };
+    }
+    if (!isChatEnvelope) {
+      // 合法 JSON 但不是 chat/completions 信封 → 原文即模型输出（例如裸 JSON 结果）。
+      throw new Error('not a chat envelope');
+    }
+    const message = choice?.message;
+    const finishReason = typeof choice?.finish_reason === 'string' ? choice.finish_reason : undefined;
+    const completionTokens = typeof envelope?.usage?.completion_tokens === 'number'
+      ? envelope.usage.completion_tokens
+      : undefined;
+    const base = { envelopeParsed: true, finishReason, completionTokens };
     if (typeof message?.content === 'string' && message.content.length > 0) {
-      return message.content;
+      return { text: message.content, ...base };
     }
     if (
       typeof message?.content !== 'string'
       && typeof message?.reasoning_content === 'string'
       && message.reasoning_content.length > 0
     ) {
-      return message.reasoning_content;
+      return { text: message.reasoning_content, ...base };
     }
+    // 信封合法但没有可用的输出内容（空 content / 截断信封）。
+    return { text: '', ...base };
   } catch {
-    // 非 JSON 信封 → 原文即模型输出
+    // 非 JSON 信封 → 原文即模型输出（throw 也在本 catch 汇合）。
   }
-  return rawResponseText;
+  return { text: rawResponseText, envelopeParsed: false };
 }
 
 /** 构造用户消息：文件名 + 带序号的正文窗口 + 收尾指令（总长受窗口预算约束）。 */
