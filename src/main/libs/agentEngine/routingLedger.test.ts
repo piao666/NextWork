@@ -109,6 +109,16 @@ describe('appendRoutingLedgerEntry', () => {
 });
 
 describe('readRecentRoutingLedgerBySession', () => {
+  test('run_id round-trips and stays absent on legacy rows (T6 join key)', () => {
+    appendRoutingLedgerEntry(makeEntry({ sessionId: 's-join', run_id: 'run-abc-123' }));
+    appendRoutingLedgerEntry(makeEntry({ sessionId: 's-join', tookMs: 222, tier: 'default' }));
+    const rows = readRecentRoutingLedgerBySession('s-join', 5);
+    // 最新优先：rows[0] 是后写的无 run_id 行，rows[1] 是带 run_id 的那笔。
+    expect(rows[0]?.run_id).toBeUndefined();
+    expect(rows[1]?.run_id).toBe('run-abc-123');
+    // 旧口径行没写 run_id：反序列化后必须是 undefined（不是 ''），join 才不会误配。
+    expect(rows[0]?.run_id).not.toBe('');
+  });
   test('返回该会话最近一条（多会话混排时不串）', () => {
     appendRoutingLedgerEntry(makeEntry({ sessionId: 'other-session', result: null, nullReason: 'timeout' }));
     appendRoutingLedgerEntry(makeEntry({ sessionId: 's-test', tookMs: 111 }));

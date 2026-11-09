@@ -9863,6 +9863,9 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         l1RuleId: tierClassifyRuleHit?.ruleId,
         // B5 补口（缺陷 3）：继承来源——本轮继承的分类来自最近一轮还是更早的轮。
         l1HistorySource: tierClassifyRuleHit?.historySource ?? undefined,
+        // T6 补口：台账与 native-trace / skill-routing-trace 共用同一个 run id，
+        // 意图判档 × 技能路由 × 执行结果从此可精确 join（不再靠 ts 邻近匹配）。
+        run_id: runId,
         // T3（compare 双判记账）：legacy/compare 轮才有 legacyTierDecision；
         // next 轮缺省（台账字段全部可选追加，旧行照常反序列化）。tier 字段
         // 记录的是**生效方**结论（compare 下即 legacyTier），nextTier/其来源

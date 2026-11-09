@@ -205,6 +205,12 @@ export type RoutingLedgerEntry = {
    *  解析链：显式覆盖（手选/会话 override）→ 升档/视觉/failover 换到的模型 →
    *  agent 默认模型；全拿不到时写 null（诚实空值）。可选追加，旧行缺省照常反序列化。 */
   effectiveModel?: string | null;
+  /** T6 补口：本轮 turn run id（engine 通道 = adapter 生成的 randomUUID；与
+   *  native-trace/route-usage 的 `native_run_id`、skill-routing-trace 的 `run_id`
+   *  同一值）。有了它，意图判档 × 技能路由 × Gateway 执行可以**精确 join**，
+   *  不必再用 ts 邻近匹配。direct 通道没有 run id 概念，该字段缺省；
+   *  可选追加，旧行缺省照常反序列化。 */
+  run_id?: string;
   /** B5 补口（台账三字段方案缺陷 2）：L1 规则层命中的规则 id。与历史 `ruleId`
    *  字段并存、语义不漂移——历史 ruleId 曾被其它规则共用（'skill-forced'），
    *  统计脚本需要一格明确属于 L1 的字段。缺省 = 本轮 L1 未命中（或旧行）。 */
