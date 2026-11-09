@@ -187,10 +187,22 @@ describe('decideL3 · 灰度开关', () => {
     });
   });
 
-  test('resolveL3Mode：默认 strict，大小写/空白容忍，非法值回落 strict', () => {
-    expect(resolveL3Mode({})).toBe('strict');
+  test('resolveL3Mode：默认 shadow，大小写/空白容忍，非法值回落 shadow', () => {
+    expect(resolveL3Mode({})).toBe('shadow');
+    expect(resolveL3Mode({ COWORK_L3_MODE: ' Strict ' })).toBe('strict');
     expect(resolveL3Mode({ COWORK_L3_MODE: ' Shadow ' })).toBe('shadow');
     expect(resolveL3Mode({ COWORK_L3_MODE: 'off' })).toBe('off');
-    expect(resolveL3Mode({ COWORK_L3_MODE: 'bogus' })).toBe('strict');
+    expect(resolveL3Mode({ COWORK_L3_MODE: 'bogus' })).toBe('shadow');
+  });
+
+  test('未显式传 mode 时 decideL3 走默认 shadow：旧词表决定档位', () => {
+    const prev = process.env.COWORK_L3_MODE;
+    delete process.env.COWORK_L3_MODE;
+    try {
+      expect(decideL3('旧词表命中', { legacy }).mode).toBe('shadow');
+      expect(decideL3('旧词表命中', { legacy }).strong).toBe(true);
+    } finally {
+      if (prev !== undefined) process.env.COWORK_L3_MODE = prev;
+    }
   });
 });

@@ -223,9 +223,14 @@ export function evaluateL3Evidence(input: {
 
 /**
  * L3 策略灰度开关（不是恢复 S1 三腿开关）：
- *  - strict（默认）：四规则生效，旧宽词表退出 strong 判定；
- *  - shadow：旧词表仍然生效，四规则只记 l3RuleId 供对照，不改变档位；
+ *  - shadow（默认）：旧词表仍然生效，四规则只记 l3RuleId 供对照，不改变档位；
+ *  - strict：四规则生效，旧宽词表退出 strong 判定；
  *  - off：纯 L2，L3 不申请 strong。
+ *
+ * 默认为什么是 shadow：strict 会让旧词表的强升路径（台账 113 轮强档里 46 轮）停产，
+ * 而 B2 的 Prompt V3 还没替换，词表命中但四规则不命中的轮会回落 simple/medium 执行。
+ * 在 V3 与 Gold 过关、重分布报告经确认之前先保持旧档位，新规则只记账。
+ * 切到 strict：设置 COWORK_L3_MODE=strict。
  */
 export const L3_MODES = ['strict', 'shadow', 'off'] as const;
 export type L3Mode = (typeof L3_MODES)[number];
@@ -233,7 +238,7 @@ export const L3_MODE_ENV = 'COWORK_L3_MODE' as const;
 
 export function resolveL3Mode(env: NodeJS.ProcessEnv = process.env): L3Mode {
   const raw = env[L3_MODE_ENV]?.trim().toLowerCase();
-  return L3_MODES.find(mode => mode === raw) ?? 'strict';
+  return L3_MODES.find(mode => mode === raw) ?? 'shadow';
 }
 
 export type L3Decision = {
