@@ -597,6 +597,75 @@ describe('knowledgeAuditCoordinator — 模型裁决与恢复集成', () => {
     }
   });
 
+  test('model judgments run with bounded concurrency and every relation is persisted', async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const judgeRelation = vi.fn(async () => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        return {
+          relationType: KnowledgeRelationType.Contradicts,
+          confidence: 0.9,
+          scopeOverlap: true,
+          timeOverlap: 'yes' as const,
+          reason: '模型确认冲突',
+          recommendation: 'request_confirmation' as const,
+        };
+      } finally {
+        inFlight -= 1;
+      }
+    });
+
+    // 无证据的事实 → 规则判 uncertain（§8.3）→ 每对都咨询模型，从而暴露真实并发度。
+    const coordinator = new KnowledgeAuditCoordinator({
+      store,
+      getTianwenConfig: () => ({ apiKey: 'sk-test', kbId: 'kb-1' }),
+      getOwnerScope: () => 'user-a',
+      uploadFileToKb: async (): Promise<TianwenUploadResult> => ({ success: true, documentId: 'doc-1' }),
+      notifyChanged: () => undefined,
+      extractor: {
+        extract: async (request) => ({
+          fileId: request.document.fileId,
+          summary: '',
+          keywords: [],
+          entities: [],
+          claims: [
+            {
+              claimId: 'claim',
+              subject: '接口',
+              predicate: '超时时间',
+              value: Number(request.document.fileName.match(/\d+/)?.[0] ?? 0),
+              unit: '秒',
+              polarity: 'positive',
+              evidence: [],
+              confidence: 0.9,
+            },
+          ],
+          extractionMode: 'rules',
+          extractionConfidence: 0.9,
+          extractedAt: Date.now(),
+        }),
+      },
+      modelClient: { judgeRelation } as never,
+    });
+
+    const files = Array.from({ length: 6 }, (_, index) => {
+      const filePath = path.join(tempDir, `judge-${index}.md`);
+      fs.writeFileSync(filePath, `# 规范\n\n内容 ${index}`);
+      return filePath;
+    });
+    const result = await submitAndRun(coordinator, files);
+
+    // 6 篇 × 对方 5 篇，每对都咨询模型；并发被 mapLimit 封顶在 4。
+    expect(judgeRelation.mock.calls.length).toBeGreaterThan(4);
+    expect(maxInFlight).toBeGreaterThan(1);
+    expect(maxInFlight).toBeLessThanOrEqual(4);
+    // 确定性 relationId 让 a-vs-b 与 b-vs-a 合并：6 篇两两配对共 15 条。
+    expect(store.listRelations({ ownerScope: 'user-a', batchId: result.batchId })).toHaveLength(15);
+  });
+
   test('same-hash renamed copy surfaces a blocking duplicate relation instead of a silent fast path', async () => {
     const filePath = path.join(tempDir, 'same.md');
     fs.writeFileSync(filePath, '# 规范\n\n接口超时时间为60秒。');

@@ -52,7 +52,7 @@ import {
 } from '../../../shared/tianwen/constants';
 import type { LocalKbService } from '../docClassify/localKbService';
 import { mapLimit } from './concurrency';
-import type { KnowledgeAuditModelClient, ModelJudgeInput } from './knowledgeAuditModelClient';
+import type { KnowledgeAuditModelClient, ModelJudgeInput, ModelJudgeVerdict } from './knowledgeAuditModelClient';
 import { excludeUnchangedAdmittedFiles } from './knowledgeAuditSubmission';
 import { KnowledgeConflictDecision } from './knowledgeConflictDecision';
 import type { KnowledgeExtractionModelClient } from './knowledgeExtractionModelClient';
@@ -60,10 +60,10 @@ import {
   type KnowledgeExtractor,
   ModelKnowledgeExtractor,
 } from './knowledgeExtractor';
-import { judgeClaimPair } from './localConflictJudge';
+import { judgeClaimPair, type JudgeResult } from './localConflictJudge';
 import { isSupportedKnowledgeAuditFile, parseLocalDocument } from './localDocumentParser';
 import { LocalKnowledgeAdmission } from './localKnowledgeAdmission';
-import { type KnowledgeDocRef, matchCandidateClaimPairs } from './localKnowledgeMatcher';
+import { type CandidateClaimPair, type KnowledgeDocRef, matchCandidateClaimPairs } from './localKnowledgeMatcher';
 import type { KnowledgeAuditJobRow, KnowledgeAuditStore } from './localKnowledgeStore';
 
 // ---------------------------------------------------------------------------
@@ -848,6 +848,16 @@ export class KnowledgeAuditCoordinator {
       || current.status === Status.Cancelled;
   }
 
+  /**
+   * 候选对任一侧是否已失效：本任务或其所在批次被取消，或历史对侧文档已被删除。
+   * 并发裁决期间列表可能刷新，落库前需复检。
+   */
+  private isPairInvalidated(jobId: string, pair: CandidateClaimPair, ownerScope: string): boolean {
+    return this.isJobInvalidated(jobId) || (pair.right.isHistory
+      ? !this.deps.store.hasHistoryDocument(pair.right.fileId, ownerScope)
+      : this.isJobInvalidated(pair.right.fileId));
+  }
+
   private async runParsingPhases(
     job: KnowledgeAuditJobRow,
     parsed: Map<string, Awaited<ReturnType<typeof parseLocalDocument>>>,
@@ -1084,12 +1094,16 @@ export class KnowledgeAuditCoordinator {
         store.updateJob(job.jobId, { detectionTruncated: true });
       }
 
+      // 先同步算规则裁决，并按原始顺序确定性地占用模型裁决预算；
+      // 再把需要咨询模型的对按上限并发提交（网络等待），最后按原顺序落库。
+      const planned: Array<{
+        pair: CandidateClaimPair;
+        ruleVerdict: JudgeResult;
+        modelInput: ModelJudgeInput | null;
+      }> = [];
       let modelJudged = 0;
       for (const pair of candidates) {
-        const isPairInvalidated = () => this.isJobInvalidated(job.jobId) || (pair.right.isHistory
-          ? !store.hasHistoryDocument(pair.right.fileId, ownerScope)
-          : this.isJobInvalidated(pair.right.fileId));
-        if (isPairInvalidated()) continue;
+        if (this.isPairInvalidated(job.jobId, pair, ownerScope)) continue;
         const ruleVerdict = judgeClaimPair(
           {
             claim: pair.left.claim,
@@ -1105,7 +1119,6 @@ export class KnowledgeAuditCoordinator {
           },
         );
 
-        let verdict = ruleVerdict;
         // 模型结构化裁决（§10.4）：仅规则拿不准时咨询 ——
         // uncertain，或置信落在 0.65～0.85 的可能冲突区间（§10.5）。
         const needsModel =
@@ -1116,36 +1129,52 @@ export class KnowledgeAuditCoordinator {
             || (ruleVerdict.confidence
               >= KNOWLEDGE_AUDIT_CONFIDENCE.possibleThreshold
               && ruleVerdict.confidence < KNOWLEDGE_AUDIT_CONFIDENCE.highThreshold));
-        if (needsModel && this.deps.modelClient) {
-          const modelInput: ModelJudgeInput = {
-            left: toModelJudgeSide(pair.left),
-            right: toModelJudgeSide(pair.right),
+        if (needsModel) modelJudged += 1;
+        planned.push({
+          pair,
+          ruleVerdict,
+          modelInput: needsModel
+            ? { left: toModelJudgeSide(pair.left), right: toModelJudgeSide(pair.right) }
+            : null,
+        });
+      }
+
+      const modelClient = this.deps.modelClient;
+      const modelVerdicts = await mapLimit(
+        planned,
+        KNOWLEDGE_AUDIT_MODEL_CONCURRENCY,
+        (item): Promise<ModelJudgeVerdict | null> => (
+          item.modelInput && modelClient ? modelClient.judgeRelation(item.modelInput) : Promise.resolve(null)
+        ),
+      );
+
+      for (let index = 0; index < planned.length; index += 1) {
+        const { pair, ruleVerdict, modelInput } = planned[index];
+        const modelVerdict = modelVerdicts[index];
+
+        let verdict = ruleVerdict;
+        if (modelInput && modelVerdict) {
+          // §8.3 兜底不可绕过：缺双边证据时模型结论不得为 contradicts/supersedes。
+          const lacksEvidence = !ruleVerdict.evidenceBothSides;
+          const modelAssertsBlocking =
+            modelVerdict.relationType === KnowledgeRelationType.Contradicts
+            || modelVerdict.relationType === KnowledgeRelationType.Supersedes;
+          verdict = {
+            ...ruleVerdict,
+            relationType: lacksEvidence && modelAssertsBlocking
+              ? KnowledgeRelationType.Uncertain
+              : modelVerdict.relationType,
+            confidence: modelVerdict.confidence,
+            scopeOverlap: modelVerdict.scopeOverlap,
+            timeOverlap: modelVerdict.timeOverlap,
+            reason: modelVerdict.reason,
+            recommendation: modelVerdict.recommendation,
           };
-          const modelVerdict = await this.deps.modelClient.judgeRelation(modelInput);
-          modelJudged += 1;
-          if (modelVerdict) {
-            // §8.3 兜底不可绕过：缺双边证据时模型结论不得为 contradicts/supersedes。
-            const lacksEvidence = !ruleVerdict.evidenceBothSides;
-            const modelAssertsBlocking =
-              modelVerdict.relationType === KnowledgeRelationType.Contradicts
-              || modelVerdict.relationType === KnowledgeRelationType.Supersedes;
-            verdict = {
-              ...ruleVerdict,
-              relationType: lacksEvidence && modelAssertsBlocking
-                ? KnowledgeRelationType.Uncertain
-                : modelVerdict.relationType,
-              confidence: modelVerdict.confidence,
-              scopeOverlap: modelVerdict.scopeOverlap,
-              timeOverlap: modelVerdict.timeOverlap,
-              reason: modelVerdict.reason,
-              recommendation: modelVerdict.recommendation,
-            };
-          }
-          // 模型 null（不可用/超时/非 JSON）→ 保留规则结果（§18 降级）。
         }
+        // 模型 null（不可用/超时/非 JSON）→ 保留规则结果（§18 降级）。
 
         // A list refresh may have deleted either endpoint while the model was judging.
-        if (isPairInvalidated()) continue;
+        if (this.isPairInvalidated(job.jobId, pair, ownerScope)) continue;
         // 确定性 relationId：a-vs-b 与 b-vs-a 合并为同一条关系（upsert 幂等）。
         const relationKey = [pair.left.fileId, pair.right.fileId].sort().join('::');
         store.saveRelation({
