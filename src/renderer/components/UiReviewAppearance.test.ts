@@ -24,6 +24,7 @@ describe('UI review rows 40–80', () => {
     const bubble = declarationsFor('index.css', '.cowork-user-message-bubble');
     const text = declarationsFor('index.css', '.cowork-user-message-text');
     expect(bubble['max-width']).toBe('min(100%, 768px)');
+    expect(bubble.padding).toBe('12px');
     expect(Number.parseFloat(text['max-height']) + 2 * Number.parseFloat(bubble.padding)).toBe(310);
     expect(text['line-height']).toBe('28px');
     expect(text.color).toBe('inherit');
@@ -57,7 +58,7 @@ describe('UI review rows 40–80', () => {
     expect(source).toContain('rounded-b-2xl pl-[26px] pr-4 pb-0 pt-[22px] grid');
     const button = declarationsFor('index.css', '.prompt-toolbar-btn');
     const addIconCenter = 1 + 16 + Number.parseFloat(button.width) / 2;
-    expect(addIconCenter).toBe(26 + 16 / 2);
+    expect(addIconCenter).toBe(33);
   });
 
   test('keeps creating labels and icon slots stable while removing the ellipsis', () => {

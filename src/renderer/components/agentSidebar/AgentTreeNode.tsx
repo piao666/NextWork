@@ -311,7 +311,7 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
     <div className="w-full min-w-0">
       <div
         data-skin-sidebar-section="agent"
-        className={`agent-sidebar-row-box group sticky top-[30px] ${isMenuOpen ? 'z-50' : 'z-20'} h-[34px] rounded-md bg-[var(--sidebar-background)]`}
+        className={`agent-sidebar-row-box group sticky top-8 ${isMenuOpen ? 'z-50' : 'z-20'} h-[34px] rounded-md bg-[var(--sidebar-background)]`}
       >
         <div
           role="treeitem"

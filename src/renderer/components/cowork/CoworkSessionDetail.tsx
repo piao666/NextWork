@@ -148,6 +148,7 @@ import {
 } from '../../types/cowork';
 import type { MediaAttachmentRef } from '../../types/mediaGeneration';
 import { parseUserMessageForDisplay } from '../../utils/userMessageDisplay';
+import { useAutoHideScrollbar } from '../agent/useAutoHideScrollbar';
 import {
   AgentBrowserInAppPanel,
   ArtifactPanel,
@@ -1402,6 +1403,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   updateBadge,
   enginePreparing = false,
 }) => {
+  const handleAutoHideScrollbar = useAutoHideScrollbar();
   const dispatch = useDispatch();
   const isMac = window.electron?.platform === 'darwin';
   const isWindows = window.electron?.platform === 'win32';
@@ -6334,7 +6336,7 @@ if (isAgentBrowserPreviewTabOpen) {
       <div
         data-skin-session-titlebar="true"
         className={`draggable flex h-16 items-center justify-between bg-background shrink-0 ${
-          isArtifactPanelExpanded ? 'pl-0 pr-4' : 'px-4'
+          isArtifactPanelExpanded ? 'pl-0 pr-4' : 'pl-6 pr-4'
         }`}
       >
         {/* Left side: Toggle buttons (when collapsed) + Title */}
@@ -6800,7 +6802,10 @@ if (isAgentBrowserPreviewTabOpen) {
       <div className="relative z-10 flex-1 min-h-0">
         <div
           ref={scrollContainerRef}
-          onScroll={handleMessagesScroll}
+          onScroll={(event) => {
+            handleAutoHideScrollbar(event);
+            handleMessagesScroll();
+          }}
           onWheel={handleMessagesWheel}
           onMouseUp={handleAssistantTextSelection}
           className="cowork-scrollbar relative h-full min-h-0 overflow-y-auto pt-3"

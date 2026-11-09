@@ -196,8 +196,8 @@ test('IM task rows show platform icons and hide matching title prefixes', () => 
       title: '[微信] group:o9cq',
       imPlatform: 'weixin',
     });
-    expect(html).toContain('src="weixin.png"');
-    expect(html).toContain('h-4 w-4 rounded-full object-contain');
+    expect(html).toContain('icon-NW_icon_weixin h-4 w-4');
+    expect(html).toContain('fill="#07C160"');
     expect(html).toContain('items-center justify-center overflow-hidden rounded-full');
     expect(html).toContain('aria-label="微信"');
     expect(html).toContain('group:o9cq');

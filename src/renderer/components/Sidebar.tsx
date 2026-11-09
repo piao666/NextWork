@@ -71,7 +71,7 @@ const SIDEBAR_COLLAPSE_TRANSITION_MS = 200;
 
 const normalizeAgentId = (agentId?: string | null) => agentId?.trim() || AgentId.Main;
 const sidebarNavItemClassName =
-  'agent-sidebar-row-box sidebar-interactive-row sidebar-navigation-item flex h-[34px] items-center gap-2 rounded-md px-2.5 text-left text-[14px] text-foreground transition-colors';
+  'agent-sidebar-row-box sidebar-interactive-row sidebar-navigation-item flex h-8 items-center gap-1.5 rounded-md px-2.5 text-left text-[14px] text-foreground transition-colors';
 const activeSidebarNavItemClassName =
   `${sidebarNavItemClassName} sidebar-navigation-item-selected`;
 const sidebarMenuIconClassName = 'sidebar-menu-icon h-4 w-4 shrink-0 text-[#3A3A3A] dark:text-foreground';
@@ -595,7 +595,6 @@ const Sidebar: React.FC<SidebarProps> = ({
               onShowAgents();
             }}
             className={activeView === 'agents' ? activeSidebarNavItemClassName : sidebarNavItemClassName}
-            style={{ paddingRight: 0 }}
             aria-current={activeView === 'agents' ? 'page' : undefined}
             data-distillation-anchor="true"
             title={i18nService.t('myAgents')}
@@ -738,7 +737,7 @@ const Sidebar: React.FC<SidebarProps> = ({
         </div>
       ) : (
         <div className="shrink-0 pb-3 pt-2 transition-[padding-top] duration-200 ease-out">
-          <div className="flex items-center px-5 pt-1">
+          <div className="flex items-center pb-0 pl-5 pr-3 pt-1">
             {!hideLogin && (
               <div className="relative min-w-0 flex-1">
                 {isLoggedIn && userInfo && (

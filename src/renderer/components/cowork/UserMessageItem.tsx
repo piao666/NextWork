@@ -23,6 +23,7 @@ import type { MarketplaceKit } from '../../types/kit';
 import type { Skill } from '../../types/skill';
 import { formatMessageDateTime } from '../../utils/tokenFormat';
 import { parseUserMessageForDisplay } from '../../utils/userMessageDisplay';
+import { useAutoHideScrollbar } from '../agent/useAutoHideScrollbar';
 import { PROMPT_KIT_BADGE_CLASS, PROMPT_SKILL_BADGE_CLASS } from '../common/promptContextBadgeStyles';
 import GoalIcon from '../icons/GoalIcon';
 import SkillSelectionIcon from '../icons/SkillSelectionIcon';
@@ -229,6 +230,7 @@ const UserMessageItem: React.FC<{
   onResend?: (message: CoworkMessage) => void;
   onLocateSelectedText?: (sourceMessageId: string) => void;
 }> = React.memo(({ message, skills, marketplaceKits = [], onReEdit, onResend, onLocateSelectedText }) => {
+  const handleAutoHideScrollbar = useAutoHideScrollbar();
   const [expandedImage, setExpandedImage] = useState<ImagePreviewSource | null>(null);
   const [, setDescriptionTranslationTick] = useState(0);
   // 市场描述缓存落地后强制重渲染，让技能徽标 tooltip 里出现中文字幕
@@ -333,7 +335,7 @@ const UserMessageItem: React.FC<{
                   // 曾用 flex flex-wrap items-center，徽标会变成独立一列把整段正文推右
                   // （看起来像居中），且 items-center 把它垂直居中到正文腰部；
                   // 是否并排还取决于「徽标 + 最长行」能否塞进一行，导致现象时有时无。
-                  <div className="cowork-user-message-text cowork-scrollbar whitespace-pre-wrap break-words">
+                  <div onScroll={handleAutoHideScrollbar} className="cowork-user-message-text cowork-scrollbar whitespace-pre-wrap break-words">
                     <UserMessageKitBadges kitReferences={messageKitReferences} />
                     {orderedCapabilitySegments.map((segment, index) => {
                       if (segment.kind === 'text') {
@@ -365,6 +367,7 @@ const UserMessageItem: React.FC<{
                     content={displayContent}
                     className="max-w-none"
                     onImageClick={handleImagePreviewOpen}
+                    onScroll={handleAutoHideScrollbar}
                     leadingContent={hasCapabilityBadges ? (
                       <UserMessageCapabilityBadges kitReferences={messageKitReferences} skills={messageSkills} />
                     ) : undefined}

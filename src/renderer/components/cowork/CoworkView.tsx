@@ -1489,7 +1489,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       if (isAgentImageAvatar(icon)) {
         return (
           <div
-            className="cowork-home-avatar cowork-home-avatar-custom relative mx-auto flex-shrink-0 overflow-hidden rounded-full border-2 border-white bg-surface dark:border-white"
+            className="cowork-home-avatar cowork-home-avatar-custom relative flex-shrink-0 overflow-hidden rounded-full border-2 border-white bg-surface dark:border-white"
             style={{ boxShadow: '0px 4px 10px 0px rgba(0, 0, 0, 0.1)' }}
           >
             <RecoverableAgentImageAvatar
@@ -1505,7 +1505,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       return (
         <AgentAvatarIcon
           value={icon}
-          className="cowork-home-avatar cowork-home-avatar-custom mx-auto rounded-full"
+          className="cowork-home-avatar cowork-home-avatar-custom rounded-full"
           iconClassName="h-12 w-12"
           legacyClassName="cowork-home-emoji-avatar"
           fallbackText={currentAgent ? (getAgentDisplayName(currentAgent).trim().slice(0, 1).toUpperCase() || 'A') : 'A'}
@@ -1515,7 +1515,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
 
     return (
       <div
-        className="cowork-home-avatar relative mx-auto flex-shrink-0 overflow-visible"
+        className="cowork-home-avatar relative flex-shrink-0 overflow-visible"
       >
         <img
           src={`${import.meta.env.BASE_URL}new/logo-input.gif`}

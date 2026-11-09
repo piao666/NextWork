@@ -19,7 +19,7 @@ test('sidebar rows fill their container without doubling its 10px horizontal ins
   const source = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8');
   expect(source).toContain('space-y-0.5 px-[10px]');
   expect(source).toContain('overflow-y-auto px-2.5');
-  expect(source).toContain('flex items-center px-5 pt-1');
+  expect(source).toContain('flex items-center pb-0 pl-5 pr-3 pt-1');
   expect(source).toContain('sidebar-header-drag h-[102px] px-5');
   expect(source).toContain('flex h-16 items-center justify-end gap-4');
 });
@@ -68,7 +68,7 @@ test('sticky employee headers do not cover the first task with a gap mask', () =
   const tree = readFileSync(path.resolve('src/renderer/components/agentSidebar/AgentTreeNode.tsx'), 'utf8');
   expect(tree).not.toContain('agent-sidebar-sticky-mask');
   expect(tree).toContain('flex-col gap-0 pt-0');
-  expect(tree).toContain('group sticky top-[30px]');
+  expect(tree).toContain('group sticky top-8');
   expect(declarationsFor('.agent-sidebar-sticky-mask::after')).toEqual({});
   expect(declarationsFor('.agent-sidebar-section-mask::after')).toMatchObject({
     height: '6px',
@@ -158,19 +158,20 @@ test('sidebar file and skill icons use the supplied SVG assets at their original
   expect(source).toContain('<SidebarMenuIcon name={SidebarMenuIconName.DigitalEmployee} className={sidebarMenuIconClassName} />');
 });
 
-test('my tasks has a 26px gap whether preceded by navigation or pinned employees', () => {
+test('task groups keep the reviewed 16px and 8px vertical spacing', () => {
   const sidebar = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8');
   const tree = readFileSync(path.resolve('src/renderer/components/agentSidebar/MyAgentSidebarTree.tsx'), 'utf8');
   expect(sidebar).toContain("showHeaderRow ? 'shrink-0 pb-[26px]' : 'shrink-0 pb-[26px] pt-[54px]'");
-  expect(tree).toMatch(/hasPinnedAgents && \(\s*<div className="mb-\[26px\] w-full min-w-0">/);
+  expect(tree).toContain('className="w-full min-w-0 pb-3 pt-4"');
+  expect(tree).toMatch(/hasPinnedAgents && \(\s*<div className="mb-2 w-full min-w-0">/);
 });
 
-test('menu icons have an 8px label gap and expand-more text aligns with task titles', () => {
+test('menu icons have a 6px label gap and expand-more text aligns with task titles', () => {
   const sidebar = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8');
   const employee = readFileSync(path.resolve('src/renderer/components/agentSidebar/AgentTreeNode.tsx'), 'utf8');
   const task = readFileSync(path.resolve('src/renderer/components/agentSidebar/AgentTaskRow.tsx'), 'utf8');
   const expand = readFileSync(path.resolve('src/renderer/components/agentSidebar/ExpandAgentTasksRow.tsx'), 'utf8');
-  expect(sidebar).toContain('sidebar-navigation-item flex h-[34px] items-center gap-2 rounded-md');
+  expect(sidebar).toContain('sidebar-navigation-item flex h-8 items-center gap-1.5 rounded-md');
   expect(employee).toContain('cursor-pointer items-center gap-1.5 rounded-md');
   expect(task).toContain("isBatchMode ? 'pl-2.5' : 'pl-[30px]'");
   expect(expand).toContain('rounded-md pl-[30px] pr-2.5');

@@ -8,6 +8,7 @@ test.each([
   ['feishu', 'icon-NW_icon_feishu', 1],
   ['qq', 'icon-NW_icon_QQ', 1],
   ['dingtalk', 'icon-NW_icon_dingding', 1],
+  ['weixin', 'icon-NW_icon_weixin', 2],
 ] as const)('renders the original %s iconfont artwork', (platform, iconName, pathCount) => {
   const html = renderToStaticMarkup(React.createElement(IMTaskPlatformIcon, {
     className: 'h-4 w-4',
@@ -35,6 +36,6 @@ test('renders the supplied WeCom SVG in the existing icon slot', () => {
 });
 
 test('does not replace platforms outside the requested scope', () => {
-  expect(hasIMTaskPlatformIcon('weixin')).toBe(false);
-  expect(renderToStaticMarkup(React.createElement(IMTaskPlatformIcon, { platform: 'weixin' }))).toBe('');
+  expect(hasIMTaskPlatformIcon('telegram')).toBe(false);
+  expect(renderToStaticMarkup(React.createElement(IMTaskPlatformIcon, { platform: 'telegram' }))).toBe('');
 });

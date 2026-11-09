@@ -5258,7 +5258,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     </div>
   );
   
-  const largeSendButtonSizeClass = useCompactSendButton ? 'h-7 w-7' : 'h-8 w-8';
+  const largeSendButtonSizeClass = 'h-8 w-8';
   const largeSendIconSizeClass = useCompactSendButton ? 'h-4 w-4' : 'h-[18px] w-[18px]';
   const largeVoiceInputButton = !remoteManaged ? renderVoiceInputButton(
     `flex ${largeSendButtonSizeClass} shrink-0 items-center justify-center rounded-full`,
@@ -5269,11 +5269,11 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     <button
       type="button"
       onClick={handleStopClick}
-      className="flex h-[34px] w-[34px] items-center justify-center rounded-full transition-all hover:opacity-90 active:scale-95 focus:outline-none focus:ring-2 focus:ring-primary/40"
+      className="flex h-8 w-8 items-center justify-center rounded-full transition-all hover:opacity-90 active:scale-95 focus:outline-none focus:ring-2 focus:ring-primary/40"
       aria-label={stopButtonLabel}
       title={stopButtonLabel}
     >
-      <TaskPauseIcon className="h-[34px] w-[34px]" aria-hidden="true" />
+      <TaskPauseIcon className="h-8 w-8" aria-hidden="true" />
     </button>
   );
 
@@ -5719,8 +5719,8 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
               }}
               onKeyDown={(event) => handleKeyDown(event as unknown as React.KeyboardEvent<HTMLTextAreaElement>)}
               onPaste={(event) => handlePaste(event as unknown as React.ClipboardEvent<HTMLTextAreaElement>)}
-              onRemoveSkill={(skillId) => dispatch(toggleActiveSkill(skillId))}
-              onRemoveKit={(kitId) => dispatch(toggleActiveKit(kitId))}
+              onRemoveSkill={(skillId) => dispatch(setActiveSkillIds(activeSkillIds.filter(id => id !== skillId)))}
+              onRemoveKit={(kitId) => dispatch(setActiveKitIds(activeKitIds.filter(id => id !== kitId)))}
             />
           );
         }
@@ -5779,7 +5779,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   };
 
   const readOnlyContextRow = isLarge && showReadOnlyContext && !useHomeContextLayout ? (
-    <div className="-mt-4 min-h-10 rounded-b-2xl pl-[26px] pr-4 pb-0 pt-[22px] grid grid-cols-[minmax(0,1fr)_auto] items-center bg-transparent">
+    <div className="-mt-4 min-h-[50px] rounded-b-2xl pl-[26px] pr-4 pb-0 pt-[22px] grid grid-cols-[minmax(0,1fr)_auto] items-center bg-transparent">
       <div ref={readOnlyContextGroupRef} className="flex min-w-0 items-center gap-1">
         <button
           type="button"
@@ -5836,7 +5836,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         </div>
       </div>
       {readOnlyContextTrailingText ? (
-        <span className="pointer-events-none col-start-2 min-w-0 max-w-full justify-self-end select-none truncate text-right text-[13px] text-muted opacity-85">
+        <span className="pointer-events-none col-start-2 min-w-0 max-w-full justify-self-end select-none truncate text-right text-[12px] text-[#B5B5B5]">
           {readOnlyContextTrailingText}
         </span>
       ) : (
@@ -6106,7 +6106,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                         setShowFolderMenu(!showFolderMenu);
                       }}
                       aria-expanded={showFolderMenu}
-                      className={`flex h-7 max-w-[260px] items-center gap-1.5 rounded-lg px-2 text-[13px] transition-colors hover:bg-surface-raised hover:font-semibold ${
+                      className={`flex h-7 max-w-[260px] items-center gap-1.5 rounded-lg px-2 text-[13px] transition-colors hover:bg-surface-raised ${
                         showFolderRequiredWarning
                           ? 'ring-1 ring-warning text-warning animate-shake'
                           : `text-secondary hover:text-foreground ${
@@ -6146,7 +6146,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                     onClick={() => {
                       setShowAgentMenu(!showAgentMenu);
                     }}
-                    className={`flex h-7 items-center gap-1.5 rounded-lg px-2 text-[13px] text-secondary transition-colors hover:bg-surface-raised hover:text-foreground hover:font-semibold ${
+                    className={`flex h-7 items-center gap-1.5 rounded-lg px-2 text-[13px] text-secondary transition-colors hover:bg-surface-raised hover:text-foreground ${
                       showAgentMenu ? 'bg-surface-raised text-foreground' : ''
                     }`}
                     aria-expanded={showAgentMenu}

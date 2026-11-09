@@ -1313,7 +1313,7 @@ html.platform-win32 .sidebar-task-row[aria-selected="true"]:not([aria-disabled="
 
 .sidebar-navigation-item {
   font-weight: 400;
-  gap: 8px;
+  gap: 6px;
 }
 
 .sidebar-section-heading:hover,
@@ -1323,7 +1323,6 @@ html.platform-win32 .sidebar-task-row[aria-selected="true"]:not([aria-disabled="
 
 .sidebar-section-heading:is(:hover, :focus-within) .sidebar-section-toggle {
   color: var(--lobster-foreground);
-  font-weight: 500;
 }
 
 .sidebar-section-heading:is(:hover, :focus-within) .sidebar-expand-icon {
@@ -1755,8 +1754,8 @@ body:has(.employee-create-backdrop, .employee-distill-backdrop) .draggable,
     display: flex;
     align-items: center;
     justify-content: center;
-    width: 34px;
-    height: 34px;
+    width: 32px;
+    height: 32px;
     border-radius: 8px;
     color: var(--lobster-text-secondary);
     transition: background-color 100ms ease, color 100ms ease;
@@ -2265,7 +2264,7 @@ body:has(.employee-create-backdrop, .employee-distill-backdrop) .draggable,
   display: flex;
   flex-direction: column;
   z-index: 0;
-  padding: 16px;
+  padding: 12px;
   border-radius: 16px 16px 0 16px;
   background: var(--lobster-surface-raised);
   max-width: min(100%, 768px);
@@ -2350,13 +2349,13 @@ html:where([data-theme="classic-light"]):not(.dark) .cowork-user-message-time {
   line-height: 28px;
   letter-spacing: normal;
   color: inherit;
-  max-height: 278px;
+  max-height: 286px;
   overflow-y: auto;
   /* 滚动条贴气泡右边缘：负外边距抵消气泡的 16px 右内边距，滚动条落在右侧
      padding 让位区里、文字位置不动。不用 scrollbar-gutter：both-edges 会在
      左侧也留出一条 gutter，看着像凭空多出的左内边距（2026-09-23 去掉） */
-  margin-right: -16px;
-  padding-right: 16px;
+  margin-right: -12px;
+  padding-right: 12px;
 }
 
 /* cowork 消息区统一滚动条：宽 6px、圆角 10px、滑块色走主题滚动条变量（原写死
@@ -2372,6 +2371,15 @@ html:where([data-theme="classic-light"]):not(.dark) .cowork-user-message-time {
 .cowork-scrollbar::-webkit-scrollbar-thumb,
 .cowork-scrollbar::-webkit-scrollbar-thumb:hover {
   border-radius: 10px;
+  background: transparent;
+}
+
+.cowork-scrollbar[data-scroll-active='true'] {
+  scrollbar-color: var(--lobster-scroll-thumb) transparent;
+}
+
+.cowork-scrollbar[data-scroll-active='true']::-webkit-scrollbar-thumb,
+.cowork-scrollbar[data-scroll-active='true']::-webkit-scrollbar-thumb:hover {
   background: var(--lobster-scroll-thumb);
 }
 
@@ -2491,6 +2499,10 @@ html:where([data-theme="classic-light"]):not(.dark) .cowork-user-message-time {
   line-height: 24px;
   letter-spacing: normal;
   color: var(--lobster-text-secondary);
+}
+
+html:where([data-theme="classic-light"]):not(.dark) .cowork-assistant-message-meta {
+  color: #6B6B6B;
 }
 
 /* 输入框占位文案复用真实编辑区的字体、行高和内边距，确保文字与 caret 对齐。

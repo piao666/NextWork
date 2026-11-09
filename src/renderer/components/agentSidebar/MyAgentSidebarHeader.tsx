@@ -19,7 +19,7 @@ const MyAgentSidebarHeader: React.FC<MyAgentSidebarHeaderProps> = ({
   showCreateAgentButton = true,
 }) => {
   return (
-    <div data-skin-sidebar-section="my-tasks" className="agent-sidebar-row-box agent-sidebar-section-mask sidebar-section-heading group sticky top-0 z-30 flex h-[30px] items-center justify-between rounded-lg bg-[var(--sidebar-background)]">
+    <div data-skin-sidebar-section="my-tasks" className="agent-sidebar-row-box agent-sidebar-section-mask sidebar-section-heading group sticky top-0 z-30 flex h-8 items-center justify-between rounded-lg bg-[var(--sidebar-background)]">
       <button
         type="button"
         onClick={onToggleExpanded}

@@ -9,6 +9,7 @@ const flushText = (
   buffer: string[],
   keyPrefix: string,
   leadingContent?: React.ReactNode,
+  onScroll?: React.UIEventHandler<HTMLDivElement>,
 ): void => {
   if (buffer.length === 0) return;
   const text = buffer.join('\n');
@@ -17,6 +18,7 @@ const flushText = (
   nodes.push(
     <div
       key={`${keyPrefix}-${nodes.length}`}
+      onScroll={onScroll}
       className="cowork-user-message-text cowork-scrollbar whitespace-pre-wrap break-words dark:text-foreground/90"
     >
       {leadingContent}{text}
@@ -28,6 +30,7 @@ const renderUserMessageParts = (
   content: string,
   onImageClick?: (image: { src: string; alt?: string | null }) => void,
   leadingContent?: React.ReactNode,
+  onScroll?: React.UIEventHandler<HTMLDivElement>,
 ): React.ReactNode[] => {
   const nodes: React.ReactNode[] = [];
   const textBuffer: string[] = [];
@@ -39,7 +42,7 @@ const renderUserMessageParts = (
     }
 
     if (leadingContent && textBuffer.length === 0) textBuffer.push('');
-    flushText(nodes, textBuffer, `text-${index}`, leadingContent);
+    flushText(nodes, textBuffer, `text-${index}`, leadingContent, onScroll);
     leadingContent = undefined;
     nodes.push(
       <MarkdownContent
@@ -52,7 +55,7 @@ const renderUserMessageParts = (
     );
   });
 
-  flushText(nodes, textBuffer, 'text-tail', leadingContent);
+  flushText(nodes, textBuffer, 'text-tail', leadingContent, onScroll);
   return nodes;
 };
 
@@ -61,6 +64,7 @@ interface UserMessageContentProps {
   className?: string;
   onImageClick?: (image: { src: string; alt?: string | null }) => void;
   leadingContent?: React.ReactNode;
+  onScroll?: React.UIEventHandler<HTMLDivElement>;
 }
 
 const UserMessageContent: React.FC<UserMessageContentProps> = ({
@@ -68,10 +72,11 @@ const UserMessageContent: React.FC<UserMessageContentProps> = ({
   className = '',
   onImageClick,
   leadingContent,
+  onScroll,
 }) => {
   return (
     <div className={`min-w-0 max-w-full text-markdown-body-compact ${className}`}>
-      {renderUserMessageParts(content, onImageClick, leadingContent)}
+      {renderUserMessageParts(content, onImageClick, leadingContent, onScroll)}
     </div>
   );
 };
