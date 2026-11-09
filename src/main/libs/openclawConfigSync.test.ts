@@ -11,7 +11,9 @@ import {
 } from '../../shared/providers';
 import {
   buildProviderSelection,
+  CRON_RUN_RETENTION_ENV,
   ensureOpenClawWorkspaceSkillLinks,
+  isCronRunRetentionEnabled,
   pickServerImageFallbackModelId,
   SERVER_IMAGE_FALLBACK_MODEL_IDS,
 } from './openclawConfigSync';
@@ -481,5 +483,35 @@ describe('pickServerImageFallbackModelId', () => {
 
   test('candidate list stays ordered by preference', () => {
     expect(SERVER_IMAGE_FALLBACK_MODEL_IDS[0]).toBe('doubao-seed-2-0-pro-260215');
+  });
+});
+
+/**
+ * 2026-11-09 回归：源码把 `cron.runRetentionDays` 无条件写进 openclaw.json，
+ * 而实际分发的 runtime bundle 的 zod schema 没有这个键（它只存在于本仓库
+ * `openclaw/` 源码树），引擎按封闭 schema 直接拒绝并刷错：
+ *
+ *   openclaw.json:686 — cron: Unrecognized key: "runRetentionDays"
+ *
+ * 修复方式：默认不写，仅当显式 NEXTWORK_CRON_RUN_RETENTION=1（且 runtime 已带该
+ * schema）才写。本组测试同时锁住"helper 语义"和"调用点必须是条件的"。
+ */
+describe('cron.runRetentionDays 写入开关', () => {
+  test('默认关闭；只有精确的 1 才打开', () => {
+    expect(isCronRunRetentionEnabled({})).toBe(false);
+    expect(isCronRunRetentionEnabled({ [CRON_RUN_RETENTION_ENV]: '' })).toBe(false);
+    expect(isCronRunRetentionEnabled({ [CRON_RUN_RETENTION_ENV]: 'true' })).toBe(false);
+    expect(isCronRunRetentionEnabled({ [CRON_RUN_RETENTION_ENV]: '0' })).toBe(false);
+    expect(isCronRunRetentionEnabled({ [CRON_RUN_RETENTION_ENV]: ' 1 ' })).toBe(true);
+  });
+
+  test('调用点必须是条件展开，且不再出现无条件的 runRetentionDays 字面量', () => {
+    const source = fs.readFileSync(new URL('./openclawConfigSync.ts', import.meta.url), 'utf8');
+    // 允许写的位置只有这一处条件展开
+    expect(source).toContain(
+      '...(isCronRunRetentionEnabled() ? { runRetentionDays: CRON_RUN_RETENTION_DAYS } : {}),',
+    );
+    // 回归锁：不允许再出现"裸写 90"的形态（正是本次 bug 的写法）
+    expect(source).not.toMatch(/^\s*runRetentionDays:\s*\d+,/m);
   });
 });

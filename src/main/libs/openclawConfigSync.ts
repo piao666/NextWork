@@ -651,6 +651,24 @@ export const isManagedBrowserNoSandboxEnabled = (env: NodeJS.ProcessEnv = proces
   (env.NEXTWORK_BROWSER_NO_SANDBOX ?? '').trim() === '1';
 
 /**
+ * [S4/P-02] `cron.runRetentionDays`（运行历史保留期）配置口的写入开关。
+ *
+ * 这个 schema 键来自本仓库 `openclaw/` 源码树（`05cbdc71e` 加的保留期配置口），
+ * **不在上游 OpenClaw 2026.8.1 的 zod schema 里**；而实际分发的 runtime bundle
+ * （`vendor/openclaw-runtime/*`）是别的分支构建的，schema 里没有它。写进配置会被
+ * 引擎按封闭 schema 直接拒绝（2026-11-09 实测）：
+ *
+ *   openclaw.json:686 — cron: Unrecognized key: "runRetentionDays"
+ *
+ * 所以**默认不写**：引擎回落到它自己的默认保留期（与 `sessionRetention: '7d'` 一致）。
+ * 只有确认 runtime 已重建、schema 带该键时，才用 `NEXTWORK_CRON_RUN_RETENTION=1` 打开。
+ */
+export const CRON_RUN_RETENTION_ENV = 'NEXTWORK_CRON_RUN_RETENTION';
+export const CRON_RUN_RETENTION_DAYS = 90;
+export const isCronRunRetentionEnabled = (env: NodeJS.ProcessEnv = process.env): boolean =>
+  (env[CRON_RUN_RETENTION_ENV] ?? '').trim() === '1';
+
+/**
  * Tools that administer the runtime or expose credentials/devices are not
  * part of a normal desktop work session. Keep this list at the config policy
  * boundary so Tool Search cannot make these tools reachable by discovery.
@@ -3657,9 +3675,12 @@ export class OpenClawConfigSync {
         allowChannelScheduling: true,
         ...(this.usesOpenClaw831ConfigSchema() ? {} : { skipMissedJobs: coworkConfig.skipMissedJobs === true }),
         sessionRetention: '7d',
-        // [S4/P-02] 运行历史保留期：默认 90 天（引擎默认 7 天太短——
-        // 2026-10-16 事故 P-02/P-22：用户运行历史被 7 天清理静默清掉）
-        runRetentionDays: 90,
+        // [S4/P-02] 运行历史保留期：90 天（引擎默认 7 天太短——2026-10-16 事故
+        // P-02/P-22：用户运行历史被 7 天清理静默清掉）。
+        // 2026-11-09：该 schema 键不在当前分发的 runtime bundle 里，写进去会被引擎
+        // 拒绝（cron: Unrecognized key: "runRetentionDays"），故默认不写——
+        // 详见 isCronRunRetentionEnabled 的注释。
+        ...(isCronRunRetentionEnabled() ? { runRetentionDays: CRON_RUN_RETENTION_DAYS } : {}),
       },
       ...((() => {
         // Remove legacy package/directory ids from plugin entries.  OpenClaw
