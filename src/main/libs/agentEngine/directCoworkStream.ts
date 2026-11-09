@@ -8,6 +8,7 @@ import { net } from 'electron';
 
 import { CoworkIpcChannel } from '../../../shared/cowork/constants';
 import { buildDateAnchorInstruction } from './dateAnchorInstruction';
+import { flushSseRest, splitSseFrames } from './sseFrames';
 
 export type DirectConversationTurn = {
   role: 'user' | 'assistant';
@@ -50,38 +51,51 @@ async function readSseStream(
 ): Promise<void> {
   const reader = response.getReader();
   const decoder = new TextDecoder('utf-8');
-  let buffer = '';
+  let rest = '';
+
+  // Returns true once [DONE] is seen.
+  const consume = (frame: string): boolean => {
+    const line = frame.replace(/^\s+/g, '');
+    if (!line.startsWith('data:')) return false;
+    const data = line.slice(5).trim();
+    if (data === '[DONE]') return true;
+    const parsed = parseDelta(data);
+    onDelta(parsed.content, parsed.reasoning);
+    return false;
+  };
 
   for (;;) {
     const { value, done } = await reader.read();
     if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    // SSE frames are blank-line terminated; token proxies may emit single
-    // lines without a trailing blank line, so flush on newline too.
-    let boundary = buffer.indexOf('\n\n');
-    while (boundary >= 0) {
-      const rawLine = buffer.slice(0, boundary);
-      buffer = buffer.slice(boundary + 2);
-      const line = rawLine.replace(/^\s+/g, '').replace(/\r$/g, '');
-      if (line.startsWith('data:')) {
-        const data = line.slice(5).trim();
-        if (data === '[DONE]') {
-          buffer = '';
-          return;
-        }
+    const out = splitSseFrames(rest + decoder.decode(value, { stream: true }));
+    rest = out.rest;
+    for (const frame of out.frames) {
+      if (consume(frame)) return;
+    }
+    // Token proxies may emit a single line without a trailing blank line:
+    // deliver it right away, but only once it is a complete payload — a JSON
+    // object cut mid-chunk stays in `rest` for the next read.
+    if (rest.startsWith('data:') && !/[\r\n]/.test(rest.replace(/\r$/, ''))) {
+      const data = rest.slice(5).trim();
+      if (data === '[DONE]') return;
+      if (isCompleteJson(data)) {
         const parsed = parseDelta(data);
         onDelta(parsed.content, parsed.reasoning);
+        rest = '';
       }
-      boundary = buffer.indexOf('\n\n');
     }
-    // Handle a lone final line with no trailing blank line.
-    if (buffer.startsWith('data:') && buffer.includes('\n') === false) {
-      const data = buffer.slice(5).trim();
-      if (data === '[DONE]') return;
-      const parsed = parseDelta(data);
-      onDelta(parsed.content, parsed.reasoning);
-      buffer = '';
-    }
+  }
+  // Last frame without a closing blank line.
+  const tail = flushSseRest(rest);
+  if (tail) consume(tail);
+}
+
+function isCompleteJson(data: string): boolean {
+  try {
+    JSON.parse(data);
+    return true;
+  } catch {
+    return false;
   }
 }
 
