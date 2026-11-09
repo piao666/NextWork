@@ -1012,3 +1012,34 @@ describe('isUpstreamEndpointClosedError（proxy 取证用的窄判据）', () =>
     expect(isUpstreamEndpointClosedError('invalidendpoint.closedendpoint')).toBe(true);
   });
 });
+
+// [2026-11-09 文案统一] 诊断包 058d3126 第二版：同一轮 endpoint-closed 失败，
+// 详情弹窗（读翻案后的会话消息）说「当前模型已不可用」，运行历史列表 / 任务
+// banner（读 annotateRunsWithEndpointClosed 追加了 proxy 判词的 run.error /
+// state.lastError）却说「请求内容异常」—— 判词在 ERROR_RULES 里没人认，主体
+// 又是那句 schema 模板。补 ENDPOINT_CLOSED_PATTERN → ModelUnavailable 后，
+// 带判词的文本必须翻案；纯 schema 模板（证据过期、没来得及 annotate 的）保持
+// 原判定，不得误伤真·请求体错误。
+describe('classifyErrorKey（endpoint closed 判词追加后的文本）', () => {
+  const ANNOTATED = 'LLM request failed: provider rejected the request schema or tool payload. '
+    + '({"error":{"message":"The request targeted an endpoint that is currently closed or '
+    + 'temporarily unavailable. Request id: 0217942049013153f3d3e58bfdffea9769710a7767b276c3db0389",'
+    + '"type":"Bad Request","param":"","code":"InvalidEndpoint.ClosedEndpoint"}})';
+
+  test('带判词 → ModelUnavailable（与详情弹窗同一句「当前模型已不可用」）', () => {
+    expect(classifyErrorKey(ANNOTATED)).toBe(CoworkErrorI18nKey.ModelUnavailable);
+  });
+
+  test('判词 JSON 被截断到 message 一半（2000 字符上限前的常见形态）也认', () => {
+    expect(classifyErrorKey(
+      'LLM request failed: provider rejected the request schema or tool payload. '
+      + '({"error":{"message":"The request targeted an endpoint that is currently closed or ',
+    )).toBe(CoworkErrorI18nKey.ModelUnavailable);
+  });
+
+  test('纯 schema 模板（无判词）保持 RequestParameterInvalid，不误伤', () => {
+    expect(classifyErrorKey(
+      'LLM request failed: provider rejected the request schema or tool payload.',
+    )).toBe(CoworkErrorI18nKey.RequestParameterInvalid);
+  });
+});
