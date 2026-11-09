@@ -12080,6 +12080,9 @@ if (!gotTheLock) {
   const docClassifyService = registerDocClassifyHandlers({
     getStore: () => getStore(),
     rootDir: path.join(app.getPath('userData'), 'local-knowledge'),
+    // 本地知识库删除文档 = 明确意图信号：联动清理知识审计里该文档的入库足迹。
+    // 协调器等 SQLite 就绪后才创建，这里闭包引用即可（删除动作只发生在注册完成之后）。
+    onDocumentRemoved: (doc) => knowledgeAuditCoordinator?.handleLocalDocumentRemoved(doc.id),
   });
 
   // 入云前本地知识审计：接管上传入口（开发方案 §14.6/§16）

@@ -5,7 +5,7 @@ import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
-import { isKnowledgeAuditInboxJob, KnowledgeAuditErrorCode, KnowledgeAuditSourceType, KnowledgeAuditStatus, KnowledgeConflictKeepChoice, KnowledgeDecisionAction, KnowledgeRelationType } from '../../../shared/knowledgeAudit/constants';
+import { isKnowledgeAuditInboxJob, KnowledgeAuditErrorCode, KnowledgeAuditSourceType, KnowledgeAuditStatus, KnowledgeConflictKeepChoice, KnowledgeDecisionAction, KnowledgeJudgeRecommendation, KnowledgeRelationType } from '../../../shared/knowledgeAudit/constants';
 import { LocalKbService } from '../docClassify/localKbService';
 import { KnowledgeAuditCoordinator } from './knowledgeAuditCoordinator';
 import { initializeKnowledgeAuditTables, KnowledgeAuditStore } from './localKnowledgeStore';
@@ -241,6 +241,66 @@ describe('audit to local knowledge admission', () => {
     await coordinator.resumePendingJobs();
     expect(store.getJob(jobIds[0])).toBeUndefined();
     expect(upload).not.toHaveBeenCalled();
+  });
+
+  test('a document removed from the local knowledge base clears its audit footprint across owner scopes', async () => {
+    const source = write('removed.md', '# 规范\n\n生产环境接口超时时间为60秒。');
+    const { batchId, jobIds } = await run([source]);
+    const [jobId] = jobIds;
+    const docId = localKnowledge.getState().documents[0].id;
+    expect(store.getJob(jobId)?.localDocumentId).toBe(docId);
+    // 本地知识库不分账号：别的 owner scope 下也可能有绑定同一文档的入库任务。
+    const foreign = store.createJob({
+      batchId: 'foreign-batch', ownerScope: 'other-owner', filePath: path.join(root, 'foreign.md'),
+      fileName: 'foreign.md', fileHash: '', sourceType: KnowledgeAuditSourceType.Manual,
+    });
+    store.markAdmitted(foreign.jobId, docId, path.join(root, 'foreign.md'));
+    expect(store.listJobsByLocalDocument(docId).map((job) => job.jobId)).toEqual([jobId, foreign.jobId]);
+
+    changed.mockClear();
+    coordinator.handleLocalDocumentRemoved(docId);
+
+    expect(store.getJob(jobId)).toBeUndefined();
+    expect(store.getJob(foreign.jobId)).toBeUndefined();
+    expect(store.listHistoryDocuments({ ownerScope: 'owner' }).map((doc) => doc.fileId)).not.toContain(jobId);
+    expect(store.listHistoryDocuments({ ownerScope: 'other-owner' }).map((doc) => doc.fileId)).not.toContain(foreign.jobId);
+    expect(store.listJobs({ ownerScope: 'owner' })).toHaveLength(0);
+    expect(changed).toHaveBeenCalledWith({ jobId, batchId, status: KnowledgeAuditStatus.Cancelled });
+  });
+
+  test('deleting an admitted document from the local knowledge base releases and admits its blocked survivor', async () => {
+    const removedContent = '# 规范\n\n生产环境接口超时时间为30秒。';
+    const removedSource = write('removed.md', removedContent);
+    const { jobIds } = await run([removedSource]);
+    const [removedJobId] = jobIds;
+    const docId = localKnowledge.getState().documents[0].id;
+
+    const survivorContent = '# 出游\n\n这里记录出游的见闻。';
+    const survivorSource = write('survivor.md', survivorContent);
+    const survivor = store.createJob({
+      batchId: 'survivor-batch', ownerScope: 'owner', filePath: survivorSource, fileName: 'survivor.md',
+      fileHash: createHash('sha256').update(survivorContent).digest('hex'), sourceType: KnowledgeAuditSourceType.Manual,
+    });
+    store.updateJob(survivor.jobId, { status: KnowledgeAuditStatus.ReadyForSelection, localConfirmationRequired: true });
+    store.saveRelation({
+      relationId: 'rel-removed-survivor', ownerScope: 'owner', batchId: 'survivor-batch',
+      jobId: survivor.jobId, leftFileId: removedJobId, rightFileId: survivor.jobId, rightIsHistory: false,
+      relationType: KnowledgeRelationType.Contradicts, confidence: 0.9,
+      subject: '生产环境接口超时时间', predicate: KnowledgeRelationType.Contradicts,
+      recommendation: KnowledgeJudgeRecommendation.RequestConfirmation, leftEvidence: [], rightEvidence: [],
+    });
+
+    coordinator.handleLocalDocumentRemoved(docId);
+
+    expect(store.getRelation('rel-removed-survivor')).toBeUndefined();
+    expect(store.getJob(survivor.jobId)).toMatchObject({
+      status: KnowledgeAuditStatus.ReadyForSelection,
+      localConfirmationRequired: false,
+      localDocumentId: expect.any(String),
+    });
+    expect(localKnowledge.getState().documents.map((doc) => doc.name)).toEqual(
+      expect.arrayContaining(['removed.md', 'survivor.md']),
+    );
   });
 
   test('missing peers are pruned before admitting the first selected survivor', async () => {

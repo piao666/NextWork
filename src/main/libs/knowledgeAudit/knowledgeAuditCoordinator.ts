@@ -226,6 +226,26 @@ export class KnowledgeAuditCoordinator {
     this.admission.reconcileAfterDeletion();
   }
 
+  /**
+   * 文档被用户从本地知识库删除：删除是明确意图信号，联动清掉它入库时留下的
+   * 审计足迹（绑定任务、本地事实缓存、它作为左右两侧参与的冲突关系与决策记录），
+   * 再释放被它阻断的幸存任务。语义与审计面板的「删除任务」一致（天问文档不受影响）。
+   */
+  handleLocalDocumentRemoved(localDocumentId: string): void {
+    const jobs = this.deps.store.listJobsByLocalDocument(localDocumentId);
+    let removed = 0;
+    for (const job of jobs) {
+      if (!this.deps.store.deleteJob(job.jobId, job.ownerScope)) continue;
+      removed += 1;
+      this.emit(job.jobId, job.batchId, Status.Cancelled);
+    }
+    if (removed === 0) return;
+    this.admission.reconcileAfterDeletion();
+    console.log(
+      `[KnowledgeAudit] Local knowledge document removed; deleted ${removed} bound audit job footprint(s)`,
+    );
+  }
+
   pruneMissingJobs(batchId?: string): Set<string> {
     const removed = this.admission.pruneMissingJobs(batchId);
     if (removed.size > 0) this.admission.admitCleanJobs(batchId);

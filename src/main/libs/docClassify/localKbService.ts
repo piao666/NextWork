@@ -118,6 +118,11 @@ export interface LocalKbServiceDeps {
   getModelConfig: () => DocClassifyModelConfig | null;
   /** 状态变了（进度、结果），推给渲染层。 */
   onChanged: (state: LocalKbState) => void;
+  /**
+   * 用户把文档从本地知识库删除后的钩子：删除是明确意图信号，
+   * 下游（知识审计）据此清理该文档的入库足迹（任务、事实缓存、冲突关系）。
+   */
+  onDocumentRemoved?: (doc: LocalKbDocument) => void;
   /** 按模型配置建对话、向量客户端；默认是 OpenAI 兼容客户端，测试里传假的。 */
   createClients?: (cfg: DocClassifyModelConfig) => DocClassifyClients;
   /** 资料库里当前可用的本地产物（路径和是不是 agent 产生的）；不传就没有自动收录。 */
@@ -313,6 +318,7 @@ export class LocalKbService {
     this.dropEmptyEvents();
     this.persist();
     this.emit();
+    this.deps.onDocumentRemoved?.({ ...doc });
     return true;
   }
 

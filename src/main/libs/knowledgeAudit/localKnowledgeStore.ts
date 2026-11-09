@@ -466,6 +466,17 @@ export class KnowledgeAuditStore {
     return row ? this.toJobRow(row) : undefined;
   }
 
+  /**
+   * 按入库文档 ID 查绑定的审计任务。本地知识库不分账号，这里不过滤 owner_scope，
+   * 切换账号后删除文档也能清掉其他账号名下的孤儿绑定；删除时按各行自己的 ownerScope 走。
+   */
+  listJobsByLocalDocument(localDocumentId: string): KnowledgeAuditJobRow[] {
+    const rows = this.db
+      .prepare('SELECT * FROM knowledge_audit_jobs WHERE local_document_id = ? ORDER BY created_at ASC')
+      .all(localDocumentId) as Record<string, unknown>[];
+    return rows.map((row) => this.toJobRow(row));
+  }
+
   listJobs(filter: { ownerScope: string; batchId?: string; statuses?: KnowledgeAuditStatus[] }): KnowledgeAuditJobRow[] {
     const clauses = ['owner_scope = ?'];
     const values: unknown[] = [filter.ownerScope];

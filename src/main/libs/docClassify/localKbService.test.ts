@@ -7,6 +7,7 @@ import {
   LOCAL_KB_NEW_CATEGORY_ID,
   LocalKbDocOrigin,
   LocalKbDocStatus,
+  type LocalKbDocument,
   type LocalKbJob,
   LocalKbJobKind,
   LocalKbJobStatus,
@@ -133,6 +134,7 @@ function makeService(opts: {
   timing?: Partial<LocalKbTiming>;
   /** Defaults to on when local artifacts are fed in: those tests are about auto-collect. */
   autoSync?: boolean;
+  onDocumentRemoved?: (doc: LocalKbDocument) => void;
 } = {}): Harness {
   const rootDir = opts.rootDir ?? tmpDir('localkb-root-');
   if (opts.autoSync ?? Boolean(opts.listLocalArtifacts)) enableAutoSync(rootDir);
@@ -147,6 +149,7 @@ function makeService(opts: {
     createClients: () => ({ chat, embed }),
     listLocalArtifacts: opts.listLocalArtifacts,
     timing: opts.timing,
+    onDocumentRemoved: opts.onDocumentRemoved,
     onChanged: (s) => {
       count += 1;
       jobs.push(s.job);
@@ -280,6 +283,26 @@ describe('removing documents', () => {
     expect(h.service.getState().events).toEqual([]);
     expect(h.service.getState().categories).toEqual([]);
     expect(h.service.removeDocument('missing')).toBe(false);
+  });
+
+  test('notifies the document-removed hook only for actually deleted documents', async () => {
+    const src = tmpDir('localkb-src-');
+    const paths = writeSources(src, { 'a.md': '一', 'b.md': '二' });
+    const removed: LocalKbDocument[] = [];
+    const h = makeService({ onDocumentRemoved: (doc) => removed.push(doc) });
+    h.service.addFiles(paths);
+    const a = docByName(h, 'a.md');
+
+    expect(h.service.removeDocument('missing')).toBe(false);
+    expect(removed).toHaveLength(0);
+
+    expect(h.service.removeDocument(a.id)).toBe(true);
+    expect(removed).toHaveLength(1);
+    expect(removed[0]).toMatchObject({ id: a.id, name: 'a.md', contentHash: a.contentHash });
+
+    h.service.removeDocument(docByName(h, 'b.md').id);
+    expect(removed).toHaveLength(2);
+    expect(removed[1].name).toBe('b.md');
   });
 });
 

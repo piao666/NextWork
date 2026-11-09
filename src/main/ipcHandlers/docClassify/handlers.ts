@@ -10,6 +10,7 @@ import {
   type DocClassifyResult,
   type LocalKbAddResult,
   LocalKbDocOrigin,
+  type LocalKbDocument,
   type LocalKbModelConfigStatus,
   type LocalKbSettings,
   type LocalKbState,
@@ -23,6 +24,8 @@ export interface DocClassifyHandlerDeps {
   getStore: () => SqliteStore | null;
   /** 本地知识库的数据目录，通常是 userData/local-knowledge。 */
   rootDir: string;
+  /** 文档被用户从本地知识库删除时回调（供审计足迹联动清理）。 */
+  onDocumentRemoved?: (doc: LocalKbDocument) => void;
 }
 
 const fail = (error: unknown): DocClassifyResult<never> => ({
@@ -49,6 +52,7 @@ export function registerDocClassifyHandlers(deps: DocClassifyHandlerDeps): Local
     rootDir: deps.rootDir,
     getModelConfig: () => resolveDocClassifyModelConfig(getStoreIfReady()),
     onChanged: broadcast,
+    onDocumentRemoved: deps.onDocumentRemoved,
     listLocalArtifacts: () => {
       const store = getStoreIfReady();
       return store ? listAvailableLocalArtifacts(store) : [];
