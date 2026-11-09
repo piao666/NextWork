@@ -2,9 +2,10 @@
  * 「知识库 → 文档」里本地文档和天问文档合成一份列表的纯逻辑。
  *
  * 本地文档按文件名（和大小）对上天问文档；审核任务优先按本地文档 ID 匹配，仅旧任务按文件名回退。
- * 用户看到的是一份文档，只分有没有解析：对上天问且解析完的是「已解析」，审核或解析进行中的是「解析中」，
+ * 用户看到的是一份文档，只分有没有解析：**云端有份的都算「已解析」**（含未同步条目——云端那份
+ * 解析结果真实存在，用户需要在那里找到「删除解析」兜底），审核或解析进行中的是「解析中」，
  * 失败的是「解析失败」，其余是「未解析」。天问里有、本地没有的文档（cloudOnly）也列进来，不单独分组。
- * 本地内容更新过、天问端还是旧版的文档算 Stale：归入「未解析」并带不同步徽标，「解析」即覆盖重传。
+ * 本地内容更新过、天问端还是旧版的文档算 Stale：徽标「未同步」，仍留在「未解析」等「解析」覆盖重传。
  */
 
 import type { LocalKbDocument } from '../../../../shared/docClassify/constants';
@@ -264,13 +265,11 @@ export const canDeepProcess = (row: KnowledgeDocRow): boolean => (
 );
 
 /**
- * 「删除解析」 offered for parsed documents（已解析条目的逃生舱）：配对或云端独有的
- * 已解析文档一键删除——天问端文档与解析结果、本地副本与冲突检查记录全部清掉。
+ * 「删除解析」 offered whenever the document has a cloud copy（已解析条目的兜底逃生舱）：
+ * 天问端文档与解析结果、本地副本与冲突检查记录一键全清。未同步条目同样提供——
+ * 覆盖重传（解析）是首选，删除解析是“真出问题”时的自救出口。
  */
-export const canDeleteParse = (row: KnowledgeDocRow): boolean => (
-  row.cloud !== null
-  && getParseState(row.status) === KnowledgeDocParseState.Parsed
-);
+export const canDeleteParse = (row: KnowledgeDocRow): boolean => row.cloud !== null;
 
 export function getParseState(status: KnowledgeDocStatus): KnowledgeDocParseState {
   switch (status) {
@@ -287,12 +286,15 @@ export function getParseState(status: KnowledgeDocStatus): KnowledgeDocParseStat
   }
 }
 
-/** 已解析: parsed. 未解析: never parsed, or the last try failed. Documents still being parsed only show under 全部文档. */
+/**
+ * 已解析: every document that exists in Tianwen（云端有份即已解析——含未同步条目，
+ * 用户需要能在已解析里找到「删除解析」兜底；本地纯文档永远进不来）。
+ * 未解析: never parsed locally, or the last try failed. Documents still being parsed only show under 全部文档.
+ */
 export function matchesDocFilter(row: KnowledgeDocRow, filter: KnowledgeDocFilter): boolean {
+  if (filter === KnowledgeDocFilter.Parsed) return row.cloud !== null;
   const state = getParseState(row.status);
   switch (filter) {
-    case KnowledgeDocFilter.Parsed:
-      return state === KnowledgeDocParseState.Parsed;
     case KnowledgeDocFilter.Unparsed:
       return state === KnowledgeDocParseState.Unparsed || state === KnowledgeDocParseState.Failed;
     case KnowledgeDocFilter.Conflicts:

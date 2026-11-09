@@ -135,7 +135,7 @@ describe('matchKnowledgeDocs', () => {
     expect(row.status).toBe(KnowledgeDocStatus.Stale);
   });
 
-  test('a stale document with an adopted binding is both parseable and pairable, never delete-parseable', () => {
+  test('a stale document with an adopted binding is pairable, parseable, and delete-parseable', () => {
     const rows = buildLocalRows(
       [local('a', '外传.md', 101)],
       matchKnowledgeDocs(
@@ -151,10 +151,11 @@ describe('matchKnowledgeDocs', () => {
     );
     expect(rows[0].status).toBe(KnowledgeDocStatus.Stale);
     expect(canDeepProcess(rows[0])).toBe(true);
-    expect(canDeleteParse(rows[0])).toBe(false); // 未同步 ≠ 已解析：先覆盖重传，不是删除。
+    // 兜底逃生舱：云端那份（旧版）照样可以一键删除重来。
+    expect(canDeleteParse(rows[0])).toBe(true);
   });
 
-  test('delete-parse is offered for parsed documents only（已解析条目的逃生舱）', () => {
+  test('delete-parse is offered for every cloud-backed document（兜底逃生舱）', () => {
     const docs = [
       local('paired', '已解析.md'),
       local('stale', '未同步.md'),
@@ -175,7 +176,7 @@ describe('matchKnowledgeDocs', () => {
     const rowByName = new Map(rows.map((row) => [getRowName(row), row]));
     expect(canDeleteParse(rowByName.get('已解析.md')!)).toBe(true);
     expect(canDeleteParse(rowByName.get('云端独有.md')!)).toBe(true);
-    expect(canDeleteParse(rowByName.get('未同步.md')!)).toBe(false);
+    expect(canDeleteParse(rowByName.get('未同步.md')!)).toBe(true); // 兜底：真出问题全删重来。
     expect(canDeleteParse(rowByName.get('未解析.md')!)).toBe(false);
   });
 
@@ -249,7 +250,7 @@ describe('status', () => {
     expect(latest.get('a.docx')?.jobId).toBe('new');
   });
 
-  test('an uploaded document whose copy drifted is Stale: unparsed tree, parse offered', () => {
+  test('an uploaded document whose copy drifted is Stale: stays in unparsed for Parse, also visible in 已解析 for the escape hatch', () => {
     const docs = [local('a', 'a.docx')];
     const rows = buildLocalRows(docs, matchKnowledgeDocs(docs, [cloud('t1', 'a.docx')], [
       job('a.docx', { localDocumentId: 'a', status: KnowledgeAuditStatus.Uploaded, uploaded: true, stale: true }),
@@ -258,6 +259,9 @@ describe('status', () => {
     expect(getParseState(rows[0].status)).toBe(KnowledgeDocParseState.Unparsed);
     expect(canDeepProcess(rows[0])).toBe(true);
     expect(matchesDocFilter(rows[0], KnowledgeDocFilter.Unparsed)).toBe(true);
+    // 云端有份的文档同时出现在「已解析」：那里有「删除解析」兜底。
+    expect(matchesDocFilter(rows[0], KnowledgeDocFilter.Parsed)).toBe(true);
+    expect(canDeleteParse(rows[0])).toBe(true);
     // 云端同步时保持已解析，不给解析入口。
     const synced = buildLocalRows(docs, matchKnowledgeDocs(docs, [cloud('t2', 'a.docx')], [
       job('a.docx', { localDocumentId: 'a', status: KnowledgeAuditStatus.Uploaded, uploaded: true }),
@@ -318,20 +322,36 @@ describe('what the user sees', () => {
     expect(getParseState(KnowledgeDocStatus.ParseFailed)).toBe(KnowledgeDocParseState.Failed);
   });
 
-  test('已解析 holds parsed ones (cloud-only included); 未解析 holds unparsed and failed ones', () => {
-    const docs = [local('a', 'a.docx'), local('b', 'b.docx'), local('c', 'c.docx'), local('d', 'd.docx')];
+  test('已解析 holds every cloud-backed document (cloud-only, failed and stale included); 未解析 holds unparsed and failed ones', () => {
+    const docs = [
+      local('a', 'a.docx'),
+      local('b', 'b.docx'),
+      local('c', 'c.docx'),
+      local('d', 'd.docx'),
+      local('e', 'e.docx'),
+    ];
     const match = matchKnowledgeDocs(
       docs,
-      [cloud('t1', 'a.docx'), cloud('t2', 'web.md'), cloud('t3', 'c.docx', { parse_status: TianwenParseStatus.Failed })],
-      [job('b.docx', { status: KnowledgeAuditStatus.Extracting })],
+      [
+        cloud('t1', 'a.docx'),
+        cloud('t2', 'web.md'),
+        cloud('t3', 'c.docx', { parse_status: TianwenParseStatus.Failed }),
+        cloud('t4', 'e.docx', { file_size: 1 }),
+      ],
+      [
+        job('b.docx', { status: KnowledgeAuditStatus.Extracting }),
+        job('e.docx', { localDocumentId: 'e', status: KnowledgeAuditStatus.Uploaded, uploaded: true, stale: true, staleTianwenDocumentId: 't4' }),
+      ],
     );
     const rows = [...buildLocalRows(docs, match), ...buildCloudRows(match.cloudOnly)];
     const names = (filter: KnowledgeDocFilter): string[] => rows
       .filter((row) => matchesDocFilter(row, filter))
       .map((row) => row.local?.name ?? row.cloud?.file_name ?? '');
-    expect(names(KnowledgeDocFilter.Parsed)).toEqual(['a.docx', 'web.md']);
-    expect(names(KnowledgeDocFilter.Unparsed)).toEqual(['c.docx', 'd.docx']);
-    expect(names(KnowledgeDocFilter.All)).toHaveLength(5);
+    // 已解析 = 云端有份的全部（含云端独有的、云端解析失败的、不同步条目的云端副本），
+    // 这样「删除解析」兜底永远能找到目标。同一份文档可以同时出现在两个树里。
+    expect(names(KnowledgeDocFilter.Parsed)).toEqual(['a.docx', 'c.docx', 'e.docx', 'web.md']);
+    expect(names(KnowledgeDocFilter.Unparsed)).toEqual(['c.docx', 'd.docx', 'e.docx']);
+    expect(names(KnowledgeDocFilter.All)).toHaveLength(6);
     expect(names(KnowledgeDocFilter.Conflicts)).toEqual([]);
   });
 
