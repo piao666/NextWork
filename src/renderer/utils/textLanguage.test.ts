@@ -1,6 +1,10 @@
 import { describe, expect, test } from 'vitest';
 
-import { isMostlyChinese, needsChineseTranslation } from './textLanguage';
+import {
+  findTranslatableEnglishPhrases,
+  isMostlyChinese,
+  needsChineseTranslation,
+} from './textLanguage';
 
 describe('isMostlyChinese', () => {
   test('中文夹算式的思考内容不算「需要翻译」（2026-10-19 回归）', () => {
@@ -71,9 +75,31 @@ The previous ones covered:
     expect(needsChineseTranslation('第一行中文\n\n123\n=== --- >>>')).toBe(false);
   });
 
-  test('同一行内中英夹杂且中文占优：整段口径已覆盖，不另设行内拆分', () => {
-    // 行内混排（英文词零散嵌在中文行里）不算：拆行解决的是「整行英文」的形态，
-    // 行内零散英文词多半是标识符/品牌名，为它们跑一趟模型不值。
+  test('同一行内中英夹杂且中文占优：零散单词不算，整句从句算（2026-11-09 修正）', () => {
+    // 行内零散英文词（标识符/品牌名）不算 —— 为它们跑一趟模型不值；
+    // 但行尾跟着「≥2 个空格相连的拉丁词」从句（中文标题-英文短评形态）算：
+    // 旧口径整行跳过导致 "This seems fresh" 一类从句漏翻（报障「部分翻译不彻底」）。
     expect(needsChineseTranslation('用 qwen3.6-plus 模型跑了一轮，输入涨到三十八万八千')).toBe(false);
+    expect(needsChineseTranslation('3.于适方发布新增维权说明-This seems fresh')).toBe(true);
+    expect(needsChineseTranslation('4.Blue澄清与Lisa恋情，双方均无回应')).toBe(false);
+  });
+});
+
+describe('findTranslatableEnglishPhrases', () => {
+  test('提取 ≥2 个空格相连的拉丁词；单个词不匹配', () => {
+    expect(findTranslatableEnglishPhrases('This seems fresh')).toEqual(['This seems fresh']);
+    expect(findTranslatableEnglishPhrases('4.Blue澄清与Lisa恋情-This seems fresh'))
+      .toEqual(['This seems fresh']);
+    expect(findTranslatableEnglishPhrases('用 qwen3.6-plus 模型')).toEqual([]);
+  });
+
+  test('中文字符截断短语；同一短语多处出现重复返回，调用方自行去重', () => {
+    // "I need to filter out ... like the" 在「赵家班」处被中文截断，各自成段。
+    const line = 'I need to filter out the topics like the 赵家班 交响乐，and 易烊千玺方辟谣.';
+    expect(findTranslatableEnglishPhrases(line))
+      .toEqual(['I need to filter out the topics like the']);
+    // 'and' 是单个拉丁词，不构成短语。
+    const twice = 'a fresh topic 加一段中文 another fresh topic';
+    expect(findTranslatableEnglishPhrases(twice)).toEqual(['a fresh topic', 'another fresh topic']);
   });
 });
