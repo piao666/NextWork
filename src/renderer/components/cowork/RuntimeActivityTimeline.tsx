@@ -47,6 +47,15 @@ const RuntimeActivityTimeline: React.FC<{
    */
   suppressFailure?: boolean;
   /**
+   * 上游抄来的语义状态行（2026-11-09 26fb00b5d）：调用方从消息流算出的
+   * 「正在读取文件 / 正在写入文件 / 等待子 Agent 完成」等细粒度文案。此前它
+   * 只挂在 PendingActivityStatus 上，而那条分支只在 activityTimeline 为空时
+   * 渲染——工具一跑 timeline 必非空，语义状态行永远轮不到（真机 11-09 实证：
+   * 埋点 label 已算出但界面只有旧阶段文案）。这里接进真正在用的状态行：
+   * 活跃流式段优先用它，回退旧 getStreamingActivityStatusText。
+   */
+  streamStatusLabel?: string | null;
+  /**
    * 这一轮**失败之后又被跑起来了**：定时任务撞错（模型不可用 / 上游 403）时，
    * 主进程会换一个模型把任务重新跑一遍（见 main.ts 的 handleCronModelUnavailableFailure），
    * 引擎随即广播新一轮的 cron started —— 会话回到「执行中」，可活动时间线还停在
@@ -66,6 +75,7 @@ const RuntimeActivityTimeline: React.FC<{
   subagents = [],
   suppressFailure = false,
   retrying = false,
+  streamStatusLabel = null,
 }) => {
   const [showLongWaitHint, setShowLongWaitHint] = useState(false);
   const latestEntry = entries[entries.length - 1];
@@ -144,7 +154,11 @@ const RuntimeActivityTimeline: React.FC<{
         ? i18nService.t('coworkActivityRetrying')
         : isFinished
           ? getActivityStageStatusText(latestEntry.stage) ?? ''
-          : getStreamingActivityStatusText(messages, false, showLongWaitHint, latestEntry.stage);
+          // 活跃流式段：优先上游语义状态行（正在读取文件/等待子 Agent…），
+          // 没算出来再回退旧的阶段级文案。子代理/失败/重试档位在它前面，
+          // 不被覆盖。
+          : streamStatusLabel
+            ?? getStreamingActivityStatusText(messages, false, showLongWaitHint, latestEntry.stage);
   const isFailed = !showRetrying
     && latestEntry.stage === CoworkActivityStage.Failed
     && runningSubagents.length === 0;

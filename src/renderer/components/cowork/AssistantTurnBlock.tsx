@@ -1479,6 +1479,7 @@ const AssistantTurnBlock: React.FC<{
                 subagents={subagents}
                 suppressFailure={suppressFailureActivity || turnHasQuotaExhaustion || turnHasCronFailureNotice}
                 retrying={retryingActivity}
+                streamStatusLabel={streamStatusLabel}
               />
             ) : enginePreparing ? (
               <EnginePreparingPanel />
