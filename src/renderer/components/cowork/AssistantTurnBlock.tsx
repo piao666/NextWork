@@ -1337,20 +1337,28 @@ const AssistantTurnBlock: React.FC<{
 
   // 调试埋点（2026-11-09）：真机看不到状态行时定位用。默认关闭，
   // DevTools Console 执行 localStorage.setItem('nextwork.debug.statusLine','1')
-  // 并重发一轮对话即可看到状态行每帧的取值链（label 从哪一档来、为何为 null）。
-  // 只进 renderer console（DevTools），不进主日志。
+  // 并重发一轮对话即启用。renderer console 只进 DevTools；同时经
+  // log:fromRenderer 桥写主日志（main-YYYY-MM-DD.log，electron-log 拦截
+  // console 落盘）——渲染层 console 不进主日志是既定纪律，留痕走这条桥。
   useEffect(() => {
     if (typeof localStorage === 'undefined'
       || localStorage.getItem('nextwork.debug.statusLine') !== '1') return;
-    console.debug('[coworkStatusLine]', {
+    const payload = {
       tailKind: liveTailItem?.type ?? 'none',
       isStreamingTurn,
       label: streamStatusLabel,
       source: liveStatusText ? 'liveTail' : subagentWaitPhase ?? null,
       isTailTextStalled,
-      subagents: subagents.map((s) => ({ id: s.id, status: s.status })),
-      activityMessageCount: activityMessages.length,
-    });
+      subagent: subagents.length,
+      activityMessages: activityMessages.length,
+      timelineLen: activityTimeline.length,
+      timelineTailStage: activityTimeline.length > 0
+        ? activityTimeline[activityTimeline.length - 1].stage
+        : null,
+    };
+    const line = JSON.stringify(payload);
+    console.debug('[coworkStatusLine]', line);
+    window.electron?.log?.fromRenderer?.('debug', 'coworkStatusLine', line);
   }, [streamStatusLabel, isStreamingTurn, isTailTextStalled, subagentWaitPhase]);
 
   const renderActivityGroupChunk = (
