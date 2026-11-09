@@ -1340,12 +1340,14 @@ const AssistantTurnBlock: React.FC<{
   // 并重发一轮对话即启用。renderer console 只进 DevTools；同时经
   // log:fromRenderer 桥写主日志（main-YYYY-MM-DD.log，electron-log 拦截
   // console 落盘）——渲染层 console 不进主日志是既定纪律，留痕走这条桥。
+  // 2026-11-09 追加：真机调试多轮零输出后，流式开始时无条件落一行开关状态
+  //（debug 级，仅 turn 开始一次），排查「开关在新实例失效」的可能。
+  const statusLineDebugEnabled = typeof localStorage !== 'undefined'
+    && localStorage.getItem('nextwork.debug.statusLine') === '1';
   useEffect(() => {
-    if (typeof localStorage === 'undefined'
-      || localStorage.getItem('nextwork.debug.statusLine') !== '1') return;
-    const payload = {
+    if (!isStreamingTurn) return;
+    const line = JSON.stringify({
       tailKind: liveTailItem?.type ?? 'none',
-      isStreamingTurn,
       label: streamStatusLabel,
       source: liveStatusText ? 'liveTail' : subagentWaitPhase ?? null,
       isTailTextStalled,
@@ -1355,11 +1357,25 @@ const AssistantTurnBlock: React.FC<{
       timelineTailStage: activityTimeline.length > 0
         ? activityTimeline[activityTimeline.length - 1].stage
         : null,
-    };
-    const line = JSON.stringify(payload);
-    console.debug('[coworkStatusLine]', line);
+      debugEnabled: statusLineDebugEnabled,
+    });
+    // 开关状态行无条件落主日志（每次依赖变化一行，debug 级）；
+    // 详情字段仅在开关打开时输出。
     window.electron?.log?.fromRenderer?.('debug', 'coworkStatusLine', line);
-  }, [streamStatusLabel, isStreamingTurn, isTailTextStalled, subagentWaitPhase]);
+    if (!statusLineDebugEnabled) return;
+    console.debug('[coworkStatusLine]', line);
+  }, [
+    statusLineDebugEnabled,
+    streamStatusLabel,
+    isStreamingTurn,
+    isTailTextStalled,
+    subagentWaitPhase,
+    activityTimeline,
+    liveTailItem,
+    activityMessages,
+    subagents,
+    liveStatusText,
+  ]);
 
   const renderActivityGroupChunk = (
     chunk: Extract<typeof displayChunks[number], { kind: 'activity_group' }>,
