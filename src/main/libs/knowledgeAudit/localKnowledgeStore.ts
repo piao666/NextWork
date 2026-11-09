@@ -804,6 +804,22 @@ export class KnowledgeAuditStore {
       .run(tianwenDocumentId ?? null, uploadedFileHash ?? null, now(), fileId);
   }
 
+  /**
+   * 已入库文档内容更新后，立即把新内容哈希落到事实行（“不同步”徽标即时出现，
+   * 不用等 30s 去抖的事实重提取）。只更新哈希与 mtime：提取的事实仍描述旧内容，
+   * 由去抖后的 refreshDocumentFacts 按“事实落后于内容”信号重提取。
+   * 上传状态与云端句柄原样保留 —— 云端是否旧版由新 fileHash 与 uploadedFileHash 对比得出。
+   */
+  markDocumentContentChanged(fileId: string, fileHash: string, fileMtimeMs?: number): void {
+    this.db
+      .prepare(
+        `UPDATE knowledge_local_documents
+         SET file_hash = ?, file_mtime_ms = COALESCE(?, file_mtime_ms), updated_at = ?
+         WHERE file_id = ?`,
+      )
+      .run(fileHash, fileMtimeMs ?? null, now(), fileId);
+  }
+
   // —— relations ——
 
   /** Typed decisions freeze the reviewed payload so a mirrored rerun cannot invert A/B intent. */

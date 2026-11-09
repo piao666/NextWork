@@ -399,9 +399,26 @@ export class KnowledgeAuditCoordinator {
       documents: this.deps.localKnowledge?.getState().documents ?? [],
       hashFile: sha256OfFile,
     });
-    const batchId = pendingPaths.length > 0 ? newId('batch') : '';
+    // 不同步的库内副本不适用“内容未变跳过”：点「解析」的覆盖重传必须建任务
+    // （快速通道直接放行为待上传，成功后删云端旧版）。此前线上出现过岔路：
+    // 用户在刷新窗口期点「解析」→ 放行哈希不匹配 → 自动重检在副本路径留下
+    // “已检过同内容”的任务 → 判重把此后的覆盖重传入口永久堵死（一直报
+    // “内容已被跳过”）。事实行已标不同步的路径一律放行。
+    const reuploadable: string[] = [];
+    for (const filePath of submittedPaths) {
+      if (pendingPaths.includes(filePath)) continue;
+      const row = this.deps.store.findHistoryDocumentByPath(ownerScope, filePath, {
+        tenantId,
+        knowledgeBaseId,
+      });
+      if (row?.uploaded && row.uploadedFileHash && row.uploadedFileHash !== row.fileHash) {
+        reuploadable.push(filePath);
+      }
+    }
+    const finalPaths = reuploadable.length > 0 ? [...pendingPaths, ...reuploadable] : pendingPaths;
+    const batchId = finalPaths.length > 0 ? newId('batch') : '';
     const jobIds: string[] = [];
-    for (const filePath of pendingPaths) {
+    for (const filePath of finalPaths) {
       // 同路径旧任务失效（§11.4：文件重新提交审计 → 旧检测结果作废）：
       // agent 修改文件后重新提交时，面板只留本条最新任务。
       this.deps.store.supersedeJobsByPath(filePath, ownerScope);
@@ -421,7 +438,7 @@ export class KnowledgeAuditCoordinator {
       batchId,
       jobIds,
       // 内容未变的重复提交（更新分支静默消化 + 判重跳过），如实计入“跳过”。
-      skippedCount: supportedPaths.length - updatedCount - pendingPaths.length,
+      skippedCount: supportedPaths.length - updatedCount - finalPaths.length,
       ...(updatedCount > 0 ? { updatedCount } : {}),
       ...(ignoredCount > 0 ? { ignoredCount } : {}),
     };
@@ -467,6 +484,19 @@ export class KnowledgeAuditCoordinator {
       // 变更或副本修复：副本已按最新来源内容覆盖；旧任务失效；事实重提取去抖排定。
       store.supersedeJobsByPath(filePath, scope.ownerScope);
       store.supersedeJobsByPath(updated.filePath, scope.ownerScope);
+      // 新内容哈希立即落到事实行：徽标即时出现，不等 30s 去抖的事实重提取
+      // （否则窗口期内文档短暂显示“未分析”，用户此时点「解析」还会误入
+      // “放行哈希不匹配 → 重检”的岔路）。提取的事实仍描述旧内容，由去抖后的
+      // refreshDocumentFacts 按“事实落后于内容”信号重提取。
+      try {
+        const copyHash = await sha256OfFile(updated.filePath);
+        if (row.fileHash !== copyHash) {
+          store.markDocumentContentChanged(row.fileId, copyHash, updated.mtimeMs);
+          this.deps.notifyChanged({});
+        }
+      } catch (error) {
+        console.warn('[KnowledgeAudit] Failed to mark refreshed content hash on the facts row:', error);
+      }
       this.scheduleDocumentFactsRefresh(updated);
       console.log(
         `[KnowledgeAudit] Admitted document content updated: ${path.basename(filePath)}`,
@@ -640,9 +670,18 @@ export class KnowledgeAuditCoordinator {
     if (!previous) return; // 从未做过检测提取：没有可更新的事实。
     const fileHash = await sha256OfFile(doc.filePath);
     if (previous.fileHash === fileHash) {
-      // 内容未变（可能改回了云端版本）；事实行从未上传过时顺带收编外部旧版。
-      if (!previous.uploaded) this.scheduleExternalBindingAdoption(doc);
-      return;
+      // 提取事实是否落后于行内容：更新分支已先把新哈希落库（徽标即时显示），
+      // 此时 fileHash 相同但 knowledge.extractedAt 早于内容的 mtime → 仍要重提取。
+      const claimsBehind = Boolean(
+        previous.fileMtimeMs
+          && previous.knowledge?.extractedAt
+          && previous.knowledge.extractedAt < previous.fileMtimeMs,
+      );
+      if (!claimsBehind) {
+        // 内容未变（可能改回了云端版本）；事实行从未上传过时顺带收编外部旧版。
+        if (!previous.uploaded) this.scheduleExternalBindingAdoption(doc);
+        return;
+      }
     }
     const newFileId = newId('kref');
     const result = await parseLocalDocument({
@@ -875,7 +914,10 @@ export class KnowledgeAuditCoordinator {
       if (this.isJobInvalidated(job.jobId)) return;
       knowledgeByJob.set(job.jobId, knowledge);
 
-      // 本地历史事实缓存（§6.2）。
+      // 本地历史事实缓存（§6.2）。同路径先前行的上传状态结转：重检替换事实行时
+      // 不能丢弃云端句柄（uploadedFileHash 仍描述云端那份内容，构成“不同步”语义）
+      // ——否则覆盖重传找不到旧的云端文档，旧副本在云端彻底失联。
+      const previousRow = store.findHistoryDocumentByPath(job.ownerScope, job.filePath);
       store.saveLocalDocument({
         fileId: job.jobId,
         ownerScope: job.ownerScope,
@@ -887,6 +929,9 @@ export class KnowledgeAuditCoordinator {
         fileMtimeMs: job.fileMtimeMs,
         title: result.document.title,
         knowledge,
+        uploaded: previousRow?.uploaded,
+        tianwenDocumentId: previousRow?.tianwenDocumentId,
+        uploadedFileHash: previousRow?.uploadedFileHash,
       });
     } catch (error) {
       if (this.isJobInvalidated(job.jobId)) return;

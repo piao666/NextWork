@@ -1,8 +1,12 @@
 /**
  * 文档更新语义（已入库文档被修改后再次提交）：
  *
- * - 手动「添加文件」与 agent 事件是同一条更新路径：静默覆盖库内副本 + 去抖刷新
- *   事实，云端一律不动；点「解析」= 覆盖重传（上传新内容、删除云端旧文档）；
+ * - 手动「添加文件」与 agent 事件是同一条更新路径：静默覆盖库内副本 + 事实重提取前
+ *   **先把新内容哈希即时落到事实行**（徽标立刻出现，不等 30s 去抖），云端一律不动；
+ *   事实重提取按“提取落后于内容”信号在去抖后补齐；点「解析」= 覆盖重传
+ *   （上传新内容、删除云端旧文档）；
+ * - 覆盖重传入口永不被“同路径已检过同内容”的判重堵死：不同步的库内副本一律放行
+ *   （修复刷新窗口期点「解析」触发自动重检后，副本路径留下任务把重传入口卡死的线上状态）；
  * - 事实行从没有上传记录（外部途径上传过天问）→ 收编云端旧版：下载算真实哈希
  *   后建立绑定，内容确实领先 → 徽标成立，点「解析」即覆盖；
  * - 天问 409 复用（新旧内容哈希撞回云端那份）时不删云端；
@@ -19,6 +23,7 @@ import {
   KnowledgeAuditSourceType,
   KnowledgeAuditStatus,
   type KnowledgeAuditSubmitBatchResponse,
+  KnowledgeExtractionMode,
   KnowledgeStaleReuploadState,
 } from '../../../shared/knowledgeAudit/constants';
 import type {
@@ -272,6 +277,90 @@ describe('document update semantics', () => {
     expect(isStale(adopted)).toBe(true);
     expect(upload).not.toHaveBeenCalled();
     expect(deleteCloud).not.toHaveBeenCalled();
+  });
+
+  test('an agent edit marks the document stale immediately, before the debounced facts refresh', async () => {
+    const original = '# 指南\n\n接口超时时间为60秒。';
+    const updated = '# 指南\n\n接口超时时间为120秒。';
+    const { source, copyPath } = await setup('instant.md', original);
+    expect(isStale(store.findHistoryDocumentByPath('owner', copyPath))).toBe(false);
+
+    // agent 改来源文件并提交：新内容哈希即时落到事实行，徽标不等 30s 去抖。
+    fs.writeFileSync(source, updated);
+    await submitAgent([source]);
+    const marked = store.findHistoryDocumentByPath('owner', copyPath);
+    expect(marked?.fileHash).toBe(sha256(updated));
+    expect(isStale(marked)).toBe(true);
+    expect(marked?.tianwenDocumentId).toBe('cloud-1'); // 云端句柄原样保留。
+    expect(upload).toHaveBeenCalledTimes(1); // 提交阶段不动云端。
+    expect(deleteCloud).not.toHaveBeenCalled();
+
+    // 去抖后事实仍按“提取落后于内容”补齐：行被重提取替换，不同步保持。
+    await waitFor(() => store.findHistoryDocumentByPath('owner', copyPath)?.fileId !== marked?.fileId);
+    const refreshed = store.findHistoryDocumentByPath('owner', copyPath);
+    expect(isStale(refreshed)).toBe(true);
+    expect(refreshed?.uploadedFileHash).toBe(sha256(original));
+    expect(refreshed?.tianwenDocumentId).toBe('cloud-1');
+  });
+
+  test('parsing immediately after an agent edit overwrites the old cloud copy without waiting', async () => {
+    const original = '# 指南\n\n接口超时时间为60秒。';
+    const updated = '# 指南\n\n接口超时时间为120秒。';
+    const { source, copyPath } = await setup('window.md', original);
+
+    // 刷新还在去抖窗口里：徽标已即时出现，此时点「解析」必须直接走覆盖重传，
+    // 不能误入“放行哈希不匹配 → 重检”的岔路。
+    fs.writeFileSync(source, updated);
+    await submitAgent([source]);
+    expect(isStale(store.findHistoryDocumentByPath('owner', copyPath))).toBe(true);
+
+    upload.mockResolvedValueOnce({ success: true, documentId: 'cloud-2' });
+    const response = await coordinator.reuploadStaleDocuments({ filePaths: [copyPath] });
+    expect(response.results[0]).toMatchObject({ state: KnowledgeStaleReuploadState.Uploaded, ok: true });
+    expect(deleteCloud).toHaveBeenCalledWith(expect.objectContaining({ apiKey: 'test' }), 'cloud-1');
+    const rowAfter = store.findHistoryDocumentByPath('owner', copyPath);
+    expect(rowAfter?.tianwenDocumentId).toBe('cloud-2');
+    expect(isStale(rowAfter)).toBe(false);
+  });
+
+  test('a stale copy whose path already has an audited job still re-uploads on parse', async () => {
+    // 线上卡死状态复现：旧版窗口期点「解析」→ 自动重检在副本路径留下了
+    // “已检过同内容”的放行任务 → 判重把此后的覆盖重传入口永久堵死（一直报
+    // “内容已被跳过”）。事实行已标不同步的路径必须放行救人。
+    const original = '# 指南\n\n接口超时时间为60秒。';
+    const updated = '# 指南\n\n接口超时时间为120秒。';
+    const { source, copyPath } = await setup('stuck-parse.md', original);
+    fs.writeFileSync(source, updated);
+    await submitAgent([source]);
+    await waitFor(() => store.findHistoryDocumentByPath('owner', copyPath)?.fileHash === sha256(updated));
+
+    // 模拟那轮岔路重检留下的同路径任务 + 后被收编重建的事实行（不同步态）。
+    const doc = library.getState().documents[0];
+    const zombie = store.createJob({
+      batchId: 'zombie', ownerScope: 'owner', filePath: copyPath, fileName: 'stuck-parse.md',
+      fileHash: sha256(updated), sourceType: KnowledgeAuditSourceType.Manual,
+    });
+    store.updateJob(zombie.jobId, { status: KnowledgeAuditStatus.ReadyForSelection });
+    store.markAdmitted(zombie.jobId, doc.id, copyPath);
+    store.saveLocalDocument({
+      fileId: zombie.jobId, ownerScope: 'owner', filePath: copyPath, fileName: 'stuck-parse.md',
+      fileHash: sha256(updated),
+      knowledge: {
+        fileId: zombie.jobId, summary: '', keywords: [], entities: [], claims: [],
+        extractionMode: KnowledgeExtractionMode.Rules, extractionConfidence: 1, extractedAt: 1,
+      },
+    });
+    store.markDocumentUploaded(zombie.jobId, 'cloud-1', sha256(original));
+    expect(isStale(store.findHistoryDocumentByPath('owner', copyPath))).toBe(true);
+
+    // 点「解析」：判重不再吞掉提交 → 快速通道放行 → 上传新内容 → 删云端旧版。
+    upload.mockResolvedValueOnce({ success: true, documentId: 'cloud-2' });
+    const response = await coordinator.reuploadStaleDocuments({ filePaths: [copyPath] });
+    expect(response.results[0]).toMatchObject({ state: KnowledgeStaleReuploadState.Uploaded, ok: true });
+    expect(deleteCloud).toHaveBeenCalledWith(expect.objectContaining({ apiKey: 'test' }), 'cloud-1');
+    const rowAfter = store.findHistoryDocumentByPath('owner', copyPath);
+    expect(rowAfter?.tianwenDocumentId).toBe('cloud-2');
+    expect(isStale(rowAfter)).toBe(false);
   });
 
   test('a 409 reuse of the existing cloud copy deletes nothing', async () => {
