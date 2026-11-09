@@ -55,6 +55,7 @@ import {
 import EnginePreparingPanel from './EnginePreparingPanel';
 import MediaPollingIndicator from './MediaPollingIndicator';
 import { MessageCopyButton } from './MessageActionButton';
+import { useMinHoldLabel } from './useMinHoldLabel';
 import { useStreamStall } from './useStreamStall';
 import {
   chunkConsolidatedItemsForDisplay,
@@ -1328,12 +1329,20 @@ const AssistantTurnBlock: React.FC<{
   const subagentWaitPhase = isStreamingTurn && subagents.length > 0
     ? getSubagentWaitPhase(activityMessages, subagents)
     : null;
-  const streamStatusLabel = liveStatusText
+  const computedStreamStatusLabel = liveStatusText
     ?? (subagentWaitPhase === SubagentWaitPhase.Children
       ? i18nService.t('coworkActivityLiveWaitSubagents')
       : subagentWaitPhase === SubagentWaitPhase.Summary
         ? i18nService.t('coworkActivityWaitSubagentSummary')
         : null);
+
+  // 语义状态行最短存活（2026-11-09）：真机埋点实测轻任务里「正在读取文件」
+  // 类 label 只存活 10-20ms——工具毫秒级返回、尾部立刻跳回 thinking，语义
+  // 文案被瞬间顶掉，人眼根本捕获不到，功能等于没做。上游靠长任务形态天然
+  // 给足窗口，抄过来必须补防抖：新 label 至少挂 2 秒，期间数据侧跳变也继续
+  // 显示；turn 结束或换 label 立即释放（同 label 刷新不重置计时）。
+  const { label: minHoldLabel } = useMinHoldLabel(computedStreamStatusLabel, isStreamingTurn, 2_000);
+  const streamStatusLabel = minHoldLabel;
 
   // 调试埋点（2026-11-09）：真机看不到状态行时定位用。默认关闭，
   // DevTools Console 执行 localStorage.setItem('nextwork.debug.statusLine','1')
