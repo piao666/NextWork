@@ -22,7 +22,7 @@ import {
   type OpenClawSessionPatch,
   OpenClawSessionReasoningLevel,
 } from '../../../common/openclawSession';
-import { writeDroppedRun } from '../../../scheduledTask/droppedRunLedger';
+import { listDroppedRuns, writeDroppedRun } from '../../../scheduledTask/droppedRunLedger';
 import { resolveScheduledTaskOnlyErrorKey } from '../../../scheduledTask/scheduledTaskOnlyErrorKeys';
 import { isScheduledTaskTimeoutFailure } from '../../../scheduledTask/timeoutFailure';
 import {
@@ -13678,6 +13678,158 @@ this.logAssistantModelLabel(
     }
     this.emit('message', sessionId, errorMsg);
     this.emit('error', sessionId, content);
+  }
+
+  /**
+   * [2026-11-09] 重启后对账：把「应用退出/重启打断的那轮 cron run」丢掉的失败
+   * 播报补回会话。入口是 CronJobService 轮询（deps.onInterruptedRunUnsurfaced，
+   * main.ts 装配时指到这里）。
+   *
+   * 为什么需要它（1109 现场，fengyan Mac，job da45b58e「科技早报」，会话
+   * 4c19dcba）：09:47:41 run 起飞 → 09:47:46 用户退出应用（runAppCleanupAndExit
+   * → gateway SIGTERM 硬杀，run 无终态、零产出，退出流程把会话置回 idle）→
+   * 11:37:18.63 新进程的引擎 startup repair（markInterruptedStartupRun）把该轮标
+   * error 并 emitInterruptedRun —— **事件在引擎 bootstrap 阶段发出，早于任何 ws
+   * 握手**（客户端 11:37:19.49 才握上），丢了没有任何重放。job.state 是
+   * cron.list 拉的（详情页/运行历史看得到「失败 09:47」），会话转录是推的（一个
+   * 字没有）—— 测试原话「测试问这个定时任务报错，对话里面怎么没对应显示」。
+   *
+   * 与相邻三条出口的分工（前两条都不经过本方法也能落条，本方法只补「事件先于
+   * ws 连接发出、必丢」这一个洞）：
+   *   - surfaceCronRunFailureMessage：cron 终态事件**收到**时（ws 在场）；
+   *   - surfaceDroppedCronRunNotice：会话还挂着 执行中 的丢终态兜底（轮询发现
+   *     run never reported back）。跨重启场景不成立 —— 退出流程已把会话置回
+   *     idle、cronRunsInFlight（内存 Map）也清空了；
+   *   - 本方法：会话侧全静默，靠 job.state（拉的）反推这轮失败没报过。
+   *
+   * 幂等/守卫闸五层，任何一层命中都静默返回（宁可不补也不能重报/谎报）：
+   *   ① jobId 找不到现存本地会话（IM 播报任务、会话已回收）—— 不建会话，与
+   *      surfaceCronRateLimitRetriesExhausted 同取舍；
+   *   ② 会话正在 running —— 可能有新一轮在跑或失败挂在自愈窗口，别抢答；
+   *   ③ [lastRunAtMs-5s, +60s] 窗口反查不到该轮的唤醒消息 —— 无法归属
+   *      job/run（运行历史仍有失败行，只是不落会话条）；
+   *   ④ 已报过：进程内 surfacedCronFailureRuns 互斥闸（同 runId）+ kv
+   *      droppedRunLedger（跨进程持久，surfaceDroppedCronRunNotice 落条时写）；
+   *   ⑤ 唤醒消息之后已有错误 system 条（事件其实收到了 —— 那条走的是
+   *      surfaceCronRunFailureMessage，文案不同但同样是报过）或 assistant 正文
+   *      （run 被杀前已吐过字，CronRunNoResult 的「也没有任何结果」会成谎话，
+   *      只能不补：会话里那段半截产出本身就在讲「跑到一半没了」）。
+   *
+   * 落条复用 surfaceDroppedCronRunNotice(sessionId, lastRunAtMs)：CronRunNoResult
+   * 文案（与详情页/运行历史 1107 统一口径一字不差）、metadata.cronJobId 归属、
+   * kv 台账、emit 全在那一处。会话状态这里置 error（对齐 dropped-run 路径的调用
+   * 方 syncChannelSessionRunStatus：状态 + 消息 + 广播三件套）。
+   */
+  reconcileUnsurfacedInterruptedCronRun(jobId: string, lastRunAtMs: number): void {
+    if (!jobId || !Number.isFinite(lastRunAtMs)) return;
+    if (!this.channelSessionSync) return;
+
+    // ① jobId → 现存本地会话（不建）。
+    const sessionId = this.channelSessionSync.findCronSessionIdByJobId(jobId);
+    if (!sessionId) {
+      console.log(
+        '[CronRunStatus] interrupted-run reconcile: no local session for the job; skipping.',
+        `Job ${jobId}.`,
+      );
+      return;
+    }
+
+    // ② 会话还在跑（或失败挂在自愈窗口）→ 别抢答。
+    const session = this.store.getSession(sessionId);
+    if (!session) return;
+    if (session.status === 'running') {
+      console.log(
+        '[CronRunStatus] interrupted-run reconcile: the session is currently running; skipping.',
+        `Session ${sessionId}.`,
+        `Job ${jobId}.`,
+      );
+      return;
+    }
+
+    // ③ 窗口反查该轮的唤醒消息，拿 run 身份。
+    const runKey = this.store.getCronRunKeyFromSessionWindow(
+      sessionId,
+      lastRunAtMs - 5_000,
+      lastRunAtMs + 60_000,
+    );
+    if (!runKey) {
+      console.log(
+        '[CronRunStatus] interrupted-run reconcile: no wake message in the run window; skipping.',
+        `Session ${sessionId}.`,
+        `Job ${jobId}.`,
+        `Started ${new Date(lastRunAtMs).toISOString()}.`,
+      );
+      return;
+    }
+    const runId = runKey.match(/:run:([^:]+)$/)?.[1] ?? null;
+
+    // ④ 已报过：进程内闸 + kv 台账（跨进程）。
+    if (runId && this.surfacedCronFailureRuns.get(runId)) {
+      console.log(
+        '[CronRunStatus] interrupted-run reconcile: this run already surfaced in-process; skipping.',
+        `Session ${sessionId}.`,
+        `Job ${jobId}.`,
+        `Run ${runId}.`,
+      );
+      return;
+    }
+    try {
+      const ledgerHasRun = listDroppedRuns(this.store.getDatabase(), jobId)
+        .some(entry => (runId ? entry.runId === runId : entry.startedAtMs === lastRunAtMs));
+      if (ledgerHasRun) {
+        console.log(
+          '[CronRunStatus] interrupted-run reconcile: this run already recorded in the dropped-run ledger; skipping.',
+          `Session ${sessionId}.`,
+          `Job ${jobId}.`,
+          `Run ${runId ?? '(unknown)'}.`,
+        );
+        return;
+      }
+    } catch {
+      // 台账读不了（库异常）不拦补偿本身 —— 后面还有第 ⑤ 层守卫。
+    }
+
+    // ⑤ 唤醒消息之后已报过（错误条）或已吐过字（半截产出）→ 不补。
+    const messagesAfterWake = this.store.getSessionMessagesFrom(sessionId, lastRunAtMs - 5_000);
+    if (messagesAfterWake) {
+      const hasErrorNotice = messagesAfterWake.some(message => {
+        if (message.type !== 'system') return false;
+        const metadata = isRecord(message.metadata) ? message.metadata : {};
+        return typeof metadata.error === 'string' && metadata.error.trim() !== ''
+          || typeof metadata.errorKey === 'string' && metadata.errorKey.trim() !== '';
+      });
+      if (hasErrorNotice) {
+        console.log(
+          '[CronRunStatus] interrupted-run reconcile: an error notice already follows the wake message; skipping.',
+          `Session ${sessionId}.`,
+          `Job ${jobId}.`,
+        );
+        return;
+      }
+      const hasAssistantOutput = messagesAfterWake.some(
+        message => message.type === 'assistant' && message.content.trim() !== '',
+      );
+      if (hasAssistantOutput) {
+        console.log(
+          '[CronRunStatus] interrupted-run reconcile: the interrupted run had partial output; skipping (the copy would lie).',
+          `Session ${sessionId}.`,
+          `Job ${jobId}.`,
+        );
+        return;
+      }
+    }
+
+    console.log(
+      '[CronRunStatus] interrupted-run reconcile: the failure broadcast was lost before the ws handshake; surfacing it now.',
+      `Session ${sessionId}.`,
+      `Job ${jobId}.`,
+      `Run ${runId ?? '(unknown)'}.`,
+      `Started ${new Date(lastRunAtMs).toISOString()}.`,
+    );
+    this.store.updateSession(sessionId, { status: 'error' });
+    this.emitSessionStatus(sessionId, 'error');
+    this.surfaceDroppedCronRunNotice(sessionId, lastRunAtMs);
+    this.notifySessionsChanged(sessionId);
   }
 
   /**

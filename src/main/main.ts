@@ -15490,6 +15490,17 @@ if (sessionAgentId !== 'main') {
     onTimeoutRetriesExhausted: ({ jobId }) => {
       openClawRuntimeAdapter.surfaceCronTimeoutRetriesExhausted(jobId);
     },
+    /**
+     * [2026-11-09] 重启后丢播报对账：应用退出/重启打断的那轮 cron run，失败事件
+     * 由引擎 startup repair 在 bootstrap 阶段 emit —— 早于 ws 握手，跨重启必丢。
+     * job.state 拉得到（详情页/运行历史有失败行），会话转录推不到。这里把
+     * 轮询观察到的该类失败交给 adapter 对账补落条（五层幂等闸，见
+     * reconcileUnsurfacedInterruptedCronRun 的注释）。同步、不许抛（与限流那条
+     * 同纪律，钩子侧自己已兜异常）。
+     */
+    onInterruptedRunUnsurfaced: ({ jobId, lastRunAtMs }) => {
+      openClawRuntimeAdapter.reconcileUnsurfacedInterruptedCronRun(jobId, lastRunAtMs);
+    },
     // 列表的本地快照（2026-09-27）：引擎冷启要 20~30s，这段时间定时任务页只能显示
     // 「服务正在启动...」，而用户对这块的预期是"打开就有"。存一份上次读到的列表，
     // 引擎没就绪时先显示它，gateway client 连上后由轮询刷新覆盖。

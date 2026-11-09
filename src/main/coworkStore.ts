@@ -2548,6 +2548,27 @@ this.writeSessionProjections([id], () => {
     return this.scanCronRunKey(sessionId, () => true, 'latest');
   }
 
+  /**
+   * [2026-11-09] 重启后丢播报对账（adapter reconcileUnsurfacedInterruptedCronRun）
+   * 的判据用：取该会话中时间戳 >= fromMs 的全部消息（转录顺序）—— 从该轮唤醒
+   * 消息起看后面有没有已落的错误条 / assistant 正文，有则说明播报其实没丢（或
+   * run 被杀前已吐过字，CronRunNoResult 那句「没有任何结果」会成谎话）。
+   *
+   * 全量读走与 scanCronRunKey 同一条链（getAllConversationMessages），代价相同：
+   * 只在对账现场调用（每会话每轮至多一次），不在轮询里跑。读失败返回 null，
+   * 调用方按「查不到 = 不补」处理（宁缺勿错）。
+   */
+  getSessionMessagesFrom(sessionId: string, fromMs: number): CoworkMessage[] | null {
+    if (!sessionId || !Number.isFinite(fromMs)) return null;
+    try {
+      const messages = this.getAllConversationMessages(sessionId);
+      if (!Array.isArray(messages)) return null;
+      return messages.filter(message => message.timestamp >= fromMs);
+    } catch {
+      return null;
+    }
+  }
+
   /** user/assistant 转录里按 `accept` 过滤、按 `order` 取第一条命中 cron run
    *  sessionKey 的消息。两条反查共用这一段（读库、容错、metadata 形态判断）。 */
   private scanCronRunKey(

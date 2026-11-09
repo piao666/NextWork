@@ -27,7 +27,7 @@ vi.mock('electron', () => ({
   },
 }));
 
-import { listDroppedRuns } from '../../../scheduledTask/droppedRunLedger';
+import { listDroppedRuns, writeDroppedRun } from '../../../scheduledTask/droppedRunLedger';
 import { classifyErrorKey, CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
 import {
   ContextCompactionStatus,
@@ -14539,4 +14539,182 @@ test('surfaceDroppedCronRunNotice 反查抛异常时兜底消息照落不炸', (
   expect(notice.type).toBe('system');
   expect((notice.metadata as Record<string, unknown>).cronJobId).toBeUndefined();
   expect(listDroppedRuns(kvDb, 'job-1')).toEqual([]);
+});
+
+// ---------------------------------------------------------------------------
+// 2026-11-09「重启窗口丢播报对账」：reconcileUnsurfacedInterruptedCronRun。
+//
+// 1109 现场（fengyan / job 4c19dcba）：09:47 退出应用硬杀在跑的 cron run →
+// 11:37 引擎 startup repair 标 error 并 emit cron 失败事件，但那发在 ws 握手
+// 之前 0.85 秒 —— 事件无重放，跨进程重启必丢。job.state 走 cron.list 拉得到
+// （详情页/运行历史有失败行），会话转录走推送（一个字没有）。
+// 本方法由 CronJobService 轮询观察到 CronRunInterruptedByRestart 时经钩子调
+// 入，五层幂等闸任何一层命中都静默返回（宁可不补也不能重报/谎报）。
+// 与 surfaceDroppedCronRunNotice 同为 private，方括号语义直调（先例见上）。
+// ---------------------------------------------------------------------------
+type InterruptedReconcileAdapter = {
+  reconcileUnsurfacedInterruptedCronRun: (jobId: string, lastRunAtMs: number) => void;
+  channelSessionSync: { findCronSessionIdByJobId: (jobId: string) => string | null } | null;
+};
+
+interface ReconcileHarness {
+  adapter: OpenClawRuntimeAdapter;
+  session: { id: string; status: string; messages: Array<Record<string, unknown>> };
+  store: Record<string, unknown>;
+  kvDb: InstanceType<typeof Database>;
+  statusEvents: Array<{ sessionId: string; status: string }>;
+}
+
+/** 造一台过五层闸所需的最小替身：runKey 反查可命中、消息窗口返回给定列表。 */
+function createInterruptedReconcileHarness(
+  messagesAfterWake: Array<Record<string, unknown>> | null,
+): ReconcileHarness {
+  const { session, store } = createReconcileStore([]);
+  const kvDb = new Database(':memory:');
+  kvDb.exec('CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT, updated_at INTEGER)');
+  (store as Record<string, unknown>).getCronRunKeyFromSessionWindow = () =>
+    'agent:main:cron:job-1:run:run-a';
+  (store as Record<string, unknown>).getDatabase = () => kvDb;
+  (store as Record<string, unknown>).getSessionMessagesFrom = () => messagesAfterWake;
+  const adapter = new OpenClawRuntimeAdapter(store as never, {});
+  adapter.on('error', () => {});
+  const statusEvents: Array<{ sessionId: string; status: string }> = [];
+  adapter.on('sessionStatus', (sessionId: string, status: string) => {
+    statusEvents.push({ sessionId, status });
+  });
+  (adapter as unknown as InterruptedReconcileAdapter).channelSessionSync = {
+    findCronSessionIdByJobId: (jobId: string) => (jobId === 'job-1' ? session.id : null),
+  };
+  return { adapter, session, store: store as Record<string, unknown>, kvDb, statusEvents };
+}
+
+const WAKE_AT = 1_700_000_000_000;
+
+test('reconcileUnsurfacedInterruptedCronRun 五层闸全过：会话置 error + 落兜底条 + 写台账', () => {
+  const { adapter, session, kvDb, statusEvents } = createInterruptedReconcileHarness(null);
+
+  (adapter as unknown as InterruptedReconcileAdapter)
+    .reconcileUnsurfacedInterruptedCronRun('job-1', WAKE_AT);
+
+  // 会话状态三件套：置 error + 广播 + 通知。
+  expect(session.status).toBe('error');
+  expect(statusEvents).toEqual([{ sessionId: session.id, status: 'error' }]);
+
+  // 落条复用 surfaceDroppedCronRunNotice：CronRunNoResult 文案 + cronJobId 归属。
+  const notice = session.messages[session.messages.length - 1];
+  expect(notice.type).toBe('system');
+  expect((notice.metadata as Record<string, unknown>).cronJobId).toBe('job-1');
+  expect((notice.metadata as Record<string, unknown>).errorKey)
+    .toBe(CoworkErrorI18nKey.CronRunNoResult);
+
+  // kv 台账落行 —— 下次进程再对账同 run 会被第 ④ 层拦下。
+  const ledger = listDroppedRuns(kvDb, 'job-1');
+  expect(ledger).toHaveLength(1);
+  expect(ledger[0]).toMatchObject({
+    jobId: 'job-1',
+    runId: 'run-a',
+    sessionId: session.id,
+    startedAtMs: WAKE_AT,
+    errorKey: CoworkErrorI18nKey.CronRunNoResult,
+  });
+
+  // 幂等：同一轮再对账一次，不重落、不重发。
+  (adapter as unknown as InterruptedReconcileAdapter)
+    .reconcileUnsurfacedInterruptedCronRun('job-1', WAKE_AT);
+  expect(session.messages.filter((m) => m.type === 'system')).toHaveLength(1);
+  expect(statusEvents).toHaveLength(1);
+});
+
+test('reconcileUnsurfacedInterruptedCronRun 会话正在 running 时静默跳过（别抢答新一轮）', () => {
+  const { adapter, session, kvDb } = createInterruptedReconcileHarness(null);
+  session.status = 'running';
+
+  (adapter as unknown as InterruptedReconcileAdapter)
+    .reconcileUnsurfacedInterruptedCronRun('job-1', WAKE_AT);
+
+  expect(session.messages).toHaveLength(0);
+  expect(listDroppedRuns(kvDb, 'job-1')).toEqual([]);
+});
+
+test('reconcileUnsurfacedInterruptedCronRun jobId 找不到会话时静默跳过（不建会话）', () => {
+  const { adapter, session, kvDb } = createInterruptedReconcileHarness(null);
+
+  (adapter as unknown as InterruptedReconcileAdapter)
+    .reconcileUnsurfacedInterruptedCronRun('job-no-session', WAKE_AT);
+
+  expect(session.messages).toHaveLength(0);
+  expect(listDroppedRuns(kvDb, 'job-no-session')).toEqual([]);
+});
+
+test('reconcileUnsurfacedInterruptedCronRun 窗口反查不到唤醒消息时静默跳过', () => {
+  const { adapter, session, store, kvDb } = createInterruptedReconcileHarness(null);
+  store.getCronRunKeyFromSessionWindow = () => null;
+
+  (adapter as unknown as InterruptedReconcileAdapter)
+    .reconcileUnsurfacedInterruptedCronRun('job-1', WAKE_AT);
+
+  expect(session.messages).toHaveLength(0);
+  expect(listDroppedRuns(kvDb, 'job-1')).toEqual([]);
+});
+
+test('reconcileUnsurfacedInterruptedCronRun kv 台账已有该 run（跨进程已报过）时静默跳过', () => {
+  // 前一个进程已补过报（surfaceDroppedCronRunNotice 落条时写台账）→ 本进程
+  // 重启后再对账同一轮：第 ④ 层跨进程闸拦下，不重报。
+  const { adapter, session, kvDb } = createInterruptedReconcileHarness(null);
+  writeDroppedRun(kvDb, {
+    jobId: 'job-1',
+    runId: 'run-a',
+    sessionId: session.id,
+    startedAtMs: WAKE_AT,
+    errorKey: CoworkErrorI18nKey.CronRunNoResult,
+    errorText: 'cron: job interrupted by gateway restart',
+  });
+
+  (adapter as unknown as InterruptedReconcileAdapter)
+    .reconcileUnsurfacedInterruptedCronRun('job-1', WAKE_AT);
+
+  expect(session.messages).toHaveLength(0);
+  expect(listDroppedRuns(kvDb, 'job-1')).toHaveLength(1);
+});
+
+test('reconcileUnsurfacedInterruptedCronRun 唤醒消息之后已有错误 system 条时静默跳过', () => {
+  // ⑤ 前半：事件其实收到了（走了 surfaceCronRunFailureMessage，文案不同但
+  // 同样是报过）—— 不能按「没报过」再补一条。
+  const { adapter, session, kvDb } = createInterruptedReconcileHarness([
+    { type: 'system', content: '', metadata: { errorKey: 'SomeOtherError' } },
+  ]);
+
+  (adapter as unknown as InterruptedReconcileAdapter)
+    .reconcileUnsurfacedInterruptedCronRun('job-1', WAKE_AT);
+
+  expect(session.messages).toHaveLength(0);
+  expect(listDroppedRuns(kvDb, 'job-1')).toEqual([]);
+});
+
+test('reconcileUnsurfacedInterruptedCronRun 被杀前已吐过字（半截产出）时静默跳过', () => {
+  // ⑤ 后半：assistant 有非空正文 —— CronRunNoResult 的「也没有任何结果」
+  // 会成谎话，只能不补（半截产出本身就在讲「跑到一半没了」）。
+  const { adapter, session, kvDb } = createInterruptedReconcileHarness([
+    { type: 'assistant', content: '正在为您整理今天的科技', metadata: {} },
+  ]);
+
+  (adapter as unknown as InterruptedReconcileAdapter)
+    .reconcileUnsurfacedInterruptedCronRun('job-1', WAKE_AT);
+
+  expect(session.messages).toHaveLength(0);
+  expect(listDroppedRuns(kvDb, 'job-1')).toEqual([]);
+});
+
+test('reconcileUnsurfacedInterruptedCronRun 半截产出是空串时不拦（run 零字被杀）', () => {
+  // 与上一条相对：assistant 空正文不算产出 —— 1109 现场正是零产出被杀。
+  const { adapter, session, kvDb } = createInterruptedReconcileHarness([
+    { type: 'assistant', content: '   ', metadata: {} },
+  ]);
+
+  (adapter as unknown as InterruptedReconcileAdapter)
+    .reconcileUnsurfacedInterruptedCronRun('job-1', WAKE_AT);
+
+  expect(session.status).toBe('error');
+  expect((session.messages[session.messages.length - 1] as Record<string, unknown>).type).toBe('system');
+  expect(listDroppedRuns(kvDb, 'job-1')).toHaveLength(1);
 });
