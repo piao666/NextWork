@@ -238,6 +238,41 @@ const annotateTasksWithQuotaExhaustion = (tasks: ScheduledTask[]): ScheduledTask
   });
 };
 
+/**
+ * 任务级 `state.lastError` 的 endpoint-closed / content-inspection 判词追加 ——
+ * run 级那两条（annotateRunsWithEndpointClosed / annotateRunsWithContentInspection）
+ * 只挂在 ListRuns / ListAllRuns 上，而详情页顶部 banner 读的是**任务级** lastError
+ * （Get / List），此前没过判词追加，于是同一次失败两句话打架（2026-11-09 用户
+ * 现场，诊断包 058d3126 第二版）：banner 说「请求内容异常，请重新发送或新建对话
+ * 后重试。」，点开的详情弹窗（读翻案后的会话消息）说「当前模型已不可用，请重新
+ * 选择」。判据与 run 级逐条一致（三重收窄，见那两条的注释）；判词追加后渲染层
+ * classifyErrorKey 认得出（ENDPOINT_CLOSED_PATTERN / DataInspectionFailed 均在
+ * ERROR_RULES 里排在 schema 模板之前），banner 与弹窗同文案。
+ */
+const annotateTasksWithUpstreamEvidence = (tasks: ScheduledTask[]): ScheduledTask[] => {
+  return tasks.map((task) => {
+    const raw = typeof task.state?.lastError === 'string' ? task.state.lastError.trim() : '';
+    if (!raw) return task;
+    let annotated = raw;
+    if (
+      !isUpstreamEndpointClosedError(annotated)
+      && classifyErrorKey(annotated) === CoworkErrorI18nKey.RequestParameterInvalid
+    ) {
+      const closed = peekFreshOpenClawTokenProxyEndpointClosedError();
+      if (closed) annotated = `${annotated} (${closed.message})`;
+    }
+    if (
+      !isUpstreamContentInspectionError(annotated)
+      && classifyErrorKey(annotated) === CoworkErrorI18nKey.RequestParameterInvalid
+    ) {
+      const rejected = peekRecentOpenClawTokenProxyContentInspectionError();
+      if (rejected) annotated = `${annotated} (${rejected.message})`;
+    }
+    if (annotated === raw) return task;
+    return { ...task, state: { ...task.state, lastError: annotated } };
+  });
+};
+
 type ConversationMappingForList = {
   imConversationId: string;
   platform: string;
@@ -1081,10 +1116,10 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
         } catch (error) {
           console.warn('[ScheduledTask] failed to read the task list snapshot:', error);
         }
-        return { success: true, ready: false, tasks: annotateTasksWithQuotaExhaustion(snapshot) };
+        return { success: true, ready: false, tasks: annotateTasksWithQuotaExhaustion(annotateTasksWithUpstreamEvidence(snapshot)) };
       }
       const tasks = await getCronJobService().listJobs();
-      return { success: true, ready: true, tasks: annotateTasksWithQuotaExhaustion(tasks) };
+      return { success: true, ready: true, tasks: annotateTasksWithQuotaExhaustion(annotateTasksWithUpstreamEvidence(tasks)) };
     } catch (error) {
       return {
         success: false,
@@ -1096,7 +1131,7 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
   ipcMain.handle(ScheduledTaskIpc.Get, async (_event, id: string) => {
     try {
       const task = await getCronJobService().getJob(id);
-      return { success: true, task: task ? annotateTasksWithQuotaExhaustion([task])[0] : task };
+      return { success: true, task: task ? annotateTasksWithQuotaExhaustion(annotateTasksWithUpstreamEvidence([task]))[0] : task };
     } catch (error) {
       return {
         success: false,

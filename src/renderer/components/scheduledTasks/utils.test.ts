@@ -274,6 +274,21 @@ describe('isSavedTaskModelRefTrusted', () => {
 });
 
 describe('formatScheduledTaskLastError', () => {
+  test('endpoint-closed 判词追加后的 error 说「当前模型已不可用」（与详情弹窗统一）', () => {
+    // 2026-11-09 现场（诊断包 058d3126 第二版）：上游 400 InvalidEndpoint.ClosedEndpoint，
+    // 引擎洗成 schema 模板，main 侧 annotateRunsWithEndpointClosed /
+    // annotateTasksWithUpstreamEvidence 把 proxy 判词追加到 run.error / state.lastError
+    // 尾巴上。修复前 classify 认不出判词 → 运行历史列表与任务 banner 说
+    // 「请求内容异常」，详情弹窗（读翻案后的会话消息）说「当前模型已不可用」——
+    // 同一轮两句话打架，用户要求统一。
+    const annotated = 'LLM request failed: provider rejected the request schema or tool payload. '
+      + '({"error":{"message":"The request targeted an endpoint that is currently closed or '
+      + 'temporarily unavailable. Request id: 0217942049013153f3d3e58bfdffea9769710a7767b276c3db0389",'
+      + '"type":"Bad Request","param":"","code":"InvalidEndpoint.ClosedEndpoint"}})';
+    expect(formatScheduledTaskRunError(annotated)).toBe('当前模型已不可用，请重新选择');
+    expect(formatScheduledTaskLastError(annotated)).toBe('当前模型已不可用，请重新选择');
+  });
+
   test('replaces a skipped local provider preflight failure with friendly copy', () => {
     const rawError = 'Agent cron job uses lobsterai-server/qwen3.6-flash but the local provider endpoint is not reachable at http://127.0.0.1:50106/v1. Skipping this cron run; OpenClaw will retry the provider preflight on a later scheduled run. Last error: TimeoutError: request timed out';
 

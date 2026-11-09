@@ -619,6 +619,30 @@ export function isPreDeductionShortOfBalanceError(error: string): boolean {
 
 const API_KEY_PATTERN = String.raw`(?:api\s*key|api[_-]?key|apikey)`;
 const OAUTH_TOKEN_PATTERN = String.raw`(?:oauth|access|refresh|bearer|id)[_ -]?token`;
+
+/**
+ * 「上游把这个模型的 endpoint 关了」的窄判据 —— NewAPI 的 endpoint 关闭专用码/文案
+ * （`InvalidEndpoint.ClosedEndpoint` / `targeted an endpoint that is currently closed`），
+ * 一字不差地收。取证侧的完整背景见下方 isUpstreamEndpointClosedError 的注释。
+ *
+ * 除取证外，这个 pattern 也直接进 ERROR_RULES（→ ModelUnavailable，必须排在
+ * RequestParameterInvalid 那条 schema 模板之前）：引擎直抛的文本里这条正则**永假**
+ * （上游原文已被引擎 failover 层洗掉，只剩 `LLM request failed: provider rejected
+ * the request schema or tool payload.`），所以挂进规则表不影响任何引擎来路；
+ * 会命中的只有**追加了 proxy 判词**的文本 —— main 侧
+ * annotateRunsWithEndpointClosed 在证据 TTL 内把判词补进 run.error，渲染层
+ * classifyErrorKey 据此把「请求内容异常」翻成「当前模型已不可用」。
+ *
+ * 不进规则表的后果（2026-11-09 用户现场，诊断包 058d3126 第二版）：同一轮失败
+ * 两句话打架 —— 任务详情弹窗读翻案后的会话消息（main 侧落库链过
+ * resolveOpenClawRuntimeError），说「当前模型已不可用，请重新选择」；运行历史
+ * 列表读 run.error（annotate 判词已追加上去，但 classify 认不出），说
+ * 「请求内容异常，请重新发送或新建对话后重试」—— 与事实相反，重发必然再撞
+ * 同一个 400。同族的 content inspection 判词有 `DataInspectionFailed` 宽规则
+ * 可认，endpoint closed 这条当时漏了。
+ */
+const ENDPOINT_CLOSED_PATTERN =
+  /InvalidEndpoint\.ClosedEndpoint|targeted an endpoint that is currently closed/i;
 /**
  * 「本机侧」网络失败的码，命中处见下面 ERROR_RULES 的 NetworkError 行。
  *
@@ -1079,6 +1103,15 @@ const ERROR_RULES: Array<[RegExp, string]> = [
     /DataInspectionFailed|content.*(review|filter)|content.*(blocked|rejected)|prompt.*(blocked|rejected)|output.*(blocked|rejected)|input.*(blocked|rejected)|safety.*(violation|filter|blocked|rejected)|policy.*violation|sensitive\s+(content|word|term)|敏感词|内容安全|安全审核|审核未通过|未通过.*审核|内容.*(违规|拦截)|inappropriate.*content|flagged.*input|\b451\b/i,
     CoworkErrorI18nKey.ContentFiltered,
   ],
+  // 上游把这个模型的 endpoint 关了（InvalidEndpoint.ClosedEndpoint）—— 上面的取证
+  // 判据也挂进规则表，归 ModelUnavailable（「当前模型已不可用，请重新选择」）。
+  // 引擎直抛的文本里这条正则永假（上游原文已被洗掉，见 ENDPOINT_CLOSED_PATTERN
+  // 注释），会命中的只有 annotateRunsWithEndpointClosed 追加了 proxy 判词的
+  // run.error —— 而判词文本的主体正是那句 schema 模板，所以必须排在 1118 那条
+  // RequestParameterInvalid 之前，排在后面就永远轮不到它（2026-11-09 058d3126
+  // 现场：运行历史列表说「请求内容异常」、详情弹窗说「当前模型已不可用」，
+  // 用户要求两面统一）。
+  [ENDPOINT_CLOSED_PATTERN, CoworkErrorI18nKey.ModelUnavailable],
   // OpenClaw's failover user-copy templates wrap provider transport failures as
   // "LLM request failed: <cause>". The cause clause carries the real signal, so
   // read it before the generic LLM-request family at the bottom of this table.
@@ -1237,6 +1270,8 @@ export function isUpstreamContentInspectionError(error: string): boolean {
  * 只喂 token proxy 收集到的证据，归类时由 openclawRuntimeAdapter 的
  * resolveOpenClawRuntimeError 读它翻案。**不要**直接拿它匹配引擎抛来的文本：
  * 引擎那侧上游原文已经被吞掉（见下），这个正则在那里永假。
+ * （pattern 常量 ENDPOINT_CLOSED_PATTERN 已上移到 ERROR_RULES 前的常量区 ——
+ *  2026-11-09 起它也直接进规则表，理由与现场见常量区的注释。）
  *
  * 2026-11-05 现场（定时任务「菜品学习」，诊断包 058d3126）：上游直回
  *   `400 {"error":{"code":"InvalidEndpoint.ClosedEndpoint","message":
@@ -1252,9 +1287,6 @@ export function isUpstreamContentInspectionError(error: string): boolean {
  * 提示里都有这类词，宽判据会把「等一会儿就好」误报成「模型不可用」并把用户支去
  * 换模型。这两条判词是 NewAPI 的 endpoint 关闭专用码/文案，一字不差地收。
  */
-const ENDPOINT_CLOSED_PATTERN =
-  /InvalidEndpoint\.ClosedEndpoint|targeted an endpoint that is currently closed/i;
-
 export function isUpstreamEndpointClosedError(error: string): boolean {
   return ENDPOINT_CLOSED_PATTERN.test(error);
 }
