@@ -17,6 +17,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
+import { AUTO_FAILOVER_CANDIDATE_CHAINS, normalizeModelIdForFailover } from './coworkAutoFailover';
 import type { DirectClassification } from './directCoworkClassify';
 import type { IntentDimension } from './intentModelRouting';
 
@@ -149,15 +150,55 @@ export type RoutingLedgerEntry = {
   tierDecisionSource?: string;
   /** L1 继承的档位下限（B1）；null/缺省 = 没有。 */
   l1TierFloor?: 'strong' | null;
-  /** L2 状态：valid = 拿到合法判决；null-result = 分类器失败（原因见 nullReason）；
-   *  rule-hit = L1 规则层直接给出结论，没有调用模型。 */
-  l2Status?: 'valid' | 'null-result' | 'rule-hit';
+  /** L2 状态：valid = 拿到合法判决；rule-hit = L1 规则层直接给出结论，没有调用模型；
+   *  null-result = 分类器没判出来但原因未知（旧行 / 未走 race 的路径）；
+   *  invalid-category / invalid-complexity = 模型回了 JSON 但枚举越界；
+   *  timeout / transport-error / cancelled = 窗口耗尽 / HTTP 或网络错误 / 父级取消。
+   *  插件字段损坏不在这里：L2 判决仍然有效，状态记 valid，插件问题看 `pluginIssue`。 */
+  l2Status?:
+    | 'valid'
+    | 'null-result'
+    | 'rule-hit'
+    | 'invalid-category'
+    | 'invalid-complexity'
+    | 'timeout'
+    | 'transport-error'
+    | 'cancelled';
+  /** F2：L2 判决有效但插件字段损坏时的三分类（missing / invalid-type / -id）。
+   *  缺省 = 没有问题，或本轮没下发插件索引。 */
+  pluginIssue?: 'missing' | 'invalid-type' | 'invalid-id';
   /** L3 证据码（只含枚举，不含用户原文），与 l3RuleId 配套。 */
   l3EvidenceCodes?: string[];
   /** 本轮是否真的换了模型（请求 strong ≠ 一定升成：方向闸 / 模型可用性可能拦下）。 */
   upgradeApplied?: boolean;
-  /** 申请了 strong 但没升成的原因（目前只有方向闸一种可观测来源）。 */
-  upgradeBlockedReason?: 'direction-gate' | 'no-target' | null;
+  /** 申请了 strong 但没升成的原因。B5 六枚（设计 §8.2：区别「未发生升级」和
+   *  「发生错误」）：
+   *  - manual-selection：用户手选模型，合并层整块跳过（无 tierRequested ——
+   *    本值只为让统计脚本把手选轮归位，不伪装成合并层跑过）；
+   *  - disabled-route：路由开关关闭（合并层没跑，同上只在 direct 侧可观测）；
+   *  - direction-gate：申请 strong、有目标，但方向闸判「越升越差」拦下；
+   *  - no-target：申请 strong 但解析不出升档目标（强链空）；
+   *  - unavailable-model：申请 strong、有目标名，但目标不在实时目录（不可用）；
+   *  - vision-override：申请 strong 被视觉路由抢占（目标是 vision 模型时不算
+   *    被拦——只有申请文本强档而模型被 vision 块挪走的角才写，保留枚举）；
+   *  - no-model-change：申请 strong 且当前已是目标模型，无需换（「升成但没换车」，
+   *    不是错误）。
+   *  null = 没申请 strong，或升档成功。 */
+  upgradeBlockedReason?:
+    | 'manual-selection'
+    | 'disabled-route'
+    | 'direction-gate'
+    | 'no-target'
+    | 'unavailable-model'
+    | 'vision-override'
+    | 'no-model-change'
+    | null;
+  /** F5/B4：本轮**实际执行模型**在档位链映射表里的档位。与 `tier`（旧字段，
+   *  B5 之前是申请语义 / 之后写实际执行）和 `tierRequested`（合并层申请值）
+   *  三者分开：申请了没升成的轮，tierRequested=strong 而这里=default。
+   *  模型不在两张链内 → 'unknown'；不允许拿 upgradeApplied===true 推断
+   *  （强链成员被手选时 upgradeApplied=false 但实际跑的就是 strong 档模型）。 */
+  tierEffective?: 'strong' | 'default' | 'unknown';
   /** Engine-channel rows from the 2026-09-13 null-retry era: the retry turn
    * granted after a first classify null. Kept for historical data only —
    * per-turn routing (0914 领导评审#4, no session pin) retired the
@@ -177,6 +218,21 @@ let currentSlice: { file: string; handle: number } | null = null;
 /** Cap an upgrade trail at MAX_TRAIL entries (latest first). */
 export function capUpgradeTrail(trail: RoutingLedgerUpgrade[]): RoutingLedgerUpgrade[] {
   return trail.slice(0, MAX_TRAIL);
+}
+
+/**
+ * B4/F5：实际执行模型的档位口径。强/default 两链之外的引用（海外 id、
+ * 网关前缀形态、手选映射前的原始名）一律 'unknown' —— 设计 §8.2 明确禁止
+ * 用 upgradeApplied 反推，也不允许按名字猜测链籍。
+ */
+export function resolveTierEffective(effectiveModel: string | null | undefined): 'strong' | 'default' | 'unknown' {
+  if (!effectiveModel) return 'unknown';
+  const strong = AUTO_FAILOVER_CANDIDATE_CHAINS.strong.map(normalizeModelIdForFailover);
+  const def = AUTO_FAILOVER_CANDIDATE_CHAINS.default.map(normalizeModelIdForFailover);
+  const id = normalizeModelIdForFailover(effectiveModel);
+  if (strong.includes(id)) return 'strong';
+  if (def.includes(id)) return 'default';
+  return 'unknown';
 }
 
 /**

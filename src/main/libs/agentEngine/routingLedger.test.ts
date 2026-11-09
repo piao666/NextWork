@@ -23,6 +23,7 @@ import {
   readLastRoutingVerdictBySession,
   readRecentRoutingLedgerBySession,
   resetRoutingLedgerForTest,
+  resolveTierEffective,
   type RoutingLedgerEntry,
 } from './routingLedger';
 
@@ -248,5 +249,95 @@ describe('capUpgradeTrail', () => {
       ts: `t${i}`, from: 'a', to: 'b', via: 'engine-route' as const,
     }));
     expect(capUpgradeTrail(trail)).toHaveLength(5);
+  });
+});
+
+describe('resolveTierEffective · B4/F5 实际执行档位', () => {
+  test('强链成员 → strong；default 链成员 → default', () => {
+    expect(resolveTierEffective('glm-5.3')).toBe('strong');
+    expect(resolveTierEffective('deepseek-v4-pro-0813')).toBe('strong');
+    expect(resolveTierEffective('qwen3.6-flash')).toBe('default');
+    expect(resolveTierEffective('MiniMax-M2.5')).toBe('default');
+  });
+
+  test('网关前缀形态归一化后命中链籍', () => {
+    expect(resolveTierEffective('lobsterai-server/glm-5.3')).toBe('strong');
+  });
+
+  test('链外引用（海外 / 未知 / 映射键）→ unknown，禁止猜档', () => {
+    expect(resolveTierEffective('gpt-5.5')).toBe('unknown');
+    expect(resolveTierEffective('some-unknown-model')).toBe('unknown');
+    expect(resolveTierEffective('ic-model')).toBe('unknown');
+    expect(resolveTierEffective('')).toBe('unknown');
+    expect(resolveTierEffective(null)).toBe('unknown');
+    expect(resolveTierEffective(undefined)).toBe('unknown');
+  });
+});
+
+describe('B4/F5 台账新字段端到端：tierRequested / tierEffective / upgradeBlockedReason', () => {
+  test('申请 strong 且升成 → blocked=null；tierEffective=strong', () => {
+    const file = path.join(tmpRoot, 'userData', 'routing-ledger');
+    appendRoutingLedgerEntry(makeEntry({
+      tierRequested: 'strong',
+      tierEffective: 'strong',
+      upgradeApplied: true,
+      upgradeBlockedReason: null,
+    }));
+    const lines = fs.readFileSync(path.join(file, fs.readdirSync(file)[0]), 'utf8').trim().split('\n');
+    const row = JSON.parse(lines[lines.length - 1]);
+    expect(row.tierRequested).toBe('strong');
+    expect(row.tierEffective).toBe('strong');
+    expect(row.upgradeBlockedReason).toBeNull();
+  });
+
+  test('申请 strong 被方向闸拦 → blocked=direction-gate；tierEffective=default', () => {
+    const file = path.join(tmpRoot, 'userData', 'routing-ledger');
+    appendRoutingLedgerEntry(makeEntry({
+      tierRequested: 'strong',
+      tierEffective: 'default',
+      upgradeApplied: false,
+      upgradeBlockedReason: 'direction-gate',
+      l2Status: 'valid',
+    }));
+    const lines = fs.readFileSync(path.join(file, fs.readdirSync(file)[0]), 'utf8').trim().split('\n');
+    const row = JSON.parse(lines[lines.length - 1]);
+    expect(row.tierRequested).toBe('strong');
+    expect(row.tierEffective).toBe('default');
+    expect(row.upgradeBlockedReason).toBe('direction-gate');
+  });
+
+  test('六枚 blocked 枚举都能序列化；旧字段 tier 仍在（双写过渡）', () => {
+    const reasons = [
+      'manual-selection', 'disabled-route', 'direction-gate',
+      'no-target', 'unavailable-model', 'vision-override', 'no-model-change',
+    ] as const;
+    const file = path.join(tmpRoot, 'userData', 'routing-ledger');
+    for (const reason of reasons) {
+      appendRoutingLedgerEntry(makeEntry({ upgradeBlockedReason: reason }));
+    }
+    const text = fs.readFileSync(path.join(file, fs.readdirSync(file)[0]), 'utf8').trim().split('\n');
+    expect(text).toHaveLength(reasons.length);
+    for (const line of text) {
+      const row = JSON.parse(line);
+      expect(reasons).toContain(row.upgradeBlockedReason as (typeof reasons)[number]);
+      // 旧字段全保留：统计脚本按 routingPolicyVersion 分版本消费。
+      expect(row.tier).toBe('strong');
+      expect(typeof row.model).toBe('string');
+    }
+  });
+
+  test('l2Status 八态全部可序列化', () => {
+    const statuses = [
+      'valid', 'null-result', 'rule-hit',
+      'invalid-category', 'invalid-complexity',
+      'timeout', 'transport-error', 'cancelled',
+    ] as const;
+    const file = path.join(tmpRoot, 'userData', 'routing-ledger');
+    for (const l2Status of statuses) {
+      appendRoutingLedgerEntry(makeEntry({ l2Status }));
+    }
+    const text = fs.readFileSync(path.join(file, fs.readdirSync(file)[0]), 'utf8').trim().split('\n');
+    const written = text.map(line => JSON.parse(line).l2Status as (typeof statuses)[number]);
+    expect([...written].sort()).toEqual([...statuses].sort());
   });
 });

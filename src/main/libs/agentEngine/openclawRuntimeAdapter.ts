@@ -330,6 +330,8 @@ import {
   appendRoutingLedgerEntry,
   classifyNullReason,
   readLastRoutingVerdictBySession,
+  resolveTierEffective,
+  type RoutingLedgerEntry,
 } from './routingLedger';
 import {
   deriveNativeFilter,
@@ -9401,6 +9403,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         }
       }
     }
+    // （合并层没跑的轮 —— 手选 / 非 auto 门 / 媒体轮 / 开关关闭 —— 引擎通道
+    // 自始不产生台账行：没有分类调用就没有行，B4/F5 的新字段只出现在真实
+    // 分类过的行上。「手选跳过」的可观测性由 direct 通道的行承担，那里
+    // classifyEnabled 时手选轮也照常写行。）
 
     firstResponseTiming.gatewayReadyStartedAtMs = Date.now();
     await this.ensureGatewayClientReady();
@@ -9544,12 +9550,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     if (tierClassifyPromise) {
       const race = await tierClassifyPromise;
       const classification = race.classification;
-      // Ledger records the model that actually produced the verdict (the
-      // WINNING leg of the race); an all-null race keeps the primary leg's
-      // id — that is the leg whose timeout the row's tookMs measures.
-      // 2026-11-04 裁主腿后补充：全 null 行的 model 仍记主腿名，但主腿已不
-      // 参与竞速 —— 该行实际跑的是两把映射键（见 race.legCount），model 字段
-      // 此时只表示「配置的主分类器」，别再拿它对账哪条腿超时。
+      // B4/F5：race 可能整轮没发请求（两键全退役、无链补）—— failure 已带
+      // transport-error；rule-hit 轮没有 failure，维持各自语义即可。
       if (race.model) tierClassifyModel = race.model;
       const classifyTookMs = tierClassifyRuleHit
         ? 0
@@ -9687,6 +9689,20 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         && (visionOverride
           || isStrongTierUpgradeAllowed(
             currentModel, strongTierModel, classifyDimension, routeAvailableModelIds));
+      // B4/F5：申请 strong 但没升成的六枚原因（设计 §8.2：区别「未发生升级」
+      // 和「发生错误」）。升档成功 → null；没申请 strong → null。合并层没跑的
+      // 轮本来就没有台账行，manual-selection/disabled-route 只出现在 direct 行。
+      let upgradeBlockedReason: RoutingLedgerEntry['upgradeBlockedReason'] = null;
+      if (wantsStrongTierForTurn && !upgradedToStrongTier) {
+        if (visionOverride) upgradeBlockedReason = 'vision-override';
+        else if (!strongTierModel) upgradeBlockedReason = 'no-target';
+        else if (currentModel === upgradeTarget) upgradeBlockedReason = 'no-model-change';
+        else if (directionGateBlocked) upgradeBlockedReason = 'direction-gate';
+        else if (
+          !routeAvailableModelIds
+          || !routeAvailableModelIds.has(normalizeModelIdForFailover(upgradeTarget))
+        ) upgradeBlockedReason = 'unavailable-model';
+      }
       if (upgradedToStrongTier) {
         effectiveModel = upgradeTarget;
       }
@@ -9747,12 +9763,19 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           l1RuleHit: !!tierClassifyRuleHit,
           l1TierFloor: tierClassifyRuleHit?.tierFloor ?? null,
           hasClassification: !!classification,
+          l2Failure: race.failure ?? null,
+          pluginIssue: classification?.pluginIssue ?? null,
           l3: l3Decision,
           l3Evidence: l3Decision,
           upgradeApplied: upgradedToStrongTier,
           directionGateBlocked,
           hasUpgradeTarget: !!upgradeTarget,
         }),
+        // B4/F5：六枚被拦原因 + 实际执行档位，覆盖 buildTierLedgerFields 里的
+        // 旧两枚兜底（direction-gate/no-target）—— 两侧走同一合并表，展开后的
+        // 值不会落回旧口径。
+        upgradeBlockedReason,
+        tierEffective: resolveTierEffective(effectiveModel),
         upgradeTrail: upgradedToStrongTier
           ? [{
               ts: new Date().toISOString(),

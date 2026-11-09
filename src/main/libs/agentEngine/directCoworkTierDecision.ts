@@ -106,10 +106,29 @@ export function tierSourceToLedgerVia(
   }
 }
 
+import type { ClassifyPluginIssue } from './directCoworkClassify';
+import type { L2FailureReason } from './directCoworkClassifyContract';
 import type { L3Decision, L3Evidence } from './directCoworkL3Rules';
 import { L3_POLICY_VERSION } from './directCoworkL3Rules';
 import type { RoutingLedgerEntry } from './routingLedger';
 import { ROUTING_POLICY_VERSION } from './routingLedger';
+
+/**
+ * B2/B5：L2 状态。规则命中优先（没调模型）；有判决记 valid（插件字段损坏另走
+ * pluginIssue，不污染 L2 档位）；没判出来就取竞速汇总的失败原因，原因未知或
+ * 只是 no-verdict（流正常结束但没有可解析 JSON）时沿用旧的 null-result。
+ */
+export function resolveL2Status(input: {
+  l1RuleHit: boolean;
+  hasClassification: boolean;
+  l2Failure?: L2FailureReason | null;
+}): NonNullable<RoutingLedgerEntry['l2Status']> {
+  if (input.l1RuleHit) return 'rule-hit';
+  if (input.hasClassification) return 'valid';
+  const failure = input.l2Failure;
+  if (!failure || failure === 'no-verdict') return 'null-result';
+  return failure;
+}
 
 /**
  * B5：把 B1–B4 的结论折成台账的分层字段。Engine 与 Direct 两个写入点共用这一个
@@ -120,6 +139,10 @@ export function buildTierLedgerFields(input: {
   l1RuleHit: boolean;
   l1TierFloor: 'strong' | null;
   hasClassification: boolean;
+  /** B2/B5：分类器失败原因（竞速全灭时由 race 汇总）；有判决或没走 race 时不传。 */
+  l2Failure?: L2FailureReason | null;
+  /** F2：判决有效但插件字段损坏时的三分类。 */
+  pluginIssue?: ClassifyPluginIssue | null;
   l3: L3Decision;
   l3Evidence?: Pick<L3Evidence, 'evidenceCodes'> | null;
   /** 本轮是否真的换了模型。 */
@@ -135,6 +158,7 @@ export function buildTierLedgerFields(input: {
   | 'tierDecisionSource'
   | 'l1TierFloor'
   | 'l2Status'
+  | 'pluginIssue'
   | 'l3EvidenceCodes'
   | 'l3PolicyVersion'
   | 'upgradeApplied'
@@ -151,7 +175,8 @@ export function buildTierLedgerFields(input: {
     tierRequested: input.decision.tier,
     tierDecisionSource: input.decision.source,
     l1TierFloor: input.l1TierFloor,
-    l2Status: input.l1RuleHit ? 'rule-hit' : input.hasClassification ? 'valid' : 'null-result',
+    l2Status: resolveL2Status(input),
+    pluginIssue: input.pluginIssue ?? undefined,
     l3EvidenceCodes: input.l3Evidence?.evidenceCodes?.length ? input.l3Evidence.evidenceCodes : undefined,
     l3PolicyVersion: input.l3.mode === 'off' ? undefined : L3_POLICY_VERSION,
     upgradeApplied: input.upgradeApplied,

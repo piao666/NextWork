@@ -4,6 +4,7 @@ import { INHERITED_TIER_MAX_AGE_MS } from './directCoworkClassifyRules';
 import {
   buildTierLedgerFields,
   decideTurnTier,
+  resolveL2Status,
   TIER_DECISION_SOURCES,
   type TierDecisionInput,
   tierSourceToLedgerVia,
@@ -201,6 +202,44 @@ describe('buildTierLedgerFields · B5 台账分层', () => {
     expect(failed.l2Status).toBe('null-result');
     expect(failed.tierRequested).toBe('undecided');
     expect(failed.tierDecisionSource).toBe('classifier_failed');
+  });
+
+  test('l2Status 展开：失败原因逐一落台账，no-verdict / 未知退回 null-result', () => {
+    const failedWith = (l2Failure: Parameters<typeof resolveL2Status>[0]['l2Failure']) =>
+      buildTierLedgerFields({
+        ...common,
+        hasClassification: false,
+        l2Failure,
+        decision: { tier: 'undecided', source: 'classifier_failed' },
+      }).l2Status;
+    expect(failedWith('invalid-category')).toBe('invalid-category');
+    expect(failedWith('invalid-complexity')).toBe('invalid-complexity');
+    expect(failedWith('timeout')).toBe('timeout');
+    expect(failedWith('transport-error')).toBe('transport-error');
+    expect(failedWith('cancelled')).toBe('cancelled');
+    expect(failedWith('no-verdict')).toBe('null-result');
+    expect(failedWith(null)).toBe('null-result');
+    expect(failedWith(undefined)).toBe('null-result');
+  });
+
+  test('l2Status 优先级：规则命中 > 有判决 > 失败原因', () => {
+    expect(resolveL2Status({ l1RuleHit: true, hasClassification: false, l2Failure: 'timeout' })).toBe('rule-hit');
+    expect(resolveL2Status({ l1RuleHit: false, hasClassification: true, l2Failure: 'timeout' })).toBe('valid');
+    expect(resolveL2Status({ l1RuleHit: false, hasClassification: false, l2Failure: 'timeout' })).toBe('timeout');
+  });
+
+  test('插件字段损坏：l2Status=valid，插件问题单独落 pluginIssue', () => {
+    const fields = buildTierLedgerFields({
+      ...common,
+      pluginIssue: 'invalid-id',
+      decision: { tier: 'default', source: 'l2_decision' },
+    });
+    expect(fields.l2Status).toBe('valid');
+    expect(fields.pluginIssue).toBe('invalid-id');
+    expect(buildTierLedgerFields({
+      ...common,
+      decision: { tier: 'default', source: 'l2_decision' },
+    }).pluginIssue).toBeUndefined();
   });
 
   test('L3 证据码只透传枚举；off 模式不写策略版本', () => {

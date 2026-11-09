@@ -304,6 +304,7 @@ import {
   resolveClassifyExtraBody,
   resolveClassifyModel,
 } from './libs/agentEngine/directCoworkClassify';
+import type { L2FailureReason } from './libs/agentEngine/directCoworkClassifyContract';
 import {
   type ClassificationRuleHit,
   isLongTaskShaped,
@@ -328,6 +329,8 @@ import {
   classifyNullReason,
   initRoutingLedger,
   readLastRoutingVerdictBySession,
+  resolveTierEffective,
+  type RoutingLedgerEntry,
   type RoutingLedgerUpgrade,
 } from './libs/agentEngine/routingLedger';
 import {
@@ -13183,6 +13186,7 @@ if (sessionAgentId !== 'main') {
       /** Winning race leg's model (dual-model classify, 0914 领导评审#2) —
        * the ledger's model field records the classifier actually used. */
       let classifyRaceModel = '';
+      let classifyRaceFailure: L2FailureReason | null = null;
       let classifyRuleHit: ClassificationRuleHit | null = null;
       if (classifyEnabled && !manualModelSelection) {
         // Step 4 rule layer (0913 decision ⑤): deterministic classes skip
@@ -13247,6 +13251,7 @@ if (sessionAgentId !== 'main') {
           });
           classification = race.classification;
           classifyRaceModel = race.model;
+          classifyRaceFailure = race.failure ?? null;
           classifyTookMs = Date.now() - classifyStartedAt;
           console.log(
             `[CoworkDirect] classify #${requestId} session=${sessionId} ` +
@@ -13297,6 +13302,10 @@ if (sessionAgentId !== 'main') {
       // B5：合并层结论与方向闸结果同样要进块外的台账写入。
       let directTierDecision: ReturnType<typeof decideTurnTier> | null = null;
       let directGateBlocked = false;
+      // B4/F5：申请 strong 但没升成的原因（六枚口径：让统计脚本能区分
+      // 「手选/路由关闭（未参与）」「方向闸/无目标/目标不可用（申请被拦）」）。
+      // 没申请 strong、或升档成功 → null。tierRequested 缺省 = 合并层没跑。
+      let directBlockedReason: RoutingLedgerEntry['upgradeBlockedReason'] = null;
       if (routeTierEnabled && !userPickedModel) {
         const wantsStrongTier = classification !== null
           && (classification.complexity === 'complex' || classification.complexity === 'reasoning');
@@ -13341,6 +13350,14 @@ if (sessionAgentId !== 'main') {
           && !!strongTierModel
           && modelId !== strongTierModel
           && !isStrongTierUpgradeAllowed(modelId, strongTierModel, directDimension, directAvailableModelIds);
+        // B4/F5：申请了 strong 才谈被拦；没申请（L2=medium 等）保持 null。
+        // direct 的目标恒从强链解析（resolveStrongTierModel 已做目录过滤），
+        // 所以没有 unavailable-model 分支；vision-override 也只有引擎侧有。
+        if (wantsStrongTierForTurn) {
+          if (!strongTierModel) directBlockedReason = 'no-target';
+          else if (modelId === strongTierModel) directBlockedReason = 'no-model-change';
+          else if (directGateBlocked) directBlockedReason = 'direction-gate';
+        }
         if (
           wantsStrongTierForTurn
           && !!strongTierModel
@@ -13409,18 +13426,33 @@ if (sessionAgentId !== 'main') {
           l3PolicyVersion: directL3Decision ? L3_POLICY_VERSION : undefined,
           l3Mode: directL3Decision?.mode,
           ...(directTierDecision && directL3Decision
-            ? buildTierLedgerFields({
-                decision: directTierDecision,
-                l1RuleHit: !!classifyRuleHit,
-                l1TierFloor: classifyRuleHit?.tierFloor ?? null,
-                hasClassification: !!classification,
-                l3: directL3Decision,
-                l3Evidence: directL3Decision,
-                upgradeApplied: directRouteUpgraded,
-                directionGateBlocked: directGateBlocked,
-                hasUpgradeTarget: !!strongTierModel,
-              })
-            : {}),
+            ? {
+                ...buildTierLedgerFields({
+                  decision: directTierDecision,
+                  l1RuleHit: !!classifyRuleHit,
+                  l1TierFloor: classifyRuleHit?.tierFloor ?? null,
+                  hasClassification: !!classification,
+                  l2Failure: classifyRaceFailure,
+                  pluginIssue: classification?.pluginIssue ?? null,
+                  l3: directL3Decision,
+                  l3Evidence: directL3Decision,
+                  upgradeApplied: directRouteUpgraded,
+                  directionGateBlocked: directGateBlocked,
+                  hasUpgradeTarget: !!strongTierModel,
+                }),
+                // B4/F5：被拦原因按本通道的六枚口径展开。direct 没有 vision
+                // 抢占（枚举在引擎侧才有），升档成功 → null。
+                upgradeBlockedReason: directRouteUpgraded ? null : directBlockedReason,
+                // B4/F5：实际执行模型的档位 —— 与 tier（申请侧旧字段）分开。
+                tierEffective: resolveTierEffective(turnModelId),
+              }
+            : {
+                // 合并层没跑：手选（manual-selection）或路由关闭（disabled-route）。
+                // 分类器轮仍要记账，tierRequested 保持缺省（=「合并层未参与」），
+                // 不伪造申请值。
+                upgradeBlockedReason: userPickedModel ? 'manual-selection' as const : 'disabled-route' as const,
+                tierEffective: resolveTierEffective(turnModelId),
+              }),
           upgradeTrail: ledgerUpgrade,
         });
       }
