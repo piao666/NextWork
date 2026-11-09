@@ -13,7 +13,6 @@ import { scanSkillSecurity } from '../libs/skillSecurity/skillSecurityScanner';
 import type { SkillManager } from '../skills/skillManager';
 import { validateArtifacts } from './artifacts';
 import { checkCancelled, DistillationError, errorCode } from './errors';
-import { validateKnowledgeSources, writeKnowledgeFiles } from './knowledgeReferences';
 import { createDistillationModelClient } from './modelClient';
 import { parseInWorker } from './parser';
 import { AgentProfileService } from './profileService';
@@ -80,12 +79,10 @@ export function registerDistillationHandlers(deps: IntegrationDependencies): voi
         if (!deps.agents.getAgent(id)?.enabled) throw new DistillationError(DistillationErrorCode.Conflict);
       }
       const staging = path.join(root, stored.job.id, 'skills');
-      validateKnowledgeSources(stored, path.join(root, stored.job.id));
       for (const skill of artifacts.skills) {
         const directory = path.join(staging, skill.id);
         writeProfileText(path.join(directory, 'SKILL.md'), skill.content);
         copySkillAssets(skill, stored.job.files, path.join(root, stored.job.id), directory);
-        writeKnowledgeFiles(stored, skill, directory);
         const report = await scanSkillSecurity(directory);
         if (report.riskLevel !== 'safe') throw new DistillationError(DistillationErrorCode.Security);
       }

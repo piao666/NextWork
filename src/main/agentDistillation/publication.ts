@@ -5,7 +5,6 @@ import { DistillationErrorCode, DistillationWorkflow, initialProfileSchema, PROF
 import type { AgentManager } from '../agentManager';
 import type { BindCreatedAgent } from '../im/agentCreationBindings';
 import { checkCancelled, DistillationError } from './errors';
-import { knowledgeFiles, validateKnowledgeSources, verifyKnowledgeFiles } from './knowledgeReferences';
 import { type AgentProfileService,composeAgentsContent, editableAgentsContent } from './profileService';
 import { assertSafePath, writeProfileText } from './safeFiles';
 import type { DistillationStore, StoredJob } from './store';
@@ -33,7 +32,6 @@ export async function publishDistillation(stored: StoredJob, signal: AbortSignal
   assertActive();
   if (stored.published) return;
   const artifacts = stored.artifacts!;
-  validateKnowledgeSources(stored, deps.sourceRoot);
   const files = { ...artifacts.files };
   const initialProfile = initialProfileSchema.parse(stored.input.initialProfile ?? {});
   for (const file of PROFILE_FILES) {
@@ -45,16 +43,15 @@ export async function publishDistillation(stored: StoredJob, signal: AbortSignal
   if (existing && !stored.publicationPending) throw new DistillationError(DistillationErrorCode.Conflict);
   const workspace = deps.workspace(stored.job.agentId);
   const entries = [
-    ...PROFILE_FILES.map(file => ({ filePath: path.join(workspace, file), content: files[file], agents: file === ProfileFile.Agents, exact: false })),
-    ...artifacts.skills.map(skill => ({ filePath: path.join(deps.skillRoot, skill.id, 'SKILL.md'), content: skill.content, agents: false, exact: false })),
-    ...artifacts.skills.flatMap(skill => knowledgeFiles(stored, skill).map(file => ({ filePath: path.join(deps.skillRoot, skill.id, file.name), content: file.content, agents: false, exact: true }))),
+    ...PROFILE_FILES.map(file => ({ filePath: path.join(workspace, file), content: files[file], agents: file === ProfileFile.Agents })),
+    ...artifacts.skills.map(skill => ({ filePath: path.join(deps.skillRoot, skill.id, 'SKILL.md'), content: skill.content, agents: false })),
   ];
   for (const entry of entries) {
     assertSafePath(entry.filePath);
     if (fs.existsSync(entry.filePath)) {
       const previous = fs.readFileSync(entry.filePath, 'utf8');
       const current = entry.agents ? editableAgentsContent(previous) : previous;
-      if (entry.exact ? current !== entry.content : current.trimEnd() !== entry.content.trimEnd()) throw new DistillationError(DistillationErrorCode.Conflict);
+      if (current.trimEnd() !== entry.content.trimEnd()) throw new DistillationError(DistillationErrorCode.Conflict);
       if (entry.agents) entry.content = composeAgentsContent(entry.content, previous);
     }
   }
@@ -85,14 +82,12 @@ export async function publishDistillation(stored: StoredJob, signal: AbortSignal
     for (const skill of artifacts.skills) {
       if (skill.assets?.length && !deps.sourceRoot) throw new DistillationError(DistillationErrorCode.PublishFailed);
       if (deps.sourceRoot) copySkillAssets(skill, stored.job.files, deps.sourceRoot, path.join(deps.skillRoot, skill.id));
-      verifyKnowledgeFiles(stored, skill, path.join(deps.skillRoot, skill.id));
     }
     assertActive();
     deps.agents.updateAgent(stored.job.agentId, { enabled: true });
     if (stored.input.imBindings?.length) rollbackBindings = deps.bindIM!(stored.job.agentId, stored.input.imBindings);
     if (!(await deps.sync()).success) throw new DistillationError(DistillationErrorCode.PublishFailed);
     assertActive();
-    for (const skill of artifacts.skills) verifyKnowledgeFiles(stored, skill, path.join(deps.skillRoot, skill.id));
     const profile = deps.profiles.read(stored.job.agentId);
     if (PROFILE_FILES.some(file => profile.files[file].trim() !== files[file].trim())) throw new DistillationError(DistillationErrorCode.PublishFailed);
     deps.transaction(() => {
