@@ -2441,22 +2441,19 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
                     ? { value: editedSystemPrompt, onChange: setEditedSystemPrompt, limit: 3000, placeholder: i18nService.t('employeeDistillSoulDefault') }
                     : { value: editedUserInfo, onChange: setEditedUserInfo, limit: 4000, placeholder: i18nService.t('employeeDistillUserDefault') };
               return (
-                <>
-                  <AgentProfileMarkdownEditor
-                    key={`${agent.id}:${settingsSubTab}`}
-                    value={config.value}
-                    disabled={saving || profileSnapshot?.agentId !== agent.id}
-                    onChange={config.onChange}
-                    label={i18nService.t(settingsSubTab === 'role' ? 'employeeDistillRole'
-                      : settingsSubTab === 'identity' ? 'employeeDistillIdentity'
-                        : settingsSubTab === 'soul' ? 'employeeDistillSoul' : 'employeeDistillUser')}
-                    placeholder={config.placeholder}
-                    maxLength={config.limit}
-                  />
-                  <div className="employee-settings-count">
-                    {config.value.length}/{config.limit}
-                  </div>
-                </>
+                <AgentProfileMarkdownEditor
+                  key={`${agent.id}:${settingsSubTab}`}
+                  value={config.value}
+                  disabled={saving || profileSnapshot?.agentId !== agent.id}
+                  onChange={config.onChange}
+                  label={i18nService.t(settingsSubTab === 'role' ? 'employeeDistillRole'
+                    : settingsSubTab === 'identity' ? 'employeeDistillIdentity'
+                      : settingsSubTab === 'soul' ? 'employeeDistillSoul' : 'employeeDistillUser')}
+                  placeholder={config.placeholder}
+                  maxLength={config.limit}
+                  employeeAppearance
+                  showCharacterCount
+                />
               );
             })()}
           </div>

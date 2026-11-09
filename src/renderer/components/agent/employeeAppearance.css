@@ -625,6 +625,35 @@
   font-weight: 500;
 }
 
+@container employee-page (max-width: 760px) {
+  .employee-settings-switch {
+    width: 240px;
+    gap: 0;
+  }
+
+  .employee-settings-switch button:nth-child(1) {
+    width: 76px;
+    padding-right: 10px;
+    padding-left: 10px;
+    border-radius: 6px;
+  }
+
+  .employee-settings-switch button:nth-child(2),
+  .employee-settings-switch button:nth-child(3) {
+    width: 48px;
+    padding-right: 10px;
+    padding-left: 10px;
+    border-radius: 6px;
+  }
+
+  .employee-settings-switch button:nth-child(4) {
+    width: 62px;
+    padding-right: 10px;
+    padding-left: 10px;
+    border-radius: 6px;
+  }
+}
+
 .dark .employee-settings-switch button[aria-pressed='true'] {
   background: var(--lobster-surface);
   color: var(--lobster-foreground);

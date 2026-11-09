@@ -13,10 +13,12 @@ export const EmployeeIconName = {
   Retry: 'icon-NW_icon_zaishiyici',
   Close: 'icon-NC_icon_guanbi',
   Upload: 'icon-NW_icon_shangchuanwenjian',
+  SettingsEdit: 'icon-NW_icon_shedingbianji',
+  Preview: 'icon-NW_icon_yulan',
 } as const;
 export type EmployeeIconName = typeof EmployeeIconName[keyof typeof EmployeeIconName];
 
-export const EMPLOYEE_ICON_URL = 'https://at.alicdn.com/t/c/font_5158110_6iaod1p4j4j.js';
+export const EMPLOYEE_ICON_URL = 'https://at.alicdn.com/t/c/font_5158110_12nkywf5xbxa.js';
 
 export interface EmployeeIconData {
   viewBox: string;
