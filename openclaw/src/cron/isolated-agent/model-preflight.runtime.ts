@@ -22,6 +22,17 @@ const PREFLIGHT_TIMEOUT_RETRY_MS = 6_000;
 // window: every later scheduled run in that window would fast-fail without a
 // probe. Reachability failures (connection refused et al.) stay cached.
 const PREFLIGHT_TIMEOUT_CACHE_TTL_MS = 5_000;
+// Gateway startup can stall the event loop for minutes (config sync, legacy
+// state migration, plugin bootstrap). When it does, the deadline timer fires
+// far past its budget too, so a timeout says nothing about the local endpoint:
+// measured startup starvation in the field reached 215s against a 2.5s budget.
+// Raising the budget cannot fix that. Both probes being starved therefore
+// yields "unknown", which is treated as reachable so the occurrence runs and
+// reports the real model error — instead of skipping it and caching a verdict
+// that fast-fails every sibling job in the same startup window. The starvation
+// threshold matches utils/fetch-timeout.ts:
+// timerDelayMs >= Math.max(1000, timeoutMs * 0.5).
+const PREFLIGHT_STARVED_CACHE_TTL_MS = 10_000;
 const MAX_PREFLIGHT_ERROR_CAUSE_DEPTH = 8;
 const MAX_PREFLIGHT_ERROR_CHARS = 1_000;
 
@@ -41,12 +52,23 @@ export type CronModelProviderPreflightResult =
 
 type EndpointPreflightResult =
   | { status: "available" }
+  /**
+   * Both probes overshot their deadlines by more than the starvation threshold,
+   * so the endpoint's health is unknown rather than proven bad. Callers treat it
+   * as reachable: the run starts and the runner reports the real model error.
+   */
+  | { status: "starved" }
   | {
       status: "unavailable";
       error: unknown;
       /** Budget the failing probe ran under; widths differ on the retry path. */
       timeoutMs: number;
     };
+
+/** Outcome of one reachability probe, including how late its own deadline fired. */
+type EndpointProbeOutcome =
+  | { status: "reachable"; elapsedMs: number }
+  | { status: "failed"; error: unknown; elapsedMs: number; timeoutMs: number };
 
 type CachedEndpointPreflightResult = {
   checkedAtMs: number;
@@ -196,27 +218,49 @@ async function probeLocalProviderEndpoint(params: {
   api: PreflightApi;
   baseUrl: string;
   timeoutMs: number;
-}): Promise<void> {
-  const { response, release } = await fetchWithSsrFGuard({
-    url: buildProbeUrl(params.api, params.baseUrl),
-    init: { method: "GET" },
-    policy: buildLocalProviderSsrFPolicy(params.baseUrl),
-    timeoutMs: params.timeoutMs,
-    auditContext: "cron-model-provider-preflight",
-  });
+}): Promise<EndpointProbeOutcome> {
+  const startedAtMs = Date.now();
   try {
-    // Any HTTP response means the local endpoint is alive. Auth/model errors
-    // still belong to the normal model runner where fallback and diagnostics
-    // have the full provider context.
-    void response.status;
-  } finally {
-    // Captured responses can tee their body, so awaiting branch cancellation
-    // would hang the cron probe; start cancellation before closing the agent.
-    if (!response.bodyUsed) {
-      void response.body?.cancel().catch(() => undefined);
+    const { response, release } = await fetchWithSsrFGuard({
+      url: buildProbeUrl(params.api, params.baseUrl),
+      init: { method: "GET" },
+      policy: buildLocalProviderSsrFPolicy(params.baseUrl),
+      timeoutMs: params.timeoutMs,
+      auditContext: "cron-model-provider-preflight",
+    });
+    try {
+      // Any HTTP response means the local endpoint is alive. Auth/model errors
+      // still belong to the normal model runner where fallback and diagnostics
+      // have the full provider context.
+      void response.status;
+    } finally {
+      // Captured responses can tee their body, so awaiting branch cancellation
+      // would hang the cron probe; start cancellation before closing the agent.
+      if (!response.bodyUsed) {
+        void response.body?.cancel().catch(() => undefined);
+      }
+      await release();
     }
-    await release();
+    return { status: "reachable", elapsedMs: Math.max(0, Date.now() - startedAtMs) };
+  } catch (error) {
+    return {
+      status: "failed",
+      error,
+      elapsedMs: Math.max(0, Date.now() - startedAtMs),
+      timeoutMs: params.timeoutMs,
+    };
   }
+}
+
+/**
+ * Reports whether the probe's deadline timer itself slipped, which means the
+ * gateway event loop stalled rather than the endpoint staying silent. Same
+ * threshold as utils/fetch-timeout.ts so operators see one definition of
+ * starvation across the engine.
+ */
+function isStarvedProbeDeadline(outcome: { elapsedMs: number; timeoutMs: number }): boolean {
+  const timerDelayMs = outcome.elapsedMs - outcome.timeoutMs;
+  return timerDelayMs >= Math.max(1_000, outcome.timeoutMs * 0.5);
 }
 
 /** Checks local model-provider reachability before a scheduled cron run starts. */
@@ -244,7 +288,7 @@ export async function preflightCronModelProvider(params: {
   if (cached && nowMs - cached.checkedAtMs < cached.ttlMs) {
     // Cache by endpoint, not model: this probe only verifies local server
     // reachability, while model availability is handled by the runner.
-    if (cached.result.status === "available") {
+    if (cached.result.status === "available" || cached.result.status === "starved") {
       return { status: "available" };
     }
     return buildUnavailableResult({
@@ -258,36 +302,50 @@ export async function preflightCronModelProvider(params: {
   }
 
   let result: EndpointPreflightResult;
-  try {
-    await probeLocalProviderEndpoint({ api, baseUrl, timeoutMs: PREFLIGHT_TIMEOUT_MS });
+  const first = await probeLocalProviderEndpoint({
+    api,
+    baseUrl,
+    timeoutMs: PREFLIGHT_TIMEOUT_MS,
+  });
+  if (first.status === "reachable") {
     result = { status: "available" };
-  } catch (error) {
-    if (isPreflightDeadlineError(error)) {
-      // The deadline timer itself can be starved by gateway startup work while
-      // the endpoint is healthy; retry once with a wider budget before failing.
+  } else if (!isPreflightDeadlineError(first.error)) {
+    // Connection refused and friends are real endpoint verdicts; keep them.
+    result = { status: "unavailable", error: first.error, timeoutMs: PREFLIGHT_TIMEOUT_MS };
+  } else {
+    // The deadline timer itself can be starved by gateway startup work while
+    // the endpoint is healthy; retry once with a wider budget before failing.
+    logDebug(
+      `cron model preflight deadline reached after ${first.elapsedMs}ms (budget ${first.timeoutMs}ms); retrying with an extended ${PREFLIGHT_TIMEOUT_RETRY_MS}ms budget at ${buildProbeUrl(api, baseUrl)}`,
+    );
+    const retry = await probeLocalProviderEndpoint({
+      api,
+      baseUrl,
+      timeoutMs: PREFLIGHT_TIMEOUT_RETRY_MS,
+    });
+    if (retry.status === "reachable") {
+      result = { status: "available" };
+    } else if (isPreflightDeadlineError(retry.error) && isStarvedProbeDeadline(retry)) {
+      // The wider budget was overshot by more than the starvation threshold as
+      // well: the gateway event loop, not the endpoint, is what is unavailable.
+      // Skipping the run here would bury the real model error behind a health
+      // verdict every sibling job in this startup window would then inherit.
+      result = { status: "starved" };
       logDebug(
-        `cron model preflight deadline reached; retrying with an extended ${PREFLIGHT_TIMEOUT_RETRY_MS}ms budget at ${buildProbeUrl(api, baseUrl)}`,
+        `cron model preflight deadline starved at ${buildProbeUrl(api, baseUrl)} on retry (elapsed ${retry.elapsedMs}ms for a ${retry.timeoutMs}ms budget); treating the endpoint as reachable for this run`,
       );
-      try {
-        await probeLocalProviderEndpoint({
-          api,
-          baseUrl,
-          timeoutMs: PREFLIGHT_TIMEOUT_RETRY_MS,
-        });
-        result = { status: "available" };
-      } catch (retryError) {
-        result = { status: "unavailable", error: retryError, timeoutMs: PREFLIGHT_TIMEOUT_RETRY_MS };
-      }
     } else {
-      result = { status: "unavailable", error, timeoutMs: PREFLIGHT_TIMEOUT_MS };
+      result = { status: "unavailable", error: retry.error, timeoutMs: PREFLIGHT_TIMEOUT_RETRY_MS };
     }
   }
   const ttlMs =
-    result.status === "unavailable" && isPreflightDeadlineError(result.error)
-      ? PREFLIGHT_TIMEOUT_CACHE_TTL_MS
-      : PREFLIGHT_CACHE_TTL_MS;
+    result.status === "starved"
+      ? PREFLIGHT_STARVED_CACHE_TTL_MS
+      : result.status === "unavailable" && isPreflightDeadlineError(result.error)
+        ? PREFLIGHT_TIMEOUT_CACHE_TTL_MS
+        : PREFLIGHT_CACHE_TTL_MS;
   preflightCache.set(cacheKey, { checkedAtMs: nowMs, result, ttlMs });
-  if (result.status === "available") {
+  if (result.status === "available" || result.status === "starved") {
     return { status: "available" };
   }
   return buildUnavailableResult({
