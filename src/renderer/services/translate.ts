@@ -34,6 +34,7 @@ import {
   isMostlyChinese,
   needsChineseTranslation,
 } from '../utils/textLanguage';
+import { lookupFixedTranslation } from './translateDictionary';
 import { authService } from './auth';
 import { modelCallCounter } from './modelCallCounter';
 
@@ -384,8 +385,18 @@ class TranslateService {
 
   /**
    * 直连 newapi chat completions，按候选模型依次试一个。
+   *
+   * 入口先查本地固定短语词典（translateDictionary，2026-11-09 兜底）：思维链
+   * 固定套话（"This seems fresh" 类，cron 轮高频复用）命中即返回、不发网络——
+   * 常态省一次模型调用，模型失效/未登录时这类句子也稳翻不漏。词典未命中的
+   * 自由文本才走在线模型。
    */
   private async requestChatTranslation(text: string): Promise<string | null> {
+    // 词典条目是我们自己维护的固定译文，不需要过 containsChinese 校验。
+    const fixed = lookupFixedTranslation(text);
+    if (fixed) {
+      return fixed;
+    }
     let config: Awaited<ReturnType<typeof authService.getNewapiConfig>> = null;
     try {
       config = await authService.getNewapiConfig();
