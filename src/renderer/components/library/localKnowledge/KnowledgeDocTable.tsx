@@ -67,6 +67,7 @@ const STATE_CLASS: Record<KnowledgeDocParseState, string> = {
 const STATUS_TIP_KEYS: Partial<Record<KnowledgeDocStatus, string>> = {
   [KnowledgeDocStatus.Review]: 'knowledgeDocStatusReviewTip',
   [KnowledgeDocStatus.Ready]: 'knowledgeDocStatusReadyTip',
+  [KnowledgeDocStatus.Stale]: 'knowledgeDocStaleTip',
 };
 
 export interface KnowledgeDocActions {
@@ -210,6 +211,16 @@ const StatusBadge: React.FC<{ status: KnowledgeDocStatus }> = ({ status }) => {
   );
 };
 
+/** 不同步徽标：本地内容更新过、天问端仍是旧版本；「解析」即覆盖重传。 */
+const StaleBadge: React.FC = () => (
+  <span
+    title={t('knowledgeDocStaleTip')}
+    className="inline-block whitespace-nowrap rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400"
+  >
+    {t('knowledgeDocStaleBadge')}
+  </span>
+);
+
 const AiTag: React.FC = () => (
   <span
     title={t('knowledgeDocAiTagTip')}
@@ -317,7 +328,12 @@ const ListRow: React.FC<RowProps> = ({ row, getLocation, busy, revealLabel, acti
         </div>
       </td>
       <td className="whitespace-nowrap px-3 py-2.5 text-secondary">{formatSize(getRowSize(row))}</td>
-      <td className="px-3 py-2.5"><StatusBadge status={row.status} /></td>
+      <td className="whitespace-nowrap px-3 py-2.5">
+        <span className="flex items-center gap-1.5">
+          {row.status === KnowledgeDocStatus.Stale && <StaleBadge />}
+          <StatusBadge status={row.status} />
+        </span>
+      </td>
       <td className="whitespace-nowrap px-3 py-2.5 tabular-nums text-secondary">{time ? formatLocalKbDateTime(time) : '—'}</td>
       <td className="w-10 px-1 py-2.5 text-right">
         <LocalKbMenu items={buildMenuItems(row, busy, revealLabel, actions)} widthPx={ROW_MENU_WIDTH_PX} />
@@ -348,7 +364,10 @@ const CardItem: React.FC<RowProps> = ({ row, getLocation, busy, revealLabel, act
           {isAgentRow(row) && <AiTag />}
         </div>
         <div className="flex items-center gap-1">
-          <StatusBadge status={row.status} />
+          <span className="flex items-center gap-1">
+            {row.status === KnowledgeDocStatus.Stale && <StaleBadge />}
+            <StatusBadge status={row.status} />
+          </span>
           <LocalKbMenu items={buildMenuItems(row, busy, revealLabel, actions)} widthPx={ROW_MENU_WIDTH_PX} className="!h-6 !w-6" />
         </div>
       </div>

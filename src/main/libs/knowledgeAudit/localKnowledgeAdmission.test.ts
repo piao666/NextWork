@@ -555,15 +555,34 @@ describe('audit to local knowledge admission', () => {
     expect(jobIds.every((jobId) => !store.getJob(jobId))).toBe(true);
   });
 
-  test('resubmitting a changed original preserves approval of its existing local copy', async () => {
+  test('resubmitting a changed original updates the admitted copy in place and requires a re-audit before upload', async () => {
     const source = write('note.md', '# 水果\n\n苹果很好吃。');
     const first = await run([source]);
-    const copyPath = store.getJob(first.jobIds[0])!.localFilePath;
+    const copyBefore = localKnowledge.getState().documents[0];
+    const copyPath = copyBefore.filePath;
     fs.writeFileSync(source, '# 旅行\n\n这里记录出游的见闻。');
-    await run([source]);
+    // 更新语义：命中已入库文档的来源文件且内容已变化 → 不再新建冲突检测任务，
+    // 库内副本就地更新（文档身份与分类不变），提交以 skipped 计数返回。
+    const second = await run([source]);
+    expect(second.batchId).toBe('');
+    expect(second.jobIds).toEqual([]);
+    expect(second.skippedCount).toBe(1);
+    const copyAfter = localKnowledge.getState().documents[0];
+    expect(copyAfter.id).toBe(copyBefore.id);
+    expect(fs.readFileSync(copyAfter.filePath, 'utf8')).toBe('# 旅行\n\n这里记录出游的见闻。');
     expect(store.getJob(first.jobIds[0])?.status).toBe(KnowledgeAuditStatus.ReadyForSelection);
+
+    // 旧任务的放行哈希是新内容更新前的字节：上传会被门禁拦下（HashChanged）。
     coordinator.setSelection(first.jobIds[0], true);
-    const result = await coordinator.uploadSelected({ batchId: first.batchId, fileIds: first.jobIds });
+    const blocked = await coordinator.uploadSelected({ batchId: first.batchId, fileIds: first.jobIds });
+    expect(blocked.results[0]).toMatchObject({ ok: false, errorCode: KnowledgeAuditErrorCode.HashChanged });
+    expect(upload).not.toHaveBeenCalled();
+
+    // 用户再次解析（提交库内副本）→ 重走冲突检测通过后上传新内容。
+    const reaudit = await run([copyPath]);
+    expect(reaudit.jobIds).toHaveLength(1);
+    coordinator.setSelection(reaudit.jobIds[0], true);
+    const result = await coordinator.uploadSelected({ batchId: reaudit.batchId, fileIds: reaudit.jobIds });
     expect(result.results[0].ok).toBe(true);
     expect(upload).toHaveBeenCalledWith(expect.anything(), copyPath);
   });
@@ -630,15 +649,20 @@ describe('audit to local knowledge admission', () => {
     expect(next.skippedCount).toBe(0);
   });
 
-  test.each([false, true])('a missing or changed local copy does not cause the source to be skipped (missing=%s)', async (missing) => {
+  test.each([false, true])('a damaged or missing local copy is repaired from the source instead of re-auditing (missing=%s)', async (missing) => {
+    // 新语义：副本是「来源事实内容的本地落地」，副本漂移/缺失 = 损坏态 →
+    // 更新分支用源内容覆盖/重建副本，静默修复，不再重跑一轮全量检测。
     const source = write('source.md', '# 内容\n\n已有文档。');
-    await run([source]);
+    const admitted = await run([source]);
+    expect(admitted.jobIds).toHaveLength(1);
     const copyPath = localKnowledge.getState().documents[0].filePath;
     if (missing) fs.unlinkSync(copyPath);
-    else fs.writeFileSync(copyPath, '# 已修改的本地副本');
-    const next = await coordinator.submitBatch({ filePaths: [source], sourceType: KnowledgeAuditSourceType.Manual });
-    expect(next.jobIds).toHaveLength(1);
-    expect(next.skippedCount).toBe(0);
+    else fs.writeFileSync(copyPath, '# 已被外部修改的本地副本');
+    const next = await run([source]);
+    expect(next.batchId).toBe('');
+    expect(next.jobIds).toEqual([]);
+    expect(next.skippedCount).toBe(1);
+    expect(fs.readFileSync(copyPath, 'utf8')).toBe('# 内容\n\n已有文档。');
   });
 
   test('changing only modification time does not prevent the unchanged source from being skipped', async () => {

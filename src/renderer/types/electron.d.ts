@@ -115,6 +115,7 @@ import type {
   KnowledgeAuditJobView,
   KnowledgeAuditResolveRequest,
   KnowledgeAuditSubmitBatchResponse,
+  KnowledgeStaleReuploadResponse,
   KnowledgeUploadBatchResult,
 } from '../../shared/knowledgeAudit/constants';
 import type {
@@ -1028,6 +1029,7 @@ interface IElectronAPI {
     resolve: (request: KnowledgeAuditResolveRequest) => Promise<{ success: boolean; message?: string }>;
     selectUploads: (request: { batchId: string; selections: Array<{ jobId: string; selected: boolean }> }) => Promise<{ success: boolean }>;
     uploadSelected: (request: { batchId: string; fileIds: string[] }) => Promise<KnowledgeUploadBatchResult>;
+    reuploadStale: (request: { filePaths: string[] }) => Promise<KnowledgeStaleReuploadResponse>;
     addToLocal: (request: { batchId: string; fileIds: string[] }) => Promise<KnowledgeUploadBatchResult>;
     retry: (jobId: string) => Promise<{ success: boolean; message?: string }>;
     cancel: (jobId: string) => Promise<{ success: boolean; message?: string }>;

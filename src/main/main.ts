@@ -606,7 +606,7 @@ import {
 } from './libs/systemProxy';
 import { isBlankPngBuffer } from './libs/thumbnailBlankDetect';
 import { createTianwenAutoConnector } from './libs/tianwen/tianwenAutoConnect';
-import { uploadFileToKb } from './libs/tianwen/tianwenClient';
+import { deleteKbDocument, uploadFileToKb } from './libs/tianwen/tianwenClient';
 import { getTianwenConfig } from './libs/tianwen/tianwenConfigStore';
 import { migrateLegacyUserDataToCurrentApp } from './libs/userDataMigration';
 import { getLogFilePath, getRecentMainLogEntries, initLogger } from './logger';
@@ -19458,6 +19458,8 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       getOwnerScope: getCurrentOwnerAccountKey,
       getTianwenConfig: () => getTianwenConfig(getStore(), getCurrentOwnerAccountKey()),
       uploadFileToKb,
+      // 覆盖重传：新内容上传成功后删除天问端旧版本（失败仅告警，不回滚）。
+      deleteFileFromKb: deleteKbDocument,
       notifyChanged: emitKnowledgeAuditChanged,
       // 模型结构化裁决（§10.4）：复用 NextWork 已配置模型；配置不可用时
       // client 返回 null，协调器自动降级纯规则（§18）。

@@ -330,4 +330,59 @@ describe('knowledge audit handlers', () => {
       })),
     });
   });
+
+  test('listing marks uploaded jobs stale when the local copy drifted past the uploaded hash', () => {
+    const job = createJob();
+    store.updateJob(job.jobId, { status: KnowledgeAuditStatus.Uploaded, fileHash: 'hash-v1' });
+    store.markAdmitted(job.jobId, 'doc-1', '/library/test.md');
+    store.markUploaded(job.jobId, 'cloud-1');
+    // 事实缓存行：内容已是 v2，但云端还是 v1 → 不同步。
+    store.saveLocalDocument({
+      fileId: 'row-1',
+      ownerScope: 'owner',
+      filePath: '/library/test.md',
+      fileName: 'test.md',
+      fileHash: 'hash-v2',
+      knowledge: {
+        fileId: 'row-1', summary: 's', keywords: [], entities: [], claims: [],
+        extractionMode: 'rules', extractionConfidence: 0.6, extractedAt: 1,
+      },
+      uploaded: true,
+      tianwenDocumentId: 'cloud-1',
+      uploadedFileHash: 'hash-v1',
+    });
+
+    const jobs = getHandler(KnowledgeAuditIpc.List)({}, {}) as Array<{ stale?: boolean }>;
+    expect(jobs.find((j) => 'stale' in j && j.stale)).toBeDefined();
+    const detail = getHandler(KnowledgeAuditIpc.Get)({}, job.jobId) as { stale?: boolean };
+    expect(detail?.stale).toBe(true);
+
+    // 覆盖重传完成后（行 hash 追上上传 hash），stale 复原。
+    store.markDocumentUploaded('row-1', 'cloud-2', 'hash-v2');
+    const fresh = getHandler(KnowledgeAuditIpc.List)({}, {}) as Array<{ stale?: boolean }>;
+    expect(fresh.every((j) => !j.stale)).toBe(true);
+  });
+
+  test('ReuploadStale delegates to the coordinator and fails per file when it is unavailable', async () => {
+    const request = { filePaths: ['/library/a.md'] };
+    const response = { results: [{ filePath: '/library/a.md', state: 'uploaded', ok: true }] };
+    const reuploadStaleDocuments = vi.fn().mockResolvedValue(response);
+    handle.mockClear();
+    registerKnowledgeAuditHandlers({
+      getCoordinator: () => ({ reuploadStaleDocuments } as unknown as KnowledgeAuditCoordinator),
+      getAuditStore: () => store, getOwnerScope: () => 'owner',
+    });
+    await expect(getHandler(KnowledgeAuditIpc.ReuploadStale)({}, request)).resolves.toEqual(response);
+    expect(reuploadStaleDocuments).toHaveBeenCalledExactlyOnceWith(request);
+
+    handle.mockClear();
+    registerKnowledgeAuditHandlers({
+      getCoordinator: () => null, getAuditStore: () => store, getOwnerScope: () => 'owner',
+    });
+    await expect(getHandler(KnowledgeAuditIpc.ReuploadStale)({}, request)).resolves.toEqual({
+      results: request.filePaths.map((filePath) => ({
+        filePath, state: 'failed', ok: false, message: 'Coordinator not ready',
+      })),
+    });
+  });
 });

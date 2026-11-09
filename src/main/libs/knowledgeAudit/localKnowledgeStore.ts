@@ -90,7 +90,9 @@ export const initializeKnowledgeAuditTables = (db: Database.Database): void => {
         uploaded INTEGER NOT NULL DEFAULT 0,
         tianwen_document_id TEXT,
         extracted_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
+        updated_at INTEGER NOT NULL,
+        -- 上传到天问时该文件的完整内容哈希；与 file_hash 不一致 = 云端是旧版（不同步）
+        uploaded_file_hash TEXT
       );
 
       CREATE INDEX IF NOT EXISTS idx_ka_docs_scope
@@ -176,6 +178,12 @@ export const initializeKnowledgeAuditTables = (db: Database.Database): void => {
     }
     if (!documentColumns.some((column) => column.name === 'extraction_confidence')) {
       db.exec('ALTER TABLE knowledge_local_documents ADD COLUMN extraction_confidence REAL NOT NULL DEFAULT 0.6');
+    }
+    // 文档更新语义：补 uploaded_file_hash 列。已上传行的云端内容就是上传时的 file_hash，
+    // 直接回填；缺失时视为“云端内容未知”，不参与不同步判定。
+    if (!documentColumns.some((column) => column.name === 'uploaded_file_hash')) {
+      db.exec('ALTER TABLE knowledge_local_documents ADD COLUMN uploaded_file_hash TEXT');
+      db.exec('UPDATE knowledge_local_documents SET uploaded_file_hash = file_hash WHERE uploaded = 1');
     }
     // Legacy mirrored upserts replaced the payload but kept the original directional IDs.
     // Only repair unresolved batch peers with distinct names proving the reverse direction.
@@ -278,6 +286,8 @@ export interface HistoryDocumentRow {
   knowledge: LocalDocumentKnowledge;
   uploaded: boolean;
   tianwenDocumentId?: string;
+  /** 上传到天问时的内容哈希；与 fileHash 不一致 = 云端是旧版。 */
+  uploadedFileHash?: string;
 }
 
 export interface SaveLocalDocumentInput {
@@ -294,6 +304,8 @@ export interface SaveLocalDocumentInput {
   knowledge: LocalDocumentKnowledge;
   uploaded?: boolean;
   tianwenDocumentId?: string;
+  /** 覆盖保留的上传状态对应的内容哈希（已上传文档刷新事实时结转）。 */
+  uploadedFileHash?: string;
 }
 
 export interface HistoryScope {
@@ -559,8 +571,8 @@ export class KnowledgeAuditStore {
           file_path, file_name, file_hash, file_mtime_ms, title,
           summary, keywords_json, entities_json, claims_json,
           extraction_mode, extraction_confidence,
-          uploaded, tianwen_document_id, extracted_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          uploaded, tianwen_document_id, uploaded_file_hash, extracted_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(file_id) DO UPDATE SET
           owner_scope = excluded.owner_scope,
           tenant_id = excluded.tenant_id,
@@ -578,6 +590,7 @@ export class KnowledgeAuditStore {
           extraction_confidence = excluded.extraction_confidence,
           uploaded = excluded.uploaded,
           tianwen_document_id = excluded.tianwen_document_id,
+          uploaded_file_hash = COALESCE(excluded.uploaded_file_hash, knowledge_local_documents.uploaded_file_hash),
           updated_at = excluded.updated_at`,
       )
       .run(
@@ -598,6 +611,7 @@ export class KnowledgeAuditStore {
         input.knowledge.extractionConfidence,
         input.uploaded ? 1 : 0,
         input.tianwenDocumentId ?? null,
+        input.uploadedFileHash ?? null,
         input.knowledge.extractedAt,
         timestamp,
       );
@@ -648,6 +662,60 @@ export class KnowledgeAuditStore {
       )
       .get(ownerScope, fileHash) as Record<string, unknown> | undefined;
     return row ? this.toHistoryRow(row) : undefined;
+  }
+
+  /**
+   * 按精确路径查该文档当前的历史事实缓存行（同路径只留最新一份）。
+   * 已入库文档的库内副本路径是稳定身份；覆盖重传用它找云端旧文档句柄。
+   * scope 可选：提交去重口径的**严格**隔离键匹配（与 excludeUnchangedAdmittedFiles
+   * 对 job.tenantId/knowledgeBaseId 的严格相等一致）—— NULL 历史行不算跨 scope 可用；
+   * 比较阶段取事实请用 listHistoryDocuments 的宽松口径（OR IS NULL）。
+   */
+  findHistoryDocumentByPath(
+    ownerScope: string,
+    filePath: string,
+    scope?: Pick<HistoryScope, 'tenantId' | 'knowledgeBaseId'>,
+  ): HistoryDocumentRow | undefined {
+    const clauses = ['owner_scope = ?', 'file_path = ?'];
+    const values: unknown[] = [ownerScope, filePath];
+    if (scope) {
+      clauses.push('tenant_id IS ?');
+      values.push(scope.tenantId ?? null);
+      clauses.push('knowledge_base_id IS ?');
+      values.push(scope.knowledgeBaseId ?? null);
+    }
+    const row = this.db
+      .prepare(
+        `SELECT * FROM knowledge_local_documents
+         WHERE ${clauses.join(' AND ')}
+         ORDER BY updated_at DESC LIMIT 1`,
+      )
+      .get(...values) as Record<string, unknown> | undefined;
+    return row ? this.toHistoryRow(row) : undefined;
+  }
+
+  /**
+   * 删除一批历史缓存行留下的关系与决策足迹（不删缓存行本身，也不碰任务行）。
+   * 事实被刷新替换后，引用旧内容 file_id 的冲突记录随之失效：不清理会让旧服务
+   * 半径的 relation 挂在新行身外，审核面板出现指向已不存在的旧事实的阻断。
+   */
+  deleteHistoryFootprints(fileIds: string[], ownerScope: string): number {
+    if (fileIds.length === 0) return 0;
+    const placeholders = fileIds.map(() => '?').join(',');
+    this.db.transaction(() => {
+      this.db
+        .prepare(
+          `DELETE FROM knowledge_audit_relations
+           WHERE owner_scope = ? AND (left_file_id IN (${placeholders}) OR right_file_id IN (${placeholders}))`,
+        )
+        .run(ownerScope, ...fileIds, ...fileIds);
+      this.db
+        .prepare(
+          `DELETE FROM knowledge_audit_actions WHERE owner_scope = ? AND file_id IN (${placeholders})`,
+        )
+        .run(ownerScope, ...fileIds);
+    })();
+    return fileIds.length;
   }
 
   /** 删除一条本地历史缓存（只删本地事实，不影响天问文档）。 */
@@ -711,13 +779,18 @@ export class KnowledgeAuditStore {
     return true;
   }
 
-  /** 上传成功后仅更新文档缓存的上传状态，不覆盖已提取事实。 */
-  markDocumentUploaded(fileId: string, tianwenDocumentId?: string): void {
+  /**
+   * 上传成功后仅更新文档缓存的上传状态，不覆盖已提取事实。
+   * uploadedFileHash 为本次上传的完整内容哈希；缺省时保留既有值（COALESCE）。
+   */
+  markDocumentUploaded(fileId: string, tianwenDocumentId?: string, uploadedFileHash?: string): void {
     this.db
       .prepare(
-        'UPDATE knowledge_local_documents SET uploaded = 1, tianwen_document_id = ?, updated_at = ? WHERE file_id = ?',
+        `UPDATE knowledge_local_documents
+         SET uploaded = 1, tianwen_document_id = ?, uploaded_file_hash = COALESCE(?, uploaded_file_hash), updated_at = ?
+         WHERE file_id = ?`,
       )
-      .run(tianwenDocumentId ?? null, now(), fileId);
+      .run(tianwenDocumentId ?? null, uploadedFileHash ?? null, now(), fileId);
   }
 
   // —— relations ——
@@ -920,6 +993,7 @@ export class KnowledgeAuditStore {
       knowledge,
       uploaded: Boolean(row.uploaded),
       tianwenDocumentId: row.tianwen_document_id === null ? undefined : (row.tianwen_document_id as string | undefined),
+      uploadedFileHash: row.uploaded_file_hash === null ? undefined : (row.uploaded_file_hash as string | undefined),
     };
   }
 

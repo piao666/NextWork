@@ -43,6 +43,8 @@ export const KnowledgeAuditIpc = {
   Cancel: 'knowledgeAudit:cancel',
   /** 删除任务及其全部本地痕迹（本地入库列表的“删除”）。 */
   DeleteJob: 'knowledgeAudit:deleteJob',
+  /** 覆盖重传：本地内容已更新、天问端是旧版的文档，重检后上传并替换天问端旧文档。 */
+  ReuploadStale: 'knowledgeAudit:reuploadStale',
   /** 主进程 → 渲染进程的状态变更推送。 */
   Changed: 'knowledgeAudit:changed',
 } as const;
@@ -429,6 +431,12 @@ export interface KnowledgeAuditSubmitBatchResponse {
   jobIds: string[];
   /** Same-path sources whose content is unchanged and still present in local knowledge. */
   skippedCount?: number;
+  /**
+   * Submissions resolved as overwrite re-uploads: the document was already
+   * uploaded to Tianwen and arrived with newer content, so a Delete-old +
+   * upload-new chain was scheduled instead of creating audit jobs.
+   */
+  overwritingCount?: number;
   /** Unsupported inputs ignored silently before task creation. */
   ignoredCount?: number;
 }
@@ -523,6 +531,11 @@ export interface KnowledgeAuditJobView {
   selected: boolean;
   uploaded: boolean;
   tianwenDocumentId?: string;
+  /**
+   * 天问端内容已落后于本地：库内副本内容更新过、但云端还是上传时的旧版本。
+   * 覆盖重传（ReuploadStale）以该标记为入口，上传即删除云端旧文档。
+   */
+  stale?: boolean;
   /** 检测范围因预算或覆盖率被截断，结果可能不完整（开发方案 §9.3）。 */
   detectionTruncated?: boolean;
   errorCode?: string;
@@ -554,6 +567,30 @@ export interface KnowledgeUploadResultItem {
 export interface KnowledgeUploadBatchResult {
   batchId: string;
   results: KnowledgeUploadResultItem[];
+}
+
+/** 覆盖重传每条文档的终态。 */
+export const KnowledgeStaleReuploadState = {
+  /** 已上传新内容并替换了天问端旧文档。 */
+  Uploaded: 'uploaded',
+  /** 重检发现待处理冲突，已留在冲突检查里，处理后再点一次即可。 */
+  NeedsReview: 'needs_review',
+  /** 配置、文件或网络原因失败。 */
+  Failed: 'failed',
+} as const;
+export type KnowledgeStaleReuploadState = (typeof KnowledgeStaleReuploadState)[keyof typeof KnowledgeStaleReuploadState];
+
+/** 覆盖重传单条结果。 */
+export interface KnowledgeStaleReuploadResultItem {
+  filePath: string;
+  state: KnowledgeStaleReuploadState;
+  ok: boolean;
+  message?: string;
+}
+
+/** 覆盖重传（ReuploadStale）返回。 */
+export interface KnowledgeStaleReuploadResponse {
+  results: KnowledgeStaleReuploadResultItem[];
 }
 
 /** 主进程 → 渲染进程变更推送载荷。 */

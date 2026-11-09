@@ -262,6 +262,41 @@ describe('adding documents', () => {
   });
 });
 
+describe('updating document content from source', () => {
+  test('overwrites the copy in place, keeps identity and placement, and skips unchanged bytes', () => {
+    const src = tmpDir('localkb-src-');
+    const [a] = writeSources(src, { 'a.md': '第一版内容' });
+    const h = makeService();
+    h.service.addFiles([a]);
+    const original = docByName(h, 'a.md');
+    const originalHash = original.contentHash;
+    h.service.moveDocument(original.id, null, '日常整理');
+    const eventAfterMove = docByName(h, 'a.md').eventId;
+    expect(eventAfterMove).toBeTruthy();
+
+    // 未变化的内容：no-op，不推送。
+    const changesBefore = h.changes();
+    expect(h.service.updateDocumentContentFromSource(original.id, a)).toBeNull();
+    expect(h.changes()).toBe(changesBefore);
+
+    fs.writeFileSync(a, '第二版内容，与第一版不同。');
+    const updated = h.service.updateDocumentContentFromSource(original.id, a);
+    expect(updated).not.toBeNull();
+    expect(updated?.id).toBe(original.id); // 身份不变 → 分类不被破坏
+    expect(fs.readFileSync(updated!.filePath, 'utf8')).toBe('第二版内容，与第一版不同。');
+    const after = docByName(h, 'a.md');
+    expect(after.eventId).toBe(eventAfterMove);
+    expect(after.contentHash).not.toBe(originalHash);
+    expect(after.sizeBytes).toBe(fs.statSync(a).size);
+    expect(h.changes()).toBeGreaterThan(changesBefore);
+
+    // 未知文档与缺失来源：no-op。
+    expect(h.service.updateDocumentContentFromSource('missing', a)).toBeNull();
+    expect(h.service.updateDocumentContentFromSource(original.id, path.join(src, 'gone.md'))).toBeNull();
+    expect(h.service.updateDocumentContentFromSource(original.id, src)).toBeNull();
+  });
+});
+
 describe('removing documents', () => {
   test('deletes the copy, drops empty folders and reports unknown ids', async () => {
     const src = tmpDir('localkb-src-');

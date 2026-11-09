@@ -11,6 +11,9 @@ export function knowledgeAuditSubmitMessage(
   if (result.batchId && result.jobIds.length > 0) {
     messages.push(t(submittedKey).replace('{count}', String(result.jobIds.length)));
   }
+  if ((result.overwritingCount ?? 0) > 0) {
+    messages.push(t('knowledgeAuditOverwriteStarted').replace('{count}', String(result.overwritingCount)));
+  }
   if ((result.skippedCount ?? 0) > 0) {
     messages.push(t('knowledgeAuditSkippedUnchanged').replace('{count}', String(result.skippedCount)));
   }

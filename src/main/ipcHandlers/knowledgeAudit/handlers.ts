@@ -20,6 +20,8 @@ import {
   KnowledgeAuditStatus,
   type KnowledgeAuditSubmitBatchRequest,
   type KnowledgeRelationView,
+  type KnowledgeStaleReuploadResultItem,
+  KnowledgeStaleReuploadState,
 } from '../../../shared/knowledgeAudit/constants';
 import type { KnowledgeAuditCoordinator } from '../../libs/knowledgeAudit/knowledgeAuditCoordinator';
 import type { KnowledgeAuditStore } from '../../libs/knowledgeAudit/localKnowledgeStore';
@@ -36,6 +38,20 @@ function notifyChanged(payload: KnowledgeAuditChangedEvent): void {
   for (const window of BrowserWindow.getAllWindows()) {
     if (!window.isDestroyed()) window.webContents.send(KnowledgeAuditIpc.Changed, payload);
   }
+}
+
+/** 云端内容是否落后于本地：该文档路径的事实缓存行记录着上传时的内容哈希。 */
+function isDocumentStale(
+  store: KnowledgeAuditStore,
+  ownerScope: string,
+  job: { uploaded: boolean; localFilePath?: string; tenantId?: string; knowledgeBaseId?: string },
+): boolean {
+  if (!job.localFilePath) return false;
+  const row = store.findHistoryDocumentByPath(ownerScope, job.localFilePath, {
+    tenantId: job.tenantId,
+    knowledgeBaseId: job.knowledgeBaseId,
+  });
+  return Boolean(row?.uploaded && row.uploadedFileHash && row.uploadedFileHash !== row.fileHash);
 }
 
 export function registerKnowledgeAuditHandlers(deps: KnowledgeAuditHandlerDeps): void {
@@ -81,6 +97,7 @@ export function registerKnowledgeAuditHandlers(deps: KnowledgeAuditHandlerDeps):
       selected: job.selected,
       uploaded: job.uploaded,
       tianwenDocumentId: job.tianwenDocumentId,
+      stale: isDocumentStale(store, ownerScope, job),
       detectionTruncated: job.detectionTruncated,
       errorCode: job.errorCode,
       errorMessage: job.errorMessage,
@@ -138,6 +155,7 @@ export function registerKnowledgeAuditHandlers(deps: KnowledgeAuditHandlerDeps):
       selected: job.selected,
       uploaded: job.uploaded,
       tianwenDocumentId: job.tianwenDocumentId,
+      stale: isDocumentStale(store, getOwnerScope(), job),
       detectionTruncated: job.detectionTruncated,
       errorCode: job.errorCode,
       errorMessage: job.errorMessage,
@@ -191,6 +209,25 @@ export function registerKnowledgeAuditHandlers(deps: KnowledgeAuditHandlerDeps):
         };
       }
       return coordinator.uploadSelected(request);
+    },
+  );
+
+  // 覆盖重传（上传不动文案与入口，对“不同步”文档的语义 = 删旧 + 传新）。
+  ipcMain.handle(
+    KnowledgeAuditIpc.ReuploadStale,
+    async (_event, request: { filePaths: string[] }): Promise<{ results: KnowledgeStaleReuploadResultItem[] }> => {
+      const coordinator = getCoordinator();
+      if (!coordinator) {
+        return {
+          results: request.filePaths.map((filePath) => ({
+            filePath,
+            state: KnowledgeStaleReuploadState.Failed,
+            ok: false,
+            message: 'Coordinator not ready',
+          })),
+        };
+      }
+      return coordinator.reuploadStaleDocuments(request);
     },
   );
 

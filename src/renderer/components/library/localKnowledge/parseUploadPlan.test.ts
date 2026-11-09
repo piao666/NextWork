@@ -90,6 +90,20 @@ describe('planParseUploads', () => {
       [doc('done.md')],
       [job('j1', 'done.md', KnowledgeAuditStatus.Uploaded, { uploaded: true })],
     );
-    expect(plan).toMatchObject({ uploadCount: 0, toAudit: [], waiting: [] });
+    expect(plan).toMatchObject({ uploadCount: 0, reupload: [], toAudit: [], waiting: [] });
+  });
+
+  test('routes uploaded documents whose local copy was updated to overwrite re-upload', () => {
+    const plan = planParseUploads(
+      [doc('stale.md'), doc('synced.md')],
+      [
+        job('j1', 'stale.md', KnowledgeAuditStatus.Uploaded, { uploaded: true, stale: true }),
+        job('j2', 'synced.md', KnowledgeAuditStatus.Uploaded, { uploaded: true }),
+      ],
+    );
+    expect(plan.reupload.map((d) => d.name)).toEqual(['stale.md']);
+    expect(plan.uploadCount).toBe(0);
+    expect(plan.toAudit).toEqual([]);
+    expect(plan.waiting).toEqual([]);
   });
 });

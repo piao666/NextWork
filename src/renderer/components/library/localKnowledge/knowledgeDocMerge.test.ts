@@ -184,6 +184,23 @@ describe('status', () => {
     expect(latest.get('a.docx')?.jobId).toBe('new');
   });
 
+  test('an uploaded document whose copy drifted is Stale: unparsed tree, parse offered', () => {
+    const docs = [local('a', 'a.docx')];
+    const rows = buildLocalRows(docs, matchKnowledgeDocs(docs, [cloud('t1', 'a.docx')], [
+      job('a.docx', { localDocumentId: 'a', status: KnowledgeAuditStatus.Uploaded, uploaded: true, stale: true }),
+    ]));
+    expect(rows[0].status).toBe(KnowledgeDocStatus.Stale);
+    expect(getParseState(rows[0].status)).toBe(KnowledgeDocParseState.Unparsed);
+    expect(canDeepProcess(rows[0])).toBe(true);
+    expect(matchesDocFilter(rows[0], KnowledgeDocFilter.Unparsed)).toBe(true);
+    // 云端同步时保持已解析，不给解析入口。
+    const synced = buildLocalRows(docs, matchKnowledgeDocs(docs, [cloud('t2', 'a.docx')], [
+      job('a.docx', { localDocumentId: 'a', status: KnowledgeAuditStatus.Uploaded, uploaded: true }),
+    ]));
+    expect(synced[0].status).toBe(KnowledgeDocStatus.Completed);
+    expect(canDeepProcess(synced[0])).toBe(false);
+  });
+
   test('a resubmitted file shows its new job even before the new job starts', () => {
     const latest = getLatestAuditJobs([
       job('a.docx', { jobId: 'superseded', createdAt: 1, updatedAt: 7, status: KnowledgeAuditStatus.Failed, errorCode: 'hash_changed' }),

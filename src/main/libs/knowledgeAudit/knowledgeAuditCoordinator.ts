@@ -13,18 +13,22 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
+import type { LocalKbDocument } from '../../../shared/docClassify/constants';
 import {
   isBlockingRelation,
   KNOWLEDGE_AUDIT_PARSE_LIMITS,
   KNOWLEDGE_AUDIT_PARSER_VERSION,
   type KnowledgeAuditChangedEvent,
   KnowledgeAuditErrorCode,
-  type KnowledgeAuditSourceType,
+  KnowledgeAuditSourceType,
   type KnowledgeAuditStatus,
   KnowledgeAuditStatus as Status,
   type KnowledgeAuditSubmitBatchResponse,
   type KnowledgeConflictKeepChoice,
   type KnowledgeEvidenceView,
+  type KnowledgeStaleReuploadResponse,
+  type KnowledgeStaleReuploadResultItem,
+  KnowledgeStaleReuploadState,
   type KnowledgeUploadBatchResult,
   type KnowledgeUploadResultItem,
   type LocalDocumentKnowledge,
@@ -35,7 +39,11 @@ import {
   KNOWLEDGE_AUDIT_CONFIDENCE,
   KnowledgeRelationType,
 } from '../../../shared/knowledgeAudit/constants';
-import { type TianwenConfig, type TianwenUploadResult } from '../../../shared/tianwen/constants';
+import {
+  type TianwenConfig,
+  type TianwenDeleteResult,
+  type TianwenUploadResult,
+} from '../../../shared/tianwen/constants';
 import type { LocalKbService } from '../docClassify/localKbService';
 import type { KnowledgeAuditModelClient, ModelJudgeInput } from './knowledgeAuditModelClient';
 import { excludeUnchangedAdmittedFiles } from './knowledgeAuditSubmission';
@@ -49,7 +57,7 @@ import { judgeClaimPair } from './localConflictJudge';
 import { isSupportedKnowledgeAuditFile, parseLocalDocument } from './localDocumentParser';
 import { LocalKnowledgeAdmission } from './localKnowledgeAdmission';
 import { type KnowledgeDocRef, matchCandidateClaimPairs } from './localKnowledgeMatcher';
-import type { KnowledgeAuditJobRow, KnowledgeAuditStore } from './localKnowledgeStore';
+import type { HistoryDocumentRow, KnowledgeAuditJobRow, KnowledgeAuditStore } from './localKnowledgeStore';
 
 // ---------------------------------------------------------------------------
 // 依赖注入
@@ -62,7 +70,7 @@ import type { KnowledgeAuditJobRow, KnowledgeAuditStore } from './localKnowledge
  */
 export type CoordinatorLocalKnowledge = Pick<
   LocalKbService,
-  'addFiles' | 'getState' | 'removeDocument'
+  'addFiles' | 'getState' | 'removeDocument' | 'updateDocumentContentFromSource'
 >;
 
 export interface KnowledgeAuditCoordinatorDeps {
@@ -73,6 +81,17 @@ export interface KnowledgeAuditCoordinatorDeps {
   getTianwenConfig: () => TianwenConfig | undefined;
   /** 天问上传入口 —— 只允许协调器内部调用（§14.6）。 */
   uploadFileToKb: (config: TianwenConfig, filePath: string) => Promise<TianwenUploadResult>;
+  /**
+   * 天问删除入口（DELETE /knowledge/:id，级联清理云端切片与向量）。
+   * 可选：覆盖重传时新内容上传成功后删除云端旧版本；
+   * 缺省或失败仅告警，不阻塞上传结果（残留旧副本下次仍可覆盖）。
+   */
+  deleteFileFromKb?: (config: TianwenConfig, documentId: string) => Promise<TianwenDeleteResult>;
+  /**
+   * 文档更新后事实重提取的去抖窗口（生产默认 30 秒；测试注入小值）。
+   * 连续多次编辑同一来源文件，只按最后一次的内容刷新事实。
+   */
+  factsRefreshDebounceMs?: number;
   /** 主进程 → 渲染进程状态推送。 */
   notifyChanged: (event: KnowledgeAuditChangedEvent) => void;
   /**
@@ -201,6 +220,14 @@ const toModelJudgeSide = (side: {
 // 协调器
 // ---------------------------------------------------------------------------
 
+/** 提交给更新分支后的结论：静默处理 / 触发覆盖重传 / 未命中（走常规检测）。 */
+const UpdateOutcome = {
+  NotAdmitted: 'not-admitted',
+  Handled: 'handled',
+  Overwriting: 'overwriting',
+} as const;
+type UpdateOutcome = (typeof UpdateOutcome)[keyof typeof UpdateOutcome];
+
 export class KnowledgeAuditCoordinator {
   private readonly runningBatches = new Set<string>();
   /** 全局执行队列（并发 1，开发方案 §7.4：MVP 限制解析并发 1～2）。 */
@@ -210,6 +237,10 @@ export class KnowledgeAuditCoordinator {
 
   private readonly admission: LocalKnowledgeAdmission;
   private readonly conflictDecision: KnowledgeConflictDecision;
+
+  /** 文档更新后的事实重提取去抖（30 秒内连续编辑只按最后一次内容刷新）。 */
+  private static readonly FACTS_REFRESH_DEBOUNCE_MS = 30_000;
+  private readonly factsRefreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   constructor(private readonly deps: KnowledgeAuditCoordinatorDeps) {
     // 默认提取器：模型为主（model 模式），模型不可用/超时/非 JSON 时
@@ -244,6 +275,11 @@ export class KnowledgeAuditCoordinator {
    * 再释放被它阻断的幸存任务。语义与审计面板的「删除任务」一致（天问文档不受影响）。
    */
   handleLocalDocumentRemoved(localDocumentId: string): void {
+    const timer = this.factsRefreshTimers.get(localDocumentId);
+    if (timer) {
+      clearTimeout(timer);
+      this.factsRefreshTimers.delete(localDocumentId);
+    }
     const jobs = this.deps.store.listJobsByLocalDocument(localDocumentId);
     let removed = 0;
     for (const job of jobs) {
@@ -302,14 +338,30 @@ export class KnowledgeAuditCoordinator {
     const knowledgeBaseId = config?.kbId;
 
     const ownerScope = this.deps.getOwnerScope();
+    // 隔离键也用于更新分支的“是否已有事实”判断：跨 kb/租户的提交保持旧语义（各自检测）。
+    const updateScope = { ownerScope, tenantId, knowledgeBaseId };
+    // 文档更新语义：提交路径命中已入库文档的来源文件时全归更新分支管理 ——
+    // agent 事件：静默覆盖副本 + 30s 去抖刷新事实（云端不动，徽标候命）；
+    // 手动再次上传修改过的“已上传”文档：触发覆盖重传（刷新事实 → 上传新内容 → 删云端旧版）；
+    // 新加入的文档不受影响，照常全量检测。
+    const submittedPaths: string[] = [];
+    let overwritingCount = 0;
+    for (const filePath of supportedPaths) {
+      const outcome = await this.applyAdmittedDocumentUpdate(filePath, updateScope, request.sourceType);
+      if (outcome === 'handled') continue;
+      if (outcome === 'overwriting') {
+        overwritingCount += 1;
+        continue;
+      }
+      submittedPaths.push(filePath);
+    }
     const pendingPaths = await excludeUnchangedAdmittedFiles({
-      filePaths: supportedPaths,
+      filePaths: submittedPaths,
       scope: { ownerScope, tenantId, knowledgeBaseId },
       jobs: this.deps.store.listJobs({ ownerScope }),
       documents: this.deps.localKnowledge?.getState().documents ?? [],
       hashFile: sha256OfFile,
     });
-    const skippedCount = supportedPaths.length - pendingPaths.length;
     const batchId = pendingPaths.length > 0 ? newId('batch') : '';
     const jobIds: string[] = [];
     for (const filePath of pendingPaths) {
@@ -328,7 +380,272 @@ export class KnowledgeAuditCoordinator {
       });
       jobIds.push(job.jobId);
     }
-    return { batchId, jobIds, skippedCount, ...(ignoredCount > 0 ? { ignoredCount } : {}) };
+    return {
+      batchId,
+      jobIds,
+      skippedCount: supportedPaths.length - pendingPaths.length - overwritingCount,
+      ...(overwritingCount > 0 ? { overwritingCount } : {}),
+      ...(ignoredCount > 0 ? { ignoredCount } : {}),
+    };
+  }
+
+  // —— 已入库文档的更新（文档更新语义）——
+
+  /**
+   * 提交路径命中某已入库文档的来源文件时按更新语义处理：
+   *
+   * - 内容与库内副本不一致（变更）或副本损坏/缺失 → 覆盖/重建副本（文档身份与
+   *   分类不变）→ 旧一轮活跃检测任务失效 → 刷新本地事实：
+   *   - agent 事件（AgentGenerated）：静默、30s 去抖刷新；云端不动，等待用户
+   *     在文档列表点「解析」触发覆盖（agent 更新绝不自动改动天问）；
+   *   - 手动再次上传（Manual）且文档已上传过天问、云端内容落后 → **覆盖重传**：
+   *     立即刷新事实 → 快速通道放行 → 上传新内容 → 删除云端旧版。
+   * - 内容与库内副本一致（重复提交同一文件）且当前隔离键下已有事实 → 静默消化；
+   *   若云端落后于本地且来自手动提交 → 同样触发覆盖重传；事实行落后时自愈重排。
+   * - 当前隔离键下没有该文档的检测事实（手工入库，或跨 owner/租户/kb 提交）→
+   *   返回 NotAdmitted 走常规全量检测，保持旧语义。
+   */
+  private async applyAdmittedDocumentUpdate(
+    filePath: string,
+    scope: { ownerScope: string; tenantId?: string; knowledgeBaseId?: string },
+    sourceType: KnowledgeAuditSourceType,
+  ): Promise<'not-admitted' | 'handled' | 'overwriting'> {
+    const localKnowledge = this.deps.localKnowledge;
+    if (!localKnowledge) return UpdateOutcome.NotAdmitted;
+    const resolved = path.resolve(filePath);
+    const doc = localKnowledge.getState().documents.find(
+      (candidate) => candidate.sourcePath
+        && path.resolve(candidate.sourcePath) === resolved,
+    );
+    if (!doc) return UpdateOutcome.NotAdmitted;
+    let updated: LocalKbDocument | null = null;
+    if (isSupportedKnowledgeAuditFile(filePath) && fs.existsSync(filePath)) {
+      updated = localKnowledge.updateDocumentContentFromSource(doc.id, filePath);
+    }
+    const store = this.deps.store;
+    const row = store.findHistoryDocumentByPath(scope.ownerScope, doc.filePath, scope);
+    if (updated) {
+      // 变更或副本修复：副本已按最新来源内容覆盖；旧任务失效。
+      store.supersedeJobsByPath(filePath, scope.ownerScope);
+      store.supersedeJobsByPath(updated.filePath, scope.ownerScope);
+      console.log(
+        `[KnowledgeAudit] Admitted document content updated: ${path.basename(filePath)}`,
+      );
+      if (row?.uploaded && sourceType === KnowledgeAuditSourceType.Manual) {
+        // 手动再次上传已上传文档的新内容 = 覆盖重传（链内自带事实刷新）。
+        this.scheduleOverwriteReupload(updated);
+        return UpdateOutcome.Overwriting;
+      }
+      this.scheduleDocumentFactsRefresh(updated);
+      return UpdateOutcome.Handled;
+    }
+    if (!row) return UpdateOutcome.NotAdmitted; // 该隔离键下未检测过：显式提交视为补检。
+    if (!fs.existsSync(doc.filePath)) return UpdateOutcome.Handled; // 副本缺失且来源不可读：不产生新任务。
+    const copyHash = await sha256OfFile(doc.filePath);
+    if (row.fileHash !== copyHash) {
+      // 事实行落后于副本内容：上次刷新仍在排队或曾失败。
+      return this.dispatchUnchangedResubmission(doc, row, copyHash, scope, sourceType);
+    }
+    // 副本与事实同步；只有手动提交、云端落后于本地时才需要覆盖。
+    if (row.uploaded && sourceType === KnowledgeAuditSourceType.Manual
+      && (row.uploadedFileHash ? row.uploadedFileHash !== row.fileHash : false)) {
+      this.scheduleOverwriteReupload(doc);
+      return UpdateOutcome.Overwriting;
+    }
+    // 同一内容的重复提交：静默消化，路径上残留的活跃检测一并作废。
+    store.supersedeJobsByPath(filePath, scope.ownerScope);
+    store.supersedeJobsByPath(doc.filePath, scope.ownerScope);
+    return UpdateOutcome.Handled;
+  }
+
+  /** 事实行落后且重复提交：先自愈刷新，再按来源分派（手动+已上传 → 覆盖重传）。 */
+  private dispatchUnchangedResubmission(
+    doc: LocalKbDocument,
+    row: HistoryDocumentRow,
+    copyHash: string,
+    scope: { ownerScope: string },
+    sourceType: KnowledgeAuditSourceType,
+  ): 'handled' | 'overwriting' {
+    const store = this.deps.store;
+    store.supersedeJobsByPath(doc.sourcePath ?? '', scope.ownerScope);
+    store.supersedeJobsByPath(doc.filePath, scope.ownerScope);
+    if (row.uploaded && sourceType === KnowledgeAuditSourceType.Manual
+      && (row.uploadedFileHash ? row.uploadedFileHash !== copyHash : false)) {
+      this.scheduleOverwriteReupload(doc);
+      return UpdateOutcome.Overwriting;
+    }
+    this.scheduleDocumentFactsRefresh(doc); // 自愈重排一次刷新。
+    return UpdateOutcome.Handled;
+  }
+
+  /**
+   * 排定一次覆盖重传：事实刷新串入全局执行队列（不与检测批次并发）；
+   * 刷新完成后在**链外**触发重传（其内部 runBatch 会在当前链操作之后排队执行，
+   * 链内 await runBatch 会自锁）。链内各步幂等：刷新发现内容未变则 no-op；
+   * 重传发现云已同步或需要人工处理则如实记录退出。
+   */
+  private scheduleOverwriteReupload(doc: Pick<LocalKbDocument, 'id' | 'filePath'>): void {
+    const startedAt = Date.now();
+    this.runChained(async () => {
+      await this.refreshDocumentFacts(doc.id);
+      const ownerScope = this.deps.getOwnerScope();
+      const row = this.deps.store.findHistoryDocumentByPath(ownerScope, doc.filePath);
+      if (!row?.uploaded || (row.uploadedFileHash ? row.uploadedFileHash === row.fileHash : false)) {
+        return; // 不在云端落后的状态（从未上传 / 云已同步）：无需覆盖。
+      }
+      const config = this.deps.getTianwenConfig();
+      if (!config?.apiKey || !config.kbId) {
+        console.warn('[KnowledgeAudit] Overwrite re-upload deferred: Tianwen is not configured');
+        return;
+      }
+      const filePath = path.resolve(doc.filePath);
+      void this.reuploadOneStale(filePath, ownerScope, config)
+        .then((result) => {
+          console.log(
+            `[KnowledgeAudit] Overwrite re-upload ${result.state} for ${path.basename(filePath)} in ${Date.now() - startedAt}ms`,
+          );
+          if (!result.ok && result.message) {
+            console.warn(`[KnowledgeAudit] Overwrite re-upload stopped: ${result.message}`);
+          }
+        })
+        .catch((error: unknown) => {
+          console.error('[KnowledgeAudit] Overwrite re-upload failed:', error);
+        });
+    });
+  }
+
+  /**
+   * 排定一次事实重提取（30 秒去抖：连续多次编辑只按最后一次的内容刷新）。
+   * 刷新串联进全局执行队列，不与检测批次并发。
+   */
+  scheduleDocumentFactsRefresh(doc: Pick<LocalKbDocument, 'id' | 'filePath'>): void {
+    const existing = this.factsRefreshTimers.get(doc.id);
+    if (existing) clearTimeout(existing);
+    const delay = this.deps.factsRefreshDebounceMs ?? KnowledgeAuditCoordinator.FACTS_REFRESH_DEBOUNCE_MS;
+    const timer = setTimeout(() => {
+      this.factsRefreshTimers.delete(doc.id);
+      this.runChained(() => this.refreshDocumentFacts(doc.id));
+    }, delay);
+    timer.unref?.();
+    this.factsRefreshTimers.set(doc.id, timer);
+  }
+
+  private runChained(operation: () => Promise<void>): void {
+    this.runChain = this.runChain.then(operation).catch((error: unknown) => {
+      console.error('[KnowledgeAudit] Chained operation failed:', error);
+    });
+  }
+
+  /**
+   * 重提取一份已入库文档的事实（当前库内副本内容）。
+   *
+   * - 旧版本的缓存行按路径删除：同一文档只按最新内容参与后续比较，不做自我对比；
+   * - 上传状态与云端文档句柄结转到新行；uploadedFileHash 保留不变，
+   *   “云端是否旧版”由它与新 fileHash 对比得出（文件改回已上传内容时自动复原）；
+   * - 引用旧内容 file_id 的冲突关系与决策记录一并清理：旧事实不存在了。
+   */
+  private async refreshDocumentFacts(localDocumentId: string): Promise<void> {
+    const store = this.deps.store;
+    const ownerScope = this.deps.getOwnerScope();
+    const doc = this.deps.localKnowledge?.getState().documents.find(
+      (candidate) => candidate.id === localDocumentId,
+    );
+    if (!doc || !isSupportedKnowledgeAuditFile(doc.filePath) || !fs.existsSync(doc.filePath)) return;
+    const previous = store.findHistoryDocumentByPath(ownerScope, doc.filePath);
+    if (!previous) return; // 从未做过检测提取：没有可更新的事实。
+    const fileHash = await sha256OfFile(doc.filePath);
+    if (previous.fileHash === fileHash) return; // 内容未变（可能改回了云端版本）。
+    const newFileId = newId('kref');
+    const result = await parseLocalDocument({
+      fileId: newFileId,
+      filePath: doc.filePath,
+      fileHash,
+    });
+    if (result.ok === false) {
+      // 解析失败保留旧事实：宁可旧基线，不可无基线。
+      console.warn(`[KnowledgeAudit] Facts refresh parse failed for ${doc.name}: ${result.message}`);
+      return;
+    }
+    const knowledge = await this.extractor.extract({ document: result.document });
+    store.saveLocalDocument({
+      fileId: newFileId,
+      ownerScope,
+      tenantId: previous.tenantId,
+      knowledgeBaseId: previous.knowledgeBaseId,
+      filePath: doc.filePath,
+      fileName: previous.fileName,
+      fileHash,
+      fileMtimeMs: doc.mtimeMs,
+      title: result.document.title,
+      knowledge,
+      uploaded: previous.uploaded,
+      tianwenDocumentId: previous.tianwenDocumentId,
+      uploadedFileHash: previous.uploadedFileHash,
+    });
+    store.deleteHistoryFootprints([previous.fileId], ownerScope);
+    console.log(`[KnowledgeAudit] Refreshed local facts for admitted document: ${doc.name}`);
+    // 推空事件：渲染层重取任务列表，刷新“不同步”标记。
+    try {
+      this.deps.notifyChanged({});
+    } catch {
+      // 推送失败不影响刷新结果。
+    }
+  }
+
+  /**
+   * 覆盖重传：本地内容已更新、天问端仍是旧版的文档，重新过一遍检测放行
+   * （命中“同路径 + 已上传 + 内容一致”的快速通道，不重跑冲突检测），
+   * 上传成功后由 uploadSelected 删除云端旧文档（覆盖语义）。
+   */
+  async reuploadStaleDocuments(request: { filePaths: string[] }): Promise<KnowledgeStaleReuploadResponse> {
+    const config = this.deps.getTianwenConfig();
+    const ownerScope = this.deps.getOwnerScope();
+    const results: KnowledgeStaleReuploadResultItem[] = [];
+    for (const filePath of Array.from(new Set(request.filePaths))) {
+      results.push(await this.reuploadOneStale(filePath, ownerScope, config));
+    }
+    return { results };
+  }
+
+  private async reuploadOneStale(
+    filePath: string,
+    ownerScope: string,
+    config: TianwenConfig | undefined,
+  ): Promise<KnowledgeStaleReuploadResultItem> {
+    const fail = (message: string): KnowledgeStaleReuploadResultItem => ({
+      filePath,
+      state: KnowledgeStaleReuploadState.Failed,
+      ok: false,
+      message,
+    });
+    if (!config?.apiKey || !config.kbId) return fail('天问未连接，请先完成绑定');
+    if (!fs.existsSync(filePath) || !isSupportedKnowledgeAuditFile(filePath)) {
+      return fail('本地副本不存在或格式不支持');
+    }
+    const submitted = await this.submitBatch({
+      filePaths: [filePath],
+      sourceType: KnowledgeAuditSourceType.Manual,
+    });
+    if (!submitted.batchId) return fail('内容已被跳过，请在冲突检查中确认该文档');
+    await this.runBatch(submitted.batchId);
+    const [job] = this.deps.store.listJobs({ ownerScope, batchId: submitted.batchId });
+    if (!job) return fail('未产生检测任务');
+    if (job.status === Status.AwaitingReview) {
+      return {
+        filePath,
+        state: KnowledgeStaleReuploadState.NeedsReview,
+        ok: false,
+        message: '重检发现待处理冲突，请在冲突检查中处理后再次上传',
+      };
+    }
+    if (job.status !== Status.ReadyForSelection) {
+      return fail(job.errorMessage ?? `任务状态为 ${job.status}，未达到可上传状态`);
+    }
+    this.deps.store.setSelection(job.jobId, true);
+    const upload = await this.uploadSelected({ batchId: submitted.batchId, fileIds: [job.jobId] });
+    const uploaded = upload.results[0];
+    if (uploaded?.ok) return { filePath, state: KnowledgeStaleReuploadState.Uploaded, ok: true };
+    return fail(uploaded?.errorMessage ?? '上传失败');
   }
 
   // —— 批次执行（状态机 §12.1）——
@@ -879,7 +1196,20 @@ export class KnowledgeAuditCoordinator {
         if (uploadResult.success) {
           store.markUploaded(job.jobId, uploadResult.documentId);
           // 历史缓存同步上传状态（保留已提取事实）。
-          store.markDocumentUploaded(job.jobId, uploadResult.documentId);
+          store.markDocumentUploaded(job.jobId, uploadResult.documentId, job.fileHash);
+          // 覆盖重传：同路径的缓存行（快速通道任务没有自己的行）结转云端句柄。
+          // 行上的旧 tianwenDocumentId 指向云端旧版本 → 上传成功后删除它。
+          const historyRow = store.findHistoryDocumentByPath(ownerScope, uploadPath);
+          const staleCloudDocumentId = historyRow?.tianwenDocumentId
+            && historyRow.tianwenDocumentId !== uploadResult.documentId
+            ? historyRow.tianwenDocumentId
+            : undefined;
+          if (historyRow) {
+            store.markDocumentUploaded(historyRow.fileId, uploadResult.documentId, job.fileHash);
+          }
+          if (staleCloudDocumentId) {
+            this.deleteStaleCloudCopy(config, staleCloudDocumentId, job);
+          }
           this.emit(job.jobId, request.batchId, Status.Uploaded);
           results.push({
             fileId,
@@ -918,6 +1248,26 @@ export class KnowledgeAuditCoordinator {
     }
 
     return { batchId: request.batchId, results };
+  }
+
+  /**
+   * 覆盖重传删除云端旧版本。删除失败只告警不回滚：新内容已在云端，
+   * 旧副本留着属于“云端多一份旧文档”，下次覆盖仍会按行上句柄处理。
+   */
+  private async deleteStaleCloudCopy(config: TianwenConfig, documentId: string, job: KnowledgeAuditJobRow): Promise<void> {
+    console.log(`[KnowledgeAudit] Overwriting: deleting stale Tianwen document ${documentId} for ${job.fileName}`);
+    if (!this.deps.deleteFileFromKb) {
+      console.warn(`[KnowledgeAudit] No Tianwen delete hook configured; stale cloud copy kept: ${documentId}`);
+      return;
+    }
+    try {
+      const deletion = await this.deps.deleteFileFromKb(config, documentId);
+      if (!deletion.success) {
+        console.warn(`[KnowledgeAudit] Failed to delete stale Tianwen copy ${documentId}: ${deletion.message ?? ''}`);
+      }
+    } catch (error) {
+      console.warn('[KnowledgeAudit] Failed to delete stale Tianwen copy:', error);
+    }
   }
 
   // —— 重启恢复（§12.2）——

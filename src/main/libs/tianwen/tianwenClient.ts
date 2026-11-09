@@ -14,6 +14,7 @@ import path from 'path';
 import {
   TIANWEN_DEFAULT_BASE_URL,
   type TianwenConfig,
+  type TianwenDeleteResult,
   type TianwenDownloadResult,
   type TianwenKbChunk,
   type TianwenKbChunksResponse,
@@ -240,6 +241,28 @@ export async function uploadFileToKb(
 // ---------------------------------------------------------------------------
 // 知识库管理
 // ---------------------------------------------------------------------------
+
+/**
+ * 删除天问文档（DELETE /knowledge/:id）。
+ *
+ * 天问会级联清理该文档的切片、向量索引与 wiki 来源引用。
+ * 用于覆盖重传：上传新内容成功后删除云端旧版本。
+ */
+export async function deleteKbDocument(
+  config: TianwenConfig,
+  documentId: string,
+): Promise<TianwenDeleteResult> {
+  const baseUrl = resolveBaseUrl(config);
+  const resp = await tianwenFetch(`${baseUrl}/knowledge/${documentId}`, {
+    method: 'DELETE',
+    headers: { 'X-API-Key': config.apiKey },
+  });
+  if (!resp.ok) {
+    const text = await resp.text().catch(() => '');
+    return { success: false, message: `删除天问文档失败: HTTP ${resp.status} ${text}`.trim() };
+  }
+  return { success: true };
+}
 
 /**
  * 列出天问知识库（GET /knowledge-bases）。

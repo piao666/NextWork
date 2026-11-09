@@ -296,6 +296,42 @@ export class LocalKbService {
     return { result, failedPaths };
   }
 
+  /**
+   * 已入库文档的来源内容更新（agent 修改了来源文件）：把新内容覆盖到库内副本，
+   * 更新内容哈希/大小/时间元数据。文档身份（id）、分类（eventId）与 organize 状态
+   * 全部保留 —— 更新事实不改变文档在目录树里的位置。
+   * 内容与现存副本一致时视为未更新；但副本文件缺失时会按源内容**重建副本**
+   * （修复损坏态），返回该文档。来源缺失或读不动时返回 null。
+   */
+  updateDocumentContentFromSource(docId: string, sourcePath: string): LocalKbDocument | null {
+    const doc = this.state.documents.find((d) => d.id === docId);
+    if (!doc) return null;
+    const contentHash = tryHashFile(sourcePath);
+    if (!contentHash) return null;
+    const copyMissing = !fs.existsSync(doc.filePath);
+    // 完全一致才视为无事可做：磁盘副本被外部改写（copyHash 漂移）或缺失都按损坏修复。
+    const copyHash = copyMissing ? null : tryHashFile(doc.filePath);
+    if (contentHash === doc.contentHash && copyHash === doc.contentHash) return null;
+    let st: fs.Stats;
+    try {
+      st = fs.statSync(sourcePath);
+      if (!st.isFile()) return null;
+      if (copyMissing) fs.mkdirSync(path.dirname(doc.filePath), { recursive: true });
+      fs.copyFileSync(sourcePath, doc.filePath);
+      fs.utimesSync(doc.filePath, st.atime, st.mtime);
+    } catch (error) {
+      console.warn('[DocClassify] failed to refresh document copy from source:', path.basename(sourcePath), error);
+      return null;
+    }
+    doc.contentHash = contentHash;
+    doc.mtimeMs = st.mtimeMs;
+    doc.sizeBytes = st.size;
+    doc.dateMs = documentDateMs(doc.filePath, st.mtimeMs);
+    this.persist();
+    this.emit();
+    return { ...doc };
+  }
+
   removeDocument(docId: string): boolean {
     const doc = this.state.documents.find((d) => d.id === docId);
     if (!doc) return false;

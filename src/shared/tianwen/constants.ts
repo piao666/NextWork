@@ -305,6 +305,12 @@ export interface TianwenUploadResult {
   duplicate?: boolean;
 }
 
+/** 删除天问文档结果（DELETE /knowledge/:id，级联清理切片与向量索引）。 */
+export interface TianwenDeleteResult {
+  success: boolean;
+  message?: string;
+}
+
 // ---------------------------------------------------------------------------
 // 能力四：知识库浏览（资料库「知识库」tab）
 // ---------------------------------------------------------------------------

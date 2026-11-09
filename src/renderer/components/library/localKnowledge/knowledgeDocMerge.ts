@@ -4,6 +4,7 @@
  * 本地文档按文件名（和大小）对上天问文档；审核任务优先按本地文档 ID 匹配，仅旧任务按文件名回退。
  * 用户看到的是一份文档，只分有没有解析：对上天问且解析完的是「已解析」，审核或解析进行中的是「解析中」，
  * 失败的是「解析失败」，其余是「未解析」。天问里有、本地没有的文档（cloudOnly）也列进来，不单独分组。
+ * 本地内容更新过、天问端还是旧版的文档算 Stale：归入「未解析」并带不同步徽标，「解析」即覆盖重传。
  */
 
 import type { LocalKbDocument } from '../../../../shared/docClassify/constants';
@@ -32,6 +33,8 @@ export const KnowledgeDocStatus = {
   Completed: 'completed',
   /** In Tianwen, parsing failed. */
   ParseFailed: 'parseFailed',
+  /** In Tianwen but out of sync: the local copy has newer content than the uploaded version. */
+  Stale: 'stale',
 } as const;
 export type KnowledgeDocStatus = typeof KnowledgeDocStatus[keyof typeof KnowledgeDocStatus];
 
@@ -182,7 +185,11 @@ export function getKnowledgeDocStatus(
   cloud: TianwenKbDocument | null,
   audit: KnowledgeAuditJobView | null,
 ): KnowledgeDocStatus {
-  if (cloud) return getCloudParseStatus(cloud);
+  if (cloud) {
+    // 本地内容已更新、天问端还是旧版本：优先按“不同步”呈现，归入未解析树。
+    if (audit?.stale) return KnowledgeDocStatus.Stale;
+    return getCloudParseStatus(cloud);
+  }
   if (!audit || audit.uploaded) return KnowledgeDocStatus.Local;
   switch (audit.status) {
     case KnowledgeAuditStatus.AwaitingReview:
@@ -243,13 +250,19 @@ export const hasParsingCloudDocs = (docs: ReadonlyArray<TianwenKbDocument>): boo
 /** 「解析」 is offered for local documents not yet in Tianwen and not already being checked. */
 export const canDeepProcess = (row: KnowledgeDocRow): boolean => (
   row.local !== null
-  && row.cloud === null
-  && (row.status === KnowledgeDocStatus.Local || row.status === KnowledgeDocStatus.AuditFailed)
+  && (
+    row.status === KnowledgeDocStatus.Stale
+    || (
+      row.cloud === null
+      && (row.status === KnowledgeDocStatus.Local || row.status === KnowledgeDocStatus.AuditFailed)
+    )
+  )
 );
 
 export function getParseState(status: KnowledgeDocStatus): KnowledgeDocParseState {
   switch (status) {
     case KnowledgeDocStatus.Local:
+    case KnowledgeDocStatus.Stale:
       return KnowledgeDocParseState.Unparsed;
     case KnowledgeDocStatus.Completed:
       return KnowledgeDocParseState.Parsed;

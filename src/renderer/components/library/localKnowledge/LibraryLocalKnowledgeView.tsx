@@ -44,7 +44,12 @@ import {
   LocalKbJobStatus,
   type LocalKbState,
 } from '../../../../shared/docClassify/constants';
-import { isKnowledgeAuditInboxJob, KnowledgeAuditSourceType } from '../../../../shared/knowledgeAudit/constants';
+import {
+  isKnowledgeAuditInboxJob,
+  KnowledgeAuditErrorCode,
+  KnowledgeAuditSourceType,
+  KnowledgeStaleReuploadState,
+} from '../../../../shared/knowledgeAudit/constants';
 import type { TianwenKbDocument } from '../../../../shared/tianwen/constants';
 import { MANAGEMENT_TITLE_TEXT } from '../../common/managementTypography';
 import { KnowledgeAuditPanel } from '../knowledge/KnowledgeAuditPanel';
@@ -53,6 +58,7 @@ import LibraryShareConfirmDialog from '../LibraryShareConfirmDialog';
 import {
   canDeepProcess,
   countAuditJobsToHandle,
+  getAuditForLocalDocument,
   getFilterNodeKey,
   KnowledgeDocFilter,
   matchKnowledgeDocs,
@@ -478,21 +484,58 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
     setSubmitting(true);
     void (async () => {
       try {
-        const plan = planParseUploads(docs, await audit.list({}));
+        const jobs = await audit.list({});
+        const plan = planParseUploads(docs, jobs);
         const messages: string[] = [];
         let uploaded = 0;
         let failed = 0;
+        // 已入库文档内容更新过时，旧任务的放行哈希不再匹配 → 上传被门禁拦下；
+        // 这类失败自动改为重新送检（分支 A：未上传文档更新后重走冲突检测）。
+        const docByJobId = new Map<string, LocalKbDocument>();
+        for (const doc of docs) {
+          const job = getAuditForLocalDocument(doc, jobs);
+          if (job) docByJobId.set(job.jobId, doc);
+        }
+        const reauditPaths = new Set<string>();
         for (const [batchId, jobIds] of plan.uploads) {
           await audit.selectUploads({ batchId, selections: jobIds.map((jobId) => ({ jobId, selected: true })) });
           const result = await audit.uploadSelected({ batchId, fileIds: jobIds });
-          uploaded += result.results.filter((item) => item.ok).length;
-          failed += result.results.filter((item) => !item.ok).length;
+          for (const item of result.results) {
+            if (item.ok) {
+              uploaded += 1;
+            } else if (item.errorCode === KnowledgeAuditErrorCode.HashChanged) {
+              const doc = docByJobId.get(item.fileId);
+              if (doc) reauditPaths.add(doc.filePath);
+            } else {
+              failed += 1;
+            }
+          }
         }
         if (uploaded > 0) messages.push(tf('knowledgeDocParseStarted', { count: uploaded }));
         if (failed > 0) messages.push(tf('knowledgeAuditUploadPartialFail', { count: failed }));
+        // 不同步文档：覆盖重传（新的上去、云端旧版删除），入口与文案沿用「解析」。
+        if (plan.reupload.length > 0) {
+          const reuploadStale = window.electron?.knowledgeAudit?.reuploadStale;
+          if (reuploadStale) {
+            const response = await reuploadStale({ filePaths: plan.reupload.map((doc) => doc.filePath) });
+            const reuploaded = response.results.filter((item) => item.ok).length;
+            const needsReview = response.results.filter(
+              (item) => item.state === KnowledgeStaleReuploadState.NeedsReview,
+            ).length;
+            const reuploadFailed = response.results.filter(
+              (item) => item.state === KnowledgeStaleReuploadState.Failed,
+            ).length;
+            if (reuploaded > 0) messages.push(tf('knowledgeDocStaleReuploaded', { count: reuploaded }));
+            if (needsReview > 0) messages.push(tf('knowledgeDocStaleNeedsReview', { count: needsReview }));
+            if (reuploadFailed > 0) messages.push(tf('knowledgeDocStaleFailed', { count: reuploadFailed }));
+          }
+        }
         if (plan.toAudit.length > 0) {
+          for (const doc of plan.toAudit) reauditPaths.add(doc.filePath);
+        }
+        if (reauditPaths.size > 0) {
           const result = await audit.submitBatch({
-            filePaths: plan.toAudit.map((doc) => doc.filePath),
+            filePaths: [...reauditPaths],
             sourceType: KnowledgeAuditSourceType.Manual,
           });
           const message = knowledgeAuditSubmitMessage(result, t, 'knowledgeDocParseSubmittedMany');
@@ -500,7 +543,7 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
             if (result.batchId) setAuditBatchId(result.batchId);
             if (message) messages.push(message);
           } else {
-            failed += plan.toAudit.length;
+            failed += reauditPaths.size;
             messages.push(t('knowledgeDocParseSubmitFailed'));
           }
         }

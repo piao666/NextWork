@@ -497,6 +497,111 @@ describe('KnowledgeAuditStore', () => {
 
       expect(store.findHistoryDocumentByHash('user-a', 'hash-other')).toBeUndefined();
     });
+
+    test('finds the history row by exact path, owner-scoped', () => {
+      store.saveLocalDocument({
+        fileId: 'f-1',
+        ownerScope: 'user-a',
+        filePath: '/docs/spec.md',
+        fileName: 'spec.md',
+        fileHash: 'hash-1',
+        knowledge: knowledge('f-1'),
+      });
+      store.saveLocalDocument({
+        fileId: 'f-2',
+        ownerScope: 'user-a',
+        filePath: '/docs/other.md',
+        fileName: 'other.md',
+        fileHash: 'hash-2',
+        knowledge: knowledge('f-2'),
+      });
+
+      expect(store.findHistoryDocumentByPath('user-a', '/docs/spec.md')?.fileId).toBe('f-1');
+      expect(store.findHistoryDocumentByPath('user-a', '/docs/other.md')?.fileId).toBe('f-2');
+      expect(store.findHistoryDocumentByPath('user-a', '/docs/missing.md')).toBeUndefined();
+      expect(store.findHistoryDocumentByPath('user-b', '/docs/spec.md')).toBeUndefined();
+    });
+
+    test('markDocumentUploaded records the uploaded hash and keeps it when a later mark omits it', () => {
+      store.saveLocalDocument({
+        fileId: 'f-1',
+        ownerScope: 'user-a',
+        filePath: '/docs/spec.md',
+        fileName: 'spec.md',
+        fileHash: 'hash-uploaded',
+        knowledge: knowledge('f-1'),
+      });
+
+      store.markDocumentUploaded('f-1', 'cloud-1', 'hash-uploaded');
+      let row = store.findHistoryDocumentByPath('user-a', '/docs/spec.md');
+      expect(row?.uploaded).toBe(true);
+      expect(row?.tianwenDocumentId).toBe('cloud-1');
+      expect(row?.uploadedFileHash).toBe('hash-uploaded');
+
+      // 缺省不覆盖：保留既有上传哈希。
+      store.markDocumentUploaded('f-1', 'cloud-2');
+      row = store.findHistoryDocumentByPath('user-a', '/docs/spec.md');
+      expect(row?.tianwenDocumentId).toBe('cloud-2');
+      expect(row?.uploadedFileHash).toBe('hash-uploaded');
+    });
+
+    test('refresh carrying upload state keeps the uploaded hash; a reverted hash clears staleness', () => {
+      store.saveLocalDocument({
+        fileId: 'f-1',
+        ownerScope: 'user-a',
+        filePath: '/library/spec.md',
+        fileName: 'spec.md',
+        fileHash: 'hash-v1',
+        knowledge: knowledge('f-1'),
+        uploaded: true,
+        tianwenDocumentId: 'cloud-1',
+      });
+      store.markDocumentUploaded('f-1', 'cloud-1', 'hash-v1');
+
+      // 事实刷新：新内容哈希 + 结转云端状态与上传哈希。
+      store.saveLocalDocument({
+        fileId: 'f-refresh',
+        ownerScope: 'user-a',
+        filePath: '/library/spec.md',
+        fileName: 'spec.md',
+        fileHash: 'hash-v2',
+        knowledge: knowledge('f-refresh'),
+        uploaded: true,
+        tianwenDocumentId: 'cloud-1',
+        uploadedFileHash: 'hash-v1',
+      });
+      const fresh = store.findHistoryDocumentByPath('user-a', '/library/spec.md');
+      expect(fresh?.fileHash).toBe('hash-v2');
+      expect(fresh?.uploadedFileHash).toBe('hash-v1');
+      expect(store.listHistoryDocuments({ ownerScope: 'user-a' })).toHaveLength(1);
+    });
+
+    test('deleteHistoryFootprints removes relations and decisions referencing the old cache rows', () => {
+      const relation: SaveRelationInput = {
+        relationId: 'rel-old', ownerScope: 'user-a', batchId: 'b1', jobId: 'job-1',
+        leftFileId: 'job-1', rightFileId: 'f-old', rightIsHistory: true,
+        relationType: KnowledgeRelationType.Contradicts, confidence: 0.9,
+        subject: '接口', predicate: '超时时间', leftValue: '60', rightValue: '90',
+        recommendation: KnowledgeJudgeRecommendation.RequestConfirmation,
+        leftEvidence: [], rightEvidence: [],
+      };
+      store.saveRelation(relation);
+      store.recordDecision({
+        ownerScope: 'user-a', batchId: 'b1', jobId: 'job-1', fileId: 'f-old',
+        selected: false, action: KnowledgeDecisionAction.Approved,
+      });
+
+      store.deleteHistoryFootprints(['f-old'], 'user-a');
+
+      expect(store.getRelation('rel-old')).toBeUndefined();
+      expect(store.listRelations({ ownerScope: 'user-a' })).toHaveLength(0);
+      const persisted = db.prepare('SELECT COUNT(*) AS count FROM knowledge_audit_actions WHERE file_id = ?').get('f-old') as { count: number };
+      expect(persisted.count).toBe(0);
+      // 不相关的 file_id 不受影响（owner 隔离内）。
+      store.saveRelation({ ...relation, relationId: 'rel-keep', rightFileId: 'f-other' });
+      store.deleteHistoryFootprints(['f-old'], 'user-a');
+      expect(store.getRelation('rel-keep', 'user-a')).toBeDefined();
+    });
   });
 
   describe('relations and decisions', () => {

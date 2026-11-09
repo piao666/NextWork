@@ -361,6 +361,8 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(KnowledgeAuditIpc.SelectUploads, request),
     uploadSelected: (request: { batchId: string; fileIds: string[] }) =>
       ipcRenderer.invoke(KnowledgeAuditIpc.UploadSelected, request),
+    reuploadStale: (request: { filePaths: string[] }) =>
+      ipcRenderer.invoke(KnowledgeAuditIpc.ReuploadStale, request),
     addToLocal: (request: { batchId: string; fileIds: string[] }) =>
       ipcRenderer.invoke(KnowledgeAuditIpc.AddToLocal, request),
     retry: (jobId: string) => ipcRenderer.invoke(KnowledgeAuditIpc.Retry, jobId),
