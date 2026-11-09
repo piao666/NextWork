@@ -1,4 +1,8 @@
-/** Applies conflict choices to pending tasks only; never removes source or local-library files. */
+ /**
+  * Applies conflict choices to audit records: excluded pending tasks are deleted, and an
+  * excluded already-admitted document leaves the local library (removal callback) with its
+  * audit footprint cleaned. Never touches source files on disk or Tianwen documents.
+  */
 import {
   isBlockingRelation,
   type KnowledgeAuditChangedEvent,
@@ -6,6 +10,7 @@ import {
   KnowledgeAuditStatus,
   KnowledgeConflictKeepChoice,
   KnowledgeDecisionAction,
+  KnowledgeRelationType,
 } from '../../../shared/knowledgeAudit/constants';
 import type { KnowledgeAuditJobRow, KnowledgeAuditStore } from './localKnowledgeStore';
 
@@ -14,6 +19,13 @@ export interface KnowledgeConflictDecisionDeps {
   getOwnerScope: () => string;
   notifyChanged: (event: KnowledgeAuditChangedEvent) => void;
   admitReady: () => void;
+  /**
+   * Remove an already-admitted document from the local library. A conflict choice is an
+   * explicit user decision, so the excluded admitted side must actually leave. Callback
+   * providers handle the audit-footprint cleanup; failing to remove must not block the
+   * rest of the decision (cloud documents are never affected).
+   */
+  removeAdmitted?: (localDocumentId: string) => void;
 }
 
 function canExcludePendingJob(job: KnowledgeAuditJobRow): boolean {
@@ -38,6 +50,8 @@ export class KnowledgeConflictDecision {
     }
     const { store } = this.deps;
     const ownerScope = this.deps.getOwnerScope();
+    /** Already-admitted documents excluded by this choice; removed after the transaction commits. */
+    const excludedAdmitted: string[] = [];
     const changed = store.transaction(() => {
       const relation = store.getRelation(relationId, ownerScope);
       if (!relation) throw new Error(KnowledgeAuditErrorCode.RelationNotFound);
@@ -77,14 +91,30 @@ export class KnowledgeConflictDecision {
       }
       // Delete every excluded task before releasing any survivor. Exclusion cannot be
       // undone by another relation's keep choice or by a stale mutable selection flag.
+      // Identical-content duplicates are exempt from admitted-side removal: the kept
+      // side's admission binds the very same library copy, so removing it would delete
+      // the document the user just chose to keep behind its back.
+      const isShareableDuplicate = relation.relationType === KnowledgeRelationType.Duplicate;
       for (const side of sides) {
         const job = store.getJob(side.fileId);
         if (!side.keep && job && canExcludePendingJob(job)) store.deleteJob(job.jobId, ownerScope);
+        else if (!side.keep && !isShareableDuplicate && job?.localDocumentId) {
+          excludedAdmitted.push(job.localDocumentId);
+        }
       }
       this.releaseReadyJobs(ownerScope);
       return true;
     });
     if (changed) {
+      // Excluded admitted copies leave the local library before survivors are released,
+      // so their footprint-cleanup relation deletes are already visible to admitReady.
+      for (const localDocumentId of new Set(excludedAdmitted)) {
+        try {
+          this.deps.removeAdmitted?.(localDocumentId);
+        } catch (error) {
+          console.error('[KnowledgeAudit] Failed to remove an excluded admitted document:', error);
+        }
+      }
       this.deps.admitReady();
       try {
         this.deps.notifyChanged({});

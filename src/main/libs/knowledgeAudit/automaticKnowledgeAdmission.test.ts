@@ -4,7 +4,7 @@ import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
-import { KnowledgeAuditSourceType, KnowledgeConflictKeepChoice } from '../../../shared/knowledgeAudit/constants';
+import { KnowledgeAuditSourceType, KnowledgeConflictKeepChoice, KnowledgeRelationType } from '../../../shared/knowledgeAudit/constants';
 import { LocalKbService } from '../docClassify/localKbService';
 import { KnowledgeAuditCoordinator } from './knowledgeAuditCoordinator';
 import { initializeKnowledgeAuditTables, KnowledgeAuditStore, type RelationRow } from './localKnowledgeStore';
@@ -137,7 +137,7 @@ describe('automatic admission after conflict choices', () => {
     expect(library.getState().documents).toHaveLength(0);
   });
 
-  test('excluding a historical side never removes an already-admitted library document or source', async () => {
+  test('excluding an admitted historical side removes its local copy but never its source file', async () => {
     const oldPath = write('old.md', 30);
     const old = await run([oldPath]);
     const copy = library.getState().documents[0];
@@ -145,9 +145,28 @@ describe('automatic admission after conflict choices', () => {
     const relation = relations(fresh.batchId)[0];
     expect(relation.rightIsHistory).toBe(true);
     keep(relation, fresh.jobIds[0]);
-    expect(library.getState().documents.map((doc) => doc.name).sort()).toEqual(['new.md', 'old.md']);
-    expect(store.getJob(old.jobIds[0])?.localDocumentId).toBe(copy.id);
+
+    // The excluded admitted side leaves the library; the kept new side is admitted instead.
+    expect(library.getState().documents.map((doc) => doc.name)).toEqual(['new.md']);
     expect(fs.existsSync(oldPath)).toBe(true);
-    expect(fs.existsSync(copy.filePath)).toBe(true);
+    expect(fs.existsSync(copy.filePath)).toBe(false);
+    expect(store.getJob(old.jobIds[0])).toBeUndefined();
+    expect(store.hasHistoryDocument(old.jobIds[0], 'owner')).toBe(false);
+    expect(store.getJob(fresh.jobIds[0])?.localDocumentId).toBe(library.getState().documents[0].id);
+  });
+
+  test('keeping the new side of an identical-content duplicate reuses the admitted copy', async () => {
+    const first = await run([write('first.md', 30)]);
+    const duplicate = await run([write('duplicate.md', 30)]);
+    const relation = relations(duplicate.batchId).find((rel) => rel.relationType === KnowledgeRelationType.Duplicate);
+    expect(relation).toBeDefined();
+
+    keep(relation!, duplicate.jobIds[0]);
+
+    // Identical duplicates share one library copy: the kept side binds it, nothing is removed.
+    expect(library.getState().documents).toHaveLength(1);
+    const boundCopy = store.getJob(duplicate.jobIds[0])?.localDocumentId;
+    expect(boundCopy).toBe(store.getJob(first.jobIds[0])?.localDocumentId);
+    expect(boundCopy).toBe(library.getState().documents[0].id);
   });
 });

@@ -303,6 +303,80 @@ describe('audit to local knowledge admission', () => {
     );
   });
 
+  test('choosing none on a new-versus-admitted conflict removes the admitted copy from the library', async () => {
+    const oldSource = write('old.md', '# 规范\n\n生产环境接口超时时间为30秒。');
+    const oldRun = await run([oldSource]);
+    const oldDocuments = localKnowledge.getState().documents;
+    expect(oldDocuments).toHaveLength(1);
+    const oldCopyPath = oldDocuments[0].filePath;
+
+    const newSource = write('new.md', '# 规范\n\n生产环境接口超时时间为60秒。');
+    const { batchId, jobIds } = await run([newSource]);
+    expect(store.getJob(jobIds[0])).toMatchObject({
+      status: KnowledgeAuditStatus.AwaitingReview, localConfirmationRequired: true,
+    });
+    const relation = store.listRelations({ ownerScope: 'owner', batchId })[0];
+    expect(relation).toMatchObject({ rightIsHistory: true, rightFileName: 'old.md' });
+
+    expect(coordinator.resolveConflictChoice(relation.relationId, KnowledgeConflictKeepChoice.None))
+      .toEqual({ success: true });
+
+    // The new pending task and the admitted copy both leave; sources on disk stay untouched.
+    expect(localKnowledge.getState().documents).toHaveLength(0);
+    expect(fs.existsSync(oldCopyPath)).toBe(false);
+    expect(store.getJob(oldRun.jobIds[0])).toBeUndefined();
+    expect(store.getJob(jobIds[0])).toBeUndefined();
+    expect(store.listHistoryDocuments({ ownerScope: 'owner' })).toHaveLength(0);
+    expect(store.listRelations({ ownerScope: 'owner' })).toHaveLength(0);
+    expect(fs.readFileSync(oldSource, 'utf8')).toBeTruthy();
+    expect(fs.readFileSync(newSource, 'utf8')).toBeTruthy();
+  });
+
+  test('keeping the new side supersedes the admitted copy: old leaves the library, new is admitted', async () => {
+    const oldSource = write('old.md', '# 规范\n\n生产环境接口超时时间为30秒。');
+    await run([oldSource]);
+    const newSource = write('new.md', '# 规范\n\n生产环境接口超时时间为60秒。');
+    const { batchId, jobIds } = await run([newSource]);
+    const relation = store.listRelations({ ownerScope: 'owner', batchId })[0];
+
+    expect(coordinator.resolveConflictChoice(relation.relationId, KnowledgeConflictKeepChoice.A))
+      .toEqual({ success: true });
+
+    const documents = localKnowledge.getState().documents;
+    expect(documents.map((doc) => doc.name)).toEqual(['new.md']);
+    expect(store.getJob(jobIds[0])).toMatchObject({
+      status: KnowledgeAuditStatus.ReadyForSelection,
+      localDocumentId: documents[0].id,
+      localConfirmationRequired: false,
+    });
+    expect(store.listHistoryDocuments({ ownerScope: 'owner' }).map((doc) => doc.fileName)).toEqual(['new.md']);
+    expect(store.listRelations({ ownerScope: 'owner' })).toHaveLength(0);
+    expect(fs.readFileSync(newSource, 'utf8')).toBeTruthy();
+    expect(fs.readFileSync(oldSource, 'utf8')).toBeTruthy();
+  });
+
+  test('an uploaded admitted document excluded by a choice is removed locally only', async () => {
+    const oldSource = write('old.md', '# 规范\n\n生产环境接口超时时间为30秒。');
+    const oldRun = await run([oldSource]);
+    const oldJob = store.getJob(oldRun.jobIds[0])!;
+    store.markUploaded(oldJob.jobId, 'tianwen-doc-1');
+    const oldCopyPath = localKnowledge.getState().documents[0].filePath;
+
+    const newSource = write('new.md', '# 规范\n\n生产环境接口超时时间为60秒。');
+    const { batchId, jobIds } = await run([newSource]);
+    const relation = store.listRelations({ ownerScope: 'owner', batchId })[0];
+
+    expect(coordinator.resolveConflictChoice(relation.relationId, KnowledgeConflictKeepChoice.None))
+      .toEqual({ success: true });
+
+    // Cloud side has no delete path by design: the copy is removed locally, records are cleaned.
+    expect(localKnowledge.getState().documents).toHaveLength(0);
+    expect(fs.existsSync(oldCopyPath)).toBe(false);
+    expect(store.getJob(oldJob.jobId)).toBeUndefined();
+    expect(store.getJob(jobIds[0])).toBeUndefined();
+    expect(upload).not.toHaveBeenCalled();
+  });
+
   test('missing peers are pruned before admitting the first selected survivor', async () => {
     const available = write('available.md', '# 规范\n\n生产环境接口超时时间为30秒。');
     const missing = write('missing.md', '# 规范\n\n生产环境接口超时时间为60秒。');

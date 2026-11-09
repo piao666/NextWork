@@ -36,6 +36,7 @@ import {
   KnowledgeRelationType,
 } from '../../../shared/knowledgeAudit/constants';
 import { type TianwenConfig, type TianwenUploadResult } from '../../../shared/tianwen/constants';
+import type { LocalKbService } from '../docClassify/localKbService';
 import type { KnowledgeAuditModelClient, ModelJudgeInput } from './knowledgeAuditModelClient';
 import { excludeUnchangedAdmittedFiles } from './knowledgeAuditSubmission';
 import { KnowledgeConflictDecision } from './knowledgeConflictDecision';
@@ -46,7 +47,7 @@ import {
 } from './knowledgeExtractor';
 import { judgeClaimPair } from './localConflictJudge';
 import { isSupportedKnowledgeAuditFile, parseLocalDocument } from './localDocumentParser';
-import { LocalKnowledgeAdmission, type LocalKnowledgeAdmissionDeps } from './localKnowledgeAdmission';
+import { LocalKnowledgeAdmission } from './localKnowledgeAdmission';
 import { type KnowledgeDocRef, matchCandidateClaimPairs } from './localKnowledgeMatcher';
 import type { KnowledgeAuditJobRow, KnowledgeAuditStore } from './localKnowledgeStore';
 
@@ -54,9 +55,19 @@ import type { KnowledgeAuditJobRow, KnowledgeAuditStore } from './localKnowledge
 // 依赖注入
 // ---------------------------------------------------------------------------
 
+/**
+ * The coordinator's local-library dependency. Admission needs addFiles/getState; conflict
+ * exclusion additionally needs removeDocument so an excluded admitted side can actually
+ * leave the library (removal triggers the audit-footprint cleanup via onDocumentRemoved).
+ */
+export type CoordinatorLocalKnowledge = Pick<
+  LocalKbService,
+  'addFiles' | 'getState' | 'removeDocument'
+>;
+
 export interface KnowledgeAuditCoordinatorDeps {
   /** Optional only for standalone audit clients; the desktop app always supplies its local library. */
-  localKnowledge?: LocalKnowledgeAdmissionDeps['localKnowledge'];
+  localKnowledge?: CoordinatorLocalKnowledge;
   store: KnowledgeAuditStore;
   getOwnerScope: () => string;
   getTianwenConfig: () => TianwenConfig | undefined;
@@ -211,6 +222,7 @@ export class KnowledgeAuditCoordinator {
       getOwnerScope: deps.getOwnerScope,
       notifyChanged: deps.notifyChanged,
       admitReady: () => this.admission.admitCleanJobs(),
+      removeAdmitted: (localDocumentId) => this.removeAdmittedDocument(localDocumentId),
     });
   }
 
@@ -244,6 +256,20 @@ export class KnowledgeAuditCoordinator {
     console.log(
       `[KnowledgeAudit] Local knowledge document removed; deleted ${removed} bound audit job footprint(s)`,
     );
+  }
+
+  /**
+   * 冲突决策排除了已入库的文档：把它的副本从本地知识库移除（用户已明确表达意图），
+   * 再清理审计足迹。成功移除时 onDocumentRemoved 钩子通常已经做过清理，这里兜底再跑一遍，
+   * 保证钩子未接线、副本已缺失或移除失败时足迹也不会残留。天问云端文档永不受影响。
+   */
+  private removeAdmittedDocument(localDocumentId: string): void {
+    try {
+      this.deps.localKnowledge?.removeDocument(localDocumentId);
+    } catch (error) {
+      console.error('[KnowledgeAudit] Failed to remove an excluded document from the local knowledge base:', error);
+    }
+    this.handleLocalDocumentRemoved(localDocumentId);
   }
 
   pruneMissingJobs(batchId?: string): Set<string> {

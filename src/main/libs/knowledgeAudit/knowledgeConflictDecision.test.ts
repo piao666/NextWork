@@ -30,6 +30,8 @@ describe('KnowledgeConflictDecision', () => {
   let decision: KnowledgeConflictDecision;
   let admitReady: ReturnType<typeof vi.fn>;
   let notifyChanged: ReturnType<typeof vi.fn>;
+  let removeAdmitted: ReturnType<typeof vi.fn>;
+  let calls: string[];
   let directory: string;
 
   beforeEach(() => {
@@ -39,7 +41,17 @@ describe('KnowledgeConflictDecision', () => {
     directory = fs.mkdtempSync(path.join(os.tmpdir(), 'knowledge-conflict-'));
     admitReady = vi.fn(() => expect(db.inTransaction).toBe(false));
     notifyChanged = vi.fn(() => expect(db.inTransaction).toBe(false));
-    decision = new KnowledgeConflictDecision({ store, getOwnerScope: () => ownerScope, admitReady, notifyChanged });
+    calls = [];
+    removeAdmitted = vi.fn((localDocumentId: string) => {
+      calls.push(`remove:${localDocumentId}`);
+    });
+    decision = new KnowledgeConflictDecision({
+      store,
+      getOwnerScope: () => ownerScope,
+      admitReady,
+      notifyChanged,
+      removeAdmitted,
+    });
   });
 
   afterEach(() => {
@@ -177,7 +189,7 @@ describe('KnowledgeConflictDecision', () => {
     expect(store.hasHistoryDocument(b.jobId, ownerScope)).toBe(true);
   });
 
-  test('preserves admitted local-library documents and standalone history on both sides', () => {
+  test('excludes an admitted local-library document through the removal callback but keeps standalone history', () => {
     const admitted = job('admitted.md');
     const copyPath = path.join(directory, 'local-copy.md');
     fs.writeFileSync(copyPath, 'local copy');
@@ -190,7 +202,57 @@ describe('KnowledgeConflictDecision', () => {
     expect(store.hasHistoryDocument(admitted.jobId, ownerScope)).toBe(true);
     expect(store.hasHistoryDocument('standalone-history', ownerScope)).toBe(true);
     expect(store.getRelation(id)?.keepChoice).toBe(KnowledgeConflictKeepChoice.None);
+    // The decision layer delegates library removal; it never touches any physical file.
+    expect(removeAdmitted).toHaveBeenCalledExactlyOnceWith('local-document');
     expect(fs.readFileSync(copyPath, 'utf8')).toBe('local copy');
+  });
+
+  test.each([KnowledgeConflictKeepChoice.A, KnowledgeConflictKeepChoice.B, KnowledgeConflictKeepChoice.None])(
+    '%s removes every excluded admitted side before releasing survivors; both keeps them',
+    (choice) => {
+      const a = job('left.md');
+      const b = job('right.md');
+      store.markAdmitted(a.jobId, 'doc-left', path.join(directory, 'copy-left.md'));
+      store.markAdmitted(b.jobId, 'doc-right', path.join(directory, 'copy-right.md'));
+      const id = relation(a.jobId, b.jobId);
+      admitReady.mockImplementation(() => {
+        calls.push('admitReady');
+      });
+
+      decision.resolve(id, choice);
+
+      const expectLeft = choice === KnowledgeConflictKeepChoice.B || choice === KnowledgeConflictKeepChoice.None;
+      const expectRight = choice === KnowledgeConflictKeepChoice.A || choice === KnowledgeConflictKeepChoice.None;
+      if (choice === KnowledgeConflictKeepChoice.Both) {
+        expect(removeAdmitted).not.toHaveBeenCalled();
+        return;
+      }
+      const expected = [
+        ...(expectLeft ? ['remove:doc-left'] : []),
+        ...(expectRight ? ['remove:doc-right'] : []),
+        'admitReady',
+      ];
+      expect(calls).toEqual(expected);
+    },
+  );
+
+  test('a removal callback failure does not block the rest of the decision', () => {
+    const a = job('left.md');
+    const b = job('right.md');
+    store.markAdmitted(b.jobId, 'doc-right', path.join(directory, 'copy-right.md'));
+    const id = relation(a.jobId, b.jobId);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    removeAdmitted.mockImplementation(() => {
+      throw new Error('library gone');
+    });
+
+    expect(decision.resolve(id, KnowledgeConflictKeepChoice.None)).toEqual({ success: true });
+
+    expect(store.getJob(a.jobId)).toBeUndefined();
+    expect(admitReady).toHaveBeenCalledOnce();
+    expect(notifyChanged).toHaveBeenCalledExactlyOnceWith({});
+    expect(errorSpy.mock.calls.flat().join(' ')).toContain('excluded admitted document');
+    errorSpy.mockRestore();
   });
 
   test('uses the current displayed direction after a mirrored upsert', () => {
