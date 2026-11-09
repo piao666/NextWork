@@ -2,7 +2,7 @@
  * 知识审计协调器（开发方案 §14.6）。
  *
  * - 统一接管所有入库入口；
- * - 调度解析、提取、比较、确认和上传（并发 1，MVP 上限）；
+ * - 调度解析、提取、比较、确认和上传（批次之间串行，批次内各阶段的模型调用受限并发，上限 4）；
  * - 实施上传放行校验（§11.4）；
  * - 只有本模块可以调用 uploadFileToKb。
  *
@@ -38,6 +38,7 @@ import {
 import {
   KNOWLEDGE_AUDIT_CANDIDATE_BUDGETS,
   KNOWLEDGE_AUDIT_CONFIDENCE,
+  KNOWLEDGE_AUDIT_MODEL_CONCURRENCY,
   KnowledgeRelationType,
 } from '../../../shared/knowledgeAudit/constants';
 import {
@@ -50,6 +51,7 @@ import {
   type TianwenUploadResult,
 } from '../../../shared/tianwen/constants';
 import type { LocalKbService } from '../docClassify/localKbService';
+import { mapLimit } from './concurrency';
 import type { KnowledgeAuditModelClient, ModelJudgeInput } from './knowledgeAuditModelClient';
 import { excludeUnchangedAdmittedFiles } from './knowledgeAuditSubmission';
 import { KnowledgeConflictDecision } from './knowledgeConflictDecision';
@@ -252,7 +254,7 @@ type UpdateOutcome = (typeof UpdateOutcome)[keyof typeof UpdateOutcome];
 
 export class KnowledgeAuditCoordinator {
   private readonly runningBatches = new Set<string>();
-  /** 全局执行队列（并发 1，开发方案 §7.4：MVP 限制解析并发 1～2）。 */
+  /** 全局执行队列（批次间串行：一次只跑一个批次，批内阶段按上限并发）。 */
   private runChain: Promise<void> = Promise.resolve();
   /** 知识提取能力（依赖注入，缺省规则提取器）。 */
   private readonly extractor: KnowledgeExtractor;
@@ -817,10 +819,11 @@ export class KnowledgeAuditCoordinator {
       const parsed = new Map<string, Awaited<ReturnType<typeof parseLocalDocument>>>();
       const knowledgeByJob = new Map<string, LocalDocumentKnowledge>();
 
-      // 阶段 1：hashing + parsing + extracting（并发 1，MVP）。
-      for (const job of jobs) {
-        await this.runParsingPhases(job, parsed, knowledgeByJob);
-      }
+      // 阶段 1：hashing + parsing + extracting（受限并发，上限 4）。
+      // 解析是同步 CPU、提取是网络等待：并发主要让提取请求相互重叠；总并发由
+      // mapLimit 封顶，且全局执行队列保证同一时刻只有一个批次在跑。
+      await mapLimit(jobs, KNOWLEDGE_AUDIT_MODEL_CONCURRENCY, (job) =>
+        this.runParsingPhases(job, parsed, knowledgeByJob));
 
       // 阶段 2 前置：收集解析阶段回写的文件哈希（整文件级同内容判定用）。
       const fileHashByJobId = new Map<string, string>();

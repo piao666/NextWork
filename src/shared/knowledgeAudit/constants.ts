@@ -284,6 +284,14 @@ export const KNOWLEDGE_AUDIT_CONFIDENCE = {
   possibleThreshold: 0.65,
 } as const;
 
+/**
+ * 审计阶段的模型调用并发上限（提取 / 裁决共用）。
+ * 固定 4，与 docClassify/core/llm.ts 的 DEFAULT_CONCURRENCY 口径一致：
+ * 单批次的提取与裁决各自受限并发跑，且全局执行队列一次只跑一个批次，
+ * 在途模型调用数因此始终有界。
+ */
+export const KNOWLEDGE_AUDIT_MODEL_CONCURRENCY = 4;
+
 /** MVP 本地可解析扩展名（小写）。 */
 export const KNOWLEDGE_AUDIT_SUPPORTED_EXTENSIONS = [
   'txt',

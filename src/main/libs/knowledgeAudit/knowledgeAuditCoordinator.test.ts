@@ -348,6 +348,49 @@ describe('knowledgeAuditCoordinator', () => {
     expect(store.getJob(result.jobIds[0])?.status).toBe(KnowledgeAuditStatus.ReadyForSelection);
   });
 
+  test('extraction runs with bounded concurrency (never more than the configured limit in flight)', async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const concurrentCoordinator = new KnowledgeAuditCoordinator({
+      store,
+      getTianwenConfig: () => tianwenConfig,
+      getOwnerScope: () => 'user-a',
+      uploadFileToKb: async (): Promise<TianwenUploadResult> => ({ success: true, documentId: 'doc-1' }),
+      notifyChanged: () => undefined,
+      extractor: {
+        extract: async (request) => {
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          try {
+            // 让提取请求停在这里，暴露真实并发度。
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            return extractDocumentKnowledge(request.document);
+          } finally {
+            inFlight -= 1;
+          }
+        },
+      },
+    });
+
+    const files = Array.from({ length: 8 }, (_, index) =>
+      writeFile(`concurrent-${index}.md`, `# 规范\n\n第${index}条超时时间为${index + 1}秒。`));
+    const result = await concurrentCoordinator.submitBatch({
+      filePaths: files,
+      sourceType: KnowledgeAuditSourceType.Manual,
+    });
+    await concurrentCoordinator.runBatch(result.batchId);
+
+    // 并发被放开（>1）但被 mapLimit 封顶（<= 4）；全部分析完成。
+    expect(maxInFlight).toBeGreaterThan(1);
+    expect(maxInFlight).toBeLessThanOrEqual(4);
+    expect(inFlight).toBe(0);
+    expect(
+      store
+        .listJobs({ ownerScope: 'user-a', batchId: result.batchId })
+        .every((job) => job.status === KnowledgeAuditStatus.ReadyForSelection),
+    ).toBe(true);
+  });
+
   test('default extractor uses the injected model client and marks extractionMode=model', async () => {
     const coordinatorWithModelExtraction = new KnowledgeAuditCoordinator({
       store,
