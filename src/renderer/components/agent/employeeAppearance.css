@@ -302,7 +302,23 @@
   align-self: flex-start;
   margin-left: -4px;
   border-radius: 50%;
-  background: #294afb;
+  background: #f00e0e;
+}
+
+.employee-page .employee-installed-list {
+  scrollbar-color: transparent transparent;
+}
+
+.employee-page .employee-installed-list[data-scroll-active='true'] {
+  scrollbar-color: rgba(0, 0, 0, 0.1) transparent;
+}
+
+.employee-page .employee-installed-list::-webkit-scrollbar-thumb {
+  background: transparent;
+}
+
+.employee-page .employee-installed-list[data-scroll-active='true']::-webkit-scrollbar-thumb {
+  background: rgba(0, 0, 0, 0.1);
 }
 
 .employee-installed-detail {

@@ -2592,7 +2592,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
 
         {(activeTab === 'basic' || activeTab === 'settings' || activeTab === 'collaboration') && (
           <div className="employee-form-actions employee-installed-footer">
-            <button type="button" onClick={handleCancel} disabled={saving || profileSnapshot?.agentId !== agent.id}>{i18nService.t('cancel')}</button>
+            <button type="button" onClick={handleCancel} disabled={saving || profileSnapshot?.agentId !== agent.id}>{i18nService.t('reset')}</button>
             <button type="button" onClick={handleSave} disabled={saving || profileSnapshot?.agentId !== agent.id || !editedName.trim() || !editedDescription.trim()}>{i18nService.t('save')}</button>
           </div>
         )}

@@ -185,6 +185,7 @@ import {
 import MediaModelPicker from './MediaModelPicker';
 import { planPdfVisionBatches } from './pdfVisionBatching';
 import { isPdfFilePath, renderPdfPagesForVision } from './pdfVisionRender';
+import PromptAttachmentStrip from './PromptAttachmentStrip';
 import { buildSelectedKitContextPrompt } from './selectedKitContextPrompt';
 import { buildSelectedSkillRoutingPrompt } from './selectedSkillRoutingPrompt';
 import SelectedTextSnippetBadge from './SelectedTextSnippetBadge';
@@ -3448,12 +3449,12 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     : 'relative flex items-end gap-2 p-3 rounded-xl border border-border bg-surface';
 
   const textareaClass = isCompact
-    ? `w-full resize-none bg-transparent px-4 pb-1.5 text-sm leading-[var(--lobster-leading-sm)] text-foreground placeholder:dark:text-foregroundSecondary/60 placeholder:text-secondary/60 focus:outline-none min-h-[${minHeight}px] max-h-[${maxHeight}px] ${hasActiveContext ? 'pt-1.5' : 'pt-2'}`
+    ? `w-full resize-none bg-transparent px-4 pb-1.5 text-sm leading-[var(--lobster-leading-sm)] text-foreground placeholder:dark:text-foregroundSecondary/60 placeholder:text-secondary/60 focus:outline-none min-h-[${minHeight}px] max-h-[${maxHeight}px] ${hasAttachments || hasActiveContext ? 'pt-1.5' : 'pt-2'}`
     : isLarge
     ? `w-full resize-none bg-transparent px-4 pb-2 text-foreground placeholder:dark:text-foregroundSecondary/60 placeholder:text-secondary/60 focus:outline-none min-h-[${minHeight}px] max-h-[${maxHeight}px] ${
       useUnifiedLargeInputControls
-        ? `${hasActiveContext ? 'pt-2' : 'pt-3'} overflow-y-auto text-sm leading-[var(--lobster-leading-prompt)]`
-        : `${hasActiveContext ? 'pt-2' : 'pt-2.5'} text-[length:var(--lobster-text-promptLarge)] leading-[var(--lobster-leading-promptLarge)]`
+        ? `${hasAttachments ? 'pt-1.5' : hasActiveContext ? 'pt-2' : 'pt-3'} overflow-y-auto text-sm leading-[var(--lobster-leading-prompt)]`
+        : `${hasAttachments ? 'pt-1.5' : hasActiveContext ? 'pt-2' : 'pt-2.5'} text-[length:var(--lobster-text-promptLarge)] leading-[var(--lobster-leading-promptLarge)]`
     }`
     : 'flex-1 resize-none bg-transparent text-foreground placeholder:placeholder:text-secondary focus:outline-none text-sm leading-relaxed min-h-[24px] max-h-[200px]';
 
@@ -5322,10 +5323,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   }, [disabled, voiceInputLocksEditing]);
 
   const attachmentPreviewContent = hasAttachments ? (
-    <div
-      className="flex cursor-text flex-wrap gap-2"
-      onMouseDown={handleAttachmentPreviewMouseDown}
-    >
+    <PromptAttachmentStrip onMouseDown={handleAttachmentPreviewMouseDown}>
       {attachments.map((attachment) => {
         const ml = mediaLabels.find(m => m.attachment.path === attachment.path);
         return (
@@ -5337,11 +5335,11 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
           />
         );
       })}
-    </div>
+    </PromptAttachmentStrip>
   ) : null;
 
   const largeAttachmentPreview = hasAttachments ? (
-    <div className={`${isCompact ? 'max-h-[88px] px-3 pb-1 pt-2' : 'max-h-[156px] px-4 pb-1 pt-3'} overflow-y-auto`}>
+    <div>
       {attachmentPreviewContent}
     </div>
   ) : null;

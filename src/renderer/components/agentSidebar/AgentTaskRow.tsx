@@ -48,7 +48,7 @@ interface AgentTaskRowProps {
 const ACTION_MENU_VIEWPORT_PADDING = 8;
 const ACTION_MENU_VERTICAL_GAP = 4;
 const ACTION_MENU_HEIGHT = 164;
-const ACTION_MENU_WITH_BATCH_HEIGHT = 196;
+const ACTION_MENU_WITH_BATCH_HEIGHT = 198;
 
 const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
   task,
@@ -236,8 +236,8 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
       ? i18nService.t('myAgentSidebarRunning')
       : i18nService.t('myAgentSidebarUnreadResult');
   const menuItemClassName =
-    'flex w-full items-center gap-2 whitespace-nowrap px-2.5 py-1.5 text-left text-[13px] text-foreground transition-colors hover:bg-surface-raised';
-  const menuIconClassName = 'h-4 w-4';
+    'flex h-8 w-full items-center gap-1.5 whitespace-nowrap rounded-lg px-2 py-1.5 text-left text-[14px] font-normal leading-5 text-[#181818] transition-colors hover:bg-[rgba(225,227,232,0.5)] focus-visible:bg-[rgba(225,227,232,0.5)] dark:text-foreground dark:hover:bg-surface-raised dark:focus-visible:bg-surface-raised';
+  const menuIconClassName = 'h-4 w-4 shrink-0';
   const relativeTime = formatAgentTaskRelativeTime(task.updatedAt || task.createdAt);
   const showRelativeTime = !task.pinned && !contextLabel && task.indicator !== AgentSidebarIndicator.PendingPermission;
   const pinLabel = task.pinned ? i18nService.t('coworkUnpinSession') : i18nService.t('coworkPinSession');
@@ -471,65 +471,68 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
       {menuPosition && (
         <div
           ref={menuRef}
-          className="fixed z-[60] w-max min-w-[124px] max-w-[calc(100vw-16px)] overflow-hidden rounded-lg border border-border bg-surface shadow-lg"
+          className="fixed z-[60] flex w-[140px] max-w-[calc(100vw-16px)] flex-col rounded-2xl bg-white p-2 shadow-[0_0_12px_rgba(0,0,0,0.08)] ring-1 ring-inset ring-black/[0.08] dark:bg-surface dark:ring-border"
           style={{ top: menuPosition.top, right: menuPosition.right }}
           role="menu"
           onKeyDown={handleMenuKeyDown}
         >
-          {showBatchOption && (
+          <div className="flex flex-col gap-0.5">
+            {showBatchOption && (
+              <button
+                type="button"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  closeMenu();
+                  onEnterBatchMode();
+                }}
+                className={menuItemClassName}
+                role="menuitem"
+              >
+                <ListChecksIcon className={menuIconClassName} />
+                {i18nService.t('batchOperations')}
+              </button>
+            )}
             <button
               type="button"
               onClick={(event) => {
                 event.stopPropagation();
                 closeMenu();
-                onEnterBatchMode();
+                setIsRenaming(true);
               }}
               className={menuItemClassName}
               role="menuitem"
             >
-              <ListChecksIcon className={menuIconClassName} />
-              {i18nService.t('batchOperations')}
+              <EditIcon className={menuIconClassName} />
+              {i18nService.t('renameConversation')}
             </button>
-          )}
-          <button
-            type="button"
-            onClick={(event) => {
-              event.stopPropagation();
-              closeMenu();
-              setIsRenaming(true);
-            }}
-            className={menuItemClassName}
-            role="menuitem"
-          >
-            <EditIcon className={menuIconClassName} />
-            {i18nService.t('renameConversation')}
-          </button>
-          <button
-            type="button"
-            onClick={(event) => {
-              event.stopPropagation();
-              closeMenu();
-              void onTogglePin(!task.pinned);
-            }}
-            className={`${menuItemClassName} group/pin-menu`}
-            role="menuitem"
-          >
-            <PushPinIcon slashed={task.pinned} className={`${menuIconClassName} text-[#8D8D8D] group-hover/pin-menu:text-[#181818] dark:group-hover/pin-menu:text-foreground`} />
-            {task.pinned ? i18nService.t('coworkUnpinSession') : i18nService.t('coworkPinSession')}
-          </button>
-          <button
-            type="button"
-            onClick={(event) => {
-              event.stopPropagation();
-              closeMenu();
-              void onShare();
-            }}
-            className={menuItemClassName}
-            role="menuitem"
-          >
-            <ShareIcon className={menuIconClassName} />
-            {i18nService.t('coworkShareSession')}
-          </button>
+            <button
+              type="button"
+              onClick={(event) => {
+                event.stopPropagation();
+                closeMenu();
+                void onTogglePin(!task.pinned);
+              }}
+              className={menuItemClassName}
+              role="menuitem"
+            >
+              <PushPinIcon slashed={task.pinned} className={menuIconClassName} />
+              {task.pinned ? i18nService.t('coworkUnpinSession') : i18nService.t('coworkPinSession')}
+            </button>
+            <button
+              type="button"
+              onClick={(event) => {
+                event.stopPropagation();
+                closeMenu();
+                void onShare();
+              }}
+              className={menuItemClassName}
+              role="menuitem"
+            >
+              <ShareIcon className={menuIconClassName} />
+              {i18nService.t('coworkShareSession')}
+            </button>
+          </div>
+          <div role="separator" className="my-2 h-0 shadow-[0_0_0_0.5px_rgba(225,227,232,0.5)] dark:shadow-[0_0_0_0.5px_var(--lobster-border)]" />
           <button
             type="button"
             onClick={(event) => {
@@ -537,7 +540,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
               closeMenu();
               setShowConfirmDelete(true);
             }}
-            className={menuItemClassName}
+            className={`${menuItemClassName} !text-[#F00E0E]`}
             role="menuitem"
           >
             <TrashIcon className={menuIconClassName} />
