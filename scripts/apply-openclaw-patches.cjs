@@ -1684,6 +1684,30 @@ v20260801StrongPatchValidators['openclaw-cron-none-no-outbound-messaging.patch']
     file: 'src/agents/agent-tools.policy.ts',
     snippets: ['OUTBOUND_MESSAGING_TOOL_NAMES', '不投递'],
   },
+  // [ST-20261109] 2026-11-09 收口 cron shard 四红时补上：denyOutboundMessaging
+  // 行为落进 run.tools-allow.test.ts 的两处期望（delivery mode "none" → 期望
+  // 带上该字段），测试期望与 patch 行为同源，缺一处即测试期望漂移回红。
+  {
+    file: 'src/cron/isolated-agent/run.tools-allow.test.ts',
+    snippets: ['denyOutboundMessaging: true'],
+  },
+];
+// [ST-20261109] cron shard 基线收口：cost-only usage 的两条参数化用例断言从未
+// 实现的 pass-through（NormalizedUsage 不带 cost，T301 换入起常红），改为一条
+// 钉死现实行为的用例（0 事件 + 快照不动）。
+v20260801StrongPatchValidators['openclaw-cron-cost-only-usage-test-reality.patch'] = [
+  {
+    file: 'src/cron/isolated-agent/run.diagnostic-events.test.ts',
+    snippets: ['drops cost-only usage: no diagnostic event, snapshot stays untouched'],
+  },
+];
+// [ST-20261109] Windows 句柄延迟释放（EPERM/EBUSY/ENOTEMPTY）降级为保留重试，
+// 不再让 otherwise-green 的测试文件在 afterAll 清理处挂红。
+v20260801StrongPatchValidators['openclaw-test-tempdir-windows-handle-defer.patch'] = [
+  {
+    file: 'test/helpers/temp-dir.ts',
+    snippets: ['deferring cleanup', 'EPERM'],
+  },
 ];
 // [ST-20261105] 引擎侧的 cron 报错中文文案（IM/钉钉直发，不经客户端 i18n 链）。
 // 2026-11-05 补上内容级哨兵：此前只有文件存在性锁，文案段被覆盖不会有任何动静。

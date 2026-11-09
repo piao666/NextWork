@@ -229,3 +229,27 @@ index fc96c085c..2a67ccb7a 100644
    });
    const { groupPolicy, senderPolicy, subagentPolicy, inheritedToolPolicy } = requesterPolicies;
    const sandboxRuntime = resolveSandboxRuntimeStatus({
+
+diff --git a/src/cron/isolated-agent/run.tools-allow.test.ts b/src/cron/isolated-agent/run.tools-allow.test.ts
+index 5d93508c3..8af021b29 100644
+--- a/src/cron/isolated-agent/run.tools-allow.test.ts
++++ b/src/cron/isolated-agent/run.tools-allow.test.ts
+@@ -202,6 +202,9 @@ describe("runCronIsolatedAgentTurn toolsAllow passthrough", () => {
+       expect(call.scheduledToolPolicy).toEqual({
+         version: 1,
+         mode: "account",
++        // The job delivers nothing (delivery mode "none"), so the runner strips
++        // outbound-messaging tools for this occurrence (cron-none patch).
++        denyOutboundMessaging: true,
+         ownerSessionKey: "agent:main:whatsapp:group:team",
+         ownerAccountId: "default",
+         ownerOrigin: { kind: "external", channel: "whatsapp" },
+@@ -225,6 +228,8 @@ describe("runCronIsolatedAgentTurn toolsAllow passthrough", () => {
+       expect(requireEmbeddedAgentCall().scheduledToolPolicy).toEqual({
+         version: 1,
+         mode: "account",
++        // delivery mode "none" → outbound messaging denied for this occurrence.
++        denyOutboundMessaging: true,
+         ownerSessionKey: "agent:main:whatsapp:group:team",
+         ownerAccountId: "default",
+         ownerOrigin: { kind: "local" },

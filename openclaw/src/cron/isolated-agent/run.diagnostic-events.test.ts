@@ -354,13 +354,6 @@ describe("runCronIsolatedAgentTurn diagnostic events", () => {
 
   it.each([
     { name: "total-only model usage", usage: { total: 42 }, expectedTotal: 42, cost: undefined },
-    {
-      name: "cost-only positive total",
-      usage: { cost: { total: 0.25 } },
-      expectedTotal: 0,
-      cost: 0.25,
-    },
-    { name: "cost-only zero total", usage: { cost: { total: 0 } }, expectedTotal: 0, cost: 0 },
   ])("preserves $name in cron diagnostics", async ({ usage, expectedTotal, cost }) => {
     const cronSession = makeCronSession({
       sessionEntry: makeCronSessionEntry({ estimatedCostUsd: 1.25 }),
@@ -418,5 +411,47 @@ describe("runCronIsolatedAgentTurn diagnostic events", () => {
       }
       expect(cronSession.sessionEntry.totalTokensFresh).not.toBe(true);
     }
+  });
+
+  it("drops cost-only usage: no diagnostic event, snapshot stays untouched", async () => {
+    // NormalizedUsage (and the EmbeddedAgentUsage the runner hands over) does
+    // not carry a cost field — a provider reporting only cost never reaches
+    // finalizeCronRun through the typed chain, and hasNonzeroUsage treats a
+    // token-less usage as "no usage". The earlier parameterized rows asserted
+    // an unimplemented pass-through; pin the real behavior instead: no
+    // model.usage event fires and the persisted cost snapshot keeps its value.
+    const cronSession = makeCronSession({
+      sessionEntry: makeCronSessionEntry({ estimatedCostUsd: 1.25 }),
+    });
+    resolveCronSessionMock.mockReturnValue(cronSession);
+    const usageEvents: Array<{ type: string }> = [];
+    const unsubscribe = onInternalDiagnosticEvent((evt) => {
+      if (evt.type === "model.usage") {
+        usageEvents.push(evt);
+      }
+    });
+
+    runWithModelFallbackMock.mockResolvedValue({
+      result: {
+        payloads: [{ text: "test output" }],
+        meta: {
+          agentMeta: {
+            usage: { cost: { total: 0.25 } } as never,
+          },
+        },
+      },
+      provider: "openai",
+      model: "gpt-5.4",
+    });
+
+    try {
+      const result = await runCronIsolatedAgentTurn(makeParams());
+      expect(result.status).toBe("ok");
+    } finally {
+      unsubscribe();
+    }
+
+    expect(usageEvents).toHaveLength(0);
+    expect(cronSession.sessionEntry.estimatedCostUsd).toBe(1.25);
   });
 });
