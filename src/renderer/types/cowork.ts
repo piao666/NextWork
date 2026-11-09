@@ -101,6 +101,17 @@ export interface CoworkMessageMetadata {
    */
   optimisticPending?: boolean;
   isThinking?: boolean;
+  /**
+   * 工具调用的参数还在流式生成中（引擎 phase: input_delta）。此时调用还没
+   * 开始执行，是占位步骤；引擎会随事件带上实时 diff（liveEditDiff）。
+   * 上游 LobsterAI 同名字段，抄自其 types。
+   */
+  isGenerating?: boolean;
+  /**
+   * 参数流式期间的实时 +N/-N 行数计数（引擎 input_delta 事件的 diff 字段，
+   * 主进程 handleToolInputDelta 写入）。只在 isGenerating 期间有意义。
+   */
+  liveEditDiff?: { added: number; removed: number };
   isCommentary?: boolean;
   skillIds?: string[];
   skillPlacements?: import('../../shared/cowork/skillPlacement').CoworkSkillPlacement[];

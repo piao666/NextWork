@@ -1388,6 +1388,12 @@ type ActiveTurn = {
   sawNonTextContentBlocks: boolean;
   textStreamMode: TextStreamMode;
   toolUseMessageIdByToolCallId: Map<string, string>;
+  /**
+   * 参数还在流式生成中（phase: input_delta）的工具调用 id。这些 id 已有
+   * 占位 tool_use 消息在屏幕上（带实时 +N/-N），真正的 start 事件到来时
+   * 摘掉标记并用真实输入覆盖占位。抄自上游 LobsterAI。
+   */
+  generatingToolCallIds?: Set<string>;
   toolResultMessageIdByToolCallId: Map<string, string>;
   toolResultTextByToolCallId: Map<string, string>;
   /** Tool call ids that already produced a final (phase=result) outcome. */
@@ -1928,6 +1934,24 @@ type ChannelHistorySyncEntry = {
 
 const isRecord = (value: unknown): value is Record<string, unknown> => {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+};
+
+/** Tool stream phase OpenClaw emits while the model is still writing a file tool call's arguments. */
+const OPENCLAW_TOOL_INPUT_DELTA_PHASE = 'input_delta';
+
+/**
+ * 引擎 input_delta 事件 diff 字段的解析：{added, removed} 非负整数才收。
+ * 抄自上游 LobsterAI readLiveEditDiff。
+ */
+const readLiveEditDiff = (value: unknown): { added: number; removed: number } | null => {
+  if (!isRecord(value)) return null;
+  const readCount = (raw: unknown): number | null => (
+    typeof raw === 'number' && Number.isFinite(raw) ? Math.max(0, Math.floor(raw)) : null
+  );
+  const added = readCount(value.added);
+  const removed = readCount(value.removed);
+  if (added === null || removed === null) return null;
+  return { added, removed };
 };
 
 const truncateBtwResultText = (value: string): string => {
@@ -15876,6 +15900,48 @@ this.logAssistantModelLabel(
     this.resolveTurn(sessionId);
   }
 
+  /**
+   * 引擎在模型还在写文件类工具调用的参数时（phase: input_delta）流式发
+   * `+N/-M` 行数计数。OpenClaw 的实时计数器让一段最长的静默——生成大
+   * 文件——变成屏幕上可见的、跳动的数字。此时调用还没带真实输入；匹配的
+   * `start` 事件会填进来。抄自上游 LobsterAI handleToolInputDelta。
+   */
+  private handleToolInputDelta(
+    sessionId: string,
+    turn: ActiveTurn,
+    toolCallId: string,
+    toolName: string,
+    data: Record<string, unknown>,
+  ): void {
+    if (turn.planMode) return;
+    const liveEditDiff = readLiveEditDiff(data.diff);
+    if (!liveEditDiff) return;
+    const content = `Using tool: ${toolName}`;
+    const metadata: CoworkMessageMetadata = {
+      toolName,
+      toolInput: {},
+      toolUseId: toolCallId,
+      isGenerating: true,
+      liveEditDiff,
+    };
+    const existingMessageId = turn.toolUseMessageIdByToolCallId.get(toolCallId);
+    if (existingMessageId) {
+      // 只有这里创建的占位才能被刷新；已经 start 的步骤带真实输入，
+      // 迟到的 delta 不能抹掉它。
+      if (!turn.generatingToolCallIds?.has(toolCallId)) return;
+      this.store.updateMessage(sessionId, existingMessageId, { metadata });
+      this.emit('messageUpdate', sessionId, existingMessageId, content, metadata);
+      return;
+    }
+    this.splitAssistantSegmentBeforeTool(sessionId, turn, toolCallId);
+    turn.agentAssistantTextLength = 0;
+    const toolUseMessage = this.store.addMessage(sessionId, { type: 'tool_use', content, metadata });
+    turn.toolUseMessageIdByToolCallId.set(toolCallId, toolUseMessage.id);
+    (turn.generatingToolCallIds ??= new Set()).add(toolCallId);
+    this.emit('message', sessionId, toolUseMessage);
+    this.turnHistorySync.scheduleThinking(sessionId, toolCallId);
+  }
+
   private handleAgentToolEvent(sessionId: string, turn: ActiveTurn, data: unknown): void {
     if (!isRecord(data)) return;
 
@@ -15904,10 +15970,20 @@ this.logAssistantModelLabel(
     }
 
     if (!toolCallId) return;
-    if (phase !== 'start' && phase !== 'update' && phase !== 'result') return;
 
     const toolNameRaw = typeof data.name === 'string' ? data.name.trim() : '';
     const toolName = toolNameRaw || 'Tool';
+
+    // 引擎在模型还在写文件类工具参数时（phase: input_delta）流式发 +N/-N 行数
+    // 计数。此时调用还没开始执行——按上游做法落一条带实时计数的占位步骤，
+    // 把一大段最长的静默（生成大文件）变成屏幕上跳动的数字。抄自上游
+    // LobsterAI handleToolInputDelta。
+    if (phase === OPENCLAW_TOOL_INPUT_DELTA_PHASE) {
+      this.handleToolInputDelta(sessionId, turn, toolCallId, toolName, data);
+      return;
+    }
+    if (phase !== 'start' && phase !== 'update' && phase !== 'result') return;
+
     if (phase === 'start' && isGeneratedSkillCatalogRead(toolNameRaw, data.args)) {
       turn.generatedSkillCatalogReadToolCallIds.add(toolCallId);
       return;
@@ -16039,6 +16115,20 @@ this.logAssistantModelLabel(
       // Track sessions_spawn tool calls for subagent visualization
       if (toolNameRaw.toLowerCase() === 'sessions_spawn') {
         this.subagentTracker.onToolStart(toolCallId, toToolInputRecord(data.args), sessionId);
+      }
+    } else if (phase === 'start' && turn.generatingToolCallIds?.delete(toolCallId)) {
+      // 这一步在模型流式写参数时就已上屏（占位带实时计数）；真正的 start
+      // 到来时用真实输入覆盖占位、实时计数退役。抄自上游 LobsterAI。
+      const toolUseMessageId = turn.toolUseMessageIdByToolCallId.get(toolCallId);
+      if (toolUseMessageId) {
+        const startedMetadata = {
+          toolName,
+          toolInput: toToolInputRecord(data.args),
+          toolUseId: toolCallId,
+          isGenerating: false,
+        };
+        this.store.updateMessage(sessionId, toolUseMessageId, { metadata: startedMetadata });
+        this.emit('messageUpdate', sessionId, toolUseMessageId, `Using tool: ${toolName}`, startedMetadata);
       }
     }
 

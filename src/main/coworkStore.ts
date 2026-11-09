@@ -671,6 +671,10 @@ export interface CoworkMessageMetadata {
   isError?: boolean;
   isStreaming?: boolean;
   isFinal?: boolean;
+  /** 工具调用参数还在流式生成中（引擎 phase: input_delta，上游同名字段）。 */
+  isGenerating?: boolean;
+  /** 参数流式期间的实时 +N/-N 行数（引擎 input_delta 事件 diff 字段）。 */
+  liveEditDiff?: { added: number; removed: number };
   isCommentary?: boolean;
   skillIds?: string[];
   kitIds?: string[];

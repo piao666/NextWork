@@ -22,6 +22,7 @@ import type { CoworkMessage, CoworkMessageMetadata } from '../../types/cowork';
 import { ExecutionIconName } from '../icons/executionIconPaths';
 import { stripCronMetadataPrefix } from '../scheduledTasks/utils';
 import type { MediaPollingGroup } from './MediaPollingIndicator';
+import { ActivityStepKind } from './constants';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -2521,3 +2522,241 @@ export const getActivityCurrentActionText = (item: ConsolidatedItem): string => 
   const { name, summary } = getActivityStepDisplay(item);
   return summary ? `${name} ${summary}` : name;
 };
+
+// ── Live activity helpers（抄自上游 LobsterAI，供步骤行/live 窗口/实时 diff 用）──
+
+const PLAN_TOOL_NAMES = new Set(['progresscard', 'updateplan', 'todowrite']);
+
+export const isPlanToolName = (toolName: string | undefined): boolean => (
+  toolName !== undefined && PLAN_TOOL_NAMES.has(normalizeToolName(toolName))
+);
+
+const PROCESS_OUTPUT_ACTIONS = new Set(['poll', 'log', 'list']);
+
+/**
+ * 只读后台命令输出的 `process` 调用（poll/log/list）：在等一条已上屏的命令，
+ * 不算新步骤。抄自上游 LobsterAI isProcessOutputCheck。
+ */
+export const isProcessOutputCheck = (group: ToolGroupItem): boolean => {
+  const rawName = group.toolUse.metadata?.toolName;
+  if (typeof rawName !== 'string' || normalizeToolName(rawName) !== 'process') return false;
+  const action = getToolInputString(group.toolUse.metadata?.toolInput ?? {}, ['action']);
+  return action !== null && PROCESS_OUTPUT_ACTIONS.has(action.trim().toLowerCase());
+};
+
+export const isToolGroupSettled = (group: ToolGroupItem): boolean => {
+  const meta = group.toolResult?.metadata;
+  if (!group.toolResult) return false;
+  return !(meta?.isStreaming && !meta?.isFinal);
+};
+
+/**
+ * 参数还在流式生成中的工具调用（引擎 phase: input_delta）的实时
+ * +N/-N 行数计数。只在 isGenerating 期间有意义；匹配的 start 事件
+ * 到来后占位退役。抄自上游 LobsterAI getLiveEditDiff。
+ */
+export const getLiveEditDiff = (message: CoworkMessage): { added: number; removed: number } | null => {
+  if (!message.metadata?.isGenerating) return null;
+  const diff = message.metadata.liveEditDiff;
+  if (!diff || typeof diff.added !== 'number' || typeof diff.removed !== 'number') return null;
+  return { added: diff.added, removed: diff.removed };
+};
+
+export type ActivityLiveDetail =
+  | { kind: 'reasoning'; text: string }
+  | { kind: 'output'; text: string };
+
+const ACTIVITY_LIVE_DETAIL_MAX_CHARS = 220;
+
+const getTextTail = (value: string, maxChars: number): string => {
+  const collapsed = value.replace(/\s+/g, ' ').trim();
+  return collapsed.length <= maxChars ? collapsed : `…${collapsed.slice(-maxChars)}`;
+};
+
+const getLastNonEmptyLine = (value: string): string => {
+  const lines = value.split('\n');
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index].trim();
+    if (line) return line;
+  }
+  return '';
+};
+
+/**
+ * 活动行头下方那行弱化文案：正在跑的步骤眼下在干什么——流式思考的尾部，
+ * 或命令刚打印的最后一行。它让一段跑里最长的两个静默段屏幕仍在动。
+ * 头部文案已经说清的返回 null。抄自上游 LobsterAI getActivityLiveDetail。
+ */
+export const getActivityLiveDetail = (item: ConsolidatedItem): ActivityLiveDetail | null => {
+  if (item.type === 'assistant') {
+    if (!item.message.metadata?.isThinking) return null;
+    const text = getTextTail(item.message.content, ACTIVITY_LIVE_DETAIL_MAX_CHARS);
+    return text ? { kind: 'reasoning', text } : null;
+  }
+  if (item.type !== 'tool_group' || !item.group.toolResult) return null;
+  const rawName = item.group.toolUse.metadata?.toolName;
+  if (!isBashLikeToolName(typeof rawName === 'string' ? rawName : undefined)) return null;
+  const line = getLastNonEmptyLine(normalizeToolResultText(getToolResultRawText(item.group.toolResult)));
+  return line ? { kind: 'output', text: truncatePreview(line, ACTIVITY_LIVE_DETAIL_MAX_CHARS) } : null;
+};
+
+/**
+ * 一个工作项是否还带着自己的运行态：没有结果或结果还在流的工具步骤、
+ * 进行中的媒体生成，或仍在流式的 assistant 消息。
+ * 抄自上游 LobsterAI isActivityItemLive。
+ */
+export const isActivityItemLive = (item: ConsolidatedItem): boolean => {
+  if (item.type === 'tool_group') {
+    return !isToolGroupSettled(item.group)
+      || isMediaGenerateRunning(item.group)
+      || isMediaStatusPollRunning(item.group);
+  }
+  if (item.type === 'media_polling_group') {
+    return !item.group.isComplete;
+  }
+  return item.type === 'assistant' && Boolean(item.message.metadata?.isStreaming);
+};
+
+/**
+ * 一条还在流式的思考/回复的身份与长度标识，其余为 null。文本每增长一次
+ * 它就变一次，卡顿计时器以它为键测模型多久没再写。
+ * 抄自上游 LobsterAI getStreamingTextSignature。
+ */
+export const getStreamingTextSignature = (item: ConsolidatedItem | null): string | null => {
+  if (!item || item.type !== 'assistant' || !item.message.metadata?.isStreaming) return null;
+  return `${item.message.id}:${item.message.content.length}`;
+};
+
+/**
+ * 参数流式期间上屏、但工具从未开始的文件步骤：run 在生成中途停了，
+ * 什么都没写。turn 不再运行后它没有可展示的东西。
+ * 抄自上游 LobsterAI isAbandonedToolPlaceholder。
+ */
+export const isAbandonedToolPlaceholder = (item: AssistantTurnItem): boolean => (
+  item.type === 'tool_group'
+  && item.group.toolUse.metadata?.isGenerating === true
+  && !item.group.toolResult
+);
+
+/**
+ * 只在运行期间有意义的工作项：一条思考、一次对后台命令输出的等待、
+ * 一次进度卡更新。settle 后它们离开运行中 turn 的窗口（后续步骤从它们
+ * 接着算），完整列表里仍保留。抄自上游 LobsterAI isTransientActivityItem。
+ */
+export const isTransientActivityItem = (item: ConsolidatedItem): boolean => {
+  if (item.type === 'assistant') return item.message.metadata?.isThinking === true;
+  if (item.type !== 'tool_group') return false;
+  const rawName = item.group.toolUse.metadata?.toolName;
+  return isPlanToolName(typeof rawName === 'string' ? rawName : undefined)
+    || isProcessOutputCheck(item.group);
+};
+
+/** 运行中的 turn 在屏幕上保留的最新步骤数。抄自上游 LobsterAI。 */
+export const ACTIVITY_LIVE_WINDOW_STEPS = 5;
+
+export type LiveActivityWindow = {
+  /** 窗口之前的全部，折在一行「更早的步骤」后面。 */
+  earlier: ActivityChunkEntry[];
+  /** 那行折走的步骤数（不含思考与等待）。 */
+  earlierStepCount: number;
+  /** 最新的步骤，尾部项是 transient 时也保留。 */
+  recent: ActivityChunkEntry[];
+};
+
+/**
+ * 运行中 turn 的尾段显示什么：最新几步各占一行，更早的折进一行，
+ * 长 run 不再无限增长。settle 的 transient 项掉出窗口；尾部项永远
+ * 留着，所以「agent 眼下在干什么」那行永不消失。
+ * 抄自上游 LobsterAI getLiveActivityWindow。
+ */
+export const getLiveActivityWindow = (
+  entries: ActivityChunkEntry[],
+  maxSteps: number = ACTIVITY_LIVE_WINDOW_STEPS,
+): LiveActivityWindow => {
+  const steps = entries.filter((entry) => !isTransientActivityItem(entry.item));
+  const earlierStepCount = Math.max(0, steps.length - maxSteps);
+  const recent = steps.slice(earlierStepCount);
+  const lastEntry = entries[entries.length - 1];
+  if (lastEntry && isTransientActivityItem(lastEntry.item)) {
+    recent.push(lastEntry);
+  }
+  const earlier = earlierStepCount > 0 ? entries.slice(0, entries.indexOf(recent[0])) : [];
+  return { earlier, earlierStepCount, recent };
+};
+
+const MCP_TOOL_NAME_SEPARATOR = '__';
+
+/** 是否 MCP 工具名（含 `__` 分隔符）。抄自上游 LobsterAI isMcpToolName。 */
+export const isMcpToolName = (toolName: string | undefined): boolean => (
+  Boolean(toolName?.includes(MCP_TOOL_NAME_SEPARATOR))
+);
+
+/** MCP 工具名的动作半段（读者关心的部分）。抄自上游 LobsterAI。 */
+const getMcpToolActionName = (toolName: string): string => (
+  toolName.slice(toolName.lastIndexOf(MCP_TOOL_NAME_SEPARATOR) + MCP_TOOL_NAME_SEPARATOR.length)
+);
+
+const FILE_SEARCH_TOOL_NAMES = new Set(['glob', 'grep', 'find', 'ls', 'search', 'searchfiles', 'filesearch', 'listdir']);
+const WEB_SEARCH_TOOL_NAMES = new Set(['websearch', 'searchweb']);
+const WEB_FETCH_TOOL_NAMES = new Set(['webfetch', 'fetch', 'fetchurl', 'fetchpage']);
+const BROWSER_TOOL_NAMES = new Set(['browser', 'agentbrowser']);
+const MEMORY_TOOL_NAMES = new Set(['memorysearch', 'memoryget']);
+const SUBAGENT_IO_TOOL_NAMES = new Set(['sessionssend', 'sessionsread', 'sessionshistory', 'sessionslist', 'sessionsresume']);
+const MEDIA_GENERATE_TOOL_NAMES = new Set(['lobsteraivideogenerate', 'lobsteraiimagegenerate']);
+const SUBAGENT_TOOL_NAMES = new Set(['sessionsspawn', 'sessionsyield', ...SUBAGENT_IO_TOOL_NAMES]);
+const IMAGE_VIEW_TOOL_NAMES = new Set(['image', 'viewimage']);
+/** 内置 web 搜索，或 MCP 搜索类工具（如 `tavily__tavily_search`）。 */
+const isWebSearchToolName = (toolName: string | undefined): boolean => {
+  if (!toolName) return false;
+  if (WEB_SEARCH_TOOL_NAMES.has(normalizeToolName(toolName))) return true;
+  return isMcpToolName(toolName) && normalizeToolName(getMcpToolActionName(toolName)).includes('search');
+};
+
+/** 辅助步骤：进度卡/计划更新、后台命令输出轮询——摘要行不数它们。 */
+const isAuxiliaryActivityStep = (item: ConsolidatedItem): boolean => (
+  item.type === 'tool_group' && isTransientActivityItem(item)
+);
+
+/**
+ * 活动流单行步骤的语义类型判定（决定行首图标）。抄自上游 LobsterAI
+ * getActivityStepKind。
+ */
+export const getActivityStepKind = (item: ConsolidatedItem): ActivityStepKind => {
+  if (item.type === 'assistant') return ActivityStepKind.Thinking;
+  if (item.type === 'media_polling_group') return ActivityStepKind.Media;
+  if (item.type !== 'tool_group') return ActivityStepKind.Tool;
+  const rawName = item.group.toolUse.metadata?.toolName;
+  const toolName = typeof rawName === 'string' ? rawName : undefined;
+  const normalized = toolName ? normalizeToolName(toolName) : '';
+  if (isBashLikeToolName(toolName) || normalized === 'process') return ActivityStepKind.Command;
+  if (READ_TOOL_NAMES.has(normalized)) return ActivityStepKind.Read;
+  if (EDIT_TOOL_NAMES.has(normalized) || normalized === 'applypatch') return ActivityStepKind.Edit;
+  if (FILE_SEARCH_TOOL_NAMES.has(normalized) || MEMORY_TOOL_NAMES.has(normalized)) return ActivityStepKind.Search;
+  if (
+    isWebSearchToolName(toolName)
+    || WEB_FETCH_TOOL_NAMES.has(normalized)
+    || BROWSER_TOOL_NAMES.has(normalized)
+  ) {
+    return ActivityStepKind.Web;
+  }
+  if (MEDIA_GENERATE_TOOL_NAMES.has(normalized) || IMAGE_VIEW_TOOL_NAMES.has(normalized)) return ActivityStepKind.Media;
+  if (SUBAGENT_TOOL_NAMES.has(normalized)) return ActivityStepKind.Agent;
+  if (isPlanToolName(toolName)) return ActivityStepKind.Todo;
+  if (isCronToolName(toolName)) return ActivityStepKind.Schedule;
+  return ActivityStepKind.Tool;
+};
+
+/**
+ * 折叠 run 摘要行的图标：其文案领头的类型（命令、读文件、编辑，同
+ * getActivityGroupHeaderLabel 的排序），否则第一个其它工具步骤的类型。
+ * 抄自上游 LobsterAI getActivityGroupStepKind。
+ */
+export const getActivityGroupStepKind = (items: ConsolidatedItem[]): ActivityStepKind => {
+  const workItems = items.filter((item) => !isAuxiliaryActivityStep(item));
+  const kinds = (workItems.some((item) => item.type !== 'assistant') ? workItems : items)
+    .map(getActivityStepKind);
+  const leadKind = [ActivityStepKind.Command, ActivityStepKind.Read, ActivityStepKind.Edit]
+    .find((kind) => kinds.includes(kind));
+  return leadKind ?? kinds.find((kind) => kind !== ActivityStepKind.Thinking) ?? ActivityStepKind.Thinking;
+};
+
