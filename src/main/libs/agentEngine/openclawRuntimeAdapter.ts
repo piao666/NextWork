@@ -6103,6 +6103,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       handleBackfillHistory: (sessionId, messages) => {
         this.handleIncrementalBackfillHistory(sessionId, messages);
       },
+      handleSettleBackfillHistory: (sessionId, messages) => {
+        const turn = this.activeTurns.get(sessionId);
+        if (!turn) return;
+        // settle 消化窗口（sessions_yield 之后）里引擎不广播 agent-events，
+        // 用终态批量回填同一条物化管线做增量：syncToolResultsFromHistory 内含
+        // syncVisibleToolUsesFromHistory + syncBackfillableToolsFromHistory，
+        // 按已存在消息幂等，重复轮询安全。
+        this.syncToolResultsFromHistory(sessionId, turn, messages);
+      },
     });
     this.approvalController = new OpenClawApprovalController({
       getGatewayClient: () => this.gatewayClient,
@@ -16246,6 +16255,14 @@ this.logAssistantModelLabel(
       // Track subagent session keys from sessions_spawn results
       if (toolNameRaw.toLowerCase() === 'sessions_spawn' && finalContent) {
         this.subagentTracker.onSpawnResult(toolCallId, finalContent, toToolInputRecord(data.args));
+      }
+
+      // sessions_yield 返回＝主会话转入引擎内部的 settle 消化窗口（announce run）。
+      // 该窗口 agent-events 不广播到 session 事件流，工具步骤全靠轮询 chat.history
+      // 增量物化（2026-11-09 6m42s 任务：4 分钟消化期主进程零工具事件、终态才
+      // 批量 backfill 24 条）。轮询按 turn 存活自停，chat.final 即结束。
+      if (toolNameRaw.toLowerCase() === 'sessions_yield') {
+        this.turnHistorySync.startSettleBackfillPolling(sessionId);
       }
 
       // Mark subagent as done when parent retrieves result via sessions_resume/sessions_read
