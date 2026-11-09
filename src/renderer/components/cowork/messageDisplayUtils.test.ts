@@ -23,6 +23,8 @@ import {
   getToolResultCollapsedDisplay,
   getToolResultDisplay,
   isActivityConsolidatedItem,
+  isCronThinkingRestatementSegment,
+  isScheduledTaskTurn,
   sliceMessagesForCronRun,
   STRUCTURED_TEXT_FORMAT_MAX_CHARS,
   TOOL_RESULT_COLLAPSED_FULL_DISPLAY_MAX_CHARS,
@@ -790,4 +792,64 @@ test('view_image activity rows use the view semantic text with the image basenam
     { paths: ['/tmp/one.png', '/tmp/two.png'] },
     'completed',
   )).toBe('查看 one.png');
+});
+
+// ── isCronThinkingRestatementSegment：cron 轮思考誊抄段过滤（2026-11-09）──────
+// 现场形状照抄 fengyan 机 e72ac228 轮（定时娱乐新闻 19:20）：5 段 thinking 里
+// seq 10/13/18 整段重抄「已发清单」（引擎侧 FOOTER 禁令 b70b46879 拦不住
+// qwen3.6-plus），seq 5/7 是正常思考。判据按编号行占比 ≥40% 且 ≥3 行收口。
+
+test('cron thinking restatement segments: the three transcribed-list segments from the field trip are detected', () => {
+  // seq 13 原文开头（718 字段）：整段被清单支配。
+  const restated = `Let me analyze what's new and hasn't been covered yet. Looking at the history:
+
+Previously covered:
+1. 迪丽热巴不买房不住车住酒店
+2. 第39届金鸡奖颁奖典礼主持阵容官宣（蓝羽、刘昊然、关晓彤、杜江）
+3. 85花W盛典杨幂刘诗诗唐嫣
+4. EXO吃烤肉偶遇
+5. 金晨搬家三亚
+6. 赵丽颖金鸡创投主评审
+7. 《繁花》剧组起诉"古二"被驳回
+
+Now I'm looking for fresh topics from today.`;
+  expect(isCronThinkingRestatementSegment(restated)).toBe(true);
+
+  // seq 5 原文（172 字）：纯叙述，零编号行。
+  const narrative = 'Let me search for the latest entertainment news. I need to find 2 hot entertainment news items that haven\'t been sent before. Let me search for current entertainment news.';
+  expect(isCronThinkingRestatementSegment(narrative)).toBe(false);
+
+  // seq 7 原文（46 字）：一句话。
+  expect(isCronThinkingRestatementSegment('Let me search for current entertainment news.')).toBe(false);
+});
+
+test('cron thinking restatement segments: normal enumerated thinking stays visible', () => {
+  // 普通思考里列两条要点：编号行只有 2 行（< 3），不中闸。
+  expect(isCronThinkingRestatementSegment('两个方向都要试：\n1. 先搜热榜\n2. 再搜关键词\n都失败的话就换源。')).toBe(false);
+
+  // 编号行占比不足 40%：清单只占开头一小截，后面是大段分析。
+  const mostlyNarrative = `先对齐已发内容：
+1. 哥斯拉北美开画
+2. 费加罗盛典让C位
+接下来逐条核实今天的候选新闻：哥斯拉这条要查北美票房的准确数字和对比基准，费加罗这条要确认三位演员的原话，避免把网友的二次演绎当成现场实录。最后还要检查两条的发布时间是否都在今天以内，不能拿昨天的旧闻充数。`;
+  expect(isCronThinkingRestatementSegment(mostlyNarrative)).toBe(false);
+
+  // 空/null 不判。
+  expect(isCronThinkingRestatementSegment('')).toBe(false);
+  expect(isCronThinkingRestatementSegment(null)).toBe(false);
+  expect(isCronThinkingRestatementSegment(undefined)).toBe(false);
+});
+
+test('isScheduledTaskTurn: only cron wake messages open the gate, plain turns do not', () => {
+  const { wake, thinking } = cronRunMessageFactory();
+  const cronTurn = { id: 't1', userMessage: wake('run-1', 1_000), assistantItems: [{ type: 'assistant' as const, message: thinking(1_000) }] };
+  expect(isScheduledTaskTurn(cronTurn)).toBe(true);
+
+  const plainTurn = {
+    id: 't2',
+    userMessage: { id: 'u1', type: 'user', content: '帮我查个新闻', timestamp: 1_000 } as CoworkMessage,
+    assistantItems: [],
+  };
+  expect(isScheduledTaskTurn(plainTurn)).toBe(false);
+  expect(isScheduledTaskTurn({ id: 't3', userMessage: null, assistantItems: [] })).toBe(false);
 });

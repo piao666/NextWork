@@ -1148,6 +1148,38 @@ export const isScheduledTaskTurnStart = (message: CoworkMessage | null | undefin
   isSurfacedCronPrompt(message ?? undefined) || isEngineCronRunPrompt(message ?? undefined);
 
 /**
+ * 定时任务轮的「思考段」是不是被回灌清单支配的誊抄段（仅展示层过滤，不动落库）。
+ *
+ * 背景（2026-11-05 修复 + 2026-11-09 fengyan 机复发定案）：cron 回灌块为防重复把
+ * 「已发过的内容」整份注入 user 消息，引擎侧 FOOTER 禁令已扩到思考过程
+ * （b70b46879「也不要在思考过程里逐条誊抄」），但 qwen3.6-plus 实测拿到明确禁令
+ * 仍在 thinking 里整段重抄清单（e72ac228 轮 5 段思考有 3 段誊抄，措辞各不相同，
+ * 逐字比对排除投递层重复）。软约束对它失效，展示侧兜底成了唯一防线。
+ *
+ * 形态判据（对**原始** thinking 文本算，不翻译后算）：
+ * - 编号行 = `1. xxx` / `2、xxx` 这类 ≤2 位数序号打头的短行；
+ * - 非空行里编号行占比 ≥ 40% 且编号行 ≥ 3 行 → 判为誊抄段，整段不渲染。
+ *   誊抄段的主体就是清单本身（实测 seq 10/13/18 三段占比 70%+），阈值收得
+ *   宁漏勿误：正常思考里偶尔列个两三条要点（如「方案 A/B」枚举）不会中招。
+ */
+const NUMBERED_LINE_RE = /^\s*\d{1,2}[.、)）]\s*\S/;
+
+export const isCronThinkingRestatementSegment = (text: string | null | undefined): boolean => {
+  if (!text) return false;
+  const lines = text.split('\n').map(line => line.trim()).filter(line => line !== '');
+  if (lines.length === 0) return false;
+  let numbered = 0;
+  for (const line of lines) {
+    if (NUMBERED_LINE_RE.test(line)) numbered += 1;
+  }
+  return numbered >= 3 && numbered / lines.length >= 0.4;
+};
+
+/** 该轮是不是定时任务轮（思考誊抄过滤只对 cron 轮开，普通会话思考照常展示）。 */
+export const isScheduledTaskTurn = (turn: ConversationTurn | null | undefined): boolean =>
+  Boolean(turn?.userMessage) && isScheduledTaskTurnStart(turn?.userMessage ?? undefined);
+
+/**
  * 相邻的「同一轮定时任务 run」user 消息去重（仅展示层，不改落库数据）。
  *
  * 同一轮 run 会在会话里并排留下两条 user 消息：app 在 run 一开始就把任务提示词

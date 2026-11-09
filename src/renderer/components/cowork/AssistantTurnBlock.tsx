@@ -72,7 +72,9 @@ import {
   hasText,
   isActivityConsolidatedItem,
   isContextCompactionMessage,
+  isCronThinkingRestatementSegment,
   isDuplicateGeneratedVideoAssistantMessage,
+  isScheduledTaskTurn,
   shouldHideContextCompactionMessage,
   type ToolGroupItem,
 } from './messageDisplayUtils';
@@ -656,6 +658,9 @@ const AssistantTurnBlock: React.FC<{
   // 本轮净耗时：从用户发出这条消息算到最后一条产出消息（工具往返都算在内）。
   // 跑到一半没有终点消息，就用当前时刻 —— 所以流式期间这行一直有数、且实时递增。
   const turnStartMs = turn.userMessage?.timestamp;
+  // 定时任务轮：思考誊抄过滤（2026-11-09）只对 cron 轮开。判定用 isScheduledTaskTurn
+  // 同源判据（userMessage 带 cron 唤醒标记），普通会话思考照常展示。
+  const isCronTurn = isScheduledTaskTurn(turn);
   const processedMs = useMemo(() => {
     if (typeof turnStartMs !== 'number' || !Number.isFinite(turnStartMs)) return null;
     const endMs = isStreamingTurn ? liveNowMs : getTurnEndTimestamp(turn);
@@ -1192,6 +1197,14 @@ const AssistantTurnBlock: React.FC<{
       // 译文由本轮那颗「译成中文」统一下发：翻哪一段由消息 id 查表决定，
       // 没译文（本来就是中文）的段照旧显示原文。
       if (item.message.metadata?.isThinking) {
+        // 定时任务轮的「清单誊抄段」整段不渲染（2026-11-09）：cron 回灌块把已发
+        // 清单注入 user 消息后，qwen3.6-plus 在 thinking 里反复整段重抄（引擎侧
+        // FOOTER 禁令 b70b46879 实测拦不住），誊抄内容与唤醒消息里的清单完全冗余。
+        // 判据对**原始**文本算（isCronThinkingRestatementSegment），翻译与否不影响；
+        // 落库不动，只过滤展示。普通会话思考不走这条闸。
+        if (isCronTurn && isCronThinkingRestatementSegment(item.message.content)) {
+          return null;
+        }
         // 展开与否按「本轮在跑 且 这一段还在长」算，不直接信消息自带的 isStreaming：
         // 逐条渲染后，任何一段残留 true 都会让它在跑完后仍摊开着（原来合并块用的是
         // 整轮标记，跑完必收起，所以没这问题）。判据与 turnHasSelfIndicatingActivity 同源。
