@@ -214,6 +214,19 @@ export type RoutingLedgerEntry = {
    *  轮次（分类回看非空 vs tier 取最新行），这个标记让 46 轮重分布 / L1 造轮复盘
    *  能区分「继承最近一轮真实分类」与「跨话题误继承」。缺省/null = 未继承或旧行。 */
   l1HistorySource?: 'latest-turn' | 'previous-valid-classification';
+  /** T3（旁路对比形态 A，裁决⑥）：legacy 链路的档位结论。compare/legacy 模式下
+   *  这一侧是**生效方**；next 模式缺省 = 本轮没有跑 legacy 判定（或旧行）。 */
+  legacyTier?: 'strong' | 'default';
+  /** T3：新链路（decideTurnTier）的档位结论（compare 模式下的影子方）。next 模式
+   *  下与 tierRequested 同值，为省字段不重复写——只在 compare/legacy 行上出现。 */
+  nextTier?: 'strong' | 'default' | 'undecided';
+  /** T3：新链路档位来源（decideTurnTier.source），分析分歧轮时定位走哪条臂。 */
+  nextTierSource?: string;
+  /** T3：compare 模式下两条链路结论是否不同（tier 直接对比）。缺省 = 非 compare 轮。 */
+  chainDivergent?: boolean;
+  /** T3：分歧方向。legacy-only-strong = 旧链路升、新链路不升；next-only-strong =
+   *  新链路升、旧链路不升。两者同侧（含同 default）= null。 */
+  chainDivergence?: 'legacy-only-strong' | 'next-only-strong' | null;
   /** Engine-channel rows from the 2026-09-13 null-retry era: the retry turn
    * granted after a first classify null. Kept for historical data only —
    * per-turn routing (0914 领导评审#4, no session pin) retired the

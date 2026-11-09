@@ -313,6 +313,13 @@ import {
 } from './libs/agentEngine/directCoworkClassifyRules';
 import { decideL3, L3_POLICY_VERSION } from './libs/agentEngine/directCoworkL3Rules';
 import {
+  decideLegacyTurnTier,
+  LEGACY_LIVE_MODES,
+  type LegacyTierDecision,
+  legacyViaForChannel,
+  resolveRoutingChainMode,
+} from './libs/agentEngine/directCoworkLegacyTier';
+import {
   runDirectTurn,
   setDirectChunkBroadcast,
 } from './libs/agentEngine/directCoworkStream';
@@ -13308,6 +13315,9 @@ if (sessionAgentId !== 'main') {
       // 「手选/路由关闭（未参与）」「方向闸/无目标/目标不可用（申请被拦）」）。
       // 没申请 strong、或升档成功 → null。tierRequested 缺省 = 合并层没跑。
       let directBlockedReason: RoutingLedgerEntry['upgradeBlockedReason'] = null;
+      // T3 形态 A：legacy 判定在升档块内算、块外台账写入要引用——块外先声明
+      //（null = next 轮 / 升档块没跑，两种语义在台账上都表现为「无 T3 字段」）。
+      let legacyTierDecision: LegacyTierDecision | null = null;
       if (routeTierEnabled && !userPickedModel) {
         const wantsStrongTier = classification !== null
           && (classification.complexity === 'complex' || classification.complexity === 'reasoning');
@@ -13346,7 +13356,24 @@ if (sessionAgentId !== 'main') {
         });
         const nullTierFallback = tierDecision.source === 'l3_null_protection'
           || tierDecision.source === 'null_inherited_tier';
-        const wantsStrongTierForTurn = tierDecision.tier === 'strong';
+        // ── T3 旁路对比（形态 A，裁决⑥）：direct 通道同构接线 ─────────────
+        // 与引擎侧同一套纪律：legacy 判定只在 legacy/compare 轮计算，输入共用
+        // 本轮分类结果与 null 轮台账读取；era 的 direct 继承臂没有轻交互否决
+        //（era 快照的一字之差锚，见 decideLegacyTurnTier 的 channel 分支）。
+        const routingChainMode = resolveRoutingChainMode();
+        legacyTierDecision = LEGACY_LIVE_MODES.has(routingChainMode)
+          ? decideLegacyTurnTier({
+              prompt,
+              l2Complexity: classification?.complexity ?? null,
+              inheritedClassification: nullInheritedVerdict?.classification ?? null,
+              inheritedTier: nullInheritedVerdict?.tier ?? null,
+              channel: 'direct',
+            })
+          : null;
+        // 形态 A 生效位：compare/legacy 轮由 legacy 结论定档；next 轮照旧。
+        const wantsStrongTierForTurn = legacyTierDecision
+          ? legacyTierDecision.tier === 'strong'
+          : tierDecision.tier === 'strong';
         directTierDecision = tierDecision;
         directGateBlocked = wantsStrongTierForTurn
           && !!strongTierModel
@@ -13373,9 +13400,13 @@ if (sessionAgentId !== 'main') {
         ) {
           turnModelId = strongTierModel;
           directRouteUpgraded = true;
-          directRouteVia = tierSourceToLedgerVia(tierDecision.source) === 'engine-route'
+          // via 取生效方（legacy 轮）的结论；era direct 通道的折算口径不变。
+          const activeVia = legacyTierDecision
+            ? legacyViaForChannel(legacyTierDecision.via, 'direct')
+            : tierSourceToLedgerVia(tierDecision.source);
+          directRouteVia = activeVia === 'engine-route'
             ? 'direct-route'
-            : tierSourceToLedgerVia(tierDecision.source) as typeof directRouteVia;
+            : activeVia as typeof directRouteVia;
           const directDimensionTrace = directDimension && directDimension !== 'general'
             ? ` dim=${directDimension}/${DIMENSION_LABEL[directDimension]}`
               + ` target=${describeModelDimensionScore(strongTierModel, directDimension)}`
@@ -13427,7 +13458,10 @@ if (sessionAgentId !== 'main') {
           l3RuleId: directL3Decision?.ruleId ?? undefined,
           l3PolicyVersion: directL3Decision ? L3_POLICY_VERSION : undefined,
           l3Mode: directL3Decision?.mode,
-          ...(directTierDecision && directL3Decision
+          // T3 形态 A：tier 记生效方。compare 轮上生效方是 legacy —— directRouteUpgraded
+          // 由 legacy 的 wantsStrongTierForTurn 驱动，所以 tier 仍是实际生效档位；
+          // next 轮（下一分支缺省块）语义不变。
+          ...(legacyTierDecision && directTierDecision && directL3Decision
             ? {
                 ...buildTierLedgerFields({
                   decision: directTierDecision,
@@ -13455,6 +13489,17 @@ if (sessionAgentId !== 'main') {
                 l1RuleId: classifyRuleHit?.ruleId,
                 // B5 补口（缺陷 3）：继承来源，ruleHit 未命中时缺省。
                 l1HistorySource: classifyRuleHit?.historySource ?? undefined,
+                // T3（compare 双判记账）：与引擎写入点同构；direct 侧 directTierDecision
+                // 只在升档块里出现，compare 行上 nextTier 仍来自 tierDecision。
+                ...(legacyTierDecision && directTierDecision ? {
+                  legacyTier: legacyTierDecision.tier,
+                  nextTier: directTierDecision.tier,
+                  nextTierSource: directTierDecision.source,
+                  chainDivergent: legacyTierDecision.tier !== directTierDecision.tier,
+                  chainDivergence: legacyTierDecision.tier === directTierDecision.tier
+                    ? null
+                    : (legacyTierDecision.tier === 'strong' ? 'legacy-only-strong' : 'next-only-strong'),
+                } : {}),
               }
             : {
                 // 合并层没跑：手选（manual-selection）或路由关闭（disabled-route）。

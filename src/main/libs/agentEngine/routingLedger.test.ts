@@ -405,3 +405,60 @@ describe('B5 补口：effectiveModel / l1RuleId / l1HistorySource 台账字段',
     expect(parsed.l1HistorySource).toBeUndefined();
   });
 });
+
+describe('T3 旁路对比：compare 双判字段（legacyTier/nextTier/chainDivergent）', () => {
+  const file = () => path.join(tmpRoot, 'userData', 'routing-ledger');
+  const lastRow = () => {
+    const lines = fs.readFileSync(path.join(file(), fs.readdirSync(file())[0]), 'utf8').trim().split('\n');
+    return JSON.parse(lines[lines.length - 1]);
+  };
+
+  test('compare 轮：五字段全量落账，分歧行方向正确', () => {
+    appendRoutingLedgerEntry(makeEntry({
+      tier: 'strong',
+      legacyTier: 'strong',
+      nextTier: 'default',
+      nextTierSource: 'l2_decision',
+      chainDivergent: true,
+      chainDivergence: 'legacy-only-strong',
+    }));
+    const row = lastRow();
+    expect(row.legacyTier).toBe('strong');
+    expect(row.nextTier).toBe('default');
+    expect(row.nextTierSource).toBe('l2_decision');
+    expect(row.chainDivergent).toBe(true);
+    expect(row.chainDivergence).toBe('legacy-only-strong');
+  });
+
+  test('同侧轮：chainDivergent=false、chainDivergence=null 也如实序列化', () => {
+    appendRoutingLedgerEntry(makeEntry({
+      legacyTier: 'default',
+      nextTier: 'default',
+      nextTierSource: 'classifier_failed',
+      chainDivergent: false,
+      chainDivergence: null,
+    }));
+    const row = lastRow();
+    expect(row.chainDivergent).toBe(false);
+    expect(row.chainDivergence).toBeNull();
+  });
+
+  test('next-only-strong 方向枚举可序列化', () => {
+    appendRoutingLedgerEntry(makeEntry({
+      legacyTier: 'default',
+      nextTier: 'strong',
+      nextTierSource: 'l3_high_confidence',
+      chainDivergent: true,
+      chainDivergence: 'next-only-strong',
+    }));
+    expect(lastRow().chainDivergence).toBe('next-only-strong');
+  });
+
+  test('旧行（无 T3 字段）照常反序列化——缺省即「非 compare 轮」', () => {
+    const parsed = JSON.parse(JSON.stringify(makeEntry({}))) as RoutingLedgerEntry;
+    expect(parsed.legacyTier).toBeUndefined();
+    expect(parsed.nextTier).toBeUndefined();
+    expect(parsed.chainDivergent).toBeUndefined();
+    expect(parsed.chainDivergence).toBeUndefined();
+  });
+});

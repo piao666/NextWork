@@ -259,6 +259,11 @@ import {
   matchClassificationRules,
 } from './directCoworkClassifyRules';
 import { decideL3, L3_POLICY_VERSION } from './directCoworkL3Rules';
+import {
+  decideLegacyTurnTier,
+  LEGACY_LIVE_MODES,
+  resolveRoutingChainMode,
+} from './directCoworkLegacyTier';
 import { buildTierLedgerFields, decideTurnTier, tierSourceToLedgerVia } from './directCoworkTierDecision';
 import {
   buildBlindedArbitrationPrompt,
@@ -282,7 +287,6 @@ import {
   type IntentDimension,
   resolveDimensionForClassification,
 } from './intentModelRouting';
-import { isLayaActiveArm, selectActiveSkillAfterShortlist } from './layaActiveRouter';
 import {
   appendNativeTraceLine,
   getNativeTraceBatch,
@@ -9110,44 +9114,6 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
             });
             selectedSkillId = dual.selectedSkill;
             pendingDualPathTrace = dual.trace;
-          } else if (
-            candidates.length > 0
-            && proxyPort
-            && isLayaActiveArm({
-              sessionId: sessionKey,
-              candidateIds: candidates.map((candidate) => candidate.id),
-              taskText: effectivePrompt,
-            })
-          ) {
-            // T5 Laya Active 灰度（三件套，默认全关）：白名单场景按会话稳定分组
-            // 50/50。Active 臂由 Laya systemone 终选，成功轮 Native Stage2 不启动
-            // （省一跳）；invalid/timeout/http_error/not_ready 回退并**采用 Native
-            // Stage2 的真实结果**（实验 C P0 纪律，不允许用 Laya 空结果伪装）。
-            // 对照臂走 Native 并记 trace。gate 未过的轮落到下方原路径，行为不变。
-            const layaActiveOutcome = await selectActiveSkillAfterShortlist({
-              // runId 在本块之后才声明（TDZ）：延迟求值，与 advisory 闭包同模式。
-              resolveRunId: () => runId,
-              sessionId: sessionKey,
-              taskText: effectivePrompt,
-              candidates: candidates.map((candidate) => ({
-                id: candidate.id,
-                description: candidate.description,
-              })),
-              runNativeStage2: () => (this.options.routeTurnSkill ?? routeTurnSkill)({
-                prompt: effectivePrompt,
-                candidates,
-                port: proxyPort,
-                model: resolveClassifyModel(),
-                extraBody: resolveClassifyExtraBody(),
-                timeoutMs: SKILL_ROUTE_STAGE_TIMEOUT_MS,
-                ...(nativeTraceOn
-                  ? { onAttempt: (attempt: SkillRouteAttempt) => { skillRouteAttempts[attempt.stage] = attempt; } }
-                  : {}),
-              }),
-            });
-            if (layaActiveOutcome.handled) {
-              selectedSkillId = layaActiveOutcome.selectedSkillId;
-            }
           } else if (candidates.length > 0 && proxyPort) {
             // P6：Advisory（默认关闭）。Laya 预取与 Stage2 并行；Stage2 完成后收口，
             // 只有「Native 空终选 + Laya 合法候选」才允许自动采纳（见 b2HighValueGate）。
@@ -9268,6 +9234,9 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     let classifyPluginEntries: readonly TurnPluginIndexEntry[] = [];
     let tierClassifyHistoryUserMessages: string[] = [];
     let tierClassifyRuleHit: ClassificationRuleHit | null = null;
+    // T3 形态 A：anaphora 台账判决在分类器块内读、合并层块外的 legacy 判定还要用
+    // —— 块外先声明（null = 非指代轮，与块内语义一致），块内改赋值，免二次读盘。
+    let anaphoraLedgerVerdict: ReturnType<typeof readLastRoutingVerdictBySession> | null = null;
     // 【媒体生成轮 · 2026-10-10】本轮由 main.ts 判定为生图/生视频（判据见
     // src/main/mediaTurnModelRouting.ts）。这类轮次把手选的对话模型中立化：
     // 驱动模型改用 agent 默认，且**全程不写库**——手选态一个字都不动（不
@@ -9391,9 +9360,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         // row's effective tier (2026-09-16: a「继续」on a nullFallback→strong
         // long task stays strong instead of falling back to flash). The
         // ledger read only runs for anaphora-shaped prompts.
-        const anaphoraLedgerVerdict = isShortAnaphoraShaped(prompt)
+        const anaphoraVerdict = isShortAnaphoraShaped(prompt)
           ? readLastRoutingVerdictBySession(sessionId)
           : null;
+        anaphoraLedgerVerdict = anaphoraVerdict;
         tierClassifyRuleHit = matchClassificationRules({
           prompt,
           inheritedClassification: anaphoraLedgerVerdict?.classification ?? null,
@@ -9653,13 +9623,40 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         inherited: nullInheritedVerdict,
         nowMs: Date.now(),
       });
-      const nullTierFallback = tierDecision.source === 'l3_null_protection'
-        || tierDecision.source === 'null_inherited_tier';
-      /** 本轮最终要求的档位：分类判决、null 兜底、长任务硬规则三者取并集。 */
-      const wantsStrongTierForTurn = tierDecision.tier === 'strong';
-      /** 升档来源，进台账（vision 路由优先级更高，见下面 upgradeTrail）。 */
-      const strongTierVia = tierSourceToLedgerVia(tierDecision.source) as
-        'engine-route' | 'null-fallback' | 'long-task-shape' | 'l1-tier-floor';
+      // ── T3 旁路对比（形态 A，裁决⑥：compare 常开）──────────────────────
+      // legacy 判定与 next 判定共用同一次分类结果与同一次台账读取（0 次额外模型
+      // 调用）。era 语义里 null 轮的台账读取与现行同源（readLastRoutingVerdictBySession），
+      // anaphora 轮已经在上面读过了（anaphoraLedgerVerdict），不重复读。词表/
+      // 句式预门在 B1/B4 前后未变（era 快照可对拍）；legacyIsLongTaskShaped 是 era
+      // 宽词表的独立重抄，不走 decideL3（那是 B3 的东西）。
+      const routingChainMode = resolveRoutingChainMode();
+      const legacyInheritedVerdict = !classification && !tierClassifyRuleHit
+        ? (anaphoraLedgerVerdict ?? readLastRoutingVerdictBySession(sessionId))
+        : null;
+      const legacyTierDecision = LEGACY_LIVE_MODES.has(routingChainMode)
+        ? decideLegacyTurnTier({
+            prompt,
+            l2Complexity: classification?.complexity ?? null,
+            inheritedClassification: legacyInheritedVerdict?.classification ?? null,
+            inheritedTier: legacyInheritedVerdict?.tier ?? null,
+            channel: 'engine',
+          })
+        : null;
+      // 形态 A 的生效位：legacy/compare 轮以 legacyTierDecision 为准（生效方），
+      // next 轮照旧用 decideTurnTier（开关引入前的默认行为）。tierDecision 的
+      // B5 字段（tierRequested/tierDecisionSource 等）继续全量落台账——在
+      // compare 行上它就是新链路的“影子判定”，l1TierFloor/l2Status 不受影响。
+      const wantsStrongTierForTurn = legacyTierDecision
+        ? legacyTierDecision.tier === 'strong'
+        : tierDecision.tier === 'strong';
+      const nullTierFallback = legacyTierDecision
+        ? legacyTierDecision.via === 'null-fallback'
+        : (tierDecision.source === 'l3_null_protection' || tierDecision.source === 'null_inherited_tier');
+      const strongTierVia = (
+        legacyTierDecision
+          ? legacyTierDecision.via
+          : tierSourceToLedgerVia(tierDecision.source)
+      ) as 'engine-route' | 'null-fallback' | 'long-task-shape' | 'l1-tier-floor';
       // Upgrade target comes from the STRONG CHAIN HEAD (2026-09-21), no
       // longer the frozen DIRECT_STRONG_TIER_MODEL constant — a product
       // reorder of the chain now decides which model complex turns actually
@@ -9827,6 +9824,19 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         l1RuleId: tierClassifyRuleHit?.ruleId,
         // B5 补口（缺陷 3）：继承来源——本轮继承的分类来自最近一轮还是更早的轮。
         l1HistorySource: tierClassifyRuleHit?.historySource ?? undefined,
+        // T3（compare 双判记账）：legacy/compare 轮才有 legacyTierDecision；
+        // next 轮缺省（台账字段全部可选追加，旧行照常反序列化）。tier 字段
+        // 记录的是**生效方**结论（compare 下即 legacyTier），nextTier/其来源
+        // 是影子判定的完整留痕——分歧行靠三个字段拼出全貌。
+        ...(legacyTierDecision ? {
+          legacyTier: legacyTierDecision.tier,
+          nextTier: tierDecision.tier,
+          nextTierSource: tierDecision.source,
+          chainDivergent: legacyTierDecision.tier !== tierDecision.tier,
+          chainDivergence: legacyTierDecision.tier === tierDecision.tier
+            ? null
+            : (legacyTierDecision.tier === 'strong' ? 'legacy-only-strong' : 'next-only-strong'),
+        } : {}),
         upgradeTrail: upgradedToStrongTier
           ? [{
               ts: new Date().toISOString(),
