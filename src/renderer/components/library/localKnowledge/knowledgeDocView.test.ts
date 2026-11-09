@@ -169,6 +169,7 @@ describe('knowledge doc rendering', () => {
     onAccept: noop,
     onDeepProcess: noop,
     onOpenCloud: noop,
+    onDeleteParse: noop,
   };
 
   test('tree: three filters and 冲突检查 on top, folders below with 「待整理」 last', () => {

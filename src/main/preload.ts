@@ -311,6 +311,8 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(TianwenIpc.DownloadKbDocument, documentId, fileName),
     previewKbDocument: (documentId: string) =>
       ipcRenderer.invoke(TianwenIpc.PreviewKbDocument, documentId),
+    deleteKbDocument: (documentId: string) =>
+      ipcRenderer.invoke(TianwenIpc.DeleteKbDocument, documentId),
     getKbWikiIndex: (kbId: string, options?: { types?: string[]; limit?: number; cursor?: string }) =>
       ipcRenderer.invoke(TianwenIpc.GetKbWikiIndex, kbId, options),
     listKbWikiPages: (request: any) => ipcRenderer.invoke(TianwenIpc.GetKbWikiPageList, request),

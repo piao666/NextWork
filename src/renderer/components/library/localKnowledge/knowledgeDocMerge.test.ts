@@ -12,9 +12,11 @@ import {
   buildCloudRows,
   buildLocalRows,
   canDeepProcess,
+  canDeleteParse,
   countAuditJobsToHandle,
   getLatestAuditJobs,
   getParseState,
+  getRowName,
   getRowTime,
   hasParsingCloudDocs,
   KnowledgeDocFilter,
@@ -131,6 +133,50 @@ describe('matchKnowledgeDocs', () => {
     expect(match.cloudOnly).toEqual([]);
     const row = buildLocalRows([local('a', '报价2.md', 101)], match)[0];
     expect(row.status).toBe(KnowledgeDocStatus.Stale);
+  });
+
+  test('a stale document with an adopted binding is both parseable and pairable, never delete-parseable', () => {
+    const rows = buildLocalRows(
+      [local('a', '外传.md', 101)],
+      matchKnowledgeDocs(
+        [local('a', '外传.md', 101)],
+        [cloud('cloud-9', '外传.md', { file_size: 96 })],
+        [job('外传.md', {
+          localDocumentId: 'a',
+          status: KnowledgeAuditStatus.ReadyForSelection,
+          stale: true,
+          staleTianwenDocumentId: 'cloud-9',
+        })],
+      ),
+    );
+    expect(rows[0].status).toBe(KnowledgeDocStatus.Stale);
+    expect(canDeepProcess(rows[0])).toBe(true);
+    expect(canDeleteParse(rows[0])).toBe(false); // 未同步 ≠ 已解析：先覆盖重传，不是删除。
+  });
+
+  test('delete-parse is offered for parsed documents only（已解析条目的逃生舱）', () => {
+    const docs = [
+      local('paired', '已解析.md'),
+      local('stale', '未同步.md'),
+      local('local', '未解析.md'),
+    ];
+    const clouds = [
+      cloud('c1', '已解析.md'),
+      cloud('c2', '未同步.md', { file_size: 1 }),
+      cloud('c4', '云端独有.md'),
+    ];
+    const jobs = [
+      job('已解析.md', { localDocumentId: 'paired', uploaded: true, status: KnowledgeAuditStatus.Uploaded, tianwenDocumentId: 'c1' }),
+      job('未同步.md', { localDocumentId: 'stale', uploaded: true, status: KnowledgeAuditStatus.Uploaded, stale: true, staleTianwenDocumentId: 'c2' }),
+      job('未解析.md', { localDocumentId: 'local', status: KnowledgeAuditStatus.ReadyForSelection }),
+    ];
+    const match = matchKnowledgeDocs(docs, clouds, jobs);
+    const rows = buildLocalRows(docs, match).concat(buildCloudRows([clouds[2]]));
+    const rowByName = new Map(rows.map((row) => [getRowName(row), row]));
+    expect(canDeleteParse(rowByName.get('已解析.md')!)).toBe(true);
+    expect(canDeleteParse(rowByName.get('云端独有.md')!)).toBe(true);
+    expect(canDeleteParse(rowByName.get('未同步.md')!)).toBe(false);
+    expect(canDeleteParse(rowByName.get('未解析.md')!)).toBe(false);
   });
 
   test('one Tianwen document pairs with one local document', () => {

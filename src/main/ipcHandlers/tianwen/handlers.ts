@@ -23,6 +23,7 @@ import {
 import type { TianwenAutoConnectResult } from '../../libs/tianwen/tianwenAutoConnect';
 import {
   createKnowledgeBase,
+  deleteKbDocument,
   downloadKbDocument,
   ensureNextWorkKb,
   getKbDetail,
@@ -339,6 +340,16 @@ export function registerTianwenHandlers(deps: TianwenHandlerDeps): void {
     const config = getConfig(getStore());
     if (!config?.apiKey) return null;
     return await getKbDocument(config, documentId);
+  });
+
+  // 删除知识库文档及其解析结果（「已解析」条目的删除解析逃生舱）：
+  // 纯客户端级联是天问端 DELETE /knowledge/:id（后端清切片与向量），不触碰本地数据。
+  ipcMain.handle(TianwenIpc.DeleteKbDocument, async (_event, documentId: string) => {
+    const config = getConfig(getStore());
+    if (!config?.apiKey) {
+      return { success: false, message: '未配置天问 API key' };
+    }
+    return await deleteKbDocument(config, documentId);
   });
 
   ipcMain.handle(

@@ -104,6 +104,8 @@ export const TianwenIpc = {
   ListKbTags: 'tianwen:listKbTags',
   /** 下载知识库文件到本地临时目录（GET /knowledge/:id/download）。 */
   DownloadKbDocument: 'tianwen:downloadKbDocument',
+  /** 删除知识库文档及其解析结果（DELETE /knowledge/:id，级联清理切片与向量）。 */
+  DeleteKbDocument: 'tianwen:deleteKbDocument',
   /** 预览知识库文件（GET /knowledge/:id/preview，文本类返回 text，其余落盘）。 */
   PreviewKbDocument: 'tianwen:previewKbDocument',
   /** Wiki 结构化索引（GET /knowledgebase/:kbId/wiki/index，支持 types/limit/cursor）。 */

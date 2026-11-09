@@ -60,7 +60,9 @@ import {
   countAuditJobsToHandle,
   getAuditForLocalDocument,
   getFilterNodeKey,
+  getRowName,
   KnowledgeDocFilter,
+  type KnowledgeDocRow,
   matchKnowledgeDocs,
 } from './knowledgeDocMerge';
 import KnowledgeDocTable, {
@@ -180,6 +182,7 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
   const [editingKey, setEditingKey] = useState<string | null>(null);
   const [removingId, setRemovingId] = useState<string | null>(null);
+  const [deletingParseRow, setDeletingParseRow] = useState<KnowledgeDocRow | null>(null);
   const [movingIds, setMovingIds] = useState<string[] | null>(null);
   const [checkedKeys, setCheckedKeys] = useState<Set<string>>(() => new Set());
   const [confirmParseIds, setConfirmParseIds] = useState<string[] | null>(null);
@@ -587,15 +590,46 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
       if (doc) submitParse([doc]);
     },
     onOpenCloud: (doc) => onOpenCloudDoc?.(doc),
+    // 删除解析：确认弹窗接管（见 confirmDeleteParse）。
+    onDeleteParse: (row) => setDeletingParseRow(row),
   }), [onOpenCloudDoc, rowActions, submitParse]);
 
   // Removes the document from the knowledge base only: the copy and its folder entry go, the user's
-  // original file stays. The Tianwen copy of a parsed document stays too (no delete API in this client yet).
+  // original file stays. The Tianwen copy is untouched here — deleting it is the explicit「删除解析」flow.
   const confirmRemove = (): void => {
     const docId = removingId;
     setRemovingId(null);
     if (!api || !docId) return;
     void callDocClassify(() => api.removeDocument(docId)).then(report);
+  };
+
+  // 删除解析（已解析条目的逃生舱）：先删天问端文档与解析结果（失败即中止，便于重试），
+  // 成功后移除本地库副本——冲突检查任务、事实缓存等审计足迹随移除链路一并清空。
+  const confirmDeleteParse = (): void => {
+    const row = deletingParseRow;
+    setDeletingParseRow(null);
+    if (!row) return;
+    const name = getRowName(row);
+    void (async () => {
+      const tw = window.electron?.tianwen;
+      if (row.cloud) {
+        try {
+          const result = tw ? await tw.deleteKbDocument(row.cloud.id) : undefined;
+          if (!result?.success) {
+            const detail = result?.message ? `：${result.message}` : '';
+            showNotice(NoticeTone.Error, tf('knowledgeDocDeleteParseFailed', { name }) + detail);
+            return;
+          }
+        } catch (error) {
+          console.error('[KnowledgeDocs] failed to delete the Tianwen document:', error);
+          showNotice(NoticeTone.Error, tf('knowledgeDocDeleteParseFailed', { name }));
+          return;
+        }
+        void cloud.refreshCloud();
+      }
+      const local = row.local;
+      if (local && api) await callDocClassify(() => api.removeDocument(local.id)).then(report);
+    })();
   };
 
   // ------------------------------------------------------------ right pane (standalone tab)
@@ -1033,6 +1067,17 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
           destructive
           onCancel={() => setRemovingId(null)}
           onConfirm={confirmRemove}
+        />
+      )}
+
+      {deletingParseRow && (
+        <LibraryShareConfirmDialog
+          title={t('knowledgeDocDeleteParseTitle')}
+          message={tf('knowledgeDocDeleteParseConfirm', { name: getRowName(deletingParseRow) })}
+          confirmLabel={t('knowledgeDocDeleteParse')}
+          destructive
+          onCancel={() => setDeletingParseRow(null)}
+          onConfirm={confirmDeleteParse}
         />
       )}
 

@@ -263,6 +263,15 @@ export const canDeepProcess = (row: KnowledgeDocRow): boolean => (
   )
 );
 
+/**
+ * 「删除解析」 offered for parsed documents（已解析条目的逃生舱）：配对或云端独有的
+ * 已解析文档一键删除——天问端文档与解析结果、本地副本与冲突检查记录全部清掉。
+ */
+export const canDeleteParse = (row: KnowledgeDocRow): boolean => (
+  row.cloud !== null
+  && getParseState(row.status) === KnowledgeDocParseState.Parsed
+);
+
 export function getParseState(status: KnowledgeDocStatus): KnowledgeDocParseState {
   switch (status) {
     case KnowledgeDocStatus.Local:

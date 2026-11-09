@@ -997,6 +997,10 @@ interface IElectronAPI {
       text?: string;
       filePath?: string;
     }>;
+    deleteKbDocument: (documentId: string) => Promise<{
+      success: boolean;
+      message?: string;
+    }>;
     getKbWikiIndex: (kbId: string, options?: { types?: string[]; limit?: number; cursor?: string }) => Promise<any>;
     listKbWikiPages: (request: {
       knowledgeBaseId: string;

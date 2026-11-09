@@ -29,6 +29,7 @@ import { MANAGEMENT_TITLE_TEXT } from '../../common/managementTypography';
 import FileTypeIcon from '../../icons/fileTypes/FileTypeIcon';
 import {
   canDeepProcess,
+  canDeleteParse,
   getParseState,
   getRowName,
   getRowSize,
@@ -78,6 +79,8 @@ export interface KnowledgeDocActions {
   onAccept: (docId: string) => void;
   onDeepProcess: (docId: string) => void;
   onOpenCloud: (doc: TianwenKbDocument) => void;
+  /** 删除解析（已解析条目的逃生舱）：天问端文档与解析结果 + 本地副本与冲突检查记录。 */
+  onDeleteParse: (row: KnowledgeDocRow) => void;
 }
 
 /** Check boxes on the rows; only documents in the knowledge base's folders (with a local copy) can be checked. */
@@ -171,13 +174,29 @@ const buildMenuItems = (
       disabled: !canDeepProcess(row),
       onSelect: () => actions.onDeepProcess(local.id),
     });
+  }
+  // 删除解析（已解析条目的逃生舱）：天问那份 + 本地副本 + 冲突检查记录一并删除；
+  // 与「移除」同组共用一条分隔线（移除仅删本地、留云端）。
+  const canDelete = canDeleteParse(row);
+  if (canDelete) {
+    items.push({
+      key: 'deleteParse',
+      label: t('knowledgeDocDeleteParse'),
+      icon: <TrashIcon className="h-4 w-4" aria-hidden="true" />,
+      disabled: busy,
+      destructive: true,
+      separatorBefore: true,
+      onSelect: () => actions.onDeleteParse(row),
+    });
+  }
+  if (local) {
     items.push({
       key: 'remove',
       label: t('localKbRemove'),
       icon: <TrashIcon className="h-4 w-4" aria-hidden="true" />,
       destructive: true,
       disabled: busy,
-      separatorBefore: true,
+      separatorBefore: !canDelete,
       onSelect: () => actions.onRemove(local.id),
     });
   }
