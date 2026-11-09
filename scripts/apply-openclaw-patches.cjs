@@ -1592,10 +1592,19 @@ v20260801StrongPatchValidators['openclaw-cron-on-demand-skill-filter.patch'] = [
     snippets: ['LOBSTERAI_SKILLS_ON_DEMAND', 'skillFilter'],
   },
 ];
+// [ST-20261109] 11-09 诊断包实测：启动饿死 215s，2500ms 与 6000ms 预算都必败。
+// 两次探测都越过自身预算且超过 fetch-timeout.ts 的 starvation 阈值即判 starved，
+// 对外当可达放行，让 runner 报真实模型错误——否则整窗同类任务全被毒缓存秒拒。
+// 三条 snippet 各守一件事：重试、短缓存、饿死判据；删任意一条等于回到旧行为。
 v20260801StrongPatchValidators['openclaw-cron-preflight-starved-deadline-retry.patch'] = [
   {
     file: 'src/cron/isolated-agent/model-preflight.runtime.ts',
-    snippets: ['PREFLIGHT_TIMEOUT_RETRY_MS', 'PREFLIGHT_TIMEOUT_CACHE_TTL_MS'],
+    snippets: [
+      'PREFLIGHT_TIMEOUT_RETRY_MS',
+      'PREFLIGHT_TIMEOUT_CACHE_TTL_MS',
+      'PREFLIGHT_STARVED_CACHE_TTL_MS',
+      'isStarvedProbeDeadline',
+    ],
   },
 ];
 v20260801StrongPatchValidators['openclaw-cron-recent-run-no-restate.patch'] = [
