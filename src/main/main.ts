@@ -13445,6 +13445,10 @@ if (sessionAgentId !== 'main') {
                 upgradeBlockedReason: directRouteUpgraded ? null : directBlockedReason,
                 // B4/F5：实际执行模型的档位 —— 与 tier（申请侧旧字段）分开。
                 tierEffective: resolveTierEffective(turnModelId),
+                // B5 补口（缺陷 1）：direct 轮的模型恒经 resolveDirectModel 解析
+                //（手选/会话 override → agent 默认），升档时 turnModelId 已是目标、
+                // 未升时即基线——它就是实际执行模型，直接落 effectiveModel。
+                effectiveModel: turnModelId || null,
               }
             : {
                 // 合并层没跑：手选（manual-selection）或路由关闭（disabled-route）。
@@ -13452,6 +13456,7 @@ if (sessionAgentId !== 'main') {
                 // 不伪造申请值。
                 upgradeBlockedReason: userPickedModel ? 'manual-selection' as const : 'disabled-route' as const,
                 tierEffective: resolveTierEffective(turnModelId),
+                effectiveModel: turnModelId || null,
               }),
           upgradeTrail: ledgerUpgrade,
         });

@@ -199,6 +199,12 @@ export type RoutingLedgerEntry = {
    *  模型不在两张链内 → 'unknown'；不允许拿 upgradeApplied===true 推断
    *  （强链成员被手选时 upgradeApplied=false 但实际跑的就是 strong 档模型）。 */
   tierEffective?: 'strong' | 'default' | 'unknown';
+  /** B5 补口（台账三字段方案缺陷 1B）：本轮**实际执行模型名**（应用侧解析口径）。
+   *  tierEffective 是按链籍推导的档位——链表改版后旧行会被新代码重新解读；
+   *  这个字段记原始模型名，事后才能重算 / 回答「当时到底跑在哪个模型上」。
+   *  解析链：显式覆盖（手选/会话 override）→ 升档/视觉/failover 换到的模型 →
+   *  agent 默认模型；全拿不到时写 null（诚实空值）。可选追加，旧行缺省照常反序列化。 */
+  effectiveModel?: string | null;
   /** Engine-channel rows from the 2026-09-13 null-retry era: the retry turn
    * granted after a first classify null. Kept for historical data only —
    * per-turn routing (0914 领导评审#4, no session pin) retired the

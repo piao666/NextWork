@@ -9776,6 +9776,11 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         // 值不会落回旧口径。
         upgradeBlockedReason,
         tierEffective: resolveTierEffective(effectiveModel),
+        // B5 补口（台账三字段方案缺陷 1）：无显式选模的轮 currentModel 为空，
+        // effectiveModel 拿不到 → tierEffective 恒 unknown；而这类轮的真实执行
+        // 模型来自引擎配置的 agents.defaults.model（本 build 的 agent 默认）。
+        // 台账写 effectiveModel = 换到的模型，空时兜底 agent 默认 —— 原始名可重算。
+        effectiveModel: effectiveModel || this.resolveAgentDefaultModelRef(session),
         upgradeTrail: upgradedToStrongTier
           ? [{
               ts: new Date().toISOString(),
