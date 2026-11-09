@@ -29,8 +29,12 @@ import {
 import {
   isValidCategory,
   isValidComplexity,
+  type L2FailureReason,
+  pickL2Failure,
   type ValidComplexity,
 } from './directCoworkClassifyContract';
+import { CLASSIFY_PROMPT_V3 } from './directCoworkClassifyPrompt';
+import { flushSseRest, splitSseFrames } from './sseFrames';
 
 export type DirectComplexity = ValidComplexity;
 
@@ -128,20 +132,8 @@ export type ClassifyDirectComplexityOptions = {
   abortSignal?: AbortSignal;
 };
 
-const CLASSIFY_PROMPT = `你是模型路由系统的意图与复杂度分类器。只对「当前请求」输出 JSON，格式 {"category":"...","complexity":"...","pluginIds":["..."]或[]}。
-
-输入分两部分：「历史提问」仅供理解上下文，不是判定对象；「当前请求」才是判定对象。若当前请求是短指代（继续/那这个呢/改成这个呢/再X一次），按它指代的历史提问的真实任务定档；当前请求字面已足够时按它本身判。输入还可能带「会话环境」——说明本会话挂载了技能或数字员工。这只意味着任务可能涉及多步工具编排，是先验不是结论：复杂度仍以当前请求本身为准（挂了技能的会话里发“你好”依然是 simple；布置一个需要多步技能编排的任务则是 complex）。
-
-category 枚举：qa:knowledge | code:generation | code:debugging | agent:multi_step_planning | writing:draft | summary:short | translation | reasoning:math | reasoning:analysis | chitchat
-complexity 枚举：simple（一句话可答）| medium（需组织知识但不复杂）| complex（涉及代码/多步/技术深度）| reasoning（需逐步推理/权衡/证明）
-
-注意：翻译/总结/润色/简化不是 simple——复杂度取决于被处理的内容（翻译技术文档、总结长报告应判 medium 或更高）。simple 只用于打招呼、简单事实问答、单个短句翻译。
-
-判断「生成/制作/产出」类任务（做 PPT、写文档、做表格、生成报告、画图、做网页等）时，按「产出物的复杂度」定档，而不是按动作本身的轻重：一份完整的 PPT（多页、结构化、需排版）或一份正式文档/报告，默认 complex；只有产出物极其简单（一句话、一张图、一个极短片段）才可能降为 simple/medium。
-
-pluginIds 是插件直选：输入带「可用插件」时，列出**执行当前请求真正需要**的插件 id（最多 3 个，按需要程度排序）。只要候选描述说明它能干这件事就算需要，不要因为模型当前还没加载它而拒绝；遵守描述里的排除条件。只有这些情况输出 []（空数组）：输入没带「可用插件」、普通对话与闲聊、不需要任何插件能力的知识问答、或所有候选都与请求无关。**id 必须逐字等于候选，绝不编造**；拿不准就少选或不选，宁缺勿滥。
-
-禁止输出分析过程，直接输出 JSON。`;
+// B2：提示词全文在 directCoworkClassifyPrompt.ts（V3，含八条判定纪律与裁决④）。
+const CLASSIFY_PROMPT = CLASSIFY_PROMPT_V3;
 
 /**
  * 2026-09-28 算法侧补丁：新增「交付物重量」判据段（「判断『生成/制作/产出』类任务…」
@@ -328,6 +320,9 @@ export type ClassifyDirectRaceResult = {
    *  全部）。`requestBytesOut` 容器由 race 层创建并注入每条腿 —— 胜腿先到时
    *  败腿可能还没构建完 body，这里记的是**已构建过**的最大值，仍够对账用。 */
   bodyBytes?: number;
+  /** B2/B5：分类器没给出可用判决时的失败原因（台账 `l2Status` 的来源）。
+   *  有判决（含插件字段降级）时为 null；缺省 = 没走 race。 */
+  failure?: L2FailureReason | null;
 };
 
 /** Race options: the single-leg options plus the live model-catalog
@@ -386,7 +381,7 @@ export async function classifyDirectComplexityRace(
   // fire. Return the honest all-null shape (callers fall to the default
   // tier) instead of hanging on an empty race.
   if (!legs.length) {
-    return { classification: null, model: '' };
+    return { classification: null, model: '', failure: 'transport-error' };
   }
   // 费用记账容器：腿内构建 body 后回写长度，race 出口带进结果。
   const requestBytesOut: { value: number } = { value: 0 };
@@ -398,6 +393,11 @@ export async function classifyDirectComplexityRace(
   if (result.classification || !isAutoFailoverEnabled()) {
     return { ...result, ...raceTelemetry };
   }
+  // F3：父级已取消（用户停止 / 上游失败）时不再开链补 —— 那是白白多付一条腿的钱，
+  // 而且结果也没人要了。
+  if (options.abortSignal?.aborted) {
+    return { ...result, ...raceTelemetry };
+  }
   const chainedModel = resolveNextAutoFailoverModel({
     tier: 'default',
     triedModels: usedModels,
@@ -406,15 +406,21 @@ export async function classifyDirectComplexityRace(
   if (!chainedModel) {
     return { ...result, ...raceTelemetry };
   }
-  const chained = await classifyDirectComplexity({ ...options, model: chainedModel, requestBytesOut });
+  const chained = await classifyDirectComplexityOutcome({ ...options, model: chainedModel, requestBytesOut });
   // 补跑腿也是计费请求：legCount +1，bodyBytes 取容器现值（补跑与竞速同 body 尺寸）。
   const chainedTelemetry: Pick<ClassifyDirectRaceResult, 'legCount' | 'bodyBytes'> = {
     legCount: legs.length + 1,
     bodyBytes: requestBytesOut.value,
   };
-  return chained
-    ? { classification: chained, model: chainedModel, ...chainedTelemetry }
-    : { ...result, ...chainedTelemetry };
+  if (chained.classification) {
+    return { classification: chained.classification, model: chainedModel, failure: null, ...chainedTelemetry };
+  }
+  // 补跑也没判出来：原因取两轮里信息量最大的那条。
+  return {
+    ...result,
+    failure: pickL2Failure([result.failure, chained.failure]),
+    ...chainedTelemetry,
+  };
 }
 
 /**
@@ -457,31 +463,52 @@ async function runRaceLegs(
   options: ClassifyDirectComplexityOptions,
 ): Promise<ClassifyDirectRaceResult> {
   const controllers = models.map(() => new AbortController());
+  // F3：父级（外部）取消要贯通到每一腿。每腿传的是自己的 controller 信号，
+  // 会覆盖 options.abortSignal，用户停止 / 上游失败时竞速仍会跑完。
+  const parent = options.abortSignal;
+  const abortAllLegs = (): void => {
+    controllers.forEach(c => c.abort());
+  };
+  if (parent) {
+    if (parent.aborted) abortAllLegs();
+    else parent.addEventListener('abort', abortAllLegs, { once: true });
+  }
   const legs = models.map((model, i) =>
-    classifyDirectComplexity({ ...options, model, abortSignal: controllers[i].signal })
-      .then(classification => ({ classification, model })),
+    classifyDirectComplexityOutcome({ ...options, model, abortSignal: controllers[i].signal })
+      .then(({ classification, failure }) => ({ classification, failure, model })),
   );
-  return new Promise<ClassifyDirectRaceResult>((resolve) => {
+  return new Promise<ClassifyDirectRaceResult>((resolveRace) => {
+    // 竞速结束（胜出 / 全灭）后拆除父级监听，避免长寿命父信号累积监听器。
+    const resolve = (value: ClassifyDirectRaceResult): void => {
+      parent?.removeEventListener('abort', abortAllLegs);
+      resolveRace(value);
+    };
     let pending = legs.length;
     let settled = false;
     // F2 严格胜者：插件字段异常的腿只是「降级候选」，不立即胜出；有完整的腿就让
     // 完整的赢，全员都降级才取最先到的那条（保留合法 category/complexity，
     // 不带 pluginIds）。等待上限仍是各腿自己的共享窗口，不新增超时。
     let degraded: { classification: DirectClassification; model: string } | null = null;
+    // B2/B5：败腿的失败原因。败腿被胜者 abort 时记的是 cancelled，但那种情形
+    // 竞速已经有胜者，根本不会读到它；全灭时才用 pickL2Failure 选一条汇报。
+    const failures: Array<L2FailureReason | null> = [];
     legs.forEach((leg, i) => {
-      void leg.then(({ classification, model }) => {
+      void leg.then(({ classification, failure, model }) => {
         if (settled) return;
         if (classification && !classification.pluginIssue) {
           settled = true;
           // ★ 修复②：胜者 settle，其余腿立即取消（胜者自己的 controller 不需要再动）。
           controllers.forEach((c, j) => { if (j !== i) c.abort(); });
-          resolve({ classification, model });
+          resolve({ classification, model, failure: null });
           return;
         }
         if (classification && !degraded) degraded = { classification, model };
+        failures.push(failure);
         if (--pending === 0) {
           settled = true;
-          resolve(degraded ?? { classification: null, model: '' });
+          resolve(degraded
+            ? { ...degraded, failure: null }
+            : { classification: null, model: '', failure: pickL2Failure(failures) });
         }
       });
     });
@@ -632,6 +659,17 @@ function extractFirstJsonObject(
 export async function classifyDirectComplexity(
   options: ClassifyDirectComplexityOptions,
 ): Promise<DirectClassification | null> {
+  const outcome = await classifyDirectComplexityOutcome(options);
+  return outcome.classification;
+}
+
+/**
+ * B2/B5：带失败原因的单腿入口。竞速用它把「为什么没判出来」汇总进台账
+ * （`l2Status`），普通调用方仍用上面的薄包装。
+ */
+export async function classifyDirectComplexityOutcome(
+  options: ClassifyDirectComplexityOptions,
+): Promise<{ classification: DirectClassification | null; failure: L2FailureReason | null }> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_CLASSIFY_TIMEOUT_MS;
   // Phase 4：没传 pluginIndex 就没有 catalog text，后面既不拼进 user message、
   // 也不解析 pluginIds，输出与改动前逐字相同。
@@ -641,11 +679,18 @@ export async function classifyDirectComplexity(
   const controller = new AbortController();
   // 2026-11-04 修复②：外部跨腿取消信号联到本腿 controller（先于任何 I/O）。
   // abort 后 reader.read()/fetch 抛错 → 既有 catch → return null，无需新错误路径。
+  // F3：监听改为具名函数并在 finally 拆除 —— 父信号可能比本腿活得久
+  // （一次请求的父信号被多轮复用），匿名箭头会让监听器只增不减。
+  const onParentAbort = (): void => controller.abort();
   if (options.abortSignal) {
     if (options.abortSignal.aborted) controller.abort();
-    else options.abortSignal.addEventListener('abort', () => controller.abort(), { once: true });
+    else options.abortSignal.addEventListener('abort', onParentAbort, { once: true });
   }
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
   // Diag switch: turn on with CR_CLASSIFY_DIAG=1 to see where time goes
   // (headers / first chunk / chunk count / abort reason).
   const diag = process.env.CR_CLASSIFY_DIAG === '1';
@@ -695,25 +740,20 @@ export async function classifyDirectComplexity(
     });
     if (!response.ok || !response.body) {
       diagLog(`headers status=${response.status} ok=${response.ok} body=${Boolean(response.body)} → bail`);
-      return null;
+      return { classification: null, failure: 'transport-error' };
     }
     diagLog(`headers status=${response.status}`);
     const reader = response.body.getReader();
     const decoder = new TextDecoder('utf-8');
-    let buffer = '';
+    let rest = '';
     for (;;) {
       const { value, done } = await reader.read();
       if (chunkCount === 0) diagLog(`first read done=${done} bytes=${value?.length ?? 0}`);
       chunkCount++;
       if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      let boundary = buffer.indexOf('\n\n');
-      while (boundary >= 0) {
-        const frame = buffer.slice(0, boundary).replace(/^\s+/, '').replace(/\r$/, '');
-        buffer = buffer.slice(boundary + 2);
-        consumeFrame(frame);
-        boundary = buffer.indexOf('\n\n');
-      }
+      const out = splitSseFrames(rest + decoder.decode(value, { stream: true }));
+      rest = out.rest;
+      for (const frame of out.frames) consumeFrame(frame.replace(/^\s+/, ''));
       // Stop as soon as a complete JSON object has been seen: everything
       // after it (duplicate JSON, trailing thinking) is waste.
       if (text.includes('}')) {
@@ -721,18 +761,26 @@ export async function classifyDirectComplexity(
         if (parsed) {
           diagLog(`balanced JSON found chunks=${chunkCount} chars=${text.length} → abort`);
           controller.abort();
-          return toClassification(parsed, pluginIds);
+          return classifyParsed(parsed, pluginIds);
         }
       }
     }
+    const tail = flushSseRest(rest);
+    if (tail) consumeFrame(tail);
     const parsed = extractFirstJsonObject(text);
     diagLog(`stream end chunks=${chunkCount} chars=${text.length} parsed=${Boolean(parsed)}`);
-    return parsed ? toClassification(parsed, pluginIds) : null;
+    if (!parsed) return { classification: null, failure: 'no-verdict' };
+    return classifyParsed(parsed, pluginIds);
   } catch (err) {
     diagLog(`abort/err chunks=${chunkCount} chars=${text.length} name=${(err as { name?: string })?.name ?? 'unknown'}`);
-    return null; // timeout / network / stream error → silent fallback
+    // 父级取消（用户停止 / 上游失败）与窗口超时必须分开：前者不是分类器慢，
+    // 台账里混在一起会让「窗口不够」的结论站不住。
+    if (options.abortSignal?.aborted) return { classification: null, failure: 'cancelled' };
+    if (timedOut) return { classification: null, failure: 'timeout' };
+    return { classification: null, failure: 'transport-error' };
   } finally {
     clearTimeout(timer);
+    options.abortSignal?.removeEventListener('abort', onParentAbort);
   }
 
   function consumeFrame(frame: string): void {
@@ -764,6 +812,24 @@ export async function classifyDirectComplexity(
  * 吐出 `skillId` 键也不解析、不透传（防守用例见 test）。插件链路逐字保留
  * （修复说明 §3.1 红线：插件侧没有 Two-stage 对照组）。
  */
+/**
+ * 解析结果 → 分类结论 + 失败原因。与 `toClassification` 的区别只在诊断：
+ * 枚举越界时告诉台账是 category 还是 complexity 坏了（此前一律 null）。
+ */
+function classifyParsed(
+  parsed: {
+    category?: unknown;
+    complexity?: unknown;
+    pluginIds?: unknown;
+  },
+  pluginIds: ReadonlySet<string> | null,
+): { classification: DirectClassification | null; failure: L2FailureReason | null } {
+  const classification = toClassification(parsed, pluginIds);
+  if (classification) return { classification, failure: null };
+  if (!isValidComplexity(parsed.complexity)) return { classification: null, failure: 'invalid-complexity' };
+  return { classification: null, failure: 'invalid-category' };
+}
+
 function toClassification(
   parsed: {
     category?: unknown;
