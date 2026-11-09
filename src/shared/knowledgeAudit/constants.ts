@@ -50,6 +50,13 @@ export const KnowledgeAuditIpc = {
 } as const;
 export type KnowledgeAuditIpc = (typeof KnowledgeAuditIpc)[keyof typeof KnowledgeAuditIpc];
 
+/**
+ * 文档文件名归一化（NFC + 去首尾空白 + 小写）。
+ * 本地文档与天问云端文档按名配对/收编的统一口径，主进程与渲染层共用。
+ */
+export const normalizeKnowledgeDocName = (name: string): string =>
+  name.normalize('NFC').trim().toLowerCase();
+
 // ---------------------------------------------------------------------------
 // 状态机（开发方案 §12）
 // ---------------------------------------------------------------------------
@@ -432,11 +439,12 @@ export interface KnowledgeAuditSubmitBatchResponse {
   /** Same-path sources whose content is unchanged and still present in local knowledge. */
   skippedCount?: number;
   /**
-   * Submissions resolved as overwrite re-uploads: the document was already
-   * uploaded to Tianwen and arrived with newer content, so a Delete-old +
-   * upload-new chain was scheduled instead of creating audit jobs.
+   * Submissions resolved by the document-update semantics: the file matched an
+   * admitted document's source and arrived with newer content, so the library
+   * copy and facts are refreshed silently instead of creating audit jobs.
+   * The Tianwen cloud is never touched; overwriting waits for the user's Parse.
    */
-  overwritingCount?: number;
+  updatedCount?: number;
   /** Unsupported inputs ignored silently before task creation. */
   ignoredCount?: number;
 }
@@ -536,6 +544,11 @@ export interface KnowledgeAuditJobView {
    * 覆盖重传（ReuploadStale）以该标记为入口，上传即删除云端旧文档。
    */
   stale?: boolean;
+  /**
+   * 不同步状态下事实行结转的云端旧文档句柄（含外部途径上传后收编的绑定）。
+   * 供文档列表把本地文档与它对应的云端旧行配对成一条；与 stale 同现。
+   */
+  staleTianwenDocumentId?: string;
   /** 检测范围因预算或覆盖率被截断，结果可能不完整（开发方案 §9.3）。 */
   detectionTruncated?: boolean;
   errorCode?: string;

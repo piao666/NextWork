@@ -207,6 +207,29 @@ describe('KnowledgeConflictDecision', () => {
     expect(fs.readFileSync(copyPath, 'utf8')).toBe('local copy');
   });
 
+  test('excluding a refreshed facts row removes the admitted document through its copy path', () => {
+    // 更新语义下事实重提取会把行换成 kref-* 身份（不是任务 id）：冲突的排除侧
+    // 只是这条事实行时，仍要按契约回溯到库内副本，把已入库文档请出本地库。
+    const a = job('a.md');
+    const admitted = job('admitted.md');
+    const copyPath = path.join(directory, 'library-copy.md');
+    fs.writeFileSync(copyPath, 'local copy');
+    store.markAdmitted(admitted.jobId, 'doc-refreshed', copyPath);
+    const refreshedRowId = 'kref-refreshed';
+    history(refreshedRowId, ownerScope, copyPath); // 刷新后的行接管副本路径。
+    const id = relation(a.jobId, refreshedRowId, { rightIsHistory: true });
+
+    decision.resolve(id, KnowledgeConflictKeepChoice.A);
+
+    // 决策层不删已绑定任务，交给回调；localDocumentId 绑定保持原样。
+    expect(store.getJob(admitted.jobId)).toBeDefined();
+    expect(store.getJob(admitted.jobId)?.localDocumentId).toBe('doc-refreshed');
+    expect(removeAdmitted).toHaveBeenCalledExactlyOnceWith('doc-refreshed');
+    // 事实行的清理由协调器的移除回调负责（deleteJob 清不到 kref 行）。
+    expect(store.hasHistoryDocument(refreshedRowId, ownerScope)).toBe(true);
+    expect(fs.readFileSync(copyPath, 'utf8')).toBe('local copy');
+  });
+
   test.each([KnowledgeConflictKeepChoice.A, KnowledgeConflictKeepChoice.B, KnowledgeConflictKeepChoice.None])(
     '%s removes every excluded admitted side before releasing survivors; both keeps them',
     (choice) => {

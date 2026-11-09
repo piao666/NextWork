@@ -199,6 +199,9 @@ const handleRowKeyDown = (event: React.KeyboardEvent, row: KnowledgeDocRow, acti
 };
 
 const StatusBadge: React.FC<{ status: KnowledgeDocStatus }> = ({ status }) => {
+  // 不同步文档只显示「未同步」徽标：它本身就是“待解析”状态，
+  // 再叠一个同色的「未解析」只会让一行出现两个状态标签。
+  if (status === KnowledgeDocStatus.Stale) return null;
   const state = getParseState(status);
   const tipKey = STATUS_TIP_KEYS[status];
   return (

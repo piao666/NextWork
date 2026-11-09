@@ -1,8 +1,10 @@
 /**
- * 文档更新语义（agent 修改已入库文档）：
+ * 文档更新语义（已入库文档被修改后再次提交）：
  *
- * - 已上传文档被 agent 更新 → 本地事实去抖刷新（云端句柄结转）→「不同步」；
- * - 点「解析」= 覆盖重传：上传新内容、删除云端旧文档、行上句柄换新，不同步清除；
+ * - 手动「添加文件」与 agent 事件是同一条更新路径：静默覆盖库内副本 + 去抖刷新
+ *   事实，云端一律不动；点「解析」= 覆盖重传（上传新内容、删除云端旧文档）；
+ * - 事实行从没有上传记录（外部途径上传过天问）→ 收编云端旧版：下载算真实哈希
+ *   后建立绑定，内容确实领先 → 徽标成立，点「解析」即覆盖；
  * - 天问 409 复用（新旧内容哈希撞回云端那份）时不删云端；
  * - 本地内容改回云端版本后刷新，不同步自动复原。
  */
@@ -13,7 +15,17 @@ import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
-import { KnowledgeAuditSourceType, KnowledgeAuditStatus, type KnowledgeAuditSubmitBatchResponse, KnowledgeStaleReuploadState } from '../../../shared/knowledgeAudit/constants';
+import {
+  KnowledgeAuditSourceType,
+  KnowledgeAuditStatus,
+  type KnowledgeAuditSubmitBatchResponse,
+  KnowledgeStaleReuploadState,
+} from '../../../shared/knowledgeAudit/constants';
+import type {
+  TianwenDownloadResult,
+  TianwenKbDocument,
+  TianwenKbDocumentsResponse,
+} from '../../../shared/tianwen/constants';
 import { LocalKbService } from '../docClassify/localKbService';
 import { KnowledgeAuditCoordinator } from './knowledgeAuditCoordinator';
 import { type HistoryDocumentRow, initializeKnowledgeAuditTables, KnowledgeAuditStore } from './localKnowledgeStore';
@@ -34,6 +46,17 @@ describe('document update semantics', () => {
   const deleteCloud = vi.fn(async () => ({ success: true }));
   const changed = vi.fn();
   const localChanged = vi.fn();
+  /** 天问云端列表：缺省“云端无同名文档”（无收编）。 */
+  const listCloud = vi.fn(async (): Promise<TianwenKbDocumentsResponse> => ({
+    success: true,
+    data: [] as TianwenKbDocument[],
+    total: 0,
+  }));
+  /** 下载云端旧版内容到临时文件（收编算哈希用）。 */
+  const downloadCloud = vi.fn(async (): Promise<TianwenDownloadResult> => ({
+    success: false,
+    message: 'no cloud document expected',
+  }));
 
   const write = (name: string, content: string): string => {
     const filePath = path.join(root, name);
@@ -41,6 +64,7 @@ describe('document update semantics', () => {
     return filePath;
   };
 
+  /** 手动「添加文件」入口。 */
   const run = async (filePaths: string[]): Promise<KnowledgeAuditSubmitBatchResponse> => {
     const batch = await coordinator.submitBatch({ filePaths, sourceType: KnowledgeAuditSourceType.Manual });
     await coordinator.runBatch(batch.batchId);
@@ -54,7 +78,7 @@ describe('document update semantics', () => {
     return batch;
   };
 
-  /** 轮询等待去抖后的刷新落库。 */
+  /** 轮询等待去抖后的刷新/收编落库。 */
   const waitFor = async (predicate: () => boolean): Promise<void> => {
     for (let attempt = 0; attempt < 200 && !predicate(); attempt += 1) {
       await new Promise((resolve) => setTimeout(resolve, 10));
@@ -86,6 +110,8 @@ describe('document update semantics', () => {
       getTianwenConfig: () => ({ apiKey: 'test', kbId: 'kb' }),
       uploadFileToKb: upload,
       deleteFileFromKb: deleteCloud,
+      listKbDocuments: listCloud,
+      downloadKbDocument: downloadCloud,
       notifyChanged: changed,
       factsRefreshDebounceMs: 10,
     });
@@ -115,7 +141,8 @@ describe('document update semantics', () => {
     const second = await submitAgent([source]);
     expect(second.batchId).toBe('');
     expect(second.jobIds).toEqual([]);
-    expect(second.overwritingCount ?? 0).toBe(0);
+    expect(second.updatedCount).toBe(1);
+    expect(second.skippedCount).toBe(0);
     expect(fs.readFileSync(copyPath, 'utf8')).toBe(updated);
 
     // 去抖后事实刷新：新内容哈希、旧行删除、云端句柄与上传哈希结转 → 不同步。
@@ -130,32 +157,121 @@ describe('document update semantics', () => {
     expect(deleteCloud).not.toHaveBeenCalled();
   });
 
-  test('manually re-uploading a changed previously-uploaded document overwrites Tianwen automatically', async () => {
+  test('manually re-submitting a changed uploaded document stays silent until the user parses', async () => {
     const original = '# 指南\n\n接口超时时间为60秒。';
     const updated = '# 指南\n\n接口超时时间为120秒。';
     const { source, copyPath } = await setup('ovw.md', original);
 
-    // 手动再次上传修改过的文件 → 覆盖重传：不发“未变跳过”，不建检测任务。
+    // 手动「添加文件」再次提交修改过的文件：与 agent 同路径，只更新本地，
+    // 不自动上传、不自动删云端；提示是“已更新”而非“内容未变跳过”。
     fs.writeFileSync(source, updated);
     const second = await coordinator.submitBatch({
       filePaths: [source], sourceType: KnowledgeAuditSourceType.Manual,
     });
     expect(second.batchId).toBe('');
     expect(second.jobIds).toEqual([]);
+    expect(second.updatedCount).toBe(1);
     expect(second.skippedCount).toBe(0);
-    expect(second.overwritingCount).toBe(1);
     expect(fs.readFileSync(copyPath, 'utf8')).toBe(updated);
 
-    // 覆盖链自动跑完：上传新内容、删除云端旧版、行上句柄换新、不同步清除。
+    await waitFor(() => isStale(store.findHistoryDocumentByPath('owner', copyPath)));
+    expect(upload).toHaveBeenCalledTimes(1); // 只有首传；手动提交不触发云端动作。
+    expect(deleteCloud).not.toHaveBeenCalled();
+
+    // 用户点「解析」= 覆盖重传：上传新内容、删云端旧版、句柄换新、不同步清除。
     upload.mockResolvedValueOnce({ success: true, documentId: 'cloud-2' });
-    upload.mockClear();
-    deleteCloud.mockClear();
-    await waitFor(() => upload.mock.calls.length > 0 && deleteCloud.mock.calls.length > 0);
+    const response = await coordinator.reuploadStaleDocuments({ filePaths: [copyPath] });
+    expect(response.results[0]).toMatchObject({ state: KnowledgeStaleReuploadState.Uploaded, ok: true });
     expect(deleteCloud).toHaveBeenCalledWith(expect.objectContaining({ apiKey: 'test' }), 'cloud-1');
     const rowAfter = store.findHistoryDocumentByPath('owner', copyPath);
     expect(rowAfter?.tianwenDocumentId).toBe('cloud-2');
     expect(rowAfter?.uploadedFileHash).toBe(sha256(updated));
     expect(isStale(rowAfter)).toBe(false);
+  });
+
+  test('an externally uploaded cloud copy gets adopted, then parse overwrites it', async () => {
+    // 天问端早就有同名旧版（天问 Web 等途径上传），本地审计库没有上传记录。
+    const original = '# 报价\n\nX项目初始报价为1200万元。';
+    const updated = '# 报价\n\n经协商，X项目最终成交价为1100万元。';
+    const source = write('extdoc.md', original);
+    const first = await run([source]); // 检测通过、入库；本地从未执行过上传。
+    expect(first.jobIds).toHaveLength(1);
+    const copyPath = library.getState().documents[0].filePath;
+    expect(store.findHistoryDocumentByPath('owner', copyPath)?.uploaded).toBe(false);
+
+    // 云端现存同名旧版（内容 = original）。
+    listCloud.mockResolvedValueOnce({
+      success: true,
+      data: [{ id: 'cloud-9', file_name: 'extdoc.md' }],
+      total: 1,
+    });
+    downloadCloud.mockResolvedValueOnce({
+      success: true,
+      filePath: write('cloud-copy.md', original),
+    });
+
+    // 用户改完文件再次「添加文件」：本地更新 + 事实刷新，收编在刷新后完成。
+    fs.writeFileSync(source, updated);
+    const second = await coordinator.submitBatch({
+      filePaths: [source], sourceType: KnowledgeAuditSourceType.Manual,
+    });
+    expect(second.updatedCount).toBe(1);
+    await waitFor(() => store.findHistoryDocumentByPath('owner', copyPath)?.tianwenDocumentId === 'cloud-9');
+
+    const adopted = store.findHistoryDocumentByPath('owner', copyPath);
+    expect(adopted?.uploaded).toBe(true);
+    expect(adopted?.uploadedFileHash).toBe(sha256(original)); // 云端旧版内容的真实哈希。
+    expect(isStale(adopted)).toBe(true); // 本地内容领先云端 → 徽标成立。
+    // 收编不等于上传：不自动传、不自动删云端旧版。
+    expect(upload).not.toHaveBeenCalled();
+    expect(deleteCloud).not.toHaveBeenCalled();
+
+    // 点「解析」= 覆盖重传：上传新内容、删除收编到的云端旧版。
+    upload.mockResolvedValueOnce({ success: true, documentId: 'cloud-10' });
+    const response = await coordinator.reuploadStaleDocuments({ filePaths: [copyPath] });
+    expect(response.results[0]).toMatchObject({ state: KnowledgeStaleReuploadState.Uploaded, ok: true });
+    expect(deleteCloud).toHaveBeenCalledWith(expect.objectContaining({ apiKey: 'test' }), 'cloud-9');
+    const rowAfter = store.findHistoryDocumentByPath('owner', copyPath);
+    expect(rowAfter?.tianwenDocumentId).toBe('cloud-10');
+    expect(isStale(rowAfter)).toBe(false);
+  });
+
+  test('re-submitting an unchanged admitted document still adopts a newly found external cloud copy', async () => {
+    // 复现用户的存量状态：文档已改过、事实已刷新，但本地一直没上传记录；
+    // 云端后来出现同名旧版。此时重复提交同一（未再修改的）文件也要收编，
+    // 否则徽标与配对永远不出现。
+    const original = '# 报价\n\nX项目初始报价为1200万元。';
+    const updated = '# 报价\n\n经协商，X项目最终成交价为1100万元。';
+    const source = write('stuck.md', original);
+    await run([source]); // 检测通过、入库（从未上传）。
+    const copyPath = library.getState().documents[0].filePath;
+    fs.writeFileSync(source, updated);
+    await submitAgent([source]); // 更新分支：本地刷新（此刻云端仍无同名 → 无收编）。
+    await waitFor(() => store.findHistoryDocumentByPath('owner', copyPath)?.fileHash === sha256(updated));
+
+    // 云端现在有了同名旧版（内容 = original）。
+    listCloud.mockResolvedValueOnce({
+      success: true,
+      data: [{ id: 'cloud-9', file_name: 'stuck.md' }],
+      total: 1,
+    });
+    downloadCloud.mockResolvedValueOnce({
+      success: true,
+      filePath: write('cloud-stuck.md', original),
+    });
+
+    // 重复提交同一未变文件：静默消化 + 收编对账。
+    const third = await run([source]);
+    expect(third.batchId).toBe('');
+    expect(third.jobIds).toEqual([]);
+    expect(third.skippedCount).toBe(1);
+    await waitFor(() => store.findHistoryDocumentByPath('owner', copyPath)?.tianwenDocumentId === 'cloud-9');
+
+    const adopted = store.findHistoryDocumentByPath('owner', copyPath);
+    expect(adopted?.uploadedFileHash).toBe(sha256(original));
+    expect(isStale(adopted)).toBe(true);
+    expect(upload).not.toHaveBeenCalled();
+    expect(deleteCloud).not.toHaveBeenCalled();
   });
 
   test('a 409 reuse of the existing cloud copy deletes nothing', async () => {
@@ -207,7 +323,8 @@ describe('document update semantics', () => {
     fs.writeFileSync(source, updated);
     const second = await run([source]);
     expect(second.batchId).toBe('');
-    expect(second.skippedCount).toBe(1);
+    expect(second.updatedCount).toBe(1);
+    expect(second.skippedCount).toBe(0);
     await waitFor(() => store.findHistoryDocumentByPath('owner', copyPath)?.fileHash === sha256(updated));
 
     // 重复提交同一内容：静默消化，不建新任务、不产生关系。
@@ -232,7 +349,7 @@ describe('document update semantics', () => {
 
   test('a library-only document never audited still goes through detection when explicitly submitted', async () => {
     // 手工入库（未经冲突检查）的文档没有检测事实行：显式提交必须走常规补检，
-    // 不能被更新分支的“命中已入库来源”静默吞掉。
+    // 不能被更新分支的“命中已入库来源”静默吞掉（即使内容有变化）。
     const source = write('manual.md', '# 手工\n\n直接入库的文档。');
     library.addFiles([source]);
     expect(store.findHistoryDocumentByPath('owner', library.getState().documents[0].filePath)).toBeUndefined();

@@ -3,6 +3,8 @@
   * excluded already-admitted document leaves the local library (removal callback) with its
   * audit footprint cleaned. Never touches source files on disk or Tianwen documents.
   */
+import path from 'path';
+
 import {
   isBlockingRelation,
   type KnowledgeAuditChangedEvent,
@@ -98,8 +100,11 @@ export class KnowledgeConflictDecision {
       for (const side of sides) {
         const job = store.getJob(side.fileId);
         if (!side.keep && job && canExcludePendingJob(job)) store.deleteJob(job.jobId, ownerScope);
-        else if (!side.keep && !isShareableDuplicate && job?.localDocumentId) {
-          excludedAdmitted.push(job.localDocumentId);
+        else if (!side.keep && !isShareableDuplicate) {
+          // 排除侧可能是刷新后的事实行（file_id 为 kref-*，不是任务 id）：直接任务
+          // 绑定找不到时按副本路径回溯，已入库文档照样要按契约离开本地库。
+          const localDocumentId = this.admittedDocumentIdFor(side.fileId, ownerScope);
+          if (localDocumentId) excludedAdmitted.push(localDocumentId);
         }
       }
       this.releaseReadyJobs(ownerScope);
@@ -123,6 +128,26 @@ export class KnowledgeConflictDecision {
       }
     }
     return { success: true };
+  }
+
+  /**
+   * 排除侧对应的已入库本地文档 ID：优先用任务上的直接绑定
+   * （job.localDocumentId，涵盖已上传任务）；绑定缺失时（事实重提取后行
+   * 是 kref-* 身份，冲突侧只是这条事实行）按行上的库内副本路径回溯到
+   * 绑定该路径的入库任务。
+   */
+  private admittedDocumentIdFor(fileId: string, ownerScope: string): string | undefined {
+    const store = this.deps.store;
+    const bound = store.getJob(fileId)?.localDocumentId;
+    if (bound) return bound;
+    const row = store.getHistoryDocument(fileId, ownerScope);
+    if (!row) return undefined;
+    return store
+      .listJobs({ ownerScope })
+      .find((candidate) => candidate.localDocumentId
+        && candidate.localFilePath
+        && path.resolve(candidate.localFilePath) === path.resolve(row.filePath))
+      ?.localDocumentId;
   }
 
   private releaseReadyJobs(ownerScope: string): void {

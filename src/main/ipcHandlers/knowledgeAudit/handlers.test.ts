@@ -352,10 +352,13 @@ describe('knowledge audit handlers', () => {
       uploadedFileHash: 'hash-v1',
     });
 
-    const jobs = getHandler(KnowledgeAuditIpc.List)({}, {}) as Array<{ stale?: boolean }>;
+    const jobs = getHandler(KnowledgeAuditIpc.List)({}, {}) as Array<{ stale?: boolean; staleTianwenDocumentId?: string }>;
     expect(jobs.find((j) => 'stale' in j && j.stale)).toBeDefined();
-    const detail = getHandler(KnowledgeAuditIpc.Get)({}, job.jobId) as { stale?: boolean };
+    // 不同步文档必须带上事实行结转的云端旧句柄，文档列表才能把两行配成一条。
+    expect(jobs.find((j) => j.stale)?.staleTianwenDocumentId).toBe('cloud-1');
+    const detail = getHandler(KnowledgeAuditIpc.Get)({}, job.jobId) as { stale?: boolean; staleTianwenDocumentId?: string };
     expect(detail?.stale).toBe(true);
+    expect(detail?.staleTianwenDocumentId).toBe('cloud-1');
 
     // 覆盖重传完成后（行 hash 追上上传 hash），stale 复原。
     store.markDocumentUploaded('row-1', 'cloud-2', 'hash-v2');

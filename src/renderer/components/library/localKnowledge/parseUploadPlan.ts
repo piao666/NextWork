@@ -29,6 +29,10 @@ export function planParseUploads(docs: LocalKbDocument[], jobs: KnowledgeAuditJo
     const job = getAuditForLocalDocument(doc, jobs);
     if (!job) {
       plan.toAudit.push(doc);
+    } else if (job.stale) {
+      // 不同步优先于一切：云端落后于本地（含外部上传收编的句柄）→ 覆盖重传。
+      // 不要求 job.uploaded —— 绑定可能收编自外部途径，本地任务行从未上传过。
+      plan.reupload.push(doc);
     } else if (isUploadable(job)) {
       const ids = plan.uploads.get(job.batchId) ?? [];
       if (!ids.includes(job.jobId)) {
@@ -36,8 +40,6 @@ export function planParseUploads(docs: LocalKbDocument[], jobs: KnowledgeAuditJo
         plan.uploadCount += 1;
       }
       plan.uploads.set(job.batchId, ids);
-    } else if (job.uploaded && job.stale) {
-      plan.reupload.push(doc);
     } else if (!job.uploaded) {
       plan.waiting.push(doc);
     }

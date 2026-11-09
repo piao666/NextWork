@@ -652,6 +652,17 @@ export class KnowledgeAuditStore {
       .get(fileId, ownerScope));
   }
 
+  /**
+   * 按 file_id 取历史事实行。冲突决策的排除侧可能是一条**刷新后**的事实行
+   * （file_id 为 kref-*，不是任务 id），需要从它回溯到已入库的本地文档。
+   */
+  getHistoryDocument(fileId: string, ownerScope: string): HistoryDocumentRow | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM knowledge_local_documents WHERE file_id = ? AND owner_scope = ?')
+      .get(fileId, ownerScope) as Record<string, unknown> | undefined;
+    return row ? this.toHistoryRow(row) : undefined;
+  }
+
   /** 本地去重（§4）：按 owner + 哈希查最近一条历史文档，命中则复用，避免重复解析。 */
   findHistoryDocumentByHash(ownerScope: string, fileHash: string): HistoryDocumentRow | undefined {
     const row = this.db

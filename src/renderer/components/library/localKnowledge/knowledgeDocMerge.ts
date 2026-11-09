@@ -12,6 +12,7 @@ import {
   isKnowledgeAuditInboxJob,
   type KnowledgeAuditJobView,
   KnowledgeAuditStatus,
+  normalizeKnowledgeDocName,
 } from '../../../../shared/knowledgeAudit/constants';
 import type { TianwenKbDocument } from '../../../../shared/tianwen/constants';
 
@@ -81,7 +82,8 @@ export interface KnowledgeDocMatch {
   cloudOnly: TianwenKbDocument[];
 }
 
-export const normalizeDocName = (name: string): string => name.normalize('NFC').trim().toLowerCase();
+/** 主进程与渲染层共用的归一化口径（shared 常量）。 */
+export const normalizeDocName = normalizeKnowledgeDocName;
 
 export const getCloudDocName = (doc: TianwenKbDocument): string => doc.file_name || doc.title || doc.id;
 
@@ -129,7 +131,8 @@ export function getAuditForLocalDocument(
 
 /**
  * Pair each local document with its Tianwen document and audit job.
- * An uploaded audit job's tianwenDocumentId wins; otherwise the same file name and, when Tianwen
+ * An audit job's tianwenDocumentId wins (including a stale binding adopted from an
+ * externally uploaded cloud copy); otherwise the same file name and, when Tianwen
  * reports one, the same size. Each Tianwen document pairs with at most one local document.
  */
 export function matchKnowledgeDocs(
@@ -152,8 +155,9 @@ export function matchKnowledgeDocs(
     const nameKey = normalizeDocName(local.name);
     const audit = getAuditForLocalDocument(local, auditJobs);
     let cloud: TianwenKbDocument | null = null;
-    if (audit?.tianwenDocumentId) {
-      const byId = cloudById.get(audit.tianwenDocumentId);
+    const auditCloudId = audit?.tianwenDocumentId ?? audit?.staleTianwenDocumentId;
+    if (auditCloudId) {
+      const byId = cloudById.get(auditCloudId);
       if (byId && !used.has(byId.id)) cloud = byId;
     }
     if (!cloud) {

@@ -33,6 +33,7 @@ import {
   type KnowledgeUploadResultItem,
   type LocalDocumentKnowledge,
   type LocalKnowledgeClaim,
+  normalizeKnowledgeDocName,
 } from '../../../shared/knowledgeAudit/constants';
 import {
   KNOWLEDGE_AUDIT_CANDIDATE_BUDGETS,
@@ -42,6 +43,10 @@ import {
 import {
   type TianwenConfig,
   type TianwenDeleteResult,
+  type TianwenDownloadResult,
+  type TianwenKbDocument,
+  type TianwenKbDocumentsRequest,
+  type TianwenKbDocumentsResponse,
   type TianwenUploadResult,
 } from '../../../shared/tianwen/constants';
 import type { LocalKbService } from '../docClassify/localKbService';
@@ -57,7 +62,7 @@ import { judgeClaimPair } from './localConflictJudge';
 import { isSupportedKnowledgeAuditFile, parseLocalDocument } from './localDocumentParser';
 import { LocalKnowledgeAdmission } from './localKnowledgeAdmission';
 import { type KnowledgeDocRef, matchCandidateClaimPairs } from './localKnowledgeMatcher';
-import type { HistoryDocumentRow, KnowledgeAuditJobRow, KnowledgeAuditStore } from './localKnowledgeStore';
+import type { KnowledgeAuditJobRow, KnowledgeAuditStore } from './localKnowledgeStore';
 
 // ---------------------------------------------------------------------------
 // 依赖注入
@@ -87,6 +92,23 @@ export interface KnowledgeAuditCoordinatorDeps {
    * 缺省或失败仅告警，不阻塞上传结果（残留旧副本下次仍可覆盖）。
    */
   deleteFileFromKb?: (config: TianwenConfig, documentId: string) => Promise<TianwenDeleteResult>;
+  /**
+   * 天问文档列表（外部上传收编：按文件名找云端现存的同名旧版）。
+   * 可选：未注入时跳过收编，保持“云端有但本地不知道”的旧行为。
+   */
+  listKbDocuments?: (
+    config: TianwenConfig,
+    request: TianwenKbDocumentsRequest,
+  ) => Promise<TianwenKbDocumentsResponse>;
+  /**
+   * 天问文档下载（收编时取云端旧版内容算真实哈希：“不同步”由内容对比诚实得出，
+   * 云端已是新内容时不误报）。临时文件由收编逻辑用后即删。
+   */
+  downloadKbDocument?: (
+    config: TianwenConfig,
+    documentId: string,
+    fileName?: string,
+  ) => Promise<TianwenDownloadResult>;
   /**
    * 文档更新后事实重提取的去抖窗口（生产默认 30 秒；测试注入小值）。
    * 连续多次编辑同一来源文件，只按最后一次的内容刷新事实。
@@ -220,11 +242,11 @@ const toModelJudgeSide = (side: {
 // 协调器
 // ---------------------------------------------------------------------------
 
-/** 提交给更新分支后的结论：静默处理 / 触发覆盖重传 / 未命中（走常规检测）。 */
+/** 提交交给更新分支后的结论：已更新 / 内容未变静默 / 未命中（走常规检测）。 */
 const UpdateOutcome = {
   NotAdmitted: 'not-admitted',
-  Handled: 'handled',
-  Overwriting: 'overwriting',
+  Updated: 'updated',
+  Unchanged: 'unchanged',
 } as const;
 type UpdateOutcome = (typeof UpdateOutcome)[keyof typeof UpdateOutcome];
 
@@ -273,24 +295,39 @@ export class KnowledgeAuditCoordinator {
    * 文档被用户从本地知识库删除：删除是明确意图信号，联动清掉它入库时留下的
    * 审计足迹（绑定任务、本地事实缓存、它作为左右两侧参与的冲突关系与决策记录），
    * 再释放被它阻断的幸存任务。语义与审计面板的「删除任务」一致（天问文档不受影响）。
+   *
+   * 事实缓存有两类身份：任务 id 键控的原始行（deleteJob 顺带清理）与**刷新后**
+   * kref-* 键控的行（deleteJob 清不到）——后者按库内副本路径补清，否则文档已删、
+   * 事实残留，后续新文档仍会与幽灵事实比对（线上复现：更新过的已上传文档被排除
+   * 后本地不消失）。libraryCopyPath 缺省时从绑定任务回溯。
    */
-  handleLocalDocumentRemoved(localDocumentId: string): void {
+  handleLocalDocumentRemoved(localDocumentId: string, libraryCopyPath?: string): void {
     const timer = this.factsRefreshTimers.get(localDocumentId);
     if (timer) {
       clearTimeout(timer);
       this.factsRefreshTimers.delete(localDocumentId);
     }
-    const jobs = this.deps.store.listJobsByLocalDocument(localDocumentId);
-    let removed = 0;
+    const store = this.deps.store;
+    const ownerScope = this.deps.getOwnerScope();
+    const jobs = store.listJobsByLocalDocument(localDocumentId);
+    const removedFootprints: string[] = [];
     for (const job of jobs) {
-      if (!this.deps.store.deleteJob(job.jobId, job.ownerScope)) continue;
-      removed += 1;
+      if (!store.deleteJob(job.jobId, job.ownerScope)) continue;
+      removedFootprints.push(job.jobId);
       this.emit(job.jobId, job.batchId, Status.Cancelled);
     }
-    if (removed === 0) return;
+    // 刷新后的事实行不是任务 id：按副本路径把残余事实与关系足迹一并清掉。
+    const copyPath = libraryCopyPath ?? jobs.find((job) => job.localFilePath)?.localFilePath;
+    const residue = copyPath ? store.findHistoryDocumentByPath(ownerScope, copyPath) : undefined;
+    if (residue && !jobs.some((job) => job.jobId === residue.fileId)) {
+      store.deleteHistoryFootprints([residue.fileId], ownerScope);
+      store.deleteHistoryDocument(residue.fileId, ownerScope);
+      removedFootprints.push(residue.fileId);
+    }
+    if (removedFootprints.length === 0) return;
     this.admission.reconcileAfterDeletion();
     console.log(
-      `[KnowledgeAudit] Local knowledge document removed; deleted ${removed} bound audit job footprint(s)`,
+      `[KnowledgeAudit] Local knowledge document removed; deleted ${removedFootprints.length} audit footprint(s)`,
     );
   }
 
@@ -341,18 +378,18 @@ export class KnowledgeAuditCoordinator {
     // 隔离键也用于更新分支的“是否已有事实”判断：跨 kb/租户的提交保持旧语义（各自检测）。
     const updateScope = { ownerScope, tenantId, knowledgeBaseId };
     // 文档更新语义：提交路径命中已入库文档的来源文件时全归更新分支管理 ——
-    // agent 事件：静默覆盖副本 + 30s 去抖刷新事实（云端不动，徽标候命）；
-    // 手动再次上传修改过的“已上传”文档：触发覆盖重传（刷新事实 → 上传新内容 → 删云端旧版）；
+    // 手动「添加文件」与 agent 事件同一条更新路径：静默覆盖副本 + 30s 去抖刷新事实，
+    // 云端一律不动（覆盖重传只能由用户在文档列表点「解析」触发）。
     // 新加入的文档不受影响，照常全量检测。
     const submittedPaths: string[] = [];
-    let overwritingCount = 0;
+    let updatedCount = 0;
     for (const filePath of supportedPaths) {
-      const outcome = await this.applyAdmittedDocumentUpdate(filePath, updateScope, request.sourceType);
-      if (outcome === 'handled') continue;
-      if (outcome === 'overwriting') {
-        overwritingCount += 1;
+      const outcome = await this.applyAdmittedDocumentUpdate(filePath, updateScope);
+      if (outcome === UpdateOutcome.Updated) {
+        updatedCount += 1;
         continue;
       }
+      if (outcome === UpdateOutcome.Unchanged) continue;
       submittedPaths.push(filePath);
     }
     const pendingPaths = await excludeUnchangedAdmittedFiles({
@@ -383,8 +420,9 @@ export class KnowledgeAuditCoordinator {
     return {
       batchId,
       jobIds,
-      skippedCount: supportedPaths.length - pendingPaths.length - overwritingCount,
-      ...(overwritingCount > 0 ? { overwritingCount } : {}),
+      // 内容未变的重复提交（更新分支静默消化 + 判重跳过），如实计入“跳过”。
+      skippedCount: supportedPaths.length - updatedCount - pendingPaths.length,
+      ...(updatedCount > 0 ? { updatedCount } : {}),
       ...(ignoredCount > 0 ? { ignoredCount } : {}),
     };
   }
@@ -392,24 +430,24 @@ export class KnowledgeAuditCoordinator {
   // —— 已入库文档的更新（文档更新语义）——
 
   /**
-   * 提交路径命中某已入库文档的来源文件时按更新语义处理：
+   * 提交路径命中某已入库文档的来源文件时按更新语义处理（手动「添加文件」与
+   * agent 事件同一条路径，不区分谁改的文件）：
    *
-   * - 内容与库内副本不一致（变更）或副本损坏/缺失 → 覆盖/重建副本（文档身份与
-   *   分类不变）→ 旧一轮活跃检测任务失效 → 刷新本地事实：
-   *   - agent 事件（AgentGenerated）：静默、30s 去抖刷新；云端不动，等待用户
-   *     在文档列表点「解析」触发覆盖（agent 更新绝不自动改动天问）；
-   *   - 手动再次上传（Manual）且文档已上传过天问、云端内容落后 → **覆盖重传**：
-   *     立即刷新事实 → 快速通道放行 → 上传新内容 → 删除云端旧版。
-   * - 内容与库内副本一致（重复提交同一文件）且当前隔离键下已有事实 → 静默消化；
-   *   若云端落后于本地且来自手动提交 → 同样触发覆盖重传；事实行落后时自愈重排。
    * - 当前隔离键下没有该文档的检测事实（手工入库，或跨 owner/租户/kb 提交）→
-   *   返回 NotAdmitted 走常规全量检测，保持旧语义。
+   *   NotAdmitted 走常规全量检测，保持旧语义；
+   * - 内容与库内副本不一致（变更）或副本损坏/缺失 → 覆盖/重建副本（文档身份与
+   *   分类不变）→ 旧一轮活跃检测任务失效 → 排定 30s 去抖的事实重提取 → Updated
+   *   （提交方如实提示“已更新”，不误报“内容未变”）；
+   * - 内容一致的重复提交 → Unchanged 静默消化，路径上残留的活跃检测一并作废；
+   *   事实行落后时自愈重排刷新；事实行还没有上传记录时顺带排定“外部上传收编”。
+   *
+   * 云端永远不动：覆盖重传只能由用户在文档列表点「解析」触发（上传新内容 +
+   * 删除云端旧版），任何提交入口都不自动改动天问。
    */
   private async applyAdmittedDocumentUpdate(
     filePath: string,
     scope: { ownerScope: string; tenantId?: string; knowledgeBaseId?: string },
-    sourceType: KnowledgeAuditSourceType,
-  ): Promise<'not-admitted' | 'handled' | 'overwriting'> {
+  ): Promise<UpdateOutcome> {
     const localKnowledge = this.deps.localKnowledge;
     if (!localKnowledge) return UpdateOutcome.NotAdmitted;
     const resolved = path.resolve(filePath);
@@ -418,100 +456,147 @@ export class KnowledgeAuditCoordinator {
         && path.resolve(candidate.sourcePath) === resolved,
     );
     if (!doc) return UpdateOutcome.NotAdmitted;
+    const store = this.deps.store;
+    const row = store.findHistoryDocumentByPath(scope.ownerScope, doc.filePath, scope);
+    if (!row) return UpdateOutcome.NotAdmitted; // 该隔离键下未检测过：显式提交视为补检。
     let updated: LocalKbDocument | null = null;
     if (isSupportedKnowledgeAuditFile(filePath) && fs.existsSync(filePath)) {
       updated = localKnowledge.updateDocumentContentFromSource(doc.id, filePath);
     }
-    const store = this.deps.store;
-    const row = store.findHistoryDocumentByPath(scope.ownerScope, doc.filePath, scope);
     if (updated) {
-      // 变更或副本修复：副本已按最新来源内容覆盖；旧任务失效。
+      // 变更或副本修复：副本已按最新来源内容覆盖；旧任务失效；事实重提取去抖排定。
       store.supersedeJobsByPath(filePath, scope.ownerScope);
       store.supersedeJobsByPath(updated.filePath, scope.ownerScope);
+      this.scheduleDocumentFactsRefresh(updated);
       console.log(
         `[KnowledgeAudit] Admitted document content updated: ${path.basename(filePath)}`,
       );
-      if (row?.uploaded && sourceType === KnowledgeAuditSourceType.Manual) {
-        // 手动再次上传已上传文档的新内容 = 覆盖重传（链内自带事实刷新）。
-        this.scheduleOverwriteReupload(updated);
-        return UpdateOutcome.Overwriting;
-      }
-      this.scheduleDocumentFactsRefresh(updated);
-      return UpdateOutcome.Handled;
+      return UpdateOutcome.Updated;
     }
-    if (!row) return UpdateOutcome.NotAdmitted; // 该隔离键下未检测过：显式提交视为补检。
-    if (!fs.existsSync(doc.filePath)) return UpdateOutcome.Handled; // 副本缺失且来源不可读：不产生新任务。
-    const copyHash = await sha256OfFile(doc.filePath);
-    if (row.fileHash !== copyHash) {
-      // 事实行落后于副本内容：上次刷新仍在排队或曾失败。
-      return this.dispatchUnchangedResubmission(doc, row, copyHash, scope, sourceType);
-    }
-    // 副本与事实同步；只有手动提交、云端落后于本地时才需要覆盖。
-    if (row.uploaded && sourceType === KnowledgeAuditSourceType.Manual
-      && (row.uploadedFileHash ? row.uploadedFileHash !== row.fileHash : false)) {
-      this.scheduleOverwriteReupload(doc);
-      return UpdateOutcome.Overwriting;
+    if (!fs.existsSync(doc.filePath)) return UpdateOutcome.Unchanged; // 副本缺失且来源不可读：不产生新任务。
+    if (row.fileHash !== await sha256OfFile(doc.filePath)) {
+      // 事实行落后于副本内容：上次刷新仍在排队或曾失败，自愈重排一次刷新。
+      this.scheduleDocumentFactsRefresh(doc);
+    } else if (!row.uploaded) {
+      // 从未通过本地上传：可能存在外部途径上传的云端旧版，排定收编对账。
+      this.scheduleExternalBindingAdoption(doc);
     }
     // 同一内容的重复提交：静默消化，路径上残留的活跃检测一并作废。
     store.supersedeJobsByPath(filePath, scope.ownerScope);
     store.supersedeJobsByPath(doc.filePath, scope.ownerScope);
-    return UpdateOutcome.Handled;
+    return UpdateOutcome.Unchanged;
   }
 
-  /** 事实行落后且重复提交：先自愈刷新，再按来源分派（手动+已上传 → 覆盖重传）。 */
-  private dispatchUnchangedResubmission(
-    doc: LocalKbDocument,
-    row: HistoryDocumentRow,
-    copyHash: string,
-    scope: { ownerScope: string },
-    sourceType: KnowledgeAuditSourceType,
-  ): 'handled' | 'overwriting' {
-    const store = this.deps.store;
-    store.supersedeJobsByPath(doc.sourcePath ?? '', scope.ownerScope);
-    store.supersedeJobsByPath(doc.filePath, scope.ownerScope);
-    if (row.uploaded && sourceType === KnowledgeAuditSourceType.Manual
-      && (row.uploadedFileHash ? row.uploadedFileHash !== copyHash : false)) {
-      this.scheduleOverwriteReupload(doc);
-      return UpdateOutcome.Overwriting;
-    }
-    this.scheduleDocumentFactsRefresh(doc); // 自愈重排一次刷新。
-    return UpdateOutcome.Handled;
+  /** 排定一次“外部上传收编”对账（串入全局执行队列，不与检测批次并发）。 */
+  private scheduleExternalBindingAdoption(doc: Pick<LocalKbDocument, 'id' | 'name' | 'filePath'>): void {
+    this.runChained(() => this.adoptExternalCloudBinding(doc));
   }
 
   /**
-   * 排定一次覆盖重传：事实刷新串入全局执行队列（不与检测批次并发）；
-   * 刷新完成后在**链外**触发重传（其内部 runBatch 会在当前链操作之后排队执行，
-   * 链内 await runBatch 会自锁）。链内各步幂等：刷新发现内容未变则 no-op；
-   * 重传发现云已同步或需要人工处理则如实记录退出。
+   * 启动对账：已入库文档里事实行仍无上传记录的，逐个排定外部上传收编 ——
+   * 覆盖“云端早就有旧版、本地一直不知道”的存量状态（天问 Web 直传等历史途径）。
+   * 只做收编不动云端；同名多份或网络异常时静默放弃，下次提交/刷新自然重试。
    */
-  private scheduleOverwriteReupload(doc: Pick<LocalKbDocument, 'id' | 'filePath'>): void {
-    const startedAt = Date.now();
-    this.runChained(async () => {
-      await this.refreshDocumentFacts(doc.id);
-      const ownerScope = this.deps.getOwnerScope();
-      const row = this.deps.store.findHistoryDocumentByPath(ownerScope, doc.filePath);
-      if (!row?.uploaded || (row.uploadedFileHash ? row.uploadedFileHash === row.fileHash : false)) {
-        return; // 不在云端落后的状态（从未上传 / 云已同步）：无需覆盖。
-      }
-      const config = this.deps.getTianwenConfig();
-      if (!config?.apiKey || !config.kbId) {
-        console.warn('[KnowledgeAudit] Overwrite re-upload deferred: Tianwen is not configured');
+  reconcileExternalCloudBindings(): void {
+    const localKnowledge = this.deps.localKnowledge;
+    if (!localKnowledge || !this.deps.listKbDocuments || !this.deps.downloadKbDocument) return;
+    const config = this.deps.getTianwenConfig();
+    if (!config?.apiKey || !config.kbId) return;
+    const ownerScope = this.deps.getOwnerScope();
+    const tenantId = config.tianwenTenantId !== undefined && config.tianwenTenantId !== null
+      ? String(config.tianwenTenantId)
+      : undefined;
+    const scope = { tenantId, knowledgeBaseId: config.kbId };
+    for (const doc of localKnowledge.getState().documents) {
+      const row = this.deps.store.findHistoryDocumentByPath(ownerScope, doc.filePath, scope);
+      if (row && !row.uploaded) this.scheduleExternalBindingAdoption(doc);
+    }
+  }
+
+  /**
+   * 收编外部上传的天问文档（天问 Web 等途径上传、本地审计库没有上传记录的云端旧版）：
+   *
+   * 在当前知识库按文件名找**唯一**同名云端文档，下载其内容算出真实哈希后，把
+   * uploaded / tianwenDocumentId / uploadedFileHash 写到该文档的事实行上 ——
+   * “云端是否旧版”由内容对比诚实得出：本地内容确实领先 → 徽标与「解析」覆盖
+   * 成立；云端已是新内容 → 自动判同步，不误报。收编不删除云端旧版（覆盖仍由
+   * 用户点「解析」触发）、不上传任何内容；同名多份时放弃本次收编（防误删）。
+   */
+  private async adoptExternalCloudBinding(doc: Pick<LocalKbDocument, 'id' | 'name' | 'filePath'>): Promise<void> {
+    const listKbDocuments = this.deps.listKbDocuments;
+    const downloadKbDocument = this.deps.downloadKbDocument;
+    if (!listKbDocuments || !downloadKbDocument) return;
+    const config = this.deps.getTianwenConfig();
+    if (!config?.apiKey || !config.kbId) return;
+    const store = this.deps.store;
+    const ownerScope = this.deps.getOwnerScope();
+    const tenantId = config.tianwenTenantId !== undefined && config.tianwenTenantId !== null
+      ? String(config.tianwenTenantId)
+      : undefined;
+    const scope = { tenantId, knowledgeBaseId: config.kbId };
+    const row = store.findHistoryDocumentByPath(ownerScope, doc.filePath, scope);
+    if (!row || row.uploaded) return; // 无事实行（未经检测）或已有本地记录：无需收编。
+
+    let cloudDocs: TianwenKbDocument[];
+    try {
+      const response = await listKbDocuments(config, {
+        knowledgeBaseId: config.kbId,
+        keyword: doc.name,
+        pageSize: 50,
+      });
+      // response.success === false：接口结构正常但业务失败，视为“云端暂不可查”。
+      cloudDocs = response.data ?? [];
+    } catch (error) {
+      console.warn(`[KnowledgeAudit] External binding adoption aborted for ${doc.name}: cloud list failed`, error);
+      return;
+    }
+    const target = normalizeKnowledgeDocName(doc.name);
+    const matches = cloudDocs.filter((candidate) => {
+      const cloudName = candidate.file_name || candidate.title || '';
+      return Boolean(cloudName) && normalizeKnowledgeDocName(cloudName) === target;
+    });
+    if (matches.length === 0) return; // 云端确无同名文档：本地本来就未上传。
+    if (matches.length > 1) {
+      console.warn(
+        `[KnowledgeAudit] External binding adoption skipped for ${doc.name}: ${matches.length} same-named Tianwen documents`,
+      );
+      return;
+    }
+    const cloud = matches[0];
+
+    let downloadPath: string | undefined;
+    try {
+      const download = await downloadKbDocument(config, cloud.id, cloud.file_name);
+      if (!download.success || !download.filePath) {
+        console.warn(`[KnowledgeAudit] External binding adoption skipped for ${doc.name}: ${download.message ?? 'cloud download failed'}`);
         return;
       }
-      const filePath = path.resolve(doc.filePath);
-      void this.reuploadOneStale(filePath, ownerScope, config)
-        .then((result) => {
-          console.log(
-            `[KnowledgeAudit] Overwrite re-upload ${result.state} for ${path.basename(filePath)} in ${Date.now() - startedAt}ms`,
-          );
-          if (!result.ok && result.message) {
-            console.warn(`[KnowledgeAudit] Overwrite re-upload stopped: ${result.message}`);
-          }
-        })
-        .catch((error: unknown) => {
-          console.error('[KnowledgeAudit] Overwrite re-upload failed:', error);
-        });
-    });
+      downloadPath = download.filePath;
+      const cloudHash = await sha256OfFile(downloadPath);
+      // 网络往返期间行可能被真实上传/刷新替换：只收编仍然未绑定且未换代的行。
+      const current = store.findHistoryDocumentByPath(ownerScope, doc.filePath, scope);
+      if (!current || current.uploaded || current.fileId !== row.fileId) return;
+      store.markDocumentUploaded(current.fileId, cloud.id, cloudHash);
+      console.log(
+        `[KnowledgeAudit] Adopted external Tianwen document ${cloud.id} as the uploaded copy of ${doc.name}`,
+      );
+      try {
+        this.deps.notifyChanged({});
+      } catch {
+        // 推送失败不影响收编结果。
+      }
+    } catch (error) {
+      console.warn(`[KnowledgeAudit] External binding adoption failed for ${doc.name}`, error);
+      return;
+    } finally {
+      if (downloadPath) {
+        try {
+          fs.rmSync(downloadPath, { force: true });
+        } catch {
+          // 临时文件清理失败无需处理（临时目录自清理）。
+        }
+      }
+    }
   }
 
   /**
@@ -554,7 +639,11 @@ export class KnowledgeAuditCoordinator {
     const previous = store.findHistoryDocumentByPath(ownerScope, doc.filePath);
     if (!previous) return; // 从未做过检测提取：没有可更新的事实。
     const fileHash = await sha256OfFile(doc.filePath);
-    if (previous.fileHash === fileHash) return; // 内容未变（可能改回了云端版本）。
+    if (previous.fileHash === fileHash) {
+      // 内容未变（可能改回了云端版本）；事实行从未上传过时顺带收编外部旧版。
+      if (!previous.uploaded) this.scheduleExternalBindingAdoption(doc);
+      return;
+    }
     const newFileId = newId('kref');
     const result = await parseLocalDocument({
       fileId: newFileId,
@@ -584,6 +673,11 @@ export class KnowledgeAuditCoordinator {
     });
     store.deleteHistoryFootprints([previous.fileId], ownerScope);
     console.log(`[KnowledgeAudit] Refreshed local facts for admitted document: ${doc.name}`);
+    if (!previous.uploaded) {
+      // 事实行一直没有本地记录：刷新完成后顺带收编可能存在的外部云端旧版，
+      // 让“不同步”徽标与文档配对对得上，无需用户再重传一遍。
+      await this.adoptExternalCloudBinding(doc);
+    }
     // 推空事件：渲染层重取任务列表，刷新“不同步”标记。
     try {
       this.deps.notifyChanged({});

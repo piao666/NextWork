@@ -377,6 +377,42 @@ describe('audit to local knowledge admission', () => {
     expect(upload).not.toHaveBeenCalled();
   });
 
+  test('keeping the new side of a conflict with a refreshed, uploaded admitted document removes it and its facts', async () => {
+    // 复现 X项目报价2 线上报现场：文档已上传、内容更新过 → 事实行是 kref 身份。
+    // 与新文档冲突后选择保留新文档：旧文档必须离开本地库、kref 事实行与关系
+    // 一并清空（契约：删除本地与缓存事实）；云端那份不动。
+    const oldSource = write('old.md', '# 规范\n\n接口超时时间为30秒。');
+    const oldRun = await run([oldSource]);
+    store.markUploaded(oldRun.jobIds[0], 'tianwen-doc-1'); // 已上传：云端有这份
+    const oldCopyPath = localKnowledge.getState().documents[0].filePath;
+    const previousRow = store.findHistoryDocumentByPath('owner', oldCopyPath)!;
+    // 模拟更新语义的事实重提取：行换成 kref 身份，上传状态与句柄结转。
+    store.saveLocalDocument({
+      fileId: 'kref-old', ownerScope: 'owner',
+      filePath: previousRow.filePath, fileName: previousRow.fileName,
+      fileHash: previousRow.fileHash, knowledge: previousRow.knowledge,
+      uploaded: true, tianwenDocumentId: 'tianwen-doc-1', uploadedFileHash: previousRow.fileHash,
+    });
+    store.deleteHistoryFootprints([previousRow.fileId], 'owner');
+    expect(store.findHistoryDocumentByPath('owner', oldCopyPath)?.fileId).toBe('kref-old');
+
+    const newSource = write('new.md', '# 规范\n\n接口超时时间为60秒。');
+    const { batchId } = await run([newSource]);
+    const relation = store.listRelations({ ownerScope: 'owner', batchId })[0];
+    expect(relation).toMatchObject({ rightFileId: 'kref-old', rightIsHistory: true });
+
+    expect(coordinator.resolveConflictChoice(relation.relationId, KnowledgeConflictKeepChoice.A))
+      .toEqual({ success: true });
+
+    // 契约兑现：旧文档离开本地库、kref 事实行与关系清空；新文档入库待上传。
+    expect(localKnowledge.getState().documents.map((doc) => doc.name)).toEqual(['new.md']);
+    expect(fs.existsSync(oldCopyPath)).toBe(false);
+    expect(store.findHistoryDocumentByPath('owner', oldCopyPath)).toBeUndefined();
+    expect(store.getJob(oldRun.jobIds[0])).toBeUndefined();
+    expect(store.listRelations({ ownerScope: 'owner' })).toHaveLength(0);
+    expect(upload).not.toHaveBeenCalled();
+  });
+
   test('missing peers are pruned before admitting the first selected survivor', async () => {
     const available = write('available.md', '# 规范\n\n生产环境接口超时时间为30秒。');
     const missing = write('missing.md', '# 规范\n\n生产环境接口超时时间为60秒。');
@@ -562,11 +598,12 @@ describe('audit to local knowledge admission', () => {
     const copyPath = copyBefore.filePath;
     fs.writeFileSync(source, '# 旅行\n\n这里记录出游的见闻。');
     // 更新语义：命中已入库文档的来源文件且内容已变化 → 不再新建冲突检测任务，
-    // 库内副本就地更新（文档身份与分类不变），提交以 skipped 计数返回。
+    // 库内副本就地更新（文档身份与分类不变），提交以 updatedCount 计数返回。
     const second = await run([source]);
     expect(second.batchId).toBe('');
     expect(second.jobIds).toEqual([]);
-    expect(second.skippedCount).toBe(1);
+    expect(second.updatedCount).toBe(1);
+    expect(second.skippedCount).toBe(0);
     const copyAfter = localKnowledge.getState().documents[0];
     expect(copyAfter.id).toBe(copyBefore.id);
     expect(fs.readFileSync(copyAfter.filePath, 'utf8')).toBe('# 旅行\n\n这里记录出游的见闻。');
@@ -661,7 +698,9 @@ describe('audit to local knowledge admission', () => {
     const next = await run([source]);
     expect(next.batchId).toBe('');
     expect(next.jobIds).toEqual([]);
-    expect(next.skippedCount).toBe(1);
+    // 修复属于“内容变更”一类：副本被覆盖/重建，如实报“已更新”而非“未变跳过”。
+    expect(next.updatedCount).toBe(1);
+    expect(next.skippedCount).toBe(0);
     expect(fs.readFileSync(copyPath, 'utf8')).toBe('# 内容\n\n已有文档。');
   });
 

@@ -46,12 +46,26 @@ function isDocumentStale(
   ownerScope: string,
   job: { uploaded: boolean; localFilePath?: string; tenantId?: string; knowledgeBaseId?: string },
 ): boolean {
-  if (!job.localFilePath) return false;
+  return getStaleTianwenDocumentId(store, ownerScope, job) !== undefined;
+}
+
+/**
+ * 不同步文档结转的云端旧版句柄（事实行上的 tianwenDocumentId）。
+ * 供文档列表把本地文档与它对应的云端旧行配对成一条，消灭“已解析/未解析两树重复”。
+ */
+function getStaleTianwenDocumentId(
+  store: KnowledgeAuditStore,
+  ownerScope: string,
+  job: { uploaded: boolean; localFilePath?: string; tenantId?: string; knowledgeBaseId?: string },
+): string | undefined {
+  if (!job.localFilePath) return undefined;
   const row = store.findHistoryDocumentByPath(ownerScope, job.localFilePath, {
     tenantId: job.tenantId,
     knowledgeBaseId: job.knowledgeBaseId,
   });
-  return Boolean(row?.uploaded && row.uploadedFileHash && row.uploadedFileHash !== row.fileHash);
+  return row?.uploaded && row.uploadedFileHash && row.uploadedFileHash !== row.fileHash
+    ? row.tianwenDocumentId
+    : undefined;
 }
 
 export function registerKnowledgeAuditHandlers(deps: KnowledgeAuditHandlerDeps): void {
@@ -98,6 +112,7 @@ export function registerKnowledgeAuditHandlers(deps: KnowledgeAuditHandlerDeps):
       uploaded: job.uploaded,
       tianwenDocumentId: job.tianwenDocumentId,
       stale: isDocumentStale(store, ownerScope, job),
+      staleTianwenDocumentId: getStaleTianwenDocumentId(store, ownerScope, job),
       detectionTruncated: job.detectionTruncated,
       errorCode: job.errorCode,
       errorMessage: job.errorMessage,
@@ -156,6 +171,7 @@ export function registerKnowledgeAuditHandlers(deps: KnowledgeAuditHandlerDeps):
       uploaded: job.uploaded,
       tianwenDocumentId: job.tianwenDocumentId,
       stale: isDocumentStale(store, getOwnerScope(), job),
+      staleTianwenDocumentId: getStaleTianwenDocumentId(store, getOwnerScope(), job),
       detectionTruncated: job.detectionTruncated,
       errorCode: job.errorCode,
       errorMessage: job.errorMessage,

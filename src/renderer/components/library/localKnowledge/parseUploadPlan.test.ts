@@ -106,4 +106,18 @@ describe('planParseUploads', () => {
     expect(plan.toAudit).toEqual([]);
     expect(plan.waiting).toEqual([]);
   });
+
+  test('routes an adopted-binding stale document to overwrite re-upload even though its job never uploaded', () => {
+    // 外部上传收编：绑定来自事实行（staleTianwenDocumentId），job.uploaded 仍为 false ——
+    // 误走普通上传组会被放行哈希拦下；必须归覆盖重传组。
+    const plan = planParseUploads(
+      [doc('外传.md')],
+      [job('j1', '外传.md', KnowledgeAuditStatus.ReadyForSelection, {
+        localDocumentId: '外传.md', stale: true, staleTianwenDocumentId: 'cloud-9',
+      })],
+    );
+    expect(plan.reupload.map((d) => d.name)).toEqual(['外传.md']);
+    expect(plan.uploadCount).toBe(0);
+    expect(plan.waiting).toEqual([]);
+  });
 });

@@ -606,7 +606,7 @@ import {
 } from './libs/systemProxy';
 import { isBlankPngBuffer } from './libs/thumbnailBlankDetect';
 import { createTianwenAutoConnector } from './libs/tianwen/tianwenAutoConnect';
-import { deleteKbDocument, uploadFileToKb } from './libs/tianwen/tianwenClient';
+import { deleteKbDocument, downloadKbDocument, listKbDocuments, uploadFileToKb } from './libs/tianwen/tianwenClient';
 import { getTianwenConfig } from './libs/tianwen/tianwenConfigStore';
 import { migrateLegacyUserDataToCurrentApp } from './libs/userDataMigration';
 import { getLogFilePath, getRecentMainLogEntries, initLogger } from './logger';
@@ -12082,7 +12082,7 @@ if (!gotTheLock) {
     rootDir: path.join(app.getPath('userData'), 'local-knowledge'),
     // 本地知识库删除文档 = 明确意图信号：联动清理知识审计里该文档的入库足迹。
     // 协调器等 SQLite 就绪后才创建，这里闭包引用即可（删除动作只发生在注册完成之后）。
-    onDocumentRemoved: (doc) => knowledgeAuditCoordinator?.handleLocalDocumentRemoved(doc.id),
+    onDocumentRemoved: (doc) => knowledgeAuditCoordinator?.handleLocalDocumentRemoved(doc.id, doc.filePath),
   });
 
   // 入云前本地知识审计：接管上传入口（开发方案 §14.6/§16）
@@ -19460,6 +19460,9 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       uploadFileToKb,
       // 覆盖重传：新内容上传成功后删除天问端旧版本（失败仅告警，不回滚）。
       deleteFileFromKb: deleteKbDocument,
+      // 外部上传收编：按文件名找云端现存旧版并下载算哈希，建立“云端已有旧版”绑定。
+      listKbDocuments,
+      downloadKbDocument,
       notifyChanged: emitKnowledgeAuditChanged,
       // 模型结构化裁决（§10.4）：复用 NextWork 已配置模型；配置不可用时
       // client 返回 null，协调器自动降级纯规则（§18）。
@@ -19482,6 +19485,9 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
         if (batchCount > 0) {
           console.log(`[KnowledgeAudit] Resumed ${batchCount} pending audit batch(es) after restart`);
         }
+        // 启动对账：已入库但本地从未上传过的文档，收编外部途径上传的云端旧版
+        // （本地事实刷到位后即可显示“不同步”徽标，点「解析」即覆盖重传）。
+        knowledgeAuditCoordinator?.reconcileExternalCloudBindings();
       })
       .catch((error: unknown) => {
         console.error('[KnowledgeAudit] Failed to resume pending audit jobs', error);

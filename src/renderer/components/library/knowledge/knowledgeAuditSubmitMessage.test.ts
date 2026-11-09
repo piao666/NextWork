@@ -29,6 +29,18 @@ describe('knowledgeAuditSubmitMessage', () => {
       .toBe(t('knowledgeAuditSkippedUnchanged').replace('{count}', '4'));
   });
 
+  test.each<LanguageType>(['zh', 'en'])('renders the updated-admitted count in %s', (language) => {
+    i18nService.setLanguage(language, { persist: false });
+    const result = { batchId: 'batch-1', jobIds: ['job-1'], updatedCount: 2, skippedCount: 1 };
+    const message = knowledgeAuditSubmitMessage(result, t);
+    expect(message).toBe([
+      t('knowledgeAuditSubmitted').replace('{count}', '1'),
+      t('knowledgeAuditUpdatedAdmitted').replace('{count}', '2'),
+      t('knowledgeAuditSkippedUnchanged').replace('{count}', '1'),
+    ].join(' '));
+    expect(message).not.toContain('{count}');
+  });
+
   test.each(['localKbAddSubmitted', 'knowledgeDocParseSubmittedMany'])(
     'uses actual count and preserves contextual copy for %s',
     (key) => {

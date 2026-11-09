@@ -114,6 +114,25 @@ describe('matchKnowledgeDocs', () => {
     expect(match.cloudOnly.map((d) => d.id)).toEqual(['old']);
   });
 
+  test('pairs a stale document with its adopted cloud copy even when the size drifts', () => {
+    // 外部途径上传收编：job 行没有上传记录，事实行结转的云端旧句柄负责配对 ——
+    // 本地内容改过（大小已变）也必须合成一条，而不是已解析/未解析两树重复出现。
+    const match = matchKnowledgeDocs(
+      [local('a', '报价2.md', 101)],
+      [cloud('cloud-9', '报价2.md', { file_size: 96 })],
+      [job('报价2.md', {
+        localDocumentId: 'a',
+        status: KnowledgeAuditStatus.ReadyForSelection,
+        stale: true,
+        staleTianwenDocumentId: 'cloud-9',
+      })],
+    );
+    expect(match.byLocalId.get('a')?.cloud?.id).toBe('cloud-9');
+    expect(match.cloudOnly).toEqual([]);
+    const row = buildLocalRows([local('a', '报价2.md', 101)], match)[0];
+    expect(row.status).toBe(KnowledgeDocStatus.Stale);
+  });
+
   test('one Tianwen document pairs with one local document', () => {
     const match = matchKnowledgeDocs(
       [local('a', '纪要.txt'), local('b', '纪要.txt')],
