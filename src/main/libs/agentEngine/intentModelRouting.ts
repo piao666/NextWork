@@ -32,15 +32,28 @@
  *      专项选择，等于让「按任务类型选模型」在最后一步被自己推翻。台账 tier 仍记
  *      strong 也不矛盾，它记的是档位，不是「升到了原链第几名的模型」。
  *
- * 数据来源（2026-09 快照，用户提供的两份榜单，均为国产模型、不含海外）：
- * - benchlm_china_models_table.html —— 8 个能力维度实测分（AG/CO/RE/MM/KN/ML/IF/MA）
- * - llm-leaderboard.html —— Vellum 系 benchmark 合成的综合分，与手册 §8.1 候选池同源
+ * 数据来源（**2026-11-09 起改为服务端下发**，用户拍板「本地写死的评分表不要
+ * 用了，换成接口获取的」）：
+ * - 维度分与综合分来自 `/api/platform/modellist` 的 9 个评分字段
+ *   （score + scoreAg…scoreMa，运营维护在 model_type_mapping 表，改表即时
+ *   生效），经 serverModelMetadataCache 透传，由 main.ts 注入本模块的目录
+ *   provider；
+ * - 评分变更与模型增减走同一条刷新链（登录拉取 + ws `model-list-update` →
+ *   updateServerModelMetadata → 本模块 getter 惰性读取，无缓存失效问题）；
+ * - 本地写死的 MEASURED/ESTIMATED/COMPOSITE 三张快照表（2026-09 benchlm +
+ *   Vellum 榜单）**已删除**——那份数据 2026-09-08 就过期了，且口径与新的
+ *   BenchAlign 分数不同（旧综合分量纲 42~73），继续并存会出现两把尺子；
+ * - MODEL_TTFT_MS 是本地实测数据（服务端无对应字段），**保留**。
  *
  * 纪律：
- * - 本模块是纯数据 + 纯函数：不读 env、不碰 IO、不依赖调用顺序。
- * - `resolveDimensionOrderedChain` 永远返回**新数组**。AUTO_FAILOVER_CANDIDATE_CHAINS
- *   是共享常量，且 `resolveVisionCapableModel` 在同一条链上按位置取值 ——
- *   原地排序会连带改掉视觉路由的顺序。
+ * - 本模块是纯函数 + 注入式内存数据源：不读 env、不碰 IO。评分目录由
+ *   `setModelRoutingCatalogProvider` 注入（main.ts 传 getAllServerModelMetadata），
+ *   未注入 / 目录为空时一切分数解析返回 null —— 排序退回链序（与「分类器
+ *   没出结果」同一条恒等分支），不抛错、不兜底编造分数。
+ * - `resolveDimensionOrderedChain` 永远返回**新数组**（恒等分支返回原数组
+ *   是既有测试锁定的契约）。候选链是现算的（coworkAutoFailover
+ *   `getAutoFailoverCandidateChains`），且 `resolveVisionCapableModel` 在同一
+ *   条链上按位置取值 —— 原地排序会连带改掉视觉路由的顺序。
  * - 维度**不由 LLM 输出**（分类器只出 category）。让模型直接吐维度名/模型名会引入
  *   幻觉通道，本地映射表才是可审、可测、改一处生效一处的形状。
  */
@@ -105,89 +118,74 @@ export const CATEGORY_DIMENSION: Readonly<Record<string, IntentDimension>> = {
 };
 
 /**
- * 实测维度分（benchlm_china_models_table.html，2026-09-08 快照）。
- * 表中「—」= 该模型在此维度无评测数据 → 这里就不写，交给 ESTIMATED / COMPOSITE 回落。
+ * 模型路由目录条目 —— 服务端 /modellist 行的子集（字段名与
+ * claudeSettings.ServerModelMetadata 完全同形，main.ts 直接把
+ * getAllServerModelMetadata() 喂进来，不做二次映射）。
  *
- * 链内模型（AUTO_FAILOVER_CANDIDATE_CHAINS）全部在此或以 estimated 覆盖；
- * `qwen3.7-plus` / `glm-5` 当前不在链上，数据先留着（产品改链时立刻可用）。
+ * 评分字段（2026-11-09 新增）的 null 语义是「未核实」：映射层已把 null 归一成
+ * undefined，这里**不存在 0 分**——缺分就是缺分，排序回落链序（对接文档 §4.1）。
  */
-const MEASURED_DIMENSION_SCORES: Readonly<Record<string, Partial<Record<IntentDimension, number>>>> = {
-  // —— strong 链内 ——
-  'glm-5.2': { agent: 59.1, code: 61.0, reasoning: 74.8, knowledge: 60.7, math: 80.7 },
-  'glm-5.1': { agent: 54.5, code: 56.5, knowledge: 55.0, math: 64.1 },
-  'deepseek-v4-pro-0813': { agent: 56.5, code: 52.0, reasoning: 60.3, knowledge: 60.1, math: 80.4 },
-  'deepseek-v4-flash-0731': { agent: 47.5, code: 50.0, reasoning: 79.7, knowledge: 61.2, math: 80.0 },
-  'kimi-k2.6': { agent: 46.7, code: 50.9, multimodal: 64.0, knowledge: 61.6, math: 71.3 },
-  'kimi-k2.5': {
-    agent: 46.4, code: 50.6, reasoning: 54.1, multimodal: 65.7,
-    knowledge: 52.2, multilingual: 38.2, instruction: 85.8, math: 62.4,
-  },
-  'qwen3.7-max': {
-    agent: 41.2, code: 49.4, reasoning: 75.1, knowledge: 61.8,
-    multilingual: 100.0, instruction: 91.1, math: 82.1,
-  },
-  'qwen3.6-plus': {
-    agent: 36.0, code: 47.0, reasoning: 60.1, multimodal: 66.3,
-    knowledge: 54.1, multilingual: 69.7, instruction: 85.5, math: 62.4,
-  },
-  'qwen3.5-flash': { math: 28.6 },
-  // —— default 链内 ——
-  'MiniMax-M2.5': { agent: 41.2, code: 48.7 },
-  'qwen3.5-plus': { agent: 48.6, math: 39.5 },
-  // qwen3.6-flash / doubao-* 三个：benchlm 表里无条目，无实测维度分（靠综合分回落）
-
-  // —— 链外（留档） ——
-  'qwen3.7-plus': {
-    agent: 37.3, code: 52.6, reasoning: 74.0, multimodal: 72.5,
-    knowledge: 56.3, multilingual: 78.9, instruction: 91.1, math: 78.3,
-  },
+export type ModelRoutingCatalogEntry = {
+  modelId: string;
+  group?: string;
+  modelType?: number;
+  sortOrder?: number;
+  /** BenchAlign 加权综合分（与 8 个维度分量纲不同，只做回落，别混排）。 */
+  score?: number;
+  scoreAg?: number;
+  scoreCo?: number;
+  scoreRe?: number;
+  scoreMm?: number;
+  scoreKn?: number;
+  scoreMl?: number;
+  scoreIf?: number;
+  scoreMa?: number;
 };
 
 /**
- * 估计维度分。仅用于「产品指定进链、但两份榜单都没有条目」的模型。
- *
- * `glm-5.3`：2026-09-21 的产品指定（Zhipu 优先）强档链首，但在两份榜单里
- * 出现次数为 **0**。没有这一步，按维度排序会把它推到队尾，静默推翻产品指定 ——
- * 借同族 GLM-5.2 的实测值并标注 estimated，让它参与排序而不是被淘汰。
- * 表里没有的维度仍走综合分回落。
+ * 服务端维度分字段 → 榜单维度的映射（对接文档 §2 表格的机器可读版）。
+ * `score`（综合分）不在此表里：它走 resolveModelDimensionScore 的综合回落，
+ * 不参与维度分语义。
  */
-const ESTIMATED_DIMENSION_SCORES: Readonly<Record<string, Partial<Record<IntentDimension, number>>>> = {
-  'glm-5.3': { agent: 59.1, code: 61.0, reasoning: 74.8, knowledge: 60.7, math: 80.7 },
+const SERVER_SCORE_DIMENSION_KEYS: Readonly<Record<Exclude<IntentDimension, 'general'>, keyof ModelRoutingCatalogEntry>> = {
+  agent: 'scoreAg',
+  code: 'scoreCo',
+  reasoning: 'scoreRe',
+  multimodal: 'scoreMm',
+  knowledge: 'scoreKn',
+  multilingual: 'scoreMl',
+  instruction: 'scoreIf',
+  math: 'scoreMa',
 };
 
-/**
- * 综合分（Vellum 系 HLE×1.5 + GPQA + SWE-V + Terminal×0.8）/4.3，
- * 与手册 §8.1 的候选池同源（数值已与 llm-leaderboard.html 的 composite() 对过）。
- * `glm-5.2` 借用 benchlm 总分 68.1；`glm-5.3` 借 `glm-5.2`（estimated）。
- *
- * 作用：某维度**既无实测也无估计**时的回落 —— 保证「没有该维度数据」不等于
- * 「不参与排序」（否则新入链的模型会被静默埋掉）。
- */
-const MODEL_COMPOSITE_SCORES: Readonly<Record<string, number>> = {
-  // —— strong ——
-  'glm-5.3': 68.1,
-  'deepseek-v4-pro-0813': 69.1,
-  'kimi-k2.6': 70.9,
-  'glm-5.2': 68.1,
-  'qwen3.7-max': 67.6,
-  'kimi-k2.5': 65.2,
-  'doubao-seed-2-0-pro-260215': 63.5,
-  'glm-5.1': 62.9,
-  'deepseek-v4-flash-0731': 61.6,
-  'qwen3.5-flash': 61.4,
-  'qwen3.6-plus': 60.9,
-  // —— default ——
-  'MiniMax-M2.5': 54.9,
-  'qwen3.6-flash': 54.3,
-  'doubao-seed-2-0-lite-260215': 50.1,
-  'doubao-seed-2-0-mini-260215': 44.6,
-  'qwen3.5-plus': 42.3,
-  // —— 链外（留档） ——
-  'qwen3.7-plus': 59.9,
-  'glm-5': 72.8,
-  'qwen3-max-thinking': 43.2,
-  'qwen-plus': 42.3,
-};
+// ── 注入式目录数据源 ────────────────────────────────────────────────────────
+//
+// 与 claudeSettings 的 storeGetter/authTokensGetter 同款模式：main.ts 启动时
+// 注入 `() => getAllServerModelMetadata()`，本模块保持零 main 依赖、可在测试里
+// 任意注入夹具。getter 惰性读取意味着 serverModelMetadataCache 的每次刷新
+// （登录拉取 / ws model-list-update）对这里**即时可见**，不需要失效通知。
+
+let modelRoutingCatalogProvider: () => readonly ModelRoutingCatalogEntry[] | null = () => null;
+
+/** 注入目录数据源（main.ts 传 getAllServerModelMetadata；测试传夹具）。 */
+export function setModelRoutingCatalogProvider(
+  provider: () => readonly ModelRoutingCatalogEntry[] | null,
+): void {
+  modelRoutingCatalogProvider = provider ?? (() => null);
+}
+
+/** 当前目录快照；null = 没有快照（未登录 / 未注入 / 还没拉到）。 */
+export function getModelRoutingCatalog(): readonly ModelRoutingCatalogEntry[] | null {
+  return modelRoutingCatalogProvider();
+}
+
+/** 目录里查一个模型的条目（短 id 归一化后比对；找不到返回 undefined）。 */
+function findCatalogEntry(modelRef: string): ModelRoutingCatalogEntry | undefined {
+  const catalog = getModelRoutingCatalog();
+  if (!catalog) return undefined;
+  const id = toShortId(modelRef);
+  return catalog.find(entry => entry.modelId === id);
+}
 
 /**
  * 首 token 延迟（ms）。数据出处两处：
@@ -195,6 +193,10 @@ const MODEL_COMPOSITE_SCORES: Readonly<Record<string, number>> = {
  *   coworkAutoFailover.ts 链注释）与榜单 lat 4.46s。
  * - 其余取自 llm-leaderboard.html 的 `lat`（秒）×1000。
  * 表里没有的模型 = 无延迟数据 → **不闸**：不该因为缺数据就惩罚它。
+ *
+ * 2026-11-09 评分动态化时**刻意保留本地数据**：服务端 9 个评分字段里没有延迟
+ * 维度，这道闸是唯一拿真实 ttft 拦慢模型的防线（见下面 MODEL_LATENCY_CEILING_MS
+ * 注释）。新模型缺数据不闸，无害；老模型名次变了闸照常生效。
  */
 const MODEL_TTFT_MS: Readonly<Record<string, number>> = {
   'qwen3.7-max': 8990,
@@ -245,8 +247,14 @@ export function isLatencyGated(modelRef: string): boolean {
 }
 
 /**
- * 解析某模型在某维度上的分数，三级回落：实测 → 估计 → 综合分。
- * 三级全无 → null（调用方按「无数据」处理，排序里保持原链位次）。
+ * 解析某模型在某维度上的分数，两级回落：服务端维度分（measured）→ 服务端综合分
+ * （composite）。
+ * 两级全无 → null（调用方按「无数据」处理，排序里保持原链位次）。
+ *
+ * ⚠️ 与旧实现的差别（2026-11-09）：estimated 级已删除——那是本地快照表年代
+ * 「glm-5.3 借同族 GLM-5.2 分数」的产物，服务端现在直接维护 glm-5.3 的实测分
+ * （61.3），借分通道没有存在理由。`DimensionScoreSource` 的 'estimated' 枚举值
+ * 保留在类型里仅为台账反序列化兼容，本函数不再产生它。
  */
 export function resolveModelDimensionScore(
   modelRef: string,
@@ -255,18 +263,16 @@ export function resolveModelDimensionScore(
   if (dimension === 'general') {
     return null;
   }
-  const id = toShortId(modelRef);
-  const measured = MEASURED_DIMENSION_SCORES[id]?.[dimension];
-  if (typeof measured === 'number') {
-    return { score: measured, source: 'measured' };
+  const entry = findCatalogEntry(modelRef);
+  if (!entry) {
+    return null;
   }
-  const estimated = ESTIMATED_DIMENSION_SCORES[id]?.[dimension];
-  if (typeof estimated === 'number') {
-    return { score: estimated, source: 'estimated' };
+  const dimensionScore = entry[SERVER_SCORE_DIMENSION_KEYS[dimension]];
+  if (typeof dimensionScore === 'number') {
+    return { score: dimensionScore, source: 'measured' };
   }
-  const composite = MODEL_COMPOSITE_SCORES[id];
-  if (typeof composite === 'number') {
-    return { score: composite, source: 'composite' };
+  if (typeof entry.score === 'number') {
+    return { score: entry.score, source: 'composite' };
   }
   return null;
 }
@@ -301,14 +307,14 @@ export function resolveDimensionForClassification(
  * 排序规则（稳定，同分保持链内原序）：
  *  1. 被延迟闸挡住的排最后（能力再高也不能当维度 head）；
  *  2. 先按**证据级别**分档，再按分数降序：
- *     - 级 0：该维度有实测/估计分 —— 该维度的可信候选
+ *     - 级 0：该维度有服务端维度分 —— 该维度的可信候选
  *     - 级 1：只有综合分 —— 没有该维度证据，退而用整体能力
  *     - 级 2：无任何数据 —— 保持链序
  *
- * 为什么必须分证据级：两级榜单的**量纲不同** —— benchlm 维度分区间约 28~100，
- * Vellum 综合分区间约 42~73。混在一张榜上排序，`doubao-seed-2-0-pro`（综合分 63.5）
- * 会在 code 维度越级压过 `glm-5.2` 的实测 61.0，而前者在 code 维度**根本没有评测
- * 数据**。「没有该维度证据」不该等于「该维度更强」，但也不等于「淘汰」——
+ * 为什么必须分证据级：维度分与综合分是**两套量纲**（对接文档 §4.2：BenchLM
+ * 维度分与 BenchAlign 加权综合分不可互相推导、不可混排）。混在一张榜上排序，
+ * 一个综合分高但该维度无评测数据的模型会越级压过该维度的实测强者。
+ * 「没有该维度证据」不该等于「该维度更强」，但也不等于「淘汰」——
  * 所以它们排在可信候选之后、仍留在链上（链是候选池，取 head 才是决策）。
  *
  * `dimension` 为空 / `general` → 恒等返回（**原数组**，不复制）：
@@ -323,7 +329,7 @@ export function resolveDimensionOrderedChain(
   }
   const indexed = chain.map((model, index) => {
     const resolved = resolveModelDimensionScore(model, dimension);
-    // 证据级：0 = 该维度有实测/估计分，1 = 仅综合分，2 = 无任何数据。
+    // 证据级：0 = 该维度有服务端维度分，1 = 仅综合分，2 = 无任何数据。
     const evidence = resolved ? (resolved.source === 'composite' ? 1 : 0) : 2;
     return {
       model,
@@ -344,7 +350,8 @@ export function resolveDimensionOrderedChain(
 
 /**
  * 模型在某维度上的可读解释串，进日志用：
- * `glm-5.2 编程=61.0(实测)` / `glm-5.3 数学=80.7(估计)` / `doubao-… 编程=63.5(综合)`。
+ * `glm-5.2 编程=61.0(实测)` / `doubao-… 编程=63.5(综合)` / `qwen-… 数学=无数据`。
+ * 分数来源都是服务端（2026-11-09 起）：实测 = 服务端维度分，综合 = 服务端综合分。
  */
 export function describeModelDimensionScore(
   modelRef: string,
@@ -352,9 +359,7 @@ export function describeModelDimensionScore(
 ): string {
   const resolved = resolveModelDimensionScore(modelRef, dimension);
   if (!resolved) return `${toShortId(modelRef)} ${DIMENSION_LABEL[dimension]}=无数据`;
-  const sourceLabel = resolved.source === 'measured'
-    ? '实测'
-    : resolved.source === 'estimated' ? '估计' : '综合';
+  const sourceLabel = resolved.source === 'composite' ? '综合' : '实测';
   const gated = isLatencyGated(modelRef) ? `,延迟闸(${MODEL_TTFT_MS[toShortId(modelRef)]}ms)` : '';
   return `${toShortId(modelRef)} ${DIMENSION_LABEL[dimension]}=${resolved.score}(${sourceLabel}${gated})`;
 }

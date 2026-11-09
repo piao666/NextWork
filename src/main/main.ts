@@ -287,6 +287,7 @@ import {
 } from './libs/agentEngine/clarifyGate';
 import {
   isAutoFailoverEnabled,
+  isAutoFailoverManualOnlyModel,
   isRetiredServerModelRef,
   isStrongTierUpgradeAllowed,
   normalizeModelIdForFailover,
@@ -321,6 +322,7 @@ import {
   DIMENSION_LABEL,
   type IntentDimension,
   resolveDimensionForClassification,
+  setModelRoutingCatalogProvider,
 } from './libs/agentEngine/intentModelRouting';
 import {
   appendRoutingLedgerEntry,
@@ -6079,6 +6081,17 @@ const mapPlatformModelRowsToMetadata = (
       group: pickFirstString(model.group),
       sortOrder: readFiniteNumber(model.sortOrder),
       tags: Array.isArray(model.tags) ? model.tags.map(tag => String(tag)) : undefined,
+      // 模型评分（2026-11-09 新增，9 个字段）：null = 未评测，readFiniteNumber
+      // 对 null/非数值返回 undefined —— 刻意走「缺省」而非 0 分语义（对接文档 §4.1）。
+      score: readFiniteNumber(model.score) ?? undefined,
+      scoreAg: readFiniteNumber(model.scoreAg) ?? undefined,
+      scoreCo: readFiniteNumber(model.scoreCo) ?? undefined,
+      scoreRe: readFiniteNumber(model.scoreRe) ?? undefined,
+      scoreMm: readFiniteNumber(model.scoreMm) ?? undefined,
+      scoreKn: readFiniteNumber(model.scoreKn) ?? undefined,
+      scoreMl: readFiniteNumber(model.scoreMl) ?? undefined,
+      scoreIf: readFiniteNumber(model.scoreIf) ?? undefined,
+      scoreMa: readFiniteNumber(model.scoreMa) ?? undefined,
     } as ServerModelMetadataInput);
   }
   return results;
@@ -13032,8 +13045,12 @@ if (sessionAgentId !== 'main') {
     }): { modelRef: string; modelId: string } => {
       const modelRef = resolveCoworkRunModelRef(options);
       const serverModels = getAllServerModelMetadata();
-      const primary = serverModels.find(model => model.isDefaultText === 1)?.modelId
-        || serverModels[0]?.modelId
+      // primary 是 direct 通道的 auto 兜底模型（引擎接管前的流式通道），必须跳过
+      // 手选专用模型（xjyh-ds-flash：自部署、容量有限，进了 auto 兜底会被打满 ——
+      // 2026-11-09 用户需求「不要进入 auto 模型了，要使用的话让用户手动选」）。
+      // 三级顺延：isDefaultText 的非手选专用 → 清单首个非手选专用 → 静态兜底 id。
+      const primary = serverModels.find(model => model.isDefaultText === 1 && !isAutoFailoverManualOnlyModel(model.modelId))?.modelId
+        || serverModels.find(model => !isAutoFailoverManualOnlyModel(model.modelId))?.modelId
         || 'qwen3.6-flash';
       const slashAt = modelRef.lastIndexOf('/');
       const modelId = (slashAt >= 0 ? modelRef.slice(slashAt + 1) : modelRef).trim() || primary;
@@ -19160,6 +19177,14 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     await app.whenReady();
     profiler.measure('app.whenReady');
     console.log('[Main] initApp: app is ready');
+
+    // 注入意图路由的评分目录（2026-11-09 评分/队列动态化）：intentModelRouting
+    // 的维度分/综合分与 coworkAutoFailover 的动态候选链都从这里惰性读取
+    // getAllServerModelMetadata()（serverModelMetadataCache 的镜像）。getter 是
+    // 惰性的：登录拉取与 ws model-list-update 触发的缓存刷新对下一次读取即时
+    // 可见，不需要失效通知。注入要赶在任何一轮对话/定时任务之前 —— 放在
+    // app.whenReady 后第一段就是这个原因。
+    setModelRoutingCatalogProvider(() => getAllServerModelMetadata());
 
     // DingTalk scan token survives restarts (2026-09-11): the 30-day refresh
     // window decides aliveness, not app lifetime. Nothing to clear here — see
