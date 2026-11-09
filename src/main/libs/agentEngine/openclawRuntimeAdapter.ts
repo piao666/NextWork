@@ -282,6 +282,7 @@ import {
   type IntentDimension,
   resolveDimensionForClassification,
 } from './intentModelRouting';
+import { isLayaActiveArm, selectActiveSkillAfterShortlist } from './layaActiveRouter';
 import {
   appendNativeTraceLine,
   getNativeTraceBatch,
@@ -9109,6 +9110,44 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
             });
             selectedSkillId = dual.selectedSkill;
             pendingDualPathTrace = dual.trace;
+          } else if (
+            candidates.length > 0
+            && proxyPort
+            && isLayaActiveArm({
+              sessionId: sessionKey,
+              candidateIds: candidates.map((candidate) => candidate.id),
+              taskText: effectivePrompt,
+            })
+          ) {
+            // T5 Laya Active 灰度（三件套，默认全关）：白名单场景按会话稳定分组
+            // 50/50。Active 臂由 Laya systemone 终选，成功轮 Native Stage2 不启动
+            // （省一跳）；invalid/timeout/http_error/not_ready 回退并**采用 Native
+            // Stage2 的真实结果**（实验 C P0 纪律，不允许用 Laya 空结果伪装）。
+            // 对照臂走 Native 并记 trace。gate 未过的轮落到下方原路径，行为不变。
+            const layaActiveOutcome = await selectActiveSkillAfterShortlist({
+              // runId 在本块之后才声明（TDZ）：延迟求值，与 advisory 闭包同模式。
+              resolveRunId: () => runId,
+              sessionId: sessionKey,
+              taskText: effectivePrompt,
+              candidates: candidates.map((candidate) => ({
+                id: candidate.id,
+                description: candidate.description,
+              })),
+              runNativeStage2: () => (this.options.routeTurnSkill ?? routeTurnSkill)({
+                prompt: effectivePrompt,
+                candidates,
+                port: proxyPort,
+                model: resolveClassifyModel(),
+                extraBody: resolveClassifyExtraBody(),
+                timeoutMs: SKILL_ROUTE_STAGE_TIMEOUT_MS,
+                ...(nativeTraceOn
+                  ? { onAttempt: (attempt: SkillRouteAttempt) => { skillRouteAttempts[attempt.stage] = attempt; } }
+                  : {}),
+              }),
+            });
+            if (layaActiveOutcome.handled) {
+              selectedSkillId = layaActiveOutcome.selectedSkillId;
+            }
           } else if (candidates.length > 0 && proxyPort) {
             // P6：Advisory（默认关闭）。Laya 预取与 Stage2 并行；Stage2 完成后收口，
             // 只有「Native 空终选 + Laya 合法候选」才允许自动采纳（见 b2HighValueGate）。

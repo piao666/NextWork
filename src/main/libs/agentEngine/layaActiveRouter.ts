@@ -1,0 +1,307 @@
+/**
+ * Laya Active 终选路由器（三件套之二）。
+ *
+ * 协议：《systemone 探测报告 §七/§八》（2026-11-09 实测，jev-1.1）——
+ *   POST {model, state, questions}；questions.skill_choice 为 choice 型
+ *   （type/instructions/criteria 对象，含 none 兜底项）；响应
+ *   answers.skill_choice = {type, choice, confidence, probabilities, none_probability}。
+ *
+ * 回退纪律（实验 C P0，移植以 dualPathAdvisory 的修复形态为准）：
+ *   Laya 缺失/空白/类型错误一律 invalid（触发 Stage2 回退），不允许伪装成合法
+ *   none；回退轮**必须采用 Native Stage2 的真实结果**（含其真实 null），
+ *   不得把 Laya 的空结果当最终 filter。
+ *
+ * 性能契约：900ms 预算下真实负载 P95 ≈ 384ms（2026-11-09 基线）；超时即回退。
+ */
+import { readSkillActivePolicy, resolveSkillActiveAssignment, SkillActivePolicy } from './skillActivePolicy';
+import { appendSkillRoutingTraceLine, SkillRoutingTrace } from './skillRoutingTrace';
+
+export type LayaActiveCandidate = {
+  id: string;
+  description: string;
+};
+
+export type LayaActiveDecisionStatus =
+  | 'valid_skill'
+  | 'valid_none'
+  | 'invalid'
+  | 'timeout'
+  | 'http_error'
+  | 'not_ready';
+
+export type LayaActiveDecision = {
+  status: LayaActiveDecisionStatus;
+  /** valid_skill → 选中的 skill id；valid_none → null；其余 → null（不可当作合法 none）。 */
+  skillId: string | null;
+  /** 观测字段（判定只认 skillId/choice 字符串，概率字段不参与放行决策）。 */
+  confidence: number | null;
+  noneProbability: number | null;
+  /** 模型侧自报推理耗时；网络/网关开销耗时见 latencyMs。 */
+  modelLatencyMs: number | null;
+  latencyMs: number;
+  inputTokens: number | null;
+  errorDetail: string | null;
+};
+
+const ENV_ENDPOINT = 'NEXTWORK_LAYA_ACTIVE_ENDPOINT';
+const ENV_MODEL = 'NEXTWORK_LAYA_ACTIVE_MODEL';
+const ENV_API_KEY = 'NEXTWORK_LAYA_ACTIVE_API_KEY';
+
+export type LayaActiveCallConfig = {
+  endpoint: string | null;
+  model: string | null;
+  apiKey: string | null;
+};
+
+/** endpoint/model/apiKey 全部必填（R3：无硬编码默认，缺即 not_ready，不外发任何数据）。 */
+export function readLayaActiveCallConfig(
+  env: Record<string, string | undefined> = process.env,
+): LayaActiveCallConfig {
+  return {
+    endpoint: env[ENV_ENDPOINT]?.trim() || null,
+    model: env[ENV_MODEL]?.trim() || null,
+    apiKey: env[ENV_API_KEY]?.trim() || null,
+  };
+}
+
+/** 组装 systemone 请求体；criteria = 候选 + none 兜底（判 none_probability 的前提）。 */
+export function buildLayaActivePayload(input: {
+  model: string;
+  taskText: string;
+  candidates: readonly LayaActiveCandidate[];
+}): { state: string; questions: Record<string, unknown> } {
+  const criteria: Record<string, string> = {};
+  for (const candidate of input.candidates) {
+    criteria[candidate.id] = candidate.description || candidate.id;
+  }
+  criteria.none = '没有匹配技能';
+  return {
+    state: input.taskText,
+    questions: {
+      skill_choice: {
+        type: 'choice',
+        instructions: '仅从以下候选 Skill 中选择最适合本任务的；均不适用选 none。',
+        criteria,
+      },
+    },
+  };
+}
+
+type RawAnswers = {
+  answers?: Record<string, unknown>;
+  model?: unknown;
+  usage?: { input_tokens?: unknown };
+  latency_ms?: unknown;
+};
+
+/** strict parser：缺失/空白/类型错误/越界一律 invalid（绝不伪装成合法 none）。 */
+export function parseLayaActiveDecision(
+  raw: unknown,
+  candidateIds: readonly string[],
+): Pick<LayaActiveDecision, 'status' | 'skillId' | 'confidence' | 'noneProbability' | 'inputTokens' | 'modelLatencyMs'> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { status: 'invalid', skillId: null, confidence: null, noneProbability: null, inputTokens: null, modelLatencyMs: null };
+  }
+  const body = raw as RawAnswers;
+  const answer = body.answers?.skill_choice;
+  if (!answer || typeof answer !== 'object' || Array.isArray(answer)) {
+    return { status: 'invalid', skillId: null, confidence: null, noneProbability: null, inputTokens: null, modelLatencyMs: null };
+  }
+  const choice = (answer as { choice?: unknown }).choice;
+  if (typeof choice !== 'string' || !choice.trim()) {
+    return { status: 'invalid', skillId: null, confidence: null, noneProbability: null, inputTokens: null, modelLatencyMs: null };
+  }
+  const value = choice.trim();
+  const confidence = (answer as { confidence?: unknown }).confidence;
+  const noneProbability = (answer as { none_probability?: unknown }).none_probability;
+  const usageInput = body.usage?.input_tokens;
+  const modelLatency = body.latency_ms;
+  if (value === 'none') {
+    return {
+      status: 'valid_none',
+      skillId: null,
+      confidence: typeof confidence === 'number' ? confidence : null,
+      noneProbability: typeof noneProbability === 'number' ? noneProbability : null,
+      inputTokens: typeof usageInput === 'number' ? usageInput : null,
+      modelLatencyMs: typeof modelLatency === 'number' ? modelLatency : null,
+    };
+  }
+  if (!candidateIds.includes(value)) {
+    return { status: 'invalid', skillId: null, confidence: null, noneProbability: null, inputTokens: null, modelLatencyMs: null };
+  }
+  return {
+    status: 'valid_skill',
+    skillId: value,
+    confidence: typeof confidence === 'number' ? confidence : null,
+    noneProbability: typeof noneProbability === 'number' ? noneProbability : null,
+    inputTokens: typeof usageInput === 'number' ? usageInput : null,
+    modelLatencyMs: typeof modelLatency === 'number' ? modelLatency : null,
+  };
+}
+
+/** 一次 Laya systemone 调用（fetch 可注入以便离线测试）。 */
+export async function callLayaActiveDecision(input: {
+  taskText: string;
+  candidates: readonly LayaActiveCandidate[];
+  config: LayaActiveCallConfig;
+  timeoutMs: number;
+  fetchImpl?: typeof fetch;
+}): Promise<LayaActiveDecision> {
+  const fail = (status: LayaActiveDecisionStatus, detail: string): LayaActiveDecision => ({
+    status, skillId: null, confidence: null, noneProbability: null,
+    modelLatencyMs: null, latencyMs: 0, inputTokens: null, errorDetail: detail,
+  });
+  if (!input.config.endpoint || !input.config.model || !input.config.apiKey) {
+    return fail('not_ready', 'endpoint/model/apiKey missing (all are required; no default)');
+  }
+  const started = Date.now();
+  const doFetch = input.fetchImpl ?? fetch;
+  try {
+    const res = await doFetch(input.config.endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${input.config.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: input.config.model,
+        ...buildLayaActivePayload({
+          model: input.config.model,
+          taskText: input.taskText,
+          candidates: input.candidates,
+        }),
+      }),
+      signal: AbortSignal.timeout(input.timeoutMs),
+    });
+    const parsed = parseLayaActiveDecision(await res.json(), input.candidates.map((c) => c.id));
+    const base = {
+      ...parsed,
+      latencyMs: Date.now() - started,
+    };
+    if (!res.ok) {
+      return { ...base, status: 'http_error', skillId: null, errorDetail: `http ${res.status}` };
+    }
+    return { ...base, errorDetail: null };
+  } catch (error) {
+    const elapsed = Date.now() - started;
+    const aborted = error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError');
+    return {
+      ...fail(aborted ? 'timeout' : 'invalid', error instanceof Error ? error.message : String(error)),
+      latencyMs: elapsed,
+    };
+  }
+}
+
+export type ActiveSkillOutcome = {
+  /** false → 调用方保持原 Native Stage2 主路径（实验代码原样）。 */
+  handled: boolean;
+  selectedSkillId: string | null;
+  trace: SkillRoutingTrace | null;
+};
+
+/**
+ * gate 预判（给挂载点做条件分流用）：本轮是否分到 active / native_control 臂。
+ * 与 selectActiveSkillAfterShortlist 内部判定同一套规则（幂等重判，轻量纯读）；
+ * off / killed / mode_native / not_whitelisted 一律 false → 调用方走原路径。
+ */
+export function isLayaActiveArm(
+  input: { sessionId: string; candidateIds: readonly string[]; taskText: string },
+  env?: Record<string, string | undefined>,
+): boolean {
+  const gate = resolveSkillActiveAssignment(readSkillActivePolicy(env), input).gate;
+  return gate === 'active' || gate === 'native_control';
+}
+
+/**
+ * 协调器（挂载点唯一入口）：Stage1 出候选后判定资格 →
+ * - active 臂：调 Laya；valid_skill/valid_none 采纳（Native Stage2 不启动）；
+ *   invalid/timeout/http_error/not_ready → **回退取 runNativeStage2() 的真实结果**；
+ * - native_control 臂：直接 Native Stage2（对照），等价原路径行为；
+ * - off/killed/mode_native/not_whitelisted → handled=false（走原路径）。
+ */
+export async function selectActiveSkillAfterShortlist(input: {
+  /** runId 在本调用点之后才声明（TDZ），须延迟求值（同 advisory 的闭包模式）。 */
+  resolveRunId: () => string;
+  sessionId: string;
+  taskText: string;
+  candidates: readonly LayaActiveCandidate[];
+  policy?: SkillActivePolicy;
+  env?: Record<string, string | undefined>;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+  runNativeStage2: () => Promise<string | null>;
+}): Promise<ActiveSkillOutcome> {
+  const policy = input.policy ?? readSkillActivePolicy(input.env);
+  const assignment = resolveSkillActiveAssignment(policy, {
+    sessionId: input.sessionId,
+    candidateIds: input.candidates.map((c) => c.id),
+    taskText: input.taskText,
+  });
+  const unhandled = (): ActiveSkillOutcome => ({ handled: false, selectedSkillId: null, trace: null });
+  if (assignment.gate === 'off' || assignment.gate === 'killed'
+    || assignment.gate === 'mode_native' || assignment.gate === 'not_whitelisted') {
+    return unhandled();
+  }
+
+  const candidateIds = input.candidates.map((c) => c.id);
+  const baseTrace: SkillRoutingTrace = {
+    run_id: input.resolveRunId(),
+    ts: new Date().toISOString(),
+    whitelist_version: policy.whitelistVersion,
+    arm: assignment.gate,
+    arm_bucket: assignment.armBucket,
+    candidates: candidateIds,
+    laya: { called: false, status: null, selected: null, confidence: null, none_probability: null, ms: null, fallback_reason: null },
+    native_stage2: { called: false, reason: assignment.gate === 'native_control' ? 'control_arm' : null, selected: null, ms: null },
+    final_filter: null,
+  };
+
+  if (assignment.gate === 'native_control') {
+    const started = Date.now();
+    const nativeSkill = await input.runNativeStage2();
+    const trace: SkillRoutingTrace = {
+      ...baseTrace,
+      native_stage2: { called: true, reason: 'control_arm', selected: nativeSkill, ms: Date.now() - started },
+      final_filter: nativeSkill ? [nativeSkill] : [],
+    };
+    appendSkillRoutingTraceLine(trace);
+    return { handled: true, selectedSkillId: nativeSkill, trace };
+  }
+
+  // active 臂
+  const config = readLayaActiveCallConfig(input.env);
+  const decision = await callLayaActiveDecision({
+    taskText: input.taskText,
+    candidates: input.candidates,
+    config,
+    timeoutMs: input.timeoutMs ?? policy.timeoutMs,
+    fetchImpl: input.fetchImpl,
+  });
+  const adopted = decision.status === 'valid_skill' || decision.status === 'valid_none';
+  let selectedSkillId: string | null = null;
+  let native: SkillRoutingTrace['native_stage2'] = { ...baseTrace.native_stage2 };
+  if (adopted) {
+    selectedSkillId = decision.skillId;
+  } else {
+    // 回退纪律：采用 Native Stage2 的真实结果（其 null 即真实 null）。
+    const started = Date.now();
+    selectedSkillId = await input.runNativeStage2();
+    native = { called: true, reason: decision.status, selected: selectedSkillId, ms: Date.now() - started };
+  }
+  const trace: SkillRoutingTrace = {
+    ...baseTrace,
+    laya: {
+      called: true,
+      status: decision.status,
+      selected: decision.skillId,
+      confidence: decision.confidence,
+      none_probability: decision.noneProbability,
+      ms: decision.latencyMs,
+      fallback_reason: adopted ? null : decision.status,
+    },
+    native_stage2: native,
+    final_filter: selectedSkillId ? [selectedSkillId] : [],
+  };
+  appendSkillRoutingTraceLine(trace);
+  return { handled: true, selectedSkillId, trace };
+}

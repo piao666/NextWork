@@ -1,0 +1,130 @@
+/**
+ * Laya Active 灰度策略层（三件套之一）。
+ *
+ * 纪律来源：《laya灰度测试.md》§4.2（外部只读）+ 旁路对比与Laya灰度_整合设计 §3.4/3.5
+ * + 海总裁决⑦（2026-11-09）：白名单首批 = P0 四类（Excel→Word/PPT/Excel、PDF 生成与
+ * 核验）+ P1 排期类 + Skill 安全审查（限内部），版本记 active-skill-v2。
+ *
+ * 本层是**确定性资格判定**（gate），独立于 Laya 自己的最终判定：
+ * - 命中「场景规则 + 候选 skill id 白名单集合」两者同时成立才允许 Active；
+ * - 模糊任务一律 Native（"看起来像办公任务"不构成放行依据）；
+ * - 会话级稳定 50/50 分组（同会话粘性：同臂重放，跨轮不抖动）；
+ * - kill switch 一票否决；INTERNAL_ONLY 语义留给 UI/权限层，本层不自行授予。
+ *
+ * 全部配置默认关；endpoint/apiKey 必填无默认（数据外发 R3：禁止硬编码端点）。
+ */
+import { createHash } from 'node:crypto';
+
+export const SKILL_ACTIVE_WHITELIST_VERSION_DEFAULT = 'active-skill-v2';
+
+const ENV = {
+  enabled: 'NEXTWORK_LAYA_ACTIVE_ENABLED',
+  mode: 'NEXTWORK_LAYA_ACTIVE_MODE',
+  controlPercent: 'NEXTWORK_LAYA_ACTIVE_CONTROL_PERCENT',
+  timeoutMs: 'NEXTWORK_LAYA_ACTIVE_TIMEOUT_MS',
+  killSwitch: 'NEXTWORK_LAYA_ACTIVE_KILL_SWITCH',
+  internalOnly: 'NEXTWORK_LAYA_ACTIVE_INTERNAL_ONLY',
+  whitelistVersion: 'NEXTWORK_LAYA_ACTIVE_WHITELIST_VERSION',
+  skillIdAllowlist: 'NEXTWORK_LAYA_ACTIVE_SKILL_ID_ALLOWLIST',
+} as const;
+
+/**
+ * 候选 skill id 白名单（前缀或精确 id，小写比较）。
+ * P0：Excel→Word/PPT/Excel（office-docx/pptx/xlsx）与 PDF 生成核验
+ * （office-export-pdf / office-render / office-recalculate / pdf）；
+ * P1：排期类与 Skill 安全审查按场景文本规则 + 通用前缀放行。
+ * 可用 env 覆盖（逗号分隔），默认集即裁决⑦批次。
+ */
+const DEFAULT_SKILL_ID_ALLOWLIST: readonly string[] = [
+  'office-docx',
+  'office-pptx',
+  'office-xlsx',
+  'office-export-pdf',
+  'office-render',
+  'office-recalculate',
+  'pdf',
+];
+
+/** 场景规则（任务文本，任一命中）。保守起步：办公文档族 + 排期 + Skill 安全审查。 */
+const SCENE_PATTERN =
+  /(excel|xlsx|表格|word|docx|文档|ppt|幻灯|pdf|排期|日程|甘特|schedule|里程碑|安全审查|审查.{0,8}(skill|技能)|skill.{0,8}(安全|审查))/i;
+
+export type SkillActivePolicy = {
+  enabled: boolean;
+  /** 'active' = 白名单 Active 组实验形态；'native' = 全量走 Native（只读对照观测）。 */
+  mode: 'active' | 'native';
+  controlPercent: number;
+  timeoutMs: number;
+  killSwitch: boolean;
+  internalOnly: boolean;
+  whitelistVersion: string;
+  skillIdAllowlist: readonly string[];
+};
+
+const parseBool = (raw: string | undefined, fallback: boolean): boolean => {
+  if (raw === undefined || raw.trim() === '') return fallback;
+  return raw.trim() === '1' || raw.trim().toLowerCase() === 'true';
+};
+
+export function readSkillActivePolicy(
+  env: Record<string, string | undefined> = process.env,
+): SkillActivePolicy {
+  const percent = Number(env[ENV.controlPercent]);
+  const timeout = Number(env[ENV.timeoutMs]);
+  const allowlistRaw = env[ENV.skillIdAllowlist]?.trim();
+  return {
+    enabled: parseBool(env[ENV.enabled], false),
+    mode: env[ENV.mode]?.trim() === 'active' ? 'active' : 'native',
+    controlPercent: Number.isFinite(percent) && percent >= 0 && percent <= 100 ? percent : 50,
+    timeoutMs: Number.isFinite(timeout) && timeout > 0 ? timeout : 900,
+    killSwitch: parseBool(env[ENV.killSwitch], false),
+    internalOnly: parseBool(env[ENV.internalOnly], true),
+    whitelistVersion: env[ENV.whitelistVersion]?.trim() || SKILL_ACTIVE_WHITELIST_VERSION_DEFAULT,
+    skillIdAllowlist: allowlistRaw
+      ? allowlistRaw.split(',').map((item) => item.trim().toLowerCase()).filter(Boolean)
+      : DEFAULT_SKILL_ID_ALLOWLIST,
+  };
+}
+
+export type SkillActiveGate =
+  | 'active'
+  | 'native_control'
+  | 'killed'
+  | 'off'
+  | 'mode_native'
+  | 'not_whitelisted';
+
+export type SkillActiveAssignment = {
+  /** active → 允许走 Laya 终选；native_control → 走 Native Stage2 并记对照 trace。 */
+  gate: SkillActiveGate;
+  /** 会话级稳定分组哈希（0–99）：跨轮粘性，同一 session 恒定同臂。 */
+  armBucket: number;
+};
+
+const matchesAllowlist = (candidateIds: readonly string[], allowlist: readonly string[]): boolean =>
+  candidateIds.some((id) => {
+    const lower = id.toLowerCase();
+    return allowlist.some((entry) => lower === entry || lower.startsWith(`${entry}-`) || lower.startsWith(`${entry}.`));
+  });
+
+/** 稳定 0–99 桶哈希：同 sessionId 跨轮恒定（会话粘性）。 */
+export function stableArmBucket(sessionId: string): number {
+  const hex = createHash('sha256').update(`laya-active-arm:${sessionId}`).digest('hex');
+  return parseInt(hex.slice(0, 8), 16) % 100;
+}
+
+export function resolveSkillActiveAssignment(
+  policy: SkillActivePolicy,
+  input: { sessionId: string; candidateIds: readonly string[]; taskText: string },
+): SkillActiveAssignment {
+  const armBucket = stableArmBucket(input.sessionId);
+  if (!policy.enabled) return { gate: 'off', armBucket };
+  if (policy.killSwitch) return { gate: 'killed', armBucket };
+  if (policy.mode !== 'active') return { gate: 'mode_native', armBucket };
+  const whitelisted =
+    matchesAllowlist(input.candidateIds, policy.skillIdAllowlist) &&
+    SCENE_PATTERN.test(input.taskText);
+  if (!whitelisted) return { gate: 'not_whitelisted', armBucket };
+  if (armBucket < policy.controlPercent) return { gate: 'native_control', armBucket };
+  return { gate: 'active', armBucket };
+}
