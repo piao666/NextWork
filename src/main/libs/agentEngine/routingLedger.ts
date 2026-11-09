@@ -205,6 +205,15 @@ export type RoutingLedgerEntry = {
    *  解析链：显式覆盖（手选/会话 override）→ 升档/视觉/failover 换到的模型 →
    *  agent 默认模型；全拿不到时写 null（诚实空值）。可选追加，旧行缺省照常反序列化。 */
   effectiveModel?: string | null;
+  /** B5 补口（台账三字段方案缺陷 2）：L1 规则层命中的规则 id。与历史 `ruleId`
+   *  字段并存、语义不漂移——历史 ruleId 曾被其它规则共用（'skill-forced'），
+   *  统计脚本需要一格明确属于 L1 的字段。缺省 = 本轮 L1 未命中（或旧行）。 */
+  l1RuleId?: 'greeting' | 'short-anaphora' | 'short-anaphora-tier' | 'skill-forced';
+  /** B5 补口（台账三字段方案缺陷 3）：本轮继承的分类来自最近一轮（latest-turn，与
+   *  tier 同行）还是更早的某轮（previous-valid-classification）。两者可能来自不同
+   *  轮次（分类回看非空 vs tier 取最新行），这个标记让 46 轮重分布 / L1 造轮复盘
+   *  能区分「继承最近一轮真实分类」与「跨话题误继承」。缺省/null = 未继承或旧行。 */
+  l1HistorySource?: 'latest-turn' | 'previous-valid-classification';
   /** Engine-channel rows from the 2026-09-13 null-retry era: the retry turn
    * granted after a first classify null. Kept for historical data only —
    * per-turn routing (0914 领导评审#4, no session pin) retired the
@@ -443,12 +452,18 @@ export function readLastRoutingVerdictBySession(
   latestTs: string | null;
   /** B1：最新一行的「当前请求」原文，供调用方判断前一轮是否轻交互。 */
   latestPrompt: string | null;
+  /** B5 补口（台账三字段方案缺陷 3）：非空分类来自哪一行——'latest-turn' =
+   *  最新一行的 result（分类与 tier 同轮）；'previous-valid-classification' =
+   *  更早的行（跨轮错配面：分类与 tier 可能来自不同轮次）；null = 没有可继承的分类。 */
+  classificationSource: 'latest-turn' | 'previous-valid-classification' | null;
 } {
   const entries = readRecentRoutingLedgerBySession(sessionId, 5);
   let classification: { category: string; complexity: string } | null = null;
+  let classificationSource: 'latest-turn' | 'previous-valid-classification' | null = null;
   for (const entry of entries) {
     if (entry.result) {
       classification = entry.result;
+      classificationSource = entry === entries[0] ? 'latest-turn' : 'previous-valid-classification';
       break;
     }
   }
@@ -459,5 +474,6 @@ export function readLastRoutingVerdictBySession(
     tier: latest?.tier ?? null,
     latestTs: latest?.ts ?? null,
     latestPrompt: Array.isArray(prompts) && prompts.length ? prompts[prompts.length - 1] : null,
+    classificationSource,
   };
 }

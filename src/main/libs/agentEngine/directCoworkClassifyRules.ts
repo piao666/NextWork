@@ -49,6 +49,11 @@ export type ClassificationRuleHit = {
   /** true when the values came from the ledger record (anaphora), false
    * when self-evident (greeting). */
   inherited: boolean;
+  /** B5 补口（台账三字段方案缺陷 3）：继承的分类来自最近一轮（latest-turn）还是
+   *  更早的某轮（previous-valid-classification）——值由调用方从台账判定结果透传。
+   *  非 anaphora 命中（greeting / 无继承的 short-anaphora-tier）恒 null。
+   *  台账字段 l1HistorySource 从这里带出。 */
+  historySource: 'latest-turn' | 'previous-valid-classification' | null;
 };
 
 const COMPLEXITIES: readonly DirectComplexity[] = VALID_COMPLEXITIES;
@@ -255,6 +260,10 @@ export function matchClassificationRules(input: {
   latestTs?: string | null;
   latestPrompt?: string | null;
   nowMs?: number;
+  /** B5 补口（台账三字段方案缺陷 3）：inheritedClassification 的台账来源
+   *  （latest-turn / previous-valid-classification），anaphora 命中时透传进
+   *  ClassificationRuleHit.historySource → 台账 l1HistorySource。缺省透传 null。 */
+  inheritedClassificationSource?: 'latest-turn' | 'previous-valid-classification' | null;
 }): ClassificationRuleHit | null {
   const text = input.prompt?.trim() ?? '';
   if (!text) return null;
@@ -265,6 +274,7 @@ export function matchClassificationRules(input: {
       classification: { category: 'chitchat', complexity: 'simple' },
       tierFloor: null,
       inherited: false,
+      historySource: null,
     };
   }
 
@@ -282,6 +292,7 @@ export function matchClassificationRules(input: {
           classification: { category: inherited.category, complexity },
           tierFloor,
           inherited: true,
+          historySource: input.inheritedClassificationSource ?? null,
         };
       }
     }
@@ -289,7 +300,7 @@ export function matchClassificationRules(input: {
     // session's latest turn ran strong. 只带档位下限，classification 为 null
     // （不是 L2 失败，消费端不得记 nullReason）；ruleId 保留来源。
     if (tierFloor) {
-      return { ruleId: 'short-anaphora-tier', classification: null, tierFloor, inherited: true };
+      return { ruleId: 'short-anaphora-tier', classification: null, tierFloor, inherited: true, historySource: null };
     }
   }
 

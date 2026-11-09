@@ -13204,6 +13204,8 @@ if (sessionAgentId !== 'main') {
           latestTs: anaphoraLedgerVerdict?.latestTs ?? null,
           latestPrompt: anaphoraLedgerVerdict?.latestPrompt ?? null,
           nowMs: Date.now(),
+          // B5 补口：继承来源（latest-turn vs 更早轮）透传进 ruleHit → 台账 l1HistorySource。
+          inheritedClassificationSource: anaphoraLedgerVerdict?.classificationSource ?? null,
         });
         if (classifyRuleHit) {
           classification = classifyRuleHit.classification
@@ -13449,6 +13451,10 @@ if (sessionAgentId !== 'main') {
                 //（手选/会话 override → agent 默认），升档时 turnModelId 已是目标、
                 // 未升时即基线——它就是实际执行模型，直接落 effectiveModel。
                 effectiveModel: turnModelId || null,
+                // B5 补口（缺陷 2）：L1 规则 id 独立成字段（与引擎侧同口径）。
+                l1RuleId: classifyRuleHit?.ruleId,
+                // B5 补口（缺陷 3）：继承来源，ruleHit 未命中时缺省。
+                l1HistorySource: classifyRuleHit?.historySource ?? undefined,
               }
             : {
                 // 合并层没跑：手选（manual-selection）或路由关闭（disabled-route）。
@@ -13457,6 +13463,8 @@ if (sessionAgentId !== 'main') {
                 upgradeBlockedReason: userPickedModel ? 'manual-selection' as const : 'disabled-route' as const,
                 tierEffective: resolveTierEffective(turnModelId),
                 effectiveModel: turnModelId || null,
+                l1RuleId: classifyRuleHit?.ruleId,
+                l1HistorySource: classifyRuleHit?.historySource ?? undefined,
               }),
           upgradeTrail: ledgerUpgrade,
         });

@@ -27,6 +27,7 @@ describe('matchClassificationRules · greeting', () => {
         classification: { category: 'chitchat', complexity: 'simple' },
         tierFloor: null,
         inherited: false,
+        historySource: null,
       });
     },
   );
@@ -49,6 +50,7 @@ describe('matchClassificationRules · short-anaphora 继承', () => {
         classification: { category: 'code:debugging', complexity: 'complex' },
         tierFloor: null,
         inherited: true,
+        historySource: null,
       });
     },
   );
@@ -66,6 +68,7 @@ describe('matchClassificationRules · short-anaphora 继承', () => {
       classification: null,
       tierFloor: 'strong',
       inherited: true,
+      historySource: null,
     });
   });
 
@@ -81,6 +84,7 @@ describe('matchClassificationRules · short-anaphora 继承', () => {
       classification: null,
       tierFloor: 'strong',
       inherited: true,
+      historySource: null,
     });
   });
 
@@ -125,7 +129,32 @@ describe('matchClassificationRules · short-anaphora 继承', () => {
       classification: { category: 'writing:draft', complexity: 'simple' },
       tierFloor: 'strong',
       inherited: true,
+      historySource: null,
     });
+  });
+
+  test('B5 补口：inheritedClassificationSource 透传进 historySource（latest-turn / previous-valid-classification）', () => {
+    expect(
+      matchClassificationRules({
+        prompt: '继续',
+        inheritedClassification: { category: 'writing:draft', complexity: 'medium' },
+        inheritedClassificationSource: 'latest-turn',
+      })?.historySource,
+    ).toBe('latest-turn');
+    expect(
+      matchClassificationRules({
+        prompt: '继续',
+        inheritedClassification: { category: 'writing:draft', complexity: 'medium' },
+        inheritedClassificationSource: 'previous-valid-classification',
+      })?.historySource,
+    ).toBe('previous-valid-classification');
+    // 缺省 → null（旧调用行为不变）
+    expect(
+      matchClassificationRules({
+        prompt: '继续',
+        inheritedClassification: { category: 'writing:draft', complexity: 'medium' },
+      })?.historySource,
+    ).toBeNull();
   });
 
   test('B1：前轮 tier=default → 分类照常继承，不带下限', () => {

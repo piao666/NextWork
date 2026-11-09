@@ -179,6 +179,7 @@ describe('readLastRoutingVerdictBySession', () => {
       tier: 'default',
       latestTs: '2026-09-13T15:30:00+08:00',
       latestPrompt: '当前请求',
+      classificationSource: 'previous-valid-classification',
     });
   });
 
@@ -196,6 +197,7 @@ describe('readLastRoutingVerdictBySession', () => {
       tier: 'strong',
       latestTs: '2026-09-13T15:30:00+08:00',
       latestPrompt: '当前请求',
+      classificationSource: null,
     });
   });
 
@@ -206,6 +208,7 @@ describe('readLastRoutingVerdictBySession', () => {
       tier: 'default',
       latestTs: '2026-09-13T15:30:00+08:00',
       latestPrompt: '当前请求',
+      classificationSource: null,
     });
   });
 
@@ -215,6 +218,7 @@ describe('readLastRoutingVerdictBySession', () => {
       tier: null,
       latestTs: null,
       latestPrompt: null,
+      classificationSource: null,
     });
   });
 
@@ -239,7 +243,20 @@ describe('readLastRoutingVerdictBySession', () => {
       tier: 'default',
       latestTs: '2026-09-13T11:00:00+08:00',
       latestPrompt: '今天星期几',
+      // B5 补口：非空分类来自更早的行（最新行是 null 超时）——跨轮来源可判，
+      // 「继承最近一轮」与「跨话题误继承」从此可分。
+      classificationSource: 'previous-valid-classification',
     });
+  });
+
+  test('B5 补口：最新一行就是非空分类 → classificationSource=latest-turn', () => {
+    appendRoutingLedgerEntry(makeEntry({
+      sessionId: 's-latest-turn',
+      result: { category: 'writing:draft', complexity: 'complex' },
+      tier: 'strong',
+    }));
+    const verdict = readLastRoutingVerdictBySession('s-latest-turn');
+    expect(verdict.classificationSource).toBe('latest-turn');
   });
 });
 
@@ -339,5 +356,52 @@ describe('B4/F5 台账新字段端到端：tierRequested / tierEffective / upgra
     const text = fs.readFileSync(path.join(file, fs.readdirSync(file)[0]), 'utf8').trim().split('\n');
     const written = text.map(line => JSON.parse(line).l2Status as (typeof statuses)[number]);
     expect([...written].sort()).toEqual([...statuses].sort());
+  });
+});
+
+describe('B5 补口：effectiveModel / l1RuleId / l1HistorySource 台账字段', () => {
+  const file = () => path.join(tmpRoot, 'userData', 'routing-ledger');
+  const lastRow = () => {
+    const lines = fs.readFileSync(path.join(file(), fs.readdirSync(file())[0]), 'utf8').trim().split('\n');
+    return JSON.parse(lines[lines.length - 1]);
+  };
+
+  test('effectiveModel 写入并序列化；null 也如实落（诚实空值）', () => {
+    appendRoutingLedgerEntry(makeEntry({
+      effectiveModel: 'qwen3.7-max',
+      tierEffective: 'strong',
+    }));
+    expect(lastRow().effectiveModel).toBe('qwen3.7-max');
+    appendRoutingLedgerEntry(makeEntry({ effectiveModel: null, tierEffective: 'unknown' }));
+    expect(lastRow().effectiveModel).toBeNull();
+  });
+
+  test('l1RuleId 与历史 ruleId 并存、不改旧字段语义', () => {
+    appendRoutingLedgerEntry(makeEntry({
+      ruleId: 'greeting',
+      l1RuleId: 'greeting',
+      l1TierFloor: null,
+      l1HistorySource: undefined,
+    }));
+    const row = lastRow();
+    expect(row.ruleId).toBe('greeting');
+    expect(row.l1RuleId).toBe('greeting');
+    expect('l1HistorySource' in row).toBe(false); // 缺省不落键，历史行兼容
+  });
+
+  test('l1HistorySource 两枚枚举都可序列化', () => {
+    for (const source of ['latest-turn', 'previous-valid-classification'] as const) {
+      appendRoutingLedgerEntry(makeEntry({ l1HistorySource: source }));
+      expect(lastRow().l1HistorySource).toBe(source);
+    }
+  });
+
+  test('旧行（无这三字段）反序列化不加键——读取侧按缺省处理', () => {
+    // 直接模拟一个历史行 JSON 反序列化进类型：字段可选，不报错。
+    const legacyLine = JSON.stringify(makeEntry({}));
+    const parsed = JSON.parse(legacyLine) as RoutingLedgerEntry;
+    expect(parsed.effectiveModel).toBeUndefined();
+    expect(parsed.l1RuleId).toBeUndefined();
+    expect(parsed.l1HistorySource).toBeUndefined();
   });
 });

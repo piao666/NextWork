@@ -9362,6 +9362,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           latestTs: anaphoraLedgerVerdict?.latestTs ?? null,
           latestPrompt: anaphoraLedgerVerdict?.latestPrompt ?? null,
           nowMs: Date.now(),
+          // B5 补口：继承来源（latest-turn vs 更早轮）透传进 ruleHit → 台账 l1HistorySource。
+          inheritedClassificationSource: anaphoraLedgerVerdict?.classificationSource ?? null,
         });
         if (tierClassifyRuleHit) {
           // Rule hit never called a model — empty model keeps the ledger's
@@ -9781,6 +9783,11 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         // 模型来自引擎配置的 agents.defaults.model（本 build 的 agent 默认）。
         // 台账写 effectiveModel = 换到的模型，空时兜底 agent 默认 —— 原始名可重算。
         effectiveModel: effectiveModel || this.resolveAgentDefaultModelRef(session),
+        // B5 补口（缺陷 2）：L1 规则 id 独立成字段——历史 ruleId 曾被其它规则共用
+        //（'skill-forced'），统计需要明确属于 L1 的一格。与旧 ruleId 并存不改语义。
+        l1RuleId: tierClassifyRuleHit?.ruleId,
+        // B5 补口（缺陷 3）：继承来源——本轮继承的分类来自最近一轮还是更早的轮。
+        l1HistorySource: tierClassifyRuleHit?.historySource ?? undefined,
         upgradeTrail: upgradedToStrongTier
           ? [{
               ts: new Date().toISOString(),
