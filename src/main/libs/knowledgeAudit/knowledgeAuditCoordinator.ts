@@ -946,6 +946,10 @@ export class KnowledgeAuditCoordinator {
         tianwenDocumentId: previousRow?.tianwenDocumentId,
         uploadedFileHash: previousRow?.uploadedFileHash,
       });
+
+      // 提取完成、等待批次统一比较：单独状态让进度按“已提取文档数”推进。
+      store.updateJob(job.jobId, { status: Status.Extracted });
+      this.emit(job.jobId, job.batchId, Status.Extracted);
     } catch (error) {
       if (this.isJobInvalidated(job.jobId)) return;
       const message = error instanceof Error ? error.message : String(error);

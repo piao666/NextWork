@@ -20,6 +20,7 @@ import {
   type KnowledgeRelationView,
 } from '../../../../shared/knowledgeAudit/constants';
 import { i18nService } from '../../../services/i18n';
+import { resolveKnowledgeAuditProgress } from '../../../services/knowledgeAuditProgress';
 
 const t = (key: string): string => i18nService.t(key);
 
@@ -41,30 +42,9 @@ const busyStatuses = new Set<string>([
   KnowledgeAuditStatus.Hashing,
   KnowledgeAuditStatus.Parsing,
   KnowledgeAuditStatus.Extracting,
+  KnowledgeAuditStatus.Extracted,
   KnowledgeAuditStatus.Comparing,
 ]);
-
-/**
- * 检测阶段的进度顺序。审计是串行流水线（哈希 → 解析 → 提取事实 → 比较），
- * 没有逐条计数（不像文档归类的 done/total），因此用「最靠后的忙碌任务处于哪一
- * 阶段」估算进度，与 {@link busyStatuses} 保持同一集合。
- */
-const BUSY_STAGE_ORDER: readonly string[] = [
-  KnowledgeAuditStatus.Pending,
-  KnowledgeAuditStatus.Hashing,
-  KnowledgeAuditStatus.Parsing,
-  KnowledgeAuditStatus.Extracting,
-  KnowledgeAuditStatus.Comparing,
-];
-
-/** 忙碌状态 → 阶段文案（复用既有状态 key，避免新增重复文案）。 */
-const BUSY_STAGE_KEYS: Record<string, string> = {
-  [KnowledgeAuditStatus.Pending]: 'knowledgeAuditStatusPending',
-  [KnowledgeAuditStatus.Hashing]: 'knowledgeAuditStatusHashing',
-  [KnowledgeAuditStatus.Parsing]: 'knowledgeAuditStatusParsing',
-  [KnowledgeAuditStatus.Extracting]: 'knowledgeAuditStatusExtracting',
-  [KnowledgeAuditStatus.Comparing]: 'knowledgeAuditStatusComparing',
-};
 
 /** action 保留兼容性；具体保留/排除语义由主进程按 choice 原子处理。 */
 const CONFLICT_CHOICE_ACTIONS: Record<KnowledgeConflictKeepChoice, KnowledgeAuditResolveRequest['action']> = {
@@ -199,15 +179,9 @@ export function KnowledgeAuditPanel({ onUploaded, showTitle = true }: KnowledgeA
     [jobs],
   );
   const hasBusy = busyJobs.length > 0;
-  // 最靠后的忙碌阶段代表整体进度；条宽在阶段 0→4 间从 0% 走到 80%，
-  // 完成后 hasBusy 变 false，进度条自然消失，不需要单独表达 100%。
-  const analyzeStageIndex = busyJobs.reduce(
-    (max, job) => Math.max(max, BUSY_STAGE_ORDER.indexOf(job.status)),
-    0,
-  );
-  const analyzeStatusKey = BUSY_STAGE_KEYS[BUSY_STAGE_ORDER[analyzeStageIndex]]
-    ?? 'knowledgeAuditStatusPending';
-  const analyzePercent = Math.round((analyzeStageIndex / BUSY_STAGE_ORDER.length) * 100);
+  // 两段式进度：提取事实按「已提取文档数」推进（0~50%），仲裁按「已完成文档数」
+  // 推进（50~100%）。全部完成后 hasBusy 变 false，进度条自然消失。
+  const progress = useMemo(() => resolveKnowledgeAuditProgress(jobs), [jobs]);
   const isConflictBusy = (relation: KnowledgeRelationView) => jobs.some((job) => (
     (job.jobId === relation.jobId || job.jobId === relation.rightJobId)
     && busyStatuses.has(job.status)
@@ -300,9 +274,9 @@ export function KnowledgeAuditPanel({ onUploaded, showTitle = true }: KnowledgeA
         </h3>
       )}
 
-      {/* 分析中：参考文档归类的进度卡（转圈 + 阶段 + 进度条），审计为串行阶段，
-          没有逐条计数，用阶段估算宽度。 */}
-      {hasBusy && (
+      {/* 分析中：参考文档归类的进度卡（转圈 + 阶段 + 进度条）。进度拆成两段：
+          提取事实（按已提取文档数）与仲裁（按已完成文档数）。 */}
+      {hasBusy && progress && (
         <div
           role="status"
           aria-live="polite"
@@ -314,7 +288,7 @@ export function KnowledgeAuditPanel({ onUploaded, showTitle = true }: KnowledgeA
               aria-hidden="true"
             />
             <span className="font-medium text-foreground">{t('knowledgeAuditAnalyzing')}</span>
-            <span className="text-secondary">{t(analyzeStatusKey)}</span>
+            <span className="text-secondary">{t(progress.phase)}</span>
             {busyJobs.length > 1 && (
               <span className="text-secondary">
                 · {t('knowledgeAuditAnalyzingCount').replace('{count}', String(busyJobs.length))}
@@ -325,13 +299,13 @@ export function KnowledgeAuditPanel({ onUploaded, showTitle = true }: KnowledgeA
             role="progressbar"
             aria-valuemin={0}
             aria-valuemax={100}
-            aria-valuenow={analyzePercent}
-            aria-label={t(analyzeStatusKey)}
+            aria-valuenow={progress.percent}
+            aria-label={t(progress.phase)}
             className="mt-2 h-1.5 overflow-hidden rounded-full bg-surface-raised"
           >
             <div
               className="h-full rounded-full bg-primary transition-[width] duration-500"
-              style={{ width: `${analyzePercent}%` }}
+              style={{ width: `${progress.percent}%` }}
             />
           </div>
         </div>

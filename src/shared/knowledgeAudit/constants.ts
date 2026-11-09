@@ -64,17 +64,19 @@ export const normalizeKnowledgeDocName = (name: string): string =>
 /**
  * 审计任务状态。
  *
- * 流转：pending → hashing → parsing → extracting → comparing →
- * awaiting_review（存在冲突/版本/不确定）→ ready_for_selection →
+ * 流转：pending → hashing → parsing → extracting → extracted →
+ * comparing → awaiting_review（存在冲突/版本/不确定）→ ready_for_selection →
  * uploading → uploaded / partially_uploaded。
  *
  * 无冲突时可从 comparing 直接进入 ready_for_selection，但不能自动上传。
+ * extracted 表示事实已提取、等待批次统一比较（供进度按已提取文档数推进）。
  */
 export const KnowledgeAuditStatus = {
   Pending: 'pending',
   Hashing: 'hashing',
   Parsing: 'parsing',
   Extracting: 'extracting',
+  Extracted: 'extracted',
   Comparing: 'comparing',
   AwaitingReview: 'awaiting_review',
   ReadyForSelection: 'ready_for_selection',

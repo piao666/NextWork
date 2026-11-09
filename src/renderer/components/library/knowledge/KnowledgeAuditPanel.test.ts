@@ -296,6 +296,7 @@ describe('atomic conflict choices', () => {
     KnowledgeAuditStatus.Hashing,
     KnowledgeAuditStatus.Parsing,
     KnowledgeAuditStatus.Extracting,
+    KnowledgeAuditStatus.Extracted,
     KnowledgeAuditStatus.Comparing,
   ])('disables choices when either involved job is %s, including direct handler invocation', (status) => {
     for (const jobId of [relation.jobId, relation.rightJobId]) {
@@ -384,7 +385,7 @@ describe('exceptional diagnostics without a normal file list', () => {
   test('busy jobs show only a summary, never the normal filenames or checkboxes', () => {
     const { html } = renderPanel([makeJob({ status: KnowledgeAuditStatus.Comparing, relations: [] })]);
     expect(html).toContain('knowledgeAuditAnalyzing');
-    expect(html).toContain('knowledgeAuditStatusComparing');
+    expect(html).toContain('knowledgeAuditPhaseArbitrate');
     expect(html).toContain('role="progressbar"');
     expect(html).not.toContain(relation.leftFileName);
     expectNoChecklist(html);

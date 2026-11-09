@@ -554,6 +554,7 @@ export class KnowledgeAuditStore {
         Status.Hashing,
         Status.Parsing,
         Status.Extracting,
+        Status.Extracted,
         Status.Comparing,
         Status.Uploading,
       ],
