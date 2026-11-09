@@ -97,6 +97,20 @@ export function buildSkillHistoryScanPrompt(params: {
     "",
     SKILL_AUTHORING_STANDARDS_PROMPT,
     "",
+    // 2026-11-03 需求方定案 + 2026-11-09 算法综合方案 §1.1（已与研发确认）：
+    // read 口径的 skill.used 会把「读了但没用」也记成使用（模型挑技能时连读 5 个
+    // SKILL.md 只用 1 个，5 个全进 skill_usage），自进化计数基础失真。本段是
+    // L2 语义兜底——历史扫描拿着完整 transcript，动作证据齐全，缺的只是这条口径。
+    // 插入位置与措辞按算法方案原文（attribution 段为正向定义，不额外收紧；
+    // "When uncertain, do nothing" 保守基调保持不动）。
+    `## Skill attribution
+
+- Reading a skill's SKILL.md only counts as having seen it. It is not evidence of usage.
+- A skill counts as used only when the subsequent trajectory follows it: later steps, commands, file paths, or artifact shapes mirror the skill's instructions.
+- If a session read multiple skills, attribute usage only to the skill that actually governed the work.
+- Reading a skill and then abandoning it is not defect evidence, unless the trajectory shows the agent got stuck while following it.
+- Proposal evidence must name the skill that governed the work.`,
+    "",
     `Use list/inspect before mutation. An interrupted pass may already have durable proposals, so do not duplicate them. Cluster overlapping evidence into one useful proposal.
 
     Choose exactly one action per skill, in this order of preference:

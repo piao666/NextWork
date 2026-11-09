@@ -157,6 +157,12 @@ const RETAINED_PATCHES = [
   // 必须是 `zzzz-` 前缀 —— 它改的正是 zzz-openclaw-skill-workshop-20261031-bugfixes
   // 动过的同一批文件（tool / history-scan-review / store / types），得叠在它之后。
   'zzzz-openclaw-skill-workshop-review-rejection-20261107.patch',
+  // 2026-11-09（算法综合方案 P1，需求方拍板「按人家提供的文档修改」）：attribution
+  // 段进历史扫描提示词 + depth-1 子代理会话 fail-closed 放行 + 主会话优先排序 +
+  // 即时审阅回执措辞修正。动的是 zzz-20261031 / zzzz-20261107 已动过的同一批文件
+  // （history-scan-prompt / history-scan-candidates / experience-review-*），
+  // 必须 `zzzzz-` 前缀叠在最上。
+  'zzzzz-openclaw-skill-workshop-p1-subagent-attribution-20261109.patch',
 ] as const;
 
 const RETIRED_PATCHES = [

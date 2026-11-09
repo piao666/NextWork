@@ -2210,6 +2210,62 @@ v20260801StrongPatchValidators['zzzz-openclaw-skill-workshop-review-rejection-20
   },
 ];
 
+// 2026-11-09（算法综合方案 P1，需求方拍板「按人家提供的文档修改」）：read≠applied 的
+// L2 语义兜底 + depth-1 子代理会话放行 + 主会话优先排序 + 即时审阅回执措辞修正。
+// 动的是 zzz-20261031 与 zzzz-20261107 已动过的同一批文件（history-scan-prompt /
+// history-scan-candidates / experience-review-*），必须 `zzzzz-` 前缀叠在最上。
+// 每个文件钉 sentinel：丢了任何一块，子代理盲区或 read 口径计数失真就会原样复发。
+v20260801StrongPatchValidators['zzzzz-openclaw-skill-workshop-p1-subagent-attribution-20261109.patch'] = [
+  {
+    // ① attribution 段（算法方案 §1.1 英文原文）：历史扫描拿着完整 transcript，
+    // 靠这段把「读过 SKILL.md」与「真正照技能干活」区分开。回退 = skill_usage 的
+    // read 口径失真直接渗进提案证据。
+    file: 'src/skills/workshop/history-scan-prompt.ts',
+    snippets: [
+      '## Skill attribution',
+      "Reading a skill's SKILL.md only counts as having seen it. It is not evidence of usage.",
+      'A skill counts as used only when the subsequent trajectory follows it: later steps, commands, file paths, or artifact shapes mirror the skill',
+      'Proposal evidence must name the skill that governed the work.',
+    ],
+  },
+  {
+    // ② depth-1 放行（算法方案 §2.2-① fail-closed 写法）：subagent key 的会话仅在
+    // spawnedBy 存在且 spawnDepth === 1 时放行。`spawnDepth ?? 0` 会把 lineage 缺失的
+    // 子会话当主会话放行——禁止它出现在 subagent 分支的判式里。
+    file: 'src/skills/workshop/history-scan-candidate-rules.ts',
+    snippets: [
+      'function isAdmittedSubagentSession(',
+      'return Boolean(entry.spawnedBy) && entry.spawnDepth === 1;',
+      'const excludedAsSubagent = subagentSession',
+    ],
+  },
+  {
+    // ④ 主会话优先（算法方案 §2.2-②）：60 席 + updatedAtMs 倒序下子会话量大且新，
+    // 不调序会挤占主会话名额。只调批次内呈现序，游标比较仍走原比较器。
+    file: 'src/skills/workshop/history-scan-candidates.ts',
+    snippets: [
+      'const leftSub = isSubagentSessionKey(left.sessionKey) ? 1 : 0;',
+      'const rightSub = isSubagentSessionKey(right.sessionKey) ? 1 : 0;',
+    ],
+  },
+  {
+    // ③ 即时审阅回执措辞（算法方案 §1.4 防复燃）："authoritative runtime receipt"
+    // 把 read 口径回执说成权威使用证据，与 read≠applied 口径冲突。即时审阅
+    // 2026-11-01 起整体下线，此文件无生产调用方，但口径必须钉住不许回退。
+    file: 'src/skills/workshop/experience-review-prompt.ts',
+    snippets: ['Skills READ this turn (candidate set — reads are not usage):'],
+    // 注意禁串用旧 header 原文而不是 "authoritative runtime receipt" 裸词：
+    // 源码里的修正注释引用了这个裸词讲沿革，裸词入禁串会误伤自己。
+    forbiddenSnippets: ['Skills actually used in this trajectory'],
+  },
+  {
+    // ③ 配套断言：同 commit 改测试，措辞回退时测试即红。
+    file: 'src/skills/workshop/experience-review.test.ts',
+    snippets: ['prompt.indexOf("Skills READ this turn")'],
+    forbiddenSnippets: ['prompt.indexOf("Skills actually used in this trajectory")'],
+  },
+];
+
 const strongPatchValidators = openclawVersion === 'v2026.8.1'
   ? v20260801StrongPatchValidators
   : legacyStrongPatchValidators;
