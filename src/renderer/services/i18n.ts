@@ -1600,7 +1600,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkActivityHideEarlierSteps: '收起更早的 {count} 步',
     coworkActivityLiveWaitSubagents: '正在等待子 Agent…',
     coworkActivityLiveSpawnSubagent: '正在启动子 Agent…',
-    // 状态行短文案（抄自上游 LobsterAI coworkActivityStatus* 系列）。
+    // 工具名显示（getToolDisplayName 的 sessionsyield 分支）。这个 key 在
+    // initial import 时就被代码引用但从未定义——子代理会话频繁渲染后控制台
+    // 才开始刷 Translation missing（2026-11-09 修）。
+    coworkToolWaitingSubagents: '等待子 Agent 完成',
     coworkThinking: '正在思考',
     coworkActivityStatusReplying: '正在生成回复',
     coworkActivityStatusCommand: '正在运行命令',
@@ -2169,6 +2172,12 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkGoalSetAsGoal: '设为目标',
     coworkGoalCompletedIn: '已在 {duration} 内达成目标',
     coworkTurnProcessedFor: '已处理 {duration}',
+    // 折叠过程行的时长（formatTurnDuration）。三个 key 与
+    // coworkToolWaitingSubagents 一样是 initial import 就被引用但从未定义
+    // 的死键——修于 2026-11-09。
+    coworkDurationSecondsOnly: '{seconds}秒',
+    coworkDurationMinutes: '{minutes}分钟 {seconds}秒',
+    coworkDurationHours: '{hours}小时 {minutes}分钟',
     coworkTurnCompletedFor: '已完成 · {duration}',
     coworkTurnToggleProcess: '展开或收起处理过程',
     coworkGoalStatusActive: '进行中',
@@ -6134,6 +6143,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkActivityHideEarlierSteps: 'Hide {count} earlier steps',
     coworkActivityLiveWaitSubagents: 'Waiting for subagents…',
     coworkActivityLiveSpawnSubagent: 'Starting a subagent…',
+    coworkToolWaitingSubagents: 'Waiting for subagents',
     // Status-line short phrases (from upstream LobsterAI coworkActivityStatus*).
     coworkThinking: 'Thinking',
     coworkActivityStatusReplying: 'Writing the reply',
@@ -6707,6 +6717,9 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkGoalSetAsGoal: 'Set as goal',
     coworkGoalCompletedIn: 'Goal achieved in {duration}',
     coworkTurnProcessedFor: 'Processed in {duration}',
+    coworkDurationSecondsOnly: '{seconds}s',
+    coworkDurationMinutes: '{minutes}m {seconds}s',
+    coworkDurationHours: '{hours}h {minutes}m',
     coworkTurnCompletedFor: 'Completed in {duration}',
     coworkTurnToggleProcess: 'Expand or collapse the work process',
     coworkGoalStatusActive: 'Pursuing',
