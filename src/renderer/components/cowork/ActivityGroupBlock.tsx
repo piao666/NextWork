@@ -3,7 +3,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 
 import { i18nService } from '../../services/i18n';
 import ExecutionIcon from '../icons/ExecutionIcon';
-import { ActivityStepLine } from './ActivityStepLine';
+import { ActivityLiveDetailLine, ActivityStepLine } from './ActivityStepLine';
 import type { DiffStats } from './DiffView';
 import {
   type ActivityChunkEntry,
@@ -12,7 +12,9 @@ import {
   getActivityGroupExpandedHeaderLabel,
   getActivityGroupHeaderLabel,
   getActivityGroupStatusIcon,
+  getActivityLiveDetail,
   getLiveActivityWindow,
+  isActivityItemLive,
 } from './messageDisplayUtils';
 import { getToolGroupDiffStats } from './toolDiffStats';
 
@@ -115,8 +117,11 @@ const ActivityGroupBlock: React.FC<{
       ? (earlierStepCount === 1 ? 'coworkActivityHideEarlierStep' : 'coworkActivityHideEarlierSteps')
       : (earlierStepCount === 1 ? 'coworkActivityShowEarlierStep' : 'coworkActivityShowEarlierSteps');
     // live 与否最终由 renderEntry 渲染的行自己表现（如 shimmer）；这里不判定。
-    // isTailStalled 只影响上游版「尾步 live 读态」的判定，本版暂无消费者，保留 prop 供后续接。
-    void isTailStalled;
+    // isTailStalled 卡顿时尾步不按 live 读——尾步的弱化预览随之消失。
+    const liveTailEntry = recent.length > 0 ? recent[recent.length - 1] : null;
+    const liveTailDetail = liveTailEntry && !isTailStalled && isActivityItemLive(liveTailEntry.item)
+      ? getActivityLiveDetail(liveTailEntry.item)
+      : null;
     const renderLiveStep = (entry: ActivityChunkEntry): React.ReactNode => (
       <React.Fragment key={`live-step-${entry.index}`}>
         {renderEntry(entry, { compact: true })}
@@ -151,6 +156,13 @@ const ActivityGroupBlock: React.FC<{
           )}
         </div>
         {recent.map(renderLiveStep)}
+        {liveTailDetail && liveTailEntry && (
+          // 尾步眼下在干什么：流式思考的尾部 / 命令刚打印的最后一行。
+          // 抄自上游 LobsterAI 的 live 详情行。
+          <div key={`live-detail-${liveTailEntry.index}`} className="-mt-2">
+            <ActivityLiveDetailLine detail={liveTailDetail} />
+          </div>
+        )}
       </div>
     );
   }

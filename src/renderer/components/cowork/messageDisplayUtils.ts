@@ -2760,3 +2760,69 @@ export const getActivityGroupStepKind = (items: ConsolidatedItem[]): ActivitySte
   return leadKind ?? kinds.find((kind) => kind !== ActivityStepKind.Thinking) ?? ActivityStepKind.Thinking;
 };
 
+
+const ASK_USER_TOOL_NAMES = new Set(['askuser', 'askuserquestion', 'btw']);
+const MESSAGE_TOOL_NAMES = new Set(['message', 'sendmessage']);
+const FILE_PATH_INPUT_KEYS = ['file_path', 'path', 'filePath', 'target_file', 'targetFile'];
+
+/** skills 目录下的读取是 agent 在研读自己的说明，不是在读用户的文件。 */
+const isSkillInstructionPath = (value: string | null): boolean => (
+  value !== null && /(^|[\/])skills[\/]/i.test(value)
+);
+
+/**
+ * 状态行的短文案：正在跑的步骤眼下在干什么（「正在运行命令」「正在读取
+ * 技能说明」）。与活动行头文案分工——行头已经点名目标，这里只报动作。
+ * 抄自上游 LobsterAI getActivityLiveStatusText。
+ */
+export const getActivityLiveStatusText = (item: ConsolidatedItem): string => {
+  if (item.type === 'assistant') {
+    return i18nService.t(item.message.metadata?.isThinking ? 'coworkThinking' : 'coworkActivityStatusReplying');
+  }
+  if (item.type === 'media_polling_group') {
+    return i18nService.t(
+      normalizeToolName(item.group.toolName) === 'lobsteraivideogenerate' ? 'mediaGeneratingVideo' : 'mediaGeneratingImage',
+    );
+  }
+  if (item.type !== 'tool_group') {
+    return i18nService.t('coworkActivityStatusTool');
+  }
+  const rawName = item.group.toolUse.metadata?.toolName;
+  const toolName = typeof rawName === 'string' ? rawName : undefined;
+  const normalized = toolName ? normalizeToolName(toolName) : '';
+  if (MEDIA_GENERATE_TOOL_NAMES.has(normalized)) {
+    return i18nService.t(
+      parseMediaStreamingInfo(item.group).taskId
+        ? (normalized === 'lobsteraivideogenerate' ? 'mediaGeneratingVideo' : 'mediaGeneratingImage')
+        : 'mediaTaskPreparing',
+    );
+  }
+  const toolInput = item.group.toolUse.metadata?.toolInput;
+  if (item.group.toolUse.metadata?.isGenerating) {
+    return i18nService.t(
+      WRITE_TOOL_NAMES.has(normalized) ? 'coworkActivityStatusWriting' : 'coworkActivityStatusEditing',
+    );
+  }
+  if (isBashLikeToolName(toolName)) return i18nService.t('coworkActivityStatusCommand');
+  if (normalized === 'process') return i18nService.t('coworkActivityStatusCommandOutput');
+  if (READ_TOOL_NAMES.has(normalized)) {
+    const path = toolInput ? getToolInputString(toolInput, FILE_PATH_INPUT_KEYS) : null;
+    return i18nService.t(isSkillInstructionPath(path) ? 'coworkActivityStatusReadingSkill' : 'coworkActivityStatusReading');
+  }
+  if (WRITE_TOOL_NAMES.has(normalized)) return i18nService.t('coworkActivityStatusWriting');
+  if (EDIT_ONLY_TOOL_NAMES.has(normalized) || normalized === 'applypatch') return i18nService.t('coworkActivityStatusEditing');
+  if (FILE_SEARCH_TOOL_NAMES.has(normalized)) return i18nService.t('coworkActivityStatusSearchingFiles');
+  if (isWebSearchToolName(toolName)) return i18nService.t('coworkActivityStatusSearchingWeb');
+  if (WEB_FETCH_TOOL_NAMES.has(normalized)) return i18nService.t('coworkActivityStatusFetchingWeb');
+  if (BROWSER_TOOL_NAMES.has(normalized)) return i18nService.t('coworkActivityStatusBrowser');
+  if (MEMORY_TOOL_NAMES.has(normalized)) return i18nService.t('coworkActivityStatusMemory');
+  if (isPlanToolName(toolName)) return i18nService.t('coworkActivityStatusTodo');
+  if (ASK_USER_TOOL_NAMES.has(normalized)) return i18nService.t('coworkActivityStatusAsking');
+  if (isCronToolName(toolName)) return i18nService.t('coworkActivityStatusCron');
+  if (normalized === 'sessionsspawn') return i18nService.t('coworkActivityLiveSpawnSubagent');
+  if (normalized === 'sessionsyield') return i18nService.t('coworkActivityLiveWaitSubagents');
+  if (SUBAGENT_IO_TOOL_NAMES.has(normalized)) return i18nService.t('coworkActivityStatusSubagentIo');
+  if (MESSAGE_TOOL_NAMES.has(normalized)) return i18nService.t('coworkActivityStatusMessaging');
+  if (IMAGE_VIEW_TOOL_NAMES.has(normalized)) return i18nService.t('coworkActivityStatusViewingImage');
+  return i18nService.t('coworkActivityStatusTool');
+};

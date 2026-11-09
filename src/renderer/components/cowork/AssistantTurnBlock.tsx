@@ -21,6 +21,10 @@ import {
   resolveFriendlyCoworkErrorText,
 } from '../../services/coworkErrorDisplay';
 import { i18nService } from '../../services/i18n';
+import {
+  getSubagentWaitPhase,
+  SubagentWaitPhase,
+} from '../../services/subagentWaitState';
 import { containsChinese, translateService } from '../../services/translate';
 import type { Artifact } from '../../types/artifact';
 import type {
@@ -65,6 +69,7 @@ import {
   getContextCompactionMessageLabel,
   getMediaCompletionDisplayText,
   getRetainedMediaPollCount,
+  getActivityLiveStatusText,
   getStreamingTextSignature,
   getToolResultDisplay,
   getToolResultLineCount,
@@ -73,6 +78,7 @@ import {
   getVisibleAssistantItems,
   hasText,
   isActivityConsolidatedItem,
+  isActivityItemLive,
   isContextCompactionMessage,
   isDuplicateGeneratedVideoAssistantMessage,
   shouldHideContextCompactionMessage,
@@ -1312,6 +1318,23 @@ const AssistantTurnBlock: React.FC<{
     : null;
   const isTailTextStalled = useStreamStall(getStreamingTextSignature(liveTailItem), STREAM_STALL_MS);
 
+  // 流式状态行的文案：正在跑的步骤眼下在干什么（「正在运行命令」），卡顿
+  // 或静默段不硬撑；其后退到「等子代理」——spawn 后模型把控制权交出去的那
+  // 段长静默，此前只能显示静态的「正在准备请求」。抄自上游 LobsterAI 的
+  // liveStatusText + getSubagentWaitPhase 组合。
+  const liveStatusText = liveTailItem && isActivityItemLive(liveTailItem) && !isTailTextStalled
+    ? getActivityLiveStatusText(liveTailItem)
+    : null;
+  const subagentWaitPhase = isStreamingTurn && subagents.length > 0
+    ? getSubagentWaitPhase(activityMessages, subagents)
+    : null;
+  const streamStatusLabel = liveStatusText
+    ?? (subagentWaitPhase === SubagentWaitPhase.Children
+      ? i18nService.t('coworkActivityLiveWaitSubagents')
+      : subagentWaitPhase === SubagentWaitPhase.Summary
+        ? i18nService.t('coworkActivityWaitSubagentSummary')
+        : null);
+
   const renderActivityGroupChunk = (
     chunk: Extract<typeof displayChunks[number], { kind: 'activity_group' }>,
     chunkIndex: number,
@@ -1442,7 +1465,9 @@ const AssistantTurnBlock: React.FC<{
             ) : enginePreparing ? (
               <EnginePreparingPanel />
             ) : (showTypingIndicator || showActivityIndicator || isStreamingTurn) ? (
-              <PendingActivityStatus label={i18nService.t('coworkActivityPreparingRequest')} />
+              <PendingActivityStatus
+                label={streamStatusLabel ?? i18nService.t('coworkActivityPreparingRequest')}
+              />
             ) : null}
             </div>
           </div>
