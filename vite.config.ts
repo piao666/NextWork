@@ -112,6 +112,16 @@ export default defineConfig(({ command }) => ({
                 // 0914 ASR 火山直连用 ws 库（原生 WebSocket 不支持自定义
                 // headers），保持 external 走 node_modules 运行时加载。
                 const staticExternals = ['better-sqlite3', 'discord.js', 'zlib-sync', '@discordjs/opus', 'bufferutil', 'utf-8-validate', 'node-nim', 'nim-web-sdk-ng', 'ws'];
+                // 飞书扫码安装用彩色二维码，dist/utils/feishu-auth.js 是 CJS 且
+                // 内含 "\033[40m" 这类八进制转义；rollup 按 ESM 严格模式解析会报
+                // "Octal escape is not permitted in strict mode" 直接中断打包。
+                // 该包在 dependencies 里，保持 external 运行时从 node_modules 加载。
+                // 深路径 import（.../dist/utils/feishu-auth.js）经 resolve 后可能已
+                // 变成绝对路径，故 additional 判一次 node_modules 路径片段。
+                if (id.includes('@larksuite/openclaw-lark-tools')) return true;
+                // qrcode-terminal 只由上面那个包在运行时 require，其 lib/main.js
+                // 自身也含同样的八进制转义（vendor/QRCode 老代码），一并 external。
+                if (id === 'qrcode-terminal' || id.includes('node_modules/qrcode-terminal/')) return true;
                 if (staticExternals.includes(id)) return true;
                 if (id === 'sharp' || id.startsWith('@img/')) {
                   // sharp 是原生模块（@img/sharp-win32-x64 等），不能被内联进
