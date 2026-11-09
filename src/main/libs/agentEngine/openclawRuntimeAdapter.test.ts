@@ -14718,3 +14718,128 @@ test('reconcileUnsurfacedInterruptedCronRun 半截产出是空串时不拦（run
   expect((session.messages[session.messages.length - 1] as Record<string, unknown>).type).toBe('system');
   expect(listDroppedRuns(kvDb, 'job-1')).toHaveLength(1);
 });
+
+test('input_delta 落占位步骤带实时 diff，start 到来后真实输入覆盖占位', () => {
+  // 抄上游 LobsterAI handleToolInputDelta 的行为契约：
+  // 1. 模型还在流式写文件类工具参数时（phase: input_delta，data.diff 带行数），
+  //    落一条占位 tool_use 步骤（isGenerating: true + liveEditDiff）；
+  // 2. 后续 delta 只刷新占位的计数；
+  // 3. 匹配的 start 事件到来时用真实 args 覆盖占位，isGenerating 退役；
+  // 4. 已经 start 的步骤不受迟到的 delta 影响。
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: 'write a big file', timestamp: 1, metadata: {} },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const turn = createActiveTurn(session.id, sessionKey, 'run-input-delta');
+  const messageSpy = vi.fn();
+  const messageUpdateSpy = vi.fn();
+  adapter.activeTurns.set(session.id, turn);
+  adapter.sessionIdByRunId.set(turn.runId, session.id);
+  adapter.on('message', messageSpy);
+  adapter.on('messageUpdate', messageUpdateSpy);
+
+  adapter.handleAgentEvent({
+    runId: turn.runId,
+    sessionKey,
+    stream: 'tool',
+    data: {
+      toolCallId: 'call-delta-1',
+      phase: 'input_delta',
+      name: 'write',
+      diff: { added: 42, removed: 0 },
+    },
+  }, 1);
+
+  let placeholder = session.messages.find((m) => m.type === 'tool_use');
+  expect(placeholder).toBeDefined();
+  expect(placeholder?.metadata).toEqual(expect.objectContaining({
+    toolName: 'write',
+    toolInput: {},
+    toolUseId: 'call-delta-1',
+    isGenerating: true,
+    liveEditDiff: { added: 42, removed: 0 },
+  }));
+  expect(turn.toolUseMessageIdByToolCallId.get('call-delta-1')).toBe(placeholder?.id);
+  expect(turn.generatingToolCallIds?.has('call-delta-1')).toBe(true);
+
+  // 第二个 delta 只刷新计数，不新建消息。
+  adapter.handleAgentEvent({
+    runId: turn.runId,
+    sessionKey,
+    stream: 'tool',
+    data: {
+      toolCallId: 'call-delta-1',
+      phase: 'input_delta',
+      name: 'write',
+      diff: { added: 118, removed: 3 },
+    },
+  }, 2);
+  placeholder = session.messages.find((m) => m.type === 'tool_use');
+  expect(session.messages.filter((m) => m.type === 'tool_use')).toHaveLength(1);
+  expect(placeholder?.metadata?.liveEditDiff).toEqual({ added: 118, removed: 3 });
+
+  // start 到来：真实输入覆盖占位，实时计数退役。
+  adapter.handleAgentEvent({
+    runId: turn.runId,
+    sessionKey,
+    stream: 'tool',
+    data: {
+      toolCallId: 'call-delta-1',
+      phase: 'start',
+      name: 'write',
+      args: { path: '/tmp/a.py', content: 'a\nb\nc' },
+    },
+  }, 3);
+  placeholder = session.messages.find((m) => m.type === 'tool_use');
+  expect(placeholder?.metadata).toEqual(expect.objectContaining({
+    toolName: 'write',
+    toolInput: { path: '/tmp/a.py', content: 'a\nb\nc' },
+    toolUseId: 'call-delta-1',
+    isGenerating: false,
+  }));
+  expect(placeholder?.metadata?.liveEditDiff).toBeUndefined();
+  expect(turn.generatingToolCallIds?.has('call-delta-1')).toBe(false);
+
+  // 迟到的 delta 不能抹掉已 start 的真实输入。
+  adapter.handleAgentEvent({
+    runId: turn.runId,
+    sessionKey,
+    stream: 'tool',
+    data: {
+      toolCallId: 'call-delta-1',
+      phase: 'input_delta',
+      name: 'write',
+      diff: { added: 999, removed: 999 },
+    },
+  }, 4);
+  placeholder = session.messages.find((m) => m.type === 'tool_use');
+  expect(placeholder?.metadata?.toolInput).toEqual({ path: '/tmp/a.py', content: 'a\nb\nc' });
+  expect(placeholder?.metadata?.liveEditDiff).toBeUndefined();
+});
+
+test('input_delta 的 diff 字段残缺时不落占位步骤', () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: 'write a file', timestamp: 1, metadata: {} },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const turn = createActiveTurn(session.id, sessionKey, 'run-delta-bad');
+  adapter.activeTurns.set(session.id, turn);
+  adapter.sessionIdByRunId.set(turn.runId, session.id);
+
+  adapter.handleAgentEvent({
+    runId: turn.runId,
+    sessionKey,
+    stream: 'tool',
+    data: {
+      toolCallId: 'call-delta-bad',
+      phase: 'input_delta',
+      name: 'write',
+      diff: { added: 'not-a-number' },
+    },
+  }, 1);
+
+  expect(session.messages.filter((m) => m.type === 'tool_use')).toHaveLength(0);
+  expect(turn.toolUseMessageIdByToolCallId.has('call-delta-bad')).toBe(false);
+});

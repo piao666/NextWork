@@ -51,6 +51,7 @@ import {
 import EnginePreparingPanel from './EnginePreparingPanel';
 import MediaPollingIndicator from './MediaPollingIndicator';
 import { MessageCopyButton } from './MessageActionButton';
+import { useStreamStall } from './useStreamStall';
 import {
   chunkConsolidatedItemsForDisplay,
   collectMediaPollCounts,
@@ -64,6 +65,7 @@ import {
   getContextCompactionMessageLabel,
   getMediaCompletionDisplayText,
   getRetainedMediaPollCount,
+  getStreamingTextSignature,
   getToolResultDisplay,
   getToolResultLineCount,
   getToolResultLineCountSummary,
@@ -84,6 +86,9 @@ import ToolCallGroup from './ToolCallGroup';
 const isThinkingConsolidatedItem = (item: ConsolidatedItem): boolean => (
   item.type === 'assistant' && item.message.metadata?.isThinking === true
 );
+
+/** 尾部流式文本静默多久算「模型已走去调工具」。抄自上游 LobsterAI 同名常量。 */
+const STREAM_STALL_MS = 3000;
 
 const encodeLocalPathForUrl = (filePath: string): string => {
   return filePath
@@ -1298,6 +1303,15 @@ const AssistantTurnBlock: React.FC<{
     );
   };
 
+  // 运行中 turn 的最后一个工作项；状态行与尾步描述它眼下在干什么。
+  // runtime 会把一段思考/回复开着直到下一个工具开始，而工具调用的参数
+  // 不流到 UI——所以尾部文本停止增长 = 模型已经走去调工具。此时尾步
+  // 不再按 live 读。抄自上游 LobsterAI（STREAM_STALL_MS 同值）。
+  const liveTailItem = isStreamingTurn && consolidatedItems.length > 0
+    ? consolidatedItems[consolidatedItems.length - 1]
+    : null;
+  const isTailTextStalled = useStreamStall(getStreamingTextSignature(liveTailItem), STREAM_STALL_MS);
+
   const renderActivityGroupChunk = (
     chunk: Extract<typeof displayChunks[number], { kind: 'activity_group' }>,
     chunkIndex: number,
@@ -1306,6 +1320,7 @@ const AssistantTurnBlock: React.FC<{
       key={`activity-group-${chunk.entries[0]?.index ?? chunkIndex}`}
       entries={chunk.entries}
       isStreamingTail={isStreamingTurn && chunkIndex === displayChunks.length - 1}
+      isTailStalled={isTailTextStalled}
       renderEntry={(entry, options) => renderConversationItem(
         entry.item,
         entry.index,
