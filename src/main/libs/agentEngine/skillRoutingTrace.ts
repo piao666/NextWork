@@ -38,6 +38,8 @@ export type SkillRoutingTrace = {
   };
   /** 最终下发给 Gateway 的 skillFilter：[id] / []（显式 none）/ null（未进 Stage2 域）。 */
   final_filter: string[] | null;
+  /** F13：Laya 不可用且 Native 回退自身也失败（双重失败，显式记账不伪称成功）。 */
+  double_failure: boolean;
 };
 
 export function getSkillRoutingTraceFile(): string | null {

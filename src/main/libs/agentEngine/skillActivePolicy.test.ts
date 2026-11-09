@@ -120,6 +120,46 @@ describe('resolveSkillActiveAssignment', () => {
       expect(resolveSkillActiveAssignment(policy, inputOffice)).toEqual(first);
     }
   });
+
+  // ── F 矩阵（《laya灰度测试》§5 离线回归）────────────────────────────────
+  test('F09: plan mode gate wins over an otherwise whitelisted scene', () => {
+    const policy = readSkillActivePolicy({ ...ENV_OFFICE_SCENE });
+    expect(
+      resolveSkillActiveAssignment(policy, { ...inputOffice, planMode: true }).gate,
+    ).toBe('plan_mode');
+  });
+
+  test('F10: media generation skills never qualify (platform owns that path)', () => {
+    const policy = readSkillActivePolicy({ ...ENV_OFFICE_SCENE });
+    for (const mediaId of ['seedance', 'seedream', 'qwen-image']) {
+      expect(
+        resolveSkillActiveAssignment(policy, {
+          sessionId: 'sess-a',
+          candidateIds: [mediaId],
+          taskText: '把 Q3.xlsx 转成 Word 报告',
+        }).gate,
+      ).toBe('not_whitelisted');
+    }
+  });
+
+  test('F14: same session stays in the same arm across different whitelisted tasks', () => {
+    const policy = readSkillActivePolicy({ ...ENV_OFFICE_SCENE });
+    const t1 = resolveSkillActiveAssignment(policy, inputOffice);
+    const t2 = resolveSkillActiveAssignment(policy, {
+      sessionId: 'sess-a',
+      candidateIds: ['office-pptx'],
+      taskText: '把这份 PDF 做成 3 页幻灯片',
+    });
+    expect(t2.gate).toBe(t1.gate);
+    expect(t2.armBucket).toBe(t1.armBucket);
+  });
+
+  test('F15: kill switch flips an already-active policy to native immediately', () => {
+    const on = readSkillActivePolicy({ ...ENV_OFFICE_SCENE });
+    const killed = readSkillActivePolicy({ ...ENV_OFFICE_SCENE, NEXTWORK_LAYA_ACTIVE_KILL_SWITCH: '1' });
+    expect(['active', 'native_control']).toContain(resolveSkillActiveAssignment(on, inputOffice).gate);
+    expect(resolveSkillActiveAssignment(killed, inputOffice).gate).toBe('killed');
+  });
 });
 
 describe('stableArmBucket', () => {

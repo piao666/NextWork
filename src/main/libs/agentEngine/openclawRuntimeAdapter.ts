@@ -9122,6 +9122,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
               sessionId: sessionKey,
               candidateIds: candidates.map((candidate) => candidate.id),
               taskText: effectivePrompt,
+              // F09：Plan Mode 轮不请求 Laya（未批准落盘/执行），保持原生策略。
+              planMode: containsPlanModePrompt(systemPromptText),
             })
           ) {
             // T5 Laya Active 灰度（三件套，默认全关）：白名单场景按会话稳定分组
@@ -9133,6 +9135,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
               // runId 在本块之后才声明（TDZ）：延迟求值，与 advisory 闭包同模式。
               resolveRunId: () => runId,
               sessionId: sessionKey,
+              planMode: containsPlanModePrompt(systemPromptText),
               taskText: effectivePrompt,
               candidates: candidates.map((candidate) => ({
                 id: candidate.id,

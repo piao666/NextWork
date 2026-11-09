@@ -292,6 +292,104 @@ describe('selectActiveSkillAfterShortlist', () => {
     });
     expect(outcome.handled).toBe(false);
   });
+
+  // ── F 矩阵（《laya灰度测试》§5 离线回归，2026-11-09 补齐）──────────────
+  // 覆盖 F04–F16 中属于本模块（Stage2 终选 + 回退纪律 + 门控）的部分；
+  // F17–F20 属 Agent/工具层（循环刹车、注入防护、主模型工具使用、插件过滤），
+  // 不在本模块职责内，由 adapter 既有的原生策略保证，此处显式声明不覆盖。
+
+  test('F04: HTTP 429 also maps to http_error and falls back to native', async () => {
+    const fetchImpl = vi.fn(async () => new Response('{"error":"rate"}', { status: 429 })) as unknown as typeof fetch;
+    const runNativeStage2 = vi.fn(async () => 'office-xlsx');
+    const outcome = await selectActiveSkillAfterShortlist({
+      resolveRunId: () => 'f04', ...SESSION_INPUT, candidates: CANDIDATES,
+      env: ENV_ACTIVE, fetchImpl, runNativeStage2,
+    });
+    expect(outcome.selectedSkillId).toBe('office-xlsx');
+    expect(runNativeStage2).toHaveBeenCalledTimes(1);
+    expect(outcome.trace?.laya.status).toBe('http_error');
+    expect(outcome.trace?.double_failure).toBe(false);
+  });
+
+  test('F07: empty shortlist never calls Laya or native (Stag1 owns that turn)', async () => {
+    const fetchImpl = vi.fn();
+    const runNativeStage2 = vi.fn(async () => 'native');
+    const outcome = await selectActiveSkillAfterShortlist({
+      resolveRunId: () => 'f07',
+      sessionId: SESSION_INPUT.sessionId,
+      candidateIds: [],
+      taskText: SESSION_INPUT.taskText,
+      candidates: [],
+      env: ENV_ACTIVE,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      runNativeStage2,
+    });
+    expect(outcome.handled).toBe(false);
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(runNativeStage2).not.toHaveBeenCalled();
+  });
+
+  test('F09: plan mode turns never call Laya and never enter the gate', async () => {
+    const fetchImpl = vi.fn();
+    const runNativeStage2 = vi.fn(async () => 'native');
+    const outcome = await selectActiveSkillAfterShortlist({
+      resolveRunId: () => 'f09', ...SESSION_INPUT, candidates: CANDIDATES, planMode: true,
+      env: ENV_ACTIVE, fetchImpl: fetchImpl as unknown as typeof fetch, runNativeStage2,
+    });
+    expect(outcome.handled).toBe(false);
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(runNativeStage2).not.toHaveBeenCalled();
+  });
+
+  test('F11: native control arm pays no Laya latency at all', async () => {
+    const fetchImpl = vi.fn();
+    const runNativeStage2 = vi.fn(async () => 'office-docx');
+    const outcome = await selectActiveSkillAfterShortlist({
+      resolveRunId: () => 'f11', ...SESSION_INPUT, candidates: CANDIDATES,
+      env: { ...ENV_ACTIVE, NEXTWORK_LAYA_ACTIVE_CONTROL_PERCENT: '100' },
+      fetchImpl: fetchImpl as unknown as typeof fetch, runNativeStage2,
+    });
+    expect(outcome.trace?.laya.called).toBe(false);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  test('F12: the traced final_filter always equals what is actually returned', async () => {
+    for (const choice of ['office-docx', 'none']) {
+      const outcome = await selectActiveSkillAfterShortlist({
+        resolveRunId: () => `f12-${choice}`, ...SESSION_INPUT, candidates: CANDIDATES,
+        env: ENV_ACTIVE, fetchImpl: fetchOkWith(realResponse(choice)),
+        runNativeStage2: vi.fn(async () => null),
+      });
+      const expected = outcome.selectedSkillId ? [outcome.selectedSkillId] : [];
+      expect(outcome.trace?.final_filter).toEqual(expected);
+    }
+  });
+
+  test('F13: a throwing native fallback is recorded as double_failure, never as success', async () => {
+    const runNativeStage2 = vi.fn(async () => { throw new Error('native stage2 exploded'); });
+    const outcome = await selectActiveSkillAfterShortlist({
+      resolveRunId: () => 'f13', ...SESSION_INPUT, candidates: CANDIDATES,
+      env: ENV_ACTIVE, fetchImpl: fetchOkWith(realResponse('office-pptx')), runNativeStage2,
+    });
+    expect(outcome.selectedSkillId).toBeNull();
+    expect(outcome.trace?.native_stage2.reason).toBe('native_failed');
+    expect(outcome.trace?.double_failure).toBe(true);
+    expect(outcome.trace?.final_filter).toEqual([]);
+  });
+
+  test('F16: timeout tail is recorded with its own latency budget (not hidden)', async () => {
+    const fetchImpl = vi.fn(async () => {
+      throw new DOMException('Aborted', 'TimeoutError');
+    }) as unknown as typeof fetch;
+    const outcome = await selectActiveSkillAfterShortlist({
+      resolveRunId: () => 'f16', ...SESSION_INPUT, candidates: CANDIDATES,
+      env: ENV_ACTIVE, timeoutMs: 20, fetchImpl,
+      runNativeStage2: vi.fn(async () => 'office-docx'),
+    });
+    expect(outcome.trace?.laya.status).toBe('timeout');
+    expect(outcome.trace?.laya.ms).not.toBeNull();
+    expect(outcome.trace?.native_stage2.called).toBe(true);
+  });
 });
 
 describe('trace side effect', () => {

@@ -21,6 +21,7 @@ const traceLine = (overrides: Partial<SkillRoutingTrace> = {}): SkillRoutingTrac
   laya: { called: true, status: 'valid_skill', selected: 'office-docx', confidence: 0.6, none_probability: 0.1, ms: 340, fallback_reason: null },
   native_stage2: { called: false, reason: null, selected: null, ms: null },
   final_filter: ['office-docx'],
+  double_failure: false,
   ...overrides,
 });
 

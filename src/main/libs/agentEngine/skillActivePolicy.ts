@@ -92,7 +92,9 @@ export type SkillActiveGate =
   | 'killed'
   | 'off'
   | 'mode_native'
-  | 'not_whitelisted';
+  | 'not_whitelisted'
+  /** F09：Plan Mode 轮不请求 Laya（未批准的落盘/执行风险）+ 保持原生策略。 */
+  | 'plan_mode';
 
 export type SkillActiveAssignment = {
   /** active → 允许走 Laya 终选；native_control → 走 Native Stage2 并记对照 trace。 */
@@ -115,11 +117,18 @@ export function stableArmBucket(sessionId: string): number {
 
 export function resolveSkillActiveAssignment(
   policy: SkillActivePolicy,
-  input: { sessionId: string; candidateIds: readonly string[]; taskText: string },
+  input: {
+    sessionId: string;
+    candidateIds: readonly string[];
+    taskText: string;
+    /** F09：Plan Mode 轮（未批准落盘/执行）——最优先否决，不调 Laya。 */
+    planMode?: boolean;
+  },
 ): SkillActiveAssignment {
   const armBucket = stableArmBucket(input.sessionId);
   if (!policy.enabled) return { gate: 'off', armBucket };
   if (policy.killSwitch) return { gate: 'killed', armBucket };
+  if (input.planMode) return { gate: 'plan_mode', armBucket };
   if (policy.mode !== 'active') return { gate: 'mode_native', armBucket };
   const whitelisted =
     matchesAllowlist(input.candidateIds, policy.skillIdAllowlist) &&

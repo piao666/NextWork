@@ -205,7 +205,7 @@ export type ActiveSkillOutcome = {
  * off / killed / mode_native / not_whitelisted 一律 false → 调用方走原路径。
  */
 export function isLayaActiveArm(
-  input: { sessionId: string; candidateIds: readonly string[]; taskText: string },
+  input: { sessionId: string; candidateIds: readonly string[]; taskText: string; planMode?: boolean },
   env?: Record<string, string | undefined>,
 ): boolean {
   const gate = resolveSkillActiveAssignment(readSkillActivePolicy(env), input).gate;
@@ -224,6 +224,8 @@ export async function selectActiveSkillAfterShortlist(input: {
   resolveRunId: () => string;
   sessionId: string;
   taskText: string;
+  /** F09：Plan Mode 轮禁止调用 Laya（未批准落盘/执行），整路保持原生。 */
+  planMode?: boolean;
   candidates: readonly LayaActiveCandidate[];
   policy?: SkillActivePolicy;
   env?: Record<string, string | undefined>;
@@ -236,14 +238,28 @@ export async function selectActiveSkillAfterShortlist(input: {
     sessionId: input.sessionId,
     candidateIds: input.candidates.map((c) => c.id),
     taskText: input.taskText,
+    planMode: input.planMode,
   });
   const unhandled = (): ActiveSkillOutcome => ({ handled: false, selectedSkillId: null, trace: null });
   if (assignment.gate === 'off' || assignment.gate === 'killed'
-    || assignment.gate === 'mode_native' || assignment.gate === 'not_whitelisted') {
+    || assignment.gate === 'mode_native' || assignment.gate === 'not_whitelisted'
+    || assignment.gate === 'plan_mode') {
     return unhandled();
   }
 
   const candidateIds = input.candidates.map((c) => c.id);
+  // F13：Native 回退本身失败（异常）时不得吞掉——标 double_failure、给 null，
+  // 绝不伪称成功或注入越界 id。
+  const runNativeSafely = async (): Promise<{ ok: boolean; skillId: string | null; ms: number }> => {
+    const started = Date.now();
+    try {
+      const skillId = await input.runNativeStage2();
+      return { ok: true, skillId, ms: Date.now() - started };
+    } catch (error) {
+      console.warn('[LayaActive] native stage2 fallback failed; keeping no skill.', error);
+      return { ok: false, skillId: null, ms: Date.now() - started };
+    }
+  };
   const baseTrace: SkillRoutingTrace = {
     run_id: input.resolveRunId(),
     ts: new Date().toISOString(),
@@ -254,18 +270,19 @@ export async function selectActiveSkillAfterShortlist(input: {
     laya: { called: false, status: null, selected: null, confidence: null, none_probability: null, ms: null, fallback_reason: null },
     native_stage2: { called: false, reason: assignment.gate === 'native_control' ? 'control_arm' : null, selected: null, ms: null },
     final_filter: null,
+    double_failure: false,
   };
 
   if (assignment.gate === 'native_control') {
-    const started = Date.now();
-    const nativeSkill = await input.runNativeStage2();
+    const native = await runNativeSafely();
     const trace: SkillRoutingTrace = {
       ...baseTrace,
-      native_stage2: { called: true, reason: 'control_arm', selected: nativeSkill, ms: Date.now() - started },
-      final_filter: nativeSkill ? [nativeSkill] : [],
+      native_stage2: { called: true, reason: native.ok ? 'control_arm' : 'native_failed', selected: native.skillId, ms: native.ms },
+      final_filter: native.skillId ? [native.skillId] : [],
+      double_failure: !native.ok,
     };
     appendSkillRoutingTraceLine(trace);
-    return { handled: true, selectedSkillId: nativeSkill, trace };
+    return { handled: true, selectedSkillId: native.skillId, trace };
   }
 
   // active 臂
@@ -284,9 +301,9 @@ export async function selectActiveSkillAfterShortlist(input: {
     selectedSkillId = decision.skillId;
   } else {
     // 回退纪律：采用 Native Stage2 的真实结果（其 null 即真实 null）。
-    const started = Date.now();
-    selectedSkillId = await input.runNativeStage2();
-    native = { called: true, reason: decision.status, selected: selectedSkillId, ms: Date.now() - started };
+    const fallback = await runNativeSafely();
+    selectedSkillId = fallback.skillId;
+    native = { called: true, reason: fallback.ok ? decision.status : 'native_failed', selected: fallback.skillId, ms: fallback.ms };
   }
   const trace: SkillRoutingTrace = {
     ...baseTrace,
@@ -301,6 +318,8 @@ export async function selectActiveSkillAfterShortlist(input: {
     },
     native_stage2: native,
     final_filter: selectedSkillId ? [selectedSkillId] : [],
+    // F13：Laya 不可用 + Native 回退也失败 = 双重失败，显式记账。
+    double_failure: !adopted && native.reason === 'native_failed',
   };
   appendSkillRoutingTraceLine(trace);
   return { handled: true, selectedSkillId, trace };
