@@ -6447,6 +6447,72 @@ test('chat error maps non-managed OpenClaw session key to existing local session
   ))).toBe(true);
 });
 
+// 2026-11-09 会话 106234cb 现场：同参数闸触发 submitSteer（clientSteerId=
+// `tool-repeat-<toolCallId>`），引擎把注入消息按独立消息处理后广播了自己的
+// state=final —— 此前 handleChatEvent 不校验 runId 归属，这条 final 把还要再跑
+// 2 分钟的主 run 提前结算成 completed（loading 消失、真实产出全被当迟到事件丢）。
+// 修复后合成 steer runId 的终态必须被忽略，主 turn 保持 running。
+test('terminal chat event from a synthetic steer runId does not settle the active turn', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '第12这篇，帮我做一个ppt', timestamp: 1, metadata: {} },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async () => ({ messages: [] }),
+    };
+    const completeSpy = vi.fn();
+    adapter.on('complete', completeSpy);
+
+    session.status = 'running';
+    const turn = createActiveTurn(session.id, sessionKey, 'run-2d335f70');
+    adapter.activeTurns.set(session.id, turn);
+    adapter.sessionIdByRunId.set('run-2d335f70', session.id);
+    adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+    adapter.rememberSessionKey(session.id, sessionKey);
+
+    adapter.handleChatEvent({
+      state: 'final',
+      runId: 'tool-repeat-call_94bfd06f9631420197bfae9c',
+      sessionKey,
+      message: { role: 'assistant', content: 'HTML幻灯片全部写好了，现在写JS转换脚本生成PPT。' },
+    }, 1);
+    await vi.advanceTimersByTimeAsync(800);
+
+    // 合成 steer 消息的 final 不结算主 turn：状态保持 running、turn 不被清、
+    // 不发 complete、也不落新的 assistant 消息。
+    expect(session.status).toBe('running');
+    expect(adapter.activeTurns.has(session.id)).toBe(true);
+    expect(completeSpy).not.toHaveBeenCalled();
+    expect(session.messages.some((message) => (
+      message.type === 'assistant'
+      && message.content.includes('HTML幻灯片全部写好了')
+    ))).toBe(false);
+
+    // 同一 run 的真实 final 照常结算（拦截不能误伤正常收尾）。
+    adapter.handleChatEvent({
+      state: 'final',
+      runId: 'run-2d335f70',
+      sessionKey,
+      message: { role: 'assistant', content: 'PPT 已生成：/project/PBMT共识解读.pptx' },
+    }, 2);
+    await vi.advanceTimersByTimeAsync(800);
+    await Promise.resolve();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(2_000);
+
+    expect(completeSpy).toHaveBeenCalledWith(session.id, 'run-2d335f70');
+    expect(session.status).toBe('completed');
+    expect(adapter.activeTurns.has(session.id)).toBe(false);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 test('chat error replaces generic LLM failure using safe OpenClaw metadata', () => {
   const { session, store } = createReconcileStore([
     { id: 'msg-1', type: 'user', content: 'hello', timestamp: 1, metadata: {} },

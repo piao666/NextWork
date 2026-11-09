@@ -481,6 +481,22 @@ function hasCommandLikeGoalText(trimmed: string): boolean {
   return /(?:^|\s)\//.test(trimmed) || trimmed.startsWith('!');
 }
 
+/**
+ * 判定一个 chat 事件 runId 是否为 submitSteer 注入的**合成**消息 id（不是引擎
+ * run 的 UUID）。三种来源（id 都经 chat.send 的 idempotencyKey 变成事件流的
+ * runId）：
+ *   - `steer-<ts>-<rand>` —— renderer 用户手动 steer（CoworkPromptInput 组 id）；
+ *   - `tool-repeat-<toolCallId>` —— 同参数重发闸的自动 steer（handleIdenticalToolCallRepeat）；
+ *   - `tool-failure-<toolCallId>` —— 工具连续失败的自动 steer（recordToolFailure）。
+ * 这些消息在引擎侧独立处理后广播自己的 chat 事件流，其终态与主 run 的终态无关
+ * （拦截理由与现场见 handleChatEvent 里「合成 steer 消息的终态」那段注释）。
+ */
+function isSyntheticSteerRunId(runId: string): boolean {
+  return runId.startsWith('steer-')
+    || runId.startsWith('tool-repeat-')
+    || runId.startsWith('tool-failure-');
+}
+
 function encodeGoalJsonString(trimmed: string): string {
   return JSON.stringify(trimmed).replaceAll('/', '\\/');
 }
@@ -16307,6 +16323,30 @@ this.logAssistantModelLabel(
 
     if (runId && this.isRecentlyClosedRunId(runId)) {
       console.debug('[OpenClawRuntime] dropped late chat event for a closed run.');
+      return;
+    }
+
+    // 合成 steer 消息的终态不是主 turn 的终态（2026-11-09 会话 106234cb 定位）：
+    // submitSteer 走 chat.send（queueMode=steer）注入的内部消息，引擎按独立消息
+    // 处理（「reason=active_run_injected」）后会广播**自己的** chat 事件流，其
+    // runId 就是调用方给的 idempotencyKey —— 三种形态：`steer-<ts>-<rand>`（用户
+    // 手动 steer）、`tool-repeat-<toolCallId>`（同参数闸 steer）、`tool-failure-
+    // <toolCallId>`（工具连续失败 steer）。这些消息的 state=final 只代表「注入
+    // 消息本身处理完了」，不代表主 run 跑完。此前 final 分支不校验 runId 归属，
+    // 任何 final 都会结算 active turn —— 现场：同参数闸触发的 tool-repeat steer
+    // 在 10:46:44 把还要再跑 2 分钟的主 run 提前结算成 completed，真实 run 随即
+    // 进 recentlyClosedRunIds，最终总结与 PPT 交付事件全被当迟到事件丢弃，界面
+    // loading（蓝点）消失、只留一句中间播报。这里对合成 runId 的 terminal 事件
+    // 直接丢弃；delta 不拦（引擎不会为注入消息广播 delta，日志里只有 terminal）。
+    if (
+      (state === 'final' || state === 'aborted' || state === 'error')
+      && runId
+      && isSyntheticSteerRunId(runId)
+    ) {
+      console.debug(
+        '[OpenClawRuntime] ignored terminal chat event from a synthetic steer message: '
+        + `runId=${runId}, state=${state}, sessionKey=${typeof chatPayload.sessionKey === 'string' ? chatPayload.sessionKey : 'unknown'}.`,
+      );
       return;
     }
 
