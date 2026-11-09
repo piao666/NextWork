@@ -31,6 +31,7 @@ import {
 } from '../../../shared/knowledgeAudit/constants';
 import type { KnowledgeAuditModelConfig } from './knowledgeAuditModelClient';
 import { buildParagraphWindows, type ParagraphWindow } from './localKnowledgeExtractor';
+import { postChatCompletion } from './modelRequest';
 
 // ---------------------------------------------------------------------------
 // 公开类型（契约签名，勿改）
@@ -290,12 +291,6 @@ function extractFirstJsonObject(text: string): unknown | null {
 // 客户端
 // ---------------------------------------------------------------------------
 
-/** 单次请求结果：成功 / 不可重试失败 / 可重试失败（超时、网络错误）。 */
-type AttemptResult =
-  | { kind: 'result'; result: ModelExtractionResult }
-  | { kind: 'fatal' }
-  | { kind: 'retryable' };
-
 export class KnowledgeExtractionModelClient {
   private readonly getModelConfig: () =>
     | KnowledgeAuditModelConfig
@@ -304,6 +299,10 @@ export class KnowledgeExtractionModelClient {
   private readonly fetchFn: typeof fetch;
   private readonly timeoutMs: number;
   private readonly maxRetries: number;
+  private readonly sleep?: (ms: number) => Promise<void>;
+  private readonly random?: () => number;
+  private readonly retryBaseDelayMs?: number;
+  private readonly retryMaxDelayMs?: number;
 
   constructor(deps: {
     getModelConfig: () =>
@@ -313,18 +312,30 @@ export class KnowledgeExtractionModelClient {
     fetchFn?: typeof fetch;
     /** default 20_000 */
     timeoutMs?: number;
-    /** default 1（超时/网络错误/不可解析响应重试，HTTP 4xx 不重试） */
+    /** default 1（超时/网络错误/不可解析响应/限流与 5xx 重试，其余 4xx 不重试） */
     maxRetries?: number;
+    /** 测试可注入；默认真实 setTimeout。 */
+    sleep?: (ms: number) => Promise<void>;
+    /** 测试可注入；默认 Math.random（退避抖动）。 */
+    random?: () => number;
+    /** 退避基数，默认 RETRY_BASE_DELAY_MS。 */
+    retryBaseDelayMs?: number;
+    /** 退避上限，默认 RETRY_MAX_DELAY_MS。 */
+    retryMaxDelayMs?: number;
   }) {
     this.getModelConfig = deps.getModelConfig;
     this.fetchFn = deps.fetchFn ?? fetch;
     this.timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.maxRetries = Math.max(0, deps.maxRetries ?? DEFAULT_MAX_RETRIES);
+    this.sleep = deps.sleep;
+    this.random = deps.random;
+    this.retryBaseDelayMs = deps.retryBaseDelayMs;
+    this.retryMaxDelayMs = deps.retryMaxDelayMs;
   }
 
   /**
-   * 提取一篇文档的结构化知识。配置缺失、超时重试耗尽、HTTP >= 400、
-   * 响应不可解析或校验失败 → null；永不 reject。
+   * 提取一篇文档的结构化知识。配置缺失、重试耗尽（超时/网络错误/限流/5xx/不可解析）
+   * 或不可重试的 HTTP 错误 → null；永不 reject。
    */
   async extract(document: LocalParsedDocument): Promise<ModelExtractionResult | null> {
     const windows = selectWindows(document.text);
@@ -357,50 +368,23 @@ export class KnowledgeExtractionModelClient {
     if (config.apiKey) {
       headers.Authorization = `Bearer ${config.apiKey}`;
     }
-
     const maxAttempts = 1 + this.maxRetries;
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      const result = await this.attemptRequest(url, headers, body, document, attempt);
-      if (result.kind === 'result') {
-        // 单篇文档一条成功日志，便于确认模型提取链路生效（不记正文/密钥）。
-        console.log(
-          `${LOG_TAG} model=${config.model} extraction ok claims=${result.result.claims.length}`,
-        );
-        return result.result;
-      }
-      if (result.kind === 'fatal') return null;
-    }
-    console.warn(
-      `${LOG_TAG} extraction failed after ${maxAttempts} attempts (timeout, network error, or unparsable response)`,
-    );
-    return null;
-  }
 
-  private async attemptRequest(
-    url: string,
-    headers: Record<string, string>,
-    body: string,
-    document: LocalParsedDocument,
-    attempt: number,
-  ): Promise<AttemptResult> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-    try {
-      const response = await this.fetchFn(url, {
-        method: 'POST',
-        headers,
-        body,
-        signal: controller.signal,
-      });
-      if (!response.ok || response.status >= 400) {
-        // HTTP 错误（含 4xx/5xx）不重试。
-        console.warn(`${LOG_TAG} HTTP ${response.status} on attempt ${attempt}, no retry`);
-        return { kind: 'fatal' };
-      }
-      const rawText = await response.text();
-      const content = extractModelContentText(rawText);
-      const result = parseModelExtractionResponse(content.text, document);
-      if (!result) {
+    const result = await postChatCompletion<ModelExtractionResult>(
+      { url, headers, body, logTag: LOG_TAG },
+      {
+        fetchFn: this.fetchFn,
+        timeoutMs: this.timeoutMs,
+        maxAttempts,
+        sleep: this.sleep,
+        random: this.random,
+        baseDelayMs: this.retryBaseDelayMs,
+        maxDelayMs: this.retryMaxDelayMs,
+      },
+      (rawText, attempt) => {
+        const content = extractModelContentText(rawText);
+        const parsed = parseModelExtractionResponse(content.text, document);
+        if (parsed) return { kind: 'ok', value: parsed };
         // HTTP 200 但拿不到可解析内容：上游慢路径偶发返回非模型正文（实测 2026-11-09：
         // 同输入外部复现 15/15 成功、应用内 4 次 4~13 秒慢响应全部不可解析）。
         // 结构化诊断不落正文；只有显式设置 KNOWLEDGE_AUDIT_DEBUG_RAW=1 时转储原文前缀。
@@ -417,17 +401,19 @@ export class KnowledgeExtractionModelClient {
           console.error(`${LOG_TAG} raw response prefix: ${rawText.slice(0, 400)}`);
         }
         // 不可解析按可重试处理：间歇性故障重发一次通常即可恢复，不行再降级规则。
-        return { kind: 'retryable' };
-      }
-      return { kind: 'result', result };
-    } catch (err) {
-      // 超时 / 网络错误 → 可重试；只记录错误名，不记录请求体。
-      const name = (err as { name?: string })?.name ?? 'unknown';
-      console.warn(`${LOG_TAG} request error (${name}) on attempt ${attempt}`);
-      return { kind: 'retryable' };
-    } finally {
-      clearTimeout(timer);
+        return { kind: 'retry' };
+      },
+    );
+
+    if (result) {
+      // 单篇文档一条成功日志，便于确认模型提取链路生效（不记正文/密钥）。
+      console.log(`${LOG_TAG} model=${config.model} extraction ok claims=${result.claims.length}`);
+      return result;
     }
+    console.warn(
+      `${LOG_TAG} extraction failed after ${maxAttempts} attempts (timeout, network error, or unparsable response)`,
+    );
+    return null;
   }
 }
 

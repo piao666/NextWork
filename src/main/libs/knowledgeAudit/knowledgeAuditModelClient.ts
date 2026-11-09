@@ -26,6 +26,7 @@ import {
   KnowledgeRelationType as Relation,
 } from '../../../shared/knowledgeAudit/constants';
 import { mapLimit } from './concurrency';
+import { postChatCompletion } from './modelRequest';
 
 // ---------------------------------------------------------------------------
 // 公开类型（契约签名，勿改）
@@ -273,12 +274,6 @@ function extractFirstJsonObject(text: string): unknown | null {
 // 客户端
 // ---------------------------------------------------------------------------
 
-/** 单次请求结果：拿到模型输出正文 / 不可重试失败 / 可重试失败（超时、网络错误）。 */
-type AttemptResult =
-  | { kind: 'content'; text: string }
-  | { kind: 'fatal' }
-  | { kind: 'retryable' };
-
 export class KnowledgeAuditModelClient {
   private readonly getModelConfig: () =>
     | KnowledgeAuditModelConfig
@@ -287,19 +282,35 @@ export class KnowledgeAuditModelClient {
   private readonly fetchFn: typeof fetch;
   private readonly timeoutMs: number;
   private readonly maxRetries: number;
+  private readonly sleep?: (ms: number) => Promise<void>;
+  private readonly random?: () => number;
+  private readonly retryBaseDelayMs?: number;
+  private readonly retryMaxDelayMs?: number;
 
   constructor(deps: {
     getModelConfig: () => KnowledgeAuditModelConfig | null | Promise<KnowledgeAuditModelConfig | null>;
     fetchFn?: typeof fetch;
     /** default 10_000 */
     timeoutMs?: number;
-    /** default 1（仅超时/网络错误重试，HTTP 4xx 不重试） */
+    /** default 1（超时/网络错误/限流与 5xx 重试，其余 4xx 不重试） */
     maxRetries?: number;
+    /** 测试可注入；默认真实 setTimeout。 */
+    sleep?: (ms: number) => Promise<void>;
+    /** 测试可注入；默认 Math.random（退避抖动）。 */
+    random?: () => number;
+    /** 退避基数，默认 RETRY_BASE_DELAY_MS。 */
+    retryBaseDelayMs?: number;
+    /** 退避上限，默认 RETRY_MAX_DELAY_MS。 */
+    retryMaxDelayMs?: number;
   }) {
     this.getModelConfig = deps.getModelConfig;
     this.fetchFn = deps.fetchFn ?? fetch;
     this.timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.maxRetries = Math.max(0, deps.maxRetries ?? DEFAULT_MAX_RETRIES);
+    this.sleep = deps.sleep;
+    this.random = deps.random;
+    this.retryBaseDelayMs = deps.retryBaseDelayMs;
+    this.retryMaxDelayMs = deps.retryMaxDelayMs;
   }
 
   /**
@@ -397,46 +408,20 @@ export class KnowledgeAuditModelClient {
       headers.Authorization = `Bearer ${config.apiKey}`;
     }
 
-    const maxAttempts = 1 + this.maxRetries;
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      const result = await this.attemptRequest(url, headers, body, attempt);
-      if (result.kind === 'content') return result.text;
-      if (result.kind === 'fatal') return null;
-    }
-    console.warn(`${LOG_TAG} request failed after ${maxAttempts} attempts (timeout or network error)`);
-    return null;
-  }
-
-  private async attemptRequest(
-    url: string,
-    headers: Record<string, string>,
-    body: string,
-    attempt: number,
-  ): Promise<AttemptResult> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-    try {
-      const response = await this.fetchFn(url, {
-        method: 'POST',
-        headers,
-        body,
-        signal: controller.signal,
-      });
-      if (!response.ok || response.status >= 400) {
-        // HTTP 错误（含 4xx/5xx）不重试。
-        console.warn(`${LOG_TAG} HTTP ${response.status} on attempt ${attempt}, no retry`);
-        return { kind: 'fatal' };
-      }
-      const rawText = await response.text();
-      return { kind: 'content', text: extractModelContentText(rawText) };
-    } catch (err) {
-      // 超时 / 网络错误 → 可重试；只记录错误名，不记录请求体。
-      const name = (err as { name?: string })?.name ?? 'unknown';
-      console.warn(`${LOG_TAG} request error (${name}) on attempt ${attempt}`);
-      return { kind: 'retryable' };
-    } finally {
-      clearTimeout(timer);
-    }
+    return postChatCompletion<string>(
+      { url, headers, body, logTag: LOG_TAG },
+      {
+        fetchFn: this.fetchFn,
+        timeoutMs: this.timeoutMs,
+        maxAttempts: 1 + this.maxRetries,
+        sleep: this.sleep,
+        random: this.random,
+        baseDelayMs: this.retryBaseDelayMs,
+        maxDelayMs: this.retryMaxDelayMs,
+      },
+      // 正文提取与结构解析分离：拿不到可解析结论由调用方按 null 处理（不在此重试）。
+      (rawText) => ({ kind: 'ok', value: extractModelContentText(rawText) }),
+    );
   }
 }
 

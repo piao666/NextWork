@@ -263,13 +263,14 @@ describe('KnowledgeExtractionModelClient', () => {
       getModelConfig: () => MODEL_CONFIG,
       fetchFn,
       timeoutMs: 50,
+      sleep: async () => {},
     });
     const result = await client.extract(doc('网关接口超时时间设定为 60 秒'));
     expect(result?.claims).toHaveLength(1);
     expect(fetchFn).toHaveBeenCalledTimes(2);
   });
 
-  test('returns null on HTTP 429 with a single fetch call (no retry) and no apiKey leak in logs', async () => {
+  test('retries an HTTP 429 with backoff and returns null on exhaustion, without leaking the apiKey', async () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const fetchFn = vi.fn(
       async (_url: RequestInfo | URL, _init?: RequestInit): Promise<Response> =>
@@ -278,9 +279,11 @@ describe('KnowledgeExtractionModelClient', () => {
     const client = new KnowledgeExtractionModelClient({
       getModelConfig: () => MODEL_CONFIG,
       fetchFn,
+      sleep: async () => {},
     });
     await expect(client.extract(doc('网关接口超时时间设定为 60 秒'))).resolves.toBeNull();
-    expect(fetchFn).toHaveBeenCalledTimes(1);
+    // 429 属瞬时错误：默认重试一次（共 2 次），仍失败 → null。
+    expect(fetchFn).toHaveBeenCalledTimes(2);
     expect(warnSpy.mock.calls.flat().join(' ')).not.toContain('sk-test');
     warnSpy.mockRestore();
   });
@@ -350,7 +353,7 @@ describe('KnowledgeExtractionModelClient', () => {
       if (call === 1) return chatCompletionsResponse('抱歉，我无法处理该请求。');
       return chatCompletionsResponse(JSON.stringify(VALID_EXTRACTION_JSON));
     });
-    const client = new KnowledgeExtractionModelClient({ getModelConfig: () => MODEL_CONFIG, fetchFn });
+    const client = new KnowledgeExtractionModelClient({ getModelConfig: () => MODEL_CONFIG, fetchFn, sleep: async () => {} });
     const result = await client.extract(doc('网关接口超时时间设定为 60 秒'));
     expect(result?.claims).toHaveLength(1);
     expect(fetchFn).toHaveBeenCalledTimes(2);
@@ -367,7 +370,7 @@ describe('KnowledgeExtractionModelClient', () => {
       async (_url: RequestInfo | URL, _init?: RequestInit): Promise<Response> =>
         chatCompletionsResponse('完全不是 JSON 的模型输出'),
     );
-    const client = new KnowledgeExtractionModelClient({ getModelConfig: () => MODEL_CONFIG, fetchFn });
+    const client = new KnowledgeExtractionModelClient({ getModelConfig: () => MODEL_CONFIG, fetchFn, sleep: async () => {} });
     await expect(client.extract(doc('网关接口超时时间设定为 60 秒'))).resolves.toBeNull();
     expect(fetchFn).toHaveBeenCalledTimes(2);
     const warnText = warnSpy.mock.calls.flat().join(' ');
@@ -381,7 +384,7 @@ describe('KnowledgeExtractionModelClient', () => {
       async (_url: RequestInfo | URL, _init?: RequestInit): Promise<Response> =>
         new Response(JSON.stringify({ error: { message: 'upstream busy' } }), { status: 200 }),
     );
-    const client = new KnowledgeExtractionModelClient({ getModelConfig: () => MODEL_CONFIG, fetchFn });
+    const client = new KnowledgeExtractionModelClient({ getModelConfig: () => MODEL_CONFIG, fetchFn, sleep: async () => {} });
     await expect(client.extract(doc('网关接口超时时间设定为 60 秒'))).resolves.toBeNull();
     expect(fetchFn).toHaveBeenCalledTimes(2);
     const warnText = warnSpy.mock.calls.flat().join(' ');
@@ -397,7 +400,7 @@ describe('KnowledgeExtractionModelClient', () => {
       async (_url: RequestInfo | URL, _init?: RequestInit): Promise<Response> =>
         chatCompletionsResponse(secret),
     );
-    const client = new KnowledgeExtractionModelClient({ getModelConfig: () => MODEL_CONFIG, fetchFn });
+    const client = new KnowledgeExtractionModelClient({ getModelConfig: () => MODEL_CONFIG, fetchFn, sleep: async () => {} });
     await expect(client.extract(doc('网关接口超时时间设定为 60 秒'))).resolves.toBeNull();
     expect(warnSpy.mock.calls.flat().join(' ')).not.toContain(secret);
     expect(errorSpy).not.toHaveBeenCalled();

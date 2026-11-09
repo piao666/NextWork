@@ -165,6 +165,7 @@ describe('KnowledgeAuditModelClient', () => {
       getModelConfig: () => MODEL_CONFIG,
       fetchFn,
       timeoutMs: 50,
+      sleep: async () => {},
     });
     const verdict = await client.judgeRelation(judgeInput());
     expect(verdict?.relationType).toBe(Relation.Contradicts);
@@ -178,12 +179,13 @@ describe('KnowledgeAuditModelClient', () => {
       getModelConfig: () => MODEL_CONFIG,
       fetchFn,
       timeoutMs: 50,
+      sleep: async () => {},
     });
     await expect(client.judgeRelation(judgeInput())).resolves.toBeNull();
     expect(fetchFn).toHaveBeenCalledTimes(2);
   });
 
-  test('returns null on HTTP 429 with a single fetch call (no retry) and no apiKey leak in logs', async () => {
+  test('retries an HTTP 429 with backoff and returns null on exhaustion, without leaking the apiKey', async () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const fetchFn = vi.fn(
       async (_url: RequestInfo | URL, _init?: RequestInit): Promise<Response> =>
@@ -193,9 +195,11 @@ describe('KnowledgeAuditModelClient', () => {
       getModelConfig: () => MODEL_CONFIG,
       fetchFn,
       timeoutMs: 1_000,
+      sleep: async () => {},
     });
     await expect(client.judgeRelation(judgeInput())).resolves.toBeNull();
-    expect(fetchFn).toHaveBeenCalledTimes(1);
+    // 429 属瞬时错误：默认重试一次（共 2 次），仍失败 → null。
+    expect(fetchFn).toHaveBeenCalledTimes(2);
     const logged = warnSpy.mock.calls.flat().join(' ');
     expect(logged).not.toContain('sk-test');
     warnSpy.mockRestore();
