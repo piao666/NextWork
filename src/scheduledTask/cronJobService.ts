@@ -1,6 +1,6 @@
 import { BrowserWindow } from 'electron';
 
-import { classifyErrorKey } from '../common/coworkErrorClassify';
+import { classifyErrorKey, CoworkErrorI18nKey } from '../common/coworkErrorClassify';
 import { normalizeModelIdForFailover } from '../main/libs/agentEngine/coworkAutoFailover';
 import { recordGatewayConnectionEvent } from '../main/libs/agentEngine/gatewayConnectionDiagnostics';
 import { getAllServerModelMetadata } from '../main/libs/claudeSettings';
@@ -371,6 +371,25 @@ interface CronJobServiceDeps {
     startedAtMs: number;
     finishedAtMs: number;
   }) => string | null;
+  /**
+   * [2026-11-09] 重启后丢播报对账钩子：轮询观察到 job.state 是
+   * `CronRunInterruptedByRestart`（应用退出/重启打断的那轮）的 error 时调用。
+   *
+   * 背景（1109 现场，fengyan Mac，job da45b58e「科技早报」）：引擎 startup repair
+   * 在 bootstrap 阶段把被杀的 run 标 error 并 emit 失败事件，而客户端 ws 要再等
+   * ~1s 才握手成功 —— **事件先于连接发出，丢了就永远丢了**。job.state 是
+   * cron.list 拉的（详情页/运行历史看得到失败），会话转录是推的（一个字没有），
+   * 两边对不上。
+   *
+   * 只收 `CronRunInterruptedByRestart` 这一个 key：其余 error 维持「首轮不重放」
+   * 的刻意取舍（见 pollOnce 首轮分支注释）。同步、无返回值、**不许抛**（与
+   * onRateLimitRetriesExhausted 同纪律：15s 轮询尾段调用）。
+   */
+  onInterruptedRunUnsurfaced?: (info: {
+    jobId: string;
+    /** 被打断那轮的起跑时刻（job.state.lastRunAtMs，startup repair 写的是 run 起飞时刻）。 */
+    lastRunAtMs: number;
+  }) => void;
 }
 
 /** Delivery routing summary cached per job for synchronous lookups. */
@@ -1155,6 +1174,11 @@ export class CronJobService {
     jobId: string;
     attempts: number;
   }) => void;
+  /** 见 CronJobServiceDeps.onInterruptedRunUnsurfaced（1109 重启后丢播报对账）。 */
+  private readonly onInterruptedRunUnsurfaced?: (info: {
+    jobId: string;
+    lastRunAtMs: number;
+  }) => void;
   private pollingTimer: ReturnType<typeof setTimeout> | null = null;
   private lastKnownStates: Map<string, string> = new Map();
   private lastKnownRunAtMs: Map<string, number> = new Map();
@@ -1222,6 +1246,7 @@ export class CronJobService {
     this.onRateLimitRetriesExhausted = deps.onRateLimitRetriesExhausted;
     this.onRunTimeoutFailure = deps.onRunTimeoutFailure;
     this.onTimeoutRetriesExhausted = deps.onTimeoutRetriesExhausted;
+    this.onInterruptedRunUnsurfaced = deps.onInterruptedRunUnsurfaced;
     this.getSessionModelForRun = deps.getSessionModelForRun;
     this.taskSnapshot = deps.taskSnapshot;
   }
@@ -2037,6 +2062,10 @@ export class CronJobService {
             // 显式排除前三条的领地，这里只是兜底「时长贴上限 + 引擎说不出原因」的
             // 那一种 —— 同模型重跑，不碰任务配置。成功清零也在这一跳里做。
             this.maybeAutoRetryTimedOutRun(job, task);
+            // [2026-11-09] 重启后丢播报对账：跳变分支兜「本进程活着但 ws 短暂断开
+            // 时引擎（热）重启」的丢事件形态；跨进程丢事件（事件早于 ws 握手）由
+            // 首轮分支那道例外补。钩子自带五层幂等闸，重复观察无害。
+            this.maybeReconcileInterruptedRun(job, task);
             // 限流那条与上面两条同源：都只在**观察到状态跳变**时动手 —— app 启动后
             // 才看到的历史失败不重跑（首轮 `previousHash === undefined` 那道闸已经
             // 挡掉了），用户手点「运行」走的是另一条路（handlers 里的 run）。
@@ -2052,6 +2081,15 @@ export class CronJobService {
             const task = mapGatewayJob(job);
             if (task.state.lastStatus !== 'error') {
               this.emitStatusUpdate(task.id, task.state);
+            } else {
+              // [2026-11-09] 首轮唯一的例外：CronRunInterruptedByRestart。这种失败
+              // 的播报事件由引擎 startup repair 在 bootstrap 阶段 emit —— 早于任何
+              // ws 握手，跨进程重启后**必丢**（1109 现场：事件 11:37:18.63 发出、
+              // ws 11:37:19.49 才握手成功）。job.state 拉得到（详情页/运行历史有失
+              // 败行），会话转录推不到 —— 这个钩子就是对账补落条的入口。其余 error
+              // 维持「不重放」：钩子侧还有五层幂等闸（见 adapter
+              // reconcileUnsurfacedInterruptedCronRun）。
+              this.maybeReconcileInterruptedRun(job, task);
             }
           }
         }
@@ -2309,6 +2347,29 @@ export class CronJobService {
    *
    * 判据、口径与「将来要修该动哪里」一并收在 maybeScheduleRateLimitRetry 的注释里。
    */
+  /**
+   * [2026-11-09] 轮询观察到「应用退出/重启打断的那轮」失败时，交钩子对账会话里
+   * 报过没有（见 CronJobServiceDeps.onInterruptedRunUnsurfaced 的现场与判据）。
+   *
+   * 只认 `CronRunInterruptedByRestart` 一个 key（与 1107 拍板的
+   * RESTART_WINDOW_ERROR_KEYS 口径一致：本场景的成因只有「跑着的时候进程没了」）；
+   * `CronRunNoOutput`、预检失败等别的 error 不属于丢播报补偿的领地，首轮照旧
+   * 静默。lastRunAtMs 必须是数值（startup repair 恒写 run 起飞时刻，拿不到就不补）。
+   * 钩子抛错吞掉 —— 它在轮询链路里，不能炸穿 pollOnce。
+   */
+  private maybeReconcileInterruptedRun(job: GatewayJob, task: ScheduledTask): void {
+    if (task.state.lastStatus !== 'error') return;
+    const lastError = task.state.lastError ?? '';
+    if (classifyErrorKey(lastError) !== CoworkErrorI18nKey.CronRunInterruptedByRestart) return;
+    const lastRunAtMs = job.state.lastRunAtMs;
+    if (typeof lastRunAtMs !== 'number' || !Number.isFinite(lastRunAtMs)) return;
+    try {
+      this.onInterruptedRunUnsurfaced?.({ jobId: job.id, lastRunAtMs });
+    } catch (error) {
+      console.warn(`[CronJobService] interrupted-run reconcile hook failed for job ${job.id}:`, error);
+    }
+  }
+
   private logAutoRetryDecision(job: GatewayJob, task: ScheduledTask): void {
     if (task.state.lastStatus !== TaskStatus.Error) return;
     const lastError = task.state.lastError ?? '';

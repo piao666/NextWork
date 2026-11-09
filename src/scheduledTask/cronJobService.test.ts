@@ -1968,6 +1968,145 @@ describe('CronJobService BUG-004 timeout auto retry', () => {
   });
 });
 
+describe('CronJobService 1109 重启后丢播报对账', () => {
+  /**
+   * 现场锚定（2026-11-09 诊断包 定时 科技早报-4c19dcba，fengyan Mac）：09:47 退出
+   * 应用硬杀在跑的 cron run → 11:37 引擎 startup repair（markInterruptedStartupRun）
+   * 把 job.state 标 error（lastError = 'cron: job interrupted by gateway restart'，
+   * lastRunAtMs = run 起飞时刻）并在 bootstrap 阶段 emit 失败事件 —— 早于 ws 握手
+   * 0.85 秒，跨进程重启必丢。详情页/运行历史看得到失败（cron.list 拉的），会话里
+   * 一个字没有（推送丢的）。这里验轮询两条入口都会把这种失败交给
+   * onInterruptedRunUnsurfaced 钩子（客户端补偿对账），以及**别的** error 仍维持
+   * 「首轮不重放」的既有取舍。
+   */
+  const INTERRUPTED_ERROR = 'cron: job interrupted by gateway restart';
+  const WAKE_AT = 1_794_188_861_210; // 1109 现场 run 起飞时刻（09:47:41）。
+
+  function makeInterruptedPollingService(options: {
+    jobs: () => Array<ReturnType<typeof makeGatewayJob>>;
+    onInterruptedRunUnsurfaced?: (info: { jobId: string; lastRunAtMs: number }) => void;
+  }) {
+    const request = vi.fn(async <T>(method: string) => {
+      if (method === 'cron.list') {
+        return { jobs: options.jobs() } as T;
+      }
+      return {} as T;
+    });
+    const service = new CronJobService({
+      getGatewayClient: () => ({ request }),
+      ensureGatewayReady: async () => {},
+      onInterruptedRunUnsurfaced: options.onInterruptedRunUnsurfaced,
+    });
+    return { service, request };
+  }
+
+  const interruptedState = (runAtMs: number) => ({
+    lastRunAtMs: runAtMs,
+    lastRunStatus: GatewayStatus.Error,
+    lastError: INTERRUPTED_ERROR,
+  });
+
+  test('首轮分支（1109 主路径）：启动即见 interrupted 失败 → 交钩子对账', async () => {
+    const job = makeGatewayJob({ id: 'job-1109', state: interruptedState(WAKE_AT) });
+    const hook = vi.fn();
+    const { service } = makeInterruptedPollingService({
+      jobs: () => [job],
+      onInterruptedRunUnsurfaced: hook,
+    });
+
+    service.startPolling();
+    await vi.waitFor(() => expect(hook).toHaveBeenCalledTimes(1));
+
+    expect(hook).toHaveBeenCalledWith({ jobId: 'job-1109', lastRunAtMs: WAKE_AT });
+    service.stopPolling();
+  });
+
+  test('跳变分支：本进程活着、状态跳成 interrupted 失败 → 同样交钩子', async () => {
+    let job = makeGatewayJob({
+      id: 'job-1109',
+      state: { lastRunAtMs: 1, lastRunStatus: GatewayStatus.Ok },
+    });
+    const hook = vi.fn();
+    const { service } = makeInterruptedPollingService({
+      jobs: () => [job],
+      onInterruptedRunUnsurfaced: hook,
+    });
+
+    service.startPolling();
+    await vi.waitFor(() => expect(service['firstPollDone']).toBe(true));
+    expect(hook).not.toHaveBeenCalled();
+
+    job = { ...job, state: interruptedState(WAKE_AT) } as typeof job;
+    service.notifyGatewayReady();
+    await vi.waitFor(() => expect(hook).toHaveBeenCalledTimes(1));
+    expect(hook).toHaveBeenCalledWith({ jobId: 'job-1109', lastRunAtMs: WAKE_AT });
+    service.stopPolling();
+  });
+
+  test('首轮看到别的 error（非 interrupted）照旧不重放', async () => {
+    const job = makeGatewayJob({
+      id: 'job-other',
+      state: {
+        lastRunAtMs: WAKE_AT,
+        lastRunStatus: GatewayStatus.Error,
+        lastError: 'LLM request timed out.',
+      },
+    });
+    const hook = vi.fn();
+    const { service } = makeInterruptedPollingService({
+      jobs: () => [job],
+      onInterruptedRunUnsurfaced: hook,
+    });
+
+    service.startPolling();
+    await vi.waitFor(() => expect(service['firstPollDone']).toBe(true));
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    expect(hook).not.toHaveBeenCalled();
+    service.stopPolling();
+  });
+
+  test('lastRunAtMs 缺失（拿不到起跑时刻）不交钩子', async () => {
+    const job = makeGatewayJob({
+      id: 'job-1109',
+      state: {
+        lastRunStatus: GatewayStatus.Error,
+        lastError: INTERRUPTED_ERROR,
+      },
+    });
+    const hook = vi.fn();
+    const { service } = makeInterruptedPollingService({
+      jobs: () => [job],
+      onInterruptedRunUnsurfaced: hook,
+    });
+
+    service.startPolling();
+    await vi.waitFor(() => expect(service['firstPollDone']).toBe(true));
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    expect(hook).not.toHaveBeenCalled();
+    service.stopPolling();
+  });
+
+  test('钩子抛错不炸穿轮询（pollOnce 活着）', async () => {
+    const job = makeGatewayJob({ id: 'job-1109', state: interruptedState(WAKE_AT) });
+    const { service } = makeInterruptedPollingService({
+      jobs: () => [job],
+      onInterruptedRunUnsurfaced: () => {
+        throw new Error('hook exploded');
+      },
+    });
+
+    service.startPolling();
+    await vi.waitFor(() => expect(service['firstPollDone']).toBe(true));
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    // 能走到这里没抛 + 首轮完成 = 轮询链路未被钩子异常炸穿。
+    expect(service['firstPollDone']).toBe(true);
+    service.stopPolling();
+  });
+});
+
 describe('CronJobService run-preflight model check', () => {
   // 只在下一轮开始前 1 分钟内检查（PREFLIGHT_WINDOW_MS = 60_000），所以
   // nextRunAtMs 要贴着现在。

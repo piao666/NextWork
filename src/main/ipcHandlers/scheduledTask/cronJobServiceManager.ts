@@ -68,6 +68,13 @@ export interface CronJobServiceDeps {
     startedAtMs: number;
     finishedAtMs: number;
   }) => string | null;
+  /** [2026-11-09] 重启后丢播报对账钩子：轮询观察到 CronRunInterruptedByRestart
+   *  失败时通知宿主对账会话（实现 openclawRuntimeAdapter.reconcileUnsurfaced-
+   *  InterruptedCronRun）。与 CronJobServiceDeps 同名字段同语义；纯透传。 */
+  onInterruptedRunUnsurfaced?: (info: {
+    jobId: string;
+    lastRunAtMs: number;
+  }) => void;
 }
 
 let cronJobService: CronJobService | null = null;
@@ -98,6 +105,7 @@ export function getCronJobService(): CronJobService {
       onTimeoutRetriesExhausted: deps.onTimeoutRetriesExhausted,
       taskSnapshot: deps.taskSnapshot,
       getSessionModelForRun: deps.getSessionModelForRun,
+      onInterruptedRunUnsurfaced: deps.onInterruptedRunUnsurfaced,
     });
   }
   return cronJobService;
