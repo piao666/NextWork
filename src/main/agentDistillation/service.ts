@@ -17,6 +17,7 @@ import {
   applyExperienceDecision, chunkBlocks, type GenerateText, generateValidated, materializeExperience,
 MergeDecision,   mergeDecisionSchema, planModelInput, reconciliationInput, validateEvidence, validateMergeDecision,
 } from './generation';
+import { prepareKnowledgeReferences } from './knowledgeReferences';
 import { retryModelRequest } from './modelRetry';
 import { type DistillationPrompts, promptFingerprint } from './prompts';
 import { modelRequestTimeoutMs } from './requestPolicy';
@@ -205,6 +206,8 @@ export class DistillationService {
         const pipeline = stored.workflow === DistillationWorkflow.BaseThenExperience ? runTwoPhasePipeline : runV13Pipeline;
         const ready = await pipeline({ stored, deps: this.deps, directory, generate, signal, stage, assertActive, save: () => this.store.save(stored) });
         if (!ready) return;
+        prepareKnowledgeReferences(stored);
+        this.store.save(stored);
         stage(DistillationStage.Publish);
         await this.deps.publish(stored, signal);
         assertActive();
