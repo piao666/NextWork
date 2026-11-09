@@ -211,8 +211,12 @@ export type AutoFailoverTier = 'strong' | 'default';
  *
  * Ordering source (2026-09-21): the algorithm handbook's composite leaderboard
  * (docs/复杂度路由/复杂度路由技术开发手册.md §榜单) — sorted by 综合分
- * descending, tier boundary at 60 (≥60 strong, <60 fast), overseas models
- * excluded per the 0914 red line. The handbook's own tier pools are replaced
+ * descending, overseas models excluded per the 0914 red line. Tier membership
+ * is a MANUAL product call, NOT a score threshold: the old "≥60 strong,
+ * <60 fast" boundary was struck down by the algorithm team on 2026-11-09
+ * (new-era scores coincidentally reproduce the split — 58~60 has no models —
+ * but that is a data coincidence, not the criterion; see the handbook's
+ * tombstone note under §8.1). The handbook's own tier pools are replaced
  * by this ranking; `glm-5.2` / `glm-5.3` / `kimi-k2.6` stay in the chain even
  * though the local test catalog lacks them (test and production catalogs
  * differ; the catalog filter below drops genuinely retired ids at runtime).
