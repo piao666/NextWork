@@ -1335,6 +1335,24 @@ const AssistantTurnBlock: React.FC<{
         ? i18nService.t('coworkActivityWaitSubagentSummary')
         : null);
 
+  // 调试埋点（2026-11-09）：真机看不到状态行时定位用。默认关闭，
+  // DevTools Console 执行 localStorage.setItem('nextwork.debug.statusLine','1')
+  // 并重发一轮对话即可看到状态行每帧的取值链（label 从哪一档来、为何为 null）。
+  // 只进 renderer console（DevTools），不进主日志。
+  useEffect(() => {
+    if (typeof localStorage === 'undefined'
+      || localStorage.getItem('nextwork.debug.statusLine') !== '1') return;
+    console.debug('[coworkStatusLine]', {
+      tailKind: liveTailItem?.type ?? 'none',
+      isStreamingTurn,
+      label: streamStatusLabel,
+      source: liveStatusText ? 'liveTail' : subagentWaitPhase ?? null,
+      isTailTextStalled,
+      subagents: subagents.map((s) => ({ id: s.id, status: s.status })),
+      activityMessageCount: activityMessages.length,
+    });
+  }, [streamStatusLabel, isStreamingTurn, isTailTextStalled, subagentWaitPhase]);
+
   const renderActivityGroupChunk = (
     chunk: Extract<typeof displayChunks[number], { kind: 'activity_group' }>,
     chunkIndex: number,
