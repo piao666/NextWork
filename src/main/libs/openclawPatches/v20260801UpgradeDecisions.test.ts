@@ -40,6 +40,10 @@ const RETAINED_PATCHES = [
   'openclaw-cron-on-demand-skill-filter.patch',
   'openclaw-cron-preflight-starved-deadline-retry.patch',
   'openclaw-cron-preparation-failure-state.patch',
+  // 2026-11-09（cron shard 基线四红收口）：cost-only usage 两行参数化用例断言的是
+  // 从未实现的 pass-through（NormalizedUsage/EmbeddedAgentUsage 不带 cost 字段），
+  // T301 上游换入起就红；改为一条钉死现实行为的用例。
+  'openclaw-cron-cost-only-usage-test-reality.patch',
   // 下面 4 条是本分支已提交的 cron 修复（1724a09c4 / b70b46879 / 24c645479）落下时
   // 漏登记的，「ships exactly the reviewed patch set」因此常年红着——这里补回；
   // 加 patch 必须同步登记的规矩不变。
@@ -109,6 +113,9 @@ const RETAINED_PATCHES = [
   'openclaw-skip-disabled-web-search-discovery.patch',
   'openclaw-skip-turn-replay-after-model-call.patch',
   'openclaw-sqlite-readonly-result-file.patch',
+  // 2026-11-09（cron shard 基线四红收口）：Windows 句柄延迟释放的 EPERM/EBUSY
+  // 降级为保留重试，不再让 23 条全绿的文件在 afterAll 挂红。
+  'openclaw-test-tempdir-windows-handle-defer.patch',
   'openclaw-subagent-cleanup-finalize-best-effort.patch',
   'openclaw-tool-argument-validation-allowed-properties.patch',
   'openclaw-tool-call-stringified-json-args.patch',
