@@ -29,7 +29,11 @@
  */
 
 import { store } from '../store';
-import { isMostlyChinese, needsChineseTranslation } from '../utils/textLanguage';
+import {
+  findTranslatableEnglishPhrases,
+  isMostlyChinese,
+  needsChineseTranslation,
+} from '../utils/textLanguage';
 import { authService } from './auth';
 import { modelCallCounter } from './modelCallCounter';
 
@@ -327,22 +331,55 @@ class TranslateService {
   /**
    * 中英混排文本按行翻：英文为主的行送模型，其余行原样回。
    *
-   * 到这里的文本都是「整段以中文为主、但至少有一行英文为主」（2026-11-05 实证：
+   * 到这里的文本都是「整段以中文为主、但至少一行有可翻英文」（2026-11-05 实证：
    * 娱乐新闻推荐轮的 thinking，英文思考句 + 中文已发清单混排，旧口径整条跳过，
    * 点「译成中文」后英文句子纹丝不动）。空行/纯数字行 isMostlyChinese 判 true，
    * 自然留在「其余行」里不动。所有英文行都翻失败时重组结果等于原文，调用方
    * （AssistantTurnBlock）按「译文 === 原文」判成没翻出来，不会拿半截当成功。
+   *
+   * 中文为主但行内含英文短语的行（2026-11-09 报障「部分翻译不彻底」：
+   * `3.于适方发布新增维权说明-This seems fresh`，汉字占比 0.44，旧按行闸整行
+   * 跳过、行尾从句原样漏出）下沉到片段级翻译 translateEnglishPhrasesInLine。
    */
   private async translateMixedByLine(text: string): Promise<string> {
     const lines = text.split('\n');
     const lineResults = await Promise.all(
       lines.map((line) => (
-        line.trim() !== '' && !isMostlyChinese(line)
-          ? this.requestChatTranslation(line)
-          : line
+        line.trim() === ''
+          ? line
+          : isMostlyChinese(line)
+            ? (findTranslatableEnglishPhrases(line).length > 0
+              ? this.translateEnglishPhrasesInLine(line)
+              : line)
+            : this.requestChatTranslation(line)
       )),
     );
     return lines.map((line, index) => lineResults[index] ?? line).join('\n');
+  }
+
+  /**
+   * 中文为主的行只翻行内英文短语：短语逐个送模型、译文拼回原行。
+   *
+   * 粒度哲学与 translateMixedByLine 一致、再下探一层 —— 中文部分不经模型、
+   * 零改动：整行送模型会让模型重排/复述中文清单；整行不送则 "This seems
+   * fresh" 一类从句漏翻。短语判据见 textLanguage 的 ENGLISH_PHRASE_PATTERN
+   * （≥2 个空格相连的拉丁词；人名/品牌单词不匹配）。同一短语多处出现一次
+   * 翻译全部替换；单条翻失败只留该短语原文，不拖垮整行。
+   */
+  private async translateEnglishPhrasesInLine(line: string): Promise<string> {
+    const uniquePhrases = [...new Set(findTranslatableEnglishPhrases(line))];
+    const translations = await Promise.all(
+      uniquePhrases.map((phrase) => this.requestChatTranslation(phrase)),
+    );
+    let result = line;
+    for (let i = 0; i < uniquePhrases.length; i += 1) {
+      const phrase = uniquePhrases[i];
+      const translated = translations[i];
+      if (translated && translated !== phrase && containsChinese(translated)) {
+        result = result.split(phrase).join(translated);
+      }
+    }
+    return result;
   }
 
   /**
