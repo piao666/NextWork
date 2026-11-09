@@ -55,7 +55,6 @@ import {
 import EnginePreparingPanel from './EnginePreparingPanel';
 import MediaPollingIndicator from './MediaPollingIndicator';
 import { MessageCopyButton } from './MessageActionButton';
-import { useMinHoldLabel } from './useMinHoldLabel';
 import { useStreamStall } from './useStreamStall';
 import {
   chunkConsolidatedItemsForDisplay,
@@ -1329,62 +1328,12 @@ const AssistantTurnBlock: React.FC<{
   const subagentWaitPhase = isStreamingTurn && subagents.length > 0
     ? getSubagentWaitPhase(activityMessages, subagents)
     : null;
-  const computedStreamStatusLabel = liveStatusText
+  const streamStatusLabel = liveStatusText
     ?? (subagentWaitPhase === SubagentWaitPhase.Children
       ? i18nService.t('coworkActivityLiveWaitSubagents')
       : subagentWaitPhase === SubagentWaitPhase.Summary
         ? i18nService.t('coworkActivityWaitSubagentSummary')
         : null);
-
-  // 语义状态行最短存活（2026-11-09）：真机埋点实测轻任务里「正在读取文件」
-  // 类 label 只存活 10-20ms——工具毫秒级返回、尾部立刻跳回 thinking，语义
-  // 文案被瞬间顶掉，人眼根本捕获不到，功能等于没做。上游靠长任务形态天然
-  // 给足窗口，抄过来必须补防抖：新 label 至少挂 2 秒，期间数据侧跳变也继续
-  // 显示；turn 结束或换 label 立即释放（同 label 刷新不重置计时）。
-  const { label: minHoldLabel } = useMinHoldLabel(computedStreamStatusLabel, isStreamingTurn, 2_000);
-  const streamStatusLabel = minHoldLabel;
-
-  // 调试埋点（2026-11-09）：真机看不到状态行时定位用。默认关闭，
-  // DevTools Console 执行 localStorage.setItem('nextwork.debug.statusLine','1')
-  // 并重发一轮对话即启用。renderer console 只进 DevTools；同时经
-  // log:fromRenderer 桥写主日志（main-YYYY-MM-DD.log，electron-log 拦截
-  // console 落盘）——渲染层 console 不进主日志是既定纪律，留痕走这条桥。
-  // 2026-11-09 追加：真机调试多轮零输出后，流式开始时无条件落一行开关状态
-  //（debug 级，仅 turn 开始一次），排查「开关在新实例失效」的可能。
-  const statusLineDebugEnabled = typeof localStorage !== 'undefined'
-    && localStorage.getItem('nextwork.debug.statusLine') === '1';
-  useEffect(() => {
-    if (!isStreamingTurn) return;
-    const line = JSON.stringify({
-      tailKind: liveTailItem?.type ?? 'none',
-      label: streamStatusLabel,
-      source: liveStatusText ? 'liveTail' : subagentWaitPhase ?? null,
-      isTailTextStalled,
-      subagent: subagents.length,
-      activityMessages: activityMessages.length,
-      timelineLen: activityTimeline.length,
-      timelineTailStage: activityTimeline.length > 0
-        ? activityTimeline[activityTimeline.length - 1].stage
-        : null,
-      debugEnabled: statusLineDebugEnabled,
-    });
-    // 开关状态行无条件落主日志（每次依赖变化一行，debug 级）；
-    // 详情字段仅在开关打开时输出。
-    window.electron?.log?.fromRenderer?.('debug', 'coworkStatusLine', line);
-    if (!statusLineDebugEnabled) return;
-    console.debug('[coworkStatusLine]', line);
-  }, [
-    statusLineDebugEnabled,
-    streamStatusLabel,
-    isStreamingTurn,
-    isTailTextStalled,
-    subagentWaitPhase,
-    activityTimeline,
-    liveTailItem,
-    activityMessages,
-    subagents,
-    liveStatusText,
-  ]);
 
   const renderActivityGroupChunk = (
     chunk: Extract<typeof displayChunks[number], { kind: 'activity_group' }>,
