@@ -507,7 +507,7 @@ import {
   OpenClawChannelSessionSync,
   resolveEngineSessionKey,
 } from './libs/openclawChannelSessionSync';
-import { CONFIG_DELIVERY_FALLBACK_REASON_PREFIX, deliverOpenClawConfigToGateway, flushPendingOpenClawConfigDelivery, OpenClawConfigDeliveryMode } from './libs/openclawConfigDelivery';
+import { CONFIG_DELIVERY_FALLBACK_REASON_PREFIX, deliverOpenClawConfigToGateway, flushPendingOpenClawConfigDelivery, OpenClawConfigDeliveryMode, OpenClawConfigRpcClient } from './libs/openclawConfigDelivery';
 import {
   classifyAppConfigChange,
   classifyCoworkConfigChange,
@@ -3656,6 +3656,124 @@ const waitOrRejectForSessionPatch = async (): Promise<OpenClawEngineStatus | nul
 };
 
 /**
+ * 2026-11-09 投递事故（登出 clobber channels → 重登 im-config-change 热送达 →
+ * 钉钉/微信 cron 投递以 "Invalid DingtalkConfig: clientId is required" 全灭）：
+ * config.set 热送达只保证「网关内存配置 = 盘上配置」，不保证 channels 段要求的
+ * 账号运行时已拉起——连接器账号只在网关 spawn / channels.start 时构建，热应用
+ * 不会补。免重启判定（下方 deferred hard-cap 收敛）因此先做运行时对账：按盘上
+ * 配置列出 enabled 账号，channels.status 探测，把没跑起来的用 channels.start
+ * 逐个拉起。网关侧 startAccount 读的是 getRuntimeConfig()（热应用后的当前配置，
+ * 见 gateway-bundle.mjs 的 channels.start handler），clientId 能被正确取到——
+ * 微信 QR 登录后的通道恢复走的就是同一条 RPC。拉不起来的返回 satisfied=false，
+ * 让硬重启照常兜底。探测本身失败（老网关没有该 RPC 等）维持修复前行为（视作
+ * 满足）：RPC client 刚被 config.set ack 过，探测失败属于异常通道，不值得为它
+ * 付出杀进程的代价。
+ */
+type ChannelAccountRuntimeDemand = {
+  channel: string;
+  accountId: string;
+};
+
+const asChannelPlainRecord = (value: unknown): Record<string, unknown> | null => {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+};
+
+const readEnabledChannelAccountDemands = (rawConfig: string): ChannelAccountRuntimeDemand[] => {
+  const demands: ChannelAccountRuntimeDemand[] = [];
+  const root = asChannelPlainRecord(JSON.parse(rawConfig));
+  const channels = asChannelPlainRecord(root?.channels);
+  if (!channels) return demands;
+  for (const [channel, channelValue] of Object.entries(channels)) {
+    const channelConfig = asChannelPlainRecord(channelValue);
+    if (!channelConfig || channelConfig.enabled === false) continue;
+    const accounts = asChannelPlainRecord(channelConfig.accounts);
+    if (!accounts) continue;
+    for (const [accountId, accountValue] of Object.entries(accounts)) {
+      const accountConfig = asChannelPlainRecord(accountValue);
+      if (!accountConfig || !accountConfig.enabled) continue;
+      demands.push({ channel, accountId });
+    }
+  }
+  return demands;
+};
+
+const reconcileChannelAccountsWithConfig = async (options: {
+  ensureRpcClient: () => Promise<OpenClawConfigRpcClient | null>;
+  configPath: string;
+}): Promise<{ satisfied: boolean; detail: string }> => {
+  let demands: ChannelAccountRuntimeDemand[];
+  try {
+    demands = readEnabledChannelAccountDemands(fs.readFileSync(options.configPath, 'utf8'));
+  } catch (error) {
+    console.warn('[ChannelReconcile] failed to read gateway config for channel demands:', error);
+    return { satisfied: true, detail: 'config unreadable — treated as no channel demand' };
+  }
+  if (demands.length === 0) {
+    return { satisfied: true, detail: 'no enabled channel accounts in config' };
+  }
+
+  const client = await options.ensureRpcClient();
+  if (!client) {
+    return { satisfied: true, detail: 'rpc client unavailable' };
+  }
+
+  let runtimeAccounts = new Map<string, Array<Record<string, unknown>>>();
+  try {
+    const status = await client.request<{ channelAccounts?: Record<string, unknown> }>(
+      'channels.status',
+      // Mirror the imGatewayManager probe shape (params carry probe:false).
+      { probe: false, timeoutMs: 2000 },
+    );
+    const channelAccounts = asChannelPlainRecord(status?.channelAccounts);
+    if (channelAccounts) {
+      for (const [channel, accountsValue] of Object.entries(channelAccounts)) {
+        const snapshots = Array.isArray(accountsValue)
+          ? accountsValue.map((entry) => asChannelPlainRecord(entry)).filter((entry): entry is Record<string, unknown> => Boolean(entry))
+          : [];
+        runtimeAccounts.set(channel, snapshots);
+      }
+    }
+  } catch (error) {
+    console.warn('[ChannelReconcile] channels.status probe failed — keeping no-restart behavior:', error);
+    return { satisfied: true, detail: 'channels.status unavailable' };
+  }
+
+  // 对齐 weixin 侧语义（listStoppedWeixinAccountIds）：running !== true 即视为停。
+  const down = demands.filter((demand) => {
+    const snapshots = runtimeAccounts.get(demand.channel) ?? [];
+    const snapshot = snapshots.find((entry) => entry.accountId === demand.accountId);
+    return !snapshot || snapshot.running !== true;
+  });
+  if (down.length === 0) {
+    return { satisfied: true, detail: 'all enabled channel accounts running' };
+  }
+
+  const failed: string[] = [];
+  for (const demand of down) {
+    try {
+      await client.request('channels.start', {
+        channel: demand.channel,
+        accountId: demand.accountId,
+      });
+      console.log(`[ChannelReconcile] channels.start acked: ${demand.channel}/${demand.accountId}`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      failed.push(`${demand.channel}/${demand.accountId}: ${message}`);
+      console.warn(`[ChannelReconcile] channels.start failed for ${demand.channel}/${demand.accountId}:`, error);
+    }
+  }
+  if (failed.length > 0) {
+    return { satisfied: false, detail: `channels.start failed — ${failed.join('; ')}` };
+  }
+  return {
+    satisfied: true,
+    detail: `started ${down.length} channel account(s): ${down.map((d) => `${d.channel}/${d.accountId}`).join(', ')}`,
+  };
+};
+
+/**
  * Re-attempt the RPC config delivery that a fallback restart was scheduled to
  * work around, using only an already-connected client.
  *
@@ -4035,19 +4153,35 @@ const _syncOpenClawConfigImpl = async (
       convergenceDelivery.mode === OpenClawConfigDeliveryMode.Rpc
       || convergenceDelivery.mode === OpenClawConfigDeliveryMode.Applied
     ) {
+      // 2026-11-09 投递事故补丁：热送达 ack ≠ 通道账号活着。免重启前先对账
+      // channels 运行时（缺的账号 channels.start 补拉，读热应用后的配置）；
+      // 拉不起来才放行硬重启——否则钉钉/微信 cron 投递会静默全灭。
+      const channelReconciliation = await reconcileChannelAccountsWithConfig({
+        ensureRpcClient: async () => (
+          openClawRuntimeAdapter ? openClawRuntimeAdapter.ensureGatewayRpcClient() : null
+        ),
+        configPath: convergenceManager.getConfigPath(),
+      });
+      if (channelReconciliation.satisfied) {
+        console.log(
+          `${D()} ──── NO RESTART, deferred hard-cap restart moot: gateway confirmed on-disk config`
+          + ` (delivery mode=${convergenceDelivery.mode}, channels=${channelReconciliation.detail}). reason=${options.reason}`,
+        );
+        return {
+          success: true,
+          changed: false,
+          status,
+        };
+      }
       console.log(
-        `${D()} ──── NO RESTART, deferred hard-cap restart moot: gateway confirmed on-disk config`
-        + ` (delivery mode=${convergenceDelivery.mode}). reason=${options.reason}`,
+        `${D()} deferred hard-cap: channel accounts not recoverable via hot start`
+        + ` (${channelReconciliation.detail}) — hard restart proceeds. reason=${options.reason}`,
       );
-      return {
-        success: true,
-        changed: false,
-        status,
-      };
+    } else {
+      console.log(
+        `${D()} deferred hard-cap: config delivery mode=${convergenceDelivery.mode} — hard restart proceeds`,
+      );
     }
-    console.log(
-      `${D()} deferred hard-cap: config delivery mode=${convergenceDelivery.mode} — hard restart proceeds`,
-    );
   }
 
   // 有活跃任务时推迟重启，避免打断正在跑的 turn。但 forceRestart（deferred 的

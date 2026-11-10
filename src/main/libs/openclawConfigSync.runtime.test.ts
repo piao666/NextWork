@@ -393,6 +393,42 @@ describe('OpenClawConfigSync runtime config output', () => {
       expect(sync.sync('unchanged-models')).toMatchObject({ ok: true, changed: false });
     });
 
+    test('preserves the channels section across a logout (model-less) sync', async () => {
+      const sync = await createSync();
+      sync.sync('initial-model-policy');
+      // Simulate a previously IM-synced channels section on disk (written by an
+      // earlier im-config-change full sync while a model was configured).
+      const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      const channels = {
+        'dingtalk-connector': {
+          accounts: {
+            bfefa552: {
+              enabled: true,
+              name: '波西',
+              clientId: 'ding2imzl6phzfswqfvl',
+              clientSecret: '${LOBSTER_DINGTALK_CLIENT_SECRET}',
+              dmPolicy: 'open',
+            },
+          },
+        },
+      };
+      config.channels = channels;
+      fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
+      const apiConfig = mockRuntimeState.rawApiConfig.config;
+      mockRuntimeState.rawApiConfig.config = null;
+
+      // 2026-11-09 incident: the minimal (logout) sync dropped `channels`, the
+      // post-logout gateway restart left the dingtalk account unconfigured, and
+      // every cron delivery failed with "Invalid DingtalkConfig: clientId is
+      // required" until a full re-sync + restart happened to line up.
+      expect(sync.sync('logout')).toMatchObject({ ok: true, changed: true });
+      const minimal = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      expect(minimal.channels).toEqual(channels);
+
+      mockRuntimeState.rawApiConfig.config = apiConfig;
+      expect(sync.sync('model-recovered')).toMatchObject({ ok: true, changed: true });
+    });
+
     test('repairs a missing migration marker but ignores write-version metadata', async () => {
       const sync = await createSync();
       sync.sync('initial-model-policy');

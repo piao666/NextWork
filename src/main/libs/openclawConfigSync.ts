@@ -5639,6 +5639,20 @@ export class OpenClawConfigSync {
             '[OpenClawConfigSync] minimal config: preserved existing agents section (model wiring kept across a model-less sync)',
           );
         }
+        // Preserve the IM channels section (dingtalk/weixin accounts with their
+        // ${LOBSTER_*} credential placeholders). Channel accounts are app-local
+        // IM config — they do not depend on the server login, and their env vars
+        // stay injected (same rationale as the plugins preservation above).
+        // 2026-11-09 incident: dropping `channels` on logout left the gateway
+        // with no dingtalk account after the post-logout restart, and every
+        // cron delivery failed with "Invalid DingtalkConfig: clientId is
+        // required" until a full re-sync + gateway restart happened to line up.
+        if (existing.channels) {
+          mergedConfig.channels = existing.channels;
+          console.log(
+            '[OpenClawConfigSync] minimal config: preserved existing channels section (IM accounts kept across a model-less sync)',
+          );
+        }
         // existing.models is intentionally NOT preserved — it references
         // ${LOBSTER_APIKEY_*} env vars that may no longer be set.
       } catch {
