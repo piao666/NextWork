@@ -1,5 +1,6 @@
 import { createSlice, PayloadAction } from '@reduxjs/toolkit';
 
+import { latestAgentUsageAt } from '../../utils/agentUsageOrder';
 import { normalizePersistedSkillKeys } from './skillSlice';
 
 interface AgentSummary {
@@ -50,8 +51,10 @@ const agentSlice = createSlice({
   initialState,
   reducers: {
     setAgents(state, action: PayloadAction<AgentSummary[]>) {
+      const previousAgents = new Map(state.agents.map(agent => [agent.id, agent]));
       state.agents = action.payload.map(agent => ({
         ...agent,
+        lastUsedAt: latestAgentUsageAt(previousAgents.get(agent.id), agent),
         skillIds: normalizePersistedSkillKeys(agent.skillIds),
       }));
       // 当前选中的数字员工可能已经被删掉了（删除动作来自别处，或者列表是外部刷新的）：
@@ -82,7 +85,11 @@ const agentSlice = createSlice({
     updateAgent(state, action: PayloadAction<{ id: string; updates: Partial<AgentSummary> }>) {
       const index = state.agents.findIndex((a) => a.id === action.payload.id);
       if (index !== -1) {
-        state.agents[index] = { ...state.agents[index], ...action.payload.updates };
+        state.agents[index] = {
+          ...state.agents[index],
+          ...action.payload.updates,
+          lastUsedAt: latestAgentUsageAt(state.agents[index], action.payload.updates),
+        };
       }
     },
 
