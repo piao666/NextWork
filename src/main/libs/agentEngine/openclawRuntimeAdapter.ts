@@ -245,6 +245,7 @@ import {
 import {
   buildSkillContextHint,
   CLASSIFY_WITH_SKILLS_TIMEOUT_MS,
+  classifyDirectComplexityOutcome,
   classifyDirectComplexityRace,
   type ClassifyDirectRaceResult,
   DEFAULT_CLASSIFY_TIMEOUT_MS,
@@ -252,6 +253,16 @@ import {
   resolveClassifyExtraBody,
   resolveClassifyModel,
 } from './directCoworkClassify';
+import type { ValidComplexity } from './directCoworkClassifyContract';
+import {
+  classifyDirectByLayaChain,
+  isL2ShadowRaceEnabled,
+  L2_CHAIN_POLICY_VERSION,
+  readL2LayaFallbackModel,
+  readL2LayaTimeoutMs,
+  resolveL2ChainMode,
+  type L2ChainResult,
+} from './layaTierChain';
 import {
   type ClassificationRuleHit,
   isLongTaskShaped,
@@ -9262,7 +9273,12 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // remembered default, not a user decision. Only a modelOverride that
     // diverges from the agent default counts as user-picked (same rule as
     // the channel-sync model comparison above).
-    let tierClassifyPromise: Promise<ClassifyDirectRaceResult> | null = null;
+    let tierClassifyPromise: Promise<ClassifyDirectRaceResult | L2ChainResult> | null = null;
+    // L2-chain C3 影子 race：laya 主路径起跑同一 tick 火 off，主路径 settle 后
+    // 由台账写入入口处有界等待（~500ms）回填 channel 字段。null = 本轮未跑影子
+    //（race 臂 / shadow 关闭 / 规则命中轮）。
+    let l2ShadowRacePromise: Promise<ClassifyDirectRaceResult | null> | null = null;
+    let l2ShadowRaceStartedAtMs = 0;
     let tierClassifyStartedAtMs = 0;
     let tierClassifyModel = '';
     let tierClassifyTimeoutMs = DEFAULT_CLASSIFY_TIMEOUT_MS;
@@ -9431,29 +9447,98 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           });
         } else {
           tierClassifyStartedAtMs = Date.now();
-          // Dual-model race (0914 领导评审#2): the fixed classifier must not
-          // be a single point of failure — a 429/slow tail on one leg is
-          // covered by the other. extraBody lets thinking-disable
-          // experiments run without code changes (§十#3).
-          tierClassifyPromise = classifyDirectComplexityRace({
-            prompt,
-            historyUserMessages: tierClassifyHistoryUserMessages,
-            skillContextHint,
-            port: classifyProxyPort,
-            model: tierClassifyModel,
-            extraBody: resolveClassifyExtraBody(),
-            timeoutMs: tierClassifyTimeoutMs,
-            // （2026-11-04 修复③：`skillIndex` 传参已删除 —— 技能索引不再下发，
-            // 见上面分类器块的摘除注释。）
-            // Phase 4：插件索引照常下发（插件链路是修复说明 §3.1 红线，逐字保留）。
-            // 窗口沿用同一个 CLASSIFY_WITH_SKILLS_TIMEOUT_MS —— 上面的放宽条件
-            // 已经把「只带插件索引」也算进去了。
-            pluginIndex: classifyPluginIndex,
-            // Catalog snapshot (2026-09-17): classifier legs retired
-            // server-side are chain-replaced instead of erroring every
-            // turn — same source the auto-failover candidate filter uses.
-            availableModelIds: this.options.getAutoFailoverAvailableModelIds?.() ?? null,
-          });
+          // L2-chain（L2-chain·拍板 P1–P5, engine 通道）：race（旧实现） vs
+          // laya（新实现：Laya 推理 + 单腿兜底）。两条路径在 `tierClassifyPromise`
+          // 这一层并轨（`Promise<ClassifyDirectRaceResult | L2ChainResult>`），
+          // 由下游消费位（§6 engine checklist 8 项）按 effectiveComplexity 判
+          // 生效。回退 = 一行 env `COWORK_L2_CHAIN=race`（不影响 Stage2）。
+          const l2ChainMode = resolveL2ChainMode();
+          if (l2ChainMode === 'laya') {
+            // ─ 链路 B：Laya 推理 + 单腿兜底；不走 race 竞速 ──
+            // C3 影子 race：与 Laya 主路径**同一 tick** 火 off，主路径 settle 后
+            // 由台账写入入口处**有界等待** ~500ms 取回（不阻塞 turn）；影子部队
+            // 失败只是「本轮没有 shadow 字段」，但 turn 一定有 laya+兜底结果。
+            if (isL2ShadowRaceEnabled()) {
+              l2ShadowRaceStartedAtMs = Date.now();
+              l2ShadowRacePromise = classifyDirectComplexityRace({
+                prompt,
+                historyUserMessages: tierClassifyHistoryUserMessages,
+                skillContextHint,
+                port: classifyProxyPort,
+                model: tierClassifyModel,
+                extraBody: resolveClassifyExtraBody(),
+                timeoutMs: tierClassifyTimeoutMs,
+                // 与 race 调用同参——保持 race/laya 信息面对称（D8）。
+                pluginIndex: classifyPluginIndex,
+                availableModelIds: this.options.getAutoFailoverAvailableModelIds?.() ?? null,
+              }).catch((): ClassifyDirectRaceResult | null => null);
+            }
+            tierClassifyPromise = classifyDirectByLayaChain({
+              taskText: [
+                `任务：${prompt.trim().slice(0, 2000)}`,
+                // D8 信息面公平，与 race 同源。
+                ...(tierClassifyHistoryUserMessages.length > 0
+                  ? [`[历史用户消息] ${tierClassifyHistoryUserMessages.join(' | ').slice(0, 500)}`]
+                  : []),
+                ...(skillContextHint
+                  ? [`[会话环境 hint] ${skillContextHint.slice(0, 200)}`]
+                  : []),
+              ].join('\n'),
+              timeoutMs: readL2LayaTimeoutMs(),
+              deps: {
+                runLlmFallback: async () => {
+                  const fallbackStarted = Date.now();
+                  // 单腿兜底（与 direct 通道 Step 3 同形态——不调用 race）。
+                  const outcome = await classifyDirectComplexityOutcome({
+                    prompt,
+                    historyUserMessages: tierClassifyHistoryUserMessages,
+                    skillContextHint,
+                    port: classifyProxyPort,
+                    model: readL2LayaFallbackModel(),
+                    extraBody: resolveClassifyExtraBody(),
+                    timeoutMs: tierClassifyTimeoutMs,
+                    pluginIndex: classifyPluginIndex,
+                    // `ClassifyDirectComplexityOptions` 没有 `availableModelIds`
+                    // —— `this.options.getAutoFailoverAvailableModelIds?.()` 只
+                    // 由 race 调用使用。单腿兜底沿用原有 sender/server default。
+                  });
+                  return {
+                    classification: outcome.classification
+                      ? { complexity: outcome.classification.complexity }
+                      : null,
+                    failure: outcome.failure ?? null,
+                    model: readL2LayaFallbackModel(),
+                    latencyMs: Date.now() - fallbackStarted,
+                  };
+                },
+              },
+            });
+            tierClassifyModel = 'laya';
+          } else {
+            // Dual-model race (0914 领导评审#2): the fixed classifier must not
+            // be a single point of failure — a 429/slow tail on one leg is
+            // covered by the other. extraBody lets thinking-disable
+            // experiments run without code changes (§十#3).
+            tierClassifyPromise = classifyDirectComplexityRace({
+              prompt,
+              historyUserMessages: tierClassifyHistoryUserMessages,
+              skillContextHint,
+              port: classifyProxyPort,
+              model: tierClassifyModel,
+              extraBody: resolveClassifyExtraBody(),
+              timeoutMs: tierClassifyTimeoutMs,
+              // （2026-11-04 修复③：`skillIndex` 传参已删除 —— 技能索引不再下发，
+              // 见上面分类器块的摘除注释。）
+              // Phase 4：插件索引照常下发（插件链路是修复说明 §3.1 红线，逐字保留）。
+              // 窗口沿用同一个 CLASSIFY_WITH_SKILLS_TIMEOUT_MS —— 上面的放宽条件
+              // 已经把「只带插件索引」也算进去了。
+              pluginIndex: classifyPluginIndex,
+              // Catalog snapshot (2026-09-17): classifier legs retired
+              // server-side are chain-replaced instead of erroring every
+              // turn — same source the auto-failover candidate filter uses.
+              availableModelIds: this.options.getAutoFailoverAvailableModelIds?.() ?? null,
+            });
+          }
         }
       }
     }
@@ -9603,15 +9688,26 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
 
     if (tierClassifyPromise) {
       const race = await tierClassifyPromise;
+      // L2-chain（L2-chain·2026-11-10 拍板 P1–P5）：链路 B 的 classification 恒 null
+      //（D1），race 的 classification 是真实对象。下游所有消费位用
+      // effectiveComplexity——laya 臂由 L2ChainResult.complexity 填、race 臂由
+      // classification.complexity 填——避免 D1 把 B 臂当成「null」（分类
+      // 失败轮）误判。
       const classification = race.classification;
+      const effectiveComplexity: ValidComplexity | null = classification
+        ? classification.complexity
+        : ('complexity' in race ? race.complexity : null);
+      const isL2LayaResult = (r: ClassifyDirectRaceResult | L2ChainResult): r is L2ChainResult =>
+        typeof (r as L2ChainResult).source !== 'undefined';
+      const l2Chain: 'race' | 'laya' = isL2LayaResult(race) ? 'laya' : 'race';
       // B4/F5：race 可能整轮没发请求（两键全退役、无链补）—— failure 已带
       // transport-error；rule-hit 轮没有 failure，维持各自语义即可。
       if (race.model) tierClassifyModel = race.model;
       const classifyTookMs = tierClassifyRuleHit
         ? 0
         : (tierClassifyStartedAtMs ? Date.now() - tierClassifyStartedAtMs : 0);
-      const wantsStrongTier = classification
-        && (classification.complexity === 'complex' || classification.complexity === 'reasoning');
+      const wantsStrongTier = effectiveComplexity
+        && (effectiveComplexity === 'complex' || effectiveComplexity === 'reasoning');
       // null 兜底是并集（2026-09-23 用户报障，台账 0923）：分类器超时（null）
       // 时，「长任务形态」与会话上一轮实际跑的档位是两个独立信号，任一命中
       // 即升强档。上一轮档位的继承过去被 isShortAnaphoraShaped 的指代句式
@@ -9623,7 +9719,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // 自己就按 prompt 里的「短指代按历史提问的真实任务定档」判定，本地规则
       // 不该越权枚举用户会怎么说；分类器挂了才轮到保守继承，方向与 0913 §九
       // 一致（null + flash 是最差组合）。话题真切换时分类器成功即覆盖。
-      const nullInheritedVerdict = !classification && !tierClassifyRuleHit
+      // L2-chain：null 兜底同样按 effectiveComplexity 判空——链路 B 臂
+      // classification 恒 null，但 effectiveComplexity 可能有效（拿 Laya 或
+      // 兜底腿的真实结论），不应误当「分类失败」去读台账继承。
+      const nullInheritedVerdict = !effectiveComplexity && !tierClassifyRuleHit
         ? readLastRoutingVerdictBySession(sessionId)
         : null;
       // ── 2026-11-04 霍佳彤裁决（已被终裁⑤=B 取代）──────────────────────
@@ -9659,7 +9758,9 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // B4：上述否决位与继承臂的新鲜度门一起，已迁入 decideTurnTier（三通道共用）。
       const tierDecision = decideTurnTier({
         prompt,
-        l2Complexity: classification?.complexity ?? null,
+        // L2-chain：effectiveComplexity（不是 classification？.complexity）——
+        // laya 臂 classification 恒 null，不应让合并层当「分类失败」处理。
+        l2Complexity: effectiveComplexity,
         l1RuleHit: !!tierClassifyRuleHit,
         l1TierFloor: tierClassifyRuleHit?.tierFloor ?? null,
         l3Strong: longTaskShapeHit,
@@ -9673,13 +9774,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // 句式预门在 B1/B4 前后未变（era 快照可对拍）；legacyIsLongTaskShaped 是 era
       // 宽词表的独立重抄，不走 decideL3（那是 B3 的东西）。
       const routingChainMode = resolveRoutingChainMode();
-      const legacyInheritedVerdict = !classification && !tierClassifyRuleHit
+      const legacyInheritedVerdict = !effectiveComplexity && !tierClassifyRuleHit
         ? (anaphoraLedgerVerdict ?? readLastRoutingVerdictBySession(sessionId))
         : null;
       const legacyTierDecision = LEGACY_COMPUTE_MODES.has(routingChainMode)
         ? decideLegacyTurnTier({
             prompt,
-            l2Complexity: classification?.complexity ?? null,
+            // L2-chain：与合并层对齐—— P5 轴下一态，legacy 判定轴读的也是
+            // effectiveComplexity。B 臂分类 null 不应该让 legacy 认为分类失败。
+            l2Complexity: effectiveComplexity,
             inheritedClassification: legacyInheritedVerdict?.classification ?? null,
             inheritedTier: legacyInheritedVerdict?.tier ?? null,
             channel: 'engine',
@@ -9800,6 +9903,30 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // fallback row is strong). Fire-and-forget, write failures silent by
       // contract. Rule hits carry ruleId (Step 4) and zero latency — stats
       // exclude them from the model-latency quantiles.
+      // C3 影子 race 有界等待：主路径已 settle，race 主路成本已过去大半，~500ms
+      // 收尾多次跳次数极少；超时 null（与主路径 settle 同义的「影子未归」）。
+      let shadowRace: ClassifyDirectRaceResult | null = null;
+      let shadowRaceLatencyMs: number | null = null;
+      if (l2ShadowRacePromise) {
+        shadowRace = await Promise.race([
+          l2ShadowRacePromise,
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 500)),
+        ]);
+        if (shadowRace) {
+          shadowRaceLatencyMs = l2ShadowRaceStartedAtMs
+            ? Date.now() - l2ShadowRaceStartedAtMs
+            : null;
+        }
+      }
+      const shadowComplexity: ValidComplexity | null = shadowRace?.classification?.complexity ?? null;
+      const layaStrongEngine = effectiveComplexity === 'complex' || effectiveComplexity === 'reasoning';
+      const shadowStrongEngine = shadowComplexity === 'complex' || shadowComplexity === 'reasoning';
+      const l2ChainDivergent = shadowComplexity !== null && effectiveComplexity !== null
+        ? layaStrongEngine !== shadowStrongEngine
+        : false;
+      const l2ChainDivergence: 'laya-stronger' | 'race-stronger' | null = !l2ChainDivergent
+        ? null
+        : (layaStrongEngine ? 'laya-stronger' : 'race-stronger');
       appendRoutingLedgerEntry({
         ts: new Date().toISOString(),
         sessionId,
@@ -9808,9 +9935,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         input: {
           recentUserMessages: [...tierClassifyHistoryUserMessages, prompt].slice(-3),
         },
+        // L2-chain：与 direct 通道对齐——race 臂（或 rule 命中）写真实
+        // category/complexity；laya 臂用 'laya-tier-chain' 哨兵串 +
+        // effectiveComplexity；双挂/未分类轮 null。result 必须反映本轮
+        // 生效 complexity，否则统计侧会把 B 臂大量轮记成「分类失败」。
         result: classification
           ? { category: classification.category, complexity: classification.complexity }
-          : null,
+          : effectiveComplexity
+            ? { category: 'laya-tier-chain', complexity: effectiveComplexity }
+            : null,
         // Phase 3: 这轮升档目标按哪个维度排出（缺省 = 维度未参与；'general' = 参与
         // 了但 category 无对应维度）。两个写入点（本处与 main.ts direct 通道）必须
         // 同步，否则两通道口径漂移。
@@ -9822,15 +9955,26 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         // **direct 通道刻意不写这个字段**：direct 侧不下发插件索引，缺省即「未参与」
         // —— 与 skillId 同口径，别照着「两处必须同步」去补。
         pluginIds: classifyPluginIds,
-        nullReason: tierClassifyRuleHit
+        // L2-chain：按 effectiveComplexity（不是 classification）判 null ——
+        // race 臂等价于 classification；链路 B 的「分类失败」形态就是
+        // effectiveComplexity === null（双挂），与旧 classifyNullReason 的
+        // 窗口内/外二分口径兼容（classifyNullReason 自身只用 tookMs <
+        // timeoutMs 区分 thinking-tail）。
+        nullReason: tierClassifyRuleHit || effectiveComplexity !== null
           ? null
           : classifyNullReason(classification, classifyTookMs, tierClassifyTimeoutMs),
         // 2026-11-04 费用最小记账：本轮竞速实际发出的腿数（含全灭补跑腿）与单腿
         // 请求 body 字节数。三腿都计费、败腿 token 照付，但金额原本只能查服务商
         // 账单 —— 这两个字段把「每轮付几条腿的钱」变成台账可观测（分析文档 §2.4
         // 成本盲区）。缺省 = 规则层 0ms 路径（没发请求）。
-        raceLegs: race.legCount,
-        raceBodyBytes: race.bodyBytes,
+        // L2-chain：layaChain 没有 race legs / bodyBytes 的概念——其调用是
+        // systemone 单点 + 单腿兜底，不沿用 race 计费字段；这两个 race 费用
+        // 字段只在 race 臂行出现，laya 臂由 layaLatencyMs / fallbackApplied /
+        // layaFallbackComplexity 等字段表达真实代价。
+        ...(l2Chain === 'race' && 'legCount' in race ? {
+          raceLegs: (race as ClassifyDirectRaceResult).legCount,
+          raceBodyBytes: (race as ClassifyDirectRaceResult).bodyBytes,
+        } : {}),
         model: tierClassifyModel,
         tookMs: classifyTookMs,
         tier: wantsStrongTierForTurn ? 'strong' : 'default',
@@ -9839,11 +9983,35 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         l3RuleId: l3Decision.ruleId ?? undefined,
         l3PolicyVersion: L3_POLICY_VERSION,
         l3Mode: l3Decision.mode,
+        // L2-chain（L2-chain）9 字段：laya 臂全字段；race 臂/规则命中轮不写。
+        ...(l2Chain === 'laya' && !tierClassifyRuleHit ? {
+          l2Chain: 'laya' as const,
+          layaComplexity: isL2LayaResult(race) && race.source === 'laya' && race.complexity !== 'reasoning'
+            ? race.complexity
+            : null,
+          layaLatencyMs: isL2LayaResult(race) ? race.latencyMs : null,
+          layaFallbackApplied: isL2LayaResult(race) ? race.fallbackApplied : false,
+          layaFallbackComplexity: isL2LayaResult(race) ? race.fallbackComplexity : null,
+          // C3 影子 race：laya 主路径起跑同一 tick fire-and-forget + 台账写入
+          // 入口处 ~500ms 有界等待；本轮 race 影子 settle 用真实值，未归/超时
+          // 则三个字段全 null。
+          l2ChainDivergent,
+          l2ChainDivergence,
+          shadowRaceComplexity: shadowComplexity ?? null,
+          shadowRaceLatencyMs,
+          shadowRaceLegCount: shadowRace?.legCount ?? null,
+          // P0 修正：routingPolicyVersion 不再覆写「l1-l3-v3」——B 臂行语义版本仍是
+          // l1-l3-v3（判档合并层未变）；实验轴标签由 l2Chain='laya' 独担，避免 B 臂
+          // 行被现行 l1-l3-v3 统计管道漏统计（Step 3 #3 拍板）。
+        } : {}),
         ...buildTierLedgerFields({
           decision: tierDecision,
           l1RuleHit: !!tierClassifyRuleHit,
           l1TierFloor: tierClassifyRuleHit?.tierFloor ?? null,
-          hasClassification: !!classification,
+          // L2-chain：hasClassification 用 effectiveComplexity 判「拿到了有效
+          // complexity」，不是「classification 对象不为 null」——laya 臂
+          // classification 恒 null 但 effectiveComplexity 可能有效。
+          hasClassification: effectiveComplexity !== null,
           l2Failure: race.failure ?? null,
           pluginIssue: classification?.pluginIssue ?? null,
           l3: l3Decision,

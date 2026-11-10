@@ -242,7 +242,9 @@ export type RoutingLedgerEntry = {
   upgradeTrail?: RoutingLedgerUpgrade[];
 
   // ───────────────────────────────────────────────────────────────────────
-  // L2-chain (T7)：L1 → L2 → L3 主链路里的 L2 实现层对照（race vs laya）。
+  // L2-chain（L2 实现层对照 · 2026-11-10 拍板 P1–P5）：L1 → L2 → L3 主链路里
+  // 的 L2 实现层对照（race vs laya）。前缀「L2-chain」独立承担轴标签——避免与
+  // Stage2 灰度相关字段的「T7」撞号（见 layaTierChain.ts 顶部说明）。
   // 与上方 T3 的「legacyTier/nextTier」**并立但不混用**：那是判定语义轴
   // （裁决⑥），本组字段是 L2 实现层轴（裁决⑫ workload 之后的 Laya 实验）。
   // P5 之后 T3 字段（legacyTier/nextTier/chainDivergent）已停产，本组是
@@ -285,8 +287,12 @@ export type RoutingLedgerEntry = {
   l2ChainDivergence?: 'laya-stronger' | 'race-stronger' | null;
 };
 
-/** L2-chain 台账语义版本（v2.1 §五：不动 ROUTING_POLICY_VERSION）。 */
-export const L2_CHAIN_POLICY_VERSION = 'l2-chain-v1' as const;
+/**
+ * L2-chain 台账语义版本（v2.1 §五：不动 ROUTING_POLICY_VERSION）。
+ * **单源在 `layaTierChain.ts`**，这里仅 re-export 给 main/adapter 用
+ * （routingLedger 不持有定义，版本升级只改一处，杜绝双份漂移）。
+ */
+export { L2_CHAIN_POLICY_VERSION } from './layaTierChain';
 
 const MAX_SLICE_BYTES = 5 * 1024 * 1024;
 const KEEP_SLICES = 10;

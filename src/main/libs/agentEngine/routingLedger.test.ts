@@ -418,7 +418,7 @@ describe('B5 补口：effectiveModel / l1RuleId / l1HistorySource 台账字段',
   });
 });
 
-describe('L2-chain（T7）：layaChain/race 对照字段', () => {
+describe('L2-chain（L2 实现层对照）：layaChain/race 对照字段', () => {
   const file = () => path.join(tmpRoot, 'userData', 'routing-ledger');
   const lastRow = () => {
     const lines = fs.readFileSync(path.join(file(), fs.readdirSync(file())[0]), 'utf8').trim().split('\n');

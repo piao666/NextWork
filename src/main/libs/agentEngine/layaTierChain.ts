@@ -1,6 +1,6 @@
 /**
  * L2 链路 B（layaChain）：把 L1 → L2 → L3 主链路里的 L2 双模型竞速替换为
- * 「Laya 推理 + 单 LLM 兜底」，与现行 race 链做影子对照（T7/l2-chain）。
+ * 「Laya 推理 + 单 LLM 兜底」，与现行 race 链做影子对照（L2-chain）。
  *
  * 纪律来源：《L2改造修订计划v2_20261110》v2.1 §一～§九（P0–P5 拍板落定）：
  *  - P4 `COWORK_L3_MODE=strict`（本文件不直接消费，但整个实验依赖此前提）；
@@ -40,14 +40,14 @@ export const L2_LAYA_ENDPOINT_ENV = 'COWORK_L2_LAYA_ENDPOINT' as const;
 export const L2_LAYA_MODEL_ENV = 'COWORK_L2_LAYA_MODEL' as const;
 export const L2_LAYA_API_KEY_ENV = 'COWORK_L2_LAYA_API_KEY' as const;
 export const L2_LAYA_FALLBACK_MODEL_ENV = 'COWORK_L2_LAYA_FALLBACK_MODEL' as const;
+export const L2_CHAIN_POLICY_VERSION = 'l2-chain-v1' as const;
+
 export const L2_LAYA_TIMEOUT_ENV = 'COWORK_L2_LAYA_TIMEOUT_MS' as const;
 
 /** Stage2 端点（D6 缺省回退）—— 只读使用，不改写。 */
 const STAGE2_ENDPOINT_ENV = 'NEXTWORK_LAYA_ACTIVE_ENDPOINT' as const;
 const STAGE2_MODEL_ENV = 'NEXTWORK_LAYA_ACTIVE_MODEL' as const;
 const STAGE2_API_KEY_ENV = 'NEXTWORK_LAYA_ACTIVE_API_KEY' as const;
-
-export const L2_CHAIN_POLICY_VERSION = 'l2-chain-v1' as const;
 
 export const DEFAULT_L2_LAYA_TIMEOUT_MS = 2000;
 export const DEFAULT_L2_LAYA_FALLBACK_MODEL = 'ic-model';
@@ -208,7 +208,11 @@ export function parseL2LayaTierDecision(
   if (typeof choice !== 'string' || !choice.trim()) {
     return invalid('invalid');
   }
-  let value = choice.trim().toLowerCase();
+  // 严格相等（与 Stage2 `parseLayaActiveDecision` 同口径）：criteria 三档是
+  // 常量，网关协作本来就该返回原 case；不做 toLowerCase 宽容（一致 P1 修复，
+  // 2026-11-10 双轴口径对齐）。仅做 trim + 'reasoning' → 'complex' 容错（裁决⑫，
+  // 独立回归用例见 layaTierChain.test.ts）。
+  let value = choice.trim();
   // 容错：网关若返回 'reasoning'（criteria 之外），按 D 拍板映射 'complex'。
   if (value === 'reasoning') value = 'complex';
   if (!isValidComplexity(value) || value === 'reasoning') {
@@ -386,6 +390,13 @@ export async function classifyDirectByLayaChain(input: {
 
   // Laya invalid/timeout/http_error/not_ready → 单腿兜底，不走 race。
   const fb = await input.deps.runLlmFallback();
+  // P0 修正（2026-11-10 拍板）：双挂时 `failure` 记**Laya 的原始失败态**——
+  // 由 Laya 决策的 status 推（toL2Failure），不取 fb.failure。
+  // 理由：本字段是 L2 分类器在台账 `l2Status` 上的唯一签名，若记兜底腿的
+  // outcome.failure（transport-error 居多），laya 的真因（timeout 居多）就
+  // 完全被覆盖，复盘无法分辨「Laya 不响应」与「Laya 响应但兜底腿挂」。
+  // 兜底腿自己的 failure 已通过其延迟 / 是否给出 classification 在
+  // fallbackApplied / fallbackComplexity / complexity 三字段联合表达。
   return {
     classification: null,
     complexity: fb.classification?.complexity ?? null,
@@ -393,7 +404,7 @@ export async function classifyDirectByLayaChain(input: {
     fallbackComplexity: fb.classification?.complexity ?? null,
     model: fb.model,
     source: 'llm_fallback',
-    failure: fb.classification ? null : fb.failure ?? toL2Failure(decision.status),
+    failure: fb.classification ? null : toL2Failure(decision.status),
     latencyMs: decision.latencyMs,
     modelLatencyMs: decision.modelLatencyMs,
   };

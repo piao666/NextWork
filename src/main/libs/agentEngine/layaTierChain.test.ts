@@ -172,9 +172,13 @@ describe('parseL2LayaTierDecision · strict 三档白名单', () => {
   });
 
   it('大小写 trim 归一', () => {
-    const d = parseL2LayaTierDecision(wrap('  Medium '));
-    expect(d.status).toBe('valid');
-    expect(d.complexity).toBe('medium');
+    // P1 修正（2026-11-10）：与 Stage2 parser 严格相等对齐——大小写必须原样，
+    // 不做 toLowerCase 宽容。仅 trim 宽容（兼容网关偶发空格）。'reasoning'
+    // 容错保留（裁决⑫）。
+    expect(parseL2LayaTierDecision(wrap('  Medium ')).status).toBe('invalid');
+    expect(parseL2LayaTierDecision(wrap(' medium ')).complexity).toBe('medium');
+    expect(parseL2LayaTierDecision(wrap('Medium')).status).toBe('invalid');
+    expect(parseL2LayaTierDecision(wrap('MEDIUM')).status).toBe('invalid');
   });
 
   it('criteria 外字符串 → invalid', () => {
