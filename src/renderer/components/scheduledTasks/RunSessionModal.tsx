@@ -246,12 +246,15 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
     () => (runStartedAt ? Date.parse(runStartedAt) : null),
     [runStartedAt],
   );
-  // runId 缺席（引擎台账 task_runs 的 detail.runId 在自动轮恒为 null，2026-11-09
-  // b5cf3031 报障实测）时从 sessionKey 的 run 段提取 —— 它与消息 metadata 里
+  // 一级锚的 run 身份优先从 sessionKey 的 run 段提取 —— 它与消息 metadata 里
   // openclawCronRunSessionKey 的 run 段是同一个 UUID（那一轮的 isolated run
-  // sessionId），一级锚定照样能命中。
+  // sessionId），一定能对上切片的 `:run:<id>` 后缀。台账 runId（detail.runId）
+  // 只能兜底：自动轮它恒为 null（2026-11-09 b5cf3031 报障实测）；手动轮它是
+  // `manual:<jobId>:<ts>:<seq>` 形态（1130 周报报障台账实证），与切片锚的 UUID
+  // 后缀永不匹配——若让它优先，手动轮永远锚不中、落时间戳兜底。两段都缺席时
+  // 整个交给切片函数的时间锚（runId=null）。
   const effectiveRunId = useMemo(
-    () => runId ?? (sessionKey ? extractOpenClawCronRunIdFromSessionKey(sessionKey) : null),
+    () => (sessionKey ? extractOpenClawCronRunIdFromSessionKey(sessionKey) : null) ?? runId,
     [runId, sessionKey],
   );
   const slicedMessages = useMemo(

@@ -145,6 +145,12 @@ const RETAINED_PATCHES = [
   'openclaw-workspace-setup-recovery.patch',
   'openclaw-write-noop-no-terminate.patch',
   'zz-openclaw-channel-scheduling-authority.patch',
+  // 2026-11-10（Intel 测试机 wutata，1130 周报报障）：双运行时树分裂——主会话沿
+  // 用 legacy home 绝对路径写 memory，write 的 recursive mkdir 静默复活死树，cron
+  // workspace-memory 只读活树。resolveToCwd 统一重定向全部 session 文件工具。
+  // 必须 `zz-` 前缀：动的是 openclaw-write-noop-no-terminate.patch 改过的同一片
+  // write.ts 区域（no-op 分支/resolveWriteDetails 的报路径），得叠加在它之后。
+  'zz-openclaw-legacy-home-path-redirect.patch',
   // 2026-10-30：历史扫描改成「窗口内 ≥3 会话调用过的技能 → 反查那些会话」。
   // 必须是 `zz-` 前缀 —— 它改的正是 openclaw-skill-history-scan-usage-gate 与
   // openclaw-skill-workshop-create-name-alias 动过的同一批文件，得叠加在它们之后。

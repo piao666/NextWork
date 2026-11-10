@@ -2326,6 +2326,49 @@ v20260801StrongPatchValidators['openclaw-413-context-overflow-classification.pat
   },
 ];
 
+// 2026-11-10（Intel 测试机 wutata，1130 周报报障）：双运行时树分裂——钉钉主会话
+// 沿用 legacy home 时代的绝对路径写 memory 日记，write 的 recursive mkdir 静默复活
+// 死树，而 cron workspace-memory 注入只读活树（openclaw-8.1），当天日记落死树、
+// 周报 cron 轮看不见 → 周一发的还是上周周报。resolveToCwd 统一重定向覆盖全部
+// session 文件工具（read/write/edit/find/grep/ls）；write 结果消息仅在实际发生
+// 重定向时回显活树路径，让下一轮自愈。zz- 前缀：必须排在
+// openclaw-write-noop-no-terminate.patch（动过 write.ts 同一区域）之后。
+v20260801StrongPatchValidators['zz-openclaw-legacy-home-path-redirect.patch'] = [
+  {
+    file: 'src/agents/sessions/tools/path-utils.ts',
+    snippets: [
+      // 回退 = 重定向函数整个消失，所有文件工具回到「绝对路径原样透传」。
+      'export function redirectLegacyHomePath(',
+      'return redirectLegacyHomePath(resolveToCwdLiteral(filePath, cwd));',
+      // OPENCLAW_HOME 未设置（上游 CLI 用法）必须 pass-through，上游兼容性防线。
+      'if (!home || !isAbsolute(home)) {',
+    ],
+  },
+  {
+    file: 'src/agents/sessions/tools/write.ts',
+    snippets: [
+      // 回显修复回退 = reportedPath 消失，模型下一轮继续抄死树路径。
+      'const reportedPath =',
+      'absolutePath !== resolveToCwdLiteral(path, cwd) ? absolutePath : path',
+    ],
+  },
+  {
+    // 配套断言：重定向语义（死树→活树、活树/无关树不动、无 OPENCLAW_HOME 透传）
+    // 与 write 端到端（落盘活树 + 回显活树路径 + 死树不复活）回退时测试即红。
+    file: 'src/agents/sessions/tools/path-utils.test.ts',
+    snippets: [
+      'describe("redirectLegacyHomePath (LobsterAI legacy home adoption)"',
+      'rewrites absolute paths under the legacy home into the live home',
+    ],
+  },
+  {
+    file: 'src/agents/sessions/tools/write.test.ts',
+    snippets: [
+      'redirects a legacy-home absolute path to the live home and reports the live path',
+    ],
+  },
+];
+
 const strongPatchValidators = openclawVersion === 'v2026.8.1'
   ? v20260801StrongPatchValidators
   : legacyStrongPatchValidators;

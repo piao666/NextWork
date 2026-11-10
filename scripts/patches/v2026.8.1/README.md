@@ -2164,3 +2164,42 @@ exact-id 路径永远 miss（单测实测过）。错误文本保留原始 needl
 
 **退役条件**：算法/prompt 团队把技能文本里的旧 id 与 SKILL.md 的风格选项数
 改对后，B 的别名词表可缩（技能不再产旧 id 时）；上游描述自带 shell 声明时删 C。
+
+## legacy home 绝对路径统一重定向：死树不再被 write 复活（1110）
+
+`zz-openclaw-legacy-home-path-redirect.patch`（Intel 测试机 wutata，1130 周报
+报障定案）。双运行时树分裂：桌面端给每代 runtime 独立 home
+（`OPENCLAW_HOME=<userData>/openclaw-8.1`），启动时 legacy home adoption 把
+6.1 时代的共享目录（`<userData>/openclaw`）收编一次。但长寿命 IM 会话的
+工具调用历史跨过这次切换——模型照抄旧绝对路径
+`/…/NextWorkTest/openclaw/state/workspace-main/memory/2026-11-09.md` 写日记，
+write 的 recursive mkdir 把死树原地复活、写「成功」，而一切读方（cron
+workspace-memory 注入等）只看活树 `openclaw-8.1/`。现场后果：11-09 当天日记
+落死树，18:52 周报 cron 轮注入的 memory 最新只到 11-06，模型在「本周无数据 +
+上周有完整数据」下发了上周（11/2-11/6）周报。
+
+**修法**：`sessions/tools/path-utils.ts` 新增 `redirectLegacyHomePath`（绝对
+路径落在 legacy home 前缀内 → 重写到活 home；`OPENCLAW_HOME` 未设置时上游
+CLI 用法纯透传），并从 `resolveToCwd` 调用——它是 read/write/edit/find/
+grep/ls 全部 session 文件工具的公共解析口，读写从此始终同一棵树。前缀比较是
+`legacy + 分隔符` 的整串相等，活树 `openclaw-8.1` 天然不中（下一个分隔位
+不同）；win32/darwin 大小写不敏感。配套导出 `resolveToCwdLiteral`（不重定向
+的解析），write 工具仅在实际发生重定向时用活树路径回显结果消息
+（`reportedPath`），让模型下一轮自愈到正确路径；其余调用保持原样回显旧行为。
+
+**排序**：必须 `zz-` 前缀——它改写 `openclaw-write-noop-no-terminate.patch`
+动过的同一片 write.ts 区域（no-op 分支与 `resolveWriteDetails` 的报路径），
+得叠加在其后。
+
+**验证**：`path-utils.test.ts` 新增 5 条重定向用例（死树→活树、活树/无关树
+不动、无 env 透传、resolveToCwd 串联）、`write.test.ts` 新增 1 条端到端
+（落盘活树 + 回显活树路径 + 死树 ENOENT），两文件 76 过 2 skip；应用器
+patch 全 skip、sentinel 全过；`v20260801UpgradeDecisions` 集合相等测试同步
+登记。App 侧配套（同一定案、非本 patch）：`RunSessionModal` 的切片锚优先从
+sessionKey 提取 run UUID——手动轮台账 `detail.runId` 是
+`manual:<jobId>:<ts>:<seq>` 形态，与切片一级锚的 UUID 后缀永不匹配。
+
+**生效条件**：改的是引擎源码 → 必须重建 runtime（`openclaw:runtime:*`）并
+重启引擎。
+**退役条件**：上游自带 legacy home 重定向（或桌面端不再存在双树并存格局）
+时删掉本 patch。

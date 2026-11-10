@@ -25,7 +25,7 @@ import {
   withFileMutationQueueKeyResolution,
 } from "./file-mutation-queue.js";
 import { type PersistedFileStat, verifyPersistedUtf8File } from "./file-write-verification.js";
-import { resolveToCwd } from "./path-utils.js";
+import { resolveToCwd, resolveToCwdLiteral } from "./path-utils.js";
 import {
   invalidArgText,
   normalizeDisplayText,
@@ -542,6 +542,14 @@ export function createWriteToolDefinition(
       void onUpdate;
       void ctx;
       const absolutePath = resolveToCwd(path, cwd);
+      // LobsterAI: report the redirected path back to the model, but ONLY
+      // when the legacy-home redirect actually fired. Sessions whose history
+      // predates the adoption keep copying those dead-tree absolute paths;
+      // echoing them verbatim keeps the loop alive, while echoing the
+      // live-tree path the write landed on lets the next turn self-heal.
+      // Every other call keeps the legacy behavior of echoing the raw arg.
+      const reportedPath =
+        absolutePath !== resolveToCwdLiteral(path, cwd) ? absolutePath : path;
       const dir = dirname(absolutePath);
       const queueKey = resolveFileMutationQueueKey(absolutePath, ops.resolveQueueKey, signal);
       return withFileMutationQueueKeyResolution(queueKey, async () => {
@@ -566,12 +574,21 @@ export function createWriteToolDefinition(
         // `noProgress` and warns through argument_churn without blocking the call.
         if (precheck.state === "same") {
           return {
-            ...textResult(`No changes made to ${path}. The file already has identical content.`, {
-              changed: false,
-            } satisfies WriteToolDetails),
+            ...textResult(
+              `No changes made to ${reportedPath}. The file already has identical content.`,
+              {
+                changed: false,
+              } satisfies WriteToolDetails,
+            ),
           };
         }
-        const details = await resolveWriteDetails({ absolutePath, content, ops, path, precheck });
+        const details = await resolveWriteDetails({
+          absolutePath,
+          content,
+          ops,
+          path: reportedPath,
+          precheck,
+        });
         try {
           await ops.mkdir(dir);
           if (signal?.aborted) {
@@ -583,17 +600,17 @@ export function createWriteToolDefinition(
           }
           if (!(await verifyPersistedUtf8File(absolutePath, content, ops))) {
             throw new Error(
-              `Write verification failed for ${path}: the persisted regular file does not match the requested content. Inspect the target and retry.`,
+              `Write verification failed for ${reportedPath}: the persisted regular file does not match the requested content. Inspect the target and retry.`,
             );
           }
-          return successfulWriteResult(path, content, details);
+          return successfulWriteResult(reportedPath, content, details);
         } catch (error: unknown) {
           const recovered = await recoverSuccessfulWrite({
             absolutePath,
             content,
             error,
             ops,
-            path,
+            path: reportedPath,
             precheck,
             details,
             signal,
