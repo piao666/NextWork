@@ -5002,6 +5002,16 @@ const getCoworkEngineRouter = () => {
               resolveAgentDefaultWorkingDirectory(agentId) || os.homedir(),
             resolveJobName: jobId => getCronJobService().getJobNameSync(jobId),
             resolveJobDelivery: jobId => getCronJobService().getJobDeliverySync(jobId),
+            // 切换 cron 投递渠道时旧会话被 reclaim 删除 —— 主进程发起的写入要
+            // 自己推 `cowork:sessions:changed`（渲染侧列表唯一的刷新入口），
+            // 否则侧边栏留着死条目、点进去 not found（2026-11-09 现场）。
+            notifySessionsRemoved: (sessionIds: string[]) => {
+              for (const win of BrowserWindow.getAllWindows()) {
+                if (!win.isDestroyed()) {
+                  win.webContents.send(CoworkIpcChannel.SessionsChanged, { sessionIds });
+                }
+              }
+            },
           });
           openClawRuntimeAdapter.setChannelSessionSync(channelSessionSync);
         }
@@ -15747,6 +15757,15 @@ if (sessionAgentId !== 'main') {
     ensureCronTaskModelRunnable: async (jobId: string) => {
       const result = await applyCronModelFallback({ jobId, fallbackModelRef: '' });
       return { switchedTo: result.action === 'switched' ? result.modelRef : null };
+    },
+    // 微信换绑对账：读引擎 state 的 openclaw-weixin 账号索引（见 handlers 的
+    // repairWeixinReboundDeliveryAccount——2026-11-09 换绑后 cron 投递全灭的根因）。
+    getOpenClawEngineStateDir: () => {
+      try {
+        return getOpenClawEngineManager().getStateDir();
+      } catch {
+        return null;
+      }
     },
   };
   registerScheduledTaskHandlers(scheduledTaskHandlerDeps);
