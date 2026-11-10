@@ -2,7 +2,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { afterEach, describe, expect, test } from 'vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
+
+// anthropic 分支会查 OpenClaw 模型目录（openclawModelCatalog → electron app），
+// vitest 环境里没有 electron，mock 掉以免 TypeError。
+vi.mock('electron', () => ({
+  app: { isPackaged: false, getAppPath: () => '/mock' },
+}));
 
 import {
   OpenClawApi,
@@ -445,6 +451,75 @@ describe('buildProviderSelection — DeepSeek DSML compat', () => {
     expect(buildModel('qwen3.6-flash')?.compat?.thinkingFormat).toBeUndefined();
     // deepseek-reasoner/r1 可能挂在用户自带 provider 上，不动它们的 thinking 语义。
     expect(buildModel('deepseek-reasoner')?.compat?.thinkingFormat).toBeUndefined();
+  });
+});
+
+describe('buildProviderSelection — custom provider OpenAI baseUrl /v1 补齐（1103）', () => {
+  const buildCustom = (baseURL: string, apiType: 'anthropic' | 'openai' = 'openai') => buildProviderSelection({
+    apiKey: 'test-key',
+    baseURL,
+    modelId: 'glm-5.3-flash',
+    apiType,
+    providerName: 'custom_1',
+  });
+
+  // 1103 线上事故：maas.com.cn 不带 /v1 时引擎侧 OpenAI SDK 拼出
+  // /chat/completions 命中网站首页（HTML），报 Connection error 被归类为
+  // timeout；界面「测试连接」会自动补 /v1，于是测试通了、对话超时。
+  test('appends /v1 when the custom OpenAI base URL has no version segment', () => {
+    expect(buildCustom('https://model-api.maas.com.cn').providerConfig.baseUrl)
+      .toBe('https://model-api.maas.com.cn/v1');
+    expect(buildCustom('https://gw.example.com/').providerConfig.baseUrl)
+      .toBe('https://gw.example.com/v1');
+    expect(buildCustom('https://gw.example.com/api').providerConfig.baseUrl)
+      .toBe('https://gw.example.com/api/v1');
+  });
+
+  test('keeps an explicit version segment and does not double-append', () => {
+    expect(buildCustom('https://api.example.com/v1').providerConfig.baseUrl)
+      .toBe('https://api.example.com/v1');
+    expect(buildCustom('https://api.example.com/v2/').providerConfig.baseUrl)
+      .toBe('https://api.example.com/v2');
+  });
+
+  // Anthropic 客户端自己拼 /v1/messages，配置必须存不带 /v1 的根地址，
+  // 否则运行时变成 /v1/v1/messages（引擎 onboard-custom-config.ts 的注释）。
+  test('does not append /v1 for anthropic-format custom providers', () => {
+    expect(buildCustom('https://model-api.maas.com.cn', 'anthropic').providerConfig.baseUrl)
+      .toBe('https://model-api.maas.com.cn');
+  });
+
+  // 内置 provider 指向第三方 OpenAI 兼容网关时同样补 /v1（用户把 deepseek
+  // 改指到 maas.com.cn 的场景，与 custom_N 是同一个不一致）。
+  test('appends /v1 for built-in providers pointed at third-party OpenAI gateways', () => {
+    const sel = buildProviderSelection({
+      apiKey: 'test-key',
+      baseURL: 'https://model-api.maas.com.cn',
+      modelId: 'deepseek-chat',
+      apiType: 'openai',
+      providerName: ProviderName.DeepSeek,
+    });
+    expect(sel.providerConfig.baseUrl).toBe('https://model-api.maas.com.cn/v1');
+  });
+
+  // 豁免面：本地回环（ollama/lm-studio 存量配置）与已带版本段的地址不动。
+  test('leaves loopback and versioned base URLs untouched', () => {
+    const sel = buildProviderSelection({
+      apiKey: 'test-key',
+      baseURL: 'http://localhost:11434',
+      modelId: 'llama4',
+      apiType: 'openai',
+      providerName: ProviderName.Ollama,
+    });
+    expect(sel.providerConfig.baseUrl).toBe('http://localhost:11434');
+    const sel2 = buildProviderSelection({
+      apiKey: 'test-key',
+      baseURL: 'https://qianfan.baidubce.com/v2',
+      modelId: 'ernbot',
+      apiType: 'openai',
+      providerName: 'custom_1',
+    });
+    expect(sel2.providerConfig.baseUrl).toBe('https://qianfan.baidubce.com/v2');
   });
 });
 

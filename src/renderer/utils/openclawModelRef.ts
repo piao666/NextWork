@@ -26,6 +26,22 @@ export function toOpenClawModelRef(model: ModelRefInput): string {
   return `${resolveModelOpenClawProviderId(model)}/${model.id}`;
 }
 
+/**
+ * 自定义 provider（custom_N）的 model ref。引擎侧对未注册 provider name 的
+ * openClawProviderId 兜底就是 name 本身，所以 ref 的 provider 段与 provider key
+ * 同形（`custom_0/maas-model`）。这类 ref 的归属靠用户配置、不随服务端清单变化，
+ * 「清单里解析不到」不等于「已失效」—— 主进程侧 isRetiredServerModelRef（coworkAutoFailover.ts）
+ * 早有同款纪律：只认 lobsterai-server/ 前缀，注释明确「裸 id 可能属于自定义
+ * provider……不动它」。renderer 的失效判定（CoworkPromptInput 自愈 effect）需要
+ * 同一份豁免。
+ */
+export function isCustomProviderModelRef(modelRef: string): boolean {
+  const normalizedRef = modelRef.trim();
+  const slashIndex = normalizedRef.indexOf('/');
+  if (slashIndex <= 0) return false;
+  return normalizedRef.slice(0, slashIndex).startsWith('custom_');
+}
+
 export function matchesOpenClawModelRef(
   modelRef: string,
   model: ModelRefInput,

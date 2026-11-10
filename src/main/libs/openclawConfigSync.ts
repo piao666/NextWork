@@ -1506,6 +1506,34 @@ const isLoopbackProviderBaseUrl = (rawBaseUrl: string): boolean => {
   }
 };
 
+/**
+ * 1103：OpenAI 兼容地址缺版本段（/v1）时补上。
+ * 引擎侧 OpenAI SDK 只在 baseUrl 后拼 /chat/completions（/responses），
+ * 不补版本段；而界面「测试连接」（buildOpenAICompatibleChatCompletionsUrl /
+ * buildOpenAIResponsesUrl）会自动补 /v1——两边行为不一致导致「测试通了、
+ * 对话超时」：maas.com.cn 不带 /v1 返回的是 HTML 首页，SDK 报 Connection error
+ * 被归类为 timeout。判据与界面对齐：URL 末尾没有 /v<digit> 版本段就补 /v1。
+ * 豁免三类，与界面/本地场景对齐：
+ *  - anthropic 格式不补（Anthropic 客户端自己拼 /v1/messages，配置存不带
+ *    /v1 的根地址，见引擎 onboard-custom-config.ts 的注释）；
+ *  - Copilot 不补（界面侧明确特判，githubcopilot.com 的 /chat/completions
+ *    就在根路径上）；
+ *  - Gemini 型地址不补（要走 /v1beta/openai 前缀，由各 descriptor 自己归一）；
+ *  - 本地回环不补（ollama/lm-studio 等本地网关的存量配置路径不受影响）。
+ */
+const appendOpenAiVersionPath = (rawBaseUrl: string): string => {
+  const normalized = rawBaseUrl.trim().replace(/\/+$/, '');
+  if (
+    !normalized
+    || /\/v\d+$/.test(normalized)
+    || /generativelanguage\.googleapis\.com/i.test(normalized)
+    || isLoopbackProviderBaseUrl(normalized)
+  ) {
+    return normalized;
+  }
+  return `${normalized}/v1`;
+};
+
 const shouldUseEnvProxyForProviderBaseUrl = (rawBaseUrl: string): boolean => (
   isSystemProxyEnabled() && !isLoopbackProviderBaseUrl(rawBaseUrl)
 );
@@ -1924,6 +1952,16 @@ export const buildProviderSelection = (options: {
   // base URL to the corresponding OpenAI-compatible endpoint.
   if (api === 'openai-completions' && options.apiType === 'anthropic' && isDashScopeUrl(baseUrl)) {
     baseUrl = rewriteDashScopeAnthropicToOpenAI(baseUrl);
+  }
+  // 1103：OpenAI 兼容地址缺 /v1 时补上（见 appendOpenAiVersionPath 的块注释）。
+  // 覆盖 custom_N 与被用户改指到第三方 OpenAI 兼容网关的内置 provider（如
+  // deepseek→maas.com.cn）——两边是同一个「界面测试补 /v1、引擎不补」的不一致。
+  // 豁免（Copilot / Gemini 型 / 本地回环）在 appendOpenAiVersionPath 里判。
+  if (
+    (api === 'openai-completions' || api === 'openai-responses')
+    && providerName !== ProviderName.Copilot
+  ) {
+    baseUrl = appendOpenAiVersionPath(baseUrl);
   }
   const apiKey = descriptor.resolveApiKey
     ? descriptor.resolveApiKey({ apiKey: options.apiKey, providerName })
