@@ -295,15 +295,21 @@ export async function selectActiveSkillAfterShortlist(input: {
     fetchImpl: input.fetchImpl,
   });
   const adopted = decision.status === 'valid_skill' || decision.status === 'valid_none';
+  // 低置信回退门（2026-11-10）：valid 但 confidence 低于阈值 → 不采纳，回退取
+  // Native 真实结果。conf 缺失(null)不门控；阈值默认 0 = 行为与引入前一致。
+  const lowConfidence = adopted
+    && policy.minConfidence > 0
+    && decision.confidence !== null
+    && decision.confidence < policy.minConfidence;
   let selectedSkillId: string | null = null;
   let native: SkillRoutingTrace['native_stage2'] = { ...baseTrace.native_stage2 };
-  if (adopted) {
+  if (adopted && !lowConfidence) {
     selectedSkillId = decision.skillId;
   } else {
     // 回退纪律：采用 Native Stage2 的真实结果（其 null 即真实 null）。
     const fallback = await runNativeSafely();
     selectedSkillId = fallback.skillId;
-    native = { called: true, reason: fallback.ok ? decision.status : 'native_failed', selected: fallback.skillId, ms: fallback.ms };
+    native = { called: true, reason: fallback.ok ? (lowConfidence ? 'low_confidence' : decision.status) : 'native_failed', selected: fallback.skillId, ms: fallback.ms };
   }
   const trace: SkillRoutingTrace = {
     ...baseTrace,
@@ -314,7 +320,7 @@ export async function selectActiveSkillAfterShortlist(input: {
       confidence: decision.confidence,
       none_probability: decision.noneProbability,
       ms: decision.latencyMs,
-      fallback_reason: adopted ? null : decision.status,
+      fallback_reason: (adopted && !lowConfidence) ? null : (lowConfidence ? 'low_confidence' : decision.status),
     },
     native_stage2: native,
     final_filter: selectedSkillId ? [selectedSkillId] : [],

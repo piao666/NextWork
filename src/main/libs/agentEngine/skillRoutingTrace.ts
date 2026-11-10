@@ -27,8 +27,8 @@ export type SkillRoutingTrace = {
     confidence: number | null;
     none_probability: number | null;
     ms: number | null;
-    /** 非 null = 该轮回退到了 Native Stage2 的原因。 */
-    fallback_reason: LayaActiveDecisionStatus | null;
+    /** 非 null = 该轮回退到了 Native Stage2 的原因（含低置信门控 'low_confidence'）。 */
+    fallback_reason: LayaActiveDecisionStatus | 'low_confidence' | null;
   };
   native_stage2: {
     called: boolean;

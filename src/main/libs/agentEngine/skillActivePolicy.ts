@@ -27,6 +27,7 @@ const ENV = {
   internalOnly: 'NEXTWORK_LAYA_ACTIVE_INTERNAL_ONLY',
   whitelistVersion: 'NEXTWORK_LAYA_ACTIVE_WHITELIST_VERSION',
   skillIdAllowlist: 'NEXTWORK_LAYA_ACTIVE_SKILL_ID_ALLOWLIST',
+  minConfidence: 'NEXTWORK_LAYA_ACTIVE_MIN_CONFIDENCE',
 } as const;
 
 /**
@@ -67,6 +68,15 @@ export type SkillActivePolicy = {
   internalOnly: boolean;
   whitelistVersion: string;
   skillIdAllowlist: readonly string[];
+  /**
+   * 低置信回退门（2026-11-10 灰度 Day1 裁定）：valid 判定（skill 或 none）的
+   * confidence 低于该阈值时不采纳 Laya 结论，转回退取 Native Stage2 真实结果。
+   * 依据：离线 63 题评测 6 错中 5 错 + 今晨真实判错（转Excel→none conf0.34）全部
+   * 落在 conf<0.56 区间的"保守 none"模式；门控一次性消灭该模式，代价为低置信轮
+   * 多付一次 Stage2。默认 0 = 不启用（与引入前行为逐字一致）；conf 缺失(null)不
+   * 门控（宽松，避免误伤字段缺失的正常响应）。
+   */
+  minConfidence: number;
 };
 
 const parseBool = (raw: string | undefined, fallback: boolean): boolean => {
@@ -95,6 +105,10 @@ export function readSkillActivePolicy(
     skillIdAllowlist: allowlistRaw
       ? allowlistRaw.split(',').map((item) => item.trim().toLowerCase()).filter(Boolean)
       : DEFAULT_SKILL_ID_ALLOWLIST,
+    minConfidence: (() => {
+      const raw = Number(env[ENV.minConfidence]);
+      return Number.isFinite(raw) && raw > 0 && raw <= 1 ? raw : 0;
+    })(),
   };
 }
 

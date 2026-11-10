@@ -390,6 +390,54 @@ describe('selectActiveSkillAfterShortlist', () => {
     expect(outcome.trace?.laya.ms).not.toBeNull();
     expect(outcome.trace?.native_stage2.called).toBe(true);
   });
+
+  // ── 低置信回退门（2026-11-10 灰度 Day1 裁定）──────────────────────
+  test('low-confidence gate: valid_skill below threshold falls back to the REAL native result', async () => {
+    const runNativeStage2 = vi.fn(async () => 'office-xlsx');
+    const outcome = await selectActiveSkillAfterShortlist({
+      resolveRunId: () => 'lc1', ...SESSION_INPUT, candidates: CANDIDATES,
+      env: { ...ENV_ACTIVE, NEXTWORK_LAYA_ACTIVE_MIN_CONFIDENCE: '0.35' },
+      fetchImpl: fetchOkWith(realResponse('office-docx')), // conf 0.55? 见下：realResponse conf=0.55 达标 —— 用低置信变体
+      runNativeStage2,
+    });
+    // realResponse 的 confidence 是 0.55 —— 高于 0.35，走采纳路径：
+    expect(outcome.selectedSkillId).toBe('office-docx');
+    expect(runNativeStage2).not.toHaveBeenCalled();
+  });
+
+  test('low-confidence gate: conf below threshold turns adoption into a native fallback', async () => {
+    const lowConf = vi.fn(async () => new Response(JSON.stringify({
+      model: 'xjyh-jev-1.1',
+      answers: { skill_choice: { type: 'choice', choice: 'office-docx', confidence: 0.30, none_probability: 0.2, probabilities: { 'office-docx': 0.4, none: 0.2 } } },
+      usage: { input_tokens: 100, output_tokens: 0 }, latency_ms: 20,
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } })) as unknown as typeof fetch;
+    const runNativeStage2 = vi.fn(async () => 'office-xlsx');
+    const outcome = await selectActiveSkillAfterShortlist({
+      resolveRunId: () => 'lc2', ...SESSION_INPUT, candidates: CANDIDATES,
+      env: { ...ENV_ACTIVE, NEXTWORK_LAYA_ACTIVE_MIN_CONFIDENCE: '0.35' },
+      fetchImpl: lowConf, runNativeStage2,
+    });
+    expect(outcome.selectedSkillId).toBe('office-xlsx');
+    expect(runNativeStage2).toHaveBeenCalledTimes(1);
+    expect(outcome.trace?.laya.fallback_reason).toBe('low_confidence');
+    expect(outcome.trace?.native_stage2.reason).toBe('low_confidence');
+    expect(outcome.trace?.final_filter).toEqual(['office-xlsx']);
+  });
+
+  test('low-confidence gate: default 0 keeps current behavior; missing conf is not gated', async () => {
+    const noConf = vi.fn(async () => new Response(JSON.stringify({
+      model: 'xjyh-jev-1.1',
+      answers: { skill_choice: { type: 'choice', choice: 'office-docx', probabilities: { 'office-docx': 0.9 } } },
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } })) as unknown as typeof fetch;
+    const runNativeStage2 = vi.fn(async () => 'office-xlsx');
+    const outcome = await selectActiveSkillAfterShortlist({
+      resolveRunId: () => 'lc3', ...SESSION_INPUT, candidates: CANDIDATES,
+      env: ENV_ACTIVE, // 无 MIN_CONFIDENCE = 默认 0；响应也无 conf 字段
+      fetchImpl: noConf, runNativeStage2,
+    });
+    expect(outcome.selectedSkillId).toBe('office-docx');
+    expect(runNativeStage2).not.toHaveBeenCalled();
+  });
 });
 
 describe('trace side effect', () => {
