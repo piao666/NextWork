@@ -66,6 +66,22 @@ export const parseOpenClawCronSessionKey = (
   };
 };
 
+/**
+ * 从 run 级 cron sessionKey（`agent:<agent>:cron:<jobId>:run:<runId>`）里提取
+ * run 段。job 级 key（无 `:run:` 段）返回 null。
+ *
+ * 用途（2026-11-09 b5cf3031 报障）：引擎台账 task_runs 的 detail.runId 在自动轮
+ * 恒为 null（只有 manual 轮落值），run 行透传到渲染层的 runId 因此缺席，运行历史
+ * 弹窗的一级切片锚（`:run:${runId}` 后缀匹配）随之失效。但 run 行的 sessionKey
+ * （childSessionKey）带 run 段，且它与消息 metadata 里 openclawCronRunSessionKey
+ * 的 run 段是同一个 UUID（都是那一轮的 isolated run sessionId）——缺 runId 时从
+ * sessionKey 提取即可锚定。
+ */
+export const extractOpenClawCronRunIdFromSessionKey = (sessionKey: string): string | null => {
+  const runId = sessionKey.match(AGENT_CRON_SESSION_KEY_RE)?.[3]?.trim();
+  return runId || null;
+};
+
 export const isOpenClawCronSessionKey = (sessionKey: string): boolean => (
   parseOpenClawCronSessionKey(sessionKey) !== null
 );

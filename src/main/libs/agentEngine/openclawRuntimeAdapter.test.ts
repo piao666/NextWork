@@ -14300,7 +14300,7 @@ function createCronFetchStore(options: {
   };
 }
 
-test('fetchSessionByKey 对定时任务 run key 回到落库会话，不造 transient', async () => {
+test('fetchSessionByKey 对定时任务 job key 回到落库会话，不造 transient', async () => {
   const { persisted, store, getSession } = createCronFetchStore({
     byAttributedTaskId: 'im-session-1',
   });
@@ -14308,8 +14308,9 @@ test('fetchSessionByKey 对定时任务 run key 回到落库会话，不造 tran
   const request = vi.fn(async () => ({ messages: [{ role: 'user', content: 'hi' }] }));
   adapter.gatewayClient = { start: () => {}, stop: () => {}, request };
 
+  // job 级 key（不带 :run: 段）：本地归属优先（2026-11-06 场景原样保留）。
   const session = await adapter.fetchSessionByKey(
-    'agent:main:cron:job-english:run:run-1600',
+    'agent:main:cron:job-english',
   );
 
   // 拿到的必须是落库那一条：里面才有 system 报错，弹窗据此才能和列表行写成同一句话。
@@ -14321,6 +14322,81 @@ test('fetchSessionByKey 对定时任务 run key 回到落库会话，不造 tran
   expect(getSession).toHaveBeenCalledWith('im-session-1', 50);
   // 命中本地会话就不该再去问引擎 —— 一旦问了，chat.history 那份会盖掉真会话。
   expect(request).not.toHaveBeenCalled();
+});
+
+// ---------------------------------------------------------------------------
+// 2026-11-09 b5cf3031（钉钉私聊 / job e063ea24「发送英语口语对话」）：点运行历史
+// 15:20 那条，弹窗渲染出 10/16、11/06 到 11/09 各轮的大杂烩。根因：run 级 key
+// （`agent:<agent>:cron:<job>:run:<runId>`）也被「按 job 归属回落本地会话」劫持，
+// 拿回 IM 播报会话最近 50 条（多轮多天叠加）；而 runId 在引擎台账自动轮恒缺席、
+// 旧轮唤醒条又没有 openclawCronRunSessionKey，切片锚不中 → 整窗渲染。修法：run 级
+// key 先走 chat.history 拿那一轮的 isolated transcript；只有拿不到/全是引擎错误
+// 兜底文案（失败轮）才回落本地归属。
+// ---------------------------------------------------------------------------
+
+test('fetchSessionByKey 对 run key 优先引擎那一轮 transcript，不被本地 IM 会话劫持', async () => {
+  // 本地归属按 job 会命中 im-session-1（里面的消息全是别的轮次）——但 run 级 key
+  // 不该看它。
+  const { store } = createCronFetchStore({ byAttributedTaskId: 'im-session-1' });
+  const adapter = new OpenClawRuntimeAdapter(store as never, {});
+  const request = vi.fn(async () => ({
+    messages: [
+      { role: 'user', content: '[cron:job-english] 每次发送2段简短的英语对话' },
+      { role: 'assistant', content: '今天的英语口语练习来啦！' },
+    ],
+  }));
+  adapter.gatewayClient = { start: () => {}, stop: () => {}, request };
+
+  const session = await adapter.fetchSessionByKey(
+    'agent:main:cron:job-english:run:run-1520',
+  );
+
+  // 引擎侧那一轮的 transcript 才是「这一轮」的权威记录。
+  expect(request).toHaveBeenCalledWith(
+    'chat.history',
+    expect.objectContaining({ sessionKey: 'agent:main:cron:job-english:run:run-1520' }),
+    expect.anything(),
+  );
+  expect(session?.id).toBe('transient-agent:main:cron:job-english:run:run-1520');
+  expect(session?.messages.some((message) => message.content === '今天的英语口语练习来啦！'))
+    .toBe(true);
+  // 本地归属那一步（job 级才走）不应被查询。
+  expect(store.getSessionIdByAttributedTaskId).not.toHaveBeenCalled();
+});
+
+test('fetchSessionByKey 对 run key 拿到纯错误兜底文案时回落本地归属会话', async () => {
+  const { persisted, store } = createCronFetchStore({ byAttributedTaskId: 'im-session-1' });
+  const adapter = new OpenClawRuntimeAdapter(store as never, {});
+  // 失败轮：chat.history 投影层只给了英文兜底（引擎侧没真正文）。
+  const request = vi.fn(async () => ({
+    messages: [
+      { role: 'user', content: '[cron:job-english] 每次发送2段简短的英语对话' },
+      { role: 'assistant', content: 'The agent run failed before producing a reply.' },
+    ],
+  }));
+  adapter.gatewayClient = { start: () => {}, stop: () => {}, request };
+
+  const session = await adapter.fetchSessionByKey(
+    'agent:main:cron:job-english:run:run-1600',
+  );
+
+  // 2026-11-06 场景保住：回落本地会话，里面的中文 system 报错条才是弹窗该显示的。
+  expect(session?.id).toBe(persisted.id);
+  expect(session?.messages.some((message) => message.type === 'system')).toBe(true);
+  expect(store.getSessionIdByAttributedTaskId).toHaveBeenCalledWith('job-english');
+});
+
+test('fetchSessionByKey 对 run key 引擎无 transcript 时回落本地归属会话', async () => {
+  const { persisted, store } = createCronFetchStore({ byAttributedTaskId: 'im-session-1' });
+  const adapter = new OpenClawRuntimeAdapter(store as never, {});
+  const request = vi.fn(async () => ({ messages: [] }));
+  adapter.gatewayClient = { start: () => {}, stop: () => {}, request };
+
+  const session = await adapter.fetchSessionByKey(
+    'agent:main:cron:job-english:run:run-1600',
+  );
+
+  expect(session?.id).toBe(persisted.id);
 });
 
 test('fetchSessionByKey 优先按 scheduled_task_id 归属，落空才用 attributed', async () => {

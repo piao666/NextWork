@@ -70,6 +70,7 @@ import {
 } from '../../../shared/cowork/imageAttachments';
 import {
   buildOpenClawCronCacheKey,
+  extractOpenClawCronRunIdFromSessionKey,
   OpenClawCronRunMetadataKey,
   parseOpenClawCronSessionKey,
   resolveOpenClawCronRunHistoryKey,
@@ -151,6 +152,7 @@ import {
 import {
   extractGatewayHistoryEntries,
   extractGatewayMessageText,
+  type GatewayHistoryEntry,
   isGatewayMessageDegraded,
   isHeartbeatAckText,
   isPreCompactionMemoryFlushPromptText,
@@ -349,6 +351,29 @@ import type {
 
 const OPENCLAW_GATEWAY_TOOL_EVENTS_CAP = 'tool-events';
 const OPENCLAW_BTW_SESSION_KEY_MAX_CHARS = 4_096;
+
+/**
+ * 引擎 chat.history 投影层对失败轮的兜底文案（openclaw/src/gateway/
+ * chat-display-projection.core.ts 的 GATEWAY_ASSISTANT_ERROR_FALLBACK_TEXT 与
+ * GATEWAY_ASSISTANT_CONTEXT_OVERFLOW_FALLBACK_TEXT）。跨进程没法直接 import 引擎
+ * 常量，这里按字面量对齐 —— 引擎改文案时这里要跟着改（判据宽松：只用于
+ * 「这一轮全是兜底文案 = 失败轮」的判定，正常轮永远有真正文，不会踩到）。
+ */
+const CRON_RUN_ENGINE_ERROR_FALLBACK_TEXTS = new Set([
+  'The agent run failed before producing a reply.',
+  'Context overflow: this conversation is too large for the model. Try /compact, use /new to start a fresh session, or retry the command with a tighter output limit.',
+]);
+
+/**
+ * chat.history 拿到的这批条目是不是「纯错误兜底」——存在 assistant 消息、且每条
+ * assistant 的可见正文都精确等于引擎兜底文案。run 级 cron key 命中即判定该轮
+ * 失败、引擎侧没有真正文（2026-11-09 b5cf3031 定案的回落判据）。
+ */
+const isPureAssistantErrorFallbackEntries = (entries: GatewayHistoryEntry[]): boolean => {
+  const assistantEntries = entries.filter(entry => entry.role === 'assistant');
+  if (assistantEntries.length === 0) return false;
+  return assistantEntries.every(entry => CRON_RUN_ENGINE_ERROR_FALLBACK_TEXTS.has(entry.text.trim()));
+};
 const OpenClawGatewayEvent = {
   ChatSideResult: 'chat.side_result',
   QuestionRequested: 'question.requested',
@@ -6612,7 +6637,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       }
     }
 
-    // 1.5 定时任务：先按 job 归属回到**本地落库的那条会话**，别急着让引擎现造。
+    // 1.5 定时任务：按 job 归属回到**本地落库的那条会话**，别急着让引擎现造。
     //
     // 为什么这一步不能省（2026-11-06 客户实机报障「列表说余额不足、详情说没生成回复」）：
     // 运行历史弹窗手里只有引擎给的 run sessionKey（`agent:<agent>:cron:<jobId>:run:<runId>`），
@@ -6624,25 +6649,25 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // `The agent run failed before producing a reply.`，归一成「模型这一轮没有生成
     // 回复」；而列表行读的是 run.error，写着「当前余额不足」。同一个失败两句话。
     //
+    // 但这一步的适用范围在 2026-11-09 之后收窄到 **job 级 key**（`cron:<jobId>` /
+    // `agent:<agent>:cron:<jobId>`，不带 run 段）。run 级 key 指的是「那一轮」的
+    // isolated run session —— 若也按 job 归属回落，拿到的是整个会话最近 50 条
+    // （b5cf3031 钉钉私聊实测：多轮、多天、甚至用户手聊消息全叠在一起），切片在
+    // runId 缺席（引擎台账 task_runs 的 detail.runId 自动轮恒为 null）+ 旧轮唤醒
+    // 条没有 openclawCronRunSessionKey 的数据上锚不中，弹窗渲染出「点 15:20 那条、
+    // 看到 10/16 与 11/06 内容」的大杂烩。run 级 key 先走第 2 步 chat.history 拿
+    // 那一轮的 transcript；只有拿不到（无 transcript）或拿到的全是引擎错误兜底
+    // 文案（=失败轮，2026-11-06 的原始场景）时才回落本地归属。
+    //
     // 归属分两类，两种列都要查：IM 播报型任务只写 attributed_task_id（scheduled_task_id
     // 刻意留空），本地 "[定时]" 型任务才写 scheduled_task_id。
     const cronKey = parseOpenClawCronSessionKey(sessionKey);
-    if (cronKey) {
-      const localSessionId = this.resolveLocalSessionIdForCronJob(
-        cronKey.scheduledTaskId,
-        cronKey.agentId,
-      );
-      if (localSessionId) {
-        // 取 50 条而不是默认的 30：弹窗要按 runId 切出「本轮」那一段，切片的锚点
-        // （这一轮的唤醒 user 消息）得在窗口里；截在锚点之后会让 sliceMessagesForCronRun
-        // 锚不中、退回整段窗口。上限与 chat.history 那侧保持同一个常量。
-        const session = this.store.getSession(
-          localSessionId,
-          OpenClawRuntimeAdapter.FULL_HISTORY_SYNC_LIMIT,
-        );
-        if (session && session.messages.length > 0) {
-          return session;
-        }
+    const cronRunScoped = cronKey !== null
+      && extractOpenClawCronRunIdFromSessionKey(sessionKey) !== null;
+    if (cronKey && !cronRunScoped) {
+      const localSession = this.fetchCronJobLocalSession(cronKey);
+      if (localSession) {
+        return localSession;
       }
     }
 
@@ -6652,6 +6677,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       return (
         await this.readFromTranscript(sessionKey, options?.sessionId)
         ?? await this.readFromDeletedTranscript(sessionKey, options?.sessionId)
+        ?? (cronRunScoped ? this.fetchCronJobLocalSession(cronKey) : null)
       );
     }
 
@@ -6665,14 +6691,29 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         return (
           await this.readFromTranscript(sessionKey, options?.sessionId)
           ?? await this.readFromDeletedTranscript(sessionKey, options?.sessionId)
+          // run 级 cron key：引擎没有那一轮的 transcript（失败轮常这样）时，
+          // 回落本地归属会话 —— 2026-11-06 报障的中文 system 报错条在那里。
+          ?? (cronRunScoped ? this.fetchCronJobLocalSession(cronKey) : null)
         );
+      }
+
+      const entries = extractGatewayHistoryEntries(history.messages);
+
+      // run 级 cron key 拿到的全是引擎错误兜底文案 = 失败轮，引擎侧没有真正文。
+      // 回落本地归属会话（里面才有客户端落的中文 system 报错条，2026-11-06 场景）。
+      // 成功轮的 transcript 一定带真正文，不会误伤。
+      if (cronRunScoped && isPureAssistantErrorFallbackEntries(entries)) {
+        const localSession = this.fetchCronJobLocalSession(cronKey);
+        if (localSession) {
+          return localSession;
+        }
       }
 
       const now = Date.now();
       const messages: CoworkMessage[] = [];
       let msgIndex = 0;
 
-      for (const entry of extractGatewayHistoryEntries(history.messages)) {
+      for (const entry of entries) {
         const mediaMetadata = entry.role === 'user' ? buildGatewayMediaMetadata(entry) : undefined;
         messages.push({
           id: `transient-${msgIndex++}`,
@@ -6709,8 +6750,34 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       };
     } catch (error) {
       console.error('[OpenClawRuntime] fetchSessionByKey: failed to fetch history:', error);
-      return null;
+      // run 级 cron key：chat.history 请求本身失败（超时/断连）也别让弹窗空手，
+      // 回落本地归属会话。
+      return cronRunScoped ? this.fetchCronJobLocalSession(cronKey) : null;
     }
+  }
+
+  /**
+   * fetchSessionByKey 的 cron 本地归属回落（原 1.5 步的取会话部分）：
+   * 按 job 找到本地落库的那条会话并取最近 50 条。
+   *
+   * 取 50 条而不是默认的 30：弹窗要按 runId 切出「本轮」那一段，切片的锚点
+   * （这一轮的唤醒 user 消息）得在窗口里；截在锚点之后会让 sliceMessagesForCronRun
+   * 锚不中、退回整段窗口。上限与 chat.history 那侧保持同一个常量。
+   */
+  private fetchCronJobLocalSession(
+    cronKey: ReturnType<typeof parseOpenClawCronSessionKey>,
+  ): CoworkSession | null {
+    if (!cronKey) return null;
+    const localSessionId = this.resolveLocalSessionIdForCronJob(
+      cronKey.scheduledTaskId,
+      cronKey.agentId,
+    );
+    if (!localSessionId) return null;
+    const session = this.store.getSession(
+      localSessionId,
+      OpenClawRuntimeAdapter.FULL_HISTORY_SYNC_LIMIT,
+    );
+    return session && session.messages.length > 0 ? session : null;
   }
 
   /**

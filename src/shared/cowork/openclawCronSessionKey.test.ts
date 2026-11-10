@@ -1,9 +1,23 @@
 import { expect, test } from 'vitest';
 
 import {
+  extractOpenClawCronRunIdFromSessionKey,
   isOpenClawCronSessionKey,
   parseOpenClawCronSessionKey,
 } from './openclawCronSessionKey';
+
+// 2026-11-09 b5cf3031 报障：run 行的 runId 在引擎台账自动轮恒缺席，弹窗切片
+// 的一级锚定改从 sessionKey 的 run 段提取 —— 它与消息 metadata 里
+// openclawCronRunSessionKey 的 run 段是同一个 UUID。
+test('extractOpenClawCronRunIdFromSessionKey pulls the run segment, job keys return null', () => {
+  expect(extractOpenClawCronRunIdFromSessionKey('agent:main:cron:job-a:run:33a69ee7'))
+    .toBe('33a69ee7');
+  expect(extractOpenClawCronRunIdFromSessionKey('cron:job-a')).toBeNull();
+  expect(extractOpenClawCronRunIdFromSessionKey('agent:main:cron:job-a')).toBeNull();
+  // 非 cron key 一律 null。
+  expect(extractOpenClawCronRunIdFromSessionKey('agent:main:main')).toBeNull();
+  expect(extractOpenClawCronRunIdFromSessionKey('')).toBeNull();
+});
 
 test('parseOpenClawCronSessionKey normalizes supported scheduled task session keys', () => {
   expect(parseOpenClawCronSessionKey('cron:daily-monitor')).toEqual({

@@ -4,6 +4,7 @@ import { createPortal } from 'react-dom';
 import { useSelector } from 'react-redux';
 
 import { AgentId } from '@shared/agent';
+import { extractOpenClawCronRunIdFromSessionKey } from '@shared/cowork/openclawCronSessionKey';
 import { selectIsPostpaidEnterpriseAccount } from '../../features/enterpriseAccount/selectors';
 import {
   LocalFileRescueProvider,
@@ -245,9 +246,17 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
     () => (runStartedAt ? Date.parse(runStartedAt) : null),
     [runStartedAt],
   );
+  // runId 缺席（引擎台账 task_runs 的 detail.runId 在自动轮恒为 null，2026-11-09
+  // b5cf3031 报障实测）时从 sessionKey 的 run 段提取 —— 它与消息 metadata 里
+  // openclawCronRunSessionKey 的 run 段是同一个 UUID（那一轮的 isolated run
+  // sessionId），一级锚定照样能命中。
+  const effectiveRunId = useMemo(
+    () => runId ?? (sessionKey ? extractOpenClawCronRunIdFromSessionKey(sessionKey) : null),
+    [runId, sessionKey],
+  );
   const slicedMessages = useMemo(
-    () => sliceMessagesForCronRun(session?.messages ?? [], runId, runStartedAtMs),
-    [session?.messages, runId, runStartedAtMs],
+    () => sliceMessagesForCronRun(session?.messages ?? [], effectiveRunId, runStartedAtMs),
+    [session?.messages, effectiveRunId, runStartedAtMs],
   );
   const cleanedMessages = useMemo(
     () => cleanRunMessages(slicedMessages),
