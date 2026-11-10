@@ -3,14 +3,14 @@ import { describe, expect, test } from 'vitest';
 import { AUTO_FAILOVER_CANDIDATE_CHAINS } from './coworkAutoFailover';
 import {
   CATEGORY_DIMENSION,
-  DIMENSION_LABEL,
-  MODEL_LATENCY_CEILING_MS,
-  SCORED_DIMENSIONS,
   describeModelDimensionScore,
+  DIMENSION_LABEL,
   isLatencyGated,
+  MODEL_LATENCY_CEILING_MS,
   resolveDimensionForCategory,
   resolveDimensionOrderedChain,
   resolveModelDimensionScore,
+  SCORED_DIMENSIONS,
 } from './intentModelRouting';
 
 /** 强档链的一份本地副本：断言里当「输入」用，避免测试直接依赖生产常量的顺序。 */
@@ -120,12 +120,14 @@ describe('resolveDimensionOrderedChain · 档内按维度重排', () => {
     expect(ordered).toHaveLength(input.length);
   });
 
-  test('数学维度：链头是 glm-5.3 / glm-5.2 并列的 80.7，慢模型被闸到队尾', () => {
+  test('数学维度：glm-5.3 / g-5.5 / glm-5.2 三者并列 80.7（链序稳定），慢模型被闸到队尾', () => {
     const ordered = resolveDimensionOrderedChain(STRONG_CHAIN, 'math');
-    // glm-5.3（估计 80.7，原链位次 #0）与 glm-5.2（实测 80.7）同分，稳定排序保链序。
+    // glm-5.3（估计 80.7，原链位次 #0）、g-5.5（11-10 入链估计 80.7，链位 #1，借同族 glm-5.2）
+    // 与 glm-5.2（实测 80.7，链位 #2 组内最后）同分，稳定排序保链序。
     expect(ordered[0]).toBe('glm-5.3');
-    expect(ordered[1]).toBe('glm-5.2');
-    expect(ordered.slice(2, 4)).toEqual(['deepseek-v4-pro-0813', 'deepseek-v4-flash-0731']);
+    expect(ordered[1]).toBe('g-5.5');
+    expect(ordered[2]).toBe('glm-5.2');
+    expect(ordered.slice(3, 5)).toEqual(['deepseek-v4-pro-0813', 'deepseek-v4-flash-0731']);
     // qwen3.7-max 数学分最高（82.1）但 ttft 8.99s，被延迟闸挡在维度 head 之外。
     // ⚠️ 闸的语义是「不能当 head、整体排到未闸者之后」，**不是**「绝对末位」：
     // 被闸者彼此之间仍按证据级/能力分排，所以数学分第二的 qwen3.6-plus
@@ -137,7 +139,8 @@ describe('resolveDimensionOrderedChain · 档内按维度重排', () => {
   test('编程维度：只有综合分的 doubao-pro 不得越级压过 glm-5.2 的实测分', () => {
     const ordered = resolveDimensionOrderedChain(STRONG_CHAIN, 'code');
     expect(ordered[0]).toBe('glm-5.3');   // 估计 61.0
-    expect(ordered[1]).toBe('glm-5.2');   // 实测 61.0
+    expect(ordered[1]).toBe('g-5.5');     // 11-10 入链估计 61.0（借 glm-5.2），链位次先于 glm-5.2
+    expect(ordered[2]).toBe('glm-5.2');   // 实测 61.0
     // doubao-pro 综合分 63.5 数值更大，但它在编程维度没有任何评测数据 → 排在可信候选之后。
     const doubaoIndex = ordered.indexOf('doubao-seed-2-0-pro-260215');
     expect(doubaoIndex).toBeGreaterThan(ordered.indexOf('glm-5.1'));   // 实测 56.5

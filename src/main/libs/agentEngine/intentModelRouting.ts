@@ -153,6 +153,13 @@ const MEASURED_DIMENSION_SCORES: Readonly<Record<string, Partial<Record<IntentDi
  */
 const ESTIMATED_DIMENSION_SCORES: Readonly<Record<string, Partial<Record<IntentDimension, number>>>> = {
   'glm-5.3': { agent: 59.1, code: 61.0, reasoning: 74.8, knowledge: 60.7, math: 80.7 },
+  // 2026-11-10 链名单跟进（服务端目录换代：glm→g 系、kimi-k2→k3 系、ds flash 升 4.1）。
+  // 四个新 id 两份榜单均无条目 → 按同族继任借分（同 glm-5.3 借 glm-5.2 的先例），
+  // 待 benchlm/llm-leaderboard 出条目后以 MEASURED 覆盖。
+  'g-5.5': { agent: 59.1, code: 61.0, reasoning: 74.8, knowledge: 60.7, math: 80.7 },                    // 借 glm-5.2
+  'kimi-k3.1-pro': { agent: 46.7, code: 50.9, multimodal: 64.0, knowledge: 61.6, math: 71.3 },         // 借 kimi-k2.6
+  'kimi-k3': { agent: 46.4, code: 50.6, reasoning: 54.1, multimodal: 65.7, knowledge: 52.2, multilingual: 38.2, instruction: 85.8, math: 62.4 }, // 借 kimi-k2.5
+  'deepseek-v4.1-flash-1017': { agent: 47.5, code: 50.0, reasoning: 79.7, knowledge: 61.2, math: 80.0 }, // 借 deepseek-v4-flash-0731
 };
 
 /**
@@ -166,14 +173,18 @@ const ESTIMATED_DIMENSION_SCORES: Readonly<Record<string, Partial<Record<IntentD
 const MODEL_COMPOSITE_SCORES: Readonly<Record<string, number>> = {
   // —— strong ——
   'glm-5.3': 68.1,
+  'g-5.5': 68.1,                          // 11-10 继任借分（同 glm-5.2 口径）
   'deepseek-v4-pro-0813': 69.1,
   'kimi-k2.6': 70.9,
+  'kimi-k3.1-pro': 70.9,                 // 11-10 继任借分（同 kimi-k2.6 口径）
   'glm-5.2': 68.1,
   'qwen3.7-max': 67.6,
   'kimi-k2.5': 65.2,
+  'kimi-k3': 65.2,                        // 11-10 继任借分（同 kimi-k2.5 口径）
   'doubao-seed-2-0-pro-260215': 63.5,
   'glm-5.1': 62.9,
   'deepseek-v4-flash-0731': 61.6,
+  'deepseek-v4.1-flash-1017': 61.6,      // 11-10 继任借分（同 v4-flash-0731 口径）
   'qwen3.5-flash': 61.4,
   'qwen3.6-plus': 60.9,
   // —— default ——

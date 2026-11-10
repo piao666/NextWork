@@ -112,14 +112,20 @@ describe('isAutoFailoverEligibleError 可切换错误判定', () => {
 
 describe('resolveNextAutoFailoverModel 候选解析', () => {
   test('strong 链按序取下一候选，跳过已试', () => {
+    // 11-10 换代插链后链序：glm-5.3(0) > g-5.5(1) > deepseek-v4-pro-0813(2) > kimi-k2.6(3) > kimi-k3.1-pro(4) > …
     expect(resolveNextAutoFailoverModel({
       tier: 'strong',
       triedModels: ['glm-5.3'],
-    })).toBe('deepseek-v4-pro-0813');
+    })).toBe('g-5.5');
     expect(resolveNextAutoFailoverModel({
       tier: 'strong',
-      triedModels: ['glm-5.3', 'deepseek-v4-pro-0813'],
+      triedModels: ['glm-5.3', 'g-5.5', 'deepseek-v4-pro-0813'],
     })).toBe('kimi-k2.6');
+    // 全新链序下的兜底走查：旧链前三都试完 → kimi-k3.1-pro 顶上（kimi pro 系继任位在 k2.6 后）
+    expect(resolveNextAutoFailoverModel({
+      tier: 'strong',
+      triedModels: ['glm-5.3', 'g-5.5', 'deepseek-v4-pro-0813', 'kimi-k2.6'],
+    })).toBe('kimi-k3.1-pro');
   });
 
   test('default 链独立解析', () => {
@@ -149,9 +155,10 @@ describe('resolveNextAutoFailoverModel 候选解析', () => {
   });
 
   test('ref 归一化：lobsterai-server/ 前缀的 tried 同样命中', () => {
+    // 11-10 插链序：glm-5.3 > g-5.5 > deepseek-v4-pro-0813 > kimi-k2.6 > kimi-k3.1-pro
     expect(resolveNextAutoFailoverModel({
       tier: 'strong',
-      triedModels: ['lobsterai-server/glm-5.3', 'lobsterai-server/deepseek-v4-pro-0813'],
+      triedModels: ['lobsterai-server/glm-5.3', 'lobsterai-server/g-5.5', 'lobsterai-server/deepseek-v4-pro-0813'],
     })).toBe('kimi-k2.6');
   });
 
@@ -226,6 +233,37 @@ describe('resolveStrongTierModel 升档目标', () => {
 
   test('目录为空集 → 回落链首', () => {
     expect(resolveStrongTierModel(new Set())).toBe('glm-5.3');
+  });
+
+  // ── 2026-11-10 链名单跟进（服务端目录换代）的行为级效果断言 ──────────────
+  // 实测场景（127 例批次台账）：glm-5.3/glm-5.2/kimi-k2.5 下架、kimi-k2.6 与
+  // doubao-pro 禁用后，各维度 head 全部顺延到 deepseek-v4-pro-0813（96/131 轮）。
+  // 新模型以同族继任估计分入链后：
+  //   knowledge 维度：kimi-k3.1-pro（est 61.6 借 kimi-k2.6）> g-5.5（est 60.7）> ds-pro（60.1）
+  //   code 维度：    g-5.5（est 61.0 借 glm-5.2）> glm-5.1（56.5）> ds-pro（52.0）
+  // —— head 不再被 deepseek-v4-pro 垄断；这条断言失败 = 换代失效、垄断回归。
+  test('换代目录 + knowledge 维度 → head 是 kimi-k3.1-pro 而非 deepseek-v4-pro', () => {
+    const modernCatalog = new Set([
+      'deepseek-v4-pro-0813', 'kimi-k3.1-pro', 'kimi-k3', 'qwen3.7-max',
+      'glm-5.1', 'deepseek-v4-flash-0731', 'deepseek-v4.1-flash-1017', 'qwen3.5-flash', 'g-5.5',
+    ]);
+    expect(resolveStrongTierModel(modernCatalog, 'knowledge')).toBe('kimi-k3.1-pro');
+  });
+
+  test('换代目录 + code 维度 → head 是 g-5.5 而非 deepseek-v4-pro', () => {
+    const modernCatalog = new Set([
+      'deepseek-v4-pro-0813', 'kimi-k3.1-pro', 'kimi-k3', 'qwen3.7-max',
+      'glm-5.1', 'deepseek-v4-flash-0731', 'deepseek-v4.1-flash-1017', 'qwen3.5-flash', 'g-5.5',
+    ]);
+    expect(resolveStrongTierModel(modernCatalog, 'code')).toBe('g-5.5');
+  });
+
+  test('换代目录 + reasoning 维度 → head 仍是实测 79.7 的 flash 系（0813 | 1017 顺延）', () => {
+    const modernCatalog = new Set([
+      'deepseek-v4-pro-0813', 'kimi-k3.1-pro', 'kimi-k3', 'qwen3.7-max',
+      'glm-5.1', 'deepseek-v4-flash-0731', 'deepseek-v4.1-flash-1017', 'qwen3.5-flash', 'g-5.5',
+    ]);
+    expect(resolveStrongTierModel(modernCatalog, 'reasoning')).toBe('deepseek-v4-flash-0731');
   });
 });
 

@@ -93,8 +93,8 @@
  */
 
 import { isProviderRateLimitText } from '../../../common/coworkErrorClassify';
-import { resolveDimensionOrderedChain } from './intentModelRouting';
 import type { IntentDimension } from './intentModelRouting';
+import { resolveDimensionOrderedChain } from './intentModelRouting';
 
 /** Structural subset of OpenClawSafeRuntimeErrorMetadata — kept local so
  * this module does not import the 12k-line adapter. */
@@ -227,15 +227,19 @@ export type AutoFailoverTier = 'strong' | 'default';
  */
 export const AUTO_FAILOVER_CANDIDATE_CHAINS: Record<AutoFailoverTier, readonly string[]> = {
   strong: [
-    'glm-5.3',                    // product pick — Zhipu first
+    'glm-5.3',                    // product pick — Zhipu first（2026-11-10 测试目录已下架；链位保留判档/历史目录兼容）
+    'g-5.5',                      // 11-10 入链：Zhipu 系继任（网关映射 mog-6），插产品 pick 顺延位；est 借 glm-5.2
     'deepseek-v4-pro-0813',       // 69.1
-    'kimi-k2.6',                  // 70.9
-    'glm-5.2',                    // 68.1
+    'kimi-k2.6',                  // 70.9（2026-11-10 目录 enabled=0）
+    'kimi-k3.1-pro',              // 11-10 入链：kimi pro 系继任 k2.6 位；est 借 kimi-k2.6
+    'glm-5.2',                    // 68.1（目录已下架）
     'qwen3.7-max',                // 67.6 (ttft 8.99s measured)
-    'kimi-k2.5',                  // 65.2
+    'kimi-k2.5',                  // 65.2（目录已下架）
+    'kimi-k3',                    // 11-10 入链：kimi 标准系继任 k2.5 位；est 借 kimi-k2.5
     'doubao-seed-2-0-pro-260215', // 63.5
     'glm-5.1',                    // 62.9
     'deepseek-v4-flash-0731',     // 61.6
+    'deepseek-v4.1-flash-1017',   // 11-10 入链：ds flash 系继任；est 借 v4-flash-0731（probe 1.4s 全场最快）
     'qwen3.5-flash',              // 61.4
     'qwen3.6-plus',               // 60.9
   ],
