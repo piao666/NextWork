@@ -55,6 +55,49 @@ describe('resolveSkillActiveAssignment', () => {
     taskText: TASK_EXCEL_TO_WORD,
   };
 
+  // ── 裁决⑩：SCOPE=all 全域进臂 ─────────────────────────────────────
+  const ENV_ALL = { ...ENV_OFFICE_SCENE, NEXTWORK_LAYA_ACTIVE_SCOPE: 'all' } as const;
+
+  test('scope=all lets every stage1-qualified turn into the arms (no scene/ID filter)', () => {
+    const policy = readSkillActivePolicy(ENV_ALL);
+    expect(policy.scope).toBe('all');
+    expect(policy.whitelistVersion).toBe('active-skill-v3-all');
+    // 非办公候选 + 非办公文本（旧 v2 下必 not_whitelisted）也进臂：
+    for (const case_ of [
+      { candidateIds: ['playwright'], taskText: '用浏览器打开网站读取标题' },
+      { candidateIds: ['films-search'], taskText: '找一部高分电影并给出来源' },
+      { candidateIds: ['web-search'], taskText: '查一下今天的油价新闻' },
+    ]) {
+      expect(
+        resolveSkillActiveAssignment(policy, { sessionId: 'sess-x', ...case_ }).gate,
+      ).toMatch(/^(active|native_control)$/);
+    }
+  });
+
+  test('scope default (whitelist) keeps the v2 two-condition gate', () => {
+    const policy = readSkillActivePolicy(ENV_OFFICE_SCENE);
+    expect(policy.scope).toBe('whitelist');
+    expect(policy.whitelistVersion).toBe(SKILL_ACTIVE_WHITELIST_VERSION_DEFAULT);
+    expect(
+      resolveSkillActiveAssignment(policy, {
+        sessionId: 'sess-x', candidateIds: ['playwright'], taskText: '用浏览器读取标题',
+      }).gate,
+    ).toBe('not_whitelisted');
+  });
+
+  test('F09/F15 gates still win under scope=all', () => {
+    const policy = readSkillActivePolicy(ENV_ALL);
+    expect(
+      resolveSkillActiveAssignment(policy, { sessionId: 'sess-x', candidateIds: ['playwright'], taskText: 'x', planMode: true }).gate,
+    ).toBe('plan_mode');
+    const armed = resolveSkillActiveAssignment(policy, { sessionId: 'sess-x', candidateIds: ['playwright'], taskText: 'x' }).gate;
+    expect(['active', 'native_control']).toContain(armed);
+    const killed = readSkillActivePolicy({ ...ENV_ALL, NEXTWORK_LAYA_ACTIVE_KILL_SWITCH: '1' });
+    expect(
+      resolveSkillActiveAssignment(killed, { sessionId: 'sess-x', candidateIds: ['playwright'], taskText: 'x' }).gate,
+    ).toBe('killed');
+  });
+
   test('disabled policy gates everything off', () => {
     expect(resolveSkillActiveAssignment(readSkillActivePolicy({}), inputOffice).gate).toBe('off');
   });

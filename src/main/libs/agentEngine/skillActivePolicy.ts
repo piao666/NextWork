@@ -20,6 +20,7 @@ export const SKILL_ACTIVE_WHITELIST_VERSION_DEFAULT = 'active-skill-v2';
 const ENV = {
   enabled: 'NEXTWORK_LAYA_ACTIVE_ENABLED',
   mode: 'NEXTWORK_LAYA_ACTIVE_MODE',
+  scope: 'NEXTWORK_LAYA_ACTIVE_SCOPE',
   controlPercent: 'NEXTWORK_LAYA_ACTIVE_CONTROL_PERCENT',
   timeoutMs: 'NEXTWORK_LAYA_ACTIVE_TIMEOUT_MS',
   killSwitch: 'NEXTWORK_LAYA_ACTIVE_KILL_SWITCH',
@@ -53,6 +54,13 @@ export type SkillActivePolicy = {
   enabled: boolean;
   /** 'active' = 白名单 Active 组实验形态；'native' = 全量走 Native（只读对照观测）。 */
   mode: 'active' | 'native';
+  /**
+   * 裁决⑩（2026-11-10 海总）：'all' = 全域进两臂（所有过了 Stage1 的轮，不限
+   *  候选 ID / 场景文本）——Laya 只是 3 选 1 且 parser 严格拒绝越界，媒体技能在
+   *  候选池就被平台排除（F10 天然成立），可以全域灰度。'whitelist'（默认）维持
+   *  裁决⑦ v2 行为：候选 ID ∩ 场景文本双条件放行。
+   */
+  scope: 'all' | 'whitelist';
   controlPercent: number;
   timeoutMs: number;
   killSwitch: boolean;
@@ -72,14 +80,18 @@ export function readSkillActivePolicy(
   const percent = Number(env[ENV.controlPercent]);
   const timeout = Number(env[ENV.timeoutMs]);
   const allowlistRaw = env[ENV.skillIdAllowlist]?.trim();
+  const scope = env[ENV.scope]?.trim() === 'all' ? 'all' : 'whitelist';
   return {
     enabled: parseBool(env[ENV.enabled], false),
     mode: env[ENV.mode]?.trim() === 'active' ? 'active' : 'native',
+    scope,
     controlPercent: Number.isFinite(percent) && percent >= 0 && percent <= 100 ? percent : 50,
     timeoutMs: Number.isFinite(timeout) && timeout > 0 ? timeout : 900,
     killSwitch: parseBool(env[ENV.killSwitch], false),
     internalOnly: parseBool(env[ENV.internalOnly], true),
-    whitelistVersion: env[ENV.whitelistVersion]?.trim() || SKILL_ACTIVE_WHITELIST_VERSION_DEFAULT,
+    // scope=all 起版本号跳 v3（与 v2 的历史轮次可区分）；显式 env 仍然最高优先。
+    whitelistVersion: env[ENV.whitelistVersion]?.trim()
+      || (scope === 'all' ? 'active-skill-v3-all' : SKILL_ACTIVE_WHITELIST_VERSION_DEFAULT),
     skillIdAllowlist: allowlistRaw
       ? allowlistRaw.split(',').map((item) => item.trim().toLowerCase()).filter(Boolean)
       : DEFAULT_SKILL_ID_ALLOWLIST,
@@ -130,9 +142,11 @@ export function resolveSkillActiveAssignment(
   if (policy.killSwitch) return { gate: 'killed', armBucket };
   if (input.planMode) return { gate: 'plan_mode', armBucket };
   if (policy.mode !== 'active') return { gate: 'mode_native', armBucket };
-  const whitelisted =
-    matchesAllowlist(input.candidateIds, policy.skillIdAllowlist) &&
-    SCENE_PATTERN.test(input.taskText);
+  // 裁决⑩：scope=all 全域进臂（跳过候选 ID ∩ 场景文本判定）；whitelist 维持 v2。
+  const whitelisted = policy.scope === 'all'
+    ? true
+    : matchesAllowlist(input.candidateIds, policy.skillIdAllowlist) &&
+      SCENE_PATTERN.test(input.taskText);
   if (!whitelisted) return { gate: 'not_whitelisted', armBucket };
   if (armBucket < policy.controlPercent) return { gate: 'native_control', armBucket };
   return { gate: 'active', armBucket };
