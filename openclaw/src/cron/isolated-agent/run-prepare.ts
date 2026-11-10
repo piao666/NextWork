@@ -86,6 +86,7 @@ import {
   resolveAgentTimeoutMs,
   resolveAgentWorkspaceDir,
   resolveCronStyleNow,
+  buildCronWeekdayAnchor,
   resolveHookExternalContentSource,
   isThinkingLevelSupported,
   resolveSupportedThinkingLevel,
@@ -511,6 +512,12 @@ export async function prepareCronRunContext(params: {
       });
 
     const { formattedTime, timeLine } = resolveCronStyleNow(runtimeCfg, now);
+    // cron 轮的中文日期星期锚（2026-11-10 客户机实证：qwen3.6-plus 生成科技早报
+    // 把 11 月 10 日周二写成「周一」——英文 Current time 一行不够，模型照抄近史
+    // 块里旧输出标题的「（周一）」）。两张表都给（正表 + 反查表），口径见
+    // current-time.ts 的 buildCronWeekdayAnchor。失败返回 undefined 时原样跳过。
+    const weekdayAnchor = buildCronWeekdayAnchor(runtimeCfg, now);
+    const timeAnchorBlock = weekdayAnchor ? `${timeLine}\n${weekdayAnchor}` : timeLine;
     const originalMessage = resolveCronAgentTurnMessage(input);
     // Current jobs stay detached; a bounded tail preserves context without transcript continuation.
     const currentConversationContext =
@@ -555,9 +562,9 @@ export async function prepareCronRunContext(params: {
         jobId: input.job.id,
         timestamp: formattedTime,
       });
-      commandBody = `${safeContent}\n\n${timeLine}`.trim();
+      commandBody = `${safeContent}\n\n${timeAnchorBlock}`.trim();
     } else {
-      commandBody = `${base}\n${timeLine}`.trim();
+      commandBody = `${base}\n${timeAnchorBlock}`.trim();
     }
     // isolated 的 run 每轮都是全新会话，模型看不到自己上一轮说了什么 —— 「每天给
     // 我 3 个成语」这类任务因此总在重复同一批高频条目。这里把该任务最近几轮真实

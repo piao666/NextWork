@@ -1,6 +1,10 @@
 // Covers cron-style current-time formatting and invalid Date fallbacks.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { appendCronStyleCurrentTimeLine, resolveCronStyleNow } from "./current-time.js";
+import {
+  appendCronStyleCurrentTimeLine,
+  buildCronWeekdayAnchor,
+  resolveCronStyleNow,
+} from "./current-time.js";
 
 describe("resolveCronStyleNow", () => {
   afterEach(() => {
@@ -31,6 +35,52 @@ describe("resolveCronStyleNow", () => {
     );
 
     expect(result.timeLine).toContain("Reference UTC: 1970-01-01 00:00 UTC");
+  });
+});
+
+describe("buildCronWeekdayAnchor", () => {
+  // 2026-11-10 是星期二（2026-11-10 客户机实证当天：早报标题被写成周一）。
+  const SHANGHAI_CFG = {
+    agents: {
+      defaults: {
+        userTimezone: "Asia/Shanghai",
+      },
+    },
+  };
+
+  it("anchors the current date with the correct Chinese weekday", () => {
+    const anchor = buildCronWeekdayAnchor(SHANGHAI_CFG, Date.parse("2026-11-10T01:37:00Z"));
+    expect(anchor).toContain("当前日期: 2026-11-10 星期二");
+  });
+
+  it("emits a 14-day forward table starting today, and a Monday-first reverse table", () => {
+    const anchor = buildCronWeekdayAnchor(SHANGHAI_CFG, Date.parse("2026-11-10T01:37:00Z"));
+    expect(anchor).toBeDefined();
+    const lines = (anchor as string).split("\n");
+    const forward = lines.filter((l) => /^  2026-1\d-\d\d 星期/.test(l));
+    expect(forward).toHaveLength(14);
+    expect(forward[0]).toBe("  2026-11-10 星期二（今天）");
+    expect(forward[13]).toBe("  2026-11-23 星期一");
+    // 反查表：本周一为一周之首，今天带（今天）。11-10 是周二 → 本周一 = 11-09。
+    expect(anchor).toContain("  本周一 2026-11-09");
+    expect(anchor).toContain("  本周二 2026-11-10（今天）");
+    expect(anchor).toContain("  下周一 2026-11-16");
+    const reverse = lines.filter((l) => /^  [本下]周[一二三四五六日] /.test(l));
+    expect(reverse).toHaveLength(14);
+  });
+
+  it("resolves the zoned date, not the UTC date, near midnight", () => {
+    // UTC 2026-11-09T20:00Z 在 Asia/Shanghai 已是 11-10（星期二）。
+    const anchor = buildCronWeekdayAnchor(SHANGHAI_CFG, Date.parse("2026-11-09T20:00:00Z"));
+    expect(anchor).toContain("当前日期: 2026-11-10 星期二");
+  });
+
+  it("treats Sunday as the tail of the week in the reverse table", () => {
+    // 2026-11-08 是周日：本周一应回退到 11-02，而不是把 11-08 当一周之首。
+    const anchor = buildCronWeekdayAnchor(SHANGHAI_CFG, Date.parse("2026-11-08T02:00:00Z"));
+    expect(anchor).toContain("当前日期: 2026-11-08 星期日");
+    expect(anchor).toContain("  本周一 2026-11-02");
+    expect(anchor).toContain("  本周日 2026-11-08（今天）");
   });
 });
 
