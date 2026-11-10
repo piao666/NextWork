@@ -204,6 +204,15 @@ const RETAINED_PATCHES = [
   // zz-openclaw-task-cwd-system-prompt 未动过的同文件（src/agents/system-prompt*），
   // 无叠加冲突，`zzz-` 前缀落位。
   'zzz-openclaw-turn-scoped-file-delivery-20261110.patch',
+  // 2026-11-10（cron 19:00→19:03 延迟定案，用户拍板「治本」）：skill filter 风暴
+  // 把网关事件循环冻结 ~206s，cron tick 被饿死。三层根治：共享源记录缓存（按
+  // skillsChangeGeneration 键控，fleet 各 workspace 复用一次磁盘扫描）+
+  // entries 缓存 64→256 / 快照缓存 10→256（容纳 ~250 distilled twins）+
+  // 逐记录 resolution memo、有界 filter 日志、调用上下文归因（workspace+agent）。
+  // 动 refresh-state / workspace-skill-loader / session-snapshot 三文件，
+  // workspace-skill-loader.ts 的 pre-image 已含 zz-openclaw-skill-sidecar-metadata
+  // 的改动，须排其后 —— `zzz-` 前缀落位。
+  'zzz-openclaw-skill-source-record-cache-20261110.patch',
 ] as const;
 
 const RETIRED_PATCHES = [

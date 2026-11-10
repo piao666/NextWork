@@ -2403,6 +2403,57 @@ v20260801StrongPatchValidators['zz-openclaw-legacy-home-path-redirect.patch'] = 
   },
 ];
 
+// 2026-11-10: skill filter storm froze the gateway event loop (cron 19:00→19:03
+// delayed tick; 19:41 isolated-agent setup timeout). Sentinels must exist on
+// both the patched source tree and inside the patch file itself.
+v20260801StrongPatchValidators['zzz-openclaw-skill-source-record-cache-20261110.patch'] = [
+  {
+    file: 'src/skills/runtime/refresh-state.ts',
+    snippets: [
+      'let skillsChangeGeneration = 0',
+      'export function getSkillsChangeGeneration',
+      'skillsChangeGeneration += 1',
+    ],
+  },
+  {
+    file: 'src/skills/loading/workspace-skill-loader.ts',
+    snippets: [
+      'const MAX_SKILL_ENTRY_CACHE_SIZE = 256',
+      'const MAX_SKILL_SOURCE_RECORD_CACHE_SIZE = 1024',
+      'function resolveSkillSourceRecordsCached',
+      'function resolveGeneratedPluginSkillRecordsCached',
+      'function summarizeSkillNames',
+      'function describeSkillLoadContext',
+    ],
+    forbiddenSnippets: ['const MAX_SKILL_ENTRY_CACHE_SIZE = 64'],
+  },
+  {
+    file: 'src/skills/runtime/session-snapshot.ts',
+    snippets: ['const SKILL_SNAPSHOT_CACHE_MAX = 256'],
+  },
+  {
+    file: 'src/shared/config-eval.ts',
+    snippets: [
+      'const missingBinaryCache = new Map<string, string>()',
+      'export function resolvePathProbeSignature',
+      'const MAX_MISSING_BINARY_CACHE_SIZE = 4096',
+    ],
+    forbiddenSnippets: ['const hasBinaryCache = new Set<string>();\n\n/** Checks PATH'],
+  },
+  {
+    file: 'src/skills/loading/config.ts',
+    snippets: [
+      'pathProbeSignature?: string',
+      'hasBin: pathProbeSignature',
+    ],
+    forbiddenSnippets: ['hasBin: hasBinary,'],
+  },
+  {
+    file: 'src/shared/config-eval.test.ts',
+    snippets: ['resetHasBinaryCacheForTest()'],
+  },
+];
+
 const strongPatchValidators = openclawVersion === 'v2026.8.1'
   ? v20260801StrongPatchValidators
   : legacyStrongPatchValidators;

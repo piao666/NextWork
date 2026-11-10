@@ -171,9 +171,45 @@ let cachedHasBinaryPath: string | undefined;
 let cachedHasBinaryPathExt: string | undefined;
 // Installs can create binaries under unchanged PATH/PATHEXT, so cache only successful probes.
 const hasBinaryCache = new Set<string>();
+// Negative probes dominate skill filtering: every workspace pass re-probes each
+// skill's required bins, and one miss scans every PATH directory × PATHEXT
+// candidate (~480 accessSync calls, ~17ms per bin on Windows). 2026-11-10
+// incident: ~250 distilled twin workspaces × ~54 skills per pass kept the
+// gateway event loop frozen for minutes, starving a 19:00 cron tick until
+// 19:03 (and blowing a 19:41 isolated-agent setup past its 60s budget).
+// Misses are therefore memoized against a PATH-directory signature: installing
+// a binary updates its directory's mtime/ctime, so the next probe rescans and
+// finds it. Callers that already hold a signature (skill filtering) pass it in
+// to avoid re-statting the whole PATH per skill.
+const missingBinaryCache = new Map<string, string>();
+const MAX_MISSING_BINARY_CACHE_SIZE = 4096;
+
+/** Drops memoized probes so tests can assert scanning behavior from a clean slate. */
+export function resetHasBinaryCacheForTest(): void {
+  cachedHasBinaryPath = undefined;
+  cachedHasBinaryPathExt = undefined;
+  hasBinaryCache.clear();
+  missingBinaryCache.clear();
+}
+
+/** Fingerprint of the current PATH directories, used to expire negative probes. */
+export function resolvePathProbeSignature(): string {
+  const parts = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
+  const stamps: string[] = [];
+  for (const part of parts) {
+    try {
+      const stat = fs.statSync(part, { throwIfNoEntry: false });
+      stamps.push(stat ? `${stat.mtimeMs}:${stat.ctimeMs}` : "-");
+    } catch {
+      stamps.push("-");
+    }
+  }
+  const pathExt = process.platform === "win32" ? (process.env.PATHEXT ?? "") : "";
+  return `${pathExt}\u0000${stamps.join("|")}`;
+}
 
 /** Checks PATH for an executable binary, including PATHEXT candidates on Windows. */
-export function hasBinary(bin: string): boolean {
+export function hasBinary(bin: string, pathProbeSignature?: string): boolean {
   const pathEnv = process.env.PATH ?? "";
   const pathExt = process.platform === "win32" ? (process.env.PATHEXT ?? "") : "";
   if (cachedHasBinaryPath !== pathEnv || cachedHasBinaryPathExt !== pathExt) {
@@ -184,6 +220,10 @@ export function hasBinary(bin: string): boolean {
   if (hasBinaryCache.has(bin)) {
     return true;
   }
+  const signature = pathProbeSignature ?? resolvePathProbeSignature();
+  if (missingBinaryCache.get(bin) === signature) {
+    return false;
+  }
 
   const parts = pathEnv.split(path.delimiter).filter(Boolean);
   const extensions = process.platform === "win32" ? windowsPathExtensions() : [""];
@@ -193,11 +233,16 @@ export function hasBinary(bin: string): boolean {
       try {
         fs.accessSync(candidate, fs.constants.X_OK);
         hasBinaryCache.add(bin);
+        missingBinaryCache.delete(bin);
         return true;
       } catch {
         // keep scanning
       }
     }
   }
+  if (missingBinaryCache.size >= MAX_MISSING_BINARY_CACHE_SIZE) {
+    missingBinaryCache.clear();
+  }
+  missingBinaryCache.set(bin, signature);
   return false;
 }

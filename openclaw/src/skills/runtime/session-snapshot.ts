@@ -17,8 +17,12 @@ import { fingerprintSkillSnapshotConfig } from "./snapshot-config-fingerprint.js
 import { hydrateResolvedSkills } from "./snapshot-hydration.js";
 
 // Full snapshots let fresh sessions and runtime-only hydration share one versioned rebuild.
+// 10 covered single-agent polling; agent fleets (2026-11-10: ~250 distilled
+// twins polled on the same gateway) FIFO-evicted at 10 and rebuilt each pass.
+// Rebuilds after the source-record cache are CPU-only, but 256 keeps fleet
+// polling on cache hits entirely.
 const skillSnapshotCache = new Map<string, SkillSnapshot>();
-const SKILL_SNAPSHOT_CACHE_MAX = 10;
+const SKILL_SNAPSHOT_CACHE_MAX = 256;
 
 /** Inputs that make a resolved skill snapshot reusable within a process. */
 type ReusableSkillSnapshotParams = {
