@@ -7951,6 +7951,9 @@ test('cron finished: a job the operator disabled settles as a neutral notice, no
   const adapter = new OpenClawRuntimeAdapter(store, {});
   const errorHandler = vi.fn();
   adapter.on('error', errorHandler);
+  // 活动时间线事件收集：暂停 settle 也必须落终态（断言见用例尾部）。
+  const activityEvents: Array<{ stage: string }> = [];
+  adapter.on('activity', (event: { stage: string }) => activityEvents.push(event));
   adapter.channelSessionSync = {
     findExistingCronSessionId: vi.fn(() => null),
     resolveOrCreateCronSession: vi.fn(() => session.id),
@@ -7984,6 +7987,10 @@ test('cron finished: a job the operator disabled settles as a neutral notice, no
   expect(systemMessages[0].metadata?.cronJobId).toBe('job-1');
   // 正常收尾，不是报错。
   expect(session.status).toBe('completed');
+  // 2026-11-10：活动时间线的终态必须照发（诊断包 e3f78708 实锤：漏了这条，
+  // 渲染侧 RuntimeActivityTimeline 的末条停在 Thinking，暂停后「正在思考…」
+  // 永转、秒数递增 —— 与正常收尾分支 / 手动停止的收尾同一纪律）。
+  expect(activityEvents.at(-1)?.stage).toBe('completed');
   // 不发 'error' 事件：main.ts 的 runtime.on('error') 会再置 error + 补落错误消息。
   expect(errorHandler).not.toHaveBeenCalled();
   // 两种写法对上了，这一轮的 turn 也就收掉了。

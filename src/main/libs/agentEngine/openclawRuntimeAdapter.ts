@@ -13397,6 +13397,14 @@ this.logAssistantModelLabel(
       this.store.updateSession(sessionId, { status: 'completed' });
       this.emitSessionStatus(sessionId, 'completed');
       this.notifySessionsChanged(sessionId);
+      // 2026-11-10 修复（诊断包 e3f78708「娱乐新闻」15:21 暂停实锤）：活动时间线的
+      // 终态必须照发。正常收尾分支（上方 markCronSessionFinished 尾）与渲染侧手动
+      // 停止（stopSessionRuntime）都补了同款 Completed，唯独这条暂停出口漏了 ——
+      // 渲染侧时间线末条停在 Thinking/Generating，RuntimeActivityTimeline 就一直
+      // 转着「正在思考…」秒数递增（与会话已 completed、详情页已暂停同屏矛盾）。
+      // Completed 在状态行上等价于「不渲染」（见上方 Retrying 收口的注释），发了
+      // 也无害；会话不 running 时下面这行不该补 —— 更早轮次的终态轮不到暂停来盖。
+      this.emitActivity(sessionId, CoworkActivityStage.Completed);
     }
 
     // turn 收尾照做（防 3630s 假超时，判据与理由见 settleCronTurnForRun）。

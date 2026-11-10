@@ -473,6 +473,15 @@ const AssistantTurnHeader: React.FC<{
   processedMs?: number | null;
   /** 本轮还在跑：文案走「已处理 Xs」，过程不折叠。 */
   isStreaming?: boolean;
+  /**
+   * 本轮以「操作者暂停定时任务」收尾（主进程 settleCronRunDisabledByOperator 落的
+   * 中性通知 / 旧版错误条形态都算）。完成态文案不写「已完成 · Xs」，写「已暂停 ·
+   * Xs」—— 2026-11-10 用户报障「关闭正在执行的定时任务后对话窗口提示不正确，与
+   * 定时任务详情不统一」：详情页对同一动作显示的就是「已暂停」，同一屏里 turn 头
+   * 说「已完成」、底下灰卡说「任务已暂停」，两头打架。时长照旧保留（含引擎空转，
+   * 那是如实测量）。
+   */
+  isCronPausedTurn?: boolean;
   /** 过程区当前是否收起（只在该轮跑完时有意义）。 */
   isProcessCollapsed?: boolean;
   /** 本轮有没有可折叠的过程；没有就不给箭头、不可点。 */
@@ -484,6 +493,7 @@ const AssistantTurnHeader: React.FC<{
   agent,
   processedMs,
   isStreaming = false,
+  isCronPausedTurn = false,
   isProcessCollapsed = false,
   canToggleProcess = false,
   onToggleProcess,
@@ -519,9 +529,13 @@ const AssistantTurnHeader: React.FC<{
   // 失败轮；本组件也已拿到 suppressedMessageIds（被错误条接管的错误 id 集合）。
   // 差的是**失败时这一行该说什么**（「已中断」？「已停止」？还是保留耗时、只把
   // 「已完成」换掉）—— 属展示层文案，等用户拍板再动。
-  const completedDurationText = hasDuration && processedMs > 0
-    ? i18nService.t('coworkTurnCompletedFor').replace('{duration}', formatElapsedDuration(processedMs))
-    : null;
+  const completedDurationText = isCronPausedTurn
+    ? (hasDuration && processedMs > 0
+      ? i18nService.t('coworkTurnPausedFor').replace('{duration}', formatElapsedDuration(processedMs))
+      : i18nService.t('coworkTurnPaused'))
+    : hasDuration && processedMs > 0
+      ? i18nService.t('coworkTurnCompletedFor').replace('{duration}', formatElapsedDuration(processedMs))
+      : null;
   const summaryText = isStreaming
     ? i18nService.t('coworkTurnProcessedFor')
       .replace('{duration}', formatElapsedDuration(hasDuration ? processedMs : 0))
@@ -785,6 +799,18 @@ const AssistantTurnBlock: React.FC<{
     [consolidatedItems],
   );
   const [isTranslating, setIsTranslating] = useState(false);
+  // 本轮以「操作者暂停定时任务」收尾：turn 头的完成态文案改写为「已暂停 · Xs」
+  //（判据与理由见 AssistantTurnHeader 的 isCronPausedTurn 注释）。errorKey 两种
+  // 形态都认 —— 2026-11-07 起的中性通知（不带 error）与升级前的旧错误条（带
+  // error，见 isLegacyCronPausedErrorMessage）落的都是同一个 key。
+  const isCronPausedTurn = useMemo(
+    () => turn.assistantItems.some((item) => (
+      item.type === 'system'
+      && typeof item.message.metadata?.errorKey === 'string'
+      && item.message.metadata.errorKey.trim() === CoworkErrorI18nKey.CronRunDisabledByOperator
+    )),
+    [turn.assistantItems],
+  );
   // 消息 id → 译文。思考、正文、过程评论共用这一张表：一个话题一颗开关全翻。
   const [translations, setTranslations] = useState<Record<string, string>>({});
   const [showTranslation, setShowTranslation] = useState(false);
@@ -1351,6 +1377,7 @@ const AssistantTurnBlock: React.FC<{
                 agent={headerAgent}
                 processedMs={processedMs}
                 isStreaming={isStreamingTurn}
+                isCronPausedTurn={isCronPausedTurn}
                 isProcessCollapsed={isProcessCollapsed}
                 canToggleProcess={canToggleProcess}
                 onToggleProcess={() => setIsProcessExpanded((value) => !value)}
