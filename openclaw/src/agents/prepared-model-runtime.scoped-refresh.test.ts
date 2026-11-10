@@ -14,6 +14,7 @@ import {
 import { getPreparedModelRuntimeAuthStore } from "./prepared-model-runtime-auth.js";
 import {
   getPreparedModelRuntimeSnapshot,
+  markPreparedModelRuntimeSnapshotsStale,
   refreshPreparedModelRuntimeSnapshots,
 } from "./prepared-model-runtime.js";
 
@@ -170,6 +171,72 @@ describe("prepared model runtime scoped refresh", () => {
         workspaceDir: "/tmp/workspace-pro",
       }),
     ).toMatchObject({ agentId: "pro", config: nextConfig });
+  });
+
+  // 2026-11-02 field incident: a second config write (sessionStore-only churn)
+  // landed while the first reload's scoped rebuild was still in flight, so an
+  // out-of-scope owner sat at needsRefresh. The empty requested scope must not
+  // degrade to a full refresh there — full invalidation is what superseded
+  // every in-flight turn's plugin generation.
+  it("keeps an empty scope when an out-of-scope owner is mid-rebuild", async () => {
+    mocks.configuredAgentIds = ["pro", "free"];
+    const initialConfig = {
+      agents: {
+        defaults: { model: "openai/gpt-5.5" },
+        entries: { pro: {}, free: {} },
+      },
+    } satisfies OpenClawConfig;
+    const firstReloadConfig = {
+      agents: {
+        defaults: { model: "openai/gpt-5.5" },
+        entries: { pro: {}, free: { model: "openai/gpt-5.6" } },
+      },
+    } satisfies OpenClawConfig;
+    const churnedConfig = {
+      agents: {
+        defaults: { model: "openai/gpt-5.5", sessionStore: { agentId: "pro" } },
+        entries: { pro: {}, free: { model: "openai/gpt-5.6" } },
+      },
+    } satisfies OpenClawConfig;
+    const buildCounts: number[] = [];
+    const onBuildStats = (stats: { agentCount: number }) => {
+      if (stats.agentCount > 0) buildCounts.push(stats.agentCount);
+    };
+
+    await refreshPreparedModelRuntimeSnapshots(initialConfig, {
+      gatewayLifecycle: true,
+      onBuildStats,
+    });
+    // First reload: scoped rebuild of `free` is in flight (its owner is staled
+    // and its publication is queued, not yet completed).
+    const firstReload = refreshPreparedModelRuntimeSnapshots(firstReloadConfig, {
+      gatewayLifecycle: true,
+      agentIds: new Set(["free"]),
+      onBuildStats,
+    });
+    // Second write only churns model-runtime-irrelevant paths and evaluates its
+    // scope synchronously while the first rebuild is still pending.
+    const churnReload = refreshPreparedModelRuntimeSnapshots(churnedConfig, {
+      gatewayLifecycle: true,
+      agentIds: new Set([]),
+      onBuildStats,
+    });
+    await Promise.all([firstReload, churnReload]);
+
+    // No full rebuild: initial(2) + scoped free(1). A degrade would have
+    // rebuilt both agents ([2, 2]) and superseded every lease.
+    expect(buildCounts).toEqual([2, 1]);
+    // The retained owner's config stamp still advanced, so strict catalog
+    // readers accept the new config identity without a new generation.
+    expect(
+      getPreparedModelRuntimeSnapshot({
+        config: churnedConfig,
+        agentId: "pro",
+        agentDir: state.agentDir("pro"),
+        inheritedAuthDir: state.agentDir("default"),
+        workspaceDir: "/tmp/workspace-pro",
+      }),
+    ).toMatchObject({ agentId: "pro", config: churnedConfig });
   });
 });
 

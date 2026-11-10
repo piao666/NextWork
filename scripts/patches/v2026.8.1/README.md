@@ -2203,3 +2203,45 @@ sessionKey 提取 run UUID——手动轮台账 `detail.runId` 是
 重启引擎。
 **退役条件**：上游自带 legacy home 重定向（或桌面端不再存在双树并存格局）
 时删掉本 patch。
+
+## 热重载不再杀在跑轮：model-runtime 作用域剔除无关路径 + 悬空重建并入最新作用域（1110）
+
+`openclaw-model-runtime-reload-scope.patch` 修掉「写配置 → 引擎热重载 → 在跑轮被杀」
+这条根因链（0926 `mcp-hot-reload-disposes-live-runs` 簇的再现）。
+
+**现场**（1110 测试机 TWT 取证，11-02 三次实证 11:00 / 11:29 / 20:49）：用户同时在跑
+3 个任务，每次提问「思考几分钟→卡住→报错」。日志链：app `syncOpenClawConfig` 写
+`agents.entries.twin-*` / `agents.defaults.sessionStore`（twin 发布、HEARTBEAT 修复）→
+网关 `config hot reload applied`（config.set 热投递失败时文件监听 fallback 延迟可达
+40s，turn 起跑闸管不住）→ 在跑轮死于 `prepared model runtime plugin generation was
+superseded` → UI「刚更新了配置或插件，AI 引擎重启了一下，这一轮被中断」。「思考几分钟」
+= 被杀轮重驱 + `late_completion_after_downstream_close`（三天 841 次，被杀 run 中断
+模型请求、上游继续生成所致）。
+
+**两处治本**：
+
+1. `src/gateway/server-reload-model-runtime-scope.ts` —— `resolveReloadAgentIds` 新增
+   `MODEL_RUNTIME_IRRELEVANT_PATH_PREFIXES`（`meta` / `skills` / `session` /
+   `agents.defaults.sessionStore` / `agents.defaults.heartbeat`）。这些路径要么映射
+   `config-reload-plan` 的 `kind: "none"`、要么只是 hooks/heartbeat 热动作，都不参与
+   prepared runtime 的 ownerKey 或 catalog 戳，却原来会把作用域打成 undefined（全量）。
+   全无关写入现在解析成**空集**：`refreshPreparedModelRuntimeSnapshots` 只推 config 戳、
+   不换代、不动任何在跑租约。`agents.entries.*` 本地变更仍按 agent 作用域；
+   `agents.defaults.model` / `sandbox` / `models.providers.*` 等真影响 runtime 的仍全量。
+2. `src/agents/prepared-model-runtime.refresh-scope.ts` —— `resolveSafeRefreshAgentIds`
+   原来见 out-of-scope owner 处于 `needsRefresh` 就降级全量。但每次 refresh 都 bump
+   `refreshRequestEpoch`，早先那次 scoped 刷新的队列重建**已被作废悬空**，降级全量
+   = 杀所有在跑轮去重建本该那次重建的 owner。现在把悬空 owner **并入本次作用域**
+   （`resolved.add`），由最新 publication 接管重建。
+
+**测试**：`server-reload-model-runtime-scope.test.ts` 直接拿三次事故的原始 changedPaths
+钉回归（空集返回、无关路径不触发全量、真 defaults 仍全量）；
+`prepared-model-runtime.scoped-refresh.test.ts` 新增「第一次 scoped 刷新在途 + 空集刷新
+同步闯入」用例（buildCounts `[2,1]`，降级形态 `[2,2]` 即失败）。18/18 过。大范围 A/B
+对照：`prepared-model-runtime` / `lifecycle` 两份带不带本 patch 失败数完全一致（34，全是
+`D:\tmp` vs `/tmp` 的 Windows 路径既有红基线，与本 patch 无关）。
+
+**生效条件**：改的是引擎源码 → **必须重建 runtime**（`openclaw:runtime:*`，验证=
+patchHash 变，重建前关 dev 应用）。已发布包不受影响，测试机要装新包才修好。
+
+**退役条件**：上游 `resolveReloadAgentIds` 自带 model-runtime 作用域判定时删掉本 patch。

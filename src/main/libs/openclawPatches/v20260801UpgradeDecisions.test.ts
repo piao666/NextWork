@@ -84,6 +84,14 @@ const RETAINED_PATCHES = [
   'openclaw-memory-sidecar-archive-generations.patch',
   'openclaw-message-dingtalk-connector-routing-gate.patch',
   'openclaw-midturn-precheck-no-terminal-error.patch',
+  // 2026-11-10（测试机 twin 报障，11-02 三次实证 11:00/11:29/20:49）：app 写
+  // agents 配置触发网关热重载，model-runtime 全量换代把在跑轮的插件代际作废
+  // （「引擎重启中断」+ late_completion_after_downstream_close 三天 841 次）。
+  // ① reload 作用域剔除 sessionStore/skills/meta/session/heartbeat 等 model-runtime
+  //    无关路径，全无关=空集只推 config 戳不换代；② 被作废 publication 的悬空重建
+  //    owner 并入最新作用域，不降级全量。scoped-refresh / reload-scope 两份测试
+  //    直接拿事故原始 changedPaths 钉回归。
+  'openclaw-model-runtime-reload-scope.patch',
   'openclaw-omit-default-model-from-system-prompt.patch',
   'openclaw-openai-compatible-cache-control.patch',
   'openclaw-openai-completions-tool-call-repair.patch',

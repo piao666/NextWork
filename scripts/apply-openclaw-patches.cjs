@@ -1412,6 +1412,40 @@ const v20260801StrongPatchValidators = {
       snippets: ['"requires"', '"op"'],
     },
   ],
+  // 2026-11-10（测试机 twin 报障，11-02 三次实证）：app 写 agents 配置（twin 发布
+  // / sessionStore 归属）触发网关热重载，引擎把在跑轮的插件代际作废——「引擎重启
+  // 中断」+ late_completion_after_downstream_close 三天 841 次。两处治本：
+  // ① reload 作用域剔除 model-runtime 无关路径（sessionStore/skills/meta/session/
+  //    heartbeat），全无关=空集只推 config 戳不换代；② 被作废 publication 的悬空
+  // 重建 owner 并入最新作用域，不再降级全量刷新（全量=杀所有在跑轮租约）。
+  'openclaw-model-runtime-reload-scope.patch': [
+    {
+      file: 'src/gateway/server-reload-model-runtime-scope.ts',
+      snippets: [
+        'MODEL_RUNTIME_IRRELEVANT_PATH_PREFIXES',
+        '"agents.defaults.sessionStore"',
+      ],
+      orderedSnippets: [
+        'if (isModelRuntimeIrrelevantReloadPath(path)) {',
+        'continue;',
+        'const match = /^agents\\.entries\\.([^.]+)(?:\\.|$)/.exec(path);',
+        'agentIds.add(normalizeAgentId(match[1]));',
+        'return agentIds;',
+      ],
+    },
+    {
+      file: 'src/agents/prepared-model-runtime.refresh-scope.ts',
+      snippets: [
+        "The invalidated owner's rebuild was orphaned by a superseded publication",
+      ],
+      orderedSnippets: [
+        'if (owner.needsRefresh) {',
+        'resolved.add(owner.input.agentId);',
+        'continue;',
+        '}',
+      ],
+    },
+  ],
 };
 
 v20260801StrongPatchValidators['zzz-openclaw-plugin-degraded-startup.patch'] = [
