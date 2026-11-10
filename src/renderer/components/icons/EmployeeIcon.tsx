@@ -1,4 +1,4 @@
-import { ArrowPathIcon, ArrowUturnLeftIcon, ChatBubbleLeftEllipsisIcon, CheckCircleIcon, CloudArrowUpIcon, EyeIcon, MagnifyingGlassIcon, PencilSquareIcon, PlusIcon, TrashIcon, UsersIcon, XMarkIcon } from '@heroicons/react/24/outline';
+import { ArrowPathIcon, ArrowUturnLeftIcon, ChatBubbleLeftEllipsisIcon, CheckCircleIcon, CloudArrowUpIcon, EyeIcon, FolderOpenIcon, ListBulletIcon, MagnifyingGlassIcon, PencilSquareIcon, PlusIcon, ShareIcon, TrashIcon, UsersIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import { CheckCircleIcon as SolidCheckCircleIcon, XCircleIcon as SolidXCircleIcon } from '@heroicons/react/24/solid';
 import React, { useEffect, useState } from 'react';
 
@@ -24,6 +24,10 @@ const fallbackIcons = {
   [EmployeeIconName.Upload]: CloudArrowUpIcon,
   [EmployeeIconName.SettingsEdit]: PencilSquareIcon,
   [EmployeeIconName.Preview]: EyeIcon,
+  [EmployeeIconName.OpenFolder]: FolderOpenIcon,
+  [EmployeeIconName.BatchTasks]: ListBulletIcon,
+  [EmployeeIconName.RenameTask]: PencilSquareIcon,
+  [EmployeeIconName.ShareTask]: ShareIcon,
 };
 
 const EmployeeIcon: React.FC<{ name: EmployeeIconName; className?: string }> = ({ name, className = '' }) => {

@@ -1,4 +1,3 @@
-import { ShareIcon } from '@heroicons/react/20/solid';
 import { ExclamationTriangleIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 
@@ -11,10 +10,10 @@ import {
   getIMSessionPlatformLogo,
 } from '../cowork/imSessionDisplay';
 import AliTaskErrorIcon from '../icons/AliTaskErrorIcon';
-import EditIcon from '../icons/EditIcon';
 import EllipsisHorizontalIcon from '../icons/EllipsisHorizontalIcon';
+import EmployeeIcon from '../icons/EmployeeIcon';
+import { EmployeeIconName } from '../icons/employeeIconData';
 import IMTaskPlatformIcon, { hasIMTaskPlatformIcon } from '../icons/IMTaskPlatformIcon';
-import ListChecksIcon from '../icons/ListChecksIcon';
 import LoadingIcon from '../icons/LoadingIcon';
 import PushPinIcon from '../icons/PushPinIcon';
 import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
@@ -291,7 +290,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
             <img
               src={`${import.meta.env.BASE_URL}icon_loading.png`}
               alt=""
-              className="h-3 w-3 animate-spin [animation-direction:reverse]"
+              className="h-4 w-4 animate-spin [animation-direction:reverse]"
               aria-hidden="true"
               draggable={false}
             />
@@ -436,7 +435,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
               event.currentTarget.blur();
               void onTogglePin(nextPinned);
             }}
-            className={`group/pin inline-flex h-5 w-5 items-center justify-center rounded text-[#8D8D8D] transition-colors hover:text-[#181818] dark:hover:text-foreground focus-visible:text-[#181818] dark:focus-visible:text-foreground focus:outline-none ${
+            className={`group/pin inline-flex h-5 w-5 items-center justify-center rounded text-[#181818] dark:text-foreground transition-colors hover:text-[#181818] dark:hover:text-foreground focus-visible:text-[#181818] dark:focus-visible:text-foreground focus:outline-none ${
               task.pinned
                 ? 'opacity-100'
                 : suppressPinHover
@@ -488,7 +487,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
                 className={menuItemClassName}
                 role="menuitem"
               >
-                <ListChecksIcon className={menuIconClassName} />
+                <EmployeeIcon name={EmployeeIconName.BatchTasks} className={menuIconClassName} />
                 {i18nService.t('batchOperations')}
               </button>
             )}
@@ -502,7 +501,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
               className={menuItemClassName}
               role="menuitem"
             >
-              <EditIcon className={menuIconClassName} />
+              <EmployeeIcon name={EmployeeIconName.RenameTask} className={menuIconClassName} />
               {i18nService.t('renameConversation')}
             </button>
             <button
@@ -528,7 +527,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
               className={menuItemClassName}
               role="menuitem"
             >
-              <ShareIcon className={menuIconClassName} />
+              <EmployeeIcon name={EmployeeIconName.ShareTask} className={menuIconClassName} />
               {i18nService.t('coworkShareSession')}
             </button>
           </div>

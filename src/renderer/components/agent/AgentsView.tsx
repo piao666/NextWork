@@ -3300,16 +3300,23 @@ const EmployeeDetailPanel: React.FC<EmployeeDetailPanelProps> = ({ employee, onH
       }}
     >
       <header className="employee-market-detail-header">
-        <img
-          src={employee.avatar || FALLBACK_AGENT_AVATAR_SRC}
-          alt=""
-          className="employee-market-detail-avatar"
-          onError={(event) => {
-            const fallback = new URL(FALLBACK_AGENT_AVATAR_SRC, window.location.href).href;
-            if (event.currentTarget.src !== fallback) event.currentTarget.src = fallback;
-          }}
-          draggable={false}
-        />
+        <div className="employee-market-detail-avatar-frame">
+          <img
+            src={employee.avatar || FALLBACK_AGENT_AVATAR_SRC}
+            alt=""
+            className="employee-market-detail-avatar"
+            onLoad={(event) => {
+              const image = event.currentTarget;
+              const assetBaseUrl = new URL(import.meta.env.BASE_URL, window.location.href).href;
+              image.style.transform = `scale(${getEmployeeCardAvatarScale(image.currentSrc || image.src, assetBaseUrl)})`;
+            }}
+            onError={(event) => {
+              const fallback = new URL(FALLBACK_AGENT_AVATAR_SRC, window.location.href).href;
+              if (event.currentTarget.src !== fallback) event.currentTarget.src = fallback;
+            }}
+            draggable={false}
+          />
+        </div>
         <div className="employee-market-detail-identity">
           <h2 id="employee-market-detail-title" title={employee.name}>{employee.name}</h2>
           <div className="flex items-center gap-2">

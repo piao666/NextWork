@@ -35,7 +35,7 @@
 .employee-distill-title-row h2 { margin: 0; color: #000000; font-size: 18px; font-weight: 500; line-height: 24px; }
 .employee-distill-title-copy > span { width: 1px; height: 12px; background: #868686; }
 .employee-distill-title-copy > p { margin: 0; color: #868686; font-size: 13px; font-weight: 400; line-height: 16px; white-space: nowrap; }
-.employee-distill-close { display: flex; align-items: center; justify-content: center; width: 20px; height: 20px; border-radius: 4px; color: #181818; }
+.employee-distill-close { display: flex; align-items: center; justify-content: center; width: 24px; height: 24px; border-radius: 4px; color: #181818; }
 .employee-distill-close:hover { background: #f5f6f7; color: #181818; }
 .employee-distill-close svg { width: 20px; height: 20px; }
 

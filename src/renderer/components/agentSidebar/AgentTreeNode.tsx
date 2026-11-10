@@ -13,7 +13,8 @@ import { AgentConfirmDialogVariant } from '../agent/constants';
 import RecoverableAgentImageAvatar from '../agent/RecoverableAgentImageAvatar';
 import { CoworkUiEvent } from '../cowork/constants';
 import EllipsisHorizontalIcon from '../icons/EllipsisHorizontalIcon';
-import PencilIcon from '../icons/PencilIcon';
+import EmployeeIcon from '../icons/EmployeeIcon';
+import { EmployeeIconName } from '../icons/employeeIconData';
 import PushPinIcon from '../icons/PushPinIcon';
 import SidebarEditIcon from '../icons/SidebarEditIcon';
 import SidebarExpandIcon from '../icons/SidebarExpandIcon';
@@ -49,7 +50,7 @@ interface AgentTreeNodeProps {
 
 const ACTION_MENU_VIEWPORT_PADDING = 8;
 const ACTION_MENU_VERTICAL_GAP = 4;
-const ACTION_MENU_HEIGHT = 104;
+const ACTION_MENU_HEIGHT = 130;
 const AGENT_TASKS_TRANSITION_MS = 200;
 
 const AgentAvatar: React.FC<{ agent: AgentSidebarAgentNode }> = ({ agent }) => {
@@ -140,11 +141,11 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
     return b.timestamp - a.timestamp;
   });
   const menuItemClassName =
-    'flex w-full items-center gap-2 whitespace-nowrap px-2.5 py-1.5 text-left text-[13px] text-foreground transition-colors hover:bg-black/[0.03] dark:hover:bg-white/[0.04]';
+    'flex h-8 w-full items-center gap-1.5 whitespace-nowrap rounded-lg px-2 py-1.5 text-left text-[14px] font-normal leading-5 text-[#181818] transition-colors hover:bg-[#E1E3E8]/50 dark:text-foreground dark:hover:bg-surface-raised';
   const dangerMenuItemClassName =
-    'flex w-full items-center gap-2 whitespace-nowrap px-2.5 py-1.5 text-left text-[13px] text-red-500 transition-colors hover:bg-red-500/10';
+    `${menuItemClassName} !text-[#F00E0E]`;
   const disabledMenuItemClassName =
-    'flex w-full cursor-not-allowed items-center gap-2 whitespace-nowrap px-2.5 py-1.5 text-left text-[13px] text-secondary/40';
+    `${menuItemClassName} cursor-not-allowed opacity-40`;
   const rowActionButtonClassName =
     'inline-flex h-5 w-5 items-center justify-center rounded text-[#8D8D8D] transition-colors hover:text-[#181818] dark:hover:text-foreground focus-visible:text-[#181818] dark:focus-visible:text-foreground';
   const rowEditActionButtonClassName =
@@ -380,30 +381,33 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
         {menuPosition && (
           <div
             ref={menuRef}
-            className="fixed z-[60] w-max min-w-[104px] max-w-[calc(100vw-16px)] overflow-hidden rounded-lg border border-border bg-surface shadow-lg"
+            className="fixed z-[60] flex w-[140px] max-w-[calc(100vw-16px)] flex-col rounded-2xl bg-white p-2 shadow-[0_0_12px_rgba(0,0,0,0.08)] ring-1 ring-inset ring-black/[0.08] dark:bg-surface dark:ring-border"
             style={{ top: menuPosition.top, right: menuPosition.right }}
             role="menu"
           >
-            {onEditAgent && (
+            <div className="flex flex-col gap-0.5">
+              {onEditAgent && (
+                <button
+                  type="button"
+                  onClick={handleEditMenuClick}
+                  className={menuItemClassName}
+                  role="menuitem"
+                >
+                  <EmployeeIcon name={EmployeeIconName.RenameTask} className={menuIconClassName} />
+                  {i18nService.t('edit')}
+                </button>
+              )}
               <button
                 type="button"
-                onClick={handleEditMenuClick}
+                onClick={handleToggleAgentPin}
                 className={menuItemClassName}
                 role="menuitem"
               >
-                <PencilIcon className={menuIconClassName} />
-                {i18nService.t('edit')}
+                <PushPinIcon slashed={agent.pinned} className={menuIconClassName} />
+                {agent.pinned ? i18nService.t('agentUnpin') : i18nService.t('agentPin')}
               </button>
-            )}
-            <button
-              type="button"
-              onClick={handleToggleAgentPin}
-              className={menuItemClassName}
-              role="menuitem"
-            >
-              <PushPinIcon slashed={agent.pinned} className={menuIconClassName} />
-              {agent.pinned ? i18nService.t('agentUnpin') : i18nService.t('agentPin')}
-            </button>
+            </div>
+            <div role="separator" className="my-2 h-0 shadow-[0_0_0_0.5px_rgba(225,227,232,0.5)] dark:shadow-[0_0_0_0.5px_var(--lobster-border)]" />
             {isMainAgent ? (
               <button
                 type="button"

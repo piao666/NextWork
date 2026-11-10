@@ -1,5 +1,4 @@
 import { ArrowTopRightOnSquareIcon } from '@heroicons/react/20/solid';
-import { FolderIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useDispatch } from 'react-redux';
@@ -10,6 +9,8 @@ import { type Artifact, ArtifactTypeValue } from '@/types/artifact';
 import { revealLocalPathWithToast, showShellFailureToast } from '@/utils/localFileActions';
 
 import { ENABLE_ARTIFACT_SHARE } from '../../../shared/featureFlags';
+import EmployeeIcon from '../icons/EmployeeIcon';
+import { EmployeeIconName } from '../icons/employeeIconData';
 import { useOptionalArtifactFileShare } from './ArtifactFileShareController';
 import { isArtifactFileShareable } from './artifactFileSharePolicy';
 import ArtifactPreviewIdentity, { ArtifactPreviewGlobeIcon } from './ArtifactPreviewIdentity';
@@ -295,7 +296,7 @@ const OpenDropdown: React.FC<OpenDropdownProps> = ({
             onClick={handleRevealInFolder}
             className="flex w-full items-center gap-2.5 px-3 py-2 text-sm text-foreground hover:bg-surface-raised transition-colors text-left"
           >
-            <FolderIcon className="w-4 h-4 text-secondary flex-shrink-0" />
+            <EmployeeIcon name={EmployeeIconName.OpenFolder} className="w-4 h-4 text-secondary flex-shrink-0" />
             <span>{t('artifactOpenInFolder')}</span>
           </button>
         </>

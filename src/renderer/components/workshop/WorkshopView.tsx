@@ -1659,7 +1659,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
           //     别因为"现在背景是干净的"就顺手补个 `bg-*`：设计稿里顶栏与内容区同底，补了反而多一道色差。
           className={`workshop-header draggable flex h-16 shrink-0 items-center gap-3 ${activeTab === 'board' ? 'px-6' : ''}`}
         >
-          <div className="flex min-w-0 flex-1 items-center">
+          <div className="flex min-w-0 flex-1 items-center gap-3">
             {/* 侧边栏收起态的「展开 + 新建任务」按钮组（2026-10-29 补）。
                 ⚠️ 别删：侧边栏收起后宽度归 0，`Sidebar` 里那个 `onToggleCollapse` 按钮
                 跟着一起没了，而工坊此前**没有任何替代入口** ⇒ Mac 上收起来就再也展不回去。
@@ -2059,7 +2059,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                   （阴影方案已被否掉）；这次是产品点名要的例外，不冲突 —— 但**别再往里加第三种条件**。 */}
         <div
           className={`workshop-body workshop-scrollbar flex min-h-0 w-full flex-1 flex-col ${activeTab === 'pending' ? 'overflow-y-auto overflow-x-hidden' : ''} ${
-            activeTab === 'board' || (autonomousOn && pendingProposals.length === 0)
+            activeTab === 'board' || pendingProposals.length === 0
               ? ''
               : 'bg-[radial-gradient(47%_25%_at_50%_110%,color-mix(in_srgb,var(--lobster-primary)_20%,transparent)_0%,#294afb00_100%),radial-gradient(40%_43%_at_50%_53%,color-mix(in_srgb,var(--lobster-primary)_30%,transparent)_0%,#ffffff00_100%)]'
           }`}

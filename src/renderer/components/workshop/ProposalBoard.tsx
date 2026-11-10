@@ -217,13 +217,13 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
               src={EMPTY_IMAGE}
               alt=""
               aria-hidden="true"
-              className="workshop-empty-illustration--light pointer-events-none h-[187px] w-[280px] select-none max-[960px]:h-[131px] max-[960px]:w-[196px]"
+              className="workshop-empty-illustration--light pointer-events-none h-auto w-[240px] shrink-0 select-none max-[960px]:w-[196px]"
             />
             <img
               src={EMPTY_DARK_IMAGE}
               alt=""
               aria-hidden="true"
-              className="workshop-empty-illustration--dark pointer-events-none hidden h-[187px] w-[280px] select-none max-[960px]:h-[131px] max-[960px]:w-[196px]"
+              className="workshop-empty-illustration--dark pointer-events-none hidden h-auto w-[240px] shrink-0 select-none max-[960px]:w-[196px]"
             />
             {/* 标题规格（用户 2026-10-26 二次确认，来自设计稿标注）：
                 PingFang SC / **22px** / 字重 **500** / 行高 **32px** / 字距 0 / 文字-T1。
@@ -233,7 +233,7 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
                 `AdjustProposalDialog.tsx` 的对话框标题）。
                 `max-[960px]:text-lg` 是原来的窄屏档，保留；它的行高（28px）会盖掉宽屏的
                 `leading-8`，靠的是 Tailwind 把响应式变体统一排在 base utilities 之后。 */}
-            <h3 className="mt-6 text-[22px] font-medium leading-8 text-foreground max-[960px]:text-lg">
+            <h3 className="text-[22px] font-medium leading-8 text-foreground max-[960px]:text-lg">
               开启自主进化，让经验沉淀为SKILL
             </h3>
             {/* 副文案规格（用户 2026-10-26 二次确认）：PingFang SC / **14px** / 400 / 行高 **24px** / 字距 0 / 文字-T3。

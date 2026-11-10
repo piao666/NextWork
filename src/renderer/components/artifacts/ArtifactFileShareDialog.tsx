@@ -108,8 +108,8 @@ interface ArtifactFileShareDialogProps {
 
 const CloseIcon = () => (
   <svg
-    width="16"
-    height="16"
+    width="20"
+    height="20"
     viewBox="0 0 16 16"
     fill="none"
     stroke="currentColor"
@@ -247,7 +247,7 @@ const AccessSwitch: FC<{
     onClick={onToggle}
     className={`inline-flex h-[22px] w-10 flex-shrink-0 items-center rounded-full transition-colors ${
       disabled ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'
-    } ${checked ? 'bg-primary' : 'bg-gray-300 dark:bg-gray-600'}`}
+    } ${checked ? 'bg-black dark:bg-primary' : 'bg-gray-300 dark:bg-gray-600'}`}
   >
     <span
       className={`h-[18px] w-[18px] rounded-full bg-surface shadow transition-transform ${
@@ -427,7 +427,7 @@ const ArtifactFileShareDialog = ({
             type="button"
             onClick={onClose}
             disabled={Boolean(operation)}
-            className="inline-flex h-4 w-4 items-center justify-center rounded text-muted transition-colors hover:bg-surface hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+            className="inline-flex h-5 w-5 items-center justify-center rounded text-[#6B6B6B] transition-colors hover:bg-surface hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50 dark:text-muted"
             aria-label={t('close')}
             title={t('close')}
           >
@@ -482,7 +482,7 @@ const ArtifactFileShareDialog = ({
 
         <div
           id="artifact-file-share-dialog-description"
-          className="mt-2 min-h-5 text-xs leading-5 text-muted"
+          className="mt-2 min-h-5 text-xs leading-5 text-[#B5B5B5] dark:text-muted"
         >
           {isPreparing && (
             <span className="inline-flex items-center gap-2" role="status">
@@ -567,7 +567,7 @@ const ArtifactFileShareDialog = ({
                     />
                     <span
                       aria-hidden="true"
-                      className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-[#D1D1D1] text-white transition-colors dark:border-border [&>svg]:opacity-0 peer-checked:border-primary peer-checked:bg-primary peer-checked:[&>svg]:opacity-100 peer-focus-visible:ring-2 peer-focus-visible:ring-primary/40 peer-disabled:opacity-50"
+                      className="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full border border-[#D1D1D1] text-white transition-colors dark:border-border [&>svg]:opacity-0 peer-checked:border-black peer-checked:bg-black dark:peer-checked:border-primary dark:peer-checked:bg-primary peer-checked:[&>svg]:opacity-100 peer-focus-visible:ring-2 peer-focus-visible:ring-primary/40 peer-disabled:opacity-50"
                     >
                       <CheckIcon />
                     </span>
@@ -616,7 +616,7 @@ const ArtifactFileShareDialog = ({
                 type="button"
                 onClick={onSubmitPermission}
                 disabled={!canSubmitPermission || Boolean(operation) || trialStatus.isExpired}
-                className="inline-flex h-10 min-w-[128px] items-center justify-center rounded-lg bg-primary px-4 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-50"
+                className="inline-flex h-10 min-w-[128px] items-center justify-center rounded-lg bg-[#181818] px-4 text-sm font-medium text-white transition-colors hover:bg-[#181818]/90 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-primary dark:hover:bg-primary-hover"
               >
                 {isPermissionUpdating
                   ? t('artifactFileSharePermissionUpdating')

@@ -1518,7 +1518,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         className="cowork-home-avatar relative flex-shrink-0 overflow-visible"
       >
         <img
-          src={`${import.meta.env.BASE_URL}new/logo-input.gif`}
+          src={`${import.meta.env.BASE_URL}blue_robot.gif`}
           alt="main agent"
           draggable={false}
           className="block h-full w-full object-contain"
