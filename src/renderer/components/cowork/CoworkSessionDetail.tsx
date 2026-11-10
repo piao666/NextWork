@@ -6186,10 +6186,9 @@ if (isAgentBrowserPreviewTabOpen) {
   const artifactPanelFrameWidth = isArtifactPanelVisible
     ? artifactPanelContentWidth + ARTIFACT_PANEL_RESIZE_HANDLE_WIDTH
     : 0;
-  const artifactHeaderWidth = isArtifactPanelVisible
-    ? isArtifactPanelExpanded && contentRowWidth > 0
-      ? contentRowWidth
-      : Math.max(0, artifactPanelFrameWidth - ARTIFACT_PANEL_RESIZE_HANDLE_WIDTH)
+  const showHeaderNavigation = isSidebarCollapsed && !isWindows;
+  const artifactHeaderWidth = isArtifactPanelVisible && !isArtifactPanelExpanded
+    ? Math.max(0, artifactPanelFrameWidth - ARTIFACT_PANEL_RESIZE_HANDLE_WIDTH)
     : undefined;
   const artifactPanelRenderMinWidth = isArtifactPanelExpanded
     ? expandedArtifactPanelContentWidth
@@ -6388,35 +6387,45 @@ if (isAgentBrowserPreviewTabOpen) {
         }`}
       >
         {/* Left side: Toggle buttons (when collapsed) + Title */}
-        <div className="flex h-full min-w-0 flex-1 items-center gap-2 pr-4">
-          {isSidebarCollapsed && !isWindows && (
-            <div className="non-draggable pl-[68px] flex items-center gap-1">
-              <button
-                type="button"
-                onClick={onToggleSidebar}
-                className="h-8 w-8 inline-flex items-center justify-center rounded-lg text-secondary hover:bg-surface-raised transition-colors"
-              >
-                <SidebarToggleIcon className="h-4 w-4" isCollapsed={true} />
-              </button>
-              <button
-                type="button"
-                onClick={onNewChat}
-                className="h-8 w-8 inline-flex items-center justify-center rounded-lg text-secondary hover:bg-surface-raised transition-colors"
-              >
-                <SidebarMenuIcon name={SidebarMenuIconName.NewTask} className="h-4 w-4" />
-              </button>
-              {updateBadge}
-            </div>
-          )}
-          <h1 className="min-w-0 flex-1 truncate text-sm leading-5 font-medium text-foreground">
-            {getSessionTitleForDisplay(currentSession.title) || i18nService.t('coworkNewSession')}
-          </h1>
-        </div>
+        {(!isArtifactPanelExpanded || showHeaderNavigation) && (
+          <div className={`flex h-full items-center gap-2 pr-4 ${
+            isArtifactPanelExpanded ? 'shrink-0' : 'min-w-0 flex-1'
+          }`}>
+            {showHeaderNavigation && (
+              <div className={`non-draggable flex shrink-0 items-center gap-1 ${
+                isMac && isArtifactPanelExpanded ? 'pl-[84px]' : 'pl-[68px]'
+              }`}>
+                <button
+                  type="button"
+                  onClick={onToggleSidebar}
+                  className="h-8 w-8 inline-flex items-center justify-center rounded-lg text-secondary hover:bg-surface-raised transition-colors"
+                >
+                  <SidebarToggleIcon className="h-4 w-4" isCollapsed={true} />
+                </button>
+                <button
+                  type="button"
+                  onClick={onNewChat}
+                  className="h-8 w-8 inline-flex items-center justify-center rounded-lg text-secondary hover:bg-surface-raised transition-colors"
+                >
+                  <SidebarMenuIcon name={SidebarMenuIconName.NewTask} className="h-4 w-4" />
+                </button>
+                {updateBadge}
+              </div>
+            )}
+            {!isArtifactPanelExpanded && (
+              <h1 className="min-w-0 flex-1 truncate text-sm leading-5 font-medium text-foreground">
+                {getSessionTitleForDisplay(currentSession.title) || i18nService.t('coworkNewSession')}
+              </h1>
+            )}
+          </div>
+        )}
 
         {/* Right side: Artifact toggle */}
         <div
           ref={artifactHeaderRef}
-          className={`flex h-full shrink-0 items-center gap-1 ${
+          className={`flex h-full items-center gap-1 ${
+            isArtifactPanelExpanded ? 'min-w-0 flex-1' : 'shrink-0'
+          } ${
             isArtifactPanelVisible
               ? isArtifactPanelExpanded
                 ? '-mr-4 pr-4'
@@ -6692,7 +6701,7 @@ if (isAgentBrowserPreviewTabOpen) {
             <button
               type="button"
               onClick={handleToggleArtifactPanelExpanded}
-              className={`non-draggable relative inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors ${
+              className={`non-draggable relative inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-colors ${
                 isArtifactPanelExpanded
                   ? 'bg-surface-raised text-foreground hover:bg-surface-hover'
                   : 'text-secondary hover:bg-surface-raised hover:text-foreground'
@@ -6718,7 +6727,7 @@ if (isAgentBrowserPreviewTabOpen) {
           <button
             type="button"
             onClick={handleToggleArtifactPanel}
-            className="non-draggable relative h-8 w-8 inline-flex items-center justify-center rounded-lg text-secondary hover:bg-surface-raised transition-colors"
+            className="non-draggable relative h-8 w-8 shrink-0 inline-flex items-center justify-center rounded-lg text-secondary hover:bg-surface-raised transition-colors"
             aria-label={i18nService.t('artifactPanelToggle')}
           >
             <ArtifactPanelIcon className="h-4 w-4" open={isPanelOpen} />
