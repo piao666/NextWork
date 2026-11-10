@@ -5114,6 +5114,26 @@ const getCoworkEngineRouter = () => {
       } catch (error) {
         console.warn('[Main] Failed to set up channel session sync:', error);
       }
+      // 2026-11-10 agent-missing 自动恢复注入：chat.send 被引擎以
+      // `Agent "…" no longer exists in configuration` 拒时（分身配置写盘成功但
+      // 网关 watcher 没拾起 + 硬重启被限速，盘上有内存无 —— 11-09/11-10 两诊断
+      // 包定案），adapter 调这里把盘上 openclaw.json 再走一次 config.set 热投递，
+      // 确认后原参重发一次。与 _syncOpenClawConfigImpl 的热投递同一条通道、
+      // 同一份 readConfigFile（读到的是最新盘上内容）。详见
+      // openclawRuntimeAdapter 里 tryRecoverChatSendAfterAgentMissing 的注释。
+      openClawRuntimeAdapter.setConfigRedeliveryDelegate(() => {
+        const manager = getOpenClawEngineManager();
+        return deliverOpenClawConfigToGateway({
+          reason: 'agent-missing-recovery',
+          gatewayPhase: manager.getStatus().phase,
+          readConfigFile: () => fs.readFileSync(manager.getConfigPath(), 'utf8'),
+          configPath: manager.getConfigPath(),
+          ensureRpcClient: async () => (
+            openClawRuntimeAdapter ? openClawRuntimeAdapter.ensureGatewayRpcClient() : null
+          ),
+          scheduleDeferredRestart: scheduleDeferredGatewayRestart,
+        });
+      });
     }
     coworkEngineRouter = new CoworkEngineRouter({
       getCurrentEngine: resolveCoworkAgentEngine,

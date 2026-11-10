@@ -342,6 +342,31 @@ export const CoworkErrorI18nKey = {
   ToolLoopBlocked: 'coworkErrorToolLoopBlocked',
   Unknown: 'coworkErrorUnknown',
   AgentMissing: 'coworkErrorAgentMissing',
+  /**
+   * 引擎拒收 chat.send：会话归属的 agent **不在引擎当前内存配置里**。引擎原文
+   * 固定形如 `Agent "twin-…" no longer exists in configuration`（errorCode
+   * INVALID_REQUEST，ws 日志 `⇄ res ✗ chat.send`）。
+   *
+   * 两种真实成因共用同一句原文，引擎侧无法区分：
+   *   1. **配置未送达**（2026-11-09/11-10 两诊断包定案）：数字分身刚蒸馏完，
+   *      app 侧 fallback 直写 openclaw.json 成功，但网关 watcher 没拾起、硬重启
+   *      又被限速 —— 盘上有、内存无。这种**可自愈**：主进程 chat.send 恢复逻辑
+   *      （openclawRuntimeAdapter 的 agent-missing 重投）会自动救回；救不回时
+   *      重启应用即恢复。
+   *   2. **真被删除**：agent 已删干净，app 库也没有了（那种走 AgentMissing 更准，
+   *      但引擎原文相同，分类层分不出来 —— 由文案两可覆盖）。
+   *
+   * 为什么必须单独立一条：这句话里没有任何 ERROR_RULES 认得的词，此前整条落到
+   * 兜底 ModelRequestFailed —— 界面说「模型请求失败。可以点『重试』…」，用户
+   * 被支去查模型配置/网络（11-09 现场：用户重发三次全同错，日志留痕
+   * `[CoworkError] 错误条未弹（引擎未给出可识别原因）`）。真实出路是「稍候重试
+   * （等重投收敛）或重启应用」，与模型毫无关系。
+   *
+   * 判据取特征词组 `no longer exists in configuration`：这是引擎固定措辞，
+   * 普通对话（用户输入、模型回复）不会出现，不存在抢答风险。刻意不带
+   * `agent` 前缀约束：引擎若改主语（`Skill …` / cron 目标）语义同构。
+   */
+  AgentConfigMissing: 'coworkErrorAgentConfigMissing',
   EnterpriseCreditBatchesExpired: 'coworkErrorEnterpriseCreditBatchesExpired',
   EnterpriseMemberQuotaExhausted: 'coworkErrorEnterpriseMemberQuotaExhausted',
   EnterprisePoolExhausted: 'coworkErrorEnterprisePoolExhausted',
@@ -803,6 +828,19 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   [
     /no\s+explicit\s+owner|agent-prefixed\s+session\s+key|select\s+an\s+agent\s+explicitly/i,
     CoworkErrorI18nKey.AgentSelectionRequired,
+  ],
+  // 引擎拒收「会话归属的 agent 不在当前配置里」（chat.send INVALID_REQUEST）：
+  //   `Agent "twin-70f40262-…" no longer exists in configuration`
+  //
+  // **必须排在宽规则之前**（2026-11-10 加）：这句里没有失败语义词，落到兜底
+  // ModelRequestFailed 后界面说「模型请求失败」，而真实成因是「分身配置没送达
+  // 引擎内存」（11-09/11-10 两诊断包：fallback 写盘成功但 watcher 没拾起，重投
+  // 或重启即恢复）或「分身已删」。判据 `no longer exists in configuration` 是
+  // 引擎固定措辞，普通对话不会出现，无抢答风险。详见枚举里 AgentConfigMissing
+  // 的注释（两种成因两可的口径写在那里）。
+  [
+    /no\s+longer\s+exists\s+in\s+configuration/i,
+    CoworkErrorI18nKey.AgentConfigMissing,
   ],
   // OAuth / token refresh failures. Must precede generic auth handling.
   [new RegExp(`oauth.*(invalid|expired|failed|error|scope|token|callback|authorization|not completed)|auth[_ ]refresh|refresh[_ ]timeout|callback[_ ](timeout|validation)|${OAUTH_TOKEN_PATTERN}.*(expired|invalid)|invalid.*${OAUTH_TOKEN_PATTERN}|\\btoken\\b(?:\\s+has)?\\s+expired|\\binvalid\\s+token\\b|authorization method`, 'i'), CoworkErrorI18nKey.OAuthInvalid],

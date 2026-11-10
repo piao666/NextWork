@@ -56,6 +56,7 @@ import { OpenClawTranscriptSafetyLimit } from '../../../shared/openclawTranscrip
 import { setLanguage, t } from '../../i18n';
 import { writeSkillCatalog } from '../../skills/skillCatalog';
 import { OpenClawChannelSessionSync } from '../openclawChannelSessionSync';
+import { OpenClawConfigDeliveryMode } from '../openclawConfigDelivery';
 import {
   __openClawTokenProxyTestUtils,
   consumeRecentOpenClawTokenProxyQuotaError,
@@ -3558,6 +3559,8 @@ function createRunTurnAdapter(options: {
   holdFirstModelPatch?: boolean;
   sessionCwd?: string;
   chatSendError?: Error;
+  /** 按序消费的 chat.send 错误：第 N 次请求抛 sequence[N]，用尽后正常处理。 */
+  chatSendErrorSequence?: Error[];
   autoFinalizeChatSend?: boolean;
   holdChatSend?: boolean;
   stateDir?: string;
@@ -3675,6 +3678,10 @@ function createRunTurnAdapter(options: {
         return { messages: [] };
       }
       if (method === 'chat.send') {
+        const sequencedError = options.chatSendErrorSequence?.shift();
+        if (sequencedError) {
+          throw sequencedError;
+        }
         if (options.chatSendError) {
           throw options.chatSendError;
         }
@@ -5722,6 +5729,112 @@ test('continueSession broadcasts the error session status when chat.send fails',
   // sessionStatus 事件，emit('error') 推不动列表行（2026-11-10 实证）。
   expect(session.status).toBe('error');
   expect(statusListener).toHaveBeenCalledWith('session-1', 'error');
+});
+
+// 2026-11-10 两诊断包（11-09 doc / 11-10 csv）定案：数字分身蒸馏完成后配置「盘上有、
+// 内存无」，chat.send 被引擎以 `Agent "twin-…" no longer exists in configuration`
+// 拒收，界面兜底成「模型请求失败」，重发多少次都一样。
+const AGENT_MISSING_COPY =
+  'Agent "twin-70f40262-f0db-4e00-83a3-ea06dd2f955d" no longer exists in configuration';
+
+const mockConfigDelivery = (mode: string) => vi.fn(async () => ({
+  mode,
+  detail: 'test delivery',
+  restartScheduled: false,
+  elapsedMs: 1,
+}));
+
+test('agent-missing: 配置重投确认后用同一 runId 原参重发一次', async () => {
+  const { adapter, requests } = createRunTurnAdapter({
+    chatSendErrorSequence: [new Error(AGENT_MISSING_COPY)],
+  });
+  const deliver = mockConfigDelivery(OpenClawConfigDeliveryMode.Rpc);
+  adapter.setConfigRedeliveryDelegate(deliver);
+  adapter.on('error', () => undefined);
+  const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    await adapter.continueSession('session-1', 'hello');
+
+    expect(deliver).toHaveBeenCalledTimes(1);
+    const chatSends = requests.filter((request) => request.method === 'chat.send');
+    // 第一次被拒 + 恢复后重发一次，且是同 runId（引擎按 idempotencyKey 幂等）。
+    expect(chatSends).toHaveLength(2);
+    expect(chatSends[1].params).toEqual(chatSends[0].params);
+    expect(chatSends[1].params.idempotencyKey).toBe(chatSends[0].params.idempotencyKey);
+  } finally {
+    consoleWarn.mockRestore();
+  }
+});
+
+test('agent-missing: 配置重投未确认 → 走原失败路径（不重发、当场亮红叉）', async () => {
+  const { adapter, requests, session } = createRunTurnAdapter({
+    chatSendErrorSequence: [new Error(AGENT_MISSING_COPY)],
+  });
+  const deliver = mockConfigDelivery(OpenClawConfigDeliveryMode.Fallback);
+  adapter.setConfigRedeliveryDelegate(deliver);
+  const errorListener = vi.fn();
+  adapter.on('error', errorListener);
+  const statusListener = vi.fn();
+  adapter.on('sessionStatus', statusListener);
+  const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    await expect(adapter.continueSession('session-1', 'hello'))
+      .rejects.toThrow(AGENT_MISSING_COPY);
+
+    // Fallback 自己排好了延迟重启，这里不重发、不硬撑。
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(requests.filter((request) => request.method === 'chat.send')).toHaveLength(1);
+    expect(session.status).toBe('error');
+    expect(statusListener).toHaveBeenCalledWith('session-1', 'error');
+    expect(errorListener).toHaveBeenCalledWith('session-1', AGENT_MISSING_COPY);
+  } finally {
+    consoleWarn.mockRestore();
+  }
+});
+
+test('agent-missing: 没有注入重投委托时直接失败（不猜、不无限重试）', async () => {
+  const { adapter, requests } = createRunTurnAdapter({
+    chatSendErrorSequence: [new Error(AGENT_MISSING_COPY)],
+  });
+  adapter.on('error', () => undefined);
+  const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    await expect(adapter.continueSession('session-1', 'hello'))
+      .rejects.toThrow(AGENT_MISSING_COPY);
+    expect(requests.filter((request) => request.method === 'chat.send')).toHaveLength(1);
+  } finally {
+    consoleWarn.mockRestore();
+  }
+});
+
+test('agent-missing: 恢复后重发仍被拒 → 抛出重发那次错误，只重试一次', async () => {
+  const { adapter, requests } = createRunTurnAdapter({
+    chatSendErrorSequence: [new Error(AGENT_MISSING_COPY), new Error(AGENT_MISSING_COPY)],
+  });
+  adapter.setConfigRedeliveryDelegate(mockConfigDelivery(OpenClawConfigDeliveryMode.Rpc));
+  adapter.on('error', () => undefined);
+  const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    await expect(adapter.continueSession('session-1', 'hello'))
+      .rejects.toThrow(AGENT_MISSING_COPY);
+    // 第三次不会再发：恢复只做一轮，避免引擎真删了 agent 时打成死循环。
+    expect(requests.filter((request) => request.method === 'chat.send')).toHaveLength(2);
+  } finally {
+    consoleWarn.mockRestore();
+  }
+});
+
+test('agent-missing: 非该判词不触发重投（普通 chat.send 失败照旧）', async () => {
+  const { adapter, requests } = createRunTurnAdapter({
+    chatSendError: new Error('gateway request timeout for chat.send'),
+  });
+  const deliver = mockConfigDelivery(OpenClawConfigDeliveryMode.Rpc);
+  adapter.setConfigRedeliveryDelegate(deliver);
+  adapter.on('error', () => undefined);
+  await expect(adapter.continueSession('session-1', 'hello'))
+    .rejects.toThrow('gateway request timeout for chat.send');
+  expect(deliver).not.toHaveBeenCalled();
+  expect(requests.filter((request) => request.method === 'chat.send')).toHaveLength(1);
 });
 
 test('reconcileWithHistory: already in sync — skips replace', async () => {

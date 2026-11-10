@@ -122,6 +122,10 @@ import type { SubagentRunStore } from '../../subagentRunStore';
 import { hasInFlightConfigSync, waitForConfigSyncSettled } from '../configSyncGate';
 import { setCoworkProxySessionId } from '../coworkOpenAICompatProxy';
 import {
+  OpenClawConfigDeliveryMode,
+  type OpenClawConfigDeliveryResult,
+} from '../openclawConfigDelivery';
+import {
   extractAskUserCallFromAssistantText,
   extractOpenClawAssistantStreamDelta,
   extractOpenClawAssistantStreamParts,
@@ -4596,6 +4600,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   /** Serializes concurrent calls to ensureGatewayClientReady to prevent duplicate clients. */
   private gatewayClientInitLock: Promise<void> | null = null;
   private channelSessionSync: OpenClawChannelSessionSync | null = null;
+  /**
+   * 按需把盘上 openclaw.json 重投给在跑网关的委托（main.ts 注入，构造走
+   * deliverOpenClawConfigToGateway 的 config.set 通道）。只在 chat.send 被
+   * `Agent "…" no longer exists in configuration` 拒时触发 —— 见
+   * tryRecoverChatSendAfterAgentMissing 的注释（2026-11-10 agent-missing 恢复）。
+   */
+  private configRedeliveryDelegate: (() => Promise<OpenClawConfigDeliveryResult | null>) | null = null;
+  /** agent-missing 恢复重投的在飞去重：并发撞同一句判词的 turn 共享一次投递。 */
+  private agentConfigRedeliveryInFlight: Promise<OpenClawConfigDeliveryResult | null> | null = null;
   private readonly knownChannelSessionIds = new Set<string>();
   private readonly fullySyncedSessions = new Set<string>();
   /** Per-session cursor: number of gateway history entries (user+assistant) already synced locally. */
@@ -6641,6 +6654,13 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
 
   setChannelSessionSync(sync: OpenClawChannelSessionSync): void {
     this.channelSessionSync = sync;
+  }
+
+  /** main.ts 注入 agent-missing 恢复用的配置重投委托（见字段注释）。 */
+  setConfigRedeliveryDelegate(
+    delegate: () => Promise<OpenClawConfigDeliveryResult | null>,
+  ): void {
+    this.configRedeliveryDelegate = delegate;
   }
 
   clearChannelSessionCache(): void {
@@ -10012,20 +10032,160 @@ this.logAssistantModelLabel(
         this.holdChatSendForTolerantReflush(sessionId, chatSendParams);
         // Keep awaiting the completion promise: the turn is still bound and
         // either the replayed stream or the fallback rejection settles it.
+      } else if (this.isOpenClawAgentMissingError(error)) {
+        // 2026-11-10 agent-missing 自动恢复（见 tryRecoverChatSendAfterAgentMissing
+        // 注释里的完整链条）。恢复确认后原参重发一次；救不回仍走原失败路径，
+        // 由渲染侧 CoworkErrorI18nKey.AgentConfigMissing 的文案接住（不再冒充
+        // 「模型请求失败」）。
+        let recovered = false;
+        try {
+          recovered = await this.tryRecoverChatSendAfterAgentMissing(
+            sessionId,
+            chatSendParams,
+            client,
+            runId,
+            firstResponseTiming,
+          );
+        } catch (retryError) {
+          console.warn(
+            '[OpenClawRuntime] agent-missing recovery resend failed; settling with the original error.',
+            `Session ${sessionId}. Run ${runId}.`,
+            retryError,
+          );
+        }
+        if (!recovered) {
+          this.failChatSendTurn(sessionId, error);
+        }
       } else {
-        this.cleanupSessionTurn(sessionId);
-        // settleSessionError = 写库 + 广播：2026-11-10「什么是星枢」实证这里只
-        // 写库不广播，运行中失败当场不亮红叉（renderer 左侧只认 sessionStatus
-        // 事件，emit('error') 推不动列表行）。
-        this.settleSessionError(sessionId);
-        const message = error instanceof Error ? error.message : String(error);
-        this.emit('error', sessionId, message);
-        this.pendingTurns.delete(sessionId);
-        throw error;
+        this.failChatSendTurn(sessionId, error);
       }
     }
 
     await completionPromise;
+  }
+
+  /** chat.send 失败收尾三件套：清 turn + 写库广播 + emit error（原 catch 内联逻辑）。 */
+  private failChatSendTurn(sessionId: string, error: unknown): never {
+    this.cleanupSessionTurn(sessionId);
+    // settleSessionError = 写库 + 广播：2026-11-10「什么是星枢」实证这里只
+    // 写库不广播，运行中失败当场不亮红叉（renderer 左侧只认 sessionStatus
+    // 事件，emit('error') 推不动列表行）。
+    this.settleSessionError(sessionId);
+    const message = error instanceof Error ? error.message : String(error);
+    this.emit('error', sessionId, message);
+    this.pendingTurns.delete(sessionId);
+    throw error;
+  }
+
+  /**
+   * 引擎拒收 chat.send：会话归属的 agent 不在其当前内存配置里。引擎原文固定形如
+   * `Agent "twin-…" no longer exists in configuration`（errorCode INVALID_REQUEST）。
+   * 与渲染侧 classifyErrorKey 的 AgentConfigMissing 规则认的是同一句（key 侧已
+   * 2026-11-10 落地；这里主进程侧再加一道是为了触发自动恢复）。
+   */
+  private isOpenClawAgentMissingError(error: unknown): boolean {
+    const message = error instanceof Error ? error.message : String(error);
+    return /no\s+longer\s+exists\s+in\s+configuration/i.test(message);
+  }
+
+  /**
+   * agent-missing 恢复的第一步：把盘上 openclaw.json 重投给在跑网关，返回引擎是否
+   * 已**确认**加载（config.set ack 或 read-back Applied）。并发撞同一句判词的
+   * turn 共享一次投递（在飞去重）；投递确认失败（Fallback/Skipped/Rejected/
+   * 异常）返回 false —— Fallback 路径已自行排好 workload-aware 延迟重启，
+   * 这里不硬撑。
+   */
+  private async redeliverConfigForMissingAgent(): Promise<boolean> {
+    const delegate = this.configRedeliveryDelegate;
+    if (!delegate) return false;
+    if (!this.agentConfigRedeliveryInFlight) {
+      this.agentConfigRedeliveryInFlight = (async () => {
+        try {
+          return await delegate();
+        } catch (error) {
+          console.error('[OpenClawRuntime] agent-missing config redelivery threw:', error);
+          return null;
+        }
+      })();
+      // 结束后释放（留在微任务之后：并发的后来者共享这一次，串行的后来者重新发起）。
+      void this.agentConfigRedeliveryInFlight.finally(() => {
+        setTimeout(() => {
+          this.agentConfigRedeliveryInFlight = null;
+        }, 0);
+      });
+    }
+    const delivery = await this.agentConfigRedeliveryInFlight;
+    const confirmed = delivery?.mode === OpenClawConfigDeliveryMode.Rpc
+      || delivery?.mode === OpenClawConfigDeliveryMode.Applied;
+    console.log(
+      `[OpenClawRuntime] agent-missing config redelivery mode=${delivery?.mode ?? 'unavailable'}`
+      + ` restartScheduled=${delivery?.restartScheduled ?? false} confirmed=${confirmed}`,
+    );
+    return confirmed;
+  }
+
+  /**
+   * 2026-11-10 agent-missing 自动恢复（11-09 doc / 11-10 csv 两诊断包定案）。
+   *
+   * 病根：数字分身蒸馏完成后，syncOpenClawConfig 首选 config.set 撞上
+   * openclaw.json 文件锁竞争（等锁 20~100s）超时 → fallback 直写盘成功，但网关
+   * watcher 没拾起这次写入、硬重启又被限速吞单 —— 配置「盘上有、内存无」。此后
+   * 该分身所有 chat.send 必被 `Agent "…" no longer exists in configuration` 拒；
+   * 界面把它伪装成兜底「模型请求失败」，用户重发三次全同错，只能重启应用自愈。
+   *
+   * 治法：撞上这句判词时，把盘上 openclaw.json 再走一次 config.set 热投递
+   * （deliverOpenClawConfigToGateway 先 config.get 对账：盘上内容已是引擎想要的
+   * 时直接确认 Applied，否则热应用并等 reload 完成再返回）；确认后用**同一
+   * idempotencyKey（runId）与同一 params** 重发一次 chat.send —— 引擎按 key 幂等，
+   * 不会跑两轮。
+   *
+   * 权衡（为什么不先等空闲）：重投触发引擎 config reload，理论上可能把**其他**
+   * 会话正在跑的轮 supersede（prepared model runtime 换代，见 configSyncGate 的
+   * 0926 案例）。但那种失败可自愈重试（RuntimeReloaded 文案「稍后会自动重试」），
+   * 而不重投的代价是本分身在网关下次重启前**完全不可用**——两者不对等。且
+   * fallback 延迟重启同样会 reload，副作用本来就有，不因这条恢复路径新增。
+   */
+  private async tryRecoverChatSendAfterAgentMissing(
+    sessionId: string,
+    chatSendParams: Record<string, unknown>,
+    client: GatewayClientLike,
+    runId: string,
+    firstResponseTiming: FirstResponseTiming,
+  ): Promise<boolean> {
+    console.warn(
+      '[OpenClawRuntime] chat.send rejected: agent missing from gateway config; attempting config redelivery.',
+      `Session ${sessionId}.`,
+      `Run ${runId}.`,
+    );
+    const confirmed = await this.redeliverConfigForMissingAgent();
+    if (!confirmed) return false;
+    console.log(
+      '[OpenClawRuntime] config redelivery confirmed after agent-missing; re-sending chat.send once.',
+      `Session ${sessionId}.`,
+      `Run ${runId}.`,
+    );
+    const resendStartMs = Date.now();
+    const sendResult = await client.request<Record<string, unknown>>(
+      OpenClawGatewayMethod.ChatSend,
+      chatSendParams,
+      { timeoutMs: 90_000 },
+    );
+    firstResponseTiming.chatSendAckAtMs = Date.now();
+    this.emitActivity(sessionId, CoworkActivityStage.WaitingForModel, runId);
+    const resendElapsedMs = Date.now() - resendStartMs;
+    coworkTrace(sessionId, 'adapter.ack', `run=${runId} agent-missing-recovered elapsed=${resendElapsedMs}ms`);
+    console.log(
+      '[OpenClawRuntimeTiming] chat.send re-acknowledged after agent-missing config redelivery.',
+      `Session ${sessionId}.`,
+      `Run ${runId}.`,
+      `Elapsed ${resendElapsedMs}ms.`,
+      `Total ${formatTimingOffset(firstResponseTiming.turnStartedAtMs, firstResponseTiming.chatSendAckAtMs)}.`,
+    );
+    const returnedRunId = typeof sendResult?.runId === 'string' ? sendResult.runId.trim() : '';
+    if (returnedRunId) {
+      this.bindRunIdToTurn(sessionId, returnedRunId);
+    }
+    return true;
   }
 
   private async buildOutboundPrompt(

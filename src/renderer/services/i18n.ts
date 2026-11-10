@@ -2425,6 +2425,12 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // ⚠️ 文案必须与 src/main/i18n.ts 的同名条目**一字不差**：渲染侧就是靠整句比对
     // 判定「这条错误说没说出原因」的。
     coworkErrorAgentMissing: '这个数字员工已被删除，对话无法继续。请在左侧新建对话再试。',
+    // 2026-11-10 加（11-09/11-10 诊断包定案）。⚠️ 必须与 src/main/i18n.ts 同名条目
+    // 一字不差：isNamedCauseCopy 按整句比对。成因与判据见
+    // common/coworkErrorClassify.ts 枚举里 AgentConfigMissing 的注释 —— 引擎原文
+    // `Agent "…" no longer exists in configuration` 此前落兜底「模型请求失败」，
+    // 实际是分身配置未送达引擎内存（可自愈：重投/重启）或分身已删，两种文案两可。
+    coworkErrorAgentConfigMissing: '这个数字分身当前不可用：可能刚创建还未同步到本地引擎，或已被删除。刚创建的请稍候重试或重启应用；已删除的请新建分身后重试。',
     coworkErrorEnterpriseCreditBatchesExpired: '企业额度已过期，请联系企业管理员续期后继续使用。',
     coworkErrorEnterpriseMemberQuotaExhausted: '企业成员周期额度已用完，请联系企业管理员提升额度或等待下个周期重置。',
     coworkErrorEnterprisePoolExhausted: '企业共享额度已用完，请联系企业管理员充值后继续使用。',
@@ -6941,6 +6947,9 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // whole sentences.
     coworkErrorAgentMissing:
       'This digital employee has been deleted, so this conversation cannot continue. Start a new conversation from the sidebar.',
+    // 2026-11-10: mirrors the Chinese entry; see CoworkErrorI18nKey.AgentConfigMissing.
+    coworkErrorAgentConfigMissing:
+      'This digital twin is currently unavailable: it may have just been created and not yet synced to the local engine, or it has been deleted. If it was just created, wait and retry or restart the app; if deleted, recreate the twin and try again.',
     coworkErrorEnterpriseCreditBatchesExpired:
       'The enterprise quota has expired. Ask your enterprise admin to renew it.',
     coworkErrorEnterpriseMemberQuotaExhausted:

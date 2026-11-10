@@ -934,6 +934,40 @@ test('会话 key：不误伤带 key 字样的其它错误，也不抢答模型�
     .toBe(CoworkErrorI18nKey.ModelUnavailable);
 });
 
+/**
+ * 2026-11-09 doc / 2026-11-10 csv 两诊断包定案（引擎 ws 日志逐字）。
+ *
+ * 数字分身蒸馏完成后配置「盘上有、内存无」，引擎对每次 chat.send 都回这句。此前
+ * ERROR_RULES 里没有任何规则认得 `no longer exists in configuration`，整条落到兜底
+ * ModelRequestFailed —— 界面说「模型请求失败。可以点『重试』」，用户连发三次全同错。
+ * 它跟模型、网络都无关，必须单独归类，文案才给得出「稍候重试/重启应用 或 新建分身」。
+ */
+const AGENT_CONFIG_MISSING_ENGINE_COPY =
+  'Agent "twin-70f40262-f0db-4e00-83a3-ea06dd2f955d" no longer exists in configuration';
+
+test('agent 配置缺失：引擎原句 → AgentConfigMissing（不再冒充模型请求失败）', () => {
+  expect(classifyErrorKey(AGENT_CONFIG_MISSING_ENGINE_COPY))
+    .toBe(CoworkErrorI18nKey.AgentConfigMissing);
+  // 兜底 key 决定错误条弹不弹（UNNAMED_CAUSE_ERROR_KEYS），这条必须不是兜底。
+  expect(CoworkErrorI18nKey.AgentConfigMissing).not.toBe(CoworkErrorI18nKey.ModelRequestFailed);
+});
+
+test('agent 配置缺失：大小写/空白变体也认得出', () => {
+  expect(classifyErrorKey('agent "twin-x" No Longer Exists In Configuration'))
+    .toBe(CoworkErrorI18nKey.AgentConfigMissing);
+  expect(classifyErrorKey('Agent "twin-x"  no  longer  exists  in   configuration'))
+    .toBe(CoworkErrorI18nKey.AgentConfigMissing);
+});
+
+test('agent 配置缺失：不抢答其它 agent 族错误', () => {
+  // 真被删除 / 会话 key 无归属 / 普通模型错误都各有自己的 key，别被这条吞掉。
+  expect(classifyErrorKey('Multiple agents are configured, but session key "abc" has no explicit owner.'))
+    .toBe(CoworkErrorI18nKey.AgentSelectionRequired);
+  expect(classifyErrorKey('model not allowed: lobsterai-server/deepseek-v4-pro'))
+    .toBe(CoworkErrorI18nKey.ModelUnavailable);
+  expect(classifyErrorKey('Agent configuration is invalid')).toBeNull();
+});
+
 
 // [附录C#58 回归锁] 2026-10-20 ST-T015：#58（+#12 同款缺口）——引擎兜底模板
 // "Agent couldn't generate a response." 的归类此前无直接断言（只测了带具体原因的

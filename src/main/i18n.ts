@@ -296,6 +296,10 @@ browserCredentialApprovalHeader: '保存的登录信息',
     coworkErrorServerError: '服务端出现错误，请稍后重试。',
     coworkErrorEngineNotReady: 'AI 引擎正在启动中，请稍等几秒后重试。',
     coworkErrorAgentMissing: '这个数字员工已被删除，对话无法继续。请在左侧新建对话再试。',
+    // 2026-11-10 加（11-09/11-10 诊断包定案）。⚠️ 必须与 src/renderer/services/i18n.ts
+    // 同名条目一字不差（isNamedCauseCopy 按整句比对）。成因与判据见
+    // common/coworkErrorClassify.ts 枚举里 AgentConfigMissing 的注释。
+    coworkErrorAgentConfigMissing: '这个数字分身当前不可用：可能刚创建还未同步到本地引擎，或已被删除。刚创建的请稍候重试或重启应用；已删除的请新建分身后重试。',
     serverModelMetadataUnavailable: '平台模型信息暂不可用，请刷新后重试。',
     serverModelRuntimeProfileUnsupported: '该平台模型的任务兼容配置不受当前版本支持。',
     serverModelToolCallingUnavailable: '该模型尚未开放任务工具调用。',
@@ -984,6 +988,9 @@ browserCredentialApprovalHeader: 'Saved login',
     coworkErrorEngineNotReady: 'AI engine is starting up. Please wait a few seconds and try again.',
     coworkErrorAgentMissing:
       'This digital employee has been deleted, so this conversation cannot continue. Start a new conversation from the sidebar.',
+    // 2026-11-10: mirrors the Chinese entry; see CoworkErrorI18nKey.AgentConfigMissing.
+    coworkErrorAgentConfigMissing:
+      'This digital twin is currently unavailable: it may have just been created and not yet synced to the local engine, or it has been deleted. If it was just created, wait and retry or restart the app; if deleted, recreate the twin and try again.',
     serverModelMetadataUnavailable:
       'Platform model information is temporarily unavailable. Refresh and try again.',
     serverModelRuntimeProfileUnsupported:
