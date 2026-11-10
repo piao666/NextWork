@@ -297,6 +297,7 @@ import {
 import type { DirectChannelStatus } from './libs/agentEngine/directCoworkChannel';
 import { DirectCoworkChannel } from './libs/agentEngine/directCoworkChannel';
 import {
+  classifyDirectComplexityOutcome,
   classifyDirectComplexityRace,
   DEFAULT_CLASSIFY_TIMEOUT_MS,
   type DirectClassification,
@@ -304,7 +305,7 @@ import {
   resolveClassifyExtraBody,
   resolveClassifyModel,
 } from './libs/agentEngine/directCoworkClassify';
-import type { L2FailureReason } from './libs/agentEngine/directCoworkClassifyContract';
+import type { L2FailureReason, ValidComplexity } from './libs/agentEngine/directCoworkClassifyContract';
 import {
   type ClassificationRuleHit,
   isLongTaskShaped,
@@ -312,6 +313,13 @@ import {
   matchClassificationRules,
 } from './libs/agentEngine/directCoworkClassifyRules';
 import { decideL3, L3_POLICY_VERSION } from './libs/agentEngine/directCoworkL3Rules';
+import {
+  classifyDirectByLayaChain,
+  L2_CHAIN_POLICY_VERSION,
+  readL2LayaFallbackModel,
+  readL2LayaTimeoutMs,
+  resolveL2ChainMode,
+} from './libs/agentEngine/layaTierChain';
 import {
   decideLegacyTurnTier,
   LEGACY_COMPUTE_MODES,
@@ -13196,6 +13204,14 @@ if (sessionAgentId !== 'main') {
       let classifyRaceModel = '';
       let classifyRaceFailure: L2FailureReason | null = null;
       let classifyRuleHit: ClassificationRuleHit | null = null;
+      // L2-chain（T7）：laya/race 两臂共用的「生效 complexity」消费口径。
+      // 在 classifyEnabled 判定块外声明（块外升档块/台账写入也要读它）。
+      let l2ChainMode: 'race' | 'laya' = 'race';
+      let l2EffectiveComplexity: ValidComplexity | null = null;
+      let l2LayaComplexity: 'simple' | 'medium' | 'complex' | null = null;
+      let l2LayaLatencyMs: number | null = null;
+      let l2LayaFallbackApplied = false;
+      let l2LayaFallbackComplexity: 'simple' | 'medium' | 'complex' | 'reasoning' | null = null;
       if (classifyEnabled && !manualModelSelection) {
         // Step 4 rule layer (0913 decision ⑤): deterministic classes skip
         // the model call. Anaphora inheritance restores the session's ledger
@@ -13231,15 +13247,18 @@ if (sessionAgentId !== 'main') {
           );
         } else {
           const classifyStartedAt = Date.now();
-          // Dual-model race (0914 领导评审#2): the fixed classifier must not
-          // be a single point of failure — a 429/slow tail on one leg is
-          // covered by the other. extraBody lets thinking-disable experiments
-          // run without code changes (§十#3).
-          const race = await classifyDirectComplexityRace({
+          // L2-chain（T7 拍板 P1–P5）：本轮走 race（旧实现）还是 laya（新实现：
+          // Laya 推理 + 单腿兜底）。两条路径共享 race 调用形状、共用 type
+          // 「ClassifyDirectRaceResult 兼容扩展」，下游消费位根据 D1（B 臂
+          // classification 恒 null）逐位适配。回退 = 一行 env `COWORK_L2_CHAIN=race`
+          // （不影响 Stage2「NEXTWORK_LAYA_ACTIVE_*」）。
+          l2ChainMode = resolveL2ChainMode();
+          const historyUserMessages = Array.isArray(request?.historyUserMessages)
+            ? request.historyUserMessages
+            : [];
+          const sharedRaceOptions = {
             prompt,
-            historyUserMessages: Array.isArray(request?.historyUserMessages)
-              ? request.historyUserMessages
-              : [],
+            historyUserMessages,
             port: proxyPort,
             // FIXED classifier model — the direct turn's modelId may follow
             // the user's model pick, but the classifier must not (drift fix
@@ -13258,17 +13277,87 @@ if (sessionAgentId !== 'main') {
             // server-side are chain-replaced instead of erroring every
             // turn — same source the auto-failover candidate filter uses.
             availableModelIds: getAutoFailoverAvailableModelIds(),
-          });
-          classification = race.classification;
-          classifyRaceModel = race.model;
-          classifyRaceFailure = race.failure ?? null;
-          classifyTookMs = Date.now() - classifyStartedAt;
-          console.log(
-            `[CoworkDirect] classify #${requestId} session=${sessionId} ` +
-            `result=${classification ? `${classification.category}/${classification.complexity}` : 'null'} ` +
-            `took=${classifyTookMs}ms` +
-            (classifyRaceModel && classifyRaceModel !== resolveClassifyModel() ? ` raceWon=${classifyRaceModel}` : ''),
-          );
+          };
+          if (l2ChainMode === 'laya') {
+            // ─ L2-chain B 主路径：Laya 推理 + 单腿兜底（不走 race 竞速）──
+            // 影子 race 调用方（台账写入处）fire-and-forget 后，~500ms 有界等待
+            // 把 shadowRaceComplexity / LatencyMs / LegCount 补进本行台账。本步
+            // 不阻塞主路径。
+            const l2 = await classifyDirectByLayaChain({
+              taskText: [
+                `任务：${prompt.trim().slice(0, 2000)}`,
+                // D8 信息面公平——与 race 的 historyUserMessages 同源。
+                ...(historyUserMessages.length > 0
+                  ? [`[历史用户消息] ${historyUserMessages.join(' | ').slice(0, 500)}`]
+                  : []),
+              ].join('\n'),
+              timeoutMs: readL2LayaTimeoutMs(),
+              deps: {
+                runLlmFallback: async () => {
+                  const fallbackStarted = Date.now();
+                  // 单腿兜底：调 classifyDirectComplexityOutcome（race 的单腿版），
+                  // model 由 env 可读（D2 决策，缺省 'ic-model'）。**不走 race**——
+                  // 这是「Laya 失败时回单腿」的最小路径。
+                  const fallbackOutcome = await classifyDirectComplexityOutcome({
+                    ...sharedRaceOptions,
+                    model: readL2LayaFallbackModel(),
+                  });
+                  return {
+                    classification: fallbackOutcome.classification
+                      ? { complexity: fallbackOutcome.classification.complexity }
+                      : null,
+                    failure: fallbackOutcome.failure ?? null,
+                    // classifyDirectComplexityOutcome 的返回不带 model 字段
+                    // （与 race 不同，见 directCoworkClassify.ts:670-672）——这里
+                    // 单腿兜底用的是 env 解析出的 model，照实记台账。
+                    model: readL2LayaFallbackModel(),
+                    latencyMs: Date.now() - fallbackStarted,
+                  };
+                },
+              },
+            });
+            classification = null; // D1：B 臂 classification 恒 null（ category 不下发）
+            classifyRaceModel = l2.model;
+            classifyRaceFailure = l2.failure;
+            classifyTookMs = Date.now() - classifyStartedAt;
+            // 块外台账写入处会做合并：complexity 走 effectiveComplexity，不再
+            // 读 classification.complexity；这里把 effectiveComplexity 提到块外
+            // 临时 local。CALLOUT：第二步仍把 race leg count/BytesOut 的 race
+            // 形状视作 0（Laya 路径不是 race，legs 字段不适用）。
+            l2EffectiveComplexity = l2.complexity;
+            // L2-chain 的 layaComplexity 只允许三档（simple/medium/complex，
+            // 不含 reasoning——裁决⑫主判把 reasoning 与 complex 合臂处理，
+            // criteria 也只下发作三档）。laya 返回 reasoning 会被
+            // parse layaTierDecision 容错映到 complex；这里再做一道窄化
+            // 防御（与 L2_CHAIN_POLICY_VERSION 同 §五口径）。
+            l2LayaComplexity = l2.source === 'laya' && l2.complexity !== 'reasoning'
+              ? l2.complexity
+              : null;
+            l2LayaLatencyMs = l2.latencyMs;
+            l2LayaFallbackApplied = l2.fallbackApplied;
+            l2LayaFallbackComplexity = l2.fallbackComplexity;
+            console.log(
+              `[CoworkDirect] l2-chain=laya #${requestId} session=${sessionId} ` +
+              `complexity=${l2.complexity ?? 'null'} source=${l2.source} fallback=${l2.fallbackApplied} ` +
+              `took=${classifyTookMs}ms layaLatency=${l2.latencyMs}ms`,
+            );
+          } else {
+            // Dual-model race (0914 领导评审#2): the fixed classifier must not
+            // be a single point of failure — a 429/slow tail on one leg is
+            // covered by the other. extraBody lets thinking-disable experiments
+            // run without code changes (§十#3).
+            const race = await classifyDirectComplexityRace(sharedRaceOptions);
+            classification = race.classification;
+            classifyRaceModel = race.model;
+            classifyRaceFailure = race.failure ?? null;
+            classifyTookMs = Date.now() - classifyStartedAt;
+            console.log(
+              `[CoworkDirect] l2-chain=race #${requestId} session=${sessionId} ` +
+              `result=${classification ? `${classification.category}/${classification.complexity}` : 'null'} ` +
+              `took=${classifyTookMs}ms` +
+              (classifyRaceModel && classifyRaceModel !== resolveClassifyModel() ? ` raceWon=${classifyRaceModel}` : ''),
+            );
+          }
         }
       }
       // Step 2: route the direct turn to the strong tier for complex /
@@ -13319,9 +13408,16 @@ if (sessionAgentId !== 'main') {
       // T3 形态 A：legacy 判定在升档块内算、块外台账写入要引用——块外先声明
       //（null = next 轮 / 升档块没跑，两种语义在台账上都表现为「无 T3 字段」）。
       let legacyTierDecision: LegacyTierDecision | null = null;
+      // L2-chain（T7 拍板 P5）：链路 B（laya 主路径）的 effectiveComplexity 来自
+      // classifyDirectByLayaChain 返回的 l2.complexity；race 臂 classification 直接
+      // 提供。本变量统一两臂的「生效 complexity」消费口径，下游所有原本读
+      // `classification?.complexity` 的位置（wantsStrongTier / nullInheritedVerdict /
+      // decideTurnTier）都改用该 effectiveComplexity——避免出现 classification 恒 null
+      // 的 B 臂把所有下游当「null 轮」误记。
+      const effectiveComplexity = l2ChainMode === 'laya' ? l2EffectiveComplexity : (classification?.complexity ?? null);
       if (routeTierEnabled && !userPickedModel) {
-        const wantsStrongTier = classification !== null
-          && (classification.complexity === 'complex' || classification.complexity === 'reasoning');
+        const wantsStrongTier = effectiveComplexity !== null
+          && (effectiveComplexity === 'complex' || effectiveComplexity === 'reasoning');
         // Null fallback (0913 §九, same contract as the engine side): a null
         // verdict is an absence, not a verdict — a long-task-shaped prompt
         // that timed out takes the conservative strong tier for THIS turn.
@@ -13333,7 +13429,10 @@ if (sessionAgentId !== 'main') {
         // 本轮 prompt 命中 isShortAnaphoraShaped 的指代句式白名单（那条白名单
         // 漏掉了「按刚才的方式再来一张」这类自然延续说法，导致同一话题相邻
         // 两轮档位跳变）。
-        const nullInheritedVerdict = !classification && !classifyRuleHit
+        // L2-chain：null 触发条件按 effectiveComplexity 判空（race 臂 classification
+        // 即 effective；laya 臂替 l2EffectiveComplexity），B 臂 classification 恒 null
+        // 不会误当 null 轮。
+        const nullInheritedVerdict = !effectiveComplexity && !classifyRuleHit
           ? readLastRoutingVerdictBySession(sessionId)
           : null;
         // 【硬规则 · 2026-09-28】长任务形态与分类结论取并集，命中即升档 ——
@@ -13348,7 +13447,7 @@ if (sessionAgentId !== 'main') {
         // B4：与引擎侧共用同一个合并层（含继承臂的轻交互否决 + 新鲜度门）。
         const tierDecision = decideTurnTier({
           prompt,
-          l2Complexity: classification?.complexity ?? null,
+          l2Complexity: effectiveComplexity,
           l1RuleHit: !!classifyRuleHit,
           l1TierFloor: classifyRuleHit?.tierFloor ?? null,
           l3Strong: longTaskShapeHit,
@@ -13365,7 +13464,11 @@ if (sessionAgentId !== 'main') {
         legacyTierDecision = LEGACY_COMPUTE_MODES.has(routingChainMode)
           ? decideLegacyTurnTier({
               prompt,
-              l2Complexity: classification?.complexity ?? null,
+              // L2-chain：legacy 判定同样消费 effectiveComplexity（与合并层对齐），
+              // B 臂 classification 恒 null 不应让 legacy 把本轮当「分类失败」。
+              // P4/P5 之后此轴已 next/strict 化，本值的差异仅在 compare/swap 模式
+              // 才体现在台账上。
+              l2Complexity: effectiveComplexity,
               inheritedClassification: nullInheritedVerdict?.classification ?? null,
               inheritedTier: nullInheritedVerdict?.tier ?? null,
               channel: 'direct',
@@ -13444,11 +13547,23 @@ if (sessionAgentId !== 'main') {
           },
           result: classification
             ? { category: classification.category, complexity: classification.complexity }
-            : null,
+            : effectiveComplexity
+              // L2-chain（T7 / D1）：B 臂 classification 恒 null，但 effectiveComplexity
+              // 有效——台账 result 必须反映本轮生效 complexity，否则与现行
+              // 「分类失败 = result=null」语义混同，统计会把 B 臂大量轮当失败轮
+              // 误记。category 用 'laya-tier-chain' 哨兵串（与现行十类不在同一
+              // 命名空间，避免下游把它当 chitchat/'general' 误归）。
+              ? { category: 'laya-tier-chain', complexity: effectiveComplexity }
+              : null,
           // Phase 3：与引擎侧台账同字段同语义（缺省 = 维度未参与；'general' =
           // 参与了但 category 无对应维度）。两处写入点必须同步。
           dimension: directDimension ?? undefined,
-          nullReason: classifyRuleHit ? null : classifyNullReason(classification, classifyTookMs, classifyTimeoutMs),
+          // L2-chain：按生效 complexity（effectiveComplexity）判本行
+          // result 是否 null——race 臂等价于 classification；链路 B 臂
+          // classification 恒 null，必须用 effectiveComplexity。
+          nullReason: classifyRuleHit || effectiveComplexity !== null
+            ? null
+            : classifyNullReason(classification, classifyTookMs, classifyTimeoutMs),
           // Ledger records the classifier that actually produced the verdict
           // (the winning race leg); an all-null race keeps the primary —
           // that is the leg whose timeout the row's tookMs measures.
@@ -13463,13 +13578,36 @@ if (sessionAgentId !== 'main') {
           // T3 形态 A：tier 记生效方。compare 轮上生效方是 legacy —— directRouteUpgraded
           // 由 legacy 的 wantsStrongTierForTurn 驱动，所以 tier 仍是实际生效档位；
           // next 轮（下一分支缺省块）语义不变。
+          // L2-chain（T7）台账 9 字段：链路 B 一轮写全；race 臂 / rule 命中轮
+          // / P5 之后 tick 之外的轮均缺省（不会写 l2Chain='race'——保留旧行形态，
+          // 让「链路 B 启用前」与「race arm」仍可在统计端区分）。
+          ...(l2ChainMode === 'laya' && !classifyRuleHit ? {
+            l2Chain: 'laya' as const,
+            layaComplexity: l2LayaComplexity,
+            layaLatencyMs: l2LayaLatencyMs,
+            layaFallbackApplied: l2LayaFallbackApplied,
+            layaFallbackComplexity: l2LayaFallbackComplexity,
+            // C3 影子 race：本 Step 直接 splice 到 append 字段上是「同步等」，
+            // 会拉长 turn 路径。Step 4 在台账写入入口处改为 fire-and-forget +
+            // 有界等待（~500ms），主路径不阻塞。本 Step 先把字段名/形状铺排出来，
+            // 实际影子 race 调用在 Step 4 的 engine 通道分流同 stage 通电。
+            l2ChainDivergent: undefined,
+            l2ChainDivergence: undefined,
+            shadowRaceComplexity: undefined,
+            shadowRaceLatencyMs: undefined,
+            shadowRaceLegCount: undefined,
+            routingPolicyVersion: L2_CHAIN_POLICY_VERSION,
+          } : {}),
           ...(legacyTierDecision && directTierDecision && directL3Decision
             ? {
                 ...buildTierLedgerFields({
                   decision: directTierDecision,
                   l1RuleHit: !!classifyRuleHit,
                   l1TierFloor: classifyRuleHit?.tierFloor ?? null,
-                  hasClassification: !!classification,
+                  // L2-chain：hasClassification 用的是「本行是否拿到了有效
+                  // complexity」，不是 classification 对象本身——链路 B 臂
+                  // classification 恒 null，但 effectiveComplexity 可能有效。
+                  hasClassification: effectiveComplexity !== null,
                   l2Failure: classifyRaceFailure,
                   pluginIssue: classification?.pluginIssue ?? null,
                   l3: directL3Decision,
