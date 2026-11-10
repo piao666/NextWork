@@ -453,9 +453,7 @@ describe('classifyDirectComplexityRace 候选链化（0917 领导跟进：分类
   const VALID = [chunkEvent('{"category": "chitchat", "complexity": "simple"}'), DONE];
 
   beforeEach(() => {
-    // 1.0.4 专用版：failover 默认关（见 coworkAutoFailover.isAutoFailoverEnabled）。
-    // 这组用例锁的是「链开着时」的候选行为，显式 =1 开回。
-    process.env.COWORK_AUTO_FAILOVER = '1';
+    delete process.env.COWORK_AUTO_FAILOVER;
     delete process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL;
     delete process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL_BK;
   });

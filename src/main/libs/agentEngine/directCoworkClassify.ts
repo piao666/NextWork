@@ -552,19 +552,9 @@ async function runRaceLegs(
  * decision ①). Opt out explicitly with COWORK_ENGINE_ROUTE_TIER=0. The
  * literal '1' keeps working (verification symmetry with the direct-channel
  * flags, which stay opt-in — decision ① leaves those default-off).
- *
- * 1.0.4 专用版（2026-11-05，与 coworkAutoFailover 的 isAutoFailoverEnabled
- * 同批关闭）：默认关闭，仅显式 COWORK_ENGINE_ROUTE_TIER=1（opt-in）可开回
- * （诊断 / 测试用）。这个开关管的是 auto 轮的「升档 / vision 路由」——复杂
- * 轮升到 strong 链（glm-5.3 / deepseek-v4-pro-0813 等 lobsterai-server 模型）、
- * 带图轮切到平台可读图模型。只保留自定义模型的版本里，这两条同样是「选了自
- * 定义、这轮却走了模型列表里的」的来源（带图轮尤其典型）。关闭后 auto 轮从头
- * 到尾跑用户配置的模型，读不了图就诚实报错；技能/插件路由不受影响（不归这道
- * 门管，走原 two-stage 路径）。通用版本翻回
- * `process.env.COWORK_ENGINE_ROUTE_TIER !== '0'` 即恢复。
  */
 export function isEngineRouteTierEnabled(): boolean {
-  return process.env.COWORK_ENGINE_ROUTE_TIER === '1';
+  return process.env.COWORK_ENGINE_ROUTE_TIER !== '0';
 }
 
 /**

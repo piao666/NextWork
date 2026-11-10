@@ -401,13 +401,7 @@ describe('isAutoFailoverEnabled 开关', () => {
     delete process.env.COWORK_AUTO_FAILOVER;
   });
 
-  // 1.0.4 专用版口径反转：默认关（平台模型不参与兜底），显式 =1 才开回。
-  test('默认关（1.0.4 专用版：兜底链不换平台模型）', () => {
-    expect(isAutoFailoverEnabled()).toBe(false);
-  });
-
-  test('COWORK_AUTO_FAILOVER=1 显式开回（诊断 / 通用版本行为）', () => {
-    process.env.COWORK_AUTO_FAILOVER = '1';
+  test('默认开（生产保底）', () => {
     expect(isAutoFailoverEnabled()).toBe(true);
   });
 

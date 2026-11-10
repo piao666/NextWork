@@ -47,23 +47,6 @@ function isServerModelIdentity(model: Pick<Model, 'providerKey' | 'isServerModel
   return model.isServerModel === true || model.providerKey === ProviderName.LobsteraiServer;
 }
 
-/**
- * 1.0.4 专用版本开关（与 Settings 的 CUSTOM_MODEL_SETTINGS_ENABLED 同性质）：
- * 平台模型（服务端套餐模型 / lobsterai-server）**一律不进 store**，模型选择面
- * 只保留用户自配的自定义模型。2026-11-05 用户要求：自定义模型与平台模型并存
- * 时存在多条「感染」路径（auto 基线、agent 默认模型、自愈对齐全都指向平台模型），
- * 与其逐条堵，不如从入口断供——列表、基线、自愈自然只剩自定义模型一途。
- * 注意引擎侧（openclaw.json 的 lobsterai-server provider）不动：那只兜底、
- * 正常轮次不会再被路由到（agent 默认会被自愈对齐到自定义模型）。
- * 通用版本翻回 true 即恢复平台模型。
- */
-export const SERVER_MODELS_SELECTABLE = false;
-
-/** 模型能否进入 store 的可选面（1.0.4 专用版：平台模型不可选）。 */
-function keepSelectableModel(model: Model): boolean {
-  return SERVER_MODELS_SELECTABLE || !isServerModelIdentity(model);
-}
-
 export function getModelIdentityKey(model: Pick<Model, 'id' | 'providerKey' | 'isServerModel'>): string {
   return `${model.providerKey ?? ''}::${model.id}`;
 }
@@ -88,6 +71,13 @@ export function isSameModelIdentity(
 function isModelAccessible(model: Model | undefined): model is Model {
   return !!model && model.accessible !== false;
 }
+
+const filterUserSelectableModels = (
+  models: ReadonlyArray<Model | null | undefined>,
+): Model[] => models.filter((model): model is Model => (
+  !!model
+  && (model.isServerModel === true || model.providerKey === ProviderName.LobsteraiServer)
+));
 
 function selectPreferredAccessibleModel(
   allAvailableModels: Model[],
@@ -118,9 +108,8 @@ function buildInitialModels(): Model[] {
       }
     });
   }
-  // 1.0.4 专用版：入口断供（见 SERVER_MODELS_SELECTABLE），内置默认清单里
-  // 混进的服务端身份同样挡掉。
-  return models.filter(keepSelectableModel);
+  const userSelectableModels = filterUserSelectableModels(models);
+  return userSelectableModels.length > 0 ? userSelectableModels : [];
 }
 
 // 初始可用模型列表（会在运行时更新）
@@ -245,10 +234,10 @@ const modelSlice = createSlice({
       delete state.selectedModelByAgent[action.payload];
     },
     setAvailableModels: (state, action: PayloadAction<Model[]>) => {
-      // 保留已有的服务端模型，用户自配模型（含 custom_N）原样并入。
-      // 1.0.4 专用版：服务端模型不进 store（SERVER_MODELS_SELECTABLE），两路都过滤。
-      const serverModels = SERVER_MODELS_SELECTABLE ? state.availableModels.filter(m => m.isServerModel) : [];
-      state.availableModels = [...serverModels, ...action.payload.filter(keepSelectableModel)];
+      // Preserve server models and drop historical local provider models from the selector.
+      const serverModels = state.availableModels.filter(m => m.isServerModel);
+      const userSelectableModels = filterUserSelectableModels(action.payload);
+      state.availableModels = [...serverModels, ...userSelectableModels];
       // 更新导出的 availableModels
       availableModels = state.availableModels;
       // 同步 defaultSelectedModel
@@ -266,12 +255,9 @@ const modelSlice = createSlice({
       syncSelectedModelByAgent(state.selectedModelByAgent, state.availableModels);
     },
     setServerModels: (state, action: PayloadAction<Model[]>) => {
-      // 服务端模型在前，其余（用户自配）模型原样保留。
-      // 1.0.4 专用版：服务端模型整体挡在 store 外（SERVER_MODELS_SELECTABLE），
-      // 这里收到的清单直接清空；后续的选中同步仍跑（在只剩自定义模型的清单上）。
-      const incomingServerModels = SERVER_MODELS_SELECTABLE ? action.payload : [];
-      const userModels = state.availableModels.filter(m => !m.isServerModel);
-      state.availableModels = [...incomingServerModels, ...userModels];
+      // Keep server models first; do not retain historical local provider models.
+      const userModels = filterUserSelectableModels(state.availableModels.filter(m => !m.isServerModel));
+      state.availableModels = [...action.payload, ...userModels];
       availableModels = state.availableModels;
       // 同步 defaultSelectedModel（优先选择 accessible 的模型）
       if (state.availableModels.length > 0) {
@@ -289,8 +275,7 @@ const modelSlice = createSlice({
       syncSelectedModelByAgent(state.selectedModelByAgent, state.availableModels);
     },
     clearServerModels: (state) => {
-      // 只清服务端模型，用户自配模型保留。
-      state.availableModels = state.availableModels.filter(m => !m.isServerModel);
+      state.availableModels = filterUserSelectableModels(state.availableModels.filter(m => !m.isServerModel));
       availableModels = state.availableModels;
       // 如果 defaultSelectedModel 是服务端模型，切换到第一个可用模型
       if (state.defaultSelectedModel.isServerModel && state.availableModels.length > 0) {

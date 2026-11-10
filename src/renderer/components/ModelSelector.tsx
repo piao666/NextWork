@@ -16,7 +16,7 @@ import { authService } from '../services/auth';
 import { i18nService } from '../services/i18n';
 import { RootState } from '../store';
 import type { Model } from '../store/slices/modelSlice';
-import { getModelIdentityKey, isSameModelIdentity, SERVER_MODELS_SELECTABLE, setSelectedModel } from '../store/slices/modelSlice';
+import { getModelIdentityKey, isSameModelIdentity, setSelectedModel } from '../store/slices/modelSlice';
 import Modal from './common/Modal';
 import AutoModeIcon from './icons/AutoModeIcon';
 import ModelSelectionCheckIcon from './icons/ModelSelectionCheckIcon';
@@ -469,13 +469,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   };
 
   const isServerGroupVisible = visibleGroup === ModelSelectorGroup.Server && serverModels.length > 0;
-  // 1.0.4 专用版（SERVER_MODELS_SELECTABLE=false）：平台模型不进 store 后
-  // isServerGroupVisible 恒 false，下拉会从「portal 固定定位」退化成原地
-  // absolute —— 被 CoworkView 的 overflow 祖先裁剪、listMaxHeight 又按残余
-  // 空间钳制，列表被压到只剩两三行（2026-11-05 用户报障：自定义模型看不全）。
-  // custom-only 版恒走 portal（逃出祖先裁剪，列表拿满 LIST_MAX_HEIGHT），
-  // 通用版本行为不变。
-  const shouldRenderDropdownInPortal = portal || isServerGroupVisible || !SERVER_MODELS_SELECTABLE;
+  const shouldRenderDropdownInPortal = portal || isServerGroupVisible;
 
   // 下拉打开期间禁用窗口标题栏拖拽区（-webkit-app-region: drag，见 index.css
   // 的 body.model-dropdown-open 规则）：向上弹的下拉顶部（Auto 模式行）
