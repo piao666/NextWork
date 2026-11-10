@@ -395,7 +395,9 @@ describe('resolveTurnRetryPlan 先重试、后换模型', () => {
     })).toEqual({ action: 'give-up', reason: 'total-budget' });
   });
 
-  test('timeout 一类 switchAllowed=false → 重试照做，用尽后不再换模型', () => {
+  // 2026-11-10 起 timeout 不再自动传 switchAllowed=false（用户改判：auto 态任何
+  // 报错用尽后换候选）；false 的生产来源只剩手选态。本用例钉的是纯函数机制本身。
+  test('switchAllowed=false（手选态）→ 重试照做，用尽后不再换模型', () => {
     expect(resolveTurnRetryPlan({
       failure: 'retryable',
       errorMessage: 'LLM request timed out',

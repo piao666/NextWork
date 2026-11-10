@@ -6440,7 +6440,14 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           : 'Status running -> error (run never reported back).',
       );
       this.emitSessionStatus(coworkSessionId, 'error');
-      this.surfaceDroppedCronRunNotice(coworkSessionId, cronRunStartedAtMs);
+      // fallbackJobId：从手头的 sessionKey 直接解析 job 身份 —— 被打断轮的唤醒条
+      // 没有 runKey，消息反查必落空（同 2026-11-10 reconcile 盲区）。非 cron key
+      // 解析出 null，维持旧行为。
+      this.surfaceDroppedCronRunNotice(
+        coworkSessionId,
+        cronRunStartedAtMs,
+        parseOpenClawCronSessionKey(openClawSessionKey)?.scheduledTaskId ?? null,
+      );
       return true;
     }
 
@@ -13724,10 +13731,17 @@ this.logAssistantModelLabel(
    * @param startedAtMs 这一轮 cron run 开始的时间戳。进程重启丢标记的那种
    *   （cronRunsInFlight 是内存 Map）拿不到，传 undefined —— 此时改为从会话尾部
    *   反查最后一条带 `openclawCronRunSessionKey` 的消息，用它的时间戳当起跑时刻。
+   * @param fallbackJobId 归属降级提示。[2026-11-10 会话 5f7d9d94 实锤] 被重启
+   *   打断的轮，唤醒条只有 pendingScheduledTaskRun flag、永远等不到回灌补写
+   *   runKey，上面的窗口/尾部反查必失败 —— 兜底条从此连 cronJobId 都标不出。
+   *   反查失败时改用它：reconcile 路径闸③已用「jobId→会话 + 时间窗 + pending
+   *   flag」三条件锁定这一轮的归属；channel-sync 路径解析自手头的 sessionKey。
+   *   反查成功时它不参与（反查结果带 run 级信息，更精确）。
    */
   private surfaceDroppedCronRunNotice(
     sessionId: string,
     startedAtMs: number | undefined,
+    fallbackJobId?: string | null,
   ): void {
     const content = t(CoworkErrorI18nKey.CronRunNoResult);
     if (this.findAlreadySurfacedError(sessionId, content)) return;
@@ -13774,6 +13788,16 @@ this.logAssistantModelLabel(
       }
     } catch {
       // 反查失败不拦兜底消息本身：告知用户「这轮没结果」比归属标签更重要。
+    }
+    // [2026-11-10] 反查落空且调用方给了归属提示 → 降级采用（见签名注释）。
+    // cronRunId 保持 null：台账按 startedAtMs 比对（reconcile 闸④同口径）。
+    if (cronJobId === null && fallbackJobId) {
+      cronJobId = fallbackJobId;
+      console.log(
+        '[CronRunStatus] dropped-run notice: run key backfill never happened; attributing by the caller-provided job id.',
+        `Session ${sessionId}.`,
+        `Job ${cronJobId}.`,
+      );
     }
 
     const errorMsg = this.store.addMessage(sessionId, {
@@ -13891,16 +13915,43 @@ this.logAssistantModelLabel(
       lastRunAtMs - 5_000,
       lastRunAtMs + 60_000,
     );
-    if (!runKey) {
+    let runId: string | null = null;
+    if (runKey) {
+      runId = runKey.match(/:run:([^:]+)$/)?.[1] ?? null;
+    } else {
+      // [2026-11-10 会话 5f7d9d94 实锤] 引擎 cron started 事件不带 runId，
+      // resolveOpenClawCronRunHistoryKey 造不出 run 级 key —— run 起飞那一刻
+      // surfaceCronRunTaskMessage 写进会话的唤醒条就只有 pendingScheduledTaskRun
+      // flag；runKey 全靠**收尾后的** chat.history 回灌补写（match=local）。
+      // 被重启打断的轮收尾从未发生，回灌一次也不会跑，唤醒条永远无 key，
+      // 这层闸对它必拦 —— 823f06617 的补偿在「退出再重进」场景整体失效。
+      // 降级：窗口内改认 pending 唤醒条。归属安全性足够 —— jobId → 本地会话
+      // 已由 ① 锁定，时间窗 + flag 双条件定位这一轮；runId 缺席时 ④ 层台账按
+      // startedAtMs 兜底比对（代码已支持），⑤ 层判据不依赖 key。窗口内连
+      // pending 唤醒条都没有才维持不补（宁缺勿错，那说明这轮不属于此会话）。
+      const windowMessages = this.store.getSessionMessagesFrom(sessionId, lastRunAtMs - 5_000);
+      const hasPendingWakeInWindow = (windowMessages ?? []).some(
+        message => message.timestamp <= lastRunAtMs + 60_000
+          && message.type === 'user'
+          && isRecord(message.metadata)
+          && message.metadata[PENDING_SCHEDULED_TASK_RUN_FLAG] === true,
+      );
+      if (!hasPendingWakeInWindow) {
+        console.log(
+          '[CronRunStatus] interrupted-run reconcile: no wake message in the run window; skipping.',
+          `Session ${sessionId}.`,
+          `Job ${jobId}.`,
+          `Started ${new Date(lastRunAtMs).toISOString()}.`,
+        );
+        return;
+      }
       console.log(
-        '[CronRunStatus] interrupted-run reconcile: no wake message in the run window; skipping.',
+        '[CronRunStatus] interrupted-run reconcile: wake message has no run key (run interrupted before backfill); using the pending wake as the anchor.',
         `Session ${sessionId}.`,
         `Job ${jobId}.`,
         `Started ${new Date(lastRunAtMs).toISOString()}.`,
       );
-      return;
     }
-    const runId = runKey.match(/:run:([^:]+)$/)?.[1] ?? null;
 
     // ④ 已报过：进程内闸 + kv 台账（跨进程）。
     if (runId && this.surfacedCronFailureRuns.get(runId)) {
@@ -13967,7 +14018,9 @@ this.logAssistantModelLabel(
     );
     this.store.updateSession(sessionId, { status: 'error' });
     this.emitSessionStatus(sessionId, 'error');
-    this.surfaceDroppedCronRunNotice(sessionId, lastRunAtMs);
+    // fallbackJobId：见 surfaceDroppedCronRunNotice 签名注释 —— 被打断轮的唤醒条
+    // 没有 runKey 可反查（回灌从未发生），闸①/③已锁定归属，直接把 jobId 传下去。
+    this.surfaceDroppedCronRunNotice(sessionId, lastRunAtMs, jobId);
     this.notifySessionsChanged(sessionId);
   }
 
@@ -18867,9 +18920,15 @@ this.logAssistantModelLabel(
    *   - 2026-09-22：模型自动切换只属于 auto 模式（手选态不换模型）。
    *   - 2026-10-14：加预算状态机（同一模型先重试 3 次带退避，用尽再换候选），
    *     并把手选态扩到「连重试也一并退出，报错原样展示」。
-   *   - **2026-10-20（当前口径）：手选态改为「同模型重试 3 次照走、用尽即报错」**。
-   *     用户原话「非 auto 的时候，报错。改下，3 次自动重试，超过了还是显示异常」。
+   *   - 2026-10-20：手选态改为「同模型重试 3 次照走、用尽即报错」。用户原话
+   *     「非 auto 的时候，报错。改下，3 次自动重试，超过了还是显示异常」。
    *     2026-09-22 那条核心（**手选态绝不换模型**）不变，仍由 switchAllowed 关掉。
+   *   - **2026-11-10（当前口径）：auto 态任何报错形态（含 timeout）用尽后一律换候选**。
+   *     用户原话「auto 模式，只要是报错：重试 3 次，+ 自动换其他下发的模型」。
+   *     旧纪律「timeout 不换模型」被 2026-11-09 现场推翻（无可用渠道 503 被引擎
+   *     归成 timeout，deepseek-v4-flash 渠道下线 12 连挂，auto 3 次重试后
+   *     switch-not-allowed 放弃，路由链形同虚设）。改点就一处：switchAllowed
+   *     不再对 timeout 传 false（isEngineWatchdogOwnedTimeout 已删）。
    *
    * 这条链路把原先分开的两层合并成一条带预算的状态机，并把顺序**倒过来**：
    * 先在本模型重试（3 次，带退避），用尽再换下一个候选。旧形态是 failover
@@ -19141,13 +19200,17 @@ this.logAssistantModelLabel(
       failure,
       sameModelAttempts: turn.turnRetrySameModelAttempts ?? 0,
       totalStepsUsed: this.turnRecoveryStepCounters.get(sessionId) ?? 0,
-      // timeout 一类不换模型：切了只会抖（coworkAutoFailover 文件头的
-      // 「NOT switchable: … timeouts」）。**这只关掉「换模型」那一半** ——
-      // 同模型重试照走，别读成「超时不用兜」（引擎那条同模型 idle 重试有
-      // canRestartForLiveSwitch 门槛，长工具链后的收尾超时不满足）。
-      // 手选态多关一刀（2026-09-22 纪律，见上面 userPickedModel 的注释）：
+      // 2026-11-10 用户改判（推翻「timeout 一类不换模型」的旧纪律，原话「auto
+      // 模式，只要是报错：重试 3 次，+ 自动换其他下发的模型」）：auto 态下任何
+      // 报错形态——含 timeout——同模型重试用尽后一律换下一个候选。旧判据把
+      // 「无可用渠道」503 被引擎归成的 timeout 关在 switchAllowed 之外，
+      // 2026-11-09 现场 deepseek-v4-flash 渠道下线 12 连挂、auto 只会 3 次同模
+      // 重试后放弃（日志 reason=switch-not-allowed），路由链形同虚设。真网络
+      // 断链仍由上面的 isOfflineNetworkFailure 先拦（不烧预算），欠费/账号类由
+      // classifyTurnRetryFailure 判 account 停手 —— 放开的只有「引擎报错」这半边。
+      // 手选态那一刀保留（2026-09-22 纪律，见上面 userPickedModel 的注释）：
       // 换模型这一半关死，同模型重试那 3 次照走。
-      switchAllowed: !this.isEngineWatchdogOwnedTimeout(input.errorMessage) && !userPickedModel,
+      switchAllowed: !userPickedModel,
       // ⚠️ 「空响应直接换、不走同模型重试」（D5）的前提是**换得动**。手选态换不动
       // （switchAllowed=false），D5 就退化成「零重试直接放弃」—— 而线上那次事故
       // （coworkErrorModelNoVisibleReply：思考跑完 28693 字、没出可见文本，正是
@@ -19294,12 +19357,6 @@ this.logAssistantModelLabel(
     if (!text) return null;
     if (classifyErrorKey(text) !== CoworkErrorI18nKey.RequestParameterInvalid) return null;
     return peekFreshOpenClawTokenProxyEndpointClosedError()?.message ?? null;
-  }
-
-  private isEngineWatchdogOwnedTimeout(errorMessage: string | null | undefined): boolean {
-    const text = errorMessage?.trim();
-    if (!text) return false;
-    return classifyErrorKey(text) === CoworkErrorI18nKey.ModelResponseTimeout;
   }
 
   /**

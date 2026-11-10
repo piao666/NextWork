@@ -27,12 +27,12 @@ vi.mock('electron', () => ({
   },
 }));
 
-import { listDroppedRuns, writeDroppedRun } from '../../../scheduledTask/droppedRunLedger';
 import { classifyErrorKey, CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
 import {
   ContextCompactionStatus,
   CoworkSystemMessageKind,
 } from '../../../common/coworkSystemMessages';
+import { listDroppedRuns, writeDroppedRun } from '../../../scheduledTask/droppedRunLedger';
 import {
   BrowserControlRequestMethod,
   OpenClawBrowserGatewayMethod,
@@ -14880,6 +14880,60 @@ test('reconcileUnsurfacedInterruptedCronRun jobId 找不到会话时静默跳过
 
 test('reconcileUnsurfacedInterruptedCronRun 窗口反查不到唤醒消息时静默跳过', () => {
   const { adapter, session, store, kvDb } = createInterruptedReconcileHarness(null);
+  store.getCronRunKeyFromSessionWindow = () => null;
+
+  (adapter as unknown as InterruptedReconcileAdapter)
+    .reconcileUnsurfacedInterruptedCronRun('job-1', WAKE_AT);
+
+  expect(session.messages).toHaveLength(0);
+  expect(listDroppedRuns(kvDb, 'job-1')).toEqual([]);
+});
+
+test('reconcileUnsurfacedInterruptedCronRun 唤醒条没有 run key（被打断，回灌未发生）时降级认 pending 唤醒条', () => {
+  // [2026-11-10 会话 5f7d9d94 实锤] 引擎 cron started 事件不带 runId —— run 起飞
+  // 时 surfaceCronRunTaskMessage 写下的唤醒条只有 pendingScheduledTaskRun flag，
+  // runKey 全靠收尾后的 chat.history 回灌补写；被重启打断的轮回灌永不发生，
+  // 窗口反查永远拿不到 key。降级：窗口内有 pending 唤醒条即可认定归属 → 补报；
+  // runId 缺席，台账按 startedAtMs 记账（④ 层兜底比对已支持）。
+  const { adapter, session, store, kvDb, statusEvents } = createInterruptedReconcileHarness([
+    { type: 'user', content: '任务提示词', timestamp: WAKE_AT, metadata: { pendingScheduledTaskRun: true } },
+  ]);
+  store.getCronRunKeyFromSessionWindow = () => null;
+
+  (adapter as unknown as InterruptedReconcileAdapter)
+    .reconcileUnsurfacedInterruptedCronRun('job-1', WAKE_AT);
+
+  expect(session.status).toBe('error');
+  expect(statusEvents).toEqual([{ sessionId: session.id, status: 'error' }]);
+  const notice = session.messages[session.messages.length - 1];
+  expect(notice.type).toBe('system');
+  expect((notice.metadata as Record<string, unknown>).cronJobId).toBe('job-1');
+  expect((notice.metadata as Record<string, unknown>).errorKey)
+    .toBe(CoworkErrorI18nKey.CronRunNoResult);
+
+  const ledger = listDroppedRuns(kvDb, 'job-1');
+  expect(ledger).toHaveLength(1);
+  expect(ledger[0]).toMatchObject({
+    jobId: 'job-1',
+    runId: null,
+    sessionId: session.id,
+    startedAtMs: WAKE_AT,
+    errorKey: CoworkErrorI18nKey.CronRunNoResult,
+  });
+
+  // 幂等：同一轮再对账，台账按 startedAtMs 兜底拦下，不重落。
+  (adapter as unknown as InterruptedReconcileAdapter)
+    .reconcileUnsurfacedInterruptedCronRun('job-1', WAKE_AT);
+  expect(session.messages.filter((m) => m.type === 'system')).toHaveLength(1);
+  expect(statusEvents).toHaveLength(1);
+});
+
+test('reconcileUnsurfacedInterruptedCronRun run key 缺席且窗口内只有非 pending 消息时仍跳过', () => {
+  // 降级判据不放宽到「窗口内任意 user 消息」：没有 pending 标记的 user 条
+  // 可能是用户手打的聊天，不构成这一轮的唤醒证据，宁缺勿错。
+  const { adapter, session, store, kvDb } = createInterruptedReconcileHarness([
+    { type: 'user', content: '普通聊天消息', timestamp: WAKE_AT, metadata: {} },
+  ]);
   store.getCronRunKeyFromSessionWindow = () => null;
 
   (adapter as unknown as InterruptedReconcileAdapter)

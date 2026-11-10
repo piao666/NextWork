@@ -306,12 +306,11 @@ import {
   resolveClassifyModel,
 } from './libs/agentEngine/directCoworkClassify';
 import {
-  type L1Decision,
   isExplicitContinuationShaped,
   isLongTaskShaped,
+  type L1Decision,
   matchClassificationRules,
 } from './libs/agentEngine/directCoworkClassifyRules';
-import { decideTurnTier } from './libs/agentEngine/turnTierDecision';
 import {
   runDirectTurn,
   setDirectChunkBroadcast,
@@ -331,6 +330,7 @@ import {
   readLastRoutingVerdictBySession,
   type RoutingLedgerUpgrade,
 } from './libs/agentEngine/routingLedger';
+import { decideTurnTier } from './libs/agentEngine/turnTierDecision';
 import {
   appQuitConfirmationGate,
   AppQuitRequestVerdict,
@@ -3255,6 +3255,87 @@ const sendCoworkStreamErrorEvent = (sessionId: string, errorMessage: string): vo
     if (win.isDestroyed()) return;
     win.webContents.send('cowork:stream:error', { sessionId, error: errorMessage });
   });
+};
+
+/**
+ * IPC 链路 runtime 调用（startSession / continueSession）reject 后的统一收尾
+ * （2026-11-30 根治「标准报价不得低于8折」定案：三处 catch 原本是三份漂移实现，
+ * startSession 与天气合成轮是贫瘠版 —— 只广播 `cowork:stream:error`，**不写库**。
+ * pre-engine 阶段的失败（网关客户端连接超时等，runId 尚未生成、adapter 的
+ * error 出口和 AbortDiag 看门狗都够不着）落进来后，DB 状态永远停在 running，
+ * 用户切回会话看到的就是「一直在思考/重试」。本函数以主 continue catch 的
+ * 完整版为基准收编三处）：
+ *
+ *  - 「上一轮还在跑」单独开路（isSessionStillRunningErrorMessage）：说的是
+ *    「这次发送没发出去」而不是「这一轮失败了」，不置 error —— 置了会把
+ *    正在跑的那一轮的终态一起抹掉（2026-10-13 实证）。
+ *  - 已 settle（status=error）且失败已可见 → 短路去重。两个条件都是必要条件：
+ *    ① 尾条挂着可见错误（adapter 的 emit('error') 链已 persist 过）；② 近 5 条
+ *    里有**同文案**的 system 错误（比 content 不比「有没有错误」，只看有没有会把
+ *    「旧错误挂着、新一轮用另一个原因失败」误吞成静默 —— 2026-10-10 b8c1ad37
+ *    实证「重试后出现两个报错」正是白落一条引起的）。
+ *  - 否则：写库 status=error（状态先落定 —— 它是错误条与 settle 的唯一判据，
+ *    万一 addMessage 失败也不能让会话回到 running）→ 落一条 system 错误消息
+ *    （后台失败必须在 store 留痕，2026-09-27 实证）→ 先 stream:message 后
+ *    stream:error(persisted) 广播 → 补 StreamSessionStatus error（左侧红叉
+ *    只认这个事件，与 runtime.on('error') 的兜底广播同一理由，2026-11-10 定案）。
+ */
+const settleCoworkTurnFailure = (sessionId: string, rawError: unknown): void => {
+  try {
+    const coworkStore = getCoworkStore();
+    const existing = coworkStore.getSession(sessionId);
+    const errorMessage = rawError instanceof Error ? rawError.message : String(rawError);
+    if (isSessionStillRunningErrorMessage(errorMessage)) {
+      sendCoworkStreamErrorEvent(sessionId, errorMessage);
+      return;
+    }
+    const tailMessage = existing?.messages?.[existing.messages.length - 1];
+    const tailIsVisibleError = Boolean(
+      tailMessage
+      && (tailMessage.metadata?.isError === true || tailMessage.metadata?.error),
+    );
+    if (existing?.status === 'error') {
+      if (tailIsVisibleError) return;
+      const duplicateError = coworkStore
+        .getRecentSessionMessages(sessionId, 5)
+        .some(message => message.type === 'system'
+          && message.content.trim() === errorMessage.trim());
+      if (duplicateError) return;
+    }
+    coworkStore.updateSession(sessionId, { status: 'error' });
+    const errorMsg = coworkStore.addMessage(sessionId, {
+      type: 'system',
+      content: errorMessage,
+      metadata: { error: errorMessage, isError: true },
+    });
+    BrowserWindow.getAllWindows().forEach(win => {
+      if (win.isDestroyed()) return;
+      // 先推已落库的错误消息（带真实 id），再推 error 事件：renderer 的
+      // onStreamError 看到 persisted=true 只做收尾、不再补一条内存消息。
+      win.webContents.send('cowork:stream:message', {
+        sessionId,
+        message: errorMsg,
+      });
+      win.webContents.send('cowork:stream:error', {
+        sessionId,
+        error: errorMessage,
+        persisted: true,
+      });
+      try {
+        win.webContents.send(CoworkIpcChannel.StreamSessionStatus, {
+          sessionId,
+          status: 'error',
+        });
+      } catch (sendError) {
+        console.error('[CoworkRuntime] failed to forward error session status:', sendError);
+      }
+    });
+  } catch (handlerError) {
+    console.error(
+      '[Cowork] failed to settle the failed turn and notify renderer:',
+      handlerError,
+    );
+  }
 };
 
 const shouldRefreshServerQuotaForSession = (sessionId: string): boolean => {
@@ -12462,31 +12543,10 @@ if (!gotTheLock) {
           })
           .catch(error => {
             console.error('[Cowork] session error:', error);
-            try {
-              const existing = coworkStoreInstance.getSession(session.id);
-              const errorMessage = error instanceof Error ? error.message : String(error);
-              // 「上一轮还在跑」单独开路，不走下面那条 `status === 'error'` 短路：
-              // 那会把通知整条吞掉，renderer 的 handleStillRunningRejection 永远收不到，
-              // 用户点了重试却毫无反应（判据与理由见 isSessionStillRunningErrorMessage）。
-              if (isSessionStillRunningErrorMessage(errorMessage)) {
-                sendCoworkStreamErrorEvent(session.id, errorMessage);
-                return;
-              }
-              if (existing?.status === 'error') return;
-              const windows = BrowserWindow.getAllWindows();
-              windows.forEach(win => {
-                if (win.isDestroyed()) return;
-                win.webContents.send('cowork:stream:error', {
-                  sessionId: session.id,
-                  error: errorMessage,
-                });
-              });
-            } catch (handlerError) {
-              console.error(
-                '[Cowork] failed to send error notification to renderer:',
-                handlerError,
-              );
-            }
+            // 统一收尾（2026-11-30 根治）：pre-engine 阶段失败（网关客户端连接
+            // 超时等）原本只广播不落库，会话在 DB 里永远 running。判据、去重与
+            // 广播顺序的完整理由见 settleCoworkTurnFailure 的注释块。
+            settleCoworkTurnFailure(session.id, error);
           });
 
         const sessionWithMessages = coworkStoreInstance.getSession(session.id) || {
@@ -12803,29 +12863,9 @@ if (sessionAgentId !== 'main') {
             })
             .catch(error => {
               console.error('[Cowork] continue error:', error);
-              try {
-                const existing = getCoworkStore().getSession(options.sessionId);
-                const errorMessage = error instanceof Error ? error.message : String(error);
-                // 同主链路：still-running 单独开路（理由见 isSessionStillRunningErrorMessage）。
-                if (isSessionStillRunningErrorMessage(errorMessage)) {
-                  sendCoworkStreamErrorEvent(options.sessionId, errorMessage);
-                  return;
-                }
-                if (existing?.status === 'error') return;
-                const windows = BrowserWindow.getAllWindows();
-                windows.forEach(win => {
-                  if (win.isDestroyed()) return;
-                  win.webContents.send('cowork:stream:error', {
-                    sessionId: options.sessionId,
-                    error: errorMessage,
-                  });
-                });
-              } catch (handlerError) {
-                console.error(
-                  '[Cowork] failed to send error notification to renderer:',
-                  handlerError,
-                );
-              }
+              // 统一收尾（2026-11-30 根治）：与 startSession 同一条缺口——此前
+              // 只广播不落库。理由见 settleCoworkTurnFailure 的注释块。
+              settleCoworkTurnFailure(options.sessionId, error);
             });
           const gatedSession = coworkStoreInstance.getSession(options.sessionId);
           return { success: true, session: gatedSession };
@@ -12981,103 +13021,13 @@ if (sessionAgentId !== 'main') {
           })
           .catch(error => {
             console.error('[Cowork] continue error:', error);
-            try {
-              const coworkStore = getCoworkStore();
-              const existing = coworkStore.getSession(options.sessionId);
-              const errorMessage = error instanceof Error ? error.message : String(error);
-              // ⚠️ 「上一轮还在跑」必须单独开路，**不能**落到下面的失败去重里：
-              // 它说的不是「这一轮失败了」，而是「这次发送根本没发出去」。落进去的
-              // 后果是整段被静默吞掉（`existing.status === 'error'` + 尾条可见错误
-              // 直接 return），renderer 的 handleStillRunningRejection 根本没机会弹
-              // 「当前任务还在运行，请稍候」—— 2026-10-13 客户机实证：用户连点几次
-              // 重试，界面上一点动静都没有。也**不能**在这里置 error / 落库：本轮并
-              // 没有失败，置 error 会把正在跑的那一轮的终态一起抹掉。
-              if (isSessionStillRunningErrorMessage(errorMessage)) {
-                sendCoworkStreamErrorEvent(options.sessionId, errorMessage);
-                return;
-              }
-              // 短路有两个条件，都在下面（`status === 'error'` 只是**必要**条件，不是
-              // 判据本身）：① 尾部挂着一条可见错误 —— 这一轮的失败已经有人讲过了；
-              // ② 最近 5 条里有**同文案**的 system 错误 —— 理由见下面那段长注释。
-              // 光看 status 就把错误吞掉是不行的：settle 会把 running 抹成
-              // completed、随后 loadSession 重整，store 里完全可能既没有可见错误、
-              // 又停在一个终态上（2026-09-27 用户实证），那种必须把错误补落下来。
-              const tailMessage = existing?.messages?.[existing.messages.length - 1];
-              const tailIsVisibleError = Boolean(
-                tailMessage
-                && (tailMessage.metadata?.isError === true || tailMessage.metadata?.error),
-              );
-              // ⚠️ 2026-10-10 实证（诊断包 b8c1ad37，1.0.1）：**只看尾条挡不住真正的对手**，
-              // 必须再比一次最近几条的文案。
-              //
-              // 对手是 handleChatError —— 它在「同文案的错误已经挂在那儿」时只
-              // updateMessage 补技术详情、**不新增**（去重见 openclawRuntimeAdapter
-              // 的 alreadySurfaced 分支），却照样走到结尾的 rejectTurn，于是这个 catch
-              // 必然被调到。而两次失败之间**总会插进一条 assistant 消息**（用户点重试 →
-              // 引擎先吐 thinking 流 → 又撞上限）：实机的排列是
-              //   seq 127 system 错误 #1 / 128 user 重试 / 129 assistant thinking / 130 …
-              // 尾条永远是那条 thinking，`tailIsVisibleError` 必然落空，于是白落一条。
-              //
-              // 白落这条的代价不止是多一行字：它手里只有 Error.message 一个字符串，
-              // **没有 stopReason、没有 errorDetail**，renderer 的错误条
-              //（resolveActiveCoworkError）因此永远认不出它 —— 用户看到的是对话里
-              // 裸露一段报错文字、底部再补一行「任务执行失败」，而真正的错误条还停在
-              // 上一轮的判词上。这就是用户报的「点了重试，底下出现两个报错信息」。
-              //
-              // 口径与另外两个错误出口对齐（surfaceCronRunFailureMessage 与
-              // handleChatError 都是「最近 5 条里找同文案的 system 行」，两处注释都在讲
-              // 这个教训）：**比 content，不比「有没有错误」**。只看有没有错误会把
-              //「旧错误条还挂着时、新一轮用另一个原因失败」误吞成静默 —— 那不是去重，
-              // 是漏报。
-              if (existing?.status === 'error') {
-                if (tailIsVisibleError) return;
-                const duplicateError = coworkStore
-                  .getRecentSessionMessages(options.sessionId, 5)
-                  .some(message => message.type === 'system'
-                    && message.content.trim() === errorMessage.trim());
-                if (duplicateError) return;
-              }
-              // 状态先落定，消息再补。状态是错误条与 settle 的唯一判据：只要它是
-              // error，这一轮就不会被写成 completed；万一 addMessage 失败，也只是
-              // 少一条文字，不能让会话又回到 running 被抹掉。
-              coworkStore.updateSession(options.sessionId, { status: 'error' });
-              // 后台 turn 失败必须在 store 里留下痕迹。旧行为只给 renderer 发一个
-              // 瞬态事件：会话一旦被重整（loadSession、ChannelSync settle）它就没了，
-              // 界面上只剩一条没人回的用户消息 —— 用户看到的是「任务突然停了，
-              // 既没有结果也没有报错」。2026-09-27 用户实证：定时任务重试撞上网关
-              // 重启窗口（code 1012 service restart），sessions.patch 失败从这个
-              // catch 抛出，随后这一轮被 settle 成 completed，输入框上方的错误条
-              // （resolveActiveCoworkError）永远拿不到它。
-              const errorMsg = coworkStore.addMessage(options.sessionId, {
-                type: 'system',
-                content: errorMessage,
-                metadata: { error: errorMessage, isError: true },
-              });
-              const windows = BrowserWindow.getAllWindows();
-              windows.forEach(win => {
-                if (win.isDestroyed()) return;
-                // 先把刚落库的那条推给 renderer：它进来之后 showStreamFailure 的
-                // hasRecentMatchingErrorMessage 会命中同一条，不会在对话里再补一份。
-                win.webContents.send('cowork:stream:message', {
-                  sessionId: options.sessionId,
-                  message: errorMsg,
-                });
-                win.webContents.send('cowork:stream:error', {
-                  sessionId: options.sessionId,
-                  error: errorMessage,
-                  // 这条错已经被主进程落库、并且随上面那条 stream:message 一起推给
-                  // renderer 了。带上这个标记，renderer 只做收尾（停 activity、置
-                  // error、结束流式），绝不再自己补一条 —— 同一次失败在对话里只能有
-                  // 一条报错。二选一由这个事实决定，不靠两边文案比对去重碰运气。
-                  persisted: true,
-                });
-              });
-            } catch (handlerError) {
-              console.error(
-                '[Cowork] failed to send error notification to renderer:',
-                handlerError,
-              );
-            }
+            // 本函数是这段收尾逻辑的原始出处（2026-09-27 / 2026-10-10 / 2026-10-13
+            // 三次实证的全部判据与去重口径）。2026-11-30 根治「标准报价」时把它
+            // 抽成 settleCoworkTurnFailure 统一三处 IPC catch —— 完整理由见该函数
+            // 的注释块；此处的行为与抽取前逐字等价（含同文案去重双条件），仅新增
+            // StreamSessionStatus 兜底广播（对齐 runtime.on('error') 的 2026-11-10
+            // 定案：左侧红叉只认这个事件）。
+            settleCoworkTurnFailure(options.sessionId, error);
           });
 
         const session = getCoworkStore().getSession(options.sessionId);
@@ -19605,6 +19555,11 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
         },
         getClientVersion: () => app.getVersion(),
         getServerModels: () => getAllServerModelMetadata().map(model => ({ modelId: model.modelId })),
+        // 上游 4xx 时把原样发出的请求体落到 app 日志目录（随诊断包 logs/app/ 出门）。
+        // 2026-11-09/10 kimi-k2.5 thinking_budget 注入之争：客户端从不落完整请求体，
+        // 「我们发出去的 body 里有没有某字段」拿不出原文。只能靠事后再复现一遍——
+        // 每次都是重新拼的 body，说服力打折。从现在起 4xx 的原文自动留档。
+        getRequestDumpDir: () => path.dirname(getLogFilePath()),
         onUnexpectedClose: () => {
           if (isQuitting) return;
           console.warn('[OpenClawTokenProxy] recovering after an unexpected stop.');

@@ -10,8 +10,14 @@
  *   (model disabled/removed server-side — the "后端把模型关了" case).
  * - NOT switchable: auth / billing (account problems follow the account,
  *   not the model), 400-class parameter errors (a different model mostly
- *   fails the same way), and timeouts (most timeouts are network or context
- *   size, not model, and switching would just thrash candidates).
+ *   fails the same way).
+ * - 2026-11-10 用户改判（推翻 2026-10-14 的「timeouts 不换」那条）：
+ *   auto 态下**任何报错形态**（含 timeout）在同模型重试 3 次用尽后一律换
+ *   下一个候选。旧白名单把「无可用渠道」503 被引擎归成的 timeout 关在闸外
+ *   （2026-11-09 现场 deepseek-v4-flash 渠道下线 12 连挂，auto 只会
+ *   switch-not-allowed 放弃）。真断链 / 账号类在 coworkTurnRecovery 与
+ *   adapter 的前置闸拦住，不烧预算；本表只影响「哪些形态命中即换、零重试」
+ *   —— timeout 仍属 retryable（先重试 3 次、用尽再换），不在本表加条目。
  *
  *   "Not switchable" does NOT mean the engine recovers timeouts for us
  *   (corrected 2026-10-14 after the production "模型响应超时" report). The
@@ -93,8 +99,8 @@
  */
 
 import { isProviderRateLimitText } from '../../../common/coworkErrorClassify';
-import { getModelRoutingCatalog, resolveDimensionOrderedChain } from './intentModelRouting';
 import type { IntentDimension } from './intentModelRouting';
+import { getModelRoutingCatalog, resolveDimensionOrderedChain } from './intentModelRouting';
 
 /** Structural subset of OpenClawSafeRuntimeErrorMetadata — kept local so
  * this module does not import the 12k-line adapter. */

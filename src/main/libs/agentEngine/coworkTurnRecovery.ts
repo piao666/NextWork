@@ -496,21 +496,19 @@ export type TurnRetryPlanInput = TurnRetryEligibilityInput & {
   /** 本会话累计的自动重发步数（同模型重试与换模型都算一步）。 */
   totalStepsUsed: number;
   /**
-   * 该形态允不允许换模型。缺省 true；timeout 一类传 false（换模型只会抖 ——
-   * 见 coworkAutoFailover 文件头的「NOT switchable: … timeouts」，那条纪律没动）。
+   * 该形态允不允许换模型。缺省 true。2026-11-10 用户改判起，**timeout 一类在
+   * auto 态下不再传 false**（原话「auto 模式，只要是报错：重试 3 次，+ 自动换
+   * 其他下发的模型」）—— 旧纪律「timeout 不换模型」被 2026-11-09 现场推翻：
+   * 「无可用渠道」503 被引擎归成 timeout 后，auto 3 次同模型重试即放弃
+   * （reason=switch-not-allowed），路由链形同虚设。真断链由调用方更前面的
+   * isOfflineNetworkFailure 拦、账号类由 classifyTurnRetryFailure 停，放开的
+   * 只是「引擎报错」这半边。
    *
-   * **别把这句读成「超时不用管」**（2026-10-14 线上「模型响应超时」复盘改）：
-   * `switchAllowed: false` 只在**预算用尽后的 switch 分支**生效 —— timeout 形态照样
-   * 会先在本模型上重试满 3 次，用尽才落到 `give-up reason=switch-not-allowed`。
-   * 引擎侧那条同模型 idle 重试（`MAX_SAME_MODEL_IDLE_TIMEOUT_RETRIES = 1`）另有
-   * `canRestartForLiveSwitch` 门槛 —— 要求本次 attempt 零工具调用、零文本输出 ——
-   * 长工具链跑完再收尾超时的形态**不满足**，指望不上它。
-   *
-   * 另一个 `switchAllowed: false` 的来源是**手选态**（非 auto，2026-10-20 改判）：
-   * 语义完全相同 —— 关掉「换模型」、保留「同模型重试」，3 次用尽后落同一个
-   * `give-up reason=switch-not-allowed`。唯一额外的要求是调用方得把
-   * `emptyResponse` 一起收起，否则 D5（空响应直接换）会在「换不动」时退化成
-   * 一次都不重试。判据是那个 `!userPickedModel`，见 adapter 的护栏。
+   * 仍传 false 的来源只剩**手选态**（非 auto，2026-09-22 纪律）：语义是关掉
+   * 「换模型」、保留「同模型重试」，3 次用尽后落 `give-up reason=switch-not-allowed`。
+   * 唯一额外的要求是调用方得把 `emptyResponse` 一起收起，否则 D5（空响应直接换）
+   * 会在「换不动」时退化成一次都不重试。判据是那个 `!userPickedModel`，见
+   * adapter 的护栏。
    */
   switchAllowed?: boolean;
   /** 空响应：直接换模型，不走同模型重试（D5）。 */
