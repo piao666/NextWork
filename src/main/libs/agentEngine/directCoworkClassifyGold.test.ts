@@ -80,13 +80,13 @@ export const GOLD_CASES: readonly GoldCase[] = [
     id: 'g09-excel-single',
     input: '创建一份虚构销量的 Excel 表格',
     expected: 'medium',
-    rationale: '裁决④：单文件简单交付 = medium',
+    rationale: '裁决④：单文件简单交付 = medium；裁决⑫维持（自拟虚构内容的演示性轻交付不升档）',
   },
   {
     id: 'g10-docx-table',
     input: '把刚才的解释写成 docx，插入两列表格',
     expected: 'medium',
-    rationale: '裁决④：单文件（带简单表格）交付 = medium',
+    rationale: '裁决④：单文件（带简单表格）交付 = medium；裁决⑫维持（轻量转写/版式转换不算完整成果组织）',
   },
   {
     id: 'g11-multi-upload-synthesis',
