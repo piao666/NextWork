@@ -163,6 +163,14 @@ const RETAINED_PATCHES = [
   // （history-scan-prompt / history-scan-candidates / experience-review-*），
   // 必须 `zzzzz-` 前缀叠在最上。
   'zzzzz-openclaw-skill-workshop-p1-subagent-attribution-20261109.patch',
+  // 2026-11-10（手动触发=测试动作，用户拍板）：cron.run RPC 打 userInvoked 标记
+  // 七层透传到 isolated run 的 prompt 拼装层，近史 FOOTER 换手动版（解除「今天
+  // 已有产出→NO_REPLY」频率闸）、前言加「必须实际执行」。动的是 recent-run-* /
+  // unattended-* / workspace-memory-inject / skill-history-scan-cron 已动过的同
+  // 一批文件（run-recent-history / run-prepare* / ops-run* / timer-execution* /
+  // server-cron / server-methods/cron / state / service-contract），必须排在
+  // openclaw-skill-history-scan-cron 之后 —— `zz-` 前缀落位。
+  'zz-openclaw-cron-manual-run-test-override-20261110.patch',
 ] as const;
 
 const RETIRED_PATCHES = [

@@ -2043,3 +2043,45 @@ apiKey 是真凭证（登录 accessToken），熔断有语义；NextWork 迁到 
 本 patch 影响，要发新包才生效。
 
 **退役条件**：上游自带中文失败通报，或 App 侧接管 cron 失败通报渲染时删掉本 patch。
+
+## 手动触发定时任务 = 测试动作，按当前时间无条件实际执行（1110）
+
+`zz-openclaw-cron-manual-run-test-override-20261110.patch` 让用户在界面点「立即执行」
+的 cron run 不再被近史注入的频率闸压成 NO_REPLY 静默。
+
+**为什么需要**（2026-11-09 客户机实证，job 955dccb3「娱乐新闻推荐」）：任务语义是
+「每天」，用户手动点了两次「立即执行」，两次都 3~35 秒收场、界面只剩「模型判断无需
+回复，已正常完成」。链路本身是好的——`cron.run` RPC 正常受理、embedded run 正常
+跑完；静默的直接推手是 `run-recent-history.runtime.ts` 的 FOOTER 第 5 条：「当历史
+里已有今天的产出、而任务要求每天一次时，直接只回复 NO_REPLY」。手动轮与自动轮走
+完全同一条 isolated 链、注入同一份近史，模型严格照办。用户拍板：**手动触发属于测试
+动作，应该按当前时间、不管频率规则、直接跑一次**。
+
+**改法**（userInvoked 七层透传 + 两处 prompt）：
+
+- `gateway/server-methods/cron.ts` 的 `cron.run` RPC 打 `userInvoked: true` ——
+  **只在这条路上打**：fireOnExit / stream 恢复等调度侧虽也以 `mode:"force"` 直调
+  `run()`，但那不是用户发起的；
+- 沿 `ManualRunOptions` → `PreparedManualRun` → `CronCoreRunOptions` →
+  `ExecuteJobCoreOptions` → `runIsolatedAgentJob`（state.ts 签名 + server-cron.ts
+  实现）→ `RunCronAgentTurnParams` 逐层透传到 `run-prepare.ts`；
+- 近史 FOOTER 手动版（`RECENT_RUN_FOOTER_MANUAL`）：前 4 条查重规则逐字保留，
+  第 5 条整条换成「本轮是用户手动触发的立即执行（测试运行）……即使历史里已有今天
+  的产出，也要照常完成本轮任务并交付结果」。**刻意整条替换而不是追加豁免句**：
+  两条语义相反的规则并排只会让模型自己挑；
+- 无人值守前言（`appendCronUnattendedRunPreamble`）手动轮追加一句「必须按当前
+  时间实际执行任务并给出结果，不要回复 NO_REPLY」——core 首句的「没有需要做的
+  事就回 NO_REPLY」在手动轮同样要解除，两处必须同步。
+
+**排序**：动的是 recent-run-* / unattended-* / workspace-memory-inject /
+skill-history-scan-cron 已动过的同一批文件，必须排在其后——`zz-` 前缀落位。
+
+**测试**：`run-recent-history.runtime.test.ts` 8/8、
+`run.message-tool-policy.test.ts` 59/59（前言文本锁）；tsgo 我方改动面零错
+（仓内另有既有红基线，见 stash 对照）。
+
+**生效条件**：改的是引擎源码 → **必须重建 runtime**（`openclaw:runtime:*`）并重启
+引擎。vendor 运行态热修对这种多层透传改动不可行（minified bundle 手工改不动七层
+签名），本轮只落源码 + patch，重建留给发版窗口。
+
+**退役条件**：上游自带「手动 run 旁路频率闸」语义时删掉本 patch。

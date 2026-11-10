@@ -52,6 +52,8 @@ type CronCoreRunOptions = {
   streamSourceIdentity?: string;
   runReceipt?: import("../store/run-receipt-store.js").CronRunReceiptHandle;
   executionIdentity?: import("./state.js").CronExecutionIdentityAdmission;
+  /** 用户手动触发的测试运行（见 ManualRunOptions.userInvoked）。 */
+  userInvoked?: boolean;
 };
 
 async function deliverPrimaryWebhook(
@@ -274,6 +276,7 @@ async function executeJobCoreWithTimeoutUnfinalized(
         onExecutionPhase: accumulateExecution,
         assertRunCurrent,
         executionIdentity: opts?.executionIdentity,
+        userInvoked: opts?.userInvoked,
       };
       const corePromise = executeJobCore(state, job, runAbortController.signal, coreOptions);
       const runPromise = corePromise.then(async (result) => {
@@ -359,6 +362,7 @@ async function executeJobCoreWithTimeoutUnfinalized(
       onLaneWait: deferTimeoutUntilExecutionStart ? noteLaneState : undefined,
       assertRunCurrent,
       executionIdentity: opts?.executionIdentity,
+      userInvoked: opts?.userInvoked,
     };
     const corePromise = executeJobCore(state, job, runAbortController.signal, coreOptions);
     watchdog.start();
