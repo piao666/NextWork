@@ -633,12 +633,49 @@ const DEFERRED_PROMISE_MARKERS =
 /** 完成态标记 —— 尾部出现它们就说明这是收工总结，不是承诺。 */
 const DEFERRED_PROMISE_COMPLETION_MARKERS =
   /(?:已完成|已全部|已经完成|完成了|搞定了|做好了|改好了|打包完成|已生成|已更新|已交付|已保存|已输出)/;
+/**
+ * 句界切分 —— 口径与 DEFERRED_PROMISE_MARKERS 认「先…」句界的那套一致
+ * （`。！？\n；`），供逐句判定用。
+ */
+const DEFERRED_PROMISE_SENTENCE_SPLIT = /[。！？\n；]/;
+/**
+ * 第二人称 / 条件式引导信号（2026-11-10 客户机 TWT 现场新增，同族第三案）。
+ *
+ * 现场（会话 2813bd7c「什么是星枢」，qwen3.7-max）：一轮带 exec 工具、答案完整
+ * 正确 ——「当前会话没有收到任何文件，项目目录也是空的」—— 但收尾是对**用户**
+ * 的客套提议：
+ *   「…如果你手边有《星枢智能体工作平台产品白皮书》的文件，直接发到这个对话里
+ *    就行，**我来帮你分析**。」
+ * 尾窗命中 `我来` ⇒ 判「只承诺不执行」⇒ 同模型重驱 3 次（每次重驱又过一遍路由
+ * 分级把模型切到 deepseek-v4-flash-0731），每次重驱各落一条新消息 —— 用户看到
+ * **同一段答案刷了 3 遍**、模型名还换了（16:20:15 / 16:20:35 / 16:20:47 三条终稿）。
+ * 第二轮重驱的答案收尾几乎复刻（「发给我就行，**我来帮你分析整理**。」）—— 自愈
+ * prompt 本身就劝模型「从中断处继续」，答完还是这句客套，于是连环命中到预算烧完。
+ *
+ * 区分点：`我来/让我` 在真案（10-22 PPT 现场）里是**模型自述**——「我来构造函数
+ * 生成单个卡片 XML。让我写这个生成脚本。」——句子里没有第二人称；而客套案的
+ * 承诺句是对用户说的，句子内必带 `你/您`（或「如果/一旦/的话」这类条件式引导）。
+ * 所以判定改为**逐句**：命中承诺词的句子若同时带这些信号，是「面向用户的提议」
+ * 而不是「只规划不动手」，不算承诺句。
+ *
+ * 取窄代价照旧：模型自述里真带「你」的承诺句（「让我先把你说的目录解包」）会被
+ * 放过 —— 少一次自动续写，比给已答完的轮白追一轮（还得重计费、再刷一条重复
+ * 回复）便宜，与上方 10-28 收窄注释同一取舍。
+ */
+const DEFERRED_PROMISE_USER_FACING_SIGNALS =
+  /[你您]|如果|一旦|的话/;
 
 export function looksLikeDeferredExecutionPromise(text: string): boolean {
   const tail = text.trimEnd().slice(-DEFERRED_PROMISE_TAIL_WINDOW);
   if (!tail) return false;
   if (DEFERRED_PROMISE_COMPLETION_MARKERS.test(tail)) return false;
-  return DEFERRED_PROMISE_MARKERS.test(tail);
+  // 逐句判定：承诺词与「第二人称/条件式信号」落在同一句 ⇒ 面向用户的收尾客套，
+  // 不算承诺句（2026-11-10 现场，见上方注释）。句界口径与「先…」判据一致。
+  return tail
+    .split(DEFERRED_PROMISE_SENTENCE_SPLIT)
+    .some(sentence =>
+      DEFERRED_PROMISE_MARKERS.test(sentence)
+      && !DEFERRED_PROMISE_USER_FACING_SIGNALS.test(sentence));
 }
 
 /**

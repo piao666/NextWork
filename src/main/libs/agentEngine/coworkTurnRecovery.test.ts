@@ -588,6 +588,44 @@ describe('looksLikeDeferredExecutionPromise 承诺句收尾', () => {
       '蓝图已确认。先把页面骨架搭起来。',
     )).toBe(true);
   });
+
+  /**
+   * 2026-11-10 客户机 TWT 现场（会话 2813bd7c「什么是星枢」，qwen3.7-max）：
+   * 答案完整正确、本轮带 exec 工具，但收尾是对用户的客套提议 ——「…直接发到
+   * 这个对话里就行，我来帮你分析。」尾窗命中 `我来` ⇒ 同模型重驱 3 次（每次
+   * 重驱又过路由分级切到 deepseek-v4-flash-0731），同一段答案刷了 3 遍。
+   *
+   * 收窄口径：命中承诺词的**句子**若同时带第二人称/条件式信号，是「面向用户的
+   * 提议」而不是「只规划不动手」。改动 DEFERRED_PROMISE_USER_FACING_SIGNALS
+   * 或逐句判定前先看这里。
+   */
+  test('面向用户的收尾客套不算承诺句（2026-11-10 现场原文）', () => {
+    // 第一轮终稿（16:20:15，重驱的发起者）。
+    expect(looksLikeDeferredExecutionPromise(
+      '维婷，确认了一下：当前会话中**没有收到任何文件**，项目目录也是空的。\n\n'
+      + '你可能是在另一个会话中上传过，或者还没发过来。如果你手边有《星枢智能体'
+      + '工作平台产品白皮书》的文件，直接发到这个对话里就行，我来帮你分析。',
+    )).toBe(false);
+    // 第二轮终稿（16:20:35，重驱 1 的产物，收尾几乎复刻 ⇒ 连环命中）。
+    expect(looksLikeDeferredExecutionPromise(
+      '如果你手边有这份文件，直接拖到这个对话里发给我就行，我来帮你分析整理。'
+      + '需要我这边先做别的，随时说。',
+    )).toBe(false);
+    // 条件式引导但无第二人称的客套，同口径排除。
+    expect(looksLikeDeferredExecutionPromise(
+      '如果还需要我整理其他内容，随时告诉我，接下来我会继续跟进。',
+    )).toBe(false);
+  });
+
+  test('客套收窄不影响模型自述形态的判定', () => {
+    // 句子里无第二人称/条件式 —— 仍是承诺句（10-22 现场正例复验）。
+    expect(looksLikeDeferredExecutionPromise(
+      '我来构造函数生成单个卡片 XML。让我写这个生成脚本。',
+    )).toBe(true);
+    expect(looksLikeDeferredExecutionPromise(
+      '好的，我按这个思路处理。\n\n先解包蓝版。',
+    )).toBe(true);
+  });
 });
 
 /**
