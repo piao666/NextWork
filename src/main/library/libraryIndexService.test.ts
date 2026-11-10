@@ -5,6 +5,9 @@ import path from 'path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import {
+  LibraryArtifactType,
+  LibraryAvailability,
+  LibraryCategory,
   LibraryChangeReason,
   LibraryLocalFilesSessionId,
   LibraryOrigin,
@@ -120,5 +123,114 @@ describe('LibraryIndexService.importLocalDirectory', () => {
     service.syncWorkspaceFiles();
     await new Promise(resolve => { setTimeout(resolve, 50); });
     expect(store.list().list.map(item => item.title)).toEqual(['first.pdf']);
+  });
+
+  test('excludes engine workspace skill assets and the SKILLs directory', async () => {
+    // 报障形态：nextppt 参考图位于 userData 的引擎工作区（openclaw-8.1/state/
+    // workspace-*/skills/…），mtime=技能安装日，入库后把当天任务组拖进旧日期桶。
+    writeFile(path.join(
+      'user-data', 'openclaw-8.1', 'state', 'workspace-main',
+      'skills', 'nextppt', 'styles', 'whiteboard', 'pages', 'cover.jpg',
+    ));
+    // 老引擎布局（state 直属 userData）同样排除。
+    writeFile(path.join('user-data', 'state', 'workspace-main', 'skills', 'nextppt', 'SKILL.md'));
+    // 技能安装目录（老版物化位置，实测曾把 SKILL.md 报成本地产物）。
+    writeFile(path.join('user-data', 'SKILLs', 'onboarding-assistant', 'SKILL.md'));
+    // 用户目录里的正常产物必须保留。
+    writeFile('report.pdf');
+
+    const result = await service.importLocalDirectory(root);
+
+    expect(result.items.map(item => item.title)).toEqual(['report.pdf']);
+    expect(store.list().list.map(item => item.title)).toEqual(['report.pdf']);
+  });
+});
+
+describe('LibraryIndexService.managedAssetPurge', () => {
+  let db: Database.Database;
+  let store: LibraryLocalStore;
+  let root: string;
+  let changes: LibraryChangedPayload[];
+  let metadata: Map<string, unknown>;
+
+  const buildService = (): LibraryIndexService => new LibraryIndexService({
+    store,
+    userDataPath: path.join(root, 'user-data'),
+    onChanged: payload => { changes.push(payload); },
+    getMetadata: key => metadata.get(key),
+    setMetadata: (key, value) => { metadata.set(key, value); },
+    getWorkspaceDirectories: () => [],
+  });
+
+  const insertTrackedFile = (filePath: string, mtime: number): void => {
+    const normalized = path.normalize(filePath);
+    const extension = path.extname(normalized).toLowerCase();
+    store.upsertFile({
+      pathKey: normalized.replace(/\\/g, '/').toLowerCase(),
+      filePath: normalized,
+      fileName: path.basename(normalized),
+      extension,
+      artifactType: LibraryArtifactType.Image,
+      category: LibraryCategory.Image,
+      sizeBytes: 128,
+      fileMtimeMs: mtime,
+      availability: LibraryAvailability.Available,
+      origin: LibraryOrigin.Conversation,
+      verifiedAt: mtime,
+    });
+  };
+
+  beforeEach(() => {
+    db = new Database(':memory:');
+    db.exec(`
+      CREATE TABLE cowork_sessions (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        cwd TEXT NOT NULL,
+        agent_id TEXT,
+        owner_account_key TEXT NOT NULL DEFAULT 'local',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+    `);
+    initializeLibraryTables(db);
+    store = new LibraryLocalStore(db);
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'library-purge-'));
+    changes = [];
+    metadata = new Map();
+  });
+
+  afterEach(() => {
+    db.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  test('purges previously indexed engine workspace assets once at startup', () => {
+    const skillAsset = path.join(
+      root, 'user-data', 'openclaw-8.1', 'state', 'workspace-main',
+      'skills', 'nextppt', 'styles', 'whiteboard', 'pages', 'cover.jpg',
+    );
+    const userFile = path.join(root, 'report.pdf');
+    // 模拟历史误入库：两行都在库里（skill 资产 mtime=安装日，用户产物 mtime=今天）。
+    insertTrackedFile(skillAsset, 1_000);
+    insertTrackedFile(userFile, 2_000);
+
+    const service = buildService();
+    service.start();
+    service.stop();
+
+    // 用 listTracked 断言存量行本身：无会话关系行的 Conversation 产物不进可见列表，
+    // 可见性口径与本次清理无关。
+    expect(store.listTracked().map(item => item.filePath)).toEqual([userFile]);
+    expect(changes.map(payload => payload.reason)).toEqual([LibraryChangeReason.Repair]);
+    expect(metadata.get('library.index.managedAssetPurge.v1')).toBe(true);
+
+    // 幂等：完成标记已置，第二次启动不再发清理事件，也不误删正常产物。
+    changes = [];
+    const again = buildService();
+    again.start();
+    again.stop();
+    expect(changes).toEqual([]);
+    expect(store.listTracked().map(item => item.filePath)).toEqual([userFile]);
   });
 });
