@@ -94,9 +94,19 @@ export const resolveOpenClawCronRunHistoryKey = (
   const cronKey = parseOpenClawCronSessionKey(sessionKey);
   if (!cronKey) return null;
 
-  // A base alias can advance between sessions.list and chat.history. Use the
-  // identity returned with the messages; only explicit run keys can stand alone.
-  const runId = (typeof historySessionId === 'string' ? historySessionId.trim() : '')
-    || sessionKey.match(AGENT_CRON_SESSION_KEY_RE)?.[3]?.trim();
+  // A base alias can advance between sessions.list and chat.history, so for a
+  // **job-level** key the identity has to come from the messages
+  // (`history.sessionId`) — only an explicit run key can stand alone.
+  //
+  // 顺序不能反：入参 sessionKey 本身就带 `:run:<id>` 段时，它指的就是「那一轮」，
+  // 必须以它为准。此时再去拿 history.sessionId 覆盖，等于把已经确定下来的 run
+  // 身份交给一次跨会话读取的结果去重算 —— 一旦那次读取落回 base alias（或读到
+  // 别的一轮），整个 job 的每一轮都会算出同一个 runHistoryKey，下游
+  // findCronRunHistoryLocalIndexMatch 的 `key + entryIndex` 判据就跨轮命中，
+  // 当轮正文会被 updateMessage 写进别的轮的本地条（不改 created_at），本地库
+  // 因此「内容与 key / 时间」大面积错位。
+  const explicitRunId = sessionKey.match(AGENT_CRON_SESSION_KEY_RE)?.[3]?.trim() ?? '';
+  const runId = explicitRunId
+    || (typeof historySessionId === 'string' ? historySessionId.trim() : '');
   return runId ? `${cronKey.cacheKey}:run:${runId}` : null;
 };
