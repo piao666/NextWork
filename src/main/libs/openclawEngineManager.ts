@@ -1772,10 +1772,17 @@ export class OpenClawEngineManager extends EventEmitter {
       await this.stopGatewayProcess(this.gatewayProcess);
       console.log('[OpenClaw] gateway process stopped');
       this.gatewayProcess = null;
-      // On Windows the kill is TerminateProcess — the gateway had no chance
-      // to release its single-instance lock, so reclaim it now.
-      this.cleanupStaleGatewayLocksSafely('post-stop');
     }
+    // On Windows the kill is TerminateProcess — the gateway had no chance
+    // to release its single-instance lock, so reclaim it now. This also runs
+    // when we have no gateway child at all (error/circuit-broken phase, e.g.
+    // after "gateway already running" × 5): the stale lock is held by an
+    // orphan from a *previous* app run instead, and skipping the cleanup here
+    // left the manual repair flow (stopGateway → backup config → bootstrap)
+    // reclaiming nothing — the user's 2026-11-10 "one-click repair changed
+    // nothing" report. cleanupStaleGatewayLocksSafely is idempotent and guards
+    // on live children itself.
+    this.cleanupStaleGatewayLocksSafely('post-stop');
 
     // Let an in-flight startup observe cancellation before allowing its
     // replacement to begin (startup may still be awaiting a probe/migration).
