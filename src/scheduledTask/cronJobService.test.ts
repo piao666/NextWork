@@ -772,6 +772,126 @@ describe('CronJobService delivery cache', () => {
   });
 });
 
+// [1110 需求] announce 投递默认下发 bestEffort=true：引擎的 bestEffort 分支让
+// 「通知没送出去（如钉钉连接器被关）」只降级为未投递，任务主体不再整轮 error。
+// none/webhook 不盖；显式 boolean 照传（将来做开关时直接用）。
+describe('CronJobService announce bestEffort on add/update', () => {
+  test('cron.add stamps bestEffort=true on announce delivery', async () => {
+    const request = vi.fn(async <T>(method: string) => {
+      if (method === 'cron.add') {
+        return makeGatewayJob({
+          id: 'wx-job',
+          delivery: { mode: DeliveryMode.Announce, channel: 'openclaw-weixin', to: 'x@im.wechat' },
+        }) as T;
+      }
+      return {} as T;
+    });
+    const service = new CronJobService({
+      getGatewayClient: () => ({ request }),
+      ensureGatewayReady: async () => {},
+    });
+
+    await service.addJob({
+      name: 'WeChat brief',
+      description: '',
+      enabled: true,
+      schedule: { kind: 'cron', expr: '0 13 * * *' },
+      sessionTarget: SessionTarget.Isolated,
+      wakeMode: WakeMode.Now,
+      payload: { kind: PayloadKind.AgentTurn, message: 'brief' },
+      delivery: { mode: DeliveryMode.Announce, channel: 'openclaw-weixin', to: 'x@im.wechat' },
+    });
+
+    const addCall = request.mock.calls.find(([method]) => method === 'cron.add');
+    expect(addCall?.[1]).toMatchObject({
+      delivery: {
+        mode: DeliveryMode.Announce,
+        channel: 'openclaw-weixin',
+        to: 'x@im.wechat',
+        bestEffort: true,
+      },
+    });
+  });
+
+  test('cron.update passes an explicit bestEffort through untouched', async () => {
+    const request = vi.fn(async <T>(method: string) => {
+      if (method === 'cron.update') {
+        return makeGatewayJob({
+          id: 'wx-job',
+          delivery: {
+            mode: DeliveryMode.Announce,
+            channel: 'openclaw-weixin',
+            to: 'x@im.wechat',
+            bestEffort: false,
+          },
+        }) as T;
+      }
+      return {} as T;
+    });
+    const service = new CronJobService({
+      getGatewayClient: () => ({ request }),
+      ensureGatewayReady: async () => {},
+    });
+
+    await service.updateJob('wx-job', {
+      delivery: {
+        mode: DeliveryMode.Announce,
+        channel: 'openclaw-weixin',
+        to: 'x@im.wechat',
+        bestEffort: false,
+      },
+    });
+
+    const updateCall = request.mock.calls.find(([method]) => method === 'cron.update');
+    expect(updateCall?.[1]).toMatchObject({
+      id: 'wx-job',
+      patch: {
+        delivery: { bestEffort: false },
+      },
+    });
+  });
+
+  test('webhook and none delivery carry no bestEffort', async () => {
+    const request = vi.fn(async <T>(method: string) => {
+      if (method === 'cron.add') {
+        return makeGatewayJob({
+          id: 'hook-job',
+          delivery: { mode: DeliveryMode.Webhook, to: 'https://example.com/hook' },
+        }) as T;
+      }
+      if (method === 'cron.update') {
+        return makeGatewayJob({ id: 'none-job', delivery: { mode: DeliveryMode.None } }) as T;
+      }
+      return {} as T;
+    });
+    const service = new CronJobService({
+      getGatewayClient: () => ({ request }),
+      ensureGatewayReady: async () => {},
+    });
+
+    await service.addJob({
+      name: 'Hook task',
+      description: '',
+      enabled: true,
+      schedule: { kind: 'cron', expr: '0 13 * * *' },
+      sessionTarget: SessionTarget.Isolated,
+      wakeMode: WakeMode.Now,
+      payload: { kind: PayloadKind.AgentTurn, message: 'brief' },
+      delivery: { mode: DeliveryMode.Webhook, to: 'https://example.com/hook' },
+    });
+    const addCall = request.mock.calls.find(([method]) => method === 'cron.add');
+    expect((addCall?.[1] as { delivery?: { bestEffort?: boolean } }).delivery).not.toHaveProperty(
+      'bestEffort',
+    );
+
+    await service.updateJob('none-job', { delivery: { mode: DeliveryMode.None } });
+    const updateCall = request.mock.calls.find(([method]) => method === 'cron.update');
+    expect((updateCall?.[1] as { patch?: { delivery?: { bestEffort?: boolean } } }).patch?.delivery).not.toHaveProperty(
+      'bestEffort',
+    );
+  });
+});
+
 describe('CronJobService none-mode delivery residue self-heal', () => {
   const residualJob = makeGatewayJob({
     id: 'none-job',
@@ -1276,7 +1396,11 @@ describe('buildGatewayJobRepairPatch', () => {
       delivery: { mode: DeliveryMode.Announce, channel: 'feishu', to: 'oc_group' },
     }) as never);
 
-    expect(patch).toEqual({ sessionTarget: SessionTarget.Isolated });
+    // [1110] 该 job 同时缺 bestEffort，一并补盖（见下面那组专测）。
+    expect(patch).toEqual({
+      sessionTarget: SessionTarget.Isolated,
+      delivery: { mode: DeliveryMode.Announce, bestEffort: true },
+    });
   });
 
   test('leaves a legal session target alone', () => {
@@ -1300,6 +1424,60 @@ describe('buildGatewayJobRepairPatch', () => {
     }) as never);
 
     expect(patch).toEqual({ sessionTarget: SessionTarget.Isolated });
+  });
+
+  // [1110 需求] 存量 announce 任务补盖 bestEffort=true：连接器关闭时任务主体降级
+  // 为「运行成功 + 未投递徽标」，而不是整轮 error。引擎的 bestEffort 分支
+  // （delivery-dispatch）早已就绪，此前客户端从未下发过这个字段。
+  describe('announce bestEffort stamping', () => {
+    test('stamps bestEffort on an announce job that never set it', () => {
+      const patch = buildGatewayJobRepairPatch(makeGatewayJob({
+        delivery: { mode: DeliveryMode.Announce, channel: 'dingtalk-connector', to: '060600' },
+      }) as never);
+
+      expect(patch).toEqual({
+        delivery: { mode: DeliveryMode.Announce, bestEffort: true },
+      });
+    });
+
+    test('does not re-stamp once bestEffort is already true (idempotent)', () => {
+      expect(
+        buildGatewayJobRepairPatch(makeGatewayJob({
+          delivery: {
+            mode: DeliveryMode.Announce,
+            channel: 'dingtalk-connector',
+            to: '060600',
+            bestEffort: true,
+          },
+        }) as never),
+      ).toBeNull();
+    });
+
+    test('respects an explicit bestEffort=false (future opt-out switch)', () => {
+      expect(
+        buildGatewayJobRepairPatch(makeGatewayJob({
+          delivery: {
+            mode: DeliveryMode.Announce,
+            channel: 'dingtalk-connector',
+            to: '060600',
+            bestEffort: false,
+          },
+        }) as never),
+      ).toBeNull();
+    });
+
+    test('leaves webhook and none delivery alone', () => {
+      expect(
+        buildGatewayJobRepairPatch(makeGatewayJob({
+          delivery: { mode: DeliveryMode.Webhook, to: 'https://example.com/hook' },
+        }) as never),
+      ).toBeNull();
+      expect(
+        buildGatewayJobRepairPatch(makeGatewayJob({
+          delivery: { mode: DeliveryMode.None },
+        }) as never),
+      ).toBeNull();
+    });
   });
 });
 

@@ -766,6 +766,7 @@ function buildRuntimePathPatch(job: GatewayJob, appDataName?: string): { payload
 type GatewayJobRepairPatch = {
   payload?: GatewayPayload;
   sessionTarget?: SessionTargetType;
+  delivery?: GatewayDelivery;
 };
 
 export function buildGatewayJobRepairPatch(
@@ -776,6 +777,18 @@ export function buildGatewayJobRepairPatch(
   const runtimePathPatch = buildRuntimePathPatch(job, appDataName);
   if (runtimePathPatch) {
     patch.payload = runtimePathPatch.payload;
+  }
+
+  // [1110 需求] 存量 announce 任务补盖 bestEffort=true（见 toGatewayDelivery 同名
+  // 注释）。cron.update 的 delivery patch 按字段合并，缺省字段 = 保留旧值，所以
+  // 这里只带 mode+bestEffort 就够；mode 与现值相同，纯防 schema 拒收。
+  // 幂等：引擎读回 bestEffort=true 后本条不再触发。显式 false 的任务（将来若
+  // 有 UI 开关写出）不动——只补「从未设置」的那批。
+  if (
+    job.delivery?.mode === DeliveryMode.Announce &&
+    typeof job.delivery.bestEffort !== 'boolean'
+  ) {
+    patch.delivery = { mode: DeliveryMode.Announce, bestEffort: true };
   }
 
   const sessionKey = job.sessionKey?.trim() ?? '';
@@ -855,7 +868,16 @@ function toGatewayDelivery(
     ...(openclawChannel ? { channel: openclawChannel } : {}),
     ...(delivery.to ? { to: delivery.to } : {}),
     ...(delivery.accountId ? { accountId: delivery.accountId } : {}),
-    ...(typeof delivery.bestEffort === 'boolean' ? { bestEffort: delivery.bestEffort } : {}),
+    // [1110 需求] IM 通知投递默认 bestEffort=true：任务主体跑完即成功，通知没送出去
+    // 只降级为「未投递」徽标，不再把整轮拉成 error（引擎 delivery-dispatch 的
+    // bestEffort 分支）。显式给了 boolean 时照传——将来要做「投递必须成功」的开关
+    // 直接在这条透传上接。none/webhook 不盖：none 没有投递；webhook 的失败语义
+    // 用户自己看着回调方，客户端不做降级决定。
+    ...(typeof delivery.bestEffort === 'boolean'
+      ? { bestEffort: delivery.bestEffort }
+      : delivery.mode === DeliveryMode.Announce
+        ? { bestEffort: true }
+        : {}),
   };
   return result;
 }
@@ -1390,6 +1412,11 @@ export class CronJobService {
         await client.request('cron.update', { id: job.id, patch });
         if (patch.payload) job.payload = patch.payload;
         if (patch.sessionTarget) job.sessionTarget = patch.sessionTarget;
+        // delivery patch 按字段合并：把盖上的 bestEffort 并回内存对象，
+        // 否则同一次 list 之后的映射仍读到 undefined（引擎侧已生效，只是本地视图滞后）。
+        if (patch.delivery && job.delivery) {
+          job.delivery = { ...job.delivery, ...patch.delivery };
+        }
         console.log('[CronJobService] repaired scheduled task gateway fields:', job.id);
       } catch (error) {
         console.warn('[CronJobService] failed to repair scheduled task gateway fields:', job.id, error);
