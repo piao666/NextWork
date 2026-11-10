@@ -65,6 +65,13 @@ pre {
   font-family: inherit;
 }
 
+.cowork-tool-detail-pre {
+  padding: 0 !important;
+  margin: 0 !important;
+  background: transparent !important;
+  border-radius: 0 !important;
+}
+
 code {
   font-family: 'SF Mono', 'Fira Code', Menlo, Monaco, 'Courier New', monospace;
 }
@@ -1316,16 +1323,15 @@ html.platform-win32 .sidebar-task-row[aria-selected="true"]:not([aria-disabled="
   gap: 6px;
 }
 
-.sidebar-section-heading:hover,
-.sidebar-section-heading:focus-within {
-  background-color: var(--sidebar-row-hover);
+.sidebar-section-heading:hover {
+  background: linear-gradient(var(--sidebar-row-hover), var(--sidebar-row-hover)), var(--sidebar-background);
 }
 
-.sidebar-section-heading:is(:hover, :focus-within) .sidebar-section-toggle {
+.sidebar-section-heading:hover .sidebar-section-toggle {
   color: var(--lobster-foreground);
 }
 
-.sidebar-section-heading:is(:hover, :focus-within) .sidebar-expand-icon {
+.sidebar-section-heading:hover .sidebar-expand-icon {
   color: inherit;
 }
 
@@ -1342,7 +1348,7 @@ html:where([data-theme="classic-light"]):not(.dark)
 html:where([data-theme="classic-light"]):not(.dark)
   .sidebar-navigation-item-selected .sidebar-menu-icon:not(:where([data-skin-active="true"] *)),
 html:where([data-theme="classic-light"]):not(.dark)
-  .sidebar-section-heading:is(:hover, :focus-within) .sidebar-section-toggle:not(:where([data-skin-active="true"] *)) {
+  .sidebar-section-heading:hover .sidebar-section-toggle:not(:where([data-skin-active="true"] *)) {
   color: #181818;
 }
 
@@ -1369,17 +1375,6 @@ html:where([data-theme="classic-light"]):not(.dark)
 .sidebar-navigation-item-selected:hover {
   background-color: var(--sidebar-row-selected);
   font-weight: 600;
-}
-
-.agent-sidebar-section-mask::after {
-  position: absolute;
-  right: 0;
-  bottom: -6px;
-  left: 0;
-  height: 6px;
-  pointer-events: none;
-  content: '';
-  background-color: var(--sidebar-background);
 }
 
 .dreaming-scene-star {
@@ -2360,6 +2355,11 @@ html:where([data-theme="classic-light"]):not(.dark) .cowork-user-message-time {
 
 /* cowork 消息区统一滚动条：宽 6px、圆角 10px、滑块色走主题滚动条变量（原写死
    rgba(0,0,0,0.1)，深色主题下等于在深底上画一条黑条，几乎看不见） */
+.cowork-scrollbar {
+  scrollbar-color: transparent transparent;
+  scrollbar-gutter: stable;
+}
+
 .cowork-scrollbar::-webkit-scrollbar {
   width: 6px;
 }
@@ -2502,7 +2502,11 @@ html:where([data-theme="classic-light"]):not(.dark) .cowork-user-message-time {
 }
 
 html:where([data-theme="classic-light"]):not(.dark) .cowork-assistant-message-meta {
-  color: #6B6B6B;
+  color: #585858;
+}
+
+.cowork-assistant-message-meta button {
+  color: inherit;
 }
 
 /* 输入框占位文案复用真实编辑区的字体、行高和内边距，确保文字与 caret 对齐。
@@ -2511,6 +2515,14 @@ html:where([data-theme="classic-light"]):not(.dark) .cowork-assistant-message-me
   font-weight: normal;
   text-align: justify;
   letter-spacing: normal;
+  color: var(--lobster-text-muted);
+}
+
+.cowork-continuation-prompt::placeholder {
+  color: #B5B5B5;
+}
+
+.dark .cowork-continuation-prompt::placeholder {
   color: var(--lobster-text-muted);
 }
 

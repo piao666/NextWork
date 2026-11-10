@@ -99,4 +99,5 @@ test('renders the resend action only when the caller provides onResend', () => {
   expect(resendAction).toBeDefined();
   expect(resendAction).toContain('aria-label');
   expect(withResend).toContain('cowork-user-message-time');
+  expect(withResend.match(/text-\[#6B6B6B\] dark:text-secondary/g)).toHaveLength(3);
 });

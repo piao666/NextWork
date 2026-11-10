@@ -419,10 +419,10 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
   }, [agentNodes, batchAgentId, onBatchSelectableItemsChange]);
 
   return (
-    <div className="w-full min-w-0 pb-3 pt-4" role="tree" aria-label={i18nService.t('myAgentSidebarTitle')}>
+    <div className="w-full min-w-0 pb-3" role="tree" aria-label={i18nService.t('myAgentSidebarTitle')}>
       {hasPinnedAgents && (
         <div className="mb-2 w-full min-w-0">
-          <div data-skin-sidebar-section="pinned" className="agent-sidebar-row-box agent-sidebar-section-mask sidebar-section-heading sticky top-0 z-30 h-8 rounded-lg bg-[var(--sidebar-background)]">
+          <div data-skin-sidebar-section="pinned" className="agent-sidebar-row-box sidebar-section-heading sticky top-0 z-30 h-[26px] rounded-lg bg-[var(--sidebar-background)]">
             <button
               type="button"
               onClick={() => setIsPinnedSectionExpanded((isExpanded) => !isExpanded)}

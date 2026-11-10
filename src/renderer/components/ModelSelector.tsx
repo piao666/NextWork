@@ -849,7 +849,15 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
               {renderProviderIcon(selectedModel)}
             </span>
             <span className={`${triggerTextClassName} min-w-0 truncate`}>{selectedModel.name}</span>
-            <ChevronDownIcon className={`${triggerIconClassName} shrink-0 dark:text-claude-darkTextSecondary text-claude-textSecondary`} />
+            {compact ? (
+              <i
+                aria-hidden="true"
+                className={`iconfont icon-icon_xiala inline-flex h-3 w-3 shrink-0 items-center justify-center text-claude-textSecondary transition-transform duration-200 dark:text-claude-darkTextSecondary ${isOpen ? 'rotate-180' : ''} [&::before]:w-full [&::before]:shrink-0 [&::before]:text-left`}
+                style={{ fontSize: 12, lineHeight: 1 }}
+              />
+            ) : (
+              <ChevronDownIcon className={`${triggerIconClassName} shrink-0 text-claude-textSecondary transition-transform duration-200 dark:text-claude-darkTextSecondary ${isOpen ? 'rotate-180' : ''}`} />
+            )}
           </button>
         </div>
       );
@@ -1389,7 +1397,15 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
                 aria-label={i18nService.t('serverModelAgenticNotReady')}
               />
             )}
-            <ChevronDownIcon className={`${triggerIconClassName} shrink-0 dark:text-claude-darkTextSecondary text-claude-textSecondary`} />
+            {compact ? (
+              <i
+                aria-hidden="true"
+                className={`iconfont icon-icon_xiala inline-flex h-3 w-3 shrink-0 items-center justify-center text-claude-textSecondary transition-transform duration-200 dark:text-claude-darkTextSecondary ${isOpen ? 'rotate-180' : ''} [&::before]:w-full [&::before]:shrink-0 [&::before]:text-left`}
+                style={{ fontSize: 12, lineHeight: 1 }}
+              />
+            ) : (
+              <ChevronDownIcon className={`${triggerIconClassName} shrink-0 text-claude-textSecondary transition-transform duration-200 dark:text-claude-darkTextSecondary ${isOpen ? 'rotate-180' : ''}`} />
+            )}
           </>
         )}
       </button>

@@ -6809,7 +6809,6 @@ if (isAgentBrowserPreviewTabOpen) {
           onWheel={handleMessagesWheel}
           onMouseUp={handleAssistantTextSelection}
           className="cowork-scrollbar relative h-full min-h-0 overflow-y-auto pt-3"
-          style={{ scrollbarGutter: 'stable both-edges' }}
         >
           {!isExportingImage && selectedTextAction && (
             <SelectedTextActionToolbar

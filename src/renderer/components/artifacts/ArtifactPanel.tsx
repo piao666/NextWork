@@ -62,7 +62,6 @@ import { useDispatch, useSelector } from 'react-redux';
 
 import { authService } from '@/services/auth';
 import { copyTextToClipboard } from '@/services/clipboard';
-import { openOwnRechargePage } from '@/services/recharge';
 import { i18nService } from '@/services/i18n';
 import {
   readLocalServiceProjectDirectory as readNodeDeploymentProjectDirectory,
@@ -75,6 +74,7 @@ import {
   registerPublishingSubscriptionRecoveryTarget,
   resolvePublishingSubscriptionRecoveryRefreshOutcome,
 } from '@/services/publishingSubscriptionRecovery';
+import { openOwnRechargePage } from '@/services/recharge';
 import type { RootState } from '@/store';
 import {
   addArtifact,
@@ -1884,7 +1884,7 @@ const localServiceDeploymentRequestRef = useRef(localServiceDeploymentRequest);
       });
       return true;
     },
-    [showPublishingQuotaDialog],
+    [],
   );
 
   const openNodeDeploymentStatusDialog = useCallback((
@@ -4530,7 +4530,7 @@ await handleHtmlShareResult(result);
         {selectedArtifact ? (
           <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
             {/* Header: current file + actions */}
-            <div className="h-10 flex items-center gap-2 px-3 border-b border-border shrink-0">
+            <div className="h-10 flex items-center gap-2 border-b border-border pl-6 pr-3 shrink-0">
               <span className="text-sm font-medium truncate">
                 {selectedArtifact.fileName || selectedArtifact.title}
               </span>

@@ -85,5 +85,7 @@ test.each([false, true])('expanded thinking has a 200px scroll limit (streaming=
       metadata: { isThinking: true, isStreaming } },
   }));
   expect(html).toContain('max-h-[200px] overflow-y-auto');
+  expect(html).toContain('border-l-4 border-border py-2 pl-4 pr-3');
+  expect(html).not.toContain('pl-4 pr-3 pb-2');
   expect(html).toContain('Thinking content');
 });

@@ -440,7 +440,7 @@ const Sidebar: React.FC<SidebarProps> = ({
           transitionDuration: `${SIDEBAR_COLLAPSE_TRANSITION_MS}ms`,
         }}
       >
-      <div className={showHeaderRow ? 'shrink-0 pb-[26px]' : 'shrink-0 pb-[26px] pt-[54px]'}>
+      <div className={showHeaderRow ? 'shrink-0 pb-4' : 'shrink-0 pb-4 pt-[54px]'}>
         {showHeaderRow && (
           <div data-skin-sidebar-header="true" className="draggable sidebar-header-drag h-[102px] px-5">
             <div className={`flex h-16 items-center justify-end gap-4 ${isMac ? 'pl-[68px]' : ''}`}>

@@ -1661,7 +1661,7 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
                 <span className={compactTriggers ? 'hidden' : 'whitespace-nowrap'}>
                   {i18nService.t(mediaType === 'image' ? 'mediaImageModels' : 'mediaVideoModels')}
                 </span>
-                {!compactTriggers && <i aria-hidden="true" className="iconfont icon-icon_xiala ml-auto inline-flex h-3 w-3 items-center justify-center [&::before]:w-full [&::before]:shrink-0 [&::before]:text-left" style={{ fontSize: 12, lineHeight: 1 }} />}
+                {!compactTriggers && <i aria-hidden="true" className={`iconfont icon-icon_xiala ml-auto inline-flex h-3 w-3 items-center justify-center transition-transform duration-200 ${isOpen && activeTab === mediaType ? 'rotate-180' : ''} [&::before]:w-full [&::before]:shrink-0 [&::before]:text-left`} style={{ fontSize: 12, lineHeight: 1 }} />}
               </button>
             </Tooltip>
           ))}

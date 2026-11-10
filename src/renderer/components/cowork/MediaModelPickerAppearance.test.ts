@@ -82,8 +82,14 @@ test('split dropdown arrows constrain the wide iconfont advance to their 12px co
   expect(arrows).toHaveLength(2);
   for (const arrow of arrows) {
     expect(arrow).toContain('h-3 w-3');
+    expect(arrow).toContain('transition-transform duration-200');
     expect(arrow).toContain('[&amp;::before]:w-full [&amp;::before]:shrink-0 [&amp;::before]:text-left');
   }
+});
+
+test('each split media arrow rotates only while its own dropdown is open', () => {
+  const source = readFileSync(new URL('./MediaModelPicker.tsx', import.meta.url), 'utf8');
+  expect(source).toContain("isOpen && activeTab === mediaType ? 'rotate-180' : ''");
 });
 
 test.each([false, true])('compact and menu entries keep their existing tooltip behavior when menuEntry=%s', (menuEntry) => {

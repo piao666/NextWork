@@ -29,8 +29,10 @@ test('aligns the home add button with the folder icon and shifts the media contr
   const homePrompt = source.slice(source.indexOf('<div data-onboarding-target="home-prompt"'));
   const toolbar = homePrompt.match(/<div ref=\{largeToolbarRef\}[^>]*>/)?.[0];
   expect(toolbar).toContain('pl-3 pr-4 pb-2 pt-1');
+  expect(source).toContain("hasAttachments ? 'pt-1.5' : hasActiveNonSkillContext ? 'pt-2' : 'pt-3'");
   expect(homePrompt).toContain('{voiceRecordingUiState.showLargeInputControls && largeInputToolActions}');
-  expect(source).toContain('rounded-b-2xl pl-[22px] pr-4 pb-2');
+  expect(source).toContain("h-[42px] rounded-b-2xl pl-[13px] pr-4");
+  expect(homePrompt).toContain('absolute inset-x-0 bottom-0 h-[58px] rounded-b-2xl bg-[#F3F4F6]');
 
   const css = postcss.parse(readFileSync(path.resolve('src/renderer/index.css'), 'utf8'));
   let addButtonWidth = 0;
@@ -39,8 +41,9 @@ test('aligns the home add button with the folder icon and shifts the media contr
   });
   const surfaceBorder = 1;
   const toolbarLeftPadding = 12;
-  const footerLeftPadding = 22;
-  const folderIconWidth = 16;
-  expect(surfaceBorder + toolbarLeftPadding + addButtonWidth / 2).toBe(footerLeftPadding + folderIconWidth / 2);
+  const addIconWidth = 16;
+  const footerLeftPadding = 13;
+  const folderButtonLeftPadding = 8;
+  expect(surfaceBorder + toolbarLeftPadding + (addButtonWidth - addIconWidth) / 2).toBe(footerLeftPadding + folderButtonLeftPadding);
   expect(source).toContain('className={`relative flex items-center justify-between ${largeToolbarGapClass} px-4 pb-2 pt-1`}');
 });

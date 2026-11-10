@@ -60,7 +60,7 @@ test('new task uses the selected navigation appearance only on the main agent ho
   expect(button).toContain("aria-current={isNewTaskSelected ? 'page' : undefined}");
 });
 
-test('sticky employee headers do not cover the first task with a gap mask', () => {
+test('sticky employee headers leave the first row hover corners unobstructed', () => {
   const source = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8');
   expect(source).not.toContain('data-skin-sidebar-scroll-fade');
   expect(source).not.toContain('agentScrollEdges');
@@ -68,12 +68,9 @@ test('sticky employee headers do not cover the first task with a gap mask', () =
   const tree = readFileSync(path.resolve('src/renderer/components/agentSidebar/AgentTreeNode.tsx'), 'utf8');
   expect(tree).not.toContain('agent-sidebar-sticky-mask');
   expect(tree).toContain('flex-col gap-0 pt-0');
-  expect(tree).toContain('group sticky top-8');
+  expect(tree).toContain('group sticky top-[26px]');
   expect(declarationsFor('.agent-sidebar-sticky-mask::after')).toEqual({});
-  expect(declarationsFor('.agent-sidebar-section-mask::after')).toMatchObject({
-    height: '6px',
-    'pointer-events': 'none',
-  });
+  expect(declarationsFor('.agent-sidebar-section-mask::after')).toEqual({});
 });
 
 test('Windows selected task titles use bold without replacing the font or adding strokes', () => {
@@ -161,20 +158,34 @@ test('sidebar file and skill icons use the supplied SVG assets at their original
 test('task groups keep the reviewed 16px and 8px vertical spacing', () => {
   const sidebar = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8');
   const tree = readFileSync(path.resolve('src/renderer/components/agentSidebar/MyAgentSidebarTree.tsx'), 'utf8');
-  expect(sidebar).toContain("showHeaderRow ? 'shrink-0 pb-[26px]' : 'shrink-0 pb-[26px] pt-[54px]'");
-  expect(tree).toContain('className="w-full min-w-0 pb-3 pt-4"');
+  expect(sidebar).toContain("showHeaderRow ? 'shrink-0 pb-4' : 'shrink-0 pb-4 pt-[54px]'");
+  expect(tree).toContain('className="w-full min-w-0 pb-3"');
   expect(tree).toMatch(/hasPinnedAgents && \(\s*<div className="mb-2 w-full min-w-0">/);
 });
 
-test('menu icons have a 6px label gap and expand-more text aligns with task titles', () => {
+test('navigation rows and task group headings use the reviewed heights', () => {
   const sidebar = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8');
+  const tree = readFileSync(path.resolve('src/renderer/components/agentSidebar/MyAgentSidebarTree.tsx'), 'utf8');
+  const header = readFileSync(path.resolve('src/renderer/components/agentSidebar/MyAgentSidebarHeader.tsx'), 'utf8');
   const employee = readFileSync(path.resolve('src/renderer/components/agentSidebar/AgentTreeNode.tsx'), 'utf8');
   const task = readFileSync(path.resolve('src/renderer/components/agentSidebar/AgentTaskRow.tsx'), 'utf8');
   const expand = readFileSync(path.resolve('src/renderer/components/agentSidebar/ExpandAgentTasksRow.tsx'), 'utf8');
   expect(sidebar).toContain('sidebar-navigation-item flex h-8 items-center gap-1.5 rounded-md');
+  expect(tree).toContain('sidebar-section-heading sticky top-0 z-30 h-[26px]');
+  expect(header).toContain('sidebar-section-heading group sticky top-0 z-30 flex h-[26px]');
+  expect(employee).toContain('group sticky top-[26px]');
   expect(employee).toContain('cursor-pointer items-center gap-1.5 rounded-md');
   expect(task).toContain("isBatchMode ? 'pl-2.5' : 'pl-[30px]'");
   expect(expand).toContain('rounded-md pl-[30px] pr-2.5');
+});
+
+test('task group headings restore their default appearance after hover', () => {
+  const styles = readFileSync(path.resolve('src/renderer/index.css'), 'utf8');
+  expect(styles).toContain('.sidebar-section-heading:hover {');
+  expect(styles).toContain('background: linear-gradient(var(--sidebar-row-hover), var(--sidebar-row-hover)), var(--sidebar-background);');
+  expect(styles).toContain('.sidebar-section-heading:hover .sidebar-section-toggle {');
+  expect(styles).not.toContain('.sidebar-section-heading:focus-within');
+  expect(styles).not.toContain('.sidebar-section-heading:is(:hover, :focus-within)');
 });
 
 test('enterprise name is bold and the bottom enterprise logo is cropped into a circle', () => {

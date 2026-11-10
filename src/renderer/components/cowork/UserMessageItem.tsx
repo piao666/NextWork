@@ -88,7 +88,7 @@ const CopyButton: React.FC<{
         </svg>
       ) : (
         <i
-          className="iconfont icon-NW_icon_fuzhi inline-flex h-4 w-4 shrink-0 items-center justify-center text-[16px] leading-none text-secondary"
+          className="iconfont icon-NW_icon_fuzhi inline-flex h-4 w-4 shrink-0 items-center justify-center text-[16px] leading-none text-[#6B6B6B] dark:text-secondary"
           aria-hidden="true"
         />
       )}
@@ -111,7 +111,7 @@ const ReEditButton: React.FC<{
       title={i18nService.t('coworkReEdit')}
     >
       <i
-        className="iconfont icon-NW_icon_bianji1 inline-flex h-4 w-4 shrink-0 items-center justify-center text-[16px] leading-none text-secondary"
+        className="iconfont icon-NW_icon_bianji1 inline-flex h-4 w-4 shrink-0 items-center justify-center text-[16px] leading-none text-[#6B6B6B] dark:text-secondary"
         aria-hidden="true"
       />
     </button>
@@ -146,7 +146,7 @@ const ResendButton: React.FC<{
       title={i18nService.t('coworkResend')}
       aria-label={i18nService.t('coworkResend')}
     >
-      <ArrowPathIcon className="h-4 w-4 text-secondary" aria-hidden="true" />
+      <ArrowPathIcon className="h-4 w-4 text-[#6B6B6B] dark:text-secondary" aria-hidden="true" />
     </button>
   );
 };

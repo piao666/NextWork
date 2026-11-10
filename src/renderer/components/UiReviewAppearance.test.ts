@@ -52,13 +52,19 @@ describe('UI review rows 40–80', () => {
     expect(source.indexOf('const initialScrollTop =')).toBeLessThan(source.indexOf('setIsExportingImage(true)'));
   });
 
-  test('aligns only the conversation footer to the add icon without moving the home footer', () => {
+  test('places the pictured home footer below the input without moving the conversation footer', () => {
     const source = readSource('components/cowork/CoworkPromptInput.tsx');
-    expect(source).toContain("const LARGE_PROMPT_CONTEXT_FOOTER_CLASS = '-mt-4 min-h-10 rounded-b-2xl pl-[22px] pr-4 pb-2 pt-[22px]'");
-    expect(source).toContain('rounded-b-2xl pl-[26px] pr-4 pb-0 pt-[22px] grid');
-    const button = declarationsFor('index.css', '.prompt-toolbar-btn');
-    const addIconCenter = 1 + 16 + Number.parseFloat(button.width) / 2;
-    expect(addIconCenter).toBe(33);
+    expect(source).toContain("const LARGE_PROMPT_CONTEXT_FOOTER_CLASS = 'h-[42px] rounded-b-2xl pl-[13px] pr-4'");
+    expect(source).toContain('-mt-4 min-h-[50px] rounded-b-2xl pl-[26px] pr-4 pb-0 pt-[22px] grid');
+    expect(source).toContain('ml-auto flex h-full shrink-0 items-center text-[12px] leading-[22px] text-[#B5B5B5]');
+  });
+
+  test('keeps hidden cowork scrollbars from shifting message text', () => {
+    const scrollbar = declarationsFor('index.css', '.cowork-scrollbar');
+    expect(scrollbar['scrollbar-color']).toBe('transparent transparent');
+    expect(scrollbar['scrollbar-gutter']).toBe('stable');
+    const source = readSource('components/cowork/CoworkSessionDetail.tsx');
+    expect(source).not.toContain("scrollbarGutter: 'stable both-edges'");
   });
 
   test('keeps creating labels and icon slots stable while removing the ellipsis', () => {

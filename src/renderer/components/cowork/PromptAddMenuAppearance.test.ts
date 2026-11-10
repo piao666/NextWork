@@ -13,12 +13,18 @@ test('add menu mode icon uses a 16px box and font size', () => {
   expect(source).toMatch(/icon-Nw_icon_moshi inline-flex h-4 w-4[^]*?fontSize: 16, lineHeight: 1/);
 });
 
+test('add menu rows use 16px icon slots with the reviewed 14px kit glyph', () => {
+  expect(source.match(/items-center gap-1\.5 rounded-lg px-2/g)?.length).toBeGreaterThanOrEqual(4);
+  expect(source).toMatch(/icon-Nw_icon_fujian inline-flex h-4 w-4[^]*?fontSize: 16, lineHeight: 1/);
+  expect(source).toMatch(/icon-NW_icon_zhuanjiataojian inline-flex h-4 w-4[^]*?fontSize: 14, lineHeight: 1/);
+});
+
 test('add menu skill icon reuses the inline skill shape at 16px', () => {
-  expect(source).toContain('<SkillSelectionIcon className="h-4 w-4 shrink-0 text-[#181818] dark:text-[#f5f5f5]" />');
+  expect(source).toContain('<SkillSelectionIcon fitToBounds className="h-4 w-4 shrink-0 scale-[0.875] text-[#181818] dark:text-[#f5f5f5]" />');
   expect(source).not.toContain('iconfont icon-NW_icon_jineng inline-flex');
-  const html = renderToStaticMarkup(React.createElement(SkillSelectionIcon, { className: 'h-4 w-4' }));
+  const html = renderToStaticMarkup(React.createElement(SkillSelectionIcon, { className: 'h-4 w-4', fitToBounds: true }));
   expect(html).toContain(SKILL_SELECTION_ICON_PATH);
-  expect(html).toContain('viewBox="0 0 1104 1024"');
+  expect(html).toContain('viewBox="151.304 89.043 786.552 786.552"');
 });
 
 test('both mode options have rounded hover backgrounds without changing switch roles', () => {

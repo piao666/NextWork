@@ -114,7 +114,7 @@ const ThinkingBlock: React.FC<{
       </div>
       {isExpanded && (
         // Keep live and historical thinking content within the walkthrough's 200px limit.
-        <div className="cowork-scrollbar mt-4 max-h-[200px] overflow-y-auto border-l-4 border-border pl-4 pr-3 pb-2">
+        <div className="cowork-scrollbar mt-4 max-h-[200px] overflow-y-auto border-l-4 border-border py-2 pl-4 pr-3">
           <div className="text-[15px] leading-[28px] text-[#868686] whitespace-pre-wrap">
             {renderContentWithLinks(renderedContent)}
           </div>

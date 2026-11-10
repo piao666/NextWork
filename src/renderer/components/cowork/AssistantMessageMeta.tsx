@@ -14,7 +14,7 @@ import { formatMessageDateTime } from '../../utils/tokenFormat';
 import GoalIcon from '../icons/GoalIcon';
 import MessageForkIcon from '../icons/MessageForkIcon';
 import ModelIcon from '../ModelIcon';
-import { MessageCopyButton } from './MessageActionButton';
+import { MessageActionButton, MessageCopyButton } from './MessageActionButton';
 import {
   getMessageModelLabel,
   MEDIA_TOKEN_DISPLAY_RE,
@@ -45,19 +45,16 @@ export const getAssistantMessageCopyContent = (
 const ForkButton: React.FC<{
   onFork: () => void;
 }> = ({ onFork }) => (
-  <button
-    type="button"
+  <MessageActionButton
+    label={i18nService.t('coworkForkFromMessage')}
+    flush
     onClick={(event) => {
       event.stopPropagation();
       onFork();
     }}
-    className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md hover:bg-surface-raised transition-all duration-200 opacity-100"
-    tabIndex={0}
-    title={i18nService.t('coworkForkFromMessage')}
-    aria-label={i18nService.t('coworkForkFromMessage')}
   >
-    <MessageForkIcon className="h-4 w-4 text-secondary" />
-  </button>
+    <MessageForkIcon className="h-4 w-4" />
+  </MessageActionButton>
 );
 
 const MessageModelIcon: React.FC<{ modelRef: string; modelLabel: string }> = ({ modelRef, modelLabel }) => {

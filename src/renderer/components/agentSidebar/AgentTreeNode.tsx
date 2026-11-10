@@ -311,7 +311,7 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
     <div className="w-full min-w-0">
       <div
         data-skin-sidebar-section="agent"
-        className={`agent-sidebar-row-box group sticky top-8 ${isMenuOpen ? 'z-50' : 'z-20'} h-[34px] rounded-md bg-[var(--sidebar-background)]`}
+        className={`agent-sidebar-row-box group sticky top-[26px] ${isMenuOpen ? 'z-50' : 'z-20'} h-[34px] rounded-md bg-[var(--sidebar-background)]`}
       >
         <div
           role="treeitem"
@@ -326,7 +326,7 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
               void handleAgentHeaderClick();
             }
           }}
-          className={`sidebar-interactive-row relative flex h-full w-full cursor-pointer items-center gap-1.5 rounded-md pl-2.5 py-0 text-left text-sm text-secondary transition-colors hover:text-foreground ${isMenuOpen ? 'pr-[50px]' : 'pr-2.5 hover:pr-[50px] focus-within:pr-[50px]'}`}
+          className={`sidebar-interactive-row relative flex h-full w-full cursor-pointer items-center gap-1.5 rounded-md pl-2.5 py-0 text-left text-sm text-secondary transition-colors hover:text-foreground ${isMenuOpen ? 'pr-[50px]' : 'pr-2.5 hover:pr-[50px]'}`}
         >
           <span className="flex h-4 w-4 shrink-0 items-center justify-center leading-none text-foreground">
             <AgentAvatar agent={agent} />
@@ -343,7 +343,7 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
             </span>
             <div
               className={`sidebar-agent-actions absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 transition-opacity ${
-                isMenuOpen ? 'opacity-100' : 'pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100'
+                isMenuOpen ? 'opacity-100' : 'pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100'
               }`}
             >
               <button
