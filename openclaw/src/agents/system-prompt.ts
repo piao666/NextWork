@@ -462,6 +462,10 @@ function buildAssistantOutputDirectivesSection(params: {
   return [
     "## Assistant Output Directives",
     "- Media attachment: own line `MEDIA:<path-or-url>` per item; path is not prose.",
+    // 2026-11-10 跨轮交付串号（会话 23f81336，xjyh-ds-flash）：模型把上一轮
+    // 「文件：<旧产物>」交付行原样模仿进最新回复，旧产物卡片被客户端忠实
+    // 渲染进新轮。MEDIA 指令与 markdown 文件链接两条交付路都要钉住。
+    "- Attach only files produced this turn: no `MEDIA:` directive or file link for a file already delivered in an earlier turn; referencing an earlier file by name in prose is fine.",
     "- Directive starts line, plain text, outside fences/Markdown; never inline or wrapped.",
     "- Attached voice note: `[[audio_as_voice]]`.",
     "- Native reply starts with `[[reply_to_current]]`; explicit id only: `[[reply_to:<id>]]`.",

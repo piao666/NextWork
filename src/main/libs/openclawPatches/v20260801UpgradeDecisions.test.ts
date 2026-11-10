@@ -176,6 +176,13 @@ const RETAINED_PATCHES = [
   // server-cron / server-methods/cron / state / service-contract），必须排在
   // openclaw-skill-history-scan-cron 之后 —— `zz-` 前缀落位。
   'zz-openclaw-cron-manual-run-test-override-20261110.patch',
+  // 2026-11-10（跨轮交付串号，会话 23f81336）：xjyh-ds-flash 把上一轮「文件：<旧
+  // 产物>」交付行原样模仿进最新回复，旧产物卡片被客户端忠实渲染进新轮。引擎
+  // Assistant Output Directives 段补一行「交付行只准写本轮产物」（MEDIA 指令与
+  // markdown 文件链接两条路都钉住），system-prompt.test.ts 同批钉回归。动的是
+  // zz-openclaw-task-cwd-system-prompt 未动过的同文件（src/agents/system-prompt*），
+  // 无叠加冲突，`zzz-` 前缀落位。
+  'zzz-openclaw-turn-scoped-file-delivery-20261110.patch',
 ] as const;
 
 const RETIRED_PATCHES = [
