@@ -260,6 +260,7 @@ import {
   readL2LayaFallbackModel,
   readL2LayaTimeoutMs,
   resolveL2ChainMode,
+  settleShadowRaceTrace,
   type L2ChainResult,
 } from './layaTierChain';
 import {
@@ -9273,11 +9274,9 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // diverges from the agent default counts as user-picked (same rule as
     // the channel-sync model comparison above).
     let tierClassifyPromise: Promise<ClassifyDirectRaceResult | L2ChainResult> | null = null;
-    // L2-chain C3 影子 race：laya 主路径起跑同一 tick 火 off，主路径 settle 后
-    // 由台账写入入口处有界等待（~500ms）回填 channel 字段。null = 本轮未跑影子
-    //（race 臂 / shadow 关闭 / 规则命中轮）。
-    let l2ShadowRacePromise: Promise<ClassifyDirectRaceResult | null> | null = null;
-    let l2ShadowRaceStartedAtMs = 0;
+    // L2-chain 影子 race trace 的 runId 键（与台账 run_id 同值，run 起跑处由
+    // `randomUUID()` 赋值——必须与台账 / trace 同值、才能让日报精确 join）。
+    let l2ShadowRunId: string = '';
     let tierClassifyStartedAtMs = 0;
     let tierClassifyModel = '';
     let tierClassifyTimeoutMs = DEFAULT_CLASSIFY_TIMEOUT_MS;
@@ -9458,19 +9457,29 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
             // 由台账写入入口处**有界等待** ~500ms 取回（不阻塞 turn）；影子部队
             // 失败只是「本轮没有 shadow 字段」，但 turn 一定有 laya+兜底结果。
             if (isL2ShadowRaceEnabled()) {
-              l2ShadowRaceStartedAtMs = Date.now();
-              l2ShadowRacePromise = classifyDirectComplexityRace({
-                prompt,
-                historyUserMessages: tierClassifyHistoryUserMessages,
-                skillContextHint,
-                port: classifyProxyPort,
-                model: tierClassifyModel,
-                extraBody: resolveClassifyExtraBody(),
-                timeoutMs: tierClassifyTimeoutMs,
-                // 与 race 调用同参——保持 race/laya 信息面对称（D8）。
-                pluginIndex: classifyPluginIndex,
-                availableModelIds: this.options.getAutoFailoverAvailableModelIds?.() ?? null,
-              }).catch((): ClassifyDirectRaceResult | null => null);
+              const shadowStartedAtMs = Date.now();
+              // C3-radical：race promise 永远 settle（race 自带 2500ms 窗口）；
+              // settle 回调写独立 trace（零 bounded-await，零 turn 路径开销）。
+              // engine 侧直接用 runId（与台账 run_id/native-trace native_run_id
+              // 同值，日报精确 join）。
+              settleShadowRaceTrace({
+                promise: classifyDirectComplexityRace({
+                  prompt,
+                  historyUserMessages: tierClassifyHistoryUserMessages,
+                  skillContextHint,
+                  port: classifyProxyPort,
+                  model: tierClassifyModel,
+                  extraBody: resolveClassifyExtraBody(),
+                  timeoutMs: tierClassifyTimeoutMs,
+                  // 与 race 调用同参——保持 race/laya 信息面对称（D8）。
+                  pluginIndex: classifyPluginIndex,
+                  availableModelIds: this.options.getAutoFailoverAvailableModelIds?.() ?? null,
+                }).catch((): ClassifyDirectRaceResult | null => null),
+                runId: l2ShadowRunId || `engine:${sessionId}:${shadowStartedAtMs}`,
+                sessionId,
+                channel: 'engine',
+                startedAtMs: shadowStartedAtMs,
+              });
             }
             tierClassifyPromise = classifyDirectByLayaChain({
               taskText: [
@@ -9561,6 +9570,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     this.startChannelPolling();
 
     const runId = randomUUID();
+    l2ShadowRunId = runId;
     this.routeUsageByRunId.set(runId, createRouteUsage());
     const turnToken = this.nextTurnToken(sessionId);
 
@@ -9902,30 +9912,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // fallback row is strong). Fire-and-forget, write failures silent by
       // contract. Rule hits carry ruleId (Step 4) and zero latency — stats
       // exclude them from the model-latency quantiles.
-      // C3 影子 race 有界等待：主路径已 settle，race 主路成本已过去大半，~500ms
-      // 收尾多次跳次数极少；超时 null（与主路径 settle 同义的「影子未归」）。
-      let shadowRace: ClassifyDirectRaceResult | null = null;
-      let shadowRaceLatencyMs: number | null = null;
-      if (l2ShadowRacePromise) {
-        shadowRace = await Promise.race([
-          l2ShadowRacePromise,
-          new Promise<null>((resolve) => setTimeout(() => resolve(null), 500)),
-        ]);
-        if (shadowRace) {
-          shadowRaceLatencyMs = l2ShadowRaceStartedAtMs
-            ? Date.now() - l2ShadowRaceStartedAtMs
-            : null;
-        }
-      }
-      const shadowComplexity: ValidComplexity | null = shadowRace?.classification?.complexity ?? null;
-      const layaStrongEngine = effectiveComplexity === 'complex' || effectiveComplexity === 'reasoning';
-      const shadowStrongEngine = shadowComplexity === 'complex' || shadowComplexity === 'reasoning';
-      const l2ChainDivergent = shadowComplexity !== null && effectiveComplexity !== null
-        ? layaStrongEngine !== shadowStrongEngine
-        : false;
-      const l2ChainDivergence: 'laya-stronger' | 'race-stronger' | null = !l2ChainDivergent
-        ? null
-        : (layaStrongEngine ? 'laya-stronger' : 'race-stronger');
+      // C3-radical：trace 落盘已在影子 promise settle 回调里完成（layaTierChain），
+      // 这里零等待零串行——另见 main.ts 同 shape 说明。
       appendRoutingLedgerEntry({
         ts: new Date().toISOString(),
         sessionId,
@@ -9991,14 +9979,9 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           layaLatencyMs: isL2LayaResult(race) ? race.latencyMs : null,
           layaFallbackApplied: isL2LayaResult(race) ? race.fallbackApplied : false,
           layaFallbackComplexity: isL2LayaResult(race) ? race.fallbackComplexity : null,
-          // C3 影子 race：laya 主路径起跑同一 tick fire-and-forget + 台账写入
-          // 入口处 ~500ms 有界等待；本轮 race 影子 settle 用真实值，未归/超时
-          // 则三个字段全 null。
-          l2ChainDivergent,
-          l2ChainDivergence,
-          shadowRaceComplexity: shadowComplexity ?? null,
-          shadowRaceLatencyMs,
-          shadowRaceLegCount: shadowRace?.legCount ?? null,
+          // C3-radical：shadow race 数据走独立 trace 文件（layaTierChain），
+          // shadowRace*/l2ChainDivergent/Divergence 五项不写——避免与 trace 文件
+          // 双源歧义；日报 join run_id 取回（engine 侧 runId 与台账 run_id 同值）。
           // P0 修正：routingPolicyVersion 不再覆写「l1-l3-v3」——B 臂行语义版本仍是
           // l1-l3-v3（判档合并层未变）；实验轴标签由 l2Chain='laya' 独担，避免 B 臂
           // 行被现行 l1-l3-v3 统计管道漏统计（Step 3 #3 拍板）。

@@ -32,17 +32,21 @@ const DEFAULT_OUT = path.resolve(REPO_ROOT, '..', '.cowork-temp', 'l2-chain-dive
 // 旧行没有 l2Chain 字段；P5 之后 race 臂也不写 l2Chain（让「启用前」与「race 臂」可区分）。
 // 判别规则：本行 l2Chain==='laya' → B 臂；否则非 B 臂（不在对照分母里）。
 const isBArm = (row) => row && row.l2Chain === 'laya';
+// C3-radical（2026-11-10）：shadow 数据唯一权威源 = trace 文件 l2-shadow-race.jsonl。
+// 台账 shadowRace* 三字段退役不写（避免双源歧义）；本脚本通过 run_id/ts 把两者
+// join 起来后再做分桶 / 时延 / 分歧统计。
 const hasShadowRace = (row) => row && typeof row.shadowRaceComplexity === 'string';
 
 function parseArgs(argv) {
-  const args = { dir: null, days: null, out: DEFAULT_OUT };
+  const args = { dir: null, days: null, out: DEFAULT_OUT, trace: null };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--dir') args.dir = argv[++i];
     else if (a === '--days') args.days = Number(argv[++i]);
     else if (a === '--out') args.out = argv[++i];
+    else if (a === '--trace') args.trace = argv[++i];
     else if (a === '--help' || a === '-h') {
-      console.log('usage: cr-l2-chain-divergence.cjs --dir <ledger dir> [--days N] [--out <dir>]');
+      console.log('usage: cr-l2-chain-divergence.cjs --dir <ledger dir> [--trace <l2-shadow-race.jsonl>] [--days N] [--out <dir>]');
       process.exit(0);
     }
   }
@@ -61,6 +65,69 @@ function readAllRows(dir) {
     }
   }
   return { files, rows };
+}
+
+/** C3-radical：从 trace 文件读影子 race 结果。至少两键 join：
+ *   1. 精确 run_id（engine 通道）
+ *   2. sessionId+同 tick 时间邻近（direct 通道 fallback——direct run_id 是
+ *      `direct:<sessionId>:<ms>` 派生键）。
+ */
+function readShadowTrace(traceFile) {
+  if (!traceFile || !fs.existsSync(traceFile)) return [];
+  const lines = fs.readFileSync(traceFile, 'utf8');
+  const rows = [];
+  for (const line of lines.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    try { rows.push(JSON.parse(line)); } catch { /* skip */ }
+  }
+  return rows;
+}
+
+/** 把 shadow trace join 到 ledger 行上：engine 用 run_id；direct 用 sessionId
+ *  + 最近 ts 邻近（同 tick 起跑窗口内）。另起 _joinedShadow 字段挂在行对象上。
+ */
+function joinShadowToLedger(ledgerRows, shadowRows) {
+  const byRunId = new Map();
+  const bySessionThenTs = new Map();
+  for (const s of shadowRows) {
+    if (!s || typeof s !== 'object') continue;
+    if (s.run_id) byRunId.set(s.run_id, s);
+    const key = s.sessionId;
+    if (key) {
+      const arr = bySessionThenTs.get(key) ?? [];
+      arr.push(s);
+      bySessionThenTs.set(key, arr);
+    }
+  }
+  for (const arr of bySessionThenTs.values()) {
+    arr.sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts));
+  }
+  for (const row of ledgerRows) {
+    if (!isBArm(row)) continue;
+    let shadow = null;
+    // 1. engine 通道精确 run_id
+    if (row.run_id && byRunId.has(row.run_id)) shadow = byRunId.get(row.run_id);
+    if (shadow) {
+      row._joinedShadow = shadow;
+      continue;
+    }
+    // 2. direct 通道：sessionId 时间邻近
+    const arr = bySessionThenTs.get(row.sessionId);
+    if (arr && arr.length) {
+      const rowTs = Date.parse(row.ts);
+      let best = null;
+      let bestDelta = Number.POSITIVE_INFINITY;
+      for (const s of arr) {
+        const delta = Math.abs(Date.parse(s.ts) - rowTs);
+        if (delta < bestDelta) {
+          bestDelta = delta;
+          best = s;
+        }
+      }
+      if (best && bestDelta <= 10_000) row._joinedShadow = best;
+    }
+  }
+  return ledgerRows;
 }
 
 const dayOf = (ts) => (typeof ts === 'string' ? ts.slice(0, 10) : 'unknown');
@@ -89,12 +156,35 @@ function dist(values) {
 
 function summarize(rows) {
   const bArm = rows.filter(isBArm);
-  const comparable = bArm; // 分母：全部 laya 臂行（可对比因为有 shadow 字段或理论上有）
-  const withShadow = bArm.filter(hasShadowRace);
+  const comparable = bArm;
+  // C3-radical：shadow 数据由 join 过的 _joinedShadow 字段承载（兜底：旧行
+  // runtime 里硬写的 shadowRace* 字段——本既原样读，但新数据零占位）。
+  const shadowOf = (r) => r._joinedShadow ?? (
+    typeof r.shadowRaceComplexity === 'string'
+      ? { complexity: r.shadowRaceComplexity, settleMs: r.shadowRaceLatencyMs ?? null, legCount: r.shadowRaceLegCount ?? null }
+      : null
+  );
+  const shadowComplexityOf = (r) => shadowOf(r)?.complexity ?? null;
+  const withShadow = bArm.filter((r) => shadowComplexityOf(r) !== null);
   const fallbackApplied = bArm.filter((r) => r.layaFallbackApplied === true);
-  const divergent = bArm.filter((r) => r.l2ChainDivergent === true);
-  const layaStronger = divergent.filter((r) => r.l2ChainDivergence === 'laya-stronger');
-  const raceStronger = divergent.filter((r) => r.l2ChainDivergence === 'race-stronger');
+  // divergent：两臂都拿到档位结论时，strong laya vs strong race 是否翻转
+  const divergent = bArm.filter((r) => {
+    const shadow = shadowComplexityOf(r);
+    if (shadow === null) return false;
+    const layaC = r.result?.complexity ?? null;
+    if (layaC === null) return false;
+    const layaStrong = layaC === 'complex' || layaC === 'reasoning';
+    const raceStrong = shadow === 'complex' || shadow === 'reasoning';
+    return layaStrong !== raceStrong;
+  });
+  const layaStronger = divergent.filter((r) => {
+    const c = r.result?.complexity;
+    return c === 'complex' || c === 'reasoning';
+  });
+  const raceStronger = divergent.filter((r) => {
+    const c = shadowComplexityOf(r);
+    return c === 'complex' || c === 'reasoning';
+  });
 
   // 档位分布：laya 主路径判定的分桶（含 fallback 后结论）
   const layaTierDist = {};
@@ -106,7 +196,7 @@ function summarize(rows) {
   // 与 race shadow 的对比（仅有 shadow 分桶的行）
   const shadowTierDist = {};
   for (const r of withShadow) {
-    const c = r.shadowRaceComplexity;
+    const c = shadowComplexityOf(r);
     const key = c ?? 'null';
     shadowTierDist[key] = (shadowTierDist[key] ?? 0) + 1;
   }
@@ -114,7 +204,7 @@ function summarize(rows) {
   const flipMatrix = {};
   for (const r of withShadow) {
     const l = r.result?.complexity ?? null;
-    const s = r.shadowRaceComplexity ?? null;
+    const s = shadowComplexityOf(r) ?? null;
     if (l === null || s === null) continue;
     const key = `${l} → ${s}`;
     flipMatrix[key] = (flipMatrix[key] ?? 0) + 1;
@@ -128,9 +218,6 @@ function summarize(rows) {
     fallbackApplied: fallbackApplied.length,
     fallbackRate: comparable.length ? fallbackApplied.length / comparable.length : null,
     divergent: divergent.length,
-    // 分母修正（2026-11-10）：l2ChainDivergent 只在「本轮 race 影子真的归来」
-    // 时才有 true/false 意义；分母用 withShadow.length 而不是 comparable.length，
-    // 否则影子未归的行会把 divergence 率系统性稀释（影子超时率混入分母）。
     divergentRate: withShadow.length ? divergent.length / withShadow.length : null,
     layaStronger: layaStronger.length,
     raceStronger: raceStronger.length,
@@ -139,14 +226,17 @@ function summarize(rows) {
     flipMatrix,
     latencies: {
       layaMainPath: dist(bArm.map((r) => r.layaLatencyMs)),
-      shadowRace: dist(withShadow.map((r) => r.shadowRaceLatencyMs)),
+      // C3-radical：shadow 时延读 trace 文件的 settleMs（fire→settle 全量，
+      // 不再受台账写入处 ~500ms 观察窗截断）。
+      shadowRace: dist(withShadow.map((r) => shadowOf(r)?.settleMs ?? r.shadowRaceLatencyMs)),
     },
     examples: divergent.slice(0, 8).map((r) => ({
       ts: r.ts,
       channel: r.channel ?? null,
       layaComplexity: r.result?.complexity ?? null,
-      shadowRaceComplexity: r.shadowRaceComplexity ?? null,
-      divergence: r.l2ChainDivergence ?? null,
+      shadowRaceComplexity: shadowComplexityOf(r) ?? null,
+      divergence: (r.result?.complexity === 'complex' || r.result?.complexity === 'reasoning')
+        ? 'laya-stronger' : 'race-stronger',
       fallbackApplied: !!r.layaFallbackApplied,
       promptHead: String((r.input?.recentUserMessages ?? []).slice(-1)[0] ?? '').slice(0, 90),
     })),
@@ -160,6 +250,24 @@ function main() {
     process.exit(2);
   }
   const { files, rows } = readAllRows(args.dir);
+  // C3-radical：join 影子 trace（不传 --trace 时尝试常见位置）
+  const traceCandidates = [];
+  if (args.trace) traceCandidates.push(args.trace);
+  else {
+    traceCandidates.push(
+      path.join(args.dir, '..', 'native-trace', 'l2-shadow-race.jsonl'),
+      path.join(args.dir, 'l2-shadow-race.jsonl'),
+    );
+  }
+  for (const cand of traceCandidates) {
+    rows.forEach((r) => { delete r._joinedShadow; });
+    const shadowRows = readShadowTrace(cand);
+    if (shadowRows.length) {
+      joinShadowToLedger(rows, shadowRows);
+      console.log(`info: joined ${shadowRows.length} shadow trace rows from ${cand}`);
+      break;
+    }
+  }
   const cutoff = args.days ? Date.now() - args.days * 86_400_000 : null;
   const inWindow = cutoff ? rows.filter((r) => {
     const t = Date.parse(r.ts);

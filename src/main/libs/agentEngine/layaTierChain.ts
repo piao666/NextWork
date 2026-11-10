@@ -23,8 +23,13 @@
  *  （风险 R9），判分歧超阈时先核 criteria 是否落后。
  */
 
+import { appendFileSync, mkdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+
+import type { ClassifyDirectRaceResult } from './directCoworkClassify';
 import type { L2FailureReason, ValidComplexity } from './directCoworkClassifyContract';
 import { isValidComplexity } from './directCoworkClassifyContract';
+import { getNativeTraceDir } from './layaNativeTrace';
 
 // ─────────────────────────────────────────────────────────────────────────
 // 链路形态开关（D7：默认 laya + ready 判定）
@@ -291,6 +296,100 @@ export async function callL2LayaTierClassification(input: {
       errorDetail: error instanceof Error ? error.message : String(error),
     };
   }
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// L2 影子 race trace（C3-radical 解：独立 trace 落盘，零 bounded-await）
+// ─────────────────────────────────────────────────────────────────────────
+
+/**
+ * 2026-11-10 终案（取代 bounded-await C3）：影子 race 不在台账写入处做
+ * 「~500ms 有界等待」——那个等待实际串行在 turn 路径上（并发下既等不满、
+ * 又白等），复盘口径里 shadow 字段大面积 null 是机制本身造成的。
+ * 改为：race promise settle 后（race 自带 2500ms 窗口，promise 永远 settle）
+ * fire-and-forget 追加到独立 trace 文件，主 turn 路径零等待、零影子开销；
+ * race 的真实端到端时延=fire→settle 全量，60/60 组都有 race 判档。
+ * 台账侧 shadowRace* 只保留可选快照直填（Step 3 已写），不再做 bounded-await。
+ */
+export const L2_SHADOW_TRACE_FILE_NAME = 'l2-shadow-race.jsonl';
+
+export const L2_SHADOW_TRACE_FILE_ENV = 'COWORK_L2_SHADOW_TRACE_FILE' as const;
+
+export type L2ShadowRaceTrace = {
+  /** 关联键（与 routing ledger `run_id`、native-trace `native_run_id`、
+   *  skill-routing-trace `run_id` 同值；direct 通道没有 runId 概念时退化
+   *  为 sessionId+ts 派生键——调用方负责生成并一致传入）。 */
+  run_id: string;
+  ts: string;
+  sessionId: string;
+  channel: 'direct' | 'engine';
+  /** 影子 race 的真实端到端时延（fire→settle 全量，不被任何观察窗截断）。 */
+  settleMs: number;
+  /** 影子 race 腿数（ClassifyDirectRaceResult.legCount → 计费可观测）。 */
+  legCount: number | null;
+  /** 影子 race 胜腿 model（race.model）；全灭为空串。 */
+  model: string;
+  /** 影子 race 判定的 complexity（null = 全灭/null 轮）。 */
+  complexity: ValidComplexity | null;
+  /** 影子 race 失败原因（race.failure；null = 成功）。 */
+  failure: L2FailureReason | null;
+};
+
+export function resolveL2ShadowTraceFile(env: NodeJS.ProcessEnv = process.env): string | null {
+  const explicit = (env[L2_SHADOW_TRACE_FILE_ENV] ?? '').trim();
+  if (explicit) return explicit;
+  const dir = getNativeTraceDir();
+  return dir ? join(dir, L2_SHADOW_TRACE_FILE_NAME) : null;
+}
+
+/** fire-and-forget：trace 写失败只告警，绝不影响路由主路径。 */
+export function appendL2ShadowRaceTraceLine(trace: L2ShadowRaceTrace): boolean {
+  const file = resolveL2ShadowTraceFile();
+  if (!file) return false;
+  try {
+    mkdirSync(dirname(file), { recursive: true });
+    appendFileSync(file, `${JSON.stringify(trace)}\n`, 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 调用方在影子 race fire-and-forget 起跑后把 promise 交给本函数：
+ * 注册 settle 回调、把 race 结果以完整 settleMs 落 trace。**永不阻塞、永不
+ * throw**——race 原本就「fire 即忘」；返回 void，调用方不需要 await。
+ *
+ * 命名纪律（防把 trace 写当成「关了又开」）：
+ *   - 输入 promise 一定不能是已经在别处 .then(...修改原值的；那是 twoplaces
+ *     竞争同一 promise；
+ *   - 失败由 race.{failure} 报告或上层 catch(then null)——本函数两种都能写。
+ */
+export function settleShadowRaceTrace(input: {
+  promise: Promise<ClassifyDirectRaceResult | null>;
+  runId: string;
+  sessionId: string;
+  channel: 'direct' | 'engine';
+  startedAtMs: number;
+}): void {
+  input.promise
+    .then((result) => {
+      appendL2ShadowRaceTraceLine({
+        run_id: input.runId,
+        ts: new Date().toISOString(),
+        sessionId: input.sessionId,
+        channel: input.channel,
+        settleMs: Date.now() - input.startedAtMs,
+        legCount: result?.legCount ?? null,
+        model: result?.model ?? '',
+        complexity: result?.classification?.complexity ?? null,
+        failure: result?.failure ?? null,
+      });
+    })
+    .catch(() => {
+      // race 异常路径已被调用方 .catch(() => null) 兜住——这里只负责最后一层
+      // 兜底吞掉（fire-and-forget 纪律：绝不 throw 到路由主路径）。
+    });
 }
 
 // ─────────────────────────────────────────────────────────────────────────

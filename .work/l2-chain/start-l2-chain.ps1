@@ -24,7 +24,7 @@ $env:USERPROFILE                       = 'E:\Nextwork\.cache\nextwork-test-home'
 $env:LOBSTERAI_DEV_START_TIMEOUT_MS    = '900000'
 $env:NEXTWORK_DEV_APP_DATA_ROOT        = 'E:\Nextwork\.cache\nextwork-l2-chain-appdata'   # 独立 UserData（Q1=A）
 $env:NEXTWORK_APP_PROFILE              = 'test'
-$env:ELECTRON_EXTRA_ARGS               = '--no-sandbox'
+$env:ELECTRON_EXTRA_ARGS               = '--no-sandbox --remote-debugging-port=9222'
 $env:NEXTWORK_BROWSER_NO_SANDBOX       = '1'
 $env:NEXTWORK_BROWSER_TAB_BINDING      = '0'
 $env:npm_config_fetch_retries          = '0'

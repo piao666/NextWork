@@ -320,6 +320,7 @@ import {
   readL2LayaFallbackModel,
   readL2LayaTimeoutMs,
   resolveL2ChainMode,
+  settleShadowRaceTrace,
 } from './libs/agentEngine/layaTierChain';
 import {
   decideLegacyTurnTier,
@@ -13213,11 +13214,12 @@ if (sessionAgentId !== 'main') {
       let l2LayaLatencyMs: number | null = null;
       let l2LayaFallbackApplied = false;
       let l2LayaFallbackComplexity: 'simple' | 'medium' | 'complex' | 'reasoning' | null = null;
-      // L2-chain C3 影子 race：laya 主路径起跑同一 tick 火 off，主路径 settle
-      // 后由台账写入入口处做有界等待（~500ms）回 channel 字段。null = 本轮
-      // 未跑影子（race 臂 / shadow 关闭 / 规则命中轮）。
-      let l2ShadowRacePromise: Promise<ClassifyDirectRaceResult | null> | null = null;
-      let l2ShadowRaceStartedAtMs = 0;
+      // L2-chain 影子 race（C3-radical，2026-11-10 终案）：laya 主路径起跑同一
+      // tick 火 off，race promise settle 后 fire-and-forget 写独立 trace 文件
+      // （layaTierChain.settleShadowRaceTrace），turn 路径零等待、零串行。
+      // 台账侧 shadowRace* 三字段（Step 5 起）退役为「可选快照」——本通道不写
+      // （trace 文件是唯一权威源，日报 join run_id/session 取回，避免双源歧义）。
+      let l2ShadowTraceSettled = false;
       if (classifyEnabled && !manualModelSelection) {
         // Step 4 rule layer (0913 decision ⑤): deterministic classes skip
         // the model call. Anaphora inheritance restores the session's ledger
@@ -13291,9 +13293,20 @@ if (sessionAgentId !== 'main') {
             // 不阻塞：race 自身本来就象 race 一样跑（腿是并发 fire），影子部队的
             // 失败只是「本轮没有 shadow 字段」，但 turn 本身一定有 laya+兜底结果。
             if (isL2ShadowRaceEnabled()) {
-              l2ShadowRaceStartedAtMs = Date.now();
-              l2ShadowRacePromise = classifyDirectComplexityRace(sharedRaceOptions)
-                .catch((): ClassifyDirectRaceResult | null => null);
+              const shadowStartedAtMs = Date.now();
+              // C3-radical：race promise 永远 settle（race 自带 2500ms 窗口）；
+              // settle 回调写独立 trace（零 bounded-await，零 turn 路径开销）。
+              // direct 通道无 runId 概念——退化 sessionId+ts 派生键（与台账
+              // 同 ts 可对 join；engine 侧用真 runId）。
+              settleShadowRaceTrace({
+                promise: classifyDirectComplexityRace(sharedRaceOptions)
+                  .catch((): ClassifyDirectRaceResult | null => null),
+                runId: `direct:${sessionId}:${shadowStartedAtMs}`,
+                sessionId,
+                channel: 'direct',
+                startedAtMs: shadowStartedAtMs,
+              });
+              l2ShadowTraceSettled = true;
             }
             const l2 = await classifyDirectByLayaChain({
               taskText: [
@@ -13547,30 +13560,9 @@ if (sessionAgentId !== 'main') {
         const ledgerUpgrade: RoutingLedgerUpgrade[] | undefined = directRouteUpgraded
           ? [{ ts: new Date().toISOString(), from: modelId, to: strongTierModel, via: directRouteVia }]
           : undefined;
-        // C3 影子 race 有界等待：主路径已 settle，影子 race 主路成本 2.5s 已
-        // 过去大半，这里再做 ~500ms 收尾等多次跳的次数极少；超时则记 null（C3）。
-        let shadowRace: ClassifyDirectRaceResult | null = null;
-        let shadowRaceLatencyMs: number | null = null;
-        if (l2ShadowRacePromise) {
-          shadowRace = await Promise.race([
-            l2ShadowRacePromise,
-            new Promise<null>((resolve) => setTimeout(() => resolve(null), 500)),
-          ]);
-          if (shadowRace) {
-            shadowRaceLatencyMs = l2ShadowRaceStartedAtMs
-              ? Date.now() - l2ShadowRaceStartedAtMs
-              : null;
-          }
-        }
-        const shadowComplexity: ValidComplexity | null = shadowRace?.classification?.complexity ?? null;
-        const layaStrong = effectiveComplexity === 'complex' || effectiveComplexity === 'reasoning';
-        const shadowStrong = shadowComplexity === 'complex' || shadowComplexity === 'reasoning';
-        const l2ChainDivergent = shadowComplexity !== null && effectiveComplexity !== null
-          ? layaStrong !== shadowStrong
-          : false;
-        const l2ChainDivergence: 'laya-stronger' | 'race-stronger' | null = !l2ChainDivergent
-          ? null
-          : (layaStrong ? 'laya-stronger' : 'race-stronger');
+        // C3-radical：不再做 bounded-await——shadow race 数据由独立 trace 文件
+        // （getNativeTraceDir()/l2-shadow-race.jsonl）承载；本分 append 即刻完成，
+        // turn 路径零影子开销。
         appendRoutingLedgerEntry({
           ts: new Date().toISOString(),
           sessionId,
@@ -13623,14 +13615,9 @@ if (sessionAgentId !== 'main') {
             layaLatencyMs: l2LayaLatencyMs,
             layaFallbackApplied: l2LayaFallbackApplied,
             layaFallbackComplexity: l2LayaFallbackComplexity,
-          // C3 影子 race：laya 主路径起跑同一 tick fire-and-forget，台账写入
-          // 入口处 ~500ms 有界等待（不阻塞 turn）；本轮 race 影子 settle 用真实值，
-          // 未归/超时则三个字段全 null（C3 拍板）。
-          l2ChainDivergent,
-          l2ChainDivergence,
-          shadowRaceComplexity: shadowComplexity ?? null,
-          shadowRaceLatencyMs,
-          shadowRaceLegCount: shadowRace?.legCount ?? null,
+            // C3-radical：shadow race 数据走独立 trace 文件（layaTierChain），
+            // 台账 9 字段里 shadowRace*/l2ChainDivergent/Divergence 五项退役——
+            // 不再写，避免与 trace 文件双源歧义；日报 join run_id/ts 取回。
             // P0 修正：routingPolicyVersion 不再覆写「l1-l3-v3」——B 臂行语义版本仍是
             // l1-l3-v3（判档合并层未变），本次实验只是 L2 分类器的实现层换底，
             // 不改判档语义。实验轴标签由 l2Chain='laya' 独担，避免 B 臂行被现行
