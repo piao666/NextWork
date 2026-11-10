@@ -142,7 +142,8 @@ const isTextDeliverableMention = (sentence: string, end: number): boolean =>
   TEXT_DELIVERABLE_PATTERN.test(sentence.slice(end, clauseEndAt(sentence, end)));
 
 /**
- * 句内是否存在**有效**的媒体名词命中：被否定、或后接文本交付物的一律不算。
+ * 句内是否存在**有效**的媒体名词命中：被否定、属于图示类、或后接文本交付物
+ * 的一律不算，继续看下一个命中（同一句里可能还有一处真请求）。
  *
  * 只判单句 —— 跨句共现早在 11-03 就被禁掉了，这里补齐的是「同句但语义上
  * 并不是在要图/要视频」的那一半。
