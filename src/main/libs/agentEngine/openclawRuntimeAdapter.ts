@@ -257,7 +257,6 @@ import type { ValidComplexity } from './directCoworkClassifyContract';
 import {
   classifyDirectByLayaChain,
   isL2ShadowRaceEnabled,
-  L2_CHAIN_POLICY_VERSION,
   readL2LayaFallbackModel,
   readL2LayaTimeoutMs,
   resolveL2ChainMode,

@@ -128,7 +128,10 @@ function summarize(rows) {
     fallbackApplied: fallbackApplied.length,
     fallbackRate: comparable.length ? fallbackApplied.length / comparable.length : null,
     divergent: divergent.length,
-    divergentRate: comparable.length ? divergent.length / comparable.length : null,
+    // 分母修正（2026-11-10）：l2ChainDivergent 只在「本轮 race 影子真的归来」
+    // 时才有 true/false 意义；分母用 withShadow.length 而不是 comparable.length，
+    // 否则影子未归的行会把 divergence 率系统性稀释（影子超时率混入分母）。
+    divergentRate: withShadow.length ? divergent.length / withShadow.length : null,
     layaStronger: layaStronger.length,
     raceStronger: raceStronger.length,
     layaTierDist,
@@ -207,7 +210,7 @@ function main() {
   md.push('|---|---|---|---|---|---|---|---|---|');
   for (const d of days) {
     const s = report.perDay[d];
-    md.push(`| ${d} | ${s.total} | ${s.bArm} | ${s.withShadowRace} (${pct(s.withShadowRace, s.bArm)}) | ${pct(s.fallbackApplied, s.comparable)} | ${s.divergent} | ${pct(s.divergent, s.comparable)} | ${s.layaStronger} | ${s.raceStronger} |`);
+    md.push(`| ${d} | ${s.total} | ${s.bArm} | ${s.withShadowRace} (${pct(s.withShadowRace, s.bArm)}) | ${pct(s.fallbackApplied, s.comparable)} | ${s.divergent} | ${pct(s.divergent, s.withShadowRace)} | ${s.layaStronger} | ${s.raceStronger} |`);
   }
   md.push('');
   md.push(`## 最新一天（${report.latestDay ?? '无数据'}）`);

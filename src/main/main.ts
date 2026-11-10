@@ -317,7 +317,6 @@ import { decideL3, L3_POLICY_VERSION } from './libs/agentEngine/directCoworkL3Ru
 import {
   classifyDirectByLayaChain,
   isL2ShadowRaceEnabled,
-  L2_CHAIN_POLICY_VERSION,
   readL2LayaFallbackModel,
   readL2LayaTimeoutMs,
   resolveL2ChainMode,
@@ -13342,7 +13341,7 @@ if (sessionAgentId !== 'main') {
             // 不含 reasoning——裁决⑫主判把 reasoning 与 complex 合臂处理，
             // criteria 也只下发作三档）。laya 返回 reasoning 会被
             // parse layaTierDecision 容错映到 complex；这里再做一道窄化
-            // 防御（与 L2_CHAIN_POLICY_VERSION 同 §五口径）。
+            // 防御（与 L2-chain §五口径一致，本字段只承载三档白名单）。
             l2LayaComplexity = l2.source === 'laya' && l2.complexity !== 'reasoning'
               ? l2.complexity
               : null;
