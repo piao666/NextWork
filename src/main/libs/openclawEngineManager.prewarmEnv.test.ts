@@ -44,6 +44,11 @@ vi.mock('./coworkUtil', () => ({
 vi.mock('./pythonRuntime', () => ({
   appendPythonRuntimeToEnv: () => undefined,
 }));
+// startGateway 的 env 构造会调 injectDwsBinDirToPath（dws PATH 注入）；mock 掉保证
+// 测试封闭——真实实现会 existsSync 探测 userData、必要时 spawnSync 探 PATH 上的 dws。
+vi.mock('./dingtalkDwsInstall', () => ({
+  injectDwsBinDirToPath: () => undefined,
+}));
 
 import { OpenClawEngineManager, type OpenClawEngineStatus } from './openclawEngineManager';
 
