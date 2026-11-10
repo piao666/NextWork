@@ -2127,3 +2127,40 @@ corpus 既有红一条 `billing-chinese-top-up`（stash 对照确认与本次无
 
 **生效条件**：改的是引擎源码 → 必须重建 runtime（`openclaw:runtime:*`）并重启引擎。
 **退役条件**：上游状态表自带 413 分类时删掉本 patch。
+
+## nextppt 会话三 bug 之客户端两条：旧工具 id 别名归一 + exec 描述声明 PowerShell（1110）
+
+`openclaw-tool-search-legacy-id-aliases.patch` +
+`openclaw-exec-description-powershell-hint.patch`（诊断包
+`…保护环境的ppt 大约30页-ppt内容部分字乱码-20261109-154205.zip`，会话
+4c02ae02）。后端定性：PPT 乱码主缺陷归算法/prompt 团队改 nextppt 技能内容；
+客户端只收这两条纯客户端 bug，skill 提示词不动。
+
+**B — 旧 id 别名归一**：nextppt SKILL.md「前置条件」写的
+`mcp__nextclaw-media-tools__generate_image` 是早期 MCP server 命名，现行注册名
+是 `nextclaw_image_generate`。模型照抄技能文本调 `tool_call` 只拿到
+"Unknown tool id"（现场 seq 23/24），白烧一轮 tool_search/tool_describe 纠错。
+`tool-search-runtime.ts` 加 `LEGACY_TOOL_ID_ALIASES`（连字符/下划线两种拼写 ×
+image/video 共 4 条），`findEntry` / `findEntryByExactId` 查名前先归一。坑：
+openclaw 自带工具 catalog 的 `id` 带 `openclaw:core:` 前缀、`name` 才是裸名，
+归一 key 必须 id/name 双路比对（`entryMatchesLookupKey`），单比 id 在
+exact-id 路径永远 miss（单测实测过）。错误文本保留原始 needle，未登记 id 的
+报错形态不变。
+
+**C — exec 描述声明 shell**：win32 上 exec 实际跑在 PowerShell
+（`shell-utils.ts` 固定），但 `bash-tools.descriptions.ts` 的 Windows 提示只说
+「别用 cmd /c 包裹」，从没说 shell 是什么。模型按 cmd 语法写
+`dir /b "E:\path\*.png"`，`/b` 被 `Get-ChildItem` 解析成路径参数报
+「找不到路径"E:\b"」（现场 seq 60/61，退码 1）。描述改为首句声明
+「Commands execute in PowerShell (not cmd.exe)」并列出 cmd-only 语法禁用示例
+（dir /b / type / copy → Get-ChildItem / Get-Content / Copy-Item）。
+
+**验证**：`tool-search-runtime.test.ts` 150/150（新增 6 条别名用例）、
+`bash-tools.descriptions.test.ts` 5/5（新增 PowerShell 声明用例）；patch 双向
+往返闭环（reverse/forward 无损）；应用器 121 patch 全 skip、sentinel 全过；
+`v20260801UpgradeDecisions` 25/25。`check.mts` 的 assertion-ratchet
+（tool-search-runtime.ts 5>4）与 env-var-count（503>500）两项为 HEAD 预存红，
+与本次无关（stash 后复跑同红实证）。
+
+**退役条件**：算法/prompt 团队把技能文本里的旧 id 与 SKILL.md 的风格选项数
+改对后，B 的别名词表可缩（技能不再产旧 id 时）；上游描述自带 shell 声明时删 C。

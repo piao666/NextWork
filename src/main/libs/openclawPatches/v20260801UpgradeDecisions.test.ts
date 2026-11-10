@@ -30,6 +30,10 @@ const RETAINED_PATCHES = [
   'openclaw-browser-navigation-error-containment.patch',
   'openclaw-btw-published-runtime-parity.patch',
   'openclaw-build-nonascii-dist-artifact-args.patch',
+  // 2026-11-10（客户现场 4c02ae02，nextppt）：Windows exec 描述告知 shell 是
+  // PowerShell，杜绝 `dir /b` 这类 cmd 语法被解析成路径（「找不到路径"E:\b"」）。
+  // 与 openclaw-windows-shell-redirect-utf8 不同文件，无叠加顺序要求。
+  'openclaw-exec-description-powershell-hint.patch',
   'openclaw-chat-metadata-startup-sidecar-guard.patch',
   'openclaw-channel-pairing-list-details.patch',
   'openclaw-web-login-channel-routing.patch',
@@ -125,6 +129,9 @@ const RETAINED_PATCHES = [
   'openclaw-tool-argument-validation-allowed-properties.patch',
   'openclaw-tool-call-stringified-json-args.patch',
   'openclaw-tool-update-diagnostic-progress.patch',
+  // 2026-11-10（客户现场 4c02ae02，nextppt）：旧 MCP 工具 id（mcp__nextclaw-media-tools__generate_image）
+  // 直接归一到 nextclaw_image_generate，第一次 tool_call 就命中，省一轮纠错。
+  'openclaw-tool-search-legacy-id-aliases.patch',
   'openclaw-transcript-replay-validation.patch',
   'openclaw-view-image-task-cwd.patch',
   'openclaw-windows-file-path-redaction.patch',

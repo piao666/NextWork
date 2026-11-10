@@ -1627,6 +1627,38 @@ v20260801StrongPatchValidators['openclaw-cron-recent-run-no-thinking-restate.pat
     snippets: ['restating the list in thinking'],
   },
 ];
+// [ST-20261110] 旧 MCP 工具 id 别名归一（客户现场 4c02ae02：nextppt 技能文本写
+// `mcp__nextclaw-media-tools__generate_image`，tool_call 拿 Unknown tool id 白烧一
+// 轮纠错）。三条 snippet 缺一不可：别名表本体、双路匹配（findEntryByExactId 只比
+// id 会 miss openclaw:core: 前缀形态——单测实测过）、测试锁。forbidden 钉死
+// 「归一后仍走 id 单路」的半还原。
+v20260801StrongPatchValidators['openclaw-tool-search-legacy-id-aliases.patch'] = [
+  {
+    file: 'src/agents/tool-search-runtime.ts',
+    snippets: [
+      'const LEGACY_TOOL_ID_ALIASES',
+      'mcp__nextclaw-media-tools__generate_image',
+      'entryMatchesLookupKey',
+    ],
+  },
+  {
+    file: 'src/agents/tool-search-runtime.test.ts',
+    snippets: ['legacy MCP tool id'],
+  },
+];
+// [ST-20261110] Windows exec 描述告知 shell 是 PowerShell（同场 seq 60/61：模型写
+// cmd 语法 `dir /b`，PowerShell 把 /b 解析成路径报「找不到路径"E:\b"」）。两条
+// snippet 缺一不可：shell 声明本体 + cmd 禁用示例（含 Get-ChildItem 替代）。
+v20260801StrongPatchValidators['openclaw-exec-description-powershell-hint.patch'] = [
+  {
+    file: 'src/agents/bash-tools.descriptions.ts',
+    snippets: ['Commands execute in PowerShell (not cmd.exe)', 'Get-ChildItem'],
+  },
+  {
+    file: 'src/agents/bash-tools.descriptions.test.ts',
+    snippets: ['the shell is PowerShell'],
+  },
+];
 // [ST-20261105] 纯 NO_REPLY 轮不进回灌块（同场 7e16bbaf：14:20 NO_REPLY 轮被
 // 回灌，占 1500 字预算位还把真出稿轮挤出 5 位窗口）。判据必须复用投递侧的
 // isSilentReplyText（token-only）：带解释的 NO_REPLY 轮投递侧剥 token 后照常投
