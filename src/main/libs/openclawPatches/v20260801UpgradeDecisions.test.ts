@@ -12,6 +12,11 @@ import {
 // "ships exactly the reviewed patch set" test below asserts set equality with
 // the on-disk directory, so adding a patch without registering it turns it red.
 const RETAINED_PATCHES = [
+  // 2026-11-10（会话 465cc808）：xjyh-ds-flash 返回无 body 的 "413 openai_error"，
+  // 引擎状态表与溢出判词都不认裸 413 → unclassified → empty-error-retry 原样重发
+  // 必然再败 + 客户端只能报泛文案。收编为 context_overflow：先压缩再重试、
+  // 客户端翻案成「超出上下文，请新建对话」。Groq TPM 413 例外保持 rate_limit。
+  'openclaw-413-context-overflow-classification.patch',
   'openclaw-aborted-tool-loop-breaker.patch',
   'openclaw-active-exec-sessions-runtime-context.patch',
   'openclaw-antml-tool-call-sanitizer.patch',

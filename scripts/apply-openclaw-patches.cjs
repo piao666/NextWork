@@ -2266,6 +2266,34 @@ v20260801StrongPatchValidators['zzzzz-openclaw-skill-workshop-p1-subagent-attrib
   },
 ];
 
+// 2026-11-10（会话 465cc808）：xjyh-ds-flash 对超大请求体回无 body 的
+// "413 openai_error"，引擎状态表与溢出判词都不认裸 413 → unclassified →
+// empty-error-retry 原样重发必然再败，客户端只剩泛文案「模型请求失败，请重试」。
+// 两处收编：① status 表 413 分支（message 已判 rate_limit/overloaded/billing/auth
+// 时让位——Groq TPM 413 保持限流语义）；② failover-explicit 判词加裸 413 前缀
+// （TPM hint 已在 isContextOverflowErrorFromTables 前置排除，不会被误伤）。
+v20260801StrongPatchValidators['openclaw-413-context-overflow-classification.patch'] = [
+  {
+    file: 'src/agents/failover/classification-rules.ts',
+    snippets: [
+      'if (status === 413) {',
+      // 回退 = 让位名单里多出 context_overflow，裸 413 会被自己的 message 分类
+      // 抢答回 unclassified。钉死这五个 reason 之外的唯一出路是 context_overflow。
+      "messageReason === \"rate_limit\"",
+      'return { kind: "context_overflow" };',
+    ],
+  },
+  {
+    file: 'packages/ai/src/utils/overflow.ts',
+    snippets: ['/^413\\b/,'],
+  },
+  {
+    // 配套断言：corpus 新增 row + 重试期望表登记，分类回退时 corpus 即红。
+    file: 'src/agents/failover/failover-classification.overflow.cases.ts',
+    snippets: ['billing-context-413-openai-error'],
+  },
+];
+
 const strongPatchValidators = openclawVersion === 'v2026.8.1'
   ? v20260801StrongPatchValidators
   : legacyStrongPatchValidators;

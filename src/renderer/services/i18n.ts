@@ -2406,7 +2406,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // ⚠️ 改这句时**两份表必须同步**（这里与 src/main/i18n.ts）：coworkActiveError 的
     // isNamedCauseCopy 是按落库的整句比对的。
     coworkErrorContextOverflow:
-      '当前对话内容已超出模型可处理的上下文，自动整理也没能继续。请新建对话重新开始，原对话记录仍会保留。',
+      '当前对话内容已超出模型可处理的上下文，自动整理也没能继续。请新建对话重新开始，或换用更大上下文的模型；原对话记录仍会保留。',
     coworkErrorMessageTooLarge:
       '本次消息过大，请减少附件、压缩图片或拆分提交。（单次整体需小于 30MB）',
     coworkErrorImageInputNotSupported: '当前模型不支持读图，请切换到支持图像输入的模型后再试。',

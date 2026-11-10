@@ -2085,3 +2085,45 @@ skill-history-scan-cron 已动过的同一批文件，必须排在其后——`z
 签名），本轮只落源码 + patch，重建留给发版窗口。
 
 **退役条件**：上游自带「手动 run 旁路频率闸」语义时删掉本 patch。
+
+## 裸 413 收编为 context overflow：超大请求体不再原样重试三连败（1110）
+
+`openclaw-413-context-overflow-classification.patch`（会话 465cc808，与 1106 的
+10c9cb10 同源复发）。xjyh-ds-flash 对超过服务端 body 上限的请求回无 body 的
+`"413 openai_error"`（elapsed 0.6–2s、`text/event-stream`，接入层拒收而非超时）。
+引擎两处都不认它：
+
+- `classifyFailoverClassificationFromHttpStatus` 状态表覆盖 402/429/401/403/408/
+  410/404/503/499/500/502/504/529/400/422，**唯独没有 413** → null → unclassified；
+- 溢出判词（`FAILOVER_EXPLICIT_OVERFLOW_PATTERNS`）认 `413…too large` 与
+  `413 (no body)` 两种措辞，裸 `413 openai_error` 全不命中。
+
+后果 = `unclassified` → `[empty-error-retry]` 原样重发 1/3–3/3 必然再败 +
+`errorDetail.rawErrorMessage` 只剩合成的 "LLM request failed."（413 证据断在
+failover 层，客户端 `coworkErrorClassify` 的 `\b413\b` 规则永远拿不到证据），
+界面报「模型请求失败，可点重试」——重试 100% 再炸。
+
+**修法（两处收编，语义都是 context_overflow）**：
+
+- 状态表加 413 分支：message 已判 rate_limit / overloaded / billing / auth /
+  auth_permanent 时让位（Groq 的 TPM 413 带限流措辞，保持 rate_limit 不变）；
+  否则一律 `{ kind: "context_overflow" }`——含裸 `"413 openai_error"`。
+- `FAILOVER_EXPLICIT_OVERFLOW_PATTERNS` 加 `/^413\b/`（裸 413 前缀）。TPM hint
+  在 `isContextOverflowErrorFromTables` 里前置排除，不会被误伤。
+
+**行为闭环**：context_overflow 不走 empty-error-retry（改走压缩/换模型恢复）；
+`formatAssistantErrorText` 产出 `Context overflow: prompt too large for the model…`，
+客户端命中 `prompt\s+too\s+large\s+for\s+the\s+model` → `coworkErrorContextOverflow`
+（「当前对话内容已超出模型可处理的上下文……请新建对话重新开始」）。模型本身
+（上下文/多模态能力弱、服务端 body 上限小）是上游认了的短板，引擎只能把死循环
+换成正确指引——压缩后有 200 的机会（同会话 16–22.5 万 token 无图请求全成功，
+只有 `view_image` 累积多图后炸），不行则明确让用户新建对话/换模型。
+
+**测试**：corpus 新增 row `billing-context-413-openai-error`（failoverRetryExpectations
+同步登记 `false`）；`context-overflow.test.ts` 13/13、`formatassistanterrortext`
+112 项全绿、`retry.test.ts` 631/631、overflow-compaction 全绿；Groq throttled TPM
+413 实测仍判 rate_limit。tsgo 改动面零错（仓内另有既有红基线 7 处，均不在改动文件）。
+corpus 既有红一条 `billing-chinese-top-up`（stash 对照确认与本次无关）。
+
+**生效条件**：改的是引擎源码 → 必须重建 runtime（`openclaw:runtime:*`）并重启引擎。
+**退役条件**：上游状态表自带 413 分类时删掉本 patch。
