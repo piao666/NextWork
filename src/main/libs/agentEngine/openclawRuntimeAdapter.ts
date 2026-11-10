@@ -4953,6 +4953,50 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     this.emit('sessionStatus', sessionId, status);
   }
 
+  /**
+   * 把会话结算成 error 并广播状态（缺广播的失败出口修法见 2026-11-10 定案）。
+   *
+   * 为什么要在「写库」旁边补「emitSessionStatus」：renderer 左侧任务列表的
+   * 红/绿标记只认 sessionStatus 事件（StreamSessionStatus），emit('error') 只
+   * 驱动错误条与错误消息，推不动列表行。此前 22 个 error 出口里 16 个只写库
+   * 不广播 —— 运行中失败当场不亮红叉；落库的 error 又会被退出流程的
+   * stopSession 覆盖成 idle（2026-11-10 用户实证「什么是星枢」，诊断包
+   * 3b90c8f0：updated_at 与 [Main] Stopping cowork sessions... 同一毫秒级），
+   * 重启后左侧依旧无标识。双管齐下：这里补广播，下方
+   * setSessionStatusGuarded 提供终态保护。
+   */
+  private settleSessionError(sessionId: string): void {
+    this.store.updateSession(sessionId, { status: 'error' });
+    this.emitSessionStatus(sessionId, 'error');
+  }
+
+  /**
+   * 写状态时的终态保护：已结算的 error 不许被 idle/completed 覆盖。
+   *
+   * 与 ChannelSync 的「error 不许被 lifecycle end 翻成 completed」同一条纪律
+   * （2026-11-06 b5cf3031 定案）：退出流程的 stopSession / 用户手动停止 /
+   * abort 兜底都只是「收摊」，不是对那轮失败的翻案 —— 失败的红叉必须留到
+   * 用户自己发下一条消息（新一轮 running）或点重试为止。返回是否真写了。
+   * getSession 可能返回 null（测试替身与极端竞态），null 时按「无既往状态」
+   * 直接写，不能因为读不到就不结算。
+   */
+  private setSessionStatusGuarded(
+    sessionId: string,
+    status: 'idle' | 'completed',
+  ): boolean {
+    const current = this.store.getSession(sessionId);
+    if (current && current.status === 'error') {
+      console.debug(
+        '[OpenClawRuntime] kept the settled error status — this transition does not clear it.',
+        `Session ${sessionId}.`,
+        `Attempted ${status}.`,
+      );
+      return false;
+    }
+    this.store.updateSession(sessionId, { status });
+    return true;
+  }
+
   private emitActivity(
     sessionId: string,
     stage: CoworkActivityEvent['stage'],
@@ -8062,8 +8106,16 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
 
     this.cleanupSessionTurn(sessionId);
     this.approvalController.clearBySession(sessionId);
-    this.store.updateSession(sessionId, { status: 'idle' });
-    this.emitSessionStatus(sessionId, 'idle');
+    // 终态保护（setSessionStatusGuarded 的注释）：退出流程走到这里时，这一轮
+    // 可能早已由 chat.send 失败结算成 error —— stop 只是收摊，不许把红叉抹掉
+    // （2026-11-10「什么是星枢」正是 exit 覆盖：session.json updated_at 与本行
+    // 同一毫秒级对上 stopAllSessions）。保留 error 时连 idle 广播也一起省掉：
+    // renderer 左侧红叉只认 sessionStatus 事件，广播 idle 会当场把它冲回灰；
+    // isStreaming/inputLock 的复位由 renderer 侧 stopSessionRuntime 自己做
+    // （setCurrentSessionStreaming(false)），不依赖这条广播。
+    if (this.setSessionStatusGuarded(sessionId, 'idle')) {
+      this.emitSessionStatus(sessionId, 'idle');
+    }
     this.emit('sessionStopped', sessionId);
     this.resolveTurn(sessionId);
   }
@@ -8167,8 +8219,12 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     this.cleanupSessionTurn(sessionId);
     this.stoppedSessions.delete(sessionId);
     this.manuallyStoppedSessions.delete(sessionId);
-    this.store.updateSession(sessionId, { status: 'idle' });
-    this.emitSessionStatus(sessionId, 'idle');
+    // 终态保护：这里取消的 turn 可能是「引擎在自己重试的那轮」（失败已结算
+    // error），取消它同样不许把红叉抹掉。广播与写库挂同一个闸，理由同
+    // stopSession 末尾那段注释。
+    if (this.setSessionStatusGuarded(sessionId, 'idle')) {
+      this.emitSessionStatus(sessionId, 'idle');
+    }
     this.resolveTurn(sessionId);
     return true;
   }
@@ -9951,7 +10007,10 @@ this.logAssistantModelLabel(
         // either the replayed stream or the fallback rejection settles it.
       } else {
         this.cleanupSessionTurn(sessionId);
-        this.store.updateSession(sessionId, { status: 'error' });
+        // settleSessionError = 写库 + 广播：2026-11-10「什么是星枢」实证这里只
+        // 写库不广播，运行中失败当场不亮红叉（renderer 左侧只认 sessionStatus
+        // 事件，emit('error') 推不动列表行）。
+        this.settleSessionError(sessionId);
         const message = error instanceof Error ? error.message : String(error);
         this.emit('error', sessionId, message);
         this.pendingTurns.delete(sessionId);

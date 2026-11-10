@@ -5678,6 +5678,52 @@ test('stopSession falls back to a session-scoped abort when the run-scoped abort
   expect(abortCalls[1]).toEqual({ sessionKey, preserveSideRuns: true });
 });
 
+test('stopSession keeps a settled error status and skips the idle broadcast', () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: 'hello', timestamp: 1, metadata: {} },
+  ]);
+  // 2026-11-10「什么是星枢」现场形状：chat.send 失败已把会话结算成 error，
+  // 退出流程/手动停止只是收摊 —— 终态保护不许把红叉抹掉（session.json 的
+  // updated_at 与 [Main] Stopping cowork sessions... 同一毫秒级对账定案）。
+  session.status = 'error';
+
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.gatewayClient = {
+    start: () => {},
+    stop: () => {},
+    request: async () => ({ aborted: true }),
+  };
+  const statusListener = vi.fn();
+  adapter.on('sessionStatus', statusListener);
+
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  adapter.activeTurns.set(session.id, createActiveTurn(session.id, sessionKey, 'run-stop'));
+
+  adapter.stopSession(session.id);
+
+  // 库里保留 error；idle 广播也一起省掉 —— renderer 左侧红叉只认
+  // sessionStatus 事件，广播 idle 会当场把它冲回灰。
+  expect(session.status).toBe('error');
+  expect(statusListener).not.toHaveBeenCalled();
+});
+
+test('continueSession broadcasts the error session status when chat.send fails', async () => {
+  const { adapter, session } = createRunTurnAdapter({
+    chatSendError: new Error('gateway request timeout for chat.send'),
+  });
+  adapter.on('error', () => undefined);
+  const statusListener = vi.fn();
+  adapter.on('sessionStatus', statusListener);
+
+  await expect(adapter.continueSession('session-1', 'hello'))
+    .rejects.toThrow('gateway request timeout for chat.send');
+
+  // settleSessionError = 写库 + 广播：renderer 左侧任务列表的红叉只认
+  // sessionStatus 事件，emit('error') 推不动列表行（2026-11-10 实证）。
+  expect(session.status).toBe('error');
+  expect(statusListener).toHaveBeenCalledWith('session-1', 'error');
+});
+
 test('reconcileWithHistory: already in sync — skips replace', async () => {
   const { session, store, getReplaceCallCount } = createReconcileStore([
     { id: 'msg-1', type: 'user', content: 'Hello', timestamp: 1, metadata: {} },

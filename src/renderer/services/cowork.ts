@@ -2301,7 +2301,16 @@ class CoworkService {
       // 那时队列里应该只剩它自己新插的那条。
       this.discardOptimisticUserMessages(sessionId);
       this.setCurrentSessionStreaming(sessionId, false, 'stop_session_completed');
-      store.dispatch(updateSessionStatus({ sessionId, status: 'idle' }));
+      // 终态保护（与 main 侧 stopSession 的 setSessionStatusGuarded 同一条纪律）：
+      // 手动停止一个**已失败**的会话不许把红叉抹掉 —— 主进程已保留 error 落库，
+      // renderer 这里再无条件派 idle 会在界面上当场把列表行冲回灰、重启后又亮回
+      // 红叉，前后不一致。停止一个运行中的会话照旧回落 idle。
+      const stoppedStatus = store.getState().cowork.sessions.find(
+        session => session.id === sessionId,
+      )?.status;
+      if (stoppedStatus !== CoworkSessionStatusValue.Error) {
+        store.dispatch(updateSessionStatus({ sessionId, status: 'idle' }));
+      }
       // Manual stop must also land a terminal activity entry. The main process
       // emits one via the activity channel, but the renderer-side stop IPC can
       // win the race (or the main-process forward can be lost on reload); a

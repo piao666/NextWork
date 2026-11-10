@@ -4895,6 +4895,21 @@ const bindCoworkRuntimeForwarder = (): void => {
         }
       }
       win.webContents.send('cowork:stream:error', { sessionId, error });
+      // 补状态广播（2026-11-10「什么是星枢」定案）：runtime 的 error 出口有 16 处
+      // 只 emit('error') 不 emitSessionStatus —— renderer 左侧任务列表的红叉只认
+      // StreamSessionStatus 事件，不认这条流错误。这里兜底补推一次 error 状态，
+      // 上面那些出口就全部覆盖到了；updateSessionStatus 对已是 error 的行是
+      // no-op（不重排），对运行中的行则当场点亮红叉。放在 stream:error 之后：
+      // renderer 的 onStreamError（showStreamFailure）本身也会写一次 error，
+      // 谁先到都收敛到同一终态。
+      try {
+        win.webContents.send(CoworkIpcChannel.StreamSessionStatus, {
+          sessionId,
+          status: 'error',
+        });
+      } catch (sendError) {
+        console.error('[CoworkRuntime] failed to forward error session status:', sendError);
+      }
     });
   });
 
