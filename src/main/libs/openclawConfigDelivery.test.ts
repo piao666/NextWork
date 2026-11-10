@@ -143,6 +143,93 @@ describe('deliverOpenClawConfigToGateway', () => {
     expect(scheduleDeferredRestart).toHaveBeenCalledTimes(2);
   });
 
+  // 2026-11-10 投递吞单事故：twin 发布的 config.set 在网关恢复期超时，fallback
+  // 撞上 10 分钟限速直接丢弃，盘上配置永远到不了网关（chat.send 报 Agent no
+  // longer exists in configuration）。限速必须变成延迟重投，而不是等一次不会
+  // 再来的下一次 sync。
+  test('rate-limited fallback schedules a delayed redelivery instead of dropping the change', async () => {
+    vi.useFakeTimers();
+    try {
+      let rpcWorks = false;
+      const { client, calls } = createClient({});
+      const scheduleDeferredRestart = vi.fn();
+      const input = baseInput({
+        ensureRpcClient: async () => (rpcWorks ? client : null),
+        scheduleDeferredRestart,
+      });
+
+      // 第一次：RPC 不可用 → 真 fallback（消耗限速配额）。
+      const first = await deliverOpenClawConfigToGateway(input);
+      expect(first.mode).toBe(OpenClawConfigDeliveryMode.Fallback);
+      expect(first.restartScheduled).toBe(true);
+      expect(scheduleDeferredRestart).toHaveBeenCalledTimes(1);
+
+      // 60s 后：仍在限速窗内 → 不重启，也不吞单（此时 RPC 仍不可用）。
+      vi.advanceTimersByTime(60_000);
+      const second = await deliverOpenClawConfigToGateway(input);
+      expect(second.mode).toBe(OpenClawConfigDeliveryMode.Fallback);
+      expect(second.restartScheduled).toBe(false);
+      expect(second.detail).toContain('rate-limited');
+      expect(scheduleDeferredRestart).toHaveBeenCalledTimes(1);
+      expect(calls).toEqual([]);
+
+      // 网关在重投窗口内恢复（RPC 可用）。
+      rpcWorks = true;
+      // 推进到重投 fire（限速窗剩余 + 2s 缓冲）→ config.set 成功送达网关。
+      await vi.advanceTimersByTimeAsync(10 * 60_000 - 60_000 + 2_000 + 10);
+      expect(calls.map((call) => call.method)).toEqual(['config.get', 'config.set']);
+
+      // 重投成功即收敛；此后（窗口已过）新的失败可正常走真 fallback。
+      rpcWorks = false;
+      const third = await deliverOpenClawConfigToGateway(input);
+      expect(third.restartScheduled).toBe(true);
+      expect(scheduleDeferredRestart).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('redelivery gives up after the retry cap instead of looping forever', async () => {
+    vi.useFakeTimers();
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      const scheduleDeferredRestart = vi.fn();
+      const input = baseInput({
+        ensureRpcClient: async () => null,
+        scheduleDeferredRestart,
+      });
+      // t0：真 fallback 消耗配额；t0+60s：限速，attempts=1，重投 fire 于 t0+602s。
+      await deliverOpenClawConfigToGateway(input);
+      vi.advanceTimersByTime(60_000);
+      await deliverOpenClawConfigToGateway(input);
+      expect(scheduleDeferredRestart).toHaveBeenCalledTimes(1);
+
+      // 每轮在重投 fire 前一刻（距上次真 fallback ≥10min）做一次外部真 fallback
+      // 刷新配额，让 fire 时仍被限速（attempts 递增）。6 轮后达到上限，放弃并
+      // 留 error 日志。
+      vi.advanceTimersByTime(541_000); // → t0+601（fire 前一刻）
+      for (let round = 0; round < 6; round++) {
+        await deliverOpenClawConfigToGateway(input); // 外部刷新配额
+        await vi.advanceTimersByTimeAsync(2_000); // fire：又限速，attempts 递增
+        if (round < 5) {
+          vi.advanceTimersByTime(599_000); // → 下一轮 fire 前一刻
+        }
+      }
+
+      expect(errorSpy).toHaveBeenCalledWith(
+        expect.stringContaining('rate-limited redelivery abandoned'),
+      );
+      expect(scheduleDeferredRestart).toHaveBeenCalledTimes(7);
+    } finally {
+      errorSpy.mockRestore();
+      warnSpy.mockRestore();
+      logSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   test('starting gateway skips rpc delivery and defers to boot completion', async () => {
     const { client, calls } = createClient({});
     const ensureRpcClient = vi.fn(async () => client);
