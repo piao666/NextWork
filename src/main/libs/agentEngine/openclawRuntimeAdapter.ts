@@ -4514,6 +4514,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   private static readonly LIFECYCLE_ERROR_FALLBACK_DELAY_MS = 20_000;
   private static readonly LIFECYCLE_ERROR_RESTART_TTL_MS = 120_000;
   private static readonly CHAT_FINAL_COMPLETION_GRACE_MS = 800;
+  /** syncUsageMetadata 失败后的退避重试间隔（chat.history 拉模型名/用量）。 */
+  private static readonly USAGE_SYNC_RETRY_DELAYS_MS: readonly number[] = [10_000, 30_000, 60_000];
   private static readonly PLAN_MODE_RECOVERY_FOLLOWUP_GRACE_MS = 15_000;
   private static readonly TOOL_USE_FINAL_LIFECYCLE_END_GRACE_MS = 45_000;
   private static readonly SILENT_MAINTENANCE_FOLLOWUP_GRACE_MS = 60_000;
@@ -10997,7 +10999,7 @@ this.logAssistantModelLabel(
     const messageId = existingMessageId || this.store.addMessage(sessionId, {
       type: 'assistant',
       content: firstContent,
-      metadata: { isStreaming: true, isFinal: false, model: turn.model },
+      metadata: { isStreaming: true, isFinal: false, ...(turn.model ? { model: turn.model } : {}) },
     }, timestamp).id;
     turn.assistantMessageId = messageId;
     turn.currentAssistantSegmentText = firstContent;
@@ -11005,12 +11007,12 @@ this.logAssistantModelLabel(
     if (existingMessageId) {
       this.store.updateMessage(sessionId, messageId, {
         content: firstContent,
-        metadata: { isStreaming: true, isFinal: false, model: turn.model },
+        metadata: { isStreaming: true, isFinal: false, ...(turn.model ? { model: turn.model } : {}) },
       });
       this.emit('messageUpdate', sessionId, messageId, firstContent, {
         isStreaming: true,
         isFinal: false,
-        model: turn.model,
+        ...(turn.model ? { model: turn.model } : {}),
       });
     } else {
       const message = this.store.getSession(sessionId)?.messages.find(item => item.id === messageId);
@@ -11025,12 +11027,12 @@ this.logAssistantModelLabel(
       turn.currentText = nextContent;
       this.store.updateMessage(sessionId, messageId, {
         content: nextContent,
-        metadata: { isStreaming: true, isFinal: false, model: turn.model },
+        metadata: { isStreaming: true, isFinal: false, ...(turn.model ? { model: turn.model } : {}) },
       });
       this.emit('messageUpdate', sessionId, messageId, nextContent, {
         isStreaming: true,
         isFinal: false,
-        model: turn.model,
+        ...(turn.model ? { model: turn.model } : {}),
       });
     }
 
@@ -11265,8 +11267,11 @@ this.logAssistantModelLabel(
     const existingModel = typeof message.metadata?.model === 'string' && message.metadata.model.trim()
       ? message.metadata.model
       : '';
+    // 与 buildFinalAssistantMetadata 同理：剥掉残留空串再 spread，别让流式阶段的
+    // `model: ''` 穿过守卫活到终态。
+    const { model: _staleEmptyModel, ...existingMetadata } = message.metadata ?? {};
     const metadata: CoworkMessageMetadata = {
-      ...message.metadata,
+      ...existingMetadata,
       isStreaming: false,
       isFinal: true,
       ...(existingModel ? { model: existingModel } : model ? { model } : {}),
@@ -15345,8 +15350,11 @@ this.logAssistantModelLabel(
     const existing = (messageId ? this.store.getMessageMetadata?.(sessionId, messageId) : null) ?? {};
     const existingModel = typeof existing.model === 'string' && existing.model.trim() ? existing.model : '';
     const model = existingModel || fallbackModel || '';
+    // 剥掉 existing 里可能残留的空串 model 再 spread（孪生 agent 的流式阶段会写下
+    // `model: ''`），否则空串跟着 spread 存活，`...(model ? …)` 的守卫形同虚设。
+    const { model: _staleEmptyModel, ...existingWithoutModel } = existing;
     return {
-      ...existing,
+      ...existingWithoutModel,
       isStreaming: false,
       isFinal: true,
       ...(model ? { model } : {}),
@@ -17340,11 +17348,18 @@ this.logAssistantModelLabel(
         // already resolved tier / vision / failover by then), the two agree and
         // the label no longer flips on the usage-event write.
         const existingFinalMetadata = this.store.getMessageMetadata?.(sessionId, turn.assistantMessageId) ?? {};
+        // 空值不落键（2026-11-09 客户机 TWT 会话 9d7b7f9e 实锤）：孪生 agent 的
+        // agent.model 为空串 → turn.model 为空串 → 这里曾把 `model: ''` 整键写进
+        // metadata。下游 usage 事件随后超时失守时，这条空串就是用户看到的
+        // 「底部没有模型名」。守卫后保持键不存在（undefined），与 buildFinalAssistantMetadata
+        // 的写法对齐；真正的模型名由 syncUsageMetadata 从 chat.history 补上。
+        const finalTurnModel = existingFinalMetadata.model || turn.model;
+        const { model: _droppedEmptyModel, ...existingWithoutModel } = existingFinalMetadata;
         const finalMetadata: CoworkMessageMetadata = {
-          ...existingFinalMetadata,
+          ...existingWithoutModel,
           isStreaming: false,
           isFinal: true,
-          model: existingFinalMetadata.model || turn.model,
+          ...(finalTurnModel ? { model: finalTurnModel } : {}),
         };
         console.debug(
           '[OpenClawRuntime] persisting assistant segment at chat.final',
@@ -18390,6 +18405,7 @@ this.logAssistantModelLabel(
     sessionId: string,
     sessionKey: string,
     assistantMessageId: string,
+    retryAttempt = 0,
   ): Promise<void> {
     const client = this.gatewayClient;
     if (!client) return;
@@ -18508,6 +18524,25 @@ this.logAssistantModelLabel(
         }
       }
     } catch (error) {
+      // 退避重试（2026-11-09 客户机 TWT 会话 9d7b7f9e 实锤）：chat.history 单次
+      // 超时就永久放弃，恰逢 gateway 高负载降级窗（8s 超时 + sessions.list 同时
+      // degraded），本轮唯一能落模型名的路径就此断流——孪生 agent 的 turn.model
+      // 本来就是空的，结果消息底部「模型名」整块消失。10s/30s/60s 三次退避覆盖
+      // 常见的抖动窗；会话/消息可能已被清理，重试内部各处都有判空，天然幂等。
+      if (retryAttempt < OpenClawRuntimeAdapter.USAGE_SYNC_RETRY_DELAYS_MS.length) {
+        const delayMs = OpenClawRuntimeAdapter.USAGE_SYNC_RETRY_DELAYS_MS[retryAttempt];
+        console.debug(
+          '[OpenClawRuntime] syncUsageMetadata failed, will retry:',
+          `sessionId=${sessionId}`,
+          `attempt=${retryAttempt + 1}/${OpenClawRuntimeAdapter.USAGE_SYNC_RETRY_DELAYS_MS.length}`,
+          `delayMs=${delayMs}`,
+          error,
+        );
+        setTimeout(() => {
+          void this.syncUsageMetadata(sessionId, sessionKey, assistantMessageId, retryAttempt + 1);
+        }, delayMs);
+        return;
+      }
       console.debug('[OpenClawRuntime] syncUsageMetadata failed:', error);
     }
   }

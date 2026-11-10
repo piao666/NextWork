@@ -12150,6 +12150,109 @@ test('usage metadata sync keeps the persisted model label when the engine report
   });
 });
 
+// 2026-11-09 客户机 TWT 会话 9d7b7f9e（孪生 agent，底部模型名缺失）定案：
+// chat.history 单次 8s 超时（gateway 高负载降级窗）曾让 syncUsageMetadata 直接
+// 放弃，本轮唯一的模型名来源就此断流。现在失败后按 10s/30s/60s 退避重试。
+test('usage metadata sync retries after a gateway timeout and lands the model label', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: 'Hello', timestamp: 1, metadata: {} },
+      {
+        id: 'msg-2',
+        type: 'assistant',
+        content: 'Visible answer',
+        timestamp: 2,
+        metadata: { isStreaming: false, isFinal: true },
+      },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    let attempts = 0;
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async (method: string) => {
+        if (method !== 'chat.history') {
+          // refreshSessionContextTokens 的 sessions.list 之类旁路请求不算重试次数。
+          return { entries: [] };
+        }
+        attempts += 1;
+        if (attempts === 1) {
+          throw Object.assign(new Error('gateway request timeout for chat.history'), {
+            code: 'CLIENT_TIMEOUT',
+            method: 'chat.history',
+          });
+        }
+        return {
+          messages: [
+            { role: 'user', content: 'Hello' },
+            {
+              role: 'assistant',
+              content: 'Visible answer',
+              model: 'lobsterai-server/qwen3.7-max',
+              usage: { input: 120, output: 30 },
+            },
+          ],
+        };
+      },
+    };
+
+    await (adapter as unknown as {
+      syncUsageMetadata: (sessionId: string, sessionKey: string, assistantMessageId: string) => Promise<void>;
+    }).syncUsageMetadata(session.id, sessionKey, 'msg-2');
+    expect(attempts).toBe(1);
+    // 首次失败后没有写入任何 usage / model。
+    expect(session.messages[1].metadata).toEqual({ isStreaming: false, isFinal: true });
+
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    expect(attempts).toBe(2);
+    expect(session.messages[1].metadata).toMatchObject({
+      model: 'lobsterai-server/qwen3.7-max',
+      usage: { inputTokens: 120, outputTokens: 30 },
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+// 同案另一面：终态 metadata 构造时 existing 里残留的空串 model 不能跟着
+// spread 活下去 —— 守卫 `...(model ? { model } : {})` 会被 `...existing` 的
+// `model: ''` 顶穿（该空串来自孪生 agent 的 turn.model）。
+test('final assistant metadata strips a stale empty-string model instead of persisting it', () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: 'Hello', timestamp: 1, metadata: {} },
+    {
+      id: 'msg-2',
+      type: 'assistant',
+      content: 'Visible answer',
+      timestamp: 2,
+      metadata: { isStreaming: true, isFinal: false, model: '' },
+    },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+
+  const build = (adapter as unknown as {
+    buildFinalAssistantMetadata: (
+      sessionId: string,
+      messageId: string | null | undefined,
+      fallbackModel?: string | null,
+    ) => Record<string, unknown>;
+  }).buildFinalAssistantMetadata.bind(adapter);
+
+  // 无 fallback：空串被剥掉，键不存在（而不是值变成 ''）。
+  expect(build(session.id, 'msg-2')).toEqual({ isStreaming: false, isFinal: true });
+  expect('model' in build(session.id, 'msg-2')).toBe(false);
+
+  // 有 fallback：fallback 生效。
+  expect(build(session.id, 'msg-2', 'lobsterai-server/qwen3.7-max')).toEqual({
+    isStreaming: false,
+    isFinal: true,
+    model: 'lobsterai-server/qwen3.7-max',
+  });
+});
+
 test('memory maintenance wait is canceled when a follow-up run starts', async () => {
   vi.useFakeTimers();
   try {
