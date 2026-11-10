@@ -15,6 +15,8 @@ import { afterEach, beforeEach, describe, expect, test } from 'vitest';
  *   own numbers.
  */
 import {
+  L2_CHAIN_POLICY_VERSION,
+  ROUTING_POLICY_VERSION,
   appendRoutingLedgerEntry,
   capUpgradeTrail,
   classifyNullReason,
@@ -413,6 +415,105 @@ describe('B5 补口：effectiveModel / l1RuleId / l1HistorySource 台账字段',
     expect(parsed.effectiveModel).toBeUndefined();
     expect(parsed.l1RuleId).toBeUndefined();
     expect(parsed.l1HistorySource).toBeUndefined();
+  });
+});
+
+describe('L2-chain（T7）：layaChain/race 对照字段', () => {
+  const file = () => path.join(tmpRoot, 'userData', 'routing-ledger');
+  const lastRow = () => {
+    const lines = fs.readFileSync(path.join(file(), fs.readdirSync(file())[0]), 'utf8').trim().split('\n');
+    return JSON.parse(lines[lines.length - 1]);
+  };
+
+  test('常量：L2_CHAIN_POLICY_VERSION 与 ROUTING_POLICY_VERSION 并存不冲突', () => {
+    expect(ROUTING_POLICY_VERSION).toBe('l1-l3-v3');
+    expect(L2_CHAIN_POLICY_VERSION).toBe('l2-chain-v1');
+  });
+
+  test('layaChain=laya 全字段序列化（含 fallbackApplied、shadowRace）', () => {
+    appendRoutingLedgerEntry(makeEntry({
+      l2Chain: 'laya',
+      layaComplexity: 'complex',
+      layaLatencyMs: 380,
+      layaFallbackApplied: true,
+      layaFallbackComplexity: 'medium',
+      shadowRaceComplexity: 'medium',
+      shadowRaceLatencyMs: 2400,
+      shadowRaceLegCount: 2,
+      l2ChainDivergent: true,
+      l2ChainDivergence: 'laya-stronger',
+    }));
+    const row = lastRow();
+    expect(row.l2Chain).toBe('laya');
+    expect(row.layaComplexity).toBe('complex');
+    expect(row.layaLatencyMs).toBe(380);
+    expect(row.layaFallbackApplied).toBe(true);
+    expect(row.layaFallbackComplexity).toBe('medium');
+    expect(row.shadowRaceComplexity).toBe('medium');
+    expect(row.shadowRaceLatencyMs).toBe(2400);
+    expect(row.shadowRaceLegCount).toBe(2);
+    expect(row.l2ChainDivergent).toBe(true);
+    expect(row.l2ChainDivergence).toBe('laya-stronger');
+  });
+
+  test('race arm：l2Chain=race + 影子字段缺省（本轮没跑 Laya）', () => {
+    appendRoutingLedgerEntry(makeEntry({
+      l2Chain: 'race',
+    }));
+    const row = lastRow();
+    expect(row.l2Chain).toBe('race');
+    expect(row.layaComplexity).toBeUndefined();
+    expect(row.shadowRaceComplexity).toBeUndefined();
+    expect(row.l2ChainDivergent).toBeUndefined();
+  });
+
+  test('laya 与 shadow race 同臂 → l2ChainDivergent=false、Divergence=null', () => {
+    appendRoutingLedgerEntry(makeEntry({
+      l2Chain: 'laya',
+      layaComplexity: 'simple',
+      shadowRaceComplexity: 'simple',
+      l2ChainDivergent: false,
+      l2ChainDivergence: null,
+    }));
+    const row = lastRow();
+    expect(row.l2ChainDivergent).toBe(false);
+    expect(row.l2ChainDivergence).toBeNull();
+  });
+
+  test('race-stronger 方向枚举可序列化', () => {
+    appendRoutingLedgerEntry(makeEntry({
+      l2Chain: 'laya',
+      layaComplexity: 'medium',
+      shadowRaceComplexity: 'complex',
+      l2ChainDivergent: true,
+      l2ChainDivergence: 'race-stronger',
+    }));
+    expect(lastRow().l2ChainDivergence).toBe('race-stronger');
+  });
+
+  test('影子未归（C3 有界等待超时）→ shadowRaceComplexity=null 如实序列化', () => {
+    appendRoutingLedgerEntry(makeEntry({
+      l2Chain: 'laya',
+      layaComplexity: 'complex',
+      shadowRaceComplexity: null,
+      shadowRaceLatencyMs: null,
+      shadowRaceLegCount: null,
+      l2ChainDivergent: false,
+      l2ChainDivergence: null,
+    }));
+    const row = lastRow();
+    expect('shadowRaceComplexity' in row).toBe(true);
+    expect(row.shadowRaceComplexity).toBeNull();
+    expect(row.l2ChainDivergent).toBe(false);
+  });
+
+  test('旧行（无 L2-chain 字段）照常反序列化——缺省即「race arm / 未启用链路 B」', () => {
+    const parsed = JSON.parse(JSON.stringify(makeEntry({}))) as RoutingLedgerEntry;
+    expect(parsed.l2Chain).toBeUndefined();
+    expect(parsed.layaComplexity).toBeUndefined();
+    expect(parsed.layaFallbackApplied).toBeUndefined();
+    expect(parsed.l2ChainDivergent).toBeUndefined();
+    expect(parsed.l2ChainDivergence).toBeUndefined();
   });
 });
 

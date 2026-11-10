@@ -240,7 +240,53 @@ export type RoutingLedgerEntry = {
   nullRetry?: boolean;
   /** Session model-change history (latest first, capped at 5). */
   upgradeTrail?: RoutingLedgerUpgrade[];
+
+  // ───────────────────────────────────────────────────────────────────────
+  // L2-chain (T7)：L1 → L2 → L3 主链路里的 L2 实现层对照（race vs laya）。
+  // 与上方 T3 的「legacyTier/nextTier」**并立但不混用**：那是判定语义轴
+  // （裁决⑥），本组字段是 L2 实现层轴（裁决⑫ workload 之后的 Laya 实验）。
+  // P5 之后 T3 字段（legacyTier/nextTier/chainDivergent）已停产，本组是
+  // 台账上**唯一**保留的双轨对照字段。
+  // 全部可选追加，缺省 = 本轮没接入 L2 链路 B（race arm / 旧行）。
+  // ───────────────────────────────────────────────────────────────────────
+
+  /** L2-chain：本轮 L2 用什么实现产 complexity。
+   *  缺省 = race（旧行 / 链路 B 未启用）。 */
+  l2Chain?: 'race' | 'laya';
+  /** L2-chain：layaChain=laya 时 Laya 直接给出的 complexity（生效值）。
+   *  与 `result.complexity` 同步；race arm / fallbackApplied 的轮里**不**写，
+   *  避免把 fallback 腿的结果误认成 Laya 判定。 */
+  layaComplexity?: 'simple' | 'medium' | 'complex' | null;
+  /** L2-chain：Laya 主路径的端到端耗时（ms，含网络/网关）。
+   *  与 modelLatencyMs 区分（这个记录从 fetch 发的到收的总耗时，含网络）。 */
+  layaLatencyMs?: number | null;
+  /** L2-chain：兜底腿被触发的一轮 → true。
+   *  触发条件：Laya invalid / timeout / http_error / not_ready。
+   *  race arm / Laya valid 的轮 → 缺省。 */
+  layaFallbackApplied?: boolean;
+  /** L2-chain：兜底腿给出的 complexity（fallbackApplied=true 时与
+   *  result.complexity 同）。fallback 腿失败 → null。 */
+  layaFallbackComplexity?: 'simple' | 'medium' | 'complex' | 'reasoning' | null;
+  /** L2-chain 影子对照核心字段（COWORK_L2_SHADOW_RACE=1 且 layaChain=laya 时）：
+   *  fire-and-forget 同步火 off 的 race 影子产出的 complexity。
+   *  null = 影子没归来（C3 有界等待超时仍照写，见实施计划 §五）。 */
+  shadowRaceComplexity?: 'simple' | 'medium' | 'complex' | 'reasoning' | null;
+  /** L2-chain 影子 race 腿的端到端耗时（ms）。 */
+  shadowRaceLatencyMs?: number | null;
+  /** L2-chain 影子 race 腿数（race 的腿是可变的）。 */
+  shadowRaceLegCount?: number | null;
+  /** L2-chain 对照：laya 生效结论 vs race 影子结论在档位翻转上是否分歧。
+   *  缺省 = 本轮没有可比对的影子（race arm / shadow 关闭 / 影子未归）。
+   *  判定口径与现行 chainDivergent 一致：simple/medium 同臂 default，
+   *  complex/reasoning 同臂 strong，跨臂才记 true。 */
+  l2ChainDivergent?: boolean;
+  /** L2-chain 分歧方向。laya-stronger = laya 升 strong 而 race shadow 不升；
+   *  race-stronger = race 升 strong 而 laya 不升。同臂 = null。 */
+  l2ChainDivergence?: 'laya-stronger' | 'race-stronger' | null;
 };
+
+/** L2-chain 台账语义版本（v2.1 §五：不动 ROUTING_POLICY_VERSION）。 */
+export const L2_CHAIN_POLICY_VERSION = 'l2-chain-v1' as const;
 
 const MAX_SLICE_BYTES = 5 * 1024 * 1024;
 const KEEP_SLICES = 10;
