@@ -314,6 +314,7 @@ import {
 import { decideL3, L3_POLICY_VERSION } from './libs/agentEngine/directCoworkL3Rules';
 import {
   decideLegacyTurnTier,
+  LEGACY_COMPUTE_MODES,
   LEGACY_LIVE_MODES,
   type LegacyTierDecision,
   legacyViaForChannel,
@@ -13361,7 +13362,7 @@ if (sessionAgentId !== 'main') {
         // 本轮分类结果与 null 轮台账读取；era 的 direct 继承臂没有轻交互否决
         //（era 快照的一字之差锚，见 decideLegacyTurnTier 的 channel 分支）。
         const routingChainMode = resolveRoutingChainMode();
-        legacyTierDecision = LEGACY_LIVE_MODES.has(routingChainMode)
+        legacyTierDecision = LEGACY_COMPUTE_MODES.has(routingChainMode)
           ? decideLegacyTurnTier({
               prompt,
               l2Complexity: classification?.complexity ?? null,
@@ -13370,8 +13371,9 @@ if (sessionAgentId !== 'main') {
               channel: 'direct',
             })
           : null;
-        // 形态 A 生效位：compare/legacy 轮由 legacy 结论定档；next 轮照旧。
-        const wantsStrongTierForTurn = legacyTierDecision
+        // 生效位（裁决⑪）：compare/legacy 轮由 legacy 结论定档；swap 轮由新链
+        //（tierDecision）定档——legacyTierDecision 在 swap 下照算但只作影子记账。
+        const wantsStrongTierForTurn = LEGACY_LIVE_MODES.has(routingChainMode) && legacyTierDecision
           ? legacyTierDecision.tier === 'strong'
           : tierDecision.tier === 'strong';
         directTierDecision = tierDecision;

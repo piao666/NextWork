@@ -31,13 +31,15 @@
 // 链路形态开关（裁决⑥：compare 是海总要的常开形态；next 是现行行为）
 // ─────────────────────────────────────────────────────────────────────────
 
-export const ROUTING_CHAIN_MODES = ['legacy', 'next', 'compare'] as const;
+export const ROUTING_CHAIN_MODES = ['legacy', 'next', 'compare', 'swap'] as const;
 export type RoutingChainMode = (typeof ROUTING_CHAIN_MODES)[number];
 
 export const ROUTING_CHAIN_ENV = 'COWORK_ROUTING_CHAIN' as const;
 
-/** legacy 生效档位的模式（旧判定 = 生效方；新链路影子计算只记账） */
+/** legacy 充当生效方的模式（旧判定管事；新链影子）。swap 不在集合内 —— 新链生效。 */
 export const LEGACY_LIVE_MODES: ReadonlySet<RoutingChainMode> = new Set(['legacy', 'compare']);
+/** 需要计算 legacy 影子判定的模式（生效或记账）：生效方两种 + swap 的影子记账。 */
+export const LEGACY_COMPUTE_MODES: ReadonlySet<RoutingChainMode> = new Set(['legacy', 'compare', 'swap']);
 
 /**
  * 解析链路开关。
@@ -46,12 +48,14 @@ export const LEGACY_LIVE_MODES: ReadonlySet<RoutingChainMode> = new Set(['legacy
  *               引入之前的默认态；
  *  - `compare`：**生效逻辑与 legacy 相同**，但新链路照常计算并双判记账
  *               （legacyTier/nextTier/chainDivergent 等字段）——海总裁定的常开形态。
- *  缺省/非法值 → 'compare'（裁决⑥：compare 当默认常开，不需要显式配也安全：
- *  live 行为与 legacy 一致）。
+ *  - `swap`（裁决⑪ 2026-11-10 海总拍板）：**翻转 compare —— 新链生效、旧链只算
+ *               不生效、照常双判记账**（行为面 = next；观测面 = compare）。前置依据已闭
+ *               环：保真回放双过（125/125、113/113）+ T4 全量（-32.7%/零误升/零抖动）。
+ *  缺省/非法值 → 'swap'（裁决⑪：新链自此接入系统；回退口 = 显式设 compare/legacy/next）。
  */
 export function resolveRoutingChainMode(env: NodeJS.ProcessEnv = process.env): RoutingChainMode {
   const raw = env[ROUTING_CHAIN_ENV]?.trim().toLowerCase();
-  return ROUTING_CHAIN_MODES.find(mode => mode === raw) ?? 'compare';
+  return ROUTING_CHAIN_MODES.find(mode => mode === raw) ?? 'swap';
 }
 
 // ─────────────────────────────────────────────────────────────────────────

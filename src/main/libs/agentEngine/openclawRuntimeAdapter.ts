@@ -261,6 +261,7 @@ import {
 import { decideL3, L3_POLICY_VERSION } from './directCoworkL3Rules';
 import {
   decideLegacyTurnTier,
+  LEGACY_COMPUTE_MODES,
   LEGACY_LIVE_MODES,
   resolveRoutingChainMode,
 } from './directCoworkLegacyTier';
@@ -9675,7 +9676,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       const legacyInheritedVerdict = !classification && !tierClassifyRuleHit
         ? (anaphoraLedgerVerdict ?? readLastRoutingVerdictBySession(sessionId))
         : null;
-      const legacyTierDecision = LEGACY_LIVE_MODES.has(routingChainMode)
+      const legacyTierDecision = LEGACY_COMPUTE_MODES.has(routingChainMode)
         ? decideLegacyTurnTier({
             prompt,
             l2Complexity: classification?.complexity ?? null,
@@ -9688,7 +9689,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // next 轮照旧用 decideTurnTier（开关引入前的默认行为）。tierDecision 的
       // B5 字段（tierRequested/tierDecisionSource 等）继续全量落台账——在
       // compare 行上它就是新链路的“影子判定”，l1TierFloor/l2Status 不受影响。
-      const wantsStrongTierForTurn = legacyTierDecision
+      const wantsStrongTierForTurn = LEGACY_LIVE_MODES.has(routingChainMode) && legacyTierDecision
         ? legacyTierDecision.tier === 'strong'
         : tierDecision.tier === 'strong';
       const nullTierFallback = legacyTierDecision

@@ -22,20 +22,28 @@ import {
 // ---------------------------------------------------------------------------
 
 describe('resolveRoutingChainMode · 链路开关', () => {
-  test('缺省/非法值 → compare（裁决⑥常开形态）', () => {
-    expect(resolveRoutingChainMode({})).toBe('compare');
-    expect(resolveRoutingChainMode({ COWORK_ROUTING_CHAIN: 'bogus' })).toBe('compare');
+  test('缺省/非法值 → swap（裁决⑪翻转 compare：新链生效 + 旧链影子记账）', () => {
+    expect(resolveRoutingChainMode({})).toBe('swap');
+    expect(resolveRoutingChainMode({ COWORK_ROUTING_CHAIN: 'bogus' })).toBe('swap');
   });
 
-  test('三个合法值 + 大小写/空白容错', () => {
+  test('四个合法值 + 大小写/空白容错', () => {
     expect(resolveRoutingChainMode({ COWORK_ROUTING_CHAIN: 'legacy' })).toBe('legacy');
     expect(resolveRoutingChainMode({ COWORK_ROUTING_CHAIN: 'next' })).toBe('next');
     expect(resolveRoutingChainMode({ COWORK_ROUTING_CHAIN: ' Compare ' })).toBe('compare');
+    expect(resolveRoutingChainMode({ COWORK_ROUTING_CHAIN: ' SWAP ' })).toBe('swap');
   });
 
-  test('覆盖全枚举：legacy/next/compare', () => {
-    expect([...ROUTING_CHAIN_MODES]).toEqual(['legacy', 'next', 'compare']);
+  test('覆盖全枚举：legacy/next/compare/swap', () => {
+    expect([...ROUTING_CHAIN_MODES]).toEqual(['legacy', 'next', 'compare', 'swap']);
     expect(ROUTING_CHAIN_ENV).toBe('COWORK_ROUTING_CHAIN');
+  });
+
+  test('裁决⑪ 生效语义：COMPUTE 集含 swap（影子记账），LIVE 集不含 swap（新链生效）', async () => {
+    const legacyModule = await import('./directCoworkLegacyTier');
+    expect(legacyModule.LEGACY_COMPUTE_MODES.has('swap')).toBe(true);
+    expect(legacyModule.LEGACY_LIVE_MODES.has('swap')).toBe(false);
+    expect(legacyModule.LEGACY_LIVE_MODES.has('compare')).toBe(true);
   });
 });
 
