@@ -138,7 +138,7 @@ describe("#66019 unresolved next-run repro", () => {
     }
   });
 
-  it("preserves the active error backoff floor when maintenance repair later finds a natural next run", async () => {
+  it("prefers the natural next run over the pending error backoff floor", async () => {
     const store = issue66019Fixtures.makeStorePath();
     const scheduledAt = Date.parse("2026-04-13T15:50:00.000Z");
     let now = scheduledAt;
@@ -154,7 +154,6 @@ describe("#66019 unresolved next-run repro", () => {
       error: "synthetic failure",
     });
     const naturalNext = scheduledAt + 5_000;
-    const backoffNext = scheduledAt + 30_000;
     const nextRunSpy = vi
       .spyOn(schedule, "computeNextRunAtMs")
       .mockReturnValueOnce(undefined)
@@ -169,13 +168,14 @@ describe("#66019 unresolved next-run repro", () => {
     try {
       await onTimer(state);
       expect(runIsolatedAgentJob).toHaveBeenCalledTimes(1);
-      expect(state.store?.jobs[0]?.state.nextRunAtMs).toBe(backoffNext);
+      // Retries and scheduled occurrences are independent timelines: maintenance
+      // repair resolves the natural slot even while a 30s backoff window from the
+      // failed run is still pending.
+      expect(state.store?.jobs[0]?.state.nextRunAtMs).toBe(naturalNext);
 
+      // The natural slot therefore fires on time instead of waiting out the
+      // longer backoff floor.
       now = naturalNext + 1;
-      await onTimer(state);
-      expect(runIsolatedAgentJob).toHaveBeenCalledTimes(1);
-
-      now = backoffNext + 1;
       await onTimer(state);
       expect(runIsolatedAgentJob).toHaveBeenCalledTimes(2);
     } finally {

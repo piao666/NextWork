@@ -438,19 +438,26 @@ export function applyJobResult(
       if (backoffNext === undefined) {
         return finish();
       }
-      // Use whichever is later: the natural next run or the backoff delay.
+      // Retries and scheduled occurrences are independent timelines: a failed
+      // run must never swallow the next natural slot. Keep whichever fires
+      // first, so a 10-minute job still runs at 10:10 while its retry chain
+      // backs off, and a retry landing after that slot is dropped in favour of
+      // the slot. The transient-retry branch above already returns early when
+      // the retry is the earlier of the two.
       job.state.nextRunAtMs =
-        job.schedule.kind === "cron"
-          ? resolveCronNextRunWithLowerBound({
-              state,
-              job,
-              naturalNext: normalNext,
-              lowerBoundMs: backoffNext,
-              deferredNotifications: opts?.deferredNotifications,
-            })
-          : normalNext !== undefined
-            ? Math.max(normalNext, backoffNext)
-            : backoffNext;
+        normalNext === undefined
+          ? job.schedule.kind === "cron"
+            ? // Unresolved cron schedules must stay unresolved (#66019) rather
+              // than synthesize a retry the schedule never promised.
+              resolveCronNextRunWithLowerBound({
+                state,
+                job,
+                naturalNext: normalNext,
+                lowerBoundMs: backoffNext,
+                deferredNotifications: opts?.deferredNotifications,
+              })
+            : backoffNext
+          : Math.min(normalNext, backoffNext);
       state.deps.log.info(
         {
           jobId: job.id,

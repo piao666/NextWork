@@ -49,25 +49,38 @@ index d30bad7e..1c585056 100644
          .strictObject({
            enabled: z.boolean().optional(),
 diff --git a/src/cron/service/timer-catchup.ts b/src/cron/service/timer-catchup.ts
-index 8afecc8d..a63a83c9 100644
+index 8afecc8..46b68ac 100644
 --- a/src/cron/service/timer-catchup.ts
 +++ b/src/cron/service/timer-catchup.ts
-@@ -8,6 +8,7 @@ import type { CronJob } from "../types.js";
- import {
-   DEFAULT_ERROR_BACKOFF_SCHEDULE_MS,
-   isJobEnabled,
-+  recomputeJobNextRunAtMs,
-   resolveJobErrorBackoffUntilMs,
- } from "./jobs-scheduling.js";
+@@ -5,11 +5,7 @@ import {
+   releaseLocalCronRunReceiptOwnership,
+ } from "../store/run-receipt-store.js";
+ import type { CronJob } from "../types.js";
+-import {
+-  DEFAULT_ERROR_BACKOFF_SCHEDULE_MS,
+-  isJobEnabled,
+-  resolveJobErrorBackoffUntilMs,
+-} from "./jobs-scheduling.js";
++import { isJobEnabled, recomputeJobNextRunAtMs } from "./jobs-scheduling.js";
  import { locked } from "./locked.js";
-@@ -83,6 +84,71 @@ function deferPendingBackoffMissedCronSlots(
-   return committedJobs.length > 0;
- }
-
+ import {
+   cleanupQueuedCronRunReservations,
+@@ -34,53 +30,72 @@ import {
+ } from "./timer-execution-timeout.js";
+ import { maybeNotifyIsolatedAgentSetupTimeout } from "./timer-notifications.js";
+ import { createCompletedCronRunOutcomeDrain } from "./timer-outcome-finalization.js";
+-import { collectRunnableJobs, hasMissedCronSlotSinceLastRun } from "./timer-runnable.js";
++import { collectRunnableJobs } from "./timer-runnable.js";
+ import { resolveNextRunAtMsOrDisable } from "./timer-trigger.js";
+ 
+-function deferPendingBackoffMissedCronSlots(
 +function fastForwardMissedRecurringJobs(
-+  state: CronServiceState,
-+  nowMs: number,
-+  opts?: { skipJobIds?: ReadonlySet<string> },
+   state: CronServiceState,
+   nowMs: number,
+   opts?: { skipJobIds?: ReadonlySet<string> },
+-): boolean {
+-  if (!state.store) {
+-    return false;
 +): ReadonlySet<string> {
 +  const missedJobIds = new Set(
 +    collectRunnableJobs(state, nowMs, {
@@ -80,15 +93,38 @@ index 8afecc8d..a63a83c9 100644
 +  );
 +  if (missedJobIds.size === 0) {
 +    return missedJobIds;
-+  }
+   }
+-  const committedJobs = commitCronRuntimeRows({
 +
 +  const notifications: DeferredCronNotifications = [];
 +  const result = commitCronRuntimeRows({
-+    state,
+     state,
+-    jobIds: state.store.jobs.map((job) => job.id),
+-    operationLabel: "cron.startup-backoff",
 +    jobIds: missedJobIds,
 +    operationLabel: "cron.skip-missed-jobs",
-+    mutate: ({ jobs }) => {
-+      const committed: CronJob[] = [];
+     mutate: ({ jobs }) => {
+       const committed: CronJob[] = [];
+-      for (const job of jobs.values()) {
+-        if (
+-          !isJobEnabled(job) ||
+-          job.schedule.kind !== "cron" ||
+-          opts?.skipJobIds?.has(job.id) ||
+-          typeof job.state.queuedAtMs === "number" ||
+-          typeof job.state.runningAtMs === "number"
+-        ) {
+-          continue;
+-        }
+-        const backoffUntilMs = resolveJobErrorBackoffUntilMs(
+-          job,
+-          DEFAULT_ERROR_BACKOFF_SCHEDULE_MS,
+-        );
+-        if (
+-          backoffUntilMs === undefined ||
+-          nowMs >= backoffUntilMs ||
+-          !hasMissedCronSlotSinceLastRun(job, nowMs) ||
+-          job.state.nextRunAtMs === backoffUntilMs
+-        ) {
 +      const skippedJobs: Array<{
 +        jobId: string;
 +        name: string;
@@ -98,24 +134,28 @@ index 8afecc8d..a63a83c9 100644
 +      for (const jobId of missedJobIds) {
 +        const job = jobs.get(jobId);
 +        if (!job || !isJobEnabled(job) || job.schedule.kind === "at") {
-+          continue;
-+        }
+           continue;
+         }
+-        job.state.nextRunAtMs = backoffUntilMs;
 +        const previousNextRunAtMs = job.state.nextRunAtMs;
 +        recomputeJobNextRunAtMs({ state, job, nowMs, deferredNotifications: notifications });
-+        committed.push(job);
+         committed.push(job);
 +        skippedJobs.push({
 +          jobId: job.id,
 +          name: job.name,
 +          previousNextRunAtMs,
 +          nextRunAtMs: job.state.nextRunAtMs,
 +        });
-+      }
+       }
+-      return { upsertJobIds: committed.map((job) => job.id), value: committed };
 +      return {
 +        upsertJobIds: committed.map((job) => job.id),
 +        value: { committed, skippedJobs },
 +      };
-+    },
-+  });
+     },
+   });
+-  applyCronRuntimeRowsToState(state, committedJobs);
+-  return committedJobs.length > 0;
 +  applyCronRuntimeRowsToState(state, result.committed);
 +  runPostPersistCronNotifications(state, notifications);
 +  state.deps.log.info(
@@ -127,15 +167,16 @@ index 8afecc8d..a63a83c9 100644
 +    "cron: skipping missed jobs after restart",
 +  );
 +  return new Set(result.skippedJobs.map((entry) => entry.jobId));
-+}
-+
+ }
+ 
  function commitStartupCatchupRows(params: {
-   state: CronServiceState;
-   reservations: readonly Pick<StartupCatchupCandidate, "jobId" | "reservationIdentity">[];
-@@ -271,11 +337,18 @@ async function planStartupCatchup(
+@@ -271,11 +286,21 @@ async function planStartupCatchup(
      }
-
+ 
      const now = state.deps.nowMs();
+-    deferPendingBackoffMissedCronSlots(state, now, {
+-      skipJobIds: opts?.skipJobIds,
+-    });
 +    let skipJobIds = opts?.skipJobIds;
 +    if (state.deps.cronConfig?.skipMissedJobs === true) {
 +      const fastForwardedJobIds = fastForwardMissedRecurringJobs(state, now, { skipJobIds });
@@ -143,10 +184,12 @@ index 8afecc8d..a63a83c9 100644
 +        skipJobIds = new Set([...(skipJobIds ?? []), ...fastForwardedJobIds]);
 +      }
 +    }
-     deferPendingBackoffMissedCronSlots(state, now, {
--      skipJobIds: opts?.skipJobIds,
-+      skipJobIds,
-     });
++    // No startup error-backoff deferral. Retries and scheduled occurrences are
++    // independent timelines, and `nextRunAtMs` already holds whichever fires
++    // first; rewriting a due natural slot to the backoff floor on startup would
++    // re-introduce the starvation this model exists to remove (a 10-minute job
++    // would wait out the whole retry chain). Overdue slots are still subject to
++    // the ordinary catch-up limits below.
      const missed = collectRunnableJobs(state, now, {
 -      skipJobIds: opts?.skipJobIds,
 +      skipJobIds,

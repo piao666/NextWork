@@ -323,6 +323,7 @@ import {
   resolveDimensionForClassification,
   setModelRoutingCatalogProvider,
 } from './libs/agentEngine/intentModelRouting';
+import { readInterruptedCronJobsFromEngineState } from './libs/agentEngine/openclawInterruptedCronPreload';
 import {
   appendRoutingLedgerEntry,
   classifyNullReason,
@@ -19374,6 +19375,40 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     store = await initStore();
     profiler.measure('initStore');
     console.log('[Main] initApp: store initialized');
+
+    // [2026-11-11] 重进后的「重启打断」报错提速：引擎冷启动前直读 state 库预判。
+    // 退出应用打断在跑的 cron run 后，失败状态已持久化在本地引擎 state 库
+    // （cron_jobs.state_json），但正式对账要等「引擎冷启动 → ws 握手 → 15s 轮询」
+    // —— 用户现场实测重进后错误条 53 秒才出现（弱机 >120s 冷启动会更久）。
+    // 这里提前把「lastError 撞 interrupted」的 job 交给 reconcile 五层闸处理
+    //（幂等与正式链路同一道闸⑤：谁先落条谁赢，后到的一方被 hasErrorNotice
+    // 拦下，不会双报）。失败静默 —— 正式对账仍是权威兜底。
+    try {
+      const interruptedSnapshots = readInterruptedCronJobsFromEngineState(
+        getOpenClawEngineManager().getStateDir(),
+      );
+      if (interruptedSnapshots.length > 0) {
+        // getCoworkEngineRouter() 惰性链顺带完成 adapter + channelSessionSync 装配
+        //（reconcile 闸①的 jobId→会话归属要靠它）。链上没有 engine 启动副作用，
+        // 只是实例化与事件绑定。
+        getCoworkEngineRouter();
+      }
+      const runtimeAdapter = openClawRuntimeAdapter;
+      for (const snapshot of interruptedSnapshots) {
+        if (snapshot.lastRunAtMs === null || !runtimeAdapter) continue;
+        console.log(
+          '[CronRunStatus] startup preload: interrupted cron job found in the engine state db.',
+          `Job ${snapshot.jobId}.`,
+          `Last run ${new Date(snapshot.lastRunAtMs).toISOString()}.`,
+        );
+        runtimeAdapter.reconcileUnsurfacedInterruptedCronRun(
+          snapshot.jobId,
+          snapshot.lastRunAtMs,
+        );
+      }
+    } catch (error) {
+      console.warn('[CronRunStatus] startup preload: interrupted-run reconcile failed:', error);
+    }
 
     registerDistillationHandlers({
       refreshWorkingDirectory: refreshImSessionWorkingDirectoriesForAgent,
