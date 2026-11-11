@@ -8,7 +8,7 @@ import { checkCancelled, DistillationError, ModelHttpError } from './errors';
 import type { GenerateText } from './generation';
 import { assertModelResponseComplete } from './modelResponse';
 import { resolveDistillationModel } from './modelSelection';
-import { modelRequestThinking, modelRequestTimeoutMs } from './requestPolicy';
+import { modelRequestMaximumOutputTokens, modelRequestThinking, modelRequestTimeoutMs } from './requestPolicy';
 
 export function createDistillationModelClient(onModel: (model: string) => void): GenerateText {
   return async ({ system, input, image, signal, expectedModel, selectedModel, extractionKey, stage, maxOutputTokens }) => {
@@ -24,8 +24,8 @@ export function createDistillationModelClient(onModel: (model: string) => void):
       throw new DistillationError(DistillationErrorCode.ModelUnavailable, 'This OAuth provider requires its runtime transport');
     }
     const contextLimit = resolution.providerMetadata?.contextWindow ?? 32000;
-    const maximumOutputTokens = Math.min(DistillationLimits.ResolvedOutputTokens,
-      resolution.providerMetadata?.maxTokens ?? DistillationLimits.ModelOutputTokens);
+    const maximumOutputTokens = modelRequestMaximumOutputTokens(resolution.providerMetadata?.providerName, config.model,
+      config.apiType, resolution.providerMetadata?.maxTokens);
     const maxTokens = Math.min(maxOutputTokens ?? DistillationLimits.ModelOutputTokens, maximumOutputTokens);
     if (system.length + input.length + (maxOutputTokens ? maxTokens : 6000) > contextLimit) throw new DistillationError(DistillationErrorCode.TooLarge);
     const anthropic = config.apiType === ApiFormat.Anthropic;
