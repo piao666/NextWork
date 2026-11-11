@@ -834,6 +834,16 @@ const GENERATED_SKILL_CATALOG_PLACEHOLDER = '[generated skill catalog]';
 const SKILL_ROUTE_START_DELAY_MS = 300;
 const SKILL_ROUTE_STAGE_TIMEOUT_MS = 2000;
 
+/**
+ * surfaceCronRunTaskMessage 尾部判重的「刚落」时间窗。唤醒条 run key 缺席时
+ * （引擎 cron started 事件不带 runId 的那批，2026-11-10 会话 5f7d9d94 实锤），
+ * 同轮重复广播只能按「尾部条是多久前落的」区分：重复广播间隔秒级，任意两轮
+ * 之间至少隔一个调度周期（分钟级）。60s 是两个量级之间的分界。取大了会把
+ * 快速连续两轮（含手动重跑）误判成同轮；取小了挡不住慢半拍的重复广播。
+ * 见 surfaceCronRunTaskMessage 尾部判据处的注释（2026-11-11 会话 058d3126）。
+ */
+const CRON_WAKE_TAIL_DEDUPE_WINDOW_MS = 60_000;
+
 const escapeRegExpPattern = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /**
@@ -13338,6 +13348,11 @@ this.logAssistantModelLabel(
    * counterpart for this entry (the task was never sent in this conversation),
    * so reconciliation would otherwise drop it on the first replace after the
    * run settles.
+   *
+   * 尾部判重（同文案跳过）只认两种「真重复」形状：同一 run key 的重复广播，
+   * 或 key 缺席但尾部条是刚落下的（60s 窗口）。旧一轮遗留的同文案尾部（上一
+   * 轮没跑完就退出/被打断，终态永远没来）不再吞掉新一轮的唤醒条 —— 完整
+   * 现场与判据演进见方法体内 2026-11-11 的注释。
    */
   private surfaceCronRunTaskMessage(
     sessionId: string,
@@ -13376,7 +13391,27 @@ this.logAssistantModelLabel(
       && last.type === 'user'
       && (last.content.trim() === message || isCronPromptCoveredBy(last.content, message))
     ) {
-      return;
+      // [2026-11-11 会话 058d3126 / job 9792846d 实锤] 尾部同文案 ≠ 本轮已经落过。
+      // 上一轮（11-10 20:00）唤醒条刚落，app 就退出了，失败播报死在退出窗口 ——
+      // 会话尾部从此永远停在它身上（终态一条都没补，billing 失败不在 interrupted
+      // 对账范围，reconcile 也不管）；18 小时后下一轮（11-11 14:04）started 撞上
+      // 同文案，被这里当成重复跳过 —— 本轮没有自己的唤醒条，收尾回灌只好把上一
+      // 轮那条原地认领（内容换成本轮的、timestamp 仍停在 20:00），回复被拼进
+      // 18h 前的 turn，turn 头显示「已完成 · 18h 04m」（真实 run 只有 22 秒）。
+      // 真正的「重复」只有两种形状，命中其一才跳过：
+      // ① 尾部条与本轮是同一个 run key —— 引擎对同一次 run 重复广播 started；
+      // ② 没有 key 可比时，尾部条是**本轮刚落下的**（同轮重复广播间隔秒级，而
+      //    任意两轮之间至少隔一个调度周期，分钟级）。旧的按 runAtMs 槽位短路
+      //    曾被槽位复用坑过（2026-09-27），所以 key 缺席时只认时间不认 key。
+      // 旧轮遗留的同文案尾部（key 不同 / key 缺席且时间久远）照常落库。
+      const lastMetadata = isRecord(last.metadata) ? last.metadata : {};
+      const lastRunKeyValue = lastMetadata[OpenClawCronRunMetadataKey.SessionKey];
+      const lastRunKey = typeof lastRunKeyValue === 'string' ? lastRunKeyValue : null;
+      const sameRunKey = lastRunKey !== null && runKey !== null && lastRunKey === runKey;
+      const tailJustNow = typeof last.timestamp === 'number'
+        && Number.isFinite(last.timestamp)
+        && Date.now() - last.timestamp <= CRON_WAKE_TAIL_DEDUPE_WINDOW_MS;
+      if (sameRunKey || (lastRunKey === null && tailJustNow)) return;
     }
 
     this.store.addMessage(sessionId, {

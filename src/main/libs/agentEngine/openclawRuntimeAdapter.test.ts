@@ -7931,8 +7931,19 @@ test('started cron event surfaces the prompt again after a silent-completion tai
 
 test('started cron event still skips a repeat broadcast whose tail is the very prompt', () => {
   const prompt = '每日发送2段简短的英语对话给我，旅行，日常口语相关的';
+  // 重复广播的实形：尾部条是同一次 run 刚落下的（同 run key + 秒级时间戳）。
+  // 只按「同文案」判重的老判据见 2026-11-11 注释；现在 key 与时间缺一不可。
   const { session, store } = createReconcileStore([
-    { id: 'msg-1', type: 'user', content: prompt, timestamp: 1, metadata: { pendingScheduledTaskRun: true } },
+    {
+      id: 'msg-1',
+      type: 'user',
+      content: prompt,
+      timestamp: Date.now() - 2_000,
+      metadata: {
+        pendingScheduledTaskRun: true,
+        openclawCronRunSessionKey: 'cron:job-77:run:run-11',
+      },
+    },
   ]);
   const adapter = new OpenClawRuntimeAdapter(store, {});
   const sessionKey = 'agent:main:cron:job-77:run:run-11';
@@ -7960,6 +7971,105 @@ test('started cron event still skips a repeat broadcast whose tail is the very p
   const messages = (store.getSession(session.id) as unknown as { messages: Array<Record<string, unknown>> }).messages;
   // 尾部本来就是这条提示词 —— 同一轮重复广播，不能落第二条。
   expect(messages.filter(m => m.type === 'user' && m.content === prompt)).toHaveLength(1);
+});
+
+// 2026-11-11 客户机实锤（会话 058d3126 / job 9792846d 菜品学习）：11-10 20:00 那轮
+// 唤醒条刚落、app 就退出，billing 失败播报死在退出窗口（不在 interrupted 对账范围），
+// 会话尾部从此永远停在它身上；18 小时后（11-11 14:04）新一轮 started 撞上同文案，
+// 被旧的「尾部同文案即跳过」判重吞掉 —— 本轮没有自己的唤醒条，回复被拼进 18h 前
+// 的 turn，turn 头显示「已完成 · 18h 04m」（真实 run 只有 22 秒）。修复后：旧轮
+// 遗留的同文案尾部（key 不同 / key 缺席且时间久远）不再吞掉新一轮的唤醒条。
+test('started cron event surfaces a new wake when the tail prompt is a stale leftover from a previous interrupted round', () => {
+  const prompt = '每次推荐一个菜品，告诉我做法以及这个菜的热量是多少';
+  const EIGHTEEN_HOURS_MS = 18 * 60 * 60 * 1000;
+  // 形状一（现场原样）：旧唤醒条没有 run key（被退出打断，收尾回灌从未发生）。
+  {
+    const { session, store } = createReconcileStore([
+      {
+        id: 'msg-1',
+        type: 'user',
+        content: prompt,
+        timestamp: Date.now() - EIGHTEEN_HOURS_MS,
+        metadata: { pendingScheduledTaskRun: true },
+      },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = 'agent:main:cron:job-9792:run:run-14';
+
+    adapter.channelSessionSync = {
+      findExistingCronSessionId: vi.fn(() => session.id),
+      resolveOrCreateCronSession: vi.fn(() => session.id),
+    } as never;
+
+    adapter.handleGatewayEvent({
+      event: 'cron',
+      payload: {
+        action: 'started',
+        runId: 'run-14',
+        jobId: 'job-9792',
+        job: {
+          id: 'job-9792',
+          name: '菜品学习',
+          payload: { kind: 'agentTurn', message: prompt },
+        },
+        sessionKey,
+      },
+    });
+
+    const messages = (store.getSession(session.id) as unknown as { messages: Array<Record<string, unknown>> }).messages;
+    const surfaced = messages.filter(m => m.type === 'user' && m.content === prompt);
+    // 18h 前的遗留条不是本轮的锚点 —— 必须落新唤醒条，否则回复拼进旧 turn。
+    expect(surfaced).toHaveLength(2);
+    expect(surfaced[1].metadata).toMatchObject({
+      pendingScheduledTaskRun: true,
+      openclawCronRunSessionKey: 'cron:job-9792:run:run-14',
+    });
+  }
+  // 形状二：旧唤醒条带上一轮的 run key（收尾回灌发生过）—— key 不同照样落新条。
+  {
+    const { session, store } = createReconcileStore([
+      {
+        id: 'msg-1',
+        type: 'user',
+        content: prompt,
+        timestamp: Date.now() - EIGHTEEN_HOURS_MS,
+        metadata: {
+          pendingScheduledTaskRun: true,
+          openclawCronRunSessionKey: 'cron:job-9792:run:run-20-00',
+        },
+      },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = 'agent:main:cron:job-9792:run:run-14b';
+
+    adapter.channelSessionSync = {
+      findExistingCronSessionId: vi.fn(() => session.id),
+      resolveOrCreateCronSession: vi.fn(() => session.id),
+    } as never;
+
+    adapter.handleGatewayEvent({
+      event: 'cron',
+      payload: {
+        action: 'started',
+        runId: 'run-14b',
+        jobId: 'job-9792',
+        job: {
+          id: 'job-9792',
+          name: '菜品学习',
+          payload: { kind: 'agentTurn', message: prompt },
+        },
+        sessionKey,
+      },
+    });
+
+    const messages = (store.getSession(session.id) as unknown as { messages: Array<Record<string, unknown>> }).messages;
+    const surfaced = messages.filter(m => m.type === 'user' && m.content === prompt);
+    expect(surfaced).toHaveLength(2);
+    expect(surfaced[1].metadata).toMatchObject({
+      pendingScheduledTaskRun: true,
+      openclawCronRunSessionKey: 'cron:job-9792:run:run-14b',
+    });
+  }
 });
 
 test('delivered cron event syncs the run into its IM conversation, not a local cron session', async () => {
