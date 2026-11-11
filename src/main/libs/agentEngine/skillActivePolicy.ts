@@ -28,6 +28,7 @@ const ENV = {
   whitelistVersion: 'NEXTWORK_LAYA_ACTIVE_WHITELIST_VERSION',
   skillIdAllowlist: 'NEXTWORK_LAYA_ACTIVE_SKILL_ID_ALLOWLIST',
   minConfidence: 'NEXTWORK_LAYA_ACTIVE_MIN_CONFIDENCE',
+  minMargin: 'NEXTWORK_LAYA_ACTIVE_MIN_MARGIN',
 } as const;
 
 /**
@@ -77,6 +78,22 @@ export type SkillActivePolicy = {
    * 门控（宽松，避免误伤字段缺失的正常响应）。
    */
   minConfidence: number;
+  /**
+   * **margin 回退门**（2026-11-11 海总拍板，取代 minConfidence 作为主门控）。
+   *
+   * 为什么改用 margin： 是绝对概率，受候选数压制——3 选 1 时均匀
+   * 随机就是 0.333，实测 17 例低置信度全部落在 0.058~0.324，没有一例 ≥ 0.35。
+   * 而 margin（第一 − 第二）不受候选数影响，能区分两种低 confidence：
+   *   - c150：node-connect 0.306 / node-inspect 0.277 → margin 0.029（**瞎选**）
+   *   - c152：coding-agent 0.450 / node-inspect 0.174 → margin 0.276（**有判断力**）
+   * 两者 confidence 都很低，但只有后者该被采纳。
+   *
+   * 实测（重跑 6 例有 margin）：confidence≥0.30 只采纳 2/6（漏掉 3 个正确的），
+   * margin≥0.10 采纳 4/6（全部正确），且正确拦下 margin=0.029 的 c150。
+   *
+   * 默认 0.10；margin 缺失(null)不门控（宽松，避免误伤协议抖动）。
+   */
+  minMargin: number;
 };
 
 const parseBool = (raw: string | undefined, fallback: boolean): boolean => {
@@ -105,6 +122,12 @@ export function readSkillActivePolicy(
     skillIdAllowlist: allowlistRaw
       ? allowlistRaw.split(',').map((item) => item.trim().toLowerCase()).filter(Boolean)
       : DEFAULT_SKILL_ID_ALLOWLIST,
+    minMargin: (() => {
+      const raw = Number(env[ENV.minMargin]);
+      // 未配置 → 默认 0.10（海总拍板）；显式 0 关闭门控。
+      if (env[ENV.minMargin] === undefined || env[ENV.minMargin]?.trim() === '') return 0.1;
+      return Number.isFinite(raw) && raw >= 0 && raw <= 1 ? raw : 0.1;
+    })(),
     minConfidence: (() => {
       const raw = Number(env[ENV.minConfidence]);
       return Number.isFinite(raw) && raw > 0 && raw <= 1 ? raw : 0;

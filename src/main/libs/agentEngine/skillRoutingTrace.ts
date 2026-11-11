@@ -42,7 +42,11 @@ export type SkillRoutingTrace = {
     probabilities: Record<string, number> | null;
     ms: number | null;
     /** 非 null = 该轮回退到了 Native Stage2 的原因（含低置信门控 'low_confidence'）。 */
-    fallback_reason: LayaActiveDecisionStatus | 'low_confidence' | null;
+    /** 非 null = 该轮回退到了 Native Stage2 的原因：
+     *  - 'low_margin'（2026-11-11 主场）：margin 低于门限（模型几乎平手）；
+     *  - 'low_confidence'（兼容旧门控）；
+     *  - 其余为 Laya 决策状态（invalid/timeout/http_error 等）。 */
+    fallback_reason: LayaActiveDecisionStatus | 'low_margin' | 'low_confidence' | null;
   };
   native_stage2: {
     called: boolean;

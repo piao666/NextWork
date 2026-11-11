@@ -355,15 +355,23 @@ export async function selectActiveSkillAfterShortlist(input: {
     fetchImpl: input.fetchImpl,
   });
   const adopted = decision.status === 'valid_skill' || decision.status === 'valid_none';
-  // 低置信回退门（2026-11-10）：valid 但 confidence 低于阈值 → 不采纳，回退取
-  // Native 真实结果。conf 缺失(null)不门控；阈值默认 0 = 行为与引入前一致。
+  // margin 回退门（2026-11-11 海总拍板：改用 margin 取代 confidence 作主门控）。
+  // 为什么不是 confidence：3 选 1 时均匀随机就是 0.333，绝对概率天然上不去；
+  // margin（第一 - 第二）不受候选数影响，能区分「几乎平手」（c150 margin 0.029）
+  // 与「明显领先」（c152 margin 0.276）。margin 缺失(null)不门控（协议抖动不误伤）。
+  const lowMargin = adopted
+    && policy.minMargin > 0
+    && decision.margin !== null
+    && decision.margin < policy.minMargin;
+  // 兼容：minConfidence 仍可叠加（默认 0 = 关闭），保留给需要双门的场景。
   const lowConfidence = adopted
     && policy.minConfidence > 0
     && decision.confidence !== null
     && decision.confidence < policy.minConfidence;
+  const lowVerdict = lowMargin || lowConfidence;
   let selectedSkillId: string | null = null;
   let native: SkillRoutingTrace['native_stage2'] = { ...baseTrace.native_stage2 };
-  if (adopted && !lowConfidence) {
+  if (adopted && !lowVerdict) {
     selectedSkillId = decision.skillId;
   } else {
     // 回退纪律：采用 Native Stage2 的真实结果（其 null 即真实 null）。
@@ -383,7 +391,7 @@ export async function selectActiveSkillAfterShortlist(input: {
       margin: decision.margin,
       probabilities: decision.probabilities,
       ms: decision.latencyMs,
-      fallback_reason: (adopted && !lowConfidence) ? null : (lowConfidence ? 'low_confidence' : decision.status),
+      fallback_reason: (adopted && !lowVerdict) ? null : (lowVerdict ? (lowMargin ? 'low_margin' : 'low_confidence') : decision.status),
     },
     native_stage2: native,
     final_filter: selectedSkillId ? [selectedSkillId] : [],

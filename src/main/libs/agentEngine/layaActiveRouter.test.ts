@@ -539,3 +539,125 @@ describe('computeMargin · 领先幅度（路线 A 观测）', () => {
     expect(parsed.probabilities).toBeNull();
   });
 });
+
+describe('margin 门控 · 2026-11-11 主门控', () => {
+  const CANDIDATES = [
+    { id: 'office-docx', description: 'Word 文档' },
+    { id: 'office-xlsx', description: 'Excel 表格' },
+  ];
+
+  function makeTraceDir() {
+    const dir = mkdtempSync(join(tmpdir(), 'laya-margin-'));
+    setNativeTraceDir(dir);
+    return dir;
+  }
+
+  test('margin 低于门限 → 回退 Native（即使 confidence 很高）', async () => {
+    const dir = makeTraceDir();
+    try {
+      // 几乎平手（margin 0.02），但 confidence 0.9 很高 —— 门控必须按 margin 拦下
+      const outcome = await selectActiveSkillAfterShortlist({
+        resolveRunId: () => 'r-margin-low',
+        env: { NEXTWORK_LAYA_ACTIVE_ENDPOINT: 'https://example.test/v1/systemone', NEXTWORK_LAYA_ACTIVE_MODEL: 'xjyh-jev-test', NEXTWORK_LAYA_ACTIVE_API_KEY: 'test-key' },
+        sessionId: 'margin-test-0',
+        taskText: '把文档转成表格',
+        candidates: CANDIDATES,
+        policy: {
+          enabled: true, mode: 'active', scope: 'all', controlPercent: 50,
+          timeoutMs: 900, killSwitch: false, internalOnly: true,
+          whitelistVersion: 'v3', skillIdAllowlist: [],
+          minConfidence: 0,   // confidence 门控关闭
+          minMargin: 0.10,    // margin 门控开启
+        },
+        fetchImpl: async () => new Response(JSON.stringify({
+          answers: {
+            skill_choice: {
+              type: 'choice',
+              choice: 'office-docx',
+              confidence: 0.9,
+              none_probability: 0.05,
+              probabilities: { 'office-docx': 0.46, 'office-xlsx': 0.44, none: 0.05 },
+            },
+          },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+        runNativeStage2: async () => 'office-xlsx',
+      });
+      expect(outcome.handled).toBe(true);
+      expect(outcome.selectedSkillId).toBe('office-xlsx');   // 回退到 Native
+      expect(outcome.trace?.laya?.fallback_reason).toBe('low_margin');
+      expect(outcome.trace?.laya?.margin).toBeCloseTo(0.02, 4);
+    } finally {
+      setNativeTraceDir(undefined);
+    }
+  });
+
+  test('margin 达标 → 采纳 Laya（即使 confidence 很低）', async () => {
+    const dir = makeTraceDir();
+    try {
+      // 明显领先（margin 0.276），confidence 0.175 很低 —— 应按 margin 放行
+      const outcome = await selectActiveSkillAfterShortlist({
+        resolveRunId: () => 'r-margin-ok',
+        env: { NEXTWORK_LAYA_ACTIVE_ENDPOINT: 'https://example.test/v1/systemone', NEXTWORK_LAYA_ACTIVE_MODEL: 'xjyh-jev-test', NEXTWORK_LAYA_ACTIVE_API_KEY: 'test-key' },
+        sessionId: 'margin-test-1',
+        taskText: '写个 ETL 脚本',
+        candidates: CANDIDATES,
+        policy: {
+          enabled: true, mode: 'active', scope: 'all', controlPercent: 50,
+          timeoutMs: 900, killSwitch: false, internalOnly: true,
+          whitelistVersion: 'v3', skillIdAllowlist: [],
+          minConfidence: 0,
+          minMargin: 0.10,
+        },
+        fetchImpl: async () => new Response(JSON.stringify({
+          answers: {
+            skill_choice: {
+              type: 'choice',
+              choice: 'office-docx',
+              confidence: 0.175,
+              none_probability: 0.376,
+              probabilities: { 'office-docx': 0.450, 'office-xlsx': 0.174, none: 0.376 },
+            },
+          },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+        runNativeStage2: async () => 'office-xlsx',
+      });
+      expect(outcome.handled).toBe(true);
+      expect(outcome.selectedSkillId).toBe('office-docx');   // 采纳 Laya
+      expect(outcome.trace?.laya?.fallback_reason).toBeNull();
+      expect(outcome.trace?.laya?.margin).toBeCloseTo(0.276, 4);
+    } finally {
+      setNativeTraceDir(undefined);
+    }
+  });
+
+  test('margin 缺失(null) → 不门控（宽松，避免协议抖动误伤）', async () => {
+    const dir = makeTraceDir();
+    try {
+      const outcome = await selectActiveSkillAfterShortlist({
+        resolveRunId: () => 'r-margin-null',
+        env: { NEXTWORK_LAYA_ACTIVE_ENDPOINT: 'https://example.test/v1/systemone', NEXTWORK_LAYA_ACTIVE_MODEL: 'xjyh-jev-test', NEXTWORK_LAYA_ACTIVE_API_KEY: 'test-key' },
+        sessionId: 'margin-test-2',
+        taskText: '整理文档',
+        candidates: CANDIDATES,
+        policy: {
+          enabled: true, mode: 'active', scope: 'all', controlPercent: 50,
+          timeoutMs: 900, killSwitch: false, internalOnly: true,
+          whitelistVersion: 'v3', skillIdAllowlist: [],
+          minConfidence: 0,
+          minMargin: 0.10,
+        },
+        fetchImpl: async () => new Response(JSON.stringify({
+          answers: {
+            skill_choice: { type: 'choice', choice: 'office-docx', confidence: 0.5 },
+          },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+        runNativeStage2: async () => 'office-xlsx',
+      });
+      expect(outcome.handled).toBe(true);
+      expect(outcome.selectedSkillId).toBe('office-docx');   // 不门控，采纳
+      expect(outcome.trace?.laya?.margin).toBeNull();
+    } finally {
+      setNativeTraceDir(undefined);
+    }
+  });
+});
