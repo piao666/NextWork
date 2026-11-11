@@ -287,6 +287,7 @@ import {
 } from './libs/agentEngine/clarifyGate';
 import {
   isAutoFailoverEnabled,
+  isMediumPoolGroup,
   isMediumRouteAllowed,
   isMediumRouteEnabled,
   isRetiredServerModelRef,
@@ -318,14 +319,6 @@ import {
 } from './libs/agentEngine/directCoworkClassifyRules';
 import { decideL3, L3_POLICY_VERSION } from './libs/agentEngine/directCoworkL3Rules';
 import {
-  classifyDirectByLayaChain,
-  isL2ShadowRaceEnabled,
-  readL2LayaFallbackModel,
-  readL2LayaTimeoutMs,
-  resolveL2ChainMode,
-  settleShadowRaceTrace,
-} from './libs/agentEngine/layaTierChain';
-import {
   decideLegacyTurnTier,
   LEGACY_COMPUTE_MODES,
   LEGACY_LIVE_MODES,
@@ -345,6 +338,14 @@ import {
   type IntentDimension,
   resolveDimensionForClassification,
 } from './libs/agentEngine/intentModelRouting';
+import {
+  classifyDirectByLayaChain,
+  isL2ShadowRaceEnabled,
+  readL2LayaFallbackModel,
+  readL2LayaTimeoutMs,
+  resolveL2ChainMode,
+  settleShadowRaceTrace,
+} from './libs/agentEngine/layaTierChain';
 import {
   appendRoutingLedgerEntry,
   classifyNullReason,
@@ -4805,13 +4806,22 @@ const getAutoFailoverAvailableModelIds = (): ReadonlySet<string> | null => {
 };
 
 /**
- * 主力模型池（平台 `group='2'`，2026-11-11 海总拍板）。
+ * 主力模型池（平台 `group='2'` 为主，2026-11-11 海总拍板）。
  *
  * **为什么需要**：Medium 轮原来 `effectiveModel = currentModel`（agent 默认模型），
  * 完全不参与模型选择——「按类别动态选模型」在 medium 档是缺的（实测 5 个真实任务
  * 里 4 个 medium 全跑默认 qwen3.7-max）。产品 UI 的三档模型池来自平台 group 字段
- * （group=3 顶级 / group=2 主力 / group=1 极速），这里取 group=2 的实时清单，
+ * （group=3 顶级 / group=2 主力 / group=1 极速），这里取主力池的实时清单，
  * 再按 category 维度在池内重排选 head（写作→擅长写作的模型、代码→擅长代码的模型）。
+ *
+ * **为什么要并上 group=1（2026-11-11 扩充）**：平台 group=2 只有 4 个模型，
+ * 而 glm-5.1 在 8/9 个评分维度都是池内最高——「按类别」实际退化成「恒选
+ * glm-5.1」（实测 9/10 类如此），类别只影响日志里的 dim= 标签。极速档里有
+ * `deepseek-v4-flash-0731` 这类 reasoning 79.7 / knowledge 61.2 / math 80.0
+ * 的模型，纳入后 reasoning/knowledge/math 维度才真正分化。
+ *
+ * **为什么排除 group=3**：顶级模型留给 complex 轮的 strong 链（升档语义），
+ * medium 轮升到顶级会与 complex 轮选出的模型重合，档位失去区分度。
  *
  * 实时数据源：与 `getAutoFailoverAvailableModelIds` 同一次 `getAllServerModelMetadata`
  * 快照，两个视图永不打架。池为空（平台没配 group）→ 返回空数组，medium 不换模型。
@@ -4820,14 +4830,15 @@ let mediumPoolLogged = false;
 
 const getMediumPoolModelIds = (): readonly string[] => {
   const pool = getAllServerModelMetadata()
-    .filter(model => String(model.group ?? '').trim() === '2')
+    // 主力(group=2) ∪ 极速(group=1)：见上方「为什么要并上 group=1」。
+    .filter(model => isMediumPoolGroup(model.group))
     .map(model => model.modelId);
   // 诊断：medium 池是「平台 group 数据」与「medium 路由」之间的唯一接点，
-  // 池为空 = 平台没配 group=2（medium 不换模型，安全回退）。首次解析时打一行，
+  // 池为空 = 平台没配 group（medium 不换模型，安全回退）。首次解析时打一行，
   // 便于从 main 日志直接确认平台数据是否到位。
   if (!mediumPoolLogged) {
     mediumPoolLogged = true;
-    console.log(`[CoworkDirect] medium-pool resolved: ${pool.length} models (group=2)${pool.length ? ` → ${pool.join(', ')}` : ' — medium route disabled (empty pool)'}`);
+    console.log(`[CoworkDirect] medium-pool resolved: ${pool.length} models (group=2|1)${pool.length ? ` → ${pool.join(', ')}` : ' — medium route disabled (empty pool)'}`);
   }
   return pool;
 };
@@ -4869,6 +4880,12 @@ const getCoworkEngineRouter = () => {
           getAutoFailoverAvailableModelIds: () => getAutoFailoverAvailableModelIds(),
           // 2026-11-11（海总拍板）：medium 轮按 category 维度路由到主力池。
           getMediumPoolModelIds: () => getMediumPoolModelIds(),
+          // 2026-11-11：agent 表没配 model 时，台账 effectiveModel 回退到
+          // 应用级默认（config 的 agents.defaults.model.primary）——simple 轮
+          // 原本写空串，「到底跑在哪个模型上」查不出来。
+          // 返回带 provider 段的完整 ref：adapter 会再过一次 normalizeModelRef，
+          // 与 modelOverride 同形态，isSessionModelUserPicked 的比对才不会误判。
+          getDefaultModelRef: () => resolveDefaultAgentModelRef(),
           getVisionCapableModelIds: () => getVisionCapableModelIds(),
           onGatewayClientReady: () => {
             const replay = trackConfigSync(openClawConfigApplyQueue.then(() => {
@@ -13464,6 +13481,10 @@ if (sessionAgentId !== 'main') {
         || resolveDefaultAgentModelRef();
       const userPickedModel = Boolean(requestModelOverride) && requestModelOverride !== agentDefaultModelRef;
       let directRouteUpgraded = false;
+      // medium 路由（2026-11-11）：medium 轮在 group=2 主力池内换模型。台账的
+      // tierEffective 必须据此写 'medium' —— 池内模型可能恰好在 strong 链上
+      // （glm-5.1），按名字反查会把这轮误记成「申请 default 却升成 strong」。
+      let directMediumRouteApplied = false;
       let directRouteVia: 'direct-route' | 'null-fallback' | 'long-task-shape' | 'l1-tier-floor' = 'direct-route';
       // B3：L3 判决要写进台账，而台账写入在升档块之外，所以声明提到块外；
       // 升档块没跑（手选模型 / 路由关闭）时保持 null，不写 L3 字段。
@@ -13625,6 +13646,7 @@ if (sessionAgentId !== 'main') {
             ) {
               const mediumFrom = turnModelId;
               turnModelId = mediumTarget;
+              directMediumRouteApplied = true;
               console.log(
                 `[CoworkDirect] medium-route #${requestId} session=${sessionId} ` +
                 `${mediumFrom || '(default)'} → ${mediumTarget}` +
@@ -13732,7 +13754,9 @@ if (sessionAgentId !== 'main') {
                 // 抢占（枚举在引擎侧才有），升档成功 → null。
                 upgradeBlockedReason: directRouteUpgraded ? null : directBlockedReason,
                 // B4/F5：实际执行模型的档位 —— 与 tier（申请侧旧字段）分开。
-                tierEffective: resolveTierEffective(turnModelId),
+                // medium 路由换到的模型可能恰好在 strong 链上（glm-5.1），
+                // 显式写 'medium'，避免按名字反查把 default 轮误记成 strong。
+                tierEffective: resolveTierEffective(turnModelId, directMediumRouteApplied),
                 // B5 补口（缺陷 1）：direct 轮的模型恒经 resolveDirectModel 解析
                 //（手选/会话 override → agent 默认），升档时 turnModelId 已是目标、
                 // 未升时即基线——它就是实际执行模型，直接落 effectiveModel。

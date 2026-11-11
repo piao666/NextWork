@@ -15,17 +15,17 @@ import { afterEach, beforeEach, describe, expect, test } from 'vitest';
  *   own numbers.
  */
 import {
-  L2_CHAIN_POLICY_VERSION,
-  ROUTING_POLICY_VERSION,
   appendRoutingLedgerEntry,
   capUpgradeTrail,
   classifyNullReason,
   closeRoutingLedger,
   initRoutingLedger,
+  L2_CHAIN_POLICY_VERSION,
   readLastRoutingVerdictBySession,
   readRecentRoutingLedgerBySession,
   resetRoutingLedgerForTest,
   resolveTierEffective,
+  ROUTING_POLICY_VERSION,
   type RoutingLedgerEntry,
 } from './routingLedger';
 
@@ -300,6 +300,16 @@ describe('resolveTierEffective · B4/F5 实际执行档位', () => {
     expect(resolveTierEffective('')).toBe('unknown');
     expect(resolveTierEffective(null)).toBe('unknown');
     expect(resolveTierEffective(undefined)).toBe('unknown');
+  });
+
+  test('medium 路由生效 → 即使模型在 strong 链也记 medium（不按名字误判）', () => {
+    // glm-5.1 既在 group=2 主力池又恰好在 strong 链上：medium 轮选到它时，
+    // 按名字反查会误记 strong（等于「申请 default 却升成 strong」），污染统计。
+    expect(resolveTierEffective('glm-5.1', true)).toBe('medium');
+    expect(resolveTierEffective('glm-5.1', false)).toBe('strong');
+    // 反向护栏：medium 路由未生效时不得凭空产生 medium 档，链籍照旧。
+    expect(resolveTierEffective('qwen3.5-plus', false)).toBe('default');
+    expect(resolveTierEffective(null, false)).toBe('unknown');
   });
 });
 

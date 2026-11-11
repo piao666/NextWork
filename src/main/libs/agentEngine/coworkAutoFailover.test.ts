@@ -4,6 +4,7 @@ import {
   AUTO_FAILOVER_CANDIDATE_CHAINS,
   isAutoFailoverEligibleError,
   isAutoFailoverEnabled,
+  isMediumPoolGroup,
   isMediumRouteAllowed,
   isMediumRouteEnabled,
   isStrongTierUpgradeAllowed,
@@ -541,5 +542,36 @@ describe('medium 轮主力池路由', () => {
   test('方向闸：当前模型已下架 → 必须换掉', () => {
     const live = new Set(['qwen3.6-plus']);
     expect(isMediumRouteAllowed('retired-model', 'qwen3.6-plus', MEDIUM_POOL, null, live)).toBe(true);
+  });
+
+  test('池分组：主力(group=2) ∪ 极速(group=1) 入池，顶级(group=3) 排除', () => {
+    // 2026-11-11 扩充：group=2 只有 4 个模型，glm-5.1 在 8/9 维度通吃，
+    // 「按类别」退化成恒定。极速档并入后 reasoning/knowledge/math 才能分化。
+    expect(isMediumPoolGroup('2')).toBe(true);
+    expect(isMediumPoolGroup('1')).toBe(true);
+    // 平台字段可能是数字（group 未强类型化）→ 归一化后同判
+    expect(isMediumPoolGroup(2)).toBe(true);
+    expect(isMediumPoolGroup(1)).toBe(true);
+    expect(isMediumPoolGroup(' 2 ')).toBe(true);
+    // 顶级留给 complex 轮的 strong 链；未分组/非法值一律排除
+    expect(isMediumPoolGroup('3')).toBe(false);
+    expect(isMediumPoolGroup(3)).toBe(false);
+    expect(isMediumPoolGroup('0')).toBe(false);
+    expect(isMediumPoolGroup('')).toBe(false);
+    expect(isMediumPoolGroup(null)).toBe(false);
+    expect(isMediumPoolGroup(undefined)).toBe(false);
+  });
+
+  test('扩充效果：极速档模型在 reasoning/knowledge/math 顶掉 glm-5.1', () => {
+    // deepseek 系 reasoning 79.7 / knowledge 61.2 / math 80.0 均高于
+    // glm-5.1（62.9 / 55.0 / 64.1）——这三个维度不再恒选 glm-5.1。
+    const expanded = [...MEDIUM_POOL, 'deepseek-v4.1-flash-1017', 'deepseek-v4-flash-0731'];
+    expect(resolveMediumTierModel(expanded, null, 'reasoning')).toMatch(/^deepseek-/);
+    expect(resolveMediumTierModel(expanded, null, 'knowledge')).toMatch(/^deepseek-/);
+    expect(resolveMediumTierModel(expanded, null, 'math')).toMatch(/^deepseek-/);
+    // 反向护栏：code/agent 维度仍是 glm-5.1（极速档在该维度没有更高分），
+    // 扩充不能变成「所有维度都换模型」。
+    expect(resolveMediumTierModel(expanded, null, 'code')).toBe('glm-5.1');
+    expect(resolveMediumTierModel(expanded, null, 'agent')).toBe('glm-5.1');
   });
 });

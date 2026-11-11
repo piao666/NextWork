@@ -197,8 +197,14 @@ export type RoutingLedgerEntry = {
    *  B5 之前是申请语义 / 之后写实际执行）和 `tierRequested`（合并层申请值）
    *  三者分开：申请了没升成的轮，tierRequested=strong 而这里=default。
    *  模型不在两张链内 → 'unknown'；不允许拿 upgradeApplied===true 推断
-   *  （强链成员被手选时 upgradeApplied=false 但实际跑的就是 strong 档模型）。 */
-  tierEffective?: 'strong' | 'default' | 'unknown';
+   *  （强链成员被手选时 upgradeApplied=false 但实际跑的就是 strong 档模型）。
+   *
+   *  `'medium'`（2026-11-11 medium 路由）：medium 轮改为在平台 group=2 主力池内
+   *  按维度重排选模型，选出的模型**可能恰好在 strong 链上**（glm-5.1 就是）。
+   *  按名字反查会把这轮误记成 strong（等于「申请 default 却升成 strong」），
+   *  污染「申请了没升成」的统计。故 medium 路由生效时**显式**写 'medium'，
+   *  不靠名字推断 —— 与设计 §8.2「禁止按名字猜测链籍」的取向一致。 */
+  tierEffective?: 'strong' | 'medium' | 'default' | 'unknown';
   /** B5 补口（台账三字段方案缺陷 1B）：本轮**实际执行模型名**（应用侧解析口径）。
    *  tierEffective 是按链籍推导的档位——链表改版后旧行会被新代码重新解读；
    *  这个字段记原始模型名，事后才能重算 / 回答「当时到底跑在哪个模型上」。
@@ -310,8 +316,17 @@ export function capUpgradeTrail(trail: RoutingLedgerUpgrade[]): RoutingLedgerUpg
  * B4/F5：实际执行模型的档位口径。强/default 两链之外的引用（海外 id、
  * 网关前缀形态、手选映射前的原始名）一律 'unknown' —— 设计 §8.2 明确禁止
  * 用 upgradeApplied 反推，也不允许按名字猜测链籍。
+ *
+ * `mediumRouteApplied`（2026-11-11）：medium 轮在平台 group=2 主力池内按维度
+ * 重排选模型，选出的模型可能恰好在 strong 链上（glm-5.1 就是）。这类轮的执行
+ * 档位是 medium 而不是 strong——按名字反查会误记成「申请 default 却升成 strong」。
+ * 调用方必须显式传本轮的 medium 路由结果，函数不做名字推断。
  */
-export function resolveTierEffective(effectiveModel: string | null | undefined): 'strong' | 'default' | 'unknown' {
+export function resolveTierEffective(
+  effectiveModel: string | null | undefined,
+  mediumRouteApplied = false,
+): 'strong' | 'medium' | 'default' | 'unknown' {
+  if (mediumRouteApplied) return 'medium';
   if (!effectiveModel) return 'unknown';
   const strong = AUTO_FAILOVER_CANDIDATE_CHAINS.strong.map(normalizeModelIdForFailover);
   const def = AUTO_FAILOVER_CANDIDATE_CHAINS.default.map(normalizeModelIdForFailover);

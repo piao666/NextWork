@@ -451,6 +451,27 @@ export function isMediumRouteEnabled(env: NodeJS.ProcessEnv = process.env): bool
 }
 
 /**
+ * 平台 `group` 字段是否属于 medium 主力池：**主力(group=2) ∪ 极速(group=1)**。
+ *
+ * **为什么并上 group=1**（2026-11-11 扩充）：平台 group=2 只有 4 个模型，而
+ * glm-5.1 在 8/9 个评分维度都是池内最高——「按类别」实际退化成「恒选 glm-5.1」
+ * （实测 9/10 类如此）。极速档里有 `deepseek-v4-flash-0731` 这类
+ * reasoning 79.7 / knowledge 61.2 / math 80.0 的模型，纳入后
+ * reasoning/knowledge/math 三个维度才真正分化。
+ *
+ * **为什么排除 group=3**：顶级模型留给 complex 轮的 strong 链（升档语义），
+ * medium 轮升到顶级会与 complex 轮选出的模型重合，档位失去区分度。
+ *
+ * 抽成纯函数是为了让「哪些 group 进池」这条语义有测试锚定——它决定整个
+ * medium 路由的候选面，改错了只会静默退化（池里模型少几个，维度 head 全塌到
+ * 同一个模型），不会有任何报错。
+ */
+export function isMediumPoolGroup(group: unknown): boolean {
+  const normalized = String(group ?? '').trim();
+  return normalized === '2' || normalized === '1';
+}
+
+/**
  * 在「主力模型池」内按维度重排后取 head。
  *
  * 与 `resolveStrongTierModel` 同构：先按维度重排，再在新链上做目录过滤

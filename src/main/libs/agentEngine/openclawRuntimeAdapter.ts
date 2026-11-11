@@ -259,15 +259,6 @@ import {
 } from './directCoworkClassify';
 import type { ValidComplexity } from './directCoworkClassifyContract';
 import {
-  classifyDirectByLayaChain,
-  isL2ShadowRaceEnabled,
-  readL2LayaFallbackModel,
-  readL2LayaTimeoutMs,
-  resolveL2ChainMode,
-  settleShadowRaceTrace,
-  type L2ChainResult,
-} from './layaTierChain';
-import {
   type ClassificationRuleHit,
   isLongTaskShaped,
   isShortAnaphoraShaped,
@@ -318,6 +309,15 @@ import { buildShadowStateAndQuestions } from './layaShadow/shadowInputBuilder';
 // single-function import keeps the adapter's touch surface to one symbol;
 // the observer never writes back to any routing variable.
 import { enqueueShadowSnapshot } from './layaShadow/shadowObserver';
+import {
+  classifyDirectByLayaChain,
+  isL2ShadowRaceEnabled,
+  type L2ChainResult,
+  readL2LayaFallbackModel,
+  readL2LayaTimeoutMs,
+  resolveL2ChainMode,
+  settleShadowRaceTrace,
+} from './layaTierChain';
 import { buildMediaGenerationTurnInstruction } from './mediaGenerationTurnInstruction';
 import { OpenClawApprovalController } from './openclawApprovalController';
 import {
@@ -1021,6 +1021,13 @@ type OpenClawRuntimeAdapterOptions = {
    *  `getAllServerModelMetadata` 快照，两个视图永不打架；空数组 = 平台没配
    *  group，medium 不换模型（回退到修复前行为）。 */
   getMediumPoolModelIds?: () => readonly string[];
+  /** 应用级默认模型（`lobsterai-server/<id>` 形态，2026-11-11）。
+   *  agent 表没配 model 时（新装 / 未自定义），OpenClaw 实际执行的就是它；
+   *  `resolveAgentDefaultModelRef` 拿不到 → 台账 `effectiveModel` 写空串，
+   *  事后无法回答「这轮到底跑在哪个模型上」。注入 main.ts 的
+   *  `resolveDefaultAgentModelRef`（与 OpenClaw config 的
+   *  `agents.defaults.model.primary` 同源）。 */
+  getDefaultModelRef?: () => string;
   /** Live catalog of server models that can READ images (short ids, generation
    * models and the text-only reverse whitelist already excluded); null when no
    * snapshot is loaded. An auto turn carrying images is routed onto one of
@@ -6090,7 +6097,14 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   private resolveAgentDefaultModelRef(session: CoworkSession): string {
     const agent = this.store.getAgent(session.agentId || 'main') as Agent | null;
     const rawModel = agent?.model?.trim() ?? '';
-    return rawModel ? this.normalizeModelRef(rawModel) : '';
+    if (rawModel) return this.normalizeModelRef(rawModel);
+    // 2026-11-11：agent 表没配 model 时，OpenClaw 实际执行的是应用级默认
+    //（config 的 agents.defaults.model.primary）。不回退这一层，台账
+    // effectiveModel 就是空串——simple 轮「到底跑在哪个模型上」查不出来。
+    // 必须走同一个 normalizeModelRef：本方法还被 isSessionModelUserPicked
+    // 用来与 modelOverride 比对，两条分支的形态必须一致，否则「没手选」会被
+    // 误判成「手选」而拦死路由。
+    return this.normalizeModelRef(this.options.getDefaultModelRef?.()?.trim() ?? '');
   }
 
   /**
@@ -9652,6 +9666,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // flip tiers per message). classifyDirectComplexity never rejects, so
     // this await cannot throw.
     let effectiveModel = currentModel;
+    // medium 路由（2026-11-11）：medium 轮在 group=2 主力池内换模型。台账的
+    // tierEffective 必须据此写 'medium' —— 池内模型可能恰好在 strong 链上
+    // （glm-5.1），按名字反查会把这轮误记成「申请 default 却升成 strong」。
+    let mediumRouteApplied = false;
 
     // Vision route (2026-09-22 user request: "auto 模式贴图要自动切到能读图
     // 的模型，不该提示模型看不懂图"). The tier chains are ranked on TEXT
@@ -9966,6 +9984,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
               + ` dim=${classifyDimension ?? 'none'}`,
             );
             effectiveModel = mediumTarget;
+            mediumRouteApplied = true;
           }
         }
       }
@@ -10076,7 +10095,9 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         // 旧两枚兜底（direction-gate/no-target）—— 两侧走同一合并表，展开后的
         // 值不会落回旧口径。
         upgradeBlockedReason,
-        tierEffective: resolveTierEffective(effectiveModel),
+        // medium 路由换到的模型可能恰好在 strong 链上（glm-5.1），显式写
+        // 'medium'，避免按名字反查把 default 轮误记成 strong。
+        tierEffective: resolveTierEffective(effectiveModel, mediumRouteApplied),
         // B5 补口（台账三字段方案缺陷 1）：无显式选模的轮 currentModel 为空，
         // effectiveModel 拿不到 → tierEffective 恒 unknown；而这类轮的真实执行
         // 模型来自引擎配置的 agents.defaults.model（本 build 的 agent 默认）。
