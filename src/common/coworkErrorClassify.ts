@@ -139,8 +139,11 @@ export const CoworkErrorI18nKey = {
    * （PreparedModelRuntimeOwnerNotPublishedError，见
    * openclaw/src/agents/prepared-model-runtime-lease.ts）：插件世代
    * （plugin generation）在准备模型期间被换掉 —— 配置同步、装/卸插件、引擎
-   * 重载都会触发，这一轮因此被拒绝。属于可自愈的瞬时失败，**不是**用户的
-   * 模型/额度/网络问题，所以不能落进 coworkErrorUnknown 那句「请检查模型配置」。
+   * 重载、以及**系统从睡眠唤醒后的 host-thaw 渠道重启**（1111 诊断包
+   * 2e712cff 04:26 实锤：机器唤醒 27 秒内在跑轮被作废）都会触发，这一轮
+   * 因此被拒绝。错误串本身不含成因证据，分类层无从分辨是哪种——文案只能
+   * 把成因并列。属于可自愈的瞬时失败，**不是**用户的模型/额度/网络问题，
+   * 所以不能落进 coworkErrorUnknown 那句「请检查模型配置」。
    */
   RuntimeReloaded: 'coworkErrorRuntimeReloaded',
   /**

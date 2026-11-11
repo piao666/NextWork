@@ -327,7 +327,12 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // 2026-10-12 前缺这一条时，「娱乐新闻」那条 10 分钟任务被 mcp 热重载的
     // `bundle-mcp runtime disposed` 掐死，flush 落库的就是
     // `coworkErrorRuntimeReloaded` 这串名字，对话页因此什么都不显示。
-    coworkErrorRuntimeReloaded: '刚更新了配置或插件，AI 引擎重启了一下，这一轮被中断。稍后会自动重试，无需操作。',
+    // [2026-11-11 W1-4] 1111 诊断包 2e712cff（04:26）实锤第三种触发：机器从睡眠
+    // 唤醒 → 引擎 host-thaw 重启渠道 → 插件世代翻转 → 在跑轮被作废。原文案
+    // 断言「更新了配置或插件」在睡眠场景是谎话——错误串本身（PreparedModelRuntime
+    // OwnerNotPublishedError）不含成因证据，分类层无从分辨，所以把成因并列写进
+    // 文案。语义红线不动：仍是「可自愈 + 用户不必操作」。
+    coworkErrorRuntimeReloaded: '刚更新了配置或插件，或系统刚从睡眠唤醒，AI 引擎重启了一下，这一轮被中断。稍后会自动重试，无需操作。',
     coworkErrorCronRunInterruptedByRestart: '应用重启导致这次任务被中断，没有产生结果。重新运行一次即可。',
     // 投递阶段的目标渠道没启用：任务**已经跑完、正文也落进会话了**，只有「发到渠道」
     // 这一步失败（引擎原文 `Unsupported channel: dingtalk-connector`，2026-10-19 现场）。
@@ -1018,7 +1023,7 @@ browserCredentialApprovalHeader: 'Saved login',
     // can't match it, so the error banner never shows (see the ⚠️ on the Chinese
     // coworkErrorAuthMissing entry).
     coworkErrorRuntimeReloaded:
-      'The AI engine restarted after a configuration or plugin update, so this run was interrupted. It will retry automatically — no action needed.',
+      'The AI engine restarted after a configuration or plugin update, or after the system woke from sleep, so this run was interrupted. It will retry automatically — no action needed.',
     coworkErrorCronRunInterruptedByRestart: 'The app restarted while this task was running, so it was interrupted and produced no result. Just run it again.',
     // Delivery-stage channel unavailable: the task DID run to completion and its reply
     // is already in the conversation — only "send it to the channel" failed.

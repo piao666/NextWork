@@ -2522,7 +2522,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // 我做什么」。**语义一个字没改**：仍是「可自愈 + 用户不必操作」，其余出口的
     // 判据（isSelfHealingCronRunError 挂起 cron 失败）就压在这层语义上，
     // 别顺手把「自动重试」这半句改没。
-    coworkErrorRuntimeReloaded: '刚更新了配置或插件，AI 引擎重启了一下，这一轮被中断。稍后会自动重试，无需操作。',
+    // [2026-11-11 W1-4] 与 main/i18n 同步加了「或系统刚从睡眠唤醒」成因（1111 诊断
+    // 包 04:26 实锤：host-thaw 唤醒渠道重启也会世代翻转杀轮）。两份中文文案必须
+    // 一字不差（main 侧 t() 缺词条会落 key 字面量）。
+    coworkErrorRuntimeReloaded: '刚更新了配置或插件，或系统刚从睡眠唤醒，AI 引擎重启了一下，这一轮被中断。稍后会自动重试，无需操作。',
     coworkErrorCronRunInterruptedByRestart: '应用重启导致这次任务被中断，没有产生结果。重新运行一次即可。',
     // 投递阶段的目标渠道没启用：任务**已经跑完、正文也落进会话了**，只有「发到渠道」
     // 这一步失败（引擎原文 `Unsupported channel: dingtalk-connector`，2026-10-19 现场）。
@@ -7048,8 +7051,9 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkErrorSessionFileLocked: 'A task is still running in this conversation. New messages are temporarily unavailable and will be restored automatically when the task finishes.',
     // 中文段同步改过（2026-09-28 测试反馈原句绕口）：对齐「AI 引擎重启 / 这一轮被
     // 中断 / 会自动重试、无需操作」这层语义，别再回来翻回 "model runtime"。
+    // [2026-11-11 W1-4] 与中文段同步补 "system woke from sleep" 成因。
     coworkErrorRuntimeReloaded:
-      'The AI engine restarted after a configuration or plugin update, so this run was interrupted. It will retry automatically — no action needed.',
+      'The AI engine restarted after a configuration or plugin update, or after the system woke from sleep, so this run was interrupted. It will retry automatically — no action needed.',
     coworkErrorCronRunInterruptedByRestart: 'The app restarted while this task was running, so it was interrupted and produced no result. Just run it again.',
     // Delivery-stage channel unavailable: the task DID run to completion and its reply
     // is already in the conversation — only "send it to the channel" failed.
