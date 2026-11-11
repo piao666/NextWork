@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, test } from 'vitest';
 
 const source = readFileSync(new URL('./IMSettings.tsx', import.meta.url), 'utf8');
+const settingsSource = readFileSync(new URL('../Settings.tsx', import.meta.url), 'utf8');
 const styles = readFileSync(new URL('./IMSettings.css', import.meta.url), 'utf8');
 const compactStyles = styles.slice(styles.indexOf('@container im-settings'));
 const headerSource = source.slice(
@@ -15,15 +16,22 @@ const connectivityButtonSource = source.slice(
 );
 
 describe('responsive IM settings layout', () => {
-  test('uses the IM pane width to move platform navigation above the content', () => {
+  test('uses the IM pane width to keep platform navigation beside the content', () => {
     expect(source).toContain("import './IMSettings.css'");
-    expect(styles).toContain('container: im-settings / inline-size');
-    expect(styles).toContain('grid-template-columns: 11rem minmax(0, 1fr)');
-    expect(compactStyles).toContain('@container im-settings (max-width: 40rem)');
-    expect(compactStyles).toMatch(/\.im-settings-platform-list\s*\{[^}]*grid-column: 1 \/ -1;[^}]*grid-row: 1;[^}]*grid-template-columns: repeat\(auto-fit, minmax\(8\.5rem, 1fr\)\)/);
-    expect(compactStyles).toMatch(/\.im-settings-content\s*\{[^}]*grid-column: 1 \/ -1;[^}]*grid-row: 2;/);
+    expect(styles).toMatch(/\.im-settings-container\s*\{[^}]*container: im-settings \/ inline-size/);
+    expect(styles).not.toMatch(/\.im-settings-layout\s*\{[^}]*container: im-settings \/ inline-size/);
+    expect(source).toContain('className="im-settings-container h-full min-h-0 min-w-0"');
+    expect(styles).toContain('grid-template-columns: 161px minmax(0, 1fr)');
+    expect(styles).toContain('gap: 24px');
+    expect(compactStyles).toContain('@container im-settings (max-width: 540px)');
+    expect(compactStyles).toMatch(/\.im-settings-layout\s*\{[^}]*grid-template-columns: 44px minmax\(0, 1fr\)/);
+    expect(compactStyles).toMatch(/\.im-settings-platform-list\s*\{[^}]*grid-column: 1;[^}]*grid-row: 1;[^}]*grid-template-columns: 44px/);
+    expect(compactStyles).toMatch(/\.im-settings-content\s*\{[^}]*grid-column: 2;[^}]*grid-row: 1;/);
     expect(source).not.toContain('w-44 flex-shrink-0 space-y-1.5');
     expect(source).toContain('im-settings-content min-h-0 min-w-0');
+    expect(styles).toMatch(/\.im-settings-content\s*\{[^}]*width: 100%;/);
+    expect(styles).toMatch(/\.im-settings-account-card\s*\{[^}]*width: 100%;/);
+    expect(compactStyles).toMatch(/\.im-settings-layout::after\s*\{[^}]*left: 56px;[^}]*width: 1px;[^}]*background: #eaebef;/);
   });
 
   test('wraps according to the settings pane width rather than the viewport', () => {
@@ -41,13 +49,40 @@ describe('responsive IM settings layout', () => {
   });
 
   test('wraps actions and bounds long scan labels to the pane width', () => {
-    expect(headerSource).toContain('className="im-settings-header-actions ml-auto flex max-w-full flex-wrap items-center justify-end gap-2"');
-    expect(headerSource).toMatch(/<button[\s\S]*?className="inline-flex max-w-full shrink-0 items-center whitespace-normal /);
+    expect(headerSource).toContain('className="im-settings-header-controls ml-auto flex items-center"');
+    expect(headerSource).toContain('className="im-settings-header-actions flex max-w-full flex-wrap items-center justify-end gap-2"');
+    expect(headerSource).toMatch(/<button[\s\S]*?className="im-settings-action inline-flex max-w-full shrink-0 items-center whitespace-normal /);
   });
 
-  test('aligns both compact actions on one row instead of a right-aligned stack', () => {
-    expect(compactStyles).toMatch(/\.im-settings-header\s*\{[^}]*flex-direction: column;[^}]*align-items: stretch;/);
-    expect(compactStyles).toMatch(/\.im-settings-header-actions\s*\{[^}]*display: grid;[^}]*grid-template-columns: repeat\(2, minmax\(0, 1fr\)\);[^}]*align-items: stretch;[^}]*margin-left: 0;/);
+  test('uses icon-only compact actions and hides platform labels', () => {
+    expect(compactStyles).toMatch(/\.im-settings-platform-label\s*\{[^}]*display: none;/);
+    expect(compactStyles).toMatch(/\.im-settings-header-controls > \.im-settings-header-actions\s*\{[^}]*display: flex;[^}]*gap: 10px;/);
+    expect(compactStyles).toMatch(/\.im-settings-header-controls \.im-settings-header-actions \.im-settings-action\s*\{[^}]*width: 20px;[^}]*height: 20px;/);
+    expect(compactStyles).toMatch(/\.im-settings-action-label\s*\{[^}]*display: none;/);
+  });
+
+  test('shows design tooltips for the compact header actions', () => {
+    expect(source).toContain("import Tooltip, { TooltipAppearance, TooltipPosition } from '../ui/Tooltip'");
+    expect(headerSource.match(/<Tooltip/g)).toHaveLength(2);
+    expect(headerSource.match(/appearance=\{TooltipAppearance\.Employee\}/g)).toHaveLength(2);
+    expect(headerSource.match(/position=\{TooltipPosition\.Top\}/g)).toHaveLength(2);
+    expect(headerSource).toContain("content={i18nService.t('imConnectivityTest')}");
+  });
+
+  test('matches the design switch dimensions throughout IM settings', () => {
+    expect(styles).toMatch(/\.im-settings-toggle[\s\S]*?width: 26px !important;[\s\S]*?height: 16px !important;/);
+    expect(styles).toMatch(/\.im-settings-toggle-thumb[\s\S]*?width: 12px !important;[\s\S]*?height: 12px !important;/);
+    expect(styles).toContain('background: #181818 !important');
+    expect(styles).toContain('background: #dedede !important');
+    expect(source).toContain('role="switch"');
+    expect(source).toContain('aria-checked={isPlatformEnabled(activePlatform)}');
+  });
+
+  test('matches the IM footer button sizing and spacing', () => {
+    expect(settingsSource).toContain("activeTab === 'im' ? 'im-settings-footer' : ''");
+    expect(settingsSource).toContain("activeTab === 'im' ? 'im-settings-footer-button' : ''");
+    expect(styles).toMatch(/\.im-settings-footer\s*\{[^}]*column-gap: 12px;/);
+    expect(styles).toMatch(/\.im-settings-footer-button\s*\{[^}]*width: 60px;[^}]*height: 40px;[^}]*border-radius: 12px;/);
   });
 
   test('keeps account and permission labels intact while truncating long account values', () => {
@@ -58,8 +93,9 @@ describe('responsive IM settings layout', () => {
   });
 
   test('keeps connectivity labels and icons readable in every state', () => {
-    expect(connectivityButtonSource).toContain('className="inline-flex max-w-full shrink-0 items-center whitespace-normal ');
-    expect(connectivityButtonSource).toContain('className="h-3.5 w-3.5 shrink-0 mr-1.5"');
+    expect(connectivityButtonSource).toContain('className="im-settings-action inline-flex max-w-full shrink-0 items-center whitespace-normal ');
+    expect(connectivityButtonSource).toContain('className="shrink-0"');
+    expect(connectivityButtonSource).toContain('className="im-settings-action-label"');
     expect(connectivityButtonSource).toContain("i18nService.t('imConnectivityTesting')");
     expect(connectivityButtonSource).toContain("i18nService.t('imConnectivityRetest')");
   });

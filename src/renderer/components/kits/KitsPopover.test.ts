@@ -29,6 +29,7 @@ test.each([false, true])('kit selection matches skill selection without changing
   expect(html).toContain('Test kit');
   expect(html).toContain('Kit description');
   expect(html).toContain('mt-[3px] h-8 w-8');
+  expect(html).toContain('space-y-0.5');
   expect(html.includes('bg-[rgba(41,74,251,0.1)] dark:bg-primary/15')).toBe(active);
   expect(html.includes('rounded bg-[#294AFB]')).toBe(active);
   if (active) {

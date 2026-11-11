@@ -2269,17 +2269,16 @@ export const isViewSemanticTool = (
 const TOOL_SEMANTIC_ICONS: Record<ToolSemanticKind, string> = {
   view: ExecutionIconName.View,
   create: ExecutionIconName.Create,
-  edit: 'icon-NW_icon_duihua_bianjixiugai',
+  edit: ExecutionIconName.Edit,
   analyze: 'icon-NW_icon_duihua_fenxi',
   fetch: ExecutionIconName.Fetch,
-  browse: 'icon-NC_icon_wangzhan',
-  search: 'icon-NC_icon_sousuo',
-  delete: 'icon-NC_icon_shanchu',
-  copy: 'icon-NW_icon_fuzhi',
+  browse: ExecutionIconName.NetworkFetch,
+  search: ExecutionIconName.Search,
+  delete: ExecutionIconName.Delete,
+  copy: ExecutionIconName.Copy,
   run: ExecutionIconName.Run,
-  // 字体包里暂时没有「移动」「执行任务」字形，先落到默认图标；字形导进来后换名字即可。
-  move: ExecutionIconName.Default,
-  task: ExecutionIconName.Default,
+  move: ExecutionIconName.Move,
+  task: ExecutionIconName.Task,
 };
 
 const DEFAULT_TOOL_ICON = ExecutionIconName.Default;
@@ -2288,6 +2287,9 @@ export const getToolRowStatusIcon = (
   rawToolName: string | undefined,
   toolInput: Record<string, unknown> | undefined,
 ): string => {
+  if (rawToolName && normalizeToolName(rawToolName) === normalizeToolName('web_fetch')) {
+    return ExecutionIconName.NetworkFetch;
+  }
   const kind = getToolSemanticKind(rawToolName, toolInput);
   return kind ? TOOL_SEMANTIC_ICONS[kind] : DEFAULT_TOOL_ICON;
 };

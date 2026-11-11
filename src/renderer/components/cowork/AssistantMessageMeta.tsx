@@ -14,7 +14,7 @@ import { formatMessageDateTime } from '../../utils/tokenFormat';
 import GoalIcon from '../icons/GoalIcon';
 import MessageForkIcon from '../icons/MessageForkIcon';
 import ModelIcon from '../ModelIcon';
-import { MessageCopyButton } from './MessageActionButton';
+import { MessageActionButton, MessageCopyButton } from './MessageActionButton';
 import {
   getMessageModelLabel,
   MEDIA_TOKEN_DISPLAY_RE,
@@ -45,19 +45,16 @@ export const getAssistantMessageCopyContent = (
 const ForkButton: React.FC<{
   onFork: () => void;
 }> = ({ onFork }) => (
-  <button
-    type="button"
+  <MessageActionButton
+    label={i18nService.t('coworkForkFromMessage')}
+    flush
     onClick={(event) => {
       event.stopPropagation();
       onFork();
     }}
-    className="rounded-md hover:bg-surface-raised transition-all duration-200 opacity-100"
-    tabIndex={0}
-    title={i18nService.t('coworkForkFromMessage')}
-    aria-label={i18nService.t('coworkForkFromMessage')}
   >
-    <MessageForkIcon className="h-4 w-4 text-secondary" />
-  </button>
+    <MessageForkIcon className="h-4 w-4" />
+  </MessageActionButton>
 );
 
 const MessageModelIcon: React.FC<{ modelRef: string; modelLabel: string }> = ({ modelRef, modelLabel }) => {
@@ -66,7 +63,7 @@ const MessageModelIcon: React.FC<{ modelRef: string; modelLabel: string }> = ({ 
 
   return (
     <span aria-hidden="true">
-      <ModelIcon model={model ?? { id: modelRef, name: modelLabel }} />
+      <ModelIcon model={model ?? { id: modelRef, name: modelLabel }} monochromeFallback />
     </span>
   );
 };
@@ -133,7 +130,7 @@ const AssistantMessageMeta: React.FC<{
         </span>
       )}
       {/* 拷贝 / 分叉两枚图标提到最前，彼此间距 6px；模型名与时间跟在其后。 */}
-      <span className="inline-flex items-center gap-1.5">
+      <span className="-ml-1 inline-flex items-center gap-2">
         <MessageCopyButton
           flush
           content={copyContent}

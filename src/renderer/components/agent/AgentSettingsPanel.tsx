@@ -18,7 +18,7 @@ import { RootState } from '../../store';
 import type { Model } from '../../store/slices/modelSlice';
 import type { Agent } from '../../types/agent';
 import type { DingTalkInstanceConfig, DiscordInstanceConfig, FeishuInstanceConfig, IMGatewayConfig, NimInstanceConfig, PopoInstanceConfig, QQInstanceConfig, TelegramInstanceConfig, WecomInstanceConfig } from '../../types/im';
-import { getAgentDisplayName, getAgentDisplayNameById, isDefaultAgentId } from '../../utils/agentDisplay';
+import { getAgentDisplayName, isDefaultAgentId } from '../../utils/agentDisplay';
 import { resolveOpenClawModelRef, toOpenClawModelRef } from '../../utils/openclawModelRef';
 import { getVisibleIMPlatforms } from '../../utils/regionFilter';
 import Modal from '../common/Modal';
@@ -375,11 +375,6 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
     return 'enabled' in cfg && (cfg as { enabled: boolean }).enabled === true;
   };
 
-  /** Resolve agent name by id */
-  const getAgentName = (aid: string): string | null => {
-    return getAgentDisplayNameById(aid, agents);
-  };
-
   const nameInputValue = isMainAgent && !nameTouched
     ? getAgentDisplayName({ id: agentId, name })
     : name;
@@ -536,7 +531,6 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
           const boundToOther = Boolean(otherAgentId && otherAgentId !== agentId && !claimingForMain && !boundKeys.has(bindingKey));
           const canToggle = !isMainAgent || boundToOther || claimingForMain;
           const isBound = isMainAgent ? claimingForMain || !boundToOther : boundKeys.has(bindingKey);
-          const otherAgentName = boundToOther ? getAgentName(otherAgentId ?? '') : null;
 
           return (
             <div
@@ -555,11 +549,6 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
                     {i18nService.t(platform)}
                   </span>
                   {enabledInstances.length > 1 && <small>{inst.instanceName}</small>}
-                  {boundToOther && otherAgentName && (
-                    <span className="text-xs text-amber-600 dark:text-amber-400 bg-amber-500/10 px-1.5 py-0.5 rounded">
-                      {(i18nService.t('agentIMBoundToOther') || '绑给 {agent}').replace('{agent}', otherAgentName)}
-                    </span>
-                  )}
                 </div>
                 {renderToggle(isBound)}
               </div>
@@ -579,7 +568,6 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
     const boundToOther = Boolean(configured && otherAgentId && otherAgentId !== agentId && !claimingForMain && !boundKeys.has(platform));
     const canToggle = configured && (!isMainAgent || boundToOther || claimingForMain);
     const isBound = isMainAgent ? configured && (claimingForMain || !boundToOther) : boundKeys.has(platform);
-    const otherAgentName = boundToOther ? getAgentName(otherAgentId ?? '') : null;
 
     return (
       <div
@@ -602,11 +590,6 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
               </div>
             )}
           </div>
-          {boundToOther && otherAgentName && (
-            <span className="text-xs text-amber-600 dark:text-amber-400 bg-amber-500/10 px-1.5 py-0.5 rounded">
-              {(i18nService.t('agentIMBoundToOther') || '�?{agent}').replace('{agent}', otherAgentName)}
-            </span>
-          )}
         </div>
         <div className="agent-settings-im-status">
           {configured ? (

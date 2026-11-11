@@ -33,3 +33,109 @@
 .dark .agent-profile-markdown-toolbar { border-color: var(--lobster-border); }
 .dark .agent-profile-markdown-toolbar button[aria-pressed="true"] { background: var(--lobster-surface-raised); color: var(--lobster-accent); }
 .dark .agent-profile-markdown-empty { color: var(--lobster-text-muted); }
+
+.agent-profile-markdown-editor--employee {
+  overflow: visible;
+}
+
+.agent-profile-markdown-editor--employee .agent-profile-markdown-toolbar {
+  position: absolute;
+  top: -49px;
+  right: 0;
+  width: 120px;
+  height: 28px;
+  gap: 0;
+  padding: 2px;
+  border: 0;
+  border-radius: 10px;
+  background: #f2f2f2;
+}
+
+.agent-profile-markdown-editor--employee .agent-profile-markdown-toolbar button {
+  display: flex;
+  width: 58px;
+  height: 24px;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  color: #585858;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 16px;
+}
+
+.agent-profile-markdown-editor--employee .agent-profile-markdown-toolbar button > svg {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+}
+
+.agent-profile-markdown-editor--employee .agent-profile-markdown-toolbar button[aria-pressed="true"] {
+  background: #ffffff;
+  color: #181818;
+}
+
+.agent-profile-markdown-editor--employee .agent-profile-markdown-source,
+.agent-profile-markdown-editor--employee .agent-profile-markdown-preview {
+  border-radius: 8px;
+}
+
+.agent-profile-markdown-editor--employee .agent-profile-markdown-preview {
+  padding: 12px 16px;
+  color: #181818;
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.agent-profile-markdown-count {
+  position: absolute;
+  right: 12px;
+  bottom: 8px;
+  z-index: 1;
+  padding: 2px 4px;
+  border-radius: 4px;
+  background: #f7f7f7;
+  color: #868686;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 16px;
+}
+
+.dark .agent-profile-markdown-editor--employee .agent-profile-markdown-toolbar {
+  background: var(--lobster-surface-raised);
+}
+
+.dark .agent-profile-markdown-editor--employee .agent-profile-markdown-toolbar button {
+  color: var(--lobster-text-secondary);
+}
+
+.dark .agent-profile-markdown-editor--employee .agent-profile-markdown-toolbar button[aria-pressed="true"] {
+  background: var(--lobster-surface);
+  color: var(--lobster-text-primary);
+}
+
+.dark .agent-profile-markdown-editor--employee .agent-profile-markdown-preview {
+  color: var(--lobster-text-primary);
+}
+
+.dark .agent-profile-markdown-count {
+  background: var(--lobster-surface-raised);
+  color: var(--lobster-text-secondary);
+}
+
+@container employee-page (max-width: 760px) {
+  .agent-profile-markdown-editor--employee .agent-profile-markdown-toolbar {
+    width: 68px;
+  }
+
+  .agent-profile-markdown-editor--employee .agent-profile-markdown-toolbar button {
+    width: 32px;
+    padding: 4px 8px;
+  }
+
+  .agent-profile-markdown-editor--employee .agent-profile-markdown-toolbar button > span {
+    display: none;
+  }
+}

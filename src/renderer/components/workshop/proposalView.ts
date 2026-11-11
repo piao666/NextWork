@@ -612,8 +612,7 @@ export const listStatusDotClass = (status: SkillProposalStatus): string => {
  */
 export const listStatusTextClass = (status: SkillProposalStatus): string => {
   if (status === 'pending') return 'text-[#ED871A]';
-  if (status === 'applied') return 'text-[#06BC64]';
-  return 'text-[#868686]';
+  return 'font-normal text-[#585858]';
 };
 
 /**

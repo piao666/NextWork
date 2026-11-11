@@ -1332,7 +1332,7 @@ const AssistantTurnBlock: React.FC<{
     <div className={`py-2 ${COWORK_DETAIL_GUTTER_CLASS}`}>
       <div className={COWORK_DETAIL_CONTENT_CLASS}>
         <div className="flex items-start gap-3">
-          <div className="flex-1 min-w-0 py-3">
+          <div className={`flex-1 min-w-0 ${turn.userMessage ? 'pt-6 pb-3' : 'py-3'}`}>
             {headerAgent ? (
               <AssistantTurnHeader
                 agent={headerAgent}
@@ -1344,7 +1344,7 @@ const AssistantTurnBlock: React.FC<{
                 action={translateAction}
               />
             ) : null}
-            <div className={`flex flex-col gap-4${headerAgent ? ' mt-4' : ''}`}>
+            <div className={`flex flex-col gap-[10px]${headerAgent ? ' mt-4' : ''}`}>
             {!headerAgent && translateAction && (
               <div className="flex items-center justify-end">{translateAction}</div>
             )}

@@ -499,7 +499,7 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
           760 居中列宽），这里只保留垂直留白与卡片本体。
           高度上限必须自带：Input Area 是 shrink-0 不可滚，分步问答 + 多选项
           不加限制会直接顶穿视口。 */}
-      <div className={`flex ${compact ? 'max-h-[min(40vh,260px)]' : 'max-h-[min(60vh,420px)]'} flex-col overflow-hidden rounded-2xl border border-border bg-surface px-3.5 py-6`}>
+      <div className={`flex ${compact ? 'max-h-[min(40vh,260px)]' : 'max-h-[min(60vh,420px)]'} flex-col overflow-hidden rounded-2xl border border-border bg-surface pl-3.5 pr-6 py-6`}>
           {/* 顶部：标题 + 步进 / 关闭 */}
           <div className="flex items-start gap-3">
             <div className="min-w-0 flex-1 pl-2.5">

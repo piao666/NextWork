@@ -104,6 +104,20 @@
 .dark .distillation-job-status,
 .dark .distillation-jobs-error { color: var(--lobster-destructive); }
 
+.distillation-jobs-count.shimmer-text {
+  --distillation-count-edge: rgba(88, 88, 88, 0.5);
+  --distillation-count-center: #3e3e3e;
+  --distillation-count-end: rgba(88, 88, 88, 0.6);
+  background-image: linear-gradient(294deg, var(--distillation-count-edge) -3%, var(--distillation-count-center) 47%, var(--distillation-count-end) 93%);
+}
+
+.dark .distillation-jobs-count.shimmer-text {
+  --distillation-count-edge: var(--lobster-text-secondary);
+  --distillation-count-center: var(--lobster-text-primary);
+  --distillation-count-end: var(--lobster-text-secondary);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .distillation-job-fill { transition: none; }
+  .distillation-jobs-count.shimmer-text { background-image: none; }
 }

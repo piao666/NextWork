@@ -64,8 +64,8 @@ const AgentSkillSelector: React.FC<AgentSkillSelectorProps> = ({ selectedSkillId
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div data-employee-skill-hint="true" className="mb-4 flex items-center gap-2 text-xs leading-5 text-secondary">
-        <EmployeeTaskErrorIcon className="employee-task-error-icon" aria-hidden="true" />
+      <div data-employee-skill-hint="true" className="mb-4 flex shrink-0 items-start gap-1.5 text-xs leading-5 text-secondary">
+        <EmployeeTaskErrorIcon className="employee-task-error-icon mt-[3px] h-3.5 w-3.5 shrink-0" aria-hidden="true" />
         <span>{i18nService.t('agentSkillsHint')}</span>
       </div>
 

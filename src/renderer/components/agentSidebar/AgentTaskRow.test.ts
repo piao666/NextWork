@@ -125,7 +125,7 @@ test('task rows render running, completed, and error status markers in the fixed
   expect(runningHtml).toContain('src="/icon_loading.png"');
   expect(runningHtml).toContain('animate-spin');
   expect(runningHtml).toContain('[animation-direction:reverse]');
-  expect(runningHtml).toContain('h-4 w-4 animate-spin');
+  expect(runningHtml).toContain('h-3 w-3 animate-spin');
 
   const completedHtml = renderTask(false, {
     status: CoworkSessionStatusValue.Completed,
@@ -196,8 +196,8 @@ test('IM task rows show platform icons and hide matching title prefixes', () => 
       title: '[微信] group:o9cq',
       imPlatform: 'weixin',
     });
-    expect(html).toContain('src="weixin.png"');
-    expect(html).toContain('h-4 w-4 rounded-full object-contain');
+    expect(html).toContain('icon-NW_icon_weixin1 h-4 w-4');
+    expect(html).toContain('fill="#A4B9DE"');
     expect(html).toContain('items-center justify-center overflow-hidden rounded-full');
     expect(html).toContain('aria-label="微信"');
     expect(html).toContain('group:o9cq');
@@ -208,9 +208,9 @@ test('IM task rows show platform icons and hide matching title prefixes', () => 
 });
 
 test.each([
-  ['feishu', '[飞书] task', 'icon-NW_icon_feishu'],
-  ['qq', '[QQ] task', 'icon-NW_icon_QQ'],
-  ['dingtalk', '[钉钉] task', 'icon-NW_icon_dingding'],
+  ['feishu', '[飞书] task', 'icon-NW_icon_feishu1'],
+  ['qq', '[QQ] task', 'icon-NW_icon_QQ1'],
+  ['dingtalk', '[钉钉] task', 'icon-NW_icon_dingding1'],
 ] as const)('uses the requested iconfont artwork for %s task rows', (imPlatform, title, iconName) => {
   const html = renderTask(false, { imPlatform, title });
   expect(html).toContain(iconName);
@@ -218,17 +218,17 @@ test.each([
   expect(html).not.toContain(`src="${imPlatform}`);
 });
 
-test('WeCom tasks use the supplied SVG while keeping error status markers higher priority', () => {
+test('WeCom tasks use the requested iconfont artwork while keeping error status markers higher priority', () => {
   const html = renderTask(false, { imPlatform: 'wecom' });
-  expect(html).toContain('src="/new/NW_icon_wecom.svg"');
-  expect(html).toContain('h-4 w-4 object-contain');
+  expect(html).toContain('icon-NW_icon_qiyeweixin1');
+  expect(html).toContain('h-4 w-4');
   expect(html).toContain('items-center justify-center overflow-hidden rounded-full');
   const errorHtml = renderTask(false, {
     imPlatform: 'wecom',
     status: CoworkSessionStatusValue.Error,
   });
   expect(errorHtml).toContain('text-[#F00E0E]');
-  expect(errorHtml).not.toContain('NW_icon_wecom.svg');
+  expect(errorHtml).not.toContain('icon-NW_icon_qiyeweixin1');
 });
 
 test.each([false, true])('keeps pinned markers visible and reserves title space (pinned=%s)', (pinned) => {
@@ -240,7 +240,7 @@ test.each([false, true])('keeps pinned markers visible and reserves title space 
   if (pinned) {
     expect(button).toContain('opacity-100');
     expect(button).not.toContain('opacity-0');
-    expect(html).toContain('pr-[50px]');
+    expect(html).toContain('pr-7 hover:pr-[50px] focus-within:pr-[50px]');
     expect(html).toContain('icon-NW_icon_quxiaozhiding');
     const row = html.match(/<div[^>]*role="treeitem"[^>]*>/)?.[0];
     expect(row).toContain('group/task');
