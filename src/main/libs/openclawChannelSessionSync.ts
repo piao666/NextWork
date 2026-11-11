@@ -1262,22 +1262,17 @@ export class OpenClawChannelSessionSync {
   }
 
   /**
-   * 按 jobId 找该任务**当前那条本地会话**（没有则 null）。
+   * 按 jobId 找该任务**当前那条会话**（没有则 null）。
    *
    * 与 findExistingCronSessionId 的差别只在入参：那条要一个
    * `agent:<id>:cron:<jobId>` 形态的 sessionKey（调用方都在处理 cron 事件，手上
-   * 就有），这条只吃 jobId —— 给**没有 sessionKey 可用**的出口用。目前唯一的调用方是
-   * OpenClawRuntimeAdapter.surfaceCronRateLimitRetriesExhausted：限流重试额度用尽是
-   * CronJobService 的账本说了算的（它按 jobId 记账），那一刻没有任何 run 上下文。
-   *
-   * 口径与 findExistingCronSessionId 保持一致：播报到 IM 的 job 一律返回 null
-   *（理由见那条的说明）—— 这类任务的失败提示该走 IM 自己的投递链路，不在本地
-   *「[定时]」会话里另开一处说法。
+   * 就有），这条只吃 jobId —— 给**没有 sessionKey 可用**的出口用（限流重试用尽、
+   * 超时重试用尽、重启打断对账）。
    *
    * 只读不建：找不到就返回 null，绝不顺手 resolveOrCreate —— 这个出口的语义是
    *「往已有会话里补一条说明」，没有会话可补时静默跳过，不该因为一条提示凭空造出一个
-   * 会话来。也刻意不写 syncedSessionKeys 缓存：额度用尽只结算一次（见 CronJobService
-   * 的 countedRunAtMs），一次任务运行最多走到这里一次，没有热路径可言。
+   * 会话来。也刻意不写 syncedSessionKeys 缓存：这些出口每次任务运行最多走到一次，
+   * 没有热路径可言。
    *
    * ⚠️ **IM 播报型任务也必须能定位到会话**（2026-11-11 本机现场定案）。这里原先
    * 有一句 `if (this.cronJobAnnouncesToIm(jobId)) return null;`，理由抄的是
@@ -1297,6 +1292,10 @@ export class OpenClawChannelSessionSync {
    *
    * 现在改成「scheduled_task_id 落空后回落 attributed_task_id」，与弹窗那条同序。
    * 仍然只读不建，不会给播报型任务凭空造出本地 [定时] 壳。
+   *
+   * 注意与 resolveOrCreateCronSession / findExistingCronSessionId 的区别：那两条是
+   * **给 run 找落点**（会新建、要服从投递路由），announce 型必须让位给 IM 会话；
+   * 本条只**读**已存在的归属，两类都要认。
    */
   findCronSessionIdByJobId(jobId: string): string | null {
     const normalizedJobId = jobId.trim();

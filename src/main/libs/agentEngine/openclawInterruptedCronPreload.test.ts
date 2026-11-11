@@ -3,7 +3,7 @@
  * 的双报安全集成：真 SQLite（引擎 state 库 + CoworkStore 两份），不 mock 读法。
  */
 import Database from 'better-sqlite3';
-import { beforeEach, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
 vi.mock('electron', () => ({
   app: {
@@ -169,6 +169,25 @@ beforeEach(() => {
     );
   `);
   setupCoworkStore();
+});
+
+// 每个用例都在 __dirname 下建一个临时引擎 state 目录（真 SQLite 文件），
+// 不清理就会在源码树里堆成一片 .tmp-engine-state-*。这里收尾连同库句柄一起
+// 关掉再删目录，删不掉时只告警不失败（Windows 上偶发文件占用）。
+afterEach(() => {
+  try {
+    engineDb?.close();
+  } catch {
+    // 已关闭或未创建，忽略
+  }
+  if (!engineStateDir) return;
+  const fs = require('node:fs') as typeof import('node:fs');
+  try {
+    fs.rmSync(engineStateDir, { recursive: true, force: true });
+  } catch (error) {
+    console.warn(`[test] 清理临时引擎 state 目录失败：${engineStateDir}`, error);
+  }
+  engineStateDir = '';
 });
 
 test('readInterruptedCronJobsFromEngineState：撞 interrupted 且 error 的 job 被召回，lastRunAtMs 缺失置 null', () => {
