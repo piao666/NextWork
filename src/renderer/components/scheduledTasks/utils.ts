@@ -5,6 +5,7 @@ import { stripCronCurrentConversationBlock } from '../../../common/cronCurrentCo
 import { stripCronRecentRunHistoryBlock } from '../../../common/cronRecentRunHistory';
 import { stripCronWorkspaceMemoryBlock } from '../../../common/cronWorkspaceMemory';
 import { stripCronUnattendedPreamble } from '../../../common/cronUnattendedPreamble';
+import { stripCronWeekdayAnchorBlock } from '../../../common/cronWeekdayAnchor';
 import { isScheduledTaskModelUnavailableError } from '../../../scheduledTask/modelUnavailable';
 import {
   CRON_DELIVERY_CHANNEL_UNAVAILABLE_RE,
@@ -575,14 +576,21 @@ export function isEngineInternalSessionKey(sessionKey: string | null | undefined
  * 工作区每日记录块（isolated 任务才注入，见 src/common/cronWorkspaceMemory.ts）
  * 排在历轮回灌块之后，里面是用户的日记原文 —— 必须剥，且必须**先**剥：历轮回灌
  * 块的兜底锚是「文末」，它会先把后面的内容整段吞掉，之后就找不到记录块的头了。
+ *
+ * 日期星期对照表（2026-11-10 引擎新加的中文锚表，见 src/common/cronWeekdayAnchor.ts）
+ * 紧跟 Current time 行之后，剥离清单当时没同步 —— 2026-11-11 用户在运行视图里
+ * 看到 user 气泡顶着 30 行日期表。它以行形态为锚，插在时间行剥离之后即可，
+ * 顺序上与历轮回灌/工作区记忆互不依赖。
  */
 export function stripCronMetadataPrefix(text: string): string {
   return stripCronRecentRunHistoryBlock(
     stripCronWorkspaceMemoryBlock(
       stripCronUnattendedPreamble(
-        stripCronCurrentConversationBlock(
-          text.replace(/^\s*\[cron:[^\]\n]*\]\s*/, ''),
-        ).replace(CRON_TIME_CONTEXT_LINES_RE, ''),
+        stripCronWeekdayAnchorBlock(
+          stripCronCurrentConversationBlock(
+            text.replace(/^\s*\[cron:[^\]\n]*\]\s*/, ''),
+          ).replace(CRON_TIME_CONTEXT_LINES_RE, ''),
+        ),
       ),
     ),
   )

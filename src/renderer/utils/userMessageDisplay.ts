@@ -11,6 +11,7 @@
 import { stripCronRecentRunHistoryBlock } from '../../common/cronRecentRunHistory';
 import { stripCronWorkspaceMemoryBlock } from '../../common/cronWorkspaceMemory';
 import { stripCronUnattendedPreamble } from '../../common/cronUnattendedPreamble';
+import { stripCronWeekdayAnchorBlock } from '../../common/cronWeekdayAnchor';
 import { stripGoalCommandPrefixForDisplay } from '../../common/sessionTitle';
 
 // --------------- Pattern A: NIM/DingTalk ---------------
@@ -158,10 +159,15 @@ export function parseUserMessageForDisplay(
   // it must never reach a bubble (see cronWorkspaceMemory.ts). Strip it before the
   // history block — that one falls back to "rest of the text" as its tail anchor,
   // so it only matches once everything after it is already gone.
+  // The Chinese weekday anchor table (added 2026-11-10 to fix qwen misreading the
+  // weekday) sits right after the Current-time lines; the strip list missed it and
+  // 30 lines of date/weekday table leaked into the user bubble (2026-11-11 report).
   result = stripCronRecentRunHistoryBlock(
     stripCronWorkspaceMemoryBlock(
       stripCronUnattendedPreamble(
-        result.replace(CRON_PROMPT_PREFIX_RE, '').replace(CRON_TIME_CONTEXT_LINES_RE, ''),
+        stripCronWeekdayAnchorBlock(
+          result.replace(CRON_PROMPT_PREFIX_RE, '').replace(CRON_TIME_CONTEXT_LINES_RE, ''),
+        ),
       ),
     ),
   );
