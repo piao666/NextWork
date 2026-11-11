@@ -858,6 +858,7 @@ html:where([data-theme='classic-dark']) .workshop-board-content-empty:has(.works
 
 [data-workshop-tab='pending'] .workshop-body:has(.workshop-board) {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto minmax(28px, 1fr) auto 20px 330px minmax(0, 1fr) auto;
 }
 
