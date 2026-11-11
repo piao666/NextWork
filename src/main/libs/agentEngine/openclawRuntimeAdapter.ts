@@ -6863,7 +6863,16 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           id: `transient-${msgIndex++}`,
           type: entry.role,
           content: entry.text,
-          timestamp: now,
+          // 引擎 history 条目自带真实时间戳 —— 必须透传，不能用 now 伪造：
+          // 运行历史弹窗对这份 transient 会话靠「时间窗切片」兜底捞本轮消息
+          // （RunSessionModal.timeWindowMessages，锚不中时的二级兜底），时间戳
+          // 全写成 now 会让窗永远锚不中 → turns 空 → 弹窗只剩台账 summary 一行
+          // markdown 源码裸文本（2026-11-11 晚报障「有的任务有执行内容、有的
+          // 点开只有一句话」）。与 readFromTranscript 路径同口径（那边一直用
+          // 原始 ts）。缺 ts 的老数据退回 now。
+          timestamp: typeof entry.timestamp === 'number' && entry.timestamp > 0
+            ? entry.timestamp
+            : now,
           metadata: entry.role === 'assistant'
             ? { isStreaming: false, isFinal: true }
             : mediaMetadata ?? {},
