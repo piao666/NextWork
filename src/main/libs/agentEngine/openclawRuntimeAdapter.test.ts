@@ -14307,6 +14307,63 @@ test('刀2: ensureGatewayClientReady rejects with the tolerant-window error inst
   }
 });
 
+test('端口漂移: ensureGatewayClientReady 在网关换端口后强制重建客户端而不是复用指向死端口的旧客户端', async () => {
+  // 2026-11-11 登录慢 198–218s 现场：网关 18871→18870 重启，version/entryPath 都没变，
+  // 旧 needsNewClient 判「无需新建」→ 旧客户端对 18871 死端口 ECONNREFUSED 空转 3 分钟。
+  vi.useFakeTimers();
+  try {
+    const clientHelpers = createSocketAwareTestClient();
+    let gatewayUrl = 'ws://127.0.0.1:18871';
+    const adapter = new OpenClawRuntimeAdapter({
+      updateSession: () => {},
+      getSession: () => null,
+    } as never, {
+      startGateway: async () => ({ phase: 'running', message: '' }),
+      getGatewayConnectionInfo: () => ({
+        url: gatewayUrl,
+        token: 'token',
+        version: 'test-version',
+        clientEntryPath: '/tmp/openclaw-gateway-client.js',
+        port: 18871,
+        generation: 4,
+      }),
+      getGatewayProcessPid: () => 4242,
+      noteGatewaySelfRestart: () => {},
+      getLastGatewayFailure: () => null,
+    } as never);
+    adapter.loadGatewayClientCtor = async () => clientHelpers.TestGatewayClient as never;
+    const internals = adapter as unknown as { ensureGatewayClientReady: () => Promise<void> };
+
+    // 第一次握手成功：客户端连 18871，url 记账生效。
+    await internals.ensureGatewayClientReady();
+    const firstClient = adapter.gatewayClient;
+    expect(firstClient).not.toBeNull();
+    expect((firstClient as { stopped: boolean }).stopped).toBe(false);
+    expect(clientHelpers.isOpen()).toBe(true);
+
+    // 网关重启换端口（resolveGatewayPort 的合法行为）。
+    gatewayUrl = 'ws://127.0.0.1:18870';
+
+    // 换端口后第一次 ensure：旧客户端必须被停掉（它只认 18871），按新 url 重建。
+    await internals.ensureGatewayClientReady();
+    expect((firstClient as { stopped: boolean }).stopped).toBe(true);
+    expect(adapter.gatewayClient).not.toBe(firstClient);
+    expect(adapter.gatewayClient).not.toBeNull();
+    expect(clientHelpers.isOpen()).toBe(true);
+    // 重建后的客户端真的可用。
+    await expect(adapter.gatewayClient!.request('sessions.patch', {})).resolves.toEqual({
+      subscribed: true,
+    });
+
+    // url 未变时的重复 ensure 走复用：不 stop、不换实例（保护正常路径不被重建风暴）。
+    const secondClient = adapter.gatewayClient;
+    await internals.ensureGatewayClientReady();
+    expect(adapter.gatewayClient).toBe(secondClient);
+    expect((secondClient as { stopped: boolean }).stopped).toBe(false);
+  } finally {
+    vi.useRealTimers();
+  }
+});
 test('刀2: service restart close (1012) is transient — keeps turns alive and flags the supervisor', async () => {
   vi.useFakeTimers();
   try {

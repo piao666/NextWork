@@ -4573,6 +4573,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   private gatewayClientVersion: string | null = null;
   private gatewayClientEntryPath: string | null = null;
   /**
+   * The gateway url the current gatewayClient was built to connect to.
+   * resolveGatewayPort can legitimately pick a different loopback port on
+   * gateway restart (old port still held by the dying process → new gateway
+   * lands on 18871, next restart back on 18870). Without tracking the url,
+   * needsNewClient would happily keep a client that points at a dead port.
+   * 2026-11-11 登录慢 198–218s：网关 18871→18870 后旧客户端对死端口空转 3 分钟。
+   */
+  private gatewayClientUrl: string | null = null;
+  /**
    * True when the running engine uses the v2026.8.x gateway schema, which
    * removed the top-level `cwd` from chat.send params (and the agents.*.cwd /
    * cron keys). The 8.1 SDK rejects an unexpected `cwd` at the root of
@@ -4609,6 +4618,12 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   private gatewayReadyReject: ((error: Error) => void) | null = null;
   /** Serializes concurrent calls to ensureGatewayClientReady to prevent duplicate clients. */
   private gatewayClientInitLock: Promise<void> | null = null;
+  /**
+   * 端口漂移重建的去重闸：ECONNREFUSED 会随引擎客户端的内置重连反复触发，
+   * 没有闸的话每次都会再排一轮 rebuild。真重建由 ensureGatewayClientReady 的
+   * init 锁串行化，这里只保证「同一波漂移只排一次」。
+   */
+  private gatewayClientRebuildPending = false;
   private channelSessionSync: OpenClawChannelSessionSync | null = null;
   /**
    * 按需把盘上 openclaw.json 重投给在跑网关的委托（main.ts 注入，构造走
@@ -7057,8 +7072,18 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   async connectGatewayIfNeeded(): Promise<void> {
     this.gatewayReconnectSuppressed = false;
     if (this.gatewayClient) {
-      console.log('[ChannelSync] connectGatewayIfNeeded: gateway client already exists, skipping');
-      return;
+      // 存在 ≠ 可用：网关换端口重启后 url 会漂（resolveGatewayPort 的合法行为），
+      // 此时旧客户端指着死端口，直接跳过会把「重建」无限推迟。转给
+      // ensureGatewayClientReady，它的 needsNewClient 会做 url/version/entryPath
+      // 三重比对，决定复用还是重建。2026-11-11 登录慢 3 分钟正是这个短路漏的。
+      const currentUrl = this.engineManager.getGatewayConnectionInfo().url;
+      if (this.gatewayClientUrl == null || this.gatewayClientUrl === currentUrl) {
+        console.log('[ChannelSync] connectGatewayIfNeeded: gateway client already exists, skipping');
+        return;
+      }
+      console.log(
+        `[ChannelSync] connectGatewayIfNeeded: gateway client url drifted (${this.gatewayClientUrl} -> ${currentUrl}), re-resolving client...`,
+      );
     }
     console.log('[ChannelSync] connectGatewayIfNeeded: no gateway client, initializing...');
     try {
@@ -10472,7 +10497,16 @@ this.logAssistantModelLabel(
       throw new Error(`OpenClaw gateway connection info is incomplete (missing: ${missing.join(', ')})`);
     }
 
+    // url 比对是治本项：version/clientEntryPath 不变时端口也可能漂移
+    // （kill 旧网关后立即 resolveGatewayPort 的竞态、双实例都会触发）。
+    // 2026-11-11 实证：网关 18871→18870 重启后，旧客户端被这条判成「无需新建」，
+    // 对死端口 ECONNREFUSED 重试 3 分钟，登录 session 初始化被拖到 198–218s。
+    // null = 「不知道连的哪个 url」（真实路径 onHelloOk 必同步赋值，null 只出现在
+    // 测试直插 gatewayClient 的场景）——未知不比对，保持 version/entryPath 判定。
+    const clientUrlDrifted = this.gatewayClientUrl != null
+      && this.gatewayClientUrl !== connection.url;
     const needsNewClient = !this.gatewayClient
+      || clientUrlDrifted
       || this.gatewayClientVersion !== connection.version
       || this.gatewayClientEntryPath !== connection.clientEntryPath;
     console.log('[ChannelSync] ensureGatewayClientReady: needsNewClient=', needsNewClient, 'hasExistingClient=', !!this.gatewayClient);
@@ -10543,6 +10577,7 @@ this.logAssistantModelLabel(
         this.gatewayClient = client;
         this.gatewayClientVersion = connection.version;
         this.gatewayClientEntryPath = connection.clientEntryPath;
+        this.gatewayClientUrl = connection.url;
         this.gatewayReconnectSuppressed = false;
         this.gatewayReconnectAttempt = 0;
         this.resetGatewayRpcHealth();
@@ -10575,9 +10610,28 @@ this.logAssistantModelLabel(
         const isAuthFailure = msg.includes('auth') || msg.includes('denied') || msg.includes('forbidden');
         if (isAuthFailure) {
           settleReject(error);
-        } else {
-          console.log('[ChannelSync] GatewayClient: transient connect error, waiting for auto-reconnect...');
+          return;
         }
+        // ECONNREFUSED = 端口上根本没人听。引擎客户端的内置重连只会对**建客户端时
+        // 的那个 url** 重试，网关换端口重启后这是死端口，等多久都不会成。容忍窗口
+        // 是给「同端口网关抖动自愈」设计的（60s），对被拒端口纯属空转——2026-11-11
+        // 登录慢 198–218s 就是这么叠出来的。这里不等窗口：清掉容忍态，立刻停掉旧
+        // 客户端、按当前 connection info 重建（ensureGatewayClientReady 的
+        // needsNewClient 会因 url 漂移放行重建）。
+        if (msg.includes('econnrefused')) {
+          const currentUrl = this.engineManager.getGatewayConnectionInfo().url;
+          if (connection.url !== currentUrl) {
+            console.warn(
+              `[ChannelSync] GatewayClient: ECONNREFUSED on ${connection.url} while gateway reports ${currentUrl} — port drifted, rebuilding client immediately`,
+            );
+            // settle 用容忍路径自己的收尾，保证正在 await 的调用方不悬挂。
+            this.settleTolerantReady(false, error);
+            settleReject(error);
+            void this.rebuildGatewayClientAfterPortDrift();
+            return;
+          }
+        }
+        console.log('[ChannelSync] GatewayClient: transient connect error, waiting for auto-reconnect...');
       },
       onClose: (_code: number, reason: string) => {
         console.log('[ChannelSync] GatewayClient: onClose — code:', _code, 'reason:', reason, 'settled:', settled);
@@ -10719,6 +10773,7 @@ this.logAssistantModelLabel(
     this.pendingGatewayClient = null;
     this.gatewayClientVersion = null;
     this.gatewayClientEntryPath = null;
+    this.gatewayClientUrl = null;
     // 容忍窗口挂起的那份 readiness 不是 createGatewayClient 建的那份，它的
     // reject 不走下面的 `gatewayReadyReject`。这里一并收掉，免得调用方悬挂。
     this.settleTolerantReady(false, new Error('OpenClaw gateway client stopped before reconnecting.'));
@@ -12158,6 +12213,41 @@ this.logAssistantModelLabel(
     if (this.tolerantFallbackTimer) {
       clearTimeout(this.tolerantFallbackTimer);
       this.tolerantFallbackTimer = null;
+    }
+  }
+
+  /**
+   * 网关端口漂移后的立即重建（onConnectError 收到 ECONNREFUSED 且 url 已变时调用）。
+   *
+   * 为什么不等容忍窗口（60s）兜底：引擎客户端的内置重连只认**建客户端时的 url**，
+   * 对已漂移的死端口重连到天亮也不会成；窗口是给「同端口抖动自愈」设计的，
+   * 对被拒端口是纯空转（2026-11-11 登录慢 198–218s 的放大器）。
+   *
+   * 路径：容忍态则先走 fallback 的破坏性收尾（结算 turns、清定时器、停旧客户端），
+   * 再立刻 attemptGatewayReconnect —— connectGatewayIfNeeded / needsNewClient 都已
+   * 带 url 比对，会用新 url 重建客户端。不在容忍态时客户端由 needsNewClient 停。
+   */
+  private async rebuildGatewayClientAfterPortDrift(): Promise<void> {
+    if (this.gatewayClientRebuildPending) {
+      console.debug('[ChannelSync] port-drift rebuild already queued, skipping duplicate trigger');
+      return;
+    }
+    this.gatewayClientRebuildPending = true;
+    try {
+      if (this.tolerantDisconnectStartedAt != null) {
+        this.fallbackFromTolerantDisconnect();
+      }
+      // fallback 排的重连带退避；端口漂移是确定性事实，不值得等退避。
+      this.cancelGatewayReconnect();
+      this.gatewayReconnectAttempt = 0;
+      await this.attemptGatewayReconnect();
+      console.log('[ChannelSync] gateway client rebuilt after port drift');
+    } catch (error) {
+      console.warn('[ChannelSync] gateway client rebuild after port drift failed:', error);
+      // 退回常规重连节奏兜底。
+      this.scheduleGatewayReconnect();
+    } finally {
+      this.gatewayClientRebuildPending = false;
     }
   }
 
@@ -20457,10 +20547,36 @@ this.logAssistantModelLabel(
       const localEntries = buildCronRunLocalHistoryEntries(
         this.store.getAllConversationMessages(sessionId),
       );
-      if (shouldReplaceLocalConversationWithCronHistory(localEntries, authoritativeEntries, runHistoryKey)) {
+
+      // 这个会话是不是「IM 播报镜像」——即用户在钉钉/微信里实际盯着的那个对话。
+      // 引擎 cron 会话历史里的 user 条目是任务指令本体（[cron:…] 前缀的整段包装
+      // 指令）。[定时] 会话里它是设计内容（run 启动时 app 先落一条 pending 裸提示词，
+      // 上面的宽松匹配把它和回灌指令合并成一条）；IM 镜像会话里**从来不写 pending**，
+      // 指令条在本地没有任何合法载体。历史上它落不进来只是因为 poll 的 full sync
+      // 常常赶在 run 转录合并进 job 会话之前拉空 —— 2026-11-11 实锤（钉钉私聊
+      // 「输出后又跟着指令」）：引擎重启后 poll 恢复，job 会话转录已合并完成，
+      // entry 0 无载体走到 addMessage 兜底，整段原指令被追加到刚送达的输出之后
+      // 17 秒处。IM 会话只该收到产出：user 指令条不再走兜底追加。
+      const isImMirrorSession = Boolean(
+        this.channelSessionSync?.getOpenClawSessionKeyForCoworkSession(sessionId).isChannelSession,
+      );
+
+      // IM 镜像会话的对账/替换基准同样滤掉指令条：full replace（本地为空的重建
+      // 会话）若不过滤，entry 0 会随整批权威条目一起写回，把刚修掉的口子从另一条
+      // 路径再开一遍。滤完一条不剩（历史里只有指令、没有产出）就什么都不做——
+      // 不能拿空数组去 replace，那会把整个会话清空。
+      const entriesToReconcile = isImMirrorSession
+        ? authoritativeEntries.filter((entry) => entry.role !== 'user')
+        : authoritativeEntries;
+      if (entriesToReconcile.length === 0) {
+        this.channelSyncCursor.set(sessionId, authoritativeEntries.length);
+        return;
+      }
+
+      if (shouldReplaceLocalConversationWithCronHistory(localEntries, entriesToReconcile, runHistoryKey)) {
         this.store.replaceConversationMessages(
           sessionId,
-          applyLocalTimestampsToEntries(authoritativeEntries, localEntries),
+          applyLocalTimestampsToEntries(entriesToReconcile, localEntries),
         );
         this.channelSyncCursor.set(sessionId, authoritativeEntries.length);
         this.notifySessionsChanged(sessionId);
@@ -20469,7 +20585,7 @@ this.logAssistantModelLabel(
 
       const usedLocalMessageIds = new Set<string>();
       let didWrite = false;
-      for (const authoritative of authoritativeEntries) {
+      for (const authoritative of entriesToReconcile) {
         const indexedLocal = findCronRunHistoryLocalIndexMatch(
           authoritative,
           localEntries,
