@@ -18,6 +18,7 @@ import { useDispatch, useSelector } from 'react-redux';
 
 import { i18nService } from '../../services/i18n';
 import { imService } from '../../services/im';
+import { store } from '../../store';
 import { RootState } from '../../store';
 import { clearError,setDingTalkConfig, setDingTalkInstanceConfig, setDiscordConfig, setDiscordInstanceConfig, setEmailInstanceConfig, setFeishuConfig, setFeishuInstanceConfig, setNeteaseBeeChanConfig, setNimConfig, setNimInstanceConfig, setPopoInstanceConfig, setQQConfig, setQQInstanceConfig, setTelegramInstanceConfig, setTelegramOpenClawConfig, setWecomConfig, setWecomInstanceConfig, setWeixinConfig } from '../../store/slices/imSlice';
 import type { EmailInstanceConfig, IMConnectivityCheck, IMConnectivityTestResult, IMGatewayConfig, WeixinOpenClawConfig } from '../../types/im';
@@ -1560,7 +1561,14 @@ const IMSettings: React.FC = () => {
     if (platform === 'discord') success = await imService.updateDiscordInstanceConfig(instance.instanceId, { enabled }, reloadStatusOptions);
     if (platform === 'popo') success = await imService.updatePopoInstanceConfig(instance.instanceId, { enabled }, reloadStatusOptions);
 
-    if (!success) return;
+    if (!success) {
+      // 1111 报障：开关即时写盘失败此前完全静默（imService 只 dispatch(setError)，
+      // 而钉钉分支不渲染 state.im.error）。开关本身就是一次保存动作，
+      // 失败必须给用户反馈，否则 UI 开关位置与实际配置悄然分叉。
+      const failureMessage = store.getState().im.error || i18nService.t('imInstanceToggleSaveFailed');
+      window.dispatchEvent(new CustomEvent('app:showToast', { detail: failureMessage }));
+      return;
+    }
     if (platform === 'dingtalk') dispatch(setDingTalkInstanceConfig({ instanceId: instance.instanceId, config: { enabled } }));
     if (platform === 'feishu') dispatch(setFeishuInstanceConfig({ instanceId: instance.instanceId, config: { enabled } }));
     if (platform === 'qq') dispatch(setQQInstanceConfig({ instanceId: instance.instanceId, config: { enabled } }));
