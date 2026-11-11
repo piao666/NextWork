@@ -4697,6 +4697,28 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    */
   private readonly activeCronRunsByRunKey = new Map<string, number>();
   /**
+   * 在飞 cron run 的「归属钉」：run 起飞那一刻（started 事件）按**当时**的投递
+   * 归属解析出的本地会话。run 生命周期内，它的一切事件（agent/chat 流、终态、
+   * finished 收口、收尾 history sync）都以这颗钉为准 —— 不再跟随 job 当前的
+   * 投递目标。
+   *
+   * 为什么必须有（2026-11-11 诊断包「微信 私聊-51a2fb47」实证）：run 中途把任务
+   * 投递目标从微信改成钉钉后，ChannelSync 轮询立刻按**新**目标把 job 级
+   * sessionKey 重指到钉钉镜像会话（poll 的 rememberSessionKey），在飞 run 的
+   * 事件被整轮流到新会话；finished 收口也按新归属解析 → 旧会话的 running 从
+   * 此没有任何路径收口（「微信私聊一直运行中」报障，session.json 停在
+   * running、updated_at 15:05:49 后再无人碰）。修复口径：**run 在哪个会话起飞，
+   * 就在哪个会话落地**。
+   *
+   * 两把钥匙双登记：started / finished 事件的 sessionKey 形态不稳定（legacy
+   * `cron:<jobId>` 不带 runId，agent/chat 事件流才带 `:run:<runId>` 段），只登记
+   * 一把会对不上。job 级键随每轮 started 覆盖（job 的 lane 串行，新一轮起飞即
+   * 旧一轮已终结）；run 级键唯一、由 finished 的 forgetCronRunOwner 摘除。两者
+   * 都靠 cronRunInFlightMaxAgeMs 惰性过期兜底（finished 丢失时）。
+   */
+  private readonly cronRunOwnerByJobId = new Map<string, { sessionId: string; startedAt: number }>();
+  private readonly cronRunOwnerByRunKey = new Map<string, string>();
+  /**
    * 同一 cron run 失败播报的互斥闸（runId → 已落的那条错误消息 + 时刻）。
    *
    * 2026-11-07 定案（用户拍板「治本：不要按文案去重，先执行完一个」）：引擎对
@@ -6398,6 +6420,18 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // and the session still reads 执行中, the tracking was lost (a dropped finish
     // event, or a stale flag from an earlier version) and the run is over.
     if (isCronRun) {
+      // 在飞 run 的归属钉（2026-11-11 微信 51a2fb47 实证）：run 中途改投递目标后，
+      // 这一行按**当前**归属解析到新会话，而在飞的 run 钉在旧会话上 —— 新会话的
+      // running 与这轮 run 无关，不能被当成「丢了终态的孤儿」收掉。run 收口
+      // （finished）会摘钉；钉子过期（finished 丢失）时 freshCronRunOwnerForJob
+      // 会替旧会话走丢终态收口，然后回到这里的常规路径。
+      const sweepCronKey = parseOpenClawCronSessionKey(openClawSessionKey);
+      if (sweepCronKey) {
+        const pinnedOwnerSessionId = this.freshCronRunOwnerForJob(sweepCronKey.scheduledTaskId);
+        if (pinnedOwnerSessionId && pinnedOwnerSessionId !== coworkSessionId) {
+          return false;
+        }
+      }
       // 先读起始时间再问：isCronRunInFlight 一旦判定过期，会顺手把标记删掉。
       const cronRunStartedAtMs = this.cronRunsInFlight.get(coworkSessionId);
       if (this.isCronRunInFlight(coworkSessionId)) return false;
@@ -6667,14 +6701,22 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     const startedAtMs = this.cronRunsInFlight.get(coworkSessionId);
     if (startedAtMs === undefined) return false;
 
-    const configuredTimeoutMs = Number.isFinite(this.agentTimeoutSeconds)
-      ? Math.max(1, this.agentTimeoutSeconds) * 1_000
-      : OPENCLAW_AGENT_TIMEOUT_SECONDS * 1_000;
-    const maxAgeMs = configuredTimeoutMs + OpenClawRuntimeAdapter.CHANNEL_LIFECYCLE_RUN_GRACE_MS;
-    if (Date.now() - startedAtMs <= maxAgeMs) return true;
+    if (Date.now() - startedAtMs <= this.cronRunInFlightMaxAgeMs()) return true;
 
     this.cronRunsInFlight.delete(coworkSessionId);
     return false;
+  }
+
+  /**
+   * 在飞 cron run 的最长寿命：agent 超时 + 渠道 lifecycle 宽裕窗。
+   * isCronRunInFlight 与归属钉（cronRunOwnerByJobId）共用同一口径，钉子的
+   * 过期语义才与「run 丢了 finished」的既有判定一致。
+   */
+  private cronRunInFlightMaxAgeMs(): number {
+    const configuredTimeoutMs = Number.isFinite(this.agentTimeoutSeconds)
+      ? Math.max(1, this.agentTimeoutSeconds) * 1_000
+      : OPENCLAW_AGENT_TIMEOUT_SECONDS * 1_000;
+    return configuredTimeoutMs + OpenClawRuntimeAdapter.CHANNEL_LIFECYCLE_RUN_GRACE_MS;
   }
 
   setChannelSessionSync(sync: OpenClawChannelSessionSync): void {
@@ -6697,6 +6739,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     this.channelSessionSync.clearCache();
     this.channelLifecycleRunBySessionKey.clear();
     this.cronRunsInFlight.clear();
+    // 归属钉随在飞追踪一起作废：缓存重建后动态归属重新解析，旧钉只会把事件
+    // 引向已不确定的会话。
+    this.cronRunOwnerByJobId.clear();
+    this.cronRunOwnerByRunKey.clear();
     // 挂起中的「自愈中」失败一并作废：引擎缓存都清了，那几轮早翻篇，
     // 到点再补报一条迟到几分钟的错只会误导。
     this.clearPendingSelfHealingCronFailures();
@@ -10796,6 +10842,9 @@ this.logAssistantModelLabel(
     this.heartbeatSessionKeys.clear();
     this.channelLifecycleRunBySessionKey.clear();
     this.cronRunsInFlight.clear();
+    // 同 clearChannelSessionCache：归属钉是在飞追踪的一部分，一并作废。
+    this.cronRunOwnerByJobId.clear();
+    this.cronRunOwnerByRunKey.clear();
     this.configRestartImWorkloads.reset();
     // 同 clearChannelSessionCache：挂起中的「自愈中」失败随缓存作废，
     // 不再补报（见 clearPendingSelfHealingCronFailures）。
@@ -13086,6 +13135,10 @@ this.logAssistantModelLabel(
       this.markCronSessionFinished(event.payload);
       this.scheduleImConversationSyncAfterCronDelivery(event.payload);
       this.scheduleCronSessionSyncAfterFinish(event.payload);
+      // 摘归属钉必须排在最后：markCronSessionFinished（收口结算）与
+      // scheduleCronSessionSyncAfterFinish（收尾 history sync 的会话解析）都要
+      // 先按钉子找到 run 起飞的会话，读完才能摘（见 forgetCronRunOwnerOnFinished）。
+      this.forgetCronRunOwnerOnFinished(event.payload);
       this.notifySkillHistoryScanFinished(event.payload);
     }
   }
@@ -13340,6 +13393,107 @@ this.logAssistantModelLabel(
     }
   }
 
+  /**
+   * 登记归属钉（started 路径，markCronSessionRunning 在解析出本地会话后调用）。
+   *
+   * job 级键覆盖式写入；同 job 旧的 run 级钉先前缀清一遍 —— job 的 lane 串行，
+   * 新一轮起飞即旧一轮已终结，残钉只会把旧轮的迟到事件引去别处。
+   */
+  private pinCronRunOwner(sessionId: string, sessionKey: string, payload: unknown): void {
+    const cronKey = parseOpenClawCronSessionKey(sessionKey);
+    if (!cronKey) return;
+    this.cronRunOwnerByJobId.set(cronKey.scheduledTaskId, { sessionId, startedAt: Date.now() });
+    const runPrefix = `${cronKey.cacheKey}:run:`;
+    for (const key of [...this.cronRunOwnerByRunKey.keys()]) {
+      if (key.startsWith(runPrefix)) this.cronRunOwnerByRunKey.delete(key);
+    }
+    const runKey = resolveOpenClawCronRunHistoryKey(
+      sessionKey,
+      isRecord(payload) && typeof payload.runId === 'string' ? payload.runId : undefined,
+    );
+    if (runKey) this.cronRunOwnerByRunKey.set(runKey, sessionId);
+  }
+
+  /**
+   * job 级归属钉的保鲜读取。过期 = finished 丢了：摘钉，并把钉住的旧会话按
+   * 「run 丢了终态」收口（error + dropped-run 通知，与 syncChannelSessionRunStatus
+   * 的 cron 分支同一套收口）。这层兜底必须有：投递改向后，旧会话不再是任何轮询
+   * 行的解析目标，sweep 的丢终态路径永远走不到它，没有这里它就永挂「执行中」。
+   */
+  private freshCronRunOwnerForJob(jobId: string): string | null {
+    const pin = this.cronRunOwnerByJobId.get(jobId);
+    if (!pin) return null;
+    if (Date.now() - pin.startedAt <= this.cronRunInFlightMaxAgeMs()) {
+      if (this.store.getSession(pin.sessionId)) return pin.sessionId;
+      // 会话没了（被回收/删除）：钉子作废。
+      this.cronRunOwnerByJobId.delete(jobId);
+      return null;
+    }
+    this.cronRunOwnerByJobId.delete(jobId);
+    const startedAtMs = this.cronRunsInFlight.get(pin.sessionId);
+    const session = this.store.getSession(pin.sessionId);
+    console.warn(
+      '[CronRunStatus] pinned cron run owner expired without a finish event — settling the run-away session.',
+      `Session ${pin.sessionId}.`,
+      `Job ${jobId}.`,
+    );
+    if (session && session.status === 'running' && !this.isCronRunInFlight(pin.sessionId)) {
+      this.store.updateSession(pin.sessionId, { status: 'error' });
+      this.emitSessionStatus(pin.sessionId, 'error');
+      this.surfaceDroppedCronRunNotice(pin.sessionId, startedAtMs, jobId);
+    }
+    this.cronRunsInFlight.delete(pin.sessionId);
+    return null;
+  }
+
+  /**
+   * 查归属钉（事件路由 / finished 收口用）。run 级键优先 —— 它唯一、且专属于
+   * 那一轮（job 级钉可能已被更新一轮的 started 覆盖）；job 级键走保鲜读取。
+   * run 级钉不做时间过期：那把钥匙只服务于同一轮的事件，迟到终态事件本就该
+   * 落回起飞会话；它的清理靠 finished 摘除 + 新一轮 started 的前缀清 +
+   * clearChannelSessionCache。
+   */
+  private lookupPinnedCronRunOwner(sessionKey: string, runId?: unknown): string | null {
+    const normalizedSessionKey = sessionKey.trim();
+    if (!normalizedSessionKey) return null;
+    const explicitRunId = typeof runId === 'string' && runId.trim() ? runId : undefined;
+    const runKey = resolveOpenClawCronRunHistoryKey(normalizedSessionKey, explicitRunId);
+    if (runKey) {
+      const owner = this.cronRunOwnerByRunKey.get(runKey);
+      if (owner && this.store.getSession(owner)) return owner;
+    }
+    const cronKey = parseOpenClawCronSessionKey(normalizedSessionKey);
+    if (!cronKey) return null;
+    return this.freshCronRunOwnerForJob(cronKey.scheduledTaskId);
+  }
+
+  /**
+   * finished 收口时摘归属钉。放在 handleGatewayEvent cron 分支的**最后**一个
+   * 调用（markCronSessionFinished 与 scheduleCronSessionSyncAfterFinish 都要先
+   * 读钉，读完才能摘）。run 级键解不出时按 job 前缀兜底清（与
+   * forgetActiveCronRun 同一对形态）。
+   */
+  private forgetCronRunOwnerOnFinished(payload: unknown): void {
+    if (!isRecord(payload) || payload.action !== 'finished') return;
+    const sessionKey = extractCronRunSessionKey(payload);
+    const cronKey = sessionKey ? parseOpenClawCronSessionKey(sessionKey) : null;
+    if (!sessionKey || !cronKey) return;
+
+    const explicitRunKey = resolveOpenClawCronRunHistoryKey(
+      sessionKey,
+      typeof payload.runId === 'string' ? payload.runId : undefined,
+    );
+    if (explicitRunKey) {
+      this.cronRunOwnerByRunKey.delete(explicitRunKey);
+    } else {
+      const prefix = `${cronKey.cacheKey}:run:`;
+      for (const key of [...this.cronRunOwnerByRunKey.keys()]) {
+        if (key.startsWith(prefix)) this.cronRunOwnerByRunKey.delete(key);
+      }
+    }
+    this.cronRunOwnerByJobId.delete(cronKey.scheduledTaskId);
+  }
+
   /** mergePending 插回判据：这条 pending 的 run 还在飞吗（含 stale 兜底）。 */
   private isCronRunActive(runKey: string | null): boolean {
     if (!runKey) return false;
@@ -13392,6 +13546,9 @@ this.logAssistantModelLabel(
     if (!sessionId) return;
 
     this.rememberSessionKey(sessionId, sessionKey);
+    // 归属钉：run 在这个会话起飞，后续一切事件与收口就钉在这个会话上 ——
+    // run 中途改投递目标不再把在飞事件引去新归属（见 cronRunOwnerByJobId 注释）。
+    this.pinCronRunOwner(sessionId, sessionKey, payload);
     // 上一轮失败被挂起、这一轮又跑起来了 —— 就是引擎/调度器在重载窗口过后把
     // 它补跑回来。那条错误属于中间态，整项丢掉，永不展示（见
     // holdSelfHealingCronFailure）。
@@ -13568,7 +13725,16 @@ this.logAssistantModelLabel(
     // Resolve the same way the run's start did, so 执行中 settles on the very
     // session that raised it (the polling fallback deliberately stands down
     // while the in-flight marker is held).
-    const sessionId = this.channelSessionSync.findExistingCronSessionId(sessionKey)
+    // 归属钉优先（2026-11-11 微信 51a2fb47）：run 中途改投递目标后，下面的
+    // 动态归属会解析到**新**会话 —— 钉子保证这轮 run 的终态落回起飞会话，把
+    // 它的 running 收掉。钉子本体由 handleGatewayEvent cron 分支末尾的
+    // forgetCronRunOwnerOnFinished 摘（scheduleCronSessionSyncAfterFinish 还要读）。
+    const pinnedOwnerSessionId = this.lookupPinnedCronRunOwner(
+      sessionKey,
+      isRecord(payload) && typeof payload.runId === 'string' ? payload.runId : undefined,
+    );
+    const sessionId = pinnedOwnerSessionId
+      ?? this.channelSessionSync.findExistingCronSessionId(sessionKey)
       ?? this.channelSessionSync.resolveOrCreateCronSession(sessionKey, payload);
     if (!sessionId) return;
 
@@ -15126,6 +15292,14 @@ this.logAssistantModelLabel(
       sessionId = null;
     }
     if (!sessionId && isCronSessionKey(sessionKey) && this.channelSessionSync) {
+      // 归属钉优先（同 markCronSessionFinished）：收尾 history sync 也把这一轮的
+      // 转录同步回 run 起飞的会话，别按改后的投递目标把同一轮正文再灌一份进新会话。
+      sessionId = this.lookupPinnedCronRunOwner(
+        sessionKey,
+        isRecord(payload) && typeof payload.runId === 'string' ? payload.runId : undefined,
+      );
+    }
+    if (!sessionId && isCronSessionKey(sessionKey) && this.channelSessionSync) {
       // Hand over the event's job snapshot: this is the path that runs when a
       // finished run needs its "[定时]" session, and it is the one that used to
       // create a session for an IM-announcing job — and title it with the job
@@ -15664,6 +15838,16 @@ this.logAssistantModelLabel(
     if (!normalizedSessionKey) return null;
 
     const cronKey = parseOpenClawCronSessionKey(normalizedSessionKey);
+    // 在飞 cron run 的归属钉优先于一切动态归属（2026-11-11 微信 51a2fb47 实证）：
+    // run 中途改投递目标后，轮询会把 job 级 key 重指到新会话、latest 映射跟着
+    // 换向 —— 钉子保证在飞的 agent/chat 事件流仍落回 run 起飞的会话，收口与
+    // 起飞才对得上。run 不在飞（钉已摘/过期）时此处返回 null，回落到原有链路。
+    if (cronKey) {
+      const pinnedOwner = this.lookupPinnedCronRunOwner(normalizedSessionKey);
+      if (pinnedOwner) {
+        return pinnedOwner;
+      }
+    }
     const latestCronSessionKey = cronKey
       ? this.latestCronSessionKeyByCacheKey.get(cronKey.cacheKey)
       : undefined;
