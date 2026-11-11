@@ -35,7 +35,8 @@ function createTestManager(options: TestManagerOptions) {
     getSessionKey: options.getSessionKey,
     saveTokens,
     fetch: options.fetch,
-    getRefreshUrl: () => 'https://server.example/api/auth/refresh',
+    getRefreshUrl: refreshToken =>
+      `https://server.example/api/auth/refresh-token?refreshToken=${encodeURIComponent(refreshToken)}`,
     buildRefreshRequestBody: refreshToken => JSON.stringify({ refreshToken }),
     onTerminalFailure,
     onLifecycleEvent,
@@ -158,6 +159,70 @@ describe('AuthSessionManager refresh', () => {
       errorCode: 401,
     });
     expect(testManager.onTerminalFailure).toHaveBeenCalledOnce();
+  });
+
+  test('treats the refresh-token endpoint business 400 无效的刷新令牌 as terminal', async () => {
+    const testManager = createTestManager({
+      fetch: vi.fn(async () => new Response(JSON.stringify({
+        code: 400,
+        msg: '无效的刷新令牌',
+        data: '无效的刷新令牌',
+      }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })),
+    });
+
+    const result = await testManager.manager.refresh('passive');
+
+    expect(result).toMatchObject({
+      outcome: AuthRefreshOutcome.TerminalFailure,
+      failureKind: AuthRefreshFailureKind.Rejected,
+      httpStatus: 200,
+      errorCode: 400,
+    });
+    expect(testManager.onTerminalFailure).toHaveBeenCalledOnce();
+  });
+
+  test('keeps a 400 that is not 无效的刷新令牌 as transient (e.g. missing parameter)', async () => {
+    const testManager = createTestManager({
+      fetch: vi.fn(async () => new Response(JSON.stringify({
+        code: 400,
+        msg: '请求参数缺失:refreshToken',
+      }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })),
+    });
+
+    const result = await testManager.manager.refresh('passive');
+
+    expect(result).toMatchObject({
+      outcome: AuthRefreshOutcome.TransientFailure,
+      errorCode: 400,
+    });
+    expect(testManager.onTerminalFailure).not.toHaveBeenCalled();
+  });
+
+  test('passes the current refresh token to getRefreshUrl as an encoded query parameter', async () => {
+    const fetch = vi.fn(async () => new Response(JSON.stringify({
+      code: 0,
+      data: { accessToken: 'access-new', refreshToken: 'a+b/c' },
+    }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }));
+    const testManager = createTestManager({
+      fetch,
+      tokens: { accessToken: 'access-old', refreshToken: 'a+b/c' },
+    });
+
+    await testManager.manager.refresh('passive');
+
+    const refreshCall = fetch.mock.calls.find(([url]) => url.includes('/api/auth/refresh-token'));
+    expect(refreshCall?.[0]).toBe(
+      'https://server.example/api/auth/refresh-token?refreshToken=a%2Bb%2Fc',
+    );
   });
 
   test('treats enterprise membership revocation during refresh as terminal', async () => {
@@ -321,7 +386,7 @@ describe('AuthSessionManager authenticated fetch', () => {
   test('recovers concurrent request 401s with one refresh request', async () => {
     let resolveRefresh: ((response: Response) => void) | null = null;
     const fetch = vi.fn((url: string, init?: RequestInit): Promise<Response> => {
-      if (url.endsWith('/api/auth/refresh')) {
+      if (url.includes('/api/auth/refresh-token')) {
         return new Promise<Response>(resolve => {
           resolveRefresh = resolve;
         });
@@ -350,7 +415,7 @@ describe('AuthSessionManager authenticated fetch', () => {
     }));
 
     const [firstResponse, secondResponse] = await Promise.all([first, second]);
-    const refreshCalls = fetch.mock.calls.filter(([url]) => url.endsWith('/api/auth/refresh'));
+    const refreshCalls = fetch.mock.calls.filter(([url]) => url.includes('/api/auth/refresh-token'));
 
     expect(firstResponse.status).toBe(200);
     expect(secondResponse.status).toBe(200);
@@ -376,7 +441,7 @@ describe('AuthSessionManager authenticated fetch', () => {
     expect(response.status).toBe(200);
     expect(fetch).toHaveBeenCalledTimes(2);
     expect(fetch).not.toHaveBeenCalledWith(
-      'https://server.example/api/auth/refresh',
+      expect.stringContaining('/api/auth/refresh-token'),
       expect.anything(),
     );
   });
@@ -393,7 +458,7 @@ describe('AuthSessionManager authenticated fetch', () => {
 
   test('surfaces refresh network failures as temporarily unavailable', async () => {
     const fetch = vi.fn(async (url: string) => {
-      if (url.endsWith('/api/auth/refresh')) {
+      if (url.includes('/api/auth/refresh-token')) {
         throw new Error('network unavailable');
       }
       return new Response(null, { status: 401 });
@@ -407,5 +472,32 @@ describe('AuthSessionManager authenticated fetch', () => {
       failureKind: AuthRefreshFailureKind.Network,
     });
     expect(testManager.onTerminalFailure).not.toHaveBeenCalled();
+  });
+
+  // 事故回归判据（2026-11-05/06）：model-api 的 profile-summary 对 zs-admin 签发的
+  // token 恒回 401。刷新路径修对之后，这类业务端点 401 应走「刷新成功 → 重试仍 401
+  // → 原样返回」，**绝不能**升级成终态并清除登录态（否则每轮聊天弹「登录已过期」）。
+  test('a persistent business-endpoint 401 recovers through a real refresh without expiring the session', async () => {
+    const fetch = vi.fn(async (url: string) => {
+      if (url.includes('/api/auth/refresh-token')) {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: { accessToken: 'access-new', refreshToken: 'refresh-old' },
+        }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(null, { status: 401 });
+    });
+    const testManager = createTestManager({ fetch });
+
+    const response = await testManager.manager.fetchWithAuth(
+      'https://model-api.example/api/user/profile-summary',
+    );
+
+    expect(response.status).toBe(401);
+    expect(testManager.onTerminalFailure).not.toHaveBeenCalled();
+    expect(testManager.saveTokens).toHaveBeenCalledOnce();
   });
 });

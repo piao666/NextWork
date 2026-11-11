@@ -348,10 +348,6 @@ import {
   startAuthLocalCallback,
 } from './libs/authLocalCallbackServer';
 import {
-  AuthSessionLiveness,
-  probeAuthSessionLiveness,
-} from './libs/authSessionLiveness';
-import {
   AuthSessionManager,
   resolveAuthSessionStatusFromError,
 } from './libs/authSessionManager';
@@ -421,6 +417,7 @@ import { resetDingtalkDwsAuth } from './libs/dingtalkDwsInstall';
 import { getDshEngineManager } from './libs/dshEngineManager';
 import {
   getAppBackendBaseUrl,
+  getEnterpriseRefreshTokenUrl,
   getHtmlSharePublicBaseUrl,
   getKitStoreUrl,
   getModelChannelsUrl,
@@ -7342,47 +7339,6 @@ if (!gotTheLock) {
     }
   };
 
-  /**
-   * 终态清除前的探活闸（workaround，2026-11-06 排障报告 §6.2-1，服务端 §6.1
-   * 修复后可整体回退）：refresh 被判终态 ≠ 凭证作废。model-api 的 profile-summary
-   * 从未接受过 zs-admin 签发的 token（两环境累计 248 次采样 0 成功），auth/refresh
-   * 又对活会话一律回 code:401「账号未登录」——终态直接清除会把这两个业务接口的
-   * 故障放大成全场登出（每轮聊天弹「登录已过期」+ 知识库绑定失联）。
-   * 清除前先用全天实测可用的 zs-admin enterprise/balance（同 token 42/42 code:0）
-   * 做最后裁决：
-   *   - Alive / Unknown → 保留登录态，只降级 profile/quota 显示（探活失败≠凭证作废）；
-   *   - Dead（zs-admin 明确拒认）→ 才允许清除并通知渲染层。
-   * 缺探活材料（无 accessToken/部门 ID）或探活内部异常 → 保持原行为直接清除，
-   * 不去猜。
-   */
-  const clearAuthSessionIfConfirmedDead = async (source: string): Promise<void> => {
-    try {
-      const accessToken = getAuthTokens()?.accessToken.trim();
-      const departmentId = getAuthUserDepartmentId();
-      if (accessToken && departmentId) {
-        const liveness = await probeAuthSessionLiveness({
-          fetchFn: (url, init) => net.fetch(url, init),
-          baseUrl: getNextclawAdminBaseUrl(),
-          departmentId,
-          accessToken,
-        });
-        if (liveness !== AuthSessionLiveness.Dead) {
-          console.warn(
-            `[Auth] ${source}: balance probe reports session ${liveness === AuthSessionLiveness.Alive ? 'alive' : 'unverifiable'}; keeping local auth session (profile/quota display stays degraded)`,
-          );
-          return;
-        }
-        console.warn(`[Auth] ${source}: balance probe rejected the access token; clearing local auth session`);
-      }
-    } catch (error) {
-      console.warn(`[Auth] ${source}: liveness probe failed unexpectedly; clearing local auth session`, error);
-    }
-    clearLocalAuthSession({
-      reason: AuthSessionChangeReason.RefreshRejected,
-      notifyRenderer: true,
-    });
-  };
-
   const authSessionManager = new AuthSessionManager({
     getTokens: getAuthTokens,
     saveTokens: tokens => saveAuthTokens(tokens.accessToken, tokens.refreshToken),
@@ -7392,23 +7348,20 @@ if (!gotTheLock) {
       headers.set('tenant-id', '1');
       return net.fetch(url, { ...options, headers });
     },
-    // refreshToken 是 zs-admin 签发的，刷新就必须回 zs-admin —— 绝不能复用
-    // getServerApiBaseUrl()。那个函数有两个取值，**都到不了 zs-admin**：
-    //   ① newapi_config.apiUrl（模型网关）：实测 POST /api/auth/refresh → 404
-    //   ② 回退 https://lobsterai-server.youdao.com（门户网关）：不认 zs-admin 的
-    //      token，实测 → 401 {"code":40100,"message":"登录已过期，请重新登录"}
-    //
-    // 2026-10-26 客户现场（诊断包 c60883ef）两条分支先后都撞上了，刷新**从未成功
-    // 过一次**：11:39:06 走 ① 拿 404；16:45:31 走 ② 拿 40100。后果是 token 一过期
-    // 就只能靠用户手动重登，且重登成功后 787ms，一个登出前遗留的 in-flight 请求拿到
-    // 401 又触发这里，被误判终态后把刚写入的新 token 一并清掉（详见下方
-    // TERMINAL_REFRESH_ERROR_CODES 与 authSessionManager 的 superseded 检查）。
-    //
-    // 端点实测（2026-10-26）：POST https://zs-admin.maas.com.cn/admin-api/system/auth/refresh
-    // → HTTP 200 信封体，假 token 返回 {"code":401,"msg":"账号未登录"}，路径确认存在。
-    getRefreshUrl: () => `${getNextclawAdminBaseUrl()}/admin-api/system/auth/refresh`,
-    buildRefreshRequestBody: refreshToken => JSON.stringify(withKeyfromBody({ refreshToken })),
-    // 凭证**确认作废**时唯一的自救出口：清认证态 + 通知渲染层回登录页（弹
+    // refreshToken 是 zs-admin 签发的，刷新就必须回 zs-admin，且必须用**真实契约**：
+    //   ① 路径是 /admin-api/system/auth/refresh-token，**不是** /auth/refresh。
+    //      /auth/refresh 在 zs-admin 不存在，安全链会把未知路径当未认证请求，回
+    //      HTTP 200 信封 {"code":401,"msg":"账号未登录"}。2026-10-26 把这句兜底响应
+    //      误读成「端点存在、只是 token 无效」，于是 refresh 从未成功过一次，token
+    //      一过期就被判终态、清掉登录态（每轮聊天弹「登录已过期」+ 知识库绑定失联）。
+    //   ② refreshToken 只能走 **query**（AuthController @PermitAll + @RequestParam），
+    //      JSON body 不生效（服务端不读 body）。token 在 query 上，body 只留归因字段。
+    // 2026-11-11 两环境实测：POST .../auth/refresh-token?refreshToken=<活值> → code:0 +
+    // 新 accessToken；同一 token 打旧路径 /auth/refresh → code:401。
+    // （不要再复用 getServerApiBaseUrl()：它被 newapi_config 覆盖成模型网关域名。）
+    getRefreshUrl: getEnterpriseRefreshTokenUrl,
+    buildRefreshRequestBody: () => JSON.stringify(withKeyfromBody({})),
+    // 凭证确认作废时唯一的自救出口：清认证态 + 通知渲染层回登录页（弹
     // coworkErrorNextWorkLoginExpired 提示）。只动认证相关的 kv 与模型元数据，
     // 不碰对话数据，所以清完重新登录即可恢复。
     //
@@ -7416,12 +7369,13 @@ if (!gotTheLock) {
     // 「瞬态」，用户就会卡在「提示稍后重试」的死循环里、永远等不到去重新登录——
     // 触发条件见 authSessionManager.ts 的 REFRESH_REJECTION_TERMINAL_THRESHOLD。
     //
-    // ⚠️ TerminalFailure ≠ 凭证作废：见上方 clearAuthSessionIfConfirmedDead 的
-    // 探活闸说明（2026-11-06 排障报告 §6.2-1）。
-    onTerminalFailure: result => {
-      void clearAuthSessionIfConfirmedDead(
-        `terminal refresh failure (status: ${result.httpStatus ?? 'unknown'}, code: ${result.errorCode ?? 'unknown'})`,
-      );
+    // 修好刷新路径后，TerminalFailure 只会在凭证**真的**失效时出现（刷新令牌
+    // 无效/过期、企业成员被移出），所以这里直接清除是正确的，不需要再探活兜底。
+    onTerminalFailure: () => {
+      clearLocalAuthSession({
+        reason: AuthSessionChangeReason.RefreshRejected,
+        notifyRenderer: true,
+      });
     },
     onRefreshSuccess: result => {
       syncOpenClawConfig({
@@ -18119,11 +18073,7 @@ if (sessionAgentId !== 'main') {
           getRendererToken: () => getStore().get<{ userInfo?: { token?: string } }>('user_config')?.userInfo?.token,
           trustedOrigins: [getNextclawAdminBaseUrl(), getAppBackendBaseUrl()].map(url => new URL(url).origin),
           refresh: reason => authSessionManager.refresh(reason),
-          // 与 authSessionManager.onTerminalFailure 共用同一探活闸：
-          // api:fetch 恢复链里的终态同样先经 enterprise/balance 确认再清除。
-          expire: () => {
-            void clearAuthSessionIfConfirmedDead('api recovery session expiry');
-          },
+          expire: () => clearLocalAuthSession({ reason: AuthSessionChangeReason.RefreshRejected, notifyRenderer: true }),
         });
         console.log(
           `[api:fetch] ${options.method} ${sanitizedUrl} -> ${result.status} ${result.statusText}`,
