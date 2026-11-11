@@ -2245,3 +2245,58 @@ superseded` → UI「刚更新了配置或插件，AI 引擎重启了一下，�
 patchHash 变，重建前关 dev 应用）。已发布包不受影响，测试机要装新包才修好。
 
 **退役条件**：上游 `resolveReloadAgentIds` 自带 model-runtime 作用域判定时删掉本 patch。
+
+## 子 agent 完成结果回传按 token 预算：512 截断砍掉结论，主 agent 编造答案（1111）
+
+`openclaw-subagent-completion-findings-budget-20261111.patch` 修「子 agent 查出 12 天
+>20 点下班、主 agent 答 0 天」的回传截断。**现场**（1111 会话 7139d8d1，NextWorkTest）：
+主 agent spawn+yield 等结果，子 agent 31 天查完出 1857 字符报告（结论在第 ~1300 字符），
+引擎 requester-settle-wake 把 child result 用 `wrapPromptDataBlock(maxEscapedChars=512)`
+截到表格第 9 行 `| **10/9** | **20:` 就断，附 `[child result truncated]`；唤醒前导只有
+"send your consolidated final answer now" 无截断处置指引，spawn 注记又明令不许轮询 →
+主模型明知截断仍编出「0 天」。**这是上游 v2026.8.1 原生 bug**（vendored 文件与上游 tag
+逐字节一致、本地补丁从未触碰），上游 #172068（10-14）起已重构修复（160k 字符 + 水位
+分配 + 标记内嵌 sessionKey），我们冻结在 8.1 → 本补丁按 8.1 管线回植其思路。
+
+**三处治本**：
+
+1. `agents/subagents/announce/subagent-announce-output.ts` —— findings 预算从字符制改
+   **CJK 感知估算 token 制**（`@openclaw/normalization-core/cjk-chars`，与 precheck 同
+   口径）：聚合 `48_000`、单子 `clamp(48000/n, 1_000, 24_000)` 估算 token。选 48k 的
+   依据：舰队窗口下限 glm-5.1 202,752（运行时核实自后端平台表下发），48k + 系统提示
+   最坏 ~51k + 历史 60k = 159k < 182k 预算线，压缩救不回当前轮注入消息所以必须预算侧
+   兜死。超预算子结果**头 70% + 尾 25% 保留**（结论在尾部），按实测 token 溢出比例
+   迭代缩放（≤3 次，`<`→`&lt;` 转义膨胀 3.8× 也收敛）；截断标记内嵌恢复指引与钥匙：
+   `[child result truncated; full reply: sessions_history sessionKey=… (text fields
+   truncated to 4,000 characters)]`；聚合溢出丢弃行改为给出被省略子的 session keys。
+   交付链路已核验无二次截断（settle-wake 直投 gateway `agent`，schema 无 maxLength；
+   steering 24k/6k 是另一条队列不经此消息；cron 被 settle-wake 代码级排除）。
+2. `agents/agent-run-terminal-reply.ts` —— 捕获 `4_096` → `32_768`（否则 >4k 报告在
+   源头就被砍，①预算放大无效；选 32 768 不选 65 536：CJK 32k ≈ 98KB 不触发
+   chat.history 128KB 单条字节闸，面板不降级）。agents_wait 展示仍受 16k/32k/64k
+   工具结果守卫压制，registry 三份序列化增长可忽略。
+3. `cron/isolated-agent/subagent-followup.ts` —— 兜底拼接加 8 000 字符帽（保最新
+   丢最旧）：捕获上限放大后 4 个孙代回复最坏 128k 会撞外发渠道限制。
+
+**刻意不动**（记入 Stage 2，随引擎升级对齐上游）：internal-events 6000 与 steering
+6000/24000（未 yield 的普通 announce 路径，已是 512 的 12 倍）、sessions_history 4000
+（上游同样保留并在标记里如实声明）、verbatim 编码、上游水位分配全套与 transcript
+直读。app 侧配套（`openclawConfigSync.ts` 822 行）：工具名 `sessions_resume/sessions_read`
+（引擎不存在）修正为 `sessions_history` + 截断纪律一句，AGENTS.md 预算余量 7,900 字符。
+
+**测试**：`subagent-announce-output.test.ts` 重写 5 个旧预算断言并新增 2 个回归（1857
+字符 CJK 报告全量送达无标记、大报告头尾保留且含 sessionKey）；
+`subagent-announce.requester-settle-wake.test.ts` 新增唤醒消息级回归（yield 批量单子
+报告结论完整进 triggerMessage，76/76）；`subagent-announce-delivery.test.ts` 直投截断
+断言 4 096→32 768；announce 目录 815/817（2 红为 `storePath` Windows 路径分隔符存量
+环境问题，stash 原树复验同样红，与本 patch 无关）；`tsgo:prod` 类型检查 0 新错（原树
+基线 7 错完全一致）；app 侧 `openclawConfigSync.runtime.test.ts` 全文件 108/109（1 红为
+新配置键 vs 待重建旧 runtime 的存量问题，stash 复验同样红）。补丁正反向 apply 双验证
+通过、白名单 25/25、apply 脚本整体 exit 0。
+
+**生效条件**：改的是引擎源码 → **必须重建 runtime 并重启应用**（不能只热更新
+renderer）。方案、溯源与影响评估全文见
+`docs/1111-子agent完成结果回传截断-根因溯源与修复方案.md`。
+
+**退役条件**：引擎升级到 ≥2026.11.x（上游 #172068 系已含彻底版）时整体删掉本 patch；
+仅 `subagent-followup` 拼接帽若上游加了同等兜底也一并退役。

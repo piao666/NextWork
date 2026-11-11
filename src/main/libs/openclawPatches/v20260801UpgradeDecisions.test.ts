@@ -134,6 +134,15 @@ const RETAINED_PATCHES = [
   // 降级为保留重试，不再让 23 条全绿的文件在 afterAll 挂红。
   'openclaw-test-tempdir-windows-handle-defer.patch',
   'openclaw-subagent-cleanup-finalize-best-effort.patch',
+  // 2026-11-11（会话 7139d8d1）：子 agent 查出 12 天 >20 点下班，主 agent 答 0 天。
+  // settle-wake 注入的 child result 被上游 512 转义字符截断、结论段永远到不了父
+  // 会话（上游 #172068 已修，我们冻结在 8.1）。本补丁按 8.1 管线回植其预算思路：
+  // findings 改 CJK 感知估算 token 制（聚合 48k/单子 24k/下限 1k，glm-5.1 的
+  // 202,752 窗口数学上不被顶穿）、头 70%+尾 25% 保留、截断标记内嵌
+  // sessions_history sessionKey 恢复指引、省略行给 keys；terminal reply 捕获
+  // 4096→32768；cron 兜底拼接加 8000 帽。方案与影响评估见
+  // docs/1111-子agent完成结果回传截断-根因溯源与修复方案.md。
+  'openclaw-subagent-completion-findings-budget-20261111.patch',
   'openclaw-tool-argument-validation-allowed-properties.patch',
   'openclaw-tool-call-stringified-json-args.patch',
   'openclaw-tool-update-diagnostic-progress.patch',

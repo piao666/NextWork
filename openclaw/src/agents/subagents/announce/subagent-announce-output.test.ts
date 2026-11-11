@@ -2,6 +2,10 @@
 // compact stats, and wait-outcome text used in announce messages.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  estimateStringChars,
+  estimateTokensFromChars,
+} from "@openclaw/normalization-core/cjk-chars";
+import {
   testing,
   applySubagentWaitOutcome,
   buildCompactAnnounceStatsLine,
@@ -9,6 +13,8 @@ import {
   dedupeLatestChildCompletionRows,
   readSubagentOutput,
 } from "./subagent-announce-output.test-support.js";
+
+const estimateTokens = (value: string) => estimateTokensFromChars(estimateStringChars(value));
 
 type CallGateway = typeof import("../../../gateway/call.js").callGateway;
 type GetRuntimeConfig = typeof import("./subagent-announce.runtime.js").getRuntimeConfig;
@@ -547,7 +553,7 @@ describe("buildChildCompletionFindings", () => {
     expect(findings).toContain(`status: ${expected}`);
   });
 
-  it("hard-bounds each child result and the aggregate parent prompt", () => {
+  it("hard-bounds each child result and the aggregate findings in estimated tokens", () => {
     const findings = buildChildCompletionFindings(
       Array.from({ length: 8 }, (_, index) => ({
         childSessionKey: `agent:main:subagent:${index}`,
@@ -559,10 +565,10 @@ describe("buildChildCompletionFindings", () => {
     );
 
     expect(findings).toBeDefined();
-    expect(findings!.length).toBeLessThanOrEqual(4_096);
+    expect(estimateTokens(findings!)).toBeLessThanOrEqual(48_000);
     expect(findings).toContain("status: ok");
-    expect(findings).toContain("[child result truncated]");
-    expect(findings).toContain("additional child completion result");
+    expect(findings).toContain("child result truncated");
+    expect(findings).toContain("sessions_history sessionKey=");
     expect(findings).toContain("</prompt-data>");
     for (const character of findings ?? "") {
       const code = character.charCodeAt(0);
@@ -570,21 +576,84 @@ describe("buildChildCompletionFindings", () => {
     }
   });
 
-  it("bounds a single child result's escaped output with a visible marker", () => {
+  it("bounds a single child result in estimated tokens and keeps the tail", () => {
     const findings = buildChildCompletionFindings([
       {
         childSessionKey: "agent:main:subagent:angle-dense",
         task: "angle-dense result",
         createdAt: 1,
-        completion: { resultText: `${"<".repeat(6_000)}-tail` },
+        completion: { resultText: `${"<".repeat(120_000)}-tail` },
         execution: { outcome: { status: "ok" } },
       },
     ]);
 
     const block = findings?.match(/<prompt-data>\n([\s\S]*?)\n<\/prompt-data>/)?.[1];
     expect(block).toBeDefined();
-    expect(block!.length).toBeLessThanOrEqual(512);
-    expect(block!.endsWith("[child result truncated]")).toBe(true);
+    expect(estimateTokens(block!)).toBeLessThanOrEqual(24_000);
+    expect(block).toContain("child result truncated");
+    expect(block).toContain('sessions_history sessionKey="agent:main:subagent:angle-dense"');
+    expect(block).toContain("&lt;");
+    expect(block).toContain("-tail");
+  });
+
+  // 2026-11-11 regression (session 7139d8d1): a 1,857-char CJK report was cut at
+  // 512 escaped chars and the requester answered "0 days" against the child's
+  // 12-day conclusion — the conclusion must now arrive whole.
+  it("delivers a realistic CJK report in full without a truncation marker", () => {
+    const report = [
+      "All 31 days queried. Let me compile the final results.",
+      "",
+      "## 查询结果",
+      "",
+      "**用户**: 060600286821508330",
+      "**考勤组**: 卓世科技（固定班制，计划上班 09:00 / 下班 18:00 CST）",
+      "**查询范围**: 2026年10月1日 - 10月31日",
+      "",
+      "### 10月逐日概况",
+      ...Array.from({ length: 31 }, (_, day) => `| 10/${day + 1} | 工作日 | 19:27:02 | 否 |`),
+      "",
+      "### 汇总",
+      "",
+      "**下班打卡超过20点的天数：12天**",
+      "12. 10月29日 — 22:17:47",
+    ].join("\n");
+    const findings = buildChildCompletionFindings([
+      {
+        childSessionKey: "agent:main:subagent:73691734",
+        task: "10月考勤查询",
+        createdAt: 1,
+        completion: { resultText: report },
+        execution: { outcome: { status: "ok" } },
+      },
+    ]);
+
+    expect(findings).toBeDefined();
+    expect(findings).toContain("**下班打卡超过20点的天数：12天**");
+    expect(findings).toContain("12. 10月29日 — 22:17:47");
+    expect(findings).not.toContain("child result truncated");
+  });
+
+  it("keeps a child's tail conclusion when a large report exceeds the token budget", () => {
+    const report = [
+      ...Array.from({ length: 4_000 }, (_, index) => `第${index + 1}行：过程记录数据。`),
+      "结论：下班打卡超过20点的天数是 12 天",
+    ].join("\n");
+    const findings = buildChildCompletionFindings([
+      {
+        childSessionKey: "agent:main:subagent:tail-keeper",
+        task: "long report",
+        createdAt: 1,
+        completion: { resultText: report },
+        execution: { outcome: { status: "ok" } },
+      },
+    ]);
+
+    const block = findings?.match(/<prompt-data>\n([\s\S]*?)\n<\/prompt-data>/)?.[1];
+    expect(block).toBeDefined();
+    expect(estimateTokens(block!)).toBeLessThanOrEqual(24_000);
+    expect(block).toContain("child result truncated");
+    expect(block).toContain('sessions_history sessionKey="agent:main:subagent:tail-keeper"');
+    expect(block).toContain("结论：下班打卡超过20点的天数是 12 天");
   });
 
   it("sanitizes child results before applying their escaped output budget", () => {
@@ -603,12 +672,10 @@ describe("buildChildCompletionFindings", () => {
   });
 
   it("retains a later actionable failure when earlier children exceed the remaining budget", () => {
-    // Bounding each child's escaped output (this fix) shrank a single
-    // oversized child from ~4x the 512-char budget down to ~512, so it now
-    // takes 7 oversized successes (not 2) to pressure the 4096-char
-    // aggregate cap in buildChildCompletionFindings.
+    // Per-child budgets share the 48k-token aggregate with a 1k floor, so it now
+    // takes dozens of oversized successes (not 7) to pressure the aggregate cap.
     const findings = buildChildCompletionFindings([
-      ...Array.from({ length: 7 }, (_, index) => ({
+      ...Array.from({ length: 60 }, (_, index) => ({
         childSessionKey: `agent:main:subagent:success-${index}`,
         task: `large result ${index + 1}`,
         createdAt: index + 1,
@@ -618,7 +685,7 @@ describe("buildChildCompletionFindings", () => {
       {
         childSessionKey: "agent:main:subagent:failure",
         task: "later actionable failure",
-        createdAt: 8,
+        createdAt: 61,
         completion: { resultText: "Permission required." },
         execution: {
           outcome: { status: "error", error: "Writable session authorization required." },
@@ -626,19 +693,19 @@ describe("buildChildCompletionFindings", () => {
       },
     ]);
 
-    expect(findings!.length).toBeLessThanOrEqual(4_096);
+    expect(estimateTokens(findings!)).toBeLessThanOrEqual(48_000);
     expect(findings).toContain("large result 1");
     expect(findings).toContain("later actionable failure");
     expect(findings).toContain("status: error: Writable session authorization required.");
     expect(findings).toContain("additional child completion results omitted");
+    expect(findings).toContain("sessions_history session keys");
   });
 
   it("prioritizes an oversized failed completion over a competing oversized success", () => {
-    // 6 oversized successes alone just fit the 4096-char aggregate cap; an
-    // oversized failure appended after them must still win its slot,
-    // displacing the lowest-priority (chronologically last) success.
+    // The actionable failure is admitted first and the chronologically last
+    // successes are the ones displaced by the aggregate token cap.
     const findings = buildChildCompletionFindings([
-      ...Array.from({ length: 6 }, (_, index) => ({
+      ...Array.from({ length: 60 }, (_, index) => ({
         childSessionKey: `agent:main:subagent:success-${index}`,
         task: `large result ${index + 1}`,
         createdAt: index + 1,
@@ -656,11 +723,12 @@ describe("buildChildCompletionFindings", () => {
       },
     ]);
 
-    expect(findings!.length).toBeLessThanOrEqual(4_096);
+    expect(estimateTokens(findings!)).toBeLessThanOrEqual(48_000);
     expect(findings).toContain("later oversized failure");
     expect(findings).toContain("status: error: Writable session authorization required.");
-    expect(findings).not.toContain("large result 6");
-    expect(findings).toContain("[1 additional child completion result omitted");
+    expect(findings).not.toContain("large result 60");
+    expect(findings).toContain("additional child completion results omitted");
+    expect(findings).toContain("sessions_history session keys");
   });
 
   it("keeps escaped child data and oversized failure metadata inside the same hard cap", () => {
@@ -676,10 +744,10 @@ describe("buildChildCompletionFindings", () => {
     ]);
 
     expect(findings).toBeDefined();
-    expect(findings!.length).toBeLessThanOrEqual(4_096);
+    expect(estimateTokens(findings!)).toBeLessThanOrEqual(48_000);
     expect(findings).toContain("status: error:");
     expect(findings).toContain("&lt;");
-    expect(findings).toContain("[child result truncated]");
+    expect(findings).toContain("child result truncated");
     expect(findings).toContain("</prompt-data>");
   });
 
