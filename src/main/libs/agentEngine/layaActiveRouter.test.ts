@@ -488,6 +488,15 @@ describe('computeMargin · 领先幅度（路线 A 观测）', () => {
     expect(computeMargin(dist, false).margin).toBeCloseTo(0.05, 4);
   });
 
+  test('单候选：排除 none 后不足 2 项 → 回退用 none 作对手', () => {
+    // 实战场景（c101）：Stage1 只召回 docx 一个候选，none 是唯一对手。
+    expect(computeMargin({ 'office-docx': 0.882, none: 0.118 }).margin).toBeCloseTo(0.764, 4);
+    // c108 场景
+    expect(computeMargin({ none: 0.028, 'office-xlsx': 0.972 }).margin).toBeCloseTo(0.944, 4);
+    // 单候选且无 none（协议不给兜底项）→ 无从判断
+    expect(computeMargin({ 'office-docx': 0.9 }).margin).toBeNull();
+  });
+
   test('无效输入 → margin 为 null（门控侧不门控）', () => {
     expect(computeMargin(null).margin).toBeNull();
     expect(computeMargin(undefined).margin).toBeNull();

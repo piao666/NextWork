@@ -115,14 +115,20 @@ type RawAnswers = {
 /**
  * 从概率分布里算 margin（第一 − 第二）。
  *
- * 为什么排除 none：none 的竞争关系由 `none_probability` 单独表达，若把它算进
+ * **优先排除 none**：none 的竞争关系由 `none_probability` 单独表达，若把它算进
  * 「第二名」，margin 会被 none 项污染（模型可能对技能排序很确定、但 none 概率
- * 也高，导致 margin 被压小）。默认只在「技能之间」比。
+ * 也高，导致 margin 被压小）。
  *
- * 返回 null 的三种情形（均表示「无从判断」，门控侧当作不门控）：
+ * **单候选回退**（2026-11-11 实测发现的 bug）：Stage1 只召回 1 个候选时，
+ * 排除 none 后只剩 1 项、算不出「第二名」。但此时 **none 就是唯一对手**——
+ * 例如 c101 的 `docx=0.882 / none=0.118`，模型其实非常确定（margin 0.764）。
+ * 所以排除 none 后不足 2 项时，自动回退到「含 none」的比较，绝不让单候选
+ * 场景恒为 null。
+ *
+ * 返回 null 的情形（均表示「无从判断」，门控侧当作不门控）：
  *   - probabilities 缺失 / 非对象；
- *   - 有效候选 < 2（只有一个技能，没有「第二名」）；
- *   - 所有概率都是 0（协议异常）。
+ *   - 有效项 < 2（含 none 后仍不足，说明协议异常）；
+ *   - 所有概率都是 0。
  */
 export function computeMargin(
   probabilities: unknown,
@@ -133,13 +139,16 @@ export function computeMargin(
   }
   const normalized: Record<string, number> = {};
   for (const [key, value] of Object.entries(probabilities as Record<string, unknown>)) {
-    if (typeof value === 'number' && Number.isFinite(value)) normalized[key] = value;
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) normalized[key] = value;
   }
-  const values = Object.entries(normalized)
-    .filter(([key]) => !excludeNone || key !== 'none')
+  const rank = (exclude: boolean): number[] => Object.entries(normalized)
+    .filter(([key]) => !exclude || key !== 'none')
     .map(([, value]) => value)
-    .filter((value) => value > 0)
     .sort((a, b) => b - a);
+
+  let values = rank(excludeNone);
+  // 单候选回退：排除 none 后不足 2 项 → 用 none 作为对手再比一次。
+  if (values.length < 2 && excludeNone) values = rank(false);
   if (values.length < 2) return { margin: null, normalized };
   return { margin: +(values[0] - values[1]).toFixed(4), normalized };
 }

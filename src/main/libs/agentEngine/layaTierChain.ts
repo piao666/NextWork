@@ -327,11 +327,14 @@ export function parseL2LayaTierDecision(
       if (typeof value === 'number' && Number.isFinite(value)) normalized[key] = value;
     }
     probabilities = normalized;
-    const ranked = Object.entries(normalized)
-      .filter(([key]) => key !== 'none')
+    const rank = (excludeNone: boolean): number[] => Object.entries(normalized)
+      .filter(([key]) => !excludeNone || key !== 'none')
       .map(([, value]) => value)
-      .filter((value) => value > 0)
       .sort((a, b) => b - a);
+    // 单候选回退：排除 none 后不足 2 项时，用 none 作为对手再比一次
+    // （Stage1 只召回 1 个技能时，none 就是唯一对手）。
+    let ranked = rank(true);
+    if (ranked.length < 2) ranked = rank(false);
     if (ranked.length >= 2) margin = +(ranked[0] - ranked[1]).toFixed(4);
   }
   const usageInput = body.usage?.input_tokens;
