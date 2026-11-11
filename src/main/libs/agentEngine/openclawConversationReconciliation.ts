@@ -131,8 +131,19 @@ export type MergePendingScheduledTaskRunOptions = {
    * 回调收到 metadata 里的 run 级 key；runKey 为 null（无法判定归属 run）时
    * 调用方应返回 false —— 判不出活跃就当不活跃，宁可少插一条也不养僵尸。
    * 不传整个 options 时维持旧行为（全部插回），供历史调用方与回归测试使用。
+   *
+   * ⚠️ **runKey 为 null 是常态，不是异常**（2026-11-11 本机现场定案）。
+   * 引擎的 cron `started` 事件**不带 runId**，sessionKey 又常是 legacy 写法
+   * `cron:<jobId>`（没有 `:run:` 段）—— `resolveOpenClawCronRunHistoryKey`
+   * 两条路都拿不到 runId，pending 条的 metadata 里因此没有
+   * `openclawCronRunSessionKey`。按「null 就返回 false」处理，这一轮的唤醒条
+   * 会在 run 中途的任何一次 full replace 里被当成僵尸条抹掉，随后 reconcile
+   * 闸③「no wake message in the run window」早退 —— 失败播报一个字都落不进去。
+   *
+   * 所以回调多了第二个参数 `timestamp`（pending 条的落库时刻）：调用方在
+   * runKey 缺席时改用会话级兜底（本轮 run 在飞 + 条不早于起跑时刻）。
    */
-  isRunActive?: (runKey: string | null) => boolean;
+  isRunActive?: (runKey: string | null, timestamp: number | undefined) => boolean;
 };
 
 /**
@@ -299,7 +310,10 @@ export const mergePendingScheduledTaskRunEntries = (
     // 插回 —— 下一次 full replace 自然把它收敛掉，对齐点从 -1 回到真实值。
     // 2026-11-06 实机（诊断包 969d0d7b）：13 条早已 finished 的僵尸 pending
     // 每轮无条件插回，钉钉 PC 端抖了一整天。
-    if (options?.isRunActive && !options.isRunActive(readCronRunMetadataKey(entry.metadata))) {
+    if (
+      options?.isRunActive
+      && !options.isRunActive(readCronRunMetadataKey(entry.metadata), entry.timestamp)
+    ) {
       return false;
     }
     return true;

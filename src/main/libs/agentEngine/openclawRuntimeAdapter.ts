@@ -122,10 +122,6 @@ import type { SubagentRunStore } from '../../subagentRunStore';
 import { hasInFlightConfigSync, waitForConfigSyncSettled } from '../configSyncGate';
 import { setCoworkProxySessionId } from '../coworkOpenAICompatProxy';
 import {
-  OpenClawConfigDeliveryMode,
-  type OpenClawConfigDeliveryResult,
-} from '../openclawConfigDelivery';
-import {
   extractAskUserCallFromAssistantText,
   extractOpenClawAssistantStreamDelta,
   extractOpenClawAssistantStreamParts,
@@ -142,6 +138,10 @@ import {
   parseManagedSessionKey,
   resolveEngineSessionKey,
 } from '../openclawChannelSessionSync';
+import {
+  OpenClawConfigDeliveryMode,
+  type OpenClawConfigDeliveryResult,
+} from '../openclawConfigDelivery';
 import { ConfigWorkloadState } from '../openclawConfigObservation';
 import {
   OPENCLAW_AGENT_TIMEOUT_SECONDS,
@@ -13494,14 +13494,54 @@ this.logAssistantModelLabel(
     this.cronRunOwnerByJobId.delete(cronKey.scheduledTaskId);
   }
 
-  /** mergePending 插回判据：这条 pending 的 run 还在飞吗（含 stale 兜底）。 */
-  private isCronRunActive(runKey: string | null): boolean {
-    if (!runKey) return false;
-    const startedAt = this.activeCronRunsByRunKey.get(runKey);
-    if (startedAt == null) return false;
-    if (Date.now() - startedAt > OpenClawRuntimeAdapter.ACTIVE_CRON_RUN_STALE_MS) {
-      this.activeCronRunsByRunKey.delete(runKey);
-      return false;
+  /**
+   * mergePending 插回判据：这条 pending 的 run 还在飞吗（含 stale 兜底）。
+   *
+   * **runKey 缺席是常态**（2026-11-11 本机现场定案）：引擎的 cron `started` 事件
+   * 不带 runId，sessionKey 又常是 legacy `cron:<jobId>` 写法（没有 `:run:` 段），
+   * `resolveOpenClawCronRunHistoryKey` 两条路都拿不到 runId —— 这一轮的 pending
+   * 条 metadata 里就没有 `openclawCronRunSessionKey`。旧实现 `if (!runKey) return
+   * false` 会把这条**正在飞的**唤醒条判成僵尸，run 中途任何一次 full replace 都
+   * 把它抹掉；随后 reconcile 闸③ 报 `no wake message in the run window`，
+   * 失败播报一个字都落不进去（18:31:46 现场：started 3 秒后唤醒条就没了）。
+   *
+   * 现在补会话级兜底：runKey 拿不到时，改看**该会话**这一轮 run 是否在飞
+   * （cronRunsInFlight，started 登记、finished 收口、超时兜底），且这条 pending
+   * 不早于起跑时刻（timestamp 是落库时刻，早于起跑的一定是历史遗留条）。
+   * 按会话判活跃在这里是安全的：本方法只服务「IM 播报镜像会话里由 cron 写的
+   * pending 条」，而 cronRunsInFlight 的键正是这个会话 id。
+   *
+   * @param runKey pending 条 metadata 里的 run 级 key（可能为 null）。
+   * @param sessionId 该 pending 条所在的本地会话（runKey 缺席时用它兜底）。
+   * @param timestamp pending 条的落库时刻（用于排除历史遗留条）。
+   */
+  private isCronRunActive(
+    runKey: string | null,
+    sessionId?: string,
+    timestamp?: number,
+  ): boolean {
+    if (runKey) {
+      const startedAt = this.activeCronRunsByRunKey.get(runKey);
+      if (startedAt == null) return false;
+      if (Date.now() - startedAt > OpenClawRuntimeAdapter.ACTIVE_CRON_RUN_STALE_MS) {
+        this.activeCronRunsByRunKey.delete(runKey);
+        return false;
+      }
+      return true;
+    }
+
+    // runKey 缺席：按会话兜底（见方法头注释）。判不出会话就当不活跃 ——
+    // 宁可少插一条也不养僵尸。
+    if (!sessionId) return false;
+    // 复用同一套 stale 兜底：cronRunsInFlight 里的起跑时刻过期即视为收口。
+    if (!this.isCronRunInFlight(sessionId)) return false;
+    const startedAtMs = this.cronRunsInFlight.get(sessionId);
+    if (startedAtMs === undefined) return false;
+    // 早于起跑时刻的条是上一轮遗留，不许借这一轮的活跃位复活。
+    if (typeof timestamp === 'number' && Number.isFinite(timestamp)) {
+      // 留 5 秒容差：唤醒条与 cronRunsInFlight.set 在同一处、但落库时刻由
+      // store 打点，时钟精度与事务提交顺序都可能让 timestamp 略早于起跑时刻。
+      return timestamp >= startedAtMs - 5_000;
     }
     return true;
   }
@@ -21117,7 +21157,7 @@ this.logAssistantModelLabel(
       // renderer reloadActive，钉钉 PC 端整日抖动 —— 手机端不走本地渲染链，
       // 所以只有 PC 抖。
       entriesToStore = mergePendingScheduledTaskRunEntries(entriesToStore, localEntries, {
-        isRunActive: (runKey) => this.isCronRunActive(runKey),
+        isRunActive: (runKey, timestamp) => this.isCronRunActive(runKey, sessionId, timestamp),
       });
 
       this.store.replaceConversationMessages(sessionId, applyLocalTimestampsToEntries(entriesToStore, localEntries));

@@ -313,3 +313,72 @@ describe('findTailAlignment 认 cron 包装等价', () => {
     )).toBe(true);
   });
 });
+
+/**
+ * 2026-11-11 本机现场（微信私聊 / job 955dccb3「娱乐新闻推荐」/ 会话 26c9acfb）：
+ * 手动触发后马上退出应用，重进看到「失败 · 2m · 这一轮没有跑完」，可微信会话里
+ * 一条报错都没有。
+ *
+ * 日志时序钉死病根：
+ *   18:31:46.370  surfaced cron task message up front（唤醒条落库）
+ *   18:31:49.827  [Reconcile] full replace — local: 11 → auth: 10 alignIdx: -1
+ *                 （3 秒后唤醒条就被整段替换抹掉）
+ *   18:33:59.171  interrupted-run reconcile: no wake message in the run window;
+ *                 skipping（闸③ 找不到唤醒条，直接早退）
+ *
+ * 为什么唤醒条会被抹：引擎的 cron `started` 事件**不带 runId**，sessionKey 又
+ * 是 legacy `cron:<jobId>` 写法（无 `:run:` 段）—— resolveOpenClawCronRunHistoryKey
+ * 两条路都拿不到 runId，pending 条 metadata 里因此没有 openclawCronRunSessionKey。
+ * 旧实现 isRunActive 对 runKey=null 一律返回 false，这条**正在飞的**唤醒条就被
+ * 当成僵尸条丢掉。
+ */
+describe('runKey 缺席的 pending（2026-11-11 微信现场）', () => {
+  const pendingWithoutRunKey = (text: string, timestamp?: number): ReconciledConversationEntry => ({
+    role: 'user',
+    text,
+    ...(timestamp !== undefined ? { timestamp } : {}),
+    metadata: { [PENDING_SCHEDULED_TASK_RUN_FLAG]: true },
+  });
+
+  test('runKey 为 null 时回调拿到 timestamp，可据此判活', () => {
+    const seen: Array<{ runKey: string | null; timestamp: number | undefined }> = [];
+    const authoritative = [userEntry('历史'), assistantEntry('回复')];
+    const local = [
+      userEntry('历史'),
+      assistantEntry('回复'),
+      pendingWithoutRunKey('每天推荐2个热度最高的娱乐新闻给我', 1_000),
+    ];
+
+    const merged = mergePendingScheduledTaskRunEntries(authoritative, local, {
+      isRunActive: (runKey, timestamp) => {
+        seen.push({ runKey, timestamp });
+        return true;
+      },
+    });
+
+    expect(seen).toHaveLength(1);
+    expect(seen[0].runKey).toBeNull();
+    expect(seen[0].timestamp).toBe(1_000);
+    // 判活 → 插回最后一条 assistant 之前。
+    expect(merged.map((entry) => entry.text)).toEqual([
+      '历史',
+      '每天推荐2个热度最高的娱乐新闻给我',
+      '回复',
+    ]);
+  });
+
+  test('runKey 为 null 且判不活跃 → 照旧收敛（不养僵尸）', () => {
+    const authoritative = [userEntry('历史'), assistantEntry('回复')];
+    const local = [
+      userEntry('历史'),
+      assistantEntry('回复'),
+      pendingWithoutRunKey('早已结束的任务', 1_000),
+    ];
+
+    const merged = mergePendingScheduledTaskRunEntries(authoritative, local, {
+      isRunActive: () => false,
+    });
+
+    expect(merged).toHaveLength(2);
+  });
+});
