@@ -36,10 +36,10 @@ describe('AppQuitConfirmationGate', () => {
     expect(gate.isPromptOpen()).toBe(true);
     expect(gate.resolveQuitRequest()).toBe(AppQuitRequestVerdict.Ignore);
 
-    expect(gate.finishPrompt(false)).toBe(false);
+    expect(gate.finishPrompt(false)).toEqual({ proceed: false, source: 'user-cancelled' });
     expect(gate.isPromptOpen()).toBe(false);
     expect(gate.resolveQuitRequest()).toBe(AppQuitRequestVerdict.Prompt);
-    expect(gate.finishPrompt(true)).toBe(true);
+    expect(gate.finishPrompt(true)).toEqual({ proceed: true, source: 'user-confirmed' });
     expect(gate.isPromptOpen()).toBe(false);
   });
 
@@ -61,11 +61,13 @@ describe('AppQuitConfirmationGate', () => {
     expect(gate.isPromptOpen()).toBe(true);
 
     // The user cancelled, but the update/relaunch flow is waiting for the exit.
-    expect(gate.finishPrompt(false)).toBe(true);
+    // [2026-11-11 W1-1] 归因口径：proceed=true 但来源必须报 armed-bypass——
+    // 用户点了取消，退出是被程序化流强推的，不得记「用户确认」。
+    expect(gate.finishPrompt(false)).toEqual({ proceed: true, source: 'armed-bypass' });
     expect(gate.isPromptOpen()).toBe(false);
     // The bypass was consumed by that decision; the next quit prompts again.
     expect(gate.resolveQuitRequest()).toBe(AppQuitRequestVerdict.Prompt);
-    expect(gate.finishPrompt(true)).toBe(true);
+    expect(gate.finishPrompt(true)).toEqual({ proceed: true, source: 'user-confirmed' });
   });
 });
 
@@ -147,6 +149,7 @@ describe('quitAppWithoutConfirmation', () => {
     expect(mocks.quit).toHaveBeenCalledTimes(1);
     expect(appQuitConfirmationGate.resolveQuitRequest()).toBe(AppQuitRequestVerdict.Bypass);
     expect(appQuitConfirmationGate.resolveQuitRequest()).toBe(AppQuitRequestVerdict.Prompt);
-    expect(appQuitConfirmationGate.finishPrompt(false)).toBe(false);
+    expect(appQuitConfirmationGate.finishPrompt(false))
+      .toEqual({ proceed: false, source: 'user-cancelled' });
   });
 });

@@ -5141,6 +5141,7 @@ function createActiveTurn(sessionId: string, sessionKey: string, runId: string) 
     generatedSkillCatalogReadToolCallIds: new Set(),
     thinking: { messageId: null, currentText: '', messageIdByKey: new Map() },
     stopRequested: false,
+    pendingThinkingOnlyHint: false,
     pendingUserSync: false,
     bufferedChatPayloads: [],
     bufferedAgentPayloads: [],
@@ -6335,6 +6336,7 @@ test('lifecycle fallback repairs managed session assistant text from history', a
     generatedSkillCatalogReadToolCallIds: new Set(),
     thinking: { messageId: null, currentText: '', messageIdByKey: new Map() },
     stopRequested: false,
+    pendingThinkingOnlyHint: false,
     pendingUserSync: false,
     bufferedChatPayloads: [],
     bufferedAgentPayloads: [],
@@ -7390,6 +7392,366 @@ test('chat final: an empty final outside a cron run is not treated as a silent c
       (message) => message.content === t('coworkErrorCronSilentCompletion'),
     )).toBe(false);
   } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('chat final: empty final after sessions_yield parks the turn without the thinking-only hint', async () => {
+  vi.useFakeTimers();
+  try {
+    const historyMessages = [
+      { role: 'user', content: '起两个subagent 查考勤' },
+      { role: 'toolResult', toolCallId: 'call-spawn-1', content: '{"status":"accepted"}' },
+      { role: 'toolResult', toolCallId: 'call-yield', content: '{"status":"yielded"}' },
+    ];
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '起两个subagent 查考勤', timestamp: 1, metadata: {} },
+      {
+        id: 'msg-2',
+        type: 'tool_use',
+        content: 'Using tool: sessions_spawn',
+        timestamp: 2,
+        metadata: { toolUseId: 'call-spawn-1', toolName: 'sessions_spawn' },
+      },
+      {
+        id: 'msg-3',
+        type: 'tool_use',
+        content: 'Using tool: sessions_yield',
+        timestamp: 3,
+        metadata: { toolUseId: 'call-yield', toolName: 'sessions_yield' },
+      },
+      {
+        id: 'msg-4',
+        type: 'tool_result',
+        content: '{"status":"yielded"}',
+        timestamp: 4,
+        metadata: { toolUseId: 'call-yield' },
+      },
+    ]);
+
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async () => ({ messages: historyMessages }),
+    };
+
+    const turn = createActiveTurn(session.id, sessionKey, 'run-1');
+    turn.toolUseMessageIdByToolCallId.set('call-spawn-1', 'msg-2');
+    turn.toolUseMessageIdByToolCallId.set('call-yield', 'msg-3');
+    turn.toolResultTextByToolCallId.set('call-yield', '{"status":"yielded"}');
+    adapter.sessionIdByRunId.set('run-1', session.id);
+    adapter.activeTurns.set(session.id, turn);
+    adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+
+    adapter.handleChatEvent({ state: 'final', runId: 'run-1', sessionKey }, 1);
+    // 远超 60s 宽限——挂起轮不该武装任何提示定时器，turn 应保持打开等 announce。
+    await vi.advanceTimersByTimeAsync(120_000);
+
+    expect(session.messages.some(
+      (message) => message.content === t('taskThinkingOnly'),
+    )).toBe(false);
+    expect(turn.finalCompletionTimer).toBeUndefined();
+    expect(adapter.activeTurns.get(session.id)).toBe(turn);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('chat final: yield park detection is immune to backfilled rows shuffling sequence order', async () => {
+  vi.useFakeTimers();
+  try {
+    const historyMessages = [
+      { role: 'user', content: '起两个subagent 查考勤' },
+      { role: 'toolResult', toolCallId: 'call-earlier-exec', content: 'ok' },
+      { role: 'toolResult', toolCallId: 'call-yield', content: '{"status":"yielded"}' },
+    ];
+    // msg-5 模拟「分类点之前的预同步把更早的缺失工具行以新序号回填到尾部」——
+    // 位置判定会被它遮蔽，按 toolCallId 的映射判定不受影响。
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '起两个subagent 查考勤', timestamp: 1, metadata: {} },
+      {
+        id: 'msg-2',
+        type: 'tool_use',
+        content: 'Using tool: sessions_yield',
+        timestamp: 2,
+        metadata: { toolUseId: 'call-yield', toolName: 'sessions_yield' },
+      },
+      {
+        id: 'msg-3',
+        type: 'tool_result',
+        content: '{"status":"yielded"}',
+        timestamp: 3,
+        metadata: { toolUseId: 'call-yield' },
+      },
+      {
+        id: 'msg-5',
+        type: 'tool_use',
+        content: 'Using tool: exec',
+        timestamp: 5,
+        metadata: { toolUseId: 'call-earlier-exec', toolName: 'exec' },
+      },
+    ]);
+
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async () => ({ messages: historyMessages }),
+    };
+
+    const turn = createActiveTurn(session.id, sessionKey, 'run-1');
+    turn.toolUseMessageIdByToolCallId.set('call-yield', 'msg-2');
+    turn.toolUseMessageIdByToolCallId.set('call-earlier-exec', 'msg-5');
+    adapter.sessionIdByRunId.set('run-1', session.id);
+    adapter.activeTurns.set(session.id, turn);
+    adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+
+    adapter.handleChatEvent({ state: 'final', runId: 'run-1', sessionKey }, 1);
+    await vi.advanceTimersByTimeAsync(120_000);
+
+    expect(session.messages.some(
+      (message) => message.content === t('taskThinkingOnly'),
+    )).toBe(false);
+    expect(adapter.activeTurns.get(session.id)).toBe(turn);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('deferred thinking-only hint is skipped when a follow-up run owns the turn', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '查考勤', timestamp: 1, metadata: {} },
+      {
+        id: 'msg-2',
+        type: 'tool_use',
+        content: 'Using tool: sessions_spawn',
+        timestamp: 2,
+        metadata: { toolUseId: 'call-spawn-1', toolName: 'sessions_spawn' },
+      },
+    ]);
+
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async () => ({ messages: [{ role: 'user', content: '查考勤' }] }),
+    };
+
+    const turn = createActiveTurn(session.id, sessionKey, 'run-1');
+    turn.toolUseMessageIdByToolCallId.set('call-spawn-1', 'msg-2');
+    turn.pendingThinkingOnlyHint = true;
+    adapter.activeTurns.set(session.id, turn);
+    adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+
+    // 走真实武装路径：deferChatFinalCompletion 落下 run 集合快照，随后
+    // settle-wake 的 announce 轮被收编（bindRunIdToTurn）——快照之后新增。
+    adapter.deferChatFinalCompletion(session.id, turn, 'run-1');
+    turn.knownRunIds.add('run-announce-1');
+
+    // 武装的 60s 定时器触发（内层同步重试的 sleep 同窗刷完）。
+    await vi.advanceTimersByTimeAsync(61_000);
+    await Promise.resolve();
+
+    expect(session.messages.some(
+      (message) => message.content === t('taskThinkingOnly'),
+    )).toBe(false);
+    expect(adapter.activeTurns.get(session.id)).toBe(turn);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('deferred thinking-only hint waits for running subagent runs before inserting', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '查考勤', timestamp: 1, metadata: {} },
+      {
+        id: 'msg-2',
+        type: 'tool_use',
+        content: 'Using tool: sessions_spawn',
+        timestamp: 2,
+        metadata: { toolUseId: 'call-spawn-1', toolName: 'sessions_spawn' },
+      },
+    ]);
+
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async () => ({ messages: [{ role: 'user', content: '查考勤' }] }),
+    };
+
+    const turn = createActiveTurn(session.id, sessionKey, 'run-1');
+    turn.toolUseMessageIdByToolCallId.set('call-spawn-1', 'msg-2');
+    turn.pendingThinkingOnlyHint = true;
+    adapter.activeTurns.set(session.id, turn);
+    adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+
+    const listSubagentRunsMock = vi
+      .spyOn(adapter.subagentTracker, 'listSubagentRuns')
+      .mockReturnValue([
+        {
+          id: 'run-child-1',
+          agentId: 'main',
+          task: '查询考勤',
+          label: null,
+          sessionKey: 'agent:main:subagent:child-1',
+          childCoworkSessionId: null,
+          status: 'running',
+          createdAt: 1,
+          endedAt: null,
+        },
+      ]);
+
+    // 同步重试的 sleep（0/120/250/500ms）在假定时器下需要推进虚拟时间才能走完。
+    const firstCompletion = adapter.completeDeferredChatFinalNow(session.id, turn, 'run-1');
+    await vi.advanceTimersByTimeAsync(1_000);
+    await firstCompletion;
+    // 子任务在跑 → 重挂 60s 宽限，不插提示。
+    expect(session.messages.some(
+      (message) => message.content === t('taskThinkingOnly'),
+    )).toBe(false);
+
+    // 重挂的定时器在 ~60s 触发：内层同步的 sleep 同窗刷完，守卫再次重挂（下一次
+    // 触发在 ~120s，落在本窗口之外）——全程不插提示。
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect(session.messages.some(
+      (message) => message.content === t('taskThinkingOnly'),
+    )).toBe(false);
+
+    // 子任务全部结束 → 宽限到期后允许插入（诚实终态出口保持原行为）。
+    listSubagentRunsMock.mockReturnValue([
+      {
+        id: 'run-child-1',
+        agentId: 'main',
+        task: '查询考勤',
+        label: null,
+        sessionKey: 'agent:main:subagent:child-1',
+        childCoworkSessionId: null,
+        status: 'done',
+        createdAt: 1,
+        endedAt: 2,
+      },
+    ]);
+    await vi.advanceTimersByTimeAsync(61_000);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(session.messages.some(
+      (message) => message.content === t('taskThinkingOnly'),
+    )).toBe(true);
+  } finally {
+    // 恢复 spyOn 的 listSubagentRuns，避免泄漏到同文件的后续测试。
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  }
+});
+
+test('chat final: an empty final from the announce run after a yield park does not re-park', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '起两个subagent 查考勤', timestamp: 1, metadata: {} },
+      {
+        id: 'msg-2',
+        type: 'tool_use',
+        content: 'Using tool: sessions_yield',
+        timestamp: 2,
+        metadata: { toolUseId: 'call-yield', toolName: 'sessions_yield' },
+      },
+      {
+        id: 'msg-3',
+        type: 'tool_result',
+        content: '{"status":"yielded"}',
+        timestamp: 3,
+        metadata: { toolUseId: 'call-yield' },
+      },
+    ]);
+
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async () => ({ messages: [{ role: 'user', content: '起两个subagent 查考勤' }] }),
+    };
+
+    const turn = createActiveTurn(session.id, sessionKey, 'run-1');
+    turn.toolUseMessageIdByToolCallId.set('call-yield', 'msg-2');
+    turn.toolResultTextByToolCallId.set('call-yield', '{"status":"yielded"}');
+    adapter.activeTurns.set(session.id, turn);
+    adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+    // 模拟挂起后 announce 轮已收编到幸存 turn（路由注册 + knownRunIds 收编）。
+    adapter.sessionIdByRunId.set('run-announce-1', session.id);
+    turn.knownRunIds.add('run-announce-1');
+
+    // announce 轮自己的空终局：runId ≠ turn.runId → 不该再次挂起（否则会话
+    // 锁死到看门狗超时）；应走旧路径，60s 后给出诚实的 thinking-only 提示。
+    // advance 取 70s：handleChatEvent 先内跑一轮同步（~0.9s），defer 实际
+    // ~60.9s 才触发，其二轮同步的尾巴要到 ~61.8s 才走完。
+    adapter.handleChatEvent({ state: 'final', runId: 'run-announce-1', sessionKey }, 1);
+    await vi.advanceTimersByTimeAsync(70_000);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(session.messages.some(
+      (message) => message.content === t('taskThinkingOnly'),
+    )).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('deferred thinking-only hint still inserts when extra runs were bound before arming', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '查考勤', timestamp: 1, metadata: {} },
+      {
+        id: 'msg-2',
+        type: 'tool_use',
+        content: 'Using tool: sessions_spawn',
+        timestamp: 2,
+        metadata: { toolUseId: 'call-spawn-1', toolName: 'sessions_spawn' },
+      },
+    ]);
+
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async () => ({ messages: [{ role: 'user', content: '查考勤' }] }),
+    };
+
+    const turn = createActiveTurn(session.id, sessionKey, 'run-1');
+    turn.toolUseMessageIdByToolCallId.set('call-spawn-1', 'msg-2');
+    turn.pendingThinkingOnlyHint = true;
+    adapter.activeTurns.set(session.id, turn);
+    adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+    // 快照语义的判别用例：武装之前 turn 已收编过第二个 run（重试/恢复形态）。
+    // 朴素判定（knownRunIds ≠ turn.runId 即后续轮）会误拦提示；快照判定只认
+    // 武装之后新收编的 run，提示照常插入。
+    turn.knownRunIds.add('run-retry-1');
+    adapter.deferChatFinalCompletion(session.id, turn, 'run-1');
+    vi.spyOn(adapter.subagentTracker, 'listSubagentRuns').mockReturnValue([]);
+
+    await vi.advanceTimersByTimeAsync(61_000);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(session.messages.some(
+      (message) => message.content === t('taskThinkingOnly'),
+    )).toBe(true);
+  } finally {
+    vi.restoreAllMocks();
     vi.useRealTimers();
   }
 });
@@ -15535,8 +15897,8 @@ test('reconcileUnsurfacedInterruptedCronRun 被杀前已吐过字（半截产出
   // 合成会双记。幂等：再 reconcile 一次，闸⑤ hasErrorNotice 看见这条 system 拦下。
   const { adapter, session, store, kvDb, statusEvents } = createInterruptedReconcileHarness([
     { type: 'user', content: '任务提示词', timestamp: WAKE_AT, metadata: { pendingScheduledTaskRun: true } },
-     { type: 'assistant', content: '正在为您整理今天的科技', metadata: {} },
-   ]);
+    { type: 'assistant', content: '正在为您整理今天的科技', metadata: {} },
+  ]);
   // harness 只把消息装进 getSessionMessagesFrom 的固定返回值，session.messages
   // 是空的。覆写成动态读 session.messages（真 store 行为，能看见本方法落的新条，
   // 幂等断言才成立），就得先把消息真正放进会话。
@@ -15545,10 +15907,9 @@ test('reconcileUnsurfacedInterruptedCronRun 被杀前已吐过字（半截产出
     { type: 'assistant', content: '正在为您整理今天的科技', metadata: {} },
   );
   (store as Record<string, unknown>).getSessionMessagesFrom = () => [...session.messages];
- 
-   (adapter as unknown as InterruptedReconcileAdapter)
-     .reconcileUnsurfacedInterruptedCronRun('job-1', WAKE_AT);
- 
+
+  (adapter as unknown as InterruptedReconcileAdapter)
+    .reconcileUnsurfacedInterruptedCronRun('job-1', WAKE_AT);
 
   expect(session.status).toBe('error');
   expect(statusEvents).toEqual([{ sessionId: session.id, status: 'error' }]);
@@ -15558,14 +15919,14 @@ test('reconcileUnsurfacedInterruptedCronRun 被杀前已吐过字（半截产出
     .toBe(CoworkErrorI18nKey.CronRunInterruptedByRestart);
   expect((notice.metadata as Record<string, unknown>).cronJobId).toBe('job-1');
   // 不写台账（引擎侧已有 interrupted receipt）。
-   expect(listDroppedRuns(kvDb, 'job-1')).toEqual([]);
+  expect(listDroppedRuns(kvDb, 'job-1')).toEqual([]);
 
   // 幂等：同一轮再对账，闸⑤前半的 hasErrorNotice 已能看见这条 system 条。
   (adapter as unknown as InterruptedReconcileAdapter)
     .reconcileUnsurfacedInterruptedCronRun('job-1', WAKE_AT);
   expect(session.messages.filter((m) => m.type === 'system')).toHaveLength(1);
   expect(statusEvents).toHaveLength(1);
- });
+});
 test('reconcileUnsurfacedInterruptedCronRun 半截产出是空串时不拦（run 零字被杀）', () => {
   // 与上一条相对：assistant 空正文不算产出 —— 1109 现场正是零产出被杀。
   const { adapter, session, kvDb } = createInterruptedReconcileHarness([

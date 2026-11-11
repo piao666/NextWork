@@ -23,6 +23,10 @@ import {
   OpenClawSessionReasoningLevel,
 } from '../../../common/openclawSession';
 import { listDroppedRuns, writeDroppedRun } from '../../../scheduledTask/droppedRunLedger';
+import {
+  readExpectedInterruption,
+  shouldLogExpectedInterruptionHit,
+} from '../../../scheduledTask/expectedInterruptionLedger';
 import { resolveScheduledTaskOnlyErrorKey } from '../../../scheduledTask/scheduledTaskOnlyErrorKeys';
 import { isScheduledTaskTimeoutFailure } from '../../../scheduledTask/timeoutFailure';
 import {
@@ -1561,6 +1565,7 @@ type ActiveTurn = {
    */
   finalCompletionTimer?: ReturnType<typeof setTimeout>;
   finalCompletionRunId?: string;
+  finalCompletionKnownRunIds?: Set<string>;
   finalCompletionFlushOnLifecycleEnd?: boolean;
   finalCompletionAllowLateContinuation?: boolean;
   allowRecentlyClosedRunRetryReopenOnCleanup?: boolean;
@@ -4533,6 +4538,24 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   private static readonly PLAN_MODE_RECOVERY_FOLLOWUP_GRACE_MS = 15_000;
   private static readonly TOOL_USE_FINAL_LIFECYCLE_END_GRACE_MS = 45_000;
   private static readonly SILENT_MAINTENANCE_FOLLOWUP_GRACE_MS = 60_000;
+  /**
+   * 2026-11-11 定时任务诊断（会话 d53675a8）：sessions_yield 挂起等待子代理期间，
+   * 引擎以「空的 chat.final」正常结束本轮是 yield 的预期产物——settle-wake 的
+   * announce 轮会在全部子任务结束后唤醒本会话交付真实答案。但 empty-final 分支
+   * 把它当成异常，60s 后插入 [模型未输出内容] 误报并销毁 turn（连带销毁去重
+   * 映射，引发历史重放重复）。此开关统辖两道守卫：
+   * ① 分类点（handleChatFinal）：yield 终局识别为有意挂起，不武装提示；
+   * ② 兜底点（completeDeferredChatFinalNow）：有运行中子代理时延迟插入、
+   *    有后续 run 已收编时放弃插入。
+   * 运行期可用环境变量 NEXTWORK_DISABLE_SUBAGENT_AWARE_GUARDS=1 整体关闭
+   * （无需重编译；静态常量 false 为编译期默认，双保险）。
+   */
+  private static readonly SUBAGENT_AWARE_COMPLETION_GUARDS_ENABLED = true;
+
+  private areSubagentAwareCompletionGuardsEnabled(): boolean {
+    if (!OpenClawRuntimeAdapter.SUBAGENT_AWARE_COMPLETION_GUARDS_ENABLED) return false;
+    return process.env.NEXTWORK_DISABLE_SUBAGENT_AWARE_GUARDS !== '1';
+  }
   private static readonly VISIBLE_FINAL_CONTINUATION_GRACE_MS = 120_000;
   private static readonly VISIBLE_FINAL_LARGE_TOOL_CONFIRMATION_GRACE_MS = 8_000;
   private static readonly VISIBLE_FINAL_TOOL_RESULT_CHAR_THRESHOLD = 20_000;
@@ -14046,6 +14069,10 @@ this.logAssistantModelLabel(
     rawError: string,
     payload: Record<string, unknown>,
   ): void {
+    // [W1-3 取证读点③] 引擎给了失败原文的浮出路径（含 RuntimeReloaded
+    // 「AI 引擎重启了一下」——1111 报障的真正落点，A1 host-thaw 场景就从这里
+    // 出文案）。与前两个 reconcile 读点同款：纯日志、fail-open、单条目去重。
+    this.logExpectedInterruptionHitIfAny();
     // 与所有其它错误出口同构：归类出友好文案 + 技术详情，错误条据此渲染。
     // 引擎的 cron 终态只给一个 error 字符串（没有 provider/model 前缀），直接
     // 交给归类器即可 —— 新增的「模型运行时世代被取代」规则在 main 侧同样生效。
@@ -14208,6 +14235,28 @@ this.logAssistantModelLabel(
   }
 
   /**
+   * [W1-3 预期中断取证] 中断 run 的兜底路径（surfaceDroppedCronRunNotice /
+   * reconcileUnsurfacedInterruptedCronRun）开头打一行：这轮失败是否落在最近一次
+   * 「应用主动杀网关」的窗口内（expectedInterruptionLedger，单槽 kv，写点在
+   * runAppCleanup 头部 / config-sync 硬重启第一行）。纯日志，不改变任何落条与
+   * 状态决策——下次 1111 类「引擎重启了一下」报障，这一行直接回答「这次中断
+   * 是不是我们自己干的、是哪条退出路径干的」。shouldLogExpectedInterruptionHit
+   * 做同条目单次去重（reconcile 是高频轮询路径）。读取 fail-open：台账异常时
+   * 静默跳过，主路径行为与现状逐字节一致。
+   */
+  private logExpectedInterruptionHitIfAny(): void {
+    try {
+      const entry = readExpectedInterruption(this.store.getDatabase());
+      if (!shouldLogExpectedInterruptionHit(entry, Date.now())) return;
+      console.log(
+        `[CronRunStatus] expected-interruption window hit: cause=${entry!.cause}, trigger=${entry!.trigger}, killedAt=${new Date(entry!.atMs).toISOString()}, gatewaySpawnedAt=${entry!.gatewaySpawnedAtMs != null ? new Date(entry!.gatewaySpawnedAtMs).toISOString() : 'none'}`,
+      );
+    } catch {
+      // 取证日志绝不允许影响兜底路径本体。
+    }
+  }
+
+  /**
    * 把「这一轮定时任务从未回报过结果」写进会话。
    *
    * 为什么必须写（2026-10-12 客户机实证，会话 da7f4b16「[定时] 查询北京天气」）：
@@ -14243,6 +14292,7 @@ this.logAssistantModelLabel(
     startedAtMs: number | undefined,
     fallbackJobId?: string | null,
   ): void {
+    this.logExpectedInterruptionHitIfAny();
     const content = t(CoworkErrorI18nKey.CronRunNoResult);
     if (this.findAlreadySurfacedError(sessionId, content)) return;
 
@@ -14386,6 +14436,7 @@ this.logAssistantModelLabel(
    * 方 syncChannelSessionRunStatus：状态 + 消息 + 广播三件套）。
    */
   reconcileUnsurfacedInterruptedCronRun(jobId: string, lastRunAtMs: number): void {
+    this.logExpectedInterruptionHitIfAny();
     if (!jobId || !Number.isFinite(lastRunAtMs)) return;
     if (!this.channelSessionSync) return;
 
@@ -18379,6 +18430,28 @@ this.logAssistantModelLabel(
         return;
       }
       if (this.hasTurnToolWork(sessionId, turn)) {
+        // 2026-11-11 定时任务诊断（d53675a8）：yield 挂起轮的空终局是引擎的
+        // 预期产物——不进恢复等待、不武装 thinking-only 提示，保持 turn 打开等
+        // settle-wake 的 announce 轮用自己的 chat.final 走正常完成（顺带保住
+        // turn 的去重映射，杜绝 announce 恢复后的历史重放重复）。
+        // runId 限定（评审加固）：挂起只归属「产出 yield 的那个引擎轮」自己的
+        // 终局（bindRunIdToTurn 不会改写 turn.runId，所以 yield 轮的终局
+        // payload.runId === turn.runId，而 attach 进来的 announce 轮不是）——
+        // 否则 announce 轮自己的空终局会再次挂起、没有任何唤醒方，会话锁死到
+        // 看门狗超时（runTurn 在 turn 存活期间拒绝新消息）。
+        if (
+          !syncedVisibleText
+          && (payload.runId ?? turn.runId) === turn.runId
+          && this.areSubagentAwareCompletionGuardsEnabled()
+          && this.isYieldParkedTurn(sessionId, turn)
+        ) {
+          console.log(
+            '[OpenClawRuntime] empty final after sessions_yield is an intentional park; keeping the turn open for the settle-wake announce run.',
+            `sessionId=${sessionId}`,
+            `runId=${payload.runId ?? turn.runId}`,
+          );
+          return;
+        }
         const visibleRetryRisk = this.shouldWaitForVisibleFinalContinuation(
           sessionId,
           turn,
@@ -18813,6 +18886,7 @@ this.logAssistantModelLabel(
     clearTimeout(turn.finalCompletionTimer);
     turn.finalCompletionTimer = undefined;
     turn.finalCompletionRunId = undefined;
+    turn.finalCompletionKnownRunIds = undefined;
     turn.finalCompletionFlushOnLifecycleEnd = undefined;
     turn.finalCompletionAllowLateContinuation = undefined;
     // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
@@ -18835,6 +18909,7 @@ this.logAssistantModelLabel(
     clearTimeout(turn.finalCompletionTimer);
     turn.finalCompletionTimer = undefined;
     turn.finalCompletionRunId = undefined;
+    turn.finalCompletionKnownRunIds = undefined;
     turn.finalCompletionFlushOnLifecycleEnd = undefined;
     turn.finalCompletionAllowLateContinuation = undefined;
     // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
@@ -18858,6 +18933,10 @@ this.logAssistantModelLabel(
     const graceMs = options.graceMs ?? OpenClawRuntimeAdapter.CHAT_FINAL_COMPLETION_GRACE_MS;
     const turnToken = turn.turnToken;
     turn.finalCompletionRunId = runId;
+    // 2026-11-11 定时任务诊断（d53675a8）：武装时刻的 run 集合快照——兜底守卫
+    // 用「快照之后新收编的 run」判定后续轮，避免重试/恢复流程武装前就绑定的
+    // 历史 runId 被误当成后续轮、永久拦掉 thinking-only 提示。
+    turn.finalCompletionKnownRunIds = new Set(turn.knownRunIds);
     turn.finalCompletionFlushOnLifecycleEnd = options.flushOnLifecycleEnd;
     turn.finalCompletionAllowLateContinuation = options.allowLateContinuation;
     turn.finalCompletionTimer = setTimeout(() => {
@@ -18889,6 +18968,12 @@ this.logAssistantModelLabel(
         return;
       }
       if (!turn.currentText.trim()) {
+        // 2026-11-11 定时任务诊断（d53675a8）兜底：分类点漏判（例如未来出现
+        // 新的挂起类工具）时，也不允许在「子代理仍在跑 / announce 轮已收编」
+        // 的窗口里插入误报提示。
+        if (this.shouldDeferThinkingOnlyHintForSubagents(sessionId, turn, runId)) {
+          return;
+        }
         const hintMessage = this.store.addMessage(sessionId, {
           type: 'system',
           content: t('taskThinkingOnly'),
@@ -18933,6 +19018,7 @@ this.logAssistantModelLabel(
       turn.allowRecentlyClosedRunRetryReopenOnCleanup = true;
     }
     turn.finalCompletionRunId = undefined;
+    turn.finalCompletionKnownRunIds = undefined;
     turn.finalCompletionFlushOnLifecycleEnd = undefined;
     turn.finalCompletionAllowLateContinuation = undefined;
     this.clearContextMaintenanceState(sessionId, turn, 'deferred completion finished');
@@ -18943,6 +19029,118 @@ this.logAssistantModelLabel(
     }
     this.cleanupSessionTurn(sessionId);
     this.resolveTurn(sessionId);
+  }
+
+  /**
+   * 2026-11-11 定时任务诊断（d53675a8）：判定本轮是否经由 sessions_yield 有意
+   * 挂起。引擎侧 yield 的语义是「结束本轮，等所有派生子任务 settle 后由
+   * announce 轮唤醒」——yield 之后本轮不可能再执行工具，所以 turn 映射里存在
+   * 一个结果为 status:"yielded" 的 sessions_yield 调用，即等价于「本轮以挂起收
+   * 尾」。刻意不用「最后一个 tool_use 行」的位置判定：分类点之前跑的
+   * syncFinalAssistantWithHistory 可能把更早的缺失工具行以新序号回填到尾部，
+   * 位置判定会被遮蔽；按 toolCallId 查映射 + 按 id 找行则对序号洗牌免疫。
+   * 任何异常按「非挂起」处理（回退原行为）。
+   */
+  private isYieldParkedTurn(sessionId: string, turn: ActiveTurn): boolean {
+    try {
+      // 评审加固：默认 30 行页窗口在长轮上会静默漏判（预同步的回填行可把 yield
+      // 行挤出窗口 → 回落旧的误报行为）——这里显式取 500 行页；yield 行是本轮
+      // 最后的工具调用、其后至多跟几行结果，500 行余量充分。
+      const recentMessages = this.store.getSession(sessionId, 500)?.messages ?? [];
+      for (const [toolCallId, messageId] of turn.toolUseMessageIdByToolCallId) {
+        const toolUseMessage = recentMessages.find((message) => message.id === messageId);
+        if (!toolUseMessage || toolUseMessage.type !== 'tool_use') continue;
+        const metadata = (toolUseMessage.metadata ?? {}) as Record<string, unknown>;
+        const toolName = typeof metadata.toolName === 'string' ? metadata.toolName : '';
+        const isYieldTool = toolName.toLowerCase() === 'sessions_yield'
+          || toolUseMessage.content === 'Using tool: sessions_yield';
+        if (!isYieldTool) continue;
+        let yieldResultText = turn.toolResultTextByToolCallId.get(toolCallId) ?? '';
+        if (!yieldResultText.trim()) {
+          for (let index = recentMessages.length - 1; index >= 0; index -= 1) {
+            const message = recentMessages[index];
+            if (!message || message.type !== 'tool_result') continue;
+            const resultMetadata = (message.metadata ?? {}) as Record<string, unknown>;
+            if (resultMetadata.toolUseId !== toolCallId) continue;
+            yieldResultText = typeof message.content === 'string' ? message.content : '';
+            break;
+          }
+        }
+        if (/"status"\s*:\s*"yielded"/.test(yieldResultText)) {
+          return true;
+        }
+      }
+      return false;
+    } catch (error) {
+      console.warn(
+        '[OpenClawRuntime] failed to classify a possible sessions_yield park; treating it as a regular empty final.',
+        error,
+      );
+      return false;
+    }
+  }
+
+  /**
+   * 2026-11-11 定时任务诊断（d53675a8）兜底守卫：thinking-only 提示插入前确认
+   * ① 没有已收编的后续引擎 run（announce 轮已附着本 turn，其 chat.final 才是
+   *    完成的归属方——此时插提示会在恢复轮刚起步时误报，对应诊断里 37 秒的
+   *    「子任务全部结束 → 首段可见文本」空窗）；
+   * ② 没有仍在运行的派生子任务（挂起等待是正常的，重挂宽限窗口等 settle）。
+   * 任何异常按「不延迟」处理（回退原行为）。
+   */
+  private shouldDeferThinkingOnlyHintForSubagents(
+    sessionId: string,
+    turn: ActiveTurn,
+    armedRunId: string,
+  ): boolean {
+    if (!this.areSubagentAwareCompletionGuardsEnabled()) return false;
+    try {
+      // 快照存在时按「武装后新收编的 run」判定后续轮（immune to 武装前的历史
+      // 绑定——重试/恢复链会在武装前绑过 runId）；快照缺失（直接调用路径）退
+      // 回「非 turn.runId 且非武装 runId」的旧判定。
+      const armedKnownRunIds = turn.finalCompletionKnownRunIds;
+      const hasFollowUpRun = armedKnownRunIds
+        ? Array.from(turn.knownRunIds).some((knownRunId) => !armedKnownRunIds.has(knownRunId))
+        : Array.from(turn.knownRunIds).some(
+          (knownRunId) => knownRunId !== turn.runId && knownRunId !== armedRunId,
+        );
+      if (hasFollowUpRun) {
+        console.debug(
+          '[OpenClawRuntime] skipped the thinking-only hint because a follow-up run owns the turn.',
+          `sessionId=${sessionId}`,
+        );
+        return true;
+      }
+      const hasRunningChild = this.subagentTracker.listSubagentRuns(sessionId).some(
+        (run) => run.status === 'running',
+      );
+      if (hasRunningChild) {
+        // 评审加固：重挂透传原武装的 defer 选项（flushOnLifecycleEnd:false /
+        // allowLateContinuation:true，waitForRecoverableOpenClawRetry 传入）——
+        // 丢弃它们会让生命周期 End 在重挂窗口里提前冲刷完成、且诚实终态后
+        // allowRecentlyClosedRunRetryReopenOnCleanup 不再置位。
+        this.deferChatFinalCompletion(sessionId, turn, armedRunId, {
+          graceMs: OpenClawRuntimeAdapter.SILENT_MAINTENANCE_FOLLOWUP_GRACE_MS,
+          ...(turn.finalCompletionFlushOnLifecycleEnd !== undefined
+            ? { flushOnLifecycleEnd: turn.finalCompletionFlushOnLifecycleEnd }
+            : {}),
+          ...(turn.finalCompletionAllowLateContinuation !== undefined
+            ? { allowLateContinuation: turn.finalCompletionAllowLateContinuation }
+            : {}),
+        });
+        console.debug(
+          '[OpenClawRuntime] deferred the thinking-only hint while spawned subagent runs are still active.',
+          `sessionId=${sessionId}`,
+        );
+        return true;
+      }
+    } catch (error) {
+      console.warn(
+        '[OpenClawRuntime] failed to inspect subagent runs before the thinking-only hint; falling back to the original behavior.',
+        error,
+      );
+    }
+    return false;
   }
 
   /**

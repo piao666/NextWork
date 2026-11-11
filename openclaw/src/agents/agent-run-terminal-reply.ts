@@ -2,7 +2,12 @@ import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
 import { stripInternalMetadataForDisplay } from "../auto-reply/reply/display-text-sanitize.js";
 import { isSilentReplyText, SILENT_REPLY_TOKEN } from "../auto-reply/tokens.js";
 
-const AGENT_RUN_TERMINAL_REPLY_MAX_CHARS = 4_096;
+// 2026-11-11 (session 7139d8d1; upstream #172068 family): 4,096 pre-capped a child's
+// final report before the announce budget could ever see it. 32,768 keeps CJK text
+// (~98KB UTF-8) under the 128KB chat.history per-message byte gate so panel reads
+// keep full fidelity; downstream copies stay bounded (three registry serializations
+// plus the 16k/32k/64k live tool-result guard for agents_wait).
+const AGENT_RUN_TERMINAL_REPLY_MAX_CHARS = 32_768;
 
 export type AgentRunTerminalReplySnapshot =
   | { disposition: "visible"; text: string }

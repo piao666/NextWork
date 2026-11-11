@@ -1845,7 +1845,7 @@ describe("deliverSubagentAnnouncement completion delivery", () => {
       INTERNAL_RUNTIME_CONTEXT_BEGIN,
       "sourceTool: subagent_announce\nsourceId: video_generate:private",
       INTERNAL_RUNTIME_CONTEXT_END,
-      "x".repeat(8_000),
+      "x".repeat(40_000),
     ].join("\n");
 
     await deliverDiscordDirectMessageCompletion({
@@ -1864,7 +1864,9 @@ describe("deliverSubagentAnnouncement completion delivery", () => {
     expect(content).toContain("Visible completion");
     expect(content).not.toContain("subagent_announce");
     expect(content).not.toContain("video_generate");
-    expect(content.length).toBeLessThanOrEqual(4_096);
+    // 2026-11-11: terminal-reply capture rose from 4,096 to 32,768 so child
+    // conclusions survive the capture gate; the fallback delivery bound follows.
+    expect(content.length).toBeLessThanOrEqual(32_768);
   });
 
   it("reports direct completion delivery before post-send transcript mirroring settles", async () => {

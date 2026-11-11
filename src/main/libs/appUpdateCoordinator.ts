@@ -14,11 +14,11 @@ import {
   APP_UPDATE_INSTALL_FAILED_ERROR,
   APP_UPDATE_INSTALL_NO_EFFECT_ERROR,
   APP_UPDATE_INSTALL_NOT_READY_ERROR,
+  APP_UPDATE_MARKER_DETAIL_SEPARATOR,
   APP_UPDATE_URL_UNTRUSTED_ERROR,
   type AppUpdateCheckResult,
   type AppUpdateInfo,
   AppUpdateIpc,
-  APP_UPDATE_MARKER_DETAIL_SEPARATOR,
   type AppUpdateRuntimeState,
   AppUpdateSource,
   AppUpdateStatus,
@@ -1563,6 +1563,14 @@ export class AppUpdateCoordinator {
     try {
       const key = this.getReadyFileStoreKey(source);
       const value = this.store.get<StoredReadyFile>(key);
+      // [2026-11-11 W1-5 消歧] 「记录不存在」与「记录损坏」是两回事：前者是常态
+      // （首次检查、或上次流程正常清除），后者才值得怀疑写入路径。1111 诊断包里
+      // 六天日志每轮都打 "missing required fields"，风险调研证实那大概率只是
+      // 「无记录」走了同一分支——不消歧的话下次真损坏会被当成常态淹没。
+      if (value === undefined) {
+        console.log(`[AppUpdate] no persisted ready file record for source=${source ?? 'unknown'}`);
+        return null;
+      }
       if (!value?.version || !value.filePath || !value.fileHash) {
         console.log('[AppUpdate] persisted ready file record is missing required fields');
         return null;
