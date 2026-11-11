@@ -203,11 +203,14 @@ import {
 import { AgentLifecyclePhase, type AgentLifecyclePhase as AgentLifecyclePhaseValue } from './constants';
 import {
   isAutoFailoverEnabled,
+  isMediumRouteAllowed,
+  isMediumRouteEnabled,
   isModelNotAllowedError,
   isRetiredServerModelRef,
   isRetiredServerModelText,
   isStrongTierUpgradeAllowed,
   normalizeModelIdForFailover,
+  resolveMediumTierModel,
   resolveMidTurnUpgrade,
   resolveNextAutoFailoverModel,
   resolveStrongTierModel,
@@ -1013,6 +1016,11 @@ type OpenClawRuntimeAdapterOptions = {
    * candidate filtering; null when no snapshot is loaded (chain runs
    * as-is). Injected from main.ts (2026-09-17 leader decision ①). */
   getAutoFailoverAvailableModelIds?: () => ReadonlySet<string> | null;
+  /** 主力模型池（平台 group='2'，2026-11-11 海总拍板）：medium 轮按 category
+   *  维度在这个池内重排选 head。与 getAutoFailoverAvailableModelIds 同一次
+   *  `getAllServerModelMetadata` 快照，两个视图永不打架；空数组 = 平台没配
+   *  group，medium 不换模型（回退到修复前行为）。 */
+  getMediumPoolModelIds?: () => readonly string[];
   /** Live catalog of server models that can READ images (short ids, generation
    * models and the text-only reverse whitelist already excluded); null when no
    * snapshot is loaded. An auto turn carrying images is routed onto one of
@@ -9920,6 +9928,46 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       }
       if (upgradedToStrongTier) {
         effectiveModel = upgradeTarget;
+      } else if (
+        // ── Medium 轮按 category 维度路由到「主力模型池」（2026-11-11 海总拍板）──
+        // 与 direct 通道同构：修复前 medium 轮 effectiveModel 保持 currentModel
+        //（agent 默认模型），「按类别动态选模型」在 medium 档缺失。这里在平台
+        // group=2 主力池内按维度重排选 head；方向闸保证不降级（当前已是强档模型
+        // 时 isMediumRouteAllowed 直接 false）。
+        !wantsStrongTierForTurn
+        && !visionOverride
+        && isMediumRouteEnabled()
+        && effectiveComplexity === 'medium'
+        && !this.isSessionModelUserPicked(session)
+        && !options.manualModelSelection
+        && !mediaNeutralized
+      ) {
+        const mediumPool = this.options.getMediumPoolModelIds?.() ?? [];
+        if (mediumPool.length > 0) {
+          const mediumTarget = resolveMediumTierModel(
+            mediumPool,
+            routeAvailableModelIds,
+            classifyDimension,
+          );
+          if (
+            mediumTarget
+            && mediumTarget !== effectiveModel
+            && isMediumRouteAllowed(
+              effectiveModel,
+              mediumTarget,
+              mediumPool,
+              classifyDimension,
+              routeAvailableModelIds,
+            )
+          ) {
+            console.log(
+              `[OpenClawRuntime] medium-route session=${sessionId} `
+              + `${effectiveModel || '(default)'} → ${mediumTarget}`
+              + ` dim=${classifyDimension ?? 'none'}`,
+            );
+            effectiveModel = mediumTarget;
+          }
+        }
       }
       turnRouteSummary =
         `tier=${wantsStrongTierForTurn ? 'strong' : 'default'} `

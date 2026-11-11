@@ -426,6 +426,91 @@ export function resolveStrongTierModel(
   return chain[0] ?? '';
 }
 
+// ─────────────────────────────────────────────────────────────────────────
+// Medium 轮按 category 维度路由到「主力模型池」（2026-11-11 海总拍板）
+//
+// **为什么需要**：修复 category 产出后，维度重排只作用于 `complex → strong` 这一
+// 条路；medium/simple 轮 `effectiveModel = currentModel`（agent 默认模型），根本
+// 不参与模型选择。实测：5 个真实任务里 4 个 medium 全跑默认 qwen3.7-max，只有
+// 唯一 complex 轮换了模型——「按类别动态选模型」在 medium 档完全缺失。
+//
+// **池子从哪来**：平台 `platform/modellist` 的 `group` 字段（产品 UI 的三档池）：
+//   group=3 顶级 / group=2 主力 / group=1 极速。
+// 这里用 group=2 的实时清单作 medium 池，再用 category 维度在池内重排选 head
+// （写作→擅长写作的模型、代码→擅长代码的模型），而不是固定取池首。
+//
+// **默认开**（海总拍板）：`COWORK_MEDIUM_ROUTE=0` 可整体回退到「medium 不换模型」。
+// ─────────────────────────────────────────────────────────────────────────
+
+export const MEDIUM_ROUTE_ENV = 'COWORK_MEDIUM_ROUTE' as const;
+
+/** medium 路由开关：**默认开**，`'0'`/`'false'` 关闭（回退到 medium 不换模型）。 */
+export function isMediumRouteEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env[MEDIUM_ROUTE_ENV]?.trim().toLowerCase();
+  return raw !== '0' && raw !== 'false';
+}
+
+/**
+ * 在「主力模型池」内按维度重排后取 head。
+ *
+ * 与 `resolveStrongTierModel` 同构：先按维度重排，再在新链上做目录过滤
+ *（顺序不能反——反了「维度 head 被下架」就不会顺延到该维度第二名）。
+ * 池为空 → 返回 ''（调用方据此不换模型）。
+ */
+export function resolveMediumTierModel(
+  mediumPool: readonly string[],
+  availableModelIds?: ReadonlySet<string> | null,
+  dimension?: IntentDimension | null,
+): string {
+  if (!mediumPool.length) return '';
+  const chain = resolveDimensionOrderedChain(mediumPool, dimension);
+  if (availableModelIds && availableModelIds.size > 0) {
+    const live = chain.find(candidate => availableModelIds.has(candidate));
+    if (live) return live;
+  }
+  return chain[0] ?? '';
+}
+
+/**
+ * medium 换模型的方向闸 —— 防「越换越差」。
+ *
+ * **为什么不能照搬强档闸的「当前在 strong 链就不换」**：agent 默认模型
+ * （qwen3.7-max）本身就在 strong 链里，而 medium 轮的 currentModel 正是它——
+ * 按强链判断会把**所有 medium 轮都拦死**（实测测试当场暴露）。
+ *
+ * medium 轮的正确语义是「这一档该用主力池的模型」，所以判据只有池内位次：
+ *  1. 目标必须能在主力池里找到（`resolveMediumTierModel` 已做目录过滤）；
+ *  2. 当前模型已在主力池 → 只能换到**位次更靠前**的（同档择优，不降级）；
+ *  3. 当前模型不在主力池（agent 默认模型 / 极速模型 / 上轮强档升档模型）
+ *     → 允许切到池 head —— medium 轮本就该收敛到主力档。
+ *  4. 当前模型已被服务端下架 → 必须换掉（位次是历史排名，不能拿来拦）。
+ */
+export function isMediumRouteAllowed(
+  currentModel: string | null | undefined,
+  targetModel: string | null | undefined,
+  mediumPool: readonly string[],
+  dimension?: IntentDimension | null,
+  availableModelIds?: ReadonlySet<string> | null,
+): boolean {
+  const current = normalizeModelIdForFailover(currentModel ?? '');
+  const target = normalizeModelIdForFailover(targetModel ?? '');
+  if (!target || !mediumPool.length) return false;
+  if (!current) return true;
+  if (current === target) return false;
+  // 当前模型已被服务端下架 —— 必须换掉。
+  if (availableModelIds && availableModelIds.size > 0 && !availableModelIds.has(current)) {
+    return true;
+  }
+  const chain = resolveDimensionOrderedChain(mediumPool, dimension);
+  const currentIndex = chain.indexOf(current);
+  // 规则 3：当前不在主力池（默认 / 极速 / 强档 head）→ 允许切到池 head。
+  if (currentIndex < 0) return true;
+  const targetIndex = chain.indexOf(target);
+  if (targetIndex < 0) return false;
+  // 规则 2：同池内只能换到更靠前的位次。
+  return targetIndex < currentIndex;
+}
+
 /**
  * 升档方向闸（Phase 3, 2026-10-01；**2026-10-02 口径修正：改按维度链位次判**）
  * —— 防「越升越差」。

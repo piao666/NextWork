@@ -287,9 +287,12 @@ import {
 } from './libs/agentEngine/clarifyGate';
 import {
   isAutoFailoverEnabled,
+  isMediumRouteAllowed,
+  isMediumRouteEnabled,
   isRetiredServerModelRef,
   isStrongTierUpgradeAllowed,
   normalizeModelIdForFailover,
+  resolveMediumTierModel,
   resolveNextAutoFailoverModel,
   resolveStrongTierModel,
   resolveTierForModel,
@@ -4801,6 +4804,34 @@ const getAutoFailoverAvailableModelIds = (): ReadonlySet<string> | null => {
   return models.length ? new Set(models.map(model => model.modelId)) : null;
 };
 
+/**
+ * 主力模型池（平台 `group='2'`，2026-11-11 海总拍板）。
+ *
+ * **为什么需要**：Medium 轮原来 `effectiveModel = currentModel`（agent 默认模型），
+ * 完全不参与模型选择——「按类别动态选模型」在 medium 档是缺的（实测 5 个真实任务
+ * 里 4 个 medium 全跑默认 qwen3.7-max）。产品 UI 的三档模型池来自平台 group 字段
+ * （group=3 顶级 / group=2 主力 / group=1 极速），这里取 group=2 的实时清单，
+ * 再按 category 维度在池内重排选 head（写作→擅长写作的模型、代码→擅长代码的模型）。
+ *
+ * 实时数据源：与 `getAutoFailoverAvailableModelIds` 同一次 `getAllServerModelMetadata`
+ * 快照，两个视图永不打架。池为空（平台没配 group）→ 返回空数组，medium 不换模型。
+ */
+let mediumPoolLogged = false;
+
+const getMediumPoolModelIds = (): readonly string[] => {
+  const pool = getAllServerModelMetadata()
+    .filter(model => String(model.group ?? '').trim() === '2')
+    .map(model => model.modelId);
+  // 诊断：medium 池是「平台 group 数据」与「medium 路由」之间的唯一接点，
+  // 池为空 = 平台没配 group=2（medium 不换模型，安全回退）。首次解析时打一行，
+  // 便于从 main 日志直接确认平台数据是否到位。
+  if (!mediumPoolLogged) {
+    mediumPoolLogged = true;
+    console.log(`[CoworkDirect] medium-pool resolved: ${pool.length} models (group=2)${pool.length ? ` → ${pool.join(', ')}` : ' — medium route disabled (empty pool)'}`);
+  }
+  return pool;
+};
+
 // Live image-capable catalog for the auto vision route (2026-09-22: an auto
 // turn carrying images must run on a model that can actually see them, see
 // resolveVisionCapableModel). Derived from the SAME metadata call as the
@@ -4836,6 +4867,8 @@ const getCoworkEngineRouter = () => {
         {
           normalizeModelRef: normalizeOpenClawModelRef,
           getAutoFailoverAvailableModelIds: () => getAutoFailoverAvailableModelIds(),
+          // 2026-11-11（海总拍板）：medium 轮按 category 维度路由到主力池。
+          getMediumPoolModelIds: () => getMediumPoolModelIds(),
           getVisionCapableModelIds: () => getVisionCapableModelIds(),
           onGatewayClientReady: () => {
             const replay = trackConfigSync(openClawConfigApplyQueue.then(() => {
@@ -13560,6 +13593,48 @@ if (sessionAgentId !== 'main') {
             ` → strong tier ${strongTierModel}` +
             directDimensionTrace,
           );
+        } else if (
+          // ── Medium 轮按 category 维度路由到「主力模型池」（2026-11-11 海总拍板）──
+          // 修复前 medium 轮 `turnModelId` 保持 agent 默认模型、根本不参与选择，
+          // 「按类别动态选模型」在 medium 档缺失（实测 5 个任务 4 个 medium 全跑
+          // 默认 qwen3.7-max）。这里在 group=2 主力池内按维度重排选 head。
+          // 方向闸 `isMediumRouteAllowed` 保证：当前已是强档模型时不降级、
+          // 目标必须在池内、位次只能更靠前。
+          !wantsStrongTierForTurn
+          && isMediumRouteEnabled()
+          && effectiveComplexity === 'medium'
+          && !userPickedModel
+        ) {
+          const mediumPool = getMediumPoolModelIds();
+          if (mediumPool.length > 0) {
+            const mediumTarget = resolveMediumTierModel(
+              mediumPool,
+              directAvailableModelIds,
+              directDimension,
+            );
+            if (
+              mediumTarget
+              && mediumTarget !== turnModelId
+              && isMediumRouteAllowed(
+                turnModelId,
+                mediumTarget,
+                mediumPool,
+                directDimension,
+                directAvailableModelIds,
+              )
+            ) {
+              const mediumFrom = turnModelId;
+              turnModelId = mediumTarget;
+              console.log(
+                `[CoworkDirect] medium-route #${requestId} session=${sessionId} ` +
+                `${mediumFrom || '(default)'} → ${mediumTarget}` +
+                (directDimension && directDimension !== 'general'
+                  ? ` dim=${directDimension}/${DIMENSION_LABEL[directDimension]}`
+                    + ` target=${describeModelDimensionScore(mediumTarget, directDimension)}`
+                  : ' dim=general(链序)'),
+              );
+            }
+          }
         }
       }
       // Routing ledger W1 (direct channel, 0913 decision A): success and null

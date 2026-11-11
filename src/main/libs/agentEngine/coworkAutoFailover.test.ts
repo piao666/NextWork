@@ -4,8 +4,11 @@ import {
   AUTO_FAILOVER_CANDIDATE_CHAINS,
   isAutoFailoverEligibleError,
   isAutoFailoverEnabled,
+  isMediumRouteAllowed,
+  isMediumRouteEnabled,
   isStrongTierUpgradeAllowed,
   normalizeModelIdForFailover,
+  resolveMediumTierModel,
   resolveMidTurnUpgrade,
   resolveNextAutoFailoverModel,
   resolveStrongTierModel,
@@ -476,5 +479,67 @@ describe('resolveMidTurnUpgrade 执行中升档目标（Phase ①）', () => {
     // general / null → 恒等重排，回到综合链序。
     expect(resolveMidTurnUpgrade({ currentModel: 'qwen3.6-flash', dimension: 'general' })).toBe('glm-5.3');
     expect(resolveMidTurnUpgrade({ currentModel: 'qwen3.6-flash', dimension: null })).toBe('glm-5.3');
+  });
+});
+
+/**
+ * Medium 轮按 category 维度路由到主力模型池（2026-11-11 海总拍板）。
+ *
+ * 修复前 medium 轮 `effectiveModel = currentModel`（agent 默认模型），完全不参与
+ * 模型选择——实测 5 个真实任务里 4 个 medium 全跑默认 qwen3.7-max，「按类别动态
+ * 选模型」在 medium 档缺失。这组用例锁定：池内按维度重排、方向闸不降级、开关默认开。
+ */
+describe('medium 轮主力池路由', () => {
+  // 模拟平台 group='2' 的主力池（顺序即池内原始序，维度重排会覆盖它）
+  const MEDIUM_POOL = ['qwen3.6-plus', 'qwen3.5-plus', 'glm-5.1', 'g-5.4-mini'];
+
+  test('开关默认开；COWORK_MEDIUM_ROUTE=0/false 才关', () => {
+    expect(isMediumRouteEnabled({} as NodeJS.ProcessEnv)).toBe(true);
+    expect(isMediumRouteEnabled({ COWORK_MEDIUM_ROUTE: '1' } as NodeJS.ProcessEnv)).toBe(true);
+    expect(isMediumRouteEnabled({ COWORK_MEDIUM_ROUTE: '0' } as NodeJS.ProcessEnv)).toBe(false);
+    expect(isMediumRouteEnabled({ COWORK_MEDIUM_ROUTE: 'FALSE' } as NodeJS.ProcessEnv)).toBe(false);
+  });
+
+  test('池为空 → 返回空串（medium 不换模型，回退修复前行为）', () => {
+    expect(resolveMediumTierModel([], null, 'code')).toBe('');
+    expect(isMediumRouteAllowed('qwen3.7-max', '', MEDIUM_POOL)).toBe(false);
+  });
+
+  test('池内按维度重排：不同 category 落到不同 head', () => {
+    const noCatalog = null;
+    const code = resolveMediumTierModel(MEDIUM_POOL, noCatalog, 'code');
+    const instruction = resolveMediumTierModel(MEDIUM_POOL, noCatalog, 'instruction');
+    // 池内没有该维度分数的模型 → 走链序（evidence 级 2），head 是池首
+    expect(code).toBeTruthy();
+    expect(instruction).toBeTruthy();
+    // general / null → 恒等返回池序，head 是池首
+    expect(resolveMediumTierModel(MEDIUM_POOL, noCatalog, 'general')).toBe(MEDIUM_POOL[0]);
+    expect(resolveMediumTierModel(MEDIUM_POOL, noCatalog, null)).toBe(MEDIUM_POOL[0]);
+  });
+
+  test('目录过滤：池首下架 → 顺延到池内最靠前的 live 候选', () => {
+    const live = new Set(['qwen3.5-plus', 'glm-5.1']);
+    expect(resolveMediumTierModel(MEDIUM_POOL, live, null)).toBe('qwen3.5-plus');
+  });
+
+  test('方向闸：当前不在主体池（默认模型 / 强档模型）→ 允许切到池 head', () => {
+    // agent 默认 qwen3.7-max 虽在 strong 链里，但 medium 轮本就该收敛到主力档
+    // （按强链判断会把所有 medium 轮拦死——这里是该规则的回归锚点）。
+    expect(isMediumRouteAllowed('qwen3.7-max', 'qwen3.6-plus', MEDIUM_POOL)).toBe(true);
+    // 上轮强档升档模型（g-5.5）→ medium 轮同样收敛到主力池
+    expect(isMediumRouteAllowed('g-5.5', 'qwen3.6-plus', MEDIUM_POOL)).toBe(true);
+  });
+
+  test('方向闸：池内位次只能更靠前，不能更靠后', () => {
+    // 池序 qwen3.6-plus(0) > qwen3.5-plus(1) > glm-5.1(2) > g-5.4-mini(3)
+    expect(isMediumRouteAllowed('glm-5.1', 'qwen3.6-plus', MEDIUM_POOL)).toBe(true);
+    expect(isMediumRouteAllowed('qwen3.6-plus', 'glm-5.1', MEDIUM_POOL)).toBe(false);
+    // 同一模型 → 不换
+    expect(isMediumRouteAllowed('qwen3.6-plus', 'qwen3.6-plus', MEDIUM_POOL)).toBe(false);
+  });
+
+  test('方向闸：当前模型已下架 → 必须换掉', () => {
+    const live = new Set(['qwen3.6-plus']);
+    expect(isMediumRouteAllowed('retired-model', 'qwen3.6-plus', MEDIUM_POOL, null, live)).toBe(true);
   });
 });
