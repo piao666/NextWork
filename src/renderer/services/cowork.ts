@@ -63,6 +63,7 @@ import {
   setContextMaintenance,
   setContextUsage,
   setCurrentSession,
+  setCurrentSessionId,
   setHasMoreSessions,
   setMessageRailIndex,
   setMessageRailIndexLoading,
@@ -879,16 +880,32 @@ class CoworkService {
       void this.loadSessions().then(() => {
         const state = store.getState().cowork;
 
+        // The active conversation was deleted out from under the user (e.g. a
+        // cron job switched its delivery to an IM channel and the main process
+        // reclaimed the local session — 2026-11-09: the "儿歌分享" view kept
+        // showing a dead session whose loads all fail with "not found").
+        // Leaving the view up strands the user on an unopenable conversation,
+        // so navigate away when the change set explicitly includes it and the
+        // refreshed list no longer has it.
+        const currentId = state.currentSessionId;
+        const removedCurrent = Boolean(
+          currentId
+          && changedSessionIds.includes(currentId)
+          && !state.sessions.some(session => session.id === currentId),
+        );
+
         // Reload the active conversation only when that session changed.
         // Preserve any older history the user already paged in so a scoped
         // refresh cannot collapse the view back to the default tail window.
-        const currentId = state.currentSessionId;
-        const shouldReloadCurrent = shouldReloadCurrentSessionForChange(currentId, payload);
+        const shouldReloadCurrent = !removedCurrent
+          && shouldReloadCurrentSessionForChange(currentId, payload);
         this.logDiagnostic(
           'debug',
-          `processed sessions change; active=${currentId ?? 'none'}; changed=${changeScope}; reloadActive=${shouldReloadCurrent}.`,
+          `processed sessions change; active=${currentId ?? 'none'}; changed=${changeScope}; reloadActive=${shouldReloadCurrent}${removedCurrent ? '; removedActive=true' : ''}.`,
         );
-        if (currentId && shouldReloadCurrent) {
+        if (removedCurrent) {
+          store.dispatch(setCurrentSessionId(null));
+        } else if (currentId && shouldReloadCurrent) {
           void this.loadSession(currentId, { preserveLoadedRange: true }).catch((error: unknown) => {
             this.logDiagnostic(
               'error',
@@ -2286,7 +2303,16 @@ class CoworkService {
       // 那时队列里应该只剩它自己新插的那条。
       this.discardOptimisticUserMessages(sessionId);
       this.setCurrentSessionStreaming(sessionId, false, 'stop_session_completed');
-      store.dispatch(updateSessionStatus({ sessionId, status: 'idle' }));
+      // 终态保护（与 main 侧 stopSession 的 setSessionStatusGuarded 同一条纪律）：
+      // 手动停止一个**已失败**的会话不许把红叉抹掉 —— 主进程已保留 error 落库，
+      // renderer 这里再无条件派 idle 会在界面上当场把列表行冲回灰、重启后又亮回
+      // 红叉，前后不一致。停止一个运行中的会话照旧回落 idle。
+      const stoppedStatus = store.getState().cowork.sessions.find(
+        session => session.id === sessionId,
+      )?.status;
+      if (stoppedStatus !== CoworkSessionStatusValue.Error) {
+        store.dispatch(updateSessionStatus({ sessionId, status: 'idle' }));
+      }
       // Manual stop must also land a terminal activity entry. The main process
       // emits one via the activity channel, but the renderer-side stop IPC can
       // win the race (or the main-process forward can be lost on reload); a

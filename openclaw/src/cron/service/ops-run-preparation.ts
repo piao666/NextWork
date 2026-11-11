@@ -64,6 +64,8 @@ type PreparedManualRun =
       streamScheduleKey?: string;
       streamSourceIdentity?: string;
       onTriggerDisposition?: (disposition: "fired" | "dropped" | "busy" | "error") => void;
+      /** 用户手动触发的测试运行（见 ManualRunOptions.userInvoked）。 */
+      userInvoked?: boolean;
     }
   | { ok: false };
 
@@ -91,6 +93,14 @@ export type ManualRunOptions = {
   streamScheduleKey?: string;
   streamSourceIdentity?: string;
   onTriggerDisposition?: (disposition: "fired" | "dropped" | "busy" | "error") => void;
+  /**
+   * 用户经由 cron.run RPC 手动触发的测试运行（2026-11-09）。沿 executeJobCore →
+   * runIsolatedAgentJob 传进 isolated run 的 prompt 拼装层：近史注入的「今天已有
+   * 产出→NO_REPLY」频率闸对手动轮不生效——用户点「立即执行」的意图就是「现在跑
+   * 一次给我看」，链路照常、只解除静默闸。fireOnExit / stream 等调度侧 force 直调
+   * 不带此标记。
+   */
+  userInvoked?: boolean;
 };
 
 export type ManualRunTerminalTracker = { emitted: boolean };
@@ -424,6 +434,7 @@ export async function prepareManualRun(
         ? { streamSourceIdentity: opts.streamSourceIdentity }
         : {}),
       ...(opts?.onTriggerDisposition ? { onTriggerDisposition: opts.onTriggerDisposition } : {}),
+      ...(opts?.userInvoked ? { userInvoked: true } : {}),
     } as const;
   });
 }

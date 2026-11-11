@@ -204,6 +204,15 @@ export function readProcessCommandLine(pid: number): string | null {
  * merely happens to live in the same tree — the check exists to make killing
  * safe, so a loose match would defeat its whole purpose.
  *
+ * On Windows the path comparison is case-insensitive, matching the OS itself:
+ * the same install shows up as `...\Nextwork\...` in one record and
+ * `...\NextWork\...` in another (observed 2026-11-10 on a live user whose
+ * backup file path and log path disagreed on the casing of the app directory),
+ * and a case-sensitive `includes` rejected the orphan reclaim — the leftover
+ * gateway from a previous run then blocked every restart attempt with
+ * "gateway already running (pid …); lock timeout" until the five-attempt
+ * circuit breaker gave up. Other platforms keep exact matching.
+ *
  * This deliberately does not separate two installs of this app from each
  * other; the caller pairs it with a parent-process check, which is what tells
  * a sibling instance's live gateway apart from an orphan.
@@ -213,9 +222,15 @@ export function isOwnGatewayCommandLine(
   runtimePaths: string | readonly string[],
 ): boolean {
   const normalized = cmdline.replace(/\\/g, '/');
+  const caseInsensitive = process.platform === 'win32';
   const candidates = typeof runtimePaths === 'string' ? [runtimePaths] : runtimePaths;
+  const normalizeCandidate = (candidate: string): string => {
+    const withForwardSlashes = candidate.replace(/\\/g, '/');
+    return caseInsensitive ? withForwardSlashes.toLowerCase() : withForwardSlashes;
+  };
+  const haystack = caseInsensitive ? normalized.toLowerCase() : normalized;
   return (
-    candidates.some((candidate) => normalized.includes(candidate.replace(/\\/g, '/'))) &&
+    candidates.some((candidate) => haystack.includes(normalizeCandidate(candidate))) &&
     /\bgateway\b/.test(normalized)
   );
 }

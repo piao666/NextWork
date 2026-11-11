@@ -23,6 +23,8 @@ import {
   getToolResultCollapsedDisplay,
   getToolResultDisplay,
   isActivityConsolidatedItem,
+  isCronThinkingRestatementSegment,
+  isScheduledTaskTurn,
   sliceMessagesForCronRun,
   STRUCTURED_TEXT_FORMAT_MAX_CHARS,
   TOOL_RESULT_COLLAPSED_FULL_DISPLAY_MAX_CHARS,
@@ -701,6 +703,45 @@ test('treats a keyless surfaced cron prompt as the next run boundary', () => {
   expect(sliced.map(m => m.id)).toEqual([messages[0].id, messages[1].id, messages[2].id]);
 });
 
+// 2026-11-09 e3f78708 定案：写侧曾把别的轮的 runKey 并到旧的唤醒消息上
+//（03:22 落库的条挂 17:20 轮的 key）。锚点时间戳与 run.startedAt 偏差超过
+// 一个调度周期+执行窗（15 分钟）时按锚失效处理，落回时间就近兜底 ——
+// 存量污染不会自愈，读侧必须防御。
+test('runId anchor that drifts far from runStartedAt falls back to the nearest wake', () => {
+  const { wake, thinking, answer } = cronRunMessageFactory();
+  const messages = [
+    // 污染条：挂 run-2 的 key，但落库时刻是 03:22（距 run-2 的 17:20 差 14 小时）。
+    wake('run-2', 1_000),
+    thinking(1_000),
+    answer('run-2', 1_000),
+    // 真正的 run-2 唤醒条：时间与 run.startedAt 吻合。
+    wake('run-2', 50_000_000),
+    thinking(50_000_000),
+    answer('run-2', 50_000_000),
+  ];
+
+  const sliced = sliceMessagesForCronRun(messages, 'run-2', 50_000_000);
+  // 锚不能停在 03:22 的污染条上，应回到时间就近的那条（50_000_000）。
+  expect(sliced.map(m => m.id)).toEqual([messages[3].id, messages[4].id, messages[5].id]);
+});
+
+// 偏差在容忍窗内的锚照常生效（surface 事件与 run started 只差秒级到排队分钟级）。
+test('runId anchor with a normal drift still anchors by key', () => {
+  const { wake, thinking, answer } = cronRunMessageFactory();
+  const messages = [
+    wake('run-1', 1_000),
+    thinking(1_000),
+    answer('run-1', 1_000),
+    // run.startedAt 比 surface 时刻晚 5 分钟（排队中），仍在 15 分钟窗内。
+    wake('run-2', 600_000),
+    thinking(600_000),
+    answer('run-2', 600_000),
+  ];
+
+  const sliced = sliceMessagesForCronRun(messages, 'run-2', 900_000);
+  expect(sliced.map(m => m.id)).toEqual([messages[3].id, messages[4].id, messages[5].id]);
+});
+
 // ── 2026-11-06 渲染层修复回归（测试公司内部模型会话 10c9cb10 定案）──────────────
 
 const execToolGroup = (id: string, command: string) => ({
@@ -790,4 +831,116 @@ test('view_image activity rows use the view semantic text with the image basenam
     { paths: ['/tmp/one.png', '/tmp/two.png'] },
     'completed',
   )).toBe('查看 one.png');
+});
+
+// ── isCronThinkingRestatementSegment：cron 轮思考誊抄段过滤（2026-11-09）──────
+// 现场形状照抄 fengyan 机 e72ac228 轮（定时娱乐新闻 19:20）：5 段 thinking 里
+// seq 10/13/18 整段重抄「已发清单」（引擎侧 FOOTER 禁令 b70b46879 拦不住
+// qwen3.6-plus），seq 5/7 是正常思考。判据按编号行占比 ≥40% 且 ≥3 行收口。
+
+test('cron thinking restatement segments: the three transcribed-list segments from the field trip are detected', () => {
+  // seq 13 原文开头（718 字段）：整段被清单支配。
+  const restated = `Let me analyze what's new and hasn't been covered yet. Looking at the history:
+
+Previously covered:
+1. 迪丽热巴不买房不住车住酒店
+2. 第39届金鸡奖颁奖典礼主持阵容官宣（蓝羽、刘昊然、关晓彤、杜江）
+3. 85花W盛典杨幂刘诗诗唐嫣
+4. EXO吃烤肉偶遇
+5. 金晨搬家三亚
+6. 赵丽颖金鸡创投主评审
+7. 《繁花》剧组起诉"古二"被驳回
+
+Now I'm looking for fresh topics from today.`;
+  expect(isCronThinkingRestatementSegment(restated)).toBe(true);
+
+  // seq 5 原文（172 字）：纯叙述，零编号行。
+  const narrative = 'Let me search for the latest entertainment news. I need to find 2 hot entertainment news items that haven\'t been sent before. Let me search for current entertainment news.';
+  expect(isCronThinkingRestatementSegment(narrative)).toBe(false);
+
+  // seq 7 原文（46 字）：一句话。
+  expect(isCronThinkingRestatementSegment('Let me search for current entertainment news.')).toBe(false);
+});
+
+test('cron thinking restatement segments: normal enumerated thinking stays visible', () => {
+  // 普通思考里列两条要点：编号行只有 2 行（< 3），不中闸。
+  expect(isCronThinkingRestatementSegment('两个方向都要试：\n1. 先搜热榜\n2. 再搜关键词\n都失败的话就换源。')).toBe(false);
+
+  // 编号行占比不足 40%：清单只占开头一小截，后面是大段分析。
+  const mostlyNarrative = `先对齐已发内容：
+1. 哥斯拉北美开画
+2. 费加罗盛典让C位
+接下来逐条核实今天的候选新闻：哥斯拉这条要查北美票房的准确数字和对比基准，费加罗这条要确认三位演员的原话，避免把网友的二次演绎当成现场实录。最后还要检查两条的发布时间是否都在今天以内，不能拿昨天的旧闻充数。`;
+  expect(isCronThinkingRestatementSegment(mostlyNarrative)).toBe(false);
+
+  // 空/null 不判。
+  expect(isCronThinkingRestatementSegment('')).toBe(false);
+  expect(isCronThinkingRestatementSegment(null)).toBe(false);
+  expect(isCronThinkingRestatementSegment(undefined)).toBe(false);
+});
+
+// ── 引导句路径（2026-11-10 补，zskjyxgs 机 e3f78708 15:20 轮实证）──────────────
+// 誊抄段后面混排大段新搜索结果时，编号行占比被稀释到 29%（<40% 阈值）漏判；
+// 但「已发送过的内容（避免重复）：」引导句 + ≥3 编号行的指纹仍在 → 命中。
+
+test('cron thinking restatement: cue phrase + 3+ numbered lines hits even when diluted below the 40% ratio', () => {
+  // zskjyxgs 机 15:20 轮第 4 段实 形态：誊抄 5 行清单 + 12 行新候选混排，占比 29%。
+  const diluted = `我需要找到3条没有在历史记录中出现过的娱乐新闻。让我再搜索更多。
+
+已发送过的内容（避免重复）：
+1. 第39届金鸡奖开幕（黄晓明赵丽颖点亮金鸡）、费加罗风尚盛典红毯（赵雅芝李若彤）、王源舞台战袍
+2. 广电总局微短剧专项治理、谭松韵谈演员价值、星辰大海青年演员名单
+3. 迪丽热巴不买房不买车住酒店、孟子义遭尾随跟车、明星扎堆常州
+4. 乔欣被曝在美国生子、林允行程满档喊找工作、悲伤逆流成河重映
+5. 厉娜凭后会友期翻红、陆翊深夜发长文回应写序风波、刘宇宁直播透露拍戏录歌
+
+从搜索结果中可以找到：
+- 梁家辉深夜独自坐高铁参加金鸡奖（未发送过）
+- 闫桉和张月在费加罗红毯上互相让C位（未发送过）
+- 首尔烤肉店偶遇EXO聚餐（未发送过）
+- 工作人员晒与易烊千玺合照（未发送过）
+- 刘亦菲素颜晒酒店欢迎卡（未发送过）
+- 霉霉与Karlie Kloss同看酋长队比赛（未发送过）
+- 《持械入宋》突破120亿播放量（未发送过，但和之前的微短剧话题有些重叠）`;
+  expect(isCronThinkingRestatementSegment(diluted)).toBe(true);
+
+  // qwen 英文措辞（1109 fengyan 机实录：Already sent / Previously covered）。
+  const englishCue = `I need to find fresh topics. Let me check the history first.
+
+Already sent:
+1. topic A about the award ceremony
+2. topic B about the red carpet
+3. topic C about the hotel living
+
+Then I will search for something new today and verify timestamps.`;
+  expect(isCronThinkingRestatementSegment(englishCue)).toBe(true);
+  expect(isCronThinkingRestatementSegment('Previously covered:\n1. x\n2. y\n3. z\nLet me search more.')).toBe(true);
+
+  // 引导句在但编号行不足 3 行：占比路径和引导句路径都不中（原 2 行枚举语义不变）。
+  expect(isCronThinkingRestatementSegment('已发送过的：\n1. 甲\n2. 乙\n我再搜新的。')).toBe(false);
+
+  // 无引导句、低占比、≥3 编号行：两条路径都不中（正常混排思考）。
+  const noCueLowRatio = `三个候选方向：
+1. 查票房数字
+2. 确认演员原话
+3. 核对发布时间
+接下来逐条核实，先查北美票房的准确数字和对比基准，确认首周末三天的统计口径。
+再确认三位演员的采访原话，避免把网友的二次演绎当成现场实录。
+最后检查两条的发布时间是否都在今天以内，不能拿昨天的旧闻充数。
+如果三条都核实不过关，就退回搜索结果里再挑两个备选。`;
+  expect(isCronThinkingRestatementSegment(noCueLowRatio)).toBe(false);
+});
+
+test('isScheduledTaskTurn: only cron wake messages open the gate, plain turns do not', () => {
+  const { wake, thinking } = cronRunMessageFactory();
+  const cronTurn = { id: 't1', userMessage: wake('run-1', 1_000), assistantItems: [{ type: 'assistant' as const, message: thinking(1_000) }] };
+  expect(isScheduledTaskTurn(cronTurn)).toBe(true);
+
+  const plainTurn = {
+    id: 't2',
+    userMessage: { id: 'u1', type: 'user', content: '帮我查个新闻', timestamp: 1_000 } as CoworkMessage,
+    assistantItems: [],
+  };
+  expect(isScheduledTaskTurn(plainTurn)).toBe(false);
+  expect(isScheduledTaskTurn({ id: 't3', userMessage: null, assistantItems: [] })).toBe(false);
 });

@@ -2,7 +2,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
-import { getReadPathVariants, resolveToCwd } from "./path-utils.js";
+import { getReadPathVariants, redirectLegacyHomePath, resolveToCwd } from "./path-utils.js";
 
 describe("resolveToCwd", () => {
   const cwd = path.resolve("workspace");
@@ -53,5 +53,66 @@ describe("getReadPathVariants", () => {
 
     expect(variants.length).toBeGreaterThan(0);
     expect(new Set(variants.map((variant) => path.dirname(variant)))).toEqual(new Set([parent]));
+  });
+});
+
+describe("redirectLegacyHomePath (LobsterAI legacy home adoption)", () => {
+  // Mirrors the desktop app layout: OPENCLAW_HOME points at a versioned home
+  // (`<root>/openclaw-8.1`) whose sibling `<root>/openclaw` is the retired
+  // 6.1-era home that long-lived sessions keep referencing verbatim.
+  const root = path.resolve("userData");
+  const liveHome = path.join(root, "openclaw-8.1");
+  const legacyHome = path.join(root, "openclaw");
+  const env = { OPENCLAW_HOME: liveHome };
+
+  it("rewrites absolute paths under the legacy home into the live home", () => {
+    const legacyNote = path.join(
+      legacyHome,
+      "state",
+      "workspace-main",
+      "memory",
+      "2026-11-09.md",
+    );
+    expect(redirectLegacyHomePath(legacyNote, env)).toBe(
+      path.join(liveHome, "state", "workspace-main", "memory", "2026-11-09.md"),
+    );
+  });
+
+  it("leaves paths inside the live home untouched", () => {
+    const liveNote = path.join(liveHome, "state", "workspace-main", "memory", "2026-11-09.md");
+    expect(redirectLegacyHomePath(liveNote, env)).toBe(liveNote);
+  });
+
+  it("leaves unrelated trees and the legacy home prefix's near-collisions untouched", () => {
+    // Same prefix letters but a different directory name \u2014 must NOT match
+    // (the live home itself is `openclaw-8.1`, one separator short).
+    expect(redirectLegacyHomePath(liveHome, env)).toBe(liveHome);
+    const outside = path.join(root, "other-project", "memory", "2026-11-09.md");
+    expect(redirectLegacyHomePath(outside, env)).toBe(outside);
+    const homeItself = path.join(legacyHome);
+    expect(redirectLegacyHomePath(homeItself, env)).toBe(homeItself);
+  });
+
+  it("passes through when OPENCLAW_HOME is unset or names the legacy dir", () => {
+    const legacyNote = path.join(legacyHome, "state", "memory.md");
+    expect(redirectLegacyHomePath(legacyNote, {})).toBe(legacyNote);
+    expect(redirectLegacyHomePath(legacyNote, { OPENCLAW_HOME: legacyHome })).toBe(legacyNote);
+  });
+
+  it("applies through resolveToCwd so every session file tool follows the redirect", () => {
+    const previous = process.env.OPENCLAW_HOME;
+    process.env.OPENCLAW_HOME = liveHome;
+    try {
+      const legacyNote = path.join(legacyHome, "state", "workspace-main", "memory", "today.md");
+      expect(resolveToCwd(legacyNote, path.resolve("workspace"))).toBe(
+        path.join(liveHome, "state", "workspace-main", "memory", "today.md"),
+      );
+    } finally {
+      if (previous === undefined) {
+        delete process.env.OPENCLAW_HOME;
+      } else {
+        process.env.OPENCLAW_HOME = previous;
+      }
+    }
   });
 });

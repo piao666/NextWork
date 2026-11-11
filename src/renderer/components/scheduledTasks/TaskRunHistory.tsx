@@ -310,7 +310,15 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
                     className={`shrink-0 text-xs ${
                       deliveryBadgeClass[run.deliveryStatus] ?? 'text-secondary/60'
                     }`}
-                    title={run.deliveryChannel ?? undefined}
+                    title={
+                      // [1110] 任务降级为「仅通知失败」后，投递错误不再出现在
+                      // run.error（引擎 bestEffort：主体成功、错误只落
+                      // deliveryError）。「未投递」徽标是唯一线索，tooltip 得带上
+                      // 具体原因，否则用户只看到红字不知道为什么没送到。
+                      [run.deliveryChannel, run.deliveryError]
+                        .filter(Boolean)
+                        .join('\n') || undefined
+                    }
                   >
                     {i18nService.t(
                       deliveryStatusKeys[run.deliveryStatus] ??

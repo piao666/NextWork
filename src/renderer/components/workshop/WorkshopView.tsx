@@ -1808,7 +1808,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
               选中白正好是 surface(#FFFFFF)，精确命中。 */}
           {/* `non-draggable` 同样降级为双保险（顶栏本层已不挂 `draggable`，见上）。
               留着是为了将来有人在祖先补 drag 时，tab 还能点。 */}
-          <div className="non-draggable flex h-10 shrink-0 items-center gap-1 rounded-full bg-[#F3F4F6] p-1">
+          <div className="non-draggable flex h-10 shrink-0 items-center gap-1 rounded-full bg-surface-raised p-1">
             {WORKSHOP_TABS.map(({ key, label, iconClass }) => (
               <button
                 key={key}

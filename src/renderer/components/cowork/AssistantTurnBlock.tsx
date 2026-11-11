@@ -72,7 +72,9 @@ import {
   hasText,
   isActivityConsolidatedItem,
   isContextCompactionMessage,
+  isCronThinkingRestatementSegment,
   isDuplicateGeneratedVideoAssistantMessage,
+  isScheduledTaskTurn,
   shouldHideContextCompactionMessage,
   type ToolGroupItem,
 } from './messageDisplayUtils';
@@ -471,6 +473,15 @@ const AssistantTurnHeader: React.FC<{
   processedMs?: number | null;
   /** 本轮还在跑：文案走「已处理 Xs」，过程不折叠。 */
   isStreaming?: boolean;
+  /**
+   * 本轮以「操作者暂停定时任务」收尾（主进程 settleCronRunDisabledByOperator 落的
+   * 中性通知 / 旧版错误条形态都算）。完成态文案不写「已完成 · Xs」，写「已暂停 ·
+   * Xs」—— 2026-11-10 用户报障「关闭正在执行的定时任务后对话窗口提示不正确，与
+   * 定时任务详情不统一」：详情页对同一动作显示的就是「已暂停」，同一屏里 turn 头
+   * 说「已完成」、底下灰卡说「任务已暂停」，两头打架。时长照旧保留（含引擎空转，
+   * 那是如实测量）。
+   */
+  isCronPausedTurn?: boolean;
   /** 过程区当前是否收起（只在该轮跑完时有意义）。 */
   isProcessCollapsed?: boolean;
   /** 本轮有没有可折叠的过程；没有就不给箭头、不可点。 */
@@ -482,6 +493,7 @@ const AssistantTurnHeader: React.FC<{
   agent,
   processedMs,
   isStreaming = false,
+  isCronPausedTurn = false,
   isProcessCollapsed = false,
   canToggleProcess = false,
   onToggleProcess,
@@ -517,9 +529,13 @@ const AssistantTurnHeader: React.FC<{
   // 失败轮；本组件也已拿到 suppressedMessageIds（被错误条接管的错误 id 集合）。
   // 差的是**失败时这一行该说什么**（「已中断」？「已停止」？还是保留耗时、只把
   // 「已完成」换掉）—— 属展示层文案，等用户拍板再动。
-  const completedDurationText = hasDuration && processedMs > 0
-    ? i18nService.t('coworkTurnCompletedFor').replace('{duration}', formatElapsedDuration(processedMs))
-    : null;
+  const completedDurationText = isCronPausedTurn
+    ? (hasDuration && processedMs > 0
+      ? i18nService.t('coworkTurnPausedFor').replace('{duration}', formatElapsedDuration(processedMs))
+      : i18nService.t('coworkTurnPaused'))
+    : hasDuration && processedMs > 0
+      ? i18nService.t('coworkTurnCompletedFor').replace('{duration}', formatElapsedDuration(processedMs))
+      : null;
   const summaryText = isStreaming
     ? i18nService.t('coworkTurnProcessedFor')
       .replace('{duration}', formatElapsedDuration(hasDuration ? processedMs : 0))
@@ -656,6 +672,9 @@ const AssistantTurnBlock: React.FC<{
   // 本轮净耗时：从用户发出这条消息算到最后一条产出消息（工具往返都算在内）。
   // 跑到一半没有终点消息，就用当前时刻 —— 所以流式期间这行一直有数、且实时递增。
   const turnStartMs = turn.userMessage?.timestamp;
+  // 定时任务轮：思考誊抄过滤（2026-11-09）只对 cron 轮开。判定用 isScheduledTaskTurn
+  // 同源判据（userMessage 带 cron 唤醒标记），普通会话思考照常展示。
+  const isCronTurn = isScheduledTaskTurn(turn);
   const processedMs = useMemo(() => {
     if (typeof turnStartMs !== 'number' || !Number.isFinite(turnStartMs)) return null;
     const endMs = isStreamingTurn ? liveNowMs : getTurnEndTimestamp(turn);
@@ -780,6 +799,18 @@ const AssistantTurnBlock: React.FC<{
     [consolidatedItems],
   );
   const [isTranslating, setIsTranslating] = useState(false);
+  // 本轮以「操作者暂停定时任务」收尾：turn 头的完成态文案改写为「已暂停 · Xs」
+  //（判据与理由见 AssistantTurnHeader 的 isCronPausedTurn 注释）。errorKey 两种
+  // 形态都认 —— 2026-11-07 起的中性通知（不带 error）与升级前的旧错误条（带
+  // error，见 isLegacyCronPausedErrorMessage）落的都是同一个 key。
+  const isCronPausedTurn = useMemo(
+    () => turn.assistantItems.some((item) => (
+      item.type === 'system'
+      && typeof item.message.metadata?.errorKey === 'string'
+      && item.message.metadata.errorKey.trim() === CoworkErrorI18nKey.CronRunDisabledByOperator
+    )),
+    [turn.assistantItems],
+  );
   // 消息 id → 译文。思考、正文、过程评论共用这一张表：一个话题一颗开关全翻。
   const [translations, setTranslations] = useState<Record<string, string>>({});
   const [showTranslation, setShowTranslation] = useState(false);
@@ -1192,6 +1223,14 @@ const AssistantTurnBlock: React.FC<{
       // 译文由本轮那颗「译成中文」统一下发：翻哪一段由消息 id 查表决定，
       // 没译文（本来就是中文）的段照旧显示原文。
       if (item.message.metadata?.isThinking) {
+        // 定时任务轮的「清单誊抄段」整段不渲染（2026-11-09）：cron 回灌块把已发
+        // 清单注入 user 消息后，qwen3.6-plus 在 thinking 里反复整段重抄（引擎侧
+        // FOOTER 禁令 b70b46879 实测拦不住），誊抄内容与唤醒消息里的清单完全冗余。
+        // 判据对**原始**文本算（isCronThinkingRestatementSegment），翻译与否不影响；
+        // 落库不动，只过滤展示。普通会话思考不走这条闸。
+        if (isCronTurn && isCronThinkingRestatementSegment(item.message.content)) {
+          return null;
+        }
         // 展开与否按「本轮在跑 且 这一段还在长」算，不直接信消息自带的 isStreaming：
         // 逐条渲染后，任何一段残留 true 都会让它在跑完后仍摊开着（原来合并块用的是
         // 整轮标记，跑完必收起，所以没这问题）。判据与 turnHasSelfIndicatingActivity 同源。
@@ -1338,6 +1377,7 @@ const AssistantTurnBlock: React.FC<{
                 agent={headerAgent}
                 processedMs={processedMs}
                 isStreaming={isStreamingTurn}
+                isCronPausedTurn={isCronPausedTurn}
                 isProcessCollapsed={isProcessCollapsed}
                 canToggleProcess={canToggleProcess}
                 onToggleProcess={() => setIsProcessExpanded((value) => !value)}

@@ -1,0 +1,73 @@
+diff --git a/packages/ai/src/utils/overflow.ts b/packages/ai/src/utils/overflow.ts
+index 31d19c627..f6e1da78e 100644
+--- a/packages/ai/src/utils/overflow.ts
++++ b/packages/ai/src/utils/overflow.ts
+@@ -92,6 +92,9 @@ const FAILOVER_EXPLICIT_OVERFLOW_PATTERNS = [
+   /max_tokens[\s\S]*exceed[\s\S]*context/i,
+   /input(?: length[\s\S]*exceed[\s\S]*context| \([\d,]+\s*tokens?\) is longer than (?:the )?model'?s context length)/i,
+   /413[\s\S]*too large/i,
++  /^413\b/, // Bare leading 413 (e.g. "413 openai_error") — payload-size refusal without body text.
++  // TPM-denominated 413s (Groq) never reach this scope: isContextOverflowErrorFromTables
++  // consults it only after the tpm-rate-limit-hint exclusion has claimed the message.
+   /context_window_exceeded/i,
+   // FIXED(refactor-06): PR 2 removed the embedded-429 false positive; this is provider overflow.
+   /input length [\d,]+\s+tokens? exceeds the model limit/i,
+diff --git a/src/agents/failover/classification-rules.ts b/src/agents/failover/classification-rules.ts
+index 27e86a502..3a50318b5 100644
+--- a/src/agents/failover/classification-rules.ts
++++ b/src/agents/failover/classification-rules.ts
+@@ -242,6 +242,26 @@ export function classifyFailoverClassificationFromHttpStatus(
+   if (status === 408) {
+     return toReasonClassification("timeout");
+   }
++  if (status === 413) {
++    // HTTP 413 is a request-size refusal. Groq's TPM-denominated 413s carry
++    // rate-limit wording and are classified from the message first; when that
++    // classification exists (rate_limit / overloaded / any provider-specific
++    // reason) it wins. Otherwise — including body-less shapes like
++    // "413 openai_error" — the request exceeded what the provider accepts, so
++    // route it to context-overflow recovery (compaction / model failover)
++    // instead of the empty-error retry loop, which resubmits the identical
++    // oversized payload and can never succeed (2026-11-10 session 465cc808).
++    if (
++      messageReason === "rate_limit" ||
++      messageReason === "overloaded" ||
++      messageReason === "billing" ||
++      messageReason === "auth" ||
++      messageReason === "auth_permanent"
++    ) {
++      return messageClassification;
++    }
++    return { kind: "context_overflow" };
++  }
+   if (status === 410) {
+     // Generic 410/no-body responses behave like transport failures, not session expiry.
+     if (
+diff --git a/src/agents/failover/failover-classification.overflow.cases.ts b/src/agents/failover/failover-classification.overflow.cases.ts
+index b4c2d32aa..372d9967e 100644
+--- a/src/agents/failover/failover-classification.overflow.cases.ts
++++ b/src/agents/failover/failover-classification.overflow.cases.ts
+@@ -184,6 +184,11 @@ export const overflowCases = [
+       message: 'Context overflow: Summarization failed: 400 {"message":"prompt is too long"}',
+     },
+     { id: "billing-context-compaction-prompt", message: "Compaction failed: prompt is too long" },
++    // 2026-11-10 session 465cc808: lobsterai-server/xjyh-ds-flash returns a body-less
++    // "413 openai_error" once view_image accumulates page images and the request body
++    // exceeds the provider's size ceiling. A bare leading 413 must classify as
++    // context overflow so recovery compacts instead of resubmitting the same payload.
++    { id: "billing-context-413-openai-error", message: "413 openai_error", status: 413 },
+   ]),
+   ...messageRows(patternsSource, contextOverflow, [
+     { id: "patterns-context-generic-input", message: "input is too long for model gpt-5.4" },
+diff --git a/src/agents/failover/failover-retry.expected.test-support.ts b/src/agents/failover/failover-retry.expected.test-support.ts
+index 4eda96033..d8849d6c8 100644
+--- a/src/agents/failover/failover-retry.expected.test-support.ts
++++ b/src/agents/failover/failover-retry.expected.test-support.ts
+@@ -30,6 +30,7 @@ export const failoverRetryExpectations = {
+   "billing-context-prompt-token-count": false,
+   "billing-context-compaction-failed": false,
+   "billing-context-413": false,
++  "billing-context-413-openai-error": false,
+   "billing-context-anthropic-json": false,
+   "billing-context-anthropic-400-json": false,
+   "billing-context-kimi-limit": false,

@@ -372,6 +372,48 @@ test('legacy paused-run errors render the neutral hint style, not the error styl
   expect(html).not.toContain('icon-NC_icon_tianjiawancheng');
   expect(html).toContain(copy);
 });
+
+// 2026-11-10（诊断包 定时 娱乐新闻 e3f78708：运行中把任务开关关掉）：暂停收尾的
+// 轮次，turn 头的完成态文案不再写「已完成 · Xs」，改写「已暂停 · Xs」—— 同一屏
+// 里 turn 头说「已完成」、灰卡说「任务已暂停」、详情页说「已暂停」，三头打架
+//（用户报障原话「提示信息不正确，且与定时任务详情里的提示信息不统一」）。
+// 时长照旧保留：那是如实测量（含引擎空转），有信息量。中性通知与旧错误条形态
+// 都认（判据只看 errorKey，见 isCronPausedTurn）。
+test('a turn settled by the operator pausing the job reports 已暂停, not 已完成, in its header', () => {
+  const copy = i18nService.t('coworkErrorCronRunDisabledByOperator');
+  const neutralNotice: CoworkMessage = {
+    id: 'paused-neutral',
+    type: 'system',
+    content: copy,
+    timestamp: 663_003,
+    metadata: { errorKey: CoworkErrorI18nKey.CronRunDisabledByOperator, cronJobId: 'job-1' },
+  };
+  const turn: ConversationTurn = {
+    id: 'turn-paused-header',
+    userMessage: { id: 'user-1', type: 'user', content: '收集今日的娱乐新闻', timestamp: 600_000 },
+    assistantItems: [
+      {
+        type: 'assistant',
+        message: {
+          id: 'think-1',
+          type: 'assistant',
+          content: '我需要搜索素材……',
+          timestamp: 662_000,
+          metadata: { isThinking: true },
+        },
+      },
+      { type: 'system', message: neutralNotice },
+    ],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+    turn,
+    headerAgent: { id: 'main', name: '', icon: '', enabled: true },
+  }));
+
+  expect(html).toContain(i18nService.t('coworkTurnPausedFor').replace('{duration}', '1m 3s'));
+  expect(html).not.toContain(i18nService.t('coworkTurnCompletedFor').replace('{duration}', '1m 3s'));
+});
 // 过程区的折叠开关 canToggleProcess = Boolean(headerAgent) && !isStreamingTurn
 // && hasProcessContent —— headerAgent 是必要条件。RunSessionModal 此前渲染
 // AssistantTurnBlock 时漏传它（全库其余传参点都传了），弹窗里任何轮次都既没有

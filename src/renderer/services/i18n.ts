@@ -2152,6 +2152,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkGoalCompletedIn: '已在 {duration} 内达成目标',
     coworkTurnProcessedFor: '已处理 {duration}',
     coworkTurnCompletedFor: '已完成 · {duration}',
+    coworkTurnPausedFor: '已暂停 · {duration}',
+    coworkTurnPaused: '已暂停',
     coworkTurnToggleProcess: '展开或收起处理过程',
     coworkGoalStatusActive: '进行中',
     coworkGoalStatusPaused: '已暂停',
@@ -2416,7 +2418,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // ⚠️ 改这句时**两份表必须同步**（这里与 src/main/i18n.ts）：coworkActiveError 的
     // isNamedCauseCopy 是按落库的整句比对的。
     coworkErrorContextOverflow:
-      '当前对话内容已超出模型可处理的上下文，自动整理也没能继续。请新建对话重新开始，原对话记录仍会保留。',
+      '当前对话内容已超出模型可处理的上下文，自动整理也没能继续。请新建对话重新开始，或换用更大上下文的模型；原对话记录仍会保留。',
     coworkErrorMessageTooLarge:
       '本次消息过大，请减少附件、压缩图片或拆分提交。（单次整体需小于 30MB）',
     coworkErrorImageInputNotSupported: '当前模型不支持读图，请切换到支持图像输入的模型后再试。',
@@ -2433,6 +2435,12 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // ⚠️ 文案必须与 src/main/i18n.ts 的同名条目**一字不差**：渲染侧就是靠整句比对
     // 判定「这条错误说没说出原因」的。
     coworkErrorAgentMissing: '这个数字员工已被删除，对话无法继续。请在左侧新建对话再试。',
+    // 2026-11-10 加（11-09/11-10 诊断包定案）。⚠️ 必须与 src/main/i18n.ts 同名条目
+    // 一字不差：isNamedCauseCopy 按整句比对。成因与判据见
+    // common/coworkErrorClassify.ts 枚举里 AgentConfigMissing 的注释 —— 引擎原文
+    // `Agent "…" no longer exists in configuration` 此前落兜底「模型请求失败」，
+    // 实际是分身配置未送达引擎内存（可自愈：重投/重启）或分身已删，两种文案两可。
+    coworkErrorAgentConfigMissing: '这个数字分身当前不可用：可能刚创建还未同步到本地引擎，或已被删除。刚创建的请稍候重试或重启应用；已删除的请新建分身后重试。',
     coworkErrorEnterpriseCreditBatchesExpired: '企业额度已过期，请联系企业管理员续期后继续使用。',
     coworkErrorEnterpriseMemberQuotaExhausted: '企业成员周期额度已用完，请联系企业管理员提升额度或等待下个周期重置。',
     coworkErrorEnterprisePoolExhausted: '企业共享额度已用完，请联系企业管理员充值后继续使用。',
@@ -6672,6 +6680,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkGoalCompletedIn: 'Goal achieved in {duration}',
     coworkTurnProcessedFor: 'Processed in {duration}',
     coworkTurnCompletedFor: 'Completed in {duration}',
+    coworkTurnPausedFor: 'Paused · {duration}',
+    coworkTurnPaused: 'Paused',
     coworkTurnToggleProcess: 'Expand or collapse the work process',
     coworkGoalStatusActive: 'Pursuing',
     coworkGoalStatusPaused: 'Paused',
@@ -6957,6 +6967,9 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // whole sentences.
     coworkErrorAgentMissing:
       'This digital employee has been deleted, so this conversation cannot continue. Start a new conversation from the sidebar.',
+    // 2026-11-10: mirrors the Chinese entry; see CoworkErrorI18nKey.AgentConfigMissing.
+    coworkErrorAgentConfigMissing:
+      'This digital twin is currently unavailable: it may have just been created and not yet synced to the local engine, or it has been deleted. If it was just created, wait and retry or restart the app; if deleted, recreate the twin and try again.',
     coworkErrorEnterpriseCreditBatchesExpired:
       'The enterprise quota has expired. Ask your enterprise admin to renew it.',
     coworkErrorEnterpriseMemberQuotaExhausted:

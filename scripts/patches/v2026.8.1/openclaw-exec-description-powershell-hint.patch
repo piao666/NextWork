@@ -1,0 +1,41 @@
+diff --git a/src/agents/bash-tools.descriptions.test.ts b/src/agents/bash-tools.descriptions.test.ts
+index bc0ff4e5e..82ad96ddf 100644
+--- a/src/agents/bash-tools.descriptions.test.ts
++++ b/src/agents/bash-tools.descriptions.test.ts
+@@ -42,4 +42,23 @@ describe("tool descriptions", () => {
+       });
+     },
+   );
++
++  // 2026-11-09 客户现场：模型在 win32 上写了 cmd 语法 `dir /b "E:\path\*.png"`，
++  // 实际 shell 是 PowerShell（shell-utils 在 win32 固定 PowerShell），`/b` 被解析成
++  // 路径参数报「找不到路径"E:\b"」。描述必须提前告知 shell 是 PowerShell。
++  it("tells Windows models the shell is PowerShell and to avoid cmd-only syntax", () => {
++    withMockedPlatform("win32", () => {
++      const winExecTool = createExecTool(execDefaults);
++      expect(winExecTool.description).toContain("Commands execute in PowerShell (not cmd.exe)");
++      expect(winExecTool.description).toContain("dir /b");
++      expect(winExecTool.description).toContain("Get-ChildItem");
++      expect(winExecTool.description).not.toContain(
++        "Quote arguments containing shell metacharacters",
++      );
++    });
++    withMockedPlatform("linux", () => {
++      const linuxExecTool = createExecTool(execDefaults);
++      expect(linuxExecTool.description).not.toContain("Commands execute in PowerShell");
++    });
++  });
+ });
+diff --git a/src/agents/bash-tools.descriptions.ts b/src/agents/bash-tools.descriptions.ts
+index eeed2314e..0e5cf1f6d 100644
+--- a/src/agents/bash-tools.descriptions.ts
++++ b/src/agents/bash-tools.descriptions.ts
+@@ -44,7 +44,7 @@ export function describeExecTool(params?: {
+   }
+   const lines: string[] = [base];
+   lines.push(
+-    "IMPORTANT (Windows): Run executables directly; do NOT wrap commands in `cmd /c`, `powershell -Command`, `& ` prefix, or WSL. Use backslash paths (C:\\path), not forward slashes. Use short executable names (e.g. `node`, `python3`) instead of full paths.",
++    "IMPORTANT (Windows): Commands execute in PowerShell (not cmd.exe). Do NOT wrap commands in `cmd /c`, `powershell -Command`, `& ` prefix, or WSL. Use backslash paths (C:\\path), not forward slashes. Use short executable names (e.g. `node`, `python3`) instead of full paths. Avoid cmd-only syntax such as `dir /b`, `type file`, `copy a b` — PowerShell parses `/b` as a path argument (observed failure: `dir /b \"E:\\path\\*.png\"` → `找不到路径\"E:\\b\"`); use PowerShell equivalents (Get-ChildItem, Get-Content, Copy-Item).",
+   );
+   try {
+     const approvalsFile = loadExecApprovals();

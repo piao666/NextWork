@@ -153,4 +153,51 @@ describe('findCronRunHistoryLocalMatch', () => {
 
     expect(matched).toBeUndefined();
   });
+
+  /**
+   * 2026-11-09 e3f78708 定案：同一 job 每轮的裸提示词一字不差（65 字 ×21 条），
+   * 从头认领会把本轮权威条匹配到**最早**那条僵尸 pending 上 —— 17:20 轮的 sync
+   * 抢走 03:22 那条，runKey+entryIndex 写到错的消息，下一趟 match=indexed 跨轮
+   * 覆盖正文（不改 created_at），运行历史弹窗随之串轮。本轮 surface 的 pending
+   * 一定是最新那条：宽松支路必须尾部优先。
+   */
+  test('同文 pending 多条时认领最新的那条，而不是最早的', () => {
+    const stale = localEntry('m-old', {
+      text: '每日英语学习',
+      metadata: { [PENDING_SCHEDULED_TASK_RUN_FLAG]: true },
+    });
+    const fresh = localEntry('m-new', {
+      text: '每日英语学习',
+      metadata: { [PENDING_SCHEDULED_TASK_RUN_FLAG]: true },
+    });
+
+    const matched = findCronRunHistoryLocalMatch(
+      { role: 'user', text: cronWrapped('每日英语学习') },
+      [stale, fresh],
+      NO_USED_IDS,
+      SESSION_KEY,
+    );
+
+    expect(matched?.id).toBe('m-new');
+  });
+
+  // 已带别轮 runKey 的 pending 不参与认领（178 行的既有闸，此处钉住行为）。
+  test('已挂别轮 runKey 的 pending 不会被认领', () => {
+    const otherRun = localEntry('m-other', {
+      text: '每日英语学习',
+      metadata: {
+        [PENDING_SCHEDULED_TASK_RUN_FLAG]: true,
+        [OpenClawCronRunMetadataKey.SessionKey]: 'agent:main:cron:fa5805df:run:another-run',
+      },
+    });
+
+    const matched = findCronRunHistoryLocalMatch(
+      { role: 'user', text: cronWrapped('每日英语学习') },
+      [otherRun],
+      NO_USED_IDS,
+      SESSION_KEY,
+    );
+
+    expect(matched).toBeUndefined();
+  });
 });

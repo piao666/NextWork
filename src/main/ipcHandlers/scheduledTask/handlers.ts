@@ -1,4 +1,6 @@
 import { ipcMain } from 'electron';
+import fs from 'node:fs';
+import path from 'node:path';
 
 import {
   classifyErrorKey,
@@ -343,6 +345,96 @@ function resolveUnavailableAnnounceDelivery(
 }
 
 /**
+ * 微信换绑对账（2026-11-09 现场，任务 d8803219「儿歌分享」/ 用户 o9cq80xtk…）：
+ * 任务投递靶标钉着 accountId=55102068343e，18:58 用户在微信端重新扫码，引擎
+ * clearStaleAccountsForUserId 按同一 userId 删掉旧账号、只留新账号 373f6ccf…。
+ * 之后每轮 cron 直投都撞在死账号上：
+ *   sendWeixinOutbound: account not configured
+ *   → delivery-recovery 拒绝盲重放（send_attempt_started）
+ *   → 每轮新建的投递条目永久失败，微信端一条也收不到。
+ * 客户端不在引擎调度链路上，唯一可靠的修法是像钉钉机器人被删（BUG-008）一样
+ * 在「保存任务 / IM 配置变更 / 启动迁移」这几个时点把失效绑定对账掉。区别在于：
+ * 钉钉账号删了只能降级（mode→none），微信换绑是**同一个用户换了个 bot 账号**，
+ * to 没变，把 accountId 迁到当前账号即可原地救活。
+ *
+ * 判定铁证（与插件 resolveWeixinAccount 同一数据源，只读不猜）：
+ * - bound accountId 不在 `openclaw-weixin/accounts.json` 索引里（大小写不敏感，
+ *   与 IMStore.hasInstanceForAccountKey 同口径）= 账号已被换绑清理；
+ * - 目标账号按 userId 匹配 delivery.to（账号文件 accounts/{id}.json 的 userId）；
+ *   匹配不出且索引唯一时才用「唯一账号」兜底——多账号场景判不准就不动，
+ *   与降级同一取舍：改绑定是持久化的，误伤代价大于漏过。
+ *
+ * 返回修正后的 delivery（accountId 已换新）；账号活着 / 判不了 / 无可换目标
+ * 一律返回 null（调用方按原逻辑走）。
+ */
+function repairWeixinReboundDeliveryAccount(
+  delivery: ScheduledTaskDelivery | undefined,
+  deps: Pick<ScheduledTaskHandlerDeps, 'getOpenClawEngineStateDir'>,
+): ScheduledTaskDelivery | null {
+  if (!delivery || delivery.mode !== STDeliveryMode.Announce) return null;
+  const channel = typeof delivery.channel === 'string' ? delivery.channel.trim() : '';
+  if (!channel || PlatformRegistry.platformOfChannel(channel) !== 'weixin') return null;
+  const boundAccountId = typeof delivery.accountId === 'string' ? delivery.accountId.trim() : '';
+  if (!boundAccountId) return null;
+
+  const stateDir = deps.getOpenClawEngineStateDir?.();
+  if (!stateDir) return null;
+
+  const accountIds = readWeixinAccountIndex(stateDir);
+  // 索引读不到 = 引擎没起来或目录结构变了：判不了，不动。
+  if (!accountIds) return null;
+  const bound = boundAccountId.toLowerCase();
+  if (accountIds.some(id => id.trim().toLowerCase() === bound)) return null;
+
+  // 账号确实没了。未登录（索引为空）交给平台级降级/错误文案兜底，不在这猜。
+  if (accountIds.length === 0) return null;
+
+  const to = typeof delivery.to === 'string' ? delivery.to.trim() : '';
+  const matchedByUser = to
+    ? accountIds.filter(id => {
+      const userId = readWeixinAccountUserId(stateDir, id);
+      return userId != null && userId.toLowerCase() === to.toLowerCase();
+    })
+    : [];
+  if (matchedByUser.length === 1) {
+    return { ...delivery, accountId: matchedByUser[0] };
+  }
+  if (accountIds.length === 1) {
+    return { ...delivery, accountId: accountIds[0] };
+  }
+  // 多账号且 userId 匹配不出唯一目标：判不准，不动。
+  return null;
+}
+
+/** 读微信账号索引（QR 登录时写入）；读不到 / 形态不对返回 null（= 判不了）。 */
+function readWeixinAccountIndex(stateDir: string): string[] | null {
+  try {
+    const indexPath = path.join(stateDir, 'openclaw-weixin', 'accounts.json');
+    if (!fs.existsSync(indexPath)) return null;
+    const parsed: unknown = JSON.parse(fs.readFileSync(indexPath, 'utf-8'));
+    if (!Array.isArray(parsed)) return null;
+    const ids = parsed.filter((id): id is string => typeof id === 'string' && id.trim() !== '');
+    return ids;
+  } catch {
+    return null;
+  }
+}
+
+/** 读账号文件里的 userId（换绑匹配用）；读不到返回 null。 */
+function readWeixinAccountUserId(stateDir: string, accountId: string): string | null {
+  try {
+    const filePath = path.join(stateDir, 'openclaw-weixin', 'accounts', `${accountId.trim()}.json`);
+    if (!fs.existsSync(filePath)) return null;
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf-8')) as { userId?: unknown };
+    return typeof parsed.userId === 'string' && parsed.userId.trim() !== ''
+      ? parsed.userId.trim()
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * BUG-008（2026-11-03）：判定分两级，先账号级后平台级。
  *
  * 账号级（新增）：job 的 delivery 绑了 accountId 时，反查该 key 是否还有
@@ -526,6 +618,11 @@ export interface ScheduledTaskHandlerDeps {
   ) => Array<{ id: string; title: string }>;
   /** 写回会话标题。实现在 main，走 CoworkStore.updateSession（会通知渲染层刷侧边栏）。 */
   updateCoworkSessionTitle?: (sessionId: string, title: string) => void;
+  /**
+   * 引擎 state 目录（openclawEngineManager.getStateDir()），微信换绑对账要读
+   * `openclaw-weixin/accounts.json` 账号索引。可选：轻量测试替身不实现就跳过对账。
+   */
+  getOpenClawEngineStateDir?: () => string | null;
 }
 
 /** Structural view of the OpenClaw gateway client needed for session lookups. */
@@ -842,7 +939,7 @@ async function buildAnnounceNormalizationPatch(
   task: ScheduledTask,
   deps: Pick<
     ScheduledTaskHandlerDeps,
-    'getIMGatewayManager' | 'getOpenClawRuntimeAdapter'
+    'getIMGatewayManager' | 'getOpenClawRuntimeAdapter' | 'getOpenClawEngineStateDir'
   >,
 ): Promise<Partial<ScheduledTaskInput> | null> {
   // 降级判定必须排在一切归一化之前：一旦确定这个渠道已经没有实例可解析，后面
@@ -872,6 +969,21 @@ async function buildAnnounceNormalizationPatch(
     agentId: task.agentId ?? undefined,
     sessionKey: task.sessionKey ?? undefined,
   };
+  // 微信换绑对账排在归一化之前：失效的 accountId 要先换到当前账号，
+  // 后续 gateway hints 的账号路由（preferredAccountId）才能落到活账号上。
+  const rebound = repairWeixinReboundDeliveryAccount(normalizedInput.delivery, deps);
+  if (rebound && rebound.accountId !== normalizedInput.delivery?.accountId) {
+    console.log(
+      '[ScheduledTask] rebound weixin delivery account after re-login:',
+      JSON.stringify({
+        id: task.id,
+        from: normalizedInput.delivery?.accountId,
+        to: rebound.accountId,
+        deliveryTo: rebound.to,
+      }),
+    );
+    normalizedInput.delivery = rebound;
+  }
   const context = applyLocalAnnounceDeliveryNormalization(normalizedInput, deps);
   if (!context) return null;
   const normalizedTo = typeof normalizedInput.delivery?.to === 'string'
@@ -920,7 +1032,7 @@ async function migrateScheduledTaskAnnounceJob(
   task: ScheduledTask,
   deps: Pick<
     ScheduledTaskHandlerDeps,
-    'getCronJobService' | 'getIMGatewayManager' | 'getOpenClawRuntimeAdapter'
+    'getCronJobService' | 'getIMGatewayManager' | 'getOpenClawRuntimeAdapter' | 'getOpenClawEngineStateDir'
   >,
 ): Promise<boolean> {
   const patch = await buildAnnounceNormalizationPatch(task, deps);
@@ -941,7 +1053,7 @@ async function migrateScheduledTaskAnnounceJob(
 export async function migrateScheduledTaskAnnounceJobs(
   deps: Pick<
     ScheduledTaskHandlerDeps,
-    'getCronJobService' | 'getIMGatewayManager' | 'getOpenClawRuntimeAdapter'
+    'getCronJobService' | 'getIMGatewayManager' | 'getOpenClawRuntimeAdapter' | 'getOpenClawEngineStateDir'
   >,
 ): Promise<{ checked: number; updated: number }> {
   const tasks = await deps.getCronJobService().listJobs();
@@ -974,12 +1086,33 @@ export async function migrateScheduledTaskAnnounceJobs(
  * 任务再扫一遍直接返回 null。
  */
 export async function downgradeJobsWithMissingDeliveryChannels(
-  deps: Pick<ScheduledTaskHandlerDeps, 'getCronJobService' | 'getIMGatewayManager'>,
+  deps: Pick<
+    ScheduledTaskHandlerDeps,
+    'getCronJobService' | 'getIMGatewayManager' | 'getOpenClawEngineStateDir'
+  >,
 ): Promise<{ checked: number; downgraded: number }> {
   const jobs = await deps.getCronJobService().listJobs();
   const imStore = deps.getIMGatewayManager()?.getIMStore();
   let downgraded = 0;
   for (const job of jobs) {
+    // 微信换绑先对账再降级：同一个用户换了个 bot 账号（to 没变）属于「可救活」，
+    // 直接降级会把用户还想要的微信播报改成本地运行（见
+    // repairWeixinReboundDeliveryAccount 的现场注释）。
+    const rebound = repairWeixinReboundDeliveryAccount(job.delivery, deps);
+    if (rebound) {
+      try {
+        await deps.getCronJobService().updateJob(job.id, { delivery: rebound });
+        console.log(
+          '[ScheduledTask] rebound weixin delivery account after re-login:',
+          JSON.stringify({ id: job.id, from: job.delivery?.accountId, to: rebound.accountId }),
+        );
+      } catch (error) {
+        // 引擎没起来 / 正在重启时 updateJob 会失败 —— 下一次配置变更或启动迁移
+        //（migrateScheduledTaskAnnounceJobs 同样带对账）还会补上。
+        console.warn('[ScheduledTask] failed to rebound weixin delivery account:', job.id, error);
+      }
+      continue;
+    }
     const next = resolveUnavailableAnnounceDelivery(job.delivery, imStore);
     if (!next) continue;
     try {

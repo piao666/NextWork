@@ -1302,9 +1302,14 @@ export const cronHandlers: GatewayRequestHandlers = {
         callerScope,
         jobId,
       });
+      // 手动触发 = 测试动作（2026-11-09 用户拍板）：本轮按当前时间无条件实际执行。
+      // 没有这个标记，近史注入 FOOTER 的「今天已有产出→NO_REPLY」会把手动的每
+      // 一次点击都压成静默（客户机 job 955dccb3：15:40 与 19:26 两次手动 run 均
+      // 3~35 秒零产出收场）。注意只在这条 RPC 路上打——fireOnExit / stream 恢复
+      // 也以 mode:"force" 直调 service 层 run()，那不是用户发起的，不打。
       result = commitGuard
-        ? await context.cron.enqueueRun(jobId, p.mode ?? "force", { commitGuard })
-        : await context.cron.enqueueRun(jobId, p.mode ?? "force");
+        ? await context.cron.enqueueRun(jobId, p.mode ?? "force", { commitGuard, userInvoked: true })
+        : await context.cron.enqueueRun(jobId, p.mode ?? "force", { userInvoked: true });
     } catch (error) {
       if (error instanceof TypeError) {
         respondInvalidCronParams(respond, "cron.run", formatErrorMessage(error));

@@ -2930,6 +2930,61 @@ export class OpenClawConfigSync {
     return minor >= 8;
   }
 
+  /**
+   * Whether the resolved engine runtime's config schema actually recognises
+   * `cron.runRetentionDays` — the capability gate for writing that key.
+   *
+   * Version numbers can NOT gate this: the key landed in engine commit 05cbdc71e
+   * (2026-10-21, ST-T110) while the engine version string stayed `2026.8.1`,
+   * and runtime bundles built from other branches after that date also lack it
+   * (2026-11-03 incident: main-line bundle overwriting this branch's vendor
+   * runtime). The only honest signal is the runtime's own build artifact:
+   * the zod schema compiles the literal `runRetentionDays` into
+   * `gateway-bundle.mjs`, so a byte search there tells us whether THIS runtime
+   * accepts the key. Fails closed (no key on doubt) — a 7-day default is a
+   * recoverable nuisance, an exit-78 dead gateway is not.
+   */
+  private runRetentionSupportCache = new Map<string, boolean>();
+
+  private engineSupportsRunRetentionDays(): boolean {
+    let root: string | null = null;
+    try {
+      root = this.engineManager.getRuntimeRoot();
+    } catch {
+      return false;
+    }
+    if (!root) {
+      return false;
+    }
+
+    // Cache by root + bundle mtime so an in-place vendor rebuild (dev flow)
+    // is re-evaluated without restarting the app.
+    const bundlePath = path.join(root, 'gateway-bundle.mjs');
+    let mtimeMs: number;
+    try {
+      mtimeMs = fs.statSync(bundlePath).mtimeMs;
+    } catch {
+      // No bundle entry (pre-bundle runtimes) — cannot attest the key; fail closed.
+      return false;
+    }
+    const cacheKey = `${root}\u0000${mtimeMs}`;
+    const cached = this.runRetentionSupportCache.get(cacheKey);
+    if (cached !== undefined) {
+      return cached;
+    }
+
+    let supported = false;
+    try {
+      // ASCII literal → raw byte search, no utf8 decode of the ~32MB bundle.
+      const bundle = fs.readFileSync(bundlePath);
+      supported = bundle.indexOf('runRetentionDays') !== -1;
+    } catch {
+      supported = false;
+    }
+    this.runRetentionSupportCache.set(cacheKey, supported);
+    return supported;
+  }
+
   private buildSessionConfig(): Record<string, unknown> {
     const policy = this.getOpenClawSessionPolicy?.() ?? {
       keepAlive: OpenClawSessionKeepAlive.ThirtyDays,
@@ -3660,7 +3715,15 @@ export class OpenClawConfigSync {
         sessionRetention: '7d',
         // [S4/P-02] 运行历史保留期：默认 90 天（引擎默认 7 天太短——
         // 2026-10-16 事故 P-02/P-22：用户运行历史被 7 天清理静默清掉）
-        runRetentionDays: 90,
+        //
+        // ⚠️ 2026-11-09 fengyan 机（dev 包 + 旧 schema 引擎）：此键是 2026-10-21 P1B
+        // 引擎补丁才引入的（CronConfig.runRetentionDays + zod schema），usesOpenClaw831
+        // 判据只认「2026.8+」，早于 10-21 构建的 2026.8.x runtime 不认这个键 ⇒ 引擎
+        // config 校验直接 exit 78「Unrecognized key: runRetentionDays」——界面报
+        // 「引擎配置无效，网关启动已停止」，一键修复无效（修完 config sync 又写回）。
+        // 处置照抄上面 skipMissedJobs 的分流模式：只有引擎 build-info 落在补丁之后
+        // 才发键；判不到版本时宁可不发（引擎默认 7 天），不能把网关打死。
+        ...(this.engineSupportsRunRetentionDays() ? { runRetentionDays: 90 } : {}),
       },
       ...((() => {
         // Remove legacy package/directory ids from plugin entries.  OpenClaw
@@ -5574,6 +5637,20 @@ export class OpenClawConfigSync {
           mergedConfig.agents = existing.agents;
           console.log(
             '[OpenClawConfigSync] minimal config: preserved existing agents section (model wiring kept across a model-less sync)',
+          );
+        }
+        // Preserve the IM channels section (dingtalk/weixin accounts with their
+        // ${LOBSTER_*} credential placeholders). Channel accounts are app-local
+        // IM config — they do not depend on the server login, and their env vars
+        // stay injected (same rationale as the plugins preservation above).
+        // 2026-11-09 incident: dropping `channels` on logout left the gateway
+        // with no dingtalk account after the post-logout restart, and every
+        // cron delivery failed with "Invalid DingtalkConfig: clientId is
+        // required" until a full re-sync + gateway restart happened to line up.
+        if (existing.channels) {
+          mergedConfig.channels = existing.channels;
+          console.log(
+            '[OpenClawConfigSync] minimal config: preserved existing channels section (IM accounts kept across a model-less sync)',
           );
         }
         // existing.models is intentionally NOT preserved — it references

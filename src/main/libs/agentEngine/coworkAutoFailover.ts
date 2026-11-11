@@ -10,8 +10,14 @@
  *   (model disabled/removed server-side — the "后端把模型关了" case).
  * - NOT switchable: auth / billing (account problems follow the account,
  *   not the model), 400-class parameter errors (a different model mostly
- *   fails the same way), and timeouts (most timeouts are network or context
- *   size, not model, and switching would just thrash candidates).
+ *   fails the same way).
+ * - 2026-11-10 用户改判（推翻 2026-10-14 的「timeouts 不换」那条）：
+ *   auto 态下**任何报错形态**（含 timeout）在同模型重试 3 次用尽后一律换
+ *   下一个候选。旧白名单把「无可用渠道」503 被引擎归成的 timeout 关在闸外
+ *   （2026-11-09 现场 deepseek-v4-flash 渠道下线 12 连挂，auto 只会
+ *   switch-not-allowed 放弃）。真断链 / 账号类在 coworkTurnRecovery 与
+ *   adapter 的前置闸拦住，不烧预算；本表只影响「哪些形态命中即换、零重试」
+ *   —— timeout 仍属 retryable（先重试 3 次、用尽再换），不在本表加条目。
  *
  *   "Not switchable" does NOT mean the engine recovers timeouts for us
  *   (corrected 2026-10-14 after the production "模型响应超时" report). The
@@ -93,8 +99,8 @@
  */
 
 import { isProviderRateLimitText } from '../../../common/coworkErrorClassify';
-import { resolveDimensionOrderedChain } from './intentModelRouting';
 import type { IntentDimension } from './intentModelRouting';
+import { getModelRoutingCatalog, resolveDimensionOrderedChain } from './intentModelRouting';
 
 /** Structural subset of OpenClawSafeRuntimeErrorMetadata — kept local so
  * this module does not import the 12k-line adapter. */
@@ -249,6 +255,92 @@ export const AUTO_FAILOVER_CANDIDATE_CHAINS: Record<AutoFailoverTier, readonly s
 };
 
 /**
+ * 手选专用（manual-only）模型：**彻底不进 auto 候选链**，要用只能用户手动选。
+ *
+ * 与 AUTO_FAILOVER_UNFIT_MODELS 的分工：那份是「能力证伪」——不挑它当候选、但
+ * 链里保留判档位置；这份是连链都不进。2026-11-09 用户需求原话：「xjyh-ds-flash
+ * 是咱们自己部署的模型，性能有限，不要进入 auto 模型了，要使用的话让用户手动
+ * 选」——自部署模型并发容量有限，auto 兜底/升档把它选中会把它打满，影响所有
+ * 手动使用它的会话。
+ *
+ * 只作用于动态构链（getAutoFailoverCandidateChains）；静态回退链里本来就没有
+ * 它（全库源码零引用，此前它进 auto 的唯一通道是 main.ts 的 primary 解析，那
+ * 里另有一道闸）。手选态本来就不换模型，用户手选它不受任何影响。
+ */
+const AUTO_FAILOVER_MANUAL_ONLY_MODELS: ReadonlySet<string> = new Set([
+  'xjyh-ds-flash',
+]);
+
+/** 该模型是否为手选专用（见 AUTO_FAILOVER_MANUAL_ONLY_MODELS）—— auto 的一切
+ * 自动选择（兜底候选、升档目标、direct 通道的 primary 兜底）都不得落到它身上。
+ * 与 isAutoFailoverUnfitModel 同款形态：吃 ref 或裸 id，内部归一化。 */
+export function isAutoFailoverManualOnlyModel(modelRef: string | undefined | null): boolean {
+  const id = normalizeModelIdForFailover(modelRef ?? '');
+  return id ? AUTO_FAILOVER_MANUAL_ONLY_MODELS.has(id) : false;
+}
+
+/**
+ * 当前生效的候选链（2026-11-09 评分/队列动态化，用户拍板「模型队列不要再写死
+ * 了，改为模型列表获取的模型，并且收到 ws 通知模型动态增减」）：
+ *
+ * - 目录在场（main.ts 注入 provider 且 /modellist 已拉到数据）→ 按目录构链；
+ * - 目录缺场（未登录 / 未注入 / 测试没配夹具）→ 返回静态
+ *   AUTO_FAILOVER_CANDIDATE_CHAINS（**同一对象引用**），行为与动态化之前逐字
+ *   相同 —— 既有测试里那批「期望 glm-5.3」的断言继续全绿，靠的就是这条恒等
+ *   分支。
+ *
+ * 构链规则：
+ * - 档位 = 服务端 group 字段（UI 分组同源，佳彤口径）：'3'（顶级）/ '2'（主力）
+ *   → strong，'1'（极速）→ default；group 缺失或未知值 → default（保守档）。
+ * - 排除 modelType === 2（生图模型不参与对话路由；同款排除先例见
+ *   openclawConfigSync.ts 的引擎注册表构建）。
+ * - 排除 AUTO_FAILOVER_MANUAL_ONLY_MODELS。
+ * - 档内排序：综合分 score 降序，同分保持目录原序（稳定）；无分模型殿后、按
+ *   目录原序 —— 「未评测」既不当 0 分惩罚、也不当高分优待（对接文档 §4.1 的
+ *   null 语义），没有评分数据时退化为服务端 sortOrder 序。
+ * - UNFIT 模型**保留在链里**：链还担着判档职责（见 AUTO_FAILOVER_UNFIT_MODELS
+ *   注释），「别挑它当候选」由 resolveNextAutoFailoverModel 里那道过滤负责。
+ * - 两档全空（目录里只剩生图 / 手选专用模型，现实里不该发生）→ 整体回退静态
+ *   链：auto 不能没有保底（2026-09-17 产品决定），不能因为构不出链就变成
+ *   「零候选」。
+ *
+ * ⚠️ 与静态链的已知差异：静态链里 glm-5.3 链头是 2026-09-21 的 product call
+ * （当时它没有榜单分）；动态链按服务端 score 降序，glm-5.3（61.3）会排在
+ * deepseek-v4-pro-0813（69.1）/ kimi-k2.6（70.9）之后 —— 排序交给数据，人工
+ * 插位不再保留。真实升档 head 多数走维度重排（resolveDimensionOrderedChain），
+ * score 顺序只影响「分类器没出结果」时的 head 与 failover 顺序。
+ *
+ * 每次调用现算现排：目录最多几十行、调用频率每轮几次，开销可忽略；**刻意不
+ * 缓存** —— provider 惰性读取意味着服务端 / ws 刷新（model-list-update）对
+ * 下一次调用即时可见，缓存反而要引入失效通知。
+ */
+export function getAutoFailoverCandidateChains(): Record<AutoFailoverTier, readonly string[]> {
+  const catalog = getModelRoutingCatalog();
+  if (!catalog || catalog.length === 0) {
+    return AUTO_FAILOVER_CANDIDATE_CHAINS;
+  }
+  type Ranked = { id: string; score: number; index: number };
+  const strong: Ranked[] = [];
+  const fallback: Ranked[] = [];
+  catalog.forEach((entry, index) => {
+    const id = entry.modelId?.trim();
+    if (!id) return;
+    if (AUTO_FAILOVER_MANUAL_ONLY_MODELS.has(id)) return;
+    if (entry.modelType === 2) return;
+    const tier = entry.group === '2' || entry.group === '3' ? strong : fallback;
+    tier.push({ id, score: typeof entry.score === 'number' ? entry.score : -1, index });
+  });
+  const byScoreDesc = (a: Ranked, b: Ranked): number =>
+    (b.score - a.score) || (a.index - b.index);
+  const strongChain = strong.sort(byScoreDesc).map(entry => entry.id);
+  const defaultChain = fallback.sort(byScoreDesc).map(entry => entry.id);
+  if (strongChain.length === 0 && defaultChain.length === 0) {
+    return AUTO_FAILOVER_CANDIDATE_CHAINS;
+  }
+  return { strong: strongChain, default: defaultChain };
+}
+
+/**
  * 已实证**不会用引擎 tool-search 目录机制**的模型：不进兜底候选。
  *
  * 为什么不直接把它们从链里删掉：链还担着**判档**的职责
@@ -372,7 +464,7 @@ export function resolveNextAutoFailoverModel(input: {
       .map(model => normalizeModelIdForFailover(model))
       .filter(Boolean),
   );
-  const chain = AUTO_FAILOVER_CANDIDATE_CHAINS[input.tier] ?? [];
+  const chain = getAutoFailoverCandidateChains()[input.tier] ?? [];
   for (const candidate of chain) {
     // 能力证伪的模型（见 AUTO_FAILOVER_UNFIT_MODELS）连候选都不当 —— 它不会
     // 用 tool-search 目录，挑中它等于把整轮任务交给一个必然空转的模型。
@@ -406,7 +498,7 @@ export function resolveStrongTierModel(
   availableModelIds?: ReadonlySet<string> | null,
   dimension?: IntentDimension | null,
 ): string {
-  const baseChain = AUTO_FAILOVER_CANDIDATE_CHAINS.strong;
+  const baseChain = getAutoFailoverCandidateChains().strong;
   // Phase 3 (2026-10-01): 档内按榜单维度重排后再取 head。`dimension` 缺省 /
   // null / 'general' 时 `resolveDimensionOrderedChain` 恒等返回**同一个数组**
   // —— 下面 find / [0] 与原实现逐字相同，这就是既有 coworkAutoFailover.test.ts
@@ -497,7 +589,7 @@ export function isStrongTierUpgradeAllowed(
   }
   // 与 resolveStrongTierModel 取 head 用的是同一次重排（缺省/`general` 时恒等
   // 返回原数组，位次即原强链位次）。
-  const chain = resolveDimensionOrderedChain(AUTO_FAILOVER_CANDIDATE_CHAINS.strong, dimension);
+  const chain = resolveDimensionOrderedChain(getAutoFailoverCandidateChains().strong, dimension);
   const currentIndex = chain.indexOf(current);
   if (currentIndex < 0) return true;
   const targetIndex = chain.indexOf(target);
@@ -573,7 +665,7 @@ export function resolveMidTurnUpgrade(input: {
  */
 export function resolveTierForModel(model: string): AutoFailoverTier {
   const id = normalizeModelIdForFailover(model);
-  return AUTO_FAILOVER_CANDIDATE_CHAINS.strong.includes(id) ? 'strong' : 'default';
+  return getAutoFailoverCandidateChains().strong.includes(id) ? 'strong' : 'default';
 }
 
 /**
@@ -630,9 +722,10 @@ export function resolveVisionCapableModel(
   }
 
   const available = new Set(ids);
+  const chains = getAutoFailoverCandidateChains();
   const chain = [
-    ...AUTO_FAILOVER_CANDIDATE_CHAINS.strong,
-    ...AUTO_FAILOVER_CANDIDATE_CHAINS.default,
+    ...chains.strong,
+    ...chains.default,
   ];
   return chain.find(candidate => available.has(candidate)) ?? ids[0] ?? null;
 }

@@ -852,6 +852,7 @@ test('channel sync drops the stale local cron binding once the job is known to a
 // 和「成语」各两条，taskId 完全相同，侧边栏看起来就是「一个任务两个对话」。
 test('channel sync reclaims the extra local cron sessions of a job that keeps a local one', () => {
   const deleteSessions = vi.fn(() => []);
+  const notifySessionsRemoved = vi.fn();
   const listSessionIdsByScheduledTaskId = vi.fn(() => ['live-session', 'stale-session']);
   const getSession = vi.fn((id: string) => ({
     id,
@@ -890,17 +891,22 @@ test('channel sync reclaims the extra local cron sessions of a job that keeps a 
     getDefaultCwd: () => '/repo/main',
     resolveJobName: () => '小妙招分享',
     resolveJobDelivery: () => ({ mode: DeliveryMode.None }),
+    notifySessionsRemoved,
   });
 
   // 复用的还是最近那条；回收的只有死壳 —— 正在用的那条绝不能被删。
   expect(sync.resolveOrCreateCronSession('cron:fanout-job')).toBe('live-session');
   expect(listSessionIdsByScheduledTaskId).toHaveBeenCalledWith('fanout-job', 'main');
   expect(deleteSessions).toHaveBeenCalledWith(['stale-session']);
+  // reclaim 是主进程发起的删除：不广播 cowork:sessions:changed 的话渲染侧
+  // 侧边栏会留着死条目（2026-11-09 现场）。
+  expect(notifySessionsRemoved).toHaveBeenCalledWith(['stale-session']);
 });
 
 // 正在跑的 run 不能被回收掉：下一轮还会往它写，界面会瞬间闪空。
 test('channel sync keeps a reclaimable cron session that is still running', () => {
   const deleteSessions = vi.fn(() => []);
+  const notifySessionsRemoved = vi.fn();
   const getSession = vi.fn((id: string) => ({
     id,
     title: '[定时] 小妙招分享',
@@ -938,10 +944,13 @@ test('channel sync keeps a reclaimable cron session that is still running', () =
     getDefaultCwd: () => '/repo/main',
     resolveJobName: () => '小妙招分享',
     resolveJobDelivery: () => ({ mode: DeliveryMode.None }),
+    notifySessionsRemoved,
   });
 
   expect(sync.resolveOrCreateCronSession('cron:fanout-job')).toBe('live-session');
   expect(deleteSessions).not.toHaveBeenCalled();
+  // 没有回收就不得广播，否则渲染侧会误删还活着的会话条目。
+  expect(notifySessionsRemoved).not.toHaveBeenCalled();
 });
 
 test('channel sync treats stale agent ids as non-current after platform binding changes', () => {

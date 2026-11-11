@@ -3,7 +3,39 @@ import type { OpenClawConfig } from "../config/types.openclaw.js";
 import type { PluginMetadataSnapshot } from "../plugins/plugin-metadata-snapshot.types.js";
 import { normalizeAgentId } from "../routing/session-key.js";
 
-/** Returns affected agent ids when every meaningful reload path is agent-entry-local. */
+/**
+ * Reload paths that never feed prepared model runtime owner identity.
+ *
+ * Each prefix maps to `kind: "none"` or to hooks/heartbeat-only hot actions in
+ * config-reload-plan.ts, and none of them participates in a prepared runtime
+ * owner key (agent id, agent dir, workspace, runtime plugin selections) or its
+ * catalog stamp. Treating them as ignorable keeps a config write that only
+ * touches these paths from superseding every in-flight run lease: full
+ * invalidation there is what turns the unrelated-running-turn failure
+ * `prepared model runtime plugin generation was superseded` into the visible
+ * "engine restarted, this turn was interrupted" error.
+ */
+const MODEL_RUNTIME_IRRELEVANT_PATH_PREFIXES: readonly string[] = [
+  "meta",
+  "skills",
+  "session",
+  "agents.defaults.sessionStore",
+  "agents.defaults.heartbeat",
+];
+
+function isModelRuntimeIrrelevantReloadPath(path: string): boolean {
+  return MODEL_RUNTIME_IRRELEVANT_PATH_PREFIXES.some(
+    (prefix) => path === prefix || path.startsWith(`${prefix}.`),
+  );
+}
+
+/** Returns affected agent ids when every meaningful reload path is agent-entry-local.
+ *
+ * An empty set means every changed path is model-runtime-irrelevant: callers
+ * forward it as a scoped refresh that only advances retained owners' config
+ * stamps, so no published generation (and therefore no in-flight turn lease)
+ * is superseded.
+ */
 export function resolveReloadAgentIds(
   changedPaths: readonly string[],
 ): ReadonlySet<string> | undefined {
@@ -12,7 +44,7 @@ export function resolveReloadAgentIds(
   }
   const agentIds = new Set<string>();
   for (const path of changedPaths) {
-    if (path === "meta" || path.startsWith("meta.")) {
+    if (isModelRuntimeIrrelevantReloadPath(path)) {
       continue;
     }
     const match = /^agents\.entries\.([^.]+)(?:\.|$)/.exec(path);
@@ -21,7 +53,7 @@ export function resolveReloadAgentIds(
     }
     agentIds.add(normalizeAgentId(match[1]));
   }
-  return agentIds.size > 0 ? agentIds : undefined;
+  return agentIds;
 }
 
 export function refreshModelRuntimeAfterHotReload(params: {

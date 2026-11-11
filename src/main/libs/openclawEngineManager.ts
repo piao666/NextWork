@@ -20,6 +20,7 @@ import type { NextworkAppProfile } from '../../shared/runtimeEnvironment';
 import { APP_PROFILE } from '../appConstants';
 import { configureGatewayConnectionDiagnostics } from './agentEngine/gatewayConnectionDiagnostics';
 import { appendSkillNodeLibsToEnv, ensureElectronNodeShim, getElectronNodeRuntimePath, getSkillsRoot } from './coworkUtil';
+import { injectDwsBinDirToPath } from './dingtalkDwsInstall';
 import {
   formatGatewayLogDateKey,
   type GatewayLogEntry,
@@ -1572,6 +1573,13 @@ export class OpenClawEngineManager extends EventEmitter {
       env.LOBSTERAI_NPM_BIN_DIR = npmBinDir || '';
     }
 
+    // 前置 dws（钉钉工作台 CLI）bin 目录。B 轨 dingtalk-* 技能靠引擎 exec 直接跑
+    // `dws …`，exec 继承的是这里构造的网关进程 env——这条链不走 applyPackagedEnvOverrides
+    // （那是 app 侧 MCP 子进程的 env 通道），漏注就会表现为「连接成功、exec 却报
+    // command not found: dws」（2026-11-10 macOS 客户机考勤查询实录）。放在 node shim
+    // 之后注入：dws 的 bin 是 `#!/usr/bin/env node` 脚本，node 由 PATH 后段的 shim 解析。
+    injectDwsBinDirToPath(env as Record<string, string | undefined>);
+
     if (isSystemProxyEnabled()) {
       const { proxyUrl, targetUrl } = await resolveSystemProxyUrlForTargets();
       setActiveSystemProxyUrl(proxyUrl);
@@ -1772,10 +1780,17 @@ export class OpenClawEngineManager extends EventEmitter {
       await this.stopGatewayProcess(this.gatewayProcess);
       console.log('[OpenClaw] gateway process stopped');
       this.gatewayProcess = null;
-      // On Windows the kill is TerminateProcess — the gateway had no chance
-      // to release its single-instance lock, so reclaim it now.
-      this.cleanupStaleGatewayLocksSafely('post-stop');
     }
+    // On Windows the kill is TerminateProcess — the gateway had no chance
+    // to release its single-instance lock, so reclaim it now. This also runs
+    // when we have no gateway child at all (error/circuit-broken phase, e.g.
+    // after "gateway already running" × 5): the stale lock is held by an
+    // orphan from a *previous* app run instead, and skipping the cleanup here
+    // left the manual repair flow (stopGateway → backup config → bootstrap)
+    // reclaiming nothing — the user's 2026-11-10 "one-click repair changed
+    // nothing" report. cleanupStaleGatewayLocksSafely is idempotent and guards
+    // on live children itself.
+    this.cleanupStaleGatewayLocksSafely('post-stop');
 
     // Let an in-flight startup observe cancellation before allowing its
     // replacement to begin (startup may still be awaiting a probe/migration).

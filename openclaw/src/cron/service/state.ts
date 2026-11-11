@@ -219,6 +219,8 @@ export type CronServiceDeps = {
     onExecutionPhase?: (info: CronAgentExecutionPhaseUpdate) => void;
     onLaneWait?: (info?: { waiting?: boolean }) => void;
     executionIdentity?: CronExecutionIdentityAdmission;
+    /** 用户手动触发的测试运行：prompt 拼装层据此解除频率静默闸。 */
+    userInvoked?: boolean;
   }) => Promise<
     {
       summary?: string;

@@ -9,7 +9,19 @@ const listeners = new Set<(event: SkillsChangeEvent) => void>();
 const workspaceVersions = new Map<string, number>();
 const INITIAL_SKILLS_SNAPSHOT_VERSION = Date.now();
 let globalVersion = INITIAL_SKILLS_SNAPSHOT_VERSION;
+// Monotonic counter advanced by every invalidation (workspace-scoped or global).
+// The shared-source skill record cache in workspace-skill-loader.ts keys off this
+// generation so a fleet of agent workspaces reuses one disk scan per change
+// instead of re-reading every shared skill directory per workspace. 2026-11-10
+// incident: ~250 distilled twins each resolved their own workspace, the
+// 64-entry caches thrashed, and one fleet iteration froze the gateway event
+// loop for 3.5 minutes — a 19:00 cron tick only fired at 19:03.
+let skillsChangeGeneration = 0;
 let listenerErrorHandler: ((err: unknown) => void) | undefined;
+
+export function getSkillsChangeGeneration(): number {
+  return skillsChangeGeneration;
+}
 
 function bumpVersion(current: number): number {
   const now = Date.now();
@@ -44,6 +56,7 @@ export function bumpSkillsSnapshotVersion(params?: {
 }): number {
   const reason = params?.reason ?? "manual";
   const changedPath = params?.changedPath;
+  skillsChangeGeneration += 1;
   if (params?.workspaceDir) {
     const current = Math.max(globalVersion, workspaceVersions.get(params.workspaceDir) ?? 0);
     const next = bumpVersion(current);
@@ -87,5 +100,6 @@ export function resetSkillsRefreshStateForTest(): void {
   listeners.clear();
   workspaceVersions.clear();
   globalVersion = INITIAL_SKILLS_SNAPSHOT_VERSION;
+  skillsChangeGeneration = 0;
   listenerErrorHandler = undefined;
 }
