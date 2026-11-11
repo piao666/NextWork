@@ -2555,6 +2555,12 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // 用户看到的都只有一条空白，所以文案直说失败 + 点出常见原因。⚠️ 与 main 侧一字不差：
     // 渲染侧判「这条错误说没说清原因」是整句比对，分叉就永远比不中。
     coworkErrorCronRunNoResult: '本次定时任务运行失败：这一轮没有跑完，也没有任何结果。常见原因是运行过程中应用退出或被重启。',
+    // 定时任务「静默完成」（模型回了 NO_REPLY，run 正常成功）：会话流落库的是 main 侧
+    // 这句中文（openclawRuntimeAdapter），而引擎台账 run.summary 存的是裸 `NO_REPLY`
+    // 字面量 —— 运行历史弹窗把 summary 原样端出来用户看到的就是那串黑话（2026-11-11
+    // 报障：成功轮点开详情正文只有一行「NO_REPLY」）。这里给渲染层同句文案做本地化
+    // 兜底。⚠️ 与 main/i18n.ts 同 key 一字不差，改一处必须改另一处。
+    coworkErrorCronSilentCompletion: '这个任务这一轮没有需要发送的内容，模型判断无需回复，已正常完成。',
     // 定时任务**跑完了、引擎报 ok，却一个字产出都没有**。与上一条的分界是「跑没跑完」：
     // 上一条连终态事件都没等到（客户端等满追踪窗口后补判），这条**有**终态、引擎认为
     // 成功、状态也已结算成 completed，只是产出是空的。
@@ -7081,6 +7087,11 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // run tracking window expires or after a restart finds a stale 执行中 leftover.
     // Keep identical to the main-process copy.
     coworkErrorCronRunNoResult: 'This scheduled run failed: it did not finish and produced no result. The usual cause is the app being closed or restarted while it was running.',
+    // Silent completion (the model replied NO_REPLY; the run finished normally). The
+    // session flow logs this Chinese/English sentence, but the engine ledger stores the
+    // bare `NO_REPLY` token in run.summary — localize it for the run-history modal.
+    // Keep identical to the main-process copy.
+    coworkErrorCronSilentCompletion: 'This run had nothing to send. The model judged no reply was needed, so it finished normally.',
     coworkErrorCronRunNoOutput: 'This scheduled run finished but produced no result. Please run it again.',
     // Cron run hit an upstream rate limit and burned through the automatic retry budget.
     // Keep identical to the main-process copy. See CoworkErrorI18nKey.CronRateLimitExhausted.

@@ -90,7 +90,7 @@ const ANSI_ESCAPE_PATTERN = /\u001B\[[0-?]*[ -/]*[@-~]/g;
 // 剥离时若不连前导 `[` 一起吃掉，界面上就会留下一个孤零零的 `[`
 // ——那正是用户看到的那一行。
 export const MEDIA_TOKEN_DISPLAY_RE = /\n?[ \t]*\[?MEDIA:\s*`?[^`\n]+?`?\]?\s*$/gim;
-const SILENT_TOKEN_RE = /^[`*_~"'""''()[\]{}<>.,!?;:，。！？；：\s-]{0,8}NO_REPLY[`*_~"'""''()[\]{}<>.,!?;:，。！？；：\s-]{0,8}$/i;
+export const SILENT_TOKEN_RE = /^[`*_~"'""''()[\]{}<>.,!?;:，。！？；：\s-]{0,8}NO_REPLY[`*_~"'""''()[\]{}<>.,!?;:，。！？；：\s-]{0,8}$/i;
 export const TOOL_RESULT_COLLAPSED_FULL_DISPLAY_MAX_CHARS = 16 * 1024;
 export const TOOL_RESULT_COLLAPSED_PREVIEW_MAX_CHARS = 4 * 1024;
 export const STRUCTURED_TEXT_FORMAT_MAX_CHARS = 128 * 1024;

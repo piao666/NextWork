@@ -24,6 +24,7 @@ import type { AgentSelectorOption } from '../cowork/AgentContextAvatar';
 import AssistantTurnBlock from '../cowork/AssistantTurnBlock';
 import { isCoworkErrorBearingMessage } from '../cowork/coworkActiveError';
 import {
+  SILENT_TOKEN_RE,
   buildConversationTurns,
   buildDisplayItems,
   getTurnMessageIds,
@@ -142,18 +143,24 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
     }
     return null;
   }, [runError, runStatus, runDurationMs, runTimeoutSeconds]);
-  const runFallbackContent = useMemo(
-    () =>
-      runSummary?.trim()
-        // 顶部错误行已经把 run.error 的文案挂在头上了，正文兜底再拼一遍
-        // formatScheduledTaskRunError 就是同句两遍 —— 这里退化为只显示 summary。
-        || (runHeaderNotice ? '' : formatScheduledTaskRunError(runError, {
-          durationMs: runDurationMs,
-          timeoutSeconds: runTimeoutSeconds,
-        }))
-        || '',
-    [runError, runDurationMs, runTimeoutSeconds, runSummary, runHeaderNotice],
-  );
+  const runFallbackContent = useMemo(() => {
+    const summary = runSummary?.trim();
+    // 台账 summary 存的是裸 `NO_REPLY` 字面量（静默完成轮，模型按无人值守前言回
+    // 了它、run 正常成功）。会话流落库的对应物是那句中文告知，这里按同一句本地化
+    // —— 原样端出黑话用户读不懂（2026-11-11 晚报障：成功轮详情正文只有一行
+    // 「NO_REPLY」）。判据复用会话流的 SILENT_TOKEN_RE（含 markdown 包裹形态）。
+    if (summary && SILENT_TOKEN_RE.test(summary)) {
+      return i18nService.t('coworkErrorCronSilentCompletion');
+    }
+    if (summary) return summary;
+    // 顶部错误行已经把 run.error 的文案挂在头上了，正文兜底再拼一遍
+    // formatScheduledTaskRunError 就是同句两遍 —— 这里退化为只显示 summary。
+    if (runHeaderNotice) return '';
+    return formatScheduledTaskRunError(runError, {
+      durationMs: runDurationMs,
+      timeoutSeconds: runTimeoutSeconds,
+    });
+  }, [runError, runDurationMs, runTimeoutSeconds, runSummary, runHeaderNotice]);
 
   const loadSession = useCallback(async (isRetry = false): Promise<boolean> => {
     if (!isRetry) {
@@ -300,21 +307,40 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
   // 切片是否锚中。契约来自 sliceMessagesForCronRun：锚不中的三条出路（没有唤醒
   // 条 / runId 与时间都匹配不上 / 会话根本不是 cron 轮形态）一律 `return messages`
   // **原数组引用**；锚中路径恒为 `messages.slice(...)` 新数组（测试用 toBe 钉住）。
-  //
-  // 锚不中时**不再渲染整窗**（2026-11-11 晚用户拍板「详情只显示对应时间执行的
-  // 那一轮，不包含上下文」）：整窗只会端出大杂烩——IM 归因会话里叠着用户手聊
-  // （「你好靓仔」）、别的 job 的投递（成语 / 娱乐新闻）和多天的旧轮次，全部与
-  // 点开的那条 run 无关（11-06 13:45 error 轮现场：fetchSessionByKey 对 job 级
-  // key 走本地 IM 归属 + 唤醒条缺失 → 锚不中 → 旧行为整窗端出）。锚不中时弹窗
-  // 落到顶部错误行 + runFallbackContent（台账 summary）兜底；两者皆空则空态。
   const sliceAnchored = slicedMessages !== rawMessages || rawMessages.length === 0;
+  // 锚不中的时间窗兜底（2026-11-11 晚二连报障：IM 归因会话里唤醒条缺失，13:45
+  // 失败轮锚不中曾整窗端出大杂烩、加闸后又变成空窗——「数据对应」两头都不达标）。
+  // 窗口 = [run 起飞前 1 分钟, run 结束后 3 分钟]：唤醒条在 started 事件后毫秒级
+  // 落库、投递/收尾消息在 run 结束后陆续落库，全在窗内；别的轮次、别的 job、用户
+  // 手聊在别的时刻，被窗排除。窗内一条消息都捞不到（内容不在这条会话里）才落
+  // 空窗 + 顶部错误行/summary 兜底。
+  const timeWindowMessages = useMemo(() => {
+    if (sliceAnchored || rawMessages.length === 0) return null;
+    if (typeof runStartedAtMs !== 'number' || !Number.isFinite(runStartedAtMs)) return null;
+    const duration =
+      typeof runDurationMs === 'number' && Number.isFinite(runDurationMs) && runDurationMs > 0
+        ? runDurationMs
+        : 0;
+    const windowStart = runStartedAtMs - 60_000;
+    const windowEnd = runStartedAtMs + duration + 180_000;
+    const inWindow = rawMessages.filter(message => {
+      const ts = message.timestamp;
+      return typeof ts === 'number' && ts > 0 && ts >= windowStart && ts <= windowEnd;
+    });
+    return inWindow.length > 0 ? inWindow : null;
+  }, [sliceAnchored, rawMessages, runStartedAtMs, runDurationMs]);
+  const effectiveMessages = sliceAnchored
+    ? slicedMessages
+    : (timeWindowMessages ?? []);
   const cleanedMessages = useMemo(
-    () => cleanRunMessages(slicedMessages),
-    [slicedMessages],
+    () => cleanRunMessages(effectiveMessages),
+    [effectiveMessages],
   );
-  // 切片里已经有本轮错误卡（欠费轮落库的 system 错误消息、引擎兜底条——由
+  // 切片/时间窗里已经有本轮错误卡（欠费轮落库的 system 错误消息、引擎兜底条——由
   // AssistantTurnBlock 渲染成红卡）时，顶部台账错误行不再重复挂：两处文案同句，
-  // 挂两遍用户看到的是「两条报错」。见 runHeaderNotice 注释里的口径。
+  // 挂两遍用户看到的是「两条报错」。⚠️ 必须只查**实际要显示**的消息：上一版查的
+  // 是整窗 rawMessages，锚不中时整窗里混着**别的轮次**的错误卡，把顶部错误行误杀
+  // —— 13:45 失败轮点开只剩「暂无运行记录」空窗（2026-11-11 晚报障）。
   const sliceHasErrorCard = useMemo(
     () => cleanedMessages.some(isCoworkErrorBearingMessage),
     [cleanedMessages],
@@ -495,7 +521,7 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
             </div>
           )}
 
-          {!loading && !error && (turns.length === 0 || !sliceAnchored) && runFallbackContent && (
+          {!loading && !error && turns.length === 0 && runFallbackContent && (
             <div className="px-10 py-8">
               <div className="whitespace-pre-wrap break-words text-sm leading-7 text-foreground">
                 {runFallbackContent}
@@ -503,7 +529,7 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
             </div>
           )}
 
-          {!loading && !error && (turns.length === 0 || !sliceAnchored) && !runFallbackContent && (
+          {!loading && !error && turns.length === 0 && !runFallbackContent && (
             <div className="flex items-center justify-center py-16">
               <span className="text-sm text-secondary">
                 {i18nService.t('scheduledTasksNoRuns')}
@@ -511,7 +537,7 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
             </div>
           )}
 
-          {!loading && !error && turns.length > 0 && sliceAnchored && (
+          {!loading && !error && turns.length > 0 && (
             <div className="py-2">
               {turns.map((turn) => {
                 const showAssistantBlock = turn.assistantItems.length > 0;
