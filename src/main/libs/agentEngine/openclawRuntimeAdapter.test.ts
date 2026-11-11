@@ -7929,6 +7929,175 @@ test('started cron event surfaces the prompt again after a silent-completion tai
   );
 });
 
+// ─────────────────────────────────────────────────────────────────────────────
+// 2026-11-11 微信 51a2fb47 实证（job 21e110af「歌曲分享」*/5 从微信改投钉钉）：
+// started 按当时归属把微信镜像会话置 running 后，用户改了投递目标，轮询/事件路由
+// 把 job 的动态归属换到钉钉镜像会话 —— 在飞的 agent 事件流跟着去了新会话，而
+// finished 收口解析到的也是新会话（它先一步被 sweep 判成丢终态置了 error，收口
+// 走「leaving the earlier state untouched」跳过），旧会话的 running 从此没有任何
+// 路径收口（session.json 挂了一小时仍「执行中」）。修复口径 = 归属钉
+// （cronRunOwnerByJobId / cronRunOwnerByRunKey）：run 在哪个会话起飞，这一轮的
+// 事件流与 finished 收口就落在哪个会话，不跟随 job 当前的投递目标。
+// ─────────────────────────────────────────────────────────────────────────────
+test('cron run keeps its takeoff session after the delivery target changes mid-run', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore([]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    adapter.on('error', vi.fn());
+    const syncSessionHistory = vi.fn().mockResolvedValue(undefined);
+    adapter.syncSessionHistoryFromGateway = syncSessionHistory;
+    const runId = 'run-77';
+    const runSessionKey = `agent:main:cron:job-77:run:${runId}`;
+    const job = {
+      id: 'job-77',
+      name: '歌曲分享',
+      payload: { kind: 'agentTurn', message: '分享一首今天的歌曲' },
+    };
+
+    // 起飞时归属还是微信镜像会话 A。
+    adapter.channelSessionSync = {
+      findExistingCronSessionId: vi.fn(() => session.id),
+      resolveOrCreateCronSession: vi.fn(() => session.id),
+      isChannelSessionKey: vi.fn(() => false),
+    } as never;
+
+    adapter.handleGatewayEvent({
+      event: 'cron',
+      payload: { action: 'started', runId, jobId: 'job-77', job, sessionKey: runSessionKey },
+    });
+
+    expect(store.getSession(session.id)?.status).toBe('running');
+    const pins = adapter as unknown as {
+      cronRunOwnerByJobId: Map<string, { sessionId: string }>;
+      cronRunOwnerByRunKey: Map<string, string>;
+    };
+    expect(pins.cronRunOwnerByJobId.get('job-77')).toMatchObject({ sessionId: session.id });
+    expect(pins.cronRunOwnerByRunKey.get('cron:job-77:run:run-77')).toBe(session.id);
+
+    // 用户把投递改成钉钉：动态归属换向 + 轮询把内存映射重指到钉钉镜像会话 B
+    //（51a2fb47 现场：job 级 key 的 rememberSessionKey 被 poll 重写）。
+    const sessionB = 'session-b-dingtalk';
+    const dingtalkSync = {
+      findExistingCronSessionId: vi.fn(() => sessionB),
+      resolveOrCreateCronSession: vi.fn(() => sessionB),
+      isChannelSessionKey: vi.fn(() => false),
+    };
+    adapter.channelSessionSync = dingtalkSync as never;
+    adapter.rememberSessionKey(sessionB, runSessionKey);
+
+    // 在飞的 agent 事件流：必须仍落回起飞会话 A（钉子优先于被轮询改向的动态归属）。
+    adapter.handleGatewayEvent({
+      event: 'agent',
+      seq: 1,
+      payload: {
+        runId,
+        sessionKey: runSessionKey,
+        stream: 'assistant',
+        data: { text: '今日歌曲分享：《后来》——刘若英。' },
+      },
+    });
+
+    const messages = (store.getSession(session.id) as unknown as { messages: Array<Record<string, unknown>> }).messages;
+    expect(messages.some(m => m.type === 'assistant' && String(m.content).includes('后来'))).toBe(true);
+    // 事件没被引去新归属：B 的解析/创建路径一次都没走。
+    expect(dingtalkSync.findExistingCronSessionId).not.toHaveBeenCalled();
+    expect(dingtalkSync.resolveOrCreateCronSession).not.toHaveBeenCalled();
+
+    // finished（job 级 key、自动轮不带 runId —— 现场实测形态）→ 收口必须落回 A。
+    adapter.handleGatewayEvent({
+      event: 'cron',
+      payload: { action: 'finished', status: 'ok', jobId: 'job-77', job, sessionKey: 'agent:main:cron:job-77' },
+    });
+
+    expect(store.getSession(session.id)?.status).toBe('completed');
+    // 收口后钉必须摘掉：后续事件回落动态归属，不再被钉在 A 上。
+    expect(pins.cronRunOwnerByJobId.size).toBe(0);
+    expect(pins.cronRunOwnerByRunKey.size).toBe(0);
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    // 收尾 history sync 同样按钉子解析（= A）：同一轮转录不灌进改向后的新会话。
+    expect(syncSessionHistory).toHaveBeenCalledWith(
+      session.id,
+      'agent:main:cron:job-77',
+      { isCronRunFinish: true },
+    );
+    expect(syncSessionHistory).not.toHaveBeenCalledWith(sessionB, expect.anything(), expect.anything());
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+// 51a2fb47 现场的另一半：投递改向后，旧会话不再是任何轮询行的解析目标，sweep 的
+// 丢终态路径永远走不到它 —— finished 事件一旦丢失，它就永挂「执行中」。兜底 =
+// job 级钉过期（cronRunInFlightMaxAgeMs 同口径）时 freshCronRunOwnerForJob 替钉
+// 住的旧会话走「丢终态」收口（error + CronRunNoResult 通知 + 清追踪标记）。
+test('a pinned cron run whose finish event never arrives settles its takeoff session when the pin expires', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore([]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    adapter.on('error', vi.fn());
+    const runId = 'run-78';
+    const runSessionKey = `agent:main:cron:job-78:run:${runId}`;
+
+    adapter.channelSessionSync = {
+      findExistingCronSessionId: vi.fn(() => session.id),
+      resolveOrCreateCronSession: vi.fn(() => session.id),
+      isChannelSessionKey: vi.fn(() => false),
+    } as never;
+
+    adapter.handleGatewayEvent({
+      event: 'cron',
+      payload: {
+        action: 'started',
+        runId,
+        jobId: 'job-78',
+        job: {
+          id: 'job-78',
+          name: '歌曲分享',
+          payload: { kind: 'agentTurn', message: '分享一首今天的歌曲' },
+        },
+        sessionKey: runSessionKey,
+      },
+    });
+    expect(store.getSession(session.id)?.status).toBe('running');
+
+    // finished 丢了：钉子过了保鲜期（agent 超时 + 宽限）才被下一次归属查询读到。
+    await vi.advanceTimersByTimeAsync(24 * 60 * 60_000);
+
+    // 任何走 job 级 key 的归属解析都会触发过期收口（与 14654 行
+    // syncCronRunStatus 直调私有方法的先例同款入径）。不用 agent 事件整链
+    // 触发：保鲜期已过的 run 还在吐事件 = 「判死」与「引擎活着」自相矛盾的
+    // 构造场景，状态翻回 running 属于 turn watchdog 的属地，不是这里的口径。
+    (adapter as unknown as {
+      resolveSessionIdBySessionKey: (sessionKey: string) => string | null;
+    }).resolveSessionIdBySessionKey('agent:main:cron:job-78');
+
+    const settled = store.getSession(session.id);
+    expect(settled?.status).toBe('error');
+    const settledMessages = (settled as unknown as { messages: Array<Record<string, unknown>> }).messages;
+    const notice = settledMessages[settledMessages.length - 1];
+    expect(notice.type).toBe('system');
+    expect((notice.metadata as Record<string, unknown>).errorKey)
+      .toBe(CoworkErrorI18nKey.CronRunNoResult);
+    expect((notice.metadata as Record<string, unknown>).cronJobId).toBe('job-78');
+
+    const pins = adapter as unknown as {
+      cronRunOwnerByJobId: Map<string, unknown>;
+      cronRunOwnerByRunKey: Map<string, string>;
+      cronRunsInFlight: Map<string, number>;
+    };
+    // job 级钉已摘、追踪标记已清 —— 旧会话不再会被任何路径判成「在飞」。
+    expect(pins.cronRunOwnerByJobId.has('job-78')).toBe(false);
+    expect(pins.cronRunsInFlight.has(session.id)).toBe(false);
+    // run 级钉按设计保留（不过期）：这轮迟到的 run 级事件仍应落回起飞会话。
+    expect(pins.cronRunOwnerByRunKey.get('cron:job-78:run:run-78')).toBe(session.id);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 test('started cron event still skips a repeat broadcast whose tail is the very prompt', () => {
   const prompt = '每日发送2段简短的英语对话给我，旅行，日常口语相关的';
   // 重复广播的实形：尾部条是同一次 run 刚落下的（同 run key + 秒级时间戳）。
