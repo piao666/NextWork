@@ -8,6 +8,7 @@ import { normalizeMcpServerUrlInput } from '../../../shared/mcp/url';
 import { coworkLog } from '../../libs/coworkLogger';
 import { collectDingtalkDiagnostics } from '../../libs/dingtalkDiagnostics';
 import { type DingtalkDwsResetResult, ensureDingtalkDws, ensureDingtalkDwsAuth, getDingtalkDwsAuth, getDwsBinaryPath, getPathDwsVersion, resetDingtalkDwsAuth, runDingtalkCliLogin } from '../../libs/dingtalkDwsInstall';
+import { nodeLaunchMissingScript } from '../../libs/nodeScriptGuard';
 import type { OpenClawConfigImpact } from '../../libs/openclawConfigImpact';
 import {
   DINGTALK_AUTH_CANCELLED,
@@ -84,6 +85,19 @@ function normalizeMcpServerInput(data: Partial<McpServerFormData>): Partial<McpS
       throw new Error('MCP server URL must be an absolute HTTP or HTTPS URL.');
     }
     return { ...data, url: normalized.url };
+  }
+  // [2026-11-11 W1-2] stdio 保存期校验：node 家族命令必须带主脚本参数。1111 现场
+  // 「委屈」（command=node, args=[]）真实落地过——运行期的兜底（mcpRuntime 跳过
+  // 注入 / mcpServerManager 拒绝启动）只止损，这里把坏配置挡在源头。
+  if (data.transportType === 'stdio') {
+    const command = (data.command || '').trim();
+    if (command && nodeLaunchMissingScript(command, data.args || [])) {
+      throw new Error(
+        'Node 命令需要主脚本参数：当前配置（args 为空或全是选项）会让 node 进程把 STDIN '
+        + '当程序源读取，永远建立不了 MCP 连接。请在参数里提供脚本路径，例如 '
+        + 'command=node、args=["server.js"]。',
+      );
+    }
   }
   return data;
 }
