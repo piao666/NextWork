@@ -13,6 +13,13 @@ export class TruncatedModelOutputError extends DistillationError {
   }
 }
 
+export class InvalidModelJsonError extends DistillationError {
+  constructor(detail: string) {
+    super(DistillationErrorCode.InvalidOutput, detail);
+    this.name = 'InvalidModelJsonError';
+  }
+}
+
 export class ModelHttpError extends DistillationError {
   constructor(public readonly status: number) {
     super(DistillationErrorCode.ModelFailed, `HTTP ${status}`);

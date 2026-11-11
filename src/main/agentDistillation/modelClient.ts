@@ -8,7 +8,7 @@ import { checkCancelled, DistillationError, ModelHttpError } from './errors';
 import type { GenerateText } from './generation';
 import { assertModelResponseComplete } from './modelResponse';
 import { resolveDistillationModel } from './modelSelection';
-import { modelRequestThinking, modelRequestTimeoutMs } from './requestPolicy';
+import { modelRequestMaximumOutputTokens, modelRequestThinking, modelRequestTimeoutMs } from './requestPolicy';
 
 export function createDistillationModelClient(onModel: (model: string) => void): GenerateText {
   return async ({ system, input, image, signal, expectedModel, selectedModel, extractionKey, stage, maxOutputTokens }) => {
@@ -23,11 +23,14 @@ export function createDistillationModelClient(onModel: (model: string) => void):
       && resolution.providerMetadata.providerName !== ProviderName.Minimax) {
       throw new DistillationError(DistillationErrorCode.ModelUnavailable, 'This OAuth provider requires its runtime transport');
     }
-    const contextLimit = resolution.providerMetadata?.contextWindow ?? 32000;
-    const maximumOutputTokens = Math.min(DistillationLimits.ResolvedOutputTokens,
-      resolution.providerMetadata?.maxTokens ?? DistillationLimits.ModelOutputTokens);
-    const maxTokens = Math.min(maxOutputTokens ?? DistillationLimits.ModelOutputTokens, maximumOutputTokens);
-    if (system.length + input.length + (maxOutputTokens ? maxTokens : 6000) > contextLimit) throw new DistillationError(DistillationErrorCode.TooLarge);
+    const configuredContextWindow = resolution.providerMetadata?.contextWindow;
+    const contextLimit = Number.isFinite(configuredContextWindow) && configuredContextWindow >= 1 ? Math.floor(configuredContextWindow) : 32000;
+    const modelMaximumOutputTokens = modelRequestMaximumOutputTokens(resolution.providerMetadata?.providerName, config.model,
+      config.apiType, resolution.providerMetadata?.maxTokens);
+    const maximumOutputTokens = Math.min(modelMaximumOutputTokens, contextLimit - system.length - input.length - 1024);
+    if (maximumOutputTokens < 1) throw new DistillationError(DistillationErrorCode.TooLarge);
+    const requestedOutputTokens = Number.isFinite(maxOutputTokens) && maxOutputTokens >= 1 ? Math.floor(maxOutputTokens) : DistillationLimits.ModelOutputTokens;
+    const maxTokens = Math.min(requestedOutputTokens, maximumOutputTokens);
     const anthropic = config.apiType === ApiFormat.Anthropic;
     const gemini = resolution.providerMetadata?.providerName === ProviderName.Gemini;
     const server = resolution.providerMetadata?.providerName === ProviderName.LobsteraiServer;
@@ -82,6 +85,15 @@ export function createDistillationModelClient(onModel: (model: string) => void):
         }
       } finally { await reader.cancel(); }
       const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const usageNumber = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+      console.info('[Distillation] Model output budget', {
+        model: modelRef, task: extractionKey ?? stage, configuredMaxTokens: resolution.providerMetadata?.maxTokens,
+        contextWindow: contextLimit, requestedMaxTokens: maxTokens, maximumOutputTokens,
+        finishReason: payload?.choices?.[0]?.finish_reason ?? payload?.stop_reason ?? payload?.candidates?.[0]?.finishReason,
+        inputTokens: usageNumber(payload?.usage?.prompt_tokens ?? payload?.usage?.input_tokens ?? payload?.usageMetadata?.promptTokenCount),
+        outputTokens: usageNumber(payload?.usage?.completion_tokens ?? payload?.usage?.output_tokens ?? payload?.usageMetadata?.candidatesTokenCount),
+        reasoningTokens: usageNumber(payload?.usage?.completion_tokens_details?.reasoning_tokens ?? payload?.usage?.output_tokens_details?.reasoning_tokens ?? payload?.usage?.reasoning_tokens ?? payload?.usageMetadata?.thoughtsTokenCount),
+      });
       assertModelResponseComplete(payload, maxTokens, maximumOutputTokens);
       if (gemini) return extractTextFromGeminiResponse(payload);
       if (anthropic) return extractTextFromAnthropicResponse(payload);

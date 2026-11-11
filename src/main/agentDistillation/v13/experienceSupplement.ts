@@ -118,7 +118,7 @@ export async function supplementExperience(options: {
           request = { ...request, input: JSON.stringify(input) };
         }
       }
-      const output = await options.generate({ ...request, stage: DistillationStage.Reconcile, maxOutputTokens: DistillationLimits.ResolvedOutputTokens });
+      const output = await options.generate({ ...request, stage: DistillationStage.Reconcile, maxOutputTokens: request.maxOutputTokens ?? DistillationLimits.ResolvedOutputTokens });
       noChangeReason = undefined;
       let parsed: unknown;
       try { parsed = parseModelJson(output); } catch { return output; }

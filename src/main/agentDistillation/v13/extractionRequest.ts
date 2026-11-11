@@ -43,3 +43,10 @@ export function compactEvidenceCatalog(sources: Array<{ label: string; src: stri
     return [{ label, src }];
   });
 }
+
+export function extractionFragmentRules(original: string, key: ExtractionKey): string {
+  if (![...bundledSchemas].some(schema => original.startsWith(extractionSchemaForRequest(schema, key)))) return original;
+  const start = original.indexOf(`### ${key}（`);
+  const end = original.indexOf('## 6. 通用约束', start);
+  return start >= 0 && end > start ? original.slice(0, start) + original.slice(end) : original;
+}

@@ -206,7 +206,7 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
   const settingsSections: { key: SettingsSection; label: string; limit: number }[] = [
     { key: SettingsSection.Role, label: i18nService.t('employeeDistillRole'), limit: 8000 },
     { key: SettingsSection.Identity, label: i18nService.t('employeeDistillIdentity'), limit: 600 },
-    { key: SettingsSection.Soul, label: i18nService.t('employeeDistillSoul'), limit: 3000 },
+    { key: SettingsSection.Soul, label: i18nService.t('employeeDistillSoul'), limit: DistillationLimits.InitialSoulCharacters },
     { key: SettingsSection.User, label: i18nService.t('employeeDistillUser'), limit: 4000 },
   ];
 

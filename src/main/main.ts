@@ -6333,6 +6333,7 @@ const mapPlatformModelRowsToMetadata = (
         ? model.tags.some(tag => String(tag).trim() === '深度思考')
         : undefined,
       contextWindow: readFiniteNumber(model.contextWindow),
+      maxTokens: readFiniteNumber(model.maxTokens),
       costMultiplier: readFiniteNumber(model.priceIndex ?? model.costMultiplier),
       description: pickFirstString(model.description),
       modelType,
@@ -10497,6 +10498,7 @@ if (!gotTheLock) {
             ? model.tags.some(tag => String(tag).trim() === '深度思考')
             : undefined,
           contextWindow: readFiniteNumber(model.contextWindow),
+          maxTokens: readFiniteNumber(model.maxTokens),
           costMultiplier: readFiniteNumber(model.priceIndex ?? model.costMultiplier),
           description: pickFirstString(model.description),
           modelType,
