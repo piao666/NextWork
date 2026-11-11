@@ -13,6 +13,7 @@
 
 import * as cheerio from 'cheerio';
 import JSZip from 'jszip';
+import path from 'path';
 
 import {
   type LocalDocumentSection,
@@ -362,9 +363,39 @@ export interface PdfParseResult {
   scanned: boolean;
 }
 
+/**
+ * pdfjs 静态资源目录（CMaps / 标准字体）。
+ *
+ * 中文 PDF 常用 CID 字体编码且不内嵌 ToUnicode：缺 CMaps 时 pdfjs 只解出少数字形，
+ * 金额、日期、名称这些正文整段丢失，检测拿到近乎空的正文——表现为「解析/检测没反应」。
+ * docClassify（textExtract）与 agentDistillation（documentParser）的 PDF 解析都传了这两个
+ * 目录，这里必须对齐，否则同一份 PDF 在分类侧能读到正文、在冲突检测侧却读不到。
+ */
+function resolvePdfjsAssetDirs(): {
+  cMapUrl?: string;
+  cMapPacked?: boolean;
+  standardFontDataUrl?: string;
+} {
+  try {
+    const pdfRoot = path.dirname(require.resolve('pdfjs-dist/package.json'));
+    return {
+      cMapUrl: path.join(pdfRoot, 'cmaps') + path.sep,
+      cMapPacked: true,
+      standardFontDataUrl: path.join(pdfRoot, 'standard_fonts') + path.sep,
+    };
+  } catch {
+    // 资源目录解析失败时退回 pdfjs 默认行为（CID 字体文本可能丢失）。
+    return {};
+  }
+}
+
 export async function parsePdfBuffer(buffer: Buffer, maxPages: number): Promise<PdfParseResult> {
   const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
-  const doc = await pdfjs.getDocument({ data: new Uint8Array(buffer), useSystemFonts: true }).promise;
+  const doc = await pdfjs.getDocument({
+    data: new Uint8Array(buffer),
+    useSystemFonts: true,
+    ...resolvePdfjsAssetDirs(),
+  }).promise;
   const pageTexts: string[] = [];
   const pageCount = Math.min(doc.numPages, maxPages);
   let totalChars = 0;
