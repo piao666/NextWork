@@ -26,6 +26,20 @@ export type SkillRoutingTrace = {
     selected: string | null;
     confidence: number | null;
     none_probability: number | null;
+    /**
+     * 路线 A（2026-11-11）：**第一 − 第二**的概率差。
+     *
+     * 为什么记它：`confidence` 是绝对概率，3 选 1 时均匀随机就是 0.333，模型再准
+     * 也上不去（实测 17 例低置信度全部落在 0.058~0.324）。而「领先第二名多少」
+     * 不受候选数影响——docx 0.32/pdf 0.30（margin 0.02，瞎选）与
+     * docx 0.32/pdf 0.05（margin 0.27，明显领先）能区分开。
+     *
+     * **只观测，不参与放行决策**（当前门控仍看 confidence < minConfidence）。
+     * 取值：null = 协议未给 probabilities / 候选不足 2 个 / 解析失败。
+     */
+    margin: number | null;
+    /** 原始概率分布（含 none 项）。null = 协议未给。 */
+    probabilities: Record<string, number> | null;
     ms: number | null;
     /** 非 null = 该轮回退到了 Native Stage2 的原因（含低置信门控 'low_confidence'）。 */
     fallback_reason: LayaActiveDecisionStatus | 'low_confidence' | null;

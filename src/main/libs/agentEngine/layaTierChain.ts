@@ -235,6 +235,18 @@ export type L2LayaDecision = {
   category: ValidCategory | null;
   confidence: number | null;
   noneProbability: number | null;
+  /**
+   * 路线 A（2026-11-11）：**第一 − 第二**的概率差（排除 none 项）。
+   *
+   * 与 Stage2 的 `computeMargin` 同口径（本模块零 import，故内联实现）：
+   * `confidence` 是绝对概率，3 选 1 时均匀随机就是 0.333，模型再准也上不去；
+   * 而「领先第二名多少」不受候选数影响，能区分「几乎平手」与「明显领先」。
+   *
+   * **只做观测，不参与放行决策**。null = 协议未给 probabilities / 候选不足 2 个。
+   */
+  margin: number | null;
+  /** 原始概率分布（含 none 项）。null = 协议未给。 */
+  probabilities: Record<string, number> | null;
   /** fetch 总耗时（含网络/网关），独立于模型自报 latency_ms。 */
   latencyMs: number;
   /** 模型自报 latency_ms（字段名与 systemone 协议一致）；非法为 null。 */
@@ -269,6 +281,8 @@ export function parseL2LayaTierDecision(
     category: null,
     confidence: null,
     noneProbability: null,
+    margin: null,
+    probabilities: null,
     modelLatencyMs: null,
     inputTokens: null,
   });
@@ -302,6 +316,24 @@ export function parseL2LayaTierDecision(
   }
   const confidence = (answer as { confidence?: unknown }).confidence;
   const noneProbability = (answer as { none_probability?: unknown }).none_probability;
+  // 路线 A：保留完整分布并算 margin（与 Stage2 同口径，本模块零 import 故内联）。
+  // 只观测，不参与放行决策。
+  let margin: number | null = null;
+  let probabilities: Record<string, number> | null = null;
+  const rawProbabilities = (answer as { probabilities?: unknown }).probabilities;
+  if (rawProbabilities && typeof rawProbabilities === 'object' && !Array.isArray(rawProbabilities)) {
+    const normalized: Record<string, number> = {};
+    for (const [key, value] of Object.entries(rawProbabilities as Record<string, unknown>)) {
+      if (typeof value === 'number' && Number.isFinite(value)) normalized[key] = value;
+    }
+    probabilities = normalized;
+    const ranked = Object.entries(normalized)
+      .filter(([key]) => key !== 'none')
+      .map(([, value]) => value)
+      .filter((value) => value > 0)
+      .sort((a, b) => b - a);
+    if (ranked.length >= 2) margin = +(ranked[0] - ranked[1]).toFixed(4);
+  }
   const usageInput = body.usage?.input_tokens;
   const modelLatency = body.latency_ms;
   return {
@@ -310,6 +342,8 @@ export function parseL2LayaTierDecision(
     category,
     confidence: typeof confidence === 'number' ? confidence : null,
     noneProbability: typeof noneProbability === 'number' ? noneProbability : null,
+    margin,
+    probabilities,
     modelLatencyMs: typeof modelLatency === 'number' ? modelLatency : null,
     inputTokens: typeof usageInput === 'number' ? usageInput : null,
   };

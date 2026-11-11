@@ -7,6 +7,7 @@ import { describe, expect, test, vi } from 'vitest';
 import {
   buildLayaActivePayload,
   callLayaActiveDecision,
+  computeMargin,
   isLayaActiveArm,
   parseLayaActiveDecision,
   readLayaActiveCallConfig,
@@ -464,5 +465,68 @@ describe('trace side effect', () => {
     } finally {
       setNativeTraceDir(undefined);
     }
+  });
+});
+
+describe('computeMargin · 领先幅度（路线 A 观测）', () => {
+  test('平手（几乎无区分）→ margin 接近 0', () => {
+    const { margin, normalized } = computeMargin({ 'office-docx': 0.32, 'office-xlsx': 0.30, none: 0.38 });
+    expect(margin).toBeCloseTo(0.02, 4);
+    expect(normalized).toEqual({ 'office-docx': 0.32, 'office-xlsx': 0.30, none: 0.38 });
+  });
+
+  test('明显领先 → margin 大', () => {
+    const { margin } = computeMargin({ 'office-docx': 0.32, 'office-xlsx': 0.05, none: 0.63 });
+    expect(margin).toBeCloseTo(0.27, 4);
+  });
+
+  test('排除 none：none 占第二时不参与 margin', () => {
+    const dist = { 'office-docx': 0.4, 'office-xlsx': 0.2, none: 0.35 };
+    // 默认 excludeNone=true → 技能间比较：0.4 - 0.2
+    expect(computeMargin(dist).margin).toBeCloseTo(0.2, 4);
+    // excludeNone=false → none 0.35 成为第二：0.4 - 0.35
+    expect(computeMargin(dist, false).margin).toBeCloseTo(0.05, 4);
+  });
+
+  test('无效输入 → margin 为 null（门控侧不门控）', () => {
+    expect(computeMargin(null).margin).toBeNull();
+    expect(computeMargin(undefined).margin).toBeNull();
+    expect(computeMargin('bogus').margin).toBeNull();
+    expect(computeMargin([0.4, 0.3]).margin).toBeNull();
+    // 只有一个有效候选
+    expect(computeMargin({ 'office-docx': 0.9 }).margin).toBeNull();
+    // 全部为 0
+    expect(computeMargin({ 'office-docx': 0, 'office-xlsx': 0 }).margin).toBeNull();
+  });
+
+  test('parseLayaActiveDecision 透出 margin 与 probabilities', () => {
+    const parsed = parseLayaActiveDecision(
+      {
+        answers: {
+          skill_choice: {
+            type: 'choice',
+            choice: 'office-docx',
+            confidence: 0.32,
+            none_probability: 0.38,
+            probabilities: { 'office-docx': 0.32, 'office-xlsx': 0.30, none: 0.38 },
+          },
+        },
+      },
+      ['office-docx', 'office-xlsx'],
+    );
+    expect(parsed.status).toBe('valid_skill');
+    expect(parsed.margin).toBeCloseTo(0.02, 4);
+    expect(parsed.probabilities).toEqual({ 'office-docx': 0.32, 'office-xlsx': 0.30, none: 0.38 });
+  });
+
+  test('协议未给 probabilities → margin 为 null 但不影响判定', () => {
+    const parsed = parseLayaActiveDecision(
+      { answers: { skill_choice: { type: 'choice', choice: 'office-docx', confidence: 0.9 } } },
+      ['office-docx', 'office-xlsx'],
+    );
+    expect(parsed.status).toBe('valid_skill');
+    expect(parsed.skillId).toBe('office-docx');
+    expect(parsed.margin).toBeNull();
+    expect(parsed.probabilities).toBeNull();
   });
 });

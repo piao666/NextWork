@@ -36,6 +36,24 @@ export type LayaActiveDecision = {
   /** 观测字段（判定只认 skillId/choice 字符串，概率字段不参与放行决策）。 */
   confidence: number | null;
   noneProbability: number | null;
+  /**
+   * 观测字段：**选中项与第二名的概率差**（margin = P1 − P2）。
+   *
+   * 为什么需要它：`confidence` 是绝对概率，受候选数压制——3 选 1 时均匀随机
+   * 就是 0.333，模型再准也上不去（实测 17 例低置信度全部落在 0.058~0.324，
+   * 没有一例 ≥ 0.35）。而「领先第二名多少」不受候选数影响，能区分两种情形：
+   *   - docx 0.32 / pdf 0.30 → margin 0.02（**几乎平手，瞎选**）
+   *   - docx 0.32 / pdf 0.05 → margin 0.27（**明显领先，可信**）
+   * 两者 confidence 相同，但判断力天差地别。
+   *
+   * 取值语义：`null` = 协议未给 probabilities / 候选不足 2 个 / 解析失败；
+   * `0` = 完全平手；越大越说明模型有明确偏好。
+   *
+   * **当前只做观测，不参与放行决策**（路线 A：先补数据，门限另定）。
+   */
+  margin: number | null;
+  /** 原始概率分布（观测用；含 none 项）。协议未给时为 null。 */
+  probabilities: Record<string, number> | null;
   /** 模型侧自报推理耗时；网络/网关开销耗时见 latencyMs。 */
   modelLatencyMs: number | null;
   latencyMs: number;
@@ -94,49 +112,81 @@ type RawAnswers = {
   latency_ms?: unknown;
 };
 
+/**
+ * 从概率分布里算 margin（第一 − 第二）。
+ *
+ * 为什么排除 none：none 的竞争关系由 `none_probability` 单独表达，若把它算进
+ * 「第二名」，margin 会被 none 项污染（模型可能对技能排序很确定、但 none 概率
+ * 也高，导致 margin 被压小）。默认只在「技能之间」比。
+ *
+ * 返回 null 的三种情形（均表示「无从判断」，门控侧当作不门控）：
+ *   - probabilities 缺失 / 非对象；
+ *   - 有效候选 < 2（只有一个技能，没有「第二名」）；
+ *   - 所有概率都是 0（协议异常）。
+ */
+export function computeMargin(
+  probabilities: unknown,
+  excludeNone = true,
+): { margin: number | null; normalized: Record<string, number> | null } {
+  if (!probabilities || typeof probabilities !== 'object' || Array.isArray(probabilities)) {
+    return { margin: null, normalized: null };
+  }
+  const normalized: Record<string, number> = {};
+  for (const [key, value] of Object.entries(probabilities as Record<string, unknown>)) {
+    if (typeof value === 'number' && Number.isFinite(value)) normalized[key] = value;
+  }
+  const values = Object.entries(normalized)
+    .filter(([key]) => !excludeNone || key !== 'none')
+    .map(([, value]) => value)
+    .filter((value) => value > 0)
+    .sort((a, b) => b - a);
+  if (values.length < 2) return { margin: null, normalized };
+  return { margin: +(values[0] - values[1]).toFixed(4), normalized };
+}
+
 /** strict parser：缺失/空白/类型错误/越界一律 invalid（绝不伪装成合法 none）。 */
 export function parseLayaActiveDecision(
   raw: unknown,
   candidateIds: readonly string[],
-): Pick<LayaActiveDecision, 'status' | 'skillId' | 'confidence' | 'noneProbability' | 'inputTokens' | 'modelLatencyMs'> {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return { status: 'invalid', skillId: null, confidence: null, noneProbability: null, inputTokens: null, modelLatencyMs: null };
-  }
+): Pick<LayaActiveDecision, 'status' | 'skillId' | 'confidence' | 'noneProbability' | 'margin' | 'probabilities' | 'inputTokens' | 'modelLatencyMs'> {
+  const invalid = (): Pick<LayaActiveDecision, 'status' | 'skillId' | 'confidence' | 'noneProbability' | 'margin' | 'probabilities' | 'inputTokens' | 'modelLatencyMs'> => ({
+    status: 'invalid',
+    skillId: null,
+    confidence: null,
+    noneProbability: null,
+    margin: null,
+    probabilities: null,
+    inputTokens: null,
+    modelLatencyMs: null,
+  });
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return invalid();
   const body = raw as RawAnswers;
   const answer = body.answers?.skill_choice;
-  if (!answer || typeof answer !== 'object' || Array.isArray(answer)) {
-    return { status: 'invalid', skillId: null, confidence: null, noneProbability: null, inputTokens: null, modelLatencyMs: null };
-  }
+  if (!answer || typeof answer !== 'object' || Array.isArray(answer)) return invalid();
   const choice = (answer as { choice?: unknown }).choice;
-  if (typeof choice !== 'string' || !choice.trim()) {
-    return { status: 'invalid', skillId: null, confidence: null, noneProbability: null, inputTokens: null, modelLatencyMs: null };
-  }
+  if (typeof choice !== 'string' || !choice.trim()) return invalid();
   const value = choice.trim();
   const confidence = (answer as { confidence?: unknown }).confidence;
   const noneProbability = (answer as { none_probability?: unknown }).none_probability;
+  // 路线 A（2026-11-11）：保留完整分布并算 margin —— 只观测，不参与放行决策。
+  const { margin, normalized } = computeMargin(
+    (answer as { probabilities?: unknown }).probabilities,
+  );
   const usageInput = body.usage?.input_tokens;
   const modelLatency = body.latency_ms;
-  if (value === 'none') {
-    return {
-      status: 'valid_none',
-      skillId: null,
-      confidence: typeof confidence === 'number' ? confidence : null,
-      noneProbability: typeof noneProbability === 'number' ? noneProbability : null,
-      inputTokens: typeof usageInput === 'number' ? usageInput : null,
-      modelLatencyMs: typeof modelLatency === 'number' ? modelLatency : null,
-    };
-  }
-  if (!candidateIds.includes(value)) {
-    return { status: 'invalid', skillId: null, confidence: null, noneProbability: null, inputTokens: null, modelLatencyMs: null };
-  }
-  return {
-    status: 'valid_skill',
-    skillId: value,
+  const observed = {
     confidence: typeof confidence === 'number' ? confidence : null,
     noneProbability: typeof noneProbability === 'number' ? noneProbability : null,
+    margin,
+    probabilities: normalized,
     inputTokens: typeof usageInput === 'number' ? usageInput : null,
     modelLatencyMs: typeof modelLatency === 'number' ? modelLatency : null,
   };
+  if (value === 'none') {
+    return { status: 'valid_none', skillId: null, ...observed };
+  }
+  if (!candidateIds.includes(value)) return invalid();
+  return { status: 'valid_skill', skillId: value, ...observed };
 }
 
 /** 一次 Laya systemone 调用（fetch 可注入以便离线测试）。 */
@@ -149,6 +199,7 @@ export async function callLayaActiveDecision(input: {
 }): Promise<LayaActiveDecision> {
   const fail = (status: LayaActiveDecisionStatus, detail: string): LayaActiveDecision => ({
     status, skillId: null, confidence: null, noneProbability: null,
+    margin: null, probabilities: null,
     modelLatencyMs: null, latencyMs: 0, inputTokens: null, errorDetail: detail,
   });
   if (!input.config.endpoint || !input.config.model || !input.config.apiKey) {
@@ -267,7 +318,7 @@ export async function selectActiveSkillAfterShortlist(input: {
     arm: assignment.gate,
     arm_bucket: assignment.armBucket,
     candidates: candidateIds,
-    laya: { called: false, status: null, selected: null, confidence: null, none_probability: null, ms: null, fallback_reason: null },
+    laya: { called: false, status: null, selected: null, confidence: null, none_probability: null, margin: null, probabilities: null, ms: null, fallback_reason: null },
     native_stage2: { called: false, reason: assignment.gate === 'native_control' ? 'control_arm' : null, selected: null, ms: null },
     final_filter: null,
     double_failure: false,
@@ -319,6 +370,9 @@ export async function selectActiveSkillAfterShortlist(input: {
       selected: decision.skillId,
       confidence: decision.confidence,
       none_probability: decision.noneProbability,
+      // 路线 A：只观测，不参与放行决策（门控仍看 confidence < minConfidence）。
+      margin: decision.margin,
+      probabilities: decision.probabilities,
       ms: decision.latencyMs,
       fallback_reason: (adopted && !lowConfidence) ? null : (lowConfidence ? 'low_confidence' : decision.status),
     },
