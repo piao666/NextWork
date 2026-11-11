@@ -19295,6 +19295,9 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
 
     // User-initiated quit (Cmd+Q, app menu, Dock, tray): scheduled tasks and
     // IM replies stop with the app, so ask first.
+    // [W1-1 复核修正] 弹窗失败与否只有这条链知道（它持有 catch），用旗标传给
+    // 结算段——finishPrompt 只报它知道的来源，两者合成才能给出不撒谎的归因。
+    let promptFailed = false;
     void showAppQuitConfirmation()
       .then(
         confirmed => confirmed,
@@ -19302,19 +19305,34 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
           // Honor the quit rather than trap the user in a process that cannot
           // exit because its confirmation prompt is broken.
           console.error('[Main] quit confirmation prompt failed, quitting without it:', error);
+          promptFailed = true;
           return true;
         },
       )
       .then(confirmed => {
-        if (appQuitConfirmationGate.finishPrompt(confirmed)) {
-          // 弹窗确认是唯一没有程序化 reason 的退出来源——1111 现场两次静默
-          // 退出唯一无法排除的候选就是它。打一行确认日志，cleanup 日志的
-          // trigger=before-quit:quit-confirmed 即可直接归因。
-          console.log('[Main] before-quit: user confirmed quit at the confirmation prompt');
-          runAppCleanupAndExit('before-quit:quit-confirmed');
-        } else {
+        const { proceed, source } = appQuitConfirmationGate.finishPrompt(confirmed);
+        if (!proceed) {
           console.log('[Main] quit cancelled at the confirmation prompt');
+          return;
         }
+        if (promptFailed) {
+          console.log('[Main] before-quit: confirmation prompt errored, honoring quit');
+          runAppCleanupAndExit('before-quit:prompt-error');
+          return;
+        }
+        if (source === 'armed-bypass') {
+          // 弹窗开着时程序化退出（更新安装/relaunch）插队：用户可能点了取消，
+          // 归因不得记「用户确认」——与几行前的 quitAppWithoutConfirmation reason
+          // 日志配对检索。
+          console.log('[Main] before-quit: programmatic quit superseded the open confirmation prompt');
+          runAppCleanupAndExit('before-quit:bypass-while-prompt');
+          return;
+        }
+        // 弹窗确认是唯一没有程序化 reason 的退出来源——1111 现场两次静默
+        // 退出唯一无法排除的候选就是它。打一行确认日志，cleanup 日志的
+        // trigger=before-quit:quit-confirmed 即可直接归因。
+        console.log('[Main] before-quit: user confirmed quit at the confirmation prompt');
+        runAppCleanupAndExit('before-quit:quit-confirmed');
       });
   });
 

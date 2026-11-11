@@ -57,6 +57,29 @@ describe('Quit attribution & expected-interruption ledger (W1-1/W1-3)', () => {
     expect(quitPathRegion).not.toContain("runAppCleanupAndExit('before-quit')");
   });
 
+  test('W1-1: 弹窗期插队/弹窗失败两条特殊路径各有专属 trigger（复核修正,不说谎）', () => {
+    // 弹窗开着时程序化退出插队：用户可能点了取消,归因不得记「用户确认」
+    expect(quitPathRegion).toContain("runAppCleanupAndExit('before-quit:bypass-while-prompt')");
+    expect(quitPathRegion).toContain('programmatic quit superseded the open confirmation prompt');
+    // 弹窗自身出错（honor the quit）也不得记「用户确认」
+    expect(quitPathRegion).toContain("runAppCleanupAndExit('before-quit:prompt-error')");
+    expect(quitPathRegion).toContain('confirmation prompt errored, honoring quit');
+    // finishPrompt 报告来源（armed-bypass / user-confirmed / user-cancelled）
+    expect(quitPathRegion).toContain("const { proceed, source } = appQuitConfirmationGate.finishPrompt(confirmed)");
+  });
+
+  test('W1-1: 信号/force-exit/数据迁移三条带既有 trigger 的路径接线在位（复核补缺）', () => {
+    // 信号处理器：process.once SIGINT/SIGTERM → handleTerminationSignal(signal) → runAppCleanupAndExit(signal)
+    expect(mainSource).toContain('const handleTerminationSignal = (signal: NodeJS.Signals) => {');
+    expect(mainSource).toContain('runAppCleanupAndExit(signal);');
+    expect(mainSource).toContain("process.once('SIGINT', () => handleTerminationSignal('SIGINT'));");
+    expect(mainSource).toContain("process.once('SIGTERM', () => handleTerminationSignal('SIGTERM'));");
+    // 登出强退
+    expect(mainSource).toContain("runAppCleanupAndExit('force-exit')");
+    // 数据迁移还原：直接调 runAppCleanup 且自带 reason（不走 runAppCleanupAndExit）
+    expect(mainSource).toContain("await runAppCleanup('data migration restore', { requireGatewayStopped: true });");
+  });
+
   test('W1-3: cleanup-head ledger write point is the first statement and fail-open', () => {
     expect(mainSource).toContain("from '../scheduledTask/expectedInterruptionLedger'");
     // 写点在 runAppCleanup 头部（"App cleanup started" 日志之后、任何 await 之前）

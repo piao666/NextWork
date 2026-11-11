@@ -5,6 +5,7 @@ import path from 'path';
 import type { IMStore } from '../im/imStore';
 import type { PopoInstanceConfig } from '../im/types';
 import type { SqliteStore } from '../sqliteStore';
+import { nodeLaunchMissingScript } from './nodeScriptGuard';
 import { OpenClawAgentOwnership } from './openclawAgentModels';
 import { safelyReplaceTextFileSync } from './safeFileReplace';
 
@@ -1120,6 +1121,40 @@ function readPluginLoadPaths(config: Record<string, unknown>): string[] {
   return paths.filter((value): value is string => typeof value === 'string' && value.length > 0);
 }
 
+/**
+ * [2026-11-11 W1-2 复核补刀] 企业 overlay 是唯一能把 mcp.servers 深合并进
+ * openclaw.json 的旁路：保存期守卫（normalizeMcpServerInput）只挂 Create/Update
+ * IPC，注入期守卫（mcpRuntime）只过滤它自己 resolve 的 store server——企业配置
+ * 目录里的 openclaw.json 合并进来的 mcp.servers 两层都看不见，而引擎对
+ * command/args 原样 spawn（mcp-stdio-transport.ts），「无主脚本 node」会原样
+ * 复现 1111 失败模式（STDIN 当 JS 求值 SyntaxError + 每轮 run prep 白等 30s）。
+ * 合并结果里每个 stdio 条目过 nodeLaunchMissingScript，命中即剔除并 WARN
+ * （带 server 名，方便运维定位企业配置里的坏条目）；非 stdio 与合法条目不动。
+ */
+function sanitizeMergedMcpServers(merged: Record<string, unknown>): Record<string, unknown> {
+  const mcp = isRecord(merged.mcp) ? merged.mcp : null;
+  const servers = mcp && isRecord(mcp.servers) ? mcp.servers : null;
+  if (!mcp || !servers) return merged;
+  const kept: Record<string, unknown> = { ...servers };
+  let removed = false;
+  for (const [name, entry] of Object.entries(servers)) {
+    if (!isRecord(entry) || typeof entry.command !== 'string') continue;
+    const args = Array.isArray(entry.args)
+      ? (entry.args as unknown[]).filter((arg): arg is string => typeof arg === 'string')
+      : [];
+    if (!nodeLaunchMissingScript(entry.command, args)) continue;
+    delete kept[name];
+    removed = true;
+    console.warn(
+      `[Enterprise] merged mcp server "${name}" removed: command 是 node 但没有主脚本参数`
+      + '（args 为空或全是选项）——该进程会把 STDIN 当程序源读取、说不了 MCP 协议。'
+      + '请修正企业 openclaw.json 里该条目的 args（如 ["server.js"]）。',
+    );
+  }
+  if (!removed) return merged;
+  return { ...merged, mcp: { ...mcp, servers: kept } };
+}
+
 export function mergeOpenClawConfigs(
   runtimeConfig: Record<string, unknown>,
   enterpriseConfig: Record<string, unknown>,
@@ -1164,8 +1199,10 @@ export function mergeOpenClawConfigs(
     normalizedEnterpriseConfig.channels = normalizedChannels;
   }
 
-  const merged = stripMergedChannelTopLevelAccountCredentialFields(
-    deepMerge(runtimeConfig, normalizedEnterpriseConfig),
+  const merged = sanitizeMergedMcpServers(
+    stripMergedChannelTopLevelAccountCredentialFields(
+      deepMerge(runtimeConfig, normalizedEnterpriseConfig),
+    ),
   );
 
   const mergedPluginLoadPaths = Array.from(new Set([

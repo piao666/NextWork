@@ -37,10 +37,27 @@ const NODE_OPTIONS_WITH_VALUE = new Set([
   '--redirect-warnings', '--openssl-config',
   '--cpu-prof-dir', '--heap-prof-dir', '--trace-event-file-pattern',
   '--title',
+  // [2026-11-11 复核补充] node --help/--v8-options 核实的真实取值选项
+  // （两 token 形态）；缺了它们会把「--import x.js server.js」的 x.js 当
+  // 主脚本——保守方向（放行），但补上判得更准。
+  '--import', '--loader', '--env-file', '--conditions', '--input-type',
+  '--cpu-prof-name', '--heap-prof-name', '--diagnostic-dir',
+  '--snapshot-blob', '--build-snapshot',
 ]);
 
-/** 自带程序源的选项（-e "code"）：不需要也不该有主脚本，当「有程序」放行。 */
+/**
+ * 自带程序源的选项（-e "code"）：不需要也不该有主脚本，当「有程序」放行。
+ * 单 token 形态（--eval=code / --print=code）同样自含——2026-11-11 复核实证
+ * `node --eval="console.log(42)"` 正常运行，此前按「无主脚本」误拦，是
+ * 「误杀为零」不变量的唯一实测破口。
+ */
 const NODE_SELF_CONTAINED_OPTIONS = new Set(['-e', '--eval', '-p', '--print']);
+
+function isNodeSelfContainedOption(arg: string): boolean {
+  return NODE_SELF_CONTAINED_OPTIONS.has(arg)
+    || arg.startsWith('--eval=')
+    || arg.startsWith('--print=');
+}
 
 /**
  * args 里是否存在 node 的主脚本（第一个非选项 positional）。
@@ -55,7 +72,7 @@ export function argsProvideNodeScript(args: readonly string[]): boolean {
     if (!arg.startsWith('-')) {
       return true;
     }
-    if (NODE_SELF_CONTAINED_OPTIONS.has(arg)) {
+    if (isNodeSelfContainedOption(arg)) {
       return true;
     }
     if (NODE_OPTIONS_WITH_VALUE.has(arg)) {

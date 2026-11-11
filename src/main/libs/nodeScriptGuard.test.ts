@@ -56,6 +56,19 @@ describe('nodeScriptGuard (2026-11-11)', () => {
       expect(argsProvideNodeScript(['-e', 'console.log(1)'])).toBe(true);
       expect(argsProvideNodeScript(['--eval', 'process.exit(0)'])).toBe(true);
     });
+
+    test('[2026-11-11 复核补充] 自含程序源的单 token 形态不算无主脚本（实测 node --eval= 可运行）', () => {
+      expect(argsProvideNodeScript(['--eval=console.log(42)'])).toBe(true);
+      expect(argsProvideNodeScript(['--print=1+1'])).toBe(true);
+      expect(nodeLaunchMissingScript('node', ['--eval=console.log(42)'])).toBe(false);
+    });
+
+    test('[2026-11-11 复核补充] 补齐的取值选项不吃脚本判定', () => {
+      // --import/--env-file 等两 token 取值形态：值不是脚本，后面才是
+      expect(argsProvideNodeScript(['--import', 'data:text/javascript,console.log(1)', 'server.js'])).toBe(true);
+      expect(argsProvideNodeScript(['--env-file', '.env', 'server.js'])).toBe(true);
+      expect(argsProvideNodeScript(['--env-file', '.env'])).toBe(false);
+    });
   });
 
   describe('nodeLaunchMissingScript（组合判定）', () => {
