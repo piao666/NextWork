@@ -646,9 +646,17 @@ const API_KEY_PATTERN = String.raw`(?:api\s*key|api[_-]?key|apikey)`;
 const OAUTH_TOKEN_PATTERN = String.raw`(?:oauth|access|refresh|bearer|id)[_ -]?token`;
 
 /**
- * 「上游把这个模型的 endpoint 关了」的窄判据 —— NewAPI 的 endpoint 关闭专用码/文案
- * （`InvalidEndpoint.ClosedEndpoint` / `targeted an endpoint that is currently closed`），
+ * 「上游把这个模型的 endpoint 关了 / 模型已下线」的窄判据 —— 三种上游文案，
  * 一字不差地收。取证侧的完整背景见下方 isUpstreamEndpointClosedError 的注释。
+ *   1. `InvalidEndpoint.ClosedEndpoint`（NewAPI 的 endpoint 关闭专用码）；
+ *   2. `targeted an endpoint that is currently closed`（同族英文文案）；
+ *   3. `The model <id> has been offline`（模型整体下线，2026-11-11 现场：
+ *      诊断包 8d471d3d，定时任务「今日娱乐热搜」19:00 轮，上游
+ *      model-api-test.maas.com.cn 对 glm-5.1 直回 400 + 这句判词；16:23 前同任务
+ *      同模型还跑得通，19:00 起被下线。上一版 pattern 只认前两种，于是这条
+ *      整链哑火：归类成 RequestParameterInvalid（界面说「请求内容异常」）、
+ *      proxy 证据漏采（endpointClosed 恒 false）、定时任务换模型闸不认领、
+ *      cronModelFallback 判 retry-current 拿死模型空转。）
  *
  * 除取证外，这个 pattern 也直接进 ERROR_RULES（→ ModelUnavailable，必须排在
  * RequestParameterInvalid 那条 schema 模板之前）：引擎直抛的文本里这条正则**永假**
@@ -667,7 +675,7 @@ const OAUTH_TOKEN_PATTERN = String.raw`(?:oauth|access|refresh|bearer|id)[_ -]?t
  * 可认，endpoint closed 这条当时漏了。
  */
 const ENDPOINT_CLOSED_PATTERN =
-  /InvalidEndpoint\.ClosedEndpoint|targeted an endpoint that is currently closed/i;
+  /InvalidEndpoint\.ClosedEndpoint|targeted an endpoint that is currently closed|The model \S+ has been offline/i;
 /**
  * 「本机侧」网络失败的码，命中处见下面 ERROR_RULES 的 NetworkError 行。
  *
@@ -1321,9 +1329,16 @@ export function isUpstreamContentInspectionError(error: string): boolean {
  * 新建对话后重试。」，用户重发三轮（15:00/15:15/15:30）全是同一个 400。
  * 而真正的事实是**那个模型这条路已经不通**（同账号其它模型正常），该做的是换模型。
  *
- * ⚠️ 窄是刻意的，别扩成「含 unavailable / closed 就认」：上游各种临时限流、容量
- * 提示里都有这类词，宽判据会把「等一会儿就好」误报成「模型不可用」并把用户支去
- * 换模型。这两条判词是 NewAPI 的 endpoint 关闭专用码/文案，一字不差地收。
+ * 2026-11-11 现场（定时任务「今日娱乐热搜」，诊断包 8d471d3d）：同一形态的第三种
+ * 判词 —— 上游 model-api-test.maas.com.cn 对 glm-5.1 直回
+ *   `400 The model glm-5.1 has been offline`
+ * （16:23 前同任务同模型还正常，19:00 起被下线）。旧 pattern 认不出这句，于是
+ * 归类、proxy 取证、定时任务换模型闸整条链同时哑火 —— 详见 ENDPOINT_CLOSED_PATTERN
+ * 常量区注释第 3 条。
+ *
+ * ⚠️ 窄是刻意的，别扩成「含 unavailable / closed / offline 就认」：上游各种临时限流、
+ * 容量提示里都有这类词，宽判据会把「等一会儿就好」误报成「模型不可用」并把用户支去
+ * 换模型。这三种判词是 NewAPI 的 endpoint 关闭/模型下线专用码/文案，一字不差地收。
  */
 export function isUpstreamEndpointClosedError(error: string): boolean {
   return ENDPOINT_CLOSED_PATTERN.test(error);

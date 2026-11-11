@@ -7762,6 +7762,13 @@ if (!gotTheLock) {
      * 撞回同一堵墙，只有换个 contextWindow 更大的候选才有救。
      */
     contextOverflow?: boolean;
+    /**
+     * **任何报错兜底**（2026-11-11 用户拍板：「只要任何报错就给我切换模型，重试」）：
+     * 来自 any-error 通道（cronJobService 里「其它钩子都不认领」的失败）时传 true ——
+     * planCronModelFallback 据此跳过 retry-current 直接换模型。语义与注释见
+     * planCronModelFallback 的 forceSwitch 参数。
+     */
+    forceModelSwitch?: boolean;
   }): Promise<
     | { action: 'keep' }
     | { action: 'switched'; modelRef: string }
@@ -7772,6 +7779,14 @@ if (!gotTheLock) {
     }
     const service = getCronJobService();
     const task = await service.getJob(options.jobId);
+    // 成功即清账（2026-11-11 随 any-error 通道一起加）：`cronModelFallbackTried` 记的
+    // 是「连续失败换过哪些模型」，任务一旦跑成一轮就翻篇。不清的话，一个偶尔失败
+    // 的任务会把整条候选链慢慢「吃穿」—— 每次失败换一个、tried 只增不减，最后
+    // chain-exhausted 永久 give-up，尽管每个模型单跑都好好的。挂在 preflight 这条
+    // 路上天然生效：每轮运行前都会过这里，上一轮成功 → lastStatus=success → 清零。
+    if (task?.state?.lastStatus === 'success') {
+      cronModelFallbackTried.delete(options.jobId);
+    }
     const taskModelRef =
       (task?.payload?.kind === 'agentTurn' ? task.payload.model?.trim() : '') ||
       options.fallbackModelRef;
@@ -7804,6 +7819,8 @@ if (!gotTheLock) {
       // 上下文溢出与上面那条同一种「目录说它还在，但重跑救不了」：见
       // planCronModelFallback 里这个参数的注释。
       currentModelFailedByContextOverflow: options.contextOverflow === true,
+      // 任何报错兜底：见 planCronModelFallback 的 forceSwitch 注释。
+      forceSwitch: options.forceModelSwitch === true,
       triedModelIds: cronModelFallbackTried.get(options.jobId) ?? [],
       resolvePromptTier: () =>
         resolveCronPromptTier(task?.payload?.kind === 'agentTurn' ? task.payload.message ?? '' : ''),
@@ -7849,16 +7866,22 @@ if (!gotTheLock) {
   const handleCronModelUnavailableFailure = async (options: {
     jobId: string;
     modelRef: string;
-    /** 见 CronJobServiceDeps.onModelUnavailableFailure：两种形态共用这条出口。 */
-    reason?: 'model-unavailable' | 'context-overflow';
+    /**
+     * 见 CronJobServiceDeps.onModelUnavailableFailure：三种形态共用这条出口。
+     * `any-error`（2026-11-11 用户拍板「只要任何报错就给我切换模型，重试」）= 其它
+     * 钩子都不认领的失败 —— 走 forceModelSwitch，跳过 retry-current 直接换。
+     */
+    reason?: 'model-unavailable' | 'context-overflow' | 'any-error';
   }): Promise<boolean> => {
     const contextOverflow = options.reason === 'context-overflow';
+    const anyError = options.reason === 'any-error';
     try {
       const result = await applyCronModelFallback({
         jobId: options.jobId,
         fallbackModelRef: options.modelRef,
         refreshCatalogFirst: true,
         ...(contextOverflow ? { contextOverflow: true } : {}),
+        ...(anyError ? { forceModelSwitch: true } : {}),
       });
       if (result.action === 'give-up') {
         console.warn(

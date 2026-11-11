@@ -1025,6 +1025,27 @@ describe('isUpstreamEndpointClosedError（proxy 取证用的窄判据）', () =>
     ).toBe(true);
   });
 
+  // [2026-11-11] 诊断包 8d471d3d，定时任务「今日娱乐热搜」19:00 轮：上游对
+  // glm-5.1 直回 `400 The model glm-5.1 has been offline`（16:23 前同模型还正常，
+  // 19:00 起被下线）—— 第三种判词，旧 pattern 不认，整条翻案链哑火。
+  test('认「模型已下线」判词（The model X has been offline，2026-11-11 现场）', () => {
+    expect(isUpstreamEndpointClosedError('400 The model glm-5.1 has been offline')).toBe(true);
+    expect(
+      isUpstreamEndpointClosedError(
+        '{"error":{"message":"The model glm-5.1 has been offline","type":"Bad Request"}}',
+      ),
+    ).toBe(true);
+    // 判词被引擎塞进 rawError 尾部的形态（gateway 日志实测：`error=LLM request
+    // failed: provider rejected the request schema or tool payload. rawError=400
+    // The model glm-5.1 has been offline`）。
+    expect(
+      isUpstreamEndpointClosedError(
+        'LLM request failed: provider rejected the request schema or tool payload. '
+        + 'rawError=400 The model glm-5.1 has been offline',
+      ),
+    ).toBe(true);
+  });
+
   test('不认无关的 400 —— 判宽了会把真正的请求体错误翻成「换模型」', () => {
     expect(
       isUpstreamEndpointClosedError(
@@ -1039,6 +1060,10 @@ describe('isUpstreamEndpointClosedError（proxy 取证用的窄判据）', () =>
         'LLM request failed: provider rejected the request schema or tool payload.',
       ),
     ).toBe(false);
+    // 「模型已下线」判词的近邻形态：offline 出现但没有「The model X」主语的不认
+    //（上游各种容量/维护提示里都有 offline 字样，宽判会误伤）。
+    expect(isUpstreamEndpointClosedError('The channel is offline')).toBe(false);
+    expect(isUpstreamEndpointClosedError('model offline temporarily')).toBe(false);
     expect(isUpstreamEndpointClosedError('')).toBe(false);
   });
 
@@ -1075,5 +1100,16 @@ describe('classifyErrorKey（endpoint closed 判词追加后的文本）', () =>
     expect(classifyErrorKey(
       'LLM request failed: provider rejected the request schema or tool payload.',
     )).toBe(CoworkErrorI18nKey.RequestParameterInvalid);
+  });
+
+  // [2026-11-11] The model X has been offline 判词（8d471d3d 现场）与另两种
+  // 同族：带判词 → ModelUnavailable；不带 → 维持原判。
+  test('带「模型已下线」判词 → ModelUnavailable（2026-11-11 形态）', () => {
+    expect(classifyErrorKey(
+      'LLM request failed: provider rejected the request schema or tool payload. '
+      + '(400 The model glm-5.1 has been offline)',
+    )).toBe(CoworkErrorI18nKey.ModelUnavailable);
+    expect(classifyErrorKey('400 The model glm-5.1 has been offline'))
+      .toBe(CoworkErrorI18nKey.ModelUnavailable);
   });
 });

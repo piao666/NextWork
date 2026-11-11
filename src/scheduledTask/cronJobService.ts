@@ -1,6 +1,10 @@
 import { BrowserWindow } from 'electron';
 
-import { classifyErrorKey, CoworkErrorI18nKey } from '../common/coworkErrorClassify';
+import {
+  classifyErrorKey,
+  CoworkErrorI18nKey,
+  isLobsterAIQuotaExhaustedError,
+} from '../common/coworkErrorClassify';
 import { normalizeModelIdForFailover } from '../main/libs/agentEngine/coworkAutoFailover';
 import { recordGatewayConnectionEvent } from '../main/libs/agentEngine/gatewayConnectionDiagnostics';
 import { getAllServerModelMetadata } from '../main/libs/claudeSettings';
@@ -292,12 +296,15 @@ interface CronJobServiceDeps {
    *   - `context-overflow`：这一轮的 prompt 撑爆了模型的上下文窗口。同模型重跑
    *     必然同败（撑爆的是会话历史），所以调用方必须让它**跳过 retry-current**、
    *     直接换一个候选（见 main 侧 applyCronModelFallback 的同名参数）。
+   * 2026-11-11 加第三种（用户拍板，原话「只要任何报错就给我切换模型，重试」）：
+   *   - `any-error`：其它钩子都不认领的失败（判据见 maybeAutoRetryModelUnavailable
+   *     的 catch-all 分支）—— 走 forceModelSwitch 直接换模型重跑。
    */
   onModelUnavailableFailure?: (info: {
     jobId: string;
     modelRef: string;
     /** 缺省（不传）= `model-unavailable`，与加这个字段之前的行为完全一致。 */
-    reason?: 'model-unavailable' | 'context-overflow';
+    reason?: 'model-unavailable' | 'context-overflow' | 'any-error';
   }) => Promise<boolean>;
   /** Pre-run model check hook (see field docs): invoked shortly BEFORE a job's
    *  next scheduled run so a model that is already known to be unavailable gets
@@ -1196,7 +1203,7 @@ export class CronJobService {
   private readonly onModelUnavailableFailure?: (info: {
     jobId: string;
     modelRef: string;
-    reason?: 'model-unavailable' | 'context-overflow';
+    reason?: 'model-unavailable' | 'context-overflow' | 'any-error';
   }) => Promise<boolean>;
   /** Pre-run model check hook: invoked while polling sees a job's next run
    *  approaching, so an unavailable model is switched to a usable one BEFORE the
@@ -2487,6 +2494,57 @@ export class CronJobService {
     }
   }
 
+  /**
+   * 「任何报错兜底」的领地判定（2026-11-11 用户拍板，原话「只要任何报错就给我切换
+   * 模型，重试」）—— 供 maybeAutoRetryModelUnavailable 的 catch-all 分支与
+   * logAutoRetryDecision **共用**（判据逐字同源，否则汇总日志会撒谎）。
+   *
+   * 语义：凡是 model-unavailable / context-overflow 两条既有判据**不认领**、且不落
+   * 在下面这些「换模型救不了/不该换」的领地里的失败，一律接走换模型 + 重跑
+   * （main 侧 applyCronModelFallback 走 forceModelSwitch，跳过 retry-current）。
+   * 用户要的就是这个：失败原因判不出来（引擎洗过的模板、上游换新判词、未知形态）
+   * 时，宁可换一个模型马上再跑，也不要躺在原模型上等下一个调度周期。
+   *
+   * 排除清单（每条都是「换模型解决不了」或「另有归属」，不是偷懒）：
+   *   1. **真欠费**（isLobsterAIQuotaExhaustedError）：余额是账户状态，换哪个模型
+   *      都回同一句 403；接走只会把任务钉的模型在候选链里白churn一遍再 give-up，
+   *      任务模型还被改得面目全非（0927 定案口径）。
+   *   2. **重启打断**（CronRunInterruptedByRestart）：进程死因，模型无罪 —— 下一轮
+   *      调度照常跑，播报补偿另有 maybeReconcileInterruptedRun 负责。
+   *   3. **超时且同模型重跑额度未用尽**：超时是 BUG-004（2026-11-03 用户拍板：
+   *      「自动重试3次，还是不行停止」）的领地，同模型重跑本身就是对症处置
+   *      （NOT-switchable 清单里 timeouts 榜上有名）。额度用尽后这里**会**接手换
+   *      模型 —— 3 次同模型都救不回来，就该换一个了。
+   * 限流**不排除**：引擎内部退避（≤3）用尽后落到 lastError 的限流文案会进这里，
+   * 而限流是按模型计的 TPM，换模型正是解 —— 与对话侧 SWITCHABLE_FAILOVER_REASONS
+   * 同口径。
+   */
+  private isCatchAllModelFallbackEligible(job: GatewayJob, task: ScheduledTask): boolean {
+    const lastError = task.state.lastError;
+    if (!lastError?.trim()) return false;
+    if (isLobsterAIQuotaExhaustedError(lastError)) return false;
+    if (classifyErrorKey(lastError) === CoworkErrorI18nKey.CronRunInterruptedByRestart) {
+      return false;
+    }
+    const timedOut = isScheduledTaskTimeoutFailure({
+      lastError,
+      durationMs: task.state.lastDurationMs,
+      timeoutSeconds:
+        task.payload.kind === 'agentTurn' && typeof task.payload.timeoutSeconds === 'number'
+          ? task.payload.timeoutSeconds
+          : null,
+      evidence: {
+        preDeductionShortOfBalance:
+          peekRecentOpenClawTokenProxyQuotaError()?.preDeductionShortOfBalance === true,
+        endpointClosed: !!peekFreshOpenClawTokenProxyEndpointClosedError(),
+      },
+    });
+    if (timedOut && (this.timeoutRetryAttempts.get(job.id) ?? 0) < CronJobService.TIMEOUT_RETRY_MAX_ATTEMPTS) {
+      return false;
+    }
+    return true;
+  }
+
   private logAutoRetryDecision(job: GatewayJob, task: ScheduledTask): void {
     if (task.state.lastStatus !== TaskStatus.Error) return;
     const lastError = task.state.lastError ?? '';
@@ -2517,11 +2575,16 @@ export class CronJobService {
       evidence: quotaEvidence,
     });
     const errorKey = classifyErrorKey(lastError);
-    const handled = modelUnavailable || rateLimit || contextOverflow || timedOut;
+    // 任何报错兜底（2026-11-11）：判据与钩子共用 isCatchAllModelFallbackEligible，
+    // 但在 model-unavailable / context-overflow 已认领时不再重复计数（谁先认领
+    // 谁接手，reason 里体现的就是那一条）。
+    const anyError = !modelUnavailable && !contextOverflow
+      && this.isCatchAllModelFallbackEligible(job, task);
+    const handled = modelUnavailable || rateLimit || contextOverflow || timedOut || anyError;
     console.log(
       `[CronJobService] job ${job.id} run failed → auto-retry decision: `
       + `handled=${handled} modelUnavailable=${modelUnavailable} rateLimit=${rateLimit} `
-      + `contextOverflow=${contextOverflow} timedOut=${timedOut} `
+      + `contextOverflow=${contextOverflow} timedOut=${timedOut} anyError=${anyError} `
       + `errorKey=${errorKey ?? 'none'} lastErrorReason=${lastErrorReason ?? 'none'} `
       + `lastRunAtMs=${task.state.lastRunAtMs ?? 0} `
       + `lastError="${lastError.replace(/\s+/g, ' ').slice(0, 300)}"`,
@@ -2554,6 +2617,13 @@ export class CronJobService {
    * 只有换一个 contextWindow 更大的候选（引擎那侧的结论也是
    * `suggestedAction=reset_or_new`）。所以调用方必须让它跳过 retry-current
    *（reason 一路传到 main 侧 applyCronModelFallback）。
+   *
+   * 2026-11-11 加第三种 `any-error`（用户拍板：「只要任何报错就给我切换模型，
+   * 重试」）：①② 都不认领、又不落在「换模型救不了」领地（真欠费 / 重启打断 /
+   * 超时重跑额度未用尽）的失败，也走这条出口换模型重跑 —— 排除清单与理由见
+   * isCatchAllModelFallbackEligible。现场正是本分支要堵的洞（诊断包 8d471d3d）：
+   * 上游对 glm-5.1 回 `400 The model glm-5.1 has been offline`，旧判词一个不认，
+   * 任务躺在死模型上到下一个调度周期。
    */
   private maybeAutoRetryModelUnavailable(job: GatewayJob, task: ScheduledTask): void {
     const hook = this.onModelUnavailableFailure;
@@ -2575,8 +2645,20 @@ export class CronJobService {
     // 无所谓；写成两段只为让「它为什么接手」在日志里一眼可辨（reason 会一起打出去）。
     const contextOverflow = !modelUnavailable
       && isScheduledTaskContextOverflowError(lastError);
-    if (!modelUnavailable && !contextOverflow) return;
-    const reason = contextOverflow ? 'context-overflow' as const : 'model-unavailable' as const;
+    // 任何报错兜底（2026-11-11 用户拍板：「只要任何报错就给我切换模型，重试」）：
+    // 前两条都不认领、又不落在「换模型救不了」的领地（真欠费 / 重启打断 / 超时
+    // 重跑额度未用尽，判据与排除理由见 isCatchAllModelFallbackEligible）→ 也接走，
+    // reason=any-error，main 侧据此 forceModelSwitch 直接换模型重跑。本事故的教训
+    // 正是它要堵的洞：上游给「模型下线」换了第三种判词（The model X has been
+    // offline），两条既有判据全哑火，任务躺在死模型上不动（诊断包 8d471d3d）。
+    const anyError = !modelUnavailable && !contextOverflow
+      && this.isCatchAllModelFallbackEligible(job, task);
+    if (!modelUnavailable && !contextOverflow && !anyError) return;
+    const reason = contextOverflow
+      ? 'context-overflow' as const
+      : anyError
+        ? 'any-error' as const
+        : 'model-unavailable' as const;
     // 这里**不**放宽空 model（对比 maybeCheckModelBeforeRun 那一处）：这个钩子
     // 只在任务报了"模型不可用"之后才接手，而空 model 的任务走的是引擎的 auto
     // 路由 —— 那一轮不会报 model not allowed（实机：成语任务被清空后每轮都跑
@@ -2588,8 +2670,8 @@ export class CronJobService {
     if (!modelRef) return;
     // 上下文溢出用**短冷却**：它要的是「换一个候选马上再跑一次」，而换模型本身要
     // 花一轮运行的时间（几十秒）—— 10 分钟那样等下去，用户看到的还是「任务失败
-    // 之后半天没动静」。10 分钟那条保留给模型不可用：那种形态下候选链常要连着
-    // 换好几个，慢一点是刻意的（避免短时间内把任务模型反复改写）。
+    // 之后半天没动静」。10 分钟那条保留给模型不可用**和 any-error**：两种形态下
+    // 候选链都常要连着换好几个，慢一点是刻意的（避免短时间内把任务模型反复改写）。
     const cooldownMs = contextOverflow
       ? CronJobService.CONTEXT_OVERFLOW_RETRY_COOLDOWN_MS
       : CronJobService.MODEL_RETRY_COOLDOWN_MS;

@@ -159,6 +159,17 @@ export async function planCronModelFallback(params: {
    * 不行，自动切换其他模型的啊」）。
    */
   currentModelFailedByContextOverflow?: boolean;
+  /**
+   * **任何报错兜底**（2026-11-11 用户拍板，原话「只要任何报错就给我切换模型，重试」）：
+   * 走「其它钩子都不认领的失败」通道（cronJobService 的 any-error 分支）时传 true ——
+   * 直接跳过 `retry-current` 换模型，不再先拿同一个模型空转一轮。
+   *
+   * 与上面两条「跳过 retry-current」的区别：那两条各有**证实过的**理由（网关明说
+   * 没有这个模型 / 窗口装不下）；本条是用户明确要的行为 —— 失败原因判不出来
+   * （引擎洗过的模板、未知形态），宁可换一个模型马上再跑，也不要躺在原模型上等
+   * 下一轮。代价由 `triedModelIds` 账本兜住：链走完就 give-up，不会无限换。
+   */
+  forceSwitch?: boolean;
 }): Promise<CronModelFallbackPlan> {
   const rawRef = params.currentModelRef?.trim() ?? '';
   const currentId = normalizeModelIdForFailover(rawRef);
@@ -196,6 +207,7 @@ export async function planCronModelFallback(params: {
   if (
     !params.currentModelRejectedUpstream
     && !params.currentModelFailedByContextOverflow
+    && !params.forceSwitch
     && !currentModelUnfit
     && currentId
     && catalog.has(currentId)
