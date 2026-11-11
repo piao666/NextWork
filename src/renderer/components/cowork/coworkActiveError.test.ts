@@ -3,7 +3,7 @@ import { describe, expect, test } from 'vitest';
 import { CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
 import { i18nService } from '../../services/i18n';
 import type { CoworkMessage } from '../../types/cowork';
-import { resolveActiveCoworkError, resolveCoworkErrorGroupDisplay, resolveStaleConversationOnlyErrorIds } from './coworkActiveError';
+import { resolveActiveCoworkError, resolveCoworkErrorGroupDisplay, resolveStaleConversationOnlyErrorIds, resolveSupersededCoworkErrorIds } from './coworkActiveError';
 
 const message = (
   overrides: Pick<CoworkMessage, 'id' | 'type'> & Partial<CoworkMessage>,
@@ -67,6 +67,66 @@ test('尾部是正常回复时不展示', () => {
     message({ id: 'u1', type: 'user', content: '帮我看下这个' }),
     message({ id: 'a1', type: 'assistant', content: '好的，我看完了' }),
   ])).toBeNull();
+});
+
+// 2026-11-11 微信镜像会话现场（会话 931e5b01）：IM 播报型任务的投递产物没有
+// user 唤醒消息分轮 —— 「你好」起的 turn 把后续所有投递条全装在一起，报错与
+// 成功投递交替出现。旧判据「turn 内错误之后跟着成功回复 = 已覆盖」把两条历史
+// 报错全判过时吞掉（数据在库里、界面看不到）。修法两层：① 终局型错误
+// （丢终态/重启打断，run 已死不可能同轮续跑）整族排除在覆盖语义外；② 瞬态
+// 错误（余额/限流，同轮充值续跑形态）加 15 分钟同轮窗 + 按窗收窄吞卡粒度。
+test('IM 播报 turn 内跨轮成功投递不吞历史报错卡', () => {
+  const cronFailure = (id: string, ts: number): CoworkMessage => message({
+    id,
+    type: 'system',
+    content: '本次定时任务运行失败：这一轮没有跑完，也没有任何结果。常见原因是运行过程中应用退出或被重启。',
+    timestamp: ts,
+    metadata: {
+      isError: true,
+      error: '本次定时任务运行失败：这一轮没有跑完，也没有任何结果。常见原因是运行过程中应用退出或被重启。',
+      errorKey: CoworkErrorI18nKey.CronRunNoResult,
+    },
+  });
+  const delivery = (id: string, ts: number): CoworkMessage => message({
+    id,
+    type: 'assistant',
+    content: '## 娱乐热点速递 · 2026-11-11（深夜场）',
+    timestamp: ts,
+  });
+  // 现场形状：一次 user「你好」之后，投递与报错交替，成功投递在最后（20:43）。
+  const items = [
+    message({ id: 'u1', type: 'user', content: '你好', timestamp: 20 * 3_600_000 + 13 * 60_000 }),
+    delivery('a1', 20 * 3_600_000 + 15 * 60_000),
+    cronFailure('e1', 20 * 3_600_000 + 18 * 60_000),   // 20:18 报错
+    delivery('a2', 20 * 3_600_000 + 19 * 60_000),
+    cronFailure('e2', 20 * 3_600_000 + 39 * 60_000),   // 20:39 报错
+    delivery('a3', 20 * 3_600_000 + 43 * 60_000),      // 20:43 成功（新一轮投递）
+  ];
+  // e1（20:18，InterruptedByRestart）与 e2（20:39，NoResult）都是**终局型**错误
+  //（run 已死，不存在同轮续跑）—— 无论后面跟着哪条成功投递、隔多久，都不该被
+  // 判 superseded 吞掉；历史报错卡照常渲染。
+  const superseded = resolveSupersededCoworkErrorIds(items);
+  expect(superseded.has('e1')).toBe(false); // 终局型历史报错必须保留
+  expect(superseded.has('e2')).toBe(false); // 终局型最新报错同样不被后续成功投递吞
+  expect(superseded.size).toBe(0);
+});
+
+// 反向钉住：同轮内「充值后跑成了」的原语义不能被这次修复破坏 —— 错误后 1 分钟内
+// 紧跟成功回复（run 内重试成功形态），照旧判覆盖。
+test('同轮内错误后紧跟成功回复仍判覆盖（充值后跑成形态保留）', () => {
+  const items = [
+    message({ id: 'u1', type: 'user', content: '帮我看下', timestamp: 0 }),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: '余额不足',
+      timestamp: 60_000,
+      metadata: { isError: true, error: '余额不足', errorKey: CoworkErrorI18nKey.InsufficientBalance },
+    }),
+    message({ id: 'a1', type: 'assistant', content: '这次成功了', timestamp: 90_000 }),
+  ];
+  const superseded = resolveSupersededCoworkErrorIds(items);
+  expect(superseded.has('e1')).toBe(true);
 });
 
 // 2026-11-11 用户拍板（二次收敛）：**只看报错是不是最新的**。报错之后用户又发了

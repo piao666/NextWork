@@ -1219,15 +1219,57 @@ const isSupersedableCoworkError = (message: CoworkMessage): boolean => (
   isCoworkErrorBearingMessage(message) && !isConversationOnlyError(message)
 );
 
+/**
+ * 「这一轮 run 已经死了」的错误族 —— **不存在**「同轮后来跑成了」的可能。
+ *
+ * CronRunNoResult（丢终态：客户端等满追踪窗口也没等到结局）与
+ * CronRunInterruptedByRestart（应用重启把 run 打断）都是 run 的**终局**：
+ * run 死了引擎不会再续跑它，错误之后出现的成功正文必然属于**另一个 run**
+ * （下一次调度/手动重试）。它们不参与 superseded 判定 —— 否则 IM 播报型镜像
+ * 会话里（没有 user 唤醒消息分轮，报错与投递交替在同一 turn），任何一条后续
+ * 成功投递都会把历史报错判成「已被覆盖」整组吞掉：数据在库里、界面上一张卡
+ * 都看不到（2026-11-11 微信镜像会话 931e5b01 现场，用户原话「好像被过滤了」）。
+ *
+ * 与瞬态错误（余额不足/限流）的分工：那几类在同轮内充值/恢复后引擎**确实会**
+ * 续跑并产出最终回复（2026-09-28 欠费续跑现场），superseded 语义对它们成立。
+ */
+const TERMINAL_RUN_ERROR_KEYS: ReadonlySet<string> = new Set<string>([
+  CoworkErrorI18nKey.CronRunNoResult,
+  CoworkErrorI18nKey.CronRunInterruptedByRestart,
+]);
+
+const isTerminalRunError = (message: CoworkMessage): boolean => {
+  const key = message.metadata?.errorKey;
+  return typeof key === 'string' && TERMINAL_RUN_ERROR_KEYS.has(key);
+};
+
+const isSupersedeEligibleError = (message: CoworkMessage): boolean => (
+  isSupersedableCoworkError(message) && !isTerminalRunError(message)
+);
+
+/**
+ * 「覆盖信号（同轮成功正文）与错误的间隔」仍算同一轮 run 的窗宽。
+ *
+ * 取 15 分钟（与 scheduledTasks/utils.ts 的 RUNNING_STALE_MS、messageDisplayUtils
+ * 的 CRON_RUN_ANCHOR_MAX_DRIFT_MS 同量级口径）：run 内重试/续跑成功（欠费充值后
+ * 引擎接着跑，2026-09-28 现场）间隔在秒级到分钟级；任何两个调度周期之间至少
+ * 隔 15 分钟（每 15 分钟跑一次的任务已是最小刻度）。窗宽取在两者之间，才能把「同轮跑成了」与
+ * 「新一轮的成功投递」分开。判据用途与边界见 resolveSupersededCoworkErrorIds
+ * 里 2026-11-11 的现场注释。
+ */
+const SUPERSEDED_SAME_RUN_WINDOW_MS = 15 * 60 * 1000;
+
 export const resolveSupersededCoworkErrorIds = (
   messages: readonly CoworkMessage[],
 ): ReadonlySet<string> => {
-  const group = messages.filter(isSupersedableCoworkError);
+  // 终局型错误（run 已死：丢终态/重启打断）排除在覆盖语义之外 —— run 不会续跑，
+  // 后续成功必属另一轮（判据与现场见 isTerminalRunError 的注释）。
+  const group = messages.filter(isSupersedeEligibleError);
   if (group.length === 0) return EMPTY_ERROR_ID_SET;
 
   let lastErrorIndex = -1;
   for (let index = messages.length - 1; index >= 0; index -= 1) {
-    if (isSupersedableCoworkError(messages[index])) {
+    if (isSupersedeEligibleError(messages[index])) {
       lastErrorIndex = index;
       break;
     }
@@ -1237,7 +1279,43 @@ export const resolveSupersededCoworkErrorIds = (
     const message = messages[index];
     if (message.type !== 'assistant' || message.metadata?.isThinking === true) continue;
     if (isCoworkErrorBearingMessage(message) || !hasText(message.content)) continue;
-    return new Set(group.map(entry => entry.id));
+    // [2026-11-11 微信镜像会话 931e5b01 实锤] 「覆盖信号必须与错误同轮」这道闸
+    // 原先不存在，IM 播报型（announce）任务会把它整个踩穿：这类镜像会话没有 user
+    // 唤醒消息分轮 —— 一次 user「你好」起的 turn 把后续**所有**投递产物装在一起，
+    // 报错与成功投递按调度周期交替（20:18 报错 → 20:19 投递 → 20:39 报错 →
+    // 20:43 投递）。旧判据按「位置」不按「轮」，20:43 那条成功投递把 20:18 与
+    // 20:39 两条报错全判成 superseded 整组吞掉 —— 数据在库里（两条 system 行
+    // 完好）、界面上却一张卡都看不到（用户原话：「好像被过滤了，你看都在这里了」）。
+    // 而 20:43 那条投递讲的是**更晚一轮 run** 的结局，不是「同一轮里充值后跑成了」
+    // —— 原语义（2026-09-28 欠费后同轮续跑成功）根本不覆盖这种形状。
+    //
+    // 修法：覆盖信号与错误之间的间隔必须仍在「一轮 run」的量级内 —— 同轮重试
+    // 成功（含欠费充值后引擎续跑）间隔秒级到分钟级，而调度周期最小是分钟级
+    // （每 15 分钟一次的任务两轮至少隔 15 分钟）。这里取 15 分钟窗（与 RUNNING_STALE_MS、
+    // CRON_RUN_ANCHOR_MAX_DRIFT_MS 同量级口径）：错误之后 15 分钟内出现成功
+    // 正文才可能是同轮覆盖；更晚的成功属于新一轮，历史报错照常渲染卡片。
+    // timestamp 缺失/非法时无法判轮，保守起见**不吞**（宁多展示一张历史卡，
+    // 不可让真实报错凭空消失）。
+    const lastErrorTimestamp = messages[lastErrorIndex].timestamp;
+    const supersederTimestamp = message.timestamp;
+    const sameRunWindow = typeof lastErrorTimestamp === 'number'
+      && typeof supersederTimestamp === 'number'
+      && Number.isFinite(lastErrorTimestamp)
+      && Number.isFinite(supersederTimestamp)
+      && supersederTimestamp - lastErrorTimestamp <= SUPERSEDED_SAME_RUN_WINDOW_MS;
+    if (!sameRunWindow) {
+      return EMPTY_ERROR_ID_SET;
+    }
+    // 吞卡粒度同样按窗收窄（同一个现场的另一半）：覆盖信号只覆盖**与它同窗**
+    // 的错误；组里更早、隔着调度周期的报错属于更早的轮，照常渲染。整组吞的
+    // 旧形态只在「组内全部错误都在窗内」（原语义：同一轮里连落的几条错误）
+    // 时才成立 —— 用窗过滤代替全组 map，正好保住那一形态。
+    const superseded = group
+      .filter(entry => typeof entry.timestamp === 'number'
+        && Number.isFinite(entry.timestamp)
+        && supersederTimestamp - entry.timestamp <= SUPERSEDED_SAME_RUN_WINDOW_MS)
+      .map(entry => entry.id);
+    return superseded.length > 0 ? new Set(superseded) : EMPTY_ERROR_ID_SET;
   }
   return EMPTY_ERROR_ID_SET;
 };
