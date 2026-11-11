@@ -360,7 +360,12 @@ export function dedupeConversationMappings<T extends { imConversationId: string;
   for (const mapping of mappings) {
     const parsed = parseImConversationId(mapping.imConversationId);
     if (parsed.peerId.toLowerCase().endsWith(':heartbeat')) continue;
-    const key = `${mapping.agentId ?? ''}:${parsed.peerKind ?? ''}:${parsed.peerId.toLowerCase()}`;
+    // Dedupe by delivery target (peer kind + peer id) only — the outbound
+    // target carries no agent dimension, so rows for the same peer under
+    // different agent bindings (main binding / active twin / history) must
+    // collapse to one option. Input is sorted by lastActiveAt DESC; the most
+    // recent row wins, so its coworkSessionId is the one surfaced.
+    const key = `${parsed.peerKind ?? ''}:${parsed.peerId.toLowerCase()}`;
     if (seen.has(key)) continue;
     seen.add(key);
     result.push(mapping);
