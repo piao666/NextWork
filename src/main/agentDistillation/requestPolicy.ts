@@ -6,6 +6,7 @@ export function modelRequestThinking(providerName: string | undefined, modelId: 
   if (providerName !== ProviderName.LobsteraiServer || apiType !== ApiFormat.OpenAI) return {};
   if (/^deepseek-v4(?:\.\d+)*(?:-|$)/i.test(modelId)) return { thinking: { type: 'disabled' } };
   if (/^glm-5\.3$/i.test(modelId)) return { thinking: { type: 'enabled' }, reasoning_effort: 'low' };
+  if (/^kimi-k3$/i.test(modelId)) return { reasoning_effort: 'minimal' };
   return {};
 }
 
@@ -14,7 +15,7 @@ export function modelRequestMaximumOutputTokens(providerName: string | undefined
   const fallback = knownReasoningModel ? DistillationLimits.ResolvedOutputTokens : DistillationLimits.ModelOutputTokens;
   const maximum = configuredMaximum !== undefined && Number.isFinite(configuredMaximum) && configuredMaximum >= 1
     ? Math.floor(configuredMaximum) : fallback;
-  return Math.min(DistillationLimits.ResolvedOutputTokens, maximum);
+  return maximum;
 }
 
 export function modelRequestTimeoutMs(extractionKey?: ExtractionKey, stage?: DistillationStage): number {

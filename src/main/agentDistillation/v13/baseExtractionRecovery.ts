@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { ExtractionKey, skillSchema, sliceSchemas, V13Limits } from '../../../shared/agentDistillation/v13';
 import { checkCancelled, InvalidModelJsonError, TruncatedModelOutputError } from '../errors';
 import { type EvidenceInput, normalizeExtractionEvidence, validateExtractionEvidence } from './evidence';
+import { extractionFragmentRules } from './extractionRequest';
 import { runPrompt } from './model';
 import { prepareReferenceFields } from './sourceReferences';
 import { parseModelJson } from './structuredRepair';
@@ -15,9 +16,11 @@ export interface BaseExtractionRecoveryCheckpoint {
   parts: Record<string, unknown>;
 }
 
-const recoveryPolicy = 'base-extraction-parts-v1';
-const skillPlanSchema = z.array(skillSchema.pick({ id: true, name: true, description: true })).max(V13Limits.Skills)
+const recoveryPolicy = 'base-extraction-parts-v2';
+const skillPlanEntrySchema = skillSchema.pick({ id: true, name: true, description: true });
+const skillPlanSchema = z.array(skillPlanEntrySchema).max(V13Limits.Skills)
   .refine(skills => new Set(skills.map(skill => skill.id)).size === skills.length, 'Duplicate skill IDs');
+const skillPlanInstructions = '只列出原始输入有依据的技能清单，每项仅含 id、name、description，不展开步骤；清单覆盖全部有依据的任务，不因后续分段而增加、删除或合并技能。';
 const fragmentInstructions = '本次是基础提取的分段恢复，不是重新定义员工。保留原始输入、字段语义、全部业务条件和来源约束。只提取 extractionPart 指定的栏目或单个技能，不输出其他栏目；不要复制整份 schema 或推理过程。分段输出必须是完整 JSON，不能用空值、空数组或删掉限制来绕过长度上限。原始输入没有依据的内容仍保持原有空值规则，不编造技能。';
 
 function canSplit(error: unknown): boolean {
@@ -67,7 +70,7 @@ export async function extractBaseWithRecovery<Result>(options: {
     const result = await runPrompt({ ...request, initialCandidate: undefined, initialFeedback: undefined,
       structuredRepair: false, stopAtOutputLimit: true,
       prompt: `${request.prompt}\n\n${fragmentInstructions}`,
-      schema: `${request.schema ?? ''}\n\n本次只返回下列分段 schema，覆盖原完整切片的输出形状；原证据与业务约束继续有效：\n${JSON.stringify(z.toJSONSchema(envelope, { unrepresentable: 'any' }))}`,
+      schema: `${extractionFragmentRules(request.schema ?? '', key)}\n\n本次只返回下列分段 schema，覆盖原完整切片的输出形状；原证据与业务约束继续有效：\n${JSON.stringify(z.toJSONSchema(envelope, { unrepresentable: 'any' }))}`,
       variables: { ...request.variables, extractionPart: { path: location, context } },
       onValidationError: feedback => request.onValidationError?.({ ...feedback, detail: `[${location}] ${feedback.detail}` }),
       validate: text => {
@@ -104,8 +107,30 @@ export async function extractBaseWithRecovery<Result>(options: {
 
   let slice: unknown;
   if (key === ExtractionKey.Skills) {
-    const plan = await ask(skillPlanSchema, 'skills.plan', 'skills',
-      '只列出原始输入有依据的技能清单，每项仅含 id、name、description，不展开步骤；清单覆盖全部有依据的任务，不因后续分段而增加、删除或合并技能。') as z.infer<typeof skillPlanSchema>;
+    let plan = Object.hasOwn(checkpoint.parts, 'skills.plan')
+      ? parse(skillPlanSchema, checkpoint.parts['skills.plan'], 'skills') as z.infer<typeof skillPlanSchema> : undefined;
+    if (!plan && !checkpoint.split.includes('skills.plan')) {
+      try { plan = await ask(skillPlanSchema, 'skills.plan', 'skills', skillPlanInstructions) as z.infer<typeof skillPlanSchema>; }
+      catch (error) {
+        if (!canSplit(error)) throw error;
+        markSplit('skills.plan');
+      }
+    }
+    if (!plan) {
+      const count = await ask(z.number().int().min(0).max(V13Limits.Skills), 'skills.plan.count', 'skills',
+        `${skillPlanInstructions} 本次只统计技能数量，value 为整数，不输出清单或解释；原始输入无可提取任务时才允许为0。`) as number;
+      plan = [];
+      for (let index = 0; index < count; index += 1) {
+        const id = `skill-${String(index + 1).padStart(2, '0')}`;
+        const entry = await recover(skillPlanEntrySchema.extend({ id: z.literal(id) }), `skills.plan.${index}`, `skills[${index}]`, {
+          instruction: skillPlanInstructions, total: count, index, id, previousSkills: plan,
+        });
+        plan.push(entry as z.infer<typeof skillPlanEntrySchema>);
+      }
+      plan = parse(skillPlanSchema, plan, 'skills') as z.infer<typeof skillPlanSchema>;
+      checkpoint.parts['skills.plan'] = plan;
+      save();
+    }
     const skills: unknown[] = [];
     for (const [index, entry] of plan.entries()) {
       const fixedSchema = skillSchema.extend({ id: z.literal(entry.id) });
