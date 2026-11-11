@@ -17,6 +17,7 @@ import { dedupeArtifactsForDisplay } from '../../services/artifactParser';
 import {
   classifyRateLimitDetail,
   hasCoworkBalanceEvidence,
+  isEngineFailureFallbackText,
   localizeEngineFallbackAssistantText,
   resolveFriendlyCoworkErrorText,
 } from '../../services/coworkErrorDisplay';
@@ -243,15 +244,12 @@ const getSystemMessageErrorKey = (message: CoworkMessage, content: string): stri
 /**
  * 余额横幅的 key 判据 = 「余额不足，找管理员充值」这一族。
  *
- * 2026-10-13 补进 `InsufficientBalance`：`1f1ce103a` 已把这一族的译文统一成同一句
- * 「当前余额不足，请企业管理员充值后继续使用」，`coworkActiveError` 的
- * `RECHARGE_ERROR_KEYS` 也一直把三个 key 当同一族（都走「找管理员/充值」动作），
- * 只有这里漏了一个。同一天主进程改成直传真实 key（不再从文案反推）之后，
- * 原本被反推伪装成 QuotaExhausted 的那些出口会如实落 InsufficientBalance ——
- * 判据不跟着补齐，横幅又会消失。
+ * 2026-11-11 二次收敛后的定位：**历史轮**的余额报错在消息流里渲染这条横幅（报错
+ * 是最新的时候由输入框上方的 warning 接管、不在流内，见 renderSystemMessage 顶部
+ * 注释与 renderConversationItem 的 suppressedMessageIds）；系统级报错不受影响。
  *
  * ⚠️ 调用方必须再拿 `classifyRateLimitDetail` 复核一遍：errorDetail 里的 429 /
- * 限流是硬证据，压过 key（见下面两处 call site）。
+ * 限流是硬证据，压过 key（见下面 call site）。
  */
 const isCreditQuotaExhaustedKey = (key: string | null): boolean => (
   key === CoworkErrorI18nKey.QuotaExhausted
@@ -260,7 +258,7 @@ const isCreditQuotaExhaustedKey = (key: string | null): boolean => (
 );
 
 /**
- * 余额用完时的会话内提示条。
+ * 余额用完时的会话内提示条（历史轮报错的流内形态）。
  *
  * **没有「去购买」按钮**（2026-10-12 用户拍板）：企业账号的余额由管理员充值，
  * 员工自己点了也买不了 —— 原先那颗按钮指向 portal 的定价页，文案还写着
@@ -766,11 +764,17 @@ const AssistantTurnBlock: React.FC<{
    *
    * 2026-11-07 现场（诊断包 定时 小妙招分享 0c3b20f5 等三个任务）：任务跑着时用户
    * 退出并重启应用，本轮落的是 `CronRunNoResult`「这一轮没有跑完，也没有任何
-   * 结果」。这条 key 在 CONVERSATION_ONLY_ERROR_KEYS 里 —— 它**不进错误条**
+   * 结果」。这条 key 当时在 CONVERSATION_ONLY_ERROR_KEYS 里 —— 它**不进错误条**
    * （错误条那颗「重试」会重跑整个任务，与「应用被关掉」毫无关系），于是
    * `suppressFailureActivity`（= Boolean(activeError)）为假；这一轮又没吐正文，
    * `hasAssistantOutput` 也为假 —— 两条收掉来路都不成立，界面上就是「系统消息卡
    * 说没跑完」+ 紧跟一行红叉「任务执行失败」，用户读成「报错里多了一句失败」。
+   *
+   * 2026-11-11 更新：CronRunNoResult 已移出 CONVERSATION_ONLY_ERROR_KEYS
+   * （用户拍板「只看报错是不是最新的」）—— 它最新的那条现在上抬 warning，
+   * 失败行改由 suppressFailureActivity 收掉，不再走这条来路；这条来路继续服务
+   * 剩下的「告知」族（限流/超时预算用尽、投递渠道未启用、暂停告知）——它们仍然
+   * 不进错误条，suppressFailureActivity 为假，需要第三条来路。
    *
    * 判据只认**本轮真的渲染出来**的那条告知：被后续错误取代（stale）或整组被
    * 成功回复覆盖（superseded）的都不算 —— 那种情况另有更新的消息负责讲清现状，
@@ -899,16 +903,47 @@ const AssistantTurnBlock: React.FC<{
       )}
     </button>
   ) : null;
+  // 本轮有没有「真因 system 错误条」——客户端 settle 落库的那条（余额不足 / 限流 /
+  // 超时…，metadata 带 error / isError）。引擎在失败轮还会把兜底文案（"The agent
+  // run failed before producing a reply." 等）作为**普通 assistant 消息**写进转录，
+  // 两者常在同轮并存（2026-11-11 诗词分享现场：system「当前余额不足」+ assistant
+  // 兜底条，对话窗口的 warning 按 errorGroup 取真因说「余额不足」，运行历史弹窗
+  // 直接渲染消息却把兜底条归一成「模型这一轮没有生成回复」——同一个失败两句话）。
+  // 判据与 coworkActiveError.isCoworkErrorBearingMessage 的 system 半边同源，这里
+  // 只认 system（真因卡由 renderSystemMessage 渲染），不把 assistant 兜底条自身算进来。
+  const turnHasErrorBearingSystemMessage = useMemo(() => (
+    turn.assistantItems.some((item) => {
+      if (!('message' in item)) return false;
+      const message = item.message;
+      return message.type === 'system'
+        && (message.metadata?.isError === true || hasText(message.metadata?.error));
+    })
+  ), [turn.assistantItems]);
   // 思考项不再从渲染列表里剔除：它按原顺序逐条成块、跟在它对应的步骤附近
   // （2026-10-19 用户要求还回 09-24 之前的逐条形态）。只丢掉内容为空的思考项 ——
   // 它渲染出来只是一行没有正文的「深度思考」，还会把前后两段工具调用切成两组。
+  // 另外丢掉「与真因错误卡并存的引擎兜底 assistant 条」：错误一轮只说一次，以
+  // settle 落库的真因为准（上面那段注释的修法）。没有真因卡的轮子照旧渲染兜底条
+  // ——那种轮里它是唯一的错误信息，不能把话说没。
   const renderItems = useMemo(
-    () => consolidatedItems.filter((item) => !(
-      item.type === 'assistant'
-      && item.message.metadata?.isThinking === true
-      && !hasText(item.message.content)
-    )),
-    [consolidatedItems],
+    () => consolidatedItems.filter((item) => {
+      if (
+        item.type === 'assistant'
+        && item.message.metadata?.isThinking === true
+        && !hasText(item.message.content)
+      ) {
+        return false;
+      }
+      if (
+        turnHasErrorBearingSystemMessage
+        && item.type === 'assistant'
+        && isEngineFailureFallbackText(item.message.content)
+      ) {
+        return false;
+      }
+      return true;
+    }),
+    [consolidatedItems, turnHasErrorBearingSystemMessage],
   );
   // 思考项不参与活动分组：并进组里会被组头收起来，得展开两层才看得到那一段思考，
   // 「每段思考跟在它对应的步骤附近」就没了。它自己成一个 chunk，穿插在组之间。
@@ -1012,6 +1047,16 @@ const AssistantTurnBlock: React.FC<{
     // shouldHideContextCompactionMessage）：压缩成没成是引擎的事，用户手里没有动作可做，
     // 2026-10-15 用户口径「这块其他的报错不要展示」。
     if (shouldHideContextCompactionMessage(message)) return null;
+    // 2026-11-11 用户拍板（二次收敛，**只看报错是不是最新的**）：
+    //   - 报错是会话里最新的（尾部之后没有新的 user 消息 / 成功回复）→ 由输入框
+    //     上方的 warning（CoworkModelErrorNotice）承接，消息流里不再渲染 —— 这条
+    //     收敛由 renderConversationItem 的 suppressedMessageIds（= activeError 接管
+    //     的那组 id）完成，**不在这里整条判**。
+    //   - 报错已属于历史（对话已推进）→ warning 收掉，报错在这里照常渲染卡片
+    //     （红卡 / 灰卡 / 余额横幅，见下面各分支）—— 历史报错不能再挂 warning，
+    //     否则新对话会被旧报错拦在输入框上方。
+    // 系统级报错（引擎启动 / 网关 / 基础设施，isSystemLevelCoworkError）无论新旧都
+    // 不上抬 warning，一律在这里渲染卡片。
     // 本轮的报错走整组收敛的判词与详情源，与输入框上方的 warning 条同源
     //（`turnErrorDisplay` 与 `resolveActiveCoworkError` 共用一套判据）。
     const groupError = turnErrorDisplay && isCoworkErrorBearingMessage(message)

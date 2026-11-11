@@ -12,6 +12,10 @@ import type { CoworkMessage } from '../../types/cowork';
 import AssistantTurnBlock, { ActivityIndicator } from './AssistantTurnBlock';
 import type { ConversationTurn } from './messageDisplayUtils';
 
+// 2026-11-11 用户拍板（二次收敛，只看报错是不是最新的）：余额族报错是**历史**时
+//（本用例：不传 suppressedMessageIds = 没被 warning 接管 = 对话已推进）在消息流里
+// 照常渲染横幅，postpaid 只换文案不改结构；被 warning 接管（报错是最新一条、
+// suppressedMessageIds 覆盖它）时才整条不渲染 —— 见下面那组对拍用例。
 test.each([
   CoworkErrorI18nKey.InsufficientBalance,
   CoworkErrorI18nKey.EnterpriseInsufficientBalance,
@@ -40,6 +44,35 @@ test.each([
   expect(postpaid).toBe(prepaid
     .replace(i18nService.t('coworkErrorEnterpriseInsufficientBalance'), i18nService.t('coworkErrorEnterpriseInsufficientCredit'))
     .replace(i18nService.t('coworkCreditQuotaBannerDescription'), i18nService.t('coworkEnterpriseCreditBannerDescription')));
+});
+
+// 2026-11-11 拍板的对拍面：报错是**最新**一条（被输入框上方的 warning 接管，
+// suppressedMessageIds 覆盖它）→ 消息流里整条不渲染，余额文案只出现在 warning 上。
+test.each([
+  CoworkErrorI18nKey.InsufficientBalance,
+  CoworkErrorI18nKey.QuotaExhausted,
+  CoworkErrorI18nKey.FreeQuotaExhausted,
+])('suppressed %s renders nothing in the conversation flow when taken over by the warning bar', content => {
+  const systemMessage: CoworkMessage = {
+    id: 'payment-error',
+    type: 'system',
+    content,
+    timestamp: 1,
+    metadata: { isError: true },
+  };
+  const turn: ConversationTurn = {
+    id: 'payment-turn',
+    userMessage: null,
+    assistantItems: [{ type: 'system', message: systemMessage }],
+  };
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+    turn,
+    suppressedMessageIds: new Set(['payment-error']),
+  }));
+
+  expect(html).not.toContain('充值');
+  expect(html).not.toContain(i18nService.t('coworkCreditQuotaBannerTitle'));
+  expect(html).not.toContain(i18nService.t('coworkErrorEnterpriseInsufficientBalance'));
 });
 
 // 2026-10-26：流式轮次里的思考块也默认收起（原先恒展开，用户反馈「对话过程中
@@ -305,6 +338,8 @@ test('ordinary non-error system notices keep the hint icon', () => {
 // 为空」）走，而主进程多数错误出口（cron 失败、限流/超时预算用尽、投递未送达、丢终态）
 // 落库带友好文案 → 真实失败渲染成灰提示卡，与中性通知无差别。判据改与错误条同源：
 // isCoworkErrorBearingMessage（metadata.isError 或 metadata.error）。
+// 2026-11-11 二次收敛后语义不变：**历史**报错（未被 warning 接管）在对话流里照
+// 错误样式渲染；被接管（suppressedMessageIds 覆盖）才整条不渲染（见下面的对拍）。
 test('error-bearing system messages render the error style even when they carry content', () => {
   const copy = i18nService.t('coworkErrorModelRequestFailed');
   const mk = (id: string, content: string): CoworkMessage => ({
@@ -324,6 +359,30 @@ test('error-bearing system messages render the error style even when they carry 
     expect(html).toContain('text-red-500');
     expect(html).not.toContain('icon-NC_icon_tishiL');
     expect(html).not.toContain('icon-NC_icon_tianjiawancheng');
+  }
+});
+
+// 2026-11-11 拍板的对拍：同样的两形态，报错是**最新**一条（被输入框上方的 warning
+// 接管、suppressedMessageIds 覆盖它）→ 对话流里一个字符都不落。
+test('suppressed error messages render nothing in the flow when taken over by the warning bar', () => {
+  const copy = i18nService.t('coworkErrorModelRequestFailed');
+  const mk = (id: string, content: string): CoworkMessage => ({
+    id,
+    type: 'system',
+    content,
+    timestamp: 1,
+    metadata: { error: copy, errorKey: CoworkErrorI18nKey.ModelRequestFailed, cronJobId: 'job-1' },
+  });
+  const render = (msg: CoworkMessage) => renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+    turn: { id: `turn-${msg.id}`, userMessage: null, assistantItems: [{ type: 'system', message: msg }] },
+    suppressedMessageIds: new Set([msg.id]),
+  }));
+
+  for (const msg of [mk('err-sup-with-copy', copy), mk('err-sup-empty', '')]) {
+    const html = render(msg);
+    expect(html).not.toContain('icon-ico_error');
+    expect(html).not.toContain('icon-NC_icon_tishiL');
+    expect(html).not.toContain(copy);
   }
 });
 
@@ -448,11 +507,16 @@ test('process toggle requires headerAgent — the entry vanishes without it', ()
 
 // 2026-11-07（诊断包 定时 小妙招分享 0c3b20f5 / 分享一首古诗 2e712cff / 英语口语，
 // 用户操作：任务正在跑时退出并重启 NextWork）：本轮落的是 CronRunNoResult
-// 「这一轮没有跑完，也没有任何结果」。这条 key 在 CONVERSATION_ONLY_ERROR_KEYS 里，
-// 不进错误条 → suppressFailureActivity（= Boolean(activeError)）为假；这一轮又没吐
-// 正文 → hasAssistantOutput 为假。两条收掉失败行的来路都不成立，界面上就是「系统
-// 消息说没跑完」+ 紧跟一行红叉「任务执行失败」，用户读成「报错里多了一句失败」
-// （诉求一）。turnHasCronFailureNotice 作为第三条来路把它收掉。
+// 「这一轮没有跑完，也没有任何结果」。这条 key 当时在 CONVERSATION_ONLY_ERROR_KEYS
+// 里，不进错误条 → suppressFailureActivity（= Boolean(activeError)）为假；这一轮
+// 又没吐正文 → hasAssistantOutput 为假。两条收掉失败行的来路都不成立，界面上就是
+// 「系统消息说没跑完」+ 紧跟一行红叉「任务执行失败」，用户读成「报错里多了一句
+// 失败」（诉求一）。turnHasCronFailureNotice 作为第三条来路把它收掉。
+//
+// 2026-11-11 更新：CronRunNoResult 已移出 CONVERSATION_ONLY_ERROR_KEYS（用户拍板
+// 「只看报错是不是最新的」）—— 它最新的那条上抬 warning，失败行由
+// suppressFailureActivity 收掉；下面的用例换用仍在集合内的
+// CronDeliveryTargetUnavailable 钉住 turnHasCronFailureNotice 这条来路。
 const cronDroppedEntries: CoworkActivityTimelineEntry[] = [{
   sessionId: 'session-1',
   runId: 'run-1',
@@ -473,16 +537,16 @@ const renderWithEntry = (
 }));
 
 test('a conversation-only cron failure notice suppresses the 任务执行失败 row', () => {
-  const copy = i18nService.t('coworkErrorCronRunNoResult');
+  const copy = i18nService.t('coworkErrorCronDeliveryTargetUnavailable');
   const html = renderWithEntry([{
-    id: 'cron-no-result',
+    id: 'cron-delivery-unavailable',
     type: 'system',
     content: copy,
     timestamp: 2000,
-    metadata: { error: copy, errorKey: CoworkErrorI18nKey.CronRunNoResult, cronJobId: 'job-1' },
+    metadata: { error: copy, errorKey: CoworkErrorI18nKey.CronDeliveryTargetUnavailable, cronJobId: 'job-1' },
   }]);
 
-  // 告知本身照常显示（用户要看到「没跑完」这句），只是底部那行重复的失败不再占位。
+  // 告知本身照常显示（用户要看到「没送达」这句），只是底部那行重复的失败不再占位。
   expect(html).toContain(copy);
   expect(html).not.toContain('任务执行失败');
 });
@@ -504,15 +568,15 @@ test('a non conversation-only error keeps the 任务执行失败 row', () => {
 test('a stale conversation-only notice no longer suppresses the 任务执行失败 row', () => {
   // 被背靠背的后续错误取代（staleConversationOnlyErrorIds）：那条告知本身不再渲染，
   // 失败痕迹不能跟着一起被抹掉 —— 否则「报了两遍」换成「一句都不说」。
-  const oldCopy = i18nService.t('coworkErrorCronRunNoResult');
+  const oldCopy = i18nService.t('coworkErrorCronDeliveryTargetUnavailable');
   const newCopy = i18nService.t('coworkErrorCronModelPreflightSkipped');
   const html = renderWithEntry([
     {
-      id: 'cron-no-result-stale',
+      id: 'cron-delivery-stale',
       type: 'system',
       content: oldCopy,
       timestamp: 2000,
-      metadata: { error: oldCopy, errorKey: CoworkErrorI18nKey.CronRunNoResult, cronJobId: 'job-1' },
+      metadata: { error: oldCopy, errorKey: CoworkErrorI18nKey.CronDeliveryTargetUnavailable, cronJobId: 'job-1' },
     },
     {
       id: 'cron-preflight-skipped',
@@ -526,4 +590,82 @@ test('a stale conversation-only notice no longer suppresses the 任务执行失�
   expect(html).not.toContain(oldCopy);
   expect(html).toContain(newCopy);
   expect(html).toContain('任务执行失败');
+});
+
+// ---------------------------------------------------------------------------
+// 2026-11-11 诗词分享现场（诊断包 不一致-20261111-164633，job 658b40da）：同一轮
+// 失败落了两条消息 —— settle 落库的 system 错误卡（真因：coworkErrorInsufficientBalance
+// 「当前余额不足」）+ 引擎写进转录的兜底 assistant 条（"The agent run failed before
+// producing a reply."，普通 assistant 消息）。对话窗口的 warning 按 errorGroup 取
+// 最具体的真因说「余额不足」；运行历史弹窗直接渲染消息，把兜底条经
+// localizeEngineFallbackAssistantText 归一成「模型这一轮没有生成回复」—— 同一个
+// 失败两句话。修法：本轮已有真因 system 错误卡时，兜底 assistant 条不再渲染
+//（错误一轮只说一次，以真因为准）；没有真因卡的轮照旧渲染兜底条 —— 那种轮里
+// 它是唯一的错误信息。
+// ---------------------------------------------------------------------------
+
+test('an engine fallback assistant row yields to the settled system error card in the same turn', () => {
+  const balanceCopy = i18nService.t('coworkErrorInsufficientBalance');
+  const turn: ConversationTurn = {
+    id: 'turn-dual-error',
+    userMessage: { id: 'user-1', type: 'user', content: '[cron:job-gushi] 每次分享一首古诗', timestamp: 1000 },
+    assistantItems: [
+      {
+        type: 'system',
+        message: {
+          id: 'system-balance',
+          type: 'system',
+          content: balanceCopy,
+          timestamp: 2000,
+          metadata: {
+            error: balanceCopy,
+            errorKey: CoworkErrorI18nKey.InsufficientBalance,
+            cronJobId: 'job-gushi',
+          },
+        },
+      },
+      {
+        type: 'assistant',
+        message: {
+          id: 'assistant-fallback',
+          type: 'assistant',
+          content: 'The agent run failed before producing a reply.',
+          timestamp: 3000,
+          metadata: { isStreaming: false, isFinal: true },
+        },
+      },
+    ],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
+
+  // 真因照常说。
+  expect(html).toContain(balanceCopy);
+  // 兜底条不再以「模型这一轮没有生成回复」的说法出现 —— 同一失败不两说。
+  expect(html).not.toContain(i18nService.t('coworkErrorModelNoVisibleReply'));
+  expect(html).not.toContain('The agent run failed before producing a reply');
+});
+
+test('the engine fallback assistant row still renders when no settled error card exists', () => {
+  const turn: ConversationTurn = {
+    id: 'turn-fallback-only',
+    userMessage: { id: 'user-1', type: 'user', content: '跑一轮', timestamp: 1000 },
+    assistantItems: [
+      {
+        type: 'assistant',
+        message: {
+          id: 'assistant-fallback-only',
+          type: 'assistant',
+          content: 'The agent run failed before producing a reply.',
+          timestamp: 2000,
+          metadata: { isStreaming: false, isFinal: true },
+        },
+      },
+    ],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
+
+  // 兜底条是这一轮唯一的错误信息，照旧归一成 noVisibleReply 文案。
+  expect(html).toContain(i18nService.t('coworkErrorModelNoVisibleReply'));
 });

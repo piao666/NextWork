@@ -36,8 +36,13 @@ import {
 } from './constants';
 import { isScheduledTaskContextOverflowError } from './contextOverflowFailure';
 import { resolveTaskDisplayName } from './displayName';
+import {
+  clearDroppedRun,
+  type DroppedRunLedgerEntry,
+  listAllDroppedRuns,
+  listDroppedRuns,
+} from './droppedRunLedger';
 import { clearModelSwitch, readModelSwitch, writeModelSwitch } from './modelSwitchLedger';
-import { listDroppedRuns, listAllDroppedRuns, clearDroppedRun, type DroppedRunLedgerEntry } from './droppedRunLedger';
 import { isScheduledTaskModelUnavailableError } from './modelUnavailable';
 import { isScheduledTaskRateLimitError } from './rateLimitFailure';
 import { createRunFilter } from './runFilter';
@@ -1122,6 +1127,34 @@ function mapDroppedRunToRun(entry: DroppedRunLedgerEntry): ScheduledTaskRun {
   };
 }
 
+/**
+ * [2026-11-11 1111 现场 job 69e0512b] 台账行是否在引擎侧已有对应行（判重）。
+ *
+ * 两级判据，任一命中即算「这轮已经由引擎自己的行代表了」：
+ *   ① runId 相同 —— 常规形态（引擎补写了同 runId 的 cron.runs 行）；
+ *   ② 起跑毫秒相同 —— 台账行 runId 为 null 时的兜底。被重启打断的轮，
+ *      唤醒条永远等不到 runKey 回灌（回灌发生在收尾之后，被打断的轮没有收尾），
+ *      台账 key 落成 `ts-<startedAtMs>`；而引擎 startup repair 一定会为这一轮
+ *      补写 task_runs 行，其 runAtMs 与本台账的 startedAtMs 是同一个值
+ *      （job.state.lastRunAtMs）。只比 runId 会让这种行恒不命中，运行历史
+ *      于是同时列出引擎行和台账行 —— 两条同一时间戳、同一文案。
+ *
+ * 起跑时刻按 `jobId:startedAtMs` 复合键存：listAllRuns 跨任务合并，不同任务的
+ * 起跑毫秒可能撞上（同事整点任务），只比毫秒会误删别的任务的台账行。
+ */
+function gatewayRunStartKey(jobId: string, startedAtMs: number): string {
+  return `${jobId}:${startedAtMs}`;
+}
+
+function isLedgerRunAlreadyInGateway(
+  entry: DroppedRunLedgerEntry,
+  gatewayRunIds: ReadonlySet<string>,
+  gatewayRunStartKeys: ReadonlySet<string>,
+): boolean {
+  if (entry.runId && gatewayRunIds.has(entry.runId)) return true;
+  return gatewayRunStartKeys.has(gatewayRunStartKey(entry.jobId, entry.startedAtMs));
+}
+
 function sortRunsByStartedAtDesc<T extends ScheduledTaskRun>(runs: T[]): T[] {
   return [...runs].sort((a, b) => {
     const bStartedAt = Date.parse(b.startedAt);
@@ -1786,6 +1819,13 @@ export class CronJobService {
     // 并入 —— 事件迟到但进程没死的那种丢终态，引擎后来补写了 cron.runs，此时
     // 顺手清掉台账行，双记一条也不留。
     const gatewayRunIds = new Set<string>();
+    // [2026-11-11 1111 现场 job 69e0512b] 台账行的 runId 常为 null（被重启打断
+    // 的轮等不到 runKey 回灌，key 落成 `ts-<startedAtMs>`），只比 runId 恒不命中，
+    // 于是引擎 startup repair 补的 task_runs 行与台账行同时列出、时间戳与文案
+    // 完全一致 —— 用户看到的就是「运行历史 2 条记录」。runId 缺席时改按起跑
+    // 毫秒比对：引擎行 startedAt 取 runAtMs ?? ts，与台账 startedAtMs 同源
+    // （都是 job.state.lastRunAtMs），精确相等。
+    const gatewayRunStartKeys = new Set<string>();
 
     while (visibleRuns.length < targetCount) {
       const requestLimit = getGatewayRunRequestLimit(pageSize, targetCount - visibleRuns.length);
@@ -1803,6 +1843,10 @@ export class CronJobService {
         if (typeof entry.runId === 'string' && entry.runId.trim()) {
           gatewayRunIds.add(entry.runId.trim());
         }
+        // 引擎行的起跑时刻（与 mapGatewayRun 的 tsMs 同款口径），台账行靠它兜底判重。
+        gatewayRunStartKeys.add(
+          gatewayRunStartKey(entry.jobId, safeFiniteNumber(entry.runAtMs ?? entry.ts, -1)),
+        );
         const run = this.backfillRunModelFromSession(mapGatewayRun(entry, job?.delivery));
         if (!matchesRunFilter(run, filter)) continue;
         visibleRuns.push(run);
@@ -1820,8 +1864,8 @@ export class CronJobService {
       const db = this.getLedgerDb();
       if (db) {
         for (const entry of listDroppedRuns(db, jobId)) {
-          if (entry.runId && gatewayRunIds.has(entry.runId)) {
-            clearDroppedRun(db, jobId, entry.runId);
+          if (isLedgerRunAlreadyInGateway(entry, gatewayRunIds, gatewayRunStartKeys)) {
+            clearDroppedRun(db, entry);
             continue;
           }
           const run = mapDroppedRunToRun(entry);
@@ -1842,25 +1886,64 @@ export class CronJobService {
     if (job && isInternalScheduledTaskJob(job)) return 0;
 
     const client = await this.client();
+    // 「照杀但补记录」：本地台账的丢终态行也计入总数（listRuns 会把它们并进
+    // 列表），翻页计数才对得上。极端情况下引擎后来补写、listRuns 顺手清了台账，
+    // total 短暂偏大一条 —— 下一轮轮询自愈，可接受。
+    let droppedEntries: DroppedRunLedgerEntry[] = [];
+    let db: import('better-sqlite3').Database | null = null;
+    try {
+      db = this.getLedgerDb();
+      if (db) droppedEntries = listDroppedRuns(db, jobId);
+    } catch {
+      // 计数是显示层补丁，失败按 0 算。
+    }
+
     // limit 不能传 0：cron.runs 的 schema 是
     // `limit: Type.Integer({ minimum: 1, maximum: 200 })`，0 越界会被
     // assertValidParams 判非法参数直接拒绝（我们要的只是返回里的 total，
     // 引擎侧对 limit 也是 clamp 到 [1,200]，传 1 与传 0 拿到的 total 相同）。
-    const result = await client.request<{ total?: number }>('cron.runs', {
-      scope: 'job',
-      id: jobId,
-      limit: 1,
-    });
+    //
+    // [2026-11-11 1111 现场 job 69e0512b] 台账非空时改拉一页明细做判重（口径
+    // 同 listRuns）：被重启打断的轮，引擎 startup repair 必然补写同起跑时刻的
+    // task_runs 行，台账行 runId 又是 null —— 无脑 `total + 台账条数` 会把
+    // 同一轮数成两条。明细为空（拉失败/超出 200 条窗口）时退化为旧口径，
+    // 宁可多算一条也不把真实记录算丢。
+    if (droppedEntries.length === 0 || !db) {
+      const result = await client.request<{ total?: number }>('cron.runs', {
+        scope: 'job',
+        id: jobId,
+        limit: 1,
+      });
+      return typeof result.total === 'number' ? result.total : 0;
+    }
+
+    const result = await client.request<{ total?: number; entries?: GatewayRunLogEntry[] }>(
+      'cron.runs',
+      {
+        scope: 'job',
+        id: jobId,
+        limit: 200,
+        sortDir: 'desc',
+      },
+    );
     const gatewayTotal = typeof result.total === 'number' ? result.total : 0;
-    // 「照杀但补记录」：本地台账的丢终态行也计入总数（listRuns 会把它们并进
-    // 列表），翻页计数才对得上。极端情况下引擎后来补写、listRuns 顺手清了台账，
-    // total 短暂偏大一条 —— 下一轮轮询自愈，可接受。
+    const gatewayRunIds = new Set<string>();
+    const gatewayRunStartKeys = new Set<string>();
+    for (const entry of Array.isArray(result.entries) ? result.entries : []) {
+      if (typeof entry.runId === 'string' && entry.runId.trim()) {
+        gatewayRunIds.add(entry.runId.trim());
+      }
+      gatewayRunStartKeys.add(
+        gatewayRunStartKey(entry.jobId ?? jobId, safeFiniteNumber(entry.runAtMs ?? entry.ts, -1)),
+      );
+    }
     let droppedTotal = 0;
-    try {
-      const db = this.getLedgerDb();
-      if (db) droppedTotal = listDroppedRuns(db, jobId).length;
-    } catch {
-      // 计数是显示层补丁，失败按 0 算。
+    for (const entry of droppedEntries) {
+      if (isLedgerRunAlreadyInGateway(entry, gatewayRunIds, gatewayRunStartKeys)) {
+        clearDroppedRun(db, entry);
+        continue;
+      }
+      droppedTotal++;
     }
     return gatewayTotal + droppedTotal;
   }
@@ -1917,6 +2000,9 @@ export class CronJobService {
     let fetchedPages = 0;
     // 引擎侧已回填的 runId（判重用，语义同 listRuns 的同名集合）。
     const gatewayRunIds = new Set<string>();
+    // 引擎行的 `jobId:起跑毫秒`（判重用，语义同 listRuns 的同名集合；跨任务
+    // 列表必须带 jobId，否则整点任务撞毫秒会误删别的任务的台账行）。
+    const gatewayRunStartKeys = new Set<string>();
 
     while (visibleRuns.length < targetCount) {
       if (fetchedPages >= MAX_RUN_HISTORY_PAGES) break;
@@ -1936,6 +2022,10 @@ export class CronJobService {
         if (typeof entry.runId === 'string' && entry.runId.trim()) {
           gatewayRunIds.add(entry.runId.trim());
         }
+        // 引擎行的起跑时刻（与 mapGatewayRun 的 tsMs 同款口径），台账行靠它兜底判重。
+        gatewayRunStartKeys.add(
+          gatewayRunStartKey(entry.jobId, safeFiniteNumber(entry.runAtMs ?? entry.ts, -1)),
+        );
         // job 还活着的内部行由上面那道盖住；job 已被引擎收敛删除的孤儿行
         // （skill history scan 等）在这里按 summary 常量补判，见
         // isOrphanedInternalRunEntry 的注释。
@@ -1967,8 +2057,8 @@ export class CronJobService {
       if (db) {
         for (const entry of listAllDroppedRuns(db)) {
           if (internalJobIds.has(entry.jobId)) continue;
-          if (entry.runId && gatewayRunIds.has(entry.runId)) {
-            clearDroppedRun(db, entry.jobId, entry.runId);
+          if (isLedgerRunAlreadyInGateway(entry, gatewayRunIds, gatewayRunStartKeys)) {
+            clearDroppedRun(db, entry);
             continue;
           }
           const run = mapDroppedRunToRun(entry);

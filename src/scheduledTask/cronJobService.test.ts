@@ -2718,3 +2718,130 @@ describe('dropped-run ledger merge (2026-11-07)', () => {
     });
   });
 });
+
+// ──「执行中退出应用 → 运行历史 2 条记录」（2026-11-11 1111 现场 job 69e0512b）──
+// 手动执行定时任务、执行过程中退出应用、重进后运行历史出现两条同一时间戳
+// （10:32:49）同一文案的记录。两条来路：
+//   ① 新进程引擎 startup repair 给被打断的 run 补写 task_runs 行（runAtMs =
+//      job.state.lastRunAtMs = 10:32:49.155）；
+//   ② 客户端 reconcile 兜底落 CronRunNoResult + writeDroppedRun 写台账。
+// 被重启打断的轮等不到 runKey 回灌（回灌发生在收尾之后），台账行 runId 恒为
+// null，key 落成 `ts-<startedAtMs>`；而判重只比 runId（`entry.runId && ...`），
+// 恒短路 → 两条同时列出。下面三条用例锁住「runId 缺席时按起跑毫秒判重」。
+describe('dropped-run ledger merge: runId-less rows (2026-11-11)', () => {
+  const STARTED_AT_MS = 1_763_000_000_000;
+  const DROPPED_ERROR = '本次定时任务运行失败：这一轮没有跑完，也没有任何结果。';
+
+  function makeRunIdLessService(
+    entries: Array<Record<string, unknown>>,
+    options: {
+      jobs?: Array<ReturnType<typeof makeGatewayJob>>;
+      droppedJobId?: string;
+      droppedStartedAtMs?: number;
+    } = {},
+  ) {
+    const db = new BetterSqlite3(':memory:');
+    db.exec('CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT, updated_at INTEGER)');
+    writeDroppedRun(db, {
+      jobId: options.droppedJobId ?? 'job-1',
+      runId: null,
+      sessionId: 'session-1',
+      startedAtMs: options.droppedStartedAtMs ?? STARTED_AT_MS,
+      errorKey: 'coworkErrorCronRunNoResult',
+      errorText: DROPPED_ERROR,
+    });
+    const service = new CronJobService({
+      getGatewayClient: () => ({
+        request: async <T>(method: string) => {
+          if (method === 'cron.list') {
+            return { jobs: options.jobs ?? [makeGatewayJob({ id: 'job-1' })] } as T;
+          }
+          if (method === 'cron.runs') {
+            return { total: entries.length, entries } as T;
+          }
+          return {} as T;
+        },
+      }),
+      ensureGatewayReady: async () => {},
+      getLedgerDb: () => db,
+    });
+    return { service, db };
+  }
+
+  test('listRuns folds the runId-less ledger row into the gateway row with the same start time', async () => {
+    // 现场形态：引擎 startup repair 补的行，runAtMs 与本轮起跑时刻同源。
+    const { service, db } = makeRunIdLessService([
+      {
+        ts: STARTED_AT_MS + 2_700,
+        runAtMs: STARTED_AT_MS,
+        jobId: 'job-1',
+        status: GatewayStatus.Error,
+        error: 'cron: job interrupted by gateway restart',
+      },
+    ]);
+
+    const runs = await service.listRuns('job-1', 10, 0);
+
+    // 只剩引擎那条 —— 同一轮不该出现两次。台账行顺手清掉，下轮不再参与合并。
+    expect(runs).toHaveLength(1);
+    expect(runs[0].id).toBe(`job-1-${STARTED_AT_MS + 2_700}`);
+    expect(listDroppedRuns(db, 'job-1')).toEqual([]);
+  });
+
+  test('listRuns keeps the runId-less ledger row when the gateway has no row for that start time', async () => {
+    // 反向：引擎从未收到这一轮（cron.run 入队前被杀）→ 台账是唯一痕迹，必须留。
+    const { service, db } = makeRunIdLessService([
+      {
+        ts: STARTED_AT_MS - 600_000,
+        runAtMs: STARTED_AT_MS - 600_000,
+        jobId: 'job-1',
+        status: GatewayStatus.Ok,
+      },
+    ]);
+
+    const runs = await service.listRuns('job-1', 10, 0);
+
+    expect(runs.map(run => run.id)).toEqual([
+      `job-1-dropped-${STARTED_AT_MS}`,
+      `job-1-${STARTED_AT_MS - 600_000}`,
+    ]);
+    expect(listDroppedRuns(db, 'job-1')).toHaveLength(1);
+  });
+
+  test('listAllRuns does not fold a same-millisecond row from a different job', async () => {
+    // 跨任务列表：两个任务的起跑毫秒恰好相同（整点任务常见），只比毫秒会误删。
+    const { service, db } = makeRunIdLessService(
+      [
+        {
+          ts: STARTED_AT_MS,
+          runAtMs: STARTED_AT_MS,
+          jobId: 'job-2',
+          status: GatewayStatus.Ok,
+        },
+      ],
+      {
+        jobs: [makeGatewayJob({ id: 'job-1' }), makeGatewayJob({ id: 'job-2' })],
+        droppedJobId: 'job-1',
+      },
+    );
+
+    const runs = await service.listAllRuns(10, 0);
+
+    expect(runs.map(run => run.taskId)).toEqual(['job-2', 'job-1']);
+    expect(listDroppedRuns(db, 'job-1')).toHaveLength(1);
+  });
+
+  test('countRuns does not double-count the runId-less ledger row the gateway already has', async () => {
+    const { service } = makeRunIdLessService([
+      {
+        ts: STARTED_AT_MS + 2_700,
+        runAtMs: STARTED_AT_MS,
+        jobId: 'job-1',
+        status: GatewayStatus.Error,
+        error: 'cron: job interrupted by gateway restart',
+      },
+    ]);
+
+    expect(await service.countRuns('job-1')).toBe(1);
+  });
+});

@@ -1581,7 +1581,11 @@ describe("recomputeNextRuns", () => {
     expect(job.state.nextRunAtMs).toBe(now + 60_000);
   });
 
-  it("keeps recovered recurring error retries behind run-end backoff", () => {
+  it("keeps the natural recurring slot while a run-end backoff is pending", () => {
+    // Retries and scheduled occurrences are independent timelines. Recomputing
+    // the natural slot during maintenance must not push it behind the retry
+    // backoff: a 1s job keeps firing every second even while its retry chain
+    // backs off, and the retry timestamp itself is gone from this path.
     const startedAt = Date.parse("2026-03-01T12:00:00.000Z");
     const durationMs = 90_000;
     const now = startedAt + 31_000;
@@ -1608,7 +1612,9 @@ describe("recomputeNextRuns", () => {
     } as CronServiceState;
 
     expect(recomputeNextRuns(state)).toBe(true);
-    expect(job.state.nextRunAtMs).toBe(startedAt + durationMs + 30_000);
+    // next natural slot after `now`, not run end + 30s backoff.
+    expect(job.state.nextRunAtMs).toBe(now + 1_000);
+    expect(job.state.nextRunAtMs).not.toBe(startedAt + durationMs + 30_000);
   });
 
   it("repairs future cron nextRunAtMs values that are not schedule slots", () => {

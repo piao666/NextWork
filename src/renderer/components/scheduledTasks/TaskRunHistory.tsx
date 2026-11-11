@@ -408,6 +408,7 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
           runId={viewingRun.runId}
           runSummary={viewingRun.summary}
           runError={viewingRun.error}
+          runStatus={viewingRun.status}
           runDurationMs={viewingRun.durationMs}
           runTimeoutSeconds={runErrorEvidence.timeoutSeconds ?? null}
           onClose={() => setViewingRun(null)}

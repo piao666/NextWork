@@ -5,7 +5,7 @@ import {
   CheckIcon,
 } from '@heroicons/react/24/outline';
 import { PlatformRegistry } from '@shared/platform';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
 import { DeliveryMode, PayloadKind, ScheduleKind, SessionTarget, WakeMode } from '../../../scheduledTask/constants';
@@ -383,13 +383,11 @@ const TaskForm: React.FC<TaskFormProps> = ({
     };
   }, []);
 
-  useEffect(() => {
-    if (!showConversationSelector) {
-      setConversations([]);
-      return;
-    }
-
-    let cancelled = false;
+  // 拉取当前渠道 + 账号下的会话列表（可被下拉点开动作重放）。
+  // 1111：此前只在渠道/账号变化时拉一次，用户点开下拉看到的是陈旧列表
+  // （「该机器人还没有会话」），新收到的 IM 对话不出现——点开时重拉一次。
+  const refreshConversations = useCallback(() => {
+    if (!showConversationSelector) return;
     const selectedChannelOption = channelOptions.find(option =>
       channelOptionMatchesSelection(option, form.notifyChannel, form.notifyAccountId),
     );
@@ -399,27 +397,31 @@ const TaskForm: React.FC<TaskFormProps> = ({
       form.notifyAccountId,
       selectedChannelOption?.filterAccountId ?? form.notifyAccountId,
     ).then((result) => {
-      if (cancelled) return;
       setConversations(result);
       setConversationsLoading(false);
 
-        // Pre-select a sensible default (most recent DM with the selected bot)
-        // when nothing is chosen yet; the user can still override the target via
-        // the conversation dropdown below.
-        const defaultConversation = pickDefaultConversation(result);
-        if (defaultConversation && !form.notifyTo) {
-          setForm(current => ({ ...current, notifyTo: defaultConversation.conversationId }));
-          setErrors(current => {
-            if (!current.notifyTo) return current;
-            const { notifyTo: _ignored, ...rest } = current;
-            return rest;
-          });
-        }
-      });
+      // Pre-select a sensible default (most recent DM with the selected bot)
+      // when nothing is chosen yet; the user can still override the target via
+      // the conversation dropdown below.
+      const defaultConversation = pickDefaultConversation(result);
+      if (defaultConversation && !form.notifyTo) {
+        setForm(current => ({ ...current, notifyTo: defaultConversation.conversationId }));
+        setErrors(current => {
+          if (!current.notifyTo) return current;
+          const { notifyTo: _ignored, ...rest } = current;
+          return rest;
+        });
+      }
+    });
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [form.notifyChannel, form.notifyAccountId, channelOptions, showConversationSelector, form.notifyTo]);
 
-    return () => {
-      cancelled = true;
-    };
+  useEffect(() => {
+    if (!showConversationSelector) {
+      setConversations([]);
+      return;
+    }
+    refreshConversations();
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [form.notifyChannel, form.notifyAccountId, channelOptions]);
 
@@ -1307,7 +1309,11 @@ const TaskForm: React.FC<TaskFormProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  if (!conversationsLoading) setConvDropdownOpen(!convDropdownOpen);
+                  if (conversationsLoading) return;
+                  // 每次点开都重拉：列表可能已经陈旧（新对话 / 换绑后账号迁移），
+                  // 见 refreshConversations 的 1111 注释。
+                  if (!convDropdownOpen) refreshConversations();
+                  setConvDropdownOpen(!convDropdownOpen);
                 }}
                 disabled={conversationsLoading}
                 title={selectedConversation?.conversationId ?? form.notifyTo}

@@ -808,6 +808,89 @@ describe('registerScheduledTaskHandlers', () => {
   });
 
   /**
+   * 1111 现场（任务 955dccb3「娱乐新闻推荐」）：用户把任务渠道从钉钉改成微信
+   * 保存，delivery.accountId 从旧会话记录里带出换绑前的死账号（索引已删），
+   * Update 入口此前没有换绑对账——每轮投递报 weixin not configured（未投递），
+   * 表单对话下拉按死账号过滤也显示「该机器人还没有会话」。归一化入口
+   * （Create / Update 共用 applyAnnounceDeliveryNormalization）必须先对账。
+   */
+  test('rebinds a stale weixin delivery account when saving the task', async () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'weixin-rebind-update-'));
+    fs.mkdirSync(path.join(stateDir, 'openclaw-weixin', 'accounts'), { recursive: true });
+    fs.writeFileSync(
+      path.join(stateDir, 'openclaw-weixin', 'accounts.json'),
+      JSON.stringify(['57bf1451bd53-im-bot']),
+      'utf-8',
+    );
+    fs.writeFileSync(
+      path.join(stateDir, 'openclaw-weixin', 'accounts', '57bf1451bd53-im-bot.json'),
+      JSON.stringify({ token: 't', userId: 'WxId_ZhangSan@im.wechat' }),
+      'utf-8',
+    );
+
+    const { cronJobService, deps } = makeDeps();
+    registerScheduledTaskHandlers({
+      ...deps,
+      getOpenClawEngineStateDir: () => stateDir,
+    });
+
+    const handler = registeredHandlers.get(ScheduledTaskIpc.Update);
+    await handler?.(undefined, 'job-1', {
+      name: 'weixin report',
+      enabled: true,
+      schedule: { kind: 'cron', expr: '0 9 * * *' },
+      payload: { kind: PayloadKind.AgentTurn, message: 'hi' },
+      delivery: {
+        mode: DeliveryMode.Announce,
+        channel: 'openclaw-weixin',
+        to: 'wxid_zhangsan@im.wechat',
+        accountId: '10477023c9d0-im-bot',
+      },
+    });
+
+    expect(cronJobService.updateJob).toHaveBeenCalledWith('job-1', expect.objectContaining({
+      delivery: expect.objectContaining({
+        mode: DeliveryMode.Announce,
+        channel: 'openclaw-weixin',
+        accountId: '57bf1451bd53-im-bot',
+      }),
+    }));
+  });
+
+  test('leaves a live weixin delivery account alone when saving the task', async () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'weixin-rebind-live-'));
+    fs.mkdirSync(path.join(stateDir, 'openclaw-weixin', 'accounts'), { recursive: true });
+    fs.writeFileSync(
+      path.join(stateDir, 'openclaw-weixin', 'accounts.json'),
+      JSON.stringify(['57bf1451bd53-im-bot']),
+      'utf-8',
+    );
+
+    const { cronJobService, deps } = makeDeps();
+    registerScheduledTaskHandlers({
+      ...deps,
+      getOpenClawEngineStateDir: () => stateDir,
+    });
+
+    const handler = registeredHandlers.get(ScheduledTaskIpc.Update);
+    await handler?.(undefined, 'job-1', {
+      name: 'weixin report',
+      enabled: true,
+      schedule: { kind: 'cron', expr: '0 9 * * *' },
+      payload: { kind: PayloadKind.AgentTurn, message: 'hi' },
+      delivery: {
+        mode: DeliveryMode.Announce,
+        channel: 'openclaw-weixin',
+        to: 'wxid_zhangsan@im.wechat',
+        accountId: '57bf1451bd53-im-bot',
+      },
+    });
+
+    const input = cronJobService.updateJob.mock.calls[0][1] as { delivery: Record<string, unknown> };
+    expect(input.delivery.accountId).toBe('57bf1451bd53-im-bot');
+  });
+
+  /**
    * 微信投递靶标的大小写回归锁（移植自上游 690ad0f00）。
    *
    * 微信插件的 contextToken 是按用户**原始 id** 存键的

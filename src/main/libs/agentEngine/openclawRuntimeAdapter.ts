@@ -838,6 +838,16 @@ const GENERATED_SKILL_CATALOG_PLACEHOLDER = '[generated skill catalog]';
 const SKILL_ROUTE_START_DELAY_MS = 300;
 const SKILL_ROUTE_STAGE_TIMEOUT_MS = 2000;
 
+/**
+ * surfaceCronRunTaskMessage 尾部判重的「刚落」时间窗。唤醒条 run key 缺席时
+ * （引擎 cron started 事件不带 runId 的那批，2026-11-10 会话 5f7d9d94 实锤），
+ * 同轮重复广播只能按「尾部条是多久前落的」区分：重复广播间隔秒级，任意两轮
+ * 之间至少隔一个调度周期（分钟级）。60s 是两个量级之间的分界。取大了会把
+ * 快速连续两轮（含手动重跑）误判成同轮；取小了挡不住慢半拍的重复广播。
+ * 见 surfaceCronRunTaskMessage 尾部判据处的注释（2026-11-11 会话 058d3126）。
+ */
+const CRON_WAKE_TAIL_DEDUPE_WINDOW_MS = 60_000;
+
 const escapeRegExpPattern = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /**
@@ -4586,6 +4596,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   private gatewayClientVersion: string | null = null;
   private gatewayClientEntryPath: string | null = null;
   /**
+   * The gateway url the current gatewayClient was built to connect to.
+   * resolveGatewayPort can legitimately pick a different loopback port on
+   * gateway restart (old port still held by the dying process → new gateway
+   * lands on 18871, next restart back on 18870). Without tracking the url,
+   * needsNewClient would happily keep a client that points at a dead port.
+   * 2026-11-11 登录慢 198–218s：网关 18871→18870 后旧客户端对死端口空转 3 分钟。
+   */
+  private gatewayClientUrl: string | null = null;
+  /**
    * True when the running engine uses the v2026.8.x gateway schema, which
    * removed the top-level `cwd` from chat.send params (and the agents.*.cwd /
    * cron keys). The 8.1 SDK rejects an unexpected `cwd` at the root of
@@ -4622,6 +4641,12 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   private gatewayReadyReject: ((error: Error) => void) | null = null;
   /** Serializes concurrent calls to ensureGatewayClientReady to prevent duplicate clients. */
   private gatewayClientInitLock: Promise<void> | null = null;
+  /**
+   * 端口漂移重建的去重闸：ECONNREFUSED 会随引擎客户端的内置重连反复触发，
+   * 没有闸的话每次都会再排一轮 rebuild。真重建由 ensureGatewayClientReady 的
+   * init 锁串行化，这里只保证「同一波漂移只排一次」。
+   */
+  private gatewayClientRebuildPending = false;
   private channelSessionSync: OpenClawChannelSessionSync | null = null;
   /**
    * 按需把盘上 openclaw.json 重投给在跑网关的委托（main.ts 注入，构造走
@@ -4694,6 +4719,28 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    * finished 事件丢失（重启、断连）时靠 ACTIVE_CRON_RUN_STALE_MS 兜底摘除。
    */
   private readonly activeCronRunsByRunKey = new Map<string, number>();
+  /**
+   * 在飞 cron run 的「归属钉」：run 起飞那一刻（started 事件）按**当时**的投递
+   * 归属解析出的本地会话。run 生命周期内，它的一切事件（agent/chat 流、终态、
+   * finished 收口、收尾 history sync）都以这颗钉为准 —— 不再跟随 job 当前的
+   * 投递目标。
+   *
+   * 为什么必须有（2026-11-11 诊断包「微信 私聊-51a2fb47」实证）：run 中途把任务
+   * 投递目标从微信改成钉钉后，ChannelSync 轮询立刻按**新**目标把 job 级
+   * sessionKey 重指到钉钉镜像会话（poll 的 rememberSessionKey），在飞 run 的
+   * 事件被整轮流到新会话；finished 收口也按新归属解析 → 旧会话的 running 从
+   * 此没有任何路径收口（「微信私聊一直运行中」报障，session.json 停在
+   * running、updated_at 15:05:49 后再无人碰）。修复口径：**run 在哪个会话起飞，
+   * 就在哪个会话落地**。
+   *
+   * 两把钥匙双登记：started / finished 事件的 sessionKey 形态不稳定（legacy
+   * `cron:<jobId>` 不带 runId，agent/chat 事件流才带 `:run:<runId>` 段），只登记
+   * 一把会对不上。job 级键随每轮 started 覆盖（job 的 lane 串行，新一轮起飞即
+   * 旧一轮已终结）；run 级键唯一、由 finished 的 forgetCronRunOwner 摘除。两者
+   * 都靠 cronRunInFlightMaxAgeMs 惰性过期兜底（finished 丢失时）。
+   */
+  private readonly cronRunOwnerByJobId = new Map<string, { sessionId: string; startedAt: number }>();
+  private readonly cronRunOwnerByRunKey = new Map<string, string>();
   /**
    * 同一 cron run 失败播报的互斥闸（runId → 已落的那条错误消息 + 时刻）。
    *
@@ -6396,6 +6443,18 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // and the session still reads 执行中, the tracking was lost (a dropped finish
     // event, or a stale flag from an earlier version) and the run is over.
     if (isCronRun) {
+      // 在飞 run 的归属钉（2026-11-11 微信 51a2fb47 实证）：run 中途改投递目标后，
+      // 这一行按**当前**归属解析到新会话，而在飞的 run 钉在旧会话上 —— 新会话的
+      // running 与这轮 run 无关，不能被当成「丢了终态的孤儿」收掉。run 收口
+      // （finished）会摘钉；钉子过期（finished 丢失）时 freshCronRunOwnerForJob
+      // 会替旧会话走丢终态收口，然后回到这里的常规路径。
+      const sweepCronKey = parseOpenClawCronSessionKey(openClawSessionKey);
+      if (sweepCronKey) {
+        const pinnedOwnerSessionId = this.freshCronRunOwnerForJob(sweepCronKey.scheduledTaskId);
+        if (pinnedOwnerSessionId && pinnedOwnerSessionId !== coworkSessionId) {
+          return false;
+        }
+      }
       // 先读起始时间再问：isCronRunInFlight 一旦判定过期，会顺手把标记删掉。
       const cronRunStartedAtMs = this.cronRunsInFlight.get(coworkSessionId);
       if (this.isCronRunInFlight(coworkSessionId)) return false;
@@ -6665,14 +6724,22 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     const startedAtMs = this.cronRunsInFlight.get(coworkSessionId);
     if (startedAtMs === undefined) return false;
 
-    const configuredTimeoutMs = Number.isFinite(this.agentTimeoutSeconds)
-      ? Math.max(1, this.agentTimeoutSeconds) * 1_000
-      : OPENCLAW_AGENT_TIMEOUT_SECONDS * 1_000;
-    const maxAgeMs = configuredTimeoutMs + OpenClawRuntimeAdapter.CHANNEL_LIFECYCLE_RUN_GRACE_MS;
-    if (Date.now() - startedAtMs <= maxAgeMs) return true;
+    if (Date.now() - startedAtMs <= this.cronRunInFlightMaxAgeMs()) return true;
 
     this.cronRunsInFlight.delete(coworkSessionId);
     return false;
+  }
+
+  /**
+   * 在飞 cron run 的最长寿命：agent 超时 + 渠道 lifecycle 宽裕窗。
+   * isCronRunInFlight 与归属钉（cronRunOwnerByJobId）共用同一口径，钉子的
+   * 过期语义才与「run 丢了 finished」的既有判定一致。
+   */
+  private cronRunInFlightMaxAgeMs(): number {
+    const configuredTimeoutMs = Number.isFinite(this.agentTimeoutSeconds)
+      ? Math.max(1, this.agentTimeoutSeconds) * 1_000
+      : OPENCLAW_AGENT_TIMEOUT_SECONDS * 1_000;
+    return configuredTimeoutMs + OpenClawRuntimeAdapter.CHANNEL_LIFECYCLE_RUN_GRACE_MS;
   }
 
   setChannelSessionSync(sync: OpenClawChannelSessionSync): void {
@@ -6695,6 +6762,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     this.channelSessionSync.clearCache();
     this.channelLifecycleRunBySessionKey.clear();
     this.cronRunsInFlight.clear();
+    // 归属钉随在飞追踪一起作废：缓存重建后动态归属重新解析，旧钉只会把事件
+    // 引向已不确定的会话。
+    this.cronRunOwnerByJobId.clear();
+    this.cronRunOwnerByRunKey.clear();
     // 挂起中的「自愈中」失败一并作废：引擎缓存都清了，那几轮早翻篇，
     // 到点再补报一条迟到几分钟的错只会误导。
     this.clearPendingSelfHealingCronFailures();
@@ -7070,8 +7141,18 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   async connectGatewayIfNeeded(): Promise<void> {
     this.gatewayReconnectSuppressed = false;
     if (this.gatewayClient) {
-      console.log('[ChannelSync] connectGatewayIfNeeded: gateway client already exists, skipping');
-      return;
+      // 存在 ≠ 可用：网关换端口重启后 url 会漂（resolveGatewayPort 的合法行为），
+      // 此时旧客户端指着死端口，直接跳过会把「重建」无限推迟。转给
+      // ensureGatewayClientReady，它的 needsNewClient 会做 url/version/entryPath
+      // 三重比对，决定复用还是重建。2026-11-11 登录慢 3 分钟正是这个短路漏的。
+      const currentUrl = this.engineManager.getGatewayConnectionInfo().url;
+      if (this.gatewayClientUrl == null || this.gatewayClientUrl === currentUrl) {
+        console.log('[ChannelSync] connectGatewayIfNeeded: gateway client already exists, skipping');
+        return;
+      }
+      console.log(
+        `[ChannelSync] connectGatewayIfNeeded: gateway client url drifted (${this.gatewayClientUrl} -> ${currentUrl}), re-resolving client...`,
+      );
     }
     console.log('[ChannelSync] connectGatewayIfNeeded: no gateway client, initializing...');
     try {
@@ -10485,7 +10566,16 @@ this.logAssistantModelLabel(
       throw new Error(`OpenClaw gateway connection info is incomplete (missing: ${missing.join(', ')})`);
     }
 
+    // url 比对是治本项：version/clientEntryPath 不变时端口也可能漂移
+    // （kill 旧网关后立即 resolveGatewayPort 的竞态、双实例都会触发）。
+    // 2026-11-11 实证：网关 18871→18870 重启后，旧客户端被这条判成「无需新建」，
+    // 对死端口 ECONNREFUSED 重试 3 分钟，登录 session 初始化被拖到 198–218s。
+    // null = 「不知道连的哪个 url」（真实路径 onHelloOk 必同步赋值，null 只出现在
+    // 测试直插 gatewayClient 的场景）——未知不比对，保持 version/entryPath 判定。
+    const clientUrlDrifted = this.gatewayClientUrl != null
+      && this.gatewayClientUrl !== connection.url;
     const needsNewClient = !this.gatewayClient
+      || clientUrlDrifted
       || this.gatewayClientVersion !== connection.version
       || this.gatewayClientEntryPath !== connection.clientEntryPath;
     console.log('[ChannelSync] ensureGatewayClientReady: needsNewClient=', needsNewClient, 'hasExistingClient=', !!this.gatewayClient);
@@ -10556,6 +10646,7 @@ this.logAssistantModelLabel(
         this.gatewayClient = client;
         this.gatewayClientVersion = connection.version;
         this.gatewayClientEntryPath = connection.clientEntryPath;
+        this.gatewayClientUrl = connection.url;
         this.gatewayReconnectSuppressed = false;
         this.gatewayReconnectAttempt = 0;
         this.resetGatewayRpcHealth();
@@ -10588,9 +10679,28 @@ this.logAssistantModelLabel(
         const isAuthFailure = msg.includes('auth') || msg.includes('denied') || msg.includes('forbidden');
         if (isAuthFailure) {
           settleReject(error);
-        } else {
-          console.log('[ChannelSync] GatewayClient: transient connect error, waiting for auto-reconnect...');
+          return;
         }
+        // ECONNREFUSED = 端口上根本没人听。引擎客户端的内置重连只会对**建客户端时
+        // 的那个 url** 重试，网关换端口重启后这是死端口，等多久都不会成。容忍窗口
+        // 是给「同端口网关抖动自愈」设计的（60s），对被拒端口纯属空转——2026-11-11
+        // 登录慢 198–218s 就是这么叠出来的。这里不等窗口：清掉容忍态，立刻停掉旧
+        // 客户端、按当前 connection info 重建（ensureGatewayClientReady 的
+        // needsNewClient 会因 url 漂移放行重建）。
+        if (msg.includes('econnrefused')) {
+          const currentUrl = this.engineManager.getGatewayConnectionInfo().url;
+          if (connection.url !== currentUrl) {
+            console.warn(
+              `[ChannelSync] GatewayClient: ECONNREFUSED on ${connection.url} while gateway reports ${currentUrl} — port drifted, rebuilding client immediately`,
+            );
+            // settle 用容忍路径自己的收尾，保证正在 await 的调用方不悬挂。
+            this.settleTolerantReady(false, error);
+            settleReject(error);
+            void this.rebuildGatewayClientAfterPortDrift();
+            return;
+          }
+        }
+        console.log('[ChannelSync] GatewayClient: transient connect error, waiting for auto-reconnect...');
       },
       onClose: (_code: number, reason: string) => {
         console.log('[ChannelSync] GatewayClient: onClose — code:', _code, 'reason:', reason, 'settled:', settled);
@@ -10732,6 +10842,7 @@ this.logAssistantModelLabel(
     this.pendingGatewayClient = null;
     this.gatewayClientVersion = null;
     this.gatewayClientEntryPath = null;
+    this.gatewayClientUrl = null;
     // 容忍窗口挂起的那份 readiness 不是 createGatewayClient 建的那份，它的
     // reject 不走下面的 `gatewayReadyReject`。这里一并收掉，免得调用方悬挂。
     this.settleTolerantReady(false, new Error('OpenClaw gateway client stopped before reconnecting.'));
@@ -10754,6 +10865,9 @@ this.logAssistantModelLabel(
     this.heartbeatSessionKeys.clear();
     this.channelLifecycleRunBySessionKey.clear();
     this.cronRunsInFlight.clear();
+    // 同 clearChannelSessionCache：归属钉是在飞追踪的一部分，一并作废。
+    this.cronRunOwnerByJobId.clear();
+    this.cronRunOwnerByRunKey.clear();
     this.configRestartImWorkloads.reset();
     // 同 clearChannelSessionCache：挂起中的「自愈中」失败随缓存作废，
     // 不再补报（见 clearPendingSelfHealingCronFailures）。
@@ -12175,6 +12289,41 @@ this.logAssistantModelLabel(
   }
 
   /**
+   * 网关端口漂移后的立即重建（onConnectError 收到 ECONNREFUSED 且 url 已变时调用）。
+   *
+   * 为什么不等容忍窗口（60s）兜底：引擎客户端的内置重连只认**建客户端时的 url**，
+   * 对已漂移的死端口重连到天亮也不会成；窗口是给「同端口抖动自愈」设计的，
+   * 对被拒端口是纯空转（2026-11-11 登录慢 198–218s 的放大器）。
+   *
+   * 路径：容忍态则先走 fallback 的破坏性收尾（结算 turns、清定时器、停旧客户端），
+   * 再立刻 attemptGatewayReconnect —— connectGatewayIfNeeded / needsNewClient 都已
+   * 带 url 比对，会用新 url 重建客户端。不在容忍态时客户端由 needsNewClient 停。
+   */
+  private async rebuildGatewayClientAfterPortDrift(): Promise<void> {
+    if (this.gatewayClientRebuildPending) {
+      console.debug('[ChannelSync] port-drift rebuild already queued, skipping duplicate trigger');
+      return;
+    }
+    this.gatewayClientRebuildPending = true;
+    try {
+      if (this.tolerantDisconnectStartedAt != null) {
+        this.fallbackFromTolerantDisconnect();
+      }
+      // fallback 排的重连带退避；端口漂移是确定性事实，不值得等退避。
+      this.cancelGatewayReconnect();
+      this.gatewayReconnectAttempt = 0;
+      await this.attemptGatewayReconnect();
+      console.log('[ChannelSync] gateway client rebuilt after port drift');
+    } catch (error) {
+      console.warn('[ChannelSync] gateway client rebuild after port drift failed:', error);
+      // 退回常规重连节奏兜底。
+      this.scheduleGatewayReconnect();
+    } finally {
+      this.gatewayClientRebuildPending = false;
+    }
+  }
+
+  /**
    * Whether the chat.send catch path should hold the turn for re-sending after
    * a tolerant-mode recovery instead of failing it immediately.
    */
@@ -13009,6 +13158,10 @@ this.logAssistantModelLabel(
       this.markCronSessionFinished(event.payload);
       this.scheduleImConversationSyncAfterCronDelivery(event.payload);
       this.scheduleCronSessionSyncAfterFinish(event.payload);
+      // 摘归属钉必须排在最后：markCronSessionFinished（收口结算）与
+      // scheduleCronSessionSyncAfterFinish（收尾 history sync 的会话解析）都要
+      // 先按钉子找到 run 起飞的会话，读完才能摘（见 forgetCronRunOwnerOnFinished）。
+      this.forgetCronRunOwnerOnFinished(event.payload);
       this.notifySkillHistoryScanFinished(event.payload);
     }
   }
@@ -13263,6 +13416,107 @@ this.logAssistantModelLabel(
     }
   }
 
+  /**
+   * 登记归属钉（started 路径，markCronSessionRunning 在解析出本地会话后调用）。
+   *
+   * job 级键覆盖式写入；同 job 旧的 run 级钉先前缀清一遍 —— job 的 lane 串行，
+   * 新一轮起飞即旧一轮已终结，残钉只会把旧轮的迟到事件引去别处。
+   */
+  private pinCronRunOwner(sessionId: string, sessionKey: string, payload: unknown): void {
+    const cronKey = parseOpenClawCronSessionKey(sessionKey);
+    if (!cronKey) return;
+    this.cronRunOwnerByJobId.set(cronKey.scheduledTaskId, { sessionId, startedAt: Date.now() });
+    const runPrefix = `${cronKey.cacheKey}:run:`;
+    for (const key of [...this.cronRunOwnerByRunKey.keys()]) {
+      if (key.startsWith(runPrefix)) this.cronRunOwnerByRunKey.delete(key);
+    }
+    const runKey = resolveOpenClawCronRunHistoryKey(
+      sessionKey,
+      isRecord(payload) && typeof payload.runId === 'string' ? payload.runId : undefined,
+    );
+    if (runKey) this.cronRunOwnerByRunKey.set(runKey, sessionId);
+  }
+
+  /**
+   * job 级归属钉的保鲜读取。过期 = finished 丢了：摘钉，并把钉住的旧会话按
+   * 「run 丢了终态」收口（error + dropped-run 通知，与 syncChannelSessionRunStatus
+   * 的 cron 分支同一套收口）。这层兜底必须有：投递改向后，旧会话不再是任何轮询
+   * 行的解析目标，sweep 的丢终态路径永远走不到它，没有这里它就永挂「执行中」。
+   */
+  private freshCronRunOwnerForJob(jobId: string): string | null {
+    const pin = this.cronRunOwnerByJobId.get(jobId);
+    if (!pin) return null;
+    if (Date.now() - pin.startedAt <= this.cronRunInFlightMaxAgeMs()) {
+      if (this.store.getSession(pin.sessionId)) return pin.sessionId;
+      // 会话没了（被回收/删除）：钉子作废。
+      this.cronRunOwnerByJobId.delete(jobId);
+      return null;
+    }
+    this.cronRunOwnerByJobId.delete(jobId);
+    const startedAtMs = this.cronRunsInFlight.get(pin.sessionId);
+    const session = this.store.getSession(pin.sessionId);
+    console.warn(
+      '[CronRunStatus] pinned cron run owner expired without a finish event — settling the run-away session.',
+      `Session ${pin.sessionId}.`,
+      `Job ${jobId}.`,
+    );
+    if (session && session.status === 'running' && !this.isCronRunInFlight(pin.sessionId)) {
+      this.store.updateSession(pin.sessionId, { status: 'error' });
+      this.emitSessionStatus(pin.sessionId, 'error');
+      this.surfaceDroppedCronRunNotice(pin.sessionId, startedAtMs, jobId);
+    }
+    this.cronRunsInFlight.delete(pin.sessionId);
+    return null;
+  }
+
+  /**
+   * 查归属钉（事件路由 / finished 收口用）。run 级键优先 —— 它唯一、且专属于
+   * 那一轮（job 级钉可能已被更新一轮的 started 覆盖）；job 级键走保鲜读取。
+   * run 级钉不做时间过期：那把钥匙只服务于同一轮的事件，迟到终态事件本就该
+   * 落回起飞会话；它的清理靠 finished 摘除 + 新一轮 started 的前缀清 +
+   * clearChannelSessionCache。
+   */
+  private lookupPinnedCronRunOwner(sessionKey: string, runId?: unknown): string | null {
+    const normalizedSessionKey = sessionKey.trim();
+    if (!normalizedSessionKey) return null;
+    const explicitRunId = typeof runId === 'string' && runId.trim() ? runId : undefined;
+    const runKey = resolveOpenClawCronRunHistoryKey(normalizedSessionKey, explicitRunId);
+    if (runKey) {
+      const owner = this.cronRunOwnerByRunKey.get(runKey);
+      if (owner && this.store.getSession(owner)) return owner;
+    }
+    const cronKey = parseOpenClawCronSessionKey(normalizedSessionKey);
+    if (!cronKey) return null;
+    return this.freshCronRunOwnerForJob(cronKey.scheduledTaskId);
+  }
+
+  /**
+   * finished 收口时摘归属钉。放在 handleGatewayEvent cron 分支的**最后**一个
+   * 调用（markCronSessionFinished 与 scheduleCronSessionSyncAfterFinish 都要先
+   * 读钉，读完才能摘）。run 级键解不出时按 job 前缀兜底清（与
+   * forgetActiveCronRun 同一对形态）。
+   */
+  private forgetCronRunOwnerOnFinished(payload: unknown): void {
+    if (!isRecord(payload) || payload.action !== 'finished') return;
+    const sessionKey = extractCronRunSessionKey(payload);
+    const cronKey = sessionKey ? parseOpenClawCronSessionKey(sessionKey) : null;
+    if (!sessionKey || !cronKey) return;
+
+    const explicitRunKey = resolveOpenClawCronRunHistoryKey(
+      sessionKey,
+      typeof payload.runId === 'string' ? payload.runId : undefined,
+    );
+    if (explicitRunKey) {
+      this.cronRunOwnerByRunKey.delete(explicitRunKey);
+    } else {
+      const prefix = `${cronKey.cacheKey}:run:`;
+      for (const key of [...this.cronRunOwnerByRunKey.keys()]) {
+        if (key.startsWith(prefix)) this.cronRunOwnerByRunKey.delete(key);
+      }
+    }
+    this.cronRunOwnerByJobId.delete(cronKey.scheduledTaskId);
+  }
+
   /** mergePending 插回判据：这条 pending 的 run 还在飞吗（含 stale 兜底）。 */
   private isCronRunActive(runKey: string | null): boolean {
     if (!runKey) return false;
@@ -13315,6 +13569,9 @@ this.logAssistantModelLabel(
     if (!sessionId) return;
 
     this.rememberSessionKey(sessionId, sessionKey);
+    // 归属钉：run 在这个会话起飞，后续一切事件与收口就钉在这个会话上 ——
+    // run 中途改投递目标不再把在飞事件引去新归属（见 cronRunOwnerByJobId 注释）。
+    this.pinCronRunOwner(sessionId, sessionKey, payload);
     // 上一轮失败被挂起、这一轮又跑起来了 —— 就是引擎/调度器在重载窗口过后把
     // 它补跑回来。那条错误属于中间态，整项丢掉，永不展示（见
     // holdSelfHealingCronFailure）。
@@ -13361,6 +13618,11 @@ this.logAssistantModelLabel(
    * counterpart for this entry (the task was never sent in this conversation),
    * so reconciliation would otherwise drop it on the first replace after the
    * run settles.
+   *
+   * 尾部判重（同文案跳过）只认两种「真重复」形状：同一 run key 的重复广播，
+   * 或 key 缺席但尾部条是刚落下的（60s 窗口）。旧一轮遗留的同文案尾部（上一
+   * 轮没跑完就退出/被打断，终态永远没来）不再吞掉新一轮的唤醒条 —— 完整
+   * 现场与判据演进见方法体内 2026-11-11 的注释。
    */
   private surfaceCronRunTaskMessage(
     sessionId: string,
@@ -13399,7 +13661,27 @@ this.logAssistantModelLabel(
       && last.type === 'user'
       && (last.content.trim() === message || isCronPromptCoveredBy(last.content, message))
     ) {
-      return;
+      // [2026-11-11 会话 058d3126 / job 9792846d 实锤] 尾部同文案 ≠ 本轮已经落过。
+      // 上一轮（11-10 20:00）唤醒条刚落，app 就退出了，失败播报死在退出窗口 ——
+      // 会话尾部从此永远停在它身上（终态一条都没补，billing 失败不在 interrupted
+      // 对账范围，reconcile 也不管）；18 小时后下一轮（11-11 14:04）started 撞上
+      // 同文案，被这里当成重复跳过 —— 本轮没有自己的唤醒条，收尾回灌只好把上一
+      // 轮那条原地认领（内容换成本轮的、timestamp 仍停在 20:00），回复被拼进
+      // 18h 前的 turn，turn 头显示「已完成 · 18h 04m」（真实 run 只有 22 秒）。
+      // 真正的「重复」只有两种形状，命中其一才跳过：
+      // ① 尾部条与本轮是同一个 run key —— 引擎对同一次 run 重复广播 started；
+      // ② 没有 key 可比时，尾部条是**本轮刚落下的**（同轮重复广播间隔秒级，而
+      //    任意两轮之间至少隔一个调度周期，分钟级）。旧的按 runAtMs 槽位短路
+      //    曾被槽位复用坑过（2026-09-27），所以 key 缺席时只认时间不认 key。
+      // 旧轮遗留的同文案尾部（key 不同 / key 缺席且时间久远）照常落库。
+      const lastMetadata = isRecord(last.metadata) ? last.metadata : {};
+      const lastRunKeyValue = lastMetadata[OpenClawCronRunMetadataKey.SessionKey];
+      const lastRunKey = typeof lastRunKeyValue === 'string' ? lastRunKeyValue : null;
+      const sameRunKey = lastRunKey !== null && runKey !== null && lastRunKey === runKey;
+      const tailJustNow = typeof last.timestamp === 'number'
+        && Number.isFinite(last.timestamp)
+        && Date.now() - last.timestamp <= CRON_WAKE_TAIL_DEDUPE_WINDOW_MS;
+      if (sameRunKey || (lastRunKey === null && tailJustNow)) return;
     }
 
     this.store.addMessage(sessionId, {
@@ -13466,7 +13748,16 @@ this.logAssistantModelLabel(
     // Resolve the same way the run's start did, so 执行中 settles on the very
     // session that raised it (the polling fallback deliberately stands down
     // while the in-flight marker is held).
-    const sessionId = this.channelSessionSync.findExistingCronSessionId(sessionKey)
+    // 归属钉优先（2026-11-11 微信 51a2fb47）：run 中途改投递目标后，下面的
+    // 动态归属会解析到**新**会话 —— 钉子保证这轮 run 的终态落回起飞会话，把
+    // 它的 running 收掉。钉子本体由 handleGatewayEvent cron 分支末尾的
+    // forgetCronRunOwnerOnFinished 摘（scheduleCronSessionSyncAfterFinish 还要读）。
+    const pinnedOwnerSessionId = this.lookupPinnedCronRunOwner(
+      sessionKey,
+      isRecord(payload) && typeof payload.runId === 'string' ? payload.runId : undefined,
+    );
+    const sessionId = pinnedOwnerSessionId
+      ?? this.channelSessionSync.findExistingCronSessionId(sessionKey)
       ?? this.channelSessionSync.resolveOrCreateCronSession(sessionKey, payload);
     if (!sessionId) return;
 
@@ -15052,6 +15343,14 @@ this.logAssistantModelLabel(
       sessionId = null;
     }
     if (!sessionId && isCronSessionKey(sessionKey) && this.channelSessionSync) {
+      // 归属钉优先（同 markCronSessionFinished）：收尾 history sync 也把这一轮的
+      // 转录同步回 run 起飞的会话，别按改后的投递目标把同一轮正文再灌一份进新会话。
+      sessionId = this.lookupPinnedCronRunOwner(
+        sessionKey,
+        isRecord(payload) && typeof payload.runId === 'string' ? payload.runId : undefined,
+      );
+    }
+    if (!sessionId && isCronSessionKey(sessionKey) && this.channelSessionSync) {
       // Hand over the event's job snapshot: this is the path that runs when a
       // finished run needs its "[定时]" session, and it is the one that used to
       // create a session for an IM-announcing job — and title it with the job
@@ -15590,6 +15889,16 @@ this.logAssistantModelLabel(
     if (!normalizedSessionKey) return null;
 
     const cronKey = parseOpenClawCronSessionKey(normalizedSessionKey);
+    // 在飞 cron run 的归属钉优先于一切动态归属（2026-11-11 微信 51a2fb47 实证）：
+    // run 中途改投递目标后，轮询会把 job 级 key 重指到新会话、latest 映射跟着
+    // 换向 —— 钉子保证在飞的 agent/chat 事件流仍落回 run 起飞的会话，收口与
+    // 起飞才对得上。run 不在飞（钉已摘/过期）时此处返回 null，回落到原有链路。
+    if (cronKey) {
+      const pinnedOwner = this.lookupPinnedCronRunOwner(normalizedSessionKey);
+      if (pinnedOwner) {
+        return pinnedOwner;
+      }
+    }
     const latestCronSessionKey = cronKey
       ? this.latestCronSessionKeyByCacheKey.get(cronKey.cacheKey)
       : undefined;
@@ -20620,10 +20929,36 @@ this.logAssistantModelLabel(
       const localEntries = buildCronRunLocalHistoryEntries(
         this.store.getAllConversationMessages(sessionId),
       );
-      if (shouldReplaceLocalConversationWithCronHistory(localEntries, authoritativeEntries, runHistoryKey)) {
+
+      // 这个会话是不是「IM 播报镜像」——即用户在钉钉/微信里实际盯着的那个对话。
+      // 引擎 cron 会话历史里的 user 条目是任务指令本体（[cron:…] 前缀的整段包装
+      // 指令）。[定时] 会话里它是设计内容（run 启动时 app 先落一条 pending 裸提示词，
+      // 上面的宽松匹配把它和回灌指令合并成一条）；IM 镜像会话里**从来不写 pending**，
+      // 指令条在本地没有任何合法载体。历史上它落不进来只是因为 poll 的 full sync
+      // 常常赶在 run 转录合并进 job 会话之前拉空 —— 2026-11-11 实锤（钉钉私聊
+      // 「输出后又跟着指令」）：引擎重启后 poll 恢复，job 会话转录已合并完成，
+      // entry 0 无载体走到 addMessage 兜底，整段原指令被追加到刚送达的输出之后
+      // 17 秒处。IM 会话只该收到产出：user 指令条不再走兜底追加。
+      const isImMirrorSession = Boolean(
+        this.channelSessionSync?.getOpenClawSessionKeyForCoworkSession(sessionId).isChannelSession,
+      );
+
+      // IM 镜像会话的对账/替换基准同样滤掉指令条：full replace（本地为空的重建
+      // 会话）若不过滤，entry 0 会随整批权威条目一起写回，把刚修掉的口子从另一条
+      // 路径再开一遍。滤完一条不剩（历史里只有指令、没有产出）就什么都不做——
+      // 不能拿空数组去 replace，那会把整个会话清空。
+      const entriesToReconcile = isImMirrorSession
+        ? authoritativeEntries.filter((entry) => entry.role !== 'user')
+        : authoritativeEntries;
+      if (entriesToReconcile.length === 0) {
+        this.channelSyncCursor.set(sessionId, authoritativeEntries.length);
+        return;
+      }
+
+      if (shouldReplaceLocalConversationWithCronHistory(localEntries, entriesToReconcile, runHistoryKey)) {
         this.store.replaceConversationMessages(
           sessionId,
-          applyLocalTimestampsToEntries(authoritativeEntries, localEntries),
+          applyLocalTimestampsToEntries(entriesToReconcile, localEntries),
         );
         this.channelSyncCursor.set(sessionId, authoritativeEntries.length);
         this.notifySessionsChanged(sessionId);
@@ -20632,7 +20967,7 @@ this.logAssistantModelLabel(
 
       const usedLocalMessageIds = new Set<string>();
       let didWrite = false;
-      for (const authoritative of authoritativeEntries) {
+      for (const authoritative of entriesToReconcile) {
         const indexedLocal = findCronRunHistoryLocalIndexMatch(
           authoritative,
           localEntries,

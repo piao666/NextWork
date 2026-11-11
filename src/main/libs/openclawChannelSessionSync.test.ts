@@ -1333,3 +1333,82 @@ test('buildChannelDisplayName keeps platforms outside the fallback map unaffecte
   // 表外平台（如 feishu）的 direct peer 仍按原逻辑剥前缀显示。
   expect(buildChannelDisplayName('direct:alice@corp.example.com', 'feishu')).toBe('alice');
 });
+
+// 2026-11-11 本机现场（微信私聊 / job 955dccb3「娱乐新闻推荐」）：应用退出打断
+// 在跑的 cron run，引擎侧 job.state 落 error（`cron: job interrupted by gateway
+// restart`）、运行历史弹窗能拿到会话，可左侧列表一行报错都没有 —— reconcile 闸①
+// 直接打 `no local session for the job; skipping` 早退了。
+//
+// 根因：findCronSessionIdByJobId 原先对「播报到 IM」的 job 一律返回 null。那条
+// 取舍抄自 findExistingCronSessionId（「别给 IM 播报型任务另建本地 [定时] 壳」），
+// 但这里查的是**已存在的会话**，播报型任务的结果恰恰落在 attributed 会话里 ——
+// 那条就是用户在列表里盯着的行。
+test('findCronSessionIdByJobId 对 IM 播报型任务回到 attributed 会话，不再一律 null', () => {
+  const imSession = { id: 'weixin-live' };
+  const localSession = { id: 'local-cron' };
+  const sync = new OpenClawChannelSessionSync({
+    coworkStore: {
+      getSession: (id: string) => (
+        id === imSession.id ? imSession : id === localSession.id ? localSession : null
+      ),
+      // 本地 "[定时]" 型任务：scheduled_task_id 命中。
+      getSessionIdByScheduledTaskId: (taskId: string) => (
+        taskId === 'local-job' ? localSession.id : null
+      ),
+      // IM 播报型任务：结果写进 IM 会话，只记 attributed。
+      getSessionIdByAttributedTaskId: (taskId: string) => (
+        taskId === 'im-job' ? imSession.id : null
+      ),
+    },
+    imStore: {
+      getSessionMapping: () => null,
+      updateSessionLastActive: () => {},
+      deleteSessionMapping: () => {},
+      createSessionMapping: () => {},
+    },
+    getDefaultCwd: () => '/tmp',
+    resolveJobDelivery: (jobId: string) => (
+      jobId === 'im-job'
+        ? {
+          mode: DeliveryMode.Announce,
+          channel: 'openclaw-weixin',
+          to: 'o9cq80@im.wechat',
+          accountId: '57bf1451bd53-im-bot',
+        }
+        : { mode: DeliveryMode.None }
+    ),
+  });
+
+  // 播报型任务：必须拿得到那条 IM 会话 —— reconcile 靠它落报错条、置 error。
+  expect(sync.findCronSessionIdByJobId('im-job')).toBe(imSession.id);
+  // 本地型任务照旧。
+  expect(sync.findCronSessionIdByJobId('local-job')).toBe(localSession.id);
+  // 两类都落空 → null（只读不建，不会凭空造会话）。
+  expect(sync.findCronSessionIdByJobId('unknown-job')).toBeNull();
+});
+
+// 反面：attributed 会话已被回收（getSession 查不到）时仍然返回 null —— 宁缺勿错，
+// 不能把报错条写进一条已经不存在的会话。
+test('findCronSessionIdByJobId 对已回收的 attributed 会话返回 null', () => {
+  const sync = new OpenClawChannelSessionSync({
+    coworkStore: {
+      getSession: () => null,
+      getSessionIdByScheduledTaskId: () => null,
+      getSessionIdByAttributedTaskId: () => 'gone-session',
+    },
+    imStore: {
+      getSessionMapping: () => null,
+      updateSessionLastActive: () => {},
+      deleteSessionMapping: () => {},
+      createSessionMapping: () => {},
+    },
+    getDefaultCwd: () => '/tmp',
+    resolveJobDelivery: () => ({
+      mode: DeliveryMode.Announce,
+      channel: 'openclaw-weixin',
+      to: 'o9cq80@im.wechat',
+    }),
+  });
+
+  expect(sync.findCronSessionIdByJobId('im-job')).toBeNull();
+});

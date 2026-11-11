@@ -324,8 +324,11 @@ describe("CronService failure alerts", () => {
         await cron.run(job.id, "force");
         expect(sendCronFailureAlert).toHaveBeenCalledTimes(1);
 
-        vi.advanceTimersByTime(60_000);
-        await cron.run(job.id, "force");
+        // Retries and scheduled occurrences are independent timelines, so the
+        // natural 60s slot fires while the failure cooldown is still open.
+        // Advance asynchronously: the timer tick is async and must be allowed
+        // to settle before the cooldown-window assertion runs.
+        await vi.advanceTimersByTimeAsync(60_000);
         expect(sendCronFailureAlert).toHaveBeenCalledTimes(2);
         expectAlertTextContaining(sendCronFailureAlert, '定时任务「daily report」已连续失败 4 次');
       },

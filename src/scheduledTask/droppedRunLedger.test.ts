@@ -58,7 +58,18 @@ describe('droppedRunLedger (2026-11-07)', () => {
   test('clear removes the row (engine back-filled the gateway run later)', () => {
     const db = makeDb();
     writeDroppedRun(db, entry());
-    clearDroppedRun(db, 'job-1', 'run-a');
+    clearDroppedRun(db, entry());
+    expect(listDroppedRuns(db, 'job-1')).toEqual([]);
+  });
+
+  /** [2026-11-11 1111 现场 job 69e0512b] 被重启打断的轮等不到 runKey 回灌，
+   *  台账行 runId 恒为 null（key 落成 `ts-<startedAtMs>`）。旧签名按
+   *  `:${runId}` 拼 key，对 null 拼出 `:null`，一行都删不掉 —— 引擎 startup
+   *  repair 补的 task_runs 行于是与台账行同时出现在运行历史里。 */
+  test('clear also removes runId-less rows (startedAtMs fallback key)', () => {
+    const db = makeDb();
+    writeDroppedRun(db, entry({ runId: null }));
+    clearDroppedRun(db, entry({ runId: null }));
     expect(listDroppedRuns(db, 'job-1')).toEqual([]);
   });
 

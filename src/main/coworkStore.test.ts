@@ -847,6 +847,49 @@ test('getRecentSessionMessages includes system rows, unlike the conversation rea
   expect(store.getRecentSessionMessages(sid, Number.POSITIVE_INFINITY)).toEqual([]);
 });
 
+// 2026-11-11（[定时] 会议准备，job 3660a796）：同一次「退出应用打断 cron run」
+// 在会话里报了两遍 —— 09:54:46 的 CronRunInterruptedByRestart 已正常落库，13 秒
+// 后 reconcileUnsurfacedInterruptedCronRun 的闸⑤看不见它，又补了一条
+// CronRunNoResult。原因就是它的判据读法同样排掉了 system 行（与上面 2026-09-27
+// 同款坑，1109 新加的方法又踩了一次）。这里把「能看见 system」钉死。
+test('getSessionMessagesFrom includes system rows and honors the fromMs lower bound', () => {
+  const sid = 'sess-from-including-system';
+  insertSession(sid);
+
+  const base = 1_794_362_000_000;
+  insertMessage('u-1', sid, 'user', '唤醒条', '{"pendingScheduledTaskRun":true}', 1, base);
+  insertMessage(
+    's-2',
+    sid,
+    'system',
+    '本次定时任务运行失败：这一轮没有跑完，也没有任何结果。常见原因是运行过程中应用退出或被重启。',
+    '{"errorKey":"coworkErrorCronRunInterruptedByRestart"}',
+    2,
+    base + 13_459,
+  );
+  insertMessage('a-3', sid, 'assistant', '半截产出', '{}', 3, base + 20_000);
+
+  // 从唤醒条起算：system 行必须在结果里（否则错误条去重闸静默失效）。
+  expect(store.getSessionMessagesFrom(sid, base)?.map(message => message.type)).toEqual([
+    'user',
+    'system',
+    'assistant',
+  ]);
+
+  // 时间下界是闭区间：fromMs 正好等于某条消息的 created_at 时该条命中。
+  expect(store.getSessionMessagesFrom(sid, base + 13_459)?.map(message => message.id)).toEqual([
+    's-2',
+    'a-3',
+  ]);
+
+  // 窗口之后没有消息 → 空数组（不是 null：查得到、只是空）。
+  expect(store.getSessionMessagesFrom(sid, base + 99_999)).toEqual([]);
+
+  // 入参非法与读库失败都退化成 null（调用方按「查不到 = 不补」处理）。
+  expect(store.getSessionMessagesFrom('', base)).toBeNull();
+  expect(store.getSessionMessagesFrom(sid, Number.NaN)).toBeNull();
+});
+
 test('getSession returns all messages when ALL have corrupt metadata', () => {
   const sid = 'sess-2';
   insertSession(sid);

@@ -22,6 +22,7 @@ import { showShellFailureToast } from '../../utils/localFileActions';
 import { RootState } from '../../store';
 import type { AgentSelectorOption } from '../cowork/AgentContextAvatar';
 import AssistantTurnBlock from '../cowork/AssistantTurnBlock';
+import { isCoworkErrorBearingMessage } from '../cowork/coworkActiveError';
 import {
   buildConversationTurns,
   buildDisplayItems,
@@ -29,7 +30,7 @@ import {
   sliceMessagesForCronRun,
 } from '../cowork/messageDisplayUtils';
 import UserMessageItem from '../cowork/UserMessageItem';
-import { formatDateTime, formatScheduledTaskRunError, stripCronMetadataPrefix } from './utils';
+import { formatDateTime, formatScheduledTaskRunError, isLocalProviderSkippedError, stripCronMetadataPrefix } from './utils';
 
 interface RunSessionModalProps {
   /** Task name shown as the modal title instead of the raw session key. */
@@ -47,6 +48,10 @@ interface RunSessionModalProps {
   runId?: string | null;
   runSummary?: string | null;
   runError?: string | null;
+  /** 本条 run 的状态（ScheduledTaskRun.status，'error' / 'skipped' / …）。
+   *  顶部错误行只挂在失败/跳过的 run 上；成功 run 不渲染。调用方（TaskRunHistory /
+   *  AllRunsHistory）从行数据透传。缺席时不显示（老调用方兜底）。 */
+  runStatus?: string | null;
   /** BUG-004 超时判定证据：本条 run 的时长。引擎洗掉原文的超时失败靠它翻回
    *  超时文案（ScheduledTaskErrorEvidence）。跨任务列表调用方拿不到 timeoutSeconds，
    *  省略时判据按引擎缺省 3600s 处理。 */
@@ -95,6 +100,7 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
   runId,
   runSummary,
   runError,
+  runStatus,
   runDurationMs,
   runTimeoutSeconds,
   onClose,
@@ -109,15 +115,44 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
   // Error text here only exists for jobs that picked an explicit channel
   // target (delivery failures of no-target jobs are downgraded to success in
   // the main process) or real run failures — both are worth showing.
+  //
+  // 2026-11-11 报障（钉钉 b5cf3031，英语口语 job e063ea24）：运行历史列表行对
+  // 14:33:38 这轮红字「刚更新了配置或插件，AI引擎重启了一下…」，点开详情却什么
+  // 报错都没有 —— 那轮失败被自愈链 hold（holdSelfHealingCronFailure：错误不落库、
+  // 20 秒后重试成功），会话切片里自然没有错误消息；而列表行渲染的是引擎台账的
+  // run.error。同一个错误，一条链展示了、一条链没展示，「里外对不上」。
+  // 修法：详情弹窗在头部下挂一条与列表行**同函数、同参数**的错误行（列表行见
+  // TaskRunHistory 的 formatScheduledTaskRunError(run.error, {durationMs,
+  // timeoutSeconds})），两边字面必然一致。切片里已渲染本轮错误卡（欠费轮那类，
+  // system 错误消息进了 turns）时不重复挂，避免同句两遍。
+  const runHeaderNotice = useMemo(() => {
+    if (!runError?.trim()) return null;
+    if (runStatus === 'error') {
+      return { text: formatScheduledTaskRunError(runError, {
+        durationMs: runDurationMs,
+        timeoutSeconds: runTimeoutSeconds,
+      }), tone: 'error' as const };
+    }
+    // 与列表行同判据：跳过的 run 只有本地 provider 探活失败那类才带说明（黄字）。
+    if (runStatus === 'skipped' && isLocalProviderSkippedError(runError)) {
+      return { text: formatScheduledTaskRunError(runError, {
+        durationMs: runDurationMs,
+        timeoutSeconds: runTimeoutSeconds,
+      }), tone: 'skipped' as const };
+    }
+    return null;
+  }, [runError, runStatus, runDurationMs, runTimeoutSeconds]);
   const runFallbackContent = useMemo(
     () =>
       runSummary?.trim()
-        || formatScheduledTaskRunError(runError, {
+        // 顶部错误行已经把 run.error 的文案挂在头上了，正文兜底再拼一遍
+        // formatScheduledTaskRunError 就是同句两遍 —— 这里退化为只显示 summary。
+        || (runHeaderNotice ? '' : formatScheduledTaskRunError(runError, {
           durationMs: runDurationMs,
           timeoutSeconds: runTimeoutSeconds,
-        })
+        }))
         || '',
-    [runError, runDurationMs, runTimeoutSeconds, runSummary],
+    [runError, runDurationMs, runTimeoutSeconds, runSummary, runHeaderNotice],
   );
 
   const loadSession = useCallback(async (isRetry = false): Promise<boolean> => {
@@ -265,6 +300,13 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
     () => cleanRunMessages(slicedMessages),
     [slicedMessages],
   );
+  // 切片里已经有本轮错误卡（欠费轮落库的 system 错误消息、引擎兜底条——由
+  // AssistantTurnBlock 渲染成红卡）时，顶部台账错误行不再重复挂：两处文案同句，
+  // 挂两遍用户看到的是「两条报错」。见 runHeaderNotice 注释里的口径。
+  const sliceHasErrorCard = useMemo(
+    () => cleanedMessages.some(isCoworkErrorBearingMessage),
+    [cleanedMessages],
+  );
   const displayItems = useMemo(() => buildDisplayItems(cleanedMessages), [cleanedMessages]);
   const turns = useMemo(() => buildConversationTurns(displayItems), [displayItems]);
 
@@ -382,6 +424,34 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
             <XMarkIcon className="w-5 h-5" />
           </button>
         </div>
+
+        {/* 顶部错误行：与运行历史列表行同一句话（同函数同参数），失败 run 的
+            详情必须与列表一致 —— 2026-11-11 报障「里面报错跟外面报错对应不上」。
+            切片里已渲染本轮错误卡时不重复（见 sliceHasErrorCard）。 */}
+        {runHeaderNotice && !sliceHasErrorCard && (
+          <div
+            className={`flex items-start gap-2 px-5 py-2.5 border-b border-border-subtle ${
+              runHeaderNotice.tone === 'error' ? 'bg-red-500/5' : 'bg-yellow-500/5'
+            }`}
+          >
+            <i
+              className={`iconfont icon-ico_error flex-shrink-0 text-[16px] ${
+                runHeaderNotice.tone === 'error' ? 'text-red-500' : 'text-yellow-600 dark:text-yellow-400'
+              }`}
+              style={{ lineHeight: 1 }}
+              aria-hidden="true"
+            />
+            <div
+              className={`min-w-0 whitespace-pre-wrap break-words text-xs leading-5 ${
+                runHeaderNotice.tone === 'error'
+                  ? 'text-red-500'
+                  : 'text-yellow-600 dark:text-yellow-400'
+              }`}
+            >
+              {runHeaderNotice.text}
+            </div>
+          </div>
+        )}
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto">

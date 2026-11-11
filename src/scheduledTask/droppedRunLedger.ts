@@ -106,11 +106,21 @@ function parseDroppedRunRows(
   return entries;
 }
 
-/** 引擎后来补写了同 runId 的 gateway 行时清掉本地合成行（防双记）。 */
+/**
+ * 引擎后来补写了同一轮的 gateway 行时清掉本地合成行（防双记）。
+ *
+ * [2026-11-11 1111 现场 job 69e0512b] 入参从 `(jobId, runId)` 改成整条 entry：
+ * 被重启打断的轮从来等不到 runKey 回灌，台账行的 runId 恒为 null，key 落成
+ * `ts-<startedAtMs>` 形态。旧签名按 `:${runId}` 拼 key 删，对 null 拼出
+ * `:<jobId>:null`，一行都删不掉 —— 运行历史于是把引擎 startup repair 补的
+ * task_runs 行和这条台账行同时列出来（同一时间戳、同一文案，用户看到的就是
+ * 「2 条记录」）。改走 droppedRunKey 的同一套兜底口径，两种形态都能删。
+ */
 export function clearDroppedRun(
   db: BetterSqlite3.Database,
-  jobId: string,
-  runId: string,
+  entry: Pick<DroppedRunLedgerEntry, 'jobId' | 'runId' | 'startedAtMs'>,
 ): void {
-  db.prepare('DELETE FROM kv WHERE key = ?').run(`${KEY_PREFIX}${jobId}:${runId}`);
+  db.prepare('DELETE FROM kv WHERE key = ?').run(
+    droppedRunKey(entry.jobId, entry.runId, entry.startedAtMs),
+  );
 }

@@ -2720,6 +2720,13 @@ const Settings: React.FC<SettingsProps> = ({
       }
 
       didSaveRef.current = true;
+      // 1111 报障：保存成功后弹窗直接关闭、无任何反馈（钉钉开关 →「待保存」黄条 →
+      // 点保存后尤其无感）。这里在关闭前发全局 toast；Toast 渲染在 App 层
+      // （z-[10000]），不会被设置弹窗（z-[100]）遮挡。失败路径走下方 setError，
+      // 已由 ErrorMessage 展示，无需 toast。
+      window.dispatchEvent(new CustomEvent('app:showToast', {
+        detail: { message: i18nService.t('settingsSaved'), success: true },
+      }));
       onClose();
     } catch (error) {
       console.error('[Settings] failed to save settings:', error);
