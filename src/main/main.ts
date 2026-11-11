@@ -26,6 +26,7 @@ import { CoworkSystemMessageKind } from '../common/coworkSystemMessages';
 import { buildGoalSettingMessageMetadata } from '../common/goalCommandDisplay';
 import type { OpenClawSessionPatch } from '../common/openclawSession';
 import { buildSessionTitleFromInput } from '../common/sessionTitle';
+import { recordExpectedInterruption } from '../scheduledTask/expectedInterruptionLedger';
 import {
   migrateScheduledTaskRunsToOpenclaw,
   migrateScheduledTasksToOpenclaw,
@@ -4311,6 +4312,15 @@ const _syncOpenClawConfigImpl = async (
   // 上一趟快照还没重锚、第二趟又整进程 kill 的 16s 双杀（2026-09-10 13:44 实录）。
   // finally 释放：重启失败绝不能把锁卡死饿死后续 model-sync。
   return withHardRestartGate(options.reason, async () => {
+    // [W1-3 预期中断取证] 回调第一行同步写：config-sync 硬重启要杀网关了，留下
+    // 时间与原因。必须先于 disconnectGatewayClient——之后的任何一步都可能撞上
+    // 硬超时强杀，先写先留痕。
+    recordExpectedInterruption(getStore().getDatabase(), {
+      atMs: Date.now(),
+      cause: 'config-sync-restart',
+      trigger: options.reason,
+      gatewaySpawnedAtMs: manager.getGatewaySpawnedAt(),
+    });
     console.log(
       `${D()} ──── HARD RESTART EXECUTING. reason=${options.reason}, phase=${status.phase}, port=${status.message?.match(/loopback:(\d+)/)?.[1] ?? 'unknown'}`,
     );
@@ -19064,6 +19074,15 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
   ): Promise<void> => {
     const cleanupStartedAt = Date.now();
     console.log(`[Main] App cleanup started for ${reason}`);
+    // [W1-3 预期中断取证] 必须在任何 await 之前同步写（better-sqlite3 单语句，
+    // 毫秒级）：20s watchdog 强杀或 OS 硬杀发生在后面的 await 里，这条写完才算
+    // 「这轮清理的杀网关行为」留下了痕迹。渲染/状态机不动，仅取证。
+    recordExpectedInterruption(getStore().getDatabase(), {
+      atMs: Date.now(),
+      cause: 'app-cleanup',
+      trigger: reason,
+      gatewaySpawnedAtMs: getOpenClawEngineManager().getGatewaySpawnedAt(),
+    });
     serverModelSyncRecovery.dispose();
     getOpenClawEngineManager().removeListener('status', notifyServerModelSyncReady);
     unsubscribeModelSyncRestart();
@@ -19226,7 +19245,11 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       exitAppProcess(1);
     }, APP_CLEANUP_WATCHDOG_MS);
 
-    void runAppCleanup()
+    // 把 trigger 传进去：runAppCleanup 的 reason 默认值是 'quit'，之前所有退出
+    // 路径（用户确认/bypass/信号/force-exit）在 happy path 上都只打 'quit'，
+    // 现场诊断时无法回答「谁退出的」（2026-11-09 诊断包 2e712cff：15:04/15:10
+    // 两次静默退出全部候选路径都因缺日志不可归因）。
+    void runAppCleanup(trigger)
       .catch(error => {
         console.error(`[Main] Cleanup error (trigger=${trigger}):`, error);
       })
@@ -19251,7 +19274,11 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       return;
     }
     if (verdict === AppQuitRequestVerdict.Bypass) {
-      runAppCleanupAndExit('before-quit');
+      // bypass = 程序化退出（更新安装/relaunch/OS 关机）先 armBypass 再 app.quit()，
+      // quitAppWithoutConfirmation 已经打过它的 reason，这里补 verdict 一行，
+      // 让 cleanup 日志（trigger=before-quit:bypass）可直接归因。
+      console.log('[Main] before-quit: quitting without confirmation (verdict=bypass)');
+      runAppCleanupAndExit('before-quit:bypass');
       return;
     }
 
@@ -19269,7 +19296,11 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       )
       .then(confirmed => {
         if (appQuitConfirmationGate.finishPrompt(confirmed)) {
-          runAppCleanupAndExit('before-quit');
+          // 弹窗确认是唯一没有程序化 reason 的退出来源——1111 现场两次静默
+          // 退出唯一无法排除的候选就是它。打一行确认日志，cleanup 日志的
+          // trigger=before-quit:quit-confirmed 即可直接归因。
+          console.log('[Main] before-quit: user confirmed quit at the confirmation prompt');
+          runAppCleanupAndExit('before-quit:quit-confirmed');
         } else {
           console.log('[Main] quit cancelled at the confirmation prompt');
         }
