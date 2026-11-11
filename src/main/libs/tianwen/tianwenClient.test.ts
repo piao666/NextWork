@@ -1,7 +1,11 @@
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import type { TianwenConfig } from '../../../shared/tianwen/constants';
 import {
+  downloadKbDocument,
   ensureNextWorkKb,
   normalizeTianwenSearchResponse,
   searchKnowledge,
@@ -248,5 +252,74 @@ describe('ensureNextWorkKb', () => {
     vi.stubGlobal('fetch', fetchMock);
 
     await expect(ensureNextWorkKb(config)).rejects.toThrow('Embedding 模型');
+  });
+});
+
+describe('downloadKbDocument target directory', () => {
+  const tempDirs: string[] = [];
+
+  const makeDir = (): string => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tianwen-download-test-'));
+    tempDirs.push(dir);
+    return dir;
+  };
+
+  const binaryResponse = (body: string, fileName: string): Response => (
+    new Response(Buffer.from(body), {
+      status: 200,
+      headers: { 'content-disposition': `attachment; filename="${fileName}"` },
+    })
+  );
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    for (const dir of tempDirs.splice(0)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('keeps the legacy temp directory when no target directory is provided', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(binaryResponse('payload', 'kb-download-test.txt')));
+
+    const result = await downloadKbDocument(config, 'doc-1', 'kb-download-test.txt');
+
+    expect(result.success).toBe(true);
+    expect(result.filePath).toBe(path.join(os.tmpdir(), 'nextwork-tianwen-downloads', 'kb-download-test.txt'));
+    expect(fs.readFileSync(result.filePath as string, 'utf-8')).toBe('payload');
+  });
+
+  test('writes into the provided NextWork download directory', async () => {
+    const dir = makeDir();
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(binaryResponse('payload', 'report.md')));
+
+    const result = await downloadKbDocument(config, 'doc-1', 'report.md', { targetDir: dir });
+
+    expect(result.success).toBe(true);
+    expect(result.filePath).toBe(path.join(dir, 'report.md'));
+    expect(fs.readFileSync(result.filePath as string, 'utf-8')).toBe('payload');
+  });
+
+  test('de-duplicates instead of overwriting an existing file in the target directory', async () => {
+    const dir = makeDir();
+    fs.writeFileSync(path.join(dir, 'report.md'), 'existing');
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(binaryResponse('payload', 'report.md')));
+
+    const result = await downloadKbDocument(config, 'doc-1', 'report.md', { targetDir: dir });
+
+    expect(result.success).toBe(true);
+    expect(result.filePath).toBe(path.join(dir, 'report (1).md'));
+    expect(fs.readFileSync(path.join(dir, 'report.md'), 'utf-8')).toBe('existing');
+    expect(fs.readFileSync(result.filePath as string, 'utf-8')).toBe('payload');
+  });
+
+  test('falls back to the temp directory when the target directory is unusable', async () => {
+    const blocked = path.join(makeDir(), 'not-a-directory');
+    fs.writeFileSync(blocked, 'file');
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(binaryResponse('payload', 'blocked.txt')));
+
+    const result = await downloadKbDocument(config, 'doc-1', 'blocked.txt', { targetDir: blocked });
+
+    expect(result.success).toBe(true);
+    expect(result.filePath).toBe(path.join(os.tmpdir(), 'nextwork-tianwen-downloads', 'blocked.txt'));
   });
 });

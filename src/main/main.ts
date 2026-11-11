@@ -12026,6 +12026,7 @@ if (!gotTheLock) {
     getStore: () => getStore(),
     getAccountOwnerKey: getCurrentOwnerAccountKey,
     connectCurrentUser: tianwenAutoConnector.connectCurrentUser,
+    getDownloadsPath: () => app.getPath('downloads'),
     syncOpenClawConfig,
   });
   tianwenAutoConnector.schedule('startup-session-restore');

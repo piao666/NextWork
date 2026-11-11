@@ -53,11 +53,27 @@ export interface TianwenHandlerDeps {
   getStore: () => SqliteStore;
   getAccountOwnerKey: () => string;
   connectCurrentUser: (baseUrl?: string) => Promise<TianwenAutoConnectResult>;
+  /** 用户可见的 NextWork 下载目录（系统下载目录，用户可能在系统里改过位置）。 */
+  getDownloadsPath: () => string;
   syncOpenClawConfig: (options: {
     reason: string;
     restartGatewayIfRunning?: boolean;
     expectedImpact?: OpenClawConfigImpact;
   }) => Promise<{ success: boolean; changed: boolean }>;
+}
+
+/**
+ * 解析「NextWork 下载目录」：优先系统下载目录。取不到（未设置/异常/空值）时返回
+ * undefined，由 downloadKbDocument 回退到临时目录，保持旧行为兼容。
+ */
+function resolveDownloadTargetDir(deps: TianwenHandlerDeps): string | undefined {
+  try {
+    const dir = deps.getDownloadsPath();
+    return dir && dir.trim() ? dir : undefined;
+  } catch (error) {
+    console.warn('[Tianwen] failed to resolve downloads directory, falling back to temp', error);
+    return undefined;
+  }
 }
 
 /**
@@ -376,7 +392,10 @@ export function registerTianwenHandlers(deps: TianwenHandlerDeps): void {
       if (!config?.apiKey) {
         return { success: false, message: '未配置天问 API key' };
       }
-      return await downloadKbDocument(config, documentId, fileName);
+      // 落盘到用户可见的 NextWork 下载目录；取不到时由 downloadKbDocument 回退临时目录。
+      return await downloadKbDocument(config, documentId, fileName, {
+        targetDir: resolveDownloadTargetDir(deps),
+      });
     },
   );
 

@@ -670,7 +670,50 @@ export async function listKbTags(
 }
 
 /**
- * 下载知识库文件（GET /knowledge/:id/download，blob 落盘到临时目录）。
+ * 临时下载目录：历史行为，内部调用方（预览、知识审计收编）与兜底沿用。
+ */
+const TIANWEN_TEMP_DOWNLOAD_DIR = path.join(os.tmpdir(), 'nextwork-tianwen-downloads');
+
+/**
+ * 解析落盘目录。
+ *
+ * 优先用户可见的「NextWork 下载目录」（preferredDir，即系统下载目录）；未提供或
+ * 不可写时回退到临时目录，保持旧行为兼容。返回值里的 userVisible 用来决定是否对
+ * 同名文件去重——内部临时目录保持覆盖语义不变。
+ */
+function resolveDownloadDir(preferredDir?: string): { dir: string; userVisible: boolean } {
+  const trimmed = preferredDir?.trim();
+  if (trimmed) {
+    try {
+      fs.mkdirSync(trimmed, { recursive: true });
+      return { dir: trimmed, userVisible: true };
+    } catch {
+      // 用户可见目录不可写（权限/路径失效等）：回退到临时目录。
+    }
+  }
+  fs.mkdirSync(TIANWEN_TEMP_DOWNLOAD_DIR, { recursive: true });
+  return { dir: TIANWEN_TEMP_DOWNLOAD_DIR, userVisible: false };
+}
+
+/**
+ * 生成不覆盖既有文件的落盘路径：`report.pdf` → `report (1).pdf`。
+ * 只用于用户可见目录，避免静默覆盖用户的同名文件。
+ */
+function uniqueDownloadPath(dir: string, safeName: string): string {
+  const ext = path.extname(safeName);
+  const base = ext ? safeName.slice(0, -ext.length) : safeName;
+  let candidate = path.join(dir, safeName);
+  for (let index = 1; fs.existsSync(candidate); index += 1) {
+    candidate = path.join(dir, `${base} (${index})${ext}`);
+  }
+  return candidate;
+}
+
+/**
+ * 下载知识库文件（GET /knowledge/:id/download，blob 落盘）。
+ *
+ * `options.targetDir` 传用户可见的 NextWork 下载目录（系统下载目录）时落盘到该目录，
+ * 并对同名文件去重；未传时沿用历史临时目录行为（内部调用方使用）。
  *
  * @returns 下载后的本地文件绝对路径
  */
@@ -678,6 +721,7 @@ export async function downloadKbDocument(
   config: TianwenConfig,
   documentId: string,
   fileName?: string,
+  options?: { targetDir?: string },
 ): Promise<TianwenDownloadResult> {
   const baseUrl = resolveBaseUrl(config);
   const resp = await tianwenFetch(
@@ -705,9 +749,10 @@ export async function downloadKbDocument(
   // 清理文件名中的非法字符
   const safeName = resolvedName.replace(/[\\/:*?"<>|]/g, '_');
 
-  const downloadDir = path.join(os.tmpdir(), 'nextwork-tianwen-downloads');
-  fs.mkdirSync(downloadDir, { recursive: true });
-  const filePath = path.join(downloadDir, safeName);
+  const { dir: downloadDir, userVisible } = resolveDownloadDir(options?.targetDir);
+  const filePath = userVisible
+    ? uniqueDownloadPath(downloadDir, safeName)
+    : path.join(downloadDir, safeName);
   fs.writeFileSync(filePath, buffer);
   return { success: true, filePath };
 }
@@ -768,11 +813,10 @@ export async function previewKbDocument(
     return { success: true, fileName, mimeType, text };
   }
 
-  // 非文本：落盘复用下载目录
+  // 非文本：落盘复用临时下载目录（仅用于应用内预览，不落到用户下载目录）
   const buffer = Buffer.from(await resp.arrayBuffer());
   const safeName = (fileName || `tianwen-${documentId}`).replace(/[\\/:*?"<>|]/g, '_');
-  const downloadDir = path.join(os.tmpdir(), 'nextwork-tianwen-downloads');
-  fs.mkdirSync(downloadDir, { recursive: true });
+  const { dir: downloadDir } = resolveDownloadDir();
   const filePath = path.join(downloadDir, safeName);
   fs.writeFileSync(filePath, buffer);
   return { success: true, fileName, mimeType, filePath };
