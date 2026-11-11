@@ -27,7 +27,7 @@ import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 import type { ClassifyDirectRaceResult } from './directCoworkClassify';
-import type { L2FailureReason, ValidComplexity } from './directCoworkClassifyContract';
+import type { L2FailureReason, ValidCategory, ValidComplexity } from './directCoworkClassifyContract';
 import { isValidComplexity } from './directCoworkClassifyContract';
 import { getNativeTraceDir } from './layaNativeTrace';
 
@@ -118,19 +118,60 @@ export function isL2ShadowRaceEnabled(
 }
 
 // ─────────────────────────────────────────────────────────────────────────
-// L2-tier criteria v3.3（2026-11-10 终版，取代裁决⑫口径）
+// L2-tier criteria v3.4（2026-11-11：category 恢复 + complexity 与 V3 同源）
+//
+// **为什么必须产 category（D1 修订）**：Phase 3 的动态路由链是
+//   category → dimension → `resolveDimensionOrderedChain` 重排 → 取该维度 head。
+//   D1 原决策「B 臂 classification 恒 null」把这条链的第一环掐断了——实测 43 个
+//   强档轮 dimension 100% 为 null，维度重排退化成恒等链，所有 complex 只能挤到
+//   「链上第一个活的模型」（对照：同期 race 链 425 强档轮 dimension 全有效，
+//   模型真的按 code/instruction/agent 维度分流）。所以 B 臂必须产出 category。
+//
+// **为什么 criteria 文本必须与 V3 同源**：Laya 与 race 是同一路由决策的两条实现，
+//   判定语义一旦漂移，两臂对照的差异就混进了「提示词不同」这个噪声。这里的十类
+//   定义与 complexity 三档逐字对齐 `CLASSIFY_PROMPT_V3`（`directCoworkClassifyPrompt.ts`）
+//   ——改 V3 必须同步评估这里（风险 R9）。
+//   V3 的第四档 `reasoning` 在 L2 侧并入 `complex`（decideTurnTier 同臂处理），
+//   故三档 complex 文本 = V3 的 complex + reasoning 语义。
 // ─────────────────────────────────────────────────────────────────────────
 
+/** instructions 与 V3 的【一、输入与上下文】+【四、关键判定纪律】同源（压缩为 choice 体）。 */
 export const L2_LAYA_CRITERIA_INSTRUCTIONS =
-  '仅按任务描述的实际执行负载从三档选最贴近的一档。基准：①区分询问/讨论/计划咨询与要求实际执行，只产生口头或文字结论的不升档；②挂载技能、插件或数字员工不代表任务复杂；③只依据明确写出的信息判断，不假设未提供的附件、工具或隐藏工作量，不凭任务名称或交付物字面升档。' as const;
+  '仅按任务描述的实际执行负载判断，不凭任务名称、交付物字面、文件数量、输入长度升档或降档。基准：①只对当前请求分类，历史提问仅用于理解指代；②「继续/那这个呢/照刚才的方式」等承接语句结合历史任务判断；③挂载 Skill、数字员工或插件不代表任务复杂，不得仅因会话环境升档；④仅依据当前输入中明确的信息判断，不假设未提供的附件内容、工具调用或隐藏工作量；⑤区分「询问如何做」与「要求实际执行」——只产生口头或文字结论、不产出成果物的不升档；⑥信息不足时按已明确的工作量判断，不因任务可能复杂而一律升档。' as const;
 
+/**
+ * complexity 三档（与 V3 的 simple/medium/complex 同源；V3 的 reasoning 并入 complex）。
+ * 2026-11-11 关键修订：删除 v3.3 ② 的「即使单文件、即使演示用途」——V3 的 complex
+ * 要求「完整、结构化、多模块、大规模成果」，单文件 demo/原型属 medium（这正是
+ * 上一批 4 例 laya-stronger 的成因：v3.3 把单文件小游戏误升 complex）。
+ */
 export const L2_LAYA_CRITERIA = {
   simple:
-    '闲聊问候、事实查询、概念解释、短句翻译、改措辞；仅询问「如何做」的计划咨询与只讨论不执行的对话。不产出成果物。',
+    '简单闲聊、确定性事实、简短解释、短句翻译、局部轻量修改（不含需要实际写出或修改可运行代码片段的改动）。通常不需要多个相互依赖的执行步骤，也没有明显推理难点。仅询问「如何做」的计划咨询、只讨论不执行的对话（不产出成果物），归本档。',
   medium:
-    '需要 1-3 步推理或单次写作/工具调用：常规写作、总结、翻译、局部代码或调试——解释、修改单个函数等局部任务按本档起判；轻量转写与版式转换（原样转文档、改排版、插小表格）；单张示意图或流程图的图形生成（如 SVG）；自拟虚构内容的数据/文档类轻交付（虚构数据小表格、公式化短文——不要求真实可运行的场景）。',
+    '需要一定知识组织、常规专业分析、局部代码编写或调试、有限材料处理、少量简单操作、单张示意图或流程图的图形生成（如 SVG）。任务有一定工作量，但不构成复杂的执行依赖链或大型交付。',
   complex:
-    '要求实际执行的重负载，满足其一即本档：①真实读取并整理材料、产出完整结构化成果（正式纪要、报告、成型多表）——即使仅单个文件；②要求实际写出可运行的代码交付——完整网页、应用或脚本的实现，判据是要求生成文件并实际运行验证（即使单文件、即使演示用途；仅制作示意图或图形排版不在此列）；③实际访问网页、提取多项信息、核验来源、保存结果等真实工具操作——不因答案简短降档、不要求多步；④完整成体系的大型结构化交付（多模块系统并测试、成体系多页演示）；⑤跨多系统多文件综合、需大量检索并逐条核验来源的合成；⑥确有复杂数学推导或严密逻辑论证的（不单设推理档）。',
+    '必须实际完成多个相互依赖的工具或操作步骤，或者交付完整、结构化、多模块、大规模成果。例如：真实浏览器访问→读取→提取并核验信息；制作完整多页 PPT；跨多份材料分析并形成正式报告；实现多模块可运行系统并测试。复杂度取决于实际执行负载，而非文字长度。真实工具操作类的 complex 不以步骤数量为必要条件——但仅查询单一事实、读取单个值的不算。核心难点是复杂数学推导、非平凡算法证明、严密逻辑论证或多约束深度权衡的也归本档（L2 不单设 reasoning 档）；仅涉及技术、代码或多个工具步骤不等于本档。',
+} as const;
+
+/**
+ * category 十类（**逐字对齐 `CLASSIFY_PROMPT_V3`【二、任务类别 category】**）。
+ * 这是动态路由链的第一环：category → dimension → 维度重排 → 该维度 head 模型。
+ */
+export const L2_LAYA_CATEGORY_CRITERIA_INSTRUCTIONS =
+  '判断当前请求属于哪一类任务，必须从左列十类中选择且只能选择一类。类别表示任务性质，不直接决定复杂度；混合任务按主要目标和实际执行需求选择最适合的一类。' as const;
+
+export const L2_LAYA_CATEGORY_CRITERIA = {
+  'qa:knowledge': '事实查询、概念解释、一般知识问答。',
+  'code:generation': '编写、实现、修改代码或软件功能。',
+  'code:debugging': '排查报错、定位缺陷、修复问题。',
+  'agent:multi_step_planning': '需要协调多个依赖步骤、工具或系统完成的任务。',
+  'writing:draft': '撰写、改写、润色文章、文档及其他内容。',
+  'summary:short': '总结、提炼、归纳已有内容。',
+  'translation': '语言翻译。',
+  'reasoning:math': '数学计算、公式推导、数学证明。',
+  'reasoning:analysis': '非平凡逻辑分析、复杂论证、多约束权衡。',
+  'chitchat': '问候、闲聊、简单互动。',
 } as const;
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -144,11 +185,19 @@ export function buildL2LayaPayload(input: {
   return {
     model: input.model,
     state: `任务：${input.taskText}`,
+    // 2026-11-11（D1 修订）：一次调用同时要 category 与 complexity——category 是
+    // 动态路由链的第一环（→ dimension → 维度重排），缺了它 B 臂就退化成固定 head。
+    // systemone 的 `questions` 本就是按 key 组织的多问题映射，实测零额外延迟。
     questions: {
       complexity_choice: {
         type: 'choice',
         instructions: L2_LAYA_CRITERIA_INSTRUCTIONS,
         criteria: L2_LAYA_CRITERIA,
+      },
+      category_choice: {
+        type: 'choice',
+        instructions: L2_LAYA_CATEGORY_CRITERIA_INSTRUCTIONS,
+        criteria: L2_LAYA_CATEGORY_CRITERIA,
       },
     },
   };
@@ -165,6 +214,9 @@ export type L2LayaDecision = {
   status: L2LayaDecisionStatus;
   /** valid 时填三档之一；其余一律 null（不伪造成合法结论）。 */
   complexity: ValidComplexity | null;
+  /** 2026-11-11（D1 修订）：category 十类之一。valid 时必有值——它是动态路由链
+   *  的第一环（→ dimension → 维度重排 → 该维度 head 模型）。缺失/越界 → invalid。 */
+  category: ValidCategory | null;
   confidence: number | null;
   noneProbability: number | null;
   /** fetch 总耗时（含网络/网关），独立于模型自报 latency_ms。 */
@@ -186,6 +238,8 @@ type RawAnswers = {
 /**
  * strict parser：只接受 `simple/medium/complex` 三档 + 容错 `'reasoning'`→`'complex'`
  * （针对网关侧潜在枚举漂移，独立回归用例见 layaTierChain.test.ts）。
+ * 2026-11-11：同时解析 `category_choice`（十类 strict 白名单）——两个 question 缺一
+ * 即 invalid（category 是动态路由第一环，缺了它就退回固定 head，宁可走兜底腿）。
  * 缺失/空白/类型错误/越界一律 `invalid`，绝不伪造成合法结论。
  */
 export function parseL2LayaTierDecision(
@@ -196,6 +250,7 @@ export function parseL2LayaTierDecision(
   ): Omit<L2LayaDecision, 'latencyMs' | 'errorDetail'> => ({
     status,
     complexity: null,
+    category: null,
     confidence: null,
     noneProbability: null,
     modelLatencyMs: null,
@@ -223,6 +278,12 @@ export function parseL2LayaTierDecision(
   if (!isValidComplexity(value) || value === 'reasoning') {
     return invalid('invalid');
   }
+  // category_choice：十类 strict 白名单（与 VALID_CATEGORIES 同源）。
+  const rawCategory = (body.answers?.category_choice as { choice?: unknown } | undefined)?.choice;
+  const category = typeof rawCategory === 'string' ? rawCategory.trim() : '';
+  if (!isValidL2LayaCategory(category)) {
+    return invalid('invalid');
+  }
   const confidence = (answer as { confidence?: unknown }).confidence;
   const noneProbability = (answer as { none_probability?: unknown }).none_probability;
   const usageInput = body.usage?.input_tokens;
@@ -230,11 +291,35 @@ export function parseL2LayaTierDecision(
   return {
     status: 'valid',
     complexity: value as Exclude<ValidComplexity, 'reasoning'>,
+    category,
     confidence: typeof confidence === 'number' ? confidence : null,
     noneProbability: typeof noneProbability === 'number' ? noneProbability : null,
     modelLatencyMs: typeof modelLatency === 'number' ? modelLatency : null,
     inputTokens: typeof usageInput === 'number' ? usageInput : null,
   };
+}
+
+/**
+ * category 十类 strict 白名单（2026-11-11）。与 `VALID_CATEGORIES` 同源——
+ * 用本地 const 数组而非直接 import，避免与 contract 模块形成循环依赖，同时
+ * 让「十类定义」在本模块内一眼可见（与 V3 prompt 逐字对应）。
+ */
+const L2_LAYA_VALID_CATEGORIES = [
+  'qa:knowledge',
+  'code:generation',
+  'code:debugging',
+  'agent:multi_step_planning',
+  'writing:draft',
+  'summary:short',
+  'translation',
+  'reasoning:math',
+  'reasoning:analysis',
+  'chitchat',
+] as const satisfies readonly ValidCategory[];
+
+export function isValidL2LayaCategory(value: unknown): value is ValidCategory {
+  return typeof value === 'string'
+    && (L2_LAYA_VALID_CATEGORIES as readonly string[]).includes(value);
 }
 
 /**
@@ -251,6 +336,7 @@ export async function callL2LayaTierClassification(input: {
   const fail = (status: L2LayaDecisionStatus, detail: string): L2LayaDecision => ({
     status,
     complexity: null,
+    category: null,
     confidence: null,
     noneProbability: null,
     modelLatencyMs: null,
@@ -288,6 +374,7 @@ export async function callL2LayaTierClassification(input: {
     return {
       status: aborted ? 'timeout' : 'invalid',
       complexity: null,
+      category: null,
       confidence: null,
       noneProbability: null,
       modelLatencyMs: null,
@@ -399,8 +486,14 @@ export function settleShadowRaceTrace(input: {
 export type L2LayaChainSource = 'laya' | 'llm_fallback';
 
 export type L2ChainResult = {
-  /** 链路 B 恒为 null（D1），调用方据此绕开 classification 路径。 */
-  classification: null;
+  /**
+   * 2026-11-11（D1 修订）：**不再恒 null**。Laya valid 时给出 `{category, complexity}`，
+   * 与 race 臂的 `DirectClassification` 同形状——这是动态路由链的第一环：
+   *   category → `resolveDimensionForClassification` → 维度重排 → 该维度 head 模型。
+   * 修复前恒 null 导致 43/43 强档轮 dimension 为 null、所有 complex 挤固定 head。
+   * 兜底腿命中时取其真实 classification；双挂为 null（走 §九 null 兜底）。
+   */
+  classification: { category: ValidCategory; complexity: ValidComplexity } | null;
   /** 生效 complexity（Laya valid → laya 给的；fallback → 兜底腿给的）。 */
   complexity: ValidComplexity | null;
   /** 兜底是否被触发。 */
@@ -454,7 +547,8 @@ export async function classifyDirectByLayaChain(input: {
   env?: Record<string, string | undefined>;
   deps: {
     runLlmFallback: () => Promise<{
-      classification: { complexity: ValidComplexity } | null;
+      /** 2026-11-11：兜底腿的真实分类（含 category——动态路由第一环，不能丢）。 */
+      classification: { category: string; complexity: ValidComplexity } | null;
       failure: L2FailureReason | null;
       model: string;
       latencyMs: number;
@@ -472,10 +566,11 @@ export async function classifyDirectByLayaChain(input: {
     fetchImpl: input.fetchImpl,
   });
 
-  if (decision.status === 'valid' && decision.complexity) {
+  if (decision.status === 'valid' && decision.complexity && decision.category) {
     const model = (config.model ?? 'laya').trim() || 'laya';
     return {
-      classification: null,
+      // 2026-11-11（D1 修订）：产出真实 classification —— 动态路由链的第一环。
+      classification: { category: decision.category, complexity: decision.complexity },
       complexity: decision.complexity,
       fallbackApplied: false,
       fallbackComplexity: null,
@@ -497,7 +592,11 @@ export async function classifyDirectByLayaChain(input: {
   // 兜底腿自己的 failure 已通过其延迟 / 是否给出 classification 在
   // fallbackApplied / fallbackComplexity / complexity 三字段联合表达。
   return {
-    classification: null,
+    // 2026-11-11（D1 修订）：兜底腿命中时同样产出真实 classification——if 它只给
+    // complexity 没给合法 category，则退化为 null（宁可走 §九 null 兜底，也不塞伪值）。
+    classification: fb.classification && isValidL2LayaCategory(fb.classification.category)
+      ? { category: fb.classification.category, complexity: fb.classification.complexity }
+      : null,
     complexity: fb.classification?.complexity ?? null,
     fallbackApplied: true,
     fallbackComplexity: fb.classification?.complexity ?? null,

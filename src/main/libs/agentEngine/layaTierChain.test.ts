@@ -149,8 +149,17 @@ describe('buildL2LayaPayload', () => {
 });
 
 describe('parseL2LayaTierDecision · strict 三档白名单', () => {
-  const wrap = (choice: unknown, extras?: Record<string, unknown>) => ({
-    answers: { complexity_choice: { choice, ...(extras ?? {}) } },
+  // 2026-11-11（D1 修订）：payload 现在同时要 complexity 与 category，parser 缺一即
+  // invalid——所以 mock 体必须两个 question 都给。
+  const wrap = (
+    choice: unknown,
+    extras?: Record<string, unknown>,
+    category: unknown = 'chitchat',
+  ) => ({
+    answers: {
+      complexity_choice: { choice, ...(extras ?? {}) },
+      category_choice: { choice: category },
+    },
     usage: { input_tokens: 87 },
     latency_ms: 132,
   });
@@ -163,6 +172,31 @@ describe('parseL2LayaTierDecision · strict 三档白名单', () => {
       expect(d.inputTokens).toBe(87);
       expect(d.modelLatencyMs).toBe(132);
     }
+  });
+
+  it('category 十类 → 逐字透传（动态路由第一环）', () => {
+    for (const cat of [
+      'qa:knowledge', 'code:generation', 'code:debugging', 'agent:multi_step_planning',
+      'writing:draft', 'summary:short', 'translation', 'reasoning:math',
+      'reasoning:analysis', 'chitchat',
+    ]) {
+      const d = parseL2LayaTierDecision(wrap('medium', undefined, cat));
+      expect(d.status).toBe('valid');
+      expect(d.category).toBe(cat);
+    }
+  });
+
+  it('category 缺失 / 越界 / 非字符串 → invalid（不塞伪值）', () => {
+    // 缺 category_choice
+    expect(parseL2LayaTierDecision({
+      answers: { complexity_choice: { choice: 'medium' } },
+    }).status).toBe('invalid');
+    // 越界枚举
+    expect(parseL2LayaTierDecision(wrap('medium', undefined, 'code:refactor')).status).toBe('invalid');
+    // 类型错误
+    expect(parseL2LayaTierDecision(wrap('medium', undefined, 42)).status).toBe('invalid');
+    // 空白
+    expect(parseL2LayaTierDecision(wrap('medium', undefined, '   ')).status).toBe('invalid');
   });
 
   it('"reasoning" 容错映射 complex（裁决⑫枚举漂移防御）', () => {
@@ -200,13 +234,13 @@ describe('parseL2LayaTierDecision · strict 三档白名单', () => {
 
   it('confidence/noneProbability 类型守卫', () => {
     const d = parseL2LayaTierDecision({
-      answers: { complexity_choice: { choice: 'simple', confidence: 0.92, none_probability: 0.4 } },
+      answers: { complexity_choice: { choice: 'simple', confidence: 0.92, none_probability: 0.4 }, category_choice: { choice: 'chitchat' } },
     });
     expect(d.confidence).toBe(0.92);
     expect(d.noneProbability).toBe(0.4);
 
     const d2 = parseL2LayaTierDecision({
-      answers: { complexity_choice: { choice: 'simple', confidence: 'high', none_probability: null } },
+      answers: { complexity_choice: { choice: 'simple', confidence: 'high', none_probability: null }, category_choice: { choice: 'chitchat' } },
     });
     expect(d2.confidence).toBeNull();
     expect(d2.noneProbability).toBeNull();
@@ -249,7 +283,10 @@ describe('callL2LayaTierClassification · transport（fetch 注入）', () => {
       ok: true,
       status: 200,
       json: async () => ({
-        answers: { complexity_choice: { choice: 'medium', confidence: 0.7 } },
+        answers: {
+          complexity_choice: { choice: 'medium', confidence: 0.7 },
+          category_choice: { choice: 'writing:draft' },
+        },
         usage: { input_tokens: 50 },
         latency_ms: 220,
       }),
@@ -300,15 +337,22 @@ describe('classifyDirectByLayaChain · 主路径', () => {
   const makeFetch = (impl: () => Promise<unknown>) =>
     vi.fn().mockImplementation(impl) as unknown as typeof fetch;
 
-  const validBody = (choice: string) => ({
+  const validBody = (choice: string, category = 'code:generation') => ({
     ok: true,
     status: 200,
-    json: async () => ({ answers: { complexity_choice: { choice } }, usage: { input_tokens: 1 }, latency_ms: 1 }),
+    json: async () => ({
+      answers: {
+        complexity_choice: { choice },
+        category_choice: { choice: category },
+      },
+      usage: { input_tokens: 1 },
+      latency_ms: 1,
+    }),
   });
 
-  it('Laya valid → 不走兜底 + classification=null + source=laya', async () => {
+  it('Laya valid → 不走兜底 + 产出真实 classification + source=laya', async () => {
     const fbSpy = vi.fn();
-    const fetchImpl = makeFetch(async () => validBody('complex'));
+    const fetchImpl = makeFetch(async () => validBody('complex', 'code:generation'));
     const r = await classifyDirectByLayaChain({
       taskText: 'hi',
       env: BASE_ENV,
@@ -321,7 +365,9 @@ describe('classifyDirectByLayaChain · 主路径', () => {
     expect(r.source).toBe('laya');
     expect(r.fallbackApplied).toBe(false);
     expect(r.complexity).toBe('complex');
-    expect(r.classification).toBeNull();
+    // 2026-11-11（D1 修订）：classification 不再恒 null —— category 是动态路由
+    // 链的第一环（→ dimension → 维度重排 → 该维度 head 模型）。
+    expect(r.classification).toEqual({ category: 'code:generation', complexity: 'complex' });
     expect(fbSpy).not.toHaveBeenCalled();
   });
 

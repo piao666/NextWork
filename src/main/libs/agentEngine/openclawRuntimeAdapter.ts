@@ -249,6 +249,7 @@ import {
   classifyDirectComplexityRace,
   type ClassifyDirectRaceResult,
   DEFAULT_CLASSIFY_TIMEOUT_MS,
+  type DirectClassification,
   isEngineRouteTierEnabled,
   resolveClassifyExtraBody,
   resolveClassifyModel,
@@ -9520,7 +9521,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
                   });
                   return {
                     classification: outcome.classification
-                      ? { complexity: outcome.classification.complexity }
+                      ? {
+                          category: outcome.classification.category,
+                          complexity: outcome.classification.complexity,
+                        }
                       : null,
                     failure: outcome.failure ?? null,
                     model: readL2LayaFallbackModel(),
@@ -9705,12 +9709,22 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
 
     if (tierClassifyPromise) {
       const race = await tierClassifyPromise;
-      // L2-chain（L2-chain·2026-11-10 拍板 P1–P5）：链路 B 的 classification 恒 null
-      //（D1），race 的 classification 是真实对象。下游所有消费位用
-      // effectiveComplexity——laya 臂由 L2ChainResult.complexity 填、race 臂由
-      // classification.complexity 填——避免 D1 把 B 臂当成「null」（分类
-      // 失败轮）误判。
-      const classification = race.classification;
+      // L2-chain（2026-11-11 D1 修订）：**两臂现在都产出真实 classification**——
+      // Laya 臂经 systemone 的 category_choice 拿到十类，与 race 臂同形状。
+      // category 是动态路由链的第一环（→ classifyDimension → 维度重排 → 该维度
+      // head 模型）；此前 B 臂恒 null 使这条链整条失效（实测 43/43 强档轮
+      // dimension 为 null、所有 complex 挤固定 head）。
+      // 注意 L2 侧没有 pluginIssue 字段（B 臂不下发插件索引，C1 口径），
+      // 故用可选读取而不是直接访问。
+      const classification: DirectClassification | null = race.classification
+        ? {
+            category: race.classification.category,
+            complexity: race.classification.complexity,
+            ...('pluginIssue' in race.classification
+              ? { pluginIssue: race.classification.pluginIssue }
+              : {}),
+          }
+        : null;
       const effectiveComplexity: ValidComplexity | null = classification
         ? classification.complexity
         : ('complexity' in race ? race.complexity : null);

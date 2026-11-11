@@ -13329,7 +13329,10 @@ if (sessionAgentId !== 'main') {
                   });
                   return {
                     classification: fallbackOutcome.classification
-                      ? { complexity: fallbackOutcome.classification.complexity }
+                      ? {
+                          category: fallbackOutcome.classification.category,
+                          complexity: fallbackOutcome.classification.complexity,
+                        }
                       : null,
                     failure: fallbackOutcome.failure ?? null,
                     // classifyDirectComplexityOutcome 的返回不带 model 字段
@@ -13341,7 +13344,16 @@ if (sessionAgentId !== 'main') {
                 },
               },
             });
-            classification = null; // D1：B 臂 classification 恒 null（ category 不下发）
+            // 2026-11-11（D1 修订）：B 臂**产出真实 classification**——category 是
+            // 动态路由链的第一环（→ directDimension → 维度重排 → 该维度 head 模型）。
+            // 修复前恒 null 导致 dimension 100% 为 null、所有 complex 挤固定 head
+            // （实测 43/43 强档轮退化，而 race 链同期 425 轮维度全部有效）。
+            classification = l2.classification
+              ? {
+                  category: l2.classification.category,
+                  complexity: l2.classification.complexity as DirectClassification['complexity'],
+                }
+              : null;
             classifyRaceModel = l2.model;
             classifyRaceFailure = l2.failure;
             classifyTookMs = Date.now() - classifyStartedAt;
