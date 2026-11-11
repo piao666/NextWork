@@ -35,6 +35,7 @@
 .distillation-state-title { margin: 0; color: var(--distillation-text); font-size: 15px; font-weight: 400; line-height: 20px; }
 .distillation-state-title strong { font-weight: 500; }
 .distillation-state-background .distillation-state-title strong { font-weight: 600; }
+.distillation-state-long-material .distillation-state-title { overflow: hidden; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
 .distillation-state-subtitle { margin: 6px 0 0; color: var(--distillation-secondary); font-size: 13px; font-weight: 400; line-height: 20px; }
 .distillation-state-continue { display: block; height: 36px; margin: 16px auto 32px; padding: 8px 16px; border: 0.5px solid #b8b8b8; border-radius: 50px; background: transparent; color: #000000; font-size: 15px; font-weight: 600; line-height: 20px; white-space: nowrap; }
 .distillation-state-continue:hover { background: #f5f6f7; }
