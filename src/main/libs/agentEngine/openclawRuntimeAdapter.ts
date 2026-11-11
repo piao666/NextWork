@@ -156,11 +156,7 @@ import {
 import {
   extractGatewayHistoryEntries,
   extractGatewayMessageText,
-<<<<<<< HEAD
   type GatewayHistoryEntry,
-||||||| 17f69270c
-=======
->>>>>>> nextclaw-web/feat/11-30-merge-2026-11-30
   isGatewayMessageDegraded,
   isHeartbeatAckText,
   isPreCompactionMemoryFlushPromptText,
@@ -13895,18 +13891,12 @@ this.logAssistantModelLabel(
    * @param startedAtMs 这一轮 cron run 开始的时间戳。进程重启丢标记的那种
    *   （cronRunsInFlight 是内存 Map）拿不到，传 undefined —— 此时改为从会话尾部
    *   反查最后一条带 `openclawCronRunSessionKey` 的消息，用它的时间戳当起跑时刻。
-<<<<<<< HEAD
    * @param fallbackJobId 归属降级提示。[2026-11-10 会话 5f7d9d94 实锤] 被重启
    *   打断的轮，唤醒条只有 pendingScheduledTaskRun flag、永远等不到回灌补写
    *   runKey，上面的窗口/尾部反查必失败 —— 兜底条从此连 cronJobId 都标不出。
    *   反查失败时改用它：reconcile 路径闸③已用「jobId→会话 + 时间窗 + pending
    *   flag」三条件锁定这一轮的归属；channel-sync 路径解析自手头的 sessionKey。
    *   反查成功时它不参与（反查结果带 run 级信息，更精确）。
-||||||| 17f69270c
-   * @param startedAtMs 这一轮 cron run 开始的时间戳，仅用于日志。进程重启丢标记的
-   *   那种（cronRunsInFlight 是内存 Map）拿不到，传 undefined，日志记 unknown。
-=======
->>>>>>> nextclaw-web/feat/11-30-merge-2026-11-30
    */
   private surfaceDroppedCronRunNotice(
     sessionId: string,
@@ -13958,7 +13948,6 @@ this.logAssistantModelLabel(
       }
     } catch {
       // 反查失败不拦兜底消息本身：告知用户「这轮没结果」比归属标签更重要。
-<<<<<<< HEAD
     }
     // [2026-11-10] 反查落空且调用方给了归属提示 → 降级采用（见签名注释）。
     // cronRunId 保持 null：台账按 startedAtMs 比对（reconcile 闸④同口径）。
@@ -13969,9 +13958,6 @@ this.logAssistantModelLabel(
         `Session ${sessionId}.`,
         `Job ${cronJobId}.`,
       );
-||||||| 17f69270c
-=======
->>>>>>> nextclaw-web/feat/11-30-merge-2026-11-30
     }
 
     const errorMsg = this.store.addMessage(sessionId, {
@@ -14048,9 +14034,11 @@ this.logAssistantModelLabel(
    *   ④ 已报过：进程内 surfacedCronFailureRuns 互斥闸（同 runId）+ kv
    *      droppedRunLedger（跨进程持久，surfaceDroppedCronRunNotice 落条时写）；
    *   ⑤ 唤醒消息之后已有错误 system 条（事件其实收到了 —— 那条走的是
-   *      surfaceCronRunFailureMessage，文案不同但同样是报过）或 assistant 正文
-   *      （run 被杀前已吐过字，CronRunNoResult 的「也没有任何结果」会成谎话，
-   *      只能不补：会话里那段半截产出本身就在讲「跑到一半没了」）。
+   *      surfaceCronRunFailureMessage，文案不同但同样是报过）→ 不补；assistant
+   *      有正文（run 被杀前已吐过字）→ **改落 CronRunInterruptedByRestart 中断条
+   *      而非 CronRunNoResult**（2026-11-11 用户拍板「执行中被退出就要报」；那句
+   *      「也没有任何结果」在正文已在眼前的场景是谎话，见
+   *      surfaceCronRunInterruptedNotice 的注释）。
    *
    * 落条复用 surfaceDroppedCronRunNotice(sessionId, lastRunAtMs)：CronRunNoResult
    * 文案（与详情页/运行历史 1107 统一口径一字不差）、metadata.cronJobId 归属、
@@ -14089,7 +14077,6 @@ this.logAssistantModelLabel(
       lastRunAtMs - 5_000,
       lastRunAtMs + 60_000,
     );
-<<<<<<< HEAD
     let runId: string | null = null;
     if (runKey) {
       runId = runKey.match(/:run:([^:]+)$/)?.[1] ?? null;
@@ -14175,11 +14162,21 @@ this.logAssistantModelLabel(
         message => message.type === 'assistant' && message.content.trim() !== '',
       );
       if (hasAssistantOutput) {
+        // [2026-11-11 用户拍板] 「执行中被退出」必须报，不能因为有半截产出就静默
+        // （1111 现场会话 64d252ae / job 955dccb3：run 起飞 6 秒、模型流式吐了字、
+        // 退出硬杀，重进后这条分支静默 —— 会话里只有 turn 头的「已完成 · 4s」，
+        // 用户原话「属于还在执行中，我退出了，这块定时任务就要报错」）。
+        // 但不能落 CronRunNoResult（surfaceDroppedCronRunNotice 那句「也没有任何
+        // 结果」在正文已在眼前的场景是谎话）—— 改落 CronRunInterruptedByRestart：
+        // 文案如实（被重启中断、需重跑）、key 现成（i18n / 渲染侧 / RESTART_WINDOW
+        // 判据全部复用）。幂等：落条后下一轮 reconcile 的 hasErrorNotice 检查（本
+        // 方法同层前半，system 行可见性 2026-11-11 已修）会拦下，不重报。
         console.log(
-          '[CronRunStatus] interrupted-run reconcile: the interrupted run had partial output; skipping (the copy would lie).',
+          '[CronRunStatus] interrupted-run reconcile: the interrupted run had partial output; surfacing the restart-interrupted notice (NoResult copy would lie about the output).',
           `Session ${sessionId}.`,
           `Job ${jobId}.`,
         );
+        this.surfaceCronRunInterruptedNotice(sessionId, jobId);
         return;
       }
     }
@@ -14196,86 +14193,52 @@ this.logAssistantModelLabel(
     // fallbackJobId：见 surfaceDroppedCronRunNotice 签名注释 —— 被打断轮的唤醒条
     // 没有 runKey 可反查（回灌从未发生），闸①/③已锁定归属，直接把 jobId 传下去。
     this.surfaceDroppedCronRunNotice(sessionId, lastRunAtMs, jobId);
-||||||| 17f69270c
-=======
-    if (!runKey) {
-      console.log(
-        '[CronRunStatus] interrupted-run reconcile: no wake message in the run window; skipping.',
-        `Session ${sessionId}.`,
-        `Job ${jobId}.`,
-        `Started ${new Date(lastRunAtMs).toISOString()}.`,
-      );
-      return;
-    }
-    const runId = runKey.match(/:run:([^:]+)$/)?.[1] ?? null;
+    this.notifySessionsChanged(sessionId);
+  }
 
-    // ④ 已报过：进程内闸 + kv 台账（跨进程）。
-    if (runId && this.surfacedCronFailureRuns.get(runId)) {
-      console.log(
-        '[CronRunStatus] interrupted-run reconcile: this run already surfaced in-process; skipping.',
-        `Session ${sessionId}.`,
-        `Job ${jobId}.`,
-        `Run ${runId}.`,
-      );
-      return;
-    }
-    try {
-      const ledgerHasRun = listDroppedRuns(this.store.getDatabase(), jobId)
-        .some(entry => (runId ? entry.runId === runId : entry.startedAtMs === lastRunAtMs));
-      if (ledgerHasRun) {
-        console.log(
-          '[CronRunStatus] interrupted-run reconcile: this run already recorded in the dropped-run ledger; skipping.',
-          `Session ${sessionId}.`,
-          `Job ${jobId}.`,
-          `Run ${runId ?? '(unknown)'}.`,
-        );
-        return;
-      }
-    } catch {
-      // 台账读不了（库异常）不拦补偿本身 —— 后面还有第 ⑤ 层守卫。
-    }
+  /**
+   * [2026-11-11 用户拍板] 「执行中被退出」的半截产出场景专用：reconcile 闸⑤ 后半
+   * 检出 assistant 有字时调这里落一条中断报错条，替代原先的静默跳过。
+   *
+   * 为什么不落 CronRunNoResult（surfaceDroppedCronRunNotice）：那句「也没有任何
+   * 结果」在正文已落库的场景是谎话；也不复用 surfaceCronRunFailureMessage：这里
+   * 没有引擎失败原文可归类（事件早于 ws 握手必丢，reconcile 靠 job.state 反推），
+   * 文案/成因我们自己都知道 —— 被重启打断 —— 直接用 CronRunInterruptedByRestart
+   * 的现成文案与 key（i18n、渲染侧错误条、RESTART_WINDOW 判据全复用）。
+   *
+   * 与本文件其它出口的幂等关系：落条后，同轮再进 reconcile 时闸⑤ 前半的
+   * hasErrorNotice（system 行可见性 2026-11-11 修好）能看见这条 system 而拦下；
+   * 本方法自己再过一道 findAlreadySurfacedError（防止与 ws 在场那侧出口的
+   * surfaceCronRunFailureMessage 同轮重复 —— 那条文案与本条一字不差）。
+   * 不写 kv droppedRunLedger：引擎 startup repair 已给该 run 落了 receipt
+   * （status=interrupted），运行历史不缺行，合成会双记。
+   *
+   * @param sessionId 本地会话 id（调用方已确认存在且非 running）。
+   * @param cronJobId 归属任务（reconcile 闸① 拿到的 jobId）；渲染侧错误条据此把
+   *                  按钮动作换成「重跑那个任务」。
+   */
+  private surfaceCronRunInterruptedNotice(sessionId: string, cronJobId: string | null): void {
+    const content = t(CoworkErrorI18nKey.CronRunInterruptedByRestart);
+    if (this.findAlreadySurfacedError(sessionId, content)) return;
 
-    // ⑤ 唤醒消息之后已报过（错误条）或已吐过字（半截产出）→ 不补。
-    const messagesAfterWake = this.store.getSessionMessagesFrom(sessionId, lastRunAtMs - 5_000);
-    if (messagesAfterWake) {
-      const hasErrorNotice = messagesAfterWake.some(message => {
-        if (message.type !== 'system') return false;
-        const metadata = isRecord(message.metadata) ? message.metadata : {};
-        return typeof metadata.error === 'string' && metadata.error.trim() !== ''
-          || typeof metadata.errorKey === 'string' && metadata.errorKey.trim() !== '';
-      });
-      if (hasErrorNotice) {
-        console.log(
-          '[CronRunStatus] interrupted-run reconcile: an error notice already follows the wake message; skipping.',
-          `Session ${sessionId}.`,
-          `Job ${jobId}.`,
-        );
-        return;
-      }
-      const hasAssistantOutput = messagesAfterWake.some(
-        message => message.type === 'assistant' && message.content.trim() !== '',
-      );
-      if (hasAssistantOutput) {
-        console.log(
-          '[CronRunStatus] interrupted-run reconcile: the interrupted run had partial output; skipping (the copy would lie).',
-          `Session ${sessionId}.`,
-          `Job ${jobId}.`,
-        );
-        return;
-      }
-    }
-
+    const errorMsg = this.store.addMessage(sessionId, {
+      type: 'system',
+      content,
+      metadata: {
+        error: content,
+        errorKey: CoworkErrorI18nKey.CronRunInterruptedByRestart,
+        ...(cronJobId ? { cronJobId } : {}),
+      },
+    });
     console.log(
-      '[CronRunStatus] interrupted-run reconcile: the failure broadcast was lost before the ws handshake; surfacing it now.',
+      '[CronRunStatus] interrupted run had partial output; surfacing the restart-interrupted notice.',
       `Session ${sessionId}.`,
-      `Job ${jobId}.`,
-      `Run ${runId ?? '(unknown)'}.`,
-      `Started ${new Date(lastRunAtMs).toISOString()}.`,
+      `Job ${cronJobId ?? '(unknown)'}.`,
     );
     this.store.updateSession(sessionId, { status: 'error' });
     this.emitSessionStatus(sessionId, 'error');
-    this.surfaceDroppedCronRunNotice(sessionId, lastRunAtMs);
->>>>>>> nextclaw-web/feat/11-30-merge-2026-11-30
+    this.emit('message', sessionId, errorMsg);
+    this.emit('error', sessionId, content);
     this.notifySessionsChanged(sessionId);
   }
 
@@ -14757,7 +14720,8 @@ this.logAssistantModelLabel(
    *     一瞬间又没了？」）。
    *
    * ⚠️ 只收这两条。CronRunInterruptedByRestart
-   *（「应用重启导致这次任务被中断，没有产生结果。重新运行一次即可。」）看着像
+   *（「本次定时任务运行失败：这一轮没有跑完，也没有任何结果。常见原因是运行
+   *   过程中应用退出或被重启。」，2026-11-11 起与 CronRunNoResult 同句）看着像
    * 同类，其实是**终态** —— 没有任何东西会替用户补跑，必须立刻报出来。
    * 别把这条也并进来，那样用户重启 app 打断的任务会既没结果也不报错。
    */
@@ -16819,6 +16783,36 @@ this.logAssistantModelLabel(
     turn.lastToolArgsRepeatSignature = argsSignature;
 
     if (turn.lastToolArgsRepeatCount >= resolveMaxIdenticalToolRepeatStop()) {
+      // 2026-11-11 线上客户端反馈（用户原话「这块调用 20 次停了，重试然后使用大模型
+      // 进行判断，加个条件呗」）：硬闸之前先交给**统一自愈链**。
+      //
+      // 为什么不直接停：停轮那句话只写给用户看，模型那一侧什么都没得到 —— 它看不见
+      // 「我刚刚已经用一模一样的参数发过一次」，下一轮照样重来。自愈链重发的是
+      // buildTurnRecoveryPrompt 包出来的「继续 + 你已经用相同参数调用了 N 次」，
+      // 模型才第一次拿到这条判据，也才有机会换一条路（或确认这步已经做完了）。
+      //
+      // 调用位置**必须**在 stopSession 之前：stopSession 会写
+      // manuallyStoppedSessions（:8103），而 maybeAutoRetryTurn 的 user-stopped
+      // 护栏读的正是这把刀 —— 先停再问，等于永远问不出「可以重试」。
+      //
+      // 返回 true = 自愈链已接管（重发已发起或已排队）：不落停轮文案、不停轮，
+      // 与既有「这一轮已被接管」的返回值语义一致（调用方就地 return）。
+      //
+      // 接管不了的情形一律回落原停轮逻辑，一条都不能少：cron/IM 轮没有重发载荷、
+      // 会话预算用尽、用户已主动停止、媒体轮（重发会重复生成/计费）、
+      // COWORK_TURN_RECOVERY=0 一键回退、手选态换不动模型（同模型 3 次仍照走）。
+      const loopEvidence = {
+        toolName: toolNameRaw,
+        repeats: turn.lastToolArgsRepeatCount,
+      };
+      if (this.maybeAutoRetryTurn(sessionId, turn, { identicalToolCallLoop: loopEvidence })) {
+        console.warn(
+          `[OpenClawRuntime] identical tool call loop: session ${sessionId} tool ${toolNameRaw}`
+          + ` issued ${turn.lastToolArgsRepeatCount} times in a row with byte-identical arguments;`
+          + ' handing the turn to the auto-retry chain instead of stopping it.',
+        );
+        return true;
+      }
       console.warn(
         `[OpenClawRuntime] identical tool call loop: session ${sessionId} tool ${toolNameRaw}`
         + ` issued ${turn.lastToolArgsRepeatCount} times in a row with byte-identical arguments`
@@ -19235,6 +19229,24 @@ this.logAssistantModelLabel(
        *  —— 归类优先看它。用本文件的 OpenClawSafeRuntimeErrorMetadata：它比
        *  coworkAutoFailover 的结构子集多带 stopReason，调用点直接传归一化结果即可。 */
       errorMetadata?: OpenClawSafeRuntimeErrorMetadata | null;
+      /**
+       * 同参数工具调用死循环（2026-11-11 线上客户端反馈）。
+       *
+       * 与上面几位同族但**方向相反**：那几位是「引擎报成功、这一轮没拿到结果」，
+       * 这条是「引擎每次调用都成功，但这一轮在原地打转」—— 所以同样拿不到任何
+       * 错误文本（没有 errorMessage、stopReason 也不是 error），不传这一位，
+       * 分类层会判「形态未知」而交出终态。
+       *
+       * 为什么必须走重发而不是直接停（用户原话「这块调用 20 次停了，重试然后
+       * 使用大模型进行判断，加个条件呗」）：模型**看不见**自己刚刚用一模一样的
+       * 参数发过一次（它每轮都以为自己是在第一次做这件事）。停轮只是把这件事写给
+       * 用户看，模型那一侧什么都没得到；重发时 `buildTurnRecoveryPrompt` 会把
+       * 「工具 X 被相同参数调用了 N 次」这条可验证的事实带进上下文，那是模型唯一
+       * 的信息来源，也是它换一条路的唯一机会。
+       *
+       * 传的是**取证**而不是布尔：重发判词必须点名是哪把工具、重复了几次。
+       */
+      identicalToolCallLoop?: { toolName: string; repeats: number };
     },
   ): boolean {
     /**
@@ -19446,6 +19458,9 @@ this.logAssistantModelLabel(
         stalledWithoutToolCall: input.stalledWithoutToolCall === true,
         unbackedFileWriteClaim: input.unbackedFileWriteClaim === true,
         outputLengthTruncated: input.outputLengthTruncated === true,
+        // 同参数死循环（2026-11-11）：同样「引擎报成功」，判据由调用方从工具事件
+        // 流的重复计数给出。
+        identicalToolCallLoop: input.identicalToolCallLoop !== undefined,
         // 端点关闭是「换模型必解」的一档（switch-now），判据来自 proxy 证据。
         endpointClosed: endpointClosedEvidence !== null,
       });
@@ -19713,7 +19728,12 @@ this.logAssistantModelLabel(
     turn: ActiveTurn,
     resendPayload: { prompt: string; options: RunTurnOptions; triedModels: string[] },
     plan: { attempt: number; maxAttempts: number; delayMs: number },
-    input: { errorMessage?: string | null; stopReason?: string | null },
+    input: {
+      errorMessage?: string | null;
+      stopReason?: string | null;
+      /** 同参数死循环的取证（见 maybeAutoRetryTurn 同名字段）—— 重发判词要用它点名。 */
+      identicalToolCallLoop?: { toolName: string; repeats: number };
+    },
   ): boolean {
     // 预算在这一步**只读不写**：真正扣费落在 performTurnRecoveryReDrive。写在这里会有
     // 两处错 —— ①同一次失败的第二条终态出口会再扣一次（turnRecoveryInFlight 那段注释
@@ -19728,7 +19748,11 @@ this.logAssistantModelLabel(
     // 不动」或（提前翻转未拦下时）error↔running 闪烁。runTurn 真正起跑后
     // PreparingSession（新 runId）会把时间线重置回常规阶段，无需手动清除。
     this.emitActivity(sessionId, CoworkActivityStage.Retrying, turn.runId);
-    const recoveryPrompt = buildTurnRecoveryPrompt(resendPayload.prompt);
+    const recoveryPrompt = buildTurnRecoveryPrompt(resendPayload.prompt, {
+      // 同参数死循环：把「工具 X 被相同参数调用了 N 次」这条**模型自己观测不到**
+      // 的事实写进重发判词。没有它，重发就只是在同一个循环上再烧一次预算。
+      identicalToolCallLoop: input.identicalToolCallLoop,
+    });
     console.warn(
       `[CoworkTurnRecovery] session=${sessionId} turn failed `
       + `(error=${String(input.errorMessage ?? input.stopReason ?? '').slice(0, 120)}); `
