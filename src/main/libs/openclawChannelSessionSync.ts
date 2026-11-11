@@ -1278,18 +1278,44 @@ export class OpenClawChannelSessionSync {
    *「往已有会话里补一条说明」，没有会话可补时静默跳过，不该因为一条提示凭空造出一个
    * 会话来。也刻意不写 syncedSessionKeys 缓存：额度用尽只结算一次（见 CronJobService
    * 的 countedRunAtMs），一次任务运行最多走到这里一次，没有热路径可言。
+   *
+   * ⚠️ **IM 播报型任务也必须能定位到会话**（2026-11-11 本机现场定案）。这里原先
+   * 有一句 `if (this.cronJobAnnouncesToIm(jobId)) return null;`，理由抄的是
+   * findExistingCronSessionId 那条：「这类任务的失败提示该走 IM 自己的投递链路，
+   * 不在本地 "[定时]" 会话里另开一处说法」。但那条理由只对「给 job 另建一个本地
+   * [定时] 壳」成立，对 **attributed 会话**恰恰相反 —— 播报型任务的结果本身就落在
+   * IM 会话里（`attributed_task_id` 列），那条会话就是用户在左侧列表里盯着的那一行。
+   * 返回 null 之后 reconcile 闸① 直接早退，一个字都落不进去：
+   *
+   *   17:50:53 引擎把这一轮判成 error（`cron: job interrupted by gateway restart`）→
+   *   `[CronRunStatus] interrupted-run reconcile: no local session for the job; skipping`
+   *   → 会话 26c9acfb 停在 completed、左侧无红叉、会话里也没有任何报错条。
+   *
+   * 而且运行历史弹窗走的是另一条路（OpenClawRuntimeAdapter.resolveLocalSessionIdForCronJob
+   * 直接查 scheduled_task_id → attributed_task_id，没有这层 announce 判断），
+   * 于是同一个 job 弹窗能拿到会话、列表拿不到 —— 两条路口径分叉。
+   *
+   * 现在改成「scheduled_task_id 落空后回落 attributed_task_id」，与弹窗那条同序。
+   * 仍然只读不建，不会给播报型任务凭空造出本地 [定时] 壳。
    */
   findCronSessionIdByJobId(jobId: string): string | null {
     const normalizedJobId = jobId.trim();
     if (!normalizedJobId) return null;
-    if (this.cronJobAnnouncesToIm(normalizedJobId)) return null;
 
     const persistedSessionId = typeof this.coworkStore.getSessionIdByScheduledTaskId === 'function'
       ? this.coworkStore.getSessionIdByScheduledTaskId(normalizedJobId, DEFAULT_MANAGED_AGENT_ID)
       : null;
-    if (!persistedSessionId) return null;
-    if (!this.coworkStore.getSession(persistedSessionId, 0)) return null;
-    return persistedSessionId;
+    if (persistedSessionId && this.coworkStore.getSession(persistedSessionId, 0)) {
+      return persistedSessionId;
+    }
+
+    // IM 播报型任务：结果落在 attributed 会话里，那条就是用户盯着的行。
+    const attributedSessionId = typeof this.coworkStore.getSessionIdByAttributedTaskId === 'function'
+      ? this.coworkStore.getSessionIdByAttributedTaskId(normalizedJobId)
+      : null;
+    if (!attributedSessionId) return null;
+    if (!this.coworkStore.getSession(attributedSessionId, 0)) return null;
+    return attributedSessionId;
   }
 
   clearCache(): void {
