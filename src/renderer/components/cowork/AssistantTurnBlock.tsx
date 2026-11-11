@@ -17,6 +17,7 @@ import { dedupeArtifactsForDisplay } from '../../services/artifactParser';
 import {
   classifyRateLimitDetail,
   hasCoworkBalanceEvidence,
+  isEngineFailureFallbackText,
   localizeEngineFallbackAssistantText,
   resolveFriendlyCoworkErrorText,
 } from '../../services/coworkErrorDisplay';
@@ -902,16 +903,47 @@ const AssistantTurnBlock: React.FC<{
       )}
     </button>
   ) : null;
+  // 本轮有没有「真因 system 错误条」——客户端 settle 落库的那条（余额不足 / 限流 /
+  // 超时…，metadata 带 error / isError）。引擎在失败轮还会把兜底文案（"The agent
+  // run failed before producing a reply." 等）作为**普通 assistant 消息**写进转录，
+  // 两者常在同轮并存（2026-11-11 诗词分享现场：system「当前余额不足」+ assistant
+  // 兜底条，对话窗口的 warning 按 errorGroup 取真因说「余额不足」，运行历史弹窗
+  // 直接渲染消息却把兜底条归一成「模型这一轮没有生成回复」——同一个失败两句话）。
+  // 判据与 coworkActiveError.isCoworkErrorBearingMessage 的 system 半边同源，这里
+  // 只认 system（真因卡由 renderSystemMessage 渲染），不把 assistant 兜底条自身算进来。
+  const turnHasErrorBearingSystemMessage = useMemo(() => (
+    turn.assistantItems.some((item) => {
+      if (!('message' in item)) return false;
+      const message = item.message;
+      return message.type === 'system'
+        && (message.metadata?.isError === true || hasText(message.metadata?.error));
+    })
+  ), [turn.assistantItems]);
   // 思考项不再从渲染列表里剔除：它按原顺序逐条成块、跟在它对应的步骤附近
   // （2026-10-19 用户要求还回 09-24 之前的逐条形态）。只丢掉内容为空的思考项 ——
   // 它渲染出来只是一行没有正文的「深度思考」，还会把前后两段工具调用切成两组。
+  // 另外丢掉「与真因错误卡并存的引擎兜底 assistant 条」：错误一轮只说一次，以
+  // settle 落库的真因为准（上面那段注释的修法）。没有真因卡的轮子照旧渲染兜底条
+  // ——那种轮里它是唯一的错误信息，不能把话说没。
   const renderItems = useMemo(
-    () => consolidatedItems.filter((item) => !(
-      item.type === 'assistant'
-      && item.message.metadata?.isThinking === true
-      && !hasText(item.message.content)
-    )),
-    [consolidatedItems],
+    () => consolidatedItems.filter((item) => {
+      if (
+        item.type === 'assistant'
+        && item.message.metadata?.isThinking === true
+        && !hasText(item.message.content)
+      ) {
+        return false;
+      }
+      if (
+        turnHasErrorBearingSystemMessage
+        && item.type === 'assistant'
+        && isEngineFailureFallbackText(item.message.content)
+      ) {
+        return false;
+      }
+      return true;
+    }),
+    [consolidatedItems, turnHasErrorBearingSystemMessage],
   );
   // 思考项不参与活动分组：并进组里会被组头收起来，得展开两层才看得到那一段思考，
   // 「每段思考跟在它对应的步骤附近」就没了。它自己成一个 chunk，穿插在组之间。

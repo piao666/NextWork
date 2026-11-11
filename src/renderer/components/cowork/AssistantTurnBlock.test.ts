@@ -591,3 +591,81 @@ test('a stale conversation-only notice no longer suppresses the 任务执行失�
   expect(html).toContain(newCopy);
   expect(html).toContain('任务执行失败');
 });
+
+// ---------------------------------------------------------------------------
+// 2026-11-11 诗词分享现场（诊断包 不一致-20261111-164633，job 658b40da）：同一轮
+// 失败落了两条消息 —— settle 落库的 system 错误卡（真因：coworkErrorInsufficientBalance
+// 「当前余额不足」）+ 引擎写进转录的兜底 assistant 条（"The agent run failed before
+// producing a reply."，普通 assistant 消息）。对话窗口的 warning 按 errorGroup 取
+// 最具体的真因说「余额不足」；运行历史弹窗直接渲染消息，把兜底条经
+// localizeEngineFallbackAssistantText 归一成「模型这一轮没有生成回复」—— 同一个
+// 失败两句话。修法：本轮已有真因 system 错误卡时，兜底 assistant 条不再渲染
+//（错误一轮只说一次，以真因为准）；没有真因卡的轮照旧渲染兜底条 —— 那种轮里
+// 它是唯一的错误信息。
+// ---------------------------------------------------------------------------
+
+test('an engine fallback assistant row yields to the settled system error card in the same turn', () => {
+  const balanceCopy = i18nService.t('coworkErrorInsufficientBalance');
+  const turn: ConversationTurn = {
+    id: 'turn-dual-error',
+    userMessage: { id: 'user-1', type: 'user', content: '[cron:job-gushi] 每次分享一首古诗', timestamp: 1000 },
+    assistantItems: [
+      {
+        type: 'system',
+        message: {
+          id: 'system-balance',
+          type: 'system',
+          content: balanceCopy,
+          timestamp: 2000,
+          metadata: {
+            error: balanceCopy,
+            errorKey: CoworkErrorI18nKey.InsufficientBalance,
+            cronJobId: 'job-gushi',
+          },
+        },
+      },
+      {
+        type: 'assistant',
+        message: {
+          id: 'assistant-fallback',
+          type: 'assistant',
+          content: 'The agent run failed before producing a reply.',
+          timestamp: 3000,
+          metadata: { isStreaming: false, isFinal: true },
+        },
+      },
+    ],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
+
+  // 真因照常说。
+  expect(html).toContain(balanceCopy);
+  // 兜底条不再以「模型这一轮没有生成回复」的说法出现 —— 同一失败不两说。
+  expect(html).not.toContain(i18nService.t('coworkErrorModelNoVisibleReply'));
+  expect(html).not.toContain('The agent run failed before producing a reply');
+});
+
+test('the engine fallback assistant row still renders when no settled error card exists', () => {
+  const turn: ConversationTurn = {
+    id: 'turn-fallback-only',
+    userMessage: { id: 'user-1', type: 'user', content: '跑一轮', timestamp: 1000 },
+    assistantItems: [
+      {
+        type: 'assistant',
+        message: {
+          id: 'assistant-fallback-only',
+          type: 'assistant',
+          content: 'The agent run failed before producing a reply.',
+          timestamp: 2000,
+          metadata: { isStreaming: false, isFinal: true },
+        },
+      },
+    ],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
+
+  // 兜底条是这一轮唯一的错误信息，照旧归一成 noVisibleReply 文案。
+  expect(html).toContain(i18nService.t('coworkErrorModelNoVisibleReply'));
+});
