@@ -106,6 +106,7 @@ import type {
   OpenClawSessionPolicyConfig,
 } from '../types/cowork';
 import { CoworkSessionStatusValue } from '../types/cowork';
+import { agentService } from './agent';
 import { authService } from './auth';
 import { resolveFriendlyCoworkErrorText } from './coworkErrorDisplay';
 import { CoworkQueuedFollowUpCoordinator } from './coworkQueuedFollowUpCoordinator';
@@ -866,6 +867,7 @@ class CoworkService {
     // Sessions changed listener (new channel sessions discovered by polling,
     // or reconcileWithHistory replaced messages for a channel session)
     const sessionsChangedCleanup = cowork.onSessionsChanged((payload) => {
+      void agentService.refreshAgentUsage();
       const beforeState = store.getState().cowork;
       const changedSessionIds = Array.isArray(payload?.sessionIds) ? payload.sessionIds : [];
       const changeScope = changedSessionIds.length > 0

@@ -2454,6 +2454,7 @@ v20260801StrongPatchValidators['zzz-openclaw-skill-source-record-cache-20261110.
   },
 ];
 
+
 const strongPatchValidators = openclawVersion === 'v2026.8.1'
   ? v20260801StrongPatchValidators
   : legacyStrongPatchValidators;

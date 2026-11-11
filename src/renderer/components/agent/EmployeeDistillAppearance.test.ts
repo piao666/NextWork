@@ -133,7 +133,7 @@ describe('digital twin distillation create appearance', () => {
       height: '60px',
       'border-radius': '4px',
       'white-space': 'pre',
-      overflow: 'hidden',
+      overflow: 'visible',
     });
     expect(declarationsFor('.employee-distill-file-row')).toMatchObject({
       height: '36px',
@@ -158,10 +158,10 @@ describe('digital twin distillation create appearance', () => {
     expect(source).not.toContain("i18nService.t('employeeDefaultModel')");
     expect(declarationsFor('.employee-distill-model-section')).toMatchObject({
       gap: '8px',
-      'margin-top': '8px',
     });
+    expect(declarationsFor('.employee-distill-model-section')).not.toHaveProperty('margin-top');
     expect(declarationsFor('.employee-distill-model-section .digital-twin-model-selector')).toMatchObject({
-      width: 'min(660px, 100%)',
+      width: '100%',
     });
     expect(source).toContain('<DigitalTwinModelSelector availableModels={availableModels} value={selectedModel} onChange={setModelOverride}');
     expect(source).toContain('disabled={starting || Boolean(jobId)} compactMenu');
@@ -186,7 +186,7 @@ describe('digital twin distillation create appearance', () => {
       height: '36px',
       'flex-basis': '36px',
     });
-    expect(modelSelector).toContain('const menuWidth = compactMenu ? 350 : 400;');
+    expect(modelSelector).toContain('const menuWidth = rect.width;');
     expect(modelDeclarationsFor(".digital-twin-model-menu > button[aria-pressed='true']")).toMatchObject({ background: '#eaedf3' });
   });
 

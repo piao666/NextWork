@@ -156,7 +156,11 @@ import {
 import {
   extractGatewayHistoryEntries,
   extractGatewayMessageText,
+<<<<<<< HEAD
   type GatewayHistoryEntry,
+||||||| 17f69270c
+=======
+>>>>>>> nextclaw-web/feat/11-30-merge-2026-11-30
   isGatewayMessageDegraded,
   isHeartbeatAckText,
   isPreCompactionMemoryFlushPromptText,
@@ -13891,12 +13895,18 @@ this.logAssistantModelLabel(
    * @param startedAtMs 这一轮 cron run 开始的时间戳。进程重启丢标记的那种
    *   （cronRunsInFlight 是内存 Map）拿不到，传 undefined —— 此时改为从会话尾部
    *   反查最后一条带 `openclawCronRunSessionKey` 的消息，用它的时间戳当起跑时刻。
+<<<<<<< HEAD
    * @param fallbackJobId 归属降级提示。[2026-11-10 会话 5f7d9d94 实锤] 被重启
    *   打断的轮，唤醒条只有 pendingScheduledTaskRun flag、永远等不到回灌补写
    *   runKey，上面的窗口/尾部反查必失败 —— 兜底条从此连 cronJobId 都标不出。
    *   反查失败时改用它：reconcile 路径闸③已用「jobId→会话 + 时间窗 + pending
    *   flag」三条件锁定这一轮的归属；channel-sync 路径解析自手头的 sessionKey。
    *   反查成功时它不参与（反查结果带 run 级信息，更精确）。
+||||||| 17f69270c
+   * @param startedAtMs 这一轮 cron run 开始的时间戳，仅用于日志。进程重启丢标记的
+   *   那种（cronRunsInFlight 是内存 Map）拿不到，传 undefined，日志记 unknown。
+=======
+>>>>>>> nextclaw-web/feat/11-30-merge-2026-11-30
    */
   private surfaceDroppedCronRunNotice(
     sessionId: string,
@@ -13948,6 +13958,7 @@ this.logAssistantModelLabel(
       }
     } catch {
       // 反查失败不拦兜底消息本身：告知用户「这轮没结果」比归属标签更重要。
+<<<<<<< HEAD
     }
     // [2026-11-10] 反查落空且调用方给了归属提示 → 降级采用（见签名注释）。
     // cronRunId 保持 null：台账按 startedAtMs 比对（reconcile 闸④同口径）。
@@ -13958,6 +13969,9 @@ this.logAssistantModelLabel(
         `Session ${sessionId}.`,
         `Job ${cronJobId}.`,
       );
+||||||| 17f69270c
+=======
+>>>>>>> nextclaw-web/feat/11-30-merge-2026-11-30
     }
 
     const errorMsg = this.store.addMessage(sessionId, {
@@ -14075,6 +14089,7 @@ this.logAssistantModelLabel(
       lastRunAtMs - 5_000,
       lastRunAtMs + 60_000,
     );
+<<<<<<< HEAD
     let runId: string | null = null;
     if (runKey) {
       runId = runKey.match(/:run:([^:]+)$/)?.[1] ?? null;
@@ -14181,6 +14196,86 @@ this.logAssistantModelLabel(
     // fallbackJobId：见 surfaceDroppedCronRunNotice 签名注释 —— 被打断轮的唤醒条
     // 没有 runKey 可反查（回灌从未发生），闸①/③已锁定归属，直接把 jobId 传下去。
     this.surfaceDroppedCronRunNotice(sessionId, lastRunAtMs, jobId);
+||||||| 17f69270c
+=======
+    if (!runKey) {
+      console.log(
+        '[CronRunStatus] interrupted-run reconcile: no wake message in the run window; skipping.',
+        `Session ${sessionId}.`,
+        `Job ${jobId}.`,
+        `Started ${new Date(lastRunAtMs).toISOString()}.`,
+      );
+      return;
+    }
+    const runId = runKey.match(/:run:([^:]+)$/)?.[1] ?? null;
+
+    // ④ 已报过：进程内闸 + kv 台账（跨进程）。
+    if (runId && this.surfacedCronFailureRuns.get(runId)) {
+      console.log(
+        '[CronRunStatus] interrupted-run reconcile: this run already surfaced in-process; skipping.',
+        `Session ${sessionId}.`,
+        `Job ${jobId}.`,
+        `Run ${runId}.`,
+      );
+      return;
+    }
+    try {
+      const ledgerHasRun = listDroppedRuns(this.store.getDatabase(), jobId)
+        .some(entry => (runId ? entry.runId === runId : entry.startedAtMs === lastRunAtMs));
+      if (ledgerHasRun) {
+        console.log(
+          '[CronRunStatus] interrupted-run reconcile: this run already recorded in the dropped-run ledger; skipping.',
+          `Session ${sessionId}.`,
+          `Job ${jobId}.`,
+          `Run ${runId ?? '(unknown)'}.`,
+        );
+        return;
+      }
+    } catch {
+      // 台账读不了（库异常）不拦补偿本身 —— 后面还有第 ⑤ 层守卫。
+    }
+
+    // ⑤ 唤醒消息之后已报过（错误条）或已吐过字（半截产出）→ 不补。
+    const messagesAfterWake = this.store.getSessionMessagesFrom(sessionId, lastRunAtMs - 5_000);
+    if (messagesAfterWake) {
+      const hasErrorNotice = messagesAfterWake.some(message => {
+        if (message.type !== 'system') return false;
+        const metadata = isRecord(message.metadata) ? message.metadata : {};
+        return typeof metadata.error === 'string' && metadata.error.trim() !== ''
+          || typeof metadata.errorKey === 'string' && metadata.errorKey.trim() !== '';
+      });
+      if (hasErrorNotice) {
+        console.log(
+          '[CronRunStatus] interrupted-run reconcile: an error notice already follows the wake message; skipping.',
+          `Session ${sessionId}.`,
+          `Job ${jobId}.`,
+        );
+        return;
+      }
+      const hasAssistantOutput = messagesAfterWake.some(
+        message => message.type === 'assistant' && message.content.trim() !== '',
+      );
+      if (hasAssistantOutput) {
+        console.log(
+          '[CronRunStatus] interrupted-run reconcile: the interrupted run had partial output; skipping (the copy would lie).',
+          `Session ${sessionId}.`,
+          `Job ${jobId}.`,
+        );
+        return;
+      }
+    }
+
+    console.log(
+      '[CronRunStatus] interrupted-run reconcile: the failure broadcast was lost before the ws handshake; surfacing it now.',
+      `Session ${sessionId}.`,
+      `Job ${jobId}.`,
+      `Run ${runId ?? '(unknown)'}.`,
+      `Started ${new Date(lastRunAtMs).toISOString()}.`,
+    );
+    this.store.updateSession(sessionId, { status: 'error' });
+    this.emitSessionStatus(sessionId, 'error');
+    this.surfaceDroppedCronRunNotice(sessionId, lastRunAtMs);
+>>>>>>> nextclaw-web/feat/11-30-merge-2026-11-30
     this.notifySessionsChanged(sessionId);
   }
 

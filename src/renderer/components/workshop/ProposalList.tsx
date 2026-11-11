@@ -26,12 +26,14 @@
  *
  * 本组件不发请求，只呈现 + 回调；请求编排在 WorkshopView。
  */
+import { XMarkIcon } from '@heroicons/react/24/outline';
 import React, { useLayoutEffect, useMemo, useState } from 'react';
 
 import type {
   SkillProposalInspectResult,
   SkillProposalManifestEntry,
 } from '../../../shared/skills/workshop';
+import { i18nService } from '../../services/i18n';
 import ProposalDetail from './ProposalDetail';
 import {
   displayProposalHeading,
@@ -46,6 +48,7 @@ import {
   recencyGroupOf,
   SKILL_PROPOSAL_STATUS_LABEL,
 } from './proposalView';
+import WorkshopCategoryStrip from './WorkshopCategoryStrip';
 
 /** 待处理页空态插画（`public/skill/noData.webp`，480×325 的两倍图）。
     跟同目录其它素材一样用 `BASE_URL` 拼，别写死 `/skill/...`（生产环境 vite base 是 `./`）。
@@ -199,7 +202,7 @@ const ProposalList: React.FC<ProposalListProps> = ({
           ⚠️ **2026-10-23 行内 `gap-6`(24px) 改成 `gap-2`(8px)**（用户：「这块里面的按钮
             gap 改成：8px」）—— 这是**胶囊之间的间距**，跟下面内容容器那个被删掉的 `gap-6`
             是**两处不同的东西**（那个是左右两栏之间的间距）。**别把两个 `gap` 混着改**。 */}
-      <div className="scrollbar-hidden flex shrink-0 items-center gap-2 overflow-x-auto border-b border-border px-6 pb-4">
+      <WorkshopCategoryStrip>
         {PROPOSAL_TABS.map(tab => {
           const active = activeTab === tab.key;
           return (
@@ -210,14 +213,14 @@ const ProposalList: React.FC<ProposalListProps> = ({
               className={`shrink-0 whitespace-nowrap rounded-lg px-3 py-1.5 text-[13px] leading-5 transition-colors ${
                 active
                   ? 'bg-surface-raised font-medium text-foreground'
-                  : 'text-[#868686] hover:text-foreground'
+                  : 'text-[#585858] hover:text-foreground'
               }`}
             >
               {tab.label} ({countOf(tab.key)})
             </button>
           );
         })}
-      </div>
+      </WorkshopCategoryStrip>
 
       {/* ⚠️ **上间距的 `pt-4` 去掉了、而且没加回来**（2026-10-23 用户：
             「`flex min-h-0 flex-1 gap-6 pt-4`，去掉这块的 padding」）——
@@ -328,8 +331,8 @@ const ProposalList: React.FC<ProposalListProps> = ({
                 **栏宽 − 卡片必须 ≥ 49**（= `px-6`×2 + 1px 边框），这条约束在 CSS 里已验算。
               · ⚠️ **`max-[960px]:hidden` 同批撤掉了**：收窄断点落在隐藏区间内，
                 不撤则那条响应式在真机上永远看不到（理由见文件头）。⇒ 窄屏改成收窄、不再隐藏。 */}
-          <div className="workshop-proposal-rail flex shrink-0 flex-col border-r border-[#EBEBEB] py-4 px-6">
-            <div className="relative mb-4 shrink-0">
+          <div className="workshop-proposal-rail flex shrink-0 flex-col border-r border-[#EBEBEB] pt-4 pb-6 pl-6 pr-5">
+            <div className="relative mb-[23px] shrink-0">
               {/* 图标 2026-10-23 换成项目自己的图标字体（用户点名 `icon-NW_icon_sousuo`，
                 16×16、色 `#868686`）—— 原来是 heroicons 的 `MagnifyingGlassIcon`
                 （`h-4 w-4` + `text-[#B5B5B5]`）。**尺寸碰巧都是 16**，但色从 T5 提到了 T4。
@@ -354,8 +357,18 @@ const ProposalList: React.FC<ProposalListProps> = ({
                 value={search}
                 onChange={e => setSearch(e.target.value)}
                 placeholder="搜索技能"
-                className="h-8 w-full rounded-lg border border-[#EBEBEB] bg-surface pl-9 pr-3 text-[13px] text-foreground placeholder-[#B5B5B5] focus:outline-none focus:ring-1 focus:ring-primary/30"
+                className="h-8 w-full rounded-lg border border-black/[0.08] bg-surface pl-9 pr-9 text-[14px] text-foreground placeholder-[#B5B5B5] transition-[border-color,box-shadow] hover:border-primary focus:border-primary focus:outline-none focus:shadow-[0_0_0_2px_rgba(5,145,255,0.1)]"
               />
+              {search && (
+                <button
+                  type="button"
+                  onClick={() => setSearch('')}
+                  aria-label={i18nService.t('libraryClearSearch')}
+                  className="absolute right-3 top-1/2 flex h-3.5 w-3.5 -translate-y-1/2 items-center justify-center rounded-full bg-[#B5B5B5] text-white hover:bg-[#868686]"
+                >
+                  <XMarkIcon className="h-3 w-3" aria-hidden="true" />
+                </button>
+              )}
             </div>
 
             {/* 滚动条隐藏（2026-10-23 用户：「`min-h-0 flex-1 overflow-y-auto`，这个滚动条隐藏」）
@@ -398,7 +411,7 @@ const ProposalList: React.FC<ProposalListProps> = ({
                       —— 原来是 `border-b border-[#EBEBEB] pb-2`，现在**两个都去掉**
                       （`pb-2` 也去：间距改由下方的 `mt-[15px]` 一处给，两处都留会叠成 23px）。
                       头 → 卡片的间距是 **15px**。 */}
-                    <div className="flex items-baseline justify-between gap-2 text-[12px] leading-4 text-[#868686]">
+                    <div className="flex items-baseline justify-between gap-2 px-2 text-[12px] leading-[18px] text-[#868686]">
                       <span>{group.name}</span>
                       <span>{group.items.length} Skills</span>
                     </div>
@@ -410,7 +423,7 @@ const ProposalList: React.FC<ProposalListProps> = ({
                        第一张也吃得到，所以不用再给卡片单独加 `mt-3`（加了会变成 24px）。
                        ⚠️ 别再往卡片上加 `mt-*` —— 这条 `space-y-3` 的特异性（0,2,0）比 `mt-3`（0,1,0）高，
                        加了也不生效，只会让人以为改错了地方。 */}
-                    <div className="mt-3 space-y-3">
+                    <div className="mt-[15px] space-y-3">
                       {group.items.map(item => {
                         const isSelected = selected?.id === item.id;
                         return (
@@ -453,8 +466,8 @@ const ProposalList: React.FC<ProposalListProps> = ({
                             //   2026-10-29 收成 320/268 时这条仍成立（320 − 268 = 52）。
                             //   ⇒ **别在这儿再加 `w-[...]` 回去**：加了就是两套值打架。
                             //   公式与验算在 index.css 那段注释里，改值去那儿。
-                            className={`workshop-proposal-card relative flex min-h-[88px] shrink-0 flex-col rounded-xl p-3 text-left transition-colors ${
-                              isSelected ? 'bg-[#F3F4F6]' : 'hover:bg-[#F3F4F6]/60'
+                            className={`workshop-proposal-card relative flex min-h-[88px] shrink-0 flex-col rounded-xl border border-black/[0.08] p-3 text-left transition-colors ${
+                              isSelected ? 'bg-[#F3F4F6] shadow-[0_2px_8px_rgba(0,0,0,0.08)]' : 'bg-surface hover:bg-[#F3F4F6]'
                             }`}
                           >
                             {isSelected && (
@@ -465,7 +478,7 @@ const ProposalList: React.FC<ProposalListProps> = ({
                               // `right-1` / `top-1/2 -translate-y-1/2` 这次没动（他没给位置）。
                               <span
                                 aria-hidden="true"
-                                className="absolute right-1 top-1/2 h-6 w-[3px] -translate-y-1/2 rounded-full bg-foreground"
+                                className="absolute -right-px top-1/2 h-6 w-[3.5px] -translate-y-1/2 rounded-l-full bg-foreground"
                               />
                             )}
                             <span className="flex items-center justify-between gap-2">
@@ -474,7 +487,7 @@ const ProposalList: React.FC<ProposalListProps> = ({
                                 已经是这个值，别被这里的 `font-medium` 顺带改掉 —— 它是兄弟节点）。 */}
                               <span className="flex min-w-0 items-center gap-1.5 text-[12px] font-medium leading-4">
                                 <span
-                                  className={`h-2 w-2 shrink-0 rounded-full border border-white ${listStatusDotClass(item.status)}`}
+                                  className={`h-2 w-2 shrink-0 rounded-full ${listStatusDotClass(item.status)}`}
                                   aria-hidden="true"
                                 />
                                 <span className={`truncate ${listStatusTextClass(item.status)}`}>
@@ -488,7 +501,7 @@ const ProposalList: React.FC<ProposalListProps> = ({
                             {/* 标题：14px / 500 / 22px。色走 token `text-foreground`
                               （设计稿标注是「文字/T1」= `#000000`，但 T1 这一档按本模块既定口径
                               **走 token、让深色主题翻**；T2 以下的精确值才写死）。 */}
-                            <span className="mt-1.5 block truncate text-[14px] font-medium leading-[22px] text-foreground">
+                            <span className="mt-1.5 block truncate text-[14px] font-medium leading-5 text-foreground">
                               {displayProposalHeading(item)}
                             </span>
                             {/* 副标题 = **技能名的中文**（2026-10-26 用户：「这块内容挂接的不对，
@@ -500,7 +513,7 @@ const ProposalList: React.FC<ProposalListProps> = ({
                               字阶不变：12px / normal / 18px / `#868686`（文字/T4）——
                               用户只说了挂接内容不对，样式没让改。
                               描述**不在本卡渲染**（这张是窄栏的紧凑卡，两行文字就是标题 + 副标题）。 */}
-                            <span className="mt-0.5 block truncate text-[12px] leading-[18px] text-[#868686]">
+                            <span className="mt-1 block truncate text-[12px] leading-[18px] text-[#868686]">
                               {displayProposalSkillName(item)}
                             </span>
                           </button>

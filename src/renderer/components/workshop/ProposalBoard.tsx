@@ -17,7 +17,6 @@
  */
 // 空态的「开启」按钮箭头走项目图标字体（见下方 `icon-Nw_icon_youshangjiantou`），
 // 所以这里不再需要 heroicons 的 ArrowUpRightIcon。
-import { ChevronLeftIcon, ChevronRightIcon } from '@heroicons/react/24/outline';
 import React, { useEffect, useRef } from 'react';
 
 import type { SkillProposalInspectResult, SkillProposalManifestEntry } from '../../../shared/skills/workshop';
@@ -84,7 +83,7 @@ interface ProposalBoardProps {
  * 再加 `p-4` 上下 32 = **118** ⇒ 卡片高度必须从 `h-24`（96）抬到 `h-[120px]`，
  * 否则第四行会被卡片底边切掉。**动其中任何一行的行高，都要回头核对这个 120。**
  */
-const THUMB_TITLE_CLASS = 'truncate text-[14px] font-medium leading-[24px] tracking-[0.05em]';
+const THUMB_TITLE_CLASS = 'truncate text-[14px] font-medium leading-[22px] tracking-[0.05em]';
 const THUMB_NAME_CLASS = 'truncate text-[12px] font-normal leading-[18px]';
 const THUMB_DESC_CLASS = 'line-clamp-2 text-[12px] font-normal leading-[18px]';
 
@@ -218,13 +217,13 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
               src={EMPTY_IMAGE}
               alt=""
               aria-hidden="true"
-              className="workshop-empty-illustration--light pointer-events-none h-[187px] w-[280px] select-none max-[960px]:h-[131px] max-[960px]:w-[196px]"
+              className="workshop-empty-illustration--light pointer-events-none h-auto w-[240px] shrink-0 select-none max-[960px]:w-[196px]"
             />
             <img
               src={EMPTY_DARK_IMAGE}
               alt=""
               aria-hidden="true"
-              className="workshop-empty-illustration--dark pointer-events-none hidden h-[187px] w-[280px] select-none max-[960px]:h-[131px] max-[960px]:w-[196px]"
+              className="workshop-empty-illustration--dark pointer-events-none hidden h-auto w-[240px] shrink-0 select-none max-[960px]:w-[196px]"
             />
             {/* 标题规格（用户 2026-10-26 二次确认，来自设计稿标注）：
                 PingFang SC / **22px** / 字重 **500** / 行高 **32px** / 字距 0 / 文字-T1。
@@ -234,7 +233,7 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
                 `AdjustProposalDialog.tsx` 的对话框标题）。
                 `max-[960px]:text-lg` 是原来的窄屏档，保留；它的行高（28px）会盖掉宽屏的
                 `leading-8`，靠的是 Tailwind 把响应式变体统一排在 base utilities 之后。 */}
-            <h3 className="mt-6 text-[22px] font-medium leading-8 text-foreground max-[960px]:text-lg">
+            <h3 className="text-[22px] font-medium leading-8 text-foreground max-[960px]:text-lg">
               开启自主进化，让经验沉淀为SKILL
             </h3>
             {/* 副文案规格（用户 2026-10-26 二次确认）：PingFang SC / **14px** / 400 / 行高 **24px** / 字距 0 / 文字-T3。
@@ -356,7 +355,7 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
   // 卡片里不再有第二个文本段落，描述区自己固定高 + 滚动来兜长文案。
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    <div className="workshop-board flex min-h-0 flex-col">
       {/* 卡片区自己滚：高度不够时先滚卡片，底部缩略条始终留在原地。
           整条链路都是 flex 纵列，大卡走 flex-1 **拉伸填满可用高度**——
           2026-10-23 去掉了写死的 min-h-[355px]：窗口高时卡下方会空一截，
@@ -372,7 +371,7 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
             裁了之后**彻底不可见也点不到**（宽屏不受影响）。要不要给窄屏另做处置
             （把箭头收进容器 / 改成上下按钮）**等他表态**，别自己动。
           · 别用 `overflow-hidden` 一把梭 —— `overflow-y` 还得是 `auto`，卡片区要高时能滚。 */}
-      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden">
+      <div className="flex shrink-0 flex-col">
         {/* 详情大卡 + 左右箭头，只在有上/下一条时可用。
             卡片列宽走 BOARD_CARD_COLUMN_CLASS（`min(100%,max(540px,52.94%))`，跟 WorkshopView 的计数行共用同一个类，
             左右边界才始终对齐）。箭头挂在**卡片列自己的**左右外侧 96px 处——
@@ -383,11 +382,12 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
             本列保留 `flex-1` + 默认 `min-height: auto` 即可：卡片已经是滚动容器、高度不会
             超出容器，本列自然也不会溢出。**别再把 `min-h-0` 加回来**，那样卡片会被压到
             内容以下、内容重新溢出（第一版的老毛病）。 */}
-        <div className={`relative flex flex-1 flex-col ${BOARD_CARD_COLUMN_CLASS}`}>
+        <div className={`relative flex shrink-0 flex-col ${BOARD_CARD_COLUMN_CLASS}`}>
         <button
           type="button"
           onClick={() => move(-1)}
           disabled={safeIndex === 0}
+          hidden={safeIndex === 0}
           aria-label="上一条提案"
           // 设计稿（2026-10-23）：32×32 / 圆 / `background: #FFFFFF` /
           // `box-shadow: 0px 4px 12px 0px rgba(18,33,112,0.08)`（原来是 40×40 + `shadow-elevated`）。
@@ -410,9 +410,9 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
           // 深色卡面上直接看不见（与卡片标题同一个判断，见下方 h2 的注释）。
           // 因为底色已经是最深档，原来的 `hover:text-foreground` 成了 no-op，hover 反馈改走
           // `hover:bg-surface-raised`（全仓同类圆按钮的口径，见 CoworkView 的头部按钮）。
-          className="absolute -left-[92px] top-1/2 z-10 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-full bg-surface text-[#868686] shadow-[0px_4px_12px_0px_rgba(18,33,112,0.08)] transition-colors hover:bg-surface-raised disabled:opacity-25 max-[960px]:hidden"
+          className="workshop-card-arrow absolute -left-[92px] top-1/2 z-10 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-full bg-surface text-[#868686] shadow-[0px_4px_12px_0px_rgba(18,33,112,0.08)] transition-colors hover:bg-surface-raised disabled:opacity-25 max-[960px]:hidden"
         >
-          <ChevronLeftIcon className="h-5 w-5" />
+          <i className="iconfont icon-NC_icon_jiantouzuo text-[16px] leading-none" aria-hidden="true" />
         </button>
 
         <article
@@ -469,7 +469,7 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
           //     卡内没有任何横向溢出的东西，留着防止窄屏冒出横向滚动条。
           // ⚠️ 「按钮行 → 卡片底边」那段就是本卡的 `padding-bottom`（矮屏 8），
           // **不是挂在底部块上的** —— 用户点名底部块时别改错地方。
-          className="workshop-board-card relative z-10 flex min-h-[330px] w-full flex-1 animate-fade-in flex-col overflow-y-auto overflow-x-hidden rounded-3xl border-2 border-surface bg-surface bg-[radial-gradient(27%_58%_at_0%_99%,color-mix(in_srgb,#8d34db_5%,transparent)_0%,transparent_100%),radial-gradient(21%_59%_at_100%_0%,color-mix(in_srgb,var(--lobster-primary)_8%,transparent)_0%,transparent_100%)] p-6 shadow-[0px_2px_20px_10px_rgba(0,0,0,0.02)] max-[960px]:rounded-2xl max-[960px]:p-5"
+          className="workshop-board-card relative z-10 flex h-[330px] w-full shrink-0 flex-col overflow-hidden rounded-3xl border-2 border-surface bg-surface bg-[radial-gradient(27%_58%_at_0%_99%,color-mix(in_srgb,#8d34db_5%,transparent)_0%,transparent_100%),radial-gradient(21%_59%_at_100%_0%,color-mix(in_srgb,var(--lobster-primary)_8%,transparent)_0%,transparent_100%)] p-6 shadow-[0px_2px_20px_10px_rgba(0,0,0,0.02)] max-[960px]:rounded-2xl max-[960px]:p-5"
           aria-live="polite"
         >
           {/* 头部一行：左 kind 胶囊（26px）、右状态（待处理给等待时长、终态给状态胶囊）。
@@ -493,7 +493,8 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
               ⚠️ **2026-10-26 矮屏补收**：25px → **16px**，判据是**窗口高度**不是宽度
               （`index.css` 里 `.workshop-board-card-title` 覆盖，见 article 上的注释）。
               宽屏（高窗口）仍是设计稿的 25px。 */}
-          <h2 className="workshop-board-card-title mt-[25px] shrink-0 text-[18px] font-medium leading-6 text-foreground max-[960px]:text-lg">
+          <div className="workshop-board-description workshop-scrollbar mt-5 min-h-0 flex-1 overflow-y-auto">
+          <h2 className="workshop-board-card-title shrink-0 text-[18px] font-medium leading-6 text-foreground max-[960px]:text-lg">
             {displayProposalHeading(current)}
           </h2>
           {/* 中文名（设计稿里英文标题**下面**那行，2026-10-23 用户：「标题都改成英文」+ 截图）。
@@ -512,7 +513,7 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
                 `min-height: auto` **不兜底**（按 0 算）⇒ 卡片挤压时这一行最先被压扁。
               · 本卡现在**自己就是滚动容器**（`overflow-y-auto`），所以 `shrink-0` 更是必需：
                 卡里每个直接子项都得写，不然超长时被压扁而不是出滚动条。 */}
-          <p className="h-6 shrink-0 truncate text-[15px] leading-6 text-[#585858]">{displayProposalSkillName(current)}</p>
+          <p className="h-6 shrink-0 truncate text-[14px] leading-6 text-[#181818]">{displayProposalSkillName(current)}</p>
           {/* 描述区：**吃满卡片剩余高度**（`grow`），长文案超出时撑开卡片内容、
               由**卡片自己**出滚动条（2026-10-26 定案，见 article 上的三版注释）。
               ⚠️ **2026-10-26 用户推翻「固定 128px（`h-32`）」**（截图 + 「下面还有很多空间，
@@ -529,7 +530,7 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
               压扁就没有滚动条了) + `min-h-fit`(最小高度=内容高，长文案才撑得开卡片内容)。
               · 原来那套 `min-h-0 flex-1 overflow-y-auto` 已去掉：**描述不再自己滚**了，
                 滚动出口全卡一个（卡片自身），免得出现内外两层滚动条。 */}
-          <p className="workshop-board-card-desc mt-1 min-h-fit grow shrink-0 text-[15px] leading-[1.85] text-secondary max-[960px]:text-[14px] max-[960px]:leading-[1.7]">
+          <p className="workshop-board-card-desc mt-2 text-[13px] leading-[22px] text-[#868686]">
             {displayProposalDescription(current)}
           </p>
 
@@ -556,7 +557,8 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
               **不是**宽度断点，别再往这里写 `max-[960px]:*`。
               宽屏（高窗口）不动，仍是设计稿的 24。
               ⚠️ 这块自己**没有下 padding**：「按钮行 → 卡片底边」那段是卡片的 `padding-bottom`。 */}
-          <div className="workshop-board-card-footer mt-auto flex shrink-0 flex-col gap-6 pt-6">
+          </div>
+          <div className="workshop-board-card-footer mt-auto flex shrink-0 flex-col gap-1.5 pt-3">
             {/* 设计稿（23）这行只有「头像 + 起草者 Nextwork」——相对时间不在这里重复：
                 等待时长在右上角那条状态里已经给过（「已等待 2小时35分钟」）。
                 整组（logo + 文案）挂 `AuthorLine`，与「看板」详情**同一份实现**；
@@ -645,15 +647,16 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
           type="button"
           onClick={() => move(1)}
           disabled={safeIndex >= total - 1}
+          hidden={safeIndex >= total - 1}
           aria-label="下一条提案"
           // 右侧这颗：与卡片间距 60px（`-right-[92px]` = 60 + 按钮 32）。
           // icon 用 `text-foreground`（设计稿的 `#000000`）：左侧那颗走的是设计稿的**未选中态**
           // 灰色 `#868686`，两边不同是刻意的，理由见左侧的长注释。
           // 阴影按用户 2026-10-23 单独给的「右侧的」规格：`0px 4px 16px 0px rgba(18,33,112,0.12)`
           // —— 比左侧那颗（12px/0.08）更散也更实，**左右不同是刻意的**，别「顺手对齐」成一边。
-          className="absolute -right-[92px] top-1/2 z-10 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-full bg-surface text-foreground shadow-[0px_4px_16px_0px_rgba(18,33,112,0.12)] transition-colors hover:bg-surface-raised disabled:opacity-25 max-[960px]:hidden"
+          className="workshop-card-arrow absolute -right-[92px] top-1/2 z-10 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-full bg-surface text-foreground shadow-[0px_4px_16px_0px_rgba(18,33,112,0.12)] transition-colors hover:bg-surface-raised disabled:opacity-25 max-[960px]:hidden"
         >
-          <ChevronRightIcon className="h-[14px] w-[14px]" />
+          <i className="iconfont icon-NC_icon_jiantouyou text-[16px] leading-none" aria-hidden="true" />
         </button>
         </div>
       </div>
@@ -698,7 +701,7 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
           // （用户点名「这块的上下 padding 也改成响应式的」）。口径 `clamp(设计值/2, 系数×vmin, 设计值)`：
           // 设计值 pt 48 / pb 58，系数 = 设计值/1200 ⇒ 窗口缩任一边都跟着收。
           // 下限 24px 是留给那圈阴影的（跟左右方向用的 24px 同一口径，见上一条注释），再小会切阴影。
-          className="workshop-board-strip scrollbar-hidden -mx-6 flex cursor-grab snap-x snap-proximity gap-4 overflow-x-auto px-6 pb-[58px] pt-12 active:cursor-grabbing"
+          className="workshop-board-strip scrollbar-hidden -mx-6 flex cursor-grab snap-x snap-proximity gap-4 overflow-x-auto px-6 pb-6 pt-10 active:cursor-grabbing"
         >
           {proposals.map((item, idx) => {
             const selected = idx === safeIndex;
@@ -715,11 +718,10 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
                 // （Home/End 只在这种情况下接管，否则会抢内容区的滚动）。
                 data-workshop-thumb="true"
                 onClick={() => onIndexChange(idx)}
-                className={`relative flex h-[120px] w-[200px] shrink-0 snap-center flex-col gap-1 rounded-2xl border-[0.5px] p-4 text-left transition-shadow max-[960px]:w-[180px] max-[960px]:p-3 ${
+                className={`group relative flex h-[112px] w-[200px] shrink-0 snap-center flex-col rounded-2xl border-[0.5px] border-black/[0.08] p-4 text-left transition-[transform,box-shadow] hover:-translate-y-[5px] hover:shadow-[0_2px_20px_10px_rgba(0,0,0,0.05)] ${
                   selected
-                    ? 'border-border bg-surface shadow-[0px_2px_20px_10px_rgba(0,0,0,0.05)]'
-                    : // 不要 hover 位移：卡片在可拖拽的条子里，悬停时上浮会跟拖拽手感打架。
-                      'border-[#EBEBEB] bg-surface shadow-[0px_2px_20px_10px_rgba(0,0,0,0.02)]'
+                    ? 'bg-surface shadow-[0px_2px_20px_10px_rgba(0,0,0,0.05)]'
+                    : 'bg-surface shadow-[0px_2px_20px_10px_rgba(0,0,0,0.02)]'
                 }`}
               >
                 {selected && (
@@ -771,13 +773,13 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
                   </>
                 )}
                 {/* 三行：英文标题 / 中文名 / 描述。选中与未选中只差颜色，字形走 THUMB_*_CLASS 常量。 */}
-                <span className={`${THUMB_TITLE_CLASS} ${selected ? 'text-foreground' : 'text-[#868686]'}`}>
+                <span className={`${THUMB_TITLE_CLASS} group-hover:text-foreground ${selected ? 'text-foreground' : 'text-[#868686]'}`}>
                   {displayProposalHeading(item)}
                 </span>
-                <span className={`${THUMB_NAME_CLASS} ${selected ? 'text-[#585858]' : 'text-[#868686]'}`}>
+                <span className={`${THUMB_NAME_CLASS} group-hover:text-[#181818] ${selected ? 'text-[#181818]' : 'text-[#868686]'}`}>
                   {displayProposalSkillName(item)}
                 </span>
-                <span className={`${THUMB_DESC_CLASS} ${selected ? 'text-[#868686]' : 'text-[#B5B5B5]'}`}>
+                <span className={`${THUMB_DESC_CLASS} mt-1 group-hover:text-[#868686] ${selected ? 'text-[#868686]' : 'text-[#B5B5B5]'}`}>
                   {displayProposalDescription(item)}
                 </span>
               </button>

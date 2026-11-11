@@ -22,11 +22,12 @@ test.each([
 test('anchors a noninteractive fade below the scroll-to-bottom button and above the composer', () => {
   const source = readFileSync(path.resolve('src/renderer/components/cowork/CoworkSessionDetail.tsx'), 'utf8');
   const fadeIndex = source.indexOf('data-skin-conversation-scroll-fade="true"');
-  const fade = source.slice(source.lastIndexOf('{!isArtifactPanelExpanded', fadeIndex), fadeIndex + 180);
+  const fade = source.slice(source.lastIndexOf('{!isExportingImage', fadeIndex), fadeIndex + 180);
   expect(fade).toContain('aria-hidden="true"');
+  expect(fade).toContain('!isExportingImage');
   expect(fade).toContain('!isArtifactPanelExpanded && showConversationScrollFade');
   expect(fade).toContain('pointer-events-none absolute inset-x-0 bottom-0 z-10 h-16');
-  expect(fadeIndex).toBeLessThan(source.indexOf('{shouldShowScrollToBottom && ('));
+  expect(fadeIndex).toBeLessThan(source.indexOf('{!isExportingImage && shouldShowScrollToBottom && ('));
   expect(fadeIndex).toBeLessThan(source.indexOf('ref={promptInputAreaRef}'));
   expect(source).toContain('absolute bottom-4 left-1/2 z-20');
   expect(source).toContain('new ResizeObserver(syncAfterResize)');

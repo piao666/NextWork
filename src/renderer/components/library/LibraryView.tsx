@@ -246,12 +246,12 @@ const SourceTab: React.FC<{
     role="tab"
     aria-selected={active}
     onClick={onClick}
-    className={`non-draggable inline-flex h-8 items-center gap-1.5 rounded-lg px-3 ${MANAGEMENT_PAGE_TITLE_TEXT} font-semibold transition-colors ${
+    className={`non-draggable relative inline-flex h-8 items-center justify-center rounded-lg px-[26px] ${MANAGEMENT_PAGE_TITLE_TEXT} font-semibold transition-colors ${
       active ? 'bg-surface-raised text-foreground' : 'text-secondary hover:text-foreground'
     }`}
   >
     {i18nService.t(`librarySource_${source}`)}
-    <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center">
+    <span className="absolute right-1.5 flex h-3.5 w-3.5 items-center justify-center">
       {loading && (
         <LibraryLoadingIndicator
           label={i18nService.t('libraryUpdating')}
@@ -1516,7 +1516,7 @@ const LibraryViewContent: React.FC<LibraryViewProps> = ({
       data-skin-management-page="true"
       className="relative z-10 flex h-full min-h-0 flex-col bg-background text-foreground"
     >
-      <div className="draggable flex h-12 shrink-0 items-center border-b border-border px-4">
+      <div className="draggable flex h-16 shrink-0 items-center border-b border-border px-4">
         {isSidebarCollapsed && !isWindows && (
           <div className="non-draggable mr-2 pl-[68px] flex items-center gap-1">
             <button type="button" onClick={onToggleSidebar} aria-label={i18nService.t('expand')} className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-secondary hover:bg-surface-raised">

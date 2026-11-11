@@ -47,6 +47,7 @@ import {
   PlatformRegistry,
 } from '../shared/platform';
 import { LOCAL_ACCOUNT_OWNER_KEY } from './accountOwner';
+import { reconcileAgentUsage } from './agentUsage';
 import { t } from './i18n';
 import {
   ContinuityCapsuleSource,
@@ -1019,6 +1020,7 @@ interface CoworkSessionSearchOptions {
 
 export class CoworkStore {
   private db: Database.Database;
+  private agentUsageReconciled = false;
   private readonly sessionProjectionNotifications: SessionProjectionNotifications;
   private readonly knownIMPlatforms = new Set<string>(PlatformRegistry.platforms);
   /**
@@ -1059,7 +1061,9 @@ export class CoworkStore {
   private writeSessionProjections<T>(sessionIds: readonly string[], operation: () => T): T {
     return this.runSessionTransaction(() => {
       this.sessionProjectionNotifications.capture(sessionIds);
-      return operation();
+      const result = operation();
+      reconcileAgentUsage(this.db, sessionIds);
+      return result;
     });
   }
 
@@ -4028,6 +4032,10 @@ this.writeSessionProjections([id], () => {
   // ========== Agent CRUD ==========
 
   listAgents(): Agent[] {
+    if (!this.agentUsageReconciled) {
+      reconcileAgentUsage(this.db);
+      this.agentUsageReconciled = !this.db.inTransaction;
+    }
     interface AgentRow {
       id: string;
       name: string;
@@ -4268,7 +4276,7 @@ this.writeSessionProjections([id], () => {
 
   markAgentAsUsed(id: string): void {
     const now = Date.now();
-    this.db.prepare('UPDATE agents SET last_used_at = ?, updated_at = ? WHERE id = ?').run(now, now, id);
+    this.db.prepare('UPDATE agents SET last_used_at = MAX(COALESCE(last_used_at, 0), ?), updated_at = ? WHERE id = ?').run(now, now, id);
   }
 
   markAgentReadAtEntry(id: string, entry: AgentReadEntry): void {

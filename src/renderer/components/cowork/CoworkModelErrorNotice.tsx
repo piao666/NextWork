@@ -198,7 +198,7 @@ const CoworkModelErrorNotice: React.FC<CoworkModelErrorNoticeProps> = ({
             // 想自己重试也点不动 —— 这个入口是这一轮唯一的人工出口，任何置灰都等于
             // 把它藏掉。按钮永远可点，载荷兜底见 CoworkSessionDetail 的
             // retryActiveErrorOnce。
-            className="ml-auto flex shrink-0 items-center justify-center text-white"
+            className="cowork-error-retry ml-auto flex shrink-0 items-center justify-center text-white transition-colors"
             style={ERROR_NOTICE_PRIMARY_BUTTON_STYLE}
           >
             {/* 错误条只有一个动作：把上一条用户消息重发一次。2026-10-08 用户拍板

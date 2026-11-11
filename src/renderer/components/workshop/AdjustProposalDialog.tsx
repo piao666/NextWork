@@ -16,12 +16,14 @@
 import { XMarkIcon } from '@heroicons/react/24/outline';
 import React, { useState } from 'react';
 
+import { i18nService } from '../../services/i18n';
 import Modal from '../common/Modal';
 
 interface AdjustProposalDialogProps {
   proposalTitle: string;
   /** 提案描述，按设计稿回显在标题下方——用户得知道自己正在改哪一条。 */
   proposalDescription: string;
+  proposalSubtitle?: string;
   /** 第二段（证据 / 进化目标）。设计稿里跟描述放在同一块信息面板内。 */
   proposalEvidence?: string;
   /** 上次提交的修订意见（客户端本地缓存）。打开弹窗时回显到输入框，方便接着上次的改。 */
@@ -37,6 +39,7 @@ const NOTE_MAX_LENGTH = 500;
 const AdjustProposalDialog: React.FC<AdjustProposalDialogProps> = ({
   proposalTitle,
   proposalDescription,
+  proposalSubtitle,
   proposalEvidence,
   initialNote,
   submitting,
@@ -50,13 +53,13 @@ const AdjustProposalDialog: React.FC<AdjustProposalDialogProps> = ({
     <Modal
       onClose={onClose}
       onEscape={onClose}
-      overlayClassName="non-draggable fixed inset-0 z-[80] flex items-center justify-center bg-black/40"
+      overlayClassName="non-draggable fixed inset-0 z-[80] flex items-center justify-center modal-backdrop"
       // `workshop-adjust-dialog` 是**深色适配的挂点**，别删：本弹窗走公共 Modal，
       // 被 `createPortal(..., document.body)` 挪到 body 下（Modal.tsx:106），DOM 上
       // **不在工坊子树里** —— `index.css` 里那批「工坊只认经典浅色/经典深色」的规则
       // 全是 `html[data-theme] .workshop-fixed-classic-light ...` 的子选择器，一条都命中不了它。
       // 所以给弹窗单独一个挂点，CSS 那边浅色与深色两组都把 `:is(..., .workshop-adjust-dialog)` 并排列出。
-      className="workshop-adjust-dialog flex max-h-[calc(100vh-48px)] w-[600px] max-w-[90vw] flex-col overflow-hidden rounded-2xl border border-border bg-surface p-6 shadow-modal"
+      className="workshop-adjust-dialog flex max-h-[calc(100vh-48px)] w-[600px] max-w-[90vw] flex-col overflow-y-auto rounded-2xl bg-surface p-6 shadow-modal"
     >
       {/* 弹窗改成了**纵向 flex 容器**（2026-10-23 用户要求：「整个客户端的高度会缩，
           刚才设的固定高度也得跟着变成响应式的」）。
@@ -89,7 +92,7 @@ const AdjustProposalDialog: React.FC<AdjustProposalDialogProps> = ({
             · 颜色写精确值而不是 `text-foreground`：`--lobster-foreground` 是 T1 档 `#0D0D0D`，
               跟设计稿的 T2 `#181818` 差一档；`text-secondary` 更是 `#6B7280`（偏蓝灰），
               都对不上。同一模块里 `#585858`(T3) / `#868686`(T5) 也是这么处理的。 */}
-        <h2 className="text-[20px] font-medium leading-6 tracking-normal text-[#181818]">调整SKILL</h2>
+        <h2 className="text-[20px] font-medium leading-6 tracking-normal text-[#181818]">{i18nService.t('workshopModifySkill')}</h2>
         {/* 关闭按钮（设计稿 2026-10-23 用户给）：图标 **14×14**、颜色 `#6B6B6B`。
             ⚠️ 那个 14×14 量的是**图标**，不是按钮 —— 已问过用户（跟上面 chevron 那次同一口径，
             设计工具里量到的往往是图形节点）。按钮本身的 `h-8 w-8`（32×32）**保留**：
@@ -134,7 +137,7 @@ const AdjustProposalDialog: React.FC<AdjustProposalDialogProps> = ({
             内容区实高 160-32 = 128px，标题 24px + 描述/证据各 13px/22px 行高。
           ⚠️ `min-h-28`(112px) 是**响应式下限**（2026-10-23 用户要求）：窗口变矮时
           这块和下面的输入框一起让位，正常窗口下够不着、渲染与设计稿一致。 */}
-      <div className="mt-6 h-40 min-h-28 overflow-x-hidden overflow-y-auto rounded-xl bg-surface-raised p-4">
+      <div className="mt-6 h-[186px] shrink-0 overflow-x-hidden overflow-y-auto rounded-lg bg-[#F3F4F6] p-4">
         {/* 面板里的提案标题（设计稿 2026-10-23 用户给）：`18px / normal(500) / 行高 24px /
             字距 0em`，颜色 = **文字/T1**。原来是 `17px font-semibold leading-[26px] text-foreground`
             （17px / 600 / 26px）。
@@ -145,6 +148,7 @@ const AdjustProposalDialog: React.FC<AdjustProposalDialogProps> = ({
             写死纯黑会变成黑字压深底看不见。对比上面大标题写精确值 `#181818`：那档 T2 主题里
             没有对应 token（最近的 `text-secondary` 是 `#6B7280`，偏蓝灰），只能写死。 */}
         <p className="text-[18px] font-medium leading-6 tracking-normal text-foreground">{proposalTitle}</p>
+        {proposalSubtitle && <p className="mt-0.5 text-sm leading-6 text-[#181818]">{proposalSubtitle}</p>}
         {/* 描述与证据两段（设计稿 2026-10-23 用户给）：`13px / normal / 行高 22px / 字距 0em`，
             颜色 = **文字/T4 `#868686`**，块间距 **8px**。原来是 `text-[13px] leading-[22px]
             text-secondary`（字号行高本来就对，改的是颜色 + 显式写死字重字距）。
@@ -193,7 +197,7 @@ const AdjustProposalDialog: React.FC<AdjustProposalDialogProps> = ({
           ⚠️ `min-h-[120px]` 是**响应式下限**（2026-10-23 用户要求）：窗口变矮时这块
           跟着缩，但不低于 120px（再低输入区 + 计数胶囊就放不下了）。
           正常窗口下够不着这个下限，渲染与设计稿的 172px 一致。 */}
-      <div className="flex h-[172px] min-h-[120px] flex-col items-end gap-2 rounded-lg border border-[#EBEBEB] bg-surface px-4 py-3 focus-within:ring-2 focus-within:ring-primary">
+      <div className="flex h-[146px] shrink-0 flex-col items-end gap-2 rounded-lg border border-black/[0.08] bg-surface px-4 py-3 focus-within:ring-2 focus-within:ring-primary">
         {/* placeholder（设计稿 2026-10-23 用户给）：`14px / normal / 行高 20px / 字距 0em`，
               颜色 = **文字/T5 `#B5B5B5`**。原来走 `placeholder-muted`（= `#9CA3AF`，偏蓝灰），
               设计稿的 T5 是**中性灰**，写精确值（同模块 T3/T4 一样处理）。
@@ -246,7 +250,7 @@ const AdjustProposalDialog: React.FC<AdjustProposalDialogProps> = ({
         <button
           type="button"
           onClick={onClose}
-          className="rounded-lg border border-border bg-surface px-4 py-[5px] text-sm font-normal leading-[22px] tracking-normal text-[#181818] transition-colors hover:bg-surface-raised"
+          className="h-8 rounded-lg border border-border bg-surface px-4 text-sm font-normal leading-[22px] tracking-normal text-[#181818] transition-colors hover:bg-surface-raised"
         >
           取消
         </button>
@@ -264,7 +268,7 @@ const AdjustProposalDialog: React.FC<AdjustProposalDialogProps> = ({
           type="button"
           onClick={() => onSubmit(note.trim())}
           disabled={!note.trim() || submitting}
-          className="rounded-lg bg-foreground px-4 py-[5px] text-sm font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-50"
+          className="h-8 rounded-lg bg-foreground px-4 text-sm font-normal leading-[22px] text-background transition-opacity hover:opacity-90 disabled:opacity-50"
         >
           {submitting ? '提交中…' : '发送修改'}
         </button>
