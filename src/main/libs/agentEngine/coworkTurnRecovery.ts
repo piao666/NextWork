@@ -314,6 +314,40 @@ export type TurnRetryEligibilityInput = {
    * 保鲜窗口内的证据，三重收窄，不认裸文本。
    */
   endpointClosed?: boolean;
+  /**
+   * 同参数工具调用死循环（2026-11-11 线上客户端反馈新增）。
+   *
+   * 现场原话：「线上客户端反馈，这块工具调用超过 20 次结果任务失败了……是否把这些
+   * 信息反馈给大模型判断了？」以及用户定的方向：「这块调用 20 次停了，重试然后
+   * 使用大模型进行判断，加个条件呗」。
+   *
+   * 形态：同一个工具、**字节级完全相同**的参数连续重发到适配层硬闸
+   *（`resolveMaxIdenticalToolRepeatStop`，默认 20）。这一位与上面那几个
+   * **同族但方向相反** —— 它们都是「引擎报成功、这一轮没拿到结果」，这条是
+   * 「这一轮在原地打转」：引擎每次调用都正常执行了，只是模型自己**看不见**
+   * 「我刚刚已经用一模一样的参数发过一次」（它每轮都以为自己是在第一次做这件事）。
+   *
+   * 为什么归 `retryable` 而不是 `switch-now`：死循环的成因可能在**任务理解**
+   *（模型不知道该换一条路），也可能在**上下文**（第 8 次那记 steer 被已经排队的
+   * 同批调用吞掉了，见 adapter 的 `buildIdenticalToolCallRepeatFeedback` 注释）。
+   * 这两种都是「给一次带判词的重发就能改」，不是「这个模型拿不到」。重发时
+   * `buildTurnRecoveryPrompt` 会把「你已经用完全相同的参数调用了 N 次」这条
+   * 可验证的事实带进上下文 —— 那是模型唯一的信息来源。
+   */
+  identicalToolCallLoop?: boolean;
+};
+
+/** `buildTurnRecoveryPrompt` 的取证上下文（目前只有同参数死循环一位）。 */
+export type TurnRecoveryPromptContext = {
+  /**
+   * 同参数死循环的取证：工具名 + 连续重复次数。见
+   * `TurnRetryEligibilityInput.identicalToolCallLoop` 的形态说明。
+   *
+   * 刻意不写成布尔：重发判词里必须给出**具体是哪把工具、重复了多少次** ——
+   * 只陈述可验证的事实（理由同 adapter 的 buildIdenticalToolCallRepeatFeedback：
+   * 现场每次结果的文件名都在变，说「结果没变化」是句假话，模型一旦发现就整句都不信了）。
+   */
+  identicalToolCallLoop?: { toolName: string; repeats: number };
 };
 
 /**
@@ -402,6 +436,10 @@ export function classifyTurnRetryFailure(
   // 的口径（默认重试，只在明确知道重试无意义时才排除）进重试集合。noSpace 形态
   // （窗口写满）在调用点就被排除，不会走到这里。
   if (input.outputLengthTruncated) return 'retryable';
+  // 同参数工具调用死循环（2026-11-11）：与上面三位同族 —— 引擎每次都报成功
+  // （工具确实执行了、有结果），所以拿不到任何错误文本；但这一轮**明确没推进**
+  // （同一个调用原样重发了 N 次）。放在最后：真错误文本优先按原分类走。
+  if (input.identicalToolCallLoop) return 'retryable';
   return null;
 }
 
@@ -569,11 +607,32 @@ export function resolveTurnRetryPlan(input: TurnRetryPlanInput): TurnRetryPlan {
  * attempt failed mid-flight and it must continue (not restart) the task.
  * The re-drive reuses the turn's original prompt/options (autoFailover
  * payload shape) — this text is only used when that payload is unavailable.
+ *
+ * `context` 是 2026-11-11 新增的取证通道（目前只有同参数死循环一位）。
+ *
+ * 为什么必须要它：重发轮本身是「原任务重放」，模型看不到「我上一轮已经原样
+ * 发过 20 次」——它每轮都以为自己第一次做这件事。没有这句判词，重发只是在
+ * 同一个死循环上再烧一次预算；有了它，模型才拿得到「这条路走不通」这个
+ * 它自己无法观测到的事实。判词只陈述**可验证的事实**（工具名 + 次数），
+ * 不描述结果是否变化 —— 现场工具会加去重后缀，结果文件名每次都在变，
+ * 说「结果没变化」是句假话（见 adapter 的 buildIdenticalToolCallRepeatFeedback）。
  */
-export function buildTurnRecoveryPrompt(originalPrompt: string): string {
+export function buildTurnRecoveryPrompt(
+  originalPrompt: string,
+  context?: TurnRecoveryPromptContext,
+): string {
   const trimmed = originalPrompt?.trim();
+  const loopHint = context?.identicalToolCallLoop
+    ? [
+      `【必须换一条路】刚才这一轮里，工具「${context.identicalToolCallLoop.toolName}」`
+      + `被用完全相同的参数连续调用了 ${context.identicalToolCallLoop.repeats} 次，任务没有推进。`
+      + '这条路走不通：不要再用同样的参数调用它。请换一种做法（改参数、换工具，'
+      + '或先确认这一步是不是已经做完了），也可以直接收尾并说明卡在哪里。',
+    ]
+    : [];
   return [
     '系统提示：刚才这轮回复因模型输出中断失败了（会话已自动恢复）。',
+    ...loopHint,
     '请继续完成之前的任务；已完成的部分不要重复，从中断处继续。',
     ...(trimmed ? ['原始任务要求如下：', trimmed] : []),
   ].join('\n');
