@@ -2523,7 +2523,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // 判据（isSelfHealingCronRunError 挂起 cron 失败）就压在这层语义上，
     // 别顺手把「自动重试」这半句改没。
     coworkErrorRuntimeReloaded: '刚更新了配置或插件，AI 引擎重启了一下，这一轮被中断。稍后会自动重试，无需操作。',
-    coworkErrorCronRunInterruptedByRestart: '应用重启导致这次任务被中断，没有产生结果。重新运行一次即可。',
+    // 2026-11-11 用户拍板：文案与定时任务详情页（coworkErrorCronRunNoResult）统一 ——
+    // 同一个引擎原文 `cron: job interrupted by gateway restart` 被会话侧与详情页按
+    // 两个 key 渲染，统一成同一句话。与 main 侧同句，改一处必须改另一处。
+    coworkErrorCronRunInterruptedByRestart: '本次定时任务运行失败：这一轮没有跑完，也没有任何结果。常见原因是运行过程中应用退出或被重启。',
     // 投递阶段的目标渠道没启用：任务**已经跑完、正文也落进会话了**，只有「发到渠道」
     // 这一步失败（引擎原文 `Unsupported channel: dingtalk-connector`，2026-10-19 现场）。
     // 与 main 侧同句，改一处必须改另一处。
@@ -7050,7 +7053,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // 中断 / 会自动重试、无需操作」这层语义，别再回来翻回 "model runtime"。
     coworkErrorRuntimeReloaded:
       'The AI engine restarted after a configuration or plugin update, so this run was interrupted. It will retry automatically — no action needed.',
-    coworkErrorCronRunInterruptedByRestart: 'The app restarted while this task was running, so it was interrupted and produced no result. Just run it again.',
+    // 2026-11-11: unified with coworkErrorCronRunNoResult (same engine source text).
+    coworkErrorCronRunInterruptedByRestart: 'This scheduled run failed: it did not finish and produced no result. The usual cause is the app being closed or restarted while it was running.',
     // Delivery-stage channel unavailable: the task DID run to completion and its reply
     // is already in the conversation — only "send it to the channel" failed.
     coworkErrorCronDeliveryTargetUnavailable: 'This task ran to completion, but its result could not be delivered to the target channel (it is disabled or not configured). The model and network are fine — enable the channel in channel settings.',

@@ -69,12 +69,167 @@ test('尾部是正常回复时不展示', () => {
   ])).toBeNull();
 });
 
+// 2026-11-11 用户拍板（二次收敛）：**只看报错是不是最新的**。报错之后用户又发了
+// 消息 = 对话已推进、报错属于历史 → warning 收掉（历史报错不能再挂 warning，否则
+// 新对话会被旧报错拦在输入框上方），报错回到消息流里的卡片样式。
 test('错误之后用户又发了消息就不再展示', () => {
   expect(resolveActiveCoworkError([
     message({ id: 'u1', type: 'user', content: '第一句' }),
     idleTimeoutError('e1'),
     message({ id: 'u2', type: 'user', content: '再试一次' }),
   ])).toBeNull();
+});
+
+// 对拍：用户发完新消息之后模型**成功回复**了 —— 同样不弹（user 消息已历史化）。
+test('错误之后用户再发消息并得到成功回复，warning 消失', () => {
+  expect(resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '第一句' }),
+    idleTimeoutError('e1'),
+    message({ id: 'u2', type: 'user', content: '再试一次' }),
+    message({ id: 'a1', type: 'assistant', content: '这次成功了' }),
+  ])).toBeNull();
+});
+
+// 2026-11-11 测试反馈现场（钉钉私聊，余额报错后跟「任务已暂停」通知）：报错后面只
+// 跟着**中性系统通知**（不带 error 的暂停告知）时，报错仍是会话里最新的 —— warning
+// 照挂。原先「尾部只要不是错误就 return null」把它整个吞掉，报错掉回消息流挂横幅
+//（用户原话「这条报错是最新的，应该走 warning」）。
+test('报错之后只跟中性通知（如任务已暂停），warning 照挂', () => {
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '每次发送2段简短的英语对话给我' }),
+    message({
+      id: 'e-balance',
+      type: 'system',
+      content: '当前余额不足，请企业管理员充值后继续使用',
+      metadata: {
+        isError: true,
+        error: '当前余额不足，请企业管理员充值后继续使用',
+        errorKey: CoworkErrorI18nKey.InsufficientBalance,
+        errorDetail: {
+          httpCode: '403',
+          rawErrorPreview: '用户额度不足, 剩余额度: ¥0.000000',
+        },
+      },
+    }),
+    // 新形态暂停通知（2026-11-07 起主进程落库）：只带 errorKey、不带 error ——
+    // 用户主动暂停的告知，不是推进对话的消息。
+    message({
+      id: 's-paused',
+      type: 'system',
+      content: '任务已暂停，正在执行的本次运行已取消。',
+      metadata: { errorKey: CoworkErrorI18nKey.CronRunDisabledByOperator },
+    }),
+  ]);
+
+  expect(result?.messageId).toBe('e-balance');
+  expect(result?.title).toBe('当前余额不足，请企业管理员充值后继续使用');
+});
+
+// 2026-11-11 用户拍板：系统级报错（引擎启动 / 网关 / 会话基础设施，
+// SYSTEM_LEVEL_ERROR_KEYS）不上抬输入框上方的 warning —— warning 只承接
+// 「agent 输入交互 / 上下文输出」链路的报错；系统级报错留在对话流里渲染卡片
+//（AssistantTurnBlock 的 renderSystemMessage 照常出红卡）。
+test('系统级报错不上抬输入框上方的 warning', () => {
+  const gatewayError = message({
+    id: 'e-gateway',
+    type: 'system',
+    content: 'AI 引擎连接中断，请重试。如果问题持续，请尝试重启应用。',
+    metadata: {
+      isError: true,
+      error: 'AI 引擎连接中断，请重试。如果问题持续，请尝试重启应用。',
+      errorKey: 'coworkErrorGatewayDisconnected',
+    },
+  });
+
+  expect(resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '帮我看下这个' }),
+    gatewayError,
+  ])).toBeNull();
+});
+
+test('系统级报错之后用户又发了消息，同样不弹 warning', () => {
+  expect(resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '帮我看下这个' }),
+    message({
+      id: 'e-engine',
+      type: 'system',
+      content: 'AI 引擎连接中断，请重试。如果问题持续，请尝试重启应用。',
+      metadata: {
+        isError: true,
+        error: 'AI 引擎连接中断，请重试。如果问题持续，请尝试重启应用。',
+        errorKey: 'coworkErrorGatewayDisconnected',
+      },
+    }),
+    message({ id: 'u2', type: 'user', content: '再试一次' }),
+  ])).toBeNull();
+});
+
+// 2026-11-11 报障（历史错重放）：errorKey 落库（2026-10-12）**之前**的旧消息只有
+// metadata.error 里的引擎原文 —— 两道闸只认 key 的话整条漏过，11-09 落库的
+// `no longer exists in configuration` 在新包上被反推出 AgentConfigMissing 弹成
+//「当前不可用」warning，把两天前已自愈的瞬时错当成当前错。无 key 的消息要回落
+// 原文分类，分到系统级 key 的与带 key 的同档：不上抬 warning。
+test('无 errorKey 的历史系统级报错（引擎原文）同样不上抬 warning', () => {
+  const agentMissingRaw = 'Agent "twin-70f40262-f0db-4e00-83a3-ea06dd2f955d" no longer exists in configuration';
+
+  expect(resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '提取文件重要内容' }),
+    message({
+      id: 'e-agent-config',
+      type: 'system',
+      content: agentMissingRaw,
+      metadata: { isError: true, error: agentMissingRaw },
+    }),
+  ])).toBeNull();
+});
+
+// 对拍：同样无 errorKey，但原文分到的是**交互链路**的 key（超时）—— 回落分类
+// 不能误伤它们，warning 照弹（这条行为由上面的老测试隐式锁定，这里显式钉住
+// 「回落只对系统级 key 生效」的边界）。
+test('无 errorKey 的交互链路报错（超时原文）回落分类后照常上抬 warning', () => {
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '帮我看下这个' }),
+    message({
+      id: 'e-timeout',
+      type: 'system',
+      content: 'LLM idle timeout',
+      metadata: { isError: true, error: 'LLM idle timeout' },
+    }),
+  ]);
+
+  expect(result?.messageId).toBe('e-timeout');
+});
+
+// 2026-11-11 用户拍板（对着实录纠正，含重复报错 bug）：「应用重启导致这次任务被
+// 中断」是**当前执行**的报错，不是「引擎启动 message 报错」那类系统级例外 —— 报错
+// 是最新一条时照常上抬 warning。此前误归系统级还制造了重复：warning 不弹 →
+// activeError 为空 → suppressFailureActivity 为假，turn 底部「任务执行失败」行
+// 与消息流错误卡片并排两条。上抬后两处一起收敛。
+test('应用重启打断任务轮的报错照常上抬 warning', () => {
+  // 2026-11-11 起文案与定时任务详情页（CronRunNoResult）同句统一。
+  const interruptedCopy = '本次定时任务运行失败：这一轮没有跑完，也没有任何结果。常见原因是运行过程中应用退出或被重启。';
+  const interrupted = message({
+    id: 'e-interrupted',
+    type: 'system',
+    content: interruptedCopy,
+    metadata: {
+      isError: true,
+      error: interruptedCopy,
+      errorKey: CoworkErrorI18nKey.CronRunInterruptedByRestart,
+      cronJobId: 'job-1',
+    },
+  });
+
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '每次发送2段简短的英语对话给我' }),
+    interrupted,
+  ]);
+
+  // 上抬 warning：activeError 非空即连带 suppressFailureActivity=true（收掉底部
+  // 「任务执行失败」行）、suppressedMessageIds 覆盖卡片（收掉流内错误卡）——
+  // 重复报错从判定链根上消解。
+  expect(result?.messageId).toBe('e-interrupted');
+  expect(result?.cronJobId).toBe('job-1');
 });
 
 test('工具执行失败不会点亮模型错误条', () => {

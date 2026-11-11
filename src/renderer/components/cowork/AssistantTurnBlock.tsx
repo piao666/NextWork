@@ -243,15 +243,12 @@ const getSystemMessageErrorKey = (message: CoworkMessage, content: string): stri
 /**
  * 余额横幅的 key 判据 = 「余额不足，找管理员充值」这一族。
  *
- * 2026-10-13 补进 `InsufficientBalance`：`1f1ce103a` 已把这一族的译文统一成同一句
- * 「当前余额不足，请企业管理员充值后继续使用」，`coworkActiveError` 的
- * `RECHARGE_ERROR_KEYS` 也一直把三个 key 当同一族（都走「找管理员/充值」动作），
- * 只有这里漏了一个。同一天主进程改成直传真实 key（不再从文案反推）之后，
- * 原本被反推伪装成 QuotaExhausted 的那些出口会如实落 InsufficientBalance ——
- * 判据不跟着补齐，横幅又会消失。
+ * 2026-11-11 二次收敛后的定位：**历史轮**的余额报错在消息流里渲染这条横幅（报错
+ * 是最新的时候由输入框上方的 warning 接管、不在流内，见 renderSystemMessage 顶部
+ * 注释与 renderConversationItem 的 suppressedMessageIds）；系统级报错不受影响。
  *
  * ⚠️ 调用方必须再拿 `classifyRateLimitDetail` 复核一遍：errorDetail 里的 429 /
- * 限流是硬证据，压过 key（见下面两处 call site）。
+ * 限流是硬证据，压过 key（见下面 call site）。
  */
 const isCreditQuotaExhaustedKey = (key: string | null): boolean => (
   key === CoworkErrorI18nKey.QuotaExhausted
@@ -260,7 +257,7 @@ const isCreditQuotaExhaustedKey = (key: string | null): boolean => (
 );
 
 /**
- * 余额用完时的会话内提示条。
+ * 余额用完时的会话内提示条（历史轮报错的流内形态）。
  *
  * **没有「去购买」按钮**（2026-10-12 用户拍板）：企业账号的余额由管理员充值，
  * 员工自己点了也买不了 —— 原先那颗按钮指向 portal 的定价页，文案还写着
@@ -1012,6 +1009,16 @@ const AssistantTurnBlock: React.FC<{
     // shouldHideContextCompactionMessage）：压缩成没成是引擎的事，用户手里没有动作可做，
     // 2026-10-15 用户口径「这块其他的报错不要展示」。
     if (shouldHideContextCompactionMessage(message)) return null;
+    // 2026-11-11 用户拍板（二次收敛，**只看报错是不是最新的**）：
+    //   - 报错是会话里最新的（尾部之后没有新的 user 消息 / 成功回复）→ 由输入框
+    //     上方的 warning（CoworkModelErrorNotice）承接，消息流里不再渲染 —— 这条
+    //     收敛由 renderConversationItem 的 suppressedMessageIds（= activeError 接管
+    //     的那组 id）完成，**不在这里整条判**。
+    //   - 报错已属于历史（对话已推进）→ warning 收掉，报错在这里照常渲染卡片
+    //     （红卡 / 灰卡 / 余额横幅，见下面各分支）—— 历史报错不能再挂 warning，
+    //     否则新对话会被旧报错拦在输入框上方。
+    // 系统级报错（引擎启动 / 网关 / 基础设施，isSystemLevelCoworkError）无论新旧都
+    // 不上抬 warning，一律在这里渲染卡片。
     // 本轮的报错走整组收敛的判词与详情源，与输入框上方的 warning 条同源
     //（`turnErrorDisplay` 与 `resolveActiveCoworkError` 共用一套判据）。
     const groupError = turnErrorDisplay && isCoworkErrorBearingMessage(message)

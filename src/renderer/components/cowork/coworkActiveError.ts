@@ -226,6 +226,36 @@ export const isCoworkErrorBearingMessage = (message: CoworkMessage): boolean => 
 ) || isEngineFailureFallbackMessage(message);
 
 /**
+ * 「报错已经属于历史」的分界信号 —— 收掉输入框上方 warning 的依据
+ * （2026-11-11 用户拍板二次收敛：**只看报错是不是最新的**）。
+ *
+ * 报错之后对话已推进过的两种形态：
+ *  - **用户又发了消息**：新一轮对话开始，历史报错不能再挂 warning —— 否则新对话
+ *    被那条旧报错拦在输入框上方（用户原话「没办法使用 warning，不然新对话会被
+ *    拦截发送」）。报错回到消息流里的卡片样式。
+ *  - **成功的 assistant 回复**：有正文、不是思考流、也不是引擎失败时的那句兜底
+ *    文案（后者由 isEngineFailureFallbackMessage 划到「错误」那边去了）。
+ *
+ * **不算**推进：中性系统通知（「任务已暂停」这类告知）、thinking 流、tool 消息 ——
+ * 报错后面只跟着这些时，它仍是「最新的报错」，warning 照挂（2026-11-11 测试反馈的
+ * 现场：余额报错之后跟了一条暂停通知，报错正是最新的、该走 warning，原先却被
+ * 「尾部不是错误」整个吞掉）。另有成功的系统告知：定时任务「静默完成」
+ * （CronSilentCompletion，成功的一种形态）。
+ */
+const isHistoricizingMessage = (message: CoworkMessage): boolean => {
+  if (message.type === 'user') return true;
+  if (message.type === 'assistant') {
+    return message.metadata?.isThinking !== true
+      && !isEngineFailureFallbackMessage(message)
+      && hasText(message.content);
+  }
+  if (message.type === 'system') {
+    return message.metadata?.errorKey === CoworkErrorI18nKey.CronSilentCompletion;
+  }
+  return false;
+};
+
+/**
  * 只在对话流里讲、**不上升为输入框上方错误条**的错误。
  *
  * 2026-10-19 用户拍板（原话：「报错信息按照我发的这种格式展示」——指的是对话流里
@@ -317,6 +347,80 @@ export const isConversationOnlyError = (message: CoworkMessage): boolean => (
   typeof message.metadata?.errorKey === 'string'
   && CONVERSATION_ONLY_ERROR_KEYS.has(message.metadata.errorKey.trim())
 );
+
+/**
+ * **系统级**报错 —— 成因在本机引擎 / 网关 / 会话基础设施，不是「这一轮模型请求 /
+ * 上下文输出」本身（2026-11-11 用户拍板口径：输入框上方的 warning 只承接 agent
+ * 输入交互、上下文输出这一链路的报错；引擎启动这类系统 message 报错留在对话流里
+ * 照常渲染成卡片）。
+ *
+ * 判定按 key 精确命中（与 isConversationOnlyError 同构），不按文案反推 —— 多条
+ * 余额文案共用同一句话的前车之鉴见 getSystemMessageErrorKey 的注释。**唯一例外**
+ * 是 errorKey 落库之前（2026-10-12 起 buildRuntimeErrorMetadata 才写）的历史消息：
+ * 它们只有 metadata.error / content 里的引擎原文，两道闸（这里与
+ * AssistantTurnBlock renderSystemMessage 的收卡片判定）都只认 key 的话整条漏过 ——
+ * 2026-11-11 报障实证：11-09 落库的 `Agent "twin-…" no longer exists in
+ * configuration`（无 errorKey）在新包上被反推出 AgentConfigMissing，卡片被收走、
+ * 错误条照弹「这个数字分身当前不可用」，把两天前已自愈的瞬时错当成了当前错。
+ * 所以对**无 key** 的消息回落一次 classifyErrorKey（优先 metadata.error，与
+ * getSystemMessageErrorKey 同一优先级）：能分到系统级 key 的按系统级走 —— 卡片
+ * 留在对话流里当历史痕迹，不上抬 warning。有 key 的仍只认 key（key 压过文案，
+ * 语义见 hasNamedCause 里那段说明）。
+ */
+const SYSTEM_LEVEL_ERROR_KEYS: ReadonlySet<string> = new Set<string>([
+  /** 引擎未就绪（会话建立时网关还没起来）。 */
+  CoworkErrorI18nKey.EngineNotReady,
+  /** 引擎连接中断 —— 本机 gateway 断了，不是模型请求本身失败。 */
+  CoworkErrorI18nKey.GatewayDisconnected,
+  /** 引擎正在重启（draining）。 */
+  CoworkErrorI18nKey.GatewayDraining,
+  /** 引擎内存不足并已自动重启 —— 基础设施事件。 */
+  CoworkErrorI18nKey.GatewayHeapOutOfMemory,
+  /** 引擎服务正在重启。 */
+  CoworkErrorI18nKey.ServiceRestart,
+  /** 会话启动失败（引擎侧 session start 报错）。 */
+  CoworkErrorI18nKey.SessionStartFailed,
+  /** 会话续发失败（引擎侧 continue 报错，基础设施层）。 */
+  CoworkErrorI18nKey.SessionContinueFailed,
+  /** 会话文件被锁（本地文件系统问题）。 */
+  CoworkErrorI18nKey.SessionFileLocked,
+  /** 历史记录过大、引擎保护性拒发 —— 引擎侧保护，不是这一轮请求挂了。 */
+  CoworkErrorI18nKey.TranscriptOversized,
+  /** 引擎 transcript 投影重建中（可自愈的瞬时态）。 */
+  CoworkErrorI18nKey.TranscriptProjectionRebuilding,
+  /** 引擎插件世代更换导致这一轮被拒（配置同步 / 引擎重载触发）。 */
+  CoworkErrorI18nKey.RuntimeReloaded,
+  /**
+   * ⚠️ **不在**这个集合里：CronRunInterruptedByRestart（应用重启打断了正在跑的
+   * 任务轮）。2026-11-11 用户拍板（对着实录纠正）：任务**执行**被中断是当前执行
+   * 报错，报错是最新一条时走输入框上方的 warning 组件 —— 它不属于「引擎启动
+   * message 报错」那类系统级例外。此前把它归进系统级还连带制造了重复：warning
+   * 不弹 → activeError 为空 → suppressFailureActivity（= Boolean(activeError)）
+   * 为假，turn 底部那行「任务执行失败」照旧渲染，与消息流里的错误卡片并排两条。
+   * 上抬 warning 后两处一起被收敛（suppressedMessageIds 收卡片、
+   * suppressFailureActivity 收失败行）。
+   */
+  /** 分身配置未送达引擎内存 / 分身已删（引擎配置侧，可自愈）。 */
+  CoworkErrorI18nKey.AgentConfigMissing,
+  /** 会话归属的 agent 在引擎里不存在（引擎配置侧）。 */
+  CoworkErrorI18nKey.AgentMissing,
+]);
+
+/** 系统级报错：留在对话流里渲染卡片，不上抬输入框上方的 warning。 */
+export const isSystemLevelCoworkError = (message: CoworkMessage): boolean => {
+  const storedKey = typeof message.metadata?.errorKey === 'string'
+    ? message.metadata.errorKey.trim()
+    : '';
+  if (storedKey) return SYSTEM_LEVEL_ERROR_KEYS.has(storedKey);
+
+  // 历史（errorKey 落库之前的）消息：回落一次原文分类，判定优先级与
+  // getSystemMessageErrorKey 一致 —— metadata.error 优先于 content。只对
+  // 「能分到系统级 key」生效，分不到的一律 false，行为与旧版完全一致。
+  const errorText = hasText(message.metadata?.error) ? message.metadata?.error : message.content;
+  if (typeof errorText !== 'string') return false;
+  const classified = classifyErrorKey(errorText);
+  return classified !== null && SYSTEM_LEVEL_ERROR_KEYS.has(classified);
+};
 
 /**
  * 这条消息是不是「操作者停用任务」的**旧版错误条形态**（带 error + 暂停 errorKey）。
@@ -1345,19 +1449,17 @@ export const resolveActiveCoworkError = (
     if (isStreamNoise(message)) continue;
 
     if (!isCoworkErrorBearingMessage(message)) {
-      // 2026-09-29 用户拍板：这里**不再兜底弹条**。
-      //
-      // 原先的写法是「整场会话停在 error、尾部挂着一条没人回的用户消息」就给一条
-      // coworkErrorUnknown + 重试按钮 —— 那是纯粹靠 session 状态硬造出来的报错：
-      // 没有错误消息、没有 errorDetail、也没有任何指向模型/额度/认证的证据。
-      // 用户原话：「执行过程中我们有一部分失败的，引擎结束还有很多内容没执行完毕的，
-      // 咱状态不可能都兜住。原来没有 warning 组件的时候，返回什么就展示什么，
-      // 引擎会自己引导用户什么东西失败了。」
-      //
-      // 所以尾部只要是正常消息（user 或 assistant），一律不展示 —— 该告诉用户
-      // 什么，由引擎写进对话流的内容负责。`sessionStatus` 参数保留只为调用方签名
-      // 不变，不再参与判断。
-      return null;
+      // 2026-11-11 用户拍板（二次收敛）：**只看报错是不是最新的**。
+      //   - 报错之后对话已推进（用户又发了消息 / 得到成功回复）→ 报错属于历史，
+      //     warning 收掉，报错回到消息流里的卡片样式（否则旧报错挂着 warning 会
+      //     把新对话拦在输入框上方）。
+      //   - 尾部只跟着中性通知（「任务已暂停」）、thinking 流、tool 消息 → 报错
+      //     仍是最新，warning 照挂（2026-11-11 测试反馈的余额现场正是这个形状：
+      //     报错后跟一条暂停通知，原先被「尾部不是错误」整个吞掉）。
+      // 2026-09-29 那条「不再兜底弹条」的拍板不受影响：这里仍只认转录里真实
+      // 落下的报错消息，不靠 session 状态硬造。
+      if (isHistoricizingMessage(message)) return null;
+      continue;
     }
 
     // 只在对话流里讲的错误（目前只有「限流重试额度用尽」，见
@@ -1368,6 +1470,11 @@ export const resolveActiveCoworkError = (
     // 刻意放在 hasNamedCause 之前：那不是「说不出原因」的情形，不该跟着
     // logUnnamedCauseSuppression 在日志里报一次。
     if (isConversationOnlyError(message)) return null;
+
+    // 系统级报错（引擎启动 / 网关 / 会话基础设施，见 SYSTEM_LEVEL_ERROR_KEYS）
+    // 同样留在对话流里，不上抬 warning —— 2026-11-11 用户拍板：输入框上方的
+    // warning 只承接「agent 输入交互 / 上下文输出」这一链路的报错。
+    if (isSystemLevelCoworkError(message)) return null;
 
     const retrySourceIndex = findRetrySourceIndex(messages, index);
     const retrySource = retrySourceIndex >= 0 ? messages[retrySourceIndex] : null;

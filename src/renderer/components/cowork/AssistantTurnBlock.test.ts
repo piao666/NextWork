@@ -12,6 +12,10 @@ import type { CoworkMessage } from '../../types/cowork';
 import AssistantTurnBlock, { ActivityIndicator } from './AssistantTurnBlock';
 import type { ConversationTurn } from './messageDisplayUtils';
 
+// 2026-11-11 用户拍板（二次收敛，只看报错是不是最新的）：余额族报错是**历史**时
+//（本用例：不传 suppressedMessageIds = 没被 warning 接管 = 对话已推进）在消息流里
+// 照常渲染横幅，postpaid 只换文案不改结构；被 warning 接管（报错是最新一条、
+// suppressedMessageIds 覆盖它）时才整条不渲染 —— 见下面那组对拍用例。
 test.each([
   CoworkErrorI18nKey.InsufficientBalance,
   CoworkErrorI18nKey.EnterpriseInsufficientBalance,
@@ -40,6 +44,35 @@ test.each([
   expect(postpaid).toBe(prepaid
     .replace(i18nService.t('coworkErrorEnterpriseInsufficientBalance'), i18nService.t('coworkErrorEnterpriseInsufficientCredit'))
     .replace(i18nService.t('coworkCreditQuotaBannerDescription'), i18nService.t('coworkEnterpriseCreditBannerDescription')));
+});
+
+// 2026-11-11 拍板的对拍面：报错是**最新**一条（被输入框上方的 warning 接管，
+// suppressedMessageIds 覆盖它）→ 消息流里整条不渲染，余额文案只出现在 warning 上。
+test.each([
+  CoworkErrorI18nKey.InsufficientBalance,
+  CoworkErrorI18nKey.QuotaExhausted,
+  CoworkErrorI18nKey.FreeQuotaExhausted,
+])('suppressed %s renders nothing in the conversation flow when taken over by the warning bar', content => {
+  const systemMessage: CoworkMessage = {
+    id: 'payment-error',
+    type: 'system',
+    content,
+    timestamp: 1,
+    metadata: { isError: true },
+  };
+  const turn: ConversationTurn = {
+    id: 'payment-turn',
+    userMessage: null,
+    assistantItems: [{ type: 'system', message: systemMessage }],
+  };
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+    turn,
+    suppressedMessageIds: new Set(['payment-error']),
+  }));
+
+  expect(html).not.toContain('充值');
+  expect(html).not.toContain(i18nService.t('coworkCreditQuotaBannerTitle'));
+  expect(html).not.toContain(i18nService.t('coworkErrorEnterpriseInsufficientBalance'));
 });
 
 // 2026-10-26：流式轮次里的思考块也默认收起（原先恒展开，用户反馈「对话过程中
@@ -305,6 +338,8 @@ test('ordinary non-error system notices keep the hint icon', () => {
 // 为空」）走，而主进程多数错误出口（cron 失败、限流/超时预算用尽、投递未送达、丢终态）
 // 落库带友好文案 → 真实失败渲染成灰提示卡，与中性通知无差别。判据改与错误条同源：
 // isCoworkErrorBearingMessage（metadata.isError 或 metadata.error）。
+// 2026-11-11 二次收敛后语义不变：**历史**报错（未被 warning 接管）在对话流里照
+// 错误样式渲染；被接管（suppressedMessageIds 覆盖）才整条不渲染（见下面的对拍）。
 test('error-bearing system messages render the error style even when they carry content', () => {
   const copy = i18nService.t('coworkErrorModelRequestFailed');
   const mk = (id: string, content: string): CoworkMessage => ({
@@ -324,6 +359,30 @@ test('error-bearing system messages render the error style even when they carry 
     expect(html).toContain('text-red-500');
     expect(html).not.toContain('icon-NC_icon_tishiL');
     expect(html).not.toContain('icon-NC_icon_tianjiawancheng');
+  }
+});
+
+// 2026-11-11 拍板的对拍：同样的两形态，报错是**最新**一条（被输入框上方的 warning
+// 接管、suppressedMessageIds 覆盖它）→ 对话流里一个字符都不落。
+test('suppressed error messages render nothing in the flow when taken over by the warning bar', () => {
+  const copy = i18nService.t('coworkErrorModelRequestFailed');
+  const mk = (id: string, content: string): CoworkMessage => ({
+    id,
+    type: 'system',
+    content,
+    timestamp: 1,
+    metadata: { error: copy, errorKey: CoworkErrorI18nKey.ModelRequestFailed, cronJobId: 'job-1' },
+  });
+  const render = (msg: CoworkMessage) => renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+    turn: { id: `turn-${msg.id}`, userMessage: null, assistantItems: [{ type: 'system', message: msg }] },
+    suppressedMessageIds: new Set([msg.id]),
+  }));
+
+  for (const msg of [mk('err-sup-with-copy', copy), mk('err-sup-empty', '')]) {
+    const html = render(msg);
+    expect(html).not.toContain('icon-ico_error');
+    expect(html).not.toContain('icon-NC_icon_tishiL');
+    expect(html).not.toContain(copy);
   }
 });
 
