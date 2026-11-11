@@ -23,6 +23,10 @@ import {
   OpenClawSessionReasoningLevel,
 } from '../../../common/openclawSession';
 import { listDroppedRuns, writeDroppedRun } from '../../../scheduledTask/droppedRunLedger';
+import {
+  readExpectedInterruption,
+  shouldLogExpectedInterruptionHit,
+} from '../../../scheduledTask/expectedInterruptionLedger';
 import { resolveScheduledTaskOnlyErrorKey } from '../../../scheduledTask/scheduledTaskOnlyErrorKeys';
 import { isScheduledTaskTimeoutFailure } from '../../../scheduledTask/timeoutFailure';
 import {
@@ -13706,6 +13710,10 @@ this.logAssistantModelLabel(
     rawError: string,
     payload: Record<string, unknown>,
   ): void {
+    // [W1-3 取证读点③] 引擎给了失败原文的浮出路径（含 RuntimeReloaded
+    // 「AI 引擎重启了一下」——1111 报障的真正落点，A1 host-thaw 场景就从这里
+    // 出文案）。与前两个 reconcile 读点同款：纯日志、fail-open、单条目去重。
+    this.logExpectedInterruptionHitIfAny();
     // 与所有其它错误出口同构：归类出友好文案 + 技术详情，错误条据此渲染。
     // 引擎的 cron 终态只给一个 error 字符串（没有 provider/model 前缀），直接
     // 交给归类器即可 —— 新增的「模型运行时世代被取代」规则在 main 侧同样生效。
@@ -13868,6 +13876,28 @@ this.logAssistantModelLabel(
   }
 
   /**
+   * [W1-3 预期中断取证] 中断 run 的兜底路径（surfaceDroppedCronRunNotice /
+   * reconcileUnsurfacedInterruptedCronRun）开头打一行：这轮失败是否落在最近一次
+   * 「应用主动杀网关」的窗口内（expectedInterruptionLedger，单槽 kv，写点在
+   * runAppCleanup 头部 / config-sync 硬重启第一行）。纯日志，不改变任何落条与
+   * 状态决策——下次 1111 类「引擎重启了一下」报障，这一行直接回答「这次中断
+   * 是不是我们自己干的、是哪条退出路径干的」。shouldLogExpectedInterruptionHit
+   * 做同条目单次去重（reconcile 是高频轮询路径）。读取 fail-open：台账异常时
+   * 静默跳过，主路径行为与现状逐字节一致。
+   */
+  private logExpectedInterruptionHitIfAny(): void {
+    try {
+      const entry = readExpectedInterruption(this.store.getDatabase());
+      if (!shouldLogExpectedInterruptionHit(entry, Date.now())) return;
+      console.log(
+        `[CronRunStatus] expected-interruption window hit: cause=${entry!.cause}, trigger=${entry!.trigger}, killedAt=${new Date(entry!.atMs).toISOString()}, gatewaySpawnedAt=${entry!.gatewaySpawnedAtMs != null ? new Date(entry!.gatewaySpawnedAtMs).toISOString() : 'none'}`,
+      );
+    } catch {
+      // 取证日志绝不允许影响兜底路径本体。
+    }
+  }
+
+  /**
    * 把「这一轮定时任务从未回报过结果」写进会话。
    *
    * 为什么必须写（2026-10-12 客户机实证，会话 da7f4b16「[定时] 查询北京天气」）：
@@ -13903,6 +13933,7 @@ this.logAssistantModelLabel(
     startedAtMs: number | undefined,
     fallbackJobId?: string | null,
   ): void {
+    this.logExpectedInterruptionHitIfAny();
     const content = t(CoworkErrorI18nKey.CronRunNoResult);
     if (this.findAlreadySurfacedError(sessionId, content)) return;
 
@@ -14046,6 +14077,7 @@ this.logAssistantModelLabel(
    * 方 syncChannelSessionRunStatus：状态 + 消息 + 广播三件套）。
    */
   reconcileUnsurfacedInterruptedCronRun(jobId: string, lastRunAtMs: number): void {
+    this.logExpectedInterruptionHitIfAny();
     if (!jobId || !Number.isFinite(lastRunAtMs)) return;
     if (!this.channelSessionSync) return;
 

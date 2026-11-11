@@ -15090,9 +15090,15 @@ test('reconcileUnsurfacedInterruptedCronRun 唤醒消息之后已有错误 syste
   expect(listDroppedRuns(kvDb, 'job-1')).toEqual([]);
 });
 
-test('reconcileUnsurfacedInterruptedCronRun 被杀前已吐过字（半截产出）时静默跳过', () => {
+test('reconcileUnsurfacedInterruptedCronRun 被杀前已吐过字（半截产出）时改落重启中断条', () => {
   // ⑤ 后半：assistant 有非空正文 —— CronRunNoResult 的「也没有任何结果」
-  // 会成谎话，只能不补（半截产出本身就在讲「跑到一半没了」）。
+  // 会成谎话。2026-11-11 用户拍板「执行中被退出就要报」（1111 现场会话
+  // 64d252ae / job 955dccb3）：改落 CronRunInterruptedByRestart 中断条，
+  // 文案如实（被重启中断、需重跑）。引擎 startup repair 已有这轮的失败
+  // 记账，客户端不再写 droppedRunLedger（与 surfaceDroppedCronRunNotice
+  // 的台账分工见 surfaceCronRunInterruptedNotice 注释）。
+  // 本用例在 7bc027869/c0ee84cb5 合并时漏改，按旧「静默跳过」行为断言，
+  // 分支门禁红——2026-11-11 复核时定位并修正。
   const { adapter, session, kvDb } = createInterruptedReconcileHarness([
     { type: 'assistant', content: '正在为您整理今天的科技', metadata: {} },
   ]);
