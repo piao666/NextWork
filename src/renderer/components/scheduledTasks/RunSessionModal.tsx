@@ -93,6 +93,13 @@ function cleanRunMessages(messages: CoworkMessage[]): CoworkMessage[] {
 const MAX_RETRIES = 5;
 const RETRY_INTERVAL_MS = 3000;
 
+// 引用恒定的空数组。绝不能写 `session?.messages ?? []` —— session 未加载时每次
+// 渲染都会新建一个空数组，下游 useMemo（sliced/cleaned/displayItems/turns）的依赖
+// 恒变、每轮重算，产物卡片 effect 每轮 setRunArtifacts([]) 又触发重渲染，
+// 直接打穿 React 的更新深度闸（2026-11-11 报障：打开运行详情弹窗刷屏
+// "Maximum update depth exceeded"）。
+const EMPTY_MESSAGES: CoworkMessage[] = [];
+
 const RunSessionModal: React.FC<RunSessionModalProps> = ({
   taskName,
   runStartedAt,
@@ -299,7 +306,7 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
     () => (sessionKey ? extractOpenClawCronRunIdFromSessionKey(sessionKey) : null) ?? runId,
     [runId, sessionKey],
   );
-  const rawMessages = session?.messages ?? [];
+  const rawMessages = session?.messages ?? EMPTY_MESSAGES;
   const slicedMessages = useMemo(
     () => sliceMessagesForCronRun(rawMessages, effectiveRunId, runStartedAtMs),
     [rawMessages, effectiveRunId, runStartedAtMs],
@@ -329,9 +336,11 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
     });
     return inWindow.length > 0 ? inWindow : null;
   }, [sliceAnchored, rawMessages, runStartedAtMs, runDurationMs]);
+  // 注意 `timeWindowMessages ?? EMPTY_MESSAGES`：兜底分支为 null 时若写 `[]`，
+  // 每次渲染都是新数组，cleanedMessages/displayItems/turns 全部失效重算。
   const effectiveMessages = sliceAnchored
     ? slicedMessages
-    : (timeWindowMessages ?? []);
+    : (timeWindowMessages ?? EMPTY_MESSAGES);
   const cleanedMessages = useMemo(
     () => cleanRunMessages(effectiveMessages),
     [effectiveMessages],
@@ -367,7 +376,9 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
   const sessionCwd = session?.cwd;
   useEffect(() => {
     if (!sessionForArtifacts || cleanedMessages.length === 0) {
-      setRunArtifacts([]);
+      // 用函数式更新而不是 setRunArtifacts([])：已经空时就返回同一引用，
+      // React 直接 bail out，不会因为「清个空」再触发一轮渲染。
+      setRunArtifacts(prev => (prev.length === 0 ? prev : []));
       return undefined;
     }
     let cancelled = false;
@@ -430,8 +441,12 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
 
   const modal = (
     <LocalFileRescueProvider resolver={localFileRescueResolver}>
+    {/* run-session-modal-backdrop + non-draggable：本层是 fixed inset-0，弹窗顶部
+        的 ❎ 落在窗口标题栏 h-16 的 drag 带内。Electron 的 app-region 在原生输入层
+        把 mousedown 吞成拖窗口，React 的 onClick 根本收不到，z-index 无解
+        （详见 index.css `.non-draggable` 一节）。缺这一层是「关闭按钮点不到」的根因。 */}
     <div
-      className="fixed inset-0 z-[9999] flex items-center justify-center"
+      className="run-session-modal-backdrop non-draggable fixed inset-0 z-[9999] flex items-center justify-center"
       onClick={onClose}
     >
       {/* Backdrop */}

@@ -1733,7 +1733,17 @@ body.employee-search-expanded .draggable {
    落在标题栏 drag 带（h-12）内，Electron 的 app-region 会把它吞成拖窗口。
    浮层自己是 fixed inset-0，但只靠它的 no-drag 在部分 Electron/macOS 组合下
    扣不干净底层 header，所以把底层 .draggable 一并置为 no-drag。 */
-body:has(.image-preview-backdrop) .draggable {
+body:has(.image-preview-backdrop) .draggable,
+body:has(.run-session-modal-backdrop) .draggable {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+
+/* 运行详情弹窗（RunSessionModal）：浮层自身的 non-draggable 只覆盖自身子树，
+   弹窗右上角 ❎ 屏幕坐标仍落在底层标题栏 h-16 的 drag 带上，必须连底层
+   .draggable 一起禁掉。2026-11-11 报障「关闭按钮点不到」。 */
+.run-session-modal-backdrop,
+.run-session-modal-backdrop * {
   -webkit-app-region: no-drag;
   app-region: no-drag;
 }
