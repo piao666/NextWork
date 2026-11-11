@@ -13684,6 +13684,106 @@ test('syncCronRunHistory: cron pair pushed out of the 30-message page is not re-
   expect(conversation).toHaveLength(34);
 });
 
+test('syncCronRunHistory: IM mirror session never receives the cron run prompt entry', async () => {
+  // 2026-11-11 钉钉私聊实锤（「输出后又跟着指令」）的回归：cron run 的产出经流式
+  // 事件先落进 IM 会话（带 runKey/entryIndex），指令条从未写过 —— IM 播报型会话
+  // 没有 pending 载体。引擎重启后 poll 把 job 会话转录（指令+产出）当新历史对账，
+  // 指令条走 addMessage 兜底被追加到产出之后，用户在输出 17 秒后看到整段原指令。
+  // 修复：IM 镜像会话（im_session_mappings 有绑定）对 user 指令条既不追加、
+  // 也不随 full replace 写回。
+  const cronKey = 'agent:main:cron:daily-copy:run:run-1';
+  const promptText = '[cron:daily-copy 每日文案] 每日文案2条（适合发朋友圈），每条150字左右';
+  const outputText = '1. 十一月的午后…… 2. 下午两点……';
+  const { session, store, getReplaceCallCount, getLastReplaceArgs } = createReconcileStore([
+    {
+      id: 'msg-1',
+      type: 'assistant',
+      content: outputText,
+      timestamp: 1,
+      metadata: {
+        isStreaming: false,
+        isFinal: true,
+        openclawCronRunSessionKey: 'cron:daily-copy:run:run-1',
+        openclawCronRunEntryIndex: 1,
+      },
+    },
+  ]);
+
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.gatewayClient = {
+    start: () => {},
+    stop: () => {},
+    request: async () => ({
+      messages: [
+        { role: 'user', content: promptText },
+        { role: 'assistant', content: outputText, usage: { input: 19457, output: 1036 }, model: 'glm-5.1' },
+      ],
+    }),
+  };
+  adapter.channelSessionSync = new OpenClawChannelSessionSync({
+    coworkStore: store as never,
+    imStore: {
+      getSessionMappingByCoworkSessionId: () => ({
+        coworkSessionId: session.id,
+        openClawSessionKey: 'agent:main:dingtalk-connector:7d755fda:direct:0236',
+      }),
+    } as never,
+    getDefaultCwd: () => '/repo',
+  });
+
+  await adapter.syncSessionHistoryFromGateway(session.id, cronKey);
+
+  // local 恰好是权威子集时 full replace 是合法路径——但写入的条目里
+  // 不允许出现 user 指令条（未修复时 entry 0 会随整批一起写回）。
+  const lastReplaceArgs = getLastReplaceArgs();
+  if (getReplaceCallCount() > 0) {
+    expect(lastReplaceArgs?.authoritative.every((entry) => entry.type !== 'user')).toBe(true);
+  }
+  const conversation = session.messages
+    .filter((message) => message.type === 'user' || message.type === 'assistant')
+    .map((message) => `${message.type}:${message.content}`);
+  // 指令条一条都不进；产出条只维持原有的那一条。
+  expect(conversation).toEqual([`assistant:${outputText}`]);
+});
+
+test('syncCronRunHistory: IM mirror session with prompt-only history is neither wiped nor seeded', async () => {
+  // 同一修复的另一半：full replace 的输入滤掉指令条后可能一条不剩，此时必须直接
+  // 跳过 —— 拿空数组去 replace 会把整个 IM 会话清空。
+  const cronKey = 'agent:main:cron:daily-copy:run:run-1';
+  const { session, store, getReplaceCallCount } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: '今天周几？', timestamp: 1, metadata: {} },
+  ]);
+
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.gatewayClient = {
+    start: () => {},
+    stop: () => {},
+    request: async () => ({
+      messages: [
+        { role: 'user', content: '[cron:daily-copy 每日文案] 每日文案2条（适合发朋友圈），每条150字左右' },
+      ],
+    }),
+  };
+  adapter.channelSessionSync = new OpenClawChannelSessionSync({
+    coworkStore: store as never,
+    imStore: {
+      getSessionMappingByCoworkSessionId: () => ({
+        coworkSessionId: session.id,
+        openClawSessionKey: 'agent:main:dingtalk-connector:7d755fda:direct:0236',
+      }),
+    } as never,
+    getDefaultCwd: () => '/repo',
+  });
+
+  await adapter.syncSessionHistoryFromGateway(session.id, cronKey);
+
+  expect(getReplaceCallCount()).toBe(0);
+  const conversation = session.messages
+    .filter((message) => message.type === 'user' || message.type === 'assistant')
+    .map((message) => `${message.type}:${message.content}`);
+  expect(conversation).toEqual(['user:今天周几？']);
+});
+
 test('prefetchChannelUserMessages also consumes existing reminder history backlog', async () => {
   const { session, store } = createHistoryStore([
     { id: 'msg-1', type: 'user', content: 'old user', timestamp: 1, metadata: {} },
@@ -15257,20 +15357,46 @@ test('reconcileUnsurfacedInterruptedCronRun 唤醒消息之后已有错误 syste
   expect(listDroppedRuns(kvDb, 'job-1')).toEqual([]);
 });
 
-test('reconcileUnsurfacedInterruptedCronRun 被杀前已吐过字（半截产出）时静默跳过', () => {
-  // ⑤ 后半：assistant 有非空正文 —— CronRunNoResult 的「也没有任何结果」
-  // 会成谎话，只能不补（半截产出本身就在讲「跑到一半没了」）。
-  const { adapter, session, kvDb } = createInterruptedReconcileHarness([
+test('reconcileUnsurfacedInterruptedCronRun 被杀前已吐过字（半截产出）时落 CronRunInterruptedByRestart 条', () => {
+  // [2026-11-11 用户拍板] 「执行中被退出就要报」—— 1111 现场（会话 64d252ae /
+  // job 955dccb3）：run 起飞 6 秒、模型流式吐了字、退出硬杀，原先这条分支静默
+  // 跳过，会话里只剩 turn 头「已完成 · 4s」，用户看不到任何报错。现在改落
+  // CronRunInterruptedByRestart（不是 NoResult —— 那句「也没有任何结果」在正文
+  // 已在眼前的场景是谎话）。不写 kv 台账：引擎 receipt 已有 interrupted 行，
+  // 合成会双记。幂等：再 reconcile 一次，闸⑤ hasErrorNotice 看见这条 system 拦下。
+  const { adapter, session, store, kvDb, statusEvents } = createInterruptedReconcileHarness([
+    { type: 'user', content: '任务提示词', timestamp: WAKE_AT, metadata: { pendingScheduledTaskRun: true } },
+     { type: 'assistant', content: '正在为您整理今天的科技', metadata: {} },
+   ]);
+  // harness 只把消息装进 getSessionMessagesFrom 的固定返回值，session.messages
+  // 是空的。覆写成动态读 session.messages（真 store 行为，能看见本方法落的新条，
+  // 幂等断言才成立），就得先把消息真正放进会话。
+  session.messages.push(
+    { type: 'user', content: '任务提示词', timestamp: WAKE_AT, metadata: { pendingScheduledTaskRun: true } },
     { type: 'assistant', content: '正在为您整理今天的科技', metadata: {} },
-  ]);
+  );
+  (store as Record<string, unknown>).getSessionMessagesFrom = () => [...session.messages];
+ 
+   (adapter as unknown as InterruptedReconcileAdapter)
+     .reconcileUnsurfacedInterruptedCronRun('job-1', WAKE_AT);
+ 
 
+  expect(session.status).toBe('error');
+  expect(statusEvents).toEqual([{ sessionId: session.id, status: 'error' }]);
+  const notice = session.messages[session.messages.length - 1];
+  expect(notice.type).toBe('system');
+  expect((notice.metadata as Record<string, unknown>).errorKey)
+    .toBe(CoworkErrorI18nKey.CronRunInterruptedByRestart);
+  expect((notice.metadata as Record<string, unknown>).cronJobId).toBe('job-1');
+  // 不写台账（引擎侧已有 interrupted receipt）。
+   expect(listDroppedRuns(kvDb, 'job-1')).toEqual([]);
+
+  // 幂等：同一轮再对账，闸⑤前半的 hasErrorNotice 已能看见这条 system 条。
   (adapter as unknown as InterruptedReconcileAdapter)
     .reconcileUnsurfacedInterruptedCronRun('job-1', WAKE_AT);
-
-  expect(session.messages).toHaveLength(0);
-  expect(listDroppedRuns(kvDb, 'job-1')).toEqual([]);
-});
-
+  expect(session.messages.filter((m) => m.type === 'system')).toHaveLength(1);
+  expect(statusEvents).toHaveLength(1);
+ });
 test('reconcileUnsurfacedInterruptedCronRun 半截产出是空串时不拦（run 零字被杀）', () => {
   // 与上一条相对：assistant 空正文不算产出 —— 1109 现场正是零产出被杀。
   const { adapter, session, kvDb } = createInterruptedReconcileHarness([
