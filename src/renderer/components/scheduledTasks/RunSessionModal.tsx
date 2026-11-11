@@ -276,7 +276,7 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
 
   // 先按 run 切片再清洗：cron 任务复用同一个 session，整份 messages 叠着所有轮次
   // （2026-11-05 报障「点一条历史出来一大堆重复」）。切片锚点见
-  // sliceMessagesForCronRun 的注释；锚不中时返回原数组，退回旧行为。
+  // sliceMessagesForCronRun 的注释。
   const runStartedAtMs = useMemo(
     () => (runStartedAt ? Date.parse(runStartedAt) : null),
     [runStartedAt],
@@ -292,10 +292,22 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
     () => (sessionKey ? extractOpenClawCronRunIdFromSessionKey(sessionKey) : null) ?? runId,
     [runId, sessionKey],
   );
+  const rawMessages = session?.messages ?? [];
   const slicedMessages = useMemo(
-    () => sliceMessagesForCronRun(session?.messages ?? [], effectiveRunId, runStartedAtMs),
-    [session?.messages, effectiveRunId, runStartedAtMs],
+    () => sliceMessagesForCronRun(rawMessages, effectiveRunId, runStartedAtMs),
+    [rawMessages, effectiveRunId, runStartedAtMs],
   );
+  // 切片是否锚中。契约来自 sliceMessagesForCronRun：锚不中的三条出路（没有唤醒
+  // 条 / runId 与时间都匹配不上 / 会话根本不是 cron 轮形态）一律 `return messages`
+  // **原数组引用**；锚中路径恒为 `messages.slice(...)` 新数组（测试用 toBe 钉住）。
+  //
+  // 锚不中时**不再渲染整窗**（2026-11-11 晚用户拍板「详情只显示对应时间执行的
+  // 那一轮，不包含上下文」）：整窗只会端出大杂烩——IM 归因会话里叠着用户手聊
+  // （「你好靓仔」）、别的 job 的投递（成语 / 娱乐新闻）和多天的旧轮次，全部与
+  // 点开的那条 run 无关（11-06 13:45 error 轮现场：fetchSessionByKey 对 job 级
+  // key 走本地 IM 归属 + 唤醒条缺失 → 锚不中 → 旧行为整窗端出）。锚不中时弹窗
+  // 落到顶部错误行 + runFallbackContent（台账 summary）兜底；两者皆空则空态。
+  const sliceAnchored = slicedMessages !== rawMessages || rawMessages.length === 0;
   const cleanedMessages = useMemo(
     () => cleanRunMessages(slicedMessages),
     [slicedMessages],
@@ -483,7 +495,7 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
             </div>
           )}
 
-          {!loading && !error && turns.length === 0 && runFallbackContent && (
+          {!loading && !error && (turns.length === 0 || !sliceAnchored) && runFallbackContent && (
             <div className="px-10 py-8">
               <div className="whitespace-pre-wrap break-words text-sm leading-7 text-foreground">
                 {runFallbackContent}
@@ -491,7 +503,7 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
             </div>
           )}
 
-          {!loading && !error && turns.length === 0 && !runFallbackContent && (
+          {!loading && !error && (turns.length === 0 || !sliceAnchored) && !runFallbackContent && (
             <div className="flex items-center justify-center py-16">
               <span className="text-sm text-secondary">
                 {i18nService.t('scheduledTasksNoRuns')}
@@ -499,7 +511,7 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
             </div>
           )}
 
-          {!loading && !error && turns.length > 0 && (
+          {!loading && !error && turns.length > 0 && sliceAnchored && (
             <div className="py-2">
               {turns.map((turn) => {
                 const showAssistantBlock = turn.assistantItems.length > 0;
