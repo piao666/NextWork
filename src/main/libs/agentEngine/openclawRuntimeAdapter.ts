@@ -9274,9 +9274,16 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // diverges from the agent default counts as user-picked (same rule as
     // the channel-sync model comparison above).
     let tierClassifyPromise: Promise<ClassifyDirectRaceResult | L2ChainResult> | null = null;
-    // L2-chain 影子 race trace 的 runId 键（与台账 run_id 同值，run 起跑处由
-    // `randomUUID()` 赋值——必须与台账 / trace 同值、才能让日报精确 join）。
-    let l2ShadowRunId: string = '';
+    // 本轮 turn 的 run id —— **2026-11-11 前置铸造**（原先在 gateway-ready 之后
+    // 才 `randomUUID()`）：L2-chain 影子 race 在分类器块内即刻起跑，其 trace 必须
+    // 写**同一个** runId，日报才能按 run_id 精确 join。
+    //   修复前的实证缺陷：trace 取号发生在铸造之前，`l2ShadowRunId` 恒为空 →
+    //   键退化成 `engine:<sessionId>:<ms>` 复合串，与台账裸 UUID 永不相等，
+    //   精确 join 命中率 0%（38/38 全走 sessionId+近邻兜底），多轮会话下会
+    //   错配 / 重复计数。
+    //   铸造本身无副作用（纯 UUID），故前置安全；下方 `routeUsageByRunId` 的
+    //   登记仍留在原位不动。
+    const runId = randomUUID();
     let tierClassifyStartedAtMs = 0;
     let tierClassifyModel = '';
     let tierClassifyTimeoutMs = DEFAULT_CLASSIFY_TIMEOUT_MS;
@@ -9460,8 +9467,9 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
               const shadowStartedAtMs = Date.now();
               // C3-radical：race promise 永远 settle（race 自带 2500ms 窗口）；
               // settle 回调写独立 trace（零 bounded-await，零 turn 路径开销）。
-              // engine 侧直接用 runId（与台账 run_id/native-trace native_run_id
-              // 同值，日报精确 join）。
+              // engine 侧直接写本轮 runId —— 与台账 run_id / native-trace
+              // native_run_id 同值，日报可精确 join（2026-11-11 修复：runId 已
+              // 前置铸造，见本函数开头的说明）。
               settleShadowRaceTrace({
                 promise: classifyDirectComplexityRace({
                   prompt,
@@ -9475,7 +9483,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
                   pluginIndex: classifyPluginIndex,
                   availableModelIds: this.options.getAutoFailoverAvailableModelIds?.() ?? null,
                 }).catch((): ClassifyDirectRaceResult | null => null),
-                runId: l2ShadowRunId || `engine:${sessionId}:${shadowStartedAtMs}`,
+                runId,
                 sessionId,
                 channel: 'engine',
                 startedAtMs: shadowStartedAtMs,
@@ -9569,8 +9577,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     );
     this.startChannelPolling();
 
-    const runId = randomUUID();
-    l2ShadowRunId = runId;
+    // （runId 已在本函数开头前置铸造，见那里的说明——影子 trace 与台账共用
+    //   同一个值，精确 join 依赖这一点。）
     this.routeUsageByRunId.set(runId, createRouteUsage());
     const turnToken = this.nextTurnToken(sessionId);
 

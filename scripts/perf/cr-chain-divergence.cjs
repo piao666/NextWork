@@ -110,6 +110,19 @@ function main() {
     return Number.isFinite(t) && t >= cutoff;
   }) : scoped;
 
+  // 2026-11-11 护栏：本报告只服务「旧 L1/L3 判定语义轴」（chainDivergent）。
+  // P5（COWORK_ROUTING_CHAIN=next）下旧链影子按设计停产、该字段零产出——若把
+  // 这类台账喂进来，会得到「可比行 0 / 分歧率 —」的全零报告，极易被误读成
+  // 「两链零分歧、链路健康」。这里显式识别并把「本窗口无此轴」写进报告头，
+  // 同时点名正确的工具（L2 轴日报）。
+  const l2ArmRows = inWindow.filter((r) => r.l2Chain === 'laya');
+  const comparableRows = inWindow.filter((r) => typeof r.chainDivergent === 'boolean');
+  const axisNotApplicable = l2ArmRows.length > 0 && comparableRows.length === 0;
+  if (axisNotApplicable) {
+    console.warn(`warn: 本窗口无旧链判定轴 —— 含 ${l2ArmRows.length} 行 l2Chain=laya 但 0 行 chainDivergent（next 模式，旧链影子按 P5 停产）。`);
+    console.warn('      本报告的分歧率在此窗口恒为 0，不代表两链一致；请改用 scripts/perf/cr-l2-chain-divergence.cjs 出 L2 轴报告。');
+  }
+
   const byDay = new Map();
   for (const r of inWindow) {
     const d = dayOf(r.ts);
@@ -124,6 +137,11 @@ function main() {
     ledgerDir: args.dir,
     files,
     policyVersion: POLICY_VERSION,
+    // 护栏字段（2026-11-11）：axisNotApplicable=true 表示「本窗口跑的是 next 模式、
+    // 旧链轴不存在」——消费本 JSON 的脚本必须先看这个字段，别把全零当结论。
+    axisNotApplicable,
+    l2ArmRows: l2ArmRows.length,
+    oldChainRows: comparableRows.length,
     windowDays: args.days ?? null,
     perDay: Object.fromEntries(days.map((d) => [d, summarize(byDay.get(d))])),
     latestDay: days[days.length - 1] ?? null,
@@ -141,8 +159,15 @@ function main() {
   md.push('');
   md.push(`- 台账目录：\`${args.dir}\`（${files.length} 个分片）`);
   md.push(`- 口径：routingPolicyVersion = \`${POLICY_VERSION}\`${args.days ? `，最近 ${args.days} 天` : ''}`);
-  md.push(`- 可比行 = 有 chainDivergent 的 compare 轮（legacy/next 模式行无此字段，不计入分母）`);
+  md.push(`- 可比行 = 有 chainDivergent 的 compare/swap 轮（legacy/next 模式行无此字段，不计入分母）`);
   md.push('');
+  if (axisNotApplicable) {
+    md.push('> ⚠ **本窗口无旧链判定轴（不是「零分歧」）**');
+    md.push(`> 台账含 **${l2ArmRows.length} 行 L2 实验行**（\`l2Chain=laya\`），但 **0 行 \`chainDivergent\`** —— 该窗口跑的是 \`COWORK_ROUTING_CHAIN=next\`（P5 拍板：旧链影子停产，字段按设计不产出）。`);
+    md.push('> 因此下方「分歧率」在此窗口**恒为 0、无判定意义**，**不代表两链一致**。');
+    md.push('> 请改用 **`scripts/perf/cr-l2-chain-divergence.cjs`**（L2 轴日报，读 \`l2-shadow-race.jsonl\`）出本窗口的对照结论。');
+    md.push('');
+  }
   md.push('## 趋势（按天）');
   md.push('');
   md.push('| 日期 | 可比行 | 分歧 | 分歧率 | legacy-only-strong | next-only-strong |');

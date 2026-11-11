@@ -109,6 +109,7 @@ function joinShadowToLedger(ledgerRows, shadowRows) {
     if (row.run_id && byRunId.has(row.run_id)) shadow = byRunId.get(row.run_id);
     if (shadow) {
       row._joinedShadow = shadow;
+      row._joinMethod = 'run_id';
       continue;
     }
     // 2. direct 通道：sessionId 时间邻近
@@ -124,7 +125,13 @@ function joinShadowToLedger(ledgerRows, shadowRows) {
           best = s;
         }
       }
-      if (best && bestDelta <= 10_000) row._joinedShadow = best;
+      if (best && bestDelta <= 10_000) {
+        row._joinedShadow = best;
+        // 2026-11-11：记录 join 方式。engine 行本该走 run_id 精确命中——若
+        // engine 行大面积落到本兜底分支，说明 trace/台账的 run_id 又错位了
+        // （历史上就是 trace 取号早于 runId 铸造造成的 0% 命中），日报会告警。
+        row._joinMethod = 'session_near_ts';
+      }
     }
   }
   return ledgerRows;
@@ -260,13 +267,28 @@ function main() {
     );
   }
   for (const cand of traceCandidates) {
-    rows.forEach((r) => { delete r._joinedShadow; });
+    rows.forEach((r) => { delete r._joinedShadow; delete r._joinMethod; });
     const shadowRows = readShadowTrace(cand);
     if (shadowRows.length) {
       joinShadowToLedger(rows, shadowRows);
       console.log(`info: joined ${shadowRows.length} shadow trace rows from ${cand}`);
       break;
     }
+  }
+  // 2026-11-11 观测护栏：把 join 质量显式化——engine 行本应全部走 run_id 精确
+  // 命中。若 engine 行大面积落到 sessionId 近邻兜底（或精确命中为 0），说明
+  // trace 与台账的 run_id 又错位（历史缺陷：trace 取号早于 runId 铸造），
+  // 近邻兜底在多轮会话下会错配/重复计数 —— 必须告警，别让数字悄悄失真。
+  const joinStats = { runId: 0, sessionNearTs: 0, engineFallback: 0 };
+  for (const r of rows) {
+    if (r._joinMethod === 'run_id') joinStats.runId += 1;
+    else if (r._joinMethod === 'session_near_ts') {
+      joinStats.sessionNearTs += 1;
+      if (r.channel === 'engine') joinStats.engineFallback += 1;
+    }
+  }
+  if (joinStats.engineFallback > 0 && joinStats.runId === 0) {
+    console.warn(`warn: ${joinStats.engineFallback} 条 engine 行只能靠 sessionId 近邻兜底、run_id 精确命中 0 条 —— trace/台账 run_id 疑似再次错位（多轮会话下有错配风险），优先核查影子 trace 的取号时机。`);
   }
   const cutoff = args.days ? Date.now() - args.days * 86_400_000 : null;
   const inWindow = cutoff ? rows.filter((r) => {
@@ -293,6 +315,8 @@ function main() {
     ledgerDir: args.dir,
     files,
     windowDays: args.days ?? null,
+    // 2026-11-11 观测护栏：影子 join 质量（engine 行应全部 runId 精确命中）。
+    joinStats,
     perDay: Object.fromEntries(days.map((d) => [d, summarize(byDay.get(d))])),
     latestDay,
     latest,
@@ -309,7 +333,8 @@ function main() {
   md.push('');
   md.push(`- 台账目录：\`${args.dir}\`（${files.length} 个分片）`);
   md.push(`- 分母口径：l2Chain==='laya' 行（旧行/race 臂不计入；非 compare 时无对照意义）`);
-  md.push('- race 影子字段来自 C3 影子调用（台账写入处 ~500ms 有界等待取回）；null = 影子未归');
+  md.push(`- race 影子数据源：\`l2-shadow-race.jsonl\`（C3-radical：settle 即落独立 trace，无线程内等待）；null = 该轮影子未产出`);
+  md.push(`- 影子 join 质量：run_id 精确命中 **${joinStats.runId}** 行 / sessionId+近邻兜底 ${joinStats.sessionNearTs} 行（其中 engine 行落兜底 ${joinStats.engineFallback} 行——engine 应为 0，>0 说明 run_id 错位、数字有错配风险）`);
   if (args.days) md.push(`- 时间窗：最近 ${args.days} 天`);
   md.push('');
   md.push('## 趋势（按天）');
