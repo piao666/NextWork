@@ -1,5 +1,5 @@
 import {
-  ArrowTurnDownRightIcon,
+  ArrowDownRightIcon,
   ChevronRightIcon,
   ExclamationTriangleIcon,
   PauseCircleIcon,
@@ -5615,7 +5615,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       aria-label={i18nService.t('coworkSteerExit')}
     >
       <span className={ACTIVE_CONTEXT_BADGE_ICON_WRAP_CLASS}>
-        <ArrowTurnDownRightIcon className={ACTIVE_CONTEXT_BADGE_ICON_CLASS} />
+        <ArrowDownRightIcon className={ACTIVE_CONTEXT_BADGE_ICON_CLASS} />
       </span>
       <span className="max-w-[120px] truncate">{i18nService.t('coworkSteer')}</span>
       <XMarkIcon className={ACTIVE_CONTEXT_BADGE_REMOVE_ICON_CLASS} />

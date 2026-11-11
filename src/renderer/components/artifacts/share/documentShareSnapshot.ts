@@ -881,7 +881,8 @@ async function snapshotPptx(fileName: string, data: ArrayBuffer): Promise<Docume
   const iframe = document.createElement('iframe');
   iframe.style.cssText =
     'position:fixed;left:-10000px;top:0;width:800px;height:600px;border:0;visibility:hidden;';
-  iframe.sandbox = 'allow-scripts allow-same-origin';
+  // HTMLIFrameElement.sandbox 是只读的 DOMTokenList，不能直接赋字符串。
+  iframe.setAttribute('sandbox', 'allow-scripts allow-same-origin');
   document.body.appendChild(iframe);
 
   try {
