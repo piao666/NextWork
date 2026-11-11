@@ -19405,35 +19405,46 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     // 退出应用打断在跑的 cron run 后，失败状态已持久化在本地引擎 state 库
     // （cron_jobs.state_json），但正式对账要等「引擎冷启动 → ws 握手 → 15s 轮询」
     // —— 用户现场实测重进后错误条 53 秒才出现（弱机 >120s 冷启动会更久）。
-    // 这里提前把「lastError 撞 interrupted」的 job 交给 reconcile 五层闸处理
-    //（幂等与正式链路同一道闸⑤：谁先落条谁赢，后到的一方被 hasErrorNotice
-    // 拦下，不会双报）。失败静默 —— 正式对账仍是权威兜底。
-    try {
-      const interruptedSnapshots = readInterruptedCronJobsFromEngineState(
-        getOpenClawEngineManager().getStateDir(),
-      );
-      if (interruptedSnapshots.length > 0) {
+    // 这里提前交给 reconcile 五层闸处理（幂等与正式链路同一道闸⑤：谁先落条
+    // 谁赢，后到的一方被 hasErrorNotice 拦下，不会双报）。失败静默 —— 正式
+    // 对账仍是权威兜底。
+    //
+    // [2026-11-11 二次提速] 除了「引擎已判失败」，「run 起飞标记残留」也算
+    // 打断（20:15 现场：退出时 startup repair 还没跑，lastStatus 仍是上一轮的
+    // ok，只有 runningAtMs 残留 —— 首版预读因此整条落空）。
+    // 快照留到 resetRunningSessions 之后再对一次：那一刻之前，上一进程留下的
+    // `status='running'` 会话会让 reconcile 闸② 早退；重置成 idle 后同一批
+    // 快照才落得下条。两次调用幂等（闸④⑤ 兜住），不会双报。
+    const startupInterruptedSnapshots = (() => {
+      try {
+        const snapshots = readInterruptedCronJobsFromEngineState(
+          getOpenClawEngineManager().getStateDir(),
+        );
+        if (snapshots.length === 0) return [];
         // getCoworkEngineRouter() 惰性链顺带完成 adapter + channelSessionSync 装配
         //（reconcile 闸①的 jobId→会话归属要靠它）。链上没有 engine 启动副作用，
         // 只是实例化与事件绑定。
         getCoworkEngineRouter();
+        const runtimeAdapter = openClawRuntimeAdapter;
+        for (const snapshot of snapshots) {
+          if (snapshot.lastRunAtMs === null || !runtimeAdapter) continue;
+          console.log(
+            '[CronRunStatus] startup preload: interrupted cron job found in the engine state db.',
+            `Job ${snapshot.jobId}.`,
+            `Reason ${snapshot.reason}.`,
+            `Run started ${new Date(snapshot.lastRunAtMs).toISOString()}.`,
+          );
+          runtimeAdapter.reconcileUnsurfacedInterruptedCronRun(
+            snapshot.jobId,
+            snapshot.lastRunAtMs,
+          );
+        }
+        return snapshots;
+      } catch (error) {
+        console.warn('[CronRunStatus] startup preload: interrupted-run reconcile failed:', error);
+        return [];
       }
-      const runtimeAdapter = openClawRuntimeAdapter;
-      for (const snapshot of interruptedSnapshots) {
-        if (snapshot.lastRunAtMs === null || !runtimeAdapter) continue;
-        console.log(
-          '[CronRunStatus] startup preload: interrupted cron job found in the engine state db.',
-          `Job ${snapshot.jobId}.`,
-          `Last run ${new Date(snapshot.lastRunAtMs).toISOString()}.`,
-        );
-        runtimeAdapter.reconcileUnsurfacedInterruptedCronRun(
-          snapshot.jobId,
-          snapshot.lastRunAtMs,
-        );
-      }
-    } catch (error) {
-      console.warn('[CronRunStatus] startup preload: interrupted-run reconcile failed:', error);
-    }
+    })();
 
     registerDistillationHandlers({
       refreshWorkingDirectory: refreshImSessionWorkingDirectoriesForAgent,
@@ -19537,6 +19548,22 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     console.log('[Main] initApp: resetRunningSessions done, count:', resetCount);
     if (resetCount > 0) {
       console.log(`[Main] Reset ${resetCount} stuck cowork session(s) from running -> idle`);
+    }
+
+    // [2026-11-11 二次提速] 启动预读的第二趟：上一进程硬杀留下的
+    // `status='running'` 会话刚被上面重置成 idle，reconcile 闸②（「会话还在跑，
+    // 别抢答」）这才放行。第一趟没落条的那批在这里补上 —— 整条仍是「引擎冷启动
+    // 之前」，比等 gateway ready 后的 15s 轮询早几十秒。两趟幂等（闸④⑤），
+    // 第一趟已落条的会被 hasErrorNotice 拦下。
+    if (startupInterruptedSnapshots.length > 0) {
+      const runtimeAdapter = openClawRuntimeAdapter;
+      for (const snapshot of startupInterruptedSnapshots) {
+        if (snapshot.lastRunAtMs === null || !runtimeAdapter) continue;
+        runtimeAdapter.reconcileUnsurfacedInterruptedCronRun(
+          snapshot.jobId,
+          snapshot.lastRunAtMs,
+        );
+      }
     }
     // Inject store getter into claudeSettings
     setStoreGetter(() => store);

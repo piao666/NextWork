@@ -21,7 +21,8 @@ vi.mock('electron', () => ({
 
 import { CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
 import { listDroppedRuns } from '../../../scheduledTask/droppedRunLedger';
-import { CoworkStore } from '../../coworkStore';import {
+import { CoworkStore } from '../../coworkStore';
+import {
   InterruptedCronJobSnapshot,
   isInterruptedByRestartErrorKey,
   readInterruptedCronJobsFromEngineState,
@@ -204,7 +205,7 @@ test('readInterruptedCronJobsFromEngineState：撞 interrupted 且 error 的 job
 
   const snapshots = readInterruptedCronJobsFromEngineState(engineStateDir);
   expect(snapshots).toEqual([
-    { jobId: JOB_ID, lastRunAtMs: LAST_RUN_AT_MS },
+    { jobId: JOB_ID, lastRunAtMs: LAST_RUN_AT_MS, reason: 'interrupted-by-restart' },
   ]);
 });
 
@@ -235,7 +236,67 @@ test('readInterruptedCronJobsFromEngineState：非 error 状态、非 interrupte
   });
 
   const snapshots = readInterruptedCronJobsFromEngineState(engineStateDir);
-  expect(snapshots).toEqual([{ jobId: 'job-no-run', lastRunAtMs: null }]);
+  expect(snapshots).toEqual([
+    { jobId: 'job-no-run', lastRunAtMs: null, reason: 'interrupted-by-restart' },
+  ]);
+});
+
+/**
+ * 2026-11-11 二次提速现场：20:15 那轮 run 起飞后退出应用，20:17 重进。
+ * 退出那一刻引擎的 startup repair 还一次都没跑 —— 库里 `lastStatus` 仍是上一轮
+ * 的 ok，只有 `runningAtMs`（这一轮起飞标记）残留。首版预读只认
+ * `lastStatus=error`，整条落空，错误条照样等 52 秒后的 gateway ready。
+ */
+test('readInterruptedCronJobsFromEngineState：runningAtMs 残留且早于本进程启动 → 按起飞时刻召回', () => {
+  const RUNNING_AT = 1794361558644;
+  writeEngineJob(JOB_ID, {
+    // 上一轮成功留下的收尾状态 —— 不是 error。
+    lastStatus: 'ok',
+    lastError: null,
+    lastRunAtMs: RUNNING_AT - 3_600_000,
+    runningAtMs: RUNNING_AT,
+  });
+
+  const snapshots = readInterruptedCronJobsFromEngineState(engineStateDir, {
+    processStartedAtMs: RUNNING_AT + 120_000,
+  });
+  // 锚点必须是 runningAtMs（这一轮起飞时刻），不是 lastRunAtMs（上一轮收尾）。
+  expect(snapshots).toEqual([
+    { jobId: JOB_ID, lastRunAtMs: RUNNING_AT, reason: 'abandoned-running' },
+  ]);
+});
+
+test('readInterruptedCronJobsFromEngineState：runningAtMs 晚于本进程启动 → 不是残留，不召回', () => {
+  const RUNNING_AT = 1794361558644;
+  writeEngineJob(JOB_ID, {
+    lastStatus: 'ok',
+    lastError: null,
+    runningAtMs: RUNNING_AT,
+  });
+
+  // 本进程比这个 run 起得早（同一进程里引擎重启过） —— 由引擎自己的
+  // startup repair 收口，客户端预读不抢答。
+  expect(
+    readInterruptedCronJobsFromEngineState(engineStateDir, {
+      processStartedAtMs: RUNNING_AT - 60_000,
+    }),
+  ).toEqual([]);
+});
+
+test('readInterruptedCronJobsFromEngineState：两条判据同时命中时只召回一次（不双报）', () => {
+  const RUNNING_AT = 1794361558644;
+  writeEngineJob(JOB_ID, {
+    lastStatus: 'error',
+    lastError: 'cron: job interrupted by gateway restart',
+    lastRunAtMs: RUNNING_AT,
+    runningAtMs: RUNNING_AT,
+  });
+
+  const snapshots = readInterruptedCronJobsFromEngineState(engineStateDir, {
+    processStartedAtMs: RUNNING_AT + 120_000,
+  });
+  expect(snapshots).toHaveLength(1);
+  expect(snapshots[0]).toMatchObject({ jobId: JOB_ID, lastRunAtMs: RUNNING_AT });
 });
 
 test('isInterruptedByRestartErrorKey 判据', () => {
@@ -253,7 +314,11 @@ test('双报安全（核心）：预读先落条，正式对账后到被闸⑤ �
     metadata: { pendingScheduledTaskRun: true },
   }, WAKE_AT);
 
-  const snapshot: InterruptedCronJobSnapshot = { jobId: JOB_ID, lastRunAtMs: LAST_RUN_AT_MS };
+  const snapshot: InterruptedCronJobSnapshot = {
+    jobId: JOB_ID,
+    lastRunAtMs: LAST_RUN_AT_MS,
+    reason: 'interrupted-by-restart',
+  };
   // 预读路径（启动早期）：
   adapter.reconcileUnsurfacedInterruptedCronRun(snapshot.jobId, snapshot.lastRunAtMs!);
 
