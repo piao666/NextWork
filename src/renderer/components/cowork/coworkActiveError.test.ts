@@ -1129,18 +1129,20 @@ test('投递失败（渠道未启用）不上升为错误条', () => {
   expect(result).toBeNull();
 });
 
-// ── 「这一轮从头到尾没回报过终态」也不再占住错误条（2026-11-05 用户报障）──────
+// ── 「这一轮从头到尾没回报过终态」的分流（2026-11-05 收进 / 2026-11-11 移出）────
 //
-// 现场取自钉钉私聊与 job fa5805df「每日英语学习」共用的一条会话：会话中部躺着
-// 11:01 与 11:09 两条 coworkErrorCronRunNoResult（几十小时前某一轮丢了终态，
-// 由 surfaceDroppedCronRunNotice 补判落下的），尾部是同一天 18:13 的
-// coworkErrorCronSilentCompletion「已正常完成」。用户看着同一屏上的两条判词，
-// 原话是「电脑端先报错并提前输出结束」，据此判定同一轮既完成又失败。
+// 2026-11-05 现场取自钉钉私聊与 job fa5805df「每日英语学习」共用的一条会话：会话
+// 中部躺着 11:01 与 11:09 两条 coworkErrorCronRunNoResult（几十小时前某一轮丢了
+// 终态，由 surfaceDroppedCronRunNotice 补判落下的），尾部是同一天 18:13 的
+// coworkErrorCronSilentCompletion「已正常完成」。当时据此把 key 收进
+// CONVERSATION_ONLY_ERROR_KEYS（一律不上抬）。
 //
-// 这两条讲的是**已经过去的那一轮**，不是「现在点重试」的待办；顶上的「重试」重跑
-// 的是整个任务，跟丢终态的原因（应用退出/重启）毫无关系。与 silent completion
-// 同口径：只留在对话流里。
-test('「定时任务没跑完也没结果」的历史记录不上升为错误条', () => {
+// 2026-11-11 用户拍板「只看报错是不是最新的」后移出：11-05 那个形状由尾扫兜住
+// （尾部 silent completion 是 historicizing 消息，倒扫先命中它 → 不弹）；而豁免
+// 留在集合里的剩余作用只剩把**尾部就是这条**的现场拦掉 —— 13:37 实证（job
+// 955dccb3「娱乐新闻推荐」）：13:37 唤醒 → 13:40:39 落 NoResult，是会话最后一条，
+// 用户原话「我当前的这条定时任务，是最后一条啊？应该展示warning组件啊？」。
+test('「定时任务没跑完也没结果」：尾部是它就上抬，尾部已被正常完成盖住就不抬', () => {
   const NO_RESULT_COPY = i18nService.t('coworkErrorCronRunNoResult');
   const SILENT_COPY = i18nService.t('coworkErrorCronSilentCompletion');
   const turn = () => [
@@ -1163,13 +1165,15 @@ test('「定时任务没跑完也没结果」的历史记录不上升为错误�
     }),
   ];
 
-  // 尾部是 silent completion：它本来就不是错误消息，倒扫到它就收工。
+  // 11-05 现场形状：尾部是 silent completion（历史化消息），倒扫先命中它 → 不弹。
   expect(resolveActiveCoworkError(turn())).toBeNull();
 
-  // 反过来把丢终态那条放在尾部 —— 它必须自己从 CONVERSATION_ONLY 出口退回去，
-  // 而不是靠后面那条「不是错误」的消息把它挡掉。
+  // 13:37 现场形状：丢终态那条就是最后一条 → 必须上抬 warning（归「当前执行
+  // 报错」，与 CronRunInterruptedByRestart 同口径）。
   const [user, noResult, silent] = turn();
-  expect(resolveActiveCoworkError([user, silent, noResult])).toBeNull();
+  const latest = resolveActiveCoworkError([user, silent, noResult]);
+  expect(latest).not.toBeNull();
+  expect(latest?.messageId).toBe('e1');
 });
 
 test('收窄这一个 key 之后，其它 cron 失败仍照弹错误条', () => {
@@ -1206,15 +1210,20 @@ describe('balance error does not carry task failure label (bug #29 regression lo
 // 现场（会话 0c3b20f5）：17:20 CronRunNoResult「运行失败没有结果」之后紧跟着
 // 17:30 CronModelPreflightSkipped「模型服务暂时无响应」—— 两条都在对话流里成卡，
 // 用户读到「报了两遍」；拍板收掉旧的、只留最新的。
+//
+// 2026-11-11 CronRunNoResult 移出 CONVERSATION_ONLY_ERROR_KEYS 后，这里的
+// 「旧告知」换用仍在集合内的 CronDeliveryTargetUnavailable 重铸——机制不变，
+// 服务对象换成剩下的告知族；NoResult 背靠背的去重由错误组并卡接手（见
+// resolveStaleConversationOnlyErrorIds 的注释）。
 describe('resolveStaleConversationOnlyErrorIds', () => {
-  const noResult = (id: string, ts = 1): CoworkMessage => message({
+  const notice = (id: string, ts = 1): CoworkMessage => message({
     id,
     type: 'system',
-    content: '本次定时任务运行失败：这一轮没有跑完',
+    content: '本次任务已执行完成，结果未能发送到目标渠道',
     timestamp: ts,
     metadata: {
-      error: '本次定时任务运行失败：这一轮没有跑完',
-      errorKey: 'coworkErrorCronRunNoResult',
+      error: '本次任务已执行完成，结果未能发送到目标渠道',
+      errorKey: 'coworkErrorCronDeliveryTargetUnavailable',
     },
   });
   const preflightSkipped = (id: string, ts = 2): CoworkMessage => message({
@@ -1229,15 +1238,15 @@ describe('resolveStaleConversationOnlyErrorIds', () => {
     },
   });
 
-  test('RunNoResult followed back-to-back by a later error is superseded (the 1106 shape)', () => {
-    const stale = resolveStaleConversationOnlyErrorIds([noResult('old'), preflightSkipped('new')]);
+  test('delivery notice followed back-to-back by a later error is superseded (the 1106 shape)', () => {
+    const stale = resolveStaleConversationOnlyErrorIds([notice('old'), preflightSkipped('new')]);
     expect([...stale]).toEqual(['old']);
   });
 
   test('two conversation-only notices back-to-back keep only the newest', () => {
     const stale = resolveStaleConversationOnlyErrorIds([
-      noResult('old-1', 1),
-      noResult('old-2', 2),
+      notice('old-1', 1),
+      notice('old-2', 2),
     ]);
     expect([...stale]).toEqual(['old-1']);
   });
@@ -1263,13 +1272,13 @@ describe('resolveStaleConversationOnlyErrorIds', () => {
 
   test('a normal message in between breaks the supersession — history stays visible', () => {
     const reply = message({ id: 'reply', type: 'assistant', content: '已送达', timestamp: 2 });
-    const stale = resolveStaleConversationOnlyErrorIds([noResult('old'), reply, preflightSkipped('new')]);
+    const stale = resolveStaleConversationOnlyErrorIds([notice('old'), reply, preflightSkipped('new')]);
     expect([...stale]).toEqual([]);
   });
 
   test('a user message (next turn) in between breaks the supersession', () => {
     const wake = message({ id: 'wake', type: 'user', content: '下一轮唤醒', timestamp: 2 });
-    const stale = resolveStaleConversationOnlyErrorIds([noResult('old'), wake, preflightSkipped('new')]);
+    const stale = resolveStaleConversationOnlyErrorIds([notice('old'), wake, preflightSkipped('new')]);
     expect([...stale]).toEqual([]);
   });
 

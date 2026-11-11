@@ -763,11 +763,17 @@ const AssistantTurnBlock: React.FC<{
    *
    * 2026-11-07 现场（诊断包 定时 小妙招分享 0c3b20f5 等三个任务）：任务跑着时用户
    * 退出并重启应用，本轮落的是 `CronRunNoResult`「这一轮没有跑完，也没有任何
-   * 结果」。这条 key 在 CONVERSATION_ONLY_ERROR_KEYS 里 —— 它**不进错误条**
+   * 结果」。这条 key 当时在 CONVERSATION_ONLY_ERROR_KEYS 里 —— 它**不进错误条**
    * （错误条那颗「重试」会重跑整个任务，与「应用被关掉」毫无关系），于是
    * `suppressFailureActivity`（= Boolean(activeError)）为假；这一轮又没吐正文，
    * `hasAssistantOutput` 也为假 —— 两条收掉来路都不成立，界面上就是「系统消息卡
    * 说没跑完」+ 紧跟一行红叉「任务执行失败」，用户读成「报错里多了一句失败」。
+   *
+   * 2026-11-11 更新：CronRunNoResult 已移出 CONVERSATION_ONLY_ERROR_KEYS
+   * （用户拍板「只看报错是不是最新的」）—— 它最新的那条现在上抬 warning，
+   * 失败行改由 suppressFailureActivity 收掉，不再走这条来路；这条来路继续服务
+   * 剩下的「告知」族（限流/超时预算用尽、投递渠道未启用、暂停告知）——它们仍然
+   * 不进错误条，suppressFailureActivity 为假，需要第三条来路。
    *
    * 判据只认**本轮真的渲染出来**的那条告知：被后续错误取代（stale）或整组被
    * 成功回复覆盖（superseded）的都不算 —— 那种情况另有更新的消息负责讲清现状，

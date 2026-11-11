@@ -303,25 +303,6 @@ const CONVERSATION_ONLY_ERROR_KEYS: ReadonlySet<string> = new Set<string>([
    */
   CoworkErrorI18nKey.CronDeliveryTargetUnavailable,
   /**
-   * 「这一轮定时任务从头到尾没回报过任何终态」——客户端等满追踪窗口后补判的那条
-   * （落点见 openclawRuntimeAdapter 的 surfaceDroppedCronRunNotice）。
-   *
-   * 与上面三条同构的**告知**，也是一条已经过时的判词：它是几十小时前某一轮丢了
-   * 终态的历史记录，留在对话流里能让人翻回去看清当时发生了什么；一旦被抬到输入框
-   * 上方，就成了「现在这一轮挂了、点重试」的待办 —— 而那颗「重试」重跑的是**整个
-   * 任务**（模型再跑一遍、再花一次钱），且重跑与当初丢终态的原因（应用退出/重启）
-   * 毫无关系。
-   *
-   * 2026-11-05 实机现场（钉钉私聊，job fa5805df「每日英语学习」）：会话中部躺着
-   * 11:01 与 11:09 两条这条错误（`coworkErrorCronRunNoResult`），尾部是同一天
-   * 18:13 的 `coworkErrorCronSilentCompletion`「已正常完成」—— 历史卡片被读成
-   * 「电脑端先报错并提前输出结束」，与手机端收到的那条正文对不上，用户据此判定
-   * 「同一轮既完成又失败」。silent completion 那条本来就只带 errorKey、不进错误条
-   * （见 coworkErrorClassify 里 CronSilentCompletion 的注释），这条也照同一口径，
-   * 两条判词才不会在同一屏上互相打架。
-   */
-  CoworkErrorI18nKey.CronRunNoResult,
-  /**
    * 「操作者亲手停用任务」中止的那一轮（2026-11-07，诊断包 d97cd0b7「任务暂停
    * 报错」定案）—— 用户主动暂停是正常收尾，不是待办更不是故障。
    *
@@ -337,6 +318,25 @@ const CONVERSATION_ONLY_ERROR_KEYS: ReadonlySet<string> = new Set<string>([
    */
   CoworkErrorI18nKey.CronRunDisabledByOperator,
 ]);
+
+/**
+ * ⚠️ **不在这个集合里**：CronRunNoResult「这一轮没有跑完，也没有任何结果」。
+ * 2026-11-05 它曾被收进来（现场：钉钉私聊 job fa5805df，会话中部躺着 11:01 /
+ * 11:09 两条丢终态的历史判词，尾部是 18:13 的「已正常完成」，用户读成「同一轮
+ * 既完成又失败」）；2026-11-11 用户拍板「**只看报错是不是最新的**」后移出：
+ *
+ *   - 11-05 那个现场由尾扫自然兜住，不再需要这条豁免：resolveActiveCoworkError
+ *     从尾部倒扫，先命中 18:13 的 CronSilentCompletion（isHistoricizingMessage
+ *     认它）→ return null，warning 不弹；错误照常留在消息流里当历史卡片。
+ *   - 而豁免留在集合里的唯一剩余作用，是把**尾部就是这条错误**的现场也一并拦掉
+ *     —— 2026-11-11 13:37 实证（job 955dccb3「娱乐新闻推荐」：13:37 唤醒 →
+ *     13:40:39 落 CronRunNoResult，是会话最后一条），用户原话「我当前的这条定时
+ *     任务，是最后一条啊？应该展示warning组件啊？」。任务执行没跑完就是当前执行
+ *     报错，与 CronRunInterruptedByRestart（同日已从 SYSTEM_LEVEL_ERROR_KEYS
+ *     移出，见那段注释）同一口径：最新 → 上抬 warning，历史 → 消息流卡片。
+ *   - 移出后 11-07 现场（turnHasCronFailureNotice 的立身之本）不再依赖第三条
+ *     来路：NoResult 上抬 warning → suppressFailureActivity（= Boolean
+ *     (activeError)）为真，底部「任务执行失败」行照旧被收掉。
 
 /**
  * 导出给渲染侧用：AssistantTurnBlock 要把它从「本轮报错组」里摘出去 —— 它跟引擎那条
@@ -1205,11 +1205,11 @@ const EMPTY_ERROR_ID_SET: ReadonlySet<string> = new Set<string>();
 /**
  * 这一条错误值不值得被「本轮后来跑成了」覆盖 —— 参与 superseded 判定的错误。
  *
- * 排除掉只在对话流里讲的那条（CONVERSATION_ONLY_ERROR_KEYS，目前只有「限流重试额度
- * 用尽」）：上面那套语义说的是「**这一轮**后来又跑成了，那句『这轮失败』的判词已经
- * 过时」，而这条讲的根本不是这一轮 —— 它说的是「这个定时任务该换个模型了」。后面那条
- * 成功回复是用户在会话里另发的一句话，并没有把「任务该换模型」解决掉，凭什么把提示
- * 收走。
+ * 排除掉只在对话流里讲的那几条（CONVERSATION_ONLY_ERROR_KEYS 的「告知」族，如
+ * 「限流重试额度用尽」）：上面那套语义说的是「**这一轮**后来又跑成了，那句『这轮
+ * 失败』的判词已经过时」，而这条讲的根本不是这一轮 —— 它说的是「这个定时任务该
+ * 换个模型了」。后面那条成功回复是用户在会话里另发的一句话，并没有把「任务该换
+ * 模型」解决掉，凭什么把提示收走。
  *
  * 2026-10-19 调试面板上一眼看出（用户原话：「点击一个报错按钮，显示之前的末尾报错
  * 信息，这块是啥啊？」）：写入后界面什么都不显示。查库发现消息在，`sequence` 是 2，
@@ -1246,15 +1246,18 @@ export const resolveSupersededCoworkErrorIds = (
  * 「只留在对话流」的错误提示被**背靠背的后续错误**取代时，旧提示不再渲染。
  *
  * 2026-11-07 用户拍板（1106 报障「17:30 报了 2 次提示」定案后续）：一次 run 丢终态
- * 落下的 conversation-only 告知（如 CronRunNoResult「运行失败没有结果」）与**下一个
- * 调度周期**的失败播报（如 CronModelPreflightSkipped「模型服务暂时无响应」）常在
- * 同一 turn 尾部背靠背连挂——两次都是真实失败、无法按语义去重，但用户读到的就是
- * 「报了两遍」。拍板口径：**展示最新的报错**——旧的那条讲的是更早一轮的结局，
- * 新失败出现的那一刻它就过时了。
+ * 落下的 conversation-only 告知与**下一个调度周期**的失败播报（如
+ * CronModelPreflightSkipped「模型服务暂时无响应」）常在同一 turn 尾部背靠背连挂
+ * ——两次都是真实失败、无法按语义去重，但用户读到的就是「报了两遍」。拍板口径：
+ * **展示最新的报错**——旧的那条讲的是更早一轮的结局，新失败出现的那一刻它就过时了。
+ *
+ * ⚠️ 2026-11-11 CronRunNoResult 移出 CONVERSATION_ONLY_ERROR_KEYS 后，它不再是
+ * 这个去重的服务对象：它与后续错误背靠背时由错误组并卡（turnErrorDisplay 整组
+ * 一张卡）+ activeError 的 suppressedMessageIds 接手，不会退回「报了两遍」。
  *
  * 判据（刻意收窄，只动 conversation-only 那一族）：
- *   - 消息 X 是 conversation-only 错误（CronRunNoResult / 限流、超时预算用尽 / 投递
- *     渠道未启用 / 暂停告知——全是「告知」，不是待办）；
+ *   - 消息 X 是 conversation-only 错误（限流、超时预算用尽 / 投递渠道未启用 /
+ *     暂停告知——全是「告知」，不是待办）；
  *   - X 之后**下一条非噪声消息**也是错误（isCoworkErrorBearingMessage，不限 key）；
  *     「背靠背」是硬条件——中间隔过任何有内容的正常消息（成功回复、用户消息）都
  *     不算取代，历史提示照常保留（用户翻回去还能看清当时发生了什么）。
@@ -1462,10 +1465,13 @@ export const resolveActiveCoworkError = (
       continue;
     }
 
-    // 只在对话流里讲的错误（目前只有「限流重试额度用尽」，见
-    // CONVERSATION_ONLY_ERROR_KEYS）到这里就交回对话流 —— 它照样被
+    // 只在对话流里讲的错误（限流/超时预算用尽、投递渠道未启用、暂停告知这几个
+    // 「告知」，见 CONVERSATION_ONLY_ERROR_KEYS）到这里就交回对话流 —— 它照样被
     // AssistantTurnBlock 的 renderSystemMessage 渲染成一张系统消息卡片，
     // 只是不进错误条、也就不会顺带把那条从对话流里收走。
+    //
+    // ⚠️ CronRunNoResult 曾在这里被拦（2026-11-05 收进集合），2026-11-11 移出：
+    // 任务没跑完是当前执行报错，最新的那条要上抬 warning（见集合定义下那段注释）。
     //
     // 刻意放在 hasNamedCause 之前：那不是「说不出原因」的情形，不该跟着
     // logUnnamedCauseSuppression 在日志里报一次。

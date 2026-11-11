@@ -507,11 +507,16 @@ test('process toggle requires headerAgent — the entry vanishes without it', ()
 
 // 2026-11-07（诊断包 定时 小妙招分享 0c3b20f5 / 分享一首古诗 2e712cff / 英语口语，
 // 用户操作：任务正在跑时退出并重启 NextWork）：本轮落的是 CronRunNoResult
-// 「这一轮没有跑完，也没有任何结果」。这条 key 在 CONVERSATION_ONLY_ERROR_KEYS 里，
-// 不进错误条 → suppressFailureActivity（= Boolean(activeError)）为假；这一轮又没吐
-// 正文 → hasAssistantOutput 为假。两条收掉失败行的来路都不成立，界面上就是「系统
-// 消息说没跑完」+ 紧跟一行红叉「任务执行失败」，用户读成「报错里多了一句失败」
-// （诉求一）。turnHasCronFailureNotice 作为第三条来路把它收掉。
+// 「这一轮没有跑完，也没有任何结果」。这条 key 当时在 CONVERSATION_ONLY_ERROR_KEYS
+// 里，不进错误条 → suppressFailureActivity（= Boolean(activeError)）为假；这一轮
+// 又没吐正文 → hasAssistantOutput 为假。两条收掉失败行的来路都不成立，界面上就是
+// 「系统消息说没跑完」+ 紧跟一行红叉「任务执行失败」，用户读成「报错里多了一句
+// 失败」（诉求一）。turnHasCronFailureNotice 作为第三条来路把它收掉。
+//
+// 2026-11-11 更新：CronRunNoResult 已移出 CONVERSATION_ONLY_ERROR_KEYS（用户拍板
+// 「只看报错是不是最新的」）—— 它最新的那条上抬 warning，失败行由
+// suppressFailureActivity 收掉；下面的用例换用仍在集合内的
+// CronDeliveryTargetUnavailable 钉住 turnHasCronFailureNotice 这条来路。
 const cronDroppedEntries: CoworkActivityTimelineEntry[] = [{
   sessionId: 'session-1',
   runId: 'run-1',
@@ -532,16 +537,16 @@ const renderWithEntry = (
 }));
 
 test('a conversation-only cron failure notice suppresses the 任务执行失败 row', () => {
-  const copy = i18nService.t('coworkErrorCronRunNoResult');
+  const copy = i18nService.t('coworkErrorCronDeliveryTargetUnavailable');
   const html = renderWithEntry([{
-    id: 'cron-no-result',
+    id: 'cron-delivery-unavailable',
     type: 'system',
     content: copy,
     timestamp: 2000,
-    metadata: { error: copy, errorKey: CoworkErrorI18nKey.CronRunNoResult, cronJobId: 'job-1' },
+    metadata: { error: copy, errorKey: CoworkErrorI18nKey.CronDeliveryTargetUnavailable, cronJobId: 'job-1' },
   }]);
 
-  // 告知本身照常显示（用户要看到「没跑完」这句），只是底部那行重复的失败不再占位。
+  // 告知本身照常显示（用户要看到「没送达」这句），只是底部那行重复的失败不再占位。
   expect(html).toContain(copy);
   expect(html).not.toContain('任务执行失败');
 });
@@ -563,15 +568,15 @@ test('a non conversation-only error keeps the 任务执行失败 row', () => {
 test('a stale conversation-only notice no longer suppresses the 任务执行失败 row', () => {
   // 被背靠背的后续错误取代（staleConversationOnlyErrorIds）：那条告知本身不再渲染，
   // 失败痕迹不能跟着一起被抹掉 —— 否则「报了两遍」换成「一句都不说」。
-  const oldCopy = i18nService.t('coworkErrorCronRunNoResult');
+  const oldCopy = i18nService.t('coworkErrorCronDeliveryTargetUnavailable');
   const newCopy = i18nService.t('coworkErrorCronModelPreflightSkipped');
   const html = renderWithEntry([
     {
-      id: 'cron-no-result-stale',
+      id: 'cron-delivery-stale',
       type: 'system',
       content: oldCopy,
       timestamp: 2000,
-      metadata: { error: oldCopy, errorKey: CoworkErrorI18nKey.CronRunNoResult, cronJobId: 'job-1' },
+      metadata: { error: oldCopy, errorKey: CoworkErrorI18nKey.CronDeliveryTargetUnavailable, cronJobId: 'job-1' },
     },
     {
       id: 'cron-preflight-skipped',
