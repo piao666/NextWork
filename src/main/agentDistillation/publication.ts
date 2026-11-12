@@ -70,7 +70,24 @@ export async function publishDistillation(stored: StoredJob, signal: AbortSignal
   const create = {
     id: stored.job.agentId, name: stored.input.name, description: stored.input.goal,
     systemPrompt: files[ProfileFile.Soul].trim(), identity: files[ProfileFile.Identity].trim(),
-    model: stored.input.model, icon: stored.input.icon,
+    // 孪生 agent 的默认模型：用户在蒸馏弹窗里没选（Auto）时落平台默认模型，
+    // **不落空串**。
+    //
+    // 与 `AgentManager.createAgent` 的 2026-10-26 之四纪律（非主 agent 空 =
+    // 跟随 auto）不冲突 —— 这两条管的是不同场景：
+    //   · 之四纪律管「用户手拨 auto 的员工」：空值本身是有意义的状态（跟随
+    //     复杂度升降档），不能替他填一个具体模型，那等于伪造一次用户选择。
+    //   · 孪生 agent 是蒸馏任务**发布出来的产物**，这一轮蒸馏早已用
+    //     `runtimeModel = input.model || deps.runtimeModel?.()` 跑完（service.ts:61），
+    //     也就是说「没选」在产品语义上已经解析成了「平台默认模型」。落库的模型
+    //     必须与它实际跑的那个模型一致。
+    // 漏掉这一行的后果（1112 霍佳彤当场指出的源头）：`agents.model` 落空串 →
+    // app 侧 `resolveCurrentModelForSession` 返回 `''` → `turn.model=''` → 底部
+    // 模型名只能等 chat.final 之后从 chat.history 事后回扫来补。那条兜底链三层
+    // 补丁（1130 空值守卫 + 退避重试、1112 客户端重建补偿）全部是在擦这个源头。
+    // 引擎侧 `buildAgentEntry` 对空 `agent.model` 本来就会回落到
+    // `fallbackPrimaryModel` —— 引擎跑的不是空，只有 app 侧读的是空。
+    model: stored.input.model || deps.defaultModel(), icon: stored.input.icon,
     skillIds: [...new Set([...stored.input.skillIds, ...artifacts.skills.map(skill => skill.id)])],
     subagentAllowAgentIds: stored.input.collaboratorAgentIds,
     dialogMainTitle: stored.input.name, dialogSubTitle: stored.input.goal,
