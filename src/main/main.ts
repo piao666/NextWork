@@ -5057,6 +5057,11 @@ const getCoworkEngineRouter = () => {
           normalizeModelRef: normalizeOpenClawModelRef,
           getAutoFailoverAvailableModelIds: () => getAutoFailoverAvailableModelIds(),
           getVisionCapableModelIds: () => getVisionCapableModelIds(),
+          // 【1112】cron 轮的消息模型标签取任务钉住的模型（payload.model），
+          // 不取会话/agent 默认 —— 两者是两条不相干的取值链，混用会让同一轮先
+          // 显示 agent 默认、再被 cron-history-reconcile 改成引擎真值。见
+          // OpenClawRuntimeAdapterOptions.getCronJobModelRef。
+          getCronJobModelRef: (jobId: string) => getCronJobService().getJobModelSync(jobId),
           onGatewayClientReady: () => {
             const replay = trackConfigSync(openClawConfigApplyQueue.then(() => {
               const manager = getOpenClawEngineManager();
@@ -7039,14 +7044,38 @@ if (!gotTheLock) {
       if (newapiConfigUnchanged) {
         console.log('[Main] newapi_config unchanged, skipping OpenClaw config sync.');
       } else {
-        console.log('[Main] newapi_config changed, syncing OpenClaw config...');
-        const syncResult = await syncOpenClawConfig({
+        // 2026-11-12：这里**绝不能 await**。syncOpenClawConfig 进的是
+        // openClawConfigApplyQueue 串行队列，而登录/登出期间网关正在冷启动，
+        // 队列前面排着的投递要等网关 ready（2026-11-12 实测：logout 那次
+        // 28591ms + dingtalk 那次 15669ms）。await 会把这段等待原样转嫁到
+        // renderer 的 store.set IPC 返回值上，表现为「登录转圈 37s」——
+        // 而登录接口本身 453ms 就完成了，冷启动跟登录界面没有任何关系。
+        //
+        // 数据在上面 getStore().set 那一行就已经落库，这次同步只负责「最终把
+        // 配置推给引擎」：它自己按队列串行、超时会二次确认、失败会走
+        // setExternalError 出错误横幅，不需要调用方等。
+        //
+        // 为什么放开等待是安全的：顺序性由 openClawConfigApplyQueue 保证；
+        // turn 起跑侧的 configSyncGate 也照样看得见这次同步
+        //（trackConfigSync 在 syncOpenClawConfig 内部登记，与调用方 await
+        // 与否无关），所以 2026-10-14「登录后引擎重启报
+        // No API key found for provider "lobsterai-server"」那条现场仍然被守住。
+        console.log('[Main] newapi_config changed, syncing OpenClaw config (async)...');
+        void syncOpenClawConfig({
           reason: 'newapi-config-change',
           restartGatewayIfRunning: false,
-        });
-        if (!syncResult.success) {
-          console.error('[OpenClaw] Failed to sync config after newapi_config update:', syncResult.error);
-        }
+        }).then(
+          (syncResult) => {
+            if (!syncResult.success) {
+              console.error('[OpenClaw] Failed to sync config after newapi_config update:', syncResult.error);
+            }
+          },
+          // 不 await 就没有调用方接这个 rejection 了，必须自己被接住，
+          // 否则是 unhandled rejection。
+          (error) => {
+            console.error('[OpenClaw] Failed to sync config after newapi_config update:', error);
+          },
+        );
       }
     } else if (key === 'auth_tokens') {
       // 登录落地的那一刻补一次 config sync。
@@ -7069,14 +7098,28 @@ if (!gotTheLock) {
       const nextAccessToken = (value as { accessToken?: string } | null)?.accessToken?.trim() ?? '';
       const hadAccessToken = Boolean(previousAuthTokens?.accessToken?.trim());
       if (nextAccessToken && !hadAccessToken) {
-        console.log('[Main] auth tokens saved (logged in), syncing OpenClaw config...');
-        const syncResult = await syncOpenClawConfig({
+        // 2026-11-12：同 newapi_config 分支——**不 await**。这次同步排在
+        // openClawConfigApplyQueue 队尾，前面压着登出/换账号触发的整条网关冷启动
+        // 投递（2026-11-12 实测 44.2s），await 会让 renderer 的 store.set 一直
+        // 转圈，登录界面白等 37s。凭证在上一行 getStore().set 就已落库，同步
+        // 迟早会跑完，失败会走 setExternalError 出横幅。
+        //
+        // 「登录后必须有一次带凭证的同步把 models.providers 写回来」这个约束
+        // 依然成立：这次调用的 rest 语义没有变，只是调用方不再等它。
+        console.log('[Main] auth tokens saved (logged in), syncing OpenClaw config (async)...');
+        void syncOpenClawConfig({
           reason: 'auth-tokens-login',
           restartGatewayIfRunning: false,
-        });
-        if (!syncResult.success) {
-          console.error('[OpenClaw] Failed to sync config after auth tokens saved:', syncResult.error);
-        }
+        }).then(
+          (syncResult) => {
+            if (!syncResult.success) {
+              console.error('[OpenClaw] Failed to sync config after auth tokens saved:', syncResult.error);
+            }
+          },
+          (error) => {
+            console.error('[OpenClaw] Failed to sync config after auth tokens saved:', error);
+          },
+        );
       }
     }
   });
