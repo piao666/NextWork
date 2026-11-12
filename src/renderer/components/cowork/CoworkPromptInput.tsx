@@ -4702,9 +4702,8 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   const scheduledTaskModelRef = useMemo(() => {
     // systemEvent 类任务不经过模型，没有 model 字段。
     if (scheduledTask?.payload.kind !== 'agentTurn') return '';
-    // 如实显示任务上配着的那个模型。任务原本钉的模型不可用时，主进程会把兜底换上
-    // 的那个写回 payload.model（见 cronModelFallback），所以这里显示的就是**引擎
-    // 实际在跑的那一个**，包括它是被系统自动换来的。
+    // 如实显示任务上配着的那个模型。2026-11-12 起「模型不可用自动换掉」链路已删
+    //（用户拍板：报错就按报错展示），这里显示的永远是用户自己钉的那个模型。
     //
     // 2026-09-28 上午曾把「这个模型是自动换来的」显示成 "Auto"（当天早些时候的
     // 口径是「模型不可用就展示 auto」），当天下午用户改了口径：**不要求 auto 了，
@@ -4714,8 +4713,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     // ⚠️ 不要退回去在展示层「看到模型判死就直接显示 Auto」：界面会先于实际状态
     // 变成 Auto，而引擎下一轮仍拿着那个已经不能用的模型去跑。界面必须等于实际状态。
     //
-    // （AgentTurnPayload 的 modelAutoSwitchFrom / modelAutoSwitchTo 仍然保留，但只
-    // 用于「原模型恢复后自动换回」，不再参与显示 —— 见那边的注释。）
     return scheduledTask.payload.model?.trim() ?? '';
   }, [scheduledTask]);
   // 定时任务会话显示任务 payload.model（引擎实际用的那个）—— 如实显示，不在

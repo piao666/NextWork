@@ -1531,14 +1531,14 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   // reaches a terminal state, without changing the persisted parent status.
   const isSessionBusy = isStreaming || isContextMaintenance || hasRunningSubagents;
   /**
-   * 这一轮的失败**正在被重跑**（定时任务的兜底换模型重跑）。
+   * 这一轮的失败**正在被重跑**（定时任务的同模型自动重试 / 用户手点重跑）。
    *
-   * 定时任务撞上模型不可用 / 上游 403 时，主进程会换一个模型把任务重新跑一遍
-   * （main.ts 的 handleCronModelUnavailableFailure），引擎随即广播新一轮的
-   * cron started —— 会话回到「执行中」，可活动时间线还停在上一条 Failed 上
-   *（定时任务的轮次不走 cowork 的活动事件通道，coworkSlice 的 setActivity 又有
-   * 「上一轮已终态」守卫）。不认这个窗口，用户看到的就是「明明在加载、底下却写着
-   * 任务执行失败」，以为又挂了一次（2026-10-13 用户实证）。
+   * 定时任务超时失败后主进程会同模型重跑（onRunTimeoutFailure，最多 3 次），
+   * 用户也可以手点重跑 —— 两种都会让引擎随即广播新一轮的 cron started，会话
+   * 回到「执行中」，可活动时间线还停在上一条 Failed 上（定时任务的轮次不走
+   * cowork 的活动事件通道，coworkSlice 的 setActivity 又有「上一轮已终态」守
+   * 卫）。不认这个窗口，用户看到的就是「明明在加载、底下却写着任务执行失败」，
+   * 以为又挂了一次（2026-10-13 用户实证）。
    *
    * 两个判据都由权威来源给出，不靠猜：
    *   - 会话 running：引擎 cron started 事件推来的状态（openclawRuntimeAdapter 的

@@ -1,6 +1,7 @@
-import { ipcMain } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
+
+import { ipcMain } from 'electron';
 
 import {
   classifyErrorKey,
@@ -601,13 +602,6 @@ export interface ScheduledTaskHandlerDeps {
       options?: { sessionId?: string | null },
     ) => Promise<unknown>;
   } | null;
-  /**
-   * 手动运行前的模型兜底（可选）：任务里钉的模型已不可用时换一个能用的，返回换
-   * 成的模型 ref；没换返回 null。实现在 main 的 applyCronModelFallback —— 与
-   * “失败后自动兜底”同一套决议（同档优先 → 按任务内容判档 → 跨档）。
-   * 2026-09-24 用户要求：模型报错也要走其他模型兜底，不是让用户自己改。
-   */
-  ensureCronTaskModelRunnable?: (jobId: string) => Promise<{ switchedTo: string | null }>;
   /**
    * 该定时任务名下**仍然绑着**它的本地会话（id + 当前标题），改名后要回写标题。
    * 可选：轻量测试替身不实现就跳过同步（见 syncScheduledTaskSessionTitles）。
@@ -1253,7 +1247,7 @@ const syncScheduledTaskSessionTitles = (
 };
 
 export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): void {
-  const { getCronJobService, getIMGatewayManager, getOpenClawRuntimeAdapter, getCoworkSessionTitle, ensureCronTaskModelRunnable, getOpenClawEngineStateDir } = deps;
+  const { getCronJobService, getIMGatewayManager, getOpenClawRuntimeAdapter, getCoworkSessionTitle, getOpenClawEngineStateDir } = deps;
 
   ipcMain.handle(ScheduledTaskIpc.List, async () => {
     try {
@@ -1372,21 +1366,11 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
           getOpenClawEngineStateDir,
         });
       }
-      // 兜底要在 runJob 之前：任务模型已不可用时先换掉再跑，否则这一跑还是死模型。
-      // 回调的返回类型要显式标注：`.catch<TResult>` 的 TResult 只能从它推断，
-      // 而本工程的 electron-tsconfig 只开 noImplicitAny（没有 strictNullChecks），
-      // 裸 `error => { …; return null }` 会落进 TS7011「隐式 any 返回类型」。
-      // 第二个 `?.` 不能省：deps 不提供兜底时 `?.()` 会短路成 undefined，
-      // 裸 `.catch` 会直接 TypeError（本工程没有 strictNullChecks，TS 查不出来）。
-      const switchedTo =
-        (await ensureCronTaskModelRunnable?.(id)?.catch(
-          (error): { switchedTo: string | null } | null => {
-            console.warn('[ScheduledTask] manual-run model fallback failed:', id, error);
-            return null;
-          },
-        ))?.switchedTo ?? null;
+      // 2026-11-12 用户拍板删除「自动换模型」链路：手动运行不再先换模型（任务里钉
+      // 的是用户自己选的模型，报错就按报错展示）。switchedTo 恒 null —— 渲染层
+      // runManually 对 null 不弹「已切换」toast。
       await cronJobService.runJob(id);
-      return { success: true, switchedTo };
+      return { success: true, switchedTo: null };
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       console.error(`[IPC] Manual run failed for ${id}:`, msg);

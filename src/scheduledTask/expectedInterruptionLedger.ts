@@ -21,7 +21,7 @@ import type BetterSqlite3 from 'better-sqlite3';
  *   - 读取侧 fail-open：无记录/损坏记录/窗口外 → 一切照旧，行为与现状逐字节
  *     一致（现有 4 组回归测试全绿不动即为验收标准）。
  *
- * kv 布局（与 droppedRunLedger / modelSwitchLedger 同一张 kv 表）：
+ * kv 布局（与 droppedRunLedger 同一张 kv 表）：
  *   key   `scheduled_task:expected_interruption:latest`（单槽）
  *   value `{ atMs, cause, trigger, gatewaySpawnedAtMs }`
  */

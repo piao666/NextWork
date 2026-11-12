@@ -31,7 +31,6 @@ import {
   migrateScheduledTaskRunsToOpenclaw,
   migrateScheduledTasksToOpenclaw,
 } from '../scheduledTask/migrate';
-import { isUpstreamModelRejectionError } from '../scheduledTask/modelUnavailable';
 import type { ScheduledTask } from '../scheduledTask/types';
 import {
   AgentId,
@@ -399,7 +398,6 @@ import {
   getElectronNodeRuntimePath,
   probeCoworkModelReadiness,
 } from './libs/coworkUtil';
-import { planCronModelFallback } from './libs/cronModelFallback';
 import {
   assertDataMigrationSqliteSnapshotMatchesLiveSync,
   buildDataMigrationBackupFileName,
@@ -552,8 +550,6 @@ import { collectReferencedEnvVarNames, pickReferencedSecretEnvVars } from './lib
 import {
   getOpenClawTokenProxyPort,
   isOpenClawTokenProxyRunning,
-  peekFreshOpenClawTokenProxyEndpointClosedError,
-  peekRecentOpenClawTokenProxyQuotaError,
   restartOpenClawTokenProxy,
   startOpenClawTokenProxy,
   stopOpenClawTokenProxy,
@@ -7757,298 +7753,7 @@ if (!gotTheLock) {
     return pendingServerModelPreflightRefresh;
   };
 
-  /**
-   * 定时任务兜底换模型时，按任务内容判档 —— 复用对话 auto 的同一条分类器
-   * （双模型 race）与 B4 合并表 decideTurnTier，口径与直连/引擎侧一致。
-   * Cron 轮没有会话台账，L1 层不参与（l1TierFloor 恒 null）。undecided
-   * （分类器失败 × 非长任务形态）映射回 null —— 「没判出来」交调用方按
-   * 原策略（planCronModelFallback 的同档优先链）处理，不是 default 的判决。
-   */
-  const resolveCronPromptTier = async (prompt: string): Promise<'strong' | 'default' | null> => {
-    const trimmed = prompt.trim();
-    if (!trimmed) return null;
-    try {
-      const race = await classifyDirectComplexityRace({
-        prompt: trimmed,
-        port: getOpenClawTokenProxyPort(),
-        model: resolveClassifyModel(),
-        extraBody: resolveClassifyExtraBody(),
-        timeoutMs: process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS
-          ? Number(process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS)
-          : undefined,
-        availableModelIds: getAutoFailoverAvailableModelIds(),
-      });
-      // 【硬规则 · 2026-09-28】长任务形态独立于分类器判决（L3 过渡口径，见
-      // openclawRuntimeAdapter 的 longTaskShapeHit 段）—— 2026-11-05 B4 起并入
-      // 合一表：行 3（L2 simple + L3 命中 → strong）/ 行 5（L2 null + L3 命中
-      // → strong，0913 §九）/ 行 6（null + 未命中 → undecided → 这里映射回
-      // null），与直连/引擎侧同一张表，行为与旧手写版逐字一致。
-      const decision = decideTurnTier({
-        classification: race.classification,
-        l1TierFloor: null,
-        l3Hit: isLongTaskShaped(trimmed),
-        status: race.classification ? 'valid' : 'failed',
-      });
-      return decision.tier === 'undecided' ? null : decision.tier;
-    } catch {
-      return null;
-    }
-  };
 
-  // 兜底换模型：定时任务因“模型不可用”失败时，把任务换到当前可用的模型上 ——
-  // 2026-09-24 用户要求：“哪怕模型报错也要给我走其他的模型进行兜底，参考对话的
-  // auto 模式按任务来切换模型”。旧实现在模型确实下架时直接放弃（模型还在就重跑
-  // 同一个），任务会每轮躺在同一个死模型上失败。
-  //
-  // 换完必须把新模型**写回任务**：定时任务由引擎按 schedule 自己触发，不写回的
-  // 话下一轮照样死在旧模型上，任务详情也会一直显示旧模型、用户以为没修好。
-  // 选模型的规矩见 libs/cronModelFallback.ts（同档优先 → 按任务内容判档 → 跨档）。
-  //
-  // `cronModelFallbackTried` 跨轮记忆已试过的模型（含任务原本那个）：没有它，
-  // 每轮兜底都会从链头重新挑同一个候选，遇到“目录说有、引擎照样拒”的模型会
-  // 无限打转。
-  const cronModelFallbackTried = new Map<string, string[]>();
-
-  const applyCronModelFallback = async (options: {
-    jobId: string;
-    /** 任务已取不到时（被删/改名）用的 ref，由调用方带上。 */
-    fallbackModelRef: string;
-    /** 失败钩子要先把服务端目录刷到最新再判；手动运行前渲染层已经刷过。 */
-    refreshCatalogFirst?: boolean;
-    /**
-     * 调用来源，只影响日志文案：`failure` = 任务已经因为模型不可用失败了一轮；
-     * `preflight` = 赶在下一轮运行之前主动检查（用户要的「执行之前就做两件事」）。
-     * 两者走同一套决议，区分开只是为了排查时能一眼看出是哪条路切的。
-     */
-    source?: 'failure' | 'preflight';
-    /**
-     * 这一轮失败是**上下文撑爆**（`Context overflow: prompt too large for the
-     * model.`），不是模型不可用（2026-10-15 加）。传给 planCronModelFallback 让它
-     * **跳过 retry-current**：撑爆窗口的是会话自己的历史，拿同一个模型重跑必然
-     * 撞回同一堵墙，只有换个 contextWindow 更大的候选才有救。
-     */
-    contextOverflow?: boolean;
-    /**
-     * **任何报错兜底**（2026-11-11 用户拍板：「只要任何报错就给我切换模型，重试」）：
-     * 来自 any-error 通道（cronJobService 里「其它钩子都不认领」的失败）时传 true ——
-     * planCronModelFallback 据此跳过 retry-current 直接换模型。语义与注释见
-     * planCronModelFallback 的 forceSwitch 参数。
-     */
-    forceModelSwitch?: boolean;
-  }): Promise<
-    | { action: 'keep' }
-    | { action: 'switched'; modelRef: string }
-    | { action: 'give-up'; reason: string }
-  > => {
-    if (options.refreshCatalogFirst) {
-      await refreshServerModelsForRunPreflight();
-    }
-    const service = getCronJobService();
-    const task = await service.getJob(options.jobId);
-    // 成功即清账（2026-11-11 随 any-error 通道一起加）：`cronModelFallbackTried` 记的
-    // 是「连续失败换过哪些模型」，任务一旦跑成一轮就翻篇。不清的话，一个偶尔失败
-    // 的任务会把整条候选链慢慢「吃穿」—— 每次失败换一个、tried 只增不减，最后
-    // chain-exhausted 永久 give-up，尽管每个模型单跑都好好的。挂在 preflight 这条
-    // 路上天然生效：每轮运行前都会过这里，上一轮成功 → lastStatus=success → 清零。
-    if (task?.state?.lastStatus === 'success') {
-      cronModelFallbackTried.delete(options.jobId);
-    }
-    const taskModelRef =
-      (task?.payload?.kind === 'agentTurn' ? task.payload.model?.trim() : '') ||
-      options.fallbackModelRef;
-    const plan = await planCronModelFallback({
-      currentModelRef: taskModelRef,
-      availableModelIds: getAutoFailoverAvailableModelIds(),
-      // 上一轮是**上游**（推理网关）明确拒了这个模型的 —— 那模型目录已经不可信：
-      // 目录（列表接口）里列着它，恰恰就是那一轮失败的原因，再判「它还在 → 重跑
-      // 一次」只会把同一个死模型继续喂下去。两种形态：①上游 404
-      // `Model not exist`（2026-10-12 glm-4.7 自旋 7 轮）；②上游 403 预扣费额度
-      // 失败但账上还有钱 —— 模型条目还在目录里、被关的只是这一档的可用性，可
-      // **余额是账户状态，刷新目录动不了它**，拿同一个贵模型重跑必然再回同一句
-      // 403（2026-10-12 客户机 g-5.5 实测：测试原话「你第一次咋没切换呢」）。
-      // 给这个信号才敢跳过 retry-current，换成候选链里的具体模型。判据见
-      // isUpstreamModelRejectionError；allowlist 拒绝那种请求没出本机的不在此列。
-      //
-      // proxy 的证据一起传：引擎把 403 原文洗成 `LLM request failed.` 的那一轮
-      // （2026-10-13 客户机里「娱乐新闻」相邻两轮就跑出了两种出口），
-      // `task.state.lastError` 里判不出面别，只有它见过上游原文。
-      currentModelRejectedUpstream: isUpstreamModelRejectionError(task?.state?.lastError, {
-        preDeductionShortOfBalance:
-          peekRecentOpenClawTokenProxyQuotaError()?.preDeductionShortOfBalance === true,
-        // 上游把这个模型的 endpoint 关了（2026-11-05 诊断包 058d3126）：模型条目
-        // 照样在目录里（列表接口与推理网关两条链路），被关的只是这一档的入口。
-        // 不传这条，本决议会判成 retry-current —— 刷新目录再拿同一个模型重跑，
-        // 必然再撞同一个 400（客户机 15:00/15:15/15:30 三轮实证）。判据见
-        // isUpstreamModelRejectionError 的 endpointClosed 分支。
-        endpointClosed: !!peekFreshOpenClawTokenProxyEndpointClosedError(),
-      }),
-      // 上下文溢出与上面那条同一种「目录说它还在，但重跑救不了」：见
-      // planCronModelFallback 里这个参数的注释。
-      currentModelFailedByContextOverflow: options.contextOverflow === true,
-      // 任何报错兜底：见 planCronModelFallback 的 forceSwitch 注释。
-      forceSwitch: options.forceModelSwitch === true,
-      triedModelIds: cronModelFallbackTried.get(options.jobId) ?? [],
-      resolvePromptTier: () =>
-        resolveCronPromptTier(task?.payload?.kind === 'agentTurn' ? task.payload.message ?? '' : ''),
-    });
-
-    if (plan.action === 'retry-current') return { action: 'keep' };
-    if (plan.action === 'give-up') return { action: 'give-up', reason: plan.reason };
-    if (!task?.payload || task.payload.kind !== 'agentTurn') {
-      return { action: 'give-up', reason: 'no-agent-turn-payload' };
-    }
-
-    const tried = cronModelFallbackTried.get(options.jobId) ?? [];
-    cronModelFallbackTried.set(options.jobId, [
-      ...tried,
-      normalizeModelIdForFailover(taskModelRef),
-    ]);
-    // 写回候选链里挑出的那个**具体模型**，而不是清空 payload.model 去走 Auto。
-    // 2026-09-28 用户口径（原话）：「如果模型没报错按照模型的加载不要走 auto，
-    // 只有异常才走 auto」。0927 那句「改成 auto 模式，自己切换模型」的本意是
-    // 「自动换一个能用的模型」，而清空成 Auto 的实际执行结果是任务**长期停在
-    // Auto**：任务里再没有模型名，界面胶囊一直显示 "Auto"，用户看不出它到底在用
-    // 哪个模型，也没有任何机制把原模型找回来 —— GatewayPayload 只有 message /
-    // timeoutSeconds / model / thinking，压根没有可放「原模型」的字段，一旦清空
-    // 就永久丢失。写成具体模型后任务里始终是一个明确的名字，跑通与否一眼可查。
-    // 同一次改动也把「执行前的检查」接上了（见 handleCronRunPreflightModelCheck）：
-    // 模型还在目录里就什么都不做，不在就换成一个能用的，而不是先失败一轮。
-    // 目录整体为空或候选链耗尽时上面已 give-up —— 那种情况没有可换的模型，任务
-    // 照旧失败并如实报错，不假装成功。
-    await service.updateJob(options.jobId, {
-      payload: { ...task.payload, model: plan.modelRef },
-    });
-    // 模型换了，任务详情/列表要跟着变 —— 否则用户看到的还是那个死掉的模型。
-    service.refreshRenderers();
-    console.log(
-      `[CronJobService] ${options.source === 'preflight' ? 'run-preflight: ' : ''}` +
-        `job ${options.jobId} model "${taskModelRef}" unavailable → ` +
-        `switched the job to "${plan.modelRef}" (`
-        + `tier=${plan.tier}, by=${plan.decidedBy})`,
-    );
-    return { action: 'switched', modelRef: plan.modelRef };
-  };
-
-  const handleCronModelUnavailableFailure = async (options: {
-    jobId: string;
-    modelRef: string;
-    /**
-     * 见 CronJobServiceDeps.onModelUnavailableFailure：三种形态共用这条出口。
-     * `any-error`（2026-11-11 用户拍板「只要任何报错就给我切换模型，重试」）= 其它
-     * 钩子都不认领的失败 —— 走 forceModelSwitch，跳过 retry-current 直接换。
-     */
-    reason?: 'model-unavailable' | 'context-overflow' | 'any-error';
-  }): Promise<boolean> => {
-    const contextOverflow = options.reason === 'context-overflow';
-    const anyError = options.reason === 'any-error';
-    try {
-      const result = await applyCronModelFallback({
-        jobId: options.jobId,
-        fallbackModelRef: options.modelRef,
-        refreshCatalogFirst: true,
-        ...(contextOverflow ? { contextOverflow: true } : {}),
-        ...(anyError ? { forceModelSwitch: true } : {}),
-      });
-      if (result.action === 'give-up') {
-        console.warn(
-          `[CronJobService] model "${options.modelRef}" is unavailable and no fallback resolved ` +
-            `(${result.reason}); leaving job ${options.jobId} for manual model re-selection`,
-        );
-        return false;
-      }
-      const service = getCronJobService();
-      if (result.action === 'switched') {
-        // 这一轮是引擎按点自己触发的，用户没在现场：任务里的模型已经被改写，不主动
-        // 说一句，用户只会看到模型莫名其妙变了（2026-09-25 用户要求：「模型报错应该
-        // 提示当前模型报错，自动切换成了其他模型」）。手动运行那条路不走这里 —— 它
-        // 把 switchedTo 直接回给渲染层，渲染层自己弹 toast，在这里再推一次就成了两句。
-        service.notifyModelAutoSwitched({
-          jobId: options.jobId,
-          fromModel: options.modelRef,
-          toModel: result.modelRef,
-        });
-      }
-      await service.runJob(options.jobId);
-      console.log(
-        `[CronJobService] auto-retried job ${options.jobId} after model catalog refresh` +
-          (result.action === 'switched' ? ` (now on ${result.modelRef})` : ''),
-      );
-      return true;
-    } catch (error) {
-      console.warn(
-        `[CronJobService] model-unavailable auto retry failed for job ${options.jobId}:`,
-        error,
-      );
-      return false;
-    }
-  };
-
-  /**
-   * 服务端目录刷新的窗口：一批任务的 nextRunAtMs 常常挤在同一分钟里，逐个去刷
-   * 平台接口既没必要也容易被限流，窗口内复用上一次的快照即可（判据仍是同一份
-   * 内存快照，getAutoFailoverAvailableModelIds 读的就是它）。
-   */
-  const CRON_PREFLIGHT_CATALOG_REFRESH_INTERVAL_MS = 60_000;
-  let lastCronPreflightCatalogRefreshAtMs = 0;
-
-  /**
-   * 执行前的模型可用性检查 —— 引擎按点触发的那一轮跑起来**之前**，先看任务钉的模型
-   * 还在不在服务端目录里（2026-09-27 用户要求，原话：「定时任务执行之前就做两件事：
-   * 1.模型是否存在可用，如果可以那么展示模型。2.不可用展示 auto」；0928 把兜底口径
-   * 定死：「如果模型没报错按照模型的加载不要走 auto，只有异常才走 auto」—— 所以兜底
-   * 的结果是换一个**具体可用的模型**，而不是把任务清成 Auto）。
-   *
-   * 为什么除了下面那条失败后的路，还要有这条执行前的：失败后那条得等任务真的拿死模型
-   * 跑一轮、失败一轮才动手，用户先看到一个失败的任务和一个错的模型名，一个调度周期
-   * （本例 5 分钟）白扔。检查落在下一轮运行前的窗口内（CronJobService 按 nextRunAtMs
-   * 判定），修完再跑：可用就是那个模型名，不可用就换成一个能用的具体模型 —— 两者都是
-   * 任务里真实存着的值，不靠展示层修饰。
-   *
-   * 与失败后那条共用同一套决议（applyCronModelFallback → planCronModelFallback），
-   * 于是三件事天然一致：模型还在目录里 → keep，什么都不做；不在 → 写回候选链挑出的
-   * 具体模型；目录没同步（no-catalog）或候选链耗尽 → give-up，什么都不做，留给下面
-   * 那条失败后的路接手。**这里不重跑任务** —— 这一轮的运行由引擎自己按点触发，本钩子
-   * 只负责把模型提前修好。
-   */
-  const handleCronRunPreflightModelCheck = async (options: {
-    jobId: string;
-    modelRef: string;
-  }): Promise<boolean> => {
-    try {
-      const now = Date.now();
-      const shouldRefreshCatalog =
-        now - lastCronPreflightCatalogRefreshAtMs >= CRON_PREFLIGHT_CATALOG_REFRESH_INTERVAL_MS;
-      if (shouldRefreshCatalog) {
-        lastCronPreflightCatalogRefreshAtMs = now;
-      }
-      const result = await applyCronModelFallback({
-        jobId: options.jobId,
-        fallbackModelRef: options.modelRef,
-        refreshCatalogFirst: shouldRefreshCatalog,
-        source: 'preflight',
-      });
-      if (result.action !== 'switched') {
-        // keep = 模型还在目录里，任务照旧跑；give-up = 目录或候选链给不出替代，
-        // 也照旧跑（真失败了下一条路会接手）。两种都不打扰用户。
-        return false;
-      }
-      // 用户没主动改过任何东西，任务模型却变了：必须说一句，否则下轮用户只会发现
-      // 「我的模型怎么变了」。文案与失败后那条路同一份（「已自动切换到 ... 运行」），
-      // 不是报错提示 —— 报错提示的口径另见 CoworkPromptInput 里模型胶囊的注释。
-      getCronJobService().notifyModelAutoSwitched({
-        jobId: options.jobId,
-        fromModel: options.modelRef,
-        toModel: result.modelRef,
-      });
-      return true;
-    } catch (error) {
-      console.warn(
-        `[CronJobService] run-preflight model check failed for job ${options.jobId}:`,
-        error,
-      );
-      return false;
-    }
-  };
 
   const resolveCoworkRunModelRef = (options: {
     sessionId?: string;
@@ -15691,12 +15396,9 @@ if (sessionAgentId !== 'main') {
 
   initCronJobServiceManager({
     getOpenClawRuntimeAdapter: () => openClawRuntimeAdapter,
-    // [S2b/P-04] 换模型台账（modelSwitchLedger 的 kv 存储，sqliteStore 的 kv 表）。
-    // 2026-11-06 报障现场实测：此前装配漏了这一项，CronJobService 构造函数把它兜成
-    // 恒 null —— run-preflight 两次自动换模型全部 "switch record lost"，任务详情无
-    // 持久痕迹，原模型恢复后也永远换不回（restoreAutoSwitchedModel 无据可依）。
-    // 惰性求值：换模型发生在运行期，store 那时早已初始化；万一早于 initStore 的
-    // 极端竞态，兜成 null 走既有「台账不可用」告警，不让异常炸穿轮询链。
+    // dropped-run / 台账 kv 的 SQLite 句柄。惰性求值：发生在运行期，store 那时
+    // 早已初始化；万一早于 initStore 的极端竞态，兜成 null 走既有「台账不可用」
+    // 告警，不让异常炸穿轮询链。
     getLedgerDb: () => {
       try {
         return getStore().getDatabase();
@@ -15704,8 +15406,6 @@ if (sessionAgentId !== 'main') {
         return null;
       }
     },
-    onModelUnavailableFailure: handleCronModelUnavailableFailure,
-    onRunPreflightModelCheck: handleCronRunPreflightModelCheck,
     /**
      * 限流重试额度用尽 → 往该任务的会话里补一条「建议换模型」的提示。
      *
@@ -15721,8 +15421,8 @@ if (sessionAgentId !== 'main') {
     /**
      * BUG-004（2026-11-03）：超时失败 → 同模型自动重跑（用户拍板「定时任务超时自动
      * 重试 3 次，还是不行就停止，并记录报错内容」）。**不换模型、不刷目录**：超时与
-     * 模型配置无关（与 handleCronModelUnavailableFailure 的差别就在这），换掉用户
-     * 钉的模型等于替用户改配置；重跑本身就是处置（超时常见成因是当轮卡死/上游抖动）。
+     * 模型配置无关，换掉用户钉的模型等于替用户改配置；重跑本身就是处置（超时常见
+     * 成因是当轮卡死/上游抖动）。
      * 「停止」的语义与限流那条一致：任务不禁用，下一个调度周期照常。
      */
     onRunTimeoutFailure: async ({ jobId, attempt }) => {
@@ -15841,15 +15541,6 @@ if (sessionAgentId !== 'main') {
           win.webContents.send(CoworkIpcChannel.SessionsChanged, { sessionIds: [sessionId] });
         }
       }
-    },
-    /**
-     * 手动运行前的模型兜底：与“失败后自动兜底”共用同一套决议
-     * （applyCronModelFallback）。目录不在这里刷 —— 渲染层的 runManually 已经先
-     * 调过 refreshServerModels，那一步落到 main 的就是同一份目录缓存。
-     */
-    ensureCronTaskModelRunnable: async (jobId: string) => {
-      const result = await applyCronModelFallback({ jobId, fallbackModelRef: '' });
-      return { switchedTo: result.action === 'switched' ? result.modelRef : null };
     },
     // 微信换绑对账：读引擎 state 的 openclaw-weixin 账号索引（见 handlers 的
     // repairWeixinReboundDeliveryAccount——2026-11-09 换绑后 cron 投递全灭的根因）。

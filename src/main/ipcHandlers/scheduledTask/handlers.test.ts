@@ -694,8 +694,8 @@ describe('registerScheduledTaskHandlers', () => {
     const handler = registeredHandlers.get(ScheduledTaskIpc.RunManually);
     const result = await handler?.(undefined, 'job-1');
 
-    // switchedTo 是「手动运行前的模型兜底是否换了模型」的回报（handler 里
-    // ensureCronTaskModelRunnable 的结果），本轮没有提供该依赖 → null。
+    // 2026-11-12 起手动运行前的模型兜底已删（换模型链路整体移除），
+    // switchedTo 恒为 null。
     expect(result).toEqual({ success: true, switchedTo: null });
     expect(cronJobService.updateJob).toHaveBeenCalledWith('job-1', {
       sessionTarget: SessionTarget.Isolated,

@@ -1,13 +1,11 @@
 import { ScheduledTaskDataStatus } from '../../scheduledTask/constants';
 import { resolveTaskDisplayName } from '../../scheduledTask/displayName';
-import { isScheduledTaskModelUnavailableError } from '../../scheduledTask/modelUnavailable';
 import type {
   RunFilter,
   ScheduledTask,
   ScheduledTaskChannelOption,
   ScheduledTaskConversationOption,
   ScheduledTaskInput,
-  ScheduledTaskModelAutoSwitchEvent,
   ScheduledTaskRunEvent,
   ScheduledTaskStatusEvent,
   TaskState,
@@ -51,13 +49,6 @@ function showToast(message: string): void {
  * 永久卡死 —— 产物是「引擎重启把排队中的运行丢了、结局永远不回来」这类情况。
  */
 const PENDING_RUN_WATCHDOG_MS = 180_000;
-
-/**
- * 模型不可用的失败不算「跑完」：主进程会自己把任务模型换掉再跑一轮
- *（applyCronModelFallback，网络慢时一轮要几十秒），这期间锁不能放。
- * 换成了会走 onModelAutoSwitched 重新计时；换不成也没有后文，所以给个宽限期。
- */
-const PENDING_RUN_MODEL_FALLBACK_GRACE_MS = 30_000;
 
 /**
  * 定时任务列表首屏加载失败后的自动重试（2026-11-05，用户原话：「这块重试能改成
@@ -232,12 +223,8 @@ export class ScheduledTaskService {
     const pendingAtMs = store.getState().scheduledTask.pendingRunAtMs[taskId];
     if (pendingAtMs === undefined) return;
     if ((state.lastRunAtMs ?? 0) < pendingAtMs) return;
-    if (state.lastStatus === 'error' && isScheduledTaskModelUnavailableError(state.lastError)) {
-      // 模型报错但系统会换模型再跑（0925 用户要求：「模型报错，如果切换了 auto
-      // 模式也能执行，就不要重置」）—— 不算结束，只把兜底时限缩短到宽限期。
-      this.schedulePendingRunWatchdog(taskId, PENDING_RUN_MODEL_FALLBACK_GRACE_MS);
-      return;
-    }
+    // 2026-11-12 自动换模型链路删除后，模型不可用的失败就是终局（不会再有系统
+    // 换模型重跑那一段），与其它失败一样直接解锁。
     this.unlockRunButton(taskId);
   }
 
@@ -360,21 +347,6 @@ export class ScheduledTaskService {
       }
     });
     this.cleanupFns.push(cleanupRefresh);
-
-    // 自动兜底换模型走的是另一条回路：引擎按点触发的那一轮跑失败，主进程直接把
-    // 任务里的模型换掉再重跑，渲染层拿不到任何返回值 —— 只看得到任务详情里的模型
-    // 莫名其妙变了。这里补上那句话（文案与手动运行共用：原模型不可用 → 已切到 X）。
-    const cleanupModelSwitch = api.onModelAutoSwitched(
-      (event: ScheduledTaskModelAutoSwitchEvent) => {
-        showToast(
-          i18nService.t('scheduledTasksRunAutoSwitchedModel').replace('{model}', event.toModel),
-        );
-        // 换完模型紧接着就重跑一轮（见 main.ts 的 handleCronModelUnavailableFailure），
-        // 所以要重新锁 + 重新计时：不重锁的话刚放开的那一下按钮又能点了。
-        this.lockRunButton(event.jobId);
-      },
-    );
-    this.cleanupFns.push(cleanupModelSwitch);
   }
 
   async loadTasks(): Promise<void> {
@@ -656,30 +628,20 @@ export class ScheduledTaskService {
     this.lockRunButton(id);
     try {
       // 刷新服务端模型目录：管理端禁用模型后，store 里的目录可能还是 focus/WS
-      // 触发前的旧快照；main 侧的兜底决议吃的是同一份目录缓存。
+      // 触发前的旧快照，后续状态渲染（模型胶囊、不可用横幅）吃的是同一份目录。
       await authService.refreshServerModels();
-      // 模型不可用不再拦在这里（2026-09-24 用户要求：“哪怕模型报错也要给我走其他
-      // 的模型进行兜底”）：main 侧 runManually 会先把不可用的任务模型换成能用的
-      // 再跑（见 main.ts 的 applyCronModelFallback），换成功了回传 switchedTo，
-      // 下面提示用户模型被换过。
+      // 2026-11-12 自动换模型链路删除：手动运行不再先换模型，报错就按报错展示
+      //（main 侧 runManually 恒回 switchedTo: null）。
       const result = await api.runManually(id);
       if (!result?.success) {
         throw new Error(result?.error || 'Failed to run task');
       }
       const name = task?.name?.trim();
-      if (result.switchedTo) {
-        // 模型被系统换过：说清楚换成了什么。这比"已开始运行"更该被看见 ——
-        // 任务详情里的模型已经跟着变了，不说一句用户会以为模型被谁改了。
-        showToast(
-          i18nService.t('scheduledTasksRunAutoSwitchedModel').replace('{model}', result.switchedTo),
-        );
-      } else {
-        showToast(
-          name
-            ? i18nService.t('scheduledTasksRunStartedToast').replace('{name}', name)
-            : i18nService.t('scheduledTasksRunStartedToastGeneric'),
-        );
-      }
+      showToast(
+        name
+          ? i18nService.t('scheduledTasksRunStartedToast').replace('{name}', name)
+          : i18nService.t('scheduledTasksRunStartedToastGeneric'),
+      );
       this.refreshAfterRun(id);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
