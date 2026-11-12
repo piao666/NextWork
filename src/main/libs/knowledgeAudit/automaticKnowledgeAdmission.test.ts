@@ -4,11 +4,13 @@ import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
-import { KnowledgeAuditSourceType, KnowledgeConflictKeepChoice, KnowledgeRelationType } from '../../../shared/knowledgeAudit/constants';
+import { KnowledgeAuditSourceType, KnowledgeConflictKeepChoice, KnowledgeRelationType, type LocalDocumentKnowledge } from '../../../shared/knowledgeAudit/constants';
 import type { SqliteStore } from '../../sqliteStore';
 import { LocalKbService } from '../docClassify/localKbService';
 import { initializeLocalKbTables } from '../docClassify/localKbStore';
 import { KnowledgeAuditCoordinator } from './knowledgeAuditCoordinator';
+import type { KnowledgeAuditModelClient } from './knowledgeAuditModelClient';
+import type { KnowledgeExtractor } from './knowledgeExtractor';
 import { initializeKnowledgeAuditTables, KnowledgeAuditStore, type RelationRow } from './localKnowledgeStore';
 
 describe('automatic admission after conflict choices', () => {
@@ -193,5 +195,63 @@ describe('automatic admission after conflict choices', () => {
     expect(firstDoc).toBeDefined();
     expect(duplicateDoc).toBeDefined();
     expect(duplicateDoc).not.toBe(firstDoc);
+  });
+
+  test('a comparison error releases the job as no-conflict and still auto-admits it', async () => {
+    // 同一 (主体,属性) 但范围不重叠 → 规则判 complements(0.8) → 会咨询模型；
+    // 模型直接抛错时，比较阶段必须吞掉、把任务放开（就当没冲突），并照样自动入库。
+    const scopedExtractor: KnowledgeExtractor = {
+      async extract({ document }): Promise<LocalDocumentKnowledge> {
+        const dev = document.fileName.startsWith('dev-');
+        return {
+          fileId: document.fileId,
+          summary: '',
+          keywords: [],
+          entities: [],
+          claims: [{
+            claimId: 'c1',
+            subject: '接口',
+            predicate: '超时时间',
+            value: dev ? 30 : 60,
+            unit: '秒',
+            scope: [dev ? '开发环境' : '生产环境'],
+            polarity: 'positive',
+            evidence: [{ evidenceId: 'e1', fileId: document.fileId, text: document.text, evidenceType: 'body' }],
+            confidence: 0.9,
+          }],
+          extractionMode: 'rules',
+          extractionConfidence: 0.9,
+          extractedAt: Date.now(),
+        };
+      },
+    };
+    const throwingJudge = {
+      judgeRelations: async () => { throw new Error('judge boom'); },
+      judgeRelation: async () => { throw new Error('judge boom'); },
+    } as unknown as KnowledgeAuditModelClient;
+    const isolated = new KnowledgeAuditCoordinator({
+      store,
+      localKnowledge: library,
+      getOwnerScope: () => 'owner',
+      getTianwenConfig: () => ({ apiKey: 'test', kbId: 'kb' }),
+      uploadFileToKb: upload,
+      notifyChanged: changed,
+      extractor: scopedExtractor,
+      modelClient: throwingJudge,
+    });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const batch = await isolated.submitBatch({
+      filePaths: [write('dev-1.md', 30), write('prod-1.md', 60)],
+      sourceType: KnowledgeAuditSourceType.Manual,
+    });
+    await isolated.runBatch(batch.batchId);
+
+    const jobs = batch.jobIds.map((id) => store.getJob(id));
+    // 不卡在中间态、不阻断：任务放开。
+    expect(jobs.every((job) => job?.status === 'ready_for_selection')).toBe(true);
+    // 即便比较阶段出错，也回退到自动加入本地知识库。
+    expect(jobs.every((job) => Boolean(job?.localDocumentId))).toBe(true);
+    expect(library.getState().documents).toHaveLength(2);
   });
 });

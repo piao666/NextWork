@@ -244,6 +244,16 @@ const toModelJudgeSide = (side: {
 // 协调器
 // ---------------------------------------------------------------------------
 
+/** 中间态（尚未进入终态）的任务状态：比较阶段异常时用于兜底放开，避免永久阻断。 */
+const ComparisonPhaseBusyStatuses = new Set<string>([
+  Status.Pending,
+  Status.Hashing,
+  Status.Parsing,
+  Status.Extracting,
+  Status.Extracted,
+  Status.Comparing,
+]);
+
 /** 提交交给更新分支后的结论：已更新 / 内容未变静默 / 未命中（走常规检测）。 */
 const UpdateOutcome = {
   NotAdmitted: 'not-admitted',
@@ -840,9 +850,27 @@ export class KnowledgeAuditCoordinator {
         if (current?.fileHash) fileHashByJobId.set(job.jobId, current.fileHash);
       }
 
-      // 阶段 2：批次全部解析完成后再比较（§6.1）。
-      await this.runComparisonPhases(batchId, jobs, knowledgeByJob, fileHashByJobId);
-      this.admission.admitCleanJobs(batchId);
+      // 阶段 2：批次全部解析完成后再比较（§6.1）。比较/入库的任何异常都不允许
+      // 让整批中断或让任务永久卡在「检测中」：出错按「无冲突」放开（fail-open）。
+      try {
+        await this.runComparisonPhases(batchId, jobs, knowledgeByJob, fileHashByJobId);
+      } catch (error) {
+        console.error(`[KnowledgeAudit] comparison phase aborted; releasing batch as no-conflict: ${batchId}`, error);
+      }
+      // 兜底要在自动入库之前：把仍停在中间态的任务先放开（就当没冲突），
+      // 紧接着的自动入库才有机会把它们收进本地知识库，而不是留个 ready 空转。
+      for (const current of this.deps.store.listJobs({ ownerScope: this.deps.getOwnerScope(), batchId })) {
+        if (ComparisonPhaseBusyStatuses.has(current.status)) {
+          console.warn(`[KnowledgeAudit] releasing stuck job "${current.fileName}" (was ${current.status}) as no-conflict`);
+          this.deps.store.updateJob(current.jobId, { status: Status.ReadyForSelection });
+          this.emit(current.jobId, batchId, Status.ReadyForSelection);
+        }
+      }
+      try {
+        this.admission.admitCleanJobs(batchId);
+      } catch (error) {
+        console.error(`[KnowledgeAudit] auto-admission failed for batch ${batchId}`, error);
+      }
     } finally {
       this.runningBatches.delete(batchId);
     }
@@ -984,6 +1012,7 @@ export class KnowledgeAuditCoordinator {
       if (!knowledge) continue; // 解析失败的 job 不参与比较。
       if (this.isJobInvalidated(job.jobId)) continue; // 已被同路径重提交失效。
 
+      try {
       store.updateJob(job.jobId, { status: Status.Comparing });
       this.emit(job.jobId, batchId, Status.Comparing);
 
@@ -1222,6 +1251,14 @@ export class KnowledgeAuditCoordinator {
           leftEvidence: toEvidenceViews(pair.left.claim),
           rightEvidence: toEvidenceViews(pair.right.claim),
         });
+      }
+      } catch (error) {
+        // 比较阶段任何异常都不得让整批中断、也不得让任务卡在 comparing：
+        // 记日志后按“无冲突”放开该任务，由下面的终态循环落 ready_for_selection。
+        console.error(
+          `[KnowledgeAudit] comparison failed for "${job.fileName}"; releasing as no-conflict`,
+          error,
+        );
       }
     }
 

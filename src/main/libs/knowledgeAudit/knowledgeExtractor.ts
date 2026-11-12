@@ -107,7 +107,14 @@ export class ModelKnowledgeExtractor implements KnowledgeExtractor {
       return this.fallback.extract({ document: request.document, mode: Mode.Rules });
     }
 
-    const modelResult = await this.modelClient.extract(request.document);
+    let modelResult: Awaited<ReturnType<KnowledgeExtractionModelClient['extract']>> = null;
+    try {
+      modelResult = await this.modelClient.extract(request.document);
+    } catch (error) {
+      // 提取客户端约定「永不 reject」，但注入实现/未来改动可能抛错：绝不让它冒泡打断整条审计，
+      // 降级规则并如实标注（§18 诚实降级）。
+      console.warn(`${LOG_TAG} model extraction threw, falling back to rules`, error);
+    }
     if (!modelResult) {
       // 模型不可用/超时/非 JSON → 保留规则结果（§18 降级），如实标注 rules。
       console.warn(`${LOG_TAG} model extraction unavailable, falling back to rules (mode "${mode}")`);

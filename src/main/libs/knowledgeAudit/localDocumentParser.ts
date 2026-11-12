@@ -92,6 +92,21 @@ const fail = (code: KnowledgeAuditErrorCode, message: string): ParseLocalDocumen
   message,
 });
 
+/**
+ * 去掉导出工具注入的「文档来源」行（钉钉导出的 `> 钉钉原文：<url> 最后更新：<date>`）。
+ *
+ * 这类行每篇文档各不相同，且是**文档自身的元信息**，不是可跨文档比对的事实；留着会让
+ * 「最后更新」日期在每篇文档之间互判冲突（线上一次送检 54 条关系里 51 条都出在这一行）。
+ * 顺带把行内的网页链接一并去掉。
+ */
+const EXPORT_PROVENANCE_LINE = /^[ \t]*>?[ \t]*(钉钉原文|原文链接)[:：].*$/gm;
+
+export function stripExportProvenance(text: string): string {
+  // 直接 replace（全局正则无匹配时原样返回）：不要用带 g 的 .test() 预判——
+  // 全局正则的 lastIndex 会被 .test() 改动，跨文件复用时可能漏剥。
+  return text.replace(EXPORT_PROVENANCE_LINE, '');
+}
+
 // 章节 / 窗口切分统一复用 officeFormatParsers（单一实现）。
 
 // ---------------------------------------------------------------------------
@@ -249,7 +264,7 @@ export async function parseLocalDocument(input: ParseLocalDocumentInput): Promis
 
   try {
     if (format === 'text') {
-      const content = fs.readFileSync(filePath, 'utf-8');
+      const content = stripExportProvenance(fs.readFileSync(filePath, 'utf-8'));
       const title = firstLineTitle(content);
       return buildDocument({
         input,
@@ -264,7 +279,7 @@ export async function parseLocalDocument(input: ParseLocalDocumentInput): Promis
     }
 
     if (format === 'markdown') {
-      const content = fs.readFileSync(filePath, 'utf-8');
+      const content = stripExportProvenance(fs.readFileSync(filePath, 'utf-8'));
       return buildDocument({
         input,
         limits,
@@ -278,7 +293,7 @@ export async function parseLocalDocument(input: ParseLocalDocumentInput): Promis
     }
 
     if (format === 'csv') {
-      const content = fs.readFileSync(filePath, 'utf-8');
+      const content = stripExportProvenance(fs.readFileSync(filePath, 'utf-8'));
       const { table, text } = parseCsvContent(path.basename(filePath, path.extname(filePath)), content);
       const cellCount = table.rows.length * Math.max(1, table.headers.length);
       if (cellCount > limits.maxSpreadsheetCells) {
@@ -348,7 +363,7 @@ export async function parseLocalDocument(input: ParseLocalDocumentInput): Promis
     }
 
     if (format === 'html') {
-      const content = fs.readFileSync(filePath, 'utf-8');
+      const content = stripExportProvenance(fs.readFileSync(filePath, 'utf-8'));
       const { text, sections, title } = parseHtmlContent(content);
       return buildDocument({
         input,

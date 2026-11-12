@@ -197,6 +197,24 @@ describe('parseModelExtractionResponse', () => {
     expect(result?.claims[0].subject).toBe('B');
   });
 
+  test('maps normalized_value into the claim for cross-document value comparison', () => {
+    const document = doc('生产环境接口超时时间为 60 秒');
+    const result = parseModelExtractionResponse(
+      JSON.stringify({
+        claims: [{
+          subject: '接口',
+          predicate: '超时时间',
+          value: 60,
+          unit: '秒',
+          normalized_value: 60,
+          evidence: ['生产环境接口超时时间为 60 秒'],
+        }],
+      }),
+      document,
+    );
+    expect(result?.claims[0].normalizedValue).toBe(60);
+  });
+
   test('keeps a claim while omitting offsets when evidence is not verbatim in the document', () => {
     const document = doc('正文没有这句摘录。');
     const result = parseModelExtractionResponse(

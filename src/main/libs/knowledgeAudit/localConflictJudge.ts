@@ -200,7 +200,11 @@ export function judgeClaimPair(left: JudgeClaimSide, right: JudgeClaimSide): Jud
 
   // 值兼容性。
   let valuesCompatible: boolean | 'unknown' = 'unknown';
-  if (isNumeric(leftClaim.value) && isNumeric(rightClaim.value)) {
+  if (leftClaim.normalizedValue !== undefined && rightClaim.normalizedValue !== undefined) {
+    // 模型给出的规范可比值优先：时间/容量/金额已换算、开关已归一到 true/false、
+    // 枚举已规范 —— 「1 分钟」与「60 秒」在这里判为同一值，不再各写各的字符串。
+    valuesCompatible = String(leftClaim.normalizedValue).trim() === String(rightClaim.normalizedValue).trim();
+  } else if (isNumeric(leftClaim.value) && isNumeric(rightClaim.value)) {
     const leftNorm = normalizeClaimValue(leftClaim.value, leftClaim.unit);
     const rightNorm = normalizeClaimValue(rightClaim.value, rightClaim.unit);
     valuesCompatible = leftNorm.unit === rightNorm.unit && leftNorm.normalized === rightNorm.normalized;

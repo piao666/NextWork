@@ -7,9 +7,27 @@ import {
   KNOWLEDGE_AUDIT_PARSE_LIMITS,
   KnowledgeAuditErrorCode,
 } from '../../../shared/knowledgeAudit/constants';
-import { parseLocalDocument } from './localDocumentParser';
+import { parseLocalDocument, stripExportProvenance } from './localDocumentParser';
 
-describe('localDocumentParser', () => {
+describe('stripExportProvenance', () => {
+  test('removes the DingTalk export provenance line (url + last-updated date)', () => {
+    const raw = [
+      '> 钉钉原文：https://alidocs.dingtalk.com/i/nodes/abc　最后更新：2025-12-17',
+      '',
+      '# 正文标题',
+      '生产环境接口超时时间为60秒。',
+    ].join('\n');
+
+    const stripped = stripExportProvenance(raw);
+
+    expect(stripped).not.toContain('钉钉原文');
+    expect(stripped).not.toContain('最后更新');
+    expect(stripped).not.toContain('alidocs.dingtalk.com');
+    expect(stripped).toContain('生产环境接口超时时间为60秒');
+  });
+});
+
+describe('parseLocalDocument', () => {
   let tempDir: string;
 
   beforeEach(() => {

@@ -55,6 +55,35 @@ describe('normalizeClaimValue', () => {
   });
 });
 
+describe('judgeClaimPair — 规范值（normalized_value）', () => {
+  test('treats "1 分钟" and "60 秒" as the same fact via the canonical value', () => {
+    const left = claim({ value: 60, unit: '秒', normalizedValue: 60 });
+    const right = claim({ value: 1, unit: '分钟', normalizedValue: 60 });
+
+    const result = judgeClaimPair(side(left, 'a.md', 1000), side(right, 'b.md', 2000));
+
+    expect(result.relationType).toBe(KnowledgeRelationType.SameFact);
+  });
+
+  test('flags a real conflict through canonical values even when the units differ', () => {
+    const left = claim({ value: 60, unit: '秒', normalizedValue: 60 });
+    const right = claim({ value: 2, unit: '分钟', normalizedValue: 120 });
+
+    const result = judgeClaimPair(side(left, 'a.md', 1000), side(right, 'b.md', 2000));
+
+    expect(result.relationType).toBe(KnowledgeRelationType.Contradicts);
+  });
+
+  test('falls back to unit normalization when the canonical value is absent', () => {
+    const left = claim({ value: 60, unit: '秒' });
+    const right = claim({ value: 1, unit: '分钟' });
+
+    const result = judgeClaimPair(side(left, 'a.md', 1000), side(right, 'b.md', 2000));
+
+    expect(result.relationType).toBe(KnowledgeRelationType.SameFact);
+  });
+});
+
 describe('judgeClaimPair — 验收标准核心场景', () => {
   test('same subject/predicate/scope with different values → contradicts with high confidence', () => {
     const left = claim({ scope: ['生产环境'], value: 30, evidence: evidence('生产环境接口超时时间为30秒') });
