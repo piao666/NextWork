@@ -285,3 +285,56 @@ describe('server model run gate', () => {
     });
   });
 });
+
+describe('server model score passthrough (2026-11-12)', () => {
+  // getAllServerModelMetadata 是意图路由**唯一**的数据源
+  // （main.ts 的 setModelRoutingCatalogProvider）。它与 getServerModelMetadata
+  // 曾出现「单条查询带 9 个评分字段、列表查询不带」的漂移，后果是
+  // resolveModelDimensionScore 连 composite 回落都拿不到 → 维度链恒等 →
+  // 「按任务类别选模型」整条链路静默失效（nextclaw-electron 04f587cc 同案）。
+  // 这两条断言锁住列表侧的透传与两条查询口径一致。
+  const SCORED_MODEL = {
+    modelId: 'deepseek-v4-pro-0813',
+    modelName: 'DeepSeek V4 Pro',
+    provider: 'server',
+    apiFormat: 'openai',
+    group: '2',
+    score: 65.4,
+    scoreAg: 61.7,
+    scoreCo: 63.3,
+    scoreKn: 64.5,
+    scoreMa: 66.5,
+    scoreMm: 78,
+    scoreRe: 80.8,
+  };
+
+  test('getAllServerModelMetadata 透传全部 9 个评分字段', () => {
+    updateServerModelMetadata([SCORED_MODEL]);
+
+    const [entry] = getAllServerModelMetadata();
+    expect(entry).toMatchObject({
+      score: 65.4,
+      scoreAg: 61.7,
+      scoreCo: 63.3,
+      scoreKn: 64.5,
+      scoreMa: 66.5,
+      scoreMm: 78,
+      scoreRe: 80.8,
+      // 服务端未下发的维度保持「缺省」语义，不能变成 0 分。
+      scoreMl: undefined,
+      scoreIf: undefined,
+    });
+  });
+
+  test('列表与单条查询的评分口径一致', () => {
+    updateServerModelMetadata([SCORED_MODEL]);
+
+    const [listed] = getAllServerModelMetadata();
+    const single = evaluateServerModelRunGate(SCORED_MODEL.modelId);
+    expect(single.allowed).toBe(true);
+    if (!single.allowed) return;
+    expect(listed.score).toBe(single.metadata.score);
+    expect(listed.scoreRe).toBe(single.metadata.scoreRe);
+    expect(listed.scoreMa).toBe(single.metadata.scoreMa);
+  });
+});

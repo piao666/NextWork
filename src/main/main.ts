@@ -6177,6 +6177,15 @@ const fetchTextServerModelMetadata = async (): Promise<ServerModelMetadata[]> =>
       tags?: string[];
       supportsImage?: boolean;
       enabled?: number;
+      score?: unknown;
+      scoreAg?: unknown;
+      scoreCo?: unknown;
+      scoreRe?: unknown;
+      scoreMm?: unknown;
+      scoreKn?: unknown;
+      scoreMl?: unknown;
+      scoreIf?: unknown;
+      scoreMa?: unknown;
     }>;
   };
   console.log('[Auth:getModels] Response data:', JSON.stringify(rawData).slice(0, 500));
@@ -6198,6 +6207,20 @@ const fetchTextServerModelMetadata = async (): Promise<ServerModelMetadata[]> =>
         model.supportsImage === true,
         model.tags,
       ),
+      // 模型评分（2026-11-12 补，9 个字段）：与 mapPlatformModelRowsToMetadata /
+      // toServerModel 同款（nextclaw-electron 04f587cc 同源同修）。本函数的结果
+      // 同样经 updateServerModelMetadata 整体重建缓存，漏映射就会把已拉到的
+      // 评分洗掉。本函数仅映射了极少数能力字段（比另两条腿少得多），整体残缺
+      // 是既有问题，不在本次修复范围；这里只保证评分不再被它单独洗一次。
+      score: readFiniteNumber(model.score),
+      scoreAg: readFiniteNumber(model.scoreAg),
+      scoreCo: readFiniteNumber(model.scoreCo),
+      scoreRe: readFiniteNumber(model.scoreRe),
+      scoreMm: readFiniteNumber(model.scoreMm),
+      scoreKn: readFiniteNumber(model.scoreKn),
+      scoreMl: readFiniteNumber(model.scoreMl),
+      scoreIf: readFiniteNumber(model.scoreIf),
+      scoreMa: readFiniteNumber(model.scoreMa),
     }));
 };
 
@@ -10609,6 +10632,23 @@ if (!gotTheLock) {
           priceIndex: readFiniteNumber(model.priceIndex),
           sortOrder: readFiniteNumber(model.sortOrder),
           tags: Array.isArray(model.tags) ? model.tags.map(tag => String(tag)) : undefined,
+          // 模型评分（2026-11-12 补，9 个字段，nextclaw-electron 04f587cc 同源
+          // 同修）：本函数的结果经 updateServerModelMetadata 整体重建
+          // serverModelMetadataCache，而意图路由（intentModelRouting 的维度分
+          // 解析、coworkAutoFailover 的候选链排序）全部读那份缓存 —— 漏映射
+          // 等于把启动预热（走 mapPlatformModelRowsToMetadata，含这 9 字段）
+          // 辛苦拉到的评分洗成 undefined，每成功调一次 getModels 就洗一次。
+          // 见对接文档 §4.1：null 归一成 undefined（readFiniteNumber 对 null
+          // 返回 undefined）。
+          score: readFiniteNumber(model.score),
+          scoreAg: readFiniteNumber(model.scoreAg),
+          scoreCo: readFiniteNumber(model.scoreCo),
+          scoreRe: readFiniteNumber(model.scoreRe),
+          scoreMm: readFiniteNumber(model.scoreMm),
+          scoreKn: readFiniteNumber(model.scoreKn),
+          scoreMl: readFiniteNumber(model.scoreMl),
+          scoreIf: readFiniteNumber(model.scoreIf),
+          scoreMa: readFiniteNumber(model.scoreMa),
         };
       };
 
