@@ -1123,6 +1123,12 @@ const AssistantTurnBlock: React.FC<{
     // —— 主进程落的暂停通知改带 metadata.error（走 warning 组件），卡片与其它
     // 失败判词一样按错误样式渲染（原先 2026-11-07 的 isLegacyCronPausedErrorMessage
     // 退灰例外随这次拍板一并撤掉）。
+    //
+    // 同日再拍板（用户原话「上下文对话报错，这块从红色，改成默认的灰色」）：这张
+    // 系统消息卡的**文字与图标**一律用 `text-secondary`（浅色 #6B7280 / 深色
+    // #8B8FA3，走主题 token 不写死 hex），不再走红色。styledAsError 判据保留，
+    // 只决定挂哪颗图标（错误叉 / 绿勾 / 提示感叹号）—— 失败与中性通知的区分
+    // 交给图标形状和输入框上方的 warning 条，不再靠红字。
     const styledAsError = isCoworkErrorBearingMessage(message);
     // 429/限流是 errorDetail 里的硬证据：文案或 key 说是余额不足也不认，
     // 交给下面的系统消息渲染走限流那条路（2026-08-10 起由测试钉住）。
@@ -1155,7 +1161,7 @@ const AssistantTurnBlock: React.FC<{
         <div className="flex items-center gap-2">
           {styledAsError
             ? <i
-              className="iconfont icon-ico_error flex-shrink-0 text-[16px] text-red-500"
+              className="iconfont icon-ico_error flex-shrink-0 text-[16px] text-secondary"
               style={{ lineHeight: 1 }}
               aria-hidden="true"
             />
@@ -1171,16 +1177,13 @@ const AssistantTurnBlock: React.FC<{
                 aria-hidden="true"
               />
           }
-          {/* 报错文案走红字，与模型选择器下面的 agentModelInvalidHint 一致
-              （2026-09-22 用户要求两处错误提示表现统一）。非错误的 system 消息
-              保持原来的次要文字色；CONVERSATION_ONLY 那几条失败判词照错误样式
-              （见上方 styledAsError 的注释）。 */}
-          <div className={`min-w-0 text-xs ${styledAsError ? 'text-red-500' : 'text-secondary'}`}>
+          {/* 2026-11-12 用户拍板：报错卡的文字与图标统一退成 `text-secondary`
+              （浅色 #6B7280），不再走红字。此前 2026-09-22 曾要求「与模型选择器
+              下面的 agentModelInvalidHint 一致」，那条红字要求随之作废。 */}
+          <div className="min-w-0 text-xs text-secondary">
             <MarkdownContent
               content={content}
-              className={`!text-xs !leading-5 [&_a]:!text-primary [&_p]:!my-0 [&_p]:!leading-5 ${
-                styledAsError ? '[&_p]:!text-red-500' : '[&_p]:!text-secondary'
-              }`}
+              className="!text-xs !leading-5 [&_a]:!text-primary [&_p]:!my-0 [&_p]:!leading-5 [&_p]:!text-secondary"
               resolveLocalFilePath={resolveLocalFilePath}
               showRevealInFolderAction
             />

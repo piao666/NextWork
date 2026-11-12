@@ -356,7 +356,10 @@ test('error-bearing system messages render the error style even when they carry 
   for (const msg of [mk('err-with-copy', copy), mk('err-empty', '')]) {
     const html = render(msg);
     expect(html).toContain('icon-ico_error');
-    expect(html).toContain('text-red-500');
+    // 2026-11-12 用户拍板「这块从红色，改成默认的灰色」：图标与文字统一
+    // text-secondary（浅色 #6B7280），不再走红。
+    expect(html).toContain('text-secondary');
+    expect(html).not.toContain('text-red-500');
     expect(html).not.toContain('icon-NC_icon_tishiL');
     expect(html).not.toContain('icon-NC_icon_tianjiawancheng');
   }
@@ -403,14 +406,16 @@ test('rate-limit exhausted notice renders the error style in the conversation fl
   }));
 
   expect(html).toContain('icon-ico_error');
-  expect(html).toContain('text-red-500');
+  expect(html).toContain('text-secondary');
+  expect(html).not.toContain('text-red-500');
   expect(html).not.toContain('icon-NC_icon_tishiL');
 });
 
 // 2026-11-12 用户拍板翻案（原话「我要求这块的报错走 warning」）：「操作者停用
 // 任务」那一轮不再退灰 —— 主进程落的暂停通知改带 metadata.error（走输入框上方的
-// warning 组件），对话流里的卡片与其它失败判词一样按红卡渲染。
-// 对照上面那条限流用例：conversation-only 的失败判词与暂停现在同一种样式。
+// warning 组件），对话流里的卡片与其它失败判词一样按错误样式渲染。
+// 对照上面那条限流用例：conversation-only 的失败判词与暂停现在同一种样式
+//（颜色同档 text-secondary，只靠图标形状区分）。
 test('paused-run notices render the error style, same as other failure verdicts', () => {
   const copy = i18nService.t('coworkErrorCronRunDisabledByOperator');
   const pausedNotice: CoworkMessage = {
@@ -426,7 +431,8 @@ test('paused-run notices render the error style, same as other failure verdicts'
   }));
 
   expect(html).toContain('icon-ico_error');
-  expect(html).toContain('text-red-500');
+  expect(html).toContain('text-secondary');
+  expect(html).not.toContain('text-red-500');
   expect(html).not.toContain('icon-NC_icon_tishiL');
   expect(html).toContain(copy);
 });
