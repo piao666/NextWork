@@ -450,6 +450,44 @@ test('fixThinkingBudgetConstraintInBuffer lowers thinking_budget when it equals 
   });
 });
 
+test('fixThinkingBudgetConstraintInBuffer injects thinking_budget when body omits it (gateway injected budget overshoots max)', () => {
+  // 2026-11-12 现场（诊断包 e533d1f0，kimi-k2.6）：请求体只有
+  // max_completion_tokens=16384，thinking_budget=32768 是 NewAPI 网关注入的
+  // —— 修复必须允许 body 缺字段，缺失即注入 max - 1。
+  const body = Buffer.from(JSON.stringify({
+    model: 'kimi-k2.6',
+    max_completion_tokens: 16384,
+    reasoning_effort: 'medium',
+  }));
+
+  const result = testUtils.fixThinkingBudgetConstraintInBuffer(
+    body,
+    '400 <400> ***.***.InvalidParameter: max_completion_tokens [16384] must be greater than thinking_budget [32768]',
+  );
+
+  expect(result.changed).toBe(true);
+  expect(result.adjustedThinkingBudget).toBe(16383);
+  expect(JSON.parse(result.body.toString('utf8'))).toMatchObject({
+    model: 'kimi-k2.6',
+    max_completion_tokens: 16384,
+    thinking_budget: 16383,
+  });
+});
+
+test('fixThinkingBudgetConstraintInBuffer leaves missing-thinking_budget bodies unchanged when max is 1', () => {
+  const body = Buffer.from(JSON.stringify({
+    model: 'kimi-k2.6',
+    max_completion_tokens: 1,
+  }));
+
+  const result = testUtils.fixThinkingBudgetConstraintInBuffer(
+    body,
+    '400 <400> InvalidParameter: max_completion_tokens [1] must be greater than thinking_budget [32768]',
+  );
+
+  expect(result.changed).toBe(false);
+});
+
 test('fixThinkingBudgetConstraintInBuffer leaves unrelated errors unchanged', () => {
   const body = Buffer.from(JSON.stringify({
     model: 'qwen3.6-flash',

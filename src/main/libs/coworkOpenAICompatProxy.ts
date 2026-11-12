@@ -1131,13 +1131,26 @@ function fixThinkingBudgetConstraint(
   if (
     maxCompletionTokens === null
     || !Number.isFinite(maxCompletionTokens)
-    || thinkingBudget === null
-    || !Number.isFinite(thinkingBudget)
   ) {
     return { changed: false };
   }
 
   const normalizedMaxCompletionTokens = Math.max(1, Math.floor(maxCompletionTokens));
+
+  // 2026-11-12 现场（诊断包 e533d1f0，kimi-k2.6）：body 里根本没有
+  // thinking_budget —— 32768 是 NewAPI 网关按 reasoning 档位注入的，注入值
+  // 反超 max_completion_tokens（16384）直接 400。缺失即显式注入 max - 1，
+  // 与 openclawTokenProxy.fixThinkingBudgetConstraintInBuffer 的同族修复保持
+  // 一致。
+  if (thinkingBudget === null || !Number.isFinite(thinkingBudget)) {
+    if (normalizedMaxCompletionTokens > 1) {
+      const injectedThinkingBudget = normalizedMaxCompletionTokens - 1;
+      openAIRequest.thinking_budget = injectedThinkingBudget;
+      return { changed: true, adjustedThinkingBudget: injectedThinkingBudget };
+    }
+    return { changed: false };
+  }
+
   const normalizedThinkingBudget = Math.max(0, Math.floor(thinkingBudget));
 
   if (normalizedMaxCompletionTokens > normalizedThinkingBudget) {

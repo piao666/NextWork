@@ -754,6 +754,15 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       dumpUpstreamRejectedRequestBody(requestBody, upstreamUrl, result.status);
     }
 
+    // 2026-11-12 现场（诊断包 e533d1f0，kimi-k2.6）：NewAPI 对流式请求连 400
+    // 错误响应都套 text/event-stream 的 content-type —— isStream=true 让下面的
+    // thinking_budget 修复分支整段跳过，400 原样透给引擎。错误体很小（实测
+    // 215 字节，完整 JSON），先读干成 Buffer 再走同一套修复判定；读干失败就
+    // 维持原样（交给后续透传），只对 status===400 生效，正常流响应不受影响。
+    if (isNewAPI && result.status === 400 && result.isStream && !Buffer.isBuffer(result.body)) {
+      result = await drainUpstreamErrorStreamBody(result);
+    }
+
     if (isNewAPI && result.status === 400 && !result.isStream && Buffer.isBuffer(result.body)) {
       const firstErrorMessage = extractErrorMessageFromBody(result.body);
       const thinkingBudgetFixResult = fixThinkingBudgetConstraintInBuffer(requestBody, firstErrorMessage);
@@ -1002,6 +1011,48 @@ function extractErrorMessageFromBody(body: Buffer): string {
   return body.toString('utf8');
 }
 
+/**
+ * 把流式 400 错误响应读干成 Buffer，供 thinking_budget 修复分支统一处理。
+ * 只用于错误响应（体积极小）；读干失败时原样返回，由后续管道透传兜底。
+ */
+async function drainUpstreamErrorStreamBody(result: UpstreamResult): Promise<UpstreamResult> {
+  const chunks: Buffer[] = [];
+  try {
+    if (isNodeReadableStream(result.body)) {
+      await new Promise<void>((resolve, reject) => {
+        const stream = result.body as NodeJS.ReadableStream;
+        stream.on('data', (chunk: Buffer | Uint8Array | string) => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        });
+        stream.on('end', () => resolve());
+        stream.on('error', reject);
+      });
+    } else {
+      const reader = (result.body as unknown as ReadableStream<Uint8Array>).getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(Buffer.from(value));
+      }
+    }
+  } catch (err) {
+    console.error('[OpenClawTokenProxy] failed to drain 400 stream body for thinking-budget fix', err);
+    return result;
+  }
+
+  const body = Buffer.concat(chunks);
+  if (body.length === 0) {
+    return result;
+  }
+
+  return {
+    status: result.status,
+    headers: result.headers,
+    body,
+    isStream: false,
+  };
+}
+
 function fixThinkingBudgetConstraintInBuffer(
   body: Buffer,
   errorMessage: string,
@@ -1038,13 +1089,33 @@ function fixThinkingBudgetConstraintInBuffer(
     if (
       maxCompletionTokens === null
       || !Number.isFinite(maxCompletionTokens)
-      || thinkingBudget === null
-      || !Number.isFinite(thinkingBudget)
     ) {
       return { changed: false, body };
     }
 
     const normalizedMaxCompletionTokens = Math.max(1, Math.floor(maxCompletionTokens));
+
+    // 2026-11-12 现场（诊断包 e533d1f0，kimi-k2.6）：body 里根本没有
+    // thinking_budget —— 32768 是 NewAPI 网关按 reasoning 档位替我们注入的，
+    // 注入值反超 max_completion_tokens（16384）直接 400。缺失即显式注入
+    // max - 1：网关尊重 body 里的显式值，带上后冲突即消；若网关哪天改成
+    // 无条件覆盖，重试仍会 400，行为退化为透传（交给上层换模型兜底），不变差。
+    if (
+      thinkingBudget === null
+      || !Number.isFinite(thinkingBudget)
+    ) {
+      if (normalizedMaxCompletionTokens > 1) {
+        const injectedThinkingBudget = normalizedMaxCompletionTokens - 1;
+        parsed.thinking_budget = injectedThinkingBudget;
+        return {
+          changed: true,
+          body: Buffer.from(JSON.stringify(parsed)),
+          adjustedThinkingBudget: injectedThinkingBudget,
+        };
+      }
+      return { changed: false, body };
+    }
+
     const normalizedThinkingBudget = Math.max(0, Math.floor(thinkingBudget));
 
     if (normalizedMaxCompletionTokens > normalizedThinkingBudget) {
