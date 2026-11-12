@@ -857,6 +857,115 @@ describe('registerScheduledTaskHandlers', () => {
     }));
   });
 
+  /**
+   * 2026-11-12 现场（job d8803219「儿歌分享1」，16:00 轮未投递）：表单保存不带
+   * accountId（微信单实例渠道），归一化里 gateway hints 从**换绑前死账号的残留
+   * 会话**把 accountId 洗回 job——前置对账对空 accountId 放行，注入之后此前
+   * 无人复核。落库的死账号由引擎自主调度投递（weixin not configured +
+   * delivery-recovery 拒盲重放），那一轮永久丢失。注入后必须复核。
+   */
+  test('rebinds a dead accountId that gateway hints injected into the saved task', async () => {
+    // 活账号索引：57bf… 在册；死账号 deadbeef… 已被换绑清理。
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'weixin-rebind-hint-'));
+    fs.mkdirSync(path.join(stateDir, 'openclaw-weixin', 'accounts'), { recursive: true });
+    fs.writeFileSync(
+      path.join(stateDir, 'openclaw-weixin', 'accounts.json'),
+      JSON.stringify(['57bf1451bd53-im-bot']),
+      'utf-8',
+    );
+    fs.writeFileSync(
+      path.join(stateDir, 'openclaw-weixin', 'accounts', '57bf1451bd53-im-bot.json'),
+      JSON.stringify({ token: 't', userId: 'WxId_ZhangSan@im.wechat' }),
+      'utf-8',
+    );
+
+    // gateway sessions.list 里该 peer 名下只剩死账号的残留会话（活账号名下
+    // 的会话尚未建立）——hints 据此注入 accountId: deadbeef-im-bot。
+    const request = vi.fn(async () => ({
+      sessions: [
+        {
+          updatedAt: 2_000,
+          lastChannel: 'openclaw-weixin',
+          lastTo: 'WxId_ZhangSan@im.wechat',
+          lastAccountId: 'deadbeef0000-im-bot',
+        },
+      ],
+    }));
+    const { cronJobService, deps } = makeDeps(OpenClawEnginePhase.Running, {
+      gatewayClient: { request },
+    });
+    registerScheduledTaskHandlers({
+      ...deps,
+      getOpenClawEngineStateDir: () => stateDir,
+    });
+
+    const handler = registeredHandlers.get(ScheduledTaskIpc.Update);
+    await handler?.(undefined, 'job-1', {
+      name: 'weixin report',
+      enabled: true,
+      schedule: { kind: 'cron', expr: '0 9 * * *' },
+      payload: { kind: PayloadKind.AgentTurn, message: 'hi' },
+      delivery: {
+        mode: DeliveryMode.Announce,
+        channel: 'openclaw-weixin',
+        to: 'wxid_zhangsan@im.wechat',
+        // 刻意不带 accountId：表单正常保存形态。
+      },
+    });
+
+    expect(cronJobService.updateJob).toHaveBeenCalledWith('job-1', expect.objectContaining({
+      delivery: expect.objectContaining({
+        mode: DeliveryMode.Announce,
+        channel: 'openclaw-weixin',
+        accountId: '57bf1451bd53-im-bot',
+      }),
+    }));
+  });
+
+  test('keeps a live accountId that gateway hints injected into the saved task', async () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'weixin-hint-live-'));
+    fs.mkdirSync(path.join(stateDir, 'openclaw-weixin', 'accounts'), { recursive: true });
+    fs.writeFileSync(
+      path.join(stateDir, 'openclaw-weixin', 'accounts.json'),
+      JSON.stringify(['57bf1451bd53-im-bot']),
+      'utf-8',
+    );
+
+    const request = vi.fn(async () => ({
+      sessions: [
+        {
+          updatedAt: 2_000,
+          lastChannel: 'openclaw-weixin',
+          lastTo: 'WxId_ZhangSan@im.wechat',
+          lastAccountId: '57bf1451bd53-im-bot',
+        },
+      ],
+    }));
+    const { cronJobService, deps } = makeDeps(OpenClawEnginePhase.Running, {
+      gatewayClient: { request },
+    });
+    registerScheduledTaskHandlers({
+      ...deps,
+      getOpenClawEngineStateDir: () => stateDir,
+    });
+
+    const handler = registeredHandlers.get(ScheduledTaskIpc.Update);
+    await handler?.(undefined, 'job-1', {
+      name: 'weixin report',
+      enabled: true,
+      schedule: { kind: 'cron', expr: '0 9 * * *' },
+      payload: { kind: PayloadKind.AgentTurn, message: 'hi' },
+      delivery: {
+        mode: DeliveryMode.Announce,
+        channel: 'openclaw-weixin',
+        to: 'wxid_zhangsan@im.wechat',
+      },
+    });
+
+    const input = cronJobService.updateJob.mock.calls[0][1] as { delivery: Record<string, unknown> };
+    expect(input.delivery.accountId).toBe('57bf1451bd53-im-bot');
+  });
+
   test('leaves a live weixin delivery account alone when saving the task', async () => {
     const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'weixin-rebind-live-'));
     fs.mkdirSync(path.join(stateDir, 'openclaw-weixin', 'accounts'), { recursive: true });

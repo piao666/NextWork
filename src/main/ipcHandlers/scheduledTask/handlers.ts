@@ -436,6 +436,51 @@ function readWeixinAccountUserId(stateDir: string, accountId: string): string | 
 }
 
 /**
+ * gateway hints 注入之后的换绑复核（2026-11-12 现场，job d8803219「儿歌分享1」，
+ * 16:00 轮未投递）：
+ *
+ * 表单保存可以不带 accountId（微信单实例渠道选渠道时 channel.accountId 为
+ * undefined、选会话只设 notifyTo）。归一化入口的前置对账
+ * （repairWeixinReboundDeliveryAccount）对空 accountId 直接放行，随后
+ * restoreAnnounceDeliveryHintsFromGateway 的 `!delivery.accountId && hints.accountId`
+ * 分支把 gateway 会话里的 lastAccountId 填进空缺——但 gateway sessions.list 里
+ * 该 peer 名下可能只剩**换绑前死账号**的残留会话（活账号名下的会话还没建），
+ * hints 就把死账号洗回 job。之后到点运行是引擎自主调度的（客户端不在链路上，
+ * 见 downgradeJobsWithMissingDeliveryChannels 的注释），
+ * `sendWeixinOutbound: account not configured` + delivery-recovery 拒绝盲重放
+ * = 这一轮投递永久丢失，直到下一次人工保存/详情/手动运行触发 migrate 才自愈。
+ *
+ * 所以对账不能只跑在注入之前：hints 填完 accountId 后必须再复核一次，
+ * 死账号当场换到活账号。判据复用 repairWeixinReboundDeliveryAccount（索引里
+ * 查不到 = 死账号；userId 匹配 / 唯一账号才换），账号活着或判不了就原样不动。
+ */
+function recheckWeixinReboundAfterGatewayHints(
+  normalizedInput: Record<string, any>,
+  deps: Pick<ScheduledTaskHandlerDeps, 'getOpenClawEngineStateDir'>,
+): void {
+  const delivery = normalizedInput?.delivery;
+  if (
+    !(delivery && delivery.mode === STDeliveryMode.Announce) ||
+    typeof delivery.accountId !== 'string' ||
+    !delivery.accountId.trim()
+  ) {
+    return;
+  }
+  const rebound = repairWeixinReboundDeliveryAccount(delivery, deps);
+  if (rebound && rebound.accountId !== delivery.accountId) {
+    console.log(
+      '[ScheduledTask] rebound weixin delivery account after gateway hint injection:',
+      JSON.stringify({
+        from: delivery.accountId,
+        to: rebound.accountId,
+        deliveryTo: rebound.to,
+      }),
+    );
+    normalizedInput.delivery = rebound;
+  }
+}
+
+/**
  * BUG-008（2026-11-03）：判定分两级，先账号级后平台级。
  *
  * 账号级（新增）：job 的 delivery 绑了 accountId 时，反查该 key 是否还有
@@ -896,6 +941,10 @@ async function applyAnnounceDeliveryNormalization(
   const context = applyLocalAnnounceDeliveryNormalization(normalizedInput, deps);
   if (!context) return;
   await restoreAnnounceDeliveryHintsFromGateway(normalizedInput, context, deps);
+  // hints 填进来的 accountId 可能是换绑前死账号的残留（见
+  // recheckWeixinReboundAfterGatewayHints 的现场注释）：注入之后必须复核，
+  // 否则死账号落库，到点轮由引擎自主投递，客户端再无对账时机。
+  recheckWeixinReboundAfterGatewayHints(normalizedInput, deps);
   await primeAnnounceReplyRoute(context, deps);
 }
 
