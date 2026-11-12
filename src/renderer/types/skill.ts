@@ -22,6 +22,10 @@ export interface Skill {
   marketplaceId?: string;
   /** 市场来源绑定：当初用的下载地址（含唯一时间戳前缀），身份匹配最可靠的一路。 */
   sourceUrl?: string;
+  /** 11-12 技能静态加密：true = 磁盘 SKILL.md 为 OCENC1 密文（prompt 恒为占位文案）。 */
+  encrypted?: boolean;
+  /** 解密失败原因（本机缺钥/AAD 失配）——锁定态提示用；正常解密时无此字段。 */
+  lockedReason?: string;
 }
 
 export type LocalizedText = { en: string; zh: string };

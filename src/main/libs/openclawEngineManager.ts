@@ -20,6 +20,7 @@ import type { NextworkAppProfile } from '../../shared/runtimeEnvironment';
 import { APP_PROFILE } from '../appConstants';
 import { configureGatewayConnectionDiagnostics } from './agentEngine/gatewayConnectionDiagnostics';
 import { appendSkillNodeLibsToEnv, ensureElectronNodeShim, getElectronNodeRuntimePath, getSkillsRoot } from './coworkUtil';
+import { writeSkillDecryptKeyfile } from '../skills/skillCrypto';
 import { injectDwsBinDirToPath } from './dingtalkDwsInstall';
 import {
   formatGatewayLogDateKey,
@@ -1424,6 +1425,11 @@ export class OpenClawEngineManager extends EventEmitter {
     // 谁先拉起引擎都不会 fork 出一个拿不到 `${VAR}` 值的网关，随后的配置同步
     // 也就不会因 envChanged 把这个刚起来的进程整杀重启。
     this.refreshSecretEnvVarsFromProvider();
+
+    // 11-12 技能静态加密：每次 spawn 前幂等写一次性 keyfile（含崩溃 respawn——
+    // 新进程首次技能加载也有钥；引擎读完即删，陈旧文件被本次写入直接覆盖）。
+    // 密钥永不进 env（§4.3 卫生条款），不进子进程继承、不进 env 摘要日志。
+    writeSkillDecryptKeyfile(this.stateDir);
 
     this.setStatus({
       phase: 'starting',

@@ -24,7 +24,17 @@ import { SqliteStore } from '../sqliteStore';
 import { resolveBundledSkillsRoot } from './bundledSkillsRoot';
 import { isArkApiKeyAvailableForEngine, isSkillHiddenFromModel } from './mediaSkillVisibility';
 import { type SkillCatalogEntry, writeSkillCatalog } from './skillCatalog';
+import { masterKeyAsKeyring, ensureSkillMasterKey, readSkillMarkdownForApp } from './skillCrypto';
+import {
+  encryptSkillDirInPlace,
+  isEncryptedSkillBytes,
+  isEncryptedSkillFileSync,
+  readSkillMarkdownWithKeys,
+} from './skillSeal';
 import { readSkillWatchSnapshot, type SkillWatchSnapshot } from './skillWatchSnapshot';
+
+/** 加密技能的 prompt 占位(非空——自动路由目录按 prompt 真值过滤,空占位会让技能静默退目录)。 */
+const ENCRYPTED_SKILL_PROMPT_PLACEHOLDER = '该技能已加密，内容受保护，不支持查看。';
 
 /**
  * Resolve the user's login shell PATH on macOS/Linux.
@@ -582,6 +592,13 @@ export type SkillRecord = {
   marketplaceId?: string;
   /** 市场来源绑定：当初用的下载地址（含唯一时间戳前缀），身份匹配最可靠的一路。 */
   sourceUrl?: string;
+  /**
+   * 11-12 技能静态加密： true = 磁盘上的 SKILL.md 是 OCENC1 密文。元数据（name/description
+   * 等）已用本机主钥解密读取；prompt 恒为占位文案（加密技能正文不下发渲染层）。
+   */
+  encrypted?: boolean;
+  /** 解密失败原因（本机缺钥/AAD 失配）——锁定态 UI 提示用；正常解密时无此字段。 */
+  lockedReason?: string;
 };
 
 /**
@@ -692,6 +709,12 @@ export interface EmailSkillAccountsConfig {
 type SkillDefaultConfig = {
   order?: number;
   enabled?: boolean;
+  /**
+   * 11-12 技能静态加密标记: true = 该技能按加密技能管理(磁盘 SKILL.md 为 OCENC1 密文)。
+   * 市场密文包装机装毕写入;存量标记在卸载后保留(重装照标记重加密)。
+   * 键漂移防护: 读取方按 skillKey 命中失败时按目录 basename 二次回退(升级改 name 不丢标记)。
+   */
+  encrypted?: boolean;
 };
 
 type SkillsConfig = {
@@ -839,7 +862,7 @@ const canonicalSkillKey = (name: string, fallbackId: string): string => {
 };
 
 const normalizeSkillIdentity = canonicalSkillKey;
-type BundledSkillState = Record<string, { fingerprint: string }>;
+type BundledSkillState = Record<string, { fingerprint: string; encryptedFingerprint?: string }>;
 const REPOSITORY_MANAGED_IGNORED_FILES = new Set(['.env', 'accounts.json']);
 
 
@@ -1027,7 +1050,8 @@ const retainManagedSkillAfterRefreshFailure = async (
 ): Promise<void> => {
   const previous = previousState[skillKey];
   if (!previous || !fs.existsSync(targetDir)
-    || (await fingerprintSkillDirectoryAsync(targetDir)) !== previous.fingerprint) return;
+    // 11-12 双轨:加密技能的部署副本是密文,比对状态里的密文指纹(终检落点之一)。
+    || (await fingerprintSkillDirectoryAsync(targetDir)) !== (previous.encryptedFingerprint ?? previous.fingerprint)) return;
   nextState[skillKey] = previous;
   managedIds.add(skillKey);
 };
@@ -1055,7 +1079,11 @@ const selectUpgradeCandidate = (skillDirs: readonly string[], targetSkillKey: st
 const readSkillDirIdentity = (skillDir: string): { id: string; skillKey: string } => {
   const id = path.basename(skillDir);
   try {
-    const raw = fs.readFileSync(path.join(skillDir, SKILL_FILE_NAME), 'utf8');
+    // 11-12:统一解密读——密钥缺失/解密失败返回 null,退回目录名(与原 catch 语义一致)。
+    const raw = readSkillMarkdownForApp(skillDir);
+    if (raw === null) {
+      return { id, skillKey: id };
+    }
     const { frontmatter } = parseFrontmatter(raw);
     const skillKey = String(frontmatter.name || '').trim() || id;
     return { id, skillKey };
@@ -1072,7 +1100,11 @@ const readSkillDirIdentity = (skillDir: string): { id: string; skillKey: string 
  */
 const readSkillDirVersionForLog = (skillDir: string): string => {
   try {
-    const raw = fs.readFileSync(path.join(skillDir, SKILL_FILE_NAME), 'utf8');
+    // 11-12:统一解密读;不可读密文与旧 catch 同口径报 'unreadable'。
+    const raw = readSkillMarkdownForApp(skillDir);
+    if (raw === null) {
+      return 'unreadable';
+    }
     const { frontmatter } = parseFrontmatter(raw);
     const meta = frontmatter.metadata as Record<string, unknown> | undefined;
     const version = frontmatter.version ?? meta?.version;
@@ -1134,7 +1166,11 @@ const isLegacyOpenClawBundledCopy = (targetDir: string, sourceDir: string): bool
     || fs.existsSync(path.join(targetDir, SKILL_RUNTIME_METADATA_FILE))
     || fs.existsSync(path.join(targetDir, '_meta.json'))) return false;
   try {
-    const raw = fs.readFileSync(path.join(targetDir, SKILL_FILE_NAME), 'utf8');
+    // 11-12:统一解密读——加密旧副本在缺钥时与解析失败同口径返回 false。
+    const raw = readSkillMarkdownForApp(targetDir);
+    if (raw === null) {
+      return false;
+    }
     const { frontmatter } = parseFrontmatter(raw);
     const metadata = frontmatter.metadata;
     return Boolean(metadata && typeof metadata === 'object' && 'openclaw' in metadata);
@@ -2494,11 +2530,13 @@ export class SkillManager {
 
       const bundledSkillDirs = listSkillDirs(bundledRoot);
       console.log('[skills] syncBundledSkillsToUserData: found', bundledSkillDirs.length, 'bundled skills');
+      // 11-12:加密标记的用户侧口径(仓库源标记在 bundledDefaults;市场/运维标记在用户根)。
+      const userDefaults = this.loadSkillsDefaults([userRoot]);
       // 阶段 1（并发）：判定每个技能是跳过、已是最新、还是要拷贝。全是读操作
       // （指纹遍历 + `where` 探测），互不依赖 —— 见 mapWithConcurrency 注释。
       type RepositorySkillDecision =
         | { kind: 'skip' }
-        | { kind: 'unchanged'; id: string; fingerprint: string }
+        | { kind: 'unchanged'; id: string; fingerprint: string; encryptedFingerprint?: string }
         | {
           kind: 'copy';
           id: string;
@@ -2506,6 +2544,7 @@ export class SkillManager {
           targetDir: string;
           targetExists: boolean;
           fingerprint: string;
+          encrypted?: boolean;
         };
       const decisions = await mapWithConcurrency(
         bundledSkillDirs,
@@ -2529,10 +2568,19 @@ export class SkillManager {
           const targetFingerprint = targetExists
             ? await fingerprintSkillDirectoryAsync(targetDir, REPOSITORY_MANAGED_IGNORED_FILES)
             : null;
-          if (targetFingerprint === sourceFingerprint) {
+          const encryptedMarked =
+            bundledDefaults?.[id]?.encrypted === true || userDefaults[id]?.encrypted === true;
+          if (encryptedMarked) {
+            // 11-12 双轨(终检-1):加密技能的部署副本是密文,与源明文指纹永不等——
+            // 改比状态里的密文指纹,否则每启动重物化、nonce 每次随机→引擎反复重扫。
+            const expectedEncrypted = previousState[id]?.encryptedFingerprint;
+            if (expectedEncrypted && targetFingerprint === expectedEncrypted) {
+              return { kind: 'unchanged', id, fingerprint: sourceFingerprint, encryptedFingerprint: expectedEncrypted };
+            }
+          } else if (targetFingerprint === sourceFingerprint) {
             return { kind: 'unchanged', id, fingerprint: sourceFingerprint };
           }
-          return { kind: 'copy', id, dir, targetDir, targetExists, fingerprint: sourceFingerprint };
+          return { kind: 'copy', id, dir, targetDir, targetExists, fingerprint: sourceFingerprint, encrypted: encryptedMarked };
         },
       );
 
@@ -2540,7 +2588,9 @@ export class SkillManager {
       for (const decision of decisions) {
         if (decision.kind === 'skip') continue;
         if (decision.kind === 'unchanged') {
-          nextState[decision.id] = { fingerprint: decision.fingerprint };
+          nextState[decision.id] = decision.encryptedFingerprint
+            ? { fingerprint: decision.fingerprint, encryptedFingerprint: decision.encryptedFingerprint }
+            : { fingerprint: decision.fingerprint };
           continue;
         }
         const { id, dir, targetDir, targetExists, fingerprint: sourceFingerprint } = decision;
@@ -2582,6 +2632,13 @@ export class SkillManager {
           if (accountsBackup !== null) {
             fs.writeFileSync(path.join(stagingDir, 'accounts.json'), accountsBackup);
           }
+          // 11-12:标记加密的技能在 staging 上密封(AAD=最终落位目录名),rename 落位后
+          // 即为密文;仓库源保持明文真源。密文指纹在 rename 前算好(与落位内容一致)。
+          let encryptedFingerprint: string | undefined;
+          if (decision.encrypted) {
+            this.encryptStagedSkillDirForTarget(stagingDir, targetDir);
+            encryptedFingerprint = await fingerprintSkillDirectoryAsync(stagingDir, REPOSITORY_MANAGED_IGNORED_FILES);
+          }
           if (targetExists) {
             await fs.promises.rename(targetDir, backupDir);
           }
@@ -2594,7 +2651,9 @@ export class SkillManager {
             throw error;
           }
           await fs.promises.rm(backupDir, { recursive: true, force: true });
-          nextState[id] = { fingerprint: sourceFingerprint };
+          nextState[id] = encryptedFingerprint
+            ? { fingerprint: sourceFingerprint, encryptedFingerprint }
+            : { fingerprint: sourceFingerprint };
 
           console.log(`[skills] syncBundledSkillsToUserData: copied "${id}" successfully`);
           if (shouldRepair) {
@@ -2606,9 +2665,10 @@ export class SkillManager {
             await fs.promises.rename(backupDir, targetDir).catch((): undefined => undefined);
           }
           if (fs.existsSync(targetDir)) {
-            nextState[id] = {
-              fingerprint: await fingerprintSkillDirectoryAsync(targetDir, REPOSITORY_MANAGED_IGNORED_FILES),
-            };
+            const fallbackFingerprint = await fingerprintSkillDirectoryAsync(targetDir, REPOSITORY_MANAGED_IGNORED_FILES);
+            nextState[id] = decision.encrypted
+              ? { fingerprint: sourceFingerprint, encryptedFingerprint: fallbackFingerprint }
+              : { fingerprint: fallbackFingerprint };
           }
           console.warn(`[skills] Failed to sync bundled skill "${id}":`, error);
         }
@@ -2619,7 +2679,8 @@ export class SkillManager {
         const targetDir = path.join(userRoot, id);
         if (
           fs.existsSync(targetDir)
-          && (await fingerprintSkillDirectoryAsync(targetDir, REPOSITORY_MANAGED_IGNORED_FILES)) === managed.fingerprint
+          // 11-12 双轨:加密副本按密文指纹判过期(密文≠源明文,否则永不清理)。
+          && (await fingerprintSkillDirectoryAsync(targetDir, REPOSITORY_MANAGED_IGNORED_FILES)) === (managed.encryptedFingerprint ?? managed.fingerprint)
         ) {
           await fs.promises.rm(targetDir, { recursive: true, force: true });
           console.log(`[skills] Removed obsolete repository-managed skill "${id}"`);
@@ -2672,7 +2733,7 @@ export class SkillManager {
     type OpenClawSkillDecision =
       | { kind: 'skip' }
       | { kind: 'remove-legacy'; skillKey: string; targetDir: string }
-      | { kind: 'unchanged'; skillKey: string; fingerprint: string }
+      | { kind: 'unchanged'; skillKey: string; fingerprint: string; encryptedFingerprint?: string }
       | {
         kind: 'materialize';
         skillKey: string;
@@ -2680,6 +2741,7 @@ export class SkillManager {
         targetDir: string;
         targetFingerprint: string | null;
         fingerprint: string;
+        encrypted?: boolean;
       };
     const decisions = await mapWithConcurrency(
       listSkillDirs(sourceRoot),
@@ -2717,10 +2779,28 @@ export class SkillManager {
         const targetFingerprint = fs.existsSync(targetDir)
           ? await fingerprintSkillDirectoryAsync(targetDir)
           : null;
-        const targetIsManagedAndUnchanged = previousState[skillKey]?.fingerprint === targetFingerprint;
+        // 11-12 双轨(终检-1):加密技能的部署副本是密文——unchanged 改比
+        // 「状态密文指纹 == 落地指纹 && 状态明文指纹 == 源指纹」,源等值合取只在
+        // 明文分支保留;否则双条件永假,每启动重物化、nonce 每次变→引擎反复重扫。
+        const encryptedMarked = defaults[skillKey]?.encrypted === true;
+        const previousEntry = previousState[skillKey];
+        const targetIsManagedAndUnchanged = previousEntry
+          ? (encryptedMarked
+            ? previousEntry.encryptedFingerprint !== undefined
+              && previousEntry.encryptedFingerprint === targetFingerprint
+              && previousEntry.fingerprint === sourceFingerprint
+            : previousEntry.fingerprint === targetFingerprint)
+          : false;
 
-        if (targetIsManagedAndUnchanged && targetFingerprint !== null && sourceFingerprint === targetFingerprint) {
-          return { kind: 'unchanged', skillKey, fingerprint: sourceFingerprint };
+        if (targetIsManagedAndUnchanged && targetFingerprint !== null && (encryptedMarked || sourceFingerprint === targetFingerprint)) {
+          return {
+            kind: 'unchanged',
+            skillKey,
+            fingerprint: sourceFingerprint,
+            ...(encryptedMarked && previousEntry?.encryptedFingerprint
+              ? { encryptedFingerprint: previousEntry.encryptedFingerprint }
+              : {}),
+          };
         }
         if (targetFingerprint !== null && !targetIsManagedAndUnchanged) return { kind: 'skip' };
         return {
@@ -2730,6 +2810,7 @@ export class SkillManager {
           targetDir,
           targetFingerprint,
           fingerprint: sourceFingerprint,
+          ...(encryptedMarked ? { encrypted: true } : {}),
         };
       },
     );
@@ -2743,7 +2824,9 @@ export class SkillManager {
         continue;
       }
       if (decision.kind === 'unchanged') {
-        nextState[decision.skillKey] = { fingerprint: decision.fingerprint };
+        nextState[decision.skillKey] = decision.encryptedFingerprint
+          ? { fingerprint: decision.fingerprint, encryptedFingerprint: decision.encryptedFingerprint }
+          : { fingerprint: decision.fingerprint };
         this.openClawBundledSkillIds.add(decision.skillKey);
         continue;
       }
@@ -2757,6 +2840,12 @@ export class SkillManager {
           dereference: true,
           force: false,
         });
+        // 11-12:标记加密的技能在 staging 上密封(AAD=最终目录名);密文指纹 rename 前算好。
+        let encryptedFingerprint: string | undefined;
+        if (decision.encrypted) {
+          this.encryptStagedSkillDirForTarget(stagingDir, targetDir);
+          encryptedFingerprint = await fingerprintSkillDirectoryAsync(stagingDir);
+        }
         if (targetFingerprint !== null) {
           await fs.promises.rename(targetDir, backupDir);
         }
@@ -2769,7 +2858,9 @@ export class SkillManager {
           throw error;
         }
         await fs.promises.rm(backupDir, { recursive: true, force: true });
-        nextState[skillKey] = { fingerprint: sourceFingerprint };
+        nextState[skillKey] = encryptedFingerprint
+          ? { fingerprint: sourceFingerprint, encryptedFingerprint }
+          : { fingerprint: sourceFingerprint };
         this.openClawBundledSkillIds.add(skillKey);
         console.log(`[skills] Materialized OpenClaw bundled skill "${skillKey}" into the canonical root`);
       } catch (error) {
@@ -2794,7 +2885,9 @@ export class SkillManager {
     for (const [skillKey, managed] of Object.entries(previousState)) {
       if (this.openClawBundledSkillIds.has(skillKey)) continue;
       const targetDir = path.join(targetRoot, skillKey);
-      if (!fs.existsSync(targetDir) || (await fingerprintSkillDirectoryAsync(targetDir)) !== managed.fingerprint) continue;
+      // 11-12 双轨:加密副本按密文指纹比对。
+      if (!fs.existsSync(targetDir)
+        || (await fingerprintSkillDirectoryAsync(targetDir)) !== (managed.encryptedFingerprint ?? managed.fingerprint)) continue;
       const marketplaceEntry = state[skillKey];
       if (marketplaceEntry?.marketplaceId?.trim() || marketplaceEntry?.sourceUrl?.trim()) {
         console.log(`[skills] Keeping managed copy of "${skillKey}" because it was installed from the marketplace`);
@@ -2839,7 +2932,11 @@ export class SkillManager {
 
   private getSkillVersion(skillDir: string): string {
     try {
-      const raw = fs.readFileSync(path.join(skillDir, SKILL_FILE_NAME), 'utf8');
+      // 11-12:统一解密读;不可读时与旧 catch 同口径返回空串。
+      const raw = readSkillMarkdownForApp(skillDir);
+      if (raw === null) {
+        return '';
+      }
       const { frontmatter } = parseFrontmatter(raw);
       const meta = frontmatter.metadata as Record<string, unknown> | undefined;
       const v = frontmatter.version ?? meta?.version;
@@ -2871,6 +2968,8 @@ export class SkillManager {
    */
   private ensureSkillChineseFields(skillDir: string): void {
     const mdPath = path.join(skillDir, SKILL_FILE_NAME);
+    // 11-12:加密技能不做中文补齐(插桩约定本函数只在明文暂存态被调用,这里是防御性守卫)。
+    if (isEncryptedSkillFileSync(mdPath)) return;
     let raw: string;
     try {
       raw = fs.readFileSync(mdPath, 'utf8');
@@ -3035,6 +3134,86 @@ export class SkillManager {
     this.saveSkillStateMap(state);
     this.notifySkillsChanged();
     return this.listSkills();
+  }
+
+  /**
+   * 11-12 技能静态加密:读取加密标记。键漂移防护——canonical 键未命中时按目录
+   * basename 二次回退(升级改 frontmatter name 不会静默丢标记)。
+   */
+  private isSkillMarkedEncrypted(
+    skillKey: string,
+    directoryKey: string,
+    defaults: Record<string, SkillDefaultConfig>,
+  ): boolean {
+    if (defaults[canonicalSkillKey(skillKey, directoryKey)]?.encrypted === true) return true;
+    if (defaults[directoryKey]?.encrypted === true) return true;
+    if (defaults[canonicalSkillKey(skillKey, skillKey)]?.encrypted === true) return true;
+    return false;
+  }
+
+  /** 11-12:写入加密标记(skills.config.json defaults,原子写,增量合并,不抹既有字段)。 */
+  private markSkillEncrypted(root: string, canonicalKey: string): void {
+    const configPath = path.join(root, SKILLS_CONFIG_FILE);
+    let config: SkillsConfig = { version: 1, defaults: {} };
+    try {
+      config = JSON.parse(fs.readFileSync(configPath, 'utf-8')) as SkillsConfig;
+      if (!config.defaults || typeof config.defaults !== 'object') {
+        config.defaults = {};
+      }
+    } catch {
+      // 首次创建或损坏重建。
+    }
+    const existing = config.defaults[canonicalKey] ?? {};
+    if (existing.encrypted === true) return;
+    config.defaults[canonicalKey] = { ...existing, encrypted: true };
+    const tmpPath = configPath + '.tmp';
+    fs.writeFileSync(tmpPath, JSON.stringify(config, null, 2) + '\n', 'utf-8');
+    fs.renameSync(tmpPath, configPath);
+  }
+
+  /** 11-12:把已落位的明文技能目录原地加密(AAD=目录 basename;已是密文则空转)。 */
+  private encryptSkillTargetInPlace(targetDir: string): boolean {
+    const masterKey = ensureSkillMasterKey();
+    if (!masterKey) {
+      console.warn('[skills] encryption skipped: master key unavailable for', targetDir);
+      return false;
+    }
+    const sealed = encryptSkillDirInPlace({
+      skillDir: targetDir,
+      finalDirName: path.basename(targetDir),
+      key: masterKey.key,
+      kid: masterKey.kid,
+    });
+    if (sealed) {
+      console.log('[skills] encrypted skill sealed in place:', targetDir);
+    }
+    return sealed;
+  }
+
+  /**
+   * 11-12 存量迁移:标记集(灰度扩量)变更后,把「已标记但磁盘仍是明文」的已部署
+   * 技能原地加密。安装/升级环自带加密插桩,这里兜住的是首次标记历史已装的技能。
+   */
+  migrateMarkedEncryptedSkills(): { sealed: string[]; failed: string[] } {
+    const root = this.ensureSkillsRoot();
+    const defaults = this.loadSkillsDefaults([root]);
+    const sealed: string[] = [];
+    const failed: string[] = [];
+    for (const dir of listSkillDirs(root)) {
+      const identity = readSkillDirIdentity(dir);
+      const canonicalKey = canonicalSkillKey(identity.skillKey, identity.id);
+      if (!this.isSkillMarkedEncrypted(identity.skillKey, identity.id, defaults)) continue;
+      if (isEncryptedSkillFileSync(path.join(dir, SKILL_FILE_NAME))) continue;
+      if (this.encryptSkillTargetInPlace(dir)) {
+        sealed.push(canonicalKey);
+      } else {
+        failed.push(canonicalKey);
+      }
+    }
+    if (sealed.length > 0) {
+      this.notifySkillsChanged();
+    }
+    return { sealed, failed };
   }
 
   async deleteSkill(id: string): Promise<SkillRecord[]> {
@@ -3385,6 +3564,8 @@ export class SkillManager {
       // 来源绑定单独攒一份、落盘一次：装多个技能目录时不该每条都写一次 sqlite。
       const originState = origin ? this.loadSkillStateMap() : null;
       let originDirty = false;
+      // 11-12:加密标记一次读入,循环里按最终落位目录名判。
+      const defaultsForEncryption = this.loadSkillsDefaults([root]);
       for (const skillDir of skillDirs) {
         const { id: sourceId, skillKey } = readSkillDirIdentity(skillDir);
         const canonicalKey = canonicalSkillKey(skillKey, sourceId);
@@ -3413,6 +3594,11 @@ export class SkillManager {
         const normalizeResult = normalizeWindowsSkillDirectoryAttrs(targetDir);
         if (!normalizeResult.success) {
           console.warn('[skills] install normalization failed for "%s" at %s: %s', canonicalKey, targetDir, normalizeResult.detail || 'unknown');
+        }
+        // 11-12:标记加密的技能在明文后处理(扫描/中文补齐/属性归一)全部完成后、
+        // 离开安装环之前原地加密(AAD=最终落位目录名;先扫描后加密的硬条款不破)。
+        if (this.isSkillMarkedEncrypted(skillKey, canonicalKey, defaultsForEncryption)) {
+          this.encryptSkillTargetInPlace(targetDir);
         }
       }
       if (installedCount === 0) {
@@ -3667,6 +3853,8 @@ export class SkillManager {
       this.stopWatching();
       console.log('[SkillUpgrade] watcher stopped, running upgrade for %s', existingSkillDir);
       try {
+        // 11-12:先加密暂存目录(旧键+新键双查),再进 performSkillUpgrade。
+        this.encryptUpgradeIfNeeded(root, matchingSkillDir, existingSkillDir);
         this.performSkillUpgrade(matchingSkillDir, existingSkillDir);
       } finally {
         this.startWatching();
@@ -3714,6 +3902,53 @@ export class SkillManager {
       }
       console.error('[SkillUpgrade] target dir state at failure: %s {%s}', existingSkillDir, describeSkillDirForLog(existingSkillDir));
       return { success: false, error: error instanceof Error ? error.message : 'Failed to upgrade skill' };
+    }
+  }
+
+  /**
+   * 11-12:对暂存目录整体加密(升级环与仓库物化环共用)——必须在 rename 落位
+   * **之前**(一次覆盖 rename 主路径与 Windows 目录占用的 in-place 回退分支,
+   * 终检-2);AAD=最终目录名(targetDir 的 basename,与备份/回滚链路一致)。
+   */
+  private encryptStagedSkillDirForTarget(stagedSkillDir: string, targetDir: string): void {
+    const masterKey = ensureSkillMasterKey();
+    if (!masterKey) {
+      console.warn('[skills] upgrade encryption skipped: master key unavailable for', stagedSkillDir);
+      return;
+    }
+    const finalDirName = path.basename(existingSkillDir);
+    const sealed = encryptSkillDirInPlace({
+      skillDir: stagedSkillDir,
+      finalDirName,
+      key: masterKey.key,
+      kid: masterKey.kid,
+    });
+    if (sealed) {
+      console.log('[SkillUpgrade] staged skill sealed for upgrade:', stagedSkillDir, '→ aad:', finalDirName);
+    }
+  }
+
+  /**
+   * 11-12:升级加密判定——旧键+新键双查(升级改 frontmatter name 不丢加密语义,
+   * 终检-5),命中即加密暂存目录并把标记迁移到新键。
+   */
+  private encryptUpgradeIfNeeded(
+    root: string,
+    matchingSkillDir: string,
+    existingSkillDir: string,
+  ): void {
+    const upgradeDefaults = this.loadSkillsDefaults([root]);
+    const oldIdentity = readSkillDirIdentity(existingSkillDir);
+    const newIdentity = readSkillDirIdentity(matchingSkillDir);
+    const oldKey = canonicalSkillKey(oldIdentity.skillKey, oldIdentity.id);
+    const newKey = canonicalSkillKey(newIdentity.skillKey, newIdentity.id);
+    const marked =
+      this.isSkillMarkedEncrypted(oldIdentity.skillKey, oldIdentity.id, upgradeDefaults)
+      || this.isSkillMarkedEncrypted(newIdentity.skillKey, newIdentity.id, upgradeDefaults);
+    if (!marked) return;
+    this.encryptStagedSkillDirForTarget(matchingSkillDir, existingSkillDir);
+    if (newKey !== oldKey) {
+      this.markSkillEncrypted(root, newKey);
     }
   }
 
@@ -3900,6 +4135,8 @@ export class SkillManager {
       );
       try {
         for (const skillDir of pending.skillDirs) {
+          // 11-12:确认升级路径同样先加密暂存目录。
+          this.encryptUpgradeIfNeeded(pending.root, skillDir, pending.existingSkillDir);
           this.performSkillUpgrade(skillDir, pending.existingSkillDir);
           // 用与 parseSkillDir 完全相同的口径算落地 key，而不是直接拿目录名 ——
           // 下面写来源绑定时按这个 key 存，口径不一致就会写到一个永远读不到的键上。
@@ -3914,6 +4151,8 @@ export class SkillManager {
       const installedIdentities = new Set(
         this.listSkills().map(skill => normalizeSkillIdentity(skill.skillKey, skill.id)),
       );
+      // 11-12:确认安装路径的加密标记一次读入。
+      const pendingDefaults = this.loadSkillsDefaults([pending.root]);
       for (const skillDir of pending.skillDirs) {
         const { id: sourceId, skillKey } = readSkillDirIdentity(skillDir);
         const canonicalKey = canonicalSkillKey(skillKey, sourceId);
@@ -3926,6 +4165,9 @@ export class SkillManager {
         const normalizeResult = normalizeWindowsSkillDirectoryAttrs(targetDir);
         if (!normalizeResult.success) {
           console.warn('[skills] install normalization failed for "%s" at %s: %s', canonicalKey, targetDir, normalizeResult.detail || 'unknown');
+        }
+        if (this.isSkillMarkedEncrypted(skillKey, canonicalKey, pendingDefaults)) {
+          this.encryptSkillTargetInPlace(targetDir);
         }
         installedIds.push(canonicalKey);
       }
@@ -4133,7 +4375,28 @@ export class SkillManager {
     const skillFile = path.join(dir, SKILL_FILE_NAME);
     if (!fs.existsSync(skillFile)) return null;
     try {
-      const raw = fs.readFileSync(skillFile, 'utf8');
+      // 11-12 技能静态加密:唯一物理读入改 Buffer,密文走本机主钥解密——
+      // 元数据照常解析(prompt 恒为占位,正文不下发渲染层);解密失败保留记录
+      // 供锁定态 UI(名称退回目录名),绝不把密文当 Markdown 解析。
+      const rawBytes = fs.readFileSync(skillFile);
+      let raw: string;
+      let encrypted = false;
+      let lockedReason: string | undefined;
+      if (isEncryptedSkillBytes(rawBytes)) {
+        encrypted = true;
+        const sealView = readSkillMarkdownWithKeys({ skillDir: dir, keys: masterKeyAsKeyring() });
+        if (sealView.status === 'sealed') {
+          raw = sealView.content;
+        } else if (sealView.status === 'sealed-unreadable') {
+          raw = `---\nname: ${path.basename(dir)}\ndescription: ${path.basename(dir)}\n---\n`;
+          lockedReason = sealView.message;
+          console.warn(`[skills] Encrypted skill unreadable (${sealView.kind}): ${dir} — ${sealView.message}`);
+        } else {
+          return null;
+        }
+      } else {
+        raw = rawBytes.toString('utf8');
+      }
       const { frontmatter, content } = parseFrontmatter(raw);
       const name = (String(frontmatter.name || '') || path.basename(dir)).trim() || path.basename(dir);
       const description = (String(frontmatter.description || '') || extractDescription(content) || name).trim();
@@ -4145,7 +4408,8 @@ export class SkillManager {
       const directoryKey = path.basename(dir);
       const skillKey = canonicalSkillKey(name, directoryKey);
       const id = skillKey;
-      const prompt = content.trim();
+      // 占位必须非空:buildAutoRoutingPrompt 用 prompt 真值过滤决定技能是否进自动路由目录。
+      const prompt = encrypted ? ENCRYPTED_SKILL_PROMPT_PLACEHOLDER : content.trim();
       const defaultEnabled = defaults[skillKey]?.enabled ?? true;
       const enabled = state[skillKey]?.enabled ?? defaultEnabled;
       const nameZh = String(frontmatter.nameZh ?? frontmatter.name_zh ?? meta?.nameZh ?? '').trim() || undefined;
@@ -4170,6 +4434,8 @@ export class SkillManager {
         version,
         nameZh,
         descriptionZh,
+        encrypted,
+        ...(lockedReason ? { lockedReason } : {}),
         marketplaceId: stateEntry?.marketplaceId,
         sourceUrl: stateEntry?.sourceUrl,
       };
