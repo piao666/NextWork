@@ -273,6 +273,19 @@ export interface AvailableServerModelEntry {
   priceIndex?: number;
   sortOrder?: number;
   tags?: string[];
+  /** 模型评分（2026-11-09 后端新增，9 字段）：1 个综合分 + 8 个维度分。
+   *  字段 → 维度的映射见 main 进程 intentModelRouting.ts 的
+   *  SERVER_SCORE_DIMENSION_KEYS。null = 未评测（映射层已归一成 undefined），
+   *  绝不当 0 分用。renderer 侧目前只透传，路由决策在主进程。 */
+  score?: number;
+  scoreAg?: number;
+  scoreCo?: number;
+  scoreRe?: number;
+  scoreMm?: number;
+  scoreKn?: number;
+  scoreMl?: number;
+  scoreIf?: number;
+  scoreMa?: number;
 }
 
 const readString = (value: unknown): string => (
@@ -404,6 +417,19 @@ export function mapAvailableServerModelsToModels(
       priceIndex: model.priceIndex,
       sortOrder: model.sortOrder,
       tags: model.tags,
+      // 模型评分（2026-11-12 补）：与主进程 toServerModel 同款透传。路由决策在
+      // 主进程（intentModelRouting / coworkAutoFailover 读 serverModelMetadataCache），
+      // renderer 这份是同一批数据的镜像 —— 缺字段会让「按任务类别选模型」在
+      // 展示侧与决策侧看到两套数据。
+      score: model.score,
+      scoreAg: model.scoreAg,
+      scoreCo: model.scoreCo,
+      scoreRe: model.scoreRe,
+      scoreMm: model.scoreMm,
+      scoreKn: model.scoreKn,
+      scoreMl: model.scoreMl,
+      scoreIf: model.scoreIf,
+      scoreMa: model.scoreMa,
     };
   });
 }

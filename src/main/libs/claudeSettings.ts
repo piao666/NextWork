@@ -394,6 +394,20 @@ export function getAllServerModelMetadata(): ServerModelMetadata[] {
     modelType: meta.modelType,
     group: meta.group,
     sortOrder: meta.sortOrder,
+    // 模型评分（2026-11-12 补）：这 9 个字段此前只在 getServerModelMetadata
+    // 单条查询里透传，本函数（**意图路由 provider 唯一的数据源**，见 main.ts 的
+    // setModelRoutingCatalogProvider）漏了，导致 resolveModelDimensionScore 连
+    // composite 回落都拿不到 → 维度链恒等、按任务类型选模型整条链路不生效。
+    // 与 serializeServerModelMetadata / getComparableServerModelMetadata 保持同款。
+    score: meta.score,
+    scoreAg: meta.scoreAg,
+    scoreCo: meta.scoreCo,
+    scoreRe: meta.scoreRe,
+    scoreMm: meta.scoreMm,
+    scoreKn: meta.scoreKn,
+    scoreMl: meta.scoreMl,
+    scoreIf: meta.scoreIf,
+    scoreMa: meta.scoreMa,
   }));
 }
 
