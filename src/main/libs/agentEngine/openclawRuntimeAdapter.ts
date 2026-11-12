@@ -13850,17 +13850,15 @@ this.logAssistantModelLabel(
         return;
       }
       // 「操作者亲手把任务停用了」（CoworkErrorI18nKey.CronRunDisabledByOperator）
-      // 这条决策翻转过两轮，第三次是 2026-11-07 的当前形态（诊断包 d97cd0b7
-      // 「任务暂停报错」实证定案）：
+      // 这条决策翻转过四轮，当前形态是 2026-11-12 的：
       //   - 2026-10-10：静默结算（不落消息、不置 error）；
       //   - 2026-10-12：收回静默 —— 与其它 cron 失败同路（置 error + 错误条消息），
       //     因为会话里要留痕迹、要与详情页对上；
-      //   - 2026-11-07：痕迹保留，但**不按故障表达**。用户主动暂停是正常收尾，
-      //     落成 error 状态 + 红卡 + 输入框上方错误条（还带一颗「重试」按钮——
-      //     任务都停了，重试什么）等于把用户自己的动作报成故障。第三态 =
-      //     settleCronRunDisabledByOperator：置 completed + 一条**不带 error
-      //     metadata** 的中性通知（灰提示卡，不进错误条），文案与详情页仍然
-      //     一字不差 —— 10-12 要的两点（有痕迹、两处同句）全保留。
+      //   - 2026-11-07：痕迹保留，但**不按故障表达**（落不带 error metadata 的
+      //     中性通知、灰提示卡、不进错误条）；
+      //   - **2026-11-12 用户拍板翻案**（原话「我要求这块的报错走 warning」）：
+      //     暂停那一轮也上抬输入框上方的 warning 组件，落库带 metadata.error。
+      //     会话状态仍置 completed（不是故障），文案与详情页一字不差。
       if (classifyErrorKey(runError) === CoworkErrorI18nKey.CronRunDisabledByOperator) {
         const jobId = typeof payload.jobId === 'string' && payload.jobId ? payload.jobId : null;
         this.settleCronRunDisabledByOperator(sessionId, sessionKey, jobId);
@@ -13916,24 +13914,28 @@ this.logAssistantModelLabel(
   }
 
   /**
-   * 「操作者亲手把任务停用」的那一轮：按**正常收尾**结算，落一条中性通知。
+   * 「操作者亲手把任务停用」的那一轮：按**正常收尾**结算，落一条暂停通知。
    *
-   * 这是暂停表达的第三态（决策史见 markCronSessionFinished 失败分支的注释）：
-   * 有痕迹（与详情页同一句文案），但不按故障表达 —— 不置 error、落库的 system
-   * 消息**不带 `metadata.error` / `isError`**。渲染侧的形态判据
-   * `isCoworkErrorBearingMessage`（见 coworkActiveError.ts）对它返回 false：
-   * 错误条不点亮、卡片走灰色提示样式（icon-NC_icon_tishiL，与 friendlyNotice
-   * 的落库形态同构，见 handleChatError 的 friendlyNoticeKey 分支）。
+   * 决策史（三次翻转）：
+   *   - 2026-10-10：静默收尾，什么都不说；
+   *   - 2026-10-12：落错误条，用户读成「任务出故障了」；
+   *   - 2026-11-07：第三态 —— 落不带 `metadata.error` / `isError` 的中性通知，
+   *     错误条不点亮、卡片走灰色提示样式（只留在对话流里）；
+   *   - **2026-11-12 用户拍板翻案**：暂停那一轮**也走输入框上方的 warning
+   *     组件**（`CoworkModelErrorNotice`）。用户口径是「我要求这块的报错走
+   *     warning」—— 1107 / 1111 两次「中性通知不上抬」的定案就此作废。落库改成
+   *     带 `metadata.error`（内容同 content）的 error-bearing 形态，渲染侧
+   *     `CONVERSATION_ONLY_ERROR_KEYS` 同步把暂停 key 移出。
    *
    * 两条调用点：
    *   - markCronSessionFinished 的暂停分叉（cron 终态出口，先到）；
    *   - handleChatError 的暂停分叉（chat.error 出口，晚到或不来 —— 防御性的：
-   *     若不拦，它会置 error 并把已落的中性通知合并成带 error 的错误条形态）。
+   *     若不拦，它会自己置 error 并另落一条错误消息，同一轮说两遍）。
    * 同一 run 两条出口各来一次，靠 findAlreadySurfacedError 按**同句文案 + 同轮
-   * 窗口**去重（通知与错误条形态共用一句文案，窗口判据同源）。
+   * 窗口**去重（两条出口共用一句文案，窗口判据同源）。
    *
    * ⚠️ 刻意不 emit('error')：那条事件的消费者（main.ts 的 runtime.on('error')）
-   * 会再置一次 error 并补落一条错误消息 —— 对暂停场景恰恰是要摘掉的那两次表达。
+   * 会再置一次 error 并补落一条错误消息 —— 同一轮说两遍。
    * 界面流式标记的清理由 emitSessionStatus('completed') 这条 sessionStatus 事件
    * 承担（与 handleChatError 里 2026-09-28 的教训同源：终态必须推给 renderer，
    * 不能只在「新落了一条消息」的分支里推）。
@@ -13962,16 +13964,21 @@ this.logAssistantModelLabel(
       const noticeMessage = this.store.addMessage(sessionId, {
         type: 'system',
         content,
-        // 刻意不带 metadata.error / isError（理由见方法头注释）。errorKey 保留：
-        // 渲染侧的结构化识别（如 settleCronRunWithoutOutput 的暂停排除）靠它，
-        // 不靠整句文案比对。
+        // 2026-11-12 用户拍板翻案：暂停的那一轮**也走输入框上方的 warning 组件**
+        // （原 2026-11-07 口径是「中性通知、只留在对话流」，见下方方法头注释的
+        // 决策史）。warning 的唯一数据源是转录里 isCoworkErrorBearingMessage 为真
+        // 的 system 消息，所以这里必须带 metadata.error（与 writeRateLimitExhaustedNotice
+        // 的参考形态一致：带 error 文案，不带 isError）。
+        // errorKey 照旧保留：渲染侧的结构化识别（如 settleCronRunWithoutOutput 的
+        // 暂停排除、轮头「已暂停 · Xs」）靠它，不靠整句文案比对。
         metadata: {
+          error: content,
           errorKey: CoworkErrorI18nKey.CronRunDisabledByOperator,
           ...(jobId ? { cronJobId: jobId } : {}),
         },
       });
       console.log(
-        '[CronRunStatus] cron run cancelled by the operator; settling with a neutral notice.',
+        '[CronRunStatus] cron run cancelled by the operator; surfacing the pause notice.',
         `Session ${sessionId}.`,
         `SessionKey ${sessionKey}.`,
         `Job ${jobId ?? '(unknown)'}.`,
@@ -14001,26 +14008,27 @@ this.logAssistantModelLabel(
   }
 
   /**
-   * 会话尾部（最近 5 条）有没有「任务已暂停」的中性收尾通知 —— 判据是结构化的
-   * errorKey 而不是文案比对：暂停通知与错误条形态共用同一句文案，但只有中性形态
-   * **不带** metadata.error / isError（见 settleCronRunDisabledByOperator）。
+   * 会话尾部（最近 5 条）有没有「任务已暂停」的收尾通知 —— 判据是结构化的
+   * errorKey 而不是文案比对。
+   *
+   * ⚠️ 2026-11-12 用户拍板翻案后，暂停通知**也带** `metadata.error`（走输入框
+   * 上方的 warning 组件，见 settleCronRunDisabledByOperator）—— 旧判据里
+   * 「不带 error / 不带 isError」那两条必须撤掉，否则本方法永远返回 false。
+   * 现在还认「暂停 key」本身的唯一性就够：这个 key 只会由暂停出口落，别的出口
+   * 不会写它（`isError` 那条也一并不需要了，落库形态本来就是 system 消息）。
    *
    * 唯一调用点是 settleCronRunWithoutOutput 的暂停排除：暂停收的轮拉回空历史
-   * （取消的副作用，不是故障）不能按「跑完了没产出」翻成 error + 错误条 ——
-   * 那会把刚摘掉的故障表达又装回去。调用窗口就在暂停后几秒（cron finished 的
-   * 收尾同步），用户消息插不进来，不必再做轮次窗口判定。
+   * （取消的副作用，不是故障）不能按「跑完了没产出」再翻成一条 error —— 那会
+   * 把同一轮的暂停通知盖成「没有产出」的失败判词。调用窗口就在暂停后几秒
+   * （cron finished 的收尾同步），用户消息插不进来，不必再做轮次窗口判定。
    */
   private sessionTailHasCronDisabledNotice(sessionId: string): boolean {
     const recent = this.store.getRecentSessionMessages(sessionId, 5);
     for (let index = recent.length - 1; index >= 0; index -= 1) {
       const message = recent[index];
-      const metadata = message.metadata;
-      const errorText = typeof metadata?.error === 'string' ? metadata.error : '';
       if (
         message.type === 'system'
-        && metadata?.errorKey === CoworkErrorI18nKey.CronRunDisabledByOperator
-        && metadata?.isError !== true
-        && !errorText.trim()
+        && message.metadata?.errorKey === CoworkErrorI18nKey.CronRunDisabledByOperator
       ) {
         return true;
       }

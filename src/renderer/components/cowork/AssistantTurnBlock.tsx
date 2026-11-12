@@ -44,7 +44,6 @@ import AssistantMessageMeta from './AssistantMessageMeta';
 import {
   isConversationOnlyError,
   isCoworkErrorBearingMessage,
-  isLegacyCronPausedErrorMessage,
   resolveCoworkErrorGroupDisplay,
   resolveStaleConversationOnlyErrorIds,
   resolveSupersededCoworkErrorIds,
@@ -472,12 +471,12 @@ const AssistantTurnHeader: React.FC<{
   /** 本轮还在跑：文案走「已处理 Xs」，过程不折叠。 */
   isStreaming?: boolean;
   /**
-   * 本轮以「操作者暂停定时任务」收尾（主进程 settleCronRunDisabledByOperator 落的
-   * 中性通知 / 旧版错误条形态都算）。完成态文案不写「已完成 · Xs」，写「已暂停 ·
-   * Xs」—— 2026-11-10 用户报障「关闭正在执行的定时任务后对话窗口提示不正确，与
-   * 定时任务详情不统一」：详情页对同一动作显示的就是「已暂停」，同一屏里 turn 头
-   * 说「已完成」、底下灰卡说「任务已暂停」，两头打架。时长照旧保留（含引擎空转，
-   * 那是如实测量）。
+   * 本轮以「操作者暂停定时任务」收尾（判据是 system 消息带暂停的 errorKey，
+   * 见 settleCronRunDisabledByOperator）。完成态文案不写「已完成 · Xs」，写
+   * 「已暂停 · Xs」—— 2026-11-10 用户报障「关闭正在执行的定时任务后对话窗口提示
+   * 不正确，与定时任务详情不统一」：详情页对同一动作显示的就是「已暂停」，同一屏里
+   * turn 头说「已完成」、底下的暂停卡片说「任务已暂停」，两头打架。时长照旧保留
+   *（含引擎空转，那是如实测量）。
    */
   isCronPausedTurn?: boolean;
   /** 过程区当前是否收起（只在该轮跑完时有意义）。 */
@@ -804,9 +803,9 @@ const AssistantTurnBlock: React.FC<{
   );
   const [isTranslating, setIsTranslating] = useState(false);
   // 本轮以「操作者暂停定时任务」收尾：turn 头的完成态文案改写为「已暂停 · Xs」
-  //（判据与理由见 AssistantTurnHeader 的 isCronPausedTurn 注释）。errorKey 两种
-  // 形态都认 —— 2026-11-07 起的中性通知（不带 error）与升级前的旧错误条（带
-  // error，见 isLegacyCronPausedErrorMessage）落的都是同一个 key。
+  //（判据与理由见 AssistantTurnHeader 的 isCronPausedTurn 注释）。只认 errorKey：
+  // 2026-11-12 起暂停通知也带 metadata.error（走 warning 组件），形态与旧错误条
+  // 一致，key 仍是唯一的稳定判据。
   const isCronPausedTurn = useMemo(
     () => turn.assistantItems.some((item) => (
       item.type === 'system'
@@ -1086,11 +1085,11 @@ const AssistantTurnBlock: React.FC<{
     // 判据改与错误条/错误组同源：isCoworkErrorBearingMessage（metadata.isError 或
     // metadata.error），只认「这条消息承载错误」，不认落库时 content 填没填。
     //
-    // 例外（2026-11-07）：「操作者停用任务」的**存量旧形态**（带 error + 暂停
-    // errorKey）退回灰色提示卡 —— 用户主动暂停是正常收尾不是故障，主进程新落库的
-    // 中性通知本来就是灰卡，两个形态必须说同一句话（见 isLegacyCronPausedErrorMessage）。
-    const styledAsError = isCoworkErrorBearingMessage(message)
-      && !isLegacyCronPausedErrorMessage(message);
+    // 2026-11-12 用户拍板「我要求这块的报错走 warning」：暂停那一轮不再退灰
+    // —— 主进程落的暂停通知改带 metadata.error（走 warning 组件），卡片与其它
+    // 失败判词一样按错误样式渲染（原先 2026-11-07 的 isLegacyCronPausedErrorMessage
+    // 退灰例外随这次拍板一并撤掉）。
+    const styledAsError = isCoworkErrorBearingMessage(message);
     // 429/限流是 errorDetail 里的硬证据：文案或 key 说是余额不足也不认，
     // 交给下面的系统消息渲染走限流那条路（2026-08-10 起由测试钉住）。
     if (isCreditQuotaExhaustedKey(errorKey) && !classifyRateLimitDetail(message.metadata?.errorDetail)) {

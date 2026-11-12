@@ -171,8 +171,8 @@ test('报错之后只跟中性通知（如任务已暂停），warning 照挂', 
         },
       },
     }),
-    // 新形态暂停通知（2026-11-07 起主进程落库）：只带 errorKey、不带 error ——
-    // 用户主动暂停的告知，不是推进对话的消息。
+    // 升级前落库的暂停通知（旧形态）：只带 errorKey、不带 error —— 不是错误消息，
+    // 但也不是「对话已推进」的信号。
     message({
       id: 's-paused',
       type: 'system',
@@ -987,21 +987,23 @@ test('历史卡片：拿不到轮次起点时不误判成定时任务轮次', ()
   expect(display?.title ?? '').not.toBe(i18nService.t('scheduledTasksDeliveryChannelRequired'));
 });
 
-// ── 用户亲手暂停任务中止的那一轮：不弹错误条（2026-11-07 第三次定案）──
+// ── 用户亲手暂停任务中止的那一轮：**上抬 warning**（2026-11-12 用户拍板）──
 //
-// 决策史完整翻过三轮（同 main 侧 markCronSessionFinished 失败分支的注释）：
+// 决策史（前三次定案均已被这次拍板推翻，别再翻回去）：
 //   - 2026-10-10 静默结算（不落错误消息）；
 //   - 2026-10-12 收回静默 —— 与其它 cron 失败同路：置 error + 落错误消息、错误条
 //     照弹，文案与详情页同句（当时钉的就是这个断言）；
 //   - 2026-11-07（诊断包 d97cd0b7「任务暂停报错」实证定案）：用户主动暂停是正常
-//     收尾，不是故障 —— 主进程落**不带 metadata.error** 的中性通知（错误条天然
-//     不亮），会话置 completed。
+//     收尾，不是故障 —— 主进程落**不带 metadata.error** 的中性通知，并收进
+//     CONVERSATION_ONLY_ERROR_KEYS（错误条不亮）；
+//   - **2026-11-12 用户拍板**（原话「我要求这块的报错走 warning」）：暂停那一轮
+//     也走输入框上方的 warning 组件。主进程落库改带 metadata.error
+//     （见 settleCronRunDisabledByOperator），CronRunDisabledByOperator 从
+//     CONVERSATION_ONLY_ERROR_KEYS 移出。
 //
-// 这个用例钉的是**存量数据**的兜底：升级前的旧会话里躺着旧版错误条形态（带
-// error、带暂停 errorKey —— 落库形态刻意用真实的旧形态），它已被
-// CONVERSATION_ONLY_ERROR_KEYS 收进去，旧会话翻回去也不弹错误条。新形态（无
-// error）本来就不进 isCoworkErrorBearingMessage，无需这条挡。
-test('暂停任务中止的一轮：旧版错误条形态也不再点亮错误条', () => {
+// 这个用例钉的就是新口径：旧形态（带 error + 暂停 errorKey）与新落库形态都必须
+// 点亮 warning，且标题就是详情页那句「任务已暂停，正在执行的本次运行已取消。」。
+test('暂停任务中止的一轮：上抬 warning，标题与详情页同句', () => {
   const PAUSED_COPY = i18nService.t('coworkErrorCronRunDisabledByOperator');
   const result = resolveActiveCoworkError([
     cronTurnUser('u1', '每天发一条英语口语对话'),
@@ -1013,9 +1015,9 @@ test('暂停任务中止的一轮：旧版错误条形态也不再点亮错误�
     }),
   ]);
 
-  // 不弹：暂停是用户自己的动作，不是「这一轮挂了、点重试」的待办 —— 任务都停了，
-  // 那颗重试按钮没有可重试的东西。
-  expect(result).toBeNull();
+  expect(result).not.toBeNull();
+  expect(result?.messageId).toBe('e1');
+  expect(result?.title).toBe(PAUSED_COPY);
 });
 
 // 同一支的另一半：用户**删除任务 / 取消某次运行**时，引擎中止在跑的那一轮

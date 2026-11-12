@@ -407,15 +407,14 @@ test('rate-limit exhausted notice renders the error style in the conversation fl
   expect(html).not.toContain('icon-NC_icon_tishiL');
 });
 
-// 2026-11-07（诊断包 d97cd0b7 定案）：「操作者停用任务」的**旧版错误条形态**（带
-// error + 暂停 errorKey 的存量消息）从红卡退回灰提示卡 —— 用户主动暂停是正常收尾
-// 不是故障，与新落库的中性通知（不带 error，天然灰卡）必须说同一句话。
-// 对照上面那条限流用例：conversation-only 的**失败判词**仍走错误样式，暂停是唯一
-// 的样式例外（isLegacyCronPausedErrorMessage）。
-test('legacy paused-run errors render the neutral hint style, not the error style', () => {
+// 2026-11-12 用户拍板翻案（原话「我要求这块的报错走 warning」）：「操作者停用
+// 任务」那一轮不再退灰 —— 主进程落的暂停通知改带 metadata.error（走输入框上方的
+// warning 组件），对话流里的卡片与其它失败判词一样按红卡渲染。
+// 对照上面那条限流用例：conversation-only 的失败判词与暂停现在同一种样式。
+test('paused-run notices render the error style, same as other failure verdicts', () => {
   const copy = i18nService.t('coworkErrorCronRunDisabledByOperator');
-  const pausedLegacy: CoworkMessage = {
-    id: 'paused-legacy',
+  const pausedNotice: CoworkMessage = {
+    id: 'paused-notice',
     type: 'system',
     content: copy,
     timestamp: 1,
@@ -423,29 +422,32 @@ test('legacy paused-run errors render the neutral hint style, not the error styl
   };
 
   const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
-    turn: { id: 'turn-paused-legacy', userMessage: null, assistantItems: [{ type: 'system', message: pausedLegacy }] },
+    turn: { id: 'turn-paused-notice', userMessage: null, assistantItems: [{ type: 'system', message: pausedNotice }] },
   }));
 
-  expect(html).toContain('icon-NC_icon_tishiL');
-  expect(html).not.toContain('icon-ico_error');
-  expect(html).not.toContain('icon-NC_icon_tianjiawancheng');
+  expect(html).toContain('icon-ico_error');
+  expect(html).toContain('text-red-500');
+  expect(html).not.toContain('icon-NC_icon_tishiL');
   expect(html).toContain(copy);
 });
 
 // 2026-11-10（诊断包 定时 娱乐新闻 e3f78708：运行中把任务开关关掉）：暂停收尾的
 // 轮次，turn 头的完成态文案不再写「已完成 · Xs」，改写「已暂停 · Xs」—— 同一屏
-// 里 turn 头说「已完成」、灰卡说「任务已暂停」、详情页说「已暂停」，三头打架
+// 里 turn 头说「已完成」、卡片说「任务已暂停」、详情页说「已暂停」，三头打架
 //（用户报障原话「提示信息不正确，且与定时任务详情里的提示信息不统一」）。
-// 时长照旧保留：那是如实测量（含引擎空转），有信息量。中性通知与旧错误条形态
-// 都认（判据只看 errorKey，见 isCronPausedTurn）。
+// 时长照旧保留：那是如实测量（含引擎空转），有信息量。判据只看 errorKey。
 test('a turn settled by the operator pausing the job reports 已暂停, not 已完成, in its header', () => {
   const copy = i18nService.t('coworkErrorCronRunDisabledByOperator');
-  const neutralNotice: CoworkMessage = {
+  const pauseNotice: CoworkMessage = {
     id: 'paused-neutral',
     type: 'system',
     content: copy,
     timestamp: 663_003,
-    metadata: { errorKey: CoworkErrorI18nKey.CronRunDisabledByOperator, cronJobId: 'job-1' },
+    metadata: {
+      error: copy,
+      errorKey: CoworkErrorI18nKey.CronRunDisabledByOperator,
+      cronJobId: 'job-1',
+    },
   };
   const turn: ConversationTurn = {
     id: 'turn-paused-header',
@@ -461,7 +463,7 @@ test('a turn settled by the operator pausing the job reports 已暂停, not 已�
           metadata: { isThinking: true },
         },
       },
-      { type: 'system', message: neutralNotice },
+      { type: 'system', message: pauseNotice },
     ],
   };
 

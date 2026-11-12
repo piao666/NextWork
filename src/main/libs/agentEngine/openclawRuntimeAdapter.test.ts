@@ -8730,22 +8730,24 @@ test('finished isolated cron event syncs the stable scheduled-task conversation'
 });
 
 // 2026-10-10 客户诊断包 b5cf3031：操作者在界面上把定时任务停用了，引擎中止在跑的
-// 那一轮并给出 `Cron job disabled by operator.`。这条的形态翻过三轮：
+// 那一轮并给出 `Cron job disabled by operator.`。这条的形态翻过四轮：
 //   - 最初归成「模型请求失败。可以点『重试』…」落进会话；
 //   - 2026-10-10 改静默结算（不落消息、不置 error）；
 //   - 2026-10-12 收回静默 —— 与其它 cron 失败同路（置 error + 错误条消息），因为
 //     会话里要留痕迹、要与详情页对上；
 //   - 2026-11-07（诊断包 d97cd0b7「任务暂停报错」实证定案）：第三态 —— 痕迹保留
-//     但不按故障表达。置 completed + 落一条**不带 metadata.error** 的中性通知：
-//     错误条不亮（isCoworkErrorBearingMessage 对它判 false）、卡片走灰提示样式，
-//     文案与详情页仍然一字不差。用户主动暂停是正常收尾，不是「报错」。
+//     但不按故障表达，落**不带 metadata.error** 的中性通知；
+//   - **2026-11-12 用户拍板翻案**：「我要求这块的报错走 warning」—— 暂停那一轮
+//     也走输入框上方的 warning 组件，落库改带 metadata.error（内容同 content，
+//     不带 isError，与 writeRateLimitExhaustedNotice 的参考形态一致）。轮头
+//     「已暂停 · Xs」与文案不变。
 //
 // payload 刻意用真实形态：isolated 任务的 finish 事件里没有 job.sessionKey，引擎只给
 // jobId —— extractCronRunSessionKey 据此**重建**出 `agent:main:cron:<jobId>`（不带
 // run），而同一 job 在 agent 事件流里的写法是带 run 的
 // `agent:main:cron:<jobId>:run:<runId>`（客户端 turn 的 sessionKey 就是这一种）。
 // 两种写法都必须能对上，判据靠 cacheKey。
-test('cron finished: a job the operator disabled settles as a neutral notice, not a failure', () => {
+test('cron finished: a job the operator disabled settles with the pause notice', () => {
   const { session, store } = createReconcileStore([], { sessionId: 'cron-session-1' });
   session.status = 'running';
   const adapter = new OpenClawRuntimeAdapter(store, {});
@@ -8780,8 +8782,9 @@ test('cron finished: a job the operator disabled settles as a neutral notice, no
   expect(systemMessages).toHaveLength(1);
   // 与定时任务详情页 / 运行历史同一句话 —— 痕迹保留（2026-10-12 的诉求）。
   expect(systemMessages[0].content).toBe('任务已暂停，正在执行的本次运行已取消。');
-  // 不带 error / isError —— 错误条、红卡、错误组全部不认它（本次改动的全部要点）。
-  expect(systemMessages[0].metadata?.error).toBeUndefined();
+  // 2026-11-12：带 metadata.error（warning 组件的数据源），不带 isError
+  //（与 writeRateLimitExhaustedNotice 同形态）。
+  expect(systemMessages[0].metadata?.error).toBe('任务已暂停，正在执行的本次运行已取消。');
   expect(systemMessages[0].metadata?.isError).toBeUndefined();
   expect(systemMessages[0].metadata?.errorKey).toBe('coworkErrorCronRunDisabledByOperator');
   expect(systemMessages[0].metadata?.cronJobId).toBe('job-1');
@@ -8797,10 +8800,11 @@ test('cron finished: a job the operator disabled settles as a neutral notice, no
   expect(adapter.activeTurns.has(session.id)).toBe(false);
 });
 
-// 暂停表达第三态（2026-11-07）的第二条出口：chat.error 先到 / cron 终态不来的形态。
-// 不拦的话 handleChatError 会置 error，并把（已落或将落的）中性通知合并成带
-// metadata.error 的错误条形态 —— 挡这个的分叉见 handleChatError 的暂停分支。
-test('chat error on a cron turn cancelled by the operator settles as a neutral notice too', () => {
+// 2026-11-07 暂停收口的第二条出口：chat.error 先到 / cron 终态不来的形态。
+// 不拦的话 handleChatError 会置 error 并另落一条错误消息，同一轮说两遍 —— 挡这个的
+// 分叉见 handleChatError 的暂停分支。2026-11-12 起落库形态带 metadata.error
+//（走 warning 组件），但两条出口仍必须收敛成**同一条**消息。
+test('chat error on a cron turn cancelled by the operator settles with the pause notice too', () => {
   const { session, store } = createReconcileStore([
     { id: 'msg-1', type: 'user', content: '帮我整理周报', timestamp: 1, metadata: {} },
   ], { sessionId: 'cron-session-chat-err' });
@@ -8831,7 +8835,7 @@ test('chat error on a cron turn cancelled by the operator settles as a neutral n
   const systemMessages = session.messages.filter((message) => message.type === 'system');
   expect(systemMessages).toHaveLength(1);
   expect(systemMessages[0].content).toBe('任务已暂停，正在执行的本次运行已取消。');
-  expect(systemMessages[0].metadata?.error).toBeUndefined();
+  expect(systemMessages[0].metadata?.error).toBe('任务已暂停，正在执行的本次运行已取消。');
   expect(systemMessages[0].metadata?.errorKey).toBe('coworkErrorCronRunDisabledByOperator');
   // jobId 从 turn.sessionKey 提取（chat.error 载荷里没有 jobId）。
   expect(systemMessages[0].metadata?.cronJobId).toBe('job-2');
@@ -8887,19 +8891,20 @@ test('both cron-finished and chat-error report the same paused run as one notice
 // 暂停轮的空历史收尾（settleCronRunWithoutOutput）不按「跑完了没产出」翻状态：
 // 取消的 run 在引擎转录里拉不回条目是**取消的副作用**，不是故障。completed 是
 // settleCronRunDisabledByOperator 写下的正常收尾，这里再翻 error + 错误条等于把
-// 刚摘掉的故障表达装回去。排除判据 = 尾部有暂停的中性通知（结构化 errorKey）。
-test('an empty-history settle after a paused run keeps the neutral completion', () => {
+// 同一轮的暂停说成「没产出」。排除判据 = 尾部有暂停通知（结构化 errorKey）。
+test('an empty-history settle after a paused run keeps the pause notice', () => {
   const { session, store } = createReconcileStore([
     { id: 'msg-1', type: 'user', content: '帮我整理周报', timestamp: 1, metadata: {} },
   ], { sessionId: 'cron-session-empty-hist' });
   session.status = 'completed';
   const adapter = new OpenClawRuntimeAdapter(store, {});
   // 直接落那条暂停通知（正常路径由 settleCronRunDisabledByOperator 写下，这里
-  // 手工摆出它的落库形态）。
+  // 手工摆出它的落库形态 —— 2026-11-12 起带 metadata.error）。
   adapter.store.addMessage(session.id, {
     type: 'system',
     content: '任务已暂停，正在执行的本次运行已取消。',
     metadata: {
+      error: '任务已暂停，正在执行的本次运行已取消。',
       errorKey: CoworkErrorI18nKey.CronRunDisabledByOperator,
       cronJobId: 'job-4',
     },

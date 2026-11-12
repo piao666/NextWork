@@ -302,22 +302,25 @@ const CONVERSATION_ONLY_ERROR_KEYS: ReadonlySet<string> = new Set<string>([
    * 等多个结算出口，风险大于收益。用户能感知到的变化是「不再被红条拦在输入框上方」。
    */
   CoworkErrorI18nKey.CronDeliveryTargetUnavailable,
-  /**
-   * 「操作者亲手停用任务」中止的那一轮（2026-11-07，诊断包 d97cd0b7「任务暂停
-   * 报错」定案）—— 用户主动暂停是正常收尾，不是待办更不是故障。
-   *
-   * ⚠️ 这一条只管**存量数据**：2026-11-07 起主进程的暂停出口
-   * （settleCronRunDisabledByOperator）落的是不带 `metadata.error` 的中性通知，
-   * 本来就不进这条判定链；但升级前落库的旧会话里躺着带 error + errorKey 的
-   * 旧形态（诊断包里 seq 365 那条），不加的话用户翻旧会话照样弹错误条 +
-   * 红卡，同一个动作新旧两个说法。
-   *
-   * 与上面四条同构地「留在对话流」；样式侧由 AssistantTurnBlock 对这个 key
-   * 退灰（见 renderSystemMessage 的 styledAsError）—— 旧消息因此从红卡回到
-   * 灰提示卡，与新落库形态一致。
-   */
-  CoworkErrorI18nKey.CronRunDisabledByOperator,
 ]);
+
+/**
+ * ⚠️ **不在这个集合里**：CronRunDisabledByOperator「操作者亲手停用任务」。
+ *
+ * **2026-11-12 用户拍板移出**（原话「我要求这块的报错走 warning」）—— 暂停那一轮
+ * 现在走输入框上方的 warning 组件，卡片也回到红色错误样式。
+ *
+ * 决策史（此前翻过三轮，均已被这次拍板推翻，留作记录别再翻回去）：
+ *   - 2026-10-10 静默结算；
+ *   - 2026-10-12 落错误条（用户读成「任务出故障了」）；
+ *   - 2026-11-07 第三态：主进程落**不带 metadata.error** 的中性通知、只留在对话流，
+ *     本集合收下旧版存量形态（带 error + 暂停 key）兜底；
+ *   - **2026-11-12 拍板**：暂停也上抬 warning。主进程落库改为带 `metadata.error`
+ *     （见 settleCronRunDisabledByOperator），本集合同步移出。
+ *
+ * ⚠️ 别顺手翻掉 CronRunCancelledByOperator（删除任务 / 取消某次运行）：那句是另一
+ * 件事，维持错误条行为不动（重试按钮还有「重跑那个任务」的实际出路）。
+ */
 
 /**
  * ⚠️ **不在这个集合里**：CronRunNoResult「这一轮没有跑完，也没有任何结果」。
@@ -421,24 +424,6 @@ export const isSystemLevelCoworkError = (message: CoworkMessage): boolean => {
   const classified = classifyErrorKey(errorText);
   return classified !== null && SYSTEM_LEVEL_ERROR_KEYS.has(classified);
 };
-
-/**
- * 这条消息是不是「操作者停用任务」的**旧版错误条形态**（带 error + 暂停 errorKey）。
- *
- * 2026-11-07 起主进程对暂停落的是中性通知（不带 metadata.error，见
- * settleCronRunDisabledByOperator）—— 那种形态 `isCoworkErrorBearingMessage`
- * 本来就判 false，不走错误样式。这个 helper 认的是**升级前的存量消息**：
- * 带着旧版的 error / isError 字段、errorKey 却是暂停 key。渲染成红卡会把它
- * 说成故障，退灰（提示图标）才与新形态、与「暂停是用户自己的动作」一致。
- *
- * 唯一调用点：AssistantTurnBlock 的 styledAsError —— 把这类存量消息从错误
- * 样式里摘出去。新形态不经过这里（非 error-bearing），不重复。
- */
-export const isLegacyCronPausedErrorMessage = (message: CoworkMessage): boolean => (
-  isCoworkErrorBearingMessage(message)
-  && typeof message.metadata?.errorKey === 'string'
-  && message.metadata.errorKey.trim() === CoworkErrorI18nKey.CronRunDisabledByOperator
-);
 
 /**
  * 引擎表示「这一轮输出被长度上限截断」的 stopReason 取值。
@@ -1334,8 +1319,8 @@ export const resolveSupersededCoworkErrorIds = (
  * 一张卡）+ activeError 的 suppressedMessageIds 接手，不会退回「报了两遍」。
  *
  * 判据（刻意收窄，只动 conversation-only 那一族）：
- *   - 消息 X 是 conversation-only 错误（限流、超时预算用尽 / 投递渠道未启用 /
- *     暂停告知——全是「告知」，不是待办）；
+ *   - 消息 X 是 conversation-only 错误（限流、超时预算用尽 / 投递渠道未启用
+ *     ——全是「告知」，不是待办）；
  *   - X 之后**下一条非噪声消息**也是错误（isCoworkErrorBearingMessage，不限 key）；
  *     「背靠背」是硬条件——中间隔过任何有内容的正常消息（成功回复、用户消息）都
  *     不算取代，历史提示照常保留（用户翻回去还能看清当时发生了什么）。
@@ -1543,8 +1528,8 @@ export const resolveActiveCoworkError = (
       continue;
     }
 
-    // 只在对话流里讲的错误（限流/超时预算用尽、投递渠道未启用、暂停告知这几个
-    // 「告知」，见 CONVERSATION_ONLY_ERROR_KEYS）到这里就交回对话流 —— 它照样被
+    // 只在对话流里讲的错误（限流/超时预算用尽、投递渠道未启用这几个「告知」，
+    // 见 CONVERSATION_ONLY_ERROR_KEYS）到这里就交回对话流 —— 它照样被
     // AssistantTurnBlock 的 renderSystemMessage 渲染成一张系统消息卡片，
     // 只是不进错误条、也就不会顺带把那条从对话流里收走。
     //
