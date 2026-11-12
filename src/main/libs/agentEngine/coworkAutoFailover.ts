@@ -98,7 +98,7 @@
  * 「不写库」是硬约束，任何新写点都要先回到这份纪律复核。
  */
 
-import { isProviderRateLimitText } from '../../../common/coworkErrorClassify';
+import { isProviderRateLimitText, isUpstreamEndpointClosedError } from '../../../common/coworkErrorClassify';
 import type { IntentDimension } from './intentModelRouting';
 import { getModelRoutingCatalog, resolveDimensionOrderedChain } from './intentModelRouting';
 
@@ -202,6 +202,20 @@ export function isAutoFailoverEligibleError(
   // 文本兜底之二：模型已被服务端下架，引擎在注册表层直接拒绝（判据见
   // isRetiredServerModelText）。同理 —— 换模型必能绕开。
   if (isRetiredServerModelText(errorText)) {
+    return true;
+  }
+
+  // 文本兜底之三（2026-11-12，nextclaw-electron 76e8fdcb 同源补全）：上游把
+  // 模型 endpoint 关了整条下线 —— `InvalidEndpoint.ClosedEndpoint` /
+  // `targeted an endpoint that is currently closed` /
+  // `The model X has been offline` 三种窄判词（isUpstreamEndpointClosedError）。
+  // 现场：2026-11-12 dev 实例 strong 轮升级到 glm-5.1（目录 enabled、渠道
+  // 上游已下线，目录与渠道天然存在同步窗口），每轮 400 被 a) 归类层洗成
+  // RequestParameterInvalid、b) 本函数与 isRetiredServerModelText 全不认 ——
+  // auto 会话把引擎报错原样甩给用户，违背「auto 模式应该要切换」（2026-10-13
+  // 同族先例）。与 retired/限流同纪律：形态明确可归类（三种专用判词，宽判
+  // 会误伤限流/容量提示）、换模型必然解决 —— 不碰「未知形态不换模型」。
+  if (isUpstreamEndpointClosedError(errorText ?? '')) {
     return true;
   }
 

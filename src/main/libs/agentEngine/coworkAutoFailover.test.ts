@@ -171,6 +171,34 @@ describe('isAutoFailoverEligibleError 可切换错误判定', () => {
       'no matching models.providers["x"].models[] entry',
     )).toBe(false);
   });
+
+  // 2026-11-12 文本兜底之三（nextclaw-electron 76e8fdcb 同案）：dev 实例 strong
+  // 轮升级到 glm-5.1（目录 enabled、上游渠道已下线），每轮 400
+  // `The model glm-5.1 has been offline`。引擎将其判成 failoverReason:"format"
+  // / providerRuntimeFailureKind:"schema"，结构化判据全不中；归类层旧判词不认，
+  // auto 会话把报错原样甩给用户。三种窄判词（ClosedEndpoint/endpoint closed/
+  // model offline）都走 isUpstreamEndpointClosedError —— 换模型必然解决。
+  test('上游「模型下线/endpoint 关闭」判词 → 可切换（文本兜底之三）', () => {
+    expect(isAutoFailoverEligibleError(
+      undefined,
+      '400 The model glm-5.1 has been offline',
+    )).toBe(true);
+    expect(isAutoFailoverEligibleError(
+      {},
+      '{"error":{"message":"The model glm-5.1 has been offline","type":"Bad Request"}}',
+    )).toBe(true);
+    expect(isAutoFailoverEligibleError(
+      undefined,
+      'The request targeted an endpoint that is currently closed or temporarily unavailable.',
+    )).toBe(true);
+    expect(isAutoFailoverEligibleError(
+      undefined,
+      'InvalidEndpoint.ClosedEndpoint',
+    )).toBe(true);
+    // 窄判纪律：邻近的容量/维护提示不认。
+    expect(isAutoFailoverEligibleError(undefined, 'The channel is offline')).toBe(false);
+    expect(isAutoFailoverEligibleError(undefined, 'model offline temporarily')).toBe(false);
+  });
 });
 
 describe('resolveNextAutoFailoverModel 候选解析', () => {

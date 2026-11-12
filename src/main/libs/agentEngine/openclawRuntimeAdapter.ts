@@ -123,10 +123,6 @@ import type { SubagentRunStore } from '../../subagentRunStore';
 import { hasInFlightConfigSync, waitForConfigSyncSettled } from '../configSyncGate';
 import { setCoworkProxySessionId } from '../coworkOpenAICompatProxy';
 import {
-  OpenClawConfigDeliveryMode,
-  type OpenClawConfigDeliveryResult,
-} from '../openclawConfigDelivery';
-import {
   extractAskUserCallFromAssistantText,
   extractOpenClawAssistantStreamDelta,
   extractOpenClawAssistantStreamParts,
@@ -143,6 +139,10 @@ import {
   parseManagedSessionKey,
   resolveEngineSessionKey,
 } from '../openclawChannelSessionSync';
+import {
+  OpenClawConfigDeliveryMode,
+  type OpenClawConfigDeliveryResult,
+} from '../openclawConfigDelivery';
 import { ConfigWorkloadState } from '../openclawConfigObservation';
 import {
   OPENCLAW_AGENT_TIMEOUT_SECONDS,
@@ -10199,8 +10199,6 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       const classifyTookMs = tierClassifyRuleHit
         ? 0
         : (tierClassifyStartedAtMs ? Date.now() - tierClassifyStartedAtMs : 0);
-      const wantsStrongTier = effectiveComplexity
-        && (effectiveComplexity === 'complex' || effectiveComplexity === 'reasoning');
       // null 兜底是并集（2026-09-23 用户报障，台账 0923）：分类器超时（null）
       // 时，「长任务形态」与会话上一轮实际跑的档位是两个独立信号，任一命中
       // 即升强档。上一轮档位的继承过去被 isShortAnaphoraShaped 的指代句式
@@ -10287,9 +10285,6 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       const wantsStrongTierForTurn = LEGACY_LIVE_MODES.has(routingChainMode) && legacyTierDecision
         ? legacyTierDecision.tier === 'strong'
         : tierDecision.tier === 'strong';
-      const nullTierFallback = legacyTierDecision
-        ? legacyTierDecision.via === 'null-fallback'
-        : (tierDecision.source === 'l3_null_protection' || tierDecision.source === 'null_inherited_tier');
       const strongTierVia = (
         legacyTierDecision
           ? legacyTierDecision.via

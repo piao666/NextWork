@@ -1781,8 +1781,14 @@ describe('CronJobService model-unavailable auto retry', () => {
     consumeRecentOpenClawTokenProxyQuotaError();
   });
 
-  test('a scrubbed 403 with no proxy evidence is still left alone', async () => {
-    // 反向：没有这份证据时行为一个字不变 —— 「引擎说不出原因」整类不能被拉进换模型。
+  test('a scrubbed 403 with no proxy evidence falls to the any-error catch-all', async () => {
+    // 2026-11-11 用户拍板（原话「只要任何报错就给我切换模型，重试」，
+    // nextclaw-electron 76e8fdcb 同源移植）：没有 proxy 证据、
+    // model-unavailable / context-overflow 两条判据都不认领的洗后模板，旧语义
+    // 是整类放着不动 —— 现在 any-error catch-all 接走换模型重跑。现场正是它要堵
+    // 的洞（诊断包 8d471d3d）：glm-5.1 被上游下线，判词第三形态两条判据全哑火。
+    // 真欠费的防 churn 不靠「不认识就不动」，靠 isCatchAllModelFallbackEligible 的
+    // 欠费排除项（文本 + proxy 证据双路）。
     consumeRecentOpenClawTokenProxyQuotaError();
     let job = makeGatewayJob({
       id: 'job-2',
@@ -1796,9 +1802,13 @@ describe('CronJobService model-unavailable auto retry', () => {
     await vi.waitFor(() => expect(request).toHaveBeenCalled());
     job = { ...job, state: { lastRunAtMs: 2, lastRunStatus: GatewayStatus.Error, lastError: 'LLM request failed.' } };
     service.notifyGatewayReady();
-    await new Promise(resolve => setTimeout(resolve, 20));
-
-    expect(hook).not.toHaveBeenCalled();
+    await vi.waitFor(() =>
+      expect(hook).toHaveBeenCalledWith({
+        jobId: 'job-2',
+        modelRef: 'qwen3.6-flash',
+        reason: 'any-error',
+      }),
+    );
     service.stopPolling();
   });
 
@@ -1827,7 +1837,10 @@ describe('CronJobService model-unavailable auto retry', () => {
     service.stopPolling();
   });
 
-  test('ignores non-model failures and jobs without a model ref', async () => {
+  test('any-error claims unknown-cause failures; jobs without a model ref stay out', async () => {
+    // 2026-11-11 any-error catch-all：判不出成因的失败（'agent timeout' 文本没有
+    // lastDurationMs 时长证据，超时钩子也不认领）也换模型重跑；但没有 modelRef 的
+    // 任务走引擎 auto 路由，这条钩子不掺和（modelRef 闸在 catch-all 之后，保持原样）。
     let job = makeGatewayJob({
       id: 'job-1',
       payload: { kind: PayloadKind.AgentTurn, message: 'Report', model: 'qwen3.6-plus' },
@@ -1848,9 +1861,15 @@ describe('CronJobService model-unavailable auto retry', () => {
     job = { ...job, state: { lastRunAtMs: 2, lastRunStatus: GatewayStatus.Error, lastError: 'agent timeout' } };
     noModelJob = { ...noModelJob, state: { lastRunAtMs: 2, lastRunStatus: GatewayStatus.Error, lastError: MODEL_ALLOWLIST_ERROR } };
     service.notifyGatewayReady();
-    await new Promise(resolve => setTimeout(resolve, 20));
-
-    expect(hook).not.toHaveBeenCalled();
+    await vi.waitFor(() =>
+      expect(hook).toHaveBeenCalledWith({
+        jobId: 'job-1',
+        modelRef: 'qwen3.6-plus',
+        reason: 'any-error',
+      }),
+    );
+    // 没有模型 ref 的 job-2（哪怕 error 是 allowlist 形态）不进这条钩子。
+    expect(hook).toHaveBeenCalledTimes(1);
     service.stopPolling();
   });
 
@@ -1908,7 +1927,7 @@ describe('CronJobService BUG-004 timeout auto retry', () => {
     return { service, request };
   }
 
-  function makeTimeoutJob(lastError: string) {
+  function makeTimeoutJob(_lastError: string) {
     return makeGatewayJob({
       id: 'job-t1',
       payload: {

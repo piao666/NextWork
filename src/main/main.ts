@@ -176,7 +176,6 @@ import {
   OpenClawEnginePhase,
   OpenClawGatewayRepairErrorCode,
 } from '../shared/openclawEngine/constants';
-import { PlatformRegistry } from '../shared/platform';
 import {
   ModelRuntimeProfile,
   OpenClawProviderId,
@@ -528,8 +527,6 @@ import {
   syncServerModelConfigIfNeeded,
 } from './libs/openclawAgentModels';
 import {
-  buildManagedSessionKey,
-  DEFAULT_MANAGED_AGENT_ID,
   OpenClawChannelSessionSync,
   resolveEngineSessionKey,
 } from './libs/openclawChannelSessionSync';
@@ -7585,17 +7582,6 @@ if (!gotTheLock) {
     ...buildKeyfromPayload(),
   });
 
-  const appendKeyfromQuery = (url: string): string => {
-    const parsed = new URL(url);
-    const payload = buildKeyfromPayload();
-    for (const [key, value] of Object.entries(payload)) {
-      if (value) {
-        parsed.searchParams.set(key, String(value));
-      }
-    }
-    return parsed.toString();
-  };
-
   const emitAuthLifecycleEvent = (event: AuthLifecycleEvent): void => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send(AuthIpcChannel.LifecycleEvent, event);
@@ -7884,6 +7870,13 @@ if (!gotTheLock) {
      * 撞回同一堵墙，只有换个 contextWindow 更大的候选才有救。
      */
     contextOverflow?: boolean;
+    /**
+     * **任何报错兜底**（2026-11-11 用户拍板：「只要任何报错就给我切换模型，重试」，
+     * nextclaw-electron 76e8fdcb 同源移植）：来自 any-error 通道（cronJobService
+     * 里「其它钩子都不认领」的失败）时传 true —— planCronModelFallback 据此跳过
+     * retry-current 直接换模型。语义与注释见 planCronModelFallback 的 forceSwitch。
+     */
+    forceModelSwitch?: boolean;
   }): Promise<
     | { action: 'keep' }
     | { action: 'switched'; modelRef: string }
@@ -7894,6 +7887,14 @@ if (!gotTheLock) {
     }
     const service = getCronJobService();
     const task = await service.getJob(options.jobId);
+    // 成功即清账（2026-11-11 随 any-error 通道一起加）：`cronModelFallbackTried` 记的
+    // 是「连续失败换过哪些模型」，任务一旦跑成一轮就翻篇。不清的话，一个偶尔失败
+    // 的任务会把整条候选链慢慢「吃穿」—— 每次失败换一个、tried 只增不减，最后
+    // chain-exhausted 永久 give-up，尽管每个模型单跑都好好的。挂在本函数这条
+    // 路上天然生效：失败钩子与 preflight 都过这里，上一轮成功 → 清零。
+    if (task?.state?.lastStatus === 'success') {
+      cronModelFallbackTried.delete(options.jobId);
+    }
     const taskModelRef =
       (task?.payload?.kind === 'agentTurn' ? task.payload.model?.trim() : '') ||
       options.fallbackModelRef;
@@ -7926,6 +7927,9 @@ if (!gotTheLock) {
       // 上下文溢出与上面那条同一种「目录说它还在，但重跑救不了」：见
       // planCronModelFallback 里这个参数的注释。
       currentModelFailedByContextOverflow: options.contextOverflow === true,
+      // any-error 兜底（2026-11-11）：跳过 retry-current 直接换候选，
+      // 语义与排除清单见 planCronModelFallback 的 forceSwitch。
+      forceSwitch: options.forceModelSwitch === true,
       triedModelIds: cronModelFallbackTried.get(options.jobId) ?? [],
       resolvePromptTier: () =>
         resolveCronPromptTier(task?.payload?.kind === 'agentTurn' ? task.payload.message ?? '' : ''),
@@ -7971,16 +7975,21 @@ if (!gotTheLock) {
   const handleCronModelUnavailableFailure = async (options: {
     jobId: string;
     modelRef: string;
-    /** 见 CronJobServiceDeps.onModelUnavailableFailure：两种形态共用这条出口。 */
-    reason?: 'model-unavailable' | 'context-overflow';
+    /**
+     * 见 CronJobServiceDeps.onModelUnavailableFailure：三种形态共用这条出口
+     * （2026-11-11 第三种 any-error，用户拍板「只要任何报错就给我切换模型，重试」）。
+     */
+    reason?: 'model-unavailable' | 'context-overflow' | 'any-error';
   }): Promise<boolean> => {
     const contextOverflow = options.reason === 'context-overflow';
+    const anyError = options.reason === 'any-error';
     try {
       const result = await applyCronModelFallback({
         jobId: options.jobId,
         fallbackModelRef: options.modelRef,
         refreshCatalogFirst: true,
         ...(contextOverflow ? { contextOverflow: true } : {}),
+        ...(anyError ? { forceModelSwitch: true } : {}),
       });
       if (result.action === 'give-up') {
         console.warn(
@@ -13471,7 +13480,6 @@ if (sessionAgentId !== 'main') {
       // （layaTierChain.settleShadowRaceTrace），turn 路径零等待、零串行。
       // 台账侧 shadowRace* 三字段（Step 5 起）退役为「可选快照」——本通道不写
       // （trace 文件是唯一权威源，日报 join run_id/session 取回，避免双源歧义）。
-      let l2ShadowTraceSettled = false;
       if (classifyEnabled && !manualModelSelection) {
         // Step 4 rule layer (0913 decision ⑤): deterministic classes skip
         // the model call. B1（2026-11-05，与引擎侧同构）：旧短指代族 + 宽承接族
@@ -13557,7 +13565,6 @@ if (sessionAgentId !== 'main') {
                 channel: 'direct',
                 startedAtMs: shadowStartedAtMs,
               });
-              l2ShadowTraceSettled = true;
             }
             const l2 = await classifyDirectByLayaChain({
               taskText: [
@@ -13708,8 +13715,6 @@ if (sessionAgentId !== 'main') {
       // 的 B 臂把所有下游当「null 轮」误记。
       const effectiveComplexity = l2ChainMode === 'laya' ? l2EffectiveComplexity : (classification?.complexity ?? null);
       if (routeTierEnabled && !userPickedModel) {
-        const wantsStrongTier = effectiveComplexity !== null
-          && (effectiveComplexity === 'complex' || effectiveComplexity === 'reasoning');
         // Null fallback (0913 §九, same contract as the engine side): a null
         // verdict is an absence, not a verdict — a long-task-shaped prompt
         // that timed out takes the conservative strong tier for THIS turn.
@@ -13745,8 +13750,6 @@ if (sessionAgentId !== 'main') {
           l3Strong: longTaskShapeHit,
           inherited: nullInheritedVerdict,
         });
-        const nullTierFallback = tierDecision.source === 'l3_null_protection'
-          || tierDecision.source === 'null_inherited_tier';
         // ── T3 旁路对比（形态 A，裁决⑥）：direct 通道同构接线 ─────────────
         // 与引擎侧同一套纪律：legacy 判定只在 legacy/compare 轮计算，输入共用
         // 本轮分类结果与 null 轮台账读取；era 的 direct 继承臂没有轻交互否决
