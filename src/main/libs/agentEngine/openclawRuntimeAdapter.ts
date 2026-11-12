@@ -4538,6 +4538,20 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    */
   private readonly lifecycleErroredRunIdAtMs = new Map<string, number>();
   private readonly lifecycleRestartedRunIdAtMs = new Map<string, number>();
+  /**
+   * 「因 gatewayClient 为空而没补上模型名」的消息，等客户端重建后立刻补一次。
+   *
+   * 2026-11-12 客户机 TWT（孪生会话 d7529973）：config-sync 硬重启把客户端置 null
+   * 58 秒，恰好吃掉 chat.final 之后 2 秒那次唯一的补写时机。退避重试（10s/30s/60s）
+   * 本身能盖住这个窗口，但它靠的是「重启时长 < 累计 100s」这个运气前提；客户端
+   * 重建成功是**确定信号**，拿它当触发器比掐时间可靠。两条路并存，先到先用。
+   *
+   * key 用 `sessionId:messageId`，天然去重；补写成功后即删除，幂等。
+   */
+  private readonly pendingUsageSyncBackfill = new Map<
+    string,
+    { sessionId: string; sessionKey: string; assistantMessageId: string }
+  >();
   private static readonly STOP_COOLDOWN_MS = 10_000; // 10 seconds
   private static readonly RECENTLY_CLOSED_RUN_ID_TTL_MS = 120_000;
   private static readonly RECENTLY_CLOSED_RUN_ID_LIMIT = 1000;
@@ -10689,6 +10703,11 @@ this.logAssistantModelLabel(
           this.recoverFromTolerantDisconnect();
           void this.replayHeldChatSends();
         }
+        // 客户端重建 = 「补模型名」的确定时机（2026-11-12 客户机 TWT 孪生会话
+        // d7529973：硬重启空窗 58 秒吃掉 chat.final 后 2 秒那次唯一补写）。
+        // 与上面的容忍模式恢复互不依赖——后者只处理 activeTurns 里存活的 turn，
+        // 而本轮 turn 早已在 chat.final 处结算掉了。
+        void this.backfillPendingUsageSyncs();
       },
       onConnectError: (error: Error) => {
         console.error('[ChannelSync] GatewayClient: onConnectError —', error.message);
@@ -19385,7 +19404,23 @@ this.logAssistantModelLabel(
     retryAttempt = 0,
   ): Promise<void> {
     const client = this.gatewayClient;
-    if (!client) return;
+    // 2026-11-12 客户机 TWT（孪生会话 d7529973）实锤：这段早退**在 try 之外**，
+    // 于是 1130 加的 10s/30s/60s 退避一次都用不上。现场是 config-sync 的
+    // `reason=server-models-restored` 硬重启把 gatewayClient 置 null 达 58 秒
+    // （14:10:51.868 拆 → 14:11:50.454 重建），恰好盖住 chat.final 之后 2 秒
+    // 那次唯一的补写时机：模型名整块丢失，且全程零日志。这里把「拿不到客户端」
+    // 与非空判据一样送进退避队列，等客户端重建后再补。
+    if (!client) {
+      this.scheduleUsageSyncRetry({
+        sessionId,
+        sessionKey,
+        assistantMessageId,
+        retryAttempt,
+        reason: 'gateway client unavailable',
+        registerBackfill: true,
+      });
+      return;
+    }
 
     try {
       const history = await client.request<{ messages?: unknown[] }>('chat.history', {
@@ -19489,6 +19524,8 @@ this.logAssistantModelLabel(
       this.store.updateMessage(sessionId, targetMessageId, {
         metadata: usageMetadata as CoworkMessageMetadata,
       });
+      // 补上了就撤掉待补偿登记，避免 onHelloOk 重复跑一遍。
+      this.pendingUsageSyncBackfill.delete(`${sessionId}:${targetMessageId}`);
 
       console.debug('[OpenClawRuntime] syncUsageMetadata success:', sessionId, resolvedModel ?? 'unknown-model', `in=${inputTokens ?? '-'} out=${outputTokens ?? '-'} ctx=${contextPercent ?? '-'}% cacheRead=${cacheReadTokens ?? '-'} agent=${agentName ?? '-'}`);
 
@@ -19506,21 +19543,104 @@ this.logAssistantModelLabel(
       // degraded），本轮唯一能落模型名的路径就此断流——孪生 agent 的 turn.model
       // 本来就是空的，结果消息底部「模型名」整块消失。10s/30s/60s 三次退避覆盖
       // 常见的抖动窗；会话/消息可能已被清理，重试内部各处都有判空，天然幂等。
-      if (retryAttempt < OpenClawRuntimeAdapter.USAGE_SYNC_RETRY_DELAYS_MS.length) {
-        const delayMs = OpenClawRuntimeAdapter.USAGE_SYNC_RETRY_DELAYS_MS[retryAttempt];
-        console.debug(
-          '[OpenClawRuntime] syncUsageMetadata failed, will retry:',
-          `sessionId=${sessionId}`,
-          `attempt=${retryAttempt + 1}/${OpenClawRuntimeAdapter.USAGE_SYNC_RETRY_DELAYS_MS.length}`,
-          `delayMs=${delayMs}`,
+      this.scheduleUsageSyncRetry({
+        sessionId,
+        sessionKey,
+        assistantMessageId,
+        retryAttempt,
+        reason: 'chat.history request failed',
+        detail: error,
+      });
+    }
+  }
+
+  /**
+   * 把一次「没拿到模型名」的同步失败排进退避队列。
+   *
+   * 两条触发路径共用（2026-11-12 客户机 TWT 会话 d7529973 定案）：
+   *   - `gatewayClient` 为 null——config-sync 硬重启的空窗，本次 58 秒；
+   *   - `chat.history` 请求抛错——gateway 高负载降级窗。
+   * 两者对「补模型名」的后果完全一样：这一轮唯一的数据来源断流。此前只有后者
+   * 进重试，前者在 try 之外静默 return，模型名就此永久丢失。
+   */
+  private scheduleUsageSyncRetry(options: {
+    sessionId: string;
+    sessionKey: string;
+    assistantMessageId: string;
+    retryAttempt: number;
+    reason: string;
+    /** 客户端为空时登记「重建后补偿」，见 pendingUsageSyncBackfill。 */
+    registerBackfill?: boolean;
+    detail?: unknown;
+  }): void {
+    const { sessionId, sessionKey, assistantMessageId, retryAttempt, reason, detail } = options;
+    const delays = OpenClawRuntimeAdapter.USAGE_SYNC_RETRY_DELAYS_MS;
+    if (retryAttempt >= delays.length) {
+      console.debug(
+        '[OpenClawRuntime] syncUsageMetadata gave up after retries:',
+        `sessionId=${sessionId}`,
+        `attempts=${retryAttempt}`,
+        `reason=${reason}`,
+        detail,
+      );
+      return;
+    }
+    const delayMs = delays[retryAttempt];
+    // 客户端为空时登记补偿：退避重试可能全部落在重启空窗里，客户端重建
+    // （onHelloOk）才是确定能补上的时机。两条路并存，谁先成谁落库。
+    if (options.registerBackfill) {
+      this.pendingUsageSyncBackfill.set(`${sessionId}:${assistantMessageId}`, {
+        sessionId,
+        sessionKey,
+        assistantMessageId,
+      });
+    }
+    console.debug(
+      '[OpenClawRuntime] syncUsageMetadata failed, will retry:',
+      `sessionId=${sessionId}`,
+      `attempt=${retryAttempt + 1}/${delays.length}`,
+      `delayMs=${delayMs}`,
+      `reason=${reason}`,
+      detail,
+    );
+    setTimeout(() => {
+      void this.syncUsageMetadata(sessionId, sessionKey, assistantMessageId, retryAttempt + 1);
+    }, delayMs);
+  }
+
+  /**
+   * 客户端重建后，把重启空窗里没补上模型名的消息一次性补回。
+   *
+   * 与退避重试是两条并行的路：退避掐时间（10s/30s/60s 累计 100s），这条认信号
+   * （onHelloOk）。重启短于 100s 时两条都可能先到，所以：
+   *   - 写入前先看消息 metadata 是否已有 model，有就当作已完成、直接销账；
+   *   - key 是 `sessionId:messageId`，重复登记天然去重；
+   *   - `syncUsageMetadata` 成功后会自己删除对应登记项。
+   * 三者叠加后这里可以无条件重入，不会写出重复或错误的标签。
+   *
+   * 单条失败不影响其余条目：整个循环放在 try 里，异常只记日志。
+   */
+  private async backfillPendingUsageSyncs(): Promise<void> {
+    if (this.pendingUsageSyncBackfill.size === 0) return;
+    const pending = Array.from(this.pendingUsageSyncBackfill.values());
+    this.pendingUsageSyncBackfill.clear();
+    console.log(
+      `[OpenClawRuntime] gateway client ready — backfilling model labels for ${pending.length} message(s)`,
+    );
+    for (const entry of pending) {
+      try {
+        const metadata = this.store.getMessageMetadata?.(entry.sessionId, entry.assistantMessageId);
+        const existingModel = typeof metadata?.model === 'string' ? metadata.model.trim() : '';
+        if (existingModel) continue; // 退避那条路已经补上了
+        await this.syncUsageMetadata(entry.sessionId, entry.sessionKey, entry.assistantMessageId);
+      } catch (error) {
+        console.warn(
+          '[OpenClawRuntime] model label backfill failed after gateway reconnect:',
+          `sessionId=${entry.sessionId}`,
+          `messageId=${entry.assistantMessageId}`,
           error,
         );
-        setTimeout(() => {
-          void this.syncUsageMetadata(sessionId, sessionKey, assistantMessageId, retryAttempt + 1);
-        }, delayMs);
-        return;
       }
-      console.debug('[OpenClawRuntime] syncUsageMetadata failed:', error);
     }
   }
 

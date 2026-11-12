@@ -13065,6 +13065,123 @@ test('final assistant metadata strips a stale empty-string model instead of pers
   });
 });
 
+// 2026-11-12 客户机 TWT 孪生会话 d7529973（底部模型名缺失）定案：
+// config-sync 的 `reason=server-models-restored` 硬重启把 gatewayClient 置 null
+// 达 58 秒（14:10:51.868 拆 → 14:11:50.454 重建），恰好盖住 chat.final 之后
+// 2 秒那唯一的补写时机。此前 `if (!client) return;` 在 try 之外，退避重试一次
+// 都用不上，模型名整块丢失且全程零日志。现在「拿不到客户端」同样进重试队列，
+// 并把这条消息登记进 pendingUsageSyncBackfill，等客户端重建后补。
+test('usage metadata sync survives a gateway restart window and backfills after reconnect', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: 'Hello', timestamp: 1, metadata: {} },
+      {
+        id: 'msg-2',
+        type: 'assistant',
+        content: 'Visible answer',
+        timestamp: 2,
+        metadata: { isStreaming: false, isFinal: true },
+      },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    // 硬重启空窗：客户端已被 disconnectGatewayClient 置 null。
+    adapter.gatewayClient = null;
+
+    await (adapter as unknown as {
+      syncUsageMetadata: (sessionId: string, sessionKey: string, assistantMessageId: string) => Promise<void>;
+    }).syncUsageMetadata(session.id, sessionKey, 'msg-2');
+
+    // 客户端为空时什么都没写（空值守卫同样不该落空串）。
+    expect(session.messages[1].metadata).toEqual({ isStreaming: false, isFinal: true });
+
+    // 退避 10s/30s/60s 全部落在空窗里 —— 这正是现场的 58 秒形态。
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(session.messages[1].metadata).toEqual({ isStreaming: false, isFinal: true });
+
+    // 空窗期间登记项必须还在（每条重试都会重复 set 同一个 key，天然去重）。
+    const pending = (adapter as unknown as {
+      pendingUsageSyncBackfill: Map<string, unknown>;
+    }).pendingUsageSyncBackfill;
+    expect(pending.has(`${session.id}:msg-2`)).toBe(true);
+
+    // 14:11:50 客户端重建（onHelloOk）。补写走的是确定信号，不掐时间。
+    let historyRequests = 0;
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async (method: string) => {
+        if (method !== 'chat.history') {
+          // refreshSessionContextTokens 的 sessions.list 之类旁路请求。
+          return { entries: [] };
+        }
+        historyRequests += 1;
+        return {
+          messages: [
+            { role: 'user', content: 'Hello' },
+            {
+              role: 'assistant',
+              content: 'Visible answer',
+              model: 'lobsterai-server/qwen3.7-max',
+              usage: { input: 1635, output: 691 },
+            },
+          ],
+        };
+      },
+    };
+
+    await (adapter as unknown as { backfillPendingUsageSyncs: () => Promise<void> })
+      .backfillPendingUsageSyncs();
+
+    expect(historyRequests).toBe(1);
+    expect(session.messages[1].metadata).toMatchObject({
+      model: 'lobsterai-server/qwen3.7-max',
+      usage: { inputTokens: 1635, outputTokens: 691 },
+    });
+    // 补上即销账，重复的 onHelloOk 不会二次写。
+    expect(pending.size).toBe(0);
+  } finally {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  }
+});
+
+// 与上一条互补：退避重试和 onHelloOk 补偿是两条并行的路，重启短于 100s 时
+// 两条都可能先到。先到的那条已经落了模型名，后到的必须直接跳过（否则会拿
+// 同一个 chat.history 结果再写一遍，白白多一次请求）。
+test('model label backfill skips messages that already carry a model', async () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: 'Hello', timestamp: 1, metadata: {} },
+    {
+      id: 'msg-2',
+      type: 'assistant',
+      content: 'Visible answer',
+      timestamp: 2,
+      metadata: { isStreaming: false, isFinal: true, model: 'lobsterai-server/qwen3.7-max' },
+    },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const requestSpy = vi.fn(async () => ({ messages: [] }));
+  adapter.gatewayClient = { start: () => {}, stop: () => {}, request: requestSpy };
+  (adapter as unknown as {
+    pendingUsageSyncBackfill: Map<string, { sessionId: string; sessionKey: string; assistantMessageId: string }>;
+  }).pendingUsageSyncBackfill.set(`${session.id}:msg-2`, {
+    sessionId: session.id,
+    sessionKey,
+    assistantMessageId: 'msg-2',
+  });
+
+  await (adapter as unknown as { backfillPendingUsageSyncs: () => Promise<void> })
+    .backfillPendingUsageSyncs();
+
+  expect(requestSpy).not.toHaveBeenCalled();
+  expect(session.messages[1].metadata).toMatchObject({
+    model: 'lobsterai-server/qwen3.7-max',
+  });
+});
+
 test('memory maintenance wait is canceled when a follow-up run starts', async () => {
   vi.useFakeTimers();
   try {
