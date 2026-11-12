@@ -21,6 +21,7 @@ import {
   isValidCronTimeZone,
   localizeScheduledTaskDeliveryError,
   resolveScheduledTaskErrorDetail,
+  shouldLoadRunSessionContent,
   stripCronMetadataPrefix,
   TaskDisplayStatus,
 } from './utils';
@@ -917,5 +918,48 @@ describe('isValidCronTimeZone', () => {
   test('留空合法（表示用系统时区），纯空白同视', () => {
     expect(isValidCronTimeZone('')).toBe(true);
     expect(isValidCronTimeZone('   ')).toBe(true);
+  });
+});
+
+// 2026-11-12 测试口径：「定时任务报错的时候，只展示报错信息」，没有会话来源时
+// 也别再空转重试、最后端出「会话记录同步失败，请稍后重试」。
+describe('shouldLoadRunSessionContent', () => {
+  test('失败 / 跳过的 run 不拉会话内容（只展示报错）', () => {
+    // 即使 sessionId / sessionKey 都在，失败轮也没有「跑成功对应的一段会话」，
+    // 正文区应当留空、只由顶部错误行承担。
+    expect(
+      shouldLoadRunSessionContent({
+        runStatus: 'error',
+        sessionId: 'sess-1',
+        sessionKey: 'agent:main:cron:job-1:run:run-1',
+      }),
+    ).toBe(false);
+    expect(
+      shouldLoadRunSessionContent({ runStatus: 'skipped', sessionId: 'sess-1' }),
+    ).toBe(false);
+  });
+
+  test('成功 run 照常加载（原默认逻辑不变）', () => {
+    expect(
+      shouldLoadRunSessionContent({ runStatus: 'success', sessionId: 'sess-1' }),
+    ).toBe(true);
+    expect(
+      shouldLoadRunSessionContent({
+        runStatus: 'success',
+        sessionKey: 'agent:main:cron:job-1',
+      }),
+    ).toBe(true);
+    // runStatus 缺席（老调用方 / 老台账记录）按原逻辑：有来源就拉。
+    expect(shouldLoadRunSessionContent({ sessionId: 'sess-1' })).toBe(true);
+  });
+
+  test('完全没有会话来源时不发请求、不进重试', () => {
+    expect(shouldLoadRunSessionContent({ runStatus: 'success' })).toBe(false);
+    expect(
+      shouldLoadRunSessionContent({ runStatus: 'success', sessionId: null, sessionKey: null }),
+    ).toBe(false);
+    expect(
+      shouldLoadRunSessionContent({ runStatus: 'success', sessionId: '   ', sessionKey: '' }),
+    ).toBe(false);
   });
 });

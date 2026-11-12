@@ -5,6 +5,7 @@ import { useSelector } from 'react-redux';
 
 import { AgentId } from '@shared/agent';
 import { extractOpenClawCronRunIdFromSessionKey } from '@shared/cowork/openclawCronSessionKey';
+import { TaskStatus } from '../../../scheduledTask/constants';
 import { selectIsPostpaidEnterpriseAccount } from '../../features/enterpriseAccount/selectors';
 import {
   LocalFileRescueProvider,
@@ -31,7 +32,13 @@ import {
   sliceMessagesForCronRun,
 } from '../cowork/messageDisplayUtils';
 import UserMessageItem from '../cowork/UserMessageItem';
-import { formatDateTime, formatScheduledTaskRunError, isLocalProviderSkippedError, stripCronMetadataPrefix } from './utils';
+import {
+  formatDateTime,
+  formatScheduledTaskRunError,
+  isLocalProviderSkippedError,
+  shouldLoadRunSessionContent,
+  stripCronMetadataPrefix,
+} from './utils';
 
 interface RunSessionModalProps {
   /** Task name shown as the modal title instead of the raw session key. */
@@ -151,6 +158,11 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
     return null;
   }, [runError, runStatus, runDurationMs, runTimeoutSeconds]);
   const runFallbackContent = useMemo(() => {
+    // 失败 / 跳过的 run 只展示报错信息（2026-11-12 用户口径）：
+    //   「定时任务报错的时候，只展示报错信息，没有成功对应的会话内容」。
+    // 报错由顶部错误行承担（runHeaderNotice，与运行历史列表行同函数同参数），
+    // 正文兜底不再端 runSummary —— 否则「报错 + 本轮摘要」同屏，读起来像报了两层。
+    if (runStatus === TaskStatus.Error || runStatus === TaskStatus.Skipped) return '';
     const summary = runSummary?.trim();
     // 台账 summary 存的是裸 `NO_REPLY` 字面量（静默完成轮，模型按无人值守前言回
     // 了它、run 正常成功）。会话流落库的对应物是那句中文告知，这里按同一句本地化
@@ -167,9 +179,23 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
       durationMs: runDurationMs,
       timeoutSeconds: runTimeoutSeconds,
     });
-  }, [runError, runDurationMs, runTimeoutSeconds, runSummary, runHeaderNotice]);
+  }, [runError, runDurationMs, runTimeoutSeconds, runSummary, runHeaderNotice, runStatus]);
 
   const loadSession = useCallback(async (isRetry = false): Promise<boolean> => {
+    // 该不该去找会话内容，判据见 shouldLoadRunSessionContent 的注释：
+    //   ① 失败 / 跳过的 run 只展示报错，正文本来就没有成功对应的一段会话；
+    //   ② sessionId / sessionKey 双双缺席时无源可查，重试必然空转。
+    // 两种形态此前都会空转 5 轮 × 3 秒，最后端出「会话记录同步失败，请稍后重试」
+    // （2026-11-12 测试反馈：没有会话的时候别展示同步失败，本来就没数据）。
+    // 现在直接按「无内容」收口：不发请求、不进重试，正文只剩顶部错误行
+    // （与运行历史列表行同函数同参数，见 runHeaderNotice）。
+    if (!shouldLoadRunSessionContent({ runStatus, sessionId, sessionKey })) {
+      setSession(null);
+      setLoading(false);
+      setError(null);
+      return true;
+    }
+
     if (!isRetry) {
       setLoading(true);
       setError(null);
@@ -225,7 +251,7 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
     } catch {
       return false;
     }
-  }, [runFallbackContent, sessionId, sessionKey]);
+  }, [runFallbackContent, runStatus, sessionId, sessionKey]);
 
   useEffect(() => {
     cancelledRef.current = false;
@@ -544,7 +570,10 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
             </div>
           )}
 
-          {!loading && !error && turns.length === 0 && !runFallbackContent && (
+          {/* 失败轮的正文留空：报错已经由顶部错误行给出，底下再挂一句「暂无运行
+              记录」等于同一件事说两遍（2026-11-12 用户口径：「定时任务报错的时候，
+              只展示报错信息」）。 */}
+          {!loading && !error && turns.length === 0 && !runFallbackContent && !runHeaderNotice && (
             <div className="flex items-center justify-center py-16">
               <span className="text-sm text-secondary">
                 {i18nService.t('scheduledTasksNoRuns')}
