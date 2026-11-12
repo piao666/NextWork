@@ -1,5 +1,4 @@
 import { ArrowTopRightOnSquareIcon } from '@heroicons/react/20/solid';
-import { FolderIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useDispatch } from 'react-redux';
@@ -10,6 +9,8 @@ import { type Artifact, ArtifactTypeValue } from '@/types/artifact';
 import { revealLocalPathWithToast, showShellFailureToast } from '@/utils/localFileActions';
 
 import { ENABLE_ARTIFACT_SHARE } from '../../../shared/featureFlags';
+import EmployeeIcon from '../icons/EmployeeIcon';
+import { EmployeeIconName } from '../icons/employeeIconData';
 import { useOptionalArtifactFileShare } from './ArtifactFileShareController';
 import { isArtifactFileShareable } from './artifactFileSharePolicy';
 import ArtifactPreviewIdentity, { ArtifactPreviewGlobeIcon } from './ArtifactPreviewIdentity';
@@ -25,28 +26,6 @@ const AppIcon: React.FC<{ className?: string }> = ({ className }) => (
     <path d="M8 12h8" />
     <path d="M12 8v8" />
   </svg>
-);
-
-/**
- * Reserves the share button's footprint on cards that have no share entry, so
- * the open action stays aligned across every card in a session. The real button
- * is mirrored invisibly instead of using a fixed-width spacer because its width
- * is driven by its own padding and label, and grows with longer translations.
- * Reserved only while the group holds more than one card (see reserveShareSlot):
- * a lone card has nothing to align with, so it keeps the open action flush against
- * the card's right edge instead of blank space.
- */
-const ShareButtonPlaceholder: React.FC = () => (
-  <span
-    aria-hidden="true"
-    className="invisible inline-flex h-9 flex-shrink-0 items-center justify-center gap-1.5 rounded-lg border-[0.5px] border-border bg-transparent px-3 text-sm font-medium dark:border-border"
-  >
-    <i
-      className="iconfont icon-NC_icon_dakaixinyeqian"
-      style={{ fontSize: 16, lineHeight: 1 }}
-    />
-    <span>{t('htmlShare')}</span>
-  </span>
 );
 
 function normalizeFilePath(filePath: string): string {
@@ -139,7 +118,7 @@ const OpenDropdown: React.FC<OpenDropdownProps> = ({
       systemAppActionCount +
       revealActionCount +
       (browserOpenAction ? 1 : 0);
-    const naturalHeight = loading ? 88 : Math.max(88, actionCount * 36 + 16);
+    const naturalHeight = loading ? 88 : Math.max(88, actionCount * 38 + 16 + (revealActionCount ? 16 : 0));
     const estimatedHeight = Math.min(MAX_MENU_HEIGHT, naturalHeight);
     const spaceBelow = window.innerHeight - rect.bottom - 8;
     const spaceAbove = rect.top - 8;
@@ -154,7 +133,7 @@ const OpenDropdown: React.FC<OpenDropdownProps> = ({
         ? Math.max(8, window.innerHeight - estimatedHeight - 8)
         : 8;
     }
-    const left = Math.min(rect.right, window.innerWidth - 200);
+    const left = Math.max(248, Math.min(rect.right, window.innerWidth - 8));
     setPosition({ top, left });
   }, [anchorRef, apps, browserOpenAction, browserUrl, filePath, loading, revealFolderPath]);
 
@@ -242,7 +221,7 @@ const OpenDropdown: React.FC<OpenDropdownProps> = ({
   return createPortal(
     <div
       ref={menuRef}
-      className="fixed z-[10000] min-w-[180px] max-h-[320px] overflow-y-auto rounded-lg border border-border bg-surface-raised shadow-lg py-1 animate-in fade-in zoom-in-95 duration-100"
+      className="artifact-open-with-menu fixed z-[10000] w-[240px] max-w-[calc(100vw-16px)] max-h-[320px] overflow-y-auto rounded-2xl border-[0.5px] border-black/[0.08] bg-white p-2 shadow-[0_4px_12px_rgba(0,0,0,0.08)] dark:border-border dark:bg-surface animate-in fade-in zoom-in-95 duration-100"
       style={{ top: position.top, left: position.left, transform: 'translateX(-100%)' }}
     >
       {browserOpenAction && (
@@ -289,13 +268,13 @@ const OpenDropdown: React.FC<OpenDropdownProps> = ({
       ) : null}
       {(revealFolderPath || filePath) && (
         <>
-          <div className="mx-2 my-1 border-t border-border" />
+          <div className="mx-1 my-2 border-t border-black/[0.08] dark:border-border" />
           <button
             type="button"
             onClick={handleRevealInFolder}
             className="flex w-full items-center gap-2.5 px-3 py-2 text-sm text-foreground hover:bg-surface-raised transition-colors text-left"
           >
-            <FolderIcon className="w-4 h-4 text-secondary flex-shrink-0" />
+            <EmployeeIcon name={EmployeeIconName.OpenFolder} className="w-4 h-4 text-[#181818] dark:text-foreground flex-shrink-0" />
             <span>{t('artifactOpenInFolder')}</span>
           </button>
         </>
@@ -326,13 +305,6 @@ interface ArtifactPreviewCardProps {
    * artifact panel (e.g. the scheduled task run modal).
    */
   onOpenPreview?: (artifact: Artifact) => void;
-  /**
-   * Whether to keep the invisible share-button placeholder when this card has no
-   * share entry. Callers pass false when the group holds a single card, so the
-   * open action can sit flush against the card's right edge instead of leaving
-   * blank space where the share button would have been.
-   */
-  reserveShareSlot?: boolean;
 }
 
 const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
@@ -341,7 +313,6 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
   onOpenLocalService,
   onOpenHtmlFile,
   onOpenPreview,
-  reserveShareSlot = true,
 }) => {
   const dispatch = useDispatch();
   const artifactFileShare = useOptionalArtifactFileShare();
@@ -373,9 +344,6 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
   const supportsOpenMenu = descriptor.supportsOpenMenu;
   const shareEntryAvailable = ENABLE_OFFICIAL_SHARE_ENTRY && Boolean(artifactFileShare);
   const canShare = shareEntryAvailable && isArtifactFileShareable(artifact);
-  // 组里只有这一张卡片时不留占位：「打开方式」直接贴到卡片右缘，否则会白留一段
-  // 和分享按钮等宽的空白。
-  const showSharePlaceholder = shareEntryAvailable && !canShare && reserveShareSlot;
   const cardClassName = 'artifact-preview-card-row group flex min-h-[66px] items-center gap-3 px-4 py-3 transition-colors w-full text-left rounded-xl';
   const iconClassName = 'h-full w-full';
   const localServiceUrl = artifact.type === ArtifactTypeValue.LocalService
@@ -451,8 +419,6 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
             />
             <span>{t('htmlShare')}</span>
           </button>
-        ) : showSharePlaceholder ? (
-          <ShareButtonPlaceholder />
         ) : null}
         {dropdownOpen && (
           <OpenDropdown
@@ -515,8 +481,6 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
           />
           <span>{t('htmlShare')}</span>
         </button>
-      ) : showSharePlaceholder ? (
-        <ShareButtonPlaceholder />
       ) : null}
     </div>
   );

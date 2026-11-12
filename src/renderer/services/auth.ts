@@ -26,7 +26,6 @@ import {
   setAuthTemporarilyUnavailable,
   setLoggedIn,
   setLoggedOut,
-  setProfileSummary,
   updateQuota,
   type UserProfile,
   type UserQuota,
@@ -276,6 +275,19 @@ export interface AvailableServerModelEntry {
   priceIndex?: number;
   sortOrder?: number;
   tags?: string[];
+  /** 模型评分（2026-11-09 后端新增，9 字段）：1 个综合分 + 8 个维度分。
+   *  字段 → 维度的映射见 main 进程 intentModelRouting.ts 的
+   *  SERVER_SCORE_DIMENSION_KEYS。null = 未评测（映射层已归一成 undefined），
+   *  绝不当 0 分用。renderer 侧目前只透传，路由决策在主进程。 */
+  score?: number;
+  scoreAg?: number;
+  scoreCo?: number;
+  scoreRe?: number;
+  scoreMm?: number;
+  scoreKn?: number;
+  scoreMl?: number;
+  scoreIf?: number;
+  scoreMa?: number;
 }
 
 const readString = (value: unknown): string => (
@@ -407,6 +419,19 @@ export function mapAvailableServerModelsToModels(
       priceIndex: model.priceIndex,
       sortOrder: model.sortOrder,
       tags: model.tags,
+      // 模型评分（2026-11-12 补）：与主进程 toServerModel 同款透传。路由决策在
+      // 主进程（intentModelRouting / coworkAutoFailover 读 serverModelMetadataCache），
+      // renderer 这份是同一批数据的镜像 —— 缺字段会让「按任务类别选模型」在
+      // 展示侧与决策侧看到两套数据。
+      score: model.score,
+      scoreAg: model.scoreAg,
+      scoreCo: model.scoreCo,
+      scoreRe: model.scoreRe,
+      scoreMm: model.scoreMm,
+      scoreKn: model.scoreKn,
+      scoreMl: model.scoreMl,
+      scoreIf: model.scoreIf,
+      scoreMa: model.scoreMa,
     };
   });
 }
@@ -469,19 +494,18 @@ class AuthService {
     });
     this.unsubQuotaChanged = window.electron.auth.onQuotaChanged(() => {
       this.refreshQuota();
-      void this.fetchProfileSummary();
       // 不 force：配额变化只说明「额度变了」，不是「模型列表变了」的信号。
       // 给它 force 会每次真打平台接口 + 可能触发一次引擎 reload，重载直接作废正在
       // 跑的定时任务（2026-09-28 踩过）。判据与代价见 refreshServerModels 的注释。
       this.loadServerModels();
     });
     this.unsubWindowState = window.electron.window.onStateChanged((state: any) => {
-      if (state.isFocused && store.getState().auth.isLoggedIn) {
+      const authState = store.getState();
+      if (state.isFocused && (authState.auth.isLoggedIn || authState.login.isLoggedIn)) {
         const now = Date.now();
         if (now - this.lastRefreshTime > 30_000) {
           this.lastRefreshTime = now;
           this.refreshQuota();
-          void this.fetchProfileSummary();
           // 不 force：用户来回切窗口就真打一次平台接口 + 可能触发一次引擎 reload，
       // 代价远大于收益（30s 节流也挡不住切得勤的时候）。同上，见 refreshServerModels。
       this.loadServerModels();
@@ -600,7 +624,6 @@ class AuthService {
         }
         store.dispatch(loginSuccess(userConfig.userInfo));
         store.dispatch(setAuthLoading(false));
-        void this.fetchProfileSummary();
         this.refreshQuota();
         // 旧版企业账号登录只写 user_config，portal auth slice 从未初始化，
         // 导致文件云端/站点把这些已登录账号当未登录。这里预热一次 portal auth，
@@ -701,7 +724,6 @@ class AuthService {
         }
         store.dispatch(setLoggedIn({ user: result.user, quota: result.quota }));
         store.dispatch(setLogoutNotice(null));
-        void this.fetchProfileSummary();
         this.refreshQuota();
         // 登录是账号切换的入口：把 Redux 里可能残留的上一个账号的会话清掉再重拉。
         // （门户通道的登录态由主进程落 auth_user，这里只需要重拉，不需要再写 user_config）
@@ -733,7 +755,6 @@ class AuthService {
       if (result.success && result.user) {
         store.dispatch(setLoggedIn({ user: result.user, quota: result.quota }));
         await this.loadServerModels();
-        void this.fetchProfileSummary();
         return { isLoggedIn: true, user: result.user, quota: result.quota ?? null };
       }
 
@@ -1106,7 +1127,6 @@ class AuthService {
     try {
       await this.refreshQuota();
       void this.loadServerModels();
-      await this.fetchProfileSummary();
       const enterpriseContext = store.getState().enterpriseAccount?.context;
       const enterpriseQuotaAvailable = (
         !enterpriseContext
@@ -1118,30 +1138,11 @@ class AuthService {
     }
   }
 
-  /**
-   * Fetch profile summary (credits breakdown).
-   */
-  async fetchProfileSummary() {
-    const sequence = this.enterpriseLoginSequence;
-    try {
-      const result = await window.electron.auth.getProfileSummary();
-      if (sequence !== this.enterpriseLoginSequence) return;
-      if (result.success && result.data) {
-        store.dispatch(setProfileSummary(result.data));
-      }
-    } catch {
-      // ignore
-    }
-  }
+  // fetchProfileSummary 已于 2026-11-04 删除：GetProfileSummary 后端不存在（我们没这
+  // 功能，无积分明细数据源），authSlice.profileSummary / setProfileSummary 一并摘除。
 
-  async claimCreditsFinalReward(campaignCode: string) {
-    const result = await window.electron.auth.claimCreditsFinalReward(campaignCode);
-    if (!result.success || !result.data) {
-      throw new Error(result.error || 'Claim failed');
-    }
-    await Promise.all([this.refreshQuota(), this.fetchProfileSummary()]);
-    return result.data;
-  }
+  // claimCreditsFinalReward 已于 2026-11-04 删除：后端无 credits-reset-campaign
+  // 路由（见 main.ts AuthIpcChannel.ClaimCreditsFinalReward 删除注释）。
 
   /**
    * Get current access token (for proxy API calls).
@@ -1373,8 +1374,7 @@ class AuthService {
     // state.login）。免登录恢复路径 loginSuccess 只写 state.login，state.auth 要等
     // refreshAuthState() 预热才亮 —— 只看 state.auth 会让自动重试在这段窗口里
     // 「已登录但不敢确认」，直接 return false 不补火。
-    const isLoggedIn = state.auth.isLoggedIn || state.login.isLoggedIn;
-    if (!isLoggedIn) return false;
+    if (!state.auth.isLoggedIn && !state.login.isLoggedIn) return false;
     if (state.model.availableModels.some(model => model.isServerModel)) return true;
     writeAuthRendererLog('info', 'server model list is empty while logged in; retrying load');
     if (!this.ensureServerModelsTask) {
@@ -1399,8 +1399,10 @@ class AuthService {
    * 就会重写 openclaw.json 并让引擎 reload 运行时 —— **而引擎 reload 会作废正在跑
    * 的那一轮**，界面报「模型运行时刚随配置或插件更新重新加载，本次运行已取消」
    * （2026-09-28 实机：定时任务刚起跑就撞上 reload，整轮白跑。该文案同日已改写成
-   * 「刚更新了配置或插件，AI 引擎重启了一下，这一轮被中断。稍后会自动重试，无需
-   * 操作。」，上面引的是当时的原文，段落说明见 i18n.ts）。
+   * 「刚更新了配置或插件，或系统刚从睡眠唤醒，AI 引擎重启了一下，这一轮被中断。
+   * 稍后会自动重试，无需操作。」（2026-11-11 又并列补了「系统从睡眠唤醒」成因，
+   * host-thaw 渠道重启也走这个出口——见 i18n.ts），上面引的是当时的原文，
+   * 段落说明见 i18n.ts）。
    *
    * 判据只有一条：**这个调用点是不是「后台改了模型」的权威信号**。
    *   - 是 → force。目前只有两处：WS 的 model-list-update 推送（见

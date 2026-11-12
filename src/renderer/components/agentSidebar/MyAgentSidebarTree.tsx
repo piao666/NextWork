@@ -317,6 +317,7 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
     overId: string,
     groupAgents: AgentSidebarAgentNode[],
   ) => {
+    if (!groupAgents[0]?.pinned || isDefaultAgentId(activeId) || isDefaultAgentId(overId)) return;
     const oldIndex = groupAgents.findIndex((agent) => agent.id === activeId);
     const newIndex = groupAgents.findIndex((agent) => agent.id === overId);
     if (oldIndex < 0 || newIndex < 0 || oldIndex === newIndex) return;
@@ -338,7 +339,7 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
     <SortableAgentNode
       key={agent.id}
       agent={agent}
-      disabled={agent.isExpanded || isBatchMode}
+      disabled={isDefaultAgentId(agent.id) || !agent.pinned || agent.isExpanded || isBatchMode}
     >
       <AgentTreeNode
         agent={agent}
@@ -418,21 +419,23 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
   }, [agentNodes, batchAgentId, onBatchSelectableItemsChange]);
 
   return (
-    <div className="w-full min-w-0 pb-3" role="tree" aria-label={i18nService.t('myAgentSidebarTitle')}>
+    <div className="agent-sidebar-tree w-full min-w-0 pb-3" data-has-pinned={hasPinnedAgents} role="tree" aria-label={i18nService.t('myAgentSidebarTitle')}>
       {hasPinnedAgents && (
-        <div className="mb-[26px] w-full min-w-0">
-          <div data-skin-sidebar-section="pinned" className="agent-sidebar-row-box agent-sidebar-section-mask sticky top-0 z-30 h-[18px] bg-[var(--sidebar-background)]">
+        <div className="contents">
+          <div data-skin-sidebar-section="pinned" className="agent-sidebar-row-box sidebar-section-heading sticky top-0 z-30 h-[26px] rounded-lg bg-[var(--sidebar-background)]">
             <button
               type="button"
               onClick={() => setIsPinnedSectionExpanded((isExpanded) => !isExpanded)}
-              className="sidebar-interactive-row flex h-full w-full items-center gap-1.5 rounded-md py-0 pl-2.5 text-left text-[12px] font-[400] leading-[18px] text-[#797979] transition-colors"
+              className="sidebar-section-toggle flex h-full w-full items-center gap-1 rounded-lg py-0 pl-2.5 text-left text-[12px] font-[400] leading-[18px] text-[#797979] transition-colors"
               aria-expanded={isPinnedSectionExpanded}
             >
               <span className="truncate">{i18nService.t('myAgentSidebarPinned')}</span>
               <SidebarExpandIcon isExpanded={isPinnedSectionExpanded} />
             </button>
           </div>
-          {isPinnedSectionExpanded && renderSortableAgentGroup(pinnedAgentNodes)}
+          <div className="mb-2">
+            {isPinnedSectionExpanded && renderSortableAgentGroup(pinnedAgentNodes)}
+          </div>
         </div>
       )}
 
@@ -465,7 +468,7 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
           )}
         </div>
       ) : projectAgentNodes.length > 0 ? (
-        <div className="w-full min-w-0 px-0">
+        <div className="agent-sidebar-unpinned w-full min-w-0 px-0">
           {renderSortableAgentGroup(projectAgentNodes)}
         </div>
       ) : null)}

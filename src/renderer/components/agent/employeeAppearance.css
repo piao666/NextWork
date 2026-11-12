@@ -5,6 +5,22 @@
   --employee-card-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
 }
 
+.employee-page * {
+  scrollbar-color: transparent transparent;
+}
+
+.employee-page [data-scroll-active='true'] {
+  scrollbar-color: var(--lobster-scroll-thumb) transparent;
+}
+
+.employee-page ::-webkit-scrollbar-thumb {
+  background: transparent;
+}
+
+.employee-page [data-scroll-active='true']::-webkit-scrollbar-thumb {
+  background: var(--lobster-scroll-thumb);
+}
+
 .employee-page [data-employee-search] {
   transition: border-color 150ms, box-shadow 150ms;
 }
@@ -286,7 +302,23 @@
   align-self: flex-start;
   margin-left: -4px;
   border-radius: 50%;
-  background: #294afb;
+  background: #f00e0e;
+}
+
+.employee-page .employee-installed-list {
+  scrollbar-color: transparent transparent;
+}
+
+.employee-page .employee-installed-list[data-scroll-active='true'] {
+  scrollbar-color: rgba(0, 0, 0, 0.1) transparent;
+}
+
+.employee-page .employee-installed-list::-webkit-scrollbar-thumb {
+  background: transparent;
+}
+
+.employee-page .employee-installed-list[data-scroll-active='true']::-webkit-scrollbar-thumb {
+  background: rgba(0, 0, 0, 0.1);
 }
 
 .employee-installed-detail {
@@ -321,7 +353,6 @@
   display: flex;
   width: 100%;
   min-height: 0;
-  max-height: 620px;
   flex: 1 1 620px;
   flex-direction: column;
   gap: 16px;
@@ -354,6 +385,14 @@
   height: 48px;
   flex: 0 0 auto;
   padding: 12px 24px;
+}
+
+.employee-installed-tab-list > button[data-active=false] {
+  color: #868686;
+}
+
+.employee-installed-summary-main p {
+  color: #585858;
 }
 
 .employee-installed-tab-list > button:nth-child(1) {
@@ -593,12 +632,41 @@
   font-weight: 500;
 }
 
+@container employee-page (max-width: 760px) {
+  .employee-settings-switch {
+    width: 240px;
+    gap: 0;
+  }
+
+  .employee-settings-switch button:nth-child(1) {
+    width: 76px;
+    padding-right: 10px;
+    padding-left: 10px;
+    border-radius: 6px;
+  }
+
+  .employee-settings-switch button:nth-child(2),
+  .employee-settings-switch button:nth-child(3) {
+    width: 48px;
+    padding-right: 10px;
+    padding-left: 10px;
+    border-radius: 6px;
+  }
+
+  .employee-settings-switch button:nth-child(4) {
+    width: 62px;
+    padding-right: 10px;
+    padding-left: 10px;
+    border-radius: 6px;
+  }
+}
+
 .dark .employee-settings-switch button[aria-pressed='true'] {
   background: var(--lobster-surface);
   color: var(--lobster-foreground);
 }
 
-.my-employee-skill-picker [data-employee-skill-hint] .employee-task-error-icon {
+.my-employee-skill-picker [data-employee-skill-hint] > svg {
   flex: 0 0 14px;
   width: 14px;
   height: 14px;
@@ -1096,7 +1164,7 @@
   line-height: 20px;
 }
 
-.agent-settings-real-skills [data-employee-skill-hint] .employee-task-error-icon {
+.agent-settings-real-skills [data-employee-skill-hint] > svg {
   width: 14px;
   height: 14px;
   flex: 0 0 14px;
@@ -1118,6 +1186,14 @@
   border-radius: 8px;
   background: white;
   font-size: 14px;
+}
+
+:is(.agent-settings-real-skills, .my-employee-skill-picker) [data-employee-skill-search] input::placeholder {
+  color: #b5b5b5;
+}
+
+:is(.agent-settings-real-skills, .my-employee-skill-picker) [data-employee-skill-card] .text-muted {
+  color: #b5b5b5;
 }
 
 .agent-settings-real-skills [data-employee-skill-list] {
@@ -1272,7 +1348,7 @@
   gap: 8px;
   overflow-x: hidden;
   overflow-y: auto;
-  scrollbar-color: #d3d2d2 transparent;
+  scrollbar-color: var(--lobster-scroll-thumb) transparent;
   scrollbar-width: thin;
 }
 
@@ -1678,12 +1754,19 @@
   min-height: 72px;
 }
 
-.employee-market-detail-avatar {
+.employee-market-detail-avatar-frame {
   width: 72px;
   height: 72px;
   flex-shrink: 0;
+  overflow: hidden;
+  border-radius: 20px;
+}
+
+.employee-market-detail-avatar {
+  display: block;
+  width: 100%;
+  height: 100%;
   object-fit: cover;
-  border-radius: 24px;
 }
 
 .employee-market-detail-identity {
@@ -1710,8 +1793,8 @@
   flex-shrink: 0;
   align-items: center;
   justify-content: center;
-  width: 20px;
-  height: 20px;
+  width: 24px;
+  height: 24px;
   color: #6b6b6b;
   border-radius: 4px;
 }
@@ -2001,41 +2084,22 @@
   flex: 1;
 }
 
-.employee-category-scroll::before,
-.employee-category-scroll::after {
-  content: '';
-  pointer-events: none;
-  position: absolute;
-  z-index: 1;
-  top: 0;
-  width: 40px;
-  height: 32px;
-}
-
-.employee-category-scroll[data-left='true']::before {
-  left: 0;
-  background: linear-gradient(90deg, white, transparent);
-}
-
-.employee-category-scroll[data-right='true']::after {
-  right: 0;
-  background: linear-gradient(270deg, white, transparent);
-}
-
 .dark .employee-page {
   --employee-control-hover: var(--lobster-surface-raised);
 }
 
+.dark .employee-installed-summary-main p,
+.dark .employee-installed-tab-list > button[data-active=false] {
+  color: var(--lobster-text-secondary);
+}
+
+.dark :is(.agent-settings-real-skills, .my-employee-skill-picker) [data-employee-skill-search] input::placeholder,
+.dark :is(.agent-settings-real-skills, .my-employee-skill-picker) [data-employee-skill-card] .text-muted {
+  color: var(--lobster-text-muted);
+}
+
 .dark .employee-page [data-employee-card] {
   outline-color: var(--lobster-border);
-}
-
-.dark .employee-category-scroll[data-left='true']::before {
-  background: linear-gradient(90deg, var(--lobster-background), transparent);
-}
-
-.dark .employee-category-scroll[data-right='true']::after {
-  background: linear-gradient(270deg, var(--lobster-background), transparent);
 }
 
 .dark .agent-settings-modal { color: var(--lobster-text-primary); color-scheme: dark; }

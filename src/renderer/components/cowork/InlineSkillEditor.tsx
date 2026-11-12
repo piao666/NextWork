@@ -10,6 +10,8 @@ import React, {
 import type { CoworkSkillPlacement } from '../../../shared/cowork/skillPlacement';
 import { i18nService } from '../../services/i18n';
 import { PROMPT_KIT_BADGE_CLASS, PROMPT_SKILL_BADGE_CLASS } from '../common/promptContextBadgeStyles';
+import promptIconAssets from '../icons/employeeIconAssets.json';
+import { EmployeeIconName } from '../icons/employeeIconData';
 import { SKILL_SELECTION_ICON_PATH } from '../icons/SkillSelectionIcon';
 
 export interface InlineSkillEditorSkill {
@@ -56,6 +58,7 @@ interface InlineSkillEditorProps {
 
 const SKILL_ATTRIBUTE = 'data-inline-skill-id';
 const KIT_ATTRIBUTE = 'data-inline-kit-id';
+const REMOVE_ATTRIBUTE = 'data-inline-context-remove';
 const EMPTY_KITS: InlineSkillEditorKit[] = [];
 const SVG_NAMESPACE = 'http://www.w3.org/2000/svg';
 
@@ -184,28 +187,41 @@ const findTextPosition = (root: HTMLElement, targetOffset: number): { node: Node
   return { node: tail, offset: 0 };
 };
 
-const createSkillNode = (skill: InlineSkillEditorSkill): HTMLButtonElement => {
-  const button = document.createElement('button');
-  button.type = 'button';
+const createBadgeRemoveIcon = (): SVGSVGElement => {
+  const icon = promptIconAssets[EmployeeIconName.Close];
+  const element = document.createElementNS(SVG_NAMESPACE, 'svg');
+  element.setAttribute('aria-hidden', 'true');
+  element.setAttribute('viewBox', icon.viewBox);
+  element.setAttribute('fill', 'currentColor');
+  element.setAttribute('class', 'absolute left-1/2 top-1/2 h-3 w-3 -translate-x-1/2 -translate-y-1/2 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100');
+  for (const pathData of icon.paths) {
+    const path = document.createElementNS(SVG_NAMESPACE, 'path');
+    path.setAttribute('d', pathData);
+    element.appendChild(path);
+  }
+  return element;
+};
+
+const createSkillNode = (skill: InlineSkillEditorSkill): HTMLSpanElement => {
+  const button = document.createElement('span');
   button.contentEditable = 'false';
   button.setAttribute(SKILL_ATTRIBUTE, skill.skillKey);
-  button.setAttribute('aria-label', `${i18nService.t('clearSkill')}: ${skill.name}`);
   button.className = PROMPT_SKILL_BADGE_CLASS;
 
-  const iconWrap = document.createElement('span');
-  iconWrap.className = 'relative inline-flex h-4 w-4 shrink-0 items-center justify-center';
+  const iconWrap = document.createElement('button');
+  iconWrap.type = 'button';
+  iconWrap.setAttribute(REMOVE_ATTRIBUTE, 'true');
+  iconWrap.setAttribute('aria-label', `${i18nService.t('clearSkill')}: ${skill.name}`);
+  iconWrap.className = 'relative inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center';
   const skillIcon = document.createElementNS(SVG_NAMESPACE, 'svg');
   skillIcon.setAttribute('aria-hidden', 'true');
   skillIcon.setAttribute('fill', 'currentColor');
   skillIcon.setAttribute('viewBox', '0 0 1104 1024');
-  skillIcon.setAttribute('class', 'icon-NW_icon_jineng1 absolute h-4 w-4 transition-opacity group-hover:opacity-0');
+  skillIcon.setAttribute('class', 'icon-NW_icon_jineng1 absolute inset-0 h-3.5 w-3.5 transition-opacity group-hover:opacity-0 group-focus-within:opacity-0');
   const skillIconPath = document.createElementNS(SVG_NAMESPACE, 'path');
   skillIconPath.setAttribute('d', SKILL_SELECTION_ICON_PATH);
   skillIcon.appendChild(skillIconPath);
-  const removeIcon = document.createElement('span');
-  removeIcon.className = 'absolute inline-flex h-4 w-4 items-center justify-center text-base leading-none opacity-0 transition-opacity group-hover:opacity-100';
-  removeIcon.textContent = '\u00d7';
-  iconWrap.append(skillIcon, removeIcon);
+  iconWrap.append(skillIcon, createBadgeRemoveIcon());
 
   const label = document.createElement('span');
   label.className = 'min-w-0 truncate';
@@ -214,26 +230,23 @@ const createSkillNode = (skill: InlineSkillEditorSkill): HTMLButtonElement => {
   return button;
 };
 
-const createKitNode = (kit: InlineSkillEditorKit): HTMLButtonElement => {
-  const button = document.createElement('button');
-  button.type = 'button';
+const createKitNode = (kit: InlineSkillEditorKit): HTMLSpanElement => {
+  const button = document.createElement('span');
   button.contentEditable = 'false';
   button.setAttribute(KIT_ATTRIBUTE, kit.id);
-  button.setAttribute('aria-label', `${i18nService.t('clearKit')}: ${kit.name}`);
   button.className = PROMPT_KIT_BADGE_CLASS;
 
-  const iconWrap = document.createElement('span');
-  iconWrap.className = 'relative inline-flex h-4 w-4 shrink-0 items-center justify-center';
+  const iconWrap = document.createElement('button');
+  iconWrap.type = 'button';
+  iconWrap.setAttribute(REMOVE_ATTRIBUTE, 'true');
+  iconWrap.setAttribute('aria-label', `${i18nService.t('clearKit')}: ${kit.name}`);
+  iconWrap.className = 'relative inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center';
   const kitIcon = document.createElement('i');
   kitIcon.setAttribute('aria-hidden', 'true');
-  kitIcon.className = 'iconfont icon-NW_icon_zhuanjiataojian absolute inline-flex h-4 w-4 items-center justify-center transition-opacity group-hover:opacity-0';
-  kitIcon.style.fontSize = '16px';
+  kitIcon.className = 'iconfont icon-NW_icon_zhuanjiataojian absolute inset-0 inline-flex h-3.5 w-3.5 items-center justify-center transition-opacity group-hover:opacity-0 group-focus-within:opacity-0';
+  kitIcon.style.fontSize = '14px';
   kitIcon.style.lineHeight = '1';
-  const removeIcon = document.createElement('span');
-  removeIcon.setAttribute('aria-hidden', 'true');
-  removeIcon.className = 'absolute inline-flex h-4 w-4 items-center justify-center text-base leading-none opacity-0 transition-opacity group-hover:opacity-100';
-  removeIcon.textContent = '\u00d7';
-  iconWrap.append(kitIcon, removeIcon);
+  iconWrap.append(kitIcon, createBadgeRemoveIcon());
 
   const label = document.createElement('span');
   label.className = 'min-w-0 truncate';
@@ -261,10 +274,7 @@ const InlineSkillEditor = forwardRef<InlineSkillEditorHandle, InlineSkillEditorP
 }, ref) => {
   const editorRef = useRef<HTMLDivElement>(null);
   const savedRangeRef = useRef<Range | null>(null);
-  const restoreCaretToEndRef = useRef(false);
   const initializedRef = useRef(false);
-  const skillsSignatureRef = useRef('');
-  const kitsSignatureRef = useRef('');
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
 
@@ -314,12 +324,6 @@ const InlineSkillEditor = forwardRef<InlineSkillEditorHandle, InlineSkillEditorP
   useLayoutEffect(() => {
     const editor = editorRef.current;
     if (!editor) return;
-    const skillsSignature = JSON.stringify(skills);
-    const skillsChanged = skillsSignatureRef.current !== skillsSignature;
-    skillsSignatureRef.current = skillsSignature;
-    const kitsSignature = JSON.stringify(kits);
-    const kitsChanged = kitsSignatureRef.current !== kitsSignature;
-    kitsSignatureRef.current = kitsSignature;
     if (!initializedRef.current) {
       rebuild(value);
       initializedRef.current = true;
@@ -327,33 +331,49 @@ const InlineSkillEditor = forwardRef<InlineSkillEditorHandle, InlineSkillEditorP
       return;
     }
 
-    const renderedKitIds = new Set(
-      Array.from(editor.querySelectorAll<HTMLElement>(`[${KIT_ATTRIBUTE}]`))
-        .map(node => node.getAttribute(KIT_ATTRIBUTE) ?? ''),
-    );
-    if (skillsChanged || kitsChanged || kits.some(kit => !renderedKitIds.has(kit.id))) {
-      rebuild(value);
-      setCaretAtEditorEnd();
-      return;
-    }
-
-    const selectedIds = new Set(skills.map(skill => skill.skillKey));
+    const selectedSkills = new Map(skills.map(skill => [skill.skillKey, skill]));
     editor.querySelectorAll<HTMLElement>(`[${SKILL_ATTRIBUTE}]`).forEach((node) => {
-      if (!selectedIds.has(node.getAttribute(SKILL_ATTRIBUTE) ?? '')) node.remove();
+      const skill = selectedSkills.get(node.getAttribute(SKILL_ATTRIBUTE) ?? '');
+      if (!skill) {
+        node.remove();
+        return;
+      }
+      if (node.lastElementChild?.textContent !== skill.name) {
+        node.lastElementChild!.textContent = skill.name;
+      }
+      node.querySelector('button')?.setAttribute('aria-label', `${i18nService.t('clearSkill')}: ${skill.name}`);
     });
     const existingIds = new Set(
       Array.from(editor.querySelectorAll<HTMLElement>(`[${SKILL_ATTRIBUTE}]`))
         .map(node => node.getAttribute(SKILL_ATTRIBUTE) ?? ''),
     );
-    const additions = skills.filter(skill => !existingIds.has(skill.skillKey));
+    const selectedKits = new Map(kits.map(kit => [kit.id, kit]));
+    editor.querySelectorAll<HTMLElement>(`[${KIT_ATTRIBUTE}]`).forEach(node => {
+      const kit = selectedKits.get(node.getAttribute(KIT_ATTRIBUTE) ?? '');
+      if (!kit) {
+        node.remove();
+        return;
+      }
+      if (node.lastElementChild?.textContent !== kit.name) {
+        node.lastElementChild!.textContent = kit.name;
+      }
+      node.querySelector('button')?.setAttribute('aria-label', `${i18nService.t('clearKit')}: ${kit.name}`);
+    });
+    const existingKitIds = new Set(
+      Array.from(editor.querySelectorAll<HTMLElement>(`[${KIT_ATTRIBUTE}]`))
+        .map(node => node.getAttribute(KIT_ATTRIBUTE) ?? ''),
+    );
+    const additions = [
+      ...kits.filter(kit => !existingKitIds.has(kit.id)).map(createKitNode),
+      ...skills.filter(skill => !existingIds.has(skill.skillKey)).map(createSkillNode),
+    ];
     if (additions.length > 0) {
       const activeRange = savedRangeRef.current;
       const canRestoreRange = activeRange && editor.contains(activeRange.commonAncestorContainer);
       const range = canRestoreRange ? activeRange.cloneRange() : document.createRange();
       if (!canRestoreRange) range.selectNodeContents(editor);
       range.collapse(false);
-      additions.forEach((skill) => {
-        const node = createSkillNode(skill);
+      additions.forEach((node) => {
         range.insertNode(node);
         range.setStartAfter(node);
         range.collapse(true);
@@ -362,14 +382,13 @@ const InlineSkillEditor = forwardRef<InlineSkillEditorHandle, InlineSkillEditorP
       range.insertNode(tail);
       range.setStart(tail, 0);
       savedRangeRef.current = range.cloneRange();
+      const selection = window.getSelection();
+      selection?.removeAllRanges();
+      selection?.addRange(range);
     }
 
     if (getPlainText(editor) !== value) {
       rebuild(value);
-      setCaretAtEditorEnd();
-    }
-    if (restoreCaretToEndRef.current) {
-      restoreCaretToEndRef.current = false;
       setCaretAtEditorEnd();
     }
   }, [kits, rebuild, setCaretAtEditorEnd, skills, value]);
@@ -434,12 +453,17 @@ const InlineSkillEditor = forwardRef<InlineSkillEditorHandle, InlineSkillEditorP
         adjacent = findAdjacentContentNode(adjacent, event.key === 'Backspace' ? 'previous' : 'next');
         if (isContextNode(adjacent)) {
           event.preventDefault();
-          restoreCaretToEndRef.current = true;
           if (adjacent.hasAttribute(KIT_ATTRIBUTE)) {
-            onRemoveKit?.(adjacent.getAttribute(KIT_ATTRIBUTE) ?? '');
+            const kitId = adjacent.getAttribute(KIT_ATTRIBUTE) ?? '';
+            adjacent.remove();
+            onRemoveKit?.(kitId);
           } else {
-            onRemoveSkill(adjacent.getAttribute(SKILL_ATTRIBUTE) ?? '');
+            const skillId = adjacent.getAttribute(SKILL_ATTRIBUTE) ?? '';
+            adjacent.remove();
+            onRemoveSkill(skillId);
           }
+          savedRangeRef.current = range.cloneRange();
+          emitChange();
           return;
         }
       }
@@ -454,14 +478,27 @@ const InlineSkillEditor = forwardRef<InlineSkillEditorHandle, InlineSkillEditorP
   const handleEditorClick = (event: React.MouseEvent<HTMLDivElement>) => {
     if (disabled) return;
     const editor = event.currentTarget;
-    const kitNode = (event.target as HTMLElement).closest<HTMLElement>(`[${KIT_ATTRIBUTE}]`);
+    const eventTarget = event.target instanceof Element ? event.target : null;
+    if (eventTarget?.closest(`[${SKILL_ATTRIBUTE}], [${KIT_ATTRIBUTE}]`)
+      && !eventTarget.closest(`[${REMOVE_ATTRIBUTE}]`)) return;
+    const kitNode = eventTarget?.closest<HTMLElement>(`[${KIT_ATTRIBUTE}]`);
     if (kitNode) {
-      onRemoveKit?.(kitNode.getAttribute(KIT_ATTRIBUTE) ?? '');
+      event.preventDefault();
+      const kitId = kitNode.getAttribute(KIT_ATTRIBUTE) ?? '';
+      kitNode.remove();
+      onRemoveKit?.(kitId);
+      editor.focus();
+      emitChange();
       return;
     }
-    const skillNode = (event.target as HTMLElement).closest<HTMLElement>(`[${SKILL_ATTRIBUTE}]`);
+    const skillNode = eventTarget?.closest<HTMLElement>(`[${SKILL_ATTRIBUTE}]`);
     if (skillNode) {
-      onRemoveSkill(skillNode.getAttribute(SKILL_ATTRIBUTE) ?? '');
+      event.preventDefault();
+      const skillId = skillNode.getAttribute(SKILL_ATTRIBUTE) ?? '';
+      skillNode.remove();
+      onRemoveSkill(skillId);
+      editor.focus();
+      emitChange();
       return;
     }
 
@@ -505,9 +542,14 @@ const InlineSkillEditor = forwardRef<InlineSkillEditorHandle, InlineSkillEditorP
         contentEditable={!disabled}
         suppressContentEditableWarning
         data-onboarding-target="home-prompt-textarea"
-        className={`${className} h-full whitespace-pre-wrap break-words overflow-y-auto`}
+        className={`${className} cowork-inline-skill-editor h-full whitespace-pre-wrap break-words overflow-y-auto`}
         style={{ ...style, textIndent: undefined }}
         onInput={emitChange}
+        onMouseDown={event => {
+          if (event.target instanceof Element && event.target.closest(`[${REMOVE_ATTRIBUTE}]`)) {
+            event.preventDefault();
+          }
+        }}
         onFocus={onFocus}
         onBlur={() => {
           const selection = window.getSelection();

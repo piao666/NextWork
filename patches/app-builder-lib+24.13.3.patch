@@ -108,7 +108,7 @@ index b7f4752..e11b58f 100644
    !endif
  !else
 diff --git a/node_modules/app-builder-lib/templates/nsis/include/extractAppPackage.nsh b/node_modules/app-builder-lib/templates/nsis/include/extractAppPackage.nsh
-index f5470bf..56c07cb 100644
+index f5470bf..d29d644 100644
 --- a/node_modules/app-builder-lib/templates/nsis/include/extractAppPackage.nsh
 +++ b/node_modules/app-builder-lib/templates/nsis/include/extractAppPackage.nsh
 @@ -66,36 +66,90 @@
@@ -210,7 +210,7 @@ index f5470bf..56c07cb 100644
    SetOutPath $R0
  
    # Retry counter
-@@ -105,8 +159,23 @@
+@@ -105,14 +159,39 @@
      IntOp $R1 $R1 + 1
  
      # Attempt to copy files in atomic way
@@ -236,7 +236,23 @@ index f5470bf..56c07cb 100644
  
      DetailPrint `Can't modify "${PRODUCT_NAME}"'s files.`
      ${if} $R1 < 5
-@@ -122,12 +191,21 @@
+       # Try copying a few times before asking for a user action.
+       Goto RetryExtract7za
+     ${else}
++      # Five automatic attempts already failed. Ask a purpose-built hook first:
++      # it knows whether the tree is really held, can explain that to the user,
++      # and can stop here instead of falling through to the non-atomic
++      # Nsis7z::Extract below (which ignores errors and leaves a half-written
++      # installation with no way back).
++      !ifmacrodef customPayloadCopyBlocked
++        !insertmacro customPayloadCopyBlocked
++        StrCmp $lobsterPayloadCopyChoice "retry" RetryExtract7za
++        StrCmp $lobsterPayloadCopyChoice "cancel" AbortExtract7za
++      !endif
+       MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(appCannotBeClosed)" /SD IDRETRY IDCANCEL AbortExtract7za
+     ${endIf}
+ 
+@@ -122,12 +201,21 @@
  
      # Clear the temporary folder first to make sure we don't use twice as
      # much disk space.
@@ -260,7 +276,7 @@ index f5470bf..56c07cb 100644
  
    RetryExtract7za:
 diff --git a/node_modules/app-builder-lib/templates/nsis/include/installUtil.nsh b/node_modules/app-builder-lib/templates/nsis/include/installUtil.nsh
-index 4736774..9797651 100644
+index 4736774..28affce 100644
 --- a/node_modules/app-builder-lib/templates/nsis/include/installUtil.nsh
 +++ b/node_modules/app-builder-lib/templates/nsis/include/installUtil.nsh
 @@ -126,7 +126,10 @@ Function handleUninstallResult
@@ -275,6 +291,36 @@ index 4736774..9797651 100644
      DetailPrint `Uninstall was not successful. Uninstaller error code: $R0.`
      SetErrorLevel 2
      Quit
+@@ -216,6 +219,29 @@ Function uninstallOldVersion
+     IntOp $R5 $R5 + 1
+ 
+     ${if} $R5 > 5
++      # Six automatic attempts already failed. Before telling the user the app
++      # cannot be closed, ask the directory whether anything really holds it.
++      #   proceed -> the old tree is gone or free: the uninstaller failed for
++      #              its own reasons, so let the install go on ($R0 reset to 0)
++      #   blocked -> the hook already explained the blocker in Chinese and
++      #              returned; leave $R0 non-zero so handleUninstallResult
++      #              still exits with error level 2
++      #   unset   -> no verdict, fall back to the stock dialog untouched
++      !ifmacrodef customOldUninstallerBlocked
++        !insertmacro customOldUninstallerBlocked
++        # The hook opens and writes a log file, which leaves NSIS' error flag
++        # in an arbitrary state. handleUninstallResult reads IfErrors to detect
++        # "could not launch the uninstaller"; this branch is reached only after
++        # the uninstaller did launch, so clear it rather than let a log write
++        # masquerade as a launch failure.
++        ClearErrors
++        ${if} $lobsterOldUninstallerBlockProbe != ""
++          ${if} $lobsterOldUninstallerBlockProbe == "proceed"
++            StrCpy $R0 0
++          ${endif}
++          Return
++        ${endif}
++      !endif
+       MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(appCannotBeClosed)" /SD IDCANCEL IDRETRY OneMoreAttempt
+       Return
+     ${endIf}
 diff --git a/node_modules/app-builder-lib/templates/nsis/include/installer.nsh b/node_modules/app-builder-lib/templates/nsis/include/installer.nsh
 index 34e91df..968f2a1 100644
 --- a/node_modules/app-builder-lib/templates/nsis/include/installer.nsh

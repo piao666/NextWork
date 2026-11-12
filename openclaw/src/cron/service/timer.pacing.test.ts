@@ -367,7 +367,7 @@ describe("applyJobResult dynamic cadence", () => {
     expect(job.state.pacedNextRunAtMs).toBe(ENDED_AT + 30_000);
   });
 
-  it("discards proposals on error so normal backoff wins", () => {
+  it("discards proposals on error and keeps the earlier natural slot", () => {
     const job = makePacedJob({ min: "1h", max: "2h" }, 10_000);
     job.state.pacedNextRunAtMs = ENDED_AT + 90 * 60_000;
 
@@ -379,7 +379,11 @@ describe("applyJobResult dynamic cadence", () => {
       nextCheck: { delayMs: 90 * 60_000 },
     });
 
-    expect(job.state.nextRunAtMs).toBe(ENDED_AT + 30_000);
+    // Retries and scheduled occurrences are independent timelines. The 10s
+    // cadence slot (anchored at the run start) comes due before the 30s retry
+    // backoff, so the natural slot wins and the failed run never pushes the
+    // next occurrence out to the backoff floor.
+    expect(job.state.nextRunAtMs).toBe(STARTED_AT + 10_000);
     expect(job.state.pacedNextRunAtMs).toBeUndefined();
   });
 

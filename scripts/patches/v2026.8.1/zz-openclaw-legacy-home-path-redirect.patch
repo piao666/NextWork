@@ -1,0 +1,304 @@
+LobsterAI version-scoped fix for OpenClaw v2026.8.1.
+Redirect session tool paths that fall inside the retired legacy engine home into the live home, and report the redirected path from the write tool.
+The desktop app gives each runtime generation its own home (OPENCLAW_HOME=<userData>/openclaw-8.1) and adopts the 6.1-era shared dir (<userData>/openclaw) once at startup. Long-lived IM sessions keep tool-call history from before that switch, and models copy those absolute paths verbatim: the 2026-11-10 field diagnosis had "write memory/2026-11-09.md" go to /…/NextWorkTest/openclaw/state/workspace-main/memory/2026-11-09.md. The write tool's recursive mkdir silently revived the dead tree while every reader (cron workspace-memory injection) reads the live one — the daily note landed in the dead tree, the weekly cron draft could not see it, and the weekly report shipped the previous week. redirectLegacyHomePath (new export in sessions/tools/path-utils.ts, called from resolveToCwd) covers every session file tool that resolves through it (read, write, edit, find, grep, ls) and keeps reads and writes on the same tree; only the desktop app's OPENCLAW_HOME participates, upstream CLI usage is a pass-through. The write tool echoes the redirected path in its result message only when the redirect actually fired, so the next turn self-heals to the live path instead of copying the dead one again — all other calls keep the legacy behavior of echoing the raw argument.
+zz- prefix: must apply AFTER openclaw-write-noop-no-terminate.patch, whose hunks cover the same no-op/resolveWriteDetails region of write.ts this patch rewrites (report path -> reportedPath).
+No upstream commit yet: retire when the equivalent upstream fix ships.
+diff --git a/src/agents/sessions/tools/path-utils.test.ts b/src/agents/sessions/tools/path-utils.test.ts
+index 6cf431fbd..1a0011b83 100644
+--- a/src/agents/sessions/tools/path-utils.test.ts
++++ b/src/agents/sessions/tools/path-utils.test.ts
+@@ -2,7 +2,7 @@ import os from "node:os";
+ import path from "node:path";
+ import { pathToFileURL } from "node:url";
+ import { describe, expect, it } from "vitest";
+-import { getReadPathVariants, resolveToCwd } from "./path-utils.js";
++import { getReadPathVariants, redirectLegacyHomePath, resolveToCwd } from "./path-utils.js";
+ 
+ describe("resolveToCwd", () => {
+   const cwd = path.resolve("workspace");
+@@ -55,3 +55,64 @@ describe("getReadPathVariants", () => {
+     expect(new Set(variants.map((variant) => path.dirname(variant)))).toEqual(new Set([parent]));
+   });
+ });
++
++describe("redirectLegacyHomePath (LobsterAI legacy home adoption)", () => {
++  // Mirrors the desktop app layout: OPENCLAW_HOME points at a versioned home
++  // (`<root>/openclaw-8.1`) whose sibling `<root>/openclaw` is the retired
++  // 6.1-era home that long-lived sessions keep referencing verbatim.
++  const root = path.resolve("userData");
++  const liveHome = path.join(root, "openclaw-8.1");
++  const legacyHome = path.join(root, "openclaw");
++  const env = { OPENCLAW_HOME: liveHome };
++
++  it("rewrites absolute paths under the legacy home into the live home", () => {
++    const legacyNote = path.join(
++      legacyHome,
++      "state",
++      "workspace-main",
++      "memory",
++      "2026-11-09.md",
++    );
++    expect(redirectLegacyHomePath(legacyNote, env)).toBe(
++      path.join(liveHome, "state", "workspace-main", "memory", "2026-11-09.md"),
++    );
++  });
++
++  it("leaves paths inside the live home untouched", () => {
++    const liveNote = path.join(liveHome, "state", "workspace-main", "memory", "2026-11-09.md");
++    expect(redirectLegacyHomePath(liveNote, env)).toBe(liveNote);
++  });
++
++  it("leaves unrelated trees and the legacy home prefix's near-collisions untouched", () => {
++    // Same prefix letters but a different directory name \u2014 must NOT match
++    // (the live home itself is `openclaw-8.1`, one separator short).
++    expect(redirectLegacyHomePath(liveHome, env)).toBe(liveHome);
++    const outside = path.join(root, "other-project", "memory", "2026-11-09.md");
++    expect(redirectLegacyHomePath(outside, env)).toBe(outside);
++    const homeItself = path.join(legacyHome);
++    expect(redirectLegacyHomePath(homeItself, env)).toBe(homeItself);
++  });
++
++  it("passes through when OPENCLAW_HOME is unset or names the legacy dir", () => {
++    const legacyNote = path.join(legacyHome, "state", "memory.md");
++    expect(redirectLegacyHomePath(legacyNote, {})).toBe(legacyNote);
++    expect(redirectLegacyHomePath(legacyNote, { OPENCLAW_HOME: legacyHome })).toBe(legacyNote);
++  });
++
++  it("applies through resolveToCwd so every session file tool follows the redirect", () => {
++    const previous = process.env.OPENCLAW_HOME;
++    process.env.OPENCLAW_HOME = liveHome;
++    try {
++      const legacyNote = path.join(legacyHome, "state", "workspace-main", "memory", "today.md");
++      expect(resolveToCwd(legacyNote, path.resolve("workspace"))).toBe(
++        path.join(liveHome, "state", "workspace-main", "memory", "today.md"),
++      );
++    } finally {
++      if (previous === undefined) {
++        delete process.env.OPENCLAW_HOME;
++      } else {
++        process.env.OPENCLAW_HOME = previous;
++      }
++    }
++  });
++});
+diff --git a/src/agents/sessions/tools/path-utils.ts b/src/agents/sessions/tools/path-utils.ts
+index d69a65e75..dbb20e946 100644
+--- a/src/agents/sessions/tools/path-utils.ts
++++ b/src/agents/sessions/tools/path-utils.ts
+@@ -3,7 +3,7 @@
+  *
+  * Expands user/file URL inputs and resolves read/write paths against the active cwd with macOS filename variants.
+  */
+-import { basename, isAbsolute, resolve as resolvePath } from "node:path";
++import { basename, dirname, isAbsolute, join, resolve as resolvePath, sep } from "node:path";
+ import { fileURLToPath } from "node:url";
+ import { expandHomePrefix, resolveOsHomeDir } from "../../../infra/home-dir.js";
+ 
+@@ -46,13 +46,73 @@ function expandPath(filePath: string): string {
+   return expandOsHomePrefix(normalized);
+ }
+ 
++/**
++ * Resolve a path relative to the given cwd WITHOUT the LobsterAI legacy-home
++ * redirect. Exported for callers that need to detect whether resolveToCwd
++ * redirected (the write tool reports the redirected path only then).
++ */
++export function resolveToCwdLiteral(filePath: string, cwd: string): string {
++  const expanded = expandPath(filePath);
++  return isAbsolute(expanded) ? expanded : resolvePath(cwd, expanded);
++}
++
+ /**
+  * Resolve a path relative to the given cwd.
+  * Handles ~ expansion and absolute paths.
+  */
+ export function resolveToCwd(filePath: string, cwd: string): string {
+-  const expanded = expandPath(filePath);
+-  return isAbsolute(expanded) ? expanded : resolvePath(cwd, expanded);
++  return redirectLegacyHomePath(resolveToCwdLiteral(filePath, cwd));
++}
++
++/**
++ * LobsterAI: rewrite absolute paths that fall inside the retired legacy
++ * engine home into the live engine home.
++ *
++ * The desktop app gives each runtime generation its own home
++ * (`OPENCLAW_HOME=<userData>/openclaw-8.1`) and adopts the 6.1-era shared
++ * dir (`<userData>/openclaw`) once at startup (openclawLegacyHomeAdoption).
++ * Long-lived IM sessions keep tool-call history from before that switch, and
++ * models copy those absolute paths verbatim — `write memory/2026-11-09.md`
++ * became `/…/NextWorkTest/openclaw/state/workspace-main/memory/2026-11-09.md`
++ * in the 2026-11-10 field diagnosis. The write tool's recursive mkdir then
++ * silently revives the dead tree while every reader (cron workspace-memory
++ * injection, skills, state) reads the live one: the daily note landed in the
++ * dead tree, the cron weekly draft could not see it, and the weekly report
++ * shipped the previous week. Redirecting here covers every session file tool
++ * that resolves through resolveToCwd (read, write, edit, find, grep, ls) and
++ * keeps reads and writes on the same tree.
++ *
++ * Only the desktop app sets OPENCLAW_HOME to a versioned home; when unset
++ * (upstream CLI usage) this is a pass-through. A custom base dir that already
++ * points at the legacy name is likewise a pass-through.
++ */
++export function redirectLegacyHomePath(
++  absolutePath: string,
++  env: NodeJS.ProcessEnv = process.env,
++): string {
++  const home = env.OPENCLAW_HOME;
++  if (!home || !isAbsolute(home)) {
++    return absolutePath;
++  }
++  const live = resolvePath(home);
++  const legacy = resolvePath(dirname(live), "openclaw");
++  if (legacy === live || !isAbsolute(absolutePath)) {
++    return absolutePath;
++  }
++  // Prefix compare is equality on `legacy + sep`, so the live home itself
++  // (`openclaw-8.1`) never matches (its next separator position differs) and
++  // the matched length is exact for the suffix slice below.
++  const prefix = legacy + sep;
++  const target = resolvePath(absolutePath);
++  const candidate = target.slice(0, prefix.length);
++  const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
++  const matchesPrefix = caseInsensitive
++    ? candidate.toLowerCase() === prefix.toLowerCase()
++    : candidate === prefix;
++  if (!matchesPrefix) {
++    return absolutePath;
++  }
++  return join(live, target.slice(prefix.length));
+ }
+ 
+ function collectReadPathVariants(filePath: string, includeNfd: boolean): string[] {
+diff --git a/src/agents/sessions/tools/write.test.ts b/src/agents/sessions/tools/write.test.ts
+index 8a1174fd0..52d7cf3cf 100644
+--- a/src/agents/sessions/tools/write.test.ts
++++ b/src/agents/sessions/tools/write.test.ts
+@@ -125,6 +125,52 @@ describe("write tool", () => {
+     await expect(fs.stat(filePath)).rejects.toMatchObject({ code: "ENOENT" });
+   });
+ 
++  it("LobsterAI: redirects a legacy-home absolute path to the live home and reports the live path", async () => {
++    // 2026-11-10 field diagnosis: long-lived IM sessions copy pre-adoption
++    // absolute paths (`<userData>/openclaw/…`); without the redirect the write
++    // revives the dead tree via recursive mkdir while readers only see the
++    // live one. The result message must also echo the live path so the next
++    // turn self-heals instead of copying the dead path again.
++    const previousHome = process.env.OPENCLAW_HOME;
++    const parent = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-legacy-redirect-"));
++    const liveHome = path.join(parent, "openclaw-8.1");
++    await fs.mkdir(liveHome, { recursive: true });
++    process.env.OPENCLAW_HOME = liveHome;
++    tmpDir = parent;
++    try {
++      const legacyNote = path.join(
++        parent,
++        "openclaw",
++        "state",
++        "workspace-main",
++        "memory",
++        "2026-11-09.md",
++      );
++      const liveNote = path.join(liveHome, "state", "workspace-main", "memory", "2026-11-09.md");
++      const content = "# 2026-11-09 工作日志\n";
++      const tool = createWriteTool(liveHome);
++
++      const result = await tool.execute(
++        "call-redirect",
++        { path: legacyNote, content },
++        undefined,
++      );
++
++      expect(result.content[0]).toEqual({
++        type: "text",
++        text: `Successfully wrote ${Buffer.byteLength(content, "utf8")} bytes to ${liveNote}`,
++      });
++      await expect(fs.readFile(liveNote, "utf-8")).resolves.toBe(content);
++      await expect(fs.stat(legacyNote)).rejects.toMatchObject({ code: "ENOENT" });
++    } finally {
++      if (previousHome === undefined) {
++        delete process.env.OPENCLAW_HOME;
++      } else {
++        process.env.OPENCLAW_HOME = previousHome;
++      }
++    }
++  });
++
+   it.each([
+     { name: "text", original: Buffer.from("stale\n"), content: "fresh\n" },
+     { name: "invalid UTF-8", original: Buffer.from([0xf0, 0x90, 0x80]), content: "\uFFFD" },
+diff --git a/src/agents/sessions/tools/write.ts b/src/agents/sessions/tools/write.ts
+index abf88c735..4c8328539 100644
+--- a/src/agents/sessions/tools/write.ts
++++ b/src/agents/sessions/tools/write.ts
+@@ -25,7 +25,7 @@ import {
+   withFileMutationQueueKeyResolution,
+ } from "./file-mutation-queue.js";
+ import { type PersistedFileStat, verifyPersistedUtf8File } from "./file-write-verification.js";
+-import { resolveToCwd } from "./path-utils.js";
++import { resolveToCwd, resolveToCwdLiteral } from "./path-utils.js";
+ import {
+   invalidArgText,
+   normalizeDisplayText,
+@@ -542,6 +542,14 @@ export function createWriteToolDefinition(
+       void onUpdate;
+       void ctx;
+       const absolutePath = resolveToCwd(path, cwd);
++      // LobsterAI: report the redirected path back to the model, but ONLY
++      // when the legacy-home redirect actually fired. Sessions whose history
++      // predates the adoption keep copying those dead-tree absolute paths;
++      // echoing them verbatim keeps the loop alive, while echoing the
++      // live-tree path the write landed on lets the next turn self-heal.
++      // Every other call keeps the legacy behavior of echoing the raw arg.
++      const reportedPath =
++        absolutePath !== resolveToCwdLiteral(path, cwd) ? absolutePath : path;
+       const dir = dirname(absolutePath);
+       const queueKey = resolveFileMutationQueueKey(absolutePath, ops.resolveQueueKey, signal);
+       return withFileMutationQueueKeyResolution(queueKey, async () => {
+@@ -566,12 +574,21 @@ export function createWriteToolDefinition(
+         // `noProgress` and warns through argument_churn without blocking the call.
+         if (precheck.state === "same") {
+           return {
+-            ...textResult(`No changes made to ${path}. The file already has identical content.`, {
+-              changed: false,
+-            } satisfies WriteToolDetails),
++            ...textResult(
++              `No changes made to ${reportedPath}. The file already has identical content.`,
++              {
++                changed: false,
++              } satisfies WriteToolDetails,
++            ),
+           };
+         }
+-        const details = await resolveWriteDetails({ absolutePath, content, ops, path, precheck });
++        const details = await resolveWriteDetails({
++          absolutePath,
++          content,
++          ops,
++          path: reportedPath,
++          precheck,
++        });
+         try {
+           await ops.mkdir(dir);
+           if (signal?.aborted) {
+@@ -583,17 +600,17 @@ export function createWriteToolDefinition(
+           }
+           if (!(await verifyPersistedUtf8File(absolutePath, content, ops))) {
+             throw new Error(
+-              `Write verification failed for ${path}: the persisted regular file does not match the requested content. Inspect the target and retry.`,
++              `Write verification failed for ${reportedPath}: the persisted regular file does not match the requested content. Inspect the target and retry.`,
+             );
+           }
+-          return successfulWriteResult(path, content, details);
++          return successfulWriteResult(reportedPath, content, details);
+         } catch (error: unknown) {
+           const recovered = await recoverSuccessfulWrite({
+             absolutePath,
+             content,
+             error,
+             ops,
+-            path,
++            path: reportedPath,
+             precheck,
+             details,
+             signal,

@@ -40,6 +40,19 @@ function requireExplicitMessageTarget(
     (Array.isArray(params.targets) &&
       params.targets.some((value) => typeof value === "string" && value.trim().length > 0));
   if (hasCanonicalTarget) {
+    // [P-15/S10b] 渠道名当 target 的真实性校验（2026-10-21 ST-T115）：
+    // 模型在无人值守轮次自发 message 且把 to 补成渠道名（如 "dingtalk"/
+    // "dingtalk-connector"）——真实会话的 peerId 是人/群的真实 ID，绝不会
+    // 等于渠道名。此前闸门只验「有没有」不验「是不是真实会话」（2026-10-13
+    // 事故路径），且钉钉硬闸的「当前渠道放行」豁免恰好让事故路径裸奔。
+    if (isChannelNameAsTarget(params, context)) {
+      const target = readToolStringParam(params, "target") ?? readToolStringParam(params, "to") ?? "";
+      throw new MessageActionDeniedError(
+        `Unrecognized message target: "${target}" — a channel name is not a valid peerId. Provide a real user/group id.`,
+        "message_target_channel_name",
+        "message-target:channel-name",
+      );
+    }
     return;
   }
   const channel =
@@ -61,6 +74,46 @@ function requireExplicitMessageTarget(
     "message_target_missing",
     "message-target:explicit",
   );
+}
+
+/**
+ * [P-15/S10b] Detects whether the message tool's target/to/channelId is a
+ * channel name or its alias rather than a real peerId (user/group id).
+ * Real conversation peerIds never equal a channel name.
+ */
+function isChannelNameAsTarget(
+  params: Record<string, unknown>,
+  context: ExplicitMessageTargetContext,
+): boolean {
+  const target =
+    readToolStringParam(params, "target") ??
+    readToolStringParam(params, "to") ??
+    readToolStringParam(params, "channelId") ??
+    "";
+  const normalized = target.trim().toLowerCase();
+  if (!normalized) return false;
+
+  // Resolve the channel we're sending through
+  const channel =
+    normalizeMessageChannel(normalizeOptionalString(params.channel)) ??
+    normalizeMessageChannel(context.currentChannelProvider);
+  if (!channel) return false;
+  const channelLower = channel.toLowerCase();
+
+  // Channel names appear bare ("dingtalk") and prefixed
+  // ("channel:dingtalk", "group:dingtalk"). Real peerIds never equal a
+  // channel name (bare or after prefix stripping).
+  if (normalized === channelLower) return true;
+
+  // Strip any prefix ("user:", "group:", "channel:", "cid:", or generic "xxx:")
+  const stripped = normalized.replace(/^[^:]*:/, "");
+  if (stripped === channelLower) return true;
+
+  // Also check against the channel's bare id (without "-connector" suffix)
+  const bareChannelId = channelLower.replace(/-connector$/, "");
+  if (normalized === bareChannelId || stripped === bareChannelId) return true;
+
+  return false;
 }
 
 export function createMessageToolExplicitTargetGuard(params: {

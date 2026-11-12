@@ -1275,4 +1275,25 @@ describe('enterpriseConfigSync', () => {
     });
     expect(filtered).toEqual(['general', 'coworkAgentEngine', 'email', 'about']);
   });
+
+  // [2026-11-11 W1-2 复核] 企业 overlay 深合并是 mcp.servers 唯一绕过保存期/注入期
+  // 两层守卫的旁路（1111「无主脚本 node」失败模式可原样复现）——合并结果过
+  // nodeScriptGuard，坏条目剔除、合法条目不动。
+  test('merges enterprise mcp servers but removes node entries missing a script', async () => {
+    const { mergeOpenClawConfigs } = await import('./enterpriseConfigSync');
+    const runtime = { mcp: { servers: {
+      'good-runtime': { transportType: 'stdio', command: 'node', args: ['server.js'] },
+    } } };
+    const enterprise = { mcp: { servers: {
+      // 1111 现场「委屈」同款：command=node、args 空
+      'bad-enterprise': { transportType: 'stdio', command: 'node', args: [] },
+      'good-enterprise': { transportType: 'stdio', command: 'node', args: ['enterprise-server.js'] },
+      'http-enterprise': { transportType: 'http', url: 'https://example.internal/mcp' },
+    } } };
+
+    const merged = mergeOpenClawConfigs(runtime, enterprise);
+
+    const servers = (merged.mcp as { servers: Record<string, unknown> }).servers;
+    expect(Object.keys(servers).sort()).toEqual(['good-enterprise', 'good-runtime', 'http-enterprise']);
+  });
 });

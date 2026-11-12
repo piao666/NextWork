@@ -121,6 +121,39 @@ describe('proxy 的预扣费面别证据', () => {
   });
 });
 
+// 上游把模型的 endpoint 关掉（2026-11-05 客户机诊断包 058d3126，定时任务「菜品学习」）。
+// 上游直回 `400 InvalidEndpoint.ClosedEndpoint`，引擎照例洗成 schema 模板，于是普通
+// 服务端拒绝与「请求体写错了」同形 —— 两条判据都得认 proxy 那份证据，缺一不可：
+//   ① 换模型闸不认 → 四道钩子全不认领，用户只能自己重发（现场重发三轮全是同一个 400）；
+//   ② 兜底决议不认 → planCronModelFallback 判成 retry-current，拿同一个坏模型重跑。
+describe('proxy 的「endpoint 已关闭」证据', () => {
+  const SCRUBBED = 'LLM request failed: provider rejected the request schema or tool payload.';
+  const evidence = { endpointClosed: true };
+
+  test('放行被引擎洗掉原文的那一轮', () => {
+    expect(isScheduledTaskModelUnavailableError(SCRUBBED)).toBe(false);
+    expect(isScheduledTaskModelUnavailableError(SCRUBBED, evidence)).toBe(true);
+  });
+
+  test('兜底决议同样认它，否则会判成 retry-current 拿同一个模型重跑', () => {
+    expect(isUpstreamModelRejectionError(SCRUBBED)).toBe(false);
+    expect(isUpstreamModelRejectionError(SCRUBBED, evidence)).toBe(true);
+  });
+
+  test('引擎 allowlist 拒绝仍然保留 retry-current —— 请求根本没出本机', () => {
+    const allowlist = 'automation model override \'x\' rejected by agents.defaults.models: '
+      + 'x is not in [a, b]';
+    expect(isScheduledTaskModelUnavailableError(allowlist, evidence)).toBe(true);
+    expect(isUpstreamModelRejectionError(allowlist, evidence)).toBe(false);
+  });
+
+  test('真欠费压过它 —— 余额为 0 时换哪个模型都跑不动', () => {
+    const genuinelyEmpty = '403 用户额度不足, 剩余额度: ¥0.000000';
+    expect(isScheduledTaskModelUnavailableError(genuinelyEmpty, evidence)).toBe(false);
+    expect(isUpstreamModelRejectionError(genuinelyEmpty, evidence)).toBe(false);
+  });
+});
+
 // 兜底决议的第二道闸：这一轮是不是**上游**把模型拒了。为真才跳过 retry-current ——
 // 否则「模型还在目录里 → 拿同一个模型重跑一次」，而余额不会因为刷新目录而变，必然
 // 再回同一句 403（现场那三个任务每轮都这么自旋）。

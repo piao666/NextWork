@@ -5,6 +5,7 @@ import {
   LibraryLimits,
   LibraryLocalProtocol,
   LibraryLocalSort,
+  LibraryOrigin,
 } from '../../../shared/library/constants';
 import {
   compareLibraryLocalItems,
@@ -165,7 +166,12 @@ export const validateLibraryLocalPage = (
       || !isLibraryTimestamp(value.latestSession.updatedAt)
       || typeof value.latestSession.title !== 'string' || typeof value.latestSession.agentId !== 'string'
       || value.availability === LibraryAvailability.Missing
-      || !Number.isSafeInteger(value.relatedSessionCount) || Number(value.relatedSessionCount) < 1) {
+      // 手动添加 / 从磁盘导入的产物没有会话关系，relatedSessionCount 恒为 0；可见性
+      // 由哨兵会话（library-local-files）保证。网格校验器（libraryTaskGridValidation
+      // 的 validateItems）在 729445efb 已对 manual 豁免，这里必须同判据，否则列表视图
+      // 首页一旦含哨兵产物就整页判 InvalidLocalData（见 1106 远程定案）。
+      || !Number.isSafeInteger(value.relatedSessionCount)
+      || (Number(value.relatedSessionCount) < 1 && value.origin !== LibraryOrigin.Manual)) {
       return invalidData('Invalid local library item or task projection.');
     }
     const item = value as unknown as LocalArtifactItem;

@@ -1,6 +1,5 @@
 import {
-  ArrowTurnDownRightIcon,
-  ChevronDownIcon,
+  ArrowDownRightIcon,
   ChevronRightIcon,
   ExclamationTriangleIcon,
   PauseCircleIcon,
@@ -185,6 +184,7 @@ import {
 import MediaModelPicker from './MediaModelPicker';
 import { planPdfVisionBatches } from './pdfVisionBatching';
 import { isPdfFilePath, renderPdfPagesForVision } from './pdfVisionRender';
+import PromptAttachmentStrip from './PromptAttachmentStrip';
 import { buildSelectedKitContextPrompt } from './selectedKitContextPrompt';
 import { buildSelectedSkillRoutingPrompt } from './selectedSkillRoutingPrompt';
 import SelectedTextSnippetBadge from './SelectedTextSnippetBadge';
@@ -497,7 +497,7 @@ const ContextLabelMaxLength = {
 const READ_ONLY_CONTEXT_COMPACT_WIDTH = 168;
 const LARGE_TOOLBAR_COMPACT_WIDTH = 520;
 const LARGE_PROMPT_SURFACE_CLASS = 'relative z-10 flex min-h-[140px] max-h-[320px] flex-col overflow-hidden rounded-2xl border border-[#EBEBEB] bg-surface shadow-[0px_4px_10px_0px_rgba(0,0,0,0.02)] dark:border-border';
-const LARGE_PROMPT_CONTEXT_FOOTER_CLASS = '-mt-2 min-h-10 rounded-b-2xl pl-[22px] pr-4 pb-2 pt-3.5';
+const LARGE_PROMPT_CONTEXT_FOOTER_CLASS = 'h-[42px] rounded-b-2xl pl-[13px] pr-4';
 // Fixed textarea height while it holds quick-action template text (~7 lines
 // at 22px line-height plus padding). Shorter than maxHeight so the shortest
 // templates don't leave a large blank area; longer templates scroll inside.
@@ -824,7 +824,7 @@ function KitsMenuEntry({
           setIsOpen(true);
         }}
         onMouseLeave={scheduleClose}
-        className={`flex h-8 w-full items-center gap-2 rounded-lg px-2 text-left text-sm text-[#181818] transition-colors hover:bg-[rgba(225,227,232,0.5)] dark:text-[#f5f5f5] dark:hover:bg-[#242830] ${
+        className={`flex h-8 w-full items-center gap-1.5 rounded-lg px-2 text-left text-sm text-[#181818] transition-colors hover:bg-[rgba(225,227,232,0.5)] dark:text-[#f5f5f5] dark:hover:bg-[#242830] ${
           isOpen ? 'bg-[rgba(225,227,232,0.5)] dark:bg-[#242830]' : ''
         }`}
         role="menuitem"
@@ -833,8 +833,8 @@ function KitsMenuEntry({
       >
         <i
           aria-hidden="true"
-          className="iconfont icon-NW_icon_zhuanjiataojian inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center text-[#181818] dark:text-[#f5f5f5]"
-          style={{ fontSize: 14, lineHeight: 1 }}
+          className="iconfont icon-NW_icon_zhuanjiataojian inline-flex h-4 w-4 shrink-0 items-center justify-center text-[#181818] dark:text-[#f5f5f5]"
+          style={{ fontSize: 16, lineHeight: 1 }}
         />
         <span className="min-w-0 flex-1 truncate">{i18nService.t('kits')}</span>
         <ChevronRightIcon className="h-2.5 w-2.5 shrink-0 text-[#585858] dark:text-secondary" />
@@ -1557,8 +1557,13 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   const autoModeActive = autoModelActive && !manualModelMode;
 
   const useCompactSendButton = isLarge && (useHomeContextLayout || showReadOnlyContext || isCompact);
-  const hasActiveContext = hasActiveSkills || hasActiveKits || isPlanMode || goalInputActive || steerInputActive;
+  const hasActiveNonSkillContext = isPlanMode || goalInputActive || steerInputActive;
+  const hasActiveContext = hasActiveSkills || hasActiveKits || hasActiveNonSkillContext;
   const hasAttachments = attachments.length > 0;
+  const hasImageAttachments = attachments.some(attachment => attachment.isImage || isImageAttachmentLike(attachment));
+  const largePromptSurfaceClass = hasImageAttachments
+    ? LARGE_PROMPT_SURFACE_CLASS.replace('min-h-[140px]', 'min-h-[188px]').replace('max-h-[320px]', 'max-h-[368px]')
+    : LARGE_PROMPT_SURFACE_CLASS;
   const minHeight = isCompact
     ? hasAttachments ? 30 : hasActiveContext ? 30 : 28
     : isLarge
@@ -1927,7 +1932,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   }, [isLarge, showReadOnlyContext, useHomeContextLayout]);
 
   useEffect(() => {
-    if (!isLarge || useHomeContextLayout) {
+    if (!isLarge) {
       setIsLargeToolbarCompact(false);
       return;
     }
@@ -3444,16 +3449,16 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   const containerClass = isLarge
     ? useHomeContextLayout
       ? 'relative rounded-2xl'
-      : LARGE_PROMPT_SURFACE_CLASS
+      : largePromptSurfaceClass
     : 'relative flex items-end gap-2 p-3 rounded-xl border border-border bg-surface';
 
   const textareaClass = isCompact
-    ? `w-full resize-none bg-transparent px-4 pb-1.5 text-sm leading-[var(--lobster-leading-sm)] text-foreground placeholder:dark:text-foregroundSecondary/60 placeholder:text-secondary/60 focus:outline-none min-h-[${minHeight}px] max-h-[${maxHeight}px] ${hasActiveContext ? 'pt-1.5' : 'pt-2'}`
+    ? `w-full resize-none bg-transparent px-4 pb-1.5 text-sm leading-[var(--lobster-leading-sm)] text-foreground placeholder:dark:text-foregroundSecondary/60 placeholder:text-secondary/60 focus:outline-none min-h-[${minHeight}px] max-h-[${maxHeight}px] ${hasAttachments || hasActiveContext ? 'pt-1.5' : 'pt-2'}`
     : isLarge
     ? `w-full resize-none bg-transparent px-4 pb-2 text-foreground placeholder:dark:text-foregroundSecondary/60 placeholder:text-secondary/60 focus:outline-none min-h-[${minHeight}px] max-h-[${maxHeight}px] ${
       useUnifiedLargeInputControls
-        ? `${hasActiveContext ? 'pt-2' : 'pt-3'} overflow-y-auto text-sm leading-[var(--lobster-leading-prompt)]`
-        : `${hasActiveContext ? 'pt-2' : 'pt-2.5'} text-[length:var(--lobster-text-promptLarge)] leading-[var(--lobster-leading-promptLarge)]`
+        ? `${hasAttachments ? 'pt-1.5' : hasActiveNonSkillContext ? 'pt-2' : 'pt-3'} overflow-y-auto text-sm leading-[var(--lobster-leading-prompt)]`
+        : `${hasAttachments ? 'pt-1.5' : hasActiveContext ? 'pt-2' : 'pt-2.5'} text-[length:var(--lobster-text-promptLarge)] leading-[var(--lobster-leading-promptLarge)]`
     }`
     : 'flex-1 resize-none bg-transparent text-foreground placeholder:placeholder:text-secondary focus:outline-none text-sm leading-relaxed min-h-[24px] max-h-[200px]';
 
@@ -4208,7 +4213,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   };
   const readOnlyContextAgentName = getAgentDisplayName(readOnlyContextAgentForDisplay);
   const readOnlyContextAgentLabel = truncateDisplayText(readOnlyContextAgentName, ContextLabelMaxLength.Agent);
-  const useLargeToolbarCompactLayout = isLargeToolbarCompact && !useUnifiedLargeInputControls;
+  const useLargeToolbarCompactLayout = isLargeToolbarCompact;
   const largeToolbarGapClass = useLargeToolbarCompactLayout ? 'gap-1.5' : '';
   const largeToolbarControlGapClass = useLargeToolbarCompactLayout ? 'gap-1' : 'gap-2';
   const largeModelTriggerMaxWidth = (modelTriggerIsTight && showFolderSelector) ? tightModelMaxWidth : undefined;
@@ -4976,7 +4981,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         ref={addMenuButtonRef}
         type="button"
         onClick={handleToggleAddMenu}
-        className={`prompt-toolbar-btn rounded-full ${
+        className={`prompt-toolbar-btn h-8 w-8 rounded-full ${
           showAddMenu ? 'bg-[rgba(225,227,232,0.5)] dark:bg-white/[0.08]' : ''
         }`}
         title={i18nService.t('add')}
@@ -5009,13 +5014,13 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
               onMouseEnter={handleCloseSkillsPopover}
               onFocus={handleCloseSkillsPopover}
               disabled={disabled || isAddingFile || voiceInputLocksEditing}
-              className="flex h-8 w-full items-center gap-2 rounded-lg px-2 text-left text-sm text-[#181818] transition-colors hover:bg-[rgba(225,227,232,0.5)] disabled:cursor-not-allowed disabled:opacity-50 dark:text-[#f5f5f5] dark:hover:bg-[#242830]"
+              className="flex h-8 w-full items-center gap-1.5 rounded-lg px-2 text-left text-sm text-[#181818] transition-colors hover:bg-[rgba(225,227,232,0.5)] disabled:cursor-not-allowed disabled:opacity-50 dark:text-[#f5f5f5] dark:hover:bg-[#242830]"
               role="menuitem"
             >
               <i
                 aria-hidden="true"
-                className="iconfont icon-Nw_icon_fujian inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center text-[#181818] dark:text-[#f5f5f5]"
-                style={{ fontSize: 14, lineHeight: 1 }}
+                className="iconfont icon-Nw_icon_fujian inline-flex h-4 w-4 shrink-0 items-center justify-center text-[#181818] dark:text-[#f5f5f5]"
+                style={{ fontSize: 16, lineHeight: 1 }}
               />
               <span className="min-w-0 flex-1 truncate">{i18nService.t('coworkAddFile')}</span>
             </button>
@@ -5028,7 +5033,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
               type="button"
               onMouseEnter={handleCloseSkillsPopover}
               onFocus={handleCloseSkillsPopover}
-              className="flex h-8 w-full items-center gap-2 rounded-lg px-2 text-left text-sm text-[#181818] transition-colors hover:bg-[rgba(225,227,232,0.5)] focus:bg-[rgba(225,227,232,0.5)] dark:text-[#f5f5f5] dark:hover:bg-[#242830] dark:focus:bg-[#242830]"
+              className="flex h-8 w-full items-center gap-1.5 rounded-lg px-2 text-left text-sm text-[#181818] transition-colors hover:bg-[rgba(225,227,232,0.5)] focus:bg-[rgba(225,227,232,0.5)] dark:text-[#f5f5f5] dark:hover:bg-[#242830] dark:focus:bg-[#242830]"
               role="menuitem"
               aria-haspopup="menu"
             >
@@ -5063,7 +5068,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                     <span
                       aria-hidden="true"
                       className={`relative inline-flex h-[18px] w-8 shrink-0 rounded-full transition-colors ${
-                        goalInputActive ? 'bg-[#315EF8]' : 'bg-[#E1E3E8]'
+                        goalInputActive ? 'bg-black' : 'bg-[#E1E3E8]'
                       }`}
                     >
                       <span
@@ -5085,7 +5090,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                     <span
                       aria-hidden="true"
                       className={`relative inline-flex h-[18px] w-8 shrink-0 rounded-full transition-colors ${
-                        isPlanMode ? 'bg-[#315EF8]' : 'bg-[#E1E3E8]'
+                        isPlanMode ? 'bg-black' : 'bg-[#E1E3E8]'
                       }`}
                     >
                       <span
@@ -5105,14 +5110,14 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
               type="button"
               onMouseEnter={handleOpenSkillsPopover}
               onMouseLeave={scheduleCloseSkillsPopover}
-              className={`flex h-8 w-full items-center gap-2 rounded-lg px-2 text-left text-sm text-[#181818] transition-colors dark:text-[#f5f5f5] ${
+              className={`flex h-8 w-full items-center gap-1.5 rounded-lg px-2 text-left text-sm text-[#181818] transition-colors dark:text-[#f5f5f5] ${
                 showSkillsPopover ? 'bg-[rgba(225,227,232,0.5)] dark:bg-[#242830]' : 'hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-[#242830]'
               }`}
               role="menuitem"
               aria-haspopup="menu"
               aria-expanded={showSkillsPopover}
             >
-              <SkillSelectionIcon className="h-4 w-4 shrink-0 text-[#181818] dark:text-[#f5f5f5]" />
+              <SkillSelectionIcon fitToBounds className="h-4 w-4 shrink-0 scale-[0.875] text-[#181818] dark:text-[#f5f5f5]" />
               <span className="min-w-0 flex-1 truncate">{i18nService.t('useSkill')}</span>
               <ChevronRightIcon className="h-2.5 w-2.5 shrink-0 text-[#585858] dark:text-secondary" />
             </button>
@@ -5232,6 +5237,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
             draftKey={draftKey}
             disabled={disabled || voiceInputLocksEditing}
             splitTriggers={useUnifiedLargeInputControls}
+            compactTriggers={useLargeToolbarCompactLayout}
             onOpenChange={setMediaModelPickerOpen}
           />
         </div>
@@ -5264,7 +5270,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     </div>
   );
   
-  const largeSendButtonSizeClass = useCompactSendButton ? 'h-7 w-7' : 'h-8 w-8';
+  const largeSendButtonSizeClass = 'h-8 w-8';
   const largeSendIconSizeClass = useCompactSendButton ? 'h-4 w-4' : 'h-[18px] w-[18px]';
   const largeVoiceInputButton = !remoteManaged ? renderVoiceInputButton(
     `flex ${largeSendButtonSizeClass} shrink-0 items-center justify-center rounded-full`,
@@ -5275,11 +5281,11 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     <button
       type="button"
       onClick={handleStopClick}
-      className="flex h-[34px] w-[34px] items-center justify-center rounded-full transition-all hover:opacity-90 active:scale-95 focus:outline-none focus:ring-2 focus:ring-primary/40"
+      className="flex h-8 w-8 items-center justify-center rounded-full transition-all hover:opacity-90 active:scale-95 focus:outline-none focus:ring-2 focus:ring-primary/40"
       aria-label={stopButtonLabel}
       title={stopButtonLabel}
     >
-      <TaskPauseIcon className="h-[34px] w-[34px]" aria-hidden="true" />
+      <TaskPauseIcon className="h-8 w-8" aria-hidden="true" />
     </button>
   );
 
@@ -5329,10 +5335,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   }, [disabled, voiceInputLocksEditing]);
 
   const attachmentPreviewContent = hasAttachments ? (
-    <div
-      className="flex cursor-text flex-wrap gap-2"
-      onMouseDown={handleAttachmentPreviewMouseDown}
-    >
+    <PromptAttachmentStrip onMouseDown={handleAttachmentPreviewMouseDown}>
       {attachments.map((attachment) => {
         const ml = mediaLabels.find(m => m.attachment.path === attachment.path);
         return (
@@ -5344,11 +5347,11 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
           />
         );
       })}
-    </div>
+    </PromptAttachmentStrip>
   ) : null;
 
   const largeAttachmentPreview = hasAttachments ? (
-    <div className={`${isCompact ? 'max-h-[88px] px-3 pb-1 pt-2' : 'max-h-[156px] px-4 pb-1 pt-3'} overflow-y-auto`}>
+    <div>
       {attachmentPreviewContent}
     </div>
   ) : null;
@@ -5624,7 +5627,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       aria-label={i18nService.t('coworkSteerExit')}
     >
       <span className={ACTIVE_CONTEXT_BADGE_ICON_WRAP_CLASS}>
-        <ArrowTurnDownRightIcon className={ACTIVE_CONTEXT_BADGE_ICON_CLASS} />
+        <ArrowDownRightIcon className={ACTIVE_CONTEXT_BADGE_ICON_CLASS} />
       </span>
       <span className="max-w-[120px] truncate">{i18nService.t('coworkSteer')}</span>
       <XMarkIcon className={ACTIVE_CONTEXT_BADGE_REMOVE_ICON_CLASS} />
@@ -5658,7 +5661,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     </div>
   ) : null;
 
-  const hasActiveNonSkillContext = isPlanMode || goalInputActive || steerInputActive;
   const activeContextRow = isLarge && hasActiveNonSkillContext ? (
     <div
       className={`flex cursor-text flex-wrap items-center gap-x-2 gap-y-1 px-4 ${isCompact ? 'pt-2' : 'pt-4'}`}
@@ -5728,8 +5730,8 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
               }}
               onKeyDown={(event) => handleKeyDown(event as unknown as React.KeyboardEvent<HTMLTextAreaElement>)}
               onPaste={(event) => handlePaste(event as unknown as React.ClipboardEvent<HTMLTextAreaElement>)}
-              onRemoveSkill={(skillId) => dispatch(toggleActiveSkill(skillId))}
-              onRemoveKit={(kitId) => dispatch(toggleActiveKit(kitId))}
+              onRemoveSkill={(skillId) => dispatch(setActiveSkillIds(activeSkillIds.filter(id => id !== skillId)))}
+              onRemoveKit={(kitId) => dispatch(setActiveKitIds(activeKitIds.filter(id => id !== kitId)))}
             />
           );
         }
@@ -5777,7 +5779,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         placeholder={voiceRecordingUiState.shouldHideInputPlaceholder ? '' : textareaPlaceholderText}
         disabled={disabled || voiceInputLocksEditing}
         rows={rows}
-        className={`${textareaClass} relative z-10`}
+        className={`${textareaClass} relative z-10 ${isLarge && showReadOnlyContext && !useHomeContextLayout ? 'cowork-continuation-prompt' : ''}`}
         style={{
           ...style,
           caretColor: 'var(--lobster-text-primary)',
@@ -5788,12 +5790,12 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   };
 
   const readOnlyContextRow = isLarge && showReadOnlyContext && !useHomeContextLayout ? (
-    <div className={`${LARGE_PROMPT_CONTEXT_FOOTER_CLASS} grid grid-cols-[minmax(0,1fr)_auto] items-center bg-transparent`}>
+    <div className="h-[50px] shrink-0 rounded-b-2xl pl-[26px] pr-4 grid grid-cols-[minmax(0,1fr)_auto] items-center bg-transparent">
       <div ref={readOnlyContextGroupRef} className="flex min-w-0 items-center gap-1">
         <button
           type="button"
           onClick={() => handleFolderSelectButton(showFolderMenu)}
-          className={`flex h-7 items-center rounded-lg text-[13px] text-secondary transition-colors hover:bg-surface-raised hover:text-foreground ${
+          className={`flex h-7 items-center rounded-lg text-[13px] text-[#585858] transition-colors hover:text-foreground ${
             isReadOnlyContextCompact
               ? 'w-7 flex-none justify-start'
               : 'min-w-0 shrink gap-1.5 pl-0 pr-2'
@@ -5803,15 +5805,21 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         >
           <i
             aria-hidden="true"
-            className="iconfont icon-Nw_icon_wenjianjia1 inline-flex h-4 w-4 shrink-0 items-center justify-center"
-            style={{ fontSize: 16, lineHeight: 1 }}
+            className="iconfont icon-Nw_icon_wenjianjia1 inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center"
+            style={{ fontSize: 14, lineHeight: 1 }}
           />
           {!isReadOnlyContextCompact && (
             <span className="min-w-0 truncate">
               {truncatePath(workingDirectory, ContextLabelMaxLength.Folder)}
             </span>
           )}
-          {!isReadOnlyContextCompact && <ChevronDownIcon className={`h-3.5 w-3.5 shrink-0 transition-transform duration-200 ${showFolderMenu ? 'rotate-180' : ''}`} />}
+          {!isReadOnlyContextCompact && (
+            <i
+              aria-hidden="true"
+              className={`iconfont icon-icon_xiala inline-flex h-3 w-3 shrink-0 items-center justify-center transition-transform duration-200 ${showFolderMenu ? 'rotate-180' : ''}`}
+              style={{ fontSize: 12, lineHeight: 1 }}
+            />
+          )}
         </button>
         <FolderSelectorPopover
           isOpen={showFolderMenu}
@@ -5821,7 +5829,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
           customRecentFolders={showFolderSelector && workingDirectory?.trim() ? [workingDirectory] : undefined}
         />
         <div
-          className={`flex h-7 items-center rounded-lg text-[13px] text-secondary ${
+          className={`flex h-7 items-center rounded-lg text-[13px] text-[#585858] ${
             isReadOnlyContextCompact
               ? 'w-7 flex-none justify-center'
               : 'min-w-0 shrink gap-1.5 px-2'
@@ -5845,7 +5853,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         </div>
       </div>
       {readOnlyContextTrailingText ? (
-        <span className="pointer-events-none col-start-2 min-w-0 max-w-full justify-self-end select-none truncate text-right text-[13px] text-muted opacity-85">
+        <span className="pointer-events-none col-start-2 min-w-0 max-w-full justify-self-end select-none truncate text-right text-[12px] text-[#B5B5B5]">
           {readOnlyContextTrailingText}
         </span>
       ) : (
@@ -6059,7 +6067,11 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
           useHomeContextLayout ? (
             <div data-onboarding-target="home-prompt" className="relative">
               <div
-                className={LARGE_PROMPT_SURFACE_CLASS}
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-x-0 bottom-0 h-[58px] rounded-b-2xl bg-[#F3F4F6] dark:bg-white/[0.05]"
+              />
+              <div
+                className={largePromptSurfaceClass}
               >
                 {largeAttachmentPreview}
                 {selectedTextSnippetPreview}
@@ -6104,7 +6116,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
               </div>
               <div
                 data-skin-prompt-context-footer="true"
-                className={`${LARGE_PROMPT_CONTEXT_FOOTER_CLASS} flex items-center gap-1 bg-black/[0.035] dark:bg-white/[0.05]`}
+                className={`${LARGE_PROMPT_CONTEXT_FOOTER_CLASS} relative z-10 flex flex-wrap items-center gap-1 bg-[#F3F4F6] dark:bg-white/[0.05]`}
               >
                 {showFolderSelector && (
                   <div className="relative min-w-0 shrink">
@@ -6115,23 +6127,23 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                         setShowFolderMenu(!showFolderMenu);
                       }}
                       aria-expanded={showFolderMenu}
-                      className={`flex h-7 max-w-[260px] items-center gap-1.5 rounded-lg px-2 text-[13px] transition-colors hover:bg-surface-raised ${
+                      className={`flex h-7 max-w-[260px] items-center gap-1.5 rounded-lg px-2 text-[13px] text-[#585858] transition-colors hover:text-foreground ${
                         showFolderRequiredWarning
                           ? 'ring-1 ring-warning text-warning animate-shake'
-                          : `text-secondary hover:text-foreground ${
-                            showFolderMenu ? 'bg-surface-raised text-foreground' : ''
+                          : `${
+                            showFolderMenu ? 'text-foreground' : ''
                           }`
                       }`}
                     >
                       <i
                         aria-hidden="true"
-                        className="iconfont icon-Nw_icon_wenjianjia1 inline-flex h-4 w-4 shrink-0 items-center justify-center"
-                        style={{ fontSize: 16, lineHeight: 1 }}
+                        className="iconfont icon-Nw_icon_wenjianjia1 inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center"
+                        style={{ fontSize: 14, lineHeight: 1 }}
                       />
                       <span className="min-w-0 truncate">
                         {truncatePath(workingDirectory, ContextLabelMaxLength.Folder)}
                       </span>
-                      <ChevronDownIcon className={`h-3.5 w-3.5 shrink-0 transition-transform duration-200 ${showFolderMenu ? 'rotate-180' : ''}`} />
+                      <i aria-hidden="true" className={`iconfont icon-icon_xiala inline-flex h-3 w-3 shrink-0 items-center justify-center transition-transform duration-200 ${showFolderMenu ? 'rotate-180' : ''} [&::before]:w-full [&::before]:shrink-0 [&::before]:text-left`} style={{ fontSize: 12, lineHeight: 1 }} />
                     </button>
                     <FolderSelectorPopover
                       isOpen={showFolderMenu}
@@ -6155,8 +6167,8 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                     onClick={() => {
                       setShowAgentMenu(!showAgentMenu);
                     }}
-                    className={`flex h-7 items-center gap-1.5 rounded-lg px-2 text-[13px] text-secondary transition-colors hover:bg-surface-raised hover:text-foreground ${
-                      showAgentMenu ? 'bg-surface-raised text-foreground' : ''
+                    className={`flex h-7 items-center gap-1 rounded-lg px-2 text-[13px] text-[#585858] transition-colors hover:text-foreground ${
+                      showAgentMenu ? 'text-foreground' : ''
                     }`}
                     aria-expanded={showAgentMenu}
                     aria-label={i18nService.t('coworkSelectAgent')}
@@ -6174,7 +6186,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                       <AgentContextAvatar agent={currentAgentForDisplay} />
                     )}
                     <span className="min-w-0 truncate">{homeContextAgentName}</span>
-                    <ChevronDownIcon className={`h-3.5 w-3.5 shrink-0 transition-transform duration-200 ${showAgentMenu ? 'rotate-180' : ''}`} />
+                    <i aria-hidden="true" className={`iconfont icon-icon_xiala inline-flex h-3 w-3 shrink-0 items-center justify-center transition-transform duration-200 ${showAgentMenu ? 'rotate-180' : ''} [&::before]:w-full [&::before]:shrink-0 [&::before]:text-left`} style={{ fontSize: 12, lineHeight: 1 }} />
                   </button>
                   {showAgentMenu && (
                     <div
@@ -6204,7 +6216,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                     </div>
                   )}
                 </div>
-                <span className="ml-auto shrink-0 text-[11px] leading-4 text-[#B5B5B5]">
+                <span className="ml-auto flex h-full shrink-0 items-center text-[12px] leading-[22px] text-[#B5B5B5]">
                   {i18nService.t('aiGeneratedDisclaimer')}
                 </span>
               </div>

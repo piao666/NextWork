@@ -202,6 +202,9 @@ describe("runCronIsolatedAgentTurn toolsAllow passthrough", () => {
       expect(call.scheduledToolPolicy).toEqual({
         version: 1,
         mode: "account",
+        // The job delivers nothing (delivery mode "none"), so the runner strips
+        // outbound-messaging tools for this occurrence (cron-none patch).
+        denyOutboundMessaging: true,
         ownerSessionKey: "agent:main:whatsapp:group:team",
         ownerAccountId: "default",
         ownerOrigin: { kind: "external", channel: "whatsapp" },
@@ -225,6 +228,8 @@ describe("runCronIsolatedAgentTurn toolsAllow passthrough", () => {
       expect(requireEmbeddedAgentCall().scheduledToolPolicy).toEqual({
         version: 1,
         mode: "account",
+        // delivery mode "none" → outbound messaging denied for this occurrence.
+        denyOutboundMessaging: true,
         ownerSessionKey: "agent:main:whatsapp:group:team",
         ownerAccountId: "default",
         ownerOrigin: { kind: "local" },

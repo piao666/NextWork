@@ -171,6 +171,11 @@ export type CronServiceDeps = {
     opts: HeartbeatWakeRequest,
     retry?: Extract<HeartbeatRunResult, { status: "skipped" }>,
   ) => void;
+  /** Waits for the terminal result of a cron-owned coalesced heartbeat wake. */
+  requestHeartbeatAndWait?: (
+    opts: HeartbeatWakeRequest,
+    lifecycle: { abortSignal?: AbortSignal },
+  ) => Promise<HeartbeatRunResult>;
   runHeartbeatOnce?: (opts?: {
     source?: HeartbeatWakeRequest["source"];
     intent?: HeartbeatWakeRequest["intent"];
@@ -214,6 +219,8 @@ export type CronServiceDeps = {
     onExecutionPhase?: (info: CronAgentExecutionPhaseUpdate) => void;
     onLaneWait?: (info?: { waiting?: boolean }) => void;
     executionIdentity?: CronExecutionIdentityAdmission;
+    /** 用户手动触发的测试运行：prompt 拼装层据此解除频率静默闸。 */
+    userInvoked?: boolean;
   }) => Promise<
     {
       summary?: string;

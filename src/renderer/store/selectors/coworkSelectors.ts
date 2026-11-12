@@ -1,10 +1,14 @@
 import { createSelector } from '@reduxjs/toolkit';
 
-import { SESSION_AGNOSTIC_PERMISSION_SESSION_ID } from '../../../shared/cowork/constants';
+import { type CoworkActivityTimelineEntry, SESSION_AGNOSTIC_PERMISSION_SESSION_ID } from '../../../shared/cowork/constants';
 import { type CoworkMessage, CoworkSessionStatusValue } from '../../types/cowork';
 import type { RootState } from '../index';
 
 const EMPTY_COWORK_MESSAGES: CoworkMessage[] = [];
+// 没有当前会话 / 会话还没时间线时，多个组件同时 useSelector 这个 selector：
+// 原来的 `?? []` 每次都造一个新数组，react-redux 会判成「同参数返回不同结果」
+// 并刷 warning（CoworkSessionDetail 每次渲染必现）。共用同一个空数组常量即可。
+const EMPTY_ACTIVITY_TIMELINE: CoworkActivityTimelineEntry[] = [];
 
 // --- Primitive (identity) selectors ---
 // These return stable references for primitive values or existing object refs,
@@ -22,8 +26,8 @@ export const selectCurrentActivity = (state: RootState) => (
 );
 export const selectCurrentActivityTimeline = (state: RootState) => (
   state.cowork.currentSessionId
-    ? state.cowork.activityTimelineBySessionId[state.cowork.currentSessionId] ?? []
-    : []
+    ? state.cowork.activityTimelineBySessionId[state.cowork.currentSessionId] ?? EMPTY_ACTIVITY_TIMELINE
+    : EMPTY_ACTIVITY_TIMELINE
 );
 export const selectIsCoworkActive = (state: RootState) => state.cowork.isCoworkActive;
 export const selectRemoteManaged = (state: RootState) => state.cowork.remoteManaged;

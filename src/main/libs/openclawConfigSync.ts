@@ -736,19 +736,16 @@ const MANAGED_MULTISTEP_PLAN_DISCIPLINE_PROMPT = [
 // - `sessions_spawn` is NOT in MANAGED_CONTROL_PLANE_DENY_TOOLS (see the comment
 //   above that list) — sub-agents are a product capability, so the app never
 //   blocks a spawn; only this prompt governs when one is worth it.
-//   【2026-11-02 更新】常量本体（含 push）仍在，但下方的 push 已按开会结论注释停推
-//   （回退形态，非关死）——工具仍对模型可见，模型自发 spawn 不被禁止。
 // - Engine default maxChildrenPerAgent = 5 and maxSpawnDepth = 1
 //   (openclaw/src/config/agent-limits.ts): one batch is capped at 5 children and
 //   a child cannot spawn grandchildren. The "at or below 5" and "leaves" clauses
 //   restate those defaults rather than configuring them; the cap is product-owned
 //   and must not be raised here (fan-out aggregation can overflow the context
 //   window — needs its own testing first).
-// - 【2026-11-02 更新】`delegationMode` 不再下发（回退 openclaw 原生默认）：
-//   引擎 resolveMainSessionDelegationMode 对主会话默认 'prefer'，自带注入
-//   `## Delegation` 节——何时委派由 openclaw 原生逻辑决定；本文件的委派节
-//   （push）保持停推，撤的只是 10-19 的产品定制强推。恢复定制时同步放开
-//   本文件下方的 push。
+// - `delegationMode` is unconfigured in this repo, so the engine's own
+//   `## Delegation` section (delegation-guidance.ts) may also be injected; that
+//   section says *when delegation is generally worth it*, this one says *which
+//   plan steps to fan out and how*. They are complementary, not duplicates.
 // - The "no spawn for quick lookup/single read" clause mirrors the engine's own
 //   `sessions_spawn` tool description (tool-description-presets.ts) so the two
 //   never contradict each other in the same context window.
@@ -822,7 +819,7 @@ const MANAGED_SUBAGENT_DELEGATION_PROMPT = [
   '- Pass `agentId` on every `sessions_spawn` call, using an id `agents_list` returns — check that list before the first spawn of a turn. A session that limits which agents may be used rejects a spawn that omits it, and `label` / `taskName` are display names that cannot stand in for an id.',
   '- While children run, do only non-overlapping work — never do a child\'s job.',
   '- Use hidden children (the default) for internal legwork; use `visible=true` only when the user should follow that child or it owns its own deliverable.',
-  '- Collect every child\'s terminal result (`sessions_resume` / `sessions_read`) before summarizing the task. Do not spawn the same step twice; a child result that misses the step\'s success criteria is a failed step, not a success. Sub-agents are leaves and cannot spawn further children.',
+  '- Collect every child\'s terminal result (`sessions_history`) before summarizing the task. Completion events deliver a bounded excerpt; when one ends with `[child result truncated…]`, read that child session via `sessions_history` for the full reply first — never summarize from a truncated child result. Do not spawn the same step twice; a child result that misses the step\'s success criteria is a failed step, not a success. Sub-agents are leaves and cannot spawn further children.',
   '- The plan decides when the task is done, not the children. A spawn result of `accepted` means the child has merely started, and a completion event that covers only part of the plan is not the end of the task: until every planned step has a verified result or is explicitly reported as failed, dispatch whatever is still unspawned and `sessions_yield` again — never write the user-facing final answer, and never list delivered artifacts you have not read.',
   '- When a child or a tool reports failure, read the failure text before acting on it: fix the prerequisite it names, re-acquire anything it reports as stale, or take an allowed alternative. Never replay the same call with the same arguments — when the same failure comes back again, change approach instead of retrying.',
   '- A `[system]` note saying a tool has returned the same failure N times in a row is a fact about this turn, not a new request from the user: take one of the routes it names instead of issuing that call again.',
@@ -1590,6 +1587,32 @@ const resolveDeepSeekDsmlThinkingFormat = (
     : undefined;
 };
 
+/**
+ * Kimi 系（kimi-k2.5 / kimi-k2.6）无服务端 thinkingConfig / runtime profile 时的
+ * reasoning_effort 兜底。与 0918 deepseek 兜底是**同一根因**：LobsterAI baseUrl 被
+ * 改写为本地 token proxy 端点后，引擎 openai-completions-compat 的
+ * supportsReasoningEffort 因 usesExplicitProxyLikeEndpoint（endpointClass=local）默认
+ * false，thinking 档位意图被静默丢弃，请求体不带任何 thinking 参数。
+ * 后果（2026-11-06 线上反馈，会话 2b613a48 / kimi-k2.5）比 deepseek 那次更隐蔽：
+ * kimi 推理模型在无显式参数时不做推理分离，复杂多轮场景下偶发把英文思维链直接
+ * 写进 content —— 正文以 "The user is clarifying..." 开头（1209 字符泄漏文本）
+ * 撑过零工具承诺句重驱的 1000 字符门槛（openclawRuntimeAdapter），尾部「我来
+ * 结构化输出」命中 DEFERRED_PROMISE_MARKERS，误判 stall 同模型重驱，又生成一条
+ * —— 用户同时看到「思维链泄露 + 重复回复」两个症状。
+ *
+ * 网关真机实测（newapi reasoning_effort 直连，2026-11-06）：kimi-k2.5 / kimi-k2.6 /
+ * kimi-k3 × minimal/low/medium/high 全部 200，且推理正确分离进 reasoning_content
+ * （minimal 档不推理属正常语义）。kimi-k3 本身走 runtime profile（thinkingLevelMap
+ * 在场）不受此影响；moonshot 官方 provider 有自家扩展包装器，因此这里**限定
+ * lobsterai-server**（本地 proxy 改写专属路径），不扩面。
+ */
+const KIMI_REASONING_MODEL_PATTERN = /^kimi-k2\.[56]$/;
+const isLobsteraiKimiReasoningModel = (providerName: string, modelId: string): boolean => {
+  if (providerName !== ProviderName.LobsteraiServer) return false;
+  const normalized = modelId.trim().toLowerCase();
+  return KIMI_REASONING_MODEL_PATTERN.test(normalized);
+};
+
 const isPositiveModelLimit = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value > 0;
 
@@ -2001,6 +2024,20 @@ export const buildProviderSelection = (options: {
         ...OPENCLAW_DEEPSEEK_FALLBACK_REASONING_EFFORTS,
       ];
     }
+  }
+  // Kimi 系兜底（1106，同一根因的 kimi 扩面，现场与值域实测见
+  // isLobsteraiKimiReasoningModel 注释）：kimi 无 DSML 文本过滤需求（网关原生
+  // reasoning_content 分离），只补 effort 总闸；服务端 thinkingConfig / runtime
+  // profile 在场时不动（它们自带 compat，优先级更高）。
+  if (
+    isLobsteraiKimiReasoningModel(providerName, sessionModelId)
+    && !thinkingRuntimeConfig
+    && !runtimeProfileDefinition
+  ) {
+    modelCompatFields.supportsReasoningEffort = true;
+    modelCompatFields.supportedReasoningEfforts = [
+      ...OPENCLAW_DEEPSEEK_FALLBACK_REASONING_EFFORTS,
+    ];
   }
   const hasModelCompat = Object.keys(modelCompatFields).length > 0;
   // 模型窗口的声明值（服务端清单 / registry / runtime profile）。
@@ -2893,6 +2930,61 @@ export class OpenClawConfigSync {
     return minor >= 8;
   }
 
+  /**
+   * Whether the resolved engine runtime's config schema actually recognises
+   * `cron.runRetentionDays` — the capability gate for writing that key.
+   *
+   * Version numbers can NOT gate this: the key landed in engine commit 05cbdc71e
+   * (2026-10-21, ST-T110) while the engine version string stayed `2026.8.1`,
+   * and runtime bundles built from other branches after that date also lack it
+   * (2026-11-03 incident: main-line bundle overwriting this branch's vendor
+   * runtime). The only honest signal is the runtime's own build artifact:
+   * the zod schema compiles the literal `runRetentionDays` into
+   * `gateway-bundle.mjs`, so a byte search there tells us whether THIS runtime
+   * accepts the key. Fails closed (no key on doubt) — a 7-day default is a
+   * recoverable nuisance, an exit-78 dead gateway is not.
+   */
+  private runRetentionSupportCache = new Map<string, boolean>();
+
+  private engineSupportsRunRetentionDays(): boolean {
+    let root: string | null = null;
+    try {
+      root = this.engineManager.getRuntimeRoot();
+    } catch {
+      return false;
+    }
+    if (!root) {
+      return false;
+    }
+
+    // Cache by root + bundle mtime so an in-place vendor rebuild (dev flow)
+    // is re-evaluated without restarting the app.
+    const bundlePath = path.join(root, 'gateway-bundle.mjs');
+    let mtimeMs: number;
+    try {
+      mtimeMs = fs.statSync(bundlePath).mtimeMs;
+    } catch {
+      // No bundle entry (pre-bundle runtimes) — cannot attest the key; fail closed.
+      return false;
+    }
+    const cacheKey = `${root}\u0000${mtimeMs}`;
+    const cached = this.runRetentionSupportCache.get(cacheKey);
+    if (cached !== undefined) {
+      return cached;
+    }
+
+    let supported = false;
+    try {
+      // ASCII literal → raw byte search, no utf8 decode of the ~32MB bundle.
+      const bundle = fs.readFileSync(bundlePath);
+      supported = bundle.indexOf('runRetentionDays') !== -1;
+    } catch {
+      supported = false;
+    }
+    this.runRetentionSupportCache.set(cacheKey, supported);
+    return supported;
+  }
+
   private buildSessionConfig(): Record<string, unknown> {
     const policy = this.getOpenClawSessionPolicy?.() ?? {
       keepAlive: OpenClawSessionKeepAlive.ThirtyDays,
@@ -3621,6 +3713,17 @@ export class OpenClawConfigSync {
         allowChannelScheduling: true,
         ...(this.usesOpenClaw831ConfigSchema() ? {} : { skipMissedJobs: coworkConfig.skipMissedJobs === true }),
         sessionRetention: '7d',
+        // [S4/P-02] 运行历史保留期：默认 90 天（引擎默认 7 天太短——
+        // 2026-10-16 事故 P-02/P-22：用户运行历史被 7 天清理静默清掉）
+        //
+        // ⚠️ 2026-11-09 fengyan 机（dev 包 + 旧 schema 引擎）：此键是 2026-10-21 P1B
+        // 引擎补丁才引入的（CronConfig.runRetentionDays + zod schema），usesOpenClaw831
+        // 判据只认「2026.8+」，早于 10-21 构建的 2026.8.x runtime 不认这个键 ⇒ 引擎
+        // config 校验直接 exit 78「Unrecognized key: runRetentionDays」——界面报
+        // 「引擎配置无效，网关启动已停止」，一键修复无效（修完 config sync 又写回）。
+        // 处置照抄上面 skipMissedJobs 的分流模式：只有引擎 build-info 落在补丁之后
+        // 才发键；判不到版本时宁可不发（引擎默认 7 天），不能把网关打死。
+        ...(this.engineSupportsRunRetentionDays() ? { runRetentionDays: 90 } : {}),
       },
       ...((() => {
         // Remove legacy package/directory ids from plugin entries.  OpenClaw
@@ -4578,13 +4681,19 @@ export class OpenClawConfigSync {
 
     // Preserve the same account slots as sync(), including incomplete credentials.
     // Skipping an empty secret would assign the next account's secret to this one.
+    //
+    // 空 secret 一律落 'unconfigured' 哨兵（2026-11-03 BUG-012，与下方 POPO token 的
+    // 兜底同款）：sync() 按「主凭证已填」准入账号并写 ${VAR} 占位符，secret 没填的账号
+    // 照样带占位符——若这里注入空串（或缺键），引擎 resolveEnvRefs 的 isNonEmptyString
+    // 把空串与缺失同罪，都抛 SECRET_REF_NOT_FOUND → 整个网关 secrets 装配降级。哨兵
+    // 值的取舍是该账号渠道登录必失败（假 secret），但网关照常 ready、其余渠道不受连坐。
     const feishuInstances = this.getFeishuInstances();
     const enabledFeishu = getSyncedFeishuInstances(feishuInstances);
     for (let idx = 0; idx < enabledFeishu.length; idx++) {
       if (idx === 0) {
-        env.LOBSTER_FEISHU_APP_SECRET = enabledFeishu[idx].appSecret;
+        env.LOBSTER_FEISHU_APP_SECRET = enabledFeishu[idx].appSecret || 'unconfigured';
       } else {
-        env[`LOBSTER_FEISHU_APP_SECRET_${idx}`] = enabledFeishu[idx].appSecret;
+        env[`LOBSTER_FEISHU_APP_SECRET_${idx}`] = enabledFeishu[idx].appSecret || 'unconfigured';
       }
     }
 
@@ -4596,9 +4705,9 @@ export class OpenClawConfigSync {
     const enabledDingTalk = getSyncedDingTalkInstances(dingTalkInstances);
     for (let idx = 0; idx < enabledDingTalk.length; idx++) {
       if (idx === 0) {
-        env.LOBSTER_DINGTALK_CLIENT_SECRET = enabledDingTalk[idx].clientSecret;
+        env.LOBSTER_DINGTALK_CLIENT_SECRET = enabledDingTalk[idx].clientSecret || 'unconfigured';
       } else {
-        env[`LOBSTER_DINGTALK_CLIENT_SECRET_${idx}`] = enabledDingTalk[idx].clientSecret;
+        env[`LOBSTER_DINGTALK_CLIENT_SECRET_${idx}`] = enabledDingTalk[idx].clientSecret || 'unconfigured';
       }
     }
     // Gateway token is shared (not per-instance)
@@ -4613,9 +4722,9 @@ export class OpenClawConfigSync {
     const enabledQQ = getSyncedQQInstances(qqInstances);
     for (let idx = 0; idx < enabledQQ.length; idx++) {
       if (idx === 0) {
-        env.LOBSTER_QQ_CLIENT_SECRET = enabledQQ[idx].appSecret;
+        env.LOBSTER_QQ_CLIENT_SECRET = enabledQQ[idx].appSecret || 'unconfigured';
       } else {
-        env[`LOBSTER_QQ_CLIENT_SECRET_${idx}`] = enabledQQ[idx].appSecret;
+        env[`LOBSTER_QQ_CLIENT_SECRET_${idx}`] = enabledQQ[idx].appSecret || 'unconfigured';
       }
     }
 
@@ -4625,9 +4734,9 @@ export class OpenClawConfigSync {
     const enabledWecom = getSyncedWecomInstances(wecomInstances);
     for (let idx = 0; idx < enabledWecom.length; idx++) {
       if (idx === 0) {
-        env.LOBSTER_WECOM_SECRET = enabledWecom[idx].secret;
+        env.LOBSTER_WECOM_SECRET = enabledWecom[idx].secret || 'unconfigured';
       } else {
-        env[`LOBSTER_WECOM_SECRET_${idx}`] = enabledWecom[idx].secret;
+        env[`LOBSTER_WECOM_SECRET_${idx}`] = enabledWecom[idx].secret || 'unconfigured';
       }
     }
 
@@ -4636,7 +4745,7 @@ export class OpenClawConfigSync {
     const enabledPopo = getSyncedPopoInstances(this.getPopoInstances());
     for (let idx = 0; idx < enabledPopo.length; idx++) {
       if (idx === 0) {
-        env.LOBSTER_POPO_APP_SECRET = enabledPopo[idx].appSecret;
+        env.LOBSTER_POPO_APP_SECRET = enabledPopo[idx].appSecret || 'unconfigured';
         if (enabledPopo[idx].token) {
           env.LOBSTER_POPO_TOKEN = enabledPopo[idx].token;
         } else {
@@ -4646,7 +4755,7 @@ export class OpenClawConfigSync {
           env.LOBSTER_POPO_TOKEN = 'unconfigured';
         }
       } else {
-        env[`LOBSTER_POPO_APP_SECRET_${idx}`] = enabledPopo[idx].appSecret;
+        env[`LOBSTER_POPO_APP_SECRET_${idx}`] = enabledPopo[idx].appSecret || 'unconfigured';
         if (enabledPopo[idx].token) {
           env[`LOBSTER_POPO_TOKEN_${idx}`] = enabledPopo[idx].token;
         } else {
@@ -4655,7 +4764,12 @@ export class OpenClawConfigSync {
       }
     }
 
-    // Email credentials
+    // Email credentials. sync() writes the ${LOBSTER_EMAIL_*} placeholder for
+    // every enabled+email instance of the matching transport regardless of
+    // whether the credential is filled in — so the env side must set the key
+    // unconditionally too (with the same 'unconfigured' sentinel as the channel
+    // secrets above when the password/apiKey is missing), or the engine's
+    // resolveEnvRefs throws SECRET_REF_NOT_FOUND for the missing key.
     const emailConfig = this.getEmailOpenClawConfig?.();
     if (emailConfig?.instances) {
       for (const inst of emailConfig.instances) {
@@ -4663,12 +4777,12 @@ export class OpenClawConfigSync {
 
         const envSuffix = inst.instanceId.replace(/^email-/, '').replace(/-/g, '_').toUpperCase();
 
-        if (inst.transport === 'imap' && inst.password) {
-          env[`LOBSTER_EMAIL_${envSuffix}_PASSWORD`] = inst.password;
+        if (inst.transport === 'imap') {
+          env[`LOBSTER_EMAIL_${envSuffix}_PASSWORD`] = inst.password || 'unconfigured';
         }
 
-        if (inst.transport === 'ws' && inst.apiKey) {
-          env[`LOBSTER_EMAIL_${envSuffix}_APIKEY`] = inst.apiKey;
+        if (inst.transport === 'ws') {
+          env[`LOBSTER_EMAIL_${envSuffix}_APIKEY`] = inst.apiKey || 'unconfigured';
         }
       }
     }
@@ -4998,16 +5112,11 @@ export class OpenClawConfigSync {
       // Skills are loaded through each managed workspace's `skills` link, so
       // discovery and workshop writes share the canonical userData/SKILLs root.
       sections.push(MANAGED_MULTISTEP_PLAN_DISCIPLINE_PROMPT);
-      // 【2026-11-02】委派节停推——本节是 10-19 算法团队「强制使用 sub-agent」的
-      // 产品定制，非 openclaw 原生。开会结论：回退到 openclaw 原本的派发逻辑
-      // （不是关死 subagent），所以只撤这节定制强推；引擎自己的 Delegation 指导节
-      // （delegationMode 未配置 → 主会话默认 prefer，delegation-guidance.ts）照常注入，
-      // sessions_spawn 工具照常可用——模型该委派时仍会委派，何时委派由 openclaw
-      // 原生逻辑决定。别删常量本体。
-      // 背景取证：docs/2026-11-01-subagent与工坊扫描的结构性冲突-根因与方案讨论稿.md
-      // （本节+引擎 prefer 叠加曾把技能调用大量送进 subagent 会话，工坊扫描扫不出
-      // 提案；后续方向是与扫描侧一起改，届时恢复本行即回到强推形态）。
-      // sections.push(MANAGED_SUBAGENT_DELEGATION_PROMPT);
+      // Immediately after the plan discipline: that section says how to write a
+      // plan, this one says which of those planned steps may be fanned out to
+      // concurrent sub-agents. Order matters — the delegation rule reads as a
+      // continuation of "after writing the plan".
+      sections.push(MANAGED_SUBAGENT_DELEGATION_PROMPT);
       sections.push(MANAGED_TEXT_FILE_WRITE_PROMPT);
       sections.push(MANAGED_ASK_BEFORE_ASSUME_PROMPT);
       if (includeDingTalkPolicies) {
@@ -5528,6 +5637,20 @@ export class OpenClawConfigSync {
           mergedConfig.agents = existing.agents;
           console.log(
             '[OpenClawConfigSync] minimal config: preserved existing agents section (model wiring kept across a model-less sync)',
+          );
+        }
+        // Preserve the IM channels section (dingtalk/weixin accounts with their
+        // ${LOBSTER_*} credential placeholders). Channel accounts are app-local
+        // IM config — they do not depend on the server login, and their env vars
+        // stay injected (same rationale as the plugins preservation above).
+        // 2026-11-09 incident: dropping `channels` on logout left the gateway
+        // with no dingtalk account after the post-logout restart, and every
+        // cron delivery failed with "Invalid DingtalkConfig: clientId is
+        // required" until a full re-sync + gateway restart happened to line up.
+        if (existing.channels) {
+          mergedConfig.channels = existing.channels;
+          console.log(
+            '[OpenClawConfigSync] minimal config: preserved existing channels section (IM accounts kept across a model-less sync)',
           );
         }
         // existing.models is intentionally NOT preserved — it references

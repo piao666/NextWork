@@ -14,11 +14,20 @@ import path from 'path';
 import type { McpServerRecord } from '../mcp/mcpStore';
 import { getElectronNodeRuntimePath } from './coworkUtil';
 import { findSpawnableSystemNodePath } from './nodeRuntime';
+import { argsProvideNodeScript, isNodeFamilyCommand } from './nodeScriptGuard';
 
 export interface ResolvedStdioCommand {
   command: string;
   args: string[];
   env: Record<string, string> | undefined;
+  /**
+   * [2026-11-11 W1-2] 本次解析产出的是一个「没有主脚本的 node 进程」：node 家族
+   * 命令（含被换到 system node / Electron runtime 的分支）+ args 给不出主脚本。
+   * 这种进程把 STDIN 当 JS 源读取，永远不会说 MCP（1111 现场「委屈」2636 次
+   * SyntaxError/天 + 每轮 run prep 白等 30s）。调用方应跳过注入/启动并给出
+   * 用户可读的诊断；不拦的话维持现状（引擎 30s 超时）。
+   */
+  nodeScriptMissing?: boolean;
 }
 
 /**
@@ -149,6 +158,9 @@ export async function resolveStdioCommand(server: McpServerRecord): Promise<Reso
     ? { ...server.env }
     : undefined;
   let shouldInjectWindowsHide = false;
+  // [W1-2] 原命令是否 node 家族——Electron-runtime 回退分支会把 effectiveCommand
+  // 换成应用 exe（按名字认不出 node），只能靠这个旗标补判。
+  let rawCommandWasNode = false;
 
   const electronNodeRuntimePath = getElectronNodeRuntimePath();
 
@@ -160,6 +172,7 @@ export async function resolveStdioCommand(server: McpServerRecord): Promise<Reso
   if (process.platform === 'win32' && effectiveCommand) {
     const normalized = effectiveCommand.trim().toLowerCase();
     const nodeCommandType = isNodeCommand(normalized);
+    rawCommandWasNode = nodeCommandType === 'node';
 
     if (nodeCommandType) {
       const systemNode = findSystemNodePath();
@@ -260,5 +273,12 @@ export async function resolveStdioCommand(server: McpServerRecord): Promise<Reso
     }
   }
 
-  return { command: effectiveCommand, args: effectiveArgs, env: stdioEnv };
+  // [W1-2] 无主脚本守卫：node 进程没有主脚本（args 为空或全是选项，含
+  // --require 的值）时把 STDIN 当 JS 源读取，永远说不了 MCP。放在 --require
+  // 注入之后判——注入后的 hide-init 路径是 --require 的值，不会被误当脚本
+  // （argsProvideNodeScript 会吃掉它）。保守方向：误杀为零。
+  const nodeScriptMissing = (rawCommandWasNode || isNodeFamilyCommand(effectiveCommand))
+    && !argsProvideNodeScript(effectiveArgs);
+
+  return { command: effectiveCommand, args: effectiveArgs, env: stdioEnv, nodeScriptMissing };
 }

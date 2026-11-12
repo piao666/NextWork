@@ -41,6 +41,32 @@ const PRE_COMPACTION_MEMORY_FLUSH_MARKERS = [
   'reply with no_reply',
 ] as const;
 
+/**
+ * 引擎 chat.history 的两条「降级哨兵」。命中说明这条消息的**正文已经不在响应里**，
+ * 返回的只是引擎自己写的占位字符串 —— 它不是模型说的话，任何链路都不得当正文用。
+ *
+ * 来源 `openclaw/src/gateway/server-methods/chat-history-budget.ts`：
+ * - `CHAT_HISTORY_OVERSIZED_PLACEHOLDER`：单条消息 UTF-8 > 128KB
+ *   （`CHAT_HISTORY_MAX_SINGLE_MESSAGE_BYTES`）时整条替换。
+ * - `CHAT_HISTORY_UNAVAILABLE_SENTINEL`：连占位符都塞不下时的兜底。
+ *
+ * 为什么必须在取字口挡掉（2026-11-07 比赛助手会话实测）：kimi-k3 一轮吐出 182632
+ * 字符正文（280KB），引擎在 chat.history 里换成 41 字符占位符；
+ * `syncFinalAssistantWithHistory` 照旧把这条 history 当权威正文，于是
+ * `[Debug:syncFinal] updating last segment: 182632 -> 41` —— 已正确落库的完整正文
+ * 被永久改写成占位字符串。调 maxChars 挡不住，因为这是字节闸不是字符闸。
+ * 挡掉之后该轮取到的正文为空，syncFinal 提前 return，**保住已落库的原文**。
+ */
+const CHAT_HISTORY_DEGRADED_SENTINELS = [
+  '[chat.history omitted: message too large]',
+  '[chat.history unavailable: transcript too large to display; the full history is preserved on disk]',
+] as const;
+
+export const isChatHistoryDegradedSentinel = (text: string): boolean => {
+  const trimmed = text.trim();
+  return CHAT_HISTORY_DEGRADED_SENTINELS.some((sentinel) => trimmed === sentinel);
+};
+
 const isRecord = (value: unknown): value is Record<string, unknown> => {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
 };
@@ -191,9 +217,32 @@ const extractGatewayMessageTextRaw = (message: unknown): string => {
  *
  * 收在这里最彻底：下游不必各自记得剥。剥完的第一批同步还会把**已经落库的脏行**
  * 按权威文本覆写回去，历史遗留残渣随下一次 cron 对账自愈。
+ *
+ * 降级哨兵（见 CHAT_HISTORY_DEGRADED_SENTINELS）同样收在这一层：引擎用占位符
+ * 顶掉的正文对**所有**回灌链都无效，任何一个下游拿它当正文都会把真内容盖掉。
  */
-export const extractGatewayMessageText = (message: unknown): string =>
-  stripToolCallXmlFromAssistantText(extractGatewayMessageTextRaw(message));
+export const extractGatewayMessageText = (message: unknown): string => {
+  const text = stripToolCallXmlFromAssistantText(extractGatewayMessageTextRaw(message));
+  return isChatHistoryDegradedSentinel(text) ? '' : text;
+};
+
+/**
+ * 这条网关消息是不是被引擎降级成了占位符（只看原始正文，不看剥离后结果）。
+ *
+ * 为什么光靠 extractGatewayMessageText 返回空串还不够：`extractLastAssistantSegmentInTurn`
+ * 是「取最后一条 assistant」语义，把占位符读成空串之后它会**顺着 loop 退回更早的段**，
+ * 拿中间某个工具轮的话去覆盖最后一条已落库的正确正文。命中降级时整轮就该放弃，
+ * 不能退而求其次。判定必须看原始正文，否则剥离逻辑一旦改动就判不准。
+ */
+export const isGatewayMessageDegraded = (message: unknown): boolean => {
+  if (typeof message === 'string') {
+    return isChatHistoryDegradedSentinel(message);
+  }
+  if (!isRecord(message)) {
+    return false;
+  }
+  return isChatHistoryDegradedSentinel(extractGatewayMessageTextRaw(message));
+};
 
 const collectThinkingChunks = (value: unknown): string[] => {
   if (typeof value === 'string') {

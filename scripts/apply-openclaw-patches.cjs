@@ -1412,6 +1412,40 @@ const v20260801StrongPatchValidators = {
       snippets: ['"requires"', '"op"'],
     },
   ],
+  // 2026-11-10（测试机 twin 报障，11-02 三次实证）：app 写 agents 配置（twin 发布
+  // / sessionStore 归属）触发网关热重载，引擎把在跑轮的插件代际作废——「引擎重启
+  // 中断」+ late_completion_after_downstream_close 三天 841 次。两处治本：
+  // ① reload 作用域剔除 model-runtime 无关路径（sessionStore/skills/meta/session/
+  //    heartbeat），全无关=空集只推 config 戳不换代；② 被作废 publication 的悬空
+  // 重建 owner 并入最新作用域，不再降级全量刷新（全量=杀所有在跑轮租约）。
+  'openclaw-model-runtime-reload-scope.patch': [
+    {
+      file: 'src/gateway/server-reload-model-runtime-scope.ts',
+      snippets: [
+        'MODEL_RUNTIME_IRRELEVANT_PATH_PREFIXES',
+        '"agents.defaults.sessionStore"',
+      ],
+      orderedSnippets: [
+        'if (isModelRuntimeIrrelevantReloadPath(path)) {',
+        'continue;',
+        'const match = /^agents\\.entries\\.([^.]+)(?:\\.|$)/.exec(path);',
+        'agentIds.add(normalizeAgentId(match[1]));',
+        'return agentIds;',
+      ],
+    },
+    {
+      file: 'src/agents/prepared-model-runtime.refresh-scope.ts',
+      snippets: [
+        "The invalidated owner's rebuild was orphaned by a superseded publication",
+      ],
+      orderedSnippets: [
+        'if (owner.needsRefresh) {',
+        'resolved.add(owner.input.agentId);',
+        'continue;',
+        '}',
+      ],
+    },
+  ],
 };
 
 v20260801StrongPatchValidators['zzz-openclaw-plugin-degraded-startup.patch'] = [
@@ -1577,6 +1611,199 @@ v20260801StrongPatchValidators['openclaw-web-login-channel-routing.patch'] = [
     snippets: ['channel: Type.Optional(NonEmptyString),'],
   },
 ];
+
+// [ST-T303/S5] 2026-10-21：4 个私有 cron 补丁的内容级断言（此前只有文件存在性锁）。
+// 每条用一个引擎源码中独有的代码片段做哨兵——片段不在即补丁未生效或被覆盖。
+v20260801StrongPatchValidators['openclaw-cron-announce-delivery-notice.patch'] = [
+  {
+    file: 'src/cron/isolated-agent/run-prepare-runtime.ts',
+    snippets: ['最终回复就是交付物', 'deliverySuppressed'],
+  },
+];
+v20260801StrongPatchValidators['openclaw-cron-on-demand-skill-filter.patch'] = [
+  {
+    file: 'src/skills/runtime/cron-snapshot.ts',
+    snippets: ['LOBSTERAI_SKILLS_ON_DEMAND', 'skillFilter'],
+  },
+];
+// [ST-20261109] 11-09 诊断包实测：启动饿死 215s，2500ms 与 6000ms 预算都必败。
+// 两次探测都越过自身预算且超过 fetch-timeout.ts 的 starvation 阈值即判 starved，
+// 对外当可达放行，让 runner 报真实模型错误——否则整窗同类任务全被毒缓存秒拒。
+// 三条 snippet 各守一件事：重试、短缓存、饿死判据；删任意一条等于回到旧行为。
+v20260801StrongPatchValidators['openclaw-cron-preflight-starved-deadline-retry.patch'] = [
+  {
+    file: 'src/cron/isolated-agent/model-preflight.runtime.ts',
+    snippets: [
+      'PREFLIGHT_TIMEOUT_RETRY_MS',
+      'PREFLIGHT_TIMEOUT_CACHE_TTL_MS',
+      'PREFLIGHT_STARVED_CACHE_TTL_MS',
+      'isStarvedProbeDeadline',
+    ],
+  },
+];
+v20260801StrongPatchValidators['openclaw-cron-recent-run-no-restate.patch'] = [
+  {
+    file: 'src/cron/isolated-agent/run-recent-history.runtime.ts',
+    snippets: ['不要在回复里复述、归纳或罗列它', 'RECENT_RUN_FOOTER'],
+  },
+];
+// [ST-20261105] no-restate 首句扩到思考过程（诊断包 7e16bbaf：thinking 里已发清单
+// 逐条誊抄重列，同轮 2~6 遍，inputTokens 6.3k→38.8k）。两条 snippet 缺一不可：
+// 前者是禁令本体，后者是替代动作——比对是跨轮去重的必需动作，只禁誊抄不禁比对，
+// 没有替代动作的半还原会让模型连比对都不做、跨轮重复发送原样复发。
+v20260801StrongPatchValidators['openclaw-cron-recent-run-no-thinking-restate.patch'] = [
+  {
+    file: 'src/cron/isolated-agent/run-recent-history.runtime.ts',
+    snippets: ['也不要在思考过程里逐条誊抄、重排或复述这份清单', '比对时记住要点即可'],
+  },
+  {
+    file: 'src/cron/isolated-agent/run-recent-history.runtime.test.ts',
+    snippets: ['restating the list in thinking'],
+  },
+];
+// [ST-20261110] 旧 MCP 工具 id 别名归一（客户现场 4c02ae02：nextppt 技能文本写
+// `mcp__nextclaw-media-tools__generate_image`，tool_call 拿 Unknown tool id 白烧一
+// 轮纠错）。三条 snippet 缺一不可：别名表本体、双路匹配（findEntryByExactId 只比
+// id 会 miss openclaw:core: 前缀形态——单测实测过）、测试锁。forbidden 钉死
+// 「归一后仍走 id 单路」的半还原。
+v20260801StrongPatchValidators['openclaw-tool-search-legacy-id-aliases.patch'] = [
+  {
+    file: 'src/agents/tool-search-runtime.ts',
+    snippets: [
+      'const LEGACY_TOOL_ID_ALIASES',
+      'mcp__nextclaw-media-tools__generate_image',
+      'entryMatchesLookupKey',
+    ],
+  },
+  {
+    file: 'src/agents/tool-search-runtime.test.ts',
+    snippets: ['legacy MCP tool id'],
+  },
+];
+// [ST-20261110] Windows exec 描述告知 shell 是 PowerShell（同场 seq 60/61：模型写
+// cmd 语法 `dir /b`，PowerShell 把 /b 解析成路径报「找不到路径"E:\b"」）。两条
+// snippet 缺一不可：shell 声明本体 + cmd 禁用示例（含 Get-ChildItem 替代）。
+v20260801StrongPatchValidators['openclaw-exec-description-powershell-hint.patch'] = [
+  {
+    file: 'src/agents/bash-tools.descriptions.ts',
+    snippets: ['Commands execute in PowerShell (not cmd.exe)', 'Get-ChildItem'],
+  },
+  {
+    file: 'src/agents/bash-tools.descriptions.test.ts',
+    snippets: ['the shell is PowerShell'],
+  },
+];
+// [ST-20261105] 纯 NO_REPLY 轮不进回灌块（同场 7e16bbaf：14:20 NO_REPLY 轮被
+// 回灌，占 1500 字预算位还把真出稿轮挤出 5 位窗口）。判据必须复用投递侧的
+// isSilentReplyText（token-only）：带解释的 NO_REPLY 轮投递侧剥 token 后照常投
+// 正文，是真产出，不许误滤。forbidden 钉死旧口径（只查非空）——它回来等于
+// NO_REPLY 轮照进回灌块。
+v20260801StrongPatchValidators['openclaw-cron-recent-run-skip-silent-entries.patch'] = [
+  {
+    file: 'src/cron/isolated-agent/run-recent-history.runtime.ts',
+    snippets: ['isDeliveredRunSummary'],
+    forbiddenSnippets: ['Boolean(entry.summary?.trim())'],
+  },
+  {
+    file: 'src/cron/isolated-agent/run-recent-history.runtime.test.ts',
+    snippets: ['filters pure silent-reply runs'],
+  },
+];
+// [ST-20261107] isolated 定时任务轮读不到 agent workspace 的每日记录（诊断包
+// c2351ebb：周报任务 5 周都在说「系统内没有新增日志」，每次都报成功并投递）。
+// 根因是引擎的 startup memory 回灌只挂在「主会话 bare reset」链上，cron 走
+// run-prepare.ts 自己拼的 prompt，两条链互不相交；模型只能自己 exec 翻目录，
+// 翻的是历史会话惯性带过来的老 home / 已冻结副本。
+// 三处必须同时在：startup-context 那三个 helper 的导出（新 runtime 依赖它们做
+// 边界读与块格式，缺一个新文件就 import 不到）、run-prepare 的注入调用、以及新
+// runtime 本体。块头/末句两条 snippet 是展示侧剥离（src/common/cronWorkspaceMemory.ts）
+// 的锚，改了它们用户气泡里就会裸露出日记原文。
+v20260801StrongPatchValidators['openclaw-cron-workspace-memory-inject.patch'] = [
+  {
+    file: 'src/auto-reply/reply/startup-context.ts',
+    snippets: [
+      'export function fitStartupMemoryBlock',
+      'export async function readStartupMemoryFile',
+      'export async function listStartupMemoryPathsByDate',
+    ],
+  },
+  {
+    file: 'src/cron/isolated-agent/run-prepare.ts',
+    snippets: ['loadCronWorkspaceMemoryRuntime', 'buildWorkspaceMemoryBlock'],
+  },
+  {
+    file: 'src/cron/isolated-agent/run-workspace-memory.runtime.ts',
+    snippets: [
+      '以下内容由运行时从本工作区的每日记录（memory 目录）读取',
+      '如果这里缺少你需要的时间段，如实说明缺少哪几天即可，不要编造。',
+    ],
+  },
+  {
+    // 行为锁 + 文案锁：块头/末句那两条 snippet 就是展示侧剥离的锚，测试文件
+    // 拿它们做逐字断言。测试被覆盖时这里立刻红，不必等用户气泡裸露出日记。
+    file: 'src/cron/isolated-agent/run-workspace-memory.runtime.test.ts',
+    snippets: ['buildWorkspaceMemoryBlock', '如实说明缺少哪几天即可，不要编造'],
+  },
+];
+v20260801StrongPatchValidators['openclaw-cron-none-no-outbound-messaging.patch'] = [
+  {
+    file: 'src/agents/agent-tools.policy.ts',
+    snippets: ['OUTBOUND_MESSAGING_TOOL_NAMES', '不投递'],
+  },
+  // [ST-20261109] 2026-11-09 收口 cron shard 四红时补上：denyOutboundMessaging
+  // 行为落进 run.tools-allow.test.ts 的两处期望（delivery mode "none" → 期望
+  // 带上该字段），测试期望与 patch 行为同源，缺一处即测试期望漂移回红。
+  {
+    file: 'src/cron/isolated-agent/run.tools-allow.test.ts',
+    snippets: ['denyOutboundMessaging: true'],
+  },
+];
+// [ST-20261109] cron shard 基线收口：cost-only usage 的两条参数化用例断言从未
+// 实现的 pass-through（NormalizedUsage 不带 cost，T301 换入起常红），改为一条
+// 钉死现实行为的用例（0 事件 + 快照不动）。
+v20260801StrongPatchValidators['openclaw-cron-cost-only-usage-test-reality.patch'] = [
+  {
+    file: 'src/cron/isolated-agent/run.diagnostic-events.test.ts',
+    snippets: ['drops cost-only usage: no diagnostic event, snapshot stays untouched'],
+  },
+];
+// [ST-20261109] Windows 句柄延迟释放（EPERM/EBUSY/ENOTEMPTY）降级为保留重试，
+// 不再让 otherwise-green 的测试文件在 afterAll 清理处挂红。
+v20260801StrongPatchValidators['openclaw-test-tempdir-windows-handle-defer.patch'] = [
+  {
+    file: 'test/helpers/temp-dir.ts',
+    snippets: ['deferring cleanup', 'EPERM'],
+  },
+];
+// [ST-20261105] 引擎侧的 cron 报错中文文案（IM/钉钉直发，不经客户端 i18n 链）。
+// 2026-11-05 补上内容级哨兵：此前只有文件存在性锁，文案段被覆盖不会有任何动静。
+// 三处必须同时在：标签表特判本体（timeout 的 503「无可用渠道」第二张脸）、
+// 十连停用通知与投递失败通知的 rawError 透传——少任何一处，特判在那条路上失效，
+// 界面说「服务端出现错误」而钉钉说「请求超时」的原样分叉就会回来。
+v20260801StrongPatchValidators['openclaw-cron-failure-copy-zh.patch'] = [
+  {
+    file: 'src/cron/failure-notification-text.ts',
+    snippets: [
+      'UPSTREAM_NO_AVAILABLE_CHANNEL_RE',
+      '服务端出现错误，请稍后重试。',
+      // 特判必须真的接进 formatFailoverReasonText，只声明常量不算。
+      'if (reason === "timeout" && rawError && UPSTREAM_NO_AVAILABLE_CHANNEL_RE.test(rawError))',
+    ],
+  },
+  {
+    file: 'src/cron/service/auto-disable.ts',
+    snippets: ['cronFailureDetailLines(errorReason, undefined, job.state.lastError)'],
+  },
+  {
+    file: 'src/cron/service/failure-alerts.ts',
+    snippets: ['cronFailureDetailLines(job.state.lastErrorReason, undefined, job.state.lastError)'],
+  },
+  {
+    file: 'src/cron/failure-notification-text.test.ts',
+    snippets: ['upstream 503 no-available-channel mirrors the app copy'],
+  },
+];
+
 
 // IM-channel sessions could not schedule at all: `commands.ownerAllowFrom`
 // drops wildcards, so a channel sender was never an owner and the owner-only
@@ -1988,6 +2215,245 @@ v20260801StrongPatchValidators['openclaw-identical-args-tool-loop-breaker.patch'
     ],
   },
 ];
+
+// 2026-11-07（测试反馈：进化工坊扫描后弹「扫描未完成：有提案没能保存，稍后重试即可」）：
+// 历史扫描「只更新不新建」之后，create 被摘出白名单，只剩 update / revise 两条带硬门槛
+// 的路（先 read、不超读预算、不撞已有 pending、得有同名待修订提案）。模型试错是常态，
+// 原先一律记 failedMutations，就把上游几乎不触发的收尾判死
+// （failedMutations > 0 && successfulMutations === 0）变成了高概率触发，界面报
+// 「有提案没能保存」而磁盘上什么都没坏。
+// 修法：把「模型改一改就能过」的校验拒绝单独记 rejectedMutations（不判死），
+// 只有落库层真实异常才继续进 failedMutations。
+// 每个文件都钉 sentinel：丢了任何一块，判死口径就会退回去。
+v20260801StrongPatchValidators['zzzz-openclaw-skill-workshop-review-rejection-20261107.patch'] = [
+  {
+    // 分类表本体：既认新类型，也认下层既有文案（不改下层抛错类型，避免影响 CLI/gateway）。
+    file: 'src/skills/workshop/review-rejection.ts',
+    snippets: [
+      'export function isRecoverableReviewRejection(',
+      'const RECOVERABLE_REJECTION_PREFIXES = [',
+      '"A pending proposal already exists for "',
+      '"Skill proposal not found:"',
+    ],
+    // 配额满确需人处理，属真失败 —— 一旦被收进这张表，扫描会因为「提案数到上限」
+    // 而被静默放过，pending 永不减少却永远不报错。
+    forbiddenSnippets: ['"Skill Workshop pending proposal limit reached"'],
+  },
+  {
+    // 计数字段：留在 budget 上而不是本地变量，才能跨 retry 累计（预算对象是共享的）。
+    file: 'src/skills/workshop/types.ts',
+    snippets: ['rejectedMutations?: number;'],
+  },
+  {
+    // 分流点：可自愈拒绝 → rejectedMutations；其余 → failedMutations。回退 = 跳步、
+    // 撞 pending、超读预算一律重新判死整批，本 bug 原样复发。
+    file: 'src/agents/tools/skill-workshop-tool.ts',
+    snippets: [
+      'import { isRecoverableReviewRejection } from "../../skills/workshop/review-rejection.js";',
+      'if (isRecoverableReviewRejection(error) || error instanceof SkillProposalStaleTargetError) {',
+      'options.proposalMutationBudget.rejectedMutations =',
+    ],
+  },
+  {
+    // 预算对象从 0 起算 + 收尾时留 info 留痕（不判死但要看得到试错过）。
+    file: 'src/skills/workshop/history-scan-review.ts',
+    snippets: [
+      'rejectedMutations: 0,',
+      'history scan recovered from',
+    ],
+    // 刻意不标类型：标了之后计数字段变 number | undefined，下游算术全部报类型错。
+    forbiddenSnippets: ['const proposalMutationBudget: SkillWorkshopProposalMutationBudget = {'],
+  },
+  {
+    // 顺手修掉的既有类型错：同技能 pending 去重只取两列，parseSkillProposalRow 要整行。
+    // 回退 = 这条 update 分支从 10-31 起就是 TS2740，且顺带丢掉 record_json 交叉校验。
+    file: 'src/skills/workshop/store.ts',
+    snippets: [
+      '.selectFrom("skill_workshop_proposals")\n              .selectAll()',
+      'A pending proposal already exists for ${params.record.target.skillKey}',
+    ],
+    forbiddenSnippets: ['["proposal_id", "record_json"]'],
+  },
+];
+
+// 2026-11-09（算法综合方案 P1，需求方拍板「按人家提供的文档修改」）：read≠applied 的
+// L2 语义兜底 + depth-1 子代理会话放行 + 主会话优先排序 + 即时审阅回执措辞修正。
+// 动的是 zzz-20261031 与 zzzz-20261107 已动过的同一批文件（history-scan-prompt /
+// history-scan-candidates / experience-review-*），必须 `zzzzz-` 前缀叠在最上。
+// 每个文件钉 sentinel：丢了任何一块，子代理盲区或 read 口径计数失真就会原样复发。
+v20260801StrongPatchValidators['zzzzz-openclaw-skill-workshop-p1-subagent-attribution-20261109.patch'] = [
+  {
+    // ① attribution 段（算法方案 §1.1 英文原文）：历史扫描拿着完整 transcript，
+    // 靠这段把「读过 SKILL.md」与「真正照技能干活」区分开。回退 = skill_usage 的
+    // read 口径失真直接渗进提案证据。
+    file: 'src/skills/workshop/history-scan-prompt.ts',
+    snippets: [
+      '## Skill attribution',
+      "Reading a skill's SKILL.md only counts as having seen it. It is not evidence of usage.",
+      'A skill counts as used only when the subsequent trajectory follows it: later steps, commands, file paths, or artifact shapes mirror the skill',
+      'Proposal evidence must name the skill that governed the work.',
+    ],
+  },
+  {
+    // ② depth-1 放行（算法方案 §2.2-① fail-closed 写法）：subagent key 的会话仅在
+    // spawnedBy 存在且 spawnDepth === 1 时放行。`spawnDepth ?? 0` 会把 lineage 缺失的
+    // 子会话当主会话放行——禁止它出现在 subagent 分支的判式里。
+    file: 'src/skills/workshop/history-scan-candidate-rules.ts',
+    snippets: [
+      'function isAdmittedSubagentSession(',
+      'return Boolean(entry.spawnedBy) && entry.spawnDepth === 1;',
+      'const excludedAsSubagent = subagentSession',
+    ],
+  },
+  {
+    // ④ 主会话优先（算法方案 §2.2-②）：60 席 + updatedAtMs 倒序下子会话量大且新，
+    // 不调序会挤占主会话名额。只调批次内呈现序，游标比较仍走原比较器。
+    file: 'src/skills/workshop/history-scan-candidates.ts',
+    snippets: [
+      'const leftSub = isSubagentSessionKey(left.sessionKey) ? 1 : 0;',
+      'const rightSub = isSubagentSessionKey(right.sessionKey) ? 1 : 0;',
+    ],
+  },
+  {
+    // ③ 即时审阅回执措辞（算法方案 §1.4 防复燃）："authoritative runtime receipt"
+    // 把 read 口径回执说成权威使用证据，与 read≠applied 口径冲突。即时审阅
+    // 2026-11-01 起整体下线，此文件无生产调用方，但口径必须钉住不许回退。
+    file: 'src/skills/workshop/experience-review-prompt.ts',
+    snippets: ['Skills READ this turn (candidate set — reads are not usage):'],
+    // 注意禁串用旧 header 原文而不是 "authoritative runtime receipt" 裸词：
+    // 源码里的修正注释引用了这个裸词讲沿革，裸词入禁串会误伤自己。
+    forbiddenSnippets: ['Skills actually used in this trajectory'],
+  },
+  {
+    // ③ 配套断言：同 commit 改测试，措辞回退时测试即红。
+    file: 'src/skills/workshop/experience-review.test.ts',
+    snippets: ['prompt.indexOf("Skills READ this turn")'],
+    forbiddenSnippets: ['prompt.indexOf("Skills actually used in this trajectory")'],
+  },
+];
+
+// 2026-11-10（会话 465cc808）：xjyh-ds-flash 对超大请求体回无 body 的
+// "413 openai_error"，引擎状态表与溢出判词都不认裸 413 → unclassified →
+// empty-error-retry 原样重发必然再败，客户端只剩泛文案「模型请求失败，请重试」。
+// 两处收编：① status 表 413 分支（message 已判 rate_limit/overloaded/billing/auth
+// 时让位——Groq TPM 413 保持限流语义）；② failover-explicit 判词加裸 413 前缀
+// （TPM hint 已在 isContextOverflowErrorFromTables 前置排除，不会被误伤）。
+v20260801StrongPatchValidators['openclaw-413-context-overflow-classification.patch'] = [
+  {
+    file: 'src/agents/failover/classification-rules.ts',
+    snippets: [
+      'if (status === 413) {',
+      // 回退 = 让位名单里多出 context_overflow，裸 413 会被自己的 message 分类
+      // 抢答回 unclassified。钉死这五个 reason 之外的唯一出路是 context_overflow。
+      "messageReason === \"rate_limit\"",
+      'return { kind: "context_overflow" };',
+    ],
+  },
+  {
+    file: 'packages/ai/src/utils/overflow.ts',
+    snippets: ['/^413\\b/,'],
+  },
+  {
+    // 配套断言：corpus 新增 row + 重试期望表登记，分类回退时 corpus 即红。
+    file: 'src/agents/failover/failover-classification.overflow.cases.ts',
+    snippets: ['billing-context-413-openai-error'],
+  },
+];
+
+// 2026-11-10（Intel 测试机 wutata，1130 周报报障）：双运行时树分裂——钉钉主会话
+// 沿用 legacy home 时代的绝对路径写 memory 日记，write 的 recursive mkdir 静默复活
+// 死树，而 cron workspace-memory 注入只读活树（openclaw-8.1），当天日记落死树、
+// 周报 cron 轮看不见 → 周一发的还是上周周报。resolveToCwd 统一重定向覆盖全部
+// session 文件工具（read/write/edit/find/grep/ls）；write 结果消息仅在实际发生
+// 重定向时回显活树路径，让下一轮自愈。zz- 前缀：必须排在
+// openclaw-write-noop-no-terminate.patch（动过 write.ts 同一区域）之后。
+v20260801StrongPatchValidators['zz-openclaw-legacy-home-path-redirect.patch'] = [
+  {
+    file: 'src/agents/sessions/tools/path-utils.ts',
+    snippets: [
+      // 回退 = 重定向函数整个消失，所有文件工具回到「绝对路径原样透传」。
+      'export function redirectLegacyHomePath(',
+      'return redirectLegacyHomePath(resolveToCwdLiteral(filePath, cwd));',
+      // OPENCLAW_HOME 未设置（上游 CLI 用法）必须 pass-through，上游兼容性防线。
+      'if (!home || !isAbsolute(home)) {',
+    ],
+  },
+  {
+    file: 'src/agents/sessions/tools/write.ts',
+    snippets: [
+      // 回显修复回退 = reportedPath 消失，模型下一轮继续抄死树路径。
+      'const reportedPath =',
+      'absolutePath !== resolveToCwdLiteral(path, cwd) ? absolutePath : path',
+    ],
+  },
+  {
+    // 配套断言：重定向语义（死树→活树、活树/无关树不动、无 OPENCLAW_HOME 透传）
+    // 与 write 端到端（落盘活树 + 回显活树路径 + 死树不复活）回退时测试即红。
+    file: 'src/agents/sessions/tools/path-utils.test.ts',
+    snippets: [
+      'describe("redirectLegacyHomePath (LobsterAI legacy home adoption)"',
+      'rewrites absolute paths under the legacy home into the live home',
+    ],
+  },
+  {
+    file: 'src/agents/sessions/tools/write.test.ts',
+    snippets: [
+      'redirects a legacy-home absolute path to the live home and reports the live path',
+    ],
+  },
+];
+
+// 2026-11-10: skill filter storm froze the gateway event loop (cron 19:00→19:03
+// delayed tick; 19:41 isolated-agent setup timeout). Sentinels must exist on
+// both the patched source tree and inside the patch file itself.
+v20260801StrongPatchValidators['zzz-openclaw-skill-source-record-cache-20261110.patch'] = [
+  {
+    file: 'src/skills/runtime/refresh-state.ts',
+    snippets: [
+      'let skillsChangeGeneration = 0',
+      'export function getSkillsChangeGeneration',
+      'skillsChangeGeneration += 1',
+    ],
+  },
+  {
+    file: 'src/skills/loading/workspace-skill-loader.ts',
+    snippets: [
+      'const MAX_SKILL_ENTRY_CACHE_SIZE = 256',
+      'const MAX_SKILL_SOURCE_RECORD_CACHE_SIZE = 1024',
+      'function resolveSkillSourceRecordsCached',
+      'function resolveGeneratedPluginSkillRecordsCached',
+      'function summarizeSkillNames',
+      'function describeSkillLoadContext',
+    ],
+    forbiddenSnippets: ['const MAX_SKILL_ENTRY_CACHE_SIZE = 64'],
+  },
+  {
+    file: 'src/skills/runtime/session-snapshot.ts',
+    snippets: ['const SKILL_SNAPSHOT_CACHE_MAX = 256'],
+  },
+  {
+    file: 'src/shared/config-eval.ts',
+    snippets: [
+      'const missingBinaryCache = new Map<string, string>()',
+      'export function resolvePathProbeSignature',
+      'const MAX_MISSING_BINARY_CACHE_SIZE = 4096',
+    ],
+    forbiddenSnippets: ['const hasBinaryCache = new Set<string>();\n\n/** Checks PATH'],
+  },
+  {
+    file: 'src/skills/loading/config.ts',
+    snippets: [
+      'pathProbeSignature?: string',
+      'hasBin: pathProbeSignature',
+    ],
+    forbiddenSnippets: ['hasBin: hasBinary,'],
+  },
+  {
+    file: 'src/shared/config-eval.test.ts',
+    snippets: ['resetHasBinaryCacheForTest()'],
+  },
+];
+
 
 const strongPatchValidators = openclawVersion === 'v2026.8.1'
   ? v20260801StrongPatchValidators

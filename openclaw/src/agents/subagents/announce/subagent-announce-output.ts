@@ -3,6 +3,11 @@
  *
  * Reads child session output, detects waiting states, and formats completion findings for announcements.
  */
+import {
+  CHARS_PER_TOKEN_ESTIMATE,
+  estimateStringChars,
+  estimateTokensFromChars,
+} from "@openclaw/normalization-core/cjk-chars";
 import { asFiniteNumber } from "@openclaw/normalization-core/number-coercion";
 import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
 import { isSilentReplyText, SILENT_REPLY_TOKEN } from "../../../auto-reply/tokens.js";
@@ -32,10 +37,20 @@ import {
 import { assistantCallsSessionsYield, isSessionsYieldToolResult } from "./subagent-yield-output.js";
 
 const FAST_TEST_RETRY_INTERVAL_MS = 8;
-const MAX_CHILD_COMPLETION_RESULT_CHARS = 512;
+// 2026-11-11 (session 7139d8d1; upstream #172068 family): the 512-escaped-char
+// per-child cap cut a child's conclusion out of the settle-wake findings and the
+// requester answered "0 days" against the child's 12-day result. Budgets are now
+// estimated tokens (CJK-aware, the same estimator family as preemptive compaction),
+// sized so the injected findings cannot overflow the fleet's smallest declared
+// window (glm-5.1 202,752): 48k tokens + worst-case ~51k system prompt + 60k
+// history = 159k, under the ~182k prompt budget with output headroom.
+const MAX_CHILD_COMPLETION_FINDINGS_TOKENS = 48_000;
+const MIN_CHILD_COMPLETION_RESULT_TOKENS = 1_000;
+const MAX_CHILD_COMPLETION_RESULT_TOKENS = 24_000;
+// Escaping (< → &lt;) can inflate a rendered block beyond the raw estimate; the
+// split is re-measured and re-scaled by the measured overflow, bounded by attempts.
+const MAX_CHILD_COMPLETION_RESULT_SPLIT_ATTEMPTS = 3;
 const MAX_CHILD_COMPLETION_FIELD_CHARS = 256;
-const MAX_CHILD_COMPLETION_FINDINGS_CHARS = 4_096;
-const CHILD_RESULT_TRUNCATION_NOTICE = "\n[child result truncated]";
 const ASSISTANT_TOOL_CALL_BLOCK_TYPES = new Set([
   "toolCall",
   "tool_use",
@@ -404,15 +419,89 @@ function describeSubagentOutcome(outcome?: SubagentRunOutcome): string {
   return "unknown";
 }
 
-function formatChildResultData(resultText?: string | null): string {
-  return (
-    wrapPromptDataBlock({
-      label: "Child result",
-      text: resultText?.trim() || "(no output)",
-      maxEscapedChars: MAX_CHILD_COMPLETION_RESULT_CHARS,
-      truncationMarker: CHILD_RESULT_TRUNCATION_NOTICE,
-    }) || "Child result: (no output)"
+function estimatePromptTokens(text: string): number {
+  return estimateTokensFromChars(estimateStringChars(text));
+}
+
+function resolveChildResultTokenBudget(childCount: number): number {
+  const perChild = Math.floor(MAX_CHILD_COMPLETION_FINDINGS_TOKENS / Math.max(1, childCount));
+  return Math.min(
+    MAX_CHILD_COMPLETION_RESULT_TOKENS,
+    Math.max(MIN_CHILD_COMPLETION_RESULT_TOKENS, perChild),
   );
+}
+
+// Head/tail cut positions use a uniform CJK-density approximation of the section's
+// own estimated-character profile: conclusions live at the tail of a child report,
+// so a pure prefix cut would always remove them.
+function splitChildResultHeadTail(
+  text: string,
+  budgetTokens: number,
+): { head: string; tail: string } {
+  const estimatedChars = estimateStringChars(text);
+  const budgetChars = budgetTokens * CHARS_PER_TOKEN_ESTIMATE;
+  if (estimatedChars <= budgetChars || text.length === 0) {
+    return { head: text, tail: "" };
+  }
+  const headChars = Math.floor(budgetChars * 0.7);
+  const tailChars = Math.floor(budgetChars * 0.25);
+  const head = truncateUtf16Safe(
+    text,
+    Math.max(1, Math.floor((text.length * headChars) / estimatedChars)),
+  );
+  const tailStart = Math.min(
+    text.length,
+    Math.max(
+      head.length + 1,
+      Math.ceil((text.length * (estimatedChars - tailChars)) / estimatedChars),
+    ),
+  );
+  // The tail slice must not start inside a surrogate pair.
+  const adjustedTailStart =
+    tailStart < text.length &&
+    tailStart > head.length &&
+    /[\uD800-\uDBFF]/.test(text[tailStart - 1] ?? "")
+      ? tailStart - 1
+      : tailStart;
+  const tail = adjustedTailStart >= text.length ? "" : text.slice(adjustedTailStart);
+  return { head, tail };
+}
+
+function formatChildResultData(
+  resultText: string | null | undefined,
+  budgetTokens: number,
+  childSessionKey: string,
+): string {
+  const trimmed = resultText?.trim() || "";
+  const text = trimmed || "(no output)";
+  const renderSplit = (tokens: number) => {
+    const full = wrapPromptDataBlock({ label: "Child result", text });
+    if (full && estimatePromptTokens(full) <= tokens) {
+      return full;
+    }
+    const { head, tail } = splitChildResultHeadTail(text, tokens);
+    const marker = `[child result truncated; full reply: sessions_history sessionKey=${JSON.stringify(
+      childSessionKey,
+    )} (text fields truncated to 4,000 characters)]`;
+    return wrapPromptDataBlock({
+      label: "Child result",
+      text: [head, marker, tail].filter((part) => part.length > 0).join("\n"),
+    });
+  };
+  let splitTokens = budgetTokens;
+  let rendered = renderSplit(splitTokens);
+  for (let attempt = 0; attempt < MAX_CHILD_COMPLETION_RESULT_SPLIT_ATTEMPTS; attempt += 1) {
+    const measured = estimatePromptTokens(rendered);
+    if (measured <= budgetTokens || measured === 0) {
+      break;
+    }
+    // Proportional rescale from the CURRENT split budget: rendered tokens grow
+    // linearly with the split budget, so shrinking by target/measured converges
+    // even when escaping inflation puts the first split just over the target.
+    splitTokens = Math.max(64, Math.floor((splitTokens * budgetTokens) / measured));
+    rendered = renderSplit(splitTokens);
+  }
+  return rendered || "Child result: (no output)";
 }
 
 function truncateChildCompletionField(value: string): string {
@@ -436,6 +525,7 @@ type ChildCompletionSection = {
   index: number;
   text: string;
   actionable: boolean;
+  childSessionKey: string;
 };
 
 function hasCapturedChildCompletionReply(child: ChildCompletionRow): boolean {
@@ -470,6 +560,7 @@ export function buildChildCompletionFindings(
   });
 
   const sections: ChildCompletionSection[] = [];
+  const resultTokenBudget = resolveChildResultTokenBudget(sorted.length);
   for (const [index, child] of sorted.entries()) {
     const resultText = resolveSubagentCompletionResultText(child);
     const outcome = describeSubagentOutcome(child.execution.outcome);
@@ -489,10 +580,11 @@ export function buildChildCompletionFindings(
     sections.push({
       index: displayIndex,
       actionable: child.execution.outcome?.status !== "ok",
+      childSessionKey: child.childSessionKey,
       text: [
         `${displayIndex}. ${truncateChildCompletionField(title)}`,
         `status: ${truncateChildCompletionField(outcome)}`,
-        formatChildResultData(resultText),
+        formatChildResultData(resultText, resultTokenBudget, child.childSessionKey),
       ].join("\n"),
     });
   }
@@ -501,21 +593,26 @@ export function buildChildCompletionFindings(
     return undefined;
   }
 
-  // Escaping can expand bounded child text. Preserve failures before successes,
-  // keep rendered survivors chronological, and account for omitted completions.
-  const render = (visibleSections: string[], omittedCount = 0) =>
+  // The aggregate guard is measured in estimated tokens (escaping included), so
+  // CJK-heavy findings cannot overflow the requester's prompt budget. Preserve
+  // failures before successes, keep rendered survivors chronological, and point
+  // omitted children at their session keys so the model can recover them.
+  const render = (visibleSections: string[], omittedCount = 0, omittedKeys: string[] = []) =>
     [
       "Child completion results:",
       "",
       ...visibleSections,
       ...(omittedCount > 0
         ? [
-            `[${omittedCount} additional child completion result${omittedCount === 1 ? "" : "s"} omitted to fit the context budget.]`,
+            `[${omittedCount} additional child completion result${omittedCount === 1 ? "" : "s"} omitted to fit the context budget; inspect via sessions_history session keys: ${JSON.stringify(
+              omittedKeys.slice(0, 3),
+            )}.]`,
           ]
         : []),
     ].join("\n\n");
+  const measureTokens = (value: string) => estimatePromptTokens(value);
   const allSections = sections.map((section) => section.text);
-  if (render(allSections).length <= MAX_CHILD_COMPLETION_FINDINGS_CHARS) {
+  if (measureTokens(render(allSections)) <= MAX_CHILD_COMPLETION_FINDINGS_TOKENS) {
     return render(allSections);
   }
   const prioritizedSections = [
@@ -527,19 +624,25 @@ export function buildChildCompletionFindings(
     const nextSections = [...visibleSections, section].toSorted(
       (left, right) => left.index - right.index,
     );
+    const omittedKeys = sections
+      .filter((entry) => !nextSections.includes(entry))
+      .map((entry) => entry.childSessionKey);
     const omittedCount = sections.length - nextSections.length;
     if (
-      render(
-        nextSections.map((entry) => entry.text),
-        omittedCount,
-      ).length <= MAX_CHILD_COMPLETION_FINDINGS_CHARS
+      measureTokens(
+        render(nextSections.map((entry) => entry.text), omittedCount, omittedKeys),
+      ) <= MAX_CHILD_COMPLETION_FINDINGS_TOKENS
     ) {
       visibleSections = nextSections;
     }
   }
+  const finalOmittedKeys = sections
+    .filter((entry) => !visibleSections.includes(entry))
+    .map((entry) => entry.childSessionKey);
   return render(
     visibleSections.map((section) => section.text),
     sections.length - visibleSections.length,
+    finalOmittedKeys,
   );
 }
 

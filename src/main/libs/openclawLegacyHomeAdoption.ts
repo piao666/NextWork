@@ -693,6 +693,112 @@ function removeCopiedRetiredWorkspaceStateFiles(params: {
 }
 
 /**
+ * Carries daily notes that were written to the legacy home AFTER adoption ran.
+ *
+ * Adoption copies `state/workspace-*` exactly once (see `copyTree`) and the
+ * marker then short-circuits every later boot, so anything written into the OLD
+ * home afterwards never reaches the new one. That is not hypothetical: the agent
+ * keeps resolving its own memory writes against absolute paths it learned in
+ * older sessions (`.../openclaw/state/workspace-main/memory`), so daily logs
+ * kept landing in the old home while the new home's copy froze on 2026-10-09.
+ * Every scheduled weekly report then read the frozen copy and concluded "there
+ * are no logs" — 2026-11-06 diagnostic bundle (run c2351ebb): the interactive
+ * turn produced a full weekly report from those files at 17:40, and the 18:00
+ * cron run, with no way to reach them, reported no data again.
+ *
+ * Runs ahead of the marker check for the same reason as
+ * `removeCopiedRetiredWorkspaceStateFiles`: the homes that need it are precisely
+ * the ones that already carry a marker.
+ *
+ * Additive only. A destination that already holds content is never touched, so
+ * the module's "nothing is ever overwritten" property still holds; a same-day
+ * note whose new-home copy is already non-empty stays as it is rather than
+ * gambling on which side is newer. The legacy home is opened read-only.
+ */
+function syncLegacyWorkspaceMemory(params: {
+  legacyHomeDir: string;
+  newHomeDir: string;
+}): number {
+  const legacyStateDir = path.join(params.legacyHomeDir, 'state');
+  const newStateDir = path.join(params.newHomeDir, 'state');
+  let workspaceNames: string[];
+  try {
+    workspaceNames = fs
+      .readdirSync(legacyStateDir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && !entry.isSymbolicLink())
+      .filter((entry) => entry.name.startsWith('workspace-'))
+      .map((entry) => entry.name);
+  } catch {
+    return 0;
+  }
+  let copied = 0;
+  for (const name of workspaceNames) {
+    const srcMemoryDir = path.join(legacyStateDir, name, 'memory');
+    if (!fs.existsSync(srcMemoryDir)) continue;
+    try {
+      const added = copyFilesMissingFrom(
+        srcMemoryDir,
+        path.join(newStateDir, name, 'memory'),
+      );
+      if (added > 0) {
+        copied += added;
+        console.log(
+          `[OpenClaw] legacy home adoption: carried over ${added} daily-memory file(s)`
+          + ` for ${name}`,
+        );
+      }
+    } catch (error) {
+      // Same contract as the rest of this module: log and carry on.
+      console.warn(
+        `[OpenClaw] legacy home adoption: daily-memory sync failed for ${name}:`,
+        error,
+      );
+    }
+  }
+  return copied;
+}
+
+/**
+ * Recursive copy of files whose destination is missing or empty.
+ *
+ * Mirrors `copyTree`'s skip rules (symlinks, retired workspace state, engine
+ * archives) so a sync can never re-introduce what adoption deliberately leaves
+ * behind. Not exported: only `syncLegacyWorkspaceMemory` uses it.
+ */
+function copyFilesMissingFrom(
+  srcDir: string,
+  dstDir: string,
+  relativeDir = '',
+): number {
+  let copied = 0;
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    if (isSkippedAssetEntry(entry, relativeDir)) continue;
+    const childRelativeDir = relativeDir === '' ? entry.name : path.join(relativeDir, entry.name);
+    const src = path.join(srcDir, entry.name);
+    const dst = path.join(dstDir, entry.name);
+    if (entry.isDirectory()) {
+      copied += copyFilesMissingFrom(src, dst, childRelativeDir);
+      continue;
+    }
+    if (!entry.isFile()) continue;
+    if (!isMissingOrEmpty(dst)) continue;
+    fs.mkdirSync(dstDir, { recursive: true });
+    fs.copyFileSync(src, dst);
+    copied += 1;
+  }
+  return copied;
+}
+
+function isMissingOrEmpty(filePath: string): boolean {
+  try {
+    return fs.statSync(filePath).size === 0;
+  } catch {
+    // ENOENT (or a non-file we cannot stat) — treat as missing and copy.
+    return true;
+  }
+}
+
+/**
  * Re-points cron run history that an earlier build adopted with the old home's
  * store key still embedded in it.
  *
@@ -1032,6 +1138,10 @@ export async function adoptLegacyOpenClawHome(params: {
   // of this module is exactly the case this repairs, and the marker would
   // otherwise short-circuit before the cleanup could run.
   removeCopiedRetiredWorkspaceStateFiles({ legacyHomeDir, newHomeDir });
+  // 2026-11-07: 老 home 里 adoption 之后继续写下的每日记录必须同步过来，否则
+  // 新 home 的 memory 副本永远停在接管那一刻（本机停在 2026-10-09），周报任务
+  // 读到的就是一份冻结的目录。同样刻意排在 marker 检查之前。
+  syncLegacyWorkspaceMemory({ legacyHomeDir, newHomeDir });
   repairLegacyCronStoreKeys({
     userDataPath: params.userDataPath,
     legacyHomeDir,

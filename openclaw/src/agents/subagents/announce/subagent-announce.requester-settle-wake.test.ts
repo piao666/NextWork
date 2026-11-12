@@ -215,6 +215,55 @@ describe("maybeWakeRequesterAfterAllChildrenSettled", () => {
     );
   });
 
+  // 2026-11-11 regression (session 7139d8d1): a child's 1,857-char CJK report was
+  // cut at 512 escaped chars inside the settle-wake findings and the requester
+  // answered "0 days" against the child's 12-day conclusion. The wake message must
+  // deliver the conclusion whole, with no truncation marker. The incident shape is
+  // a requester that yielded after spawn (afterRequesterYield) — a plain delivered
+  // single child intentionally skips the wake (see the gating in
+  // maybeWakeRequesterAfterAllChildrenSettled).
+  it("delivers a realistic child report's conclusion whole in the wake message", async () => {
+    const report = [
+      "All 31 days queried. Let me compile the final results.",
+      "",
+      "## 查询结果",
+      ...Array.from({ length: 31 }, (_, day) => `| 10/${day + 1} | 工作日 | 19:27:02 | 否 |`),
+      "",
+      "### 汇总",
+      "",
+      "**下班打卡超过20点的天数：12天**",
+      "12. 10月29日 — 22:17:47",
+    ].join("\n");
+    const yieldedWake = {
+      status: "pending",
+      attemptCount: 0,
+      afterRequesterYield: true,
+    } as const;
+    registryRuntimeMock.listSubagentRunsForRequester.mockReturnValue([
+      makeSettledChild({
+        runId: "run-attendance",
+        completion: { required: true, resultText: report },
+        requesterSettleWake: { ...yieldedWake },
+      }),
+    ]);
+
+    const woke = await maybeWakeRequesterAfterAllChildrenSettled(
+      wakeParams({
+        settledEntry: makeSettledChild({
+          runId: "run-attendance",
+          requesterSettleWake: { ...yieldedWake },
+        }),
+      }),
+    );
+
+    expect(woke).toBe(true);
+    const message = String(deliveredCallArg().triggerMessage);
+    expect(message).toContain("Child completion results:");
+    expect(message).toContain("**下班打卡超过20点的天数：12天**");
+    expect(message).toContain("12. 10月29日 — 22:17:47");
+    expect(message).not.toContain("child result truncated");
+  });
+
   it("coalesces concurrent last-sibling settles into one wake", async () => {
     const children = [makeSettledChild({ runId: "run-a" }), makeSettledChild({ runId: "run-b" })];
     registryRuntimeMock.listSubagentRunsForRequester.mockReturnValue(children);

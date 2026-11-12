@@ -1,6 +1,6 @@
 import { type DistillationFile, ProfileFile } from '../../../shared/agentDistillation/contracts';
 import type { ExtractionV13 } from '../../../shared/agentDistillation/v13';
-import { type DistillationArtifacts, markdownText } from '../artifacts';
+import { type DistillationArtifacts, markdownText, validateArtifacts } from '../artifacts';
 import type { EvidenceInput } from '../v13/evidence';
 import { renderDecisionArtifacts } from '../v131/deterministicRendering';
 import { isExecutableSkill } from '../v131/partialSkills';
@@ -20,7 +20,8 @@ export function renderV132Fallback(extraction: ExtractionV13, agentId: string, s
   const artifacts = renderDecisionArtifacts(extraction, agentId, sources, files, { includeCoverageGuard: false });
   artifacts.files[ProfileFile.Identity] = artifacts.files[ProfileFile.Identity].replace(/\*\*(Name|Creature|Vibe|Emoji|Avatar):\*\*/g, '$1:');
   artifacts.files[ProfileFile.User] = artifacts.files[ProfileFile.User].replace(/ \| id: U-[A-Z]+-\d+/g, '');
-  const skillIds = extraction.skills.filter(isExecutableSkill).map((skill, index) => ({ extractionId: skill.id, id: artifacts.skills[index].id, displayName: artifacts.skills[index].name }));
+  const skillIds = extraction.skills.filter(isExecutableSkill).map((skill, index) => ({ extractionId: skill.id, id: artifacts.skills[index].id,
+    displayName: artifacts.skills[index].name, excludes: skill.scope.excludes?.value }));
   artifacts.files[ProfileFile.Agents] = presentAgentsProfile(plainRuleLists(artifacts.files[ProfileFile.Agents]), extraction.agents, skillIds);
   const soul = extraction.soul;
   const list = (values: string[]): string => values.map(value => `- ${markdownText(value)}`).join('\n');
@@ -32,10 +33,17 @@ export function renderV132Fallback(extraction: ExtractionV13, agentId: string, s
     ...soul.vibe.bad_examples.map(leaf => `- 不应该说：${markdownText(leaf.value)}`), '', '## Continuity', '', continuity].join('\n');
   for (const skill of artifacts.skills) {
     const description = /^description: (.+)$/m.exec(skill.content)![1];
-    skill.content = skill.content.replace(/^description: .+$/m, `description: ${JSON.stringify((JSON.parse(description) as string).slice(0, 160))}`);
+    const fullDescription = JSON.parse(description) as string;
+    const descriptionBody = markdownText(fullDescription);
+    const body = skill.content.replace(/^---\n[\s\S]*?\n---\n/, '');
+    if (!body.includes(descriptionBody)) {
+      skill.content = skill.content.replace(/^(# [^\n]+\n)/m, heading => `${heading}\n## 技能说明\n\n${descriptionBody}\n`);
+    }
+    skill.content = skill.content.replace(/^description: .+$/m, () => `description: ${JSON.stringify(fullDescription.replace(/\s+/g, ' ').slice(0, 160))}`);
     skill.content = skill.content.split(/(?=^## )/m).filter(section => !/^## [^\n]+\n- \(暂无\)\s*$/.test(section)).join('');
     for (const asset of skill.assets ?? []) skill.content = skill.content.replaceAll(`\`assets/${asset.name}\``, `\`{baseDir}/assets/${asset.name}\``);
     skill.content = skill.content.trim();
   }
+  validateArtifacts(artifacts);
   return artifacts;
 }

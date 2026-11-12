@@ -29,7 +29,7 @@ export function DistillationJobList({ jobs, onSelect, onRetry, onDismiss, busyId
         .replace('{stage}', i18nService.t(`distillation.stage.${job.stage}`)).replace('{progress}', String(progress));
       return <div className="distillation-job" key={job.id} data-attention={!active} data-partial={hasSkippedDistillationFiles(job)}>
         <button type="button" className="distillation-job-main" onClick={() => { if (active) onSelect(job); }}
-          aria-disabled={!active} title={active ? progressLabel : job.name}>
+          aria-disabled={!active} title={active ? progressLabel : job.errorCode ? i18nService.t(`distillation.error.${job.errorCode}`) : job.name}>
           <span className="distillation-job-avatar"><AgentAvatarIcon value={job.icon} className="h-7 w-7" /></span>
           <span className="distillation-job-info">
             <span className="distillation-job-name">{job.name}</span>
@@ -40,7 +40,7 @@ export function DistillationJobList({ jobs, onSelect, onRetry, onDismiss, busyId
               <span className="distillation-job-percent">{progress}%</span>
             </span> : <span className="distillation-job-status" data-success={success}>
               {i18nService.t(hasSkippedDistillationFiles(job) ? 'distillation.completedWithSkippedFiles'
-                : success ? 'distillation.resultNotes' : `distillation.status.${job.status}`)}
+                : success ? 'distillation.resultNotes' : job.errorCode ? `distillation.error.${job.errorCode}` : `distillation.status.${job.status}`)}
             </span>}
           </span>
         </button>
@@ -179,8 +179,10 @@ export default function AgentDistillationJobs({ visible, onSucceeded, recentJob 
       onKeyDown={event => { if (event.key === 'Escape') { clearTimeout(closeTimer.current); setExpanded(false); } }}>
       <button type="button" className="distillation-jobs-badge" aria-expanded={expanded}
         style={{ right: position.badgeRight, top: position.badgeTop }} onMouseEnter={openList} onMouseLeave={closeList} onMouseMove={openList}>
-        {i18nService.t(activeCount > 0 ? 'distillation.activeCount' : hasPartialSuccess ? 'distillation.recordsCount' : 'distillation.failedCount')
-          .replace('{count}', String(activeCount > 0 ? activeCount : shownJobs.length))}
+        <span className={activeCount > 0 ? 'distillation-jobs-count shimmer-text' : undefined}>
+          {i18nService.t(activeCount > 0 ? 'distillation.activeCount' : hasPartialSuccess ? 'distillation.recordsCount' : 'distillation.failedCount')
+            .replace('{count}', String(activeCount > 0 ? activeCount : shownJobs.length))}
+        </span>
       </button>
       {expanded && <aside className="distillation-jobs" aria-label={i18nService.t('distillation.title')} onMouseEnter={openList} onMouseLeave={closeList}
         style={{ left: position.left, top: position.top, maxHeight: position.maxHeight }}>

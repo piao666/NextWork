@@ -1,11 +1,12 @@
 import { ClockIcon, XMarkIcon } from '@heroicons/react/24/outline';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
 import { ScheduledTaskDataStatus, TaskStatus } from '../../../scheduledTask/constants';
+import { createRunFilter } from '../../../scheduledTask/runFilter';
 import type { RunFilter, ScheduledTaskRunWithName } from '../../../scheduledTask/types';
 import { i18nService } from '../../services/i18n';
-import { scheduledTaskService, RUN_PAGE_SIZE } from '../../services/scheduledTask';
+import { RUN_PAGE_SIZE,scheduledTaskService } from '../../services/scheduledTask';
 import { RootState } from '../../store';
 import DateInput from './DateInput';
 import RunSessionModal from './RunSessionModal';
@@ -46,18 +47,6 @@ const statusConfig: Record<TaskStatus, { label: string; color: string; activeCol
   },
 };
 
-function applyClientFilter(
-  runs: ScheduledTaskRunWithName[],
-  filter: RunFilter,
-): ScheduledTaskRunWithName[] {
-  return runs.filter(run => {
-    if (filter.status && run.status !== filter.status) return false;
-    if (filter.startDate && run.startedAt < filter.startDate + 'T00:00:00') return false;
-    if (filter.endDate && run.startedAt > filter.endDate + 'T23:59:59') return false;
-    return true;
-  });
-}
-
 const EMPTY_FILTER: RunFilter = {};
 
 const AllRunsHistory: React.FC = () => {
@@ -71,7 +60,7 @@ const AllRunsHistory: React.FC = () => {
   const hasActiveFilter = Boolean(filter.startDate || filter.endDate || filter.status);
 
   const displayedRuns = useMemo(
-    () => (hasActiveFilter ? applyClientFilter(allRuns, filter) : allRuns),
+    () => (hasActiveFilter ? allRuns.filter(createRunFilter(filter)) : allRuns),
     [allRuns, filter, hasActiveFilter],
   );
 
@@ -101,9 +90,33 @@ const AllRunsHistory: React.FC = () => {
     handleFilterChange(nextFilter);
   };
 
-  const handleLoadMore = () => {
-    scheduledTaskService.loadAllRuns(RUN_PAGE_SIZE, allRuns.length, filter);
-  };
+  // 滚到底自动续页（与 TaskRunHistory 同一套）：连续滚动时 IntersectionObserver
+  // 会连着回调好几次，不拦就会同时发几个相同 offset 的请求。
+  const loadingMoreRef = useRef(false);
+  const handleLoadMoreGuarded = useCallback(async () => {
+    if (loadingMoreRef.current) return;
+    loadingMoreRef.current = true;
+    try {
+      await scheduledTaskService.loadAllRuns(RUN_PAGE_SIZE, allRuns.length, filter);
+    } finally {
+      loadingMoreRef.current = false;
+    }
+  }, [allRuns.length, filter]);
+
+  const loadMoreRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!allRunsHasMore) return;
+    const el = loadMoreRef.current;
+    if (!el) return;
+    const observer = new IntersectionObserver(
+      entries => {
+        if (entries.some(entry => entry.isIntersecting)) void handleLoadMoreGuarded();
+      },
+      { rootMargin: '160px' },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [allRunsHasMore, handleLoadMoreGuarded]);
 
   const handleViewSession = (run: ScheduledTaskRunWithName) => {
     if (run.sessionId || run.sessionKey || run.summary || run.error) {
@@ -283,15 +296,17 @@ const AllRunsHistory: React.FC = () => {
               })}
             </div>
 
-            {/* Load more */}
+            {/* Load more（滚到底自动触发，按钮保留为兜底） */}
             {allRunsHasMore && (
-              <button
-                type="button"
-                onClick={handleLoadMore}
-                className="w-full py-3 text-sm text-primary hover:text-primary-hover transition-colors"
-              >
-                {i18nService.t('scheduledTasksLoadMore')}
-              </button>
+              <div ref={loadMoreRef}>
+                <button
+                  type="button"
+                  onClick={handleLoadMoreGuarded}
+                  className="w-full py-3 text-sm text-primary hover:text-primary-hover transition-colors"
+                >
+                  {i18nService.t('scheduledTasksLoadMore')}
+                </button>
+              </div>
             )}
           </div>
         )}
@@ -302,8 +317,13 @@ const AllRunsHistory: React.FC = () => {
             runStartedAt={viewingRun.startedAt}
             sessionId={viewingRun.sessionId}
             sessionKey={viewingRun.sessionKey}
+            runId={viewingRun.runId}
             runSummary={viewingRun.summary}
             runError={viewingRun.error}
+            runStatus={viewingRun.status}
+            // 跨任务列表拿不到所属任务的 timeoutSeconds —— 省略后判据按引擎
+            // 缺省 3600s 处理（AGENT_TURN_SAFETY_TIMEOUT_MS）。BUG-004。
+            runDurationMs={viewingRun.durationMs}
             onClose={() => setViewingRun(null)}
           />
         )}

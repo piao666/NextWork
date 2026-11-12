@@ -167,8 +167,24 @@ export function handleAgentEnd(
         provider: lastAssistant.provider,
       }).textPreview ?? GENERIC_ASSISTANT_ERROR_TEXT;
     lifecycleErrorText = safeErrorText;
+    // 2026-11-07（NextWork 诊断包 d55f55f6）：失败回落到 GENERIC "LLM request
+    // failed." 时有两个形态，此前只有一个有信号——
+    //   有原文但认不出：classifyProviderRuntimeFailureKind 本就返回 "unclassified"
+    //   （rawErrorHash 同场在场），下游已经能说「认不出」；
+    //   原文根本没留下（assistant 侧 errorMessage 为空，d55f55f6 实证）：observedError
+    //   整体为空，连 "unclassified" 都没有，下游只剩 provider/model 两行，无从开口。
+    // 这里补的只针对后者：四个分类字段全空时显式落 unclassifiedRawError="missing"。
+    // 值不含任何原文片段，SECRET_CANARY 的用户面抑制语义不变（原文永不进事件）。
+    const unclassifiedRawError =
+      !failoverReason &&
+      !observedError.providerRuntimeFailureKind &&
+      !observedError.providerErrorType &&
+      !observedError.httpCode
+        ? "missing"
+        : undefined;
     lifecycleErrorMetadata = {
       ...(failoverReason ? { failoverReason } : {}),
+      ...(unclassifiedRawError ? { unclassifiedRawError } : {}),
       ...(lastAssistant.model ? { model: lastAssistant.model } : {}),
       ...(lastAssistant.provider ? { provider: lastAssistant.provider } : {}),
       ...(observedError.providerRuntimeFailureKind

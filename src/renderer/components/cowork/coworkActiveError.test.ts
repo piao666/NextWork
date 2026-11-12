@@ -1,9 +1,9 @@
-import { expect, test } from 'vitest';
+import { describe, expect, test } from 'vitest';
 
 import { CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
 import { i18nService } from '../../services/i18n';
 import type { CoworkMessage } from '../../types/cowork';
-import { resolveActiveCoworkError, resolveCoworkErrorGroupDisplay } from './coworkActiveError';
+import { resolveActiveCoworkError, resolveCoworkErrorGroupDisplay, resolveStaleConversationOnlyErrorIds, resolveSupersededCoworkErrorIds } from './coworkActiveError';
 
 const message = (
   overrides: Pick<CoworkMessage, 'id' | 'type'> & Partial<CoworkMessage>,
@@ -69,12 +69,227 @@ test('尾部是正常回复时不展示', () => {
   ])).toBeNull();
 });
 
+// 2026-11-11 微信镜像会话现场（会话 931e5b01）：IM 播报型任务的投递产物没有
+// user 唤醒消息分轮 —— 「你好」起的 turn 把后续所有投递条全装在一起，报错与
+// 成功投递交替出现。旧判据「turn 内错误之后跟着成功回复 = 已覆盖」把两条历史
+// 报错全判过时吞掉（数据在库里、界面看不到）。修法两层：① 终局型错误
+// （丢终态/重启打断，run 已死不可能同轮续跑）整族排除在覆盖语义外；② 瞬态
+// 错误（余额/限流，同轮充值续跑形态）加 15 分钟同轮窗 + 按窗收窄吞卡粒度。
+test('IM 播报 turn 内跨轮成功投递不吞历史报错卡', () => {
+  const cronFailure = (id: string, ts: number): CoworkMessage => message({
+    id,
+    type: 'system',
+    content: '本次定时任务运行失败：这一轮没有跑完，也没有任何结果。常见原因是运行过程中应用退出或被重启。',
+    timestamp: ts,
+    metadata: {
+      isError: true,
+      error: '本次定时任务运行失败：这一轮没有跑完，也没有任何结果。常见原因是运行过程中应用退出或被重启。',
+      errorKey: CoworkErrorI18nKey.CronRunNoResult,
+    },
+  });
+  const delivery = (id: string, ts: number): CoworkMessage => message({
+    id,
+    type: 'assistant',
+    content: '## 娱乐热点速递 · 2026-11-11（深夜场）',
+    timestamp: ts,
+  });
+  // 现场形状：一次 user「你好」之后，投递与报错交替，成功投递在最后（20:43）。
+  const items = [
+    message({ id: 'u1', type: 'user', content: '你好', timestamp: 20 * 3_600_000 + 13 * 60_000 }),
+    delivery('a1', 20 * 3_600_000 + 15 * 60_000),
+    cronFailure('e1', 20 * 3_600_000 + 18 * 60_000),   // 20:18 报错
+    delivery('a2', 20 * 3_600_000 + 19 * 60_000),
+    cronFailure('e2', 20 * 3_600_000 + 39 * 60_000),   // 20:39 报错
+    delivery('a3', 20 * 3_600_000 + 43 * 60_000),      // 20:43 成功（新一轮投递）
+  ];
+  // e1（20:18，InterruptedByRestart）与 e2（20:39，NoResult）都是**终局型**错误
+  //（run 已死，不存在同轮续跑）—— 无论后面跟着哪条成功投递、隔多久，都不该被
+  // 判 superseded 吞掉；历史报错卡照常渲染。
+  const superseded = resolveSupersededCoworkErrorIds(items);
+  expect(superseded.has('e1')).toBe(false); // 终局型历史报错必须保留
+  expect(superseded.has('e2')).toBe(false); // 终局型最新报错同样不被后续成功投递吞
+  expect(superseded.size).toBe(0);
+});
+
+// 反向钉住：同轮内「充值后跑成了」的原语义不能被这次修复破坏 —— 错误后 1 分钟内
+// 紧跟成功回复（run 内重试成功形态），照旧判覆盖。
+test('同轮内错误后紧跟成功回复仍判覆盖（充值后跑成形态保留）', () => {
+  const items = [
+    message({ id: 'u1', type: 'user', content: '帮我看下', timestamp: 0 }),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: '余额不足',
+      timestamp: 60_000,
+      metadata: { isError: true, error: '余额不足', errorKey: CoworkErrorI18nKey.InsufficientBalance },
+    }),
+    message({ id: 'a1', type: 'assistant', content: '这次成功了', timestamp: 90_000 }),
+  ];
+  const superseded = resolveSupersededCoworkErrorIds(items);
+  expect(superseded.has('e1')).toBe(true);
+});
+
+// 2026-11-11 用户拍板（二次收敛）：**只看报错是不是最新的**。报错之后用户又发了
+// 消息 = 对话已推进、报错属于历史 → warning 收掉（历史报错不能再挂 warning，否则
+// 新对话会被旧报错拦在输入框上方），报错回到消息流里的卡片样式。
 test('错误之后用户又发了消息就不再展示', () => {
   expect(resolveActiveCoworkError([
     message({ id: 'u1', type: 'user', content: '第一句' }),
     idleTimeoutError('e1'),
     message({ id: 'u2', type: 'user', content: '再试一次' }),
   ])).toBeNull();
+});
+
+// 对拍：用户发完新消息之后模型**成功回复**了 —— 同样不弹（user 消息已历史化）。
+test('错误之后用户再发消息并得到成功回复，warning 消失', () => {
+  expect(resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '第一句' }),
+    idleTimeoutError('e1'),
+    message({ id: 'u2', type: 'user', content: '再试一次' }),
+    message({ id: 'a1', type: 'assistant', content: '这次成功了' }),
+  ])).toBeNull();
+});
+
+// 2026-11-11 测试反馈现场（钉钉私聊，余额报错后跟「任务已暂停」通知）：报错后面只
+// 跟着**中性系统通知**（不带 error 的暂停告知）时，报错仍是会话里最新的 —— warning
+// 照挂。原先「尾部只要不是错误就 return null」把它整个吞掉，报错掉回消息流挂横幅
+//（用户原话「这条报错是最新的，应该走 warning」）。
+test('报错之后只跟中性通知（如任务已暂停），warning 照挂', () => {
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '每次发送2段简短的英语对话给我' }),
+    message({
+      id: 'e-balance',
+      type: 'system',
+      content: '当前余额不足，请企业管理员充值后继续使用',
+      metadata: {
+        isError: true,
+        error: '当前余额不足，请企业管理员充值后继续使用',
+        errorKey: CoworkErrorI18nKey.InsufficientBalance,
+        errorDetail: {
+          httpCode: '403',
+          rawErrorPreview: '用户额度不足, 剩余额度: ¥0.000000',
+        },
+      },
+    }),
+    // 升级前落库的暂停通知（旧形态）：只带 errorKey、不带 error —— 不是错误消息，
+    // 但也不是「对话已推进」的信号。
+    message({
+      id: 's-paused',
+      type: 'system',
+      content: '任务已暂停，正在执行的本次运行已取消。',
+      metadata: { errorKey: CoworkErrorI18nKey.CronRunDisabledByOperator },
+    }),
+  ]);
+
+  expect(result?.messageId).toBe('e-balance');
+  expect(result?.title).toBe('当前余额不足，请企业管理员充值后继续使用');
+});
+
+// 2026-11-11 用户拍板：系统级报错（引擎启动 / 网关 / 会话基础设施，
+// SYSTEM_LEVEL_ERROR_KEYS）不上抬输入框上方的 warning —— warning 只承接
+// 「agent 输入交互 / 上下文输出」链路的报错；系统级报错留在对话流里渲染卡片
+//（AssistantTurnBlock 的 renderSystemMessage 照常出红卡）。
+test('系统级报错不上抬输入框上方的 warning', () => {
+  const gatewayError = message({
+    id: 'e-gateway',
+    type: 'system',
+    content: 'AI 引擎连接中断，请重试。如果问题持续，请尝试重启应用。',
+    metadata: {
+      isError: true,
+      error: 'AI 引擎连接中断，请重试。如果问题持续，请尝试重启应用。',
+      errorKey: 'coworkErrorGatewayDisconnected',
+    },
+  });
+
+  expect(resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '帮我看下这个' }),
+    gatewayError,
+  ])).toBeNull();
+});
+
+test('系统级报错之后用户又发了消息，同样不弹 warning', () => {
+  expect(resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '帮我看下这个' }),
+    message({
+      id: 'e-engine',
+      type: 'system',
+      content: 'AI 引擎连接中断，请重试。如果问题持续，请尝试重启应用。',
+      metadata: {
+        isError: true,
+        error: 'AI 引擎连接中断，请重试。如果问题持续，请尝试重启应用。',
+        errorKey: 'coworkErrorGatewayDisconnected',
+      },
+    }),
+    message({ id: 'u2', type: 'user', content: '再试一次' }),
+  ])).toBeNull();
+});
+
+// 2026-11-11 报障（历史错重放）：errorKey 落库（2026-10-12）**之前**的旧消息只有
+// metadata.error 里的引擎原文 —— 两道闸只认 key 的话整条漏过，11-09 落库的
+// `no longer exists in configuration` 在新包上被反推出 AgentConfigMissing 弹成
+//「当前不可用」warning，把两天前已自愈的瞬时错当成当前错。无 key 的消息要回落
+// 原文分类，分到系统级 key 的与带 key 的同档：不上抬 warning。
+test('无 errorKey 的历史系统级报错（引擎原文）同样不上抬 warning', () => {
+  const agentMissingRaw = 'Agent "twin-70f40262-f0db-4e00-83a3-ea06dd2f955d" no longer exists in configuration';
+
+  expect(resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '提取文件重要内容' }),
+    message({
+      id: 'e-agent-config',
+      type: 'system',
+      content: agentMissingRaw,
+      metadata: { isError: true, error: agentMissingRaw },
+    }),
+  ])).toBeNull();
+});
+
+// 对拍：同样无 errorKey，但原文分到的是**交互链路**的 key（超时）—— 回落分类
+// 不能误伤它们，warning 照弹（这条行为由上面的老测试隐式锁定，这里显式钉住
+// 「回落只对系统级 key 生效」的边界）。
+test('无 errorKey 的交互链路报错（超时原文）回落分类后照常上抬 warning', () => {
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '帮我看下这个' }),
+    message({
+      id: 'e-timeout',
+      type: 'system',
+      content: 'LLM idle timeout',
+      metadata: { isError: true, error: 'LLM idle timeout' },
+    }),
+  ]);
+
+  expect(result?.messageId).toBe('e-timeout');
+});
+
+// 2026-11-11 用户拍板（对着实录纠正，含重复报错 bug）：「应用重启导致这次任务被
+// 中断」是**当前执行**的报错，不是「引擎启动 message 报错」那类系统级例外 —— 报错
+// 是最新一条时照常上抬 warning。此前误归系统级还制造了重复：warning 不弹 →
+// activeError 为空 → suppressFailureActivity 为假，turn 底部「任务执行失败」行
+// 与消息流错误卡片并排两条。上抬后两处一起收敛。
+test('应用重启打断任务轮的报错照常上抬 warning', () => {
+  // 2026-11-11 起文案与定时任务详情页（CronRunNoResult）同句统一。
+  const interruptedCopy = '本次定时任务运行失败：这一轮没有跑完，也没有任何结果。常见原因是运行过程中应用退出或被重启。';
+  const interrupted = message({
+    id: 'e-interrupted',
+    type: 'system',
+    content: interruptedCopy,
+    metadata: {
+      isError: true,
+      error: interruptedCopy,
+      errorKey: CoworkErrorI18nKey.CronRunInterruptedByRestart,
+      cronJobId: 'job-1',
+    },
+  });
+
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '每次发送2段简短的英语对话给我' }),
+    interrupted,
+  ]);
+
+  // 上抬 warning：activeError 非空即连带 suppressFailureActivity=true（收掉底部
+  // 「任务执行失败」行）、suppressedMessageIds 覆盖卡片（收掉流内错误卡）——
+  // 重复报错从判定链根上消解。
+  expect(result?.messageId).toBe('e-interrupted');
+  expect(result?.cronJobId).toBe('job-1');
 });
 
 test('工具执行失败不会点亮模型错误条', () => {
@@ -204,6 +419,38 @@ test('整组错误都没给出具体原因时不弹错误条', () => {
       },
     }),
   ])).toBeNull();
+});
+
+test('引擎明说「没留下原始错误文本」时错误条要弹（d55f55f6 形态）', () => {
+  // 2026-11-07 诊断包 d55f55f6：那轮失败四个分类字段全空（没有 failoverReason /
+  // providerRuntimeFailureKind / providerErrorType / httpCode，连 rawErrorHash 都
+  // 没有），落库的 errorDetail 只剩 provider/model 两行 —— 上一条测试的判据链全
+  // 落空，错误条一次都不弹，用户只看到会话红。引擎现在对这个形态显式落
+  // unclassifiedRawError: "missing"（机器判词，同 stopReason=length 的口径），
+  // hasNamedCause 认它。errorKey 刻意带上 ModelRequestFailed —— 落库链本来就会
+  // 归到这个 UNNAMED key，证明救活错误条的是 missing 标记、不是 key。
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '整理下这周的数据' }),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: '模型请求失败。可以点「重试」把这条消息再发一次；如果反复失败，展开「技术详情」看看具体原因。',
+      metadata: {
+        error: '模型请求失败。可以点「重试」把这条消息再发一次；如果反复失败，展开「技术详情」看看具体原因。',
+        errorKey: CoworkErrorI18nKey.ModelRequestFailed,
+        isError: true,
+        errorDetail: {
+          provider: 'lobsterai-server',
+          model: 'glm-5.3',
+          unclassifiedRawError: 'missing',
+        },
+      },
+    }),
+  ]);
+
+  expect(result).not.toBeNull();
+  // LLM 请求失败原样重试是合理出路（不像超时类原样重发必再撞）→ 归「重试」。
+  expect(result?.action).toBe('retry');
 });
 
 test('限流：结构化字段全空、只剩原文，也要点亮错误条并说明是限流', () => {
@@ -691,6 +938,27 @@ test('普通对话的限流仍是通用文案，没被定时任务那套揽走',
   expect(result?.title).toBe(i18nService.t(CoworkErrorI18nKey.RateLimit));
 });
 
+// 2026-11-04（学习总结 71b61898）：引擎 tool-loop recovery 终止的 run，cron 落库链
+// 按转录判词改写文案后落的是这条形态 —— content/errorKey 都是 coworkErrorToolLoopBlocked。
+// 错误条必须照弹（errorKey 不在 UNNAMED_CAUSE 名单）、title 说「模型重复调用了同一
+// 工具」而不是误导的「模型请求失败」（真实判词在被洗掉的 error 字段里）。
+test('tool-loop 终止的定时任务轮次错误条照弹且说真话', () => {
+  const copy = i18nService.t('coworkErrorToolLoopBlocked');
+  const result = resolveActiveCoworkError([
+    cronTurnUser('u1', '请读取我obsidian知识库中本周的学习笔记，整理成一份学习总结'),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: copy,
+      metadata: { error: copy, isError: true, errorKey: CoworkErrorI18nKey.ToolLoopBlocked },
+    }),
+  ]);
+
+  expect(result).not.toBeNull();
+  expect(result?.title).toBe(copy);
+  expect(result?.title).not.toBe(i18nService.t(CoworkErrorI18nKey.ModelRequestFailed));
+});
+
 test('历史轮次的报错卡片与当时的 warning 条同源（定时任务专属文案）', () => {
   // 真实调用形态：AssistantTurnBlock 传进来的是**筛过的错误消息**（不含 user 消息），
   // 轮次起点只能由 context.turnStart 显式给出 —— 早期那版靠数组内倒找 user 消息，
@@ -719,20 +987,23 @@ test('历史卡片：拿不到轮次起点时不误判成定时任务轮次', ()
   expect(display?.title ?? '').not.toBe(i18nService.t('scheduledTasksDeliveryChannelRequired'));
 });
 
-// ── 用户亲手暂停任务中止的那一轮：对话侧照常报错，文案与详情页同句（2026-10-12） ──
+// ── 用户亲手暂停任务中止的那一轮：**上抬 warning**（2026-11-12 用户拍板）──
 //
-// 2026-10-10 这条走的是**静默结算**（不落错误消息），用户当天对着暂停后的会话截图
-// 反馈「对话记录里一点提示都没有，定时任务那边写着『任务已暂停，正在执行的本次运行
-// 已取消。』」—— 同一个事件两处说法不一致。现在与其它 cron 失败同路，这里钉住两点：
-//   ① 这条能点亮错误条；
-//   ② 标题与定时任务详情页 / 运行历史一字不差。
+// 决策史（前三次定案均已被这次拍板推翻，别再翻回去）：
+//   - 2026-10-10 静默结算（不落错误消息）；
+//   - 2026-10-12 收回静默 —— 与其它 cron 失败同路：置 error + 落错误消息、错误条
+//     照弹，文案与详情页同句（当时钉的就是这个断言）；
+//   - 2026-11-07（诊断包 d97cd0b7「任务暂停报错」实证定案）：用户主动暂停是正常
+//     收尾，不是故障 —— 主进程落**不带 metadata.error** 的中性通知，并收进
+//     CONVERSATION_ONLY_ERROR_KEYS（错误条不亮）；
+//   - **2026-11-12 用户拍板**（原话「我要求这块的报错走 warning」）：暂停那一轮
+//     也走输入框上方的 warning 组件。主进程落库改带 metadata.error
+//     （见 settleCronRunDisabledByOperator），CronRunDisabledByOperator 从
+//     CONVERSATION_ONLY_ERROR_KEYS 移出。
 //
-// 落库形态刻意用真实的那一种：**只有一行中文 displayMessage，没有 errorDetail**。
-// cron 终态只给一个 error 字符串（走不到 buildOpenClawErrorDetail），所以专属表
-//（认引擎英文原文的那张）一条都命不中，原因只能靠「像不像我们自己给出的判词」
-// 那一路（isNamedCauseCopy）认出来 —— 认不出的后果正是「引擎说不出原因」→ 整组
-// 被吞、错误条根本不弹。这条用例就是挡这个的。
-test('暂停任务中止的一轮：错误条照弹，且与定时任务详情页同一句话', () => {
+// 这个用例钉的就是新口径：旧形态（带 error + 暂停 errorKey）与新落库形态都必须
+// 点亮 warning，且标题就是详情页那句「任务已暂停，正在执行的本次运行已取消。」。
+test('暂停任务中止的一轮：上抬 warning，标题与详情页同句', () => {
   const PAUSED_COPY = i18nService.t('coworkErrorCronRunDisabledByOperator');
   const result = resolveActiveCoworkError([
     cronTurnUser('u1', '每天发一条英语口语对话'),
@@ -740,19 +1011,21 @@ test('暂停任务中止的一轮：错误条照弹，且与定时任务详情�
       id: 'e1',
       type: 'system',
       content: PAUSED_COPY,
-      metadata: { error: PAUSED_COPY },
+      metadata: { error: PAUSED_COPY, errorKey: CoworkErrorI18nKey.CronRunDisabledByOperator },
     }),
   ]);
 
   expect(result).not.toBeNull();
+  expect(result?.messageId).toBe('e1');
   expect(result?.title).toBe(PAUSED_COPY);
-  expect(result?.title).toBe(i18nService.t('scheduledTasksRunCancelledJobPaused'));
 });
 
 // 同一支的另一半：用户**删除任务 / 取消某次运行**时，引擎中止在跑的那一轮
 // （`Cron job removed by operator.` / `Cancelled by operator.`）。它与暂停是两句不同的话
 //（详情页亦然：scheduledTasksRunCancelled vs ...JobPaused），所以这里连「不能显示成
-// 暂停那句」一起钉住。
+// 暂停那句」一起钉住。⚠️ 删除/取消**维持错误条行为不动**（2026-11-07 只翻暂停这一
+// 条：取消某次运行后，错误条上那颗重试按钮还有「重跑那个任务」的实际出路，与暂停
+// 不同 —— 任务都停用过的暂停场景里它才是死按钮）。
 test('删除任务/取消运行中止的一轮：文案与详情页的「本次运行已取消。」同句', () => {
   const CANCELLED_COPY = i18nService.t('coworkErrorCronRunCancelledByOperator');
   const result = resolveActiveCoworkError([
@@ -784,9 +1057,9 @@ test('cron 出口写下的 cronJobId 会被带出来', () => {
     message({
       id: 'e1',
       type: 'system',
-      content: '模型凭证未同步成功，请重启应用或重新登录后再试。',
+      content: '定时任务触发时应用未启动。现在已就绪，点「重试」即可。',
       metadata: {
-        error: '模型凭证未同步成功，请重启应用或重新登录后再试。',
+        error: '定时任务触发时应用未启动。现在已就绪，点「重试」即可。',
         isError: true,
         cronJobId: jobId,
       },
@@ -918,6 +1191,53 @@ test('投递失败（渠道未启用）不上升为错误条', () => {
   expect(result).toBeNull();
 });
 
+// ── 「这一轮从头到尾没回报过终态」的分流（2026-11-05 收进 / 2026-11-11 移出）────
+//
+// 2026-11-05 现场取自钉钉私聊与 job fa5805df「每日英语学习」共用的一条会话：会话
+// 中部躺着 11:01 与 11:09 两条 coworkErrorCronRunNoResult（几十小时前某一轮丢了
+// 终态，由 surfaceDroppedCronRunNotice 补判落下的），尾部是同一天 18:13 的
+// coworkErrorCronSilentCompletion「已正常完成」。当时据此把 key 收进
+// CONVERSATION_ONLY_ERROR_KEYS（一律不上抬）。
+//
+// 2026-11-11 用户拍板「只看报错是不是最新的」后移出：11-05 那个形状由尾扫兜住
+// （尾部 silent completion 是 historicizing 消息，倒扫先命中它 → 不弹）；而豁免
+// 留在集合里的剩余作用只剩把**尾部就是这条**的现场拦掉 —— 13:37 实证（job
+// 955dccb3「娱乐新闻推荐」）：13:37 唤醒 → 13:40:39 落 NoResult，是会话最后一条，
+// 用户原话「我当前的这条定时任务，是最后一条啊？应该展示warning组件啊？」。
+test('「定时任务没跑完也没结果」：尾部是它就上抬，尾部已被正常完成盖住就不抬', () => {
+  const NO_RESULT_COPY = i18nService.t('coworkErrorCronRunNoResult');
+  const SILENT_COPY = i18nService.t('coworkErrorCronSilentCompletion');
+  const turn = () => [
+    cronTurnUser('u1', '每天发一条英语口语对话'),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: NO_RESULT_COPY,
+      metadata: {
+        error: NO_RESULT_COPY,
+        errorKey: CoworkErrorI18nKey.CronRunNoResult,
+        cronJobId: 'fa5805df-3c8b-4c7e-9a1a-000000000000',
+      },
+    }),
+    message({
+      id: 's1',
+      type: 'system',
+      content: SILENT_COPY,
+      metadata: { errorKey: CoworkErrorI18nKey.CronSilentCompletion },
+    }),
+  ];
+
+  // 11-05 现场形状：尾部是 silent completion（历史化消息），倒扫先命中它 → 不弹。
+  expect(resolveActiveCoworkError(turn())).toBeNull();
+
+  // 13:37 现场形状：丢终态那条就是最后一条 → 必须上抬 warning（归「当前执行
+  // 报错」，与 CronRunInterruptedByRestart 同口径）。
+  const [user, noResult, silent] = turn();
+  const latest = resolveActiveCoworkError([user, silent, noResult]);
+  expect(latest).not.toBeNull();
+  expect(latest?.messageId).toBe('e1');
+});
+
 test('收窄这一个 key 之后，其它 cron 失败仍照弹错误条', () => {
   // 对照：同一条会话形状换成「一个投递渠道都没配」的引擎原文（CHANNEL_REQUIRED_RAW）
   // 照样弹 —— 它说的是「这个任务没法跑」，是待办，不是告知。
@@ -928,4 +1248,105 @@ test('收窄这一个 key 之后，其它 cron 失败仍照弹错误条', () => 
 
   expect(result).not.toBeNull();
   expect(result?.title).toBe(i18nService.t('scheduledTasksDeliveryChannelRequired'));
+});
+
+// [附录C#29 回归锁] 2026-10-20 ST-T015：余额用完不该挂「任务执行失败」字样。
+// 4b02b9c4 修复后，错误条的判定应区分「余额证据」与「通用失败」。
+describe('balance error does not carry task failure label (bug #29 regression lock)', () => {
+  test('coworkActivityFailed key is distinct from quota exhaustion key', async () => {
+    const { CoworkErrorI18nKey, isLobsterAIQuotaExhaustedError } = await import(
+      '../../../common/coworkErrorClassify'
+    );
+    // 两个 key 不同——余额不足错误不应命中 coworkActivityFailed 文案。
+    // coworkActivityFailed 是 i18n 原生键（messageDisplayUtils/AgentTaskRow
+    // 直用字符串，不在 CoworkErrorI18nKey 枚举里），故用字面量对照。
+    expect(CoworkErrorI18nKey.InsufficientBalance).not.toBe('coworkActivityFailed');
+    // isLobsterAIQuotaExhaustedError 只认 403 证据文案，不认通用失败文案。
+    expect(isLobsterAIQuotaExhaustedError('当前余额不足，请充值后重试')).toBe(true);
+    expect(isLobsterAIQuotaExhaustedError('任务执行失败')).toBe(false);
+  });
+});
+
+// 2026-11-07 拍板「展示最新的报错」的回归锁（1106 报障「17:30 报了 2 次提示」）：
+// run 丢终态的 conversation-only 告知被背靠背的后续错误取代时不再渲染。
+// 现场（会话 0c3b20f5）：17:20 CronRunNoResult「运行失败没有结果」之后紧跟着
+// 17:30 CronModelPreflightSkipped「模型服务暂时无响应」—— 两条都在对话流里成卡，
+// 用户读到「报了两遍」；拍板收掉旧的、只留最新的。
+//
+// 2026-11-11 CronRunNoResult 移出 CONVERSATION_ONLY_ERROR_KEYS 后，这里的
+// 「旧告知」换用仍在集合内的 CronDeliveryTargetUnavailable 重铸——机制不变，
+// 服务对象换成剩下的告知族；NoResult 背靠背的去重由错误组并卡接手（见
+// resolveStaleConversationOnlyErrorIds 的注释）。
+describe('resolveStaleConversationOnlyErrorIds', () => {
+  const notice = (id: string, ts = 1): CoworkMessage => message({
+    id,
+    type: 'system',
+    content: '本次任务已执行完成，结果未能发送到目标渠道',
+    timestamp: ts,
+    metadata: {
+      error: '本次任务已执行完成，结果未能发送到目标渠道',
+      errorKey: 'coworkErrorCronDeliveryTargetUnavailable',
+    },
+  });
+  const preflightSkipped = (id: string, ts = 2): CoworkMessage => message({
+    id,
+    type: 'system',
+    content: '本轮定时任务未执行：模型服务暂时无响应',
+    timestamp: ts,
+    metadata: {
+      error: '本轮定时任务未执行：模型服务暂时无响应',
+      errorKey: 'coworkErrorCronModelPreflightSkipped',
+      cronJobId: 'job-1',
+    },
+  });
+
+  test('delivery notice followed back-to-back by a later error is superseded (the 1106 shape)', () => {
+    const stale = resolveStaleConversationOnlyErrorIds([notice('old'), preflightSkipped('new')]);
+    expect([...stale]).toEqual(['old']);
+  });
+
+  test('two conversation-only notices back-to-back keep only the newest', () => {
+    const stale = resolveStaleConversationOnlyErrorIds([
+      notice('old-1', 1),
+      notice('old-2', 2),
+    ]);
+    expect([...stale]).toEqual(['old-1']);
+  });
+
+  test('429 error first + rate-limit-exhausted notice second: BOTH stay (2026-10-19 decision)', () => {
+    const rateLimited = message({
+      id: 'rl',
+      type: 'system',
+      content: 'LLM rate limited',
+      timestamp: 1,
+      metadata: { error: 'LLM rate limited', isError: true },
+    });
+    const exhausted = message({
+      id: 'exhausted',
+      type: 'system',
+      content: '限流重试额度用尽',
+      timestamp: 2,
+      metadata: { error: '限流重试额度用尽', errorKey: 'coworkErrorCronRateLimitExhausted' },
+    });
+    const stale = resolveStaleConversationOnlyErrorIds([rateLimited, exhausted]);
+    expect([...stale]).toEqual([]);
+  });
+
+  test('a normal message in between breaks the supersession — history stays visible', () => {
+    const reply = message({ id: 'reply', type: 'assistant', content: '已送达', timestamp: 2 });
+    const stale = resolveStaleConversationOnlyErrorIds([notice('old'), reply, preflightSkipped('new')]);
+    expect([...stale]).toEqual([]);
+  });
+
+  test('a user message (next turn) in between breaks the supersession', () => {
+    const wake = message({ id: 'wake', type: 'user', content: '下一轮唤醒', timestamp: 2 });
+    const stale = resolveStaleConversationOnlyErrorIds([notice('old'), wake, preflightSkipped('new')]);
+    expect([...stale]).toEqual([]);
+  });
+
+  test('empty list and no errors yield an empty set', () => {
+    expect([...resolveStaleConversationOnlyErrorIds([])]).toEqual([]);
+    const normal = message({ id: 'n', type: 'assistant', content: 'ok' });
+    expect([...resolveStaleConversationOnlyErrorIds([normal])]).toEqual([]);
+  });
 });

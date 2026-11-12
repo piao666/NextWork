@@ -54,6 +54,7 @@ import {
   resolveCronAuthSelection,
   loadCronExternalContentRuntime,
   loadCronRecentHistoryRuntime,
+  loadCronWorkspaceMemoryRuntime,
   loadSessionAccessorRuntime,
   resolveCronAgentTurnMessage,
   retireRolledCronSessionMcpRuntime,
@@ -85,6 +86,7 @@ import {
   resolveAgentTimeoutMs,
   resolveAgentWorkspaceDir,
   resolveCronStyleNow,
+  buildCronWeekdayAnchor,
   resolveHookExternalContentSource,
   isThinkingLevelSupported,
   resolveSupportedThinkingLevel,
@@ -510,6 +512,12 @@ export async function prepareCronRunContext(params: {
       });
 
     const { formattedTime, timeLine } = resolveCronStyleNow(runtimeCfg, now);
+    // cron 轮的中文日期星期锚（2026-11-10 客户机实证：qwen3.6-plus 生成科技早报
+    // 把 11 月 10 日周二写成「周一」——英文 Current time 一行不够，模型照抄近史
+    // 块里旧输出标题的「（周一）」）。两张表都给（正表 + 反查表），口径见
+    // current-time.ts 的 buildCronWeekdayAnchor。失败返回 undefined 时原样跳过。
+    const weekdayAnchor = buildCronWeekdayAnchor(runtimeCfg, now);
+    const timeAnchorBlock = weekdayAnchor ? `${timeLine}\n${weekdayAnchor}` : timeLine;
     const originalMessage = resolveCronAgentTurnMessage(input);
     // Current jobs stay detached; a bounded tail preserves context without transcript continuation.
     const currentConversationContext =
@@ -554,9 +562,9 @@ export async function prepareCronRunContext(params: {
         jobId: input.job.id,
         timestamp: formattedTime,
       });
-      commandBody = `${safeContent}\n\n${timeLine}`.trim();
+      commandBody = `${safeContent}\n\n${timeAnchorBlock}`.trim();
     } else {
-      commandBody = `${base}\n${timeLine}`.trim();
+      commandBody = `${base}\n${timeAnchorBlock}`.trim();
     }
     // isolated 的 run 每轮都是全新会话，模型看不到自己上一轮说了什么 —— 「每天给
     // 我 3 个成语」这类任务因此总在重复同一批高频条目。这里把该任务最近几轮真实
@@ -565,9 +573,37 @@ export async function prepareCronRunContext(params: {
     // session:<key> 目标本来就有可读的会话上下文，再塞一份历史只会白占预算。
     if (input.job.sessionTarget === "isolated") {
       const { buildRecentRunHistoryBlock } = await loadCronRecentHistoryRuntime();
-      const recentRuns = buildRecentRunHistoryBlock(input.job.id);
+      const recentRuns = buildRecentRunHistoryBlock(
+        input.job.id,
+        // 手动触发的测试运行：FOOTER 换手动版（解除频率闸，查重规则保留）。
+        input.userInvoked === true,
+      );
       if (recentRuns) {
         commandBody = `${commandBody}\n\n${recentRuns}`;
+      }
+      // 上一段回灌的是「本任务前几轮发出过什么」，数据源是 run history 的 summary ——
+      // 它只会继承前几轮的**结论**，继承不到任何原始素材。周报这类任务因此陷进死循环：
+      // 前几轮都说「系统里没有新增日志」，本轮照抄这个结论，于是永远没有数据。
+      //
+      // 更根本的原因：isolated 轮走的是本文件自己拼的 prompt，引擎的 startup memory
+      // 回灌（auto-reply/reply/startup-context.ts）只挂在「主会话 bare reset」那条链
+      // 上，两条链互不相交 —— 所以 cron 轮从来读不到 agent workspace 里的每日记录，
+      // 模型只能自己去 exec 翻目录，而它拼出来的绝对路径来自历史会话惯性（老 home），
+      // 或者新 home 里那份早已冻结的副本，都不是当前实际在写的那一份。
+      //
+      // 2026-11-06 诊断包现场（run c2351ebb）：17:40 主会话刚产出完整周报，18:00 的
+      // cron 轮 messages=0 / historyTextChars=0，promptChars 只有 1717。
+      //
+      // 这里直接把 workspaceDir/memory 下的当周记录喂进去（窗口与预算见
+      // run-workspace-memory.runtime.ts）。读不到就跳过，不影响任务本身的运行。
+      const { buildWorkspaceMemoryBlock } = await loadCronWorkspaceMemoryRuntime();
+      const workspaceMemory = await buildWorkspaceMemoryBlock({
+        workspaceDir,
+        cfg: cfgWithAgentDefaults,
+        nowMs: now,
+      });
+      if (workspaceMemory) {
+        commandBody = `${commandBody}\n\n${workspaceMemory}`;
       }
     }
     commandBody = appendCronUnattendedRunPreamble(commandBody, {
@@ -579,6 +615,9 @@ export async function prepareCronRunContext(params: {
       // 里带上「消息已成功发送／收件人／发送状态／AI标识」那套回执（2026-10-13
       // 客户机实证，见 appendCronUnattendedRunPreamble 的 announced 段）。
       deliveryAnnounced: deliveryPlan.mode === "announce",
+      // 手动触发的测试运行：前言要求「必须实际执行、不要 NO_REPLY」。只解除
+      // 静默出口，其余纪律（不写文件、不自建任务、不自行外发）全部保留。
+      userInvoked: input.userInvoked === true,
     });
 
     const skillsSnapshot = await resolveCronSkillsSnapshot({

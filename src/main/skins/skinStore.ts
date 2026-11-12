@@ -20,6 +20,7 @@ import {
   parseSkinPresentation,
   type SkinPresentation,
 } from '../../shared/skin/presentation';
+import { transcodeSkinAssetToWebp, SkinAssetTranscodeError } from './skinAssetTranscode';
 import { inspectSkinImage, SkinImageInfo } from './skinImageValidation';
 
 export interface SkinAssetRecord extends SkinImageInfo {
@@ -392,8 +393,22 @@ export class SkinStore {
       throw new SkinStoreError(SkinStoreErrorCode.InvalidAssetDimensions, 'Skin asset dimensions do not satisfy the slot policy');
     }
 
-    const contentHash = createHash('sha256').update(data).digest('hex');
-    const relativePath = expectedRelativeAssetPath(input.skinId, input.slot, contentHash, image.extension);
+    // 统一转码为 WebP（2026-11-06）：生图后端产出的 PNG 背景图普遍 1.5~3.9MB，
+    // renderer 首挂 <SkinBackdrop> 才读盘解码，用户看到「先素面、背景慢慢浮出」。
+    // PNG/JPEG 一律重编码为 WebP（背景 q85、徽记 q90，实测 24.9MB→2.1MB）；
+    // 已是 WebP 的原样落盘。哈希/宽高/格式均按转后字节记录，与落盘文件自洽。
+    let stored: { data: Buffer; image: SkinImageInfo } = { data, image };
+    try {
+      stored = await transcodeSkinAssetToWebp(data, image, input.slot);
+    } catch (error) {
+      if (error instanceof SkinAssetTranscodeError) {
+        throw new SkinStoreError(SkinStoreErrorCode.TranscodeFailed, error.message, error);
+      }
+      throw error;
+    }
+
+    const contentHash = createHash('sha256').update(stored.data).digest('hex');
+    const relativePath = expectedRelativeAssetPath(input.skinId, input.slot, contentHash, stored.image.extension);
     const destinationPath = this.resolveManagedPath(relativePath);
 
     return this.enqueueMutation(async () => {
@@ -415,14 +430,14 @@ export class SkinStore {
         throw new SkinStoreError(SkinStoreErrorCode.ActiveSkinImmutable, 'Deactivate the skin before changing its assets');
       }
 
-      await this.writeContentAddressedAsset(destinationPath, data, contentHash);
+      await this.writeContentAddressedAsset(destinationPath, stored.data, contentHash);
       const timestamp = this.now().toISOString();
       const asset: SkinAssetRecord = {
-        ...image,
+        ...stored.image,
         slot: input.slot,
         relativePath,
         contentHash,
-        byteLength: data.length,
+        byteLength: stored.data.length,
         registeredAt: timestamp,
       };
       skin.assets[input.slot] = asset;

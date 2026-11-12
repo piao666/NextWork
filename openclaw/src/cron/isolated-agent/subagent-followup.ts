@@ -1,4 +1,5 @@
 /** Reads or waits for descendant subagent summaries after isolated cron orchestration. */
+import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
 import { readLatestAssistantReply, waitForAgentRunsToDrain } from "../../agents/run-wait.js";
 import { resolveSubagentCompletionResultText } from "../../agents/subagents/completion/subagent-completion-result.js";
 import { listDescendantRunsForRequester } from "../../agents/subagents/registry/subagent-registry-read.js";
@@ -19,6 +20,18 @@ function resolveCronSubagentTimings() {
     finalReplyGraceMs: fastTestMode ? 50 : 5_000,
     gracePollMs: fastTestMode ? 8 : 200,
   };
+}
+
+// 2026-11-11 (session 7139d8d1 follow-up hardening): terminal-reply capture was raised
+// to 32,768 chars, so this fallback join needs its own bound — 4 descendant replies
+// could otherwise flood the cron announce and get rejected by the outbound channel.
+const CRON_DESCENDANT_FALLBACK_MAX_CHARS = 8_000;
+
+function boundCronDescendantReply(reply: string): string {
+  if (reply.length <= CRON_DESCENDANT_FALLBACK_MAX_CHARS) {
+    return reply;
+  }
+  return `${truncateUtf16Safe(reply, CRON_DESCENDANT_FALLBACK_MAX_CHARS - 1).trimEnd()}…`;
 }
 
 /** Reads completed descendant subagent replies when the orchestrator only emitted interim text. */
@@ -78,9 +91,23 @@ export async function readDescendantSubagentFallbackReply(params: {
     return undefined;
   }
   if (replies.length === 1) {
-    return replies[0];
+    return boundCronDescendantReply(replies[0]!);
   }
-  return replies.join("\n\n");
+  // Keep the most recent replies whole within a bounded total; drop the oldest
+  // first so the latest descendant conclusions survive the cap.
+  const kept: string[] = [];
+  let total = 0;
+  for (const reply of [...replies].reverse()) {
+    if (total + reply.length + 2 > CRON_DESCENDANT_FALLBACK_MAX_CHARS) {
+      break;
+    }
+    kept.unshift(reply);
+    total += reply.length + 2;
+  }
+  if (kept.length === 0) {
+    return boundCronDescendantReply(replies[replies.length - 1]!);
+  }
+  return boundCronDescendantReply(kept.join("\n\n"));
 }
 
 /**

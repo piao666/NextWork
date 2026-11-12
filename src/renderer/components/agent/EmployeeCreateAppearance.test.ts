@@ -48,7 +48,7 @@ describe('employee creation designs', () => {
 
   test('uses the task error glyph consistently for creation hints', () => {
     expect(source).toContain('<EmployeeTaskErrorIcon className="employee-task-error-icon"');
-    expect(skillSelector).toContain('<EmployeeTaskErrorIcon className="employee-task-error-icon"');
+    expect(skillSelector).toContain('<EmployeeHintIcon className="employee-task-error-icon mt-[3px] h-3.5 w-3.5 shrink-0"');
     expect(source).not.toContain('InformationCircleIcon');
     expect(skillSelector).not.toContain('icon-ico_warning');
     expect(declarationsFor([

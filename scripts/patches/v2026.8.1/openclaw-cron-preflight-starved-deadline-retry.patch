@@ -1,0 +1,475 @@
+LobsterAI version-scoped fix for OpenClaw v2026.8.1.
+Treat a doubly starved cron preflight deadline as reachable, retry once with a wider budget, and cache each verdict only as long as it is trustworthy.
+Gateway startup work (state migration, plugin bootstrap, skill filtering) stalls the event loop for minutes: the 2500ms deadline timer fired 5198ms late in the 11-09 field diagnostics and measured startup starvation reached 215s. Neither a 2500ms budget nor the 6000ms retry can survive that, so a timeout is evidence about the event loop rather than about the local endpoint. Both probes overshooting their own budget by more than the fetch-timeout.ts starvation threshold now yields "starved", which callers treat as reachable so the run starts and the runner reports the real model error; the alternative skipped the run and cached "unavailable", fast-failing every sibling job in the same startup window. Starved verdicts cache for 10s, deadline failures for 5s, reachability failures for the full 5 minutes.
+No upstream commit yet: retire when the equivalent upstream fix passes these regressions.
+diff --git a/src/cron/isolated-agent/model-preflight.runtime.test.ts b/src/cron/isolated-agent/model-preflight.runtime.test.ts
+index bed873245..e755fa18c 100644
+--- a/src/cron/isolated-agent/model-preflight.runtime.test.ts
++++ b/src/cron/isolated-agent/model-preflight.runtime.test.ts
+@@ -299,8 +299,9 @@ describe("preflightCronModelProvider", () => {
+   it("reports a nested guarded-fetch deadline separately from endpoint failures", async () => {
+     const timeoutError = new Error("request timed out");
+     timeoutError.name = "TimeoutError";
+-    fetchWithSsrFGuardMock.mockRejectedValueOnce(
+-      new TypeError("fetch failed", { cause: timeoutError }),
++    const guardedDeadline = new TypeError("fetch failed", { cause: timeoutError });
++    fetchWithSsrFGuardMock.mockRejectedValueOnce(guardedDeadline).mockRejectedValueOnce(
++      guardedDeadline,
+     );
+ 
+     const result = await preflightCronModelProvider({
+@@ -324,10 +325,171 @@ describe("preflightCronModelProvider", () => {
+       throw new Error(`expected preflight unavailable, got ${result.status}`);
+     }
+     expect(result.reason).toContain(
+-      "Last error: Local provider preflight exceeded its configured 2500ms deadline | " +
++      "Last error: Local provider preflight exceeded its configured 6000ms deadline | " +
+         "fetch failed | request timed out",
+     );
+     expect(result.reason).not.toContain("ECONNREFUSED");
++    // The deadline retried once under the wider budget before giving up.
++    expect(fetchWithSsrFGuardMock).toHaveBeenCalledTimes(2);
++    expect(fetchWithSsrFGuardMock.mock.calls[0]?.[0]).toMatchObject({ timeoutMs: 2_500 });
++    expect(fetchWithSsrFGuardMock.mock.calls[1]?.[0]).toMatchObject({ timeoutMs: 6_000 });
++  });
++
++  it("recovers when a starved deadline succeeds on the extended retry", async () => {
++    const timeoutError = new Error("request timed out");
++    timeoutError.name = "TimeoutError";
++    fetchWithSsrFGuardMock
++      .mockRejectedValueOnce(new TypeError("fetch failed", { cause: timeoutError }))
++      .mockResolvedValueOnce({
++        response: { status: 200 },
++        release: vi.fn(async () => {}),
++      });
++
++    const result = await preflightCronModelProvider({
++      cfg: {
++        models: {
++          providers: {
++            vllm: {
++              api: "openai-completions",
++              baseUrl: "http://127.0.0.1:47912/v1",
++              models: [],
++            },
++          },
++        },
++      },
++      provider: "vllm",
++      model: "qwen3.7-max",
++    });
++
++    expect(result).toEqual({ status: "available" });
++    expect(fetchWithSsrFGuardMock).toHaveBeenCalledTimes(2);
++    expect(fetchWithSsrFGuardMock.mock.calls[1]?.[0]).toMatchObject({ timeoutMs: 6_000 });
++  });
++
++  it("caches a deadline failure briefly so later runs re-probe instead of fast-failing", async () => {
++    const timeoutError = () => Object.assign(new Error("request timed out"), {
++      name: "TimeoutError",
++    });
++    fetchWithSsrFGuardMock
++      .mockRejectedValueOnce(new TypeError("fetch failed", { cause: timeoutError() }))
++      .mockRejectedValueOnce(new TypeError("fetch failed", { cause: timeoutError() }));
++
++    const cfg = {
++      models: {
++        providers: {
++          vllm: {
++            api: "openai-completions" as const,
++            baseUrl: "http://127.0.0.1:47912/v1",
++            models: [],
++          },
++        },
++      },
++    };
++    const first = await preflightCronModelProvider({
++      cfg,
++      provider: "vllm",
++      model: "qwen3.7-max",
++      nowMs: 1_000,
++    });
++    // Within the short deadline ttl: served from cache, no new probe.
++    const cached = await preflightCronModelProvider({
++      cfg,
++      provider: "vllm",
++      model: "qwen3.7-max",
++      nowMs: 1_000 + 1_000,
++    });
++    expect(first.status).toBe("unavailable");
++    expect(cached.status).toBe("unavailable");
++    if (first.status !== "unavailable" || cached.status !== "unavailable") {
++      throw new Error("expected both preflights unavailable");
++    }
++    expect(first.retryAfterMs).toBe(5_000);
++    expect(cached.retryAfterMs).toBe(5_000);
++    expect(fetchWithSsrFGuardMock).toHaveBeenCalledTimes(2);
++
++    // Past the short ttl the endpoint is probed again rather than reusing the
++    // failure for the full five-minute window.
++    fetchWithSsrFGuardMock.mockResolvedValueOnce({
++      response: { status: 200 },
++      release: vi.fn(async () => {}),
++    });
++    const recovered = await preflightCronModelProvider({
++      cfg,
++      provider: "vllm",
++      model: "qwen3.7-max",
++      nowMs: 1_000 + 5_001,
++    });
++    expect(recovered).toEqual({ status: "available" });
++    expect(fetchWithSsrFGuardMock).toHaveBeenCalledTimes(3);
++  });
++
++  it("treats a doubly starved deadline as reachable so the runner reports the real error", async () => {
++    // Field measurement from the 11-09 diagnostics: a 2500ms deadline timer fired
++    // 5198ms late during gateway startup, and startup starvation reached 215s. The
++    // extended 6000ms budget cannot survive that, so both probes overshooting is
++    // evidence about the event loop, not about the endpoint. Such a run must be
++    // handed to the runner instead of being skipped AND cached as "unavailable".
++    let clockMs = 0;
++    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => clockMs);
++    const starvedDeadline = () =>
++      new TypeError("fetch failed", {
++        cause: Object.assign(new Error("request timed out"), { name: "TimeoutError" }),
++      });
++    fetchWithSsrFGuardMock
++      .mockImplementationOnce(async () => {
++        clockMs += 5_198;
++        throw starvedDeadline();
++      })
++      .mockImplementationOnce(async () => {
++        clockMs += 215_285;
++        throw starvedDeadline();
++      });
++
++    const cfg = {
++      models: {
++        providers: {
++          vllm: {
++            api: "openai-completions" as const,
++            baseUrl: "http://127.0.0.1:42247/v1",
++            models: [],
++          },
++        },
++      },
++    };
++    const first = await preflightCronModelProvider({
++      cfg,
++      provider: "vllm",
++      model: "deepseek-v4.1-flash-1017",
++      nowMs: 1_000,
++    });
++    expect(first).toEqual({ status: "available" });
++    expect(fetchWithSsrFGuardMock).toHaveBeenCalledTimes(2);
++
++    // The starved verdict is cached briefly, and while it is cached sibling jobs
++    // in the same startup window also run instead of fast-failing.
++    const cached = await preflightCronModelProvider({
++      cfg,
++      provider: "vllm",
++      model: "deepseek-v4.1-flash-1017",
++      nowMs: 1_000 + 9_999,
++    });
++    expect(cached).toEqual({ status: "available" });
++    expect(fetchWithSsrFGuardMock).toHaveBeenCalledTimes(2);
++
++    // Past the short ttl the endpoint is probed again rather than being presumed
++    // healthy for the full five-minute window.
++    fetchWithSsrFGuardMock.mockRejectedValueOnce(
++      Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }),
++    );
++    const reprobed = await preflightCronModelProvider({
++      cfg,
++      provider: "vllm",
++      model: "deepseek-v4.1-flash-1017",
++      nowMs: 1_000 + 10_001,
++    });
++    expect(reprobed.status).toBe("unavailable");
++    expect(fetchWithSsrFGuardMock).toHaveBeenCalledTimes(3);
++    nowSpy.mockRestore();
+   });
+ 
+   it("preserves nested abort details without classifying a generic abort as timeout", async () => {
+diff --git a/src/cron/isolated-agent/model-preflight.runtime.ts b/src/cron/isolated-agent/model-preflight.runtime.ts
+index 358f25c92..30a834d05 100644
+--- a/src/cron/isolated-agent/model-preflight.runtime.ts
++++ b/src/cron/isolated-agent/model-preflight.runtime.ts
+@@ -8,9 +8,31 @@ import type { OpenClawConfig } from "../../config/types.openclaw.js";
+ import { formatErrorMessageWithCode } from "../../infra/errors.js";
+ import { fetchWithSsrFGuard } from "../../infra/net/fetch-guard.js";
+ import type { SsrFPolicy } from "../../infra/net/ssrf.js";
++import { logDebug } from "../../logger.js";
+ 
+ const PREFLIGHT_CACHE_TTL_MS = 5 * 60_000;
+ const PREFLIGHT_TIMEOUT_MS = 2_500;
++// A starved deadline timer retries once with a wider budget before the local
++// provider is declared unavailable. Concurrent cron startup work (skill
++// filtering, config sync) can push a 2.5s timer several seconds late while the
++// endpoint itself answers immediately.
++const PREFLIGHT_TIMEOUT_RETRY_MS = 6_000;
++// Deadline failures are transient event-loop pressure inside the gateway, not a
++// dead endpoint, so they must not poison the endpoint for the full 5-minute
++// window: every later scheduled run in that window would fast-fail without a
++// probe. Reachability failures (connection refused et al.) stay cached.
++const PREFLIGHT_TIMEOUT_CACHE_TTL_MS = 5_000;
++// Gateway startup can stall the event loop for minutes (config sync, legacy
++// state migration, plugin bootstrap). When it does, the deadline timer fires
++// far past its budget too, so a timeout says nothing about the local endpoint:
++// measured startup starvation in the field reached 215s against a 2.5s budget.
++// Raising the budget cannot fix that. Both probes being starved therefore
++// yields "unknown", which is treated as reachable so the occurrence runs and
++// reports the real model error — instead of skipping it and caching a verdict
++// that fast-fails every sibling job in the same startup window. The starvation
++// threshold matches utils/fetch-timeout.ts:
++// timerDelayMs >= Math.max(1000, timeoutMs * 0.5).
++const PREFLIGHT_STARVED_CACHE_TTL_MS = 10_000;
+ const MAX_PREFLIGHT_ERROR_CAUSE_DEPTH = 8;
+ const MAX_PREFLIGHT_ERROR_CHARS = 1_000;
+ 
+@@ -30,14 +52,28 @@ export type CronModelProviderPreflightResult =
+ 
+ type EndpointPreflightResult =
+   | { status: "available" }
++  /**
++   * Both probes overshot their deadlines by more than the starvation threshold,
++   * so the endpoint's health is unknown rather than proven bad. Callers treat it
++   * as reachable: the run starts and the runner reports the real model error.
++   */
++  | { status: "starved" }
+   | {
+       status: "unavailable";
+       error: unknown;
++      /** Budget the failing probe ran under; widths differ on the retry path. */
++      timeoutMs: number;
+     };
+ 
++/** Outcome of one reachability probe, including how late its own deadline fired. */
++type EndpointProbeOutcome =
++  | { status: "reachable"; elapsedMs: number }
++  | { status: "failed"; error: unknown; elapsedMs: number; timeoutMs: number };
++
+ type CachedEndpointPreflightResult = {
+   checkedAtMs: number;
+   result: EndpointPreflightResult;
++  ttlMs: number;
+ };
+ 
+ const preflightCache = new Map<string, CachedEndpointPreflightResult>();
+@@ -123,14 +159,17 @@ function collectPreflightErrorCauseChain(error: unknown): unknown[] {
+   return chain;
+ }
+ 
+-function formatPreflightError(error: unknown): string {
+-  const causeChain = collectPreflightErrorCauseChain(error);
+-  const causeDetails = formatErrorMessageWithCode(error);
++function isPreflightDeadlineError(error: unknown): boolean {
+   // fetchWithSsrFGuard propagates only its owned deadline as TimeoutError.
+-  const classified = causeChain.some(
++  return collectPreflightErrorCauseChain(error).some(
+     (candidate) => readErrorProperty(candidate, "name") === "TimeoutError",
+-  )
+-    ? `Local provider preflight exceeded its configured ${PREFLIGHT_TIMEOUT_MS}ms deadline | ${causeDetails}`
++  );
++}
++
++function formatPreflightError(error: unknown, timeoutMs: number): string {
++  const causeDetails = formatErrorMessageWithCode(error);
++  const classified = isPreflightDeadlineError(error)
++    ? `Local provider preflight exceeded its configured ${timeoutMs}ms deadline | ${causeDetails}`
+     : causeDetails;
+   return classified.length <= MAX_PREFLIGHT_ERROR_CHARS
+     ? classified
+@@ -142,11 +181,12 @@ function formatUnavailableReason(params: {
+   model: string;
+   baseUrl: string;
+   error: unknown;
++  timeoutMs: number;
+ }): string {
+   return [
+     `This automation uses ${params.provider}/${params.model} but the local provider preflight failed at ${params.baseUrl}.`,
+     `The candidate is unavailable for this run; OpenClaw will retry its provider preflight on a later scheduled run.`,
+-    `Last error: ${formatPreflightError(params.error)}`,
++    `Last error: ${formatPreflightError(params.error, params.timeoutMs)}`,
+   ].join(" ");
+ }
+ 
+@@ -155,18 +195,21 @@ function buildUnavailableResult(params: {
+   model: string;
+   baseUrl: string;
+   error: unknown;
++  timeoutMs: number;
++  ttlMs: number;
+ }): CronModelProviderPreflightResult {
+   return {
+     status: "unavailable",
+     provider: params.provider,
+     model: params.model,
+     baseUrl: params.baseUrl,
+-    retryAfterMs: PREFLIGHT_CACHE_TTL_MS,
++    retryAfterMs: params.ttlMs,
+     reason: formatUnavailableReason({
+       provider: params.provider,
+       model: params.model,
+       baseUrl: params.baseUrl,
+       error: params.error,
++      timeoutMs: params.timeoutMs,
+     }),
+   };
+ }
+@@ -174,29 +217,52 @@ function buildUnavailableResult(params: {
+ async function probeLocalProviderEndpoint(params: {
+   api: PreflightApi;
+   baseUrl: string;
+-}): Promise<void> {
+-  const { response, release } = await fetchWithSsrFGuard({
+-    url: buildProbeUrl(params.api, params.baseUrl),
+-    init: { method: "GET" },
+-    policy: buildLocalProviderSsrFPolicy(params.baseUrl),
+-    timeoutMs: PREFLIGHT_TIMEOUT_MS,
+-    auditContext: "cron-model-provider-preflight",
+-  });
++  timeoutMs: number;
++}): Promise<EndpointProbeOutcome> {
++  const startedAtMs = Date.now();
+   try {
+-    // Any HTTP response means the local endpoint is alive. Auth/model errors
+-    // still belong to the normal model runner where fallback and diagnostics
+-    // have the full provider context.
+-    void response.status;
+-  } finally {
+-    // Captured responses can tee their body, so awaiting branch cancellation
+-    // would hang the cron probe; start cancellation before closing the agent.
+-    if (!response.bodyUsed) {
+-      void response.body?.cancel().catch(() => undefined);
++    const { response, release } = await fetchWithSsrFGuard({
++      url: buildProbeUrl(params.api, params.baseUrl),
++      init: { method: "GET" },
++      policy: buildLocalProviderSsrFPolicy(params.baseUrl),
++      timeoutMs: params.timeoutMs,
++      auditContext: "cron-model-provider-preflight",
++    });
++    try {
++      // Any HTTP response means the local endpoint is alive. Auth/model errors
++      // still belong to the normal model runner where fallback and diagnostics
++      // have the full provider context.
++      void response.status;
++    } finally {
++      // Captured responses can tee their body, so awaiting branch cancellation
++      // would hang the cron probe; start cancellation before closing the agent.
++      if (!response.bodyUsed) {
++        void response.body?.cancel().catch(() => undefined);
++      }
++      await release();
+     }
+-    await release();
++    return { status: "reachable", elapsedMs: Math.max(0, Date.now() - startedAtMs) };
++  } catch (error) {
++    return {
++      status: "failed",
++      error,
++      elapsedMs: Math.max(0, Date.now() - startedAtMs),
++      timeoutMs: params.timeoutMs,
++    };
+   }
+ }
+ 
++/**
++ * Reports whether the probe's deadline timer itself slipped, which means the
++ * gateway event loop stalled rather than the endpoint staying silent. Same
++ * threshold as utils/fetch-timeout.ts so operators see one definition of
++ * starvation across the engine.
++ */
++function isStarvedProbeDeadline(outcome: { elapsedMs: number; timeoutMs: number }): boolean {
++  const timerDelayMs = outcome.elapsedMs - outcome.timeoutMs;
++  return timerDelayMs >= Math.max(1_000, outcome.timeoutMs * 0.5);
++}
++
+ /** Checks local model-provider reachability before a scheduled cron run starts. */
+ export async function preflightCronModelProvider(params: {
+   cfg: OpenClawConfig;
+@@ -219,10 +285,10 @@ export async function preflightCronModelProvider(params: {
+   const nowMs = params.nowMs ?? Date.now();
+   const cacheKey = `${api}\0${baseUrl}`;
+   const cached = preflightCache.get(cacheKey);
+-  if (cached && nowMs - cached.checkedAtMs < PREFLIGHT_CACHE_TTL_MS) {
++  if (cached && nowMs - cached.checkedAtMs < cached.ttlMs) {
+     // Cache by endpoint, not model: this probe only verifies local server
+     // reachability, while model availability is handled by the runner.
+-    if (cached.result.status === "available") {
++    if (cached.result.status === "available" || cached.result.status === "starved") {
+       return { status: "available" };
+     }
+     return buildUnavailableResult({
+@@ -230,18 +296,56 @@ export async function preflightCronModelProvider(params: {
+       model: params.model,
+       baseUrl,
+       error: cached.result.error,
++      timeoutMs: cached.result.timeoutMs,
++      ttlMs: cached.ttlMs,
+     });
+   }
+ 
+   let result: EndpointPreflightResult;
+-  try {
+-    await probeLocalProviderEndpoint({ api, baseUrl });
++  const first = await probeLocalProviderEndpoint({
++    api,
++    baseUrl,
++    timeoutMs: PREFLIGHT_TIMEOUT_MS,
++  });
++  if (first.status === "reachable") {
+     result = { status: "available" };
+-  } catch (error) {
+-    result = { status: "unavailable", error };
++  } else if (!isPreflightDeadlineError(first.error)) {
++    // Connection refused and friends are real endpoint verdicts; keep them.
++    result = { status: "unavailable", error: first.error, timeoutMs: PREFLIGHT_TIMEOUT_MS };
++  } else {
++    // The deadline timer itself can be starved by gateway startup work while
++    // the endpoint is healthy; retry once with a wider budget before failing.
++    logDebug(
++      `cron model preflight deadline reached after ${first.elapsedMs}ms (budget ${first.timeoutMs}ms); retrying with an extended ${PREFLIGHT_TIMEOUT_RETRY_MS}ms budget at ${buildProbeUrl(api, baseUrl)}`,
++    );
++    const retry = await probeLocalProviderEndpoint({
++      api,
++      baseUrl,
++      timeoutMs: PREFLIGHT_TIMEOUT_RETRY_MS,
++    });
++    if (retry.status === "reachable") {
++      result = { status: "available" };
++    } else if (isPreflightDeadlineError(retry.error) && isStarvedProbeDeadline(retry)) {
++      // The wider budget was overshot by more than the starvation threshold as
++      // well: the gateway event loop, not the endpoint, is what is unavailable.
++      // Skipping the run here would bury the real model error behind a health
++      // verdict every sibling job in this startup window would then inherit.
++      result = { status: "starved" };
++      logDebug(
++        `cron model preflight deadline starved at ${buildProbeUrl(api, baseUrl)} on retry (elapsed ${retry.elapsedMs}ms for a ${retry.timeoutMs}ms budget); treating the endpoint as reachable for this run`,
++      );
++    } else {
++      result = { status: "unavailable", error: retry.error, timeoutMs: PREFLIGHT_TIMEOUT_RETRY_MS };
++    }
+   }
+-  preflightCache.set(cacheKey, { checkedAtMs: nowMs, result });
+-  if (result.status === "available") {
++  const ttlMs =
++    result.status === "starved"
++      ? PREFLIGHT_STARVED_CACHE_TTL_MS
++      : result.status === "unavailable" && isPreflightDeadlineError(result.error)
++        ? PREFLIGHT_TIMEOUT_CACHE_TTL_MS
++        : PREFLIGHT_CACHE_TTL_MS;
++  preflightCache.set(cacheKey, { checkedAtMs: nowMs, result, ttlMs });
++  if (result.status === "available" || result.status === "starved") {
+     return { status: "available" };
+   }
+   return buildUnavailableResult({
+@@ -249,6 +353,8 @@ export async function preflightCronModelProvider(params: {
+     model: params.model,
+     baseUrl,
+     error: result.error,
++    timeoutMs: result.timeoutMs,
++    ttlMs,
+   });
+ }
+ 

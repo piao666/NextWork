@@ -94,6 +94,8 @@ export async function runCronIsolatedAgentTurn(params: {
   agentId?: string;
   lane?: string;
   executionIdentity?: import("../service/state.js").CronExecutionIdentityAdmission;
+  /** 用户手动触发的测试运行：传给 prepare 层解除频率静默闸（见 run-prepare.ts）。 */
+  userInvoked?: boolean;
 }): Promise<RunCronAgentTurnResult> {
   const admittedLifecycleGeneration = getAgentEventLifecycleGeneration();
   const upstreamAbortSignal = params.abortSignal ?? params.signal;

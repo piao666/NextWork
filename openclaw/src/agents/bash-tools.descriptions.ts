@@ -44,7 +44,7 @@ export function describeExecTool(params?: {
   }
   const lines: string[] = [base];
   lines.push(
-    "IMPORTANT (Windows): Run executables directly; do NOT wrap commands in `cmd /c`, `powershell -Command`, `& ` prefix, or WSL. Use backslash paths (C:\\path), not forward slashes. Use short executable names (e.g. `node`, `python3`) instead of full paths.",
+    "IMPORTANT (Windows): Commands execute in PowerShell (not cmd.exe). Do NOT wrap commands in `cmd /c`, `powershell -Command`, `& ` prefix, or WSL. Use backslash paths (C:\\path), not forward slashes. Use short executable names (e.g. `node`, `python3`) instead of full paths. Avoid cmd-only syntax such as `dir /b`, `type file`, `copy a b` — PowerShell parses `/b` as a path argument (observed failure: `dir /b \"E:\\path\\*.png\"` → `找不到路径\"E:\\b\"`); use PowerShell equivalents (Get-ChildItem, Get-Content, Copy-Item).",
   );
   try {
     const approvalsFile = loadExecApprovals();

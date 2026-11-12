@@ -1,15 +1,14 @@
+import Database from 'better-sqlite3';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import Database from 'better-sqlite3';
 
+import type { LegacyCronMigrationRunner } from './openclawCronLegacyMigration';
 import {
   adoptLegacyOpenClawHome,
   LegacyHomeAdoptionStatus,
 } from './openclawLegacyHomeAdoption';
-import type { LegacyCronMigrationRunner } from './openclawCronLegacyMigration';
 
 const MARKER = '.adopted-from-legacy-home.json';
 const DB_RELATIVE = path.join('state', 'state', 'openclaw.sqlite');
@@ -409,6 +408,50 @@ describe('adoptLegacyOpenClawHome', () => {
     expect(fs.existsSync(path.join(newWorkspaceState, 'workspace-state.json'))).toBe(false);
   });
 
+  // Regression for 2026-11-06 (diagnostic bundle c2351ebb). Adoption copies
+  // `state/workspace-*` once, and the marker then short-circuits every later
+  // boot — so daily notes the agent kept writing to the OLD home never arrived.
+  // The new home's memory froze on 2026-10-09 and every weekly report job read
+  // that frozen copy and reported "no logs", while the interactive session two
+  // hours earlier produced a full report from the old home's files.
+  it('carries over daily memory written to the legacy home after adoption ran', async () => {
+    const userData = path.join(tempRoot, 'memory-after-adoption');
+    const legacy = legacyHome(userData);
+    const legacyMemory = path.join(legacy, 'state', 'workspace-main', 'memory');
+    fs.mkdirSync(legacyMemory, { recursive: true });
+    fs.writeFileSync(path.join(legacyMemory, '2026-10-08.md'), '十月八日', 'utf8');
+
+    const first = await adoptLegacyOpenClawHome({
+      userDataPath: userData,
+      newHomeDir: newHome(userData),
+      runtimeRoot: tempRoot,
+      electronNodeRuntimePath: process.execPath,
+      env: {},
+    });
+    expect(first.status).toBe(LegacyHomeAdoptionStatus.Adopted);
+
+    // Post-adoption writes: a new day, plus a same-day note whose new-home copy
+    // is already non-empty and must NOT be replaced.
+    fs.writeFileSync(path.join(legacyMemory, '2026-11-06.md'), '十一月六日', 'utf8');
+    fs.writeFileSync(path.join(legacyMemory, '2026-10-08.md'), '老 home 后来改过', 'utf8');
+
+    const second = await adoptLegacyOpenClawHome({
+      userDataPath: userData,
+      newHomeDir: newHome(userData),
+      runtimeRoot: tempRoot,
+      electronNodeRuntimePath: process.execPath,
+      env: {},
+    });
+    // Already adopted, so the marker still short-circuits the main flow — the
+    // memory sync has to have run ahead of that check to have any effect.
+    expect(second.status).toBe(LegacyHomeAdoptionStatus.NotNeeded);
+
+    const newMemory = path.join(newHome(userData), 'state', 'workspace-main', 'memory');
+    expect(fs.readFileSync(path.join(newMemory, '2026-11-06.md'), 'utf8')).toBe('十一月六日');
+    // Additive only: the existing destination wins.
+    expect(fs.readFileSync(path.join(newMemory, '2026-10-08.md'), 'utf8')).toBe('十月八日');
+  });
+
   // Regression for 2026-10-16. On a machine that upgraded across the ledger
   // handover, the runs made before `task_runs` was being written survived only
   // in `cron_run_receipts`, and `cron.runs` reads `task_runs` — so the run
@@ -540,8 +583,16 @@ describe('adoptLegacyOpenClawHome', () => {
     const check = new Database(newDbPath(userData), { readonly: true });
     try {
       const rows = check
-        .prepare("SELECT task_id, status, label, detail_json FROM task_runs WHERE runtime = 'cron' ORDER BY ended_at")
-        .all() as Array<{ task_id: string; status: string; label: string; detail_json: string }>;
+        .prepare(
+          "SELECT task_id, status, label, detail_json, cleanup_after FROM task_runs WHERE runtime = 'cron' ORDER BY ended_at",
+        )
+        .all() as Array<{
+          task_id: string;
+          status: string;
+          label: string;
+          detail_json: string;
+          cleanup_after: number | null;
+        }>;
       // 2 pre-existing + 3 reconstructed: the live lease and the two receipts
       // already present in another form stay out.
       expect(rows).toHaveLength(5);
@@ -551,6 +602,18 @@ describe('adoptLegacyOpenClawHome', () => {
       expect(byId.get('cron-runlog-import:job-heartbeat:1700000230000:1')?.status).toBe('failed');
       // The job name, so the row is identifiable in the history pane.
       expect(byId.get('cron-runlog-import:job-heartbeat:1700000030000:1')?.label).toBe('每日古诗');
+      // [P-22 回归锁] b6e22c8f：回填行必须写远期 cleanup_after（4102444800000 = 2100-01-01），
+      // 否则引擎 7 天保留清扫会把用户运行历史再次清掉（2026-10-16 事故）。只锁三条
+      // 本次回填重建的行；1700000530500:1 是回填前已存在的行，不在此判据内。
+      expect(byId.get('cron-runlog-import:job-heartbeat:1700000030000:1')?.cleanup_after).toBe(
+        4102444800000,
+      );
+      expect(byId.get('cron-runlog-import:job-heartbeat:1700000130000:1')?.cleanup_after).toBe(
+        4102444800000,
+      );
+      expect(byId.get('cron-runlog-import:job-heartbeat:1700000230000:1')?.cleanup_after).toBe(
+        4102444800000,
+      );
       // Only the three genuinely missing runs came back, and the exact id set
       // proves it: a row reconstructed for the live lease, the natively-written
       // run or the hand-repaired one would show up here under a timestamp of

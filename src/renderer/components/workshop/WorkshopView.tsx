@@ -82,32 +82,31 @@
  *      「只收口提案三个动作」），它们仍走 `explainFailure` → 兜底句那条老路。
  *      所以在这几路上看到「操作未完成，请稍后重试」是**预期内的**，别再当 bug 查。
  */
-import {
-  CheckIcon,
-  ChevronDownIcon,
-} from '@heroicons/react/24/outline';
+import { ChevronDownIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
 import { OpenClawEnginePhase } from '../../../shared/openclawEngine/constants';
 import {
+  formatScanIntervalDays,
   SKILL_PROPOSAL_REVISION_CHANGED_CODE,
   SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS,
-  formatScanIntervalDays,
   type SkillHistoryScanResult,
   type SkillProposalInspectResult,
   type SkillProposalManifestEntry,
   type SkillWorkshopSettings,
 } from '../../../shared/skills/workshop';
 import { coworkService } from '../../services/cowork';
+import { i18nService } from '../../services/i18n';
 import { skillService } from '../../services/skill';
+import { useAutoHideScrollbar } from '../agent/useAutoHideScrollbar';
 import Toast from '../common/Toast';
 import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 import AdjustProposalDialog from './AdjustProposalDialog';
 import ProposalBoard from './ProposalBoard';
 import ProposalList from './ProposalList';
-import { BOARD_CARD_COLUMN_CLASS, countEvolvedSkills, countPending, dedupeProposals, displayProposalTitle, proposalDescriptionTranslationEntry } from './proposalView';
+import { BOARD_CARD_COLUMN_CLASS, countEvolvedSkills, countPending, dedupeProposals, displayProposalSkillName, displayProposalTitle, proposalDescriptionTranslationEntry } from './proposalView';
 
 interface WorkshopViewProps {
   /**
@@ -330,6 +329,28 @@ const fetchProposalsShared = () => {
 };
 
 /**
+ * 空结果能不能覆盖已有快照（2026-11-07 修「切个 tab 回来待处理数据就没了」）。
+ *
+ * 现场：关掉自主进化 switch → 切到别的 tab → 再进工坊，**本来待审核的提案整片消失**，
+ * 已审阅统计也归零。三样一起空，说明不是业务状态变了，而是**读到的数据本身是空的**。
+ * 引擎侧确实存在这种空读（同一个 agent 按 workspaceDir+storePath 分片，解析到另一套
+ * home / 骨架库时 list 就是空数组；`historyStatus` 同理，见 history-scan-state.ts 的
+ * `historyScanStateKey`）。
+ *
+ * 此时如果照旧把 `[]` 写进 localStorage，**这次空读就被固化成本地快照**——之后每次
+ * 进页面都先瞬开一个空列表，等引擎回来才可能恢复（而用户看到的是「数据没了」）。
+ *
+ * 所以口径改成：**空结果不改写持久化快照**（内存里照旧生效、界面如实显示空，
+ * 只是不让它在下次启动时继续占位）。真有提案被处理完的情况也不受影响：下一次
+ * 非空结果会把它写回去；确实长期为空的库，旧的几条占位最坏也只是瞬开一下就被
+ * 后台校准抹掉，比「整片数据假性消失」轻。
+ */
+const canReplaceListCache = (
+  prev: SkillProposalManifestEntry[] | null,
+  next: SkillProposalManifestEntry[],
+): boolean => next.length > 0 || !prev || prev.length === 0;
+
+/**
  * 后台预热提案列表（App 启动 / 引擎 running 时调，见 App.tsx 的 engine status 回调）：
  * 只拉数据进缓存，**不碰任何 React 状态**——等用户真打开工坊时 loadList 从缓存瞬开。
  * 引擎没就绪（engineNotReady / 异常）返回 false，调用方可择机重试。fire-and-forget，别 await 它。
@@ -338,10 +359,13 @@ export const prefetchWorkshopList = async (): Promise<boolean> => {
   try {
     const response = await fetchProposalsShared();
     if (!response?.success || !response.data) return false;
+    // 结构不对（没有 proposals 数组）**按失败处理**，不要兜成空列表 —— 见 loadList 里的长注释。
+    if (!Array.isArray(response.data.proposals)) return false;
     // 去重见 proposalView.dedupeProposals：引擎会攒同技能重复提案，缓存与界面
     // 都只存去重后的（每技能每状态一条最新）。
-    const next = dedupeProposals(response.data.proposals ?? []);
+    const next = dedupeProposals(response.data.proposals);
     const prev = workshopListCache.get();
+    if (!canReplaceListCache(prev, next)) return true;
     if (!prev || workshopListCache.differs(prev, next)) workshopListCache.set(next);
     return true;
   } catch {
@@ -474,6 +498,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
   updateBadge,
 }) => {
   const isWindows = window.electron?.platform === 'win32';
+  const handleScrollCapture = useAutoHideScrollbar();
   // 引擎拉回来的提案列表。
   const [proposals, setProposals] = useState<SkillProposalManifestEntry[]>([]);
   const [listLoading, setListLoading] = useState(false);
@@ -484,6 +509,14 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
   const [detailError, setDetailError] = useState<string | null>(null);
 
   const [history, setHistory] = useState<SkillHistoryScanResult | null>(null);
+  /**
+   * 【2026-11-07】`history` 的同步副本，只给 `loadHistory` 读。
+   *
+   * `loadHistory` 是 `useCallback(..., [])`（挂载 effect / 扫描完成订阅都拿它当稳定引用），
+   * 闭包里拿到的 `history` 永远是首次渲染那份 `null` —— 直接读会永远判成「之前没有数据」，
+   * 「空分片不覆盖非空统计」那层保护就等于没写。改用 ref 绕开闭包快照。
+   */
+  const historyRef = useRef<SkillHistoryScanResult | null>(null);
   const [settings, setSettings] = useState<SkillWorkshopSettings | null>(null);
 
   const [activeTab, setActiveTab] = useState<WorkshopTabKey>('pending');
@@ -588,7 +621,18 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
     setToastDuration(duration ?? 2000);
   };
 
-  const loadList = useCallback(async (): Promise<SkillProposalManifestEntry[]> => {
+  const loadList = useCallback(async (
+    /**
+     * 【2026-11-07】是否允许**空结果抹掉已有列表**（默认不允许，见 canReplaceListCache）。
+     * 只在用户点列表上的「刷新」时为 true —— 那是人的明确意图，空就该空。
+     * 挂载 / 后台校准 / 扫描完成广播这些自动路径一律 false：那条空读更可能是
+     * 引擎解析到了另一套 workspace/storePath（`history-scan-state.ts` 按
+     * `agentId + workspaceDir + storePath` 分片，同一个 agent 会有多份统计），
+     * 而不是提案真的被删干净了（提案表没有删除路径，只有状态跃迁）。
+     */
+    options?: { allowEmpty?: boolean },
+  ): Promise<SkillProposalManifestEntry[]> => {
+    const allowEmpty = options?.allowEmpty === true;
     setListLoading(true);
     setListError(null);
     // 缓存命中：先瞬开（零等待），再后台校准——数据回来了有 diff 才 setState，
@@ -618,9 +662,24 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
         }
         return cached ?? [];
       }
+      // 【2026-11-07】结构不对时**按失败处理**：原写法 `response.data?.proposals ?? []`
+      // 会把「引擎给了个没有 proposals 字段的壳」当成「一条提案都没有」，直接洗掉列表
+      // 与缓存。现在只有真的是数组才继续。
+      if (!Array.isArray(response.data?.proposals)) {
+        console.warn('[WorkshopView] list response has no proposals array (keeping current state):', response.data);
+        if (!cached) setListError('加载提案失败');
+        return cached ?? [];
+      }
       // 去重口径与 prefetch 一致：界面与缓存都不见引擎攒出来的同技能重复条目。
-      const next = dedupeProposals(response.data?.proposals ?? []);
-      workshopListCache.set(next);
+      const next = dedupeProposals(response.data.proposals);
+      // 【2026-11-07】空结果不回写快照，也不抹掉屏幕上已有的列表（详见 canReplaceListCache）。
+      if (!allowEmpty && !canReplaceListCache(cached, next)) {
+        console.warn('[WorkshopView] list came back empty while a non-empty snapshot exists (ignored):', cached?.length);
+        return cached ?? [];
+      }
+      // `allowEmpty`（用户点重试、明确要重拉）时空结果也一并写快照，否则会出现
+      // 「屏幕已经空了、localStorage 里还留着旧列表」——下次进页面又从旧快照瞬开。
+      if (allowEmpty || canReplaceListCache(cached, next)) workshopListCache.set(next);
       if (!cached || workshopListCache.differs(cached, next)) setProposals(next);
       return next;
     } catch (error) {
@@ -663,12 +722,50 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
     [],
   );
 
+  /**
+   * 【2026-11-07】两个「辅助信息」加载器不再**静默失败**。
+   *
+   * 原来的 `catch {}` 让「引擎没就绪 / 网关超时」与「真的扫描过 0 个会话」在界面上
+   * 长得一模一样：`history` 停在 null，hero 的统计胶囊 `history?.reviewedSessions ?? 0`
+   * 就显示 **0**；`settings` 停在 null，`autonomousOn` 落到 false，于是开关画成「关」、
+   * 周期下拉整块不渲染（`{autonomousOn && ...}`）。用户切个 tab 回来看到的就是
+   * 「开关自己关了 + 周期没了 + 已审阅归零」，而库里其实一行都没变。
+   *
+   * 现在：失败**保留上一次的值**（不清空），只留一条 warn。首次就失败时仍是 null，
+   * 界面按「未加载」处理——统计胶囊显示 `--` 而不是 `0`（见下面的 statValue）。
+   */
   const loadHistory = useCallback(async () => {
     try {
       const response = await window.electron.skillWorkshop.historyStatus();
-      if (response?.success && response.data) setHistory(response.data);
-    } catch {
-      // 历史扫描状态是辅助信息，拿不到就不显示统计，不阻断主流程。
+      if (!response?.success || !response.data) {
+        console.warn('[WorkshopView] historyStatus failed (keeping previous):', response?.error);
+        return;
+      }
+      // 【2026-11-07】「疑似另一套分片的空统计」不覆盖已有数据。
+      //
+      // 引擎侧扫描状态的 key 是 `${agentId}:sha256(agentId + workspaceDir + storePath)`
+      // （openclaw/src/skills/workshop/history-scan-state.ts），**同一个 agent 换一套
+      // workspace / store 就是另一份独立统计**（真机库里同一个 agent 有 13 个分片，
+      // 只有一条有非零数据）。引擎解析到别的分片时，这里拿到的是
+      // `hasScanned:false + reviewedSessions:0` 的全新空态。
+      //
+      // 空态覆盖非空态 = 用户看到的「已审阅数据没了」。反过来保留旧值最坏只是多显示
+      // 一次陈旧数字（下一次真扫描完成会广播事件、重新拉一遍），代价小得多。
+      const prev = historyRef.current;
+      const incomingLooksEmpty = !response.data.hasScanned && response.data.reviewedSessions === 0;
+      if (incomingLooksEmpty && prev && (prev.hasScanned || prev.reviewedSessions > 0)) {
+        console.warn(
+          '[WorkshopView] historyStatus returned an empty shard while previous stats exist (ignored):',
+          { previous: prev.reviewedSessions },
+        );
+        return;
+      }
+      // ref 与 state 同步写：`loadHistory` 是空依赖的 useCallback，下一次调用读不到
+      // 上一轮 setState 后的闭包值，只能靠 ref（见 historyRef 声明处）。
+      historyRef.current = response.data;
+      setHistory(response.data);
+    } catch (error) {
+      console.warn('[WorkshopView] historyStatus threw (keeping previous):', error);
     }
   }, []);
 
@@ -679,11 +776,14 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
         setSettings(response.data);
         // 引擎侧当前已同步的开关值——防抖提交靠它判断「拨回原值就不用发」。
         autonomousSyncedRef.current = response.data.autonomousEnabled;
+        return;
       }
-    } catch {
-      // 同上，开关读不到就保持未加载态。
+      // 读不到就保持上一次的值（首次为 null ⇒ 开关禁用 + 周期下拉不渲染，如实反映
+      // 「配置没读到」，而不是谎报「已关闭」）。
+      console.warn('[WorkshopView] getSettings failed (keeping previous):', response?.error);
+    } catch (error) {
+      console.warn('[WorkshopView] getSettings threw (keeping previous):', error);
     }
-     
   }, []);
 
   // 作为主视图挂载时拉一次数据。切到别的视图时本组件会卸载，回来重新拉，
@@ -1270,11 +1370,11 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
       notify('当前修改任务正在执行中，请等修改完成后再操作', 'info', 3000);
       return;
     }
-    setSubmittingRevision(true);
     // 【2026-10-28 用户定案】「点下去就弹『技能已修改！』，失败不再弹第二条」
     // —— 与 `runWriteAction` 同一口径（那边注释写了完整理由）。所以这句必须放在
     // **任何 await 之前**：一旦等 `ensureDetail` / 建会话回来，就成了「有时弹有时不弹」。
     notify('技能已修改！', 'success');
+    setSubmittingRevision(true);
     try {
       const detail = await ensureDetail(target.id);
       const revisionHash = detail?.revisionHash;
@@ -1321,7 +1421,6 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
       // 一 `setMainView('cowork')` 本组件当场卸载，那个 toast 连渲染的机会都没有。
       // 用户原话：「我这块 message，弹出人家看不到」。现在 `handleResolveRevisionSession`
       // 只建会话、只 `setCurrentSession`，**不动 mainView**。
-      // ⚠️ 2026-10-28 起这句提示已上移到函数开头（点下去就弹），这里不再重复播报。
     } catch (error) {
       // 【2026-10-29 补】此前这一段只有 try/finally —— `resolveRevisionSession` 或
       // `requestRevision` 抛异常时会**静默穿过**：不弹提示（合口径）、不关弹窗、
@@ -1401,7 +1500,11 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
    * 失败不回滚 UI：本地配置是权威值，下次任意一次同步都会把它再带过去（与开关同一理由）。
    */
   const handleSelectPeriod = async (days: number) => {
-    if (!settings || settings.scanIntervalDays === days) return;
+    // 【2026-11-07】判据改成容差比较，与下拉里那处选中判据同一口径（原来这里是 `===`）。
+    // 浮点值来自「库里字符串 → Number()」这条路径，`1 / 1440 * 1440` 这类换算在
+    // IEEE754 下不是整数；用 `===` 会出现「勾显示在 1 天、点的也是 1 天、却仍然发了一次
+    // 多余的 setSettings（跟着一次配置同步）」。
+    if (!settings || Math.abs(settings.scanIntervalDays - days) < 1e-9) return;
     setSettings({ ...settings, scanIntervalDays: days });
     try {
       const response = await window.electron.skillWorkshop.setSettings({ scanIntervalDays: days });
@@ -1592,6 +1695,8 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
               **别改成 `z-[1]` / `z-10`**：那会建立层叠上下文，里面那个 `fixed inset-0 z-10`
               的「点外面关下拉」遮罩会被关进本层的层叠上下文里，行为和现在不一样。 */}
       <div
+        onScrollCapture={handleScrollCapture}
+        data-workshop-tab={activeTab}
         className={`workshop-fixed-classic-light relative flex h-full min-h-0 flex-col overflow-hidden ${
           activeTab === 'board' ? '' : 'px-6'
         }`}
@@ -1635,9 +1740,27 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
           //   ⚠️ **2026-10-28 起上面整段变成历史注记**：工坊固定经典浅色后，背后不再有花海，
           //     「透出花盘发浅」的现场没了；结论不变 —— 顶栏依旧**不加底、不挂 `blur` 那套**。
           //     别因为"现在背景是干净的"就顺手补个 `bg-*`：设计稿里顶栏与内容区同底，补了反而多一道色差。
-          className={`flex shrink-0 items-center gap-3 pb-3 pt-4 ${activeTab === 'board' ? 'px-6' : ''}`}
+          // ⚠️ **`draggable` 必须挂（2026-11-07 用户真机反馈「此区域无法拖动客户端」）**：
+          //   主窗口在 Mac 上是 `titleBarStyle: 'hidden'`（main.ts:18258）—— 没有系统标题栏，
+          //   窗口拖动区**全靠各主视图自己的 header 提供**（`CoworkView.homeHeader` /
+          //   `ScheduledTasksView` / `LibraryView` / `AgentsView` / `SkillsView` 都是 `draggable`）。
+          //   工坊这一屏此前**一个拖拽区都没有**：侧边栏收起后 `Sidebar` 的
+          //   `.sidebar-header-drag` 也跟着宽度归 0 ⇒ 整窗无处可拖（Windows 还有常驻的
+          //   `WindowsAppTitleBar` 兜底，Mac 没有，所以只有 Mac/收起态暴露）。
+          //   ⚠️ **2026-11-07 当晚改口径：顶栏本层不再挂 `draggable`**。
+          //   第一版是「整条 header 挂 `draggable`，内部控件各自挖 `non-draggable` 洞」
+          //   （与 `CoworkView.homeHeader` 同一写法）。Mac 真机反馈**洞里没兜住**：
+          //   收起态那两颗「展开侧边栏 / 新建任务」点击依然被吞成拖窗口，而 Windows 正常
+          //   （Windows 的那两颗在 `WindowsAppTitleBar` 里，压根不在这条 drag 带内）。
+          //   ⇒ 改成**不依赖挖洞**：header 自己静默，只在左右两段空白里各放一条
+          //   **独立**的 `draggable` 块（见下面两处 `aria-hidden` 的 div），
+          //   控件从头到尾不在任何 drag 区域内 ⇒ 不需要 `non-draggable` 也能点。
+          //   拖拽能力不丢：左右那两块仍占满剩余宽度，整条顶栏照旧能拖着窗口走。
+          //   ⚠️ 别顺手把 `draggable` 挂回本层 —— 那是这次坏掉的形态本身
+          //   （同类事故见 memory `top-banner-needs-non-draggable`）。
+          className={`workshop-header flex h-16 shrink-0 items-center gap-3 ${activeTab === 'board' ? 'px-6' : ''}`}
         >
-          <div className="flex min-w-0 flex-1 items-center">
+          <div className="flex min-w-0 flex-1 items-center gap-3">
             {/* 侧边栏收起态的「展开 + 新建任务」按钮组（2026-10-29 补）。
                 ⚠️ 别删：侧边栏收起后宽度归 0，`Sidebar` 里那个 `onToggleCollapse` 按钮
                 跟着一起没了，而工坊此前**没有任何替代入口** ⇒ Mac 上收起来就再也展不回去。
@@ -1648,7 +1771,10 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                 「左 flex-1 / tab / 右 flex-1」的三段式，多一个定宽兄弟会把中间的 tab
                 顶偏、不再居中。 */}
             {isSidebarCollapsed && !isWindows && (
-              <div className="flex shrink-0 items-center gap-1 pl-[68px]">
+              // `non-draggable` 现在**只是双保险**：顶栏本层已不再挂 `draggable`（见上），
+              // 这组按钮本来就不在任何 drag 区域内。留着是因为它正是「收起后唯一能展开
+              // 侧边栏」的入口 —— 万一将来有人往祖先上补 drag，这一层能兜住。
+              <div className="non-draggable flex shrink-0 items-center gap-1 pl-[68px]">
                 <button
                   type="button"
                   onClick={onToggleSidebar}
@@ -1669,25 +1795,32 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
               </div>
             )}
             <h1 className="min-w-0 truncate text-[16px] font-medium leading-[22px] text-foreground">进化工坊</h1>
+            {/* 左侧拖拽块（2026-11-07 第二版）：整条顶栏不再挂 `draggable` 之后，
+                窗口拖动能力改由**这一条和右侧那条独立的 div** 提供 —— 它们只铺空白，
+                绝不覆盖任何控件，所以不存在「drag 带吞点击」这回事。
+                `self-stretch` 让它吃满顶栏高度（顶栏是 `items-center`，默认只吃到内容高）。 */}
+            <div className="draggable min-w-0 flex-1 self-stretch" aria-hidden="true" />
           </div>
 
           {/* 分段控件按设计给的规格：外层 h40 / 圆角 99 / padding 4 / gap 4，
               按钮 h32 / 圆角 99 / padding 0 18 0 16 / gap 4。宽度**不写死**，由左右 padding 撑开。
               底色：#F3F4F6 落不到任何 token 的精确值上，取最近的 surface-raised(#F0F1F4)；
               选中白正好是 surface(#FFFFFF)，精确命中。 */}
-          <div className="flex h-10 shrink-0 items-center gap-1 rounded-full bg-surface-raised p-1">
+          {/* `non-draggable` 同样降级为双保险（顶栏本层已不挂 `draggable`，见上）。
+              留着是为了将来有人在祖先补 drag 时，tab 还能点。 */}
+          <div className="non-draggable flex h-10 shrink-0 items-center gap-1 rounded-full bg-surface-raised p-1">
             {WORKSHOP_TABS.map(({ key, label, iconClass }) => (
               <button
                 key={key}
                 type="button"
                 onClick={() => setActiveTab(key)}
                 aria-pressed={activeTab === key}
-                className={`flex h-8 items-center gap-1 rounded-full pl-4 pr-[18px] text-[13px] font-medium transition-colors ${
-                  activeTab === key ? 'bg-surface text-foreground' : 'text-secondary hover:text-foreground'
+                className={`flex h-8 items-center gap-1 rounded-full pl-4 pr-[18px] text-[14px] font-medium transition-colors ${
+                  activeTab === key ? 'bg-surface text-foreground' : 'text-[#585858] hover:text-foreground'
                 }`}
               >
                 <i
-                  className={`iconfont ${iconClass} text-[16px] leading-none max-[960px]:hidden`}
+                  className={`iconfont ${iconClass} text-[16px] leading-none`}
                   aria-hidden="true"
                 />
                 {label}
@@ -1695,7 +1828,10 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
             ))}
           </div>
 
-          <div className="flex min-w-0 flex-1 items-center justify-end gap-3">
+          <div className="workshop-header-controls flex min-w-0 flex-1 items-center justify-end gap-3">
+            {/* 右侧拖拽块（2026-11-07 第二版）：与左侧那条同理，只是这一段是 `justify-end`，
+                空白在控件左边 ⇒ 本块排在最前、`flex-1` 把剩下的宽度全吃掉。 */}
+            <div className="draggable min-w-0 flex-1 self-stretch" aria-hidden="true" />
             {/* 扫描状态角标：只有两种状态要说话 —— 尚未扫描、扫描中。
                 都扫完了（开态下）就整个不渲染。
                 ⚠️ **开关关着时这块也要在，只是退回灰态「尚未扫描」**（2026-10-28 用户口径：
@@ -1706,9 +1842,10 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                 ⇒ 单看它们，关掉自主进化之后角标照样亮着蓝色的「扫描中」（用户截图打回的那个 bug）。
                 判据统一收在 `scanBadgeActive`（见组件上方那段注释）。
                 外层条件：关态恒渲染；开态沿用原设计「扫完全部就不显示」。 */}
-            {history && (!autonomousOn || !history.hasScanned || history.hasMore) && (
+            {(
               <span
-                className={`flex shrink-0 items-center gap-1.5 text-[12px] font-normal leading-[20px] max-[960px]:hidden ${
+                aria-label={i18nService.t(!autonomousOn ? 'workshopDisabled' : scanBadgeActive ? 'workshopScanning' : 'workshopPending')}
+                className={`workshop-scan-status flex shrink-0 items-center gap-1.5 text-[12px] font-normal leading-[20px] ${
                   scanBadgeActive ? 'text-primary' : 'text-[#868686]'
                 }`}
               >
@@ -1734,14 +1871,14 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                     **一起退回灰态「尚未扫描」**，而不是整块摘掉。三处（文字色 / 圆点 / 文案）
                     必须同源，别再各写一份表达式。 */}
                 <span
-                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                  className={`h-2 w-2 shrink-0 rounded-full ${
                     scanBadgeActive
-                      ? 'border border-surface bg-primary shadow-[0px_0px_4px_2px_rgba(41,74,251,0.15)]'
+                      ? 'workshop-scanning-dot bg-primary shadow-[0px_0px_4px_2px_rgba(41,74,251,0.15)]'
                       : 'bg-[#B5B5B5]'
                   }`}
                   aria-hidden="true"
                 />
-                {scanBadgeActive ? '扫描中' : '尚未扫描'}
+                <span className="workshop-scan-status-label">{i18nService.t(!autonomousOn ? 'workshopDisabled' : scanBadgeActive ? 'workshopScanning' : 'workshopPending')}</span>
               </span>
             )}
             {/* 「自主进化」这块离左侧 20px。外层容器已有 gap-3(12px)，这里补 ml-2(8px) 凑够 20。
@@ -1751,10 +1888,12 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                 这 8px 挂在 label 上跟着「自主进化」走，间距口径不变。
                 2026-10-27：【需求方】门槛小字挂在开关正下方（见下），所以这里多包一层 `flex-col`，
                 **`ml-2` 从 label 挪到本层** —— 好让「自主进化」和下面那行灰字左对齐；
-                label 自己仍是 `flex + items-center + gap-2`，文字与开关的横向间距口径没变。 */}
-            <div className="ml-2 flex shrink-0 flex-col items-start">
+                label 自己仍是 `flex + items-center + gap-2`，文字与开关的横向间距口径没变。
+                2026-11-07：`non-draggable` 降级为**双保险** —— 顶栏本层已不再挂 `draggable`
+                （见 header 上方那段注释），这块本来就不在任何 drag 区域内。 */}
+            <div className="non-draggable ml-2 flex shrink-0 flex-col items-start">
               <label className="flex shrink-0 cursor-pointer items-center gap-2">
-              <span className="text-[13px] text-foreground max-[960px]:hidden">自主进化</span>
+              <span className="workshop-autonomous-label text-[14px] leading-[22px] text-foreground">自主进化</span>
               <button
                 type="button"
                 role="switch"
@@ -1796,12 +1935,14 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
             {/* switch 与「天数」之间一条 1px 竖线（#EBEBEB / 高 14）。左边距 12 由容器 gap-3 给，
                 右边距要 14，补 mr-0.5(2px)。跟着「天数」一起只在开关开着时出现。 */}
             {autonomousOn && (
-              <span className="mr-0.5 h-3.5 w-px shrink-0 bg-[#EBEBEB]" aria-hidden="true" />
+              <span className="h-3.5 w-px shrink-0 bg-black/[0.08]" aria-hidden="true" />
             )}
             {/* 进化周期下拉：设计稿（29）里**只有开关开着时才出现**，关态不显示。
                 展开态是「进化周期设置」1天/3天/7天，当前项带勾。 */}
             {autonomousOn && (
-              <div className="relative shrink-0">
+              // `non-draggable`：2026-11-07 起同样降级为**双保险**（顶栏本层已不挂 `draggable`，
+              // 见 header 上方注释）。留着防将来有人在祖先补 drag 时，下拉与它的选项还能点。
+              <div className="non-draggable relative -ml-2 shrink-0">
                 <button
                   type="button"
                   onClick={() => setPeriodMenuOpen((open) => !open)}
@@ -1854,19 +1995,19 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                     <div
                       role="listbox"
                       aria-label="进化周期设置"
-                      className="absolute right-0 top-full z-20 mt-1.5 w-[140px] animate-fade-in-down rounded-xl border-[0.5px] border-[#EBEBEB] bg-surface p-1.5 shadow-[0px_4px_12px_0px_rgba(0,0,0,0.08)]"
+                      className="absolute right-0 top-full z-20 mt-1.5 w-[140px] animate-fade-in-down rounded-xl border-[0.5px] border-black/[0.08] bg-surface p-3 shadow-[0_0_12px_rgba(0,0,0,0.08)]"
                     >
                       {/* 分组标签。设计稿（2026-10-23 用户给）：14px / 常规字重 / 行高 24px / 字距 0 /
                             `display:flex + align-items:center` / 颜色 = 文字/T3 `#585858`。
                             原来是 11px/16px/`text-muted`。颜色写精确值（不是 `text-muted`）——
                             与 ProposalBoard 那张卡的状态行同一个理由：主题的 secondary/muted 偏蓝灰，
                             跟设计稿这条中性灰对不上。 */}
-                      <div className="flex items-center px-2 pt-1 text-[14px] leading-6 tracking-normal text-[#585858]">进化周期设置</div>
+                      <div className="mb-2 flex items-center text-[14px] leading-6 tracking-normal text-[#585858]">进化周期设置</div>
+                      <div className="mb-2 border-t border-black/[0.08] dark:border-border" role="separator" />
                       {/* 标题下的分隔线（设计稿 2026-10-23）：`border-top: 1px solid #EBEBEB`，
                           与标题、与下面的周期列表各隔 8px（`my-2`）。标题那边刻意只留 `pt-1`：
                           它原来的 `py-1` 下内边距会把这 8px 顶成 12px，量出来就不对了。
                           颜色写精确值，主题的 `border` 是另一档灰。 */}
-                      <div className="my-2 border-t border-[#EBEBEB]" aria-hidden="true" />
                       {EVOLUTION_PERIODS.map((period) => {
                         // 用容差比较而不是 `===`：分钟档是 `分钟数 / 1440`，这条值在
                         // 「设置里读回来的字符串 → Number()」与「这里现算」两条路径上
@@ -1898,10 +2039,10 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                             // ⚠️ 行高 20→24 之后**选项高度变成 36px**（24 + `py-1.5` 的 12px），
                             //   比上面那个 32px 的触发按钮高一档；设计没给选项的 padding，
                             //   要压回 32px 就把 `py-1.5` 改成 `py-1`（24+8）—— 等你确认。
-                            className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-[14px] font-normal leading-6 tracking-normal text-foreground transition-colors hover:bg-surface-raised"
+                            className="flex h-8 w-full items-center justify-between rounded-lg px-2 text-left text-[14px] font-normal leading-6 tracking-normal text-foreground transition-colors hover:bg-surface-raised"
                           >
                             {period.label}
-                            {selected && <CheckIcon className="h-3.5 w-3.5 shrink-0 text-foreground" />}
+                            {selected && <i className="iconfont icon-NC_icon_wancheng inline-flex h-3 w-3 shrink-0 items-center justify-center leading-none text-foreground" style={{ fontSize: 12 }} aria-hidden="true" />}
                           </button>
                         );
                       })}
@@ -2036,8 +2177,8 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                 · ⚠️ 上面那句「别再往里面加 pendingProposals 之类」说的是**当年**为了避让卡片外阴影
                   （阴影方案已被否掉）；这次是产品点名要的例外，不冲突 —— 但**别再往里加第三种条件**。 */}
         <div
-          className={`flex min-h-0 w-full flex-1 flex-col ${
-            activeTab === 'board' || (autonomousOn && pendingProposals.length === 0)
+          className={`workshop-body workshop-scrollbar flex min-h-0 w-full flex-1 flex-col ${activeTab === 'pending' ? 'overflow-y-auto overflow-x-hidden' : ''} ${
+            activeTab === 'board' || pendingProposals.length === 0
               ? ''
               : 'bg-[radial-gradient(47%_25%_at_50%_110%,color-mix(in_srgb,var(--lobster-primary)_20%,transparent)_0%,#294afb00_100%),radial-gradient(40%_43%_at_50%_53%,color-mix(in_srgb,var(--lobster-primary)_30%,transparent)_0%,#ffffff00_100%)]'
           }`}
@@ -2061,7 +2202,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                   ⚠️ 深色那张也是**半透明的**（一半像素 alpha=51 的深蓝），所以底色还是得垫，
                   只是垫的不再是 #EDEEFF —— `.bg-[#EDEEFF]` 在经典深色下被重绑成 `--lobster-surface`，
                   让那层深蓝压出卡片的暗蓝调，而不是压在白底上糊成浅紫。 */}
-              <section className="relative w-full shrink-0 overflow-hidden rounded-2xl bg-[#EDEEFF] px-7 py-6 max-[960px]:px-5 max-[960px]:py-5">
+              <section className="relative mt-1 h-[136px] w-full shrink-0 overflow-hidden rounded-2xl bg-[#EDEEFF] p-6">
                 <img
                   src={BANNER_IMAGE}
                   alt=""
@@ -2078,7 +2219,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                   src={ILLUSTRATION_IMAGE}
                   alt=""
                   aria-hidden="true"
-                  className="pointer-events-none absolute right-7 top-1/2 hidden h-[122px] w-auto -translate-y-1/2 select-none min-[961px]:block"
+                  className="pointer-events-none absolute right-5 top-1/2 hidden h-[160px] w-[320px] -translate-y-1/2 select-none min-[961px]:block"
                 />
                 {/* ⚠️ **2026-10-29 文字区从 `max-w-[520px]` 改成宽度百分比 `w-[50.98%]`**
                     （用户：「max-width 改成 width 百分比」）。
@@ -2096,12 +2237,17 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                   <p className="mt-1 text-[12px] font-normal leading-[20px] text-[#585858]">
                     从会话中发现可复用的工作方法，让技能持续进化！
                   </p>
-                  <div className="mt-4 flex flex-wrap gap-2">
+                  <div className="mt-3 flex flex-wrap gap-2">
                     {/* 文字与数字之间**不写空格**：胶囊是 flex 容器，间距由 gap-1(4px) 给，
                         手写空格会变成第四段匿名 flex item，把它撑歪。 */}
                     <span className={STAT_PILL_CLASS}>
                       已审阅
-                      <b className={STAT_VALUE_CLASS}>{history?.reviewedSessions ?? 0}</b>
+                      {/* 【2026-11-07】`history === null`（状态没读到）显示 `--`，不显示 `0` ——
+                          原来兜底成 0，于是「引擎没就绪」和「真的审阅了 0 个」在界面上
+                          完全一样，用户切个 tab 回来就以为统计被清零了。 */}
+                      <b className={STAT_VALUE_CLASS}>
+                        {history ? history.reviewedSessions : '--'}
+                      </b>
                       个会话
                     </span>
                     <span className={STAT_PILL_CLASS}>
@@ -2166,7 +2312,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
               （用户报「上下没居中」）。**只有有数据、计数行在的时候才需要这段距离。** */}
           <div
             className={`workshop-board-content mt-3 min-h-0 flex-1${
-              proposals.length === 0 ? ' workshop-board-content-empty' : ''
+              activeTab === 'pending' && pendingProposals.length === 0 ? ' workshop-board-content-empty' : ''
             }`}
           >
             {listError && proposals.length === 0 ? (
@@ -2174,7 +2320,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                 <div className="text-[13px] text-destructive">{listError}</div>
                 <button
                   type="button"
-                  onClick={() => void loadList()}
+                  onClick={() => void loadList({ allowEmpty: true })}
                   className="rounded-xl border border-border px-4 py-2 text-sm font-medium text-foreground transition-colors hover:bg-surface-raised"
                 >
                   重试
@@ -2267,6 +2413,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
           // 一个「Update 」。工坊其它三处（看板卡 / 详情 / 列表）走的都是 `displayProposalHeading`，
           // 只有这个弹窗漏了 ⇒ 这里补剥前缀（同 `displayProposalTitle` 的口径，别另写正则）。
           proposalTitle={displayProposalTitle(adjustTarget.title)}
+          proposalSubtitle={displayProposalSkillName(adjustTarget)}
           proposalDescription={adjustDescription}
           proposalEvidence={adjustEvidence}
           initialNote={revisionNoteCache.get(adjustTarget.id)}

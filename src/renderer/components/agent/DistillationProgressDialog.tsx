@@ -10,6 +10,22 @@ import flaskStill from '../../assets/distillation/flask-still.png';
 import { DISTILLATION_BACKGROUND_DELAY_MS, DISTILLATION_COPY_INTERVAL_MS, DistillationWaitingCopy, distillationWaitingCopy } from '../../services/distillationPresentation';
 import { i18nService } from '../../services/i18n';
 
+const formatLongMaterialCharacters = (characters: number, language: string): string => {
+  const normalizedCharacters = Math.max(0, Math.round(characters));
+  if (language === 'zh' && normalizedCharacters >= 10_000) {
+    return `${Number((normalizedCharacters / 10_000).toFixed(1))}万`;
+  }
+  return normalizedCharacters.toLocaleString(language === 'zh' ? 'zh-CN' : 'en-US');
+};
+
+const getLongMaterialCurrentBatch = (longMaterial: NonNullable<DistillationJob['longMaterial']>): number => {
+  const completedBatches = Math.max(0, longMaterial.completedBatches ?? longMaterial.batches);
+  const currentBatch = completedBatches + 1;
+  return longMaterial.totalBatches
+    ? Math.min(currentBatch, Math.max(1, longMaterial.totalBatches))
+    : Math.max(1, currentBatch);
+};
+
 export function DistillationDialogFrame({ children, onClose, label, className = '', inline = false }: {
   children: ReactNode; onClose: () => void; label: string; className?: string; inline?: boolean;
 }) {
@@ -62,6 +78,12 @@ export default function DistillationProgressDialog({ job, onBackground, inline =
   const titleId = useId();
   const copy = distillationWaitingCopy(elapsedMs, job?.stage, job?.phase);
   const background = copy === DistillationWaitingCopy.Background;
+  const longMaterial = job?.longMaterial;
+  const longMaterialTitle = longMaterial
+    ? i18nService.t('distillation.longMaterialProgress')
+      .replace('{characters}', formatLongMaterialCharacters(longMaterial.sourceCharacters, language))
+      .replace('{batch}', String(getLongMaterialCurrentBatch(longMaterial)))
+    : null;
   useEffect(() => i18nService.subscribe(() => setLanguage(i18nService.getLanguage())), []);
   useEffect(() => {
     const startedAt = performance.now();
@@ -77,18 +99,20 @@ export default function DistillationProgressDialog({ job, onBackground, inline =
     return () => window.clearTimeout(timer);
   }, []);
   return <DistillationDialogFrame inline={inline} onClose={onBackground} label={i18nService.t('employeeDistillCreateTitle')}
-    className={background ? 'distillation-state-background' : 'distillation-state-waiting'}>
+    className={`${background ? 'distillation-state-background' : 'distillation-state-waiting'}${longMaterial ? ' distillation-state-long-material' : ''}`}>
     <picture className="distillation-state-flask">
       <source media="(prefers-reduced-motion: reduce)" srcSet={flaskStill} />
       <img src={flaskAnimation} alt="" />
     </picture>
     <div className="distillation-state-copy" data-copy={copy} lang={language} role="status" aria-live="polite" aria-atomic="true">
       <p id={titleId} className="distillation-state-title">
-        {copy === DistillationWaitingCopy.Finishing ? i18nService.t('distillation.copy.finishing.title')
+        {longMaterialTitle ?? (copy === DistillationWaitingCopy.Finishing ? i18nService.t('distillation.copy.finishing.title')
           : <>{i18nService.t(background ? 'distillation.copy.background.prefix' : 'distillation.copy.prefix')}
-            <strong>{i18nService.t(`distillation.copy.${copy}.subject`)}</strong>{i18nService.t('distillation.copy.suffix')}</>}
+            <strong>{i18nService.t(`distillation.copy.${copy}.subject`)}</strong>{i18nService.t('distillation.copy.suffix')}</>)}
       </p>
-      <p className="distillation-state-subtitle">{i18nService.t(`distillation.copy.${copy}.subtitle`)}</p>
+      <p className="distillation-state-subtitle">
+        {i18nService.t(longMaterial ? 'distillation.copy.background.subtitle' : `distillation.copy.${copy}.subtitle`)}
+      </p>
     </div>
     <button className="distillation-state-continue" type="button" onClick={onBackground}>
       {i18nService.t('distillation.continueInBackground')}

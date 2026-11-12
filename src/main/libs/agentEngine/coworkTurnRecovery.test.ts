@@ -6,6 +6,7 @@ import {
   isOfflineNetworkFailure,
   isTurnRecoveryEnabled,
   looksLikeDeferredExecutionPromise,
+  looksLikeMidSentenceTruncation,
   looksLikeUnbackedFileWriteClaim,
   resolveTurnRecoveryDelayMs,
   resolveTurnRecoveryMaxSteps,
@@ -254,6 +255,37 @@ describe('classifyTurnRetryFailure 失败归类', () => {
     expect(classifyTurnRetryFailure({ stopReason: 'aborted' })).toBeNull();
     expect(classifyTurnRetryFailure({})).toBeNull();
   });
+
+  // 输出长度上限截断（2026-11-03 客户机 95223，用户口径「哪怕是继续也是咱自己重试」）：
+  // 光有 stopReason=length 时上面那条仍是 null（既有行为不变，chat.error 出口不传形态位）；
+  // 只有 chat.final 的 stoppedByIncomplete 出口显式传 outputLengthTruncated 才进重试集合。
+  test('输出长度上限截断：带形态位 → retryable，光有 stopReason=length 仍为 null', () => {
+    expect(classifyTurnRetryFailure({
+      stopReason: 'length',
+      outputLengthTruncated: true,
+    })).toBe('retryable');
+    // 没传形态位的旧调用点（chat.error 出口）行为保持不变。
+    expect(classifyTurnRetryFailure({ stopReason: 'length' })).toBeNull();
+  });
+
+  // 上游把这个模型的 endpoint 关了（2026-11-05 客户机诊断包 058d3126，定时任务「菜品学习」）。
+  // 现场：上游直回 `400 InvalidEndpoint.ClosedEndpoint`，引擎 failover 层把 400 一律洗成
+  // `provider rejected the request schema or tool payload.` —— 光看文本判不出来，判据由
+  // 调用方从 proxy 证据给出。不带形态位时它必须退回原本的判定（仍按文本走），
+  // 这样没有 proxy 的调用点（以及 renderer 那几处纯文本调用）行为一字不差。
+  test('上游 endpoint 关闭：带形态位 → switch-now，零重试直接换模型', () => {
+    const scrubbed = 'LLM request failed: provider rejected the request schema or tool payload.';
+    expect(classifyTurnRetryFailure({ errorMessage: scrubbed, endpointClosed: true }))
+      .toBe('switch-now');
+  });
+
+  test('上游 endpoint 关闭：不传形态位时按原文本判（引擎合成模板 → retryable）', () => {
+    const scrubbed = 'LLM request failed: provider rejected the request schema or tool payload.';
+    expect(classifyTurnRetryFailure({ errorMessage: scrubbed })).toBe('retryable');
+    // 显式 false 同理。
+    expect(classifyTurnRetryFailure({ errorMessage: scrubbed, endpointClosed: false }))
+      .toBe('retryable');
+  });
 });
 
 describe('resolveTurnRetryPlan 先重试、后换模型', () => {
@@ -363,7 +395,9 @@ describe('resolveTurnRetryPlan 先重试、后换模型', () => {
     })).toEqual({ action: 'give-up', reason: 'total-budget' });
   });
 
-  test('timeout 一类 switchAllowed=false → 重试照做，用尽后不再换模型', () => {
+  // 2026-11-10 起 timeout 不再自动传 switchAllowed=false（用户改判：auto 态任何
+  // 报错用尽后换候选）；false 的生产来源只剩手选态。本用例钉的是纯函数机制本身。
+  test('switchAllowed=false（手选态）→ 重试照做，用尽后不再换模型', () => {
     expect(resolveTurnRetryPlan({
       failure: 'retryable',
       errorMessage: 'LLM request timed out',
@@ -556,6 +590,44 @@ describe('looksLikeDeferredExecutionPromise 承诺句收尾', () => {
       '蓝图已确认。先把页面骨架搭起来。',
     )).toBe(true);
   });
+
+  /**
+   * 2026-11-10 客户机 TWT 现场（会话 2813bd7c「什么是星枢」，qwen3.7-max）：
+   * 答案完整正确、本轮带 exec 工具，但收尾是对用户的客套提议 ——「…直接发到
+   * 这个对话里就行，我来帮你分析。」尾窗命中 `我来` ⇒ 同模型重驱 3 次（每次
+   * 重驱又过路由分级切到 deepseek-v4-flash-0731），同一段答案刷了 3 遍。
+   *
+   * 收窄口径：命中承诺词的**句子**若同时带第二人称/条件式信号，是「面向用户的
+   * 提议」而不是「只规划不动手」。改动 DEFERRED_PROMISE_USER_FACING_SIGNALS
+   * 或逐句判定前先看这里。
+   */
+  test('面向用户的收尾客套不算承诺句（2026-11-10 现场原文）', () => {
+    // 第一轮终稿（16:20:15，重驱的发起者）。
+    expect(looksLikeDeferredExecutionPromise(
+      '维婷，确认了一下：当前会话中**没有收到任何文件**，项目目录也是空的。\n\n'
+      + '你可能是在另一个会话中上传过，或者还没发过来。如果你手边有《星枢智能体'
+      + '工作平台产品白皮书》的文件，直接发到这个对话里就行，我来帮你分析。',
+    )).toBe(false);
+    // 第二轮终稿（16:20:35，重驱 1 的产物，收尾几乎复刻 ⇒ 连环命中）。
+    expect(looksLikeDeferredExecutionPromise(
+      '如果你手边有这份文件，直接拖到这个对话里发给我就行，我来帮你分析整理。'
+      + '需要我这边先做别的，随时说。',
+    )).toBe(false);
+    // 条件式引导但无第二人称的客套，同口径排除。
+    expect(looksLikeDeferredExecutionPromise(
+      '如果还需要我整理其他内容，随时告诉我，接下来我会继续跟进。',
+    )).toBe(false);
+  });
+
+  test('客套收窄不影响模型自述形态的判定', () => {
+    // 句子里无第二人称/条件式 —— 仍是承诺句（10-22 现场正例复验）。
+    expect(looksLikeDeferredExecutionPromise(
+      '我来构造函数生成单个卡片 XML。让我写这个生成脚本。',
+    )).toBe(true);
+    expect(looksLikeDeferredExecutionPromise(
+      '好的，我按这个思路处理。\n\n先解包蓝版。',
+    )).toBe(true);
+  });
 });
 
 /**
@@ -626,5 +698,61 @@ describe('looksLikeUnbackedFileWriteClaim 谎称已落盘', () => {
       + '以上就是全部内容，你可以继续追问细节。';
     expect(long.length).toBeGreaterThan(240);
     expect(looksLikeUnbackedFileWriteClaim(long)).toBe(false);
+  });
+});
+/**
+ * 「半句截断」判据（2026-11-04 客户机 pleec 现场新增，2026-11-06 3232 现场补闸）。
+ *
+ * 1104 现场：零工具轮可见文本 91 字符停在「——这些是 LAP 没有」，stopReason=stop、
+ * 无错误文本，上游断流却干净收流 —— 靠「末字符不是合法收尾」接住。
+ * 1106 现场（会话 3feff769，kimi-k3）：完整答案以「⏰ 约 15 分钟开赛」收尾，
+ * 末字「赛」是裸汉字，同一判据每轮自命中 → 重驱循环烧尽预算 → 弹中性提示、
+ * 答案刷 4 遍。倒计时提醒句因此补成第三道误伤闸。
+ *
+ * 改动 COUNTDOWN_MARKERS 或 ACCEPTABLE_ENDINGS 之前先看这里：正例必须保持
+ * 命中（上游断流形态没有其他信号），反例必须保持放过（完整答案白追一轮
+ * 比漏判更伤）。
+ */
+describe('looksLikeMidSentenceTruncation 半句截断', () => {
+  test('1104 现场两段半句残片都判为截断', () => {
+    expect(looksLikeMidSentenceTruncation(
+      '参照 LAP 的框架逻辑与视觉体系，设计渠道合作伙伴拓展手册（CPP）。'
+      + '框架按渠道业务重构：伙伴开发漏斗、两类渠道权益对照、……——这些是 LAP 没有',
+    )).toBe(true);
+    expect(looksLikeMidSentenceTruncation(
+      '上一轮回复被截断，文件还没落地——现在立即产出。写渠道',
+    )).toBe(true);
+  });
+
+  /** 1106 现场原文：四轮完整答案的收尾，改前全部误命中（转录 seq 2966/2968/2970/2972）。 */
+  test('1106 现场倒计时收尾不再判为截断', () => {
+    expect(looksLikeMidSentenceTruncation(
+      '**一句话：主推「平胜 3.80」，小注防「平平 7.20」，别碰「胜胜 1.98」。**\n\n⏰ 约 15 分钟开赛',
+    )).toBe(false);
+    expect(looksLikeMidSentenceTruncation(
+      '其他两个：平平 7.20 可小注搏冷，胜胜 1.98 是低赔陷阱别碰。\n\n⏰ 13 分钟开赛',
+    )).toBe(false);
+    expect(looksLikeMidSentenceTruncation(
+      '- **别碰：胜胜 1.98** — 市场最低赔是陷阱，悉尼没有这个半场就领先的进攻效率\n\n⏰ 约 15 分钟开赛',
+    )).toBe(false);
+  });
+
+  test('常见倒计时提醒形态都算合法收尾', () => {
+    expect(looksLikeMidSentenceTruncation('竞猜截止提醒 ⏰ 5 小时后截止')).toBe(false);
+    expect(looksLikeMidSentenceTruncation('⏱ 20 minutes after start')).toBe(false);
+    expect(looksLikeMidSentenceTruncation('直播预告：⏰ 3 天后开始直播')).toBe(false);
+  });
+
+  /** 反例闸不能过宽：裸数量词残片不带事件动词，仍按半句截断处理。 */
+  test('裸数量词残片仍判为截断', () => {
+    expect(looksLikeMidSentenceTruncation('比赛将在 15 分钟')).toBe(true);
+    expect(looksLikeMidSentenceTruncation('剩下大约 20 分钟的时间')).toBe(true);
+  });
+
+  test('完成态标记与正常句读收尾不算截断', () => {
+    expect(looksLikeMidSentenceTruncation('分析如下……以上就是全部结论')).toBe(false);
+    expect(looksLikeMidSentenceTruncation('答案是不行。')).toBe(false);
+    expect(looksLikeMidSentenceTruncation('')).toBe(false);
+    expect(looksLikeMidSentenceTruncation('   ')).toBe(false);
   });
 });

@@ -192,3 +192,52 @@ test('ignores the retrying flag once the timeline is no longer on a failure', ()
   expect(html).toContain('正在等待模型响应');
   expect(html).not.toContain('正在重试…');
 });
+
+test('shows the retrying status from the Retrying stage itself (2026-11-06 公共重试状态)', () => {
+  // 主进程在自愈排定的那一刻广播 Retrying（同模型重试退避 / 限流分钟级等待 /
+  // 换模型重发 / 定时任务自愈挂起窗口）——组件不需要 retrying prop 也不需要末条
+  // Failed，stage 本身就是「正在重试中」的权威信号（诊断包 307a8485 闪烁定案）。
+  const entries: CoworkActivityTimelineEntry[] = [{
+    sessionId: 'session-1',
+    runId: 'run-1',
+    stage: CoworkActivityStage.Retrying,
+    timestamp: Date.now() - 2_000,
+  }];
+
+  const html = renderToStaticMarkup(React.createElement(RuntimeActivityTimeline, {
+    entries,
+    messages: [],
+  }));
+
+  expect(html).toContain('正在重试…');
+  expect(html).toContain('animate-spin');
+  expect(html).not.toContain('icon-ico_error');
+  expect(html).not.toContain('任务执行失败');
+  // 进行中：对读屏播报、不吸附视口底部。
+  expectInFlowStatus(html);
+});
+
+test('the Retrying stage also wins when the turn already produced some output', () => {
+  // 重试窗口里本轮可能已有部分正文 —— 状态行仍应说「正在重试」（与 Failed 行
+  // 的 hasAssistantOutput 收行语义不同：重试还没终态，谈不上收掉）。
+  const entries: CoworkActivityTimelineEntry[] = [{
+    sessionId: 'session-1',
+    runId: 'run-1',
+    stage: CoworkActivityStage.Retrying,
+    timestamp: Date.now() - 1_000,
+  }];
+
+  const html = renderToStaticMarkup(React.createElement(RuntimeActivityTimeline, {
+    entries,
+    messages: [{
+      id: 'm-1',
+      type: 'assistant',
+      content: '部分产出',
+      timestamp: 100,
+    }],
+  }));
+
+  expect(html).toContain('正在重试…');
+  expect(html).toContain('animate-spin');
+});
+

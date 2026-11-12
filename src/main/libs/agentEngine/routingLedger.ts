@@ -16,6 +16,7 @@
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+
 import type { DirectClassification } from './directCoworkClassify';
 import type { IntentDimension } from './intentModelRouting';
 
@@ -41,8 +42,12 @@ export type RoutingLedgerUpgrade = {
    * (isLongTaskShaped) overrode a NON-null verdict that said simple/medium
    * (2026-09-28). Kept separate from 'null-fallback' on purpose: that one
    * means "the classifier failed", this one means "the classifier answered
-   * and was overruled" — two different defects to fix. */
-  via: 'engine-route' | 'direct-route' | 'null-fallback' | 'vision' | 'long-task-shape';
+   * and was overruled" — two different defects to fix.
+   * 'l1-inherited' = 2026-11-05 B1 起：本轮没升档判定，strong 来自 L1 明确
+   * 承接带入的 tierFloor（台账上一行的有效档位）—— 读台账时它与
+   * 'engine-route' 的差别是「这轮模型自己没判」，与 'null-fallback' 的差别
+   * 是「用户明说要继续上一个任务」。 */
+  via: 'engine-route' | 'direct-route' | 'null-fallback' | 'vision' | 'long-task-shape' | 'l1-inherited';
 };
 
 export type RoutingLedgerEntry = {
@@ -62,7 +67,9 @@ export type RoutingLedgerEntry = {
   /** Phase 3 (2026-10-01): 本轮升档按哪个榜单维度排序选出目标模型。
    *  - 具体维度 = 分类成功且 category 命中映射表（这一轮「按任务类型选模型」生效）；
    *  - `'general'` = 分类成功但 category 没有对应维度（chitchat / 未知 category /
-   *    short-anaphora-tier 的 'inherited:strong'）—— 参与了，但保持链序；
+   *    short-anaphora-tier 的 'inherited:strong' —— 该假 category 2026-11-05
+   *    B1 起不再产生，新行 tier-only 继承时 dimension 为缺省，此口径只描述
+   *    历史行）—— 参与了，但保持链序；
    *  - 缺省 = 维度未参与（分类器 null / 超时）。
    *  后两者必须能分开，否则「维度到底有没有在生效」在台账里查不出来。
    *  **可选**：读取侧无运行时校验（直接 `as RoutingLedgerEntry`），历史行不含
@@ -70,10 +77,13 @@ export type RoutingLedgerEntry = {
   dimension?: IntentDimension;
   /** Phase 2 只读期（2026-10-02）：分类器直选的技能 id（已在写入侧校验命中
    *  本轮下发的索引；越界/非字符串一律记 null）。
-   *  **只读阶段它不生效** —— 这一轮真正启用的技能仍来自 two-stage，两者是否
-   *  一致要靠 `[SkillRoute][readonly]` 那条日志配对统计（台账写入点在技能 await
-   *  之前，这里拿不到 two-stage 结果，故不为此改动 append-only 时序）。
-   *  缺省 = 本轮没下发索引（非 auto / 技能路由门未开 / direct 通道）。
+   *  **2026-11-04 修复③起引擎通道停写**（分类器摘除技能索引与 skillId 解析，
+   *  依据《意图路由修复说明.md》§3.1 —— 一致率 81.6% < 90% 未转正，Phase 2
+   *  观测终止）：新行不再出现此键，历史行照常反序列化，**字段类型只为历史
+   *  数据保留，别照新功能去消费它**。
+   *  原只读期语义（历史行）：**它不曾生效** —— 该轮真正启用的技能仍来自
+   *  two-stage（`[SkillRoute][readonly]` 日志已同步删除）；缺省 = 该轮没下发
+   *  索引（非 auto / 技能路由门未开 / direct 通道）。
    *  **引擎通道独有**：direct 通道没有技能路由、也不下发索引，故 main.ts 刻意
    *  不写此字段 —— 不是「两处写入点漂移」，别照 dimension 的同步要求去补。
    *  **可选**：读取侧无运行时校验（直接 `as RoutingLedgerEntry`），历史行不含
@@ -92,6 +102,24 @@ export type RoutingLedgerEntry = {
    *  此字段必须照常反序列化。 */
   pluginIds?: string[];
   nullReason: RoutingLedgerNullReason | null;
+  /** 2026-11-04 费用最小记账：本轮竞速实际发出的腿数（全灭补跑腿 +1 计入）。
+   *  背景：竞速腿都计费、败腿 token 照付（客户端 abort 不退已生成部分），
+   *  金额原本只能查服务商账单 —— 台账补这对字段后「每轮付几条腿的钱」可以
+   *  直接按行求和观测（分析文档 §2.4 成本盲区）。
+   *  缺省 = 本轮没走模型竞速（Step 4 规则层 0ms 命中 / 旧版本行）。
+   *  **引擎通道先行**：direct 通道的 race 结果同样携带此数据，但写入侧
+   *  本次未同步接线 —— 不是口径漂移，是刻意最小改动面（11-03 的 125 轮
+   *  观测数据全部来自引擎通道）。
+   *  **可选**：读取侧无运行时校验（直接 `as RoutingLedgerEntry`），历史行不含
+   *  此字段必须照常反序列化。 */
+  raceLegs?: number;
+  /** 同上：单腿请求 body 的 **UTF-8** 字节数（腿间只差 model 名，量一条即代表）。
+   *  2026-11-05 v3 W0 修正口径：写入侧原来是 `body.length`（UTF-16 码元数），
+   *  中文 prompt 系统性低估近半 —— 已改为 `Buffer.byteLength(body, 'utf8')`。
+   *  历史行（11-04 至 11-05 早期）读数是旧口径，跨口径比较须换算。
+   *  撤技能索引后无索引轮的典型值 ~3.6KB，带插件索引时相应增大。
+   *  **可选**，语义与缺省条件同 raceLegs。 */
+  raceBodyBytes?: number;
   /** Classifier model actually used. */
   model: string;
   tookMs: number;
@@ -101,11 +129,14 @@ export type RoutingLedgerEntry = {
    * ran); stats exclude rule rows from latency quantiles.
    * 'short-anaphora-tier' = anaphora turn inheriting the latest row's
    * effective TIER (no non-null classification existed — 2026-09-16);
+   * 'explicit-continuation' / 'explicit-continuation-tier' = 2026-11-05 B1
+   * 起的宽承接白名单族（「照刚才的方法再来一份」这类 0923 事故句式）；-tier
+   * 后缀 = tier-only 继承：行内 result 为 null，strong 语义在 tier 字段里。
    * 'skill-forced' = retired 2026-09-17 (leader decision: skills/digital
    * employees are judged by the classifier via the session-environment
    * hint, no longer hard-forced to strong) — kept in the union so
    * historical rows keep deserializing. */
-  ruleId?: 'greeting' | 'short-anaphora' | 'short-anaphora-tier' | 'skill-forced';
+  ruleId?: 'greeting' | 'short-anaphora' | 'short-anaphora-tier' | 'explicit-continuation' | 'explicit-continuation-tier' | 'skill-forced';
   /** Engine-channel rows from the 2026-09-13 null-retry era: the retry turn
    * granted after a first classify null. Kept for historical data only —
    * per-turn routing (0914 领导评审#4, no session pin) retired the

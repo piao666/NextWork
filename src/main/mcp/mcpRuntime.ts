@@ -27,6 +27,22 @@ import { resolveLocalDesktopCoworkSessionIdByOpenClawSessionKey } from '../libs/
 import { resolveStdioCommand } from '../libs/resolveStdioCommand';
 import { getTianwenConfig } from '../libs/tianwen/tianwenConfigStore';
 import type { SqliteStore } from '../sqliteStore';
+
+/**
+ * [2026-11-11 W1-2] 无主脚本 node 守卫的日志去重：config sync 高频跑，
+ * 同一个坏 server 只 WARN 一次（进程生命周期内）。
+ */
+const nodeScriptMissingWarnedServers = new Set<string>();
+function warnNodeScriptMissingOnce(serverName: string): void {
+  if (nodeScriptMissingWarnedServers.has(serverName)) return;
+  nodeScriptMissingWarnedServers.add(serverName);
+  console.warn(
+    `[MCP] stdio server "${serverName}" 已跳过注入：command 是 node 但没有主脚本参数`
+    + '（args 为空或全是选项）——这样的 node 进程会把 STDIN 当程序源读取、说不了'
+    + ' MCP 协议（引擎会为它每轮白等 30 秒 initialize 超时）。'
+    + '请在该 server 配置里补上脚本参数，例如 command=node、args=["server.js"]。',
+  );
+}
 import { ensureDingtalkUserName, getDingtalkAuthStatus, getValidDingtalkAccessToken, isDefinitiveTokenFailure } from './dingtalkMcpAuth';
 import { ensureDingtalkMcpGatewayServerScript, resolveDingtalkMcpGatewayServer } from './dingtalkMcpGatewayServer';
 import { clearDingtalkToken, loadDingtalkToken } from './dingtalkTokenStore';
@@ -399,6 +415,14 @@ export class McpRuntime {
     };
     const pushRawStdioServer = async (server: typeof enabledServers[number]): Promise<void> => {
       const r = await resolveStdioCommand(server);
+      // [2026-11-11 W1-2] 无主脚本的 node 进程不注入引擎：注入了引擎也为它白等
+      // 满 30s initialize 超时（1111 现场「委屈」command=node 空args，当天每轮
+      // run prep 都被拖 30s）。跳过即恢复该 server 加入前的 prep 速度。日志按
+      // server 名去重——config sync 高频跑，不刷屏。
+      if (r.nodeScriptMissing) {
+        warnNodeScriptMissingOnce(server.name);
+        return;
+      }
       resolved.push({
         name: server.name,
         transportType: 'stdio',

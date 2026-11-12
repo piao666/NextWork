@@ -1,11 +1,6 @@
-import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { promisify } from 'node:util';
 
-import { createCanvas } from '@napi-rs/canvas';
 import * as cheerio from 'cheerio';
 import JSZip from 'jszip';
 import * as XLSX from 'xlsx';
@@ -17,7 +12,6 @@ import { DistillationError } from './errors';
 import { assertImageDimensions } from './imageDimensions';
 import { ParserPhase } from './parserDiagnostics';
 
-const runFile = promisify(execFile);
 const IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png']);
 const TEXT_EXTENSIONS = new Set(['.txt', '.md']);
 const TABLE_EXTENSIONS = new Set(['.csv', '.xls', '.xlsx']);
@@ -26,6 +20,7 @@ const LEGACY_OFFICE_EXTENSIONS = new Set(['.doc', '.ppt']);
 const PDF_IMAGE_MAX_EDGE = 2048;
 
 async function renderPdfPage(page: { getViewport: (options: { scale: number }) => { width: number; height: number }; render: (options: never) => { promise: Promise<void> } }): Promise<Uint8Array> {
+  const { createCanvas } = await import('@napi-rs/canvas');
   const initial = page.getViewport({ scale: 1 });
   const scale = Math.min(2, PDF_IMAGE_MAX_EDGE / Math.max(initial.width, initial.height));
   const viewport = page.getViewport({ scale });
@@ -65,28 +60,6 @@ function decodeText(buffer: Buffer): string {
   catch { return new TextDecoder('gb18030', { fatal: true }).decode(buffer); }
 }
 
-async function convertLegacyOffice(filePath: string, extension: string): Promise<ParsedDocument> {
-  const output = await fs.mkdtemp(path.join(os.tmpdir(), 'nextwork-distill-'));
-  const targetExtension = extension === '.doc' ? 'docx' : 'pptx';
-  const executable = process.env.NEXTWORK_LIBREOFFICE_PATH || (process.platform === 'win32'
-    ? path.join(process.env.ProgramFiles || 'C:\\Program Files', 'LibreOffice', 'program', 'soffice.exe')
-    : process.platform === 'darwin' ? '/Applications/LibreOffice.app/Contents/MacOS/soffice' : '/usr/bin/libreoffice');
-  try {
-    const profile = path.join(output, 'profile');
-    await fs.mkdir(path.join(profile, 'user'), { recursive: true });
-    await fs.writeFile(path.join(profile, 'user', 'registrymodifications.xcu'), '<?xml version="1.0"?><oor:items xmlns:oor="http://openoffice.org/2001/registry"><item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="MacroSecurityLevel" oor:op="fuse"><value>3</value></prop></item></oor:items>');
-    await runFile(executable, [`-env:UserInstallation=${pathToFileURL(profile).href}`, '--headless', '--norestore', '--nofirststartwizard', '--convert-to', targetExtension, '--outdir', output, filePath], {
-      timeout: 60000, windowsHide: true, maxBuffer: 1024 * 1024,
-    });
-    return await parseDocument(path.join(output, `${path.basename(filePath, extension)}.${targetExtension}`));
-  } catch (error) {
-    if (error instanceof DistillationError) throw error;
-    throw new DistillationError(DistillationErrorCode.ConversionUnavailable);
-  } finally {
-    await fs.rm(output, { recursive: true, force: true });
-  }
-}
-
 export async function parseDocument(filePath: string, onPhase?: (phase: ParserPhase) => void): Promise<ParsedDocument> {
   onPhase?.(ParserPhase.Read);
   let extension = path.extname(filePath).toLowerCase();
@@ -113,7 +86,10 @@ export async function parseDocument(filePath: string, onPhase?: (phase: ParserPh
         onPhase?.(ParserPhase.Parse);
         return parseLegacyWord(buffer);
       }
-      return convertLegacyOffice(filePath, extension);
+      onPhase?.(ParserPhase.Load);
+      const { parseLegacyPowerPoint } = await import('./legacyPowerPointParser');
+      onPhase?.(ParserPhase.Parse);
+      return parseLegacyPowerPoint(buffer);
     }
   }
   const blocks: DocumentBlock[] = [];

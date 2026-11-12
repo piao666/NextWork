@@ -2,11 +2,9 @@ import { parseAbsoluteTimeMs } from "../parse.js";
 import type { CronJob } from "../types.js";
 import {
   computeJobPreviousRunAtOrBeforeMs,
-  DEFAULT_ERROR_BACKOFF_SCHEDULE_MS,
   hasActiveCronRun,
   hasScheduledNextRunAtMs,
   isJobEnabled,
-  resolveJobErrorBackoffUntilMs,
   resolveJobLastRunStatus,
 } from "./jobs-scheduling.js";
 import type { CronServiceState } from "./state.js";
@@ -103,35 +101,32 @@ export function isRunnableJob(params: {
     }
     return false;
   }
-  if (isErrorBackoffPending(job, nowMs, lastRunStatus)) {
-    // Error retry windows are anchored at run end; persisted start-based
-    // retry timestamps from older state must not bypass active backoff.
-    return false;
-  }
+  // No error-backoff gate here. Retries and scheduled occurrences are
+  // independent timelines and `nextRunAtMs` already holds whichever fires
+  // first, so a due natural slot must stay runnable even while a retry
+  // backoff window is still open (a 10-minute job would otherwise starve for
+  // the whole 41-minute retry chain). The retry side needs no gate either: its
+  // timestamp is always run-end plus backoff, so it can never fire early.
   if (hasScheduledNextRunAtMs(next) && nowMs >= next) {
     const lastRunAtMs = job.state.lastRunAtMs;
-    // Startup loads persisted state before maintenance recompute. Suppress a
-    // completed stale slot, but still replay a newer slot due by restart time.
-    //
-    // The guard must not be gated on the startup-catchup flag
-    // (allowCronMissedRunByLastRun). Forced and manual runs take the `preserve`
-    // schedule mode (see ops-run.ts), which deliberately leaves nextRunAtMs
-    // untouched — and by definition that preserved timestamp is already past
-    // due. A plain timer tick only checks `now >= next` and, without this
-    // guard, finds the very slot the run just consumed still due and fires it
-    // again. Observed live 2026-09-27: the same job ran twice 18-40s apart and
-    // the second run delivered a second copy of the same briefing to DingTalk.
-    // A slot whose scheduled time is at or before lastRunAtMs has been
-    // consumed; only genuinely newer slots fall through to the replay path
-    // below.
-    const alreadyCompletedDueCronSlot =
-      job.schedule.kind === "cron" &&
+    // A slot at or before the last run start was already consumed by that run.
+    // Re-firing it would deliver the same occurrence twice (live duplicate
+    // delivery 2026-09-27); the retry for a failed run is expressed by a newer
+    // `nextRunAtMs`, not by replaying this stale timestamp. Startup also loads
+    // persisted state before maintenance recompute, so it can only replay a
+    // *newer* slot that came due by restart time. A failed run never consumes
+    // its slot: if the retry timestamp is lost, the natural slot must still be
+    // able to fire rather than leaving the job parked forever.
+    const alreadyCompletedDueSlot =
       (lastRunStatus === "ok" || lastRunStatus === "skipped") &&
       typeof lastRunAtMs === "number" &&
       Number.isFinite(lastRunAtMs) &&
       lastRunAtMs >= next;
-    if (!alreadyCompletedDueCronSlot) {
+    if (!alreadyCompletedDueSlot) {
       return true;
+    }
+    if (!params.allowCronMissedRunByLastRun || job.schedule.kind !== "cron") {
+      return false;
     }
     let latestRunAtMs: number | undefined;
     try {
@@ -145,18 +140,6 @@ export function isRunnableJob(params: {
     return false;
   }
   return hasMissedCronSlotSinceLastRun(job, nowMs);
-}
-
-function isErrorBackoffPending(
-  job: CronJob,
-  nowMs: number,
-  lastRunStatus: ReturnType<typeof resolveJobLastRunStatus>,
-): boolean {
-  if (job.schedule.kind === "at" || lastRunStatus !== "error") {
-    return false;
-  }
-  const backoffUntilMs = resolveJobErrorBackoffUntilMs(job, DEFAULT_ERROR_BACKOFF_SCHEDULE_MS);
-  return backoffUntilMs !== undefined && nowMs < backoffUntilMs;
 }
 
 export function collectRunnableJobs(

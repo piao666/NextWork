@@ -21,6 +21,7 @@ interface ModalProps {
   className?: string;
   overlayClassName?: string;
   onClick?: React.MouseEventHandler<HTMLDivElement>;
+  onScroll?: React.UIEventHandler<HTMLDivElement>;
   children: React.ReactNode;
 }
 
@@ -37,6 +38,7 @@ const Modal: React.FC<ModalProps> = ({
   className,
   overlayClassName,
   onClick,
+  onScroll,
   children,
 }) => {
   const mouseDownOnBackdropRef = useRef(false);
@@ -91,6 +93,7 @@ const Modal: React.FC<ModalProps> = ({
     >
       <div
         className={`non-draggable ${className ?? ''}`}
+        onScroll={onScroll}
         onMouseDown={(e) => e.stopPropagation()}
         onClick={(e) => { e.stopPropagation(); onClick?.(e); }}
       >

@@ -1,4 +1,5 @@
 import { ScheduledTaskDataStatus } from '../../scheduledTask/constants';
+import { resolveTaskDisplayName } from '../../scheduledTask/displayName';
 import { isScheduledTaskModelUnavailableError } from '../../scheduledTask/modelUnavailable';
 import type {
   RunFilter,
@@ -11,6 +12,7 @@ import type {
   ScheduledTaskStatusEvent,
   TaskState,
 } from '../../scheduledTask/types';
+import { localizeScheduledTaskDeliveryError } from '../components/scheduledTasks/utils';
 import { store } from '../store';
 import {
   addOrUpdateRun,
@@ -21,6 +23,7 @@ import {
   markRunPending,
   markTaskRunning,
   removeTask,
+  resetPendingRuns,
   setAllRuns,
   setAllRunsError,
   setAllRunsStatus,
@@ -34,7 +37,6 @@ import {
   setTasks,
   updateTask,
   updateTaskState,
-  resetPendingRuns,
 } from '../store/slices/scheduledTaskSlice';
 import { authService } from './auth';
 import { i18nService } from './i18n';
@@ -56,6 +58,45 @@ const PENDING_RUN_WATCHDOG_MS = 180_000;
  * 换成了会走 onModelAutoSwitched 重新计时；换不成也没有后文，所以给个宽限期。
  */
 const PENDING_RUN_MODEL_FALLBACK_GRACE_MS = 30_000;
+
+/**
+ * 定时任务列表首屏加载失败后的自动重试（2026-11-05，用户原话：「这块重试能改成
+ * 自动重试么？」）。
+ *
+ * 现场是 `gateway request timeout for cron.list`：整页只剩一张「定时任务数据加载
+ * 失败 / 重试」的卡片，用户得自己点那一下。而这条失败路径上**没有任何自动恢复
+ * 通道** —— 主进程的轮询（CronJobService.pollOnce）只在成功那轮才 emitFullRefresh，
+ * 首轮超时它自己 warn 一句就完了，渲染层永远等不到第二次机会。引擎冷启动或网络
+ * 抖动本来几十秒就会好，却要人守着点重试。
+ *
+ * 三次递增补火，全失败才落 Error、把手动「重试」还回去。重试期间状态是 Retrying
+ * 而不是 Loading —— cron.list 一次要等满 30 秒网关超时，让人盯着「正在加载」空转
+ * 几分钟会以为卡死，得让他知道后台确实在补火。
+ *
+ * 只补首屏。已经有列表在屏幕上时的回读（点 ▶、onRefresh 重放）失败了照旧静默：
+ * 补火照走，但补不回来也不把列表换成失败页 —— 那份列表本身还是对的。
+ */
+const TASK_LIST_AUTO_RETRY_DELAYS_MS = [3_000, 10_000, 30_000];
+
+/** 一次 cron.list 回读的三种结局，详见 ScheduledTaskService.fetchTaskList。 */
+type TaskListFetchOutcome =
+  | { kind: 'ok' }
+  | { kind: 'superseded' }
+  | { kind: 'failed'; error: string };
+
+/**
+ * 补火留痕：现场是超时，等满 30s 的失败在界面上只表现为「还在转」，没有日志就
+ * 无从判断到底补了几次、每次为什么失败。走 fromRenderer 是因为渲染层 console
+ * 不进主日志（见 electron.log.fromRenderer 那条约定）。
+ */
+function logTaskListAutoRetry(level: 'info' | 'warn', message: string): void {
+  console[level === 'warn' ? 'warn' : 'info'](`[ScheduledTask] ${message}`);
+  try {
+    window.electron?.log?.fromRenderer?.(level, 'ScheduledTask', message);
+  } catch {
+    // 诊断留痕是尽力而为。
+  }
+}
 
 /**
  * 运行历史回读要不要退回加载态：只有筛选条件真的变了才退。
@@ -105,24 +146,34 @@ function checkTasksForAnomalies(tasks: ScheduledTask[]): void {
 }
 
 /**
- * 运行历史每页条数，取引擎单次请求的上限（CRON_RUNS_MAX_PAGE_SIZE = 200）。
+ * 运行历史每次加载的条数（首页和续页同值）。
  *
- * 这个值直接决定「进详情页默认能看到多少历史」。以前是 20：每 10 分钟一跑的
- * 任务只覆盖最近 3 小时，前一天的历史全被挤在默认视图外 —— 用户看到的就是
- * 「历史记录没了」。更坑的是点一下状态筛选反而能看到：服务端 matchesRunFilter
- * 是边拉边滤、直到凑够条数才停，筛掉最近那批之后自然就扫到更早的记录，
- * 于是同一个任务「不筛选看不到、筛选才看得到」。
+ * 这个值的历史（20 → 200 → 50）：
+ * - 20：每 10 分钟一跑的任务只覆盖最近 3 小时，用户以为「历史记录没了」。
+ * - 200：一页拉满，历史大的库上首屏要凑 200 条可见行，而引擎侧 cron.runs
+ *   每凑一页都是一次 task_runs 全表读（task-run-history.ts 无 SQL 分页），
+ *   首屏被拖成多次串行全表读——2026-11-06 用户报障「第一次打开历史慢到焦虑」。
+ * - 50：首屏轻（通常 1 页网关请求就够），更早的历史靠列表底部的滚动懒加载
+ *   （IntersectionObserver）和「加载更多」按钮按需续页；详情页另有
+ *   「已显示 N 条 / 共 M 条」提示总数，不会误以为「历史就这些」。
  *
- * 拉满一页能覆盖绝大多数任务的全部历史（实测一台机器上最多 136 条）；超出部分
- * 仍有「加载更多」，且详情页列表下方会显示「已显示 N 条 / 共 M 条」。
- * 「定时任务 → 历史」（跨任务那个列表）共用同一个值。
+ * 「定时任务 → 历史」（跨任务那个列表）共用同一个值，同样滚动懒加载。
  */
-export const RUN_PAGE_SIZE = 200;
+export const RUN_PAGE_SIZE = 50;
 
 export class ScheduledTaskService {
   private cleanupFns: (() => void)[] = [];
   private initialized = false;
   private taskListRequestId = 0;
+  /**
+   * 补火链的代际号：每起一轮 +1，每取消一次 +1。旧链在检查点看到代际变了就退出，
+   * 于是「新一轮接过旧一轮」永远是单链在跑，不会两链并行打网关。
+   */
+  private taskListRetryGeneration = 0;
+  /** 补火等待用的定时器 + 它的取消口（destroy / 新链接手时都要放掉）。 */
+  private taskListRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private taskListRetryWaitCancel: (() => void) | null = null;
+  private disposed = false;
   private allRunsRequestId = 0;
   private runRequestIds = new Map<string, number>();
   // 记住每个任务最后一次"首页"请求的参数，用于网关就绪（onRefresh）后重放，
@@ -258,6 +309,7 @@ export class ScheduledTaskService {
     // 耗时还随着时间往上滚（2026-09-27 报障：「我本地停止…还显示执行 26 分钟」）。
     store.dispatch(resetPendingRuns());
 
+    this.disposed = false;
     this.setupListeners();
     await this.loadTasks();
   }
@@ -267,6 +319,10 @@ export class ScheduledTaskService {
     this.cleanupFns = [];
     this.pendingRunTimers.forEach(timer => clearTimeout(timer));
     this.pendingRunTimers.clear();
+    // 补火是「失败之后还要再发三次 IPC」的长任务，不像别的定时器只影响本进程内的
+    // 计时。不留取消口的话，页面切走 / 服务重建之后它仍然会接着打网关。
+    this.disposed = true;
+    this.cancelTaskListAutoRetry();
     this.initialized = false;
   }
 
@@ -322,34 +378,71 @@ export class ScheduledTaskService {
   }
 
   async loadTasks(): Promise<void> {
-    const api = window.electron?.scheduledTasks;
-    if (!api) return;
-
-    const requestId = this.taskListRequestId + 1;
-    this.taskListRequestId = requestId;
     // 已经有可用数据时，回读走静默刷新，不退回 Loading：TaskList 在 Loading 态会把
     // 整片列表换成一组骨架卡，而点一次 ▶ 之后 refreshAfterRun 正好要回读一次 ——
     // 用户在界面上看到的就是「我重跑一下，定时任务列表被重新加载了一遍」（0925
     // 报障）。没有可用数据（首次进入 / 上次加载失败 / 引擎还没起来）时才进 Loading，
-    // 那才是真的没有东西可显示。
-    if (store.getState().scheduledTask.taskListStatus !== ScheduledTaskDataStatus.Ready) {
+    // 那才是真的没有东西可显示。Retrying 也不降级：它本来就是同一次失败的后半程，
+    // 文案从「正在自动重试」退回「正在加载」只会让人以为进度丢了。
+    const currentStatus = store.getState().scheduledTask.taskListStatus;
+    const hadData = currentStatus === ScheduledTaskDataStatus.Ready;
+    if (!hadData && currentStatus !== ScheduledTaskDataStatus.Retrying) {
       store.dispatch(setTaskListStatus(ScheduledTaskDataStatus.Loading));
     }
+
+    const outcome = await this.fetchTaskList();
+    if (outcome.kind === 'superseded') return; // 有更新的一次请求在跑，交给它收尾。
+    if (outcome.kind === 'ok') {
+      this.cancelTaskListAutoRetry();
+      return;
+    }
+
+    if (hadData) {
+      // 静默刷新失败：屏幕上那份列表还是好的，别把它换成错误页。后台补火就行，
+      // 补不回来也不落 Error（见 runTaskListAutoRetry 的 silent）—— 把用户正看着的
+      // 列表换成失败页，正是 0925「数据凭空消失」那类观感；主进程轮询成功后还会再
+      // emitFullRefresh 重来一次，不靠这条路兜底。
+      logTaskListAutoRetry(
+        'warn',
+        `task list refresh failed, retrying in background: ${outcome.error}`,
+      );
+    } else {
+      store.dispatch(setTaskListStatus(ScheduledTaskDataStatus.Retrying));
+    }
+    this.startTaskListAutoRetry(outcome.error, hadData);
+  }
+
+  /**
+   * 发一次 cron.list 回读并落 store。
+   *
+   * `superseded` 是必须单独拎出来的一档：它既不是成功也不是失败，而是「另一次请求
+   * 已经把这次顶掉了，那个请求会自己收尾」。把它当成功会误取消正在跑的补火链，
+   * 当失败会让两条链同时打网关。
+   */
+  private async fetchTaskList(): Promise<TaskListFetchOutcome> {
+    const api = window.electron?.scheduledTasks;
+    if (!api) return { kind: 'ok' };
+
+    const requestId = this.taskListRequestId + 1;
+    this.taskListRequestId = requestId;
     try {
       const result = await api.list();
-      if (this.taskListRequestId !== requestId) return;
+      if (this.taskListRequestId !== requestId) return { kind: 'superseded' };
       if (result.ready === false) {
         // 引擎还没起来（冷启动 20~30s）。主进程会顺手把上次读到的列表快照带回来
         // （见 ScheduledTaskSnapshotStore）：有快照就直接显示，不要把用户已经见过的
         // 列表换成「定时任务服务正在启动...」——那是"数据凭空消失"的观感，也是这份
         // 快照存在的全部理由。确实没有任何数据时才进 Starting。
+        //
+        // 两条都不算失败：主进程网关起来后会 emitFullRefresh，渲染层会自己重来一次，
+        // 在这里补火只是白打三轮网关。
         if (result.tasks && result.tasks.length > 0) {
           checkTasksForAnomalies(result.tasks);
           store.dispatch(setTasks(result.tasks));
-          return;
+          return { kind: 'ok' };
         }
         store.dispatch(setTaskListStatus(ScheduledTaskDataStatus.Starting));
-        return;
+        return { kind: 'ok' };
       }
       if (result.success && result.tasks) {
         checkTasksForAnomalies(result.tasks);
@@ -357,16 +450,102 @@ export class ScheduledTaskService {
         // 刻已经没有存在理由，收不掉就会出现「任务早停了、界面还在滚已运行时间」。
         this.reconcileLocalRunState(result.tasks);
         store.dispatch(setTasks(result.tasks));
-      } else {
-        const message = result.error || 'Failed to load scheduled tasks';
-        store.dispatch(setTaskListError(message));
+        return { kind: 'ok' };
       }
+      return { kind: 'failed', error: result.error || 'Failed to load scheduled tasks' };
     } catch (err: unknown) {
-      if (this.taskListRequestId !== requestId) return;
-      const message = err instanceof Error ? err.message : String(err);
-      store.dispatch(setTaskListError(message));
-      store.dispatch(setError(message));
+      if (this.taskListRequestId !== requestId) return { kind: 'superseded' };
+      return { kind: 'failed', error: err instanceof Error ? err.message : String(err) };
     }
+  }
+
+  /**
+   * 起一轮后台补火。
+   *
+   * 用「代际」而不是布尔锁：补火期间又踩到一次失败（点 ▶ 后的回读、onRefresh 重放）
+   * 应该**接过**这一轮，否则旧链走到一半把次数用完、新的一次失败就没人管了。
+   * 旧链在下一个检查点看到代际变了就自行退出，不会两链并行打网关。
+   */
+  private startTaskListAutoRetry(firstError: string, silent: boolean): void {
+    if (this.disposed) return;
+    this.taskListRetryGeneration += 1;
+    const generation = this.taskListRetryGeneration;
+    void this.runTaskListAutoRetry(firstError, generation, silent);
+  }
+
+  private isTaskListRetryCurrent(generation: number): boolean {
+    return !this.disposed && this.taskListRetryGeneration === generation;
+  }
+
+  /**
+   * @param silent 静默刷新（屏幕上已有列表）起的那一轮：三轮都补不回来也不落 Error，
+   *   只留日志。把用户正看着的列表换成失败页，比「刷新慢一点」糟得多。
+   */
+  private async runTaskListAutoRetry(
+    firstError: string,
+    generation: number,
+    silent: boolean,
+  ): Promise<void> {
+    let lastError = firstError;
+    for (let attempt = 0; attempt < TASK_LIST_AUTO_RETRY_DELAYS_MS.length; attempt += 1) {
+      await this.waitForTaskListRetry(TASK_LIST_AUTO_RETRY_DELAYS_MS[attempt]);
+      if (!this.isTaskListRetryCurrent(generation)) return;
+
+      const outcome = await this.fetchTaskList();
+      if (!this.isTaskListRetryCurrent(generation)) return;
+      if (outcome.kind === 'ok') {
+        logTaskListAutoRetry('info', `task list recovered on auto retry #${attempt + 1}`);
+        return;
+      }
+      if (outcome.kind === 'superseded') return;
+      lastError = outcome.error;
+      logTaskListAutoRetry(
+        'warn',
+        `task list auto retry #${attempt + 1}/${TASK_LIST_AUTO_RETRY_DELAYS_MS.length} failed: ${outcome.error}`,
+      );
+    }
+    if (!this.isTaskListRetryCurrent(generation)) return;
+    logTaskListAutoRetry(
+      'warn',
+      `task list still failing after ${TASK_LIST_AUTO_RETRY_DELAYS_MS.length} auto retries${
+        silent ? ' (silent refresh; keeping the list on screen)' : ''
+      }`,
+    );
+    if (silent) return;
+    // 首屏三轮都没回来才把手动「重试」还给用户 —— 那才是真的需要人介入。
+    store.dispatch(setTaskListError(lastError));
+    store.dispatch(setError(lastError));
+  }
+
+  private waitForTaskListRetry(delayMs: number): Promise<void> {
+    // 同一时刻只有一条链在等（新链接手时旧链正卡在 wait 里），所以只需要一个取消口：
+    // 建新等待之前先把旧的放掉，旧链醒来会立刻发现代际不匹配并退出。
+    this.cancelTaskListRetryWait();
+    return new Promise<void>(resolve => {
+      this.taskListRetryWaitCancel = () => {
+        this.taskListRetryWaitCancel = null;
+        this.taskListRetryTimer = null;
+        resolve();
+      };
+      this.taskListRetryTimer = setTimeout(() => {
+        this.taskListRetryWaitCancel?.();
+      }, delayMs);
+    });
+  }
+
+  private cancelTaskListRetryWait(): void {
+    const cancel = this.taskListRetryWaitCancel;
+    this.taskListRetryWaitCancel = null;
+    if (this.taskListRetryTimer) {
+      clearTimeout(this.taskListRetryTimer);
+      this.taskListRetryTimer = null;
+    }
+    cancel?.();
+  }
+
+  private cancelTaskListAutoRetry(): void {
+    this.taskListRetryGeneration += 1;
+    this.cancelTaskListRetryWait();
   }
 
   async createTask(input: ScheduledTaskInput): Promise<string | null> {
@@ -377,9 +556,11 @@ export class ScheduledTaskService {
       const result = await api.create(input);
       if (result.success && result.task) {
         if (hasTaskDataAnomaly(result.task)) {
+          // 提示是给人看的：displayName 优先，`name` 常是英文 slug
+          // （见 src/scheduledTask/displayName.ts）。
           const msg = i18nService
             .t('scheduledTasksDataAnomalyWarning')
-            .replace('{name}', result.task.name);
+            .replace('{name}', resolveTaskDisplayName(result.task));
           showToast(msg);
         }
         store.dispatch(addTask(result.task));
@@ -502,7 +683,11 @@ export class ScheduledTaskService {
       this.refreshAfterRun(id);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
-      showToast(`${i18nService.t('scheduledTasksRunFailed')}: ${message}`);
+      // 只把「投递渠道不可用」那三条引擎原文翻成中文（2026-11-03 线上：微信关掉
+      // 后每次都弹 `delivery.channel is not configured: NextWork-weixin`）。其余
+      // 报错原样保留 —— 网关/模型的英文原文有诊断价值，不该被通用兜底吞掉。
+      const localized = localizeScheduledTaskDeliveryError(message);
+      showToast(`${i18nService.t('scheduledTasksRunFailed')}: ${localized ?? message}`);
       store.dispatch(setError(message));
       // 硬失败：这一跑根本没派出去（网关/模型拒绝），锁要立刻放掉让按钮回到可点。
       // 成功那条路不解锁 —— 派发成功不等于跑完，等 settlePendingRun 拿到结局。

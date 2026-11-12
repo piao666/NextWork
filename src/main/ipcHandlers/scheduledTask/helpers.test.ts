@@ -323,7 +323,7 @@ describe('dedupeConversationMappings', () => {
     expect(result).toHaveLength(3);
   });
 
-  test('keeps the same peer when mappings belong to different agents', () => {
+  test('collapses the same peer across different agents, keeping the most recent', () => {
     const result = dedupeConversationMappings([
       { imConversationId: `group:${LOWER_PEER}`, agentId: 'main' },
       { imConversationId: `group:${LOWER_PEER}`, agentId: 'agent-2' },
@@ -331,7 +331,20 @@ describe('dedupeConversationMappings', () => {
     ]);
     expect(result).toEqual([
       { imConversationId: `group:${LOWER_PEER}`, agentId: 'main' },
-      { imConversationId: `group:${LOWER_PEER}`, agentId: 'agent-2' },
+    ]);
+  });
+
+  test('collapses the same direct peer across different agents (twin takeover)', () => {
+    // The 2026-11-11 report: the same dingtalk direct chat produced three
+    // picker options because the conversation had rows under main (binding),
+    // an active twin, and a historical mapping — different agentId values.
+    const result = dedupeConversationMappings([
+      { imConversationId: `acc1:direct:${LOWER_PEER}`, agentId: 'main' },
+      { imConversationId: `acc1:direct:${LOWER_PEER}`, agentId: 'dc864719' },
+      { imConversationId: `acc1:direct:${LOWER_PEER}` },
+    ]);
+    expect(result).toEqual([
+      { imConversationId: `acc1:direct:${LOWER_PEER}`, agentId: 'main' },
     ]);
   });
 });

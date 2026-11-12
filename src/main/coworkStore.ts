@@ -47,6 +47,7 @@ import {
   PlatformRegistry,
 } from '../shared/platform';
 import { LOCAL_ACCOUNT_OWNER_KEY } from './accountOwner';
+import { reconcileAgentUsage } from './agentUsage';
 import { t } from './i18n';
 import {
   ContinuityCapsuleSource,
@@ -1019,6 +1020,7 @@ interface CoworkSessionSearchOptions {
 
 export class CoworkStore {
   private db: Database.Database;
+  private agentUsageReconciled = false;
   private readonly sessionProjectionNotifications: SessionProjectionNotifications;
   private readonly knownIMPlatforms = new Set<string>(PlatformRegistry.platforms);
   /**
@@ -1059,7 +1061,9 @@ export class CoworkStore {
   private writeSessionProjections<T>(sessionIds: readonly string[], operation: () => T): T {
     return this.runSessionTransaction(() => {
       this.sessionProjectionNotifications.capture(sessionIds);
-      return operation();
+      const result = operation();
+      reconcileAgentUsage(this.db, sessionIds);
+      return result;
     });
   }
 
@@ -1425,6 +1429,36 @@ this.writeSessionProjections([id], () => {
         )
         .run(normalizedTaskId, normalizedSessionId);
     });
+  }
+
+  /**
+   * 反查「承载了某个定时任务播报的 IM 会话」—— setSessionAttributedTaskId 的读侧。
+   *
+   * 为什么必须有这条反查：IM 播报型任务的会话归属**只**写在这一列上
+   * （scheduled_task_id 刻意留空，理由见 setSessionAttributedTaskId），而运行历史
+   * 弹窗手里只有引擎给的 run sessionKey、没有会话 id。缺了这条反查，弹窗就只能让
+   * 引擎现造一份 transient 会话 —— 那份只有 user/assistant，客户端落库的 system
+   * 报错（余额不足、限流、超时）根本不在里面，于是同一个失败在列表行和详情里写成
+   * 两句话（2026-11-06 客户实机：列表「当前余额不足」，详情「模型这一轮没有生成
+   * 回复」）。
+   *
+   * 一个 IM 会话可能承载多个任务的播报，写入侧只记最近一次 —— 这里同口径取最近更新
+   * 的那条。任务后来被别的任务覆盖归属时查不到，调用方回落引擎历史，不会指错会话。
+   */
+  getSessionIdByAttributedTaskId(taskId: string): string | null {
+    const normalizedTaskId = taskId.trim();
+    if (!normalizedTaskId) return null;
+
+    const row = this.getOne<{ id: string }>(
+      `SELECT id
+       FROM cowork_sessions
+       WHERE attributed_task_id = ?
+         AND parent_session_id IS NULL
+       ORDER BY updated_at DESC, id DESC
+       LIMIT 1`,
+      [normalizedTaskId],
+    );
+    return row?.id ?? null;
   }
 
   /**
@@ -2461,6 +2495,128 @@ this.writeSessionProjections([id], () => {
     return this.mapConversationMessageRows(sessionId, rows);
   }
 
+  /**
+   * 底层 SQLite 句柄的只读风格暴露（消费方拿到的是同一个连接，但约定只许写
+   * 自家域的 kv 行）。2026-11-07「照杀但补记录」：丢终态 cron run 的运行历史
+   * 台账（src/scheduledTask/droppedRunLedger.ts）由 adapter 在落兜底消息的
+   * 同一现场写 kv —— adapter 手里只有 CoworkStore，没有 SqliteStore。先例：
+   * SqliteStore.getDatabase（同一约定）。别把它当通用后门：业务数据一律走
+   * 本类自己的方法。
+   */
+  getDatabase(): Database.Database {
+    return this.db;
+  }
+
+  /**
+   * [2026-11-07] 在 [fromMs, toMs] 窗口内找该会话最早一条带 cron run sessionKey
+   * 的消息，返回那个 key（`cron:<jobId>:run:<runId>` 形态）。
+   *
+   * 用途：run 丢终态（surfaceDroppedCronRunNotice）时反查这一轮属于哪个
+   * job/run —— run 起飞那一刻 surfaceCronRunTaskMessage 会把带该 key 的唤醒
+   * user 消息写进会话，所以窗口从 startedAtMs 稍向前、向后各放宽一点即可取到。
+   * 全量读走与 BUG-007 probe 同一条链（getAllConversationMessages），代价
+   * 相同：只在丢终态兜底现场调用（每个会话至多一次），不在轮询里跑。
+   */
+  getCronRunKeyFromSessionWindow(sessionId: string, fromMs: number, toMs: number): string | null {
+    if (!sessionId || !Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs < fromMs) {
+      return null;
+    }
+    const hit = this.scanCronRunKey(
+      sessionId,
+      message => message.timestamp >= fromMs && message.timestamp <= toMs,
+      'earliest',
+    );
+    return hit?.runKey ?? null;
+  }
+
+  /**
+   * [2026-11-07] 不给时间窗口时，从会话**尾部**倒着找最后一条带 cron run
+   * sessionKey 的消息，连它的时间戳一起返回（`cron:<jobId>:run:<runId>` 与
+   * 落库时刻）。
+   *
+   * 补的是 surfaceDroppedCronRunNotice 里 `startedAtMs === undefined` 那条路：
+   * 进程重启把 cronRunsInFlight（内存 Map）清空了，追踪标记连同起跑时刻一起丢，
+   * 没有窗口可查 —— 可会话尾部的唤醒消息还在（run 起飞那刻写进去的），它的时间
+   * 戳就是这一轮的起跑时刻。1106 现场（会话 0c3b20f5 / job 17176f23）走的就是
+   * 这条路：因为查不到窗口，兜底消息不带 cronJobId、kv 台账也没写，运行历史里
+   * 那轮凭空缺一格。
+   *
+   * 为什么取**最后一条**而不是最早一条：重启场景下这一轮是会话里最新的那轮，
+   * 它后面不会再有别轮的唤醒消息（有的话说明又有新轮起飞，那条更新、更该归它）。
+   * 全量读的代价与上一条相同（丢终态兜底现场，每会话至多一次）。
+   */
+  getLatestCronRunFromSessionTail(
+    sessionId: string,
+  ): { runKey: string; timestamp: number } | null {
+    if (!sessionId) return null;
+    return this.scanCronRunKey(sessionId, () => true, 'latest');
+  }
+
+  /**
+   * [2026-11-09] 重启后丢播报对账（adapter reconcileUnsurfacedInterruptedCronRun）
+   * 的判据用：取该会话中时间戳 >= fromMs 的全部消息（转录顺序）—— 从该轮唤醒
+   * 消息起看后面有没有已落的错误条 / assistant 正文，有则说明播报其实没丢（或
+   * run 被杀前已吐过字，CronRunNoResult 那句「没有任何结果」会成谎话）。
+   *
+   * 全量读走与 scanCronRunKey 同一条链（getAllConversationMessages），代价相同：
+   * 只在对账现场调用（每会话每轮至多一次），不在轮询里跑。读失败返回 null，
+   * 调用方按「查不到 = 不补」处理（宁缺勿错）。
+   */
+  getSessionMessagesFrom(sessionId: string, fromMs: number): CoworkMessage[] | null {
+    if (!sessionId || !Number.isFinite(fromMs)) return null;
+    try {
+      // ⚠️ **必须包含 `system` 行**（2026-11-11 修）。旧实现走
+      // getAllConversationMessages()，其 SQL 是 `type IN ('user','assistant')`
+      // —— 错误条恰恰是 system，被过滤得干干净净，reconcile 闸⑤的 hasErrorNotice
+      // 恒 false、闸门静默失效（与 getRecentSessionMessages 注释里 2026-09-27 那条
+      // 同款坑，同一个读取器又踩了一次）。2026-11-11 现场（[定时] 会议准备，
+      // job 3660a796）：退出应用打断 cron run，09:54:46 的 cron 终态事件正常
+      // 送达并落了 CronRunInterruptedByRestart 系统条，13 秒后 reconcile 看不见
+      // 它，又补了一条 CronRunNoResult —— 同一次失败在会话里报了两遍。
+      // 时间下界顺带下沉到 SQL（等价，只读该轮之后的窗口）。
+      const rows = this.getAll<CoworkMessageRow>(
+        `
+        SELECT id, type, content, metadata, created_at, sequence
+        FROM cowork_messages
+        WHERE session_id = ? AND created_at >= ?
+        ORDER BY COALESCE(sequence, created_at) ASC, created_at ASC, ROWID ASC
+      `,
+        [sessionId, fromMs],
+      );
+      return this.mapConversationMessageRows(sessionId, rows);
+    } catch {
+      return null;
+    }
+  }
+
+  /** user/assistant 转录里按 `accept` 过滤、按 `order` 取第一条命中 cron run
+   *  sessionKey 的消息。两条反查共用这一段（读库、容错、metadata 形态判断）。 */
+  private scanCronRunKey(
+    sessionId: string,
+    accept: (message: CoworkMessage) => boolean,
+    order: 'earliest' | 'latest',
+  ): { runKey: string; timestamp: number } | null {
+    let messages;
+    try {
+      messages = this.getAllConversationMessages(sessionId);
+    } catch {
+      return null;
+    }
+    if (!Array.isArray(messages)) return null;
+    const indices = order === 'earliest'
+      ? messages.map((_, index) => index)
+      : messages.map((_, index) => index).reverse();
+    for (const index of indices) {
+      const message = messages[index];
+      if (!message || !accept(message)) continue;
+      const key = (message.metadata as Record<string, unknown> | undefined)?.openclawCronRunSessionKey;
+      if (typeof key === 'string' && key.trim()) {
+        return { runKey: key.trim(), timestamp: message.timestamp };
+      }
+    }
+    return null;
+  }
+
   getSessionMessageRailIndex(sessionId: string): CoworkMessageRailIndexItem[] {
     const rows = this.getAll<{
       id: string;
@@ -3127,12 +3283,28 @@ this.writeSessionProjections([id], () => {
       'skillWorkshopScanIntervalDays',
       'skillWorkshopLastDisabledAt',
     ] as const;
+    // ⚠️ **2026-11-07：必须 ORDER BY，且同一 key 只留第一条。**
+    //   `cowork_config` 的主键是 `(owner_account_key, key)` 复合键，账号隔离 2026-10-08 下线后
+    //   读侧不再按 owner 过滤 ⇒ 同一个 key 在库里**可以有多行**（换过登录账号 / owner key
+    //   变过就多一行，旧行没有任何清理逻辑）。
+    //   原写法是裸 `SELECT key, value` + `new Map(rows.map(...))`：Map 是「后写覆盖先写」，
+    //   等于「哪一行生效」完全交给 SQLite 的返回顺序，**没有任何保证**。
+    //   真机实证（2026-11-07，NextWorkDev 库）：`skillWorkshopAutonomousEnabled` 有两行、
+    //   值相反（`1` / `0`），于是出现「关掉开关切个 tab 回来又变成开」这类跳变；周期同理
+    //   （用户报的「选了 1 天回来变 7 天」）。
+    //   现口径**对齐 setConfig 里读上一状态那处**（`ORDER BY updated_at DESC LIMIT 1`）：
+    //   一律取**最近写入**的那一行。
     const configRows = this.getAll<{ key: string; value: string }>(
       `SELECT key, value FROM cowork_config
-       WHERE key IN (${configKeys.map(() => '?').join(', ')})`,
+       WHERE key IN (${configKeys.map(() => '?').join(', ')})
+       ORDER BY updated_at DESC`,
       [...configKeys],
     );
-    const cfg = new Map(configRows.map(r => [r.key, r.value]));
+    // 先到的（updated_at 最新）留下；同一 key 后续的旧行直接丢弃。
+    const cfg = new Map<string, string>();
+    for (const row of configRows) {
+      if (!cfg.has(row.key)) cfg.set(row.key, row.value);
+    }
 
     return {
       workingDirectory: cfg.get('workingDirectory') || getDefaultWorkingDirectory(),
@@ -3876,6 +4048,10 @@ this.writeSessionProjections([id], () => {
   // ========== Agent CRUD ==========
 
   listAgents(): Agent[] {
+    if (!this.agentUsageReconciled) {
+      reconcileAgentUsage(this.db);
+      this.agentUsageReconciled = !this.db.inTransaction;
+    }
     interface AgentRow {
       id: string;
       name: string;
@@ -4116,7 +4292,7 @@ this.writeSessionProjections([id], () => {
 
   markAgentAsUsed(id: string): void {
     const now = Date.now();
-    this.db.prepare('UPDATE agents SET last_used_at = ?, updated_at = ? WHERE id = ?').run(now, now, id);
+    this.db.prepare('UPDATE agents SET last_used_at = MAX(COALESCE(last_used_at, 0), ?), updated_at = ? WHERE id = ?').run(now, now, id);
   }
 
   markAgentReadAtEntry(id: string, entry: AgentReadEntry): void {

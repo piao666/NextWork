@@ -1,0 +1,124 @@
+diff --git a/src/agents/embedded-agent-subscribe.handlers.lifecycle.test.ts b/src/agents/embedded-agent-subscribe.handlers.lifecycle.test.ts
+index 6c4c92aae..14a884df3 100644
+--- a/src/agents/embedded-agent-subscribe.handlers.lifecycle.test.ts
++++ b/src/agents/embedded-agent-subscribe.handlers.lifecycle.test.ts
+@@ -292,6 +292,76 @@ describe("handleAgentEnd", () => {
+     });
+   });
+ 
++  // 2026-11-07（NextWork 诊断包 d55f55f6）：GENERIC "LLM request failed." 回落分两个
++  // 形态。「有原文但认不出」那条 classifyProviderRuntimeFailureKind 本就给
++  // "unclassified"（见第一条用例，canary 实测）；「原文根本没留下」这条（assistant
++  // errorMessage 为空，d55f55f6 的真实形态——那轮的 errorDetail 里连
++  // providerRuntimeFailureKind/rawErrorHash 都没有）此前零信号，lifecycle 事件现在
++  // 显式带 unclassifiedRawError="missing"。标记值不含任何原文片段，上面两条 canary
++  // 抑制语义不变。
++  it("marks assistant errors that never produced raw error text as missing", async () => {
++    const onAgentEvent = vi.fn();
++    const ctx = createContext(
++      { role: "assistant", stopReason: "error", content: [] },
++      { onAgentEvent },
++    );
++
++    await handleAgentEnd(ctx);
++
++    expect(onAgentEvent).toHaveBeenCalledWith({
++      stream: "lifecycle",
++      data: expect.objectContaining({
++        phase: "error",
++        unclassifiedRawError: "missing",
++      }),
++    });
++  });
++
++  it("reports unparseable raw errors via the existing unclassified kind, not the marker", async () => {
++    const onAgentEvent = vi.fn();
++    const ctx = createContext(
++      {
++        role: "assistant",
++        stopReason: "error",
++        errorMessage: "SECRET_CANARY_69737",
++        content: [],
++      },
++      { onAgentEvent },
++    );
++
++    await handleAgentEnd(ctx);
++
++    expect(onAgentEvent).toHaveBeenCalledWith({
++      stream: "lifecycle",
++      data: expect.objectContaining({
++        phase: "error",
++        error: "LLM request failed.",
++        providerRuntimeFailureKind: "unclassified",
++      }),
++    });
++    const firstCall = onAgentEvent.mock.calls[0] as Array<{ data?: Record<string, unknown> }>;
++    expect(firstCall?.[0]?.data?.unclassifiedRawError).toBeUndefined();
++    expect(JSON.stringify(onAgentEvent.mock.calls)).not.toContain("SECRET_CANARY_69737");
++  });
++
++  it("omits the unclassified marker when any classification field is present", async () => {
++    const onAgentEvent = vi.fn();
++    const ctx = createContext(
++      {
++        role: "assistant",
++        stopReason: "error",
++        errorMessage: "connection refused",
++        content: [{ type: "text", text: "" }],
++      },
++      { onAgentEvent },
++    );
++
++    await handleAgentEnd(ctx);
++
++    const firstCall = onAgentEvent.mock.calls[0] as Array<{ data?: Record<string, unknown> }>;
++    expect(firstCall?.[0]?.data?.unclassifiedRawError).toBeUndefined();
++  });
++
+   it("logs the resolved error message when run ends with assistant error", async () => {
+     const onAgentEvent = vi.fn();
+     const ctx = createContext(
+diff --git a/src/agents/embedded-agent-subscribe.handlers.lifecycle.ts b/src/agents/embedded-agent-subscribe.handlers.lifecycle.ts
+index 0058f3493..8c8e892e2 100644
+--- a/src/agents/embedded-agent-subscribe.handlers.lifecycle.ts
++++ b/src/agents/embedded-agent-subscribe.handlers.lifecycle.ts
+@@ -167,8 +167,24 @@ export function handleAgentEnd(
+         provider: lastAssistant.provider,
+       }).textPreview ?? GENERIC_ASSISTANT_ERROR_TEXT;
+     lifecycleErrorText = safeErrorText;
++    // 2026-11-07（NextWork 诊断包 d55f55f6）：失败回落到 GENERIC "LLM request
++    // failed." 时有两个形态，此前只有一个有信号——
++    //   有原文但认不出：classifyProviderRuntimeFailureKind 本就返回 "unclassified"
++    //   （rawErrorHash 同场在场），下游已经能说「认不出」；
++    //   原文根本没留下（assistant 侧 errorMessage 为空，d55f55f6 实证）：observedError
++    //   整体为空，连 "unclassified" 都没有，下游只剩 provider/model 两行，无从开口。
++    // 这里补的只针对后者：四个分类字段全空时显式落 unclassifiedRawError="missing"。
++    // 值不含任何原文片段，SECRET_CANARY 的用户面抑制语义不变（原文永不进事件）。
++    const unclassifiedRawError =
++      !failoverReason &&
++      !observedError.providerRuntimeFailureKind &&
++      !observedError.providerErrorType &&
++      !observedError.httpCode
++        ? "missing"
++        : undefined;
+     lifecycleErrorMetadata = {
+       ...(failoverReason ? { failoverReason } : {}),
++      ...(unclassifiedRawError ? { unclassifiedRawError } : {}),
+       ...(lastAssistant.model ? { model: lastAssistant.model } : {}),
+       ...(lastAssistant.provider ? { provider: lastAssistant.provider } : {}),
+       ...(observedError.providerRuntimeFailureKind
+diff --git a/src/gateway/server-chat.ts b/src/gateway/server-chat.ts
+index 67cab29dc..fbf3e34e9 100644
+--- a/src/gateway/server-chat.ts
++++ b/src/gateway/server-chat.ts
+@@ -97,6 +97,9 @@ const SAFE_CHAT_ERROR_METADATA_KEYS = [
+   "providerRuntimeFailureKind",
+   "providerErrorType",
+   "httpCode",
++  // 2026-11-07：lifecycle 层的显式「未能归类」标记（值只有 unparsed/missing，
++  // 无原文内容）——放行它，app 的技术详情才能把「引擎没认出来」说出口。
++  "unclassifiedRawError",
+   "rawErrorHash",
+   "rawErrorFingerprint",
+   "requestIdHash",

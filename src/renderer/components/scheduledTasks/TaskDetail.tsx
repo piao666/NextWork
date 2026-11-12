@@ -3,6 +3,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
 import { DeliveryMode, TaskStatus } from '../../../scheduledTask/constants';
+import { resolveTaskDisplayName } from '../../../scheduledTask/displayName';
 import type {
   ScheduledTask,
   ScheduledTaskChannelOption,
@@ -30,8 +31,10 @@ import {
   formatScheduleLabel,
   getTaskDisplayStatus,
   isEngineInternalSessionKey,
+  isLocalProviderSkippedError,
   isScheduledTaskModelUnavailable,
   resolveScheduledTaskErrorDetail,
+  type ScheduledTaskErrorEvidence,
 } from './utils';
 
 const lastRunStatusLabelKeys: Record<TaskStatus, string> = {
@@ -64,6 +67,9 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
     (state: RootState) => state.scheduledTask.pendingRunAtMs[task.id],
   );
   const displayStatus = getTaskDisplayStatus(task);
+  // 标题与删除确认都给人看：displayName 优先（`name` 常是引擎里的英文 slug，
+  // 见 src/scheduledTask/displayName.ts）。与列表卡片保持同一套取值。
+  const taskTitle = resolveTaskDisplayName(task);
   const isRunning = displayStatus === 'running' || pendingRunAtMs !== undefined;
   // 计时从派发时刻起算：引擎的 runningAtMs 要等下一轮状态回来才写进来。
   const runningAtMs = task.state.runningAtMs ?? pendingRunAtMs;
@@ -174,6 +180,13 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
 
   const lastStatus = task.state.lastStatus;
   const nextRunRelative = formatNextRunRelative(task.state.nextRunAtMs);
+  // BUG-004 超时判定证据：任务级 lastDurationMs + payload 配的 timeoutSeconds。
+  // 带上它，被引擎 chat 出口洗成「思考已完成，但没有输出内容」的超时失败会
+  // 改写成超时文案（真实成因 2026-11-03 定案：LLM request timed out 跑满墙钟）。
+  const taskErrorEvidence: ScheduledTaskErrorEvidence = {
+    durationMs: task.state.lastDurationMs,
+    timeoutSeconds: task.payload.kind === 'agentTurn' ? task.payload.timeoutSeconds : null,
+  };
   // Delivery failures of jobs WITHOUT an explicit channel target are already
   // downgraded (state.lastError null) in the main process; whatever lastError
   // survives belongs to jobs that picked a channel/conversation or real
@@ -182,8 +195,21 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
   // 友好文案之下的引擎原文（只有被替换过才有）。没有它时，一句「任务执行出错，
   // 请重试」就等于把失败原因彻底丢掉 —— 2026-09-27 用户就是找不到报错在哪。
   const errorDetail = showErrorBanner
-    ? resolveScheduledTaskErrorDetail(task.state.lastError)
+    ? resolveScheduledTaskErrorDetail(task.state.lastError, taskErrorEvidence)
     : null;
+  // 「跳过」的自助解释（2026-11-06 用户现场）：任务状态只剩「跳过」两个字，
+  // 用户不知道是什么意思。引擎在本地 provider 探活失败（预检超时）时会写
+  // lastError 并把 run 记成 skipped —— 那是「本地服务没响应上，下个计划时间
+  // 自动重试」，不是任务坏了。命中这条判据才显示提示（黄色，不是错误红），
+  // 其余跳过原因（disabled / not-due 等）引擎不落 lastError，保持原样。
+  const skippedNotice =
+    lastStatus === TaskStatus.Skipped
+      && task.state.lastError
+      && isLocalProviderSkippedError(task.state.lastError)
+      ? sanitizeUserVisibleBrandText(
+        formatScheduledTaskLastError(task.state.lastError, taskErrorEvidence),
+      )
+      : null;
   const showConsecutiveWarning = task.state.consecutiveErrors >= 2;
   // Saved model no longer resolves against the current catalog: the next
   // trigger fails at the engine allowlist, so surface it here (not only in
@@ -202,7 +228,7 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
       <div className="flex items-start justify-between gap-4">
         <div className="min-w-0">
           <div className="flex items-center gap-2.5">
-            <h2 className="truncate text-xl font-semibold text-foreground">{task.name}</h2>
+            <h2 className="truncate text-xl font-semibold text-foreground">{taskTitle}</h2>
             {!showRunningBanner && <TaskStatusChip status={displayStatus} />}
           </div>
           {task.description && (
@@ -242,7 +268,7 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
           </button>
           <button
             type="button"
-            onClick={() => onRequestDelete(task.id, task.name)}
+            onClick={() => onRequestDelete(task.id, taskTitle)}
             className="rounded-lg p-2 text-secondary transition-colors hover:bg-red-50 hover:text-red-500 dark:hover:bg-red-900/20"
             title={i18nService.t('scheduledTasksDelete')}
           >
@@ -379,7 +405,9 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
         </div>
         {showErrorBanner && (
           <div className="mt-3 break-words rounded-lg border border-red-500/20 bg-red-500/[0.06] px-3 py-2 text-xs leading-5 text-red-600 dark:text-red-400">
-            {sanitizeUserVisibleBrandText(formatScheduledTaskLastError(task.state.lastError ?? ''))}
+            {sanitizeUserVisibleBrandText(
+              formatScheduledTaskLastError(task.state.lastError ?? '', taskErrorEvidence),
+            )}
             {errorDetail && (
               <details className="mt-1.5">
                 <summary className="cursor-pointer text-muted transition-colors hover:text-secondary">
@@ -390,6 +418,11 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
                 </pre>
               </details>
             )}
+          </div>
+        )}
+        {skippedNotice && (
+          <div className="mt-3 break-words rounded-lg border border-yellow-500/20 bg-yellow-500/[0.06] px-3 py-2 text-xs leading-5 text-yellow-700 dark:text-yellow-400">
+            {skippedNotice}
           </div>
         )}
         {showConsecutiveWarning && (

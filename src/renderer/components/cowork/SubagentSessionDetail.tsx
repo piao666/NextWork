@@ -3,6 +3,14 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useSelector } from 'react-redux';
 
 import { selectIsPostpaidEnterpriseAccount } from '../../features/enterpriseAccount/selectors';
+import {
+  LocalFileRescueProvider,
+  useLocalFileRescueResolver,
+} from '../../providers/LocalFileRescueProvider';
+import {
+  collectRescueSourcePaths,
+  parseWrittenPathReceipts,
+} from '../../services/artifactPathRescue';
 import { i18nService } from '../../services/i18n';
 import type { RootState } from '../../store';
 import type { CoworkMessage, SubagentSessionSummary } from '../../types/cowork';
@@ -111,10 +119,22 @@ const SubagentSessionDetail: React.FC<SubagentSessionDetailProps> = ({ subagent,
     }] as CoworkMessage[];
   }, [messages, subagent.task, subagent.createdAt]);
 
+  // 同名文件兜底（判据见 services/artifactPathRescue.ts）：子代理的回复同样由模型
+  // 手写链接，只在工具回执里取真实落盘路径。
+  const localFileRescuePaths = useMemo(() => {
+    const receiptPaths: string[] = [];
+    for (const message of messages) {
+      if (message.type !== 'tool_result' || !message.content) continue;
+      receiptPaths.push(...parseWrittenPathReceipts(message.content));
+    }
+    return collectRescueSourcePaths([], receiptPaths);
+  }, [messages]);
+  const localFileRescueResolver = useLocalFileRescueResolver(localFileRescuePaths);
+
   return (
     <div className="flex h-full flex-col">
       {/* Header */}
-      <div className="draggable flex h-12 items-center gap-3 border-b border-border px-4 bg-background shrink-0">
+      <div className="draggable flex h-16 items-center gap-3 border-b border-border px-4 bg-background shrink-0">
         <div className="non-draggable flex items-center gap-2">
           {isSidebarCollapsed && !isWindows && (
             <div className="flex items-center gap-1 mr-1 pl-[68px]">
@@ -183,6 +203,7 @@ const SubagentSessionDetail: React.FC<SubagentSessionDetailProps> = ({ subagent,
         )}
 
         {!loading && (
+          <LocalFileRescueProvider resolver={localFileRescueResolver}>
           <ConversationTurnsView
             isPostpaid={isPostpaid}
             messages={effectiveMessages}
@@ -190,6 +211,7 @@ const SubagentSessionDetail: React.FC<SubagentSessionDetailProps> = ({ subagent,
             readOnly={true}
             headerAgent={headerAgent}
           />
+          </LocalFileRescueProvider>
         )}
       </div>
 

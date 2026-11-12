@@ -11,13 +11,14 @@ import { ProfileFile } from '../../../shared/agentDistillation/contracts';
 import { agentService } from '../../services/agent';
 import { waitForAgentCollaborationSave } from '../../services/agentCollaboration';
 import { unwrapDistillation } from '../../services/agentDistillation';
+import { getProfileValidationError } from '../../services/agentProfileValidation';
 import { i18nService } from '../../services/i18n';
 import { imService } from '../../services/im';
 import { RootState } from '../../store';
 import type { Model } from '../../store/slices/modelSlice';
 import type { Agent } from '../../types/agent';
 import type { DingTalkInstanceConfig, DiscordInstanceConfig, FeishuInstanceConfig, IMGatewayConfig, NimInstanceConfig, PopoInstanceConfig, QQInstanceConfig, TelegramInstanceConfig, WecomInstanceConfig } from '../../types/im';
-import { getAgentDisplayName, getAgentDisplayNameById, isDefaultAgentId } from '../../utils/agentDisplay';
+import { getAgentDisplayName, isDefaultAgentId } from '../../utils/agentDisplay';
 import { resolveOpenClawModelRef, toOpenClawModelRef } from '../../utils/openclawModelRef';
 import { getVisibleIMPlatforms } from '../../utils/regionFilter';
 import Modal from '../common/Modal';
@@ -264,12 +265,20 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
     if (saving || !profileRevision) return;
     // 与「我的员工」编辑页 / 新建数字员工弹窗同一套规则：名称、描述均为必填
     if (!name.trim() || !description.trim()) return;
+    const files = { [ProfileFile.Agents]: role, [ProfileFile.Identity]: identity, [ProfileFile.Soul]: systemPrompt, [ProfileFile.User]: userInfo };
+    const validationError = getProfileValidationError(files);
+    if (validationError) {
+      setActiveTab(AgentDetailTab.Settings);
+      setSettingsSubTab(validationError.section);
+      window.dispatchEvent(new CustomEvent('app:showToast', { detail: validationError.message }));
+      return;
+    }
     const changedFields = getChangedFields();
     setSaving(true);
     try {
       const saved = await unwrapDistillation(window.electron.agents.distillation.saveProfile({
         agentId, revision: profileRevision,
-        files: { [ProfileFile.Agents]: role, [ProfileFile.Identity]: identity, [ProfileFile.Soul]: systemPrompt, [ProfileFile.User]: userInfo },
+        files,
         updates: {
           name: name.trim(), description: description.trim(), model: model ? toOpenClawModelRef(model) : '',
           workingDirectory: workingDirectory.trim(), icon: icon.trim(), skillIds, subagentAllowAgentIds,
@@ -364,11 +373,6 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
     const cfg = imConfig[platform as keyof typeof imConfig];
     if (!cfg || typeof cfg !== 'object') return false;
     return 'enabled' in cfg && (cfg as { enabled: boolean }).enabled === true;
-  };
-
-  /** Resolve agent name by id */
-  const getAgentName = (aid: string): string | null => {
-    return getAgentDisplayNameById(aid, agents);
   };
 
   const nameInputValue = isMainAgent && !nameTouched
@@ -527,7 +531,6 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
           const boundToOther = Boolean(otherAgentId && otherAgentId !== agentId && !claimingForMain && !boundKeys.has(bindingKey));
           const canToggle = !isMainAgent || boundToOther || claimingForMain;
           const isBound = isMainAgent ? claimingForMain || !boundToOther : boundKeys.has(bindingKey);
-          const otherAgentName = boundToOther ? getAgentName(otherAgentId ?? '') : null;
 
           return (
             <div
@@ -546,11 +549,6 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
                     {i18nService.t(platform)}
                   </span>
                   {enabledInstances.length > 1 && <small>{inst.instanceName}</small>}
-                  {boundToOther && otherAgentName && (
-                    <span className="text-xs text-amber-600 dark:text-amber-400 bg-amber-500/10 px-1.5 py-0.5 rounded">
-                      {(i18nService.t('agentIMBoundToOther') || '绑给 {agent}').replace('{agent}', otherAgentName)}
-                    </span>
-                  )}
                 </div>
                 {renderToggle(isBound)}
               </div>
@@ -570,7 +568,6 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
     const boundToOther = Boolean(configured && otherAgentId && otherAgentId !== agentId && !claimingForMain && !boundKeys.has(platform));
     const canToggle = configured && (!isMainAgent || boundToOther || claimingForMain);
     const isBound = isMainAgent ? configured && (claimingForMain || !boundToOther) : boundKeys.has(platform);
-    const otherAgentName = boundToOther ? getAgentName(otherAgentId ?? '') : null;
 
     return (
       <div
@@ -593,11 +590,6 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
               </div>
             )}
           </div>
-          {boundToOther && otherAgentName && (
-            <span className="text-xs text-amber-600 dark:text-amber-400 bg-amber-500/10 px-1.5 py-0.5 rounded">
-              {(i18nService.t('agentIMBoundToOther') || '�?{agent}').replace('{agent}', otherAgentName)}
-            </span>
-          )}
         </div>
         <div className="agent-settings-im-status">
           {configured ? (

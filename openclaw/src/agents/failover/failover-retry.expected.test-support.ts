@@ -30,6 +30,7 @@ export const failoverRetryExpectations = {
   "billing-context-prompt-token-count": false,
   "billing-context-compaction-failed": false,
   "billing-context-413": false,
+  "billing-context-413-openai-error": false,
   "billing-context-anthropic-json": false,
   "billing-context-anthropic-400-json": false,
   "billing-context-kimi-limit": false,

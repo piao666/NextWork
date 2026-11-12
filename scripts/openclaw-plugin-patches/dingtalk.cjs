@@ -181,6 +181,214 @@ function patchDingtalkLeakyErrorMessage(messageHandlerPath, label, log) {
   log(`Patched ${label}: the fallback reply no longer leaks the raw engine error (and its absolute paths)`);
 }
 
+/**
+ * ask_user 选项提示的钉钉端投递（2026-11-05）。
+ *
+ * 症状：手机上让机器人「问用户选哪个」时，钉钉里什么都看不到——只有「思考中」，
+ * 输入框被禁用，等 15 分钟超时。PC 端却能看到选项卡片。
+ *
+ * 根因：PC 端的卡片来自桌面客户端订阅 gateway `question.requested` 事件自行渲染，
+ * 与 IM 通道无关。IM 通道这一侧，引擎把 ask_user 的问题按 `kind: "tool"` +
+ * `channelData.askUser` 投递（问题正文、编号选项、回复指引都已由引擎拼进 text，#3
+ * 且享有最高投递优先级，绕过全部进度抑制闸门），但本插件的 `deliver` 只有
+ * `"final"` 与 `"block"` 两条分支，`"tool"` 走到底直接 return——一行日志都不打。
+ * 表情问答（capabilities.reactions = false）与按钮回调也都没有实现。
+ *
+ * 修复：在 `deliver` 里补一条 ask_user 分支，把引擎拼好的纯文本按普通消息发出。
+ * 用户看得见编号选项，直接打字回「1」或选项原文即可；文字答案由引擎
+ * `claimPendingAgentQuestionAnswer` 认领（IM 入站消息被硬编码了
+ * `isInboundUserMessage: true`，认领链路本来通着）。
+ *
+ * 实现细节：
+ * - 不写进 `deliveredFinalTexts`（那是 final 去重集合），也不进 `asyncMode` 累积——
+ *   问句是阻塞等待，必须先让用户看见，不能攒到最后一起发。
+ * - 甩开 AI Card：卡片是给「一次完整回复」的流式容器，问句只需要静态一段文字。
+ * - src 是 TS（`account.config as DingtalkConfig`），dist 是编译后的 JS（无类型断言），
+ *   两份 replacement 分开；缩进由捕获组自适应（src 8 空格 / dist tab）。
+ */
+function patchDingtalkAskUserPrompt(messageHandlerPath, label, log) {
+  if (!fs.existsSync(messageHandlerPath)) {
+    log(`${label} not found, skipping ask_user prompt patch`);
+    return;
+  }
+
+  let src = fs.readFileSync(messageHandlerPath, 'utf8');
+  const patchMarker = 'dingtalk_ask_user_prompt_patch';
+  if (src.includes(patchMarker)) {
+    log(`${label} ask_user prompt patch already applied, skipping`);
+    return;
+  }
+
+  // 锚点是 `deliver` 体里紧跟文件路径处理之后的第一个语句；src / dist 形态一致。
+  const pattern = /^([ \t]*)const hasText = Boolean\(text\.trim\(\)\);$/m;
+  const match = src.match(pattern);
+  if (!match) {
+    log(`${label}: deliver anchor not found, skipping ask_user prompt patch`);
+    return;
+  }
+
+  const eol = src.includes('\r\n') ? '\r\n' : '\n';
+  const indent = match[1];
+  const isTs = messageHandlerPath.endsWith('.ts');
+  // src 是 2 空格逐层递进；dist 是 tsdown 产物，1 个 tab 逐层递进。
+  // 锚点缩进从捕获组自适应，内层单位必须跟着文件类型走，否则 dist 出来是 tab+空格混排。
+  const unit = isTs ? '  ' : '\t';
+  const L = (depth) => indent + unit.repeat(depth);
+  const configArg = isTs ? 'account.config as DingtalkConfig' : 'account.config';
+  // ReplyPayload 类型里没有 channelData；dist 是裸 JS，类型断言只放 src。
+  const payloadAccess = isTs ? '(payload as any)?.channelData?.askUser' : 'payload.channelData?.askUser';
+  const questionIdExpr = isTs ? '(askUserBinding as any).questionId' : 'askUserBinding.questionId';
+  const catchHead = isTs ? '} catch (error: any) {' : '} catch (error) {';
+  const sendOptions = '{ cfg, detectBareAliases: true }';
+  const mdSendOptions = '{ cfg, detectBareAliases: true }';
+
+  const injection = [
+    `${L(0)}// ===== ask_user 选项提示（钉钉端可见）=====`,
+    `${L(0)}// /* ${patchMarker} */ 引擎把 ask_user 的问题以 kind="tool" + channelData.askUser 投递`,
+    `${L(0)}// （问题正文、编号选项、回复指引已由引擎拼进 text）。原先只有 final / block 两条分支，`,
+    `${L(0)}// tool 一律静默丢弃 —— 钉钉端（尤其手机）完全看不到选项，只能干等超时。`,
+    `${L(0)}// 这里按普通消息发出，用户直接打字回编号或选项原文即可，认领走引擎的文字答案链路。`,
+    `${L(0)}// 不进去重集合、不进 asyncMode 累积：问句是阻塞等待，必须先让用户看见。`,
+    `${L(0)}const askUserBinding = ${payloadAccess};`,
+    `${L(0)}if (`,
+    `${L(1)}info?.kind !== "final" &&`,
+    `${L(1)}askUserBinding &&`,
+    `${L(1)}typeof askUserBinding === "object" &&`,
+    `${L(1)}text.trim()`,
+    `${L(0)}) {`,
+    `${L(1)}log.info(`,
+    `${L(2)}\`[DingTalk][deliver] ask_user 选项提示：kind=\${info?.kind}, questionId=\${${questionIdExpr} ?? "?"}, 文本长度=\${text.length}\``,
+    `${L(1)});`,
+    `${L(1)}try {`,
+    `${L(2)}for (const chunk of core.channel.text.chunkTextWithMode(`,
+    `${L(3)}text,`,
+    `${L(3)}textChunkLimit,`,
+    `${L(3)}chunkMode`,
+    `${L(2)})) {`,
+    `${L(3)}if (isTextMode) {`,
+    `${L(4)}if (groupReplyMode === 'markdown') {`,
+    `${L(5)}await sendMarkdownMessage(`,
+    `${L(6)}${configArg},`,
+    `${L(6)}sessionWebhook,`,
+    `${L(6)}chunk.split('\\n')[0]?.replace(/^[#*\\s\\->]+/, '').slice(0, 20) || 'Message',`,
+    `${L(6)}chunk,`,
+    `${L(6)}${mdSendOptions},`,
+    `${L(5)});`,
+    `${L(4)}} else {`,
+    `${L(5)}await sendTextMessage(`,
+    `${L(6)}${configArg},`,
+    `${L(6)}sessionWebhook,`,
+    `${L(6)}chunk,`,
+    `${L(6)}${sendOptions},`,
+    `${L(5)});`,
+    `${L(4)}}`,
+    `${L(3)}} else {`,
+    `${L(4)}await sendMessage(`,
+    `${L(5)}${configArg},`,
+    `${L(5)}sessionWebhook,`,
+    `${L(5)}chunk,`,
+    `${L(5)}{`,
+    `${L(6)}useMarkdown: true,`,
+    `${L(6)}log: params.runtime.log,`,
+    `${L(6)}cfg,`,
+    `${L(6)}detectBareAliases: true,`,
+    `${L(5)}}`,
+    `${L(4)});`,
+    `${L(3)}}`,
+    `${L(2)}}`,
+    `${L(2)}outboundUserVisibleThisTurn = true;`,
+    `${L(2)}log.info(\`[DingTalk][deliver] ✅ ask_user 选项提示发送成功\`);`,
+    `${L(1)}${catchHead}`,
+    `${L(2)}log.error(\`[DingTalk][deliver] ❌ ask_user 选项提示发送失败：\${error.message}\`);`,
+    `${L(1)}}`,
+    `${L(1)}return;`,
+    `${L(0)}}`,
+    '',
+  ].join(eol);
+
+  src = src.replace(pattern, `${injection}${match[0]}`);
+  fs.writeFileSync(messageHandlerPath, src);
+  log(`Patched ${label}: ask_user option prompts are now delivered as plain DingTalk messages`);
+}
+
+/**
+ * closeStreaming 的兜底灰条只在「用户最终没拿到内容」时才发。
+ *
+ * 原实现是 catch 一进来就 `sendFallbackErrorMessage('mediaProcess', ...)`，然后才尝试
+ * 用普通消息降级发送累积文本。于是只要 AI Card 收尾时任意一步抛错（token、媒体上传、
+ * 终帧 PUT…），用户会同时收到「完整正文 + ⚠️ 媒体文件处理失败，已发送文字回复」。
+ * 正文既然已经送达，这条提示就是纯噪音，而且把「卡片收尾失败」误报成「媒体处理失败」。
+ *
+ * 改法（最小）：把灰条挪到降级发送之后 —— 降级发送成功就不发；没内容可发、或降级
+ * 发送也失败时才发。
+ *
+ * 三处替换（锚点各文件唯一）：
+ * 1. catch 体里那行 `await sendFallbackErrorMessage('mediaProcess', ...)` → 换成
+ *    `let closeFallbackDelivered = false;`
+ * 2. `log.info(...降级发送成功...)` 前插 `closeFallbackDelivered = true;`
+ * 3. `} finally {` 前插 `if (!closeFallbackDelivered) { await sendFallbackErrorMessage(...) }`
+ *
+ * src 是 TS（单引号、`catch (sendErr: any)`），dist 是编译后 JS（双引号），缩进由捕获组
+ * 自适应（src 空格 / dist tab）。
+ */
+function patchDingtalkCloseStreamingFallback(dispatcherPath, label, log) {
+  if (!fs.existsSync(dispatcherPath)) {
+    log(`${label} not found, skipping closeStreaming fallback patch`);
+    return;
+  }
+
+  let src = fs.readFileSync(dispatcherPath, 'utf8');
+  const patchMarker = 'dingtalk_close_streaming_fallback_patch';
+  if (src.includes(patchMarker)) {
+    log(`${label} closeStreaming fallback patch already applied, skipping`);
+    return;
+  }
+
+  // 1. catch 体里那条「先发灰条」的语句
+  const earlyFallbackPattern = /^([ \t]*)await sendFallbackErrorMessage\((['"])mediaProcess\2, error\?\.message \|\| String\(error\)\);\r?$/m;
+  const earlyMatch = src.match(earlyFallbackPattern);
+  const successPattern = /^([ \t]*)log\.info\(`\[DingTalk\]\[closeStreaming\] ✅ 降级发送成功`\);\r?$/m;
+  const successMatch = src.match(successPattern);
+  const finallyPattern = /^([ \t]*)\} finally \{\r?\n(?:[ \t]*\/\/[^\n]*\r?\n)?[ \t]*accumulatedText = "";/m;
+  const finallyMatch = src.match(finallyPattern);
+  if (!earlyMatch || !successMatch || !finallyMatch) {
+    log(`${label}: closeStreaming anchors not found, skipping fallback patch`);
+    return;
+  }
+
+  const eol = src.includes('\r\n') ? '\r\n' : '\n';
+  const isTs = dispatcherPath.endsWith('.ts');
+  const unit = isTs ? '  ' : '\t';
+  const fallbackIndent = earlyMatch[1];
+  const L = (depth) => fallbackIndent + unit.repeat(depth);
+  const quote = earlyMatch[2];
+  const errorArg = 'error?.message || String(error)';
+
+  const declInjection = [
+    `${L(0)}// /* ${patchMarker} */ 灰条只在「用户最终没拿到内容」时才补发：`,
+    `${L(0)}// 下面先尝试降级发送正文，成功就说明用户已经拿到内容，不再补「媒体文件处理失败」的提示。`,
+    `${L(0)}let closeFallbackDelivered = false;`,
+  ].join(eol);
+
+  const flaggedInjection = `${successMatch[1]}closeFallbackDelivered = true;${eol}${successMatch[0]}`;
+
+  // 插到 `} finally {` 之前，但它是 catch 体内的语句，缩进跟 catch 体（earlyMatch）走，
+  // 不能沿用 `} finally {` 少一层的缩进。
+  const lateFallbackIndent = fallbackIndent;
+  const lateFallbackInjection = [
+    `${lateFallbackIndent}if (!closeFallbackDelivered) {`,
+    `${lateFallbackIndent}${unit}await sendFallbackErrorMessage(${quote}mediaProcess${quote}, ${errorArg});`,
+    `${lateFallbackIndent}}`,
+  ].join(eol) + eol;
+
+  src = src.replace(earlyFallbackPattern, declInjection);
+  src = src.replace(successPattern, flaggedInjection);
+  src = src.replace(finallyPattern, `${lateFallbackInjection}${finallyMatch[0]}`);
+
+  fs.writeFileSync(dispatcherPath, src);
+  log(`Patched ${label}: closeStreaming only sends the media-failure notice when the fallback reply itself failed`);
+}
+
 function findDingtalkDistMessageHandlers(pluginDir) {
   const distDir = path.join(pluginDir, 'dist');
   if (!fs.existsSync(distDir)) {
@@ -267,6 +475,136 @@ function patchDingtalkOutboundMediaErrorPropagation(channelPath, label, log) {
   ));
   fs.writeFileSync(channelPath, src);
   log(`Patched ${label}: outbound media sends now propagate DingTalk API failures`);
+}
+
+/**
+ * [P-54/S6b] 未知前缀 target 收口（2026-10-10 四问题 B 的仓内落地）。
+ *
+ * 钉钉连接器的 messaging.ts 在解析 target 时走 else 兜底——带未知前缀
+ * （如 "channel:060600286821508330"）的 target 被当 userId 去查人，必然查
+ * 不到，发送失败但队列状态仍写 completed（假成功）。上游文档声称已修但
+ * npm 包任何已发布版本不含该修复——本仓打补丁。
+ *
+ * 收口策略：在 sendTextToDingTalk / sendMediaToDingTalk 入口处校验 target
+ * 只接受 user:/group:/cid 裸 id 三种形态，带冒号的未知前缀一律抛错。
+ */
+function patchDingtalkTargetPrefixValidation(channelPath, label, log) {
+  if (!fs.existsSync(channelPath)) {
+    return;
+  }
+
+  let src = fs.readFileSync(channelPath, 'utf8');
+  const patchMarker = 'dingtalk_target_prefix_validation_patch';
+  if (src.includes(patchMarker)) {
+    log(`${label} target prefix validation patch already applied, skipping`);
+    return;
+  }
+
+  // 匹配 sendTextToDingTalk / sendMediaToDingTalk 函数体的入口段
+  // （两个函数都有 target 参数解构）
+  const pattern = /((?:async\s+)?function\s+(?:sendTextToDingTalk|sendMediaToDingTalk)\s*\([^)]*\)\s*\{)/g;
+  let match;
+  let patched = false;
+  while ((match = pattern.exec(src)) !== null) {
+    const insertAt = match.index + match[0].length;
+    const indent = '  ';
+    const guard = (
+      `${indent}// ${patchMarker}: reject unrecognized target prefixes
+` +
+      `${indent}if (typeof target === 'string' && target.includes(':') && !/^((user|group|cid):|[a-f0-9]+:)/.test(target)) {
+` +
+      `${indent}  throw new Error('Unrecognized target prefix: ' + target + ' — expected user:/group:/cid: or bare id');
+` +
+      `${indent}}
+`
+    );
+    src = src.slice(0, insertAt) + guard + src.slice(insertAt);
+    patched = true;
+    // 重新编译 pattern（src 变了，exec 的 lastIndex 会错位）
+    pattern.lastIndex = insertAt + guard.length;
+  }
+
+  if (!patched) {
+    log(`${label}: sendText/sendMedia function pattern not found, skipping target prefix validation`);
+    return;
+  }
+
+  fs.writeFileSync(channelPath, src);
+  log(`Patched ${label}: outbound sends now reject unrecognized target prefixes`);
+}
+
+/**
+ * BUG-002（2026-11-03）：钉钉超长消息拆条后截断/丢块。
+ *
+ * 症状：任务产出超长 markdown（存在远超 2000 字符的单行，如长段落、表格行）时，
+ * 消息被拆成两条，第二条内容被截断或整条丢失。
+ *
+ * 根因：outbound.chunker 的贪心累积分只在行间接缝处切——testChunk 超限时把
+ * currentChunk 推出去、`currentChunk = line` 原样接收。**单行自身超过 limit 时
+ * 没有任何切分**，这一块 chunk 以超限长度原样发出，被钉钉 API 拒收或截断。
+ *
+ * 修复：行超限时先 flush 累积块，再按 limit 硬切成多个 slice，保证任何 chunk
+ * 都不超限；多行块的接缝贪心逻辑不动。打在 src/channel.ts 与 dist/runtime-*.mjs
+ * 双份（两处 chunker 同源）。
+ */
+function patchDingtalkChunker(channelPath, label, log) {
+  if (!fs.existsSync(channelPath)) {
+    return;
+  }
+
+  let src = fs.readFileSync(channelPath, 'utf8');
+  const patchMarker = 'dingtalk_chunker_hard_split_patch';
+  if (src.includes(patchMarker)) {
+    log(`${label} chunker hard-split patch already applied, skipping`);
+    return;
+  }
+
+  // 锚点：chunker 函数体整体（chunker: 到 chunkerMode 行）。src（4 空格缩进）
+  // 与 dist（tab 缩进）形态不同，缩进用捕获组自适应；函数体内没有 chunkerMode
+  // 字样，非贪婪到第一个 chunkerMode 即为函数终点（尾随逗号在替换串里还原）。
+  const pattern = /([ \t]*)chunker: \(text, limit\) => \{[\s\S]*?\n([ \t]*)chunkerMode: "markdown",/;
+  const match = src.match(pattern);
+  if (!match) {
+    log(`${label}: chunker pattern not found, skipping hard-split patch`);
+    return;
+  }
+
+  const eol = src.includes('\r\n') ? '\r\n' : '\n';
+  const indent = match[1];
+  const inner = indent + '  ';
+  const replacement = [
+    `${indent}chunker: (text, limit) => {`,
+    `${inner}/* ${patchMarker} — BUG-002: lines longer than the limit used to pass`,
+    `${inner} * through un-split (currentChunk = line), yielding an over-limit chunk`,
+    `${inner} * the DingTalk API rejects or truncates. Hard-slice such lines instead. */`,
+    `${inner}const chunks = [];`,
+    `${inner}const lines = text.split("\\n");`,
+    `${inner}let currentChunk = "";`,
+    `${inner}for (const line of lines) {`,
+    `${inner}  if (line.length > limit) {`,
+    `${inner}    if (currentChunk) chunks.push(currentChunk);`,
+    `${inner}    currentChunk = "";`,
+    `${inner}    for (let i = 0; i < line.length; i += limit) {`,
+    `${inner}      chunks.push(line.slice(i, i + limit));`,
+    `${inner}    }`,
+    `${inner}    continue;`,
+    `${inner}  }`,
+    `${inner}  const testChunk = currentChunk + (currentChunk ? "\\n" : "") + line;`,
+    `${inner}  if (testChunk.length <= limit) {`,
+    `${inner}    currentChunk = testChunk;`,
+    `${inner}  } else {`,
+    `${inner}    if (currentChunk) chunks.push(currentChunk);`,
+    `${inner}    currentChunk = line;`,
+    `${inner}  }`,
+    `${inner}}`,
+    `${inner}if (currentChunk) chunks.push(currentChunk);`,
+    `${inner}return chunks;`,
+    `${indent}},`,
+  ].join(eol);
+
+  src = src.replace(pattern, `${replacement}${eol}${match[2]}chunkerMode: "markdown",`);
+  fs.writeFileSync(channelPath, src);
+  log(`Patched ${label}: chunker hard-splits lines longer than the limit (BUG-002)`);
 }
 
 function patchDingtalkAgentWorkspaceResolver(resolverPath, label, log) {
@@ -406,6 +744,19 @@ function patchDingtalk({ runtimeExtensionsDir, log }) {
     patchDingtalkLeakyErrorMessage(messageHandlerPath, label, log);
   }
 
+  // ask_user 选项提示 + closeStreaming 灰条收口，都在 src/reply-dispatcher.ts 与
+  // dist/message-handler-*.mjs 两份里各有一份实现（不经过 src/core/message-handler.ts），故单独遍历。
+  for (const dispatcherPath of [
+    path.join(pluginDir, 'src', 'reply-dispatcher.ts'),
+    ...findDingtalkDistMessageHandlers(pluginDir),
+  ]) {
+    const label = dispatcherPath.startsWith(pluginDir + path.sep + 'dist')
+      ? `dingtalk-connector/dist/${path.basename(dispatcherPath)}`
+      : 'dingtalk-connector/src/reply-dispatcher.ts';
+    patchDingtalkAskUserPrompt(dispatcherPath, label, log);
+    patchDingtalkCloseStreamingFallback(dispatcherPath, label, log);
+  }
+
   patchDingtalkAgentWorkspaceResolver(
     path.join(pluginDir, 'index.js'),
     'dingtalk-connector/index.js',
@@ -449,10 +800,39 @@ function patchDingtalk({ runtimeExtensionsDir, log }) {
       log
     );
   }
+
+  // [P-54/S6b] 未知前缀 target 收口
+  patchDingtalkTargetPrefixValidation(
+    path.join(pluginDir, 'src', 'channel.ts'),
+    'dingtalk-connector/src/channel.ts',
+    log
+  );
+  for (const runtimeBundlePath of findDingtalkDistRuntimeBundles(pluginDir)) {
+    patchDingtalkTargetPrefixValidation(
+      runtimeBundlePath,
+      `dingtalk-connector/dist/${path.basename(runtimeBundlePath)}`,
+      log
+    );
+  }
+
+  // BUG-002：单行超限的 chunker 硬切分
+  patchDingtalkChunker(
+    path.join(pluginDir, 'src', 'channel.ts'),
+    'dingtalk-connector/src/channel.ts',
+    log
+  );
+  for (const runtimeBundlePath of findDingtalkDistRuntimeBundles(pluginDir)) {
+    patchDingtalkChunker(
+      runtimeBundlePath,
+      `dingtalk-connector/dist/${path.basename(runtimeBundlePath)}`,
+      log
+    );
+  }
 }
 
 module.exports = {
   findDingtalkDistMessageHandlers,
   findDingtalkDistRuntimeBundles,
   patchDingtalk,
+  patchDingtalkTargetPrefixValidation,
 };

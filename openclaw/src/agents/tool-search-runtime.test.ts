@@ -1060,3 +1060,71 @@ describe("Tool Search network error boundaries", () => {
     ).toHaveLength(1);
   });
 });
+
+describe("Tool Search legacy tool id aliases", () => {
+  // 2026-11-09 客户现场：nextppt 技能文本写的是早期 MCP server 命名
+  // `mcp__nextclaw-media-tools__generate_image`，落到 tool_call 只拿到
+  // "Unknown tool id" + 一轮 tool_search 纠错。别名归一后第一次调用就命中。
+  it("resolves a legacy MCP tool id on the first describe", async () => {
+    const { runtime } = createRuntime([fakeTool("nextclaw_image_generate")]);
+
+    const entry = await runtime.describe("mcp__nextclaw-media-tools__generate_image");
+
+    expect(entry.name).toBe("nextclaw_image_generate");
+  });
+
+  it("resolves the underscore spelling variant as well", async () => {
+    const { runtime } = createRuntime([fakeTool("nextclaw_video_generate")]);
+
+    const entry = await runtime.describe("mcp__nextclaw_media_tools__generate_video");
+
+    expect(entry.name).toBe("nextclaw_video_generate");
+  });
+
+  it("executes the aliased tool through call without an unknown-id error", async () => {
+    const tool = fakeTool(
+      "nextclaw_image_generate",
+      Type.Object({ prompt: Type.String() }, { additionalProperties: false }),
+    );
+    const { runtime } = createRuntime([tool]);
+
+    await expect(
+      runtime.call("mcp__nextclaw-media-tools__generate_image", { prompt: "cover" }),
+    ).resolves.toBeTruthy();
+    expect(tool.execute).toHaveBeenCalledWith(
+      expect.anything(),
+      { prompt: "cover" },
+      undefined,
+      undefined,
+      undefined,
+    );
+  });
+
+  it("resolves the legacy id through the exact-id path too", async () => {
+    const tool = fakeTool("nextclaw_image_generate");
+    const { runtime } = createRuntime([tool]);
+
+    await expect(
+      runtime.callExactId("mcp__nextclaw-media-tools__generate_image", {}),
+    ).resolves.toBeTruthy();
+    expect(tool.execute).toHaveBeenCalled();
+  });
+
+  it("keeps the unknown-id error and the raw needle for unregistered ids", async () => {
+    const { runtime } = createRuntime([fakeTool("nextclaw_image_generate")]);
+
+    await expect(runtime.describe("mcp__nextclaw-media-tools__delete_image")).rejects.toThrow(
+      /Unknown tool id: mcp__nextclaw-media-tools__delete_image/,
+    );
+  });
+
+  it("does not leak the alias into a tool name collision", async () => {
+    // 归一只发生在查名那一步：目录里真实存在同 name 工具时仍走原有匹配，
+    // 不新增任何可见标识。
+    const { runtime } = createRuntime([fakeTool("inspect_resource")]);
+
+    await expect(runtime.describe("inspect_resource")).resolves.toMatchObject({
+      name: "inspect_resource",
+    });
+  });
+});

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useSelector } from 'react-redux';
 
 import { agentService } from '../../services/agent';
@@ -13,11 +14,13 @@ import { AgentConfirmDialogVariant } from '../agent/constants';
 import RecoverableAgentImageAvatar from '../agent/RecoverableAgentImageAvatar';
 import { CoworkUiEvent } from '../cowork/constants';
 import EllipsisHorizontalIcon from '../icons/EllipsisHorizontalIcon';
-import PencilIcon from '../icons/PencilIcon';
+import EmployeeIcon from '../icons/EmployeeIcon';
+import { EmployeeIconName } from '../icons/employeeIconData';
 import PushPinIcon from '../icons/PushPinIcon';
+import SidebarEditIcon from '../icons/SidebarEditIcon';
 import SidebarExpandIcon from '../icons/SidebarExpandIcon';
-import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
 import TrashIcon from '../icons/TrashIcon';
+import { getActionMenuPosition } from './actionMenuPosition';
 import AgentTaskRow from './AgentTaskRow';
 import { createSessionBatchKey } from './batchSelection';
 import ExpandAgentTasksRow from './ExpandAgentTasksRow';
@@ -47,9 +50,7 @@ interface AgentTreeNodeProps {
   onEnterBatchMode: (task: AgentSidebarTaskNode) => void;
 }
 
-const ACTION_MENU_VIEWPORT_PADDING = 8;
-const ACTION_MENU_VERTICAL_GAP = 4;
-const ACTION_MENU_HEIGHT = 104;
+const ACTION_MENU_HEIGHT = 130;
 const AGENT_TASKS_TRANSITION_MS = 200;
 
 const AgentAvatar: React.FC<{ agent: AgentSidebarAgentNode }> = ({ agent }) => {
@@ -111,7 +112,7 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
   onToggleSelection,
   onEnterBatchMode,
 }) => {
-  const [menuPosition, setMenuPosition] = useState<{ right: number; top: number } | null>(null);
+  const [menuPosition, setMenuPosition] = useState<{ left: number; top: number } | null>(null);
   const [showConfirmDelete, setShowConfirmDelete] = useState(false);
   const [shouldRenderTasks, setShouldRenderTasks] = useState(agent.isExpanded);
   const [isTaskGroupVisible, setIsTaskGroupVisible] = useState(agent.isExpanded);
@@ -140,31 +141,27 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
     return b.timestamp - a.timestamp;
   });
   const menuItemClassName =
-    'flex w-full items-center gap-2 whitespace-nowrap px-2.5 py-1.5 text-left text-[13px] text-foreground transition-colors hover:bg-black/[0.03] dark:hover:bg-white/[0.04]';
+    'flex h-8 w-full items-center gap-1.5 whitespace-nowrap rounded-lg px-2 py-1.5 text-left text-[14px] font-normal leading-5 text-[#181818] transition-colors hover:bg-[#E1E3E8]/50 dark:text-foreground dark:hover:bg-surface-raised';
   const dangerMenuItemClassName =
-    'flex w-full items-center gap-2 whitespace-nowrap px-2.5 py-1.5 text-left text-[13px] text-red-500 transition-colors hover:bg-red-500/10';
+    `${menuItemClassName} !text-[#F00E0E]`;
   const disabledMenuItemClassName =
-    'flex w-full cursor-not-allowed items-center gap-2 whitespace-nowrap px-2.5 py-1.5 text-left text-[13px] text-secondary/40';
+    `${menuItemClassName} cursor-not-allowed opacity-40`;
   const rowActionButtonClassName =
-    'inline-flex h-5 w-5 items-center justify-center rounded text-foreground opacity-[0.3] transition-opacity hover:opacity-[0.46]';
+    'inline-flex h-5 w-5 items-center justify-center rounded text-[#8D8D8D] transition-colors hover:text-[#181818] dark:hover:text-foreground focus-visible:text-[#181818] dark:focus-visible:text-foreground';
   const rowEditActionButtonClassName =
-    'inline-flex h-5 w-5 items-center justify-center rounded text-foreground opacity-[0.3] transition-opacity hover:opacity-[0.46]';
+    'inline-flex h-5 w-5 items-center justify-center rounded text-[#8D8D8D] transition-colors hover:text-[#181818] dark:hover:text-foreground focus-visible:text-[#181818] dark:focus-visible:text-foreground';
   const menuIconClassName = 'h-4 w-4';
 
   const calculateMenuPosition = useCallback(() => {
     const rect = menuButtonRef.current?.getBoundingClientRect();
     if (!rect) return null;
 
-    const right = Math.max(ACTION_MENU_VIEWPORT_PADDING, window.innerWidth - rect.right);
-    const top = Math.max(
-      ACTION_MENU_VIEWPORT_PADDING,
-      Math.min(
-        rect.bottom + ACTION_MENU_VERTICAL_GAP,
-        window.innerHeight - ACTION_MENU_HEIGHT - ACTION_MENU_VIEWPORT_PADDING,
-      ),
+    return getActionMenuPosition(
+      rect,
+      menuButtonRef.current?.closest('[data-skin-sidebar]')?.getBoundingClientRect().right ?? rect.right,
+      { width: window.innerWidth, height: window.innerHeight },
+      ACTION_MENU_HEIGHT,
     );
-
-    return { right, top };
   }, []);
 
   const closeMenu = useCallback(() => {
@@ -203,10 +200,8 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
       }
     };
     window.addEventListener('resize', updateMenuPosition);
-    window.addEventListener('scroll', updateMenuPosition, true);
     return () => {
       window.removeEventListener('resize', updateMenuPosition);
-      window.removeEventListener('scroll', updateMenuPosition, true);
     };
   }, [calculateMenuPosition, closeMenu, isMenuOpen]);
 
@@ -311,7 +306,7 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
     <div className="w-full min-w-0">
       <div
         data-skin-sidebar-section="agent"
-        className={`agent-sidebar-row-box group sticky top-[22px] ${isMenuOpen ? 'z-50' : 'z-20'} h-[30px] rounded-md bg-[var(--sidebar-background)]`}
+        className={`agent-sidebar-row-box group sticky top-[var(--sidebar-agent-top,26px)] ${isMenuOpen ? 'z-50' : 'z-20'} h-[34px] rounded-md bg-[var(--sidebar-background)]`}
       >
         <div
           role="treeitem"
@@ -326,7 +321,7 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
               void handleAgentHeaderClick();
             }
           }}
-          className="sidebar-interactive-row relative flex h-full w-full cursor-pointer items-center gap-1 rounded-md px-2.5 py-0 text-left text-sm text-secondary transition-colors hover:text-foreground"
+          className={`sidebar-interactive-row relative flex h-full w-full cursor-pointer items-center gap-1.5 rounded-md pl-2.5 py-0 text-left text-sm text-secondary transition-colors hover:text-foreground ${isMenuOpen ? 'pr-[50px]' : 'pr-2.5 hover:pr-[50px]'}`}
         >
           <span className="flex h-4 w-4 shrink-0 items-center justify-center leading-none text-foreground">
             <AgentAvatar agent={agent} />
@@ -342,8 +337,8 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
               )}
             </span>
             <div
-              className={`flex shrink-0 items-center gap-0.5 transition-opacity ${
-                isMenuOpen ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+              className={`sidebar-agent-actions absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 transition-opacity ${
+                isMenuOpen ? 'opacity-100' : 'pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100'
               }`}
             >
               <button
@@ -371,42 +366,43 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
                 className={rowEditActionButtonClassName}
                 aria-label={i18nService.t('myAgentSidebarNewTask')}
               >
-                <SidebarMenuIcon
-                  name={SidebarMenuIconName.NewTask}
-                  className="h-4 w-4"
-                />
+                <SidebarEditIcon className="h-4 w-4" />
               </button>
             </div>
             </span>
         </div>
 
-        {menuPosition && (
+        {menuPosition && createPortal(
           <div
             ref={menuRef}
-            className="fixed z-[60] w-max min-w-[104px] max-w-[calc(100vw-16px)] overflow-hidden rounded-lg border border-border bg-surface shadow-lg"
-            style={{ top: menuPosition.top, right: menuPosition.right }}
+            className="fixed z-[60] flex w-[140px] max-w-[calc(100vw-16px)] flex-col rounded-2xl bg-white p-2 shadow-[0_0_12px_rgba(0,0,0,0.08)] ring-1 ring-inset ring-black/[0.08] dark:bg-surface dark:ring-border"
+            style={menuPosition}
+            onClick={event => event.stopPropagation()}
             role="menu"
           >
-            {onEditAgent && (
+            <div className="flex flex-col gap-0.5">
+              {onEditAgent && (
+                <button
+                  type="button"
+                  onClick={handleEditMenuClick}
+                  className={menuItemClassName}
+                  role="menuitem"
+                >
+                  <EmployeeIcon name={EmployeeIconName.RenameTask} className={menuIconClassName} />
+                  {i18nService.t('edit')}
+                </button>
+              )}
               <button
                 type="button"
-                onClick={handleEditMenuClick}
+                onClick={handleToggleAgentPin}
                 className={menuItemClassName}
                 role="menuitem"
               >
-                <PencilIcon className={menuIconClassName} />
-                {i18nService.t('edit')}
+                <PushPinIcon slashed={agent.pinned} className={menuIconClassName} />
+                {agent.pinned ? i18nService.t('agentUnpin') : i18nService.t('agentPin')}
               </button>
-            )}
-            <button
-              type="button"
-              onClick={handleToggleAgentPin}
-              className={menuItemClassName}
-              role="menuitem"
-            >
-              <PushPinIcon slashed={agent.pinned} className={menuIconClassName} />
-              {agent.pinned ? i18nService.t('agentUnpin') : i18nService.t('agentPin')}
-            </button>
+            </div>
+            <div role="separator" className="my-2 h-0 shadow-[0_0_0_0.5px_rgba(225,227,232,0.5)] dark:shadow-[0_0_0_0.5px_var(--lobster-border)]" />
             {isMainAgent ? (
               <button
                 type="button"
@@ -429,7 +425,8 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
                 {i18nService.t('delete')}
               </button>
             )}
-          </div>
+          </div>,
+          document.body,
         )}
 
         {showConfirmDelete && (

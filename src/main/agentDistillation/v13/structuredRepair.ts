@@ -8,7 +8,22 @@ const patchSchema = z.object({ patches: z.array(z.discriminatedUnion('op', [
 ])).max(16) }).strict();
 
 export function parseModelJson(text: string): unknown {
-  return JSON.parse(text.trim().replace(/^```(?:json)?\s*\n/i, '').replace(/\n```$/, ''));
+  const normalized = text.trim().replace(/^```(?:json)?\s*\n/i, '').replace(/\n```$/, '');
+  try { return JSON.parse(normalized); }
+  catch (error) {
+    if (!(error instanceof SyntaxError) || !/^[{[]/.test(normalized)) throw error;
+    let candidate = normalized;
+    for (let removed = 1; removed <= 2; removed += 1) {
+      if (!/[}\]]\s*$/.test(candidate)) break;
+      candidate = candidate.replace(/[}\]]\s*$/, '').trimEnd();
+      try {
+        const result: unknown = JSON.parse(candidate);
+        console.warn(`[Distillation] Removed ${removed} surplus closing JSON delimiters after a complete root`);
+        return result;
+      } catch { continue; }
+    }
+    throw error;
+  }
 }
 
 export function applyStructuredRepair(candidate: unknown, response: unknown): unknown {
@@ -33,7 +48,9 @@ export function applyStructuredRepair(candidate: unknown, response: unknown): un
     const patch = patches[index];
     if (Array.isArray(parent)) {
       const position = Number(key);
-      if (!/^\d+$/.test(key) || position > parent.length || (patch.op === StructuredPatchOp.Remove && position === parent.length)) throw new Error('Invalid repair array index');
+      if (!/^\d+$/.test(key) || position > parent.length || (patch.op === StructuredPatchOp.Remove && position === parent.length)) {
+        throw new Error(`Invalid repair array index at ${patch.path}; current length=${parent.length}. Append with set at index ${parent.length}; do not skip indices or use a path from another candidate.`);
+      }
       if (patch.op === StructuredPatchOp.Remove) parent.splice(position, 1);
       else parent[position] = patch.value;
     } else if (patch.op === StructuredPatchOp.Remove) delete (parent as Record<string, unknown>)[key];

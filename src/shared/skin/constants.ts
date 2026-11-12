@@ -120,6 +120,7 @@ export const SkinStoreErrorCode = {
   ActiveSkinImmutable: 'active_skin_immutable',
   InvalidThemeId: 'invalid_theme_id',
   UnsafeAssetPath: 'unsafe_asset_path',
+  TranscodeFailed: 'transcode_failed',
 } as const;
 
 export type SkinStoreErrorCode = typeof SkinStoreErrorCode[keyof typeof SkinStoreErrorCode];

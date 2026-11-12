@@ -12,6 +12,11 @@ import {
 // "ships exactly the reviewed patch set" test below asserts set equality with
 // the on-disk directory, so adding a patch without registering it turns it red.
 const RETAINED_PATCHES = [
+  // 2026-11-10（会话 465cc808）：xjyh-ds-flash 返回无 body 的 "413 openai_error"，
+  // 引擎状态表与溢出判词都不认裸 413 → unclassified → empty-error-retry 原样重发
+  // 必然再败 + 客户端只能报泛文案。收编为 context_overflow：先压缩再重试、
+  // 客户端翻案成「超出上下文，请新建对话」。Groq TPM 413 例外保持 rate_limit。
+  'openclaw-413-context-overflow-classification.patch',
   'openclaw-aborted-tool-loop-breaker.patch',
   'openclaw-active-exec-sessions-runtime-context.patch',
   'openclaw-antml-tool-call-sanitizer.patch',
@@ -25,6 +30,10 @@ const RETAINED_PATCHES = [
   'openclaw-browser-navigation-error-containment.patch',
   'openclaw-btw-published-runtime-parity.patch',
   'openclaw-build-nonascii-dist-artifact-args.patch',
+  // 2026-11-10（客户现场 4c02ae02，nextppt）：Windows exec 描述告知 shell 是
+  // PowerShell，杜绝 `dir /b` 这类 cmd 语法被解析成路径（「找不到路径"E:\b"」）。
+  // 与 openclaw-windows-shell-redirect-utf8 不同文件，无叠加顺序要求。
+  'openclaw-exec-description-powershell-hint.patch',
   'openclaw-chat-metadata-startup-sidecar-guard.patch',
   'openclaw-channel-pairing-list-details.patch',
   'openclaw-web-login-channel-routing.patch',
@@ -38,10 +47,23 @@ const RETAINED_PATCHES = [
   'openclaw-cron-none-no-outbound-messaging.patch',
   'openclaw-cron-notification-best-effort.patch',
   'openclaw-cron-on-demand-skill-filter.patch',
+  'openclaw-cron-preflight-starved-deadline-retry.patch',
   'openclaw-cron-preparation-failure-state.patch',
+  // 2026-11-09（cron shard 基线四红收口）：cost-only usage 两行参数化用例断言的是
+  // 从未实现的 pass-through（NormalizedUsage/EmbeddedAgentUsage 不带 cost 字段），
+  // T301 上游换入起就红；改为一条钉死现实行为的用例。
+  'openclaw-cron-cost-only-usage-test-reality.patch',
+  // 下面 4 条是本分支已提交的 cron 修复（1724a09c4 / b70b46879 / 24c645479）落下时
+  // 漏登记的，「ships exactly the reviewed patch set」因此常年红着——这里补回；
+  // 加 patch 必须同步登记的规矩不变。
+  'openclaw-cron-recent-run-frequency-guard.patch',
+  'openclaw-cron-recent-run-no-thinking-restate.patch',
   'openclaw-cron-recent-run-no-restate.patch',
+  'openclaw-cron-recent-run-skip-silent-entries.patch',
   'openclaw-cron-skip-missed-jobs.patch',
+  'openclaw-cron-unattended-no-aux-files.patch',
   'openclaw-cron-unattended-preamble-zh.patch',
+  'openclaw-cron-workspace-memory-inject.patch',
   'openclaw-device-identity-preservation.patch',
   'openclaw-dingtalk-send-via-dws-hard-gate.patch',
   'openclaw-doctor-setup-native-sdk-resolver.patch',
@@ -62,6 +84,14 @@ const RETAINED_PATCHES = [
   'openclaw-memory-sidecar-archive-generations.patch',
   'openclaw-message-dingtalk-connector-routing-gate.patch',
   'openclaw-midturn-precheck-no-terminal-error.patch',
+  // 2026-11-10（测试机 twin 报障，11-02 三次实证 11:00/11:29/20:49）：app 写
+  // agents 配置触发网关热重载，model-runtime 全量换代把在跑轮的插件代际作废
+  // （「引擎重启中断」+ late_completion_after_downstream_close 三天 841 次）。
+  // ① reload 作用域剔除 sessionStore/skills/meta/session/heartbeat 等 model-runtime
+  //    无关路径，全无关=空集只推 config 戳不换代；② 被作废 publication 的悬空重建
+  //    owner 并入最新作用域，不降级全量。scoped-refresh / reload-scope 两份测试
+  //    直接拿事故原始 changedPaths 钉回归。
+  'openclaw-model-runtime-reload-scope.patch',
   'openclaw-omit-default-model-from-system-prompt.patch',
   'openclaw-openai-compatible-cache-control.patch',
   'openclaw-openai-completions-tool-call-repair.patch',
@@ -100,20 +130,44 @@ const RETAINED_PATCHES = [
   'openclaw-skip-disabled-web-search-discovery.patch',
   'openclaw-skip-turn-replay-after-model-call.patch',
   'openclaw-sqlite-readonly-result-file.patch',
+  // 2026-11-09（cron shard 基线四红收口）：Windows 句柄延迟释放的 EPERM/EBUSY
+  // 降级为保留重试，不再让 23 条全绿的文件在 afterAll 挂红。
+  'openclaw-test-tempdir-windows-handle-defer.patch',
   'openclaw-subagent-cleanup-finalize-best-effort.patch',
+  // 2026-11-11（会话 7139d8d1）：子 agent 查出 12 天 >20 点下班，主 agent 答 0 天。
+  // settle-wake 注入的 child result 被上游 512 转义字符截断、结论段永远到不了父
+  // 会话（上游 #172068 已修，我们冻结在 8.1）。本补丁按 8.1 管线回植其预算思路：
+  // findings 改 CJK 感知估算 token 制（聚合 48k/单子 24k/下限 1k，glm-5.1 的
+  // 202,752 窗口数学上不被顶穿）、头 70%+尾 25% 保留、截断标记内嵌
+  // sessions_history sessionKey 恢复指引、省略行给 keys；terminal reply 捕获
+  // 4096→32768；cron 兜底拼接加 8000 帽。方案与影响评估见
+  // docs/1111-子agent完成结果回传截断-根因溯源与修复方案.md。
+  'openclaw-subagent-completion-findings-budget-20261111.patch',
   'openclaw-tool-argument-validation-allowed-properties.patch',
   'openclaw-tool-call-stringified-json-args.patch',
   'openclaw-tool-update-diagnostic-progress.patch',
+  // 2026-11-10（客户现场 4c02ae02，nextppt）：旧 MCP 工具 id（mcp__nextclaw-media-tools__generate_image）
+  // 直接归一到 nextclaw_image_generate，第一次 tool_call 就命中，省一轮纠错。
+  'openclaw-tool-search-legacy-id-aliases.patch',
   'openclaw-transcript-replay-validation.patch',
   'openclaw-view-image-task-cwd.patch',
   'openclaw-windows-file-path-redaction.patch',
   'openclaw-windows-private-directory-native.patch',
   'openclaw-windows-process-start-identity-timeout.patch',
+  // fc1435c64（本分支）落下时漏登记——「ships exactly the reviewed patch set」
+  // 因此常年红着，这里补回；加 patch 必须同步登记的规矩不变。
+  'openclaw-windows-self-process-start-cache.patch',
   'openclaw-windows-shell-redirect-utf8.patch',
   'openclaw-windows-spawn-denied-hint.patch',
   'openclaw-workspace-setup-recovery.patch',
   'openclaw-write-noop-no-terminate.patch',
   'zz-openclaw-channel-scheduling-authority.patch',
+  // 2026-11-10（Intel 测试机 wutata，1130 周报报障）：双运行时树分裂——主会话沿
+  // 用 legacy home 绝对路径写 memory，write 的 recursive mkdir 静默复活死树，cron
+  // workspace-memory 只读活树。resolveToCwd 统一重定向全部 session 文件工具。
+  // 必须 `zz-` 前缀：动的是 openclaw-write-noop-no-terminate.patch 改过的同一片
+  // write.ts 区域（no-op 分支/resolveWriteDetails 的报路径），得叠加在它之后。
+  'zz-openclaw-legacy-home-path-redirect.patch',
   // 2026-10-30：历史扫描改成「窗口内 ≥3 会话调用过的技能 → 反查那些会话」。
   // 必须是 `zz-` 前缀 —— 它改的正是 openclaw-skill-history-scan-usage-gate 与
   // openclaw-skill-workshop-create-name-alias 动过的同一批文件，得叠加在它们之后。
@@ -121,12 +175,53 @@ const RETAINED_PATCHES = [
   'zz-openclaw-skill-sidecar-metadata.patch',
   'zz-openclaw-task-cwd-system-prompt.patch',
   'zzz-openclaw-chat-send-plugin-filter.patch',
+  // 2026-11-07（诊断包 d55f55f6）：lifecycle 层补 unclassifiedRawError="missing"
+  // 标记 + gateway 白名单放行——「失败没留下原始错误文本」这个形态此前零信号，
+  // app 技术详情只剩 provider/model 两行。不含原文内容，canary 抑制语义不变。
+  'zzz-openclaw-lifecycle-unclassified-error-marker.patch',
   'zzz-openclaw-nextwork-product-identity.patch',
   'zzz-openclaw-plugin-degraded-startup.patch',
   // 2026-11-01 起 zzz 叠加工坊多轮修复（summary/note 收尾、可写清单、11-02 门槛
   // 版本戳 admissionGate）。11-01 那次提交漏登记本条，「ships exactly the reviewed
   // patch set」当轮即红——这里补回，加 patch 必须同步登记的规矩不变。
   'zzz-openclaw-skill-workshop-20261031-bugfixes.patch',
+  // 2026-11-07（测试反馈：进化工坊扫描后弹「扫描未完成：有提案没能保存，稍后重试即可」）：
+  // 历史扫描只做 update 之后，只剩 update/revise 两条带硬门槛的路，模型试错全被记进
+  // failedMutations，把上游几乎不会触发的兜底判死改成了高概率触发。本条把「模型改一改
+  // 就能过」的校验拒绝单列 rejectedMutations，不参与判死。
+  // 必须是 `zzzz-` 前缀 —— 它改的正是 zzz-openclaw-skill-workshop-20261031-bugfixes
+  // 动过的同一批文件（tool / history-scan-review / store / types），得叠在它之后。
+  'zzzz-openclaw-skill-workshop-review-rejection-20261107.patch',
+  // 2026-11-09（算法综合方案 P1，需求方拍板「按人家提供的文档修改」）：attribution
+  // 段进历史扫描提示词 + depth-1 子代理会话 fail-closed 放行 + 主会话优先排序 +
+  // 即时审阅回执措辞修正。动的是 zzz-20261031 / zzzz-20261107 已动过的同一批文件
+  // （history-scan-prompt / history-scan-candidates / experience-review-*），
+  // 必须 `zzzzz-` 前缀叠在最上。
+  'zzzzz-openclaw-skill-workshop-p1-subagent-attribution-20261109.patch',
+  // 2026-11-10（手动触发=测试动作，用户拍板）：cron.run RPC 打 userInvoked 标记
+  // 七层透传到 isolated run 的 prompt 拼装层，近史 FOOTER 换手动版（解除「今天
+  // 已有产出→NO_REPLY」频率闸）、前言加「必须实际执行」。动的是 recent-run-* /
+  // unattended-* / workspace-memory-inject / skill-history-scan-cron 已动过的同
+  // 一批文件（run-recent-history / run-prepare* / ops-run* / timer-execution* /
+  // server-cron / server-methods/cron / state / service-contract），必须排在
+  // openclaw-skill-history-scan-cron 之后 —— `zz-` 前缀落位。
+  'zz-openclaw-cron-manual-run-test-override-20261110.patch',
+  // 2026-11-10（跨轮交付串号，会话 23f81336）：xjyh-ds-flash 把上一轮「文件：<旧
+  // 产物>」交付行原样模仿进最新回复，旧产物卡片被客户端忠实渲染进新轮。引擎
+  // Assistant Output Directives 段补一行「交付行只准写本轮产物」（MEDIA 指令与
+  // markdown 文件链接两条路都钉住），system-prompt.test.ts 同批钉回归。动的是
+  // zz-openclaw-task-cwd-system-prompt 未动过的同文件（src/agents/system-prompt*），
+  // 无叠加冲突，`zzz-` 前缀落位。
+  'zzz-openclaw-turn-scoped-file-delivery-20261110.patch',
+  // 2026-11-10（cron 19:00→19:03 延迟定案，用户拍板「治本」）：skill filter 风暴
+  // 把网关事件循环冻结 ~206s，cron tick 被饿死。三层根治：共享源记录缓存（按
+  // skillsChangeGeneration 键控，fleet 各 workspace 复用一次磁盘扫描）+
+  // entries 缓存 64→256 / 快照缓存 10→256（容纳 ~250 distilled twins）+
+  // 逐记录 resolution memo、有界 filter 日志、调用上下文归因（workspace+agent）。
+  // 动 refresh-state / workspace-skill-loader / session-snapshot 三文件，
+  // workspace-skill-loader.ts 的 pre-image 已含 zz-openclaw-skill-sidecar-metadata
+  // 的改动，须排其后 —— `zzz-` 前缀落位。
+  'zzz-openclaw-skill-source-record-cache-20261110.patch',
 ] as const;
 
 const RETIRED_PATCHES = [

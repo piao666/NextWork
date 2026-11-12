@@ -248,7 +248,7 @@ const SkillsPopover: React.FC<SkillsPopoverProps> = ({
           />
         </div>
 
-        <div className="mt-1.5 min-h-0 flex-1 overflow-x-hidden overflow-y-auto">
+        <div className="mt-1.5 min-h-0 flex-1 space-y-0.5 overflow-x-hidden overflow-y-auto">
           {orderedSkills.length === 0 ? (
             <div className="px-4 py-6 text-center text-sm text-[#868686] dark:text-secondary">
               {i18nService.t('noSkillsAvailable')}

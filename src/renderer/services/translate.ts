@@ -20,13 +20,21 @@
  * 于是思考能切中文、正文纹丝不动（2026-10-10 实证）。原文侧仍用「是否以中文为主」
  * 判断要不要翻，两者判据不同、用途也不同，别合并。
  *
- * 原文侧那个「要不要翻」的判据（`isMostlyChinese`）住在 utils/textLanguage：
- * 它同时被 UI 侧那颗「译成中文」按钮的显隐使用，两边必须同一份口径 —— 各写一份
- * 一旦分叉，就会出现「按钮出现、服务层却直接跳过」的必败组合。
+ * 原文侧那个「要不要翻」的判据（`needsChineseTranslation`，住在 utils/textLanguage：
+ * 整段英文为主，或整段以中文为主但**某行**英文为主——后者即中英混排的消息，
+ * 2026-11-05 前用整段口径 `isMostlyChinese` 会整条跳过，混排 thinking 里的英文
+ * 句子点「译成中文」后纹丝不动）同时被 UI 侧那颗「译成中文」按钮的显隐使用，
+ * 两边必须同一份口径 —— 各写一份一旦分叉，就会出现「按钮出现、服务层却直接
+ * 跳过」的必败组合。
  */
 
 import { store } from '../store';
-import { isMostlyChinese } from '../utils/textLanguage';
+import {
+  findTranslatableEnglishPhrases,
+  isMostlyChinese,
+  needsChineseTranslation,
+} from '../utils/textLanguage';
+import { lookupFixedTranslation } from './translateDictionary';
 import { authService } from './auth';
 import { modelCallCounter } from './modelCallCounter';
 
@@ -207,7 +215,7 @@ class TranslateService {
     if (!text || typeof text !== 'string') {
       return text;
     }
-    if (this.isBrandName(text) || isMostlyChinese(text) || this.isFileFormat(text)) {
+    if (this.isBrandName(text) || !needsChineseTranslation(text) || this.isFileFormat(text)) {
       return text;
     }
 
@@ -242,7 +250,8 @@ class TranslateService {
 
     for (let i = 0; i < texts.length; i += 1) {
       const text = texts[i];
-      if (!text || isMostlyChinese(text) || this.isBrandName(text) || this.isFileFormat(text)) {
+      // 混合消息（整段以中文为主、但含英文为主的行）也翻：按行拆开只送英文行。
+      if (!text || !needsChineseTranslation(text) || this.isBrandName(text) || this.isFileFormat(text)) {
         results[i] = text;
         continue;
       }
@@ -278,7 +287,7 @@ class TranslateService {
     if (!text || typeof text !== 'string') {
       return text;
     }
-    if (this.isBrandName(text) || isMostlyChinese(text) || this.isFileFormat(text)) {
+    if (this.isBrandName(text) || !needsChineseTranslation(text) || this.isFileFormat(text)) {
       return text;
     }
     this.cache.delete(text);
@@ -308,15 +317,86 @@ class TranslateService {
    */
   private async translatePendingTexts(texts: string[]): Promise<string[]> {
     const results = await Promise.all(
-      texts.map((text) => this.requestChatTranslation(text)),
+      texts.map((text) => (
+        // 整段以中文为主的必然是混合消息（needsChineseTranslation 已放行）：
+        // 按行拆开只送英文行，中文行不经模型、原样保留 —— 整段送过去会让模型
+        // 重排/复述中文清单，行级拆分对中文部分是零风险。
+        isMostlyChinese(text)
+          ? this.translateMixedByLine(text)
+          : this.requestChatTranslation(text)
+      )),
     );
     return texts.map((text, index) => results[index] ?? text);
   }
 
   /**
+   * 中英混排文本按行翻：英文为主的行送模型，其余行原样回。
+   *
+   * 到这里的文本都是「整段以中文为主、但至少一行有可翻英文」（2026-11-05 实证：
+   * 娱乐新闻推荐轮的 thinking，英文思考句 + 中文已发清单混排，旧口径整条跳过，
+   * 点「译成中文」后英文句子纹丝不动）。空行/纯数字行 isMostlyChinese 判 true，
+   * 自然留在「其余行」里不动。所有英文行都翻失败时重组结果等于原文，调用方
+   * （AssistantTurnBlock）按「译文 === 原文」判成没翻出来，不会拿半截当成功。
+   *
+   * 中文为主但行内含英文短语的行（2026-11-09 报障「部分翻译不彻底」：
+   * `3.于适方发布新增维权说明-This seems fresh`，汉字占比 0.44，旧按行闸整行
+   * 跳过、行尾从句原样漏出）下沉到片段级翻译 translateEnglishPhrasesInLine。
+   */
+  private async translateMixedByLine(text: string): Promise<string> {
+    const lines = text.split('\n');
+    const lineResults = await Promise.all(
+      lines.map((line) => (
+        line.trim() === ''
+          ? line
+          : isMostlyChinese(line)
+            ? (findTranslatableEnglishPhrases(line).length > 0
+              ? this.translateEnglishPhrasesInLine(line)
+              : line)
+            : this.requestChatTranslation(line)
+      )),
+    );
+    return lines.map((line, index) => lineResults[index] ?? line).join('\n');
+  }
+
+  /**
+   * 中文为主的行只翻行内英文短语：短语逐个送模型、译文拼回原行。
+   *
+   * 粒度哲学与 translateMixedByLine 一致、再下探一层 —— 中文部分不经模型、
+   * 零改动：整行送模型会让模型重排/复述中文清单；整行不送则 "This seems
+   * fresh" 一类从句漏翻。短语判据见 textLanguage 的 ENGLISH_PHRASE_PATTERN
+   * （≥2 个空格相连的拉丁词；人名/品牌单词不匹配）。同一短语多处出现一次
+   * 翻译全部替换；单条翻失败只留该短语原文，不拖垮整行。
+   */
+  private async translateEnglishPhrasesInLine(line: string): Promise<string> {
+    const uniquePhrases = [...new Set(findTranslatableEnglishPhrases(line))];
+    const translations = await Promise.all(
+      uniquePhrases.map((phrase) => this.requestChatTranslation(phrase)),
+    );
+    let result = line;
+    for (let i = 0; i < uniquePhrases.length; i += 1) {
+      const phrase = uniquePhrases[i];
+      const translated = translations[i];
+      if (translated && translated !== phrase && containsChinese(translated)) {
+        result = result.split(phrase).join(translated);
+      }
+    }
+    return result;
+  }
+
+  /**
    * 直连 newapi chat completions，按候选模型依次试一个。
+   *
+   * 入口先查本地固定短语词典（translateDictionary，2026-11-09 兜底）：思维链
+   * 固定套话（"This seems fresh" 类，cron 轮高频复用）命中即返回、不发网络——
+   * 常态省一次模型调用，模型失效/未登录时这类句子也稳翻不漏。词典未命中的
+   * 自由文本才走在线模型。
    */
   private async requestChatTranslation(text: string): Promise<string | null> {
+    // 词典条目是我们自己维护的固定译文，不需要过 containsChinese 校验。
+    const fixed = lookupFixedTranslation(text);
+    if (fixed) {
+      return fixed;
+    }
     let config: Awaited<ReturnType<typeof authService.getNewapiConfig>> = null;
     try {
       config = await authService.getNewapiConfig();

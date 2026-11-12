@@ -139,8 +139,11 @@ export const CoworkErrorI18nKey = {
    * （PreparedModelRuntimeOwnerNotPublishedError，见
    * openclaw/src/agents/prepared-model-runtime-lease.ts）：插件世代
    * （plugin generation）在准备模型期间被换掉 —— 配置同步、装/卸插件、引擎
-   * 重载都会触发，这一轮因此被拒绝。属于可自愈的瞬时失败，**不是**用户的
-   * 模型/额度/网络问题，所以不能落进 coworkErrorUnknown 那句「请检查模型配置」。
+   * 重载、以及**系统从睡眠唤醒后的 host-thaw 渠道重启**（1111 诊断包
+   * 2e712cff 04:26 实锤：机器唤醒 27 秒内在跑轮被作废）都会触发，这一轮
+   * 因此被拒绝。错误串本身不含成因证据，分类层无从分辨是哪种——文案只能
+   * 把成因并列。属于可自愈的瞬时失败，**不是**用户的模型/额度/网络问题，
+   * 所以不能落进 coworkErrorUnknown 那句「请检查模型配置」。
    */
   RuntimeReloaded: 'coworkErrorRuntimeReloaded',
   /**
@@ -342,6 +345,31 @@ export const CoworkErrorI18nKey = {
   ToolLoopBlocked: 'coworkErrorToolLoopBlocked',
   Unknown: 'coworkErrorUnknown',
   AgentMissing: 'coworkErrorAgentMissing',
+  /**
+   * 引擎拒收 chat.send：会话归属的 agent **不在引擎当前内存配置里**。引擎原文
+   * 固定形如 `Agent "twin-…" no longer exists in configuration`（errorCode
+   * INVALID_REQUEST，ws 日志 `⇄ res ✗ chat.send`）。
+   *
+   * 两种真实成因共用同一句原文，引擎侧无法区分：
+   *   1. **配置未送达**（2026-11-09/11-10 两诊断包定案）：数字分身刚蒸馏完，
+   *      app 侧 fallback 直写 openclaw.json 成功，但网关 watcher 没拾起、硬重启
+   *      又被限速 —— 盘上有、内存无。这种**可自愈**：主进程 chat.send 恢复逻辑
+   *      （openclawRuntimeAdapter 的 agent-missing 重投）会自动救回；救不回时
+   *      重启应用即恢复。
+   *   2. **真被删除**：agent 已删干净，app 库也没有了（那种走 AgentMissing 更准，
+   *      但引擎原文相同，分类层分不出来 —— 由文案两可覆盖）。
+   *
+   * 为什么必须单独立一条：这句话里没有任何 ERROR_RULES 认得的词，此前整条落到
+   * 兜底 ModelRequestFailed —— 界面说「模型请求失败。可以点『重试』…」，用户
+   * 被支去查模型配置/网络（11-09 现场：用户重发三次全同错，日志留痕
+   * `[CoworkError] 错误条未弹（引擎未给出可识别原因）`）。真实出路是「稍候重试
+   * （等重投收敛）或重启应用」，与模型毫无关系。
+   *
+   * 判据取特征词组 `no longer exists in configuration`：这是引擎固定措辞，
+   * 普通对话（用户输入、模型回复）不会出现，不存在抢答风险。刻意不带
+   * `agent` 前缀约束：引擎若改主语（`Skill …` / cron 目标）语义同构。
+   */
+  AgentConfigMissing: 'coworkErrorAgentConfigMissing',
   EnterpriseCreditBatchesExpired: 'coworkErrorEnterpriseCreditBatchesExpired',
   EnterpriseMemberQuotaExhausted: 'coworkErrorEnterpriseMemberQuotaExhausted',
   EnterprisePoolExhausted: 'coworkErrorEnterprisePoolExhausted',
@@ -404,6 +432,21 @@ export const CoworkErrorI18nKey = {
    * CronJobService 的重试额度用尽分支经 deps.onRateLimitRetriesExhausted 唤起。
    */
   CronRateLimitExhausted: 'coworkErrorCronRateLimitExhausted',
+  /**
+   * 定时任务一轮**超时**，CronJobService 的超时自动重试额度（3 次，同模型重跑）
+   * 已经用尽（BUG-004，2026-11-03 用户拍板：「定时任务这块报错，自动重试3次，
+   * 如果还是不行停止，并且记录报错内容」）。
+   *
+   * 与 CronRateLimitExhausted 同构（都是「客户端自己那条重试链路走完了 → 说清状况
+   * + 给出路」）：超时那条的出路是「稍后手动重跑 / 更换模型」—— 不换模型是客户端
+   * 的纪律（任务里钉的是用户自己选的模型），但**用户**可以自己换（超时也可能是
+   * 模型当轮卡死，换个模型就是合理自救）。
+   *
+   * 「停止」只指本轮：任务不禁用、状态保持 error、报错原文在运行历史的技术详情
+   * 里；下一个调度周期照常。落点 openclawRuntimeAdapter.surfaceCronTimeoutRetriesExhausted，
+   * 由 CronJobService 的额度用尽分支经 deps.onTimeoutRetriesExhausted 唤起。
+   */
+  CronTimeoutRetriesExhausted: 'coworkErrorCronTimeoutRetriesExhausted',
   /**
    * cron 无人值守 run **正常地什么都没说**（模型回了 NO_REPLY），会话里需要留一句说明。
    *
@@ -604,6 +647,38 @@ export function isPreDeductionShortOfBalanceError(error: string): boolean {
 
 const API_KEY_PATTERN = String.raw`(?:api\s*key|api[_-]?key|apikey)`;
 const OAUTH_TOKEN_PATTERN = String.raw`(?:oauth|access|refresh|bearer|id)[_ -]?token`;
+
+/**
+ * 「上游把这个模型的 endpoint 关了 / 模型已下线」的窄判据 —— 三种上游文案，
+ * 一字不差地收。取证侧的完整背景见下方 isUpstreamEndpointClosedError 的注释。
+ *   1. `InvalidEndpoint.ClosedEndpoint`（NewAPI 的 endpoint 关闭专用码）；
+ *   2. `targeted an endpoint that is currently closed`（同族英文文案）；
+ *   3. `The model <id> has been offline`（模型整体下线，2026-11-11 现场：
+ *      诊断包 8d471d3d，定时任务「今日娱乐热搜」19:00 轮，上游
+ *      model-api-test.maas.com.cn 对 glm-5.1 直回 400 + 这句判词；16:23 前同任务
+ *      同模型还跑得通，19:00 起被下线。上一版 pattern 只认前两种，于是这条
+ *      整链哑火：归类成 RequestParameterInvalid（界面说「请求内容异常」）、
+ *      proxy 证据漏采（endpointClosed 恒 false）、定时任务换模型闸不认领、
+ *      cronModelFallback 判 retry-current 拿死模型空转。）
+ *
+ * 除取证外，这个 pattern 也直接进 ERROR_RULES（→ ModelUnavailable，必须排在
+ * RequestParameterInvalid 那条 schema 模板之前）：引擎直抛的文本里这条正则**永假**
+ * （上游原文已被引擎 failover 层洗掉，只剩 `LLM request failed: provider rejected
+ * the request schema or tool payload.`），所以挂进规则表不影响任何引擎来路；
+ * 会命中的只有**追加了 proxy 判词**的文本 —— main 侧
+ * annotateRunsWithEndpointClosed 在证据 TTL 内把判词补进 run.error，渲染层
+ * classifyErrorKey 据此把「请求内容异常」翻成「当前模型已不可用」。
+ *
+ * 不进规则表的后果（2026-11-09 用户现场，诊断包 058d3126 第二版）：同一轮失败
+ * 两句话打架 —— 任务详情弹窗读翻案后的会话消息（main 侧落库链过
+ * resolveOpenClawRuntimeError），说「当前模型已不可用，请重新选择」；运行历史
+ * 列表读 run.error（annotate 判词已追加上去，但 classify 认不出），说
+ * 「请求内容异常，请重新发送或新建对话后重试」—— 与事实相反，重发必然再撞
+ * 同一个 400。同族的 content inspection 判词有 `DataInspectionFailed` 宽规则
+ * 可认，endpoint closed 这条当时漏了。
+ */
+const ENDPOINT_CLOSED_PATTERN =
+  /InvalidEndpoint\.ClosedEndpoint|targeted an endpoint that is currently closed|The model \S+ has been offline/i;
 /**
  * 「本机侧」网络失败的码，命中处见下面 ERROR_RULES 的 NetworkError 行。
  *
@@ -698,6 +773,29 @@ const ERROR_RULES: Array<[RegExp, string]> = [
     /local\s+provider\s+preflight|provider\s+preflight\s+failed/i,
     CoworkErrorI18nKey.CronModelPreflightSkipped,
   ],
+  // 引擎 tool-loop recovery 终止判词（agent-loop.ts 的
+  // TOOL_LOOP_RECOVERY_TERMINATED_MESSAGE 逐字）：
+  //   `The engine stopped this run because tool-loop recovery encountered
+  //    another critical loop. No blocked tool action was executed.`
+  //
+  // **必须排在宽规则之前**：这句话里没有任何失败语义词（timeout / rate limit /
+  // unavailable 全没有），整条落到兜底 ModelRequestFailed —— 界面于是说「模型请求
+  // 失败。可以点「重试」…」，与事实完全相反：模型没失败，是它**把同一个工具连调
+  // 20+ 次同结果**、被引擎的 critical loop 刹车终止（2026-11-04 客户机，学习总结
+  // 71b61898，job 2306c101：kimi-k2.6 连续 exec 218 次，`identical outcomes 20
+  // times` 拦截后 tool-loop recovery 再撞一次终止 run）。
+  //
+  // 判据取特征词组 `tool-loop recovery encountered another critical loop`
+  // 而非整句：这是引擎的固定措辞（与客户端 OPENCLAW_TOOL_LOOP_RECOVERY_TERMINATED
+  // 提示同源），普通对话文本不会出现。注意 cron 落库链拿到的 error 字段已被引擎
+  // 洗成 GENERIC `LLM request failed.`（判词只在转录 assistant 消息里）——那条路
+  // 的归类兜底在 openclawRuntimeAdapter 的 surfaceCronRunFailureMessage（读转录
+  // 尾部判词 assistant），本条规则负责**任何手里拿到判词原文的链路**（chat 流、
+  // 历史回放、未来的引擎版本若不再洗 error）。
+  [
+    /tool-loop\s+recovery\s+encountered\s+another\s+critical\s+loop/i,
+    CoworkErrorI18nKey.ToolLoopBlocked,
+  ],
   // 引擎的「凭证被熔断」提示。**必须排在 billing 宽规则之前**（2026-10-10 加；
   // 2026-10-13 在表首插入了上面那条 preflight 规则，它不再是第一位，但本条要避开
   // 的对手没变 —— 下面 billing 规则里的裸词 `billing`）。
@@ -741,6 +839,19 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   [
     /no\s+explicit\s+owner|agent-prefixed\s+session\s+key|select\s+an\s+agent\s+explicitly/i,
     CoworkErrorI18nKey.AgentSelectionRequired,
+  ],
+  // 引擎拒收「会话归属的 agent 不在当前配置里」（chat.send INVALID_REQUEST）：
+  //   `Agent "twin-70f40262-…" no longer exists in configuration`
+  //
+  // **必须排在宽规则之前**（2026-11-10 加）：这句里没有失败语义词，落到兜底
+  // ModelRequestFailed 后界面说「模型请求失败」，而真实成因是「分身配置没送达
+  // 引擎内存」（11-09/11-10 两诊断包：fallback 写盘成功但 watcher 没拾起，重投
+  // 或重启即恢复）或「分身已删」。判据 `no longer exists in configuration` 是
+  // 引擎固定措辞，普通对话不会出现，无抢答风险。详见枚举里 AgentConfigMissing
+  // 的注释（两种成因两可的口径写在那里）。
+  [
+    /no\s+longer\s+exists\s+in\s+configuration/i,
+    CoworkErrorI18nKey.AgentConfigMissing,
   ],
   // OAuth / token refresh failures. Must precede generic auth handling.
   [new RegExp(`oauth.*(invalid|expired|failed|error|scope|token|callback|authorization|not completed)|auth[_ ]refresh|refresh[_ ]timeout|callback[_ ](timeout|validation)|${OAUTH_TOKEN_PATTERN}.*(expired|invalid)|invalid.*${OAUTH_TOKEN_PATTERN}|\\btoken\\b(?:\\s+has)?\\s+expired|\\binvalid\\s+token\\b|authorization method`, 'i'), CoworkErrorI18nKey.OAuthInvalid],
@@ -935,6 +1046,16 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   // 既没有按钮也没有「技术详情」，那句话是在指挥用户点不存在的东西。
   // 归到「引擎连接中断」这一类：同一个失败、同一句可行动的话。
   [/gateway not connected|gateway client is not connected/i, 'coworkErrorGatewayDisconnected'],
+  // 2026-10-30 现场（诊断包 66cc660f，NextWorkTest 3.0.0）：数字分身蒸馏把 CPU 打满、
+  // 网关事件循环饿 25s，config.set 超时走 fallback 硬重启，SIGTERM 落地时用户那轮的
+  // sessions.patch 撞上客户端拆除，WS 客户端对在飞 request 回的就是裸的
+  // "gateway client stopped"（openclaw client request 拒绝出口；带前后缀的变体如
+  // "OpenClaw gateway client stopped before handshake completed." 同源）。上一行
+  // `gateway.*disconnect` 认 "disconnected"，与 "stopped" 差一个词，匹配不上——
+  // 于是文案漏到兜底 ModelRequestFailed，错误条不弹（renderer 日志
+  // `错误条未弹（引擎未给出可识别原因） filtered=1`），用户只看到「任务执行失败」
+  // 加一句指挥他去点不存在按钮的兜底话。归进同一类。
+  [/gateway client stopped/i, 'coworkErrorGatewayDisconnected'],
   [/gateway.*disconnect|client disconnected/i, 'coworkErrorGatewayDisconnected'],
   [/service restart/i, 'coworkErrorServiceRestart'],
   [/gateway.*draining|draining.*restart/i, 'coworkErrorGatewayDraining'],
@@ -1031,6 +1152,15 @@ const ERROR_RULES: Array<[RegExp, string]> = [
     /DataInspectionFailed|content.*(review|filter)|content.*(blocked|rejected)|prompt.*(blocked|rejected)|output.*(blocked|rejected)|input.*(blocked|rejected)|safety.*(violation|filter|blocked|rejected)|policy.*violation|sensitive\s+(content|word|term)|敏感词|内容安全|安全审核|审核未通过|未通过.*审核|内容.*(违规|拦截)|inappropriate.*content|flagged.*input|\b451\b/i,
     CoworkErrorI18nKey.ContentFiltered,
   ],
+  // 上游把这个模型的 endpoint 关了（InvalidEndpoint.ClosedEndpoint）—— 上面的取证
+  // 判据也挂进规则表，归 ModelUnavailable（「当前模型已不可用，请重新选择」）。
+  // 引擎直抛的文本里这条正则永假（上游原文已被洗掉，见 ENDPOINT_CLOSED_PATTERN
+  // 注释），会命中的只有 annotateRunsWithEndpointClosed 追加了 proxy 判词的
+  // run.error —— 而判词文本的主体正是那句 schema 模板，所以必须排在 1118 那条
+  // RequestParameterInvalid 之前，排在后面就永远轮不到它（2026-11-09 058d3126
+  // 现场：运行历史列表说「请求内容异常」、详情弹窗说「当前模型已不可用」，
+  // 用户要求两面统一）。
+  [ENDPOINT_CLOSED_PATTERN, CoworkErrorI18nKey.ModelUnavailable],
   // OpenClaw's failover user-copy templates wrap provider transport failures as
   // "LLM request failed: <cause>". The cause clause carries the real signal, so
   // read it before the generic LLM-request family at the bottom of this table.
@@ -1182,6 +1312,39 @@ const CONTENT_INSPECTION_REJECTED_PATTERN =
 
 export function isUpstreamContentInspectionError(error: string): boolean {
   return CONTENT_INSPECTION_REJECTED_PATTERN.test(error);
+}
+
+/**
+ * 「上游把这个模型的 endpoint 关了」的**窄判定** —— 和内容审核那条同一个套路：
+ * 只喂 token proxy 收集到的证据，归类时由 openclawRuntimeAdapter 的
+ * resolveOpenClawRuntimeError 读它翻案。**不要**直接拿它匹配引擎抛来的文本：
+ * 引擎那侧上游原文已经被吞掉（见下），这个正则在那里永假。
+ * （pattern 常量 ENDPOINT_CLOSED_PATTERN 已上移到 ERROR_RULES 前的常量区 ——
+ *  2026-11-09 起它也直接进规则表，理由与现场见常量区的注释。）
+ *
+ * 2026-11-05 现场（定时任务「菜品学习」，诊断包 058d3126）：上游直回
+ *   `400 {"error":{"code":"InvalidEndpoint.ClosedEndpoint","message":
+ *          "The request targeted an endpoint that is currently closed or temporarily unavailable."}}`
+ * 引擎的 failover 层照例把 HTTP 400 判成 `failoverReason:"format"` +
+ * `providerRuntimeFailureKind:"schema"`、`next=none`（不换模型），发给 app 的只有
+ * 它合成的 `LLM request failed: provider rejected the request schema or tool payload.`
+ * —— 于是一路被归类成 RequestParameterInvalid，界面说「请求内容异常，请重新发送或
+ * 新建对话后重试。」，用户重发三轮（15:00/15:15/15:30）全是同一个 400。
+ * 而真正的事实是**那个模型这条路已经不通**（同账号其它模型正常），该做的是换模型。
+ *
+ * 2026-11-11 现场（定时任务「今日娱乐热搜」，诊断包 8d471d3d）：同一形态的第三种
+ * 判词 —— 上游 model-api-test.maas.com.cn 对 glm-5.1 直回
+ *   `400 The model glm-5.1 has been offline`
+ * （16:23 前同任务同模型还正常，19:00 起被下线）。旧 pattern 认不出这句，于是
+ * 归类、proxy 取证、定时任务换模型闸整条链同时哑火 —— 详见 ENDPOINT_CLOSED_PATTERN
+ * 常量区注释第 3 条。
+ *
+ * ⚠️ 窄是刻意的，别扩成「含 unavailable / closed / offline 就认」：上游各种临时限流、
+ * 容量提示里都有这类词，宽判据会把「等一会儿就好」误报成「模型不可用」并把用户支去
+ * 换模型。这三种判词是 NewAPI 的 endpoint 关闭/模型下线专用码/文案，一字不差地收。
+ */
+export function isUpstreamEndpointClosedError(error: string): boolean {
+  return ENDPOINT_CLOSED_PATTERN.test(error);
 }
 
 /**

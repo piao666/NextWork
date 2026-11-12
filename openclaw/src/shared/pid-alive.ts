@@ -106,10 +106,22 @@ export function getProcessStartTime(pid: number): number | null {
   }
 }
 
+let windowsSelfProcessStartTime: number | undefined;
+
 /** Read a cross-platform process identity for filesystem lock ownership. */
 export function getFileLockProcessStartTime(pid: number): number | null {
   if (!isValidPid(pid)) {
     return null;
+  }
+  if (process.platform === "win32" && pid === process.pid) {
+    if (windowsSelfProcessStartTime !== undefined) {
+      return windowsSelfProcessStartTime;
+    }
+    const startedAt = getPlatformProcessStartTime(pid);
+    if (startedAt !== null) {
+      windowsSelfProcessStartTime = startedAt;
+    }
+    return startedAt;
   }
   return process.platform === "darwin" || process.platform === "win32"
     ? getPlatformProcessStartTime(pid)

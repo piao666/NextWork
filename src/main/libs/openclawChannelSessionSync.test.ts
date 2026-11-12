@@ -852,6 +852,7 @@ test('channel sync drops the stale local cron binding once the job is known to a
 // 和「成语」各两条，taskId 完全相同，侧边栏看起来就是「一个任务两个对话」。
 test('channel sync reclaims the extra local cron sessions of a job that keeps a local one', () => {
   const deleteSessions = vi.fn(() => []);
+  const notifySessionsRemoved = vi.fn();
   const listSessionIdsByScheduledTaskId = vi.fn(() => ['live-session', 'stale-session']);
   const getSession = vi.fn((id: string) => ({
     id,
@@ -890,17 +891,22 @@ test('channel sync reclaims the extra local cron sessions of a job that keeps a 
     getDefaultCwd: () => '/repo/main',
     resolveJobName: () => '小妙招分享',
     resolveJobDelivery: () => ({ mode: DeliveryMode.None }),
+    notifySessionsRemoved,
   });
 
   // 复用的还是最近那条；回收的只有死壳 —— 正在用的那条绝不能被删。
   expect(sync.resolveOrCreateCronSession('cron:fanout-job')).toBe('live-session');
   expect(listSessionIdsByScheduledTaskId).toHaveBeenCalledWith('fanout-job', 'main');
   expect(deleteSessions).toHaveBeenCalledWith(['stale-session']);
+  // reclaim 是主进程发起的删除：不广播 cowork:sessions:changed 的话渲染侧
+  // 侧边栏会留着死条目（2026-11-09 现场）。
+  expect(notifySessionsRemoved).toHaveBeenCalledWith(['stale-session']);
 });
 
 // 正在跑的 run 不能被回收掉：下一轮还会往它写，界面会瞬间闪空。
 test('channel sync keeps a reclaimable cron session that is still running', () => {
   const deleteSessions = vi.fn(() => []);
+  const notifySessionsRemoved = vi.fn();
   const getSession = vi.fn((id: string) => ({
     id,
     title: '[定时] 小妙招分享',
@@ -938,10 +944,13 @@ test('channel sync keeps a reclaimable cron session that is still running', () =
     getDefaultCwd: () => '/repo/main',
     resolveJobName: () => '小妙招分享',
     resolveJobDelivery: () => ({ mode: DeliveryMode.None }),
+    notifySessionsRemoved,
   });
 
   expect(sync.resolveOrCreateCronSession('cron:fanout-job')).toBe('live-session');
   expect(deleteSessions).not.toHaveBeenCalled();
+  // 没有回收就不得广播，否则渲染侧会误删还活着的会话条目。
+  expect(notifySessionsRemoved).not.toHaveBeenCalled();
 });
 
 test('channel sync treats stale agent ids as non-current after platform binding changes', () => {
@@ -1311,4 +1320,95 @@ test('buildChannelDisplayName truncates long fallback ids to 20 chars', () => {
   expect(result.length).toBeLessThanOrEqual(20);
   // fallback uses slice(-20)
   expect(result).toBe('qrstuvwxyz1234567890');
+});
+
+// BUG-005：微信 direct 的 openid 是 28 位不可读 id，20 位截断无省略号提示，
+// 用户读成「显示没显示全」。与钉钉同口径落「私聊」。
+test('buildChannelDisplayName maps weixin direct openid to the 私聊 fallback', () => {
+  expect(buildChannelDisplayName('direct:o9cq80xtkffxzppsulxyjjvxvu48', 'weixin')).toBe('私聊');
+});
+
+test('buildChannelDisplayName keeps platforms outside the fallback map unaffected', () => {
+  // fallback 表按平台整体生效（微信的 direct peer 全是 openid，没有可读形态）；
+  // 表外平台（如 feishu）的 direct peer 仍按原逻辑剥前缀显示。
+  expect(buildChannelDisplayName('direct:alice@corp.example.com', 'feishu')).toBe('alice');
+});
+
+// 2026-11-11 本机现场（微信私聊 / job 955dccb3「娱乐新闻推荐」）：应用退出打断
+// 在跑的 cron run，引擎侧 job.state 落 error（`cron: job interrupted by gateway
+// restart`）、运行历史弹窗能拿到会话，可左侧列表一行报错都没有 —— reconcile 闸①
+// 直接打 `no local session for the job; skipping` 早退了。
+//
+// 根因：findCronSessionIdByJobId 原先对「播报到 IM」的 job 一律返回 null。那条
+// 取舍抄自 findExistingCronSessionId（「别给 IM 播报型任务另建本地 [定时] 壳」），
+// 但这里查的是**已存在的会话**，播报型任务的结果恰恰落在 attributed 会话里 ——
+// 那条就是用户在列表里盯着的行。
+test('findCronSessionIdByJobId 对 IM 播报型任务回到 attributed 会话，不再一律 null', () => {
+  const imSession = { id: 'weixin-live' };
+  const localSession = { id: 'local-cron' };
+  const sync = new OpenClawChannelSessionSync({
+    coworkStore: {
+      getSession: (id: string) => (
+        id === imSession.id ? imSession : id === localSession.id ? localSession : null
+      ),
+      // 本地 "[定时]" 型任务：scheduled_task_id 命中。
+      getSessionIdByScheduledTaskId: (taskId: string) => (
+        taskId === 'local-job' ? localSession.id : null
+      ),
+      // IM 播报型任务：结果写进 IM 会话，只记 attributed。
+      getSessionIdByAttributedTaskId: (taskId: string) => (
+        taskId === 'im-job' ? imSession.id : null
+      ),
+    },
+    imStore: {
+      getSessionMapping: () => null,
+      updateSessionLastActive: () => {},
+      deleteSessionMapping: () => {},
+      createSessionMapping: () => {},
+    },
+    getDefaultCwd: () => '/tmp',
+    resolveJobDelivery: (jobId: string) => (
+      jobId === 'im-job'
+        ? {
+          mode: DeliveryMode.Announce,
+          channel: 'openclaw-weixin',
+          to: 'o9cq80@im.wechat',
+          accountId: '57bf1451bd53-im-bot',
+        }
+        : { mode: DeliveryMode.None }
+    ),
+  });
+
+  // 播报型任务：必须拿得到那条 IM 会话 —— reconcile 靠它落报错条、置 error。
+  expect(sync.findCronSessionIdByJobId('im-job')).toBe(imSession.id);
+  // 本地型任务照旧。
+  expect(sync.findCronSessionIdByJobId('local-job')).toBe(localSession.id);
+  // 两类都落空 → null（只读不建，不会凭空造会话）。
+  expect(sync.findCronSessionIdByJobId('unknown-job')).toBeNull();
+});
+
+// 反面：attributed 会话已被回收（getSession 查不到）时仍然返回 null —— 宁缺勿错，
+// 不能把报错条写进一条已经不存在的会话。
+test('findCronSessionIdByJobId 对已回收的 attributed 会话返回 null', () => {
+  const sync = new OpenClawChannelSessionSync({
+    coworkStore: {
+      getSession: () => null,
+      getSessionIdByScheduledTaskId: () => null,
+      getSessionIdByAttributedTaskId: () => 'gone-session',
+    },
+    imStore: {
+      getSessionMapping: () => null,
+      updateSessionLastActive: () => {},
+      deleteSessionMapping: () => {},
+      createSessionMapping: () => {},
+    },
+    getDefaultCwd: () => '/tmp',
+    resolveJobDelivery: () => ({
+      mode: DeliveryMode.Announce,
+      channel: 'openclaw-weixin',
+      to: 'o9cq80@im.wechat',
+    }),
+  });
+
+  expect(sync.findCronSessionIdByJobId('im-job')).toBeNull();
 });

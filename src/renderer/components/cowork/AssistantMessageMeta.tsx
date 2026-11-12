@@ -8,12 +8,13 @@ import {
 import { i18nService } from '../../services/i18n';
 import type { RootState } from '../../store';
 import type { CoworkMessage, CoworkMessageMetadata } from '../../types/cowork';
+import { stripTrailingDecorativeRules } from '../../utils/decorativeDivider';
 import { resolveOpenClawModelRef } from '../../utils/openclawModelRef';
 import { formatMessageDateTime } from '../../utils/tokenFormat';
 import GoalIcon from '../icons/GoalIcon';
 import MessageForkIcon from '../icons/MessageForkIcon';
 import ModelIcon from '../ModelIcon';
-import { MessageCopyButton } from './MessageActionButton';
+import { MessageActionButton, MessageCopyButton } from './MessageActionButton';
 import {
   getMessageModelLabel,
   MEDIA_TOKEN_DISPLAY_RE,
@@ -31,7 +32,10 @@ export const getAssistantMessageCopyContent = (
   const rawContent = displayOverride
     ?? (mapDisplayText ? mapDisplayText(message.content) : message.content);
   const proposedPlan = parseProposedPlanBlock(rawContent);
-  const displayContent = proposedPlan.visibleText.replace(MEDIA_TOKEN_DISPLAY_RE, '').trimEnd();
+  // 与 AssistantMessageItem 同一条剥离:界面上没那条装饰横线,复制出来也不该有。
+  const displayContent = stripTrailingDecorativeRules(
+    proposedPlan.visibleText.replace(MEDIA_TOKEN_DISPLAY_RE, ''),
+  ).trimEnd();
   return [
     displayContent,
     proposedPlan.planText,
@@ -41,19 +45,16 @@ export const getAssistantMessageCopyContent = (
 const ForkButton: React.FC<{
   onFork: () => void;
 }> = ({ onFork }) => (
-  <button
-    type="button"
+  <MessageActionButton
+    label={i18nService.t('coworkForkFromMessage')}
+    flush
     onClick={(event) => {
       event.stopPropagation();
       onFork();
     }}
-    className="rounded-md hover:bg-surface-raised transition-all duration-200 opacity-100"
-    tabIndex={0}
-    title={i18nService.t('coworkForkFromMessage')}
-    aria-label={i18nService.t('coworkForkFromMessage')}
   >
-    <MessageForkIcon className="h-4 w-4 text-secondary" />
-  </button>
+    <MessageForkIcon className="h-4 w-4" />
+  </MessageActionButton>
 );
 
 const MessageModelIcon: React.FC<{ modelRef: string; modelLabel: string }> = ({ modelRef, modelLabel }) => {
@@ -62,7 +63,7 @@ const MessageModelIcon: React.FC<{ modelRef: string; modelLabel: string }> = ({ 
 
   return (
     <span aria-hidden="true">
-      <ModelIcon model={model ?? { id: modelRef, name: modelLabel }} />
+      <ModelIcon model={model ?? { id: modelRef, name: modelLabel }} monochromeFallback />
     </span>
   );
 };
@@ -88,6 +89,13 @@ const AssistantMessageMeta: React.FC<{
   displayOverride?: string | null;
   onFork?: (messageId: string) => void;
   withTopMargin?: boolean;
+  /**
+   * 是否渲染末尾的消息时间戳。默认渲染；定时任务运行记录弹窗（RunSessionModal）
+   * 传 false —— 那里的会话是 fetchSessionByKey 现拉的 transient 会话，所有消息的
+   * timestamp 都是拉取时刻的 Date.now()，显示出来必然是「打开弹窗的当前时间」
+   * （2026-11-06 用户报障），假数据不如不显示，真实运行时间看弹窗头部的「运行于」。
+   */
+  showTimestamp?: boolean;
 }> = ({
   message,
   turnMetadata,
@@ -97,6 +105,7 @@ const AssistantMessageMeta: React.FC<{
   displayOverride,
   onFork,
   withTopMargin = true,
+  showTimestamp = true,
 }) => {
   const overrideLabel = typeof modelOverride === 'string' ? modelOverride.trim() : '';
   const modelLabel = overrideLabel || getMessageModelLabel(turnMetadata);
@@ -121,7 +130,7 @@ const AssistantMessageMeta: React.FC<{
         </span>
       )}
       {/* 拷贝 / 分叉两枚图标提到最前，彼此间距 6px；模型名与时间跟在其后。 */}
-      <span className="inline-flex items-center gap-1.5">
+      <span className="-ml-1 inline-flex items-center gap-2">
         <MessageCopyButton
           flush
           content={copyContent}
@@ -133,12 +142,12 @@ const AssistantMessageMeta: React.FC<{
         )}
       </span>
       {modelLabel && (
-        <span className="inline-flex items-center gap-1.5">
+        <span className="inline-flex items-center gap-1">
           <MessageModelIcon modelRef={modelIconRef} modelLabel={modelLabel} />
           <span>{modelLabel}</span>
         </span>
       )}
-      <span>{formatMessageDateTime(message.timestamp)}</span>
+      {showTimestamp && <span>{formatMessageDateTime(message.timestamp)}</span>}
     </div>
   );
 };

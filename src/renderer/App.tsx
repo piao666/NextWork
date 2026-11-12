@@ -43,8 +43,7 @@ import Sidebar from './components/Sidebar';
 import { SkillsAndConnectorsView, SkillsConnectorsSection } from './components/skillsAndConnectors';
 import SkinBackdrop, { SkinBackdropVariant } from './components/skin/SkinBackdrop';
 import SkinPresentationScope from './components/skin/SkinPresentationScope';
-import StartupCreditCampaign from './components/StartupCreditCampaign';
-import Toast from './components/Toast';
+import Toast, { type ToastEventDetail } from './components/Toast';
 import AppUpdateBadge from './components/update/AppUpdateBadge';
 import AppUpdateBlockingPanel from './components/update/AppUpdateBlockingPanel';
 import AppUpdateCard from './components/update/AppUpdateCard';
@@ -135,7 +134,6 @@ const SETTINGS_TAB_SHORTCUT_ACTIONS: Array<{
 type NewUserOnboardingCompletionSource = 'skip' | 'next' | 'start_experience';
 
 const ENABLE_OFFICIAL_FIRST_RUN_WELCOME = false;
-const ENABLE_OFFICIAL_STARTUP_CREDIT_CAMPAIGN = false;
 
 interface CoworkOpenOptions {
   prefillPrompt?: string;
@@ -201,6 +199,7 @@ const [mainView, setMainView] = useState<'cowork' | 'skills' | 'scheduledTasks' 
   const [initError, setInitError] = useState<string | null>(null);
   const [initErrorDetail, setInitErrorDetail] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [toastSuccess, setToastSuccess] = useState(false);
   const [accountSecuritySuccessMessage, setAccountSecuritySuccessMessage] = useState<string | null>(null);
   const closeAccountSecuritySuccess = useCallback(() => setAccountSecuritySuccessMessage(null), []);
   const [, forceLanguageRefresh] = useState(0);
@@ -662,11 +661,8 @@ const initPassRunningRef = useRef(false);
     };
   }, [electronApi?.githubCopilot]);
 
-  useEffect(() => {
-    if (authUser) {
-      void authService.fetchProfileSummary();
-    }
-  }, [authUser]);
+  // 2026-11-04：fetchProfileSummary（GetProfileSummary）整链已删——后端不存在该接口，
+  // 我们没有积分明细功能，authUser 变化时无需再拉积分概要。
 
   // Listen for Copilot token auto-refresh events from the main process
   useEffect(() => {
@@ -956,8 +952,9 @@ const handleShowAgents = useCallback(() => {
   //   }, 0);
   // }, [dispatch]);
 
-  const showToast = useCallback((message: string) => {
+  const showToast = useCallback((message: string, success = false) => {
     setToastMessage(message);
+    setToastSuccess(success);
     if (toastTimerRef.current) {
       window.clearTimeout(toastTimerRef.current);
     }
@@ -1608,12 +1605,13 @@ useEffect(() => {
   // Listen for toast events from child components
   useEffect(() => {
     const handler = (e: Event) => {
-      const message = (e as CustomEvent<string>).detail;
+      const detail = (e as CustomEvent<string | ToastEventDetail>).detail;
+      const message = typeof detail === 'string' ? detail : detail?.message;
       // toast 的 detail 大量来自主进程的 Error message（steer / BTW / 发送失败 / 修复失败等），
       // 里面会带内部引擎名。统一在这里过一道，各处 dispatch 点就不必各自处理。
       // 用扩展闸而不是 replaceOpenClawBrandText：定时任务「已自动切换模型」的 toast
       // 里带的是 provider 前缀 `lobsterai-server/<model>`，只认 openclaw 的那道拦不住。
-      if (message) showToast(replaceUserVisibleEngineBrandText(message));
+      if (message) showToast(replaceUserVisibleEngineBrandText(message), typeof detail !== 'string' && detail.success === true);
     };
     window.addEventListener('app:showToast', handler);
     return () => window.removeEventListener('app:showToast', handler);
@@ -1867,6 +1865,7 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
         {toastMessage && (
           <Toast
             message={toastMessage}
+            success={toastSuccess}
             closeLabel={i18nService.t('close')}
             onClose={() => setToastMessage(null)}
           />
@@ -1891,18 +1890,16 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
     <SkinProvider>
       <SkinPresentationScope
         enabled
-        className="h-screen overflow-hidden flex flex-col bg-surface-raised"
+        className="app-shell h-screen overflow-hidden flex flex-col bg-surface-raised"
       >
       {toastMessage && (
         <Toast
           message={toastMessage}
+          success={toastSuccess}
           closeLabel={i18nService.t('close')}
           onClose={() => setToastMessage(null)}
         />
       )}
-      <StartupCreditCampaign
-        enabled={ENABLE_OFFICIAL_STARTUP_CREDIT_CAMPAIGN && privacyAgreed === true}
-      />
       {standaloneTitleBar}
       <div
         className="relative flex flex-1 min-h-0 overflow-hidden"

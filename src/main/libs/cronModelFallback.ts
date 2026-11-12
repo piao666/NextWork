@@ -1,5 +1,5 @@
 import {
-  AUTO_FAILOVER_CANDIDATE_CHAINS,
+  getAutoFailoverCandidateChains,
   PROVIDER_LOBSTERAI_SERVER,
   isAutoFailoverUnfitModel,
   normalizeModelIdForFailover,
@@ -83,10 +83,14 @@ export type CronModelFallbackGiveUpReason =
   | 'chain-exhausted';
 
 /** 模型属于哪一档的候选链；不在任何链里返回 null（区别于 resolveTierForModel
- * 把链外 id 一律算 default）。 */
+ * 把链外 id 一律算 default）。
+ * 2026-11-09 起读动态链（目录在场按服务端 group/score 构链，缺场回退静态链），
+ * 与对话 auto 的档位判定同源 —— 两侧判档口径必须一致，否则同一模型在对话里判
+ * strong、到定时任务里判 default，跨档切换会凭空出现。 */
 function tierOfChainMember(modelId: string): AutoFailoverTier | null {
+  const chains = getAutoFailoverCandidateChains();
   for (const tier of ['strong', 'default'] as const) {
-    if (AUTO_FAILOVER_CANDIDATE_CHAINS[tier].includes(modelId)) return tier;
+    if (chains[tier].includes(modelId)) return tier;
   }
   return null;
 }
@@ -155,6 +159,17 @@ export async function planCronModelFallback(params: {
    * 不行，自动切换其他模型的啊」）。
    */
   currentModelFailedByContextOverflow?: boolean;
+  /**
+   * **任何报错兜底**（2026-11-11 用户拍板，原话「只要任何报错就给我切换模型，重试」）：
+   * 走「其它钩子都不认领的失败」通道（cronJobService 的 any-error 分支）时传 true ——
+   * 直接跳过 `retry-current` 换模型，不再先拿同一个模型空转一轮。
+   *
+   * 与上面两条「跳过 retry-current」的区别：那两条各有**证实过的**理由（网关明说
+   * 没有这个模型 / 窗口装不下）；本条是用户明确要的行为 —— 失败原因判不出来
+   * （引擎洗过的模板、未知形态），宁可换一个模型马上再跑，也不要躺在原模型上等
+   * 下一轮。代价由 `triedModelIds` 账本兜住：链走完就 give-up，不会无限换。
+   */
+  forceSwitch?: boolean;
 }): Promise<CronModelFallbackPlan> {
   const rawRef = params.currentModelRef?.trim() ?? '';
   const currentId = normalizeModelIdForFailover(rawRef);
@@ -192,6 +207,7 @@ export async function planCronModelFallback(params: {
   if (
     !params.currentModelRejectedUpstream
     && !params.currentModelFailedByContextOverflow
+    && !params.forceSwitch
     && !currentModelUnfit
     && currentId
     && catalog.has(currentId)

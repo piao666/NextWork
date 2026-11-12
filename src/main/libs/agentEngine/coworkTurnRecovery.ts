@@ -16,7 +16,7 @@
  *    │        `billing`，会被账号表抢答（2026-10-27 客户机 37457abc 现场，
  *    │        理由见 classifyTurnRetryFailure 开头那段）
  *    ├─ 账号类（billing / auth / 登录 / 配额 / 余额）→ 停，如实报错
- *    ├─ 模型类（model not allowed / 已下架）→ 直接换模型（重试必然同败）
+ *    ├─ 模型类（model not allowed / 已下架 / 上游 endpoint 关了）→ 直接换模型（重试必然同败）
  *    └─ 其余任何报错（含空响应 / 5xx / stopReason=error / 未知形态）
  *          ├─ 本模型重试次数 < 3 → 退避等待 → 同模型重发
  *          └─ 次数用尽 → 换下一个候选（计数归零，新模型是新的 3 次）
@@ -273,6 +273,81 @@ export type TurnRetryEligibilityInput = {
    * 只能由客户端自己判定。判据见 looksLikeUnbackedFileWriteClaim。
    */
   unbackedFileWriteClaim?: boolean;
+  /**
+   * 输出长度上限截断（2026-11-03 客户机 95223 现场新增，用户口径原话
+   * 「哪怕是继续也是咱自己重试」—— 不让用户看到「点继续」的报错再手动救）：
+   * stopReason=length 且本轮**有实质部分输出**（模型写到一半被 max_tokens 掐断）。
+   *
+   * 引擎侧对 length 只贴一句提示就 complete（terminal-resolution），没有续跑；
+   * 主进程 handleChatFinal 的 stoppedByIncomplete 分支原先也直接落终态。这里接进
+   * 统一自愈预算：重发 buildTurnRecoveryPrompt 的「已完成的部分不要重复，从中断处
+   * 继续」—— 模型看到自己断在哪，接着写或改分块策略（线上会话 e4e6a3d1 用户手动
+   * 发「重新生成」后模型正是改分块写盘交付的；Anthropic 官方对 stop_reason=length
+   * 的 recipe 也是「部分输出回填 + continue」，同一模式）。
+   *
+   * 两个刻意限定：
+   *   - 只有 chat.final 的 stoppedByIncomplete 出口传这一位，且该出口已排除
+   *     「窗口写满、输出额度被夹到 1」的 noSpace 形态（重发同一份顶穿窗口的上下文
+   *     必然再撞一次，2026-10-14 诊断包 7edb406b 现场「继续」点一次弹回一次）；
+   *   - 引擎发起的轮次（cron/IM，无 resendPayload）不经过这里 —— 那半边由
+   *     CronJobService 的失败钩子兜底。
+   */
+  outputLengthTruncated?: boolean;
+  /**
+   * 上游把这个模型的 endpoint 关掉了（2026-11-05 客户机诊断包 058d3126）。
+   *
+   * 与 `stalledWithoutToolCall` 那一族**相反**：这个形态的错误文本是引擎合成的
+   * 通用模板，光看文本判不出来。上游直回
+   * `400 {"error":{"code":"InvalidEndpoint.ClosedEndpoint","message":"The request
+   * targeted an endpoint that is currently closed or temporarily unavailable."}}`，
+   * 引擎的 failover 层把 400 一律洗成 `failoverReason=format` +
+   * `LLM request failed: provider rejected the request schema or tool payload.`，
+   * 于是分类层说「请求内容异常」（与事实相反：请求内容没错，是那个模型的入口关了）。
+   *
+   * 不传这一位的后果（定时任务「菜品学习」15:00/15:15/15:30 三轮实证）：同模型
+   * 重试满 3 次、换一个同族模型再撞一次，白烧预算 —— 这条路对**这个模型**是关死的，
+   * 只有换模型能救。所以它归 `switch-now`（直接换，零重试）。
+   *
+   * 判据由**调用方**给出（proxy 在 main 进程里，本模块要保持纯函数可测）：
+   * 见 adapter 的 resolveEndpointClosedEvidence —— 它先要求 error 归成
+   * RequestParameterInvalid（引擎只在 400/schema 类失败上给这个 key），再读 proxy
+   * 保鲜窗口内的证据，三重收窄，不认裸文本。
+   */
+  endpointClosed?: boolean;
+  /**
+   * 同参数工具调用死循环（2026-11-11 线上客户端反馈新增）。
+   *
+   * 现场原话：「线上客户端反馈，这块工具调用超过 20 次结果任务失败了……是否把这些
+   * 信息反馈给大模型判断了？」以及用户定的方向：「这块调用 20 次停了，重试然后
+   * 使用大模型进行判断，加个条件呗」。
+   *
+   * 形态：同一个工具、**字节级完全相同**的参数连续重发到适配层硬闸
+   *（`resolveMaxIdenticalToolRepeatStop`，默认 20）。这一位与上面那几个
+   * **同族但方向相反** —— 它们都是「引擎报成功、这一轮没拿到结果」，这条是
+   * 「这一轮在原地打转」：引擎每次调用都正常执行了，只是模型自己**看不见**
+   * 「我刚刚已经用一模一样的参数发过一次」（它每轮都以为自己是在第一次做这件事）。
+   *
+   * 为什么归 `retryable` 而不是 `switch-now`：死循环的成因可能在**任务理解**
+   *（模型不知道该换一条路），也可能在**上下文**（第 8 次那记 steer 被已经排队的
+   * 同批调用吞掉了，见 adapter 的 `buildIdenticalToolCallRepeatFeedback` 注释）。
+   * 这两种都是「给一次带判词的重发就能改」，不是「这个模型拿不到」。重发时
+   * `buildTurnRecoveryPrompt` 会把「你已经用完全相同的参数调用了 N 次」这条
+   * 可验证的事实带进上下文 —— 那是模型唯一的信息来源。
+   */
+  identicalToolCallLoop?: boolean;
+};
+
+/** `buildTurnRecoveryPrompt` 的取证上下文（目前只有同参数死循环一位）。 */
+export type TurnRecoveryPromptContext = {
+  /**
+   * 同参数死循环的取证：工具名 + 连续重复次数。见
+   * `TurnRetryEligibilityInput.identicalToolCallLoop` 的形态说明。
+   *
+   * 刻意不写成布尔：重发判词里必须给出**具体是哪把工具、重复了多少次** ——
+   * 只陈述可验证的事实（理由同 adapter 的 buildIdenticalToolCallRepeatFeedback：
+   * 现场每次结果的文件名都在变，说「结果没变化」是句假话，模型一旦发现就整句都不信了）。
+   */
+  identicalToolCallLoop?: { toolName: string; repeats: number };
 };
 
 /**
@@ -334,6 +409,10 @@ export function classifyTurnRetryFailure(
     isSwitchImmediatelyStructural(input)
     || MODEL_REPLACEMENT_MARKERS.some((marker) => lowered.includes(marker))
     || isRetiredServerModelText(message)
+    // 上游把这个模型的 endpoint 关了（2026-11-05）：文本是引擎合成的 schema 模板，
+    // 判据只能由调用方从 proxy 证据给出 —— 见本类型 endpointClosed 的注释。
+    // 与上面三条同档：重试必然同败，换模型是唯一的解。
+    || input.endpointClosed === true
   ) {
     return 'switch-now';
   }
@@ -351,6 +430,16 @@ export function classifyTurnRetryFailure(
   //（现场用户追问后模型正是这么自愈的：「I didn't actually write the file to disk …
   // let me write it now」）。
   if (input.unbackedFileWriteClaim) return 'retryable';
+  // 输出长度上限截断（2026-11-03）：与承诺句同族 —— 引擎报 isError=false 时
+  // stopReason 拿到的是 length（不是 error），不传这一位会被判「形态未知」而直接
+  // 终态。它与 1022/1029 两条一样「明确属于这一轮没拿到结果」，按 2026-10-14
+  // 的口径（默认重试，只在明确知道重试无意义时才排除）进重试集合。noSpace 形态
+  // （窗口写满）在调用点就被排除，不会走到这里。
+  if (input.outputLengthTruncated) return 'retryable';
+  // 同参数工具调用死循环（2026-11-11）：与上面三位同族 —— 引擎每次都报成功
+  // （工具确实执行了、有结果），所以拿不到任何错误文本；但这一轮**明确没推进**
+  // （同一个调用原样重发了 N 次）。放在最后：真错误文本优先按原分类走。
+  if (input.identicalToolCallLoop) return 'retryable';
   return null;
 }
 
@@ -445,21 +534,19 @@ export type TurnRetryPlanInput = TurnRetryEligibilityInput & {
   /** 本会话累计的自动重发步数（同模型重试与换模型都算一步）。 */
   totalStepsUsed: number;
   /**
-   * 该形态允不允许换模型。缺省 true；timeout 一类传 false（换模型只会抖 ——
-   * 见 coworkAutoFailover 文件头的「NOT switchable: … timeouts」，那条纪律没动）。
+   * 该形态允不允许换模型。缺省 true。2026-11-10 用户改判起，**timeout 一类在
+   * auto 态下不再传 false**（原话「auto 模式，只要是报错：重试 3 次，+ 自动换
+   * 其他下发的模型」）—— 旧纪律「timeout 不换模型」被 2026-11-09 现场推翻：
+   * 「无可用渠道」503 被引擎归成 timeout 后，auto 3 次同模型重试即放弃
+   * （reason=switch-not-allowed），路由链形同虚设。真断链由调用方更前面的
+   * isOfflineNetworkFailure 拦、账号类由 classifyTurnRetryFailure 停，放开的
+   * 只是「引擎报错」这半边。
    *
-   * **别把这句读成「超时不用管」**（2026-10-14 线上「模型响应超时」复盘改）：
-   * `switchAllowed: false` 只在**预算用尽后的 switch 分支**生效 —— timeout 形态照样
-   * 会先在本模型上重试满 3 次，用尽才落到 `give-up reason=switch-not-allowed`。
-   * 引擎侧那条同模型 idle 重试（`MAX_SAME_MODEL_IDLE_TIMEOUT_RETRIES = 1`）另有
-   * `canRestartForLiveSwitch` 门槛 —— 要求本次 attempt 零工具调用、零文本输出 ——
-   * 长工具链跑完再收尾超时的形态**不满足**，指望不上它。
-   *
-   * 另一个 `switchAllowed: false` 的来源是**手选态**（非 auto，2026-10-20 改判）：
-   * 语义完全相同 —— 关掉「换模型」、保留「同模型重试」，3 次用尽后落同一个
-   * `give-up reason=switch-not-allowed`。唯一额外的要求是调用方得把
-   * `emptyResponse` 一起收起，否则 D5（空响应直接换）会在「换不动」时退化成
-   * 一次都不重试。判据是那个 `!userPickedModel`，见 adapter 的护栏。
+   * 仍传 false 的来源只剩**手选态**（非 auto，2026-09-22 纪律）：语义是关掉
+   * 「换模型」、保留「同模型重试」，3 次用尽后落 `give-up reason=switch-not-allowed`。
+   * 唯一额外的要求是调用方得把 `emptyResponse` 一起收起，否则 D5（空响应直接换）
+   * 会在「换不动」时退化成一次都不重试。判据是那个 `!userPickedModel`，见
+   * adapter 的护栏。
    */
   switchAllowed?: boolean;
   /** 空响应：直接换模型，不走同模型重试（D5）。 */
@@ -520,11 +607,32 @@ export function resolveTurnRetryPlan(input: TurnRetryPlanInput): TurnRetryPlan {
  * attempt failed mid-flight and it must continue (not restart) the task.
  * The re-drive reuses the turn's original prompt/options (autoFailover
  * payload shape) — this text is only used when that payload is unavailable.
+ *
+ * `context` 是 2026-11-11 新增的取证通道（目前只有同参数死循环一位）。
+ *
+ * 为什么必须要它：重发轮本身是「原任务重放」，模型看不到「我上一轮已经原样
+ * 发过 20 次」——它每轮都以为自己第一次做这件事。没有这句判词，重发只是在
+ * 同一个死循环上再烧一次预算；有了它，模型才拿得到「这条路走不通」这个
+ * 它自己无法观测到的事实。判词只陈述**可验证的事实**（工具名 + 次数），
+ * 不描述结果是否变化 —— 现场工具会加去重后缀，结果文件名每次都在变，
+ * 说「结果没变化」是句假话（见 adapter 的 buildIdenticalToolCallRepeatFeedback）。
  */
-export function buildTurnRecoveryPrompt(originalPrompt: string): string {
+export function buildTurnRecoveryPrompt(
+  originalPrompt: string,
+  context?: TurnRecoveryPromptContext,
+): string {
   const trimmed = originalPrompt?.trim();
+  const loopHint = context?.identicalToolCallLoop
+    ? [
+      `【必须换一条路】刚才这一轮里，工具「${context.identicalToolCallLoop.toolName}」`
+      + `被用完全相同的参数连续调用了 ${context.identicalToolCallLoop.repeats} 次，任务没有推进。`
+      + '这条路走不通：不要再用同样的参数调用它。请换一种做法（改参数、换工具，'
+      + '或先确认这一步是不是已经做完了），也可以直接收尾并说明卡在哪里。',
+    ]
+    : [];
   return [
     '系统提示：刚才这轮回复因模型输出中断失败了（会话已自动恢复）。',
+    ...loopHint,
     '请继续完成之前的任务；已完成的部分不要重复，从中断处继续。',
     ...(trimmed ? ['原始任务要求如下：', trimmed] : []),
   ].join('\n');
@@ -582,12 +690,113 @@ const DEFERRED_PROMISE_MARKERS =
 /** 完成态标记 —— 尾部出现它们就说明这是收工总结，不是承诺。 */
 const DEFERRED_PROMISE_COMPLETION_MARKERS =
   /(?:已完成|已全部|已经完成|完成了|搞定了|做好了|改好了|打包完成|已生成|已更新|已交付|已保存|已输出)/;
+/**
+ * 句界切分 —— 口径与 DEFERRED_PROMISE_MARKERS 认「先…」句界的那套一致
+ * （`。！？\n；`），供逐句判定用。
+ */
+const DEFERRED_PROMISE_SENTENCE_SPLIT = /[。！？\n；]/;
+/**
+ * 第二人称 / 条件式引导信号（2026-11-10 客户机 TWT 现场新增，同族第三案）。
+ *
+ * 现场（会话 2813bd7c「什么是星枢」，qwen3.7-max）：一轮带 exec 工具、答案完整
+ * 正确 ——「当前会话没有收到任何文件，项目目录也是空的」—— 但收尾是对**用户**
+ * 的客套提议：
+ *   「…如果你手边有《星枢智能体工作平台产品白皮书》的文件，直接发到这个对话里
+ *    就行，**我来帮你分析**。」
+ * 尾窗命中 `我来` ⇒ 判「只承诺不执行」⇒ 同模型重驱 3 次（每次重驱又过一遍路由
+ * 分级把模型切到 deepseek-v4-flash-0731），每次重驱各落一条新消息 —— 用户看到
+ * **同一段答案刷了 3 遍**、模型名还换了（16:20:15 / 16:20:35 / 16:20:47 三条终稿）。
+ * 第二轮重驱的答案收尾几乎复刻（「发给我就行，**我来帮你分析整理**。」）—— 自愈
+ * prompt 本身就劝模型「从中断处继续」，答完还是这句客套，于是连环命中到预算烧完。
+ *
+ * 区分点：`我来/让我` 在真案（10-22 PPT 现场）里是**模型自述**——「我来构造函数
+ * 生成单个卡片 XML。让我写这个生成脚本。」——句子里没有第二人称；而客套案的
+ * 承诺句是对用户说的，句子内必带 `你/您`（或「如果/一旦/的话」这类条件式引导）。
+ * 所以判定改为**逐句**：命中承诺词的句子若同时带这些信号，是「面向用户的提议」
+ * 而不是「只规划不动手」，不算承诺句。
+ *
+ * 取窄代价照旧：模型自述里真带「你」的承诺句（「让我先把你说的目录解包」）会被
+ * 放过 —— 少一次自动续写，比给已答完的轮白追一轮（还得重计费、再刷一条重复
+ * 回复）便宜，与上方 10-28 收窄注释同一取舍。
+ */
+const DEFERRED_PROMISE_USER_FACING_SIGNALS =
+  /[你您]|如果|一旦|的话/;
 
 export function looksLikeDeferredExecutionPromise(text: string): boolean {
   const tail = text.trimEnd().slice(-DEFERRED_PROMISE_TAIL_WINDOW);
   if (!tail) return false;
   if (DEFERRED_PROMISE_COMPLETION_MARKERS.test(tail)) return false;
-  return DEFERRED_PROMISE_MARKERS.test(tail);
+  // 逐句判定：承诺词与「第二人称/条件式信号」落在同一句 ⇒ 面向用户的收尾客套，
+  // 不算承诺句（2026-11-10 现场，见上方注释）。句界口径与「先…」判据一致。
+  return tail
+    .split(DEFERRED_PROMISE_SENTENCE_SPLIT)
+    .some(sentence =>
+      DEFERRED_PROMISE_MARKERS.test(sentence)
+      && !DEFERRED_PROMISE_USER_FACING_SIGNALS.test(sentence));
+}
+
+/**
+ * 「半句截断」判据（2026-11-04 客户机 pleec 现场，会话 3d5a3f6a，kimi-k3）。
+ *
+ * 现场两轮连断：13:10 那轮可见文本 91 字符，停在
+ *   「参照 LAP 的框架逻辑与视觉体系，设计渠道合作伙伴拓展手册（CPP）。框架按渠道
+ *    业务重构：伙伴开发漏斗、两类渠道权益对照、……——这些是 LAP 没有」
+ * 13:14 那轮（用户手动发「继续？」后）只剩 27 字符，停在
+ *   「上一轮回复被截断，文件还没落地——现在立即产出。写渠道」
+ * 两轮都是**零 tool call**、stopReason=stop、isError=false、无错误文本 —— 上游
+ * completions 流中途断流却干净收流（token proxy 记 late_completion_after_
+ * downstream_close，13:10 那次上游推了 174 秒、4045 个事件），整轮以「正常完成」
+ * 静默收工，用户看到「聊着聊着不说话了 / 任务结束了」。
+ *
+ * 1103 那道 ZERO_TOOL_DEFERRED_PROMISE_MIN_CHARS 防线覆盖不到这个形态：门槛要可见
+ * 文本 ≥1000 字符且尾部命中将来时承诺词 —— 现场只有 91/27 字符，且断句残片里没有
+ * 「让我 / 先…」。所以这里补第二条文本判据：**末字符不是任何合法收尾**。
+ *
+ * 完整答案极少停在半句：句读（。！？…）、封口（括号/引号/书名号）、markdown 结构
+ * （围栏 / 表格竖线 / 强调星号）都是「合法收尾」；反之，停在裸汉字 / 裸字母 / 数字 /
+ * 破折号上，几乎只有「流被掐断」一种解释。配套两道误伤闸：
+ *   1. 尾窗出现完成态标记（同承诺句排除表的口径）→ 是收工总结丢了句号，不算截断；
+ *   2. 可见文本长度下限由调用点（ZERO_TOOL_MID_SENTENCE_MIN_CHARS）把守 ——
+ *      「可以」「好的」这类无句读短答复不该白追一轮。
+ * 「，」「、」「：」**刻意不算**合法收尾：它们本身承诺还有下文，停在那里就是断。
+ */
+const MID_SENTENCE_TRUNCATION_TAIL_WINDOW = 160;
+/** 合法收尾字符 —— 句读、封口、markdown 结构。停在别的字符上一律按半句截断处理。 */
+const MID_SENTENCE_TRUNCATION_ACCEPTABLE_ENDINGS =
+  /[。．！？!?…；;.)）」』"'’”】\]}>|*_`~#]/;
+/** 完成态标记 —— 收工总结丢了句号的形态，与 DEFERRED_PROMISE_COMPLETION_MARKERS 同口径。 */
+const MID_SENTENCE_TRUNCATION_COMPLETION_MARKERS =
+  /(?:已完成|已全部|已经完成|完成了|搞定了|做好了|已交付|已保存|已生成|已更新|已输出|全部完成|完毕|以上就是|如上所述)/;
+/**
+ * 倒计时提醒句 —— 第三道误伤闸（2026-11-06 客户机 3232「比赛助手」现场，会话
+ * 3feff769，kimi-k3）。
+ *
+ * 现场用户问「半场胜负平哪」，模型一轮就给出完整正确回答，自然收尾停在
+ *   「⏰ 约 15 分钟开赛」「⏰ 13 分钟开赛」
+ * ——末字「赛」是裸汉字，不在 ACCEPTABLE_ENDINGS 里；尾窗又没有完成态标记
+ * ⇒ 误判半句截断 ⇒ 自动重驱。重驱后模型重答一遍，**还是收在「⏰ N 分钟开赛」**
+ * ⇒ 判据每轮都命中 ⇒ 同模型 3 次烧尽（手选态不许换模型）⇒ 弹
+ * 「这一轮自动续写几次仍未推进」的中性提示，且答案被刷了 4 遍（转录 seq
+ * 2966/2968/2970/2972 四轮复跑本判据全为 true；seq 2972 的 thinking 原话
+ * 「系统反复提示中断，但我已经完整回答过这个问题三次了」）。赛事/日程提醒句
+ * 是「停在裸汉字」的**合法收尾**反例，11-04 注释里「完整答案极少停在裸汉字」
+ * 的假设被它打穿。
+ *
+ * 判据取窄：只认「钟表/沙漏符号 + 数量词 + 分钟/小时 + 可选 后/约 + 事件动词」
+ * 的提醒句形态（⏰ 约 15 分钟开赛 / ⏰ 5 小时后截止 / ⏰ 20 分钟后开始）。纯
+ * 「15 分钟」不带事件动词的残片仍按半句截断处理 —— 那更可能是正文写一半
+ * 被掐。与既有两道闸同一取舍：宁可漏判少追一轮，不可给完整答案白追一轮。
+ */
+const MID_SENTENCE_TRUNCATION_COUNTDOWN_MARKERS =
+  /[⏰⏳⏱]\s*(?:约|大概|大约)?\s*\d+\s*(?:分钟|小时|天|seconds?|mins?|hours?|days?)\s*(?:后)?\s*(?:开赛|截止|开始|结束|直播|发车|出发|上课|开会|发售|停止|休市)?/;
+
+export function looksLikeMidSentenceTruncation(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  const tail = trimmed.slice(-MID_SENTENCE_TRUNCATION_TAIL_WINDOW);
+  if (MID_SENTENCE_TRUNCATION_COMPLETION_MARKERS.test(tail)) return false;
+  if (MID_SENTENCE_TRUNCATION_COUNTDOWN_MARKERS.test(tail)) return false;
+  return !MID_SENTENCE_TRUNCATION_ACCEPTABLE_ENDINGS.test(trimmed.slice(-1));
 }
 
 /**

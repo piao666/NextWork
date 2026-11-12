@@ -1,0 +1,442 @@
+[
+ {
+  "id": "ST-T001",
+  "package": "P0-安全网",
+  "title": "vendor 运行时产物与引擎源码一致性核对（一切引擎侧结论的前置）",
+  "milestone": "M0",
+  "dependsOn": [],
+  "sourceFiles": [
+    "vendor/openclaw-runtime/win-x64/gateway-bundle.mjs",
+    "scripts/patches/v2026.8.1/",
+    "openclaw/src/cron/isolated-agent/run-executor.ts",
+    "openclaw/src/cron/isolated-agent/run-recent-history.runtime.ts",
+    "openclaw/src/cron/failure-notification-text.ts",
+    "openclaw/src/cron/service/payload-merge.ts"
+  ],
+  "newFiles": ["docs/2026-10-20-vendor产物一致性核对.md"],
+  "exports": [],
+  "testFiles": [],
+  "testCommands": [],
+  "acceptance": [
+    "在产物中逐符号核对：denyOutboundMessaging、allowChannelScheduling、近史注入 no-restate footer、FAILOVER_REASON_LABELS_ZH、payload-merge 白名单——每项记录 存在/缺失/内容一致",
+    "产物缺任一 patch 语义时：先跑 npm run openclaw:runtime:host 重建，重建后复核；重建无效则本卡标记 blocked 并说明（后续引擎任务全部依赖本卡）",
+    "核对报告落盘 docs/2026-10-20-vendor产物一致性核对.md（符号→结论表）"
+  ],
+  "refs": ["设计§4-步骤0", "报告§3.5-前置验证"],
+  "regressionWatch": [],
+  "effortDays": 0.5,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构设计.md"
+ },
+ {
+  "id": "ST-T002",
+  "package": "P0-安全网",
+  "title": "P-04 运行时复现：modelAutoSwitchFrom/To 被闭环 schema 拒收的实证与文案采集",
+  "milestone": "M0",
+  "dependsOn": ["ST-T001"],
+  "sourceFiles": [
+    "src/scheduledTask/cronJobService.ts",
+    "openclaw/packages/gateway-protocol/src/schema/cron.ts"
+  ],
+  "newFiles": ["docs/2026-10-20-P04运行时复现记录.md"],
+  "exports": [],
+  "testFiles": [],
+  "testCommands": [],
+  "acceptance": [
+    "dev 环境（npm run electron:dev 起网关）或直接用 gateway client 脚本，对 cron.update 发一次 payload 含 modelAutoSwitchFrom 的 patch",
+    "记录完整拒绝响应（错误码与文案）到 docs/2026-10-20-P04运行时复现记录.md——该文案是 ST-T102 契约测试 fixture 与 UI 判定输入",
+    "另验证存量后果：构造/找到 payload 已带该字段的 job，确认其编辑保存被拒（P-04 第二后果），一并记录"
+  ],
+  "refs": ["报告P-04-CONFIRMED", "报告§3.5-前置验证"],
+  "regressionWatch": [],
+  "effortDays": 0.5,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构设计.md"
+ },
+ {
+  "id": "ST-T003",
+  "package": "P0-安全网",
+  "title": "速修：b6e22c8f 回填行 cleanup_after 回归断言（一行级）",
+  "milestone": "M0",
+  "dependsOn": [],
+  "sourceFiles": ["src/main/libs/openclawLegacyHomeAdoption.test.ts"],
+  "newFiles": [],
+  "exports": [],
+  "testFiles": ["src/main/libs/openclawLegacyHomeAdoption.test.ts"],
+  "testCommands": [
+    "npx vitest run src/main/libs/openclawLegacyHomeAdoption.test.ts"
+  ],
+  "acceptance": [
+    "『reconstructs cron run history that only ever reached the receipts table』用例的 SELECT（约 :543）加 cleanup_after 列",
+    "对三条回填行（1700000030000:1 / 1700000130000:1 / 1700000230000:1）断言 expect(row.cleanup_after).toBe(4102444800000)",
+    "自检：临时把实现改回 NULL 时用例变红，还原后绿（在 PR 描述记录做了此自检）"
+  ],
+  "refs": ["报告P-22-CONFIRMED", "附录C#8"],
+  "regressionWatch": ["#8"],
+  "effortDays": 0.1,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构开发计划.md"
+ },
+ {
+  "id": "ST-T004",
+  "package": "P0-安全网",
+  "title": "速修：运行历史日期过滤共享层（修 UTC 字典序丢行）",
+  "milestone": "M0",
+  "dependsOn": [],
+  "sourceFiles": [
+    "D:/Workspace/vscode/LobsterAI-main/src/scheduledTask/runFilter.ts",
+    "src/scheduledTask/cronJobService.ts",
+    "src/renderer/components/scheduledTasks/TaskRunHistory.tsx",
+    "src/renderer/components/scheduledTasks/AllRunsHistory.tsx"
+  ],
+  "newFiles": ["src/scheduledTask/runFilter.ts", "src/scheduledTask/runFilter.test.ts"],
+  "exports": ["createRunFilter"],
+  "testFiles": ["src/scheduledTask/runFilter.test.ts", "src/scheduledTask/cronJobService.test.ts"],
+  "testCommands": [
+    "npx vitest run src/scheduledTask/runFilter.test.ts src/scheduledTask/cronJobService.test.ts",
+    "npx eslint --ext ts,tsx --report-unused-disable-directives --max-warnings 0 src/scheduledTask/runFilter.ts src/renderer/components/scheduledTasks/TaskRunHistory.tsx src/renderer/components/scheduledTasks/AllRunsHistory.tsx"
+  ],
+  "acceptance": [
+    "新建 src/scheduledTask/runFilter.ts：移植上游 createRunFilter（endDate 取次日本地零点、含 DST 处理）",
+    "cronJobService 的 matchesRunFilter（约 :399）改调共享层；删除 TaskRunHistory.tsx 与 AllRunsHistory.tsx 两份 applyClientFilter 拷贝（推荐直接删客户端过滤：服务端已滤，同语义重复实现正是本 bug 根源；若组件有非过滤用途则改 import 共享层并在 PR 说明）",
+    "新用例必含 bug 复现：startedAt=2026-10-20T01:00:00+08:00（UTC 前一日 17:00）在 startDate=2026-10-20 下不被过滤；endDate 含整天（T23:59:59.999 通过）",
+    "既有日期过滤用例（cronJobService.test.ts 约 :394）保持绿"
+  ],
+  "refs": ["报告P-11-CONFIRMED", "报告P-81", "设计§S6"],
+  "regressionWatch": [],
+  "effortDays": 0.5,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构开发计划.md"
+ },
+ {
+  "id": "ST-T005",
+  "package": "P0-安全网",
+  "title": "速修：run 行字段映射（deliveryStatus/delivered/model——引擎已交付 App 整块丢弃）",
+  "milestone": "M0",
+  "dependsOn": [],
+  "sourceFiles": [
+    "src/scheduledTask/types.ts",
+    "src/scheduledTask/cronJobService.ts",
+    "src/renderer/components/scheduledTasks/TaskRunHistory.tsx"
+  ],
+  "newFiles": [],
+  "exports": [],
+  "testFiles": ["src/scheduledTask/cronJobService.test.ts"],
+  "testCommands": [
+    "npx vitest run src/scheduledTask/cronJobService.test.ts",
+    "npx eslint --ext ts,tsx --max-warnings 0 src/scheduledTask/types.ts src/renderer/components/scheduledTasks/TaskRunHistory.tsx"
+  ],
+  "acceptance": [
+    "ScheduledTaskRun 加 deliveryStatus?: string; deliveryChannel?: string; delivered?: boolean; model?: string | null",
+    "mapGatewayRun（约 :825-871）从 entry 映射上述字段（:164 声明的 deliveryStatus 从未赋值、:869 附近已有 model 映射则确认接通）",
+    "TaskRunHistory 行渲染投递状态徽标（delivered|not-delivered|unknown|not-requested）与 model 胶囊",
+    "mapGatewayRun describe 补 deliveryStatus/delivered/model 断言（附录C#52 补锁一并完成）"
+  ],
+  "refs": ["报告P-48-升格", "附录C#52", "设计§S6"],
+  "regressionWatch": ["#52"],
+  "effortDays": 0.5,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构开发计划.md"
+ },
+ {
+  "id": "ST-T006",
+  "package": "P0-安全网",
+  "title": "速修：轮询不传 includeDeliveryPreviews:false（每轮全量投递预览 App 弃用）",
+  "milestone": "M0",
+  "dependsOn": [],
+  "sourceFiles": ["src/scheduledTask/cronJobService.ts"],
+  "newFiles": [],
+  "exports": [],
+  "testFiles": ["src/scheduledTask/cronJobService.test.ts"],
+  "testCommands": [
+    "npx vitest run src/scheduledTask/cronJobService.test.ts"
+  ],
+  "acceptance": [
+    "listGatewayJobs（约 :1063）与 pollOnce 的 cron.list（约 :1592）参数加 includeDeliveryPreviews:false",
+    "更新 cronJobService.test.ts 约 :246/:532 的请求参数断言"
+  ],
+  "refs": ["报告P-87-CONFIRMED"],
+  "regressionWatch": [],
+  "effortDays": 0.1,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构开发计划.md"
+ },
+ {
+  "id": "ST-T007",
+  "package": "P0-安全网",
+  "title": "速修：限流重试账本跨周期永不重置（episode 边界）",
+  "milestone": "M0",
+  "dependsOn": [],
+  "sourceFiles": ["src/scheduledTask/cronJobService.ts"],
+  "newFiles": [],
+  "exports": [],
+  "testFiles": ["src/scheduledTask/cronJobService.test.ts"],
+  "testCommands": [
+    "npx vitest run src/scheduledTask/cronJobService.test.ts"
+  ],
+  "acceptance": [
+    "maybeScheduleRateLimitRetry（约 :1948-1996）的 attempts>=3 分支前加 episode 判定：now - ledger.countedRunAtMs 超过一个调度周期量级（RATE_LIMIT_RETRY_DELAY_MS*2）时重置 attempts=0（沿用 clearRateLimitRetry 字段清理语义）",
+    "补两用例：账本用尽后跨周期重置 / 周期内不重置（fake timers）"
+  ],
+  "refs": ["报告P-92-CONFIRMED"],
+  "regressionWatch": [],
+  "effortDays": 0.2,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构开发计划.md"
+ },
+ {
+  "id": "ST-T008",
+  "package": "P0-安全网",
+  "title": "速修：cron 诊断埋点（复用 gatewayConnectionDiagnostics JSONL 设施）",
+  "milestone": "M0",
+  "dependsOn": [],
+  "sourceFiles": [
+    "src/main/libs/agentEngine/gatewayConnectionDiagnostics.ts",
+    "src/scheduledTask/cronJobService.ts"
+  ],
+  "newFiles": [],
+  "exports": [],
+  "testFiles": ["src/scheduledTask/cronJobService.test.ts"],
+  "testCommands": [
+    "npx vitest run src/scheduledTask/cronJobService.test.ts"
+  ],
+  "acceptance": [
+    "三个埋点：pollOnce 无 client 静默 return（约 :1589）记 cron_poll_skipped（节流 1/分钟）；pollOnce catch（约 :1665）记 cron_poll_error；getJobRaw catch（约 :1295）记 cron_get_swallowed",
+    "事件字段最小集 {type, at, detail}；不改既有行为（埋点失败不得影响主流程，try/catch 包住）",
+    "单测：mock 后断言事件写入（或最小 smoke：日志文件出现条目）"
+  ],
+  "refs": ["设计§S11", "报告§3.5-批评者建议"],
+  "regressionWatch": [],
+  "effortDays": 0.5,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构开发计划.md"
+ },
+ {
+  "id": "ST-T009",
+  "package": "P0-安全网",
+  "title": "回退修复 #7：中文字段名规则移植进 SYSTEM_PROMPT.md 生效通道（原修复写进了死常量）",
+  "milestone": "M0",
+  "dependsOn": [],
+  "sourceFiles": [
+    "resources/SYSTEM_PROMPT.md",
+    "src/main/libs/openclawConfigSync.ts"
+  ],
+  "newFiles": ["src/main/libs/openclawConfigSync.runtime.test.ts 的追加用例（或新测试文件）"],
+  "exports": [],
+  "testFiles": ["src/main/libs/openclawConfigSync.runtime.test.ts"],
+  "testCommands": [
+    "npx vitest run src/main/libs/openclawConfigSync.runtime.test.ts"
+  ],
+  "acceptance": [
+    "把两条规则移植进 resources/SYSTEM_PROMPT.md 的 ## Language 段：①内部字段名/枚举值（delivery/none/announce 等）面向用户须换中文说法；②渠道举例只列已接入平台",
+    "加内容断言锁：测试读该文件断言含关键词（参照 openclawConfigSync.runtime.test.ts 既有读文件断言写法）",
+    "顺带断言 openclawConfigSync.ts:863 的死常量不再被生产路径引用（若确认死则在 PR 记录、不强制删除）"
+  ],
+  "refs": ["附录C#7-疑似回退"],
+  "regressionWatch": ["#7"],
+  "effortDays": 0.3,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构开发计划.md"
+ },
+ {
+  "id": "ST-T010",
+  "package": "P0-安全网",
+  "title": "回退修复 #25：任务文本品牌消毒（任务名/提示词三处 UI 与读取路径）",
+  "milestone": "M0",
+  "dependsOn": [],
+  "sourceFiles": [
+    "src/scheduledTask/cronJobService.ts",
+    "src/renderer/components/scheduledTasks/TaskDetail.tsx",
+    "src/renderer/components/scheduledTasks/TaskList.tsx",
+    "src/renderer/components/scheduledTasks/TaskForm.tsx",
+    "src/shared/branding/openClawBrandText.ts"
+  ],
+  "newFiles": [],
+  "exports": ["sanitizeUserVisibleBrandText（消费点新增，非新导出）"],
+  "testFiles": ["src/scheduledTask/cronJobService.test.ts"],
+  "testCommands": [
+    "npx vitest run src/scheduledTask/cronJobService.test.ts",
+    "npx eslint --ext ts,tsx --max-warnings 0 src/renderer/components/scheduledTasks/TaskDetail.tsx src/renderer/components/scheduledTasks/TaskList.tsx"
+  ],
+  "acceptance": [
+    "mapGatewayJob（约 :793-823）对 name/description/promptText 过 sanitizeUserVisibleBrandText（推荐在读取层统一消毒，UI 不重复）",
+    "TaskDetail.tsx:332 / TaskList.tsx:334 / TaskForm.tsx:203 三处渲染确认经消毒路径",
+    "用例：构造含 LobsterAI 的任务名 → 映射/渲染结果不含该词"
+  ],
+  "refs": ["附录C#25-疑似回退"],
+  "regressionWatch": ["#25"],
+  "effortDays": 0.3,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构开发计划.md"
+ },
+ {
+  "id": "ST-T011",
+  "package": "P0-安全网",
+  "title": "回归锁组：cron started 事件链（附录C #4/#10/#27——现状用例全是 finished）",
+  "milestone": "M0",
+  "dependsOn": [],
+  "sourceFiles": [
+    "src/main/libs/agentEngine/openclawRuntimeAdapter.ts",
+    "src/main/libs/agentEngine/openclawRuntimeAdapter.test.ts"
+  ],
+  "newFiles": [],
+  "exports": [],
+  "testFiles": ["src/main/libs/agentEngine/openclawRuntimeAdapter.test.ts"],
+  "testCommands": [
+    "npx vitest run src/main/libs/agentEngine/openclawRuntimeAdapter.test.ts"
+  ],
+  "acceptance": [
+    "新增 action:'started' 事件用例：markCronSessionRunning 置 running + 建会话 + surfaceCronRunTaskMessage 落任务提示词（带 PENDING_SCHEDULED_TASK_RUN_FLAG）+ 通知侧边栏",
+    "覆盖 #27 最小断言：started 后会话 status==='running'（不被旧终态覆盖）",
+    "只加测试不改行为；发现行为与断言不符时 blocked 记录，不硬凑"
+  ],
+  "refs": ["附录C#4/#10/#27"],
+  "regressionWatch": ["#4", "#10", "#27"],
+  "effortDays": 0.5,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构开发计划.md"
+ },
+ {
+  "id": "ST-T012",
+  "package": "P0-安全网",
+  "title": "回归锁组：渲染层（附录C #6/#15/#35）",
+  "milestone": "M0",
+  "dependsOn": [],
+  "sourceFiles": [
+    "src/renderer/components/scheduledTasks/TaskList.tsx",
+    "src/renderer/components/scheduledTasks/ScheduledTasksView.tsx",
+    "src/renderer/components/cowork/CoworkPromptInput.tsx",
+    "src/renderer/services/scheduledTask.ts"
+  ],
+  "newFiles": ["src/renderer/components/scheduledTasks/TaskList.test.tsx", "src/renderer/services/scheduledTask.runManually.test.ts"],
+  "exports": [],
+  "testFiles": ["src/renderer/components/scheduledTasks/TaskList.test.tsx", "src/renderer/services/scheduledTask.runManually.test.ts"],
+  "testCommands": [
+    "npx vitest run src/renderer/components/scheduledTasks/TaskList.test.tsx src/renderer/services/scheduledTask.runManually.test.ts"
+  ],
+  "acceptance": [
+    "#6：TaskList 三态（Starting/Loading 骨架/Error）渲染 + 快照路径 result.tasks.length>0 → setTasks 分支（renderToStaticMarkup 模式，参照 EnginePreparingPanel.test.tsx）",
+    "#15：定时任务会话胶囊锁 payload.model、不给 auto 开关的最小渲染用例",
+    "#35：service 层 runManually 失败编排用例（锁按钮→IPC 失败→解锁+toast；0925 家族）"
+  ],
+  "refs": ["附录C#6/#15/#35"],
+  "regressionWatch": ["#6", "#15", "#35"],
+  "effortDays": 0.7,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构开发计划.md"
+ },
+ {
+  "id": "ST-T013",
+  "package": "P0-安全网",
+  "title": "回归锁组：引擎侧行为（附录C #11/#16/#39——deny 后果链与近史注入）",
+  "milestone": "M0",
+  "dependsOn": ["ST-T001"],
+  "sourceFiles": [
+    "openclaw/src/cron/isolated-agent/run.message-tool-policy.test.ts",
+    "openclaw/src/cron/isolated-agent/run-recent-history.runtime.ts"
+  ],
+  "newFiles": ["openclaw/src/cron/isolated-agent/run-recent-history.runtime.test.ts"],
+  "exports": [],
+  "testFiles": ["openclaw/src/cron/isolated-agent/run.message-tool-policy.test.ts", "openclaw/src/cron/isolated-agent/run-recent-history.runtime.test.ts"],
+  "testCommands": [
+    "cd openclaw && npx vitest run src/cron/isolated-agent/run.message-tool-policy.test.ts src/cron/isolated-agent/run-recent-history.runtime.test.ts（若 openclaw 测试命令不同，以 openclaw/package.json 为准并在 PR 说明）"
+  ],
+  "acceptance": [
+    "#16：none 模式工具面不含 message/conversations_send 等 5 个外发工具（deny 后果链——翻掉 run-executor deny 会红）",
+    "#39：近史块 footer（no-restate 禁令，run-recent-history.runtime.ts 约 :49）逐字存在断言",
+    "#11：run-prepare 对 isolated 目标生成 recent-history 块、非 isolated 不生成（最小注入行为断言）",
+    "只加测试不改行为；引擎测试命令以 openclaw/package.json 实际为准"
+  ],
+  "refs": ["附录C#11/#16/#39", "报告P-19-护栏缺口"],
+  "regressionWatch": ["#11", "#16", "#39"],
+  "effortDays": 0.5,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构开发计划.md"
+ },
+ {
+  "id": "ST-T014",
+  "package": "P0-安全网",
+  "title": "回归锁组：adapter 收尾链与去重（附录C #20/#24/#42/#54）",
+  "milestone": "M0",
+  "dependsOn": [],
+  "sourceFiles": [
+    "src/main/libs/agentEngine/openclawRuntimeAdapter.ts",
+    "src/main/libs/agentEngine/openclawRuntimeAdapter.test.ts"
+  ],
+  "newFiles": [],
+  "exports": [],
+  "testFiles": ["src/main/libs/agentEngine/openclawRuntimeAdapter.test.ts"],
+  "testCommands": [
+    "npx vitest run src/main/libs/agentEngine/openclawRuntimeAdapter.test.ts"
+  ],
+  "acceptance": [
+    "#20/#42：findAlreadySurfacedError 两用例——上一轮错误后有用户消息→照报；同轮两条出口→仍去重",
+    "#24/#54：settleCronRunWithoutOutput 行为用例——拉空历史后 completed→error 且落 CronRunNoOutput、幂等不重复落；触发守卫只接管 completed",
+    "7401/7434 既有用例 mock 掉 syncSessionHistoryFromGateway 只断言传参——本卡补真实行为路径（mock chat.history 返回空）"
+  ],
+  "refs": ["附录C#20/#24/#42/#54", "报告P-76"],
+  "regressionWatch": ["#20", "#24", "#42", "#54"],
+  "effortDays": 0.7,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构开发计划.md"
+ },
+ {
+  "id": "ST-T015",
+  "package": "P0-安全网",
+  "title": "回归锁组：错误分类与判词（附录C #14/#29/#58）+ #53 现状锁",
+  "milestone": "M0",
+  "dependsOn": [],
+  "sourceFiles": [
+    "src/common/coworkErrorClassify.ts",
+    "src/common/coworkErrorClassify.test.ts",
+    "src/main/ipcHandlers/scheduledTask/handlers.test.ts",
+    "src/renderer/components/cowork/coworkActiveError.test.ts"
+  ],
+  "newFiles": [],
+  "exports": [],
+  "testFiles": ["src/common/coworkErrorClassify.test.ts", "src/main/ipcHandlers/scheduledTask/handlers.test.ts"],
+  "testCommands": [
+    "npx vitest run src/common/coworkErrorClassify.test.ts src/main/ipcHandlers/scheduledTask/handlers.test.ts src/renderer/components/cowork/coworkActiveError.test.ts"
+  ],
+  "acceptance": [
+    "#58（+#12 缺口）：classifyError('Agent couldn\\u0027t generate a response.') === 'coworkErrorModelNoVisibleReply' 直测一条",
+    "#14：handlers.test.ts 加『ListRuns 对 LLM request failed. + proxy 证据 → 追加欠费判词；无证据不动』",
+    "#29：errorDetail 含 403 余额证据的 system 消息 → 错误条不含 coworkActivityFailed 字样",
+    "#53 现状锁：NO_REPLY 静默完成（status=ok 无 error）当前显示裸『已完成』的现状用例（锁定现状，ST-T114 改语义时同步更新此用例并引用 #53）"
+  ],
+  "refs": ["附录C#14/#29/#53/#58"],
+  "regressionWatch": ["#14", "#29", "#53", "#58"],
+  "effortDays": 0.5,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构开发计划.md"
+ },
+ {
+  "id": "ST-T016",
+  "package": "P0-安全网",
+  "title": "回归锁组：杂项（附录C #17/#55）",
+  "milestone": "M0",
+  "dependsOn": [],
+  "sourceFiles": [
+    "src/common/openclawModelMarkers.ts",
+    "src/renderer/components/cowork/messageDisplayUtils.ts",
+    "src/main/coworkStore.ts",
+    "src/main/libs/openclawChannelSessionSync.ts",
+    "src/renderer/store/slices/coworkSlice.ts"
+  ],
+  "newFiles": ["src/common/openclawModelMarkers.test.ts"],
+  "exports": [],
+  "testFiles": ["src/common/openclawModelMarkers.test.ts"],
+  "testCommands": [
+    "npx vitest run src/common/openclawModelMarkers.test.ts"
+  ],
+  "acceptance": [
+    "#17：openclawModelMarkers 判据（delivery-mirror/gateway-injected 记账名不被当模型名）纯函数直测 + messageDisplayUtils 拦截旧脏值 + coworkStore readReusableLocalModel 保留真 model 各一条最小断言（放各自就近测试文件亦可）",
+    "#55：本地 [定时] 会话创建 skills 传空（openclawChannelSessionSync 约 :1118）+ 按 session.activeSkillIds 装载的用例"
+  ],
+  "refs": ["附录C#17/#55"],
+  "regressionWatch": ["#17", "#55"],
+  "effortDays": 0.4,
+  "status": "planned",
+  "spec": "2026-10-20-定时任务收敛重构开发计划.md"
+ }
+]

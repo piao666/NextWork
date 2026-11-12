@@ -334,11 +334,14 @@ export async function writeSkillProposal(params: {
           // 用 JS 侧比对 target.skillFile 而不是在 SQL 里 json_extract：
           // Kysely 的 where 不接受裸表达式，而这个仓库里没有 sql`` 的既有用法，
           // pending 行本来就有上限（maxPending），全取回来比对代价可以忽略。
+          //
+          // 必须 selectAll() 而不是只取两列：`parseSkillProposalRow` 要拿整行做
+          // record_json 与列值的交叉校验，少列直接是类型错（也会漏掉校验）。
           const pendingRows = executeSqliteQuerySync(
             db,
             kysely
               .selectFrom("skill_workshop_proposals")
-              .select(["proposal_id", "record_json"])
+              .selectAll()
               .where("workspace_dir", "=", path.resolve(params.workspaceDir))
               .where("status", "=", "pending"),
           ).rows;

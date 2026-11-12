@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -22,6 +23,7 @@ export function createAgentWithProfile(request: CreateAgentWithProfileRequest, a
   }
   const files = { ...(initialRole === undefined ? {} : { [ProfileFile.Agents]: initialRole }), ...profile };
   const agent = agents.createAgent({ ...metadata,
+    id: metadata.id || randomUUID(),
     ...(profile[ProfileFile.Identity] !== undefined ? { identity: profile[ProfileFile.Identity].trim() } : {}),
     ...(profile[ProfileFile.Soul] !== undefined ? { systemPrompt: profile[ProfileFile.Soul].trim() } : {}),
   });
@@ -32,7 +34,7 @@ export function createAgentWithProfile(request: CreateAgentWithProfileRequest, a
     for (const [file] of entries) {
       const filePath = path.join(directory, file);
       assertSafePath(filePath);
-      if (fs.existsSync(filePath)) throw new Error('Initial agent profile already exists');
+      if (fs.existsSync(filePath)) throw new Error(`Initial agent profile already exists: ${filePath}`);
     }
     for (const [file, content] of entries) {
       const filePath = path.join(directory, file);

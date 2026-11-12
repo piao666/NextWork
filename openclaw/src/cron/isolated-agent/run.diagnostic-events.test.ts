@@ -352,7 +352,13 @@ describe("runCronIsolatedAgentTurn diagnostic events", () => {
     });
   });
 
-  it("preserves total-only model usage in cron diagnostics", async () => {
+  it.each([
+    { name: "total-only model usage", usage: { total: 42 }, expectedTotal: 42, cost: undefined },
+  ])("preserves $name in cron diagnostics", async ({ usage, expectedTotal, cost }) => {
+    const cronSession = makeCronSession({
+      sessionEntry: makeCronSessionEntry({ estimatedCostUsd: 1.25 }),
+    });
+    resolveCronSessionMock.mockReturnValue(cronSession);
     const usageEvents: Array<{
       type: string;
       usage?: { input?: number; output?: number; promptTokens?: number; total?: number };
@@ -369,7 +375,7 @@ describe("runCronIsolatedAgentTurn diagnostic events", () => {
         payloads: [{ text: "test output" }],
         meta: {
           agentMeta: {
-            usage: { total: 42 },
+            usage,
           },
         },
       },
@@ -389,8 +395,63 @@ describe("runCronIsolatedAgentTurn diagnostic events", () => {
       input: 0,
       output: 0,
       promptTokens: 0,
-      total: 42,
+      total: expectedTotal,
     });
-    expect(usageEvents[0]?.costUsd).toBeUndefined();
+    expect(usageEvents[0]?.costUsd).toBe(cost);
+    if (cost !== undefined) {
+      expect(cronSession.sessionEntry.estimatedCostUsd).toBe(cost);
+      for (const key of [
+        "inputTokens",
+        "outputTokens",
+        "cacheRead",
+        "cacheWrite",
+        "totalTokens",
+      ] as const) {
+        expect(cronSession.sessionEntry[key]).toBeUndefined();
+      }
+      expect(cronSession.sessionEntry.totalTokensFresh).not.toBe(true);
+    }
+  });
+
+  it("drops cost-only usage: no diagnostic event, snapshot stays untouched", async () => {
+    // NormalizedUsage (and the EmbeddedAgentUsage the runner hands over) does
+    // not carry a cost field — a provider reporting only cost never reaches
+    // finalizeCronRun through the typed chain, and hasNonzeroUsage treats a
+    // token-less usage as "no usage". The earlier parameterized rows asserted
+    // an unimplemented pass-through; pin the real behavior instead: no
+    // model.usage event fires and the persisted cost snapshot keeps its value.
+    const cronSession = makeCronSession({
+      sessionEntry: makeCronSessionEntry({ estimatedCostUsd: 1.25 }),
+    });
+    resolveCronSessionMock.mockReturnValue(cronSession);
+    const usageEvents: Array<{ type: string }> = [];
+    const unsubscribe = onInternalDiagnosticEvent((evt) => {
+      if (evt.type === "model.usage") {
+        usageEvents.push(evt);
+      }
+    });
+
+    runWithModelFallbackMock.mockResolvedValue({
+      result: {
+        payloads: [{ text: "test output" }],
+        meta: {
+          agentMeta: {
+            usage: { cost: { total: 0.25 } } as never,
+          },
+        },
+      },
+      provider: "openai",
+      model: "gpt-5.4",
+    });
+
+    try {
+      const result = await runCronIsolatedAgentTurn(makeParams());
+      expect(result.status).toBe("ok");
+    } finally {
+      unsubscribe();
+    }
+
+    expect(usageEvents).toHaveLength(0);
+    expect(cronSession.sessionEntry.estimatedCostUsd).toBe(1.25);
   });
 });

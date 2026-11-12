@@ -14,11 +14,11 @@ import {
   APP_UPDATE_INSTALL_FAILED_ERROR,
   APP_UPDATE_INSTALL_NO_EFFECT_ERROR,
   APP_UPDATE_INSTALL_NOT_READY_ERROR,
+  APP_UPDATE_MARKER_DETAIL_SEPARATOR,
   APP_UPDATE_URL_UNTRUSTED_ERROR,
   type AppUpdateCheckResult,
   type AppUpdateInfo,
   AppUpdateIpc,
-  APP_UPDATE_MARKER_DETAIL_SEPARATOR,
   type AppUpdateRuntimeState,
   AppUpdateSource,
   AppUpdateStatus,
@@ -779,6 +779,17 @@ export class AppUpdateCoordinator {
       const candidate = value?.windowsX64?.url?.trim();
       if (!candidate) {
         return getFallbackDownloadUrl();
+      }
+      // 服务端可以只发下载落地页（/download-list、带 # 的官网页面）而不发
+      // 安装包直链。落地页是给浏览器打开的，不是能下载执行的 .exe，撞不过
+      // 安装包传输层校验——2026-11-04 测试服把 3.0.0 的 windowsX64 指到
+      // https://nextwork-test.maas.com.cn/download-list，这里判
+      // invalid-extension 直接 throw，整次更新检查失败，用户连"有新版本"
+      // 都看不到。macOS 分支从不校验 URL，落地页一直正常，这是 Windows
+      // 一侧独有的缺口。校验只约束能自动下载执行的直链，落地页原样放行，
+      // 由渲染层的 isManualDownloadUrl 分支走 openExternal。
+      if (isManualDownloadUrl(candidate)) {
+        return candidate;
       }
       try {
         assertTrustedWindowsInstallerUrl(candidate);
@@ -1552,6 +1563,14 @@ export class AppUpdateCoordinator {
     try {
       const key = this.getReadyFileStoreKey(source);
       const value = this.store.get<StoredReadyFile>(key);
+      // [2026-11-11 W1-5 消歧] 「记录不存在」与「记录损坏」是两回事：前者是常态
+      // （首次检查、或上次流程正常清除），后者才值得怀疑写入路径。1111 诊断包里
+      // 六天日志每轮都打 "missing required fields"，风险调研证实那大概率只是
+      // 「无记录」走了同一分支——不消歧的话下次真损坏会被当成常态淹没。
+      if (value === undefined) {
+        console.log(`[AppUpdate] no persisted ready file record for source=${source ?? 'unknown'}`);
+        return null;
+      }
       if (!value?.version || !value.filePath || !value.fileHash) {
         console.log('[AppUpdate] persisted ready file record is missing required fields');
         return null;

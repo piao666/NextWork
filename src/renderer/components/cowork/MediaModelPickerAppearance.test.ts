@@ -14,7 +14,7 @@ vi.mock('../ui/Tooltip', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../ui/Tooltip')>();
   return {
     ...actual,
-    default: vi.fn((props: React.ComponentProps<typeof Tooltip>) => React.createElement(actual.default, props)),
+    default: vi.fn((props: React.ComponentProps<typeof Tooltip>) => React.createElement(React.Fragment, null, props.children)),
   };
 });
 
@@ -40,7 +40,11 @@ const renderPicker = (props: Partial<React.ComponentProps<typeof MediaModelPicke
 test.each(['zh', 'en'] as const)('split triggers have independent top tooltips in %s', (language) => {
   i18nService.setLanguage(language, { persist: false });
   renderPicker();
-  const tooltips = vi.mocked(Tooltip).mock.calls.map(([props]) => props);
+  // renderToStaticMarkup 会对 mock 组件发一次零参探针调用（props 为
+  // undefined），只统计真实渲染调用，否则凭空多出一个「tooltip」。
+  const tooltips = vi.mocked(Tooltip).mock.calls
+    .map(([props]) => props)
+    .filter((props): props is React.ComponentProps<typeof Tooltip> => Boolean(props));
 
   expect(tooltips).toHaveLength(2);
   expect(tooltips.map(({ content }) => content)).toEqual(language === 'zh'
@@ -78,8 +82,14 @@ test('split dropdown arrows constrain the wide iconfont advance to their 12px co
   expect(arrows).toHaveLength(2);
   for (const arrow of arrows) {
     expect(arrow).toContain('h-3 w-3');
+    expect(arrow).toContain('transition-transform duration-200');
     expect(arrow).toContain('[&amp;::before]:w-full [&amp;::before]:shrink-0 [&amp;::before]:text-left');
   }
+});
+
+test('each split media arrow rotates only while its own dropdown is open', () => {
+  const source = readFileSync(new URL('./MediaModelPicker.tsx', import.meta.url), 'utf8');
+  expect(source).toContain("isOpen && activeTab === mediaType ? 'rotate-180' : ''");
 });
 
 test.each([false, true])('compact and menu entries keep their existing tooltip behavior when menuEntry=%s', (menuEntry) => {
@@ -90,4 +100,15 @@ test.each([false, true])('compact and menu entries keep their existing tooltip b
 test('the prompt disables the shared tooltip for split media triggers', () => {
   const source = readFileSync(new URL('./CoworkPromptInput.tsx', import.meta.url), 'utf8');
   expect(source).toContain('disabled={useUnifiedLargeInputControls || mediaModelPickerOpen}');
+});
+
+
+test('narrow split triggers retain accessible icon buttons without labels or arrows taking space', () => {
+  const html = renderPicker({ compactTriggers: true });
+  expect(html.match(/<button\b/g)).toHaveLength(2);
+  expect(html.match(/<span class="hidden">/g)).toHaveLength(2);
+  expect(html).toContain('icon-Nw_icon_tupianshengcheng');
+  expect(html).toContain('icon-Nw_icon_shipinshengcheng');
+  expect(html).not.toContain('icon-icon_xiala');
+  expect(html.match(/aria-label=/g)).toHaveLength(2);
 });

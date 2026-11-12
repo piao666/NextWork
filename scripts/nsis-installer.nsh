@@ -34,6 +34,10 @@ Var nextworkAppDataDir
 Var lobsterCurrentProcessPid
 Var lobsterInstallerAttemptId
 Var lobsterTargetProcessesStopStatus
+; "1" when the stop gate failed but every survivor lost its readable
+; executable path (kernel-terminating ghost fingerprint), which makes the
+; install-directory rename probe eligible. Only the installer reads it.
+Var lobsterTargetProcessesStopGhostEligible
 Var lobsterResolveToolKind
 Var lobsterResolvedToolPath
 Var lobsterResolvedToolStatus
@@ -77,6 +81,27 @@ Var lobsterHiddenExecLaunchError
   Var lobsterOldInstallRenameReason
   Var lobsterOldInstallRenameError
   Var lobsterOldInstallRenameAttempts
+  ; Ghost-process rename probe state (stop gate ghost-fingerprint path).
+  ; Status values: not-eligible / passed / failed / stranded /
+  ; skipped-dir-absent.
+  Var lobsterGhostProbeStatus
+  Var lobsterGhostProbePath
+  Var lobsterGhostProbeError
+  Var lobsterGhostProbeRestoreAttempts
+  Var lobsterGhostProbeStartTick
+  Var lobsterGhostProbeOriginalCwd
+  ; Directory-lock probe state (shared by the old-uninstaller budget triage in
+  ; installUtil.nsh and the payload-copy budget triage in extractAppPackage.nsh).
+  ; Status values: not-run / absent / no-holder / holder / stranded.
+  Var lobsterProbeLockStatus
+  Var lobsterProbeLockPath
+  Var lobsterProbeLockError
+  Var lobsterProbeLockRestoreAttempts
+  Var lobsterProbeLockOriginalCwd
+  ; Verdict carried from the hook macro to the branch that acts on it.
+  Var lobsterOldUninstallerBlockProbe
+  ; What the payload-copy dialog resolved to: auto-retry / retry / cancel.
+  Var lobsterPayloadCopyChoice
   Var lobsterOldInstallRollbackReason
   Var lobsterOldInstallRollbackStatus
   Var lobsterOldInstallRollbackError
@@ -572,6 +597,7 @@ FunctionEnd
   !insertmacro ResolveNextWorkAppDataDir
   DetailPrint "[Installer] Stopping running NextWork processes"
   StrCpy $lobsterTargetProcessesStopStatus "helper-not-found"
+  StrCpy $lobsterTargetProcessesStopGhostEligible "0"
   System::Call 'kernel32::GetCurrentProcessId()i .r4'
   StrCpy $lobsterCurrentProcessPid $4
   System::Call 'kernel32::GetTickCount()i .r7'
@@ -625,8 +651,12 @@ FunctionEnd
   ; and append one process-stop-survivor line per remaining process before the
   ; completion line below. Inputs travel through the child environment, not
   ; string interpolation: the log path contains the user profile directory,
-  ; which may hold shell metacharacters. Helper exit code = survivor count at
-  ; re-check time; 0 means the blockers died right after the verdict.
+  ; which may hold shell metacharacters. Helper exit code = ghost encoding
+  ; 10 * <pathless count> + <readable count>: 0 means the blockers died right
+  ; after the verdict; a nonzero units digit means at least one survivor with
+  ; a readable executable path -- a live process the rename probe below must
+  ; NOT be allowed to bypass. (Ten or more readable survivors saturate the
+  ; units digit; that misclassification still fails closed through the probe.)
   System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_STOP_LOG_PATH", t "$nextworkAppDataDir\install-timing.log")i'
   System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_STOP_ATTEMPT_ID", t "$lobsterInstallerAttemptId")i'
   ; Same two selectors as the kill loop above, or this dump answers "who is
@@ -648,14 +678,29 @@ FunctionEnd
     $$procs += Get-Process node -ErrorAction SilentlyContinue | Where-Object { $$path = $$_.Path; $$patterns | Where-Object { $$path -like $$_ } };\
     if ($$root) { $$procs += Get-Process -ErrorAction SilentlyContinue | Where-Object { try { $$exe = $$_.Path } catch { $$exe = $$null }; $$exe -and $$exe.StartsWith($$root, \"OrdinalIgnoreCase\") -and $$_.Id -ne $$installerPid } };\
     $$procs = @($$procs | Sort-Object -Property Id -Unique);\
+    $$readable = 0;\
+    $$pathless = 0;\
     foreach ($$p in $$procs) {\
       $$fp = \"unknown\";\
       try { if ($$p.Path) { $$fp = $$p.Path } } catch { };\
+      if ($$fp -eq \"unknown\") { $$pathless++ } else { $$readable++ };\
       Add-Content -LiteralPath $$env:LOBSTERAI_STOP_LOG_PATH -Value \"$$ts phase=process-stop-survivor attempt_id=$$env:LOBSTERAI_STOP_ATTEMPT_ID name=$$($$p.ProcessName) pid=$$($$p.Id) path=$$fp\" -ErrorAction SilentlyContinue;\
     };\
-    exit $$procs.Count"'
+    exit (10 * $$pathless + $$readable)"'
   !insertmacro LobsterExecHiddenExitCode
   Pop $1
+  ; Ghost decode of the survivor helper's encoded exit: units digit = survivors
+  ; with a readable executable path (live), tens and above = pathless ghosts.
+  ; Ghosts-only (or everyone died right after the verdict, exit 0) marks the
+  ; caller's install-directory rename probe eligible; any readable survivor
+  ; keeps the gate fail-closed. A helper that failed to start pops "error",
+  ; which IntOp reads as 0 -- the probe itself is the real safety net there.
+  IntOp $2 $1 % 10
+  IntOp $3 $1 / 10
+  IntCmp $2 0 0 +2
+    StrCpy $lobsterTargetProcessesStopGhostEligible "1"
+    Goto StopNextWorkProcessesGhostDecodeDone
+  StopNextWorkProcessesGhostDecodeDone:
   System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_STOP_LOG_PATH", t "")i'
   System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_STOP_ATTEMPT_ID", t "")i'
   System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_INSTALL_ROOT", t "")i'
@@ -664,9 +709,9 @@ FunctionEnd
   FileSeek $9 0 END
   !insertmacro GetTimestamp $8
   !ifdef BUILD_UNINSTALLER
-    FileWrite $9 "$8 phase=process-stop-survivors-logged attempt_id=$lobsterInstallerAttemptId role=uninstaller helper_exit=$1$\r$\n"
+    FileWrite $9 "$8 phase=process-stop-survivors-logged attempt_id=$lobsterInstallerAttemptId role=uninstaller helper_exit=$1 readable=$2 pathless=$3 ghost_probe_eligible=$lobsterTargetProcessesStopGhostEligible$\r$\n"
   !else
-    FileWrite $9 "$8 phase=process-stop-survivors-logged attempt_id=$lobsterInstallerAttemptId role=installer helper_exit=$1$\r$\n"
+    FileWrite $9 "$8 phase=process-stop-survivors-logged attempt_id=$lobsterInstallerAttemptId role=installer helper_exit=$1 readable=$2 pathless=$3 ghost_probe_eligible=$lobsterTargetProcessesStopGhostEligible$\r$\n"
   !endif
   FileClose $9
   Goto StopNextWorkProcessesLog
@@ -1255,6 +1300,268 @@ FunctionEnd
   FunctionEnd
   !macroend
 
+  ; -- Directory-lock probe --
+  ; Settle "is some process still holding this tree?" by performing the exact
+  ; operation the install needs: rename the tree out of the way and straight
+  ; back. Both stock retry loops only know "copy/exec failed -> ask the user
+  ; to retry", which is a dead end when the blocker is a half-dead process
+  ; that Task Manager cannot end (field report 2026-11-03) and a false alarm
+  ; when the tree is actually free and the legacy uninstaller failed for an
+  ; unrelated reason.
+  ;
+  ; MoveFileW is the authority: it returns nonzero on success and zero on
+  ; failure. ?e is only read when the call returned zero -- a successful call
+  ; leaves the previous thread error in place (measured: 126 and 80 after two
+  ; consecutive successes), so its value must never decide the verdict.
+  ;
+  ; In:  stack top = directory path (a trailing backslash is tolerated)
+  ; Out: $lobsterProbeLockStatus  not-run | absent | no-holder | holder | stranded
+  ;      $lobsterProbeLockPath    where the tree was parked (stranded only)
+  ;      $lobsterProbeLockError   Win32 code of the rename that failed
+  ;      $lobsterProbeLockRestoreAttempts
+  Function lobsterProbeDirectoryLock
+    Exch $R1
+    Push $R2
+    Push $R3
+    Push $R4
+
+    StrCpy $lobsterProbeLockStatus "not-run"
+    StrCpy $lobsterProbeLockPath ""
+    StrCpy $lobsterProbeLockError "0"
+    StrCpy $lobsterProbeLockRestoreAttempts 0
+    StrCpy $lobsterProbeLockOriginalCwd ""
+
+    StrCmp $R1 "" LobsterProbeDone
+
+    ; Registry InstallLocation values and hand-built paths may carry a
+    ; trailing backslash. GetFullPathName keeps it (measured), and
+    ; "$dir\.lockprobe..." would then be an invalid path -- MoveFileW returns
+    ; ERROR_INVALID_PARAMETER (87) and the probe would report a phantom
+    ; holder. Trim it, but never strip a bare drive root ("C:\").
+    LobsterProbeTrimTrailingSlash:
+    StrLen $R3 "$R1"
+    StrCpy $R4 "$R1" 1 -1
+    StrCmp $R4 "\" 0 LobsterProbeTrimmed
+    IntCmp $R3 3 LobsterProbeTrimmed LobsterProbeTrimmed LobsterProbeTrimCut
+    LobsterProbeTrimCut:
+    IntOp $R3 $R3 - 1
+    StrCpy $R1 "$R1" $R3
+    Goto LobsterProbeTrimTrailingSlash
+
+    LobsterProbeTrimmed:
+    GetFullPathName $R2 "$R1"
+    StrCmp $R2 "" +2 0
+      StrCpy $R1 "$R2"
+    ; "dir\*.*" answers for an empty directory too (measured), unlike a bare
+    ; path, which is only reported for files and non-empty directories.
+    IfFileExists "$R1\*.*" 0 LobsterProbeAbsent
+
+    ; A current directory inside the tree would make the rename fail on our
+    ; own account, so park it outside for the probe window and put it back.
+    GetFullPathName $lobsterProbeLockOriginalCwd "."
+    System::Call 'kernel32::SetCurrentDirectoryW(w "$TEMP")i'
+    System::Call 'kernel32::GetTickCount()i .R3'
+    System::Call 'kernel32::GetCurrentProcessId()i .R4'
+    StrCpy $lobsterProbeLockPath "$R1.lockprobe.$R4.$R3"
+    System::Call 'kernel32::MoveFileW(w "$R1", w "$lobsterProbeLockPath") i .R4 ?e'
+    Pop $lobsterProbeLockError
+    StrCmp $lobsterProbeLockError "" 0 +2
+      StrCpy $lobsterProbeLockError "0"
+    IntCmp $R4 0 LobsterProbeHeld LobsterProbeRestore LobsterProbeRestore
+
+    LobsterProbeHeld:
+    StrCpy $lobsterProbeLockStatus "holder"
+    Goto LobsterProbeCwdRestore
+
+    LobsterProbeRestore:
+    IntOp $lobsterProbeLockRestoreAttempts $lobsterProbeLockRestoreAttempts + 1
+    System::Call 'kernel32::MoveFileW(w "$lobsterProbeLockPath", w "$R1") i .R4 ?e'
+    IntCmp $R4 0 LobsterProbeRestoreRetry LobsterProbeRestored LobsterProbeRestored
+
+    LobsterProbeRestoreRetry:
+    IntCmp $lobsterProbeLockRestoreAttempts 20 LobsterProbeStranded LobsterProbeRestoreSleep LobsterProbeStranded
+    LobsterProbeRestoreSleep:
+    Sleep 100
+    Goto LobsterProbeRestore
+
+    LobsterProbeStranded:
+    ; The tree is parked at $lobsterProbeLockPath. Nothing was deleted; the
+    ; dialog and the log both name the folder so it can be recovered after a
+    ; reboot.
+    StrCpy $lobsterProbeLockStatus "stranded"
+    Goto LobsterProbeCwdRestore
+
+    LobsterProbeRestored:
+    StrCpy $lobsterProbeLockStatus "no-holder"
+    StrCpy $lobsterProbeLockError "0"
+
+    LobsterProbeCwdRestore:
+    StrCmp $lobsterProbeLockOriginalCwd "" +2 0
+      System::Call 'kernel32::SetCurrentDirectoryW(w "$lobsterProbeLockOriginalCwd")i'
+    Goto LobsterProbeDone
+
+    LobsterProbeAbsent:
+    StrCpy $lobsterProbeLockStatus "absent"
+
+    LobsterProbeDone:
+    Pop $R4
+    Pop $R3
+    Pop $R2
+    Pop $R1
+  FunctionEnd
+
+  !macro LobsterProbeDirectoryLock DIR
+    Push "${DIR}"
+    Call lobsterProbeDirectoryLock
+  !macroend
+
+  ; -- Legacy uninstaller budget triage --
+  ; uninstallOldVersion allows six ExecWait attempts; the seventh entry pops
+  ; the stock "app cannot be closed, retry" dialog. Ask the directory which
+  ; of the two situations this is, and only ask the user when the answer is
+  ; "something really holds it".
+  ;   absent / no-holder -> the old tree is gone or free: the uninstaller
+  ;                         failed for its own reasons, let the install go on
+  ;   holder             -> explain the blocker in Chinese and stop
+  ;   stranded           -> same, plus the folder the tree was parked in
+  ;   not-run            -> no verdict, fall through to the stock dialog
+  !macro customOldUninstallerBlocked
+    Push $8
+    Push $9
+    StrCpy $lobsterOldUninstallerBlockProbe ""
+    !insertmacro LobsterProbeDirectoryLock "$installationDir"
+
+    FileOpen $9 "$nextworkAppDataDir\install-timing.log" a
+    FileSeek $9 0 END
+    !insertmacro GetTimestamp $8
+    FileWrite $9 "$8 phase=old-uninstaller-blocked attempt_id=$lobsterInstallerAttemptId install_dir=$installationDir probe=$lobsterProbeLockStatus win32_error=$lobsterProbeLockError restore_attempts=$lobsterProbeLockRestoreAttempts probe_path=$lobsterProbeLockPath exit=$R0$\r$\n"
+    FileClose $9
+
+    StrCmp $lobsterProbeLockStatus "absent" LobsterOldUninstallerBlockProceed
+    StrCmp $lobsterProbeLockStatus "no-holder" LobsterOldUninstallerBlockProceed
+    StrCmp $lobsterProbeLockStatus "holder" LobsterOldUninstallerBlockHolder
+    StrCmp $lobsterProbeLockStatus "stranded" LobsterOldUninstallerBlockStranded
+    Goto LobsterOldUninstallerBlockDone
+
+    LobsterOldUninstallerBlockProceed:
+    StrCpy $lobsterOldUninstallerBlockProbe "proceed"
+    Goto LobsterOldUninstallerBlockDone
+
+    LobsterOldUninstallerBlockHolder:
+    StrCpy $lobsterOldUninstallerBlockProbe "blocked"
+    MessageBox MB_OK|MB_ICONEXCLAMATION "${U+66F4}${U+65B0}${U+5DF2}${U+505C}${U+6B62}${U+FF1A}NextWork ${U+4ECD}${U+5728}${U+5360}${U+7528}${U+5B89}${U+88C5}${U+76EE}${U+5F55}${U+FF0C}${U+65E7}${U+7248}${U+672C}${U+672A}${U+80FD}${U+5B8C}${U+6210}${U+5378}${U+8F7D}${U+3002}$\r$\n${U+8BF7}${U+5148}${U+91CD}${U+542F} Windows${U+FF0C}${U+518D}${U+8FD0}${U+884C}${U+5B89}${U+88C5}${U+7A0B}${U+5E8F}${U+3002}$\r$\n${U+5982}${U+88C5}${U+6709} 360 ${U+7B49}${U+5B89}${U+5168}${U+8F6F}${U+4EF6}${U+FF0C}${U+8BF7}${U+5148}${U+9000}${U+51FA}${U+5176}${U+8FDB}${U+7A0B}${U+9632}${U+62A4}${U+518D}${U+91CD}${U+8BD5}${U+3002}$\r$\n$\r$\n${U+8BE6}${U+60C5}${U+65E5}${U+5FD7}${U+FF1A}$nextworkAppDataDir\install-timing.log" /SD IDOK
+    Goto LobsterOldUninstallerBlockDone
+
+    LobsterOldUninstallerBlockStranded:
+    StrCpy $lobsterOldUninstallerBlockProbe "blocked"
+    MessageBox MB_OK|MB_ICONEXCLAMATION "${U+66F4}${U+65B0}${U+5DF2}${U+505C}${U+6B62}${U+FF1A}${U+65E7}${U+7248}${U+672C}${U+5378}${U+8F7D}${U+672A}${U+80FD}${U+5B8C}${U+6210}${U+FF0C}${U+4E14}${U+5B89}${U+88C5}${U+76EE}${U+5F55}${U+672A}${U+80FD}${U+81EA}${U+52A8}${U+8FD8}${U+539F}${U+3002}$\r$\n${U+8BF7}${U+5148}${U+91CD}${U+542F} Windows${U+FF0C}${U+518D}${U+8FD0}${U+884C}${U+5B89}${U+88C5}${U+7A0B}${U+5E8F}${U+3002}$\r$\n${U+6062}${U+590D}${U+76EE}${U+5F55}${U+FF1A}$lobsterProbeLockPath$\r$\n$\r$\n${U+8BE6}${U+60C5}${U+65E5}${U+5FD7}${U+FF1A}$nextworkAppDataDir\install-timing.log" /SD IDOK
+    Goto LobsterOldUninstallerBlockDone
+
+    LobsterOldUninstallerBlockDone:
+    Pop $9
+    Pop $8
+  !macroend
+
+  ; -- Payload copy budget triage --
+  ; After five failed CopyFiles attempts the stock template shows the same
+  ; "app cannot be closed" dialog with /SD IDRETRY, and *any* answer -- the
+  ; silent default included -- falls into the fallback that wipes the staging
+  ; tree and re-extracts with Nsis7z::Extract, which overwrites files
+  ; non-atomically and ignores errors. A silent channel install therefore
+  ; never stops; it just destroys the install tree quietly. Ask the directory
+  ; instead, then let the user choose between another five automatic attempts
+  ; and a clean rollback. Only a "could not decide" verdict keeps the stock
+  ; branch.
+  !macro customPayloadCopyBlocked
+    Push $8
+    Push $9
+    StrCpy $lobsterPayloadCopyChoice "cancel"
+    !insertmacro LobsterProbeDirectoryLock "$OUTDIR"
+
+    FileOpen $9 "$nextworkAppDataDir\install-timing.log" a
+    FileSeek $9 0 END
+    !insertmacro GetTimestamp $8
+    FileWrite $9 "$8 phase=payload-copy-blocked attempt_id=$lobsterInstallerAttemptId target=$OUTDIR probe=$lobsterProbeLockStatus win32_error=$lobsterProbeLockError restore_attempts=$lobsterProbeLockRestoreAttempts probe_path=$lobsterProbeLockPath attempts=$R1$\r$\n"
+    FileClose $9
+
+    StrCmp $lobsterProbeLockStatus "holder" LobsterPayloadCopyHolder
+    StrCmp $lobsterProbeLockStatus "no-holder" LobsterPayloadCopyGeneric
+    StrCmp $lobsterProbeLockStatus "absent" LobsterPayloadCopyGeneric
+    ; stranded / not-run: the tree is already out of reach or unknowable --
+    ; rolling back is the only safe answer.
+    Goto LobsterPayloadCopyDone
+
+    LobsterPayloadCopyHolder:
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "${U+66F4}${U+65B0}${U+6587}${U+4EF6}${U+5199}${U+5165}${U+5931}${U+8D25}${U+FF1A}${U+5B89}${U+88C5}${U+76EE}${U+5F55}${U+4ECD}${U+88AB}${U+5176}${U+4ED6}${U+7A0B}${U+5E8F}${U+5360}${U+7528}${U+FF0C}${U+65E7}${U+7248}${U+672C}${U+5C1A}${U+672A}${U+88AB}${U+66FF}${U+6362}${U+3002}$\r$\n${U+70B9}${U+300C}${U+91CD}${U+8BD5}${U+300D}${U+4F1A}${U+518D}${U+8BD5}${U+4E00}${U+6B21}${U+5199}${U+5165}${U+FF1B}${U+70B9}${U+300C}${U+53D6}${U+6D88}${U+300D}${U+4F1A}${U+505C}${U+6B62}${U+66F4}${U+65B0}${U+5E76}${U+8FD8}${U+539F}${U+65E7}${U+7248}${U+672C}${U+FF08}${U+63A8}${U+8350}${U+FF09}${U+3002}$\r$\n${U+5982}${U+88C5}${U+6709} 360 ${U+7B49}${U+5B89}${U+5168}${U+8F6F}${U+4EF6}${U+FF0C}${U+8BF7}${U+5148}${U+9000}${U+51FA}${U+5176}${U+8FDB}${U+7A0B}${U+9632}${U+62A4}${U+518D}${U+8BD5}${U+3002}$\r$\n$\r$\n${U+8BE6}${U+60C5}${U+65E5}${U+5FD7}${U+FF1A}$nextworkAppDataDir\install-timing.log" /SD IDCANCEL IDRETRY LobsterPayloadCopyRetry
+    Goto LobsterPayloadCopyDone
+
+    LobsterPayloadCopyGeneric:
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "${U+66F4}${U+65B0}${U+6587}${U+4EF6}${U+5199}${U+5165}${U+5931}${U+8D25}${U+FF1A}${U+5B89}${U+88C5}${U+76EE}${U+5F55}${U+6CA1}${U+6709}${U+88AB}${U+5176}${U+4ED6}${U+7A0B}${U+5E8F}${U+5360}${U+7528}${U+FF0C}${U+53EF}${U+80FD}${U+662F}${U+78C1}${U+76D8}${U+7A7A}${U+95F4}${U+4E0D}${U+8DB3}${U+6216}${U+88AB}${U+5B89}${U+5168}${U+8F6F}${U+4EF6}${U+62E6}${U+622A}${U+3002}$\r$\n${U+70B9}${U+300C}${U+91CD}${U+8BD5}${U+300D}${U+4F1A}${U+518D}${U+8BD5}${U+4E00}${U+6B21}${U+5199}${U+5165}${U+FF1B}${U+70B9}${U+300C}${U+53D6}${U+6D88}${U+300D}${U+4F1A}${U+505C}${U+6B62}${U+66F4}${U+65B0}${U+5E76}${U+8FD8}${U+539F}${U+65E7}${U+7248}${U+672C}${U+FF08}${U+63A8}${U+8350}${U+FF09}${U+3002}$\r$\n$\r$\n${U+8BE6}${U+60C5}${U+65E5}${U+5FD7}${U+FF1A}$nextworkAppDataDir\install-timing.log" /SD IDCANCEL IDRETRY LobsterPayloadCopyRetry
+    Goto LobsterPayloadCopyDone
+
+    LobsterPayloadCopyRetry:
+    StrCpy $lobsterPayloadCopyChoice "retry"
+    ; Hand the copy loop a fresh automatic budget instead of one more attempt.
+    StrCpy $R1 0
+
+    LobsterPayloadCopyDone:
+    FileOpen $9 "$nextworkAppDataDir\install-timing.log" a
+    FileSeek $9 0 END
+    !insertmacro GetTimestamp $8
+    FileWrite $9 "$8 phase=payload-copy-decision attempt_id=$lobsterInstallerAttemptId choice=$lobsterPayloadCopyChoice$\r$\n"
+    FileClose $9
+    Pop $9
+    Pop $8
+  !macroend
+
+  ; Stock handleUninstallResult ends a non-zero legacy uninstall with an
+  ; English-only "$(uninstallFailed)" dialog and Quit. When the triage above
+  ; already explained the failure in Chinese, repeating it in English is
+  ; noise; the exit code must still be 2 so the updater sees a failure. Every
+  ; other non-zero exit keeps the stock dialog and message.
+  ;
+  ; This lives in a Function rather than a macro because both
+  ; customUnInstallCheck and customUnInstallCheckCurrentUser insert it, and a
+  ; macro body cannot carry labels twice.
+  Function lobsterOldUninstallerFailureExit
+    ; A "blocked" verdict was already explained in Chinese by the triage hook,
+    ; so the stock English dialog would only repeat it. The failure path is
+    ; kept so the updater still sees a failed update.
+    StrCmp $lobsterOldUninstallerBlockProbe "blocked" LobsterUninstallFailureBlocked
+
+    ; Stock behaviour: the uninstaller could not be launched at all. That is
+    ; not a user-facing failure and must stay dialog-free.
+    IfErrors 0 LobsterUninstallFailureCheck
+    DetailPrint `Uninstall was not successful. Not able to launch uninstaller!`
+    Goto LobsterUninstallFailureDone
+
+    LobsterUninstallFailureCheck:
+    ${If} $R0 != 0
+      MessageBox MB_OK|MB_ICONEXCLAMATION "$(uninstallFailed): $R0" /SD IDOK
+      DetailPrint `Uninstall was not successful. Uninstaller error code: $R0.`
+      Goto LobsterUninstallFailureBlocked
+    ${EndIf}
+    Goto LobsterUninstallFailureDone
+
+    LobsterUninstallFailureBlocked:
+    SetErrorLevel 2
+    Quit
+
+    LobsterUninstallFailureDone:
+  FunctionEnd
+
+  !macro LobsterOldUninstallerFailureExit
+    Call lobsterOldUninstallerFailureExit
+  !macroend
+
+  !macro customUnInstallCheck
+    !insertmacro LobsterOldUninstallerFailureExit
+  !macroend
+
+  !macro customUnInstallCheckCurrentUser
+    !insertmacro LobsterOldUninstallerFailureExit
+  !macroend
+
   ; Restore the complete previous tree whenever a controlled installer failure
   ; occurs after the fast-path rename but before the new install is committed.
   ; Direct NSIS Quit calls bypass callbacks, so patched template exit sites call
@@ -1533,16 +1840,119 @@ FunctionEnd
     FileClose $9
 
     !insertmacro stopNextWorkProcesses
+    StrCpy $lobsterGhostProbeStatus "not-eligible"
+    StrCpy $lobsterGhostProbeError "0"
+    StrCpy $lobsterGhostProbeRestoreAttempts 0
     StrCmp $lobsterTargetProcessesStopStatus "success" TargetProcessesStopped
-      FileOpen $9 "$nextworkAppDataDir\install-timing.log" a
-      FileSeek $9 0 END
-      !insertmacro GetTimestamp $8
-      FileWrite $9 "$8 phase=install-failed-before-mutation attempt_id=$lobsterInstallerAttemptId failure_kind=process-stop-failed raw_status=$lobsterTargetProcessesStopStatus exit=$R2 action=old-install-untouched$\r$\n"
-      FileClose $9
+
+    ; -- Ghost-process rename probe --
+    ; A survivor whose executable path is no longer readable (path=unknown in
+    ; the survivor dump) is a process stuck in kernel termination: the kill
+    ; was already accepted, no code is running, and it holds no handles in
+    ; the install tree, so the rename this update is about to perform would
+    ; succeed. Field report 2026-11-03 (install-timing.log, four consecutive
+    ; attempts blocked by one pid: tasklist 84 K / CPU 0:00:00 / "end task"
+    ; ineffective) showed the gate failing closed on exactly that fingerprint
+    ; while telling the user to retry, which can never succeed. When every
+    ; survivor is pathless, decide with the operation that actually matters:
+    ; rename the install directory out and straight back. Rename blocked ->
+    ; a live holder is still there -> fail closed as before.
+    StrCmp $lobsterTargetProcessesStopGhostEligible "1" 0 TargetProcessesStopFailed
+    IfFileExists "$INSTDIR\*.*" 0 LobsterGhostProbeDirAbsent
+    ; Park this process's CWD outside the tree for the probe window -- an
+    ; in-app update can start the installer with CWD inside $INSTDIR (see
+    ; old-install-rename-start 2026-09-17) -- then put it back, because the
+    ; CWD captured by the old-install rename below must keep reporting the
+    ; original directory. SetCurrentDirectoryW only (never SetOutPath here:
+    ; $OUTDIR is where the File commands below extract into).
+    GetFullPathName $lobsterGhostProbeOriginalCwd "."
+    System::Call 'kernel32::SetCurrentDirectoryW(w "$TEMP")i'
+    System::Call 'kernel32::GetTickCount()i .r4'
+    StrCpy $lobsterGhostProbeStartTick $4
+    StrCpy $lobsterGhostProbePath "$INSTDIR.ghostprobe.$lobsterCurrentProcessPid.$4"
+    System::Call 'kernel32::MoveFileW(w "$INSTDIR", w "$lobsterGhostProbePath") i .r4 ?e'
+    Pop $lobsterGhostProbeError
+    ; MoveFileW returns nonzero on success (the same convention as the
+    ; rollback/rename probes above). A zero return means something still
+    ; holds the tree, which is the fail-closed verdict.
+    IntCmp $4 0 LobsterGhostProbeHeld LobsterGhostProbeRestoreAttempt LobsterGhostProbeRestoreAttempt
+
+    LobsterGhostProbeHeld:
+    StrCpy $lobsterGhostProbeStatus "failed"
+    Goto LobsterGhostProbeCwdRestore
+
+    LobsterGhostProbeRestoreAttempt:
+    IntOp $lobsterGhostProbeRestoreAttempts $lobsterGhostProbeRestoreAttempts + 1
+    System::Call 'kernel32::MoveFileW(w "$lobsterGhostProbePath", w "$INSTDIR") i .r4 ?e'
+    Pop $lobsterGhostProbeError
+    IntCmp $4 0 LobsterGhostProbeRestoreFailed LobsterGhostProbeRestoreSucceeded LobsterGhostProbeRestoreSucceeded
+
+    LobsterGhostProbeRestoreFailed:
+    IntCmp $lobsterGhostProbeRestoreAttempts 20 LobsterGhostProbeRestoreStranded LobsterGhostProbeRestoreRetry LobsterGhostProbeRestoreStranded
+
+    LobsterGhostProbeRestoreRetry:
+    Sleep 500
+    Goto LobsterGhostProbeRestoreAttempt
+
+    LobsterGhostProbeRestoreStranded:
+    ; The tree is parked at $lobsterGhostProbePath and could not be moved
+    ; back within the budget. Nothing is deleted; the failure dialog and the
+    ; log both name the folder so it can be recovered manually after reboot.
+    StrCpy $lobsterGhostProbeStatus "stranded"
+    Goto LobsterGhostProbeCwdRestore
+
+    LobsterGhostProbeRestoreSucceeded:
+    StrCpy $lobsterTargetProcessesStopStatus "success"
+    StrCpy $lobsterGhostProbeStatus "passed"
+
+    LobsterGhostProbeCwdRestore:
+    StrCmp $lobsterGhostProbeOriginalCwd "" +2 0
+      System::Call 'kernel32::SetCurrentDirectoryW(w "$lobsterGhostProbeOriginalCwd")i'
+    Goto LobsterGhostProbeLog
+
+    LobsterGhostProbeDirAbsent:
+    ; No install directory means nothing can be holding it: the stop verdict
+    ; is stale bookkeeping, not a lock.
+    StrCpy $lobsterTargetProcessesStopStatus "success"
+    StrCpy $lobsterGhostProbeStatus "skipped-dir-absent"
+
+    LobsterGhostProbeLog:
+    System::Call 'kernel32::GetTickCount()i .r6'
+    IntOp $5 $6 - $lobsterGhostProbeStartTick
+    FileOpen $9 "$nextworkAppDataDir\install-timing.log" a
+    FileSeek $9 0 END
+    !insertmacro GetTimestamp $8
+    FileWrite $9 "$8 phase=process-stop-ghost-probe attempt_id=$lobsterInstallerAttemptId status=$lobsterGhostProbeStatus win32_error=$lobsterGhostProbeError path=$lobsterGhostProbePath restore_attempts=$lobsterGhostProbeRestoreAttempts elapsed_ms=$5$\r$\n"
+    FileClose $9
+    StrCmp $lobsterTargetProcessesStopStatus "success" TargetProcessesStopped
+
+    TargetProcessesStopFailed:
+    FileOpen $9 "$nextworkAppDataDir\install-timing.log" a
+    FileSeek $9 0 END
+    !insertmacro GetTimestamp $8
+    StrCmp $lobsterGhostProbeStatus "stranded" 0 TargetProcessesFailLogLine
+    FileWrite $9 "$8 phase=install-failed-before-mutation attempt_id=$lobsterInstallerAttemptId failure_kind=process-stop-failed raw_status=$lobsterTargetProcessesStopStatus exit=$R2 action=old-install-relocated ghost_probe=$lobsterGhostProbeStatus probe_path=$lobsterGhostProbePath$\r$\n"
+    Goto TargetProcessesFailLogWritten
+    TargetProcessesFailLogLine:
+    FileWrite $9 "$8 phase=install-failed-before-mutation attempt_id=$lobsterInstallerAttemptId failure_kind=process-stop-failed raw_status=$lobsterTargetProcessesStopStatus exit=$R2 action=old-install-untouched ghost_probe=$lobsterGhostProbeStatus$\r$\n"
+    TargetProcessesFailLogWritten:
+    FileClose $9
 ${If} ${Silent}
         Banner::destroy
       ${EndIf}
-      MessageBox MB_OK|MB_ICONEXCLAMATION "The NextWork update stopped before replacing the previous version because the old application processes could not be confirmed stopped. Please close NextWork and retry. Details: $nextworkAppDataDir\install-timing.log" /SD IDOK
+      ; Dialogs are Chinese (${U+xxxx} escapes keep this file pure ASCII).
+      ; Wording follows the failure copy table in
+      ; specs/bugfixes/windows-install-update-reliability: the main line says
+      ; what happened and whether the old version was replaced; the recovery
+      ; instructions come next; raw paths and exit codes stay in the log.
+      StrCmp $lobsterGhostProbeStatus "failed" 0 +3
+        MessageBox MB_OK|MB_ICONEXCLAMATION "${U+66F4}${U+65B0}${U+5DF2}${U+505C}${U+6B62}${U+FF1A}${U+6709}${U+65E0}${U+6CD5}${U+7ED3}${U+675F}${U+7684} NextWork ${U+8FDB}${U+7A0B}${U+4ECD}${U+5360}${U+7528}${U+5B89}${U+88C5}${U+76EE}${U+5F55}${U+FF0C}${U+65E7}${U+7248}${U+672C}${U+672A}${U+88AB}${U+66FF}${U+6362}${U+3002}$\r$\n${U+8BF7}${U+5148}${U+91CD}${U+542F} Windows${U+FF0C}${U+518D}${U+8FD0}${U+884C}${U+5B89}${U+88C5}${U+7A0B}${U+5E8F}${U+3002}$\r$\n${U+5982}${U+88C5}${U+6709} 360 ${U+7B49}${U+5B89}${U+5168}${U+8F6F}${U+4EF6}${U+FF0C}${U+8BF7}${U+5728}${U+91CD}${U+542F}${U+540E}${U+5148}${U+9000}${U+51FA}${U+5176}${U+8FDB}${U+7A0B}${U+9632}${U+62A4}${U+3002}$\r$\n$\r$\n${U+8BE6}${U+60C5}${U+65E5}${U+5FD7}${U+FF1A}$nextworkAppDataDir\install-timing.log" /SD IDOK
+        Goto TargetProcessesStopQuit
+      StrCmp $lobsterGhostProbeStatus "stranded" 0 +3
+        MessageBox MB_OK|MB_ICONEXCLAMATION "${U+66F4}${U+65B0}${U+5DF2}${U+505C}${U+6B62}${U+FF1A}${U+6709}${U+65E0}${U+6CD5}${U+7ED3}${U+675F}${U+7684} NextWork ${U+8FDB}${U+7A0B}${U+4ECD}${U+5360}${U+7528}${U+5B89}${U+88C5}${U+76EE}${U+5F55}${U+FF0C}${U+4E14}${U+5B89}${U+88C5}${U+76EE}${U+5F55}${U+672A}${U+80FD}${U+81EA}${U+52A8}${U+8FD8}${U+539F}${U+FF0C}${U+65E7}${U+7248}${U+672C}${U+672A}${U+88AB}${U+66FF}${U+6362}${U+3002}$\r$\n${U+8BF7}${U+5148}${U+91CD}${U+542F} Windows${U+FF0C}${U+518D}${U+8FD0}${U+884C}${U+5B89}${U+88C5}${U+7A0B}${U+5E8F}${U+3002}$\r$\n${U+6062}${U+590D}${U+76EE}${U+5F55}${U+FF1A}$lobsterGhostProbePath$\r$\n${U+5982}${U+88C5}${U+6709} 360 ${U+7B49}${U+5B89}${U+5168}${U+8F6F}${U+4EF6}${U+FF0C}${U+8BF7}${U+5728}${U+91CD}${U+542F}${U+540E}${U+5148}${U+9000}${U+51FA}${U+5176}${U+8FDB}${U+7A0B}${U+9632}${U+62A4}${U+3002}$\r$\n$\r$\n${U+8BE6}${U+60C5}${U+65E5}${U+5FD7}${U+FF1A}$nextworkAppDataDir\install-timing.log" /SD IDOK
+        Goto TargetProcessesStopQuit
+      MessageBox MB_OK|MB_ICONEXCLAMATION "${U+66F4}${U+65B0}${U+5DF2}${U+505C}${U+6B62}${U+FF1A}NextWork ${U+4ECD}${U+5728}${U+8FD0}${U+884C}${U+FF0C}${U+65E7}${U+7248}${U+672C}${U+672A}${U+88AB}${U+66FF}${U+6362}${U+3002}$\r$\n${U+8BF7}${U+5148}${U+624B}${U+52A8}${U+9000}${U+51FA} NextWork${U+FF08}${U+542B}${U+6258}${U+76D8}${U+56FE}${U+6807}${U+FF09}${U+FF0C}${U+518D}${U+8FD0}${U+884C}${U+5B89}${U+88C5}${U+7A0B}${U+5E8F}${U+3002}$\r$\n${U+5982}${U+88C5}${U+6709} 360 ${U+7B49}${U+5B89}${U+5168}${U+8F6F}${U+4EF6}${U+FF0C}${U+8BF7}${U+5148}${U+9000}${U+51FA}${U+5176}${U+8FDB}${U+7A0B}${U+9632}${U+62A4}${U+518D}${U+91CD}${U+8BD5}${U+3002}$\r$\n$\r$\n${U+8BE6}${U+60C5}${U+65E5}${U+5FD7}${U+FF1A}$nextworkAppDataDir\install-timing.log" /SD IDOK
+    TargetProcessesStopQuit:
       SetErrorLevel 2
       Quit
     TargetProcessesStopped:
@@ -1774,7 +2184,7 @@ ${If} ${Silent}
 ${If} ${Silent}
         Banner::destroy
       ${EndIf}
-      MessageBox MB_OK|MB_ICONEXCLAMATION "The NextWork update stopped because legacy user skills could not be safely inspected or backed up (status=$lobsterLegacySkillsStatus). The previous installation was not replaced. Please retry the update. Details: $nextworkAppDataDir\install-timing.log" /SD IDOK
+      MessageBox MB_OK|MB_ICONEXCLAMATION "${U+66F4}${U+65B0}${U+5DF2}${U+505C}${U+6B62}${U+FF1A}${U+65E7}${U+7248}${U+672C}${U+7684}${U+7528}${U+6237}${U+6280}${U+80FD}${U+672A}${U+80FD}${U+5B89}${U+5168}${U+5907}${U+4EFD}${U+FF08}${U+72B6}${U+6001}${U+FF1A}$lobsterLegacySkillsStatus${U+FF09}${U+FF0C}${U+65E7}${U+7248}${U+672C}${U+672A}${U+88AB}${U+66FF}${U+6362}${U+3002}$\r$\n${U+8BF7}${U+91CD}${U+65B0}${U+8FD0}${U+884C}${U+5B89}${U+88C5}${U+7A0B}${U+5E8F}${U+91CD}${U+8BD5}${U+FF1B}${U+82E5}${U+53CD}${U+590D}${U+5931}${U+8D25}${U+FF0C}${U+8BF7}${U+628A}${U+8BE6}${U+60C5}${U+65E5}${U+5FD7}${U+53D1}${U+7ED9}${U+6280}${U+672F}${U+652F}${U+6301}${U+3002}$\r$\n$\r$\n${U+8BE6}${U+60C5}${U+65E5}${U+5FD7}${U+FF1A}$nextworkAppDataDir\install-timing.log" /SD IDOK
       SetErrorLevel 2
       Quit
     SkillBackupValidated:
@@ -1932,7 +2342,7 @@ ${If} ${Silent}
       !insertmacro GetTimestamp $8
       FileWrite $9 "$8 phase=old-install-rename-verification-abort attempt_id=$lobsterInstallerAttemptId outcome=recovery-required rollback_status=$lobsterOldInstallRollbackStatus rollback_error=$lobsterOldInstallRollbackError source=$lobsterOldInstallOriginalPath backup=$lobsterOldInstallBackupPath$\r$\n"
       FileClose $9
-MessageBox MB_OK|MB_ICONEXCLAMATION "The NextWork update stopped because the previous installation move could not be verified and automatic recovery did not complete. No recovery copy was deleted. Restart Windows before retrying. Details: $nextworkAppDataDir\install-timing.log" /SD IDOK
+MessageBox MB_OK|MB_ICONEXCLAMATION "${U+66F4}${U+65B0}${U+5DF2}${U+505C}${U+6B62}${U+FF1A}${U+65E7}${U+7248}${U+672C}${U+76EE}${U+5F55}${U+66FF}${U+6362}${U+672A}${U+80FD}${U+901A}${U+8FC7}${U+6821}${U+9A8C}${U+FF0C}${U+4E14}${U+81EA}${U+52A8}${U+6062}${U+590D}${U+672A}${U+5B8C}${U+6210}${U+FF0C}${U+672A}${U+5220}${U+9664}${U+4EFB}${U+4F55}${U+6062}${U+590D}${U+526F}${U+672C}${U+3002}$\r$\n${U+8BF7}${U+5148}${U+91CD}${U+542F} Windows${U+FF0C}${U+518D}${U+8FD0}${U+884C}${U+5B89}${U+88C5}${U+7A0B}${U+5E8F}${U+3002}$\r$\n$\r$\n${U+8BE6}${U+60C5}${U+65E5}${U+5FD7}${U+FF1A}$nextworkAppDataDir\install-timing.log" /SD IDOK
       ${If} ${Silent}
         Banner::destroy
       ${EndIf}
@@ -1948,7 +2358,7 @@ MessageBox MB_OK|MB_ICONEXCLAMATION "The NextWork update stopped because the pre
       !insertmacro GetTimestamp $8
       FileWrite $9 "$8 phase=old-install-rename-verification-abort attempt_id=$lobsterInstallerAttemptId outcome=restored rollback_status=$lobsterOldInstallRollbackStatus relaunch_status=$lobsterOldAppRelaunchStatus source=$lobsterOldInstallOriginalPath$\r$\n"
       FileClose $9
-MessageBox MB_OK|MB_ICONEXCLAMATION "The NextWork update stopped because the previous installation move could not be verified. The previous version was restored. Please retry the update. Details: $nextworkAppDataDir\install-timing.log" /SD IDOK
+MessageBox MB_OK|MB_ICONEXCLAMATION "${U+66F4}${U+65B0}${U+5DF2}${U+505C}${U+6B62}${U+FF1A}${U+65E7}${U+7248}${U+672C}${U+76EE}${U+5F55}${U+66FF}${U+6362}${U+672A}${U+80FD}${U+901A}${U+8FC7}${U+6821}${U+9A8C}${U+FF0C}${U+65E7}${U+7248}${U+672C}${U+5DF2}${U+81EA}${U+52A8}${U+6062}${U+590D}${U+3002}$\r$\n${U+8BF7}${U+91CD}${U+65B0}${U+8FD0}${U+884C}${U+5B89}${U+88C5}${U+7A0B}${U+5E8F}${U+91CD}${U+8BD5}${U+3002}$\r$\n$\r$\n${U+8BE6}${U+60C5}${U+65E5}${U+5FD7}${U+FF1A}$nextworkAppDataDir\install-timing.log" /SD IDOK
       ${If} ${Silent}
         Banner::destroy
       ${EndIf}

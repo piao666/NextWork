@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
-import { EmployeeIconName, parseEmployeeIcons } from './employeeIconData';
+import { EMPLOYEE_ICON_URL, EmployeeIconName, parseEmployeeIcons } from './employeeIconData';
 
 const sprite = Object.values(EmployeeIconName).map(name => (
   `<symbol id="${name}" viewBox="0 0 1024 1024"><path d="M0 0L20 20Z" fill="#181818"></path></symbol>`
@@ -16,6 +16,12 @@ describe('employee icon data', () => {
   test('uses the exact remote return and delete symbol names', () => {
     expect(EmployeeIconName.Back).toBe('icon-Nw_icon_fanhui');
     expect(EmployeeIconName.Delete).toBe('icon-NC_icon_shanchu1');
+  });
+
+  test('uses the current remote bundle and exact settings control symbols', () => {
+    expect(EMPLOYEE_ICON_URL).toBe('https://at.alicdn.com/t/c/font_5158110_12nkywf5xbxa.js');
+    expect(EmployeeIconName.SettingsEdit).toBe('icon-NW_icon_shedingbianji');
+    expect(EmployeeIconName.Preview).toBe('icon-NW_icon_yulan');
   });
 
   test('reads all requested symbols from the remote bundle as data', () => {
@@ -41,7 +47,7 @@ describe('employee icon data', () => {
   test('shares one request across cards and caches the parsed icons', async () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true, text: async () => sprite });
     vi.stubGlobal('fetch', fetchMock);
-    const { loadEmployeeIcons, EMPLOYEE_ICON_URL } = await import('./employeeIconData');
+    const { loadEmployeeIcons } = await import('./employeeIconData');
     const first = loadEmployeeIcons();
     expect(loadEmployeeIcons()).toBe(first);
     const icons = await first;

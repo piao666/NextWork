@@ -3,6 +3,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { type CoworkGoal } from '../../../shared/cowork/goal';
 import { localizeEngineFallbackAssistantText } from '../../services/coworkErrorDisplay';
 import type { CoworkMessage, CoworkMessageMetadata } from '../../types/cowork';
+import { stripTrailingDecorativeRules } from '../../utils/decorativeDivider';
 import MarkdownContent from '../MarkdownContent';
 import AssistantMessageMeta from './AssistantMessageMeta';
 import ImagePreviewModal, { type ImagePreviewSource } from './ImagePreviewModal';
@@ -56,7 +57,11 @@ const AssistantMessageItem: React.FC<{
   // 这里补一次中文化（只认引擎那两条模板，普通英文回复不受影响）。
   const rawContent = localizeEngineFallbackAssistantText(mappedContent);
   const proposedPlan = parseProposedPlanBlock(rawContent);
-  const displayContent = proposedPlan.visibleText.replace(MEDIA_TOKEN_DISPLAY_RE, '').trimEnd();
+  // 模型爱在结尾手打一条装饰横线(全角框线 / `---`),任务正文压根没要求 —— 展示侧统一剥掉。
+  // 只动结尾的纯线条行,含汉字/字母/数字的行一律保留,详见 decorativeDivider.ts。
+  const displayContent = stripTrailingDecorativeRules(
+    proposedPlan.visibleText.replace(MEDIA_TOKEN_DISPLAY_RE, ''),
+  ).trimEnd();
   const showMeta = showCopyButton && !deferMeta;
   const handleImageClick = useCallback((image: ImagePreviewSource) => {
     setExpandedImage(image);
@@ -90,7 +95,7 @@ const AssistantMessageItem: React.FC<{
           <div>
             <MarkdownContent
               content={displayContent}
-              className="prose dark:prose-invert max-w-none"
+              className="prose dark:prose-invert max-w-none [&>p]:my-[10px] [&>p:first-child]:mt-0 [&>p:last-child]:mb-0"
               resolveLocalFilePath={resolveLocalFilePath}
               forceExpanded={forceSearchExpanded}
               onImageClick={handleImageClick}

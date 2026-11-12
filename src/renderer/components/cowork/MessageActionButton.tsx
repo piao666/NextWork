@@ -28,7 +28,7 @@ export const MessageActionButton: React.FC<MessageActionButtonProps> = ({
   <button
     type="button"
     onClick={onClick}
-    className={`rounded-md ${flush ? '' : 'p-1.5'} text-secondary transition-all duration-200 hover:bg-surface-raised hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 ${
+    className={`inline-flex shrink-0 items-center justify-center rounded-md ${flush ? 'h-6 w-6' : 'h-7 w-7'} text-secondary transition-all duration-200 hover:bg-surface-raised hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 ${
       visible ? 'opacity-100' : 'pointer-events-none opacity-0'
     }`}
     tabIndex={visible ? 0 : -1}

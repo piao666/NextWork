@@ -1,5 +1,9 @@
 export const distillationMessages = {
   zh: {
+    'distillation.error.material_too_large': '资料解析后的总量或批次数超出长文处理上限，请减少资料或按主题分开创建；相同输入重试不能解决。',
+    'distillation.error.material_too_dense': '关键经验及原文依据过于密集，无法在当前模型和设定容量内安全合并。未截断资料，也未发布，请减少主题范围后重新创建。',
+    'distillation.longMaterial': '长文分批处理：原始 {characters} 字符；已完成 {batches} 批；{ignored} 个片段被判定与岗位无关（原文及原因已保留）。',
+    'distillation.longMaterialProgress': '长文分批处理，共{characters}字符/第{batch}批…',
     'distillation.completedWithSkippedFiles': '蒸馏完成，部分文件解析失败，已跳过',
     'distillation.deleteTooltip': '去试试',
     'distillation.retryTooltip': '再试一次',
@@ -79,6 +83,7 @@ export const distillationMessages = {
     'distillation.stage.reconcile': '检查重复、冲突和岗位边界', 'distillation.stage.validate': '校验四份设定与技能',
     'distillation.stage.publish': '发布分身并同步运行配置', 'distillation.stage.complete': '完成',
     'distillation.error.invalid_input': '请检查必填信息、字段长度和上传文件数量。',
+    'distillation.error.profile_empty': '设定内容不能为空，请补全岗位职责、身份、性格和关于你后再保存。',
     'distillation.error.invalid_output': '模型输出未通过校验，已停止发布，请重试。',
     'distillation.error.unsupported': '不支持此文件格式。', 'distillation.error.too_large': '文件、展开内容或生成内容超出处理上限。',
     'distillation.error.empty': '文档为空，没有可用经验。', 'distillation.error.parse_failed': '文件解析失败，可能已损坏或加密。',
@@ -99,6 +104,10 @@ export const distillationMessages = {
     'distillation.warning.unresolved_conflict': '资料规则存在未决冲突，相关规则未启用，请在设定页确认后补充。',
   },
   en: {
+    'distillation.error.material_too_large': 'Parsed material or batch count exceeds the long-document limit. Reduce the material or create separate topic-specific twins. Retrying unchanged input will not help.',
+    'distillation.error.material_too_dense': 'Required knowledge and original evidence cannot safely fit the current model and profile capacity. Nothing was truncated or published. Reduce the topic scope and create a new task.',
+    'distillation.longMaterial': 'Long-document processing: {characters} original characters; {batches} batches completed; {ignored} passages judged unrelated to the role (originals and reasons retained).',
+    'distillation.longMaterialProgress': 'Processing long text in batches, {characters} characters / batch {batch}…',
     'distillation.completedWithSkippedFiles': 'Distillation complete. Some files could not be parsed and were skipped.',
     'distillation.deleteTooltip': 'Give it a try',
     'distillation.retryTooltip': 'Try again',
@@ -178,6 +187,7 @@ export const distillationMessages = {
     'distillation.stage.reconcile': 'Checking duplicates, conflicts and boundaries', 'distillation.stage.validate': 'Validating profile and skills',
     'distillation.stage.publish': 'Publishing and synchronizing runtime configuration', 'distillation.stage.complete': 'Complete',
     'distillation.error.invalid_input': 'Check required fields, field lengths and file count.',
+    'distillation.error.profile_empty': 'Profile contents cannot be empty. Complete Responsibilities, Identity, Personality and About you before saving.',
     'distillation.error.invalid_output': 'Model output failed validation. Publishing stopped; please retry.',
     'distillation.error.unsupported': 'Unsupported file format.', 'distillation.error.too_large': 'File, expanded content or generated output exceeds the processing limit.',
     'distillation.error.empty': 'The document is empty.', 'distillation.error.parse_failed': 'Parsing failed. The file may be damaged or encrypted.',

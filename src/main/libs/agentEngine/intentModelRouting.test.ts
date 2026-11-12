@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 
 import { AUTO_FAILOVER_CANDIDATE_CHAINS } from './coworkAutoFailover';
 import {
@@ -6,16 +6,51 @@ import {
   DIMENSION_LABEL,
   MODEL_LATENCY_CEILING_MS,
   SCORED_DIMENSIONS,
+  type ModelRoutingCatalogEntry,
   describeModelDimensionScore,
+  getModelRoutingCatalog,
   isLatencyGated,
   resolveDimensionForCategory,
   resolveDimensionOrderedChain,
   resolveModelDimensionScore,
+  setModelRoutingCatalogProvider,
 } from './intentModelRouting';
 
 /** 强档链的一份本地副本：断言里当「输入」用，避免测试直接依赖生产常量的顺序。 */
 const STRONG_CHAIN = AUTO_FAILOVER_CANDIDATE_CHAINS.strong;
 const DEFAULT_CHAIN = AUTO_FAILOVER_CANDIDATE_CHAINS.default;
+
+/**
+ * 合成评分目录夹具（2026-11-09 动态化）：字段形状与服务端 /modellist 行同形
+ * （claudeSettings.ServerModelMetadata 子集），数值是**自洽的合成值**，不是榜单
+ * 回填——测试锁的是行为（回落顺序、证据级分档、闸、保序），不是某模型某天
+ * 的具体分数。真实数值由服务端 model_type_mapping 表维护，不归测试管。
+ *
+ * 覆盖的行为分支：
+ * - measured（scoreCo/scoreMa/scoreAg 至少各有一个用例）；
+ * - composite（deepseek-v4-pro-0813 无 scoreMa → 落 score；composite-only-model
+ *   **只有** score，专门给「综合分不得越级压过实测分」的断言用）；
+ * - 无任何分（doubao-seed-2-0-lite-260215）；
+ * - 延迟闸（qwen3.7-max 在本地 MODEL_TTFT_MS 表里 ttft 8990ms）；
+ * - 目录外模型（断言里现造 id）。
+ */
+const CATALOG: readonly ModelRoutingCatalogEntry[] = [
+  { modelId: 'glm-5.3', group: '3', score: 61.3, scoreCo: 60.5, scoreMa: 76.8 },
+  { modelId: 'deepseek-v4-pro-0813', group: '2', score: 69.1, scoreCo: 62.0, scoreRe: 71.2 },
+  { modelId: 'kimi-k2.6', group: '2', score: 70.9, scoreMa: 76.8 },
+  { modelId: 'qwen3.7-max', group: '2', score: 67.6, scoreMa: 82.1 },
+  { modelId: 'composite-only-model', group: '2', score: 99.9 },
+  { modelId: 'qwen3.6-flash', group: '1', score: 54.3, scoreAg: 48.6 },
+  { modelId: 'doubao-seed-2-0-lite-260215', group: '1' },
+];
+
+/** 数据面用例统一走这对钩子：注入夹具 / 恢复「未注入」态（全局 provider，
+ * 不恢复会串到后面的 describe —— 恒等分支那批用例靠的就是目录缺场）。 */
+const injectCatalog = (): void => setModelRoutingCatalogProvider(() => CATALOG);
+const resetCatalog = (): void => setModelRoutingCatalogProvider(() => null);
+
+beforeEach(resetCatalog);
+afterEach(resetCatalog);
 
 describe('resolveDimensionForCategory · category → 榜单维度', () => {
   test.each([
@@ -55,39 +90,56 @@ describe('resolveDimensionForCategory · category → 榜单维度', () => {
   });
 });
 
-describe('resolveModelDimensionScore · 实测 → 估计 → 综合分 三级回落', () => {
-  test('实测分优先', () => {
-    expect(resolveModelDimensionScore('glm-5.2', 'code')).toEqual({ score: 61.0, source: 'measured' });
+describe('评分目录注入 · getModelRoutingCatalog（2026-11-09 动态化）', () => {
+  test('默认未注入 → null（模块保持零依赖，测试不配夹具时行为与生产「未登录」一致）', () => {
+    expect(getModelRoutingCatalog()).toBeNull();
   });
 
-  test('provider 前缀被归一化后再查表', () => {
-    expect(resolveModelDimensionScore('lobsterai-server/glm-5.2', 'code'))
-      .toEqual({ score: 61.0, source: 'measured' });
-    expect(resolveModelDimensionScore('  glm-5.2  ', 'math'))
-      .toEqual({ score: 80.7, source: 'measured' });
-  });
-
-  test('产品指定但榜单无条目的模型走估计分（glm-5.3 借同族 GLM-5.2）', () => {
-    expect(resolveModelDimensionScore('glm-5.3', 'code')).toEqual({ score: 61.0, source: 'estimated' });
-    expect(resolveModelDimensionScore('glm-5.3', 'math')).toEqual({ score: 80.7, source: 'estimated' });
-  });
-
-  test('该维度无实测也无估计 → 回落综合分', () => {
-    // doubao-pro 在 benchlm 表里完全没有条目，只有 Vellum 综合分。
-    expect(resolveModelDimensionScore('doubao-seed-2-0-pro-260215', 'code'))
-      .toEqual({ score: 63.5, source: 'composite' });
-    // glm-5.3 只在 5 个维度有估计分，多模态维度回落综合分。
-    expect(resolveModelDimensionScore('glm-5.3', 'multimodal'))
-      .toEqual({ score: 68.1, source: 'composite' });
-  });
-
-  test('三级全无 → null；general 不是真实维度，一律 null', () => {
-    expect(resolveModelDimensionScore('completely-unknown-model', 'code')).toBeNull();
-    expect(resolveModelDimensionScore('glm-5.2', 'general')).toBeNull();
+  test('注入后返回目录快照；provider 返回 null 时目录缺场', () => {
+    injectCatalog();
+    expect(getModelRoutingCatalog()).toBe(CATALOG);
+    resetCatalog();
+    expect(getModelRoutingCatalog()).toBeNull();
   });
 });
 
-describe('isLatencyGated · 维度 head 的延迟闸', () => {
+describe('resolveModelDimensionScore · 服务端维度分 → 综合分 两级回落', () => {
+  test('未注入目录 → 一切解析返回 null（不兜底、不编造分数 —— 防腐化：谁把 0 分'
+    + '或旧写死表兜底加回来，这条就红）', () => {
+    expect(resolveModelDimensionScore('glm-5.3', 'code')).toBeNull();
+    expect(resolveModelDimensionScore('deepseek-v4-pro-0813', 'code')).toBeNull();
+  });
+
+  test('维度分（measured）优先', () => {
+    injectCatalog();
+    expect(resolveModelDimensionScore('glm-5.3', 'code')).toEqual({ score: 60.5, source: 'measured' });
+  });
+
+  test('provider 前缀与首尾空白被归一化后再查目录', () => {
+    injectCatalog();
+    expect(resolveModelDimensionScore('lobsterai-server/glm-5.3', 'code'))
+      .toEqual({ score: 60.5, source: 'measured' });
+    expect(resolveModelDimensionScore('  glm-5.3  ', 'math'))
+      .toEqual({ score: 76.8, source: 'measured' });
+  });
+
+  test('该维度无维度分 → 回落综合分（composite）', () => {
+    injectCatalog();
+    // deepseek-v4-pro-0813 没有 scoreMa，回落 score=69.1。
+    expect(resolveModelDimensionScore('deepseek-v4-pro-0813', 'math'))
+      .toEqual({ score: 69.1, source: 'composite' });
+  });
+
+  test('目录里没有条目 / 字段缺失 / general → null', () => {
+    injectCatalog();
+    expect(resolveModelDimensionScore('completely-unknown-model', 'code')).toBeNull();
+    // doubao-lite 目录里**有**条目，但一个评分字段都没给 → null，不是 0 分。
+    expect(resolveModelDimensionScore('doubao-seed-2-0-lite-260215', 'code')).toBeNull();
+    expect(resolveModelDimensionScore('glm-5.3', 'general')).toBeNull();
+  });
+});
+
+describe('isLatencyGated · 维度 head 的延迟闸（本地 TTFT 数据，动态化后刻意保留）', () => {
   test('实测慢模型被闸住', () => {
     expect(MODEL_LATENCY_CEILING_MS).toBe(3000);
     expect(isLatencyGated('qwen3.7-max')).toBe(true);      // 实测 ttft 8.99s
@@ -116,109 +168,102 @@ describe('resolveDimensionOrderedChain · 档内按维度重排', () => {
     expect(ordered).not.toBe(input);
     expect(input).toEqual([...STRONG_CHAIN]);
     expect(AUTO_FAILOVER_CANDIDATE_CHAINS.strong).toEqual([...STRONG_CHAIN]);
-    expect(new Set(ordered)).toEqual(new Set(input));
     expect(ordered).toHaveLength(input.length);
   });
 
-  test('数学维度：链头是 glm-5.3 / glm-5.2 并列的 80.7，慢模型被闸到队尾', () => {
-    const ordered = resolveDimensionOrderedChain(STRONG_CHAIN, 'math');
-    // glm-5.3（估计 80.7，原链位次 #0）与 glm-5.2（实测 80.7）同分，稳定排序保链序。
-    expect(ordered[0]).toBe('glm-5.3');
-    expect(ordered[1]).toBe('glm-5.2');
-    expect(ordered.slice(2, 4)).toEqual(['deepseek-v4-pro-0813', 'deepseek-v4-flash-0731']);
-    // qwen3.7-max 数学分最高（82.1）但 ttft 8.99s，被延迟闸挡在维度 head 之外。
+  test('未注入目录 → 全员无数据，重排退化为链序（与「分类器没出结果」同一恒等语义）', () => {
+    const chain = ['model-c', 'model-a', 'model-b'];
+    expect(resolveDimensionOrderedChain(chain, 'math')).toEqual(chain);
+  });
+
+  test('数学维度：维度分降序、同分保链序、慢模型被闸到队尾、无数据殿后', () => {
+    injectCatalog();
+    const chain = [
+      'kimi-k2.6',                       // scoreMa 76.8（measured，链内位次 0）
+      'glm-5.3',                         // scoreMa 76.8（measured，同分保序在 kimi 后）
+      'doubao-seed-2-0-lite-260215',     // 无任何分（evidence 2）
+      'deepseek-v4-pro-0813',            // 无 scoreMa → composite 69.1（evidence 1）
+      'qwen3.7-max',                     // scoreMa 82.1 最高，但 ttft 8.99s 被闸
+    ];
+    const ordered = resolveDimensionOrderedChain(chain, 'math');
+    // 同分 76.8：kimi（原链位 0）在 glm-5.3（位 1）前 —— 稳定排序保链内原序。
+    expect(ordered.slice(0, 2)).toEqual(['kimi-k2.6', 'glm-5.3']);
+    // composite（69.1）排在两个 measured 之后、无数据者之前。
+    expect(ordered[2]).toBe('deepseek-v4-pro-0813');
+    expect(ordered[3]).toBe('doubao-seed-2-0-lite-260215');
     // ⚠️ 闸的语义是「不能当 head、整体排到未闸者之后」，**不是**「绝对末位」：
-    // 被闸者彼此之间仍按证据级/能力分排，所以数学分第二的 qwen3.6-plus
-    // （62.4，ttft 4.46s 同样被闸）才是全链末位。
-    expect(ordered[ordered.length - 2]).toBe('qwen3.7-max');
-    expect(ordered[ordered.length - 1]).toBe('qwen3.6-plus');
+    // 被闸者彼此之间仍按证据级/能力分排。这里只有一个被闸者 → 末位。
+    expect(ordered[ordered.length - 1]).toBe('qwen3.7-max');
+    // 链成员不丢失。
+    expect(new Set(ordered)).toEqual(new Set(chain));
   });
 
-  test('编程维度：只有综合分的 doubao-pro 不得越级压过 glm-5.2 的实测分', () => {
-    const ordered = resolveDimensionOrderedChain(STRONG_CHAIN, 'code');
-    expect(ordered[0]).toBe('glm-5.3');   // 估计 61.0
-    expect(ordered[1]).toBe('glm-5.2');   // 实测 61.0
-    // doubao-pro 综合分 63.5 数值更大，但它在编程维度没有任何评测数据 → 排在可信候选之后。
-    const doubaoIndex = ordered.indexOf('doubao-seed-2-0-pro-260215');
-    expect(doubaoIndex).toBeGreaterThan(ordered.indexOf('glm-5.1'));   // 实测 56.5
-    expect(doubaoIndex).toBeGreaterThan(ordered.indexOf('deepseek-v4-pro-0813')); // 实测 52.0
-  });
-
-  test('推理维度：链头是实测 79.7 的 deepseek-v4-flash-0731（F4 反例的排序事实）', () => {
-    const ordered = resolveDimensionOrderedChain(STRONG_CHAIN, 'reasoning');
-    // 这条断言记录的是**排序结果**，不是「该升到 flash」：升档方向由 Phase 3 的
-    // 方向闸把关（目标链内位次不得低于当前模型），否则会把 glm-5.3 降级成 flash。
-    expect(ordered[0]).toBe('deepseek-v4-flash-0731');
-    // 末两位同上一条：两个 qwen 都被闸，闸内按能力分排（75.1 > 60.1）。
-    expect(ordered[ordered.length - 2]).toBe('qwen3.7-max');   // 75.1 但被闸
-    expect(ordered[ordered.length - 1]).toBe('qwen3.6-plus');  // 60.1 且被闸
+  test('证据级分档：综合分 99.9 不得越级压过该维度的实测分（两套量纲不混排）', () => {
+    injectCatalog();
+    const chain = ['composite-only-model', 'deepseek-v4-pro-0813', 'glm-5.3'];
+    const ordered = resolveDimensionOrderedChain(chain, 'code');
+    // composite-only-model 只有 score=99.9（composite），deepseek/glm 有 scoreCo
+    // 实测分（62.0 / 60.5）—— 证据级 0 排在级 1 之前，数值 99.9 压不过证据。
+    expect(ordered.slice(0, 2)).toEqual(['deepseek-v4-pro-0813', 'glm-5.3']);
+    expect(ordered[ordered.length - 1]).toBe('composite-only-model');
   });
 
   test('default 链同样可重排，且链成员不丢失', () => {
+    injectCatalog();
     const ordered = resolveDimensionOrderedChain(DEFAULT_CHAIN, 'agent');
     expect(ordered).toHaveLength(DEFAULT_CHAIN.length);
     expect(new Set(ordered)).toEqual(new Set(DEFAULT_CHAIN));
-    expect(ordered[0]).toBe('qwen3.5-plus');   // 实测 AG 48.6，default 链内最高
+    // qwen3.6-flash 是 default 链里唯一有 scoreAg 实测分的成员（48.6）→ head。
+    expect(ordered[0]).toBe('qwen3.6-flash');
   });
 
-  test('无任何一行测试依赖真实网络/文件：纯函数，可重复调用得到同一结果', () => {
+  test('纯函数：可重复调用得到同一结果（不依赖网络/文件）', () => {
+    injectCatalog();
     const first = resolveDimensionOrderedChain(STRONG_CHAIN, 'multimodal');
     const second = resolveDimensionOrderedChain(STRONG_CHAIN, 'multimodal');
     expect(second).toEqual(first);
   });
 });
 
-describe('数据缺口断言 · 防止产品改链后打分表静默漂移', () => {
-  /**
-   * 这两条断言是本次改造的**唯一防腐化装置**：链是产品会改的（glm-5.3 就是
-   * 2026-09-21 新加进去的），而打分表是人工维护的。链里出现一个两份榜单都没有
-   * 条目的新模型时，这条测试会立刻失败，提醒补数据 —— 而不是让它静默地
-   * 掉进「无数据 → 排最后」并且没人发现。
-   */
-  test.each([
-    ['strong', STRONG_CHAIN],
-    ['default', DEFAULT_CHAIN],
-  ])('%s 链每个成员在全部 8 个维度上都能解析出分数（实测/估计/综合任一）', (_tier, chain) => {
-    const missing: string[] = [];
-    for (const model of chain) {
-      for (const dimension of SCORED_DIMENSIONS) {
-        if (!resolveModelDimensionScore(model, dimension)) {
-          missing.push(`${model}/${dimension}`);
-        }
-      }
-    }
-    expect(missing).toEqual([]);
-  });
-
-  test('每个链成员至少有一个维度是实测或估计分（纯综合分回落不算有维度证据）', () => {
-    const noEvidence: string[] = [];
-    for (const model of [...STRONG_CHAIN, ...DEFAULT_CHAIN]) {
-      const hasEvidence = SCORED_DIMENSIONS.some(dimension => {
-        const resolved = resolveModelDimensionScore(model, dimension);
-        return resolved?.source === 'measured' || resolved?.source === 'estimated';
-      });
-      if (!hasEvidence) noEvidence.push(model);
-    }
-    // 现状：doubao 三条 + qwen3.6-flash 只有综合分。它们不算「缺数据」（上面
-    // 那条已保证可排序），但这份清单必须被有意识地维护 —— 新入链的模型若落到
-    // 这里，就该考虑补它的维度数据，而不是靠综合分兜着走。
-    expect(noEvidence).toEqual([
-      'doubao-seed-2-0-pro-260215',
-      'qwen3.6-flash',
-      'doubao-seed-2-0-lite-260215',
-      'doubao-seed-2-0-mini-260215',
-    ]);
-  });
-});
-
 describe('describeModelDimensionScore · 日志可读性', () => {
-  test('按来源标注，被闸的模型额外标延迟', () => {
-    expect(describeModelDimensionScore('glm-5.2', 'code')).toBe('glm-5.2 编程=61(实测)');
-    expect(describeModelDimensionScore('glm-5.3', 'math')).toBe('glm-5.3 数学=80.7(估计)');
-    expect(describeModelDimensionScore('doubao-seed-2-0-pro-260215', 'code'))
-      .toBe('doubao-seed-2-0-pro-260215 编程=63.5(综合)');
+  test('按来源标注（实测 / 综合 / 无数据），被闸的模型额外标延迟', () => {
+    injectCatalog();
+    expect(describeModelDimensionScore('glm-5.3', 'code')).toBe('glm-5.3 编程=60.5(实测)');
+    expect(describeModelDimensionScore('deepseek-v4-pro-0813', 'math'))
+      .toBe('deepseek-v4-pro-0813 数学=69.1(综合)');
     expect(describeModelDimensionScore('qwen3.7-max', 'math'))
       .toBe('qwen3.7-max 数学=82.1(实测,延迟闸(8990ms))');
     expect(describeModelDimensionScore('nobody', 'math')).toBe('nobody 数学=无数据');
+    // 目录里有条目但无分 → 无数据（不是 0 分）。
+    expect(describeModelDimensionScore('doubao-seed-2-0-lite-260215', 'code'))
+      .toBe('doubao-seed-2-0-lite-260215 编程=无数据');
+  });
+
+  test('未注入目录 → 一律无数据（动态化前的「无快照」形态）', () => {
+    expect(describeModelDimensionScore('glm-5.3', 'code')).toBe('glm-5.3 编程=无数据');
+  });
+});
+
+describe('防腐化断言 · 动态化之后的口径（2026-11-09）', () => {
+  /**
+   * 旧版（写死表年代）的「数据缺口」断言（链成员 vs 本地打分表漂移检测）已随
+   * 三张写死表一起删除：动态化后链与分数同源于服务端目录，两者不可能漂移。
+   * 接替它们的防腐化口径：
+   * 1. 缺分 = null（上面 resolveModelDimensionScore 的用例）——绝不当 0 分、
+   *    绝不兜底编造；
+   * 2. 两套量纲不混排（上面证据级分档的用例）；
+   * 3. 本地 MODEL_TTFT_MS 仍然被引用（延迟闸数据刻意保留，删表会静默放行慢
+   *    模型当 head）。
+   */
+  test('MODEL_TTFT_MS 仍覆盖全部被闸模型的 id（延迟闸数据没被误删）', () => {
+    const gated = ['qwen3.7-max', 'qwen3.6-plus'];
+    for (const model of gated) {
+      expect(isLatencyGated(model)).toBe(true);
+    }
+  });
+
+  test('SCORED_DIMENSIONS 仍是 8 个真实维度（category 映射表的完整性依赖它）', () => {
+    expect(SCORED_DIMENSIONS).toHaveLength(8);
+    expect(SCORED_DIMENSIONS).not.toContain('general');
   });
 });

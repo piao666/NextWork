@@ -353,9 +353,16 @@ const PEER_KIND_LABELS: Record<string, string> = {
  * conversation/user id, so a "direct:" peer used to reach the sidebar as a bare
  * number ("300249264926180255"). Platforms whose direct peer id IS readable — a
  * username, an email local part — stay out of this map on purpose.
+ *
+ * Weixin joins for BUG-005 (2026-11-03): its direct peer id is a 28-char
+ * opaque openid ("o9cq80xtkffxzppsulxyjjvxvu48") that the 20-char truncate
+ * silently amputates ("o9cq80xtkffxzppsulx") with no ellipsis hint — the user
+ * reads it as a display bug, not a truncation. Same treatment as DingTalk:
+ * the platform label ("[微信] 私聊") beats an unrecognizable id.
  */
 const DIRECT_PEER_FALLBACK_LABELS: Partial<Record<Platform, string>> = {
   dingtalk: '私聊',
+  weixin: '私聊',
 };
 
 /**
@@ -414,6 +421,17 @@ export interface ChannelSessionSyncDeps {
   /** Optional synchronous lookup: jobId → delivery routing (to suppress local
    *  cron sessions for jobs that announce into an IM conversation). */
   resolveJobDelivery?: (jobId: string) => ScheduledTaskJobDelivery | null;
+  /**
+   * 本地 cron 会话被 reclaimLocalCronSessions 删除后通知渲染侧（发
+   * `cowork:sessions:changed`，渲染侧 loadSessions 会把死条目从侧边栏摘掉）。
+   *
+   * 可选：测试替身不实现就跳过。缺了这个回调的现场（2026-11-09 任务
+   * d8803219「儿歌分享」切到微信投递）：旧会话 c7d7c7d4 在 DB 里被删了，
+   * 但删除是主进程自己发起的、没有广播，侧边栏死条目一直挂着 ——
+   * 18:59 删的会话，19:12 用户还能看到「儿歌分享 · 11 分钟前」，
+   * 点进去 load 报 session not found，界面什么都不做。
+   */
+  notifySessionsRemoved?: (sessionIds: string[]) => void;
 }
 
 export class OpenClawChannelSessionSync {
@@ -422,6 +440,7 @@ export class OpenClawChannelSessionSync {
   private readonly getDefaultCwd: (agentId?: string) => string;
   private readonly resolveJobName: ((jobId: string) => string | null) | null;
   private readonly resolveJobDelivery: ((jobId: string) => ScheduledTaskJobDelivery | null) | null;
+  private readonly notifySessionsRemoved: ((sessionIds: string[]) => void) | null;
 
   /** In-memory cache: openclawSessionKey → local sessionId. */
   private readonly syncedSessionKeys = new Map<string, string>();
@@ -442,6 +461,7 @@ export class OpenClawChannelSessionSync {
     this.getDefaultCwd = deps.getDefaultCwd;
     this.resolveJobName = deps.resolveJobName ?? null;
     this.resolveJobDelivery = deps.resolveJobDelivery ?? null;
+    this.notifySessionsRemoved = deps.notifySessionsRemoved ?? null;
   }
 
   private updateLocalSessionCwdIfNeeded(session: CoworkSession, agentId: string): void {
@@ -1014,6 +1034,14 @@ export class OpenClawChannelSessionSync {
       { jobId, agentId, sessionIds: reclaimable },
     );
     this.coworkStore.deleteSessions(reclaimable);
+    // 删除是主进程发起的，渲染侧列表只有 `cowork:sessions:changed` 这一个刷新入口
+    //（services/cowork.ts 的 onSessionsChanged → loadSessions）——不推的话侧边栏
+    // 死条目一直挂着，点进去 load 报 not found（2026-11-09 现场，见 dep 的注释）。
+    try {
+      this.notifySessionsRemoved?.(reclaimable);
+    } catch (error) {
+      console.warn('[ChannelSessionSync] failed to notify renderer of reclaimed sessions:', error);
+    }
   }
 
   resolveOrCreateCronSession(sessionKey: string, jobSnapshot?: unknown): string | null {
@@ -1179,6 +1207,40 @@ export class OpenClawChannelSessionSync {
    * IM 会话；那里会顺手把历史上已经建出来的旧 "[定时]" 会话回收掉。
    * （原先写的是「留在侧边栏不动」—— 那条取舍已推翻，见 reclaimLocalCronSessions。）
    */
+  /**
+   * [#59/#47] 2026-10-21：标题纠正——任务名晚于会话创建时（冷缓存首建顶着
+   * jobId 前 8 位），复用路径发现标题与任务名不匹配时自动纠正。
+   * 此前标题一次写死（代码注释自认「没有第二遍会去改名」），用户改任务名后
+   * 左侧列表永远显示旧名/id 前缀。
+   */
+  updateCronSessionTitleIfNeeded(
+    sessionId: string,
+    jobId: string,
+    jobName: string | null,
+  ): void {
+    if (!jobName?.trim()) return;
+    const session = this.coworkStore.getSession(sessionId);
+    if (!session) return;
+    const currentTitle = session.title?.trim() ?? '';
+    const cronLabel = t('cronSessionPrefix');
+    const expectedTitle = `[${cronLabel}] ${jobName.trim()}`;
+    // 已经正确：不动
+    if (currentTitle === expectedTitle) return;
+    // 不是 [定时] 前缀的会话：不动（可能是用户改过名）
+    if (!currentTitle.startsWith(`[${cronLabel}]`)) return;
+    // 当前是 jobId 前缀或旧任务名：纠正为新名
+    const oldPrefix = currentTitle.slice(cronLabel.length + 3, 11); // "[定时] " 后取 8 位
+    const isJobIdPrefix = currentTitle === `[${cronLabel}] ${jobId.slice(0, 8)}`;
+    const isOldJobName = currentTitle !== expectedTitle && currentTitle.startsWith(`[${cronLabel}] `);
+    if (isJobIdPrefix || isOldJobName) {
+      this.coworkStore.updateSession(sessionId, { title: expectedTitle });
+      console.log(
+        '[ChannelSessionSync] corrected cron session title:',
+        { sessionId, jobId, from: currentTitle, to: expectedTitle },
+      );
+    }
+  }
+
   findExistingCronSessionId(sessionKey: string): string | null {
     const cronKey = parseOpenClawCronSessionKey(sessionKey);
     if (!cronKey) return null;
@@ -1200,34 +1262,59 @@ export class OpenClawChannelSessionSync {
   }
 
   /**
-   * 按 jobId 找该任务**当前那条本地会话**（没有则 null）。
+   * 按 jobId 找该任务**当前那条会话**（没有则 null）。
    *
    * 与 findExistingCronSessionId 的差别只在入参：那条要一个
    * `agent:<id>:cron:<jobId>` 形态的 sessionKey（调用方都在处理 cron 事件，手上
-   * 就有），这条只吃 jobId —— 给**没有 sessionKey 可用**的出口用。目前唯一的调用方是
-   * OpenClawRuntimeAdapter.surfaceCronRateLimitRetriesExhausted：限流重试额度用尽是
-   * CronJobService 的账本说了算的（它按 jobId 记账），那一刻没有任何 run 上下文。
-   *
-   * 口径与 findExistingCronSessionId 保持一致：播报到 IM 的 job 一律返回 null
-   *（理由见那条的说明）—— 这类任务的失败提示该走 IM 自己的投递链路，不在本地
-   *「[定时]」会话里另开一处说法。
+   * 就有），这条只吃 jobId —— 给**没有 sessionKey 可用**的出口用（限流重试用尽、
+   * 超时重试用尽、重启打断对账）。
    *
    * 只读不建：找不到就返回 null，绝不顺手 resolveOrCreate —— 这个出口的语义是
    *「往已有会话里补一条说明」，没有会话可补时静默跳过，不该因为一条提示凭空造出一个
-   * 会话来。也刻意不写 syncedSessionKeys 缓存：额度用尽只结算一次（见 CronJobService
-   * 的 countedRunAtMs），一次任务运行最多走到这里一次，没有热路径可言。
+   * 会话来。也刻意不写 syncedSessionKeys 缓存：这些出口每次任务运行最多走到一次，
+   * 没有热路径可言。
+   *
+   * ⚠️ **IM 播报型任务也必须能定位到会话**（2026-11-11 本机现场定案）。这里原先
+   * 有一句 `if (this.cronJobAnnouncesToIm(jobId)) return null;`，理由抄的是
+   * findExistingCronSessionId 那条：「这类任务的失败提示该走 IM 自己的投递链路，
+   * 不在本地 "[定时]" 会话里另开一处说法」。但那条理由只对「给 job 另建一个本地
+   * [定时] 壳」成立，对 **attributed 会话**恰恰相反 —— 播报型任务的结果本身就落在
+   * IM 会话里（`attributed_task_id` 列），那条会话就是用户在左侧列表里盯着的那一行。
+   * 返回 null 之后 reconcile 闸① 直接早退，一个字都落不进去：
+   *
+   *   17:50:53 引擎把这一轮判成 error（`cron: job interrupted by gateway restart`）→
+   *   `[CronRunStatus] interrupted-run reconcile: no local session for the job; skipping`
+   *   → 会话 26c9acfb 停在 completed、左侧无红叉、会话里也没有任何报错条。
+   *
+   * 而且运行历史弹窗走的是另一条路（OpenClawRuntimeAdapter.resolveLocalSessionIdForCronJob
+   * 直接查 scheduled_task_id → attributed_task_id，没有这层 announce 判断），
+   * 于是同一个 job 弹窗能拿到会话、列表拿不到 —— 两条路口径分叉。
+   *
+   * 现在改成「scheduled_task_id 落空后回落 attributed_task_id」，与弹窗那条同序。
+   * 仍然只读不建，不会给播报型任务凭空造出本地 [定时] 壳。
+   *
+   * 注意与 resolveOrCreateCronSession / findExistingCronSessionId 的区别：那两条是
+   * **给 run 找落点**（会新建、要服从投递路由），announce 型必须让位给 IM 会话；
+   * 本条只**读**已存在的归属，两类都要认。
    */
   findCronSessionIdByJobId(jobId: string): string | null {
     const normalizedJobId = jobId.trim();
     if (!normalizedJobId) return null;
-    if (this.cronJobAnnouncesToIm(normalizedJobId)) return null;
 
     const persistedSessionId = typeof this.coworkStore.getSessionIdByScheduledTaskId === 'function'
       ? this.coworkStore.getSessionIdByScheduledTaskId(normalizedJobId, DEFAULT_MANAGED_AGENT_ID)
       : null;
-    if (!persistedSessionId) return null;
-    if (!this.coworkStore.getSession(persistedSessionId, 0)) return null;
-    return persistedSessionId;
+    if (persistedSessionId && this.coworkStore.getSession(persistedSessionId, 0)) {
+      return persistedSessionId;
+    }
+
+    // IM 播报型任务：结果落在 attributed 会话里，那条就是用户盯着的行。
+    const attributedSessionId = typeof this.coworkStore.getSessionIdByAttributedTaskId === 'function'
+      ? this.coworkStore.getSessionIdByAttributedTaskId(normalizedJobId)
+      : null;
+    if (!attributedSessionId) return null;
+    if (!this.coworkStore.getSession(attributedSessionId, 0)) return null;
+    return attributedSessionId;
   }
 
   clearCache(): void {

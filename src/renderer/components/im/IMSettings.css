@@ -1,52 +1,221 @@
-.im-settings-layout {
+.im-settings-container {
   container: im-settings / inline-size;
+}
+
+.im-settings-layout {
   display: grid;
-  grid-template-columns: 11rem minmax(0, 1fr);
-  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-columns: 161px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  gap: 24px;
 }
 
 .im-settings-platform-list {
   grid-column: 1;
-  grid-row: 1 / -1;
+  grid-row: 1;
+  grid-auto-rows: 44px;
+  gap: 8px;
 }
 
 .im-settings-content {
   grid-column: 2;
-  grid-row: 1 / -1;
+  grid-row: 1;
+  width: 100%;
 }
 
-@container im-settings (max-width: 40rem) {
+.im-settings-platform-item {
+  height: 44px;
+  padding: 10px;
+  border-radius: 11px;
+}
+
+.im-settings-platform-item[data-active='true'] {
+  border-color: #2a4afc;
+  background: #e3e7fc;
+}
+
+.im-settings-platform-icon {
+  width: 24px;
+  height: 24px;
+  margin-right: 10px;
+}
+
+.im-settings-content > .im-settings-header {
+  min-height: 44px;
+  gap: 8px;
+  padding-bottom: 16px;
+}
+
+.im-settings-header-controls {
+  gap: 10px;
+}
+
+.im-settings-header-controls > .im-settings-header-actions {
+  gap: 10px;
+}
+
+.im-settings-action {
+  height: 28px;
+  gap: 5px;
+  padding: 2px 12px;
+  border-radius: 5px;
+}
+
+.im-settings-action > svg {
+  width: 16px;
+  height: 16px;
+}
+
+.im-settings-toggle,
+.im-settings-layout :is(button, span, div)[class*='rounded-full'][class*='transition-colors'][class*='w-9'],
+.im-settings-layout :is(button, span, div)[class*='rounded-full'][class*='transition-colors'][class*='w-7'],
+.im-settings-layout :is(button, span, div)[class*='rounded-full'][class*='transition-colors'][class*='w-10'] {
+  display: inline-flex !important;
+  width: 26px !important;
+  height: 16px !important;
+  flex: 0 0 26px !important;
+  align-items: center !important;
+  padding: 1px !important;
+  border: 0 !important;
+  border-radius: 9999px !important;
+  box-shadow: none !important;
+  transition: background-color 160ms ease !important;
+}
+
+.im-settings-toggle,
+.im-settings-toggle[class~='bg-primary'],
+.im-settings-layout [class~='bg-primary'][class*='rounded-full'],
+.im-settings-layout [class~='bg-green-500'][class*='rounded-full'],
+.im-settings-layout [class~='bg-yellow-500'][class*='rounded-full'] {
+  background: #181818 !important;
+}
+
+.im-settings-toggle[class~='bg-gray-300'],
+.im-settings-layout [class~='bg-gray-300'][class*='rounded-full'],
+.im-settings-layout [class~='bg-gray-400'][class*='rounded-full'],
+.im-settings-layout [class~='bg-border'][class*='rounded-full'] {
+  background: #dedede !important;
+}
+
+.im-settings-toggle-thumb,
+.im-settings-layout :is(button, span, div)[class*='rounded-full'][class*='transition-colors'][class*='w-9'] > :is(span, div)[class*='rounded-full'],
+.im-settings-layout :is(button, span, div)[class*='rounded-full'][class*='transition-colors'][class*='w-7'] > :is(span, div)[class*='rounded-full'],
+.im-settings-layout :is(button, span, div)[class*='rounded-full'][class*='transition-colors'][class*='w-10'] > :is(span, div)[class*='rounded-full'] {
+  width: 12px !important;
+  height: 12px !important;
+  flex: 0 0 12px !important;
+  border-radius: 9999px !important;
+  background: #ffffff !important;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03), 0 1px 6px -1px rgba(0, 0, 0, 0.02) !important;
+}
+
+.im-settings-toggle-thumb[class*='translate-x-3'],
+.im-settings-layout .im-settings-toggle-thumb[class*='translate-x-4'],
+.im-settings-layout .im-settings-toggle-thumb[class*='translate-x-5'],
+.im-settings-layout [class*='translate-x-3'][class*='rounded-full'],
+.im-settings-layout [class*='translate-x-4'][class*='rounded-full'],
+.im-settings-layout [class*='translate-x-5'][class*='rounded-full'] {
+  transform: translateX(12px) !important;
+}
+
+.im-settings-toggle-thumb[class*='translate-x-0'],
+.im-settings-layout [class*='translate-x-0'][class*='rounded-full'] {
+  transform: translateX(0) !important;
+}
+
+.im-settings-account-card {
+  width: 100%;
+  border-radius: 10px;
+  box-shadow: none;
+}
+
+.im-settings-field-row {
+  min-height: 44px;
+  border-radius: 6px;
+}
+
+.im-settings-footer {
+  column-gap: 12px;
+}
+
+.im-settings-footer > :not([hidden]) ~ :not([hidden]) {
+  margin-left: 0;
+}
+
+.im-settings-footer-button {
+  width: 60px;
+  height: 40px;
+  flex: 0 0 60px;
+  padding: 0 16px;
+  border-radius: 12px;
+  white-space: nowrap;
+}
+
+.dark .im-settings-platform-item[data-active='true'] {
+  border-color: var(--lobster-primary);
+  background: var(--lobster-primary-muted);
+}
+
+@container im-settings (max-width: 540px) {
+  .im-settings-layout {
+    position: relative;
+    grid-template-columns: 44px minmax(0, 1fr);
+  }
+
+  .im-settings-layout::after {
+    content: '';
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 56px;
+    width: 1px;
+    background: #eaebef;
+    pointer-events: none;
+  }
+
   .im-settings-layout > .im-settings-platform-list {
-    grid-column: 1 / -1;
+    grid-column: 1;
     grid-row: 1;
-    grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr));
-    gap: 0.5rem;
-    border-right-width: 0;
-    border-bottom-width: 1px;
-    padding-right: 0;
-    padding-bottom: 0.75rem;
+    grid-template-columns: 44px;
+    grid-auto-rows: 44px;
+    gap: 8px;
   }
 
   .im-settings-layout > .im-settings-content {
-    grid-column: 1 / -1;
-    grid-row: 2;
-    padding-left: 0;
-    padding-right: 0;
+    grid-column: 2;
+    grid-row: 1;
   }
 
-  .im-settings-content > .im-settings-header {
-    flex-direction: column;
-    align-items: stretch;
-  }
-
-  .im-settings-header > .im-settings-header-actions {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    align-items: stretch;
-    margin-left: 0;
-  }
-
-  .im-settings-header-actions > button {
+  .im-settings-platform-item {
+    width: 44px;
     justify-content: center;
+    padding: 10px;
+  }
+
+  .im-settings-platform-icon {
+    margin-right: 0;
+  }
+
+  .im-settings-platform-label {
+    display: none;
+  }
+
+  .im-settings-header-controls > .im-settings-header-actions {
+    display: flex;
+    gap: 10px;
+  }
+
+  .im-settings-header-controls .im-settings-header-actions .im-settings-action {
+    width: 20px;
+    height: 20px;
+    justify-content: center;
+    padding: 2px;
+  }
+
+  .im-settings-action-tooltip {
+    display: flex;
+  }
+
+  .im-settings-action-label {
+    display: none;
   }
 }

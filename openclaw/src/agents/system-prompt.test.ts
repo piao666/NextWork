@@ -412,6 +412,19 @@ describe("buildAgentSystemPrompt", () => {
     expect(prompt).toContain("Directives stripped before render");
   });
 
+  it("restricts file delivery to files produced in the current turn", () => {
+    // 2026-11-10 跨轮交付串号回归：模型曾把上一轮的交付行（文件链接/MEDIA
+    // 指令）原样模仿进新回复，旧产物卡片跟着出现在最新轮次里。钉住这条
+    // 指令不被上游合并或重构静默冲掉。
+    const prompt = buildAgentSystemPrompt({
+      workspaceDir: "/tmp/openclaw",
+    });
+
+    expect(prompt).toContain(
+      "Attach only files produced this turn",
+    );
+  });
+
   it("teaches structured speech fields for message-tool-only replies", () => {
     const prompt = buildAgentSystemPrompt({
       workspaceDir: "/tmp/openclaw",

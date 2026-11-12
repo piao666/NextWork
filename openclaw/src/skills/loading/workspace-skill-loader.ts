@@ -13,13 +13,17 @@ import { createSubsystemLogger } from "../../logging/subsystem.js";
 import { shouldRejectHardlinkedPluginFiles } from "../../plugins/hardlink-policy.js";
 import type { PluginMetadataSnapshot } from "../../plugins/plugin-metadata-snapshot.types.js";
 import { normalizeAgentId } from "../../routing/session-key.js";
+import { resolvePathProbeSignature } from "../../shared/config-eval.js";
 import { CONFIG_DIR, resolveUserPath } from "../../utils.js";
 import {
   isSessionSkillEnabled,
   resolveEffectiveAgentSkillFilter,
 } from "../discovery/agent-filter.js";
 import { normalizeSkillFilter } from "../discovery/filter.js";
-import { getSkillsSnapshotVersion } from "../runtime/refresh-state.js";
+import {
+  getSkillsChangeGeneration,
+  getSkillsSnapshotVersion,
+} from "../runtime/refresh-state.js";
 import { mergeRemoteNodeSkillEntries } from "../runtime/remote-skills.js";
 import { fingerprintSkillSnapshotConfig } from "../runtime/snapshot-config-fingerprint.js";
 import type {
@@ -65,9 +69,42 @@ const SKILL_SOURCE_ORIGIN_RELATIVE_PATH = path.join(".openclaw", "source-origin.
 const MAX_SKILL_SOURCE_ORIGIN_BYTES = 16 * 1024;
 const SKILL_RUNTIME_METADATA_FILE = "openclaw.skill.json";
 const MAX_SKILL_RUNTIME_METADATA_BYTES = 64 * 1024;
-const MAX_SKILL_ENTRY_CACHE_SIZE = 64;
+// 64 covered single-agent deployments; agent fleets (2026-11-10: ~250 distilled
+// twins) each resolve a distinct workspace and FIFO-pruned at 64, so every fleet
+// iteration re-scanned every workspace from disk. 256 keeps the fleet resident
+// while twin workspaces hold few entries each.
+const MAX_SKILL_ENTRY_CACHE_SIZE = 256;
 const skillEntryCache = new Map<string, SkillEntry[]>();
 const reportedSkillCollisions = new Map<string, true>();
+// Shared-source record cache. loadSkillEntries re-reads every shared skill
+// source (bundled/managed/extra dirs — hundreds of file reads) for each
+// distinct workspace, because its cache key is workspace-scoped. Records for a
+// given (dir, source, limits, symlink targets) are identical across workspaces
+// until skills change, so they are keyed by the skills-change generation here
+// and reused fleet-wide. Bounded at 1024 keys (dirs per generation, not skills).
+const MAX_SKILL_SOURCE_RECORD_CACHE_SIZE = 1024;
+const skillSourceRecordCache = new Map<string, LoadedSkillRecord[]>();
+// Per-record entry resolution memo (invocation policy + manifest metadata).
+// resolveSkillEntryMetadata stats and reads the openclaw.skill.json sidecar for
+// every skill on every entries-cache miss; with shared records the resolution
+// is identical, so memo it by record identity.
+type SkillEntryResolution = {
+  invocation: ReturnType<typeof resolveSkillInvocationPolicy>;
+  metadata: OpenClawSkillMetadata | undefined;
+};
+const skillEntryResolutionCache = new WeakMap<LoadedSkillRecord, SkillEntryResolution>();
+
+// Bounded skill-name summary for per-call filter debug lines: the full join
+// produced multi-KB lines on every fleet iteration (~9k lines/day in the
+// 2026-11-10 diagnostics bundle).
+function summarizeSkillNames(names: readonly string[]): string {
+  const total = names.length;
+  if (total === 0) {
+    return "(none)";
+  }
+  const head = names.slice(0, 8).join(", ");
+  return total > 8 ? `${head} … +${total - 8} more (total ${total})` : `${head} (total ${total})`;
+}
 
 type LoadedSkillRecord = {
   skill: Skill;
@@ -182,15 +219,22 @@ function filterSkillEntries(
   skillFilter?: string[],
   skillOverrides?: Readonly<Record<string, boolean>>,
   eligibility?: SkillEligibilityContext,
+  context?: string,
 ): SkillEntry[] {
   const bundledAllowlist = resolveBundledAllowlist(config);
+  // One PATH stat per filter pass: without the shared signature every skill's
+  // binary probe re-scans PATH, and a 250-workspace fleet froze the event loop
+  // (2026-11-10 cron tick 19:00 → 19:03).
+  const pathProbeSignature = resolvePathProbeSignature();
   let filtered = entries.filter((entry) =>
-    shouldIncludeSkill({ entry, config, bundledAllowlist, eligibility }),
+    shouldIncludeSkill({ entry, config, bundledAllowlist, eligibility, pathProbeSignature }),
   );
   if (skillFilter !== undefined || skillOverrides !== undefined) {
     const normalized = normalizeSkillFilter(skillFilter) ?? [];
     const label = normalized.length > 0 ? normalized.join(", ") : "(none)";
-    skillsLogger.debug(`Applying skill filter: ${label}`);
+    skillsLogger.debug(
+      `Applying skill filter: ${label}${context ? ` (${context})` : ""}`,
+    );
     const resolvedFilter = skillFilter === undefined ? undefined : normalized;
     filtered = filtered.filter((entry) =>
       isSessionSkillEnabled(
@@ -201,7 +245,7 @@ function filterSkillEntries(
       ),
     );
     skillsLogger.debug(
-      `After skill filter: ${filtered.map((entry) => entry.skill.name).join(", ") || "(none)"}`,
+      `After skill filter: ${summarizeSkillNames(filtered.map((entry) => entry.skill.name))}`,
     );
   }
   return filtered;
@@ -401,6 +445,69 @@ function loadGeneratedPluginSkillRecords(params: {
   return loadedSkills;
 }
 
+function resolveSkillSourceRecordsCached(params: {
+  dir: string;
+  source: string;
+  rejectHardlinks?: boolean;
+  limits: ResolvedSkillDiscoveryLimits;
+  allowedSymlinkTargetRealPaths: readonly string[];
+}): LoadedSkillRecord[] {
+  const rejectHardlinks =
+    params.rejectHardlinks ??
+    shouldRejectHardlinkedPluginFiles({
+      origin:
+        resolveSkillTelemetrySourceValue(params.source) === "bundled" ? "bundled" : "workspace",
+      rootDir: params.dir,
+    });
+  const cacheKey = JSON.stringify([
+    "skill-source-records",
+    params.dir,
+    params.source,
+    rejectHardlinks,
+    params.limits,
+    params.allowedSymlinkTargetRealPaths,
+    getSkillsChangeGeneration(),
+  ]);
+  const cached = skillSourceRecordCache.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
+  const records = loadDiscoveredSkillRecords({
+    dir: params.dir,
+    source: params.source,
+    limits: params.limits,
+    allowedSymlinkTargetRealPaths: params.allowedSymlinkTargetRealPaths,
+    rejectHardlinks,
+  });
+  skillSourceRecordCache.set(cacheKey, records);
+  pruneMapToMaxSize(skillSourceRecordCache, MAX_SKILL_SOURCE_RECORD_CACHE_SIZE);
+  return records;
+}
+
+function resolveGeneratedPluginSkillRecordsCached(params: {
+  pluginSkillsDir: string;
+  pluginSkillRoots: readonly PluginSkillRoot[];
+  source: string;
+  limits: ResolvedSkillDiscoveryLimits;
+}): LoadedSkillRecord[] {
+  const cacheKey = JSON.stringify([
+    "generated-plugin-records",
+    params.pluginSkillsDir,
+    params.pluginSkillRoots.map((root) => [root.dir, root.rejectHardlinks === true]),
+    params.source,
+    params.limits,
+    getSkillsChangeGeneration(),
+  ]);
+  const cached = skillSourceRecordCache.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
+  const records = loadGeneratedPluginSkillRecords(params);
+  skillSourceRecordCache.set(cacheKey, records);
+  pruneMapToMaxSize(skillSourceRecordCache, MAX_SKILL_SOURCE_RECORD_CACHE_SIZE);
+  return records;
+}
+
 function loadSkillEntries(
   workspaceDir: string,
   opts?: {
@@ -448,22 +555,17 @@ function loadSkillEntries(
 
   const limits = resolveSkillDiscoveryLimits(opts?.config);
   const allowedSymlinkTargetRealPaths = resolveAllowedSkillSymlinkTargetRealPaths(opts?.config);
+  // Records for shared skill sources are cached fleet-wide (keyed by the
+  // skills-change generation); only this closure is workspace-scoped.
   const loadSkills = (params: {
     dir: string;
     source: string;
     rejectHardlinks?: boolean;
   }): LoadedSkillRecord[] =>
-    loadDiscoveredSkillRecords({
+    resolveSkillSourceRecordsCached({
       ...params,
       limits,
       allowedSymlinkTargetRealPaths,
-      rejectHardlinks:
-        params.rejectHardlinks ??
-        shouldRejectHardlinkedPluginFiles({
-          origin:
-            resolveSkillTelemetrySourceValue(params.source) === "bundled" ? "bundled" : "workspace",
-          rootDir: params.dir,
-        }),
     });
   const managedSkillsDir = opts?.managedSkillsDir ?? path.join(CONFIG_DIR, "skills");
   const bundledSkillsDir = workspaceOnly
@@ -504,7 +606,7 @@ function loadSkillEntries(
         rejectHardlinks: root.rejectHardlinks,
       }),
     ),
-    ...loadGeneratedPluginSkillRecords({
+    ...resolveGeneratedPluginSkillRecordsCached({
       pluginSkillsDir,
       pluginSkillRoots,
       source: "openclaw-extra",
@@ -565,8 +667,9 @@ function loadSkillEntries(
     .toSorted((a, b) => a.skill.name.localeCompare(b.skill.name, "en"))
     .map((record) => {
       const skill = record.skill;
+      const cachedFrontmatter = record.frontmatter;
       const frontmatter =
-        record.frontmatter ??
+        cachedFrontmatter ??
         readSkillFrontmatterSafe({
           rootDir: skill.baseDir,
           filePath: skill.filePath,
@@ -574,16 +677,30 @@ function loadSkillEntries(
           rejectHardlinks: record.rejectHardlinks,
         }) ??
         ({} as ParsedSkillFrontmatter);
-      const invocation = resolveSkillInvocationPolicy(frontmatter);
+      // Shared records (source cache) resolve identical invocation/metadata;
+      // memo by record identity so entries-cache misses stop re-reading the
+      // openclaw.skill.json sidecar for every skill on every workspace pass.
+      let resolution = cachedFrontmatter
+        ? skillEntryResolutionCache.get(record)
+        : undefined;
+      if (!resolution) {
+        resolution = {
+          invocation: resolveSkillInvocationPolicy(frontmatter),
+          metadata: resolveSkillEntryMetadata({ frontmatter, skillDir: skill.baseDir }),
+        };
+        if (cachedFrontmatter) {
+          skillEntryResolutionCache.set(record, resolution);
+        }
+      }
       const entry: SkillEntry = {
         skill,
         frontmatter,
-        metadata: resolveSkillEntryMetadata({ frontmatter, skillDir: skill.baseDir }),
-        invocation,
+        metadata: resolution.metadata,
+        invocation: resolution.invocation,
         exposure: {
           includeInRuntimeRegistry: true,
-          includeInAvailableSkillsPrompt: !invocation.disableModelInvocation,
-          userInvocable: invocation.userInvocable ?? true,
+          includeInAvailableSkillsPrompt: !resolution.invocation.disableModelInvocation,
+          userInvocable: resolution.invocation.userInvocable ?? true,
         },
       };
       if (record.syncSourceDir !== undefined) {
@@ -614,6 +731,13 @@ function resolveEffectiveWorkspaceSkillFilter(opts?: {
   return resolveEffectiveAgentSkillFilter(opts.config, opts.agentId);
 }
 
+function describeSkillLoadContext(
+  workspaceDir: string,
+  agentId?: string,
+): string {
+  return `workspace=${compactSkillPath(workspaceDir)}${agentId ? ` agent=${agentId}` : ""}`;
+}
+
 export function resolveWorkspaceSkillPromptEntries(
   workspaceDir: string,
   opts?: {
@@ -642,6 +766,7 @@ export function resolveWorkspaceSkillPromptEntries(
       skillFilter,
       opts?.skillOverrides,
       opts?.eligibility,
+      describeSkillLoadContext(workspaceDir, opts?.agentId),
     ),
     skillFilter,
   };
@@ -669,6 +794,7 @@ export function loadWorkspaceSkills(
     effectiveSkillFilter,
     opts?.skillOverrides,
     opts?.eligibility,
+    describeSkillLoadContext(workspaceDir, opts?.agentId),
   );
 }
 
@@ -705,6 +831,7 @@ export function loadMergedWorkspaceSkills(
     effectiveSkillFilter,
     params.skillOverrides,
     params.eligibility,
+    describeSkillLoadContext(agentWorkspaceDir, params.agentId),
   );
 }
 
@@ -732,6 +859,7 @@ export function loadVisibleSkills(
     effectiveSkillFilter,
     opts?.skillOverrides,
     opts?.eligibility,
+    describeSkillLoadContext(workspaceDir, opts?.agentId),
   );
 }
 

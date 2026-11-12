@@ -393,6 +393,42 @@ describe('OpenClawConfigSync runtime config output', () => {
       expect(sync.sync('unchanged-models')).toMatchObject({ ok: true, changed: false });
     });
 
+    test('preserves the channels section across a logout (model-less) sync', async () => {
+      const sync = await createSync();
+      sync.sync('initial-model-policy');
+      // Simulate a previously IM-synced channels section on disk (written by an
+      // earlier im-config-change full sync while a model was configured).
+      const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      const channels = {
+        'dingtalk-connector': {
+          accounts: {
+            bfefa552: {
+              enabled: true,
+              name: '波西',
+              clientId: 'ding2imzl6phzfswqfvl',
+              clientSecret: '${LOBSTER_DINGTALK_CLIENT_SECRET}',
+              dmPolicy: 'open',
+            },
+          },
+        },
+      };
+      config.channels = channels;
+      fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
+      const apiConfig = mockRuntimeState.rawApiConfig.config;
+      mockRuntimeState.rawApiConfig.config = null;
+
+      // 2026-11-09 incident: the minimal (logout) sync dropped `channels`, the
+      // post-logout gateway restart left the dingtalk account unconfigured, and
+      // every cron delivery failed with "Invalid DingtalkConfig: clientId is
+      // required" until a full re-sync + restart happened to line up.
+      expect(sync.sync('logout')).toMatchObject({ ok: true, changed: true });
+      const minimal = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      expect(minimal.channels).toEqual(channels);
+
+      mockRuntimeState.rawApiConfig.config = apiConfig;
+      expect(sync.sync('model-recovered')).toMatchObject({ ok: true, changed: true });
+    });
+
     test('repairs a missing migration marker but ignores write-version metadata', async () => {
       const sync = await createSync();
       sync.sync('initial-model-policy');
@@ -621,6 +657,42 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(config.agents.defaults.modelSelectionScope).toBe('session');
     expect(config.agents.defaults.cwd).toBe(path.resolve(mainAgentWorkingDirectory));
     expect(mainEntry.cwd).toBe(path.resolve(mainAgentWorkingDirectory));
+  });
+
+  // 2026-11-09 fengyan 机（dev 包 + 未含 runRetentionDays 补丁的旧 schema runtime）：
+  // config sync 无条件写 cron.runRetentionDays ⇒ 引擎 config 校验 exit 78
+  // 「Unrecognized key: runRetentionDays」⇒ 界面「引擎配置无效，网关启动已停止」，
+  // 一键修复无效（重建的 openclaw.json 下次 sync 又把键写回去）。回归锁：键只下发给
+  // gateway-bundle.mjs 里真的带这个 schema 字面量的 runtime；探测不到一律不发（fail
+  // closed——宁可回退引擎默认 7 天保留，也不能把网关打死）。
+  test('gates cron.runRetentionDays on the runtime bundle capability', async () => {
+    const makeEngineManagerMock = (runtimeRoot: string) => ({
+      getConfigPath: () => configPath,
+      getGatewayToken: () => 'gateway-token',
+      getStateDir: () => stateDir,
+      getBaseDir: () => tmpDir,
+      getRuntimeRoot: () => runtimeRoot,
+    });
+
+    // 旧 runtime：bundle 里没有该字面量（zod schema 不认这个键）→ 不发键。
+    const oldRoot = fs.mkdtempSync(path.join(tmpDir, 'engine-root-old-'));
+    fs.writeFileSync(path.join(oldRoot, 'gateway-bundle.mjs'), '// fake old-runtime bundle\n');
+    const oldSync = await createSync({ engineManager: makeEngineManagerMock(oldRoot) as never });
+    expect(oldSync.sync('old-runtime-retention-gate')).toMatchObject({ ok: true });
+    const oldConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    expect(oldConfig.cron.runRetentionDays).toBeUndefined();
+    expect(oldConfig.cron.sessionRetention).toBe('7d');
+
+    // 新 runtime：bundle 含 zod schema 的键字面量 → 发 90 天（2026-10-16 事故口径）。
+    const newRoot = fs.mkdtempSync(path.join(tmpDir, 'engine-root-new-'));
+    fs.writeFileSync(
+      path.join(newRoot, 'gateway-bundle.mjs'),
+      '// fake patched runtime bundle\nrunRetentionDays: z.number().min(0).optional()\n',
+    );
+    const newSync = await createSync({ engineManager: makeEngineManagerMock(newRoot) as never });
+    expect(newSync.sync('new-runtime-retention-gate')).toMatchObject({ ok: true, changed: true });
+    const newConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    expect(newConfig.cron.runRetentionDays).toBe(90);
   });
 
   test('omits retired OpenClaw model pricing config', async () => {
@@ -1395,6 +1467,58 @@ describe('OpenClawConfigSync runtime config output', () => {
         },
       },
     }));
+  });
+
+  // 1106 思维链泄漏修复：kimi-k2.5 / kimi-k2.6（lobsterai 本地 proxy 路）无服务端
+  // thinkingConfig / runtime profile 时必须带 reasoning_effort 兜底总闸，否则引擎
+  // supportsReasoningEffort 因 usesExplicitProxyLikeEndpoint 默认 false，thinking 档位
+  // 意图被静默丢弃，kimi 推理模型偶发把英文思维链写进 content（线上会话 2b613a48）。
+  test('writes reasoning_effort compat fallback for lobsterai kimi reasoning models', async () => {
+    mockRuntimeState.proxyPort = 56646;
+    mockRuntimeState.serverModels = [
+      { modelId: 'kimi-k2.6', supportsImage: false },
+      { modelId: 'kimi-k2.6-inhouse-ZhiYun', supportsImage: true },
+      { modelId: 'glm-5.3', supportsImage: false },
+    ];
+    mockRuntimeState.rawApiConfig = {
+      config: {
+        baseURL: 'https://lobsterai-server.youdao.com/api/proxy/v1',
+        apiKey: 'access-token',
+        model: 'kimi-k2.5',
+        apiType: 'openai',
+      },
+      providerMetadata: {
+        providerName: 'lobsterai-server',
+        codingPlanEnabled: false,
+        supportsImage: false,
+        modelName: 'Kimi K2.5',
+      },
+    };
+
+    const sync = await createSync();
+
+    const result = sync.sync('kimi-reasoning-effort-compat');
+    expect(result.ok).toBe(true);
+
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    const models = config.models.providers['lobsterai-server'].models as Array<{
+      id: string;
+      compat?: Record<string, unknown>;
+    }>;
+    // 实测值域（newapi 直连 1106：kimi-k2.5/k2.6/k3 × 四档全部 200 且分离正确）。
+    expect(models.find((model) => model.id === 'kimi-k2.5')?.compat).toEqual({
+      supportsReasoningEffort: true,
+      supportedReasoningEfforts: ['minimal', 'low', 'medium', 'high'],
+    });
+    // 同族 kimi-k2.6 同样兜底；未实测的 inhouse 变体与 kimi-k3（走 runtime profile）
+    // 不扩面。
+    expect(models.find((model) => model.id === 'kimi-k2.6')?.compat).toEqual({
+      supportsReasoningEffort: true,
+      supportedReasoningEfforts: ['minimal', 'low', 'medium', 'high'],
+    });
+    expect(models.find((model) => model.id === 'kimi-k2.6-inhouse-ZhiYun')?.compat).toBeUndefined();
+    // 非 kimi 模型不扩面（effort 值域未知）。
+    expect(models.find((model) => model.id === 'glm-5.3')?.compat).toBeUndefined();
   });
 
   test('writes Claude OpenAI-compatible explicit cache params when server metadata is not loaded', async () => {
@@ -3388,6 +3512,86 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(env.LOBSTER_NIM_TOKEN_1).toBe('work-token');
   });
 
+  // BUG-012（2026-11-03 定案）：sync() 按「主凭证已填」准入账号并写 ${VAR} 占位符，
+  // secret 没填的账号照样带占位符。collectSecretEnvVars 若注入空串/缺键，引擎
+  // resolveEnvRefs 的 isNonEmptyString 把空串与缺失同罪，都抛 SECRET_REF_NOT_FOUND
+  // → 整个网关 secrets 装配降级（线上 10-27 起每天 09:50 失败的根因）。空 secret
+  // 一律落 'unconfigured' 哨兵（POPO token 兜底的同款），slot 对齐保持不变。
+  test('injects the unconfigured sentinel for empty channel secrets instead of empty strings', async () => {
+    const sync = await createSync({
+      getDingTalkInstances: () => [
+        {
+          enabled: true,
+          clientId: 'ding-a',
+          clientSecret: '',
+          instanceId: 'aaaaaaaa-0000-0000-0000-000000000001',
+          instanceName: 'Ding A',
+        },
+        {
+          enabled: true,
+          clientId: 'ding-b',
+          clientSecret: 'ding-secret-b',
+          instanceId: 'bbbbbbbb-0000-0000-0000-000000000002',
+          instanceName: 'Ding B',
+        },
+      ],
+      getFeishuInstances: () => [{
+        enabled: true,
+        appId: 'feishu-a',
+        appSecret: '',
+        instanceId: 'cccccccc-0000-0000-0000-000000000003',
+        instanceName: 'Feishu A',
+      }],
+      getQQInstances: () => [{
+        enabled: true,
+        appId: 'qq-a',
+        appSecret: '',
+        instanceId: 'dddddddd-0000-0000-0000-000000000004',
+        instanceName: 'QQ A',
+      }],
+      getWecomInstances: () => [{
+        enabled: true,
+        botId: 'wecom-a',
+        secret: '',
+        instanceId: 'eeeeeeee-0000-0000-0000-000000000005',
+        instanceName: 'Wecom A',
+      }],
+      getPopoInstances: () => [{
+        enabled: true,
+        appKey: 'popo-a',
+        appSecret: '',
+        token: '',
+        instanceId: 'ffffffff-0000-0000-0000-000000000006',
+        instanceName: 'Popo A',
+      }],
+      getEmailOpenClawConfig: () => ({
+        instances: [{
+          instanceId: 'email-work',
+          instanceName: 'Work Email',
+          enabled: true,
+          transport: 'imap',
+          email: 'user@example.com',
+          password: '',
+          agentId: 'main',
+        }],
+      }),
+    });
+
+    const env = sync.collectSecretEnvVars();
+
+    // 空 secret 落哨兵，不再是空串（空串=引擎判 SECRET_REF_NOT_FOUND）。
+    expect(env.LOBSTER_DINGTALK_CLIENT_SECRET).toBe('unconfigured');
+    expect(env.LOBSTER_FEISHU_APP_SECRET).toBe('unconfigured');
+    expect(env.LOBSTER_QQ_CLIENT_SECRET).toBe('unconfigured');
+    expect(env.LOBSTER_WECOM_SECRET).toBe('unconfigured');
+    expect(env.LOBSTER_POPO_APP_SECRET).toBe('unconfigured');
+    expect(env.LOBSTER_POPO_TOKEN).toBe('unconfigured');
+    // Email：sync 对 enabled+email 的 imap 实例无条件写占位符，env 侧必须同构注键。
+    expect(env.LOBSTER_EMAIL_WORK_PASSWORD).toBe('unconfigured');
+    // slot 对齐不动：第二个账号的 secret 仍然落在 _1，不被空 secret 顶掉。
+    expect(env.LOBSTER_DINGTALK_CLIENT_SECRET_1).toBe('ding-secret-b');
+  });
+
   // 云平台 Agent-CLI(nextclaw):4 个变量只被引擎内的 CLI 现读,引擎自身不消费,
   // 因此刻意不写进 openclaw.json 的 ${VAR} 占位符 —— token 轮换不会触发引擎重启。
   test('injects the managed nextclaw Agent-CLI credentials into the engine env', async () => {
@@ -3557,21 +3761,15 @@ describe('OpenClawConfigSync runtime config output', () => {
   // the model passed self-invented `taskName`s instead of an `agentId`. The
   // delegation prompt never said the id was mandatory. Pin the clause so it
   // cannot be quietly dropped while trimming this section against the 20k budget.
-  //
-  // 【2026-11-02】委派节已停推（根因：它把技能调用送进 subagent 会话，而工坊扫描
-  // 硬排除 subagent 会话——技能被用了却永远扫不出提案，取证见
-  // docs/2026-11-01-subagent与工坊扫描的结构性冲突-根因与方案讨论稿.md）。
-  // 断言随之反转：钉「节不再落盘」，防止有人只看到 10-28 那段事故注释就把这行
-  // push 悄悄加回来。将来与扫描侧一起改完（纳管 subagent / settle 回流）恢复
-  // 委派时，把断言改回 contain 并恢复 openclawConfigSync.ts:5002 的 push。
   test('requires an explicit agentId in the sub-agent delegation policy', async () => {
     const sync = await createSync();
 
     expect(sync.sync('subagent-agentid').ok).toBe(true);
     const agentsMd = fs.readFileSync(path.join(stateDir, 'workspace-main', 'AGENTS.md'), 'utf8');
 
-    expect(agentsMd).not.toContain('## Sub-Agent Delegation');
-    expect(agentsMd).not.toContain('Pass `agentId` on every `sessions_spawn` call');
+    expect(agentsMd).toContain('## Sub-Agent Delegation');
+    expect(agentsMd).toContain('Pass `agentId` on every `sessions_spawn` call');
+    expect(agentsMd).toContain('cannot stand in for an id');
   });
 
   test('preserves customized AGENTS.md content above the managed marker byte-for-byte', async () => {
