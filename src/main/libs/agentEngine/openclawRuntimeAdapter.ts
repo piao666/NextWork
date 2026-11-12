@@ -184,6 +184,7 @@ import {
   peekRecentOpenClawTokenProxyQuotaError,
 } from '../openclawTokenProxy';
 import { peekQuotaExhaustionEvidence } from '../quotaExhaustionEvidence';
+import { isRepetitiveAssistantText } from '../repetitiveAssistantText';
 import {
   findRedundantFinalPrefixMessageId,
   findReusableCommittedAssistantMessageId,
@@ -1019,8 +1020,8 @@ type OpenClawRuntimeAdapterOptions = {
    *  的 kimi-k3.1-pro，随后 cron-history-reconcile 用引擎真值覆盖。同一轮两个模型
    *  名（1112 钉钉私聊：结构 qwen3.6-plus、结尾 kimi-k3.1-pro）。
    *
-   *  换挡（applyCronModelFallback → cronJobService.updateJob）改的正是
-   *  `payload.model`，所以从这里取，「用户手点重试后仍然显示旧模型」也一并收敛。 */
+   *  任务模型的唯一改写入口是用户自己在表单里改（2026-11-12 起自动换挡已删），
+   *  改的正是 `payload.model`，所以从这里取即可。 */
   getCronJobModelRef?: (jobId: string) => string | null;
 };
 
@@ -4912,6 +4913,16 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    */
   private static readonly CRON_SELF_HEALING_FAILURE_HOLD_MS = 5 * 60_000;
   private static readonly FULL_HISTORY_SYNC_LIMIT = 50;
+
+  /**
+   * 退化输出清理（见 deleteRepetitiveAssistantMessages）回看的消息条数。
+   *
+   * 2026-11-12 现场那一段是 1 条 user + 3 条退化 assistant 紧贴在一起，但坏形态
+   * 也可能是「退化 → 工具调用 → 再退化」：一轮里上百条 tool_use / tool_result 把
+   * 前一次退化隔到窗口外。取 400（比 `COWORK_MESSAGE_PAGE_SIZE` 宽一档），且只在
+   * 终态出口调用一次，代价可忽略。
+   */
+  private static readonly REPETITIVE_OUTPUT_SCAN_LIMIT = 400;
 
   /** Gateway WS auto-reconnect state */
   private gatewayReconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -11478,9 +11489,8 @@ this.logAssistantModelLabel(
    * kimi-k3.1-pro）。用户口径：「如果冲突也不应该展示不同的模型啊？直接按照
    * 换挡的模型就行了」。
    *
-   * 换挡（applyCronModelFallback）改的正是 `payload.model`，所以从这里取，
-   * 「用户手点重试后模型一直没切过来」也一并收敛 —— 重试前换挡已把任务改成新
-   * 模型，下一轮 seed 即是新模型。
+   * `payload.model` 是模型标签的权威来源（2026-11-12 起自动换挡已删，任务模型
+   * 只由用户自己改）。
    *
    * 任务没钉模型（payload.model 为空）时回落到 agent 默认，与修复前一致。
    * 非 cron 会话完全不受影响。
@@ -16483,6 +16493,9 @@ this.logAssistantModelLabel(
           });
         }
         const erroredSessionKey = turn.sessionKey;
+        // 同 chat.error 出口：退化输出的 assistant 消息已在流式阶段落库，这里清掉
+        //（判据与现场见 deleteRepetitiveAssistantMessages）。
+        this.deleteRepetitiveAssistantMessages(sessionId);
         this.store.updateSession(sessionId, { status: 'error' });
         const errorMsg = this.store.addMessage(sessionId, {
           type: 'system',
@@ -17695,6 +17708,65 @@ this.logAssistantModelLabel(
   }
 
   /**
+   * 清掉本轮因模型输出退化而落库的 assistant 消息（正文退化成一长串重复字符）。
+   *
+   * 为什么必须在客户端删：引擎侧 `repetitive-output-recovery.ts` 只**替换 transcript**
+   * 里那一轮的正文，重试耗尽后落 incomplete-turn 终态文案 —— 但退化文本在终态到达
+   * 之前就已经通过 agent 流式 / chat.delta / chat.final 三条路写进了本地 store。
+   * 2026-11-12 客户机 a4b51ff0 现场（kimi-k2.6，run 5c8d4038）：
+   *   - 第一次退化 251 个「!」→ 引擎检测到并重试（`retrying 1/1`）；
+   *   - 重试仍然退化 251 个「!」→ 引擎报 `continuations exhausted`，落终态错误；
+   *   - 界面上那两条 `isCommentary:true` 的 assistant 消息（外加一条 `isStreaming:true`
+   *     的中间态残留）原样留在会话里，用户看到的就是两三行感叹号。
+   *
+   * ⚠️ 判据的**窗口**是「最后一条 user 消息之后的全部 assistant 消息」，不是
+   * `turn.assistantMessageId`：退化的那几段在工具调用前就被 `splitAssistantSegmentBeforeTool`
+   * 切成 commentary 段并置空了 `assistantMessageId`，而自动重试又会换一个新的 turn
+   * （见 performTurnRecoveryReDrive 的 cleanupSessionTurn + resolveTurn），拿 turn 上
+   * 的 id 只删得掉最后一次，前几次退化的会留下来。
+   *
+   * ⚠️ 只清**本轮**（最后一条 user 之后）：历史轮里用户自己发的「!!!」、上一条正常
+   * 回答里的分隔线都在这条线之前，不能碰。
+   *
+   * 渠道 / IM 会话的边界：这类会话在终态后还会 `syncSessionHistoryFromGateway` 从
+   * gateway 回灌，而引擎的 transcript 里退化 assistant 消息仍在（引擎只换了终态
+   * 文案），回灌会把它们捞回来。主窗口（managed）会话不走回灌，是本次现场修复的
+   * 目标形态；渠道侧的过滤等有实证再补，别在这里猜。
+   */
+  private deleteRepetitiveAssistantMessages(sessionId: string): number {
+    const recent = this.store.getRecentSessionMessages(
+      sessionId,
+      OpenClawRuntimeAdapter.REPETITIVE_OUTPUT_SCAN_LIMIT,
+    );
+    if (recent.length === 0) return 0;
+    // 本轮起点 = 最后一条 user 消息的下一条。
+    let turnStartIndex = 0;
+    for (let index = recent.length - 1; index >= 0; index -= 1) {
+      if (recent[index].type === 'user') {
+        turnStartIndex = index + 1;
+        break;
+      }
+    }
+    const degenerate = recent
+      .slice(turnStartIndex)
+      .filter((message) => (
+        message.type === 'assistant' && isRepetitiveAssistantText(message.content)
+      ));
+    for (const message of degenerate) {
+      this.deleteAssistantMessage(sessionId, message.id);
+    }
+    if (degenerate.length > 0) {
+      console.warn(
+        '[OpenClawRuntime] removed assistant messages whose visible answer degenerated to a repeated character run.',
+        `sessionId=${sessionId}`,
+        `removed=${degenerate.length}`,
+        `lengths=${degenerate.map((message) => message.content.trim().length).join(',')}`,
+      );
+    }
+    return degenerate.length;
+  }
+
+  /**
    * Process agent assistant-stream text directly from handleGatewayEvent.
    * This bypasses handleAgentEvent's session resolution (which may enqueue events),
    * ensuring text updates and reset detection always work.
@@ -18598,6 +18670,10 @@ this.logAssistantModelLabel(
         errorMetadata,
       );
       const erroredSessionKey = turn.sessionKey;
+      // 模型输出退化成一长串重复字符时，流式那几条 assistant 消息已经落了库 ——
+      // 引擎只替换 transcript，界面上那几行「!!!」得在这里清掉（判据与现场见
+      // deleteRepetitiveAssistantMessages）。
+      this.deleteRepetitiveAssistantMessages(sessionId);
       this.store.updateSession(sessionId, { status: 'error' });
       const errorMsg = this.store.addMessage(sessionId, {
         type: 'system',
@@ -20681,6 +20757,16 @@ this.logAssistantModelLabel(
       void this.syncSessionHistoryFromGateway(sessionId, erroredSessionKey);
       return;
     }
+    // 模型输出退化成一长串重复字符时，流式那几条 assistant 消息在终态到达**之前**
+    // 就已经落了库（引擎侧的替换只作用于 transcript）—— 界面上那两三行「!!!」得在
+    // 这里清掉，否则用户看到的是感叹号而不是下面那条「模型这一轮没有生成回复」的
+    // 提示（判据、窗口与 2026-11-12 现场见 deleteRepetitiveAssistantMessages）。
+    //
+    // ⚠️ 位置在 maybeAutoRetryTurn **之前**：自动重试接管时那一轮还没结束，但退化
+    // 文本同样没有任何信息量，留着只会让用户在重试期间继续盯着感叹号。放在暂停
+    // 早退（settleCronRunDisabledByOperator）之后 —— 那种轮次落的是中性通知，正文
+    // 同样不该留。
+    this.deleteRepetitiveAssistantMessages(sessionId);
     // 2026-10-14 统一自愈入口 1/4：chat.error 终态先过重试预算（同模型 3 次 →
     // 换候选），恢复不了再走原终态（行为与现状一致）。
     if (this.maybeAutoRetryTurn(sessionId, turn, { errorMessage: rawErrorMessage, errorMetadata })) {

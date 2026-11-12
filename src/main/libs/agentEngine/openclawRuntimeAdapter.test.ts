@@ -16062,3 +16062,135 @@ test('reconcileUnsurfacedInterruptedCronRun 半截产出是空串时不拦（run
   expect((session.messages[session.messages.length - 1] as Record<string, unknown>).type).toBe('system');
   expect(listDroppedRuns(kvDb, 'job-1')).toHaveLength(1);
 });
+
+// ─── 退化输出清理（2026-11-12 客户机 a4b51ff0）─────────────────────────────
+// 现场：kimi-k2.6 的可见回答退化成一长串「!」（251 个，两次），引擎侧的
+// repetitive-output-recovery 正确重试并报 incomplete-turn，但它只替换 transcript，
+// 已经通过 agent 流式 / chat.delta / chat.final 落进本地 store 的三条 assistant
+// 消息（两条 isCommentary:true 的终态 + 一条 isStreaming:true 的中间态）原样留在
+// 会话里 —— 用户看到的就是两三行感叹号。客户端在错误终态出口清掉它们。
+test('chat error removes assistant messages whose answer degenerated to a repeated character run', () => {
+  const originalEnv = process.env.COWORK_TURN_RECOVERY_MAX_STEPS;
+  process.env.COWORK_TURN_RECOVERY_MAX_STEPS = '0';
+  try {
+    const degeneration = '!'.repeat(251);
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '现在接着修改【清欠工作辅助】', timestamp: 1, metadata: {} },
+      {
+        id: 'msg-2',
+        type: 'assistant',
+        content: degeneration,
+        timestamp: 2,
+        metadata: { isStreaming: false, isFinal: true, isCommentary: true },
+      },
+      {
+        id: 'msg-3',
+        type: 'assistant',
+        content: degeneration,
+        timestamp: 3,
+        metadata: { isStreaming: true, isFinal: false },
+      },
+      {
+        id: 'msg-4',
+        type: 'assistant',
+        content: 'Let me read the Excel template to understand the fields.',
+        timestamp: 4,
+        metadata: { isStreaming: false, isFinal: true, isCommentary: true },
+      },
+    ]);
+    session.status = 'running';
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    adapter.on('error', vi.fn());
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    const turn = createActiveTurn(session.id, sessionKey, 'run-repetitive');
+    adapter.activeTurns.set(session.id, turn);
+
+    adapter.handleChatEvent({
+      state: 'error',
+      runId: 'run-repetitive',
+      sessionKey,
+      errorMessage: "⚠️ Agent couldn't generate a response. Please try again.",
+    }, 1);
+
+    // 两条退化的 assistant 消息被清掉，正常的那条（读 Excel 的说明）留着。
+    const assistantContents = session.messages
+      .filter((message) => message.type === 'assistant')
+      .map((message) => message.content);
+    expect(assistantContents).toEqual(['Let me read the Excel template to understand the fields.']);
+    // 错误条照常落库 —— 用户看到的是「模型这一轮没有生成回复」，不是感叹号。
+    expect(session.status).toBe('error');
+    expect(session.messages.some((message) => message.type === 'system')).toBe(true);
+  } finally {
+    if (originalEnv === undefined) delete process.env.COWORK_TURN_RECOVERY_MAX_STEPS;
+    else process.env.COWORK_TURN_RECOVERY_MAX_STEPS = originalEnv;
+  }
+});
+
+// 只清**本轮**（最后一条 user 之后）。历史轮里用户自己发的「!!!」、上一条正常回答
+// 里恰好出现的分隔线都在那条线之前，不能碰 —— 判据见 deleteRepetitiveAssistantMessages
+// 的窗口注释。
+test('degenerate assistant text from an earlier turn survives a later chat error', () => {
+  const originalEnv = process.env.COWORK_TURN_RECOVERY_MAX_STEPS;
+  process.env.COWORK_TURN_RECOVERY_MAX_STEPS = '0';
+  try {
+    const degeneration = '!'.repeat(251);
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '上一轮的问题', timestamp: 1, metadata: {} },
+      { id: 'msg-2', type: 'assistant', content: degeneration, timestamp: 2, metadata: {} },
+      { id: 'msg-3', type: 'user', content: '这一轮的问题', timestamp: 3, metadata: {} },
+    ]);
+    session.status = 'running';
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    adapter.on('error', vi.fn());
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    const turn = createActiveTurn(session.id, sessionKey, 'run-repetitive-history');
+    adapter.activeTurns.set(session.id, turn);
+
+    adapter.handleChatEvent({
+      state: 'error',
+      runId: 'run-repetitive-history',
+      sessionKey,
+      errorMessage: 'LLM request failed.',
+    }, 1);
+
+    expect(session.messages.some((message) => (
+      message.type === 'assistant' && message.content === degeneration
+    ))).toBe(true);
+  } finally {
+    if (originalEnv === undefined) delete process.env.COWORK_TURN_RECOVERY_MAX_STEPS;
+    else process.env.COWORK_TURN_RECOVERY_MAX_STEPS = originalEnv;
+  }
+});
+
+// 正常回答里的重复字符形态（表格分隔线、强调用的 `---`）不能误删。
+test('chat error keeps ordinary assistant answers that merely repeat a character', () => {
+  const originalEnv = process.env.COWORK_TURN_RECOVERY_MAX_STEPS;
+  process.env.COWORK_TURN_RECOVERY_MAX_STEPS = '0';
+  try {
+    const tableSeparator = '|---|---|'.repeat(20);
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '整理台账', timestamp: 1, metadata: {} },
+      { id: 'msg-2', type: 'assistant', content: tableSeparator, timestamp: 2, metadata: {} },
+    ]);
+    session.status = 'running';
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    adapter.on('error', vi.fn());
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    const turn = createActiveTurn(session.id, sessionKey, 'run-table-answer');
+    adapter.activeTurns.set(session.id, turn);
+
+    adapter.handleChatEvent({
+      state: 'error',
+      runId: 'run-table-answer',
+      sessionKey,
+      errorMessage: 'LLM request failed.',
+    }, 1);
+
+    expect(session.messages.some((message) => (
+      message.type === 'assistant' && message.content === tableSeparator
+    ))).toBe(true);
+  } finally {
+    if (originalEnv === undefined) delete process.env.COWORK_TURN_RECOVERY_MAX_STEPS;
+    else process.env.COWORK_TURN_RECOVERY_MAX_STEPS = originalEnv;
+  }
+});
