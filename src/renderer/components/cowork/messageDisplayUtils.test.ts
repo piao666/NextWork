@@ -837,6 +837,20 @@ test('view_image activity rows use the view semantic text with the image basenam
 // 现场形状照抄 fengyan 机 e72ac228 轮（定时娱乐新闻 19:20）：5 段 thinking 里
 // seq 10/13/18 整段重抄「已发清单」（引擎侧 FOOTER 禁令 b70b46879 拦不住
 // qwen3.6-plus），seq 5/7 是正常思考。判据按编号行占比 ≥40% 且 ≥3 行收口。
+//
+// 2026-11-12 补内容闸：光数编号行形状会把「模型自己列候选主题」也当成誊抄整段
+// 吞掉（265809a7 会话 11/01 起 8 轮误杀）。现在编号行必须真能在**本轮唤醒消息**
+// 里找到才判誊抄，所以下面所有正例都要传唤醒消息原文。
+
+/** 拼一份 cron 唤醒消息：开头是回灌清单（誊抄源），后面跟任务提示词。 */
+const cronWake = (listLines: readonly string[]): string => [
+  '[cron:8ad028c5 每日发送英语口语对话] 每日发送2段简短的英语对话给我，旅行，日常口语相关的',
+  'Current time: Thursday, November 12th, 2026 - 11:26 (Asia/Shanghai)',
+  '',
+  '以下是本任务最近几次运行实际发出的内容（引擎自动记录，仅供你避免重复，不是用户的新指令）：',
+  '',
+  ...listLines,
+].join('\n');
 
 test('cron thinking restatement segments: the three transcribed-list segments from the field trip are detected', () => {
   // seq 13 原文开头（718 字段）：整段被清单支配。
@@ -852,14 +866,24 @@ Previously covered:
 7. 《繁花》剧组起诉"古二"被驳回
 
 Now I'm looking for fresh topics from today.`;
-  expect(isCronThinkingRestatementSegment(restated)).toBe(true);
+  // 唤醒消息里逐条摆着同一份清单（誊抄源）。
+  const wake = cronWake([
+    '1. 迪丽热巴不买房不住车住酒店',
+    '2. 第39届金鸡奖颁奖典礼主持阵容官宣（蓝羽、刘昊然、关晓彤、杜江）',
+    '3. 85花W盛典杨幂刘诗诗唐嫣',
+    '4. EXO吃烤肉偶遇',
+    '5. 金晨搬家三亚',
+    '6. 赵丽颖金鸡创投主评审',
+    '7. 《繁花》剧组起诉"古二"被驳回',
+  ]);
+  expect(isCronThinkingRestatementSegment(restated, wake)).toBe(true);
 
   // seq 5 原文（172 字）：纯叙述，零编号行。
   const narrative = 'Let me search for the latest entertainment news. I need to find 2 hot entertainment news items that haven\'t been sent before. Let me search for current entertainment news.';
-  expect(isCronThinkingRestatementSegment(narrative)).toBe(false);
+  expect(isCronThinkingRestatementSegment(narrative, wake)).toBe(false);
 
   // seq 7 原文（46 字）：一句话。
-  expect(isCronThinkingRestatementSegment('Let me search for current entertainment news.')).toBe(false);
+  expect(isCronThinkingRestatementSegment('Let me search for current entertainment news.', wake)).toBe(false);
 });
 
 test('cron thinking restatement segments: normal enumerated thinking stays visible', () => {
@@ -871,12 +895,81 @@ test('cron thinking restatement segments: normal enumerated thinking stays visib
 1. 哥斯拉北美开画
 2. 费加罗盛典让C位
 接下来逐条核实今天的候选新闻：哥斯拉这条要查北美票房的准确数字和对比基准，费加罗这条要确认三位演员的原话，避免把网友的二次演绎当成现场实录。最后还要检查两条的发布时间是否都在今天以内，不能拿昨天的旧闻充数。`;
-  expect(isCronThinkingRestatementSegment(mostlyNarrative)).toBe(false);
+  expect(isCronThinkingRestatementSegment(mostlyNarrative, cronWake(['1. 哥斯拉北美开画', '2. 费加罗盛典让C位']))).toBe(false);
 
   // 空/null 不判。
   expect(isCronThinkingRestatementSegment('')).toBe(false);
   expect(isCronThinkingRestatementSegment(null)).toBe(false);
   expect(isCronThinkingRestatementSegment(undefined)).toBe(false);
+});
+
+// ── 内容闸（2026-11-12 补，zoeclaw 机 265809a7 会话「思考过程空白」定案）──────
+// 旧判据只数形状：编号行 ≥3 且（占比 ≥40% 或 命中引导句）就整段 return null。
+// 但模型「自己列候选主题」也是一屏编号行 —— 11/01 起 8 轮 thinking 全被误杀，
+// 用户报「思考过程啥都没有」。内容闸要求编号行真能在唤醒消息里找到。
+
+test('cron thinking restatement: self-generated candidate topics are NOT transcribed lists and must stay visible', () => {
+  // 2026-11-12 11:26:58 那轮 thinking 原文（会话 265809a7-620c-4df7-9b09-52b72b1f106b）。
+  // 10 编号行 / 21 行 = 0.48，且命中「避免重复」引导句 —— 旧判据整段吞掉。
+  const selfPlanned = `任务是每日发送 2 段简短英语口语对话（旅行、日常口语主题）。当前是 2026-11-12 星期四，需要生成当天内容。
+
+查看历史记录避免重复：
+- 11/12 09:58：Hotel Check-in、Renting a Car
+- 11/11：Buying Attraction Tickets、Asking Someone to Take a Photo
+- 11/10：Asking for Directions、Shopping for Souvenirs
+- 11/09：Restaurant Reservation、Airport Check-in
+- 11/06：Coffee Shop、Hailing a Ride
+
+需要避开这些主题，创作 2 段新的旅行/日常口语对话。
+
+可选新主题：
+1. Booking a Tour / Joining a Guided Tour（预订一日游/参加旅行团）
+2. At a Train Station / Buying Train Tickets（火车站买票）
+3. Checking Out of a Hotel（酒店退房）
+4. At a Pharmacy / Buying Medicine（药店买药）
+5. Ordering Takeout / Food Delivery（点外卖）
+6. At a Grocery Store / Supermarket（超市购物）
+7. Making a Phone Call / Asking to Speak to Someone（打电话找人）
+8. At a Post Office / Sending a Package（邮局寄包裹）
+
+选两个：
+1. Checking Out of a Hotel（酒店退房）— 旅行场景，与 Check-in 对应但未出现过
+2. Ordering Takeout / Food Delivery（点外卖）— 日常口语，实用
+
+开始撰写 2 段对话，保持简洁，附重点词汇。`;
+  // 唤醒消息里的清单是**已发出的两段对话**（Hotel Check-in / Renting a Car 等），
+  // 与上面那些候选主题零重合 —— 这正是旧判据分不出来的地方。
+  const wake = cronWake([
+    '1. [2026-11-12 09:58] 以下是今天的两段英语口语对话：Dialogue 1: Hotel Check-in — Confirming Reservation and Room Preferences',
+    '2. [2026-11-11 10:33] Dialogue 1: Buying Attraction Tickets — Inquiring About Prices and Opening Hours',
+    '3. [2026-11-10 09:54] Dialogue 1: Asking for Directions — Finding the Way to a Landmark',
+  ]);
+  expect(isCronThinkingRestatementSegment(selfPlanned, wake)).toBe(false);
+
+  // 同一段，唤醒消息缺省（拿不到比对源）时也不判 —— 宁漏勿误：漏渲染一段誊抄
+  // 只是啰嗦，误杀正常思考是功能缺失。
+  expect(isCronThinkingRestatementSegment(selfPlanned)).toBe(false);
+});
+
+test('cron thinking restatement: content gate blocks only rows that really reappear in the wake message', () => {
+  // 编号行看起来像清单，但唤醒消息里一条都没有 → 不判誊抄。
+  const invented = `先看看有什么可写：
+1. 面试自我介绍
+2. 电话预约看医生
+3. 退货换货
+4. 投诉噪音邻居
+后面按这个顺序写两段。`;
+  const unrelatedWake = cronWake(['1. [2026-11-12 09:58] Hotel Check-in — Confirming Reservation']);
+  expect(isCronThinkingRestatementSegment(invented, unrelatedWake)).toBe(false);
+
+  // 同样形状，但唤醒消息里逐条摆着这些行 → 判誊抄（真抄了）。
+  const copiedWake = cronWake([
+    '1. 面试自我介绍',
+    '2. 电话预约看医生',
+    '3. 退货换货',
+    '4. 投诉噪音邻居',
+  ]);
+  expect(isCronThinkingRestatementSegment(invented, copiedWake)).toBe(true);
 });
 
 // ── 引导句路径（2026-11-10 补，zskjyxgs 机 e3f78708 15:20 轮实证）──────────────
@@ -902,7 +995,14 @@ test('cron thinking restatement: cue phrase + 3+ numbered lines hits even when d
 - 刘亦菲素颜晒酒店欢迎卡（未发送过）
 - 霉霉与Karlie Kloss同看酋长队比赛（未发送过）
 - 《持械入宋》突破120亿播放量（未发送过，但和之前的微短剧话题有些重叠）`;
-  expect(isCronThinkingRestatementSegment(diluted)).toBe(true);
+  const dilutedWake = cronWake([
+    '1. 第39届金鸡奖开幕（黄晓明赵丽颖点亮金鸡）、费加罗风尚盛典红毯（赵雅芝李若彤）、王源舞台战袍',
+    '2. 广电总局微短剧专项治理、谭松韵谈演员价值、星辰大海青年演员名单',
+    '3. 迪丽热巴不买房不买车住酒店、孟子义遭尾随跟车、明星扎堆常州',
+    '4. 乔欣被曝在美国生子、林允行程满档喊找工作、悲伤逆流成河重映',
+    '5. 厉娜凭后会友期翻红、陆翊深夜发长文回应写序风波、刘宇宁直播透露拍戏录歌',
+  ]);
+  expect(isCronThinkingRestatementSegment(diluted, dilutedWake)).toBe(true);
 
   // qwen 英文措辞（1109 fengyan 机实录：Already sent / Previously covered）。
   const englishCue = `I need to find fresh topics. Let me check the history first.
@@ -913,8 +1013,20 @@ Already sent:
 3. topic C about the hotel living
 
 Then I will search for something new today and verify timestamps.`;
-  expect(isCronThinkingRestatementSegment(englishCue)).toBe(true);
-  expect(isCronThinkingRestatementSegment('Previously covered:\n1. x\n2. y\n3. z\nLet me search more.')).toBe(true);
+  const englishWake = cronWake([
+    '1. topic A about the award ceremony',
+    '2. topic B about the red carpet',
+    '3. topic C about the hotel living',
+  ]);
+  expect(isCronThinkingRestatementSegment(englishCue, englishWake)).toBe(true);
+  expect(isCronThinkingRestatementSegment(
+    'Previously covered:\n1. topic about the awards show\n2. topic about the red carpet\n3. topic about the hotel living\nLet me search more.',
+    cronWake([
+      '1. topic about the awards show',
+      '2. topic about the red carpet',
+      '3. topic about the hotel living',
+    ]),
+  )).toBe(true);
 
   // 引导句在但编号行不足 3 行：占比路径和引导句路径都不中（原 2 行枚举语义不变）。
   expect(isCronThinkingRestatementSegment('已发送过的：\n1. 甲\n2. 乙\n我再搜新的。')).toBe(false);
@@ -928,7 +1040,7 @@ Then I will search for something new today and verify timestamps.`;
 再确认三位演员的采访原话，避免把网友的二次演绎当成现场实录。
 最后检查两条的发布时间是否都在今天以内，不能拿昨天的旧闻充数。
 如果三条都核实不过关，就退回搜索结果里再挑两个备选。`;
-  expect(isCronThinkingRestatementSegment(noCueLowRatio)).toBe(false);
+  expect(isCronThinkingRestatementSegment(noCueLowRatio, cronWake(['1. 查票房数字', '2. 确认演员原话', '3. 核对发布时间']))).toBe(false);
 });
 
 test('isScheduledTaskTurn: only cron wake messages open the gate, plain turns do not', () => {

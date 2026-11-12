@@ -1167,6 +1167,15 @@ export const isScheduledTaskTurnStart = (message: CoworkMessage | null | undefin
  *   结果，编号行占比被稀释到 29%，路径一漏判——但「已发送过的内容（避免重复）：」
  *   引导句在，誊抄动作的指纹比占比更稳。qwen 中英措辞都收（`Previously covered`
  *   / `Already sent` 等，1109 fengyan 机实录）。仍限 cron 轮，普通会话列要点不中招。
+ *
+ * 内容闸（2026-11-12 补，修误杀）：上面两条路径只看**形状**（编号行多少、占比、
+ * 有没有引导句），分不出「誊抄回灌清单」和「模型自己列候选主题」——两者都是
+ * 一屏编号行。zoeclaw 机 265809a7 会话语料回放：10/26~10/31 那批编号行与唤醒
+ * 消息逐字重合（真誊抄），11/01 起的 8 轮编号行是模型自列的候选方向，与唤醒
+ * 消息**零重合**，却被旧判据整段吞掉（用户报「思考过程啥都没有」，11-12 11:27
+ * 那轮 10/21 行全灭）。现要求：编号行里至少 3 行能在本轮唤醒消息原文里找到
+ * （粗切词后覆盖率 ≥60%），才认形状判据。调用方不传唤醒消息时一律不判
+ * （宁漏勿误：漏渲染一段誊抄只是啰嗦，误杀正常思考是功能缺失）。
  */
 const NUMBERED_LINE_RE = /^\s*\d{1,2}[.、)）]\s*\S/;
 
@@ -1174,16 +1183,71 @@ const NUMBERED_LINE_RE = /^\s*\d{1,2}[.、)）]\s*\S/;
 const RESTATEMENT_CUE_RE =
   /已发送过的|已发送的|已发过的|避免重复|已涵盖|已推送过|previously\s+(?:covered|sent|recommended|shared)|already\s+sent|already\s+covered|sent\s+before|avoid\s+repeat/i;
 
-export const isCronThinkingRestatementSegment = (text: string | null | undefined): boolean => {
+/** 内容闸阈值：单行覆盖率达到它才算「这行是从唤醒消息里抄来的」。 */
+const RESTATEMENT_ROW_COVERAGE = 0.6;
+
+/** 内容闸阈值：至少这么多行命中，才认形状判据（照旧 3 行的口径）。 */
+const RESTATEMENT_MIN_ROWS = 3;
+
+/**
+ * 重叠度用的粗切词：英文按 ≥3 字符整词，中文按 bigram（双字滑窗）。
+ * 全角先折半角、统一小写，标点全部丢弃 —— 只比「内容」，不比排版。
+ */
+const tokenizeForOverlap = (text: string): string[] => {
+  const normalized = text
+    .replace(/[！-～]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0))
+    .toLowerCase();
+  const tokens: string[] = [];
+  for (const match of normalized.matchAll(/[a-z][a-z0-9'-]{2,}/g)) tokens.push(match[0]);
+  const cjkOnly = normalized.replace(/[^一-鿿]+/g, ' ');
+  for (const segment of cjkOnly.split(' ')) {
+    if (segment.length === 0) continue;
+    if (segment.length === 1) {
+      tokens.push(segment);
+      continue;
+    }
+    for (let i = 0; i + 1 < segment.length; i += 1) tokens.push(segment.slice(i, i + 2));
+  }
+  return tokens;
+};
+
+/** 这些编号行里有几行是真从唤醒消息里抄来的（覆盖率 ≥ 阈值）。 */
+const countRestatedRows = (
+  numberedLines: readonly string[],
+  wakeMessageText: string | null | undefined,
+): number => {
+  if (!wakeMessageText) return 0;
+  const referenceTokens = new Set(tokenizeForOverlap(wakeMessageText));
+  if (referenceTokens.size === 0) return 0;
+  let restated = 0;
+  for (const line of numberedLines) {
+    const tokens = tokenizeForOverlap(line);
+    if (tokens.length === 0) continue;
+    let hits = 0;
+    for (const token of tokens) {
+      if (referenceTokens.has(token)) hits += 1;
+    }
+    if (hits / tokens.length >= RESTATEMENT_ROW_COVERAGE) restated += 1;
+  }
+  return restated;
+};
+
+/**
+ * @param wakeMessageText 本轮唤醒消息原文（`turn.userMessage.content`）。誊抄的
+ *   比对源；缺省时任何段都不判誊抄（见上面「内容闸」段）。
+ */
+export const isCronThinkingRestatementSegment = (
+  text: string | null | undefined,
+  wakeMessageText?: string | null,
+): boolean => {
   if (!text) return false;
   const lines = text.split('\n').map(line => line.trim()).filter(line => line !== '');
   if (lines.length === 0) return false;
-  let numbered = 0;
-  for (const line of lines) {
-    if (NUMBERED_LINE_RE.test(line)) numbered += 1;
-  }
-  if (numbered < 3) return false;
-  if (numbered / lines.length >= 0.4) return true;
+  const numberedLines = lines.filter(line => NUMBERED_LINE_RE.test(line));
+  if (numberedLines.length < RESTATEMENT_MIN_ROWS) return false;
+  // 内容闸：编号行得真能在唤醒消息里找到，否则只是模型自己在列候选，不能吞。
+  if (countRestatedRows(numberedLines, wakeMessageText) < RESTATEMENT_MIN_ROWS) return false;
+  if (numberedLines.length / lines.length >= 0.4) return true;
   return RESTATEMENT_CUE_RE.test(text);
 };
 

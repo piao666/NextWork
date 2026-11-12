@@ -1272,7 +1272,13 @@ const AssistantTurnBlock: React.FC<{
         // FOOTER 禁令 b70b46879 实测拦不住），誊抄内容与唤醒消息里的清单完全冗余。
         // 判据对**原始**文本算（isCronThinkingRestatementSegment），翻译与否不影响；
         // 落库不动，只过滤展示。普通会话思考不走这条闸。
-        if (isCronTurn && isCronThinkingRestatementSegment(item.message.content)) {
+        // 2026-11-12：必须把本轮唤醒消息原文一起传下去 —— 判据靠它做内容闸，
+        // 只数编号行形状会把「模型自己列候选主题」当成誊抄整段吞掉（265809a7 会话
+        // 11/01 起 8 轮误杀，11-12 11:27 那轮 10/21 行全灭）。
+        if (
+          isCronTurn
+          && isCronThinkingRestatementSegment(item.message.content, turn.userMessage?.content)
+        ) {
           return null;
         }
         // 展开与否按「本轮在跑 且 这一段还在长」算，不直接信消息自带的 isStreaming：
