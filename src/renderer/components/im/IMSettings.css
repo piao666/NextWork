@@ -144,8 +144,10 @@
 .im-settings-footer-button {
   width: 60px;
   height: 40px;
+  flex: 0 0 60px;
   padding: 0 16px;
   border-radius: 12px;
+  white-space: nowrap;
 }
 
 .dark .im-settings-platform-item[data-active='true'] {
