@@ -82,7 +82,7 @@ describe('responsive IM settings layout', () => {
     expect(settingsSource).toContain("activeTab === 'im' ? 'im-settings-footer' : ''");
     expect(settingsSource).toContain("activeTab === 'im' ? 'im-settings-footer-button' : ''");
     expect(styles).toMatch(/\.im-settings-footer\s*\{[^}]*column-gap: 12px;/);
-    expect(styles).toMatch(/\.im-settings-footer-button\s*\{[^}]*width: 60px;[^}]*height: 40px;[^}]*border-radius: 12px;/);
+    expect(styles).toMatch(/\.im-settings-footer-button\s*\{[^}]*width: 60px;[^}]*height: 40px;[^}]*flex: 0 0 60px;[^}]*border-radius: 12px;[^}]*white-space: nowrap;/);
   });
 
   test('keeps account and permission labels intact while truncating long account values', () => {
