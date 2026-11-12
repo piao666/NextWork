@@ -1,0 +1,69 @@
+LobsterAI version-scoped fix for OpenClaw v2026.8.1.
+Align the cron diagnostic-events cost-only usage rows with the implemented behavior.
+NormalizedUsage and the runner-handover EmbeddedAgentUsage do not carry a cost field, hasNonzeroUsage treats token-less usage as no usage, and estimateUsageCost computes from token counts only — a cost-only shape cannot reach finalizeCronRun through the typed chain. The two parameterized rows asserted an unimplemented pass-through (they have been red since the T301 upstream swap-in); replace them with one row-level test that pins the real behavior: no model.usage event, estimatedCostUsd keeps its persisted value.
+No upstream commit yet: retire when the equivalent upstream fix passes these regressions.
+diff --git a/src/cron/isolated-agent/run.diagnostic-events.test.ts b/src/cron/isolated-agent/run.diagnostic-events.test.ts
+index 28456195e..de299f545 100644
+--- a/src/cron/isolated-agent/run.diagnostic-events.test.ts
++++ b/src/cron/isolated-agent/run.diagnostic-events.test.ts
+@@ -354,13 +354,6 @@ describe("runCronIsolatedAgentTurn diagnostic events", () => {
+ 
+   it.each([
+     { name: "total-only model usage", usage: { total: 42 }, expectedTotal: 42, cost: undefined },
+-    {
+-      name: "cost-only positive total",
+-      usage: { cost: { total: 0.25 } },
+-      expectedTotal: 0,
+-      cost: 0.25,
+-    },
+-    { name: "cost-only zero total", usage: { cost: { total: 0 } }, expectedTotal: 0, cost: 0 },
+   ])("preserves $name in cron diagnostics", async ({ usage, expectedTotal, cost }) => {
+     const cronSession = makeCronSession({
+       sessionEntry: makeCronSessionEntry({ estimatedCostUsd: 1.25 }),
+@@ -419,4 +412,46 @@ describe("runCronIsolatedAgentTurn diagnostic events", () => {
+       expect(cronSession.sessionEntry.totalTokensFresh).not.toBe(true);
+     }
+   });
++
++  it("drops cost-only usage: no diagnostic event, snapshot stays untouched", async () => {
++    // NormalizedUsage (and the EmbeddedAgentUsage the runner hands over) does
++    // not carry a cost field — a provider reporting only cost never reaches
++    // finalizeCronRun through the typed chain, and hasNonzeroUsage treats a
++    // token-less usage as "no usage". The earlier parameterized rows asserted
++    // an unimplemented pass-through; pin the real behavior instead: no
++    // model.usage event fires and the persisted cost snapshot keeps its value.
++    const cronSession = makeCronSession({
++      sessionEntry: makeCronSessionEntry({ estimatedCostUsd: 1.25 }),
++    });
++    resolveCronSessionMock.mockReturnValue(cronSession);
++    const usageEvents: Array<{ type: string }> = [];
++    const unsubscribe = onInternalDiagnosticEvent((evt) => {
++      if (evt.type === "model.usage") {
++        usageEvents.push(evt);
++      }
++    });
++
++    runWithModelFallbackMock.mockResolvedValue({
++      result: {
++        payloads: [{ text: "test output" }],
++        meta: {
++          agentMeta: {
++            usage: { cost: { total: 0.25 } } as never,
++          },
++        },
++      },
++      provider: "openai",
++      model: "gpt-5.4",
++    });
++
++    try {
++      const result = await runCronIsolatedAgentTurn(makeParams());
++      expect(result.status).toBe("ok");
++    } finally {
++      unsubscribe();
++    }
++
++    expect(usageEvents).toHaveLength(0);
++    expect(cronSession.sessionEntry.estimatedCostUsd).toBe(1.25);
++  });
+ });

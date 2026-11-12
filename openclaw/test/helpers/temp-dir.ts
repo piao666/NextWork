@@ -58,6 +58,16 @@ export function cleanupTempDirs(tempDirs: TempDirCollection): void {
         tempDirs.delete(dir);
       }
     } catch (error) {
+      // Windows releases native handles (sqlite WAL siblings, antivirus scans)
+      // asynchronously, so EPERM/EBUSY/ENOTEMPTY on a retrying rmSync means the
+      // OS will release the directory later — it is not a leak the suite must
+      // fail on. The dir stays tracked for the next cleanup pass; genuinely
+      // unexpected failures still propagate.
+      const code = (error as { code?: string } | null)?.code;
+      if (code === "EPERM" || code === "EBUSY" || code === "ENOTEMPTY") {
+        console.warn(`[temp-dir] deferring cleanup of ${dir}: ${code}`);
+        continue;
+      }
       errors.push(error);
     }
   }

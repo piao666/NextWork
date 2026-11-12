@@ -60,7 +60,10 @@ export interface CronServiceContract {
   enqueueRun(
     id: string,
     mode?: CronRunMode,
-    opts?: CronCommitGuardOptions,
+    opts?: CronCommitGuardOptions & {
+      /** 用户手动触发的测试运行（见 ManualRunOptions.userInvoked）。 */
+      userInvoked?: boolean;
+    },
   ): Promise<CronServiceRunResult>;
   getJob(id: string): CronJob | undefined;
   readJob(id: string): Promise<CronJob | undefined>;

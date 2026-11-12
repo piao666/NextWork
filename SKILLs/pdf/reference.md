@@ -159,6 +159,8 @@ async function createPDF() {
         ['Gadget', '1', '$75', '$75']
     ];
 
+    // Fixed-step layout: fine for 3 short rows, overflows with real content —
+    // use the adaptive recipe below for anything longer.
     let yPos = height - 150;
     items.forEach(row => {
         let xPos = 50;
@@ -178,6 +180,51 @@ async function createPDF() {
     fs.writeFileSync('created.pdf', pdfBytes);
 }
 ```
+
+#### Adaptive layout recipe (recommended for reports)
+
+For anything longer than a few short lines — multi-section reports, step
+boxes, FAQ cards, real tables — measure first, then draw. The skeleton below
+is the proven starting point (it fixes the classic failure modes: giant
+circles, overflowing fixed-height boxes, overlapped table rows):
+
+```javascript
+// Wrap character by character — CJK text has no spaces to break on.
+function wrap(text, size, maxWidth) {
+    const out = [];
+    let line = '';
+    for (const ch of text) {
+        const t = line + ch;
+        if (font.widthOfTextAtSize(t, size) > maxWidth && line) { out.push(line); line = ch; }
+        else line = t;
+    }
+    if (line) out.push(line);
+    return out;
+}
+
+// pdf-lib only has heightAtSize (heightOfTextAtSize does not exist — that's canvas).
+const fh = (s) => font.heightAtSize(s, { descender: false });
+const blockH = (lines, lh) => lines.length * lh;
+
+// Box height adapts to its content — never hard-code it.
+const descLines = wrap(desc, descSize, colWidth - padding);
+const boxH = Math.max(fh(titleSize) + 6 + blockH(descLines, descLh) + padY * 2, 58);
+
+// Table row height from the tallest cell in the row.
+const cellLines = cells.map((c, i) => wrap(c, size, colW[i] - padX * 2));
+const rh = blockH(new Array(Math.max(...cellLines.map(l => l.length))), lh) + padY * 2;
+
+// Circles take size (= radius), and text is centered by metrics, not guesses:
+page.drawCircle({ x: cx, y: cy, size: r, color: color });   // NOT radius: r
+page.drawText(t, { x: cx - font.widthOfTextAtSize(t, s) / 2, y: cy - s * 0.36, ... });
+```
+
+Rules behind this skeleton: draw backgrounds/boxes **before** their text
+(later draws paint over earlier ones); stripe table rows by row index
+(`i % 2`), never by y-coordinate modulo; if content runs past the page
+bottom, start a new page — never silently drop lines; a table of contents
+must carry page numbers (track the page number as you add pages, dotted
+leaders + right-aligned number per row).
 
 #### Advanced Merge and Split Operations
 ```javascript

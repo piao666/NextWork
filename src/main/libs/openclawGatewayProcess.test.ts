@@ -5,7 +5,7 @@ import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, test, vi, type Mock } from 'vitest';
 
-import { spawnOpenClawGatewayProcess, stopOpenClawGatewayProcess } from './openclawGatewayProcess';
+import { spawnOpenClawGatewayProcess, stopOpenClawGatewayProcess, isOwnGatewayCommandLine } from './openclawGatewayProcess';
 
 type ChildProcess = childProcess.ChildProcess;
 
@@ -305,5 +305,63 @@ describe('spawnOpenClawGatewayProcess', () => {
     }));
 
     expect(result).toEqual({ code: 7, stdout: '', stderr: 'gateway failed' });
+  });
+});
+
+describe('isOwnGatewayCommandLine', () => {
+  // isOwnGatewayCommandLine branches on process.platform; the tests pin it so
+  // they behave identically on every CI runner.
+  const withPlatform = (platform: NodeJS.Platform, run: () => void): void => {
+    const original = process.platform;
+    Object.defineProperty(process, 'platform', { value: platform, configurable: true });
+    try {
+      run();
+    } finally {
+      Object.defineProperty(process, 'platform', { value: original, configurable: true });
+    }
+  };
+
+  const CMDLINE = '"C:/Program Files/NextWork/node.exe" "C:/Users/w\'k/AppData/Roaming/Nextwork/openclaw-8.1/vendor/openclaw-8.1/current/gateway-launcher.cjs" gateway --bind loopback --port 18789 --token secret';
+
+  test('matches a gateway launched from our runtime tree', () => {
+    expect(isOwnGatewayCommandLine(
+      CMDLINE,
+      "C:/Users/w'k/AppData/Roaming/Nextwork/openclaw-8.1/vendor/openclaw-8.1/current",
+    )).toBe(true);
+  });
+
+  test('win32: path casing drift between spawn and runtime root still matches', () => {
+    // 2026-11-10 live user: the same install showed up as Nextwork in one
+    // record and NextWork in another, and the case-sensitive includes rejected
+    // the orphan reclaim until the restart circuit breaker gave up.
+    withPlatform('win32', () => {
+      expect(isOwnGatewayCommandLine(
+        CMDLINE,
+        "C:/Users/w'k/AppData/Roaming/NextWork/openclaw-8.1/vendor/openclaw-8.1/current",
+      )).toBe(true);
+    });
+  });
+
+  test('non-windows platforms keep exact path matching', () => {
+    withPlatform('linux', () => {
+      expect(isOwnGatewayCommandLine(
+        CMDLINE,
+        "C:/Users/w'k/AppData/Roaming/NextWork/openclaw-8.1/vendor/openclaw-8.1/current",
+      )).toBe(false);
+    });
+  });
+
+  test('rejects a gateway from another runtime tree', () => {
+    expect(isOwnGatewayCommandLine(
+      '"C:/Program Files/OtherApp/node.exe" "C:/Other/runtime/gateway-launcher.cjs" gateway --port 1',
+      "C:/Users/w'k/AppData/Roaming/Nextwork/openclaw-8.1/vendor/openclaw-8.1/current",
+    )).toBe(false);
+  });
+
+  test('rejects a node process from our tree without the gateway subcommand', () => {
+    expect(isOwnGatewayCommandLine(
+      '"C:/Program Files/NextWork/node.exe" "C:/Users/w\'k/AppData/Roaming/Nextwork/openclaw-8.1/vendor/openclaw-8.1/current/cli.mjs" mcp serve',
+      "C:\Users\w'k\AppData\Roaming\Nextwork\openclaw-8.1\vendor\openclaw-8.1\current",
+    )).toBe(false);
   });
 });

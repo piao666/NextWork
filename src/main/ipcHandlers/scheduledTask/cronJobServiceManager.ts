@@ -50,6 +50,13 @@ export interface CronJobServiceDeps {
     attempts: number;
   }) => void;
   /**
+   * [S2b/P-04] 模型切换台账 kv 存储的 SQLite 句柄（透传 CronJobServiceDeps.getLedgerDb）。
+   * 缺席 = 台账恒不可用：换模型留痕丢失（"switch record lost"）、原模型恢复后
+   * 永远不换回（restoreAutoSwitchedModel 无据可依）。2026-11-06 报障现场实测：
+   * 此前装配漏了这一项，构造函数兜成恒 null，两次自动换模型全部无痕。
+   */
+  getLedgerDb?: () => import('better-sqlite3').Database | null;
+  /**
    * 列表的本地快照。引擎没就绪时 list 先把上一份显示出来，避免每次冷启动都退成
    * 「定时任务服务正在启动...」。见 ScheduledTaskSnapshotStore。
    */
@@ -61,6 +68,13 @@ export interface CronJobServiceDeps {
     startedAtMs: number;
     finishedAtMs: number;
   }) => string | null;
+  /** [2026-11-09] 重启后丢播报对账钩子：轮询观察到 CronRunInterruptedByRestart
+   *  失败时通知宿主对账会话（实现 openclawRuntimeAdapter.reconcileUnsurfaced-
+   *  InterruptedCronRun）。与 CronJobServiceDeps 同名字段同语义；纯透传。 */
+  onInterruptedRunUnsurfaced?: (info: {
+    jobId: string;
+    lastRunAtMs: number;
+  }) => void;
 }
 
 let cronJobService: CronJobService | null = null;
@@ -83,6 +97,7 @@ export function getCronJobService(): CronJobService {
       getGatewayClient: () => adapter.getGatewayClient(),
       ensureGatewayReady: () => adapter.ensureReady(),
       appDataName: APP_NAME,
+      getLedgerDb: deps.getLedgerDb,
       onModelUnavailableFailure: deps.onModelUnavailableFailure,
       onRunPreflightModelCheck: deps.onRunPreflightModelCheck,
       onRateLimitRetriesExhausted: deps.onRateLimitRetriesExhausted,
@@ -90,6 +105,7 @@ export function getCronJobService(): CronJobService {
       onTimeoutRetriesExhausted: deps.onTimeoutRetriesExhausted,
       taskSnapshot: deps.taskSnapshot,
       getSessionModelForRun: deps.getSessionModelForRun,
+      onInterruptedRunUnsurfaced: deps.onInterruptedRunUnsurfaced,
     });
   }
   return cronJobService;

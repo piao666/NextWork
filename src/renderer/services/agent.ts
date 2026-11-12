@@ -156,6 +156,24 @@ class AgentService {
     }
   }
 
+  async refreshAgentUsage(): Promise<void> {
+    const accountGeneration = store.getState().auth.accountGeneration;
+    try {
+      const agents = await window.electron?.agents?.list?.();
+      if (!agents || store.getState().auth.accountGeneration !== accountGeneration) return;
+      const currentAgents = new Map(store.getState().agent.agents.map(agent => [agent.id, agent]));
+      for (const agent of agents) {
+        const current = currentAgents.get(agent.id);
+        if (!current || (current.createdAt && agent.createdAt && current.createdAt !== agent.createdAt)) continue;
+        if ((agent.lastUsedAt ?? 0) > (current.lastUsedAt ?? 0)) {
+          store.dispatch(updateAgentAction({ id: agent.id, updates: { lastUsedAt: agent.lastUsedAt } }));
+        }
+      }
+    } catch (error) {
+      console.warn('[AgentService] Failed to refresh agent usage:', error);
+    }
+  }
+
   async refreshAgentConfiguration(agentId: string): Promise<void> {
     await this.loadAgents();
     const agent = store.getState().agent.agents.find(item => item.id === agentId);

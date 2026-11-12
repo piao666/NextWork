@@ -10,6 +10,8 @@ import React, {
 import type { CoworkSkillPlacement } from '../../../shared/cowork/skillPlacement';
 import { i18nService } from '../../services/i18n';
 import { PROMPT_KIT_BADGE_CLASS, PROMPT_SKILL_BADGE_CLASS } from '../common/promptContextBadgeStyles';
+import promptIconAssets from '../icons/employeeIconAssets.json';
+import { EmployeeIconName } from '../icons/employeeIconData';
 import { SKILL_SELECTION_ICON_PATH } from '../icons/SkillSelectionIcon';
 
 export interface InlineSkillEditorSkill {
@@ -184,6 +186,21 @@ const findTextPosition = (root: HTMLElement, targetOffset: number): { node: Node
   return { node: tail, offset: 0 };
 };
 
+const createBadgeRemoveIcon = (): SVGSVGElement => {
+  const icon = promptIconAssets[EmployeeIconName.Close];
+  const element = document.createElementNS(SVG_NAMESPACE, 'svg');
+  element.setAttribute('aria-hidden', 'true');
+  element.setAttribute('viewBox', icon.viewBox);
+  element.setAttribute('fill', 'currentColor');
+  element.setAttribute('class', 'absolute inset-0 h-4 w-4 opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100');
+  for (const pathData of icon.paths) {
+    const path = document.createElementNS(SVG_NAMESPACE, 'path');
+    path.setAttribute('d', pathData);
+    element.appendChild(path);
+  }
+  return element;
+};
+
 const createSkillNode = (skill: InlineSkillEditorSkill): HTMLButtonElement => {
   const button = document.createElement('button');
   button.type = 'button';
@@ -197,15 +214,12 @@ const createSkillNode = (skill: InlineSkillEditorSkill): HTMLButtonElement => {
   const skillIcon = document.createElementNS(SVG_NAMESPACE, 'svg');
   skillIcon.setAttribute('aria-hidden', 'true');
   skillIcon.setAttribute('fill', 'currentColor');
-  skillIcon.setAttribute('viewBox', '0 0 1104 1024');
-  skillIcon.setAttribute('class', 'icon-NW_icon_jineng1 absolute h-4 w-4 transition-opacity group-hover:opacity-0');
+  skillIcon.setAttribute('viewBox', '151.304 89.043 786.552 786.552');
+  skillIcon.setAttribute('class', 'icon-NW_icon_jineng1 absolute inset-0 h-4 w-4 scale-[0.875] transition-opacity group-hover:opacity-0 group-focus-visible:opacity-0');
   const skillIconPath = document.createElementNS(SVG_NAMESPACE, 'path');
   skillIconPath.setAttribute('d', SKILL_SELECTION_ICON_PATH);
   skillIcon.appendChild(skillIconPath);
-  const removeIcon = document.createElement('span');
-  removeIcon.className = 'absolute inline-flex h-4 w-4 items-center justify-center text-base leading-none opacity-0 transition-opacity group-hover:opacity-100';
-  removeIcon.textContent = '\u00d7';
-  iconWrap.append(skillIcon, removeIcon);
+  iconWrap.append(skillIcon, createBadgeRemoveIcon());
 
   const label = document.createElement('span');
   label.className = 'min-w-0 truncate';
@@ -226,14 +240,10 @@ const createKitNode = (kit: InlineSkillEditorKit): HTMLButtonElement => {
   iconWrap.className = 'relative inline-flex h-4 w-4 shrink-0 items-center justify-center';
   const kitIcon = document.createElement('i');
   kitIcon.setAttribute('aria-hidden', 'true');
-  kitIcon.className = 'iconfont icon-NW_icon_zhuanjiataojian absolute inline-flex h-4 w-4 items-center justify-center transition-opacity group-hover:opacity-0';
-  kitIcon.style.fontSize = '16px';
+  kitIcon.className = 'iconfont icon-NW_icon_zhuanjiataojian absolute inset-0 inline-flex h-4 w-4 items-center justify-center transition-opacity group-hover:opacity-0 group-focus-visible:opacity-0';
+  kitIcon.style.fontSize = '14px';
   kitIcon.style.lineHeight = '1';
-  const removeIcon = document.createElement('span');
-  removeIcon.setAttribute('aria-hidden', 'true');
-  removeIcon.className = 'absolute inline-flex h-4 w-4 items-center justify-center text-base leading-none opacity-0 transition-opacity group-hover:opacity-100';
-  removeIcon.textContent = '\u00d7';
-  iconWrap.append(kitIcon, removeIcon);
+  iconWrap.append(kitIcon, createBadgeRemoveIcon());
 
   const label = document.createElement('span');
   label.className = 'min-w-0 truncate';
@@ -436,9 +446,13 @@ const InlineSkillEditor = forwardRef<InlineSkillEditorHandle, InlineSkillEditorP
           event.preventDefault();
           restoreCaretToEndRef.current = true;
           if (adjacent.hasAttribute(KIT_ATTRIBUTE)) {
-            onRemoveKit?.(adjacent.getAttribute(KIT_ATTRIBUTE) ?? '');
+            const kitId = adjacent.getAttribute(KIT_ATTRIBUTE) ?? '';
+            adjacent.remove();
+            onRemoveKit?.(kitId);
           } else {
-            onRemoveSkill(adjacent.getAttribute(SKILL_ATTRIBUTE) ?? '');
+            const skillId = adjacent.getAttribute(SKILL_ATTRIBUTE) ?? '';
+            adjacent.remove();
+            onRemoveSkill(skillId);
           }
           return;
         }
@@ -454,14 +468,23 @@ const InlineSkillEditor = forwardRef<InlineSkillEditorHandle, InlineSkillEditorP
   const handleEditorClick = (event: React.MouseEvent<HTMLDivElement>) => {
     if (disabled) return;
     const editor = event.currentTarget;
-    const kitNode = (event.target as HTMLElement).closest<HTMLElement>(`[${KIT_ATTRIBUTE}]`);
+    const eventTarget = event.target instanceof Element ? event.target : null;
+    const kitNode = eventTarget?.closest<HTMLElement>(`[${KIT_ATTRIBUTE}]`);
     if (kitNode) {
-      onRemoveKit?.(kitNode.getAttribute(KIT_ATTRIBUTE) ?? '');
+      event.preventDefault();
+      const kitId = kitNode.getAttribute(KIT_ATTRIBUTE) ?? '';
+      kitNode.remove();
+      onRemoveKit?.(kitId);
+      setCaretAtEditorEnd();
       return;
     }
-    const skillNode = (event.target as HTMLElement).closest<HTMLElement>(`[${SKILL_ATTRIBUTE}]`);
+    const skillNode = eventTarget?.closest<HTMLElement>(`[${SKILL_ATTRIBUTE}]`);
     if (skillNode) {
-      onRemoveSkill(skillNode.getAttribute(SKILL_ATTRIBUTE) ?? '');
+      event.preventDefault();
+      const skillId = skillNode.getAttribute(SKILL_ATTRIBUTE) ?? '';
+      skillNode.remove();
+      onRemoveSkill(skillId);
+      setCaretAtEditorEnd();
       return;
     }
 
@@ -505,7 +528,7 @@ const InlineSkillEditor = forwardRef<InlineSkillEditorHandle, InlineSkillEditorP
         contentEditable={!disabled}
         suppressContentEditableWarning
         data-onboarding-target="home-prompt-textarea"
-        className={`${className} h-full whitespace-pre-wrap break-words overflow-y-auto`}
+        className={`${className} cowork-inline-skill-editor h-full whitespace-pre-wrap break-words overflow-y-auto`}
         style={{ ...style, textIndent: undefined }}
         onInput={emitChange}
         onFocus={onFocus}

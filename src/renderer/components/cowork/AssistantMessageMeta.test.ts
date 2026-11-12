@@ -86,10 +86,12 @@ test('keeps the model-list dark-mode inversion fallback for GLM', () => {
   expect(html).toContain('dark:block brightness-0 invert');
 });
 
-test('uses the same brand fallback as the model list when no image is configured', () => {
+test('renders a monochrome brand fallback in messages when no image is configured', () => {
   const model = { ...modelFixture, iconUrl: undefined, iconUrlDark: undefined };
   const html = renderMeta([model], model.id);
-  expect(html).toContain(renderToStaticMarkup(React.createElement(ModelIcon, { model })));
+  expect(html).toContain(renderToStaticMarkup(React.createElement(ModelIcon, { model, monochromeFallback: true })));
+  expect(html).toContain('brightness-0 dark:invert');
+  expect(renderToStaticMarkup(React.createElement(ModelIcon, { model }))).not.toContain('brightness-0');
 });
 
 test('does not borrow another model image when the recorded model is unavailable', () => {
@@ -116,4 +118,23 @@ test.each([undefined, true, false])('adds its own top margin only when enabled (
 
   expect(metaClasses).toContain('cowork-assistant-message-meta');
   expect(metaClasses.includes('mt-4')).toBe(withTopMargin !== false);
+});
+
+test('fork action reuses the copy action button appearance', () => {
+  const store = configureStore({
+    reducer: () => ({ model: { availableModels: [modelFixture], selectedModel: modelFixture } }),
+  });
+  const html = renderToStaticMarkup(React.createElement(Provider, {
+    store,
+    children: React.createElement(AssistantMessageMeta, {
+      message: { id: 'message-1', type: 'assistant', content: 'Done', timestamp: 1 },
+      turnMetadata: { model: modelFixture.id },
+      onFork: () => undefined,
+    }),
+  }));
+  const actionClasses = [...html.matchAll(/<button[^>]*class="([^"]+)"/g)].map(match => match[1]);
+
+  expect(actionClasses).toHaveLength(2);
+  expect(actionClasses[0]).toBe(actionClasses[1]);
+  expect(html).toContain('h-4 w-4');
 });

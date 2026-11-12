@@ -3,6 +3,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom';
 import { useSelector } from 'react-redux';
 
+import { AgentId } from '@shared/agent';
+import { extractOpenClawCronRunIdFromSessionKey } from '@shared/cowork/openclawCronSessionKey';
 import { selectIsPostpaidEnterpriseAccount } from '../../features/enterpriseAccount/selectors';
 import {
   LocalFileRescueProvider,
@@ -17,11 +19,14 @@ import { i18nService } from '../../services/i18n';
 import { type Artifact, PREVIEWABLE_ARTIFACT_TYPES } from '../../types/artifact';
 import type { CoworkMessage, CoworkSession } from '../../types/cowork';
 import { showShellFailureToast } from '../../utils/localFileActions';
+import { RootState } from '../../store';
+import type { AgentSelectorOption } from '../cowork/AgentContextAvatar';
 import AssistantTurnBlock from '../cowork/AssistantTurnBlock';
 import {
   buildConversationTurns,
   buildDisplayItems,
   getTurnMessageIds,
+  sliceMessagesForCronRun,
 } from '../cowork/messageDisplayUtils';
 import UserMessageItem from '../cowork/UserMessageItem';
 import { formatDateTime, formatScheduledTaskRunError, stripCronMetadataPrefix } from './utils';
@@ -33,6 +38,13 @@ interface RunSessionModalProps {
   runStartedAt?: string | null;
   sessionId?: string | null;
   sessionKey?: string | null;
+  /**
+   * 引擎 CronRunLogEntry.runId（经 ScheduledTaskRun.runId 透传）。
+   * cron 任务复用同一个 session，整份会话消息叠着所有轮次；弹窗靠它把消息
+   * 切片成「本轮 run」的那一段（见 messageDisplayUtils.sliceMessagesForCronRun）。
+   * 老记录缺席时切片退回时间戳就近锚定，再不行维持整会话旧行为。
+   */
+  runId?: string | null;
   runSummary?: string | null;
   runError?: string | null;
   /** BUG-004 超时判定证据：本条 run 的时长。引擎洗掉原文的超时失败靠它翻回
@@ -80,6 +92,7 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
   runStartedAt,
   sessionId,
   sessionKey,
+  runId,
   runSummary,
   runError,
   runDurationMs,
@@ -226,12 +239,46 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
     }
   };
 
+  // 先按 run 切片再清洗：cron 任务复用同一个 session，整份 messages 叠着所有轮次
+  // （2026-11-05 报障「点一条历史出来一大堆重复」）。切片锚点见
+  // sliceMessagesForCronRun 的注释；锚不中时返回原数组，退回旧行为。
+  const runStartedAtMs = useMemo(
+    () => (runStartedAt ? Date.parse(runStartedAt) : null),
+    [runStartedAt],
+  );
+  // 一级锚的 run 身份优先从 sessionKey 的 run 段提取 —— 它与消息 metadata 里
+  // openclawCronRunSessionKey 的 run 段是同一个 UUID（那一轮的 isolated run
+  // sessionId），一定能对上切片的 `:run:<id>` 后缀。台账 runId（detail.runId）
+  // 只能兜底：自动轮它恒为 null（2026-11-09 b5cf3031 报障实测）；手动轮它是
+  // `manual:<jobId>:<ts>:<seq>` 形态（1130 周报报障台账实证），与切片锚的 UUID
+  // 后缀永不匹配——若让它优先，手动轮永远锚不中、落时间戳兜底。两段都缺席时
+  // 整个交给切片函数的时间锚（runId=null）。
+  const effectiveRunId = useMemo(
+    () => (sessionKey ? extractOpenClawCronRunIdFromSessionKey(sessionKey) : null) ?? runId,
+    [runId, sessionKey],
+  );
+  const slicedMessages = useMemo(
+    () => sliceMessagesForCronRun(session?.messages ?? [], effectiveRunId, runStartedAtMs),
+    [session?.messages, effectiveRunId, runStartedAtMs],
+  );
   const cleanedMessages = useMemo(
-    () => cleanRunMessages(session?.messages ?? []),
-    [session?.messages],
+    () => cleanRunMessages(slicedMessages),
+    [slicedMessages],
   );
   const displayItems = useMemo(() => buildDisplayItems(cleanedMessages), [cleanedMessages]);
   const turns = useMemo(() => buildConversationTurns(displayItems), [displayItems]);
+
+  // 回复区头部行（与主会话视图 CoworkSessionDetail 的 assistantHeaderAgent 同一构造）：
+  // 数字员工会话显示员工名+头像，主 agent 显示「主 Agent」+主头像。
+  // 必须传给 AssistantTurnBlock —— 折叠开关判据 canToggleProcess = Boolean(headerAgent)
+  // && …（AssistantTurnBlock.tsx），不传则 AssistantTurnHeader 整块不渲染、过程区
+  // （思考过程+工具调用）永远展不开。2026-11-06 报障「运行历史弹窗点『已完成』
+  // 无法展开看思考过程」正是此处漏传（全库其余传参点都传了）。
+  // agents 未加载完成时短暂落到默认名，加载完成后随 redux 更新自动纠正（同主视图）。
+  const agents = useSelector((state: RootState) => state.agent.agents);
+  const sessionAgent = session?.agentId ? agents.find(a => a.id === session.agentId) : undefined;
+  const headerAgent: AgentSelectorOption = sessionAgent
+    ?? { id: AgentId.Main, name: '', icon: '', enabled: true };
 
   // Detect deliverable file artifacts from the run transcript so the modal
   // shows the same end-of-turn file cards as the main session view.
@@ -394,17 +441,19 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
                 return (
                   <React.Fragment key={turn.id}>
                     {turn.userMessage && (
-                      <UserMessageItem message={turn.userMessage} skills={[]} />
+                      <UserMessageItem message={turn.userMessage} skills={[]} showTimestamp={false} />
                     )}
                     {showAssistantBlock && (
                       <AssistantTurnBlock
                         isPostpaid={isPostpaid}
                         turn={turn}
                         artifacts={turnArtifacts}
+                        headerAgent={headerAgent}
                         localServiceDirectory={sessionCwd}
                         onOpenArtifactPreview={handleOpenArtifactPreview}
                         showTypingIndicator={false}
                         showCopyButtons={true}
+                        showTimestamp={false}
                       />
                     )}
                   </React.Fragment>

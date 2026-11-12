@@ -111,6 +111,15 @@ export const ScheduledTaskDataStatus = {
   Starting: 'starting',
   Loading: 'loading',
   Ready: 'ready',
+  /**
+   * 加载失败后正在自动重试（2026-11-05 用户要求：首屏超时不再是「停下等人点重试」）。
+   *
+   * 它与 Loading 的区别只在文案：Loading 是「正常的一次请求还没回来」，Retrying 是
+   * 「已经失败过、正在自己补火」。分开是因为 cron.list 超时要等满 30 秒网关超时，
+   * 用户盯着「正在加载定时任务...」几十秒会以为卡死，得让他知道后台确实在重试。
+   * 三次重试都失败才落 Error（那时才出现手动「重试」按钮）。
+   */
+  Retrying: 'retrying',
   Error: 'error',
 } as const;
 export type ScheduledTaskDataStatus =

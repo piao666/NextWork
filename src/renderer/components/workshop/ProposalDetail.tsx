@@ -15,7 +15,6 @@
  * - 底部按钮只有「不采纳 / 修改 / 采纳」三个。旧版这里还有一个「评测」按钮
  *   （`skills.proposals.evaluate`），**设计稿没有它的入口**，已按稿移除。
  */
-import { ClockIcon } from '@heroicons/react/24/outline';
 import React from 'react';
 
 import type { SkillProposalInspectResult, SkillProposalManifestEntry } from '../../../shared/skills/workshop';
@@ -166,7 +165,7 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
     //   同一次、同一个诉求）：纯 `95.29%` 在窄窗口下跟着一起缩，两侧多出了原来没有的留白。
     //   现写 `min(100%, max(972px, 95.29%))`：内容盒 <1020 恒 972（= 原 `max-w-[972px]`
     //   在窄窗口下的实际行为），>1020 按比例放大；极窄时外层 `min(100%,…)` 兜底成满宽。
-    <div className="mx-auto flex min-h-0 min-w-0 w-[min(100%,max(972px,95.29%))] flex-1 flex-col pt-4 pb-6 px-5">
+    <div className="workshop-detail workshop-scrollbar mx-auto flex min-h-0 min-w-0 w-[min(100%,max(972px,95.29%))] flex-1 flex-col overflow-y-auto pt-4 pb-6 px-5">
       {/* 头部一行：左 kind 胶囊、右状态（待处理给等待时长、终态给胶囊）。
           两样都在 `ProposalChrome.tsx` 里，与「待处理」那张大卡共用同一份实现。 */}
       <div className="flex shrink-0 items-center justify-between gap-3">
@@ -195,7 +194,7 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
           ⇒ 原来是 `text-[22px] font-semibold leading-[30px]`，**三个值全改了**
           （22→16、semibold(600)→**medium(500)**、30→24）。**这是设计稿的更新，不是笔误** ——
           他给的就是 16px，比原来小一档。 */}
-      <h3 className="mt-5 shrink-0 text-[16px] font-medium leading-6 tracking-normal text-foreground">
+      <h3 className="mt-3 shrink-0 text-[16px] font-medium leading-6 tracking-normal text-foreground">
         {displayProposalHeading(entry)}
         <span className="mx-2">/</span>
         {displayProposalSkillName(entry)}
@@ -227,11 +226,11 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
           · ⚠️ 支持文件那段**改成 0 也显示**：设计稿上是「0个支持文件」，
             原来卡在 `supportFileCount > 0`，一条支持文件都没有时整段消失（他报「这块还少内容」）。
             只保留 `record` 这个条件（inspect 还没回来时不显示，免得先闪一个 0）。 */}
-      <div className="mt-3 flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 text-[12px] leading-[18px] text-[#868686]">
+      <div className="workshop-detail-meta mt-3 flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 text-[12px] leading-[18px] text-[#868686]">
         <AuthorLine />
         <MetaSeparator />
         <span className="flex items-center gap-1">
-          <ClockIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <img src={`${import.meta.env.BASE_URL}skill/workshop-clock.svg`} className="h-3.5 w-3.5 shrink-0" alt="" aria-hidden="true" />
           {formatEditedAt(record?.updatedAt ?? entry.updatedAt)}
         </span>
         {proposedVersionLabel && (
@@ -258,7 +257,7 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
                   两者会变成父级 flex 的两个子项、被 `gap-x-3` 拉开成 12px。 */}
             <span className="flex items-center gap-1">
               <i
-                className="iconfont icon-Nw_icon_wenjianjia1 shrink-0 text-[14px] leading-none"
+                className="iconfont icon-Nw_icon_wenjianjia1 h-[14px] w-[14px] shrink-0 !text-[14px] leading-none"
                 aria-hidden="true"
               />
               {supportFileCount} 个支持文件
@@ -293,7 +292,7 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
           万一哪天又要跟皮肤，重新挂上根节点那一个属性就恢复。 */}
       <div
         data-workshop-detail-code="true"
-        className="relative mt-4 min-h-0 flex-1 overflow-hidden rounded-2xl bg-[#F3F4F6]"
+        className="relative mt-4 min-h-[186px] flex-1 overflow-hidden rounded-2xl bg-[#F3F4F6]"
       >
         {detailLoading && !detail ? (
           <div className="py-10 text-center text-[13px] text-[#868686]">正在读取提案内容…</div>
@@ -316,7 +315,7 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
           //   是导出时附带的字体族，本模块一贯不动这个类）。
           <div
             data-workshop-detail-code="true"
-            className="h-full overflow-y-auto bg-[#F3F4F6] pt-3 px-4 pb-5"
+            className="workshop-scrollbar h-full overflow-y-auto bg-[#F3F4F6] pt-3 px-4 pb-5"
           >
             <pre className="whitespace-pre-wrap bg-transparent !m-0 !p-0 font-sans text-[12px] leading-[22px] tracking-normal text-[#3D3D3D]">
               {detail?.content ?? ''}
@@ -339,11 +338,6 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
             )}
           </div>
         )}
-        <div
-          aria-hidden="true"
-          data-workshop-detail-fade="true"
-          className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-[#F3F4F6] to-[#F3F4F600]"
-        />
       </div>
 
       {/* 按钮行。按设计稿靠右排（`justify-end`），左边**不留状态原因文字**（旧版在那儿写过 statusReason，
@@ -351,7 +345,7 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
           ⚠️ **2026-10-23 上间距 24px→16px**（用户：「这块上间距 16px」）⇒ `mt-6`→**`mt-4`**。
           「底部对齐」不靠本行自己 —— 它排在根容器的 `pb-1` 之上，上面正文块 `flex-1`
           把剩余高度全吃掉 ⇒ 这一行自然停在底部（**别给根容器换回居中/两端对齐**）。 */}
-      <div className="mt-4 flex shrink-0 items-center justify-end gap-3">
+      {isPending && <div className="mt-4 flex shrink-0 items-center justify-end gap-3">
         {/* 修订 run 执行中的说明（2026-10-29）。**这一行与「修改」按钮的点击提示是两回事**：
             这里管「不用点也能知道为什么是灰的」，`onAdjustBlocked` 管「点了要有一句话」。
             用户要的是后者（「点击的时候有个消息提示」），前者是既有的「扫描中…」同款惯例。 */}
@@ -381,7 +375,7 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
             <span className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent" />
             正在读取提案…
           </span>
-        ) : isPending ? (
+        ) : (
           <>
             <button
               type="button"
@@ -417,10 +411,8 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
               采纳
             </button>
           </>
-        ) : (
-          <span className="text-[13px] text-[#868686]">该提案已处理，不能撤销</span>
         )}
-      </div>
+      </div>}
     </div>
   );
 };

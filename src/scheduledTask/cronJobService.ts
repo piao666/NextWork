@@ -1,6 +1,6 @@
 import { BrowserWindow } from 'electron';
 
-import { classifyErrorKey } from '../common/coworkErrorClassify';
+import { classifyErrorKey, CoworkErrorI18nKey } from '../common/coworkErrorClassify';
 import { normalizeModelIdForFailover } from '../main/libs/agentEngine/coworkAutoFailover';
 import { recordGatewayConnectionEvent } from '../main/libs/agentEngine/gatewayConnectionDiagnostics';
 import { getAllServerModelMetadata } from '../main/libs/claudeSettings';
@@ -8,7 +8,10 @@ import {
   isManagedSessionKey,
   parseChannelSessionKey,
 } from '../main/libs/openclawChannelSessionSync';
-import { peekRecentOpenClawTokenProxyQuotaError } from '../main/libs/openclawTokenProxy';
+import {
+  peekFreshOpenClawTokenProxyEndpointClosedError,
+  peekRecentOpenClawTokenProxyQuotaError,
+} from '../main/libs/openclawTokenProxy';
 import { replaceUserVisibleEngineBrandText } from '../shared/branding/openClawBrandText';
 import { OPENCLAW_ENGINE_HOME_DIRNAME } from '../shared/openclawEngineHome';
 import { PlatformRegistry } from '../shared/platform';
@@ -32,7 +35,9 @@ import {
   TaskStatus,
 } from './constants';
 import { isScheduledTaskContextOverflowError } from './contextOverflowFailure';
+import { resolveTaskDisplayName } from './displayName';
 import { clearModelSwitch, readModelSwitch, writeModelSwitch } from './modelSwitchLedger';
+import { listDroppedRuns, listAllDroppedRuns, clearDroppedRun, type DroppedRunLedgerEntry } from './droppedRunLedger';
 import { isScheduledTaskModelUnavailableError } from './modelUnavailable';
 import { isScheduledTaskRateLimitError } from './rateLimitFailure';
 import { createRunFilter } from './runFilter';
@@ -145,6 +150,13 @@ interface GatewayJobState {
 interface GatewayJob {
   id: string;
   name: string;
+  /**
+   * 引擎可选的人类可读标签（cron-tool-schema.ts：「Human-readable label」）。
+   * `name` 是路由/去重身份，对话里由模型创建的任务常是英文 slug；真正该给用户
+   * 看的中文名往往只落在这里。不映射它，UI 就只能显示 slug（2026-11-07 实报
+   * 「每日成语分享」显示成 daily-idiom-share）。
+   */
+  displayName?: string;
   description?: string;
   enabled: boolean;
   schedule: GatewaySchedule;
@@ -167,6 +179,12 @@ interface GatewayRunLogEntry {
   error?: string;
   sessionId?: string;
   sessionKey?: string;
+  /**
+   * 引擎 CronRunLogEntry.runId：会话消息 metadata 里 openclawCronRunSessionKey
+   * （cron:<jobId>:run:<runId>）的 run 段。运行历史弹窗用它把整个会话切片成
+   * 本轮 run 的消息（2026-11-05）。缺失时弹窗退回时间戳就近锚定。
+   */
+  runId?: string;
   runAtMs?: number;
   durationMs?: number;
   jobName?: string;
@@ -200,6 +218,12 @@ interface GatewayRunLogEntry {
  */
 const CRON_RUNS_MIN_PAGE_SIZE = 50;
 const CRON_RUNS_MAX_PAGE_SIZE = 200;
+
+/**
+ * listAllRuns 单次加载最多向引擎翻的页数（每页 ≤200 行，即最多看 2000 行原始
+ * run log）。用途见 listAllRuns 里的翻页保险丝注释。
+ */
+const MAX_RUN_HISTORY_PAGES = 10;
 
 /** 请求条数归一化：非有限值当 0，负数归零，小数向下取整。 */
 function normalizeRunPageNumber(value: number): number {
@@ -347,6 +371,25 @@ interface CronJobServiceDeps {
     startedAtMs: number;
     finishedAtMs: number;
   }) => string | null;
+  /**
+   * [2026-11-09] 重启后丢播报对账钩子：轮询观察到 job.state 是
+   * `CronRunInterruptedByRestart`（应用退出/重启打断的那轮）的 error 时调用。
+   *
+   * 背景（1109 现场，fengyan Mac，job da45b58e「科技早报」）：引擎 startup repair
+   * 在 bootstrap 阶段把被杀的 run 标 error 并 emit 失败事件，而客户端 ws 要再等
+   * ~1s 才握手成功 —— **事件先于连接发出，丢了就永远丢了**。job.state 是
+   * cron.list 拉的（详情页/运行历史看得到失败），会话转录是推的（一个字没有），
+   * 两边对不上。
+   *
+   * 只收 `CronRunInterruptedByRestart` 这一个 key：其余 error 维持「首轮不重放」
+   * 的刻意取舍（见 pollOnce 首轮分支注释）。同步、无返回值、**不许抛**（与
+   * onRateLimitRetriesExhausted 同纪律：15s 轮询尾段调用）。
+   */
+  onInterruptedRunUnsurfaced?: (info: {
+    jobId: string;
+    /** 被打断那轮的起跑时刻（job.state.lastRunAtMs，startup repair 写的是 run 起飞时刻）。 */
+    lastRunAtMs: number;
+  }) => void;
 }
 
 /** Delivery routing summary cached per job for synchronous lookups. */
@@ -461,6 +504,39 @@ export function isInternalScheduledTaskJob(job: InternalScheduledTaskCandidate):
     typeof payloadText === 'string' &&
     payloadText.trim().startsWith(InternalTaskMarker.MemoryCorePayloadPrefix)
   );
+}
+
+/**
+ * 已被引擎收敛删除的 OpenClaw 系统任务（skill history scan）留在 run log 里的
+ * 孤儿行判别。
+ *
+ * `internalJobIds` 按「当前活着的 job」反查 payload.kind，盖不住 job 已删的行：
+ * 扫描周期置 0 / agent 或 workspace 消失时，引擎会把 skill-history-scan-* 的
+ * 系统 job 整个收敛删除（skill-history-scan-monitor.ts 的 stale monitor
+ * cleanup），但 task_runs 里它名下的历史行按「job 删除后历史保留」的通用规则
+ * 留存 —— jobId 匹配不到任何活 job，过滤漏掉，就以 summary 文本当标题、
+ * 打上「任务已删除」混进用户运行历史（2026-11-06 现场就是这批
+ * "skill history scan completed / Skill history scan failed for ..."）。
+ *
+ * 孤儿行上没有 job 可查 payload.kind，只能认引擎 run summary 常量
+ * （openclaw/src/skills/workshop/history-scan-cron.ts 全部三条出口）：
+ * 'skill history scan completed' / 'skill history scan disabled' /
+ * `Skill history scan failed for <workspace>: ...`。这些是引擎写库的机器
+ * 常量而非用户文案，与错误判据靠 code 的原则不冲突。
+ *
+ * 心跳/收藏审阅不在此列：那两个 monitor job 由引擎常驻收敛，没有「关掉开关
+ * 即删 job」的出口，孤儿形态没有现场；发现再补，别先放大判面。
+ */
+const SKILL_HISTORY_SCAN_RUN_SUMMARIES: ReadonlySet<string> = new Set([
+  'skill history scan completed',
+  'skill history scan disabled',
+]);
+
+function isOrphanedInternalRunEntry(entry: GatewayRunLogEntry): boolean {
+  const summary = typeof entry.summary === 'string' ? entry.summary.trim() : '';
+  if (!summary) return false;
+  if (SKILL_HISTORY_SCAN_RUN_SUMMARIES.has(summary)) return true;
+  return summary.startsWith('Skill history scan failed for ');
 }
 
 /**
@@ -690,6 +766,7 @@ function buildRuntimePathPatch(job: GatewayJob, appDataName?: string): { payload
 type GatewayJobRepairPatch = {
   payload?: GatewayPayload;
   sessionTarget?: SessionTargetType;
+  delivery?: GatewayDelivery;
 };
 
 export function buildGatewayJobRepairPatch(
@@ -700,6 +777,18 @@ export function buildGatewayJobRepairPatch(
   const runtimePathPatch = buildRuntimePathPatch(job, appDataName);
   if (runtimePathPatch) {
     patch.payload = runtimePathPatch.payload;
+  }
+
+  // [1110 需求] 存量 announce 任务补盖 bestEffort=true（见 toGatewayDelivery 同名
+  // 注释）。cron.update 的 delivery patch 按字段合并，缺省字段 = 保留旧值，所以
+  // 这里只带 mode+bestEffort 就够；mode 与现值相同，纯防 schema 拒收。
+  // 幂等：引擎读回 bestEffort=true 后本条不再触发。显式 false 的任务（将来若
+  // 有 UI 开关写出）不动——只补「从未设置」的那批。
+  if (
+    job.delivery?.mode === DeliveryMode.Announce &&
+    typeof job.delivery.bestEffort !== 'boolean'
+  ) {
+    patch.delivery = { mode: DeliveryMode.Announce, bestEffort: true };
   }
 
   const sessionKey = job.sessionKey?.trim() ?? '';
@@ -779,7 +868,16 @@ function toGatewayDelivery(
     ...(openclawChannel ? { channel: openclawChannel } : {}),
     ...(delivery.to ? { to: delivery.to } : {}),
     ...(delivery.accountId ? { accountId: delivery.accountId } : {}),
-    ...(typeof delivery.bestEffort === 'boolean' ? { bestEffort: delivery.bestEffort } : {}),
+    // [1110 需求] IM 通知投递默认 bestEffort=true：任务主体跑完即成功，通知没送出去
+    // 只降级为「未投递」徽标，不再把整轮拉成 error（引擎 delivery-dispatch 的
+    // bestEffort 分支）。显式给了 boolean 时照传——将来要做「投递必须成功」的开关
+    // 直接在这条透传上接。none/webhook 不盖：none 没有投递；webhook 的失败语义
+    // 用户自己看着回调方，客户端不做降级决定。
+    ...(typeof delivery.bestEffort === 'boolean'
+      ? { bestEffort: delivery.bestEffort }
+      : delivery.mode === DeliveryMode.Announce
+        ? { bestEffort: true }
+        : {}),
   };
   return result;
 }
@@ -906,6 +1004,11 @@ export function mapGatewayJob(job: GatewayJob): ScheduledTask {
   return {
     id: job.id,
     name: brandSafe(job.name),
+    // displayName 只做展示，不参与路由/去重身份，所以原样消毒后单独带出；
+    // 空串不落，让 resolveTaskDisplayName 干净地回退到 name。
+    ...(job.displayName?.trim()
+      ? { displayName: brandSafe(job.displayName.trim()) }
+      : {}),
     description: brandSafe(job.description ?? ''),
     enabled: job.enabled,
     schedule: mapGatewaySchedule(job.schedule),
@@ -939,6 +1042,9 @@ export function mapGatewayRun(
     taskId: entry.jobId,
     sessionId: entry.sessionId ?? null,
     sessionKey: entry.sessionKey ?? null,
+    // 引擎交付的 runId 一路透传到渲染层，运行历史弹窗按它切片会话消息（见
+    // ScheduledTaskRun.runId 的注释）。此前被这里丢弃，弹窗只能整会话渲染。
+    runId: entry.runId ?? null,
     status,
     startedAt: new Date(tsMs).toISOString(),
     finishedAt:
@@ -978,6 +1084,38 @@ function mapRunningJobToRun(job: GatewayJob): ScheduledTaskRun | null {
     // 运行中的那一轮还没跑到落模型的那一步；显示 null 比猜一个更诚实。
     model: null,
     // 投递发生在 run 收尾，运行中的轮次同样如实缺席。
+    deliveryStatus: null,
+    delivered: null,
+    deliveryChannel: null,
+  };
+}
+
+/**
+ * [2026-11-07「照杀但补记录」] 本地台账里的丢终态 run → 运行历史合成行。
+ *
+ * 被网关重启硬杀的 run 在引擎侧 cron.runs 永远缺行（1106 报障：17:15 那轮
+ * 8ae855e6 从未出现，运行历史 17:01 → 17:30 凭空缺一格）。写侧在
+ * openclawRuntimeAdapter.surfaceDroppedCronRunNotice 落 kv（droppedRunLedger），
+ * 这里把它合成 error 行并进 listRuns 结果 —— 用户翻运行历史看得到这轮存在过、
+ * 为什么没了。runId 透传：点开这条历史，弹窗还能按 run 切片看到那轮的消息。
+ * 引擎后来补写了同 runId 的 gateway 行（事件迟到但进程没死）时由调用方判重跳过。
+ */
+function mapDroppedRunToRun(entry: DroppedRunLedgerEntry): ScheduledTaskRun {
+  return {
+    id: `${entry.jobId}-dropped-${entry.runId ?? entry.startedAtMs}`,
+    taskId: entry.jobId,
+    sessionId: entry.sessionId,
+    sessionKey: null,
+    runId: entry.runId,
+    status: TaskStatus.Error,
+    startedAt: new Date(entry.startedAtMs).toISOString(),
+    // run 已死（丢终态兜底触发的前提），finished 如实给值，别挂 null 冒充「还在跑」。
+    finishedAt: new Date(entry.startedAtMs).toISOString(),
+    durationMs: null,
+    error: entry.errorText || null,
+    summary: null,
+    deliveryError: null,
+    model: null,
     deliveryStatus: null,
     delivered: null,
     deliveryChannel: null,
@@ -1058,6 +1196,11 @@ export class CronJobService {
     jobId: string;
     attempts: number;
   }) => void;
+  /** 见 CronJobServiceDeps.onInterruptedRunUnsurfaced（1109 重启后丢播报对账）。 */
+  private readonly onInterruptedRunUnsurfaced?: (info: {
+    jobId: string;
+    lastRunAtMs: number;
+  }) => void;
   private pollingTimer: ReturnType<typeof setTimeout> | null = null;
   private lastKnownStates: Map<string, string> = new Map();
   private lastKnownRunAtMs: Map<string, number> = new Map();
@@ -1125,6 +1268,7 @@ export class CronJobService {
     this.onRateLimitRetriesExhausted = deps.onRateLimitRetriesExhausted;
     this.onRunTimeoutFailure = deps.onRunTimeoutFailure;
     this.onTimeoutRetriesExhausted = deps.onTimeoutRetriesExhausted;
+    this.onInterruptedRunUnsurfaced = deps.onInterruptedRunUnsurfaced;
     this.getSessionModelForRun = deps.getSessionModelForRun;
     this.taskSnapshot = deps.taskSnapshot;
   }
@@ -1268,6 +1412,11 @@ export class CronJobService {
         await client.request('cron.update', { id: job.id, patch });
         if (patch.payload) job.payload = patch.payload;
         if (patch.sessionTarget) job.sessionTarget = patch.sessionTarget;
+        // delivery patch 按字段合并：把盖上的 bestEffort 并回内存对象，
+        // 否则同一次 list 之后的映射仍读到 undefined（引擎侧已生效，只是本地视图滞后）。
+        if (patch.delivery && job.delivery) {
+          job.delivery = { ...job.delivery, ...patch.delivery };
+        }
         console.log('[CronJobService] repaired scheduled task gateway fields:', job.id);
       } catch (error) {
         console.warn('[CronJobService] failed to repair scheduled task gateway fields:', job.id, error);
@@ -1334,7 +1483,7 @@ export class CronJobService {
         : {}),
     });
     const mapped = mapGatewayJob(job);
-    this.jobNameCache.set(mapped.id, mapped.name);
+    this.jobNameCache.set(mapped.id, resolveTaskDisplayName(mapped));
     this.cacheJobDelivery(mapped.id, mapped.delivery);
     return mapped;
   }
@@ -1360,7 +1509,7 @@ export class CronJobService {
     await this.normalizeJobSessionTarget(id, input, patch);
     const job = await client.request<GatewayJob>('cron.update', { id, patch });
     const mapped = mapGatewayJob(job);
-    this.jobNameCache.set(mapped.id, mapped.name);
+    this.jobNameCache.set(mapped.id, resolveTaskDisplayName(mapped));
     this.cacheJobDelivery(mapped.id, mapped.delivery);
     return mapped;
   }
@@ -1633,6 +1782,11 @@ export class CronJobService {
     const pageSize = getGatewayRunPageSize(targetCount);
     logGatewayRunPageClamp('job', targetCount, visibleOffset, pageSize);
 
+    // 引擎侧已回填的 runId（判重用）：本地台账的合成行只在引擎**没有**对应行时
+    // 并入 —— 事件迟到但进程没死的那种丢终态，引擎后来补写了 cron.runs，此时
+    // 顺手清掉台账行，双记一条也不留。
+    const gatewayRunIds = new Set<string>();
+
     while (visibleRuns.length < targetCount) {
       const requestLimit = getGatewayRunRequestLimit(pageSize, targetCount - visibleRuns.length);
       const result = await client.request<{ entries?: GatewayRunLogEntry[] }>('cron.runs', {
@@ -1646,6 +1800,9 @@ export class CronJobService {
       if (entries.length === 0) break;
 
       for (const entry of entries) {
+        if (typeof entry.runId === 'string' && entry.runId.trim()) {
+          gatewayRunIds.add(entry.runId.trim());
+        }
         const run = this.backfillRunModelFromSession(mapGatewayRun(entry, job?.delivery));
         if (!matchesRunFilter(run, filter)) continue;
         visibleRuns.push(run);
@@ -1654,6 +1811,27 @@ export class CronJobService {
 
       rawOffset += entries.length;
       if (entries.length < requestLimit) break;
+    }
+
+    // 「照杀但补记录」：本地台账的丢终态 run 合成行并进结果（见 mapDroppedRunToRun
+    // 的注释）。数量级极小（每个被硬杀的 run 至多一条），放在 targetCount 截断之后
+    // 再整体排序切片，不挤占 gateway 行的配额。
+    try {
+      const db = this.getLedgerDb();
+      if (db) {
+        for (const entry of listDroppedRuns(db, jobId)) {
+          if (entry.runId && gatewayRunIds.has(entry.runId)) {
+            clearDroppedRun(db, jobId, entry.runId);
+            continue;
+          }
+          const run = mapDroppedRunToRun(entry);
+          if (!matchesRunFilter(run, filter)) continue;
+          visibleRuns.push(run);
+        }
+      }
+    } catch (error) {
+      // 台账是显示层补丁，读失败只丢补丁不丢主列表。
+      console.warn('[CronJobService] failed to merge dropped-run ledger entries:', jobId, error);
     }
 
     return sortRunsByStartedAtDesc(visibleRuns).slice(visibleOffset, visibleOffset + visibleLimit);
@@ -1673,7 +1851,18 @@ export class CronJobService {
       id: jobId,
       limit: 1,
     });
-    return typeof result.total === 'number' ? result.total : 0;
+    const gatewayTotal = typeof result.total === 'number' ? result.total : 0;
+    // 「照杀但补记录」：本地台账的丢终态行也计入总数（listRuns 会把它们并进
+    // 列表），翻页计数才对得上。极端情况下引擎后来补写、listRuns 顺手清了台账，
+    // total 短暂偏大一条 —— 下一轮轮询自愈，可接受。
+    let droppedTotal = 0;
+    try {
+      const db = this.getLedgerDb();
+      if (db) droppedTotal = listDroppedRuns(db, jobId).length;
+    } catch {
+      // 计数是显示层补丁，失败按 0 算。
+    }
+    return gatewayTotal + droppedTotal;
   }
 
   async listAllRuns(
@@ -1696,7 +1885,9 @@ export class CronJobService {
     const internalJobIds = new Set(
       jobs.filter(job => isInternalScheduledTaskJob(job)).map(job => job.id),
     );
-    const nameMap = new Map(jobs.map(job => [job.id, job.name]));
+    // 运行历史里的任务名是给人看的，displayName 优先 —— `name` 是路由/去重身份，
+    // 对话里由模型创建的任务常常是英文 slug（2026-11-07：daily-idiom-share）。
+    const nameMap = new Map(jobs.map(job => [job.id, resolveTaskDisplayName(job) || job.id]));
     // Run-history suppression needs each job's full delivery config (jobs
     // without an explicit delivery target must not show delivery failures).
     const deliveryMap = new Map(jobs.map(job => [job.id, job.delivery]));
@@ -1708,7 +1899,7 @@ export class CronJobService {
       if (!run || !matchesRunFilter(run, filter)) continue;
       visibleRuns.push({
         ...run,
-        taskName: job.name || job.id,
+        taskName: resolveTaskDisplayName(job) || job.id,
       });
     }
 
@@ -1716,7 +1907,20 @@ export class CronJobService {
     const pageSize = getGatewayRunPageSize(targetCount);
     logGatewayRunPageClamp('all', targetCount, visibleOffset, pageSize);
 
+    // 翻页保险丝：被过滤掉的行（内部 job / 孤儿系统行 / 状态日期不匹配）不计入
+    // 可见条数，循环会一直向后翻直到填满或翻完。引擎侧 cron.runs 每页都是一次
+    // task_runs 全表读 + 排序（task-run-history.ts 没有 SQL 级分页），行数大的
+    // 库（高频系统扫描 + 每轮失败都记行）会把首屏拖成几十次串行全表读。这里把
+    // 单次加载封顶在 MAX_RUN_HISTORY_PAGES 页——可见条数不足就少给几条，别把
+    // 整本翻完。正解（SQL 分页 + 行数保留上限）在引擎侧，见
+    // docs/engine-diagnostics/ 的对应文档。
+    let fetchedPages = 0;
+    // 引擎侧已回填的 runId（判重用，语义同 listRuns 的同名集合）。
+    const gatewayRunIds = new Set<string>();
+
     while (visibleRuns.length < targetCount) {
+      if (fetchedPages >= MAX_RUN_HISTORY_PAGES) break;
+      fetchedPages++;
       const requestLimit = getGatewayRunRequestLimit(pageSize, targetCount - visibleRuns.length);
       const result = await client.request<{ entries?: GatewayRunLogEntry[] }>('cron.runs', {
         scope: 'all',
@@ -1729,6 +1933,13 @@ export class CronJobService {
 
       for (const entry of entries) {
         if (internalJobIds.has(entry.jobId)) continue;
+        if (typeof entry.runId === 'string' && entry.runId.trim()) {
+          gatewayRunIds.add(entry.runId.trim());
+        }
+        // job 还活着的内部行由上面那道盖住；job 已被引擎收敛删除的孤儿行
+        // （skill history scan 等）在这里按 summary 常量补判，见
+        // isOrphanedInternalRunEntry 的注释。
+        if (isOrphanedInternalRunEntry(entry)) continue;
         const run = this.backfillRunModelFromSession(mapGatewayRun(entry, deliveryMap.get(entry.jobId)));
         if (!matchesRunFilter(run, filter)) continue;
         visibleRuns.push({
@@ -1747,6 +1958,30 @@ export class CronJobService {
 
       rawOffset += entries.length;
       if (entries.length < requestLimit) break;
+    }
+
+    // 「照杀但补记录」：本地台账的丢终态 run 并进跨任务列表（语义同 listRuns
+    // 的合并块；内部 job 的判重靠 nameMap 缺席 + taskDeleted 打标）。
+    try {
+      const db = this.getLedgerDb();
+      if (db) {
+        for (const entry of listAllDroppedRuns(db)) {
+          if (internalJobIds.has(entry.jobId)) continue;
+          if (entry.runId && gatewayRunIds.has(entry.runId)) {
+            clearDroppedRun(db, entry.jobId, entry.runId);
+            continue;
+          }
+          const run = mapDroppedRunToRun(entry);
+          if (!matchesRunFilter(run, filter)) continue;
+          visibleRuns.push({
+            ...run,
+            taskName: nameMap.get(entry.jobId) || entry.jobId,
+            taskDeleted: !nameMap.has(entry.jobId),
+          });
+        }
+      }
+    } catch (error) {
+      console.warn('[CronJobService] failed to merge dropped-run ledger entries (all):', error);
     }
 
     return sortRunsByStartedAtDesc(visibleRuns).slice(visibleOffset, visibleOffset + visibleLimit);
@@ -1828,7 +2063,7 @@ export class CronJobService {
       this.jobDeliveryCache.clear();
       this.runningJobIds.clear();
       for (const job of jobs) {
-        this.jobNameCache.set(job.id, job.name);
+        this.jobNameCache.set(job.id, resolveTaskDisplayName(job));
         this.cacheJobDelivery(job.id, job.delivery);
         if (job.state.runningAtMs) {
           this.runningJobIds.add(job.id);
@@ -1854,6 +2089,10 @@ export class CronJobService {
             // 显式排除前三条的领地，这里只是兜底「时长贴上限 + 引擎说不出原因」的
             // 那一种 —— 同模型重跑，不碰任务配置。成功清零也在这一跳里做。
             this.maybeAutoRetryTimedOutRun(job, task);
+            // [2026-11-09] 重启后丢播报对账：跳变分支兜「本进程活着但 ws 短暂断开
+            // 时引擎（热）重启」的丢事件形态；跨进程丢事件（事件早于 ws 握手）由
+            // 首轮分支那道例外补。钩子自带五层幂等闸，重复观察无害。
+            this.maybeReconcileInterruptedRun(job, task);
             // 限流那条与上面两条同源：都只在**观察到状态跳变**时动手 —— app 启动后
             // 才看到的历史失败不重跑（首轮 `previousHash === undefined` 那道闸已经
             // 挡掉了），用户手点「运行」走的是另一条路（handlers 里的 run）。
@@ -1869,6 +2108,15 @@ export class CronJobService {
             const task = mapGatewayJob(job);
             if (task.state.lastStatus !== 'error') {
               this.emitStatusUpdate(task.id, task.state);
+            } else {
+              // [2026-11-09] 首轮唯一的例外：CronRunInterruptedByRestart。这种失败
+              // 的播报事件由引擎 startup repair 在 bootstrap 阶段 emit —— 早于任何
+              // ws 握手，跨进程重启后**必丢**（1109 现场：事件 11:37:18.63 发出、
+              // ws 11:37:19.49 才握手成功）。job.state 拉得到（详情页/运行历史有失
+              // 败行），会话转录推不到 —— 这个钩子就是对账补落条的入口。其余 error
+              // 维持「不重放」：钩子侧还有五层幂等闸（见 adapter
+              // reconcileUnsurfacedInterruptedCronRun）。
+              this.maybeReconcileInterruptedRun(job, task);
             }
           }
         }
@@ -1880,7 +2128,7 @@ export class CronJobService {
             const runs = await this.listRuns(job.id, 1, 0);
             if (runs[0]) {
               const task = mapGatewayJob(job);
-              this.emitRunUpdate({ ...runs[0], taskName: task.name });
+              this.emitRunUpdate({ ...runs[0], taskName: resolveTaskDisplayName(task) });
             }
           } catch {
             // Ignore run fetch failures during polling.
@@ -2126,6 +2374,29 @@ export class CronJobService {
    *
    * 判据、口径与「将来要修该动哪里」一并收在 maybeScheduleRateLimitRetry 的注释里。
    */
+  /**
+   * [2026-11-09] 轮询观察到「应用退出/重启打断的那轮」失败时，交钩子对账会话里
+   * 报过没有（见 CronJobServiceDeps.onInterruptedRunUnsurfaced 的现场与判据）。
+   *
+   * 只认 `CronRunInterruptedByRestart` 一个 key（与 1107 拍板的
+   * RESTART_WINDOW_ERROR_KEYS 口径一致：本场景的成因只有「跑着的时候进程没了」）；
+   * `CronRunNoOutput`、预检失败等别的 error 不属于丢播报补偿的领地，首轮照旧
+   * 静默。lastRunAtMs 必须是数值（startup repair 恒写 run 起飞时刻，拿不到就不补）。
+   * 钩子抛错吞掉 —— 它在轮询链路里，不能炸穿 pollOnce。
+   */
+  private maybeReconcileInterruptedRun(job: GatewayJob, task: ScheduledTask): void {
+    if (task.state.lastStatus !== 'error') return;
+    const lastError = task.state.lastError ?? '';
+    if (classifyErrorKey(lastError) !== CoworkErrorI18nKey.CronRunInterruptedByRestart) return;
+    const lastRunAtMs = job.state.lastRunAtMs;
+    if (typeof lastRunAtMs !== 'number' || !Number.isFinite(lastRunAtMs)) return;
+    try {
+      this.onInterruptedRunUnsurfaced?.({ jobId: job.id, lastRunAtMs });
+    } catch (error) {
+      console.warn(`[CronJobService] interrupted-run reconcile hook failed for job ${job.id}:`, error);
+    }
+  }
+
   private logAutoRetryDecision(job: GatewayJob, task: ScheduledTask): void {
     if (task.state.lastStatus !== TaskStatus.Error) return;
     const lastError = task.state.lastError ?? '';
@@ -2135,6 +2406,7 @@ export class CronJobService {
     const quotaEvidence = {
       preDeductionShortOfBalance:
         peekRecentOpenClawTokenProxyQuotaError()?.preDeductionShortOfBalance === true,
+      endpointClosed: !!peekFreshOpenClawTokenProxyEndpointClosedError(),
     };
     const modelUnavailable = !!lastError
       && isScheduledTaskModelUnavailableError(lastError, quotaEvidence);
@@ -2150,6 +2422,9 @@ export class CronJobService {
       lastError,
       durationMs: task.state.lastDurationMs,
       timeoutSeconds,
+      // 同一份证据必须传给超时判据：它在内部靠它把 modelUnavailable 的领地让出来，
+      // 否则日志会出现「timedOut=true」而钩子按 modelUnavailable 动手的两套说法。
+      evidence: quotaEvidence,
     });
     const errorKey = classifyErrorKey(lastError);
     const handled = modelUnavailable || rateLimit || contextOverflow || timedOut;
@@ -2202,6 +2477,9 @@ export class CronJobService {
     const modelUnavailable = !!lastError && isScheduledTaskModelUnavailableError(lastError, {
       preDeductionShortOfBalance:
         peekRecentOpenClawTokenProxyQuotaError()?.preDeductionShortOfBalance === true,
+      // 上游把模型 endpoint 关了（2026-11-05 诊断包 058d3126）：`lastError` 里只有
+      // 引擎洗过的 schema 模板，判不出面别，全靠这份证据让换模型闸认领。
+      endpointClosed: !!peekFreshOpenClawTokenProxyEndpointClosedError(),
     });
     // 两种形态互斥（上下文溢出的原文既不是 ModelNotFound 也不是限流），所以谁先谁后
     // 无所谓；写成两段只为让「它为什么接手」在日志里一眼可辨（reason 会一起打出去）。
@@ -2304,6 +2582,14 @@ export class CronJobService {
       lastError: task.state.lastError,
       durationMs: task.state.lastDurationMs,
       timeoutSeconds,
+      // 与 logAutoRetryDecision 传同一份证据（判据同源）：超时判据内部靠它把
+      // modelUnavailable 的领地让出来。不传的话，端点关闭/预扣费那一族会被这里
+      // 抢走，拿同一个跑不通的模型再跑一轮。
+      evidence: {
+        preDeductionShortOfBalance:
+          peekRecentOpenClawTokenProxyQuotaError()?.preDeductionShortOfBalance === true,
+        endpointClosed: !!peekFreshOpenClawTokenProxyEndpointClosedError(),
+      },
     });
     if (!timedOut) return;
 

@@ -125,6 +125,52 @@ describe("write tool", () => {
     await expect(fs.stat(filePath)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
+  it("LobsterAI: redirects a legacy-home absolute path to the live home and reports the live path", async () => {
+    // 2026-11-10 field diagnosis: long-lived IM sessions copy pre-adoption
+    // absolute paths (`<userData>/openclaw/…`); without the redirect the write
+    // revives the dead tree via recursive mkdir while readers only see the
+    // live one. The result message must also echo the live path so the next
+    // turn self-heals instead of copying the dead path again.
+    const previousHome = process.env.OPENCLAW_HOME;
+    const parent = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-legacy-redirect-"));
+    const liveHome = path.join(parent, "openclaw-8.1");
+    await fs.mkdir(liveHome, { recursive: true });
+    process.env.OPENCLAW_HOME = liveHome;
+    tmpDir = parent;
+    try {
+      const legacyNote = path.join(
+        parent,
+        "openclaw",
+        "state",
+        "workspace-main",
+        "memory",
+        "2026-11-09.md",
+      );
+      const liveNote = path.join(liveHome, "state", "workspace-main", "memory", "2026-11-09.md");
+      const content = "# 2026-11-09 工作日志\n";
+      const tool = createWriteTool(liveHome);
+
+      const result = await tool.execute(
+        "call-redirect",
+        { path: legacyNote, content },
+        undefined,
+      );
+
+      expect(result.content[0]).toEqual({
+        type: "text",
+        text: `Successfully wrote ${Buffer.byteLength(content, "utf8")} bytes to ${liveNote}`,
+      });
+      await expect(fs.readFile(liveNote, "utf-8")).resolves.toBe(content);
+      await expect(fs.stat(legacyNote)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      if (previousHome === undefined) {
+        delete process.env.OPENCLAW_HOME;
+      } else {
+        process.env.OPENCLAW_HOME = previousHome;
+      }
+    }
+  });
+
   it.each([
     { name: "text", original: Buffer.from("stale\n"), content: "fresh\n" },
     { name: "invalid UTF-8", original: Buffer.from([0xf0, 0x90, 0x80]), content: "\uFFFD" },

@@ -1,5 +1,5 @@
 import {
-  AUTO_FAILOVER_CANDIDATE_CHAINS,
+  getAutoFailoverCandidateChains,
   PROVIDER_LOBSTERAI_SERVER,
   isAutoFailoverUnfitModel,
   normalizeModelIdForFailover,
@@ -83,10 +83,14 @@ export type CronModelFallbackGiveUpReason =
   | 'chain-exhausted';
 
 /** 模型属于哪一档的候选链；不在任何链里返回 null（区别于 resolveTierForModel
- * 把链外 id 一律算 default）。 */
+ * 把链外 id 一律算 default）。
+ * 2026-11-09 起读动态链（目录在场按服务端 group/score 构链，缺场回退静态链），
+ * 与对话 auto 的档位判定同源 —— 两侧判档口径必须一致，否则同一模型在对话里判
+ * strong、到定时任务里判 default，跨档切换会凭空出现。 */
 function tierOfChainMember(modelId: string): AutoFailoverTier | null {
+  const chains = getAutoFailoverCandidateChains();
   for (const tier of ['strong', 'default'] as const) {
-    if (AUTO_FAILOVER_CANDIDATE_CHAINS[tier].includes(modelId)) return tier;
+    if (chains[tier].includes(modelId)) return tier;
   }
   return null;
 }

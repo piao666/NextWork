@@ -11,10 +11,18 @@ export const EmployeeIconName = {
   Delete: 'icon-NC_icon_shanchu1',
   DistillationDelete: 'icon-NC_icon_shanchu2',
   Retry: 'icon-NW_icon_zaishiyici',
+  Close: 'icon-NC_icon_guanbi',
+  Upload: 'icon-NW_icon_shangchuanwenjian',
+  SettingsEdit: 'icon-NW_icon_shedingbianji',
+  Preview: 'icon-NW_icon_yulan',
+  OpenFolder: 'icon-ico_duihuazhong_wenjianjiadakai',
+  BatchTasks: 'icon-NW_icon_renwu_piliangcaozuo',
+  RenameTask: 'icon-NW_icon_renwu_zhongmingming',
+  ShareTask: 'icon-NW_icon_renwu_fenxiang',
 } as const;
 export type EmployeeIconName = typeof EmployeeIconName[keyof typeof EmployeeIconName];
 
-export const EMPLOYEE_ICON_URL = 'https://at.alicdn.com/t/c/font_5158110_9lvi4aw2hel.js';
+export const EMPLOYEE_ICON_URL = 'https://at.alicdn.com/t/c/font_5158110_k9k5aoteby.js';
 
 export interface EmployeeIconData {
   viewBox: string;

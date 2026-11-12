@@ -8,6 +8,7 @@ import {
   type ActivityChunkEntry,
   buildActivityRenderUnits,
   type ConsolidatedItem,
+  getActivityGroupExpandedHeaderLabel,
   getActivityGroupHeaderLabel,
   getActivityGroupStatusIcon,
   normalizeToolName,
@@ -82,7 +83,12 @@ const ActivityGroupBlock: React.FC<{
   const units = useMemo(() => buildActivityRenderUnits(entries), [entries]);
 
   const showLiveAction = isStreamingTail;
-  const headerLabel = getActivityGroupHeaderLabel(items);
+  // 组头文案分两态：折叠/流式镜像态用语义文案（此时它是摘要）；展开态换步骤
+  // 计数摘要——语义文案抄的是组内最高分条目的行文案，展开后组头与组内第一行
+  // 一字不差，就成了用户看到的「同一句上下两层」（2026-11-06 定案）。
+  const headerLabel = isExpanded && !showLiveAction
+    ? getActivityGroupExpandedHeaderLabel(items)
+    : getActivityGroupHeaderLabel(items);
   // 组里只有思考项时 header 就是「深度思考」，给这行补一个语义图标。
   const isThoughtGroup = headerLabel === i18nService.t('coworkActivityThoughtProcess');
 
@@ -144,7 +150,7 @@ const ActivityGroupBlock: React.FC<{
       {isExpanded && (
         // 这里不再统一套左灰线：竖线只属于「思考过程」块自己（它已经不在这里
         // 渲染，整轮思考并进了顶部那一个块），工具行不该被步骤条包着（2026-09-23）。
-        <div className="mt-4 flex flex-col gap-4">
+        <div className="mt-[10px] flex flex-col gap-[10px]">
           {units.map((unit) => {
             const repeatCount = unit.repeated.length + 1;
             const isRepeatOpen = expandedRepeatIndexes.includes(unit.entry.index);
@@ -181,7 +187,7 @@ const ActivityGroupBlock: React.FC<{
                     间距用 mt-4 而不是给外层加 gap：这一层可能什么也不渲染
                     （组里的孤儿工具结果会被吞成 null），gap 会在那种行前留出空档。 */}
                 {isRepeatOpen && (
-                  <div className="mt-4 flex flex-col gap-4">
+                  <div className="mt-[10px] flex flex-col gap-[10px]">
                     {unit.repeated.map((entry) => (
                       <div key={`activity-repeat-${entry.index}`} className="pl-4">
                         {renderEntry(entry, { compact: true })}

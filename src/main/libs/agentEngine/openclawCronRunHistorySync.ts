@@ -5,7 +5,7 @@ import {
   shouldSuppressHeartbeatText,
 } from '../openclawHistory';
 import {
-  isCronPromptCoveredBy,
+  isCronRunPromptEntryFor,
   isPendingScheduledTaskRunEntry,
   isSameHistoryEntry,
   type ReconciledConversationEntry,
@@ -172,24 +172,59 @@ export const findCronRunHistoryLocalMatch = (
   usedLocalMessageIds: ReadonlySet<string>,
   sessionKey: string,
 ): CronRunLocalHistoryEntry | undefined => {
-  return localEntries.find((entry) => {
+  // 精确匹配（role+text 全等）维持从头的既有顺序：同文消息按落库顺序逐条消费。
+  const exact = localEntries.find((entry) => {
     if (usedLocalMessageIds.has(entry.id)) return false;
     const importedSessionKey = getCronRunHistorySessionKey(entry.metadata);
     if (importedSessionKey && importedSessionKey !== sessionKey) return false;
-    if (isSameHistoryEntry(entry, authoritative)) return true;
-
-    // run 一开始 app 就把任务提示词作为一条 user 消息写进了会话（裸提示词），
-    // 而引擎回灌的同一条带着 `[cron:<id> <name>]` 前缀、时间块和无人值守前言。
-    // 精确比对认不出这是同一条，于是每轮 run 都会在会话里并排留下两条 user
-    // 消息 —— 渲染层剥掉 `[cron:…]` 前缀后两条长得一模一样，用户看到的就是
-    // 「任务消息发了两遍」。按提示词本体认；命中后调用方只合并 metadata、
-    // 保留提前表面的那条，正是想要的「只显示一条」。
-    return entry.role === authoritative.role
-      && isPendingScheduledTaskRunEntry(entry)
-      && isCronPromptCoveredBy(authoritative.text, entry.text);
+    return isSameHistoryEntry(entry, authoritative);
   });
+  if (exact) return exact;
+
+  // run 一开始 app 就把任务提示词作为一条 user 消息写进了会话（裸提示词），
+  // 而引擎回灌的同一条带着 `[cron:<id> <name>]` 前缀、时间块和无人值守前言。
+  // 精确比对认不出这是同一条，于是每轮 run 都会在会话里并排留下两条 user
+  // 消息 —— 渲染层剥掉 `[cron:…]` 前缀后两条长得一模一样，用户看到的就是
+  // 「任务消息发了两遍」。按提示词本体认；命中后调用方只合并 metadata、
+  // 保留提前表面的那条，正是想要的「只显示一条」。
+  //
+  // 判据必须带「权威条真的带 `[cron:…]` 前缀」这一条：任务提示词常常就是一句
+  // 普通话（钉钉那个 job 的提示词是「你好」），不带前缀的宽松比对会把会话里
+  // 用户手打的同文消息当成回灌条，进而把本地那条合成条按它的正文覆盖。
+  //
+  // 2026-11-09 e3f78708 定案：宽松支路必须从**尾部**往前认。引擎 cron started
+  // 事件不带 runId，pending 落库时多数还没有 runKey；同一个 job 每轮的裸
+  // 提示词又一字不差（实测 65 字 ×21 条），从头扫会让**最早**那条僵尸 pending
+  // 被本轮权威条认领 —— 17:20 轮的 sync 抢走 03:22 那条，runKey+entryIndex
+  // 写到错的消息上，下一趟 match=indexed 再按 (key, 0) 跨轮命中，
+  // updateMessage 覆盖正文（不改 created_at）→ 内容与时间/key 错位，
+  // 运行历史弹窗切片随之串轮。本轮刚跑完，本轮 surface 的 pending 一定是
+  // **最新**那条 —— 尾部优先。
+  for (let index = localEntries.length - 1; index >= 0; index -= 1) {
+    const entry = localEntries[index];
+    if (usedLocalMessageIds.has(entry.id)) continue;
+    const importedSessionKey = getCronRunHistorySessionKey(entry.metadata);
+    if (importedSessionKey && importedSessionKey !== sessionKey) continue;
+    if (
+      entry.role === authoritative.role
+      && isPendingScheduledTaskRunEntry(entry)
+      && isCronRunPromptEntryFor(authoritative.text, entry.text)
+    ) {
+      return entry;
+    }
+  }
+  return undefined;
 };
 
+/**
+ * 按引擎写入的 entryIndex 认同一条历史消息。
+ *
+ * 「定时任务已发起」那类合成条（pending）不参与：它的 entryIndex 只是某次
+ * match=local 合并 metadata 时被顺手写上去的，正文是 app 自己写的裸提示词，
+ * 不是引擎的条目。让它进这个匹配，同一轮 run 的第二次同步就会把它当成引擎条
+ * 无条件覆盖正文 —— 2026-11-05 实机：18:13:48 先 `match=local`，18:13:49 同一
+ * 条又 `match=indexed`，66 字的裸提示词被换成 4945 字的包装版落库。
+ */
 export const findCronRunHistoryLocalIndexMatch = (
   authoritative: CronRunHistoryEntry,
   localEntries: ReadonlyArray<CronRunLocalHistoryEntry>,
@@ -201,6 +236,7 @@ export const findCronRunHistoryLocalIndexMatch = (
 
   return localEntries.find((entry) => (
     !usedLocalMessageIds.has(entry.id)
+    && !isPendingScheduledTaskRunEntry(entry)
     && entry.role === authoritative.role
     && getCronRunHistorySessionKey(entry.metadata) === sessionKey
     && getCronRunHistoryEntryIndex(entry.metadata) === authoritativeIndex

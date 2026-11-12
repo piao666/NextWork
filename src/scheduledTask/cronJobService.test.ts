@@ -1,4 +1,7 @@
+import BetterSqlite3 from 'better-sqlite3';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
+
+import { listDroppedRuns, writeDroppedRun } from './droppedRunLedger';
 
 vi.mock('electron', () => ({
   BrowserWindow: { getAllWindows: () => [] },
@@ -232,6 +235,119 @@ describe('CronJobService internal task filtering', () => {
     const runs = await service.listAllRuns(1, 1);
 
     expect(runs.map(run => run.taskId)).toEqual(['user-job-2']);
+  });
+
+  // 2026-11-06 现场：扫描周期置 0 / agent 消失后，引擎把 skill-history-scan-*
+  // 的系统 job 收敛删除，task_runs 里它名下的历史行残留。jobId 匹配不到活 job，
+  // internalJobIds 盖不住，孤儿行以 summary 当标题、顶着「任务已删除」混进
+  // 全局运行历史（"skill history scan completed" / "Skill history scan
+  // failed for ...: FailoverError: ..."）。
+  test('hides orphaned skill-history-scan runs whose job was converged away', async () => {
+    const userJob = makeGatewayJob({ id: 'user-job-1', name: 'User task 1' });
+    const entries = [
+      {
+        ts: 3,
+        jobId: 'skill-history-scan-gone',
+        status: GatewayStatus.Error,
+        runAtMs: 3,
+        summary:
+          'Skill history scan failed for C:\\state\\workspace-twin-x: FailoverError: Unknown model: lobsterai-server/deepseek-v4.1-flash-1017',
+      },
+      { ts: 2, jobId: 'skill-history-scan-gone', status: GatewayStatus.Ok, runAtMs: 2, summary: 'skill history scan completed' },
+      { ts: 1, jobId: 'skill-history-scan-gone', status: GatewayStatus.Skipped, runAtMs: 1, summary: 'skill history scan disabled' },
+      { ts: 0, jobId: 'user-job-1', status: GatewayStatus.Ok, runAtMs: 0 },
+    ];
+    const service = new CronJobService({
+      getGatewayClient: () => ({
+        request: async <T>(method: string, params?: unknown) => {
+          if (method === 'cron.list') {
+            return { jobs: [userJob] } as T;
+          }
+          if (method === 'cron.runs') {
+            const runParams = params as { offset?: number; limit?: number } | undefined;
+            const start = runParams?.offset ?? 0;
+            const end = start + (runParams?.limit ?? entries.length);
+            return { entries: entries.slice(start, end) } as T;
+          }
+          return {} as T;
+        },
+      }),
+      ensureGatewayReady: async () => {},
+    });
+
+    const runs = await service.listAllRuns(10, 0);
+
+    expect(runs.map(run => run.taskId)).toEqual(['user-job-1']);
+  });
+
+  // 用户自己的任务删了之后，历史行照旧显示（打「任务已删除」标）——孤儿过滤
+  // 只吃 skill history scan 的三条引擎常量，不能把普通用户历史也吞了。
+  test('keeps orphaned user-task runs visible', async () => {
+    const userJob = makeGatewayJob({ id: 'user-job-1', name: 'User task 1' });
+    const entries = [
+      { ts: 2, jobId: 'deleted-user-job', status: GatewayStatus.Ok, runAtMs: 2, summary: '每日文案 done' },
+      { ts: 1, jobId: 'user-job-1', status: GatewayStatus.Ok, runAtMs: 1 },
+    ];
+    const service = new CronJobService({
+      getGatewayClient: () => ({
+        request: async <T>(method: string, params?: unknown) => {
+          if (method === 'cron.list') {
+            return { jobs: [userJob] } as T;
+          }
+          if (method === 'cron.runs') {
+            const runParams = params as { offset?: number; limit?: number } | undefined;
+            const start = runParams?.offset ?? 0;
+            const end = start + (runParams?.limit ?? entries.length);
+            return { entries: entries.slice(start, end) } as T;
+          }
+          return {} as T;
+        },
+      }),
+      ensureGatewayReady: async () => {},
+    });
+
+    const runs = await service.listAllRuns(10, 0);
+
+    expect(runs.map(run => run.taskId)).toEqual(['deleted-user-job', 'user-job-1']);
+    expect(runs[0].taskDeleted).toBe(true);
+  });
+
+  // 翻页保险丝：行数被过滤掉太多时单次加载最多翻 MAX_RUN_HISTORY_PAGES 页，
+  // 不把整本 run log 翻完（引擎侧每页都是一次全表读）。
+  test('stops paging after the fuse limit even when visible runs are not filled', async () => {
+    const userJob = makeGatewayJob({ id: 'user-job-1', name: 'User task 1' });
+    let runsRequests = 0;
+    const service = new CronJobService({
+      getGatewayClient: () => ({
+        request: async <T>(method: string, params?: unknown) => {
+          if (method === 'cron.list') {
+            return { jobs: [userJob] } as T;
+          }
+          if (method === 'cron.runs') {
+            runsRequests++;
+            const runParams = params as { offset?: number; limit?: number } | undefined;
+            const limit = runParams?.limit ?? 50;
+            // 全是孤儿 scan 行的库：翻不完，但保险丝必须在 10 页内停。
+            const offset = runParams?.offset ?? 0;
+            const entries = Array.from({ length: limit }, (_, i) => ({
+              ts: offset + i,
+              jobId: 'skill-history-scan-gone',
+              status: GatewayStatus.Ok,
+              runAtMs: offset + i,
+              summary: 'skill history scan completed',
+            }));
+            return { entries } as T;
+          }
+          return {} as T;
+        },
+      }),
+      ensureGatewayReady: async () => {},
+    });
+
+    const runs = await service.listAllRuns(200, 0);
+
+    expect(runs).toEqual([]);
+    expect(runsRequests).toBeLessThanOrEqual(10);
   });
 });
 
@@ -656,6 +772,126 @@ describe('CronJobService delivery cache', () => {
   });
 });
 
+// [1110 需求] announce 投递默认下发 bestEffort=true：引擎的 bestEffort 分支让
+// 「通知没送出去（如钉钉连接器被关）」只降级为未投递，任务主体不再整轮 error。
+// none/webhook 不盖；显式 boolean 照传（将来做开关时直接用）。
+describe('CronJobService announce bestEffort on add/update', () => {
+  test('cron.add stamps bestEffort=true on announce delivery', async () => {
+    const request = vi.fn(async <T>(method: string) => {
+      if (method === 'cron.add') {
+        return makeGatewayJob({
+          id: 'wx-job',
+          delivery: { mode: DeliveryMode.Announce, channel: 'openclaw-weixin', to: 'x@im.wechat' },
+        }) as T;
+      }
+      return {} as T;
+    });
+    const service = new CronJobService({
+      getGatewayClient: () => ({ request }),
+      ensureGatewayReady: async () => {},
+    });
+
+    await service.addJob({
+      name: 'WeChat brief',
+      description: '',
+      enabled: true,
+      schedule: { kind: 'cron', expr: '0 13 * * *' },
+      sessionTarget: SessionTarget.Isolated,
+      wakeMode: WakeMode.Now,
+      payload: { kind: PayloadKind.AgentTurn, message: 'brief' },
+      delivery: { mode: DeliveryMode.Announce, channel: 'openclaw-weixin', to: 'x@im.wechat' },
+    });
+
+    const addCall = request.mock.calls.find(([method]) => method === 'cron.add');
+    expect(addCall?.[1]).toMatchObject({
+      delivery: {
+        mode: DeliveryMode.Announce,
+        channel: 'openclaw-weixin',
+        to: 'x@im.wechat',
+        bestEffort: true,
+      },
+    });
+  });
+
+  test('cron.update passes an explicit bestEffort through untouched', async () => {
+    const request = vi.fn(async <T>(method: string) => {
+      if (method === 'cron.update') {
+        return makeGatewayJob({
+          id: 'wx-job',
+          delivery: {
+            mode: DeliveryMode.Announce,
+            channel: 'openclaw-weixin',
+            to: 'x@im.wechat',
+            bestEffort: false,
+          },
+        }) as T;
+      }
+      return {} as T;
+    });
+    const service = new CronJobService({
+      getGatewayClient: () => ({ request }),
+      ensureGatewayReady: async () => {},
+    });
+
+    await service.updateJob('wx-job', {
+      delivery: {
+        mode: DeliveryMode.Announce,
+        channel: 'openclaw-weixin',
+        to: 'x@im.wechat',
+        bestEffort: false,
+      },
+    });
+
+    const updateCall = request.mock.calls.find(([method]) => method === 'cron.update');
+    expect(updateCall?.[1]).toMatchObject({
+      id: 'wx-job',
+      patch: {
+        delivery: { bestEffort: false },
+      },
+    });
+  });
+
+  test('webhook and none delivery carry no bestEffort', async () => {
+    const request = vi.fn(async <T>(method: string) => {
+      if (method === 'cron.add') {
+        return makeGatewayJob({
+          id: 'hook-job',
+          delivery: { mode: DeliveryMode.Webhook, to: 'https://example.com/hook' },
+        }) as T;
+      }
+      if (method === 'cron.update') {
+        return makeGatewayJob({ id: 'none-job', delivery: { mode: DeliveryMode.None } }) as T;
+      }
+      return {} as T;
+    });
+    const service = new CronJobService({
+      getGatewayClient: () => ({ request }),
+      ensureGatewayReady: async () => {},
+    });
+
+    await service.addJob({
+      name: 'Hook task',
+      description: '',
+      enabled: true,
+      schedule: { kind: 'cron', expr: '0 13 * * *' },
+      sessionTarget: SessionTarget.Isolated,
+      wakeMode: WakeMode.Now,
+      payload: { kind: PayloadKind.AgentTurn, message: 'brief' },
+      delivery: { mode: DeliveryMode.Webhook, to: 'https://example.com/hook' },
+    });
+    const addCall = request.mock.calls.find(([method]) => method === 'cron.add');
+    expect((addCall?.[1] as { delivery?: { bestEffort?: boolean } }).delivery).not.toHaveProperty(
+      'bestEffort',
+    );
+
+    await service.updateJob('none-job', { delivery: { mode: DeliveryMode.None } });
+    const updateCall = request.mock.calls.find(([method]) => method === 'cron.update');
+    expect((updateCall?.[1] as { patch?: { delivery?: { bestEffort?: boolean } } }).patch?.delivery).not.toHaveProperty(
+      'bestEffort',
+    );
+  });
+});
+
 describe('CronJobService none-mode delivery residue self-heal', () => {
   const residualJob = makeGatewayJob({
     id: 'none-job',
@@ -801,6 +1037,17 @@ describe('mapGatewayRun', () => {
     expect(run.deliveryStatus).toBe('delivered');
     expect(run.delivered).toBe(true);
     expect(run.deliveryChannel).toBe('dingtalk-connector');
+  });
+
+  // [2026-11-05 回归锁] runId 必须透传到 run 行：运行历史弹窗靠它把整会话切片成
+  // 「本轮 run」的消息（见 messageDisplayUtils.sliceMessagesForCronRun）。此前整块
+  // 丢弃，弹窗只能整会话渲染多轮叠加的内容。缺席（老记录）时为 null。
+  test('maps the engine runId through for run-session slicing', () => {
+    const withRunId = mapGatewayRun({ ...baseEntry, runId: 'e6e75a19-d300-4110' });
+    expect(withRunId.runId).toBe('e6e75a19-d300-4110');
+
+    const withoutRunId = mapGatewayRun(baseEntry);
+    expect(withoutRunId.runId).toBeNull();
   });
 
   test('falls back to the intended trace channel and nulls absent delivery fields', () => {
@@ -1017,8 +1264,25 @@ describe('mapGatewayJob', () => {
       expect(task.payload.message).toBe('请帮我练习 qwen3.6-flash 的英语口语');
     }
   });
-  test('keeps native cron fields without legacy wrappers', () => {
-    const job = mapGatewayJob({
+  // 2026-11-07 用户截图：列表里出现英文任务名 `daily-idiom-share`。引擎的 job 有两套
+  // 名字 —— name 是路由/去重身份（对话里由模型建的任务常是英文 slug），displayName
+  // 才是「Human-readable label」。不映射它，UI 就只有 slug 可显示。
+  test('carries the engine displayName through, sanitized, for human-readable labels', () => {
+    const task = mapGatewayJob(
+      makeGatewayJob({ name: 'daily-idiom-share', displayName: '  LobsterAI 每日成语分享 ' }),
+    );
+    // displayName 只做展示，不参与路由/去重身份；仍要过品牌消毒。
+    expect(task.name).toBe('daily-idiom-share');
+    expect(task.displayName).toBe('NextWork 每日成语分享');
+  });
+
+  test('omits a blank displayName so the UI falls back to name cleanly', () => {
+    expect(mapGatewayJob(makeGatewayJob({ displayName: '   ' })).displayName).toBeUndefined();
+    // 老 job 没有这个字段
+    expect(mapGatewayJob(makeGatewayJob()).displayName).toBeUndefined();
+  });
+
+  test('keeps native cron fields without legacy wrappers', () => {    const job = mapGatewayJob({
       id: 'job-1',
       name: 'Morning brief',
       description: 'Send a summary',
@@ -1132,7 +1396,11 @@ describe('buildGatewayJobRepairPatch', () => {
       delivery: { mode: DeliveryMode.Announce, channel: 'feishu', to: 'oc_group' },
     }) as never);
 
-    expect(patch).toEqual({ sessionTarget: SessionTarget.Isolated });
+    // [1110] 该 job 同时缺 bestEffort，一并补盖（见下面那组专测）。
+    expect(patch).toEqual({
+      sessionTarget: SessionTarget.Isolated,
+      delivery: { mode: DeliveryMode.Announce, bestEffort: true },
+    });
   });
 
   test('leaves a legal session target alone', () => {
@@ -1156,6 +1424,60 @@ describe('buildGatewayJobRepairPatch', () => {
     }) as never);
 
     expect(patch).toEqual({ sessionTarget: SessionTarget.Isolated });
+  });
+
+  // [1110 需求] 存量 announce 任务补盖 bestEffort=true：连接器关闭时任务主体降级
+  // 为「运行成功 + 未投递徽标」，而不是整轮 error。引擎的 bestEffort 分支
+  // （delivery-dispatch）早已就绪，此前客户端从未下发过这个字段。
+  describe('announce bestEffort stamping', () => {
+    test('stamps bestEffort on an announce job that never set it', () => {
+      const patch = buildGatewayJobRepairPatch(makeGatewayJob({
+        delivery: { mode: DeliveryMode.Announce, channel: 'dingtalk-connector', to: '060600' },
+      }) as never);
+
+      expect(patch).toEqual({
+        delivery: { mode: DeliveryMode.Announce, bestEffort: true },
+      });
+    });
+
+    test('does not re-stamp once bestEffort is already true (idempotent)', () => {
+      expect(
+        buildGatewayJobRepairPatch(makeGatewayJob({
+          delivery: {
+            mode: DeliveryMode.Announce,
+            channel: 'dingtalk-connector',
+            to: '060600',
+            bestEffort: true,
+          },
+        }) as never),
+      ).toBeNull();
+    });
+
+    test('respects an explicit bestEffort=false (future opt-out switch)', () => {
+      expect(
+        buildGatewayJobRepairPatch(makeGatewayJob({
+          delivery: {
+            mode: DeliveryMode.Announce,
+            channel: 'dingtalk-connector',
+            to: '060600',
+            bestEffort: false,
+          },
+        }) as never),
+      ).toBeNull();
+    });
+
+    test('leaves webhook and none delivery alone', () => {
+      expect(
+        buildGatewayJobRepairPatch(makeGatewayJob({
+          delivery: { mode: DeliveryMode.Webhook, to: 'https://example.com/hook' },
+        }) as never),
+      ).toBeNull();
+      expect(
+        buildGatewayJobRepairPatch(makeGatewayJob({
+          delivery: { mode: DeliveryMode.None },
+        }) as never),
+      ).toBeNull();
+    });
   });
 });
 
@@ -1824,6 +2146,145 @@ describe('CronJobService BUG-004 timeout auto retry', () => {
   });
 });
 
+describe('CronJobService 1109 重启后丢播报对账', () => {
+  /**
+   * 现场锚定（2026-11-09 诊断包 定时 科技早报-4c19dcba，fengyan Mac）：09:47 退出
+   * 应用硬杀在跑的 cron run → 11:37 引擎 startup repair（markInterruptedStartupRun）
+   * 把 job.state 标 error（lastError = 'cron: job interrupted by gateway restart'，
+   * lastRunAtMs = run 起飞时刻）并在 bootstrap 阶段 emit 失败事件 —— 早于 ws 握手
+   * 0.85 秒，跨进程重启必丢。详情页/运行历史看得到失败（cron.list 拉的），会话里
+   * 一个字没有（推送丢的）。这里验轮询两条入口都会把这种失败交给
+   * onInterruptedRunUnsurfaced 钩子（客户端补偿对账），以及**别的** error 仍维持
+   * 「首轮不重放」的既有取舍。
+   */
+  const INTERRUPTED_ERROR = 'cron: job interrupted by gateway restart';
+  const WAKE_AT = 1_794_188_861_210; // 1109 现场 run 起飞时刻（09:47:41）。
+
+  function makeInterruptedPollingService(options: {
+    jobs: () => Array<ReturnType<typeof makeGatewayJob>>;
+    onInterruptedRunUnsurfaced?: (info: { jobId: string; lastRunAtMs: number }) => void;
+  }) {
+    const request = vi.fn(async <T>(method: string) => {
+      if (method === 'cron.list') {
+        return { jobs: options.jobs() } as T;
+      }
+      return {} as T;
+    });
+    const service = new CronJobService({
+      getGatewayClient: () => ({ request }),
+      ensureGatewayReady: async () => {},
+      onInterruptedRunUnsurfaced: options.onInterruptedRunUnsurfaced,
+    });
+    return { service, request };
+  }
+
+  const interruptedState = (runAtMs: number) => ({
+    lastRunAtMs: runAtMs,
+    lastRunStatus: GatewayStatus.Error,
+    lastError: INTERRUPTED_ERROR,
+  });
+
+  test('首轮分支（1109 主路径）：启动即见 interrupted 失败 → 交钩子对账', async () => {
+    const job = makeGatewayJob({ id: 'job-1109', state: interruptedState(WAKE_AT) });
+    const hook = vi.fn();
+    const { service } = makeInterruptedPollingService({
+      jobs: () => [job],
+      onInterruptedRunUnsurfaced: hook,
+    });
+
+    service.startPolling();
+    await vi.waitFor(() => expect(hook).toHaveBeenCalledTimes(1));
+
+    expect(hook).toHaveBeenCalledWith({ jobId: 'job-1109', lastRunAtMs: WAKE_AT });
+    service.stopPolling();
+  });
+
+  test('跳变分支：本进程活着、状态跳成 interrupted 失败 → 同样交钩子', async () => {
+    let job = makeGatewayJob({
+      id: 'job-1109',
+      state: { lastRunAtMs: 1, lastRunStatus: GatewayStatus.Ok },
+    });
+    const hook = vi.fn();
+    const { service } = makeInterruptedPollingService({
+      jobs: () => [job],
+      onInterruptedRunUnsurfaced: hook,
+    });
+
+    service.startPolling();
+    await vi.waitFor(() => expect(service['firstPollDone']).toBe(true));
+    expect(hook).not.toHaveBeenCalled();
+
+    job = { ...job, state: interruptedState(WAKE_AT) } as typeof job;
+    service.notifyGatewayReady();
+    await vi.waitFor(() => expect(hook).toHaveBeenCalledTimes(1));
+    expect(hook).toHaveBeenCalledWith({ jobId: 'job-1109', lastRunAtMs: WAKE_AT });
+    service.stopPolling();
+  });
+
+  test('首轮看到别的 error（非 interrupted）照旧不重放', async () => {
+    const job = makeGatewayJob({
+      id: 'job-other',
+      state: {
+        lastRunAtMs: WAKE_AT,
+        lastRunStatus: GatewayStatus.Error,
+        lastError: 'LLM request timed out.',
+      },
+    });
+    const hook = vi.fn();
+    const { service } = makeInterruptedPollingService({
+      jobs: () => [job],
+      onInterruptedRunUnsurfaced: hook,
+    });
+
+    service.startPolling();
+    await vi.waitFor(() => expect(service['firstPollDone']).toBe(true));
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    expect(hook).not.toHaveBeenCalled();
+    service.stopPolling();
+  });
+
+  test('lastRunAtMs 缺失（拿不到起跑时刻）不交钩子', async () => {
+    const job = makeGatewayJob({
+      id: 'job-1109',
+      state: {
+        lastRunStatus: GatewayStatus.Error,
+        lastError: INTERRUPTED_ERROR,
+      },
+    });
+    const hook = vi.fn();
+    const { service } = makeInterruptedPollingService({
+      jobs: () => [job],
+      onInterruptedRunUnsurfaced: hook,
+    });
+
+    service.startPolling();
+    await vi.waitFor(() => expect(service['firstPollDone']).toBe(true));
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    expect(hook).not.toHaveBeenCalled();
+    service.stopPolling();
+  });
+
+  test('钩子抛错不炸穿轮询（pollOnce 活着）', async () => {
+    const job = makeGatewayJob({ id: 'job-1109', state: interruptedState(WAKE_AT) });
+    const { service } = makeInterruptedPollingService({
+      jobs: () => [job],
+      onInterruptedRunUnsurfaced: () => {
+        throw new Error('hook exploded');
+      },
+    });
+
+    service.startPolling();
+    await vi.waitFor(() => expect(service['firstPollDone']).toBe(true));
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    // 能走到这里没抛 + 首轮完成 = 轮询链路未被钩子异常炸穿。
+    expect(service['firstPollDone']).toBe(true);
+    service.stopPolling();
+  });
+});
+
 describe('CronJobService run-preflight model check', () => {
   // 只在下一轮开始前 1 分钟内检查（PREFLIGHT_WINDOW_MS = 60_000），所以
   // nextRunAtMs 要贴着现在。
@@ -2135,5 +2596,125 @@ describe('CronJobService model auto-switch record', () => {
 
     service.stopPolling();
     warn.mockRestore();
+  });
+});
+
+// ──「照杀但补记录」（2026-11-07，1106 报障 17:15 那轮 8ae855e6）──────────────
+// 被网关重启硬杀的 run 在引擎 cron.runs 永远缺行，本地 kv 台账（droppedRunLedger）
+// 是运行历史的唯一痕迹来源：listRuns / listAllRuns 合成 error 行并入，引擎后来
+// 补写了同 runId 的 gateway 行则清台账防双记。
+describe('dropped-run ledger merge (2026-11-07)', () => {
+  const DROPPED_AT_MS = 1_700_000_100_000;
+
+  function makeLedgerDb() {
+    const db = new BetterSqlite3(':memory:');
+    db.exec('CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT, updated_at INTEGER)');
+    writeDroppedRun(db, {
+      jobId: 'job-1',
+      runId: 'run-dropped',
+      sessionId: 'session-1',
+      startedAtMs: DROPPED_AT_MS,
+      errorKey: 'coworkErrorCronRunNoResult',
+      errorText: '本次定时任务运行失败：这一轮没有跑完',
+    });
+    return db;
+  }
+
+  function makeLedgerService(
+    entries: Array<Record<string, unknown>>,
+    jobs: Array<ReturnType<typeof makeGatewayJob>> = [makeGatewayJob({ id: 'job-1' })],
+  ) {
+    const db = makeLedgerDb();
+    const service = new CronJobService({
+      getGatewayClient: () => ({
+        request: async <T>(method: string) => {
+          if (method === 'cron.list') {
+            return { jobs } as T;
+          }
+          if (method === 'cron.runs') {
+            return { entries } as T;
+          }
+          return {} as T;
+        },
+      }),
+      ensureGatewayReady: async () => {},
+      getLedgerDb: () => db,
+    });
+    return { service, db };
+  }
+
+  test('listRuns merges the ledger entry as an error run with runId for modal slicing', async () => {
+    const { service } = makeLedgerService([
+      { ts: 1, jobId: 'job-1', status: GatewayStatus.Ok, runAtMs: 1 },
+    ]);
+
+    const runs = await service.listRuns('job-1', 10, 0);
+
+    // 台账行（DROPPED_AT_MS）排在 gateway 行（ts=1）之前，且 runId 透传 ——
+    // 运行历史弹窗靠它把会话切片到「本轮 run」的消息。
+    expect(runs.map(run => run.id)).toEqual(['job-1-dropped-run-dropped', 'job-1-1']);
+    expect(runs[0]).toMatchObject({
+      taskId: 'job-1',
+      sessionId: 'session-1',
+      runId: 'run-dropped',
+      status: TaskStatus.Error,
+      error: '本次定时任务运行失败：这一轮没有跑完',
+    });
+  });
+
+  test('listRuns skips and clears the ledger row when the gateway already has that runId', async () => {
+    const { service, db } = makeLedgerService([
+      {
+        ts: 2,
+        jobId: 'job-1',
+        status: GatewayStatus.Error,
+        runAtMs: DROPPED_AT_MS,
+        runId: 'run-dropped',
+        error: 'late terminal event',
+      },
+    ]);
+
+    const runs = await service.listRuns('job-1', 10, 0);
+
+    // 只剩 gateway 那条（同 runId 不双记），台账行被顺手清掉。
+    expect(runs.map(run => run.id)).toEqual(['job-1-2']);
+    expect(listDroppedRuns(db, 'job-1')).toEqual([]);
+  });
+
+  test('countRuns adds the ledger count on top of the gateway total', async () => {
+    const db = makeLedgerDb();
+    const service = new CronJobService({
+      getGatewayClient: () => ({
+        request: async <T>(method: string) => {
+          if (method === 'cron.list') {
+            return { jobs: [makeGatewayJob({ id: 'job-1' })] } as T;
+          }
+          if (method === 'cron.runs') {
+            return { total: 5, entries: [] } as T;
+          }
+          return {} as T;
+        },
+      }),
+      ensureGatewayReady: async () => {},
+      getLedgerDb: () => db,
+    });
+
+    expect(await service.countRuns('job-1')).toBe(6);
+  });
+
+  test('listAllRuns merges ledger entries with taskName/taskDeleted shaping', async () => {
+    const { service } = makeLedgerService(
+      [{ ts: 1, jobId: 'job-1', status: GatewayStatus.Ok, runAtMs: 1 }],
+      [makeGatewayJob({ id: 'job-1', name: 'Running task' })],
+    );
+
+    const runs = await service.listAllRuns(10, 0);
+
+    expect(runs.map(run => run.id)).toEqual(['job-1-dropped-run-dropped', 'job-1-1']);
+    expect(runs[0]).toMatchObject({
+      taskName: 'Running task',
+      taskDeleted: false,
+      status: TaskStatus.Error,
+    });
   });
 });

@@ -316,7 +316,7 @@ const ToolCallGroup: React.FC<{
         );
       })()}
       {isExpanded && (
-        <div className="ml-4 mt-2">
+        <div className="mt-2 min-w-0">
           {isBashTool ? (
             <div className="rounded-lg overflow-hidden border border-border">
               <div className="flex items-center gap-1.5 px-3 py-1.5 bg-surfaceInset">
@@ -325,7 +325,7 @@ const ToolCallGroup: React.FC<{
                 <div className="w-2.5 h-2.5 rounded-full bg-green-500" />
                 <span className="ml-2 text-[10px] text-secondary font-medium">执行命令</span>
               </div>
-              <div className="bg-surface-inset px-3 py-3 max-h-72 overflow-y-auto font-mono text-code">
+              <div className="max-h-72 overflow-y-auto bg-[#F2F2F2] p-4 font-mono text-code dark:bg-surface-inset">
                 {toolInputDisplay && (
                   <div className="text-foreground">
                     <span className="text-primary select-none">$ </span>
@@ -367,8 +367,8 @@ const ToolCallGroup: React.FC<{
                   <div className="text-[10px] font-medium dark:text-claude-darkTextSecondary/70 text-claude-textSecondary/70 uppercase tracking-wider mb-1">
                     {i18nService.t('coworkToolResult')}
                   </div>
-                  <div className="max-h-32 overflow-y-auto">
-                    <pre className={`text-code whitespace-pre-wrap break-words font-mono ${
+                  <div className="max-h-32 overflow-y-auto rounded-lg bg-[#F2F2F2] p-4 dark:bg-surface-raised">
+                    <pre className={`cowork-tool-detail-pre text-code whitespace-pre-wrap break-words font-mono ${
                       isToolError
                         ? 'text-red-500'
                         : hasToolResultText
@@ -382,26 +382,26 @@ const ToolCallGroup: React.FC<{
               )}
             </div>
           ) : (
-            <div className="space-y-2">
+            <div>
               {toolInputDisplay && (
                 <div>
-                  <div className="text-[10px] font-medium text-muted uppercase tracking-wider mb-1">
+                  <div className="mb-4 text-[10px] font-medium text-muted uppercase tracking-wider">
                     {i18nService.t('coworkToolInput')}
                   </div>
-                  <div className="max-h-48 overflow-y-auto">
-                    <pre className="text-code text-foreground whitespace-pre-wrap break-words font-mono">
+                  <div className="max-h-48 overflow-y-auto rounded-lg bg-[#F2F2F2] p-4 dark:bg-surface-raised">
+                    <pre className="cowork-tool-detail-pre text-code text-foreground whitespace-pre-wrap break-words font-mono">
                       {toolInputDisplay}
                     </pre>
                   </div>
                 </div>
               )}
               {toolResult && (hasToolResultText || showNoDetailError) && (
-                <div>
-                  <div className="text-[10px] font-medium text-muted uppercase tracking-wider mb-1">
+                <div className={toolInputDisplay ? 'mt-1.5' : ''}>
+                  <div className="mb-4 text-[10px] font-medium text-muted uppercase tracking-wider">
                     {i18nService.t('coworkToolResult')}
                   </div>
-                  <div className="max-h-64 overflow-y-auto">
-                    <pre className={`text-code whitespace-pre-wrap break-words font-mono ${
+                  <div className="max-h-64 overflow-y-auto rounded-lg bg-[#F2F2F2] p-4 dark:bg-surface-raised">
+                    <pre className={`cowork-tool-detail-pre text-code whitespace-pre-wrap break-words font-mono ${
                       isToolError
                         ? 'text-red-500'
                         : hasToolResultText

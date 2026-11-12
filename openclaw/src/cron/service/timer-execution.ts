@@ -500,6 +500,7 @@ async function executeDetachedCronJob(
     onExecutionPhase: options?.onExecutionPhase,
     onLaneWait: options?.onLaneWait,
     executionIdentity: options?.executionIdentity,
+    userInvoked: options?.userInvoked,
   });
 
   if (abortSignal?.aborted) {

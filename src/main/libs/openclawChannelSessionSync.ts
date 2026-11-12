@@ -421,6 +421,17 @@ export interface ChannelSessionSyncDeps {
   /** Optional synchronous lookup: jobId → delivery routing (to suppress local
    *  cron sessions for jobs that announce into an IM conversation). */
   resolveJobDelivery?: (jobId: string) => ScheduledTaskJobDelivery | null;
+  /**
+   * 本地 cron 会话被 reclaimLocalCronSessions 删除后通知渲染侧（发
+   * `cowork:sessions:changed`，渲染侧 loadSessions 会把死条目从侧边栏摘掉）。
+   *
+   * 可选：测试替身不实现就跳过。缺了这个回调的现场（2026-11-09 任务
+   * d8803219「儿歌分享」切到微信投递）：旧会话 c7d7c7d4 在 DB 里被删了，
+   * 但删除是主进程自己发起的、没有广播，侧边栏死条目一直挂着 ——
+   * 18:59 删的会话，19:12 用户还能看到「儿歌分享 · 11 分钟前」，
+   * 点进去 load 报 session not found，界面什么都不做。
+   */
+  notifySessionsRemoved?: (sessionIds: string[]) => void;
 }
 
 export class OpenClawChannelSessionSync {
@@ -429,6 +440,7 @@ export class OpenClawChannelSessionSync {
   private readonly getDefaultCwd: (agentId?: string) => string;
   private readonly resolveJobName: ((jobId: string) => string | null) | null;
   private readonly resolveJobDelivery: ((jobId: string) => ScheduledTaskJobDelivery | null) | null;
+  private readonly notifySessionsRemoved: ((sessionIds: string[]) => void) | null;
 
   /** In-memory cache: openclawSessionKey → local sessionId. */
   private readonly syncedSessionKeys = new Map<string, string>();
@@ -449,6 +461,7 @@ export class OpenClawChannelSessionSync {
     this.getDefaultCwd = deps.getDefaultCwd;
     this.resolveJobName = deps.resolveJobName ?? null;
     this.resolveJobDelivery = deps.resolveJobDelivery ?? null;
+    this.notifySessionsRemoved = deps.notifySessionsRemoved ?? null;
   }
 
   private updateLocalSessionCwdIfNeeded(session: CoworkSession, agentId: string): void {
@@ -1021,6 +1034,14 @@ export class OpenClawChannelSessionSync {
       { jobId, agentId, sessionIds: reclaimable },
     );
     this.coworkStore.deleteSessions(reclaimable);
+    // 删除是主进程发起的，渲染侧列表只有 `cowork:sessions:changed` 这一个刷新入口
+    //（services/cowork.ts 的 onSessionsChanged → loadSessions）——不推的话侧边栏
+    // 死条目一直挂着，点进去 load 报 not found（2026-11-09 现场，见 dep 的注释）。
+    try {
+      this.notifySessionsRemoved?.(reclaimable);
+    } catch (error) {
+      console.warn('[ChannelSessionSync] failed to notify renderer of reclaimed sessions:', error);
+    }
   }
 
   resolveOrCreateCronSession(sessionKey: string, jobSnapshot?: unknown): string | null {

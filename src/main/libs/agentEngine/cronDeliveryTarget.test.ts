@@ -3,6 +3,7 @@ import { describe, expect, test } from 'vitest';
 import {
   extractCronDeliveredTarget,
   extractCronFinishedSessionKey,
+  extractCronJobName,
 } from './cronDeliveryTarget';
 
 function finishedPayload(overrides: Record<string, unknown> = {}): Record<string, unknown> {
@@ -136,5 +137,28 @@ describe('extractCronFinishedSessionKey', () => {
         sessionKey: 'agent:research:lobsterai:session-42',
       },
     })).toBe('agent:research:lobsterai:session-42');
+  });
+});
+
+// 2026-11-07：`daily-idiom-share` 这类任务在侧栏「[定时] xxx」标题里也显示成英文 slug。
+// 引擎的 job 有两套名字：name 是路由/去重身份，displayName 才是给人看的。
+describe('extractCronJobName', () => {
+  test('prefers the human-readable displayName over the routing name', () => {
+    expect(
+      extractCronJobName({
+        job: { name: 'daily-idiom-share', displayName: '每日成语分享' },
+      }),
+    ).toBe('每日成语分享');
+  });
+
+  test('falls back to name when displayName is absent or blank', () => {
+    expect(extractCronJobName({ job: { name: '科技早报' } })).toBe('科技早报');
+    expect(extractCronJobName({ job: { name: '科技早报', displayName: '   ' } })).toBe('科技早报');
+  });
+
+  test('returns null when the snapshot carries no usable name', () => {
+    expect(extractCronJobName({ job: { name: '   ' } })).toBeNull();
+    expect(extractCronJobName({ job: {} })).toBeNull();
+    expect(extractCronJobName(null)).toBeNull();
   });
 });

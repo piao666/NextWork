@@ -1,4 +1,7 @@
 import { beforeEach, describe, expect, test, vi } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 const { registeredHandlers } = vi.hoisted(() => ({
   registeredHandlers: new Map<string, (...args: unknown[]) => unknown>(),
@@ -805,6 +808,122 @@ describe('registerScheduledTaskHandlers', () => {
   });
 
   /**
+   * 微信投递靶标的大小写回归锁（移植自上游 690ad0f00）。
+   *
+   * 微信插件的 contextToken 是按用户**原始 id** 存键的
+   * （`<accountId>.context-tokens.json`），而 OpenClaw 的会话键会把 peerId
+   * 小写化。目标一旦被打成小写，插件就查不到 token，直接拒发：
+   * `Weixin delivery requires an active conversation context for to=…`
+   * （2026-11-05 本机现场，任务 d0eb3a45；引擎侧 gateway 日志同一条）。
+   */
+  const weixinTaskState = {
+    nextRunAtMs: null,
+    lastRunAtMs: null,
+    lastStatus: null,
+    lastError: null,
+    lastDurationMs: null,
+    runningAtMs: null,
+    consecutiveErrors: 0,
+  };
+
+  function makeWeixinTask(to: string, agentId: string | null = 'main') {
+    return {
+      id: 'weixin-job',
+      name: 'weixin report',
+      description: '',
+      enabled: true,
+      schedule: { kind: 'cron', expr: '0 9 * * *' },
+      sessionTarget: SessionTarget.Isolated,
+      wakeMode: WakeMode.Now,
+      payload: { kind: PayloadKind.AgentTurn, message: 'hi' },
+      delivery: {
+        mode: DeliveryMode.Announce,
+        channel: 'openclaw-weixin',
+        to,
+        accountId: 'weixin-bot-1',
+      },
+      agentId,
+      sessionKey: null,
+      state: weixinTaskState,
+      createdAt: '2026-09-20T00:00:00.000Z',
+      updatedAt: '2026-09-20T00:00:00.000Z',
+    };
+  }
+
+  test('keeps the restored Weixin direct target casing when migrating before a manual run', async () => {
+    const request = vi.fn(async () => ({ sessions: [] }));
+    const { cronJobService, deps } = makeDeps(OpenClawEnginePhase.Running, {
+      gatewayClient: { request },
+    });
+    cronJobService.getJob.mockResolvedValue(makeWeixinTask('WxId_ZhangSan@im.wechat'));
+    const boundDeps: ScheduledTaskHandlerDeps = {
+      ...deps,
+      getIMGatewayManager: () => ({
+        getIMStore: () => ({
+          getSessionMapping: () => undefined,
+          getIMSettings: () => ({ platformAgentBindings: {} }),
+          listSessionMappings: () => [
+            {
+              imConversationId: 'weixin-bot-1:direct:wxid_zhangsan@im.wechat',
+              platform: 'weixin',
+              coworkSessionId: 'cw-weixin-direct',
+              agentId: 'main',
+              lastActiveAt: '1',
+            },
+          ],
+        }),
+        primeConversationReplyRoute: vi.fn(async () => {}),
+      }),
+    };
+    registerScheduledTaskHandlers(boundDeps);
+
+    const handler = registeredHandlers.get(ScheduledTaskIpc.RunManually);
+    const result = await handler?.(undefined, 'weixin-job');
+
+    // 会话映射里是小写、任务里是原生大小写：映射不得把手上的原生写法覆盖掉，
+    // 于是归一化后无改动 → 不写库、也不值得为它查一次 gateway 会话。
+    expect(result).toEqual({ success: true, switchedTo: null });
+    expect(cronJobService.updateJob).not.toHaveBeenCalled();
+    expect(cronJobService.runJob).toHaveBeenCalledWith('weixin-job');
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  test('repairs only the casing of an existing Weixin direct target', async () => {
+    const request = vi.fn(async () => ({
+      sessions: [
+        {
+          updatedAt: 2_000,
+          lastChannel: 'openclaw-weixin',
+          lastTo: 'WxId_ZhangSan@im.wechat',
+          lastAccountId: 'weixin-bot-2',
+        },
+      ],
+    }));
+    const { cronJobService, deps } = makeDeps(OpenClawEnginePhase.Running, {
+      gatewayClient: { request },
+    });
+    cronJobService.listJobs.mockResolvedValue([makeWeixinTask('wxid_zhangsan@im.wechat')]);
+
+    const result = await migrateScheduledTaskAnnounceJobs(deps);
+
+    expect(result).toEqual({ checked: 1, updated: 1 });
+    expect(request).toHaveBeenCalledWith(
+      'sessions.list',
+      expect.objectContaining({ includeGlobal: true }),
+      expect.objectContaining({ timeoutMs: expect.any(Number) }),
+    );
+    // 只找回大小写：accountId 仍以任务里存的为准，不从会话里推断/改写。
+    expect(cronJobService.updateJob).toHaveBeenCalledWith('weixin-job', {
+      delivery: {
+        mode: DeliveryMode.Announce,
+        channel: 'openclaw-weixin',
+        to: 'WxId_ZhangSan@im.wechat',
+        accountId: 'weixin-bot-1',
+      },
+    });
+  });
+
+  /**
    * 任务改名要跟着走到它名下那条会话的标题上（2026-10-21 用户实证：详情页把
    * 「测试1」改成「测试2」，左侧列表还挂着「测试1」——列表渲染的是
    * `cowork_sessions.title`，而那个标题只在首跑建壳时从 job name 抄过一次）。
@@ -1112,6 +1231,191 @@ describe('downgradeJobsWithMissingDeliveryChannels', () => {
 
     expect(result).toEqual({ checked: 2, downgraded: 0 });
     expect(cronJobService.updateJob).not.toHaveBeenCalled();
+  });
+
+  // 微信换绑对账（2026-11-09 现场：任务 d8803219「儿歌分享」/ 用户
+  // o9cq80xtk…）：重新扫码后 clearStaleAccountsForUserId 删了旧账号
+  // 55102068343e，job 的 delivery.accountId 还钉着它——每轮投递撞
+  // `weixin not configured` + delivery-recovery 拒绝盲重放 = 永久失败。
+  // 对账把失效绑定迁到当前账号（to 是同一个微信用户，没变）。
+  describe('weixin rebind repair (repairWeixinReboundDeliveryAccount)', () => {
+    let stateDir: string;
+
+    const writeWeixinAccounts = (index: string[], userIds: Record<string, string | undefined>) => {
+      fs.mkdirSync(path.join(stateDir, 'openclaw-weixin', 'accounts'), { recursive: true });
+      fs.writeFileSync(
+        path.join(stateDir, 'openclaw-weixin', 'accounts.json'),
+        JSON.stringify(index),
+        'utf-8',
+      );
+      for (const [accountId, userId] of Object.entries(userIds)) {
+        if (userId === undefined) continue;
+        fs.writeFileSync(
+          path.join(stateDir, 'openclaw-weixin', 'accounts', `${accountId}.json`),
+          JSON.stringify({ token: 't', userId }),
+          'utf-8',
+        );
+      }
+    };
+
+    const makeRebindDeps = (
+      jobs: unknown[],
+      instances: number | null = null,
+      channelConfig?: { weixin?: { enabled?: boolean } },
+    ) => {
+      const { cronJobService, deps } = makeDowngradeDeps(jobs, instances, channelConfig);
+      return {
+        cronJobService,
+        deps: {
+          ...deps,
+          getOpenClawEngineStateDir: () => stateDir,
+        } as Pick<
+          ScheduledTaskHandlerDeps,
+          'getCronJobService' | 'getIMGatewayManager' | 'getOpenClawEngineStateDir'
+        >,
+      };
+    };
+
+    beforeEach(() => {
+      stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'weixin-rebind-'));
+    });
+
+    test('rebinds the delivery account when the bound bot was replaced for the same user', async () => {
+      // 现场复刻：索引里只剩换绑后的新账号，job 钉着被删的旧账号。
+      writeWeixinAccounts(
+        ['373f6ccf35e6-im-bot'],
+        { '373f6ccf35e6-im-bot': 'o9cq80xtkfFXzPpsulXYiJvxVU48@im.wechat' },
+      );
+      const { cronJobService, deps } = makeRebindDeps([
+        makeJob({
+          mode: DeliveryMode.Announce,
+          channel: 'openclaw-weixin',
+          to: 'o9cq80xtkfFXzPpsulXYiJvxVU48@im.wechat',
+          accountId: '55102068343e-im-bot',
+        }),
+      ], null, { weixin: { enabled: true } });
+
+      const result = await downgradeJobsWithMissingDeliveryChannels(deps);
+
+      // 对账救活，不是降级。
+      expect(result).toEqual({ checked: 1, downgraded: 0 });
+      expect(cronJobService.updateJob).toHaveBeenCalledWith('ding-job', {
+        delivery: {
+          mode: DeliveryMode.Announce,
+          channel: 'openclaw-weixin',
+          to: 'o9cq80xtkfFXzPpsulXYiJvxVU48@im.wechat',
+          accountId: '373f6ccf35e6-im-bot',
+        },
+      });
+    });
+
+    test('leaves the job alone when the bound account is still registered', async () => {
+      writeWeixinAccounts(
+        ['55102068343e-im-bot'],
+        { '55102068343e-im-bot': 'o9cq80xtkfFXzPpsulXYiJvxVU48@im.wechat' },
+      );
+      const { cronJobService, deps } = makeRebindDeps([
+        makeJob({
+          mode: DeliveryMode.Announce,
+          channel: 'openclaw-weixin',
+          to: 'o9cq80xtkfFXzPpsulXYiJvxVU48@im.wechat',
+          accountId: '55102068343e-im-bot',
+        }),
+      ], null, { weixin: { enabled: true } });
+
+      const result = await downgradeJobsWithMissingDeliveryChannels(deps);
+
+      expect(result).toEqual({ checked: 1, downgraded: 0 });
+      expect(cronJobService.updateJob).not.toHaveBeenCalled();
+    });
+
+    test('falls back to the sole remaining account when the user id cannot be matched', async () => {
+      // 账号文件缺失/无 userId：索引唯一时仍可对账（QR 换绑最常见形态）。
+      writeWeixinAccounts(['373f6ccf35e6-im-bot'], {});
+      const { cronJobService, deps } = makeRebindDeps([
+        makeJob({
+          mode: DeliveryMode.Announce,
+          channel: 'openclaw-weixin',
+          to: 'o9cq80xtkfFXzPpsulXYiJvxVU48@im.wechat',
+          accountId: '55102068343e-im-bot',
+        }),
+      ], null, { weixin: { enabled: true } });
+
+      await downgradeJobsWithMissingDeliveryChannels(deps);
+
+      expect(cronJobService.updateJob).toHaveBeenCalledWith('ding-job', {
+        delivery: {
+          mode: DeliveryMode.Announce,
+          channel: 'openclaw-weixin',
+          to: 'o9cq80xtkfFXzPpsulXYiJvxVU48@im.wechat',
+          accountId: '373f6ccf35e6-im-bot',
+        },
+      });
+    });
+
+    test('refuses to guess when multiple accounts remain and none matches the target user', async () => {
+      // 多账号判不准就不动：误改是持久化的，代价大于漏过。
+      writeWeixinAccounts(
+        ['aaa-im-bot', 'bbb-im-bot'],
+        { 'aaa-im-bot': 'someone-else@im.wechat', 'bbb-im-bot': 'another@im.wechat' },
+      );
+      const { cronJobService, deps } = makeRebindDeps([
+        makeJob({
+          mode: DeliveryMode.Announce,
+          channel: 'openclaw-weixin',
+          to: 'o9cq80xtkfFXzPpsulXYiJvxVU48@im.wechat',
+          accountId: '55102068343e-im-bot',
+        }),
+      ], null, { weixin: { enabled: true } });
+
+      const result = await downgradeJobsWithMissingDeliveryChannels(deps);
+
+      expect(result).toEqual({ checked: 1, downgraded: 0 });
+      expect(cronJobService.updateJob).not.toHaveBeenCalled();
+    });
+
+    test('does not repair when no account is registered (logged out) — downgrade still applies', async () => {
+      // 索引为空 = 微信没登录：对账不猜，交给平台级降级/文案兜底。
+      writeWeixinAccounts([], {});
+      const { cronJobService, deps } = makeRebindDeps([
+        makeJob({
+          mode: DeliveryMode.Announce,
+          channel: 'openclaw-weixin',
+          to: 'o9cq80xtkfFXzPpsulXYiJvxVU48@im.wechat',
+          accountId: '55102068343e-im-bot',
+        }),
+      ], null, { weixin: { enabled: false } });
+
+      const result = await downgradeJobsWithMissingDeliveryChannels(deps);
+
+      expect(result).toEqual({ checked: 1, downgraded: 1 });
+    });
+
+    test('matches the user id case-insensitively (session keys lowercase the peer)', async () => {
+      writeWeixinAccounts(
+        ['373f6ccf35e6-im-bot'],
+        { '373f6ccf35e6-im-bot': 'O9CQ80XTKFFXZPPSULXYIJVXVU48@IM.WECHAT' },
+      );
+      const { cronJobService, deps } = makeRebindDeps([
+        makeJob({
+          mode: DeliveryMode.Announce,
+          channel: 'openclaw-weixin',
+          to: 'o9cq80xtkfFXzPpsulXYiJvxVU48@im.wechat',
+          accountId: '55102068343E-IM-BOT',
+        }),
+      ], null, { weixin: { enabled: true } });
+
+      await downgradeJobsWithMissingDeliveryChannels(deps);
+
+      expect(cronJobService.updateJob).toHaveBeenCalledWith('ding-job', {
+        delivery: {
+          mode: DeliveryMode.Announce,
+          channel: 'openclaw-weixin',
+          to: 'o9cq80xtkfFXzPpsulXYiJvxVU48@im.wechat',
+          accountId: '373f6ccf35e6-im-bot',
+        },
+      });
+    });
   });
 
   test('does nothing when the IM gateway manager is unavailable', async () => {

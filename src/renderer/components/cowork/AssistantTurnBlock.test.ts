@@ -3,6 +3,10 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, test } from 'vitest';
 
 import { CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
+import {
+  CoworkActivityStage,
+  type CoworkActivityTimelineEntry,
+} from '../../../shared/cowork/constants';
 import { i18nService } from '../../services/i18n';
 import type { CoworkMessage } from '../../types/cowork';
 import AssistantTurnBlock, { ActivityIndicator } from './AssistantTurnBlock';
@@ -249,8 +253,277 @@ test.each(['最终答案。', '- 第一条结果\n- 最后一条结果。'])(
       (match) => match[1].split(' '),
     );
 
-    expect(html).toContain('class="flex flex-col gap-4"');
+    expect(html).toContain('class="flex flex-col gap-[10px]"');
     expect(metaClasses).toHaveLength(1);
     expect(metaClasses[0]).not.toContain('mt-4');
   },
 );
+
+// 2026-11-06：定时任务「静默完成」（模型回 NO_REPLY，run 正常结束）是一条**成功**告知，
+// 用户报障它顶着警示形状的提示图标（icon-NC_icon_tishiL）「执行正常为啥展示 warning 的
+// 状态」。这条只带 errorKey 的 system 消息必须落绿勾（icon-NC_icon_tianjiawancheng +
+// #06BC64，同 Toast 那颗用户钦定绿）；其余非错误 system 消息保持提示图标不动。
+test('silent cron completion renders as a success notice instead of a warning-shaped hint', () => {
+  const silentMessage: CoworkMessage = {
+    id: 'silent-completion',
+    type: 'system',
+    content: i18nService.t('coworkErrorCronSilentCompletion'),
+    timestamp: 1,
+    metadata: { errorKey: CoworkErrorI18nKey.CronSilentCompletion },
+  };
+  const turn: ConversationTurn = {
+    id: 'turn-silent-completion',
+    userMessage: null,
+    assistantItems: [{ type: 'system', message: silentMessage }],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
+
+  expect(html).toContain('icon-NC_icon_tianjiawancheng');
+  expect(html).toContain('text-[#06BC64]');
+  expect(html).not.toContain('icon-NC_icon_tishiL');
+  expect(html).toContain(i18nService.t('coworkErrorCronSilentCompletion'));
+});
+
+test('ordinary non-error system notices keep the hint icon', () => {
+  const turn: ConversationTurn = {
+    id: 'turn-plain-notice',
+    userMessage: null,
+    assistantItems: [{
+      type: 'system',
+      message: { id: 'plain-notice', type: 'system', content: '会话已重命名。', timestamp: 1 },
+    }],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
+
+  expect(html).toContain('icon-NC_icon_tishiL');
+  expect(html).not.toContain('icon-NC_icon_tianjiawancheng');
+});
+
+// 2026-11-06（状态样式审计）：错误卡的红图标/红字此前跟着 isError（=「content 碰巧
+// 为空」）走，而主进程多数错误出口（cron 失败、限流/超时预算用尽、投递未送达、丢终态）
+// 落库带友好文案 → 真实失败渲染成灰提示卡，与中性通知无差别。判据改与错误条同源：
+// isCoworkErrorBearingMessage（metadata.isError 或 metadata.error）。
+test('error-bearing system messages render the error style even when they carry content', () => {
+  const copy = i18nService.t('coworkErrorModelRequestFailed');
+  const mk = (id: string, content: string): CoworkMessage => ({
+    id,
+    type: 'system',
+    content,
+    timestamp: 1,
+    metadata: { error: copy, errorKey: 'coworkErrorModelRequestFailed', cronJobId: 'job-1' },
+  });
+  const render = (msg: CoworkMessage) => renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+    turn: { id: `turn-${msg.id}`, userMessage: null, assistantItems: [{ type: 'system', message: msg }] },
+  }));
+
+  for (const msg of [mk('err-with-copy', copy), mk('err-empty', '')]) {
+    const html = render(msg);
+    expect(html).toContain('icon-ico_error');
+    expect(html).toContain('text-red-500');
+    expect(html).not.toContain('icon-NC_icon_tishiL');
+    expect(html).not.toContain('icon-NC_icon_tianjiawancheng');
+  }
+});
+
+// 限流重试预算用尽那条（CONVERSATION_ONLY_ERROR_KEYS）：被挡在错误条之外，但在
+// 对话流里照错误样式渲染 —— 留在对话流≠不是失败。
+test('rate-limit exhausted notice renders the error style in the conversation flow', () => {
+  const copy = i18nService.t('coworkErrorCronRateLimitExhausted');
+  const notice: CoworkMessage = {
+    id: 'rate-limit-notice',
+    type: 'system',
+    content: copy,
+    timestamp: 1,
+    metadata: { error: copy, errorKey: 'coworkErrorCronRateLimitExhausted', cronJobId: 'job-1' },
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+    turn: { id: 'turn-rate-limit', userMessage: null, assistantItems: [{ type: 'system', message: notice }] },
+  }));
+
+  expect(html).toContain('icon-ico_error');
+  expect(html).toContain('text-red-500');
+  expect(html).not.toContain('icon-NC_icon_tishiL');
+});
+
+// 2026-11-07（诊断包 d97cd0b7 定案）：「操作者停用任务」的**旧版错误条形态**（带
+// error + 暂停 errorKey 的存量消息）从红卡退回灰提示卡 —— 用户主动暂停是正常收尾
+// 不是故障，与新落库的中性通知（不带 error，天然灰卡）必须说同一句话。
+// 对照上面那条限流用例：conversation-only 的**失败判词**仍走错误样式，暂停是唯一
+// 的样式例外（isLegacyCronPausedErrorMessage）。
+test('legacy paused-run errors render the neutral hint style, not the error style', () => {
+  const copy = i18nService.t('coworkErrorCronRunDisabledByOperator');
+  const pausedLegacy: CoworkMessage = {
+    id: 'paused-legacy',
+    type: 'system',
+    content: copy,
+    timestamp: 1,
+    metadata: { error: copy, errorKey: CoworkErrorI18nKey.CronRunDisabledByOperator, cronJobId: 'job-1' },
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+    turn: { id: 'turn-paused-legacy', userMessage: null, assistantItems: [{ type: 'system', message: pausedLegacy }] },
+  }));
+
+  expect(html).toContain('icon-NC_icon_tishiL');
+  expect(html).not.toContain('icon-ico_error');
+  expect(html).not.toContain('icon-NC_icon_tianjiawancheng');
+  expect(html).toContain(copy);
+});
+
+// 2026-11-10（诊断包 定时 娱乐新闻 e3f78708：运行中把任务开关关掉）：暂停收尾的
+// 轮次，turn 头的完成态文案不再写「已完成 · Xs」，改写「已暂停 · Xs」—— 同一屏
+// 里 turn 头说「已完成」、灰卡说「任务已暂停」、详情页说「已暂停」，三头打架
+//（用户报障原话「提示信息不正确，且与定时任务详情里的提示信息不统一」）。
+// 时长照旧保留：那是如实测量（含引擎空转），有信息量。中性通知与旧错误条形态
+// 都认（判据只看 errorKey，见 isCronPausedTurn）。
+test('a turn settled by the operator pausing the job reports 已暂停, not 已完成, in its header', () => {
+  const copy = i18nService.t('coworkErrorCronRunDisabledByOperator');
+  const neutralNotice: CoworkMessage = {
+    id: 'paused-neutral',
+    type: 'system',
+    content: copy,
+    timestamp: 663_003,
+    metadata: { errorKey: CoworkErrorI18nKey.CronRunDisabledByOperator, cronJobId: 'job-1' },
+  };
+  const turn: ConversationTurn = {
+    id: 'turn-paused-header',
+    userMessage: { id: 'user-1', type: 'user', content: '收集今日的娱乐新闻', timestamp: 600_000 },
+    assistantItems: [
+      {
+        type: 'assistant',
+        message: {
+          id: 'think-1',
+          type: 'assistant',
+          content: '我需要搜索素材……',
+          timestamp: 662_000,
+          metadata: { isThinking: true },
+        },
+      },
+      { type: 'system', message: neutralNotice },
+    ],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+    turn,
+    headerAgent: { id: 'main', name: '', icon: '', enabled: true },
+  }));
+
+  expect(html).toContain(i18nService.t('coworkTurnPausedFor').replace('{duration}', '1m 3s'));
+  expect(html).not.toContain(i18nService.t('coworkTurnCompletedFor').replace('{duration}', '1m 3s'));
+});
+// 过程区的折叠开关 canToggleProcess = Boolean(headerAgent) && !isStreamingTurn
+// && hasProcessContent —— headerAgent 是必要条件。RunSessionModal 此前渲染
+// AssistantTurnBlock 时漏传它（全库其余传参点都传了），弹窗里任何轮次都既没有
+// 「已完成 · Xs」头部行、也没有展开过程区的入口。这里锁的是判据机制本身：
+// 传了 → 开关在；不传 → 开关不在（漏传时的症状）。
+test('process toggle requires headerAgent — the entry vanishes without it', () => {
+  const turn: ConversationTurn = {
+    id: 'turn-toggle-regression',
+    userMessage: { id: 'user-1', type: 'user', content: '跑一轮', timestamp: 1000 },
+    assistantItems: [{
+      type: 'assistant',
+      message: {
+        id: 'think-1',
+        type: 'assistant',
+        content: '内部思考内容',
+        timestamp: 2000,
+        metadata: { isThinking: true },
+      },
+    }],
+  };
+  const toggleLabel = `aria-label="${i18nService.t('coworkTurnToggleProcess')}"`;
+
+  const withHeader = renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+    turn,
+    headerAgent: { id: 'main', name: '', icon: '', enabled: true },
+  }));
+  expect(withHeader).toContain(toggleLabel);
+
+  const withoutHeader = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
+  expect(withoutHeader).not.toContain(toggleLabel);
+});
+
+// 2026-11-07（诊断包 定时 小妙招分享 0c3b20f5 / 分享一首古诗 2e712cff / 英语口语，
+// 用户操作：任务正在跑时退出并重启 NextWork）：本轮落的是 CronRunNoResult
+// 「这一轮没有跑完，也没有任何结果」。这条 key 在 CONVERSATION_ONLY_ERROR_KEYS 里，
+// 不进错误条 → suppressFailureActivity（= Boolean(activeError)）为假；这一轮又没吐
+// 正文 → hasAssistantOutput 为假。两条收掉失败行的来路都不成立，界面上就是「系统
+// 消息说没跑完」+ 紧跟一行红叉「任务执行失败」，用户读成「报错里多了一句失败」
+// （诉求一）。turnHasCronFailureNotice 作为第三条来路把它收掉。
+const cronDroppedEntries: CoworkActivityTimelineEntry[] = [{
+  sessionId: 'session-1',
+  runId: 'run-1',
+  stage: CoworkActivityStage.Failed,
+  timestamp: 1500,
+}];
+
+const renderWithEntry = (
+  messages: CoworkMessage[],
+  entries: CoworkActivityTimelineEntry[] = cronDroppedEntries,
+) => renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+  turn: {
+    id: 'turn-cron-dropped',
+    userMessage: { id: 'user-1', type: 'user', content: '跑一轮', timestamp: 1000 },
+    assistantItems: messages.map(message => ({ type: 'system' as const, message })),
+  },
+  activityTimeline: entries,
+}));
+
+test('a conversation-only cron failure notice suppresses the 任务执行失败 row', () => {
+  const copy = i18nService.t('coworkErrorCronRunNoResult');
+  const html = renderWithEntry([{
+    id: 'cron-no-result',
+    type: 'system',
+    content: copy,
+    timestamp: 2000,
+    metadata: { error: copy, errorKey: CoworkErrorI18nKey.CronRunNoResult, cronJobId: 'job-1' },
+  }]);
+
+  // 告知本身照常显示（用户要看到「没跑完」这句），只是底部那行重复的失败不再占位。
+  expect(html).toContain(copy);
+  expect(html).not.toContain('任务执行失败');
+});
+
+test('a non conversation-only error keeps the 任务执行失败 row', () => {
+  const copy = i18nService.t('coworkErrorModelRequestFailed');
+  const html = renderWithEntry([{
+    id: 'plain-error',
+    type: 'system',
+    content: copy,
+    timestamp: 2000,
+    metadata: { error: copy, errorKey: CoworkErrorI18nKey.ModelRequestFailed, cronJobId: 'job-1' },
+  }]);
+
+  // 对照：普通失败不走这条来路（它的收起来路是错误条 / 正文产出），失败行照旧。
+  expect(html).toContain('任务执行失败');
+});
+
+test('a stale conversation-only notice no longer suppresses the 任务执行失败 row', () => {
+  // 被背靠背的后续错误取代（staleConversationOnlyErrorIds）：那条告知本身不再渲染，
+  // 失败痕迹不能跟着一起被抹掉 —— 否则「报了两遍」换成「一句都不说」。
+  const oldCopy = i18nService.t('coworkErrorCronRunNoResult');
+  const newCopy = i18nService.t('coworkErrorCronModelPreflightSkipped');
+  const html = renderWithEntry([
+    {
+      id: 'cron-no-result-stale',
+      type: 'system',
+      content: oldCopy,
+      timestamp: 2000,
+      metadata: { error: oldCopy, errorKey: CoworkErrorI18nKey.CronRunNoResult, cronJobId: 'job-1' },
+    },
+    {
+      id: 'cron-preflight-skipped',
+      type: 'system',
+      content: newCopy,
+      timestamp: 3000,
+      metadata: { error: newCopy, errorKey: CoworkErrorI18nKey.CronModelPreflightSkipped, cronJobId: 'job-1' },
+    },
+  ]);
+
+  expect(html).not.toContain(oldCopy);
+  expect(html).toContain(newCopy);
+  expect(html).toContain('任务执行失败');
+});

@@ -168,7 +168,7 @@ function readUInt24LE(data: Buffer, offset: number): number {
   return data[offset] | (data[offset + 1] << 8) | (data[offset + 2] << 16);
 }
 
-function inspectWebp(data: Buffer): SkinImageInfo | null {
+export function inspectWebp(data: Buffer): SkinImageInfo | null {
   if (
     data.length < 25 ||
     data.toString('ascii', 0, 4) !== 'RIFF' ||

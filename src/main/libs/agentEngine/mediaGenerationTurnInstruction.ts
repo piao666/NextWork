@@ -45,10 +45,127 @@ const MEDIA_GENERATION_ACTION_PATTERN = /生成|制作|创建|创作|画(?:一|�
 const EXPLICIT_MEDIA_GENERATION_PATTERN = /生图|文生图|图生图|图片生成|图像生成|视频生成|文生视频|图生视频|画画|画个/i;
 
 /**
+ * 图示类交付物（2026-11-10 新增）。中文里「画/绘制」同时覆盖「画一张图」和
+ * 「画一个流程图」，但后者的产物是 mermaid / SVG 文本，跟生图无关。
+ *
+ * 判据看命中词**附近**（前 6 / 后 12 字）有没有图示名词：「登录**流程图**」这类
+ * 定语结构两侧都要能看到。只在这类位置生效，不影响「画个卡通头像」。
+ */
+const DIAGRAM_OUTPUT_PATTERN = /流程图|架构图|时序图|泳道图|状态图|关系图|类图|拓扑图|思维导图|脑图|甘特图|组织架构图|用例图|活动图|ER\s*图|flowchart|diagram|mind\s*map/i;
+
+/** 命中位置是否属于图示类交付物（自身 / 前文定语 / 后接中心词 三者之一）。 */
+const isDiagramMention = (sentence: string, start: number, end: number): boolean => {
+  const before = sentence.slice(Math.max(0, start - 6), start);
+  const after = sentence.slice(end, Math.min(sentence.length, end + 12));
+  return DIAGRAM_OUTPUT_PATTERN.test(sentence.slice(start, end))
+    || DIAGRAM_OUTPUT_PATTERN.test(before)
+    || DIAGRAM_OUTPUT_PATTERN.test(after);
+};
+
+/**
  * 句边界（2026-11-03 收紧用）。刻意**不含**逗号顿号：中文一句可以拉得很长，
  * 「帮我生成一张粉色沙滩大海的图片」这类真请求中间没有句读，整句是一个段。
  */
 const SENTENCE_BOUNDARY_PATTERN = /[。！？!?；;\n]+/;
+
+/**
+ * 子句边界（2026-11-10 新增，仅用于「这个媒体名词算不算生成请求」）。
+ *
+ * 与 SENTENCE_BOUNDARY_PATTERN 分工：**共现**仍按句判（11-03 的决定不变），
+ * 这里的细分只回答两个局部的语义问题 —— 媒体名词是否被否定、媒体名词后面
+ * 要的到底是不是文字。
+ */
+const CLAUSE_BOUNDARY_PATTERN = /[，,、]/;
+
+/**
+ * 本地否定词（2026-11-10）。出现在媒体名词**同一子句且位于其之前**时，这个词
+ * 不是生成请求，而是否定句的宾语。
+ *
+ * 单字「别」刻意不用（「区别」「特别」「告别」全中），只收「别+动词」的固定搭配。
+ *
+ * 「也」是长否定列句的标记（「不要生成文件，**也不要**调用图片生成模型」）：
+ * 中文里并列否定常常省掉第二个否定词，用「也/并/且」承接。它只在子句以
+ * 「不要/不」开头时才算否定标记，见 isNegatedMention。
+ */
+const NEGATION_PATTERN = /不要|不用|不必|无需|无须|不需要|禁止|切勿|请勿|别(?:生成|画|做|用|调|给)|don'?t|do\s+not|without|no\s+need/i;
+
+/** 并列承接标记：与前一个否定子句连着说时补上否定语义。 */
+const NEGATION_CONTINUATION_PATTERN = /^(?:也|并|且|还|再)/;
+
+/**
+ * 文本交付物名词（2026-11-10）。媒体名词出现在这里只是定语，用户真正要的是
+ * 文字成品 —— 「视频的**提示词**」「海报的**文案**」「视频号的运营**方案**」。
+ *
+ * 刻意锚定在媒体名词之后紧跟的位置（最多隔一个 6 字以内的「…的」定语短语），
+ * 不做子句内任意匹配：否则「生成一张图片**作为文章配图**」会把真请求一起豁免掉。
+ */
+const TEXT_DELIVERABLE_PATTERN = /^\s*(?:[^，,、。！？!?\s]{0,6}的)?\s*(?:提示词|prompts?\b|prompt\b|文案|脚本|大纲|标题|字幕|描述词|咒语|画面描述|方案|总结|报告|教程|规划|清单|分析|复盘|纪要|课程|文章|推文|口播)/i;
+
+/** 子句起点（含 CLAUSE_BOUNDARY_PATTERN 之后）。 */
+const clauseStartAt = (sentence: string, pos: number): number => {
+  let start = 0;
+  for (let i = 0; i < pos; i += 1) {
+    if (CLAUSE_BOUNDARY_PATTERN.test(sentence[i])) start = i + 1;
+  }
+  return start;
+};
+
+/** 子句终点（下一个 CLAUSE_BOUNDARY_PATTERN 之前，或句末）。 */
+const clauseEndAt = (sentence: string, from: number): number => {
+  for (let i = from; i < sentence.length; i += 1) {
+    if (CLAUSE_BOUNDARY_PATTERN.test(sentence[i])) return i;
+  }
+  return sentence.length;
+};
+
+/** 该子句内（到 pos 为止）是否带否定词。 */
+const clauseHasNegationBefore = (sentence: string, clauseStart: number, pos: number): boolean =>
+  NEGATION_PATTERN.test(sentence.slice(clauseStart, pos));
+
+/** 该位置的媒体名词是否落在本子句的否定辖域里。 */
+const isNegatedMention = (sentence: string, start: number): boolean => {
+  const clauseStart = clauseStartAt(sentence, start);
+  if (clauseHasNegationBefore(sentence, clauseStart, start)) return true;
+  // 并列否定承接：「不要生成文件，也不要调用图片生成模型」的上一子句已带否定。
+  // 只认紧邻的上一子句，且本子句以承接标记开头 —— 「也/并」在这一层几乎只用于
+  // 接续前面的否定或同向陈述，不会把真请求（「也生成一张海报」）判成否定句，
+  // 因为那种写法前面必然没有否定词。
+  if (!NEGATION_CONTINUATION_PATTERN.test(sentence.slice(clauseStart))) return false;
+  const previousClauseEnd = Math.max(0, clauseStart - 1);
+  if (previousClauseEnd <= 0) return false;
+  const previousClauseStart = clauseStartAt(sentence, previousClauseEnd - 1);
+  return clauseHasNegationBefore(sentence, previousClauseStart, previousClauseEnd);
+};
+
+/** 该媒体名词之后（到本子句末）要的是不是文字成品。 */
+const isTextDeliverableMention = (sentence: string, end: number): boolean =>
+  TEXT_DELIVERABLE_PATTERN.test(sentence.slice(end, clauseEndAt(sentence, end)));
+
+/**
+ * 句内是否存在**有效**的媒体名词命中：被否定、属于图示类、或后接文本交付物
+ * 的一律不算，继续看下一个命中（同一句里可能还有一处真请求）。
+ *
+ * 只判单句 —— 跨句共现早在 11-03 就被禁掉了，这里补齐的是「同句但语义上
+ * 并不是在要图/要视频」的那一半。
+ */
+const hasValidMention = (sentence: string, pattern: RegExp): boolean => {
+  const flags = pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`;
+  const matcher = new RegExp(pattern.source, flags);
+  let match: RegExpExecArray | null;
+  while ((match = matcher.exec(sentence)) !== null) {
+    if (match[0].length === 0) {
+      matcher.lastIndex += 1;
+      continue;
+    }
+    const start = match.index;
+    const end = start + match[0].length;
+    if (isNegatedMention(sentence, start)) continue;
+    if (isDiagramMention(sentence, start, end)) continue;
+    if (isTextDeliverableMention(sentence, end)) continue;
+    return true;
+  }
+  return false;
+};
 
 /**
  * 本轮用户措辞是不是在要求生图/生视频。2026-10-10 起对外导出：main.ts 的媒体轮
@@ -73,14 +190,43 @@ const SENTENCE_BOUNDARY_PATTERN = /[。！？!?；;\n]+/;
  * 显式短语（生图/文生图/画个…）仍全文匹配。真请求「生成一张粉色沙滩大海的图片」
  * 「画个卡通头像」天然同句；检查清单式的长文里两个词隔着句号，不再误判。词表一个
  * 没加，只是收紧了共现结构。
+ *
+ * ## 2026-11-10：同句之内再排除三类**语义非请求**
+ *
+ * 同句共现仍不够 —— 又出了两例真机报障（同一周、同一个用户路径）：
+ *
+ *   1. 「请直接在当前对话中画一个用户登录流程图，**不要**生成文件，也**不要调用
+ *      **图片生成模型。」用户明确**拒绝**生图，判据却因为这句否定把自己判进媒体轮，
+ *      手选 qwen3.8-max 被换成 deepseek-v4.1-flash-1017（会话 f0def795，14:43 那轮）。
+ *   2. 「帮我生成两只小狗对话的**视频的提示词**」交付物是**文本**，不是视频；手选
+ *      xjyh-ds-flash 同样被换掉（会话 23f81336，10:55 那轮）。
+ *
+ * 所以命中一个媒体名词后，还要问两句：**它是不是被否定的？它后面要的是不是文字？**
+ * 任一成立，这次命中作废，继续找下一个名词（句子整体仍可能命中另一处真请求）。
+ *
+ * 同时补第 3 条：中途图（流程图 / 架构图 / 思维导图）是 mermaid 或代码，不是生图，
+ * 而中文都用「画/绘制」—— 原判据必然把它们当生图。这类词现在归入
+ * DIAGRAM_OUTPUT_PATTERN，不再算媒体名词。
+ *
+ * 还有一处必须一起改：**显式短语不再是免检捷径**。原实现先全文匹配
+ * EXPLICIT_MEDIA_GENERATION_PATTERN 并直接 return true，于是报障原文里的
+ * 「图片生成」绕过了上面全部豁免 —— 光加豁免不改这条，案例 2 依然误判。
+ *
+ * 关于「不加词」的纪律：媒体名词表（MEDIA_OUTPUT_PATTERN）和动作词表一个字没动；
+ * 新增的三张表是否定词、文本交付物名词、图示名词，管的是**排除**，不是扩大命中面。
+ *
+ * 误判方向的取舍：这一层只会让**假阳性更少**。假阴性（真媒体轮没认出来）的代价
+ * 是手选模型驱动、跑不了时报错重试；假阳性（现状）的代价是用户手选被无声无视，
+ * 三周内报了三次。
  */
 export const hasMediaGenerationIntent = (userPrompt?: string): boolean => {
   if (typeof userPrompt !== 'string') return false;
-  if (EXPLICIT_MEDIA_GENERATION_PATTERN.test(userPrompt)) return true;
   for (const sentence of userPrompt.split(SENTENCE_BOUNDARY_PATTERN)) {
-    if (MEDIA_OUTPUT_PATTERN.test(sentence) && MEDIA_GENERATION_ACTION_PATTERN.test(sentence)) {
-      return true;
-    }
+    // 显式短语走同一套语义排除：报障原文「不要调用**图片生成**模型」正是从
+    // 这条捷径漏过去的（`图片生成` 命中 EXPLICIT，绕开了全部豁免）。
+    if (hasValidMention(sentence, EXPLICIT_MEDIA_GENERATION_PATTERN)) return true;
+    if (!MEDIA_GENERATION_ACTION_PATTERN.test(sentence)) continue;
+    if (hasValidMention(sentence, MEDIA_OUTPUT_PATTERN)) return true;
   }
   return false;
 };

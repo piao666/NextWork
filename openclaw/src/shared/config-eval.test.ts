@@ -8,6 +8,7 @@ import {
   evaluateRuntimeEligibility,
   hasBinary,
   isConfigPathTruthyWithDefaults,
+  resetHasBinaryCacheForTest,
 } from "./config-eval.js";
 
 function setPlatform(platform: NodeJS.Platform): void {
@@ -17,6 +18,7 @@ function setPlatform(platform: NodeJS.Platform): void {
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
+  resetHasBinaryCacheForTest();
 });
 
 describe("config-eval helpers", () => {

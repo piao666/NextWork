@@ -29,6 +29,12 @@ export type RunCronAgentTurnParams = {
   sessionKey: string;
   agentId?: string;
   lane?: string;
+  /**
+   * 用户手动触发的测试运行（cron.run RPC 独有标记，一路透传见
+   * ManualRunOptions.userInvoked）。prompt 拼装层据此换掉近史注入 FOOTER 的
+   * 频率闸并要求前言「必须实际执行」。
+   */
+  userInvoked?: boolean;
 };
 
 export function resolveCronAgentTurnMessage(input: RunCronAgentTurnParams): string {
@@ -54,6 +60,9 @@ const cronAuthProfileRuntimeLoader = createLazyImportLoader(
 const cronRecentHistoryRuntimeLoader = createLazyImportLoader(
   () => import("./run-recent-history.runtime.js"),
 );
+const cronWorkspaceMemoryRuntimeLoader = createLazyImportLoader(
+  () => import("./run-workspace-memory.runtime.js"),
+);
 export async function loadSessionAccessorRuntime() {
   return await sessionAccessorRuntimeLoader.load();
 }
@@ -64,6 +73,10 @@ export async function loadCronExternalContentRuntime() {
 
 export async function loadCronRecentHistoryRuntime() {
   return await cronRecentHistoryRuntimeLoader.load();
+}
+
+export async function loadCronWorkspaceMemoryRuntime() {
+  return await cronWorkspaceMemoryRuntimeLoader.load();
 }
 
 async function loadCronAuthProfileRuntime() {
@@ -147,7 +160,13 @@ export async function retireRolledCronSessionMcpRuntime(params: {
 
 export function appendCronUnattendedRunPreamble(
   commandBody: string,
-  opts: { externalHook: boolean; deliverySuppressed?: boolean; deliveryAnnounced?: boolean },
+  opts: {
+    externalHook: boolean;
+    deliverySuppressed?: boolean;
+    deliveryAnnounced?: boolean;
+    /** 用户手动触发的测试运行：要求必须实际执行并交付，不回 NO_REPLY。 */
+    userInvoked?: boolean;
+  },
 ) {
   const core = `这是一次无人值守的定时任务运行。没有人在场澄清或确认，请用现有信息把任务完成。你的最终回复就是交付物——不是计划、不是确认收到、也不是请求指示。如果没有需要做的事，就只回复 ${SILENT_REPLY_TOKEN}。如果有环节失败，请如实说明失败的是什么、你尝试过什么——重试与失败告警由调度器负责。`;
   // 「最终回复就是交付物」这句话本身没有堵住两个出口，2026-10-13 客户机实证：
@@ -188,5 +207,13 @@ export function appendCronUnattendedRunPreamble(
   const announced = opts.deliveryAnnounced
     ? "\n\n本次运行的结果由调度器投递：你收尾之后，调度器会把你的最终回复原样送到任务配置的消息渠道，所以你不需要自己调用任何外发工具（不要调用 message、conversations、sessions_send，也不要用钉钉发送类工具）。最终回复的正文就是要送给对方的内容本身——不要附加任何发送回执或状态说明：「消息已成功发送」「已推送」「收件人」「消息内容」「发送状态」「发送者」「AI标识」这类字段一律不写。"
     : "";
-  return `${commandBody}\n\n${core}${opts.externalHook ? "" : trustedExtra}${suppressed}${announced}`;
+  // 手动触发（测试运行）专用句（2026-11-09 用户拍板「手动触发属于测试动作，按当前
+  // 时间直接跑一次」）：core 首句「如果没有需要做的事，就只回复 NO_REPLY」本来是
+  // 无人值守的省流设计，但手动轮不存在「多余轮」——用户点「立即执行」就是来验收
+  // 链路的。不加这句，模型仍可能按频率纪律回 NO_REPLY（近史 FOOTER 的频率闸在
+  // 手动版里已换掉，但前言这句还在，两处必须同步解除）。测试轮必须产出。
+  const userInvokedLine = opts.userInvoked
+    ? "本轮为用户手动触发的测试运行：必须按当前时间实际执行任务并给出结果，不要回复 NO_REPLY。"
+    : "";
+  return `${commandBody}\n\n${core}${opts.externalHook ? "" : trustedExtra}${suppressed}${announced}${userInvokedLine}`;
 }

@@ -81,7 +81,7 @@ const ScheduledTasksView: React.FC<ScheduledTasksViewProps> = ({
 
   const handleCancelDelete = useCallback(() => {
     setDeleteTaskInfo(null);
-  }, [deleteTaskInfo]);
+  }, []);
 
   useEffect(() => {
     scheduledTaskService.loadTasks();
@@ -154,7 +154,7 @@ const ScheduledTasksView: React.FC<ScheduledTasksViewProps> = ({
       className="relative z-10 flex flex-col bg-background h-full"
     >
       {/* Header */}
-      <div className="draggable flex h-12 items-center justify-between px-4 border-b border-border shrink-0">
+      <div className="draggable flex h-16 items-center justify-between px-4 border-b border-border shrink-0">
         <div className="flex items-center space-x-3 h-8">
           {isSidebarCollapsed && !isWindows && (
             <div className="non-draggable pl-[68px] flex items-center gap-1">

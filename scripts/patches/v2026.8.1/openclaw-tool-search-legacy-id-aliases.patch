@@ -1,0 +1,150 @@
+diff --git a/src/agents/tool-search-runtime.test.ts b/src/agents/tool-search-runtime.test.ts
+index 794102ced..47761ab2f 100644
+--- a/src/agents/tool-search-runtime.test.ts
++++ b/src/agents/tool-search-runtime.test.ts
+@@ -1060,3 +1060,71 @@ describe("Tool Search network error boundaries", () => {
+     ).toHaveLength(1);
+   });
+ });
++
++describe("Tool Search legacy tool id aliases", () => {
++  // 2026-11-09 客户现场：nextppt 技能文本写的是早期 MCP server 命名
++  // `mcp__nextclaw-media-tools__generate_image`，落到 tool_call 只拿到
++  // "Unknown tool id" + 一轮 tool_search 纠错。别名归一后第一次调用就命中。
++  it("resolves a legacy MCP tool id on the first describe", async () => {
++    const { runtime } = createRuntime([fakeTool("nextclaw_image_generate")]);
++
++    const entry = await runtime.describe("mcp__nextclaw-media-tools__generate_image");
++
++    expect(entry.name).toBe("nextclaw_image_generate");
++  });
++
++  it("resolves the underscore spelling variant as well", async () => {
++    const { runtime } = createRuntime([fakeTool("nextclaw_video_generate")]);
++
++    const entry = await runtime.describe("mcp__nextclaw_media_tools__generate_video");
++
++    expect(entry.name).toBe("nextclaw_video_generate");
++  });
++
++  it("executes the aliased tool through call without an unknown-id error", async () => {
++    const tool = fakeTool(
++      "nextclaw_image_generate",
++      Type.Object({ prompt: Type.String() }, { additionalProperties: false }),
++    );
++    const { runtime } = createRuntime([tool]);
++
++    await expect(
++      runtime.call("mcp__nextclaw-media-tools__generate_image", { prompt: "cover" }),
++    ).resolves.toBeTruthy();
++    expect(tool.execute).toHaveBeenCalledWith(
++      expect.anything(),
++      { prompt: "cover" },
++      undefined,
++      undefined,
++      undefined,
++    );
++  });
++
++  it("resolves the legacy id through the exact-id path too", async () => {
++    const tool = fakeTool("nextclaw_image_generate");
++    const { runtime } = createRuntime([tool]);
++
++    await expect(
++      runtime.callExactId("mcp__nextclaw-media-tools__generate_image", {}),
++    ).resolves.toBeTruthy();
++    expect(tool.execute).toHaveBeenCalled();
++  });
++
++  it("keeps the unknown-id error and the raw needle for unregistered ids", async () => {
++    const { runtime } = createRuntime([fakeTool("nextclaw_image_generate")]);
++
++    await expect(runtime.describe("mcp__nextclaw-media-tools__delete_image")).rejects.toThrow(
++      /Unknown tool id: mcp__nextclaw-media-tools__delete_image/,
++    );
++  });
++
++  it("does not leak the alias into a tool name collision", async () => {
++    // 归一只发生在查名那一步：目录里真实存在同 name 工具时仍走原有匹配，
++    // 不新增任何可见标识。
++    const { runtime } = createRuntime([fakeTool("inspect_resource")]);
++
++    await expect(runtime.describe("inspect_resource")).resolves.toMatchObject({
++      name: "inspect_resource",
++    });
++  });
++});
+diff --git a/src/agents/tool-search-runtime.ts b/src/agents/tool-search-runtime.ts
+index a61c424f4..649ea4f95 100644
+--- a/src/agents/tool-search-runtime.ts
++++ b/src/agents/tool-search-runtime.ts
+@@ -107,6 +107,41 @@ function scoreUnknownToolSuggestion(needle: string, entry: ToolSearchCatalogEntr
+   return score;
+ }
+ 
++/**
++ * 下发技能（如 nextppt）仍按早期 MCP server 命名写工具 id：`mcp__nextclaw-media-tools__generate_image`。
++ * 那套 server 早已并入平台工具（`nextclaw_image_generate`），技能文本里的旧 id 落到 tool_call 时
++ * 只拿到 "Unknown tool id" + 一轮 tool_search 纠错（2026-11-09 客户现场，seq 23/24）。
++ * 这里把已知旧 id 直接归一到当前注册名，让第一次调用就命中。
++ * 连字符与下划线两种拼写都登记：MCP 惯例是连字符，模型抄写时常两种混出。
++ */
++const LEGACY_TOOL_ID_ALIASES: Readonly<Record<string, string>> = {
++  "mcp__nextclaw-media-tools__generate_image": "nextclaw_image_generate",
++  "mcp__nextclaw-media-tools__generate_video": "nextclaw_video_generate",
++  "mcp__nextclaw_media_tools__generate_image": "nextclaw_image_generate",
++  "mcp__nextclaw_media_tools__generate_video": "nextclaw_video_generate",
++};
++
++/**
++ * Lookup key after legacy-id normalization; unknown ids pass through untouched.
++ * 归一目标是工具的 `name`（目录形态是 `name: nextclaw_image_generate` +
++ * `id: openclaw:core:nextclaw_image_generate`），所以 id 串与 name 串都会比较。
++ */
++function resolveToolLookupKey(id: string): string {
++  const trimmed = id.trim();
++  return LEGACY_TOOL_ID_ALIASES[trimmed] ?? trimmed;
++}
++
++/**
++ * Exact-id / name 双路匹配。上游的 catalog entry 有两种 id 形态：MCP 工具的
++ * `id` 就是 `mcp__...` 串，openclaw 自带工具的 `id` 带 `openclaw:core:` 前缀而
++ * `name` 是裸名。旧别名归一到裸名后，两条查找路径（findEntry 的 name 兜底、
++ * findEntryByExactId 的 id 直查）都必须同时比对 id 与 name，否则归一结果
++ * 在 exact-id 路径下永远 miss（单测实测：`Unknown tool id` 原样抛出）。
++ */
++function entryMatchesLookupKey(entry: ToolSearchCatalogEntry, key: string): boolean {
++  return entry.id === key || (key !== entry.id && entry.name === key);
++}
++
+ function formatUnknownToolIdError(
+   needle: string,
+   entries: readonly ToolSearchCatalogEntry[],
+@@ -146,11 +181,15 @@ function findEntry(
+ ): ToolSearchCatalogEntry {
+   const needle = id.trim();
+   const entries = visibleCatalogEntries(catalog, options);
+-  const exactIdEntry = entries.find((candidate) => candidate.id === needle);
++  // Legacy skill-authored ids (LEGACY_TOOL_ID_ALIASES) resolve to the current
++  // registration before any exact-id or name lookup. Error text keeps the raw
++  // needle so the model still sees what it typed when nothing matches.
++  const lookupKey = resolveToolLookupKey(needle);
++  const exactIdEntry = entries.find((candidate) => entryMatchesLookupKey(candidate, lookupKey));
+   if (exactIdEntry) {
+     return exactIdEntry;
+   }
+-  const namedEntries = entries.filter((candidate) => candidate.name === needle);
++  const namedEntries = entries.filter((candidate) => candidate.name === lookupKey);
+   if (namedEntries.length > 1) {
+     throw new ToolInputError(`Ambiguous tool name: ${needle}; use an exact tool id.`);
+   }
+@@ -167,7 +206,8 @@ function findEntryByExactId(
+   errorOptions: UnknownToolErrorOptions = {},
+ ): ToolSearchCatalogEntry {
+   const needle = id.trim();
+-  const entry = catalog.entries.find((candidate) => candidate.id === needle);
++  const lookupKey = resolveToolLookupKey(needle);
++  const entry = catalog.entries.find((candidate) => entryMatchesLookupKey(candidate, lookupKey));
+   if (!entry) {
+     throw new ToolInputError(
+       formatUnknownToolIdError(needle, catalog.entries, { ...errorOptions, exactIdOnly: true }),

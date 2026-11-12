@@ -7,7 +7,7 @@ interface SidebarExpandIconProps {
 const SidebarExpandIcon: React.FC<SidebarExpandIconProps> = ({ isExpanded }) => (
   <span
     aria-hidden="true"
-    className="inline-flex shrink-0 items-center justify-center text-[#797979]"
+    className="sidebar-expand-icon inline-flex shrink-0 items-center justify-center text-[#797979]"
     style={{ width: 12, height: 12 }}
   >
     <svg

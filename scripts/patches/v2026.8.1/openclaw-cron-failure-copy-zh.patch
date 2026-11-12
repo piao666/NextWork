@@ -93,10 +93,10 @@ index 584a9e714..e7f9c0d92 100644
              });
              expect(await persistedJob(storePath, job.id)).toMatchObject({
 diff --git a/src/cron/failure-notification-text.test.ts b/src/cron/failure-notification-text.test.ts
-index 88fd97835..b514ce5e3 100644
+index 88fd978..dc6f60a 100644
 --- a/src/cron/failure-notification-text.test.ts
 +++ b/src/cron/failure-notification-text.test.ts
-@@ -2,32 +2,68 @@ import { describe, expect, it } from "vitest";
+@@ -2,32 +2,92 @@ import { describe, expect, it } from "vitest";
  import { cronFailureDetailLines } from "./failure-notification-text.js";
  import type { CronTriggerFailureCode } from "./types.js";
  
@@ -167,6 +167,30 @@ index 88fd97835..b514ce5e3 100644
 +    });
 +  });
 +
++  // LobsterAI patch: the failover classifier reads only the leading HTTP code, so
++  // an upstream 503 "no available channel" arrives here as `timeout`. The app
++  // reads the body and says "服务端出现错误" — the channel notice must not answer
++  // "请求超时" for the same run (2026-11-05 user report, bundle be6f1afd).
++  describe("upstream 503 no-available-channel mirrors the app copy", () => {
++    const NO_CHANNEL =
++      "HTTP 503: 分组 nextclaw 下模型 kimi-k3.1-pro 无可用渠道（distributor） (request id: 20261105080612345678901234567890)";
++
++    it("says the server errored instead of claiming a request timeout", () => {
++      expect(cronFailureDetailLines("timeout", undefined, NO_CHANNEL)).toEqual([
++        "原因：服务端出现错误，请稍后重试。",
++      ]);
++    });
++
++    it("keeps the plain timeout label for every other timeout", () => {
++      // No body to read (persisted-reason-only callers) or a different timeout
++      // face must not borrow the server-error sentence.
++      expect(cronFailureDetailLines("timeout")).toEqual(["原因：请求超时"]);
++      expect(cronFailureDetailLines("timeout", undefined, "LLM request timed out.")).toEqual([
++        "原因：请求超时",
++      ]);
++    });
++  });
++
    it.each([
 -    [{ kind: "command-exit", exitCode: 7 } as const, "Cause: command exited with code 7"],
 -    [{ kind: "command-timeout", mode: "wall-clock" } as const, "Cause: command timed out"],
@@ -179,7 +203,7 @@ index 88fd97835..b514ce5e3 100644
      ],
    ])("renders closed command detail %#", (detail, expected) => {
      expect(cronFailureDetailLines(undefined, detail)).toEqual([expected]);
-@@ -38,14 +74,14 @@ describe("cronFailureDetailLines", () => {
+@@ -38,14 +98,14 @@ describe("cronFailureDetailLines", () => {
      (code, copy) => {
        expect(
          cronFailureDetailLines(undefined, { kind: "script-failure", source: "payload", code }),
@@ -199,10 +223,10 @@ index 88fd97835..b514ce5e3 100644
 +});
 \ No newline at end of file
 diff --git a/src/cron/failure-notification-text.ts b/src/cron/failure-notification-text.ts
-index f5b878c0f..955dd17b3 100644
+index f5b878c..324962e 100644
 --- a/src/cron/failure-notification-text.ts
 +++ b/src/cron/failure-notification-text.ts
-@@ -1,41 +1,144 @@
+@@ -1,41 +1,176 @@
  import type { FailoverReason } from "../agents/failover/signal.js";
  import type { CronFailureNotificationDetail, CronTriggerFailureCode } from "./types.js";
  
@@ -253,6 +277,30 @@ index f5b878c0f..955dd17b3 100644
 +  "本轮预计消耗超出当前余额，可改用消耗更低的模型继续，或请企业管理员充值。";
 +const BALANCE_TOO_LOW = "当前余额不足，请企业管理员充值后继续使用";
 +
++/**
++ * LobsterAI patch: the upstream "no available channel" 503.
++ *
++ * Why this needs its own branch: the engine's failover classifier reads only the
++ * leading status code (`503` sits in TRANSIENT_HTTP_ERROR_CODES), so this failure
++ * becomes `timeout` and the channel notice reads "原因：请求超时". The app reads
++ * the message body instead — classifyErrorKey's `\b50[023]\b` rule lands on
++ * ServerError — so the very same run reads "服务端出现错误，请稍后重试。" in the
++ * scheduled-task detail page and the run history. Two different sentences for one
++ * failure (2026-11-05 user report, diagnostic bundle be6f1afd:
++ * `HTTP 503: 分组 nextclaw 下模型 kimi-k3.1-pro 无可用渠道（distributor）`).
++ *
++ * ⚠️ Wording only — the failover *classification* stays `timeout` on purpose.
++ * A 503 "no available channel" is upstream channel flapping that recovers on
++ * retry (the 1009 incident self-healed exactly this way); reclassifying it was
++ * tried in 97a9e7fd1 and reverted by 07f8a9308. Do not touch the classifier.
++ *
++ * ⚠️ SERVER_ERROR_APP_COPY duplicates the client's copy verbatim. Keep in sync
++ *   with src/renderer/services/i18n.ts / src/main/i18n.ts  (coworkErrorServerError)
++ * — same contract as the balance sentences above.
++ */
++const UPSTREAM_NO_AVAILABLE_CHANNEL_RE = /无可用渠道/;
++const SERVER_ERROR_APP_COPY = "服务端出现错误，请稍后重试。";
++
 +/** See BALANCE_TOO_LOW_FOR_THIS_RUN. Mirrors the client's PREDUCTION_AMOUNTS_RE. */
 +const PREDUCTION_AMOUNTS_RE =
 +  /预扣费额度失败[\s\S]{0,200}?剩余额度[:：]?\s*[¥￥]?\s*([\d.]+)[\s\S]{0,200}?需要预扣费额度[:：]?\s*[¥￥]?\s*([\d.]+)/;
@@ -285,12 +333,20 @@ index f5b878c0f..955dd17b3 100644
 + * say what the conversation says. `rawError` disambiguates the two billing faces
 + * (see isPreDeductionShortOfBalanceError); without it the conservative
 + * "top up" sentence is used, matching the client's own fallback.
++ *
++ * `timeout` carries a second face for the same reason: the classifier collapses
++ * every transient HTTP code into `timeout`, and the app reads the *body* of a
++ * 503 ("no available channel") as a server error. See
++ * UPSTREAM_NO_AVAILABLE_CHANNEL_RE.
 + */
 +export function formatFailoverReasonText(reason: string, rawError?: string): string {
 +  if (reason === "billing") {
 +    return rawError && isPreDeductionShortOfBalanceError(rawError)
 +      ? BALANCE_TOO_LOW_FOR_THIS_RUN
 +      : BALANCE_TOO_LOW;
++  }
++  if (reason === "timeout" && rawError && UPSTREAM_NO_AVAILABLE_CHANNEL_RE.test(rawError)) {
++    return SERVER_ERROR_APP_COPY;
 +  }
 +  return FAILOVER_REASON_LABELS_ZH[reason] ?? reason;
 +}
@@ -556,7 +612,7 @@ index 110483d38..ae8899c9f 100644
        );
        expect(historyAtAlert).toEqual([
 diff --git a/src/cron/service/auto-disable.ts b/src/cron/service/auto-disable.ts
-index 783a5d3b7..856cb5be7 100644
+index 783a5d3..d9d0323 100644
 --- a/src/cron/service/auto-disable.ts
 +++ b/src/cron/service/auto-disable.ts
 @@ -14,7 +14,7 @@ type CronAutoDisableReason = NonNullable<CronJobState["autoDisabled"]>["reason"]
@@ -568,14 +624,19 @@ index 783a5d3b7..856cb5be7 100644
  }
  
  /** Records one canonical auto-disable fact and queues its owning-agent notification. */
-@@ -47,9 +47,9 @@ export function autoDisableCronJob(params: {
+@@ -47,9 +47,13 @@ export function autoDisableCronJob(params: {
    const errorReason =
      params.reason === "consecutive-failures" ? job.state.lastErrorReason : undefined;
    const text = [
 -    `⚠️ Automation "${name}" was auto-disabled after ${params.consecutiveErrors} consecutive ${autoDisableReasonLabel(params.reason)}.`,
-+    `⚠️ 定时任务「${name}」已连续 ${params.consecutiveErrors} 次${autoDisableReasonLabel(params.reason)}，已自动停用。`,
-     ...cronFailureDetailLines(errorReason),
+-    ...cronFailureDetailLines(errorReason),
 -    `Fix the underlying cause, then run \`openclaw automations enable ${job.id}\` to re-enable it.`,
++    `⚠️ 定时任务「${name}」已连续 ${params.consecutiveErrors} 次${autoDisableReasonLabel(params.reason)}，已自动停用。`,
++    // LobsterAI patch: pass the producer's own error text so reason labels that
++    // have a second face (a 503 "no available channel" classified as `timeout`,
++    // the two `billing` faces) read the same sentence here as in the failure
++    // alert. See formatFailoverReasonText.
++    ...cronFailureDetailLines(errorReason, undefined, job.state.lastError),
 +    `修复后运行 \`openclaw automations enable ${job.id}\` 可重新启用。`,
    ].join("\n");
    const notify = () => enqueueCronNotification(state, job, text, "auto-disabled");
@@ -621,7 +682,7 @@ index f9015cd2d..ac50b1441 100644
          }),
        );
 diff --git a/src/cron/service/failure-alerts.ts b/src/cron/service/failure-alerts.ts
-index e750934f9..ede95934e 100644
+index e750934..ab89b3c 100644
 --- a/src/cron/service/failure-alerts.ts
 +++ b/src/cron/service/failure-alerts.ts
 @@ -12,7 +12,11 @@ import { normalizeAnyChannelId } from "../../channels/registry-normalize.js";
@@ -675,7 +736,8 @@ index e750934f9..ede95934e 100644
 +              200,
 +            )}`,
            ]
-         : cronFailureDetailLines(job.state.lastErrorReason);
+-        : cronFailureDetailLines(job.state.lastErrorReason);
++        : cronFailureDetailLines(job.state.lastErrorReason, undefined, job.state.lastError);
      const payload: ReplyPayload = {
 -      text: [`Automation "${job.name || job.id}" delivery failed`, ...detailLines].join("\n"),
 +      text: [`定时任务「${job.name || job.id}」投递失败`, ...detailLines].join("\n"),

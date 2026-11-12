@@ -1,0 +1,25 @@
+LobsterAI version-scoped fix for OpenClaw v2026.8.1.
+Defer Windows handle-delayed temp-dir cleanup instead of failing the test suite.
+Windows releases native handles (sqlite WAL siblings, antivirus scans) asynchronously; cleanupTempDirs already retries five times, and an EPERM/EBUSY/ENOTEMPTY after that means the OS will release the directory later — not a leak. It used to abort the whole (otherwise green) test file in afterAll. The dir stays tracked for the next cleanup pass; other failures still propagate.
+No upstream commit yet: retire when the equivalent upstream fix passes these regressions.
+diff --git a/test/helpers/temp-dir.ts b/test/helpers/temp-dir.ts
+index 865fef231..459259614 100644
+--- a/test/helpers/temp-dir.ts
++++ b/test/helpers/temp-dir.ts
+@@ -58,6 +58,16 @@ export function cleanupTempDirs(tempDirs: TempDirCollection): void {
+         tempDirs.delete(dir);
+       }
+     } catch (error) {
++      // Windows releases native handles (sqlite WAL siblings, antivirus scans)
++      // asynchronously, so EPERM/EBUSY/ENOTEMPTY on a retrying rmSync means the
++      // OS will release the directory later — it is not a leak the suite must
++      // fail on. The dir stays tracked for the next cleanup pass; genuinely
++      // unexpected failures still propagate.
++      const code = (error as { code?: string } | null)?.code;
++      if (code === "EPERM" || code === "EBUSY" || code === "ENOTEMPTY") {
++        console.warn(`[temp-dir] deferring cleanup of ${dir}: ${code}`);
++        continue;
++      }
+       errors.push(error);
+     }
+   }

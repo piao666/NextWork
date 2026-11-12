@@ -5,6 +5,7 @@ import {
   LockClosedIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
+import { AuthSessionStatus } from '@shared/auth/constants';
 import { ModelRuntimeProfile, ProviderName } from '@shared/providers';
 import React from 'react';
 import { createPortal } from 'react-dom';
@@ -379,6 +380,13 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   // isAuthLoading 加 !state.login.isLoggedIn：login slice 已经亮起说明恢复趟
   // 已有结论，下面的自动重试不必再按「恢复中」让路（两版合并时两边语义取宽）。
   const isAuthLoading = useSelector((state: RootState) => state.auth.isLoading && !state.login.isLoggedIn);
+  // 2026-11-05：登录过期与「从没登录过」必须分开。过期时 forceLogout 会把
+  // state.auth、state.login、服务端模型清单一起清掉，上面两条判据同时为假，
+  // 空列表就落进「请先在设置中配置模型」——可服务端模型根本没有配置入口，
+  // 用户照着这句话去设置里翻，永远找不到东西（11-05 用户报障，1.1.0 测试包
+  // 现场截图）。过期是服务端给的明确结论，这里换成「登录已过期，请重新登录」。
+  const sessionStatus = useSelector((state: RootState) => state.auth.sessionStatus);
+  const isAuthExpired = sessionStatus === AuthSessionStatus.Expired;
   const rawSelectedModel = controlled ? value ?? null : globalSelectedModel;
   // 2026-10-13：空 id 的选中模型 = 「服务端没有下发任何可用模型」的占位（见 modelSlice 的
   // unavailableFallbackModel）。这里一律归一成 null，让 auto 图标、占位文案、auto 项
@@ -430,11 +438,14 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   const stableListMinHeight = shouldShowGroupTabs
     ? Math.min(largestGroupRowCount * MODEL_ITEM_HEIGHT + LIST_VERTICAL_PADDING, LIST_MAX_HEIGHT)
     : undefined;
-  const showSelectedModelUnavailableFallback = shouldRenderSelectedModelUnavailableFallback(
-    availableModels.length,
-    selectedModel,
-    isLoggedIn,
-  );
+  // 登录已过期时不再保留「陈旧模型名 + 等待光标」：那条分支是给「清单暂时没到、
+  // 立刻就会回来」的窗口用的，过期后清单不会自己回来，留着只会让用户以为在加载。
+  const showSelectedModelUnavailableFallback = !isAuthExpired
+    && shouldRenderSelectedModelUnavailableFallback(
+      availableModels.length,
+      selectedModel,
+      isLoggedIn,
+    );
   const selectedModelUnavailableFallbackLogKey = showSelectedModelUnavailableFallback
     ? `${selectedModel.providerKey ?? ''}:${selectedModel.id}`
     : '';
@@ -825,14 +836,15 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
       modelListAutoRetryExhausted = false;
       return;
     }
-    if (!isLoggedIn) {
+    if (!isLoggedIn || isAuthExpired) {
       // 退出登录 → 换账号重登是新的一轮，别让上一个账号的放弃标记带过去。
+      // 登录已过期同理：过期后重试不可能成功，别空转三轮。
       modelListAutoRetryExhausted = false;
       return;
     }
     if (isAuthLoading) return;
     void runModelListAutoRetry();
-  }, [availableModels.length, isAuthLoading, isLoggedIn]);
+  }, [availableModels.length, isAuthExpired, isAuthLoading, isLoggedIn]);
 
   // 如果没有可用模型，显示提示
   if (availableModels.length === 0) {
@@ -849,7 +861,15 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
               {renderProviderIcon(selectedModel)}
             </span>
             <span className={`${triggerTextClassName} min-w-0 truncate`}>{selectedModel.name}</span>
-            <ChevronDownIcon className={`${triggerIconClassName} shrink-0 dark:text-claude-darkTextSecondary text-claude-textSecondary`} />
+            {compact ? (
+              <i
+                aria-hidden="true"
+                className={`iconfont icon-icon_xiala inline-flex h-3 w-3 shrink-0 items-center justify-center text-claude-textSecondary transition-transform duration-200 dark:text-claude-darkTextSecondary ${isOpen ? 'rotate-180' : ''} [&::before]:w-full [&::before]:shrink-0 [&::before]:text-left`}
+                style={{ fontSize: 12, lineHeight: 1 }}
+              />
+            ) : (
+              <ChevronDownIcon className={`${triggerIconClassName} shrink-0 text-claude-textSecondary transition-transform duration-200 dark:text-claude-darkTextSecondary ${isOpen ? 'rotate-180' : ''}`} />
+            )}
           </button>
         </div>
       );
@@ -867,6 +887,17 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     // 出口（成功/登出/过期/暂不可用/异常）都会置回 false，未登录用户不会被永久
     // 卡在"加载中"。
     // 未登录且不在恢复趟时保留原文案——那种情况确实应该去登录/配置本地 provider。
+    // 过期必须排在最前面：state.auth 已是 Expired 时，哪怕 state.login 还残留着
+    // 上一次的登录态（两条通道各写各的 slice），实际也拉不到清单了，落到「加载中」
+    // 会永远转圈。过期是服务端给的明确结论，比「看起来像已登录」更可信。
+    if (isAuthExpired) {
+      return (
+        <div className="px-3 py-1.5 rounded-xl bg-surface text-secondary text-sm">
+          {i18nService.t('modelSelectorAuthExpired')}
+        </div>
+      );
+    }
+
     if (isLoggedIn || isAuthLoading) {
       return (
         <div className="px-3 py-1.5 rounded-xl bg-surface text-secondary text-sm">
@@ -1070,7 +1101,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   };
 
   const renderServerCategoryDivider = (category: ServerModelCategory) => (
-    <div className="flex h-6 items-center px-2 py-0.5 text-[13px] leading-5 text-[#868686] dark:text-claude-darkTextSecondary">
+    <div className="flex h-6 items-center px-2 py-0.5 text-[12px] leading-5 text-[#868686] dark:text-claude-darkTextSecondary">
       {category}
     </div>
   );
@@ -1287,7 +1318,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
       </span>
       <span
         aria-hidden="true"
-        className={`inline-flex h-[16px] w-[26px] shrink-0 items-center rounded-[999px] p-[2px] transition-colors ${autoSwitch.on ? 'bg-[#294AFB]' : 'bg-[#D9D9D9] dark:bg-neutral-600'}`}
+        className={`inline-flex h-[16px] w-[26px] shrink-0 items-center rounded-[999px] p-[2px] transition-colors ${autoSwitch.on ? 'bg-black' : 'bg-[#D9D9D9] dark:bg-neutral-600'}`}
       >
         <span className={`h-3 w-3 shrink-0 rounded-full bg-white shadow-sm transition-transform ${autoSwitch.on ? 'translate-x-[10px]' : 'translate-x-0'}`} />
       </span>
@@ -1389,7 +1420,15 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
                 aria-label={i18nService.t('serverModelAgenticNotReady')}
               />
             )}
-            <ChevronDownIcon className={`${triggerIconClassName} shrink-0 dark:text-claude-darkTextSecondary text-claude-textSecondary`} />
+            {compact ? (
+              <i
+                aria-hidden="true"
+                className={`iconfont icon-icon_xiala inline-flex h-3 w-3 shrink-0 items-center justify-center text-claude-textSecondary transition-transform duration-200 dark:text-claude-darkTextSecondary ${isOpen ? 'rotate-180' : ''} [&::before]:w-full [&::before]:shrink-0 [&::before]:text-left`}
+                style={{ fontSize: 12, lineHeight: 1 }}
+              />
+            ) : (
+              <ChevronDownIcon className={`${triggerIconClassName} shrink-0 text-claude-textSecondary transition-transform duration-200 dark:text-claude-darkTextSecondary ${isOpen ? 'rotate-180' : ''}`} />
+            )}
           </>
         )}
       </button>

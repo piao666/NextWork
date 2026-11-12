@@ -149,6 +149,7 @@ export class LibraryIndexService {
 
   start(): void {
     this.stopped = false;
+    this.purgeManagedAssetArtifacts();
     this.rebuildWatchers();
     this.scheduleReconcile(2_000);
   }
@@ -465,12 +466,71 @@ export class LibraryIndexService {
     };
   }
 
+  /**
+   * 一次性清理历史上被误索引的应用资产行（引擎工作区 / 技能安装目录里的文件，
+   * 判定与 isExcludedPath 同源）。放在 start() 里、rebuildWatchers 之前，避免
+   * watcher 建在即将删除的行上。完成标记独立于 backfill 的 policyVersion——
+   * 渲染层重扫只负责「不再新增」，删存量只能靠这里。
+   */
+  private purgeManagedAssetArtifacts(): void {
+    const doneKey = 'library.index.managedAssetPurge.v1';
+    if (this.getMetadata<boolean>(doneKey)) return;
+    try {
+      const purgedItemIds: string[] = [];
+      for (const tracked of this.store.listTracked()) {
+        if (!this.isExcludedPath(tracked.filePath)) continue;
+        if (this.store.deletePermanently(tracked.itemId)) purgedItemIds.push(tracked.itemId);
+      }
+      this.setMetadata(doneKey, true);
+      if (purgedItemIds.length > 0) {
+        // Repair 语义：要求渲染层做一次权威全量刷新（refreshCoordinator 里
+        // reason=Repair 会置 requiresAuthoritativeRefresh）。
+        this.onChanged({ reason: LibraryChangeReason.Repair, itemIds: purgedItemIds });
+      }
+    } catch (error) {
+      // 不置完成标记，下次启动重试。
+      console.warn(
+        '[Library] Failed to purge managed asset artifacts.',
+        getSanitizedFsError('Managed asset purge failed', error),
+      );
+    }
+  }
+
   private isExcludedPath(filePath: string): boolean {
     const normalized = path.normalize(filePath);
     const segments = normalized.split(path.sep);
     if (segments.includes('node_modules') || segments.includes('.cowork-temp')) return true;
+    // 引擎工作区与技能安装目录里的文件是应用/技能自带资产，不是用户产物：
+    // nextppt 风格参考图（…/openclaw-8.1/state/workspace-main/skills/nextppt/…/
+    // pages/cover.jpg 等）和 SKILL.md 曾随会话 read 结果入库，mtime=技能安装日，
+    // 「我的文件」按文件日期分桶后当天任务组被拖进旧日期桶（2026-11-09 环保 PPT
+    // 报障）。引擎 home 有多代布局（state 直属 userData 或挂在 openclaw-8.1 下），
+    // 故按「state 段 + workspace-* 段」段级匹配；工作区里的交付物会由
+    // ArchiveWorkspaceArtifact 拷贝到会话 cwd 后再走索引，不受此排除影响。
+    if (this.isEngineWorkspaceAssetPath(segments)) return true;
+    if (this.isUnderUserDataChild(normalized, 'SKILLs')) return true;
     const libraryCachePath = path.join(this.userDataPath, 'library');
     return normalized === libraryCachePath || normalized.startsWith(`${libraryCachePath}${path.sep}`);
+  }
+
+  /** `…/state/workspace-<agentId>/…`（引擎工作区，含其中的 skills 物化目录）。 */
+  private isEngineWorkspaceAssetPath(segments: string[]): boolean {
+    for (let index = 0; index + 1 < segments.length; index += 1) {
+      if (segments[index].toLowerCase() === 'state'
+        && /^workspace-/i.test(segments[index + 1])) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** 判断路径是否落在 userData 直属子目录下（win32 大小写不敏感）。 */
+  private isUnderUserDataChild(normalizedPath: string, childName: string): boolean {
+    const childDirPrefix = `${path.join(this.userDataPath, childName)}${path.sep}`;
+    if (process.platform === 'win32') {
+      return normalizedPath.toLowerCase().startsWith(childDirPrefix.toLowerCase());
+    }
+    return normalizedPath.startsWith(childDirPrefix);
   }
 
   private scheduleCandidateRetry(candidate: LibraryArtifactCandidate, attempt: number): void {

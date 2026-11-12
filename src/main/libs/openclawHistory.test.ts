@@ -7,6 +7,7 @@ import {
   extractGatewayHistoryEntry,
   extractGatewayMessageText,
   extractGatewayMessageThinking,
+  isGatewayMessageDegraded,
   isHeartbeatAckText,
   isHeartbeatPromptText,
   isPreCompactionMemoryFlushPromptText,
@@ -451,6 +452,45 @@ If nothing to store, reply with NO_REPLY.`)).toBe(true);
       content: [{ type: 'text', text: '\nNO_REPLY' }],
     });
     expect(entry).toBeNull();
+  });
+
+  // 2026-11-07 比赛助手会话实测：kimi-k3 一轮正文 182632 字符（280KB），引擎
+  // chat.history 对单条 UTF-8 > 128KB 的消息整条换成占位符，客户端
+  // syncFinalAssistantWithHistory 把这 41 字符当成权威正文，把已经正确落库的
+  // 原文永久改写成占位符（`updating last segment: 182632 -> 41`）。
+  describe('rejects gateway degraded sentinels', () => {
+    const OVERSIZED = '[chat.history omitted: message too large]';
+    const UNAVAILABLE =
+      '[chat.history unavailable: transcript too large to display; the full history is preserved on disk]';
+
+    test('extractGatewayMessageText returns empty for both sentinels', () => {
+      expect(extractGatewayMessageText({ role: 'assistant', content: OVERSIZED })).toBe('');
+      expect(extractGatewayMessageText({
+        role: 'assistant',
+        content: [{ type: 'text', text: UNAVAILABLE }],
+      })).toBe('');
+    });
+
+    test('extractGatewayHistoryEntry drops a degraded assistant message entirely', () => {
+      expect(extractGatewayHistoryEntry({ role: 'assistant', content: OVERSIZED })).toBeNull();
+      expect(extractGatewayHistoryEntries([
+        { role: 'user', content: '你好' },
+        { role: 'assistant', content: OVERSIZED },
+      ])).toEqual([{ role: 'user', text: '你好' }]);
+    });
+
+    test('isGatewayMessageDegraded looks at the raw body', () => {
+      expect(isGatewayMessageDegraded({ role: 'assistant', content: OVERSIZED })).toBe(true);
+      expect(isGatewayMessageDegraded({ role: 'assistant', content: UNAVAILABLE })).toBe(true);
+      expect(isGatewayMessageDegraded({ role: 'assistant', content: '正常正文' })).toBe(false);
+      expect(isGatewayMessageDegraded('正常正文')).toBe(false);
+    });
+
+    test('a body that merely quotes the sentinel is not degraded', () => {
+      const quoted = `引擎会写成「${OVERSIZED}」这种占位符。`;
+      expect(isGatewayMessageDegraded({ role: 'assistant', content: quoted })).toBe(false);
+      expect(extractGatewayMessageText({ role: 'assistant', content: quoted })).toBe(quoted);
+    });
   });
 
   // 2026-10-13 客户机复现：定时任务正文里 `</minimax:tool_call>` 残留。

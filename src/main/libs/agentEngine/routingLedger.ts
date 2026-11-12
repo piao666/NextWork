@@ -47,10 +47,13 @@ export type RoutingLedgerUpgrade = {
    * (2026-09-28). Kept separate from 'null-fallback' on purpose: that one
    * means "the classifier failed", this one means "the classifier answered
    * and was overruled" — two different defects to fix.
-   * 'l1-tier-floor' = an explicit-continuation turn inherited the previous
-   * task's strong tier as a FLOOR (B1, 2026-11-06); the L2 complexity, when
-   * present, is kept untouched. */
-  via: 'engine-route' | 'direct-route' | 'null-fallback' | 'vision' | 'long-task-shape' | 'l1-tier-floor';
+   * 'l1-inherited' = 2026-11-05 B1 起：本轮没升档判定，strong 来自 L1 明确
+   * 承接带入的 tierFloor（台账上一行的有效档位）—— 读台账时它与
+   * 'engine-route' 的差别是「这轮模型自己没判」，与 'null-fallback' 的差别
+   * 是「用户明说要继续上一个任务」。
+   * 2026-11-11 统一命名：旧值 'l1-tier-floor'（海总 laya 链早期写入）与
+   * 'l1-inherited' 语义相同，统计侧按前缀 l1- 归并，新行只写 'l1-inherited'。 */
+  via: 'engine-route' | 'direct-route' | 'null-fallback' | 'vision' | 'long-task-shape' | 'l1-inherited';
 };
 
 export type RoutingLedgerEntry = {
@@ -131,7 +134,8 @@ export type RoutingLedgerEntry = {
    * employees are judged by the classifier via the session-environment
    * hint, no longer hard-forced to strong) — kept in the union so
    * historical rows keep deserializing. */
-  ruleId?: 'greeting' | 'short-anaphora' | 'short-anaphora-tier' | 'skill-forced';
+  ruleId?: 'greeting' | 'short-anaphora' | 'short-anaphora-tier'
+    | 'explicit-continuation' | 'explicit-continuation-tier' | 'skill-forced';
   /** B3：L3 严格四规则的主因（l3-strict-four-v1）。可选，只追加不重定义旧字段；
    *  shadow 模式下即使档位由旧词表决定也会记新规则的命中，便于对照。 */
   l3RuleId?: 'heavy_ppt_deliverable' | 'multi_source_report' | 'multi_module_implementation' | 'critical_multi_step_operation';

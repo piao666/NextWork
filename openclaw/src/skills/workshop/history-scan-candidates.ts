@@ -4,6 +4,7 @@ import {
   type SessionTranscriptInstance,
 } from "../../config/sessions/session-accessor.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import { isSubagentSessionKey } from "../../routing/session-key.js";
 import { resolveSkillWorkshopConfig } from "./config.js";
 import {
   compareSkillHistoryScanCandidates,
@@ -146,18 +147,28 @@ export function selectSkillHistoryScanCandidates(params: {
   oldestCursor?: SkillHistoryScanCursor;
   newestCursor?: SkillHistoryScanCursor;
 }): SkillHistoryScanCandidate[] {
+  // 主会话优先（算法综合方案 §2.2-②，depth-1 放行后的池预算控制）：候选池单批
+  // 60 席 + updatedAtMs 倒序，子会话量更大、时间更近，不调序会挤占主会话名额。
+  // 只调「同向批次内的呈现序」，不动游标比较（时间序仍是判定基准），因此
+  // candidateOlderThanCursor / candidateNewerThanCursor 仍走原比较器。
+  const mainFirst = params.candidates.toSorted((left, right) => {
+    const leftSub = isSubagentSessionKey(left.sessionKey) ? 1 : 0;
+    const rightSub = isSubagentSessionKey(right.sessionKey) ? 1 : 0;
+    if (leftSub !== rightSub) {
+      return leftSub - rightSub;
+    }
+    return compareSkillHistoryScanCandidates(left, right);
+  });
   if (params.direction === "newer") {
     return params.newestCursor
-      ? params.candidates
+      ? mainFirst
           .filter((candidate) => candidateNewerThanCursor(candidate, params.newestCursor!))
           .toReversed()
-      : [...params.candidates].toReversed();
+      : mainFirst.toReversed();
   }
   return params.oldestCursor
-    ? params.candidates.filter((candidate) =>
-        candidateOlderThanCursor(candidate, params.oldestCursor!),
-      )
-    : [...params.candidates];
+    ? mainFirst.filter((candidate) => candidateOlderThanCursor(candidate, params.oldestCursor!))
+    : mainFirst;
 }
 
 /**
@@ -202,8 +213,6 @@ export function listHistoryScanCandidates(
     }));
   // 窗口过滤：`sinceMs === undefined` 是首次扫描（全量），否则只看窗口内的会话。
   const scoped =
-    sinceMs === undefined
-      ? all
-      : all.filter((candidate) => candidate.updatedAtMs >= sinceMs);
+    sinceMs === undefined ? all : all.filter((candidate) => candidate.updatedAtMs >= sinceMs);
   return scoped.toSorted(compareSkillHistoryScanCandidates);
 }

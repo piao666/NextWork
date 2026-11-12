@@ -9,6 +9,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useSelector } from 'react-redux';
 
 import { ScheduledTaskDataStatus, TaskStatus } from '../../../scheduledTask/constants';
+import { resolveTaskDisplayName } from '../../../scheduledTask/displayName';
 import { createRunFilter } from '../../../scheduledTask/runFilter';
 import type { RunFilter, ScheduledTask, ScheduledTaskRun } from '../../../scheduledTask/types';
 import { i18nService } from '../../services/i18n';
@@ -17,7 +18,7 @@ import { RootState } from '../../store';
 import DateInput from './DateInput';
 import RunSessionModal from './RunSessionModal';
 import ScheduledTaskDataState from './ScheduledTaskDataState';
-import { formatDateTime, formatDuration, formatScheduledTaskRunError, type ScheduledTaskErrorEvidence } from './utils';
+import { formatDateTime, formatDuration, formatScheduledTaskRunError, isLocalProviderSkippedError, type ScheduledTaskErrorEvidence } from './utils';
 
 interface TaskRunHistoryProps {
   task: ScheduledTask;
@@ -294,14 +295,30 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
                   </span>
                 )}
                 {/* [P-48] 投递结果徽标：引擎 run 行已交付 deliveryStatus，此前被
-                    mapGatewayRun 丢弃——「显示成功但群里没收到」无法区分。四种取值
-                    都渲染；not-requested（任务没配投递）用最弱样式，避免每行噪音。 */}
-                {run.deliveryStatus && (
+                    mapGatewayRun 丢弃——「显示成功但群里没收到」无法区分。
+                    2026-11-05 口径：not-requested（任务没配投递）不渲染——
+                    「不投递」是这类任务的常态，挂出来用户当成报错
+                    （用户原话：定时任务本来正常的，别让人以为是报错）。
+                    2026-11-05 二次口径：unknown（投递结果未知）也不渲染——
+                    它出现的场景几乎都是 run 被重启/中断打断、没跑到投递环节，
+                    错误行已有红字终态，黄标挂着只会被读成第二份报错
+                    （用户原话：不渲染这个状态）。delivered / not-delivered 照旧。 */}
+                {run.deliveryStatus &&
+                  (run.deliveryStatus === 'delivered' ||
+                    run.deliveryStatus === 'not-delivered') && (
                   <span
                     className={`shrink-0 text-xs ${
                       deliveryBadgeClass[run.deliveryStatus] ?? 'text-secondary/60'
                     }`}
-                    title={run.deliveryChannel ?? undefined}
+                    title={
+                      // [1110] 任务降级为「仅通知失败」后，投递错误不再出现在
+                      // run.error（引擎 bestEffort：主体成功、错误只落
+                      // deliveryError）。「未投递」徽标是唯一线索，tooltip 得带上
+                      // 具体原因，否则用户只看到红字不知道为什么没送到。
+                      [run.deliveryChannel, run.deliveryError]
+                        .filter(Boolean)
+                        .join('\n') || undefined
+                    }
                   >
                     {i18nService.t(
                       deliveryStatusKeys[run.deliveryStatus] ??
@@ -312,6 +329,24 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
                 {run.status === 'error' && run.error && (
                   <span
                     className="min-w-0 flex-1 truncate text-xs text-red-500"
+                    title={formatScheduledTaskRunError(run.error, {
+                      ...runErrorEvidence,
+                      durationMs: run.durationMs,
+                    })}
+                  >
+                    {formatScheduledTaskRunError(run.error, {
+                      ...runErrorEvidence,
+                      durationMs: run.durationMs,
+                    })}
+                  </span>
+                )}
+                {/* 跳过的 run 行也带原因（2026-11-06 用户现场）：本地 provider
+                    探活失败被引擎记成 skipped + run.error，行里只剩黄色「跳过」
+                    徽标看不懂。同判据（isLocalProviderSkippedError）收窄，黄色
+                    文本与徽标同色系，不会被读成报错。 */}
+                {run.status === 'skipped' && run.error && isLocalProviderSkippedError(run.error) && (
+                  <span
+                    className="min-w-0 flex-1 truncate text-xs text-yellow-600 dark:text-yellow-400"
                     title={formatScheduledTaskRunError(run.error, {
                       ...runErrorEvidence,
                       durationMs: run.durationMs,
@@ -364,10 +399,13 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
 
       {viewingRun && (
         <RunSessionModal
-          taskName={task.name}
+          // 弹窗标题给人看：displayName 优先，`name` 常是英文 slug
+          // （见 src/scheduledTask/displayName.ts）。
+          taskName={resolveTaskDisplayName(task)}
           runStartedAt={viewingRun.startedAt}
           sessionId={viewingRun.sessionId}
           sessionKey={viewingRun.sessionKey}
+          runId={viewingRun.runId}
           runSummary={viewingRun.summary}
           runError={viewingRun.error}
           runDurationMs={viewingRun.durationMs}

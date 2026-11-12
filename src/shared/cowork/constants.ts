@@ -113,6 +113,18 @@ export const CoworkActivityStage = {
   Thinking: 'thinking',
   Generating: 'generating',
   ProcessingToolResult: 'processing_tool_result',
+  /**
+   * 公共重试状态（2026-11-06，诊断包 307a8485「会话闪烁/萎缩」定案）：这轮失败
+   * 已被自动自愈接管（同模型重试 / 换模型重发 / 限流等待 / 定时任务自愈挂起窗口），
+   * 主进程在排定重试的那一刻广播本 stage。
+   *
+   * 为什么走 activity 通道而不是新开 IPC：时间线、终态守卫、RuntimeActivityTimeline
+   * 的呈现全部现成——renderer 的 setActivity 守卫只拦 Completed/Failed，Retrying
+   * 天然放行；重试真正跑起来后 runTurn 的 PreparingSession（新 runId）会把时间线
+   * 重置回常规阶段。UI 判据「会话 running + 末条 Retrying」= 转圈 + 「正在重试…」，
+   * 终态（completed/failed）一到自然覆盖。
+   */
+  Retrying: 'retrying',
   Completed: 'completed',
   Failed: 'failed',
 } as const;

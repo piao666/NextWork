@@ -11,6 +11,12 @@ const LANGUAGE_HINT_STORAGE_KEY = 'lobster-language';
 // 语言文本映射
 const translations: Record<LanguageType, Record<string, string>> = {
   zh: {
+    workshopModifySkill: '修改SKILL',
+    workshopDisabled: '未开启',
+    workshopScanning: '扫描中',
+    workshopPending: '待处理',
+    workshopNextCategories: '向右滚动分类',
+    workshopPreviousCategories: '向左滚动分类',
     ...distillationMessages.zh,
     enterpriseAuthWelcome: '欢迎登录',
     enterpriseAuthWorkspaceTitle: '企业级AI工作台',
@@ -86,6 +92,9 @@ const translations: Record<LanguageType, Record<string, string>> = {
     // 通用
     save: '保存',
     cancel: '取消',
+    reset: '重置',
+    coworkPreviousAttachments: '查看前面的附件',
+    coworkNextAttachments: '查看后面的附件',
     saving: '保存中...',
     delete: '删除',
     edit: '编辑',
@@ -645,7 +654,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     artifactImageLoading: '正在加载图片...',
     artifactImageLoadFailed: '图片加载失败',
     artifactSourceTruncated: '文件较大，仅显示前 {size}',
-    markdownLargePreviewNotice: '内容较大，已显示轻量预览',
+    markdownLargePreviewNotice: '内容较大，已收起',
     artifactPanelToggle: '预览面板',
     artifactDownload: '下载',
     artifactOpenFolder: '打开文件夹',
@@ -663,7 +672,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     artifactFileShareCreateAction: '创建分享',
     artifactFileShareCreateLink: '创建链接',
     artifactFileShareEnableToCreateHint: '开启访问权限后才能创建分享链接。',
-    artifactFileShareCreating: '正在创建…',
+    artifactFileShareCreating: '正在创建',
     artifactFileShareUpdatePermissionAction: '更新访问权限',
     artifactFileSharePermissionUpdating: '正在更新…',
     artifactFileSharePermissionUpdated: '访问权限已更新',
@@ -1216,6 +1225,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     mediaTokenBillingEstimateNote: '按实际 token 扣费，列表价格为默认 1 张输出的预估消耗。',
     modelSelectorNoModels: '请先在设置中配置模型',
     modelSelectorModelsLoading: '模型列表加载中…',
+    modelSelectorAuthExpired: '登录已过期，请重新登录',
     coworkModelRefreshing: '模型列表正在刷新，请稍后再试。',
     coworkApiConfigTitle: 'API 配置',
     coworkApiConfigHint:
@@ -1795,6 +1805,11 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     employeeDistillUploadRemaining: '拖拽文件或点击上传（还可上传{count}个）',
     employeeDistillMaterialNotePlaceholder: '请描述上传资料:包含哪些内容、希望数字分身重点学习什么经验、适用于哪些业务场景;如有仅供参考或不可直接使用的内容，也请一并注明',
     employeeDistillRole: '岗位职责',
+    agentProfileFieldRequired: '{field}不能为空',
+    agentProfileMarkdownEdit: '编辑原文',
+    agentProfileMarkdownEditShort: '编辑',
+    agentProfileMarkdownPreview: '预览',
+    agentProfileMarkdownEmpty: '暂无内容，请切换到编辑原文填写。',
     employeeDistillIdentity: '身份',
     employeeDistillSoul: '性格',
     employeeDistillUser: '关于你',
@@ -1830,8 +1845,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     employeeDetailExample: '使用示例',
     employeeDetailSafety: '已通过安全合规验证，无恶意代码或数据泄漏风险。',
     employeeGoUse: '去使用',
-    employeeCardInstall: '召唤',
-    employeeCardUse: '使用',
+    employeeCardInstall: '添加',
+    employeeCardUse: '召唤',
     employeeCardUpdate: '更新',
     employeeCardAdding: '正在添加',
     employeeSearchClear: '清空搜索',
@@ -2137,6 +2152,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkGoalCompletedIn: '已在 {duration} 内达成目标',
     coworkTurnProcessedFor: '已处理 {duration}',
     coworkTurnCompletedFor: '已完成 · {duration}',
+    coworkTurnPausedFor: '已暂停 · {duration}',
+    coworkTurnPaused: '已暂停',
     coworkTurnToggleProcess: '展开或收起处理过程',
     coworkGoalStatusActive: '进行中',
     coworkGoalStatusPaused: '已暂停',
@@ -2325,7 +2342,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
 
     // Cowork 错误消息
     coworkErrorAuthInvalid: 'API 密钥无效或已过期，请在设置中检查并更新您的 API 密钥。',
-    coworkErrorAuthMissing: '定时任务触发时应用未启动，补跑时未就绪。现在已就绪，点「重试」即可。',
+    // ⚠️ 与 main/i18n 一字不差（isNamedCauseCopy 整句比对）。
+    coworkErrorAuthMissing: '定时任务触发时应用未启动。现在已就绪，点「重试」即可。',
     // 与下面的 coworkErrorNextWorkLoginExpired 刻意同句：枚举里的 key 是
     // CoworkErrorI18nKey.LobsterAILoginExpired（归类链产出的是它），而历史上 renderer
     // 只登记了品牌定制版那条 —— t() 对缺失 key 会原样返回 key 字面量，于是界面上直接
@@ -2400,7 +2418,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // ⚠️ 改这句时**两份表必须同步**（这里与 src/main/i18n.ts）：coworkActiveError 的
     // isNamedCauseCopy 是按落库的整句比对的。
     coworkErrorContextOverflow:
-      '当前对话内容已超出模型可处理的上下文，自动整理也没能继续。请新建对话重新开始，原对话记录仍会保留。',
+      '当前对话内容已超出模型可处理的上下文，自动整理也没能继续。请新建对话重新开始，或换用更大上下文的模型；原对话记录仍会保留。',
     coworkErrorMessageTooLarge:
       '本次消息过大，请减少附件、压缩图片或拆分提交。（单次整体需小于 30MB）',
     coworkErrorImageInputNotSupported: '当前模型不支持读图，请切换到支持图像输入的模型后再试。',
@@ -2417,6 +2435,12 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // ⚠️ 文案必须与 src/main/i18n.ts 的同名条目**一字不差**：渲染侧就是靠整句比对
     // 判定「这条错误说没说出原因」的。
     coworkErrorAgentMissing: '这个数字员工已被删除，对话无法继续。请在左侧新建对话再试。',
+    // 2026-11-10 加（11-09/11-10 诊断包定案）。⚠️ 必须与 src/main/i18n.ts 同名条目
+    // 一字不差：isNamedCauseCopy 按整句比对。成因与判据见
+    // common/coworkErrorClassify.ts 枚举里 AgentConfigMissing 的注释 —— 引擎原文
+    // `Agent "…" no longer exists in configuration` 此前落兜底「模型请求失败」，
+    // 实际是分身配置未送达引擎内存（可自愈：重投/重启）或分身已删，两种文案两可。
+    coworkErrorAgentConfigMissing: '这个数字分身当前不可用：可能刚创建还未同步到本地引擎，或已被删除。刚创建的请稍候重试或重启应用；已删除的请新建分身后重试。',
     coworkErrorEnterpriseCreditBatchesExpired: '企业额度已过期，请联系企业管理员续期后继续使用。',
     coworkErrorEnterpriseMemberQuotaExhausted: '企业成员周期额度已用完，请联系企业管理员提升额度或等待下个周期重置。',
     coworkErrorEnterprisePoolExhausted: '企业共享额度已用完，请联系企业管理员充值后继续使用。',
@@ -3270,7 +3294,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     mcpInstall: '安装',
     mcpInstalling: '安装中...',
     mcpAuthorized: '已授权',
-    mcpLinked: '已链接',
+    mcpLinked: '已连接',
     mcpDingtalkReset: '重置钉钉授权',
     mcpGoToChat: '去对话',
     mcpServersCount: '{count} 个服务',
@@ -4004,15 +4028,27 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     scheduledTasksEmptyHint: '创建定时任务，让 AI 按计划自动执行',
     scheduledTasksServiceStarting: '定时任务服务正在启动...',
     scheduledTasksLocalProviderRetrying: '本地服务暂未就绪，本次任务已跳过，将在下次计划时间自动重试。',
+    // 2026-11-06：退出登录后定时任务照常触发，引擎拿不到本机登录凭证
+    //（503 "No auth tokens available"，判据见 scheduledTaskOnlyErrorKeys.ts）。
+    // 此前被通用 503 规则说成「服务端出现错误」——用户要求别叫「服务报错」。
+    // ⚠️ 与 main/i18n 一字不差（isNamedCauseCopy 整句比对），不带插值。
+    scheduledTasksAuthTokensUnavailable: '定时任务触发时账号未登录，本轮未能执行。重新登录后点「重试」即可；若已登录，下个计划时间会自动再跑。',
     scheduledTasksDeliveryChannelRequired: '任务结果无法投递：未检测到可用的消息渠道，任务的投递平台（如钉钉、企业微信）可能已断开连接，请重新连接后再试。',
     scheduledTasksDeliveryChannelUnavailable: '任务结果无法投递：任务指定的投递平台当前不可用，请到 IM 设置里确认该平台已打开并完成连接，或修改任务的投递设置后重试。',
     scheduledTasksLegacyWorkspaceData: '任务未执行：检测到旧版本遗留的工作区数据，请重启应用完成更新后重试。',
+    // 2026-11-05：Cron 时区名非法（现场填了 `bejing`）。引擎原文是 croner 层层
+    // 包装的英文（`invalid cron.add params: CronDate: Failed to convert date to
+    // timezone ...`），一句可行动的中文收口。表单侧已先拦（见 utils.ts 的
+    // isValidCronTimeZone），这条兜住改前存下的任务与历史记录。
+    // ⚠️ 与 main/i18n 一字不差（isNamedCauseCopy 整句比对），不带插值。
+    scheduledTasksInvalidCronTimezone: 'Cron 时区名无效。请填写标准 IANA 时区名；中国时区请填 Asia/Shanghai（beijing、shanghai 这类城市名引擎不认）。',
     scheduledTasksRunCancelledJobPaused: '任务已暂停，正在执行的本次运行已取消。',
     scheduledTasksRunCancelled: '本次运行已取消。',
     scheduledTasksModelTemporarilyUnavailable: '当前任务模型暂不可用，请稍后重试或更换模型。',
     scheduledTasksModelUnavailableBanner: '当前任务使用的模型已不在可用模型列表中，建议更换模型。',
     scheduledTasksModelUnavailableChip: '模型不可用',
     scheduledTasksLoading: '正在加载定时任务...',
+    scheduledTasksAutoRetrying: '定时任务加载失败，正在自动重试...',
     scheduledTasksLoadFailed: '定时任务数据加载失败',
     scheduledTasksRetry: '重试',
     scheduledTasksListColTitle: '标题',
@@ -4114,6 +4150,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     scheduledTasksFormValidationDatetimeFuture: '执行时间必须在未来',
     scheduledTasksFormValidationIntervalPositive: '间隔时间必须大于 0',
     scheduledTasksFormValidationCronRequired: '请输入 Cron 表达式',
+    // 2026-11-05 现场：用户把时区填成 `bejing`，保存时整段英文引擎原文糊到界面。
+    // 表单侧现在提交前拦住，给出正确写法（城市名/拼音引擎不认，要 IANA 名）。
+    scheduledTasksFormValidationCronTimezoneInvalid:
+      '时区名无效，请填标准 IANA 时区名，例如 Asia/Shanghai',
     scheduledTasksFormValidationPayloadMismatch:
       '主会话只能使用系统事件，隔离会话只能使用 Agent 对话',
     scheduledTasksFormValidationWebhookRequired: '请输入 Webhook URL',
@@ -4278,6 +4318,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     scheduledTasksFormCronQuickWeekday: '工作日 9:00',
     scheduledTasksFormCronQuickEveryHour: '每小时',
     scheduledTasksFormCronQuickEvery15min: '每 15 分钟',
+    scheduledTasksFormPromptFrequencyMismatch:
+      '任务指令里写了「每天 / 每周 / 每小时」这类发送频率，但与当前调度不一致：引擎只会按调度时间运行，指令里的频率词约束不了发送次数。如非有意，请调整调度或修改指令用词。',
     scheduledTasksFormPayloadTextAgentHint: '到点后，AI 会按这段指令自动执行任务',
     scheduledTasksFormCharCount: '{count} 字符',
     scheduledTasksFormSubtitle: '设定时间与任务指令，AI 会准时执行并推送结果',
@@ -4395,6 +4437,12 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     emailDeleting: '删除中...',
   },
   en: {
+    workshopModifySkill: 'Modify SKILL',
+    workshopDisabled: 'Not enabled',
+    workshopScanning: 'Scanning',
+    workshopPending: 'Pending',
+    workshopNextCategories: 'Scroll categories right',
+    workshopPreviousCategories: 'Scroll categories left',
     ...distillationMessages.en,
     enterpriseAuthWelcome: 'Welcome',
     enterpriseAuthWorkspaceTitle: 'Enterprise AI workspace',
@@ -4470,6 +4518,9 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // Common
     save: 'Save',
     cancel: 'Cancel',
+    reset: 'Reset',
+    coworkPreviousAttachments: 'Previous attachments',
+    coworkNextAttachments: 'Next attachments',
     saving: 'Saving...',
     delete: 'Delete',
     edit: 'Edit',
@@ -5067,7 +5118,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     artifactImageLoading: 'Loading image...',
     artifactImageLoadFailed: 'Failed to load image',
     artifactSourceTruncated: 'Large file, showing the first {size}',
-    markdownLargePreviewNotice: 'Large content, showing a lightweight preview',
+    markdownLargePreviewNotice: 'Large content, collapsed',
     artifactPanelToggle: 'Artifacts',
     artifactDownload: 'Download',
     artifactOpenFolder: 'Open in Folder',
@@ -5085,7 +5136,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     artifactFileShareCreateAction: 'Create share',
     artifactFileShareCreateLink: 'Create link',
     artifactFileShareEnableToCreateHint: 'Turn on access permission to create a share link.',
-    artifactFileShareCreating: 'Creating…',
+    artifactFileShareCreating: 'Creating',
     artifactFileShareUpdatePermissionAction: 'Update access permission',
     artifactFileSharePermissionUpdating: 'Updating…',
     artifactFileSharePermissionUpdated: 'Access permission updated',
@@ -5669,6 +5720,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
       'Billed by actual tokens. List price is the estimate for the default 1-image output.',
     modelSelectorNoModels: 'Please configure models in settings first',
     modelSelectorModelsLoading: 'Loading model list…',
+    modelSelectorAuthExpired: 'Your session has expired. Please sign in again.',
     coworkModelRefreshing: 'Models are refreshing. Please try again shortly.',
     coworkApiConfigTitle: 'API Configuration',
     coworkApiConfigHint:
@@ -6277,6 +6329,11 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     employeeDistillUploadRemaining: 'Drop files here or click to upload ({count} remaining)',
     employeeDistillMaterialNotePlaceholder: 'Describe the uploaded materials: what they contain, which experience the digital twin should focus on learning, and the applicable business scenarios. Please also identify any content that is for reference only or cannot be used directly.',
     employeeDistillRole: 'Responsibilities',
+    agentProfileFieldRequired: '{field} cannot be empty',
+    agentProfileMarkdownEdit: 'Edit Markdown',
+    agentProfileMarkdownEditShort: 'Edit',
+    agentProfileMarkdownPreview: 'Preview',
+    agentProfileMarkdownEmpty: 'No content yet. Switch to Edit Markdown to add it.',
     employeeDistillIdentity: 'Identity',
     employeeDistillSoul: 'Personality',
     employeeDistillUser: 'About you',
@@ -6312,8 +6369,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     employeeDetailExample: 'Usage examples',
     employeeDetailSafety: 'Security and compliance verified. No malicious code or data leakage risks detected.',
     employeeGoUse: 'Use',
-    employeeCardInstall: 'Summon',
-    employeeCardUse: 'Use',
+    employeeCardInstall: 'Add',
+    employeeCardUse: 'Summon',
     employeeCardUpdate: 'Update',
     employeeCardAdding: 'Adding',
     employeeSearchClear: 'Clear search',
@@ -6623,6 +6680,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkGoalCompletedIn: 'Goal achieved in {duration}',
     coworkTurnProcessedFor: 'Processed in {duration}',
     coworkTurnCompletedFor: 'Completed in {duration}',
+    coworkTurnPausedFor: 'Paused · {duration}',
+    coworkTurnPaused: 'Paused',
     coworkTurnToggleProcess: 'Expand or collapse the work process',
     coworkGoalStatusActive: 'Pursuing',
     coworkGoalStatusPaused: 'Paused',
@@ -6824,7 +6883,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkErrorAuthInvalid:
       'Invalid or expired API key. Please check and update your API key in settings.',
     coworkErrorAuthMissing:
-      'The app was not running when this scheduled task fired, and things were not ready yet when it caught up. They are ready now — just hit "Retry".',
+      'The app was not running when this scheduled task fired. It is ready now — just hit "Retry".',
     // Same sentence as the key below on purpose — see the note on the Chinese entry.
     coworkErrorLobsterAILoginExpired:
       'Your login session has expired. Sign in again to continue using NextWork platform models.',
@@ -6908,6 +6967,9 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // whole sentences.
     coworkErrorAgentMissing:
       'This digital employee has been deleted, so this conversation cannot continue. Start a new conversation from the sidebar.',
+    // 2026-11-10: mirrors the Chinese entry; see CoworkErrorI18nKey.AgentConfigMissing.
+    coworkErrorAgentConfigMissing:
+      'This digital twin is currently unavailable: it may have just been created and not yet synced to the local engine, or it has been deleted. If it was just created, wait and retry or restart the app; if deleted, recreate the twin and try again.',
     coworkErrorEnterpriseCreditBatchesExpired:
       'The enterprise quota has expired. Ask your enterprise admin to renew it.',
     coworkErrorEnterpriseMemberQuotaExhausted:
@@ -8555,12 +8617,16 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     scheduledTasksServiceStarting: 'Starting scheduled task service...',
     scheduledTasksLocalProviderRetrying:
       'Local service is not ready. This task was skipped and will retry automatically at the next scheduled time.',
+    scheduledTasksAuthTokensUnavailable:
+      'The account was signed out when this scheduled task fired, so this run could not execute. Sign in and click "Retry"; if you are already signed in, the task will run again at the next scheduled time.',
     scheduledTasksDeliveryChannelRequired:
       'The task result could not be delivered: no message channels are configured. The delivery platform (e.g. DingTalk, WeCom) may be disconnected. Reconnect it and retry.',
     scheduledTasksDeliveryChannelUnavailable:
       'The task result could not be delivered: the delivery platform this task targets is not available right now. Make sure it is turned on and connected in IM settings, or change the task delivery setting and retry.',
     scheduledTasksLegacyWorkspaceData:
       'The task did not run: workspace data left over from an older version was detected. Restart the app to finish updating, then try again.',
+    scheduledTasksInvalidCronTimezone:
+      'That cron timezone name is not valid. Use a standard IANA timezone name; for China use Asia/Shanghai (the engine does not accept bare city names like beijing or shanghai).',
     scheduledTasksRunCancelledJobPaused:
       'The task was paused, so this run was cancelled.',
     scheduledTasksRunCancelled: 'This run was cancelled.',
@@ -8570,6 +8636,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
       'The model used by this task is no longer in the available model list. Consider switching to another model.',
     scheduledTasksModelUnavailableChip: 'Model unavailable',
     scheduledTasksLoading: 'Loading scheduled tasks...',
+    scheduledTasksAutoRetrying: 'Failed to load scheduled tasks. Retrying automatically...',
     scheduledTasksLoadFailed: 'Failed to load scheduled task data',
     scheduledTasksRetry: 'Retry',
     scheduledTasksListColTitle: 'Title',
@@ -8672,6 +8739,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     scheduledTasksFormValidationDatetimeFuture: 'Execution time must be in the future',
     scheduledTasksFormValidationIntervalPositive: 'Interval must be greater than 0',
     scheduledTasksFormValidationCronRequired: 'Cron expression is required',
+    scheduledTasksFormValidationCronTimezoneInvalid:
+      'Invalid timezone name. Use a standard IANA timezone name, for example Asia/Shanghai',
     scheduledTasksFormValidationPayloadMismatch:
       'Main sessions require system events, isolated sessions require agent turns',
     scheduledTasksFormValidationWebhookRequired: 'Webhook URL is required',
@@ -8843,6 +8912,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     scheduledTasksFormCronQuickWeekday: 'Weekdays at 9:00',
     scheduledTasksFormCronQuickEveryHour: 'Every hour',
     scheduledTasksFormCronQuickEvery15min: 'Every 15 minutes',
+    scheduledTasksFormPromptFrequencyMismatch:
+      'The instructions mention a send frequency (daily / weekly / hourly) that does not match the schedule: the engine only runs on the schedule, and wording in the instructions cannot cap how often results are sent. If this is unintended, adjust the schedule or reword the instructions.',
     scheduledTasksFormPayloadTextAgentHint:
       'At the scheduled time, the AI carries out these instructions automatically',
     scheduledTasksFormCharCount: '{count} characters',

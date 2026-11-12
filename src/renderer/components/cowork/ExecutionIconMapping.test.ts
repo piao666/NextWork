@@ -30,5 +30,5 @@ test('uses the create icon for a group heading describing file creation', () => 
 test('maps execution, default and fetching actions to the requested icons', () => {
   expect(getToolRowStatusIcon('exec', { command: 'npm test' })).toBe(ExecutionIconName.Run);
   expect(getToolRowStatusIcon('ask_user', {})).toBe(ExecutionIconName.Default);
-  expect(getToolRowStatusIcon('web_fetch', { url: 'https://example.com' })).toBe(ExecutionIconName.Fetch);
+  expect(getToolRowStatusIcon('web_fetch', { url: 'https://example.com' })).toBe(ExecutionIconName.NetworkFetch);
 });

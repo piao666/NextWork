@@ -165,9 +165,9 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // surfaceCronRunFailureMessage 落库，那一刻就暴露了。
     // 2026-10-13 现场（钉钉 171434c3）用户看不懂旧文案：catchup 轮跑在凭证同步前，
     // 报「模型凭证未同步成功，请重启应用或重新登录」把纯时序问题说成凭证坏了，
-    // 支去干没必要的事。改口说清因果：任务触发时应用没开、补跑时还没就绪，
-    // 现在就绪了，点重试即可。
-    coworkErrorAuthMissing: '定时任务触发时应用未启动，补跑时未就绪。现在已就绪，点「重试」即可。',
+    // 支去干没必要的事。改口说清因果：任务触发时应用没开，现在就绪了，点重试即可。
+    // 2026-11-06 用户要求删掉「补跑时未就绪」—— 新用户根本不知道「补跑」是啥。
+    coworkErrorAuthMissing: '定时任务触发时应用未启动。现在已就绪，点「重试」即可。',
     // 必须与 renderer 侧同 key 条目一字不差。⚠️ 品牌名这里是**故意**写 NextWork 的：
     // 本进程的 t() 不做品牌替换，而 renderer 的 t() 会把 `LobsterAI` 换掉
     // （shared/branding/openClawBrandText 的 replaceUserVisibleEngineBrandText）——
@@ -244,7 +244,7 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // 消息，同时错误条又会用 renderer 的文案渲染一遍 —— 不一致时同一次失败会在
     // 两个位置说成两句话。上面 InputTooLong 那种纯提示型的短文案不适用这个约束。
     coworkErrorContextOverflow:
-      '当前对话内容已超出模型可处理的上下文，自动整理也没能继续。请新建对话重新开始，原对话记录仍会保留。',
+      '当前对话内容已超出模型可处理的上下文，自动整理也没能继续。请新建对话重新开始，或换用更大上下文的模型；原对话记录仍会保留。',
     coworkErrorMessageTooLarge:
       '本次消息过大，请减少附件、压缩图片或拆分提交。（单次整体需小于 30MB）',
     coworkErrorImageInputNotSupported: '当前模型不支持读图，请切换到支持图像输入的模型后再试。',
@@ -296,6 +296,10 @@ browserCredentialApprovalHeader: '保存的登录信息',
     coworkErrorServerError: '服务端出现错误，请稍后重试。',
     coworkErrorEngineNotReady: 'AI 引擎正在启动中，请稍等几秒后重试。',
     coworkErrorAgentMissing: '这个数字员工已被删除，对话无法继续。请在左侧新建对话再试。',
+    // 2026-11-10 加（11-09/11-10 诊断包定案）。⚠️ 必须与 src/renderer/services/i18n.ts
+    // 同名条目一字不差（isNamedCauseCopy 按整句比对）。成因与判据见
+    // common/coworkErrorClassify.ts 枚举里 AgentConfigMissing 的注释。
+    coworkErrorAgentConfigMissing: '这个数字分身当前不可用：可能刚创建还未同步到本地引擎，或已被删除。刚创建的请稍候重试或重启应用；已删除的请新建分身后重试。',
     serverModelMetadataUnavailable: '平台模型信息暂不可用，请刷新后重试。',
     serverModelRuntimeProfileUnsupported: '该平台模型的任务兼容配置不受当前版本支持。',
     serverModelToolCallingUnavailable: '该模型尚未开放任务工具调用。',
@@ -331,11 +335,13 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // 兜底那句「模型请求失败」正是用户被支错方向的原因。
     coworkErrorCronDeliveryTargetUnavailable: '本次任务已执行完成，结果未能发送到目标渠道（该渠道未启用或未配置）。模型和网络均正常，请在渠道设置中启用该渠道。',
     // 操作者把任务停用/暂停，正在跑的那一轮被引擎中止（引擎原文
-    // `Cron job disabled by operator.`）。2026-10-12 起这条**会**落进会话并点亮
-    // 错误条（此前是静默结算，用户拍板收回；见 openclawRuntimeAdapter 的
-    // markCronSessionFinished）。文案与定时任务详情页 / 运行历史一字不差 —— 同一
-    // 个事件在界面上只有一种说法（renderer 侧同 key 的兄弟条目
-    // scheduledTasksRunCancelledJobPaused 与它同句）。
+    // `Cron job disabled by operator.`）。这条的形态翻过三轮（详见
+    // openclawRuntimeAdapter 的 markCronSessionFinished 失败分支注释）：静默 →
+    // 错误条（2026-10-12 拍板）→ 2026-11-07 第三态 —— 落进会话但**不**点亮
+    // 错误条：一条不带 error metadata 的中性通知（灰提示卡）+ 会话按正常收尾
+    // 置 completed。用户主动暂停是正常收尾，不是故障。文案与定时任务详情页 /
+    // 运行历史一字不差 —— 同一个事件在界面上只有一种说法（renderer 侧同 key
+    // 的兄弟条目 scheduledTasksRunCancelledJobPaused 与它同句）。
     coworkErrorCronRunDisabledByOperator: '任务已暂停，正在执行的本次运行已取消。',
     // 操作者把任务删了 / 直接取消了某次运行，正在跑的那一轮被引擎中止（引擎原文
     // `Cron job removed by operator.` 或 `Cancelled by operator.`，见
@@ -395,9 +401,21 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // （isNamedCauseCopy）是整句前缀比对，两侧漂移错误条会静默失弹。
     // ⚠️ 刻意不带插值 —— 渲染侧 t(key) 不支持参数。
     scheduledTasksLocalProviderRetrying: '本地服务暂未就绪，本次任务已跳过，将在下次计划时间自动重试。',
+    // 2026-11-06：退出登录后定时任务照常触发，引擎拿不到本机登录凭证
+    //（503 "No auth tokens available"，判据见 scheduledTaskOnlyErrorKeys.ts）。
+    // 此前被通用 503 规则说成「服务端出现错误」——用户要求别叫「服务报错」：
+    // 事实是账号未登录，主行动=重新登录。
+    // ⚠️ 与 renderer/i18n 一字不差（isNamedCauseCopy 整句比对），不带插值。
+    scheduledTasksAuthTokensUnavailable: '定时任务触发时账号未登录，本轮未能执行。重新登录后点「重试」即可；若已登录，下个计划时间会自动再跑。',
     scheduledTasksDeliveryChannelRequired: '任务结果无法投递：未检测到可用的消息渠道，任务的投递平台（如钉钉、企业微信）可能已断开连接，请重新连接后再试。',
     scheduledTasksDeliveryChannelUnavailable: '任务结果无法投递：任务指定的投递平台当前不可用，请到 IM 设置里确认该平台已打开并完成连接，或修改任务的投递设置后重试。',
     scheduledTasksLegacyWorkspaceData: '任务未执行：检测到旧版本遗留的工作区数据，请重启应用完成更新后重试。',
+    // 2026-11-05：Cron 时区名非法（现场填了 `bejing`）。引擎原文是 croner 层层
+    // 包装的英文（`invalid cron.add params: CronDate: Failed to convert date to
+    // timezone ...`），一句可行动的中文收口。表单侧已先拦（isValidCronTimeZone），
+    // 这条兜住改前存下的任务与历史记录。
+    // ⚠️ 与 renderer/i18n 一字不差（isNamedCauseCopy 整句比对），不带插值。
+    scheduledTasksInvalidCronTimezone: 'Cron 时区名无效。请填写标准 IANA 时区名；中国时区请填 Asia/Shanghai（beijing、shanghai 这类城市名引擎不认）。',
     scheduledTasksRunCancelledJobPaused: '任务已暂停，正在执行的本次运行已取消。',
     scheduledTasksRunCancelled: '本次运行已取消。',
     scheduledTasksModelTemporarilyUnavailable: '当前任务模型暂不可用，请稍后重试或更换模型。',
@@ -883,7 +901,7 @@ browserCredentialApprovalHeader: 'Saved login',
     // the literal key name, and the renderer's isNamedCauseCopy can't match it, so
     // the error banner never appears).
     coworkErrorAuthMissing:
-      'The app was not running when this scheduled task fired, and things were not ready yet when it caught up. They are ready now — just hit "Retry".',
+      'The app was not running when this scheduled task fired. It is ready now — just hit "Retry".',
     // Keep the brand as NextWork — see the note on the Chinese entry above.
     coworkErrorLobsterAILoginExpired:
       'Your login session has expired. Sign in again to continue using NextWork platform models.',
@@ -970,6 +988,9 @@ browserCredentialApprovalHeader: 'Saved login',
     coworkErrorEngineNotReady: 'AI engine is starting up. Please wait a few seconds and try again.',
     coworkErrorAgentMissing:
       'This digital employee has been deleted, so this conversation cannot continue. Start a new conversation from the sidebar.',
+    // 2026-11-10: mirrors the Chinese entry; see CoworkErrorI18nKey.AgentConfigMissing.
+    coworkErrorAgentConfigMissing:
+      'This digital twin is currently unavailable: it may have just been created and not yet synced to the local engine, or it has been deleted. If it was just created, wait and retry or restart the app; if deleted, recreate the twin and try again.',
     serverModelMetadataUnavailable:
       'Platform model information is temporarily unavailable. Refresh and try again.',
     serverModelRuntimeProfileUnsupported:
@@ -1031,12 +1052,16 @@ browserCredentialApprovalHeader: 'Saved login',
     // user recognises it as the same problem, not a new one.
     scheduledTasksLocalProviderRetrying:
       'Local service is not ready. This task was skipped and will retry automatically at the next scheduled time.',
+    scheduledTasksAuthTokensUnavailable:
+      'The account was signed out when this scheduled task fired, so this run could not execute. Sign in and click "Retry"; if you are already signed in, the task will run again at the next scheduled time.',
     scheduledTasksDeliveryChannelRequired:
       'The task result could not be delivered: no message channels are configured. The delivery platform (e.g. DingTalk, WeCom) may be disconnected. Reconnect it and retry.',
     scheduledTasksDeliveryChannelUnavailable:
       'The task result could not be delivered: the delivery platform this task targets is not available right now. Make sure it is turned on and connected in IM settings, or change the task delivery setting and retry.',
     scheduledTasksLegacyWorkspaceData:
       'The task did not run: workspace data left over from an older version was detected. Restart the app to finish updating, then try again.',
+    scheduledTasksInvalidCronTimezone:
+      'That cron timezone name is not valid. Use a standard IANA timezone name; for China use Asia/Shanghai (the engine does not accept bare city names like beijing or shanghai).',
     scheduledTasksRunCancelledJobPaused:
       'The task was paused, so this run was cancelled.',
     scheduledTasksRunCancelled: 'This run was cancelled.',

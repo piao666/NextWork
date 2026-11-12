@@ -113,12 +113,9 @@ const ThinkingBlock: React.FC<{
         {action && <div className="ml-auto flex shrink-0 items-center">{action}</div>}
       </div>
       {isExpanded && (
-        // 展开区限高 420px、超出块内滚动（2026-10-19 用户要求「设置最大的查看窗口」）：
-        // 10-13 曾因「块内滚动条与外层会话滚动打架」整条去掉限高（原 207px），长思考
-        // 于是把整条会话撑得很长。420px 约 20 行，比 207px 宽松得多 —— 只有极长的
-        // 思考才出现内部滚动条，兼顾两边。
-        <div className="cowork-scrollbar ml-2 mt-1 max-h-[420px] overflow-y-auto border-l-4 border-border pl-4 pr-3 pb-2">
-          <div className="text-[15px] leading-relaxed text-[#868686] whitespace-pre-wrap pt-2">
+        // Keep live and historical thinking content within the walkthrough's 200px limit.
+        <div className="cowork-scrollbar mt-4 max-h-[200px] overflow-y-auto border-l-4 border-border py-2 pl-4 pr-3">
+          <div className="text-[15px] leading-[28px] text-[#868686] whitespace-pre-wrap">
             {renderContentWithLinks(renderedContent)}
           </div>
         </div>

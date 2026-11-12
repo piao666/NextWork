@@ -31,6 +31,10 @@ export async function runTwoPhasePipeline(options: Parameters<typeof runV13Pipel
   const checkpoint = stored.twoPhase ??= { base: { slices: {}, profiles: {}, skills: {} } };
   if (!checkpoint.artifacts) {
     stored.job.phase = DistillationPhase.Base;
+    if (stored.job.files.length && !stored.v13?.sources) {
+      await runV13Pipeline({ ...options, preflightOnly: true });
+      assertActive();
+    }
     const draft: StoredJob = { ...stored, input: { ...stored.input, files: [] },
       job: { ...stored.job, files: [], warnings: [] }, v13: checkpoint.base, artifacts: undefined };
     const saveBase = () => {

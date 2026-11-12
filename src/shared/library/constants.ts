@@ -229,8 +229,12 @@ export const LibraryLocalFilesSessionId = 'library-local-files';
  * v3：引擎 home 改名 openclaw → openclaw-8.1 后 workspace 路径豁免失效，重扫一次
  *     让被漏掉的引擎工作区文件重新进索引；同时把入库判据改为与对话产物检测器
  *     共用扩展名表，历史上被漏掉的 .json/.yml/.yaml 等交付文件一并补回。
+ * v4：引擎工作区（state/workspace-*）与技能安装目录（SKILLs）里的应用资产不再
+ *     入索引——nextppt 风格参考图曾随会话 read 结果入库，mtime=技能安装日，把
+ *     当天任务组拖进旧日期桶（2026-11-09 环保 PPT 报障）。存量清理走主进程
+ *     LibraryIndexService 启动时的一次性 purge，不依赖本重扫。
  */
-export const LIBRARY_INDEX_POLICY_VERSION = 3;
+export const LIBRARY_INDEX_POLICY_VERSION = 4;
 
 export const LibraryFavoriteScope = {
   LocalDevice: 'device',

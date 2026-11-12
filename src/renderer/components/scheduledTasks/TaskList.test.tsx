@@ -104,4 +104,27 @@ describe('TaskList rendering states (bug #6/#15 regression lock)', () => {
     expect(html).toContain('gateway not connected');
     expect(html).toContain('scheduledTasksRetry');
   });
+
+  // [2026-11-05] 首屏超时改成自动补火：重试期间要给「正在自动重试」的文案，
+  // 且不能出现手动「重试」按钮 —— 一出现就等于告诉用户「后台没人管了」。
+  test('Retrying renders the auto-retry copy without the manual retry button', () => {
+    const html = renderListWithStore({ status: ScheduledTaskDataStatus.Retrying });
+    expect(html).toContain('scheduledTasksAutoRetrying');
+    expect(html).not.toContain('scheduledTasksLoadFailed');
+    expect(html).not.toContain('scheduledTasksRetry');
+    // 补火期间不用骨架卡：骨架暗示「马上就好」，而这条路可能还要转几分钟。
+    expect(html).not.toContain('animate-pulse');
+  });
+
+  // 2026-11-07 用户截图：列表里一个任务显示成英文 `daily-idiom-share`。
+  // 引擎的 name 是路由/去重身份（对话里由模型建的任务常是英文 slug），
+  // displayName 才是给人看的标签 —— 卡片标题必须走后者。
+  test('卡片标题用 displayName，不用引擎里的英文 slug', () => {
+    const html = renderListWithStore({
+      status: ScheduledTaskDataStatus.Ready,
+      tasks: [makeTask({ name: 'daily-idiom-share', displayName: '每日成语分享' })],
+    });
+    expect(html).toContain('每日成语分享');
+    expect(html).not.toContain('daily-idiom-share');
+  });
 });

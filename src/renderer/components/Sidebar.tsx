@@ -71,12 +71,12 @@ const SIDEBAR_COLLAPSE_TRANSITION_MS = 200;
 
 const normalizeAgentId = (agentId?: string | null) => agentId?.trim() || AgentId.Main;
 const sidebarNavItemClassName =
-  'agent-sidebar-row-box sidebar-interactive-row sidebar-navigation-item flex h-[30px] items-center gap-1 rounded-md px-2.5 text-left text-[14px] text-foreground transition-colors';
+  'agent-sidebar-row-box sidebar-interactive-row sidebar-navigation-item flex h-8 items-center gap-1.5 rounded-md px-2.5 text-left text-[14px] text-foreground transition-colors';
 const activeSidebarNavItemClassName =
   `${sidebarNavItemClassName} sidebar-navigation-item-selected`;
-const sidebarMenuIconClassName = 'h-4 w-4 shrink-0 text-[#3A3A3A] dark:text-foreground';
+const sidebarMenuIconClassName = 'sidebar-menu-icon h-4 w-4 shrink-0 text-[#3A3A3A] dark:text-foreground';
 const sidebarBottomIconButtonClassName =
-  'sidebar-interactive-row inline-flex h-7 w-5 shrink-0 items-center justify-end rounded-md text-foreground/80 transition-colors';
+  'sidebar-utility-button inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-secondary transition-colors hover:text-foreground';
 
 const Sidebar: React.FC<SidebarProps> = ({
   onShowSettings,
@@ -440,14 +440,14 @@ const Sidebar: React.FC<SidebarProps> = ({
           transitionDuration: `${SIDEBAR_COLLAPSE_TRANSITION_MS}ms`,
         }}
       >
-      <div className={showHeaderRow ? 'shrink-0 pb-[26px]' : 'shrink-0 pb-[26px] pt-[60px]'}>
+      <div className={showHeaderRow ? 'shrink-0 pb-4' : 'shrink-0 pb-4 pt-[54px]'}>
         {showHeaderRow && (
-          <div data-skin-sidebar-header="true" className="draggable sidebar-header-drag h-[92px] px-5 pt-5">
-            <div className={`flex h-4 items-center justify-end gap-4 ${isMac ? 'pl-[68px]' : ''}`}>
+          <div data-skin-sidebar-header="true" className="draggable sidebar-header-drag h-[102px] px-5">
+            <div className={`flex h-16 items-center justify-end gap-4 ${isMac ? 'pl-[68px]' : ''}`}>
               <button
                 type="button"
                 onClick={onToggleCollapse}
-                className="non-draggable inline-flex h-4 w-4 items-center justify-center text-secondary transition-colors hover:text-foreground"
+                className="sidebar-utility-button non-draggable -m-1.5 inline-flex h-7 w-7 items-center justify-center rounded-md text-secondary transition-colors hover:text-foreground"
                 aria-label={isCollapsed ? i18nService.t('expand') : i18nService.t('collapse')}
               >
                 <SidebarToggleIcon className="h-4 w-4" isCollapsed={isCollapsed} />
@@ -458,14 +458,14 @@ const Sidebar: React.FC<SidebarProps> = ({
                   onShowCowork();
                   setIsSearchOpen(true);
                 }}
-                className="non-draggable inline-flex h-4 w-4 items-center justify-center text-secondary transition-colors hover:text-foreground"
+                className="sidebar-utility-button non-draggable -m-1.5 inline-flex h-7 w-7 items-center justify-center rounded-md text-secondary transition-colors hover:text-foreground"
                 aria-label={i18nService.t('search')}
                 title={i18nService.t('search')}
               >
                 <AliSearchIcon className="h-4 w-4" />
               </button>
             </div>
-            <div className="mt-[18px] flex h-[38px] min-w-0 flex-col gap-1">
+            <div className="flex h-[38px] min-w-0 flex-col gap-1">
               <div
                 className="truncate text-[18px] font-bold leading-[22px] text-[#181818] dark:text-foreground"
                 title={systemName ?? undefined}
@@ -523,7 +523,7 @@ const Sidebar: React.FC<SidebarProps> = ({
                 setIsSearchOpen(false);
                 onShowSkills();
               }}
-              className={`${activeView === 'skills' || activeView === 'mcp' || activeView === 'kits' ? activeSidebarNavItemClassName : sidebarNavItemClassName} h-[30px]`}
+              className={activeView === 'skills' || activeView === 'mcp' || activeView === 'kits' ? activeSidebarNavItemClassName : sidebarNavItemClassName}
               aria-current={activeView === 'skills' || activeView === 'mcp' || activeView === 'kits' ? 'page' : undefined}
               aria-haspopup="menu"
               aria-expanded={skillsMenuPosition !== null}
@@ -594,8 +594,7 @@ const Sidebar: React.FC<SidebarProps> = ({
               setIsSearchOpen(false);
               onShowAgents();
             }}
-            className={`${activeView === 'agents' ? activeSidebarNavItemClassName : sidebarNavItemClassName} h-[30px] mt-1`}
-            style={{ paddingRight: 0 }}
+            className={activeView === 'agents' ? activeSidebarNavItemClassName : sidebarNavItemClassName}
             aria-current={activeView === 'agents' ? 'page' : undefined}
             data-distillation-anchor="true"
             title={i18nService.t('myAgents')}
@@ -737,8 +736,8 @@ const Sidebar: React.FC<SidebarProps> = ({
           </div>
         </div>
       ) : (
-        <div className="shrink-0 pb-4 pt-2 transition-[padding-top] duration-200 ease-out">
-          <div className="flex items-center px-5 pt-1">
+        <div className="shrink-0 pb-3 pt-2 transition-[padding-top] duration-200 ease-out">
+          <div className="flex items-center pb-0 pl-5 pr-3 pt-1">
             {!hideLogin && (
               <div className="relative min-w-0 flex-1">
                 {isLoggedIn && userInfo && (
@@ -959,8 +958,8 @@ const Sidebar: React.FC<SidebarProps> = ({
                 aria-label={i18nService.t('settings')}
               >
                 <i
-                  className="iconfont icon-Nw_icon_jinengguanli h-4 w-4 shrink-0"
-                  style={{ color: '#6B6B6B', fontSize: 16, lineHeight: 1 }}
+                  className="iconfont icon-Nw_icon_jinengguanli inline-flex h-5 w-5 shrink-0 items-center justify-center"
+                  style={{ fontSize: 20, lineHeight: 1 }}
                   aria-hidden="true"
                 />
               </button>

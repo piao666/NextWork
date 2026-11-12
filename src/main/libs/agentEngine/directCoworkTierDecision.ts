@@ -12,15 +12,15 @@
  *                                                    l3_null_protection（无 L2）
  *  4. 有 L2 判决（simple/medium）或 L1 规则命中 → default l2_decision
  *  5. 分类器失败（无 L2、无 L1 规则）：
- *       继承上一轮 strong，且过两道门（新鲜度 / 轻交互否决）→ strong null_inherited_tier
+ *       继承上一轮 strong，且过轻交互否决门 → strong null_inherited_tier
  *       否则 → undecided classifier_failed（各通道按原有基线处理）
  *
- * 第 5 条的新鲜度门是 B1 审计遗留：此前 Engine/Direct 的失败继承臂只有轻交互否决，
- * 没有「上一行是否过时」「上一轮本身是不是轻交互」两道门，与 L1 的 tierFloor 口径不一致。
+ * 第 5 条只保留轻交互否决。B1 审计曾加过「上一行是否过时」「上一轮本身是不是
+ * 轻交互」两道新鲜度门，2026-11-11 海总拍板**不保留**（继承的 strong 下限不按
+ * 时间失效，口径与 L1 的 tierFloor 保持一致）。
  */
 import {
   isLightInteractionShaped,
-  resolveInheritedTierFloor,
 } from './directCoworkClassifyRules';
 
 export const TIER_DECISION_SOURCES = [
@@ -52,10 +52,7 @@ export type TierDecisionInput = {
   /** 上一轮台账（只在分类器失败时才会被用到）；Cron 不传。 */
   inherited?: {
     tier: 'strong' | 'default' | null;
-    latestTs?: string | null;
-    latestPrompt?: string | null;
   } | null;
-  nowMs?: number;
 };
 
 export function decideTurnTier(input: TierDecisionInput): TierDecision {
@@ -75,14 +72,7 @@ export function decideTurnTier(input: TierDecisionInput): TierDecision {
     return { tier: 'default', source: 'l2_decision' };
   }
 
-  const floor = input.inherited
-    ? resolveInheritedTierFloor({
-      inheritedTier: input.inherited.tier,
-      latestTs: input.inherited.latestTs,
-      latestPrompt: input.inherited.latestPrompt,
-      nowMs: input.nowMs,
-    })
-    : null;
+  const floor = input.inherited?.tier === 'strong' ? 'strong' : null;
   if (floor === 'strong' && !isLightInteractionShaped(input.prompt)) {
     return { tier: 'strong', source: 'null_inherited_tier' };
   }
@@ -92,10 +82,10 @@ export function decideTurnTier(input: TierDecisionInput): TierDecision {
 /** 台账 upgradeTrail.via 的历史口径：把合并来源映射回既有枚举，统计脚本不断档。 */
 export function tierSourceToLedgerVia(
   source: TierDecisionSource,
-): 'engine-route' | 'direct-route' | 'null-fallback' | 'long-task-shape' | 'l1-tier-floor' {
+): 'engine-route' | 'direct-route' | 'null-fallback' | 'long-task-shape' | 'l1-inherited' {
   switch (source) {
     case 'l1_inherited_tier':
-      return 'l1-tier-floor';
+      return 'l1-inherited';
     case 'l3_high_confidence':
       return 'long-task-shape';
     case 'l3_null_protection':

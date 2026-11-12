@@ -650,23 +650,10 @@ const MANAGED_WEB_SEARCH_TOOL = 'web_search';
 export const isManagedBrowserNoSandboxEnabled = (env: NodeJS.ProcessEnv = process.env): boolean =>
   (env.NEXTWORK_BROWSER_NO_SANDBOX ?? '').trim() === '1';
 
-/**
- * [S4/P-02] `cron.runRetentionDays`（运行历史保留期）配置口的写入开关。
- *
- * 这个 schema 键来自本仓库 `openclaw/` 源码树（`05cbdc71e` 加的保留期配置口），
- * **不在上游 OpenClaw 2026.8.1 的 zod schema 里**；而实际分发的 runtime bundle
- * （`vendor/openclaw-runtime/*`）是别的分支构建的，schema 里没有它。写进配置会被
- * 引擎按封闭 schema 直接拒绝（2026-11-09 实测）：
- *
- *   openclaw.json:686 — cron: Unrecognized key: "runRetentionDays"
- *
- * 所以**默认不写**：引擎回落到它自己的默认保留期（与 `sessionRetention: '7d'` 一致）。
- * 只有确认 runtime 已重建、schema 带该键时，才用 `NEXTWORK_CRON_RUN_RETENTION=1` 打开。
- */
-export const CRON_RUN_RETENTION_ENV = 'NEXTWORK_CRON_RUN_RETENTION';
-export const CRON_RUN_RETENTION_DAYS = 90;
-export const isCronRunRetentionEnabled = (env: NodeJS.ProcessEnv = process.env): boolean =>
-  (env[CRON_RUN_RETENTION_ENV] ?? '').trim() === '1';
+// [S4/P-02] `cron.runRetentionDays` 的写入门控见 `engineSupportsRunRetentionDays`：
+// 2026-11-11 合并目标分支后，判据从我方的「环境变量手动开」
+// （NEXTWORK_CRON_RUN_RETENTION=1）升级为「探测 runtime gateway-bundle 是否
+// 认识该键」（自动、fail-closed），旧 env 门控已随之删除。
 
 /**
  * Tools that administer the runtime or expose credentials/devices are not
@@ -1643,6 +1630,32 @@ const resolveDeepSeekDsmlThinkingFormat = (
     : undefined;
 };
 
+/**
+ * Kimi 系（kimi-k2.5 / kimi-k2.6）无服务端 thinkingConfig / runtime profile 时的
+ * reasoning_effort 兜底。与 0918 deepseek 兜底是**同一根因**：LobsterAI baseUrl 被
+ * 改写为本地 token proxy 端点后，引擎 openai-completions-compat 的
+ * supportsReasoningEffort 因 usesExplicitProxyLikeEndpoint（endpointClass=local）默认
+ * false，thinking 档位意图被静默丢弃，请求体不带任何 thinking 参数。
+ * 后果（2026-11-06 线上反馈，会话 2b613a48 / kimi-k2.5）比 deepseek 那次更隐蔽：
+ * kimi 推理模型在无显式参数时不做推理分离，复杂多轮场景下偶发把英文思维链直接
+ * 写进 content —— 正文以 "The user is clarifying..." 开头（1209 字符泄漏文本）
+ * 撑过零工具承诺句重驱的 1000 字符门槛（openclawRuntimeAdapter），尾部「我来
+ * 结构化输出」命中 DEFERRED_PROMISE_MARKERS，误判 stall 同模型重驱，又生成一条
+ * —— 用户同时看到「思维链泄露 + 重复回复」两个症状。
+ *
+ * 网关真机实测（newapi reasoning_effort 直连，2026-11-06）：kimi-k2.5 / kimi-k2.6 /
+ * kimi-k3 × minimal/low/medium/high 全部 200，且推理正确分离进 reasoning_content
+ * （minimal 档不推理属正常语义）。kimi-k3 本身走 runtime profile（thinkingLevelMap
+ * 在场）不受此影响；moonshot 官方 provider 有自家扩展包装器，因此这里**限定
+ * lobsterai-server**（本地 proxy 改写专属路径），不扩面。
+ */
+const KIMI_REASONING_MODEL_PATTERN = /^kimi-k2\.[56]$/;
+const isLobsteraiKimiReasoningModel = (providerName: string, modelId: string): boolean => {
+  if (providerName !== ProviderName.LobsteraiServer) return false;
+  const normalized = modelId.trim().toLowerCase();
+  return KIMI_REASONING_MODEL_PATTERN.test(normalized);
+};
+
 const isPositiveModelLimit = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value > 0;
 
@@ -2054,6 +2067,20 @@ export const buildProviderSelection = (options: {
         ...OPENCLAW_DEEPSEEK_FALLBACK_REASONING_EFFORTS,
       ];
     }
+  }
+  // Kimi 系兜底（1106，同一根因的 kimi 扩面，现场与值域实测见
+  // isLobsteraiKimiReasoningModel 注释）：kimi 无 DSML 文本过滤需求（网关原生
+  // reasoning_content 分离），只补 effort 总闸；服务端 thinkingConfig / runtime
+  // profile 在场时不动（它们自带 compat，优先级更高）。
+  if (
+    isLobsteraiKimiReasoningModel(providerName, sessionModelId)
+    && !thinkingRuntimeConfig
+    && !runtimeProfileDefinition
+  ) {
+    modelCompatFields.supportsReasoningEffort = true;
+    modelCompatFields.supportedReasoningEfforts = [
+      ...OPENCLAW_DEEPSEEK_FALLBACK_REASONING_EFFORTS,
+    ];
   }
   const hasModelCompat = Object.keys(modelCompatFields).length > 0;
   // 模型窗口的声明值（服务端清单 / registry / runtime profile）。
@@ -2946,6 +2973,61 @@ export class OpenClawConfigSync {
     return minor >= 8;
   }
 
+  /**
+   * Whether the resolved engine runtime's config schema actually recognises
+   * `cron.runRetentionDays` — the capability gate for writing that key.
+   *
+   * Version numbers can NOT gate this: the key landed in engine commit 05cbdc71e
+   * (2026-10-21, ST-T110) while the engine version string stayed `2026.8.1`,
+   * and runtime bundles built from other branches after that date also lack it
+   * (2026-11-03 incident: main-line bundle overwriting this branch's vendor
+   * runtime). The only honest signal is the runtime's own build artifact:
+   * the zod schema compiles the literal `runRetentionDays` into
+   * `gateway-bundle.mjs`, so a byte search there tells us whether THIS runtime
+   * accepts the key. Fails closed (no key on doubt) — a 7-day default is a
+   * recoverable nuisance, an exit-78 dead gateway is not.
+   */
+  private runRetentionSupportCache = new Map<string, boolean>();
+
+  private engineSupportsRunRetentionDays(): boolean {
+    let root: string | null = null;
+    try {
+      root = this.engineManager.getRuntimeRoot();
+    } catch {
+      return false;
+    }
+    if (!root) {
+      return false;
+    }
+
+    // Cache by root + bundle mtime so an in-place vendor rebuild (dev flow)
+    // is re-evaluated without restarting the app.
+    const bundlePath = path.join(root, 'gateway-bundle.mjs');
+    let mtimeMs: number;
+    try {
+      mtimeMs = fs.statSync(bundlePath).mtimeMs;
+    } catch {
+      // No bundle entry (pre-bundle runtimes) — cannot attest the key; fail closed.
+      return false;
+    }
+    const cacheKey = `${root}\u0000${mtimeMs}`;
+    const cached = this.runRetentionSupportCache.get(cacheKey);
+    if (cached !== undefined) {
+      return cached;
+    }
+
+    let supported = false;
+    try {
+      // ASCII literal → raw byte search, no utf8 decode of the ~32MB bundle.
+      const bundle = fs.readFileSync(bundlePath);
+      supported = bundle.indexOf('runRetentionDays') !== -1;
+    } catch {
+      supported = false;
+    }
+    this.runRetentionSupportCache.set(cacheKey, supported);
+    return supported;
+  }
+
   private buildSessionConfig(): Record<string, unknown> {
     const policy = this.getOpenClawSessionPolicy?.() ?? {
       keepAlive: OpenClawSessionKeepAlive.ThirtyDays,
@@ -3675,12 +3757,17 @@ export class OpenClawConfigSync {
         allowChannelScheduling: true,
         ...(this.usesOpenClaw831ConfigSchema() ? {} : { skipMissedJobs: coworkConfig.skipMissedJobs === true }),
         sessionRetention: '7d',
-        // [S4/P-02] 运行历史保留期：90 天（引擎默认 7 天太短——2026-10-16 事故
-        // P-02/P-22：用户运行历史被 7 天清理静默清掉）。
-        // 2026-11-09：该 schema 键不在当前分发的 runtime bundle 里，写进去会被引擎
-        // 拒绝（cron: Unrecognized key: "runRetentionDays"），故默认不写——
-        // 详见 isCronRunRetentionEnabled 的注释。
-        ...(isCronRunRetentionEnabled() ? { runRetentionDays: CRON_RUN_RETENTION_DAYS } : {}),
+        // [S4/P-02] 运行历史保留期：默认 90 天（引擎默认 7 天太短——
+        // 2026-10-16 事故 P-02/P-22：用户运行历史被 7 天清理静默清掉）
+        //
+        // ⚠️ 2026-11-09 fengyan 机（dev 包 + 旧 schema 引擎）：此键是 2026-10-21 P1B
+        // 引擎补丁才引入的（CronConfig.runRetentionDays + zod schema），usesOpenClaw831
+        // 判据只认「2026.8+」，早于 10-21 构建的 2026.8.x runtime 不认这个键 ⇒ 引擎
+        // config 校验直接 exit 78「Unrecognized key: runRetentionDays」——界面报
+        // 「引擎配置无效，网关启动已停止」，一键修复无效（修完 config sync 又写回）。
+        // 处置照抄上面 skipMissedJobs 的分流模式：只有引擎 build-info 落在补丁之后
+        // 才发键；判不到版本时宁可不发（引擎默认 7 天），不能把网关打死。
+        ...(this.engineSupportsRunRetentionDays() ? { runRetentionDays: 90 } : {}),
       },
       ...((() => {
         // Remove legacy package/directory ids from plugin entries.  OpenClaw
@@ -5594,6 +5681,20 @@ export class OpenClawConfigSync {
           mergedConfig.agents = existing.agents;
           console.log(
             '[OpenClawConfigSync] minimal config: preserved existing agents section (model wiring kept across a model-less sync)',
+          );
+        }
+        // Preserve the IM channels section (dingtalk/weixin accounts with their
+        // ${LOBSTER_*} credential placeholders). Channel accounts are app-local
+        // IM config — they do not depend on the server login, and their env vars
+        // stay injected (same rationale as the plugins preservation above).
+        // 2026-11-09 incident: dropping `channels` on logout left the gateway
+        // with no dingtalk account after the post-logout restart, and every
+        // cron delivery failed with "Invalid DingtalkConfig: clientId is
+        // required" until a full re-sync + gateway restart happened to line up.
+        if (existing.channels) {
+          mergedConfig.channels = existing.channels;
+          console.log(
+            '[OpenClawConfigSync] minimal config: preserved existing channels section (IM accounts kept across a model-less sync)',
           );
         }
         // existing.models is intentionally NOT preserved — it references

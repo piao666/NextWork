@@ -148,6 +148,7 @@ import {
 } from '../../types/cowork';
 import type { MediaAttachmentRef } from '../../types/mediaGeneration';
 import { parseUserMessageForDisplay } from '../../utils/userMessageDisplay';
+import { useAutoHideScrollbar } from '../agent/useAutoHideScrollbar';
 import {
   AgentBrowserInAppPanel,
   ArtifactPanel,
@@ -206,6 +207,11 @@ import {
 import { isPdfFilePath, renderPdfPagesForVision } from './pdfVisionRender';
 import PlanConfirmationCard from './PlanConfirmationCard';
 import { parseProposedPlanBlock } from './proposedPlanParser';
+import {
+  probeScrollJitter,
+  probeScrollJitterThrottled,
+  resetScrollJitterThrottle,
+} from './scrollJitterProbe';
 import { buildSelectedKitContextPrompt } from './selectedKitContextPrompt';
 import { buildSelectedSkillRoutingPrompt } from './selectedSkillRoutingPrompt';
 import SelectedTextActionToolbar from './SelectedTextActionToolbar';
@@ -1226,8 +1232,10 @@ const ArtifactTabPlusIcon: React.FC<React.SVGProps<SVGSVGElement>> = (props) => 
   </svg>
 );
 
+// relative z-[15]：溢出时标签栏两端的滚动渐隐遮罩是 z-10，关闭按钮必须浮在它上面，
+// 又不能高过固定「+」的 z-20，所以取中间值。
 const artifactTabCloseButtonClassName =
-  'mr-1 flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full text-transparent transition-colors group-hover:bg-muted group-hover:text-background hover:!bg-foreground hover:!text-background';
+  'relative z-[15] mr-1 flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full text-transparent transition-colors group-hover:bg-muted group-hover:text-background hover:!bg-foreground hover:!text-background';
 
 const ArtifactBrowserTabIcon: React.FC<React.SVGProps<SVGSVGElement>> = (props) => (
   <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" {...props}>
@@ -1402,6 +1410,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   updateBadge,
   enginePreparing = false,
 }) => {
+  const handleAutoHideScrollbar = useAutoHideScrollbar();
   const dispatch = useDispatch();
   const isMac = window.electron?.platform === 'darwin';
   const isWindows = window.electron?.platform === 'win32';
@@ -1832,8 +1841,10 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const [showExportOptions, setShowExportOptions] = useState(false);
 
   useEffect(() => {
+    resetScrollJitterThrottle();
     userDetachedFromBottomRef.current = false;
     updateShouldAutoScroll(true);
+    probeScrollJitter(`session-switch session=${currentSession?.id ?? 'unknown'}`);
   }, [currentSession?.id, updateShouldAutoScroll]);
 
   const handleCompactContext = useCallback(() => {
@@ -4035,7 +4046,7 @@ if (isAgentBrowserPreviewTabOpen) {
       });
       if (result.success && !result.canceled) {
         window.dispatchEvent(new CustomEvent('app:showToast', {
-          detail: i18nService.t('coworkExportTextSuccess'),
+          detail: { message: i18nService.t('coworkExportTextSuccess'), success: true },
         }));
       } else if (!result.canceled) {
         throw new Error(result.error || 'Export failed');
@@ -4077,6 +4088,7 @@ if (isAgentBrowserPreviewTabOpen) {
   const handleShareClick = (e: React.MouseEvent) => {
     e.stopPropagation();
     if (!currentSession || isExportingImage) return;
+    const initialScrollTop = scrollContainerRef.current?.scrollTop ?? 0;
     setIsExportingImage(true);
 
     window.requestAnimationFrame(() => {
@@ -4086,7 +4098,6 @@ if (isAgentBrowserPreviewTabOpen) {
           if (!scrollContainer) {
             throw new Error('Capture target not found');
           }
-          const initialScrollTop = scrollContainer.scrollTop;
           try {
             const scrollRect = domRectToCaptureRect(scrollContainer.getBoundingClientRect());
             if (scrollRect.width <= 0 || scrollRect.height <= 0) {
@@ -4214,7 +4225,7 @@ if (isAgentBrowserPreviewTabOpen) {
             });
             if (saveResult.success && !saveResult.canceled) {
               window.dispatchEvent(new CustomEvent('app:showToast', {
-                detail: i18nService.t('coworkExportImageSuccess'),
+                detail: { message: i18nService.t('coworkExportImageSuccess'), success: true },
               }));
               return;
             }
@@ -4231,6 +4242,11 @@ if (isAgentBrowserPreviewTabOpen) {
           }));
         } finally {
           setIsExportingImage(false);
+          window.requestAnimationFrame(() => {
+            if (scrollContainerRef.current) {
+              scrollContainerRef.current.scrollTop = initialScrollTop;
+            }
+          });
         }
       })();
     });
@@ -4260,7 +4276,11 @@ if (isAgentBrowserPreviewTabOpen) {
 
   const handleMessagesScroll = useCallback(() => {
     const container = scrollContainerRef.current;
-    if (!container) return;
+    if (!container || isExportingImage) return;
+    probeScrollJitterThrottled(
+      'conversation-scroll',
+      () => `scroll session=${currentSession?.id ?? 'unknown'} top=${Math.round(container.scrollTop)} height=${container.scrollHeight} client=${container.clientHeight} distance=${Math.round(container.scrollHeight - container.scrollTop - container.clientHeight)} autoScroll=${shouldAutoScrollRef.current} userDetached=${userDetachedFromBottomRef.current} domChildren=${container.children.length}`,
+    );
     syncRailThumb(container);
     syncConversationScrollFade();
     const distanceToBottom = container.scrollHeight - container.scrollTop - container.clientHeight;
@@ -4293,6 +4313,9 @@ if (isAgentBrowserPreviewTabOpen) {
         isLoadingMoreMessagesRef.current = true;
         setIsLoadingMoreMessages(true);
         prevScrollHeightRef.current = container.scrollHeight;
+        probeScrollJitter(
+          `load-older[trigger] session=${sessionId} offset=${offset} beforeHeight=${container.scrollHeight} client=${container.clientHeight} top=${Math.round(container.scrollTop)}`,
+        );
         logDetailDiagnostic(`loading older messages after scrolling near the top for session ${sessionId}; current offset is ${offset}.`);
         coworkService.loadMoreMessages(sessionId).catch(() => {
           prevScrollHeightRef.current = null;
@@ -4397,6 +4420,7 @@ if (isAgentBrowserPreviewTabOpen) {
     currentSession?.messages.length,
     currentSession?.messagesOffset,
     currentSession?.totalMessages,
+    isExportingImage,
     syncRailThumb,
     syncConversationScrollFade,
     updateShouldAutoScroll,
@@ -4522,7 +4546,11 @@ if (isAgentBrowserPreviewTabOpen) {
     const container = scrollContainerRef.current;
     if (!container || prevScrollHeightRef.current === null) return;
     const newScrollHeight = container.scrollHeight;
+    const beforeTop = container.scrollTop;
     container.scrollTop += newScrollHeight - prevScrollHeightRef.current;
+    probeScrollJitter(
+      `prepend-compensate prevHeight=${prevScrollHeightRef.current} newHeight=${newScrollHeight} delta=${newScrollHeight - prevScrollHeightRef.current} beforeTop=${Math.round(beforeTop)} afterTop=${Math.round(container.scrollTop)} children=${container.children.length}`,
+    );
     prevScrollHeightRef.current = null;
     isLoadingMoreMessagesRef.current = false;
     setIsLoadingMoreMessages(false);
@@ -5415,10 +5443,26 @@ if (isAgentBrowserPreviewTabOpen) {
    * 这里不再补一层提示；`.catch` 只为吞掉未处理的 rejection。
    */
   const handleRerunScheduledTask = useCallback((jobId: string) => {
+    // 乐观收起错误条与对话流里的报错卡片 —— 与普通重试（beginErrorBarResend）的
+    // 收起同一套记账。原先这条路径只派发 runManually，不动错误条：左侧列表立刻
+    // 转「运行中」，右侧错误条却要等新一轮 cron run started 把任务提示词写进
+    // 会话尾部才自然失效，中间几秒到几十秒的空窗里两边状态对不上（2026-11-06
+    // 现场：左边转圈、右边报错还杵着）。失败时原样放回：任务没跑起来，这条
+    // 错误仍是尾部最新事实，不能只留一闪而过的 toast。
+    if (activeError) {
+      setDismissedErrorMessageId(activeError.messageId);
+      setDismissedErrorGroupIds(previous => (
+        previous.length === 0
+          ? activeError.suppressedMessageIds
+          : [...new Set([...previous, ...activeError.suppressedMessageIds])]
+      ));
+    }
     void scheduledTaskService.runManually(jobId).catch(() => {
-      // 失败原因已由 runManually 提示（toast），这里不重复。
+      // 失败原因已由 runManually 提示（toast），这里只把刚收起的错误条放回来。
+      setDismissedErrorMessageId(null);
+      setDismissedErrorGroupIds([]);
     });
-  }, []);
+  }, [activeError]);
 
   /**
    * 「这次回复还没写完」的自动重试 —— 2026-10-19 用户拍板取消那张「继续 / 新建对话」
@@ -6066,7 +6110,13 @@ if (isAgentBrowserPreviewTabOpen) {
     }
     const container = scrollContainerRef.current;
     if (container) {
+      const beforeTop = container.scrollTop;
+      const beforeHeight = container.scrollHeight;
       container.scrollTop = container.scrollHeight;
+      // 探针只读 DOM 与 ref，不引入新的 deps（否则每个增量都会重建 effect）。
+      probeScrollJitter(
+        `force-bottom[effect] beforeTop=${Math.round(beforeTop)} beforeHeight=${beforeHeight} afterTop=${Math.round(container.scrollTop)} afterHeight=${container.scrollHeight} client=${container.clientHeight} delta=${Math.round(container.scrollHeight - beforeHeight)} msgLen=${messagesLength} isStreaming=${isStreaming} compacting=${isContextCompacting} turns=${turns.length}`,
+      );
       setIsScrollable(container.scrollHeight > container.clientHeight);
     }
     // Sync rail index to last when auto-scrolled to bottom
@@ -6103,8 +6153,22 @@ if (isAgentBrowserPreviewTabOpen) {
         const next = el.scrollHeight > el.clientHeight;
         return previous === next ? previous : next;
       });
-      if (!shouldAutoScrollRef.current || isNavigatingRef.current) return;
+      if (!shouldAutoScrollRef.current || isNavigatingRef.current) {
+        probeScrollJitterThrottled(
+          'resize-observer',
+          () => `resize[skip] session=${currentSession?.id ?? 'unknown'} contentHeight=${el.scrollHeight} client=${el.clientHeight} top=${Math.round(el.scrollTop)}`,
+          500,
+        );
+        return;
+      }
+      const beforeTop = el.scrollTop;
+      const beforeHeight = el.scrollHeight;
       el.scrollTop = el.scrollHeight;
+      probeScrollJitterThrottled(
+        'resize-observer',
+        () => `force-bottom[resize] session=${currentSession?.id ?? 'unknown'} beforeTop=${Math.round(beforeTop)} beforeHeight=${beforeHeight} afterTop=${Math.round(el.scrollTop)} afterHeight=${el.scrollHeight} client=${el.clientHeight} delta=${Math.round(el.scrollHeight - beforeHeight)}`,
+        500,
+      );
     };
     const observer = new ResizeObserver(syncAfterResize);
     observer.observe(container);
@@ -6130,10 +6194,9 @@ if (isAgentBrowserPreviewTabOpen) {
   const artifactPanelFrameWidth = isArtifactPanelVisible
     ? artifactPanelContentWidth + ARTIFACT_PANEL_RESIZE_HANDLE_WIDTH
     : 0;
-  const artifactHeaderWidth = isArtifactPanelVisible
-    ? isArtifactPanelExpanded && contentRowWidth > 0
-      ? contentRowWidth
-      : Math.max(0, artifactPanelFrameWidth - ARTIFACT_PANEL_RESIZE_HANDLE_WIDTH)
+  const showHeaderNavigation = isSidebarCollapsed && !isWindows;
+  const artifactHeaderWidth = isArtifactPanelVisible && !isArtifactPanelExpanded
+    ? Math.max(0, artifactPanelFrameWidth - ARTIFACT_PANEL_RESIZE_HANDLE_WIDTH)
     : undefined;
   const artifactPanelRenderMinWidth = isArtifactPanelExpanded
     ? expandedArtifactPanelContentWidth
@@ -6231,7 +6294,7 @@ if (isAgentBrowserPreviewTabOpen) {
         : turn.assistantItems;
       const showAssistantBlock = visibleAssistantItems.length > 0 || showTypingIndicator;
       // Always render last 3 turns (needed for streaming, auto-scroll, and smooth UX)
-      const alwaysRender = index >= turns.length - 3
+      const alwaysRender = isExportingImage || index >= turns.length - 3
         || index === forcedRailTurnIndex;
 
       // Compute one rail index per conversation turn (must match grouped rail item logic).
@@ -6252,7 +6315,7 @@ if (isAgentBrowserPreviewTabOpen) {
             <div
               data-export-role="user-message"
               data-rail-message-id={turn.userMessage.id}
-              className={isLastTurn ? 'animate-message-in' : undefined}
+              className={isLastTurn && isStreaming ? 'animate-message-in' : undefined}
               {...(turnRailIdx >= 0 ? { 'data-rail-index': turnRailIdx } : undefined)}
             >
               <UserMessageItem
@@ -6269,7 +6332,7 @@ if (isAgentBrowserPreviewTabOpen) {
             <div
               data-export-role="assistant-block"
               {...(assistantRailMessageId ? { 'data-rail-message-id': assistantRailMessageId } : undefined)}
-              className={isLastTurn ? 'animate-message-in' : undefined}
+              className={isLastTurn && isStreaming ? 'animate-message-in' : undefined}
               {...(turnRailIdx >= 0 ? { 'data-rail-index': turnRailIdx } : undefined)}
             >
               <AssistantTurnBlock
@@ -6327,40 +6390,50 @@ if (isAgentBrowserPreviewTabOpen) {
       {/* Header - spans full width */}
       <div
         data-skin-session-titlebar="true"
-        className={`draggable flex h-12 items-center justify-between border-b border-border bg-background shrink-0 ${
-          isArtifactPanelExpanded ? 'pl-0 pr-4' : 'px-4'
+        className={`draggable flex h-16 items-center justify-between bg-background shrink-0 ${
+          isArtifactPanelExpanded ? 'pl-0 pr-4' : 'pl-6 pr-4'
         }`}
       >
         {/* Left side: Toggle buttons (when collapsed) + Title */}
-        <div className="flex h-full min-w-0 flex-1 items-center gap-2 pr-4">
-          {isSidebarCollapsed && !isWindows && (
-            <div className="non-draggable pl-[68px] flex items-center gap-1">
-              <button
-                type="button"
-                onClick={onToggleSidebar}
-                className="h-8 w-8 inline-flex items-center justify-center rounded-lg text-secondary hover:bg-surface-raised transition-colors"
-              >
-                <SidebarToggleIcon className="h-4 w-4" isCollapsed={true} />
-              </button>
-              <button
-                type="button"
-                onClick={onNewChat}
-                className="h-8 w-8 inline-flex items-center justify-center rounded-lg text-secondary hover:bg-surface-raised transition-colors"
-              >
-                <SidebarMenuIcon name={SidebarMenuIconName.NewTask} className="h-4 w-4" />
-              </button>
-              {updateBadge}
-            </div>
-          )}
-          <h1 className="min-w-0 flex-1 truncate text-sm leading-5 font-medium text-foreground">
-            {getSessionTitleForDisplay(currentSession.title) || i18nService.t('coworkNewSession')}
-          </h1>
-        </div>
+        {(!isArtifactPanelExpanded || showHeaderNavigation) && (
+          <div className={`flex h-full items-center gap-2 pr-4 ${
+            isArtifactPanelExpanded ? 'shrink-0' : 'min-w-0 flex-1'
+          }`}>
+            {showHeaderNavigation && (
+              <div className={`non-draggable flex shrink-0 items-center gap-1 ${
+                isMac && isArtifactPanelExpanded ? 'pl-[84px]' : 'pl-[68px]'
+              }`}>
+                <button
+                  type="button"
+                  onClick={onToggleSidebar}
+                  className="h-8 w-8 inline-flex items-center justify-center rounded-lg text-secondary hover:bg-surface-raised transition-colors"
+                >
+                  <SidebarToggleIcon className="h-4 w-4" isCollapsed={true} />
+                </button>
+                <button
+                  type="button"
+                  onClick={onNewChat}
+                  className="h-8 w-8 inline-flex items-center justify-center rounded-lg text-secondary hover:bg-surface-raised transition-colors"
+                >
+                  <SidebarMenuIcon name={SidebarMenuIconName.NewTask} className="h-4 w-4" />
+                </button>
+                {updateBadge}
+              </div>
+            )}
+            {!isArtifactPanelExpanded && (
+              <h1 className="min-w-0 flex-1 truncate text-[16px] leading-5 font-medium text-foreground">
+                {getSessionTitleForDisplay(currentSession.title) || i18nService.t('coworkNewSession')}
+              </h1>
+            )}
+          </div>
+        )}
 
         {/* Right side: Artifact toggle */}
         <div
           ref={artifactHeaderRef}
-          className={`flex h-full shrink-0 items-center gap-1 ${
+          className={`flex h-full items-center gap-1 ${
+            isArtifactPanelExpanded ? 'min-w-0 flex-1' : 'shrink-0'
+          } ${
             isArtifactPanelVisible
               ? isArtifactPanelExpanded
                 ? '-mr-4 pr-4'
@@ -6613,11 +6686,18 @@ if (isAgentBrowserPreviewTabOpen) {
                 )}
                 {(artifactTabsCanScrollLeft || artifactTabsCanScrollRight) && (
                   <>
+                    {/*
+                      2026-11-07：多标签溢出时贴边的标签（含 × 关闭按钮）整块被这两块遮罩糊住，
+                      表现成「多文件时关闭按钮没有了」。
+                      - × 已抬到 z-[15]（见 artifactTabCloseButtonClassName），保证浮在 z-10 遮罩之上；
+                      - 这里再去掉 backdrop-blur-sm（它模糊的是遮罩下方的标签本体，只会让边缘更脏），
+                        并把实心段收短，滚动提示仍然保留。
+                    */}
                     {artifactTabsCanScrollLeft && (
-                      <div className="pointer-events-none absolute inset-y-0 left-0 z-10 w-12 bg-gradient-to-r from-background from-[34%] via-background/80 via-[66%] to-transparent backdrop-blur-sm [mask-image:linear-gradient(to_right,black_0%,black_40%,rgba(0,0,0,0.75)_72%,transparent_100%)] [-webkit-mask-image:linear-gradient(to_right,black_0%,black_40%,rgba(0,0,0,0.75)_72%,transparent_100%)]" />
+                      <div className="pointer-events-none absolute inset-y-0 left-0 z-10 w-10 bg-gradient-to-r from-background from-[25%] to-transparent [mask-image:linear-gradient(to_right,black_0%,black_40%,rgba(0,0,0,0.75)_72%,transparent_100%)] [-webkit-mask-image:linear-gradient(to_right,black_0%,black_40%,rgba(0,0,0,0.75)_72%,transparent_100%)]" />
                     )}
                     {artifactTabsCanScrollRight && (
-                      <div className="pointer-events-none absolute inset-y-0 right-[36px] z-10 w-12 bg-gradient-to-l from-background from-[18%] via-background/80 via-[58%] to-transparent backdrop-blur-sm [mask-image:linear-gradient(to_left,black_0%,black_30%,rgba(0,0,0,0.75)_68%,transparent_100%)] [-webkit-mask-image:linear-gradient(to_left,black_0%,black_30%,rgba(0,0,0,0.75)_68%,transparent_100%)]" />
+                      <div className="pointer-events-none absolute inset-y-0 right-[36px] z-10 w-10 bg-gradient-to-l from-background from-[25%] to-transparent [mask-image:linear-gradient(to_left,black_0%,black_30%,rgba(0,0,0,0.75)_68%,transparent_100%)] [-webkit-mask-image:linear-gradient(to_left,black_0%,black_30%,rgba(0,0,0,0.75)_68%,transparent_100%)]" />
                     )}
                   </>
                 )}
@@ -6629,7 +6709,7 @@ if (isAgentBrowserPreviewTabOpen) {
             <button
               type="button"
               onClick={handleToggleArtifactPanelExpanded}
-              className={`non-draggable relative inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors ${
+              className={`non-draggable relative inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-colors ${
                 isArtifactPanelExpanded
                   ? 'bg-surface-raised text-foreground hover:bg-surface-hover'
                   : 'text-secondary hover:bg-surface-raised hover:text-foreground'
@@ -6655,7 +6735,7 @@ if (isAgentBrowserPreviewTabOpen) {
           <button
             type="button"
             onClick={handleToggleArtifactPanel}
-            className="non-draggable relative h-8 w-8 inline-flex items-center justify-center rounded-lg text-secondary hover:bg-surface-raised transition-colors"
+            className="non-draggable relative h-8 w-8 shrink-0 inline-flex items-center justify-center rounded-lg text-secondary hover:bg-surface-raised transition-colors"
             aria-label={i18nService.t('artifactPanelToggle')}
           >
             <ArtifactPanelIcon className="h-4 w-4" open={isPanelOpen} />
@@ -6787,19 +6867,30 @@ if (isAgentBrowserPreviewTabOpen) {
       <div ref={contentRowRef} className="relative flex-1 flex overflow-hidden">
       <div
         ref={detailRootRef}
+        data-exporting={isExportingImage}
         className="relative flex-1 flex flex-col h-full min-w-0"
         style={{ minWidth: isArtifactPanelExpanded ? 0 : COWORK_DETAIL_MIN_WIDTH }}
       >
       <div className="relative z-10 flex-1 min-h-0">
+        {/*
+          overflow-anchor: none —— 关掉浏览器原生滚动锚定。
+          顶部加载历史时我们用 prevScrollHeightRef 手动补偿 scrollTop，
+          浏览器锚定会同时再补偿一次，两边叠加后位置翻倍
+          （实测插入 delta=833 时实际位移 1300+）。
+          首页 .cowork-home-scroll-container 出于同样理由早就设了 none。
+        */}
         <div
           ref={scrollContainerRef}
-          onScroll={handleMessagesScroll}
+          onScroll={(event) => {
+            handleAutoHideScrollbar(event);
+            handleMessagesScroll();
+          }}
           onWheel={handleMessagesWheel}
           onMouseUp={handleAssistantTextSelection}
           className="cowork-scrollbar relative h-full min-h-0 overflow-y-auto pt-3"
-          style={{ scrollbarGutter: 'stable both-edges' }}
+          style={{ overflowAnchor: 'none' }}
         >
-          {selectedTextAction && (
+          {!isExportingImage && selectedTextAction && (
             <SelectedTextActionToolbar
               left={selectedTextAction.left}
               top={selectedTextAction.top}
@@ -6835,7 +6926,7 @@ if (isAgentBrowserPreviewTabOpen) {
         </div>
 
         {/* Turn Navigation Rail 鈥?to the left of scrollbar */}
-        {shouldShowTurnNavigationRail && (
+        {!isExportingImage && shouldShowTurnNavigationRail && (
           <div
             className="absolute right-[18px] top-1/2 -translate-y-1/2 w-5 flex flex-col items-end z-10"
             style={{ maxHeight: 'calc(100% - 40px)' }}
@@ -6970,7 +7061,7 @@ if (isAgentBrowserPreviewTabOpen) {
           </div>
         )}
 
-        {railTooltip && railTooltipItem && createPortal(
+        {!isExportingImage && railTooltip && railTooltipItem && createPortal(
           <div
             className={`fixed z-[100] flex flex-col gap-1 p-4 pointer-events-none overflow-hidden
               rounded-2xl bg-surface
@@ -7012,14 +7103,14 @@ if (isAgentBrowserPreviewTabOpen) {
           </div>,
           document.body
         )}
-        {!isArtifactPanelExpanded && showConversationScrollFade && (
+        {!isExportingImage && !isArtifactPanelExpanded && showConversationScrollFade && (
           <div
             aria-hidden="true"
             data-skin-conversation-scroll-fade="true"
             className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-16"
           />
         )}
-        {shouldShowScrollToBottom && (
+        {!isExportingImage && shouldShowScrollToBottom && (
           <button
             type="button"
             onClick={handleScrollToBottom}
@@ -7037,7 +7128,7 @@ if (isAgentBrowserPreviewTabOpen) {
       <div
         ref={promptInputAreaRef}
         className={`relative shrink-0 ${COWORK_DETAIL_GUTTER_CLASS} ${
-          isArtifactPanelExpanded ? 'z-50 bg-background pb-2 pt-1' : 'pb-4 pt-0'
+          isArtifactPanelExpanded ? 'z-50 bg-background pb-0 pt-1' : 'pb-0 pt-0'
         } ${isArtifactPanelExpanded && isExpandedPromptInputHidden ? 'hidden' : ''}`}
       >
         {isArtifactPanelExpanded && !isExpandedPromptInputHidden && (

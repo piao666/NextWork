@@ -246,12 +246,12 @@ const SourceTab: React.FC<{
     role="tab"
     aria-selected={active}
     onClick={onClick}
-    className={`non-draggable inline-flex h-8 items-center gap-1.5 rounded-lg px-3 ${MANAGEMENT_PAGE_TITLE_TEXT} font-semibold transition-colors ${
+    className={`non-draggable relative inline-flex h-8 items-center justify-center rounded-lg px-[26px] ${MANAGEMENT_PAGE_TITLE_TEXT} font-semibold transition-colors ${
       active ? 'bg-surface-raised text-foreground' : 'text-secondary hover:text-foreground'
     }`}
   >
     {i18nService.t(`librarySource_${source}`)}
-    <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center">
+    <span className="absolute right-1.5 flex h-3.5 w-3.5 items-center justify-center">
       {loading && (
         <LibraryLoadingIndicator
           label={i18nService.t('libraryUpdating')}
@@ -378,7 +378,10 @@ const LibraryViewContent: React.FC<LibraryViewProps> = ({
   const [cloudAvailability, setCloudAvailability] = useState<LibraryCloudAvailabilityFilter>(
     LibraryCloudAvailabilityFilter.All,
   );
-  const [viewMode, setViewMode] = useState<LibraryViewMode>(LibraryViewMode.Grid);
+  // 默认列表视图：网格卡片会触发缩略图批量转换（隐藏窗口读文件→渲染→截图），
+  // 用户数据量大时曾把主进程占死（整窗卡死）。列表只有文件类型图标，零转换。
+  // 用户仍可点右上角切回网格视图。
+  const [viewMode, setViewMode] = useState<LibraryViewMode>(LibraryViewMode.List);
   const [localData, setLocalData] = useState<LibraryLocalListData>(EMPTY_LOCAL);
   const [cloudData, setCloudData] = useState<LibraryCloudListData>(EMPTY_CLOUD);
   const [loadActivity, setLoadActivity] = useState<{
@@ -1513,7 +1516,7 @@ const LibraryViewContent: React.FC<LibraryViewProps> = ({
       data-skin-management-page="true"
       className="relative z-10 flex h-full min-h-0 flex-col bg-background text-foreground"
     >
-      <div className="draggable flex h-12 shrink-0 items-center border-b border-border px-4">
+      <div className="draggable flex h-16 shrink-0 items-center border-b border-border px-4">
         {isSidebarCollapsed && !isWindows && (
           <div className="non-draggable mr-2 pl-[68px] flex items-center gap-1">
             <button type="button" onClick={onToggleSidebar} aria-label={i18nService.t('expand')} className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-secondary hover:bg-surface-raised">

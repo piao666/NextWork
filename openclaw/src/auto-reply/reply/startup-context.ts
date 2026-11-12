@@ -121,7 +121,11 @@ function formatStartupMemoryBlock(relativePath: string, content: string): string
   ].join("\n");
 }
 
-function fitStartupMemoryBlock(params: {
+// Exported so the cron isolated path (cron/isolated-agent/run-workspace-memory.runtime.ts)
+// can reuse the exact same block shape, boundary read and truncation rules while using
+// its own window/budget: a weekly summary needs a week of daily notes, not the 2 days
+// this prelude loads for a fresh interactive session.
+export function fitStartupMemoryBlock(params: {
   relativePath: string;
   content: string;
   maxChars: number;
@@ -165,7 +169,9 @@ async function closeFd(fd: number): Promise<void> {
   });
 }
 
-async function readStartupMemoryFile(params: {
+// Same reason as fitStartupMemoryBlock above: the cron isolated path reuses the
+// root-scoped read (workspace boundary + bounded bytes) instead of re-implementing it.
+export async function readStartupMemoryFile(params: {
   workspaceDir: string;
   relativePath: string;
   maxFileBytes: number;
@@ -187,7 +193,10 @@ async function readStartupMemoryFile(params: {
   }
 }
 
-async function listStartupMemoryPathsByDate(params: {
+// Same reason as fitStartupMemoryBlock above: the cron isolated path picks its own
+// date window (a week+) but must resolve `YYYY-MM-DD.md` plus same-day slugged notes
+// exactly like the interactive prelude does.
+export async function listStartupMemoryPathsByDate(params: {
   workspaceDir: string;
   stamps: string[];
 }): Promise<Map<string, string[]>> {

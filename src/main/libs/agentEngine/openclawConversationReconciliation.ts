@@ -1,5 +1,7 @@
 import * as path from 'path';
 
+import { OpenClawCronRunMetadataKey } from '../../../shared/cowork/openclawCronSessionKey';
+
 export type ReconciledConversationEntry = {
   role: 'user' | 'assistant';
   text: string;
@@ -114,6 +116,26 @@ export const isPendingScheduledTaskRunEntry = (
 };
 
 /**
+ * 读 pending/合并条 metadata 里的 run 级 key（`openclawCronRunSessionKey`，
+ * 形态 `cron:<jobId>:run:<runId>`，与 resolveOpenClawCronRunHistoryKey 同源）。
+ * pending 的生命周期判定全靠它 —— run 还在飞、还是早已收口。
+ */
+const readCronRunMetadataKey = (metadata: Record<string, unknown> | undefined): string | null => {
+  const value = metadata?.[OpenClawCronRunMetadataKey.SessionKey];
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+};
+
+export type MergePendingScheduledTaskRunOptions = {
+  /**
+   * 判一条 pending 的 run 是否仍在飞行中（started 之后、finished 收口之前）。
+   * 回调收到 metadata 里的 run 级 key；runKey 为 null（无法判定归属 run）时
+   * 调用方应返回 false —— 判不出活跃就当不活跃，宁可少插一条也不养僵尸。
+   * 不传整个 options 时维持旧行为（全部插回），供历史调用方与回归测试使用。
+   */
+  isRunActive?: (runKey: string | null) => boolean;
+};
+
+/**
  * OpenClaw 写进 run 会话历史时会先把 cron 提示词包成 `[cron:<id> <name>] <prompt>`，
  * 再追加 "Current time: …" 时间块和无人值守前言。
  */
@@ -135,35 +157,161 @@ export const isCronPromptCoveredBy = (authoritativeText: string, prompt: string)
   return next === '' || next === '\n';
 };
 
+/** 本段文本是否带引擎的 cron 路由前缀（即确实是回灌条，而不是普通 user 消息）。 */
+export const hasCronPromptPrefix = (text: string): boolean => CRON_PROMPT_PREFIX_RE.test(text);
+
 /**
- * 把本地独有的「定时任务已发起」条目并回权威结果里，插在最后一条 assistant
- * 之前 —— 任务消息在时间上先于它触发的结果。
+ * 权威条目是不是「引擎回灌的**同一轮**定时任务消息」。
  *
- * 幂等：role+text 已在权威条目里的不会重复插入，调用多次结果一致。引擎包过
- * 包装的那条也算「已在」：run 跑完后必须把提前表面的合成条丢掉、只留权威条。
+ * 比 isCronPromptCoveredBy 多一条硬条件：权威条必须真的带 `[cron:…]` 前缀。
+ * 只按「文本以提示词开头」认，会把会话里任何一条同文的普通 user 消息当成回灌条
+ * —— 2026-11-05 实机就是如此：任务提示词「你好」与两小时前用户手打的「你好」
+ * 一字不差，pending 条因此被判「已在权威里」，紧随其后的 full replace 把任务
+ * 消息整条抹掉，钉钉私聊里只剩 assistant 的问候。
+ */
+export const isCronRunPromptEntryFor = (authoritativeText: string, prompt: string): boolean => {
+  return hasCronPromptPrefix(authoritativeText)
+    && isCronPromptCoveredBy(authoritativeText, prompt);
+};
+
+/**
+ * 这一对条目是不是「同一条定时任务消息的两种长相」——一边是 app 提前表面的
+ * 裸提示词（pending 条），另一边是引擎回灌的 `[cron:…]` 包装条。
+ *
+ * 对齐路径必须认这个等价，否则 channel 会话永远「不同步」：
+ *
+ *   - 本地：`pendingScheduledTaskRun` 条，正文是裸提示词（「你好」）；
+ *   - 权威：`chat.history` 同一条，正文是 `[cron:…] 你好\n\nCurrent time: …`
+ *     + 无人值守前言（实测 4945 字）。
+ *
+ * `findTailAlignment` 拿 role+text 严格 `===` 比对，两边永远不等 → 对齐点
+ * 退到 -1 → 走 `full replace` → `notifySessionsChanged` → renderer
+ * `reloadActive` 重拉整段消息 + 侧栏索引。2026-11-05 实机（诊断包 969d0d7b）：
+ * 该会话 975 次 reconcile 里 633 次 full replace + 593 次 tail replace，
+ * 11:12:20 那一秒就连着 3 次替换、3 次重载 —— 用户看到的就是界面频繁抖动闪烁。
+ */
+const isPendingCronEquivalent = (
+  left: { role: 'user' | 'assistant'; text: string; metadata?: Record<string, unknown> },
+  right: { role: 'user' | 'assistant'; text: string; metadata?: Record<string, unknown> },
+): boolean => {
+  // 只在「恰好一边是 pending 条」时启用：两边都不是 pending 时这层等价没有
+  // 依据，交给 isSameHistoryEntry 的严格比对。
+  const leftPending = isPendingScheduledTaskRunEntry(left);
+  const rightPending = isPendingScheduledTaskRunEntry(right);
+  if (leftPending === rightPending) return false;
+  const pending = leftPending ? left : right;
+  const other = leftPending ? right : left;
+  if (pending.role !== other.role) return false;
+
+  // 只认「pending 正文是裸提示词、另一边是带 `[cron:…]` 前缀的回灌条」这一个
+  // 方向。前缀硬条件必须有：任务提示词常常就是一句普通话，与用户手打的同文
+  // 普通消息一字不差，不带前缀就会把两条不相干的消息判成同一条。存量混合态
+  // （2026-11-05 之前 pending 正文曾被覆盖成引擎包装全文）与权威条**严格相等**，
+  // 已由 isSameHistoryEntry 先收掉，不走这里。
+  return isCronRunPromptEntryFor(other.text, pending.text);
+};
+
+/** `isSameHistoryEntry` + 「引擎 cron 包装条 ≡ 本地裸提示词 pending 条」。 */
+export const isSameHistoryEntryWithCronWrapper = (
+  left: { role: 'user' | 'assistant'; text: string; metadata?: Record<string, unknown> },
+  right: { role: 'user' | 'assistant'; text: string; metadata?: Record<string, unknown> },
+): boolean => {
+  return isSameHistoryEntry(left, right) || isPendingCronEquivalent(left, right);
+};
+
+/** `isSameReconciledEntry`（含本地媒体附件比对）的 cron 包装等价版本。 */
+export const isSameReconciledEntryWithCronWrapper = (
+  left: { role: 'user' | 'assistant'; text: string; metadata?: Record<string, unknown> },
+  right: { role: 'user' | 'assistant'; text: string; metadata?: Record<string, unknown> },
+): boolean => {
+  return isSameHistoryEntryWithCronWrapper(left, right)
+    && getLocalMediaAttachmentsKey(left.metadata) === getLocalMediaAttachmentsKey(right.metadata);
+};
+
+/**
+ * 把本地独有的「定时任务已发起」条目并回权威结果里。
+ *
+ * 两个分支，判据都只看 pending 标记自身，不拿正文去和历史消息比：
+ *
+ *   1. 权威里有**引擎回灌的同一条**（带 `[cron:…]` 前缀且覆盖这段提示词）：
+ *      原地把它换成 pending 条 —— 保留 app 提前表面的裸提示词正文，同时把权威
+ *      条目的 metadata（model/usage/entryIndex…）并过来，后续 index 匹配继续生效。
+ *   2. 权威里没有回灌条（投递到 IM 的 run，历史里本来就没有任务消息）：把 pending
+ *      条插在最后一条 assistant 之前 —— 任务消息在时间上先于它触发的结果。
+ *
+ * 幂等：同一条 pending 只会消费一条回灌条，调用多次结果一致。
+ *
+ * 2026-11-05 修正：早先的判据是「role+text 已在权威里」或「权威里有以这段文本
+ * 开头的消息」，两者都不带前缀硬条件。任务提示词「你好」与两小时前用户手打的
+ * 「你好」一字不差，pending 条因此被判「已在」，紧随其后的 `[Reconcile]
+ * full replace` 把任务消息整条抹掉，钉钉私聊里只剩 assistant 的问候。用户看到
+ * 的现象就是「定时任务投递成功，但任务指令没出现在会话里」。
  */
 export const mergePendingScheduledTaskRunEntries = (
   authoritative: ReadonlyArray<ReconciledConversationEntry>,
   local: ReadonlyArray<ReconciledConversationEntry>,
+  options?: MergePendingScheduledTaskRunOptions,
 ): ReconciledConversationEntry[] => {
   const pending = local.filter(isPendingScheduledTaskRunEntry);
   if (pending.length === 0) return [...authoritative];
 
-  const present = new Set(authoritative.map((entry) => `${entry.role}\x1f${entry.text}`));
-  const missing = pending.filter((entry) => {
-    if (present.has(`${entry.role}\x1f${entry.text}`)) return false;
-    return !authoritative.some(
-      (auth) => auth.role === entry.role && isCronPromptCoveredBy(auth.text, entry.text),
-    );
+  const consumed = new Set<ReconciledConversationEntry>();
+  const merged = authoritative.map((auth) => {
+    const authRunKey = readCronRunMetadataKey(auth.metadata);
+    const cover = pending.find((entry) => !consumed.has(entry)
+      && entry.role === auth.role
+      && (
+        isCronRunPromptEntryFor(auth.text, entry.text)
+        // 权威里这条本身就是上一趟合并留下的 pending 条（标记还在、正文已是裸提示词）：
+        // 认它，函数才幂等 —— 否则同一份输入再跑一次会把这条当成「缺的」再插一遍。
+        || (isPendingScheduledTaskRunEntry(auth) && auth.text.trim() === entry.text.trim())
+        // 上一趟合并已消费（flag 已摘、runKey 已并进来）的条：按 runKey 认，
+        // 同一轮 run 的 key 全局唯一，不会再认到别的条上。
+        || (authRunKey != null && authRunKey === readCronRunMetadataKey(entry.metadata))
+      ));
+    if (!cover) return auth;
+    consumed.add(cover);
+    const timestamp = cover.timestamp ?? auth.timestamp;
+    // pending 被权威回灌条消费后，flag 必须摘掉 —— 这是 2026-11-06 定案的
+    // 「flag 永生」风暴根因之一：合并方向是 auth.metadata + cover.metadata，
+    // cover 的 pendingScheduledTaskRun 会传染给权威条；等这条滚出 gateway 窗口，
+    // 它就成了本地独有的「僵尸 pending」，missing 分支每轮 poll 都把它整条插回
+    // （诊断包 969d0d7b：local 50 = auth 37 + 13 条僵尸，alignIdx 恒 -1，
+    // 每秒一次 full replace → renderer reloadActive，即钉钉 PC 端界面频繁抖动）。
+    // 只有带 runKey 的 pending 才摘：无 runKey 的旧条摘了 flag 后失去幂等锚
+    //（runKey 认不出去），下一趟会被当成「缺的」再插一遍 —— 保留旧语义。
+    const coverRunKey = readCronRunMetadataKey(cover.metadata);
+    const mergedMetadata: Record<string, unknown> = { ...(auth.metadata ?? {}), ...(cover.metadata ?? {}) };
+    if (coverRunKey != null) delete mergedMetadata[PENDING_SCHEDULED_TASK_RUN_FLAG];
+    return {
+      ...auth,
+      text: cover.text,
+      metadata: mergedMetadata,
+      ...(timestamp != null ? { timestamp } : {}),
+    };
   });
-  if (missing.length === 0) return [...authoritative];
 
-  const lastAssistantIdx = authoritative.findLastIndex((entry) => entry.role === 'assistant');
-  if (lastAssistantIdx < 0) return [...authoritative, ...missing];
+  const missing = pending.filter((entry) => {
+    if (consumed.has(entry)) return false;
+    // 只插回「run 还在飞行中」的 pending：started 之后、finished 收口之前，
+    // 引擎的 delivery mirror 可能还没 flush 进权威转录，本地这条是用户此刻
+    // 唯一能看到任务已发起的凭证。run 已收口的（含历史遗留的僵尸条）不再
+    // 插回 —— 下一次 full replace 自然把它收敛掉，对齐点从 -1 回到真实值。
+    // 2026-11-06 实机（诊断包 969d0d7b）：13 条早已 finished 的僵尸 pending
+    // 每轮无条件插回，钉钉 PC 端抖了一整天。
+    if (options?.isRunActive && !options.isRunActive(readCronRunMetadataKey(entry.metadata))) {
+      return false;
+    }
+    return true;
+  });
+  if (missing.length === 0) return merged;
+
+  const lastAssistantIdx = merged.findLastIndex((entry) => entry.role === 'assistant');
+  if (lastAssistantIdx < 0) return [...merged, ...missing];
   return [
-    ...authoritative.slice(0, lastAssistantIdx),
+    ...merged.slice(0, lastAssistantIdx),
     ...missing,
-    ...authoritative.slice(lastAssistantIdx),
+    ...merged.slice(lastAssistantIdx),
   ];
 };
 
@@ -210,18 +358,21 @@ export const collectLocalOnlyTailEntries = (
  * assistant entries are not duplicated into the local prefix on every poll.
  */
 export const findTailAlignment = (
-  localEntries: ReadonlyArray<{ role: 'user' | 'assistant'; text: string }>,
-  authEntries: ReadonlyArray<{ role: 'user' | 'assistant'; text: string }>,
+  localEntries: ReadonlyArray<{ role: 'user' | 'assistant'; text: string; metadata?: Record<string, unknown> }>,
+  authEntries: ReadonlyArray<{ role: 'user' | 'assistant'; text: string; metadata?: Record<string, unknown> }>,
 ): { localIdx: number; authIdx: number } | null => {
   if (authEntries.length === 0) return null;
   if (localEntries.length === 0) return { localIdx: 0, authIdx: 0 };
 
+  // 这条会话的「同一条消息」判据必须认 cron 包装等价，否则带定时任务消息的
+  // channel 会话永远对不上（每次都对到 -1 → full replace → 界面重载抖动，
+  // 见 isSameHistoryEntryWithCronWrapper）。
   const maxEntryOverlap = Math.min(localEntries.length, authEntries.length);
   for (let overlap = maxEntryOverlap; overlap >= 1; overlap -= 1) {
     const localStart = localEntries.length - overlap;
     let match = true;
     for (let idx = 0; idx < overlap; idx += 1) {
-      if (!isSameHistoryEntry(localEntries[localStart + idx], authEntries[idx])) {
+      if (!isSameHistoryEntryWithCronWrapper(localEntries[localStart + idx], authEntries[idx])) {
         match = false;
         break;
       }
@@ -231,18 +382,18 @@ export const findTailAlignment = (
     }
   }
 
-  const localUsers: Array<{ idx: number; text: string }> = [];
+  const localUsers: Array<{ idx: number; entry: { role: 'user' | 'assistant'; text: string; metadata?: Record<string, unknown> } }> = [];
   for (let i = 0; i < localEntries.length; i++) {
     if (localEntries[i].role === 'user') {
-      localUsers.push({ idx: i, text: localEntries[i].text });
+      localUsers.push({ idx: i, entry: localEntries[i] });
     }
   }
 
-  const authUsers: Array<{ idx: number; text: string }> = [];
+  const authUsers: Array<{ idx: number; entry: { role: 'user' | 'assistant'; text: string; metadata?: Record<string, unknown> } }> = [];
   for (let i = 0; i < authEntries.length; i++) {
     const entry = authEntries[i];
     if (entry.role === 'user') {
-      authUsers.push({ idx: i, text: entry.text });
+      authUsers.push({ idx: i, entry });
     }
   }
 
@@ -255,7 +406,7 @@ export const findTailAlignment = (
     const localStart = localUsers.length - k;
     let match = true;
     for (let j = 0; j < k; j++) {
-      if (localUsers[localStart + j].text !== authUsers[j].text) {
+      if (!isSameHistoryEntryWithCronWrapper(localUsers[localStart + j].entry, authUsers[j].entry)) {
         match = false;
         break;
       }
@@ -267,7 +418,7 @@ export const findTailAlignment = (
         const leadingLocalIdx = localIdx - authIdx;
         const leadingAuthAlreadyPresent = leadingLocalIdx >= 0
           && authEntries.slice(0, authIdx).every((entry, idx) =>
-            isSameHistoryEntry(localEntries[leadingLocalIdx + idx], entry),
+            isSameHistoryEntryWithCronWrapper(localEntries[leadingLocalIdx + idx], entry),
           );
         if (!leadingAuthAlreadyPresent) {
           return {

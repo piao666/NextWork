@@ -18,6 +18,8 @@ const testUtils = __openClawTokenProxyTestUtils;
 
 beforeEach(() => {
   consumeRecentOpenClawTokenProxyQuotaError();
+  // 「endpoint 已关闭」的证据只读不消费，没有消费式出口，只能显式清场。
+  testUtils.clearRecentEndpointClosedErrorForTest();
 });
 
 test('refreshes LobsterAI credentials for authorization failures', () => {
@@ -217,6 +219,69 @@ test('expires stale remembered quota errors', () => {
   // 超过 TTL 才作废——TTL 内那条由上面扫描 SSE 的用例覆盖。
   expect(
     consumeRecentOpenClawTokenProxyQuotaError(capturedAt + testUtils.RECENT_QUOTA_ERROR_TTL_MS + 1),
+  ).toBeNull();
+});
+
+// 上游把模型的 endpoint 关掉（2026-11-05 客户机诊断包 058d3126，定时任务「菜品学习」）。
+// 这条证据是**只读不消费**的：会话归类翻案与定时任务换模型闸在同一轮里各读一次，
+// consume 语义会让后到的那处读空、说出另一句判词。所以这里只测 peek 与窗口。
+test('records an upstream "endpoint closed" rejection as evidence', () => {
+  testUtils.clearRecentEndpointClosedErrorForTest();
+  const now = 1_700_000_000_000;
+  // 现场原文（proxy 日志 15:00:01 status=400 bytes=247）。
+  const body = Buffer.from(
+    '{"error":{"message":"The request targeted an endpoint that is currently closed or '
+    + 'temporarily unavailable. Request id: 0217938620","type":"Bad Request","param":"",'
+    + '"code":"InvalidEndpoint.ClosedEndpoint"}}',
+    'utf8',
+  );
+
+  expect(testUtils.peekFreshOpenClawTokenProxyEndpointClosedError(now)).toBeNull();
+  testUtils.scanProxyBodyForEndpointClosed(body, now);
+
+  const recorded = testUtils.peekFreshOpenClawTokenProxyEndpointClosedError(now);
+  expect(recorded?.capturedAt).toBe(now);
+  expect(recorded?.message).toContain('InvalidEndpoint.ClosedEndpoint');
+  // 只读不消费：连读两次都要拿得到。
+  expect(testUtils.peekFreshOpenClawTokenProxyEndpointClosedError(now + 1)).not.toBeNull();
+});
+
+test('does not record unrelated upstream bodies as "endpoint closed"', () => {
+  testUtils.clearRecentEndpointClosedErrorForTest();
+  const now = 1_700_000_000_000;
+
+  // 引擎自己合成的 schema 模板：这是**下游**产物，不能当上游判词再记一遍。
+  testUtils.scanProxyBodyForEndpointClosed(
+    Buffer.from('{"error":{"message":"provider rejected the request schema or tool payload."}}'),
+    now,
+  );
+  // 同族的 400，但说的是参数错，不是端点关。
+  testUtils.scanProxyBodyForEndpointClosed(
+    Buffer.from('{"error":{"message":"InvalidParameter: temperature out of range"}}'),
+    now,
+  );
+  expect(testUtils.peekFreshOpenClawTokenProxyEndpointClosedError(now)).toBeNull();
+});
+
+test('expires stale "endpoint closed" evidence', () => {
+  testUtils.clearRecentEndpointClosedErrorForTest();
+  const capturedAt = 1_700_000_000_000;
+  testUtils.scanProxyBodyForEndpointClosed(
+    Buffer.from('{"error":{"code":"InvalidEndpoint.ClosedEndpoint"}}'),
+    capturedAt,
+  );
+
+  // 窗口内还能读到（与 quota 同档：RECENT_QUOTA_ERROR_TTL_MS）。
+  expect(
+    testUtils.peekFreshOpenClawTokenProxyEndpointClosedError(
+      capturedAt + testUtils.ENDPOINT_CLOSED_FRESHNESS_MS,
+    ),
+  ).not.toBeNull();
+  // 超窗即作废 —— 这一条防的是「十几分钟前的 400 把后来的真参数错翻案成模型不可用」。
+  expect(
+    testUtils.peekFreshOpenClawTokenProxyEndpointClosedError(
+      capturedAt + testUtils.ENDPOINT_CLOSED_FRESHNESS_MS + 1,
+    ),
   ).toBeNull();
 });
 

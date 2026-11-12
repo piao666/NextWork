@@ -258,6 +258,11 @@ export function extractCronAnnounceImTarget(payload: unknown): CronAnnounceImTar
 export function extractCronJobName(payload: unknown): string | null {
   if (!isRecord(payload)) return null;
   const job = isRecord(payload.job) ? payload.job : null;
+  // displayName 优先：它是引擎给的人类可读标签，`name` 是路由/去重身份（对话里
+  // 由模型建的任务常常是英文 slug）。会话标题是给人看的，所以先取 displayName
+  // （2026-11-07：`daily-idiom-share` 任务在侧栏标题里也显示成英文）。
+  const displayName = typeof job?.displayName === 'string' ? job.displayName.trim() : '';
+  if (displayName) return displayName;
   const name = typeof job?.name === 'string' ? job.name.trim() : '';
   return name || null;
 }

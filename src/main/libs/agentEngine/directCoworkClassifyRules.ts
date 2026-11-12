@@ -210,35 +210,6 @@ function isGreeting(prompt: string): boolean {
 }
 
 /**
- * B1：继承 strong 下限的新鲜度上限。台账实测相邻两轮间隔 P75≈16 分钟、P90≈115
- * 分钟（本机 15 对样本，偏小），用户常在长任务中途离开再回来续做，所以不取 30 分钟；
- * 超过 60 分钟再发「继续」，更可能是新话题。样本小，灰度期按真实间隔再调。
- */
-export const INHERITED_TIER_MAX_AGE_MS = 60 * 60 * 1000;
-
-/**
- * B1：是否保留前一轮的 strong 下限。两道门，任一不过就不继承（分类仍照常继承）：
- *  ① 最新台账行已过时（> INHERITED_TIER_MAX_AGE_MS）；
- *  ② 前一轮的「当前请求」本身是轻交互 —— 「今天星期几」之后再说「继续」，
- *     继承的不会是那条重活。
- * 缺少时间戳 / 前轮原文 / nowMs 时对应的门不生效，保持旧行为。
- */
-export function resolveInheritedTierFloor(input: {
-  inheritedTier?: 'strong' | 'default' | null;
-  latestTs?: string | null;
-  latestPrompt?: string | null;
-  nowMs?: number;
-}): 'strong' | null {
-  if (input.inheritedTier !== 'strong') return null;
-  if (input.latestTs && typeof input.nowMs === 'number') {
-    const age = input.nowMs - Date.parse(input.latestTs);
-    if (Number.isFinite(age) && age > INHERITED_TIER_MAX_AGE_MS) return null;
-  }
-  if (input.latestPrompt && isLightInteractionShaped(input.latestPrompt)) return null;
-  return 'strong';
-}
-
-/**
  * Evaluate the rule layer. Returns null on any miss — the caller then runs
  * the model classifier as before. Anaphora hits require a valid
  * inheritedClassification (from the session's latest ledger record); without
@@ -253,13 +224,9 @@ export function matchClassificationRules(input: {
    * (2026-09-16): an anaphora turn on a session whose last turn ran strong
    * continues strong — the previous classify timing out must not demote the
    * long task the user is explicitly continuing (0916 live incident:
-   * nullFallback→strong, then「继续」inherited nothing and reran flash). */
+   * nullFallback→strong, then「继续」inherited nothing and reran flash).
+   * 2026-11-11 海总拍板：不按时间失效（新鲜度门已删除）。 */
   inheritedTier?: 'strong' | 'default' | null;
-  /** B1：最新台账行的时间戳（ISO）与「当前请求」原文，加 `nowMs` 一起用来判断
-   * 「继承的 strong 下限是否仍然新鲜」。三者都缺省 = 不做新鲜度判断（旧调用行为不变）。 */
-  latestTs?: string | null;
-  latestPrompt?: string | null;
-  nowMs?: number;
   /** B5 补口（台账三字段方案缺陷 3）：inheritedClassification 的台账来源
    *  （latest-turn / previous-valid-classification），anaphora 命中时透传进
    *  ClassificationRuleHit.historySource → 台账 l1HistorySource。缺省透传 null。 */
@@ -282,7 +249,7 @@ export function matchClassificationRules(input: {
     // B1：档位下限与分类分开带。上一轮 L2 判 simple 却被 L3 强升时，「继续」
     // 要保住 strong（tierFloor），同时保留真实的 category/simple 给维度统计，
     // 不能把 complexity 改写成 complex。
-    const tierFloor = resolveInheritedTierFloor(input);
+    const tierFloor = input.inheritedTier === 'strong' ? 'strong' : null;
     const inherited = input.inheritedClassification;
     if (inherited) {
       const complexity = COMPLEXITIES.find(c => c === inherited.complexity);

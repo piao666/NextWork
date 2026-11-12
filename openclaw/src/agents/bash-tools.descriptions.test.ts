@@ -42,4 +42,23 @@ describe("tool descriptions", () => {
       });
     },
   );
+
+  // 2026-11-09 客户现场：模型在 win32 上写了 cmd 语法 `dir /b "E:\path\*.png"`，
+  // 实际 shell 是 PowerShell（shell-utils 在 win32 固定 PowerShell），`/b` 被解析成
+  // 路径参数报「找不到路径"E:\b"」。描述必须提前告知 shell 是 PowerShell。
+  it("tells Windows models the shell is PowerShell and to avoid cmd-only syntax", () => {
+    withMockedPlatform("win32", () => {
+      const winExecTool = createExecTool(execDefaults);
+      expect(winExecTool.description).toContain("Commands execute in PowerShell (not cmd.exe)");
+      expect(winExecTool.description).toContain("dir /b");
+      expect(winExecTool.description).toContain("Get-ChildItem");
+      expect(winExecTool.description).not.toContain(
+        "Quote arguments containing shell metacharacters",
+      );
+    });
+    withMockedPlatform("linux", () => {
+      const linuxExecTool = createExecTool(execDefaults);
+      expect(linuxExecTool.description).not.toContain("Commands execute in PowerShell");
+    });
+  });
 });

@@ -8,6 +8,7 @@ import {
   displayProposalHeading,
   displayProposalSkillName,
   displayProposalTitle,
+  listStatusTextClass,
 } from './proposalView';
 
 // skill.ts 的翻译兜底链只消费 authService.getAccessToken（须登录）；
@@ -30,6 +31,13 @@ const entry = (overrides: Partial<SkillProposalManifestEntry>): SkillProposalMan
   updatedAt: '2026-09-26T05:56:36.862Z',
   scanState: 'clean',
   ...overrides,
+});
+
+test('processed proposal labels use neutral text while pending remains orange', () => {
+  expect(listStatusTextClass('pending')).toBe('text-[#ED871A]');
+  for (const status of ['applied', 'rejected', 'quarantined', 'stale'] as const) {
+    expect(listStatusTextClass(status)).toBe('font-normal text-[#585858]');
+  }
 });
 
 describe('dedupeProposals', () => {

@@ -40,6 +40,8 @@ function formatUpcomingWeekdays(now: Date): string[] {
   const lines = [
     '- Upcoming weekdays — copy the weekday from this table, do NOT compute it yourself:',
   ];
+  // 注意：本函数只解决「日期 → 星期」；反方向（「周五是哪天」）见
+  // formatWeekdayToDateIndex，两张表缺一不可，别把其中一张当成另一张的替代。
   const baseYear = now.getFullYear();
   const baseMonth = now.getMonth() + 1;
   const baseDate = now.getDate();
@@ -50,6 +52,46 @@ function formatUpcomingWeekdays(now: Date): string[] {
     const day = cursor.getUTCDate();
     const suffix = offset === 0 ? ' (today)' : '';
     lines.push(`  ${year}-${pad(month)}-${pad(day)} ${WEEKDAY_NAMES[cursor.getUTCDay()]}${suffix}`);
+  }
+  return lines;
+}
+
+// 「周X → 日期」反向索引。
+//
+// 2026-11-04 线上客户机实测（agent 商业化助手 + deepseek-v4.1-flash）：注入里
+// 已有正确的 "Current weekday: 星期三" 和未来 14 天正表（第 5 行就是
+// "2026-11-06 星期五"），模型却在思维链里写下「周五是 11月7日」，据此把 5 条
+// 催办钉钉消息的截止日全写错（用户当场要求撤回重发）。全部 23 条 assistant
+// 消息里没有一条引用过正表——它不是看错了表，是没有往下看。
+//
+// 根因是方向不匹配：正表回答「哪天是周五」，模型这一轮要的是「周五是哪天」。
+// 两个方向都得给，否则等于让它自己做反查。2026-10-13 那次（10月18日 周日被
+// 标成周六）也是同一种"表在手上仍心算"，只是方向相反。
+//
+// 口径同 formatUpcomingWeekdays：本地日期分量构造、Date.UTC + getUTCDay()，
+// 周一为一周之首（中文习惯）。
+const WEEKDAY_SHORT = ['日', '一', '二', '三', '四', '五', '六'];
+
+function formatWeekdayToDateIndex(now: Date): string[] {
+  const lines = [
+    '- This week / next week — turn a weekday name back into a date by copying from '
+      + 'this table, do NOT compute it yourself:',
+  ];
+  const baseYear = now.getFullYear();
+  const baseMonth = now.getMonth() + 1;
+  const baseDate = now.getDate();
+  // 本周一相对今天的偏移：周日（0）要退到 6 天前。
+  const todayDow = new Date(Date.UTC(baseYear, baseMonth - 1, baseDate)).getUTCDay();
+  const mondayOffset = todayDow === 0 ? -6 : 1 - todayDow;
+  for (let weekIndex = 0; weekIndex < 2; weekIndex += 1) {
+    for (let dayIndex = 0; dayIndex < 7; dayIndex += 1) {
+      const offset = mondayOffset + weekIndex * 7 + dayIndex;
+      const cursor = new Date(Date.UTC(baseYear, baseMonth - 1, baseDate + offset));
+      const date = `${cursor.getUTCFullYear()}-${pad(cursor.getUTCMonth() + 1)}-${pad(cursor.getUTCDate())}`;
+      const prefix = weekIndex === 0 ? '本周' : '下周';
+      const tag = offset === 0 ? '（今天）' : '';
+      lines.push(`  ${prefix}${WEEKDAY_SHORT[cursor.getUTCDay()]} ${date}${tag}`);
+    }
   }
   return lines;
 }
@@ -68,6 +110,9 @@ export function buildOpenClawLocalTimeContextPrompt(now = new Date()): string {
     `- Current weekday: ${WEEKDAY_NAMES[now.getDay()]}`,
     // 只给"今天"不够——见 formatUpcomingWeekdays 上面的注释。
     ...formatUpcomingWeekdays(now),
+    // 正表的反方向——见 formatWeekdayToDateIndex 上面的注释。
+    ...formatWeekdayToDateIndex(now),
+
     `- Current local ISO datetime (no timezone suffix): ${formatLocalIsoWithoutTimezone(now)}`,
     `- Current unix timestamp (ms): ${now.getTime()}`,
     '- For relative time requests (e.g. "1 minute later", "tomorrow 9am"), compute from this local time unless the user specifies another timezone.',

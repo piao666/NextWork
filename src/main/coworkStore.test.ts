@@ -6,7 +6,7 @@
  *
  * Mocks the `electron` module so CoworkStore can be imported outside Electron.
  */
-import { beforeEach, expect, test, vi } from 'vitest';
+import { beforeEach, describe, expect, test, vi } from 'vitest';
 
 // ---------------------------------------------------------------------------
 // Mock electron so the import of coworkStore.ts succeeds in Node
@@ -1718,4 +1718,175 @@ test('re-attributing the same task does not write the row again', () => {
 
   expect(afterFirst).toBeGreaterThan(before);
   expect(writeCount()).toBe(afterFirst);
+});
+
+// 2026-11-06 客户实机：定时任务列表行写「当前余额不足」，点进去的运行历史弹窗却写
+// 「模型这一轮没有生成回复」。弹窗手里只有引擎给的 run sessionKey，靠这条反查回到
+// 真正落库的 IM 会话（里面才有客户端写的 system 报错）；查不到就只能让引擎现造一份
+// 只有 user/assistant 的 transient 会话，两句话就对不上了。
+test('attributes are readable back to a session id', () => {
+  const session = store.createSession('[钉钉] 私聊', '/tmp', '', 'local', [], 'main');
+  store.setSessionAttributedTaskId(session.id, 'job-keji');
+
+  expect(store.getSessionIdByAttributedTaskId('job-keji')).toBe(session.id);
+  expect(store.getSessionIdByAttributedTaskId('  job-keji  ')).toBe(session.id);
+  expect(store.getSessionIdByAttributedTaskId('job-never-ran')).toBeNull();
+  expect(store.getSessionIdByAttributedTaskId('   ')).toBeNull();
+});
+
+test('attribution lookup ignores forked sessions and prefers the freshest carrier', () => {
+  const source = store.createSession('[钉钉] 私聊', '/tmp', '', 'local', [], 'main');
+  const other = store.createSession('[钉钉] 另一个私聊', '/tmp', '', 'local', [], 'main');
+  store.setSessionAttributedTaskId(source.id, 'job-keji');
+
+  // fork 出来的会话继承归属列但不该被选中：与 getSessionIdByScheduledTaskId 同口径
+  // （parent_session_id IS NULL），否则弹窗会指到一条用户随手复制出来的分支上。
+  insertSession('forked-carrier', 'main', 'Forked chat', Date.now() + 20_000);
+  db.prepare('UPDATE cowork_sessions SET attributed_task_id = ?, parent_session_id = ? WHERE id = ?')
+    .run('job-keji', source.id, 'forked-carrier');
+  // 一个 IM 会话只记最近一次归属；同一任务被另一条会话接管时，取最近更新的那条。
+  db.prepare('UPDATE cowork_sessions SET updated_at = ? WHERE id = ?')
+    .run(Date.now() + 10_000, other.id);
+  store.setSessionAttributedTaskId(other.id, 'job-keji');
+
+  expect(store.getSessionIdByAttributedTaskId('job-keji')).toBe(other.id);
+});
+
+// 2026-11-07「照杀但补记录」：run 被登出重启硬杀丢终态时，adapter 靠这两条
+// 出口回捞 cronJobId/runId 并把记录写进 kv 台账（src/scheduledTask/droppedRunLedger.ts）。
+// 回捞依据是 run 起飞时写进会话的唤醒 user 消息（metadata.openclawCronRunSessionKey）。
+describe('getCronRunKeyFromSessionWindow (2026-11-07)', () => {
+  test('returns the earliest cron run key inside the window', () => {
+    const sid = 'sess-cron-window';
+    insertSession(sid);
+    const t = 1_700_000_000_000;
+    insertMessage('wakeup-a', sid, 'user', '该干活了',
+      JSON.stringify({ openclawCronRunSessionKey: 'agent:main:cron:job-1:run:run-a' }), 1, t);
+    insertMessage('wakeup-b', sid, 'user', '该干活了 again',
+      JSON.stringify({ openclawCronRunSessionKey: 'cron:job-1:run:run-b' }), 2, t + 30_000);
+
+    expect(store.getCronRunKeyFromSessionWindow(sid, t - 5_000, t + 60_000))
+      .toBe('agent:main:cron:job-1:run:run-a');
+    // 窗口挪到第二条的落点，取到的就是第二条 —— 证明不是无条件取第一条。
+    expect(store.getCronRunKeyFromSessionWindow(sid, t + 10_000, t + 60_000))
+      .toBe('cron:job-1:run:run-b');
+  });
+
+  test('messages outside the window or without a key are ignored', () => {
+    const sid = 'sess-cron-window-outer';
+    insertSession(sid);
+    const t = 1_700_000_000_000;
+    // 早于窗口：上一轮的唤醒消息（17:00 的 run 不该被 17:15 的反查捞走）。
+    insertMessage('wakeup-prev', sid, 'user', '上一轮',
+      JSON.stringify({ openclawCronRunSessionKey: 'cron:job-1:run:run-prev' }), 1, t - 600_000);
+    // 窗口内但没有 key：正常对话消息。
+    insertMessage('plain-reply', sid, 'assistant', '普通回复', null, 2, t + 1_000);
+    // 晚于窗口：兜底消息落库之后才写的消息。
+    insertMessage('wakeup-late', sid, 'user', '更晚的一轮',
+      JSON.stringify({ openclawCronRunSessionKey: 'cron:job-1:run:run-late' }), 3, t + 10 * 60_000);
+
+    expect(store.getCronRunKeyFromSessionWindow(sid, t - 5_000, t + 60_000)).toBeNull();
+  });
+
+  test('non-string / blank / corrupt metadata never produces a key', () => {
+    const sid = 'sess-cron-window-junk';
+    insertSession(sid);
+    const t = 1_700_000_000_000;
+    insertMessage('wakeup-num', sid, 'user', '数字型 key',
+      JSON.stringify({ openclawCronRunSessionKey: 42 }), 1, t);
+    insertMessage('wakeup-blank', sid, 'user', '空白 key',
+      JSON.stringify({ openclawCronRunSessionKey: '   ' }), 2, t + 1_000);
+    insertMessage('wakeup-corrupt', sid, 'user', '损坏 metadata', '{not json', 3, t + 2_000);
+
+    expect(store.getCronRunKeyFromSessionWindow(sid, t - 5_000, t + 60_000)).toBeNull();
+  });
+
+  test('unknown session, invalid window, and tool/system rows are rejected', () => {
+    const sid = 'sess-cron-window-gate';
+    insertSession(sid);
+    const t = 1_700_000_000_000;
+    // system/tool 行即使带 key 也轮不到它：查询只认 user/assistant。
+    insertMessage('wakeup-tool', sid, 'tool_use', '工具调用',
+      JSON.stringify({ openclawCronRunSessionKey: 'cron:job-1:run:run-x' }), 1, t);
+
+    expect(store.getCronRunKeyFromSessionWindow('sess-never-created', t - 5_000, t)).toBeNull();
+    expect(store.getCronRunKeyFromSessionWindow(sid, t + 60_000, t - 5_000)).toBeNull();
+    expect(store.getCronRunKeyFromSessionWindow(sid, Number.NaN, t)).toBeNull();
+    expect(store.getCronRunKeyFromSessionWindow('  ', t - 5_000, t)).toBeNull();
+    expect(store.getCronRunKeyFromSessionWindow(sid, t - 5_000, t + 60_000)).toBeNull();
+  });
+
+  test('getDatabase hands out the live handle (kv-only ledger contract)', () => {
+    // droppedRunLedger 只许写自家 kv 行，但确实写在同一个连接上：拿句柄建 kv 表
+    // 写一条，再用测试侧持有的同一连接读得回来，证明不是开了一个平行库。
+    const handle = store.getDatabase();
+    expect(store.getDatabase()).toBe(handle);
+    handle.exec('CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT, updated_at INTEGER)');
+    handle.prepare(
+      "INSERT INTO kv (key, value, updated_at) VALUES ('scheduled_task:dropped_run:job-1:run-a', '{}', 1)",
+    ).run();
+    const row = db.prepare("SELECT value FROM kv WHERE key = 'scheduled_task:dropped_run:job-1:run-a'").get();
+    expect(row).toEqual({ value: '{}' });
+  });
+});
+
+// 2026-11-07：进程重启丢追踪标记（cronRunsInFlight 是内存 Map，被清空 →
+// startedAtMs undefined）时，surfaceDroppedCronRunNotice 没有窗口可查，改为从
+// 会话尾部反查最后一条带 openclawCronRunSessionKey 的唤醒消息 —— 1106 现场
+// 三个任务全走这条路，之前纠正因「没有窗口」直接放弃归属与台账。
+describe('getLatestCronRunFromSessionTail (2026-11-07)', () => {
+  test('returns the newest cron run key together with its timestamp', () => {
+    const sid = 'sess-cron-tail';
+    insertSession(sid);
+    const t = 1_700_000_000_000;
+    insertMessage('wakeup-old', sid, 'user', '上一轮',
+      JSON.stringify({ openclawCronRunSessionKey: 'cron:job-1:run:run-old' }), 1, t);
+    insertMessage('answer', sid, 'assistant', '结果', null, 2, t + 30_000);
+    // 最后一条带 key 的就是这一轮的唤醒消息（重启前刚起飞的那轮）。
+    insertMessage('wakeup-new', sid, 'user', '这一轮',
+      JSON.stringify({ openclawCronRunSessionKey: 'agent:main:cron:job-1:run:run-new' }), 3, t + 900_000);
+    insertMessage('answer-2', sid, 'assistant', '还在跑', null, 4, t + 910_000);
+
+    expect(store.getLatestCronRunFromSessionTail(sid)).toEqual({
+      runKey: 'agent:main:cron:job-1:run:run-new',
+      timestamp: t + 900_000,
+    });
+    // 对照：窗口反查取的是**最早**一条，两者语义不同、不能互相替代
+    // （coworkStore.test.ts 上面那条用例钉住窗口语义）。
+    expect(store.getCronRunKeyFromSessionWindow(sid, t - 5_000, t + 10 * 60_000))
+      .toBe('cron:job-1:run:run-old');
+  });
+
+  test('returns null when the session has no cron run key at all', () => {
+    const sid = 'sess-cron-tail-empty';
+    insertSession(sid);
+    const t = 1_700_000_000_000;
+    insertMessage('plain-user', sid, 'user', '普通提问', null, 1, t);
+    insertMessage('plain-answer', sid, 'assistant', '普通回复', JSON.stringify({ foo: 'bar' }), 2, t + 1_000);
+
+    expect(store.getLatestCronRunFromSessionTail(sid)).toBeNull();
+    expect(store.getLatestCronRunFromSessionTail('sess-never-created')).toBeNull();
+    expect(store.getLatestCronRunFromSessionTail('')).toBeNull();
+  });
+
+  test('skips junk keys and non-conversation rows', () => {
+    const sid = 'sess-cron-tail-junk';
+    insertSession(sid);
+    const t = 1_700_000_000_000;
+    insertMessage('wakeup-good', sid, 'user', '这一轮',
+      JSON.stringify({ openclawCronRunSessionKey: 'cron:job-1:run:run-good' }), 1, t);
+    // 更晚的行要么不是 user/assistant（查询本身只认这两类），要么 key 不合法。
+    insertMessage('system-row', sid, 'system', '系统消息',
+      JSON.stringify({ openclawCronRunSessionKey: 'cron:job-1:run:run-system' }), 2, t + 1_000);
+    insertMessage('blank-key', sid, 'user', '空白',
+      JSON.stringify({ openclawCronRunSessionKey: '   ' }), 3, t + 2_000);
+    insertMessage('num-key', sid, 'user', '数字',
+      JSON.stringify({ openclawCronRunSessionKey: 42 }), 4, t + 3_000);
+    insertMessage('corrupt', sid, 'user', '损坏', '{not json', 5, t + 4_000);
+
+    expect(store.getLatestCronRunFromSessionTail(sid)).toEqual({
+      runKey: 'cron:job-1:run:run-good',
+      timestamp: t,
+    });
+  });
 });

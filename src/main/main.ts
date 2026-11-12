@@ -287,6 +287,7 @@ import {
 } from './libs/agentEngine/clarifyGate';
 import {
   isAutoFailoverEnabled,
+  isAutoFailoverManualOnlyModel,
   isMediumPoolGroup,
   isMediumRouteAllowed,
   isMediumRouteEnabled,
@@ -337,6 +338,7 @@ import {
   DIMENSION_LABEL,
   type IntentDimension,
   resolveDimensionForClassification,
+  setModelRoutingCatalogProvider,
 } from './libs/agentEngine/intentModelRouting';
 import {
   classifyDirectByLayaChain,
@@ -531,7 +533,7 @@ import {
   OpenClawChannelSessionSync,
   resolveEngineSessionKey,
 } from './libs/openclawChannelSessionSync';
-import { CONFIG_DELIVERY_FALLBACK_REASON_PREFIX, deliverOpenClawConfigToGateway, flushPendingOpenClawConfigDelivery, OpenClawConfigDeliveryMode } from './libs/openclawConfigDelivery';
+import { CONFIG_DELIVERY_FALLBACK_REASON_PREFIX, deliverOpenClawConfigToGateway, flushPendingOpenClawConfigDelivery, OpenClawConfigDeliveryMode, OpenClawConfigRpcClient } from './libs/openclawConfigDelivery';
 import {
   classifyAppConfigChange,
   classifyCoworkConfigChange,
@@ -577,6 +579,7 @@ import { collectReferencedEnvVarNames, pickReferencedSecretEnvVars } from './lib
 import {
   getOpenClawTokenProxyPort,
   isOpenClawTokenProxyRunning,
+  peekFreshOpenClawTokenProxyEndpointClosedError,
   peekRecentOpenClawTokenProxyQuotaError,
   restartOpenClawTokenProxy,
   startOpenClawTokenProxy,
@@ -3286,6 +3289,87 @@ const sendCoworkStreamErrorEvent = (sessionId: string, errorMessage: string): vo
   });
 };
 
+/**
+ * IPC 链路 runtime 调用（startSession / continueSession）reject 后的统一收尾
+ * （2026-11-30 根治「标准报价不得低于8折」定案：三处 catch 原本是三份漂移实现，
+ * startSession 与天气合成轮是贫瘠版 —— 只广播 `cowork:stream:error`，**不写库**。
+ * pre-engine 阶段的失败（网关客户端连接超时等，runId 尚未生成、adapter 的
+ * error 出口和 AbortDiag 看门狗都够不着）落进来后，DB 状态永远停在 running，
+ * 用户切回会话看到的就是「一直在思考/重试」。本函数以主 continue catch 的
+ * 完整版为基准收编三处）：
+ *
+ *  - 「上一轮还在跑」单独开路（isSessionStillRunningErrorMessage）：说的是
+ *    「这次发送没发出去」而不是「这一轮失败了」，不置 error —— 置了会把
+ *    正在跑的那一轮的终态一起抹掉（2026-10-13 实证）。
+ *  - 已 settle（status=error）且失败已可见 → 短路去重。两个条件都是必要条件：
+ *    ① 尾条挂着可见错误（adapter 的 emit('error') 链已 persist 过）；② 近 5 条
+ *    里有**同文案**的 system 错误（比 content 不比「有没有错误」，只看有没有会把
+ *    「旧错误挂着、新一轮用另一个原因失败」误吞成静默 —— 2026-10-10 b8c1ad37
+ *    实证「重试后出现两个报错」正是白落一条引起的）。
+ *  - 否则：写库 status=error（状态先落定 —— 它是错误条与 settle 的唯一判据，
+ *    万一 addMessage 失败也不能让会话回到 running）→ 落一条 system 错误消息
+ *    （后台失败必须在 store 留痕，2026-09-27 实证）→ 先 stream:message 后
+ *    stream:error(persisted) 广播 → 补 StreamSessionStatus error（左侧红叉
+ *    只认这个事件，与 runtime.on('error') 的兜底广播同一理由，2026-11-10 定案）。
+ */
+const settleCoworkTurnFailure = (sessionId: string, rawError: unknown): void => {
+  try {
+    const coworkStore = getCoworkStore();
+    const existing = coworkStore.getSession(sessionId);
+    const errorMessage = rawError instanceof Error ? rawError.message : String(rawError);
+    if (isSessionStillRunningErrorMessage(errorMessage)) {
+      sendCoworkStreamErrorEvent(sessionId, errorMessage);
+      return;
+    }
+    const tailMessage = existing?.messages?.[existing.messages.length - 1];
+    const tailIsVisibleError = Boolean(
+      tailMessage
+      && (tailMessage.metadata?.isError === true || tailMessage.metadata?.error),
+    );
+    if (existing?.status === 'error') {
+      if (tailIsVisibleError) return;
+      const duplicateError = coworkStore
+        .getRecentSessionMessages(sessionId, 5)
+        .some(message => message.type === 'system'
+          && message.content.trim() === errorMessage.trim());
+      if (duplicateError) return;
+    }
+    coworkStore.updateSession(sessionId, { status: 'error' });
+    const errorMsg = coworkStore.addMessage(sessionId, {
+      type: 'system',
+      content: errorMessage,
+      metadata: { error: errorMessage, isError: true },
+    });
+    BrowserWindow.getAllWindows().forEach(win => {
+      if (win.isDestroyed()) return;
+      // 先推已落库的错误消息（带真实 id），再推 error 事件：renderer 的
+      // onStreamError 看到 persisted=true 只做收尾、不再补一条内存消息。
+      win.webContents.send('cowork:stream:message', {
+        sessionId,
+        message: errorMsg,
+      });
+      win.webContents.send('cowork:stream:error', {
+        sessionId,
+        error: errorMessage,
+        persisted: true,
+      });
+      try {
+        win.webContents.send(CoworkIpcChannel.StreamSessionStatus, {
+          sessionId,
+          status: 'error',
+        });
+      } catch (sendError) {
+        console.error('[CoworkRuntime] failed to forward error session status:', sendError);
+      }
+    });
+  } catch (handlerError) {
+    console.error(
+      '[Cowork] failed to settle the failed turn and notify renderer:',
+      handlerError,
+    );
+  }
+};
+
 const shouldRefreshServerQuotaForSession = (sessionId: string): boolean => {
   const session = getCoworkStore().getSession(sessionId);
   const sessionModelRef = session?.modelOverride?.trim();
@@ -3685,6 +3769,124 @@ const waitOrRejectForSessionPatch = async (): Promise<OpenClawEngineStatus | nul
 };
 
 /**
+ * 2026-11-09 投递事故（登出 clobber channels → 重登 im-config-change 热送达 →
+ * 钉钉/微信 cron 投递以 "Invalid DingtalkConfig: clientId is required" 全灭）：
+ * config.set 热送达只保证「网关内存配置 = 盘上配置」，不保证 channels 段要求的
+ * 账号运行时已拉起——连接器账号只在网关 spawn / channels.start 时构建，热应用
+ * 不会补。免重启判定（下方 deferred hard-cap 收敛）因此先做运行时对账：按盘上
+ * 配置列出 enabled 账号，channels.status 探测，把没跑起来的用 channels.start
+ * 逐个拉起。网关侧 startAccount 读的是 getRuntimeConfig()（热应用后的当前配置，
+ * 见 gateway-bundle.mjs 的 channels.start handler），clientId 能被正确取到——
+ * 微信 QR 登录后的通道恢复走的就是同一条 RPC。拉不起来的返回 satisfied=false，
+ * 让硬重启照常兜底。探测本身失败（老网关没有该 RPC 等）维持修复前行为（视作
+ * 满足）：RPC client 刚被 config.set ack 过，探测失败属于异常通道，不值得为它
+ * 付出杀进程的代价。
+ */
+type ChannelAccountRuntimeDemand = {
+  channel: string;
+  accountId: string;
+};
+
+const asChannelPlainRecord = (value: unknown): Record<string, unknown> | null => {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+};
+
+const readEnabledChannelAccountDemands = (rawConfig: string): ChannelAccountRuntimeDemand[] => {
+  const demands: ChannelAccountRuntimeDemand[] = [];
+  const root = asChannelPlainRecord(JSON.parse(rawConfig));
+  const channels = asChannelPlainRecord(root?.channels);
+  if (!channels) return demands;
+  for (const [channel, channelValue] of Object.entries(channels)) {
+    const channelConfig = asChannelPlainRecord(channelValue);
+    if (!channelConfig || channelConfig.enabled === false) continue;
+    const accounts = asChannelPlainRecord(channelConfig.accounts);
+    if (!accounts) continue;
+    for (const [accountId, accountValue] of Object.entries(accounts)) {
+      const accountConfig = asChannelPlainRecord(accountValue);
+      if (!accountConfig || !accountConfig.enabled) continue;
+      demands.push({ channel, accountId });
+    }
+  }
+  return demands;
+};
+
+const reconcileChannelAccountsWithConfig = async (options: {
+  ensureRpcClient: () => Promise<OpenClawConfigRpcClient | null>;
+  configPath: string;
+}): Promise<{ satisfied: boolean; detail: string }> => {
+  let demands: ChannelAccountRuntimeDemand[];
+  try {
+    demands = readEnabledChannelAccountDemands(fs.readFileSync(options.configPath, 'utf8'));
+  } catch (error) {
+    console.warn('[ChannelReconcile] failed to read gateway config for channel demands:', error);
+    return { satisfied: true, detail: 'config unreadable — treated as no channel demand' };
+  }
+  if (demands.length === 0) {
+    return { satisfied: true, detail: 'no enabled channel accounts in config' };
+  }
+
+  const client = await options.ensureRpcClient();
+  if (!client) {
+    return { satisfied: true, detail: 'rpc client unavailable' };
+  }
+
+  let runtimeAccounts = new Map<string, Array<Record<string, unknown>>>();
+  try {
+    const status = await client.request<{ channelAccounts?: Record<string, unknown> }>(
+      'channels.status',
+      // Mirror the imGatewayManager probe shape (params carry probe:false).
+      { probe: false, timeoutMs: 2000 },
+    );
+    const channelAccounts = asChannelPlainRecord(status?.channelAccounts);
+    if (channelAccounts) {
+      for (const [channel, accountsValue] of Object.entries(channelAccounts)) {
+        const snapshots = Array.isArray(accountsValue)
+          ? accountsValue.map((entry) => asChannelPlainRecord(entry)).filter((entry): entry is Record<string, unknown> => Boolean(entry))
+          : [];
+        runtimeAccounts.set(channel, snapshots);
+      }
+    }
+  } catch (error) {
+    console.warn('[ChannelReconcile] channels.status probe failed — keeping no-restart behavior:', error);
+    return { satisfied: true, detail: 'channels.status unavailable' };
+  }
+
+  // 对齐 weixin 侧语义（listStoppedWeixinAccountIds）：running !== true 即视为停。
+  const down = demands.filter((demand) => {
+    const snapshots = runtimeAccounts.get(demand.channel) ?? [];
+    const snapshot = snapshots.find((entry) => entry.accountId === demand.accountId);
+    return !snapshot || snapshot.running !== true;
+  });
+  if (down.length === 0) {
+    return { satisfied: true, detail: 'all enabled channel accounts running' };
+  }
+
+  const failed: string[] = [];
+  for (const demand of down) {
+    try {
+      await client.request('channels.start', {
+        channel: demand.channel,
+        accountId: demand.accountId,
+      });
+      console.log(`[ChannelReconcile] channels.start acked: ${demand.channel}/${demand.accountId}`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      failed.push(`${demand.channel}/${demand.accountId}: ${message}`);
+      console.warn(`[ChannelReconcile] channels.start failed for ${demand.channel}/${demand.accountId}:`, error);
+    }
+  }
+  if (failed.length > 0) {
+    return { satisfied: false, detail: `channels.start failed — ${failed.join('; ')}` };
+  }
+  return {
+    satisfied: true,
+    detail: `started ${down.length} channel account(s): ${down.map((d) => `${d.channel}/${d.accountId}`).join(', ')}`,
+  };
+};
+
+/**
  * Re-attempt the RPC config delivery that a fallback restart was scheduled to
  * work around, using only an already-connected client.
  *
@@ -4064,19 +4266,35 @@ const _syncOpenClawConfigImpl = async (
       convergenceDelivery.mode === OpenClawConfigDeliveryMode.Rpc
       || convergenceDelivery.mode === OpenClawConfigDeliveryMode.Applied
     ) {
+      // 2026-11-09 投递事故补丁：热送达 ack ≠ 通道账号活着。免重启前先对账
+      // channels 运行时（缺的账号 channels.start 补拉，读热应用后的配置）；
+      // 拉不起来才放行硬重启——否则钉钉/微信 cron 投递会静默全灭。
+      const channelReconciliation = await reconcileChannelAccountsWithConfig({
+        ensureRpcClient: async () => (
+          openClawRuntimeAdapter ? openClawRuntimeAdapter.ensureGatewayRpcClient() : null
+        ),
+        configPath: convergenceManager.getConfigPath(),
+      });
+      if (channelReconciliation.satisfied) {
+        console.log(
+          `${D()} ──── NO RESTART, deferred hard-cap restart moot: gateway confirmed on-disk config`
+          + ` (delivery mode=${convergenceDelivery.mode}, channels=${channelReconciliation.detail}). reason=${options.reason}`,
+        );
+        return {
+          success: true,
+          changed: false,
+          status,
+        };
+      }
       console.log(
-        `${D()} ──── NO RESTART, deferred hard-cap restart moot: gateway confirmed on-disk config`
-        + ` (delivery mode=${convergenceDelivery.mode}). reason=${options.reason}`,
+        `${D()} deferred hard-cap: channel accounts not recoverable via hot start`
+        + ` (${channelReconciliation.detail}) — hard restart proceeds. reason=${options.reason}`,
       );
-      return {
-        success: true,
-        changed: false,
-        status,
-      };
+    } else {
+      console.log(
+        `${D()} deferred hard-cap: config delivery mode=${convergenceDelivery.mode} — hard restart proceeds`,
+      );
     }
-    console.log(
-      `${D()} deferred hard-cap: config delivery mode=${convergenceDelivery.mode} — hard restart proceeds`,
-    );
   }
 
   // 有活跃任务时推迟重启，避免打断正在跑的 turn。但 forceRestart（deferred 的
@@ -4790,6 +5008,21 @@ const bindCoworkRuntimeForwarder = (): void => {
         }
       }
       win.webContents.send('cowork:stream:error', { sessionId, error });
+      // 补状态广播（2026-11-10「什么是星枢」定案）：runtime 的 error 出口有 16 处
+      // 只 emit('error') 不 emitSessionStatus —— renderer 左侧任务列表的红叉只认
+      // StreamSessionStatus 事件，不认这条流错误。这里兜底补推一次 error 状态，
+      // 上面那些出口就全部覆盖到了；updateSessionStatus 对已是 error 的行是
+      // no-op（不重排），对运行中的行则当场点亮红叉。放在 stream:error 之后：
+      // renderer 的 onStreamError（showStreamFailure）本身也会写一次 error，
+      // 谁先到都收敛到同一终态。
+      try {
+        win.webContents.send(CoworkIpcChannel.StreamSessionStatus, {
+          sessionId,
+          status: 'error',
+        });
+      } catch (sendError) {
+        console.error('[CoworkRuntime] failed to forward error session status:', sendError);
+      }
     });
   });
 
@@ -4943,12 +5176,42 @@ const getCoworkEngineRouter = () => {
               resolveAgentDefaultWorkingDirectory(agentId) || os.homedir(),
             resolveJobName: jobId => getCronJobService().getJobNameSync(jobId),
             resolveJobDelivery: jobId => getCronJobService().getJobDeliverySync(jobId),
+            // 切换 cron 投递渠道时旧会话被 reclaim 删除 —— 主进程发起的写入要
+            // 自己推 `cowork:sessions:changed`（渲染侧列表唯一的刷新入口），
+            // 否则侧边栏留着死条目、点进去 not found（2026-11-09 现场）。
+            notifySessionsRemoved: (sessionIds: string[]) => {
+              for (const win of BrowserWindow.getAllWindows()) {
+                if (!win.isDestroyed()) {
+                  win.webContents.send(CoworkIpcChannel.SessionsChanged, { sessionIds });
+                }
+              }
+            },
           });
           openClawRuntimeAdapter.setChannelSessionSync(channelSessionSync);
         }
       } catch (error) {
         console.warn('[Main] Failed to set up channel session sync:', error);
       }
+      // 2026-11-10 agent-missing 自动恢复注入：chat.send 被引擎以
+      // `Agent "…" no longer exists in configuration` 拒时（分身配置写盘成功但
+      // 网关 watcher 没拾起 + 硬重启被限速，盘上有内存无 —— 11-09/11-10 两诊断
+      // 包定案），adapter 调这里把盘上 openclaw.json 再走一次 config.set 热投递，
+      // 确认后原参重发一次。与 _syncOpenClawConfigImpl 的热投递同一条通道、
+      // 同一份 readConfigFile（读到的是最新盘上内容）。详见
+      // openclawRuntimeAdapter 里 tryRecoverChatSendAfterAgentMissing 的注释。
+      openClawRuntimeAdapter.setConfigRedeliveryDelegate(() => {
+        const manager = getOpenClawEngineManager();
+        return deliverOpenClawConfigToGateway({
+          reason: 'agent-missing-recovery',
+          gatewayPhase: manager.getStatus().phase,
+          readConfigFile: () => fs.readFileSync(manager.getConfigPath(), 'utf8'),
+          configPath: manager.getConfigPath(),
+          ensureRpcClient: async () => (
+            openClawRuntimeAdapter ? openClawRuntimeAdapter.ensureGatewayRpcClient() : null
+          ),
+          scheduleDeferredRestart: scheduleDeferredGatewayRestart,
+        });
+      });
     }
     coworkEngineRouter = new CoworkEngineRouter({
       getCurrentEngine: resolveCoworkAgentEngine,
@@ -6147,6 +6410,7 @@ const mapPlatformModelRowsToMetadata = (
         ? model.tags.some(tag => String(tag).trim() === '深度思考')
         : undefined,
       contextWindow: readFiniteNumber(model.contextWindow),
+      maxTokens: readFiniteNumber(model.maxTokens),
       costMultiplier: readFiniteNumber(model.priceIndex ?? model.costMultiplier),
       description: pickFirstString(model.description),
       modelType,
@@ -6156,6 +6420,17 @@ const mapPlatformModelRowsToMetadata = (
       group: pickFirstString(model.group),
       sortOrder: readFiniteNumber(model.sortOrder),
       tags: Array.isArray(model.tags) ? model.tags.map(tag => String(tag)) : undefined,
+      // 模型评分（2026-11-09 新增，9 个字段）：null = 未评测，readFiniteNumber
+      // 对 null/非数值返回 undefined —— 刻意走「缺省」而非 0 分语义（对接文档 §4.1）。
+      score: readFiniteNumber(model.score) ?? undefined,
+      scoreAg: readFiniteNumber(model.scoreAg) ?? undefined,
+      scoreCo: readFiniteNumber(model.scoreCo) ?? undefined,
+      scoreRe: readFiniteNumber(model.scoreRe) ?? undefined,
+      scoreMm: readFiniteNumber(model.scoreMm) ?? undefined,
+      scoreKn: readFiniteNumber(model.scoreKn) ?? undefined,
+      scoreMl: readFiniteNumber(model.scoreMl) ?? undefined,
+      scoreIf: readFiniteNumber(model.scoreIf) ?? undefined,
+      scoreMa: readFiniteNumber(model.scoreMa) ?? undefined,
     } as ServerModelMetadataInput);
   }
   return results;
@@ -7515,9 +7790,10 @@ if (!gotTheLock) {
 
   /**
    * 定时任务兜底换模型时，按任务内容判档 —— 复用对话 auto 的同一条分类器
-   * （双模型 race + 规则层）与长任务形态兜底，口径与直连/引擎侧一致：
-   * 分类器优先，判不出来（超时/null）才看长任务形态，仍判不出来交给调用方按
-   * default 档处理。
+   * （双模型 race）与 B4 合并表 decideTurnTier，口径与直连/引擎侧一致。
+   * Cron 轮没有会话台账，L1 层不参与（l1TierFloor 恒 null）。undecided
+   * （分类器失败 × 非长任务形态）映射回 null —— 「没判出来」交调用方按
+   * 原策略（planCronModelFallback 的同档优先链）处理，不是 default 的判决。
    */
   const resolveCronPromptTier = async (prompt: string): Promise<'strong' | 'default' | null> => {
     const trimmed = prompt.trim();
@@ -7617,6 +7893,12 @@ if (!gotTheLock) {
       currentModelRejectedUpstream: isUpstreamModelRejectionError(task?.state?.lastError, {
         preDeductionShortOfBalance:
           peekRecentOpenClawTokenProxyQuotaError()?.preDeductionShortOfBalance === true,
+        // 上游把这个模型的 endpoint 关了（2026-11-05 诊断包 058d3126）：模型条目
+        // 照样在目录里（列表接口与推理网关两条链路），被关的只是这一档的入口。
+        // 不传这条，本决议会判成 retry-current —— 刷新目录再拿同一个模型重跑，
+        // 必然再撞同一个 400（客户机 15:00/15:15/15:30 三轮实证）。判据见
+        // isUpstreamModelRejectionError 的 endpointClosed 分支。
+        endpointClosed: !!peekFreshOpenClawTokenProxyEndpointClosedError(),
       }),
       // 上下文溢出与上面那条同一种「目录说它还在，但重跑救不了」：见
       // planCronModelFallback 里这个参数的注释。
@@ -10315,6 +10597,7 @@ if (!gotTheLock) {
             ? model.tags.some(tag => String(tag).trim() === '深度思考')
             : undefined,
           contextWindow: readFiniteNumber(model.contextWindow),
+          maxTokens: readFiniteNumber(model.maxTokens),
           costMultiplier: readFiniteNumber(model.priceIndex ?? model.costMultiplier),
           description: pickFirstString(model.description),
           modelType,
@@ -11307,13 +11590,19 @@ if (!gotTheLock) {
   // 技能自进化（进化工坊）：转发引擎的 skills.proposals.*，见 ipcHandlers/skills/workshop.ts
   registerSkillWorkshopHandlers({
     getOpenClawRuntimeAdapter: () => openClawRuntimeAdapter,
-    getSettings: () => ({
-      autonomousEnabled: getCoworkStore().getConfig().skillWorkshopAutonomousEnabled,
-      scanIntervalDays: getCoworkStore().getConfig().skillWorkshopScanIntervalDays,
-      // 「上一次关闭自主进化的时刻」（2026-10-31 调试面板用）。只读，不在下面 saveSettings
-      // 的白名单里——它由 coworkStore.setConfig 在开关「开 → 关」那一刻自己写。
-      lastDisabledAt: getCoworkStore().getConfig().skillWorkshopLastDisabledAt,
-    }),
+    // 【2026-11-07】只调一次 `getConfig()`：原写法三个字段各调一次，三次独立查询之间
+    // 配置可能被别的路径改写，一次响应里三个字段就有来自不同快照的可能（真机上表现为
+    // 「开关是开的、周期却是关态下的旧值」这类自相矛盾的组合）。
+    getSettings: () => {
+      const cfg = getCoworkStore().getConfig();
+      return {
+        autonomousEnabled: cfg.skillWorkshopAutonomousEnabled,
+        scanIntervalDays: cfg.skillWorkshopScanIntervalDays,
+        // 「上一次关闭自主进化的时刻」（2026-10-31 调试面板用）。只读，不在下面 saveSettings
+        // 的白名单里——它由 coworkStore.setConfig 在开关「开 → 关」那一刻自己写。
+        lastDisabledAt: cfg.skillWorkshopLastDisabledAt,
+      };
+    },
     saveSettings: (patch) => {
       if (patch.autonomousEnabled !== undefined) {
         getCoworkStore().setConfig({ skillWorkshopAutonomousEnabled: patch.autonomousEnabled });
@@ -12376,31 +12665,10 @@ if (!gotTheLock) {
           })
           .catch(error => {
             console.error('[Cowork] session error:', error);
-            try {
-              const existing = coworkStoreInstance.getSession(session.id);
-              const errorMessage = error instanceof Error ? error.message : String(error);
-              // 「上一轮还在跑」单独开路，不走下面那条 `status === 'error'` 短路：
-              // 那会把通知整条吞掉，renderer 的 handleStillRunningRejection 永远收不到，
-              // 用户点了重试却毫无反应（判据与理由见 isSessionStillRunningErrorMessage）。
-              if (isSessionStillRunningErrorMessage(errorMessage)) {
-                sendCoworkStreamErrorEvent(session.id, errorMessage);
-                return;
-              }
-              if (existing?.status === 'error') return;
-              const windows = BrowserWindow.getAllWindows();
-              windows.forEach(win => {
-                if (win.isDestroyed()) return;
-                win.webContents.send('cowork:stream:error', {
-                  sessionId: session.id,
-                  error: errorMessage,
-                });
-              });
-            } catch (handlerError) {
-              console.error(
-                '[Cowork] failed to send error notification to renderer:',
-                handlerError,
-              );
-            }
+            // 统一收尾（2026-11-30 根治）：pre-engine 阶段失败（网关客户端连接
+            // 超时等）原本只广播不落库，会话在 DB 里永远 running。判据、去重与
+            // 广播顺序的完整理由见 settleCoworkTurnFailure 的注释块。
+            settleCoworkTurnFailure(session.id, error);
           });
 
         const sessionWithMessages = coworkStoreInstance.getSession(session.id) || {
@@ -12717,29 +12985,9 @@ if (sessionAgentId !== 'main') {
             })
             .catch(error => {
               console.error('[Cowork] continue error:', error);
-              try {
-                const existing = getCoworkStore().getSession(options.sessionId);
-                const errorMessage = error instanceof Error ? error.message : String(error);
-                // 同主链路：still-running 单独开路（理由见 isSessionStillRunningErrorMessage）。
-                if (isSessionStillRunningErrorMessage(errorMessage)) {
-                  sendCoworkStreamErrorEvent(options.sessionId, errorMessage);
-                  return;
-                }
-                if (existing?.status === 'error') return;
-                const windows = BrowserWindow.getAllWindows();
-                windows.forEach(win => {
-                  if (win.isDestroyed()) return;
-                  win.webContents.send('cowork:stream:error', {
-                    sessionId: options.sessionId,
-                    error: errorMessage,
-                  });
-                });
-              } catch (handlerError) {
-                console.error(
-                  '[Cowork] failed to send error notification to renderer:',
-                  handlerError,
-                );
-              }
+              // 统一收尾（2026-11-30 根治）：与 startSession 同一条缺口——此前
+              // 只广播不落库。理由见 settleCoworkTurnFailure 的注释块。
+              settleCoworkTurnFailure(options.sessionId, error);
             });
           const gatedSession = coworkStoreInstance.getSession(options.sessionId);
           return { success: true, session: gatedSession };
@@ -12895,103 +13143,13 @@ if (sessionAgentId !== 'main') {
           })
           .catch(error => {
             console.error('[Cowork] continue error:', error);
-            try {
-              const coworkStore = getCoworkStore();
-              const existing = coworkStore.getSession(options.sessionId);
-              const errorMessage = error instanceof Error ? error.message : String(error);
-              // ⚠️ 「上一轮还在跑」必须单独开路，**不能**落到下面的失败去重里：
-              // 它说的不是「这一轮失败了」，而是「这次发送根本没发出去」。落进去的
-              // 后果是整段被静默吞掉（`existing.status === 'error'` + 尾条可见错误
-              // 直接 return），renderer 的 handleStillRunningRejection 根本没机会弹
-              // 「当前任务还在运行，请稍候」—— 2026-10-13 客户机实证：用户连点几次
-              // 重试，界面上一点动静都没有。也**不能**在这里置 error / 落库：本轮并
-              // 没有失败，置 error 会把正在跑的那一轮的终态一起抹掉。
-              if (isSessionStillRunningErrorMessage(errorMessage)) {
-                sendCoworkStreamErrorEvent(options.sessionId, errorMessage);
-                return;
-              }
-              // 短路有两个条件，都在下面（`status === 'error'` 只是**必要**条件，不是
-              // 判据本身）：① 尾部挂着一条可见错误 —— 这一轮的失败已经有人讲过了；
-              // ② 最近 5 条里有**同文案**的 system 错误 —— 理由见下面那段长注释。
-              // 光看 status 就把错误吞掉是不行的：settle 会把 running 抹成
-              // completed、随后 loadSession 重整，store 里完全可能既没有可见错误、
-              // 又停在一个终态上（2026-09-27 用户实证），那种必须把错误补落下来。
-              const tailMessage = existing?.messages?.[existing.messages.length - 1];
-              const tailIsVisibleError = Boolean(
-                tailMessage
-                && (tailMessage.metadata?.isError === true || tailMessage.metadata?.error),
-              );
-              // ⚠️ 2026-10-10 实证（诊断包 b8c1ad37，1.0.1）：**只看尾条挡不住真正的对手**，
-              // 必须再比一次最近几条的文案。
-              //
-              // 对手是 handleChatError —— 它在「同文案的错误已经挂在那儿」时只
-              // updateMessage 补技术详情、**不新增**（去重见 openclawRuntimeAdapter
-              // 的 alreadySurfaced 分支），却照样走到结尾的 rejectTurn，于是这个 catch
-              // 必然被调到。而两次失败之间**总会插进一条 assistant 消息**（用户点重试 →
-              // 引擎先吐 thinking 流 → 又撞上限）：实机的排列是
-              //   seq 127 system 错误 #1 / 128 user 重试 / 129 assistant thinking / 130 …
-              // 尾条永远是那条 thinking，`tailIsVisibleError` 必然落空，于是白落一条。
-              //
-              // 白落这条的代价不止是多一行字：它手里只有 Error.message 一个字符串，
-              // **没有 stopReason、没有 errorDetail**，renderer 的错误条
-              //（resolveActiveCoworkError）因此永远认不出它 —— 用户看到的是对话里
-              // 裸露一段报错文字、底部再补一行「任务执行失败」，而真正的错误条还停在
-              // 上一轮的判词上。这就是用户报的「点了重试，底下出现两个报错信息」。
-              //
-              // 口径与另外两个错误出口对齐（surfaceCronRunFailureMessage 与
-              // handleChatError 都是「最近 5 条里找同文案的 system 行」，两处注释都在讲
-              // 这个教训）：**比 content，不比「有没有错误」**。只看有没有错误会把
-              //「旧错误条还挂着时、新一轮用另一个原因失败」误吞成静默 —— 那不是去重，
-              // 是漏报。
-              if (existing?.status === 'error') {
-                if (tailIsVisibleError) return;
-                const duplicateError = coworkStore
-                  .getRecentSessionMessages(options.sessionId, 5)
-                  .some(message => message.type === 'system'
-                    && message.content.trim() === errorMessage.trim());
-                if (duplicateError) return;
-              }
-              // 状态先落定，消息再补。状态是错误条与 settle 的唯一判据：只要它是
-              // error，这一轮就不会被写成 completed；万一 addMessage 失败，也只是
-              // 少一条文字，不能让会话又回到 running 被抹掉。
-              coworkStore.updateSession(options.sessionId, { status: 'error' });
-              // 后台 turn 失败必须在 store 里留下痕迹。旧行为只给 renderer 发一个
-              // 瞬态事件：会话一旦被重整（loadSession、ChannelSync settle）它就没了，
-              // 界面上只剩一条没人回的用户消息 —— 用户看到的是「任务突然停了，
-              // 既没有结果也没有报错」。2026-09-27 用户实证：定时任务重试撞上网关
-              // 重启窗口（code 1012 service restart），sessions.patch 失败从这个
-              // catch 抛出，随后这一轮被 settle 成 completed，输入框上方的错误条
-              // （resolveActiveCoworkError）永远拿不到它。
-              const errorMsg = coworkStore.addMessage(options.sessionId, {
-                type: 'system',
-                content: errorMessage,
-                metadata: { error: errorMessage, isError: true },
-              });
-              const windows = BrowserWindow.getAllWindows();
-              windows.forEach(win => {
-                if (win.isDestroyed()) return;
-                // 先把刚落库的那条推给 renderer：它进来之后 showStreamFailure 的
-                // hasRecentMatchingErrorMessage 会命中同一条，不会在对话里再补一份。
-                win.webContents.send('cowork:stream:message', {
-                  sessionId: options.sessionId,
-                  message: errorMsg,
-                });
-                win.webContents.send('cowork:stream:error', {
-                  sessionId: options.sessionId,
-                  error: errorMessage,
-                  // 这条错已经被主进程落库、并且随上面那条 stream:message 一起推给
-                  // renderer 了。带上这个标记，renderer 只做收尾（停 activity、置
-                  // error、结束流式），绝不再自己补一条 —— 同一次失败在对话里只能有
-                  // 一条报错。二选一由这个事实决定，不靠两边文案比对去重碰运气。
-                  persisted: true,
-                });
-              });
-            } catch (handlerError) {
-              console.error(
-                '[Cowork] failed to send error notification to renderer:',
-                handlerError,
-              );
-            }
+            // 本函数是这段收尾逻辑的原始出处（2026-09-27 / 2026-10-10 / 2026-10-13
+            // 三次实证的全部判据与去重口径）。2026-11-30 根治「标准报价」时把它
+            // 抽成 settleCoworkTurnFailure 统一三处 IPC catch —— 完整理由见该函数
+            // 的注释块；此处的行为与抽取前逐字等价（含同文案去重双条件），仅新增
+            // StreamSessionStatus 兜底广播（对齐 runtime.on('error') 的 2026-11-10
+            // 定案：左侧红叉只认这个事件）。
+            settleCoworkTurnFailure(options.sessionId, error);
           });
 
         const session = getCoworkStore().getSession(options.sessionId);
@@ -13118,8 +13276,12 @@ if (sessionAgentId !== 'main') {
     }): { modelRef: string; modelId: string } => {
       const modelRef = resolveCoworkRunModelRef(options);
       const serverModels = getAllServerModelMetadata();
-      const primary = serverModels.find(model => model.isDefaultText === 1)?.modelId
-        || serverModels[0]?.modelId
+      // primary 是 direct 通道的 auto 兜底模型（引擎接管前的流式通道），必须跳过
+      // 手选专用模型（xjyh-ds-flash：自部署、容量有限，进了 auto 兜底会被打满 ——
+      // 2026-11-09 用户需求「不要进入 auto 模型了，要使用的话让用户手动选」）。
+      // 三级顺延：isDefaultText 的非手选专用 → 清单首个非手选专用 → 静态兜底 id。
+      const primary = serverModels.find(model => model.isDefaultText === 1 && !isAutoFailoverManualOnlyModel(model.modelId))?.modelId
+        || serverModels.find(model => !isAutoFailoverManualOnlyModel(model.modelId))?.modelId
         || 'qwen3.6-flash';
       const slashAt = modelRef.lastIndexOf('/');
       const modelId = (slashAt >= 0 ? modelRef.slice(slashAt + 1) : modelRef).trim() || primary;
@@ -13272,10 +13434,12 @@ if (sessionAgentId !== 'main') {
       let l2ShadowTraceSettled = false;
       if (classifyEnabled && !manualModelSelection) {
         // Step 4 rule layer (0913 decision ⑤): deterministic classes skip
-        // the model call. Anaphora inheritance restores the session's ledger
-        // verdict — the non-null classification when one exists, otherwise
-        // the latest row's effective tier (2026-09-16, engine-side parity);
-        // the ledger read only runs for anaphora-shaped prompts.
+        // the model call. B1（2026-11-05，与引擎侧同构）：旧短指代族 + 宽承接族
+        // （「照刚才的方法再来一份」—— 0923 事故句式）继承台账最新**合法分类**
+        // （维度上下文）与**有效档位下限**（0916：nullFallback→strong 的长任务
+        // 「继续」保持 strong）。台账读只对接承形态的 prompt 收费。
+        // tier-only 继承轮 classification 留 null（不再伪造 'inherited:strong'），
+        // 档位语义由 classifyL1Floor 承载。
         const anaphoraLedgerVerdict = isShortAnaphoraShaped(prompt)
           ? readLastRoutingVerdictBySession(sessionId)
           : null;
@@ -13283,9 +13447,6 @@ if (sessionAgentId !== 'main') {
           prompt,
           inheritedClassification: anaphoraLedgerVerdict?.classification ?? null,
           inheritedTier: anaphoraLedgerVerdict?.tier ?? null,
-          latestTs: anaphoraLedgerVerdict?.latestTs ?? null,
-          latestPrompt: anaphoraLedgerVerdict?.latestPrompt ?? null,
-          nowMs: Date.now(),
           // B5 补口：继承来源（latest-turn vs 更早轮）透传进 ruleHit → 台账 l1HistorySource。
           inheritedClassificationSource: anaphoraLedgerVerdict?.classificationSource ?? null,
         });
@@ -13485,7 +13646,7 @@ if (sessionAgentId !== 'main') {
       // tierEffective 必须据此写 'medium' —— 池内模型可能恰好在 strong 链上
       // （glm-5.1），按名字反查会把这轮误记成「申请 default 却升成 strong」。
       let directMediumRouteApplied = false;
-      let directRouteVia: 'direct-route' | 'null-fallback' | 'long-task-shape' | 'l1-tier-floor' = 'direct-route';
+      let directRouteVia: 'direct-route' | 'null-fallback' | 'long-task-shape' | 'l1-inherited' = 'direct-route';
       // B3：L3 判决要写进台账，而台账写入在升档块之外，所以声明提到块外；
       // 升档块没跑（手选模型 / 路由关闭）时保持 null，不写 L3 字段。
       let directL3Decision: ReturnType<typeof decideL3> | null = null;
@@ -13543,7 +13704,6 @@ if (sessionAgentId !== 'main') {
           l1TierFloor: classifyRuleHit?.tierFloor ?? null,
           l3Strong: longTaskShapeHit,
           inherited: nullInheritedVerdict,
-          nowMs: Date.now(),
         });
         const nullTierFallback = tierDecision.source === 'l3_null_protection'
           || tierDecision.source === 'null_inherited_tier';
@@ -13609,8 +13769,9 @@ if (sessionAgentId !== 'main') {
             : (directDimension === 'general' ? ' dim=general(链序)' : ' dim=none');
           console.log(
             `[CoworkDirect] route #${requestId} session=${sessionId} ` +
-            `${wantsStrongTier ? classification?.complexity : 'null'}${nullTierFallback ? ' nullFallback→strong' : ''}` +
-            (longTaskShapeHit && !wantsStrongTier ? ` hardRule=${directRouteVia}` : '') +
+            `tier=${tierDecision.tier} src=${tierDecision.source}` +
+            (longTaskShapeHit ? ' longTaskShape=hit' : '') +
+            (tierDecision.tier === 'undecided' ? ' undecided' : '') +
             ` → strong tier ${strongTierModel}` +
             directDimensionTrace,
           );
@@ -15857,6 +16018,19 @@ if (sessionAgentId !== 'main') {
 
   initCronJobServiceManager({
     getOpenClawRuntimeAdapter: () => openClawRuntimeAdapter,
+    // [S2b/P-04] 换模型台账（modelSwitchLedger 的 kv 存储，sqliteStore 的 kv 表）。
+    // 2026-11-06 报障现场实测：此前装配漏了这一项，CronJobService 构造函数把它兜成
+    // 恒 null —— run-preflight 两次自动换模型全部 "switch record lost"，任务详情无
+    // 持久痕迹，原模型恢复后也永远换不回（restoreAutoSwitchedModel 无据可依）。
+    // 惰性求值：换模型发生在运行期，store 那时早已初始化；万一早于 initStore 的
+    // 极端竞态，兜成 null 走既有「台账不可用」告警，不让异常炸穿轮询链。
+    getLedgerDb: () => {
+      try {
+        return getStore().getDatabase();
+      } catch {
+        return null;
+      }
+    },
     onModelUnavailableFailure: handleCronModelUnavailableFailure,
     onRunPreflightModelCheck: handleCronRunPreflightModelCheck,
     /**
@@ -15896,6 +16070,17 @@ if (sessionAgentId !== 'main') {
      */
     onTimeoutRetriesExhausted: ({ jobId }) => {
       openClawRuntimeAdapter.surfaceCronTimeoutRetriesExhausted(jobId);
+    },
+    /**
+     * [2026-11-09] 重启后丢播报对账：应用退出/重启打断的那轮 cron run，失败事件
+     * 由引擎 startup repair 在 bootstrap 阶段 emit —— 早于 ws 握手，跨重启必丢。
+     * job.state 拉得到（详情页/运行历史有失败行），会话转录推不到。这里把
+     * 轮询观察到的该类失败交给 adapter 对账补落条（五层幂等闸，见
+     * reconcileUnsurfacedInterruptedCronRun 的注释）。同步、不许抛（与限流那条
+     * 同纪律，钩子侧自己已兜异常）。
+     */
+    onInterruptedRunUnsurfaced: ({ jobId, lastRunAtMs }) => {
+      openClawRuntimeAdapter.reconcileUnsurfacedInterruptedCronRun(jobId, lastRunAtMs);
     },
     // 列表的本地快照（2026-09-27）：引擎冷启要 20~30s，这段时间定时任务页只能显示
     // 「服务正在启动...」，而用户对这块的预期是"打开就有"。存一份上次读到的列表，
@@ -15992,6 +16177,15 @@ if (sessionAgentId !== 'main') {
     ensureCronTaskModelRunnable: async (jobId: string) => {
       const result = await applyCronModelFallback({ jobId, fallbackModelRef: '' });
       return { switchedTo: result.action === 'switched' ? result.modelRef : null };
+    },
+    // 微信换绑对账：读引擎 state 的 openclaw-weixin 账号索引（见 handlers 的
+    // repairWeixinReboundDeliveryAccount——2026-11-09 换绑后 cron 投递全灭的根因）。
+    getOpenClawEngineStateDir: () => {
+      try {
+        return getOpenClawEngineManager().getStateDir();
+      } catch {
+        return null;
+      }
     },
   };
   registerScheduledTaskHandlers(scheduledTaskHandlerDeps);
@@ -17723,7 +17917,10 @@ if (sessionAgentId !== 'main') {
     },
     getCacheDirectory: () => path.join(app.getPath('userData'), 'library', 'thumbnails'),
     isBlankBuffer: isBlankPngBuffer,
-    maxConcurrency: 3,
+    // 2026-11-05 由 3 收到 1：每张缩略图要把整个源文件读进主进程、base64 后塞进
+    // 隐藏窗口渲染（上限 64MB），3 路并发在大数据量机器上足以把主进程占死
+    // （「我的文件」整窗卡死）。串行化后单张转换不变慢，只是排队。
+    maxConcurrency: 1,
   });
 
   ipcMain.handle(
@@ -19554,6 +19751,14 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     profiler.measure('app.whenReady');
     console.log('[Main] initApp: app is ready');
 
+    // 注入意图路由的评分目录（2026-11-09 评分/队列动态化）：intentModelRouting
+    // 的维度分/综合分与 coworkAutoFailover 的动态候选链都从这里惰性读取
+    // getAllServerModelMetadata()（serverModelMetadataCache 的镜像）。getter 是
+    // 惰性的：登录拉取与 ws model-list-update 触发的缓存刷新对下一次读取即时
+    // 可见，不需要失效通知。注入要赶在任何一轮对话/定时任务之前 —— 放在
+    // app.whenReady 后第一段就是这个原因。
+    setModelRoutingCatalogProvider(() => getAllServerModelMetadata());
+
     // DingTalk scan token survives restarts (2026-09-11): the 30-day refresh
     // window decides aliveness, not app lifetime. Nothing to clear here — see
     // the matching comment in runAppCleanup.
@@ -19805,6 +20010,11 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
         },
         getClientVersion: () => app.getVersion(),
         getServerModels: () => getAllServerModelMetadata().map(model => ({ modelId: model.modelId })),
+        // 上游 4xx 时把原样发出的请求体落到 app 日志目录（随诊断包 logs/app/ 出门）。
+        // 2026-11-09/10 kimi-k2.5 thinking_budget 注入之争：客户端从不落完整请求体，
+        // 「我们发出去的 body 里有没有某字段」拿不出原文。只能靠事后再复现一遍——
+        // 每次都是重新拼的 body，说服力打折。从现在起 4xx 的原文自动留档。
+        getRequestDumpDir: () => path.dirname(getLogFilePath()),
         onUnexpectedClose: () => {
           if (isQuitting) return;
           console.warn('[OpenClawTokenProxy] recovering after an unexpected stop.');

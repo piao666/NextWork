@@ -43,7 +43,7 @@ describe('quick action typography', () => {
     }));
 
     expect(html).toContain('text-sm font-[600] text-foreground');
-    expect(html).toContain('text-[13px] font-[400] text-secondary');
+    expect(html).toContain('text-[13px] font-[400] text-[#868686] dark:text-secondary');
     expect(html).not.toContain('font-normal');
     expect(html).not.toMatch(/font-(medium|semibold|bold)/);
   });

@@ -586,12 +586,10 @@ describe("skill experience review prompt", () => {
 
     expect(prompt).toBe(build(usedSkills));
     const receipt = prompt.slice(
-      prompt.indexOf("Skills actually used in this trajectory"),
+      prompt.indexOf("Skills READ this turn"),
       prompt.indexOf("\n\nWritable skills:"),
     );
-    expect(receipt).toContain(
-      "Skills actually used in this trajectory (authoritative runtime receipt):",
-    );
+    expect(receipt).toContain("Skills READ this turn (candidate set — reads are not usage):");
     expect(receipt.length).toBeLessThanOrEqual(2_000);
     expect(receipt).toContain("- skill-000-");
     expect(receipt).toContain("more used skills omitted");

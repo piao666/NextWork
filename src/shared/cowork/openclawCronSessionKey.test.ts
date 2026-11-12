@@ -1,9 +1,24 @@
 import { expect, test } from 'vitest';
 
 import {
+  extractOpenClawCronRunIdFromSessionKey,
   isOpenClawCronSessionKey,
   parseOpenClawCronSessionKey,
+  resolveOpenClawCronRunHistoryKey,
 } from './openclawCronSessionKey';
+
+// 2026-11-09 b5cf3031 报障：run 行的 runId 在引擎台账自动轮恒缺席，弹窗切片
+// 的一级锚定改从 sessionKey 的 run 段提取 —— 它与消息 metadata 里
+// openclawCronRunSessionKey 的 run 段是同一个 UUID。
+test('extractOpenClawCronRunIdFromSessionKey pulls the run segment, job keys return null', () => {
+  expect(extractOpenClawCronRunIdFromSessionKey('agent:main:cron:job-a:run:33a69ee7'))
+    .toBe('33a69ee7');
+  expect(extractOpenClawCronRunIdFromSessionKey('cron:job-a')).toBeNull();
+  expect(extractOpenClawCronRunIdFromSessionKey('agent:main:cron:job-a')).toBeNull();
+  // 非 cron key 一律 null。
+  expect(extractOpenClawCronRunIdFromSessionKey('agent:main:main')).toBeNull();
+  expect(extractOpenClawCronRunIdFromSessionKey('')).toBeNull();
+});
 
 test('parseOpenClawCronSessionKey normalizes supported scheduled task session keys', () => {
   expect(parseOpenClawCronSessionKey('cron:daily-monitor')).toEqual({
@@ -61,4 +76,26 @@ test('parseOpenClawCronSessionKey rejects non-cron and malformed keys', () => {
     expect(parseOpenClawCronSessionKey(sessionKey)).toBeNull();
     expect(isOpenClawCronSessionKey(sessionKey)).toBe(false);
   });
+});
+
+// 2026-11-09 e3f78708 定案：run 级 key 的显式 run 段必须优先于 chat.history
+// 返回的 sessionId —— gateway 对 base alias 的解析会漂到同 job 下的别的轮
+// （实测整个 job 每轮都拿到同一个僵死 run sessionId），一旦让它覆盖显式
+// run 段，每轮算出同一个 runHistoryKey，跨轮对账把本地库大面积写花。
+test('resolveOpenClawCronRunHistoryKey prefers the explicit run segment over history sessionId', () => {
+  const runKey = 'agent:main:cron:job-a:run:run-this-round';
+  // history.sessionId 指向别的轮（僵死轮）—— 必须被显式 run 段否决。
+  expect(resolveOpenClawCronRunHistoryKey(runKey, 'stale-run-id'))
+    .toBe('cron:job-a:run:run-this-round');
+  expect(resolveOpenClawCronRunHistoryKey(runKey, undefined))
+    .toBe('cron:job-a:run:run-this-round');
+});
+
+test('resolveOpenClawCronRunHistoryKey falls back to history sessionId for job-level keys', () => {
+  // job 级 key（无 run 段）才是 historySessionId 兜底的原设计场景：
+  // base alias 推进后游标跟着新 sessionId 走，不丢记录。
+  expect(resolveOpenClawCronRunHistoryKey('agent:main:cron:job-a', 'sess-1'))
+    .toBe('cron:job-a:run:sess-1');
+  expect(resolveOpenClawCronRunHistoryKey('cron:job-a', ''))
+    .toBeNull();
 });

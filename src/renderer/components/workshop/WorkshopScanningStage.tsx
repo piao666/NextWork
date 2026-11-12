@@ -137,7 +137,7 @@ export function WorkshopScanningStage() {
                改成挂 `workshop-scan-caption-card` 这个钩子、由 `index.css` 在 `classic-dark` 下覆盖。
                理由是那两条 Tailwind 任意值类（`bg-white` / `shadow-[…]`）特异性都是 0,1,0，
                而深色规则是 0,2,0，能压住 —— 跟工坊其它深色适配同一个路子，组件不读主题 state。 */}
-        <div className="workshop-scan-caption-card mb-6 flex h-9 w-[264px] max-w-full shrink-0 flex-col items-center justify-center rounded-lg bg-white px-3 py-2 shadow-[0px_2px_12px_0px_rgba(108,100,252,0.1)]">
+        <div className="workshop-scan-caption-card mb-6 flex min-h-9 w-max max-w-full shrink-0 flex-col items-center justify-center rounded-lg bg-white px-3 py-2 shadow-[0px_2px_12px_0px_rgba(108,100,252,0.1)]">
           {/* `key` 换值即重新挂载，靠 index.css 的淡入动画做切换过渡。
               字体规格是产品给的：PingFang SC / 12px / 400 / 20px / **`text-align: justify`**
               / 字距 0 / 颜色 **#4239D4**。
@@ -147,7 +147,7 @@ export function WorkshopScanningStage() {
               `truncate` 兜底：最长那句在 240px 可用宽里压线，宁可省略也别顶出卡片。 */}
           <span
             key={captionIndex}
-            className="workshop-scan-caption w-full truncate text-justify text-[12px] font-normal leading-5 tracking-normal text-[#4239D4]"
+            className="workshop-scan-caption text-center text-[12px] font-normal leading-5 tracking-normal text-[#4239D4]"
           >
             {SCAN_CAPTIONS[captionIndex]}
           </span>

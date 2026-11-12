@@ -185,6 +185,9 @@ const getSafeCommandTargets = (command: string): string[] => {
     .split(/\s+/)
     .filter(token => token && !token.startsWith('-'));
   const candidates = [...quoted, ...tokens]
+    // 含通配符（find/mdfind 的 glob）与含重定向符（2>/dev/null）的 token 不是路径目标，
+    // 当 target 会摘出「查看 *」这类占位符（2026-11-06 测试公司内部模型会话实锤）。
+    .filter(token => !/[*?]/.test(token) && !token.includes('>') && !token.includes('<'))
     .filter(token => !token.includes('=') && !token.startsWith('$') && !/^https?:\/\//i.test(token))
     .filter(token => /[\\/]|\.[a-z0-9]{1,12}$/i.test(token))
     .map(token => truncatePreview(getFileBasename(token.replace(/[;,)]$/, '')), 64));
@@ -284,6 +287,16 @@ export const getToolActivityText = (
 
   if (normalized === 'read' || normalized === 'readfile' || normalized === 'notebookread') {
     return getSemanticStepText('view', target, state);
+  }
+  // view_image 是看图，走 view 语义别裸吐英文工具名（2026-11-06 会话里两行
+  // 「已完成 view_image」直排）。target 取 path/paths 首项的文件名。
+  if (normalized === 'viewimage') {
+    const paths = toolInput?.paths;
+    const imageTarget = (toolInput ? getToolInputString(toolInput, ['path', 'imagePath', 'file']) : null)
+      ?? (Array.isArray(paths) && typeof paths[0] === 'string'
+        ? paths[0] as string
+        : null);
+    return getSemanticStepText('view', imageTarget ? getFileBasename(imageTarget) : null, state);
   } else if (normalized === 'write' || normalized === 'writefile') {
     return getSemanticStepText('create', target, state);
   } else if (normalized === 'edit' || normalized === 'editfile' || normalized === 'multiedit') {
@@ -361,6 +374,9 @@ export const getActivityStageStatusText = (
 ): string | null => {
   if (stage === CoworkActivityStage.Completed) return i18nService.t('coworkActivityCompleted');
   if (stage === CoworkActivityStage.Failed) return i18nService.t('coworkActivityFailed');
+  // 公共重试状态（2026-11-06）：主进程自愈排定时广播的 stage，文案与
+  // RuntimeActivityTimeline 的 retrying 转圈行同款（coworkActivityRetrying）。
+  if (stage === CoworkActivityStage.Retrying) return i18nService.t('coworkActivityRetrying');
   const suffix = completed ? 'Completed' : '';
   switch (stage) {
     case CoworkActivityStage.PreparingRequest:
@@ -1132,6 +1148,50 @@ export const isScheduledTaskTurnStart = (message: CoworkMessage | null | undefin
   isSurfacedCronPrompt(message ?? undefined) || isEngineCronRunPrompt(message ?? undefined);
 
 /**
+ * 定时任务轮的「思考段」是不是被回灌清单支配的誊抄段（仅展示层过滤，不动落库）。
+ *
+ * 背景（2026-11-05 修复 + 2026-11-09 fengyan 机复发定案）：cron 回灌块为防重复把
+ * 「已发过的内容」整份注入 user 消息，引擎侧 FOOTER 禁令已扩到思考过程
+ * （b70b46879「也不要在思考过程里逐条誊抄」），但 qwen3.6-plus 实测拿到明确禁令
+ * 仍在 thinking 里整段重抄清单（e72ac228 轮 5 段思考有 3 段誊抄，措辞各不相同，
+ * 逐字比对排除投递层重复）。软约束对它失效，展示侧兜底成了唯一防线。
+ *
+ * 形态判据（对**原始** thinking 文本算，不翻译后算）：
+ * - 编号行 = `1. xxx` / `2、xxx` 这类 ≤2 位数序号打头的短行；
+ * - 路径一（占比）：非空行里编号行占比 ≥ 40% 且编号行 ≥ 3 行 → 判为誊抄段。
+ *   誊抄段的主体就是清单本身（实测 seq 10/13/18 三段占比 70%+），阈值收得
+ *   宁漏勿误：正常思考里偶尔列个两三条要点（如「方案 A/B」枚举）不会中招。
+ * - 路径二（引导句，2026-11-10 补）：段内出现「已发送过的内容（避免重复）：」
+ *   这类**清单引导句**且其后跟 ≥3 行编号行 → 也判誊抄段，不看占比。zskjyxgs 机
+ *   15:20 轮实证（e3f78708）：第 4 段把 5 条已发清单誊抄后**混排**了 12 行新搜索
+ *   结果，编号行占比被稀释到 29%，路径一漏判——但「已发送过的内容（避免重复）：」
+ *   引导句在，誊抄动作的指纹比占比更稳。qwen 中英措辞都收（`Previously covered`
+ *   / `Already sent` 等，1109 fengyan 机实录）。仍限 cron 轮，普通会话列要点不中招。
+ */
+const NUMBERED_LINE_RE = /^\s*\d{1,2}[.、)）]\s*\S/;
+
+/** 清单引导句：模型重抄回灌清单前的自报家门。中英常见措辞都收，宁漏勿滥。 */
+const RESTATEMENT_CUE_RE =
+  /已发送过的|已发送的|已发过的|避免重复|已涵盖|已推送过|previously\s+(?:covered|sent|recommended|shared)|already\s+sent|already\s+covered|sent\s+before|avoid\s+repeat/i;
+
+export const isCronThinkingRestatementSegment = (text: string | null | undefined): boolean => {
+  if (!text) return false;
+  const lines = text.split('\n').map(line => line.trim()).filter(line => line !== '');
+  if (lines.length === 0) return false;
+  let numbered = 0;
+  for (const line of lines) {
+    if (NUMBERED_LINE_RE.test(line)) numbered += 1;
+  }
+  if (numbered < 3) return false;
+  if (numbered / lines.length >= 0.4) return true;
+  return RESTATEMENT_CUE_RE.test(text);
+};
+
+/** 该轮是不是定时任务轮（思考誊抄过滤只对 cron 轮开，普通会话思考照常展示）。 */
+export const isScheduledTaskTurn = (turn: ConversationTurn | null | undefined): boolean =>
+  Boolean(turn?.userMessage) && isScheduledTaskTurnStart(turn?.userMessage ?? undefined);
+
+/**
  * 相邻的「同一轮定时任务 run」user 消息去重（仅展示层，不改落库数据）。
  *
  * 同一轮 run 会在会话里并排留下两条 user 消息：app 在 run 一开始就把任务提示词
@@ -1175,6 +1235,120 @@ export const dropDuplicateCronRunPrompts = (messages: CoworkMessage[]): CoworkMe
   }
 
   return kept;
+};
+
+/**
+ * 「定时任务那一轮」的唤醒 user 消息：app 在 run 开始时表面的（pendingScheduledTaskRun）
+ * 或引擎回灌的（带 openclawCronRunSessionKey），都算。返回它的 run key
+ * （`cron:<jobId>:run:<runId>`），没有 key 的表面条返回 null。
+ */
+const cronWakeRunKey = (message: CoworkMessage): { isWake: boolean; key: string | null } => {
+  if (message.type !== 'user') return { isWake: false, key: null };
+  const pending = message.metadata?.pendingScheduledTaskRun === true;
+  const key = message.metadata?.openclawCronRunSessionKey;
+  if (!pending && typeof key !== 'string') return { isWake: false, key: null };
+  return { isWake: true, key: typeof key === 'string' ? key : null };
+};
+
+/**
+ * runId 锚点的时间戳与 run.startedAt 允许的最大偏差（毫秒）。
+ * 唤醒条在 run started 事件后毫秒级落库，正常偏差只有秒级；留到 15 分钟是
+ * 给「调度排队 + 执行窗」的余量（每 10 分钟调度一轮的 job 一轮最长也就是
+ * 十几分钟）。超过它 = 锚到的是被写侧污染过的错位条（2026-11-09 e3f78708：
+ * 03:22 的条挂着 17:20 轮的 key），按锚失效处理。
+ */
+const CRON_RUN_ANCHOR_MAX_DRIFT_MS = 15 * 60 * 1000;
+
+/**
+ * 把**整个会话**的消息切片成「指定那一轮 run」的消息（仅展示层，不改落库数据）。
+ *
+ * 为什么非有它不可（2026-11-05 定时娱乐新闻推荐 7e16bbaf 实测定案）：一个定时任务
+ * 复用同一个 session，每轮 run 的消息（唤醒词、中间思考行、最终回复）全部顺序追加
+ * 在同一份 chat.history 里。运行历史弹窗此前只拿 sessionId 加载整个会话——用户点开
+ * 16:50 那一条，看到的是 17 轮 ×（重复的唤醒词 + 一串「深度思考」+ 输出）全叠在一起，
+ * 表现为「点当前历史却出来一大堆重复内容」。
+ *
+ * 锚点怎么找：每轮 run 的**唤醒 user 消息**和**最终回复**在 metadata 里带
+ * `openclawCronRunSessionKey`（`cron:<jobId>:run:<runId>`）——run 行从引擎拿到
+ * runId 后按 `:run:<runId>` 后缀精确匹配唤醒消息。中间的思考行/工具行不带 key，
+ * 所以切片是「从本轮唤醒消息到下一轮唤醒消息之前」的整段，过程消息原样保留
+ * （与主聊天视图同口径，收起成「深度思考」折叠块）。
+ *
+ * 兜底（runId 缺席的老记录）：退回时间戳就近——取与 run.startedAt 最接近的唤醒消息
+ * 当锚点。两个锚点都找不到（消息还没同步回来/会话里压根没有 cron 轮次）时返回原数组，
+ * 维持切片之前的旧行为，宁可多显示也不能一条不显示。
+ */
+export const sliceMessagesForCronRun = (
+  messages: CoworkMessage[],
+  runId: string | null | undefined,
+  runStartedAtMs: number | null | undefined,
+): CoworkMessage[] => {
+  if (messages.length === 0) return messages;
+
+  const wakes: Array<{ index: number; key: string | null }> = [];
+  for (let index = 0; index < messages.length; index += 1) {
+    const { isWake, key } = cronWakeRunKey(messages[index]);
+    if (isWake) wakes.push({ index, key });
+  }
+  if (wakes.length === 0) return messages;
+
+  // 一级：runId 后缀精确匹配（runId 是 UUID，jobId 差异不影响后缀匹配）。
+  let anchor = -1;
+  if (runId) {
+    const suffix = `:run:${runId}`;
+    const wakePos = wakes.findIndex(wake => wake.key?.endsWith(suffix) === true);
+    // findIndex 给的是 wakes 数组内位置，别当成消息索引用（测试第一轮就抓到了）。
+    anchor = wakePos >= 0 ? wakes[wakePos].index : -1;
+    // 2026-11-09 e3f78708 定案（存量数据防线）：写侧曾把别的轮的 runKey 并到
+    // 这条唤醒消息上（见 openclawCronRunHistorySync.findCronRunHistoryLocalMatch
+    // 的修复注释），按 key 锚到的可能是「内容/时间都属于别的轮」的污染条 ——
+    // 实机 03:22 落库的条挂 17:20 轮的 key，点 17:20 弹窗切出来的是凌晨的
+    // 余额不足报错。锚点时间戳与 run.startedAt 偏差超过一个调度周期+执行窗，
+    // 就当锚失效，落回时间就近兜底（污染存量不会自愈，只能读侧防御）。
+    if (
+      anchor >= 0
+      && typeof runStartedAtMs === 'number'
+      && Number.isFinite(runStartedAtMs)
+    ) {
+      const anchorTimestamp = messages[anchor].timestamp;
+      if (
+        typeof anchorTimestamp !== 'number'
+        || !(anchorTimestamp > 0)
+        || Math.abs(anchorTimestamp - runStartedAtMs) > CRON_RUN_ANCHOR_MAX_DRIFT_MS
+      ) {
+        anchor = -1;
+      }
+    }
+  }
+
+  // 二级：时间戳就近（老记录没有 runId，或 runId 没匹配上——比如消息还没回灌）。
+  if (anchor < 0 && typeof runStartedAtMs === 'number' && Number.isFinite(runStartedAtMs)) {
+    let bestDiff = Infinity;
+    for (const wake of wakes) {
+      const timestamp = messages[wake.index].timestamp;
+      if (typeof timestamp !== 'number' || !(timestamp > 0)) continue;
+      const diff = Math.abs(timestamp - runStartedAtMs);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        anchor = wake.index;
+      }
+    }
+  }
+
+  if (anchor < 0) return messages;
+
+  const anchorKey = wakes.find(wake => wake.index === anchor)?.key ?? null;
+  // 切到「下一条属于别的 run 的唤醒消息」为止。唤醒消息没有 key 的（早期只写
+  // pendingScheduledTaskRun 的表面条）也算边界——否则下一轮的唤醒词会被切进本轮。
+  let end = messages.length;
+  for (let index = anchor + 1; index < messages.length; index += 1) {
+    const { isWake, key } = cronWakeRunKey(messages[index]);
+    if (isWake && key !== anchorKey) {
+      end = index;
+      break;
+    }
+  }
+  return messages.slice(anchor, end);
 };
 
 export const buildDisplayItems = (messages: CoworkMessage[]): DisplayItem[] => {
@@ -2168,17 +2342,16 @@ export const isViewSemanticTool = (
 const TOOL_SEMANTIC_ICONS: Record<ToolSemanticKind, string> = {
   view: ExecutionIconName.View,
   create: ExecutionIconName.Create,
-  edit: 'icon-NW_icon_duihua_bianjixiugai',
+  edit: ExecutionIconName.Edit,
   analyze: 'icon-NW_icon_duihua_fenxi',
   fetch: ExecutionIconName.Fetch,
-  browse: 'icon-NC_icon_wangzhan',
-  search: 'icon-NC_icon_sousuo',
-  delete: 'icon-NC_icon_shanchu',
-  copy: 'icon-NW_icon_fuzhi',
+  browse: ExecutionIconName.NetworkFetch,
+  search: ExecutionIconName.Search,
+  delete: ExecutionIconName.Delete,
+  copy: ExecutionIconName.Copy,
   run: ExecutionIconName.Run,
-  // 字体包里暂时没有「移动」「执行任务」字形，先落到默认图标；字形导进来后换名字即可。
-  move: ExecutionIconName.Default,
-  task: ExecutionIconName.Default,
+  move: ExecutionIconName.Move,
+  task: ExecutionIconName.Task,
 };
 
 const DEFAULT_TOOL_ICON = ExecutionIconName.Default;
@@ -2187,6 +2360,9 @@ export const getToolRowStatusIcon = (
   rawToolName: string | undefined,
   toolInput: Record<string, unknown> | undefined,
 ): string => {
+  if (rawToolName && normalizeToolName(rawToolName) === normalizeToolName('web_fetch')) {
+    return ExecutionIconName.NetworkFetch;
+  }
   const kind = getToolSemanticKind(rawToolName, toolInput);
   return kind ? TOOL_SEMANTIC_ICONS[kind] : DEFAULT_TOOL_ICON;
 };
@@ -2258,23 +2434,17 @@ const getToolActivitySemanticScore = (
  * "运行了 3 个命令、读取了 2 个文件" / "Ran 3 commands, read 2 files".
  * A single-step group shows the concrete action ("Read App.tsx") instead.
  */
-export const getActivityGroupHeaderLabel = (items: ConsolidatedItem[]): string => {
-  let semanticCandidate: { label: string; score: number } | null = null;
-  for (const item of items) {
-    if (item.type !== 'tool_group') continue;
-    const rawToolName = typeof item.group.toolUse.metadata?.toolName === 'string'
-      ? item.group.toolUse.metadata.toolName
-      : undefined;
-    const input = item.group.toolUse.metadata?.toolInput;
-    const label = getToolActivityText(rawToolName, input, 'completed');
-    const score = getToolActivitySemanticScore(rawToolName, input);
-    if (!semanticCandidate || score >= semanticCandidate.score) {
-      semanticCandidate = { label, score };
-    }
-  }
-  if (semanticCandidate) {
-    return semanticCandidate.label;
-  }
+/**
+ * 展开态组头：步骤计数摘要（「执行了 N 个命令、读取了 N 个文件」）。
+ *
+ * 组头语义文案（getActivityGroupHeaderLabel 的 semanticCandidate）是从组内
+ * 语义分最高的条目抄来的行文案——单条目（或同语义）组一旦展开，组头与组内
+ * 第一行一字不差，用户看到同一句「搜索 xxx」上下两层（2026-11-06 测试公司
+ * 内部模型会话定案：组头「搜索 Users…ript」+ 组内行「搜索 Users…ript」+
+ * 行内「执行命令」三层堆叠）。展开态组头改用计数摘要消除重复；折叠态与
+ * 流式镜像态仍走语义文案——在那种状态下它是摘要而不是重复。
+ */
+export const getActivityGroupExpandedHeaderLabel = (items: ConsolidatedItem[]): string => {
   const counts = countActivityCategories(items);
   const segment = (count: number, oneKey: string, manyKey: string): string =>
     i18nService.t(count === 1 ? oneKey : manyKey).replace('{count}', String(count));
@@ -2297,6 +2467,26 @@ export const getActivityGroupHeaderLabel = (items: ConsolidatedItem[]): string =
   }
   const joined = segments.join(i18nService.t('coworkActivitySegmentSeparator'));
   return joined.charAt(0).toUpperCase() + joined.slice(1);
+};
+
+export const getActivityGroupHeaderLabel = (items: ConsolidatedItem[]): string => {
+  let semanticCandidate: { label: string; score: number } | null = null;
+  for (const item of items) {
+    if (item.type !== 'tool_group') continue;
+    const rawToolName = typeof item.group.toolUse.metadata?.toolName === 'string'
+      ? item.group.toolUse.metadata.toolName
+      : undefined;
+    const input = item.group.toolUse.metadata?.toolInput;
+    const label = getToolActivityText(rawToolName, input, 'completed');
+    const score = getToolActivitySemanticScore(rawToolName, input);
+    if (!semanticCandidate || score >= semanticCandidate.score) {
+      semanticCandidate = { label, score };
+    }
+  }
+  if (semanticCandidate) {
+    return semanticCandidate.label;
+  }
+  return getActivityGroupExpandedHeaderLabel(items);
 };
 
 /**

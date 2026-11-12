@@ -42,18 +42,18 @@ describe('WindowsAppTitleBar', () => {
     expect(html).not.toContain('bg-[#FEBC2E]');
     expect(html).not.toContain('bg-[#28C840]');
     expect(html).toContain('flex shrink-0 items-center gap-4');
-    expect(html).toContain('px-5 pt-5');
+    expect(html).toContain('bg-[var(--sidebar-background)] px-5');
     expect(renderTitleBar('win32', { isSidebarCollapsed: true })).not.toContain('data-sidebar-traffic-lights-preview');
     expect(renderTitleBar('darwin')).toBe('');
   });
 
-  test('defaults to a 260px sidebar with an 18px enterprise-name gap and bold enterprise name', () => {
+  test('defaults to a 260px sidebar with a 64px control row and bold enterprise name', () => {
     const html = renderTitleBar('win32', { systemName: 'Example Enterprise' });
 
     expect(DEFAULT_SIDEBAR_WIDTH).toBe(260);
     expect(html).toContain(`style="width:${DEFAULT_SIDEBAR_WIDTH}px"`);
-    expect(html).toContain('mt-[18px]');
-    expect(html).toContain('h-[92px]');
+    expect(html).toContain('flex h-16 w-full shrink-0 items-center');
+    expect(html).toContain('h-[102px]');
     expect(html).toContain('text-[18px] font-bold');
   });
 
@@ -115,11 +115,11 @@ describe('WindowsAppTitleBar', () => {
       expect(button).toContain('hover:bg-');
     }
     expect(html.match(/h-3 w-3/g)).toHaveLength(3);
-    expect(html).toContain('h-12 shrink-0 items-center justify-end bg-surface-raised px-3 py-3');
-    expect(html).toContain('absolute left-0 top-0 z-10 flex h-[92px]');
-    expect(html).toContain('bg-[var(--sidebar-background)] px-5 pt-5');
-    expect(html).toContain('h-4 w-full shrink-0');
-    expect(html).toContain('mt-[18px] flex h-[38px] min-w-0 flex-col gap-1 self-stretch');
+    expect(html).toContain('h-16 shrink-0 items-center justify-end bg-surface-raised px-3');
+    expect(html).toContain('absolute left-0 top-0 z-10 flex shrink-0 h-[102px]');
+    expect(html).toContain('bg-[var(--sidebar-background)] px-5');
+    expect(html).toContain('h-16 w-full shrink-0 items-center justify-end');
+    expect(html).toContain('flex h-[38px] min-w-0 flex-col gap-1 self-stretch');
     expect(html).toContain('text-[18px] font-bold leading-[22px] text-[#181818]');
     expect(html).toContain('text-xs font-normal leading-3 text-[#797979]');
   });

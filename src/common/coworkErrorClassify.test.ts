@@ -3,7 +3,7 @@ import path from 'node:path';
 
 import { describe, expect, test } from 'vitest';
 
-import { classifyErrorKey, COWORK_ERROR_UI_LABEL_KEYS, CoworkErrorI18nKey, isDeterministicLinkFailureCode, isLobsterAIQuotaExhaustedError, isProviderRateLimitText } from './coworkErrorClassify';
+import { classifyErrorKey, COWORK_ERROR_UI_LABEL_KEYS, CoworkErrorI18nKey, isDeterministicLinkFailureCode, isLobsterAIQuotaExhaustedError, isProviderRateLimitText, isUpstreamEndpointClosedError } from './coworkErrorClassify';
 
 const classifyError = (error: string) => classifyErrorKey(error) ?? error;
 
@@ -934,6 +934,40 @@ test('会话 key：不误伤带 key 字样的其它错误，也不抢答模型�
     .toBe(CoworkErrorI18nKey.ModelUnavailable);
 });
 
+/**
+ * 2026-11-09 doc / 2026-11-10 csv 两诊断包定案（引擎 ws 日志逐字）。
+ *
+ * 数字分身蒸馏完成后配置「盘上有、内存无」，引擎对每次 chat.send 都回这句。此前
+ * ERROR_RULES 里没有任何规则认得 `no longer exists in configuration`，整条落到兜底
+ * ModelRequestFailed —— 界面说「模型请求失败。可以点『重试』」，用户连发三次全同错。
+ * 它跟模型、网络都无关，必须单独归类，文案才给得出「稍候重试/重启应用 或 新建分身」。
+ */
+const AGENT_CONFIG_MISSING_ENGINE_COPY =
+  'Agent "twin-70f40262-f0db-4e00-83a3-ea06dd2f955d" no longer exists in configuration';
+
+test('agent 配置缺失：引擎原句 → AgentConfigMissing（不再冒充模型请求失败）', () => {
+  expect(classifyErrorKey(AGENT_CONFIG_MISSING_ENGINE_COPY))
+    .toBe(CoworkErrorI18nKey.AgentConfigMissing);
+  // 兜底 key 决定错误条弹不弹（UNNAMED_CAUSE_ERROR_KEYS），这条必须不是兜底。
+  expect(CoworkErrorI18nKey.AgentConfigMissing).not.toBe(CoworkErrorI18nKey.ModelRequestFailed);
+});
+
+test('agent 配置缺失：大小写/空白变体也认得出', () => {
+  expect(classifyErrorKey('agent "twin-x" No Longer Exists In Configuration'))
+    .toBe(CoworkErrorI18nKey.AgentConfigMissing);
+  expect(classifyErrorKey('Agent "twin-x"  no  longer  exists  in   configuration'))
+    .toBe(CoworkErrorI18nKey.AgentConfigMissing);
+});
+
+test('agent 配置缺失：不抢答其它 agent 族错误', () => {
+  // 真被删除 / 会话 key 无归属 / 普通模型错误都各有自己的 key，别被这条吞掉。
+  expect(classifyErrorKey('Multiple agents are configured, but session key "abc" has no explicit owner.'))
+    .toBe(CoworkErrorI18nKey.AgentSelectionRequired);
+  expect(classifyErrorKey('model not allowed: lobsterai-server/deepseek-v4-pro'))
+    .toBe(CoworkErrorI18nKey.ModelUnavailable);
+  expect(classifyErrorKey('Agent configuration is invalid')).toBeNull();
+});
+
 
 // [附录C#58 回归锁] 2026-10-20 ST-T015：#58（+#12 同款缺口）——引擎兜底模板
 // "Agent couldn't generate a response." 的归类此前无直接断言（只测了带具体原因的
@@ -969,5 +1003,77 @@ describe('NO_REPLY silent completion current behavior (bug #53 status lock)', ()
     // 现状：run 行 status=ok、error 为空 → 不产生任何错误分类 → 显示裸「已完成」。
     // C2 改造后：应归类为 unknown/no_output 类 key → 本断言同步改。
     expect(classifyErrorKey('')).toBeNull();
+  });
+});
+
+// [端点关闭取证判据] 2026-11-05 客户机诊断包 058d3126，定时任务「菜品学习」。
+// 上游直回 400 InvalidEndpoint.ClosedEndpoint，引擎把 400 一律洗成 schema 模板，
+// 于是「这个模型这条路关了」与「请求体写错了」在 lastError 里完全同形 —— 唯一
+// 见过上游原文的是 token proxy，这条判据只喂 proxy 收集到的那段 body。
+describe('isUpstreamEndpointClosedError（proxy 取证用的窄判据）', () => {
+  const LIVE_BODY = '{"error":{"message":"The request targeted an endpoint that is currently '
+    + 'closed or temporarily unavailable. Request id: 0217938620…","type":"Bad Request",'
+    + '"param":"","code":"InvalidEndpoint.ClosedEndpoint"}}';
+
+  test('认现场那两段（错误码 / 上游原话），任一段单独出现都成立', () => {
+    expect(isUpstreamEndpointClosedError(LIVE_BODY)).toBe(true);
+    expect(isUpstreamEndpointClosedError('InvalidEndpoint.ClosedEndpoint')).toBe(true);
+    expect(
+      isUpstreamEndpointClosedError(
+        'The request targeted an endpoint that is currently closed or temporarily unavailable.',
+      ),
+    ).toBe(true);
+  });
+
+  test('不认无关的 400 —— 判宽了会把真正的请求体错误翻成「换模型」', () => {
+    expect(
+      isUpstreamEndpointClosedError(
+        'The request targeted an endpoint that is currently busy, please retry.',
+      ),
+    ).toBe(false);
+    expect(isUpstreamEndpointClosedError('InvalidParameter')).toBe(false);
+    // 引擎自己合成的 schema 模板在 proxy 侧不该出现（proxy 看的是上游原文），
+    // 这里锁住「别把它当证据」。
+    expect(
+      isUpstreamEndpointClosedError(
+        'LLM request failed: provider rejected the request schema or tool payload.',
+      ),
+    ).toBe(false);
+    expect(isUpstreamEndpointClosedError('')).toBe(false);
+  });
+
+  test('大小写不敏感', () => {
+    expect(isUpstreamEndpointClosedError('invalidendpoint.closedendpoint')).toBe(true);
+  });
+});
+
+// [2026-11-09 文案统一] 诊断包 058d3126 第二版：同一轮 endpoint-closed 失败，
+// 详情弹窗（读翻案后的会话消息）说「当前模型已不可用」，运行历史列表 / 任务
+// banner（读 annotateRunsWithEndpointClosed 追加了 proxy 判词的 run.error /
+// state.lastError）却说「请求内容异常」—— 判词在 ERROR_RULES 里没人认，主体
+// 又是那句 schema 模板。补 ENDPOINT_CLOSED_PATTERN → ModelUnavailable 后，
+// 带判词的文本必须翻案；纯 schema 模板（证据过期、没来得及 annotate 的）保持
+// 原判定，不得误伤真·请求体错误。
+describe('classifyErrorKey（endpoint closed 判词追加后的文本）', () => {
+  const ANNOTATED = 'LLM request failed: provider rejected the request schema or tool payload. '
+    + '({"error":{"message":"The request targeted an endpoint that is currently closed or '
+    + 'temporarily unavailable. Request id: 0217942049013153f3d3e58bfdffea9769710a7767b276c3db0389",'
+    + '"type":"Bad Request","param":"","code":"InvalidEndpoint.ClosedEndpoint"}})';
+
+  test('带判词 → ModelUnavailable（与详情弹窗同一句「当前模型已不可用」）', () => {
+    expect(classifyErrorKey(ANNOTATED)).toBe(CoworkErrorI18nKey.ModelUnavailable);
+  });
+
+  test('判词 JSON 被截断到 message 一半（2000 字符上限前的常见形态）也认', () => {
+    expect(classifyErrorKey(
+      'LLM request failed: provider rejected the request schema or tool payload. '
+      + '({"error":{"message":"The request targeted an endpoint that is currently closed or ',
+    )).toBe(CoworkErrorI18nKey.ModelUnavailable);
+  });
+
+  test('纯 schema 模板（无判词）保持 RequestParameterInvalid，不误伤', () => {
+    expect(classifyErrorKey(
+      'LLM request failed: provider rejected the request schema or tool payload.',
+    )).toBe(CoworkErrorI18nKey.RequestParameterInvalid);
   });
 });

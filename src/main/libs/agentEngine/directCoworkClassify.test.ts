@@ -21,7 +21,6 @@ import { resolveNextAutoFailoverModel } from './coworkAutoFailover';
 import {
   buildSkillContextHint,
   classifyDirectComplexity,
-  classifyDirectComplexityOutcome,
   classifyDirectComplexityRace,
   resolveClassifyExtraBody,
 } from './directCoworkClassify';
@@ -141,6 +140,33 @@ describe('classifyDirectComplexity 解析', () => {
     expect(result?.complexity).toBe('simple');
     expect(calls.length).toBe(1);
     expect(calls[0].init.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  // 2026-11-05 v3 B2：category 从「非空字符串」收紧为十类白名单（与 prompt /
+  // CATEGORY_DIMENSION 同源）。键外值与 complexity 非法值同路 → null。
+  test('B2：category 在十类白名单之外 → null', async () => {
+    mockFetch([chunkEvent('{"category": "misc:unknown", "complexity": "simple"}'), DONE]);
+    const result = await classifyDirectComplexity(OPTIONS);
+    expect(result).toBeNull();
+  });
+
+  test('B2：category 带首尾空白 → trim 后对表照常通过', async () => {
+    mockFetch([chunkEvent('{"category": " chitchat ", "complexity": "simple"}'), DONE]);
+    const result = await classifyDirectComplexity(OPTIONS);
+    expect(result).toEqual({ category: 'chitchat', complexity: 'simple' });
+  });
+
+  // 2026-11-05 v3 F4：SSE 分帧兼容 CRLF。本地网关实测发 `\n\n`（125 轮全跑通），
+  // 这是鲁棒性加固 —— 只会过 `\n\n` 的旧实现里 CRLF 流的全部帧积到流结束才吐。
+  test('F4：CRLF 分帧（\\r\\n\\r\\n 边界）→ 帧照常逐个解析', async () => {
+    const crlfStream = `data: ${JSON.stringify({ choices: [{ delta: { content: '思考。' } }] })}\r\n\r\n`
+      + `data: ${JSON.stringify({ choices: [{ delta: { content: '{"category": "chitchat", "complexity": "simple"}' } }] })}\r\n\r\n`
+      + 'data: [DONE]\r\n\r\n';
+    const calls = mockFetch([crlfStream]);
+    const result = await classifyDirectComplexity(OPTIONS);
+    expect(result).toEqual({ category: 'chitchat', complexity: 'simple' });
+    // 早停语义在 CRLF 流上同样生效：见 JSON 即 abort，不等流尾。
+    expect((calls[0].init.signal as AbortSignal).aborted).toBe(true);
   });
 });
 
@@ -265,6 +291,143 @@ describe('classifyDirectComplexityRace 多路并发（0914 #2；1104 起恒两�
     );
     expect(loserCall).toBeDefined();
     expect((loserCall!.init.signal as AbortSignal | undefined)?.aborted).toBe(true);
+  });
+});
+
+describe('classifyDirectComplexityRace F2/F3（2026-11-05 v3 第一批落地）', () => {
+  const FALLBACK = 'ic-model';
+  const FALLBACK_BK = 'ic-model-bk';
+  const RACE_OPTIONS = { ...OPTIONS, model: FALLBACK };
+  const PLUGINS = [
+    { id: 'user-mail', description: '收发邮件' },
+    { id: 'calendar', description: '日程管理' },
+  ];
+
+  beforeEach(() => {
+    delete process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL;
+    delete process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL_BK;
+  });
+
+  afterEach(() => {
+    delete process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL;
+    delete process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL_BK;
+  });
+
+  /** 延迟给帧的流：完整腿「慢半拍」到达，验证先到的半坏腿不当胜者。 */
+  function delayedSse(frames: string[], delayMs: number): Response {
+    return new Response(new ReadableStream<Uint8Array>({
+      async start(controller) {
+        await new Promise(resolve => setTimeout(resolve, delayMs));
+        for (const frame of frames) {
+          controller.enqueue(new TextEncoder().encode(frame));
+        }
+        controller.close();
+      },
+    }), { status: 200 });
+  }
+
+  /** 永不结束、只在 signal abort 时报错的流：模拟父级取消要掐断的在途腿。 */
+  function hangingSse(signal: AbortSignal | undefined): Response {
+    return new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        const onAbort = (): void => controller.error(new Error('parent aborted'));
+        if (signal) {
+          if (signal.aborted) onAbort();
+          else signal.addEventListener('abort', onAbort, { once: true });
+        }
+      },
+    }), { status: 200 });
+  }
+
+  test('F2：plugin 半坏腿先到 → 不当胜者，等完整腿（plugin 决策不被锁死成空）', async () => {
+    // 半坏腿（FALLBACK）：档位/类别合法、pluginIds 非数组 → toClassification
+    // 归一 [] 仍非 null，但 isClassificationPluginValid 判 false —— 先 settle
+    // 也不许赢。完整腿（FALLBACK_BK）慢 30ms 才到，给出带合法 pluginIds 的判决。
+    const calls: FetchCall[] = [];
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      const call = { url: String(url), init: init ?? {} };
+      calls.push(call);
+      const model = (JSON.parse(String(init?.body ?? '{}')) as { model?: string }).model ?? '';
+      if (model === FALLBACK) {
+        return sseResponse([
+          chunkEvent('{"category": "chitchat", "complexity": "simple", "pluginIds": "user-mail"}'),
+          DONE,
+        ]);
+      }
+      return delayedSse([
+        chunkEvent('{"category": "qa:knowledge", "complexity": "medium", "pluginIds": ["user-mail"]}'),
+        DONE,
+      ], 30);
+    });
+    const race = await classifyDirectComplexityRace({ ...RACE_OPTIONS, pluginIndex: PLUGINS });
+    // 完整腿赢：若没有 F2 检查，快的半坏腿会把 plugin 决策锁死成 []。
+    expect(race.model).toBe(FALLBACK_BK);
+    expect(race.classification).toEqual({
+      category: 'qa:knowledge',
+      complexity: 'medium',
+      pluginIds: ['user-mail'],
+    });
+    expect(calls.length).toBe(2);
+  });
+
+  test('F2：全部腿都半坏 → 维持旧行为（非 null 判决返回，pluginIds 归一 []）', async () => {
+    const calls: FetchCall[] = [];
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      const call = { url: String(url), init: init ?? {} };
+      calls.push(call);
+      const model = (JSON.parse(String(init?.body ?? '{}')) as { model?: string }).model ?? '';
+      if (model === FALLBACK) {
+        return sseResponse([
+          chunkEvent('{"category": "chitchat", "complexity": "simple", "pluginIds": "user-mail"}'),
+          DONE,
+        ]);
+      }
+      return sseResponse([
+        chunkEvent('{"category": "qa:knowledge", "complexity": "medium", "pluginIds": null}'),
+        DONE,
+      ]);
+    });
+    const race = await classifyDirectComplexityRace({ ...RACE_OPTIONS, pluginIndex: PLUGINS });
+    // 没有完整腿：第一条非 null 判决胜（旧行为保留），F2 观测字段 pluginIssue
+    // 跟着它进台账（我方 B5 口径：半坏腿胜出时**不归一 pluginIds**，而是留下
+    // pluginIssue='invalid-type' 痕迹——消费端对缺省 pluginIds 与 [] 同效，
+    // 都不下发 pluginFilter；合并自 feat/11-30 的断言按此口径改写）。
+    expect(race.classification).not.toBeNull();
+    expect(race.classification?.pluginIssue).toBeTruthy();
+    expect(race.classification?.pluginIds).toBeUndefined();
+    // 只跑竞速两腿，不因此触发链补（半坏不是失败）。
+    expect(calls.length).toBe(2);
+  });
+
+  test('F3：父级 abortSignal 取消 → 全腿信号翻转 + 全 null 且禁链补', async () => {
+    // 旧实现把父级信号用腿内信号**覆盖**（`{...options, abortSignal: controllers
+    // [i].signal}`），父级取消传播不到任何腿；且全 null 后链补还会烧第三条。
+    const parent = new AbortController();
+    const calls: FetchCall[] = [];
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      const call = { url: String(url), init: init ?? {} };
+      calls.push(call);
+      return hangingSse(init?.signal as AbortSignal | undefined);
+    });
+    const racePromise = classifyDirectComplexityRace({
+      ...RACE_OPTIONS,
+      timeoutMs: 10_000, // 挂流腿只能被父级取消掐断（自己的 10s 窗口是失败信号）
+      abortSignal: parent.signal,
+    });
+    // 等两腿都发出再取消（发出前取消测不到「传播」，只能测早退）。
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(calls.length).toBe(2);
+    parent.abort();
+    // 旧实现下父级 abort 不翻转任何腿信号 → 两条断言立刻红，不用等 10s。
+    await new Promise(resolve => setTimeout(resolve, 50));
+    for (const call of calls) {
+      expect((call.init.signal as AbortSignal).aborted).toBe(true);
+    }
+    const race = await racePromise;
+    expect(race.classification).toBeNull();
+    expect(race.model).toBe('');
+    // 全 null 也不链补（用户停了整轮，补跑是烧钱噪声）。
+    expect(calls.length).toBe(2);
   });
 });
 
@@ -633,7 +796,8 @@ describe('classifyDirectComplexity B2 类别白名单', () => {
     ['十类以外', '{"category": "writing:report", "complexity": "medium"}'],
     ['B1 已废的伪类别', '{"category": "inherited:strong", "complexity": "complex"}'],
     ['大小写不符', '{"category": "Chitchat", "complexity": "simple"}'],
-    ['前后空白', '{"category": " chitchat ", "complexity": "simple"}'],
+    // 「前后空白」用例已按目标分支 B2 trim 加固迁移：见本 describe 前文
+    // 「B2：category 带首尾空白 → trim 后对表照常通过」（2026-11-11 合并）。
     ['非字符串', '{"category": 3, "complexity": "simple"}'],
   ])('%s → 整条结果作废（null），复杂度也不采信', async (_name, json) => {
     mockFetch([chunkEvent(json), DONE]);

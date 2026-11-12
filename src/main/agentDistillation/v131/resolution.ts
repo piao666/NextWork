@@ -156,7 +156,7 @@ export async function resolveV131(options: {
     return runPrompt({
       generate: request => {
         options.onStage(DistillationStage.Resolve);
-        return options.generate({ ...request, stage: DistillationStage.Resolve, maxOutputTokens: DistillationLimits.ResolvedOutputTokens });
+        return options.generate({ ...request, stage: DistillationStage.Resolve, maxOutputTokens: request.maxOutputTokens ?? DistillationLimits.ResolvedOutputTokens });
       }, signal,
       prompt: `${config.resolve}\n平台修复约束：若 previousRejected 或 correction 指出限制遗漏，按原 extraction.json 及证据补回全部并列限制到可执行字段，并同步完整 changes 审计。reason 或 evidence 中提到限制不等于执行字段已保留。不得通过删除原文限制、放宽权限或仅宣称已覆盖来消除错误。合并或改写后的 value 若非原文连续摘录，confidence 必须为 medium 或 low；evidence 仍须逐字来自提供的来源。每个 change.path 必须被所在 decision.paths 覆盖，额外修改用 conflict:null 的决定准确留档。conservative、conditional_execution、retained_unavailable、scope_reduction、omission 策略必须有相同 conflict 和 kind 的 notice，哪怕只是删除重复项也不能漏记。`,
       schema: `${config.schema}\n\n${config.decisions}`, onValidationError: options.onValidationError,

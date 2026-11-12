@@ -106,8 +106,12 @@ export function validateExtractionEvidence(value: unknown, sources: EvidenceInpu
     const matches = evidenceSources(record.evidence, sources);
     validateDerivation(record, root, matches, allowDerivations);
     if (record.src && record.src !== matches[0].src) throw new Error(`Evidence source mismatch at ${root}`);
-    if (matches.some(match => match.src === EvidenceSource.Account) && !root.startsWith('user.')) throw new Error('Account evidence is only allowed in USER');
-    if (matches.some(match => match.src === EvidenceSource.Platform) && (root !== 'user.observed' || record.value !== matches[0].text)) throw new Error('Platform evidence is only allowed for observation date');
+    if (matches.some(match => match.src === EvidenceSource.Account) && !root.startsWith('user.')) {
+      throw new Error(`Account evidence is only allowed in USER; invalid reference at ${root}. Use the matching document evidence for this business field, not account facts.`);
+    }
+    if (matches.some(match => match.src === EvidenceSource.Platform) && (root !== 'user.observed' || record.value !== matches[0].text)) {
+      throw new Error(`Platform evidence is only allowed for observation date; invalid reference at ${root}.`);
+    }
   }
   for (const [key, item] of Object.entries(record)) validateExtractionEvidence(item, sources, root ? `${root}.${key}` : key, allowDerivations);
 }

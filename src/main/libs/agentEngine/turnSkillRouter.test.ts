@@ -201,6 +201,80 @@ describe('classifier-leg fallback', () => {
       fetchFn: fetchFn as typeof fetch,
     })).resolves.toBe('stock-analyzer');
   });
+
+  // 2026-11-05 v3 F1：JSON 合法 ≠ 阶段协议合法。旧实现把 `{"foo":1}` 这类
+  // 「能 parse 但形状不对」的回复当有效判决（retryable:false，阻断备腿、被
+  // 下游解释成空候选）—— 现在交 stageValidator 判形状，不合法 → 换腿。
+  test('F1 (Stage1)：主腿吐 JSON 但形状不对 → 换腿，兜底腿给出候选', async () => {
+    const fetchFn = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(init?.body as string);
+      if (body.model === 'primary') {
+        // 合法 JSON 对象，但既没有 candidateIds 数组也不是空判决形状。
+        return new Response(JSON.stringify({
+          choices: [{ message: { content: '{"foo": 1}' } }],
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: '{"candidateIds":["article-writer"]}' } }],
+      }), { status: 200 });
+    });
+
+    await expect(shortlistTurnSkills({
+      prompt: '帮我写一篇公众号文章',
+      index,
+      port: 1234,
+      model: 'primary',
+      fallbackModels: ['ic-model'],
+      fetchFn: fetchFn as typeof fetch,
+    })).resolves.toEqual([index[0]]);
+
+    // 旧实现这里只有 1 次调用（形状错误被当成有效空判决，阻断备腿）。
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+  });
+
+  test('F1 (Stage2)：主腿吐合法空形状 → 不换腿（合法空是有效判决）', async () => {
+    const fetchFn = vi.fn(async () => new Response(JSON.stringify({
+      choices: [{ message: { content: '{"skillId":null}' } }],
+    }), { status: 200 }));
+
+    await expect(routeTurnSkill({
+      prompt: '今天天气怎么样',
+      candidates: index.slice(0, 3),
+      port: 1234,
+      model: 'primary',
+      fallbackModels: ['ic-model'],
+      fetchFn: fetchFn as typeof fetch,
+    })).resolves.toBeNull();
+
+    // 模型看过候选后明确回 null：换腿重问只会得到同一个答案，白烧 token。
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+  });
+
+  test('F1 (Stage2)：主腿吐 skillId 为对象 → 形状不对，换腿', async () => {
+    const fetchFn = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(init?.body as string);
+      if (body.model === 'primary') {
+        // skillId 既非 null 也非字符串 —— 旧实现当「无效但不再换腿」处理。
+        return new Response(JSON.stringify({
+          choices: [{ message: { content: '{"skillId": {"id": "article-writer"}}' } }],
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: '{"skillId":"meeting-notes"}' } }],
+      }), { status: 200 });
+    });
+
+    await expect(routeTurnSkill({
+      prompt: '整理会议纪要',
+      candidates: index.slice(0, 3),
+      port: 1234,
+      model: 'primary',
+      fallbackModels: ['ic-model'],
+      fetchFn: fetchFn as typeof fetch,
+    })).resolves.toBe('meeting-notes');
+
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe('shortlistTurnSkills', () => {

@@ -2044,6 +2044,207 @@ apiKey 是真凭证（登录 accessToken），熔断有语义；NextWork 迁到 
 
 **退役条件**：上游自带中文失败通报，或 App 侧接管 cron 失败通报渲染时删掉本 patch。
 
+## 手动触发定时任务 = 测试动作，按当前时间无条件实际执行（1110）
+
+`zz-openclaw-cron-manual-run-test-override-20261110.patch` 让用户在界面点「立即执行」
+的 cron run 不再被近史注入的频率闸压成 NO_REPLY 静默。
+
+**为什么需要**（2026-11-09 客户机实证，job 955dccb3「娱乐新闻推荐」）：任务语义是
+「每天」，用户手动点了两次「立即执行」，两次都 3~35 秒收场、界面只剩「模型判断无需
+回复，已正常完成」。链路本身是好的——`cron.run` RPC 正常受理、embedded run 正常
+跑完；静默的直接推手是 `run-recent-history.runtime.ts` 的 FOOTER 第 5 条：「当历史
+里已有今天的产出、而任务要求每天一次时，直接只回复 NO_REPLY」。手动轮与自动轮走
+完全同一条 isolated 链、注入同一份近史，模型严格照办。用户拍板：**手动触发属于测试
+动作，应该按当前时间、不管频率规则、直接跑一次**。
+
+**改法**（userInvoked 七层透传 + 两处 prompt）：
+
+- `gateway/server-methods/cron.ts` 的 `cron.run` RPC 打 `userInvoked: true` ——
+  **只在这条路上打**：fireOnExit / stream 恢复等调度侧虽也以 `mode:"force"` 直调
+  `run()`，但那不是用户发起的；
+- 沿 `ManualRunOptions` → `PreparedManualRun` → `CronCoreRunOptions` →
+  `ExecuteJobCoreOptions` → `runIsolatedAgentJob`（state.ts 签名 + server-cron.ts
+  实现）→ `RunCronAgentTurnParams` 逐层透传到 `run-prepare.ts`；
+- 近史 FOOTER 手动版（`RECENT_RUN_FOOTER_MANUAL`）：前 4 条查重规则逐字保留，
+  第 5 条整条换成「本轮是用户手动触发的立即执行（测试运行）……即使历史里已有今天
+  的产出，也要照常完成本轮任务并交付结果」。**刻意整条替换而不是追加豁免句**：
+  两条语义相反的规则并排只会让模型自己挑；
+- 无人值守前言（`appendCronUnattendedRunPreamble`）手动轮追加一句「必须按当前
+  时间实际执行任务并给出结果，不要回复 NO_REPLY」——core 首句的「没有需要做的
+  事就回 NO_REPLY」在手动轮同样要解除，两处必须同步。
+
+**排序**：动的是 recent-run-* / unattended-* / workspace-memory-inject /
+skill-history-scan-cron 已动过的同一批文件，必须排在其后——`zz-` 前缀落位。
+
+**测试**：`run-recent-history.runtime.test.ts` 8/8、
+`run.message-tool-policy.test.ts` 59/59（前言文本锁）；tsgo 我方改动面零错
+（仓内另有既有红基线，见 stash 对照）。
+
+**生效条件**：改的是引擎源码 → **必须重建 runtime**（`openclaw:runtime:*`）并重启
+引擎。vendor 运行态热修对这种多层透传改动不可行（minified bundle 手工改不动七层
+签名），本轮只落源码 + patch，重建留给发版窗口。
+
+**退役条件**：上游自带「手动 run 旁路频率闸」语义时删掉本 patch。
+
+## 裸 413 收编为 context overflow：超大请求体不再原样重试三连败（1110）
+
+`openclaw-413-context-overflow-classification.patch`（会话 465cc808，与 1106 的
+10c9cb10 同源复发）。xjyh-ds-flash 对超过服务端 body 上限的请求回无 body 的
+`"413 openai_error"`（elapsed 0.6–2s、`text/event-stream`，接入层拒收而非超时）。
+引擎两处都不认它：
+
+- `classifyFailoverClassificationFromHttpStatus` 状态表覆盖 402/429/401/403/408/
+  410/404/503/499/500/502/504/529/400/422，**唯独没有 413** → null → unclassified；
+- 溢出判词（`FAILOVER_EXPLICIT_OVERFLOW_PATTERNS`）认 `413…too large` 与
+  `413 (no body)` 两种措辞，裸 `413 openai_error` 全不命中。
+
+后果 = `unclassified` → `[empty-error-retry]` 原样重发 1/3–3/3 必然再败 +
+`errorDetail.rawErrorMessage` 只剩合成的 "LLM request failed."（413 证据断在
+failover 层，客户端 `coworkErrorClassify` 的 `\b413\b` 规则永远拿不到证据），
+界面报「模型请求失败，可点重试」——重试 100% 再炸。
+
+**修法（两处收编，语义都是 context_overflow）**：
+
+- 状态表加 413 分支：message 已判 rate_limit / overloaded / billing / auth /
+  auth_permanent 时让位（Groq 的 TPM 413 带限流措辞，保持 rate_limit 不变）；
+  否则一律 `{ kind: "context_overflow" }`——含裸 `"413 openai_error"`。
+- `FAILOVER_EXPLICIT_OVERFLOW_PATTERNS` 加 `/^413\b/`（裸 413 前缀）。TPM hint
+  在 `isContextOverflowErrorFromTables` 里前置排除，不会被误伤。
+
+**行为闭环**：context_overflow 不走 empty-error-retry（改走压缩/换模型恢复）；
+`formatAssistantErrorText` 产出 `Context overflow: prompt too large for the model…`，
+客户端命中 `prompt\s+too\s+large\s+for\s+the\s+model` → `coworkErrorContextOverflow`
+（「当前对话内容已超出模型可处理的上下文……请新建对话重新开始」）。模型本身
+（上下文/多模态能力弱、服务端 body 上限小）是上游认了的短板，引擎只能把死循环
+换成正确指引——压缩后有 200 的机会（同会话 16–22.5 万 token 无图请求全成功，
+只有 `view_image` 累积多图后炸），不行则明确让用户新建对话/换模型。
+
+**测试**：corpus 新增 row `billing-context-413-openai-error`（failoverRetryExpectations
+同步登记 `false`）；`context-overflow.test.ts` 13/13、`formatassistanterrortext`
+112 项全绿、`retry.test.ts` 631/631、overflow-compaction 全绿；Groq throttled TPM
+413 实测仍判 rate_limit。tsgo 改动面零错（仓内另有既有红基线 7 处，均不在改动文件）。
+corpus 既有红一条 `billing-chinese-top-up`（stash 对照确认与本次无关）。
+
+**生效条件**：改的是引擎源码 → 必须重建 runtime（`openclaw:runtime:*`）并重启引擎。
+**退役条件**：上游状态表自带 413 分类时删掉本 patch。
+
+## nextppt 会话三 bug 之客户端两条：旧工具 id 别名归一 + exec 描述声明 PowerShell（1110）
+
+`openclaw-tool-search-legacy-id-aliases.patch` +
+`openclaw-exec-description-powershell-hint.patch`（诊断包
+`…保护环境的ppt 大约30页-ppt内容部分字乱码-20261109-154205.zip`，会话
+4c02ae02）。后端定性：PPT 乱码主缺陷归算法/prompt 团队改 nextppt 技能内容；
+客户端只收这两条纯客户端 bug，skill 提示词不动。
+
+**B — 旧 id 别名归一**：nextppt SKILL.md「前置条件」写的
+`mcp__nextclaw-media-tools__generate_image` 是早期 MCP server 命名，现行注册名
+是 `nextclaw_image_generate`。模型照抄技能文本调 `tool_call` 只拿到
+"Unknown tool id"（现场 seq 23/24），白烧一轮 tool_search/tool_describe 纠错。
+`tool-search-runtime.ts` 加 `LEGACY_TOOL_ID_ALIASES`（连字符/下划线两种拼写 ×
+image/video 共 4 条），`findEntry` / `findEntryByExactId` 查名前先归一。坑：
+openclaw 自带工具 catalog 的 `id` 带 `openclaw:core:` 前缀、`name` 才是裸名，
+归一 key 必须 id/name 双路比对（`entryMatchesLookupKey`），单比 id 在
+exact-id 路径永远 miss（单测实测过）。错误文本保留原始 needle，未登记 id 的
+报错形态不变。
+
+**C — exec 描述声明 shell**：win32 上 exec 实际跑在 PowerShell
+（`shell-utils.ts` 固定），但 `bash-tools.descriptions.ts` 的 Windows 提示只说
+「别用 cmd /c 包裹」，从没说 shell 是什么。模型按 cmd 语法写
+`dir /b "E:\path\*.png"`，`/b` 被 `Get-ChildItem` 解析成路径参数报
+「找不到路径"E:\b"」（现场 seq 60/61，退码 1）。描述改为首句声明
+「Commands execute in PowerShell (not cmd.exe)」并列出 cmd-only 语法禁用示例
+（dir /b / type / copy → Get-ChildItem / Get-Content / Copy-Item）。
+
+**验证**：`tool-search-runtime.test.ts` 150/150（新增 6 条别名用例）、
+`bash-tools.descriptions.test.ts` 5/5（新增 PowerShell 声明用例）；patch 双向
+往返闭环（reverse/forward 无损）；应用器 121 patch 全 skip、sentinel 全过；
+`v20260801UpgradeDecisions` 25/25。`check.mts` 的 assertion-ratchet
+（tool-search-runtime.ts 5>4）与 env-var-count（503>500）两项为 HEAD 预存红，
+与本次无关（stash 后复跑同红实证）。
+
+**退役条件**：算法/prompt 团队把技能文本里的旧 id 与 SKILL.md 的风格选项数
+改对后，B 的别名词表可缩（技能不再产旧 id 时）；上游描述自带 shell 声明时删 C。
+
+## legacy home 绝对路径统一重定向：死树不再被 write 复活（1110）
+
+`zz-openclaw-legacy-home-path-redirect.patch`（Intel 测试机 wutata，1130 周报
+报障定案）。双运行时树分裂：桌面端给每代 runtime 独立 home
+（`OPENCLAW_HOME=<userData>/openclaw-8.1`），启动时 legacy home adoption 把
+6.1 时代的共享目录（`<userData>/openclaw`）收编一次。但长寿命 IM 会话的
+工具调用历史跨过这次切换——模型照抄旧绝对路径
+`/…/NextWorkTest/openclaw/state/workspace-main/memory/2026-11-09.md` 写日记，
+write 的 recursive mkdir 把死树原地复活、写「成功」，而一切读方（cron
+workspace-memory 注入等）只看活树 `openclaw-8.1/`。现场后果：11-09 当天日记
+落死树，18:52 周报 cron 轮注入的 memory 最新只到 11-06，模型在「本周无数据 +
+上周有完整数据」下发了上周（11/2-11/6）周报。
+
+**修法**：`sessions/tools/path-utils.ts` 新增 `redirectLegacyHomePath`（绝对
+路径落在 legacy home 前缀内 → 重写到活 home；`OPENCLAW_HOME` 未设置时上游
+CLI 用法纯透传），并从 `resolveToCwd` 调用——它是 read/write/edit/find/
+grep/ls 全部 session 文件工具的公共解析口，读写从此始终同一棵树。前缀比较是
+`legacy + 分隔符` 的整串相等，活树 `openclaw-8.1` 天然不中（下一个分隔位
+不同）；win32/darwin 大小写不敏感。配套导出 `resolveToCwdLiteral`（不重定向
+的解析），write 工具仅在实际发生重定向时用活树路径回显结果消息
+（`reportedPath`），让模型下一轮自愈到正确路径；其余调用保持原样回显旧行为。
+
+**排序**：必须 `zz-` 前缀——它改写 `openclaw-write-noop-no-terminate.patch`
+动过的同一片 write.ts 区域（no-op 分支与 `resolveWriteDetails` 的报路径），
+得叠加在其后。
+
+**验证**：`path-utils.test.ts` 新增 5 条重定向用例（死树→活树、活树/无关树
+不动、无 env 透传、resolveToCwd 串联）、`write.test.ts` 新增 1 条端到端
+（落盘活树 + 回显活树路径 + 死树 ENOENT），两文件 76 过 2 skip；应用器
+patch 全 skip、sentinel 全过；`v20260801UpgradeDecisions` 集合相等测试同步
+登记。App 侧配套（同一定案、非本 patch）：`RunSessionModal` 的切片锚优先从
+sessionKey 提取 run UUID——手动轮台账 `detail.runId` 是
+`manual:<jobId>:<ts>:<seq>` 形态，与切片一级锚的 UUID 后缀永不匹配。
+
+**生效条件**：改的是引擎源码 → 必须重建 runtime（`openclaw:runtime:*`）并
+重启引擎。
+**退役条件**：上游自带 legacy home 重定向（或桌面端不再存在双树并存格局）
+时删掉本 patch。
+
+## 热重载不再杀在跑轮：model-runtime 作用域剔除无关路径 + 悬空重建并入最新作用域（1110）
+
+`openclaw-model-runtime-reload-scope.patch` 修掉「写配置 → 引擎热重载 → 在跑轮被杀」
+这条根因链（0926 `mcp-hot-reload-disposes-live-runs` 簇的再现）。
+
+**现场**（1110 测试机 TWT 取证，11-02 三次实证 11:00 / 11:29 / 20:49）：用户同时在跑
+3 个任务，每次提问「思考几分钟→卡住→报错」。日志链：app `syncOpenClawConfig` 写
+`agents.entries.twin-*` / `agents.defaults.sessionStore`（twin 发布、HEARTBEAT 修复）→
+网关 `config hot reload applied`（config.set 热投递失败时文件监听 fallback 延迟可达
+40s，turn 起跑闸管不住）→ 在跑轮死于 `prepared model runtime plugin generation was
+superseded` → UI「刚更新了配置或插件，AI 引擎重启了一下，这一轮被中断」。「思考几分钟」
+= 被杀轮重驱 + `late_completion_after_downstream_close`（三天 841 次，被杀 run 中断
+模型请求、上游继续生成所致）。
+
+**两处治本**：
+
+1. `src/gateway/server-reload-model-runtime-scope.ts` —— `resolveReloadAgentIds` 新增
+   `MODEL_RUNTIME_IRRELEVANT_PATH_PREFIXES`（`meta` / `skills` / `session` /
+   `agents.defaults.sessionStore` / `agents.defaults.heartbeat`）。这些路径要么映射
+   `config-reload-plan` 的 `kind: "none"`、要么只是 hooks/heartbeat 热动作，都不参与
+   prepared runtime 的 ownerKey 或 catalog 戳，却原来会把作用域打成 undefined（全量）。
+   全无关写入现在解析成**空集**：`refreshPreparedModelRuntimeSnapshots` 只推 config 戳、
+   不换代、不动任何在跑租约。`agents.entries.*` 本地变更仍按 agent 作用域；
+   `agents.defaults.model` / `sandbox` / `models.providers.*` 等真影响 runtime 的仍全量。
+2. `src/agents/prepared-model-runtime.refresh-scope.ts` —— `resolveSafeRefreshAgentIds`
+   原来见 out-of-scope owner 处于 `needsRefresh` 就降级全量。但每次 refresh 都 bump
+   `refreshRequestEpoch`，早先那次 scoped 刷新的队列重建**已被作废悬空**，降级全量
+   = 杀所有在跑轮去重建本该那次重建的 owner。现在把悬空 owner **并入本次作用域**
+   （`resolved.add`），由最新 publication 接管重建。
+
+**测试**：`server-reload-model-runtime-scope.test.ts` 直接拿三次事故的原始 changedPaths
+钉回归（空集返回、无关路径不触发全量、真 defaults 仍全量）；
+`prepared-model-runtime.scoped-refresh.test.ts` 新增「第一次 scoped 刷新在途 + 空集刷新
+同步闯入」用例（buildCounts `[2,1]`，降级形态 `[2,2]` 即失败）。18/18 过。大范围 A/B
+对照：`prepared-model-runtime` / `lifecycle` 两份带不带本 patch 失败数完全一致（34，全是
+`D:\tmp` vs `/tmp` 的 Windows 路径既有红基线，与本 patch 无关）。
+
+**生效条件**：改的是引擎源码 → **必须重建 runtime**（`openclaw:runtime:*`，验证=
+patchHash 变，重建前关 dev 应用）。已发布包不受影响，测试机要装新包才修好。
+
+**退役条件**：上游 `resolveReloadAgentIds` 自带 model-runtime 作用域判定时删掉本 patch。
 ## chat.send pluginFilter 的 attempt 装配缺行（1030）
 
 `zzz-openclaw-chat-send-plugin-filter.patch` 原始落地漏了 gateway 嵌入式 attempt 的装配行：

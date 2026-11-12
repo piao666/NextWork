@@ -839,8 +839,10 @@ function toClassification(
   pluginIds: ReadonlySet<string> | null,
 ): DirectClassification | null {
   const complexity = parsed.complexity;
-  const category = parsed.category;
+  const category = typeof parsed.category === 'string' ? parsed.category.trim() : parsed.category;
   if (!isValidComplexity(complexity)) return null;
+  // B2：category 带首尾空白 → trim 后对表（合并自 feat/11-30 分支的加固：
+  // 模型吐 " chitchat " 这类带空白回包，trim 前后语义相同，不该判 invalid）。
   if (!isValidCategory(category)) return null;
   const classification: DirectClassification = {
     complexity,

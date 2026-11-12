@@ -8,6 +8,7 @@ DISTILLATION_EXTENSIONS,
 DistillationErrorCode,   type DistillationInput, distillationInputSchema, type DistillationJob, DistillationLimits,   DistillationStage, DistillationStatus,
   type DocumentBlock, extractionSchema, isDistillationActive, type ParsedDocument,
 planSchema, } from '../../shared/agentDistillation/contracts';
+import { distillationProgress } from '../../shared/agentDistillation/progress';
 import { ResolutionContract } from '../../shared/agentDistillation/v131';
 import { renderArtifacts, upgradeDefaultUserProfile } from './artifacts';
 import { logDistillationResult, logDistillationStarted } from './diagnostics';
@@ -16,6 +17,8 @@ import {
   applyExperienceDecision, chunkBlocks, type GenerateText, generateValidated, materializeExperience,
 MergeDecision,   mergeDecisionSchema, planModelInput, reconciliationInput, validateEvidence, validateMergeDecision,
 } from './generation';
+import { prepareKnowledgeReferences } from './knowledgeReferences';
+import { retryModelRequest } from './modelRetry';
 import { type DistillationPrompts, promptFingerprint } from './prompts';
 import { modelRequestTimeoutMs } from './requestPolicy';
 import { DistillationStore, type StoredJob } from './store';
@@ -117,9 +120,10 @@ export class DistillationService {
     const stage = (value: DistillationStage, completed = 0, total = 0): void => {
       assertActive();
       stored.job.stage = value; stored.job.completed = completed; stored.job.total = total;
+      stored.job.progressPercent = distillationProgress(stored.job);
       this.store.save(stored);
     };
-    const generate: GenerateText = async request => {
+    const generateOnce: GenerateText = async request => {
       assertActive();
       const startedAt = Date.now();
       const call = ++modelSequence;
@@ -153,6 +157,8 @@ export class DistillationService {
         console.log(`[Distillation] Model request ended job=${stored.job.id} stage=${stored.job.stage} task=${request.extractionKey ?? stored.job.stage} call=${call} durationMs=${duration}`);
       }
     };
+    const generate: GenerateText = request => retryModelRequest(() => generateOnce(request), signal, assertActive,
+      (attempt, delayMs) => console.warn(`[Distillation] Retrying transient model request job=${stored.job.id} stage=${request.stage ?? stored.job.stage} task=${request.extractionKey ?? request.stage ?? stored.job.stage} retry=${attempt} delayMs=${delayMs}`));
     try {
       logDistillationStarted(stored, runId, startedAt);
       if (stored.published) {
@@ -200,6 +206,8 @@ export class DistillationService {
         const pipeline = stored.workflow === DistillationWorkflow.BaseThenExperience ? runTwoPhasePipeline : runV13Pipeline;
         const ready = await pipeline({ stored, deps: this.deps, directory, generate, signal, stage, assertActive, save: () => this.store.save(stored) });
         if (!ready) return;
+        prepareKnowledgeReferences(stored);
+        this.store.save(stored);
         stage(DistillationStage.Publish);
         await this.deps.publish(stored, signal);
         assertActive();

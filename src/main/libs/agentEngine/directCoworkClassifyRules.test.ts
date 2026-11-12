@@ -187,78 +187,15 @@ describe('matchClassificationRules · short-anaphora 继承', () => {
     expect(hit?.tierFloor).toBeNull();
   });
 
-  describe('B1：继承 strong 下限的新鲜度两道门', () => {
+  test('B1：继承 strong 下限不按时间失效（2026-11-11 拍板取消新鲜度门）', () => {
     const inherited = { category: 'writing:draft', complexity: 'simple' };
-    const NOW = Date.parse('2026-11-06T12:00:00+08:00');
-
-    test('门①：间隔未超 60 分钟 → 保留 strong 下限', () => {
-      const hit = matchClassificationRules({
-        prompt: '继续',
-        inheritedClassification: inherited,
-        inheritedTier: 'strong',
-        latestTs: '2026-11-06T11:30:00+08:00',
-        nowMs: NOW,
-      });
-      expect(hit?.tierFloor).toBe('strong');
-      expect(hit?.classification).toEqual(inherited);
+    const hit = matchClassificationRules({
+      prompt: '继续',
+      inheritedClassification: inherited,
+      inheritedTier: 'strong',
     });
-
-    test('门①：间隔超过 60 分钟 → 丢下限，分类照常继承', () => {
-      const hit = matchClassificationRules({
-        prompt: '继续',
-        inheritedClassification: inherited,
-        inheritedTier: 'strong',
-        latestTs: '2026-11-06T10:30:00+08:00',
-        nowMs: NOW,
-      });
-      expect(hit?.tierFloor).toBeNull();
-      expect(hit?.classification).toEqual(inherited);
-    });
-
-    test('门①：过时且无可继承分类 → 整条规则不命中（落模型）', () => {
-      expect(
-        matchClassificationRules({
-          prompt: '继续',
-          inheritedClassification: null,
-          inheritedTier: 'strong',
-          latestTs: '2026-11-05T12:00:00+08:00',
-          nowMs: NOW,
-        }),
-      ).toBeNull();
-    });
-
-    test('门②：前一轮提问是轻交互（今天星期几）→ 丢下限', () => {
-      const hit = matchClassificationRules({
-        prompt: '继续',
-        inheritedClassification: inherited,
-        inheritedTier: 'strong',
-        latestTs: '2026-11-06T11:58:00+08:00',
-        latestPrompt: '今天星期几？',
-        nowMs: NOW,
-      });
-      expect(hit?.tierFloor).toBeNull();
-    });
-
-    test('门②：前一轮提问是真任务 → 保留下限', () => {
-      const hit = matchClassificationRules({
-        prompt: '继续',
-        inheritedClassification: inherited,
-        inheritedTier: 'strong',
-        latestTs: '2026-11-06T11:58:00+08:00',
-        latestPrompt: '帮我做一份季度总结报告',
-        nowMs: NOW,
-      });
-      expect(hit?.tierFloor).toBe('strong');
-    });
-
-    test('缺时间戳 / nowMs / 前轮原文 → 两道门都不生效（旧行为）', () => {
-      const hit = matchClassificationRules({
-        prompt: '继续',
-        inheritedClassification: inherited,
-        inheritedTier: 'strong',
-      });
-      expect(hit?.tierFloor).toBe('strong');
-    });
+    expect(hit?.tierFloor).toBe('strong');
+    expect(hit?.classification).toEqual(inherited);
   });
 });
 

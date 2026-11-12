@@ -85,6 +85,12 @@ export interface TaskState {
 export interface ScheduledTask {
   id: string;
   name: string;
+  /**
+   * 引擎的人类可读标签（可选）。`name` 是路由/去重身份，对话里由模型创建的
+   * 任务常常是英文 slug，中文名只落在 displayName。所有面向用户的名称渲染应走
+   * `resolveTaskDisplayName(task)`（src/scheduledTask/displayName.ts）。
+   */
+  displayName?: string;
   description: string;
   enabled: boolean;
   schedule: Schedule;
@@ -104,6 +110,16 @@ export interface ScheduledTaskRun {
   taskId: string;
   sessionId: string | null;
   sessionKey: string | null;
+  /**
+   * 引擎 CronRunLogEntry.runId —— 会话消息 metadata 里 `openclawCronRunSessionKey`
+   * （`cron:<jobId>:run:<runId>`）的 run 段。运行历史弹窗靠它把「整个会话」切成
+   * 「本轮 run」的消息（2026-11-05：一个任务复用同一 session，轮次全叠在一起，
+   * 点开一条历史会看到所有轮的思考行和输出）。
+   *
+   * 注意与上面的 id 区分：id 是 `jobId-ts` 拼出来的稳定展示键，不是引擎的 runId。
+   * 老记录/引擎未回填时为 null，弹窗切片退回时间戳就近锚定。
+   */
+  runId?: string | null;
   status: TaskStatus;
   startedAt: string;
   finishedAt: string | null;

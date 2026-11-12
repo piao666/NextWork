@@ -299,8 +299,9 @@ describe("preflightCronModelProvider", () => {
   it("reports a nested guarded-fetch deadline separately from endpoint failures", async () => {
     const timeoutError = new Error("request timed out");
     timeoutError.name = "TimeoutError";
-    fetchWithSsrFGuardMock.mockRejectedValueOnce(
-      new TypeError("fetch failed", { cause: timeoutError }),
+    const guardedDeadline = new TypeError("fetch failed", { cause: timeoutError });
+    fetchWithSsrFGuardMock.mockRejectedValueOnce(guardedDeadline).mockRejectedValueOnce(
+      guardedDeadline,
     );
 
     const result = await preflightCronModelProvider({
@@ -324,10 +325,171 @@ describe("preflightCronModelProvider", () => {
       throw new Error(`expected preflight unavailable, got ${result.status}`);
     }
     expect(result.reason).toContain(
-      "Last error: Local provider preflight exceeded its configured 2500ms deadline | " +
+      "Last error: Local provider preflight exceeded its configured 6000ms deadline | " +
         "fetch failed | request timed out",
     );
     expect(result.reason).not.toContain("ECONNREFUSED");
+    // The deadline retried once under the wider budget before giving up.
+    expect(fetchWithSsrFGuardMock).toHaveBeenCalledTimes(2);
+    expect(fetchWithSsrFGuardMock.mock.calls[0]?.[0]).toMatchObject({ timeoutMs: 2_500 });
+    expect(fetchWithSsrFGuardMock.mock.calls[1]?.[0]).toMatchObject({ timeoutMs: 6_000 });
+  });
+
+  it("recovers when a starved deadline succeeds on the extended retry", async () => {
+    const timeoutError = new Error("request timed out");
+    timeoutError.name = "TimeoutError";
+    fetchWithSsrFGuardMock
+      .mockRejectedValueOnce(new TypeError("fetch failed", { cause: timeoutError }))
+      .mockResolvedValueOnce({
+        response: { status: 200 },
+        release: vi.fn(async () => {}),
+      });
+
+    const result = await preflightCronModelProvider({
+      cfg: {
+        models: {
+          providers: {
+            vllm: {
+              api: "openai-completions",
+              baseUrl: "http://127.0.0.1:47912/v1",
+              models: [],
+            },
+          },
+        },
+      },
+      provider: "vllm",
+      model: "qwen3.7-max",
+    });
+
+    expect(result).toEqual({ status: "available" });
+    expect(fetchWithSsrFGuardMock).toHaveBeenCalledTimes(2);
+    expect(fetchWithSsrFGuardMock.mock.calls[1]?.[0]).toMatchObject({ timeoutMs: 6_000 });
+  });
+
+  it("caches a deadline failure briefly so later runs re-probe instead of fast-failing", async () => {
+    const timeoutError = () => Object.assign(new Error("request timed out"), {
+      name: "TimeoutError",
+    });
+    fetchWithSsrFGuardMock
+      .mockRejectedValueOnce(new TypeError("fetch failed", { cause: timeoutError() }))
+      .mockRejectedValueOnce(new TypeError("fetch failed", { cause: timeoutError() }));
+
+    const cfg = {
+      models: {
+        providers: {
+          vllm: {
+            api: "openai-completions" as const,
+            baseUrl: "http://127.0.0.1:47912/v1",
+            models: [],
+          },
+        },
+      },
+    };
+    const first = await preflightCronModelProvider({
+      cfg,
+      provider: "vllm",
+      model: "qwen3.7-max",
+      nowMs: 1_000,
+    });
+    // Within the short deadline ttl: served from cache, no new probe.
+    const cached = await preflightCronModelProvider({
+      cfg,
+      provider: "vllm",
+      model: "qwen3.7-max",
+      nowMs: 1_000 + 1_000,
+    });
+    expect(first.status).toBe("unavailable");
+    expect(cached.status).toBe("unavailable");
+    if (first.status !== "unavailable" || cached.status !== "unavailable") {
+      throw new Error("expected both preflights unavailable");
+    }
+    expect(first.retryAfterMs).toBe(5_000);
+    expect(cached.retryAfterMs).toBe(5_000);
+    expect(fetchWithSsrFGuardMock).toHaveBeenCalledTimes(2);
+
+    // Past the short ttl the endpoint is probed again rather than reusing the
+    // failure for the full five-minute window.
+    fetchWithSsrFGuardMock.mockResolvedValueOnce({
+      response: { status: 200 },
+      release: vi.fn(async () => {}),
+    });
+    const recovered = await preflightCronModelProvider({
+      cfg,
+      provider: "vllm",
+      model: "qwen3.7-max",
+      nowMs: 1_000 + 5_001,
+    });
+    expect(recovered).toEqual({ status: "available" });
+    expect(fetchWithSsrFGuardMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("treats a doubly starved deadline as reachable so the runner reports the real error", async () => {
+    // Field measurement from the 11-09 diagnostics: a 2500ms deadline timer fired
+    // 5198ms late during gateway startup, and startup starvation reached 215s. The
+    // extended 6000ms budget cannot survive that, so both probes overshooting is
+    // evidence about the event loop, not about the endpoint. Such a run must be
+    // handed to the runner instead of being skipped AND cached as "unavailable".
+    let clockMs = 0;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => clockMs);
+    const starvedDeadline = () =>
+      new TypeError("fetch failed", {
+        cause: Object.assign(new Error("request timed out"), { name: "TimeoutError" }),
+      });
+    fetchWithSsrFGuardMock
+      .mockImplementationOnce(async () => {
+        clockMs += 5_198;
+        throw starvedDeadline();
+      })
+      .mockImplementationOnce(async () => {
+        clockMs += 215_285;
+        throw starvedDeadline();
+      });
+
+    const cfg = {
+      models: {
+        providers: {
+          vllm: {
+            api: "openai-completions" as const,
+            baseUrl: "http://127.0.0.1:42247/v1",
+            models: [],
+          },
+        },
+      },
+    };
+    const first = await preflightCronModelProvider({
+      cfg,
+      provider: "vllm",
+      model: "deepseek-v4.1-flash-1017",
+      nowMs: 1_000,
+    });
+    expect(first).toEqual({ status: "available" });
+    expect(fetchWithSsrFGuardMock).toHaveBeenCalledTimes(2);
+
+    // The starved verdict is cached briefly, and while it is cached sibling jobs
+    // in the same startup window also run instead of fast-failing.
+    const cached = await preflightCronModelProvider({
+      cfg,
+      provider: "vllm",
+      model: "deepseek-v4.1-flash-1017",
+      nowMs: 1_000 + 9_999,
+    });
+    expect(cached).toEqual({ status: "available" });
+    expect(fetchWithSsrFGuardMock).toHaveBeenCalledTimes(2);
+
+    // Past the short ttl the endpoint is probed again rather than being presumed
+    // healthy for the full five-minute window.
+    fetchWithSsrFGuardMock.mockRejectedValueOnce(
+      Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }),
+    );
+    const reprobed = await preflightCronModelProvider({
+      cfg,
+      provider: "vllm",
+      model: "deepseek-v4.1-flash-1017",
+      nowMs: 1_000 + 10_001,
+    });
+    expect(reprobed.status).toBe("unavailable");
+    expect(fetchWithSsrFGuardMock).toHaveBeenCalledTimes(3);
+    nowSpy.mockRestore();
   });
 
   it("preserves nested abort details without classifying a generic abort as timeout", async () => {

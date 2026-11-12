@@ -112,7 +112,16 @@ export function updateOwnersForScopedRefresh(
   }
 }
 
-/** Keeps a requested scope only when every retained owner has identical prepared dependencies. */
+/** Keeps a requested scope only when every retained owner has identical prepared dependencies.
+ *
+ * An owner invalidated by an earlier (now superseded) publication — `needsRefresh`
+ * still set — is adopted into the returned scope instead of degrading it to a full
+ * refresh: every refresh request bumps `refreshRequestEpoch`, so the earlier
+ * publication's queued rebuild is skipped and this latest publication is the only
+ * one left able to rebuild it. Degrading to a full refresh here would supersede
+ * every published generation — killing unrelated in-flight turns — exactly to
+ * rebuild owners a scoped rebuild would have covered.
+ */
 export function resolveSafeRefreshAgentIds(
   config: OpenClawConfig,
   options: PreparedModelRuntimeRefreshOptions,
@@ -122,6 +131,7 @@ export function resolveSafeRefreshAgentIds(
   if (!requested) {
     return undefined;
   }
+  const resolved = new Set(requested);
   const inputs = new Map(
     listConfiguredRefreshInputs(config, options, owners).flatMap((input) =>
       input.agentId ? [[input.agentId, input] as const] : [],
@@ -135,11 +145,16 @@ export function resolveSafeRefreshAgentIds(
     ) {
       continue;
     }
+    if (owner.needsRefresh) {
+      // The invalidated owner's rebuild was orphaned by a superseded publication;
+      // this publication adopts it (a missing input retires the owner instead).
+      resolved.add(owner.input.agentId);
+      continue;
+    }
     const input = inputs.get(owner.input.agentId);
     if (
       !input ||
       !owner.snapshot ||
-      owner.needsRefresh ||
       owner.catalogMode !== (options.catalogMode ?? "live") ||
       (options.pluginMetadataSnapshot &&
         owner.snapshot.metadataSnapshot !== options.pluginMetadataSnapshot) ||
@@ -148,5 +163,5 @@ export function resolveSafeRefreshAgentIds(
       return undefined;
     }
   }
-  return requested;
+  return resolved;
 }

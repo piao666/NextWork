@@ -272,6 +272,40 @@ const CONVERSATION_ONLY_ERROR_KEYS: ReadonlySet<string> = new Set<string>([
    * 等多个结算出口，风险大于收益。用户能感知到的变化是「不再被红条拦在输入框上方」。
    */
   CoworkErrorI18nKey.CronDeliveryTargetUnavailable,
+  /**
+   * 「这一轮定时任务从头到尾没回报过任何终态」——客户端等满追踪窗口后补判的那条
+   * （落点见 openclawRuntimeAdapter 的 surfaceDroppedCronRunNotice）。
+   *
+   * 与上面三条同构的**告知**，也是一条已经过时的判词：它是几十小时前某一轮丢了
+   * 终态的历史记录，留在对话流里能让人翻回去看清当时发生了什么；一旦被抬到输入框
+   * 上方，就成了「现在这一轮挂了、点重试」的待办 —— 而那颗「重试」重跑的是**整个
+   * 任务**（模型再跑一遍、再花一次钱），且重跑与当初丢终态的原因（应用退出/重启）
+   * 毫无关系。
+   *
+   * 2026-11-05 实机现场（钉钉私聊，job fa5805df「每日英语学习」）：会话中部躺着
+   * 11:01 与 11:09 两条这条错误（`coworkErrorCronRunNoResult`），尾部是同一天
+   * 18:13 的 `coworkErrorCronSilentCompletion`「已正常完成」—— 历史卡片被读成
+   * 「电脑端先报错并提前输出结束」，与手机端收到的那条正文对不上，用户据此判定
+   * 「同一轮既完成又失败」。silent completion 那条本来就只带 errorKey、不进错误条
+   * （见 coworkErrorClassify 里 CronSilentCompletion 的注释），这条也照同一口径，
+   * 两条判词才不会在同一屏上互相打架。
+   */
+  CoworkErrorI18nKey.CronRunNoResult,
+  /**
+   * 「操作者亲手停用任务」中止的那一轮（2026-11-07，诊断包 d97cd0b7「任务暂停
+   * 报错」定案）—— 用户主动暂停是正常收尾，不是待办更不是故障。
+   *
+   * ⚠️ 这一条只管**存量数据**：2026-11-07 起主进程的暂停出口
+   * （settleCronRunDisabledByOperator）落的是不带 `metadata.error` 的中性通知，
+   * 本来就不进这条判定链；但升级前落库的旧会话里躺着带 error + errorKey 的
+   * 旧形态（诊断包里 seq 365 那条），不加的话用户翻旧会话照样弹错误条 +
+   * 红卡，同一个动作新旧两个说法。
+   *
+   * 与上面四条同构地「留在对话流」；样式侧由 AssistantTurnBlock 对这个 key
+   * 退灰（见 renderSystemMessage 的 styledAsError）—— 旧消息因此从红卡回到
+   * 灰提示卡，与新落库形态一致。
+   */
+  CoworkErrorI18nKey.CronRunDisabledByOperator,
 ]);
 
 /**
@@ -282,6 +316,24 @@ const CONVERSATION_ONLY_ERROR_KEYS: ReadonlySet<string> = new Set<string>([
 export const isConversationOnlyError = (message: CoworkMessage): boolean => (
   typeof message.metadata?.errorKey === 'string'
   && CONVERSATION_ONLY_ERROR_KEYS.has(message.metadata.errorKey.trim())
+);
+
+/**
+ * 这条消息是不是「操作者停用任务」的**旧版错误条形态**（带 error + 暂停 errorKey）。
+ *
+ * 2026-11-07 起主进程对暂停落的是中性通知（不带 metadata.error，见
+ * settleCronRunDisabledByOperator）—— 那种形态 `isCoworkErrorBearingMessage`
+ * 本来就判 false，不走错误样式。这个 helper 认的是**升级前的存量消息**：
+ * 带着旧版的 error / isError 字段、errorKey 却是暂停 key。渲染成红卡会把它
+ * 说成故障，退灰（提示图标）才与新形态、与「暂停是用户自己的动作」一致。
+ *
+ * 唯一调用点：AssistantTurnBlock 的 styledAsError —— 把这类存量消息从错误
+ * 样式里摘出去。新形态不经过这里（非 error-bearing），不重复。
+ */
+export const isLegacyCronPausedErrorMessage = (message: CoworkMessage): boolean => (
+  isCoworkErrorBearingMessage(message)
+  && typeof message.metadata?.errorKey === 'string'
+  && message.metadata.errorKey.trim() === CoworkErrorI18nKey.CronRunDisabledByOperator
 );
 
 /**
@@ -718,6 +770,23 @@ const hasNamedCause = (message: CoworkMessage, scheduledTaskTurn = false): boole
   if (scheduledTaskTurn && resolveScheduledTaskOwnErrorKey(message)) return true;
   const detail = parseCoworkErrorDetail(message.metadata?.errorDetail);
   if (hasStructuredCoworkErrorCause(detail)) return true;
+  // 引擎 2026-11-07 起的显式判词（诊断包 d55f55f6）：那轮失败**没有留下任何原始
+  // 错误文本**——四个分类字段全空，errorDetail 里此前只剩 provider/model 两行，
+  // 用户看到会话红、界面一声不吭。引擎现在对这个形态落
+  // `unclassifiedRawError: "missing"`（值不含原文，canary 抑制语义不动）。
+  //
+  // 为什么它算「有原因」而 2026-09-29 拍板的「说不出原因就不弹」不再拦它：那次
+  // 拍板针对的是**零判词**的旧形态（引擎什么证据都没给，弹出来只能是猜的兜底
+  // 文案）。missing 是引擎**明说**的机器判词 —— 同上面 stopReason=length 那条
+  // 第 0 条先例的口径（「机器判词算引擎证据，拿它当原因比猜原文可靠」）。点亮后
+  // 错误条说 ModelRequestFailed 那句（重试是合理出路，不像超时类原样重发必再撞），
+  // 技术详情多一行「失败原因识别: 无原始错误文本（引擎未能归类）」。旧版引擎落
+  // 的消息没有这个标记，行为不变（仍不弹）。
+  //
+  // 只认 "missing" 这一个值：引擎对「有原文但认不出」报的是
+  // providerRuntimeFailureKind: "unclassified"（下面 engineTexts 那条老路自己认），
+  // 两档别混。
+  if (detail?.unclassifiedRawError === 'missing') return true;
   const engineTexts = [
     detail?.providerErrorType,
     detail?.providerErrorMessagePreview,
@@ -1067,6 +1136,48 @@ export const resolveSupersededCoworkErrorIds = (
     return new Set(group.map(entry => entry.id));
   }
   return EMPTY_ERROR_ID_SET;
+};
+
+/**
+ * 「只留在对话流」的错误提示被**背靠背的后续错误**取代时，旧提示不再渲染。
+ *
+ * 2026-11-07 用户拍板（1106 报障「17:30 报了 2 次提示」定案后续）：一次 run 丢终态
+ * 落下的 conversation-only 告知（如 CronRunNoResult「运行失败没有结果」）与**下一个
+ * 调度周期**的失败播报（如 CronModelPreflightSkipped「模型服务暂时无响应」）常在
+ * 同一 turn 尾部背靠背连挂——两次都是真实失败、无法按语义去重，但用户读到的就是
+ * 「报了两遍」。拍板口径：**展示最新的报错**——旧的那条讲的是更早一轮的结局，
+ * 新失败出现的那一刻它就过时了。
+ *
+ * 判据（刻意收窄，只动 conversation-only 那一族）：
+ *   - 消息 X 是 conversation-only 错误（CronRunNoResult / 限流、超时预算用尽 / 投递
+ *     渠道未启用 / 暂停告知——全是「告知」，不是待办）；
+ *   - X 之后**下一条非噪声消息**也是错误（isCoworkErrorBearingMessage，不限 key）；
+ *     「背靠背」是硬条件——中间隔过任何有内容的正常消息（成功回复、用户消息）都
+ *     不算取代，历史提示照常保留（用户翻回去还能看清当时发生了什么）。
+ *
+ * 不收的情形（有测试钉着）：
+ *   - 「引擎 429 错误在前 + 限流预算用尽告知在后」——conversation-only 在**后**，
+ *     判据方向不命中；这正是 2026-10-19 保住的两条都要显示的形状。
+ *   - 跨轮的新失败：旧提示与本轮错误之间隔着下一条 user 唤醒消息（新 turn），
+ *     不背靠背，不收。
+ */
+export const resolveStaleConversationOnlyErrorIds = (
+  messages: readonly CoworkMessage[],
+): ReadonlySet<string> => {
+  const staleIds = new Set<string>();
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index];
+    if (!isConversationOnlyError(message)) continue;
+    for (let next = index + 1; next < messages.length; next += 1) {
+      const nextMessage = messages[next];
+      if (isStreamNoise(nextMessage)) continue;
+      if (isCoworkErrorBearingMessage(nextMessage)) {
+        staleIds.add(message.id);
+      }
+      break;
+    }
+  }
+  return staleIds;
 };
 
 const buildErrorDetailLine = (message: CoworkMessage): string | null => {

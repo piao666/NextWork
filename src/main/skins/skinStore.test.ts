@@ -186,10 +186,14 @@ describe('SkinStore', () => {
       source: pathToFileURL(emblemPath).toString(),
     });
 
-    expect(backdrop.relativePath).toMatch(/^skin-one\/assets\/workspace-backdrop-[a-f0-9]{64}\.png$/);
+    expect(backdrop.relativePath).toMatch(/^skin-one\/assets\/workspace-backdrop-[a-f0-9]{64}\.webp$/);
     expect(emblem.relativePath).toMatch(/^skin-one\/assets\/home-emblem-[a-f0-9]{64}\.webp$/);
     expect(path.isAbsolute(backdrop.relativePath)).toBe(false);
-    expect(fs.readFileSync(path.join(rootDir, ...backdrop.relativePath.split('/')))).toEqual(fs.readFileSync(backdropPath));
+    // 2026-11-06 WebP 统一转码：PNG 源已重编码，落盘文件与源文件字节不再相等；
+    // 落盘内容必须是合法 WebP 且与记录的 contentHash 一致。
+    const storedBytes = fs.readFileSync(path.join(rootDir, ...backdrop.relativePath.split('/')));
+    expect(storedBytes).not.toEqual(fs.readFileSync(backdropPath));
+    expect(storedBytes.toString('ascii', 8, 12)).toBe('WEBP');
 
     const ready = await store.getSkin('skin-one');
     expect(ready?.status).toBe(SkinRecordStatus.Ready);

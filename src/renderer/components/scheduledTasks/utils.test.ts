@@ -14,8 +14,11 @@ import {
   formatScheduledTaskRunError,
   getTaskDisplayStatus,
   isEngineInternalSessionKey,
+  isLocalProviderSkippedError,
+  isPromptScheduleFrequencyMismatch,
   isSavedTaskModelRefTrusted,
   isScheduledTaskModelUnavailable,
+  isValidCronTimeZone,
   localizeScheduledTaskDeliveryError,
   resolveScheduledTaskErrorDetail,
   stripCronMetadataPrefix,
@@ -271,12 +274,61 @@ describe('isSavedTaskModelRefTrusted', () => {
 });
 
 describe('formatScheduledTaskLastError', () => {
+  test('endpoint-closed 判词追加后的 error 说「当前模型已不可用」（与详情弹窗统一）', () => {
+    // 2026-11-09 现场（诊断包 058d3126 第二版）：上游 400 InvalidEndpoint.ClosedEndpoint，
+    // 引擎洗成 schema 模板，main 侧 annotateRunsWithEndpointClosed /
+    // annotateTasksWithUpstreamEvidence 把 proxy 判词追加到 run.error / state.lastError
+    // 尾巴上。修复前 classify 认不出判词 → 运行历史列表与任务 banner 说
+    // 「请求内容异常」，详情弹窗（读翻案后的会话消息）说「当前模型已不可用」——
+    // 同一轮两句话打架，用户要求统一。
+    const annotated = 'LLM request failed: provider rejected the request schema or tool payload. '
+      + '({"error":{"message":"The request targeted an endpoint that is currently closed or '
+      + 'temporarily unavailable. Request id: 0217942049013153f3d3e58bfdffea9769710a7767b276c3db0389",'
+      + '"type":"Bad Request","param":"","code":"InvalidEndpoint.ClosedEndpoint"}})';
+    expect(formatScheduledTaskRunError(annotated)).toBe('当前模型已不可用，请重新选择');
+    expect(formatScheduledTaskLastError(annotated)).toBe('当前模型已不可用，请重新选择');
+  });
+
   test('replaces a skipped local provider preflight failure with friendly copy', () => {
     const rawError = 'Agent cron job uses lobsterai-server/qwen3.6-flash but the local provider endpoint is not reachable at http://127.0.0.1:50106/v1. Skipping this cron run; OpenClaw will retry the provider preflight on a later scheduled run. Last error: TimeoutError: request timed out';
 
     expect(formatScheduledTaskLastError(rawError)).toBe(
       i18nService.t('scheduledTasksLocalProviderRetrying'),
     );
+  });
+
+  test('replaces the current-shape preflight deadline skip with friendly copy', () => {
+    // 2026-11-06 现场（诊断包 定时 科技动态 ca349836）：预检 2500ms 超时被
+    // 记成 skipped，引擎现役判词是 `the local provider preflight failed at ...`
+    // （model-preflight.runtime.ts 的 formatUnavailableReason），旧正则只认
+    // 退役的 `endpoint is not reachable`，从未命中 —— 界面只剩「跳过」两个字。
+    const rawError = 'This automation uses lobsterai-server/qwen3.6-plus but the local provider preflight failed at http://127.0.0.1:50585/v1. The candidate is unavailable for this run; OpenClaw will retry its provider preflight on a later scheduled run. Last error: Local provider preflight exceeded its configured 2500ms deadline | request timed out';
+
+    expect(formatScheduledTaskLastError(rawError)).toBe(
+      i18nService.t('scheduledTasksLocalProviderRetrying'),
+    );
+    expect(isLocalProviderSkippedError(rawError)).toBe(true);
+  });
+
+  test('replaces the signed-out 503 guard error with the signed-out copy', () => {
+    // 2026-11-06 现场（诊断包 定时 每日分享一首古诗 2e712cff）：测试者退出登录
+    // 后定时任务照常触发，本机 token proxy 守卫回 503 "No auth tokens available"
+    // （请求没出本机），引擎包成 `HTTP 503: "No auth tokens available"`。
+    // 用户要求不要说成「服务端出现错误」。
+    const raws = [
+      'No auth tokens available',
+      '503 "No auth tokens available"',
+      'HTTP 503: "No auth tokens available"',
+    ];
+    for (const rawError of raws) {
+      expect(formatScheduledTaskLastError(rawError)).toBe(
+        i18nService.t('scheduledTasksAuthTokensUnavailable'),
+      );
+      expect(formatScheduledTaskRunError(rawError)).toBe(
+        i18nService.t('scheduledTasksAuthTokensUnavailable'),
+      );
+      expect(resolveScheduledTaskErrorDetail(rawError)).toBe(rawError);
+    }
   });
 
   test('uses neutral task-model copy for an ambiguous rate-limit error', () => {
@@ -348,11 +400,33 @@ describe('formatScheduledTaskLastError', () => {
   });
 
   test('replaces the missing engine provider credentials error with friendly copy', () => {
+    // 2026-11-07 用户拍板：定时任务展示口径里，「应用退出/重启窗口内的失败」一律
+    // 说会话流那句（1106 现场三个任务正在跑时退出应用，重启后引擎凭证还没同步
+    // 完，古诗/英语两个任务按「没配 provider」报出来；会话窗口里落的却是
+    // CronRunNoResult）。AuthMissing 在普通对话里仍是「定时任务触发时应用未启动」，
+    // 收窄只发生在定时任务这条展示链（见 utils.ts 的 RESTART_WINDOW_ERROR_KEYS）。
     const rawError = 'FailoverError: No API key found for provider "企业AI工作台". Auth store: C:\\Users\\cy599\\AppData\\Roaming\\NextWorkDev\\openclaw\\state\\agents\\main\\agent\\auth-profiles.json (agentDir: C:\\Users\\cy599\\AppData\\Roaming\\NextWorkDev\\openclaw\\state\\agents\\main\\agent). Configure auth for this agent (openclaw agents add <id>) or copy only portable static auth profiles from the main agentDir.';
 
-    expect(formatScheduledTaskLastError(rawError)).toBe(
-      i18nService.t('coworkErrorAuthMissing'),
-    );
+    const copy = i18nService.t('coworkErrorCronRunNoResult');
+    expect(formatScheduledTaskLastError(rawError)).toBe(copy);
+    // 运行历史行与运行弹窗走同一个 sibling，自动同步。
+    expect(formatScheduledTaskRunError(rawError)).toBe(copy);
+  });
+
+  test('replaces the gateway-restart interruption with the same restart-window copy', () => {
+    // 同一现场的第三种形态（小妙招 0c3b20f5）：引擎报
+    // `cron: job interrupted by gateway restart`。三个任务必须一字不差地落在
+    // 同一句上 —— 这就是问题二/三的收敛点。
+    const copy = i18nService.t('coworkErrorCronRunNoResult');
+    for (const rawError of [
+      'cron: job interrupted by gateway restart',
+      'cron: job interrupted by gateway restart (run 8ae855e6)',
+    ]) {
+      expect(formatScheduledTaskLastError(rawError)).toBe(copy);
+      expect(formatScheduledTaskRunError(rawError)).toBe(copy);
+      // 技术详情仍给引擎原文（诊断用），只有展示文案被改写。
+      expect(resolveScheduledTaskErrorDetail(rawError)).toBe(rawError);
+    }
   });
 
   test('replaces the engine legacy workspace-state block with friendly copy', () => {
@@ -679,6 +753,21 @@ describe('stripCronMetadataPrefix', () => {
 
     expect(stripCronMetadataPrefix(input)).toBe('每日发送2段简短的英语对话给我');
   });
+
+  // 2026-11-07 用户截图：「每日成语分享」的气泡顶部露出 `Recent conversation:` 英文块头
+  // 与中文条目。这是 sessionTarget=current 的任务才有的近期对话摘录，拼在路由前缀之后、
+  // 任务正文之前 —— 必须在剥掉 [cron:…] 之后再剥它，否则块头不落在文首、整条失配。
+  test('strips the engine recent-conversation block from current-target prompts', () => {
+    const input = [
+      '[cron:5661ec4f 每日成语分享] Recent conversation:',
+      '- Assistant: 📤 发送时间: 2026年10月22日 11:00 **一、刻舟求剑** - 拼音: kè zhōu qiú jiàn',
+      '- User: 继续',
+      '',
+      '请分享今天的成语',
+    ].join('\n');
+
+    expect(stripCronMetadataPrefix(input)).toBe('请分享今天的成语');
+  });
 });
 
 describe('isEngineInternalSessionKey', () => {
@@ -712,5 +801,93 @@ describe('isEngineInternalSessionKey', () => {
     expect(isEngineInternalSessionKey(null)).toBe(false);
     expect(isEngineInternalSessionKey(undefined)).toBe(false);
     expect(isEngineInternalSessionKey('   ')).toBe(false);
+  });
+});
+
+// 2026-11-05 现场（诊断包 7e16bbaf）：任务正文「每天」配 cron */10，用户改成
+// 「每次」后频率级防重复判据失效、每轮全量出稿。判定必须双向（更密 / 更稀都
+// 报）、保守（认不出的表达式不判）且绝不接进表单阻断校验。
+describe('isPromptScheduleFrequencyMismatch', () => {
+  test('现场形态：正文「每天」+ cron */10 报错配', () => {
+    expect(
+      isPromptScheduleFrequencyMismatch('每天推荐2个热度最高的娱乐新闻给我，不要重复', 'cron', '*/10 * * * *'),
+    ).toBe(true);
+  });
+
+  test('正文「每次」不构成频率约束，同调度不报', () => {
+    expect(
+      isPromptScheduleFrequencyMismatch('每次推荐2个热度最高的娱乐新闻给我，不要重复', 'cron', '*/10 * * * *'),
+    ).toBe(false);
+  });
+
+  test('频率词与调度档位一致时不报', () => {
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'daily', '')).toBe(false);
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'cron', '0 9 * * *')).toBe(false);
+    expect(isPromptScheduleFrequencyMismatch('每周汇总', 'weekly', '')).toBe(false);
+    expect(isPromptScheduleFrequencyMismatch('每小时提醒', 'cron', '0 * * * *')).toBe(false);
+    expect(isPromptScheduleFrequencyMismatch('每小时提醒', 'hourly', '')).toBe(false);
+  });
+
+  test('反向错配也报：正文「每天」配每周调度', () => {
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'weekly', '')).toBe(true);
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'cron', '0 9 * * 1')).toBe(true);
+  });
+
+  test('cron 每 15 分钟配「每天」也报；dom 约束走月级档', () => {
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'cron', '*/15 * * * *')).toBe(true);
+    expect(isPromptScheduleFrequencyMismatch('每周发一条', 'cron', '0 9 1 * *')).toBe(true);
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'cron', '0 9 1 * *')).toBe(true);
+  });
+
+  test('「每月」不在词表：正文只写每月时不判', () => {
+    expect(isPromptScheduleFrequencyMismatch('每月发一条', 'daily', '')).toBe(false);
+  });
+
+  test('解析不了的 cron 字段与 once/advanced 不判（宁漏勿误）', () => {
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'cron', 'L W * * MON')).toBe(false);
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'cron', '')).toBe(false);
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'once', '')).toBe(false);
+    expect(isPromptScheduleFrequencyMismatch('每天发一条', 'advanced', '')).toBe(false);
+  });
+
+  test('无频率词的正文一律不报', () => {
+    expect(isPromptScheduleFrequencyMismatch('推荐2个娱乐新闻', 'cron', '*/10 * * * *')).toBe(false);
+    expect(isPromptScheduleFrequencyMismatch('', 'daily', '')).toBe(false);
+  });
+});
+
+// 2026-11-05 现场：时区填成 `bejing`（既拼错又非 IANA 名），表单原样透传给引擎，
+// cron.add 在 croner 的 CronDate/toTZ 里炸出一大段英文原文。判据必须与引擎同源
+// （都是 Intl.DateTimeFormat 试一遍），既不误拦引擎认得的别名，也不放过漏网的写法。
+describe('isValidCronTimeZone', () => {
+  test('现场形态：bejing / beijing / Asia/Beijing 一律判非法', () => {
+    expect(isValidCronTimeZone('bejing')).toBe(false);
+    expect(isValidCronTimeZone('beijing')).toBe(false);
+    expect(isValidCronTimeZone('Asia/Beijing')).toBe(false);
+    expect(isValidCronTimeZone('Shanghai')).toBe(false);
+  });
+
+  test('标准 IANA 名合法，大小写不敏感', () => {
+    expect(isValidCronTimeZone('Asia/Shanghai')).toBe(true);
+    expect(isValidCronTimeZone('asia/shanghai')).toBe(true);
+    expect(isValidCronTimeZone('  Asia/Shanghai  ')).toBe(true);
+    expect(isValidCronTimeZone('UTC')).toBe(true);
+  });
+
+  test('引擎认得的别名不误拦（US/Eastern、PRC、Japan、Etc/GMT-8）', () => {
+    expect(isValidCronTimeZone('US/Eastern')).toBe(true);
+    expect(isValidCronTimeZone('PRC')).toBe(true);
+    expect(isValidCronTimeZone('Japan')).toBe(true);
+    expect(isValidCronTimeZone('Etc/GMT-8')).toBe(true);
+  });
+
+  test('GMT+8 / UTC+8 这类偏移写法引擎不认，判非法', () => {
+    expect(isValidCronTimeZone('GMT+8')).toBe(false);
+    expect(isValidCronTimeZone('UTC+8')).toBe(false);
+  });
+
+  test('留空合法（表示用系统时区），纯空白同视', () => {
+    expect(isValidCronTimeZone('')).toBe(true);
+    expect(isValidCronTimeZone('   ')).toBe(true);
   });
 });

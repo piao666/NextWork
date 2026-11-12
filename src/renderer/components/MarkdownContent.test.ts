@@ -7,7 +7,6 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, test } from 'vitest';
 
 import MarkdownContent, {
-  getLargeMarkdownPreview,
   isInternalHref,
   safeUrlTransform,
   shouldUseLargeMarkdownPreview,
@@ -146,27 +145,43 @@ test('large markdown preview threshold only applies to oversized content', () =>
   expect(shouldUseLargeMarkdownPreview('x'.repeat(8 * 1024 + 1))).toBe(true);
 });
 
-test('large markdown preview keeps the head and latest tail', () => {
-  const content = `head-${'x'.repeat(8 * 1024)}-middle-${'y'.repeat(8 * 1024)}-tail`;
-  const preview = getLargeMarkdownPreview(content);
-
-  expect(preview.startsWith('head-')).toBe(true);
-  expect(preview).toContain('\n...\n');
-  expect(preview.endsWith('-tail')).toBe(true);
-  expect(preview.length).toBeLessThan(content.length);
-});
-
-test('large markdown preview can be disabled for full document renderers', () => {
-  const content = `# Full file\n\n${'x'.repeat(8 * 1024 + 1)}`;
-  const defaultHtml = renderToStaticMarkup(React.createElement(MarkdownContent, { content }));
-  const fullHtml = renderToStaticMarkup(React.createElement(MarkdownContent, {
+test('oversized markdown defaults to a collapsed block that still renders the whole document', () => {
+  // 2026-11-07：推翻 11-06 的「y 轴全部放开」。几十页的文件整篇铺开会把会话拉得很长，
+  // 所以超阈值默认收起；但收起态必须**完整渲染 markdown**（表格/标题照常），
+  // 只在外面加高度上限 + 块内滚动，不能退回「首 4KB + ... + 尾 8KB」的纯文本预览。
+  const content = `# Full file\n\n${'x '.repeat(4 * 1024)}\n\n尾段标记 tail-marker`;
+  const collapsedHtml = renderToStaticMarkup(React.createElement(MarkdownContent, { content }));
+  const disabledHtml = renderToStaticMarkup(React.createElement(MarkdownContent, {
     content,
     enableLargePreview: false,
   }));
 
-  expect(defaultHtml).toMatch(/内容较大|Large content/);
-  expect(fullHtml).not.toMatch(/内容较大|Large content/);
-  expect(fullHtml).toContain('Full file');
+  // 正文整篇都在（含最后一段），说明不是截断预览。
+  expect(collapsedHtml).toContain('Full file');
+  expect(collapsedHtml).toContain('tail-marker');
+  expect(collapsedHtml).not.toContain('...');
+  // 收起态：限高 + 块内纵向滚动 + 展开入口。
+  expect(collapsedHtml).toContain('max-h-[560px]');
+  expect(collapsedHtml).toContain('overflow-y-auto');
+  expect(collapsedHtml).toMatch(/展开|Expand/);
+  expect(collapsedHtml).not.toMatch(/>收起</);
+  expect(collapsedHtml).not.toMatch(/>Collapse</);
+
+  // 显式关掉折叠的入口（右侧产物预览、分身编辑器）保持原样：无限高、无按钮。
+  expect(disabledHtml).toContain('Full file');
+  expect(disabledHtml).toContain('tail-marker');
+  expect(disabledHtml).not.toContain('max-h-[560px]');
+  expect(disabledHtml).not.toMatch(/展开|Expand|收起|Collapse/);
+});
+
+test('small markdown never shows collapse controls or a height cap', () => {
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: '# Small file\n\nshort body',
+  }));
+
+  expect(html).toContain('Small file');
+  expect(html).not.toContain('max-h-[560px]');
+  expect(html).not.toMatch(/展开|Expand|收起|Collapse/);
 });
 
 test('compact spacing reduces list margins for user message rendering', () => {

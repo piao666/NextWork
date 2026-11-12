@@ -1,0 +1,222 @@
+diff --git a/src/agents/tools/skill-workshop-tool.review.test.ts b/src/agents/tools/skill-workshop-tool.review.test.ts
+index 2624b2865..2b04a0990 100644
+--- a/src/agents/tools/skill-workshop-tool.review.test.ts
++++ b/src/agents/tools/skill-workshop-tool.review.test.ts
+@@ -677,6 +677,10 @@ describe("skill_workshop review mode", () => {
+       }),
+     ).rejects.toThrow("reached its proposal mutation limit");
+     expect(proposalMutationBudget.completed).toBeUndefined();
+-    expect(proposalMutationBudget.failedMutations).toBe(1);
++    // 2026-11-07：「待修订提案不存在」属于模型自己换个 proposal_id 就能过的校验拒绝，
++    // 记 rejectedMutations，不再记 failedMutations —— 否则历史扫描会整批判死成
++    // 「扫描未完成：有提案没能保存」（见 review-rejection.ts）。
++    expect(proposalMutationBudget.rejectedMutations).toBe(1);
++    expect(proposalMutationBudget.failedMutations).toBeUndefined();
+   });
+ });
+diff --git a/src/agents/tools/skill-workshop-tool.ts b/src/agents/tools/skill-workshop-tool.ts
+index 3fba13d8c..cfbec0d68 100644
+--- a/src/agents/tools/skill-workshop-tool.ts
++++ b/src/agents/tools/skill-workshop-tool.ts
+@@ -14,6 +14,7 @@ import {
+ import { resolveSkillWorkshopConfig } from "../../skills/workshop/config.js";
+ import { stripProposalFrontmatterForSkill } from "../../skills/workshop/frontmatter.js";
+ import { resolveSkillWorkshopProjectionBudgets } from "../../skills/workshop/model-context-budget.js";
++import { isRecoverableReviewRejection } from "../../skills/workshop/review-rejection.js";
+ import {
+   applySkillProposal,
+   composeSkillBodyPatch,
+@@ -774,8 +775,18 @@ export function createSkillWorkshopTool(options: SkillWorkshopToolOptions): AnyA
+           if (error instanceof SkillProposalStaleTargetError) {
+             options.proposalMutationBudget.remaining += 1;
+           }
+-          options.proposalMutationBudget.failedMutations =
+-            (options.proposalMutationBudget.failedMutations ?? 0) + 1;
++          // 2026-11-07：把「模型自己改一改就能过」的校验拒绝单独计数，不参与判死。
++          // 历史扫描只做 update/revise 之后，这两条路都带硬门槛（先 read / 不撞已有
++          // pending / 有同名待修订提案），模型试错是常态而非故障；混进 failedMutations
++          // 就会让收尾的 complete 被判死，界面弹「有提案没能保存」而磁盘上什么都没坏。
++          // 仍然扣一次 mutation 预算（remaining 不退，模型自愈预算有限），只是不判死整批。
++          if (isRecoverableReviewRejection(error) || error instanceof SkillProposalStaleTargetError) {
++            options.proposalMutationBudget.rejectedMutations =
++              (options.proposalMutationBudget.rejectedMutations ?? 0) + 1;
++          } else {
++            options.proposalMutationBudget.failedMutations =
++              (options.proposalMutationBudget.failedMutations ?? 0) + 1;
++          }
+         }
+         throw error;
+       } finally {
+diff --git a/src/skills/workshop/history-scan-review.ts b/src/skills/workshop/history-scan-review.ts
+index d723493a6..064426974 100644
+--- a/src/skills/workshop/history-scan-review.ts
++++ b/src/skills/workshop/history-scan-review.ts
+@@ -14,7 +14,10 @@ import {
+   resolveSkillHistoryScanReviewOutcome,
+   assertSkillReviewRunSucceeded,
+ } from "./review-outcome.js";
+-import type { SkillWorkshopProposalReviewProgress } from "./types.js";
++import type {
++  SkillWorkshopProposalMutationBudget,
++  SkillWorkshopProposalReviewProgress,
++} from "./types.js";
+ 
+ export const HISTORY_SCAN_SESSION_SEGMENT = "skill-workshop-history-scan";
+ const HISTORY_SCAN_TIMEOUT_MS = 10 * 60_000;
+@@ -37,13 +40,17 @@ export async function runSkillHistoryScanReview(params: {
+   }
+   const modelRef =
+     params.modelRef ?? resolveDefaultModelForAgent({ cfg: params.config, agentId: params.agentId });
++  // 这里刻意不标 `SkillWorkshopProposalMutationBudget`：该类型里计数字段是可选，
++  // 标注后下游 `failedMutations + 1` 之类会变成 `number | undefined`。保持结构推断，
++  // 让本 run 的两个计数从一开始就是确定的 number。
+   const proposalMutationBudget = {
+     remaining: params.progress?.remaining ?? HISTORY_SCAN_MAX_PROPOSAL_MUTATIONS,
+     completed: params.progress?.proposalIds.length ?? 0,
+     successfulMutations: params.progress?.successfulMutations ?? 0,
+     failedMutations: 0,
++    rejectedMutations: 0,
+     mutatedProposalIds: new Set(params.progress?.proposalIds),
+-  };
++  } satisfies SkillWorkshopProposalMutationBudget;
+   // 可写技能清单必须在**同一次 run 内**读一次，塞进提示词（2026-10-31 Bug 2）。
+   // 之前审阅官看不到清单，只能凭对话里的字样猜技能名，猜出来的
+   // 「nextwork-feature-inventory」「macos-window-capture」在用户机器上根本不存在。
+@@ -148,6 +155,14 @@ export async function runSkillHistoryScanReview(params: {
+         + `${proposalMutationBudget.successfulMutations} succeeded`,
+     );
+   }
++  // 2026-11-07：模型可自愈的校验拒绝单列一档（见 review-rejection.ts）。它不判死，
++  // 但同样要在日志里留痕 —— 否则「扫描白跑」这类现场问题排查时看不见有过试错。
++  if ((proposalMutationBudget.rejectedMutations ?? 0) > 0) {
++    log.info(
++      `history scan recovered from ${proposalMutationBudget.rejectedMutations} rejected proposal mutation(s), `
++        + `${proposalMutationBudget.successfulMutations} succeeded`,
++    );
++  }
+   if (proposalReviewCompletion?.completed) {
+     return proposalMutationBudget.completed;
+   }
+diff --git a/src/skills/workshop/review-rejection.ts b/src/skills/workshop/review-rejection.ts
+new file mode 100644
+index 000000000..ba7f302c7
+--- /dev/null
++++ b/src/skills/workshop/review-rejection.ts
+@@ -0,0 +1,73 @@
++/**
++ * 2026-11-07（测试反馈：进化工坊扫描后弹「扫描未完成：有提案没能保存，稍后重试即可」）。
++ *
++ * 历史扫描改成「只更新不新建」之后，审阅官能进到写提案这一步的路径只剩两条，且都带硬门槛：
++ *   - `update`：必须先 read、不超读预算、且不能撞已有 pending；
++ *   - `revise`：要求有同名 pending 提案。
++ *
++ * 这些门槛拒绝 —— 同名 pending 已存在、revise 找不到待修订提案、修订没给任何字段、
++ * 读凭据过期、patch 引文对不上 —— **都不需要人来处理**：模型换个动作、换个 proposal_id、
++ * 补个字段、重新 read 就能过。它们和「提案真的没能保存」（磁盘 / 数据库 / 配额上限）
++ * 是两回事。
++ *
++ * 混在一档计数时，模型在「已装技能 + 零 pending」这个最常见组合上的正常试错会被记成
++ * `failedMutations`，收尾的 `action=complete` 被 `resolveSkillHistoryScanReviewOutcome`
++ * 判死，整批扫描白跑并弹「有提案没能保存」—— 而磁盘上什么都没坏。
++ *
++ * ⇒ 单独标成一类。工具层据此记 `proposalMutationBudget.rejectedMutations`，
++ *   不记 `failedMutations`；判死只看后者（见 `review-outcome.ts`）。
++ */
++export class SkillProposalReviewRejection extends Error {
++  constructor(message: string | undefined) {
++    super(message);
++    this.name = "SkillProposalReviewRejection";
++  }
++}
++
++/**
++ * 语义上同属「模型自己换个参数就能过」的既有文案。
++ *
++ * 这些串是 `service-query.ts` / `service.ts` 里写死的（读侧解析 revise 目标、修订字段闸），
++ * 它们都没带专属错误类型。工具层用前缀认领，**不改变下层抛错类型**，以免影响 CLI 与
++ * gateway 的既有行为；漏认一条只是退化成「照旧计 failed」这个旧行为，不会更糟。
++ * 改这几处文案时同步这里 —— 也同步 `WorkshopView.tsx` 的英文兜底表。
++ */
++const RECOVERABLE_REJECTION_PREFIXES = [
++  // service-query.ts：proposal_id / name 解析不到待修订提案。
++  "Skill proposal not found:",
++  "Only pending proposals can be revised.",
++  "No pending skill proposal matched:",
++  "Multiple pending skill proposals matched ",
++  // service.ts：修订一个字段都没给（模型常把正文塞进 collection）。
++  "Skill proposal revision requires at least one changed field.",
++  // store.ts：同目标技能已有 pending（2026-10-31 加的硬约束，报错里已给出该走 revise）。
++  "A pending proposal already exists for ",
++  // service-propose.ts：技能名不在可写清单里（提示词已摊出完整清单，改个名字就能过）。
++  "Skill not found:",
++  // service-propose.ts：update 既没给 content 也没给 composePatch；工具层 content 缺失。
++  "Update proposal requires content or composePatch.",
++  "proposal_content required",
++  // service-propose.ts：patch 引文对不上（重新 read 后再引用即可）。
++  "Patch oldString not found in the live skill body.",
++  "Patch oldString matches more than once in the live skill body.",
++  "Patch newString must not be empty when appending.",
++];
++
++/** 判定用：`instanceof` 对跨副本 / 转译产物不可靠，故同时认 name。 */
++export function isSkillProposalReviewRejection(error: unknown): boolean {
++  if (error instanceof SkillProposalReviewRejection) {
++    return true;
++  }
++  return error instanceof Error && error.name === "SkillProposalReviewRejection";
++}
++
++/** 是否属于「拒绝，但模型改一改就能过」这一类（类型或既有文案）。 */
++export function isRecoverableReviewRejection(error: unknown): boolean {
++  if (isSkillProposalReviewRejection(error)) {
++    return true;
++  }
++  if (!(error instanceof Error)) {
++    return false;
++  }
++  return RECOVERABLE_REJECTION_PREFIXES.some((prefix) => error.message.startsWith(prefix));
++}
+diff --git a/src/skills/workshop/store.ts b/src/skills/workshop/store.ts
+index 9aac7b6e4..1f5f644e0 100644
+--- a/src/skills/workshop/store.ts
++++ b/src/skills/workshop/store.ts
+@@ -334,11 +334,14 @@ export async function writeSkillProposal(params: {
+           // 用 JS 侧比对 target.skillFile 而不是在 SQL 里 json_extract：
+           // Kysely 的 where 不接受裸表达式，而这个仓库里没有 sql`` 的既有用法，
+           // pending 行本来就有上限（maxPending），全取回来比对代价可以忽略。
++          //
++          // 必须 selectAll() 而不是只取两列：`parseSkillProposalRow` 要拿整行做
++          // record_json 与列值的交叉校验，少列直接是类型错（也会漏掉校验）。
+           const pendingRows = executeSqliteQuerySync(
+             db,
+             kysely
+               .selectFrom("skill_workshop_proposals")
+-              .select(["proposal_id", "record_json"])
++              .selectAll()
+               .where("workspace_dir", "=", path.resolve(params.workspaceDir))
+               .where("status", "=", "pending"),
+           ).rows;
+diff --git a/src/skills/workshop/types.ts b/src/skills/workshop/types.ts
+index 681c64df4..a1ad2a0e3 100644
+--- a/src/skills/workshop/types.ts
++++ b/src/skills/workshop/types.ts
+@@ -78,6 +78,19 @@ export type SkillWorkshopProposalMutationBudget = {
+   successfulMutations?: number;
+   /** Failed or incompletely checkpointed reservations in the current model run. */
+   failedMutations?: number;
++  /**
++   * 2026-11-07：本 run 里被**模型自己就能改对**的校验拒掉的 mutation 次数。
++   *
++   * 历史扫描改成「只更新不新建」后，能进到写提案这一步的路径只剩 `update`（要先 read、
++   * 不超读预算、且不能撞已有 pending）和 `revise`（要求有同名 pending），两条都带硬门槛。
++   * 这些门槛拒绝（同名 pending 已存在 / revise 找不到待修订提案 / 修订没给字段 / patch
++   * 引文对不上）都不需要人处理，模型换个动作、补个字段、重新 read 就能过。
++   *
++   * 把它们和「提案真的没能保存」（磁盘/数据库/配额）混在一档，就会出现
++   * 「扫描未完成：有提案没能保存」这种整批白跑的假故障 —— 现场反馈的正是这条。
++   * ⇒ 单独计数，不参与 `resolveSkillHistoryScanReviewOutcome` 的判死（只看 failedMutations）。
++   */
++  rejectedMutations?: number;
+   /** Run-local identity set used to keep idea counts distinct. */
+   mutatedProposalIds?: Set<string>;
+   /** Content hash per live skill read this run; autonomous updates require a matching receipt. */

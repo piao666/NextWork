@@ -222,48 +222,50 @@ const KitsPopover: React.FC<KitsPopoverProps> = ({
             {i18nService.t('kitSearchNoResults')}
           </div>
         ) : (
-          filteredKits.map((kit) => {
-            const isActive = activeKitIds.includes(kit.id);
-            return (
-              <button
-                key={kit.id}
-                onClick={() => handleSelectKit(kit.id)}
-                className={`w-full flex items-start gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition-colors ${
-                  isActive
-                    ? 'bg-[rgba(41,74,251,0.1)] dark:bg-primary/15 hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-white/[0.08]'
-                    : 'hover:bg-surface-raised'
-                }`}
-              >
-                <KitIcon
-                  icon={kit.icon}
-                  className="mt-[3px] h-8 w-8"
-                  imgClassName="rounded-lg"
-                  fallbackClassName="rounded-lg bg-primary/10 text-primary"
-                  fallbackIconClassName="h-4 w-4"
-                />
-                <div className="flex-1 min-w-0">
-                  <div className="flex min-w-0 items-center gap-1.5">
-                    <span className="min-w-0 truncate text-[13px] font-semibold leading-5 text-foreground">
-                      {resolveLocalizedText(kit.name)}
-                    </span>
-                    {kit.author && (
-                      <span className="flex-shrink-0 rounded bg-surface-raised px-1.5 py-0.5 text-[10px] font-medium leading-none text-secondary">
-                        {i18nService.t('kitOfficial')}
+          <div className="space-y-0.5">
+            {filteredKits.map((kit) => {
+              const isActive = activeKitIds.includes(kit.id);
+              return (
+                <button
+                  key={kit.id}
+                  onClick={() => handleSelectKit(kit.id)}
+                  className={`w-full flex items-start gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition-colors ${
+                    isActive
+                      ? 'bg-[rgba(41,74,251,0.1)] dark:bg-primary/15 hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-white/[0.08]'
+                      : 'hover:bg-surface-raised'
+                  }`}
+                >
+                  <KitIcon
+                    icon={kit.icon}
+                    className="mt-[3px] h-8 w-8"
+                    imgClassName="rounded-lg"
+                    fallbackClassName="rounded-lg bg-primary/10 text-primary"
+                    fallbackIconClassName="h-4 w-4"
+                  />
+                  <div className="flex-1 min-w-0">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span className="min-w-0 truncate text-[13px] font-semibold leading-5 text-foreground">
+                        {resolveLocalizedText(kit.name)}
                       </span>
-                    )}
+                      {kit.author && (
+                        <span className="flex-shrink-0 rounded bg-surface-raised px-1.5 py-0.5 text-[10px] font-medium leading-none text-secondary">
+                          {i18nService.t('kitOfficial')}
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-0.5 truncate text-[12px] leading-4 text-secondary">
+                      {resolveLocalizedText(kit.description)}
+                    </p>
                   </div>
-                  <p className="mt-0.5 truncate text-[12px] leading-4 text-secondary">
-                    {resolveLocalizedText(kit.description)}
-                  </p>
-                </div>
-                {isActive && (
-                  <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded bg-[#294AFB]">
-                    <CheckIcon className="h-3 w-3 text-white" strokeWidth={3} />
-                  </span>
-                )}
-              </button>
-            );
-          })
+                  {isActive && (
+                    <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded bg-[#294AFB]">
+                      <CheckIcon className="h-3 w-3 text-white" strokeWidth={3} />
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
         )}
       </div>
 

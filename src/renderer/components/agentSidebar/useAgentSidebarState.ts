@@ -1,3 +1,4 @@
+import { AgentId } from '@shared/agent';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
@@ -12,6 +13,7 @@ import {
 } from '../../store/selectors/coworkSelectors';
 import type { CoworkSessionSummary } from '../../types/cowork';
 import { CoworkSessionStatusValue } from '../../types/cowork';
+import { compareAgentUsage } from '../../utils/agentUsageOrder';
 import {
   AgentSidebarIndicator,
   AgentSidebarPageSize,
@@ -124,6 +126,13 @@ export const sortAgentSidebarAgents = (
 ): AgentSidebarAgentSummary[] => {
   return [...agents].sort((a, b) => {
     if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    if (a.id === AgentId.Main || b.id === AgentId.Main) {
+      return Number(b.id === AgentId.Main) - Number(a.id === AgentId.Main);
+    }
+    if (!a.pinned) {
+      const usageOrder = compareAgentUsage(a, b);
+      if (usageOrder !== 0) return usageOrder;
+    }
     const aSortOrder = a.sortOrder ?? (a.pinned ? a.pinOrder : null) ?? Number.MAX_SAFE_INTEGER;
     const bSortOrder = b.sortOrder ?? (b.pinned ? b.pinOrder : null) ?? Number.MAX_SAFE_INTEGER;
     if (aSortOrder !== bSortOrder) return aSortOrder - bSortOrder;
@@ -293,6 +302,7 @@ export const useAgentSidebarState = ({
         pinned: agent.pinned ?? false,
         pinOrder: agent.pinOrder ?? null,
         lastUsedAt: agent.lastUsedAt ?? null,
+        createdAt: agent.createdAt,
         sidebarReadAt: agent.sidebarReadAt ?? null,
         agentsViewReadAt: agent.agentsViewReadAt ?? null,
         sortOrder: agent.sortOrder ?? null,

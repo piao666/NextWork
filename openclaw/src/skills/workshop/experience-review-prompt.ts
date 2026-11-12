@@ -70,7 +70,11 @@ function renderUsedSkillsSection(
   const shown = usedSkills
     .toSorted(compareRunSkillUsage)
     .slice(0, EXPERIENCE_REVIEW_MAX_SKILL_ENTRIES);
-  const header = "Skills actually used in this trajectory (authoritative runtime receipt):";
+  // 2026-11-09 措辞修正（算法综合方案 §1.4，防复燃）："authoritative runtime receipt"
+  // 把 read 口径回执说成权威使用证据，与 read≠applied 判定口径冲突。即时经验审阅
+  // 2026-11-01 起整体下线（本文件无生产调用方），改这句线上零影响；若将来恢复
+  // 即时审阅，这条口径必须保持——同 commit 更新 experience-review.test.ts 断言。
+  const header = "Skills READ this turn (candidate set — reads are not usage):";
   const preference =
     "Prefer improving a used Workshop-owned workspace skill when it governs the learning.";
   const reservedOmission = `(+${usedSkills.length} more used skills omitted)`;

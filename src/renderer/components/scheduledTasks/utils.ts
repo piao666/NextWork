@@ -1,11 +1,14 @@
 import cronstrue from 'cronstrue/i18n';
 
 import { classifyErrorKey, CoworkErrorI18nKey, isLobsterAIQuotaExhaustedError, looksLikeLocalizedErrorCopy } from '../../../common/coworkErrorClassify';
+import { stripCronCurrentConversationBlock } from '../../../common/cronCurrentConversation';
 import { stripCronRecentRunHistoryBlock } from '../../../common/cronRecentRunHistory';
+import { stripCronWorkspaceMemoryBlock } from '../../../common/cronWorkspaceMemory';
 import { stripCronUnattendedPreamble } from '../../../common/cronUnattendedPreamble';
 import { isScheduledTaskModelUnavailableError } from '../../../scheduledTask/modelUnavailable';
 import {
   CRON_DELIVERY_CHANNEL_UNAVAILABLE_RE,
+  isLocalProviderSkippedError,
   resolveScheduledTaskOnlyErrorKey,
 } from '../../../scheduledTask/scheduledTaskOnlyErrorKeys';
 import { isScheduledTaskTimeoutFailure } from '../../../scheduledTask/timeoutFailure';
@@ -37,6 +40,7 @@ import { resolveOpenClawModelRef } from '../../utils/openclawModelRef';
 // （2026-10-15 现场「访问流量太密集啦」vs「当前任务模型暂不可用」就是这两张
 // 表的分叉）。这里 re-export 维持旧 import 路径不变。
 export { resolveScheduledTaskOnlyErrorKey };
+export { isLocalProviderSkippedError };
 
 // OpenClaw appends a "Current time: ... (tz)\nReference UTC: ..." block to cron
 // prompts as agent-facing context. Match either line anywhere so display paths
@@ -77,6 +81,32 @@ export interface ScheduledTaskErrorEvidence {
   timeoutSeconds?: number | null;
 }
 
+/**
+ * [2026-11-07] 「应用退出/重启窗口内的失败」在定时任务三处界面（详情页 / 运行
+ * 历史 / 运行弹窗）一律说会话流里那句 `coworkErrorCronRunNoResult`。
+ *
+ * 1106 现场（诊断包 定时 小妙招分享 0c3b20f5 / 定时 每日分享一首古诗 2e712cff /
+ * 定时 英语口语对话）：任务正在跑时用户退出并重启应用，三个任务的**会话窗口**
+ * 里落的都是同一句「本次定时任务运行失败：这一轮没有跑完，也没有任何结果。」
+ * （surfaceDroppedCronRunNotice），可详情页读的**任务级** `job.state.lastError`
+ * 却各自停在不同轮次的形态上，三处各不相同：
+ *   - 小妙招 `cron: job interrupted by gateway restart` → CronRunInterruptedByRestart
+ *   - 古诗 / 英语 `No API key found for provider "lobsterai-server" ...` → AuthMissing
+ *     （重启后引擎凭证尚未同步完成的窗口里，定时任务照常触发，引擎按「没配
+ *     provider」报出来）
+ * 两种原文说的都是「跑的时候应用不在」，与原文案语义一致，只是角度不同；用户
+ * 拍板统一成会话窗口那句（2026-11-07 AskUserQuestion：「统一成会话窗口那句」）。
+ *
+ * ⚠️ 只收这两个 key：`CronRunNoOutput`（跑完了没产出）、`CronModelPreflightSkipped`
+ * （模型服务无响应、下个周期自动重试）是另外两种原因，不该被说成「应用退出」。
+ * AuthMissing 在普通对话里仍是「定时任务触发时应用未启动」—— 这个函数就是
+ * **定时任务展示口径**本身，收窄只发生在这里。
+ */
+const RESTART_WINDOW_ERROR_KEYS: ReadonlySet<string> = new Set([
+  CoworkErrorI18nKey.CronRunInterruptedByRestart,
+  CoworkErrorI18nKey.AuthMissing,
+]);
+
 /** 只有这些 classify 键的形态才需要改写：ModelResponseTimeout 本来就对，
  *  ownKey 命中的形态（操作者取消/投递渠道等）在进到这层之前就返回了。 */
 const TIMEOUT_DISPLAY_REWRITE_KEYS: ReadonlySet<string> = new Set([
@@ -107,6 +137,13 @@ export function formatScheduledTaskLastError(
     return i18nService.t(ownKey);
   }
   const errorKey = classifyErrorKey(lastError);
+  // 「应用退出/重启窗口内的失败」统一成会话流那句（2026-11-07 用户拍板，
+  // 理由与两面收窄的范围见 RESTART_WINDOW_ERROR_KEYS 的注释）。判据放在最前面
+  // 是刻意的：这两个 key 一旦被下面的超时改写、余额改写或兜底碰过，三个任务就
+  // 又会各说各的。
+  if (errorKey !== null && RESTART_WINDOW_ERROR_KEYS.has(errorKey)) {
+    return i18nService.t(CoworkErrorI18nKey.CronRunNoResult);
+  }
   // 余额不足统一走企业版文案，与任务对话页（coworkErrorDisplay 的
   // translateCoworkErrorKey）说同一句。企业员工自己没有充值入口，「请充值后重试」
   // 对他不可执行 —— 2026-09-26 用户反馈：同一个余额不足，运行历史说「API 余额
@@ -528,11 +565,25 @@ export function isEngineInternalSessionKey(sessionKey: string | null | undefined
  * model avoids repeating earlier runs): agent-facing input too, and on a failed
  * run it is the only thing left after the prefix/time-block/preamble are gone,
  * so it reads like the run produced output when it did not (2026-10-13).
+ *
+ * 最近对话摘要块（`sessionTarget: "current"` 的任务才注入，见
+ * src/common/cronCurrentConversation.ts）同理：块头 `Recent conversation:` 与
+ * `- User:` / `- Assistant:` 行都是硬编码英文。它拼在路由前缀之后、任务正文
+ * 之前，所以必须在剥掉 `[cron:…]` 前缀之后立刻处理 —— 剥离函数以「块头落在
+ * 文首」为锚，晚一步就失配（2026-11-07：气泡顶部裸露英文块头）。
+ *
+ * 工作区每日记录块（isolated 任务才注入，见 src/common/cronWorkspaceMemory.ts）
+ * 排在历轮回灌块之后，里面是用户的日记原文 —— 必须剥，且必须**先**剥：历轮回灌
+ * 块的兜底锚是「文末」，它会先把后面的内容整段吞掉，之后就找不到记录块的头了。
  */
 export function stripCronMetadataPrefix(text: string): string {
   return stripCronRecentRunHistoryBlock(
-    stripCronUnattendedPreamble(
-      text.replace(/^\s*\[cron:[^\]\n]*\]\s*/, '').replace(CRON_TIME_CONTEXT_LINES_RE, ''),
+    stripCronWorkspaceMemoryBlock(
+      stripCronUnattendedPreamble(
+        stripCronCurrentConversationBlock(
+          text.replace(/^\s*\[cron:[^\]\n]*\]\s*/, ''),
+        ).replace(CRON_TIME_CONTEXT_LINES_RE, ''),
+      ),
     ),
   )
     .replace(/\n{3,}/g, '\n\n')
@@ -1036,4 +1087,134 @@ export function isSavedTaskModelRefTrusted(
   if (!savedRef || !modelId?.trim()) return false;
   if (modelId.trim() !== savedRef) return false;
   return task.state.lastStatus === 'success';
+}
+
+// ── 任务正文频率词与调度的错配提示 ──────────────────────────────────────────────
+
+/**
+ * 2026-11-05 现场（诊断包 7e16bbaf，娱乐新闻推荐）：任务正文写「每天」，调度却是
+ * 每 10 分钟一次的 cron 表达式 —— 用户中途把「每天」手滑改成「每次」后，引擎近
+ * 史回灌块的频率级防重复判据（当天已有产出 → NO_REPLY，见 openclaw run-recent-history.runtime.ts 的
+ * FOOTER 第 5 条）失去前提，每 10 分钟一轮全量查重出稿。这是**用户输入层的错配**，
+ * 引擎侧拦不住（「每次」是合法语义、改文案是用户自己的动作），只能在表单上提示。
+ *
+ * 判定方向是「不一致」而非「更密」：正文写「每天」配每周调度同样是错配（说要
+ * 每天收、实际每周才发）。非阻断——有意高频跑、依赖引擎 NO_REPLY 兜底的用户
+ * 可以无视它。
+ *
+ * 词表刻意保守（每周/每天/每小时的原词）：「每次」「不要重复」这类措辞不构成
+ * 频率约束；认不出的 cron 形态（dow 列表之外还有 dom/month 组合的复杂表达式）
+ * 直接不判——宁可漏报，不能对着看不懂的表达式乱报警。
+ */
+const PROMPT_FREQUENCY_PATTERNS: Array<{ re: RegExp; intervalMs: number }> = [
+  { re: /每周|每星期/, intervalMs: 7 * 24 * 3600_000 },
+  { re: /每天|每日/, intervalMs: 24 * 3600_000 },
+  { re: /每小时/, intervalMs: 3600_000 },
+];
+
+function promptImpliedMinIntervalMs(promptText: string): number | null {
+  let widest: number | null = null;
+  for (const { re, intervalMs } of PROMPT_FREQUENCY_PATTERNS) {
+    if (re.test(promptText) && (widest === null || intervalMs > widest)) {
+      widest = intervalMs;
+    }
+  }
+  return widest;
+}
+
+function cronExprImpliedIntervalMs(expr: string): number | null {
+  const parts = expr.trim().split(/\s+/);
+  if (parts.length !== 5) return null;
+  const [minRaw, hourRaw, domRaw, , dowRaw] = parts;
+  const min = parseField(minRaw);
+  const hour = parseField(hourRaw);
+  const dom = parseField(domRaw);
+  const dow = parseField(dowRaw);
+  if (!min || !hour || !dom || !dow) return null;
+
+  // `*/N * * * *`：每 N 分钟。
+  if (min.type === 'step' && hour.type === 'any' && dom.type === 'any' && dow.type === 'any') {
+    return Math.max(1, min.step) * 60_000;
+  }
+  // `M * * * *`（minute 定点或列表、hour=*）：每小时级。列表形态（如 `0,30`）实际
+  // 更密，但估 1h 只会漏报不会误报（保守方向取偏大）。
+  if (hour.type === 'any' && dom.type === 'any' && dow.type === 'any') {
+    return 3600_000;
+  }
+  // `M */N * * *`：每 N 小时。
+  if (
+    min.type === 'value' &&
+    hour.type === 'step' &&
+    dom.type === 'any' &&
+    dow.type === 'any'
+  ) {
+    return Math.max(1, hour.step) * 3600_000;
+  }
+  // dom 约束（每月某天）：月级。
+  if (dom.type !== 'any') return 30 * 24 * 3600_000;
+  // dow 约束（每周某天/某些天）：周级（列表形态实际更密，保守偏大）。
+  if (dow.type !== 'any') return 7 * 24 * 3600_000;
+  // 定点 `M H * * *`：日级。
+  return 24 * 3600_000;
+}
+
+function planTypeImpliedIntervalMs(planType: PlanType, cronExpr: string): number | null {
+  switch (planType) {
+    case 'hourly':
+      return 3600_000;
+    case 'daily':
+      return 24 * 3600_000;
+    case 'weekly':
+      return 7 * 24 * 3600_000;
+    case 'monthly':
+      return 30 * 24 * 3600_000;
+    case 'cron':
+      return cronExprImpliedIntervalMs(cronExpr);
+    default:
+      // once（单次无频率语义）、advanced（既有任务、表单不暴露调度细节）不判。
+      return null;
+  }
+}
+
+// ── Cron 时区名校验 ────────────────────────────────────────────────────────────
+
+/**
+ * 2026-11-05 现场：用户在「Cron 时区」填了 `bejing`（既拼错、也不是 IANA 名），
+ * 表单原样透传给引擎，`cron.add` 才在第三方 cron 库（croner 的 CronDate/toTZ）
+ * 里炸掉，一整段英文原文糊到「保存失败：」后面。
+ *
+ * 判据与引擎**同源**：引擎那条链最终就是 `new Intl.DateTimeFormat(..., {
+ * timeZone: tz })`（croner dist 的 toTZ），所以这里用同一个 API 试一遍即可 ——
+ * 既不会误拦引擎认得的别名（US/Eastern、PRC、Japan 之类），也不会放过引擎认
+ * 不出的写法（Asia/Beijing、GMT+8、bejing）。空串合法（留空 = 用系统时区）。
+ *
+ * 注意 IANA 名录里**没有**裸城市名/中文拼音（beijing、shanghai 都非法），这是
+ * 用户最容易踩的一脚 —— 校验文案因此要给出正确写法的例子。
+ */
+export function isValidCronTimeZone(tz: string): boolean {
+  const value = tz.trim();
+  if (!value) return true;
+  try {
+    // 只要构造成功就说明这个 zone id 认得；结果本身不用。
+    const probe = new Intl.DateTimeFormat('en-US', { timeZone: value });
+    return probe.resolvedOptions().timeZone.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 任务正文里的频率词与当前调度是否错配。非阻断提示用——不要接进 validate() 的
+ * errors（那会挡住保存：有意高频运行的任务是合法形态）。
+ */
+export function isPromptScheduleFrequencyMismatch(
+  promptText: string,
+  planType: PlanType,
+  cronExpr: string,
+): boolean {
+  const expected = promptImpliedMinIntervalMs(promptText);
+  if (expected === null) return false;
+  const actual = planTypeImpliedIntervalMs(planType, cronExpr);
+  if (actual === null) return false;
+  return actual !== expected;
 }

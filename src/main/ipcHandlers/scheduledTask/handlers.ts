@@ -1,13 +1,15 @@
 import { ipcMain } from 'electron';
+import fs from 'node:fs';
+import path from 'node:path';
 
 import {
   classifyErrorKey,
   CoworkErrorI18nKey,
   isLobsterAIQuotaExhaustedError,
   isUpstreamContentInspectionError,
+  isUpstreamEndpointClosedError,
   looksLikeLocalizedErrorCopy,
 } from '../../../common/coworkErrorClassify';
-import { t } from '../../i18n';
 import {
   DeliveryMode as STDeliveryMode,
   IpcChannel as ScheduledTaskIpc,
@@ -15,6 +17,7 @@ import {
   SessionTarget as STSessionTarget,
 } from '../../../scheduledTask/constants';
 import type { CronJobService } from '../../../scheduledTask/cronJobService';
+import { resolveTaskDisplayName } from '../../../scheduledTask/displayName';
 import { resolveCronSessionTargetFix } from '../../../scheduledTask/sessionTargetPolicy';
 import type {
   ScheduledTask,
@@ -33,7 +36,9 @@ import {
   type Platform,
   PlatformRegistry,
 } from '../../../shared/platform';
+import { t } from '../../i18n';
 import {
+  peekFreshOpenClawTokenProxyEndpointClosedError,
   peekRecentOpenClawTokenProxyContentInspectionError,
   peekRecentOpenClawTokenProxyQuotaError,
 } from '../../libs/openclawTokenProxy';
@@ -54,6 +59,20 @@ const WECOM_PLATFORM: Platform = 'wecom';
 const CASE_SENSITIVE_GROUP_TARGET_PLATFORMS = new Set<Platform>([
   DINGTALK_PLATFORM,
   WECOM_PLATFORM,
+]);
+const WEIXIN_PLATFORM: Platform = 'weixin';
+/**
+ * 私聊通道里按**原始大小写**寻址的平台。微信的 contextToken 是按用户原始 id
+ * 存键的（`<accountId>.context-tokens.json`），目标被小写化以后发出去时查不到
+ * token，插件直接拒发：
+ * `Weixin delivery requires an active conversation context for to=…`
+ * （2026-11-05 本机现场，任务 d0eb3a45；引擎侧日志同一条）。
+ *
+ * 移植自上游 690ad0f00 —— 本分支重写 handlers.ts 时把这处丢了，
+ * 导致「已链接微信但定时任务发不出去」在本地仍然复现。
+ */
+const CASE_SENSITIVE_DIRECT_TARGET_PLATFORMS = new Set<Platform>([
+  WEIXIN_PLATFORM,
 ]);
 
 /**
@@ -91,6 +110,47 @@ const annotateRunsWithContentInspection = <T extends { error?: string | null }>(
     const rejected = peekRecentOpenClawTokenProxyContentInspectionError();
     if (!rejected) return run;
     return { ...run, error: `${raw} (${rejected.message})` };
+  });
+};
+
+/**
+ * 把「上游把这个模型的 endpoint 关了」这条证据补到 cron run 的 error 上
+ *（2026-11-05 诊断包 058d3126，定时任务「菜品学习」）。
+ *
+ * 和上面那条 content inspection 是同一个套路、同一个理由，只是换了证据：
+ * 引擎记在 cron run 上的 error 是它自己 failover 层的结论 —— 上游回的是
+ *   `400 {"error":{"code":"InvalidEndpoint.ClosedEndpoint","message":"The request
+ *   targeted an endpoint that is currently closed or temporarily unavailable."}}`
+ * 引擎把 400 一律判成 failoverReason=format，上游原文一个字都没留下来，只剩
+ * `LLM request failed: provider rejected the request schema or tool payload.`
+ * 渲染层拿这句只能归类成「请求内容异常」——与事实相反（请求内容没错，是那个模型的
+ * 入口关了），用户照着提示重发了三轮（15:00/15:15/15:30）全部同败。
+ *
+ * 唯一见过上游原文的是同进程的 token proxy，所以只有这一层能复述真正的原因。
+ *
+ * ⚠️ 只**追加**判词，绝不把 error 换成友好文案：渲染层的「技术详情」靠
+ * `原文 !== 友好文案` 决定要不要展开原文（resolveScheduledTaskErrorDetail），
+ * 换成文案等于把原文吞了。追加后技术详情里能看到上游原话。
+ *
+ * 判据三重收窄（与 content inspection 那条逐条对应）：
+ *   1. 这条 run 自己的 error 得先被归成 RequestParameterInvalid（引擎只在
+ *      400/schema 类失败上给这个结论，等价于「这次失败确实来自上游 400」）；
+ *   2. proxy 在保鲜窗口内确实收到过 `InvalidEndpoint.ClosedEndpoint`；
+ *   3. error 里还没有那段判词（有就说明已经追加过，不重复追加）。
+ *
+ * 注意：这里**不做翻案**（不改 errorKey）。归类翻案在 resolveOpenClawRuntimeError
+ * 那一层做，展示侧据此把这条 run 说成「当前模型已不可用」；本函数只负责让技术详情
+ * 里能看到真正的原因，以及让已经落库的历史 run 重新拿到证据。
+ */
+const annotateRunsWithEndpointClosed = <T extends { error?: string | null }>(runs: T[]): T[] => {
+  return runs.map((run) => {
+    const raw = typeof run.error === 'string' ? run.error.trim() : '';
+    if (!raw) return run;
+    if (isUpstreamEndpointClosedError(raw)) return run;
+    if (classifyErrorKey(raw) !== CoworkErrorI18nKey.RequestParameterInvalid) return run;
+    const closed = peekFreshOpenClawTokenProxyEndpointClosedError();
+    if (!closed) return run;
+    return { ...run, error: `${raw} (${closed.message})` };
   });
 };
 
@@ -180,6 +240,41 @@ const annotateTasksWithQuotaExhaustion = (tasks: ScheduledTask[]): ScheduledTask
   });
 };
 
+/**
+ * 任务级 `state.lastError` 的 endpoint-closed / content-inspection 判词追加 ——
+ * run 级那两条（annotateRunsWithEndpointClosed / annotateRunsWithContentInspection）
+ * 只挂在 ListRuns / ListAllRuns 上，而详情页顶部 banner 读的是**任务级** lastError
+ * （Get / List），此前没过判词追加，于是同一次失败两句话打架（2026-11-09 用户
+ * 现场，诊断包 058d3126 第二版）：banner 说「请求内容异常，请重新发送或新建对话
+ * 后重试。」，点开的详情弹窗（读翻案后的会话消息）说「当前模型已不可用，请重新
+ * 选择」。判据与 run 级逐条一致（三重收窄，见那两条的注释）；判词追加后渲染层
+ * classifyErrorKey 认得出（ENDPOINT_CLOSED_PATTERN / DataInspectionFailed 均在
+ * ERROR_RULES 里排在 schema 模板之前），banner 与弹窗同文案。
+ */
+const annotateTasksWithUpstreamEvidence = (tasks: ScheduledTask[]): ScheduledTask[] => {
+  return tasks.map((task) => {
+    const raw = typeof task.state?.lastError === 'string' ? task.state.lastError.trim() : '';
+    if (!raw) return task;
+    let annotated = raw;
+    if (
+      !isUpstreamEndpointClosedError(annotated)
+      && classifyErrorKey(annotated) === CoworkErrorI18nKey.RequestParameterInvalid
+    ) {
+      const closed = peekFreshOpenClawTokenProxyEndpointClosedError();
+      if (closed) annotated = `${annotated} (${closed.message})`;
+    }
+    if (
+      !isUpstreamContentInspectionError(annotated)
+      && classifyErrorKey(annotated) === CoworkErrorI18nKey.RequestParameterInvalid
+    ) {
+      const rejected = peekRecentOpenClawTokenProxyContentInspectionError();
+      if (rejected) annotated = `${annotated} (${rejected.message})`;
+    }
+    if (annotated === raw) return task;
+    return { ...task, state: { ...task.state, lastError: annotated } };
+  });
+};
+
 type ConversationMappingForList = {
   imConversationId: string;
   platform: string;
@@ -247,6 +342,96 @@ function resolveUnavailableAnnounceDelivery(
   if (!platform) return null;
   if (isAnnounceTargetStillDeliverable(platform, delivery, imStore)) return null;
   return { ...delivery, mode: STDeliveryMode.None };
+}
+
+/**
+ * 微信换绑对账（2026-11-09 现场，任务 d8803219「儿歌分享」/ 用户 o9cq80xtk…）：
+ * 任务投递靶标钉着 accountId=55102068343e，18:58 用户在微信端重新扫码，引擎
+ * clearStaleAccountsForUserId 按同一 userId 删掉旧账号、只留新账号 373f6ccf…。
+ * 之后每轮 cron 直投都撞在死账号上：
+ *   sendWeixinOutbound: account not configured
+ *   → delivery-recovery 拒绝盲重放（send_attempt_started）
+ *   → 每轮新建的投递条目永久失败，微信端一条也收不到。
+ * 客户端不在引擎调度链路上，唯一可靠的修法是像钉钉机器人被删（BUG-008）一样
+ * 在「保存任务 / IM 配置变更 / 启动迁移」这几个时点把失效绑定对账掉。区别在于：
+ * 钉钉账号删了只能降级（mode→none），微信换绑是**同一个用户换了个 bot 账号**，
+ * to 没变，把 accountId 迁到当前账号即可原地救活。
+ *
+ * 判定铁证（与插件 resolveWeixinAccount 同一数据源，只读不猜）：
+ * - bound accountId 不在 `openclaw-weixin/accounts.json` 索引里（大小写不敏感，
+ *   与 IMStore.hasInstanceForAccountKey 同口径）= 账号已被换绑清理；
+ * - 目标账号按 userId 匹配 delivery.to（账号文件 accounts/{id}.json 的 userId）；
+ *   匹配不出且索引唯一时才用「唯一账号」兜底——多账号场景判不准就不动，
+ *   与降级同一取舍：改绑定是持久化的，误伤代价大于漏过。
+ *
+ * 返回修正后的 delivery（accountId 已换新）；账号活着 / 判不了 / 无可换目标
+ * 一律返回 null（调用方按原逻辑走）。
+ */
+function repairWeixinReboundDeliveryAccount(
+  delivery: ScheduledTaskDelivery | undefined,
+  deps: Pick<ScheduledTaskHandlerDeps, 'getOpenClawEngineStateDir'>,
+): ScheduledTaskDelivery | null {
+  if (!delivery || delivery.mode !== STDeliveryMode.Announce) return null;
+  const channel = typeof delivery.channel === 'string' ? delivery.channel.trim() : '';
+  if (!channel || PlatformRegistry.platformOfChannel(channel) !== 'weixin') return null;
+  const boundAccountId = typeof delivery.accountId === 'string' ? delivery.accountId.trim() : '';
+  if (!boundAccountId) return null;
+
+  const stateDir = deps.getOpenClawEngineStateDir?.();
+  if (!stateDir) return null;
+
+  const accountIds = readWeixinAccountIndex(stateDir);
+  // 索引读不到 = 引擎没起来或目录结构变了：判不了，不动。
+  if (!accountIds) return null;
+  const bound = boundAccountId.toLowerCase();
+  if (accountIds.some(id => id.trim().toLowerCase() === bound)) return null;
+
+  // 账号确实没了。未登录（索引为空）交给平台级降级/错误文案兜底，不在这猜。
+  if (accountIds.length === 0) return null;
+
+  const to = typeof delivery.to === 'string' ? delivery.to.trim() : '';
+  const matchedByUser = to
+    ? accountIds.filter(id => {
+      const userId = readWeixinAccountUserId(stateDir, id);
+      return userId != null && userId.toLowerCase() === to.toLowerCase();
+    })
+    : [];
+  if (matchedByUser.length === 1) {
+    return { ...delivery, accountId: matchedByUser[0] };
+  }
+  if (accountIds.length === 1) {
+    return { ...delivery, accountId: accountIds[0] };
+  }
+  // 多账号且 userId 匹配不出唯一目标：判不准，不动。
+  return null;
+}
+
+/** 读微信账号索引（QR 登录时写入）；读不到 / 形态不对返回 null（= 判不了）。 */
+function readWeixinAccountIndex(stateDir: string): string[] | null {
+  try {
+    const indexPath = path.join(stateDir, 'openclaw-weixin', 'accounts.json');
+    if (!fs.existsSync(indexPath)) return null;
+    const parsed: unknown = JSON.parse(fs.readFileSync(indexPath, 'utf-8'));
+    if (!Array.isArray(parsed)) return null;
+    const ids = parsed.filter((id): id is string => typeof id === 'string' && id.trim() !== '');
+    return ids;
+  } catch {
+    return null;
+  }
+}
+
+/** 读账号文件里的 userId（换绑匹配用）；读不到返回 null。 */
+function readWeixinAccountUserId(stateDir: string, accountId: string): string | null {
+  try {
+    const filePath = path.join(stateDir, 'openclaw-weixin', 'accounts', `${accountId.trim()}.json`);
+    if (!fs.existsSync(filePath)) return null;
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf-8')) as { userId?: unknown };
+    return typeof parsed.userId === 'string' && parsed.userId.trim() !== ''
+      ? parsed.userId.trim()
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -341,12 +526,16 @@ function normalizeImAnnounceDeliveryTo(
     return rawTo;
   }
 
+  // 会话映射来自被小写化的 OpenClaw session key，命中只能说明「是同一个 peer」，
+  // 不能拿它的写法当通道原生 id。大小写敏感的通道（微信）必须以调用方给的原始
+  // 写法为准 —— 微信的 contextToken 按原始 id 存键，改用小写就查不到、直接拒发。
+  // 上游 690ad0f00 的同一个改动，本分支重写时丢了。
   const peer = parsed.peerId.trim().toLowerCase();
   if (peer) {
     for (const mapping of mappings) {
       const mappingParsed = parseImConversationId(mapping.imConversationId);
       if (mappingParsed.peerId.trim().toLowerCase() !== peer) continue;
-      return mappingParsed.peerId;
+      return parsed.peerId.trim();
     }
   }
 
@@ -429,6 +618,11 @@ export interface ScheduledTaskHandlerDeps {
   ) => Array<{ id: string; title: string }>;
   /** 写回会话标题。实现在 main，走 CoworkStore.updateSession（会通知渲染层刷侧边栏）。 */
   updateCoworkSessionTitle?: (sessionId: string, title: string) => void;
+  /**
+   * 引擎 state 目录（openclawEngineManager.getStateDir()），微信换绑对账要读
+   * `openclaw-weixin/accounts.json` 账号索引。可选：轻量测试替身不实现就跳过对账。
+   */
+  getOpenClawEngineStateDir?: () => string | null;
 }
 
 /** Structural view of the OpenClaw gateway client needed for session lookups. */
@@ -607,6 +801,33 @@ async function restoreAnnounceDeliveryHintsFromGateway(
           }
         }
 
+        if (
+          options?.casingOnly &&
+          CASE_SENSITIVE_DIRECT_TARGET_PLATFORMS.has(context.platform)
+        ) {
+          // 私聊靶标的历史修复：只找回同一个小写化 peer 的原始大小写，
+          // 绝不据此改账号路由（accountId 仍以任务里存的为准）。
+          const hints = resolveImDeliveryHintsFromSessions({
+            sessions,
+            channel: delivery.channel,
+            peerId: delivery.to,
+            preferredAccountId: selectedAccountId ?? context.parsedConversation.accountId,
+          });
+          if (
+            hints &&
+            hints.to !== delivery.to &&
+            hints.to.toLowerCase() === delivery.to.toLowerCase()
+          ) {
+            console.log(
+              `[ScheduledTask] restored ${context.platform} direct delivery.to casing from gateway session:`,
+              delivery.to,
+              '->',
+              hints.to,
+            );
+            delivery.to = hints.to;
+          }
+        }
+
         if (CASE_SENSITIVE_GROUP_TARGET_PLATFORMS.has(context.platform)) {
           const nativeGroupTarget = resolveGroupDeliveryTargetFromSessions({
             sessions,
@@ -718,7 +939,7 @@ async function buildAnnounceNormalizationPatch(
   task: ScheduledTask,
   deps: Pick<
     ScheduledTaskHandlerDeps,
-    'getIMGatewayManager' | 'getOpenClawRuntimeAdapter'
+    'getIMGatewayManager' | 'getOpenClawRuntimeAdapter' | 'getOpenClawEngineStateDir'
   >,
 ): Promise<Partial<ScheduledTaskInput> | null> {
   // 降级判定必须排在一切归一化之前：一旦确定这个渠道已经没有实例可解析，后面
@@ -748,17 +969,33 @@ async function buildAnnounceNormalizationPatch(
     agentId: task.agentId ?? undefined,
     sessionKey: task.sessionKey ?? undefined,
   };
+  // 微信换绑对账排在归一化之前：失效的 accountId 要先换到当前账号，
+  // 后续 gateway hints 的账号路由（preferredAccountId）才能落到活账号上。
+  const rebound = repairWeixinReboundDeliveryAccount(normalizedInput.delivery, deps);
+  if (rebound && rebound.accountId !== normalizedInput.delivery?.accountId) {
+    console.log(
+      '[ScheduledTask] rebound weixin delivery account after re-login:',
+      JSON.stringify({
+        id: task.id,
+        from: normalizedInput.delivery?.accountId,
+        to: rebound.accountId,
+        deliveryTo: rebound.to,
+      }),
+    );
+    normalizedInput.delivery = rebound;
+  }
   const context = applyLocalAnnounceDeliveryNormalization(normalizedInput, deps);
   if (!context) return null;
   const normalizedTo = typeof normalizedInput.delivery?.to === 'string'
     ? normalizedInput.delivery.to.trim()
     : '';
   if (
-    CASE_SENSITIVE_GROUP_TARGET_PLATFORMS.has(context.platform) &&
+    (CASE_SENSITIVE_GROUP_TARGET_PLATFORMS.has(context.platform) ||
+      CASE_SENSITIVE_DIRECT_TARGET_PLATFORMS.has(context.platform)) &&
     normalizedTo &&
     normalizedTo === normalizedTo.toLowerCase()
   ) {
-    // Historical repair must only restore the case-sensitive native group id;
+    // Historical repair must only restore the case-sensitive native target id;
     // it must not infer or change account routing from gateway metadata.
     await restoreAnnounceDeliveryHintsFromGateway(normalizedInput, context, deps, {
       casingOnly: true,
@@ -795,7 +1032,7 @@ async function migrateScheduledTaskAnnounceJob(
   task: ScheduledTask,
   deps: Pick<
     ScheduledTaskHandlerDeps,
-    'getCronJobService' | 'getIMGatewayManager' | 'getOpenClawRuntimeAdapter'
+    'getCronJobService' | 'getIMGatewayManager' | 'getOpenClawRuntimeAdapter' | 'getOpenClawEngineStateDir'
   >,
 ): Promise<boolean> {
   const patch = await buildAnnounceNormalizationPatch(task, deps);
@@ -816,7 +1053,7 @@ async function migrateScheduledTaskAnnounceJob(
 export async function migrateScheduledTaskAnnounceJobs(
   deps: Pick<
     ScheduledTaskHandlerDeps,
-    'getCronJobService' | 'getIMGatewayManager' | 'getOpenClawRuntimeAdapter'
+    'getCronJobService' | 'getIMGatewayManager' | 'getOpenClawRuntimeAdapter' | 'getOpenClawEngineStateDir'
   >,
 ): Promise<{ checked: number; updated: number }> {
   const tasks = await deps.getCronJobService().listJobs();
@@ -849,12 +1086,33 @@ export async function migrateScheduledTaskAnnounceJobs(
  * 任务再扫一遍直接返回 null。
  */
 export async function downgradeJobsWithMissingDeliveryChannels(
-  deps: Pick<ScheduledTaskHandlerDeps, 'getCronJobService' | 'getIMGatewayManager'>,
+  deps: Pick<
+    ScheduledTaskHandlerDeps,
+    'getCronJobService' | 'getIMGatewayManager' | 'getOpenClawEngineStateDir'
+  >,
 ): Promise<{ checked: number; downgraded: number }> {
   const jobs = await deps.getCronJobService().listJobs();
   const imStore = deps.getIMGatewayManager()?.getIMStore();
   let downgraded = 0;
   for (const job of jobs) {
+    // 微信换绑先对账再降级：同一个用户换了个 bot 账号（to 没变）属于「可救活」，
+    // 直接降级会把用户还想要的微信播报改成本地运行（见
+    // repairWeixinReboundDeliveryAccount 的现场注释）。
+    const rebound = repairWeixinReboundDeliveryAccount(job.delivery, deps);
+    if (rebound) {
+      try {
+        await deps.getCronJobService().updateJob(job.id, { delivery: rebound });
+        console.log(
+          '[ScheduledTask] rebound weixin delivery account after re-login:',
+          JSON.stringify({ id: job.id, from: job.delivery?.accountId, to: rebound.accountId }),
+        );
+      } catch (error) {
+        // 引擎没起来 / 正在重启时 updateJob 会失败 —— 下一次配置变更或启动迁移
+        //（migrateScheduledTaskAnnounceJobs 同样带对账）还会补上。
+        console.warn('[ScheduledTask] failed to rebound weixin delivery account:', job.id, error);
+      }
+      continue;
+    }
     const next = resolveUnavailableAnnounceDelivery(job.delivery, imStore);
     if (!next) continue;
     try {
@@ -960,7 +1218,10 @@ const syncScheduledTaskSessionTitles = (
   task: ScheduledTask,
   deps: Pick<ScheduledTaskHandlerDeps, 'listScheduledTaskSessions' | 'updateCoworkSessionTitle'>,
 ): void => {
-  const taskName = task.name?.trim();
+  // 取 displayName 优先，与建壳时的口径（cronDeliveryTarget.extractCronJobName）一致。
+  // 只用 name 会反向降级：`daily-idiom-share` 任务的壳标题本来是「每日成语分享」，
+  // 用户改一次调度就走到这里，标题会被改写成英文 slug（2026-11-07）。
+  const taskName = resolveTaskDisplayName(task).trim();
   const { listScheduledTaskSessions, updateCoworkSessionTitle } = deps;
   if (!taskName || !listScheduledTaskSessions || !updateCoworkSessionTitle) return;
 
@@ -988,10 +1249,10 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
         } catch (error) {
           console.warn('[ScheduledTask] failed to read the task list snapshot:', error);
         }
-        return { success: true, ready: false, tasks: annotateTasksWithQuotaExhaustion(snapshot) };
+        return { success: true, ready: false, tasks: annotateTasksWithQuotaExhaustion(annotateTasksWithUpstreamEvidence(snapshot)) };
       }
       const tasks = await getCronJobService().listJobs();
-      return { success: true, ready: true, tasks: annotateTasksWithQuotaExhaustion(tasks) };
+      return { success: true, ready: true, tasks: annotateTasksWithQuotaExhaustion(annotateTasksWithUpstreamEvidence(tasks)) };
     } catch (error) {
       return {
         success: false,
@@ -1003,7 +1264,7 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
   ipcMain.handle(ScheduledTaskIpc.Get, async (_event, id: string) => {
     try {
       const task = await getCronJobService().getJob(id);
-      return { success: true, task: task ? annotateTasksWithQuotaExhaustion([task])[0] : task };
+      return { success: true, task: task ? annotateTasksWithQuotaExhaustion(annotateTasksWithUpstreamEvidence([task]))[0] : task };
     } catch (error) {
       return {
         success: false,
@@ -1155,7 +1416,9 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
         }
         const runs = annotateRunsWithQuotaExhaustion(
           annotateRunsWithContentInspection(
-            await getCronJobService().listRuns(taskId, limit, offset, filter),
+            annotateRunsWithEndpointClosed(
+              await getCronJobService().listRuns(taskId, limit, offset, filter),
+            ),
           ),
         );
         console.debug('[ScheduledTask] list job run history result:', JSON.stringify({
@@ -1213,7 +1476,9 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
         }
         const runs = annotateRunsWithQuotaExhaustion(
           annotateRunsWithContentInspection(
-            await getCronJobService().listAllRuns(limit, offset, filter),
+            annotateRunsWithEndpointClosed(
+              await getCronJobService().listAllRuns(limit, offset, filter),
+            ),
           ),
         );
         console.debug('[ScheduledTask] list all run history result:', JSON.stringify({

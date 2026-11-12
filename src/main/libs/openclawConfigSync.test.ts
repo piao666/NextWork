@@ -11,9 +11,7 @@ import {
 } from '../../shared/providers';
 import {
   buildProviderSelection,
-  CRON_RUN_RETENTION_ENV,
   ensureOpenClawWorkspaceSkillLinks,
-  isCronRunRetentionEnabled,
   pickServerImageFallbackModelId,
   SERVER_IMAGE_FALLBACK_MODEL_IDS,
 } from './openclawConfigSync';
@@ -493,25 +491,20 @@ describe('pickServerImageFallbackModelId', () => {
  *
  *   openclaw.json:686 — cron: Unrecognized key: "runRetentionDays"
  *
- * 修复方式：默认不写，仅当显式 NEXTWORK_CRON_RUN_RETENTION=1（且 runtime 已带该
- * schema）才写。本组测试同时锁住"helper 语义"和"调用点必须是条件的"。
+ * 修复方式：默认不写，仅当 runtime gateway-bundle 认识该键才写。本组测试锁住
+ * "调用点必须是条件的"（2026-11-11 合并目标分支后判据是引擎探针
+ * engineSupportsRunRetentionDays，旧 NEXTWORK_CRON_RUN_RETENTION 手动门控已删除）。
  */
 describe('cron.runRetentionDays 写入开关', () => {
-  test('默认关闭；只有精确的 1 才打开', () => {
-    expect(isCronRunRetentionEnabled({})).toBe(false);
-    expect(isCronRunRetentionEnabled({ [CRON_RUN_RETENTION_ENV]: '' })).toBe(false);
-    expect(isCronRunRetentionEnabled({ [CRON_RUN_RETENTION_ENV]: 'true' })).toBe(false);
-    expect(isCronRunRetentionEnabled({ [CRON_RUN_RETENTION_ENV]: '0' })).toBe(false);
-    expect(isCronRunRetentionEnabled({ [CRON_RUN_RETENTION_ENV]: ' 1 ' })).toBe(true);
-  });
-
   test('调用点必须是条件展开，且不再出现无条件的 runRetentionDays 字面量', () => {
     const source = fs.readFileSync(new URL('./openclawConfigSync.ts', import.meta.url), 'utf8');
-    // 允许写的位置只有这一处条件展开
+    // 允许写的位置只有这一处条件展开（按 runtime bundle 探针分流）
     expect(source).toContain(
-      '...(isCronRunRetentionEnabled() ? { runRetentionDays: CRON_RUN_RETENTION_DAYS } : {}),',
+      '...(this.engineSupportsRunRetentionDays() ? { runRetentionDays: 90 } : {}),',
     );
-    // 回归锁：不允许再出现"裸写 90"的形态（正是本次 bug 的写法）
+    // 回归锁：不允许再出现"裸写"的形态（正是当年 bug 的写法）
     expect(source).not.toMatch(/^\s*runRetentionDays:\s*\d+,/m);
+    // 回归锁：引擎探针失败必须 fail-closed（不写键），不存在无条件的 boolean 分支
+    expect(source).not.toContain('isCronRunRetentionEnabled()');
   });
 });

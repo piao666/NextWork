@@ -393,6 +393,42 @@ describe('OpenClawConfigSync runtime config output', () => {
       expect(sync.sync('unchanged-models')).toMatchObject({ ok: true, changed: false });
     });
 
+    test('preserves the channels section across a logout (model-less) sync', async () => {
+      const sync = await createSync();
+      sync.sync('initial-model-policy');
+      // Simulate a previously IM-synced channels section on disk (written by an
+      // earlier im-config-change full sync while a model was configured).
+      const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      const channels = {
+        'dingtalk-connector': {
+          accounts: {
+            bfefa552: {
+              enabled: true,
+              name: '波西',
+              clientId: 'ding2imzl6phzfswqfvl',
+              clientSecret: '${LOBSTER_DINGTALK_CLIENT_SECRET}',
+              dmPolicy: 'open',
+            },
+          },
+        },
+      };
+      config.channels = channels;
+      fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
+      const apiConfig = mockRuntimeState.rawApiConfig.config;
+      mockRuntimeState.rawApiConfig.config = null;
+
+      // 2026-11-09 incident: the minimal (logout) sync dropped `channels`, the
+      // post-logout gateway restart left the dingtalk account unconfigured, and
+      // every cron delivery failed with "Invalid DingtalkConfig: clientId is
+      // required" until a full re-sync + restart happened to line up.
+      expect(sync.sync('logout')).toMatchObject({ ok: true, changed: true });
+      const minimal = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      expect(minimal.channels).toEqual(channels);
+
+      mockRuntimeState.rawApiConfig.config = apiConfig;
+      expect(sync.sync('model-recovered')).toMatchObject({ ok: true, changed: true });
+    });
+
     test('repairs a missing migration marker but ignores write-version metadata', async () => {
       const sync = await createSync();
       sync.sync('initial-model-policy');
@@ -621,6 +657,42 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(config.agents.defaults.modelSelectionScope).toBe('session');
     expect(config.agents.defaults.cwd).toBe(path.resolve(mainAgentWorkingDirectory));
     expect(mainEntry.cwd).toBe(path.resolve(mainAgentWorkingDirectory));
+  });
+
+  // 2026-11-09 fengyan 机（dev 包 + 未含 runRetentionDays 补丁的旧 schema runtime）：
+  // config sync 无条件写 cron.runRetentionDays ⇒ 引擎 config 校验 exit 78
+  // 「Unrecognized key: runRetentionDays」⇒ 界面「引擎配置无效，网关启动已停止」，
+  // 一键修复无效（重建的 openclaw.json 下次 sync 又把键写回去）。回归锁：键只下发给
+  // gateway-bundle.mjs 里真的带这个 schema 字面量的 runtime；探测不到一律不发（fail
+  // closed——宁可回退引擎默认 7 天保留，也不能把网关打死）。
+  test('gates cron.runRetentionDays on the runtime bundle capability', async () => {
+    const makeEngineManagerMock = (runtimeRoot: string) => ({
+      getConfigPath: () => configPath,
+      getGatewayToken: () => 'gateway-token',
+      getStateDir: () => stateDir,
+      getBaseDir: () => tmpDir,
+      getRuntimeRoot: () => runtimeRoot,
+    });
+
+    // 旧 runtime：bundle 里没有该字面量（zod schema 不认这个键）→ 不发键。
+    const oldRoot = fs.mkdtempSync(path.join(tmpDir, 'engine-root-old-'));
+    fs.writeFileSync(path.join(oldRoot, 'gateway-bundle.mjs'), '// fake old-runtime bundle\n');
+    const oldSync = await createSync({ engineManager: makeEngineManagerMock(oldRoot) as never });
+    expect(oldSync.sync('old-runtime-retention-gate')).toMatchObject({ ok: true });
+    const oldConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    expect(oldConfig.cron.runRetentionDays).toBeUndefined();
+    expect(oldConfig.cron.sessionRetention).toBe('7d');
+
+    // 新 runtime：bundle 含 zod schema 的键字面量 → 发 90 天（2026-10-16 事故口径）。
+    const newRoot = fs.mkdtempSync(path.join(tmpDir, 'engine-root-new-'));
+    fs.writeFileSync(
+      path.join(newRoot, 'gateway-bundle.mjs'),
+      '// fake patched runtime bundle\nrunRetentionDays: z.number().min(0).optional()\n',
+    );
+    const newSync = await createSync({ engineManager: makeEngineManagerMock(newRoot) as never });
+    expect(newSync.sync('new-runtime-retention-gate')).toMatchObject({ ok: true, changed: true });
+    const newConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    expect(newConfig.cron.runRetentionDays).toBe(90);
   });
 
   test('omits retired OpenClaw model pricing config', async () => {
@@ -1395,6 +1467,58 @@ describe('OpenClawConfigSync runtime config output', () => {
         },
       },
     }));
+  });
+
+  // 1106 思维链泄漏修复：kimi-k2.5 / kimi-k2.6（lobsterai 本地 proxy 路）无服务端
+  // thinkingConfig / runtime profile 时必须带 reasoning_effort 兜底总闸，否则引擎
+  // supportsReasoningEffort 因 usesExplicitProxyLikeEndpoint 默认 false，thinking 档位
+  // 意图被静默丢弃，kimi 推理模型偶发把英文思维链写进 content（线上会话 2b613a48）。
+  test('writes reasoning_effort compat fallback for lobsterai kimi reasoning models', async () => {
+    mockRuntimeState.proxyPort = 56646;
+    mockRuntimeState.serverModels = [
+      { modelId: 'kimi-k2.6', supportsImage: false },
+      { modelId: 'kimi-k2.6-inhouse-ZhiYun', supportsImage: true },
+      { modelId: 'glm-5.3', supportsImage: false },
+    ];
+    mockRuntimeState.rawApiConfig = {
+      config: {
+        baseURL: 'https://lobsterai-server.youdao.com/api/proxy/v1',
+        apiKey: 'access-token',
+        model: 'kimi-k2.5',
+        apiType: 'openai',
+      },
+      providerMetadata: {
+        providerName: 'lobsterai-server',
+        codingPlanEnabled: false,
+        supportsImage: false,
+        modelName: 'Kimi K2.5',
+      },
+    };
+
+    const sync = await createSync();
+
+    const result = sync.sync('kimi-reasoning-effort-compat');
+    expect(result.ok).toBe(true);
+
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    const models = config.models.providers['lobsterai-server'].models as Array<{
+      id: string;
+      compat?: Record<string, unknown>;
+    }>;
+    // 实测值域（newapi 直连 1106：kimi-k2.5/k2.6/k3 × 四档全部 200 且分离正确）。
+    expect(models.find((model) => model.id === 'kimi-k2.5')?.compat).toEqual({
+      supportsReasoningEffort: true,
+      supportedReasoningEfforts: ['minimal', 'low', 'medium', 'high'],
+    });
+    // 同族 kimi-k2.6 同样兜底；未实测的 inhouse 变体与 kimi-k3（走 runtime profile）
+    // 不扩面。
+    expect(models.find((model) => model.id === 'kimi-k2.6')?.compat).toEqual({
+      supportsReasoningEffort: true,
+      supportedReasoningEfforts: ['minimal', 'low', 'medium', 'high'],
+    });
+    expect(models.find((model) => model.id === 'kimi-k2.6-inhouse-ZhiYun')?.compat).toBeUndefined();
+    // 非 kimi 模型不扩面（effort 值域未知）。
+    expect(models.find((model) => model.id === 'glm-5.3')?.compat).toBeUndefined();
   });
 
   test('writes Claude OpenAI-compatible explicit cache params when server metadata is not loaded', async () => {

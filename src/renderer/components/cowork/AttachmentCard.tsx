@@ -17,7 +17,7 @@ interface AttachmentCardProps {
 
 /**
  * Renders a single attachment as a card.
- * - Image attachments: fixed thumbnail with a clear media mention label
+ * - Image attachments: horizontal filename card with a thumbnail and media mention label
  * - Non-image attachments: horizontal card with file-type icon + name + type label
  */
 const AttachmentCard: React.FC<AttachmentCardProps> = ({ attachment, onRemove, label }) => {
@@ -26,8 +26,6 @@ const AttachmentCard: React.FC<AttachmentCardProps> = ({ attachment, onRemove, l
   }
   return <FileCard attachment={attachment} onRemove={onRemove} label={label} />;
 };
-
-// ── Image thumbnail card ──────────────────────────────────────────
 
 const ImageCard: React.FC<AttachmentCardProps> = ({ attachment, onRemove, label }) => {
   // 一个附件可能带多张图（多页 PDF 每页一张）：卡片只显示首图，页数另标角标。
@@ -70,52 +68,40 @@ const ImageCard: React.FC<AttachmentCardProps> = ({ attachment, onRemove, label 
 
   return (
     <div
-      className="group relative h-[72px] w-[72px] flex-shrink-0"
+      className="group relative h-12 w-[186px] shrink-0 rounded-lg bg-[#F5F5F5] dark:bg-surface-raised"
+      data-prompt-image-card="true"
       title={attachment.path}
     >
-      {/* Thumbnail or fallback */}
-      {loading ? (
-        <div className="flex h-full w-full items-center justify-center rounded-md border border-border bg-background shadow-subtle">
-          <ImageFileIcon className="h-6 w-6 text-blue-400 animate-pulse" />
-        </div>
-      ) : showFallback ? (
-        <div className="flex h-full w-full items-center justify-center rounded-md border border-border bg-background shadow-subtle">
-          <ImageFileIcon className="h-6 w-6 text-blue-400" />
-        </div>
-      ) : (
-        <img
-          src={thumbUrl!}
-          alt={attachment.name}
-          className="h-full w-full cursor-pointer rounded-md border border-border object-cover shadow-subtle"
-          onError={() => setImgError(true)}
-          onClick={() => setPreview({ src: thumbUrl!, name: attachment.name, alt: attachment.name })}
-          draggable={false}
-        />
-      )}
-
-      {/* Page count badge — top-left (top-right is the delete button) */}
-      {pageCount > 1 && (
-        <div className="absolute left-1.5 top-1.5 rounded-full bg-neutral-950/70 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-white backdrop-blur-sm">
-          {i18nService.t('coworkAttachmentPageCount').replace('{count}', String(pageCount))}
-        </div>
-      )}
-
-      {/* Media label badge — bottom */}
-      {label && (
-        <div className="absolute inset-x-0 bottom-0 flex h-5 items-center justify-center border-t border-white/45 bg-neutral-300/60 px-1.5 backdrop-blur-md">
-          <span className="text-[10px] font-semibold leading-none text-white drop-shadow-sm">{label}</span>
-        </div>
-      )}
-
-      {/* Delete button — top-right */}
+      <button
+        type="button"
+        className="flex h-full w-full items-center gap-2.5 rounded-lg px-2.5 text-left disabled:cursor-default"
+        disabled={loading || showFallback}
+        onClick={() => { if (thumbUrl) setPreview({ src: thumbUrl, name: attachment.name, alt: attachment.name }); }}
+      >
+        <span className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-black/[0.08] dark:border-border">
+          {loading || showFallback ? (
+            <ImageFileIcon className={`h-5 w-5 text-blue-400${loading ? ' animate-pulse' : ''}`} />
+          ) : (
+            <img src={thumbUrl!} alt="" className="h-full w-full object-cover" onError={() => setImgError(true)} draggable={false} />
+          )}
+        </span>
+        <span className="flex w-[115px] min-w-0 flex-col justify-center">
+          <span className="truncate text-[13px] font-normal leading-5 text-[#3D3D3D] dark:text-foreground">
+            {label ? `${label} · ${attachment.name}` : attachment.name}
+          </span>
+          {pageCount > 1 && <span className="truncate text-[11px] leading-4 text-secondary">
+            {i18nService.t('coworkAttachmentPageCount').replace('{count}', String(pageCount))}
+          </span>}
+        </span>
+      </button>
       <button
         type="button"
         onClick={() => onRemove(attachment.path)}
-        className="absolute right-1.5 top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-neutral-950 text-white shadow-subtle hover:bg-neutral-800"
+        className="absolute -right-2 -top-1 flex h-4 w-4 items-center justify-center rounded-full bg-[#181818] text-white opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100"
         aria-label={i18nService.t('coworkAttachmentRemove')}
         title={i18nService.t('coworkAttachmentRemove')}
       >
-        <XMarkIcon className="h-2.5 w-2.5" />
+        <XMarkIcon className="h-3 w-3" />
       </button>
 
       <ImagePreviewModal image={preview} onClose={() => setPreview(null)} />

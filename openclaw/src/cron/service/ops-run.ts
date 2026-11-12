@@ -163,6 +163,8 @@ async function finishPreparedManualRun(
         streamScheduleKey: prepared.streamScheduleKey,
         streamSourceIdentity: prepared.streamSourceIdentity,
         runReceipt: prepared.runReceipt,
+        // 手动触发的测试运行：传到 prompt 拼装层解除「今天已有产出→NO_REPLY」闸。
+        userInvoked: prepared.userInvoked === true,
         executionIdentity: createCronOwnerExecutionIdentityAdmission({
           state,
           runReceipt: prepared.runReceipt,
@@ -509,7 +511,7 @@ export async function enqueueRun(
   state: CronServiceState,
   id: string,
   mode?: CronRunMode,
-  opts?: { commitGuard?: () => void },
+  opts?: { commitGuard?: () => void; userInvoked?: boolean },
 ) {
   const disposition = await inspectManualRunDisposition(state, id, mode);
   if (!disposition.ok || !("runnable" in disposition && disposition.runnable)) {
@@ -530,6 +532,7 @@ export async function enqueueRun(
             terminalTracker,
             owningCronLaneTaskMarker,
             ...(opts?.commitGuard ? { commitGuard: opts.commitGuard } : {}),
+            ...(opts?.userInvoked ? { userInvoked: true } : {}),
           });
           if (result.ok && "ran" in result && !result.ran) {
             if (result.reason !== "invalid-spec") {
