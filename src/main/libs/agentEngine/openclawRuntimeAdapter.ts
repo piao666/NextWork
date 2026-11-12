@@ -1009,6 +1009,19 @@ type OpenClawRuntimeAdapterOptions = {
    * (2026-09-22 user request). Injected from main.ts, same source as the
    * failover snapshot above. */
   getVisionCapableModelIds?: () => ReadonlyArray<string> | null;
+  /** 【1112】同步读一个定时任务钉住的模型（`payload.model`，空串/null = 没钉，
+   *  跑 agent 默认）。注入自 main.ts（CronJobService.getJobModelSync）。
+   *
+   *  为什么要它：cron 轮**没有** `runTurn` 的 `effectiveModel` —— 它们是引擎主动
+   *  推进来的（`ensureActiveTurn`），turn 起飞时只有同步取数的机会。此前那里取的是
+   *  `resolveCurrentModelForSession`（会话 modelOverride || agent 默认模型），**与
+   *  定时任务实际跑的模型无关**：任务钉的是 qwen3.6-plus，标签却先写成 agent 默认
+   *  的 kimi-k3.1-pro，随后 cron-history-reconcile 用引擎真值覆盖。同一轮两个模型
+   *  名（1112 钉钉私聊：结构 qwen3.6-plus、结尾 kimi-k3.1-pro）。
+   *
+   *  换挡（applyCronModelFallback → cronJobService.updateJob）改的正是
+   *  `payload.model`，所以从这里取，「用户手点重试后仍然显示旧模型」也一并收敛。 */
+  getCronJobModelRef?: (jobId: string) => string | null;
 };
 
 const SessionModelPatchSource = {
@@ -11430,6 +11443,37 @@ this.logAssistantModelLabel(
     const rawCurrentModel = agent?.model || '';
     if (!rawCurrentModel) return '';
     return this.normalizeModelRef(rawCurrentModel);
+  }
+
+  /**
+   * 【1112】turn 起飞时该写进 `turn.model` 的模型 —— 也就是这一轮**实际跑的**
+   * 那个模型，消息末尾标签 / 报错卡片「模型: xxx」都从这里取。
+   *
+   * 定时任务会话（`session.scheduledTaskId` 非空）由引擎按 job 的
+   * `payload.model` 起跑，与「会话 modelOverride || agent 默认模型」是两条不相干
+   * 的取值链。此前一律走 `resolveCurrentModelForSession`，于是：
+   *   - turn 起飞时把 agent 默认模型写进消息（kimi-k3.1-pro）；
+   *   - 收尾后 `cron-history-reconcile` 又用引擎 chat.history 里的真值覆盖
+   *     同一个 `metadata.model`（qwen3.6-plus）。
+   * 同一轮两个模型名（1112 钉钉私聊报障：结构 qwen3.6-plus、结尾
+   * kimi-k3.1-pro）。用户口径：「如果冲突也不应该展示不同的模型啊？直接按照
+   * 换挡的模型就行了」。
+   *
+   * 换挡（applyCronModelFallback）改的正是 `payload.model`，所以从这里取，
+   * 「用户手点重试后模型一直没切过来」也一并收敛 —— 重试前换挡已把任务改成新
+   * 模型，下一轮 seed 即是新模型。
+   *
+   * 任务没钉模型（payload.model 为空）时回落到 agent 默认，与修复前一致。
+   * 非 cron 会话完全不受影响。
+   */
+  private resolveTurnStartModel(sessionId: string): string {
+    const session = this.store.getSession(sessionId);
+    const jobId = session?.scheduledTaskId?.trim();
+    if (jobId) {
+      const jobModel = this.options.getCronJobModelRef?.(jobId)?.trim() ?? '';
+      if (jobModel) return this.normalizeModelRef(jobModel);
+    }
+    return this.resolveCurrentModelForSession(sessionId);
   }
 
   /** Builds the persisted error detail, annotated with the failing model's LobsterAI source. */
@@ -22407,7 +22451,9 @@ this.logAssistantModelLabel(
       sessionId,
       sessionKey,
       runId: turnRunId,
-      model: this.resolveCurrentModelForSession(sessionId),
+      // 1112：cron 轮走这里（不走 runTurn，没有 effectiveModel 可用），标签必须
+      // 落到「这一轮实际跑的模型」= 任务 payload.model。见 resolveTurnStartModel。
+      model: this.resolveTurnStartModel(sessionId),
       turnToken,
       planMode: false,
       knownRunIds: new Set(runId ? [runId] : [turnRunId]),

@@ -2702,15 +2702,8 @@ const Settings: React.FC<SettingsProps> = ({
         }
       }
 
-      // Ask main to sync IM/OpenClaw config. The main process skips this when
-      // the IM fingerprint has not changed, so unrelated settings saves do not
-      // restart the gateway.
-      const syncSucceeded = await imService.saveAndSyncConfig();
-      if (!syncSucceeded) {
-        throw new Error(i18nService.t('settingsSavedButOpenClawSyncFailed'));
-      }
-
-      // Batch save plugin changes (toggles + configs) if any pending
+      // Batch save plugin changes (toggles + configs) if any pending.
+      // 这是纯本地写盘，没有引擎链路，留在关闭弹窗之前保证「点了保存就生效」。
       if (activeTab === 'plugins' && pluginsSettingsRef.current) {
         const pendingChanges = pluginsSettingsRef.current.getPendingChanges();
         if (pendingChanges) {
@@ -2728,6 +2721,27 @@ const Settings: React.FC<SettingsProps> = ({
         detail: { message: i18nService.t('settingsSaved'), success: true },
       }));
       onClose();
+
+      // 1112 报障：IM 配置同步必须走引擎网关（main.ts 的 im:config:sync →
+      // runImConfigSyncNow → syncOpenClawConfig，含 ensureMcpBridgeStarted 与按需
+      // 重启网关），网关冷启动/重启时可达数十秒甚至更久。此前这条链路被 await 在
+      // toast/onClose 之前，用户点保存后弹窗一直挂着、按钮一直「保存中...」，看起来
+      // 就是「点了没反应」。本地配置在上面的 configService.updateConfig 已经落盘，
+      // 属于真保存 ⇒ 先反馈 + 关窗，同步转后台；失败再补一条错误 toast，既不让
+      // 「已保存」变成谎报，也不让网关的耗时拖住整个交互。
+      void imService.saveAndSyncConfig()
+        .then((syncSucceeded) => {
+          if (syncSucceeded) return;
+          window.dispatchEvent(new CustomEvent('app:showToast', {
+            detail: i18nService.t('settingsSavedButOpenClawSyncFailed'),
+          }));
+        })
+        .catch((syncError) => {
+          console.error('[Settings] failed to sync IM/OpenClaw config after save:', syncError);
+          window.dispatchEvent(new CustomEvent('app:showToast', {
+            detail: i18nService.t('settingsSavedButOpenClawSyncFailed'),
+          }));
+        });
     } catch (error) {
       console.error('[Settings] failed to save settings:', error);
       setError(error instanceof Error ? error.message : i18nService.t('failedToSaveSettings'));

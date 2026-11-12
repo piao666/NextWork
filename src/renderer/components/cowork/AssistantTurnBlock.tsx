@@ -479,6 +479,16 @@ const AssistantTurnHeader: React.FC<{
    *（含引擎空转，那是如实测量）。
    */
   isCronPausedTurn?: boolean;
+  /**
+   * 本轮以「失败」收尾（轮内有承载错误的 system 消息，且没有被同轮后续的成功
+   * 回复覆盖）。完成态文案改写成「执行失败 · Xs」—— 2026-11-12 测试反馈「历史
+   * 详情显示余额不足，点击进入里面显示已完成」：失败轮同样「跑完了」，旧的
+   * `!isStreaming && processedMs > 0` 就写「已完成」，于是和错误卡同屏打架。
+   *
+   * 判据与 `turnErrorDisplay` 同源（system + isCoworkErrorBearingMessage，排除
+   * conversation-only 与 superseded），暂停轮走 `isCronPausedTurn` 优先。
+   */
+  isFailedTurn?: boolean;
   /** 过程区当前是否收起（只在该轮跑完时有意义）。 */
   isProcessCollapsed?: boolean;
   /** 本轮有没有可折叠的过程；没有就不给箭头、不可点。 */
@@ -491,6 +501,7 @@ const AssistantTurnHeader: React.FC<{
   processedMs,
   isStreaming = false,
   isCronPausedTurn = false,
+  isFailedTurn = false,
   isProcessCollapsed = false,
   canToggleProcess = false,
   onToggleProcess,
@@ -526,13 +537,22 @@ const AssistantTurnHeader: React.FC<{
   // 失败轮；本组件也已拿到 suppressedMessageIds（被错误条接管的错误 id 集合）。
   // 差的是**失败时这一行该说什么**（「已中断」？「已停止」？还是保留耗时、只把
   // 「已完成」换掉）—— 属展示层文案，等用户拍板再动。
+  // 2026-11-12 拍板（用户报障「历史详情显示余额不足，点击进入里面显示已完成」）：
+  // 失败轮这一行改说「执行失败 · Xs」。上面 2026-09-29 记的那个缺口等到了口径 ——
+  // 保留耗时（如实测量，有信息量），只把谓词从「已完成」换成「执行失败」，与同屏
+  // 的错误卡说的是同一件事。暂停轮优先级更高（它也是 system 消息，但结局是操作者
+  // 主动暂停，不是失败）。
   const completedDurationText = isCronPausedTurn
     ? (hasDuration && processedMs > 0
       ? i18nService.t('coworkTurnPausedFor').replace('{duration}', formatElapsedDuration(processedMs))
       : i18nService.t('coworkTurnPaused'))
-    : hasDuration && processedMs > 0
-      ? i18nService.t('coworkTurnCompletedFor').replace('{duration}', formatElapsedDuration(processedMs))
-      : null;
+    : isFailedTurn
+      ? (hasDuration && processedMs > 0
+        ? i18nService.t('coworkTurnFailedFor').replace('{duration}', formatElapsedDuration(processedMs))
+        : i18nService.t('coworkTurnFailed'))
+      : hasDuration && processedMs > 0
+        ? i18nService.t('coworkTurnCompletedFor').replace('{duration}', formatElapsedDuration(processedMs))
+        : null;
   const summaryText = isStreaming
     ? i18nService.t('coworkTurnProcessedFor')
       .replace('{duration}', formatElapsedDuration(hasDuration ? processedMs : 0))
@@ -814,6 +834,20 @@ const AssistantTurnBlock: React.FC<{
     )),
     [turn.assistantItems],
   );
+  /**
+   * 本轮是不是「失败轮」—— turn 头的完成态文案据此改写（2026-11-12 用户拍板：
+   * 运行历史里外都要说「余额不足」，详情里不能写「已完成」）。
+   *
+   * 判据直接复用 `turnErrorDisplay`（整组错误收敛，与 warning 条同源），只多一道
+   * superseded 闸：错误被同轮后续成功回复覆盖的轮次（先欠费失败、充值后同一轮
+   * 里跑出最终回复），结局是**跑成了**，写「执行失败」同样是两句话打架。
+   * conversation-only（限流重试额度用尽、投递未送达这类「告知」）本就不进
+   * turnErrorDisplay，天然不算失败轮。
+   */
+  const isFailedTurn = useMemo(() => {
+    if (!turnErrorDisplay) return false;
+    return turnErrorDisplay.messageIds.some(id => !supersededErrorIds.has(id));
+  }, [supersededErrorIds, turnErrorDisplay]);
   // 消息 id → 译文。思考、正文、过程评论共用这一张表：一个话题一颗开关全翻。
   const [translations, setTranslations] = useState<Record<string, string>>({});
   const [showTranslation, setShowTranslation] = useState(false);
@@ -1428,6 +1462,7 @@ const AssistantTurnBlock: React.FC<{
                 processedMs={processedMs}
                 isStreaming={isStreamingTurn}
                 isCronPausedTurn={isCronPausedTurn}
+                isFailedTurn={isFailedTurn}
                 isProcessCollapsed={isProcessCollapsed}
                 canToggleProcess={canToggleProcess}
                 onToggleProcess={() => setIsProcessExpanded((value) => !value)}

@@ -595,6 +595,85 @@ test('a stale conversation-only notice no longer suppresses the 任务执行失�
 });
 
 // ---------------------------------------------------------------------------
+// 2026-11-12 测试反馈「历史详情显示余额不足，点击进入里面显示已完成」：失败轮同样
+// 是「跑完了」，旧的完成态文案照写「已完成 · Xs」，和同屏的余额不足红卡打架。
+// 耗时保留（如实测量），只把谓词换成「执行失败」。
+test('a turn settled by a real failure reports 执行失败, not 已完成, in its header', () => {
+  const balanceCopy = i18nService.t('coworkErrorInsufficientBalance');
+  const turn: ConversationTurn = {
+    id: 'turn-failed-header',
+    userMessage: { id: 'user-1', type: 'user', content: '分享一首古诗给我', timestamp: 600_000 },
+    assistantItems: [
+      {
+        type: 'system',
+        message: {
+          id: 'system-balance',
+          type: 'system',
+          content: balanceCopy,
+          timestamp: 663_003,
+          metadata: {
+            error: balanceCopy,
+            errorKey: CoworkErrorI18nKey.InsufficientBalance,
+            cronJobId: 'job-gushi',
+          },
+        },
+      },
+    ],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+    turn,
+    headerAgent: { id: 'main', name: '', icon: '', enabled: true },
+  }));
+
+  expect(html).toContain(i18nService.t('coworkTurnFailedFor').replace('{duration}', '1m 3s'));
+  expect(html).not.toContain(i18nService.t('coworkTurnCompletedFor').replace('{duration}', '1m 3s'));
+  // 真因照常展示，与 turn 头说的是同一件事。
+  expect(html).toContain(balanceCopy);
+});
+
+test('a failure superseded by a later success in the same turn keeps the completed header', () => {
+  const balanceCopy = i18nService.t('coworkErrorInsufficientBalance');
+  const turn: ConversationTurn = {
+    id: 'turn-failed-then-succeeded',
+    userMessage: { id: 'user-1', type: 'user', content: '分享一首古诗给我', timestamp: 600_000 },
+    assistantItems: [
+      {
+        type: 'system',
+        message: {
+          id: 'system-balance',
+          type: 'system',
+          content: balanceCopy,
+          timestamp: 610_000,
+          metadata: {
+            error: balanceCopy,
+            errorKey: CoworkErrorI18nKey.InsufficientBalance,
+            cronJobId: 'job-gushi',
+          },
+        },
+      },
+      {
+        type: 'assistant',
+        message: {
+          id: 'assistant-final',
+          type: 'assistant',
+          content: '竹外桃花三两枝，春江水暖鸭先知。',
+          timestamp: 663_003,
+          metadata: { isStreaming: false, isFinal: true },
+        },
+      },
+    ],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+    turn,
+    headerAgent: { id: 'main', name: '', icon: '', enabled: true },
+  }));
+
+  expect(html).toContain(i18nService.t('coworkTurnCompletedFor').replace('{duration}', '1m 3s'));
+  expect(html).not.toContain(i18nService.t('coworkTurnFailedFor').replace('{duration}', '1m 3s'));
+});
+
 // 2026-11-11 诗词分享现场（诊断包 不一致-20261111-164633，job 658b40da）：同一轮
 // 失败落了两条消息 —— settle 落库的 system 错误卡（真因：coworkErrorInsufficientBalance
 // 「当前余额不足」）+ 引擎写进转录的兜底 assistant 条（"The agent run failed before

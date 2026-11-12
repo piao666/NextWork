@@ -522,6 +522,90 @@ describe('CronJobService run history filtering', () => {
     });
   });
 
+  // 2026-11-12 测试反馈（诊断包 定时 分享一首古诗 ca63bbd6，job afd0d132）：
+  // 「10:16:03 有两条、重跑那条不在最上面」。列表请求（10:16:05.328）早于引擎
+  // finished 事件（10:16:05.601）273ms，`job.state.runningAtMs` 还是陈旧的；引擎
+  // 随后为同一轮补写了 task_runs 行（`runAtMs` 与 `runningAtMs` 同源，毫秒相等）。
+  // 合成行必须让位给引擎真行，否则同一轮列两条、同毫秒稳定排序还把合成行压后。
+  test('synthesized running run yields to the engine row for the same start millisecond', async () => {
+    const runningAtMs = 1_700_000_000_000;
+    const job = makeGatewayJob({
+      id: 'job-1',
+      name: '分享一首古诗',
+      state: { runningAtMs },
+    });
+    const service = new CronJobService({
+      getGatewayClient: () => ({
+        request: async <T>(method: string) => {
+          if (method === 'cron.list') {
+            return { jobs: [job] } as T;
+          }
+          if (method === 'cron.runs') {
+            return {
+              entries: [{
+                ts: runningAtMs + 1900,
+                runAtMs: runningAtMs,
+                jobId: 'job-1',
+                jobName: '分享一首古诗',
+                status: GatewayStatus.Error,
+                error: '当前余额不足，请企业管理员充值后继续使用',
+                durationMs: 1900,
+              }],
+            } as T;
+          }
+          return {} as T;
+        },
+      }),
+      ensureGatewayReady: async () => {},
+    });
+
+    const runs = await service.listRuns('job-1', 10, 0);
+
+    expect(runs).toHaveLength(1);
+    expect(runs[0].id).toBe(`job-1-${runningAtMs + 1900}`);
+    expect(runs[0].status).toBe(TaskStatus.Error);
+    expect(runs.some(run => run.status === TaskStatus.Running)).toBe(false);
+  });
+
+  test('synthesized running run yields to the engine row across jobs as well', async () => {
+    const runningAtMs = 1_700_000_000_000;
+    const job = makeGatewayJob({
+      id: 'job-1',
+      name: '分享一首古诗',
+      state: { runningAtMs },
+    });
+    const service = new CronJobService({
+      getGatewayClient: () => ({
+        request: async <T>(method: string) => {
+          if (method === 'cron.list') {
+            return { jobs: [job] } as T;
+          }
+          if (method === 'cron.runs') {
+            return {
+              entries: [{
+                ts: runningAtMs + 1900,
+                runAtMs: runningAtMs,
+                jobId: 'job-1',
+                jobName: '分享一首古诗',
+                status: GatewayStatus.Error,
+                error: '当前余额不足，请企业管理员充值后继续使用',
+                durationMs: 1900,
+              }],
+            } as T;
+          }
+          return {} as T;
+        },
+      }),
+      ensureGatewayReady: async () => {},
+    });
+
+    const runs = await service.listAllRuns(10, 0);
+
+    expect(runs).toHaveLength(1);
+    expect(runs[0].id).toBe(`job-1-${runningAtMs + 1900}`);
+    expect(runs.some(run => run.status === TaskStatus.Running)).toBe(false);
+  });
+
   test('filters global runs by date without sending unsupported gateway params', async () => {
     const job = makeGatewayJob({ id: 'job-1', name: 'User task' });
     const inRangeTs = Date.parse('2026-07-10T12:00:00.000Z');
@@ -769,6 +853,80 @@ describe('CronJobService delivery cache', () => {
     expect(service.getJobDeliverySync('wx-job')).toEqual({ mode: DeliveryMode.None });
 
     expect(service.getJobDeliverySync('missing-job')).toBeNull();
+  });
+});
+
+// 【1112】定时任务会话的消息模型标签在 turn 起飞时同步取数（openclawRuntimeAdapter
+// 的 ensureActiveTurn），取的就是这里缓存的 payload.model —— 换挡
+// （applyCronModelFallback → updateJob）改的也正是它。缓存跟不上就会出现「结构
+// qwen3.6-plus、结尾 kimi-k3.1-pro」这种同一轮两个模型名。
+describe('CronJobService job model cache', () => {
+  test('caches the pinned payload.model on add and update for synchronous lookups', async () => {
+    const added = makeGatewayJob({
+      id: 'cron-job',
+      payload: { kind: PayloadKind.AgentTurn, message: 'brief', model: 'lobsterai-server/qwen3.6-plus' },
+    });
+    const updated = makeGatewayJob({
+      id: 'cron-job',
+      payload: { kind: PayloadKind.AgentTurn, message: 'brief', model: 'lobsterai-server/doubao-seed-2-0-pro-260215' },
+    });
+    // 第三次 update 把模型钉去掉（payload.model 为空）—— 引擎侧 cron.update 的
+    // patch 语义，这里 mock 出「更新后的 job 不再带 model」。
+    const cleared = makeGatewayJob({
+      id: 'cron-job',
+      payload: { kind: PayloadKind.AgentTurn, message: 'brief' },
+    });
+    let updateCalls = 0;
+    const service = new CronJobService({
+      getGatewayClient: () => ({
+        // normalizeJobSessionTarget 会先发一次 cron.get（getJobRaw），只有
+        // cron.update 的返回才是「改完的 job」—— 按 method 分派，别按次数。
+        request: async <T>(method: string) => {
+          if (method === 'cron.add') return added as T;
+          if (method === 'cron.update') {
+            updateCalls += 1;
+            return (updateCalls === 1 ? updated : cleared) as T;
+          }
+          return added as T;
+        },
+      }),
+      ensureGatewayReady: async () => {},
+    });
+
+    await service.addJob({
+      name: '文案',
+      description: '',
+      enabled: true,
+      schedule: { kind: 'cron', expr: '0 13 * * *' },
+      sessionTarget: SessionTarget.Isolated,
+      wakeMode: WakeMode.Now,
+      payload: {
+        kind: PayloadKind.AgentTurn,
+        message: 'brief',
+        model: 'lobsterai-server/qwen3.6-plus',
+      },
+      delivery: { mode: DeliveryMode.None },
+    });
+    expect(service.getJobModelSync('cron-job')).toBe('lobsterai-server/qwen3.6-plus');
+
+    // 换挡走的是 updateJob —— 缓存必须跟着换，否则下一轮 turn 起飞时 seed 的
+    // 还是旧模型，用户点了重试界面仍然显示旧名字。
+    await service.updateJob('cron-job', {
+      payload: {
+        kind: PayloadKind.AgentTurn,
+        message: 'brief',
+        model: 'lobsterai-server/doubao-seed-2-0-pro-260215',
+      },
+    });
+    expect(service.getJobModelSync('cron-job')).toBe('lobsterai-server/doubao-seed-2-0-pro-260215');
+
+    // 没钉模型 = 跑 agent 默认，适配器据此回落，缓存里不该留残值。
+    await service.updateJob('cron-job', {
+      payload: { kind: PayloadKind.AgentTurn, message: 'brief' },
+    });
+    expect(service.getJobModelSync('cron-job')).toBeNull();
+
+    expect(service.getJobModelSync('missing-job')).toBeNull();
   });
 });
 

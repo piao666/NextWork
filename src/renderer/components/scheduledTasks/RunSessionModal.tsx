@@ -1,10 +1,10 @@
 import { ArrowPathIcon, XMarkIcon } from '@heroicons/react/24/outline';
+import { AgentId } from '@shared/agent';
+import { extractOpenClawCronRunIdFromSessionKey } from '@shared/cowork/openclawCronSessionKey';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useSelector } from 'react-redux';
 
-import { AgentId } from '@shared/agent';
-import { extractOpenClawCronRunIdFromSessionKey } from '@shared/cowork/openclawCronSessionKey';
 import { TaskStatus } from '../../../scheduledTask/constants';
 import { selectIsPostpaidEnterpriseAccount } from '../../features/enterpriseAccount/selectors';
 import {
@@ -16,19 +16,20 @@ import {
   collectRescueSourcePaths,
   parseWrittenPathReceipts,
 } from '../../services/artifactPathRescue';
+import { isEngineFailureFallbackText } from '../../services/coworkErrorDisplay';
 import { i18nService } from '../../services/i18n';
+import { RootState } from '../../store';
 import { type Artifact, PREVIEWABLE_ARTIFACT_TYPES } from '../../types/artifact';
 import type { CoworkMessage, CoworkSession } from '../../types/cowork';
 import { showShellFailureToast } from '../../utils/localFileActions';
-import { RootState } from '../../store';
 import type { AgentSelectorOption } from '../cowork/AgentContextAvatar';
 import AssistantTurnBlock from '../cowork/AssistantTurnBlock';
 import { isCoworkErrorBearingMessage } from '../cowork/coworkActiveError';
 import {
-  SILENT_TOKEN_RE,
   buildConversationTurns,
   buildDisplayItems,
   getTurnMessageIds,
+  SILENT_TOKEN_RE,
   sliceMessagesForCronRun,
 } from '../cowork/messageDisplayUtils';
 import UserMessageItem from '../cowork/UserMessageItem';
@@ -367,10 +368,25 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
   const effectiveMessages = sliceAnchored
     ? slicedMessages
     : (timeWindowMessages ?? EMPTY_MESSAGES);
-  const cleanedMessages = useMemo(
-    () => cleanRunMessages(effectiveMessages),
-    [effectiveMessages],
-  );
+  const headerNoticePresent = runHeaderNotice !== null;
+  const cleanedMessages = useMemo(() => {
+    const cleaned = cleanRunMessages(effectiveMessages);
+    // 失败 run 里「引擎兜底 assistant 条」与顶部错误行讲的是同一件事，议论文不同：
+    // 兜底条（"The agent run failed before producing a reply."）会被归一成「模型
+    // 这一轮没有生成回复」，而列表行/顶部错误行按台账说的是真因（「当前余额不足，
+    // 请企业管理员充值后继续使用」）—— 2026-11-12 测试反馈正是这个现场：外面红字
+    // 「余额不足」，点进去正文却是「模型这一轮没有生成回复」。
+    //
+    // 失败轮只展示报错信息（2026-11-12 用户口径），真因由顶部错误行按台账给准，
+    // 兜底条一律不让它抢话。成功 run（没有顶部错误行）照旧保留 —— 那种轮里它是
+    // 唯一的说明。
+    if (!headerNoticePresent) return cleaned;
+    return cleaned.filter(message => !(
+      message.type === 'assistant'
+      && message.metadata?.isThinking !== true
+      && isEngineFailureFallbackText(message.content)
+    ));
+  }, [effectiveMessages, headerNoticePresent]);
   // 切片/时间窗里已经有本轮错误卡（欠费轮落库的 system 错误消息、引擎兜底条——由
   // AssistantTurnBlock 渲染成红卡）时，顶部台账错误行不再重复挂：两处文案同句，
   // 挂两遍用户看到的是「两条报错」。⚠️ 必须只查**实际要显示**的消息：上一版查的

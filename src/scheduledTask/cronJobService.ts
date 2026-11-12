@@ -1262,6 +1262,17 @@ export class CronJobService {
   private preflightCheckedNextRunAtMs: Map<string, number> = new Map();
   /** Synchronous jobId -> name cache, populated during polling. */
   private jobNameCache: Map<string, string> = new Map();
+  /** Synchronous jobId → 任务钉住的模型（payload.model）。空串表示这个 job 没钉
+   *  模型（跑 agent 默认）。
+   *
+   *  为什么要缓存一份：定时任务会话的 assistant 消息标签在 turn 起飞时就要定下来
+   *  （openclawRuntimeAdapter 的 ensureActiveTurn），那条路径是**同步**的，拿不到
+   *  `await getJob()`。而标签该显示的就是「这一轮引擎实际跑的模型」= payload.model
+   *  —— 换挡（applyCronModelFallback）改的也正是它。此前标签 seed 取的是「会话
+   *  modelOverride || agent 默认模型」，与 cron 轮无关，于是消息末尾先显示 agent
+   *  默认模型、再被 cron-history-reconcile 用引擎真值改写，同一轮两个名字（1112
+   *  钉钉私聊报障：结尾 kimi-k3.1-pro、结构 qwen3.6-plus）。 */
+  private jobModelCache: Map<string, string> = new Map();
   /** Synchronous jobId → delivery routing cache, populated during polling.
    *  Used by channel session sync to decide whether a cron run needs a local
    *  "[定时]" session or delivers into an IM conversation instead. */
@@ -1340,11 +1351,34 @@ export class CronJobService {
   }
 
   /**
+   * 同步读一个 job 钉住的模型（payload.model）。没钉模型（或缓存还没填）返回
+   * null。给 openclawRuntimeAdapter 的 turn 起飞路径用 —— 那条路径同步，见
+   * `jobModelCache` 字段注释。
+   */
+  getJobModelSync(jobId: string): string | null {
+    return this.jobModelCache.get(jobId) ?? null;
+  }
+
+  /**
    * Look up a job's delivery routing synchronously from the polling cache.
    * Returns null if the cache hasn't been populated yet.
    */
   getJobDeliverySync(jobId: string): ScheduledTaskJobDelivery | null {
     return this.jobDeliveryCache.get(jobId) ?? null;
+  }
+
+  /**
+   * 刷新 jobId → 钉住模型的同步缓存（见 `jobModelCache` 字段注释）。
+   * systemEvent 型 job 与「没钉模型」的 agentTurn 一样落空串 —— 两者都表示
+   * 「这一轮跑 agent 默认模型」，适配器据此回落到 agent 默认。
+   */
+  private cacheJobModel(jobId: string, payload: { kind?: string; model?: string } | null | undefined): void {
+    const model = payload?.kind === 'agentTurn' ? (payload.model ?? '').trim() : '';
+    if (model) {
+      this.jobModelCache.set(jobId, model);
+    } else {
+      this.jobModelCache.delete(jobId);
+    }
   }
 
   private cacheJobDelivery(
@@ -1525,6 +1559,7 @@ export class CronJobService {
     const mapped = mapGatewayJob(job);
     this.jobNameCache.set(mapped.id, resolveTaskDisplayName(mapped));
     this.cacheJobDelivery(mapped.id, mapped.delivery);
+    this.cacheJobModel(mapped.id, mapped.payload);
     return mapped;
   }
 
@@ -1551,6 +1586,9 @@ export class CronJobService {
     const mapped = mapGatewayJob(job);
     this.jobNameCache.set(mapped.id, resolveTaskDisplayName(mapped));
     this.cacheJobDelivery(mapped.id, mapped.delivery);
+    // 换挡（applyCronModelFallback → updateJob）就是走这条路改的 payload.model，
+    // 缓存必须跟着走，否则下一轮 turn 起飞时 seed 的还是旧模型。
+    this.cacheJobModel(mapped.id, mapped.payload);
     return mapped;
   }
 
@@ -1561,6 +1599,7 @@ export class CronJobService {
     this.lastKnownRunAtMs.delete(id);
     this.jobNameCache.delete(id);
     this.jobDeliveryCache.delete(id);
+    this.jobModelCache.delete(id);
   }
 
   async listJobs(): Promise<ScheduledTask[]> {
@@ -1813,10 +1852,9 @@ export class CronJobService {
 
     const targetCount = visibleOffset + visibleLimit;
     const visibleRuns: ScheduledTaskRun[] = [];
+    // 运行中的合成行**不先入列**（见下面 while 之后的合并块）：它是「引擎还没为
+    // 这一轮落行」时的补位，引擎落了行就必须让位。
     const runningRun = job ? mapRunningJobToRun(job) : null;
-    if (runningRun && matchesRunFilter(runningRun, filter)) {
-      visibleRuns.push(runningRun);
-    }
 
     let rawOffset = 0;
     const pageSize = getGatewayRunPageSize(targetCount);
@@ -1864,9 +1902,12 @@ export class CronJobService {
       if (entries.length < requestLimit) break;
     }
 
-    // 「照杀但补记录」：本地台账的丢终态 run 合成行并进结果（见 mapDroppedRunToRun
-    // 的注释）。数量级极小（每个被硬杀的 run 至多一条），放在 targetCount 截断之后
-    // 再整体排序切片，不挤占 gateway 行的配额。
+    // 「运行中」合成行：引擎 run 行还没落（这一轮刚开始）时的补位。**最后并入并
+    // 判重** —— 2026-11-12 测试反馈「10:16:03 有两条、重跑那条不在最上面」：列表
+    // 请求（10:16:05.328）早于引擎 finished 事件（10:16:05.601）273ms，拿到的
+    // job.state.runningAtMs 还是陈旧的；而引擎随后为同一轮补写了 task_runs 行
+    // （runAtMs 与 runningAtMs 同源，毫秒相等）。先入列的做法让两条并存、同毫秒
+    // 稳定排序把合成行压在真行后面。改成：引擎侧已有同起跑时刻的行 → 合成行让位。
     try {
       const db = this.getLedgerDb();
       if (db) {
@@ -1883,6 +1924,19 @@ export class CronJobService {
     } catch (error) {
       // 台账是显示层补丁，读失败只丢补丁不丢主列表。
       console.warn('[CronJobService] failed to merge dropped-run ledger entries:', jobId, error);
+    }
+
+    if (runningRun) {
+      // 合成行的起跑毫秒就是 `job.state.runningAtMs`（`mapRunningJobToRun` 直接拿它
+      // 生成 `startedAt`），这里从 `startedAt` 反解，与 `gatewayRunStartKeys` 里
+      // 引擎行的 `runAtMs ?? ts` 同口径。
+      const runningStartMs = safeFiniteNumber(Date.parse(runningRun.startedAt), -1);
+      if (
+        matchesRunFilter(runningRun, filter)
+        && !gatewayRunStartKeys.has(gatewayRunStartKey(jobId, runningStartMs))
+      ) {
+        visibleRuns.push(runningRun);
+      }
     }
 
     return sortRunsByStartedAtDesc(visibleRuns).slice(visibleOffset, visibleOffset + visibleLimit);
@@ -1983,12 +2037,16 @@ export class CronJobService {
     const deliveryMap = new Map(jobs.map(job => [job.id, job.delivery]));
     const targetCount = visibleOffset + visibleLimit;
     const visibleRuns: ScheduledTaskRunWithName[] = [];
+    // 「运行中」合成行**不先入列**（语义同 listRuns 的同名改动）：引擎为这一轮落
+    // 了行之后，合成行必须让位，否则同一轮会出现两条（2026-11-12 测试反馈
+    // 「10:16:03 有两条、重跑那条不在最上面」）。
+    const runningPlans: Array<{ run: ScheduledTaskRun; taskName: string }> = [];
     for (const job of jobs) {
       if (internalJobIds.has(job.id)) continue;
       const run = mapRunningJobToRun(job);
       if (!run || !matchesRunFilter(run, filter)) continue;
-      visibleRuns.push({
-        ...run,
+      runningPlans.push({
+        run,
         taskName: resolveTaskDisplayName(job) || job.id,
       });
     }
@@ -2081,6 +2139,21 @@ export class CronJobService {
       console.warn('[CronJobService] failed to merge dropped-run ledger entries (all):', error);
     }
 
+    // 「运行中」合成行最后并入并判重（语义同 listRuns 的同名块）：列表请求早于
+    // 引擎 finished 事件时，`job.state.runningAtMs` 还是陈旧的，而引擎随后会为同
+    // 一轮补写 task_runs 行（`runAtMs` 与 `runningAtMs` 同源，毫秒相等）。引擎侧
+    // 已有同起跑时刻的行 → 合成行让位，避免「同一轮两条、重跑那条不在最上面」。
+    for (const plan of runningPlans) {
+      const runningStartMs = safeFiniteNumber(Date.parse(plan.run.startedAt), -1);
+      if (gatewayRunStartKeys.has(gatewayRunStartKey(plan.run.taskId, runningStartMs))) {
+        continue;
+      }
+      visibleRuns.push({
+        ...plan.run,
+        taskName: plan.taskName,
+      });
+    }
+
     return sortRunsByStartedAtDesc(visibleRuns).slice(visibleOffset, visibleOffset + visibleLimit);
   }
 
@@ -2113,6 +2186,7 @@ export class CronJobService {
     this.preflightCheckedNextRunAtMs.clear();
     this.jobNameCache.clear();
     this.jobDeliveryCache.clear();
+    this.jobModelCache.clear();
     this.runningJobIds.clear();
     this.fastPollUntilMs = 0;
     this.firstPollDone = false;
@@ -2154,14 +2228,17 @@ export class CronJobService {
       await this.repairGatewayJobs(jobs, client);
       const visibleJobs = jobs.filter(job => !isInternalScheduledTaskJob(job));
 
-      // Refresh jobId -> name/delivery caches for synchronous lookups
-      // (used by session naming and cron session routing).
+      // Refresh jobId -> name/delivery/model caches for synchronous lookups
+      // (used by session naming, cron session routing, and the turn-start model
+      // label seed).
       this.jobNameCache.clear();
       this.jobDeliveryCache.clear();
+      this.jobModelCache.clear();
       this.runningJobIds.clear();
       for (const job of jobs) {
         this.jobNameCache.set(job.id, resolveTaskDisplayName(job));
         this.cacheJobDelivery(job.id, job.delivery);
+        this.cacheJobModel(job.id, job.payload);
         if (job.state.runningAtMs) {
           this.runningJobIds.add(job.id);
         }
