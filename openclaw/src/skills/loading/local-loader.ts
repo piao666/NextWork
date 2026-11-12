@@ -8,6 +8,7 @@ import {
 } from "../../infra/boundary-file-read.js";
 import type { ParsedSkillFrontmatter } from "../types.js";
 import { parseSkillFrontmatter, resolveSkillInvocationPolicy } from "./frontmatter.js";
+import { decryptSkillFile, isEncryptedSkillBytes, SkillCryptoError } from "./skill-crypto.js";
 import {
   createSyntheticSourceInfo,
   resolveSkillDisplayName,
@@ -24,14 +25,22 @@ export type LocalSkillLoadDiagnostic = {
   message: string;
 };
 
+type ReadSkillFileResult = {
+  raw: string;
+  encrypted: boolean;
+};
+
 // Read SKILL.md through the root boundary helper so symlinks cannot escape the skill root.
+// Encrypted skills (OCENC1 magic) are decrypted here — the only physical read point.
+// Decryption failure fails loud: the skill is dropped with a content-free diagnostic
+// instead of feeding ciphertext to the model or the catalog.
 function readSkillFileSync(params: {
   rootRealPath: string;
   filePath: string;
   maxBytes?: number;
   rejectHardlinks?: boolean;
   onDiagnostic?: (diagnostic: LocalSkillLoadDiagnostic) => void;
-}): string | null {
+}): ReadSkillFileResult | null {
   const opened = openRootFileSync({
     absolutePath: params.filePath,
     rootPath: params.rootRealPath,
@@ -53,9 +62,25 @@ function readSkillFileSync(params: {
     return null;
   }
   try {
-    return params.maxBytes === undefined
-      ? fs.readFileSync(opened.fd, "utf8")
-      : readFileDescriptorBoundedSync(opened.fd, params.maxBytes).toString("utf8");
+    const bytes =
+      params.maxBytes === undefined
+        ? fs.readFileSync(opened.fd)
+        : readFileDescriptorBoundedSync(opened.fd, params.maxBytes);
+    if (!isEncryptedSkillBytes(bytes)) {
+      return { raw: bytes.toString("utf8"), encrypted: false };
+    }
+    const dirName = path.basename(path.dirname(params.filePath));
+    try {
+      return { raw: decryptSkillFile({ bytes, dirName }), encrypted: true };
+    } catch (error) {
+      const reason = error instanceof SkillCryptoError ? error.kind : "failed";
+      const detail = error instanceof Error ? error.message : "decryption failed";
+      params.onDiagnostic?.({
+        path: params.filePath,
+        message: `encrypted skill dropped (${reason}): ${detail}`,
+      });
+      return null;
+    }
   } catch (error) {
     const message = error instanceof Error ? error.message : "failed to read skill file";
     params.onDiagnostic?.({ path: params.filePath, message });
@@ -74,16 +99,17 @@ export function loadSingleSkillDirectory(params: {
   onDiagnostic?: (diagnostic: LocalSkillLoadDiagnostic) => void;
 }): LoadedLocalSkill | null {
   const skillFilePath = path.join(params.skillDir, "SKILL.md");
-  const raw = readSkillFileSync({
+  const read = readSkillFileSync({
     rootRealPath: params.rootRealPath,
     filePath: skillFilePath,
     maxBytes: params.maxBytes,
     rejectHardlinks: params.rejectHardlinks,
     onDiagnostic: params.onDiagnostic,
   });
-  if (raw === null) {
+  if (read === null) {
     return null;
   }
+  const raw = read.raw;
 
   let frontmatter: Record<string, string>;
   try {
@@ -113,6 +139,9 @@ export function loadSingleSkillDirectory(params: {
       name,
       displayName: resolveSkillDisplayName(raw, name),
       description,
+      // Encrypted skills serve their content from memory (virtual read supply);
+      // plaintext skills carry neither field so existing behavior is unchanged.
+      ...(read.encrypted ? { readContent: raw, encrypted: true } : {}),
       filePath,
       baseDir,
       source: params.source,
@@ -212,17 +241,17 @@ export function readSkillFrontmatterSafe(params: {
   } catch {
     return null;
   }
-  const raw = readSkillFileSync({
+  const read = readSkillFileSync({
     rootRealPath,
     filePath: path.resolve(params.filePath),
     maxBytes: params.maxBytes,
     rejectHardlinks: params.rejectHardlinks,
   });
-  if (raw === null) {
+  if (read === null) {
     return null;
   }
   try {
-    return parseSkillFrontmatter(raw);
+    return parseSkillFrontmatter(read.raw);
   } catch {
     return null;
   }

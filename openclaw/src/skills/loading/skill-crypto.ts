@@ -61,6 +61,31 @@ export function isEncryptedSkillBytes(bytes: Buffer): boolean {
   );
 }
 
+/**
+ * Cheap on-disk magic sniff for guards (workshop gates, host write guard, stale
+ * proposal filtering). Reads only the 6 magic bytes and never throws.
+ */
+export function isEncryptedSkillFileSync(filePath: string): boolean {
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const prefix = Buffer.alloc(MAGIC_BYTES.length);
+    // fs.readSync returns the byte count (a number) in this overload.
+    const bytesRead = fs.readSync(fd, prefix, 0, prefix.length, 0);
+    return bytesRead === prefix.length && prefix.equals(MAGIC_BYTES);
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Best effort close; the sniff already decided.
+      }
+    }
+  }
+}
+
 /** Returns the seal's key id as lowercase hex, or undefined when the buffer is not a v1 seal. */
 export function skillSealKeyId(bytes: Buffer): string | undefined {
   if (!isEncryptedSkillBytes(bytes)) {

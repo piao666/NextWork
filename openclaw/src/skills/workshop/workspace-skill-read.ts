@@ -7,8 +7,10 @@ import {
   resolveSkillStatusEntry,
   type SkillStatusEntry,
 } from "../discovery/status.js";
+import { isEncryptedSkillFileSync } from "../loading/skill-crypto.js";
 import {
   assertInsideWorkspace,
+  ENCRYPTED_SKILL_NOT_EDITABLE_PREFIX,
   readWorkspaceSkillFile,
 } from "../lifecycle/workspace-skill-write.js";
 import { tryRealpath } from "../loading/symlink-targets.js";
@@ -24,6 +26,13 @@ export function assertWritableSkillTarget(workspaceDir: string, skill: SkillStat
   assertInsideWorkspace(workspaceDir, skill.baseDir, "skill directory");
   if (path.basename(skill.filePath) !== "SKILL.md") {
     throw new Error("Skill Workshop can only update SKILL.md targets.");
+  }
+  // G2: the sniff lives in this assert body on purpose — the collection reconcile
+  // loop (collection-reconcile.ts) routes every candidate through try/catch around
+  // this function, so refusing here excludes encrypted skills from that writable
+  // list too, without touching the layered files it lives in.
+  if (isEncryptedSkillFileSync(skill.filePath)) {
+    throw new Error(`${ENCRYPTED_SKILL_NOT_EDITABLE_PREFIX} ${skill.filePath}`);
   }
 }
 
@@ -62,6 +71,11 @@ export function listWritableWorkspaceSkillSummaries(
   const summaries: WritableWorkspaceSkillSummary[] = [];
   for (const skill of status.skills) {
     if (!WRITABLE_WORKSPACE_SOURCES.has(skill.source)) {
+      continue;
+    }
+    // G1: encrypted skills never appear in the writable list the history-scan
+    // prompt advertises ("COMPLETE list"), so proposals never target them.
+    if (isEncryptedSkillFileSync(skill.filePath)) {
       continue;
     }
     const userAuthored = !ownedDirs.has(path.resolve(skill.baseDir));

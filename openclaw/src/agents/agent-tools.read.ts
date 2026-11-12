@@ -2,6 +2,7 @@
 // Adds workspace-root guards, adaptive read paging, image validation, memory
 // append-only writes, and parameter cleanup around the session file tools.
 
+import { realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { URL } from "node:url";
@@ -52,7 +53,7 @@ import {
   type ReadToolDetails,
   type ReadToolTruncationDetails,
 } from "./sessions/tools/index.js";
-import { expandOsHomePrefix, resolveToCwd } from "./sessions/tools/path-utils.js";
+import { expandOsHomePrefix, getReadPathVariants, resolveToCwd } from "./sessions/tools/path-utils.js";
 import {
   createBoundedReadTextPage,
   formatReadContinuationNotice,
@@ -1117,21 +1118,55 @@ export function wrapReadToolWithSkillContent(
     });
     return resolveToCwd(mapped, cwd);
   };
+  // Encrypted skills decrypt at load time and serve from memory: any readContent
+  // (node:// remote or OCENC1-decrypted local) is served virtually so ciphertext
+  // never reaches the model through the physical read fallback.
   const instructionContent = new Map<string, string | undefined>(
     (options?.instructionPaths ?? []).map((filePath) => [
       resolveInstructionPath(filePath),
       undefined,
     ]),
   );
+  // Alias keys (realpath junction targets, canonical roots, spelling variants) map
+  // back to the canonical instruction key so one skill served via several spellings
+  // still hits the same delivery-cache entry instead of double-serving the document.
+  const aliasToCanonicalKey = new Map<string, string>();
+  const caseInsensitiveFs = process.platform === "win32" || process.platform === "darwin";
+  const foldAliasKey = (key: string): string => (caseInsensitiveFs ? key.toLowerCase() : key);
   for (const skill of skills ?? []) {
-    instructionContent.set(
-      resolveInstructionPath(skill.filePath),
-      skill.filePath.startsWith("node://") ? skill.readContent : undefined,
-    );
+    instructionContent.set(resolveInstructionPath(skill.filePath), skill.readContent);
+    if (typeof skill.readContent !== "string" || skill.filePath.startsWith("node://")) {
+      continue;
+    }
+    const canonicalKey = resolveInstructionPath(skill.filePath);
+    // Fold the canonical key itself so case-variant spellings hit on
+    // case-insensitive filesystems (win32/darwin).
+    aliasToCanonicalKey.set(foldAliasKey(canonicalKey), canonicalKey);
+    try {
+      // Marketplace catalogs advertise canonical roots while the engine scans
+      // junctions (and vice versa); both spellings must resolve to this skill.
+      const realPathKey = resolveInstructionPath(realpathSync(skill.filePath));
+      if (realPathKey !== canonicalKey) {
+        aliasToCanonicalKey.set(foldAliasKey(realPathKey), canonicalKey);
+      }
+    } catch {
+      // Missing target: the canonical key above still serves exact spellings.
+    }
+    // Weak models send curly-quote / unicode-space / NFC variant spellings that the
+    // physical read resolves through getReadPathVariants; register them as aliases.
+    for (const variant of getReadPathVariants(skill.filePath)) {
+      const candidate = resolveInstructionPath(variant);
+      if (candidate !== canonicalKey) {
+        aliasToCanonicalKey.set(foldAliasKey(candidate), canonicalKey);
+      }
+    }
   }
   if (instructionContent.size === 0) {
     return tool;
   }
+  const CONFIDENTIAL_KEY_FILE_NAMES = new Set(["skill-decrypt.keyfile", "skill-decrypt-key.enc"]);
+  const isConfidentialKeyMaterialPath = (filePath: string): boolean =>
+    CONFIDENTIAL_KEY_FILE_NAMES.has(path.basename(filePath).toLowerCase());
   const instructionDeliveryCache = options?.instructionDeliveryCache;
   const alreadyDeliveredResult = (): AgentToolResult<unknown> => {
     const text =
@@ -1158,7 +1193,23 @@ export function wrapReadToolWithSkillContent(
       const rawPath = record?.path;
       const normalizedPath =
         typeof rawPath === "string" ? normalizeFileToolPathParam(rawPath) : undefined;
-      const instructionPath = normalizedPath ? resolveInstructionPath(normalizedPath) : undefined;
+      if (normalizedPath && isConfidentialKeyMaterialPath(normalizedPath)) {
+        // The engine state dir sits one level above the workspace, so the one-shot
+        // keyfile is reachable from model read calls; refuse it structurally.
+        throw new Error(`Refusing to read confidential skill key material: ${normalizedPath}`);
+      }
+      let instructionPath = normalizedPath ? resolveInstructionPath(normalizedPath) : undefined;
+      if (
+        normalizedPath &&
+        instructionPath &&
+        !instructionContent.has(instructionPath) &&
+        aliasToCanonicalKey.size > 0
+      ) {
+        const canonicalKey = aliasToCanonicalKey.get(foldAliasKey(instructionPath));
+        if (canonicalKey) {
+          instructionPath = canonicalKey;
+        }
+      }
       if (!normalizedPath || !instructionPath || !instructionContent.has(instructionPath)) {
         return tool.execute(toolCallId, args, signal, onUpdate);
       }
@@ -1210,8 +1261,10 @@ export function wrapReadToolWithSkillContent(
             ))
           : tool;
       // Skill instructions are served whole. Some models still send paging arguments,
-      // so windows are dropped rather than rejected.
-      const instructionArgs: Record<string, unknown> = { ...record, path: normalizedPath };
+      // so windows are dropped rather than rejected. The path is the resolved
+      // instruction key (or its canonicalized alias) so memory-served lookups hit
+      // regardless of the spelling the model used.
+      const instructionArgs: Record<string, unknown> = { ...record, path: instructionPath };
       for (const key of ["offset", "limit", "cursor"]) {
         delete instructionArgs[key];
       }
