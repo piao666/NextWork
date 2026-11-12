@@ -222,6 +222,14 @@ const RETAINED_PATCHES = [
   // workspace-skill-loader.ts 的 pre-image 已含 zz-openclaw-skill-sidecar-metadata
   // 的改动，须排其后 —— `zzz-` 前缀落位。
   'zzz-openclaw-skill-source-record-cache-20261110.patch',
+  // 2026-11-12（钉钉 cron 投递输出 127.0.0.1:8923，用户拍板「治本」）：补跑轮
+  // 模型 exec 探测本地 web-search Bridge Server，把回环 URL 与 404 文案填进
+  // 模板字段投给外部 IM 收件人——收件人永远打不开发送方本机。投递归一化层
+  // （normalizeDirectCronDeliveryPayloads，TTS/custody/transport/mirror 之前
+  // 的唯一入口）剥离回环 URL：裸 URL 删、markdown 链接保 label 删目标、角括号
+  // autolink 整删；代码区（findCodeRegions 掩码）与面向操作者的转录不动。
+  // 新文件无叠加冲突，`zzzzzz-` 前缀落位。
+  'zzzzzz-openclaw-cron-delivery-loopback-url-strip-20261112.patch',
 ] as const;
 
 const RETIRED_PATCHES = [

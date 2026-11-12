@@ -2454,6 +2454,35 @@ v20260801StrongPatchValidators['zzz-openclaw-skill-source-record-cache-20261110.
   },
 ];
 
+// 2026-11-12（钉钉 cron 投递输出 127.0.0.1:8923，「治本」拍板）：cron 投递文本
+// 剥离回环 URL。Sentinels 钉住剥离子进 normalizeDirectPayload 与 summary
+// fallback 两个调用点——partial revert 把 strip 从任一腿拆掉时哨兵即失锚。
+v20260801StrongPatchValidators['zzzzzz-openclaw-cron-delivery-loopback-url-strip-20261112.patch'] = [
+  {
+    file: 'src/cron/isolated-agent/delivery-payload-normalization.ts',
+    snippets: [
+      'export function stripLoopbackUrlsFromCronDeliveryText',
+      'function isLoopbackHostname',
+      'const LOOPBACK_URL_TOKEN_RE',
+      'function stripLoopbackUrlsOutsideCode',
+      'import { findCodeRegions } from "../../shared/text/code-regions.js"',
+    ],
+    orderedSnippets: [
+      'function normalizeDirectPayload(payload: ReplyPayload): ReplyPayload {',
+      'const normalized = normalizeSilentReplyText(stripLoopbackUrlsFromCronDeliveryText(payload.text));',
+    ],
+    forbiddenSnippets: [
+      'const fallback = normalizeSilentReplyText(resolveDirectCronSummaryFallbackText(params));',
+    ],
+  },
+  {
+    file: 'src/cron/isolated-agent/delivery-payload-normalization.test.ts',
+    snippets: [
+      'describe("cron delivery loopback URL stripping"',
+      'import { normalizeDirectCronDeliveryPayloads, stripLoopbackUrlsFromCronDeliveryText } from "./delivery-payload-normalization.js"',
+    ],
+  },
+];
 
 const strongPatchValidators = openclawVersion === 'v2026.8.1'
   ? v20260801StrongPatchValidators
