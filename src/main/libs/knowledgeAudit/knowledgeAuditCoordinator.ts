@@ -50,7 +50,7 @@ import {
   type TianwenKbDocumentsResponse,
   type TianwenUploadResult,
 } from '../../../shared/tianwen/constants';
-import type { LocalKbService } from '../docClassify/localKbService';
+import { type LocalKbService,normalizeSourcePath } from '../docClassify/localKbService';
 import { mapLimit } from './concurrency';
 import type { KnowledgeAuditModelClient, ModelJudgeInput, ModelJudgeVerdict } from './knowledgeAuditModelClient';
 import { excludeUnchangedAdmittedFiles } from './knowledgeAuditSubmission';
@@ -77,7 +77,7 @@ import type { KnowledgeAuditJobRow, KnowledgeAuditStore } from './localKnowledge
  */
 export type CoordinatorLocalKnowledge = Pick<
   LocalKbService,
-  'addFiles' | 'getState' | 'removeDocument' | 'updateDocumentContentFromSource'
+  'addFiles' | 'getState' | 'removeDocument' | 'refreshDocumentFromSource'
 >;
 
 export interface KnowledgeAuditCoordinatorDeps {
@@ -299,11 +299,11 @@ export class KnowledgeAuditCoordinator {
    * 再释放被它阻断的幸存任务。语义与审计面板的「删除任务」一致（天问文档不受影响）。
    *
    * 事实缓存有两类身份：任务 id 键控的原始行（deleteJob 顺带清理）与**刷新后**
-   * kref-* 键控的行（deleteJob 清不到）——后者按库内副本路径补清，否则文档已删、
+   * kref-* 键控的行（deleteJob 清不到）——后者按源文件路径补清，否则文档已删、
    * 事实残留，后续新文档仍会与幽灵事实比对（线上复现：更新过的已上传文档被排除
-   * 后本地不消失）。libraryCopyPath 缺省时从绑定任务回溯。
+   * 后本地不消失）。路径从绑定任务回溯。
    */
-  handleLocalDocumentRemoved(localDocumentId: string, libraryCopyPath?: string): void {
+  handleLocalDocumentRemoved(localDocumentId: string): void {
     const timer = this.factsRefreshTimers.get(localDocumentId);
     if (timer) {
       clearTimeout(timer);
@@ -318,9 +318,9 @@ export class KnowledgeAuditCoordinator {
       removedFootprints.push(job.jobId);
       this.emit(job.jobId, job.batchId, Status.Cancelled);
     }
-    // 刷新后的事实行不是任务 id：按副本路径把残余事实与关系足迹一并清掉。
-    const copyPath = libraryCopyPath ?? jobs.find((job) => job.localFilePath)?.localFilePath;
-    const residue = copyPath ? store.findHistoryDocumentByPath(ownerScope, copyPath) : undefined;
+    // 刷新后的事实行不是任务 id：按源文件路径把残余事实与关系足迹一并清掉。
+    const sourcePath = jobs.find((job) => job.localDocumentId)?.filePath;
+    const residue = sourcePath ? store.findHistoryDocumentByPath(ownerScope, sourcePath) : undefined;
     if (residue && !jobs.some((job) => job.jobId === residue.fileId)) {
       store.deleteHistoryFootprints([residue.fileId], ownerScope);
       store.deleteHistoryDocument(residue.fileId, ownerScope);
@@ -358,8 +358,8 @@ export class KnowledgeAuditCoordinator {
   async submitBatch(request: {
     filePaths: string[];
     sourceType: KnowledgeAuditSourceType;
-  }): Promise<KnowledgeAuditSubmitBatchResponse> {
-    const filePaths = Array.from(new Set(request.filePaths));
+  }, options: { force?: boolean } = {}): Promise<KnowledgeAuditSubmitBatchResponse> {
+    const filePaths = Array.from(new Set(request.filePaths)).map(normalizeSourcePath);
     if (filePaths.length === 0) {
       throw new Error('提交的文件列表为空');
     }
@@ -386,22 +386,28 @@ export class KnowledgeAuditCoordinator {
     const submittedPaths: string[] = [];
     let updatedCount = 0;
     for (const filePath of supportedPaths) {
+      // 先走更新分支：让本地记录的内容哈希/大小/时间与源文件保持如实（即使这次要建检测任务）。
       const outcome = await this.applyAdmittedDocumentUpdate(filePath, updateScope);
-      if (outcome === UpdateOutcome.Updated) {
-        updatedCount += 1;
+      if (outcome === UpdateOutcome.Updated) updatedCount += 1;
+      // force：用户显式要求"现在就重检这份文件"（覆盖重传 / 放行哈希不匹配后的重新送检）。
+      // 不跳过更新之外的两道闸 —— 否则源内容已与事实行一致时会被静默消化成 Unchanged，
+      // 重新送检永远发起不了，上传门禁会一直报 HashChanged。
+      if (options.force) {
+        submittedPaths.push(filePath);
         continue;
       }
+      if (outcome === UpdateOutcome.Updated) continue;
       if (outcome === UpdateOutcome.Unchanged) continue;
       submittedPaths.push(filePath);
     }
-    const pendingPaths = await excludeUnchangedAdmittedFiles({
+    const pendingPaths = options.force ? submittedPaths : await excludeUnchangedAdmittedFiles({
       filePaths: submittedPaths,
       scope: { ownerScope, tenantId, knowledgeBaseId },
       jobs: this.deps.store.listJobs({ ownerScope }),
       documents: this.deps.localKnowledge?.getState().documents ?? [],
       hashFile: sha256OfFile,
     });
-    // 不同步的库内副本不适用“内容未变跳过”：点「解析」的覆盖重传必须建任务
+    // 不同步的文档不适用“内容未变跳过”：点「解析」的覆盖重传必须建任务
     // （快速通道直接放行为待上传，成功后删云端旧版）。此前线上出现过岔路：
     // 用户在刷新窗口期点「解析」→ 放行哈希不匹配 → 自动重检在副本路径留下
     // “已检过同内容”的任务 → 判重把此后的覆盖重传入口永久堵死（一直报
@@ -420,7 +426,10 @@ export class KnowledgeAuditCoordinator {
     const finalPaths = reuploadable.length > 0 ? [...pendingPaths, ...reuploadable] : pendingPaths;
     const batchId = finalPaths.length > 0 ? newId('batch') : '';
     const jobIds: string[] = [];
-    for (const filePath of finalPaths) {
+    for (const rawPath of finalPaths) {
+      // 路径口径与本地知识库共用（normalizeSourcePath）：任务的 filePath 就是文档身份，
+      // 两边必须逐字节相同，否则入库绑定与事实行会对不上。
+      const filePath = normalizeSourcePath(rawPath);
       // 同路径旧任务失效（§11.4：文件重新提交审计 → 旧检测结果作废）：
       // agent 修改文件后重新提交时，面板只留本条最新任务。
       this.deps.store.supersedeJobsByPath(filePath, ownerScope);
@@ -471,8 +480,7 @@ export class KnowledgeAuditCoordinator {
     if (!localKnowledge) return UpdateOutcome.NotAdmitted;
     const resolved = path.resolve(filePath);
     const doc = localKnowledge.getState().documents.find(
-      (candidate) => candidate.sourcePath
-        && path.resolve(candidate.sourcePath) === resolved,
+      (candidate) => candidate.filePath && path.resolve(candidate.filePath) === resolved,
     );
     if (!doc) return UpdateOutcome.NotAdmitted;
     const store = this.deps.store;
@@ -480,7 +488,7 @@ export class KnowledgeAuditCoordinator {
     if (!row) return UpdateOutcome.NotAdmitted; // 该隔离键下未检测过：显式提交视为补检。
     let updated: LocalKbDocument | null = null;
     if (isSupportedKnowledgeAuditFile(filePath) && fs.existsSync(filePath)) {
-      updated = localKnowledge.updateDocumentContentFromSource(doc.id, filePath);
+      updated = localKnowledge.refreshDocumentFromSource(doc.id, filePath);
     }
     if (updated) {
       // 变更或副本修复：副本已按最新来源内容覆盖；旧任务失效；事实重提取去抖排定。
@@ -760,7 +768,7 @@ export class KnowledgeAuditCoordinator {
     const submitted = await this.submitBatch({
       filePaths: [filePath],
       sourceType: KnowledgeAuditSourceType.Manual,
-    });
+    }, { force: true });
     if (!submitted.batchId) return fail('内容已被跳过，请在冲突检查中确认该文档');
     await this.runBatch(submitted.batchId);
     const [job] = this.deps.store.listJobs({ ownerScope, batchId: submitted.batchId });
@@ -1332,8 +1340,8 @@ export class KnowledgeAuditCoordinator {
         continue;
       }
 
-      // Once admitted, parsing always uses the durable local copy, not the original source.
-      const uploadPath = job.localFilePath ?? job.filePath;
+      // 上传的就是被检的那份源文件（知识库不存副本，本地记录与任务共用同一条路径）。
+      const uploadPath = job.filePath;
       if (!isSupportedKnowledgeAuditFile(uploadPath)) {
         results.push({ fileId, ok: false, errorCode: KnowledgeAuditErrorCode.UnsupportedFormat });
         continue;

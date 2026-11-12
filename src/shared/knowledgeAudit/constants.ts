@@ -439,6 +439,14 @@ export interface LocalUploadDecision {
 export interface KnowledgeAuditSubmitBatchRequest {
   filePaths: string[];
   sourceType: KnowledgeAuditSourceType;
+  /**
+   * 用户显式要求"现在就重检这份文件"：跳过更新与判重两道静默闸，一定建检测任务。
+   *
+   * 用在两个入口：覆盖重传（点「解析」），以及上传门禁报 HashChanged 后前端自动
+   * 重新送检。知识库不存副本后，"来源路径"就是文档身份，源内容变了再提交会被
+   * 更新分支静默消化；没有这个信号，重新送检永远拿不到可放行的检测任务。
+   */
+  force?: boolean;
 }
 
 /** 提交审计的返回。 */

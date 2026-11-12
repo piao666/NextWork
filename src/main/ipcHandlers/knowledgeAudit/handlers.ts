@@ -44,7 +44,7 @@ function notifyChanged(payload: KnowledgeAuditChangedEvent): void {
 function isDocumentStale(
   store: KnowledgeAuditStore,
   ownerScope: string,
-  job: { uploaded: boolean; localFilePath?: string; tenantId?: string; knowledgeBaseId?: string },
+  job: { uploaded: boolean; filePath: string; tenantId?: string; knowledgeBaseId?: string },
 ): boolean {
   return getStaleTianwenDocumentId(store, ownerScope, job) !== undefined;
 }
@@ -56,10 +56,10 @@ function isDocumentStale(
 function getStaleTianwenDocumentId(
   store: KnowledgeAuditStore,
   ownerScope: string,
-  job: { uploaded: boolean; localFilePath?: string; tenantId?: string; knowledgeBaseId?: string },
+  job: { uploaded: boolean; filePath: string; tenantId?: string; knowledgeBaseId?: string },
 ): string | undefined {
-  if (!job.localFilePath) return undefined;
-  const row = store.findHistoryDocumentByPath(ownerScope, job.localFilePath, {
+  if (!job.filePath) return undefined;
+  const row = store.findHistoryDocumentByPath(ownerScope, job.filePath, {
     tenantId: job.tenantId,
     knowledgeBaseId: job.knowledgeBaseId,
   });
@@ -85,7 +85,7 @@ export function registerKnowledgeAuditHandlers(deps: KnowledgeAuditHandlerDeps):
   ipcMain.handle(KnowledgeAuditIpc.SubmitBatch, async (_event, request: KnowledgeAuditSubmitBatchRequest) => {
     const coordinator = getCoordinator();
     if (!coordinator) return { batchId: '', jobIds: [] };
-    const result = await coordinator.submitBatch(request);
+    const result = await coordinator.submitBatch(request, { force: request.force });
     void coordinator.runBatch(result.batchId);
     return result;
   });

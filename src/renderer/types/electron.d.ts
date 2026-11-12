@@ -82,7 +82,6 @@ import type {
   DocClassifyResult,
   LocalKbAddResult,
   LocalKbModelConfigStatus,
-  LocalKbSettings,
   LocalKbState,
 } from '../../shared/docClassify/constants';
 import type { EnterpriseQuotaRequestType } from '../../shared/enterpriseAccount/constants';
@@ -114,6 +113,7 @@ import type {
   KnowledgeAuditJobDetail,
   KnowledgeAuditJobView,
   KnowledgeAuditResolveRequest,
+  KnowledgeAuditSubmitBatchRequest,
   KnowledgeAuditSubmitBatchResponse,
   KnowledgeStaleReuploadResponse,
   KnowledgeUploadBatchResult,
@@ -874,7 +874,6 @@ interface IElectronAPI {
     getState: () => Promise<DocClassifyResult<LocalKbState>>;
     getModelConfigStatus: () => Promise<DocClassifyResult<LocalKbModelConfigStatus>>;
     addFiles: () => Promise<DocClassifyResult<LocalKbAddResult>>;
-    importFromLibrary: () => Promise<DocClassifyResult<LocalKbAddResult>>;
     organizeAll: () => Promise<DocClassifyResult>;
     placePending: () => Promise<DocClassifyResult>;
     moveDocument: (docId: string, eventId: string | null, newEventName?: string) => Promise<DocClassifyResult>;
@@ -884,7 +883,6 @@ interface IElectronAPI {
     renameEvent: (eventId: string, name: string) => Promise<DocClassifyResult>;
     renameCategory: (categoryId: string, name: string) => Promise<DocClassifyResult>;
     cancelJob: () => Promise<DocClassifyResult>;
-    setSettings: (patch: Partial<LocalKbSettings>) => Promise<DocClassifyResult<LocalKbSettings>>;
     onChanged: (callback: (state: LocalKbState) => void) => () => void;
   };
   // 天问知识库
@@ -1027,7 +1025,7 @@ interface IElectronAPI {
   };
   knowledgeAudit: {
     submit: (filePath: string) => Promise<KnowledgeAuditSubmitBatchResponse>;
-    submitBatch: (request: { filePaths: string[]; sourceType: string }) => Promise<KnowledgeAuditSubmitBatchResponse>;
+    submitBatch: (request: KnowledgeAuditSubmitBatchRequest) => Promise<KnowledgeAuditSubmitBatchResponse>;
     list: (filter: { batchId?: string }) => Promise<KnowledgeAuditJobView[]>;
     get: (jobId: string) => Promise<KnowledgeAuditJobDetail | null>;
     resolve: (request: KnowledgeAuditResolveRequest) => Promise<{ success: boolean; message?: string }>;

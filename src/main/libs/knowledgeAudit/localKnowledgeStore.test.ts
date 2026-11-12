@@ -444,13 +444,14 @@ describe('KnowledgeAuditStore', () => {
       });
       expect(store.listHistoryDocuments({ ownerScope: 'user-a' })).toHaveLength(2);
 
-      store.markAdmitted(doc.jobId, 'lib-1', '/library/spec.md');
+      store.markAdmitted(doc.jobId, 'lib-1');
 
-      // 入库后该文档的事实缓存是唯一权威来源：同内容/同路径旧行全部失效。
+      // 入库后这份文档的事实缓存是唯一权威来源：**同路径**的历史多行一并失效。
+      // 内容相同但路径不同的是另一份独立文档（用户可以选择都保留），不在这里合并。
       const remaining = store.listHistoryDocuments({ ownerScope: 'user-a' });
-      expect(remaining).toHaveLength(1);
-      expect(remaining[0].fileId).toBe(doc.jobId);
-      expect(remaining[0].filePath).toBe('/library/spec.md');
+      expect(remaining.map((row) => row.fileId).sort()).toEqual([doc.jobId, 'copy-row'].sort());
+      expect(store.findHistoryDocumentByPath('user-a', '/docs/spec.md')?.fileId).toBe(doc.jobId);
+      expect(store.findHistoryDocumentByPath('user-a', '/docs/spec-copy.md')?.fileId).toBe('copy-row');
     });
 
     test('finds history document by owner scope and file hash', () => {

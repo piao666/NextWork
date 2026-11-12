@@ -5,7 +5,9 @@ import path from 'path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import { KnowledgeAuditSourceType, KnowledgeConflictKeepChoice, KnowledgeRelationType } from '../../../shared/knowledgeAudit/constants';
+import type { SqliteStore } from '../../sqliteStore';
 import { LocalKbService } from '../docClassify/localKbService';
+import { initializeLocalKbTables } from '../docClassify/localKbStore';
 import { KnowledgeAuditCoordinator } from './knowledgeAuditCoordinator';
 import { initializeKnowledgeAuditTables, KnowledgeAuditStore, type RelationRow } from './localKnowledgeStore';
 
@@ -31,13 +33,21 @@ describe('automatic admission after conflict choices', () => {
   const keep = (relation: RelationRow, jobId: string) => coordinator.resolveConflictChoice(
     relation.relationId, relation.leftFileId === jobId ? KnowledgeConflictKeepChoice.A : KnowledgeConflictKeepChoice.B,
   );
+  const keepBoth = (relation: RelationRow) => coordinator.resolveConflictChoice(
+    relation.relationId, KnowledgeConflictKeepChoice.Both,
+  );
 
   beforeEach(() => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'automatic-knowledge-'));
     db = new Database(':memory:');
     initializeKnowledgeAuditTables(db);
+    initializeLocalKbTables(db);
     store = new KnowledgeAuditStore(db);
-    library = new LocalKbService({ rootDir: path.join(root, 'library'), getModelConfig: () => null, onChanged: changed });
+    library = new LocalKbService({
+      getStore: () => ({ getDatabase: () => db }) as unknown as SqliteStore,
+      getModelConfig: () => null,
+      onChanged: changed,
+    });
     coordinator = new KnowledgeAuditCoordinator({
       store, localKnowledge: library, getOwnerScope: () => 'owner', getTianwenConfig: () => ({ apiKey: 'test', kbId: 'kb' }),
       uploadFileToKb: upload, notifyChanged: changed,
@@ -137,10 +147,9 @@ describe('automatic admission after conflict choices', () => {
     expect(library.getState().documents).toHaveLength(0);
   });
 
-  test('excluding an admitted historical side removes its local copy but never its source file', async () => {
+  test('excluding an admitted historical side removes its local record but never its source file', async () => {
     const oldPath = write('old.md', 30);
     const old = await run([oldPath]);
-    const copy = library.getState().documents[0];
     const fresh = await run([write('new.md', 60)]);
     const relation = relations(fresh.batchId)[0];
     expect(relation.rightIsHistory).toBe(true);
@@ -149,24 +158,40 @@ describe('automatic admission after conflict choices', () => {
     // The excluded admitted side leaves the library; the kept new side is admitted instead.
     expect(library.getState().documents.map((doc) => doc.name)).toEqual(['new.md']);
     expect(fs.existsSync(oldPath)).toBe(true);
-    expect(fs.existsSync(copy.filePath)).toBe(false);
     expect(store.getJob(old.jobIds[0])).toBeUndefined();
     expect(store.hasHistoryDocument(old.jobIds[0], 'owner')).toBe(false);
     expect(store.getJob(fresh.jobIds[0])?.localDocumentId).toBe(library.getState().documents[0].id);
   });
 
-  test('keeping the new side of an identical-content duplicate reuses the admitted copy', async () => {
-    const first = await run([write('first.md', 30)]);
+  test('keeping the new side of an identical-content duplicate replaces the admitted record', async () => {
+    await run([write('first.md', 30)]);
     const duplicate = await run([write('duplicate.md', 30)]);
     const relation = relations(duplicate.batchId).find((rel) => rel.relationType === KnowledgeRelationType.Duplicate);
     expect(relation).toBeDefined();
 
     keep(relation!, duplicate.jobIds[0]);
 
-    // Identical duplicates share one library copy: the kept side binds it, nothing is removed.
-    expect(library.getState().documents).toHaveLength(1);
-    const boundCopy = store.getJob(duplicate.jobIds[0])?.localDocumentId;
-    expect(boundCopy).toBe(store.getJob(first.jobIds[0])?.localDocumentId);
-    expect(boundCopy).toBe(library.getState().documents[0].id);
+    // 知识库不存副本、判重按路径：保留新文档 = 旧记录离开本地库，新路径成为库里唯一那条。
+    expect(library.getState().documents.map((doc) => doc.name)).toEqual(['duplicate.md']);
+    const duplicateDoc = store.getJob(duplicate.jobIds[0])?.localDocumentId;
+    expect(duplicateDoc).toBe(library.getState().documents[0].id);
+    // 两个源文件都还在：库里删的只是记录。
+    expect(fs.existsSync(path.join(root, 'first.md'))).toBe(true);
+    expect(fs.existsSync(path.join(root, 'duplicate.md'))).toBe(true);
+  });
+
+  test('keeping both sides of an identical-content duplicate keeps two independent records', async () => {
+    const first = await run([write('first.md', 30)]);
+    const duplicate = await run([write('duplicate.md', 30)]);
+    const relation = relations(duplicate.batchId).find((rel) => rel.relationType === KnowledgeRelationType.Duplicate)!;
+
+    keepBoth(relation);
+
+    expect(library.getState().documents).toHaveLength(2);
+    const firstDoc = store.getJob(first.jobIds[0])?.localDocumentId;
+    const duplicateDoc = store.getJob(duplicate.jobIds[0])?.localDocumentId;
+    expect(firstDoc).toBeDefined();
+    expect(duplicateDoc).toBeDefined();
+    expect(duplicateDoc).not.toBe(firstDoc);
   });
 });

@@ -4,8 +4,8 @@
  * 主进程（src/main/libs/docClassify、src/main/ipcHandlers/docClassify）和
  * 渲染进程（src/renderer/components/library/localKnowledge）共用。
  *
- * 流程：文档先复制进本地知识库，「一键整理」按内容生成两层目录（一级类目 → 事），
- * 之后加进来的新文档逐篇归到已有的事或新建；拿不准的放「待整理」。
+ * 流程：文档只**记录路径**进本地知识库（不复制文件），「一键整理」按内容生成两层目录
+ * （一级类目 → 事），之后加进来的新文档逐篇归到已有的事或新建；拿不准的放「待整理」。
  */
 
 // ---------------------------------------------------------------------------
@@ -15,21 +15,19 @@
 export const DocClassifyIpc = {
   /** 读取本地知识库的全部状态（文档、目录树、进行中的任务）。 */
   GetState: 'docClassify:getState',
-  /** 弹系统选择框，把选中的文件复制进本地知识库。 */
+  /** 弹系统选择框，把选中的文件记录进本地知识库（不复制文件）。 */
   AddFiles: 'docClassify:addFiles',
-  /** 把资料库「本地产物」里的文件复制进本地知识库。 */
-  ImportFromLibrary: 'docClassify:importFromLibrary',
   /** 对本地知识库里的全部文档重新整理目录。 */
   OrganizeAll: 'docClassify:organizeAll',
   /** 把还没归位的新文档逐篇归到已有目录或新建。 */
   PlacePending: 'docClassify:placePending',
   /** 把一篇文档挪到指定的事目录（采纳建议或手动调整）。 */
   MoveDocument: 'docClassify:moveDocument',
-  /** 从知识库移除一篇文档（只删副本，用户电脑上的原文件不动；记下移除标记，自动收录不再拉回）。 */
+  /** 从知识库移除一篇文档（只删记录，用户电脑上的源文件不动）。 */
   RemoveDocument: 'docClassify:removeDocument',
-  /** 用系统默认程序打开文档副本。 */
+  /** 用系统默认程序打开源文件。 */
   OpenDocument: 'docClassify:openDocument',
-  /** 在访达 / 资源管理器里显示文档副本。 */
+  /** 在访达 / 资源管理器里显示源文件。 */
   RevealDocument: 'docClassify:revealDocument',
   /** 给一件事（二级目录）改名。 */
   RenameEvent: 'docClassify:renameEvent',
@@ -37,8 +35,6 @@ export const DocClassifyIpc = {
   RenameCategory: 'docClassify:renameCategory',
   /** 取消正在跑的整理或归位。 */
   CancelJob: 'docClassify:cancelJob',
-  /** 改本地知识库设置（自动收录本地产物、自动归位）。 */
-  SetSettings: 'docClassify:setSettings',
   /** 读取模型配置状态（不回传地址和密钥）。 */
   GetModelConfigStatus: 'docClassify:getModelConfigStatus',
   /** 主进程推送：状态变了（任务进度、整理完成）。 */
@@ -98,8 +94,7 @@ export const LocalKbPlaceAction = {
 export type LocalKbPlaceAction = typeof LocalKbPlaceAction[keyof typeof LocalKbPlaceAction];
 
 /**
- * 文档是谁产生的。自动收录时按资料库本地产物表的 origin 判断：manual 是用户在「我的文件」手动加的，
- * 其余（对话里识别到的产物）算 agent 产生；「添加文档」加进来的算用户的。
+ * 文档是谁产生的。「添加文档」加进来的算用户的；对话里识别到的产物算 agent 产生。
  */
 export const LocalKbDocOrigin = {
   User: 'user',
@@ -126,19 +121,17 @@ export interface LocalKbPlaceSuggestion {
 
 export interface LocalKbDocument {
   id: string;
-  /** 显示用文件名（带扩展名）；本地知识库内唯一。 */
+  /** 显示用文件名（带扩展名）。 */
   name: string;
   ext: string;
-  /** 本地知识库里副本的绝对路径。 */
+  /** 源文件的规范化绝对路径 —— 本地知识库不存副本，这就是文档的唯一真身。 */
   filePath: string;
-  /** 来源文件的绝对路径（复制前）。 */
-  sourcePath: string;
   /** 修改时间（毫秒）。 */
   mtimeMs: number;
   /** Document date used for ordering and placement: the date in a DingTalk export header when present, else mtimeMs. */
   dateMs: number;
   sizeBytes: number;
-  /** SHA-1 of the file content, used to skip a file already added under another name or path. */
+  /** SHA-1 of the file content, used to recognise the same content and to spot a changed source. */
   contentHash?: string;
   /** When the document entered the knowledge base (ms); the list shows and sorts on this. */
   addedAt: number;
@@ -180,13 +173,11 @@ export interface LocalKbJob {
   startedAt: number;
   finishedAt: number | null;
   error: string | null;
-}
-
-export interface LocalKbSettings {
-  /** Copy new available local artifacts (本地产物) into the local knowledge base automatically. */
-  autoSync: boolean;
-  /** After an organize has run, place newly added documents automatically. */
-  autoPlace: boolean;
+  /**
+   * 本次任务里因**源文件不可用**（被删、被移走、盘未挂载）而跳过的篇数。
+   * 源文件生命周期由用户掌握，知识库不主动扫描，只在任务读取时发现并如实上报。
+   */
+  missingSourceCount: number;
 }
 
 export interface LocalKbState {
@@ -196,7 +187,6 @@ export interface LocalKbState {
   /** 最近一次一键整理的时间；没整理过为 null。 */
   organizedAt: number | null;
   job: LocalKbJob | null;
-  settings: LocalKbSettings;
 }
 
 /** 模型配置来源：开发环境变量、kv 里的手动配置、本机 token 代理、登录时下发的网关直连。 */
@@ -218,10 +208,8 @@ export interface LocalKbModelConfigStatus {
 
 export interface LocalKbAddResult {
   added: number;
-  /** 因内容重复或尊重用户删除而跳过的文件数。 */
+  /** 已经记录过的路径（按规范化路径判重）跳过的文件数。 */
   skipped: number;
-  /** 被用户删除且内容未变的 Agent 来源路径；属于 skipped，不是复制失败。无此类跳过时省略。 */
-  skippedRemovedPaths?: string[];
   /** 不支持的格式或读不了的文件名。 */
   failed: string[];
 }

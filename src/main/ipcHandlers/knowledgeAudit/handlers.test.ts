@@ -331,16 +331,17 @@ describe('knowledge audit handlers', () => {
     });
   });
 
-  test('listing marks uploaded jobs stale when the local copy drifted past the uploaded hash', () => {
+  test('listing marks uploaded jobs stale when the source drifted past the uploaded hash', () => {
     const job = createJob();
     store.updateJob(job.jobId, { status: KnowledgeAuditStatus.Uploaded, fileHash: 'hash-v1' });
-    store.markAdmitted(job.jobId, 'doc-1', '/library/test.md');
+    store.markAdmitted(job.jobId, 'doc-1');
     store.markUploaded(job.jobId, 'cloud-1');
     // 事实缓存行：内容已是 v2，但云端还是 v1 → 不同步。
+    // 知识库不存副本：事实行与任务共用同一条源路径。
     store.saveLocalDocument({
       fileId: 'row-1',
       ownerScope: 'owner',
-      filePath: '/library/test.md',
+      filePath: job.filePath,
       fileName: 'test.md',
       fileHash: 'hash-v2',
       knowledge: {

@@ -15,7 +15,6 @@ import {
   LocalKbJobKind,
   LocalKbJobStatus,
   type LocalKbPlaceSuggestion,
-  type LocalKbSettings,
   type LocalKbState,
 } from '../../../../shared/docClassify/constants';
 
@@ -58,15 +57,12 @@ export const getSelectionKey = (selection: LocalKbSelection): string => (
 // Normalization: the backend is still filling in fields, so never trust shape.
 // ---------------------------------------------------------------------------
 
-export const DEFAULT_LOCAL_KB_SETTINGS: LocalKbSettings = { autoSync: false, autoPlace: false };
-
 export const EMPTY_LOCAL_KB_STATE: LocalKbState = {
   documents: [],
   categories: [],
   events: [],
   organizedAt: null,
   job: null,
-  settings: DEFAULT_LOCAL_KB_SETTINGS,
 };
 
 const DOC_STATUSES = new Set<string>(Object.values(LocalKbDocStatus));
@@ -102,7 +98,6 @@ const normalizeDocument = (raw: Partial<LocalKbDocument>): LocalKbDocument => {
     name: stringOr(raw.name, ''),
     ext: stringOr(raw.ext, ''),
     filePath: stringOr(raw.filePath, ''),
-    sourcePath: stringOr(raw.sourcePath, ''),
     mtimeMs,
     dateMs,
     sizeBytes: finiteOr(raw.sizeBytes, 0),
@@ -146,13 +141,13 @@ const normalizeJob = (raw: Partial<LocalKbJob>): LocalKbJob | null => {
     startedAt: finiteOr(raw.startedAt, 0),
     finishedAt: typeof raw.finishedAt === 'number' && Number.isFinite(raw.finishedAt) ? raw.finishedAt : null,
     error: typeof raw.error === 'string' && raw.error ? raw.error : null,
+    missingSourceCount: finiteOr(raw.missingSourceCount, 0),
   };
 };
 
 /** Fill every field the page reads so missing backend fields never throw. */
 export function normalizeLocalKbState(raw: Partial<LocalKbState> | null | undefined): LocalKbState {
   if (!raw || typeof raw !== 'object') return EMPTY_LOCAL_KB_STATE;
-  const settings = raw.settings && typeof raw.settings === 'object' ? raw.settings : null;
   return {
     documents: Array.isArray(raw.documents)
       ? raw.documents.map(normalizeDocument).filter((d) => d.id)
@@ -163,10 +158,6 @@ export function normalizeLocalKbState(raw: Partial<LocalKbState> | null | undefi
     events: Array.isArray(raw.events) ? raw.events.map(normalizeEvent).filter((e) => e.id) : [],
     organizedAt: typeof raw.organizedAt === 'number' && Number.isFinite(raw.organizedAt) ? raw.organizedAt : null,
     job: raw.job && typeof raw.job === 'object' ? normalizeJob(raw.job) : null,
-    settings: {
-      autoSync: typeof settings?.autoSync === 'boolean' ? settings.autoSync : DEFAULT_LOCAL_KB_SETTINGS.autoSync,
-      autoPlace: typeof settings?.autoPlace === 'boolean' ? settings.autoPlace : DEFAULT_LOCAL_KB_SETTINGS.autoPlace,
-    },
   };
 }
 

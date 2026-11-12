@@ -12032,10 +12032,9 @@ if (!gotTheLock) {
   });
   tianwenAutoConnector.schedule('startup-session-restore');
 
-  // 本地知识库文档分类：IPC handler 注册（含自动收录本地产物的定时器，退出时 dispose）
+  // 本地知识库文档分类：IPC handler 注册（退出时 dispose）
   const docClassifyService = registerDocClassifyHandlers({
     getStore: () => getStore(),
-    rootDir: path.join(app.getPath('userData'), 'local-knowledge'),
     // 统一模型链路：与聊天、冲突检测同一条 token 代理 + 服务端清单，向量模型单独解析。
     resolveModelLink: {
       getProxyPort: getOpenClawTokenProxyPort,
@@ -12044,7 +12043,7 @@ if (!gotTheLock) {
     },
     // 本地知识库删除文档 = 明确意图信号：联动清理知识审计里该文档的入库足迹。
     // 协调器等 SQLite 就绪后才创建，这里闭包引用即可（删除动作只发生在注册完成之后）。
-    onDocumentRemoved: (doc) => knowledgeAuditCoordinator?.handleLocalDocumentRemoved(doc.id, doc.filePath),
+    onDocumentRemoved: (doc) => knowledgeAuditCoordinator?.handleLocalDocumentRemoved(doc.id),
   });
 
   // 入云前本地知识审计：接管上传入口（开发方案 §14.6/§16）

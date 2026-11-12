@@ -205,17 +205,10 @@ export async function uploadFileToKb(
     120_000, // 文件上传给 2 分钟超时
   );
 
-  // 409 重复文件 → 视为成功复用
+  // 409 重复文件 → 视为成功复用：天问按内容 MD5 去重，云端已有同一份内容，
+  // 本地记录绑定那份已存在的文档即可（列表据此显示「已解析」）。
   if (resp.status === 409) {
-    const body = (await resp.json().catch(() => ({}))) as {
-      data?: { id?: string; title?: string };
-    };
-    return {
-      success: true,
-      duplicate: true,
-      documentId: body.data?.id,
-      message: `文件已存在（重复复用）: ${fileName}`,
-    };
+    return resolveDuplicateUpload(resp, fileName);
   }
 
   if (!resp.ok) {
@@ -228,14 +221,47 @@ export async function uploadFileToKb(
 
   const data = (await resp.json().catch(() => ({}))) as {
     success?: boolean;
-    data?: { id?: string; title?: string };
+    code?: string;
+    data?: { id?: string; title?: string; knowledge_id?: string; knowledge?: { id?: string } };
   };
+
+  // 后端也可能用 200 + code=duplicate_file 表达同一件事（见 handleDuplicateKnowledgeError）。
+  if (data.code === 'duplicate_file') {
+    const documentId = readUploadedDocumentId(data.data);
+    if (!documentId) {
+      console.warn('[Tianwen] duplicate file response carried no document id:', JSON.stringify(data));
+      return { success: false, message: `重复文件但未返回文档信息: ${fileName}` };
+    }
+    return { success: true, duplicate: true, documentId, message: `文件已存在（重复复用）: ${fileName}` };
+  }
 
   return {
     success: true,
-    documentId: data.data?.id,
+    documentId: data.data?.id ?? data.data?.knowledge_id ?? data.data?.knowledge?.id,
     message: `已入库: ${fileName}`,
   };
+}
+
+/** 天问 409 的 data 是"已存在的那条 knowledge"，id 字段名以实际返回为准，这里逐级兜底。 */
+function readUploadedDocumentId(data: unknown): string | undefined {
+  if (!data || typeof data !== 'object') return undefined;
+  const record = data as { id?: unknown; knowledge_id?: unknown; knowledge?: { id?: unknown } };
+  for (const candidate of [record.id, record.knowledge_id, record.knowledge?.id]) {
+    if (typeof candidate === 'string' && candidate.trim()) return candidate;
+  }
+  return undefined;
+}
+
+async function resolveDuplicateUpload(resp: Response, fileName: string): Promise<TianwenUploadResult> {
+  const body = (await resp.json().catch(() => ({}))) as { code?: string; data?: unknown };
+  const documentId = readUploadedDocumentId(body.data);
+  if (!documentId) {
+    // 宁可当作失败可重试，也不要出现"上传成功但本地永远显示未解析"的幽灵态：
+    // 没有云端文档 id，列表就无法与云端那份配对。
+    console.warn('[Tianwen] duplicate file (409) response carried no document id:', JSON.stringify(body));
+    return { success: false, message: `重复文件但未返回文档信息: ${fileName}` };
+  }
+  return { success: true, duplicate: true, documentId, message: `文件已存在（重复复用）: ${fileName}` };
 }
 
 // ---------------------------------------------------------------------------

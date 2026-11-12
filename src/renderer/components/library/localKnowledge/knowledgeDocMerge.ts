@@ -158,8 +158,9 @@ export function matchKnowledgeDocs(
     let cloud: TianwenKbDocument | null = null;
     const auditCloudId = audit?.tianwenDocumentId ?? audit?.staleTianwenDocumentId;
     if (auditCloudId) {
-      const byId = cloudById.get(auditCloudId);
-      if (byId && !used.has(byId.id)) cloud = byId;
+      // 显式绑定是权威的，不参与 used 去重：内容相同的两条路径可能指向同一份云端文档
+      // （天问按内容去重，第二次上传命中 409 复用同一份），两条本地记录都必须显示「已解析」。
+      cloud = cloudById.get(auditCloudId) ?? null;
     }
     if (!cloud) {
       const candidates = (cloudByName.get(nameKey) ?? []).filter((doc) => !used.has(doc.id));

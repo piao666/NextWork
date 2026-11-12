@@ -6,7 +6,9 @@ import path from 'path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import { isKnowledgeAuditInboxJob, KnowledgeAuditErrorCode, KnowledgeAuditSourceType, KnowledgeAuditStatus, KnowledgeConflictKeepChoice, KnowledgeDecisionAction, KnowledgeJudgeRecommendation, KnowledgeRelationType } from '../../../shared/knowledgeAudit/constants';
-import { LocalKbService } from '../docClassify/localKbService';
+import type { SqliteStore } from '../../sqliteStore';
+import { LocalKbService, normalizeSourcePath } from '../docClassify/localKbService';
+import { initializeLocalKbTables } from '../docClassify/localKbStore';
 import { KnowledgeAuditCoordinator } from './knowledgeAuditCoordinator';
 import { initializeKnowledgeAuditTables, KnowledgeAuditStore } from './localKnowledgeStore';
 
@@ -35,9 +37,12 @@ describe('audit to local knowledge admission', () => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'audit-admission-'));
     db = new Database(':memory:');
     initializeKnowledgeAuditTables(db);
+    initializeLocalKbTables(db);
     store = new KnowledgeAuditStore(db);
     localKnowledge = new LocalKbService({
-      rootDir: path.join(root, 'kb'), getModelConfig: () => null, onChanged: localChanged,
+      getStore: () => ({ getDatabase: () => db }) as unknown as SqliteStore,
+      getModelConfig: () => null,
+      onChanged: localChanged,
     });
     coordinator = new KnowledgeAuditCoordinator({
       store, localKnowledge, getOwnerScope: () => 'owner', getTianwenConfig: () => ({ apiKey: 'test', kbId: 'kb' }),
@@ -75,7 +80,8 @@ describe('audit to local knowledge admission', () => {
     const { jobIds } = await run([source]);
     const documents = localKnowledge.getState().documents;
     expect(documents).toHaveLength(1);
-    expect(documents[0].sourcePath).toBe(source);
+    // 知识库只记录源文件的规范化路径，不再存副本。
+    expect(documents[0].filePath).toBe(normalizeSourcePath(source));
     expect(fs.readFileSync(documents[0].filePath, 'utf8')).toBe(fs.readFileSync(source, 'utf8'));
     const job = store.getJob(jobIds[0])!;
     expect(job.localDocumentId).toBe(documents[0].id);
@@ -84,101 +90,7 @@ describe('audit to local knowledge admission', () => {
     expect(upload).not.toHaveBeenCalled();
   });
 
-  test.each([KnowledgeAuditSourceType.AgentGenerated, KnowledgeAuditSourceType.AgentModified])(
-    'removed unchanged %s output is skipped without errors or recovery retries', async (sourceType) => {
-      const source = write('agent.md', '# 水果\n\n苹果很好吃。');
-      await run([source], sourceType);
-      localKnowledge.removeDocument(localKnowledge.getState().documents[0].id);
-      const addFiles = vi.spyOn(localKnowledge, 'addFiles');
-      const errorLog = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-
-      const { jobIds } = await run([source], sourceType);
-      const job = store.getJob(jobIds[0])!;
-      expect(job.errorCode).toBeUndefined();
-      expect(job.errorMessage).toBeUndefined();
-      expect(job.status).toBe(KnowledgeAuditStatus.Cancelled);
-      expect(job.localDocumentId).toBeUndefined();
-      expect(isKnowledgeAuditInboxJob(job)).toBe(false);
-      expect(changed).toHaveBeenCalledWith({
-        jobId: job.jobId, batchId: job.batchId, status: KnowledgeAuditStatus.Cancelled,
-      });
-      expect(localKnowledge.getState().documents).toHaveLength(0);
-      expect(addFiles).toHaveBeenCalledTimes(1);
-      expect(errorLog).not.toHaveBeenCalled();
-
-      await coordinator.resumePendingJobs();
-      coordinator.reconcileAfterDeletion();
-      expect(addFiles).toHaveBeenCalledTimes(1);
-      expect(localKnowledge.getState().documents).toHaveLength(0);
-      expect(upload).not.toHaveBeenCalled();
-      errorLog.mockRestore();
-    },
-  );
-
-  test.each([KnowledgeAuditSourceType.Manual, KnowledgeAuditSourceType.AgentModified])(
-    'a skipped file can be submitted again as %s after manual re-add or content change', async (sourceType) => {
-      const source = write('agent.md', '# 水果\n\n苹果很好吃。');
-      await run([source], KnowledgeAuditSourceType.AgentGenerated);
-      localKnowledge.removeDocument(localKnowledge.getState().documents[0].id);
-      const skipped = await run([source], KnowledgeAuditSourceType.AgentGenerated);
-      expect(store.getJob(skipped.jobIds[0])?.status).toBe(KnowledgeAuditStatus.Cancelled);
-
-      if (sourceType === KnowledgeAuditSourceType.AgentModified) {
-        fs.writeFileSync(source, '# 旅行\n\n这里记录出游的见闻。');
-      }
-      const { jobIds } = await run([source], sourceType);
-      const documents = localKnowledge.getState().documents;
-      expect(documents).toHaveLength(1);
-      expect(store.getJob(jobIds[0])?.localDocumentId).toBe(documents[0].id);
-      expect(fs.readFileSync(documents[0].filePath, 'utf8')).toBe(fs.readFileSync(source, 'utf8'));
-      expect(store.getJob(skipped.jobIds[0])?.status).toBe(KnowledgeAuditStatus.Cancelled);
-      expect(upload).not.toHaveBeenCalled();
-    },
-  );
-
-  test('recovery clears legacy admission errors when an unchanged removed file is suppressed', async () => {
-    const source = write('agent.md', '# 水果\n\n苹果很好吃。');
-    const first = await run([source], KnowledgeAuditSourceType.AgentGenerated);
-    localKnowledge.removeDocument(localKnowledge.getState().documents[0].id);
-    const job = store.createJob({
-      batchId: 'legacy-removed', ownerScope: 'owner', filePath: source, fileName: 'agent.md',
-      fileHash: store.getJob(first.jobIds[0])!.fileHash, sourceType: KnowledgeAuditSourceType.AgentGenerated,
-    });
-    store.updateJob(job.jobId, {
-      status: KnowledgeAuditStatus.ReadyForSelection,
-      errorCode: KnowledgeAuditErrorCode.LocalAdmissionFailed, errorMessage: 'Previous admission failed.',
-    });
-    await coordinator.resumePendingJobs();
-    expect(store.getJob(job.jobId)).toMatchObject({
-      status: KnowledgeAuditStatus.Cancelled, errorCode: undefined, errorMessage: undefined,
-    });
-    expect(localKnowledge.getState().documents).toHaveLength(0);
-  });
-
-  test('explicit admission respects removal even when another source has an identical copy', async () => {
-    const content = '# 水果\n\n苹果很好吃。';
-    const source = write('agent.md', content);
-    await run([source], KnowledgeAuditSourceType.AgentGenerated);
-    localKnowledge.removeDocument(localKnowledge.getState().documents[0].id);
-    const other = await run([write('other.md', content)]);
-    const existingId = store.getJob(other.jobIds[0])!.localDocumentId;
-    const job = store.createJob({
-      batchId: 'selected-removed', ownerScope: 'owner', filePath: source, fileName: 'agent.md',
-      fileHash: createHash('sha256').update(content).digest('hex'), sourceType: KnowledgeAuditSourceType.AgentGenerated,
-    });
-    store.updateJob(job.jobId, { status: KnowledgeAuditStatus.ReadyForSelection });
-    coordinator.setSelection(job.jobId, true);
-
-    const result = await coordinator.addToLocal({ batchId: job.batchId, fileIds: [job.jobId] });
-    expect(result.results).toEqual([{ fileId: job.jobId, ok: true, skipped: true }]);
-    expect(store.getJob(job.jobId)).toMatchObject({
-      status: KnowledgeAuditStatus.Cancelled, selected: false, localDocumentId: undefined, errorCode: undefined,
-    });
-    expect(localKnowledge.getState().documents.map((doc) => doc.id)).toEqual([existingId]);
-    expect(upload).not.toHaveBeenCalled();
-  });
-
-  test('ordinary Agent content deduplication still binds the existing copy instead of cancelling', async () => {
+  test('ordinary Agent content deduplication asks the user which path to keep, then admits the new one', async () => {
     const content = '# 水果\n\n苹果很好吃。';
     const first = await run([write('first.md', content)], KnowledgeAuditSourceType.AgentGenerated);
     const duplicate = await run([write('duplicate.md', content)], KnowledgeAuditSourceType.AgentGenerated);
@@ -191,14 +103,40 @@ describe('audit to local knowledge admission', () => {
     expect(store.getJob(duplicate.jobIds[0])?.status).toBe(KnowledgeAuditStatus.AwaitingReview);
     expect(localKnowledge.getState().documents).toHaveLength(1);
 
-    // 用户保留新文档：新任务入库时内容去重绑定到现有副本而非取消任务。
+    // 用户保留新文档：旧记录离开本地库，新路径成为库里唯一那条记录。
     coordinator.resolveConflictChoice(relation!.relationId, KnowledgeConflictKeepChoice.A);
     expect(localKnowledge.getState().documents).toHaveLength(1);
     expect(store.getJob(duplicate.jobIds[0])).toMatchObject({
       status: KnowledgeAuditStatus.ReadyForSelection,
-      localDocumentId: store.getJob(first.jobIds[0])!.localDocumentId,
       errorCode: undefined,
     });
+    const newId = store.getJob(duplicate.jobIds[0])!.localDocumentId;
+    expect(newId).toBeDefined();
+    const kept = localKnowledge.getState().documents.find((doc) => doc.id === newId)!;
+    expect(kept.filePath).toBe(normalizeSourcePath(path.join(root, 'duplicate.md')));
+    // 被排除的旧记录与其审计足迹一起离开：绑定它的任务也一并清掉。
+    expect(store.getJob(first.jobIds[0])).toBeUndefined();
+    // 两个源文件都在：库里删的只是记录。
+    expect(fs.existsSync(path.join(root, 'first.md'))).toBe(true);
+    expect(fs.existsSync(path.join(root, 'duplicate.md'))).toBe(true);
+  });
+
+  test('keeping the old side of an identical-content duplicate leaves only the original record', async () => {
+    const content = '# 水果\n\n苹果很好吃。';
+    const first = await run([write('first.md', content)], KnowledgeAuditSourceType.AgentGenerated);
+    const duplicate = await run([write('duplicate.md', content)], KnowledgeAuditSourceType.AgentGenerated);
+    const relation = store
+      .listRelations({ ownerScope: 'owner' })
+      .find((rel) => rel.relationType === KnowledgeRelationType.Duplicate)!;
+
+    coordinator.resolveConflictChoice(relation.relationId, KnowledgeConflictKeepChoice.B);
+
+    expect(localKnowledge.getState().documents).toHaveLength(1);
+    expect(store.getJob(duplicate.jobIds[0])?.localDocumentId).toBeUndefined();
+    expect(store.getJob(first.jobIds[0])?.localDocumentId).toBe(localKnowledge.getState().documents[0].id);
+    // 两个源文件都还在：知识库从不删用户的文件。
+    expect(fs.existsSync(path.join(root, 'first.md'))).toBe(true);
+    expect(fs.existsSync(path.join(root, 'duplicate.md'))).toBe(true);
   });
 
   test('conflicting files stay outside the tree until selected and admitted, without cloud upload', async () => {
@@ -303,7 +241,7 @@ describe('audit to local knowledge admission', () => {
     );
   });
 
-  test('choosing none on a new-versus-admitted conflict removes the admitted copy from the library', async () => {
+  test('choosing none on a new-versus-admitted conflict removes the admitted record from the library', async () => {
     const oldSource = write('old.md', '# 规范\n\n生产环境接口超时时间为30秒。');
     const oldRun = await run([oldSource]);
     const oldDocuments = localKnowledge.getState().documents;
@@ -321,9 +259,10 @@ describe('audit to local knowledge admission', () => {
     expect(coordinator.resolveConflictChoice(relation.relationId, KnowledgeConflictKeepChoice.None))
       .toEqual({ success: true });
 
-    // The new pending task and the admitted copy both leave; sources on disk stay untouched.
+    // The new pending task and the admitted record both leave; sources on disk stay untouched.
     expect(localKnowledge.getState().documents).toHaveLength(0);
-    expect(fs.existsSync(oldCopyPath)).toBe(false);
+    expect(oldCopyPath).toBe(oldSource); // 记录指的就是源文件
+    expect(fs.existsSync(oldSource)).toBe(true);
     expect(store.getJob(oldRun.jobIds[0])).toBeUndefined();
     expect(store.getJob(jobIds[0])).toBeUndefined();
     expect(store.listHistoryDocuments({ ownerScope: 'owner' })).toHaveLength(0);
@@ -369,9 +308,10 @@ describe('audit to local knowledge admission', () => {
     expect(coordinator.resolveConflictChoice(relation.relationId, KnowledgeConflictKeepChoice.None))
       .toEqual({ success: true });
 
-    // Cloud side has no delete path by design: the copy is removed locally, records are cleaned.
+    // Cloud side has no delete path by design: the local record is removed, the file is not.
     expect(localKnowledge.getState().documents).toHaveLength(0);
-    expect(fs.existsSync(oldCopyPath)).toBe(false);
+    expect(oldCopyPath).toBe(oldSource);
+    expect(fs.existsSync(oldSource)).toBe(true);
     expect(store.getJob(oldJob.jobId)).toBeUndefined();
     expect(store.getJob(jobIds[0])).toBeUndefined();
     expect(upload).not.toHaveBeenCalled();
@@ -406,7 +346,8 @@ describe('audit to local knowledge admission', () => {
 
     // 契约兑现：旧文档离开本地库、kref 事实行与关系清空；新文档入库待上传。
     expect(localKnowledge.getState().documents.map((doc) => doc.name)).toEqual(['new.md']);
-    expect(fs.existsSync(oldCopyPath)).toBe(false);
+    expect(oldCopyPath).toBe(oldSource);
+    expect(fs.existsSync(oldSource)).toBe(true);
     expect(store.findHistoryDocumentByPath('owner', oldCopyPath)).toBeUndefined();
     expect(store.getJob(oldRun.jobIds[0])).toBeUndefined();
     expect(store.listRelations({ ownerScope: 'owner' })).toHaveLength(0);
@@ -591,49 +532,56 @@ describe('audit to local knowledge admission', () => {
     expect(jobIds.every((jobId) => !store.getJob(jobId))).toBe(true);
   });
 
-  test('resubmitting a changed original updates the admitted copy in place and requires a re-audit before upload', async () => {
+  test('resubmitting a changed original refreshes the record and needs an explicit re-check before upload', async () => {
     const source = write('note.md', '# 水果\n\n苹果很好吃。');
     const first = await run([source]);
-    const copyBefore = localKnowledge.getState().documents[0];
-    const copyPath = copyBefore.filePath;
+    const recordedBefore = localKnowledge.getState().documents[0];
+    const hashBefore = recordedBefore.contentHash;
+    const recordedPath = recordedBefore.filePath;
     fs.writeFileSync(source, '# 旅行\n\n这里记录出游的见闻。');
-    // 更新语义：命中已入库文档的来源文件且内容已变化 → 不再新建冲突检测任务，
-    // 库内副本就地更新（文档身份与分类不变），提交以 updatedCount 计数返回。
+    // 更新语义：命中已入库文档的源文件且内容已变化 → 不再新建冲突检测任务，
+    // 本地记录就地刷新（文档身份与分类不变），提交以 updatedCount 计数返回。
     const second = await run([source]);
     expect(second.batchId).toBe('');
     expect(second.jobIds).toEqual([]);
     expect(second.updatedCount).toBe(1);
     expect(second.skippedCount).toBe(0);
-    const copyAfter = localKnowledge.getState().documents[0];
-    expect(copyAfter.id).toBe(copyBefore.id);
-    expect(fs.readFileSync(copyAfter.filePath, 'utf8')).toBe('# 旅行\n\n这里记录出游的见闻。');
-    expect(store.getJob(first.jobIds[0])?.status).toBe(KnowledgeAuditStatus.ReadyForSelection);
+    const recordedAfter = localKnowledge.getState().documents[0];
+    expect(recordedAfter.id).toBe(recordedBefore.id);
+    expect(recordedAfter.contentHash).not.toBe(hashBefore);
+    expect(fs.readFileSync(recordedAfter.filePath, 'utf8')).toBe('# 旅行\n\n这里记录出游的见闻。');
 
-    // 旧任务的放行哈希是新内容更新前的字节：上传会被门禁拦下（HashChanged）。
+    // 旧任务的放行哈希是改动前的字节：上传被门禁拦下（HashChanged）。
     coordinator.setSelection(first.jobIds[0], true);
     const blocked = await coordinator.uploadSelected({ batchId: first.batchId, fileIds: first.jobIds });
     expect(blocked.results[0]).toMatchObject({ ok: false, errorCode: KnowledgeAuditErrorCode.HashChanged });
     expect(upload).not.toHaveBeenCalled();
 
-    // 用户再次解析（提交库内副本）→ 重走冲突检测通过后上传新内容。
-    const reaudit = await run([copyPath]);
+    // 前端在 HashChanged 后带 force 重新送检 → 拿到可放行的新任务 → 上传新内容。
+    const reaudit = await coordinator.submitBatch(
+      { filePaths: [recordedPath], sourceType: KnowledgeAuditSourceType.Manual },
+      { force: true },
+    );
     expect(reaudit.jobIds).toHaveLength(1);
+    await coordinator.runBatch(reaudit.batchId);
     coordinator.setSelection(reaudit.jobIds[0], true);
     const result = await coordinator.uploadSelected({ batchId: reaudit.batchId, fileIds: reaudit.jobIds });
     expect(result.results[0].ok).toBe(true);
-    expect(upload).toHaveBeenCalledWith(expect.anything(), copyPath);
+    expect(upload).toHaveBeenCalledWith(expect.anything(), recordedPath);
   });
 
-  test('parse uploads the admitted copy even after the original is deleted', async () => {
+  test('uploading an admitted document whose source file was deleted reports FileMissing', async () => {
     const source = write('clean.md', '# 规范\n\n接口超时时间为60秒。');
     const { batchId, jobIds } = await run([source]);
-    const copy = localKnowledge.getState().documents[0];
-    expect(copy).toBeDefined();
+    const recorded = localKnowledge.getState().documents[0];
+    expect(recorded).toBeDefined();
     fs.unlinkSync(source);
     coordinator.setSelection(jobIds[0], true);
     const result = await coordinator.uploadSelected({ batchId, fileIds: jobIds });
-    expect(result.results[0].ok).toBe(true);
-    expect(upload).toHaveBeenCalledWith(expect.anything(), copy.filePath);
+    // 知识库不存副本：源文件没了就如实报错，记录留着由用户决定删还是恢复文件。
+    expect(result.results[0]).toMatchObject({ ok: false, errorCode: KnowledgeAuditErrorCode.FileMissing });
+    expect(upload).not.toHaveBeenCalled();
+    expect(localKnowledge.getState().documents).toHaveLength(1);
   });
 
   test('unchanged admitted sources are skipped before creating tasks and preserve their history', async () => {
@@ -686,22 +634,28 @@ describe('audit to local knowledge admission', () => {
     expect(next.skippedCount).toBe(0);
   });
 
-  test.each([false, true])('a damaged or missing local copy is repaired from the source instead of re-auditing (missing=%s)', async (missing) => {
-    // 新语义：副本是「来源事实内容的本地落地」，副本漂移/缺失 = 损坏态 →
-    // 更新分支用源内容覆盖/重建副本，静默修复，不再重跑一轮全量检测。
+  test.each([false, true])('an explicit re-check rebuilds a job for a changed admitted source (deleted=%s)', async (deleted) => {
+    // 知识库不存副本：源文件改了之后再提交会被更新分支静默消化；用户要求重检时
+    // 必须能拿到新任务，否则上传门禁永远报哈希不匹配。
     const source = write('source.md', '# 内容\n\n已有文档。');
     const admitted = await run([source]);
     expect(admitted.jobIds).toHaveLength(1);
-    const copyPath = localKnowledge.getState().documents[0].filePath;
-    if (missing) fs.unlinkSync(copyPath);
-    else fs.writeFileSync(copyPath, '# 已被外部修改的本地副本');
-    const next = await run([source]);
-    expect(next.batchId).toBe('');
-    expect(next.jobIds).toEqual([]);
-    // 修复属于“内容变更”一类：副本被覆盖/重建，如实报“已更新”而非“未变跳过”。
-    expect(next.updatedCount).toBe(1);
-    expect(next.skippedCount).toBe(0);
-    expect(fs.readFileSync(copyPath, 'utf8')).toBe('# 内容\n\n已有文档。');
+    const recorded = localKnowledge.getState().documents[0];
+    if (deleted) fs.unlinkSync(source);
+    else fs.writeFileSync(source, '# 内容\n\n已经改过的文档。');
+
+    const next = await coordinator.submitBatch(
+      { filePaths: [recorded.filePath], sourceType: KnowledgeAuditSourceType.Manual },
+      { force: true },
+    );
+    if (deleted) {
+      // 源文件真的没了：仍然建任务，由检测阶段如实报文件不可用。
+      expect(next.jobIds).toHaveLength(1);
+      return;
+    }
+    expect(next.jobIds).toHaveLength(1);
+    await coordinator.runBatch(next.batchId);
+    expect(store.getJob(next.jobIds[0])?.status).toBe(KnowledgeAuditStatus.ReadyForSelection);
   });
 
   test('changing only modification time does not prevent the unchanged source from being skipped', async () => {
@@ -711,7 +665,7 @@ describe('audit to local knowledge admission', () => {
     expect((await run([source])).jobIds).toEqual([]);
   });
 
-  test('a removed local copy can still be manually re-added', async () => {
+  test('a removed record can be added again by hand', async () => {
     const source = write('removed.md', '# 内容\n\n没有变化。');
     await run([source]);
     localKnowledge.removeDocument(localKnowledge.getState().documents[0].id);

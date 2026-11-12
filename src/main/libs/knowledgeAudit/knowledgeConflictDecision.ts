@@ -12,7 +12,6 @@ import {
   KnowledgeAuditStatus,
   KnowledgeConflictKeepChoice,
   KnowledgeDecisionAction,
-  KnowledgeRelationType,
 } from '../../../shared/knowledgeAudit/constants';
 import type { KnowledgeAuditJobRow, KnowledgeAuditStore } from './localKnowledgeStore';
 
@@ -93,16 +92,14 @@ export class KnowledgeConflictDecision {
       }
       // Delete every excluded task before releasing any survivor. Exclusion cannot be
       // undone by another relation's keep choice or by a stale mutable selection flag.
-      // Identical-content duplicates are exempt from admitted-side removal: the kept
-      // side's admission binds the very same library copy, so removing it would delete
-      // the document the user just chose to keep behind its back.
-      const isShareableDuplicate = relation.relationType === KnowledgeRelationType.Duplicate;
+      // 内容相同的两条路径各自是独立记录（id 不同、事实行不同），所以"排除哪侧就删哪侧"天然正确,
+      // 不再需要为"两条路径共用一份副本"打特例。
       for (const side of sides) {
         const job = store.getJob(side.fileId);
         if (!side.keep && job && canExcludePendingJob(job)) store.deleteJob(job.jobId, ownerScope);
-        else if (!side.keep && !isShareableDuplicate) {
+        else if (!side.keep) {
           // 排除侧可能是刷新后的事实行（file_id 为 kref-*，不是任务 id）：直接任务
-          // 绑定找不到时按副本路径回溯，已入库文档照样要按契约离开本地库。
+          // 绑定找不到时按源文件路径回溯，已入库文档照样要按契约离开本地库。
           const localDocumentId = this.admittedDocumentIdFor(side.fileId, ownerScope);
           if (localDocumentId) excludedAdmitted.push(localDocumentId);
         }
@@ -133,7 +130,7 @@ export class KnowledgeConflictDecision {
   /**
    * 排除侧对应的已入库本地文档 ID：优先用任务上的直接绑定
    * （job.localDocumentId，涵盖已上传任务）；绑定缺失时（事实重提取后行
-   * 是 kref-* 身份，冲突侧只是这条事实行）按行上的库内副本路径回溯到
+   * 是 kref-* 身份，冲突侧只是这条事实行）按行上的源文件路径回溯到
    * 绑定该路径的入库任务。
    */
   private admittedDocumentIdFor(fileId: string, ownerScope: string): string | undefined {
@@ -145,8 +142,7 @@ export class KnowledgeConflictDecision {
     return store
       .listJobs({ ownerScope })
       .find((candidate) => candidate.localDocumentId
-        && candidate.localFilePath
-        && path.resolve(candidate.localFilePath) === path.resolve(row.filePath))
+        && path.resolve(candidate.filePath) === path.resolve(row.filePath))
       ?.localDocumentId;
   }
 

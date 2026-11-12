@@ -45,7 +45,6 @@ const doc = (id: string, patch: Partial<LocalKbDocument> = {}): LocalKbDocument 
   name: `${id}.docx`,
   ext: 'docx',
   filePath: `/kb/${id}.docx`,
-  sourcePath: `/src/${id}.docx`,
   mtimeMs: 1000,
   dateMs: 1000,
   sizeBytes: 100,

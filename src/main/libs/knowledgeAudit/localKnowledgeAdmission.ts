@@ -13,7 +13,7 @@ import {
   type KnowledgeUploadBatchResult,
   type KnowledgeUploadResultItem,
 } from '../../../shared/knowledgeAudit/constants';
-import type { LocalKbService } from '../docClassify/localKbService';
+import { type LocalKbService, normalizeSourcePath } from '../docClassify/localKbService';
 import { isSupportedKnowledgeAuditFile } from './localDocumentParser';
 import type { KnowledgeAuditJobRow, KnowledgeAuditStore } from './localKnowledgeStore';
 
@@ -51,7 +51,7 @@ export class LocalKnowledgeAdmission {
     for (const job of store.listJobs({ ownerScope, batchId })) {
       if (!isKnowledgeAuditInboxJob(job) || job.status === KnowledgeAuditStatus.Uploading
         || job.status === KnowledgeAuditStatus.Uploaded || job.status === KnowledgeAuditStatus.PartiallyUploaded) continue;
-      if (isMissingSource(job.localFilePath ?? job.filePath) && store.deleteJob(job.jobId, ownerScope)) {
+      if (isMissingSource(job.filePath) && store.deleteJob(job.jobId, ownerScope)) {
         removed.push(job);
       }
     }
@@ -139,35 +139,30 @@ export class LocalKnowledgeAdmission {
     ));
     if (blocked) return fail(KnowledgeAuditErrorCode.UnresolvedConflict);
     if (!localKnowledge) return fail(KnowledgeAuditErrorCode.LocalAdmissionFailed);
-    const source = job.localFilePath ?? job.filePath;
+    const source = job.filePath;
     if (!isSupportedKnowledgeAuditFile(source)) return fail(KnowledgeAuditErrorCode.UnsupportedFormat);
     if (isMissingSource(source)) {
       this.pruneMissingJobs(job.batchId);
       return fail(KnowledgeAuditErrorCode.FileMissing);
     }
     try {
-      // Copying, validation and binding are synchronous: no user action can invalidate this job mid-admission.
+      // Reading and admission are synchronous: no user action can invalidate this job mid-admission.
       const contents = fs.readFileSync(source);
       if (createHash('sha256').update(contents).digest('hex') !== job.fileHash) {
         return fail(KnowledgeAuditErrorCode.HashChanged);
       }
       if (job.localDocumentId) return { fileId: job.jobId, ok: true };
-      const contentHash = createHash('sha1').update(contents).digest('hex');
       const origin = job.sourceType === KnowledgeAuditSourceType.Manual ? LocalKbDocOrigin.User : LocalKbDocOrigin.Agent;
       const result = localKnowledge.addFiles([source], () => origin);
-      if (result.failed.length > 0) throw new Error('Failed to copy the checked document into the local knowledge base.');
-      if (result.skippedRemovedPaths?.includes(source)) {
-        // Respect deletion as a terminal skip, not a failed copy or content deduplication.
-        store.updateJob(job.jobId, { status: KnowledgeAuditStatus.Cancelled, errorCode: null, errorMessage: null });
-        store.setSelection(job.jobId, false);
-        this.notify({ ...job, status: KnowledgeAuditStatus.Cancelled });
-        return { fileId: job.jobId, ok: true, skipped: true };
-      }
-      const copy = localKnowledge.getState().documents.find((doc) => doc.contentHash === contentHash);
-      if (!copy || createHash('sha256').update(fs.readFileSync(copy.filePath)).digest('hex') !== job.fileHash) {
-        throw new Error('The local knowledge copy does not match the checked document.');
-      }
-      store.markAdmitted(job.jobId, copy.id, copy.filePath);
+      if (result.failed.length > 0) throw new Error('Failed to record the checked document in the local knowledge base.');
+      // 知识库按**源路径**记文档（不存副本）：本次入库（或早已入库）的那条就是它。
+      // 按路径找回，而不是按内容哈希 —— 内容相同的两份文件是两条独立记录，各有各的上传与事实。
+      const documentPath = normalizeSourcePath(source);
+      const doc = localKnowledge.getState().documents.find(
+        (candidate) => candidate.filePath === documentPath,
+      );
+      if (!doc) throw new Error('The local knowledge record for the checked document is missing.');
+      store.markAdmitted(job.jobId, doc.id);
       this.notify(job);
       return { fileId: job.jobId, ok: true };
     } catch (error) {

@@ -31,7 +31,9 @@ import type {
   TianwenKbDocument,
   TianwenKbDocumentsResponse,
 } from '../../../shared/tianwen/constants';
+import type { SqliteStore } from '../../sqliteStore';
 import { LocalKbService } from '../docClassify/localKbService';
+import { initializeLocalKbTables } from '../docClassify/localKbStore';
 import { KnowledgeAuditCoordinator } from './knowledgeAuditCoordinator';
 import { type HistoryDocumentRow, initializeKnowledgeAuditTables, KnowledgeAuditStore } from './localKnowledgeStore';
 
@@ -106,8 +108,13 @@ describe('document update semantics', () => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'update-semantics-'));
     db = new Database(':memory:');
     initializeKnowledgeAuditTables(db);
+    initializeLocalKbTables(db);
     store = new KnowledgeAuditStore(db);
-    library = new LocalKbService({ rootDir: path.join(root, 'kb'), getModelConfig: () => null, onChanged: localChanged });
+    library = new LocalKbService({
+      getStore: () => ({ getDatabase: () => db }) as unknown as SqliteStore,
+      getModelConfig: () => null,
+      onChanged: localChanged,
+    });
     coordinator = new KnowledgeAuditCoordinator({
       store,
       localKnowledge: library,

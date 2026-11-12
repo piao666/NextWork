@@ -191,9 +191,9 @@ describe('KnowledgeConflictDecision', () => {
 
   test('excludes an admitted local-library document through the removal callback but keeps standalone history', () => {
     const admitted = job('admitted.md');
-    const copyPath = path.join(directory, 'local-copy.md');
-    fs.writeFileSync(copyPath, 'local copy');
-    store.markAdmitted(admitted.jobId, 'local-document', copyPath);
+    const untouched = path.join(directory, 'local-copy.md');
+    fs.writeFileSync(untouched, 'local copy');
+    store.markAdmitted(admitted.jobId, 'local-document');
     history('standalone-history');
     const before = store.getJob(admitted.jobId);
     const id = relation('standalone-history', admitted.jobId, { rightIsHistory: true });
@@ -204,19 +204,19 @@ describe('KnowledgeConflictDecision', () => {
     expect(store.getRelation(id)?.keepChoice).toBe(KnowledgeConflictKeepChoice.None);
     // The decision layer delegates library removal; it never touches any physical file.
     expect(removeAdmitted).toHaveBeenCalledExactlyOnceWith('local-document');
-    expect(fs.readFileSync(copyPath, 'utf8')).toBe('local copy');
+    expect(fs.readFileSync(untouched, 'utf8')).toBe('local copy');
   });
 
-  test('excluding a refreshed facts row removes the admitted document through its copy path', () => {
+  test('excluding a refreshed facts row removes the admitted document through its source path', () => {
     // 更新语义下事实重提取会把行换成 kref-* 身份（不是任务 id）：冲突的排除侧
-    // 只是这条事实行时，仍要按契约回溯到库内副本，把已入库文档请出本地库。
+    // 只是这条事实行时，仍要按契约回溯到已入库文档，把它请出本地库。
     const a = job('a.md');
     const admitted = job('admitted.md');
-    const copyPath = path.join(directory, 'library-copy.md');
-    fs.writeFileSync(copyPath, 'local copy');
-    store.markAdmitted(admitted.jobId, 'doc-refreshed', copyPath);
+    const untouched = path.join(directory, 'untouched.md');
+    fs.writeFileSync(untouched, 'local copy');
+    store.markAdmitted(admitted.jobId, 'doc-refreshed');
     const refreshedRowId = 'kref-refreshed';
-    history(refreshedRowId, ownerScope, copyPath); // 刷新后的行接管副本路径。
+    history(refreshedRowId, ownerScope, admitted.filePath); // 刷新后的行接管同一条源路径。
     const id = relation(a.jobId, refreshedRowId, { rightIsHistory: true });
 
     decision.resolve(id, KnowledgeConflictKeepChoice.A);
@@ -227,7 +227,7 @@ describe('KnowledgeConflictDecision', () => {
     expect(removeAdmitted).toHaveBeenCalledExactlyOnceWith('doc-refreshed');
     // 事实行的清理由协调器的移除回调负责（deleteJob 清不到 kref 行）。
     expect(store.hasHistoryDocument(refreshedRowId, ownerScope)).toBe(true);
-    expect(fs.readFileSync(copyPath, 'utf8')).toBe('local copy');
+    expect(fs.readFileSync(untouched, 'utf8')).toBe('local copy');
   });
 
   test.each([KnowledgeConflictKeepChoice.A, KnowledgeConflictKeepChoice.B, KnowledgeConflictKeepChoice.None])(

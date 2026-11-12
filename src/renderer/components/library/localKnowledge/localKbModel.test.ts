@@ -42,7 +42,6 @@ const doc = (id: string, patch: Partial<LocalKbDocument> = {}): LocalKbDocument 
   name: `${id}.docx`,
   ext: 'docx',
   filePath: `/kb/${id}.docx`,
-  sourcePath: `/src/${id}.docx`,
   mtimeMs: day(2026, 1, 1),
   dateMs: day(2026, 1, 1),
   sizeBytes: 100,
@@ -93,7 +92,6 @@ describe('normalizeLocalKbState', () => {
       documents: [{ id: 'x', name: 'x.pdf', mtimeMs: 1000, status: LocalKbDocStatus.Placed } as LocalKbDocument],
       events: [{ id: 'E', name: 'e', categoryId: 'c' } as never],
     });
-    expect(state.settings).toEqual({ autoSync: false, autoPlace: false });
     expect(state.categories).toEqual([]);
     expect(state.organizedAt).toBeNull();
     expect(state.job).toBeNull();
@@ -107,12 +105,8 @@ describe('normalizeLocalKbState', () => {
       job: { kind: LocalKbJobKind.Place, status: LocalKbJobStatus.Running, startedAt: 5 } as LocalKbJob,
     });
     expect(state.job).toMatchObject({ step: null, detail: '', progress: null, finishedAt: null, error: null });
+    expect(state.job).toMatchObject({ missingSourceCount: 0 });
     expect(normalizeLocalKbState({ job: { status: 'weird' } as never }).job).toBeNull();
-  });
-
-  test('keeps partial settings', () => {
-    const state = normalizeLocalKbState({ settings: { autoSync: true } as never });
-    expect(state.settings).toEqual({ autoSync: true, autoPlace: false });
   });
 });
 
@@ -277,6 +271,7 @@ describe('jobs', () => {
     startedAt: 1,
     finishedAt: null,
     error: null,
+    missingSourceCount: 0,
     ...patch,
   });
 

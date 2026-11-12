@@ -162,7 +162,16 @@ export const initializeKnowledgeAuditTables = (db: Database.Database): void => {
     if (!jobColumns.some((column) => column.name === 'detection_truncated')) {
       db.exec('ALTER TABLE knowledge_audit_jobs ADD COLUMN detection_truncated INTEGER NOT NULL DEFAULT 0');
     }
-    for (const column of ['local_document_id', 'local_file_path']) {
+    // 本地知识库不存副本：任务的 local_file_path 已无读点（上传、不同步判定一律用 job.filePath），
+    // 新库不再建这一列，旧库删掉。删列失败只告警，退化成"留列不用"，不阻断启动。
+    if (jobColumns.some((column) => column.name === 'local_file_path')) {
+      try {
+        db.exec('ALTER TABLE knowledge_audit_jobs DROP COLUMN local_file_path');
+      } catch (error) {
+        console.warn('[KnowledgeAudit] failed to drop the retired local_file_path column:', error);
+      }
+    }
+    for (const column of ['local_document_id']) {
       if (!jobColumns.some((existing) => existing.name === column)) {
         db.exec(`ALTER TABLE knowledge_audit_jobs ADD COLUMN ${column} TEXT`);
       }
@@ -223,7 +232,6 @@ export const initializeKnowledgeAuditTables = (db: Database.Database): void => {
 
 export interface KnowledgeAuditJobRow {
   localDocumentId?: string;
-  localFilePath?: string;
   localConfirmationRequired: boolean;
   jobId: string;
   batchId: string;
@@ -506,25 +514,33 @@ export class KnowledgeAuditStore {
     return rows.map((row) => this.toJobRow(row));
   }
 
-  /** Keep the source path for re-submission, but bind uploads/history to the durable local copy. */
-  markAdmitted(jobId: string, localDocumentId: string, localFilePath: string): void {
+  /**
+   * 冲突检查放行后把任务绑到本地知识库的记录上。知识库不存副本，理论上路径不会再漂移；
+   * 这里仍把事实行的 file_path 对齐一次（等值写入），避免将来引入漂移时两边不一致。
+   */
+  markAdmitted(jobId: string, localDocumentId: string): void {
     this.db.transaction(() => {
       this.db.prepare(`UPDATE knowledge_audit_jobs
-        SET local_document_id = ?, local_file_path = ?, error_code = NULL, error_message = NULL, updated_at = ?
-        WHERE id = ?`).run(localDocumentId, localFilePath, now(), jobId);
-      this.db.prepare('UPDATE knowledge_local_documents SET file_path = ?, updated_at = ? WHERE file_id = ?')
-        .run(localFilePath, now(), jobId);
-      // 入库后这份文档的事实缓存是唯一权威来源：与其同路径（历史多行）
-      // 或同内容（不同路径重复入库）的其他缓存行一并失效，
-      // 否则同一文档会被当成 N 份历史文档参与比较，生成 N 条相同冲突。
+        SET local_document_id = ?, error_code = NULL, error_message = NULL, updated_at = ?
+        WHERE id = ?`).run(localDocumentId, now(), jobId);
+      this.db.prepare(`
+        UPDATE knowledge_local_documents SET file_path = (
+          SELECT file_path FROM knowledge_audit_jobs WHERE id = ?
+        ), updated_at = ? WHERE file_id = ?`)
+        .run(jobId, now(), jobId);
+      // 入库后这份文档的事实缓存是唯一权威来源：与其**同路径**的其他缓存行一并失效，
+      // 否则同一路径的历史多行会被当成 N 份历史文档参与比较。
+      // 内容相同但路径不同的文档是两条独立记录（用户可选择都保留），不在这里合并。
       const row = this.db
-        .prepare('SELECT owner_scope, file_hash FROM knowledge_local_documents WHERE file_id = ?')
-        .get(jobId) as { owner_scope: string; file_hash: string } | undefined;
-      if (row?.file_hash) {
+        .prepare('SELECT owner_scope FROM knowledge_local_documents WHERE file_id = ?')
+        .get(jobId) as { owner_scope: string } | undefined;
+      if (row) {
         this.db.prepare(
           `DELETE FROM knowledge_local_documents
-           WHERE owner_scope = ? AND file_id != ? AND (file_path = ? OR file_hash = ?)`,
-        ).run(row.owner_scope, jobId, localFilePath, row.file_hash);
+           WHERE owner_scope = ? AND file_id != ? AND file_path = (
+             SELECT file_path FROM knowledge_local_documents WHERE file_id = ?
+           )`,
+        ).run(row.owner_scope, jobId, jobId);
       }
     })();
   }
@@ -971,7 +987,6 @@ export class KnowledgeAuditStore {
   private toJobRow(row: Record<string, unknown>): KnowledgeAuditJobRow {
     return {
       localDocumentId: typeof row.local_document_id === 'string' ? row.local_document_id : undefined,
-      localFilePath: typeof row.local_file_path === 'string' ? row.local_file_path : undefined,
       localConfirmationRequired: Boolean(row.local_confirmation_required),
       jobId: String(row.id),
       batchId: String(row.batch_id),

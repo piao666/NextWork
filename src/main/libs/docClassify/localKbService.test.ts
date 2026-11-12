@@ -1,3 +1,4 @@
+import Database from 'better-sqlite3';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -15,9 +16,10 @@ import {
   LocalKbModelSource,
   type LocalKbState,
 } from '../../../shared/docClassify/constants';
+import type { SqliteStore } from '../../sqliteStore';
 import type { ChatClient, ChatRequest, EmbedClient, EmbedOptions } from './core/llm';
-import type { LocalArtifactSource } from './libraryArtifacts';
-import { DEFAULT_LOCAL_KB_SETTINGS, LocalKbService, type LocalKbTiming } from './localKbService';
+import { LocalKbService, type LocalKbTiming,normalizeSourcePath } from './localKbService';
+import { initializeLocalKbTables } from './localKbStore';
 import type { DocClassifyModelConfig } from './modelConfig';
 
 // ---------------------------------------------------------------- fakes
@@ -92,6 +94,7 @@ const untilAborted = (req: ChatRequest): Promise<void> => new Promise((_resolve,
 
 const tmpDirs: string[] = [];
 const services: LocalKbService[] = [];
+const databases: Database.Database[] = [];
 
 function tmpDir(prefix: string): string {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -99,8 +102,23 @@ function tmpDir(prefix: string): string {
   return d;
 }
 
+/** 本地知识库不存副本：测试里也只需一个"能给出 database"的 store 壳。 */
+function makeDb(): Database.Database {
+  const db = new Database(':memory:');
+  initializeLocalKbTables(db);
+  databases.push(db);
+  return db;
+}
+
+const stubStore = (db: Database.Database): SqliteStore => ({ getDatabase: () => db }) as unknown as SqliteStore;
+
+const vectorIds = (db: Database.Database): string[] => (
+  db.prepare('SELECT document_id FROM local_kb_vectors').all() as Array<{ document_id: string }>
+).map((row) => row.document_id);
+
 afterEach(() => {
   for (const s of services.splice(0)) s.dispose();
+  for (const db of databases.splice(0)) db.close();
   vi.useRealTimers();
   vi.restoreAllMocks();
   for (const d of tmpDirs.splice(0)) fs.rmSync(d, { recursive: true, force: true });
@@ -108,7 +126,7 @@ afterEach(() => {
 
 interface Harness {
   service: LocalKbService;
-  rootDir: string;
+  db: Database.Database;
   chat: FakeChat;
   embed: FakeEmbed;
   /** Snapshot of every job pushed through onChanged. */
@@ -118,37 +136,29 @@ interface Harness {
   waitJobEnd: () => Promise<LocalKbJob>;
 }
 
-/** Auto-collect is off by default; turn it on in state.json before the service loads it. */
-function enableAutoSync(rootDir: string): void {
-  const file = path.join(rootDir, 'state.json');
-  const saved = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
-  saved.settings = { ...DEFAULT_LOCAL_KB_SETTINGS, ...saved.settings, autoSync: true };
-  fs.mkdirSync(rootDir, { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(saved));
-}
-
 function makeService(opts: {
-  rootDir?: string;
+  db?: Database.Database;
   modelConfig?: () => DocClassifyModelConfig | null;
-  listLocalArtifacts?: () => LocalArtifactSource[];
   timing?: Partial<LocalKbTiming>;
-  /** Defaults to on when local artifacts are fed in: those tests are about auto-collect. */
-  autoSync?: boolean;
+  /** Tests that drive placement by hand keep the automatic run far away. */
+  autoPlace?: boolean;
   onDocumentRemoved?: (doc: LocalKbDocument) => void;
 } = {}): Harness {
-  const rootDir = opts.rootDir ?? tmpDir('localkb-root-');
-  if (opts.autoSync ?? Boolean(opts.listLocalArtifacts)) enableAutoSync(rootDir);
+  const db = opts.db ?? makeDb();
   const chat = new FakeChat();
   const embed = new FakeEmbed();
   const jobs: Array<LocalKbJob | null> = [];
   let count = 0;
   let waiters: Array<() => void> = [];
+  const timing: Partial<LocalKbTiming> = {
+    ...(opts.autoPlace === false ? { autoPlaceDelayMs: 60 * 60 * 1000 } : {}),
+    ...opts.timing,
+  };
   const service = new LocalKbService({
-    rootDir,
+    getStore: () => stubStore(db),
     getModelConfig: opts.modelConfig ?? (() => MODEL_CONFIG),
     createClients: () => ({ chat, embed }),
-    listLocalArtifacts: opts.listLocalArtifacts,
-    timing: opts.timing,
+    timing,
     onDocumentRemoved: opts.onDocumentRemoved,
     onChanged: (s) => {
       count += 1;
@@ -173,7 +183,7 @@ function makeService(opts: {
     await waitFor((s) => s.job !== null && s.job.status !== LocalKbJobStatus.Running);
     return service.getState().job!;
   };
-  return { service, rootDir, chat, embed, jobs, changes: () => count, waitFor, waitJobEnd };
+  return { service, db, chat, embed, jobs, changes: () => count, waitFor, waitJobEnd };
 }
 
 /** Writes source files with distinct modification times (oldest first). */
@@ -197,17 +207,10 @@ async function organizeAll(h: Harness): Promise<LocalKbJob> {
 
 const docByName = (h: Harness, name: string) => h.service.getState().documents.find((d) => d.name === name)!;
 
-/** Local artifacts as the library table lists them; agent-made unless said otherwise. */
-const asArtifacts = (paths: string[], agent = true): LocalArtifactSource[] => paths.map((filePath) => ({ filePath, agent }));
-
-const readSaved = (rootDir: string): { removedSourcePaths: string[]; removedSourceHashes: Record<string, string> } => (
-  JSON.parse(fs.readFileSync(path.join(rootDir, 'state.json'), 'utf8'))
-);
-
 // ---------------------------------------------------------------- tests
 
 describe('adding documents', () => {
-  test('copies files, records dateMs and skips the same source with the same size', () => {
+  test('records the source path without copying, keeps dateMs, and skips the same path again', () => {
     const src = tmpDir('localkb-src-');
     const [plain, exported] = writeSources(src, {
       'a.md': '普通文档',
@@ -218,8 +221,9 @@ describe('adding documents', () => {
     expect(res).toEqual({ added: 2, skipped: 0, failed: [] });
     const a = docByName(h, 'a.md');
     const b = docByName(h, 'b.md');
+    // 指向源文件本身：知识库里没有第二份文件。
+    expect(a.filePath).toBe(normalizeSourcePath(plain));
     expect(fs.existsSync(a.filePath)).toBe(true);
-    expect(a.filePath.startsWith(path.join(h.rootDir, 'files'))).toBe(true);
     expect(a.status).toBe(LocalKbDocStatus.New);
     expect(a.dateMs).toBe(a.mtimeMs);
     expect(b.dateMs).toBe(new Date(2023, 5, 7).getTime());
@@ -229,22 +233,28 @@ describe('adding documents', () => {
     expect(h.changes()).toBe(1);
   });
 
-  test('recurses into folders, keeps only supported formats and renames clashes', () => {
+  test('recurses into folders, keeps only supported formats, and disambiguates same-named files', () => {
     const src = tmpDir('localkb-src-');
     writeSources(src, { 'x/报告.md': '一', 'y/报告.md': '二', 'y/图.png': 'png', 'y/.hidden.md': '隐藏' });
     const h = makeService();
     const res = h.service.addFiles([src]);
     expect(res.added).toBe(2);
+    // 显示名在库内唯一（整理/归位与云端配对都按文件名索引），两个不同目录的同名文件各自留名。
     expect(h.service.getState().documents.map((d) => d.name).sort()).toEqual(['报告 (2).md', '报告.md']);
+    const paths = h.service.getState().documents.map((d) => d.filePath);
+    expect(new Set(paths).size).toBe(2);
   });
 
-  test('skips a file whose content is already here under another name or folder', () => {
+  test('identical content from two different paths becomes two independent records', () => {
     const src = tmpDir('localkb-src-');
-    const [a, b, c] = writeSources(src, { 'x/a.md': '同样的内容', 'y/副本.md': '同样的内容', 'y/c.md': '别的内容' });
+    const [a, duplicate] = writeSources(src, { 'x/原件.md': '同样的内容', 'y/副本.md': '同样的内容' });
     const h = makeService();
-    expect(h.service.addFiles([a])).toEqual({ added: 1, skipped: 0, failed: [] });
-    expect(h.service.addFiles([b, c])).toEqual({ added: 1, skipped: 1, failed: [] });
-    expect(h.service.getState().documents.map((d) => d.name).sort()).toEqual(['a.md', 'c.md']);
+    // 判重口径是路径，不是内容：内容相同也各自入库，由冲突检查的「文档重复」让用户选择保留哪份。
+    expect(h.service.addFiles([a, duplicate])).toEqual({ added: 2, skipped: 0, failed: [] });
+    const [first, second] = h.service.getState().documents;
+    expect(first.contentHash).toBe(second.contentHash);
+    expect(first.filePath).not.toBe(second.filePath);
+    expect([first.name, second.name]).toEqual(['原件.md', '副本.md']);
   });
 
   test('adding 230 documents stays fast', () => {
@@ -262,8 +272,8 @@ describe('adding documents', () => {
   });
 });
 
-describe('updating document content from source', () => {
-  test('overwrites the copy in place, keeps identity and placement, and skips unchanged bytes', () => {
+describe('refreshing a document from its source', () => {
+  test('updates hash and metadata in place, keeps identity and placement, and skips unchanged bytes', () => {
     const src = tmpDir('localkb-src-');
     const [a] = writeSources(src, { 'a.md': '第一版内容' });
     const h = makeService();
@@ -276,13 +286,14 @@ describe('updating document content from source', () => {
 
     // 未变化的内容：no-op，不推送。
     const changesBefore = h.changes();
-    expect(h.service.updateDocumentContentFromSource(original.id, a)).toBeNull();
+    expect(h.service.refreshDocumentFromSource(original.id, a)).toBeNull();
     expect(h.changes()).toBe(changesBefore);
 
     fs.writeFileSync(a, '第二版内容，与第一版不同。');
-    const updated = h.service.updateDocumentContentFromSource(original.id, a);
+    const updated = h.service.refreshDocumentFromSource(original.id, a);
     expect(updated).not.toBeNull();
     expect(updated?.id).toBe(original.id); // 身份不变 → 分类不被破坏
+    // 读到的就是源文件本身（没有副本要覆盖）。
     expect(fs.readFileSync(updated!.filePath, 'utf8')).toBe('第二版内容，与第一版不同。');
     const after = docByName(h, 'a.md');
     expect(after.eventId).toBe(eventAfterMove);
@@ -291,14 +302,14 @@ describe('updating document content from source', () => {
     expect(h.changes()).toBeGreaterThan(changesBefore);
 
     // 未知文档与缺失来源：no-op。
-    expect(h.service.updateDocumentContentFromSource('missing', a)).toBeNull();
-    expect(h.service.updateDocumentContentFromSource(original.id, path.join(src, 'gone.md'))).toBeNull();
-    expect(h.service.updateDocumentContentFromSource(original.id, src)).toBeNull();
+    expect(h.service.refreshDocumentFromSource('missing', a)).toBeNull();
+    expect(h.service.refreshDocumentFromSource(original.id, path.join(src, 'gone.md'))).toBeNull();
+    expect(h.service.refreshDocumentFromSource(original.id, src)).toBeNull();
   });
 });
 
 describe('removing documents', () => {
-  test('deletes the copy, drops empty folders and reports unknown ids', async () => {
+  test('removes the record, keeps the source file, drops empty folders and reports unknown ids', async () => {
     const src = tmpDir('localkb-src-');
     const paths = writeSources(src, { 'a.md': '一', 'b.md': '二' });
     const h = makeService();
@@ -308,11 +319,9 @@ describe('removing documents', () => {
     expect(h.service.getState().events).toHaveLength(1);
 
     expect(h.service.removeDocument(a.id)).toBe(true);
-    expect(fs.existsSync(a.filePath)).toBe(false);
-    expect(fs.existsSync(paths[0])).toBe(true);
+    expect(fs.existsSync(paths[0])).toBe(true); // 源文件不动
     expect(h.service.getState().documents.map((d) => d.name)).toEqual(['b.md']);
-    const vectors = JSON.parse(fs.readFileSync(path.join(h.rootDir, 'vectors.json'), 'utf8')) as Record<string, number[]>;
-    expect(Object.keys(vectors)).toEqual([docByName(h, 'b.md').id]);
+    expect(vectorIds(h.db)).toEqual([docByName(h, 'b.md').id]);
 
     h.service.removeDocument(docByName(h, 'b.md').id);
     expect(h.service.getState().events).toEqual([]);
@@ -341,51 +350,41 @@ describe('removing documents', () => {
   });
 });
 
-describe('legacy state', () => {
-  test('fills in dateMs and default settings, and writes them back', () => {
-    const rootDir = tmpDir('localkb-root-');
-    const filesDir = path.join(rootDir, 'files');
-    fs.mkdirSync(filesDir, { recursive: true });
-    fs.writeFileSync(path.join(filesDir, 'a.md'), '> 钉钉原文：https://x  最后更新：2022-12-31\n正文');
-    fs.writeFileSync(path.join(filesDir, 'b.txt'), '正文');
-    const legacyDoc = (name: string, mtimeMs: number) => ({
-      id: name, name, ext: path.extname(name).slice(1), filePath: path.join(filesDir, name), sourcePath: `/src/${name}`,
-      mtimeMs, sizeBytes: 1, addedAt: 1, status: LocalKbDocStatus.New, eventId: null, type: '', reason: '', suggestion: null,
-    });
-    fs.writeFileSync(path.join(rootDir, 'state.json'), JSON.stringify({
-      documents: [legacyDoc('a.md', 111), legacyDoc('b.txt', 222)], categories: [], events: [], organizedAt: null,
-    }));
+describe('persistence', () => {
+  test('documents, folders and the organized time survive a restart on the same database', async () => {
+    const src = tmpDir('localkb-src-');
+    const h = makeService();
+    h.service.addFiles(writeSources(src, { 'a.md': '一', 'b.md': '二' }));
+    await organizeAll(h);
+    const before = h.service.getState();
 
-    const h = makeService({ rootDir });
-    const state = h.service.getState();
-    expect(state.settings).toEqual(DEFAULT_LOCAL_KB_SETTINGS);
-    expect(state.documents.map((d) => d.dateMs)).toEqual([new Date(2022, 11, 31).getTime(), 222]);
-    expect('removedSourcePaths' in state).toBe(false);
-    const saved = JSON.parse(fs.readFileSync(path.join(rootDir, 'state.json'), 'utf8'));
-    expect(saved.settings).toEqual(DEFAULT_LOCAL_KB_SETTINGS);
-    expect(saved.documents[0].dateMs).toBe(new Date(2022, 11, 31).getTime());
+    const reopened = makeService({ db: h.db });
+    const after = reopened.service.getState();
+    expect(after.documents.map((d) => d.name)).toEqual(before.documents.map((d) => d.name));
+    expect(after.documents[0].filePath).toBe(before.documents[0].filePath);
+    expect(after.events.map((e) => e.name)).toEqual(before.events.map((e) => e.name));
+    expect(after.categories.map((c) => c.name)).toEqual(before.categories.map((c) => c.name));
+    expect(after.organizedAt).toBe(before.organizedAt);
   });
 
-  test('a missing state file starts empty with default settings', () => {
+  test('a fresh database starts empty and stays empty until something is added', () => {
     const h = makeService();
     expect(h.service.getState()).toEqual({
-      documents: [], categories: [], events: [], organizedAt: null, job: null, settings: DEFAULT_LOCAL_KB_SETTINGS,
+      documents: [], categories: [], events: [], organizedAt: null, job: null,
     });
-    expect(fs.existsSync(path.join(h.rootDir, 'state.json'))).toBe(false);
+    expect(h.changes()).toBe(0);
   });
 });
 
-describe('settings', () => {
-  test('merges, persists and pushes the new settings; ignores non-boolean values', () => {
+describe('who produced a document', () => {
+  test('documents added by hand are the user\'s; an explicit origin is honoured', () => {
+    const src = tmpDir('localkb-src-');
+    const [picked, agentFile] = writeSources(src, { 'picked.md': '一', 'agent.md': '二' });
     const h = makeService();
-    const next = h.service.setSettings({ autoSync: false });
-    expect(next).toEqual({ autoSync: false, autoPlace: true });
-    expect(h.changes()).toBe(1);
-    expect(h.service.setSettings({ autoPlace: 'no' as unknown as boolean })).toEqual({ autoSync: false, autoPlace: true });
-    expect(h.service.setSettings({ autoPlace: false })).toEqual({ autoSync: false, autoPlace: false });
-
-    const reopened = makeService({ rootDir: h.rootDir });
-    expect(reopened.service.getState().settings).toEqual({ autoSync: false, autoPlace: false });
+    expect(h.service.addFiles([picked]).added).toBe(1);
+    expect(h.service.addFiles([agentFile], () => LocalKbDocOrigin.Agent).added).toBe(1);
+    expect(docByName(h, 'picked.md').origin).toBe(LocalKbDocOrigin.User);
+    expect(docByName(h, 'agent.md').origin).toBe(LocalKbDocOrigin.Agent);
   });
 });
 
@@ -411,7 +410,7 @@ describe('renaming', () => {
     expect(() => h.service.renameCategory('nope', '名字')).toThrow();
     expect(h.service.getState().events[0].name).toBe('新名字');
 
-    const reopened = makeService({ rootDir: h.rootDir });
+    const reopened = makeService({ db: h.db });
     expect(reopened.service.getState().events[0].name).toBe('新名字');
     expect(reopened.service.getState().categories[0].name).toBe('新类目');
   });
@@ -443,14 +442,13 @@ describe('organize and place', () => {
 
   test('placement uses dateMs, the same date organize used', async () => {
     const src = tmpDir('localkb-src-');
-    const h = makeService();
+    const h = makeService({ autoPlace: false });
     h.service.addFiles(writeSources(src, {
       'a.md': '> 钉钉原文：https://x  最后更新：2021-02-03\n一',
       'b.md': '> 钉钉原文：https://x  最后更新：2021-04-05\n二',
     }));
     await organizeAll(h);
     expect(h.chat.calls.find((c) => c.tag === 'types')!.prompt).toContain('修改时间：2021-02-03');
-    h.service.setSettings({ autoPlace: false });
     h.service.addFiles(writeSources(src, { 'c.md': '三' }));
     h.service.startPlacePending();
     expect((await h.waitJobEnd()).status).toBe(LocalKbJobStatus.Done);
@@ -460,6 +458,21 @@ describe('organize and place', () => {
     const placeJobs = h.jobs.filter((j) => j?.kind === LocalKbJobKind.Place && j.step === LocalKbJobStep.Place);
     expect(placeJobs.at(-1)?.progress).toEqual({ done: 1, total: 1 });
   });
+
+  test('documents whose source file is gone are skipped and reported', async () => {
+    const src = tmpDir('localkb-src-');
+    const h = makeService({ autoPlace: false });
+    const [a, b] = writeSources(src, { 'a.md': '一', 'b.md': '二' });
+    h.service.addFiles([a, b]);
+    fs.rmSync(b);
+
+    h.service.startOrganizeAll();
+    const job = await h.waitJobEnd();
+    expect(job.status).toBe(LocalKbJobStatus.Done);
+    expect(job.missingSourceCount).toBe(1);
+    // 记录仍然留着：删不删由用户决定。
+    expect(h.service.getState().documents).toHaveLength(2);
+  });
 });
 
 describe('folders created after organize', () => {
@@ -467,14 +480,13 @@ describe('folders created after organize', () => {
     const src = tmpDir('localkb-src-');
     h.service.addFiles(writeSources(src, { 'a.md': '一', 'b.md': '二' }));
     await organizeAll(h);
-    h.service.setSettings({ autoPlace: false });
     h.service.addFiles(writeSources(src, { 'lora.md': 'LoRA 微调笔记' }, Date.UTC(2024, 5, 1)));
     h.service.startPlacePending();
     expect((await h.waitJobEnd()).status).toBe(LocalKbJobStatus.Done);
   }
 
   test('a folder created during placement gets a category and a description', async () => {
-    const h = makeService();
+    const h = makeService({ autoPlace: false });
     await placeLora(h);
     const state = h.service.getState();
     const ev = state.events.find((e) => e.id === docByName(h, 'lora.md').eventId)!;
@@ -486,7 +498,7 @@ describe('folders created after organize', () => {
   });
 
   test('without a model answer the folder goes to the nearest category', async () => {
-    const h = makeService();
+    const h = makeService({ autoPlace: false });
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     h.chat.hold = async (req) => {
       if (req.tag === 'place_category') throw new Error('gateway down');
@@ -501,7 +513,7 @@ describe('folders created after organize', () => {
 
   test('a folder created by hand in 「移到」 stays in the category the document came from', async () => {
     const src = tmpDir('localkb-src-');
-    const h = makeService();
+    const h = makeService({ autoPlace: false });
     h.service.addFiles(writeSources(src, { 'a.md': '一', 'b.md': '二' }));
     await organizeAll(h);
     const a = docByName(h, 'a.md');
@@ -517,7 +529,7 @@ describe('folders created after organize', () => {
 describe('cancelling', () => {
   test('a cancelled organize leaves the existing folders untouched', async () => {
     const src = tmpDir('localkb-src-');
-    const h = makeService();
+    const h = makeService({ autoPlace: false });
     h.service.addFiles(writeSources(src, { 'a.md': '一', 'b.md': '二', 'c.md': '三' }));
     await organizeAll(h);
     const c = docByName(h, 'c.md');
@@ -549,10 +561,9 @@ describe('cancelling', () => {
 
   test('a cancelled placement keeps the documents already placed; the rest stay new', async () => {
     const src = tmpDir('localkb-src-');
-    const h = makeService();
+    const h = makeService({ autoPlace: false });
     h.service.addFiles(writeSources(src, { 'a.md': '一', 'b.md': '二' }));
     await organizeAll(h);
-    h.service.setSettings({ autoPlace: false });
     h.service.addFiles(writeSources(src, { 'n1.md': '新一', 'n2.md': '新二', 'n3.md': '新三' }, Date.UTC(2025, 0, 1)));
 
     let entered!: () => void;
@@ -572,7 +583,7 @@ describe('cancelling', () => {
       .toEqual([LocalKbDocStatus.Placed, LocalKbDocStatus.New, LocalKbDocStatus.New]);
     expect(h.chat.calls.filter((r) => r.tag === 'place_b')).toHaveLength(2);
 
-    const reopened = makeService({ rootDir: h.rootDir });
+    const reopened = makeService({ db: h.db });
     expect(reopened.service.getState().documents.filter((d) => d.status === LocalKbDocStatus.New).map((d) => d.name))
       .toEqual(['n2.md', 'n3.md']);
   });
@@ -601,7 +612,7 @@ describe('auto placement', () => {
     expect(docByName(h, 'c.md').status).toBe(LocalKbDocStatus.Placed);
   });
 
-  test('does not start when switched off, before the first organize, or without a model config', async () => {
+  test('does not start before the first organize, or without a model config', async () => {
     fakeTimers();
     const src = tmpDir('localkb-src-');
     let cfg: DocClassifyModelConfig | null = MODEL_CONFIG;
@@ -611,24 +622,18 @@ describe('auto placement', () => {
     expect(h.service.getState().job).toBeNull();
 
     await organizeAll(h);
-    h.service.setSettings({ autoPlace: false });
+    cfg = null;
     h.service.addFiles(writeSources(src, { 'b.md': '二' }));
     vi.advanceTimersByTime(10_000);
     expect(h.service.getState().job?.kind).toBe(LocalKbJobKind.Organize);
 
-    cfg = null;
-    h.service.setSettings({ autoPlace: true });
-    vi.advanceTimersByTime(10_000);
-    expect(h.service.getState().job?.kind).toBe(LocalKbJobKind.Organize);
-
-    // Switching it back on with a working config places what is waiting.
+    // 模型配置回来后，等待中的新文档会被自动归位。
     cfg = MODEL_CONFIG;
-    h.service.setSettings({ autoPlace: false });
-    h.service.setSettings({ autoPlace: true });
+    h.service.addFiles(writeSources(src, { 'c.md': '三' }));
     vi.advanceTimersByTime(3000);
     expect(h.service.getState().job?.kind).toBe(LocalKbJobKind.Place);
     await h.waitJobEnd();
-    expect(docByName(h, 'b.md').status).toBe(LocalKbDocStatus.Placed);
+    expect(docByName(h, 'c.md').status).toBe(LocalKbDocStatus.Placed);
   });
 
   test('documents added while a job runs are placed after it finishes', async () => {
@@ -670,237 +675,5 @@ describe('auto placement', () => {
     h.service.startPlacePending();
     expect((await h.waitJobEnd()).status).toBe(LocalKbJobStatus.Done);
     expect(docByName(h, 'd.md').status).toBe(LocalKbDocStatus.Placed);
-  });
-});
-
-describe('auto-sync of local artifacts', () => {
-  test('is off by default: artifacts reach the knowledge base only through addFiles', () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
-    const src = tmpDir('localkb-src-');
-    const [a] = writeSources(src, { 'a.md': '一' });
-    const h = makeService({ listLocalArtifacts: () => asArtifacts([a]), autoSync: false });
-    expect(h.service.getState().settings.autoSync).toBe(false);
-    h.service.start();
-    vi.advanceTimersByTime(90_000);
-    expect(vi.getTimerCount()).toBe(0);
-    expect(h.service.getState().documents).toHaveLength(0);
-  });
-
-  test('adds new readable artifacts at start and every 30 seconds, deduplicated by source path', () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
-    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
-    const src = tmpDir('localkb-src-');
-    const [a, png] = writeSources(src, { 'a.md': '一', 'pic.png': 'png' });
-    fs.mkdirSync(path.join(src, 'folder.md'));
-    const artifacts = [a, png, path.join(src, 'missing.md'), path.join(src, 'folder.md')];
-    const h = makeService({ listLocalArtifacts: () => asArtifacts(artifacts) });
-    h.service.start();
-    expect(h.service.getState().documents).toHaveLength(0);
-    vi.advanceTimersByTime(0);
-    expect(h.service.getState().documents.map((d) => d.name)).toEqual(['a.md']);
-    expect(log.mock.calls.filter((c) => String(c[0]).includes('auto-synced'))).toHaveLength(1);
-
-    // Nothing new: no push, no log. A changed size of a known source is still the same document.
-    const pushes = h.changes();
-    fs.writeFileSync(a, '内容变长了很多很多');
-    vi.advanceTimersByTime(30_000);
-    expect(h.changes()).toBe(pushes);
-    expect(log.mock.calls.filter((c) => String(c[0]).includes('auto-synced'))).toHaveLength(1);
-
-    const [b] = writeSources(src, { 'b.md': '二' });
-    artifacts.push(b);
-    vi.advanceTimersByTime(30_000);
-    expect(h.service.getState().documents.map((d) => d.name)).toEqual(['a.md', 'b.md']);
-    expect(h.changes()).toBe(pushes + 1);
-  });
-
-  test('a removed document is not brought back, but can be added by hand again', () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
-    vi.spyOn(console, 'log').mockImplementation(() => undefined);
-    const src = tmpDir('localkb-src-');
-    const [a] = writeSources(src, { 'a.md': '一' });
-    const h = makeService({ listLocalArtifacts: () => asArtifacts([a]) });
-    h.service.start();
-    vi.advanceTimersByTime(0);
-    h.service.removeDocument(docByName(h, 'a.md').id);
-    vi.advanceTimersByTime(60_000);
-    expect(h.service.getState().documents).toHaveLength(0);
-
-    expect(h.service.addFiles([a]).added).toBe(1);
-    h.service.removeDocument(docByName(h, 'a.md').id);
-    expect(h.service.syncLocalArtifacts()).toBe(0);
-  });
-
-  test('stops when switched off or disposed; query errors are logged once', () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    vi.spyOn(console, 'log').mockImplementation(() => undefined);
-    const src = tmpDir('localkb-src-');
-    const [a] = writeSources(src, { 'a.md': '一' });
-    let fail = true;
-    const h = makeService({
-      listLocalArtifacts: () => {
-        if (fail) throw new Error('database is closed');
-        return asArtifacts([a]);
-      },
-    });
-    h.service.start();
-    vi.advanceTimersByTime(90_000);
-    expect(warn).toHaveBeenCalledTimes(1);
-
-    h.service.setSettings({ autoSync: false });
-    expect(vi.getTimerCount()).toBe(0);
-    fail = false;
-    vi.advanceTimersByTime(90_000);
-    expect(h.service.getState().documents).toHaveLength(0);
-
-    h.service.setSettings({ autoSync: true });
-    vi.advanceTimersByTime(0);
-    expect(h.service.getState().documents).toHaveLength(1);
-
-    h.service.dispose();
-    expect(vi.getTimerCount()).toBe(0);
-  });
-});
-
-describe('who produced a document', () => {
-  test('auto-collected artifacts follow the library origin; documents added by hand are the user\'s', () => {
-    vi.spyOn(console, 'log').mockImplementation(() => undefined);
-    const src = tmpDir('localkb-src-');
-    const [agentFile, manualFile, picked] = writeSources(src, { 'agent.md': '一', 'manual.md': '二', 'picked.md': '三' });
-    const h = makeService({ listLocalArtifacts: () => [...asArtifacts([agentFile]), ...asArtifacts([manualFile], false)] });
-    expect(h.service.syncLocalArtifacts()).toBe(2);
-    expect(h.service.addFiles([picked]).added).toBe(1);
-    expect(docByName(h, 'agent.md').origin).toBe(LocalKbDocOrigin.Agent);
-    expect(docByName(h, 'manual.md').origin).toBe(LocalKbDocOrigin.User);
-    expect(docByName(h, 'picked.md').origin).toBe(LocalKbDocOrigin.User);
-  });
-
-  test('documents from before the field get it from the artifact list and keep it', () => {
-    const src = tmpDir('localkb-src-');
-    const [a, b] = writeSources(src, { 'a.md': '一', 'b.md': '二' });
-    const rootDir = tmpDir('localkb-root-');
-    const first = makeService({ rootDir });
-    first.service.addFiles([a, b]);
-    const saved = JSON.parse(fs.readFileSync(path.join(rootDir, 'state.json'), 'utf8'));
-    for (const d of saved.documents) delete d.origin;
-    fs.writeFileSync(path.join(rootDir, 'state.json'), JSON.stringify(saved));
-
-    const h = makeService({ rootDir, listLocalArtifacts: () => asArtifacts([a]) });
-    const pushes = h.changes();
-    expect(h.service.syncLocalArtifacts()).toBe(0);
-    expect(docByName(h, 'a.md').origin).toBe(LocalKbDocOrigin.Agent);
-    expect(docByName(h, 'b.md').origin).toBeUndefined();
-    expect(h.changes()).toBe(pushes + 1);
-    expect(makeService({ rootDir }).service.getState().documents.find((d) => d.name === 'a.md')?.origin)
-      .toBe(LocalKbDocOrigin.Agent);
-  });
-});
-
-describe('removal marks', () => {
-  test('removing records the source path and its content hash in state.json; a restart keeps them', () => {
-    vi.spyOn(console, 'log').mockImplementation(() => undefined);
-    const src = tmpDir('localkb-src-');
-    const [a] = writeSources(src, { 'a.md': '一' });
-    const h = makeService({ listLocalArtifacts: () => asArtifacts([a]) });
-    expect(h.service.syncLocalArtifacts()).toBe(1);
-    const { contentHash } = docByName(h, 'a.md');
-    h.service.removeDocument(docByName(h, 'a.md').id);
-
-    const saved = readSaved(h.rootDir);
-    expect(saved.removedSourcePaths).toEqual([a]);
-    expect(saved.removedSourceHashes).toEqual({ [a]: contentHash });
-    expect(fs.existsSync(a)).toBe(true);
-    expect(h.service.syncLocalArtifacts()).toBe(0);
-
-    const reopened = makeService({ rootDir: h.rootDir, listLocalArtifacts: () => asArtifacts([a]) });
-    expect(reopened.service.syncLocalArtifacts()).toBe(0);
-    expect(reopened.service.getState().documents).toHaveLength(0);
-  });
-
-  test('a removed artifact comes back once its content changes, and the mark is cleared', () => {
-    vi.spyOn(console, 'log').mockImplementation(() => undefined);
-    const src = tmpDir('localkb-src-');
-    const [a] = writeSources(src, { 'a.md': '第一版' });
-    const h = makeService({ listLocalArtifacts: () => asArtifacts([a]) });
-    h.service.syncLocalArtifacts();
-    h.service.removeDocument(docByName(h, 'a.md').id);
-    expect(h.service.syncLocalArtifacts()).toBe(0);
-
-    fs.writeFileSync(a, 'AI 改过的第二版');
-    expect(h.service.syncLocalArtifacts()).toBe(1);
-    expect(docByName(h, 'a.md').origin).toBe(LocalKbDocOrigin.Agent);
-    expect(fs.readFileSync(docByName(h, 'a.md').filePath, 'utf8')).toBe('AI 改过的第二版');
-    expect(readSaved(h.rootDir)).toMatchObject({ removedSourcePaths: [], removedSourceHashes: {} });
-  });
-
-  test('adding the same file by hand clears the mark and adds it as usual', () => {
-    vi.spyOn(console, 'log').mockImplementation(() => undefined);
-    const src = tmpDir('localkb-src-');
-    const [a] = writeSources(src, { 'a.md': '一' });
-    const h = makeService({ listLocalArtifacts: () => asArtifacts([a]) });
-    h.service.syncLocalArtifacts();
-    h.service.removeDocument(docByName(h, 'a.md').id);
-
-    expect(h.service.addFiles([a])).toEqual({ added: 1, skipped: 0, failed: [] });
-    expect(docByName(h, 'a.md').origin).toBe(LocalKbDocOrigin.User);
-    expect(readSaved(h.rootDir)).toMatchObject({ removedSourcePaths: [], removedSourceHashes: {} });
-  });
-
-  test('agent output added through addFiles stays out after removal until its content changes', () => {
-    const src = tmpDir('localkb-src-');
-    const [a] = writeSources(src, { 'a.md': '第一版' });
-    const h = makeService();
-    const byAgent = () => LocalKbDocOrigin.Agent;
-    expect(h.service.addFiles([a], byAgent).added).toBe(1);
-    h.service.removeDocument(docByName(h, 'a.md').id);
-
-    expect(h.service.addFiles([a], byAgent)).toEqual({ added: 0, skipped: 1, skippedRemovedPaths: [a], failed: [] });
-    expect(h.service.getState().documents).toHaveLength(0);
-    expect(readSaved(h.rootDir).removedSourcePaths).toEqual([a]);
-
-    fs.writeFileSync(a, 'AI 改过的第二版');
-    expect(h.service.addFiles([a], byAgent).added).toBe(1);
-    expect(docByName(h, 'a.md').origin).toBe(LocalKbDocOrigin.Agent);
-    expect(readSaved(h.rootDir)).toMatchObject({ removedSourcePaths: [], removedSourceHashes: {} });
-  });
-
-  test('a removed agent file the user adds by hand comes back', () => {
-    const src = tmpDir('localkb-src-');
-    const [a] = writeSources(src, { 'a.md': '一' });
-    const h = makeService();
-    h.service.addFiles([a], () => LocalKbDocOrigin.Agent);
-    h.service.removeDocument(docByName(h, 'a.md').id);
-
-    expect(h.service.addFiles([a], () => LocalKbDocOrigin.User).added).toBe(1);
-    expect(docByName(h, 'a.md').origin).toBe(LocalKbDocOrigin.User);
-    expect(readSaved(h.rootDir)).toMatchObject({ removedSourcePaths: [], removedSourceHashes: {} });
-  });
-
-  test('a source deleted before removal is marked with the copy\'s content', () => {
-    const src = tmpDir('localkb-src-');
-    const [a] = writeSources(src, { 'a.md': '一' });
-    const h = makeService();
-    h.service.addFiles([a]);
-    const { id, contentHash } = docByName(h, 'a.md');
-    fs.rmSync(a);
-    h.service.removeDocument(id);
-    expect(readSaved(h.rootDir).removedSourceHashes).toEqual({ [a]: contentHash });
-  });
-
-  test('marks from before hashes were kept never let the file back in', () => {
-    vi.spyOn(console, 'log').mockImplementation(() => undefined);
-    const src = tmpDir('localkb-src-');
-    const [a] = writeSources(src, { 'a.md': '一' });
-    const rootDir = tmpDir('localkb-root-');
-    fs.writeFileSync(path.join(rootDir, 'state.json'), JSON.stringify({
-      documents: [], categories: [], events: [], organizedAt: null, removedSourcePaths: [a],
-      removedSourceHashes: { '/not/removed.md': 'abc' },
-    }));
-    const h = makeService({ rootDir, listLocalArtifacts: () => asArtifacts([a]) });
-    expect(h.service.syncLocalArtifacts()).toBe(0);
-    fs.writeFileSync(a, '内容变了');
-    expect(h.service.syncLocalArtifacts()).toBe(0);
-    expect(h.service.addFiles([a]).added).toBe(1);
   });
 });

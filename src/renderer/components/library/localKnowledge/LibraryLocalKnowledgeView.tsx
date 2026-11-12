@@ -193,7 +193,6 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
   const noticeIdRef = useRef(0);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const lastJobRef = useRef<LocalKbJob | null>(null);
-  const settingsFixedRef = useRef(false);
   const submittingRef = useRef(false);
 
   const model = useMemo(() => buildLocalKbModel(state), [state]);
@@ -263,16 +262,6 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
     };
   }, [api]);
 
-  // There is no settings entry any more. Agent documents now reach the knowledge base through the
-  // conflict check, which adds what it lets in, so auto-collect stays off; auto-place stays on.
-  // Fix what an earlier version saved, once per mount.
-  useEffect(() => {
-    if (!api || state === EMPTY_LOCAL_KB_STATE || settingsFixedRef.current) return;
-    if (!state.settings.autoSync && state.settings.autoPlace) return;
-    settingsFixedRef.current = true;
-    void callDocClassify(() => api.setSettings({ autoSync: false, autoPlace: true })).then(report);
-  }, [api, report, state]);
-
   // ------------------------------------------------------------ job transitions
 
   useEffect(() => {
@@ -287,8 +276,14 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
     }
     setCancelling(false);
     const finishedNow = prev !== null && prev.status === LocalKbJobStatus.Running && getJobKey(prev) === key;
+    if (!finishedNow) return;
+    // Source files that went missing (deleted, moved, drive unmounted) are the user's to resolve:
+    // the job still finishes, but it must say so instead of quietly producing a wrong tree.
+    if ((job.missingSourceCount ?? 0) > 0) {
+      showNotice(NoticeTone.Error, tf('localKbMissingSources', { count: job.missingSourceCount }));
+    }
     // Placement runs by itself after every new document, so only the first organize is announced.
-    if (!finishedNow || job.status !== LocalKbJobStatus.Done || job.kind !== LocalKbJobKind.Organize) return;
+    if (job.status !== LocalKbJobStatus.Done || job.kind !== LocalKbJobKind.Organize) return;
     const duration = job.finishedAt !== null && job.startedAt > 0 ? job.finishedAt - job.startedAt : 0;
     showNotice(NoticeTone.Success, tf('localKbOrganizeDone', {
       categories: model.counts.categories,
@@ -540,6 +535,10 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
           const result = await audit.submitBatch({
             filePaths: [...reauditPaths],
             sourceType: KnowledgeAuditSourceType.Manual,
+            // 这里是"用户要求现在就重检"：既有从未检测过的文档，也有放行哈希不匹配
+            // （源内容在检测后变过）的已入库文档。后者必须 force，否则会被更新分支
+            // 静默消化、拿不到可放行的检测任务，上传会一直报哈希不匹配。
+            force: true,
           });
           const message = knowledgeAuditSubmitMessage(result, t, 'knowledgeDocParseSubmittedMany');
           if (message !== null) {

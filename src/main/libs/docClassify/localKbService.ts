@@ -1,20 +1,19 @@
 /**
- * 本地知识库：文档副本、两层目录（一级类目 → 事）、逐篇归位。
+ * 本地知识库：文档记录 + 两层目录（一级类目 → 事）+ 逐篇归位。
  *
- * 数据放在 userData/local-knowledge/ 下，不放在工作目录里（避免被资料库的本地产物巡检重复收录）：
- *   files/      文档副本
- *   state.json  文档列表、类目、事目录、设置（LocalKbState 去掉 job），外加用户移除过的来源路径和移除时的内容 hash
- *   vectors.json 每篇文档的归一化向量，逐篇归位时算目录相似度用
+ * **不存数据副本**：只记录源文件的规范化绝对路径（`LocalKbDocument.filePath`），
+ * 读正文、归位、上传天问一律回源文件。记录落 SQLite（见 ./localKbStore），
+ * 不再有 userData/local-knowledge 目录。
  *
  * 分类算法在 ./core（由预研原型改写，输入输出见 core/organize.ts、core/place.ts）。
  *
  * 后台行为：
- *   - 自动收录（默认关）：settings.autoSync 开着时，启动时和之后每 30 秒查一次资料库「本地产物」，
- *     把还没收录过、能读正文的文件复制进来（按来源路径判重）。用户移除过的不再收，除非内容和移除时不同
- *     （AI 又改过）；手动「添加文档」加同一个文件时去掉移除记录。收进来的按本地产物表的 origin 记谁产生的。
- *   - 自动归位：settings.autoPlace 开着、整理过、模型配置可用、没有任务在跑时，加了新文档 3 秒后自动归位；
+ *   - 自动归位：整理过、模型配置可用、没有任务在跑时，加了新文档 3 秒后自动归位；
  *     归位失败后 5 分钟内不再自动开始。
- *   - 取消：整理被取消时不应用结果，原来的目录不动；归位被取消时已经归好的保留，剩下的还是「新加入」。
+ *   - 取消：整理被取消时不应用结果，原来的目录不动；归位被取消时已经归好的保留，
+ *     剩下的还是「新加入」。
+ *   - 源文件缺失：不主动扫描；整理/归位读正文前检查存在性，缺失的跳过并计入任务结果，
+ *     删记录或删天问解析由用户自己动手。
  */
 import { createHash, randomUUID } from 'crypto';
 import fs from 'fs';
@@ -33,15 +32,15 @@ import {
   LocalKbJobStatus,
   LocalKbJobStep,
   LocalKbPlaceAction,
-  type LocalKbSettings,
   type LocalKbState,
 } from '../../../shared/docClassify/constants';
+import type { SqliteStore } from '../../sqliteStore';
 import { type ChatClient, type EmbedClient, OpenAICompatChatClient, OpenAICompatEmbedClient } from './core/llm';
 import { DEFAULT_MAX_TOKENS, embedDocs, organize, prepareDocs, tagTypes } from './core/organize';
 import { placeOne } from './core/place';
 import { DEFAULT_TYPE_VOCAB } from './core/prompts';
 import type { DocInput, OrganizeResult, PlaceAction, PlaceDir } from './core/types';
-import type { LocalArtifactSource } from './libraryArtifacts';
+import { type LocalKbSnapshot,LocalKbStore } from './localKbStore';
 import type { DocClassifyModelConfig } from './modelConfig';
 import { chooseCategories, nearestCategory, OTHER_CATEGORY_NAME } from './newEventCategory';
 import { extractText, fileExt, isTextExtractable, readDocumentDateSync } from './textExtract';
@@ -61,27 +60,40 @@ function tryHashFile(filePath: string): string | null {
     return null;
   }
 }
+
+/**
+ * 文档身份用的路径口径 —— 知识库与知识审计**必须用同一个**，否则同一个文件
+ * 在两边算出两个身份，入库绑定、事实行、不同步判定都会断掉。
+ *
+ * 只做 `path.resolve`：它把相对段的 `.`/`..` 解开、并在 Windows 上统一分隔符
+ * （agent 产物走 `toAbsoluteArtifactPath` 会给出 `/`，文件选择框给 `\`）。
+ * 刻意**不做** realpath 与大小写折叠：审计层存的就是传给它的字符串，
+ * 多一层归一等于多一个身份；软链接/大小写的别名会变成两条记录，
+ * 由冲突检查的「文档重复」关系提示用户选择保留哪份（这正是现在的产品语义）。
+ *
+ * 非绝对路径（理论上不该出现，agent 产物可能给相对路径）原样保留，
+ * 避免 `path.resolve` 相对主进程 cwd 拼出一个假路径。
+ */
+export function normalizeSourcePath(sourcePath: string): string {
+  const trimmed = sourcePath.trim();
+  return path.isAbsolute(trimmed) ? path.resolve(trimmed) : trimmed;
+}
+
 const MAX_FOLDER_DEPTH = 6;
 const MAX_FILES_PER_ADD = 2000;
 /** 读正文时每读几篇推一次进度（每篇都推会把整份状态发几百次）。 */
 const READ_PROGRESS_EMIT_EVERY = 10;
-
-/** 自动收录默认关：文档先过冲突检查，放行的由冲突检查侧调 addFiles 加入，不直接从本地产物收。 */
-export const DEFAULT_LOCAL_KB_SETTINGS: LocalKbSettings = { autoSync: false, autoPlace: true };
 
 export interface LocalKbTiming {
   /** 加了新文档后等多久自动归位。 */
   autoPlaceDelayMs: number;
   /** 归位失败后多久之内不再自动开始。 */
   autoPlaceFailureBackoffMs: number;
-  /** 多久查一次本地产物。 */
-  syncIntervalMs: number;
 }
 
 export const DEFAULT_LOCAL_KB_TIMING: LocalKbTiming = {
   autoPlaceDelayMs: 3000,
   autoPlaceFailureBackoffMs: 5 * 60_000,
-  syncIntervalMs: 30_000,
 };
 
 const STEP_BY_CORE_TAG: Record<string, LocalKbJobStep> = {
@@ -98,15 +110,12 @@ const ACTION_BY_CORE: Record<PlaceAction, LocalKbPlaceAction> = {
   待整理: LocalKbPlaceAction.NeedsReview,
 };
 
-interface PersistedState extends Omit<LocalKbState, 'job'> {
-  /** 用户移除过的来源路径；自动收录跳过这些，手动再加时去掉。不发给渲染层。 */
-  removedSourcePaths: string[];
-  /**
-   * 移除时来源文件内容的 hash（和 contentHash 同一算法），按来源路径。内容变了的可以再自动收录；
-   * 早于这个字段的移除记录没有 hash，照旧不再收。
-   */
-  removedSourceHashes: Record<string, string>;
-}
+const EMPTY_SNAPSHOT: LocalKbSnapshot = {
+  documents: [],
+  categories: [],
+  events: [],
+  organizedAt: null,
+};
 
 export interface DocClassifyClients {
   chat: ChatClient;
@@ -114,7 +123,8 @@ export interface DocClassifyClients {
 }
 
 export interface LocalKbServiceDeps {
-  rootDir: string;
+  /** 惰性取 SQLite：IPC 注册时数据库可能还没初始化。 */
+  getStore: () => SqliteStore | null;
   getModelConfig: () => DocClassifyModelConfig | null;
   /** 状态变了（进度、结果），推给渲染层。 */
   onChanged: (state: LocalKbState) => void;
@@ -125,8 +135,6 @@ export interface LocalKbServiceDeps {
   onDocumentRemoved?: (doc: LocalKbDocument) => void;
   /** 按模型配置建对话、向量客户端；默认是 OpenAI 兼容客户端，测试里传假的。 */
   createClients?: (cfg: DocClassifyModelConfig) => DocClassifyClients;
-  /** 资料库里当前可用的本地产物（路径和是不是 agent 产生的）；不传就没有自动收录。 */
-  listLocalArtifacts?: () => LocalArtifactSource[];
   timing?: Partial<LocalKbTiming>;
 }
 
@@ -137,81 +145,46 @@ export function createDefaultDocClassifyClients(cfg: DocClassifyModelConfig): Do
   };
 }
 
-/** 旧 state 没有设置或字段不对时补默认值。 */
-export function normalizeLocalKbSettings(raw: unknown): LocalKbSettings {
-  const r = (raw && typeof raw === 'object' ? raw : {}) as Partial<Record<keyof LocalKbSettings, unknown>>;
-  return {
-    autoSync: typeof r.autoSync === 'boolean' ? r.autoSync : DEFAULT_LOCAL_KB_SETTINGS.autoSync,
-    autoPlace: typeof r.autoPlace === 'boolean' ? r.autoPlace : DEFAULT_LOCAL_KB_SETTINGS.autoPlace,
-  };
-}
-
 /** 文档日期：钉钉导出头里的日期优先，否则用文件修改时间。 */
 function documentDateMs(filePath: string, mtimeMs: number): number {
   return readDocumentDateSync(filePath)?.getTime() ?? mtimeMs;
 }
 
 export class LocalKbService {
-  private readonly rootDir: string;
-  private readonly filesDir: string;
-  private readonly statePath: string;
-  private readonly vectorsPath: string;
   private readonly timing: LocalKbTiming;
   private readonly createClients: (cfg: DocClassifyModelConfig) => DocClassifyClients;
-  private state: PersistedState;
-  private vectors: Record<string, number[]>;
+  private state: LocalKbSnapshot = { ...EMPTY_SNAPSHOT };
+  private vectors: Record<string, number[]> = {};
   private vectorsDirty = false;
+  /** 是否已经从 SQLite 读过一次；数据库没就绪前保持 false。 */
+  private loaded = false;
+  private store: LocalKbStore | null = null;
   private job: LocalKbJob | null = null;
   private jobAbort: AbortController | null = null;
   private disposed = false;
-
-  private syncTimer: ReturnType<typeof setInterval> | null = null;
-  private syncKickTimer: ReturnType<typeof setTimeout> | null = null;
-  /** 本次运行里复制失败的来源路径，不再每 30 秒重试、刷日志。 */
-  private readonly syncFailed = new Set<string>();
-  /** 移除过的来源文件的内容 hash，按大小和修改时间缓存，不用每 30 秒重读。 */
-  private readonly removedHashCache = new Map<string, { size: number; mtimeMs: number; hash: string | null }>();
-  private lastSyncError: string | null = null;
 
   private autoPlaceTimer: ReturnType<typeof setTimeout> | null = null;
   private autoPlaceBlockedUntil = 0;
 
   constructor(private readonly deps: LocalKbServiceDeps) {
-    this.rootDir = deps.rootDir;
-    this.filesDir = path.join(this.rootDir, 'files');
-    this.statePath = path.join(this.rootDir, 'state.json');
-    this.vectorsPath = path.join(this.rootDir, 'vectors.json');
     this.timing = { ...DEFAULT_LOCAL_KB_TIMING, ...(deps.timing ?? {}) };
     this.createClients = deps.createClients ?? createDefaultDocClassifyClients;
-    const { state, migrated } = this.loadState();
-    this.state = state;
-    this.vectors = this.readJson<Record<string, number[]>>(this.vectorsPath) ?? {};
-    if (migrated) this.persist();
   }
 
   getState(): LocalKbState {
-    const { documents, categories, events, organizedAt, settings } = this.state;
-    return { documents, categories, events, organizedAt, settings: { ...settings }, job: this.job };
-  }
-
-  getSettings(): LocalKbSettings {
-    return { ...this.state.settings };
+    this.ensureLoaded();
+    const { documents, categories, events, organizedAt } = this.state;
+    return { documents, categories, events, organizedAt, job: this.job };
   }
 
   isBusy(): boolean {
     return this.job?.status === LocalKbJobStatus.Running;
   }
 
-  /** 开始后台行为（自动收录）。注册 IPC 后调一次。 */
-  start(): void {
-    this.applyAutoSync();
-  }
-
   /** 应用退出时调：清掉定时器，停掉正在跑的任务。 */
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.stopAutoSync();
     this.clearAutoPlaceTimer();
     this.jobAbort?.abort();
   }
@@ -219,9 +192,11 @@ export class LocalKbService {
   // ------------------------------------------------------------ 加文档
 
   /**
-   * 复制文件进本地知识库；传文件夹时递归收集里面支持的文档。加进来了才存盘、推送，并排自动归位。
-   * originOf 给出谁产生的，默认是用户自己加的。
-   * 用户加的照常加入，并清掉移除标记；agent 产生的按删除规则处理：用户移除过、内容没变的跳过，内容变了才重新收。
+   * 把文件收进本地知识库（只记路径，不复制）；传文件夹时递归收集里面支持的文档。
+   * 加进来了才存盘、推送，并排自动归位。
+   *
+   * 判重口径是**规范化源路径**：同一个文件重复添加会跳过；内容相同但路径不同的两份文件
+   * 各自成为独立记录，内容重复由冲突检查的「文档重复」关系交给用户选择保留哪一份。
    */
   addFiles(paths: string[], originOf?: (sourcePath: string) => LocalKbDocOrigin): LocalKbAddResult {
     return this.addFilesWithFailures(paths, originOf).result;
@@ -231,55 +206,43 @@ export class LocalKbService {
     paths: string[],
     originOf: (sourcePath: string) => LocalKbDocOrigin = () => LocalKbDocOrigin.User,
   ): { result: LocalKbAddResult; failedPaths: string[] } {
+    this.requireStore();
     const result: LocalKbAddResult = { added: 0, skipped: 0, failed: [] };
     const failedPaths: string[] = [];
     const files: string[] = [];
     for (const p of paths) this.collectFiles(p, 0, files);
-    fs.mkdirSync(this.filesDir, { recursive: true });
-    const removed = new Set(this.state.removedSourcePaths);
-    const known = this.knownContentHashes();
+    const knownPaths = new Set(this.state.documents.map((d) => d.filePath));
     for (const src of files) {
       try {
         const st = fs.statSync(src);
-        const origin = originOf(src);
-        // Agent output the user removed stays out until its content changes; only a manual add brings it back.
-        if (origin === LocalKbDocOrigin.Agent && removed.has(src) && !this.removedSourceChanged(src, st)) {
+        if (!st.isFile()) continue;
+        const filePath = normalizeSourcePath(src);
+        if (knownPaths.has(filePath)) {
           result.skipped += 1;
-          (result.skippedRemovedPaths ??= []).push(src);
           continue;
         }
-        const baseName = path.basename(src);
-        // Same content already here (any name, any source folder): skip.
         const contentHash = hashFile(src);
-        if (known.has(contentHash)) {
-          result.skipped += 1;
-          continue;
-        }
-        const name = this.uniqueName(baseName);
-        const dest = path.join(this.filesDir, name);
-        fs.copyFileSync(src, dest);
-        fs.utimesSync(dest, st.atime, st.mtime);
+        // 显示名在库内唯一：整理/归位算法与云端配对都按文件名索引，同名会让两边都分不清。
+        // （旧方案靠副本目录里的重命名实现，现在记录里直接算。）
+        const name = this.uniqueName(path.basename(src));
         this.state.documents.push({
           id: randomUUID(),
           name,
           ext: fileExt(name),
-          filePath: dest,
-          sourcePath: src,
+          filePath,
           mtimeMs: st.mtimeMs,
-          dateMs: documentDateMs(dest, st.mtimeMs),
+          dateMs: documentDateMs(src, st.mtimeMs),
           sizeBytes: st.size,
           contentHash,
           addedAt: Date.now(),
-          origin,
+          origin: originOf(src),
           status: LocalKbDocStatus.New,
           eventId: null,
           type: '',
           reason: '',
           suggestion: null,
         });
-        removed.delete(src);
-        delete this.state.removedSourceHashes[src];
-        known.add(contentHash);
+        knownPaths.add(filePath);
         result.added += 1;
       } catch (error) {
         console.warn('[DocClassify] failed to add file:', path.basename(src), error);
@@ -288,7 +251,6 @@ export class LocalKbService {
       }
     }
     if (result.added > 0) {
-      this.state.removedSourcePaths = [...removed];
       this.persist();
       this.emit();
       this.scheduleAutoPlace();
@@ -297,59 +259,47 @@ export class LocalKbService {
   }
 
   /**
-   * 已入库文档的来源内容更新（agent 修改了来源文件）：把新内容覆盖到库内副本，
-   * 更新内容哈希/大小/时间元数据。文档身份（id）、分类（eventId）与 organize 状态
-   * 全部保留 —— 更新事实不改变文档在目录树里的位置。
-   * 内容与现存副本一致时视为未更新；但副本文件缺失时会按源内容**重建副本**
-   * （修复损坏态），返回该文档。来源缺失或读不动时返回 null。
+   * 已入库文档的来源内容更新（agent 或用户改了来源文件）：只刷新元数据与内容哈希，
+   * **文档身份（id）、分类（eventId）、归位状态、类型标签全部保留** —— 更新事实不改变
+   * 文档在目录树里的位置。
+   *
+   * 内容与记录一致（且路径未变）时视为未更新，返回 null；来源缺失或读不动时返回 null。
    */
-  updateDocumentContentFromSource(docId: string, sourcePath: string): LocalKbDocument | null {
+  refreshDocumentFromSource(docId: string, sourcePath: string): LocalKbDocument | null {
     const doc = this.state.documents.find((d) => d.id === docId);
     if (!doc) return null;
-    const contentHash = tryHashFile(sourcePath);
-    if (!contentHash) return null;
-    const copyMissing = !fs.existsSync(doc.filePath);
-    // 完全一致才视为无事可做：磁盘副本被外部改写（copyHash 漂移）或缺失都按损坏修复。
-    const copyHash = copyMissing ? null : tryHashFile(doc.filePath);
-    if (contentHash === doc.contentHash && copyHash === doc.contentHash) return null;
     let st: fs.Stats;
     try {
       st = fs.statSync(sourcePath);
       if (!st.isFile()) return null;
-      if (copyMissing) fs.mkdirSync(path.dirname(doc.filePath), { recursive: true });
-      fs.copyFileSync(sourcePath, doc.filePath);
-      fs.utimesSync(doc.filePath, st.atime, st.mtime);
-    } catch (error) {
-      console.warn('[DocClassify] failed to refresh document copy from source:', path.basename(sourcePath), error);
+    } catch {
       return null;
     }
+    const contentHash = tryHashFile(sourcePath);
+    if (!contentHash) return null;
+    const filePath = normalizeSourcePath(sourcePath);
+    if (contentHash === doc.contentHash && st.size === doc.sizeBytes
+      && st.mtimeMs === doc.mtimeMs && filePath === doc.filePath) {
+      return null;
+    }
+    doc.filePath = filePath;
     doc.contentHash = contentHash;
     doc.mtimeMs = st.mtimeMs;
     doc.sizeBytes = st.size;
-    doc.dateMs = documentDateMs(doc.filePath, st.mtimeMs);
+    doc.dateMs = documentDateMs(sourcePath, st.mtimeMs);
     this.persist();
     this.emit();
     return { ...doc };
   }
 
+  /** 从知识库移除一篇文档：只删记录，用户电脑上的源文件不动。 */
   removeDocument(docId: string): boolean {
     const doc = this.state.documents.find((d) => d.id === docId);
     if (!doc) return false;
     this.state.documents = this.state.documents.filter((d) => d.id !== docId);
-    if (doc.sourcePath) {
-      if (!this.state.removedSourcePaths.includes(doc.sourcePath)) this.state.removedSourcePaths.push(doc.sourcePath);
-      // What auto-collect would see now; the copy's content when the source is gone.
-      const hash = tryHashFile(doc.sourcePath) ?? doc.contentHash ?? tryHashFile(doc.filePath);
-      if (hash) this.state.removedSourceHashes[doc.sourcePath] = hash;
-      else delete this.state.removedSourceHashes[doc.sourcePath];
-      this.removedHashCache.delete(doc.sourcePath);
-    }
     if (docId in this.vectors) {
       delete this.vectors[docId];
       this.vectorsDirty = true;
-    }
-    if (doc.filePath.startsWith(this.filesDir + path.sep)) {
-      fs.rmSync(doc.filePath, { force: true });
     }
     this.dropEmptyEvents();
     this.persist();
@@ -379,7 +329,7 @@ export class LocalKbService {
     return true;
   }
 
-  // ------------------------------------------------------------ 改名、设置
+  // ------------------------------------------------------------ 改名
 
   /** 给一件事改名；名字去首尾空格后不能为空。 */
   renameEvent(eventId: string, name: string): void {
@@ -405,21 +355,6 @@ export class LocalKbService {
     this.emit();
   }
 
-  /** 合并设置、存盘、推送；返回新设置。 */
-  setSettings(patch: Partial<LocalKbSettings>): LocalKbSettings {
-    const prev = this.state.settings;
-    const next: LocalKbSettings = { ...prev };
-    if (typeof patch?.autoSync === 'boolean') next.autoSync = patch.autoSync;
-    if (typeof patch?.autoPlace === 'boolean') next.autoPlace = patch.autoPlace;
-    this.state.settings = next;
-    this.persist();
-    this.emit();
-    if (next.autoSync !== prev.autoSync) this.applyAutoSync();
-    if (!next.autoPlace) this.clearAutoPlaceTimer();
-    else if (!prev.autoPlace) this.scheduleAutoPlace();
-    return { ...next };
-  }
-
   // ------------------------------------------------------------ 一键整理
 
   /** 对全部文档重新整理，后台执行；进度通过 onChanged 推送。取消时不应用结果。 */
@@ -429,7 +364,9 @@ export class LocalKbService {
     this.runJob(LocalKbJobKind.Organize, async (signal) => {
       const docs = [...this.state.documents];
       if (docs.length === 0) throw new Error('知识库里还没有文档');
-      const inputs = await this.readInputs(docs, signal);
+      const { inputs, missingCount } = await this.readInputs(docs, signal);
+      this.recordMissingSources(missingCount);
+      if (inputs.length === 0) throw new Error('源文件都不可用，没有可整理的文档');
       const large = docs.length > LARGE_SET_THRESHOLD;
       const res = await organize(inputs.map((x) => x.input), {
         chat: clients.chat,
@@ -443,7 +380,7 @@ export class LocalKbService {
       });
       // 结果要么整份应用，要么不动；取消之后到这里也不应用
       signal.throwIfAborted();
-      this.applyOrganizeResult(docs, res);
+      this.applyOrganizeResult(inputs.map((x) => x.doc), res);
     });
   }
 
@@ -515,7 +452,9 @@ export class LocalKbService {
         await this.categorizeNewEvents(clients.chat, signal);
         return;
       }
-      const inputs = await this.readInputs(pending, signal);
+      const { inputs, missingCount } = await this.readInputs(pending, signal);
+      this.recordMissingSources(missingCount);
+      if (inputs.length === 0) return;
       const prepared = prepareDocs(inputs.map((x) => x.input));
       const n = prepared.length;
       this.setStep(LocalKbJobStep.Embed, `${n}`, { done: 0, total: n });
@@ -523,6 +462,7 @@ export class LocalKbService {
         signal,
         onProgress: (_tag, done, total) => this.setProgress(LocalKbJobStep.Embed, done, total),
       });
+      // 目录内的文档也要能按名字取到向量与日期，所以这里必须是全部文档。
       const byName = new Map(this.state.documents.map((d) => [d.name, d]));
       for (const [name, vec] of newVecs) {
         const doc = byName.get(name);
@@ -605,107 +545,10 @@ export class LocalKbService {
     return true;
   }
 
-  // ------------------------------------------------------------ 自动收录本地产物
-
-  /** 查一次本地产物，把还没收录过、能读正文的文件加进来。返回加了几篇。 */
-  syncLocalArtifacts(): number {
-    const list = this.deps.listLocalArtifacts;
-    if (!list || this.disposed || !this.state.settings.autoSync) return 0;
-    let sources: LocalArtifactSource[];
-    try {
-      sources = list();
-      this.lastSyncError = null;
-    } catch (error) {
-      // 每 30 秒一次，同样的错只记一次
-      const message = error instanceof Error ? error.message : String(error);
-      if (message !== this.lastSyncError) console.warn('[DocClassify] local artifact query failed:', error);
-      this.lastSyncError = message;
-      return 0;
-    }
-    const agentByPath = new Map(sources.filter((s) => s.filePath).map((s) => [s.filePath, s.agent]));
-    this.fillMissingOrigins(agentByPath);
-    const known = new Set(this.state.documents.map((d) => d.sourcePath));
-    const removed = new Set(this.state.removedSourcePaths);
-    const ownPrefix = this.rootDir + path.sep;
-    const candidates: string[] = [];
-    for (const p of agentByPath.keys()) {
-      if (known.has(p) || this.syncFailed.has(p)) continue;
-      if (p.startsWith(ownPrefix) || !isTextExtractable(p)) continue;
-      known.add(p);
-      let st: fs.Stats;
-      try {
-        st = fs.statSync(p);
-      } catch {
-        continue;
-      }
-      if (!st.isFile()) continue;
-      if (removed.has(p) && !this.removedSourceChanged(p, st)) continue;
-      candidates.push(p);
-    }
-    if (candidates.length === 0) return 0;
-    const originOf = (p: string): LocalKbDocOrigin => (agentByPath.get(p) ? LocalKbDocOrigin.Agent : LocalKbDocOrigin.User);
-    const { result, failedPaths } = this.addFilesWithFailures(candidates, originOf);
-    for (const p of failedPaths) this.syncFailed.add(p);
-    if (result.added > 0) console.log(`[DocClassify] auto-synced ${result.added} local artifact(s)`);
-    return result.added;
-  }
-
-  /** Whether a removed source now has different content from when it was removed; unknown counts as unchanged. */
-  private removedSourceChanged(sourcePath: string, st: fs.Stats): boolean {
-    const recorded = this.state.removedSourceHashes[sourcePath];
-    if (!recorded) return false;
-    const cached = this.removedHashCache.get(sourcePath);
-    let hash: string | null;
-    if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs) {
-      hash = cached.hash;
-    } else {
-      hash = tryHashFile(sourcePath);
-      this.removedHashCache.set(sourcePath, { size: st.size, mtimeMs: st.mtimeMs, hash });
-    }
-    return hash !== null && hash !== recorded;
-  }
-
-  /** Documents from before the origin field: take it from the local artifact list when their source is there. */
-  private fillMissingOrigins(agentByPath: ReadonlyMap<string, boolean>): void {
-    let filled = false;
-    for (const d of this.state.documents) {
-      if (d.origin || !agentByPath.has(d.sourcePath)) continue;
-      d.origin = agentByPath.get(d.sourcePath) ? LocalKbDocOrigin.Agent : LocalKbDocOrigin.User;
-      filled = true;
-    }
-    if (!filled) return;
-    this.persist();
-    this.emit();
-  }
-
-  private applyAutoSync(): void {
-    if (this.disposed || !this.state.settings.autoSync || !this.deps.listLocalArtifacts) {
-      this.stopAutoSync();
-      return;
-    }
-    if (this.syncTimer) return;
-    // 第一次放到下一轮事件循环，不挡住启动和 IPC 回复
-    this.syncKickTimer = setTimeout(() => {
-      this.syncKickTimer = null;
-      this.syncLocalArtifacts();
-    }, 0);
-    this.syncTimer = setInterval(() => this.syncLocalArtifacts(), this.timing.syncIntervalMs);
-    this.syncKickTimer.unref?.();
-    this.syncTimer.unref?.();
-  }
-
-  private stopAutoSync(): void {
-    if (this.syncKickTimer) clearTimeout(this.syncKickTimer);
-    if (this.syncTimer) clearInterval(this.syncTimer);
-    this.syncKickTimer = null;
-    this.syncTimer = null;
-  }
-
   // ------------------------------------------------------------ 自动归位
 
   private autoPlaceWanted(): boolean {
     return !this.disposed
-      && this.state.settings.autoPlace
       && this.state.organizedAt !== null
       && Date.now() >= this.autoPlaceBlockedUntil
       && this.state.documents.some((d) => d.status === LocalKbDocStatus.New);
@@ -748,8 +591,24 @@ export class LocalKbService {
 
   // ------------------------------------------------------------ 内部
 
+  private ensureLoaded(): boolean {
+    if (this.loaded) return true;
+    const store = this.deps.getStore();
+    if (!store) return false;
+    this.store = new LocalKbStore(store.getDatabase());
+    this.state = this.store.load();
+    this.vectors = this.store.loadVectors();
+    this.loaded = true;
+    return true;
+  }
+
+  private requireStore(): void {
+    if (!this.ensureLoaded()) throw new Error('本地知识库存储尚未就绪');
+  }
+
   private requireIdle(): DocClassifyModelConfig {
     if (this.isBusy()) throw new Error('上一项整理还没完成');
+    this.requireStore();
     const cfg = this.deps.getModelConfig();
     if (!cfg) throw new Error('没有可用的模型配置，请先登录');
     return cfg;
@@ -766,7 +625,7 @@ export class LocalKbService {
     this.jobAbort = controller;
     this.job = {
       kind, status: LocalKbJobStatus.Running, step: LocalKbJobStep.ReadText, detail: '', progress: null,
-      startedAt: Date.now(), finishedAt: null, error: null,
+      startedAt: Date.now(), finishedAt: null, error: null, missingSourceCount: 0,
     };
     this.emit();
     let status: LocalKbJobStatus = LocalKbJobStatus.Done;
@@ -797,6 +656,12 @@ export class LocalKbService {
     });
   }
 
+  /** 记下本次任务里因源文件不可用而跳过的篇数，随任务结果一起推给渲染层。 */
+  private recordMissingSources(count: number): void {
+    if (count <= 0 || !this.job) return;
+    this.job = { ...this.job, missingSourceCount: (this.job.missingSourceCount ?? 0) + count };
+  }
+
   private setStep(step: LocalKbJobStep | null, detail: string, progress: LocalKbJob['progress'] = null): void {
     if (!this.job || this.job.status !== LocalKbJobStatus.Running) return;
     this.job = { ...this.job, step, detail, progress };
@@ -813,24 +678,33 @@ export class LocalKbService {
     this.deps.onChanged(this.getState());
   }
 
+  /**
+   * 读正文。源文件不在了就跳过这一篇并计入 missingCount —— `extractText` 对读不到的文件
+   * 返回空文本而不抛错，不显式拦的话会带着空正文参与组织与归位，静默产出错误的目录。
+   */
   private async readInputs(
     docs: LocalKbDocument[], signal: AbortSignal,
-  ): Promise<Array<{ doc: LocalKbDocument; input: DocInput }>> {
+  ): Promise<{ inputs: Array<{ doc: LocalKbDocument; input: DocInput }>; missingCount: number }> {
     const out: Array<{ doc: LocalKbDocument; input: DocInput }> = [];
+    let missingCount = 0;
     const n = docs.length;
     this.setStep(LocalKbJobStep.ReadText, `0/${n}`, { done: 0, total: n });
     for (let i = 0; i < n; i += 1) {
       signal.throwIfAborted();
       const doc = docs[i];
-      const r = await extractText(doc.filePath);
-      out.push({ doc, input: { name: doc.name, ext: doc.ext, mtime: new Date(doc.dateMs), text: r.text } });
+      if (!fs.existsSync(doc.filePath)) {
+        missingCount += 1;
+      } else {
+        const r = await extractText(doc.filePath);
+        out.push({ doc, input: { name: doc.name, ext: doc.ext, mtime: new Date(doc.dateMs), text: r.text } });
+      }
       const done = i + 1;
       if (done % READ_PROGRESS_EMIT_EVERY === 0 || done === n) {
         this.setStep(LocalKbJobStep.ReadText, `${done}/${n}`, { done, total: n });
       }
     }
     signal.throwIfAborted();
-    return out;
+    return { inputs: out, missingCount };
   }
 
   /** 逐篇归位用的目录：每个事目录和里面已放好的文档（待整理、新加的不算）。 */
@@ -948,25 +822,6 @@ export class LocalKbService {
     this.emit();
   }
 
-  /** Content hashes of the documents already here; fills in hashes missing from older entries. */
-  private knownContentHashes(): Set<string> {
-    const known = new Set<string>();
-    let filled = false;
-    for (const d of this.state.documents) {
-      if (!d.contentHash) {
-        try {
-          d.contentHash = hashFile(d.filePath);
-          filled = true;
-        } catch {
-          continue;
-        }
-      }
-      known.add(d.contentHash);
-    }
-    if (filled) this.persist();
-    return known;
-  }
-
   private dropEmptyEvents(): void {
     const used = new Set(this.state.documents.map((d) => d.eventId).filter(Boolean));
     this.state.events = this.state.events.filter((e) => used.has(e.id));
@@ -974,6 +829,13 @@ export class LocalKbService {
     this.state.categories = this.state.categories.filter((c) => usedCats.has(c.id));
   }
 
+  /**
+   * 库内唯一的显示名：同名的第二个文件叫「名字 (2).ext」。
+   *
+   * 不是为了磁盘冲突（知识库不存文件），是因为**整理/归位算法与云端配对都按文件名索引**：
+   * 两个同名文档在 `prepareDocs` 会直接报错，在云端也会配错。旧方案靠副本目录里的重命名
+   * 达到同样效果，现在记录层直接算。
+   */
   private uniqueName(baseName: string): string {
     const taken = new Set(this.state.documents.map((d) => d.name));
     if (!taken.has(baseName)) return baseName;
@@ -1009,71 +871,12 @@ export class LocalKbService {
     }
   }
 
-  /** 读 state.json；旧文件没有 dateMs、settings 时补上，补过就返回 migrated。 */
-  private loadState(): { state: PersistedState; migrated: boolean } {
-    const raw = this.readJson<Partial<PersistedState>>(this.statePath);
-    if (!raw || typeof raw !== 'object') {
-      return {
-        state: {
-          documents: [], categories: [], events: [], organizedAt: null,
-          settings: { ...DEFAULT_LOCAL_KB_SETTINGS }, removedSourcePaths: [], removedSourceHashes: {},
-        },
-        migrated: false,
-      };
-    }
-    let migrated = false;
-    const documents = Array.isArray(raw.documents) ? raw.documents : [];
-    for (const d of documents) {
-      if (typeof d.dateMs !== 'number' || !Number.isFinite(d.dateMs)) {
-        d.dateMs = documentDateMs(d.filePath, typeof d.mtimeMs === 'number' ? d.mtimeMs : 0);
-        migrated = true;
-      }
-    }
-    const settings = normalizeLocalKbSettings(raw.settings);
-    if (raw.settings?.autoSync !== settings.autoSync || raw.settings?.autoPlace !== settings.autoPlace) migrated = true;
-    const removedSourcePaths = Array.isArray(raw.removedSourcePaths)
-      ? raw.removedSourcePaths.filter((p): p is string => typeof p === 'string')
-      : [];
-    const removedSourceHashes: Record<string, string> = {};
-    if (raw.removedSourceHashes && typeof raw.removedSourceHashes === 'object') {
-      for (const [p, hash] of Object.entries(raw.removedSourceHashes)) {
-        if (typeof hash === 'string' && hash && removedSourcePaths.includes(p)) removedSourceHashes[p] = hash;
-      }
-    }
-    return {
-      state: {
-        documents,
-        categories: Array.isArray(raw.categories) ? raw.categories : [],
-        events: Array.isArray(raw.events) ? raw.events : [],
-        organizedAt: typeof raw.organizedAt === 'number' ? raw.organizedAt : null,
-        settings,
-        removedSourcePaths,
-        removedSourceHashes,
-      },
-      migrated,
-    };
-  }
-
   private persist(): void {
-    fs.mkdirSync(this.rootDir, { recursive: true });
-    this.writeJsonAtomic(this.statePath, this.state);
+    if (!this.ensureLoaded() || !this.store) return;
+    this.store.save(this.state);
     if (this.vectorsDirty) {
-      this.writeJsonAtomic(this.vectorsPath, this.vectors);
+      this.store.saveVectors(this.vectors);
       this.vectorsDirty = false;
-    }
-  }
-
-  private writeJsonAtomic(file: string, value: unknown): void {
-    const tmp = `${file}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(value), 'utf8');
-    fs.renameSync(tmp, file);
-  }
-
-  private readJson<T>(file: string): T | null {
-    try {
-      return JSON.parse(fs.readFileSync(file, 'utf8')) as T;
-    } catch {
-      return null;
     }
   }
 }

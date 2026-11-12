@@ -34,7 +34,6 @@ const local = (id: string, name: string, sizeBytes = 100): LocalKbDocument => ({
   name,
   ext: name.split('.').pop() ?? '',
   filePath: `/kb/${name}`,
-  sourcePath: `/src/${name}`,
   mtimeMs: 1000,
   dateMs: 2000,
   sizeBytes,

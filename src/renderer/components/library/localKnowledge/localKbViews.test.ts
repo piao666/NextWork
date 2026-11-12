@@ -29,7 +29,6 @@ const doc = (id: string, patch: Partial<LocalKbDocument> = {}): LocalKbDocument 
   name: `${id}.docx`,
   ext: 'docx',
   filePath: `/kb/${id}.docx`,
-  sourcePath: `/src/${id}.docx`,
   mtimeMs: new Date(2026, 2, 1).getTime(),
   dateMs: new Date(2026, 2, 1).getTime(),
   sizeBytes: 1,
@@ -72,6 +71,7 @@ const job = (patch: Partial<LocalKbJob>): LocalKbJob => ({
   startedAt: Date.now() - 5000,
   finishedAt: null,
   error: null,
+  missingSourceCount: 0,
   ...patch,
 });
 

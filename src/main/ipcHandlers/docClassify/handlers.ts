@@ -9,13 +9,10 @@ import {
   DocClassifyIpc,
   type DocClassifyResult,
   type LocalKbAddResult,
-  LocalKbDocOrigin,
   type LocalKbDocument,
   type LocalKbModelConfigStatus,
-  type LocalKbSettings,
   type LocalKbState,
 } from '../../../shared/docClassify/constants';
-import { listAvailableLocalArtifacts } from '../../libs/docClassify/libraryArtifacts';
 import { LocalKbService } from '../../libs/docClassify/localKbService';
 import {
   type DocClassifyModelLinkDeps,
@@ -26,8 +23,6 @@ import type { SqliteStore } from '../../sqliteStore';
 
 export interface DocClassifyHandlerDeps {
   getStore: () => SqliteStore | null;
-  /** 本地知识库的数据目录，通常是 userData/local-knowledge。 */
-  rootDir: string;
   /** 文档被用户从本地知识库删除时回调（供审计足迹联动清理）。 */
   onDocumentRemoved?: (doc: LocalKbDocument) => void;
   /** 统一模型链路依赖（token 代理端口 + 服务端清单模型解析）；主进程注入。 */
@@ -55,14 +50,10 @@ export function registerDocClassifyHandlers(deps: DocClassifyHandlerDeps): Local
     }
   };
   const service = new LocalKbService({
-    rootDir: deps.rootDir,
+    getStore: getStoreIfReady,
     getModelConfig: () => resolveDocClassifyModelConfig(getStoreIfReady(), deps.resolveModelLink),
     onChanged: broadcast,
     onDocumentRemoved: deps.onDocumentRemoved,
-    listLocalArtifacts: () => {
-      const store = getStoreIfReady();
-      return store ? listAvailableLocalArtifacts(store) : [];
-    },
   });
   const findDocument = (docId: string) => service.getState().documents.find((d) => d.id === docId);
 
@@ -86,19 +77,6 @@ export function registerDocClassifyHandlers(deps: DocClassifyHandlerDeps): Local
       // No data when the picker is cancelled, so the page shows no result line.
       if (picked.canceled || picked.filePaths.length === 0) return { success: true };
       return { success: true, data: service.addFiles(picked.filePaths) };
-    } catch (error) {
-      return fail(error);
-    }
-  });
-
-  ipcMain.handle(DocClassifyIpc.ImportFromLibrary, (): DocClassifyResult<LocalKbAddResult> => {
-    try {
-      const store = getStoreIfReady();
-      if (!store) throw new Error('Store is not initialized.');
-      const sources = listAvailableLocalArtifacts(store);
-      const agentPaths = new Set(sources.filter((s) => s.agent).map((s) => s.filePath));
-      const originOf = (p: string): LocalKbDocOrigin => (agentPaths.has(p) ? LocalKbDocOrigin.Agent : LocalKbDocOrigin.User);
-      return { success: true, data: service.addFiles(sources.map((s) => s.filePath), originOf) };
     } catch (error) {
       return fail(error);
     }
@@ -138,6 +116,8 @@ export function registerDocClassifyHandlers(deps: DocClassifyHandlerDeps): Local
   ipcMain.handle(DocClassifyIpc.OpenDocument, async (_event, docId: string): Promise<DocClassifyResult> => {
     const doc = findDocument(docId);
     if (!doc) return { success: false, error: 'Document not found.' };
+    // 知识库不存副本：源文件被删/被移走时如实报错，由用户决定删记录还是恢复文件。
+    if (!fs.existsSync(doc.filePath)) return { success: false, error: 'Source file not found.' };
     const err = await shell.openPath(doc.filePath);
     return err ? { success: false, error: err } : { success: true };
   });
@@ -145,7 +125,7 @@ export function registerDocClassifyHandlers(deps: DocClassifyHandlerDeps): Local
   ipcMain.handle(DocClassifyIpc.RevealDocument, (_event, docId: string): DocClassifyResult => {
     const doc = findDocument(docId);
     if (!doc) return { success: false, error: 'Document not found.' };
-    if (!fs.existsSync(doc.filePath)) return { success: false, error: 'Document file not found.' };
+    if (!fs.existsSync(doc.filePath)) return { success: false, error: 'Source file not found.' };
     shell.showItemInFolder(doc.filePath);
     return { success: true };
   });
@@ -174,17 +154,5 @@ export function registerDocClassifyHandlers(deps: DocClassifyHandlerDeps): Local
     return { success: true };
   });
 
-  ipcMain.handle(
-    DocClassifyIpc.SetSettings,
-    (_event, patch: Partial<LocalKbSettings>): DocClassifyResult<LocalKbSettings> => {
-      try {
-        return { success: true, data: service.setSettings(patch ?? {}) };
-      } catch (error) {
-        return fail(error);
-      }
-    },
-  );
-
-  service.start();
   return service;
 }

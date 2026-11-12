@@ -2,11 +2,9 @@
  * Skip unchanged sources before creating audit jobs.
  *
  * A file is unchanged — and therefore needs no re-audit — when a previous audit
- * job for the same path already recorded this exact content hash. An admitted
- * job additionally requires a matching local-library copy, so a deleted or
- * edited library copy falls through to a fresh audit. Skips are silent: the
- * user's requirement is that an identical path + identical content is
- * theoretically a no-op.
+ * job for the same path already recorded this exact content hash. Skips are
+ * silent: the user's requirement is that an identical path + identical content
+ * is theoretically a no-op.
  */
 import path from 'path';
 
@@ -30,7 +28,7 @@ function isUsablePriorJob(job: KnowledgeAuditJobRow): boolean {
 }
 
 export async function excludeUnchangedAdmittedFiles(input: SubmissionFilterInput): Promise<string[]> {
-  const documents = new Map(input.documents.map((doc) => [doc.id, doc]));
+  const documents = new Set(input.documents.map((doc) => doc.id));
   const byPath = new Map<string, KnowledgeAuditJobRow[]>();
   for (const job of input.jobs) {
     if (
@@ -61,20 +59,12 @@ export async function excludeUnchangedAdmittedFiles(input: SubmissionFilterInput
             unchanged = true;
             break;
           }
-          const document = documents.get(job.localDocumentId);
-          if (!document) {
-            // Stale admission link (library copy removed): re-audit from scratch.
-            continue;
-          }
-          try {
-            // A stale admission link or an edited/missing local copy is not a reason to drop an input.
-            if (await input.hashFile(document.filePath) === hash) {
-              unchanged = true;
-              break;
-            }
-          } catch {
-            // Continue looking for another valid admission of this exact source.
-          }
+          // 已入库任务：路径相同、内容哈希相同即视为未变。知识库不存副本，
+          // 任务与本地记录共用同一条源路径，不需要再比对第二个文件。
+          // 但入库记录已被用户删掉时这条绑定就是死的：必须重走一遍才能重新入库。
+          if (!documents.has(job.localDocumentId)) continue;
+          unchanged = true;
+          break;
         }
       } catch {
         // Normal audit handling reports missing/unreadable sources; never silently skip them.
