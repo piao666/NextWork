@@ -266,6 +266,14 @@ const AgentsView: React.FC<AgentsViewProps> = ({
   const lastAppliedSearchKeywordRef = useRef('');
   const activePrimaryCategoryId = getPrimaryCategoryIdFromTab(activeTab);
   const currentPrimaryCategoryId = activePrimaryCategoryId;
+
+  // 用户手动切换 tab：初始 tab 的自动应用让位于用户已做出的选择，
+  // 否则市场数据（一级分类）加载完成时会把用户已点开的「我的数字分身」
+  // 覆盖回第一个分类 tab（未加载完成时点击尤其如此）
+  const selectTab = useCallback((tab: TabType) => {
+    hasAppliedInitialPrimaryTabRef.current = true;
+    setActiveTab(tab);
+  }, []);
   // @ts-ignore - used in JSX
 
 
@@ -1072,7 +1080,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
             className="employee-installed-back non-draggable"
             onClick={() => {
               const firstCategory = orderedPrimaryCategories[0];
-              if (firstCategory) setActiveTab(getPrimaryTabKey(firstCategory.id));
+              if (firstCategory) selectTab(getPrimaryTabKey(firstCategory.id));
               setSearchKeyword('');
             }}
           >
@@ -1109,7 +1117,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      setActiveTab(tabKey);
+                      selectTab(tabKey);
                       setSearchKeyword('');
                     }}
                     aria-current={activeTab === tabKey ? 'page' : undefined}
@@ -1203,7 +1211,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
             data-employee-added-entry="true"
             aria-label={i18nService.t('employeeAddedEntry')}
             onClick={() => {
-              setActiveTab('myAgents');
+              selectTab('myAgents');
               setSearchKeyword('');
             }}
             aria-pressed={activeTab === 'myAgents'}
