@@ -17,7 +17,11 @@ import {
 } from '../../../shared/docClassify/constants';
 import { listAvailableLocalArtifacts } from '../../libs/docClassify/libraryArtifacts';
 import { LocalKbService } from '../../libs/docClassify/localKbService';
-import { getDocClassifyModelConfigStatus, resolveDocClassifyModelConfig } from '../../libs/docClassify/modelConfig';
+import {
+  type DocClassifyModelLinkDeps,
+  getDocClassifyModelConfigStatus,
+  resolveDocClassifyModelConfig,
+} from '../../libs/docClassify/modelConfig';
 import type { SqliteStore } from '../../sqliteStore';
 
 export interface DocClassifyHandlerDeps {
@@ -26,6 +30,8 @@ export interface DocClassifyHandlerDeps {
   rootDir: string;
   /** 文档被用户从本地知识库删除时回调（供审计足迹联动清理）。 */
   onDocumentRemoved?: (doc: LocalKbDocument) => void;
+  /** 统一模型链路依赖（token 代理端口 + 服务端清单模型解析）；主进程注入。 */
+  resolveModelLink?: DocClassifyModelLinkDeps;
 }
 
 const fail = (error: unknown): DocClassifyResult<never> => ({
@@ -50,7 +56,7 @@ export function registerDocClassifyHandlers(deps: DocClassifyHandlerDeps): Local
   };
   const service = new LocalKbService({
     rootDir: deps.rootDir,
-    getModelConfig: () => resolveDocClassifyModelConfig(getStoreIfReady()),
+    getModelConfig: () => resolveDocClassifyModelConfig(getStoreIfReady(), deps.resolveModelLink),
     onChanged: broadcast,
     onDocumentRemoved: deps.onDocumentRemoved,
     listLocalArtifacts: () => {
@@ -67,7 +73,7 @@ export function registerDocClassifyHandlers(deps: DocClassifyHandlerDeps): Local
 
   ipcMain.handle(DocClassifyIpc.GetModelConfigStatus, (): DocClassifyResult<LocalKbModelConfigStatus> => ({
     success: true,
-    data: getDocClassifyModelConfigStatus(getStoreIfReady()),
+    data: getDocClassifyModelConfigStatus(getStoreIfReady(), deps.resolveModelLink),
   }));
 
   ipcMain.handle(DocClassifyIpc.AddFiles, async (event): Promise<DocClassifyResult<LocalKbAddResult>> => {

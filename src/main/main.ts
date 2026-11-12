@@ -366,6 +366,7 @@ import {
   isKnownPackageKimiK3ModelId,
   resolveAllEnabledProviderConfigs,
   resolveCurrentApiConfig,
+  resolveEmbeddingModelIdFromCatalog,
   resolveKnowledgeAuditModelId,
   resolveRawApiConfig,
   type ServerModelMetadata,
@@ -12035,6 +12036,12 @@ if (!gotTheLock) {
   const docClassifyService = registerDocClassifyHandlers({
     getStore: () => getStore(),
     rootDir: path.join(app.getPath('userData'), 'local-knowledge'),
+    // 统一模型链路：与聊天、冲突检测同一条 token 代理 + 服务端清单，向量模型单独解析。
+    resolveModelLink: {
+      getProxyPort: getOpenClawTokenProxyPort,
+      resolveChatModelId: (preferred) => resolveKnowledgeAuditModelId(preferred),
+      resolveEmbedModelId: resolveEmbeddingModelIdFromCatalog,
+    },
     // 本地知识库删除文档 = 明确意图信号：联动清理知识审计里该文档的入库足迹。
     // 协调器等 SQLite 就绪后才创建，这里闭包引用即可（删除动作只发生在注册完成之后）。
     onDocumentRemoved: (doc) => knowledgeAuditCoordinator?.handleLocalDocumentRemoved(doc.id, doc.filePath),

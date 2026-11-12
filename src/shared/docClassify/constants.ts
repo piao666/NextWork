@@ -199,10 +199,12 @@ export interface LocalKbState {
   settings: LocalKbSettings;
 }
 
-/** 模型配置来源：开发环境变量、kv 里的手动配置、登录时下发的网关配置。 */
+/** 模型配置来源：开发环境变量、kv 里的手动配置、本机 token 代理、登录时下发的网关直连。 */
 export const LocalKbModelSource = {
   Env: 'env',
   Override: 'override',
+  /** 本机 token 代理：与聊天、冲突检测同一条链路（代理注入鉴权）。 */
+  Proxy: 'proxy',
   NewApi: 'newapi',
 } as const;
 export type LocalKbModelSource = typeof LocalKbModelSource[keyof typeof LocalKbModelSource];

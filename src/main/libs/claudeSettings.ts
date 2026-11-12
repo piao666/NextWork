@@ -452,6 +452,15 @@ function resolveCatalogFallbackModelId(): string | null {
 }
 
 /**
+ * 服务端模型清单里的向量（embedding）模型。用于文档归类等需要向量的链路：
+ * 向量模型不能用对话模型顶替，清单里没有时返回 null，由调用方回退默认字面量。
+ */
+export function resolveEmbeddingModelIdFromCatalog(): string | null {
+  const models = getAllServerModelMetadata();
+  return models.find(model => /embedding/i.test(model.modelId))?.modelId ?? null;
+}
+
+/**
  * 在服务端模型清单里挑选入云前审计（模型裁决 / 模型提取）使用的模型 id。
  *
  * 清单里的 id 是服务端实际下发的名字（例如 `deepseek-v4.1-flash-1017`），

@@ -1,0 +1,10 @@
+[tools]
+go = "1.26.0"
+node = "24"
+
+[env]
+# Build (tsc + vite) can exceed Node 24's default ~2.2 GB heap cap on this
+# machine; raise the ceiling so `npm run build` does not OOM.
+NODE_OPTIONS = "--max-old-space-size=4096"
+LANG = "en_US.UTF-8"
+LC_ALL = "en_US.UTF-8"
