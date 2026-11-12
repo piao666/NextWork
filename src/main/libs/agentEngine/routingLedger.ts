@@ -17,7 +17,10 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
-import { AUTO_FAILOVER_CANDIDATE_CHAINS, normalizeModelIdForFailover } from './coworkAutoFailover';
+import {
+  getAutoFailoverCandidateChains,
+  normalizeModelIdForFailover,
+} from './coworkAutoFailover';
 import type { DirectClassification } from './directCoworkClassify';
 import type { IntentDimension } from './intentModelRouting';
 
@@ -325,6 +328,13 @@ export function capUpgradeTrail(trail: RoutingLedgerUpgrade[]): RoutingLedgerUpg
  * 重排选模型，选出的模型可能恰好在 strong 链上（glm-5.1 就是）。这类轮的执行
  * 档位是 medium 而不是 strong——按名字反查会误记成「申请 default 却升成 strong」。
  * 调用方必须显式传本轮的 medium 路由结果，函数不做名字推断。
+ *
+ * 2026-11-11 合并 feat/11-30-merge 改口径：链籍判定从**静态链**改为
+ * `getAutoFailoverCandidateChains()`（服务端目录动态构链）。评分/队列动态化后
+ * 强/default 两链的成员由 /modellist 的 group+score 现算，qwen3.q-plus 这类
+ * 按旧静态表在 default、按动态 group 却进 strong 的模型，按静态链反查会把
+ * 升档成功轮误记成「申请 strong 却 tierEffective=default」。目录缺场时
+ * getAutoFailoverCandidateChains 恒等回退静态链，旧行为不变。
  */
 export function resolveTierEffective(
   effectiveModel: string | null | undefined,
@@ -332,8 +342,9 @@ export function resolveTierEffective(
 ): 'strong' | 'medium' | 'default' | 'unknown' {
   if (mediumRouteApplied) return 'medium';
   if (!effectiveModel) return 'unknown';
-  const strong = AUTO_FAILOVER_CANDIDATE_CHAINS.strong.map(normalizeModelIdForFailover);
-  const def = AUTO_FAILOVER_CANDIDATE_CHAINS.default.map(normalizeModelIdForFailover);
+  const chains = getAutoFailoverCandidateChains();
+  const strong = chains.strong.map(normalizeModelIdForFailover);
+  const def = chains.default.map(normalizeModelIdForFailover);
   const id = normalizeModelIdForFailover(effectiveModel);
   if (strong.includes(id)) return 'strong';
   if (def.includes(id)) return 'default';

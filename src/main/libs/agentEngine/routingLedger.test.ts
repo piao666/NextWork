@@ -4,6 +4,7 @@ import * as path from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 
+import { setModelRoutingCatalogProvider } from './intentModelRouting';
 /**
  * routingLedger contract (docs/复杂度路由/分类台账设计.md):
  * - append is silent on every failure (bad path / unwritable dir): routing
@@ -310,6 +311,24 @@ describe('resolveTierEffective · B4/F5 实际执行档位', () => {
     // 反向护栏：medium 路由未生效时不得凭空产生 medium 档，链籍照旧。
     expect(resolveTierEffective('qwen3.5-plus', false)).toBe('default');
     expect(resolveTierEffective(null, false)).toBe('unknown');
+  });
+
+  test('2026-11-11 动态链口径：服务端 group 把模型排进 strong 时，链籍跟着目录走', () => {
+    // 2026-11-12 dev 实测事故形态：qwen3.5-plus 按旧静态表在 default 链，
+    // 但服务端目录 group='2' → 动态构链进 strong。升档成功轮按静态链反查会
+    // 误记 tierEffective=default（upgradeApplied=true 却「没升成」）。
+    setModelRoutingCatalogProvider(() => [
+      { modelId: 'qwen3.5-plus', group: '2', score: 49.4 },
+      { modelId: 'qwen3.6-flash', group: '1', score: 30 },
+    ]);
+    try {
+      expect(resolveTierEffective('qwen3.5-plus')).toBe('strong');
+      expect(resolveTierEffective('qwen3.6-flash')).toBe('default');
+      // 静态链成员但目录里 group 排到 default 池 → 链籍以动态链为准。
+      expect(resolveTierEffective('qwen3.7-max')).toBe('unknown');
+    } finally {
+      setModelRoutingCatalogProvider(() => null);
+    }
   });
 });
 
