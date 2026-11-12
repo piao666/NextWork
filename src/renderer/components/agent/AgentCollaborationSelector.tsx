@@ -3,7 +3,7 @@ import React from 'react';
 import { isDefaultAgentId } from '../../utils/agentDisplay';
 import { getAgentDisplayName } from '../../utils/agentDisplay';
 import AgentAvatarIcon from './AgentAvatarIcon';
-import EmployeeTaskErrorIcon from './EmployeeTaskErrorIcon';
+import EmployeeHintIcon from './EmployeeHintIcon';
 
 interface AgentCollaborationSelectorProps {
   agents: CollaborationAgent[];
@@ -48,7 +48,7 @@ const AgentCollaborationSelector: React.FC<AgentCollaborationSelectorProps> = ({
   return (
     <div className={`employee-collaboration-selector ${className}`} aria-busy={saving}>
       <p className="employee-collaboration-hint">
-        <EmployeeTaskErrorIcon className="mt-[3px] h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+        <EmployeeHintIcon className="mt-[3px] h-3.5 w-3.5 shrink-0" />
         <span>{hint}</span>
       </p>
       {candidates.length === 0 ? (

@@ -378,7 +378,7 @@ const ProposalList: React.FC<ProposalListProps> = ({
               ⚠️ **这个 295 是「栏宽 320」算出来的**，栏宽一动它就跟着动。
               ⚠️ 别的滚动区（`ProposalBoard` 大卡列、`ProposalDetail` 正文块）
               **类串跟这条不一样，没跟着改** —— 他只念了这一条。 */}
-            <div className="scrollbar-hidden min-h-0 flex-1 overflow-y-auto">
+            <div className="scrollbar-hidden -mx-2 min-h-0 flex-1 overflow-y-auto px-2 pb-2">
               {flat.length === 0 ? (
                 <div className="flex h-full items-center justify-center rounded-xl border border-dashed border-border px-4 text-center text-[13px] text-secondary">
                   {listLoading ? (

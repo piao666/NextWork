@@ -11,6 +11,6 @@
 // 徽标自己撑起来）与 align-middle 的视觉效果一致，不会误伤其他机器。
 export const PROMPT_CONTEXT_BADGE_CLASS = 'group mx-0.5 my-0.5 inline-flex h-[22px] max-w-[240px] items-center gap-1 rounded-[10px] px-2 py-[3px] align-top text-[13px] leading-[16px] transition-colors';
 
-export const PROMPT_KIT_BADGE_CLASS = `${PROMPT_CONTEXT_BADGE_CLASS} bg-[rgba(22,119,255,0.15)] font-normal text-[#006AFF]`;
+export const PROMPT_KIT_BADGE_CLASS = `${PROMPT_CONTEXT_BADGE_CLASS} bg-[rgba(22,119,255,0.15)] font-medium text-[#006AFF]`;
 
-export const PROMPT_SKILL_BADGE_CLASS = `${PROMPT_CONTEXT_BADGE_CLASS} bg-[#E1E3E8] font-[600] text-black hover:bg-[#E1E3E8] dark:bg-surface-raised dark:text-foreground dark:hover:bg-border`;
+export const PROMPT_SKILL_BADGE_CLASS = `${PROMPT_CONTEXT_BADGE_CLASS} bg-[#E1E3E8] font-medium text-black hover:bg-[#E1E3E8] dark:bg-surface-raised dark:text-foreground dark:hover:bg-border`;

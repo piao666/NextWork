@@ -1086,7 +1086,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
               type="button"
               onClick={() => scrollPrimaryTabs('left')}
               aria-label={i18nService.t('employeeCategoriesScrollLeft')}
-              className="flex h-8 w-5 shrink-0 items-center justify-center rounded-md text-[#868686] hover:bg-surface-raised dark:text-secondary"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[#868686] hover:bg-surface-raised dark:text-secondary"
             >
               <ChevronLeftIcon className="h-3 w-3" aria-hidden="true" />
             </button>
@@ -1094,6 +1094,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
           <div
             ref={primaryTabsRef}
             data-employee-primary-tabs="true"
+            style={{ maskImage: `linear-gradient(to right, ${canScrollPrimaryTabsLeft ? 'transparent, black 40px' : 'black'}, ${canScrollPrimaryTabsRight ? 'black calc(100% - 40px), transparent' : 'black'})` }}
             className="scrollbar-hidden flex h-8 min-w-0 items-center gap-6 overflow-x-auto"
           >
             {orderedPrimaryCategories.map((category) => {
@@ -1129,7 +1130,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
               type="button"
               onClick={() => scrollPrimaryTabs('right')}
               aria-label={i18nService.t('employeeCategoriesScrollRight')}
-              className="flex h-8 w-5 shrink-0 items-center justify-center rounded-md text-[#868686] hover:bg-surface-raised dark:text-secondary"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[#868686] hover:bg-surface-raised dark:text-secondary"
             >
               <ChevronRightIcon className="h-3 w-3" aria-hidden="true" />
             </button>
@@ -2728,7 +2729,7 @@ const CategoryTabs = React.memo<{
           type="button"
           onClick={() => categoryScrollRef.current?.scrollBy({ left: -180, behavior: 'smooth' })}
           aria-label={i18nService.t('employeeCategoriesScrollLeft')}
-          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white text-[#181818] hover:bg-[#F2F2F2] dark:bg-background dark:text-secondary"
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white text-[#181818] hover:bg-[#F2F2F2] dark:bg-background dark:text-secondary"
         >
           <ChevronLeftIcon className="h-3.5 w-3.5" aria-hidden="true" />
         </button>
@@ -2737,6 +2738,7 @@ const CategoryTabs = React.memo<{
       <div
         ref={categoryScrollRef}
         onScroll={updateCategoryScrollButtons}
+        style={{ maskImage: `linear-gradient(to right, ${canScrollCategoriesLeft ? 'transparent, black 40px' : 'black'}, ${canScrollCategoriesRight ? 'black calc(100% - 40px), transparent' : 'black'})` }}
         className={`scrollbar-hidden flex h-8 min-w-0 flex-1 items-center gap-2 overflow-x-auto select-none ${
           isDraggingCategories ? 'cursor-grabbing' : 'cursor-grab'
         }`}
@@ -2776,7 +2778,7 @@ const CategoryTabs = React.memo<{
           type="button"
           onClick={() => categoryScrollRef.current?.scrollBy({ left: 180, behavior: 'smooth' })}
           aria-label={i18nService.t('employeeCategoriesScrollRight')}
-          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white text-[#181818] hover:bg-[#F2F2F2] dark:bg-background dark:text-secondary"
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white text-[#181818] hover:bg-[#F2F2F2] dark:bg-background dark:text-secondary"
         >
           <ChevronRightIcon className="h-3.5 w-3.5" aria-hidden="true" />
         </button>

@@ -142,7 +142,7 @@ const AssistantMessageMeta: React.FC<{
         )}
       </span>
       {modelLabel && (
-        <span className="inline-flex items-center gap-1.5">
+        <span className="inline-flex items-center gap-1">
           <MessageModelIcon modelRef={modelIconRef} modelLabel={modelLabel} />
           <span>{modelLabel}</span>
         </span>

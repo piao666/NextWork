@@ -1,4 +1,4 @@
-import { ArrowPathIcon, ChatBubbleLeftIcon, PhotoIcon } from '@heroicons/react/24/outline';
+import { ArrowPathIcon, ChatBubbleLeftIcon } from '@heroicons/react/24/outline';
 import type { CoworkBrowserAnnotationMessageBatch } from '@shared/cowork/browserAnnotations';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 
@@ -36,6 +36,7 @@ import {
 } from './messageDisplayUtils';
 import SelectedTextSnippetBadge from './SelectedTextSnippetBadge';
 import UserMessageContent from './UserMessageContent';
+import UserMessageImages from './UserMessageImages';
 
 // ── CopyButton (local) ──────────────────────────────────────────────────────
 
@@ -305,6 +306,7 @@ const UserMessageItem: React.FC<{
     : legacyImageAttachments;
   const displayImageAttachments = allImageAttachments;
   const hasCapabilityBadges = messageKitReferences.length > 0 || messageSkills.length > 0;
+  const hasBubbleContent = Boolean(displayContent?.trim() || hasCapabilityBadges || selectedTextSnippets.length > 0 || browserAnnotationCount > 0);
   const handleImagePreviewOpen = useCallback((image: ImagePreviewSource) => {
     setExpandedImage(image);
   }, []);
@@ -323,94 +325,80 @@ const UserMessageItem: React.FC<{
         <div>
           <div className="flex items-start gap-3 flex-row-reverse">
             <div className="relative w-full min-w-0 flex flex-col items-end">
-              <div className="peer/user-bubble cowork-user-message-bubble w-fit max-w-full text-foreground dark:bg-surface">
-                {browserAnnotationCount > 0 && (
-                  <div className={(selectedTextSnippets.length > 0 || displayContent?.trim() || displayImageAttachments.length > 0 || hasCapabilityBadges) ? 'mb-2' : ''}>
-                    <div
-                      className="inline-flex h-7 items-center gap-1.5 rounded-full border border-border bg-surface-raised px-2.5 text-xs text-foreground"
-                      title={browserAnnotations.flatMap(batch => batch.annotations.map(item => item.comment)).join('\n')}
-                    >
-                      <ChatBubbleLeftIcon className="h-3.5 w-3.5" />
-                      {i18nService.t('browserAnnotationsCount').replace('{count}', String(browserAnnotationCount))}
+              {displayImageAttachments.length > 0 && (
+                <UserMessageImages
+                  images={displayImageAttachments}
+                  onPreview={handleImagePreviewOpen}
+                  className={hasBubbleContent ? 'mb-4' : ''}
+                />
+              )}
+              {hasBubbleContent && (
+                <div className="peer/user-bubble cowork-user-message-bubble w-fit max-w-full text-foreground dark:bg-surface">
+                  {browserAnnotationCount > 0 && (
+                    <div className={(selectedTextSnippets.length > 0 || displayContent?.trim() || hasCapabilityBadges) ? 'mb-2' : ''}>
+                      <div
+                        className="inline-flex h-7 items-center gap-1.5 rounded-full border border-border bg-surface-raised px-2.5 text-xs text-foreground"
+                        title={browserAnnotations.flatMap(batch => batch.annotations.map(item => item.comment)).join('\n')}
+                      >
+                        <ChatBubbleLeftIcon className="h-3.5 w-3.5" />
+                        {i18nService.t('browserAnnotationsCount').replace('{count}', String(browserAnnotationCount))}
+                      </div>
                     </div>
-                  </div>
-                )}
-                {selectedTextSnippets.length > 0 && (
-                  <div className={(displayContent?.trim() || displayImageAttachments.length > 0 || hasCapabilityBadges) ? 'mb-2' : ''}>
-                    <SelectedTextSnippetBadge
-                      snippets={selectedTextSnippets}
-                      align="right"
-                      onLocate={onLocateSelectedText}
-                    />
-                  </div>
-                )}
-                {hasOrderedSkills && (
-                  // 必须保持行内流：徽标是 inline-flex，文本片段是裸 span。
-                  // 曾用 flex flex-wrap items-center，徽标会变成独立一列把整段正文推右
-                  // （看起来像居中），且 items-center 把它垂直居中到正文腰部；
-                  // 是否并排还取决于「徽标 + 最长行」能否塞进一行，导致现象时有时无。
-                  <div onScroll={handleAutoHideScrollbar} className="cowork-user-message-text cowork-scrollbar whitespace-pre-wrap break-words">
-                    <UserMessageKitBadges kitReferences={messageKitReferences} />
-                    {orderedCapabilitySegments.map((segment, index) => {
-                      if (segment.kind === 'text') {
-                        return segment.text
+                  )}
+                  {selectedTextSnippets.length > 0 && (
+                    <div className={(displayContent?.trim() || hasCapabilityBadges) ? 'mb-2' : ''}>
+                      <SelectedTextSnippetBadge
+                        snippets={selectedTextSnippets}
+                        align="right"
+                        onLocate={onLocateSelectedText}
+                      />
+                    </div>
+                  )}
+                  {hasOrderedSkills && (
+                    // 必须保持行内流：徽标是 inline-flex，文本片段是裸 span。
+                    // 曾用 flex flex-wrap items-center，徽标会变成独立一列把整段正文推右
+                    // （看起来像居中），且 items-center 把它垂直居中到正文腰部；
+                    // 是否并排还取决于「徽标 + 最长行」能否塞进一行，导致现象时有时无。
+                    <div onScroll={handleAutoHideScrollbar} className="cowork-user-message-text cowork-scrollbar whitespace-pre-wrap break-words">
+                      <UserMessageKitBadges kitReferences={messageKitReferences} />
+                      {orderedCapabilitySegments.map((segment, index) => {
+                        if (segment.kind === 'text') {
+                          return segment.text
+                            ? (
+                              <span
+                                key={`text-${index}`}
+                                className="min-w-0 max-w-full whitespace-pre-wrap break-words [overflow-wrap:anywhere]"
+                              >
+                                {segment.text}
+                              </span>
+                            )
+                            : null;
+                        }
+                        const skill = skillById.get(segment.skillId);
+                        return skill
                           ? (
-                            <span
-                              key={`text-${index}`}
-                              className="min-w-0 max-w-full whitespace-pre-wrap break-words [overflow-wrap:anywhere]"
-                            >
-                              {segment.text}
-                            </span>
+                            <UserMessageSkillBadge
+                              key={`skill-${segment.skillId}-${index}`}
+                              skill={skill}
+                            />
                           )
                           : null;
-                      }
-                      const skill = skillById.get(segment.skillId);
-                      return skill
-                        ? (
-                          <UserMessageSkillBadge
-                            key={`skill-${segment.skillId}-${index}`}
-                            skill={skill}
-                          />
-                        )
-                        : null;
-                    })}
-                  </div>
-                )}
-                {!hasOrderedSkills && (displayContent?.trim() || hasCapabilityBadges) && (
-                  <UserMessageContent
-                    content={displayContent}
-                    className="max-w-none"
-                    onImageClick={handleImagePreviewOpen}
-                    onScroll={handleAutoHideScrollbar}
-                    leadingContent={hasCapabilityBadges ? (
-                      <UserMessageCapabilityBadges kitReferences={messageKitReferences} skills={messageSkills} />
-                    ) : undefined}
-                  />
-                )}
-                {displayImageAttachments.length > 0 && (
-                  <div className={`flex flex-wrap gap-2 ${displayContent?.trim() ? 'mt-2' : ''}`}>
-                    {displayImageAttachments.map((img, idx) => (
-                      <div key={idx} className="relative group">
-                        <img
-                          src={`data:${img.mimeType};base64,${img.base64Data}`}
-                          alt={img.name}
-                          className="max-h-48 max-w-[16rem] rounded-lg object-contain cursor-pointer border border-border hover:border-primary transition-colors"
-                          title={img.name}
-                          onClick={() => handleImagePreviewOpen({
-                            src: `data:${img.mimeType};base64,${img.base64Data}`,
-                            alt: img.name,
-                            name: img.name,
-                          })}
-                        />
-                        <div className="absolute bottom-1 left-1 right-1 flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-black/50 text-white text-[10px] opacity-0 group-hover:opacity-100 transition-opacity truncate pointer-events-none">
-                          <PhotoIcon className="h-3 w-3 flex-shrink-0" />
-                          <span className="truncate">{img.name}</span>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
+                      })}
+                    </div>
+                  )}
+                  {!hasOrderedSkills && (displayContent?.trim() || hasCapabilityBadges) && (
+                    <UserMessageContent
+                      content={displayContent}
+                      className="max-w-none"
+                      onImageClick={handleImagePreviewOpen}
+                      onScroll={handleAutoHideScrollbar}
+                      leadingContent={hasCapabilityBadges ? (
+                        <UserMessageCapabilityBadges kitReferences={messageKitReferences} skills={messageSkills} />
+                      ) : undefined}
+                    />
+                  )}
+                </div>
+              )}
               <div className="absolute right-0 top-full flex w-fit max-w-full items-center justify-end gap-2 pt-0.5 opacity-0 pointer-events-none transition-opacity duration-200 peer-hover/user-bubble:opacity-100 peer-hover/user-bubble:pointer-events-auto hover:opacity-100 hover:pointer-events-auto has-[:focus-visible]:opacity-100 has-[:focus-visible]:pointer-events-auto">
                 <div className={`${messageMetaClassName(true, 'right', 'gap-2', 'mt-0')} -mr-1 [&>.cowork-user-message-time]:mr-1`}>
                   {showTimestamp && (

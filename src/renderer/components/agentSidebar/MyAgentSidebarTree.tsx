@@ -419,9 +419,9 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
   }, [agentNodes, batchAgentId, onBatchSelectableItemsChange]);
 
   return (
-    <div className="w-full min-w-0 pb-3" role="tree" aria-label={i18nService.t('myAgentSidebarTitle')}>
+    <div className="agent-sidebar-tree w-full min-w-0 pb-3" data-has-pinned={hasPinnedAgents} role="tree" aria-label={i18nService.t('myAgentSidebarTitle')}>
       {hasPinnedAgents && (
-        <div className="mb-2 w-full min-w-0">
+        <div className="contents">
           <div data-skin-sidebar-section="pinned" className="agent-sidebar-row-box sidebar-section-heading sticky top-0 z-30 h-[26px] rounded-lg bg-[var(--sidebar-background)]">
             <button
               type="button"
@@ -433,7 +433,9 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
               <SidebarExpandIcon isExpanded={isPinnedSectionExpanded} />
             </button>
           </div>
-          {isPinnedSectionExpanded && renderSortableAgentGroup(pinnedAgentNodes)}
+          <div className="mb-2">
+            {isPinnedSectionExpanded && renderSortableAgentGroup(pinnedAgentNodes)}
+          </div>
         </div>
       )}
 
@@ -466,7 +468,7 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
           )}
         </div>
       ) : projectAgentNodes.length > 0 ? (
-        <div className="w-full min-w-0 px-0">
+        <div className="agent-sidebar-unpinned w-full min-w-0 px-0">
           {renderSortableAgentGroup(projectAgentNodes)}
         </div>
       ) : null)}

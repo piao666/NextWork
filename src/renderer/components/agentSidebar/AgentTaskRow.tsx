@@ -1,5 +1,6 @@
 import { ExclamationTriangleIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 
 import { i18nService } from '../../services/i18n';
 import { CoworkSessionStatusValue } from '../../types/cowork';
@@ -18,6 +19,7 @@ import LoadingIcon from '../icons/LoadingIcon';
 import PushPinIcon from '../icons/PushPinIcon';
 import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
 import TrashIcon from '../icons/TrashIcon';
+import { getActionMenuPosition } from './actionMenuPosition';
 import { AgentSidebarIndicator } from './constants';
 import {
   getScheduledTaskDisplayTitle,
@@ -44,8 +46,6 @@ interface AgentTaskRowProps {
   onEnterBatchMode: () => void;
 }
 
-const ACTION_MENU_VIEWPORT_PADDING = 8;
-const ACTION_MENU_VERTICAL_GAP = 4;
 const ACTION_MENU_HEIGHT = 164;
 const ACTION_MENU_WITH_BATCH_HEIGHT = 198;
 
@@ -77,7 +77,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
   const editableTitle = task.isScheduledTask && hasLegacyScheduledTaskTitle(task.title)
     ? task.title
     : displayTitle;
-  const [menuPosition, setMenuPosition] = useState<{ right: number; top: number } | null>(null);
+  const [menuPosition, setMenuPosition] = useState<{ left: number; top: number } | null>(null);
   const [showConfirmDelete, setShowConfirmDelete] = useState(false);
   const [isRenaming, setIsRenaming] = useState(false);
   const [suppressPinHover, setSuppressPinHover] = useState(false);
@@ -92,16 +92,12 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
     if (!rect) return null;
 
     const menuHeight = showBatchOption ? ACTION_MENU_WITH_BATCH_HEIGHT : ACTION_MENU_HEIGHT;
-    const right = Math.max(ACTION_MENU_VIEWPORT_PADDING, window.innerWidth - rect.right);
-    const top = Math.max(
-      ACTION_MENU_VIEWPORT_PADDING,
-      Math.min(
-        rect.bottom + ACTION_MENU_VERTICAL_GAP,
-        window.innerHeight - menuHeight - ACTION_MENU_VIEWPORT_PADDING,
-      ),
+    return getActionMenuPosition(
+      rect,
+      actionButtonRef.current?.closest('[data-skin-sidebar]')?.getBoundingClientRect().right ?? rect.right,
+      { width: window.innerWidth, height: window.innerHeight },
+      menuHeight,
     );
-
-    return { right, top };
   }, [showBatchOption]);
 
   const closeMenu = useCallback(() => {
@@ -164,10 +160,8 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
       }
     };
     window.addEventListener('resize', updateMenuPosition);
-    window.addEventListener('scroll', updateMenuPosition, true);
     return () => {
       window.removeEventListener('resize', updateMenuPosition);
-      window.removeEventListener('scroll', updateMenuPosition, true);
     };
   }, [calculateMenuPosition, closeMenu, isMenuOpen]);
 
@@ -435,7 +429,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
               event.currentTarget.blur();
               void onTogglePin(nextPinned);
             }}
-            className={`group/pin inline-flex h-5 w-5 items-center justify-center rounded text-[#181818] dark:text-foreground transition-colors hover:text-[#181818] dark:hover:text-foreground focus-visible:text-[#181818] dark:focus-visible:text-foreground focus:outline-none ${
+            className={`group/pin inline-flex h-5 w-5 items-center justify-center rounded text-[#8D8D8D] transition-colors hover:text-[#181818] dark:hover:text-foreground focus-visible:text-[#181818] dark:focus-visible:text-foreground focus:outline-none ${
               task.pinned
                 ? 'opacity-100'
                 : suppressPinHover
@@ -467,11 +461,12 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
         </button>
       )}
 
-      {menuPosition && (
+      {menuPosition && createPortal(
         <div
           ref={menuRef}
           className="fixed z-[60] flex w-[140px] max-w-[calc(100vw-16px)] flex-col rounded-2xl bg-white p-2 shadow-[0_0_12px_rgba(0,0,0,0.08)] ring-1 ring-inset ring-black/[0.08] dark:bg-surface dark:ring-border"
-          style={{ top: menuPosition.top, right: menuPosition.right }}
+          style={menuPosition}
+          onClick={event => event.stopPropagation()}
           role="menu"
           onKeyDown={handleMenuKeyDown}
         >
@@ -545,7 +540,8 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
             <TrashIcon className={menuIconClassName} />
             {i18nService.t('deleteSession')}
           </button>
-        </div>
+        </div>,
+        document.body,
       )}
 
       {showConfirmDelete && (

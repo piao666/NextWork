@@ -116,7 +116,7 @@ describe('digital twin distillation create appearance', () => {
   test('matches upload, tooltip, and filled file states', () => {
     expect(source).toContain('MAX_FILE_COUNT = DistillationLimits.FileCount');
     expect(source).toContain('MAX_FILE_SIZE = DistillationLimits.FileBytes');
-    expect(source).toContain('<EmployeeTaskErrorIcon />');
+    expect(source).toContain('<EmployeeHintIcon />');
     expect(source).toContain('multiple');
     expect(declarationsFor('.employee-distill-dropzone')).toMatchObject({
       height: '100px',

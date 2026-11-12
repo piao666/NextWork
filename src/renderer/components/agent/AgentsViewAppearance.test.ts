@@ -266,7 +266,7 @@ describe('installed employee design', () => {
   });
 
   test('keeps the skill hint icon aligned without adding a settings hint row', () => {
-    expect(skillSelector).toContain('<EmployeeTaskErrorIcon className="employee-task-error-icon"');
+    expect(skillSelector).toContain('<EmployeeHintIcon className="employee-task-error-icon mt-[3px] h-3.5 w-3.5 shrink-0"');
     expect(source).not.toContain('InformationCircleIcon');
     expect(declarationsFor('.my-employee-skill-picker [data-employee-skill-hint]')).toMatchObject({
       height: '20px', 'align-items': 'flex-start', gap: '6px', padding: '0', color: '#868686',

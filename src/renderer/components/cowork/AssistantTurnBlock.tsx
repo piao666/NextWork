@@ -1472,7 +1472,7 @@ const AssistantTurnBlock: React.FC<{
                 action={translateAction}
               />
             ) : null}
-            <div className={`flex flex-col gap-[10px]${headerAgent ? ' mt-4' : ''}`}>
+            <div className={`flex flex-col gap-[10px] [&>.cowork-assistant-message-meta]:mt-1.5${headerAgent ? ' mt-4' : ''}`}>
             {!headerAgent && translateAction && (
               <div className="flex items-center justify-end">{translateAction}</div>
             )}
@@ -1500,7 +1500,6 @@ const AssistantTurnBlock: React.FC<{
                         onDeployLocalService={onDeployLocalService}
                         onOpenHtmlFile={onOpenHtmlFile}
                         onOpenPreview={onOpenArtifactPreview}
-                        reserveShareSlot={artifactCards.length > 1}
                       />
                     ))}
                   </div>

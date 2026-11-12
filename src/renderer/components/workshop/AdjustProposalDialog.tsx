@@ -17,6 +17,7 @@ import { XMarkIcon } from '@heroicons/react/24/outline';
 import React, { useState } from 'react';
 
 import { i18nService } from '../../services/i18n';
+import { useAutoHideScrollbar } from '../agent/useAutoHideScrollbar';
 import Modal from '../common/Modal';
 
 interface AdjustProposalDialogProps {
@@ -48,18 +49,20 @@ const AdjustProposalDialog: React.FC<AdjustProposalDialogProps> = ({
 }) => {
   // 回显上次提交的意见（截到上限，缓存里的旧数据不该把计数顶爆）。
   const [note, setNote] = useState(initialNote?.slice(0, NOTE_MAX_LENGTH) ?? '');
+  const handleScroll = useAutoHideScrollbar();
 
   return (
     <Modal
       onClose={onClose}
       onEscape={onClose}
+      onScroll={handleScroll}
       overlayClassName="non-draggable fixed inset-0 z-[80] flex items-center justify-center modal-backdrop"
       // `workshop-adjust-dialog` 是**深色适配的挂点**，别删：本弹窗走公共 Modal，
       // 被 `createPortal(..., document.body)` 挪到 body 下（Modal.tsx:106），DOM 上
       // **不在工坊子树里** —— `index.css` 里那批「工坊只认经典浅色/经典深色」的规则
       // 全是 `html[data-theme] .workshop-fixed-classic-light ...` 的子选择器，一条都命中不了它。
       // 所以给弹窗单独一个挂点，CSS 那边浅色与深色两组都把 `:is(..., .workshop-adjust-dialog)` 并排列出。
-      className="workshop-adjust-dialog flex max-h-[calc(100vh-48px)] w-[600px] max-w-[90vw] flex-col overflow-y-auto rounded-2xl bg-surface p-6 shadow-modal"
+      className="workshop-adjust-dialog workshop-scrollbar flex max-h-[calc(100vh-48px)] w-[600px] max-w-[90vw] flex-col overflow-y-auto rounded-2xl bg-surface p-6 shadow-modal"
     >
       {/* 弹窗改成了**纵向 flex 容器**（2026-10-23 用户要求：「整个客户端的高度会缩，
           刚才设的固定高度也得跟着变成响应式的」）。
@@ -137,7 +140,7 @@ const AdjustProposalDialog: React.FC<AdjustProposalDialogProps> = ({
             内容区实高 160-32 = 128px，标题 24px + 描述/证据各 13px/22px 行高。
           ⚠️ `min-h-28`(112px) 是**响应式下限**（2026-10-23 用户要求）：窗口变矮时
           这块和下面的输入框一起让位，正常窗口下够不着、渲染与设计稿一致。 */}
-      <div className="mt-6 h-[186px] shrink-0 overflow-x-hidden overflow-y-auto rounded-lg bg-[#F3F4F6] p-4">
+      <div onScroll={handleScroll} className="workshop-scrollbar mt-6 h-[186px] shrink-0 overflow-x-hidden overflow-y-auto rounded-lg bg-[#F3F4F6] p-4">
         {/* 面板里的提案标题（设计稿 2026-10-23 用户给）：`18px / normal(500) / 行高 24px /
             字距 0em`，颜色 = **文字/T1**。原来是 `17px font-semibold leading-[26px] text-foreground`
             （17px / 600 / 26px）。
@@ -197,7 +200,7 @@ const AdjustProposalDialog: React.FC<AdjustProposalDialogProps> = ({
           ⚠️ `min-h-[120px]` 是**响应式下限**（2026-10-23 用户要求）：窗口变矮时这块
           跟着缩，但不低于 120px（再低输入区 + 计数胶囊就放不下了）。
           正常窗口下够不着这个下限，渲染与设计稿的 172px 一致。 */}
-      <div className="flex h-[146px] shrink-0 flex-col items-end gap-2 rounded-lg border border-black/[0.08] bg-surface px-4 py-3 focus-within:ring-2 focus-within:ring-primary">
+      <div className="relative h-[146px] shrink-0 rounded-lg border border-black/[0.08] bg-surface focus-within:ring-2 focus-within:ring-primary">
         {/* placeholder（设计稿 2026-10-23 用户给）：`14px / normal / 行高 20px / 字距 0em`，
               颜色 = **文字/T5 `#B5B5B5`**。原来走 `placeholder-muted`（= `#9CA3AF`，偏蓝灰），
               设计稿的 T5 是**中性灰**，写精确值（同模块 T3/T4 一样处理）。
@@ -212,7 +215,8 @@ const AdjustProposalDialog: React.FC<AdjustProposalDialogProps> = ({
             rows={8}
             maxLength={NOTE_MAX_LENGTH}
             placeholder="示例：让其使用 Gmail 标签而不是未读搜索，并补充一个试运行步骤。"
-            className="min-h-0 w-full flex-1 resize-none bg-transparent text-sm font-normal leading-5 tracking-normal text-foreground placeholder-[#B5B5B5] focus:outline-none"
+            onScroll={handleScroll}
+            className="workshop-scrollbar block h-full min-h-0 w-full resize-none bg-transparent px-4 pb-8 pt-3 text-sm font-normal leading-5 tracking-normal text-foreground placeholder-[#B5B5B5] focus:outline-none"
           />
         {/* 计数胶囊（设计稿 2026-10-23 用户给）：`57×28`、圆角 8px、内边距 `4px 8px`、
               底色 = **卡片-hover `#F7F7F7`**。原来是 `rounded-md bg-surface-raised
@@ -231,7 +235,7 @@ const AdjustProposalDialog: React.FC<AdjustProposalDialogProps> = ({
                 + `text-muted`（`#9CA3AF`，偏蓝灰）。
                 14px 正好解释了设计稿那个 57px 宽：「0/500」五个字符在 14px 下约 40px，
                 加上左右各 8px ≈ 56-57px ✓（所以宽度更不该写死）。 */}
-          <span className="flex h-7 items-center rounded-lg bg-[#F7F7F7] px-2 text-sm font-normal leading-5 tracking-normal text-[#B5B5B5]">
+          <span className="pointer-events-none absolute bottom-2 right-3 rounded bg-[#F7F7F7] px-1 py-0.5 text-[12px] font-normal leading-4 text-[#868686]">
             {note.length}/{NOTE_MAX_LENGTH}
           </span>
       </div>

@@ -81,9 +81,9 @@ const ThinkingBlock: React.FC<{
 
   // 翻不翻整块由回复块那颗按钮说了算，这里只负责照它给的显示。
   const isTranslated = externalTranslation !== null && externalShowTranslation;
-  const renderedContent = isTranslated && externalTranslation
+  const renderedContent = (isTranslated && externalTranslation
     ? externalTranslation
-    : displayContent;
+    : displayContent).trim().replace(/\n(?:[\t ]*\n){2,}/g, '\n\n');
 
   return (
     <div className="overflow-hidden">

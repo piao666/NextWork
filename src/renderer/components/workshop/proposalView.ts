@@ -597,9 +597,9 @@ export const PENDING_DOT_CLASS = PENDING_DOT_STYLE;
  * · ⚠️ **已隔离 / 已过时用户没单独给**：这里跟「已拒绝」共用 `#B5B5B5`。要是它们该有别的灰，说一声。
  */
 export const listStatusDotClass = (status: SkillProposalStatus): string => {
-  if (status === 'pending') return 'bg-[#FC8C15]';
-  if (status === 'applied') return 'bg-[#06BC64]';
-  return 'bg-[#B5B5B5]';
+  if (status === 'pending') return 'border border-white bg-[#FC8C15]';
+  if (status === 'applied') return 'border border-white bg-[#06BC64]';
+  return 'border border-white bg-[#B5B5B5]';
 };
 
 /**

@@ -28,7 +28,7 @@ import DigitalTwinModelSelector from './DigitalTwinModelSelector';
 import DistillationProgressDialog from './DistillationProgressDialog';
 import { EMPLOYEE_AVATAR_PATHS } from './employeeAvatars';
 import EmployeeCreateAvatarPicker from './EmployeeCreateAvatarPicker';
-import EmployeeTaskErrorIcon from './EmployeeTaskErrorIcon';
+import EmployeeHintIcon from './EmployeeHintIcon';
 
 const DistillTab = {
   Basic: 'basic',
@@ -391,7 +391,7 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
                     onFocus={(event) => showFileRequirementsTooltip(event.currentTarget)}
                     onBlur={() => setFileRequirementsTooltip(null)}
                   >
-                    <EmployeeTaskErrorIcon />
+                    <EmployeeHintIcon />
                     <span>{i18nService.t('employeeDistillFileRequirements')}</span>
                   </div>
                 </div>
@@ -491,7 +491,7 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
         {activeTab === DistillTab.Collaboration && (
           <div className="employee-distill-selection-page employee-distill-collaboration-page">
             <div className="employee-distill-selection-hint">
-              <EmployeeTaskErrorIcon className="employee-task-error-icon" aria-hidden="true" />
+              <EmployeeHintIcon className="employee-task-error-icon" />
               <span>{i18nService.t('employeeDistillCollaborationHint')}</span>
             </div>
             {availableCollaborators.length === 0 ? (

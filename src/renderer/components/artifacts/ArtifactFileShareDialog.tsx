@@ -443,7 +443,7 @@ const ArtifactFileShareDialog = ({
             iconClassName="h-6 w-6 object-contain"
             titleClassName="truncate text-[16px] font-medium leading-[22px] text-black dark:text-foreground"
             subtitle={fileSizeText}
-            subtitleClassName="mt-0.5 truncate text-[13px] leading-[18px] text-secondary"
+            subtitleClassName="mt-0.5 truncate text-[13px] leading-[18px] text-[#868686]"
           />
           {footerActions.showStandardActions
             && isReady && intent === ArtifactFileShareIntent.Manage && showUpdateFile && (
@@ -456,7 +456,7 @@ const ArtifactFileShareDialog = ({
                     ? t('htmlShareDisabledCannotUpdate')
                     : undefined
                 }
-                className="inline-flex h-[38px] flex-shrink-0 items-center gap-1 rounded-lg border-[0.5px] border-border bg-transparent px-3 py-2 text-sm font-normal leading-[22px] text-secondary transition-colors hover:bg-surface-raised hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50 dark:border-border dark:text-secondary"
+                className="inline-flex h-[38px] flex-shrink-0 items-center gap-1 rounded-lg border-[0.5px] border-[#B5B5B5] bg-transparent px-3 py-2 text-sm font-normal leading-[22px] text-[#585858] transition-colors hover:bg-surface-raised hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50 dark:border-border dark:text-secondary"
               >
                 <i
                   className="iconfont icon-update"

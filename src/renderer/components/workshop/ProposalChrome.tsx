@@ -96,7 +96,7 @@ export const ProposalStatusIndicator: React.FC<{ entry: SkillProposalManifestEnt
   if (entry.status !== 'pending') {
     return (
       <span className="inline-flex shrink-0 items-center gap-1.5 px-2 text-xs leading-4 text-[#585858]">
-        <span className={`h-2 w-2 shrink-0 rounded-full ${boardStatusDotClass(entry.status) ?? 'bg-[#868686]'}`} />
+        <span className={`h-2 w-2 shrink-0 rounded-full ${boardStatusDotClass(entry.status) ?? 'border border-white bg-[#868686]'}`} />
         {SKILL_PROPOSAL_STATUS_LABEL[entry.status]}
       </span>
     );

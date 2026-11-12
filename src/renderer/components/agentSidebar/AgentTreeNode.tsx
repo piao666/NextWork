@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useSelector } from 'react-redux';
 
 import { agentService } from '../../services/agent';
@@ -19,6 +20,7 @@ import PushPinIcon from '../icons/PushPinIcon';
 import SidebarEditIcon from '../icons/SidebarEditIcon';
 import SidebarExpandIcon from '../icons/SidebarExpandIcon';
 import TrashIcon from '../icons/TrashIcon';
+import { getActionMenuPosition } from './actionMenuPosition';
 import AgentTaskRow from './AgentTaskRow';
 import { createSessionBatchKey } from './batchSelection';
 import ExpandAgentTasksRow from './ExpandAgentTasksRow';
@@ -48,8 +50,6 @@ interface AgentTreeNodeProps {
   onEnterBatchMode: (task: AgentSidebarTaskNode) => void;
 }
 
-const ACTION_MENU_VIEWPORT_PADDING = 8;
-const ACTION_MENU_VERTICAL_GAP = 4;
 const ACTION_MENU_HEIGHT = 130;
 const AGENT_TASKS_TRANSITION_MS = 200;
 
@@ -112,7 +112,7 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
   onToggleSelection,
   onEnterBatchMode,
 }) => {
-  const [menuPosition, setMenuPosition] = useState<{ right: number; top: number } | null>(null);
+  const [menuPosition, setMenuPosition] = useState<{ left: number; top: number } | null>(null);
   const [showConfirmDelete, setShowConfirmDelete] = useState(false);
   const [shouldRenderTasks, setShouldRenderTasks] = useState(agent.isExpanded);
   const [isTaskGroupVisible, setIsTaskGroupVisible] = useState(agent.isExpanded);
@@ -156,16 +156,12 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
     const rect = menuButtonRef.current?.getBoundingClientRect();
     if (!rect) return null;
 
-    const right = Math.max(ACTION_MENU_VIEWPORT_PADDING, window.innerWidth - rect.right);
-    const top = Math.max(
-      ACTION_MENU_VIEWPORT_PADDING,
-      Math.min(
-        rect.bottom + ACTION_MENU_VERTICAL_GAP,
-        window.innerHeight - ACTION_MENU_HEIGHT - ACTION_MENU_VIEWPORT_PADDING,
-      ),
+    return getActionMenuPosition(
+      rect,
+      menuButtonRef.current?.closest('[data-skin-sidebar]')?.getBoundingClientRect().right ?? rect.right,
+      { width: window.innerWidth, height: window.innerHeight },
+      ACTION_MENU_HEIGHT,
     );
-
-    return { right, top };
   }, []);
 
   const closeMenu = useCallback(() => {
@@ -204,10 +200,8 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
       }
     };
     window.addEventListener('resize', updateMenuPosition);
-    window.addEventListener('scroll', updateMenuPosition, true);
     return () => {
       window.removeEventListener('resize', updateMenuPosition);
-      window.removeEventListener('scroll', updateMenuPosition, true);
     };
   }, [calculateMenuPosition, closeMenu, isMenuOpen]);
 
@@ -312,7 +306,7 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
     <div className="w-full min-w-0">
       <div
         data-skin-sidebar-section="agent"
-        className={`agent-sidebar-row-box group sticky top-[26px] ${isMenuOpen ? 'z-50' : 'z-20'} h-[34px] rounded-md bg-[var(--sidebar-background)]`}
+        className={`agent-sidebar-row-box group sticky top-[var(--sidebar-agent-top,26px)] ${isMenuOpen ? 'z-50' : 'z-20'} h-[34px] rounded-md bg-[var(--sidebar-background)]`}
       >
         <div
           role="treeitem"
@@ -378,11 +372,12 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
             </span>
         </div>
 
-        {menuPosition && (
+        {menuPosition && createPortal(
           <div
             ref={menuRef}
             className="fixed z-[60] flex w-[140px] max-w-[calc(100vw-16px)] flex-col rounded-2xl bg-white p-2 shadow-[0_0_12px_rgba(0,0,0,0.08)] ring-1 ring-inset ring-black/[0.08] dark:bg-surface dark:ring-border"
-            style={{ top: menuPosition.top, right: menuPosition.right }}
+            style={menuPosition}
+            onClick={event => event.stopPropagation()}
             role="menu"
           >
             <div className="flex flex-col gap-0.5">
@@ -430,7 +425,8 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
                 {i18nService.t('delete')}
               </button>
             )}
-          </div>
+          </div>,
+          document.body,
         )}
 
         {showConfirmDelete && (

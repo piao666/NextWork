@@ -177,7 +177,6 @@ import {
   OpenClawEnginePhase,
   OpenClawGatewayRepairErrorCode,
 } from '../shared/openclawEngine/constants';
-import { PlatformRegistry } from '../shared/platform';
 import {
   ModelRuntimeProfile,
   OpenClawProviderId,
@@ -504,8 +503,6 @@ import {
   syncServerModelConfigIfNeeded,
 } from './libs/openclawAgentModels';
 import {
-  buildManagedSessionKey,
-  DEFAULT_MANAGED_AGENT_ID,
   OpenClawChannelSessionSync,
   resolveEngineSessionKey,
 } from './libs/openclawChannelSessionSync';
@@ -7544,17 +7541,6 @@ if (!gotTheLock) {
     ...body,
     ...buildKeyfromPayload(),
   });
-
-  const appendKeyfromQuery = (url: string): string => {
-    const parsed = new URL(url);
-    const payload = buildKeyfromPayload();
-    for (const [key, value] of Object.entries(payload)) {
-      if (value) {
-        parsed.searchParams.set(key, String(value));
-      }
-    }
-    return parsed.toString();
-  };
 
   const emitAuthLifecycleEvent = (event: AuthLifecycleEvent): void => {
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -18550,7 +18536,7 @@ if (sessionAgentId !== 'main') {
             // 'hidden'（非 hiddenInset）才能用 setWindowButtonVisibility
             // 运行时按侧栏折叠状态隐藏/恢复红绿灯
             titleBarStyle: 'hidden' as const,
-            trafficLightPosition: { x: 20, y: 22 },
+            trafficLightPosition: { x: 20, y: 26 },
           }
         : isWindows
           ? {

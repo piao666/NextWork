@@ -11,9 +11,9 @@ test.each(['showFolderMenu', 'showAgentMenu'])('footer arrow follows %s with a r
   expect(footer).toContain(`aria-expanded={${state}}`);
 });
 
-test('folder and agent triggers share the media picker hover background and horizontal padding', () => {
+test('folder and agent triggers highlight without adding a hover background', () => {
   const triggers = footer.slice(0, footer.indexOf('{showAgentMenu && ('));
-  expect(triggers.match(/hover:bg-surface-raised/g)).toHaveLength(2);
+  expect(triggers).not.toContain('hover:bg-surface-raised');
   expect(triggers.match(/rounded-lg px-2/g)).toHaveLength(2);
   expect(triggers.match(/text-\[#585858\]/g)).toHaveLength(2);
   expect(triggers).toContain('icon-Nw_icon_wenjianjia1 inline-flex h-3.5 w-3.5');

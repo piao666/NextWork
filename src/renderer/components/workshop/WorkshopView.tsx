@@ -1871,7 +1871,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                     **一起退回灰态「尚未扫描」**，而不是整块摘掉。三处（文字色 / 圆点 / 文案）
                     必须同源，别再各写一份表达式。 */}
                 <span
-                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                  className={`h-2 w-2 shrink-0 rounded-full ${
                     scanBadgeActive
                       ? 'workshop-scanning-dot bg-primary shadow-[0px_0px_4px_2px_rgba(41,74,251,0.15)]'
                       : 'bg-[#B5B5B5]'
@@ -2003,6 +2003,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                             与 ProposalBoard 那张卡的状态行同一个理由：主题的 secondary/muted 偏蓝灰，
                             跟设计稿这条中性灰对不上。 */}
                       <div className="mb-2 flex items-center text-[14px] leading-6 tracking-normal text-[#585858]">进化周期设置</div>
+                      <div className="mb-2 border-t border-black/[0.08] dark:border-border" role="separator" />
                       {/* 标题下的分隔线（设计稿 2026-10-23）：`border-top: 1px solid #EBEBEB`，
                           与标题、与下面的周期列表各隔 8px（`my-2`）。标题那边刻意只留 `pt-1`：
                           它原来的 `py-1` 下内边距会把这 8px 顶成 12px，量出来就不对了。
@@ -2041,7 +2042,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                             className="flex h-8 w-full items-center justify-between rounded-lg px-2 text-left text-[14px] font-normal leading-6 tracking-normal text-foreground transition-colors hover:bg-surface-raised"
                           >
                             {period.label}
-                            {selected && <i className="iconfont icon-NC_icon_wancheng shrink-0 text-[12px] leading-none text-foreground" aria-hidden="true" />}
+                            {selected && <i className="iconfont icon-NC_icon_wancheng inline-flex h-3 w-3 shrink-0 items-center justify-center leading-none text-foreground" style={{ fontSize: 12 }} aria-hidden="true" />}
                           </button>
                         );
                       })}

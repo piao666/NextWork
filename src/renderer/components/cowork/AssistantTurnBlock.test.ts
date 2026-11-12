@@ -270,7 +270,7 @@ test('shows the model response status instead of typing dots for a pending btw r
 });
 
 test.each(['最终答案。', '- 第一条结果\n- 最后一条结果。'])(
-  'uses turn spacing without adding a second margin above the final metadata (%j)',
+  'combines the 10px turn gap with 6px metadata spacing (%j)',
   (content) => {
     const turn: ConversationTurn = {
       id: 'turn-completed',
@@ -282,11 +282,11 @@ test.each(['最终答案。', '- 第一条结果\n- 最后一条结果。'])(
     };
     const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
     const metaClasses = Array.from(
-      html.matchAll(/class="([^"]*cowork-assistant-message-meta[^"]*)"/g),
+      html.matchAll(/class="([^"]* cowork-assistant-message-meta)"/g),
       (match) => match[1].split(' '),
     );
 
-    expect(html).toContain('class="flex flex-col gap-[10px]"');
+    expect(html).toContain('class="flex flex-col gap-[10px] [&amp;&gt;.cowork-assistant-message-meta]:mt-1.5"');
     expect(metaClasses).toHaveLength(1);
     expect(metaClasses[0]).not.toContain('mt-4');
   },

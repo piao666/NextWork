@@ -387,6 +387,14 @@
   padding: 12px 24px;
 }
 
+.employee-installed-tab-list > button[data-active=false] {
+  color: #868686;
+}
+
+.employee-installed-summary-main p {
+  color: #585858;
+}
+
 .employee-installed-tab-list > button:nth-child(1) {
   width: 104px;
 }
@@ -658,7 +666,7 @@
   color: var(--lobster-foreground);
 }
 
-.my-employee-skill-picker [data-employee-skill-hint] .employee-task-error-icon {
+.my-employee-skill-picker [data-employee-skill-hint] > svg {
   flex: 0 0 14px;
   width: 14px;
   height: 14px;
@@ -1156,7 +1164,7 @@
   line-height: 20px;
 }
 
-.agent-settings-real-skills [data-employee-skill-hint] .employee-task-error-icon {
+.agent-settings-real-skills [data-employee-skill-hint] > svg {
   width: 14px;
   height: 14px;
   flex: 0 0 14px;
@@ -1178,6 +1186,14 @@
   border-radius: 8px;
   background: white;
   font-size: 14px;
+}
+
+:is(.agent-settings-real-skills, .my-employee-skill-picker) [data-employee-skill-search] input::placeholder {
+  color: #b5b5b5;
+}
+
+:is(.agent-settings-real-skills, .my-employee-skill-picker) [data-employee-skill-card] .text-muted {
+  color: #b5b5b5;
 }
 
 .agent-settings-real-skills [data-employee-skill-list] {
@@ -2068,41 +2084,22 @@
   flex: 1;
 }
 
-.employee-category-scroll::before,
-.employee-category-scroll::after {
-  content: '';
-  pointer-events: none;
-  position: absolute;
-  z-index: 1;
-  top: 0;
-  width: 40px;
-  height: 32px;
-}
-
-.employee-category-scroll[data-left='true']::before {
-  left: 0;
-  background: linear-gradient(90deg, white, transparent);
-}
-
-.employee-category-scroll[data-right='true']::after {
-  right: 0;
-  background: linear-gradient(270deg, white, transparent);
-}
-
 .dark .employee-page {
   --employee-control-hover: var(--lobster-surface-raised);
 }
 
+.dark .employee-installed-summary-main p,
+.dark .employee-installed-tab-list > button[data-active=false] {
+  color: var(--lobster-text-secondary);
+}
+
+.dark :is(.agent-settings-real-skills, .my-employee-skill-picker) [data-employee-skill-search] input::placeholder,
+.dark :is(.agent-settings-real-skills, .my-employee-skill-picker) [data-employee-skill-card] .text-muted {
+  color: var(--lobster-text-muted);
+}
+
 .dark .employee-page [data-employee-card] {
   outline-color: var(--lobster-border);
-}
-
-.dark .employee-category-scroll[data-left='true']::before {
-  background: linear-gradient(90deg, var(--lobster-background), transparent);
-}
-
-.dark .employee-category-scroll[data-right='true']::after {
-  background: linear-gradient(270deg, var(--lobster-background), transparent);
 }
 
 .dark .agent-settings-modal { color: var(--lobster-text-primary); color-scheme: dark; }

@@ -2247,6 +2247,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkPdfTooLarge: 'PDF「{name}」转成图片后总体积超过 {limit}，请拆分或压缩后再添加。',
     coworkPdfRenderFailed: 'PDF「{name}」读取失败，请确认文件是否损坏，或换一种格式。',
     coworkAttachmentPageCount: '{count} 页',
+    coworkExpandAllImages: '展开全部',
+    coworkCollapseAllImages: '收起全部',
     // PDF 分批发送（2026-10-23）：首批随本轮发出，其余批次排队，每轮结束后自动继续。
     // 文案同时喂给模型（前三条）和用户（后三条），所以都写清页范围与批号。
     coworkPdfBatchNotice: '（本文件「{name}」共 {pages} 页，分 {batches} 批送入，本轮是第 1 批，含第 1-{to} 页。这一批只用于读入：本轮不要输出任何总结、分析或结论（暂定结论也不要），只回一行「已读第 1-{to} 页」即可，不要写别的话。后续批次会自动送到，全部到齐后再一次性给出完整结果。）',
@@ -6797,6 +6799,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkPdfTooLarge: 'This PDF (“{name}”) exceeds {limit} in total once converted to images. Split or compress it and try again.',
     coworkPdfRenderFailed: 'Could not read the PDF “{name}”. Check that the file is not damaged, or try another format.',
     coworkAttachmentPageCount: '{count} pages',
+    coworkExpandAllImages: 'Expand all',
+    coworkCollapseAllImages: 'Collapse all',
     // Batched PDF sending (2026-10-23): the first batch rides the current turn, the rest
     // are queued and continue automatically after each turn. The first three strings go
     // to the model, the last three to the user, so all of them name pages and batch index.

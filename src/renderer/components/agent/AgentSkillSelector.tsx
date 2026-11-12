@@ -11,7 +11,7 @@ import { RootState } from '../../store';
 import EmployeeIcon from '../icons/EmployeeIcon';
 import { EmployeeIconName } from '../icons/employeeIconData';
 import { isAgentSkillSelected, selectedAgentSkillsFirst, toggleAgentSkill } from './agentSkillSelection';
-import EmployeeTaskErrorIcon from './EmployeeTaskErrorIcon';
+import EmployeeHintIcon from './EmployeeHintIcon';
 
 interface AgentSkillSelectorProps {
   selectedSkillIds: string[];
@@ -65,7 +65,7 @@ const AgentSkillSelector: React.FC<AgentSkillSelectorProps> = ({ selectedSkillId
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div data-employee-skill-hint="true" className="mb-4 flex shrink-0 items-start gap-1.5 text-xs leading-5 text-secondary">
-        <EmployeeTaskErrorIcon className="employee-task-error-icon mt-[3px] h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+        <EmployeeHintIcon className="employee-task-error-icon mt-[3px] h-3.5 w-3.5 shrink-0" />
         <span>{i18nService.t('agentSkillsHint')}</span>
       </div>
 

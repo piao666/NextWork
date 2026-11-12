@@ -8,6 +8,7 @@ import FileTypeIcon from '../icons/fileTypes/FileTypeIcon';
 import { getFileTypeInfo, ImageFileIcon } from '../icons/fileTypes/index';
 import XMarkIcon from '../icons/XMarkIcon';
 import ImagePreviewModal, { type ImagePreviewSource } from './ImagePreviewModal';
+import { isImageAttachmentLike } from './imageVisionHint';
 
 interface AttachmentCardProps {
   attachment: DraftAttachment;
@@ -17,17 +18,17 @@ interface AttachmentCardProps {
 
 /**
  * Renders a single attachment as a card.
- * - Image attachments: horizontal filename card with a thumbnail and media mention label
+ * - Image attachments: horizontal filename card with a thumbnail
  * - Non-image attachments: horizontal card with file-type icon + name + type label
  */
 const AttachmentCard: React.FC<AttachmentCardProps> = ({ attachment, onRemove, label }) => {
-  if (attachment.isImage) {
+  if (isImageAttachmentLike(attachment)) {
     return <ImageCard attachment={attachment} onRemove={onRemove} label={label} />;
   }
   return <FileCard attachment={attachment} onRemove={onRemove} label={label} />;
 };
 
-const ImageCard: React.FC<AttachmentCardProps> = ({ attachment, onRemove, label }) => {
+const ImageCard: React.FC<AttachmentCardProps> = ({ attachment, onRemove }) => {
   // 一个附件可能带多张图（多页 PDF 每页一张）：卡片只显示首图，页数另标角标。
   const imageDataUrls = getCoworkAttachmentImageDataUrls(attachment);
   const primaryDataUrl = imageDataUrls[0] ?? null;
@@ -87,7 +88,7 @@ const ImageCard: React.FC<AttachmentCardProps> = ({ attachment, onRemove, label 
         </span>
         <span className="flex w-[115px] min-w-0 flex-col justify-center">
           <span className="truncate text-[13px] font-normal leading-5 text-[#3D3D3D] dark:text-foreground">
-            {label ? `${label} · ${attachment.name}` : attachment.name}
+            {attachment.name}
           </span>
           {pageCount > 1 && <span className="truncate text-[11px] leading-4 text-secondary">
             {i18nService.t('coworkAttachmentPageCount').replace('{count}', String(pageCount))}

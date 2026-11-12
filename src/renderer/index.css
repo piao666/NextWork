@@ -936,19 +936,23 @@ html:where([data-theme='classic-dark']) .workshop-board-card-title {
   animation: workshop-scan-pulse 1.4s ease-out infinite;
 }
 
-.workshop-fixed-classic-light .workshop-scrollbar {
+:is(.workshop-fixed-classic-light, .workshop-adjust-dialog) .workshop-scrollbar,
+.workshop-adjust-dialog.workshop-scrollbar {
   scrollbar-color: transparent transparent;
 }
 
-.workshop-fixed-classic-light .workshop-scrollbar::-webkit-scrollbar-thumb {
+:is(.workshop-fixed-classic-light, .workshop-adjust-dialog) .workshop-scrollbar::-webkit-scrollbar-thumb,
+.workshop-adjust-dialog.workshop-scrollbar::-webkit-scrollbar-thumb {
   background: transparent;
 }
 
-.workshop-fixed-classic-light .workshop-scrollbar[data-scroll-active='true'] {
+:is(.workshop-fixed-classic-light, .workshop-adjust-dialog) .workshop-scrollbar[data-scroll-active='true'],
+.workshop-adjust-dialog.workshop-scrollbar[data-scroll-active='true'] {
   scrollbar-color: rgba(0, 0, 0, 0.1) transparent;
 }
 
-.workshop-fixed-classic-light .workshop-scrollbar[data-scroll-active='true']::-webkit-scrollbar-thumb {
+:is(.workshop-fixed-classic-light, .workshop-adjust-dialog) .workshop-scrollbar[data-scroll-active='true']::-webkit-scrollbar-thumb,
+.workshop-adjust-dialog.workshop-scrollbar[data-scroll-active='true']::-webkit-scrollbar-thumb {
   background: rgba(0, 0, 0, 0.1);
 }
 
@@ -1337,6 +1341,19 @@ html:where([data-theme="classic-light"]):not(.dark)
 .agent-sidebar-row-box {
   box-sizing: border-box;
   width: 100%;
+}
+
+.agent-sidebar-tree[data-has-pinned='true'] [data-skin-sidebar-section='my-tasks'] {
+  top: 26px;
+}
+
+.agent-sidebar-tree[data-has-pinned='true'] .agent-sidebar-unpinned {
+  --sidebar-agent-top: 52px;
+}
+
+.sidebar-section-heading {
+  background: var(--sidebar-background);
+  isolation: isolate;
 }
 
 .sidebar-interactive-row:hover {
@@ -2571,7 +2588,7 @@ html:where([data-theme="classic-light"]):not(.dark) .cowork-assistant-message-me
 }
 
 .cowork-continuation-prompt::placeholder {
-  color: #B5B5B5;
+  color: #585858;
 }
 
 .dark .cowork-continuation-prompt::placeholder {

@@ -15,7 +15,7 @@ test('prompt kit and skill badges share the requested compact geometry', () => {
   }
 });
 
-test('kits use the blue treatment and skills keep their existing colors with explicit semibold text', () => {
+test('kits and skills keep their colors with matching medium text', () => {
   expect(PROMPT_KIT_BADGE_CLASS).toContain('bg-[rgba(22,119,255,0.15)]');
   expect(PROMPT_KIT_BADGE_CLASS).toContain('text-[#006AFF]');
   expect(PROMPT_SKILL_BADGE_CLASS).toContain('bg-[#E1E3E8]');
@@ -23,5 +23,6 @@ test('kits use the blue treatment and skills keep their existing colors with exp
   expect(PROMPT_SKILL_BADGE_CLASS).toContain('dark:bg-surface-raised');
   expect(PROMPT_SKILL_BADGE_CLASS).toContain('text-black');
   expect(PROMPT_SKILL_BADGE_CLASS).toContain('dark:text-foreground');
-  expect(PROMPT_SKILL_BADGE_CLASS).toContain('font-[600]');
+  expect(PROMPT_SKILL_BADGE_CLASS).toContain('font-medium');
+  expect(PROMPT_KIT_BADGE_CLASS).toContain('font-medium');
 });
