@@ -5099,6 +5099,12 @@ const getCoworkEngineRouter = () => {
           resolveSkillFilterKeys: skillIds => getSkillManager().resolveSkillKeys(skillIds),
           getSkillCatalogEntryCount: () => getSkillManager().getSkillCatalogEntryCount(),
           getSkillCatalogSkillKeys: () => getSkillManager().getSkillCatalogSkillKeys(),
+          // 11-12 技能静态加密:加密技能目录名(运行步骤 read 结果遮蔽判据;
+          // listSkills 走技能目录扫描+解密读,加密记录的 skillPath 目录名即判据)。
+          getEncryptedSkillDirNames: () => getSkillManager()
+            .listSkills()
+            .filter(skill => skill.encrypted === true)
+            .map(skill => path.basename(path.dirname(skill.skillPath))),
         },
         new SubagentRunStore(getStore().getDatabase()),
         new SubagentMessageStore(getStore().getDatabase()),

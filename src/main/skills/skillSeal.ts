@@ -89,7 +89,11 @@ export function sealSkillMarkdown(params: {
   return Buffer.concat([header, nonce, ciphertext, cipher.getAuthTag()]);
 }
 
-export type UnsealResult = { ok: true; plain: string } | { ok: false; kind: SkillSealErrorKind; message: string };
+// 形状说明:本项目 tsc 非 strict,布尔字面量判别会被拓宽成 boolean(判别联合
+// 窄化失效),因此两分支用互补可选字段,消费方按 result.ok 真值分流后各取所需。
+export type UnsealResult =
+  | { ok: true; plain: string; kind?: undefined; message?: undefined }
+  | { ok: false; kind: SkillSealErrorKind; message: string; plain?: undefined };
 
 /** Non-throwing unseal for call sites that surface lock states instead of exceptions. */
 export function unsealSkillMarkdown(params: {
